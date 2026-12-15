@@ -1,3 +1,4 @@
+import { canonicalCosyeeToolName } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
 import { SESSION_SEND_TOOL, sessionSendOkText } from '../../collab/sessionMsg.js';
@@ -13,9 +14,13 @@ import { decisionText } from '../kit/tools.js';
 
 export function gate(engine: CodexEngine, init: RunnerInit, name: string, input: Json) {
   const tool = ccTool('codex', name, input);
-  if (engine.liveDisabled.includes(name) || engine.liveDisabled.includes(tool.name)) return 'Tool disabled.';
+  const deny = engine.currentDeny();
+  const canon = canonicalCosyeeToolName(name);
+  const canonTool = canonicalCosyeeToolName(tool.name);
+  const denySet = new Set([...deny, ...deny.map(canonicalCosyeeToolName)]);
+  if (denySet.has(name) || denySet.has(tool.name) || denySet.has(canon) || denySet.has(canonTool)) return 'Tool disabled.';
   return engine.stopForDrain() ?? planReason(engine.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-    mode: 'delegate', deny: engine.liveDisabled, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
+    mode: 'delegate', deny, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
     delegatePromptSent: true,
   }) ?? undefined;
 }
@@ -24,17 +29,27 @@ function result(text: string, isError = false) {
   return { content: [{ type: 'text', text }], isError };
 }
 
-export function registerBridge(engine: CodexEngine, init: RunnerInit, apiUrl: string) {
+export function registerBridge(
+  engine: CodexEngine,
+  init: RunnerInit,
+  apiUrl: string,
+  bootDisabled: readonly string[] = engine.effectiveDisabledTools(),
+) {
   const api = new URL(apiUrl);
   if (api.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(api.hostname)) throw Error('MCP 桥必须使用本机 HTTP 地址');
   const jobs = init.delegateJobs ?? new DelegateJobs({ onEvents: events => events.forEach(e => engine.pushExternal(e)) });
+  const bootProfile = {
+    disabledTools: [...bootDisabled],
+    disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
+  };
   const mcp = registerEngineMcp(init.sessionId, {
     vaultDeps: init.vaultDeps,
     naming: 'bare', jobs, ctx: () => delegateContext(init, engine), host: engine, immediate: false, intentTools: true,
     gate: (name, args) => gate(engine, init, 'mcp__cosyee__' + name, args),
     skills: () => engine.skills(),
+    bootProfile,
     profile: () => ({
-      disabledTools: engine.liveDisabled,
+      disabledTools: engine.effectiveDisabledTools(),
       disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
     }),
     extra: [

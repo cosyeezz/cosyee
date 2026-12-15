@@ -2,6 +2,7 @@ import { scheduler } from '../../scheduler/index.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocketServer, WebSocket } from 'ws';
+import { canonicalCosyeeToolName, type ToolProfile } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
 import { SearchStreak } from '../../claude/searchStreak.js';
@@ -21,21 +22,33 @@ function result(text: string, isError = false) {
   return { content: [{ type: 'text', text }], isError };
 }
 
+export interface PiBridgeListenOptions {
+  bootProfile?: Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
+  canonicalOrder?: string[];
+}
+
 export class PiBridge {
   private server?: WebSocketServer;
   private client?: WebSocket;
   private mcp?: ReturnType<typeof registerEngineMcp>;
   private acks = new Map<string, (error?: string) => void>();
   private jobs: DelegateJobs;
+  private canonicalOrder: string[] = [];
   readonly search = new SearchStreak();
   tools: string[] = [];
+  activeTools: string[] = [];
 
   constructor(private engine: PiEngine, private init: RunnerInit) {
     this.jobs = init.delegateJobs ?? new DelegateJobs({ onEvents: events => events.forEach(e => engine.pushExternal(e)) });
   }
 
-  async listen() {
+  runningTools(): string[] {
+    return this.mcp?.runningTools() ?? [];
+  }
+
+  async listen(opts: PiBridgeListenOptions = {}) {
     const { engine, init, jobs } = this;
+    this.canonicalOrder = opts.canonicalOrder ? [...opts.canonicalOrder] : [];
     const token = randomBytes(32).toString('hex');
     const server = this.server = new WebSocketServer({
       host: '127.0.0.1', port: 0,
@@ -46,8 +59,9 @@ export class PiBridge {
       vaultDeps: init.vaultDeps,
       jobs, ctx: () => delegateContext(init, engine), host: engine, immediate: false, intentTools: true,
       skills: () => engine.skills(),
+      bootProfile: opts.bootProfile,
       profile: () => ({
-        disabledTools: engine.liveDisabled,
+        disabledTools: engine.effectiveDisabled(),
         disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
       }),
       extra: [
@@ -71,10 +85,19 @@ export class PiBridge {
     server.on('connection', ws => {
       this.client = ws;
       this.tools = [];
-      ws.on('error', () => ws.terminate());
+      this.activeTools = [];
+      ws.on('error', err => {
+        if (!engine.isClosing) {
+          engine.setGateAlert(`Pi 扩展网关异常: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        ws.terminate();
+      });
       ws.on('close', () => {
         if (this.client !== ws) return;
         this.client = undefined;
+        if (!engine.isClosing) {
+          engine.setGateAlert('Pi 扩展网关连接已断开，工具门禁可能失效');
+        }
         for (const finish of this.acks.values()) finish('Pi extension disconnected');
       });
       ws.on('message', data => {
@@ -98,8 +121,10 @@ export class PiBridge {
   private async handle({ method, params, id }: Json, update: (data: Json) => void) {
     const { engine, init } = this;
     if (method === 'ready') {
-      this.tools = params.tools;
-      return;
+      this.tools = Array.isArray(params?.tools) ? [...params.tools] : [];
+      this.activeTools = Array.isArray(params?.activeTools) ? [...params.activeTools] : [];
+      engine.setGateAlert(undefined);
+      return this.canonicalOrder.length ? { canonicalOrder: this.canonicalOrder } : undefined;
     }
     if (method === 'summary') return engine.instructions();
     if (method === 'cancel') {
@@ -111,7 +136,18 @@ export class PiBridge {
         const hit = this.search.record([tool]);
         return hit && searchStreakReminder(hit.rounds, hit.calls);
       }
-      if (engine.liveDisabled.includes(params.toolName)) return 'Tool disabled.';
+      const effectiveDisabled = engine.effectiveDisabled();
+      const rawName = String(params?.toolName ?? '');
+      const canonName = canonicalCosyeeToolName(rawName);
+      const lowerName = rawName.toLowerCase();
+      const disabledSet = new Set(effectiveDisabled.map(canonicalCosyeeToolName));
+      if (
+        disabledSet.has(canonName) ||
+        disabledSet.has(lowerName) ||
+        disabledSet.has(canonicalCosyeeToolName(lowerName))
+      ) {
+        return 'Tool disabled in current session.';
+      }
       const reason = engine.stopForDrain();
       if (reason) {
         engine.interrupt();
@@ -119,7 +155,7 @@ export class PiBridge {
       }
       if (/^(?:subagent|invoke_subagent|define_subagent)$/i.test(tool.name)) return 'Use mcp__cosyee__delegate.';
       return planReason(engine.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-        mode: 'delegate', deny: engine.liveDisabled, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
+        mode: 'delegate', deny: effectiveDisabled, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
         delegatePromptSent: true,
       });
     }

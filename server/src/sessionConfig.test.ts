@@ -121,13 +121,13 @@ describe('state.json 清洗', () => {
         '../x': { model: 'opus', effort: 'high' },
         [B]: { model: 'opus', effort: 'bogus' },
       },
-      disabledTools: ['NotebookEdit', 'WebFetch', 'mcp__a__b', 'bad name', 'NotebookEdit', 3, 'mcp__cosyee__delegate', 'mcp__cosyee__custom'],
-      knownTools: ['Bash', 'mcp__a__b', 'Read', 'Bash', null, 'mcp__cosyee__delegate'],
+      disabledTools: ['NotebookEdit', 'WebFetch', 'mcp__a__b', 'mcp__bad', 'bad name', 'NotebookEdit', 3, 'mcp__cosyee__delegate', 'mcp__cosyee__custom'],
+      knownTools: ['Bash', 'mcp__a__b', 'mcp__bad', 'Read', 'Bash', null, 'mcp__cosyee__delegate'],
     }));
     const s = new StateStore(f).state;
     expect(Object.keys(s.sessionConfigs)).toEqual([A]);
-    // Cosyee 自带的 mcp__cosyee__* 归工具面板管，其它 mcp__ 不收；锁定工具从 disabledTools 中剔除
-    expect(s.disabledTools).toEqual(['NotebookEdit', 'mcp__cosyee__custom']);
-    expect(s.knownTools).toEqual(['Bash', 'Read', 'mcp__cosyee__delegate']);
+    // 合法的外部 mcp__<server>__<tool> 与 mcp__cosyee__* 均保留，非法 mcp__bad 丢弃，锁定工具从 disabledTools 中剔除
+    expect(s.disabledTools).toEqual(['NotebookEdit', 'mcp__a__b', 'mcp__cosyee__custom']);
+    expect(s.knownTools).toEqual(['Bash', 'mcp__a__b', 'Read', 'mcp__cosyee__delegate']);
   });
 });

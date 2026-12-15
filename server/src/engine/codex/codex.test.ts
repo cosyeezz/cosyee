@@ -25,10 +25,11 @@ const context = vi.fn();
 const usage = vi.fn();
 const native = vi.fn();
 
-function make(isNew = true, nativeId = 'thread-test') {
+function make(isNew = true, nativeId = 'thread-test', opts?: { model?: string; baseDeny?: string[] }) {
   const signals = lifecycle = new EventEmitter();
+  const cfg = opts?.model ? { ...config, model: opts.model } : config;
   return createCodexEngine({
-    sessionId: nativeId === 'thread-test' ? 'codex-test' : 'branch-test', cwd, config, isNew,
+    sessionId: nativeId === 'thread-test' ? 'codex-test' : 'branch-test', cwd, config: cfg, isNew,
     advisor: new CompactAdvisor({ limits: () => null }), decisionStore: new DecisionStore(cwd),
     evolve: { monitor } as never,
     flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
@@ -49,6 +50,7 @@ function make(isNew = true, nativeId = 'thread-test') {
     },
   }, {
     onContext: context,
+    baseDeny: opts?.baseDeny,
     codexPath: fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url)),
     accountDir: path.join(cwd, 'agent'), nativeId: isNew ? undefined : nativeId, onUsage: usage, onNativeId: native,
   });
@@ -135,8 +137,11 @@ it('只运行委派子代理，initInfo 与主会话初始化事件列出相同�
   expect(engine.runningSubagent()).toBe('delegate');
   const info = await engine.initInfo();
   expect(info.model).toBe(config.model);
-  expect(info.tools).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read',
+  expect(info.tools).toEqual(expect.arrayContaining(['exec_command', 'write_stdin', 'web_search', 'view_image',
     'Skill', 'ExitPlanMode', 'AskUserQuestion', 'EnterPlanMode', 'mcp__cosyee__record_decision']));
+  expect(info.tools).not.toContain('Bash');
+  expect(info.tools).not.toContain('Read');
+  expect(info.tools).not.toContain('apply_patch');
   expect(info.skills).toContain('test-visible');
   expect(info.skills).not.toContain('test-hidden');
   engine.send('hello', config);
@@ -211,7 +216,7 @@ it('多文件补丁、搜索、图片和桥工具沿用 cc 名称', () => {
     translator.push('item/completed', { item: { ...item, id: String(i), status: 'completed' } });
   }
   const calls = events.filter(e => e.type === 'assistant').map(e => e.message.content[0]);
-  expect(calls.map(c => c.name)).toEqual(['Write', 'Edit', 'WebSearch', 'WebFetch', 'Read',
+  expect(calls.map(c => c.name)).toEqual(['Write', 'Edit', 'WebSearch', 'WebFetch', 'view_image',
     'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'mcp__cosyee__delegate']);
   expect(calls[1].input).toMatchObject({ file_path: 'b', old_string: 'old', new_string: 'new' });
   expect(events.filter(e => e.type === 'user').map(e => e.message.content[0].tool_use_id)).toEqual(calls.map(c => c.id));
@@ -532,4 +537,141 @@ it('历史不一致时不猜测轮次', async () => {
   await engine['store'].user('extra', 'extra');
   await expect(engine.rewind('first')).rejects.toMatchObject({ status: 400 });
   expect(read().some(r => r.method === 'thread/revert')).toBe(false);
+});
+
+it('gpt-5.4 与 gpt-5.5 原生工具目录区分 apply_patch，并展开外部 MCP 工具且支持启动期 disabled_tools 裁剪', async () => {
+  fs.writeFileSync(path.join(cwd, 'mcp-servers.json'), JSON.stringify({
+    data: [
+      { name: 'cosyee', tools: [{ name: 'record_decision' }] },
+      { name: 'github', tools: [{ name: 'list_issues' }, { name: 'create_issue' }] },
+      { name: 'docs', tools: { search: {}, fetch: {} } },
+    ],
+  }));
+  await close();
+  engine = make(true, 'thread-test', {
+    model: 'gpt-5.4',
+    baseDeny: ['mcp__github__create_issue', 'exec_command', 'ls'],
+  });
+  const info54 = await engine.initInfo();
+  expect(info54.tools).toEqual(expect.arrayContaining([
+    'exec_command', 'write_stdin', 'web_search', 'view_image',
+    'mcp__github__list_issues', 'mcp__docs__search', 'mcp__docs__fetch',
+  ]));
+  expect(info54.tools).not.toContain('apply_patch');
+  expect(engine.bootTools).not.toContain('apply_patch');
+  expect(engine.bootTools).toContain('mcp__github__list_issues');
+  expect(engine.bootTools).not.toContain('mcp__cosyee__cosyee');
+
+  // 校验 -c mcp_servers.github.disabled_tools=["create_issue"] 注入且保持 features.hooks=false
+  const argvs = read(path.join(cwd, 'argv.jsonl'));
+  const lastArgv = argvs.at(-1) as string[];
+  expect(lastArgv).toContain('features.hooks=false');
+  expect(lastArgv).toContain('mcp_servers.github.disabled_tools=["create_issue"]');
+
+  // 切到 gpt-5.5 后自动刷新包含 apply_patch，切回 gpt-5.4 后移除
+  engine.setConfig({ model: 'gpt-5.5', effort: 'low' });
+  expect(engine.bootTools).toContain('apply_patch');
+  const info55 = await engine.initInfo();
+  expect(info55.tools).toContain('apply_patch');
+  engine.send('hello', { model: 'gpt-5.5', effort: 'low' });
+  await idle();
+  const init55 = events.filter(e => e.subtype === 'init').at(-1);
+  expect(init55?.tools).toContain('apply_patch');
+
+  engine.setConfig({ model: 'gpt-5.4', effort: 'low' });
+  expect(engine.bootTools).not.toContain('apply_patch');
+});
+
+it('运行中停用桥工具即时拦截但 tools/list 不变，撤销停用或无关配置后 resetPending 为 false', async () => {
+  await engine.initInfo();
+  const token = engine['bridge']!.token;
+  const listTools = async () => ((await engineRpc(token, async () => ({ method: 'tools/list', id: 10 }))).body as Json)
+    .result.tools.map((t: Json) => t.name as string);
+  const initialList = await listTools();
+  expect(initialList).toContain('record_decision');
+  expect(engine.resetPending).toBe(false);
+  expect(engine.liveDisabled).toEqual([]);
+
+  // 空保存、跨引擎工具、锁定工具均不触发 resetPending
+  await engine.liveApply([], 'default');
+  expect(engine.resetPending).toBe(false);
+  await engine.liveApply(['ls', 'NotebookEdit', 'exec_command', 'view_image', 'Skill'], 'default');
+  expect(engine.resetPending).toBe(false);
+  expect(engine.liveDisabled).toEqual([]);
+
+  // 运行中停用可选桥工具：即时拒绝 tools/call，但 tools/list 保持启动快照不变
+  await engine.liveApply(['mcp__cosyee__record_decision'], 'restricted');
+  expect(engine.resetPending).toBe(true);
+  expect(engine.liveDisabled).toEqual(['mcp__cosyee__record_decision']);
+  expect(await listTools()).toEqual(initialList);
+  expect(await call('record_decision', { text: 'blocked' })).toMatchObject({ isError: true });
+
+  // 撤销停用回到启动快照：resetPending 恢复 false，liveDisabled 清空，tools/call 恢复放行
+  await engine.liveApply([], 'default');
+  expect(engine.resetPending).toBe(false);
+  expect(engine.liveDisabled).toEqual([]);
+  expect(await call('record_decision', { text: 'allowed' })).toMatchObject({ isError: false });
+});
+
+it('压缩完成后重建移除桥工具定义，重新启用后重建恢复', async () => {
+  await prepareCompact('ok');
+  await engine.liveApply(['mcp__cosyee__record_decision'], 'restricted');
+  expect(engine.resetPending).toBe(true);
+  engine.send('/compact', config);
+  await idle();
+  expect(engine.compactedAt).toBeGreaterThan(0);
+
+  // 重建进程（以停用后的配置续接同一线程）：tools/list 与 bootTools 均移除 record_decision
+  await close();
+  engine = make(false, 'thread-test', { baseDeny: ['mcp__cosyee__record_decision'] });
+  const infoDisabled = await engine.initInfo();
+  const listDisabled = ((await engineRpc(engine['bridge']!.token, async () => ({ method: 'tools/list', id: 11 }))).body as Json)
+    .result.tools.map((t: Json) => t.name as string);
+  expect(listDisabled).not.toContain('record_decision');
+  expect(engine.bootTools).not.toContain('mcp__cosyee__record_decision');
+  expect(infoDisabled.tools).not.toContain('mcp__cosyee__record_decision');
+  expect(engine.liveDisabled).toEqual([]);
+  expect(engine.resetPending).toBe(false);
+
+  // 重新启用后重建：record_decision 恢复出现在 tools/list 与 bootTools 中
+  await engine.liveApply([], 'default');
+  expect(engine.resetPending).toBe(true);
+  await close();
+  engine = make(false, 'thread-test', { baseDeny: [] });
+  const infoRestored = await engine.initInfo();
+  const listRestored = ((await engineRpc(engine['bridge']!.token, async () => ({ method: 'tools/list', id: 12 }))).body as Json)
+    .result.tools.map((t: Json) => t.name as string);
+  expect(listRestored).toContain('record_decision');
+  expect(engine.bootTools).toContain('mcp__cosyee__record_decision');
+  expect(infoRestored.tools).toContain('mcp__cosyee__record_decision');
+});
+
+it('compacting 且尚未分配 turnId 时取消不销毁原进程，收到 turn/started 后自动发 turn/interrupt', async () => {
+  await prepareCompact('delayed-interrupt');
+  const proc = engine['proc']!;
+  const shutdownSpy = vi.spyOn(proc, 'shutdown');
+  const pidBefore = engine.pid;
+
+  engine.send('/compact', config);
+  // 等待 thread/compact/start RPC 返回，此时 delayed-interrupt 尚未发 turn/started，故 turnId 仍为 undefined
+  await engine['submitted'];
+  expect(engine['compacting']).toBeTruthy();
+  expect(engine['turnId']).toBeUndefined();
+
+  engine.interrupt();
+  await idle();
+
+  expect(shutdownSpy).not.toHaveBeenCalled();
+  expect(proc.dead).toBe(false);
+  expect(engine.pid).toBe(pidBefore);
+  expect(read().at(-1)?.method).toBe('turn/interrupt');
+  expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({
+    ok: false, interrupted: true, compactedInTurn: false,
+  }));
+
+  // 原进程继续正常处理下一轮对话
+  engine.send('after-cancel', config);
+  await idle();
+  expect(engine.pid).toBe(pidBefore);
+  expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ ok: true }));
 });

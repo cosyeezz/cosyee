@@ -366,7 +366,7 @@ function applyStream(s: ConvState, e: Record<string, unknown>, now: number): Con
       ensureThinking(d, scope, key, true);
     } else if (cb.type === 'tool_use' && str(cb.id)) {
       touch(d, scope);
-      ensureTool(d, scope, key, str(cb.id), str(cb.name), cb.input ?? {}, true);
+      ensureTool(d, scope, key, str(cb.id), str(cb.name), cb.input ?? {}, true, str(cb.rawTool));
     } else {
       return s;
     }

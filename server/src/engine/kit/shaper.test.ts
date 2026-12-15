@@ -151,3 +151,14 @@ it('Agy 文件参数优先采用标准字段，其他工具和引擎不套用 Pa
   expect(ccTool('agy', 'read_file', input, true).input).toEqual(input);
   for (const engine of ['pi', 'codex'] as const) expect(ccTool(engine, 'read_file', input).input).toEqual(input);
 });
+
+it('codex imageView 映射为 view_image，tool_use 保留 rawTool 且 turnStart 保留原生工具名', () => {
+  expect(ccTool('codex', 'imageView', { path: '/tmp/a.png' })).toEqual({ name: 'view_image', input: { file_path: '/tmp/a.png' } });
+  const shaper = new CcShaper({ source: 'codex', sessionId: 's', cwd: tmp, model: 'gpt-5.5' });
+  const init = shaper.push({ type: 'turnStart', tools: ['exec_command', 'view_image', 'mcp_cosyee_delegate'] })[0];
+  expect(init.tools).toEqual(['exec_command', 'view_image', 'mcp__cosyee__delegate']);
+  shaper.push({ type: 'toolStart', id: 'c1', name: 'commandExecution', input: { command: 'ls' } });
+  const end = shaper.push({ type: 'toolEnd', id: 'c1', output: 'ok', isError: false });
+  const block = end.find(m => m.type === 'assistant')?.message.content[0];
+  expect(block).toMatchObject({ type: 'tool_use', name: 'Bash', rawTool: 'exec_command' });
+});

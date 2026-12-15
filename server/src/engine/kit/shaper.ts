@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Json } from '../../transcript.js';
 import type { EditDiff, EngineEvent, EngineSource } from './events.js';
-import { ccTool } from './toolNames.js';
+import { ccTool, nativeToolName } from './toolNames.js';
 
 type Start = Extract<EngineEvent, { type: 'toolStart' }>;
 type End = Extract<EngineEvent, { type: 'toolEnd' }>;
@@ -112,7 +112,9 @@ export class CcShaper {
             args = { ...args, partial_json: this.partial };
           }
         }
-        Object.assign(block, ccTool(this.options.source, name, args, bridge));
+        Object.assign(block, ccTool(this.options.source, name, args, bridge), {
+          rawTool: nativeToolName(this.options.source, name, bridge),
+        });
         this.tools.set(id, block);
         this.start = undefined;
         this.partial = '';
@@ -139,7 +141,7 @@ export class CcShaper {
         emit({
           type: 'system', subtype: 'init', cwd: this.options.cwd, model: this.model,
           skills: e.skills ?? this.options.skills ?? [],
-          tools: (e.tools ?? this.options.tools ?? []).map(name => ccTool(this.options.source, name, {}).name),
+          tools: (e.tools ?? this.options.tools ?? []).map(name => nativeToolName(this.options.source, name)),
         });
         break;
       case 'textDelta':
@@ -167,7 +169,12 @@ export class CcShaper {
         if (this.tools.has(e.id)) break;
         close();
         this.start = e;
-        open({ type: 'tool_use', id: e.id, ...ccTool(this.options.source, e.name, e.input, e.bridge) });
+        open({
+          type: 'tool_use',
+          id: e.id,
+          ...ccTool(this.options.source, e.name, e.input, e.bridge),
+          rawTool: nativeToolName(this.options.source, e.name, e.bridge),
+        });
         break;
       case 'toolInputDelta':
         if (this.start?.id === e.id) {

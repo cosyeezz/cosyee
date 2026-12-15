@@ -1,4 +1,4 @@
-import { DEFAULT_SUBAGENTS, isAccountFamily, DEFAULT_DELEGATE_MAX_RUNS } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, isAccountFamily, DEFAULT_DELEGATE_MAX_RUNS, filterDisabledToolsForEngine } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
 import { baseClaudeHome } from '../../paths.js';
 import { sessionSendOkText, SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
@@ -31,19 +31,31 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
     ...scope(), pluginDir: init.pluginDir?.() ?? undefined,
     skillOverrides: init.flagSettings?.().skillOverrides as SkillScope['skillOverrides'],
   });
+  const effectiveDeny = () => filterDisabledToolsForEngine(deny(), 'agy');
+  // agy 使用固定内置 ask_question（ACP elicitation），宿主桥不暴露 AskUserQuestion。
+  const bridgeDisabled = () => [...effectiveDeny(), 'AskUserQuestion'];
   const reply = (text: string, isError = false) => ({ content: [{ type: 'text' as const, text }], isError });
-  const enabled = new Set(listAgents(scope()).map(a => a.name));
-  const append = joinPromptSegments(assembleMainPrompt({
-    ...skills(), engine: 'agy', peer, planMode: core.config.permissionMode === 'plan',
-    global: readGlobalInjection('main'), report: '', caveman: init.cavemanLevel?.() ?? null,
-    intentTools: true, delegate: deny().includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
-  }));
+  const bootPlanMode = core.config.permissionMode === 'plan';
+  const buildAppend = () => {
+    const enabled = new Set(listAgents(scope()).map(a => a.name));
+    return joinPromptSegments(assembleMainPrompt({
+      ...skills(), engine: 'agy', peer: init.peerPrompt?.() ?? peer, planMode: bootPlanMode,
+      global: readGlobalInjection('main'), report: '', caveman: init.cavemanLevel?.() ?? null,
+      intentTools: true, delegate: effectiveDeny().includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
+    }));
+  };
+  const append = buildAppend();
   const names = visibleSkills(skills()).map(s => s.name);
+  const bootProfile = {
+    disabledTools: bridgeDisabled(),
+    disabledAgents: { delegate: [...scope().disabled], native: [] },
+  };
   const registration = registerEngineMcp(core.sessionId, {
     vaultDeps: init.vaultDeps,
     naming: 'bare',
     immediate: true, jobs, skills, intentTools: true,
-    profile: () => ({ disabledTools: deny(), disabledAgents: { delegate: [...scope().disabled], native: [] } }),
+    bootProfile,
+    profile: () => ({ disabledTools: bridgeDisabled(), disabledAgents: { delegate: [...scope().disabled], native: [] } }),
     host: {
       openCard: card => core.openCard(card),
       async enterPlanMode() {
@@ -98,6 +110,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
   return {
     ...registration,
     append,
+    currentAppend: buildAppend,
     names,
     async tools() {
       const reply = await engineRpc(registration.token, async () => ({ method: 'tools/list', id: 1 }));

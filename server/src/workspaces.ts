@@ -193,10 +193,9 @@ export const PI_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const SKILL_NAME_RE = /^[A-Za-z0-9._:@+/-]{1,200}$/;
 
 /**
- * 工具面板管理的工具名：内置工具（Bash / Read / WebFetch …，字母数字下划线）+ Cosyee 自带 MCP 服务器的工具（mcp__cosyee__*）。
- * 其它 mcp__ 工具由 MCP 一节按服务器管理，不在此列（测试见 sessionConfig.test.ts）。
+ * 工具面板管理的工具名：内置工具（Bash / Read / WebFetch …，字母数字下划线）+ MCP 工具（mcp__<server>__<tool>）。
  */
-export const TOOL_NAME_RE = /^(?:(?!mcp__)[A-Za-z][A-Za-z0-9_]{0,63}|mcp__cosyee__[A-Za-z][A-Za-z0-9_]{0,63})$/;
+export const TOOL_NAME_RE = /^(?:(?!mcp__)[A-Za-z][A-Za-z0-9_]{0,63}|mcp__[A-Za-z0-9_-]{1,64}__[A-Za-z][A-Za-z0-9_-]{0,63})$/;
 
 /** 智能体名（Explore / my-reviewer / 插件:名字）：不能含括号、空白，拼成 Agent(名字) 规则才不会歧义 */
 export const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/;

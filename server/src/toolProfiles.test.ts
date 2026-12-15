@@ -1,5 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DEFAULT_SUBAGENTS, type SubagentConfig, type ToolProfile } from '@cosyee/shared';
+import {
+  DEFAULT_SUBAGENTS,
+  canonicalCosyeeToolName,
+  filterDisabledToolsForEngine,
+  isFixedBuiltinTool,
+  isHostBlockedTool,
+  isLockedTool,
+  isToolApplicableToEngine,
+  type SubagentConfig,
+  type ToolProfile,
+} from '@cosyee/shared';
+import { buildToolCatalog, hostBridgeTools, staticEngineTools } from './engine/kit/catalog.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from './delegate/mcp.js';
 import { applyToolPatch, sameProfile, ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
@@ -247,5 +258,95 @@ describe('ToolProfiles', () => {
     });
     expect(fallback.currentProfile).toBe('p0');
     expect(fallback.toolProfiles.p0.disabledTools).toEqual(['Read']);
+  });
+});
+
+describe('lockedTools 与 catalog', () => {
+  it('四引擎锁定工具、固定内置与宿主永久封禁判定及名称归一化', () => {
+    // 名称归一化
+    expect(canonicalCosyeeToolName('mcp_cosyee_record_decision')).toBe('mcp__cosyee__record_decision');
+    expect(canonicalCosyeeToolName('vault_save')).toBe('mcp__cosyee__vault_save');
+    expect(canonicalCosyeeToolName('mcp_cosyee_Skill')).toBe('Skill');
+    expect(canonicalCosyeeToolName('mcp__cosyee__AskUserQuestion')).toBe('AskUserQuestion');
+    expect(canonicalCosyeeToolName('mcp__github__search')).toBe('mcp__github__search');
+    expect(canonicalCosyeeToolName('read_file')).toBe('read_file');
+
+    // 通用宿主桥锁定（含三种前缀与委派从属项）
+    for (const n of ['Skill', 'mcp_cosyee_Skill', 'ExitPlanMode', 'delegate', 'mcp_cosyee_delegate', 'delegate_send', 'request_compaction']) {
+      expect(isLockedTool(n)).toBe(true);
+      expect(isLockedTool(n, 'agy')).toBe(true);
+      expect(isLockedTool(n, 'pi')).toBe(true);
+      expect(isLockedTool(n, 'codex')).toBe(true);
+    }
+
+    // agy 固定内置工具同时满足 isFixedBuiltinTool 与 isLockedTool
+    expect(isFixedBuiltinTool('ask_question', 'agy')).toBe(true);
+    expect(isLockedTool('ask_question', 'agy')).toBe(true);
+    expect(isFixedBuiltinTool('read_file', 'agy')).toBe(false);
+    expect(isLockedTool('read_file', 'agy')).toBe(true);
+
+    // pi 的 ls 不锁定
+    expect(isLockedTool('ls', 'pi')).toBe(false);
+    expect(isLockedTool('read', 'pi')).toBe(true);
+
+    // codex 原生锁定
+    for (const n of ['exec_command', 'write_stdin', 'apply_patch', 'web_search', 'view_image']) {
+      expect(isLockedTool(n, 'codex')).toBe(true);
+    }
+
+    // agy 宿主永久封禁
+    for (const n of ['invoke_subagent', 'swarm', 'run_workflow', 'enter_plan_mode', 'submit_plan']) {
+      expect(isHostBlockedTool(n, 'agy')).toBe(true);
+      expect(isHostBlockedTool(n)).toBe(true);
+      expect(isToolApplicableToEngine(n, 'agy')).toBe(false);
+    }
+  });
+
+  it('filterDisabledToolsForEngine 按引擎过滤无关项、锁定项与封禁项', () => {
+    const dirty = [
+      'ls',
+      'NotebookEdit',
+      'EnterPlanMode',
+      'AskUserQuestion',
+      'mcp_cosyee_record_decision',
+      'Bash',
+      'read_file',
+      'invoke_subagent',
+      'mcp__cosyee__delegate_send',
+      'mcp__github__search',
+    ];
+    expect(filterDisabledToolsForEngine(dirty, 'agy')).toEqual(['EnterPlanMode', 'mcp__cosyee__record_decision']);
+    expect(filterDisabledToolsForEngine(dirty, 'pi')).toEqual(['ls', 'EnterPlanMode', 'AskUserQuestion', 'mcp__cosyee__record_decision']);
+    expect(filterDisabledToolsForEngine(dirty, 'codex')).toEqual([
+      'EnterPlanMode',
+      'AskUserQuestion',
+      'mcp__cosyee__record_decision',
+      'mcp__github__search',
+    ]);
+    expect(filterDisabledToolsForEngine(dirty, 'claude')).toEqual([
+      'NotebookEdit',
+      'EnterPlanMode',
+      'AskUserQuestion',
+      'mcp__cosyee__record_decision',
+      'mcp__github__search',
+    ]);
+    // 传入 knownTools 时外部 MCP 按会话已知集合过滤
+    expect(filterDisabledToolsForEngine(dirty, 'agy', new Set(['mcp__github__search']))).toContain('mcp__github__search');
+  });
+
+  it('catalog 区分 codex gpt-5.5 与 gpt-5.4 的 apply_patch，并正确生成 toolCatalog', () => {
+    expect(staticEngineTools('codex', 'gpt-5.5')).toContain('apply_patch');
+    expect(staticEngineTools('codex', 'gpt-5.4')).not.toContain('apply_patch');
+    expect(hostBridgeTools('agy')).not.toContain('AskUserQuestion');
+    expect(hostBridgeTools('pi')).toContain('AskUserQuestion');
+    const cat = buildToolCatalog({
+      engine: 'agy',
+      tools: ['read_file', 'ask_question', 'EnterPlanMode'],
+      disabledTools: ['EnterPlanMode'],
+    });
+    expect(cat.read_file).toMatchObject({ source: 'native', lockedReason: 'essential', active: true });
+    expect(cat.ask_question).toMatchObject({ source: 'builtin', lockedReason: 'fixed_builtin', active: true });
+    expect(cat.EnterPlanMode).toMatchObject({ source: 'hosted', active: false });
+    expect(cat.invoke_subagent).toMatchObject({ lockedReason: 'host_blocked', active: false });
   });
 });

@@ -103,8 +103,8 @@ const savedTools = (want: string[]) =>
 const SID = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a11';
 
 describe('POST /api/tools', () => {
-  it('校验：非法工具名（含 mcp__ 前缀）与非布尔 enabled 返回 400，不落盘', async () => {
-    expect((await post('/api/tools', { name: 'mcp__github__search', enabled: false })).status).toBe(400);
+  it('校验：非法工具名与非布尔 enabled 返回 400，不落盘', async () => {
+    expect((await post('/api/tools', { name: 'mcp__bad', enabled: false })).status).toBe(400);
     expect((await post('/api/tools', { name: 'a b', enabled: false })).status).toBe(400);
     expect((await post('/api/tools', { name: 'WebFetch', enabled: 'no' })).status).toBe(400);
     expect((await post('/api/tools', {})).status).toBe(400);
@@ -169,9 +169,9 @@ describe('POST /api/tools', () => {
       await post(`/api/context/${dlgSid}/refresh`, { cwd, draft: true });
 
       // 模拟历史 state.json 中残留了单独停用的 delegate_result
-      srv.store.state.toolProfiles[srv.store.state.currentProfile]!.disabledTools = ['mcp__cosyee__delegate_result', 'Glob'];
-      srv.store.state.disabledTools = ['mcp__cosyee__delegate_result', 'Glob'];
-      const r = await post('/api/tools', { name: 'Glob', enabled: true });
+      srv.store.state.toolProfiles[srv.store.state.currentProfile]!.disabledTools = ['mcp__cosyee__delegate_result', 'NotebookEdit'];
+      srv.store.state.disabledTools = ['mcp__cosyee__delegate_result', 'NotebookEdit'];
+      const r = await post('/api/tools', { name: 'NotebookEdit', enabled: true });
       expect(r.status).toBe(200);
       const lastForDlg = JSON.parse(
         log()

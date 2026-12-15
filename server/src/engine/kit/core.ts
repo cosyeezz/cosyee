@@ -15,6 +15,7 @@ import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
 import { type PromptStore, sanitizeQuestions } from '../../claude/promptStore.js';
 import type { QueueStore } from '../../claude/queueStore.js';
 import type { DecisionStore } from '../../claude/decisionStore.js';
+import { captureInputs, changedInputs, type StartInputSource } from '../../claude/startInputs.js';
 
 const EVENT_BUFFER_MAX = 100_000;
 type Json = Record<string, unknown>;
@@ -52,6 +53,7 @@ export interface EngineCoreInit {
   decisionStore?: DecisionStore;
   promptCountdown?: () => PromptCountdownSettings;
   inputsChanged?: () => boolean;
+  inputSources?: () => readonly StartInputSource[];
 }
 
 export type CardRequest = { id?: string; toolUseId?: string; deferred?: boolean } & (
@@ -83,6 +85,9 @@ export class EngineCore {
   private stopping = false;
   private started = false;
   private activeToolUses = new Set<string>();
+  private inFlightTools = new Map<string, string>();
+  private _bootTools?: string[];
+  private _gateAlert?: string;
   private buffer: unknown[] = [];
   private queue: Item[] = [];
   private pending = new Map<string, { config: SessionConfig; origin?: CosyeeUserEvent['origin'] }>();
@@ -120,6 +125,8 @@ export class EngineCore {
   private compacted = false;
   private compactRequested = false;
   private dirty = false;
+  private _bootInputs: Record<string, string> | null = null;
+  private _lastLiveSig = '';
   private _compactedAt = 0;
   private _liveChangedAt = 0;
 
@@ -156,11 +163,68 @@ export class EngineCore {
   get exited(): boolean { return !this.started || this.closed; }
   get compactedAt(): number { return this._compactedAt; }
   get liveChangedAt(): number { return this._liveChangedAt; }
-  get resetPending(): boolean { return this.init.inputsChanged?.() ?? this.dirty; }
+  get bootTools(): string[] | undefined { return this._bootTools ? [...this._bootTools] : undefined; }
+  get runningTools(): string[] { return [...new Set(this.inFlightTools.values())]; }
+  get gateAlert(): string | undefined { return this._gateAlert; }
 
-  markInputsChanged(): void {
+  setBootTools(tools: readonly string[]): void {
+    this._bootTools = [...tools];
+  }
+
+  setGateAlert(alert: string | undefined): void {
+    this._gateAlert = alert || undefined;
+  }
+
+  /** 记录当前启动输入快照作为基线，清空 dirty 与 liveChangedAt */
+  captureBootSnapshot(): void {
+    const sources = this.init.inputSources?.();
+    this._bootInputs = sources ? captureInputs(sources) : null;
+    this.dirty = false;
+    this._liveChangedAt = 0;
+    this._lastLiveSig = '';
+  }
+
+  get resetPending(): boolean {
+    if (this.init.inputSources) {
+      if (!this._bootInputs) return false;
+      return changedInputs(this.init.inputSources(), this._bootInputs).length > 0;
+    }
+    return this.init.inputsChanged?.() ?? this.dirty;
+  }
+
+  /**
+   * 对比当前输入与启动快照并同步 _liveChangedAt：
+   * - 无差异（如空保存或停用后撤销回启动状态）：清空 _liveChangedAt 与 _lastLiveSig，resetPending 回到 false；
+   * - 有差异且签名与上次不同：更新 _liveChangedAt 与 _lastLiveSig；
+   * - 重复提交同值配置：保持原 _liveChangedAt 不推迟。
+   */
+  syncInputsChanged(): boolean {
+    if (this.init.inputSources) {
+      if (!this._bootInputs) return false;
+      const sources = this.init.inputSources();
+      const changed = changedInputs(sources, this._bootInputs);
+      if (changed.length === 0) {
+        this.dirty = false;
+        this._liveChangedAt = 0;
+        this._lastLiveSig = '';
+        return false;
+      }
+      const current = captureInputs(sources);
+      const sig = changed.map((k) => `${k}=${current[k] ?? ''}`).join('&');
+      this.dirty = true;
+      if (sig !== this._lastLiveSig) {
+        this._lastLiveSig = sig;
+        this._liveChangedAt = this.now();
+      }
+      return true;
+    }
     this.dirty = true;
     if (this.resetPending) this._liveChangedAt = this.now();
+    return this.resetPending;
+  }
+
+  markInputsChanged(): void {
+    this.syncInputsChanged();
   }
 
   markCompacted(): void {
@@ -180,6 +244,7 @@ export class EngineCore {
   /** 适配器已预启动时调用，首次 send 自启动则等 ready。 */
   start(): void {
     if (this.closed || this.stopping) throw new Error('引擎正在关闭');
+    if (!this.started && this._bootInputs === null) this.captureBootSnapshot();
     this.started = true;
   }
 
@@ -757,6 +822,7 @@ export class EngineCore {
   exit(error?: string): void {
     if (this.closed) return;
     this.closed = true;
+    this.inFlightTools.clear();
     this.pending.clear();
     this.setQueue([]);
     this.limbo = false;
@@ -781,9 +847,20 @@ export class EngineCore {
     this.compactRequested = false;
     this._drainStoppedInTurn = false;
     this.activeToolUses.clear();
+    this.inFlightTools.clear();
     this.limbo = false;
     this.emitWaiting();
     this.setPhase(this.prompts.length ? 'waiting-user' : 'generating');
+  }
+
+  toolUseStart(toolUseId: string, rawName: string): void {
+    if (rawName) this.inFlightTools.set(toolUseId, rawName);
+    this.toolStart(toolUseId);
+  }
+
+  toolUseEnd(toolUseId: string): void {
+    this.inFlightTools.delete(toolUseId);
+    this.toolEnd(toolUseId);
   }
 
   toolStart(id: string): void {
@@ -792,6 +869,7 @@ export class EngineCore {
   }
 
   toolEnd(id: string): void {
+    this.inFlightTools.delete(id);
     if (!this.activeToolUses.delete(id)) return;
     if (this.activeToolUses.size || this.prompts.length) this.syncPhase();
     else this.setPhase('tool-boundary');
@@ -873,6 +951,7 @@ export class EngineCore {
     this.emitWaiting();
     this.buffer = [];
     this.activeToolUses.clear();
+    this.inFlightTools.clear();
     this._phase = null;
     this._phaseToolUseId = undefined;
     // S6：工具已返回的卡仍可确认，保留计时器、持久化记录与回应通道。

@@ -42,6 +42,9 @@ import {
   isCosyeeSkill,
   planHandoffMessage,
   isLockedTool,
+  isHostBlockedTool,
+  canonicalCosyeeToolName,
+  filterDisabledToolsForEngine,
 } from '@cosyee/shared';
 import { VaultCardStore } from '../vault/cards.js';
 import { abortSessionSecretWaiters } from '../vault/mcp.js';
@@ -92,7 +95,7 @@ import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt }
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
-import { ccTool } from '../engine/kit/toolNames.js';
+import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
 import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
 import { resolveCodexInfo } from '../delegate/codex.js';
 import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
@@ -645,16 +648,25 @@ function canRequest(r: MainEngine, subtype: string): boolean {
 function toolNamesOf(list: unknown, engine?: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  const source = engine === 'agy' || engine === 'pi' || engine === 'codex' ? engine : null;
+  const isNonClaude = engine === 'agy' || engine === 'pi' || engine === 'codex';
   for (const x of Array.isArray(list) ? list : []) {
-    if (typeof x !== 'string') continue;
-    const name = source ? ccTool(source, x, {}).name : x;
+    if (typeof x !== 'string' || !x) continue;
+    const name = isNonClaude ? canonicalCosyeeToolName(x) : x;
+    if (isNonClaude && isHostBlockedTool(name, engine)) continue;
     if (TOOL_NAME_RE.test(name) && !seen.has(name)) {
       seen.add(name);
       out.push(name);
     }
   }
   return out;
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  if (sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
 }
 
 /** 取 runner 的 initialize 响应；最多等 3 秒（不拖慢上下文采集），拿不到为 null */
@@ -783,6 +795,8 @@ export class Manager {
   private engineContext = new Map<string, { used: number; window: number }>();
   /** 会话最近一次 system/init 的内置工具名 */
   private initTools = new Map<string, string[]>();
+  /** initTools 对应的 (engine, model) 元数据，防止跨引擎/跨模型串用 */
+  private initToolsMeta = new Map<string, { engine: EngineId; model: string }>();
   /** 会话记录增量解析缓存（按文件 size + mtime 缓存工具加载方式与实时权重） */
   private toolLoadCache = new TranscriptToolLoadCache();
   /** MCP pending 重采：按会话的计时器与已重试次数 */
@@ -3934,7 +3948,7 @@ export class Manager {
       if (!agyPath) throw new Error('未安装 agy');
       runner = build(init => createAgyEngine(init, {
         onContext,
-        baseDeny: this.denyList(this.profileOf(id)),
+        baseDeny: this.denyForSession(id, this.profileOf(id), 'agy'),
         agyPath, accountDir: account.dir, nativeId: binding?.nativeId, onNativeId, onUsage,
         apiUrl: this.extraEnv?.().COSYEE_API_URL,
       }));
@@ -3943,7 +3957,7 @@ export class Manager {
       if (!info || !account.dir) throw new Error('Codex 不可用');
       runner = build(init => createCodexEngine(init, {
         onContext,
-        baseDeny: this.denyList(this.profileOf(id)),
+        baseDeny: this.denyForSession(id, this.profileOf(id), 'codex'),
         codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
       }));
     } else {
@@ -4085,8 +4099,15 @@ export class Manager {
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.tools)) {
             const list = toolNamesOf(ev.tools, runner.engine);
-            this.initTools.set(id, list);
-            if (list.length && (runner.engine ?? 'claude') === 'claude') this.tools?.setKnown?.(list);
+            if (list.length > 0) {
+              const eng = runner.engine ?? 'claude';
+              const model = typeof (ev as { model?: unknown }).model === 'string'
+                ? String((ev as { model?: unknown }).model)
+                : (runner.config?.model ?? this.configs?.get(id)?.model ?? '');
+              this.initTools.set(id, list);
+              this.initToolsMeta.set(id, { engine: eng, model });
+              if (eng === 'claude') this.tools?.setKnown?.(list);
+            }
           }
           this.autoTitle.observe(runner, cwd, e);
           // 一条完整的 assistant / user(tool_result) 消息落地后，上下文用量就变了：节流刷新，让右侧面板实时更新
@@ -4388,14 +4409,47 @@ export class Manager {
     return list.length ? { permissions: { deny: list } } : {};
   }
 
+  /** 按 (engine, model) 校验并返回缓存的非空 initTools；不匹配时返回 null */
+  private cachedInitTools(sessionId: string, engine: EngineId, model: string): string[] | null {
+    const list = this.initTools.get(sessionId);
+    if (!list?.length) return null;
+    const meta = this.initToolsMeta.get(sessionId);
+    if (meta) {
+      if (meta.engine !== engine) return null;
+      if (model && meta.model && meta.model !== model) return null;
+    }
+    return list;
+  }
+
+  /** 解析指定会话当前已知工具集合（用于过滤跨引擎外部 MCP 与原生工具） */
+  private knownToolsSetForSession(sessionId: string, engine: EngineId): ReadonlySet<string> | undefined {
+    const r = this.runners.get(sessionId);
+    const model = r?.config?.model ?? this.configs?.get(sessionId)?.model ?? '';
+    const cached = this.cachedInitTools(sessionId, engine, model);
+    const boot = r?.bootTools;
+    if (engine === 'claude') {
+      const list = cached ?? this.tools?.known?.();
+      if (!list?.length && !boot?.length) return undefined;
+      return new Set([...(list ?? []), ...(boot ?? [])]);
+    }
+    const base = staticSessionTools(engine, model, { vaultEnabled: !!this.vault });
+    return new Set([...base, ...(cached ?? []), ...(boot ?? [])]);
+  }
+
   /**
-   * 该会话实际下发的 permissions.deny：用户停用的工具，加上 CodeBuddy 网关主会话的 WebSearch。
+   * 该会话实际下发的 permissions.deny：按引擎过滤后的停用工具，加上 Claude 原生关闭的智能体与 CodeBuddy 网关主会话的 WebSearch。
    * CodeBuddy 网关不支持服务端 WebSearch（请求里会原样回一段伪装的 web_search 文本，没有任何结果），
    * 停用它让模型改用 WebFetch，而不是「看起来搜过其实没搜」。
    */
-  private denyForSession(sessionId: string, profile?: ToolProfile): string[] {
-    const list = this.denyList(profile ?? this.profileOf(sessionId));
-    if (!list.includes('WebSearch') && this.isCodeBuddySession(sessionId)) list.push('WebSearch');
+  private denyForSession(sessionId: string, profile?: ToolProfile, engineOverride?: EngineId): string[] {
+    const prof = profile ?? this.profileOf(sessionId);
+    const engine = engineOverride ?? this.runners.get(sessionId)?.engine ?? this.engineIdOf(sessionId);
+    const known = this.knownToolsSetForSession(sessionId, engine);
+    const tools = filterDisabledToolsForEngine(prof.disabledTools, engine, known);
+    const list = engine === 'claude'
+      ? [...tools, ...prof.disabledAgents.native.map((a) => `Agent(${a})`)]
+      : [...tools];
+    if (engine === 'claude' && !list.includes('WebSearch') && this.isCodeBuddySession(sessionId)) list.push('WebSearch');
     return list;
   }
 
@@ -4415,16 +4469,37 @@ export class Manager {
   }
 
   /**
+   * 合并非 Claude 引擎的可见工具列表（原生 + 宿主桥 + 已知外部 MCP），去重、排除宿主封禁项，
+   * 并保证含 delegate 时补齐 4 项委派从属工具以便界面归组。
+   */
+  private resolveEngineTools(engine: EngineId, model: string, observed?: readonly string[] | null, bootTools?: readonly string[] | null): string[] {
+    const base = observed?.length
+      ? [...staticEngineTools(engine, model), ...observed]
+      : staticSessionTools(engine, model, { vaultEnabled: !!this.vault });
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw: string): void => {
+      if (!raw) return;
+      const name = canonicalCosyeeToolName(raw);
+      if (isHostBlockedTool(name, engine) || seen.has(name)) return;
+      seen.add(name);
+      out.push(name);
+    };
+    for (const n of base) add(n);
+    for (const n of bootTools ?? []) add(n);
+    if (seen.has(DELEGATE_TOOL_NAME)) {
+      for (const aux of DELEGATE_AUX_TOOL_NAMES) add(aux);
+    }
+    return out;
+  }
+
+  /**
    * 采集上下文：get_context_usage 为主，get_settings（只取 effective.skillOverrides）与 mcp_status 失败时忽略。
    * get_settings 的其余内容含个人信息，这里不保留。
    */
   private async fetchContext(r: MainEngine): Promise<ContextUsage> {
     const engine = r.engine ?? this.engineIdOf(r.sessionId);
-    // 仅 Claude 支持按会话停用/管理内置工具；非 Claude 引擎工具列表保持只读（toolsManaged: false），不套用 Claude 停用名单与 known()：
-    // - agy：ACP 不暴露原生内置工具清单，仅上报本会话实际注册并放行的 Cosyee 桥工具；
-    // - pi：由 Pi 扩展经 initInfo / system/init 上报真实可用工具（原生 + 桥工具），不走工具开关管理；
-    // - codex：由 Codex 引擎经 initInfo / system/init 上报原生映射工具与桥工具，不走工具开关管理。
-    const toolsManaged = engine === 'claude';
+    const model = r.config?.model ?? this.configs?.get(r.sessionId)?.model ?? '';
     const cached = this.engineContext.get(r.sessionId);
     const cachedRaw = cached ? {
       totalTokens: cached.used,
@@ -4458,7 +4533,16 @@ export class Manager {
     const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
     const newSkills = this.skills ? this.newSkillNames(r.sessionId, r.cwd, this.skills.get(), disk ?? []) : null;
     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
-    const runningMode = hasSubagents ? r.runningSubagent(this.denyForSession(r.sessionId, sessionProfile)) : null;
+    const runningMode = hasSubagents ? r.runningSubagent(this.denyForSession(r.sessionId, sessionProfile, engine)) : null;
+    const observedTools = init?.tools?.length ? init.tools : this.cachedInitTools(r.sessionId, engine, model);
+    const resolvedTools = engine === 'claude'
+      ? (this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null)
+      : this.resolveEngineTools(engine, model, observedTools, r.bootTools);
+    const knownSet = resolvedTools ? new Set(resolvedTools) : undefined;
+    const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
+    const liveDisabled = Array.isArray(r.liveDisabled)
+      ? filterDisabledToolsForEngine(r.liveDisabled, engine, knownSet)
+      : null;
     const usage = toContextUsage(raw, Date.now(), {
       initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
       overrides: eff && typeof eff === 'object' ? (eff as Record<string, unknown>) : null,
@@ -4469,15 +4553,13 @@ export class Manager {
       hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
       newSkills,
       mcpStatus: mcp,
-      disabledTools: toolsManaged && hasTools ? [...cur.profile.disabledTools] : null,
+      disabledTools,
       disabledAgents: hasAgents
         ? { native: [...cur.profile.disabledAgents.native], delegate: [...cur.profile.disabledAgents.delegate] }
         : null,
       sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
       nativeAgents: runningMode !== null ? runningMode === 'native' : null,
-      tools: toolsManaged
-        ? (this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null)
-        : (init?.tools ?? this.initTools.get(r.sessionId) ?? []),
+      tools: resolvedTools,
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
       idleCompact: this.idleCompactSettings(),
@@ -4485,11 +4567,22 @@ export class Manager {
       agentDescriptions: desc.agents,
       sessionToolLoad,
       cachedDeferredTools: this.tools?.knownDeferred?.() ?? null,
-      liveDisabled: Array.isArray(r.liveDisabled) ? r.liveDisabled : null,
+      liveDisabled,
       resetPending: r.resetPending === true,
       learnedToolTokens: this.learnedToolTokens.get(r.sessionId) ?? null,
     });
-    if (!toolsManaged) usage.toolsManaged = false;
+    if (r.bootTools?.length) usage.bootTools = [...r.bootTools];
+    if (r.runningTools?.length) usage.runningTools = [...r.runningTools];
+    if (r.gateAlert) usage.toolGateAlert = r.gateAlert;
+    usage.toolTokensKnown = engine === 'claude';
+    usage.toolCatalog = buildToolCatalog({
+      engine,
+      model,
+      tools: usage.tools ?? [],
+      disabledTools: usage.disabledTools ?? [],
+      bootTools: r.bootTools,
+      liveDisabled: liveDisabled ?? [],
+    });
     if (usage.mcpTools.length > 0) {
       let learned = this.learnedToolTokens.get(r.sessionId);
       if (!learned) this.learnedToolTokens.set(r.sessionId, (learned = new Map()));
@@ -4737,7 +4830,86 @@ export class Manager {
     return p;
   }
 
+  /** 非 Claude 引擎冷启动时免拉 CLI 进程：直接基于最近非空缓存 initTools 或静态目录组装上下文 */
+  private buildStaticEngineContext(id: string, cwd: string, engine: EngineId): ContextUsage {
+    const model = this.configs?.get(id)?.model ?? '';
+    const cached = this.engineContext.get(id);
+    const cachedRaw = cached ? {
+      totalTokens: cached.used,
+      maxTokens: cached.window,
+      percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
+    } : {};
+    const disk = this.scanDiskSkills(id, cwd);
+    const synced = new Set(this.scanSyncedSkills(id).keys());
+    const skillsDesc = new Map<string, string>();
+    for (const d of disk ?? []) {
+      const text = skillDescription(d.dir);
+      if (text) skillsDesc.set(d.name, text);
+    }
+    let agentsDesc = new Map<string, string>();
+    try {
+      agentsDesc = listDiskAgentDescriptions(this.accounts?.resolve(id)?.dir ?? baseClaudeHome(), cwd);
+    } catch { /* ignore */ }
+    const cur = this.profiles.current();
+    const sessionProfileId = this.profileIdOf(id);
+    const sessionProfile = this.profiles.get(sessionProfileId);
+    const hasTools = !!(this.tools || this.customProfiles);
+    const hasAgents = !!(this.tools?.agents || this.customProfiles);
+    const hasSubagents = !!(this.subagents || this.customProfiles);
+    const modes = this.skills ? this.skillModes(id, cwd) : null;
+    const newSkills = this.skills ? this.newSkillNames(id, cwd, this.skills.get(), disk ?? []) : null;
+    const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
+    const observedTools = this.cachedInitTools(id, engine, model);
+    const resolvedTools = this.resolveEngineTools(engine, model, observedTools);
+    const knownSet = new Set(resolvedTools);
+    const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
+    const runningMode = hasSubagents ? this.effectiveSubagentOf(sessionProfile).effective : null;
+    const usage = toContextUsage(cachedRaw, Date.now(), {
+      initSkills: this.initSkills.get(id) ?? this.initSkillsByCwd.get(cwd) ?? null,
+      cosyeeOverrides: modes,
+      diskSkills: disk,
+      syncedSkills: synced,
+      hidden: [...this.hiddenSkills(disk), ...UNUSABLE_CLOUD_SKILL_NAMES, ...bundledHidden],
+      hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
+      newSkills,
+      disabledTools,
+      disabledAgents: hasAgents
+        ? { native: [...cur.profile.disabledAgents.native], delegate: [...cur.profile.disabledAgents.delegate] }
+        : null,
+      sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
+      nativeAgents: runningMode !== null ? runningMode === 'native' : null,
+      tools: resolvedTools,
+      slashCommands: this.initSlash.get(id) ?? this.initSlashByCwd.get(cwd) ?? null,
+      compactWindow: this.compactWindow?.get() ?? null,
+      idleCompact: this.idleCompactSettings(),
+      skillDescriptions: skillsDesc,
+      agentDescriptions: agentsDesc,
+    });
+    usage.toolTokensKnown = false;
+    usage.toolCatalog = buildToolCatalog({
+      engine,
+      model,
+      tools: usage.tools ?? [],
+      disabledTools: usage.disabledTools ?? [],
+    });
+    if (sessionProfileId !== cur.id) usage.profileStale = true;
+    this.contextCache.set(id, usage);
+    this.emit(id, { t: 'context', sessionId: id, usage });
+    return usage;
+  }
+
   private async probeContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
+    const engine = this.engineIdOf(id);
+    if (engine !== 'claude') {
+      const existing = this.runners.get(id);
+      if (existing?.alive) return this.fetchContext(existing);
+      const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
+      if (!cwd) throw new HttpError(404, '会话不存在');
+      const loc = await this.sessions.locate(id, cwd);
+      if (!loc && !draft) throw new HttpError(404, '会话不存在');
+      this.cwdOf.set(id, cwd);
+      return this.buildStaticEngineContext(id, cwd, engine);
+    }
     let probe: MainEngine;
     try {
       probe = await this.startProbe(id, cwdHint, draft);
@@ -4857,6 +5029,9 @@ export class Manager {
         }
         if (isLockedTool(name) && !enabled) {
           throw new HttpError(400, `${name} 是锁定的必需工具，不能停用`);
+        }
+        if (isHostBlockedTool(name) && !enabled) {
+          throw new HttpError(400, `${name} 已被宿主封禁，不能修改`);
         }
         tools[name] = enabled;
       }
@@ -5025,6 +5200,23 @@ export class Manager {
     const clean = this.validateToolProfilePatch(patch);
     const run = async (): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: Record<SubagentMode, string[]> }> => {
       const hadStale = this.hasStaleRunner();
+      // 记录提交前每个存活 runner 的生效快照，用于精确判断是否需要 liveApply
+      const prevRunnerProfiles = new Map<string, ToolProfile>();
+      for (const r of this.runners.values()) {
+        if (!r.alive) continue;
+        const pid = r.profileId ?? this.profileIdOf(r.sessionId);
+        prevRunnerProfiles.set(r.sessionId, this.profiles.get(pid));
+      }
+      // apply 为 session / new 时，先锁定其他未显式绑定的非草稿存活 runner，防止被新 currentProfile 或 GC 污染
+      if (apply === 'session' || apply === 'new') {
+        for (const r of this.runners.values()) {
+          if (!r.alive || this.drafts.has(r.sessionId)) continue;
+          if (apply === 'session' && r.sessionId === sessionId) continue;
+          if (!this.profiles.isBound(r.sessionId)) {
+            this.profiles.bind(r.sessionId, r.profileId ?? this.profileIdOf(r.sessionId));
+          }
+        }
+      }
       const { id: newId, profile: current } = this.profiles.commit(clean, apply, sessionId);
       this.mirrorCurrentProfile();
 
@@ -5039,7 +5231,21 @@ export class Manager {
               })();
 
       if (targets.length > 0) {
-        await Promise.all(targets.map((r) => r.liveApply(this.denyForSession(r.sessionId, current), newId)));
+        await Promise.all(targets.map(async (r) => {
+          const prevProf = prevRunnerProfiles.get(r.sessionId) ?? current;
+          const prevDeny = this.denyForSession(r.sessionId, prevProf, r.engine);
+          const nextDeny = this.denyForSession(r.sessionId, current, r.engine);
+          const effectiveUnchanged =
+            sameStringSet(prevDeny, nextDeny) &&
+            sameStringSet(prevProf.disabledAgents.native, current.disabledAgents.native) &&
+            sameStringSet(prevProf.disabledAgents.delegate, current.disabledAgents.delegate) &&
+            JSON.stringify(prevProf.subagents) === JSON.stringify(current.subagents);
+          if (effectiveUnchanged) {
+            r.profileId = newId;
+            return;
+          }
+          await r.liveApply(nextDeny, newId);
+        }));
       }
 
       // 刷新有订阅者的会话上下文（有存活进程重采，无进程直接改缓存）
@@ -5059,11 +5265,23 @@ export class Manager {
         if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
         const pid = this.profileIdOf(id);
         const prof = this.profiles.get(pid);
+        const eng = this.engineIdOf(id);
+        const filteredDisabled = filterDisabledToolsForEngine(current.disabledTools, eng, usage.tools ? new Set(usage.tools) : undefined);
         const next: ContextUsage = {
           ...usage,
-          ...(hasTools ? { disabledTools: [...current.disabledTools] } : {}),
+          ...(hasTools ? { disabledTools: filteredDisabled } : {}),
           ...(hasAgents ? { disabledAgents: cloneDisabledAgents(current.disabledAgents) } : {}),
           ...(hasSubagents ? { nativeAgents: this.effectiveSubagentOf(prof).effective === 'native' } : {}),
+          ...(usage.toolCatalog
+            ? {
+                toolCatalog: buildToolCatalog({
+                  engine: eng,
+                  model: this.configs?.get(id)?.model,
+                  tools: usage.tools ?? [],
+                  disabledTools: filteredDisabled,
+                }),
+              }
+            : {}),
         };
         if (pid !== newId) next.profileStale = true;
         else delete next.profileStale;
@@ -6246,6 +6464,7 @@ export class Manager {
     this.initSkills.delete(id);
     this.initSlash.delete(id);
     this.initTools.delete(id);
+    this.initToolsMeta.delete(id);
     this.engineContext.delete(id);
     this.advisors.delete(id);
     this.idleWatch.forget(id);
@@ -6812,6 +7031,7 @@ export class Manager {
     this.initSlash.clear();
     this.initSlashByCwd.clear();
     this.initTools.clear();
+    this.initToolsMeta.clear();
     this.engineContext.clear();
     this.advisors.clear();
     this.idleWatch.forgetAll();
@@ -6849,6 +7069,7 @@ export class Manager {
       this.initSkills.delete(id);
       this.initSlash.delete(id);
       this.initTools.delete(id);
+      this.initToolsMeta.delete(id);
       this.engineContext.delete(id);
       this.advisors.delete(id);
       this.idleWatch.forget(id);

@@ -1,13 +1,30 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { isHostBlockedTool } from '@cosyee/shared';
 import type { Json } from '../../transcript.js';
 import { ccTool } from '../kit/toolNames.js';
 import { SearchStreak } from '../../claude/searchStreak.js';
 import { searchStreakReminder } from '../../delegate/texts.js';
 
 export function denyNative(name: string) {
-  if (/^(invoke|define)_subagent$/.test(name)) return 'Use mcp_cosyee_delegate instead.';
-  if (/^(exit_plan_mode|enter_plan_mode|submit_plan)$/.test(name)) return 'Submit your plan via the mcp_cosyee_ExitPlanMode tool.';
+  if (!isHostBlockedTool(name, 'agy')) return undefined;
+  if (name === 'enter_plan_mode') return 'Use mcp_cosyee_EnterPlanMode instead.';
+  if (name === 'exit_plan_mode' || name === 'submit_plan') {
+    return 'Submit your plan via the mcp_cosyee_ExitPlanMode tool.';
+  }
+  return 'Use mcp_cosyee_delegate instead.';
+}
+
+function unwrapLazyCosyeeCall(name: string, input: Json): { name: string; input: Json } {
+  if (name !== 'call_mcp_tool' || !input || typeof input !== 'object') return { name, input };
+  const server = input.ServerName ?? input.serverName ?? input.server_name;
+  const tool = input.ToolName ?? input.toolName ?? input.tool_name;
+  if (server !== 'cosyee' || typeof tool !== 'string' || !tool.trim()) return { name, input };
+  let args = input.Arguments ?? input.arguments ?? {};
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { args = {}; }
+  }
+  return { name: 'mcp_cosyee_' + tool.trim(), input: args && typeof args === 'object' ? args : {} };
 }
 
 export class MainHooks {
@@ -25,7 +42,8 @@ export class MainHooks {
 
   constructor(private token: string, private reminders: () => { id: string; text: string }[],
     private gate: (name: string, input: Json) => string | undefined,
-    private injected: (text: string) => void) {}
+    private injected: (text: string) => void,
+    private onHealthy?: () => void) {}
 
   async listen() {
     this.server.listen(0, '127.0.0.1');
@@ -41,11 +59,13 @@ export class MainHooks {
   }
 
   private handle(p: Json) {
-    const name = p.toolCall?.name ?? p.toolName ?? p.tool_name ?? '';
-    const input = p.toolCall?.args ?? p.toolInput ?? p.tool_input ?? {};
+    this.onHealthy?.();
+    const rawName = p.toolCall?.name ?? p.toolName ?? p.tool_name ?? '';
+    const rawInput = p.toolCall?.args ?? p.toolInput ?? p.tool_input ?? {};
     switch (p.hookEventName) {
       case 'PreToolUse': {
-        const reason = denyNative(name) ?? this.gate(name, input);
+        const target = unwrapLazyCosyeeCall(rawName, rawInput);
+        const reason = denyNative(rawName) ?? this.gate(target.name, target.input);
         return reason ? { decision: 'deny', reason } : { decision: 'allow' };
       }
       case 'PreInvocation': {
@@ -59,9 +79,9 @@ export class MainHooks {
         return injectSteps.length ? { injectSteps } : {};
       }
       case 'PostToolUse': {
-        const tool = ccTool('agy', name, input);
-        if (name === 'grep_search') tool.name = 'Grep';
-        if (name === 'find_by_name') tool.name = 'Glob';
+        const tool = ccTool('agy', rawName, rawInput);
+        if (rawName === 'grep_search') tool.name = 'Grep';
+        if (rawName === 'find_by_name') tool.name = 'Glob';
         const hit = this.streak.record([tool]);
         const result = p.toolResult ?? p.toolResponse ?? p.result;
         if (hit && result != null) {

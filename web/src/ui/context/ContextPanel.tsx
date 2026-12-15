@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import {
   BUILTIN_PRICES, compareSkills,
   type AccountEntry, type CachePoint, type CliModelCost, type CompactMark, type ContextMcpServer, type ContextSkill, type ContextUsage, type EvolveSummary, type PriceTable,
-  type SessionUsage, type SkillMode, type SubagentCost, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
+  type SessionUsage, type SkillMode, type SubagentCost, type ToolCatalogEntry, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { viewportBounds } from '../layout/viewport';
@@ -22,7 +22,7 @@ import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel'
 import { EvolveSection } from '../evolve/EvolveSection';
 import { SpeechSection } from '../speech/SpeechSection';
 import { toolInfo } from './toolCatalog';
-import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isLockedTool } from '@cosyee/shared';
+import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isFixedBuiltinTool, isHostBlockedTool, isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
 import { useActivitySummary } from '../../core/activitySummary';
 import {
@@ -292,12 +292,18 @@ export const ContextPanel = memo(function ContextPanel({
 
   // Cosyee 自带的 MCP 服务器不在这里列：它的工具（delegate 等）归到「工具」一节，按工具开关
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
-  // 本会话收到过 init 就用它；没收到（探测进程不发消息 / 页面重开错过了 init）用服务端记下的
+  // 本会话收到过 init 就用它；非 Claude 引擎服务端 usage.tools 已按真实原生名 + 桥目录对齐，优先取 usage.tools 避免混入旧折叠别名
   const toolsManaged = usage.toolsManaged !== false;
-  const activeInitTools = toolsManaged ? (tools?.length ? tools : usage.tools) : (usage.tools ?? tools);
+  const tokensKnown = usage.toolTokensKnown !== false;
+  const activeInitTools = !tokensKnown
+    ? (usage.tools?.length ? usage.tools : tools)
+    : toolsManaged ? (tools?.length ? tools : usage.tools) : (usage.tools ?? tools);
   const toolList = toolRows(activeInitTools, usage.disabledTools, toolsManaged);
   const toolTok = toolTokenSummary(usage);
   const toolTokOf = new Map((usage.toolTokens ?? []).map((t) => [t.name, t]));
+  const liveDisabledSet = new Set(usage.liveDisabled ?? []);
+  const bootToolSet = usage.bootTools ? new Set(usage.bootTools) : null;
+  const runningToolSet = new Set(usage.runningTools ?? []);
   const toolGroups = usage.toolLoad ? groupToolRows(toolList, usage.toolLoad) : null;
   // Cosyee 自带工具（mcp__cosyee__*）挂在 cosyee 这台 MCP 服务器下：定义原文与 token 从那里取
   const cosyeeDefs = new Map<string, ContextMcpServer['tools'][number]>(
@@ -471,10 +477,14 @@ export const ContextPanel = memo(function ContextPanel({
               total={toolList.length}
               off={offCount}
               tokens={toolTok}
+              tokensKnown={tokensKnown}
               session={sessionCalls}
               all={allCalls}
               sessions={toolStats?.sessions ?? 0}
             />}
+            {toolsManaged && usage.toolGateAlert && (
+              <p className="cz-ctx__note cz-ctx__note--alert" role="alert">{usage.toolGateAlert}</p>
+            )}
             {toolsManaged && usage.resetPending && (
               <p className="cz-ctx__note cz-ctx__note--pending" role="status">部分修改将在下次压缩后重建会话时生效</p>
             )}
@@ -485,7 +495,12 @@ export const ContextPanel = memo(function ContextPanel({
                     key={g.load}
                     group={g}
                     toolLoad={usage.toolLoad}
+                    toolCatalog={usage.toolCatalog}
                     toolTokOf={toolTokOf}
+                    tokensKnown={tokensKnown}
+                    liveDisabledSet={liveDisabledSet}
+                    bootToolSet={bootToolSet}
+                    runningToolSet={runningToolSet}
                     cosyeeDefs={cosyeeDefs}
                     delegateAux={delegateAux}
                     callCounts={callCounts}
@@ -505,7 +520,12 @@ export const ContextPanel = memo(function ContextPanel({
                     calls={callsOf(callCounts, t.name)}
                     total={allCounts ? totalCallsOf(allCounts, t.name) : null}
                     tokens={toolTokOf.get(t.name)}
+                    tokensKnown={tokensKnown}
                     loadEntry={usage.toolLoad?.[t.name]}
+                    catalogEntry={usage.toolCatalog?.[t.name]}
+                    liveBlocked={liveDisabledSet.has(t.name)}
+                    bootLoaded={bootToolSet ? bootToolSet.has(t.name) : undefined}
+                    running={runningToolSet.has(t.name)}
                     def={cosyeeDefs.get(t.name)}
                     auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
                     pending={pendingTools.has(t.name)}
@@ -518,7 +538,7 @@ export const ContextPanel = memo(function ContextPanel({
           </Fold>
 
           {/* 可展开：MCP（按服务器开关，点名字展开工具） */}
-          {showClaudeControls && <Collapsible
+          {(showClaudeControls || servers.length > 0) && <Collapsible
             title="MCP"
             icon="tool-mcp"
             count={servers.length}
@@ -535,7 +555,7 @@ export const ContextPanel = memo(function ContextPanel({
             onToggle={() => folds.toggle('mcp')}
           >
             {servers.map((s) => (
-              <McpRow key={s.name} server={s} busy={mcpBusy} onToggle={onMcpToggle} />
+              <McpRow key={s.name} server={s} busy={mcpBusy} onToggle={showClaudeControls ? onMcpToggle : undefined} />
             ))}
           </Collapsible>}
 
@@ -570,7 +590,7 @@ export const ContextPanel = memo(function ContextPanel({
               </span>
             </p>
             <p className="cz-ctx__draft-hint">
-              仅新会话：已开的会话不变。立即生效：马上拦截调用，下次压缩后释放占用。
+              仅新会话：已开的会话不变。仅本会话 / 所有会话：马上拦截调用，下次压缩后释放占用。
               {toolDraft.hasEnable && "重新启用的工具、切换的子代理模式，要等会话下次压缩重建后才生效。"}
             </p>
             <div className="cz-ctx__draft-acts">
@@ -582,6 +602,16 @@ export const ContextPanel = memo(function ContextPanel({
               >
                 仅新会话
               </GhostButton>
+              {sessionId && (
+                <GhostButton
+                  className="cz-ctx__draft-btn"
+                  disabled={toolDraft.busy}
+                  title="只对当前会话立即生效，其他已开的会话保持不变"
+                  onClick={() => toolDraft.onCommit("session")}
+                >
+                  仅本会话
+                </GhostButton>
+              )}
               <GhostButton
                 className="cz-ctx__draft-btn is-primary"
                 disabled={toolDraft.busy}
@@ -1413,18 +1443,20 @@ function toolTokenSummary(usage: ContextUsage): { resident: number | null; defer
  * 条下一行淡色摘要（常驻 · 懒加载 · 本会话 · 累计）。
  */
 function ToolStats({
-  total, off, tokens, session, all, sessions,
+  total, off, tokens, tokensKnown = true, session, all, sessions,
 }: {
   total: number;
   off: number;
   /** 常驻 / 懒加载的定义占用（CLI 精确合计）；取不到的为 null */
   tokens: { resident: number | null; deferred: number | null };
+  /** 当前引擎是否提供工具定义的 token 明细 */
+  tokensKnown?: boolean;
   session: number;
   /** 所有会话累计；取不到为 null */
   all: number | null;
   sessions: number;
 }) {
-  // 两组：定义占用（常驻 · 懒加载）与调用次数（本会话 · 累计）。组内整组不换行，
+  // 两组：定义占用（常驻 · 懒加载 / 占用未知）与调用次数（本会话 · 累计）。组内整组不换行，
   // 组间只留空隙不放分隔点，换行时行首行尾都不会挂着孤立的「·」
   const tokParts: ReactNode[] = [];
   const callParts: ReactNode[] = [];
@@ -1439,6 +1471,13 @@ function ToolStats({
     tokParts.push(
       <span key="d" title="平时只列名字（几乎不占上下文），模型用 ToolSearch 加载后才放入完整定义（CLI 精确合计）">
         懒加载 <b>{formatTokens(tokens.deferred)}</b>
+      </span>,
+    );
+  }
+  if (tokParts.length === 0 && !tokensKnown) {
+    tokParts.push(
+      <span key="u" title="当前 CLI 协议不报告单个工具定义的精确 token 占用">
+        定义占用未知
       </span>,
     );
   }
@@ -1507,13 +1546,18 @@ const TOOL_GROUP_META: Record<ToolLoadClass, { title: string; tip: string }> = {
 };
 
 function ToolGroupSection({
-  group, toolLoad, toolTokOf, cosyeeDefs, delegateAux, callCounts, allCounts, pendingTools, onToggle, onOpen,
+  group, toolLoad, toolCatalog, toolTokOf, tokensKnown, liveDisabledSet, bootToolSet, runningToolSet, cosyeeDefs, delegateAux, callCounts, allCounts, pendingTools, onToggle, onOpen,
 }: {
   group: ToolGroup;
   /** 草稿里改过、尚未生效的工具名 */
   pendingTools?: ReadonlySet<string>;
   toolLoad: Readonly<Record<string, ToolLoadEntry>> | undefined;
+  toolCatalog?: Readonly<Record<string, ToolCatalogEntry>>;
   toolTokOf: ReadonlyMap<string, ToolTokenEntry>;
+  tokensKnown?: boolean;
+  liveDisabledSet?: ReadonlySet<string>;
+  bootToolSet?: ReadonlySet<string> | null;
+  runningToolSet?: ReadonlySet<string>;
   cosyeeDefs: ReadonlyMap<string, ContextMcpServer['tools'][number]>;
   delegateAux: readonly DelegateAuxItem[];
   callCounts: ReadonlyMap<string, ToolCalls>;
@@ -1621,7 +1665,12 @@ function ToolGroupSection({
               calls={callsOf(callCounts, t.name)}
               total={allCounts ? totalCallsOf(allCounts, t.name) : null}
               tokens={toolTokOf.get(t.name)}
+              tokensKnown={tokensKnown}
               loadEntry={toolLoad?.[t.name]}
+              catalogEntry={toolCatalog?.[t.name]}
+              liveBlocked={liveDisabledSet?.has(t.name)}
+              bootLoaded={bootToolSet ? bootToolSet.has(t.name) : undefined}
+              running={runningToolSet?.has(t.name)}
               def={cosyeeDefs.get(t.name)}
               auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
               pending={pendingTools?.has(t.name)}
@@ -1640,8 +1689,19 @@ function formatCount(n: number): string {
   return n < 10_000 ? String(n) : formatTokens(n);
 }
 
+function toolSourceLabel(name: string, source?: string): string | null {
+  if (source === 'native') return 'CLI 原生';
+  if (source === 'builtin') return 'CLI 固定内置';
+  if (source === 'hosted') return 'Cosyee 宿主';
+  if (source === 'mcp:cosyee' || isCosyeeTool(name)) return 'Cosyee 宿主桥';
+  if (source?.startsWith('mcp:')) return `MCP · ${source.slice(4)}`;
+  const m = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (m) return `MCP · ${m[1]}`;
+  return null;
+}
+
 function ToolItem({
-  tool, calls, total, tokens, loadEntry, def, auxTools, pending, onToggle, onOpen,
+  tool, calls, total, tokens, tokensKnown = true, loadEntry, catalogEntry, liveBlocked = false, bootLoaded, running = false, def, auxTools, pending, onToggle, onOpen,
 }: {
   tool: ToolRow;
   /** 草稿里改过、尚未生效：加黄色描边与角点 */
@@ -1651,7 +1711,15 @@ function ToolItem({
   /** 所有会话累计；取不到为 null */
   total: number | null;
   tokens?: ToolTokenEntry;
+  tokensKnown?: boolean;
   loadEntry?: ToolLoadEntry;
+  catalogEntry?: ToolCatalogEntry;
+  /** 当前进程启动时已声明该工具，但运行期被实时停用拦截 */
+  liveBlocked?: boolean;
+  /** 当前存活进程启动时是否加载了该工具定义（无存活进程时为 undefined） */
+  bootLoaded?: boolean;
+  /** 当前是否有正在执行中的该工具调用 */
+  running?: boolean;
   /** Cosyee 自带工具：cosyee MCP 服务器报告的定义原文与 token */
   def?: { tokens: number | null; description?: string };
   /** 仅 mcp__cosyee__delegate：随它一起启停的配套辅助工具 */
@@ -1663,17 +1731,23 @@ function ToolItem({
   const info = toolInfo(tool.name);
   const label = toolLabel(tool.name);
   const hasAux = tool.name === DELEGATE_TOOL && !!auxTools && auxTools.length > 0;
-  const isInactive = tokens?.inactive === true;
+  const hostBlocked = catalogEntry?.lockedReason === 'host_blocked' || isHostBlockedTool(tool.name);
+  const fixedBuiltin = !hostBlocked && (catalogEntry?.lockedReason === 'fixed_builtin' || isFixedBuiltinTool(tool.name));
+  const isInactive = !hostBlocked && (tokens?.inactive === true || (!tool.enabled && (liveBlocked || bootLoaded === true)));
+  const isReleased = !hostBlocked && !tool.enabled && !isInactive && bootLoaded === false;
+  const isAwaitBoot = !hostBlocked && tool.enabled && bootLoaded === false;
+  const isRegisteredIdle = !hostBlocked && tool.enabled && !isAwaitBoot && catalogEntry?.active === false;
   const tok = tool.enabled || isInactive ? (tokens?.tokens ?? def?.tokens ?? null) : null;
   const isDeferred = loadEntry ? loadEntry.load === 'deferred' : !!tokens?.deferred;
   const isLoaded = tool.enabled && isDeferred && (loadEntry?.loaded === true || tokens?.loaded === true);
   const isEstimated = tokens?.estimated === true;
-  // 锁定的必需工具：不能停用（万一旧配置里是停用状态，仍允许点击重新启用）
-  const locked = isLockedTool(tool.name) && tool.enabled;
-  const canToggle = !!onToggle && !locked;
+  // 锁定的必需工具 / CLI 固定内置 / 宿主接管：不能切换（万一必需工具在旧配置里是停用状态，仍允许点击重新启用）
+  const locked = hostBlocked || ((catalogEntry?.lockedReason === 'essential' || fixedBuiltin || isLockedTool(tool.name)) && tool.enabled);
+  const canToggle = !!onToggle && !locked && !hostBlocked;
+  const sourceLabel = toolSourceLabel(tool.name, catalogEntry?.source);
   const tipTokText =
     tok === null
-      ? null
+      ? (!tokensKnown && (tool.enabled || isInactive) && !isAwaitBoot ? '占用未知' : null)
       : isDeferred
         ? isEstimated
           ? `懒加载，定义约 ${tok.toLocaleString()} token（未加载时只占名字）`
@@ -1681,10 +1755,20 @@ function ToolItem({
         : isEstimated
           ? `约 ${tok.toLocaleString()} token（按定义长度从 CLI 合计中分摊的估算）`
           : `占 ${formatTokens(tok)} token`;
-  const baseState = tool.enabled
-    ? `${isLoaded ? '启用，本会话已加载' : '启用'}${locked ? '，已锁定' : ''}`
-    : isInactive ? '已停用，压缩后释放' : '已停用';
-  const state = pending ? `${baseState}，修改未生效` : baseState;
+  const lockLabel = hostBlocked ? '宿主已接管' : fixedBuiltin ? 'CLI 固定内置' : '已锁定';
+  const baseState = hostBlocked
+    ? '宿主已接管（禁用）'
+    : tool.enabled
+      ? isAwaitBoot
+        ? '待启用，压缩重建后加载'
+        : `${isLoaded ? '启用，本会话已加载' : isRegisteredIdle ? '已注册，按需激活' : '启用'}${locked ? `，${lockLabel}` : ''}`
+      : isInactive
+        ? '已停用，压缩后释放'
+        : isReleased
+          ? '已停用，定义已释放'
+          : '已停用';
+  const stateWithRun = running ? `${baseState}，调用执行中` : baseState;
+  const state = pending ? `${stateWithRun}，修改未生效` : stateWithRun;
   const hint = [canToggle && `点击${tool.enabled ? '停用' : '启用'}`, onOpen && '右键或长按查看详情与调用记录'].filter(Boolean).join('，');
   const press = useLongPress((el) => {
     tip.hide();
@@ -1693,15 +1777,26 @@ function ToolItem({
   const tip = useRowTip<HTMLButtonElement>(() => (
     <>
       <div className='cz-ctx__tip-name'>{label}</div>
-      <div className='cz-ctx__tip-purpose'>{info?.purpose ?? genericToolPurpose(tool.name)}</div>
+      <div className='cz-ctx__tip-purpose'>{catalogEntry?.description ?? info?.purpose ?? def?.description ?? genericToolPurpose(tool.name, catalogEntry?.source)}</div>
       <div className='cz-ctx__tip-row'>
         <span className='cz-ctx__tip-k'>当前</span>
-        <span className={`cz-ctx__tip-mode is-${tool.enabled ? 'on' : 'off'}`}>{tool.enabled ? '启用' : '已停用'}</span>
-        {locked && <span className='cz-ctx__tool-tag is-locked'>已锁定</span>}
+        <span className={`cz-ctx__tip-mode is-${!hostBlocked && tool.enabled ? 'on' : 'off'}`}>
+          {hostBlocked ? '禁用' : tool.enabled ? (isAwaitBoot ? '待启用' : isRegisteredIdle ? '已注册' : '可调用') : '已停用'}
+        </span>
+        {locked && <span className='cz-ctx__tool-tag is-locked'>{lockLabel}</span>}
         {isInactive && <span className='cz-ctx__tool-tag is-inactive'>已停用，压缩后释放</span>}
+        {isReleased && <span className='cz-ctx__tool-tag'>定义已释放</span>}
+        {isAwaitBoot && <span className='cz-ctx__tool-tag is-inactive'>压缩重建后加载</span>}
+        {running && <span className='cz-ctx__tool-tag is-running'>调用执行中</span>}
         {!isInactive && isLoaded && <span className='cz-ctx__tool-tag'>已加载</span>}
         {tipTokText && <span className='cz-ctx__tip-tok'>{tipTokText}</span>}
       </div>
+      {sourceLabel && (
+        <div className='cz-ctx__tip-row'>
+          <span className='cz-ctx__tip-k'>来源</span>
+          <span className='cz-ctx__tip-why'>{sourceLabel}</span>
+        </div>
+      )}
       {hasAux && (
         <div className='cz-ctx__tip-row'>
           <span className='cz-ctx__tip-k'>整套</span>
@@ -1714,28 +1809,34 @@ function ToolItem({
         <span className='cz-ctx__tip-k'>调用</span>
         <span className='cz-ctx__tip-why'>
           {here === 0 ? '本会话还没有调用过' : `本会话 ${here} 次${calls.sub > 0 ? `（其中子智能体 ${calls.sub} 次）` : ''}`}
+          {running && <>（当前有调用正在执行{!tool.enabled ? '，新调用已拦截' : ''}）</>}
           {total !== null && <><br />{total === 0 ? '所有会话里都没有调用过' : `所有会话累计 ${total} 次`}</>}
         </span>
       </div>
       <div className='cz-ctx__tip-row'>
-        <span className='cz-ctx__tip-k'>停用</span>
+        <span className='cz-ctx__tip-k'>{hostBlocked ? '说明' : '停用'}</span>
         <span className='cz-ctx__tip-why'>
-          {locked
-            ? '必需工具，已锁定：少了它模型就干不了活，不能停用。'
-            : info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，新会话里模型看不到它。')}
+          {hostBlocked
+            ? '与 Cosyee 委派或计划体系冲突，已由宿主永久拦截接管。'
+            : fixedBuiltin
+              ? 'CLI 固定内置工具，无法从模型请求中卸载，已锁定开关。'
+              : locked
+                ? '必需工具，已锁定：少了它模型就干不了活，不能停用。'
+                : info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，压缩重建后释放定义。')}
         </span>
       </div>
       {hint && <div className='cz-ctx__tip-hint'>{hint}</div>}
     </>
   ));
+  const chipOn = !hostBlocked && tool.enabled;
   return (
     <>
       <button
         ref={tip.ref}
         type="button"
-        className={`cz-ctx__tchip cz-spot${tool.enabled ? ' is-on' : ' is-off'}${isLoaded ? ' is-loaded' : ''}${isInactive ? ' is-inactive' : ''}${locked ? ' is-locked' : ''}${pending ? ' is-pending' : ''}`}
+        className={`cz-ctx__tchip cz-spot${chipOn ? ' is-on' : ' is-off'}${isLoaded || running ? ' is-loaded' : ''}${isInactive || isAwaitBoot ? ' is-inactive' : ''}${running ? ' is-running' : ''}${locked ? ' is-locked' : ''}${pending ? ' is-pending' : ''}`}
         data-tool={tool.name}
-        aria-pressed={tool.enabled}
+        aria-pressed={chipOn}
         aria-label={`${label}，${state}`}
         aria-disabled={canToggle ? undefined : true}
         onClick={() => {
@@ -1754,7 +1855,7 @@ function ToolItem({
         {...press.handlers}
         {...tip.handlers}
       >
-        {(tool.enabled || isInactive) && <span className="cz-ctx__tchip-dot" aria-hidden="true" />}
+        {(chipOn || isInactive) && <span className="cz-ctx__tchip-dot" aria-hidden="true" />}
         <span className="cz-ctx__tchip-name">{label}</span>
         {locked && <Icon name="lock" size={11} className="cz-ctx__tchip-lock" />}
       </button>
@@ -1829,11 +1930,13 @@ function useLongPress(onLong: (el: HTMLElement) => void, enabled: boolean) {
 }
 
 /** 没收录的工具：按名字给一句能用的说明 */
-function genericToolPurpose(name: string): string {
-  if (isCosyeeTool(name)) return `Cosyee 自带的工具 ${toolLabel(name)}。`;
+function genericToolPurpose(name: string, source?: string): string {
+  if (isCosyeeTool(name) || source === 'mcp:cosyee') return `Cosyee 自带的工具 ${toolLabel(name)}。`;
   const m = /^mcp__(.+?)__(.+)$/.exec(name);
   if (m) return `MCP 服务器「${m[1]}」提供的工具 ${m[2]}。`;
-  return `Claude Code 内置工具 ${name}（Cosyee 尚未收录中文说明）。停用后模型不能再调用它。`;
+  if (source?.startsWith('mcp:')) return `MCP 服务器「${source.slice(4)}」提供的工具 ${name}。`;
+  if (source === 'native' || source === 'builtin') return `CLI 内置工具 ${name}。`;
+  return `内置工具 ${name}（尚未收录中文说明）。停用后模型不能再调用它。`;
 }
 
 /** 可展开行的名字：箭头 + 名字（单行省略），点击展开 / 收起下方详情 */

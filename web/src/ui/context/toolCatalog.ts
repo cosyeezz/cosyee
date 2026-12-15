@@ -57,6 +57,7 @@ export const TOOL_CATALOG: Record<string, ToolInfo> = {
   mcp__cosyee__request_compaction: { purpose: 'Cosyee 自带：让模型在合适阶段主动请求压缩上下文，压缩完成后自动继续当前任务。', note: '停用后模型不会主动触发压缩，仍会按自动压缩阈值兜底。' },
   mcp__cosyee__confirm_intent: { purpose: '执行前向用户确认需求，接收确认或纠正。' },
   mcp__cosyee__record_decision: { purpose: '记录会话中的决定和要求，供压缩后恢复上下文。' },
+  mcp__cosyee__session_send: { purpose: '把一条消息发给本机或跨机的另一个 Cosyee 会话，支持立即插话或排队。' },
   mcp__cosyee__vault_save: { purpose: '新建或更新备忘录。' },
   mcp__cosyee__vault_search: { purpose: '按关键词搜索备忘录。' },
   mcp__cosyee__vault_get: { purpose: '读取指定备忘录，敏感字段只显示是否已填写。' },
@@ -120,6 +121,40 @@ export const TOOL_CATALOG: Record<string, ToolInfo> = {
   OfferChromeSetup: { purpose: '引导配置 Claude in Chrome 浏览器扩展。' },
   ShareOnboardingGuide: { purpose: '上传 ONBOARDING.md 并返回可分享的链接。' },
   ShowOnboardingRolePicker: { purpose: '显示 Cowork 入门引导的角色选择器。' },
+
+  // —— Antigravity（agy）原生工具 ——
+  read_file: { purpose: '读取工作区文本、图片、PDF 或音视频文件（支持按行区间读取）。', core: true },
+  write_file: { purpose: '新建文件或覆写已有文件内容。', core: true },
+  edit_file: { purpose: '在已有文件中精确匹配并替换文本片段。', core: true },
+  run_command: { purpose: '在工作区终端中执行命令（支持前台等待与后台守护）。', core: true },
+  manage_task: { purpose: '查看、交互或终止当前会话的后台命令任务。', core: true },
+  search_web: { purpose: '联网检索信息并返回带引用的摘要。', core: true },
+  grep_search: { purpose: '在工作区按文本或正则检索内容。', core: true },
+  find_by_name: { purpose: '按文件名模式查找工作区文件。', core: true },
+  ask_question: { purpose: 'Antigravity CLI 固定内置的多选问答交互。' },
+  update_steps: { purpose: 'Antigravity CLI 固定内置的步骤进度清单。' },
+  schedule: { purpose: 'Antigravity CLI 固定内置的单次定时器或周期调度。' },
+  list_resources: { purpose: '列出已连接 MCP 服务器暴露的资源。' },
+  read_resource: { purpose: '按 URI 读取 MCP 服务器上的指定资源内容。' },
+  generate_image: { purpose: '调用 CLI 内置图像模型生成或编辑图片。' },
+  call_mcp_tool: { purpose: 'Antigravity Lazy 模式下统一调用 MCP 工具的入口。' },
+
+  // —— Pi 原生工具 ——
+  read: { purpose: '读取文本或图片文件内容。', core: true },
+  write: { purpose: '新建或整体覆写文件内容。', core: true },
+  edit: { purpose: '精确替换文件中的指定文本片段。', core: true },
+  bash: { purpose: '在 Bash 终端中执行命令。', core: true },
+  powershell: { purpose: '在 PowerShell 终端中执行命令。', core: true },
+  grep: { purpose: '按正则表达式检索文件内容。', core: true },
+  find: { purpose: '按通配模式查找目录中的文件。', core: true },
+  ls: { purpose: '列出指定目录下的文件与子目录。', note: '停用后模型仍可通过 find 或终端命令查看目录，下次压缩重建后移除定义。' },
+
+  // —— Codex 原生工具 ——
+  exec_command: { purpose: '在交互式终端会话中执行命令。', core: true },
+  write_stdin: { purpose: '向正在运行的终端会话写入输入或读取最新输出。', core: true },
+  apply_patch: { purpose: '按补丁格式批量新增、修改或删除文件。', core: true },
+  web_search: { purpose: 'Codex 托管的联网检索工具。', core: true },
+  view_image: { purpose: '读取并查看本地图片文件（用于截图与视觉核验）。', core: true },
 };
 
 export const toolInfo = (name: string): ToolInfo | undefined => TOOL_CATALOG[name];

@@ -164,21 +164,25 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
   expect(handoff).toHaveBeenCalledOnce();
 });
 
-it('agy 上下文使用最近上报的窗口，工具不继承 Claude 配置', async () => {
+it('agy 上下文使用最近上报的窗口，返回静态原生+桥工具目录并开放 toolsManaged', async () => {
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'native' });
   const r = manager['createEngine'](id, root, false, config, false);
   (r as any).extra.onContext(20, 1000);
   (r as any).extra.onContext(375, 1500);
   const usage = await manager['fetchContext'](r);
-  expect(usage).toMatchObject({ usedTokens: 375, totalTokens: 1500, percent: 25, toolsManaged: false, tools: [] });
-  expect(usage.disabledTools).toBeUndefined();
+  expect(usage).toMatchObject({ usedTokens: 375, totalTokens: 1500, percent: 25, toolTokensKnown: false });
+  expect(usage.toolsManaged).toBeUndefined();
+  expect(usage.tools).toEqual(expect.arrayContaining(['read_file', 'run_command', 'ask_question', 'Skill', 'mcp__cosyee__delegate']));
+  expect(usage.tools).not.toContain('invoke_subagent');
+  expect(usage.toolCatalog?.ask_question).toMatchObject({ source: 'builtin', lockedReason: 'fixed_builtin' });
+  expect(usage.toolCatalog?.invoke_subagent).toMatchObject({ lockedReason: 'host_blocked', active: false });
 });
 
-it('agy / pi / codex 上下文从 initInfo 读取真实工具并保持只读', async () => {
+it('agy / pi / codex 上下文保留真实原生工具名、合并静态目录并补齐 delegate 从属项', async () => {
   const cases = [
-    { engine: 'agy' as const, raw: ['Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate'], expected: ['Skill', 'mcp__cosyee__delegate'] },
-    { engine: 'pi' as const, raw: ['read', 'bash', 'find', 'mcp__cosyee__delegate'], expected: ['Read', 'Bash', 'Glob', 'mcp__cosyee__delegate'] },
-    { engine: 'codex' as const, raw: ['Bash', 'Read', 'Skill', 'mcp__cosyee__delegate'], expected: ['Bash', 'Read', 'Skill', 'mcp__cosyee__delegate'] },
+    { engine: 'agy' as const, raw: ['Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate'], mustInclude: ['read_file', 'Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send'] },
+    { engine: 'pi' as const, raw: ['read', 'bash', 'find', 'ls', 'mcp__cosyee__delegate'], mustInclude: ['read', 'bash', 'find', 'ls', 'mcp__cosyee__delegate'] },
+    { engine: 'codex' as const, raw: ['exec_command', 'view_image', 'Skill', 'mcp__cosyee__delegate'], mustInclude: ['exec_command', 'view_image', 'Skill', 'mcp__cosyee__delegate'] },
   ];
   for (const c of cases) {
     const r = {
@@ -190,8 +194,15 @@ it('agy / pi / codex 上下文从 initInfo 读取真实工具并保持只读', a
       initInfo: async () => ({ model: config.model, tools: c.raw, skills: [] }),
     } as never;
     const usage = await manager['fetchContext'](r);
-    expect(usage).toMatchObject({ toolsManaged: false, tools: c.expected });
-    expect(usage.disabledTools).toBeUndefined();
+    expect(usage.toolsManaged).toBeUndefined();
+    expect(usage.toolTokensKnown).toBe(false);
+    expect(usage.tools).toEqual(expect.arrayContaining(c.mustInclude));
+    if (c.engine === 'pi') {
+      // 不应将 pi 原生名折叠成 Claude 别名
+      expect(usage.tools).not.toContain('Read');
+      expect(usage.tools).not.toContain('Bash');
+      expect(usage.tools).not.toContain('Glob');
+    }
   }
 });
 
@@ -204,17 +215,18 @@ it('pi 上下文通过 get_context_usage 采集真实用量与缺失值，查询
   req.mockResolvedValueOnce({ totalTokens: 2500, maxTokens: 10000 });
   const real = await manager['fetchContext'](r);
   expect(req).toHaveBeenCalledWith('get_context_usage');
-  expect(real).toMatchObject({ usedTokens: 2500, totalTokens: 10000, percent: 25, toolsManaged: false, tools: [] });
-  expect(real.disabledTools).toBeUndefined();
+  expect(real).toMatchObject({ usedTokens: 2500, totalTokens: 10000, percent: 25, toolTokensKnown: false });
+  expect(real.toolsManaged).toBeUndefined();
+  expect(real.tools).toEqual(expect.arrayContaining(['read', 'bash', 'ls', 'mcp__cosyee__delegate']));
 
   req.mockResolvedValueOnce({ totalTokens: 0, maxTokens: 0 });
   const empty = await manager['fetchContext'](r);
-  expect(empty).toMatchObject({ usedTokens: 0, totalTokens: 0, percent: 0, toolsManaged: false });
+  expect(empty).toMatchObject({ usedTokens: 0, totalTokens: 0, percent: 0, toolTokensKnown: false });
 
   (r as any).extra.onContext(400, 1000);
   req.mockRejectedValueOnce(new Error('rpc timeout'));
   const fallback = await manager['fetchContext'](r);
-  expect(fallback).toMatchObject({ usedTokens: 400, totalTokens: 1000, percent: 40, toolsManaged: false });
+  expect(fallback).toMatchObject({ usedTokens: 400, totalTokens: 1000, percent: 40, toolTokensKnown: false });
 });
 
 it('宿主压缩使用窗口比例，在回合结束时进入清单轮', () => {
@@ -263,4 +275,78 @@ it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
 it('Codex 额度转换为主会话用量', () => {
   expect(parseCodexUsage({ rateLimits: { primary: { usedPercent: 20 }, secondary: { usedPercent: 40 } } }, 1))
     .toMatchObject({ at: 1, limits: [{ kind: 'session', percent: 20 }, { kind: 'weekly', percent: 40 }] });
+});
+
+it('非 Claude 引擎冷启动 probeContext 不拉起 CLI 进程，直接返回静态目录与 toolCatalog', async () => {
+  const startProbe = vi.spyOn(manager as any, 'startProbe');
+  for (const engine of ['agy', 'pi', 'codex'] as const) {
+    const sid = `cold-${engine}-0000-4000-8000-000000000001`;
+    engines.set(sid, { engine, accountId: 'a' });
+    const usage = await manager.refreshContext(sid, root, true);
+    expect(startProbe).not.toHaveBeenCalled();
+    expect(usage).not.toBeNull();
+    expect(usage!.toolTokensKnown).toBe(false);
+    expect(usage!.bootTools).toBeUndefined();
+    expect(usage!.toolCatalog).toBeDefined();
+    if (engine === 'agy') expect(usage!.tools).toContain('read_file');
+    if (engine === 'pi') expect(usage!.tools).toContain('ls');
+    if (engine === 'codex') expect(usage!.tools).toContain('exec_command');
+  }
+});
+
+it('跨引擎 live 广播隔离：停用仅属 pi 的 ls 不触发 agy/codex/claude 的 liveApply；空提交与 session 作用域互不干扰', async () => {
+  const mkRunner = (sid: string, engine: 'claude' | 'agy' | 'pi' | 'codex') => ({
+    sessionId: sid,
+    cwd: root,
+    engine,
+    alive: true,
+    profileId: manager['profiles'].current().id,
+    liveDisabled: [] as string[],
+    resetPending: false,
+    liveChangedAt: 0,
+    caps: { controlRequests: [] },
+    config: { model: 'm', effort: 'low' as const },
+    runningSubagent: () => 'delegate' as const,
+    liveApply: vi.fn(async function (this: any, deny: string[], pid: string) {
+      this.liveDisabled = [...deny];
+      this.profileId = pid;
+      this.resetPending = true;
+      this.liveChangedAt = Date.now();
+    }),
+  });
+  const rPi = mkRunner('s-pi', 'pi');
+  const rAgy = mkRunner('s-agy', 'agy');
+  const rCodex = mkRunner('s-codex', 'codex');
+  const rClaude = mkRunner('s-claude', 'claude');
+  for (const r of [rPi, rAgy, rCodex, rClaude]) manager['runners'].set(r.sessionId, r as never);
+
+  // 1. 空提交不触发任何 liveApply
+  await manager.applyToolProfile({}, 'live');
+  for (const r of [rPi, rAgy, rCodex, rClaude]) {
+    expect(r.liveApply).not.toHaveBeenCalled();
+    expect(r.resetPending).toBe(false);
+  }
+
+  // 2. 停用 pi 专属工具 ls：仅 pi 收到 liveApply，其余三引擎完全不受影响
+  await manager.applyToolProfile({ tools: { ls: false } }, 'live');
+  expect(rPi.liveApply).toHaveBeenCalledTimes(1);
+  expect(rPi.liveDisabled).toContain('ls');
+  for (const r of [rAgy, rCodex, rClaude]) {
+    expect(r.liveApply).not.toHaveBeenCalled();
+    expect(r.resetPending).toBe(false);
+    expect(r.liveChangedAt).toBe(0);
+  }
+
+  // 3. apply === 'session' 仅影响目标会话 S1，另一存活未绑定会话 S2 保留原快照不受污染
+  const prevAgyProfileId = rAgy.profileId;
+  await manager.applyToolProfile({ tools: { EnterPlanMode: false } }, 'session', rCodex.sessionId);
+  expect(rCodex.liveApply).toHaveBeenCalledTimes(1);
+  expect(rCodex.liveDisabled).toContain('EnterPlanMode');
+  expect(rAgy.liveApply).not.toHaveBeenCalled();
+  expect(manager['profileIdOf'](rAgy.sessionId)).toBe(prevAgyProfileId);
+  expect(manager['profileOf'](rAgy.sessionId).disabledTools).not.toContain('EnterPlanMode');
+
+  // 4. 拒绝停用锁定或宿主永久封禁工具
+  await expect(manager.applyToolProfile({ tools: { read_file: false } }, 'live')).rejects.toThrow('锁定');
+  await expect(manager.applyToolProfile({ tools: { invoke_subagent: false } }, 'live')).rejects.toThrow('封禁');
 });

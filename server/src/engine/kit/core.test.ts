@@ -217,4 +217,83 @@ describe('EngineCore', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('启动快照比较：空保存、停用后撤销回原状 resetPending 为 false，重复提交不推迟 liveChangedAt，忙时暂缓、全局注入变更联动', () => {
+    let clock = 1000;
+    let toolsState = '[]';
+    let globalInj = 'v1';
+    const { core } = setup({
+      now: () => clock,
+      inputSources: () => [
+        { key: 'tools', read: () => toolsState },
+        { key: 'global', read: () => globalInj },
+      ],
+    });
+    // 启动时已自动采集快照
+    expect(core.resetPending).toBe(false);
+    expect(core.liveChangedAt).toBe(0);
+
+    // 1. 空保存：输入未变，resetPending 仍为 false，liveChangedAt 仍为 0
+    clock = 2000;
+    expect(core.syncInputsChanged()).toBe(false);
+    expect(core.resetPending).toBe(false);
+    expect(core.liveChangedAt).toBe(0);
+
+    // 2. 停用工具：resetPending 变 true，记录 liveChangedAt
+    toolsState = '["EnterPlanMode"]';
+    clock = 3000;
+    expect(core.syncInputsChanged()).toBe(true);
+    expect(core.resetPending).toBe(true);
+    expect(core.liveChangedAt).toBe(3000);
+
+    // 3. 重复提交同值配置：不推迟 liveChangedAt
+    clock = 4000;
+    expect(core.syncInputsChanged()).toBe(true);
+    expect(core.liveChangedAt).toBe(3000);
+
+    // 4. 停用后撤销回启动原状：resetPending 回到 false，liveChangedAt 归零（压缩后绝不重建）
+    toolsState = '[]';
+    clock = 5000;
+    expect(core.syncInputsChanged()).toBe(false);
+    expect(core.resetPending).toBe(false);
+    expect(core.liveChangedAt).toBe(0);
+
+    // 5. 全局注入变更联动 + 忙时 canReset() 为 false，回合结束后可重建
+    globalInj = 'v2';
+    clock = 6000;
+    core.markInputsChanged();
+    expect(core.resetPending).toBe(true);
+    expect(core.liveChangedAt).toBe(6000);
+    expect(core.canReset()).toBe(false); // 仍在回合中（running）
+    clock = 7000;
+    core.markCompacted();
+    expect(core.compactedAt).toBe(7000);
+    core.turnEnd();
+    expect(core.canReset()).toBe(true);
+
+    // 6. 单次重建后重新 captureBootSnapshot 幂等复位
+    core.captureBootSnapshot();
+    expect(core.resetPending).toBe(false);
+    expect(core.liveChangedAt).toBe(0);
+  });
+
+  it('in-flight 工具追踪、bootTools 与 gateAlert', () => {
+    const { core } = setup();
+    core.setBootTools(['read_file', 'mcp__cosyee__delegate']);
+    expect(core.bootTools).toEqual(['read_file', 'mcp__cosyee__delegate']);
+    core.setGateAlert('权限网关超时');
+    expect(core.gateAlert).toBe('权限网关超时');
+    core.setGateAlert(undefined);
+    expect(core.gateAlert).toBeUndefined();
+
+    core.toolUseStart('u1', 'read_file');
+    core.toolUseStart('u2', 'run_command');
+    core.toolUseStart('u3', 'read_file');
+    expect(core.runningTools).toEqual(['read_file', 'run_command']);
+    core.toolUseEnd('u1');
+    expect(core.runningTools).toEqual(['run_command', 'read_file']);
+    core.toolUseEnd('u2');
+    core.toolUseEnd('u3');
+    expect(core.runningTools).toEqual([]);
+  });
 });

@@ -262,8 +262,11 @@ function hookScript(guard: boolean) {
 import { readFileSync } from 'node:fs';
 ${guardFunctions}
 const allow = { decision: 'allow' };
+const denyUnavailable = { decision: 'deny', reason: 'Cosyee permission gateway unavailable.' };
 const guard = ${guard} || process.argv.includes('--delegate-guard');
-let fallback = guard ? { decision: 'deny', reason: 'Invalid guard input.' } : {};
+let managed = Boolean(process.env.COSYEE_SESSION_ID);
+let isPreToolUse = false;
+const fail = () => guard ? { decision: 'deny', reason: 'Invalid guard input.' } : (managed && isPreToolUse ? denyUnavailable : {});
 async function run() {
   let url = process.env.COSYEE_SESSION_ID && process.env.COSYEE_AGY_MAIN_HOOK;
   if (guard && url) return allow;
@@ -271,30 +274,35 @@ async function run() {
   process.stdin.setEncoding('utf8');
   for await (const chunk of process.stdin) body += chunk;
   const payload = JSON.parse(body);
-  if (!guard && payload?.hookEventName === 'PreToolUse') fallback = allow;
+  isPreToolUse = payload?.hookEventName === 'PreToolUse';
   const id = payload?.conversationId;
   if (typeof id === 'string' && ${uuid}.test(id)) {
+    let raw;
     try {
-      const entry = JSON.parse(readFileSync('./cosyee-main-hooks/' + id + '.json', 'utf8'));
-      if (entry.sessionId && entry.url) url = entry.url;
+      raw = readFileSync('./cosyee-main-hooks/' + id + '.json', 'utf8');
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
     }
+    if (raw !== undefined) {
+      managed = true;
+      const entry = JSON.parse(raw);
+      if (entry.sessionId && entry.url) url = entry.url;
+    }
   }
   if (guard) return url ? allow : decide(payload);
-  if (!url) return fallback;
+  if (!url) return fail();
   const res = await fetch(url, {method:'POST', body, redirect:'error', signal:AbortSignal.timeout(4000)});
-  const result = res.ok ? await res.json() : fallback;
-  return fallback === allow && !result?.decision ? allow : result;
+  if (!res.ok) return fail();
+  const result = await res.json();
+  if (isPreToolUse && !result?.decision) return denyUnavailable;
+  return result;
 }
-console.log(JSON.stringify(await run().catch(() => fallback)));
+console.log(JSON.stringify(await run().catch(() => fail())));
 `;
 }
 
 const search = 'view_file|read_file|list_dir|grep_search|find_by_name|search_web|run_command';
 const writes = 'replace_file_content|multi_replace_file_content|edit_file|write_file|write_to_file';
-const native = 'invoke_subagent|define_subagent|exit_plan_mode|enter_plan_mode|submit_plan';
-const tools = native + '|' + search + '|' + writes + '|ask_question|mcp_cosyee_.*|mcp__cosyee__.*';
 
 function install(file: string, content: string) {
   if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return;
@@ -313,7 +321,7 @@ function installMainHooks(dir: string, file: string, config: Record<string, any>
   delete config.cosyeeMain;
   config.cosyeeMain = {
     enabled: true, PreInvocation: hooks,
-    PreToolUse: [{ matcher: '^(' + tools + ')$', hooks }],
+    PreToolUse: [{ matcher: '.*', hooks }],
     PostToolUse: [{ matcher: '^(' + search + '|' + writes + '|.*delegate.*)$', hooks }],
   };
   install(file, JSON.stringify(config, null, 2) + '\n');

@@ -57,6 +57,7 @@ for (const key of ['features.hooks', 'features.multi_agent', 'features.apps', 'f
   'skills.include_instructions', 'skills.bundled.enabled', 'tools.experimental_request_user_input.enabled']) {
   assert.ok(process.argv.includes(key + '=false'));
 }
+fs.appendFileSync('argv.jsonl', JSON.stringify(process.argv) + '\n');
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params: p, result } = JSON.parse(line);
   if (!method) {
@@ -116,6 +117,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(p.cursor === null || p.cursor === 'second');
         reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
         break;
+      case 'mcpServerStatus/list': {
+        assert.equal(p.threadId, threadId);
+        const file = path.join(cwd, 'mcp-servers.json');
+        if (!fs.existsSync(file)) { fail(-32601, 'Method not found'); break; }
+        reply(JSON.parse(fs.readFileSync(file, 'utf8')));
+        break;
+      }
       case 'thread/turns/list': {
         fs.writeFileSync('turns.json', JSON.stringify(turns));
         assert.equal(active, undefined);
@@ -150,6 +158,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         const turnId = active = 'compact-' + ++seq;
         turns.push({ id: turnId, items: [{ type: 'contextCompaction', id: 'compact' }], status: 'inProgress' });
         reply({});
+        if (mode === 'delayed-interrupt') {
+          setTimeout(() => {
+            notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
+          }, 80);
+          break;
+        }
         notify('turn/started', { turn: { id: turnId, status: 'inProgress', items: [] } });
         notify('turn/completed', { turn: { id: 'other', status: 'completed', items: [], error: null } });
         const last = { totalTokens: 2, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0 };

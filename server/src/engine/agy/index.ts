@@ -1,22 +1,26 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { scheduler } from '../../scheduler/index.js';
 import { agyModels } from '../validate.js';
-import type { SessionConfig } from '@cosyee/shared';
+import { filterDisabledToolsForEngine, type SessionConfig } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
 import type { Json } from '../../transcript.js';
 import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
 import { gateReason } from '../../claude/notices.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
+import type { StartInputSource } from '../../claude/startInputs.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, ensureAgyToolGuard, registerAgyMainHook, unregisterAgyMainHook } from '../../accounts/agy-env.js';
 import { TRANSIENT_RETRY_DELAYS_MS } from '../../delegate/failure.js';
 import { agyModelNotReady, agyQuotaError, agyQuotaResetMs, agyUpstreamError } from '../../delegate/agyAcp.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import type { MainEngine, EngineCaps } from '../types.js';
+import { staticEngineTools } from '../kit/catalog.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
 import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
 import { planReason } from '../kit/plan.js';
-import { ccTool } from '../kit/toolNames.js';
+import { ccTool, nativeToolName } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { Acp, elicit } from './acp.js';
 import { bridge } from './bridge.js';
@@ -53,6 +57,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
   profileId: string | null;
   private deny: string[];
   private readonly initialDeny: string[];
+  private bootAppend = '';
+  private bootModel: string;
   private readonly history: TranscriptStore;
   private readonly shaper: CcShaper;
   private readonly jobs: DelegateJobs;
@@ -77,7 +83,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private recovered = false;
 
   constructor(private opts: RunnerInit, private extra: AgyExtra) {
-    super({ ...opts, engine: 'agy', driver: {
+    super({ ...opts, engine: 'agy', inputSources: () => this.startInputSources(), driver: {
       deliver: (text, delivery) => this.submit(text, delivery),
       cancel: () => this.cancelTurn(),
       canSteer: () => this.connected && !!this.current && !this.current.compact && !this.current.error,
@@ -89,29 +95,49 @@ export class AgyEngine extends EngineCore implements MainEngine {
     } });
     this.cwd = opts.cwd;
     this.accountId = opts.account?.id ?? null;
+    this.bootModel = opts.config.model;
     this.sid = extra.nativeId;
     if (!opts.isNew && !this.sid) throw Error('续接 agy 会话缺少 nativeId');
     this.profileId = opts.profileId?.() ?? null;
     this.startPeerPrompt = opts.peerPrompt?.() ?? '';
-    this.initialDeny = this.deny = [...(extra.baseDeny ?? [])];
+    this.deny = [...(extra.baseDeny ?? [])];
+    this.initialDeny = this.effectiveDeny(this.deny);
     this.history = new TranscriptStore(this.sessionId, this.cwd);
     this.shaper = new CcShaper({ source: 'agy', sessionId: this.sessionId, cwd: this.cwd, model: opts.config.model });
     this.jobs = opts.delegateJobs ?? new DelegateJobs({ onEvents: events => events.forEach(e => this.pushExternal(e)) });
   }
 
+  private effectiveDeny(list: readonly string[] = this.deny): string[] {
+    return filterDisabledToolsForEngine(list, 'agy');
+  }
+
+  private startInputSources(): StartInputSource[] {
+    return [
+      { key: 'disabledTools', read: () => JSON.stringify([...this.effectiveDeny()].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.opts.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'systemPrompt', read: () => this.mcp?.currentAppend() ?? this.bootAppend },
+      { key: 'account', read: () => this.accountId ?? '' },
+      { key: 'model', read: () => this.bootModel },
+    ];
+  }
+
   get pid() { return this.proc?.pid; }
-  get liveDisabled() { return this.deny.filter(t => !this.initialDeny.includes(t)); }
+  get liveDisabled() { return this.effectiveDeny().filter(t => !this.initialDeny.includes(t)); }
+  override get runningTools(): string[] {
+    return [...new Set([...super.runningTools, ...(this.mcp?.runningTools() ?? [])])];
+  }
   runningSubagent() { return 'delegate' as const; }
   async liveApply(baseDeny: string[], profileId: string) {
     this.deny = [...baseDeny];
     this.profileId = profileId;
-    this.markInputsChanged();
+    this.syncInputsChanged();
   }
   async rewind(_targetId: string): Promise<Json> { throw Error('agy 不支持回退'); }
   async request(_subtype: string, _extra?: Json, _timeoutMs?: number): Promise<Json> { throw Error('agy 不支持 control request'); }
   async initInfo() {
     if (!this.mcp) return null;
-    return { model: this.config.model, tools: await this.mcp.tools(), skills: this.mcp.names };
+    const tools = this.bootTools ?? [...new Set([...staticEngineTools('agy'), ...(await this.mcp.tools())])];
+    return { model: this.config.model, tools, skills: this.mcp.names };
   }
 
   async loadSession() {
@@ -132,7 +158,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private gate(name: string, input: Json) {
     const tool = ccTool('agy', name, input);
     return denyNative(name) ?? this.stopForDrain() ?? planReason(this.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-      mode: 'delegate', deny: this.deny, disabledAgents: [...(this.opts.disabledAgents?.('delegate') ?? [])],
+      mode: 'delegate', deny: this.effectiveDeny(), disabledAgents: [...(this.opts.disabledAgents?.('delegate') ?? [])],
       delegatePromptSent: true,
     }) ?? undefined;
   }
@@ -171,8 +197,13 @@ export class AgyEngine extends EngineCore implements MainEngine {
     if (api.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(api.hostname)) throw Error('MCP 桥必须使用本机 HTTP 地址');
     ensureAgyToolGuard(agyGeminiDir(dir));
     this.mcp = bridge(this, this.opts, this.jobs, () => this.deny, this.startPeerPrompt);
+    this.bootAppend = this.mcp.append;
+    this.bootModel = this.config.model;
+    const bridgeTools = await this.mcp.tools();
+    this.setBootTools([...new Set([...staticEngineTools('agy'), ...bridgeTools])]);
+    this.captureBootSnapshot();
     this.local = new MainHooks(this.mcp.token, () => this.reminders(), (n, i) => this.gate(n, i),
-      text => this.persistMessage(this.history.inject(text)));
+      text => this.persistMessage(this.history.inject(text)), () => this.setGateAlert(undefined));
     const hook = await this.local.listen();
     if (this.closing) return this.local.close();
     const proc = this.proc = new Acp(this.extra.agyPath, [...(this.extra.prefixArgs ?? []), 'acp', ...agyAccountArgs(dir)],
@@ -193,7 +224,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
       }, (method, p) => this.incoming(method, p), reason => this.disconnected(reason));
     const info = await proc.call('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: true } } });
     const version = info.agentInfo?.version;
-    if (version && version !== '1.5.29') this.opts.hooks.onStatus(this.status, 'agy ' + version + ' 尚未验证，已验证版本为 1.5.29');
+    if (version && version !== '1.5.30') this.opts.hooks.onStatus(this.status, 'agy ' + version + ' 尚未验证，已验证版本为 1.5.30');
     const result = await proc.call(this.sid ? 'session/load' : 'session/new', {
       sessionId: this.sid, cwd: this.cwd,
       mcpServers: [{ name: 'cosyee', type: 'http', url: api.origin + '/mcp/engine/' + this.mcp.token, headers: [] }],
@@ -209,6 +240,11 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const sid = this.sid;
     registerAgyMainHook(geminiDir, sid, { url: hook, sessionId: this.sessionId });
     this.unregister = () => unregisterAgyMainHook(geminiDir, sid, hook);
+    const hookConfigDir = path.join(geminiDir, 'config');
+    const hooksReady = existsSync(path.join(hookConfigDir, 'hooks.json')) &&
+      existsSync(path.join(hookConfigDir, 'cosyee-main.mjs')) &&
+      existsSync(path.join(hookConfigDir, 'cosyee-main-hooks', sid + '.json'));
+    this.setGateAlert(hooksReady ? undefined : 'Antigravity PreToolUse Hook 未就绪，工具实时权限闸门可能无法生效');
     this.defaults = {
       model: result.models?.currentModelId,
       effort: result.configOptions?.find((o: Json) => o.id === 'thought_level')?.currentValue,
@@ -282,7 +318,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
       if (!this.alive || turn.cancelled) return this.settle(turn);
       if (!d.steer) {
         this.local!.streak.reset();
-        const tools = await this.mcp!.tools();
+        const tools = this.bootTools ?? [...new Set([...staticEngineTools('agy'), ...(await this.mcp!.tools())])];
         if (!this.alive || turn.cancelled) return this.settle(turn);
         this.emit({ type: 'turnStart', model: this.config.model, tools, skills: this.mcp!.names });
         if (turn.compact) this.emit({ type: 'compactStart', trigger: 'manual' });
@@ -393,7 +429,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
       this.emit({ type: 'rateLimit', text: turn.answer, ...reset });
       stopped = { kind: 'rate_limit', reason: quota, ...reset };
     } else if (error) stopped = { kind: 'fatal', reason: error };
-    if (turn.compact && !error && !turn.cancelled && turn.reason === 'end_turn') {
+    const compactOk = turn.compact && !error && !turn.cancelled && turn.gotResult &&
+      turn.reason === 'end_turn' && turn.answer.trim().length > 0 && !turn.answer.trimStart().startsWith('⚠');
+    if (compactOk) {
       this.emit({ type: 'compactEnd' });
       this.markCompacted();
       const decisions = this.opts.decisionStore?.list(this.sessionId);
@@ -417,8 +455,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
     if (event.type === 'usage') this.extra.onContext?.(event.contextUsed, event.contextWindow);
     if (event.type === 'toolStart' && /(^|[_.:])delegate$/.test(event.name)) this.mcp?.delegateStart(event.id);
     if (event.type === 'toolEnd') this.mcp?.toolEnd(event.id);
-    if (event.type === 'toolStart') this.toolStart(event.id);
-    if (event.type === 'toolEnd') this.toolEnd(event.id);
+    if (event.type === 'toolStart') this.toolUseStart(event.id, nativeToolName('agy', event.name));
+    if (event.type === 'toolEnd') this.toolUseEnd(event.id);
     if (event.type === 'textDelta' || event.type === 'thinkingDelta') this.generating();
     for (const msg of this.shaper.push(event)) {
       this.pushExternal(msg);

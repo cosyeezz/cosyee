@@ -4,11 +4,16 @@ import { scheduler } from '../../scheduler/index.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CachePoint } from '@cosyee/shared';
+import {
+  canonicalCosyeeToolName,
+  filterDisabledToolsForEngine,
+  type CachePoint,
+} from '@cosyee/shared';
 import { sessionCallerOf } from '../../browser/caller.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
 import { killTree, killTreeSync } from '../../claude/bin.js';
 import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
+import type { StartInputSource } from '../../claude/startInputs.js';
 import { listAgents } from '../../delegate/agents.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
 import { autoCompactConfigParam, CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
@@ -19,10 +24,11 @@ import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome } from '../../paths.js';
 import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { Json } from '../../transcript.js';
+import { staticEngineTools } from '../kit/catalog.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
 import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
-import { ccTool } from '../kit/toolNames.js';
+import { ccTool, nativeToolName } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import type { EngineCaps, MainEngine } from '../types.js';
 import { fileToolShape, parseChanges, unwrapShellCommand } from '../../delegate/codexEvents.js';
@@ -51,6 +57,69 @@ const extraArgs = [
   'tools.experimental_request_user_input.enabled', ...CODEX_DELEGATE_DISABLED_FEATURES.map(f => 'features.' + f),
 ].flatMap(key => ['-c', key + '=false']);
 
+const MCP_SERVER_ID_RE = /^[A-Za-z0-9_-]+$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/** 解析外部 MCP 工具名（mcp__<server>__<tool>，排除 cosyee 宿主桥），非法格式返回 null */
+function parseExternalMcpTool(name: string): { server: string; tool: string } | null {
+  if (!name.startsWith('mcp__')) return null;
+  const rest = name.slice(5);
+  const idx = rest.indexOf('__');
+  if (idx <= 0) return null;
+  const server = rest.slice(0, idx);
+  const tool = rest.slice(idx + 2);
+  if (!server || server === 'cosyee' || !tool) return null;
+  if (!MCP_SERVER_ID_RE.test(server) || CONTROL_CHAR_RE.test(tool)) return null;
+  return { server, tool };
+}
+
+/** 将外部 MCP 禁用工具按 server 聚合为 `-c mcp_servers.<server>.disabled_tools=[...]` 参数 */
+export function externalMcpDisableArgs(disabledTools: readonly string[]): string[] {
+  const byServer = new Map<string, Set<string>>();
+  for (const name of disabledTools) {
+    const parsed = parseExternalMcpTool(name);
+    if (!parsed) continue;
+    let set = byServer.get(parsed.server);
+    if (!set) {
+      set = new Set<string>();
+      byServer.set(parsed.server, set);
+    }
+    set.add(parsed.tool);
+  }
+  const args: string[] = [];
+  for (const server of [...byServer.keys()].sort()) {
+    const tools = [...byServer.get(server)!].sort();
+    args.push('-c', `mcp_servers.${server}.disabled_tools=[${tools.map(t => JSON.stringify(t)).join(',')}]`);
+  }
+  return args;
+}
+
+/** 从 `mcpServerStatus/list` 响应中提取外部 MCP 服务器名与展开后的 `mcp__<server>__<tool>` 清单 */
+function extractExternalMcpTools(res: unknown): { servers: string[]; tools: string[] } {
+  const obj = res && typeof res === 'object' ? (res as Json) : null;
+  const list = Array.isArray(obj?.data) ? obj.data : Array.isArray(obj?.servers) ? obj.servers : [];
+  const servers = new Set<string>();
+  const tools = new Set<string>();
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const server = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!server || server === 'cosyee') continue;
+    servers.add(server);
+    const rawTools = entry.tools;
+    if (Array.isArray(rawTools)) {
+      for (const t of rawTools) {
+        const toolName = typeof t === 'string' ? t : (t && typeof t === 'object' && typeof t.name === 'string' ? t.name : '');
+        if (toolName) tools.add(`mcp__${server}__${toolName}`);
+      }
+    } else if (rawTools && typeof rawTools === 'object') {
+      for (const toolName of Object.keys(rawTools as Record<string, unknown>)) {
+        if (toolName) tools.add(`mcp__${server}__${toolName}`);
+      }
+    }
+  }
+  return { servers: [...servers].sort(), tools: [...tools].sort() };
+}
+
 export class CodexEngine extends EngineCore implements MainEngine {
   readonly engine = 'codex';
   readonly caps: EngineCaps = {
@@ -72,7 +141,12 @@ export class CodexEngine extends EngineCore implements MainEngine {
   readonly accountId: string | null;
   profileId: string | null;
   startPeerPrompt: string | null = null;
-  liveDisabled: string[];
+  private rawDeny: string[];
+  private bootDisabled: string[] = [];
+  private externalMcpTools: string[] = [];
+  private externalMcpServers = new Set<string>();
+  private externalMcpDiscovered = false;
+  private currentModel: string;
   private bridge?: ReturnType<typeof registerBridge>;
   private bridgeTools: string[] = [];
   private items = new Map<string, Json>();
@@ -91,13 +165,13 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private submitted?: Promise<void>;
   private readonly watchdogId = `session.codex.watchdog:${randomUUID()}`;
   private watchdog?: NodeJS.Timeout;
-  private compacting?: { failure?: string; cancelled?: boolean };
+  private compacting?: { failure?: string; cancelled?: boolean; cancelPending?: boolean };
   private progressed = false;
   private activeTools = new Set<string>();
   private interruptTimer?: NodeJS.Timeout;
 
   constructor(private options: RunnerInit, private extra: CodexExtra) {
-    super({ ...options, engine: 'codex', driver: {
+    super({ ...options, engine: 'codex', inputSources: () => this.buildInputSources(), driver: {
       deliver: (text, opts) => {
         const sent = this.submitted = this.submit(text, opts);
         return sent.finally(() => {
@@ -109,13 +183,17 @@ export class CodexEngine extends EngineCore implements MainEngine {
       },
       canSteer: () => !!this.turnId && !this.compacting && !this.submitted,
       cancel: () => this.cancelTurn(),
-      setConfig: ({ model, effort }) => options.hooks.onSettings({ model, effort }),
+      setConfig: ({ model, effort }) => {
+        this.syncModel(model);
+        options.hooks.onSettings({ model, effort });
+      },
     } });
     this.cwd = options.cwd;
     this.accountId = options.account?.id ?? null;
     this.profileId = options.profileId?.() ?? null;
+    this.currentModel = options.config.model;
     const settings = options.flagSettings?.() as Json | undefined;
-    this.liveDisabled = extra.baseDeny ?? settings?.permissions?.deny ?? [];
+    this.rawDeny = [...(extra.baseDeny ?? settings?.permissions?.deny ?? [])];
     this.threadId = extra.nativeId;
     this.store = new TranscriptStore(this.sessionId, this.cwd);
     this.shaper = new CcShaper({ sessionId: this.sessionId, cwd: this.cwd, source: 'codex', model: this.config.model });
@@ -123,10 +201,58 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   get pid() { return this.proc?.pid; }
   runningSubagent() { return 'delegate' as const; }
+  currentDeny(): string[] { return [...this.rawDeny]; }
+
+  private computeBootTools(model = this.currentModel): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const name of [...staticEngineTools('codex', model), ...this.bridgeTools, ...this.externalMcpTools]) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
+  private knownToolsSet(model = this.currentModel): Set<string> | undefined {
+    if (!this.externalMcpDiscovered) return undefined;
+    const known = new Set<string>(this.computeBootTools(model));
+    for (const name of this.bootDisabled) {
+      const parsed = parseExternalMcpTool(name);
+      if (parsed && this.externalMcpServers.has(parsed.server)) known.add(name);
+    }
+    return known;
+  }
+
+  effectiveDisabledTools(deny: readonly string[] = this.rawDeny): string[] {
+    return filterDisabledToolsForEngine(deny, 'codex', this.knownToolsSet()).sort();
+  }
+
+  get liveDisabled(): string[] {
+    const boot = this.bootTools;
+    const effective = this.effectiveDisabledTools();
+    if (!boot?.length) return effective;
+    const bootSet = new Set(boot.map(canonicalCosyeeToolName));
+    return effective.filter(t => bootSet.has(canonicalCosyeeToolName(t)));
+  }
+
+  override get runningTools(): string[] {
+    const out = new Set(super.runningTools);
+    for (const t of this.bridge?.runningTools() ?? []) out.add(t);
+    return [...out];
+  }
+
+  private syncModel(model?: string) {
+    if (!model || model === this.currentModel) return;
+    this.currentModel = model;
+    if (this.bootTools) this.setBootTools(this.computeBootTools(model));
+  }
+
   async liveApply(deny: string[], profileId: string) {
-    this.liveDisabled = [...deny];
+    this.rawDeny = [...deny];
     this.profileId = profileId;
-    this.markInputsChanged();
+    this.syncInputsChanged();
   }
 
   skills(): SkillScope {
@@ -134,9 +260,10 @@ export class CodexEngine extends EngineCore implements MainEngine {
       skillOverrides: this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'] };
   }
 
-  private sessionInfo(model: string) {
-    const tools = ['Bash', 'Edit', 'Write', 'WebSearch', 'WebFetch', 'Read', ...this.bridgeTools]
-      .filter(name => !this.liveDisabled.includes(name));
+  private sessionInfo(model = this.currentModel) {
+    const liveSet = new Set(this.liveDisabled.map(canonicalCosyeeToolName));
+    const tools = this.computeBootTools(model)
+      .filter(name => !liveSet.has(canonicalCosyeeToolName(name)));
     return { model, tools, skills: visibleSkills(this.skills()).map(s => s.name) };
   }
 
@@ -145,18 +272,27 @@ export class CodexEngine extends EngineCore implements MainEngine {
     return this.sessionInfo(this.config.model);
   }
 
-  private prompt() {
-    this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
+  private renderPrompt(disabled: readonly string[] = this.effectiveDisabledTools()) {
+    const peerPrompt = this.options.peerPrompt?.() ?? '';
     const scope = this.skills();
     const enabled = new Set(listAgents({ cwd: this.cwd, configDir: baseClaudeHome(),
       disabled: this.options.disabledAgents?.('delegate') ?? [] }).map(a => a.name));
     const segments = assembleMainPrompt({
-      ...scope, engine: 'codex', planMode: !this.liveDisabled.includes('EnterPlanMode'), intentTools: true,
-      delegate: this.liveDisabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
-      global: readGlobalInjection('main'), peer: this.startPeerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
+      ...scope, engine: 'codex', planMode: !disabled.includes('EnterPlanMode'), intentTools: true,
+      delegate: disabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
+      global: readGlobalInjection('main'), peer: peerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
+  }
+
+  private buildInputSources(): StartInputSource[] {
+    return [
+      { key: 'disabledTools', read: () => JSON.stringify(this.effectiveDisabledTools()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'prompt', read: () => this.renderPrompt() },
+      { key: 'model', read: () => this.currentModel },
+    ];
   }
 
   override start() {
@@ -173,16 +309,17 @@ export class CodexEngine extends EngineCore implements MainEngine {
     });
   }
 
-  private createProc(env: NodeJS.ProcessEnv) {
+  private createProc(env: NodeJS.ProcessEnv, disabledTools: readonly string[] = []) {
     const { accountDir, codexPath } = this.extra;
     const info = resolveCodexInfo({ ...process.env, COSYEE_CODEX: codexPath });
     if (!info) throw new Error('找不到 Codex');
     const script = /\.[cm]?js$/i.test(info.execPath);
     const version = script ? null : probeCodexVersion(info.execPath, process.env);
     if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error('Codex 版本过低，需要 ' + MIN_CODEX_VERSION);
+    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools)];
     return new CodexProc(this.sessionId, info, this.cwd,
       { id: this.accountId ?? 'default', dir: accountDir }, 0, {
-        textOnly: false, skipDelegateArgs: true, extraArgs,
+        textOnly: false, skipDelegateArgs: true, extraArgs: procArgs,
         spawn, kill: killTree, killSync: killTreeSync, now: Date.now,
         requestTimeoutMs: this.options.timings?.requestTimeoutMs ?? 60_000,
         onServerRequest: (method, params) => this.incoming(method, params as Json),
@@ -190,13 +327,29 @@ export class CodexEngine extends EngineCore implements MainEngine {
       });
   }
 
+  private async discoverExternalMcpTools(proc: CodexProc, threadId: string) {
+    try {
+      const res = await proc.request('mcpServerStatus/list', { threadId });
+      const { servers, tools } = extractExternalMcpTools(res);
+      this.externalMcpServers = new Set(servers);
+      this.externalMcpTools = tools;
+      this.externalMcpDiscovered = true;
+    } catch {
+      // 模拟进程或不支持 mcpServerStatus/list 的环境优雅回退
+    }
+  }
+
   private async boot() {
     if (proxyPending()) await waitProxyReady();
     const env = this.options.extraEnv?.() ?? {};
-    const bridge = this.bridge = registerBridge(this, this.options, env.COSYEE_API_URL ?? '');
+    this.externalMcpTools = [];
+    this.externalMcpServers.clear();
+    this.externalMcpDiscovered = false;
+    this.bootDisabled = this.effectiveDisabledTools();
+    const bridge = this.bridge = registerBridge(this, this.options, env.COSYEE_API_URL ?? '', this.bootDisabled);
     this.bridgeTools = await bridge.tools();
     if (!this.alive) throw new Error('Codex 已关闭');
-    const proc = this.proc = this.createProc(env);
+    const proc = this.proc = this.createProc(env, this.bootDisabled);
     let attached = false;
     proc.onGone(error => {
       bridge.dispose();
@@ -218,8 +371,10 @@ export class CodexEngine extends EngineCore implements MainEngine {
       }
     });
     await proc.ready;
+    this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
+    const developerInstructions = this.renderPrompt(this.bootDisabled);
     const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
-      threadId: this.threadId, cwd: this.cwd, model: this.config.model, developerInstructions: this.prompt(),
+      threadId: this.threadId, cwd: this.cwd, model: this.config.model, developerInstructions,
       config: {
         ...autoCompactConfigParam(this.config.model).config,
         'mcp_servers.cosyee': bridge.config,
@@ -232,6 +387,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
     this.legacy = thread.historyMode === 'legacy';
     proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
       sink: (method, params) => this.receive(method, params as Json) });
+    await this.discoverExternalMcpTools(proc, thread.id);
+    this.setBootTools(this.computeBootTools(this.currentModel));
+    this.captureBootSnapshot();
     attached = true;
     this.extra.onNativeId(thread.id);
     this.ready();
@@ -295,6 +453,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     const threadId = this.threadId!;
     const { model, effort } = opts.config;
+    this.syncModel(model);
     const trimmed = text.trim();
     if (!opts.steer && !opts.injected && /^\/compact(?:\s|$)/.test(trimmed)) {
       const focus = trimmed.slice('/compact'.length).trim();
@@ -320,9 +479,10 @@ export class CodexEngine extends EngineCore implements MainEngine {
         await proc.request('thread/compact/start', { threadId });
       } catch (error) {
         if (this.events !== events) return;
+        const aborted = !!this.compacting?.cancelled;
         events.push(N.error, { error });
         this.clearTurn();
-        this.turnEnd(events.finish());
+        this.turnEnd(events.finish(aborted));
       }
       return;
     }
@@ -401,7 +561,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (event.type === 'toolStart') {
       this.activeTools.add(event.id);
       if (event.name === 'mcp__cosyee__delegate') this.bridge?.delegateStart(event.id);
-      this.toolStart(event.id);
+      this.toolUseStart(event.id, nativeToolName('codex', event.name, event.bridge));
       const tool = ccTool('codex', event.name, event.input);
       this.options.evolve?.monitor.start({ id: event.id, sessionId: this.sessionId, scope: 'main',
         backend: 'codex', tool: tool.name, summary: toolCallSummary(tool.name, tool.input), startedAt: Date.now() });
@@ -410,7 +570,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (event.type === 'toolEnd') {
       this.activeTools.delete(event.id);
       this.bridge?.toolEnd(event.id);
-      this.toolEnd(event.id);
+      this.toolUseEnd(event.id);
       this.options.evolve?.monitor.end(event.id, event.isError ? 'error' : 'ok',
         event.isError ? String(event.output).slice(0, 500) : undefined, Date.now());
     }
@@ -430,6 +590,10 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.turnId = id;
       events.push(method, params);
       this.emit({ type: 'compactStart', trigger: 'manual' });
+      if (compact.cancelPending || compact.cancelled) {
+        compact.cancelPending = false;
+        void this.sendTurnInterrupt(id).catch(() => {});
+      }
       return;
     }
     if (method === N.error) compact.failure = params.error?.message || 'Codex 压缩出错';
@@ -477,17 +641,23 @@ export class CodexEngine extends EngineCore implements MainEngine {
     }
   }
 
+  private async sendTurnInterrupt(turnId: string) {
+    if (!this.proc || !this.threadId) return;
+    const proc = this.proc;
+    clearTimeout(this.interruptTimer);
+    this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
+    await proc.request('turn/interrupt', { threadId: this.threadId, turnId });
+  }
+
   private async cancelTurn() {
     if (this.compacting) this.compacting.cancelled = true;
     if (!this.turnId) await this.submitted;
     if (this.compacting && !this.turnId) {
-      this.proc?.shutdown(new Error('Codex 压缩已中断'));
+      this.compacting.cancelPending = true;
       return;
     }
     if (!this.turnId || !this.proc) return;
-    const proc = this.proc;
-    this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
-    await this.proc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId });
+    await this.sendTurnInterrupt(this.turnId);
   }
 
   async request(subtype: string): Promise<Json> {

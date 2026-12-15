@@ -5,11 +5,15 @@ import { Sessions } from '../../sessions.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import type { CachePoint, SessionConfig } from '@cosyee/shared';
+import {
+  canonicalCosyeeToolName, filterDisabledToolsForEngine, isLockedTool,
+  type CachePoint, type SessionConfig,
+} from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../../accounts/pi-env.js';
 import { killTreeSync } from '../../claude/bin.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
 import type { RunnerInit } from '../../claude/runner.js';
+import type { StartInputSource } from '../../claude/startInputs.js';
 import { stripInheritedIdentity } from '../../delegate/backend.js';
 import { listAgents } from '../../delegate/agents.js';
 import { piSpawnSpec, resolvePiInfo } from '../../delegate/pi.js';
@@ -20,6 +24,7 @@ import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome, cosyeeHome } from '../../paths.js';
 import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { Json } from '../../transcript.js';
+import { hostBridgeTools } from '../kit/catalog.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
 import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
@@ -53,6 +58,22 @@ function images(text: string, cwd: string) {
   }));
 }
 
+export const PI_NATIVE_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'powershell', 'ls'] as const;
+export const PI_DEFAULT_ACTIVE_NATIVE = ['read', 'bash', 'edit', 'write'] as const;
+const PI_NATIVE_TOOL_SET = new Set<string>(PI_NATIVE_TOOLS);
+
+export function piCanonicalToolOrder(): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const name of [...PI_NATIVE_TOOLS, ...hostBridgeTools('pi')]) {
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 export const piCapabilities = {
   steer: true, rewind: 'fork', fork: true, compact: 'native', controlRequests: ['get_context_usage'], images: true,
 } as const;
@@ -71,7 +92,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   readonly accountId: string | null;
   profileId: string | null;
   startPeerPrompt: string | null = null;
-  liveDisabled: string[];
+  private deny: string[];
   private bridge: PiBridge;
   private proc?: PiRpcProcess;
   private startup?: Promise<void>;
@@ -92,20 +113,25 @@ export class PiEngine extends EngineCore implements MainEngine {
   private lastUsed?: number;
 
   constructor(private options: RunnerInit, private extra: PiExtra) {
-    super({ ...options, engine: 'pi', driver: {
-      deliver: (text, opts) => this.submit(text, opts),
-      canSteer: () => this.streaming,
-      cancel: () => this.serialize(async () => { if (this.events) await this.rpc('abort'); }),
-      setConfig: config => {
-        if (this.startup) void this.serialize(() => this.configure(config)).catch(e => options.hooks.onStatus(this.status, String(e)));
+    super({
+      ...options,
+      engine: 'pi',
+      inputSources: () => this.startInputSources(),
+      driver: {
+        deliver: (text, opts) => this.submit(text, opts),
+        canSteer: () => this.streaming,
+        cancel: () => this.serialize(async () => { if (this.events) await this.rpc('abort'); }),
+        setConfig: config => {
+          if (this.startup) void this.serialize(() => this.configure(config)).catch(e => options.hooks.onStatus(this.status, String(e)));
+        },
       },
-    } });
+    });
     this.cwd = options.cwd;
     this.accountId = options.account?.id ?? null;
     this.file = path.resolve(extra.sessionFile);
     this.profileId = options.profileId?.() ?? null;
     const settings = options.flagSettings?.() as Json | undefined;
-    this.liveDisabled = settings?.permissions?.deny ?? [];
+    this.deny = [...(settings?.permissions?.deny ?? [])];
     this.bridge = new PiBridge(this, options);
     this.store = new TranscriptStore(this.sessionId, this.cwd);
     this.shaper = new CcShaper({ sessionId: this.sessionId, cwd: this.cwd, source: 'pi', model: this.config.model });
@@ -113,11 +139,40 @@ export class PiEngine extends EngineCore implements MainEngine {
   }
 
   get pid() { return this.proc?.pid; }
+  get isClosing() { return this.closing; }
+  override get runningTools(): string[] {
+    return [...new Set([...super.runningTools, ...this.bridge.runningTools()])];
+  }
+
+  /** 当前对 pi 生效的停用工具集（已归一化并过滤锁定与跨引擎无关项） */
+  effectiveDisabled(): string[] {
+    return filterDisabledToolsForEngine(this.deny, 'pi');
+  }
+
+  /** 启动时已加载、但当前处于实时停用集中的工具清单 */
+  get liveDisabled(): string[] {
+    const boot = this.bootTools;
+    if (!boot) return [];
+    const bootSet = new Set(boot.map(canonicalCosyeeToolName));
+    return this.effectiveDisabled().filter(t => bootSet.has(canonicalCosyeeToolName(t)));
+  }
+
   runningSubagent() { return 'delegate' as const; }
   async liveApply(deny: string[], profileId: string) {
-    this.liveDisabled = [...deny];
+    this.deny = [...deny];
     this.profileId = profileId;
-    this.markInputsChanged();
+    this.syncInputsChanged();
+  }
+
+  private startInputSources(): StartInputSource[] {
+    return [
+      { key: 'disabledTools', read: () => JSON.stringify([...this.effectiveDisabled()].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'prompt', read: () => this.buildPrompt(this.options.peerPrompt?.() ?? '') },
+      { key: 'globalMain', read: () => readGlobalInjection('main') },
+      { key: 'caveman', read: () => this.options.cavemanLevel?.() ?? '' },
+      { key: 'peerPrompt', read: () => this.options.peerPrompt?.() ?? '' },
+    ];
   }
 
   skills(): SkillScope {
@@ -135,18 +190,23 @@ export class PiEngine extends EngineCore implements MainEngine {
       decisions.length ? renderDecisions(decisions) : ''].filter(Boolean).join('\n');
   }
 
-  private prompt() {
-    this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
+  private buildPrompt(peerPrompt: string) {
     const scope = this.skills();
+    const disabled = this.effectiveDisabled();
     const enabled = new Set(listAgents({ cwd: this.cwd, configDir: baseClaudeHome(),
       disabled: this.options.disabledAgents?.('delegate') ?? [] }).map(a => a.name));
     const segments = assembleMainPrompt({
-      ...scope, engine: 'pi', planMode: !this.liveDisabled.includes('EnterPlanMode'), intentTools: true,
-      delegate: this.liveDisabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
-      global: readGlobalInjection('main'), peer: this.startPeerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
+      ...scope, engine: 'pi', planMode: !disabled.includes('EnterPlanMode'), intentTools: true,
+      delegate: disabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
+      global: readGlobalInjection('main'), peer: peerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
+  }
+
+  private prompt() {
+    this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
+    return this.buildPrompt(this.startPeerPrompt);
   }
 
   override start() {
@@ -174,7 +234,16 @@ export class PiEngine extends EngineCore implements MainEngine {
     const { accountDir, piPath } = this.extra;
     const info = resolvePiInfo({ ...process.env, COSYEE_PI: piPath });
     if (!info) throw new Error('找不到 pi');
-    const ws = await this.bridge.listen();
+    const bootDisabled = this.effectiveDisabled();
+    const bootDisabledSet = new Set(bootDisabled);
+    const excludeNative = bootDisabled.filter(t => PI_NATIVE_TOOL_SET.has(t) && !isLockedTool(t, 'pi'));
+    const canonicalOrder = piCanonicalToolOrder();
+    const bootActiveNative = PI_DEFAULT_ACTIVE_NATIVE.filter(t => !bootDisabledSet.has(t));
+    const bootProfile = {
+      disabledTools: [...bootDisabled],
+      disabledAgents: { native: [], delegate: [...(this.options.disabledAgents?.('delegate') ?? [])] },
+    };
+    const ws = await this.bridge.listen({ bootProfile, canonicalOrder });
     if (this.closing) {
       this.bridge.close();
       return;
@@ -186,17 +255,27 @@ export class PiEngine extends EngineCore implements MainEngine {
     fs.writeFileSync(this.promptFile, this.prompt(), { mode: 0o600 });
     const args = ['--mode', 'rpc', '--session-dir', dir, '--session', this.file,
       '-e', extensionPath(), '--no-skills', '--no-extensions', '--no-mcp', '--no-approve',
-      '--append-system-prompt', this.promptFile];
+      '--append-system-prompt', this.promptFile,
+      ...(excludeNative.length ? ['--exclude-tools', excludeNative.join(',')] : [])];
     const spec = /\.[cm]?js$/i.test(piPath)
       ? { command: process.execPath, args: [piPath, ...args], verbatim: false } : piSpawnSpec(info, args);
-    const env = { ...stripInheritedIdentity(piAccountEnv(accountDir)), ...this.options.extraEnv?.(),
-      PI_CODING_AGENT_DIR: accountDir, COSYEE_SESSION_ID: this.sessionId, ...ws };
+    const env = {
+      ...stripInheritedIdentity(piAccountEnv(accountDir)),
+      ...this.options.extraEnv?.(),
+      PI_CODING_AGENT_DIR: accountDir,
+      COSYEE_SESSION_ID: this.sessionId,
+      COSYEE_PI_CANONICAL_TOOLS: JSON.stringify(canonicalOrder),
+      COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(bootActiveNative),
+      ...ws,
+    };
     const proc = this.proc = new PiRpcProcess({ ...spec, env, cwd: this.cwd }, { onEvent: ev => this.receive(ev) });
     void proc.exited.then(() => {
       this.cleanup();
       this.exit(this.closing ? undefined : proc.exitMessage());
     });
     await this.state();
+    this.setBootTools(this.bridge.tools.map(canonicalCosyeeToolName));
+    this.captureBootSnapshot();
     this.extra.onNativeId(this.file);
     this.ready();
   }
@@ -314,7 +393,7 @@ export class PiEngine extends EngineCore implements MainEngine {
       const decisions = this.options.decisionStore?.list(this.sessionId);
       if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
     }
-    if (event.type === 'toolEnd') this.toolEnd(event.id);
+    if (event.type === 'toolEnd') this.toolUseEnd(event.id);
     for (const msg of this.shaper.push(event)) {
       this.pushExternal(msg);
       void this.store.append(msg).catch(e => this.options.hooks.onStatus(this.status, String(e)));
@@ -329,7 +408,9 @@ export class PiEngine extends EngineCore implements MainEngine {
         this.streaming = true;
         this.flushSteers();
         break;
-      case 'tool_execution_start': this.toolStart(ev.toolCallId); break;
+      case 'tool_execution_start':
+        this.toolUseStart(ev.toolCallId, canonicalCosyeeToolName(String(ev.toolName ?? '')));
+        break;
       case 'tool_execution_update':
         this.pushExternal({ type: 'tool_progress', tool_use_id: ev.toolCallId, tool_name: ev.toolName,
           partial_result: ev.partialResult, session_id: this.sessionId });

@@ -2103,6 +2103,13 @@ export interface ToolLoadEntry {
   source?: ToolLoadSource;
 }
 
+export interface ToolCatalogEntry {
+  description?: string;
+  source?: string;
+  lockedReason?: 'essential' | 'fixed_builtin' | 'host_blocked';
+  active?: boolean;
+}
+
 export interface ContextUsage {
   usedTokens: number;
   totalTokens: number;
@@ -2163,6 +2170,16 @@ export interface ContextUsage {
   idleCompact?: { enabled: boolean; minTokens: number };
   /** 本会话运行中被停用、但定义仍在上下文里的工具名（实时生效后、重建进程前） */
   liveDisabled?: string[];
+  /** 当前存活进程启动时实际声明给模型的工具清单（无存活进程时省略） */
+  bootTools?: string[];
+  /** 当前正在执行中（in-flight）的工具名列表 */
+  runningTools?: string[];
+  /** 工具说明、来源标识（native / builtin / hosted / mcp:cosyee / mcp:<server>）及锁定原因 */
+  toolCatalog?: Record<string, ToolCatalogEntry>;
+  /** 权限网关 / Hook / WS 失联、超时或未授信时的明确失效提示文案 */
+  toolGateAlert?: string;
+  /** 单工具上下文 token 占用是否可获知（非 claude 引擎为 false） */
+  toolTokensKnown?: boolean;
   /** 本会话仍在用修改前的工具 / 子代理设置（与全局当前设置不同） */
   profileStale?: boolean;
   /** 等下一次压缩完成、会话空闲时重建进程以释放被停用工具的占用 */

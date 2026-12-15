@@ -6,7 +6,7 @@
 // 斜杠命令里也有 /clear 之类的内置命令，这里不区分，前端只取 skill 列表里有的名字。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { RecentCall, RecentCalls, ToolStats } from '@cosyee/shared';
+import { canonicalCosyeeToolName, type RecentCall, type RecentCalls, type ToolStats } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from './paths.js';
 import { parseLine } from './transcript.js';
 
@@ -171,10 +171,11 @@ export function countToolUses(
         if (seen.has(b.id)) continue;
         seen.add(b.id);
       }
-      counts[b.name] = (counts[b.name] ?? 0) + 1;
+      const statName = typeof b.rawTool === 'string' && b.rawTool ? canonicalCosyeeToolName(b.rawTool) : b.name;
+      counts[statName] = (counts[statName] ?? 0) + 1;
       const summary = recent ? summarizeInput(b.input) : '';
-      if (recent) pushRecent(recent.tools, b.name, { at, summary });
-      if (b.name === 'Skill') {
+      if (recent) pushRecent(recent.tools, statName, { at, summary });
+      if (statName === 'Skill' || b.name === 'Skill') {
         const skillSummary =
           recent && typeof b.input?.args === 'string' && b.input.args.trim()
             ? truncateSummary(b.input.args)

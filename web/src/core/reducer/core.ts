@@ -478,7 +478,7 @@ function addSubagent(d: Draft, id: string, input: unknown, delegate = false): vo
   d.turn.subagents.push(run);
 }
 
-export function ensureTool(d: Draft, scope: string, key: string, id: string, name: string, input: unknown, streaming: boolean): void {
+export function ensureTool(d: Draft, scope: string, key: string, id: string, name: string, input: unknown, streaming: boolean, rawTool?: string): void {
   const t = getTurn(d, scope);
   if (!t) return;
   const ex = d.book.tools[id];
@@ -501,6 +501,8 @@ export function ensureTool(d: Draft, scope: string, key: string, id: string, nam
   if (stepName === 'Skill') addSkillLoad(t, id, stepInput);
   const idx = t.steps.length;
   const step: ToolStep = { kind: 'tool', id, name: stepName, input: stepInput, summary: toolSummary(stepName, stepInput) };
+  const effectiveRaw = rawTool || (foreign ? name : '');
+  if (effectiveRaw) step.rawTool = effectiveRaw;
   if (streaming) step.streaming = true;
   t.steps.push(step);
   d.book.tools[id] = foreign ? { scope, idx, foreign: name } : { scope, idx };
@@ -742,7 +744,7 @@ export function applyAssistantMessage(d: Draft, scope: string, message: unknown)
     } else if (b.type === 'tool_use') {
       const id = str(b.id);
       if (!id) continue;
-      ensureTool(d, scope, key, id, str(b.name), b.input ?? {}, false);
+      ensureTool(d, scope, key, id, str(b.name), b.input ?? {}, false, str(b.rawTool));
       if (isObj(b.input)) setToolInput(d, id, b.input);
     }
   }

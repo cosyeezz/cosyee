@@ -8,12 +8,13 @@ const send = obj => console.log(JSON.stringify({ jsonrpc: '2.0', ...obj }));
 const update = (sessionUpdate, extra) => send({ method: 'session/update', params: { sessionId, update: { sessionUpdate, ...extra } } });
 const chunk = text => update('agent_message_chunk', { content: { type: 'text', text } });
 const end = (id, stopReason = 'end_turn') => send({ id, result: { stopReason, usage: { inputTokens: 17, outputTokens: 3 } } });
-function preToolUse(name) {
-  const input = JSON.stringify({ conversationId: sessionId, hookEventName: 'PreToolUse', toolCall: { name, args: {} } });
+function preToolUse(name, args = {}) {
+  const input = JSON.stringify({ conversationId: sessionId, hookEventName: 'PreToolUse', toolCall: { name, args } });
   for (const script of ['cosyee-tool-guard.mjs', 'cosyee-main.mjs']) {
     const output = execFileSync(process.execPath, [script], { cwd: 'config', input, encoding: 'utf8' });
     const { decision, reason } = JSON.parse(output);
-    if (decision !== 'allow') throw Error('tool call denied by pre-tool hook: ' + (reason ?? ''));
+    // agy 1.5.30 语义：缺省 decision（如 {}）视为默认允许，仅显式 decision === 'deny' 拦截。
+    if (decision === 'deny') throw Error('tool call denied by pre-tool hook: ' + (reason ?? ''));
   }
 }
 
@@ -54,13 +55,28 @@ for await (let line of createInterface({ input: process.stdin })) {
   else {
     const text = params.prompt[0].text;
     const toolCall = text.startsWith('permission ') ? JSON.parse(text.slice(11)) : undefined;
+    const pretool = text.startsWith('pretool ') ? JSON.parse(text.slice(8)) : undefined;
     try {
-      if (toolCall) {
+      if (pretool) {
+        preToolUse(pretool.name, pretool.args ?? {});
+      } else if (toolCall) {
         if (toolCall.name === 'cosyee/ExitPlanMode') preToolUse('mcp_cosyee_ExitPlanMode');
       }
-      else if (!['steer', 'ask', 'quota', 'quota-no-reset'].includes(text)) preToolUse('run_command');
+      else if (!['steer', 'ask', 'quota', 'quota-no-reset', '/compact fail-error', '/compact fail-empty', '/compact fail-cancel'].includes(text)) preToolUse('run_command');
     } catch (error) {
       send({ id, error: { code: -32000, message: error.message } });
+      continue;
+    }
+    if (text === '/compact fail-error') {
+      send({ id, error: { code: -32000, message: 'compact failed' } });
+      continue;
+    }
+    if (text === '/compact fail-empty') {
+      end(id);
+      continue;
+    }
+    if (text === '/compact fail-cancel') {
+      end(id, 'cancelled');
       continue;
     }
     if (text === 'wait-model' && params.prompt.length === 1) {

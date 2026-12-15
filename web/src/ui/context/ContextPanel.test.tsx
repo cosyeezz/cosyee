@@ -768,12 +768,19 @@ describe('ContextPanel 工具', () => {
     openFold(el, '工具');
     const groupTitles = [...el.querySelectorAll('.cz-ctx__tgrp-title')].map((n) => n.textContent);
     expect(groupTitles).toEqual(['常驻', '懒加载', '未确定']);
-    expect(rowLabels(el)).toEqual(['Bash', 'Glob', 'Read', 'WebFetch', 'Notebook']);
-    expect(toggles(el).map((b) => b.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true', 'false', 'false']);
-    expect(toggles(el).map((b) => b.getAttribute('aria-label'))).toEqual(['Bash，启用，已锁定', 'Glob，启用，已锁定', 'Read，启用，已锁定', 'WebFetch，已停用', 'Notebook，已停用']);
+    expect(rowLabels(el)).toEqual(['Bash', 'Glob', 'Read', 'WebFetch', 'mcp__github__search', 'Notebook']);
+    expect(toggles(el).map((b) => b.getAttribute('aria-pressed'))).toEqual(['true', 'true', 'true', 'false', 'true', 'false']);
+    expect(toggles(el).map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Bash，启用，已锁定',
+      'Glob，启用，已锁定',
+      'Read，启用，已锁定',
+      'WebFetch，已停用',
+      'mcp__github__search，启用',
+      'Notebook，已停用',
+    ]);
     expect(el.querySelector('.cz-ctx__tchip.is-off .cz-ctx__tchip-name')?.textContent).toBe('WebFetch');
     // 启用芯片带状态点，停用的没有
-    expect(toggles(el).map((b) => !!b.querySelector('.cz-ctx__tchip-dot'))).toEqual([true, true, true, false, false]);
+    expect(toggles(el).map((b) => !!b.querySelector('.cz-ctx__tchip-dot'))).toEqual([true, true, true, false, true, false]);
     expect([...el.querySelectorAll('.cz-ctx__note')].some((n) => n.textContent?.includes('立即拦截'))).toBe(false);
   });
 
@@ -792,7 +799,7 @@ describe('ContextPanel 工具', () => {
     expect(fold.querySelector('.cz-ctx__fold-extra')).toBeNull();
     // 区块带 --tools 修饰类：展开时由样式隐藏折叠头的总数徽标
     expect(fold.closest('.cz-ctx__section')?.classList.contains('cz-ctx__section--tools')).toBe(true);
-    expect(el.querySelector('.cz-ctx__thero-num')?.textContent).toBe('5');
+    expect(el.querySelector('.cz-ctx__thero-num')?.textContent).toBe('6');
     expect(el.querySelector('.cz-ctx__thero-sub')?.textContent).toBe('个工具 · 2 已停用');
     expect(el.querySelectorAll('.cz-ctx__tmeter-seg')).toHaveLength(2);
     expect(el.querySelector('.cz-ctx__tmeter-seg.is-lazy')).not.toBeNull();
@@ -1351,5 +1358,109 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('非 Claude 会话（showClaudeControls=false, toolTokensKnown=false）渲染可管理工具芯片并显示「定义占用未知」，锁定与固定内置不可停用，可选工具可点击切换', () => {
+    const onToolToggle = vi.fn();
+    const usage: ContextUsage = {
+      ...mockContextUsage,
+      categories: [],
+      deferred: [],
+      mcpTools: [],
+      toolTokensKnown: false,
+      toolTokens: [],
+      tools: ['read_file', 'ask_question', 'EnterPlanMode'],
+      disabledTools: [],
+      toolCatalog: {
+        read_file: { source: 'builtin', lockedReason: 'essential', active: true },
+        ask_question: { source: 'builtin', lockedReason: 'fixed_builtin', active: true },
+        EnterPlanMode: { source: 'cosyee', active: true },
+      },
+    };
+    const el = render(
+      <ContextPanel
+        usage={usage}
+        loading={false}
+        showClaudeControls={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        onToolToggle={onToolToggle}
+      />,
+    );
+    openFold(el, '工具');
+    const statsText = el.querySelector('.cz-ctx__tool-stats')?.textContent ?? '';
+    expect(statsText).toContain('定义占用未知');
+    expect(statsText).not.toMatch(/定义占用\s*0\b/);
+
+    const chip = (name: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${name}"]`)!;
+    // 核心必需工具与 CLI 固定内置工具锁定不可停用
+    expect(chip('read_file').getAttribute('aria-disabled')).toBe('true');
+    expect(chip('ask_question').getAttribute('aria-disabled')).toBe('true');
+    act(() => chip('read_file').click());
+    act(() => chip('ask_question').click());
+    expect(onToolToggle).not.toHaveBeenCalled();
+
+    // 可选工具可点击切换
+    expect(chip('EnterPlanMode').getAttribute('aria-disabled')).toBeNull();
+    act(() => chip('EnterPlanMode').click());
+    expect(onToolToggle).toHaveBeenCalledWith('EnterPlanMode', false);
+  });
+
+  it('liveDisabled / bootTools / runningTools / toolGateAlert 正确呈现实时状态与 role="alert" 网关提示', () => {
+    const usage: ContextUsage = {
+      ...mockContextUsage,
+      toolTokensKnown: false,
+      tools: ['read_file', 'EnterPlanMode', 'mcp__cosyee__confirm_intent'],
+      disabledTools: ['EnterPlanMode'],
+      liveDisabled: ['EnterPlanMode'],
+      bootTools: ['read_file', 'EnterPlanMode'],
+      runningTools: ['read_file'],
+      toolGateAlert: '主会话 Hook 网关失联，已按 fail-closed 拦截',
+      toolCatalog: {
+        read_file: { source: 'builtin', lockedReason: 'essential', active: true },
+        EnterPlanMode: { source: 'cosyee', active: false },
+        mcp__cosyee__confirm_intent: { source: 'cosyee', active: true },
+      },
+    };
+    const el = render(
+      <ContextPanel
+        usage={usage}
+        loading={false}
+        showClaudeControls={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        onToolToggle={vi.fn()}
+      />,
+    );
+    openFold(el, '工具');
+    const alert = el.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('主会话 Hook 网关失联');
+
+    const chip = (name: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${name}"]`)!;
+    expect(chip('EnterPlanMode').getAttribute('aria-label')).toContain('已停用，压缩后释放');
+    expect(chip('mcp__cosyee__confirm_intent').getAttribute('aria-label')).toContain('待启用，压缩重建后加载');
+    expect(chip('read_file').getAttribute('aria-label')).toContain('调用执行中');
+  });
+
+  it('草稿浮动栏在有 sessionId 时同时提供四个操作按钮，点击「仅本会话」调用 onCommit("session")', () => {
+    const onCommit = vi.fn();
+    const onCancel = vi.fn();
+    const el = render(
+      <ContextPanel
+        sessionId="sess-123"
+        usage={mockContextUsage}
+        loading={false}
+        onRefresh={() => undefined}
+        onCompact={() => undefined}
+        toolDraft={{ dirty: true, count: 2, onCommit, onCancel }}
+      />,
+    );
+    const bar = el.querySelector('.cz-ctx__body > .cz-ctx__draft')!;
+    const labels = [...bar.querySelectorAll('button')].map((b) => b.textContent);
+    expect(labels).toEqual(['仅新会话', '仅本会话', '所有会话立即生效', '放弃修改']);
+
+    const sessionBtn = [...bar.querySelectorAll('button')].find((b) => b.textContent === '仅本会话')!;
+    act(() => sessionBtn.click());
+    expect(onCommit).toHaveBeenCalledWith('session');
   });
 });

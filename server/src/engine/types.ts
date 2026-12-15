@@ -133,6 +133,9 @@ export interface MainEngine {
   profileId: string | null;
   readonly startPeerPrompt: string | null;
   readonly liveDisabled: string[];
+  readonly bootTools?: string[];
+  readonly runningTools?: string[];
+  readonly gateAlert?: string;
   liveApply(baseDeny: string[], profileId: string): Promise<void>;
   runningSubagent(baseDeny?: readonly string[]): SubagentMode;
 

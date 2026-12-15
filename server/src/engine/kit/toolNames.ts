@@ -1,4 +1,4 @@
-import { normalizeAgyFile } from '@cosyee/shared';
+import { canonicalCosyeeToolName, normalizeAgyFile } from '@cosyee/shared';
 import type { EngineSource } from './events.js';
 import type { Json } from '../../transcript.js';
 
@@ -64,6 +64,24 @@ export function bareToolName(name: string) {
   return name.replace(/^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:/])+/, '');
 }
 
+/** 计算引擎真实原生工具名（供 rawTool 字段与独立调用计数使用）；Cosyee 桥工具归一化为标准名 */
+export function nativeToolName(source: EngineSource, name: string, bridge = false): string {
+  const bare = bareToolName(name);
+  if (bridge || bare !== name || native.has(name)) {
+    return canonicalCosyeeToolName(name);
+  }
+  if (source === 'codex') {
+    switch (name) {
+      case 'commandExecution': return 'exec_command';
+      case 'fileChange': return 'apply_patch';
+      case 'webSearch': return 'web_search';
+      case 'imageView': return 'view_image';
+      default: return canonicalCosyeeToolName(name);
+    }
+  }
+  return canonicalCosyeeToolName(name);
+}
+
 export function ccTool(source: EngineSource, name: string, input: Obj, bridge = false) {
   const bare = bareToolName(name);
   if (bridge || bare !== name || native.has(name)) {
@@ -74,7 +92,7 @@ export function ccTool(source: EngineSource, name: string, input: Obj, bridge = 
       case 'commandExecution': return { name: 'Bash', input };
       case 'fileChange': return { name: 'content' in input ? 'Write' : 'Edit', input };
       case 'webSearch': return { name: 'url' in input ? 'WebFetch' : 'WebSearch', input };
-      case 'imageView': return { name: 'Read', input: { file_path: input.path } };
+      case 'imageView': return { name: 'view_image', input: { file_path: input.path } };
       default: return { name, input };
     }
   }

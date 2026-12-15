@@ -1,7 +1,7 @@
 // Antigravity（agy）多账号：只管理在 Cosyee 里登录的账号，没有默认账号、不探测登录态。
 // 覆盖环境变量/参数隔离、登录/取消/超时/判重/重新登录、令牌文件邮箱、移除与 junction 安全、sanitize 兼容与 HTTP 路由。
 // 全部使用假 spawn 与临时目录，绝不运行真实 agy 登录或触碰真实 ~/.gemini / 系统凭据库。
-import type { ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,7 +11,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAccounts, extractIdentityHash, findAgyLoginUrl, hashEmail, readTokenEmail } from './accounts/agy.js';
-import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent } from './accounts/agy-env.js';
+import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent, ensureAgyToolGuard } from './accounts/agy-env.js';
 import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
 import type { AgyQuota } from '@cosyee/shared';
 import { createHandler } from './http.js';
@@ -237,6 +237,34 @@ describe('agy-env', () => {
     fs.writeFileSync(agentFile, '---\nname: delegate\ntools: [read_file]\n---\n', 'utf8');
     ensureAgyDelegateAgent(geminiDir);
     expect(fs.readFileSync(agentFile, 'utf8')).toBe(content);
+  });
+
+  it('ensureAgyToolGuard：主 Hook 全匹配 .* 且受管主会话 fail-closed，非托管与委派守卫行为不受破坏', () => {
+    const geminiDir = path.join(tmp, 'gemini-hooks');
+    ensureAgyToolGuard(geminiDir, { tools: ['read_file'] });
+    const configDir = path.join(geminiDir, 'config');
+    const hooks = JSON.parse(fs.readFileSync(path.join(configDir, 'hooks.json'), 'utf8'));
+    expect(hooks.cosyeeMain.PreToolUse[0].matcher).toBe('.*');
+    expect(Object.keys(hooks).indexOf('cosyee-delegate-tools')).toBeLessThan(Object.keys(hooks).indexOf('cosyeeMain'));
+
+    const runScript = (script: string, args: string[], payload: unknown, env: Record<string, string> = {}) =>
+      JSON.parse(execFileSync(process.execPath, [path.join(configDir, script), ...args], {
+        cwd: configDir,
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        env: { ...process.env, COSYEE_SESSION_ID: '', COSYEE_AGY_MAIN_HOOK: '', ...env },
+      }));
+
+    const preTool = { conversationId: '00000000-0000-0000-0000-000000000000', hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: {} } };
+    // 非托管命令行调用：cosyee-main 返回 {}，委派守卫按白名单拦截
+    expect(runScript('cosyee-main.mjs', [], preTool)).toEqual({});
+    expect(runScript('cosyee-tool-guard.mjs', ['--allow=read_file'], preTool)).toMatchObject({ decision: 'deny' });
+    expect(runScript('cosyee-tool-guard.mjs', ['--allow=read_file'], { ...preTool, toolCall: { name: 'read_file', args: {} } })).toEqual({ decision: 'allow' });
+    // 受管主会话但网关缺失：cosyee-main fail-closed 拒绝
+    expect(runScript('cosyee-main.mjs', [], preTool, { COSYEE_SESSION_ID: 'sess-1' })).toEqual({
+      decision: 'deny',
+      reason: 'Cosyee permission gateway unavailable.',
+    });
   });
 
   it('findAgyLoginUrl 与 extractIdentityHash（两种成功文案）', () => {

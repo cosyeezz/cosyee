@@ -34,6 +34,7 @@ export class Turn {
   cancelled = false;
   error?: string;
   reason = 'end_turn';
+  gotResult = false;
   answer = '';
   held = '';
   toolCount = 0;
@@ -64,6 +65,7 @@ export class Turn {
   }
 
   result(result: Json) {
+    this.gotResult = true;
     this.reason = result.stopReason ?? 'end_turn';
     if (result.usage) {
       this.usage(result.usage);

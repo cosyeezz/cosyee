@@ -2,7 +2,7 @@ import { vaultTools } from '../../vault/mcp.js';
 import type { RunnerInit } from '../../claude/runner.js';
 import { bareToolName } from './toolNames.js';
 import { randomBytes } from 'node:crypto';
-import type { ToolProfile } from '@cosyee/shared';
+import { canonicalCosyeeToolName, type ToolProfile } from '@cosyee/shared';
 import { listAgents } from '../../delegate/agents.js';
 import {
   CosyeeMcp, DELEGATE_TOOL_NAMES, DELEGATE_TOOL_NAME, mcpForSession, registerSessionMcp,
@@ -14,7 +14,12 @@ import { kitTools, type KitCardHost } from './tools.js';
 export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof CosyeeMcp>[0], 'agents'> {
   gate?: (name: string, args: Json) => string | undefined;
   naming?: 'cc' | 'bare';
+  /** 启动期工具列表快照（用于 tools/list）；缺省时在 registerEngineMcp 调用瞬间深拷贝 opts.profile() */
+  bootProfile?: Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
+  /** 实时执行权限（用于 tools/call） */
   profile: () => Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
+  /** 桥工具开始执行时回调，返回清理函数用于追踪 in-flight 运行态 */
+  onToolStart?: (name: string) => () => void;
   vaultDeps?: RunnerInit['vaultDeps'];
   host: KitCardHost;
   immediate: boolean;
@@ -22,7 +27,28 @@ export interface EngineMcpOptions extends Omit<ConstructorParameters<typeof Cosy
   skills?: () => SkillScope;
 }
 
-const tokens = new Map<string, { sessionId: string; delegates: string[]; naming: 'cc' | 'bare'; gate?: EngineMcpOptions['gate']; profile: EngineMcpOptions['profile'] }>();
+type BridgeProfile = Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
+
+function cloneBridgeProfile(p: BridgeProfile): BridgeProfile {
+  return {
+    disabledTools: [...p.disabledTools],
+    disabledAgents: {
+      native: [...p.disabledAgents.native],
+      delegate: [...p.disabledAgents.delegate],
+    },
+  };
+}
+
+const tokens = new Map<string, {
+  sessionId: string;
+  delegates: string[];
+  naming: 'cc' | 'bare';
+  gate?: EngineMcpOptions['gate'];
+  bootProfile: BridgeProfile;
+  profile: EngineMcpOptions['profile'];
+  onToolStart?: EngineMcpOptions['onToolStart'];
+  inFlight: Map<string, number>;
+}>();
 const sessions = new Map<string, () => void>();
 
 export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
@@ -47,8 +73,19 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
     unregister();
   };
   sessions.set(sessionId, dispose);
+  const lockedBootProfile = cloneBridgeProfile(opts.bootProfile ?? opts.profile());
   const delegates: string[] = [];
-  tokens.set(token, { sessionId, delegates, gate: opts.gate, naming: opts.naming ?? 'cc', profile: opts.profile });
+  const inFlight = new Map<string, number>();
+  tokens.set(token, {
+    sessionId,
+    delegates,
+    gate: opts.gate,
+    naming: opts.naming ?? 'cc',
+    bootProfile: lockedBootProfile,
+    profile: opts.profile,
+    onToolStart: opts.onToolStart,
+    inFlight,
+  });
   return {
     token, dispose,
     delegateStart: (id: string) => delegates.push(id),
@@ -56,17 +93,20 @@ export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
       const index = delegates.indexOf(id);
       if (index >= 0) delegates.splice(index, 1);
     },
+    runningTools: () => [...inFlight.keys()],
   };
 }
 
 const prefix = 'mcp__cosyee__';
 const kitNames = new Set(['Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']);
 
-function allowed(name: string, disabled: string[]) {
-  const full = prefix + name;
-  if (disabled.includes(name) || disabled.includes(full)) return false;
-  return !DELEGATE_TOOL_NAMES.includes(full) ||
-    (!disabled.includes(DELEGATE_TOOL_NAME) && !disabled.includes('delegate'));
+function allowed(name: string, disabled: readonly string[]) {
+  const bare = bareToolName(name);
+  const canon = canonicalCosyeeToolName(bare);
+  const disabledCanon = new Set(disabled.map(canonicalCosyeeToolName));
+  if (disabledCanon.has(canon)) return false;
+  const full = prefix + bare;
+  return !DELEGATE_TOOL_NAMES.includes(full) || !disabledCanon.has(DELEGATE_TOOL_NAME);
 }
 
 export async function engineRpc(token: string, read: () => Promise<Json>) {
@@ -84,16 +124,17 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
   if (typeof id !== 'string' && typeof id !== 'number') return error(-32600, 'Invalid Request');
   if (method === 'initialize') return { status: 200, body: await handler.handle(msg) };
 
-  const profile = session.profile();
+  // 发现与执行读写分离：tools/list 严格使用启动期 lockedBootProfile，保证存活期内工具定义稳定不变。
   if (method === 'tools/list') {
     const list = await handler.handle(msg);
     const tools = list.result.tools
-      .filter((t: Json) => allowed(t.name, profile.disabledTools))
+      .filter((t: Json) => allowed(t.name, session.bootProfile.disabledTools))
       .map((t: Json) => ({ ...t, name: session.naming === 'bare' || kitNames.has(t.name) ? t.name : prefix + t.name }));
     return { status: 200, body: { jsonrpc: '2.0', id, result: { tools } } };
   }
 
-  // 直接调用也检查实时权限，不能依赖客户端刷新工具清单。
+  // tools/call 校验实时权限 liveProfile + gate，不能依赖客户端刷新工具清单。
+  const profile = session.profile();
   const requested = msg.params?.name;
   if (typeof requested !== 'string') return error(-32602, 'Invalid tool name');
   const name = bareToolName(requested);
@@ -101,7 +142,16 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
   if (reason) return { status: 200, body: { jsonrpc: '2.0', id, result: {
     isError: true, content: [{ type: 'text', text: reason }],
   } } };
-  if (!allowed(name, profile.disabledTools)) return error(-32602, 'Unknown tool');
+  if (!allowed(name, profile.disabledTools)) {
+    return {
+      status: 200,
+      body: {
+        jsonrpc: '2.0',
+        id,
+        result: { isError: true, content: [{ type: 'text', text: `Tool "${name}" is disabled.` }] },
+      },
+    };
+  }
   const agent = msg.params.arguments?.agent;
   if (name === 'delegate' && typeof agent === 'string' &&
       profile.disabledAgents.delegate.some((a) => a.toLowerCase() === agent.trim().toLowerCase())) {
@@ -112,5 +162,15 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
     const toolUseId = session.delegates.shift();
     params._meta = { 'cosyee/toolUseId': toolUseId, ...params._meta };
   }
-  return { status: 200, body: await handler.handle({ ...msg, params }) };
+  const canon = canonicalCosyeeToolName(name);
+  session.inFlight.set(canon, (session.inFlight.get(canon) ?? 0) + 1);
+  const finish = session.onToolStart?.(canon);
+  try {
+    return { status: 200, body: await handler.handle({ ...msg, params }) };
+  } finally {
+    const left = (session.inFlight.get(canon) ?? 1) - 1;
+    if (left <= 0) session.inFlight.delete(canon);
+    else session.inFlight.set(canon, left);
+    finish?.();
+  }
 }

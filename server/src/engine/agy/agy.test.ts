@@ -21,7 +21,7 @@ let lifecycle: EventEmitter;
 const rows = (file = path.join(root, 'wire')): Json[] =>
   readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 
-function setup(nativeId?: string, modelRetryMs = [5, 5, 5]) {
+function setup(nativeId?: string, modelRetryMs = [5, 5, 5], baseDeny?: string[]) {
   root = mkdtempSync(path.join(tmpdir(), 'agy-main-'));
   vi.stubEnv('COSYEE_HOME', root);
   const signals = lifecycle = new EventEmitter();
@@ -43,7 +43,7 @@ function setup(nativeId?: string, modelRetryMs = [5, 5, 5]) {
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'browser', COSYEE_API_URL: 'http://127.0.0.1:1234' }),
   }, {
     agyPath: process.execPath, prefixArgs: [fileURLToPath(new URL('./fake.mjs', import.meta.url))],
-    accountDir: path.join(root, 'acc'), nativeId, onNativeId,
+    accountDir: path.join(root, 'acc'), nativeId, onNativeId, baseDeny,
     reminders: () => [{ id: 'note', text: 'once' }],
   });
   const events = () => hooks.onEvent.mock.calls.map(([e]) => e as Json);
@@ -342,16 +342,19 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
   expect(hooks.other.enabled).toBe(true);
   expect(hooks.cosyeeMain.PreInvocation[0].type).toBe('command');
   expect(hooks.cosyeeMain.PreToolUse[0].hooks[0].command).toContain('cosyee-main.mjs');
-  expect(new RegExp(hooks.cosyeeMain.PreToolUse[0].matcher).test('mcp_cosyee_ExitPlanMode')).toBe(true);
-  const run = async (name: string, event = 'PreToolUse', main = true, guard = false, raw?: string) => {
+  expect(hooks.cosyeeMain.PreToolUse[0].matcher).toBe('.*');
+  for (const tool of ['mcp_cosyee_ExitPlanMode', 'manage_task', 'update_steps', 'send_message', 'manage_subagents', 'swarm', 'run_workflow', 'call_mcp_tool', 'browser_open']) {
+    expect(new RegExp(hooks.cosyeeMain.PreToolUse[0].matcher).test(tool)).toBe(true);
+  }
+  const run = async (name: string, event = 'PreToolUse', main = true, guard = false, raw?: string, args: Json = {}, extraEnv: Record<string, string> = {}) => {
     const script = guard ? 'cosyee-tool-guard.mjs' : 'cosyee-main.mjs';
     const child = spawn(process.execPath, [path.join(dir, script), '--allow=read_file'], {
-      cwd: dir, env: { ...process.env, COSYEE_SESSION_ID: '', COSYEE_AGY_MAIN_HOOK: '' },
+      cwd: dir, env: { ...process.env, COSYEE_SESSION_ID: '', COSYEE_AGY_MAIN_HOOK: '', ...extraEnv },
     });
     let out = '';
     child.stdout.on('data', chunk => out += chunk);
     child.stdin.end(raw ?? JSON.stringify({ conversationId: main ? sid : '00000000-0000-0000-0000-000000000000',
-      hookEventName: event, toolCall: { id: 't', name, args: {} }, toolResult: 'old' }));
+      hookEventName: event, toolCall: { id: 't', name, args }, toolResult: 'old' }));
     expect((await once(child, 'close'))[0]).toBe(0);
     return JSON.parse(out);
   };
@@ -362,7 +365,9 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
     expect(await run('', 'PreToolUse', true, false, raw)).toEqual({});
   }
   expect(await run('exit_plan_mode')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('ExitPlanMode') });
-  expect(await run('invoke_subagent', 'PreToolUse', false)).toEqual({ decision: 'allow' });
+  expect(await run('enter_plan_mode')).toMatchObject({ decision: 'deny', reason: expect.stringContaining('EnterPlanMode') });
+  // 非托管外部调用返回 {}（1.5.30 语义：默认 allow 并走正常权限检查）
+  expect(await run('invoke_subagent', 'PreToolUse', false)).toEqual({});
   expect(await run('ask_question', 'PreToolUse', false, true)).toMatchObject({ decision: 'deny' });
   expect(await run('ask_question', 'PreToolUse', true, true)).toEqual({ decision: 'allow' });
   expect(await run('', 'PreInvocation')).toEqual({ injectSteps: [{ systemMessage: { systemMessage: 'once' } }] });
@@ -370,19 +375,22 @@ it('installs scoped hooks, preserves delegate guard and deduplicates reminders',
   await run('read_file', 'PostToolUse');
   await run('read_file', 'PostToolUse');
   expect((await run('read_file', 'PostToolUse')).overwriteResult).toContain('old\n');
+  // 受管主会话 fail-closed：非 2xx / 登记损坏 / 网关失联 / 环境变量受管但无网关均拒绝 PreToolUse
+  const failClosed = { decision: 'deny', reason: 'Cosyee permission gateway unavailable.' };
   const saved = readFileSync(registration(), 'utf8');
   writeFileSync(registration(), JSON.stringify({ ...JSON.parse(saved), url: JSON.parse(saved).url + '/bad' }));
-  expect(await run('read_file')).toEqual({ decision: 'allow' });
+  expect(await run('read_file')).toEqual(failClosed);
   expect(await run('', 'PreInvocation')).toEqual({});
   writeFileSync(registration(), '{');
-  expect(await run('invoke_subagent')).toEqual({ decision: 'allow' });
+  expect(await run('invoke_subagent')).toEqual(failClosed);
+  expect(await run('read_file', 'PreToolUse', false, false, undefined, {}, { COSYEE_SESSION_ID: 'local' })).toEqual(failClosed);
   writeFileSync(registration(), saved);
   const exited = once(lifecycle, 'exit');
   engine.killSync();
   await exited;
   expect(existsSync(registration())).toBe(false);
   writeFileSync(registration(), saved);
-  expect(await run('invoke_subagent')).toEqual({ decision: 'allow' });
+  expect(await run('invoke_subagent')).toEqual(failClosed);
 }, 15000);
 
 it.each([true, false])('keeps the actual model after set_model rejection (startup=%s)', async startup => {
@@ -441,7 +449,7 @@ it('retains successful settings and retries only rejected mode and effort', asyn
   expect(rows().slice(-3).map(m => m.method)).toEqual(['session/set_mode', 'session/set_config_option', 'session/prompt']);
 });
 
-it('initInfo 与 system/init 仅上报实际注册且放行的桥工具', async () => {
+it('启动快照、桥读写分离、liveApply 实时拦截与重建闭环', async () => {
   const f = setup();
   expect(await engine.initInfo()).toBeNull();
   engine.send('hello', config);
@@ -449,15 +457,164 @@ it('initInfo 与 system/init 仅上报实际注册且放行的桥工具', async 
   const initEvent = f.events().find(e => e.type === 'system' && e.subtype === 'init');
   const info = await engine.initInfo();
   expect(info?.tools).toEqual(initEvent?.tools);
+  expect(engine.bootTools).toEqual(info?.tools);
+  expect(engine.gateAlert).toBeUndefined();
+  // 11 项静态可见原生/内置工具 + 宿主桥工具（不含 generate_image / call_mcp_tool / AskUserQuestion）
   expect(info?.tools).toEqual(expect.arrayContaining([
-    'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
-    'mcp__cosyee__delegate', 'mcp__cosyee__session_send',
-    'mcp__cosyee__record_decision', 'mcp__cosyee__request_compaction',
+    'read_file', 'write_file', 'edit_file', 'run_command', 'manage_task', 'search_web',
+    'ask_question', 'update_steps', 'schedule', 'list_resources', 'read_resource',
+    'Skill', 'EnterPlanMode', 'ExitPlanMode',
+    'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_stop',
+    'mcp__cosyee__delegate_result', 'mcp__cosyee__delegate_agents',
+    'mcp__cosyee__session_send', 'mcp__cosyee__record_decision', 'mcp__cosyee__request_compaction',
   ]));
-  await engine.liveApply(['AskUserQuestion', 'mcp__cosyee__delegate'], 'p1');
-  const updated = await engine.initInfo();
-  expect(updated?.tools).not.toContain('AskUserQuestion');
-  expect(updated?.tools).not.toContain('mcp__cosyee__delegate');
-  expect(updated?.tools).not.toContain('mcp__cosyee__delegate_send');
-  expect(updated?.tools).toContain('Skill');
+  expect(info?.tools).not.toContain('generate_image');
+  expect(info?.tools).not.toContain('call_mcp_tool');
+  expect(info?.tools).not.toContain('AskUserQuestion');
+  expect(engine.resetPending).toBe(false);
+
+  const token = rows()[2].params.mcpServers[0].url.split('/').at(-1);
+  const listTools = async (tok: string) => {
+    const r = await engineRpc(tok, async () => ({ id: 1, method: 'tools/list' }));
+    return ((r.body as Json)?.result?.tools ?? []).map((t: Json) => t.name as string);
+  };
+  const beforeList = await listTools(token);
+  expect(beforeList).toContain('session_send');
+  expect(beforeList).toContain('EnterPlanMode');
+
+  // 运行期 liveApply：不改变当前进程 bootTools / tools/list，立即通过 liveDisabled / tools/call / PreToolUse 拦截
+  await engine.liveApply(['mcp__cosyee__session_send', 'EnterPlanMode'], 'p1');
+  expect(engine.resetPending).toBe(true);
+  expect(engine.liveDisabled).toEqual(['mcp__cosyee__session_send', 'EnterPlanMode']);
+  expect((await engine.initInfo())?.tools).toEqual(info?.tools);
+  expect(await listTools(token)).toEqual(beforeList);
+  const deniedCall = await engineRpc(token, async () => ({
+    id: 2, method: 'tools/call', params: { name: 'session_send', arguments: { to: 'x', text: 'hi' } },
+  }));
+  expect((deniedCall.body as Json).result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('disabled') }] });
+  const hookUrl = rows()[0].hook;
+  const hookDeny = await (await fetch(hookUrl, {
+    method: 'POST',
+    body: JSON.stringify({ hookEventName: 'PreToolUse', toolCall: { name: 'mcp_cosyee_session_send', args: {} } }),
+  })).json();
+  expect(hookDeny).toMatchObject({ decision: 'deny', reason: expect.stringContaining('disabled') });
+
+  // 跨引擎无关项与锁定工具不触发 resetPending；撤销停用回原状后 resetPending 归零
+  await engine.liveApply(['ls', 'AskUserQuestion', 'Skill', 'mcp__cosyee__delegate'], 'p2');
+  expect(engine.liveDisabled).toEqual([]);
+  expect(engine.resetPending).toBe(false);
+  await engine.liveApply([], 'p0');
+  expect(engine.liveDisabled).toEqual([]);
+  expect(engine.resetPending).toBe(false);
+
+  // /compact 成功后关闭旧进程，重建新进程才从 tools/list / bootTools 中移除已停用桥工具
+  await engine.liveApply(['mcp__cosyee__session_send'], 'p3');
+  engine.send('/compact', config);
+  await f.done(2);
+  expect(f.onTurnEnd.mock.calls[1][0]?.compactedInTurn).toBe(true);
+  const exited1 = once(lifecycle, 'exit');
+  engine.killSync();
+  await exited1;
+
+  const f2 = setup(undefined, [5, 5, 5], ['mcp__cosyee__session_send']);
+  engine.send('hello', config);
+  await f2.done();
+  const info2 = await engine.initInfo();
+  const token2 = rows()[2].params.mcpServers[0].url.split('/').at(-1);
+  expect(info2?.tools).not.toContain('mcp__cosyee__session_send');
+  expect(await listTools(token2)).not.toContain('session_send');
+  expect(engine.liveDisabled).toEqual([]);
+  expect(engine.resetPending).toBe(false);
+
+  // 再次启用并重建后恢复
+  await engine.liveApply([], 'p0');
+  expect(engine.resetPending).toBe(true);
+  const exited2 = once(lifecycle, 'exit');
+  engine.killSync();
+  await exited2;
+
+  const f3 = setup(undefined, [5, 5, 5], []);
+  engine.send('hello', config);
+  await f3.done();
+  const info3 = await engine.initInfo();
+  const token3 = rows()[2].params.mcpServers[0].url.split('/').at(-1);
+  expect(info3?.tools).toContain('mcp__cosyee__session_send');
+  expect(await listTools(token3)).toContain('session_send');
+});
+
+it('永久拦截全部 9 项冲突原生工具与 call_mcp_tool Lazy 包装的禁用桥工具', async () => {
+  const f = setup();
+  engine.send('hello', config);
+  await f.done();
+  await engine.liveApply(['mcp__cosyee__session_send'], 'p1');
+
+  for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow', 'enter_plan_mode', 'exit_plan_mode', 'submit_plan']) {
+    engine.send('pretool ' + JSON.stringify({ name: blocked }), config);
+    await f.done(f.onTurnEnd.mock.calls.length + 1);
+    expect(f.events().at(-1)).toMatchObject({ is_error: true, result: expect.stringContaining('denied by pre-tool hook') });
+  }
+
+  // call_mcp_tool Lazy 包装调用被禁用的 cosyee 桥工具时同样被 PreToolUse 拒绝
+  engine.send('pretool ' + JSON.stringify({
+    name: 'call_mcp_tool',
+    args: { ServerName: 'cosyee', ToolName: 'session_send', Arguments: { to: 'a', text: 'b' } },
+  }), config);
+  await f.done(f.onTurnEnd.mock.calls.length + 1);
+  expect(f.events().at(-1)).toMatchObject({ is_error: true, result: expect.stringContaining('disabled') });
+
+  // call_mcp_tool Lazy 包装调用未禁用的 cosyee 桥工具时放行
+  engine.send('pretool ' + JSON.stringify({
+    name: 'call_mcp_tool',
+    args: { ServerName: 'cosyee', ToolName: 'record_decision', Arguments: { text: 'ok' } },
+  }), config);
+  await f.done(f.onTurnEnd.mock.calls.length + 1);
+  expect(f.events().at(-1)).toMatchObject({ is_error: false, result: 'answer' });
+});
+
+it('1.5.30 语义：fake.mjs 在缺省 decision ({}) 下放行，但受管主会话网关异常时 fail-closed 拦截', async () => {
+  const f = setup();
+  engine.send('hello', config);
+  await f.done();
+
+  // 1) 临时覆盖为非托管返回 {} 的脚本，验证 fake.mjs 按 1.5.30 语义放行缺省 decision
+  const mainScript = path.join(root, 'config', 'cosyee-main.mjs');
+  const origScript = readFileSync(mainScript, 'utf8');
+  writeFileSync(mainScript, 'console.log("{}");\n');
+  engine.send('pretool ' + JSON.stringify({ name: 'read_file' }), config);
+  await f.done(2);
+  expect(f.events().at(-1)).toMatchObject({ is_error: false, result: 'answer' });
+
+  // 2) 恢复真实脚本并关闭本地 Hook HTTP 服务模拟宿主网关失联：受管主会话 fail-closed 拦截
+  writeFileSync(mainScript, origScript);
+  engine['local']!.close();
+  engine.send('pretool ' + JSON.stringify({ name: 'read_file' }), config);
+  await f.done(3);
+  expect(f.events().at(-1)).toMatchObject({
+    is_error: true,
+    result: expect.stringContaining('Cosyee permission gateway unavailable.'),
+  });
+});
+
+it.each(['/compact fail-error', '/compact fail-empty', '/compact fail-cancel'])('%s 不触发 markCompacted 且保留进程', async cmd => {
+  const f = setup();
+  engine.send('hello', config);
+  await f.done();
+  engine.send(cmd, config);
+  await f.done(2);
+  expect(f.onTurnEnd.mock.calls[1][0]?.compactedInTurn).toBe(false);
+  expect(engine.compactedAt).toBe(0);
+  expect(rows(f.file).some(m => m.subtype === 'compact_boundary')).toBe(false);
+  expect(engine.alive).toBe(true);
+});
+
+it('追踪 ACP in-flight 工具到 runningTools', async () => {
+  const f = setup();
+  const tool = once(lifecycle, 'tool');
+  engine.send('long', config);
+  await tool;
+  expect(engine.runningTools).toEqual(['run_command']);
+  await engine['proc']!.call('test/finishTool', {});
+  engine.send('steer', config, 'next', 'next');
+  await f.done();
+  expect(engine.runningTools).toEqual([]);
 });

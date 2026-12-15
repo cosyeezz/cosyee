@@ -59,18 +59,45 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     await rpc('tools/call', params);
     expect(callTool).toHaveBeenLastCalledWith('delegate', params.arguments, expect.anything(), 'call-1', expect.any(AbortSignal));
     profile.disabledTools = [name];
-    expect((await list()).some((t) => t.name.startsWith(name))).toBe(false);
-    expect((await rpc('tools/call', params)).error.code).toBe(-32602);
+    // 读写分离：tools/list 始终保持启动期 bootProfile 快照不变，tools/call 按实时 liveProfile 拦截并返回标准 MCP isError
+    expect((await list()).some((t) => t.name === name)).toBe(true);
+    expect(await rpc('tools/call', params)).toMatchObject({
+      result: { isError: true, content: [{ type: 'text', text: 'Tool "delegate" is disabled.' }] },
+    });
     expect(callTool).toHaveBeenCalledTimes(2);
+    // 验证 in-flight runningTools 与 onToolStart 追踪
+    let releaseCall!: () => void;
+    callTool.mockImplementationOnce(() => new Promise((resolve) => {
+      releaseCall = () => resolve({ content: [{ type: 'text', text: 'slow-ok' }] });
+    }));
     profile.disabledTools = [];
-    second = registerEngineMcp('test-session', { ...opts, naming: 'bare' });
+    const started: string[] = [];
+    const ended: string[] = [];
+    second = registerEngineMcp('test-session', {
+      ...opts,
+      naming: 'bare',
+      bootProfile: { disabledTools: ['record_decision'], disabledAgents: { native: [], delegate: [] } },
+      onToolStart: (toolName) => {
+        started.push(toolName);
+        return () => ended.push(toolName);
+      },
+    });
     const bare = await (await post('tools/list', {}, second.token)).json() as Json;
     expect(bare.result.tools.map((t: Json) => t.name)).toEqual(expect.arrayContaining(['delegate', 'ExitPlanMode']));
+    expect(bare.result.tools.some((t: Json) => t.name === 'record_decision')).toBe(false);
     const double = { ...params, name: 'mcp_cosyee_' + name };
     const invoke = async () => (await post('tools/call', double, second!.token)).json() as Promise<Json>;
-    expect((await invoke()).result.content[0].text).toBe('ok');
-    profile.disabledTools = [name];
-    expect((await invoke()).error.code).toBe(-32602);
+    const inflightReq = invoke();
+    await vi.waitFor(() => expect(second!.runningTools()).toEqual(['mcp__cosyee__delegate']));
+    expect(started).toEqual(['mcp__cosyee__delegate']);
+    releaseCall();
+    expect((await inflightReq).result.content[0].text).toBe('slow-ok');
+    expect(second.runningTools()).toEqual([]);
+    expect(ended).toEqual(['mcp__cosyee__delegate']);
+    profile.disabledTools = ['mcp_cosyee_delegate'];
+    expect(await invoke()).toMatchObject({
+      result: { isError: true, content: [{ type: 'text', text: 'Tool "delegate" is disabled.' }] },
+    });
     first.dispose();
     expect((await post('initialize')).status).toBe(401);
     expect((await post('initialize', {}, second.token)).status).toBe(200);

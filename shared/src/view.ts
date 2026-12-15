@@ -16,6 +16,8 @@ export interface ToolStep {
   /** tool_use id */
   id: string;
   name: string;
+  /** 引擎原始工具名（非 Claude 引擎归一化前原名，供右栏按真实原生工具名独立统计调用次数） */
+  rawTool?: string;
   input: unknown;
   /** 一行摘要，例如 `Bash: npm test`、`Read: src/a.ts` */
   summary: string;

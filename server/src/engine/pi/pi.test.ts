@@ -5,8 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Json } from '../../transcript.js';
+import { engineRpc } from '../kit/mcpBridge.js';
 import { TranscriptStore } from '../kit/transcript.js';
-import { createPiEngine, type PiEngine } from './index.js';
+import { createPiEngine, piCanonicalToolOrder, type PiEngine } from './index.js';
 
 const config = { model: 'test/one', effort: 'low' } as const;
 let cwd: string;
@@ -18,10 +19,11 @@ const ended = vi.fn();
 const native = vi.fn();
 const context = vi.fn();
 
-function make(isNew = true, extraEnv?: Record<string, string>) {
+function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[]) {
   const signals = lifecycle = new EventEmitter();
   return createPiEngine({
     sessionId: 'pi-test', cwd, config, isNew,
+    ...(deny ? { flagSettings: () => ({ permissions: { deny } }) } : {}),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
       onEvent(e) {
@@ -205,4 +207,278 @@ it('get_context_usage 声明能力、上报真实用量并兜底缺失值', asyn
   await close();
   engine = make(true, { FAKE_PI_NO_WINDOW: '1' });
   expect(await engine.request('get_context_usage')).toEqual({ totalTokens: 0, maxTokens: 0 });
+});
+
+it('启动传入 --exclude-tools ls 与桥 bootProfile 排除可选桥工具，并破除旧会话激活压制', async () => {
+  await close();
+  // 模拟旧会话 JSONL 历史仅保留了 ['read']，同时启动时停用 ls / EnterPlanMode / confirm_intent，
+  // 并混入锁定工具 read 和跨引擎工具 WebFetch（两者均不应被排除）
+  engine = make(
+    true,
+    { FAKE_PI_RESTORED_ACTIVE: JSON.stringify(['read']) },
+    ['ls', 'EnterPlanMode', 'mcp__cosyee__confirm_intent', 'read', 'WebFetch'],
+  );
+  await engine.initInfo();
+
+  const bootLog = read()[0];
+  expect(bootLog.excludeTools).toEqual(['ls']);
+  expect(bootLog.canonicalTools).toEqual(piCanonicalToolOrder());
+  expect(bootLog.bootActiveNative).toEqual(['read', 'bash', 'edit', 'write']);
+
+  // bootTools 不含启动排除项，但保留锁定原生工具与未排除桥工具
+  expect(engine.bootTools).toBeDefined();
+  expect(engine.bootTools).not.toContain('ls');
+  expect(engine.bootTools).not.toContain('EnterPlanMode');
+  expect(engine.bootTools).not.toContain('mcp__cosyee__confirm_intent');
+  expect(engine.bootTools).toEqual(expect.arrayContaining(['read', 'bash', 'edit', 'write', 'Skill', 'ExitPlanMode', 'mcp__cosyee__delegate']));
+  expect(engine.liveDisabled).toEqual([]);
+  expect(engine.resetPending).toBe(false);
+  expect(engine.gateAlert).toBeUndefined();
+
+  // 显式激活：恢复默认激活原生工具 + 本次注册桥工具，不误激活未开启的非默认原生工具（grep/find/powershell）
+  const rpc = (type: string, params?: Json) => (engine as unknown as { rpc(t: string, p?: Json): Promise<Json> }).rpc(type, params);
+  const stateTools = await rpc('test_state_tools');
+  expect(stateTools.activeTools).toEqual(expect.arrayContaining(['read', 'bash', 'edit', 'write', 'Skill', 'ExitPlanMode', 'mcp__cosyee__delegate']));
+  expect(stateTools.activeTools).not.toContain('ls');
+  expect(stateTools.activeTools).not.toContain('EnterPlanMode');
+  expect(stateTools.activeTools).not.toContain('grep');
+  expect(stateTools.activeTools).not.toContain('find');
+  expect(stateTools.activeTools).not.toContain('powershell');
+});
+
+it('运行中停用可选工具：tools/list 不变、gate 与 tools/call 实时拦截、撤销恢复且 resetPending=false', async () => {
+  await engine.initInfo();
+  const rpc = (type: string, params?: Json) => (engine as unknown as { rpc(t: string, p?: Json): Promise<Json> }).rpc(type, params);
+  const bridge = (engine as unknown as { bridge: { mcp?: { token: string } } }).bridge;
+  const listBridgeTools = async () => {
+    const res = await engineRpc(bridge.mcp!.token, async () => ({ id: 1, method: 'tools/list', params: {} }));
+    return ((res.body as Json).result.tools as Array<{ name: string }>).map(t => t.name);
+  };
+
+  const initialBridgeTools = await listBridgeTools();
+  expect(initialBridgeTools).toEqual(expect.arrayContaining(['EnterPlanMode', 'mcp__cosyee__confirm_intent', 'mcp__cosyee__record_decision']));
+  expect(engine.bootTools).toEqual(expect.arrayContaining(['ls', 'EnterPlanMode', 'mcp__cosyee__confirm_intent', 'mcp__cosyee__record_decision']));
+  expect(engine.resetPending).toBe(false);
+  expect(engine.liveDisabled).toEqual([]);
+
+  // 运行中停用可选原生与桥工具（混入锁定工具 read 和跨引擎 WebFetch）
+  await engine.liveApply(['ls', 'EnterPlanMode', 'mcp__cosyee__confirm_intent', 'mcp__cosyee__record_decision', 'read', 'WebFetch'], 'p1');
+  expect(engine.resetPending).toBe(true);
+  expect(engine.liveDisabled).toEqual(['ls', 'EnterPlanMode', 'mcp__cosyee__confirm_intent', 'mcp__cosyee__record_decision']);
+
+  // tools/list 严格锁定启动定义，不随运行中 liveApply 漂移
+  expect(await listBridgeTools()).toEqual(initialBridgeTools);
+
+  // gate 实时拦截直接名、大小写变体与非规范化桥名，同时放行锁定工具
+  for (const name of ['ls', 'LS', 'EnterPlanMode', 'confirm_intent', 'mcp_cosyee_confirm_intent', 'mcp__cosyee__confirm_intent', 'record_decision']) {
+    const gate = await rpc('test_gate', { toolName: name, input: {} });
+    expect(gate).toEqual({ block: true, reason: 'Tool disabled in current session.' });
+  }
+  expect(await rpc('test_gate', { toolName: 'read', input: { path: 'a.txt' } })).toEqual({});
+
+  // tools/call 实时 fail-closed 拦截
+  const blockedPlan = await rpc('test_call_tool', { name: 'EnterPlanMode', args: {} });
+  expect(blockedPlan.ok).toBe(false);
+  expect(blockedPlan.error).toContain('disabled');
+  const blockedDecision = await rpc('test_call_tool', { name: 'mcp__cosyee__record_decision', args: { text: 'd1' } });
+  expect(blockedDecision.ok).toBe(false);
+  expect(blockedDecision.error).toContain('disabled');
+
+  // 撤销停用（含空保存 / 仅含无关或锁定工具）：立即恢复执行且 resetPending 归回 false
+  await engine.liveApply(['WebFetch', 'read'], 'p0');
+  expect(engine.resetPending).toBe(false);
+  expect(engine.liveDisabled).toEqual([]);
+  for (const name of ['ls', 'EnterPlanMode', 'confirm_intent', 'mcp__cosyee__record_decision']) {
+    expect(await rpc('test_gate', { toolName: name, input: {} })).toEqual({});
+  }
+  const restoredPlan = await rpc('test_call_tool', { name: 'EnterPlanMode', args: {} });
+  expect(restoredPlan.ok).toBe(true);
+});
+
+it('WS 异常断连触发 gateAlert，in-flight 工具调用追踪准确', async () => {
+  await engine.initInfo();
+  expect(engine.gateAlert).toBeUndefined();
+  expect(engine.runningTools).toEqual([]);
+
+  // 模拟 tool_execution_start / toolEnd 追踪
+  engine.toolUseStart('t-1', 'mcp_cosyee_confirm_intent');
+  expect(engine.runningTools).toEqual(['mcp_cosyee_confirm_intent']);
+  engine.toolUseEnd('t-1');
+  expect(engine.runningTools).toEqual([]);
+
+  // 模拟运行中扩展 WS 意外断开
+  const rpc = (type: string, params?: Json) => (engine as unknown as { rpc(t: string, p?: Json): Promise<Json> }).rpc(type, params);
+  await rpc('test_disconnect_ws');
+  await vi.waitFor(() => {
+    expect(engine.gateAlert).toBeTruthy();
+  });
+});
+
+it('cosyee-pi.mjs before_provider_request 对五类典型 Provider payload 逐字节确定性重排（含 Anthropic cache_control 迁移）', async () => {
+  const mod = await import(new URL('./ext/cosyee-pi.mjs', import.meta.url).href) as {
+    default: (pi: Json) => void;
+    reorderProviderPayload: (payload: Json, canonicalOrder: string[]) => Json;
+  };
+  const extension = mod.default;
+  const reorderProviderPayload = mod.reorderProviderPayload;
+  const order = piCanonicalToolOrder();
+
+  // 1) OpenAI Chat Completions (function.name / custom.name + 未知工具保序排末尾 + 顶层键序不变)
+  const openaiA: Json = {
+    model: 'gpt-5',
+    temperature: 0,
+    tools: [
+      { type: 'function', function: { name: 'custom_z', parameters: {} } },
+      { type: 'function', function: { name: 'mcp__cosyee__delegate', parameters: {} } },
+      { type: 'custom', custom: { name: 'write' } },
+      { type: 'function', function: { name: 'read', parameters: {} } },
+      { type: 'function', function: { name: 'custom_a', parameters: {} } },
+    ],
+    messages: [{ role: 'user', content: 'hi' }],
+  };
+  const openaiB: Json = {
+    model: 'gpt-5',
+    temperature: 0,
+    tools: [
+      { type: 'function', function: { name: 'read', parameters: {} } },
+      { type: 'function', function: { name: 'mcp__cosyee__delegate', parameters: {} } },
+      { type: 'custom', custom: { name: 'write' } },
+      { type: 'function', function: { name: 'custom_z', parameters: {} } },
+      { type: 'function', function: { name: 'custom_a', parameters: {} } },
+    ],
+    messages: [{ role: 'user', content: 'hi' }],
+  };
+  reorderProviderPayload(openaiA, order);
+  reorderProviderPayload(openaiB, order);
+  expect(Object.keys(openaiA)).toEqual(['model', 'temperature', 'tools', 'messages']);
+  expect(openaiA.tools.map((t: Json) => t.function?.name ?? t.custom?.name)).toEqual([
+    'read', 'write', 'mcp__cosyee__delegate', 'custom_z', 'custom_a',
+  ]);
+  expect(JSON.stringify(openaiA)).toBe(JSON.stringify(openaiB));
+
+  // 2) OpenAI Responses (top-level name)
+  const responsesA: Json = {
+    model: 'gpt-5-codex',
+    tools: [
+      { type: 'function', name: 'EnterPlanMode', parameters: {} },
+      { type: 'function', name: 'bash', parameters: {} },
+      { type: 'function', name: 'read', parameters: {} },
+    ],
+  };
+  const responsesB: Json = {
+    model: 'gpt-5-codex',
+    tools: [
+      { type: 'function', name: 'bash', parameters: {} },
+      { type: 'function', name: 'read', parameters: {} },
+      { type: 'function', name: 'EnterPlanMode', parameters: {} },
+    ],
+  };
+  reorderProviderPayload(responsesA, order);
+  reorderProviderPayload(responsesB, order);
+  expect(responsesA.tools.map((t: Json) => t.name)).toEqual(['read', 'bash', 'EnterPlanMode']);
+  expect(JSON.stringify(responsesA)).toBe(JSON.stringify(responsesB));
+
+  // 3) Anthropic Messages（兼容 OAuth toClaudeCodeName 大小写 + 末尾 cache_control 迁移且不污染原对象）
+  const origWrite = { name: 'Write', input_schema: { type: 'object' } };
+  const origDelegate = { name: 'mcp__cosyee__delegate', input_schema: { type: 'object' } };
+  const origReadWithCache = { name: 'Read', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral' } };
+  const anthropicA: Json = {
+    model: 'claude-sonnet-4-6',
+    tools: [origWrite, origDelegate, origReadWithCache],
+  };
+  const anthropicB: Json = {
+    model: 'claude-sonnet-4-6',
+    tools: [
+      { name: 'mcp__cosyee__delegate', input_schema: { type: 'object' } },
+      { name: 'Read', input_schema: { type: 'object' } },
+      { name: 'Write', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral' } },
+    ],
+  };
+  reorderProviderPayload(anthropicA, order);
+  reorderProviderPayload(anthropicB, order);
+  expect(anthropicA.tools.map((t: Json) => t.name)).toEqual(['Read', 'Write', 'mcp__cosyee__delegate']);
+  expect(anthropicA.tools[0]).not.toHaveProperty('cache_control');
+  expect(anthropicA.tools[1]).not.toHaveProperty('cache_control');
+  expect(anthropicA.tools[2].cache_control).toEqual({ type: 'ephemeral' });
+  // 原工具定义对象未被就地污染
+  expect(origReadWithCache.cache_control).toEqual({ type: 'ephemeral' });
+  expect(origDelegate).not.toHaveProperty('cache_control');
+  expect(JSON.stringify(anthropicA)).toBe(JSON.stringify(anthropicB));
+
+  // 已按规范顺序时不做多余拷贝
+  const alreadyOrderedTools = anthropicA.tools;
+  reorderProviderPayload(anthropicA, order);
+  expect(anthropicA.tools).toBe(alreadyOrderedTools);
+
+  // 4) Google Gemini / Vertex (config.tools[*].functionDeclarations，不动 googleSearch)
+  const geminiA: Json = {
+    config: {
+      tools: [
+        { googleSearch: {} },
+        {
+          functionDeclarations: [
+            { name: 'Skill', description: 's' },
+            { name: 'write', description: 'w' },
+            { name: 'read', description: 'r' },
+          ],
+        },
+      ],
+    },
+  };
+  const geminiB: Json = {
+    config: {
+      tools: [
+        { googleSearch: {} },
+        {
+          functionDeclarations: [
+            { name: 'write', description: 'w' },
+            { name: 'Skill', description: 's' },
+            { name: 'read', description: 'r' },
+          ],
+        },
+      ],
+    },
+  };
+  reorderProviderPayload(geminiA, order);
+  reorderProviderPayload(geminiB, order);
+  expect(geminiA.config.tools[0]).toEqual({ googleSearch: {} });
+  expect(geminiA.config.tools[1].functionDeclarations.map((d: Json) => d.name)).toEqual(['read', 'write', 'Skill']);
+  expect(JSON.stringify(geminiA)).toBe(JSON.stringify(geminiB));
+
+  // 5) AWS Bedrock Converse (toolConfig.tools[*].toolSpec.name)
+  const bedrockA: Json = {
+    toolConfig: {
+      tools: [
+        { toolSpec: { name: 'mcp__cosyee__record_decision', inputSchema: {} } },
+        { toolSpec: { name: 'edit', inputSchema: {} } },
+        { toolSpec: { name: 'read', inputSchema: {} } },
+      ],
+    },
+  };
+  const bedrockB: Json = {
+    toolConfig: {
+      tools: [
+        { toolSpec: { name: 'edit', inputSchema: {} } },
+        { toolSpec: { name: 'mcp__cosyee__record_decision', inputSchema: {} } },
+        { toolSpec: { name: 'read', inputSchema: {} } },
+      ],
+    },
+  };
+  reorderProviderPayload(bedrockA, order);
+  reorderProviderPayload(bedrockB, order);
+  expect(bedrockA.toolConfig.tools.map((t: Json) => t.toolSpec.name)).toEqual(['read', 'edit', 'mcp__cosyee__record_decision']);
+  expect(JSON.stringify(bedrockA)).toBe(JSON.stringify(bedrockB));
+
+  // 6) 通过 extension(pi) 注册的 before_provider_request 钩子（兼容 event.payload 包装形态）
+  vi.stubEnv('COSYEE_PI_CANONICAL_TOOLS', JSON.stringify(order));
+  const hooks: Record<string, (ev: Json) => Json> = {};
+  extension({ on(name: string, fn: (ev: Json) => Json) { hooks[name] = fn; } });
+  const piMessages: Json = {
+    context: {
+      tools: [{ name: 'write' }, { name: 'read' }],
+    },
+  };
+  const returned = hooks.before_provider_request({ type: 'before_provider_request', payload: piMessages });
+  expect(returned).toBe(piMessages);
+  expect(piMessages.context.tools.map((t: Json) => t.name)).toEqual(['read', 'write']);
 });

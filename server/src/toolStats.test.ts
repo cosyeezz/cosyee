@@ -73,6 +73,32 @@ describe('countToolUses', () => {
     expect(counts).toEqual({ Skill: 2 });
     expect(skills).toEqual({ 'anthropic-skills:pdf': 1, pdf: 1, 'frontend-design': 1, clear: 1 });
   });
+
+  it('带 rawTool 的工具按真实原生名独立计数，Cosyee 桥工具归一化，无 rawTool 兼容 name', () => {
+    const counts: Record<string, number> = {};
+    const recent = { tools: {}, skills: {} };
+    countToolUses(
+      [
+        assistant(
+          { type: 'tool_use', id: 't1', name: 'Read', rawTool: 'read_file', input: { file_path: 'a.ts' } },
+          { type: 'tool_use', id: 't2', name: 'Read', rawTool: 'read', input: { file_path: 'b.ts' } },
+          { type: 'tool_use', id: 't3', name: 'Read', input: { file_path: 'c.ts' } },
+          { type: 'tool_use', id: 't4', name: 'mcp__cosyee__record_decision', rawTool: 'mcp_cosyee_record_decision', input: {} },
+        ),
+      ],
+      counts,
+      new Set(),
+      undefined,
+      recent,
+    );
+    expect(counts).toEqual({
+      read_file: 1,
+      read: 1,
+      Read: 1,
+      mcp__cosyee__record_decision: 1,
+    });
+    expect(Object.keys(recent.tools).sort()).toEqual(['Read', 'mcp__cosyee__record_decision', 'read', 'read_file']);
+  });
 });
 
 describe('ToolStatsStore', () => {

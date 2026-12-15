@@ -1,12 +1,19 @@
-/* ───── 窄面板（中小桌面窗口、最小的手机）：名字优先 ───── */
+/* ───── 窄面板（中小桌面窗口、最小的手机）：名字优先，工具与草稿不溢出 ───── */
 @container cz-ctx (max-width: 289.9px) {
   .cz-ctx__list--cats .cz-ctx__item { gap: 6px; }
   .cz-ctx__list--cats :is(.cz-ctx__item-tokens, .cz-ctx__item-pct) { min-width: 40px; font-size: var(--fs-xs); }
   .cz-ctx__cw-chip svg, .cz-ctx__idle-chip svg { display: none; }
+  .cz-ctx__tool-stats-grp { white-space: normal; }
+  .cz-ctx__tchip { max-width: 100%; padding-inline: var(--sp-2); }
+  .cz-ctx__tchip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cz-ctx__draft-acts { gap: var(--sp-1); }
+  .cz-ctx__draft-btn { flex: 1 1 auto; padding-inline: var(--sp-2); font-size: var(--fs-2xs); }
+  .cz-ctx__draft-btn.is-quiet { margin-left: 0; }
 }
 /* 极窄面板（240px） */
 @container cz-ctx (max-width: 259.9px) {
   .cz-ctx__tool-tag { padding: 1px 4px 2px; font-size: 9.5px; }
   .cz-ctx__prompt { margin-left: 8px; padding: 6px; }
+  .cz-ctx__tchips { gap: var(--sp-1); }
 }
 

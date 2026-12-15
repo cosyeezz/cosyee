@@ -9,13 +9,13 @@ paths:
 ## 概要
 
 - createCodexEngine 为每个会话创建独立 CodexProc。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
-- runningSubagent 固定返回 delegate。initInfo 和 turnStart 共用 sessionInfo。前端工具面板用 cc 事件名展示和管理工具，模型看到的原生工具名可能不同。fileChange 映射到 Write 或 Edit，webSearch 映射到 WebSearch 或 WebFetch，imageView 映射到 Read，commandExecution 映射到 Bash。
+- runningSubagent 固定返回 delegate。initInfo 和 turnStart 共用 sessionInfo。工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 映射到 Bash，`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（engine/kit/catalog.ts:86-137、engine/kit/toolNames.ts:78、95）。
 - CodexEvents 把通知交给 CcShaper。system init 和 result 仅实时发送，TranscriptStore 与 Agy、Pi 共用落盘规则。CodexUsageAdapter 单独向账本报告用量。get_context_usage 取最近一次 last.totalTokens 和 modelContextWindow，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
-- 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
+- 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `externalMcpDisableArgs` 注入 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（engine/codex/index.ts:64-121、228-238、319-352）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
 - turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
-- 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程。
+- 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程；压缩期间若在拿到 `turnId` 前（`compacting && !turnId`）取消，置 `cancelPending` 保留原 app-server 子进程，待 `turn/started` 后再发 `turn/interrupt`，避免误杀进程丢失压缩态（engine/codex/index.ts:168、593-596、652-661）。
 - 用量与 Agy 共用 firstThreshold。宿主把手动和工具请求转为 /compact，若带非空重点则先经 thread/inject_items 注入 developer 消息，再发 thread/compact/start（不额外起模型轮次）；空重点跳过注入。注入失败时不触发压缩并按压缩失败收尾。只在对应压缩轮 completed、无错误且未中断时写边界、清用量并排入一次纪要。
 
 - historyPoint 用 thread/turns/list 正序分页，按用户消息顺序定位，已有 clientId 时再校对 UUID。分支保留目标前一轮，回退排除目标轮并重建转录写入链。原生回退失败恢复文件备份。

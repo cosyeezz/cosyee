@@ -7,11 +7,19 @@ describe('toolRows', () => {
     expect(toolRows(['Read'], ['Read', 'Bash'], false)).toEqual([{ name: 'Read', enabled: true }]);
   });
 
-  it('Cosyee 自带的 mcp__cosyee__* 工具归到工具列表，其它 MCP 工具仍排除', () => {
-    expect(toolRows(['Bash', 'mcp__cosyee__delegate', 'mcp__github__search'], ['mcp__cosyee__other', 'mcp__x__y'])).toEqual([
+  it('Cosyee 自带的 mcp__cosyee__* 工具与命名空间展开的外部 MCP 工具都归到工具列表，并支持连字符工具名', () => {
+    expect(
+      toolRows(
+        ['Bash', 'mcp__cosyee__delegate', 'mcp__ext__alpha', 'my-tool'],
+        ['mcp__cosyee__other', 'mcp__ext-srv__run-cmd'],
+      ),
+    ).toEqual([
       { name: 'Bash', enabled: true },
       { name: 'mcp__cosyee__delegate', enabled: true },
+      { name: 'mcp__ext__alpha', enabled: true },
+      { name: 'my-tool', enabled: true },
       { name: 'mcp__cosyee__other', enabled: false },
+      { name: 'mcp__ext-srv__run-cmd', enabled: false },
     ]);
   });
 
@@ -34,13 +42,15 @@ describe('toolRows', () => {
     ]);
   });
 
-  it('init 工具在前、仅停用的在后；去重；排除 mcp__ 与非法名字', () => {
+  it('init 工具在前、仅停用的在后；去重；保留合法外部 MCP 名并排除非法名字', () => {
     expect(
-      toolRows(['Bash', 'mcp__a__b', 'Read', 'Bash', 'bad name'], ['Read', 'Notebook', 'mcp__x__y', 'Notebook', '']),
+      toolRows(['Bash', 'mcp__a__b', 'Read', 'Bash', 'bad name', 'mcp__bad'], ['Read', 'Notebook', 'mcp__x__y', 'Notebook', '']),
     ).toEqual([
       { name: 'Bash', enabled: true },
+      { name: 'mcp__a__b', enabled: true },
       { name: 'Read', enabled: false },
       { name: 'Notebook', enabled: false },
+      { name: 'mcp__x__y', enabled: false },
     ]);
   });
   it('入参缺省时返回空', () => {
@@ -161,6 +171,23 @@ describe('toolCallCounts / callsOf', () => {
     expect(toolLabel('mcp__github__search')).toBe('mcp__github__search');
     expect(toolLabel('Bash')).toBe('Bash');
   });
+  it('带 rawTool 的 ToolStep 按真实原生工具名独立统计，不混入显示别名 Read', () => {
+    const rawStep = (name: string, rawTool: string): Step => ({
+      kind: 'tool',
+      id: `${rawTool}-${Math.random()}`,
+      name,
+      rawTool,
+      input: {},
+      summary: rawTool,
+    });
+    const c = toolCallCounts([
+      turn([rawStep('Read', 'read_file'), rawStep('Read', 'view_image'), rawStep('Read', 'read_file')]),
+    ]);
+    expect(c.get('read_file')).toEqual({ main: 2, sub: 0 });
+    expect(c.get('view_image')).toEqual({ main: 1, sub: 0 });
+    expect(c.get('Read')).toBeUndefined();
+  });
+
   it('没有会话流时为空', () => {
     expect(toolCallCounts(undefined).size).toBe(0);
   });
