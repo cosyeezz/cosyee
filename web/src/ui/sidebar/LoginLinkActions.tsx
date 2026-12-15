@@ -1,5 +1,5 @@
-// 登录对话框里的登录链接操作：主按钮用系统浏览器打开，次按钮在内置浏览器打开（没有面板接收时回退系统浏览器），
-// 末尾复制方钮；下方一行淡色小字显示链接本身，方便核对。
+import { BrowserProfilePicker, useBrowserProfiles } from '../browser/useBrowserProfiles';
+import { useAuthProfile } from './authProfile';
 import { useEffect, useRef, useState } from 'react';
 import { copyText } from '../../core/browser';
 import { openExternal, openInPanel } from '../browser/links';
@@ -11,6 +11,11 @@ import './accountDialogParts.css';
 const COPIED_MS = 1500;
 
 export function LoginLinkActions({ url }: { url: string }) {
+  const browser = useBrowserProfiles();
+  const auth = useAuthProfile();
+  const selected = auth.profile || 'default';
+  const valid = browser.profiles.some(p => p.id === selected);
+  const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(timer.current), []);
@@ -24,8 +29,13 @@ export function LoginLinkActions({ url }: { url: string }) {
 
   return (
     <div className="cz-adlg-link">
+      <BrowserProfilePicker ariaLabel="授权浏览器身份" profiles={browser.profiles}
+        value={selected} onCreateProfile={browser.createProfile}
+        onChange={id => { auth.select(id); setFailed(false); }} />
+      {browser.loaded && !valid && <span role="alert">请选择有效的浏览器身份</span>}
+      {failed && <span role="alert">内置浏览器暂不可用，请重试</span>}
       <div className="cz-adlg-link__btns">
-        <Button variant="primary" asChild className="cz-adlg-link__btn">
+        <Button asChild className="cz-adlg-link__btn">
           <a
             href={url}
             target="_blank"
@@ -40,13 +50,16 @@ export function LoginLinkActions({ url }: { url: string }) {
           </a>
         </Button>
         <Button
+          variant="primary" disabled={!valid}
           className="cz-adlg-link__btn"
           onClick={() => {
-            if (!openInPanel(url)) void openExternal(url);
+            const ok = openInPanel(url, selected);
+            setFailed(!ok);
+            if (ok) auth.opened(selected);
           }}
         >
           <Icon name="globe" size={14} />
-          <span>在内置浏览器打开</span>
+          <span>一键授权</span>
         </Button>
         <IconButton
           variant="neutral"

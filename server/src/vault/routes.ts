@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../workspaces.js';
 import { VaultConflictError, type VaultItemPatch, type VaultPutItemOptions, type VaultTagPatch } from './db.js';
 import { hasPinOtpInputWrite } from './pinOtp.js';
+import { hasAccountGroupSecretWrite } from './accountGroup.js';
 import type { VaultService } from './service.js';
 import type { VaultParamDef } from './types.js';
 
@@ -148,7 +149,7 @@ function parseItemPatchBody(body: Record<string, unknown>): {
         ? (body.ui as Record<string, unknown>)
         : undefined;
   if (rawUi) {
-    if (hasPinOtpInputWrite(rawUi)) {
+    if (hasPinOtpInputWrite(rawUi) || hasAccountGroupSecretWrite(rawUi)) {
       hasSecretWrite = true;
     }
     patch.u = rawUi;
@@ -389,13 +390,28 @@ export async function handleVaultRoute(
       if (!result) throw new HttpError(404, '未找到动态码固定项');
       return sendJson(res, 200, result);
     }
+    if (method === 'GET' && (m = /^\/api\/vault\/items\/([^/]+)\/accounts\/([^/]+)\/code$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const rowId = decodeURIComponent(m[2]!);
+      const result = vault.getAccountOtpCode(id, rowId);
+      if (!result) throw new HttpError(404, '未找到账号动态码');
+      return sendJson(res, 200, result);
+    }
+    if (method === 'POST' && (m = /^\/api\/vault\/items\/([^/]+)\/accounts\/([^/]+)\/reveal$/.exec(p))) {
+      assertVaultSessionOnly(req, vault);
+      const id = decodeURIComponent(m[1]!);
+      const rowId = decodeURIComponent(m[2]!);
+      if (!vault.getItem(id)) throw new HttpError(404, '未找到条目');
+      const value = vault.revealAccountPassword(id, rowId);
+      return sendJson(res, 200, { id, rowId, value });
+    }
     if (method === 'GET' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       const item = vault.getItem(id);
       if (!item) throw new HttpError(404, '未找到条目');
       return sendJson(res, 200, { item });
     }
-    if (method === 'PATCH' && (m = /^\/api\/vault\/items\/([^/]+)(?:\/pin-otp)?$/.exec(p))) {
+    if (method === 'PATCH' && (m = /^\/api\/vault\/items\/([^/]+)(?:\/(?:pin-otp|account-group))?$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       const body = await readJson(req);
       const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);

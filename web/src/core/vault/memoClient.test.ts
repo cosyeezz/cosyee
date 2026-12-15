@@ -152,4 +152,37 @@ describe('defaultVaultMemoClient', () => {
 
     await expect(defaultVaultMemoClient.listPinOtps!()).rejects.toBeInstanceOf(VaultLockedError);
   });
+
+  it('账号分组写入走独立路径且 accountOtpCode/revealAccountPassword 带解锁头', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ token: 'tok-acct', expiresAt: 9999 }))
+      .mockResolvedValueOnce(jsonResponse({ error: '未找到' }, 404))
+      .mockResolvedValueOnce(jsonResponse({ code: '654321', period: 30 }))
+      .mockResolvedValueOnce(jsonResponse({ value: 'row-secret' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await defaultVaultMemoClient.unlock('secret-master');
+    await expect(
+      defaultVaultMemoClient.updateItem('acct-1', {
+        u: { 'accounts.r1': { alias: '主号', account: 'alice', url: '', profile: '', fields: [], order: 0, password: 'pw' } },
+      }),
+    ).rejects.toThrow('未找到');
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/vault/items/acct-1/account-group');
+
+    const codeRes = await defaultVaultMemoClient.accountOtpCode!('acct/1', 'row#1');
+    expect(codeRes).toEqual({ code: '654321', period: 30 });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/vault/items/acct%2F1/accounts/row%231/code');
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({
+      method: 'GET',
+      headers: { 'x-cosyee-vault-unlock': 'tok-acct' },
+    });
+
+    const pw = await defaultVaultMemoClient.revealAccountPassword!('acct/1', 'row#1');
+    expect(pw).toBe('row-secret');
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/vault/items/acct%2F1/accounts/row%231/reveal');
+    expect(fetchMock.mock.calls[3]?.[1]).toMatchObject({
+      method: 'POST',
+      headers: { 'x-cosyee-vault-unlock': 'tok-acct' },
+    });
+  });
 });

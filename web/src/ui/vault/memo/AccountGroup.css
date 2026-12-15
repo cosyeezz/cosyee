@@ -1,0 +1,38 @@
+.cz-group, .cz-group > .ui-card, .cz-group > fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.cz-group > fieldset, .cz-group-original {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: var(--sp-3);
+  margin: 0;
+  background: var(--bg-elev);
+  overflow-wrap: anywhere;
+}
+.cz-group-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.cz-group-line > button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.cz-group > .cz-group-line, .cz-group fieldset > .cz-group-line:last-child { justify-content: space-between; }
+.cz-group fieldset label { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: center; }
+.cz-group-name {
+  flex: 1 1 12em;
+  min-width: 0;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.cz-group-name:hover { color: var(--accent); }
+.cz-group-original summary { cursor: pointer; }
+.cz-group-original pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }

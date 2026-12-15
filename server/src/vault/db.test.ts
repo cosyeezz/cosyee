@@ -14,6 +14,7 @@ import {
 import { isSealedValue, unsealFieldValue } from './fieldcrypt.js';
 import { mergeItem } from './merge.js';
 import { PIN_OTP_CUSTOM_PREFIX } from './pinOtp.js';
+import { ACCOUNT_OTP_CUSTOM_PREFIX, ACCOUNT_PW_CUSTOM_PREFIX } from './accountGroup.js';
 import { joinTagPath, normalizeParamKind, splitTagPath } from './types.js';
 
 const tmpDirs: string[] = [];
@@ -505,6 +506,204 @@ describe('vault/db (第二版类型模型本地存储)', () => {
     for (const merged of [mergeItem(wireBeforeDel, wireAfterDel), mergeItem(wireAfterDel, wireBeforeDel)]) {
       expect(merged.u?.['pins.p2']?.[0]).toBeNull();
       expect(merged.x?.[`${PIN_OTP_CUSTOM_PREFIX}p2`]?.[0]).toBeNull();
+    }
+  });
+
+  it('账号分组多条目安全持久化、旧字段与旧 pins 保留、双向同步与动态码生成', () => {
+    const dir = makeTmpDir();
+    const key = generateDataKey();
+    const db = openDb(dir, key);
+    const nowMs = 1_700_000_000_000;
+    const base32Secret = 'JBSWY3DPEHPK3PXP';
+    const uriSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    const otpUri = `otpauth://totp/GitHub:bob?secret=${uriSecret}&algorithm=SHA256&digits=8&period=60`;
+
+    // 1. 创建旧单账号 login 条目，含原密码与旧 pins 原文
+    db.putItem(
+      'acct-1',
+      {
+        f: { title: 'GitHub', note: '团队账号说明' },
+        t: { login: 1 },
+        p: {
+          'login.url': 'https://github.com',
+          'login.username': 'alice',
+          'login.profile': 'work',
+        },
+        u: {
+          'pins.legacy': { label: '恢复说明', text: '旧固定项原文保留', at: 10 },
+        },
+      },
+      { secrets: { 'login.password': 'alice-old-pw' } },
+    );
+
+    // 2. 写入多个独立账号行：首行继承旧密码，次行写入新密码和 OTP
+    const { item: afterSave } = db.putItem('acct-1', {
+      p: {
+        'login.url': 'https://github.com',
+        'login.username': 'alice',
+        'login.profile': 'work',
+      },
+      u: {
+        'accounts.primary': {
+          alias: '主号',
+          account: 'alice',
+          url: '',
+          profile: 'work',
+          fields: [{ key: '角色', value: 'Owner' }],
+          order: 0,
+          inheritLegacyPassword: true,
+        },
+        'accounts.alt': {
+          alias: '小号',
+          account: 'bob',
+          url: 'https://github.com/login',
+          profile: 'personal',
+          fields: [{ key: '邮箱', value: 'bob@example.com' }],
+          order: 1,
+          password: 'bob-secret-pw',
+          otp: otpUri,
+        },
+      },
+    });
+
+    // 视图绝不泄露明文密码、OTP 种子或保留字段键，且旧 pins 原文完整保留
+    const viewJson = JSON.stringify(afterSave);
+    expect(viewJson).not.toContain('alice-old-pw');
+    expect(viewJson).not.toContain('bob-secret-pw');
+    expect(viewJson).not.toContain(uriSecret);
+    expect(viewJson).not.toContain(ACCOUNT_PW_CUSTOM_PREFIX);
+    expect(viewJson).not.toContain(ACCOUNT_OTP_CUSTOM_PREFIX);
+    expect(afterSave.ui['pins.legacy']).toEqual({ label: '恢复说明', text: '旧固定项原文保留', at: 10 });
+    expect(afterSave.ui['accounts.primary']).toEqual({
+      alias: '主号',
+      account: 'alice',
+      url: '',
+      profile: 'work',
+      fields: [{ key: '角色', value: 'Owner' }],
+      order: 0,
+      hasPassword: true,
+      hasOtp: false,
+    });
+    expect(afterSave.ui['accounts.alt']).toEqual({
+      alias: '小号',
+      account: 'bob',
+      url: 'https://github.com/login',
+      profile: 'personal',
+      fields: [{ key: '邮箱', value: 'bob@example.com' }],
+      order: 1,
+      hasPassword: true,
+      hasOtp: true,
+      otpPeriod: 60,
+    });
+
+    // 底层 wire 均已 vf1 密封，revealParam 与直接修改保留键均被拒绝
+    const wire = db.exportItemsByIds(['acct-1'])[0]!;
+    expect(isSealedValue(wire.x?.[`${ACCOUNT_PW_CUSTOM_PREFIX}primary`]?.[0]?.value)).toBe(true);
+    expect(isSealedValue(wire.x?.[`${ACCOUNT_PW_CUSTOM_PREFIX}alt`]?.[0]?.value)).toBe(true);
+    expect(isSealedValue(wire.x?.[`${ACCOUNT_OTP_CUSTOM_PREFIX}alt`]?.[0]?.value)).toBe(true);
+    expect(db.revealParam('acct-1', `${ACCOUNT_PW_CUSTOM_PREFIX}primary`)).toBeNull();
+    expect(db.revealParam('acct-1', `${ACCOUNT_OTP_CUSTOM_PREFIX}alt`)).toBeNull();
+    expect(() => db.putItem('acct-1', { x: { [`${ACCOUNT_PW_CUSTOM_PREFIX}alt`]: null } })).toThrow();
+    expect(() => db.putItem('acct-1', {}, { secrets: { [`${ACCOUNT_OTP_CUSTOM_PREFIX}alt`]: 'x' } })).toThrow();
+
+    // 旧 login.password 仍可解封为原密码，且 revealAccountPassword 可按行解封
+    expect(db.revealParam('acct-1', 'login.password')).toBe('alice-old-pw');
+    expect(db.revealAccountPassword('acct-1', 'primary')).toBe('alice-old-pw');
+    expect(db.revealAccountPassword('acct-1', 'alt')).toBe('bob-secret-pw');
+    expect(db.revealAccountPassword('acct-1', 'missing')).toBeNull();
+
+    // 复用 generateTotp 生成动态码
+    const expectedAltTotp = generateTotp(
+      { secret: uriSecret, algorithm: 'SHA256', digits: 8, period: 60 },
+      nowMs,
+    );
+    expect(db.getAccountOtpCode('acct-1', 'alt', nowMs)).toEqual({
+      code: expectedAltTotp.code,
+      period: 60,
+    });
+    expect(db.getAccountOtpCode('acct-1', 'primary', nowMs)).toBeNull();
+
+    // 3. 调整顺序让 alt 成为首行，省略 password/otp 保留已有密文，并同步 login.password 到 alt 密码
+    const { item: reordered } = db.putItem('acct-1', {
+      p: { 'login.username': 'bob', 'login.profile': 'personal' },
+      u: {
+        'accounts.alt': {
+          alias: '主用小号',
+          account: 'bob',
+          url: 'https://github.com/login',
+          profile: 'personal',
+          fields: [{ key: '邮箱', value: 'bob@example.com' }],
+          order: 0,
+        },
+        'accounts.primary': {
+          alias: '备用主号',
+          account: 'alice',
+          url: '',
+          profile: 'work',
+          fields: [{ key: '角色', value: 'Owner' }],
+          order: 1,
+          otp: base32Secret,
+        },
+      },
+    });
+    expect(reordered.ui['accounts.alt']).toMatchObject({ order: 0, hasPassword: true, hasOtp: true, otpPeriod: 60 });
+    expect(reordered.ui['accounts.primary']).toMatchObject({ order: 1, hasPassword: true, hasOtp: true, otpPeriod: 30 });
+    expect(db.revealParam('acct-1', 'login.password')).toBe('bob-secret-pw');
+    expect(db.getAccountOtpCode('acct-1', 'primary', nowMs)).toEqual({
+      code: generateTotp({ secret: base32Secret, algorithm: 'SHA1', digits: 6, period: 30 }, nowMs).code,
+      period: 30,
+    });
+
+    // 4. 反向编辑同步：通过旧表单路径更新 login.username / login.profile / secrets['login.password']，自动同步到当前主行（alt）
+    const { item: afterLegacyEdit } = db.putItem(
+      'acct-1',
+      {
+        p: { 'login.username': 'bob-renamed', 'login.profile': 'work-2' },
+      },
+      { secrets: { 'login.password': 'bob-new-pw' } },
+    );
+    expect(afterLegacyEdit.ui['accounts.alt']).toMatchObject({
+      account: 'bob-renamed',
+      profile: 'work-2',
+      hasPassword: true,
+    });
+    expect(afterLegacyEdit.ui['accounts.primary']).toMatchObject({
+      account: 'alice',
+      profile: 'work',
+      hasPassword: true,
+    });
+    expect(afterLegacyEdit.ui['pins.legacy']).toEqual({ label: '恢复说明', text: '旧固定项原文保留', at: 10 });
+    expect(db.revealParam('acct-1', 'login.password')).toBe('bob-new-pw');
+
+    // 历史记录不暴露保留字段前缀
+    const history = db.getHistory('acct-1');
+    expect(history.length).toBeGreaterThan(0);
+    for (const h of history) {
+      expect(h.fields.some((f) => f.includes(ACCOUNT_PW_CUSTOM_PREFIX) || f.includes(ACCOUNT_OTP_CUSTOM_PREFIX))).toBe(false);
+    }
+
+    // 软删除后不生码，恢复后恢复可用
+    db.deleteItem('acct-1');
+    expect(db.getAccountOtpCode('acct-1', 'alt', nowMs)).toBeNull();
+    db.restoreItem('acct-1');
+    expect(db.getAccountOtpCode('acct-1', 'alt', nowMs)?.code).toBe(expectedAltTotp.code);
+
+    // 5. 删除账号行（null）原子清理密码与 OTP 密文并可在双端合并中对称传播墓碑
+    const wireBeforeDel = db.exportItemsByIds(['acct-1'])[0]!;
+    db.putItem('acct-1', { u: { 'accounts.alt': null } });
+    expect(db.getAccountOtpCode('acct-1', 'alt', nowMs)).toBeNull();
+    const wireAfterDel = db.exportItemsByIds(['acct-1'])[0]!;
+    expect(wireAfterDel.x?.[`${ACCOUNT_PW_CUSTOM_PREFIX}alt`]?.[0]).toBeNull();
+    expect(wireAfterDel.x?.[`${ACCOUNT_OTP_CUSTOM_PREFIX}alt`]?.[0]).toBeNull();
+    expect(wireAfterDel.x?.[`${ACCOUNT_PW_CUSTOM_PREFIX}alt`]?.[1]).toBe(wireAfterDel.u?.['accounts.alt']?.[1]);
+    expect(wireAfterDel.x?.[`${ACCOUNT_OTP_CUSTOM_PREFIX}alt`]?.[1]).toBe(wireAfterDel.u?.['accounts.alt']?.[1]);
+    // 删掉 alt 后 primary 成为主行，login.password 自动回落到 primary 的原密码
+    expect(db.revealParam('acct-1', 'login.password')).toBe('alice-old-pw');
+
+    for (const merged of [mergeItem(wireBeforeDel, wireAfterDel), mergeItem(wireAfterDel, wireBeforeDel)]) {
+      expect(merged.u?.['accounts.alt']?.[0]).toBeNull();
+      expect(merged.x?.[`${ACCOUNT_PW_CUSTOM_PREFIX}alt`]?.[0]).toBeNull();
+      expect(merged.x?.[`${ACCOUNT_OTP_CUSTOM_PREFIX}alt`]?.[0]).toBeNull();
     }
   });
 });

@@ -45,6 +45,7 @@ paths:
 - **修改记录**：更多菜单切换标题下方的字段历史，读取错误可重试。固定片段逐行排列，正文下方放不下时移到正文上方，过长时列表独立滚动。
 - **固定项动态验证码**：编辑时选「动态验证码」，默认仅在固定项使用。配置经 `PATCH /api/vault/items/:id/pin-otp` 写入，旧服务拒绝该路径，不向通用接口重试。详情和列表快捷复制均取当前码。开启同步后，`TwoFactorList` 展示同一配置，按名称或来源备忘搜索。关闭同步保留固定项，不影响备忘本身的跨设备同步。转换不会修改正文。
 - **固定片段**（`MemoPins.tsx`、`server/src/vault/pinOtp.ts`）：每条存入 `u['pins.<id>']`，普通文本值为 `{ label, text, at }`，可同时编辑名称和内容，新固定项名称默认为空；空名称显示内容，仅列表按宽度省略，复制保留全文，按 at 升序展示，删除写 null 墓碑。可选动态码固定项：PATCH `u['pins.<id>']` 传 `{ label, text: '', at, otp: { sync, input? } }`，返回 `ui` 同键 `{ label, text: '', at, otp: { sync, period } }`，密钥经字段级密封存于保留自定义字段 `x['__pin_otp.<id>']`（不暴露在通用视图/编辑/历史/reveal），取消固定或切回文本时原子清理；通过受解锁保护的 `GET /api/vault/items/:id/pins/:pinId/code` 算码、`GET /api/vault/pin-otps` 列出 `sync: true` 同步项。MCP 不暴露片段。
+- **账号分组多条目 Hook**（`web/src/ui/vault/memo/useAccountGroup.ts`、`memoClient.ts`）：提供 `AccountRow`（含可选 `hasPassword`/`hasOtp`）与 `useAccountGroup(item, options?)`，旧单账号条目自动映射为默认主行（`primary`）且绝不回显密码/OTP 明文；`save(rows, url)` 经独立路径 `PATCH /api/vault/items/:id/account-group` 持久化（防旧服务明文落盘），留空密文保留原值、首次迁移由服务端原地继承 `login.password`、不动旧 `pins.*` 原文并同步 `login.url`/`login.username`/`login.profile`；`copyOtp(row)` 调 `GET /api/vault/items/:id/accounts/:rowId/code` 复制当前动态码，`copyPassword(row)` 经 `POST /api/vault/items/:id/accounts/:rowId/reveal` 解封真实密码并 30 秒自动清空剪贴板（绝不复制占位符）。
 
 ## 踩坑
 

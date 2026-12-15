@@ -1,9 +1,9 @@
-- 会话账号、跨引擎侧栏、换号 → session-switch.md
-- agy/pi/codex 账号模型 → engine.md
+- 会话侧栏换号 → session-switch.md
+- 引擎账号 → engine.md
 - 额度接口 → quota.md
 - 交接 → handoff.md
 - MCP 同步 → mcp-sync.md
-- 账户菜单 → account-menu.md
+- 账户菜单与授权 → account-menu.md
 - 额度看板 → quota-panel.md
 - 账号停用 → disable.md
 - 模型映射 → model-map.md

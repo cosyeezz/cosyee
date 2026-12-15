@@ -1179,6 +1179,16 @@ export class VaultService {
     return this.requireDb().getPinOtpCode(itemId, pinId, this.nowFn().getTime());
   }
 
+  /** 计算指定账号分组单行的当前 TOTP（不返回种子） */
+  getAccountOtpCode(itemId: string, rowId: string): VaultPinOtpCode | null {
+    return this.requireDb().getAccountOtpCode(itemId, rowId, this.nowFn().getTime());
+  }
+
+  /** 内部入口：解封指定账号分组单行的密码 */
+  revealAccountPassword(itemId: string, rowId: string): string | null {
+    return this.requireDb().revealAccountPassword(itemId, rowId);
+  }
+
   /** 列出所有有效未删除且 sync:true 的备忘固定项 OTP 摘要 */
   listSyncedPinOtps(): VaultPinOtpSummary[] {
     return this.requireDb().listSyncedPinOtps();

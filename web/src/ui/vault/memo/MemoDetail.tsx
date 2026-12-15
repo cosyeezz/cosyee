@@ -1,3 +1,4 @@
+import { AccountGroup } from './AccountGroup';
 import type { KeepLoginItem } from '@cosyee/shared';
 import { api } from '../../../core/api';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../../kit';
@@ -49,6 +50,7 @@ export interface MemoDetailBodyProps {
   onTogglePin: () => void;
   profileLabel?: (id?: string | null) => string;
   keepLoginItems?: readonly KeepLoginItem[];
+  onGroupSaved?: () => void;
   onRefreshKeepLogin?: () => void;
 }
 
@@ -86,6 +88,7 @@ export function MemoDetailBody({
   onTogglePin,
   profileLabel,
   keepLoginItems = [],
+  onGroupSaved,
   onRefreshKeepLogin,
 }: MemoDetailBodyProps) {
   const pins = itemPins(item);
@@ -96,8 +99,9 @@ export function MemoDetailBody({
       onToast(`已复制${label}`);
     }
   };
-  const rows = paramRows(item, types);
   const order = ['login.username', 'login.password', 'login.url', 'login.profile'];
+  const rows = paramRows(item, types).filter(row =>
+    !item.types.includes('login') || !order.includes(row.key));
   const rank = (key: string) => order.includes(key) ? order.indexOf(key) : order.length;
   rows.sort((a, b) => rank(a.key) - rank(b.key));
   const customs = Object.entries(item.custom ?? {});
@@ -289,6 +293,9 @@ export function MemoDetailBody({
         </section>
       )}
 
+      {item.types.includes('login') && (
+        <AccountGroup key={item.id} item={item} toast={onToast} used={onUsed} options={{ client, withUnlock, onSaved: onGroupSaved }} />
+      )}
       {(rows.length > 0 || customs.length > 0) && (
         <div className="vh-fields">
           {rows.map((r) => (
@@ -352,9 +359,23 @@ export function MemoDetailBody({
 
       {photo && <MemoPhoto client={client} attachmentId={photo.id} />}
 
-      {item.note ? (
+      {item.types.includes('login') ? (
+        <details className="cz-group-original">
+          <summary>原文</summary>
+          <section ref={noteSection} className="vh-section cz-memo-note">
+            <div className="cz-group-line">
+              <Button size="sm" variant="ghost" onClick={onEdit}>编辑原文</Button>
+              <Button size="sm" variant="ghost" disabled={!item.note}
+                onClick={async () => onToast(await copySecretWithClear(item.note ?? '') ? '原文已复制' : '复制失败')}>复制原文</Button>
+            </div>
+            <pre>{item.note || '暂无原文'}</pre>
+            <MemoPinList key={item.id} client={client} itemId={item.id}
+              onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
+          </section>
+        </details>
+      ) : item.note ? (
         <section ref={noteSection} className="vh-section cz-memo-note">
-          <h3>{item.types.includes('login') ? '备注' : '正文'}
+          <h3>正文
             <IconButton size="sm" aria-label="复制正文" onClick={() => void copy(item.note, '正文')}><Icon name="copy" size={13} /></IconButton>
           </h3>
           <PinnableNote pins={pins} onPatchUi={onPatchUi} onToast={onToast}>
@@ -542,6 +563,7 @@ export function MemoDetail({ data, gate, tabsClient, devComposeText, onOpenSync,
         onToast={showToast} withUnlock={withUnlock} onPatchUi={u => patchItemUi(selected.id, u)}
         onUsed={() => record(selected.id)} onTogglePin={() => void togglePin(selected)}
         profileLabel={data.profileLabel} keepLoginItems={data.keepLoginItems}
+        onGroupSaved={() => { void store.refresh(); data.refreshKeepLogin(); }}
         onRefreshKeepLogin={data.refreshKeepLogin} />
     );
   })();

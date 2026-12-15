@@ -673,4 +673,150 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     expect((await call('GET', '/api/vault/items/memo-otp/pins/o2/code', { headers: unlocked })).status).toBe(404);
     expect((await call('GET', '/api/vault/pin-otps', { headers: unlocked })).json).toEqual({ pins: [] });
   });
+
+  it('账号分组多条目路由：敏感写入需同源会话鉴权，支持算码、解锁保护且不泄露明文', async () => {
+    const { call, vault, now } = await startServer();
+    const sameOrigin = { 'sec-fetch-site': 'same-origin' };
+    const base32 = 'JBSWY3DPEHPK3PXP';
+
+    expect(
+      (
+        await call('POST', '/api/vault/items', {
+          headers: sameOrigin,
+          body: {
+            id: 'acct-route',
+            title: 'Cloud',
+            types: ['login'],
+            params: { 'login.url': 'https://cloud.example.com', 'login.username': 'root', 'login.profile': 'work' },
+            secrets: { 'login.password': 'legacy-root-pw' },
+            u: { 'pins.old': { label: '说明', text: '保留原文', at: 1 } },
+          },
+        })
+      ).status,
+    ).toBe(201);
+
+    // 跨站或代理写入账号敏感值均返回 403
+    expect(
+      (
+        await call('PATCH', '/api/vault/items/acct-route/account-group', {
+          body: {
+            u: {
+              'accounts.r1': { alias: '主号', account: 'root', url: '', profile: 'work', fields: [], order: 0, password: 'p1' },
+            },
+          },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call('PATCH', '/api/vault/items/acct-route/account-group', {
+          useAgent: true,
+          headers: sameOrigin,
+          body: {
+            u: {
+              'accounts.r1': { alias: '主号', account: 'root', url: '', profile: 'work', fields: [], order: 0, otp: base32 },
+            },
+          },
+        })
+      ).status,
+    ).toBe(403);
+
+    // 同源会话写入两行（含继承旧密码与新 OTP）
+    const saved = await call('PATCH', '/api/vault/items/acct-route/account-group', {
+      headers: sameOrigin,
+      body: {
+        params: { 'login.url': 'https://cloud.example.com', 'login.username': 'root', 'login.profile': 'work' },
+        u: {
+          'accounts.primary': {
+            alias: '主号',
+            account: 'root',
+            url: '',
+            profile: 'work',
+            fields: [{ key: '区域', value: 'ap-east-1' }],
+            order: 0,
+            inheritLegacyPassword: true,
+          },
+          'accounts.r2': {
+            alias: '测试号',
+            account: 'dev',
+            url: '',
+            profile: 'dev',
+            fields: [],
+            order: 1,
+            password: 'dev-secret-password',
+            otp: base32,
+          },
+        },
+      },
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.raw).not.toContain('legacy-root-pw');
+    expect(saved.raw).not.toContain('dev-secret-password');
+    expect(saved.raw).not.toContain(base32);
+    expect(saved.raw).not.toContain('__account_pw.');
+    expect(saved.raw).not.toContain('__account_otp.');
+    expect(saved.json).toMatchObject({
+      item: {
+        ui: {
+          'pins.old': { label: '说明', text: '保留原文', at: 1 },
+          'accounts.primary': { alias: '主号', account: 'root', hasPassword: true, hasOtp: false },
+          'accounts.r2': { alias: '测试号', account: 'dev', hasPassword: true, hasOtp: true, otpPeriod: 30 },
+        },
+      },
+    });
+
+    // reveal 拒绝保留账号密文字段
+    expect(
+      (
+        await call('POST', '/api/vault/items/acct-route/reveal', {
+          headers: sameOrigin,
+          body: { key: '__account_pw.r2' },
+        })
+      ).json,
+    ).toEqual({ id: 'acct-route', key: '__account_pw.r2', value: null });
+    expect(
+      (
+        await call('POST', '/api/vault/items/acct-route/reveal', {
+          headers: sameOrigin,
+          body: { key: '__account_otp.r2' },
+        })
+      ).json,
+    ).toEqual({ id: 'acct-route', key: '__account_otp.r2', value: null });
+
+    // 专用账号行密码解封接口：仅同源已解锁界面会话可访问
+    expect(
+      (await call('POST', '/api/vault/items/acct-route/accounts/r2/reveal')).status,
+    ).toBe(403);
+    expect(
+      (await call('POST', '/api/vault/items/acct-route/accounts/r2/reveal', { useAgent: true, headers: sameOrigin })).status,
+    ).toBe(403);
+    expect(
+      (await call('POST', '/api/vault/items/acct-route/accounts/r2/reveal', { headers: sameOrigin })).json,
+    ).toEqual({ id: 'acct-route', rowId: 'r2', value: 'dev-secret-password' });
+    expect(
+      (await call('POST', '/api/vault/items/acct-route/accounts/primary/reveal', { headers: sameOrigin })).json,
+    ).toEqual({ id: 'acct-route', rowId: 'primary', value: 'legacy-root-pw' });
+
+    // 获取账号行动态码（不返回种子）
+    const codeRes = await call('GET', '/api/vault/items/acct-route/accounts/r2/code');
+    expect(codeRes.status).toBe(200);
+    expect(codeRes.json).toEqual({
+      code: generateTotp({ secret: base32, algorithm: 'SHA1', digits: 6, period: 30 }, now).code,
+      period: 30,
+    });
+    expect(codeRes.raw).not.toContain(base32);
+    expect((await call('GET', '/api/vault/items/acct-route/accounts/primary/code')).status).toBe(404);
+    expect((await call('GET', '/api/vault/items/acct-route/accounts/r2/code', { useAgent: true })).status).toBe(403);
+
+    // 锁定后拒绝访问，解锁后恢复
+    await vault.setMaster('master-123', { current: undefined });
+    expect(await call('GET', '/api/vault/items/acct-route/accounts/r2/code')).toMatchObject({
+      status: 403,
+      json: { code: 'vault_locked' },
+    });
+    const { token } = await vault.unlock('master-123');
+    expect(
+      (await call('GET', '/api/vault/items/acct-route/accounts/r2/code', { headers: { 'x-cosyee-vault-unlock': token } })).status,
+    ).toBe(200);
+  });
 });

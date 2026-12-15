@@ -36,6 +36,10 @@ export interface VaultMemoClient {
   photoBlob(attachmentId: string): Promise<Blob>;
   /** 获取固定项动态验证码当前码 */
   pinCode?(itemId: string, id: string): Promise<{ code: string; period: number }>;
+  /** 获取账号分组单行动态验证码当前码 */
+  accountOtpCode?(itemId: string, rowId: string): Promise<{ code: string; period: number }>;
+  /** 解封账号分组单行密码（仅同源已解锁界面会话） */
+  revealAccountPassword?(itemId: string, rowId: string): Promise<string | null>;
   /** 列出同步到 2FA 的固定项动态验证码 */
   listPinOtps?(): Promise<SyncedPinOtp[]>;
 }
@@ -98,10 +102,13 @@ export const defaultVaultMemoClient: VaultMemoClient = {
   getItem: async id => (await request<ItemResponse>(itemPath(id))).item,
   createItem: async patch => (await request<ItemResponse>('items', 'POST', patch)).item,
   async updateItem(id, patch) {
-    // 旧服务的通用 PATCH 会原样保存未知的 otp.input。独立路径让旧服务拒绝此写入。
-    const otp = Object.entries(patch.u ?? {}).some(([key, value]) =>
+    // 旧服务的通用 PATCH 会原样保存未知的 otp.input / accounts 敏感字段。独立路径让旧服务拒绝此写入。
+    const uiEntries = Object.entries(patch.u ?? {});
+    const accountGroup = uiEntries.some(([key]) => key.startsWith('accounts.'));
+    const otp = uiEntries.some(([key, value]) =>
       key.startsWith('pins.') && value && typeof value === 'object' && 'otp' in value);
-    return (await request<ItemResponse>(itemPath(id) + (otp ? '/pin-otp' : ''), 'PATCH', patch)).item;
+    const suffix = accountGroup ? '/account-group' : otp ? '/pin-otp' : '';
+    return (await request<ItemResponse>(itemPath(id) + suffix, 'PATCH', patch)).item;
   },
   recordUse: async (id, delta) => { await request(itemPath(id) + '/use', 'POST', { delta }); },
   deleteItem: async id => { await request(itemPath(id), 'DELETE'); },
@@ -145,5 +152,7 @@ export const defaultVaultMemoClient: VaultMemoClient = {
     return response.blob();
   },
   pinCode: (itemId, id) => request<{ code: string; period: number }>(itemPath(itemId) + '/pins/' + encodeURIComponent(id) + '/code'),
+  accountOtpCode: (itemId, rowId) => request<{ code: string; period: number }>(itemPath(itemId) + '/accounts/' + encodeURIComponent(rowId) + '/code'),
+  revealAccountPassword: async (itemId, rowId) => (await request<{ value: string | null }>(itemPath(itemId) + '/accounts/' + encodeURIComponent(rowId) + '/reveal', 'POST', {})).value,
   listPinOtps: async () => (await request<{ pins: SyncedPinOtp[] }>('pin-otps')).pins,
 };

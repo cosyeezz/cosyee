@@ -4,7 +4,7 @@
 // 下面用分隔线隔开 Antigravity / Codex / CodeBuddy / DeepSeek 分组（仅展示额度与悬停详情，不可点击切换；未安装或无已登录账号时不显示）；
 // 底部是「管理账号」（AccountManager：全部账号的卡片、添加、编辑、改名、移除、清理重复、kiro.rs 引擎）、外观。
 // 状态和接口调用都在这里，弹层和管理面板共用。
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   type Account, type AccountApiInfo, type AccountEntry, type AccountList, type AccountTestResult, type ApiModelMap, type AccountLogin,
   type AgyAccountEntry, type AgyAccountList, type AgyTestResult, type CodexAccountEntry, type CodexAccountList,
@@ -37,6 +37,11 @@ import { openVaultDialog, useVaultStatus } from '../../core/vault/store';
 import { vaultTone } from '../vault/vaultTone';
 import { boardUpdatedAt, buildBoard } from './quotaBoardData';
 import { useDismiss } from './useDismiss';
+import {
+  ACCOUNT_AUTH_EVENT, AuthProfileProvider, authProfileFamily, clearAccountAuthProfile,
+  getAccountAuthProfile, normalizeAccountAuthKind, saveAccountAuthProfile,
+  type AccountAuthDetail, type AccountAuthKind, type AuthProfileState,
+} from './authProfile';
 
 export {
   agySubtitle, agyTitle, apiHost, apiMapNote, codexPlan, codexSubtitle, codexTitle, entrySubtitle, entryTitle, piPlan, piSubtitle, piTitle, planChip,
@@ -50,6 +55,8 @@ export interface AccountMenuProps {
   remote?: boolean;
   /** 由侧栏占位触发器点击后懒加载挂载时直接展开弹层 */
   initialOpen?: boolean;
+  /** 从保险箱条目发起的账号授权请求（带指定浏览器身份与服务商，默认 codex） */
+  authRequest?: { profile: string; kind?: AccountAuthKind; seq: number } | null;
 }
 
 interface DialogState {
@@ -79,7 +86,7 @@ function consumeAddKiroParam(): boolean {
   return true;
 }
 
-export function AccountMenu({ account, version = 0, remote = false, initialOpen = false }: AccountMenuProps) {
+export function AccountMenu({ account, version = 0, remote = false, initialOpen = false, authRequest = null }: AccountMenuProps) {
   const [open, setOpen] = useState(initialOpen);
   /** 管理账号面板 */
   const [manage, setManage] = useState(false);
@@ -104,6 +111,13 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   const [disabledBusy, setDisabledBusy] = useState<string | null>(null);
   const [maxRunsBusy, setMaxRunsBusy] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
+  const dialogRef = useRef<DialogState | null>(null);
+  dialogRef.current = dialog;
+  /** 账号授权弹窗当前选中的浏览器身份；仅在点击内置浏览器授权（opened）且登录成功（onDone）后持久化 */
+  const [authProfile, setAuthProfile] = useState('default');
+  const authProfileRef = useRef(authProfile);
+  authProfileRef.current = authProfile;
+  const openedAuthProfileRef = useRef<string | null>(null);
   /** 正在编辑模型映射的账号 */
   const [modelMap, setModelMap] = useState<ModelMapDialogProps['account'] | null>(null);
   /** 弹层或管理面板开着时每分钟推进一次，驱动额度重置倒计时与到期提示刷新 */
@@ -441,15 +455,46 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   /** 这次对话框里登录成功了（Claude 当前账号重新登录成功后要刷新整页，名字 / 套餐可能变了） */
   const loginDone = useRef(false);
-  const onDialogDone = useCallback(() => {
+  const onDialogDone = useCallback((accountId?: string | null) => {
     loginDone.current = true;
+    const cur = dialogRef.current;
+    const used = openedAuthProfileRef.current;
+    const targetId = accountId?.trim() || cur?.relogin?.id || null;
+    if (cur && used && targetId) {
+      saveAccountAuthProfile(authProfileFamily(cur.kind), targetId, used);
+    }
+    openedAuthProfileRef.current = null;
     load();
   }, [load]);
 
-  const openDialog = useCallback((d: DialogState) => {
+  const openDialog = useCallback((d: DialogState, initialProfile?: string | null) => {
     loginDone.current = false;
+    openedAuthProfileRef.current = null;
+    const remembered = d.relogin ? getAccountAuthProfile(authProfileFamily(d.kind), d.relogin.id) : null;
+    const nextProfile = initialProfile?.trim() || remembered || 'default';
+    authProfileRef.current = nextProfile;
+    setAuthProfile(nextProfile);
     setDialog(d);
   }, []);
+
+  const selectAuthProfile = useCallback((id: string) => {
+    const next = id.trim() || 'default';
+    authProfileRef.current = next;
+    setAuthProfile(next);
+  }, []);
+
+  const markAuthProfileOpened = useCallback((id: string) => {
+    const next = id.trim();
+    if (!next) return;
+    authProfileRef.current = next;
+    setAuthProfile(next);
+    openedAuthProfileRef.current = next;
+  }, []);
+
+  const authProfileCtx = useMemo<AuthProfileState>(
+    () => ({ profile: authProfile, select: selectAuthProfile, opened: markAuthProfileOpened }),
+    [authProfile, selectAuthProfile, markAuthProfileOpened],
+  );
 
   useEffect(() => {
     if (consumeAddKiroParam()) openDialog({ kind: 'kiro', resume: null });
@@ -457,6 +502,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const closeDialog = () => {
     const reload = (dialog?.kind === 'login' || dialog?.kind === 'kiro') && !!dialog.relogin?.active && loginDone.current;
+    openedAuthProfileRef.current = null;
     setDialog(null);
     if (reload) accountPage.reload();
     else load();
@@ -531,40 +577,74 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
   };
 
   /** 管理面板里每组的「添加」：登录进行中时接着那次登录 */
-  const add = (kind: AddDialogKind, opts?: { enter?: boolean }) => {
+  const add = (kind: AddDialogKind, opts?: { enter?: boolean; authProfile?: string }) => {
     const enter = opts?.enter;
+    const prof = opts?.authProfile;
     if (kind === 'login') {
       const l = data?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: claudeReloginOf(resume), resume, enter });
+      openDialog({ kind, relogin: claudeReloginOf(resume), resume, enter }, prof);
     } else if (kind === 'agy') {
       const l = agyData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: agyReloginOf(resume), resume, enter });
+      openDialog({ kind, relogin: agyReloginOf(resume), resume, enter }, prof);
     } else if (kind === 'codex') {
       const l = codexData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: codexReloginOf(resume), resume, enter });
+      openDialog({ kind, relogin: codexReloginOf(resume), resume, enter }, prof);
     } else if (kind === 'codebuddy') {
       const l = codebuddyData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: codebuddyReloginOf(resume), resume, enter });
+      openDialog({ kind, relogin: codebuddyReloginOf(resume), resume, enter }, prof);
     } else if (kind === 'dsh') {
       const l = dshData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: dshReloginOf(resume), resume, enter });
+      openDialog({ kind, relogin: dshReloginOf(resume), resume, enter }, prof);
     } else if (kind === 'pi') {
       const l = piData?.login ?? null;
       const resume = loginPending(l) ? l : null;
-      openDialog({ kind, relogin: piReloginOf(resume), resume, enter });
-    } else openDialog({ kind, resume: null, enter });
+      openDialog({ kind, relogin: piReloginOf(resume), resume, enter }, prof);
+    } else openDialog({ kind, resume: null, enter }, prof);
   };
+
+  const addRef = useRef(add);
+  addRef.current = add;
+
+  const startAuthFromVault = useCallback((profile: string, kind?: AccountAuthKind) => {
+    const clean = profile.trim();
+    if (!clean) return;
+    setOpen(false);
+    void load(false);
+    addRef.current(normalizeAccountAuthKind(kind), { authProfile: clean });
+  }, [load]);
+
+  const consumedAuthSeq = useRef(0);
+  useEffect(() => {
+    if (!authRequest || authRequest.seq === consumedAuthSeq.current) return;
+    consumedAuthSeq.current = authRequest.seq;
+    startAuthFromVault(authRequest.profile, authRequest.kind);
+  }, [authRequest, startAuthFromVault]);
+
+  useEffect(() => {
+    const onAuth = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const detail = (e as CustomEvent<Partial<AccountAuthDetail> | null>).detail;
+      const profile = detail?.profile;
+      if (typeof profile !== 'string' || !profile.trim()) return;
+      e.preventDefault();
+      startAuthFromVault(profile, normalizeAccountAuthKind(detail?.kind));
+    };
+    window.addEventListener(ACCOUNT_AUTH_EVENT, onAuth);
+    return () => window.removeEventListener(ACCOUNT_AUTH_EVENT, onAuth);
+  }, [startAuthFromVault]);
 
   const targetOf = (kind: AddDialogKind): AddTarget =>
     kind === 'login' || kind === 'api' || kind === 'kiro' ? 'claude' : kind;
 
-  const switchTarget = (target: AddTarget) => add(target === 'claude' ? 'login' : target, { enter: false });
-  const switchClaudeKind = (kind: AddKind) => add(kind, { enter: false });
+  const switchTarget = (target: AddTarget) =>
+    add(target === 'claude' ? 'login' : target, { enter: false, authProfile: authProfileRef.current });
+  const switchClaudeKind = (kind: AddKind) =>
+    add(kind, { enter: false, authProfile: authProfileRef.current });
 
   const relogin = (a: AccountEntry) =>
     openDialog({ kind: a.kiro ? 'kiro' : 'login', relogin: { id: a.id, title: entryTitle(a), active: a.active }, resume: null });
@@ -834,27 +914,27 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const remove = (a: AccountEntry, force?: boolean) => {
     setError(null);
-    api.removeAccount(a.id, force).then(() => loadClaude(), (e) => setError(msg(e)));
+    api.removeAccount(a.id, force).then(() => { clearAccountAuthProfile('claude', a.id); loadClaude(); }, (e) => setError(msg(e)));
   };
 
   const removeAgy = (a: AgyAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeAgyAccount(a.id, force).then(() => loadAgy(), (e) => setError(msg(e)));
+    api.removeAgyAccount(a.id, force).then(() => { clearAccountAuthProfile('agy', a.id); loadAgy(); }, (e) => setError(msg(e)));
   };
 
   const removeCodex = (a: CodexAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeCodexAccount(a.id, force).then(() => loadCodex(), (e) => setError(msg(e)));
+    api.removeCodexAccount(a.id, force).then(() => { clearAccountAuthProfile('codex', a.id); loadCodex(); }, (e) => setError(msg(e)));
   };
 
   const removeCodeBuddy = (a: CodeBuddyAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeCodeBuddyAccount(a.id, force).then(() => loadCodeBuddy(), (e) => setError(msg(e)));
+    api.removeCodeBuddyAccount(a.id, force).then(() => { clearAccountAuthProfile('codebuddy', a.id); loadCodeBuddy(); }, (e) => setError(msg(e)));
   };
 
   const removeDsh = (a: DshAccountEntry, force?: boolean) => {
     setError(null);
-    api.removeDshAccount(a.id, force).then(() => loadDsh(), (e) => setError(msg(e)));
+    api.removeDshAccount(a.id, force).then(() => { clearAccountAuthProfile('dsh', a.id); loadDsh(); }, (e) => setError(msg(e)));
   };
 
   const reloginPi = (a: PiAccountEntry) =>
@@ -874,7 +954,7 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
 
   const removePi = (a: PiAccountEntry, force?: boolean) => {
     setError(null);
-    api.removePiAccount(a.id, force).then(() => loadPi(), (e) => setError(msg(e)));
+    api.removePiAccount(a.id, force).then(() => { clearAccountAuthProfile('pi', a.id); loadPi(); }, (e) => setError(msg(e)));
   };
 
   const setDelegateDefault = async (group: DelegateAccountGroup, accountId: string | null) => {
@@ -1196,7 +1276,8 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
         ) : undefined;
         const onChangeKind = canSwitch ? switchClaudeKind : undefined;
 
-        switch (dialog.kind) {
+        const content = (() => {
+          switch (dialog.kind) {
           case 'login':
             return (
               <AccountDialog
@@ -1297,7 +1378,9 @@ export function AccountMenu({ account, version = 0, remote = false, initialOpen 
                 onSwitch={dialogSwitchPi}
               />
             );
-        }
+          }
+        })();
+        return <AuthProfileProvider value={authProfileCtx}>{content}</AuthProfileProvider>;
       })()}
       {modelMap && (
         <ModelMapDialog account={modelMap} onClose={() => setModelMap(null)} onDone={loadClaude} />

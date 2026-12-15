@@ -44,6 +44,22 @@ export {
   type VaultPinOtpSummary,
 } from './pinOtp.js';
 export {
+  ACCOUNT_OTP_CUSTOM_PREFIX,
+  ACCOUNT_PW_CUSTOM_PREFIX,
+  ACCOUNT_UI_PREFIX,
+  accountOtpCustomKey,
+  accountPwCustomKey,
+  accountRowIdFromReservedKey,
+  hasAccountGroupSecretWrite,
+  isReservedAccountKey,
+  isValidAccountRowId,
+  parseAccountRowPatch,
+  sanitizeAccountUiValue,
+  type AccountRowField,
+  type AccountRowUiView,
+  type ParsedAccountRowPatch,
+} from './accountGroup.js';
+export {
   SNAPSHOT_RETENTION_DAYS,
   TRASH_RETENTION_MS,
   VAULT_SCHEMA_VERSION,

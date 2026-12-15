@@ -20,6 +20,17 @@ import {
   type VaultPinOtpCode,
   type VaultPinOtpSummary,
 } from './pinOtp.js';
+import {
+  ACCOUNT_UI_PREFIX,
+  accountOtpCustomKey,
+  accountPwCustomKey,
+  accountRowIdFromReservedKey,
+  isReservedAccountKey,
+  isValidAccountRowId,
+  parseAccountRowPatch,
+  sanitizeAccountUiValue,
+  type AccountRowUiView,
+} from './accountGroup.js';
 import { computeNaturalKeyHmac, decryptDbBody, encryptDbBody } from './crypto.js';
 import { isSealedValue, sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
 import { HlcClock, hlcMs, maxHlc } from './hlc.js';
@@ -883,7 +894,7 @@ export class VaultDb {
     const custom: Record<string, VaultCustomFieldView> = {};
     if (rec.x) {
       for (const [xid, entry] of Object.entries(rec.x)) {
-        if (isReservedPinOtpKey(xid)) continue;
+        if (isReservedPinOtpKey(xid) || isReservedAccountKey(xid)) continue;
         const val = entry?.[0];
         if (!val) continue;
         if (val.sensitive || isSealedValue(val.value)) {
@@ -906,7 +917,13 @@ export class VaultDb {
     if (rec.u) {
       for (const [k, entry] of Object.entries(rec.u)) {
         if (entry && entry[0] !== undefined) {
-          ui[k] = k.startsWith(PIN_UI_PREFIX) ? sanitizePinUiValue(entry[0]) : structuredClone(entry[0]);
+          if (k.startsWith(PIN_UI_PREFIX)) {
+            ui[k] = sanitizePinUiValue(entry[0]);
+          } else if (k.startsWith(ACCOUNT_UI_PREFIX)) {
+            ui[k] = sanitizeAccountUiValue(entry[0]);
+          } else {
+            ui[k] = structuredClone(entry[0]);
+          }
         }
       }
     }
@@ -1544,6 +1561,94 @@ export class VaultDb {
     return { code, period };
   }
 
+  private readAccountPassword(
+    itemId: string,
+    xMap: Record<string, FieldEntry<CustomFieldValue | null>> | undefined,
+    rowId: string,
+  ): string | null {
+    const xid = accountPwCustomKey(rowId);
+    const cf = xMap?.[xid]?.[0];
+    if (!cf || !cf.sensitive || typeof cf.value !== 'string' || !isSealedValue(cf.value)) {
+      return null;
+    }
+    try {
+      return unsealFieldValue(this.key, itemId, xid, cf.value);
+    } catch {
+      return null;
+    }
+  }
+
+  private readAccountOtpConfig(
+    itemId: string,
+    xMap: Record<string, FieldEntry<CustomFieldValue | null>> | undefined,
+    rowId: string,
+  ): PinOtpConfig | null {
+    const xid = accountOtpCustomKey(rowId);
+    const cf = xMap?.[xid]?.[0];
+    if (!cf || !cf.sensitive || typeof cf.value !== 'string' || !isSealedValue(cf.value)) {
+      return null;
+    }
+    try {
+      const plain = unsealFieldValue(this.key, itemId, xid, cf.value);
+      return parseStoredPinOtpConfig(plain);
+    } catch {
+      return null;
+    }
+  }
+
+  private findPrimaryAccountRow(
+    uMap: Record<string, FieldEntry>,
+  ): { rowId: string; uiKey: string; value: AccountRowUiView } | null {
+    let best: { rowId: string; uiKey: string; value: AccountRowUiView } | null = null;
+    for (const [k, entry] of Object.entries(uMap)) {
+      if (!k.startsWith(ACCOUNT_UI_PREFIX)) continue;
+      const rowId = k.slice(ACCOUNT_UI_PREFIX.length);
+      if (!rowId) continue;
+      const raw = entry?.[0];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const value = sanitizeAccountUiValue(raw) as AccountRowUiView;
+      if (
+        !best ||
+        value.order < best.value.order ||
+        (value.order === best.value.order && rowId.localeCompare(best.rowId) < 0)
+      ) {
+        best = { rowId, uiKey: k, value };
+      }
+    }
+    return best;
+  }
+
+  /** 计算指定条目下账号分组单行的当前 TOTP（不返回种子） */
+  getAccountOtpCode(itemId: string, rowId: string, nowMs: number = this.nowFn().getTime()): VaultPinOtpCode | null {
+    if (!isValidAccountRowId(rowId)) return null;
+    const rec = this.itemsCache.get(itemId);
+    if (!rec || rec.mergedInto || isItemDeleted(rec)) return null;
+    const rawRow = rec.u?.[`${ACCOUNT_UI_PREFIX}${rowId}`]?.[0];
+    if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return null;
+    const config = this.readAccountOtpConfig(itemId, rec.x, rowId);
+    if (!config) return null;
+    const { code, period } = generateTotp(config, nowMs);
+    return { code, period };
+  }
+
+  /** 仅限内部入口调用：解封指定账号分组单行的密码，旧单账号未迁移时回退解封 login.password */
+  revealAccountPassword(itemId: string, rowId: string): string | null {
+    if (!isValidAccountRowId(rowId)) return null;
+    const rec = this.itemsCache.get(itemId);
+    if (!rec || rec.mergedInto || isItemDeleted(rec)) return null;
+    const rawRow = rec.u?.[`${ACCOUNT_UI_PREFIX}${rowId}`]?.[0];
+    if (rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)) {
+      return this.readAccountPassword(itemId, rec.x, rowId);
+    }
+    const hasAnyAccountRow = Object.entries(rec.u ?? {}).some(
+      ([k, entry]) => k.startsWith(ACCOUNT_UI_PREFIX) && entry?.[0] && typeof entry[0] === 'object' && !Array.isArray(entry[0]),
+    );
+    if (!hasAnyAccountRow && rowId === 'primary') {
+      return this.revealParam(itemId, 'login.password');
+    }
+    return null;
+  }
+
   /** 列出所有有效未删除且 sync:true 的备忘固定项 OTP 摘要（不返回种子） */
   listSyncedPinOtps(): VaultPinOtpSummary[] {
     const out: Array<VaultPinOtpSummary & { at: number }> = [];
@@ -1584,7 +1689,7 @@ export class VaultDb {
    * 对非敏感参数也返回其字符串值（找不到返回 null）。
    */
   revealParam(id: string, key: string): string | null {
-    if (isReservedPinOtpKey(key)) return null;
+    if (isReservedPinOtpKey(key) || isReservedAccountKey(key)) return null;
     const rec = this.itemsCache.get(id);
     if (!rec || rec.mergedInto || isItemDeleted(rec)) return null;
     const pEntry = rec.p[key];
@@ -1703,7 +1808,7 @@ export class VaultDb {
     const consumedSecrets = new Set<string>();
     if (patch.x) {
       for (const [xid, spec] of Object.entries(patch.x)) {
-        if (isReservedPinOtpKey(xid)) {
+        if (isReservedPinOtpKey(xid) || isReservedAccountKey(xid)) {
           throw new Error(`保留字段 ${xid} 不允许直接修改`);
         }
         if (spec === null) {
@@ -1747,7 +1852,7 @@ export class VaultDb {
       for (const [skey, plain] of Object.entries(opts.secrets)) {
         if (consumedSecrets.has(skey)) continue;
         if (plain === undefined) continue;
-        if (isReservedPinOtpKey(skey)) {
+        if (isReservedPinOtpKey(skey) || isReservedAccountKey(skey)) {
           throw new Error(`保留字段 ${skey} 不允许直接修改`);
         }
 
@@ -1790,6 +1895,7 @@ export class VaultDb {
     }
 
     // 7. 界面字段 u
+    let accountRowsTouched = false;
     if (patch.u) {
       const { source, pendingSecrets } = patch.u;
       if (source != null && source !== 'session' && source !== 'manual' && source !== 'photo') {
@@ -1802,7 +1908,100 @@ export class VaultDb {
       for (const [k, v] of Object.entries(patch.u)) {
         if (v === undefined) continue;
         let nextUiVal: unknown = v;
-        if (k.startsWith(PIN_UI_PREFIX)) {
+        if (k.startsWith(ACCOUNT_UI_PREFIX)) {
+          accountRowsTouched = true;
+          const rowId = k.slice(ACCOUNT_UI_PREFIX.length);
+          if (!isValidAccountRowId(rowId)) throw new Error('账号条目 id 无效');
+          const pwXid = accountPwCustomKey(rowId);
+          const otpXid = accountOtpCustomKey(rowId);
+          if (v === null) {
+            const prevPw = nextX[pwXid];
+            if (prevPw && prevPw[0] !== null) {
+              nextX[pwXid] = [null, getHlc()];
+              syncedChanged = true;
+            }
+            const prevOtp = nextX[otpXid];
+            if (prevOtp && prevOtp[0] !== null) {
+              nextX[otpXid] = [null, getHlc()];
+              syncedChanged = true;
+            }
+          } else {
+            const parsed = parseAccountRowPatch(v);
+            const existingPw = this.readAccountPassword(id, nextX, rowId);
+            let hasPassword = false;
+            if (parsed.password === null) {
+              const prevPw = nextX[pwXid];
+              if (prevPw && prevPw[0] !== null) {
+                nextX[pwXid] = [null, getHlc()];
+                syncedChanged = true;
+              }
+              hasPassword = false;
+            } else if (typeof parsed.password === 'string' && parsed.password.length > 0) {
+              if (existingPw !== parsed.password) {
+                nextX[pwXid] = [
+                  { name: rowId, value: sealFieldValue(this.key, id, pwXid, parsed.password), sensitive: true },
+                  getHlc(),
+                ];
+                syncedChanged = true;
+              }
+              hasPassword = true;
+            } else if (existingPw !== null && existingPw.length > 0) {
+              hasPassword = true;
+            } else if (parsed.inheritLegacyPassword) {
+              const legacySealed = nextP['login.password']?.[0];
+              if (typeof legacySealed === 'string' && isSealedValue(legacySealed)) {
+                try {
+                  const legacyPlain = unsealFieldValue(this.key, id, 'login.password', legacySealed);
+                  if (legacyPlain.length > 0) {
+                    nextX[pwXid] = [
+                      { name: rowId, value: sealFieldValue(this.key, id, pwXid, legacyPlain), sensitive: true },
+                      getHlc(),
+                    ];
+                    syncedChanged = true;
+                    hasPassword = true;
+                  }
+                } catch {
+                  // 旧密码无法解封时不中断写入
+                }
+              }
+            }
+
+            const existingOtp = this.readAccountOtpConfig(id, nextX, rowId);
+            let activeOtp: PinOtpConfig | null = null;
+            if (parsed.otp === null) {
+              const prevOtp = nextX[otpXid];
+              if (prevOtp && prevOtp[0] !== null) {
+                nextX[otpXid] = [null, getHlc()];
+                syncedChanged = true;
+              }
+              activeOtp = null;
+            } else if (typeof parsed.otp === 'string' && parsed.otp.trim().length > 0) {
+              const config = parsePinOtpInput(parsed.otp);
+              if (!existingOtp || canonicalJson(existingOtp) !== canonicalJson(config)) {
+                nextX[otpXid] = [
+                  { name: rowId, value: sealFieldValue(this.key, id, otpXid, JSON.stringify(config)), sensitive: true },
+                  getHlc(),
+                ];
+                syncedChanged = true;
+              }
+              activeOtp = config;
+            } else {
+              activeOtp = existingOtp;
+            }
+
+            nextUiVal = {
+              alias: parsed.alias,
+              account: parsed.account,
+              url: parsed.url,
+              profile: parsed.profile,
+              fields: parsed.fields,
+              order: parsed.order,
+              hasPassword,
+              hasOtp: Boolean(activeOtp),
+              ...(activeOtp ? { otpPeriod: activeOtp.period } : {}),
+            };
+          }
+        } else if (k.startsWith(PIN_UI_PREFIX)) {
           const pinId = k.slice(PIN_UI_PREFIX.length);
           if (!pinId) throw new Error('固定片段格式无效');
           const xid = pinOtpCustomKey(pinId);
@@ -1880,6 +2079,80 @@ export class VaultDb {
           nextU[k] = [structuredClone(nextUiVal), getHlc()];
           syncedChanged = true;
         }
+      }
+    }
+
+    // 主账号行与旧 login.* 字段双向同步
+    const primaryAccount = this.findPrimaryAccountRow(nextU);
+    if (accountRowsTouched) {
+      if (primaryAccount && !(opts.secrets && Object.prototype.hasOwnProperty.call(opts.secrets, 'login.password'))) {
+        const primaryPw = this.readAccountPassword(id, nextX, primaryAccount.rowId);
+        const prevLoginPw = nextP['login.password'];
+        if (primaryPw !== null && primaryPw.length > 0) {
+          let same = false;
+          if (prevLoginPw && typeof prevLoginPw[0] === 'string' && isSealedValue(prevLoginPw[0])) {
+            try {
+              same = unsealFieldValue(this.key, id, 'login.password', prevLoginPw[0]) === primaryPw;
+            } catch {
+              same = false;
+            }
+          }
+          if (!same) {
+            nextP['login.password'] = [sealFieldValue(this.key, id, 'login.password', primaryPw), getHlc()];
+            syncedChanged = true;
+          }
+        } else if (prevLoginPw && prevLoginPw[0] !== null) {
+          nextP['login.password'] = [null, getHlc()];
+          syncedChanged = true;
+        }
+      }
+    } else if (primaryAccount) {
+      const nextPrimary: AccountRowUiView = structuredClone(primaryAccount.value);
+      let primaryChanged = false;
+      if (patch.p && Object.prototype.hasOwnProperty.call(patch.p, 'login.username')) {
+        const uVal = typeof nextP['login.username']?.[0] === 'string' ? nextP['login.username'][0] : '';
+        if (nextPrimary.account !== uVal) {
+          nextPrimary.account = uVal;
+          primaryChanged = true;
+        }
+      }
+      if (patch.p && Object.prototype.hasOwnProperty.call(patch.p, 'login.profile')) {
+        const pVal = typeof nextP['login.profile']?.[0] === 'string' ? nextP['login.profile'][0] : '';
+        if (nextPrimary.profile !== pVal) {
+          nextPrimary.profile = pVal;
+          primaryChanged = true;
+        }
+      }
+      if (opts.secrets && Object.prototype.hasOwnProperty.call(opts.secrets, 'login.password')) {
+        const newPw = opts.secrets['login.password'];
+        const pwXid = accountPwCustomKey(primaryAccount.rowId);
+        if (newPw === null || newPw === '') {
+          const prevPw = nextX[pwXid];
+          if (prevPw && prevPw[0] !== null) {
+            nextX[pwXid] = [null, getHlc()];
+            syncedChanged = true;
+          }
+          if (nextPrimary.hasPassword) {
+            nextPrimary.hasPassword = false;
+            primaryChanged = true;
+          }
+        } else if (typeof newPw === 'string') {
+          if (this.readAccountPassword(id, nextX, primaryAccount.rowId) !== newPw) {
+            nextX[pwXid] = [
+              { name: primaryAccount.rowId, value: sealFieldValue(this.key, id, pwXid, newPw), sensitive: true },
+              getHlc(),
+            ];
+            syncedChanged = true;
+          }
+          if (!nextPrimary.hasPassword) {
+            nextPrimary.hasPassword = true;
+            primaryChanged = true;
+          }
+        }
+      }
+      if (primaryChanged) {
+        nextU[primaryAccount.uiKey] = [nextPrimary, getHlc()];
+        syncedChanged = true;
       }
     }
 
@@ -2285,6 +2558,8 @@ export class VaultDb {
       for (const [k, e] of Object.entries(body.x ?? {})) {
         if (isReservedPinOtpKey(k)) {
           flat[`__reserved_pin_otp:${k}`] = e?.[0];
+        } else if (isReservedAccountKey(k)) {
+          flat[`__reserved_account:${k}`] = e?.[0];
         } else {
           flat[`custom:${k}`] = e?.[0];
         }
@@ -2310,6 +2585,9 @@ export class VaultDb {
           if (k.startsWith('__reserved_pin_otp:')) {
             const pinId = pinIdFromReservedKey(k.slice('__reserved_pin_otp:'.length));
             if (pinId) changedSet.add(`ui:${PIN_UI_PREFIX}${pinId}`);
+          } else if (k.startsWith('__reserved_account:')) {
+            const rowId = accountRowIdFromReservedKey(k.slice('__reserved_account:'.length));
+            if (rowId) changedSet.add(`ui:${ACCOUNT_UI_PREFIX}${rowId}`);
           } else {
             changedSet.add(k);
           }

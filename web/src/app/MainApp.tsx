@@ -133,6 +133,7 @@ import { TransferNotice } from '../ui/transfer/TransferNotice';
 import { MailNotice } from '../ui/mail/MailNotice';
 import { usePanelWindowChannel } from '../ui/popout/usePanelWindowChannel';
 import { VaultHost } from '../ui/vault/VaultHost';
+import { ACCOUNT_AUTH_EVENT, listenAccountAuthChannel, startAccountAuth } from '../ui/sidebar/authProfile';
 import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
 import { draftDir, runStartInNewSession } from './startInNewSession';
@@ -990,6 +991,12 @@ export function MainApp() {
       else toggleLogin();
     };
     window.addEventListener('cosyee:login', onLogin);
+    // 保险箱内嵌面板发起 AI 账号授权时先收起隐私面板，避免遮住账号添加弹窗；独立窗口经通道转发到主窗口
+    const onAccountAuth = () => {
+      if (!hubWin.poppedRef.current) closeHub();
+    };
+    window.addEventListener(ACCOUNT_AUTH_EVENT, onAccountAuth);
+    const stopAuthChannel = listenAccountAuthChannel((profile, kind) => startAccountAuth(profile, kind, false));
     window.addEventListener('cosyee:tasks', toggleTasks);
     window.addEventListener('cosyee:toolbox', toggleToolbox);
     const stopCompat = installTitlebarTwoFaCompat(setHasTitlebar, () => vaultOpenRef.current);
@@ -1005,11 +1012,13 @@ export function MainApp() {
       window.removeEventListener('cosyee:address', toggleAddress);
       window.removeEventListener('cosyee:vault', toggleVault);
       window.removeEventListener('cosyee:login', onLogin);
+      window.removeEventListener(ACCOUNT_AUTH_EVENT, onAccountAuth);
+      stopAuthChannel();
       window.removeEventListener('cosyee:tasks', toggleTasks);
       window.removeEventListener('cosyee:toolbox', toggleToolbox);
       stopCompat();
     };
-  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, openHub, toggleLogin, toggleToolbox]);
+  }, [toggleTwoFa, toggleCheckin, toggleTailnet, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, openHub, closeHub, hubWin.poppedRef, toggleLogin, toggleToolbox]);
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('cosyee:checkin-state', { detail: { open: checkinOpen } }));
   }, [checkinOpen]);

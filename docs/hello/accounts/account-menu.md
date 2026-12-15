@@ -18,6 +18,7 @@ paths:
 - 账号弹窗（`*AccountDialog`、`ModelMapDialog`）都用 kit `Dialog`（行为见 ui/design-system.md），登录方式用 `MethodList`，公用件在 `accountDialogParts.tsx`：表单有内容关闭前问 `KEEP_FORM`，登录 starting / waiting 时问 `KEEP_LOGIN`，确认放弃才调 `cancelXxxLogin`。
 - 添加账号弹窗顶部有服务商切换 `AddTargetSeg`（`AccountMenu` 的 `switchTarget` → `add(kind, { enter: false })`，换弹窗不重播入场）；重新登录与接续进行中的登录不显示。
 - 「移除账号」是居中确认卡（`AccountManagerRow` 的 `RemoveConfirm`）：逐条列占用；有执行中任务时按钮为「停止并移除」并带 `force:true`。
+- 授权浏览器身份（`web/src/ui/sidebar/authProfile.ts`）：导出 `startAccountAuth(profile, kind)`（`kind` 支持 `login/agy/codex/codebuddy/kiro/pi/dsh`，默认 `codex`）与 `useAuthProfile()`（`{ profile, select, opened }`）。主窗口经 `cosyee:account-auth` 触发（`MainApp` 自动收起停靠态保险箱、`LazyAccountMenu` 拦截并透传 `authRequest` 触发懒加载），弹出保险箱页经 `BroadcastChannel('cosyee-account-auth')` 转发到主窗口。`AccountMenu` 用 `AuthProfileProvider` 包裹全部 7 个官方授权弹窗并在切换服务商时延续 `authProfile`；仅当点击内置浏览器一键授权（`opened`）且 `onDone(accountId)` 成功时写入 `localStorage['cz-account-auth-profiles']`（按 `authProfileFamily` 归类，重登时预选，取消/失败不写入，移除账号时清理）。
 
 ## 踩坑
 
