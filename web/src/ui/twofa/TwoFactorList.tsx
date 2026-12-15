@@ -3,6 +3,9 @@ import { issuerColorKey, issuerInitial, normalizeTagColor, type EntryViewItem, t
 import type { TwoFaTag, TwoFaGroup } from '../../core/twofa/types';
 import { Icon } from '../icons/Icon';
 import { CountdownRing } from './CountdownRing';
+import { defaultVaultMemoClient } from '../../core/vault/memoClient';
+import { PinCode } from '../vault/memo/PinCode';
+import { copyPinOtp, useSyncedPinOtps } from '../vault/memo/usePinOtp';
 import type { TwoFactorState } from './useTwoFactorTab';
 
 /** 全局倒计时对应的标准周期 */
@@ -31,6 +34,33 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
     activeKey, setActiveKey, selectedId, copiedId, setupCopied, setAddOpen, setCtxTarget,
     setCreateSubgroupParent, setCreateTagOpen, codes, tagFade,
   } = state;
+  const synced = useSyncedPinOtps(state.showMemoPins);
+  const keyword = query.trim().toLowerCase();
+  const matches = selectedTags.length ? [] : synced.pins.filter(pin =>
+    !keyword || `${pin.label || '动态验证码'} ${pin.title}`.toLowerCase().includes(keyword));
+  const memoRows = matches.map(pin => (
+    <button key={`memo:${pin.itemId}:${pin.id}`} type="button"
+      className="vh-row vh-row--otp cz-2fa-row cz-2fa-memo"
+      title="复制当前验证码，在来源备忘中编辑"
+      onClick={async () => {
+        try {
+          if (await copyPinOtp(defaultVaultMemoClient, pin.itemId, pin.id)) state.flashToast('已复制验证码');
+        } catch {
+          state.flashToast('复制验证码失败，请重试');
+        }
+      }}>
+      <span className="cz-2fa-av"><Icon name="pin" size={15} /></span>
+      <span className="cz-2fa-row__info">
+        <span className="cz-2fa-row__top">
+          <span className="cz-2fa-row__issuer"><span>{pin.label || '动态验证码'}</span></span>
+        </span>
+        <span className="cz-2fa-row__sub">
+          <span className="cz-2fa-row__account"><span>备忘 · {pin.title || '未命名'}</span></span>
+        </span>
+      </span>
+      <PinCode client={defaultVaultMemoClient} itemId={pin.itemId} id={pin.id} period={pin.period} />
+    </button>
+  ));
   // 渲染单个验证码行
   const renderEntryRow = (item: EntryViewItem, rowKey: string, showPath: boolean, section: string | null) => {
     const { entry, groupPath } = item;
@@ -371,6 +401,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
       {/* 列表滚动主区 */}
       <div ref={listRef} className="cz-2fa-body">
         <div ref={stageRef} className="cz-2fa-stage">
+          {synced.error && <div role="alert" className="cz-2fa-state">备忘验证码加载失败</div>}
           {store.loading && !store.loaded ? (
             <div className="cz-2fa-state">
               <div className="cz-2fa-skel" />
@@ -386,7 +417,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
                 重试
               </button>
             </div>
-          ) : isEmptyVault && vm.mode !== 'search' ? (
+          ) : isEmptyVault && !synced.pins.length && vm.mode !== 'search' ? (
             <div className="cz-2fa-empty">
               <span className="cz-2fa-empty__badge">
                 <Icon name="twofa" size={22} />
@@ -409,7 +440,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
               </div>
             </div>
           ) : vm.mode === 'search' ? (
-            view.entries.length === 0 ? (
+            view.entries.length === 0 && !memoRows.length ? (
               <div className="cz-2fa-empty">
                 <Icon name="search" size={20} className="cz-2fa-empty__ic" />
                 <div className="cz-2fa-empty__title">没有匹配的验证码</div>
@@ -429,6 +460,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
             ) : (
               <div className="cz-2fa-list">
                 {view.entries.map((item) => renderEntryRow(item, `s:${item.entry.id}`, true, null))}
+                {memoRows}
               </div>
             )
           ) : vm.mode === 'root' ? (
@@ -448,6 +480,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
                   {view.entries.map((item) => renderEntryRow(item, `u:${item.entry.id}`, false, 'entries'))}
                 </div>
               )}
+              {memoRows.length > 0 && <div className="cz-2fa-sec">{memoRows}</div>}
             </div>
           ) : view.groups.length === 0 && view.entries.length === 0 ? (
             <div className="cz-2fa-empty">
@@ -509,7 +542,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
                   : formatFooterSyncTime(store.data.sync.lastSyncAt)}
             </span>
           </button>
-          <span className="cz-2fa-foot__count">{store.data.entries.length} 项</span>
+          <span className="cz-2fa-foot__count">{store.data.entries.length + synced.pins.length} 项</span>
         </footer>
       )}
     </div>

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VAULT_SETTINGS, type MailNotice } from '@cosyee/shared';
+import { generateTotp } from '../twofa/totp.js';
 import { MailService } from '../mail/service.js';
 import { createHandler, type HttpDeps } from '../http.js';
 import { sanitizeVaultSettings, StateStore, Workspaces } from '../workspaces.js';
@@ -536,5 +537,140 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     // 删除 tag
     const delTag = await call('DELETE', `/api/vault/tags/${encodeURIComponent('工作')}`);
     expect(delTag.status).toBe(200);
+  });
+
+  it('备忘固定项 OTP 路由：鉴权解锁保护、生成验证码、同步列表、切换清理与无泄漏', async () => {
+    const { call, vault, now } = await startServer();
+    vault.putItem('memo-otp', {
+      f: { title: '跳板机备忘', note: '正文' },
+      t: { note: true },
+      u: { 'pins.plain': { label: '命令', text: 'ssh jump', at: 1 } },
+    });
+
+    const base32 = 'JBSWY3DPEHPK3PXP';
+    const uriSecret = 'GEZDGNBVGY3TQOJQ';
+    const otpUri = `otpauth://totp/Ops?secret=${uriSecret}&algorithm=SHA256&digits=8&period=60`;
+    const sameOrigin = { 'sec-fetch-site': 'same-origin' };
+
+    // 写入含 otp.input 必须带同源界面头，拒绝无同源头或 agent 令牌
+    const noOrigin = await call('PATCH', '/api/vault/items/memo-otp/pin-otp', {
+      body: { u: { 'pins.o1': { label: '主动态码', text: '', at: 2, otp: { sync: true, input: base32 } } } },
+    });
+    expect(noOrigin.status).toBe(403);
+    const agentPatch = await call('PATCH', '/api/vault/items/memo-otp', {
+      useAgent: true,
+      headers: sameOrigin,
+      body: { u: { 'pins.o1': { label: '主动态码', text: '', at: 2, otp: { sync: true, input: base32 } } } },
+    });
+    expect(agentPatch.status).toBe(403);
+
+    // 合法写入两个固定项 OTP（o1 sync:true, o2 sync:false）
+    const createO1 = await call('PATCH', '/api/vault/items/memo-otp/pin-otp', {
+      headers: sameOrigin,
+      body: {
+        u: {
+          'pins.o1': { label: '主动态码', text: '', at: 2, otp: { sync: true, input: base32 } },
+          'pins.o2': { label: '仅备忘码', text: '', at: 3, otp: { sync: false, input: otpUri } },
+        },
+      },
+    });
+    expect(createO1.status).toBe(200);
+    expect(createO1.raw).not.toContain(base32);
+    expect(createO1.raw).not.toContain(uriSecret);
+    expect(createO1.raw).not.toContain('__pin_otp.');
+    expect(createO1.json).toMatchObject({
+      item: {
+        ui: {
+          'pins.plain': { label: '命令', text: 'ssh jump', at: 1 },
+          'pins.o1': { label: '主动态码', text: '', at: 2, otp: { sync: true, period: 30 } },
+          'pins.o2': { label: '仅备忘码', text: '', at: 3, otp: { sync: false, period: 60 } },
+        },
+      },
+    });
+    // reveal 不能解封保留固定项 OTP 键
+    const revealReserved = await call('POST', '/api/vault/items/memo-otp/reveal', {
+      headers: sameOrigin,
+      body: { key: '__pin_otp.o1' },
+    });
+    expect(revealReserved.status).toBe(200);
+    expect(revealReserved.json).toEqual({ id: 'memo-otp', key: '__pin_otp.o1', value: null });
+
+    // 查询验证码与同步列表（不回传种子）
+    const code1 = await call('GET', '/api/vault/items/memo-otp/pins/o1/code');
+    expect(code1.status).toBe(200);
+    expect(code1.json).toEqual({
+      code: generateTotp({ secret: base32, algorithm: 'SHA1', digits: 6, period: 30 }, now).code,
+      period: 30,
+    });
+    expect(code1.raw).not.toContain(base32);
+
+    const code2 = await call('GET', '/api/vault/items/memo-otp/pins/o2/code');
+    expect(code2.status).toBe(200);
+    expect(code2.json).toEqual({
+      code: generateTotp({ secret: uriSecret, algorithm: 'SHA256', digits: 8, period: 60 }, now).code,
+      period: 60,
+    });
+
+    // 普通文本固定项查 code 返回 404
+    expect((await call('GET', '/api/vault/items/memo-otp/pins/plain/code')).status).toBe(404);
+
+    // pin-otps 只列有效未删除且 sync:true
+    const list1 = await call('GET', '/api/vault/pin-otps');
+    expect(list1.status).toBe(200);
+    expect(list1.json).toEqual({
+      pins: [{ itemId: 'memo-otp', id: 'o1', label: '主动态码', period: 30, title: '跳板机备忘' }],
+    });
+    expect(list1.raw).not.toContain(base32);
+
+    // agent 令牌访问两接口均被拒绝
+    expect((await call('GET', '/api/vault/items/memo-otp/pins/o1/code', { useAgent: true })).status).toBe(403);
+    expect((await call('GET', '/api/vault/pin-otps', { useAgent: true })).status).toBe(403);
+
+    // 设主密码后锁定：两新接口均受 vault 解锁保护
+    await vault.setMaster('secret-pass', { current: undefined });
+    expect(await call('GET', '/api/vault/items/memo-otp/pins/o1/code')).toMatchObject({
+      status: 403,
+      json: { code: 'vault_locked' },
+    });
+    expect(await call('GET', '/api/vault/pin-otps')).toMatchObject({
+      status: 403,
+      json: { code: 'vault_locked' },
+    });
+
+    // 解锁后恢复可访问
+    const { token } = await vault.unlock('secret-pass');
+    const unlocked = { 'x-cosyee-vault-unlock': token };
+    expect((await call('GET', '/api/vault/items/memo-otp/pins/o1/code', { headers: unlocked })).status).toBe(200);
+    expect((await call('GET', '/api/vault/pin-otps', { headers: unlocked })).status).toBe(200);
+
+    // 省略 input 切换 sync（无需 same-origin 头，只需解锁）
+    const toggleSync = await call('PATCH', '/api/vault/items/memo-otp', {
+      headers: unlocked,
+      body: {
+        u: {
+          'pins.o1': { label: '主动态码', text: '', at: 2, otp: { sync: false } },
+          'pins.o2': { label: '仅备忘码', text: '', at: 3, otp: { sync: true } },
+        },
+      },
+    });
+    expect(toggleSync.status).toBe(200);
+    expect((await call('GET', '/api/vault/pin-otps', { headers: unlocked })).json).toEqual({
+      pins: [{ itemId: 'memo-otp', id: 'o2', label: '仅备忘码', period: 60, title: '跳板机备忘' }],
+    });
+
+    // 切回文本与取消固定后立即清理
+    const cleanup = await call('PATCH', '/api/vault/items/memo-otp', {
+      headers: unlocked,
+      body: {
+        u: {
+          'pins.o1': { label: '改为文本', text: 'abc', at: 2 },
+          'pins.o2': null,
+        },
+      },
+    });
+    expect(cleanup.status).toBe(200);
+    expect((await call('GET', '/api/vault/items/memo-otp/pins/o1/code', { headers: unlocked })).status).toBe(404);
+    expect((await call('GET', '/api/vault/items/memo-otp/pins/o2/code', { headers: unlocked })).status).toBe(404);
+    expect((await call('GET', '/api/vault/pin-otps', { headers: unlocked })).json).toEqual({ pins: [] });
   });
 });

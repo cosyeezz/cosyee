@@ -2,7 +2,10 @@
 // 片段存在条目的 ui 桶：u['pins.<id>'] = { label, text, at }，取消写 null；随条目加密同步
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
-import { Button } from '../../kit';
+import { Button, Dialog, SegmentedControl, Switch } from '../../kit';
+import { defaultVaultMemoClient, type VaultMemoClient } from '../../../core/vault/memoClient';
+import { PinCode } from './PinCode';
+import { copyPinOtp } from './usePinOtp';
 import { Icon } from '../../icons/Icon';
 import { copyText } from '../../../core/browser';
 import type { VaultPin } from '../../../core/vault/memoTypes';
@@ -131,20 +134,31 @@ export function PinnableNote({
   );
 }
 
+const emptyDraft = { label: '', text: '', input: '', otp: false, sync: false };
+
 /** 详情里的已固定片段：点按复制；铅笔编辑；× 取消固定 */
 export function MemoPinList({
+  client = defaultVaultMemoClient,
+  itemId = '',
   onUsed,
   pins,
   onPatchUi,
   onToast,
 }: {
+  client?: VaultMemoClient;
+  itemId?: string;
   pins: VaultPin[];
   onPatchUi: PatchUi;
   onToast: (msg: string) => void;
   onUsed: () => void;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState({ label: '', text: '' });
+  const [draft, setDraft] = useState(emptyDraft);
+  const [removing, setRemoving] = useState<VaultPin | null>(null);
+  const closeEditor = () => {
+    setDraft(emptyDraft);
+    setEditing(null);
+  };
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -152,18 +166,24 @@ export function MemoPinList({
     return <p className="cz-vault-pins__hint">选中正文里的一段，可固定到行上，折叠时一键复制。</p>;
   }
 
+  const canSave = draft.otp ? !!draft.input.trim() || !!pins.find(p => p.id === editing)?.otp : !!draft.text.trim();
   const save = async (p: VaultPin) => {
-    if (saving || !draft.text.trim()) return;
+    if (saving || !canSave) return;
     const label = draft.label.trim();
-    const text = draft.text;
-    if (text === p.text && label === p.label) return setEditing(null);
-    if (text !== p.text && pins.some(other => other.id !== p.id && other.text === text)) {
+    const text = draft.otp ? '' : draft.text;
+    const input = draft.input.trim();
+    const unchanged = draft.otp ? p.otp?.sync === draft.sync && !input : !p.otp && p.text === text;
+    if (unchanged && label === p.label) return closeEditor();
+    if (!draft.otp && text !== p.text && pins.some(other => other.id !== p.id && other.text === text)) {
       return setError('这段内容已经固定过了');
     }
     setSaving(true);
     try {
-      await onPatchUi({ [pinKey(p.id)]: { label, text, at: p.at } });
-      setEditing(null);
+      const value = { label, text, at: p.at };
+      await onPatchUi({ [pinKey(p.id)]: draft.otp
+        ? { ...value, otp: { sync: draft.sync, ...(input && { input }) } }
+        : value });
+      closeEditor();
       onToast('已保存固定内容');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -172,6 +192,7 @@ export function MemoPinList({
     }
   };
   const remove = async (p: VaultPin) => {
+    setRemoving(null);
     try {
       await onPatchUi({ [pinKey(p.id)]: null });
       onToast('已取消固定');
@@ -193,24 +214,43 @@ export function MemoPinList({
               onKeyDown={e => {
                 if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
                   e.stopPropagation();
-                  if (!saving) setEditing(null);
+                  if (!saving) closeEditor();
                 }
               }}
             >
+              <SegmentedControl aria-label="固定项类型" size="sm" disabled={saving}
+                items={[{ value: 'text', label: '文本' }, { value: 'otp', label: '动态验证码' }]}
+                value={draft.otp ? 'otp' : 'text'}
+                onChange={mode => {
+                  setError('');
+                  setDraft({ ...draft, otp: mode === 'otp' });
+                }} />
               <label>显示名称
-                <input autoFocus placeholder="留空时显示内容" maxLength={LABEL_MAX}
+                <input autoFocus placeholder={draft.otp ? '动态验证码' : '留空时显示内容'} maxLength={LABEL_MAX}
                   disabled={saving} value={draft.label}
                   onChange={e => setDraft({ ...draft, label: e.target.value })} />
               </label>
-              <label>内容
+              {draft.otp ? <>
+                <label>密钥或 otpauth 链接
+                  <input type="password" autoComplete="new-password" spellCheck={false}
+                    maxLength={PIN_MAX_TEXT} disabled={saving} value={draft.input}
+                    placeholder={p.otp ? '留空保留原密钥' : '输入密钥或粘贴 otpauth 链接'}
+                    onChange={e => { setError(''); setDraft({ ...draft, input: e.target.value }); }} />
+                </label>
+                <label className="cz-vault-pins__sync">同步到「动态验证码」
+                  <Switch size="sm" checked={draft.sync} disabled={saving}
+                    onCheckedChange={sync => setDraft({ ...draft, sync })} />
+                </label>
+              </> : <label>内容
                 <textarea rows={3} maxLength={PIN_MAX_TEXT} spellCheck={false}
                   disabled={saving} value={draft.text}
                   onChange={e => { setError(''); setDraft({ ...draft, text: e.target.value }); }} />
-              </label>
+                {p.otp && <span>保存为文本将移除此项的验证码配置。</span>}
+              </label>}
               {error && <span role="alert">{error}</span>}
-              <div>
-                <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setEditing(null)}>取消</Button>
-                <Button type="submit" variant="primary" size="sm" disabled={saving || !draft.text.trim()}>{saving ? '保存中…' : '保存'}</Button>
+              <div className="cz-vault-pins__actions">
+                <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={closeEditor}>取消</Button>
+                <Button type="submit" variant="primary" size="sm" disabled={saving || !canSave}>{saving ? '保存中…' : '保存'}</Button>
               </div>
             </form>
           ) : (
@@ -218,17 +258,21 @@ export function MemoPinList({
               <button
                 type="button"
                 className="cz-vault-pin__copy"
-                title={p.text}
-                aria-label={`复制「${pinLabel(p)}」`}
+                title={p.otp ? '复制当前验证码' : p.text}
+                aria-label={`复制「${pinLabel(p)}」${p.otp ? '当前验证码' : ''}`}
                 onClick={async () => {
-                  if (await copyText(p.text)) {
+                  try {
+                    if (p.otp ? !await copyPinOtp(client, itemId, p.id) : !await copyText(p.text)) return;
                     onUsed();
-                    onToast('已复制固定内容');
+                    onToast(p.otp ? '已复制验证码' : '已复制固定内容');
+                  } catch {
+                    onToast('复制失败，请重试');
                   }
                 }}
               >
-                <Icon name="copy" size={15} />
+                <Icon name={p.otp ? 'twofa' : 'copy'} size={15} />
                 <span className="cz-vault-pin__text">{pinLabel(p)}</span>
+                {p.otp && <PinCode client={client} itemId={itemId} id={p.id} period={p.otp.period} />}
               </button>
               <button
                 type="button"
@@ -236,7 +280,8 @@ export function MemoPinList({
                 aria-label={`编辑固定项「${pinLabel(p)}」`}
                 title="编辑固定项" disabled={editing !== null}
                 onClick={() => {
-                  setDraft({ label: p.label, text: p.text });
+                  setDraft({ label: p.label, text: p.text, input: p.otp ? '' : p.text,
+                    otp: !!p.otp, sync: p.otp?.sync ?? false });
                   setError('');
                   setEditing(p.id);
                 }}
@@ -248,7 +293,7 @@ export function MemoPinList({
                 className="vh-mini cz-vault-pin__act"
                 aria-label={`取消固定「${pinLabel(p)}」`}
                 title="取消固定" disabled={editing !== null}
-                onClick={() => void remove(p)}
+                onClick={() => p.otp ? setRemoving(p) : void remove(p)}
               >
                 <Icon name="close" size={13} />
               </button>
@@ -256,6 +301,16 @@ export function MemoPinList({
           ),
         )}
       </div>
+      {removing && <Dialog title="取消固定并移除验证码？" size="sm" dismiss="outside" alert
+        onClose={() => setRemoving(null)}
+        footer={<>
+          <Button variant="ghost" size="sm" onClick={() => setRemoving(null)}>保留</Button>
+          <Button variant="danger" size="sm" onClick={() => void remove(removing)}>取消固定并移除</Button>
+        </>}>
+        <p className="cz-vault-settings__desc">
+          将删除「{pinLabel(removing)}」的密钥{removing.otp?.sync ? '，并从动态验证码列表移除' : ''}。请先确认已备份密钥。
+        </p>
+      </Dialog>}
     </div>
   );
 }

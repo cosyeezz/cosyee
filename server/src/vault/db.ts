@@ -6,7 +6,20 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { VaultFileStatus, VaultHistoryItem, VaultTrashItem } from '@cosyee/shared';
+import { generateTotp } from '../twofa/totp.js';
 import type { VaultBlobMeta } from './attachments.js';
+import {
+  PIN_UI_PREFIX,
+  isReservedPinOtpKey,
+  parsePinOtpInput,
+  parseStoredPinOtpConfig,
+  pinIdFromReservedKey,
+  pinOtpCustomKey,
+  sanitizePinUiValue,
+  type PinOtpConfig,
+  type VaultPinOtpCode,
+  type VaultPinOtpSummary,
+} from './pinOtp.js';
 import { computeNaturalKeyHmac, decryptDbBody, encryptDbBody } from './crypto.js';
 import { isSealedValue, sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
 import { HlcClock, hlcMs, maxHlc } from './hlc.js';
@@ -870,6 +883,7 @@ export class VaultDb {
     const custom: Record<string, VaultCustomFieldView> = {};
     if (rec.x) {
       for (const [xid, entry] of Object.entries(rec.x)) {
+        if (isReservedPinOtpKey(xid)) continue;
         const val = entry?.[0];
         if (!val) continue;
         if (val.sensitive || isSealedValue(val.value)) {
@@ -892,7 +906,7 @@ export class VaultDb {
     if (rec.u) {
       for (const [k, entry] of Object.entries(rec.u)) {
         if (entry && entry[0] !== undefined) {
-          ui[k] = structuredClone(entry[0]);
+          ui[k] = k.startsWith(PIN_UI_PREFIX) ? sanitizePinUiValue(entry[0]) : structuredClone(entry[0]);
         }
       }
     }
@@ -1497,11 +1511,80 @@ export class VaultDb {
     return this.itemsCache.get(id)?.shard ?? computeItemShard(id, this.shards);
   }
 
+  private readPinOtpConfig(
+    itemId: string,
+    xMap: Record<string, FieldEntry<CustomFieldValue | null>> | undefined,
+    pinId: string,
+  ): PinOtpConfig | null {
+    const xid = pinOtpCustomKey(pinId);
+    const cf = xMap?.[xid]?.[0];
+    if (!cf || !cf.sensitive || typeof cf.value !== 'string' || !isSealedValue(cf.value)) {
+      return null;
+    }
+    try {
+      const plain = unsealFieldValue(this.key, itemId, xid, cf.value);
+      return parseStoredPinOtpConfig(plain);
+    } catch {
+      return null;
+    }
+  }
+
+  /** 计算指定条目下动态码固定项的当前 TOTP（不返回种子） */
+  getPinOtpCode(itemId: string, pinId: string, nowMs: number = this.nowFn().getTime()): VaultPinOtpCode | null {
+    if (!pinId) return null;
+    const rec = this.itemsCache.get(itemId);
+    if (!rec || rec.mergedInto || isItemDeleted(rec)) return null;
+    const rawPin = rec.u?.[`${PIN_UI_PREFIX}${pinId}`]?.[0];
+    if (!rawPin || typeof rawPin !== 'object' || Array.isArray(rawPin)) return null;
+    const otp = (rawPin as Record<string, unknown>).otp;
+    if (!otp || typeof otp !== 'object' || Array.isArray(otp)) return null;
+    const config = this.readPinOtpConfig(itemId, rec.x, pinId);
+    if (!config) return null;
+    const { code, period } = generateTotp(config, nowMs);
+    return { code, period };
+  }
+
+  /** 列出所有有效未删除且 sync:true 的备忘固定项 OTP 摘要（不返回种子） */
+  listSyncedPinOtps(): VaultPinOtpSummary[] {
+    const out: Array<VaultPinOtpSummary & { at: number }> = [];
+    for (const rec of this.itemsCache.values()) {
+      if (rec.mergedInto || isItemDeleted(rec)) continue;
+      if (!rec.u) continue;
+      const title = typeof rec.f.title?.[0] === 'string' ? rec.f.title[0] : '';
+      for (const [k, entry] of Object.entries(rec.u)) {
+        if (!k.startsWith(PIN_UI_PREFIX)) continue;
+        const pinId = k.slice(PIN_UI_PREFIX.length);
+        if (!pinId) continue;
+        const rawPin = entry?.[0];
+        if (!rawPin || typeof rawPin !== 'object' || Array.isArray(rawPin)) continue;
+        const pin = rawPin as Record<string, unknown>;
+        const otp = pin.otp;
+        if (!otp || typeof otp !== 'object' || Array.isArray(otp)) continue;
+        if ((otp as Record<string, unknown>).sync !== true) continue;
+        const config = this.readPinOtpConfig(rec.id, rec.x, pinId);
+        if (!config) continue;
+        out.push({
+          itemId: rec.id,
+          id: pinId,
+          label: typeof pin.label === 'string' ? pin.label : '',
+          period: config.period,
+          title,
+          at: typeof pin.at === 'number' && Number.isFinite(pin.at) ? pin.at : 0,
+        });
+      }
+    }
+    out.sort((a, b) =>
+      a.itemId.localeCompare(b.itemId) || a.at - b.at || a.id.localeCompare(b.id),
+    );
+    return out.map(({ itemId, id, label, period, title }) => ({ itemId, id, label, period, title }));
+  }
+
   /**
    * 仅限内部入口调用：解封某条目的单个敏感参数或敏感自定义字段，用完即弃。
    * 对非敏感参数也返回其字符串值（找不到返回 null）。
    */
   revealParam(id: string, key: string): string | null {
+    if (isReservedPinOtpKey(key)) return null;
     const rec = this.itemsCache.get(id);
     if (!rec || rec.mergedInto || isItemDeleted(rec)) return null;
     const pEntry = rec.p[key];
@@ -1620,6 +1703,9 @@ export class VaultDb {
     const consumedSecrets = new Set<string>();
     if (patch.x) {
       for (const [xid, spec] of Object.entries(patch.x)) {
+        if (isReservedPinOtpKey(xid)) {
+          throw new Error(`保留字段 ${xid} 不允许直接修改`);
+        }
         if (spec === null) {
           const prev = nextX[xid];
           if (prev && prev[0] !== null) {
@@ -1661,6 +1747,9 @@ export class VaultDb {
       for (const [skey, plain] of Object.entries(opts.secrets)) {
         if (consumedSecrets.has(skey)) continue;
         if (plain === undefined) continue;
+        if (isReservedPinOtpKey(skey)) {
+          throw new Error(`保留字段 ${skey} 不允许直接修改`);
+        }
 
         // 若是已有自定义字段
         if (nextX[skey]?.[0]) {
@@ -1712,18 +1801,83 @@ export class VaultDb {
       }
       for (const [k, v] of Object.entries(patch.u)) {
         if (v === undefined) continue;
-        if (k.startsWith('pins.') && v !== null) {
-          const pin = v as Record<string, unknown>;
-          if (typeof v !== 'object' || Array.isArray(v)
-            || typeof pin.label !== 'string' || pin.label.length > 80
-            || typeof pin.text !== 'string' || pin.text.length > 8192
-            || !Number.isFinite(pin.at)) {
-            throw new Error('固定片段格式无效');
+        let nextUiVal: unknown = v;
+        if (k.startsWith(PIN_UI_PREFIX)) {
+          const pinId = k.slice(PIN_UI_PREFIX.length);
+          if (!pinId) throw new Error('固定片段格式无效');
+          const xid = pinOtpCustomKey(pinId);
+          if (v === null) {
+            const prevX = nextX[xid];
+            if (prevX && prevX[0] !== null) {
+              nextX[xid] = [null, getHlc()];
+              syncedChanged = true;
+            }
+          } else {
+            if (typeof v !== 'object' || Array.isArray(v)) {
+              throw new Error('固定片段格式无效');
+            }
+            const pin = v as Record<string, unknown>;
+            if (
+              typeof pin.label !== 'string' || pin.label.length > 80 ||
+              typeof pin.text !== 'string' || pin.text.length > 8192 ||
+              typeof pin.at !== 'number' || !Number.isFinite(pin.at)
+            ) {
+              throw new Error('固定片段格式无效');
+            }
+            if (pin.otp !== undefined) {
+              if (
+                pin.text !== '' ||
+                !pin.otp || typeof pin.otp !== 'object' || Array.isArray(pin.otp)
+              ) {
+                throw new Error('固定片段格式无效');
+              }
+              const otpObj = pin.otp as Record<string, unknown>;
+              if (typeof otpObj.sync !== 'boolean') {
+                throw new Error('固定片段格式无效');
+              }
+              let config: PinOtpConfig;
+              const existingConfig = this.readPinOtpConfig(id, nextX, pinId);
+              if (otpObj.input !== undefined) {
+                config = parsePinOtpInput(otpObj.input);
+                if (!existingConfig || canonicalJson(existingConfig) !== canonicalJson(config)) {
+                  nextX[xid] = [
+                    { name: pinId, value: sealFieldValue(this.key, id, xid, JSON.stringify(config)), sensitive: true },
+                    getHlc(),
+                  ];
+                  syncedChanged = true;
+                }
+              } else {
+                if (!existingConfig) {
+                  throw new Error('缺少动态码密钥');
+                }
+                config = existingConfig;
+              }
+              nextUiVal = {
+                label: pin.label,
+                text: '',
+                at: pin.at,
+                otp: {
+                  sync: otpObj.sync,
+                  period: config.period,
+                },
+              };
+            } else {
+              const prevX = nextX[xid];
+              if (prevX && prevX[0] !== null) {
+                nextX[xid] = [null, getHlc()];
+                syncedChanged = true;
+              }
+              nextUiVal = {
+                label: pin.label,
+                text: pin.text,
+                at: pin.at,
+              };
+            }
           }
         }
         const prev = nextU[k];
-        if (!prev || canonicalJson(prev[0]) !== canonicalJson(v)) {
-          nextU[k] = [structuredClone(v), getHlc()];
+        if (!prev || canonicalJson(prev[0]) !== canonicalJson(nextUiVal)) {
+          nextU[k] = [structuredClone(nextUiVal), getHlc()];
           syncedChanged = true;
         }
       }
@@ -2128,7 +2282,13 @@ export class VaultDb {
       for (const [k, e] of Object.entries(body.t ?? {})) flat[`type:${k}`] = e?.[0];
       for (const [k, e] of Object.entries(body.g ?? {})) flat[`tag:${k}`] = e?.[0];
       for (const [k, e] of Object.entries(body.p ?? {})) flat[k] = e?.[0];
-      for (const [k, e] of Object.entries(body.x ?? {})) flat[`custom:${k}`] = e?.[0];
+      for (const [k, e] of Object.entries(body.x ?? {})) {
+        if (isReservedPinOtpKey(k)) {
+          flat[`__reserved_pin_otp:${k}`] = e?.[0];
+        } else {
+          flat[`custom:${k}`] = e?.[0];
+        }
+      }
       for (const [k, e] of Object.entries(body.u ?? {})) {
         if (k !== 'lastUsedAt') flat[`ui:${k}`] = e?.[0];
       }
@@ -2144,13 +2304,18 @@ export class VaultDb {
       const parsed = JSON.parse(decryptDbBody(this.key, 'item', id, buf)) as StoredItemBody;
       const curFlat = snapshotMap(parsed);
       const keys = new Set<string>([...Object.keys(prevFlat), ...Object.keys(curFlat)]);
-      const changed: string[] = [];
+      const changedSet = new Set<string>();
       for (const k of [...keys].sort()) {
         if (canonicalJson(prevFlat[k]) !== canonicalJson(curFlat[k])) {
-          changed.push(k);
+          if (k.startsWith('__reserved_pin_otp:')) {
+            const pinId = pinIdFromReservedKey(k.slice('__reserved_pin_otp:'.length));
+            if (pinId) changedSet.add(`ui:${PIN_UI_PREFIX}${pinId}`);
+          } else {
+            changedSet.add(k);
+          }
         }
       }
-      history.push({ seq: Number(row.seq), at: row.at, fields: changed });
+      history.push({ seq: Number(row.seq), at: row.at, fields: [...changedSet].sort() });
       prevFlat = curFlat;
     }
     return history;

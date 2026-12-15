@@ -360,7 +360,8 @@ export function MemoDetailBody({
           <PinnableNote pins={pins} onPatchUi={onPatchUi} onToast={onToast}>
             <Markdown className="cz-vault-note vh-notebody" text={item.note} variant="vault" onCopy={onUsed} />
           </PinnableNote>
-          <MemoPinList key={item.id} onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
+          <MemoPinList key={item.id} client={client} itemId={item.id}
+            onUsed={onUsed} pins={pins} onPatchUi={onPatchUi} onToast={onToast} />
         </section>
       ) : rows.length === 0 && customs.length === 0 ? (
         <p className="cz-vault-note cz-vault-note--empty">这条还没有内容，点「编辑」补充。</p>

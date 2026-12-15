@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '../workspaces.js';
 import { VaultConflictError, type VaultItemPatch, type VaultPutItemOptions, type VaultTagPatch } from './db.js';
+import { hasPinOtpInputWrite } from './pinOtp.js';
 import type { VaultService } from './service.js';
 import type { VaultParamDef } from './types.js';
 
@@ -146,7 +147,12 @@ function parseItemPatchBody(body: Record<string, unknown>): {
       : body.ui && typeof body.ui === 'object' && !Array.isArray(body.ui)
         ? (body.ui as Record<string, unknown>)
         : undefined;
-  if (rawUi) patch.u = rawUi;
+  if (rawUi) {
+    if (hasPinOtpInputWrite(rawUi)) {
+      hasSecretWrite = true;
+    }
+    patch.u = rawUi;
+  }
 
   if (body.secrets && typeof body.secrets === 'object' && !Array.isArray(body.secrets)) {
     const secrets: Record<string, string | null> = opts.secrets ?? {};
@@ -373,13 +379,23 @@ export async function handleVaultRoute(
       const value = vault.revealParam(id, key);
       return sendJson(res, 200, { id, key, value });
     }
+    if (method === 'GET' && p === '/api/vault/pin-otps') {
+      return sendJson(res, 200, { pins: vault.listSyncedPinOtps() });
+    }
+    if (method === 'GET' && (m = /^\/api\/vault\/items\/([^/]+)\/pins\/([^/]+)\/code$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      const pinId = decodeURIComponent(m[2]!);
+      const result = vault.getPinOtpCode(id, pinId);
+      if (!result) throw new HttpError(404, '未找到动态码固定项');
+      return sendJson(res, 200, result);
+    }
     if (method === 'GET' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       const item = vault.getItem(id);
       if (!item) throw new HttpError(404, '未找到条目');
       return sendJson(res, 200, { item });
     }
-    if (method === 'PATCH' && (m = /^\/api\/vault\/items\/([^/]+)$/.exec(p))) {
+    if (method === 'PATCH' && (m = /^\/api\/vault\/items\/([^/]+)(?:\/pin-otp)?$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       const body = await readJson(req);
       const { patch, opts, hasSecretWrite } = parseItemPatchBody(body);

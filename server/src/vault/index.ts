@@ -29,6 +29,21 @@ export {
   type VaultTypesPlaintext,
 } from './crypto.js';
 export {
+  PIN_OTP_CUSTOM_PREFIX,
+  PIN_UI_PREFIX,
+  hasPinOtpInputWrite,
+  isReservedPinOtpKey,
+  parsePinOtpInput,
+  parseStoredPinOtpConfig,
+  pinIdFromReservedKey,
+  pinOtpCustomKey,
+  sanitizePinUiValue,
+  type PinOtpConfig,
+  type PinOtpUiMeta,
+  type VaultPinOtpCode,
+  type VaultPinOtpSummary,
+} from './pinOtp.js';
+export {
   SNAPSHOT_RETENTION_DAYS,
   TRASH_RETENTION_MS,
   VAULT_SCHEMA_VERSION,

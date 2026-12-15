@@ -6,6 +6,7 @@ import type { VaultItemView } from '../../../core/vault/memoTypes';
 import { copySecretWithClear } from '../../../core/vault/memoStore';
 import { copyText } from '../../../core/browser';
 import { itemPinnedAt } from './memoSort';
+import { copyPinOtp } from './usePinOtp';
 import { pinLabel, itemPins, noteExcerpt, pendingSecrets } from './memoFormat';
 
 export interface MemoRowProps {
@@ -95,7 +96,18 @@ export function MemoRow({ item, kind, client, open, onToggle, onEdit, onToast, w
         </span>
       </button>
       <span className="vh-row__end">
-        {pins.map(p =>
+        {pins.map(p => p.otp ?
+          <IconButton key={p.id} size="sm" aria-label={`复制「${pinLabel(p)}」当前验证码`}
+            onClick={async () => {
+              try {
+                if (await withUnlock(() => copyPinOtp(client, item.id, p.id))) {
+                  onUsed();
+                  onToast('已复制验证码');
+                }
+              } catch {
+                onToast('复制验证码失败，请重试');
+              }
+            }}><Icon name="twofa" size={13} /></IconButton> :
           <IconButton key={p.id} size="sm" aria-label={`复制「${pinLabel(p)}」`} onClick={() => void copy(p.text, p.label || '固定内容')}><Icon name="bookmark" size={13} /></IconButton>)}
         {text && <IconButton size="sm" aria-label={login ? `复制用户名 ${text}` : '复制正文'} onClick={() => void copy(text, label)}>
           <Icon name="copy" size={13} />

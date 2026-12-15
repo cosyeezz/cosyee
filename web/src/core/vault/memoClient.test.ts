@@ -111,4 +111,45 @@ describe('defaultVaultMemoClient', () => {
     expect(params2.get('pending')).toBe('0');
     expect(params2.has('q')).toBe(false);
   });
+
+  it('验证码配置走独立路径，旧服务拒绝后不向普通固定项接口重试', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(jsonResponse({ error: '未找到' }, 404));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(defaultVaultMemoClient.updateItem('memo', { u: {
+      'pins.demo': { label: '', text: '', at: 1, otp: { sync: false, input: 'JBSWY3DPEHPK3PXP' } },
+    } })).rejects.toThrow('未找到');
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/vault/items/memo/pin-otp');
+  });
+
+  it('requests pinCode and listPinOtps with encoded paths and unlock header', async () => {
+    const synced = [
+      { itemId: 'item-1', id: 'pin-1', label: '登录码', period: 30, title: 'GitHub' },
+    ];
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ token: 'tok-otp', expiresAt: 9999 }))
+      .mockResolvedValueOnce(jsonResponse({ code: '123456', period: 30 }))
+      .mockResolvedValueOnce(jsonResponse({ pins: synced }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'vault_locked', error: 'locked' }, 403));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await defaultVaultMemoClient.unlock('secret-master');
+    const codeRes = await defaultVaultMemoClient.pinCode!('item/1', 'pin#1');
+    expect(codeRes).toEqual({ code: '123456', period: 30 });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/vault/items/item%2F1/pins/pin%231/code');
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+      method: 'GET',
+      headers: { 'x-cosyee-vault-unlock': 'tok-otp' },
+    });
+
+    const pins = await defaultVaultMemoClient.listPinOtps!();
+    expect(pins).toEqual(synced);
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/vault/pin-otps');
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({
+      method: 'GET',
+      headers: { 'x-cosyee-vault-unlock': 'tok-otp' },
+    });
+
+    await expect(defaultVaultMemoClient.listPinOtps!()).rejects.toBeInstanceOf(VaultLockedError);
+  });
 });

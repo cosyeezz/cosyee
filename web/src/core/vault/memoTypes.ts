@@ -40,6 +40,15 @@ export interface VaultPin {
   label: string;
   text: string;
   at: number;
+  otp?: { sync: boolean; period: number };
+}
+
+export interface SyncedPinOtp {
+  itemId: string;
+  id: string;
+  label: string;
+  period: number;
+  title: string;
 }
 
 export interface VaultItemView {

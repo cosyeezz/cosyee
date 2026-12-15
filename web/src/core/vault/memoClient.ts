@@ -3,7 +3,7 @@ import type { VaultAutoLock } from '@cosyee/shared';
 export { isVaultLockedError, VaultLockedError } from '../api';
 import { ApiError, checkVaultLock } from '../api';
 import type {
-  VaultDraft, VaultDraftEdits, VaultHistoryItem, VaultItemFilter, VaultItemPatch, VaultItemView,
+  SyncedPinOtp, VaultDraft, VaultDraftEdits, VaultHistoryItem, VaultItemFilter, VaultItemPatch, VaultItemView,
   VaultOrganizeInput, VaultSettings, VaultSettingsPatch, VaultTagView, VaultTypeView,
 } from './memoTypes';
 
@@ -34,6 +34,10 @@ export interface VaultMemoClient {
   uploadPhoto(itemId: string, file: Blob): Promise<{ id: string; mime: string; size: number }>;
   /** 取回解密后的照片 */
   photoBlob(attachmentId: string): Promise<Blob>;
+  /** 获取固定项动态验证码当前码 */
+  pinCode?(itemId: string, id: string): Promise<{ code: string; period: number }>;
+  /** 列出同步到 2FA 的固定项动态验证码 */
+  listPinOtps?(): Promise<SyncedPinOtp[]>;
 }
 
 export { vaultUnlockToken };
@@ -93,7 +97,12 @@ export const defaultVaultMemoClient: VaultMemoClient = {
   },
   getItem: async id => (await request<ItemResponse>(itemPath(id))).item,
   createItem: async patch => (await request<ItemResponse>('items', 'POST', patch)).item,
-  updateItem: async (id, patch) => (await request<ItemResponse>(itemPath(id), 'PATCH', patch)).item,
+  async updateItem(id, patch) {
+    // 旧服务的通用 PATCH 会原样保存未知的 otp.input。独立路径让旧服务拒绝此写入。
+    const otp = Object.entries(patch.u ?? {}).some(([key, value]) =>
+      key.startsWith('pins.') && value && typeof value === 'object' && 'otp' in value);
+    return (await request<ItemResponse>(itemPath(id) + (otp ? '/pin-otp' : ''), 'PATCH', patch)).item;
+  },
   recordUse: async (id, delta) => { await request(itemPath(id) + '/use', 'POST', { delta }); },
   deleteItem: async id => { await request(itemPath(id), 'DELETE'); },
   reveal: async (id, key) => (await request<{ value: string | null }>(itemPath(id) + '/reveal', 'POST', { key })).value,
@@ -135,4 +144,6 @@ export const defaultVaultMemoClient: VaultMemoClient = {
     }
     return response.blob();
   },
+  pinCode: (itemId, id) => request<{ code: string; period: number }>(itemPath(itemId) + '/pins/' + encodeURIComponent(id) + '/code'),
+  listPinOtps: async () => (await request<{ pins: SyncedPinOtp[] }>('pin-otps')).pins,
 };

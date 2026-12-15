@@ -12,17 +12,30 @@ export function newPinId(): string {
   return crypto.randomUUID().slice(0, 8);
 }
 
-export function pinLabel(pin: Pick<VaultPin, 'label' | 'text'>): string {
-  return pin.label.trim() || pin.text;
+export function pinLabel(pin: Pick<VaultPin, 'label' | 'text' | 'otp'>): string {
+  return pin.label.trim() || (pin.otp ? '动态验证码' : pin.text);
+}
+
+function parsePinOtp(raw: unknown): NonNullable<VaultPin['otp']> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const { sync, period } = raw as { sync?: unknown; period?: unknown };
+  if (typeof sync !== 'boolean' || typeof period !== 'number' || !Number.isInteger(period) || period <= 0) return null;
+  return { sync, period };
 }
 
 export function itemPins(item: VaultItemView): VaultPin[] {
   const pins: VaultPin[] = [];
   for (const [key, value] of Object.entries(item.ui)) {
     if (!key.startsWith('pins.') || key.length === 5 || !value || typeof value !== 'object' || Array.isArray(value)) continue;
-    const { label, text, at } = value as Partial<VaultPin>;
-    if (typeof label !== 'string' || label.length > 80 || typeof text !== 'string' || !text.trim()
-      || text.length > PIN_MAX_TEXT || typeof at !== 'number' || !Number.isFinite(at)) continue;
+    const { label, text, at, otp } = value as { label?: unknown; text?: unknown; at?: unknown; otp?: unknown };
+    if (typeof label !== 'string' || label.length > 80 || typeof at !== 'number' || !Number.isFinite(at)) continue;
+    if (otp !== undefined) {
+      const parsed = parsePinOtp(otp);
+      if (!parsed) continue;
+      pins.push({ id: key.slice(5), label, text: '', at, otp: parsed });
+      continue;
+    }
+    if (typeof text !== 'string' || !text.trim() || text.length > PIN_MAX_TEXT) continue;
     pins.push({ id: key.slice(5), label, text, at });
   }
   return pins.sort((a, b) => a.at - b.at);

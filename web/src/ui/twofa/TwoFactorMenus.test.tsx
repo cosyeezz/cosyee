@@ -10,6 +10,7 @@ import { TwoFactorTab } from './TwoFactorTab';
 import { buildScenarioData } from '../../dev/twofa';
 import { clearVaultUnlock } from '../../core/vault/unlockToken';
 import * as browser from '../../core/browser';
+import * as pinOtp from '../vault/memo/usePinOtp';
 import { GroupNameModal } from './TwoFactorMenus';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -96,6 +97,29 @@ function populated() {
 }
 
 describe('动态码标签', () => {
+  it('只有备忘验证码时支持按来源搜索和复制', async () => {
+    vi.spyOn(pinOtp, 'useSyncedPinOtps').mockReturnValue({
+      pins: [{ itemId: 'note', id: 'demo', title: '测试备忘', label: '邮箱', period: 30 }], error: '',
+    });
+    vi.spyOn(pinOtp, 'usePinOtp').mockReturnValue({ code: '123456', error: '' });
+    const copy = vi.spyOn(pinOtp, 'copyPinOtp').mockResolvedValue(true);
+    mount(hub(makeClient()));
+    await flush();
+    expect(document.body.textContent).not.toContain('还没有动态验证码');
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="搜索名称、账号、标签"]')!;
+    const search = (q: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, q);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    search('无匹配');
+    expect(document.querySelector('.cz-2fa-memo')).toBeNull();
+    search('测试备忘');
+    const row = document.querySelector<HTMLButtonElement>('.cz-2fa-memo')!;
+    expect(row.textContent).toContain('123 456');
+    await act(async () => row.click());
+    expect(copy).toHaveBeenCalledWith(expect.anything(), 'note', 'demo');
+  });
+
   it('上锁后旧请求返回不能覆盖重新解锁后的数据', async () => {
     const client = makeClient();
     let finish!: (data: TwoFaData) => void;

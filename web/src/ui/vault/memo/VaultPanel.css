@@ -214,7 +214,16 @@
 }
 .cz-vault-pins__editor :is(input, textarea):focus { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -1px; }
 .cz-vault-pins__editor [role=alert] { color: var(--danger); overflow-wrap: anywhere; }
-.cz-vault-pins__editor > div { display: flex; justify-content: flex-end; gap: 6px; }
+.cz-vault-pins__actions { display: flex; justify-content: flex-end; gap: 6px; }
+.cz-vault-pins__editor .ui-seg { justify-self: start; }
+.cz-vault-pins__editor .cz-vault-pins__sync {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+.cz-vault-pin__copy .cz-2fa-code { margin-left: auto; white-space: nowrap; font-size: var(--fs-md); }
+.cz-vault-pin__copy > :not(.cz-vault-pin__text) { flex: none; }
 
 .cz-vault-history { margin-bottom: 16px; padding: 12px; background: var(--bg-hover); border-radius: var(--r-md); max-height: 35vh; overflow: auto; }
 .cz-vault-history__title { font-size: var(--fs-xs); color: var(--text-3); letter-spacing: .04em; margin-bottom: var(--sp-1); }

@@ -808,6 +808,7 @@ export function useTwoFactorTab(ctx: HubTabContext, {
   const noTags = store.data.tags.length === 0;
   const dragging = !!drag;
   return {
+    showMemoPins: open && !client,
     panelRef, searchRef, stageRef, listRef, tagsRowRef, store, mailByOtpId, data, vm,
     tagMap, view, updateTagFade, enterGroup, navigateBreadcrumb, handleCopyEntry, selectEntry,
     handleCopySetupCmd, handleSearchKeyDown, handleSyncNow, openEntryContext, openGroupContext,

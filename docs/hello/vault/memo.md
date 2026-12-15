@@ -43,7 +43,8 @@ paths:
 - **复制计数**：列表与详情的字段、密码、正文、片段、Markdown 复制成功才计数，验证码页除外。按条目防抖 1.5 秒，满 50、关闭或卸载立即发送。POST `/api/vault/items/:id/use` 接受整数 delta 1–50，默认 1，拒绝 agent，无需解锁。服务端按设备累加 `c.uses`，同步 `u.lastUsedAt`，纯使用变化不改 rev、修改时间或历史。置顶会写修改记录。
 - **正文与复制**：详情和编辑预览共用会话 Markdown 解析。代理地址完整换行，复制按钮保留原文，不调用外部协议。行内代码、HTTP(S) 链接仍可复制。 备忘录通过 remarkSoftBreaks 保留单回车换行。
 - **修改记录**：更多菜单切换标题下方的字段历史，读取错误可重试。固定片段逐行排列，正文下方放不下时移到正文上方，过长时列表独立滚动。
-- **固定片段**（`MemoPins.tsx`）：每条存入 `u['pins.<id>']`，值为 `{ label, text, at }`，可同时编辑名称和内容，新固定项名称默认为空。空名称显示内容，仅列表按宽度省略，复制保留全文。按 at 升序展示，删除写 null 墓碑。片段属于界面数据，复用 u 的逐键合并即可，无需扩展顶层协议，也不混入业务参数 params 或自定义字段 x。MCP 不暴露片段。
+- **固定项动态验证码**：编辑时选「动态验证码」，默认仅在固定项使用。配置经 `PATCH /api/vault/items/:id/pin-otp` 写入，旧服务拒绝该路径，不向通用接口重试。详情和列表快捷复制均取当前码。开启同步后，`TwoFactorList` 展示同一配置，按名称或来源备忘搜索。关闭同步保留固定项，不影响备忘本身的跨设备同步。转换不会修改正文。
+- **固定片段**（`MemoPins.tsx`、`server/src/vault/pinOtp.ts`）：每条存入 `u['pins.<id>']`，普通文本值为 `{ label, text, at }`，可同时编辑名称和内容，新固定项名称默认为空；空名称显示内容，仅列表按宽度省略，复制保留全文，按 at 升序展示，删除写 null 墓碑。可选动态码固定项：PATCH `u['pins.<id>']` 传 `{ label, text: '', at, otp: { sync, input? } }`，返回 `ui` 同键 `{ label, text: '', at, otp: { sync, period } }`，密钥经字段级密封存于保留自定义字段 `x['__pin_otp.<id>']`（不暴露在通用视图/编辑/历史/reveal），取消固定或切回文本时原子清理；通过受解锁保护的 `GET /api/vault/items/:id/pins/:pinId/code` 算码、`GET /api/vault/pin-otps` 列出 `sync: true` 同步项。MCP 不暴露片段。
 
 ## 踩坑
 

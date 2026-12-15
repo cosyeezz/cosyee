@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { generateTotp } from '../twofa/totp.js';
 import { decryptDbBody, encryptDbBody, generateDataKey } from './crypto.js';
 import {
   TRASH_RETENTION_MS,
@@ -10,7 +11,9 @@ import {
   VaultDb,
   VaultSchemaError,
 } from './db.js';
-import { unsealFieldValue } from './fieldcrypt.js';
+import { isSealedValue, unsealFieldValue } from './fieldcrypt.js';
+import { mergeItem } from './merge.js';
+import { PIN_OTP_CUSTOM_PREFIX } from './pinOtp.js';
 import { joinTagPath, normalizeParamKind, splitTagPath } from './types.js';
 
 const tmpDirs: string[] = [];
@@ -338,5 +341,170 @@ describe('vault/db (第二版类型模型本地存储)', () => {
 
     const key = generateDataKey();
     expect(() => new VaultDb({ dbPath, key, deviceId: 'devA' })).toThrow(VaultSchemaError);
+  });
+
+  it('备忘固定项 OTP：校验、字段级加密隔离、沿用配置、切换/取消清理、合并与无泄漏', () => {
+    const dir = makeTmpDir();
+    const key = generateDataKey();
+    const db = openDb(dir, key);
+
+    const base32Secret = 'JBSWY3DPEHPK3PXP';
+    const otpUriSecret = 'GEZDGNBVGY3TQOJQ';
+    const otpUri = `otpauth://totp/Test:ops@example.com?secret=${otpUriSecret}&algorithm=SHA256&digits=8&period=60`;
+    const nowMs = 1_700_000_000_000;
+
+    db.putItem('memo-1', {
+      f: { title: '生产服务器', note: '运维说明' },
+      t: { note: true },
+      x: { cf1: { name: '区域', value: 'tokyo' } },
+      u: { 'pins.txt': { label: 'SSH', text: 'ssh prod', at: 10 } },
+    });
+
+    // 1. 校验非法输入，且错误不回显密钥
+    const badSecret = 'BAD!SECRET_XYZ_999';
+    let errMsg = '';
+    try {
+      db.putItem('memo-1', {
+        u: { 'pins.p1': { label: 'MFA', text: '', at: 20, otp: { sync: true, input: badSecret } } },
+      });
+    } catch (e) {
+      errMsg = e instanceof Error ? e.message : String(e);
+    }
+    expect(errMsg).toBeTruthy();
+    expect(errMsg).not.toContain(badSecret);
+
+    for (const bad of [
+      { label: 'MFA', text: 'not-empty', at: 20, otp: { sync: true, input: base32Secret } },
+      { label: 'MFA', text: '', at: 20, otp: { sync: 'yes', input: base32Secret } },
+      { label: 'MFA', text: '', at: 20, otp: null },
+      { label: 'MFA', text: '', at: 20, otp: { sync: true, input: '' } },
+      { label: 'MFA', text: '', at: 20, otp: { sync: true, input: 'otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP&counter=1' } },
+      { label: 'MFA', text: '', at: 20, otp: { sync: true, input: `${otpUri}\n${otpUri}` } },
+      { label: 'MFA', text: '', at: 20, otp: { sync: true, input: 'otpauth-migration://offline?data=abc' } },
+      { label: 'MFA', text: '', at: 20, otp: { sync: true, input: '{"k":{"secret":"JBSWY3DPEHPK3PXP"}}' } },
+      // 无已存配置时省略 input 报错
+      { label: 'MFA', text: '', at: 20, otp: { sync: true } },
+    ]) {
+      expect(() => db.putItem('memo-1', { u: { 'pins.p1': bad } })).toThrow();
+    }
+
+    // 2. 写入 Base32 OTP 固定项
+    const { item: afterCreate } = db.putItem('memo-1', {
+      u: { 'pins.p1': { label: '堡垒机', text: '', at: 20, otp: { sync: true, input: 'jbsw-y3dp ehpk 3pxp' } } },
+    });
+    expect(afterCreate.ui['pins.p1']).toEqual({
+      label: '堡垒机',
+      text: '',
+      at: 20,
+      otp: { sync: true, period: 30 },
+    });
+    expect(afterCreate.ui['pins.txt']).toEqual({ label: 'SSH', text: 'ssh prod', at: 10 });
+    expect(afterCreate.custom).toEqual({ cf1: { name: '区域', value: 'tokyo', sensitive: false } });
+    expect(JSON.stringify(afterCreate)).not.toContain(base32Secret);
+    expect(JSON.stringify(afterCreate)).not.toContain(PIN_OTP_CUSTOM_PREFIX);
+
+    // 保留敏感字段被 vf1: 密封、不经 revealParam 暴露、禁止外部直接修改
+    const wire1 = db.exportItemsByIds(['memo-1'])[0]!;
+    const sealed = wire1.x?.[`${PIN_OTP_CUSTOM_PREFIX}p1`]?.[0];
+    expect(sealed?.sensitive).toBe(true);
+    expect(isSealedValue(sealed?.value)).toBe(true);
+    expect(JSON.stringify(wire1.u)).not.toContain('input');
+    expect(JSON.stringify(wire1.u)).not.toContain(base32Secret);
+    expect(db.revealParam('memo-1', `${PIN_OTP_CUSTOM_PREFIX}p1`)).toBeNull();
+    expect(() => db.putItem('memo-1', { x: { [`${PIN_OTP_CUSTOM_PREFIX}p1`]: null } })).toThrow();
+    expect(() => db.putItem('memo-1', {}, { secrets: { [`${PIN_OTP_CUSTOM_PREFIX}p1`]: 'x' } })).toThrow();
+    expect(db.listItems({ q: base32Secret })).toEqual([]);
+
+    // 普通编辑不误删固定项 OTP
+    db.putItem('memo-1', {
+      f: { title: '生产服务器-新' },
+      x: { cf1: { name: '区域', value: 'osaka' } },
+    });
+    expect(db.getPinOtpCode('memo-1', 'p1', nowMs)).toEqual({
+      code: generateTotp({ secret: base32Secret, algorithm: 'SHA1', digits: 6, period: 30 }, nowMs).code,
+      period: 30,
+    });
+    expect(db.listSyncedPinOtps()).toEqual([
+      { itemId: 'memo-1', id: 'p1', label: '堡垒机', period: 30, title: '生产服务器-新' },
+    ]);
+
+    // 3. 省略 input 沿用已存配置，切换 sync=false 从 listSyncedPinOtps 移除但仍可算码
+    const { item: afterToggle } = db.putItem('memo-1', {
+      u: { 'pins.p1': { label: '堡垒机-改名', text: '', at: 20, otp: { sync: false } } },
+    });
+    expect(afterToggle.ui['pins.p1']).toEqual({
+      label: '堡垒机-改名',
+      text: '',
+      at: 20,
+      otp: { sync: false, period: 30 },
+    });
+    expect(db.listSyncedPinOtps()).toEqual([]);
+    expect(db.getPinOtpCode('memo-1', 'p1', nowMs)?.code).toBe(
+      generateTotp({ secret: base32Secret }, nowMs).code,
+    );
+
+    // 4. 更新为单个 otpauth TOTP（period=60, digits=8, SHA256）
+    const { item: afterUri } = db.putItem('memo-1', {
+      u: { 'pins.p1': { label: '堡垒机-改名', text: '', at: 20, otp: { sync: true, input: otpUri } } },
+    });
+    expect(afterUri.ui['pins.p1']).toEqual({
+      label: '堡垒机-改名',
+      text: '',
+      at: 20,
+      otp: { sync: true, period: 60 },
+    });
+    const expectedUriTotp = generateTotp(
+      { secret: otpUriSecret, algorithm: 'SHA256', digits: 8, period: 60 },
+      nowMs,
+    );
+    expect(db.getPinOtpCode('memo-1', 'p1', nowMs)).toEqual({
+      code: expectedUriTotp.code,
+      period: 60,
+    });
+    expect(db.listSyncedPinOtps()).toEqual([
+      { itemId: 'memo-1', id: 'p1', label: '堡垒机-改名', period: 60, title: '生产服务器-新' },
+    ]);
+
+    // 历史记录不暴露内部字段名，也不含明文
+    const history = db.getHistory('memo-1');
+    expect(history.length).toBeGreaterThan(0);
+    for (const h of history) {
+      expect(h.fields.some((f) => f.includes(PIN_OTP_CUSTOM_PREFIX))).toBe(false);
+    }
+
+    // 软删除后不列出、不生码；恢复后恢复可用
+    db.deleteItem('memo-1');
+    expect(db.listSyncedPinOtps()).toEqual([]);
+    expect(db.getPinOtpCode('memo-1', 'p1', nowMs)).toBeNull();
+    db.restoreItem('memo-1');
+    expect(db.listSyncedPinOtps()).toHaveLength(1);
+    expect(db.getPinOtpCode('memo-1', 'p1', nowMs)?.code).toBe(expectedUriTotp.code);
+
+    // 5. 切回文本清理保留 OTP 配置（原子同 HLC），之后省略 input 报错
+    db.putItem('memo-1', {
+      u: { 'pins.p1': { label: '普通文本', text: 'hello', at: 20 } },
+    });
+    expect(db.getPinOtpCode('memo-1', 'p1', nowMs)).toBeNull();
+    expect(db.listSyncedPinOtps()).toEqual([]);
+    const wireText = db.exportItemsByIds(['memo-1'])[0]!;
+    expect(wireText.x?.[`${PIN_OTP_CUSTOM_PREFIX}p1`]?.[0]).toBeNull();
+    expect(wireText.x?.[`${PIN_OTP_CUSTOM_PREFIX}p1`]?.[1]).toBe(wireText.u?.['pins.p1']?.[1]);
+    expect(() =>
+      db.putItem('memo-1', { u: { 'pins.p1': { label: '再开', text: '', at: 20, otp: { sync: true } } } }),
+    ).toThrow('缺少动态码密钥');
+
+    // 6. 取消固定（null）清理保留 OTP 配置，且双端合并对称传播墓碑
+    db.putItem('memo-1', {
+      u: { 'pins.p2': { label: '临时码', text: '', at: 30, otp: { sync: true, input: base32Secret } } },
+    });
+    const wireBeforeDel = db.exportItemsByIds(['memo-1'])[0]!;
+    db.putItem('memo-1', { u: { 'pins.p2': null } });
+    const wireAfterDel = db.exportItemsByIds(['memo-1'])[0]!;
+    expect(wireAfterDel.x?.[`${PIN_OTP_CUSTOM_PREFIX}p2`]?.[0]).toBeNull();
+    expect(wireAfterDel.x?.[`${PIN_OTP_CUSTOM_PREFIX}p2`]?.[1]).toBe(wireAfterDel.u?.['pins.p2']?.[1]);
+    for (const merged of [mergeItem(wireBeforeDel, wireAfterDel), mergeItem(wireAfterDel, wireBeforeDel)]) {
+      expect(merged.u?.['pins.p2']?.[0]).toBeNull();
+      expect(merged.x?.[`${PIN_OTP_CUSTOM_PREFIX}p2`]?.[0]).toBeNull();
+    }
   });
 });

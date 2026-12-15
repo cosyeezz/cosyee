@@ -60,6 +60,7 @@ import {
   type VaultPhotoRef,
 } from './attachments.js';
 import { VAULT_BLOBS_SYNC_FILE, VAULT_REPO_NAME, VaultRemote } from './remote.js';
+import type { VaultPinOtpCode, VaultPinOtpSummary } from './pinOtp.js';
 import { shardFileName, type VaultParamDef } from './types.js';
 
 export type VaultChangeOrigin = 'local' | 'remote';
@@ -1171,6 +1172,16 @@ export class VaultService {
   /** 内部入口：解封单个敏感参数或敏感自定义字段值，用完即弃 */
   revealParam(id: string, key: string): string | null {
     return this.requireDb().revealParam(id, key);
+  }
+
+  /** 计算指定备忘固定项的当前 TOTP（不返回种子） */
+  getPinOtpCode(itemId: string, pinId: string): VaultPinOtpCode | null {
+    return this.requireDb().getPinOtpCode(itemId, pinId, this.nowFn().getTime());
+  }
+
+  /** 列出所有有效未删除且 sync:true 的备忘固定项 OTP 摘要 */
+  listSyncedPinOtps(): VaultPinOtpSummary[] {
+    return this.requireDb().listSyncedPinOtps();
   }
 
   /** 对本地全部条目执行自然键去重（迁移完成后调用） */
