@@ -16,6 +16,6 @@ export const TABS: { value: HubTab; label: string }[] = [
   { value: 'account', label: '账号' },
   { value: 'note', label: '备忘' },
   { value: 'otp', label: '动态码' },
-  { value: 'sessions', label: '登录态' },
+  { value: 'sessions', label: '内置浏览器' },
   { value: 'mail', label: '邮件' },
 ];

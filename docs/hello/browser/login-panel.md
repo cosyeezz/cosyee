@@ -8,6 +8,7 @@ paths:
 ---
 
 ## 概要
+- 内置浏览器下分登录态和浏览器身份，sessions 深链直达登录态。身份页支持新建、重命名，不改变已有绑定。
 
 - **入口** `MainApp.tsx` 加载 `VaultHub`，处理 `cosyee:login` 事件，将可选的 `detail.id` 转为 sessions 的 loginId。浏览器身份菜单和 `KeepLoginNotice` 都派发这个事件。详情通过 `openInPanel(url, profile)` 传递条目身份。
 - **提醒**：`KeepLoginNotice` 收到 `browser.login` 时，`renewState: unchanged` 即使 `lastResult: ok` 也提示续期未生效。点击「查看登录态」按条目 ID 和新的 seq 定位，确保再次跳转也能选中目标。

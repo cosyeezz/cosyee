@@ -39,7 +39,7 @@
   overflow: visible;
   font-size: var(--fs-md);
 }
-.cz-group fieldset label { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: center; }
+.cz-group fieldset .cz-group-field { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: center; }
 .cz-group-name {
   flex: 1 1 12em;
   min-width: 0;

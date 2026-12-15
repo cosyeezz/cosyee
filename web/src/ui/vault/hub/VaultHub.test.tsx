@@ -240,3 +240,34 @@ it('keeps a refreshed token when a previous request returns locked', async () =>
   expect(vaultUnlockToken()).toBe('new');
   expect(gate.locked).toBe(false);
 });
+
+it('内置浏览器可以切换到身份管理，登录态深链返回登录态', async () => {
+  const profile = { id: 'default', name: '默认身份', running: false, display: 'closed',
+    owner: 'ai', url: null, title: null, viewers: 0 } as const;
+  const create = vi.spyOn(api, 'browserCreateProfile').mockImplementation(async name => ({ ...profile, id: 'new-id', name }));
+  const rename = vi.spyOn(api, 'browserRenameProfile').mockImplementation(async (id, name) => ({ ...profile, id, name }));
+  vi.spyOn(api, 'browserStatus').mockResolvedValue({ profiles: [profile] } as Awaited<ReturnType<typeof api.browserStatus>>);
+  const show = (seq: number) => act(async () => root.render(
+    <VaultHub open mode="dock" onClose={vi.fn()} target={{ tab: 'sessions', seq, loginId: 'site' }}
+      renderTab={() => <div>登录态详情</div>} />));
+  await show(1);
+  expect(document.querySelector('.vh-tabs [data-state=on]')?.textContent).toBe('内置浏览器');
+  await act(async () => document.querySelector<HTMLButtonElement>('.vh-browser-nav button:last-child')!.click());
+  expect(document.querySelector('.vh-profiles')?.textContent).toContain('默认身份');
+  const submitName = async (button: string, name: string) => {
+    await act(async () => document.querySelector<HTMLButtonElement>(button)!.click());
+    const input = document.querySelector<HTMLInputElement>('.vh-profiles input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, name);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => document.querySelector<HTMLButtonElement>('.vh-profiles [type=submit]')!.click());
+  };
+  await submitName('.vh-profiles button', '工作');
+  expect(create).toHaveBeenCalledWith('工作');
+  await submitName('[aria-label="重命名工作"]', '工作二');
+  expect(rename).toHaveBeenCalledWith('new-id', '工作二');
+  await show(2);
+  expect(document.querySelector('.vh-profiles')).toBeNull();
+  expect(document.body.textContent).toContain('登录态详情');
+});

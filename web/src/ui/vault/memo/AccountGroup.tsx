@@ -27,12 +27,13 @@ type Props = { options?: Parameters<typeof useAccountGroup>[1]; item: VaultItemV
 export function AccountGroup({ item, toast, used, options }: Props) {
   const group = useAccountGroup(item, options);
   const browser = useBrowserProfiles();
+  const [shown, setShown] = useState<Record<string, boolean>>({});
   const [draft, edit] = useState<AccountRow>();
   const [authorizing, setAuthorizing] = useState('');
   const [remove, setRemove] = useState('');
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const valid = (id: string) => browser.profiles.some(p => p.id === id);
-  const close = () => { edit(undefined); setRemove(''); };
+  const close = () => { setShown({}); edit(undefined); setRemove(''); };
   const editing = !!draft || !!remove;
   const rowsById = new Map(group.rows.map(r => [r.id, r]));
   const orderedRows = pendingOrder && pendingOrder.length === group.rows.length
@@ -84,7 +85,7 @@ export function AccountGroup({ item, toast, used, options }: Props) {
         return;
       }
     } catch { /* 不在提示中回显敏感值 */ }
-    toast(mode === 'otp' ? '请检查验证码配置或剪贴板权限' : '复制失败');
+    toast(mode === 'otp' ? '请检查动态码配置或剪贴板权限' : '复制失败');
   };
   const open = (row: AccountRow, auth = false) => {
     if (!auth && !row.url && !group.url) {
@@ -110,12 +111,19 @@ export function AccountGroup({ item, toast, used, options }: Props) {
     {editing && <fieldset disabled={group.busy}>
       {remove && <strong>确认删除「{group.rows.find(r => r.id === remove)?.alias || group.rows.find(r => r.id === remove)?.account}」？</strong>}
       {draft && <>
-        {([['alias','别名'],['account','账号'],['password','密码'],['otp','验证码密钥'],['url','网站']] as const).map(([key, label]) =>
-          <label key={key}>{label}<TextField value={draft[key]} autoComplete="off"
-            type={key === 'password' || key === 'otp' ? 'password' : 'text'}
+        {([['alias','别名'],['account','账号'],['password','密码'],['otp','动态码密钥'],['url','网站']] as const).map(([key, label]) =>
+          <div className="cz-group-field" key={key}><span>{label}</span><TextField aria-label={label} value={draft[key]} autoComplete="off"
+            type={(key === 'password' || key === 'otp') && !shown[key] ? 'password' : 'text'}
+            suffix={key === 'password' || key === 'otp' ? (
+              <IconButton type="button" size="sm" aria-label={(shown[key] ? '隐藏' : '显示') + label}
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => setShown(prev => ({ ...prev, [key]: !prev[key] }))}>
+                <Icon name={shown[key] ? 'eye-off' : 'eye'} size={16} />
+              </IconButton>
+            ) : undefined}
             placeholder={key === 'url' ? group.url || '留空继承组网站'
               : (key === 'password' && draft.hasPassword) || (key === 'otp' && draft.hasOtp) ? '已保存，留空不修改' : undefined}
-            onChange={e => edit({ ...draft, [key]: e.target.value })} /></label>)}
+            onChange={e => edit({ ...draft, [key]: e.target.value })} /></div>)}
         <BrowserProfilePicker profiles={browser.profiles} value={draft.profile} allowEmpty emptyLabel="选择浏览器身份"
           suggestedName={draft.alias || draft.account} onCreateProfile={browser.createProfile}
           onChange={profile => edit({ ...draft, profile })} />
@@ -146,7 +154,7 @@ export function AccountGroup({ item, toast, used, options }: Props) {
             <div className="cz-group-line">
               <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>网站</Button>
               <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>
-              <Button size="sm" disabled={editing} onClick={() => void copy(row,'','验证码','otp')}>验证码</Button>
+              <Button size="sm" disabled={editing} onClick={() => void copy(row,'','动态码','otp')}>动态码</Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild><IconButton size="sm" disabled={editing} aria-label="条目操作"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
                 <DropdownMenuContent align="end">

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import type { VaultAutoLock } from '@cosyee/shared';
 import { ApiError } from '../../../core/api';
 import { Icon, type IconName } from '../../icons/Icon';
+import { ProfileList } from './ProfileList';
 import { Button, IconButton, SegmentedControl, Select, TextField } from '../../kit';
 import { useDismiss } from '../../sidebar/useDismiss';
 import { useFocusTrap } from '../../sidebar/useFocusTrap';
@@ -63,6 +64,9 @@ function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = re
   const panel = useRef<HTMLElement>(null);
   const [narrow, setNarrow] = useState(false);
   const [mobile, setMobile] = useState(false);
+  const [browserPage, setBrowserPage] = useState<'login' | 'profiles'>('login');
+  const profiles = tab === 'sessions' && browserPage === 'profiles';
+  useLayoutEffect(() => setBrowserPage('login'), [tab, target?.seq, locked]);
   const [drawer, setDrawer] = useState(false);
   const [mobileDetail, setMobileDetail] = useState(() => hasTargetDetail(target));
   const listShown = mobile ? !mobileDetail : narrow ? drawer : !collapsed;
@@ -156,7 +160,7 @@ function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = re
             </Button>
           ) : (
             <>
-              {!locked && !mobile && (
+              {!locked && !mobile && !profiles && (
                 <IconButton size="sm" aria-label={listShown ? '收起列表' : '展开列表'} onClick={toggleList}>
                   <Icon name={listShown ? 'sidebar-collapse' : 'sidebar-expand'} size={16} />
                 </IconButton>
@@ -181,7 +185,7 @@ function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = re
         <div className="vh-head__end">
           {!locked && (
             <>
-              <IconButton size="sm" ref={hub.primaryRef} aria-label={primary[tab].label} disabled={!actions.primary} onClick={actions.primary}><Icon name={primary[tab].icon} size={16} /></IconButton>
+              {!profiles && <IconButton size="sm" ref={hub.primaryRef} aria-label={primary[tab].label} disabled={!actions.primary} onClick={actions.primary}><Icon name={primary[tab].icon} size={16} /></IconButton>}
               <span className="vh-head__sep" />
               {gate.masterSet && (
                 <IconButton size="sm" aria-label="立即上锁" onClick={() => void gate.lockNow().catch(() => gate.refresh())}>
@@ -195,10 +199,15 @@ function Panel({ mode, target, onClose, onTabChange, handoffCode, renderTab = re
           )}
           <IconButton size="sm" aria-label="关闭" onClick={onClose}><Icon name="close" size={16} /></IconButton>
         </div>
+        {showTabs && tab === 'sessions' && (
+          <SegmentedControl className="vh-browser-nav" size="sm" aria-label="内置浏览器功能"
+            value={browserPage} items={[{ value: 'login', label: '登录态' }, { value: 'profiles', label: '浏览器身份' }]}
+            onChange={next => { setDrawer(false); setBrowserPage(next); }} />
+        )}
       </header>
       {gate.loading ? <div className="vh-lock">正在读取隐私…</div> : gate.unavailable ? (
         <div className="vh-lock"><div className="vh-lock__card">隐私暂不可用<Button onClick={gate.refresh}>重试</Button></div></div>
-      ) : locked ? <LockScreen key={gate.autoLock.unit + gate.autoLock.value} {...gate} /> : (
+      ) : locked ? <LockScreen key={gate.autoLock.unit + gate.autoLock.value} {...gate} /> : profiles ? <ProfileList /> : (
         <ActiveTab key={tab + gate.generation} render={renderTab} ctx={{ ...hub, gate, narrow, mobile, listShown, closeDrawer, backToList, panes }} />
       )}
     </section>

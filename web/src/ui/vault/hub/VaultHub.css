@@ -438,3 +438,18 @@
   .vh .vh-lock__card { padding: var(--sp-5) var(--sp-4); }
   .vh-lock__auto { flex-wrap: wrap; }
 }
+
+.vh-head:has(.vh-browser-nav) { padding-block: var(--sp-2); row-gap: var(--sp-2); }
+.vh-browser-nav { grid-column: 1 / -1; justify-self: center; }
+.vh.is-mobile .vh-browser-nav { grid-row: 3; }
+.vh.is-mobile .vh-tabs .ui-seg__item:nth-child(4) { flex-grow: 1.8; }
+.vh-profiles { overflow: auto; padding: var(--sp-3); }
+.vh-profiles > div, .vh-profiles form {
+  display: flex; gap: var(--sp-2); align-items: center;
+  width: min(100%, 680px); margin-inline: auto; padding-block: var(--sp-2);
+}
+.vh-profiles > div { border-bottom: 1px solid var(--vh-hair); }
+.vh-profiles strong, .vh-profiles input { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.vh-profiles span { color: var(--text-2); }
+.vh-profiles form { flex-wrap: wrap; }
+.vh-profiles [role=alert] { flex-basis: 100%; }

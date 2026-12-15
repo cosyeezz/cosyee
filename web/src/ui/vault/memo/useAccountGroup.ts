@@ -301,14 +301,14 @@ export function useAccountGroup(
         return false;
       }
       if (!client.accountOtpCode) {
-        if (mountedRef.current) setError('当前环境不支持获取动态验证码');
+        if (mountedRef.current) setError('当前环境不支持获取动态码');
         return false;
       }
       try {
         const latest = itemRef.current;
         const { code } = await runWithUnlock(() => client.accountOtpCode!(latest.id, rowId));
         if (!code) {
-          if (mountedRef.current) setError('获取动态验证码失败');
+          if (mountedRef.current) setError('获取动态码失败');
           return false;
         }
         const ok = await copyText(code);
