@@ -979,4 +979,50 @@ describe('HTTP 接口', () => {
     (srv.manager as unknown as { drafts: Set<string> }).drafts.delete(draftId);
   });
 
+  it('超长消息会话（两条 164KB user 夹 custom-title）：列表正常显示并可软删除，空记录仍按规则返回 404', async () => {
+    const longId = '67676767-6767-4676-8676-676767676767';
+    const normalId = '78787878-7878-4787-8787-787878787878';
+    const emptyBigId = '89898989-8989-4898-8898-898989898989';
+    const dir = path.join(tmp, 'claude', 'projects', encodeCwd(wsDir));
+    fs.mkdirSync(dir, { recursive: true });
+    const pad164k = 'a'.repeat(164 * 1024);
+
+    const longFile = path.join(dir, `${longId}.jsonl`);
+    fs.writeFileSync(
+      longFile,
+      [
+        JSON.stringify({ type: 'user', uuid: 'u1', cwd: wsDir, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: `首条超长 ${pad164k}` } }),
+        JSON.stringify({ type: 'custom-title', customTitle: '超长会话可删除', sessionId: longId }),
+        JSON.stringify({ type: 'user', uuid: 'u2', cwd: wsDir, timestamp: '2026-01-01T00:01:00Z', message: { role: 'user', content: `末条超长 ${pad164k}` } }),
+      ].join('\n') + '\n',
+    );
+    putSession(normalId, wsDir);
+    const emptyBigFile = path.join(dir, `${emptyBigId}.jsonl`);
+    fs.writeFileSync(
+      emptyBigFile,
+      [
+        JSON.stringify({ type: 'mode', mode: 'normal', pad: pad164k }),
+        JSON.stringify({ type: 'mode', mode: 'plan', pad: pad164k }),
+      ].join('\n') + '\n',
+    );
+
+    const listBefore = await get(`/api/sessions?cwd=${encodeURIComponent(wsDir)}`);
+    expect(listBefore.find((s: { id: string }) => s.id === longId)).toMatchObject({ id: longId, title: '超长会话可删除' });
+    expect(listBefore.find((s: { id: string }) => s.id === normalId)).toMatchObject({ id: normalId, title: '示例标题' });
+    expect(listBefore.find((s: { id: string }) => s.id === emptyBigId)).toBeUndefined();
+
+    // 软删除超长消息会话：成功返回 200 并进入回收站，源文件保留
+    const delRes = await post(`/api/sessions/${longId}/delete`, { cwd: wsDir });
+    expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toEqual({ ok: true, deletedIds: [longId] });
+    expect(fs.existsSync(longFile)).toBe(true);
+    const listAfter = await get(`/api/sessions?cwd=${encodeURIComponent(wsDir)}`);
+    expect(listAfter.some((s: { id: string }) => s.id === longId)).toBe(false);
+    const deleted = await get('/api/deleted');
+    expect(deleted.find((d: { id: string }) => d.id === longId)).toMatchObject({ id: longId, title: '超长会话可删除' });
+
+    // 空记录文件存在但无消息：仍遵循原有删除规则返回 404
+    expect((await post(`/api/sessions/${emptyBigId}/delete`, { cwd: wsDir })).status).toBe(404);
+  });
+
 });

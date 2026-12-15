@@ -13,7 +13,7 @@ import type { DelegateUsageRecord } from './delegate/record.js';
 import { cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
 import type { DotState } from './state.js';
 import {
-  DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
+  DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
 } from './transcript.js';
 import { HttpError } from './workspaces.js';
 
@@ -24,9 +24,16 @@ const FORK_CHAIN_MAX = 20;
 /** 会话详情缓存上限，超出淘汰最早写入的条目 */
 const DETAIL_CACHE_MAX = 200;
 /** 摘要扫描缓存落盘版本与上限 */
-const SCAN_CACHE_VERSION = 2;
+const SCAN_CACHE_VERSION = 3;
 const SCAN_CACHE_MAX = 2000;
 const SCAN_CACHE_SAVE_DELAY_MS = 1000;
+/** 大文件头尾窗口漏读跨界超长行时的分段补扫参数 */
+const SCAN_FALLBACK_CHUNK_BYTES = 256 * 1024;
+const SCAN_FALLBACK_TITLE_EXTRA_BYTES = 512 * 1024;
+
+function hasUserTitle(scan: Scan): boolean {
+  return Boolean(scan.userTitle || scan.customTitle || scan.agentName);
+}
 
 function isValidScan(v: unknown): v is Scan {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
@@ -451,7 +458,8 @@ export class Sessions {
     this.scanCacheLoaded = (async () => {
       try {
         const raw = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { v?: unknown; entries?: unknown };
-        if (!raw || typeof raw !== 'object' || raw.v !== SCAN_CACHE_VERSION) return;
+        if (!raw || typeof raw !== 'object' || (raw.v !== SCAN_CACHE_VERSION && raw.v !== 2)) return;
+        const isV2 = raw.v === 2;
         if (!raw.entries || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) return;
         for (const [k, v] of Object.entries(raw.entries as Record<string, unknown>)) {
           if (this.cache.has(k)) continue;
@@ -460,6 +468,7 @@ export class Sessions {
           if (typeof e.mtimeMs !== 'number' || !Number.isFinite(e.mtimeMs)) continue;
           if (typeof e.size !== 'number' || !Number.isFinite(e.size)) continue;
           if (!isValidScan(e.scan)) continue;
+          if (isV2 && e.size > WINDOW * 2 && !e.scan.hasMessages) continue;
           this.cache.set(k, { mtimeMs: e.mtimeMs, size: e.size, scan: e.scan });
           if (this.cache.size >= SCAN_CACHE_MAX) break;
         }
@@ -795,10 +804,16 @@ export class Sessions {
       const head = scanLines(splitLines(headText, { dropLast: true }), newScan());
       const tail = scanLines(splitLines(tailText, { dropFirst: true }), newScan());
       scan = mergeScans(head, tail);
+      let fallbackReachedEof = false;
+      if (!scan.hasMessages) {
+        const fallback = await this.scanFallback(file, st.size, tail);
+        fallbackReachedEof = fallback.reachedEof;
+        scan = mergeScans(fallback.scan, tail);
+      }
       if (!scan.talk) {
         if (hit && hit.scan.talk && st.size >= hit.size) {
           scan.talk = true;
-        } else {
+        } else if (!fallbackReachedEof && scan.hasMessages) {
           // 大文件头尾窗口之外的未扫区间：仅冷缓存或单次增长超过 WINDOW 时流式快扫，命中即停，结果随扫描缓存持久化
           const gapStart = hit && st.size >= hit.size ? Math.max(0, hit.size - WINDOW) : 0;
           const needsGap = !hit || st.size - hit.size > WINDOW;
@@ -816,6 +831,54 @@ export class Sessions {
     }
     this.scheduleSaveScanCache();
     return scan;
+  }
+
+  /**
+   * 大文件头尾 64KiB 窗口因跨界超长行漏读时的分段补扫：
+   * 按块切出完整记录并沿用 scanLines 判定；识别到消息后尽早停止，同时在有限字节预算内兼顾中间标题。
+   */
+  private async scanFallback(file: string, size: number, tail: Scan): Promise<{ scan: Scan; reachedEof: boolean }> {
+    const scan = newScan();
+    const splitter = new LineSplitter();
+    const buf = Buffer.allocUnsafe(SCAN_FALLBACK_CHUNK_BYTES);
+    const tailHasUserTitle = hasUserTitle(tail);
+    let pos = 0;
+    let msgFoundAt = -1;
+    let stoppedEarly = false;
+
+    const fh = await fs.promises.open(file, 'r');
+    try {
+      while (pos < size) {
+        const toRead = Math.min(SCAN_FALLBACK_CHUNK_BYTES, size - pos);
+        const { bytesRead } = await fh.read(buf, 0, toRead, pos);
+        if (bytesRead === 0) break;
+        pos += bytesRead;
+        const lines = splitter.push(buf.subarray(0, bytesRead));
+        for (const line of lines) {
+          scanLines([line], scan);
+          if (msgFoundAt < 0 && scan.hasMessages) msgFoundAt = pos;
+          if (scan.hasMessages && (tailHasUserTitle || hasUserTitle(scan))) {
+            stoppedEarly = true;
+            break;
+          }
+        }
+        if (stoppedEarly) break;
+        if (msgFoundAt >= 0 && pos - msgFoundAt >= SCAN_FALLBACK_TITLE_EXTRA_BYTES) {
+          stoppedEarly = true;
+          break;
+        }
+        if (pos < size) {
+          await new Promise<void>((r) => setImmediate(r));
+        }
+      }
+      if (!stoppedEarly) {
+        const rest = splitter.flush();
+        if (rest.length > 0) scanLines(rest, scan);
+      }
+      return { scan, reachedEof: !stoppedEarly };
+    } finally {
+      await fh.close();
+    }
   }
 
   /** 流式快扫文件从 start 起是否有会话间互动记录：先按关键字过滤再 parseLine，命中即停。 */

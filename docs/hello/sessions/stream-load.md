@@ -16,6 +16,7 @@ paths:
 - 打开会话：`useSessionStream` 先 `socket.on` 挂监听（未载入时 event/replay/status 排队），再 `socket.send` subscribe，同时 `loadHistory` 调 `api.history` 拉首页；finally 以普通优先级提交 `loading=false`，pending 超过 200 条时分片（100 条一片、setTimeout 让出）应用。
 - 缓存命中即显示：`historyCache` 命中时首次提交就用缓存 conv、`loading=false`，再带 `since` 后台校验；unchanged 不动，changed 按 `keepOlderTurns` 静默替换并重放校验期间的 `validationBuf` 与 `applyJobs`；校验中发现会话在跑则补一次不带 since 的拉取（不出骨架）。已知在跑时请求不带 since，避免串行两次。
 - 服务端历史增量解析：`sessions.ts` `getParsedHistory` 缓存 offset / lineNo / 头 4KB 指纹 / `HistoryFilter` 实例，文件只追加时从 offset 续读（256KB 块按换行切，半行留到下次），截断或头部变化整份重读；按估算字节 300MB LRU；同文件串行，inflight 结果须覆盖调用方 stat（`coversStats`），否则续解析——防止旧内容贴新 version。`parsedHistory()` 供 activity 复用。
+- 服务端摘要扫描：`sessions.ts` `scanFile` 按 `mtimeMs + size` 持久化缓存到 `session-scans.json`（写 `SCAN_CACHE_VERSION = 3`，兼容读 `v2` 并仅跳过 `v2` 中 `size > WINDOW * 2` 且 `hasMessages=false` 的可疑条目）。普通大文件（`> 128KiB`）先走头尾各 64KiB 窗口快路径并丢弃跨界截断行；仅在 `!scan.hasMessages` 时通过 `scanFallback` 以 256KiB 分块 + `LineSplitter` 补扫完整记录并沿用 `scanLines` 判定，识别到消息及用户标题或超出 512KiB 附加预算即提前停止，再与 `tail` 合并并保留原有 `scanRangeForTalk` 回退（未读到 EOF 时）。
 - Markdown：`renderMarkdownCached` 模块级 LRU（500 条 / 2M 字符），键含 hasBaseFile、hlVer 和文本，重挂载直接命中。
 - 骨架：`MainApp` 以 `view.loading` 驱动 `useFlowSkeleton`，phase 只由 loading 推导；`FlowSkeleton.tsx`。
 - 预取：`selectSession` 点击即 `api.prefetchHistory(id, cwd, since?)`，有缓存时带缓存 version；按 cwd+id 多槽（最多 8，15s TTL 到期 abort），since/turns/limit 一致才单次消费，点当前会话不预取（`api.ts`）。
@@ -28,6 +29,7 @@ paths:
 - 断线重连白屏 / 少一轮：自动续轮 replay 不带 cosyee_user，被 `applyReplay` 丢掉最后一轮（`reducer.ts`）→ 重连后台补拉历史、空历史报错、只重开最后一轮（1d86cc0）。
 
 - Skill 面板发起阶段（如结构检查「重新检查」）后右栏显示「加载会话失败：会话不存在」→ 右栏按已有会话打开（`fresh: false`）先拉历史，CLI 进程已起但会话 jsonl 还没写出来，`historyVersioned` 抛 404 → `GET /api/sessions/:id/history` 遇 404 且 `manager.hasLiveRunner(id)` 时返回 `{ entries: [] }`，内容随 WS 实时事件到达。
+- 超长单行消息会话（如两条 164KB `user` 夹 `custom-title`）在列表消失且删除报 404 → 头尾 64KiB 窗口将跨界行截断丢弃，误判 `hasMessages=false` 并写入旧扫描缓存，`POST /api/sessions/:id/delete` 取不到摘要但文件存在又不满足幽灵会话条件 → `scanFile` 在 `!scan.hasMessages` 时走 `scanFallback` 分块补扫，写 `v3` 缓存同时兼容读 `v2` 并跳过 `v2` 中 `size > WINDOW * 2` 且 `hasMessages=false` 的条目，保持原有删除规则不变。
 
 ## 关键变更
 

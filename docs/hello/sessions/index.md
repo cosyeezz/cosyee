@@ -1,5 +1,5 @@
 - 状态点 → status-dots.md
-- 打开会话、历史加载、WS 心跳、Markdown 共用解析 → stream-load.md
+- 打开会话、历史加载、摘要扫描、WS 心跳、Markdown 共用解析 → stream-load.md
 - 历史分页、子代理计数 → history-paging.md
 - /activity 汇总、SessionDock 末尾活动区（会话往来/子代理/技能/MCP/纪要） → activity.md
 - 系统提示词 → system-prompt.md

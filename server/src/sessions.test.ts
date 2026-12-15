@@ -919,4 +919,137 @@ describe('detail', () => {
       openSpy.mockRestore();
     }
   });
+
+  it('超长消息会话（两条 164KB user 夹 custom-title）：识别消息与中间标题、自动恢复旧错误缓存、保留普通快路径与空记录过滤', async () => {
+    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
+    fs.mkdirSync(dir, { recursive: true });
+    const longId = 'aaaaaaaa-0000-4000-8000-0000000000c1';
+    const longTalkId = 'aaaaaaaa-0000-4000-8000-0000000000c2';
+    const normalId = 'aaaaaaaa-0000-4000-8000-0000000000c3';
+    const emptyBigId = 'aaaaaaaa-0000-4000-8000-0000000000c4';
+
+    const longFile = path.join(dir, `${longId}.jsonl`);
+    const longTalkFile = path.join(dir, `${longTalkId}.jsonl`);
+    const normalFile = path.join(dir, `${normalId}.jsonl`);
+    const emptyBigFile = path.join(dir, `${emptyBigId}.jsonl`);
+
+    const pad164k = 'x'.repeat(164 * 1024);
+    try {
+      // 1) 两条 164KB user 夹一条 custom-title（头尾 64KiB 窗口都会把跨界行丢掉）
+      fs.writeFileSync(
+        longFile,
+        [
+          JSON.stringify({ type: 'user', uuid: 'u1', cwd: CWD, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: `首条超长消息 ${pad164k}` } }),
+          JSON.stringify({ type: 'custom-title', customTitle: '中间自定义标题', sessionId: longId }),
+          JSON.stringify({ type: 'user', uuid: 'u2', cwd: CWD, timestamp: '2026-01-01T00:01:00Z', message: { role: 'user', content: `第二条超长消息 ${pad164k}` } }),
+        ].join('\n') + '\n',
+      );
+
+      // 2) 两条 164KB user 夹 custom-title，且第二条含会话间消息（验证提前停止后已有 talk 回退仍有效）
+      fs.writeFileSync(
+        longTalkFile,
+        [
+          JSON.stringify({ type: 'user', uuid: 'u1', cwd: CWD, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: `首条 ${pad164k}` } }),
+          JSON.stringify({ type: 'custom-title', customTitle: '超长互动会话', sessionId: longTalkId }),
+          JSON.stringify({
+            type: 'user', uuid: 'u2', cwd: CWD, timestamp: '2026-01-01T00:01:00Z',
+            message: { role: 'user', content: `第二条 ${pad164k}\n\n⟦会话间消息｜来自会话「主会话」｜machine: win-a｜sessionId: 11111111-1111-4111-8111-111111111111⟧` },
+          }),
+        ].join('\n') + '\n',
+      );
+
+      // 3) 普通大文件（头尾都在 64KiB 内，走原有快路径）
+      const smallPad = JSON.stringify({ type: 'assistant', uuid: 'pad', message: { role: 'assistant', content: [{ type: 'text', text: 'y'.repeat(4000) }] } });
+      fs.writeFileSync(
+        normalFile,
+        [
+          JSON.stringify({ type: 'user', uuid: 'u1', cwd: CWD, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: '普通大文件首问' } }),
+          ...Array.from({ length: 36 }, () => smallPad),
+          JSON.stringify({ type: 'assistant', uuid: 'a-last', timestamp: '2026-01-01T00:02:00Z', message: { role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: '普通结尾' }] } }),
+        ].join('\n') + '\n',
+      );
+
+      // 4) 超大但无主线程消息的空记录（仅元数据 / sidechain，超过 128KB，仍应被过滤）
+      fs.writeFileSync(
+        emptyBigFile,
+        [
+          JSON.stringify({ type: 'progress', payload: pad164k }),
+          JSON.stringify({ type: 'user', isSidechain: true, message: { role: 'user', content: pad164k } }),
+        ].join('\n') + '\n',
+      );
+
+      // 预置旧版（v: 2）缓存：超长会话为错误条目（size > 128KiB 且 hasMessages: false），普通大文件为正常有效条目
+      const stLong = fs.statSync(longFile);
+      const stNormal = fs.statSync(normalFile);
+      expect(stNormal.size).toBeGreaterThan(128 * 1024);
+      const cacheFile = path.join(tmp, 'scan-cache-old-v2.json');
+      fs.writeFileSync(
+        cacheFile,
+        JSON.stringify({
+          v: 2,
+          entries: {
+            [longFile]: { mtimeMs: stLong.mtimeMs, size: stLong.size, scan: { hasMessages: false } },
+            [normalFile]: { mtimeMs: stNormal.mtimeMs, size: stNormal.size, scan: { hasMessages: true, firstPrompt: '普通大文件首问' } },
+          },
+        }),
+      );
+
+      const sess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-long.json'))), null, cacheFile);
+
+      // 正常大文件直接命中 v2 缓存，不重新打开 jsonl
+      const v2OpenSpy = vi.spyOn(fs.promises, 'open');
+      try {
+        const normalRow = await sess.get(normalId, CWD);
+        expect(normalRow?.title).toBe('普通大文件首问');
+        expect(v2OpenSpy).not.toHaveBeenCalled();
+      } finally {
+        v2OpenSpy.mockRestore();
+      }
+
+      // 旧错误缓存自动跳过并恢复识别
+      const longRow = await sess.get(longId, CWD);
+      expect(longRow).not.toBeNull();
+      expect(longRow?.title).toBe('中间自定义标题');
+      const longScan = await sess.scan(longId, CWD);
+      expect(longScan?.hasMessages).toBe(true);
+      expect(longScan?.customTitle).toBe('中间自定义标题');
+      expect(longScan?.firstPrompt?.startsWith('首条超长消息')).toBe(true);
+
+      // 提前停止后仍能通过 talk 回退识别会话间消息
+      const talkRow = await sess.get(longTalkId, CWD);
+      expect(talkRow).not.toBeNull();
+      expect(talkRow?.title).toBe('超长互动会话');
+      expect(talkRow?.talk).toBe(true);
+
+      // 超大空记录仍被过滤
+      expect(await sess.get(emptyBigId, CWD)).toBeNull();
+
+      const list = await sess.list(CWD);
+      const listedIds = list.map((r) => r.id);
+      expect(listedIds).toContain(longId);
+      expect(listedIds).toContain(longTalkId);
+      expect(listedIds).toContain(normalId);
+      expect(listedIds).not.toContain(emptyBigId);
+
+      // 落盘后新实例直接命中恢复后的新版缓存，不再重复读 jsonl
+      await sess.flushScanCache();
+      const persisted = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as { v: number; entries: Record<string, { scan: { hasMessages: boolean } }> };
+      expect(persisted.v).toBe(3);
+      expect(persisted.entries[longFile]?.scan.hasMessages).toBe(true);
+
+      const openSpy = vi.spyOn(fs.promises, 'open');
+      try {
+        const reloaded = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-long2.json'))), null, cacheFile);
+        const reloadedRow = await reloaded.get(longId, CWD);
+        expect(reloadedRow?.title).toBe('中间自定义标题');
+        expect(openSpy).not.toHaveBeenCalled();
+      } finally {
+        openSpy.mockRestore();
+      }
+    } finally {
+      for (const f of [longFile, longTalkFile, normalFile, emptyBigFile]) {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      }
+    }
+  });
 });
