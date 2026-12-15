@@ -34,14 +34,22 @@ it('按别名显示、复制真实内容，并按条目选择网址与身份', a
   const root = createRoot(el);
   try {
     await act(async () => root.render(<AccountGroup item={{} as VaultItemView} toast={vi.fn()} used={vi.fn()} />));
-    expect(el.textContent).not.toMatch(/hidden-|a@example/);
+    expect(el.textContent).toContain('a@example.org');
     expect(el.textContent).toContain('b@example.org');
     const click = async (name: string, index = 0) => {
       const target = Array.from(el.querySelectorAll('button')).filter(b => b.textContent === name)[index];
       await act(async () => target!.click());
     };
-    for (const name of ['主账号','密码','备用邮箱','动态码','网站']) await click(name);
-    await click('网站',1);
+    await click('账号');
+    expect(el.textContent).not.toContain('备用邮箱');
+    await click('主账号');
+    expect(el.textContent).toContain('https://example.org');
+    expect(el.textContent).toContain('p1');
+    expect(el.textContent).not.toContain('hidden-c');
+    for (const name of ['密码','备用邮箱','动态码','访问页面']) await click(name);
+    await click('主账号');
+    expect(el.textContent).not.toContain('备用邮箱');
+    await click('访问页面',1);
     expect(m.copy.mock.calls).toEqual([['a@example.org'], ['hidden-c']]);
     expect(m.password).toHaveBeenCalledWith(m.rows[0]);
     expect(m.otp).toHaveBeenCalledWith(m.rows[0]);
@@ -78,16 +86,16 @@ it('按条目网址、账号、身份区分登录态，不借用分组下其他�
     const a = { ...base, profile: 'p1', account: 'A@example.org' };
     const b = { ...base, profile: 'p2', expectHost: 'other.example.org', lastResult: 'ok' };
     await render([b, a]);
-    expect(labels()).toEqual(['需登录 · p1', '正常 · p2']);
+    expect(labels()).toEqual(['需登录 · a@example.org', '正常 · b@example.org']);
     await render([a, a, { ...b, account: 'someone' }]);
-    expect(labels()).toEqual(['未确认 · p1', '未确认 · p2']);
+    expect(labels()).toEqual(['未确认 · a@example.org', '未确认 · b@example.org']);
     await render([{ ...a, lastResult: 'ok', expiryKind: 'cookie', cookieExpiresAt: Date.now() - 5000 }]);
     expect(labels()[0]).toContain('已过期');
     const row = m.rows[0];
     const old = { ...row };
     try {
       row.profile = '';
-      const open = async () => act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '网站')!.click());
+      const open = async () => act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '访问页面')!.click());
       await open();
       expect(el.querySelectorAll('[role=alert]')).toHaveLength(1);
       expect(el.querySelector('[role=alert]')?.textContent).toBe('请选择浏览器身份');

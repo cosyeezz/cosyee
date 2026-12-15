@@ -52,6 +52,8 @@ type Props = { keepLoginItems?: readonly KeepLoginItem[]; options?: Parameters<t
 export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }: Props) {
   const group = useAccountGroup(item, options);
   const browser = useBrowserProfiles();
+  const [expanded, setExpanded] = useState<{ group: string; row: string }>();
+  const activeId = expanded?.group === item.id ? expanded?.row : undefined;
   const [shown, setShown] = useState<Record<string, boolean>>({});
   const [draft, edit] = useState<AccountRow>();
   const [authorizing, setAuthorizing] = useState('');
@@ -138,7 +140,7 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
     const status = record ? loginStatus(record, Date.now()) : undefined;
     return <span className="cz-group-status">
       <StatusDot tone={status?.tone ?? 'muted'} />
-      {status?.label ?? '未确认'} · {row.profile ? browser.profileLabel(row.profile) : '未绑定身份'}
+      {status?.label ?? '未确认'} · {row.account || '未填写账号'}
     </span>;
   };
   return <section className="cz-group" aria-label="账号条目">
@@ -193,17 +195,21 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
       label="账号条目"
       disabled={editing || group.busy}
       onReorder={ids => void reorder(ids)}
-      items={displayRows.map(row => ({
+      items={displayRows.map((row, index) => ({
         id: row.id,
         summary: <>
           <div className="cz-group-line">
-            <div className="cz-group-info"><button type="button" className="cz-group-name" disabled={editing} title="复制账号" onClick={() => void copy(row,row.account,'账号')}>{row.alias || row.account || '补充账号'}</button>
+            <div className="cz-group-info"><button type="button" className="cz-group-name" disabled={editing}
+              aria-expanded={activeId === row.id}
+              onClick={() => setExpanded(activeId === row.id ? undefined : { group: item.id, row: row.id })}>
+              {row.alias || '账号' + (index + 1)}</button>
               {rowStatus(row)}
             </div>
             <div className="cz-group-line">
-              <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>网站</Button>
+              <Button size="sm" disabled={editing} onClick={() => void copy(row,row.account,'账号')}>账号</Button>
               <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>
               <Button size="sm" disabled={editing} onClick={() => void copy(row,'','动态码','otp')}>动态码</Button>
+              <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (row.profile ? browser.profileLabel(row.profile) : '未绑定')} onClick={() => open(row)}>访问页面</Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild><IconButton size="sm" disabled={editing} aria-label="条目操作"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
@@ -222,8 +228,12 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
             }}>{label}</Button>)}
             <Button size="sm" variant="ghost" onClick={() => setAuthorizing('')}>取消</Button>
           </div>}
-          {!!row.fields.length && <div className="cz-group-line">{row.fields.map((f,i) =>
-            <Button size="sm" key={i} onClick={() => void copy(row,f.value,f.key)}>{f.key}</Button>)}</div>}
+          {activeId === row.id && <div className="cz-group-details">
+            <div>访问页面　{row.url || group.url || '未设置'}</div>
+            <div>浏览器身份　{row.profile ? browser.profileLabel(row.profile) : '未绑定身份'}</div>
+            {!!row.fields.length && <div className="cz-group-line">{row.fields.map((f,i) =>
+              <Button size="sm" key={i} onClick={() => void copy(row,f.value,f.key)}>{f.key}</Button>)}</div>}
+          </div>}
         </>,
       }))}
     />}
