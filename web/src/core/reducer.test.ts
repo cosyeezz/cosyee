@@ -466,6 +466,82 @@ describe('toolSummary', () => {
     expect(toolSummary('Foo', null)).toBe('Foo');
     expect(toolSummary('Foo', { query: 'hi' })).toContain('hi');
   });
+  it('命令以独立 @\' 或 @" 开头时跳过定界符取首个正文非空行，且不改原命令', () => {
+    const raw1 = "@'\n\n  Get-ChildItem F:\\Cosyee\n  Write-Host done\n'@";
+    expect(toolSummary('PowerShell', { command: raw1 })).toBe('PowerShell: Get-ChildItem F:\\Cosyee …');
+    expect(toolSummary('Cmd', { command: '@"\r\n\r\n  dir /b\r\n"@' })).toBe('Cmd: dir /b …');
+    expect(toolSummary('Bash', { command: "@'\necho single" })).toBe('Bash: echo single');
+    // 非独立开头或空 here-string 不误跳过
+    expect(toolSummary('PowerShell', { command: "@'inline\nsecond" })).toBe("PowerShell: @'inline …");
+    expect(toolSummary('PowerShell', { command: "$x = @'\nbody\n'@" })).toBe("PowerShell: $x = @' …");
+    expect(toolSummary('PowerShell', { command: "@'\n'@" })).toBe("PowerShell: @' …");
+  });
+  it('delegate_result 带正整数 offset 时按 0 基字符位置追加续读说明', () => {
+    const rid = `res_${'a1b2c3d4'.repeat(4)}`;
+    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid })).toBe('delegate_result: a1b2c3d4');
+    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: 0 })).toBe('delegate_result: a1b2c3d4');
+    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: 1 })).toBe('delegate_result: a1b2c3d4 · 从第 2 个字符续读');
+    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: 20000 })).toBe('delegate_result: a1b2c3d4 · 从第 20001 个字符续读');
+    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: -5 })).toBe('delegate_result: a1b2c3d4');
+  });
+});
+
+describe('并行 WebSearch 补齐与 delegate_result 独立调用（实时 + 历史回放）', () => {
+  it('实时与历史回放均按 ID 原地更新 WebSearch→WebFetch，保持其它工具运行且不重复行', () => {
+    const rawCmd = "@'\nGet-Process\n'@";
+    const liveEvents = [
+      user('查一下'),
+      { type: 'stream_event', api_message_id: 'm1', event: { type: 'message_start', message: { id: 'm1' } } },
+      { type: 'stream_event', api_message_id: 'm1', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'ws-1', name: 'WebSearch', input: {}, rawTool: 'web_search' } } },
+      { type: 'stream_event', api_message_id: 'm1', event: { type: 'content_block_stop', index: 0 } },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'ws-1', name: 'WebSearch', input: {}, rawTool: 'web_search' }] } },
+      { type: 'stream_event', api_message_id: 'm1', event: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'ws-2', name: 'WebSearch', input: {}, rawTool: 'web_search' } } },
+      // ws-1 补传参数并结束，此时 ws-2 仍在运行
+      { type: 'assistant', message: { id: 'm-patch-1', content: [{ type: 'tool_use', id: 'ws-1', name: 'WebFetch', input: { url: 'https://example.com' }, rawTool: 'web_search' }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ws-1', content: '', is_error: false }] } },
+    ];
+    let s = applyEvents(initState(), liveEvents, 1000);
+    let tools = s.turns[0].steps.filter((st) => st.kind === 'tool');
+    expect(tools).toHaveLength(2);
+    expect(tools[0]).toMatchObject({ id: 'ws-1', name: 'WebFetch', input: { url: 'https://example.com' }, summary: 'WebFetch: https://example.com', rawTool: 'web_search', result: { content: '', isError: false } });
+    expect(tools[1]).toMatchObject({ id: 'ws-2', name: 'WebSearch', streaming: true });
+    expect(tools[1].result).toBeUndefined();
+
+    // ws-2 完成 + PowerShell 保留原文 + 两次 delegate_result 保持独立不合并
+    const tailEvents = [
+      { type: 'stream_event', api_message_id: 'm1', event: { type: 'content_block_stop', index: 1 } },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'ws-2', name: 'WebSearch', input: { query: 'hello' }, rawTool: 'web_search' }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ws-2', content: '', is_error: false }] } },
+      { type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'ps-1', name: 'PowerShell', input: { command: rawCmd }, rawTool: 'exec_command' }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ps-1', content: 'ok', is_error: false }] } },
+      { type: 'assistant', message: { id: 'm3', content: [{ type: 'tool_use', id: 'dr-1', name: 'mcp__cosyee__delegate_result', input: { result_id: 'res_a1b2c3d49999', offset: 0 } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dr-1', content: 'part1', is_error: false }] } },
+      { type: 'assistant', message: { id: 'm4', content: [{ type: 'tool_use', id: 'dr-2', name: 'mcp__cosyee__delegate_result', input: { result_id: 'res_a1b2c3d49999', offset: 20000 } }] } },
+      { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dr-2', content: 'part2', is_error: false }] } },
+      { type: 'result', subtype: 'success', is_error: false },
+    ];
+    s = applyEvents(s, tailEvents, 2000);
+    tools = s.turns[0].steps.filter((st) => st.kind === 'tool');
+    expect(tools).toHaveLength(5);
+    expect(tools[1]).toMatchObject({ id: 'ws-2', name: 'WebSearch', input: { query: 'hello' }, summary: 'WebSearch: hello', result: { content: '', isError: false } });
+    expect(tools[2]).toMatchObject({ id: 'ps-1', name: 'PowerShell', input: { command: rawCmd }, summary: 'PowerShell: Get-Process …', rawTool: 'exec_command' });
+    expect(tools[3]).toMatchObject({ id: 'dr-1', summary: 'delegate_result: a1b2c3d4' });
+    expect(tools[4]).toMatchObject({ id: 'dr-2', summary: 'delegate_result: a1b2c3d4 · 从第 20001 个字符续读' });
+
+    // 转录回放（仅 user/assistant 条目）结果一致，无重复行
+    const historyEntries = [
+      { type: 'user', message: { role: 'user', content: '查一下' } },
+      ...[...liveEvents, ...tailEvents].filter((e) => e.type === 'assistant' || e.type === 'user'),
+    ];
+    const replayed = fromHistory(historyEntries);
+    const rTools = replayed.turns[0].steps.filter((st) => st.kind === 'tool');
+    expect(rTools).toHaveLength(5);
+    expect(rTools[0]).toMatchObject({ id: 'ws-1', name: 'WebFetch', input: { url: 'https://example.com' }, summary: 'WebFetch: https://example.com', rawTool: 'web_search' });
+    expect(rTools[1]).toMatchObject({ id: 'ws-2', name: 'WebSearch', input: { query: 'hello' }, summary: 'WebSearch: hello', rawTool: 'web_search' });
+    expect(rTools[2]).toMatchObject({ id: 'ps-1', name: 'PowerShell', input: { command: rawCmd }, summary: 'PowerShell: Get-Process …', rawTool: 'exec_command' });
+    expect(rTools[3]).toMatchObject({ id: 'dr-1', summary: 'delegate_result: a1b2c3d4' });
+    expect(rTools[4]).toMatchObject({ id: 'dr-2', summary: 'delegate_result: a1b2c3d4 · 从第 20001 个字符续读' });
+  });
 });
 
 describe('实时：消息 id / steering / 中断', () => {

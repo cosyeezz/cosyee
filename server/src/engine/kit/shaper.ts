@@ -162,11 +162,32 @@ export class CcShaper {
         break;
       }
       case 'toolStart':
+        // Codex 的搜索完成通知可能只带状态，不能用空参数覆盖已知查询词。
+        const search = this.options.source === 'codex' && e.name === 'webSearch';
+        if (search && !e.input.query && !e.input.url &&
+            (this.start?.id === e.id || this.tools.has(e.id))) break;
         if (this.start?.id === e.id) {
           this.start = e;
           break;
         }
-        if (this.tools.has(e.id)) break;
+        if (this.tools.has(e.id)) {
+          if (!search) break;
+          const existing = this.tools.get(e.id)!;
+          const updated = {
+            ...existing,
+            ...ccTool(this.options.source, e.name, e.input, e.bridge),
+            rawTool: nativeToolName(this.options.source, e.name, e.bridge),
+          };
+          this.tools.set(e.id, updated);
+          emit({
+            type: 'assistant',
+            message: {
+              type: 'message', id: 'msg_' + randomUUID(), role: 'assistant', model: this.model,
+              content: [updated], stop_reason: null, stop_sequence: null, usage: {},
+            },
+          });
+          break;
+        }
         close();
         this.start = e;
         open({
@@ -183,7 +204,7 @@ export class CcShaper {
         }
         break;
       case 'toolEnd':
-        finish();
+        if (!this.start || this.start.id === e.id) finish();
         emit({
           type: 'user', toolUseResult: toolResult(this.tools.get(e.id), e),
           message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: e.id, content: e.output, is_error: e.isError }] },

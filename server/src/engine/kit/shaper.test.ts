@@ -8,6 +8,7 @@ import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
 import { TranscriptStore } from './transcript.js';
 import type { Json } from '../../transcript.js';
+import { CodexEvents } from '../codex/events.js';
 import type { EngineEvent } from './events.js';
 import { CcShaper } from './shaper.js';
 import { ccTool } from './toolNames.js';
@@ -161,4 +162,71 @@ it('codex imageView 映射为 view_image，tool_use 保留 rawTool 且 turnStart
   const end = shaper.push({ type: 'toolEnd', id: 'c1', output: 'ok', isError: false });
   const block = end.find(m => m.type === 'assistant')?.message.content[0];
   expect(block).toMatchObject({ type: 'tool_use', name: 'Bash', rawTool: 'exec_command' });
+});
+
+it('codex commandExecution 保留 unwrapShellCommand 识别的 shell 名并维持 rawTool 为 exec_command', () => {
+  const shaper = new CcShaper({ source: 'codex', sessionId: 's', cwd: tmp, model: 'gpt-5.5' });
+  const out: Json[] = [];
+  const ev = new CodexEvents({ model: 'gpt-5.5', tools: [], skills: [] }, e => out.push(...shaper.push(e)));
+  ev.push('turn/started', {});
+  const cases = [
+    { id: 'p1', raw: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "Get-Location"', name: 'PowerShell', cmd: 'Get-Location' },
+    { id: 'c1', raw: 'cmd.exe /c "dir /b"', name: 'Cmd', cmd: 'dir /b' },
+    { id: 'b1', raw: "/bin/bash -lc 'echo ok'", name: 'Bash', cmd: 'echo ok' },
+  ];
+  for (const c of cases) {
+    ev.push('item/started', { item: { id: c.id, type: 'commandExecution', command: c.raw, status: 'inProgress' } });
+    ev.push('item/completed', { item: { id: c.id, type: 'commandExecution', command: c.raw, status: 'completed', exitCode: 0, aggregatedOutput: 'done' } });
+  }
+  const blocks = out.filter(m => m.type === 'assistant').map(m => m.message.content[0]);
+  expect(blocks).toEqual(cases.map(c => ({
+    type: 'tool_use',
+    id: c.id,
+    name: c.name,
+    input: { command: c.cmd },
+    rawTool: 'exec_command',
+  })));
+});
+
+it('并行 webSearch 交错完成时按 ID 补齐参数、不关闭也不污染其它运行中工具', () => {
+  const shaper = new CcShaper({ source: 'codex', sessionId: 's', cwd: tmp, model: 'gpt-5.5' });
+  const out: Json[] = [];
+  const ev = new CodexEvents({ model: 'gpt-5.5', tools: [], skills: [] }, e => out.push(...shaper.push(e)));
+  ev.push('turn/started', {});
+  // 两个 webSearch 并行启动，初始均无 query/action
+  ev.push('item/started', { item: { id: 'ws-1', type: 'webSearch', query: '' } });
+  ev.push('item/started', { item: { id: 'ws-2', type: 'webSearch', query: '' } });
+  // ws-1 已关闭并进入 tools，ws-2 仍是当前打开的流式块
+  const beforeWs1Done = out.length;
+  ev.push('item/completed', { item: { id: 'ws-1', type: 'webSearch', status: 'completed', action: { type: 'openPage', url: 'https://a.test' } } });
+  const ws1Delta = out.slice(beforeWs1Done);
+  // ws-1 补发独立 message.id 的 assistant 补丁与 tool_result，不触发 ws-2 的 content_block_stop 或 assistant
+  const patchMsg = ws1Delta.find(m => m.type === 'assistant');
+  expect(patchMsg?.message.usage).toEqual({});
+  expect(patchMsg?.message.content[0]).toEqual({
+    type: 'tool_use', id: 'ws-1', name: 'WebFetch', input: { url: 'https://a.test', prompt: undefined }, rawTool: 'web_search',
+  });
+  expect(ws1Delta.some(m => m.type === 'stream_event')).toBe(false);
+  expect(ws1Delta.find(m => m.type === 'user')?.message.content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'ws-1', is_error: false });
+
+  // ws-2 仍保持打开，随后以 query 完成
+  const beforeWs2Done = out.length;
+  ev.push('item/completed', { item: { id: 'ws-2', type: 'webSearch', status: 'completed', query: 'cosyee codex' } });
+  const ws2Delta = out.slice(beforeWs2Done);
+  const ws2Msg = ws2Delta.find(m => m.type === 'assistant');
+  expect(ws2Msg?.message.content[0]).toEqual({
+    type: 'tool_use', id: 'ws-2', name: 'WebSearch', input: { query: 'cosyee codex' }, rawTool: 'web_search',
+  });
+  expect(ws2Delta.find(m => m.type === 'user')?.message.content[0]).toMatchObject({ type: 'tool_result', tool_use_id: 'ws-2', is_error: false });
+
+  // 反向顺序：ws-3 启动 -> ws-4 启动 -> ws-4 先完成 -> ws-3 后完成（ws-3 同样走 tools 补丁路径）
+  ev.push('item/started', { item: { id: 'ws-3', type: 'webSearch', query: '' } });
+  ev.push('item/started', { item: { id: 'ws-4', type: 'webSearch', query: '' } });
+  ev.push('item/completed', { item: { id: 'ws-4', type: 'webSearch', status: 'completed', query: 'fourth' } });
+  const beforeWs3Done = out.length;
+  ev.push('item/completed', { item: { id: 'ws-3', type: 'webSearch', status: 'completed', query: 'third' } });
+  const ws3Patch = out.slice(beforeWs3Done).find(m => m.type === 'assistant');
+  expect(ws3Patch?.message.content[0]).toEqual({
+    type: 'tool_use', id: 'ws-3', name: 'WebSearch', input: { query: 'third' }, rawTool: 'web_search',
+  });
 });
