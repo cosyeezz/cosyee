@@ -199,7 +199,7 @@ describe('通用 AcpFlavor 抽象', () => {
       for (const directBackends of [[], ['codebuddy' as const]]) {
         setProxyRuntime({ mode: 'kernel', gatewayPort: null, directBackends });
         pool.prewarm('mockcli', process.cwd());
-        await expect(models()).rejects.toThrow('网关未启动');
+        await expect(models()).rejects.toThrow('代理未就绪');
         expect(spawn).not.toHaveBeenCalled();
       }
       setProxyRuntime({ gatewayPort: 3128 });

@@ -236,7 +236,8 @@ describe('REST', () => {
     expect((await post({ patch: null, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: {}, apply: 'session' })).status).toBe(400);
     expect((await post({ patch: {}, apply: 'session', sessionId: '../evil' })).status).toBe(400);
-    expect((await post({ patch: { tools: { mcp__other__x: false } }, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: { tools: { mcp__other__x: false } }, apply: 'live' })).status).toBe(200);
+    expect((await post({ patch: { tools: { mcp__other__: false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { tools: { mcp__cosyee__delegate_result: false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { tools: { Bash: false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { tools: { mcp__cosyee__delegate: false } }, apply: 'new' })).status).toBe(400);

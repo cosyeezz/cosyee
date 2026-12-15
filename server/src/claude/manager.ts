@@ -7022,6 +7022,8 @@ export class Manager {
     this.compactPrompts.clear();
     this.pendingManualCompacts.clear();
     this.pendingInitNotes.clear();
+    // Detach flows before shutdown callbacks can deliver held messages to a dying runner.
+    this.compression.clear();
     await this.stopRunners(timeoutMs);
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
     for (const id of [...this.mcpRetry.keys()]) this.cancelMcpRetry(id);
@@ -7035,7 +7037,6 @@ export class Manager {
     this.initTools.clear();
     this.initToolsMeta.clear();
     this.engineContext.clear();
-    this.compression.clear();
     this.idleWatch.forgetAll();
     this.idleTurns.clear();
     this.learnedToolTokens.clear();

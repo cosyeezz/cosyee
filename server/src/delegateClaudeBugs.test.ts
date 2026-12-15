@@ -279,7 +279,7 @@ process.stdin.on('end', () => {
 
   it('Bug 7: Manager 运行中切换子代理类型（apply_flag_settings 全量替换）正确停用原生子代理工具且切回原生不误放用户停用的项', async () => {
     let subCfg: SubagentConfig = structuredClone(DEFAULT_SUBAGENTS);
-    let userDisabled: string[] = ['SendMessage', 'Glob'];
+    let userDisabled: string[] = ['SendMessage', 'NotebookEdit'];
     const okBackend = (id: string): DelegateBackend => ({
       id,
       label: id,
@@ -317,19 +317,19 @@ process.stdin.on('end', () => {
       delegate: { default: { backend, group: backend, model: null, effort: null } },
     });
 
-    // 1. 切到 claude：补齐全部原生子代理工具，SendMessage 不重复，保留用户停用的 Glob
+    // 1. 切到 claude：补齐全部原生子代理工具，SendMessage 不重复，保留用户停用的 NotebookEdit
     await m.setSubagents(delegateCfg('claude'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'Glob', 'Agent', 'ListAgents', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'ListAgents', 'TeamCreate', 'TeamDelete']);
     expect(pushedDenies.at(-1)).not.toContain('TaskStop');
     expect(pushedDenies.at(-1)).not.toContain('Monitor');
 
     // 2. 切到 agy：同样全量停用原生子代理工具
     await m.setSubagents(delegateCfg('agy'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'Glob', 'Agent', 'ListAgents', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'ListAgents', 'TeamCreate', 'TeamDelete']);
 
-    // 3. 切回 native：移除我们加的 Agent/ListAgents/TeamCreate/TeamDelete，但保留用户停用的 SendMessage 与 Glob，并停用 delegate 系列
+    // 3. 切回 native：移除我们加的 Agent/ListAgents/TeamCreate/TeamDelete，但保留用户停用的 SendMessage 与 NotebookEdit，并停用 delegate 系列
     await m.setSubagents({ ...structuredClone(DEFAULT_SUBAGENTS), mode: 'native' });
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'Glob', ...DELEGATE_TOOL_NAMES]);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', ...DELEGATE_TOOL_NAMES]);
 
     // 4. 确认 NATIVE_SUBAGENT_TOOLS 导出值
     expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'SendMessage', 'ListAgents', 'TeamCreate', 'TeamDelete']);
