@@ -132,3 +132,20 @@ describe('技能加载：子代理', () => {
     ]);
   });
 });
+
+describe('技能加载：kit 引擎', () => {
+  it('普通 tool_result 直接携带正文且无 synthetic 消息时写入 body 与 loaded', () => {
+    const dir = 'C:/Users/u/.cosyee/claude-plugin/skills/hello';
+    const body = '# 项目知识库\n\n内容\n';
+    const evs: unknown[] = [
+      user('查一下知识库'),
+      { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_kit_sk', name: 'Skill', input: { skill: 'cosyee:hello' } }] } },
+      { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_kit_sk', content: `Base directory for this skill: ${dir}\n\n${body}` }] } },
+    ];
+    let s = initState();
+    for (const e of evs) s = applyEvent(s, e, 1);
+    expect(s.turns[0]!.skills).toEqual([
+      { id: 'toolu_kit_sk', name: 'cosyee:hello', source: 'model', status: 'loaded', body, dir, afterStep: 0 },
+    ]);
+  });
+});

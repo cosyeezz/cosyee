@@ -642,6 +642,8 @@ export function applyToolResult(d: Draft, id: string, content: unknown, isError:
           k.error = skillErrorText(content);
         } else {
           k.status = 'loaded';
+          // kit 引擎（codex / agy / pi）的 Skill 结果是普通 tool_result，正文就在文本里，直接写入 body，避免面板回退去读磁盘
+          if (k.body === undefined) applySkillBody(d, ref.scope, textOf(content), id);
         }
       }
     }
