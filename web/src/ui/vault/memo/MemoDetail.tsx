@@ -1,6 +1,5 @@
 import { AccountGroup } from './AccountGroup';
 import type { KeepLoginItem } from '@cosyee/shared';
-import { api } from '../../../core/api';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../../kit';
 import { openInBrowserPanel } from '../../browser/links';
 import { loginStatus } from '../../login/loginFormat';
@@ -12,7 +11,7 @@ import { MemoEditForm } from './MemoEditForm';
 import { MemoComposer } from './MemoComposer';
 import { VaultSettingsView } from './VaultSettingsView';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Badge, Button, Chip, Dialog, IconButton, StatusDot } from '../../kit';
+import { Badge, Button, Chip, Dialog, IconButton, StatusDot, TextField } from '../../kit';
 import { SecretField } from '../../kit/SecretField';
 import { Icon } from '../../icons/Icon';
 import { Markdown } from '../../flow/Markdown';
@@ -89,7 +88,6 @@ export function MemoDetailBody({
   profileLabel,
   keepLoginItems = [],
   onGroupSaved,
-  onRefreshKeepLogin,
 }: MemoDetailBodyProps) {
   const pins = itemPins(item);
   const pinned = itemPinnedAt(item) !== null;
@@ -109,7 +107,8 @@ export function MemoDetailBody({
   const photo = itemPhoto(item);
   const [history, setHistory] = useState<VaultHistoryItem[] | null | 'error'>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [loggingIn, setLoggingIn] = useState(false);
+  const [groupEdit, setGroupEdit] = useState<{ title: string; url: string } | null>(null);
+  const [groupSaving, setGroupSaving] = useState(false);
 
   const noteSection = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -139,6 +138,7 @@ export function MemoDetailBody({
 
   useEffect(() => {
     setHistoryOpen(false);
+    setGroupEdit(null);
   }, [item.id]);
 
   useEffect(() => {
@@ -187,33 +187,55 @@ export function MemoDetailBody({
   const labelOfProfile = (id?: string | null) => (profileLabel ? profileLabel(id) : id?.trim() || '默认身份');
   const loginSt = keepItem ? loginStatus(keepItem, Date.now()) : null;
 
-  const handleOneClickLogin = async () => {
-    if (!url || loggingIn) return;
-    setLoggingIn(true);
-    try {
-      const r = await withUnlock(async () => {
-        let loginId = keepItem?.id;
-        if (!loginId) {
-          const saved = await api.keepLoginUpsert({
-            url,
-            profile: boundProfile || 'default',
-            account: username || undefined,
-            name: item.title || undefined,
-            vaultItemId: item.id,
-          });
-          loginId = saved.id;
+  const openGroupEdit = () => {
+    const firstUrl = (Array.isArray(raw) ? raw : [raw]).find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim() ?? '';
+    setGroupEdit({ title: item.title || '', url: firstUrl });
+  };
+
+  const saveGroupEdit = async () => {
+    if (!groupEdit || groupSaving) return;
+    const nextTitle = groupEdit.title.trim();
+    if (!nextTitle) {
+      onToast('请填写分组名称');
+      return;
+    }
+    const rawSite = groupEdit.url.trim();
+    let nextUrl = '';
+    if (rawSite) {
+      try {
+        const parsed = new URL(rawSite.includes('://') ? rawSite : `https://${rawSite}`);
+        if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+          onToast('请填写有效的 HTTP 或 HTTPS 网址');
+          return;
         }
-        return api.keepLoginLogin(loginId);
-      });
-      onRefreshKeepLogin?.();
-      if (!r.ok) throw new Error(r.message || '一键登录未完成');
-      onUsed();
-      onToast(r.message || '已完成登录');
-    } catch (e) {
-      onRefreshKeepLogin?.();
-      onToast(e instanceof Error ? e.message : String(e));
+        nextUrl = parsed.href;
+      } catch {
+        onToast('请填写有效的 HTTP 或 HTTPS 网址');
+        return;
+      }
+    }
+    setGroupSaving(true);
+    try {
+      const params: Record<string, unknown> = {};
+      if (Array.isArray(raw) && raw.length > 1) {
+        const first = raw.find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim() ?? '';
+        const rest = raw.filter((v): v is string => typeof v === 'string' && v.trim() !== first);
+        params['login.url'] = nextUrl ? [nextUrl, ...rest] : rest;
+      } else {
+        params['login.url'] = nextUrl;
+      }
+      await withUnlock(() => client.updateItem(item.id, {
+        expectedRev: item.rev,
+        title: nextTitle,
+        params,
+      }));
+      setGroupEdit(null);
+      onGroupSaved?.();
+      onToast('分组已更新');
+    } catch {
+      onToast('保存失败，请重试');
     } finally {
-      setLoggingIn(false);
+      setGroupSaving(false);
     }
   };
 
@@ -222,7 +244,22 @@ export function MemoDetailBody({
       <div className="vh-dhead">
         <MemoTile large title={title} />
         <div className="vh-dhead__text">
-          <h2>{title}</h2>
+          <div className="vh-dhead__title-row">
+            <h2>{title}</h2>
+            {isLogin && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <IconButton size="sm" aria-label="分组操作"><Icon name="more" size={15} /></IconButton>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start">
+                  <DropdownMenuItem onSelect={openGroupEdit}>编辑分组</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={onTogglePin}>{pinned ? '取消置顶' : '置顶'}</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setHistoryOpen(v => !v)}>{historyOpen ? '收起修改记录' : '修改记录'}</DropdownMenuItem>
+                  <DropdownMenuItem className="cz-vault-menu-danger" onSelect={onDelete}>删除</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
           <div className="cz-vault-detail__meta">
             {loginSt && (
               <span className="cz-vault-detail__state" title={`身份：${labelOfProfile(keepItem?.profile)}`}>
@@ -235,43 +272,76 @@ export function MemoDetailBody({
             <span>用过 {itemUses(item)} 次</span>
           </div>
         </div>
-        <div className="vh-dhead__actions">
-          {isLogin && url && (
-            <Button
-              size="sm"
-              variant={loginSt?.key === 'logged_out' ? 'primary' : 'neutral'}
-              loading={loggingIn}
-              disabled={loggingIn}
-              title={`在「${labelOfProfile(targetProfile || 'default')}」身份中自动填入账号密码登录`}
-              onClick={() => void handleOneClickLogin()}
-            >
-              <Icon name="key" size={13} />一键登录
-            </Button>
-          )}
-          {url && (
-            <Button
-              size="sm"
-              variant="neutral"
-              title={targetProfile ? `在「${labelOfProfile(targetProfile)}」身份中打开网站` : '在内置浏览器中打开网站'}
-              onClick={e => {
-                onUsed();
-                openInBrowserPanel(e, url, targetProfile);
-              }}
-            >
-              <Icon name="open-external" size={14} />打开网站
-            </Button>
-          )}
-          <Button variant="ghost" size="sm" onClick={onEdit}><Icon name="pencil" size={13} />编辑</Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild><IconButton size="sm" aria-label="更多"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={onTogglePin}>{pinned ? '取消置顶' : '置顶'}</DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setHistoryOpen(v => !v)}>{historyOpen ? '收起修改记录' : '修改记录'}</DropdownMenuItem>
-              <DropdownMenuItem className="cz-vault-menu-danger" onSelect={onDelete}>删除</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+        {!isLogin && (
+          <div className="vh-dhead__actions">
+            {url && (
+              <Button
+                size="sm"
+                variant="neutral"
+                title={targetProfile ? `在「${labelOfProfile(targetProfile)}」身份中打开网站` : '在内置浏览器中打开网站'}
+                onClick={e => {
+                  onUsed();
+                  openInBrowserPanel(e, url, targetProfile);
+                }}
+              >
+                <Icon name="open-external" size={14} />打开网站
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={onEdit}><Icon name="pencil" size={13} />编辑</Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild><IconButton size="sm" aria-label="更多"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={onTogglePin}>{pinned ? '取消置顶' : '置顶'}</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setHistoryOpen(v => !v)}>{historyOpen ? '收起修改记录' : '修改记录'}</DropdownMenuItem>
+                <DropdownMenuItem className="cz-vault-menu-danger" onSelect={onDelete}>删除</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        )}
       </div>
+
+      {groupEdit && (
+        <Dialog
+          title="编辑分组"
+          size="sm"
+          dismiss="outside"
+          onClose={() => !groupSaving && setGroupEdit(null)}
+          footer={
+            <>
+              <Button variant="ghost" size="sm" disabled={groupSaving} onClick={() => setGroupEdit(null)}>
+                取消
+              </Button>
+              <Button variant="primary" size="sm" loading={groupSaving} disabled={groupSaving} onClick={() => void saveGroupEdit()}>
+                保存
+              </Button>
+            </>
+          }
+        >
+          <div className="cz-group-edit-form">
+            <label>
+              分组名称
+              <TextField
+                value={groupEdit.title}
+                placeholder="输入分组名称"
+                autoFocus
+                disabled={groupSaving}
+                onChange={e => setGroupEdit(prev => prev ? { ...prev, title: e.target.value } : prev)}
+                onKeyDown={e => { if (e.key === 'Enter') void saveGroupEdit(); }}
+              />
+            </label>
+            <label>
+              组网站
+              <TextField
+                value={groupEdit.url}
+                placeholder="https://example.com"
+                disabled={groupSaving}
+                onChange={e => setGroupEdit(prev => prev ? { ...prev, url: e.target.value } : prev)}
+                onKeyDown={e => { if (e.key === 'Enter') void saveGroupEdit(); }}
+              />
+            </label>
+          </div>
+        </Dialog>
+      )}
 
       {historyOpen && (
         <section className="cz-vault-history" aria-label="修改记录">

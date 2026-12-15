@@ -138,11 +138,24 @@ describe('parsePanelWindowMessage', () => {
     expect(parsePanelWindowMessage({ type: 'hello' })).toEqual({ type: 'hello' });
     expect(parsePanelWindowMessage({ type: 'bye' })).toEqual({ type: 'bye' });
     expect(parsePanelWindowMessage({ type: 'ping' })).toEqual({ type: 'ping' });
+    expect(parsePanelWindowMessage({ type: 'pong' })).toEqual({ type: 'pong' });
+    expect(parsePanelWindowMessage({ type: 'host-bye' })).toEqual({ type: 'host-bye' });
     expect(parsePanelWindowMessage({ type: 'open', payload: { messageId: 'a1:1:10' } })).toEqual({
       type: 'open',
       payload: { messageId: 'a1:1:10' },
     });
     expect(parsePanelWindowMessage({ type: 'open' })).toEqual({ type: 'open' });
+    expect(parsePanelWindowMessage({ type: 'open-browser', url: 'https://example.com/a', profile: 'work' })).toEqual({
+      type: 'open-browser',
+      url: 'https://example.com/a',
+      profile: 'work',
+    });
+    expect(parsePanelWindowMessage({ type: 'open-browser', url: 'http://example.com/', profile: '' })).toEqual({
+      type: 'open-browser',
+      url: 'http://example.com/',
+    });
+    expect(parsePanelWindowMessage({ type: 'open-browser', url: 'javascript:alert(1)' })).toBeNull();
+    expect(parsePanelWindowMessage({ type: 'open-browser' })).toBeNull();
     expect(parsePanelWindowMessage({ type: 'dock', id: '1' })).toEqual({ type: 'dock', id: '1' });
     expect(parsePanelWindowMessage({ type: 'close', id: '2' })).toEqual({ type: 'close', id: '2' });
     expect(parsePanelWindowMessage({ type: 'ack', id: '1', ok: true })).toEqual({ type: 'ack', id: '1', ok: true });

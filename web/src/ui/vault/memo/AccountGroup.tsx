@@ -28,15 +28,14 @@ export function AccountGroup({ item, toast, used, options }: Props) {
   const group = useAccountGroup(item, options);
   const browser = useBrowserProfiles();
   const [draft, edit] = useState<AccountRow>();
-  const [site, setSite] = useState<string>();
   const [authorizing, setAuthorizing] = useState('');
   const [remove, setRemove] = useState('');
   const valid = (id: string) => browser.profiles.some(p => p.id === id);
-  const close = () => { edit(undefined); setSite(undefined); setRemove(''); };
-  const editing = !!draft || site !== undefined || !!remove;
+  const close = () => { edit(undefined); setRemove(''); };
+  const editing = !!draft || !!remove;
   const save = async () => {
     if (group.busy) return;
-    const input = (site ?? draft?.url ?? '').trim();
+    const input = (draft?.url ?? '').trim();
     const url = input ? website(input) : '';
     if (input && !url) return toast('请填写有效的 HTTP 或 HTTPS 网址');
     let rows = group.rows;
@@ -48,7 +47,7 @@ export function AccountGroup({ item, toast, used, options }: Props) {
       rows = rows.some(r => r.id === row.id) ? rows.map(r => r.id === row.id ? row : r) : [...rows, row];
     } else if (remove) rows = rows.filter(r => r.id !== remove);
     try {
-      await group.save(rows, site === undefined ? group.url : url);
+      await group.save(rows, group.url);
       close();
     } catch { toast('保存失败，已保留编辑内容'); }
   };
@@ -84,17 +83,12 @@ export function AccountGroup({ item, toast, used, options }: Props) {
   };
   return <section className="cz-group" aria-label="账号条目">
     <div className="cz-group-line">
-      <Button size="sm" variant="ghost" disabled={editing} onClick={() => setSite(group.url)}>
-        <Icon name="globe" size={14} />{group.url || '设置组网站'}
-      </Button>
       <Button size="sm" disabled={editing || group.busy} onClick={() => edit({
         id: crypto.randomUUID(), alias: '', account: '', password: '', otp: '', url: '', profile: '', fields: [],
       })}>＋ 新增条目</Button>
     </div>
     {group.error && <span role="alert">{group.error}</span>}
     {editing && <fieldset disabled={group.busy}>
-      {site !== undefined && <label>组网站<TextField value={site} placeholder="https://example.com"
-        onChange={e => setSite(e.target.value)} /></label>}
       {remove && <strong>确认删除「{group.rows.find(r => r.id === remove)?.alias || group.rows.find(r => r.id === remove)?.account}」？</strong>}
       {draft && <>
         {([['alias','别名'],['account','账号'],['password','密码'],['otp','验证码密钥'],['url','网站']] as const).map(([key, label]) =>

@@ -20,7 +20,10 @@
   min-width: 0;
 }
 .cz-group-line > button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.cz-group > .cz-group-line, .cz-group fieldset > .cz-group-line:last-child { justify-content: space-between; }
+.cz-group > .cz-group-line { justify-content: flex-end; }
+.cz-group fieldset > .cz-group-line:last-child { justify-content: space-between; }
+.cz-group-edit-form { display: grid; gap: var(--sp-3); }
+.cz-group-edit-form label { display: grid; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-2); }
 .cz-group fieldset label { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: center; }
 .cz-group-name {
   flex: 1 1 12em;

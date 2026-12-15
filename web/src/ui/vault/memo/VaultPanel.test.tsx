@@ -61,8 +61,8 @@ it('选中行只替换右侧详情', async () => {
   expect(document.querySelector('.vh-detail h2')?.textContent).toBe(second.querySelector('.vh-row__title')?.textContent);
 });
 
-it('行尾书签切换置顶并重排，不改变选择', async () => {
-  await mount();
+it('备忘行尾书签切换置顶并重排，不改变选择', async () => {
+  await mount('note');
   const row = rows()[1]!;
   const pin = row.querySelector<HTMLButtonElement>('[aria-label="置顶"]')!;
   expect(pin.getAttribute('aria-label')).toBe('置顶');
@@ -77,15 +77,13 @@ it('行尾书签切换置顶并重排，不改变选择', async () => {
   expect(rows()[1]).toBe(row);
 });
 
-it('行内复制用户名不改变选择', async () => {
-  const writeText = vi.fn(async () => undefined);
-  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+it('账号列表项只保留名称与置顶标识，详情标题旁提供分组操作菜单', async () => {
   await mount('login');
-  const copy = rows()[1].querySelector<HTMLButtonElement>('[aria-label^="复制用户名"]')!;
-  expect(copy).not.toBeNull();
-  await act(async () => copy.click());
-  expect(writeText).toHaveBeenCalledOnce();
-  expect(rows()[0].classList.contains('is-sel')).toBe(true);
+  const first = rows()[0]!;
+  expect(first.querySelector('.vh-row__sub')).toBeNull();
+  expect(first.querySelector('.vh-row__end')).toBeNull();
+  expect(document.querySelector('.vh-dhead__actions')).toBeNull();
+  expect(document.querySelector('.vh-dhead__title-row [aria-label="分组操作"]')).not.toBeNull();
 });
 
 it('useMemoTab 等待加载、按 seq 定位，忽略错误类型并在上锁后丢弃旧请求', async () => {

@@ -3,7 +3,9 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { socket } from '../../core/api';
 import { startVisibleInterval } from '../../core/visibility';
+import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
 import {
+  ALIVE_MS,
   HELLO_MS,
   openPanelWindowChannel,
   panelWindowUrl,
@@ -30,6 +32,7 @@ export function PanelWindowApp({ name }: { name: string }) {
     chRef.current?.postMessage({ type: 'hello', tab });
   }, []);
   const chRef = useRef<BroadcastChannel | null>(null);
+  const mainSeenRef = useRef(0);
 
   useEffect(() => {
     if (!entry) return;
@@ -45,26 +48,46 @@ export function PanelWindowApp({ name }: { name: string }) {
     const ch = openPanelWindowChannel(name);
     if (!ch) return;
     chRef.current = ch;
+    mainSeenRef.current = 0;
     const hello = () => ch.postMessage({ type: 'hello', tab: tabRef.current });
     const onMessage = (e: MessageEvent) => {
       const m = parsePanelWindowMessage(e.data);
-      if (m?.type === 'ping') hello();
-      else if (m?.type === 'open') {
+      if (!m) return;
+      if (m.type === 'host-bye') {
+        mainSeenRef.current = 0;
+        return;
+      }
+      if (m.type === 'ping' || m.type === 'pong' || m.type === 'open' || m.type === 'ack') {
+        mainSeenRef.current = Date.now();
+      }
+      if (m.type === 'ping') hello();
+      else if (m.type === 'open') {
         setOpenEvent((prev) => ({ payload: m.payload, seq: (prev?.seq ?? 0) + 1 }));
       }
     };
+    const onBrowserOpen = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const { url, profile } = (e as CustomEvent<Partial<BrowserOpenDetail> | null>).detail ?? {};
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return;
+      if (!mainSeenRef.current || Date.now() - mainSeenRef.current >= ALIVE_MS) return;
+      e.preventDefault();
+      ch.postMessage(typeof profile === 'string' && profile ? { type: 'open-browser', url, profile } : { type: 'open-browser', url });
+    };
     const bye = () => ch.postMessage({ type: 'bye' });
     ch.addEventListener('message', onMessage);
+    window.addEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
     window.addEventListener('pagehide', bye);
     hello();
     const stopHello = startVisibleInterval(hello, HELLO_MS);
     return () => {
       stopHello();
       window.removeEventListener('pagehide', bye);
+      window.removeEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
       ch.removeEventListener('message', onMessage);
       bye();
       ch.close();
       if (chRef.current === ch) chRef.current = null;
+      mainSeenRef.current = 0;
     };
   }, [entry, name]);
 

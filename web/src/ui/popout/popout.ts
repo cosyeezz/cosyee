@@ -1,8 +1,8 @@
 // 通用面板独立窗口（只在桌面客户端：Tauri titlebar.js 注入的 __cosyeePanelWindow）。
 // 独立窗口加载同源的 /?panel=<name>[&...]，由 PanelWindowApp 按注册表渲染对应面板；原生窗口由 panelwin.rs 创建。
 // 两个窗口之间用同源的 BroadcastChannel（`cosyee-panel-<name>`）通信：
-//   独立窗口 → 主窗口：hello（每 HELLO_MS 一次，表示还开着）、bye（页面关掉）、dock（放回应用内）、close（关窗，不改偏好）
-//   主窗口 → 独立窗口：ping（主窗口刚加载，请马上回 hello）、open（附 payload，通知独立窗口切状态）、ack（回复 dock / close）
+//   独立窗口 → 主窗口：hello（每 HELLO_MS 一次，表示还开着）、bye（页面关掉）、dock（放回应用内）、close（关窗，不改偏好）、open-browser（转发内置浏览器打开链接）
+//   主窗口 → 独立窗口：ping（主窗口刚加载，请马上回 hello）、pong（回复 hello，确认主窗口在线）、host-bye（主窗口离开）、open（附 payload，通知独立窗口切状态）、ack（回复 dock / close）
 // 不靠 bye 判断窗口关没关（系统直接关窗口时页面不一定来得及发），超过 ALIVE_MS 没收到 hello 就当已经关了。
 
 export const PANEL_WINDOW_PARAM = 'panel';
@@ -14,6 +14,7 @@ export const ALIVE_MS = 5000;
 const ACK_MS = 1500;
 
 const VALID_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const WEB_URL = /^https?:\/\//i;
 
 export interface PanelWindowOptions {
   query?: Record<string, string>;
@@ -35,7 +36,10 @@ export type PanelWindowMessage =
   | { type: 'hello'; tab?: string }
   | { type: 'bye' }
   | { type: 'ping' }
+  | { type: 'pong' }
+  | { type: 'host-bye' }
   | { type: 'open'; payload?: unknown }
+  | { type: 'open-browser'; url: string; profile?: string }
   | { type: 'dock'; id: string }
   | { type: 'close'; id: string }
   | { type: 'ack'; id: string; ok: boolean };
@@ -125,9 +129,16 @@ export function parsePanelWindowMessage(data: unknown): PanelWindowMessage | nul
       return str(m.tab) ? { type: 'hello', tab: m.tab } : { type: 'hello' };
     case 'bye':
     case 'ping':
+    case 'pong':
+    case 'host-bye':
       return { type: m.type };
     case 'open':
       return 'payload' in m ? { type: 'open', payload: m.payload } : { type: 'open' };
+    case 'open-browser':
+      if (!str(m.url) || !WEB_URL.test(m.url)) return null;
+      return str(m.profile) && m.profile
+        ? { type: 'open-browser', url: m.url, profile: m.profile }
+        : { type: 'open-browser', url: m.url };
     case 'dock':
       return str(m.id) ? { type: 'dock', id: m.id } : null;
     case 'close':

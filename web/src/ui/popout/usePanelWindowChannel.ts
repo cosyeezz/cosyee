@@ -1,6 +1,7 @@
 // 主窗口侧的通用面板独立窗口协调 Hook：维护 BroadcastChannel 心跳存活态、响应 dock/close、封装打开/弹出/发消息。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVisibleInterval } from '../../core/visibility';
+import { openInPanel } from '../browser/links';
 import {
   ALIVE_MS,
   closePanelWindow,
@@ -44,6 +45,7 @@ export function usePanelWindowChannel(name: string, { onDock, onTab }: UsePanelW
       const m = parsePanelWindowMessage(e.data);
       if (!m) return;
       if (m.type === 'hello') {
+        ch.postMessage({ type: 'pong' });
         if (pending.current !== undefined) {
           ch.postMessage({ type: 'open', payload: pending.current });
           pending.current = undefined;
@@ -55,6 +57,8 @@ export function usePanelWindowChannel(name: string, { onDock, onTab }: UsePanelW
         setSeen(t);
       } else if (m.type === 'bye') {
         setSeen(0);
+      } else if (m.type === 'open-browser') {
+        openInPanel(m.url, m.profile);
       } else if (m.type === 'dock') {
         ch.postMessage({ type: 'ack', id: m.id, ok: true });
         setPopoutPref(name, false);
@@ -68,10 +72,14 @@ export function usePanelWindowChannel(name: string, { onDock, onTab }: UsePanelW
         closePanelWindow(name).catch((err: unknown) => console.warn(`关闭面板独立窗口(${name})失败`, err));
       }
     };
+    const hostBye = () => ch.postMessage({ type: 'host-bye' });
     ch.addEventListener('message', onMessage);
+    window.addEventListener('pagehide', hostBye);
     ch.postMessage({ type: 'ping' });
     return () => {
+      window.removeEventListener('pagehide', hostBye);
       ch.removeEventListener('message', onMessage);
+      hostBye();
       ch.close();
       if (chRef.current === ch) chRef.current = null;
     };

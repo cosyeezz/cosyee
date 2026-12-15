@@ -15,10 +15,10 @@ paths:
   - 尺寸缺省 1100×780、最小 480×360 并夹在合理范围；系统标题栏、`on_navigation` 限同源、外链交 `opener`、Windows 走 `webview_net::apply`、macOS 接 `download::handle`。窗口已存在且同源时仅 `unminimize/show/focus`（不重载，新参数由前端经 BroadcastChannel 处理）。
   - 主窗口 `WindowEvent::Destroyed` 与 `watch_server` 切服务器时分别调用 `panelwin::close_all` / `close_all_if_other_origin`，批量关闭所有 `panel-*` 窗口。
 - 前端通用模块（`web/src/ui/popout/`）：
-  - `popout.ts`：`hasPanelWindowBridge()`、`panelWindowPage()`（读 `?panel=`）、`openPanelWindow()`、`closePanelWindow()`、偏好 `getPopoutPref/setPopoutPref(name)`（`localStorage['cz-popout-<name>']`）、BroadcastChannel `cosyee-panel-<name>`（`hello/bye/ping/open(payload)/dock/close/ack`）。
+  - `popout.ts`：`hasPanelWindowBridge()`、`panelWindowPage()`（读 `?panel=`）、`openPanelWindow()`、`closePanelWindow()`、偏好 `getPopoutPref/setPopoutPref(name)`（`localStorage['cz-popout-<name>']`）、BroadcastChannel `cosyee-panel-<name>`（`hello/bye/ping/pong/host-bye/open(payload)/open-browser/dock/close/ack`）。
   - `registry.ts`：面板注册表 `PANEL_WINDOW_REGISTRY`（`name` → lazy 组件、标题、默认尺寸）与 `panelWindowDefaultOpts`。
-  - `PanelWindowApp.tsx`：独立窗口通用外壳（模块级只连一次守卫 `socket.connect()`、设置标题、挂载后清理额外 query、心跳与 `open(payload)`/`dock`/`close` 协调），由 `web/src/App.tsx` 按 `panelWindowPage()` 路由挂载。
-  - `usePanelWindowChannel.ts`：主窗口侧 Hook，维护独立窗口存活态（`ALIVE_MS=5s`）、响应 `dock`（清偏好 + 回调打开内嵌 + 关窗）与 `close`（不改偏好 + 关窗）、提供 `open/popout/sendOpen/close`。
+  - `PanelWindowApp.tsx`：独立窗口通用外壳（模块级只连一次守卫 `socket.connect()`、设置标题、挂载后清理额外 query、心跳与 `open(payload)`/`dock`/`close` 协调；主窗口在线时拦截 `cosyee:browser-open` 并经 `open-browser` 转发给主窗口），由 `web/src/App.tsx` 按 `panelWindowPage()` 路由挂载。
+  - `usePanelWindowChannel.ts`：主窗口侧 Hook，维护独立窗口存活态（`ALIVE_MS=5s`）、回复 `pong` 与退出 `host-bye`、收到 `open-browser` 调用 `openInPanel` 复用主窗口内置浏览器打开逻辑、响应 `dock`（清偏好 + 回调打开内嵌 + 关窗）与 `close`（不改偏好 + 关窗）、提供 `open/popout/sendOpen/close`。
 
 ## 新面板接入步骤
 
