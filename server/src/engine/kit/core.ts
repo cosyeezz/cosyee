@@ -124,6 +124,7 @@ export class EngineCore {
   private stopped?: RunnerStopInfo;
   private compacted = false;
   private compactRequested = false;
+  private compressionTurn = false;
   private dirty = false;
   private _bootInputs: Record<string, string> | null = null;
   private _lastLiveSig = '';
@@ -399,6 +400,7 @@ export class EngineCore {
       return;
     }
     this.openTurn(config);
+    this.compressionTurn = origin === 'compact-check' || origin === 'compact-presend' || origin === 'compact-request';
     this.pushEvent({
       type: 'cosyee_user', text, at: this.now(), id: uuid, mode: 'start',
       ...(origin ? { origin } : {}), ...(source ? { source } : {}),
@@ -844,6 +846,7 @@ export class EngineCore {
     this.urgent = undefined;
     this.stopped = undefined;
     this.compacted = false;
+    this.compressionTurn = false;
     this.compactRequested = false;
     this._drainStoppedInTurn = false;
     this.activeToolUses.clear();
@@ -923,7 +926,7 @@ export class EngineCore {
         (this.interrupted && !this.urgent)) return this.finishTurn();
     const detail = this.waitingDetail();
     if (!detail) return;
-    if (detail.queued || detail.awaited || (detail.delegates && !this.compactRequested)) {
+    if (detail.queued || detail.awaited || (detail.delegates && !this.compactRequested && !this.compressionTurn)) {
       this.emitWaiting();
       if (detail.queued && !this.draining) this.dispatch(false);
       return;

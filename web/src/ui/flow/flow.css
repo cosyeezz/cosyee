@@ -1185,3 +1185,25 @@
 .cz-flow__stop.is-switching .cz-flow__stop-dot { background: var(--accent); animation: cz-flow-compact-pulse 1.4s var(--ease) infinite; }
 .cz-flow__stop.is-switch-failed { border-color: color-mix(in srgb, var(--danger) 32%, var(--border)); }
 :root[data-motion="reduce"] .cz-flow__stop.is-switching .cz-flow__stop-dot { animation: none; }
+
+.cz-flow__compression {
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 7em) minmax(0, 9em) minmax(0, 11em) 1fr;
+  gap: 4px;
+  text-align: center;
+  color: var(--text-2);
+}
+.cz-flow__compression::after { grid-column: 5; }
+.cz-flow__compression-origin { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.cz-flow__compression > strong { font-weight: 550; }
+.cz-flow__compression[data-phase="failed"] > strong { color: color-mix(in srgb, var(--warn) 50%, var(--text)); }
+.cz-flow__compression > span { white-space: normal; overflow-wrap: anywhere; }
+@container (max-width: 344px) {
+  .cz-flow__compression { display: flex; flex-wrap: wrap; justify-content: center; }
+}
+@media (max-width: 388px) {
+  .cz-flow__compression { display: flex; flex-wrap: wrap; justify-content: center; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cz-flow__compression .cz-flow__compact-dot { animation: none; }
+}

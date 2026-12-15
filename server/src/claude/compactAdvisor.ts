@@ -23,6 +23,7 @@ export class CompactAdvisor {
   private readonly now: () => number;
 
   private _used = 0;
+  private observedWindow = 0;
   private lastAt = 0;
   private _ttlMs = TTL_5M_MS;
   /** 已提醒过的最高档位（-1 表示自上次压缩以来尚未提醒） */
@@ -32,6 +33,15 @@ export class CompactAdvisor {
   constructor(o: { limits: () => CompactLimits | null; now?: () => number }) {
     this.limits = o.limits;
     this.now = o.now ?? (() => Date.now());
+  }
+
+  /** 非 CC 引擎只报告真实用量。未知 TTL 不能推断缓存已过期。 */
+  observeContext(used: number, window: number, ttlMs = 0): void {
+    if (!Number.isFinite(used) || used <= 0 || !Number.isFinite(window) || window <= 0) return;
+    this.observedWindow = window;
+    this._used = used;
+    this.lastAt = this.now();
+    this._ttlMs = ttlMs;
   }
 
   /** 记录主线程一条 assistant 消息的 usage */
@@ -62,7 +72,7 @@ export class CompactAdvisor {
    */
   reminder(): string | null {
     if (this.pendingFocus !== null) return null;
-    const lim = this.limits();
+    const lim = this.currentLimits();
     if (!lim) return null;
     const base = lim.autoAt ?? lim.window;
     if (base <= 0) return null;
@@ -124,7 +134,7 @@ export class CompactAdvisor {
 
   /** 用户发下一条消息前，判断是否应先压缩（已过首档且缓存已过期或存在待重建） */
   shouldPreCompact(resetPending: boolean): boolean {
-    const lim = this.limits();
+    const lim = this.currentLimits();
     if (!lim) return false;
     const base = lim.autoAt ?? lim.window;
     if (base <= 0) return false;
@@ -133,12 +143,12 @@ export class CompactAdvisor {
 
   /** 最近一次 assistant 响应距今是否已超过缓存 TTL */
   get cacheExpired(): boolean {
-    return this.lastAt > 0 && this.now() - this.lastAt > this._ttlMs;
+    return this._ttlMs > 0 && this.lastAt > 0 && this.now() - this.lastAt > this._ttlMs;
   }
 
   /** 当前上下文窗口与自动压缩线（可能为 null） */
   currentLimits(): CompactLimits | null {
-    return this.limits();
+    return this.observedWindow ? { window: this.observedWindow, autoAt: null } : this.limits();
   }
 
   get used(): number {

@@ -312,6 +312,8 @@ describe('动态压缩流水线（Step 6）', () => {
       ]);
     }, { timeout: 10_000 });
 
+    const phases = env.msgs.flatMap(m => m.t === 'queue' && m.sessionId === sid && m.compression ? [m.compression.phase] : []);
+    expect([...new Set(phases)]).toEqual(['check', 'compact', 'restore', 'done']);
     const evs = userEvents(env.msgs, sid);
     expect(evs.map((e) => ({ text: e.text, origin: e.origin }))).toEqual([
       { text: 'TRIGGER_REQUEST_COMPACT', origin: undefined },

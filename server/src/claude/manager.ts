@@ -84,8 +84,9 @@ import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_R
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
 import { buildHandoffInstruction, HANDOFF_PENDING_TTL_MS } from './handoff.js';
 import { AutoTitle } from './autotitle.js';
-import { CompactAdvisor, firstThreshold, type CompactLimits } from './compactAdvisor.js';
-import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
+import { CompressionHost, type CompactFlow, type HeldMessage } from './compressionHost.js';
+import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
+import { cleanCompactFocus } from './compactChecklist.js';
 import { estimateCompactCosts, pickSubscriptionUsdPer100 } from './compactCost.js';
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
@@ -113,32 +114,6 @@ import { guidanceTemplate } from '../delegate/texts.js';
 import { assembleMainPrompt } from '../systemPrompt/assemble.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 import { readGlobalInjection } from '../hello/global.js';
-
-/** 宿主暂存、等压缩完成后再投递的用户消息 */
-interface HeldMessage {
-  id: string;
-  text: string;
-  cwd: string;
-  config: SessionConfig;
-  mode: QueueMode;
-  at: number;
-  source?: CosyeeUserEvent['source'];
-}
-
-/** 进行中的动态压缩流水线（按会话） */
-interface CompactFlow {
-  origin: 'request' | 'presend' | 'idle' | 'manual';
-  /** check = 压缩前清单整理轮；compact = /compact 生成摘要轮 */
-  stage: 'check' | 'compact';
-  /** 手动 /compact 附带的用户 focus，在清单轮结束后拼在模型 focus 后面 */
-  userFocus?: string;
-  /** 闲置预压缩的压缩轮：收尾保持安静（用户插话后置 false） */
-  quiet?: boolean;
-  startedAt: number;
-  cwd: string;
-  config: SessionConfig;
-  held: HeldMessage[];
-}
 
 /** 内存中的发送前压缩卡（不落 promptStore；服务重启时不恢复卡片，held 消息留在 queueStore） */
 interface CompactPromptEntry {
@@ -741,13 +716,20 @@ export class Manager {
   /** 尚未发过首条消息的新会话草稿集合（含草稿探测进程）；首条消息发出后移出并绑定快照 */
   private drafts = new Set<string>();
   /** 按会话持有的动态压缩顾问（跨进程重建保留） */
-  private advisors = new Map<string, CompactAdvisor>();
+  private readonly compression = new CompressionHost({
+    now: () => this.now(),
+    advisor: id => this.advisorFor(id),
+    decisions: id => this.decisionStore?.list(id) ?? [],
+    idle: id => this.idleTurns.has(id),
+    publish: id => this.emitQueue(id),
+  });
+  private readonly advisors = this.compression.advisors;
   /** 按会话记录 CLI 曾报告过的 MCP 工具 token 数（运行中停用后 CLI 不再计，用它补回） */
   private learnedToolTokens = new Map<string, Map<string, number>>();
   /** 按会话持有的上次已向模型通告的工具/子代理状态（跨进程重建保留） */
   private announced = new Map<string, Announced>();
   /** 进行中的动态压缩流水线（含宿主暂存的待发送用户消息） */
-  private compactFlows = new Map<string, CompactFlow>();
+  private readonly compactFlows = this.compression.flows;
   /** 发送前压缩卡（内存态，不写 promptStore） */
   private compactPrompts = new Map<string, CompactPromptEntry>();
   /** 会话运行中排队的手动 /compact，出队时再走「清单轮 → 压缩轮」 */
@@ -820,7 +802,7 @@ export class Manager {
   private readonly codexModels: ManagerOptions['codexModels'];
   private readonly modelRequests = new Map<string, number>();
   private readonly piModels: ManagerOptions['piModels'];
-  private readonly hostCompact = new Set<string>();
+  private readonly hostCompact = this.compression.due;
   private readonly modelLists = new Map<string, EngineModel[]>();
   private readonly engines?: SessionEngines;
   /** 主会话待回应请求与待送达提示持久化存储 */
@@ -910,7 +892,7 @@ export class Manager {
 
   interruptSession(id: string): boolean {
     if (!this.isSessionRunning(id)) return false;
-    this.advisors.get(id)?.cancelRequest();
+    this.compression.cancel(id);
     abortSessionSecretWaiters(id);
     this.runners.get(id)?.interrupt();
     return true;
@@ -1648,7 +1630,7 @@ export class Manager {
           break;
         case 'interrupt':
           this.requireId(msg.sessionId);
-          this.advisors.get(msg.sessionId)?.cancelRequest();
+          this.compression.cancel(msg.sessionId);
           abortSessionSecretWaiters(msg.sessionId);
           this.runners.get(msg.sessionId)?.interrupt();
           break;
@@ -1974,7 +1956,7 @@ export class Manager {
       if (snap.events.length > 0) this.safeSend(client, { t: 'replay', sessionId: id, events: snap.events, status: snap.status });
     }
     // 排队消息快照（紧跟 replay；没有排队也发空数组，前端据此清掉旧状态）
-    this.safeSend(client, { t: 'queue', sessionId: id, items: this.mergedQueueItems(id) });
+    this.safeSend(client, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id), items: this.mergedQueueItems(id) });
     // 待回应请求快照（同上，空数组也发；含服务重启后从磁盘恢复的 stale 请求）
     this.safeSend(client, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id) });
     // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
@@ -2433,6 +2415,7 @@ export class Manager {
       return;
     }
     if (!opts.origin && !opts.skipCompactCheck) {
+      this.compression.dismiss(id);
       const compactPrompt = this.compactPrompts.get(id);
       if (compactPrompt) {
         const heldId = opts.msgId || randomUUID();
@@ -2494,6 +2477,7 @@ export class Manager {
         const prev = this.pendingManualCompacts.get(id);
         if (prev) this.queueStore?.remove(id, prev.id);
         this.pendingManualCompacts.set(id, { id: msgId, text, userFocus, cwd, config, mode, at });
+        this.compression.show(id, 'manual', 'waiting');
         this.queueStore?.upsert(id, {
           id: msgId,
           text,
@@ -2701,7 +2685,7 @@ export class Manager {
   }
 
   private emitQueue(id: string, runnerItems?: QueueItem[]): void {
-    this.emit(id, { t: 'queue', sessionId: id, items: this.mergedQueueItems(id, runnerItems) });
+    this.emit(id, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id), items: this.mergedQueueItems(id, runnerItems) });
   }
 
   /** 撤回一条排队消息：先查宿主暂存的压缩等待项，再查 CLI 队列，最后查磁盘持久化队列（如 restart held / 重启未投递项）；text 是原文，前端填回输入框 */
@@ -2721,6 +2705,7 @@ export class Manager {
     const manual = this.pendingManualCompacts.get(sessionId);
     if (manual && manual.id === id) {
       this.pendingManualCompacts.delete(sessionId);
+      this.compression.dismiss(sessionId, true);
       this.queueStore?.remove(sessionId, id);
       this.emitQueue(sessionId);
       this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: manual.text });
@@ -2774,11 +2759,11 @@ export class Manager {
       this.pendingManualCompacts.get(sessionId)?.id === id ||
       this.compactFlows.get(sessionId)?.held.some((h) => h.id === id)
     ) {
-      this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
+      this.safeSend(client, { t: 'queue', sessionId, compression: this.compression.snapshot(sessionId), items: this.mergedQueueItems(sessionId) });
       return;
     }
     if (this.queueStore?.read(sessionId).some((m) => m.id === id && m.state === 'held')) {
-      this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
+      this.safeSend(client, { t: 'queue', sessionId, compression: this.compression.snapshot(sessionId), items: this.mergedQueueItems(sessionId) });
       return;
     }
     const r = this.runners.get(sessionId);
@@ -2789,7 +2774,7 @@ export class Manager {
     } catch (e) {
       this.safeSend(client, { t: 'error', message: `立即发送失败：${e instanceof Error ? e.message : String(e)}` });
     }
-    this.safeSend(client, { t: 'queue', sessionId, items: this.mergedQueueItems(sessionId) });
+    this.safeSend(client, { t: 'queue', sessionId, compression: this.compression.snapshot(sessionId), items: this.mergedQueueItems(sessionId) });
   }
 
   /**
@@ -2949,7 +2934,7 @@ export class Manager {
     id: string,
     cwd: string,
     config: SessionConfig,
-    opts: { origin: 'presend' | 'manual'; held: HeldMessage[]; userFocus?: string; isNew?: boolean; keepHeldOnError?: boolean },
+    opts: { origin: 'presend' | 'manual' | 'threshold'; held: HeldMessage[]; userFocus?: string; isNew?: boolean; keepHeldOnError?: boolean },
   ): void {
     const at = this.now();
     const flow: CompactFlow = {
@@ -2961,15 +2946,13 @@ export class Manager {
       config,
       held: [...opts.held],
     };
-    this.compactFlows.set(id, flow);
-    if (opts.held.length > 0) this.emitQueue(id);
-    const items = this.decisionStore?.list(id) ?? [];
-    const checkText = precompactChecklist(items);
+    this.compression.begin(id, flow);
+    const checkText = this.compression.checklist(id);
     try {
       this.sendToRunner(id, cwd, checkText, config, { isNew: opts.isNew, origin: 'compact-check', source: 'system' });
     } catch (e) {
       if (this.compactFlows.get(id) === flow) {
-        this.compactFlows.delete(id);
+        this.compression.finish(id, '无法启动压缩');
         if (!opts.keepHeldOnError && opts.held.length > 0) {
           this.queueStore?.removeMany(id, new Set(opts.held.map((h) => h.id)));
           this.emitQueue(id);
@@ -3151,11 +3134,11 @@ export class Manager {
         config: entry.config,
         held: [...entry.held],
       };
-      this.compactFlows.set(id, flow);
+      this.compression.begin(id, flow);
       try {
         this.sendToRunner(id, entry.cwd, '/compact', entry.config, { isNew: entry.isNew, origin: 'compact-presend' });
       } catch (e) {
-        if (this.compactFlows.get(id) === flow) this.compactFlows.delete(id);
+        if (this.compactFlows.get(id) === flow) this.compression.finish(id, '无法启动压缩');
         this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
         this.deliverHeldMessages(id, entry.held);
       }
@@ -3239,11 +3222,11 @@ export class Manager {
     const flow = this.compactFlows.get(id);
     if (flow) {
       if (this.shuttingDown) {
-        this.compactFlows.delete(id);
+        this.compression.finish(id, '服务正在关闭');
         return;
       }
       if (this.isHolding(id) || this.isDraining(id)) {
-        this.compactFlows.delete(id);
+        this.compression.finish(id, '等待服务重启');
         // 压缩刚结束时已进入排空重启模式：把暂存消息转为 held(restart) 留在磁盘，不写 stdin
         for (const h of flow.held) {
           this.queueStore?.upsert(id, {
@@ -3261,14 +3244,11 @@ export class Manager {
       }
 
       // 1a. 清单轮结束：转入 /compact 压缩轮；若出错/被中断/进程已死则不能卡住，held 照常投递
-      if (flow.stage === 'check') {
-        const modelFocus = cleanCompactFocus(this.advisors.get(id)?.takeRequest() ?? '');
-        const userFocus = cleanCompactFocus(flow.userFocus ?? '');
-        const combinedFocus = [modelFocus, userFocus].filter(Boolean).join(' ');
-        const checkFailed = info?.ok === false || info?.interrupted === true || !runner.alive;
-        if (!checkFailed && !info?.compactedInTurn) {
-          flow.stage = 'compact';
-          const cmd = combinedFocus ? `/compact ${combinedFocus}` : '/compact';
+      const wasCheck = flow.stage === 'check';
+      const outcome = this.compression.endStage(id, flow, info, runner.alive);
+      if (wasCheck) {
+        if (outcome.command) {
+          const cmd = outcome.command;
           const origin: CosyeeUserEvent['origin'] = flow.origin === 'presend' ? 'compact-presend' : 'compact-request';
           try {
             this.sendToRunner(id, flow.cwd, cmd, flow.config, { origin });
@@ -3279,7 +3259,7 @@ export class Manager {
           }
         }
         // 清单轮失败 / 被中断 / 本轮内 CLI 已自动压缩 / 发送 /compact 失败：结束流水线，照常投递 held
-        this.compactFlows.delete(id);
+        if (outcome.command) this.compression.finish(id, '启动压缩失败');
         const held = flow.held;
         if (held.length > 0) {
           this.maybeResetRunner(id, runner, cwd, { skipRefresh: true });
@@ -3297,28 +3277,16 @@ export class Manager {
         return;
       }
 
-      // 1b. /compact 压缩轮结束
-      this.compactFlows.delete(id);
+      // 1b. 真实边界确认后才允许自动续接
       const held = flow.held;
-      if (held.length > 0) {
-        this.queueStore?.removeMany(id, new Set(held.map((h) => h.id)));
-        this.emitQueue(id);
-      }
-
-      const shouldContinue = flow.origin === 'request' && held.length === 0 && info?.ok !== false && !info?.interrupted;
+      const shouldContinue = outcome.resume;
       const willSend = held.length > 0 || shouldContinue;
       const reset = this.maybeResetRunner(id, runner, cwd, { skipRefresh: willSend });
 
       if (willSend) {
         if (!runner.alive && this.runners.get(id) === runner) this.runners.delete(id);
         if (held.length > 0) {
-          for (const h of held) {
-            try {
-              this.sendToRunner(id, h.cwd, h.text, h.config, { msgId: h.id, mode: h.mode, ...(h.source ? { source: h.source } : {}) });
-            } catch (e) {
-              this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
-            }
-          }
+          this.deliverHeldMessages(id, held);
         } else {
           try {
             this.sendToRunner(id, flow.cwd, AUTO_CONTINUE_TEXT, flow.config, { origin: 'continue' });
@@ -3349,6 +3317,13 @@ export class Manager {
       return;
     }
 
+    const progress = this.compression.snapshot(id);
+    if (progress?.origin === 'native' && progress.phase === 'compact' && !info?.compactedInTurn) {
+      this.compression.finish(id, '原生压缩未完成');
+    }
+    if (progress?.phase === 'check' && (info?.interrupted || info?.ok === false || !runner.alive)) {
+      this.compression.finish(id, info?.interrupted ? '整理已中断' : '整理失败');
+    }
     // 2. 普通回合结束：检查模型是否通过 request_compaction 请求了压缩（排空期间不开续轮）
     if (!this.shuttingDown && !this.isDraining(id) && !this.isHolding(id)) {
       const advisor = this.advisors.get(id);
@@ -3380,12 +3355,12 @@ export class Manager {
             config,
             held: [],
           };
-          this.compactFlows.set(id, nextFlow);
+          this.compression.begin(id, nextFlow);
           const cmd = req ? `/compact ${req}` : '/compact';
           try {
             this.sendToRunner(id, cwd, cmd, config, { origin: 'compact-request' });
           } catch (e) {
-            if (this.compactFlows.get(id) === nextFlow) this.compactFlows.delete(id);
+            if (this.compactFlows.get(id) === nextFlow) this.compression.finish(id, '启动压缩失败');
             this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
             return;
           }
@@ -3412,14 +3387,14 @@ export class Manager {
       }
     }
 
-    if (runner.caps?.compact === 'host' && this.hostCompact.delete(id) && info?.ok && !info.compactedInTurn &&
-        !idleTurn && runner.canReset() && !this.isHolding(id) && !this.isDraining(id) && !this.shuttingDown) {
-      try {
-        this.startCompactCheck(id, cwd, runner.config, { origin: 'manual', held: [] });
-        return;
-      } catch (e) {
-        this.emit(id, { t: 'error', message: String(e) });
-      }
+    try {
+      if (this.compression.startDue(id,
+        () => runner.caps?.compact === 'host' && !!info?.ok && !info.compactedInTurn && !idleTurn &&
+          runner.canReset() && !this.isHolding(id) && !this.isDraining(id) && !this.shuttingDown,
+        () => this.startCompactCheck(id, cwd, runner.config, { origin: 'threshold', held: [] }),
+      )) return;
+    } catch (e) {
+      this.emit(id, { t: 'error', message: String(e) });
     }
 
     // 3. 常规收尾（看门狗回合保持安静：不改未读 / 排序，不通知委派方，不起标题）
@@ -3937,17 +3912,19 @@ export class Manager {
         layer: 'main', agent: null, toolUseId: null, effort: runner.config.effort,
       }));
     };
-    const onContext = (used: number, window: number) => {
+    const contextReporter = (init: RunnerInit) => (used: number, window: number) => {
       this.engineContext.set(id, { used, window });
-      if (engine === 'pi') return; // Pi 使用原生压缩，只缓存用量。
-      if (window > 0 && used >= firstThreshold(window)) this.hostCompact.add(id);
-      else this.hostCompact.delete(id);
+      init.compression?.usage(used, window);
+      if (used > 0 && !this.compactFlows.has(id) && !this.hostCompact.has(id)) {
+        const reminder = this.advisors.get(id)?.reminder();
+        if (reminder) runner.addPendingNote(reminder);
+      }
     };
     if (engine === 'agy') {
       const agyPath = resolveAgy();
       if (!agyPath) throw new Error('未安装 agy');
       runner = build(init => createAgyEngine(init, {
-        onContext,
+        onContext: contextReporter(init),
         baseDeny: this.denyForSession(id, this.profileOf(id), 'agy'),
         agyPath, accountDir: account.dir, nativeId: binding?.nativeId, onNativeId, onUsage,
         apiUrl: this.extraEnv?.().COSYEE_API_URL,
@@ -3956,7 +3933,7 @@ export class Manager {
       const info = resolveCodexInfo();
       if (!info || !account.dir) throw new Error('Codex 不可用');
       runner = build(init => createCodexEngine(init, {
-        onContext,
+        onContext: contextReporter(init),
         baseDeny: this.denyForSession(id, this.profileOf(id), 'codex'),
         codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
       }));
@@ -3964,7 +3941,7 @@ export class Manager {
       const pi = resolvePiInfo();
       if (!pi || !account.dir) throw new Error('Pi 不可用');
       runner = build(init => createPiEngine(init, {
-        onContext,
+        onContext: contextReporter(init),
         piPath: pi.cliJs ?? pi.rawPath, accountDir: account.dir!, onNativeId, onUsage,
         sessionFile: binding?.nativeId ?? path.join(cosyeeHome(), 'pi-sessions', id + '.jsonl'),
         summaryInstructions: () => '保留当前目标、用户约束、改过的文件、验证结果、未解决的问题与在跑的委派。',
@@ -4022,7 +3999,9 @@ export class Manager {
       ? () => !!this.sessions.locateSync(id, cwd, account?.dir)
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
+    const compression = this.compression.connect(id, (): 'host' | 'native' => runner.caps?.compact ?? 'native');
     const runner = factory({
+      compression,
       sessionId: id,
       cwd,
       account,
@@ -4073,6 +4052,13 @@ export class Manager {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
           ledgerCollector.onEvent(e);
+          const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string; compact_metadata?: { post_tokens?: number } } | null;
+          if (compact?.type === 'system' && !compact.parent_tool_use_id) {
+            if (compact.subtype === 'compact_boundary') compression.boundary(compact.compact_metadata?.post_tokens);
+            else if (compact.status === 'compacting' && !this.compactFlows.has(id)) {
+              this.compression.show(id, 'native', 'compact');
+            }
+          }
           if (this.peerTurnListener && this.isPeerSession(id)) {
             const uev = e as { type?: unknown; id?: unknown } | null;
             if (uev?.type === 'cosyee_user' && typeof uev.id === 'string' && uev.id) {
@@ -5807,12 +5793,11 @@ export class Manager {
   forgetSession(id: string, opts?: { notify?: boolean }): void {
     this.drafts.delete(id);
     this.cwdOf.delete(id);
-    this.advisors.delete(id);
+    this.compression.forget(id);
     this.idleWatch.forget(id);
     this.idleTurns.delete(id);
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
-    this.compactFlows.delete(id);
     this.dismissCompactPrompt(id, false);
     this.pendingManualCompacts.delete(id);
     this.pendingInitNotes.delete(id);
@@ -6466,12 +6451,11 @@ export class Manager {
     this.initTools.delete(id);
     this.initToolsMeta.delete(id);
     this.engineContext.delete(id);
-    this.advisors.delete(id);
+    this.compression.forget(id);
     this.idleWatch.forget(id);
     this.idleTurns.delete(id);
     this.learnedToolTokens.delete(id);
     this.announced.delete(id);
-    this.compactFlows.delete(id);
     this.dismissCompactPrompt(id, false);
     this.pendingManualCompacts.delete(id);
   }
@@ -7015,7 +6999,6 @@ export class Manager {
    * 后台委派任务继续跑（后端与 Claude 账号无关），完成通知在会话下次启动时送达。
    */
   async resetAll(timeoutMs = 5000): Promise<void> {
-    this.compactFlows.clear();
     for (const entry of this.compactPrompts.values()) this.clearCompactPromptTimer(entry);
     this.compactPrompts.clear();
     this.pendingManualCompacts.clear();
@@ -7033,7 +7016,7 @@ export class Manager {
     this.initTools.clear();
     this.initToolsMeta.clear();
     this.engineContext.clear();
-    this.advisors.clear();
+    this.compression.clear();
     this.idleWatch.forgetAll();
     this.idleTurns.clear();
     this.learnedToolTokens.clear();
@@ -7048,7 +7031,7 @@ export class Manager {
     const rs = [...this.runners.values()].filter((r) => match(r.accountId));
     if (!rs.length) return;
     for (const r of rs) {
-      this.compactFlows.delete(r.sessionId);
+      this.compression.forget(r.sessionId);
       this.dismissCompactPrompt(r.sessionId, false);
       this.pendingManualCompacts.delete(r.sessionId);
       r.shutdown(Math.min(2000, timeoutMs));
@@ -7071,12 +7054,11 @@ export class Manager {
       this.initTools.delete(id);
       this.initToolsMeta.delete(id);
       this.engineContext.delete(id);
-      this.advisors.delete(id);
+      this.compression.forget(id);
       this.idleWatch.forget(id);
       this.idleTurns.delete(id);
       this.learnedToolTokens.delete(id);
       this.announced.delete(id);
-      this.compactFlows.delete(id);
     }
   }
 

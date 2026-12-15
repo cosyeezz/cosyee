@@ -101,9 +101,11 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
         return result.ok ? reply(decisionText(result.count, all)) : reply(result.error, true);
       } },
       { def: REQUEST_COMPACTION_TOOL, call: async args => {
-        init.advisor?.request(typeof args?.focus === 'string' ? args.focus : '');
+        const focus = typeof args?.focus === 'string' ? args.focus : '';
         core.requestCompaction();
-        return reply('已请求本轮结束后压缩');
+        if (init.compression) return reply(init.compression.request(focus));
+        init.advisor?.request(focus);
+        return reply('Compaction requested.');
       } },
     ],
   });

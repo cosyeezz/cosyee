@@ -3406,7 +3406,7 @@ export type ServerMsg =
   /** 运行中等后台的明细：变化时广播；订阅时若在等则补发一次；null=不在等 */
   | { t: 'waiting'; sessionId: string; waiting: WaitingDetail | null }
   /** 排队消息列表（完整快照）。变化时广播；订阅时紧跟 replay 发一次（没有排队也发空数组） */
-  | { t: 'queue'; sessionId: string; items: QueueItem[] }
+  | { t: 'queue'; sessionId: string; items: QueueItem[]; compression?: CompressionProgress }
   /**
    * 等用户回应的请求（完整快照，按到达顺序）。变化时广播；订阅时紧跟 queue 发一次（没有也发空数组）。
    * 计划被批准时后端已把会话切到 auto（runner 的已生效配置与服务端记下的会话配置都改成 auto），
@@ -3715,4 +3715,13 @@ export interface DesignLintResult {
 export interface DesignCheckResult {
   validate: DesignValidateResult;
   lint: DesignLintResult;
+}
+
+export interface CompressionProgress {
+  origin: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native';
+  phase: 'waiting' | 'check' | 'compact' | 'restore' | 'done' | 'failed';
+  startedAt: number;
+  before?: number;
+  after?: number;
+  error?: string;
 }

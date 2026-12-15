@@ -11,6 +11,7 @@ import { useVaultCards } from '../../core/vaultCards';
 import { TurnCardsContext, TurnVaultCardsContext } from './browserCardContext';
 import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
+import { CompressionStatus } from './CompressionStatus';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
@@ -45,6 +46,8 @@ export interface ConversationViewProps {
   turns: Turn[];
   /** 会话元信息（含模型记录与上下文压缩标记）；不传则不显示居中分隔提示 */
   meta?: SessionMeta;
+  compression?: import('@cosyee/shared').CompressionProgress;
+  waitingMessages?: number;
   /** 在答复里选中文字后点「回复」：quote 是选中的文字，reply 是弹层里输入的内容，source 是原文定位。不传则不出现选中浮条 */
   onReplyOpenChange?: (open: boolean) => void;
   onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
@@ -269,6 +272,8 @@ export function ConversationView({
   onFork,
   onForkAfter,
   header,
+  compression,
+  waitingMessages,
   footer,
   stop = null,
   onRetryNow,
@@ -282,7 +287,14 @@ export function ConversationView({
   onEnsureSource,
 }: ConversationViewProps) {
   // 本地命令轮不渲染；轮的下标仍按原数组计（压缩标记 / 花费图的跳转用的是 turn.id）
-  const turns = useMemo(() => allTurns.filter((t) => !isHiddenTurn(t)), [allTurns]);
+  const latestBoundary = meta?.compactions?.at(-1);
+  const alreadyDisplayed = compression?.phase === 'done' && latestBoundary && latestBoundary.at >= compression.startedAt;
+  const showProgress = !!compression && compression.phase !== 'waiting';
+  const turns = useMemo(() => allTurns.filter((t, index) => {
+    if (showProgress && index === allTurns.length - 1 && (isActiveCompactTurn(t) || t.note === 'compact-check')) return false;
+    if (showProgress && t.note === 'compact-check' && index === allTurns.length - 2 && allTurns[index + 1]?.local) return false;
+    return !isHiddenTurn(t);
+  }), [allTurns, showProgress]);
   const groups = useMemo(() => groupSteered(turns), [turns]);
   // buildDividers 只依赖 meta.cache / meta.compactions，流式文本增量时不重算
   const builtDividers = useMemo(
@@ -480,7 +492,7 @@ export function ConversationView({
       }
     }
     if (!prependSnapRef.current) followIfStuck();
-  }, [turns, stop, footer, lastId, pinToBottom, followIfStuck]);
+  }, [turns, stop, footer, compression, lastId, pinToBottom, followIfStuck]);
 
   // 回调稳定化，避免父组件每次传新函数导致所有轮重渲染
   const replyRef = useRef(onReply);
@@ -622,6 +634,7 @@ export function ConversationView({
           })}
           </BrowserCardsProvider>
           {placedDividers.trailing.map((d) => <FlowDivider key={d.key} item={d} />)}
+          {compression && !alreadyDisplayed && <CompressionStatus progress={compression} waiting={waitingMessages} />}
           {footer}
           <ReplyMarks
             ref={replyMarksRef}

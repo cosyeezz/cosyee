@@ -20,6 +20,7 @@ export interface SessionView {
   contextChecked: boolean;
   /** 已发给 CLI、还没开始执行的消息（后端推送的全量快照，按发送顺序） */
   queue: QueueItem[];
+  compression?: import('@cosyee/shared').CompressionProgress;
   /** 待用户处理的请求（提问 / 计划审批），后端推送的全量快照 */
   prompts: PendingPrompt[];
   /** 委派任务，后端推送的全量快照 */
@@ -173,7 +174,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           break;
         case 'settings': cur.applied = m.applied; break;
         case 'context': cur.context = m.usage; break;
-        case 'queue': cur.queue = m.items; break;
+        case 'queue':
+          cur.queue = m.items;
+          cur.compression = m.compression;
+          break;
         case 'prompts': cur.prompts = m.items; break;
         case 'delegates':
           cur.delegates = m.jobs;
