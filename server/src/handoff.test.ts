@@ -1,5 +1,6 @@
 // 「整理后交给新会话」：交接设置清洗、Manager 交接流程（校验 / 切号 / 待交接记录 / 指令注入）、
 // 新会话按交接设置绑号设模型、到点动作（retry-action 校验 / 到点交接分支）、HTTP 路由。
+import { appendSessionMsgFooter } from '@cosyee/shared';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -387,12 +388,17 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
   it('handoffFrom：只在新建且带 handoff 时记来源', async () => {
     const h = makeHarness();
     const NEW2 = '77777777-7777-4777-8777-777777777777';
-    await h.manager.deliverSessionMessage({ toId: NEW_SID, text: 'x', msgId: MSG, mode: 'next', source: 'peer', createCwd: dir, handoff: { account: 'acc-c', model: 'opus' }, handoffFrom: SID, sendFrom: SID });
+    const first = vi.fn();
+    Object.assign(h.manager, { autoTitle: { first } });
+    const text = appendSessionMsgFooter('任务正文', { title: '', machine: 'local', sessionId: SID }, { handoff: true });
+    await h.manager.deliverSessionMessage({ toId: NEW_SID, text, msgId: MSG, mode: 'next', source: 'peer', createCwd: dir, handoff: { account: 'acc-c', model: 'opus' }, handoffFrom: SID, sendFrom: SID });
     expect(h.handoffOrigins).toEqual({ [NEW_SID]: SID });
     expect(h.sendOrigins).toEqual({});
     // 普通新建（无 handoff）不写
     await h.manager.deliverSessionMessage({ toId: NEW2, text: 'y', msgId: '66666666-6666-4666-8666-666666666666', mode: 'next', source: 'peer', createCwd: dir, handoffFrom: SID });
     expect(h.handoffOrigins[NEW2]).toBeUndefined();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(first).toHaveBeenCalledWith(NEW_SID, dir, '任务正文');
   });
 
   it('没有 handoff 时按原逻辑用默认配置', async () => {

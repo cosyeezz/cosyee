@@ -59,7 +59,7 @@ export const SESSION_MSG_HANDOFF_NOTE =
   '这是从其他会话交接过来的任务，不是正在与你对话的用户输入。原会话已停止工作，之后一切以本会话为准；按说明继续完成。除非用户明确要求，不要给原会话发任何消息（包括进度、状态和完成通知）。';
 
 /** 旧版交接说明行：历史记录里还存着，解析时仍要认出来 */
-const SESSION_MSG_HANDOFF_NOTE_LEGACY =
+export const SESSION_MSG_HANDOFF_NOTE_LEGACY =
   '这是从其他会话交接过来的任务，不是正在与你对话的用户输入。按说明继续完成，不需要回复原会话。';
 
 export interface SessionMsgFooterOptions {

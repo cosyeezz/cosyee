@@ -16,7 +16,7 @@ import {
   DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
 } from './transcript.js';
 import { TitleStore } from './claude/titleStore.js';
-import { invalidTitle } from './claude/autotitle.js';
+import { invalidTitle, titleSeedText } from './claude/autotitle.js';
 import { HttpError } from './workspaces.js';
 
 const WINDOW = 64 * 1024;
@@ -438,7 +438,7 @@ export class Sessions {
         if (!entry) continue;
         if (!prompt) {
           const text = realUserText(entry)?.text;
-          if (text && !/^(?:<delegate-notification>|⟦会话间消息｜|【自动重试】)/.test(text)) prompt = text;
+          if (text) prompt = titleSeedText(text);
         }
         const title = entry.type === 'custom-title' ? entry.customTitle :
           entry.type === 'agent-name' ? entry.agentName : entry.type === 'ai-title' ? entry.aiTitle : '';

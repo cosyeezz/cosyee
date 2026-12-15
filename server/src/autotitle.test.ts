@@ -1,3 +1,4 @@
+import { appendSessionMsgFooter } from '@cosyee/shared';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -137,6 +138,23 @@ describe('host titles', () => {
     expect(reopened.save('a', '.', '自动', 'generated')).toBe(false);
     expect(reopened.get('a', '.')?.title).toBe('手动');
     reopened.close();
+  });
+
+  it('skips peer notifications and imports only the handoff body once', async () => {
+    const file = path.join(tmpDir(), 'history.jsonl');
+    const sessions = new Sessions({} as never);
+    vi.spyOn(sessions, 'locate').mockResolvedValue({ file } as never);
+    const origin = { title: '', machine: 'local', sessionId: 'abc' };
+    const user = (content: string) => JSON.stringify({ type: 'user', message: { content } });
+    fs.writeFileSync(file, user(appendSessionMsgFooter('通知', origin)) + '\n');
+    await sessions.importTitle('a', '.');
+    expect(sessions.titles.get('a', '.')).toBeUndefined();
+    fs.appendFileSync(file, user(appendSessionMsgFooter('交接正文', origin, { handoff: true })));
+    await sessions.importTitle('a', '.');
+    expect(sessions.titles.get('a', '.')?.prompt).toBe('交接正文');
+    sessions.titles.save('a', '.', '手动', 'manual');
+    await sessions.importTitle('a', '.');
+    expect(sessions.cachedTitle('a')).toBe('手动');
   });
 
   it('imports a title outside both 64 KiB windows once', async () => {
