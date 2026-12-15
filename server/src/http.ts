@@ -40,7 +40,7 @@ import { baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { readSkillContent } from './skillsDisk.js';
 import { checkSketch, sketchToSvg } from '@cosyee/shared/sketch';
 import { IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, sanitizeIdleCompactTokens, type KeepLoginInput, type PromptCountdownSettings } from '@cosyee/shared';
-import { SkillConflictError } from './skillDetail.js';
+import { readBuiltinSkillContent, SkillConflictError } from './skillDetail.js';
 import { listAllAgentsAsync } from './delegate/agents.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
@@ -4210,13 +4210,19 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await deps.toolStats.recent(kind, name, limit));
     }
 
-    // 读磁盘上的 SKILL.md（技能面板兜底）：只服务磁盘扫描到的 skill，名字不拼进路径
+    // 面板优先读指定会话的历史正文，缺失时只从已注册或扫描到的技能补读。
     if (method === 'GET' && p === '/api/skills/content') {
       const name = q.get('name') ?? '';
       if (!SKILL_NAME_RE.test(name)) throw new HttpError(400, 'skill 名不合法');
       const rawCwd = q.get('cwd');
       const cwd = rawCwd && rawCwd.trim() ? normalizeDir(rawCwd) : null;
-      const content = readSkillContent(name, baseClaudeHome(), cwd);
+      const session = q.get('session');
+      const historyId = q.get('historyId');
+      if (historyId && cwd && isSafeId(session)) {
+        const original = await sessionActivity.skillContent(session, cwd, name, historyId);
+        if (original) return sendJsonMaybeGzip(req, res, 200, original);
+      }
+      const content = readBuiltinSkillContent(name) ?? readSkillContent(name, baseClaudeHome(), cwd);
       if (!content) throw new HttpError(404, '找不到这个 skill');
       return sendJson(res, 200, content);
     }

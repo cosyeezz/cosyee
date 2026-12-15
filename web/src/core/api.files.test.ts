@@ -51,6 +51,15 @@ describe('api 文件预览', () => {
 });
 
 describe('api 技能正文', () => {
+  it('历史正文请求传递会话与调用标识', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ body: 'x', fromHistory: true }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const history = { session: 's1', historyId: 'user:u2' };
+    await api.getSkillContent('cosyee:hello', '/proj', history);
+    const url = new URL(String(fetchMock.mock.calls[0]![0]), 'http://x');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ name: 'cosyee:hello', cwd: '/proj', ...history });
+  });
+
   it('getSkillContent：GET /api/skills/content，name / cwd 进查询串', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ name: 'a:b', body: 'x', dir: '/d' }) });
     vi.stubGlobal('fetch', fetchMock);

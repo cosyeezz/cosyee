@@ -5,6 +5,7 @@
 ## 接口
 - `GET /api/sessions/:id/activity?cwd=<cwd>` → `SessionActivity`（类型见 `shared/src/activity.ts`）。
 - 路由在 `server/src/http.ts`（搜 `/activity`），服务实现在 `server/src/activity.ts` 的 `SessionActivityService`，纯计算函数是 `computeSessionActivity`。
+- 历史技能展开：汇总的 `skills[].historyId` 关联调用时的正文。服务端在活动缓存中单独保存 kit 的 tool_result 和 Claude 的 isMeta 正文，汇总不传全文。前端 `sessionActivity.ts` 合并未加载轮次时保留标识，`SkillPanel.tsx` 展开时才请求 `GET /api/skills/content`（name、cwd、session、historyId）。命中原文返回 `fromHistory: true`，缺失时按内置技能注册表或磁盘扫描结果补读，并标注来自磁盘。只测完整历史会漏掉默认只加载末轮时的展开问题。
 - 字段：`subagents[]`（原生子代理 + 委派，含已被内存淘汰的委派）、`skills[]`、`mcp[]`（不计 cosyee 内置 MCP）、`toolCalls{name:{main,sub}}`、`skillCalls{name:{model,user,sub}}`、`sessionMsgs[]`（会话间消息收发，见 collab/session-send「会话往来面板」）、`version`。
 - `turn` 是全量活跃分支里从 0 开始的绝对轮序号，和 history 分页的 `range.startTurn`、前端 `turnOffset` 一致。rewind 后废弃的分支不计入；fork 会话沿 `forkSrcOf` 链合并源会话。
 

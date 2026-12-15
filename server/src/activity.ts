@@ -12,6 +12,7 @@ import {
   DELEGATE_BG_MARKER,
   type DelegateJobState,
   type SessionActivity,
+  type SkillContent,
   parseDelegateNotification,
   parseSessionMsgFailures,
   parseSessionSendMsgId,
@@ -283,6 +284,8 @@ function applyDelegateEntry(sub: ActivitySubagent, entry: DelegateIndexEntry): A
 }
 
 export interface ComputeActivityOptions {
+  /** 与活动汇总同生命周期，仅服务端保留。 */
+  skillBodies?: Map<string, SkillContent>;
   version: string;
   nativeSubagents?: readonly NativeSubagentData[];
   delegateIndex?: readonly DelegateIndexEntry[];
@@ -303,6 +306,12 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
   const subByToolId = new Map<string, ActivitySubagent>();
   const skills: ActivitySkill[] = [];
   const skillByToolId = new Map<string, ActivitySkill>();
+  function rememberBody(skill: ActivitySkill, id: string, text: string) {
+    const match = SKILL_BODY_RE.exec(text);
+    if (!match?.[2] || skill.status === 'error') return;
+    skill.historyId = id;
+    opts.skillBodies?.set(id, { name: skill.name, dir: match[1]!.trim(), body: match[2], fromHistory: true });
+  }
   const toolCalls: Record<string, { main: number; sub: number }> = {};
   const skillCalls: Record<string, { model: number; user: number; sub: number }> = {};
 
@@ -436,16 +445,22 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
           break;
         }
 
-        // 用户手动 /技能名 注入正文（isMeta + 无 sourceToolUseID）
+        // Claude 注入正文：有 sourceToolUseID 的归工具调用，其余归手动 /技能。
         if (raw.isMeta === true) {
-          if (curTurn >= 0 && text !== null && SKILL_BODY_RE.test(text) && !str(raw.sourceToolUseID) && pendingCmd) {
-            skills.push({
+          const sourceId = str(raw.sourceToolUseID);
+          if (sourceId) {
+            const skill = skillByToolId.get(sourceId);
+            if (skill && text) rememberBody(skill, sourceId, text);
+          } else if (curTurn >= 0 && text !== null && SKILL_BODY_RE.test(text) && pendingCmd) {
+            const skill: ActivitySkill = {
               name: pendingCmd,
               source: 'user',
               status: 'loaded',
               turn: curTurn,
               ...(at > 0 ? { at } : {}),
-            });
+            };
+            rememberBody(skill, `user:${str(raw.uuid) || active[i]!.line}`, text);
+            skills.push(skill);
             pendingCmd = null;
           }
           break;
@@ -479,9 +494,10 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
               }
             }
 
-            // Skill 工具失败标记
+            // kit 引擎直接在 tool_result 中携带正文。
             const sk = skillByToolId.get(id);
             if (sk && isError) sk.status = 'error';
+            else if (sk) rememberBody(sk, id, textOf(b.content));
 
             // 子代理 tool_result
             const sub = subByToolId.get(id);
@@ -786,11 +802,12 @@ export interface SessionActivityDeps {
 interface ActivityCacheEntry {
   cacheKey: string;
   activity: SessionActivity;
+  skillBodies: Map<string, SkillContent>;
 }
 
 export class SessionActivityService {
   private readonly cache = new Map<string, ActivityCacheEntry>();
-  private readonly inflight = new Map<string, Promise<SessionActivity>>();
+  private readonly inflight = new Map<string, Promise<ActivityCacheEntry>>();
   private readonly cacheMax: number;
 
   constructor(private readonly deps: SessionActivityDeps) {
@@ -829,6 +846,16 @@ export class SessionActivityService {
   }
 
   async get(id: string, cwd: string): Promise<SessionActivity> {
+    const { activity } = await this.entry(id, cwd);
+    return overlayLiveDelegates(activity, this.deps.liveDelegateIndex?.(id) ?? []);
+  }
+
+  async skillContent(id: string, cwd: string, name: string, historyId: string): Promise<SkillContent | null> {
+    const content = (await this.entry(id, cwd)).skillBodies.get(historyId);
+    return content?.name === name ? content : null;
+  }
+
+  private async entry(id: string, cwd: string): Promise<ActivityCacheEntry> {
     const loc = await this.deps.sessions.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     let st: fs.Stats;
@@ -842,20 +869,19 @@ export class SessionActivityService {
     const chain = this.forkChain(id);
     const indexSig = await this.indexMtimeSig(chain);
     const cacheKey = `${historyVersion}|${indexSig}`;
-    const live = this.deps.liveDelegateIndex?.(id) ?? [];
 
     const hit = this.cache.get(loc.file);
     if (hit && hit.cacheKey === cacheKey) {
       this.cache.delete(loc.file);
       this.cache.set(loc.file, hit);
-      return overlayLiveDelegates(hit.activity, live);
+      return hit;
     }
 
     const inflightKey = `${id}\0${cwd}`;
     const pending = this.inflight.get(inflightKey);
-    if (pending) return overlayLiveDelegates(await pending, live);
+    if (pending) return pending;
 
-    const job = (async (): Promise<SessionActivity> => {
+    const job = (async (): Promise<ActivityCacheEntry> => {
       const readMain = this.deps.sessions.parsedHistory
         ? this.deps.sessions.parsedHistory(loc.file, st)
         : readParsedMainFile(loc.file);
@@ -871,23 +897,26 @@ export class SessionActivityService {
       const finalIndexSig = await this.indexMtimeSig(chain);
       const finalCacheKey = `${historyVersion}|${finalIndexSig}`;
       const version = `${historyVersion}.${finalIndexSig}`;
+      const skillBodies = new Map<string, SkillContent>();
       const activity = computeSessionActivity(parsed, {
+        skillBodies,
         version,
         nativeSubagents,
         delegateIndex,
       });
       this.cache.delete(loc.file);
-      this.cache.set(loc.file, { cacheKey: finalCacheKey, activity });
+      const entry = { cacheKey: finalCacheKey, activity, skillBodies };
+      this.cache.set(loc.file, entry);
       if (this.cache.size > this.cacheMax) {
         const oldest = this.cache.keys().next().value;
         if (oldest !== undefined) this.cache.delete(oldest);
       }
-      return activity;
+      return entry;
     })().finally(() => {
       this.inflight.delete(inflightKey);
     });
 
     this.inflight.set(inflightKey, job);
-    return overlayLiveDelegates(await job, live);
+    return job;
   }
 }

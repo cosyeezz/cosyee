@@ -197,7 +197,7 @@ describe('mergeActivitySummary（懒加载下以服务端汇总为准）', () =>
     const local = collectActivity(turns, ['github']);
     const merged = mergeActivitySummary(local, turns, summary({
       skills: [
-        { name: 'hello', source: 'model', status: 'loaded', turn: 0 },
+        { name: 'hello', source: 'model', status: 'loaded', turn: 0, historyId: 'old-call' },
         { name: 'pdf', source: 'model', status: 'loaded', turn: 3 },
       ],
       mcp: [
@@ -206,6 +206,7 @@ describe('mergeActivitySummary（懒加载下以服务端汇总为准）', () =>
       ],
     }), { turnOffset: 3, mcpServers: ['github'] });
     expect(merged.skills.map((s) => s.name)).toEqual(['hello', 'pdf']);
+    expect(merged.skills[0]?.historyId).toBe('old-call');
     const gh = merged.mcp.find((g) => g.server === 'github')!;
     expect(gh.tools[0]).toMatchObject({ tool: 'list_issues', hidden: 3 });
     expect(gh.callCount).toBe(4);

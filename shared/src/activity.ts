@@ -23,6 +23,8 @@ export interface ActivitySubagent {
 }
 
 export interface ActivitySkill {
+  /** 有历史正文时用于按需读取，正文不随汇总下发。 */
+  historyId?: string;
   name: string;
   source: 'model' | 'user';
   status: 'loaded' | 'error';

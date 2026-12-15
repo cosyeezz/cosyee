@@ -91,6 +91,8 @@ export interface SubagentRun {
  * 同一轮里同名技能各自一条，UI 按名字合并成一行（×N）。
  */
 export interface SkillLoad {
+  /** 从未加载轮次的活动汇总补入的正文标识。 */
+  historyId?: string;
   /** 模型调用：Skill 工具的 tool_use id；用户输入：`user:<turn.id>` */
   id: string;
   /** 技能名（插件技能带前缀，如 anthropic-skills:pdf） */

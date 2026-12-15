@@ -1009,8 +1009,9 @@ export const api = {
   /** 在服务端文件管理器中选中该 skill 的 SKILL.md（仅服务端本机） */
   revealSkill: (name: string, session: string | null, cwd: string | null) =>
     req<{ ok: true }>('POST', '/api/skills/reveal', { name, session, cwd }),
-  /** 读磁盘上的 SKILL.md（技能面板兜底：实时的 /技能 输入拿不到注入正文）；cwd 用来找项目级 skill；找不到时抛错 */
-  getSkillContent: (name: string, cwd?: string) => req<SkillContent>('GET', `/api/skills/content?${q(cwd ? { name, cwd } : { name })}`),
+  /** 展开技能时优先读会话中的原文，缺失时读当前 SKILL.md。 */
+  getSkillContent: (name: string, cwd?: string, history?: { session: string; historyId: string }) =>
+    req<SkillContent>('GET', `/api/skills/content?${q({ name, ...(cwd ? { cwd } : {}), ...history })}`),
   /** 读 skill 的 SKILL.md 全文与元信息（含 frontmatter、可写性、hash 等）；找不到时抛错 */
   getSkillDetail: (name: string, session?: string | null, cwd?: string | null) =>
     req<SkillDetail>(

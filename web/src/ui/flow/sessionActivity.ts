@@ -188,7 +188,7 @@ export function mergeActivitySummary(
 
   const older: SkillLoad[] = summary.skills
     .filter((s) => s.turn < opts.turnOffset)
-    .map((s, i) => ({ id: `summary:${s.turn}:${i}`, name: s.name, source: s.source, status: s.status }) as SkillLoad);
+    .map((s, i) => ({ id: `summary:${s.turn}:${i}`, name: s.name, source: s.source, status: s.status, historyId: s.historyId }));
   const skills = older.length > 0 ? [...older, ...local.skills] : local.skills;
 
   // 已加载且已结束轮次里各工具的调用次数（进行中的轮不在汇总里，不能抵扣）

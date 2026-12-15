@@ -8,7 +8,7 @@ import { factoryText, syncUserAssets, userAssetsRoot } from './evolve/userAssets
 import { readPackSkill } from './pack/subSkill.js';
 import { cosyeeHome } from './paths.js';
 import { factoryDir } from './skillAssets.js';
-import { type DiskSkill, listDiskSkills, listSyncedSkills, splitFrontmatter } from './skillsDisk.js';
+import { type DiskSkill, frontmatterDescription, listDiskSkills, listSyncedSkills, splitFrontmatter } from './skillsDisk.js';
 import { HttpError } from './workspaces.js';
 
 const MAX_SKILL_BYTES = 512 * 1024;
@@ -167,6 +167,15 @@ function resolveBuiltinSkill(name: string, assetsRoot: string, contextSkill?: Co
     }
   }
   return null;
+}
+
+/** 技能面板缺少历史正文时，沿用详情页的内置名称表与用户副本优先级。 */
+export function readBuiltinSkillContent(name: string) {
+  const skill = resolveBuiltinSkill(name, userAssetsRoot() ?? path.join(cosyeeHome(), 'assets'));
+  if (!skill?.dir) return null;
+  const { head, body } = splitFrontmatter(skill.raw);
+  const description = frontmatterDescription(head);
+  return { name, dir: skill.dir, body, ...(description ? { description } : {}) };
 }
 
 function resolveSkillSource(opts: ReadSkillDetailOptions): ResolvedSkill | null {

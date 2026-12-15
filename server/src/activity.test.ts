@@ -324,7 +324,7 @@ describe('SessionActivity 计算与缓存', () => {
           role: 'user',
           content: [
             { type: 'tool_result', tool_use_id: 'tu_read_0', content: 'ok' },
-            { type: 'tool_result', tool_use_id: 'tu_skill_ok', content: 'loaded' },
+            { type: 'tool_result', tool_use_id: 'tu_skill_ok', content: 'Base directory for this skill: /hello\n\n# Original hello' },
             { type: 'tool_result', tool_use_id: 'tu_skill_err', content: '<tool_use_error>not found</tool_use_error>', is_error: true },
             { type: 'tool_result', tool_use_id: 'tu_agent_0', content: 'done\nagentId: a_native_0' },
           ],
@@ -542,10 +542,14 @@ describe('SessionActivity 计算与缓存', () => {
 
     // 技能列表（仅主会话，按时间顺序；/compact 不算技能；被 rewind 的 ghost-skill 不计入）
     expect(act.skills).toEqual([
-      { name: 'cosyee:hello', source: 'model', status: 'loaded', turn: 0, at: Date.parse('2026-01-01T00:00:01.000Z') },
+      { name: 'cosyee:hello', historyId: 'tu_skill_ok', source: 'model', status: 'loaded', turn: 0, at: Date.parse('2026-01-01T00:00:01.000Z') },
       { name: 'broken-skill', source: 'model', status: 'error', turn: 0, at: Date.parse('2026-01-01T00:00:01.000Z') },
-      { name: 'deploy', source: 'user', status: 'loaded', turn: 2, at: Date.parse('2026-01-01T00:00:20.500Z') },
+      { name: 'deploy', historyId: 'user:u2_meta', source: 'user', status: 'loaded', turn: 2, at: Date.parse('2026-01-01T00:00:20.500Z') },
     ]);
+    expect(JSON.stringify(act)).not.toContain('Original hello');
+    expect(await svc.skillContent(SID, CWD, 'cosyee:hello', 'tu_skill_ok')).toMatchObject({ body: '# Original hello', fromHistory: true });
+    expect(await svc.skillContent(SID, CWD, 'deploy', 'user:u2_meta')).toMatchObject({ body: '# Deploy steps' });
+    expect(await svc.skillContent(SID, CWD, 'deploy', 'tu_skill_ok')).toBeNull();
 
     // skillCalls：失败的不计；包含原生子代理里的 sub-skill（sub-bad 失败不计）
     expect(act.skillCalls).toEqual({

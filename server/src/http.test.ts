@@ -806,6 +806,30 @@ describe('POST /api/shutdown（客户端停止本地服务）', () => {
 });
 
 describe('GET /api/skills/content', () => {
+  it('按会话和调用读取原文，缺失时才回退到内置技能', async () => {
+    const session = '12345678-1234-4321-8234-123456789abc';
+    const dir = path.join(tmp, 'claude', 'projects', 'skill-history-test');
+    fs.mkdirSync(dir, { recursive: true });
+    const entries = [
+      { type: 'user', uuid: 'u', parentUuid: null, message: { role: 'user', content: '查项目' } },
+      { type: 'assistant', uuid: 'a', parentUuid: 'u', message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'sk', name: 'Skill', input: { skill: 'cosyee:hello' } },
+      ] } },
+      { type: 'user', uuid: 'r', parentUuid: 'a', isMeta: true, sourceToolUseID: 'sk',
+        message: { role: 'user', content: 'Base directory for this skill: /old\n\n# 当时的正文' } },
+      { type: 'user', uuid: 'u2', parentUuid: 'r', message: { role: 'user', content: '下一轮' } },
+    ];
+    fs.writeFileSync(path.join(dir, session + '.jsonl'), entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    const query = new URLSearchParams({ name: 'cosyee:hello', cwd: path.join(tmp, 'ws1'), session });
+    const read = (id: string) => fetch(`${base}/api/skills/content?${query}&historyId=${id}`, { headers: auth });
+    expect(await (await read('sk')).json()).toMatchObject({ dir: '/old', body: '# 当时的正文', fromHistory: true });
+    const disk = await read('missing');
+    expect(disk.status).toBe(200);
+    const data = await disk.json() as { body: string; fromHistory?: boolean };
+    expect(data.body).toContain('项目知识库');
+    expect(data.fromHistory).toBeUndefined();
+  });
+
   it('读用户级 SKILL.md（去 frontmatter）；找不到 404；名字不合法 400', async () => {
     const dir = path.join(tmp, 'claude', 'skills', 'http-skill');
     fs.mkdirSync(dir, { recursive: true });

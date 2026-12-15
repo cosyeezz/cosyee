@@ -2266,12 +2266,13 @@ export interface ContextSkill {
   isNew?: true;
 }
 
-/** 磁盘上的 SKILL.md（GET /api/skills/content） */
+/** 历史注入正文或磁盘上的 SKILL.md（GET /api/skills/content） */
 export interface SkillContent {
+  fromHistory?: boolean;
   name: string;
   /** frontmatter 的 description */
   description?: string;
-  /** 去掉 frontmatter 的正文（参数占位符 $ARGUMENTS 未替换） */
+  /** 磁盘正文去掉 frontmatter，历史正文保留调用时的参数替换。 */
   body: string;
   /** 技能目录 */
   dir: string;

@@ -38,7 +38,7 @@ async function mount(skills: SkillLoad[], loadSkill = vi.fn()) {
   await act(async () => {
     root!.render(
       <FilesContext.Provider value={{ cwd: '/proj', open: () => {} }}>
-        <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill }}>
+        <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill, sessionId: 's1' }}>
           <SessionDock turns={[mkTurn(skills)]} sessionKey="s1" />
         </FlowMetaContext.Provider>
       </FilesContext.Provider>,
@@ -88,6 +88,19 @@ describe('SkillList（经 SessionDock 展示）', () => {
     expect(host!.textContent).toContain('正文B');
     await click(rows()[1]);
     expect(host!.textContent).not.toContain('正文B');
+  });
+
+  it('分页汇总展开时按会话读取最近一次同名调用的原文，不标为磁盘内容', async () => {
+    const loader = vi.fn().mockResolvedValue({ name: 'cosyee:hello', body: '历史正文', dir: '/old', fromHistory: true });
+    await mount([
+      load({ id: 'summary:0:0', name: 'cosyee:hello', historyId: 'first' }),
+      load({ id: 'summary:1:1', name: 'cosyee:hello', historyId: 'second' }),
+    ], loader);
+    expect(loader).not.toHaveBeenCalled();
+    await click(rows()[0]);
+    expect(loader).toHaveBeenCalledWith('cosyee:hello', '/proj', { session: 's1', historyId: 'second' });
+    expect(host!.textContent).toContain('历史正文');
+    expect(host!.textContent).not.toContain('来自磁盘');
   });
 
   it('没有正文时展开才读磁盘，带 cwd，并标注来源', async () => {
