@@ -75,7 +75,7 @@
       "6": "32px"
     },
     "ctl": {
-      "xs": "22px",
+      "xs": "20px",
       "sm": "24px",
       "md": "28px",
       "lg": "32px",
@@ -85,16 +85,16 @@
   "recipes": {
     "button": {
       "sm": {
-        "height": "sm",
-        "radius": "sm",
+        "height": "xl",
+        "radius": "xs",
         "fs": "2xs",
         "padx": "2"
       },
       "md": {
         "height": "md",
-        "radius": "sm",
-        "fs": "xs",
-        "padx": "3"
+        "radius": "pill",
+        "fs": "2xs",
+        "padx": "6"
       }
     },
     "icon-button": {
@@ -121,7 +121,7 @@
     },
     "text-field": {
       "sm": {
-        "height": "sm",
+        "height": "xs",
         "radius": "sm",
         "fs": "2xs"
       },

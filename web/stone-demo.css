@@ -1,0 +1,27 @@
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--text);font:14px/1.5 system-ui;margin:0}
+main{width:min(480px,94%);margin:8vh auto}
+header,.line,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{margin-bottom:24px}
+header strong,footer .ui-badge,.line>:first-child{margin-right:auto}
+article{background:var(--bg-elev);padding:clamp(16px,5vw,32px);border-radius:var(--r-lg);border:1px solid var(--border)}
+h1{font-size:20px;margin:0}
+label,.line+.line{display:block;margin:24px 0 8px;color:var(--text-2);font-size:13px}
+article .ui-input{width:100%}
+article .line:nth-of-type(2){margin:24px 0}
+p{margin:4px 0 0;color:var(--text-3);font-size:13px}
+footer{padding-top:16px;border-top:1px solid var(--border)}
+small{color:var(--danger)}
+:root[data-look=new][data-theme=light]{--warn:#945508;--ok:#116c49;--dot-running:#116c49}
+[data-look=new] :is(article,.ui-dialog){box-shadow:0 16px 44px #0001,0 2px 5px #0001,inset 0 1px #ffffff0d}
+[data-look=new] .ui-btn{min-width:64px;padding-inline:12px;font-weight:550;border-radius:var(--r-sm);white-space:nowrap;flex-shrink:0}
+[data-look=new] .ui-btn:not(.ui-btn--primary,.ui-btn--ghost){background:var(--bg-hover);border-color:transparent}
+[data-look=new] .ui-btn--primary{box-shadow:inset 0 1px #ffffff26,0 1px 3px #0002}
+[data-look=new] .ui-btn:hover:enabled{filter:brightness(1.08);box-shadow:0 0 0 1px var(--border-strong)}
+[data-look=new] .ui-input{border-color:var(--border-strong);padding-inline:10px}
+[data-look=new] :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[data-look=new] .ui-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border:0;border-radius:var(--r-pill);font-weight:550}
+[data-look=new] .ui-badge:before{content:"";background:currentColor;width:5px;height:5px;border-radius:50%}
+[data-look=new] .ui-badge--ok{color:var(--ok);background:color-mix(in srgb,var(--ok) 9%,transparent)}
+[data-look=new] .ui-badge--warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 9%,transparent)}
+@media(prefers-reduced-motion:no-preference){[data-look=new] .ui-btn{transition:transform 120ms ease-out,box-shadow 140ms ease-out,background 140ms ease-out}[data-look=new] .ui-btn:enabled:active{transform:translateY(1px)}}

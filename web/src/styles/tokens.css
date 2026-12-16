@@ -23,20 +23,20 @@
   --sp-4: 16px;
   --sp-5: 24px;
   --sp-6: 32px;
-  --ctl-xs: 22px;
+  --ctl-xs: 20px;
   --ctl-sm: 24px;
   --ctl-md: 28px;
   --ctl-lg: 32px;
   --ctl-xl: 36px;
 
-  --ui-btn-sm-height: var(--ctl-sm);
-  --ui-btn-sm-radius: var(--r-sm);
+  --ui-btn-sm-height: var(--ctl-xl);
+  --ui-btn-sm-radius: var(--r-xs);
   --ui-btn-sm-fs: var(--fs-2xs);
   --ui-btn-sm-padx: var(--sp-2);
   --ui-btn-md-height: var(--ctl-md);
-  --ui-btn-md-radius: var(--r-sm);
-  --ui-btn-md-fs: var(--fs-xs);
-  --ui-btn-md-padx: var(--sp-3);
+  --ui-btn-md-radius: var(--r-pill);
+  --ui-btn-md-fs: var(--fs-2xs);
+  --ui-btn-md-padx: var(--sp-6);
   --ui-icon-btn-sm-size: var(--ctl-sm);
   --ui-icon-btn-sm-radius: var(--r-sm);
   --ui-icon-btn-md-size: var(--ctl-md);
@@ -47,7 +47,7 @@
   --ui-toggle-group-md-height: var(--ctl-md);
   --ui-toggle-group-md-radius: var(--r-sm);
   --ui-toggle-group-md-fs: var(--fs-xs);
-  --ui-input-sm-height: var(--ctl-sm);
+  --ui-input-sm-height: var(--ctl-xs);
   --ui-input-sm-radius: var(--r-sm);
   --ui-input-sm-fs: var(--fs-2xs);
   --ui-input-md-height: var(--ctl-md);
