@@ -77,6 +77,8 @@ const FEATURED_AGENTS = ['research', 'verify', 'implement', 'ui-review'] as cons
 
 /** delegate 的 agent 参数描述里由代码展开成可用类型列表的占位符（覆盖时必须保留） */
 export const AGENT_LIST_PLACEHOLDER = '{{AGENT_LIST}}';
+const CONTINUATION_RULE =
+  'For the same role and task, use delegate_send with the existing conversation_id. For a new role or unrelated task, call delegate without conversation_id.';
 const AGENT_DESC_LISTED = [
   'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. Choose by what the task needs:',
   AGENT_LIST_PLACEHOLDER,
@@ -89,16 +91,17 @@ const AGENT_DESC_PLAIN =
 export const DELEGATE_TOOL_BASE = {
   name: 'delegate',
   description: [
-    'Launch a delegate agent on a self-contained task in the same directory. It can read and edit files and run commands there.',
+    'Launch a delegate agent on a self-contained task in the same directory. Respect each role’s scope. Use enabled agents only and report blockers when required capabilities are unavailable.',
     '',
     '- It starts cold and cannot see this conversation, so the prompt must be complete.',
-    '- Before each call, check whether it continues an earlier delegate task (a follow-up step, a fix or retry for the same problem, a question about its result, or a stopped/interrupted run). If it does, use delegate_send with that conversation_id instead of calling delegate again. Only a new, unrelated task gets a new delegate call, because a new call starts fresh and loses all earlier context.',
-    "- The agent's final reply is not shown to the user: relay what matters, and review what it changed yourself.",
+    '- Use separate agents for investigation, implementation and independent verification. ' + CONTINUATION_RULE,
+    '- Follow-ups include corrections, retries, questions about results and resuming interrupted work within that role.',
+    "- The agent's final reply is not shown to the user: relay what matters, and review the key diff and evidence against your acceptance criteria.",
     '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
     '- Independent delegates launched in the same message run in parallel.',
     '- Pass run_in_background: false only when your very next action depends on the result and nothing else could usefully happen meanwhile; the call then blocks and returns the final reply.',
     "- Never fabricate or predict a pending delegate's result. If the user asks before it arrives, say it is still running.",
-    '- Delegates share your working tree: do not edit the files a background one is working on, and give parallel delegates disjoint files.',
+    '- Delegates share your working tree: assign edits to disjoint files when delegating in parallel.',
     '- For other machines (cross-machine collaboration), the agent name is the machine name; see delegate_agents.',
   ].join('\n'),
   inputSchema: {
@@ -111,7 +114,7 @@ export const DELEGATE_TOOL_BASE = {
         type: 'string',
         description: 'Optional for a new local task only. Pick an account_id listed for this agent by delegate_agents. Waits if busy and never switches accounts during this run. Omit for automatic selection.',
       },
-      conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation for the same task (preferred over a new delegate call). Leave it out only for an unrelated new task' },
+      conversation_id: { type: 'string', description: CONTINUATION_RULE },
       run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
       cwd: {
         type: 'string',
@@ -161,7 +164,7 @@ export const DELEGATE_SEND_TOOL = {
     '- Running, mode queue: runs after the current turn ends; the final result contains every reply. Messages still queued when the delegate stops or fails are listed in its result as unsent.',
     '- Finished or stopped: resumes the conversation in the background, and you are notified when it finishes.',
     '',
-    'Returns immediately. Your plain text output is not visible to the agent; to send it a correction or more work, call this rather than launching a new delegate.',
+    'Returns immediately. Your plain text output is not visible to the agent. ' + CONTINUATION_RULE,
   ].join('\n'),
   inputSchema: {
     type: 'object',

@@ -1247,30 +1247,16 @@ describe('delegate（cosyee MCP）', () => {
     const full = delegatePrompt(new Set(['research', 'verify', 'implement']));
     expect(full).toContain('【委派】');
     expect(full).toContain('mcp__cosyee__delegate');
-    expect(full).toContain(
-      '- 分派：主动用 mcp__cosyee__delegate；调研派 research，运行检查派 verify，改动派 implement；派 implement 前把 research 的 file:line 结论写进任务；互不依赖的并行。',
-    );
-    expect(full).toContain('ui-design skill');
+    expect(full).toMatch(/research.*verify.*implement.*派 implement 前/);
+    expect(full).toContain('定点核对');
+    expect(full).not.toMatch(/三轮|自己做|亲自改|查满/);
     expect(full).not.toMatch(/Antigravity|Gemini|\bagy\b|Claude|subagent|sonnet|opus|haiku|effort/i);
     expect(full).not.toMatch(/delegate_(result|stop|status|agents)|result_id|conversation_id|background/);
     expect(buildArgs('sid', true, cfg, {}, { delegate: true }).join(' ').length).toBeLessThan(8191);
 
-    const noResearch = delegatePrompt(new Set(['verify', 'implement']));
-    expect(noResearch).toContain('运行检查派 verify，改动派 implement；互不依赖的并行。');
-    expect(noResearch).not.toContain('派 implement 前');
-
-    const noImpl = delegatePrompt(new Set(['research', 'verify']));
-    expect(noImpl).toContain('调研派 research，运行检查派 verify；互不依赖的并行。');
-    expect(noImpl).not.toContain('派 implement 前');
-
-    const onlyImpl = delegatePrompt(new Set(['implement']));
-    expect(onlyImpl).toContain('改动派 implement；互不依赖的并行。');
-    expect(onlyImpl).not.toContain('派 implement 前');
-
     const none = delegatePrompt(new Set());
-    expect(none).toContain('- 分派：主动用 mcp__cosyee__delegate；互不依赖的并行。');
-    expect(none).not.toContain('调研派 research');
-    expect(none).not.toContain('派 implement 前');
+    expect(none).toContain('缺少必要能力时说明阻塞');
+    expect(none).not.toMatch(/research|verify|implement/);
   });
   it('委派模式下关闭 research 后 desiredDelegatePrompt 变化触发 resetPending', async () => {
     let delegateDisabled: string[] = [];

@@ -48,7 +48,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'Explore',
     description:
-      'Read-only investigation agent: finds, reads and explains code — tracing logic, locating the cause of a bug, mapping how a feature works — and reports conclusions with file:line evidence. Use it for any task that only needs reading. Specify thoroughness: "quick", "medium" or "very thorough".',
+      'Read-only investigation agent: finds, reads and explains code — tracing logic, locating the cause of a bug, mapping how a feature works — and reports conclusions with file:line evidence. Specify thoroughness: "quick", "medium" or "very thorough".',
     get prompt() {
       return agentPromptText('Explore');
     },
@@ -81,7 +81,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'research',
     description:
-      'Read-only investigation: finds, reads and explains code, configuration, logs and docs — tracing logic, locating the cause of a bug, working out how a feature is implemented, looking things up. Changes nothing. Reports conclusions with file:line evidence. State the depth: quick, medium or very thorough.',
+      'Read-only investigation: first step for all code exploration, including small UI changes. For each finding give the exact repository-relative path, start and end lines, relationships and unknowns.',
     get prompt() {
       return agentPromptText('research');
     },
@@ -92,7 +92,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'verify',
     description:
-      'Runs things and reports results without changing code: tests, type checks, builds, lint, scripts, reproducing a bug, checking a running service or its logs. Does not fix what it finds.',
+      'Independently reviews the diff and tests functionality and regressions against acceptance criteria. For performance-sensitive changes report conditions, scale, baseline, target and before/after measurements. List untested items. No fixes.',
     get prompt() {
       return agentPromptText('verify');
     },
@@ -103,7 +103,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'implement',
     description:
-      'Makes changes: writes and edits code, configuration and docs to implement features or fix bugs, then runs the relevant checks itself until they pass. Use it for any task that changes files.',
+      'Executes the supplied plan, including UI edits, and self-tests against acceptance criteria. Returns key diffs and evidence.',
     get prompt() {
       return agentPromptText('implement');
     },
@@ -114,7 +114,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'ui-review',
     description:
-      'Read-only visual review in a fresh conversation: given a target description, overview sheet path and quality checklist, reports target verdict, top 3 gaps and broken issues. Use after a UI change, before delivering. Does not take screenshots, read the implementation or fix anything.',
+      'Read-only visual review in a fresh conversation: given a target description, overview sheet path and quality checklist, reports target verdict, top 3 gaps and broken issues. Optional before delivering a major redesign. Does not take screenshots, read the implementation or fix anything.',
     get prompt() {
       return agentPromptText('ui-review');
     },
@@ -542,7 +542,7 @@ export function resolveAgent(scope: AgentScope, name: string | undefined): Deleg
   if (byMachine) return byMachine;
   // 用户停用的：说清楚是停用，免得模型以为名字写错去试别的写法
   const off = scope.disabled.find((n) => n.toLowerCase() === lower);
-  if (off) return { error: `Agent "${off}" is turned off in settings. Use another agent or do the work yourself.` };
+  if (off) return { error: `Agent "${off}" is turned off in settings. Do not dispatch to disabled agents. Report the blocker if a required capability is unavailable.` };
 
   const ranked = [...agents]
     .map((a) => {

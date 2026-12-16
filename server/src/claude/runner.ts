@@ -61,7 +61,7 @@ import { sharedAgyBackend } from '../delegate/acp.js';
 import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
 import { execIssueText, guidanceTemplate, renderGuidance, searchStreakReminder } from '../delegate/texts.js';
 import { SearchStreak } from './searchStreak.js';
-import { assembleMainPrompt, joinPromptSegments, REPLY_PROMPT, WORK_PROMPT } from '../systemPrompt/assemble.js';
+import { assembleMainPrompt, enabledDelegateCoreAgents, joinPromptSegments, REPLY_PROMPT, WORK_PROMPT } from '../systemPrompt/assemble.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
@@ -412,8 +412,6 @@ export function isDenied(settings: Record<string, unknown>, tool: string): boole
   return Array.isArray(deny) && deny.includes(tool);
 }
 
-const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
-
 /**
  * 有委派时追加：按已启用的核心类型（research / verify / implement）拼出分工句；全部关闭时只保留通用部分。
  * 没有可用委派时不追加任何分工提示。模型 / 强度由配置决定，这里不提。
@@ -472,7 +470,7 @@ export function buildArgs(
         ? { enabled: opts.delegatePrompt.enabled, template: opts.delegatePrompt.template ?? guidanceTemplate() }
         : null
       : opts.delegate
-        ? { enabled: new Set(DELEGATE_CORE_AGENTS), template: guidanceTemplate() }
+        ? { enabled: enabledDelegateCoreAgents(), template: guidanceTemplate() }
         : null;
   const rawAppend = joinPromptSegments(
     assembleMainPrompt({
@@ -1048,14 +1046,8 @@ export class Runner implements MainEngine {
     return out;
   }
 
-  /** 当前委派模式下已启用的核心类型（research / verify / implement / ui-review） */
   private enabledDelegateCoreAgents(): Set<string> {
-    const disabled = new Set(this.disabledAgents?.('delegate') ?? []);
-    const out = new Set<string>();
-    for (const name of DELEGATE_CORE_AGENTS) {
-      if (!disabled.has(name)) out.add(name);
-    }
-    return out;
+    return enabledDelegateCoreAgents(this.disabledAgents?.('delegate'));
   }
 
   private currentDelegatePrompt(mode: SubagentMode): string {

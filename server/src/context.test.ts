@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { DELEGATE_AGENTS_TOOL } from './delegate/mcp.js';
 import { toContextUsage } from './context.js';
 import { correctAgentTokens, type SkillMode } from '@cosyee/shared';
 
@@ -403,7 +404,7 @@ describe('toContextUsage', () => {
     const co = u.mcpServers.find((s) => s.name === 'cosyee')!;
     const rep = co.tools.find((t) => t.name === 'delegate_agents')!;
     expect(rep.tokens).toBe(260);
-    expect(rep.description).toMatch(/^List the agents delegate can run[\s\S]*input_schema: \{/);
+    expect(rep.description).toBe(DELEGATE_AGENTS_TOOL.description + '\n\ninput_schema: ' + JSON.stringify(DELEGATE_AGENTS_TOOL.inputSchema, null, 2));
     expect(u.deferred).toEqual([
       { name: 'MCP tools (deferred)', tokens: 140 },
       { name: 'System tools (deferred)', tokens: 860 },

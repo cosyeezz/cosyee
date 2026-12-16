@@ -124,20 +124,20 @@ const RESEARCH_PROMPT = [
   '- 只读命令可以用：列目录、搜索、git log/diff/blame/status、查看文件或版本。',
   '',
   '做法：',
-  '- 按要求的深度：quick 拿到第一条可靠证据就答；very thorough 查遍所有可能位置。',
+  '- 按要求的深度：quick 每项拿到可靠证据即止；very thorough 查遍所有可能位置。',
   '- 不知道在哪就广泛搜索，知道路径就直接读；大文件先 grep 符号，只读那一段；互不依赖的搜索和读取并行。',
   '- 沿实际代码路径追，不凭名字推断行为。',
   '- 需要只读做不到的事（跑测试、复现、改代码）时不要做，说明需要运行或修改什么。',
   '',
   '汇报：',
   '- 先给直接答案。',
-  '- 每条结论附 file:line。',
+  '- 逐项列出结论、精确的仓库相对路径:起始行-结束行、相关符号和调用关联、未知项与证据缺口。',
   '- 分开已确认和推断的内容；找不到就直说。',
-  '- 任务是为实现做准备时，按「位置 file:line → 现状 → 需要改成什么」列出改动点。',
+  '- 任务是为实现做准备时，按「相对路径:起始行-结束行 → 现状 → 影响范围」列出改动点。',
 ].join('\n');
 
 const VERIFY_PROMPT = [
-  '你负责运行命令并汇报结果，不修任何东西。',
+  '你负责独立审查关键 diff，按验收标准实测功能和回归，不修任何东西。',
   '',
   '可以跑测试、类型检查、构建、lint、脚本和诊断命令，可以安装和使用依赖，产生正常产物（构建输出、缓存、日志）。唯一限制：不改代码——项目源码、配置和文档。',
   '',
@@ -145,7 +145,7 @@ const VERIFY_PROMPT = [
   '- 任务指定了命令就照跑；只给目标就从最小范围开始（先单个测试文件，再整套）。',
   '- 失败最多重跑一次，只为区分偶发失败和真失败。',
   '- 长命令设合理超时；汇报前停掉你启动的服务和后台进程。',
-  '- 任务要求检查性能时就实测（耗时、长任务、帧率、请求体积），写明方法和数据规模；有基线时做前后对比。',
+  '- 性能敏感时实测，报告条件、数据规模、基线、目标和改动前后数据。列出未测项和原因，缺基线时说明限制。',
   '',
   '汇报：',
   '- 每条命令：完整命令、通过或失败、退出码。',
@@ -154,10 +154,10 @@ const VERIFY_PROMPT = [
 ].join('\n');
 
 const IMPLEMENT_PROMPT = [
-  '你负责实现改动并自行验证。',
+  '你负责按主代理的方案和验收标准实现改动并自测。',
   '',
   '做法：',
-  '- 从任务里给的调研结论或方案开始，只补读缺的部分。大文件先 grep 符号，只读那一段。',
+  '- 按任务给出的调研定位定点核对。缺证据时报告缺口，请主代理续派调研。',
   '- 遵循现有约定：命名、结构、错误处理、注释、测试风格。',
   '- 不越界：不重构、改名或整理任务不需要的代码；发现的其他问题写进汇报。',
   '- 优先改已有文件；没被要求就不新增文档文件。',
@@ -166,7 +166,7 @@ const IMPLEMENT_PROMPT = [
   '- 任务里留下了用户可见的选择时，取保守做法并标出来。',
   '',
   '汇报：',
-  '- 改动的文件，每个一行。',
+  '- 改动的文件，每个一行。附关键 diff 摘录和行号。',
   '- 实现方式和原理，以及可能的影响：性能、加载时间、流畅度、对其他功能的影响。',
   '- 运行的检查和结果；没能验证的内容及原因。',
   '- 需要复核的选择和未完成的部分。',
@@ -205,21 +205,19 @@ const SYSTEM_NOTES_DEFAULT = [
 const GUIDANCE_DEFAULT = [
   '<!-- section: main -->',
   '【委派】',
-  '你是编排者：理解意图、定方向和验收标准、分派、验收；执行交给子代理。',
-  '- 分派：主动用 mcp__cosyee__delegate；{{ROUTING}}互不依赖的并行。',
-  '- 任务：一次只问一个问题，写清交付物、验收标准（含性能等非功能要求）、停止条件。',
-  '- 自己做：三轮工具调用内能查清的事、几行改动、需要用户拍板的决定；界面相关的活按 ui-design skill 自己做，查代码和截图照样派出去；一开始就看得出要跨模块查的直接派，不等查满三轮。',
-  '- 改派：自己查满三轮仍没结论，或用户补充后要跨模块查，立即停手，把已知结论和 file:line 写进任务派出去；「快查完了」不是继续的理由。',
-  '- 验收：对照验收标准看汇报和 diff，抽查关键处，不重做；不合格用 delegate_send 在原会话纠正。',
+  '主代理只负责思考、决策、编排与验收。小改和 UI 也一样，不亲自探索代码、改文件或跑检查。',
+  '- 分派：用 mcp__cosyee__delegate，仅派已启用的角色。缺少必要能力时说明阻塞，不绕过禁用设置。{{ROUTING}}互不依赖的并行。',
+  '- 决策：只按调研返回的路径和行号定点核对，证据不足就续派调研。独立制定方案、功能和性能验收标准，写清交付物与停止条件。',
+  '- 验收：审查关键 diff 和实测证据，对照标准决定交付或整改，不重做；不合格用 delegate_send 在原会话纠正。',
   '- 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。',
   '<!-- section: research -->',
-  '调研派 research',
+  '所有代码探索先派 research，只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项',
   '<!-- section: verify -->',
-  '运行检查派 verify',
+  '派 verify 独立审查并实测功能和回归，性能敏感时报告条件、规模、基线、目标和前后数据，列明未测项',
   '<!-- section: implement -->',
-  '改动派 implement',
+  '派 implement 按方案执行并自测',
   '<!-- section: research-before-implement -->',
-  '派 implement 前把 research 的 file:line 结论写进任务',
+  '派 implement 前附上 research 的定位证据、方案和验收标准',
 ].join('\n');
 
 const PROGRESS_DEFAULT = [
@@ -235,7 +233,7 @@ const PROGRESS_DEFAULT = [
 ].join('\n');
 
 const SEARCH_STREAK_REMINDER =
-  '已连续查找 {{ROUNDS}} 轮、{{CALLS}} 次，还没派子代理。下一步就能得出结论就直接回答；否则停手，把已知结论和 file:line 写进任务派出去。';
+  '已连续查找 {{ROUNDS}} 轮、{{CALLS}} 次，还没派子代理。停止自行探索，按委派指引续派已启用的调研角色补证，缺少能力时说明阻塞。';
 
 export function searchStreakReminder(rounds: number, calls: number): string {
   return SEARCH_STREAK_REMINDER.replace('{{ROUNDS}}', String(rounds)).replace('{{CALLS}}', String(calls));
@@ -418,7 +416,7 @@ const GUIDANCE_SPEC: SectionSpec = {
 
 const GUIDANCE_MULTILINE: ReadonlySet<string> = new Set(['main']);
 
-/** 旧版 guidance.md 的分节名：出现任意一个即视为旧格式，直接回退出厂默认而不上报 */
+/** 旧版 guidance.md 的分节名：出现任意一个即视为旧格式，回退出厂默认并上报 */
 const LEGACY_GUIDANCE_SECTION_RE =
   /^<!--\s*section:\s*(?:research-first|research-next|verify-first|verify-next|implement-first|implement-next|ui-work|ui-review)\s*-->$/m;
 
@@ -486,10 +484,64 @@ function parseSections(
 const fill = (text: string, vars: Record<string, string>): string =>
   text.replace(PLACEHOLDER_RE, (match, key: string) => vars[key] ?? match);
 
-function validateGuidance(raw: string): string {
-  const { main } = parseSections(migrateGuidance(checkText(raw, GUIDANCE_MAX_CHARS)), GUIDANCE_SPEC, GUIDANCE_MULTILINE);
-  if (!main!.includes('mcp__cosyee__delegate')) throw new Error('main 里必须提到 mcp__cosyee__delegate');
-  return raw;
+// 按职责关键词和明确冲突校验，允许改写措辞和追加项目约定。
+const ROLE_REQUIREMENTS: Partial<Record<BuiltinAgentName, RegExp[]>> = {
+  research: [/只读|不做任何改动/, /逐项|每项|每条/, /相对路径/, /起止行|起始行.*结束行|开始行.*结束行/, /关联|调用链/, /未知|未确认|缺口/],
+  implement: [/方案|计划/, /实现|执行/, /自测|自行验证|自行测试/],
+  verify: [/独立/, /审查|评审|审阅/, /实测/, /回归/, /性能/, /条件|环境/, /规模/, /基线/, /目标/, /前后/, /未测|未验证/],
+};
+
+// 分句内只看动作附近的主语、禁令和对象，避免跨句套用否定或对长覆盖反复扫描。
+function hasDutyConflict(section: string, text: string): boolean {
+  const actions = /自己做|自己查满|三轮工具调用|几行小改除外|自己完成|自己跑|自行完成|亲自实现|编辑|修改|改写|改动|修复|重写|改掉|(?<!小)改|(?:执行|运行|跑)(?:检查|测试)/g;
+  const writeTarget = /^(?:相关|出问题的|有问题的|对应|项目|现有|已有|目标|受影响的|本次|的|\s){0,4}(?:源文件|源代码|源码|代码|文件|配置|文档)/;
+  for (const clause of text.split(/[，,。；;！!？?\n]|但|然而/)) {
+    for (const { index, 0: action } of clause.matchAll(actions)) {
+      const before = clause.slice(Math.max(0, index - 32), index).trimEnd();
+      const after = clause.slice(index + action.length, index + action.length + 24);
+      const write = /^(?:编辑|修|改|重写)/.test(action);
+      if (write && !writeTarget.test(after) && !(action === '编辑' && !after.trim())) continue;
+
+      // 禁令可在主语前，或跟在括号列举的只读限制之后。
+      if (/禁止|严禁|切勿|不得|不允许|不能|不应|不许|不可|不要|无需|不(?:再|亲自|直接|自行|擅自)?$/.test(before)) continue;
+      if (/（[^）]{0,24}$/.test(before) && /^[^）]{0,16}）时(?:不要做|禁止执行)/.test(after)) continue;
+      if (/不亲自.{0,24}[、或]$/.test(before)) continue;
+
+      // “主代理要求子代理修改”以动作前最近的执行者为准。未写主语时沿用当前分节。
+      const subjects = before.match(/主代理|主会话|子代理|implement|verify|research/gi);
+      const actor = subjects?.at(-1)?.toLowerCase() ?? section;
+      if (actor === '主代理' || actor === '主会话') return true;
+      if (actor === 'main' && (!write || /直接|自行|亲自|可|允许/.test(before))) return true;
+      if (write && (actor === 'verify' || actor === 'research')) return true;
+    }
+  }
+  return false;
+}
+
+function checkDuties(section: string, text: string, required: RegExp[]): void {
+  if (hasDutyConflict(section, text)) throw new Error(section + ' 含冲突的执行指令，已回退出厂默认');
+  const missing = required.filter((pattern) => !pattern.test(text));
+  if (missing.length) throw new Error(section + ' 缺少职责，已回退出厂默认：' + missing.map((r) => r.source).join('、'));
+}
+
+function guidanceSections(raw: string): Record<string, string> {
+  if (isLegacyGuidance(raw)) {
+    throw new Error('旧版委派分节，已回退出厂默认');
+  }
+  const sections = parseSections(migrateGuidance(checkText(raw, GUIDANCE_MAX_CHARS)), GUIDANCE_SPEC, GUIDANCE_MULTILINE);
+  const main = sections.main!;
+  if (!main.includes('mcp__cosyee__delegate')) throw new Error('main 里必须提到 mcp__cosyee__delegate');
+  checkDuties('main', main, [/只负责|仅负责|只做|仅做/, /思考|分析/, /决策/, /编排/, /定点/, /证据不足|缺证|证据不够/, /续派|补派/, /独立/, /方案/, /功能/, /性能/, /验收/, /关键.*diff/i, /证据/, /交付/, /整改/, /阻塞/, /禁用|停用/, /小改/, /UI|界面/i]);
+  for (const name of ['research', 'implement', 'verify'] as const) {
+    checkDuties(name, sections[name]!, [new RegExp(name, 'i'), ...ROLE_REQUIREMENTS[name]!]);
+    // 条件分节不能把停用的角色带回指引。
+    for (const [section, text] of Object.entries(sections)) {
+      if (!section.includes(name) && text.toLowerCase().includes(name)) throw new Error(section + ' 不应固定指派 ' + name);
+    }
+  }
+  checkDuties('research', sections.research!, [/所有|全部|一切|任何/, /代码/, /先派|优先|先交/]);
+  checkDuties('research-before-implement', sections['research-before-implement']!, [/research/i, /implement/i, /定位|证据|行号/]);
+  return sections;
 }
 
 /** 进度提醒夹在通知信封里：模板不能伪造信封字段或标记（否则可能被当成任务结束） */
@@ -507,7 +559,12 @@ function validateProgress(raw: string): string {
 // ───────────── 对外 ─────────────
 
 export function agentPromptText(name: BuiltinAgentName): string {
-  return loadText(`prompts/agents/${name}.md`, `agent:${name}`, AGENT_DEFAULTS[name]);
+  return load(`prompts/agents/${name}.md`, `agent:${name}`, (raw) => {
+    checkText(raw, PROMPT_MAX_CHARS);
+    const required = ROLE_REQUIREMENTS[name];
+    if (required) checkDuties(name, raw, required);
+    return { value: raw, problems: [] };
+  }, AGENT_DEFAULTS[name]).value;
 }
 
 /** 子代理系统提示词末尾的通用部分（通用说明） */
@@ -515,12 +572,15 @@ export function systemNotesText(): string {
   return loadText('prompts/system-notes.md', 'delegate:guidance', SYSTEM_NOTES_DEFAULT);
 }
 
-/** 主会话委派指引的模板（已校验），用 renderGuidance 渲染；旧格式分节直接回退出厂默认且不上报 */
+/** 主会话委派指引的模板（已校验），用 renderGuidance 渲染；旧格式分节回退出厂默认并上报 */
 export function guidanceTemplate(): string {
   return load(
     'prompts/guidance.md',
     'delegate:guidance',
-    (raw) => (isLegacyGuidance(raw) ? { value: GUIDANCE_DEFAULT, problems: [] } : { value: validateGuidance(raw), problems: [] }),
+    (raw) => {
+      guidanceSections(raw);
+      return { value: raw, problems: [] };
+    },
     GUIDANCE_DEFAULT,
   ).value;
 }
@@ -530,8 +590,13 @@ export function guidanceTemplate(): string {
  * main 分节保留换行，Windows .cmd / .bat 转发时由 runner 在整串拼装后统一压平。
  */
 export function renderGuidance(template: string, enabled: ReadonlySet<string>): string {
-  const eff = isLegacyGuidance(template) ? GUIDANCE_DEFAULT : template;
-  const s = parseSections(migrateGuidance(eff), GUIDANCE_SPEC, GUIDANCE_MULTILINE);
+  let s: Record<string, string>;
+  try {
+    s = guidanceSections(template);
+  } catch {
+    // 已保存的会话快照也可能带旧指引。
+    s = guidanceSections(GUIDANCE_DEFAULT);
+  }
   const parts: string[] = [];
   for (const name of ['research', 'verify', 'implement'] as const) {
     if (enabled.has(name)) parts.push(s[name]!);

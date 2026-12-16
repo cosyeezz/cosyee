@@ -171,7 +171,7 @@ describe('listAgents & resolveAgent', () => {
   it('disabled 过滤掉指定智能体（含内置），且 resolveAgent 报“已停用”而不是未知', () => {
     const scope = { configDir, cwd, disabled: ['Explore', 'general-purpose'] };
     expect(listAgents(scope).map((a) => a.name)).toEqual(['Plan', 'research', 'verify', 'implement', 'ui-review']);
-    const off = { error: 'Agent "Explore" is turned off in settings. Use another agent or do the work yourself.' };
+    const off = { error: 'Agent "Explore" is turned off in settings. Do not dispatch to disabled agents. Report the blocker if a required capability is unavailable.' };
     expect(resolveAgent(scope, 'Explore')).toEqual(off);
     expect(resolveAgent(scope, 'explore')).toEqual(off);
     // 缺省不兜底，报必填错误

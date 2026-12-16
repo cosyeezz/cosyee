@@ -78,6 +78,15 @@ describe('assembleMainPrompt', () => {
     );
   });
 
+  it.each([true, false])('native 全文保留小改免计划且不含委派规则，intentTools=%s', intentTools => {
+    const text = joinPromptSegments(assembleMainPrompt({
+      engine: 'claude', planMode: true, intentTools, delegate: null,
+      global: '', caveman: null, peer: '', report: '',
+    }));
+    expect(text).toContain('几行以内的小改可跳过计划');
+    expect(text).not.toMatch(/委派|mcp__cosyee__delegate|小改和 UI 也一样/);
+  });
+
   it('caveman 档位：null 不附加，lite / full 附加到【回复】块末尾', () => {
     const reply = (caveman: 'lite' | 'full' | null) =>
       assembleMainPrompt({
@@ -96,19 +105,17 @@ describe('assembleMainPrompt', () => {
     expect(reply('full').text).toBe(`${REPLY_PROMPT}\n${cavemanLine('full')}`);
   });
 
-  it('renderGuidance 的 ROUTING 组合：全开 / 只开 research+verify / 全关', () => {
-    const all = renderGuidance(tpl, new Set(['research', 'verify', 'implement']));
-    expect(all.split('\n')[2]).toBe(
-      '- 分派：主动用 mcp__cosyee__delegate；调研派 research，运行检查派 verify，改动派 implement；派 implement 前把 research 的 file:line 结论写进任务；互不依赖的并行。',
+  it.each([0, 1, 2, 3, 4, 5, 6, 7])('核心角色开关 %i 只按固定顺序注入一次分工', (mask) => {
+    const roles = ['research', 'verify', 'implement'];
+    const active = roles.filter((_, i) => mask & (1 << i));
+    const text = renderGuidance(tpl, new Set([...active].reverse()));
+    const handoff = active.includes('research') && active.includes('implement');
+    expect(text.match(/\b(research|verify|implement)\b/g) ?? []).toEqual(
+      handoff ? [...active, 'implement', 'research'] : active,
     );
-
-    const rv = renderGuidance(tpl, new Set(['research', 'verify']));
-    expect(rv.split('\n')[2]).toBe(
-      '- 分派：主动用 mcp__cosyee__delegate；调研派 research，运行检查派 verify；互不依赖的并行。',
-    );
-
-    const none = renderGuidance(tpl, new Set());
-    expect(none.split('\n')[2]).toBe('- 分派：主动用 mcp__cosyee__delegate；互不依赖的并行。');
+    expect(text.includes('派 implement 前')).toBe(handoff);
+    expect(text.match(/mcp__cosyee__delegate\b/g)).toHaveLength(1);
+    expect(text).not.toContain('{{ROUTING}}');
   });
 });
 
@@ -274,17 +281,15 @@ it('锁定 Claude 主会话提示词全文', () => {
 【工作方式】
 - 讨论：按主题分类讲清楚；某一类里有需要用户选的，就地写出选项和推荐，不集中罗列到末尾。
 - 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。
-- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改跳过。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。
+- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改可跳过计划。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。
 - 方案格式：一句目标 → 改动清单表（改什么 / 为什么 / 代价）→ 细节 → 执行交接。
 - 留档：当场用 record_decision 只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息，不记实现细节。一行一条，不嵌套、不单列标题。先记再写回复。
 
 【委派】
-你是编排者：理解意图、定方向和验收标准、分派、验收；执行交给子代理。
-- 分派：主动用 mcp__cosyee__delegate；调研派 research；互不依赖的并行。
-- 任务：一次只问一个问题，写清交付物、验收标准（含性能等非功能要求）、停止条件。
-- 自己做：三轮工具调用内能查清的事、几行改动、需要用户拍板的决定；界面相关的活按 ui-design skill 自己做，查代码和截图照样派出去；一开始就看得出要跨模块查的直接派，不等查满三轮。
-- 改派：自己查满三轮仍没结论，或用户补充后要跨模块查，立即停手，把已知结论和 file:line 写进任务派出去；「快查完了」不是继续的理由。
-- 验收：对照验收标准看汇报和 diff，抽查关键处，不重做；不合格用 delegate_send 在原会话纠正。
+主代理只负责思考、决策、编排与验收。小改和 UI 也一样，不亲自探索代码、改文件或跑检查。
+- 分派：用 mcp__cosyee__delegate，仅派已启用的角色。缺少必要能力时说明阻塞，不绕过禁用设置。所有代码探索先派 research，只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项；互不依赖的并行。
+- 决策：只按调研返回的路径和行号定点核对，证据不足就续派调研。独立制定方案、功能和性能验收标准，写清交付物与停止条件。
+- 验收：审查关键 diff 和实测证据，对照标准决定交付或整改，不重做；不合格用 delegate_send 在原会话纠正。
 - 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。
 
 偏好

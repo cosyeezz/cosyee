@@ -4,9 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { delegatePrompt } from '../claude/runner.js';
-import { agentSystemPrompt, BUILTIN_AGENTS } from './agents.js';
+import { agentSystemPrompt, BUILTIN_AGENTS, resolveAgent } from './agents.js';
 import { DelegateJobs, formatProgressText } from './jobs.js';
-import { CosyeeMcp, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
+import { CosyeeMcp, DELEGATE_SEND_TOOL, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
 import {
   agentPromptText,
   evolveConfig,
@@ -17,6 +17,7 @@ import {
   progressTemplate,
   execIssueText,
   renderGuidance,
+  searchStreakReminder,
   setOverrideIssueReporter,
   systemNotesText,
   toolOverrides,
@@ -84,31 +85,6 @@ describe('出厂文件与内置常量', () => {
   });
 });
 
-function expectedGuidance(enabled: ReadonlySet<string>): string {
-  const parts: string[] = [];
-  if (enabled.has('research')) parts.push('调研派 research');
-  if (enabled.has('verify')) parts.push('运行检查派 verify');
-  if (enabled.has('implement')) parts.push('改动派 implement');
-  let routing = '';
-  if (parts.length > 0) {
-    let core = parts.join('，');
-    if (enabled.has('research') && enabled.has('implement')) {
-      core += '；派 implement 前把 research 的 file:line 结论写进任务';
-    }
-    routing = `${core}；`;
-  }
-  return [
-    '【委派】',
-    '你是编排者：理解意图、定方向和验收标准、分派、验收；执行交给子代理。',
-    `- 分派：主动用 mcp__cosyee__delegate；${routing}互不依赖的并行。`,
-    '- 任务：一次只问一个问题，写清交付物、验收标准（含性能等非功能要求）、停止条件。',
-    '- 自己做：三轮工具调用内能查清的事、几行改动、需要用户拍板的决定；界面相关的活按 ui-design skill 自己做，查代码和截图照样派出去；一开始就看得出要跨模块查的直接派，不等查满三轮。',
-    '- 改派：自己查满三轮仍没结论，或用户补充后要跨模块查，立即停手，把已知结论和 file:line 写进任务派出去；「快查完了」不是继续的理由。',
-    '- 验收：对照验收标准看汇报和 diff，抽查关键处，不重做；不合格用 delegate_send 在原会话纠正。',
-    '- 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。',
-  ].join('\n');
-}
-
 const CLI = '/data/bin/cosyee-evolve';
 
 describe('委派指引', () => {
@@ -120,12 +96,25 @@ describe('委派指引', () => {
     expect(tpl).not.toContain('report-issue');
     expect(tpl).not.toContain('REPORT_ISSUE');
     for (const s of subsets) {
-      const expected = expectedGuidance(s);
-      expect(renderGuidance(tpl, s)).toBe(expected);
+      const expected = renderGuidance(tpl, s);
+      const agents = BUILTIN_AGENTS.filter((agent) => s.has(agent.name));
+      const desc = delegateTool(agents).inputSchema.properties.agent.description;
+      for (const name of names) expect(desc.includes('- ' + name + ':')).toBe(s.has(name));
+      for (const name of names) expect(expected.includes(name)).toBe(s.has(name));
+      expect(expected.includes('派 implement 前')).toBe(s.has('research') && s.has('implement'));
+      for (const term of ['定点核对', '续派', '功能和性能验收标准', '关键 diff', '阻塞', '小改和 UI']) {
+        expect(expected).toContain(term);
+      }
+      expect(expected).not.toMatch(/自己做|三轮|{{/);
       expect(renderGuidance(tpl.replaceAll('\n', '\r\n'), s)).toBe(expected);
       expect(expected).not.toContain(' report --');
     }
     expect(issues).toEqual([]);
+  });
+
+  it('停用错误说明阻塞，不建议主代理自己执行', () => {
+    const result = resolveAgent({ configDir: tmp, cwd: tmp, disabled: ['research'] }, 'RESEARCH');
+    expect(result).toMatchObject({ error: expect.stringContaining('Report the blocker') });
   });
 
   it('旧版覆盖文件里的 report-issue 分节与 {{REPORT_ISSUE}} 占位符被忽略，不让覆盖失效', () => {
@@ -163,7 +152,7 @@ describe('委派指引', () => {
     expect(FACTORY_TEXTS['prompts/system-notes.md']).not.toContain('问题反馈');
   });
 
-  it('旧版 guidance.md（含 research-first 等旧分节）静默回退出厂默认且不上报', () => {
+  it('旧版 guidance.md（含 research-first 等旧分节）回退出厂默认且上报', () => {
     const legacy = [
       '<!-- section: main -->',
       'Delegation: use mcp__cosyee__delegate. {{ROUTING}}',
@@ -174,8 +163,60 @@ describe('委派指引', () => {
     ].join('\n');
     write('prompts/guidance.md', `${legacy}\n`);
     expect(guidanceTemplate()).toBe(FACTORY_TEXTS['prompts/guidance.md']);
+    expect(issues.map((i) => i.target)).toEqual(['delegate:guidance']);
+    expect(renderGuidance(legacy, new Set(names))).toBe(renderGuidance(guidanceTemplate(), new Set(names)));
+  });
+
+  it('禁止小改自做的定制保留，角色名不区分大小写', () => {
+    const rel = 'prompts/guidance.md';
+    const good = FACTORY_TEXTS[rel]!.replace('小改和 UI 也一样', '小改不能自己做：UI 也一样').replace('派 verify', '派 Verify');
+    write(rel, good);
+    expect(guidanceTemplate()).toBe(good);
+    expect(renderGuidance(good, new Set(['verify']))).toContain('派 Verify');
     expect(issues).toEqual([]);
-    expect(renderGuidance(legacy, new Set(names))).toBe(expectedGuidance(new Set(names)));
+  });
+
+  it.each(['禁止主代理在小改时自行完成。', '主代理不得直接修改相关代码。', '主代理要求子代理修改相关代码。'])(
+    '保留合法分工 %s', (rule) => {
+      const rel = 'prompts/guidance.md';
+      const good = FACTORY_TEXTS[rel]!.replace('互不依赖的并行。', rule);
+      write(rel, good);
+      expect(guidanceTemplate()).toBe(good);
+      expect(issues).toEqual([]);
+    },
+  );
+
+  it.each(['主代理可直接修改相关代码。', '主代理禁止自行完成，但可直接修改相关代码。', '主代理直接编辑。', '主代理可以直接编辑文件并执行检查。', '立即派 Verify。', '派 RESEARCH。', '派 Implement。'])(
+    '拒绝绕过分工的指引 %s', (rule) => {
+      const rel = 'prompts/guidance.md';
+      const bad = FACTORY_TEXTS[rel]!.replace('互不依赖的并行。', rule);
+      write(rel, bad);
+      expect(guidanceTemplate()).toBe(FACTORY_TEXTS[rel]);
+      expect(renderGuidance(bad, new Set())).not.toContain(rule);
+      expect(issues.map((i) => i.target)).toEqual(['delegate:guidance']);
+    },
+  );
+
+  it('同角色同任务续用，换角色新开会话', () => {
+    const tool = delegateTool(BUILTIN_AGENTS);
+    for (const desc of [tool.description, tool.inputSchema.properties.conversation_id.description, DELEGATE_SEND_TOOL.description]) {
+      expect(desc).toContain('same role and task');
+      expect(desc).toContain('new role or unrelated task');
+    }
+  });
+
+  it('旧自做规则、缺职责和缺失指引均回退，用户文件保持原样', () => {
+    const rel = 'prompts/guidance.md';
+    const factory = readFactory(rel);
+    for (const bad of [factory.replace('【委派】', '自己做：几行改动'), factory.replace('独立审查', '检查'), factory.replace('定点核对', '阅读'), factory.replace('按方案执行', '先派 verify 再按方案执行')]) {
+      write(rel, bad);
+      expect(guidanceTemplate()).toBe(FACTORY_TEXTS[rel]);
+      expect(fs.readFileSync(path.join(tmp, rel), 'utf8')).toBe(bad);
+    }
+    fs.rmSync(path.join(tmp, rel));
+    expect(guidanceTemplate()).toBe(FACTORY_TEXTS[rel]);
+    expect(issues).toHaveLength(5);
+    expect(searchStreakReminder(3, 5)).toMatch(/3 轮、5 次.*停止自行探索.*阻塞/);
   });
 
   it('新版出厂文件里新增、本版本还不认识的分节整节忽略，覆盖仍生效且不上报', () => {
@@ -210,13 +251,54 @@ describe('委派指引', () => {
 });
 
 describe('加载器', () => {
+  it.each([
+    '如果检查失败，直接修改相关代码后重跑。',
+    '回归失败时改掉出问题的文件，再重新执行测试。',
+    '不要改源码，但可以修改相关文件。',
+  ])('verify 拒绝写入指令 %s', (rule) => {
+    const rel = 'prompts/agents/verify.md';
+    const bad = FACTORY_TEXTS[rel] + '\n' + rule;
+    write(rel, bad);
+    expect(agentPromptText('verify')).toBe(FACTORY_TEXTS[rel]);
+    expect(issues.map((i) => i.target)).toEqual(['agent:verify']);
+    expect(fs.readFileSync(path.join(tmp, rel), 'utf8')).toBe(bad);
+  });
+
+  it.each(['verify', 'research'] as const)('%s 禁止写入的定制保留，要求修改源码则回退并上报', (name) => {
+    const rel = 'prompts/agents/' + name + '.md';
+    const good = FACTORY_TEXTS[rel] + '\n不得直接编辑项目源文件。禁止在回归失败时改掉出问题的文件。交给 implement 修改相关代码。';
+    write(rel, good);
+    expect(agentPromptText(name)).toBe(good);
+    expect(issues).toEqual([]);
+    write(rel, good + '\n如果检查失败，直接编辑项目源文件后重跑。');
+    expect(agentPromptText(name)).toBe(FACTORY_TEXTS[rel]);
+    expect(issues.map((i) => i.target)).toEqual(['agent:' + name]);
+  });
+
+  it.each(['research', 'implement', 'verify'] as const)('%s 兼容定制保留，缺职责、损坏和缺失只回退当前角色', (name) => {
+    const rel = 'prompts/agents/' + name + '.md';
+    const custom = readFactory(rel) + '附加项目约定';
+    write(rel, custom);
+    expect(agentPromptText(name)).toBe(custom);
+    expect(issues).toEqual([]);
+    for (const bad of [custom.replace(/相对路径|自测|回归/g, ''), '\0']) {
+      write(rel, bad);
+      expect(agentPromptText(name)).toBe(FACTORY_TEXTS[rel]);
+      expect(fs.readFileSync(path.join(tmp, rel), 'utf8')).toBe(bad);
+    }
+    fs.rmSync(path.join(tmp, rel));
+    expect(agentPromptText(name)).toBe(FACTORY_TEXTS[rel]);
+    expect(issues.map((i) => i.target)).toEqual(Array(3).fill('agent:' + name));
+  });
+
   it('改了文件按 mtime 生效；内置智能体与系统提示词读的是当前内容', () => {
     const research = BUILTIN_AGENTS.find((a) => a.name === 'research')!;
     expect(research.prompt).toBe(FACTORY_TEXTS['prompts/agents/research.md']);
-    write('prompts/agents/research.md', 'new body\r\nsecond\r\n');
+    const custom = research.prompt + '\nnew body\nsecond';
+    write('prompts/agents/research.md', custom.replaceAll('\n', '\r\n'));
     write('prompts/system-notes.md', 'new notes\n');
-    expect(research.prompt).toBe('new body\nsecond');
-    expect(agentSystemPrompt(research)).toBe('new body\nsecond\n\nnew notes');
+    expect(research.prompt).toBe(custom);
+    expect(agentSystemPrompt(research)).toBe(custom + '\n\nnew notes');
     expect(issues).toEqual([]);
   });
 

@@ -23,13 +23,20 @@ export const WORK_PROMPT = {
   intent:
     '- 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。',
   planWithIntent:
-    '- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改跳过。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。',
+    '- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改可跳过计划。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。',
   planNoIntent:
-    '- 计划模式：凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改跳过。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再重新提交。',
+    '- 计划模式：凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改可跳过计划。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再重新提交。',
   planFormat: '- 方案格式：一句目标 → 改动清单表（改什么 / 为什么 / 代价）→ 细节 → 执行交接。',
   decision:
     '- 留档：当场用 record_decision 只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息，不记实现细节。一行一条，不嵌套、不单列标题。先记再写回复。',
 } as const;
+
+// renderGuidance 只按内置角色名选择分工段，磁盘同名覆盖不改变角色是否启用。
+const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
+
+export function enabledDelegateCoreAgents(disabled: readonly string[] = []): Set<string> {
+  return new Set(DELEGATE_CORE_AGENTS.filter(name => !disabled.includes(name)));
+}
 
 export interface SkillScope {
   cwd?: string;

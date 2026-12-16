@@ -3,13 +3,12 @@ import type { RunnerInit } from '../../claude/runner.js';
 import { baseClaudeHome } from '../../paths.js';
 import { sessionSendOkText, SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mcp.js';
-import { listAgents, resolveAgent } from '../../delegate/agents.js';
+import { resolveAgent } from '../../delegate/agents.js';
 import { sharedAgyBackend } from '../../delegate/agyAcp.js';
 import { type DelegateJobs } from '../../delegate/jobs.js';
 import { resolveRoute, routeDefaults, nextChainGroup, fallbackRoute, type RouteDeps } from '../../delegate/routes.js';
-import { guidanceTemplate } from '../../delegate/texts.js';
-import { readGlobalInjection } from '../../hello/global.js';
-import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
+import { bridgePromptParts } from '../../systemPrompt/runtime.js';
+import { joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { EngineCore } from '../kit/core.js';
 import { engineRpc, registerEngineMcp } from '../kit/mcpBridge.js';
 import { ccTool } from '../kit/toolNames.js';
@@ -28,22 +27,18 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
     cwd: init.cwd, configDir: baseClaudeHome(), disabled: init.disabledAgents?.('delegate') ?? [],
   });
   const skills = (): SkillScope => ({
-    ...scope(), pluginDir: init.pluginDir?.() ?? undefined,
+    cwd: init.cwd, configDir: baseClaudeHome(), pluginDir: init.pluginDir?.() ?? undefined,
     skillOverrides: init.flagSettings?.().skillOverrides as SkillScope['skillOverrides'],
   });
   const effectiveDeny = () => filterDisabledToolsForEngine(deny(), 'agy');
   // agy 使用固定内置 ask_question（ACP elicitation），宿主桥不暴露 AskUserQuestion。
   const bridgeDisabled = () => [...effectiveDeny(), 'AskUserQuestion'];
   const reply = (text: string, isError = false) => ({ content: [{ type: 'text' as const, text }], isError });
-  const bootPlanMode = core.config.permissionMode === 'plan';
-  const buildAppend = () => {
-    const enabled = new Set(listAgents(scope()).map(a => a.name));
-    return joinPromptSegments(assembleMainPrompt({
-      ...skills(), engine: 'agy', peer: init.peerPrompt?.() ?? peer, planMode: bootPlanMode,
-      global: readGlobalInjection('main'), report: '', caveman: init.cavemanLevel?.() ?? null,
-      intentTools: true, delegate: effectiveDeny().includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
-    }));
-  };
+  const permissionMode = core.config.permissionMode ?? 'auto';
+  const buildAppend = () => joinPromptSegments(bridgePromptParts({
+    ...skills(), engine: 'agy', peer: init.peerPrompt?.() ?? peer, permissionMode,
+    disabledTools: effectiveDeny(), disabledAgents: scope().disabled, caveman: init.cavemanLevel?.() ?? null,
+  }));
   const append = buildAppend();
   const names = visibleSkills(skills()).map(s => s.name);
   const bootProfile = {
@@ -112,6 +107,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
   return {
     ...registration,
     append,
+    promptPermissionMode: permissionMode,
     currentAppend: buildAppend,
     names,
     async tools() {

@@ -14,15 +14,13 @@ import { renderDecisions } from '../../claude/decisionStore.js';
 import { killTree, killTreeSync } from '../../claude/bin.js';
 import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
-import { listAgents } from '../../delegate/agents.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
 import { autoCompactConfigParam, CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
 import { MIN_CODEX_VERSION, N, SR, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
-import { guidanceTemplate } from '../../delegate/texts.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
-import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome } from '../../paths.js';
-import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
+import { bridgePromptParts } from '../../systemPrompt/runtime.js';
+import { joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { Json } from '../../transcript.js';
 import { staticEngineTools } from '../kit/catalog.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
@@ -291,13 +289,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   private renderPrompt(disabled: readonly string[] = this.effectiveDisabledTools()) {
     const peerPrompt = this.options.peerPrompt?.() ?? '';
-    const scope = this.skills();
-    const enabled = new Set(listAgents({ cwd: this.cwd, configDir: baseClaudeHome(),
-      disabled: this.options.disabledAgents?.('delegate') ?? [] }).map(a => a.name));
-    const segments = assembleMainPrompt({
-      ...scope, engine: 'codex', planMode: !disabled.includes('EnterPlanMode'), intentTools: true,
-      delegate: disabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
-      global: readGlobalInjection('main'), peer: peerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
+    const segments = bridgePromptParts({
+      ...this.skills(), engine: 'codex', peer: peerPrompt, caveman: this.options.cavemanLevel?.() ?? null,
+      disabledTools: disabled, disabledAgents: this.options.disabledAgents?.('delegate') ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');

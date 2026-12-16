@@ -1,6 +1,9 @@
 ---
 paths:
   - server/src/delegate/
+  - server/src/uiDesign/assets/SKILL.md
+  - server/src/uiDesign/assets/references/static-ui.md
+  - server/src/engine/kit/mcpBridge.ts
   - server/src/agentCommand.ts
   - server/src/agentApiCli.ts
   - server/src/browser/cli.ts
@@ -8,7 +11,11 @@ paths:
 
 ## 概要
 
-委派只负责拉起一个干活的代理，它内部怎么做（包括再派下级）不管。
+委派模式的分工由提示词约定，不新增工具拦截。主代理只思考、决策、编排和验收，小改和 UI 同样适用。原生模式沿用原流程。
+
+- 代码探索先派 research，逐项交回相对路径、起止行、关联和未知项。主代理只定点核对，缺证续派，独立定方案和功能、性能标准。implement 按方案实现并自测。verify 独立审查和实测回归，列明未测项，性能敏感时给出条件、规模、基线、目标和前后数据。主代理审关键 diff 与证据决定交付或整改。
+- texts.ts 的 renderGuidance 只拼启用角色，调研交接句要求 research 与 implement 同时启用。禁用不派，能力不足说明阻塞。agents.ts 的描述进入 MCP 动态列表，ui-design 的方向稿和样式实现也按分工执行。
+- Evolve 同步保留用户定制。guidanceTemplate 和 agentPromptText 校验分节、旧自做规则和对应职责关键词，不兼容、损坏或缺失时按文件回退出厂，通过既有 reporter 按版本去重提示，不写回用户文件。修改出厂提示词时同步 assets/prompts 和 texts.ts 常量。
 
 - 上下文只给干活所需的基本信息；主会话的编排类规则、记忆不带给子代理。
 - 瘦身是「减负不减能力」：影响能力的 skill / MCP / 工具保留，只去掉纯噪声（重复规则、坏 hooks、无头下无意义的交互/定时/推送类）；能力类改按需加载而不是删。

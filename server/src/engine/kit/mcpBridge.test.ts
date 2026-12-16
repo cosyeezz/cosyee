@@ -51,7 +51,7 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     const description = (items: Json[]) => items.find((t) => t.name === name)!.inputSchema.properties.agent.description;
     expect(description(tools)).not.toContain('- research:');
     const params = { name, arguments: { agent: 'research', task: 'test' } };
-    expect((await rpc('tools/call', params)).error.code).toBe(-32602);
+    expect((await rpc('tools/call', params)).error).toMatchObject({ code: -32602, message: expect.stringContaining('Report the blocker') });
     profile.disabledAgents.delegate = ['verify'];
     expect(description(await list())).toContain('- research:');
     expect((await rpc('tools/call', params)).result.content[0].text).toBe('ok');

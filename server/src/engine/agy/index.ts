@@ -107,6 +107,11 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.jobs = opts.delegateJobs ?? new DelegateJobs({ onEvents: events => events.forEach(e => this.pushExternal(e)) });
   }
 
+  /** 桥启动后切换权限不会替换已发送的系统提示。 */
+  get promptPermissionMode() {
+    return this.mcp?.promptPermissionMode ?? this.config.permissionMode;
+  }
+
   private effectiveDeny(list: readonly string[] = this.deny): string[] {
     return filterDisabledToolsForEngine(list, 'agy');
   }

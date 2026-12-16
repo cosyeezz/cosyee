@@ -95,7 +95,7 @@ import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
+import { agyCaps, AgyEngine, createAgyEngine } from '../engine/agy/index.js';
 import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
 import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
 import { resolveCodexInfo } from '../delegate/codex.js';
@@ -108,10 +108,11 @@ import { isEngineId } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
 import type { SessionEngines } from '../engine/sessionEngines.js';
-import { type AgentDefaults, type DrainReason, isDenied, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
+import { type AgentDefaults, type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
-import { assembleMainPrompt } from '../systemPrompt/assemble.js';
+import { bridgePromptParts } from '../systemPrompt/runtime.js';
+import { assembleMainPrompt, enabledDelegateCoreAgents } from '../systemPrompt/assemble.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 import { readGlobalInjection } from '../hello/global.js';
 
@@ -3796,17 +3797,28 @@ export class Manager {
    */
   appPromptParts(id: string): PromptSegment[] {
     const profile = this.profileOf(id);
-    const planMode = !isDenied(this.toolFlagSettings(id), 'EnterPlanMode');
-    let delegate: { enabled: ReadonlySet<string>; template: string } | null = null;
-    if (profile.subagents.mode !== 'native') {
-      const disabled = new Set(profile.disabledAgents.delegate ?? []);
-      const core = ['research', 'verify', 'implement'].filter((n) => !disabled.has(n));
-      delegate = { enabled: new Set(core), template: guidanceTemplate() };
+    const runner = this.runners.get(id);
+    const engine = runner?.engine ?? this.engineIdOf(id);
+    const disabledTools = this.denyForSession(id, profile, engine);
+    const disabledAgents = profile.disabledAgents.delegate ?? [];
+    if (engine !== 'claude') {
+      const cwd = runner?.cwd ?? this.cwdOf.get(id);
+      return bridgePromptParts({
+        engine, cwd, disabledTools, disabledAgents,
+        permissionMode: runner instanceof AgyEngine
+          ? runner.promptPermissionMode
+          : (runner?.config ?? this.configs?.get(id))?.permissionMode,
+        pluginDir: this.pluginDir?.() ?? undefined, skillOverrides: this.skillModes(id, cwd ?? null),
+        peer: this.peerPromptOf(id), caveman: this.cavemanLevel?.() ?? null,
+      });
     }
+    const { effective } = this.effectiveSubagentOf(profile);
     return assembleMainPrompt({
-      planMode,
+      planMode: !disabledTools.includes('EnterPlanMode'),
       intentTools: true,
-      delegate,
+      delegate: effective === 'delegate'
+        ? { enabled: enabledDelegateCoreAgents(disabledAgents), template: guidanceTemplate() }
+        : null,
       global: readGlobalInjection('main'),
       caveman: this.cavemanLevel?.() ?? null,
       peer: this.peerPromptOf(id),
@@ -4458,6 +4470,10 @@ export class Manager {
     const engine = engineOverride ?? this.runners.get(sessionId)?.engine ?? this.engineIdOf(sessionId);
     const known = this.knownToolsSetForSession(sessionId, engine);
     const tools = filterDisabledToolsForEngine(prof.disabledTools, engine, known);
+    // delegate 在通用工具表中锁定，但旧快照显式停用它时，Claude 仍须据此退回 native。
+    if (engine === 'claude' && prof.disabledTools.includes(DELEGATE_TOOL_NAME) && !tools.includes(DELEGATE_TOOL_NAME)) {
+      tools.push(DELEGATE_TOOL_NAME);
+    }
     const list = engine === 'claude'
       ? [...tools, ...prof.disabledAgents.native.map((a) => `Agent(${a})`)]
       : [...tools];

@@ -15,14 +15,13 @@ import { renderDecisions } from '../../claude/decisionStore.js';
 import type { RunnerInit } from '../../claude/runner.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { stripInheritedIdentity } from '../../delegate/backend.js';
-import { listAgents } from '../../delegate/agents.js';
 import { piSpawnSpec, resolvePiInfo } from '../../delegate/pi.js';
 import { PiRpcProcess } from '../../delegate/piRpc.js';
-import { guidanceTemplate } from '../../delegate/texts.js';
 import { PiUsageAdapter } from '../../delegate/usage/piUsage.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome, cosyeeHome } from '../../paths.js';
-import { assembleMainPrompt, joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
+import { bridgePromptParts } from '../../systemPrompt/runtime.js';
+import { joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { Json } from '../../transcript.js';
 import { hostBridgeTools } from '../kit/catalog.js';
 import { EngineCore, type Delivery } from '../kit/core.js';
@@ -194,14 +193,9 @@ export class PiEngine extends EngineCore implements MainEngine {
   }
 
   private buildPrompt(peerPrompt: string) {
-    const scope = this.skills();
-    const disabled = this.effectiveDisabled();
-    const enabled = new Set(listAgents({ cwd: this.cwd, configDir: baseClaudeHome(),
-      disabled: this.options.disabledAgents?.('delegate') ?? [] }).map(a => a.name));
-    const segments = assembleMainPrompt({
-      ...scope, engine: 'pi', planMode: !disabled.includes('EnterPlanMode'), intentTools: true,
-      delegate: disabled.includes('mcp__cosyee__delegate') ? null : { enabled, template: guidanceTemplate() },
-      global: readGlobalInjection('main'), peer: peerPrompt, report: '', caveman: this.options.cavemanLevel?.() ?? null,
+    const segments = bridgePromptParts({
+      ...this.skills(), engine: 'pi', peer: peerPrompt, caveman: this.options.cavemanLevel?.() ?? null,
+      disabledTools: this.effectiveDisabled(), disabledAgents: this.options.disabledAgents?.('delegate') ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');

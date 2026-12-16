@@ -1,6 +1,17 @@
 import { DELEGATE_BACKEND_IDS, type PromptSegment } from '@cosyee/shared';
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Manager } from '../claude/manager.js';
+import * as bin from '../claude/bin.js';
+import { Runner, type RunnerInit } from '../claude/runner.js';
+import { bridge } from '../engine/agy/bridge.js';
+import { PiEngine } from '../engine/pi/index.js';
+import { CodexEngine } from '../engine/codex/index.js';
+import { AgyEngine } from '../engine/agy/index.js';
+import { describe, expect, it, vi } from 'vitest';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
+import { DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
 import { FACTORY_TEXTS } from '../delegate/texts.js';
 import { assembleMainPrompt, joinPromptSegments } from './assemble.js';
 import { delegateChannelNote } from './delegate.js';
@@ -13,6 +24,121 @@ import {
 } from './preview.js';
 
 describe('mainPromptPreview', () => {
+  function fixture(engine: string, disabledTools: string[], available = true, mode = 'delegate') {
+    const subagents = { mode, delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
+    const disabledAgents = { delegate: ['verify'], native: [] };
+    const delegateBackends = { claude: { id: 'claude', available: () => available } };
+    const manager = new Manager({
+      skills: { get: () => ({ 'preview-sample': 'on' }) },
+      dots: {}, engines: { get: () => ({ engine }) }, evolve: { enabled: false }, delegateBackends,
+      toolProfiles: { resolve: () => 'test', get: () => ({ disabledTools, disabledAgents, subagents }) },
+    } as never);
+    const init = {
+      sessionId: 'test', config: { model: 'sonnet', effort: 'medium' }, hooks: {}, isNew: true,
+      delegateBackends, subagents: () => subagents, disabledAgents: () => disabledAgents.delegate,
+      flagSettings: () => manager['toolFlagSettings']('test'),
+    } as unknown as RunnerInit;
+    const preview = () => mainPromptPreview({ appPromptParts: id => manager.appPromptParts(id) }, 'test').segments;
+    return { manager, init, preview };
+  }
+
+  it.each([
+    ['delegate', true, false, true],
+    ['delegate', true, true, false],
+    ['delegate', false, false, false],
+    ['native', true, false, false],
+  ] as const)('Claude 模式 %s、可用 %s、停用 %s 与启动参数一致', (mode, available, disabled, expected) => {
+    const deny = disabled ? ['mcp__cosyee__delegate'] : [];
+    const { init, preview } = fixture('claude', deny, available, mode);
+    const runner = new Runner({ ...init, cwd: process.cwd(), claudePath: 'claude.exe' });
+    // 走完 Runner.start 的模式选择和参数构造，在创建子进程前截获实参。
+    let args: string[] = [];
+    const spawn = vi.spyOn(bin, 'spawnSpec').mockImplementation((_, argv) => {
+      args = argv;
+      throw new Error('capture argv');
+    });
+    const api = vi.spyOn(bin, 'apiFlagEnv').mockReturnValue(null);
+    try {
+      expect(() => runner.start()).toThrow('capture argv');
+    } finally {
+      api.mockRestore();
+      spawn.mockRestore();
+    }
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]!);
+    expect(new Set(settings.permissions.deny)).toEqual(new Set(expected ? NATIVE_SUBAGENT_TOOLS : DELEGATE_TOOL_NAMES));
+    const segments = preview();
+    expect(segments.filter(s => s.id === 'main:delegate')).toHaveLength(expected ? 1 : 0);
+    const text = args[args.indexOf('--append-system-prompt') + 1]!;
+    expect(joinPromptSegments(segments)).toBe(text);
+    if (!expected) expect(text).not.toContain('委派规则仍适用');
+  });
+
+  it.each(['auto', 'plan', undefined] as const)('agy 从 %s 切换权限后预览仍按启动权限拼装', permissionMode => {
+    const { manager, init, preview } = fixture('agy', []);
+    init.cwd = process.cwd();
+    init.config = { ...init.config, permissionMode };
+    const engine = new AgyEngine(init, { agyPath: '', accountDir: null, onNativeId: () => {} });
+    const registration = bridge(engine, init, engine['jobs'], () => [], '');
+    engine['mcp'] = registration;
+    manager['runners'].set('test', engine);
+    try {
+      expect(registration.append.includes('计划模式：')).toBe(permissionMode === 'plan');
+      expect(joinPromptSegments(preview())).toBe(registration.append);
+      const next = permissionMode === 'plan' ? 'auto' : 'plan';
+      engine.setConfig({ ...engine.config, permissionMode: next });
+      expect(engine.config.permissionMode).toBe(next);
+      expect(registration.currentAppend()).toBe(registration.append);
+      expect(joinPromptSegments(preview())).toBe(registration.append);
+    } finally {
+      registration.dispose();
+    }
+  });
+
+  it.each(['pi', 'codex', 'agy'] as const)('%s 预览与引擎生成的应用段一致', engine => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-preview-'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', cwd);
+    try {
+      const project = path.join(cwd, 'project');
+      fs.mkdirSync(project);
+      fs.writeFileSync(path.join(project, 'CLAUDE.md'), '项目指令');
+      const { manager, init, preview } = fixture(engine, [], false, 'native');
+      const skill = path.join(project, '.claude', 'skills', 'preview-sample');
+      fs.mkdirSync(skill, { recursive: true });
+      fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\ndescription: 测试技能\n---\n正文');
+      init.flagSettings = () => ({ ...manager['toolFlagSettings']('test'), skillOverrides: { 'preview-sample': 'on' } });
+      init.cwd = project;
+      manager['cwdOf'].set('test', project);
+      const scan = vi.spyOn(fs, 'readdirSync');
+      let segments;
+      try {
+        segments = preview();
+        expect(scan.mock.calls.map(([dir]) => path.basename(String(dir)))).not.toContain('agents');
+      } finally {
+        scan.mockRestore();
+      }
+      expect(segments.at(-1)?.id).toBe('main:engine');
+      expect(segments.at(-1)?.text).toContain('preview-sample 测试技能');
+      expect(segments.find(s => s.id === 'main:work')!.text.includes('计划模式：')).toBe(engine !== 'agy');
+      expect(segments.some(s => s.id === 'main:report')).toBe(false);
+      const guidance = segments.find(s => s.id === 'main:delegate')!.text;
+      expect(guidance).toContain(engine === 'agy' ? 'mcp_cosyee_delegate' : 'mcp__cosyee__delegate');
+      expect(guidance).not.toContain('verify');
+      const text = joinPromptSegments(segments);
+      if (engine === 'agy') {
+        const registration = bridge(init as never, init, {} as never, () => [], '');
+        try { expect(registration.append).toBe(text); } finally { registration.dispose(); }
+      } else {
+        const actual = engine === 'pi'
+          ? new PiEngine(init, { sessionFile: path.join(cwd, 'session.json') } as never)['prompt']()
+          : new CodexEngine(init, {} as never)['renderPrompt']();
+        expect(actual).toBe([text, '项目指令'].join('\n\n'));
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('segments 与 appPromptParts 逐段一致，并按段附 target', () => {
     const raw: PromptSegment[] = assembleMainPrompt({
       planMode: true,
@@ -92,11 +218,10 @@ describe('mainPromptPreview', () => {
 });
 
 describe('delegatePromptPreview', () => {
-  const research = BUILTIN_AGENTS.find((a) => a.name === 'research')!;
-  const implement = BUILTIN_AGENTS.find((a) => a.name === 'implement')!;
+  const roles = BUILTIN_AGENTS.filter(a => ['research', 'verify', 'implement'].includes(a.name));
 
   it('一致性：去掉 sub:backend 段后用 joinPromptSegments 拼接与 agentSystemPrompt 完全一致', () => {
-    for (const agent of [research, implement]) {
+    for (const agent of roles) {
       for (const cli of [null, '/tmp/cosyee-evolve']) {
         for (const backend of ['claude', 'agy', 'codebuddy']) {
           const preview = delegatePromptPreview(
@@ -109,6 +234,11 @@ describe('delegatePromptPreview', () => {
             agent.name,
           );
           const withoutBackend = preview.segments.filter((s) => s.id !== 'sub:backend');
+          expect(withoutBackend.filter(s => s.id === 'sub:agent').map(s => s.text)).toEqual([agent.prompt.trim()]);
+          expect(withoutBackend.some(s => s.id.startsWith('main:'))).toBe(false);
+          for (const other of roles) {
+            if (other !== agent) expect(joinPromptSegments(withoutBackend)).not.toContain(other.prompt.trim());
+          }
           expect(joinPromptSegments(withoutBackend)).toBe(agentSystemPrompt(agent, cli));
         }
       }

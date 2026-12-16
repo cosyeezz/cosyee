@@ -68,6 +68,12 @@ describe('内置 cosyee:ui-design', () => {
     expect(w).toContain("exec 'C:/App/app.exe' 'C:/p/ui.mjs' \"$@\"");
   });
 
+  it('委派模式的小改也按角色分工，原生模式保持原流程', () => {
+    const text = uiDesignSkillMarkdown();
+    expect(text).toMatch(/仅委派模式.*几行小改.*原生模式/);
+    expect(text).not.toMatch(/主会话自己完成|小改除外|自己收尾|可自己跑/);
+  });
+
   it('品牌词：SKILL.md、references 与脚本不出现品牌名（允许机器标识）', () => {
     expect(stripAllowed(uiDesignSkillMarkdown())).not.toMatch(FORBIDDEN);
     const root = assetDir('uiDesign')!;

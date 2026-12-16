@@ -166,7 +166,7 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
   const agent = msg.params.arguments?.agent;
   if (name === 'delegate' && typeof agent === 'string' &&
       profile.disabledAgents.delegate.some((a) => a.toLowerCase() === agent.trim().toLowerCase())) {
-    return error(-32602, 'Agent disabled');
+    return error(-32602, 'Agent disabled. Do not dispatch to disabled agents. Report the blocker if a required capability is unavailable.');
   }
   const params = { ...msg.params, name };
   if (name === 'delegate' && session.delegates.length) {
