@@ -55,5 +55,3 @@ section{padding-block:var(--sp-4);border-top:1px solid var(--border)}
  .new .upload .ui-btn{margin:0}
  .new .upload .ui-btn:last-child{grid-column:1/-1}
 }
-
-

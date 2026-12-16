@@ -44,7 +44,7 @@ describe('designSystem/tokens', () => {
     );
     expect(darkVars['--bg']).toBe('#1b1916');
     expect(darkVars['--fs-md']).toBe('14px');
-    expect(darkVars['--ui-btn-md-radius']).toBe('var(--r-sm)');
+    expect(darkVars['--ui-btn-md-radius']).toBe('var(--r-pill)');
     expect(darkVars.colorScheme).toBe('dark');
 
     const lightVars = designVars(

@@ -34,7 +34,7 @@
 - 字号：`--fs-3xs`=10.5px、`--fs-2xs`=11px、`--fs-xs`=12px、`--fs-sm`=13px、`--fs-md`=14px、`--fs-lg`=16px、`--fs-xl`=20px
 - 圆角：`--r-xs`=4px、`--r-sm`=6px、`--r-md`=10px、`--r-lg`=14px、`--r-xl`=20px、`--r-pill`=999px
 - 间距：`--sp-1`=4px、`--sp-2`=8px、`--sp-3`=12px、`--sp-4`=16px、`--sp-5`=24px、`--sp-6`=32px
-- 控件高度：`--ctl-xs`=22px、`--ctl-sm`=24px、`--ctl-md`=28px、`--ctl-lg`=32px、`--ctl-xl`=36px
+- 控件高度：`--ctl-xs`=20px、`--ctl-sm`=24px、`--ctl-md`=28px、`--ctl-lg`=32px、`--ctl-xl`=36px
 - 断点：compact ≥ 0px、medium ≥ 600px、expanded ≥ 1024px
 - 预设尺寸（shot/check 默认宽度）：390 / 340 / 768 / 1280
 

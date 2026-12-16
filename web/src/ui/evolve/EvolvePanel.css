@@ -377,7 +377,7 @@
 .cz-evolve-actions__k { font-size: 11px; color: var(--text-3); }
 .cz-evolve-chips { display: inline-flex; gap: 3px; flex-wrap: wrap; }
 .cz-evolve-chip {
-  height: 22px;
+  height: var(--ctl-xs);
   padding: 0 8px;
   border: 1px solid var(--border);
   border-radius: 999px;
