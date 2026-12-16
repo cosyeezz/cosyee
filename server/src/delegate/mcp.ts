@@ -107,6 +107,10 @@ export const DELEGATE_TOOL_BASE = {
       description: { type: 'string', description: 'Short 3-6 word label shown in the UI' },
       prompt: { type: 'string', description: 'Complete, self-contained instructions: the goal, the relevant files and any not to touch, acceptance criteria, and what to report back' },
       agent: { type: 'string', description: AGENT_DESC_LISTED },
+      account_id: {
+        type: 'string',
+        description: 'Optional for a new local task only. Pick an account_id listed for this agent by delegate_agents. Waits if busy and never switches accounts during this run. Omit for automatic selection.',
+      },
       conversation_id: { type: 'string', description: 'Continue an earlier delegate conversation for the same task (preferred over a new delegate call). Leave it out only for an unrelated new task' },
       run_in_background: { type: 'boolean', description: 'Default true: return at once and get notified when the task finishes. false blocks until it is done' },
       cwd: {
@@ -211,7 +215,7 @@ export const DELEGATE_RESULT_TOOL = {
 
 export const DELEGATE_AGENTS_TOOL = {
   name: 'delegate_agents',
-  description: 'List the agents delegate can run and what each one is for. Optional query filters by name or description.',
+  description: 'List agents and their local account IDs, known quota limits and active/max runs. Optional query filters by agent name or description.',
   inputSchema: {
     type: 'object',
     properties: {

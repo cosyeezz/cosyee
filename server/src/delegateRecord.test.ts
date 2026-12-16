@@ -208,6 +208,7 @@ describe('DelegateRecorder', () => {
           agent: 'general-purpose',
           background: true,
           state: 'running' as const,
+          requestedAccountId: 'second',
           startedAt: 1000,
         },
       ],

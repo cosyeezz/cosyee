@@ -811,6 +811,8 @@ interface StaleInfo {
 
 /** 一次运行（一代）：start 到 endGen / stopJob 之间。续跑会开新的一代，旧的一代的残余回调靠它识别并忽略 */
 interface Gen {
+  /** 本次新委派指定的账号。自动恢复时保留，主动续聊分配新 Gen 时清除。 */
+  requestedAccountId?: string;
   done: Promise<Outcome>;
   resolve: (o: Outcome) => void;
   /** 本次运行在运行监控中的任务 id（toolUseId 优先，缺省退回 conversationId） */
@@ -1585,8 +1587,22 @@ export class DelegateJobs {
     job.progress = this.mkProgress(job.toolUseId, '');
     const promptToSend = hasSession ? RESTART_RESUME_PROMPT : pj.prompt!;
     const wasForeground = !pj.background || pj.wasForeground === true;
+    let routed: DelegateRouteChoice | undefined;
+    if (pj.requestedAccountId) {
+      const choice = ctx.route?.(job.agent.name) ?? null;
+      if (!choice?.route || choice.route.group !== pj.route?.group ||
+          (hasSession && (rec?.accountId !== pj.requestedAccountId || rec.backend !== choice.backend.id))) {
+        this.markRestartInterrupted(job, pj);
+        this.schedulePersist(true);
+        this.changed();
+        return;
+      }
+      routed = { ...choice, accountId: pj.requestedAccountId };
+    }
     this.start(job, promptToSend, ctx, {
       background: true,
+      requestedAccountId: pj.requestedAccountId,
+      routed,
       fromRestart: true,
       wasForeground,
       originalPrompt: pj.prompt ?? '',
@@ -1651,7 +1667,7 @@ export class DelegateJobs {
         turnText: '',
         cur: null,
         steered: new WeakSet(),
-        gen: newGen(),
+        gen: { ...newGen(), requestedAccountId: pj.requestedAccountId },
         loopP: Promise.resolve(),
         maxTimer: null,
         tailTimer: null,
@@ -1727,6 +1743,7 @@ export class DelegateJobs {
       ...(j.cwd ? { cwd: j.cwd } : {}),
       ...(j.cwdExplicit ? { cwdExplicit: true } : {}),
       ...(j.persistedRoute !== null ? { route: j.persistedRoute } : {}),
+      ...(j.gen.requestedAccountId ? { requestedAccountId: j.gen.requestedAccountId } : {}),
       ...(j.skillNames.length ? { skills: j.skillNames } : {}),
       ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
       ...(j.wasForeground ? { wasForeground: true } : {}),
@@ -1804,7 +1821,53 @@ export class DelegateJobs {
 
   private toolAgents(a: Json, ctx: DelegateCtx): Json {
     if (a.query !== undefined && typeof a.query !== 'string') return toolError('参数错误：query 必须是字符串');
-    return toolText(formatAgentList(listAgents(ctx.agents), a.query));
+    return toolText(formatAgentList(listAgents(ctx.agents), a.query, (agent) => {
+      if (agent.remote || !ctx.route) return '';
+      const choice = ctx.route(agent.name);
+      if (!choice?.route || choice.backend.id === 'remote') return '';
+      const { group } = choice.route;
+      const family = familyForGroup(group);
+      const ids = this.routeAccountIds(ctx, choice.route);
+      const rows: string[] = [];
+      for (const id of ids) {
+        const check = this.selectAccount(ctx, agent, choice, id, ids);
+        if ('error' in check && !check.quota) continue;
+        const active = this.limiter.activeCount(accountLimiterKey(family, id));
+        const limit = this.slotLimitFor(ctx, family, id);
+        const status = 'error' in check ? `不可选，${check.error}` : '剩余额度未知';
+        rows.push(`account_id=${JSON.stringify(id)}（${status}，并发 ${active}/${limit}）`);
+      }
+      return `\n  ${groupLabel(group)} · ${rows.join('，') || '无可选账号'}`;
+    }));
+  }
+
+  private routeAccountIds(ctx: DelegateCtx, route: SubagentRoute): Set<string> {
+    const deps = ctx.routeDeps ?? this.o.routeDeps;
+    const ids = deps?.accountsForGroup?.(route.group) ?? ['default'];
+    return new Set(ids.filter(id => id && (!route.pinAccount || id === route.pinAccount)));
+  }
+
+  /** 列表和执行共用校验。只读取本地登录状态、模型缓存和额度记忆。 */
+  private selectAccount(
+    ctx: DelegateCtx, agent: DelegateAgent, choice: DelegateRouteChoice | null, id: string, ids?: Set<string>,
+  ): DelegateRouteChoice | { error: string; quota?: boolean } {
+    if (agent.remote || choice?.backend.id === 'remote') return { error: '远端委派不支持 account_id' };
+    if (!choice?.route) return { error: '当前没有可用的本地委派路线' };
+    const { route, backend } = choice;
+    if (!(ids ?? this.routeAccountIds(ctx, route)).has(id)) {
+      return { error: `该账号不在当前 ${groupLabel(route.group)} 路线内，请用 delegate_agents 查看可选账号` };
+    }
+    const availability = backend.accountAvailability?.(id) ?? backend.availability?.() ?? { ok: backend.available() };
+    if (!availability.ok) return { error: availability.reason || '账号未登录或不可用' };
+    const deps = this.effectiveRouteDeps(ctx, this.o.quota ?? delegateQuota);
+    const selected = this.updateRoutedAccount(choice, agent.name, id, route, deps)!;
+    const accountDefaults = selected.defaults.agents?.[agent.name] ?? selected.defaults;
+    if (route.model && !accountDefaults.model) return { error: `账号不支持模型 ${route.model}` };
+    const model = runDefaults(agent, backend.id, selected.defaults, false).resolvedDefaults?.model ?? null;
+    const ref = { backend: backend.id, accountId: id, model };
+    const blocked = deps?.quota ? deps.quota(ref) : (this.o.quota ?? delegateQuota).check(ref);
+    if (blocked) return { error: blocked.reason, quota: true };
+    return selected;
   }
 
   /** 判断一个已有会话在当前 ctx 下是否允许在计划模式运行（内置 Explore / Plan / research / verify） */
@@ -1883,6 +1946,11 @@ export class DelegateJobs {
     const requestedSkills: string[] = a.skills ?? [];
     const noAutoSkills = a.no_auto_skills === true;
     const cid: string | undefined = a.conversation_id;
+    if (a.account_id !== undefined && (typeof a.account_id !== 'string' || !a.account_id.trim())) {
+      return toolError('参数错误：account_id 必须是非空字符串');
+    }
+    const requestedAccountId: string | undefined = a.account_id?.trim();
+    if (requestedAccountId && cid) return toolError('参数错误：account_id 只能用于新建本地委派，不能用于续聊');
     const description: string = a.description ?? '';
     // 只有新任务才能指定目录；续聊沿用会话原来的目录
     if (a.cwd !== undefined && cid) return toolError('参数错误：cwd 只能用于新建委派，续聊请沿用原目录（开新会话才能换目录）');
@@ -1967,6 +2035,11 @@ export class DelegateJobs {
       // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
       const requestedCwd = typeof a.cwd === 'string' ? normalizeDir(a.cwd.trim()) : null;
       chosenRoute = ctx.route?.(chosen.name) ?? null;
+      if (requestedAccountId) {
+        const selected = this.selectAccount(ctx, chosen, chosenRoute, requestedAccountId);
+        if ('error' in selected) return toolError(`account_id=${requestedAccountId}：${selected.error}`);
+        chosenRoute = selected;
+      }
       const isRemoteTarget = (chosenRoute?.backend.id ?? ctx.backend.id) === 'remote';
       if (requestedCwd && !isRemoteTarget && !isExistingDir(requestedCwd)) {
         return toolError(`参数错误：工作目录不可用：${requestedCwd}`);
@@ -2002,7 +2075,7 @@ export class DelegateJobs {
       !job.agent.remote &&
       !allowedInPlanMode(job.agent) &&
       this.jobs.some((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
-    const gen = this.start(job, a.prompt, ctx, { background: bg, ...(chosenRoute !== undefined ? { routed: chosenRoute } : {}) });
+    const gen = this.start(job, a.prompt, ctx, { background: bg, requestedAccountId, routed: chosenRoute });
     if (!cid) {
       this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, a.prompt, job.agent.name, job.conversationId);
     }
@@ -2325,6 +2398,7 @@ export class DelegateJobs {
       initialState?: 'running' | 'resuming';
       attach?: boolean;
       routed?: DelegateRouteChoice | null;
+      requestedAccountId?: string;
       /** 续接消息（delegate_send）：首条也作为用户消息显示 */
       userVisible?: boolean;
     },
@@ -2341,6 +2415,7 @@ export class DelegateJobs {
         ? (initialRouted?.backend.id ?? ctx.backend.id)
         : (rec?.backend ?? ctx.backend.id);
     const gen = newGen(jobId, initialBackend, prompt);
+    gen.requestedAccountId = o.requestedAccountId;
     if (o.attach) gen.attach = true;
     if (isNewSession) {
       gen.initialRouted = initialRouted;
@@ -2516,7 +2591,9 @@ export class DelegateJobs {
         const deps = ctx ? this.effectiveRouteDeps(ctx, this.o.quota ?? delegateQuota) : undefined;
         // 续接只等原账号；新会话且无 pinAccount 时按同账号类型（group）候选顺序寻找空位，满额自动换号
         let candidates: string[] = [];
-        if (isResume) {
+        if (gen.requestedAccountId) {
+          candidates = [gen.requestedAccountId];
+        } else if (isResume) {
           candidates = [initialAccountId];
         } else if (routed0?.route?.pinAccount) {
           candidates = [routed0.route.pinAccount];
@@ -2545,7 +2622,9 @@ export class DelegateJobs {
           job.slotAbort = ac;
           const running = keys.reduce((sum, k) => sum + this.limiter.activeCount(k), 0);
           const label = group ? groupLabel(group) : backendId;
-          const note = QUEUED_NOTE_ACCOUNT(label, running);
+          const note = gen.requestedAccountId
+            ? `排队中：指定账号 ${gen.requestedAccountId} 已达同时运行上限（${running} 个在运行）`
+            : QUEUED_NOTE_ACCOUNT(label, running);
           job.queuedNote = note;
           job.tail = note;
           this.changed();
@@ -2617,6 +2696,13 @@ export class DelegateJobs {
         this.changed();
       }
       job.queuedNote = null;
+      // 排队或自动恢复期间账号可能被移除、登出或耗尽额度。仍按派发时的路线检查。
+      if (gen.requestedAccountId && job.ctx) {
+        const choice = gen.initialRouted ?? job.ctx.route?.(job.agent.name) ?? null;
+        const checked = this.selectAccount(job.ctx, job.agent, choice, gen.requestedAccountId);
+        if ('error' in checked) throw new Error(`account_id=${gen.requestedAccountId}：${checked.error}`);
+        if (gen.hasInitialRouted) gen.initialRouted = checked;
+      }
       if (!remoteMachine) {
         job.maxTimer = setTimeout(() => this.stopJob(job, 'timeout'), this.maxJobMs);
         job.maxTimer.unref?.();
@@ -3150,7 +3236,7 @@ export class DelegateJobs {
       const quota = this.o.quota ?? delegateQuota;
 
       // 续接前检查原账号是否已移除、未登录或额度用完；是则按同一规则选新账号并迁移后续接
-      if (!isNewSession && rec?.sessionId && !this.o.run) {
+      if (!gen.requestedAccountId && !isNewSession && rec?.sessionId && !this.o.run) {
         const origRunner =
           rec.backend === (routed?.backend ?? ctx.backend).id
             ? (routed?.backend ?? ctx.backend)
@@ -3449,7 +3535,7 @@ export class DelegateJobs {
               } catch { /* ignore */ }
               this.markRunning(job, gen);
               emitRoute();
-              this.recordBackendSession(job, backendSessionId, accountId, activeBackendId, activeGroup);
+              this.recordBackendSession(job, backendSessionId, accountId ?? gen.requestedAccountId, activeBackendId, activeGroup);
             },
             onUpdate: (u: Json) => {
               if (!this.live(job, gen)) return;
@@ -3830,6 +3916,7 @@ export class DelegateJobs {
 
           // 2) quota / auth / transient 重试 3 次仍失败 → 同类型换账号（remote 无账号体系，跳过）
           if (
+            !gen.requestedAccountId &&
             activeBackendId !== 'remote' &&
             activeGroup &&
             (effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit')
@@ -3886,7 +3973,7 @@ export class DelegateJobs {
             effectiveKind !== 'cancelled' &&
             !ctl.signal.aborted &&
             msg !== '已取消';
-          if (startFailed && !usedAccountDefault) {
+          if (!gen.requestedAccountId && startFailed && !usedAccountDefault) {
             const failed = { backend: activeBackendId, accountId: failedAccId, model: tried.model };
             const ranOwn = routed?.own ?? !skipped;
             if (activeGroup) chainFailed.push({ group: activeGroup, own: ranOwn });
@@ -3925,7 +4012,7 @@ export class DelegateJobs {
           // 任务中途失败（已有输出 / 工具调用后断掉）且同类型账号都失效：路线链配了备选时不跨类型，按「账号中途失效」结束
           let stale: StaleInfo | undefined;
           const accountClass = effectiveKind === 'quota' || effectiveKind === 'auth' || effectiveKind === 'transient' || effectiveKind === 'rate_limit';
-          if (!startFailed && activeBackendId !== 'remote' && activeGroup && accountClass) {
+          if (!gen.requestedAccountId && !startFailed && activeBackendId !== 'remote' && activeGroup && accountClass) {
             const info = ctx.chainInfo?.(job.agent.name, activeGroup) ?? null;
             if (info?.hasChain) {
               const accounts = [...failedAccounts.entries()];

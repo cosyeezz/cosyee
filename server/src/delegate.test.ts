@@ -148,6 +148,8 @@ describe('CosyeeMcp', () => {
     expect(props).toHaveProperty('agent');
     expect(props).toHaveProperty('run_in_background');
     expect(props).toHaveProperty('no_auto_skills');
+    expect(props.account_id.type).toBe('string');
+    expect(byName.get('delegate_send')!.inputSchema.properties).not.toHaveProperty('account_id');
     expect(props).not.toHaveProperty('model');
     expect(props).not.toHaveProperty('effort');
 
@@ -888,6 +890,132 @@ describe('DelegateJobs', () => {
     await tick();
     expect(s.calls.length).toBe(2);
     expect(s.jobs.list().find((j) => j.conversationId === j3!.conversationId)!.state).toBe('stopped');
+  });
+
+  describe('新委派指定 account_id', () => {
+    function fixture() {
+      const f = fakeRun();
+      const offline = new Set(['offline']);
+      const exhausted = new Set(['blocked']);
+      const backend: DelegateBackend = {
+        ...makeFakeBackend(f.run), id: 'codex',
+        accountAvailability: id => offline.has(id) ? { ok: false, reason: '未登录' } : { ok: true },
+      };
+      const fallbackRoute = vi.fn(() => null);
+      const migrate = vi.fn(async () => ({ ok: true as const, sessionId: 'migrated' }));
+      const limiter = new WorkspaceLimiter(1);
+      const jobs = new DelegateJobs({ git: noGit, limiter, migrate, tailThrottleMs: 0 });
+      const context = makeCtx({
+        backend, fallbackRoute, maxRuns: () => 1,
+        routeDeps: {
+          backendFor: () => backend,
+          accountsForGroup: () => ['first', 'second', 'offline', 'blocked', 'incompatible'],
+          quota: ref => exhausted.has(ref.accountId) ? { pool: '*', resetsAt: null, reason: '额度已用完' } : null,
+          cachedModels: (_, id) => id === 'incompatible'
+            ? { models: [{ value: 'other', displayName: 'other', efforts: [] }], current: null, at: 0 } : null,
+        },
+        route: () => ({
+          backend, accountId: 'first', group: 'codex',
+          route: { backend: 'codex', group: 'codex', model: 'test-model', effort: null },
+          defaults: { model: 'test-model', effort: null },
+        }),
+      });
+      const tool = (name: string, args: Json, key = 'test') => jobs.callTool(name, args, context, key, sig());
+      const start = (key: string, account_id: unknown = 'second') =>
+        tool('delegate', { agent: 'research', prompt: 'test', account_id }, key);
+      return { ...f, jobs, context, tool, start, offline, exhausted, fallbackRoute, migrate };
+    }
+
+    it('只等指定账号，允许取消，列表反映过滤、额度和实际占用', async () => {
+      const s = fixture();
+      await s.start('one');
+      await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.routeAccountId).toBe('second');
+      const list = text(await s.tool('delegate_agents', { query: 'research' }));
+      expect(list).toContain('account_id="second"（剩余额度未知，并发 1/1）');
+      expect(list).toContain('account_id="first"（剩余额度未知，并发 0/1）');
+      expect(list).toContain('不可选，额度已用完');
+      expect(list).not.toMatch(/offline|incompatible|- implement:/);
+      await s.start('two');
+      await s.start('cancel');
+      await until(() => s.jobs.list().filter(j => j.tail.includes('排队中')).length === 2);
+      expect(s.calls).toHaveLength(1);
+      expect(s.jobs.stopByToolUse('cancel')).toBe(true);
+      s.calls[0]!.finish('one');
+      await until(() => s.calls.length === 2);
+      expect(s.calls[1]!.o.routeAccountId).toBe('second');
+      s.calls[1]!.finish('two');
+      await until(() => s.jobs.list().every(j => j.state === 'done' || j.state === 'stopped'));
+      expect(s.calls).toHaveLength(2);
+    });
+
+    it('参数、路线、登录、模型、额度或调用类型不符时不创建任务', async () => {
+      const s = fixture();
+      for (const [id, reason] of [[123, '非空字符串'], [' ', '非空字符串'], ['missing', '路线'], ['offline', '未登录'],
+        ['incompatible', '不支持模型'], ['blocked', '额度已用完']] as const) {
+        const r = await s.start('bad', id);
+        expect(r.isError).toBe(true);
+        expect(text(r)).toContain(reason);
+      }
+      const resume = await s.tool('delegate', { conversation_id: 'dlg_' + 'a'.repeat(24), account_id: 'second', prompt: 'go' });
+      expect(text(resume)).toContain('不能用于续聊');
+      s.context.route = () => ({ backend: { ...s.context.backend, id: 'remote' }, accountId: 'peer', defaults: { model: null, effort: null } });
+      expect(text(await s.start('remote'))).toContain('远端');
+      expect(s.jobs.list()).toHaveLength(0);
+    });
+
+    it('等待期间耗尽额度时拒绝启动，不用其他空闲账号', async () => {
+      const s = fixture();
+      await s.start('one');
+      await until(() => s.calls.length === 1);
+      await s.start('two');
+      await until(() => s.jobs.list().some(j => j.tail.includes('排队中')));
+      s.exhausted.add('second');
+      s.calls[0]!.finish('ok');
+      await until(() => s.jobs.list().some(j => j.state === 'error'));
+      expect(s.jobs.list().find(j => j.toolUseId === 'two')?.error).toContain('额度已用完');
+      expect(s.calls).toHaveLength(1);
+    });
+
+    it('服务重启后重新派发仍只使用指定账号', async () => {
+      const { context } = fixture();
+      const s = setup({
+        persist: {
+          save: async () => {},
+          load: () => ({
+            jobs: [{
+              conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'research',
+              state: 'running', background: true, description: 'test', prompt: 'go', startedAt: Date.now(),
+              route: context.route!('research')!.route, requestedAccountId: 'second',
+            }],
+            pendingNotifications: [],
+          }),
+        },
+        resolveResumeCtx: async () => context,
+      });
+      await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.routeAccountId).toBe('second');
+      s.calls[0]!.finish('ok');
+      await until(() => s.finished.length === 1);
+    });
+
+    it('认证失败不换号也不走备选路线，之后 delegate_send 仍可正常迁移', async () => {
+      const s = fixture();
+      await s.start('one');
+      await until(() => s.calls.length === 1);
+      s.calls[0]!.fail(new BackendError('401 unauthorized', s.calls[0]!.sessionId, 'second'));
+      await until(() => s.jobs.list()[0]?.state === 'error');
+      expect(s.calls).toHaveLength(1);
+      expect(s.migrate).not.toHaveBeenCalled();
+      expect(s.fallbackRoute).not.toHaveBeenCalled();
+      s.offline.add('second');
+      await s.tool('delegate_send', { conversation_id: s.jobs.list()[0]!.conversationId, message: 'continue' });
+      await until(() => s.calls.length === 2);
+      expect(s.calls[1]!.o.accountId).toBe('first');
+      expect(s.calls[1]!.o.sessionId).toBe('migrated');
+      s.calls[1]!.finish('ok');
+      await until(() => s.jobs.list()[0]?.state === 'done');
+    });
   });
 
   it('同 group 两个账号每账号上限 1：连续发起 3 个新委派前两个落两账号，第三个排队，任一结束后启动', async () => {

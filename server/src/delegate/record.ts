@@ -115,6 +115,8 @@ export interface PersistedJob {
   /** cwd 由调用方显式指定（跨机后端只在这种情况下带目录过去） */
   cwdExplicit?: boolean;
   route?: SubagentRoute | null;
+  /** 仅用于自动恢复这一次运行，主动续聊时不沿用。 */
+  requestedAccountId?: string;
   skills?: string[];
   /** 累计工具调用次数（跨 gen 累计，重启后恢复） */
   toolCalls?: number;
@@ -859,6 +861,7 @@ export class DelegateRecorder {
           ...(typeof (j as Partial<PersistedJob>).cwd === 'string' ? { cwd: (j as Partial<PersistedJob>).cwd } : {}),
           ...((j as Partial<PersistedJob>).cwdExplicit === true ? { cwdExplicit: true } : {}),
           ...(route !== undefined ? { route } : {}),
+          ...(typeof j.requestedAccountId === 'string' && j.requestedAccountId ? { requestedAccountId: j.requestedAccountId } : {}),
           ...(skills && skills.length ? { skills } : {}),
           ...(toolCalls !== undefined ? { toolCalls } : {}),
           ...(wasForeground ? { wasForeground } : {}),
