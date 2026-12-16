@@ -2,6 +2,9 @@
 paths:
   - server/src/delegate/routes.ts
   - server/src/delegate/jobs.ts
+  - server/src/delegate/mcp.ts
+  - server/src/delegate/agents.ts
+  - server/src/delegate/record.ts
   - server/src/delegate/limiter.ts
   - server/src/delegate/failure.ts
   - server/src/delegate/quota.ts
@@ -22,6 +25,12 @@ paths:
 - 持久化：job 的 `persistedRoute` 记实际选中的那一步（单步路线）。需要原链时用 agent 名在当前配置里查（`nextChainGroup`：自己的链里有该 group 就用自己的链，否则用默认链），不把链写进 jobs.json。
 - 路线固定：新会话在 `jobs.ts` 的 `start()` 接到委派时即解析并固定路线（存入 `gen.initialRouted`），立即发 `cosyee_delegate_route` 事件、写 `job.runRoute` 并落盘；排队等名额期间修改子代理设置不影响已派出的委派，`loop()` 直接使用固定路线（运行中换账号 / 回退 / 后端上报实际模型时仍正常更新）。前端委派卡片（`resolveDelegateRoute` / `runParams` / `inferRunSource` / `isSubSourceSubscription` / `SubagentList`）一律不读当前子代理设置兜底，未收到路线且无模型/用量时显示中性图标占位。
 - 并发上限（`limiter.ts` / `jobs.ts`）：本地委派按**单个账号**全局计数（`account:<family>:<accountId>`，不再按工作区或代理类型区分）；上限存在 `PersistedState.accountMaxRuns`（key `${family}:${id}`，整数 1..64，缺省 `DEFAULT_DELEGATE_MAX_RUNS = 12`，设回 12 删键），由 `POST /api/account-max-runs` 写入并经 `DelegateCtx.maxRuns(family, accountId)` 读取。新会话拿名额时按 `accountCandidates` 顺序（`pinAccount` 存在时只认该账号）逐个 `tryAcquire`，第一个有空位的账号即采用并同步更新 `gen.initialRouted` / `job.runRoute` 及路线事件；同类型全部满额时经 `WorkspaceLimiter.acquireAny` 排队等该 group 内任一候选账号腾出名额（FIFO 公平、可取消、调大上限经 `updateLimit` 立即放行）。续接（已有 `sessionId`）只等原账号 `rec.accountId`；运行中换号（`switchAccount` / 跨类型回退）通过 `transferSlot` 立即归还旧账号名额并以 `forceAcquire` 计入新账号，避免换号阻塞死锁。远端机器（`remote:<machine>`）仍按目标机器单独计数、沿用默认上限 12。
+
+## 新建委派指定账号
+
+- `delegate_agents` 按名称或描述过滤后，列出每个本地代理当前生效路线下可选的 `account_id`、并发占用和上限。只读本地状态，已知额度耗尽的账号标为不可选，没有余额数据时显示未知。
+- `delegate` 仅新建本地任务可传 `account_id`。列表和执行共用账号范围、登录、缓存模型和额度校验，指定后只等该账号的并发名额，拿到名额时复查。本次运行允许同账号重试，禁止自动换号和路线回退。自动恢复从 `PersistedJob.requestedAccountId` 取回限制。未传参数时仍自动选账号。
+- 限制跟随本次运行，不写入委派设置。运行中的追加消息仍在本次运行内执行。结束后用 `delegate_send` 续接会开启新一轮，沿用原有的续接和换号规则。
 
 ## 中途失效
 

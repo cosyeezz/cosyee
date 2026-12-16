@@ -559,7 +559,7 @@ export function resolveAgent(scope: AgentScope, name: string | undefined): Deleg
   return { error: `Unknown agent "${target}".${closest}Call delegate_agents for the full list.` };
 }
 
-export function formatAgentList(agents: DelegateAgent[], query?: string): string {
+export function formatAgentList(agents: DelegateAgent[], query?: string, details?: (agent: DelegateAgent) => string): string {
   const q = query?.trim() ?? '';
   let list = agents;
   if (q) {
@@ -571,7 +571,7 @@ export function formatAgentList(agents: DelegateAgent[], query?: string): string
     }
   }
   if (list.length === 0) return '(no agents available)';
-  return list.map((a) => `- ${a.name}: ${collapseDesc(a.description)}`).join('\n');
+  return list.map((a) => `- ${a.name}: ${collapseDesc(a.description)}${details?.(a) ?? ''}`).join('\n');
 }
 
 /** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText）；backend 仅面板预览时传入（如 'agy'） */
