@@ -1,9 +1,9 @@
-- 设计原则：两路分工、上报点须明确 → principles.md
-- 问题状态、观察中、triage、bug 模式 → issues.md
-- 记忆目录、未整理判定、记忆页 → memory.md
-- 指标：hello 查询、知识库使用率 → metrics.md
-- 面板页签、阶段对话右栏、侧栏自我优化组、词级 diff、dev 预览 → panel.md
+- 设计原则与分工 → principles.md
+- 问题状态、triage、bug → issues.md
+- 记忆页、未整理 → memory.md
+- hello 使用率 → metrics.md
+- 面板页签、网络拓扑、词级 diff、dev 预览 → panel.md
 - apply 预算、路径前缀、spec 软上限 → structure.md
 - 成长名单、上报页脚 → growth.md
-- CLI 信封、冷却、执行日志 → cli-envelope.md
-- Skill 五阶段、上游、触发评估、隐藏会话、最大化、阶段会话列表 → skill-opt.md
+- CLI 信封与日志 → cli-envelope.md
+- Skill 五阶段、上游、触发评估、会话与最大化 → skill-opt.md

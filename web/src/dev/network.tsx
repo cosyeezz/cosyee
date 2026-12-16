@@ -7,6 +7,7 @@
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
 import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import { NetworkTopology } from '../ui/evolve/NetworkTopology';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import { ProxySection } from '../ui/evolve/ProxySection';
 import { SegmentedControl } from '../ui/kit';
@@ -236,16 +237,17 @@ window.fetch = async (input, init) => {
 
 export default function NetworkDev() {
   const [msg, setMsg] = useState('');
-  const [tab, setTab] = useState<NetTab>(new URLSearchParams(location.search).get('net') === 'tailscale' ? 'tailscale' : 'proxy');
+  const [tab, setTab] = useState<NetTab>(() => NET_TAB.find((t) => t === new URLSearchParams(location.search).get('net')) ?? 'proxy');
   return (
-    <div style={{ padding: 16, maxWidth: 760 }} className="cz-evolve-dev-network">
+    <div style={tab === 'topology' ? { display: 'flex', flexDirection: 'column', height: '100dvh' } : { padding: 16, maxWidth: 760 }} className="cz-evolve-dev-network">
       <div className="cz-evolve-subbar">
         <SegmentedControl size="sm" aria-label="网络子页" value={tab} onChange={setTab} items={NET_TAB.map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))} />
       </div>
+      <NetworkTopology active={tab === 'topology'} />
       {tab === 'proxy'
         ? <ProxySection active kick={0} onNotice={setMsg} onOptimize={(t) => setMsg(`优化：${t.split('\n')[0]}`)} />
-        : <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />}
-      {msg && <div style={{ marginTop: 12, fontSize: 12 }}>{msg}</div>}
+        : tab === 'tailscale' && <NetworkTab active kick={0} onNotice={setMsg} onFix={() => undefined} />}
+      {tab !== 'topology' && msg && <div style={{ marginTop: 12, fontSize: 12 }}>{msg}</div>}
       {tab === 'proxy' && <ProxyLeakNotice onOptimize={(t) => setMsg(`AI：${t.split('\n')[0]}`)} onOpen={() => setMsg('查看代理页')} onNotice={setMsg} />}
     </div>
   );

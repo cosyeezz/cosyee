@@ -38,6 +38,7 @@ import { Count, IssueRow } from './IssueRow';
 import { MemoryTab } from './MemoryTab';
 import { MetricsTab } from './MetricsTab';
 import { MonitorTab } from './MonitorTab';
+import { NetworkTopology } from './NetworkTopology';
 import { NetworkTab } from './NetworkTab';
 import { ProxySection } from './ProxySection';
 import { PromptTab } from './PromptTab';
@@ -149,12 +150,13 @@ export function EvolvePanel({
     return () => { alive.current = false; };
   }, []);
 
-  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控，「网络」下分代理 / Tailscale
+  // 一级 tab：Skill / Prompt / 自成长 / 记忆 / 运行 / 网络 / 问题；Prompt 下分主会话 / 子代理 / 用户偏好，「问题」下按状态筛选，「运行」下分指标 / 监控，「网络」下分代理 / Tailscale / 网络拓扑
   const [top, setTop] = useState<EvolveTab>(initialTab ?? tabForTarget(focusTarget));
   const [promptTab, setPromptTab] = useState<PromptSection>((focusTarget && promptSection(focusTarget)) || 'main');
   const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
   const [runTab, setRunTab] = useState<RunTab>('metrics');
   const [netTab, setNetTab] = useState<NetTab>('proxy');
+  const topologyActive = top === 'network' && netTab === 'topology';
   const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
   const [sel, setSel] = useState<string | null>(focusTarget ?? null);
   const lastFocusNonce = useRef(focusNonce);
@@ -448,9 +450,11 @@ export function EvolvePanel({
             ))}
           </div>
           <div className="cz-evolve__head-acts">
-            <button type="button" className="cz-evolve-icon-btn" aria-label="刷新" title="刷新" onClick={refreshAll}>
-              <Icon name="refresh" size={14} />
-            </button>
+            {!topologyActive && (
+              <button type="button" className="cz-evolve-icon-btn" aria-label="刷新" title="刷新" onClick={refreshAll}>
+                <Icon name="refresh" size={14} />
+              </button>
+            )}
             <button type="button" className="cz-evolve-icon-btn" aria-label="关闭" title="关闭" onClick={close}>
               <Icon name="close" size={14} />
             </button>
@@ -510,6 +514,7 @@ export function EvolvePanel({
           </div>
         )}
 
+        <NetworkTopology active={topologyActive} />
         {top === 'prompt' ? (
           <PromptTab
             key={promptTab}
@@ -567,7 +572,7 @@ export function EvolvePanel({
               }}
             />
           </div>
-        ) : top === 'network' ? (
+        ) : topologyActive ? null : top === 'network' ? (
           <div className="cz-evolve__scroll">
             <NetworkTab
               active

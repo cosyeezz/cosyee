@@ -119,11 +119,12 @@ export const RUN_TAB_LABEL: Record<RunTab, string> = {
 };
 
 /** 「网络」页顶部的子页：代理在前 */
-export const NET_TAB = ['proxy', 'tailscale'] as const;
+export const NET_TAB = ['proxy', 'tailscale', 'topology'] as const;
 export type NetTab = (typeof NET_TAB)[number];
 export const NET_TAB_LABEL: Record<NetTab, string> = {
   proxy: '代理',
   tailscale: 'Tailscale',
+  topology: '网络拓扑',
 };
 
 /** 展示名：优先用服务端给的 label */

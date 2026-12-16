@@ -103,7 +103,7 @@ describe('页签与记忆分组', () => {
     expect(STATUS_TAB.map((t) => TAB_LABEL[t])).toEqual(['Skill', 'Prompt', '自成长', '记忆', '运行', '网络', '问题']);
     expect(ISSUE_STATUS.map((s) => ISSUE_STATUS_LABEL[s])).toEqual(['待处理', '验证中', '已解决', '观察中', '已忽略', '已归档']);
     expect(RUN_TAB.map((t) => RUN_TAB_LABEL[t])).toEqual(['指标', '监控']);
-    expect(NET_TAB.map((t) => NET_TAB_LABEL[t])).toEqual(['代理', 'Tailscale']);
+    expect(NET_TAB.map((t) => NET_TAB_LABEL[t])).toEqual(['代理', 'Tailscale', '网络拓扑']);
   });
 
   it('上报对象按所属部分归页：skill → Skill，主会话 / 子代理 / 用户偏好 → Prompt 对应子页，其他 → 问题', () => {
