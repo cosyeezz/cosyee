@@ -9,6 +9,7 @@ paths:
   - server/src/sessions.ts
   - server/src/transcript.ts
   - web/src/ui/flow/Markdown.tsx
+  - web/src/ui/flow/mermaidDiagram.ts
 ---
 
 ## 概要
@@ -18,6 +19,7 @@ paths:
 - 服务端历史增量解析：`sessions.ts` `getParsedHistory` 缓存 offset / lineNo / 头 4KB 指纹 / `HistoryFilter` 实例，文件只追加时从 offset 续读（256KB 块按换行切，半行留到下次），截断或头部变化整份重读；按估算字节 300MB LRU；同文件串行，inflight 结果须覆盖调用方 stat（`coversStats`），否则续解析——防止旧内容贴新 version。`parsedHistory()` 供 activity 复用。
 - 服务端摘要扫描：`sessions.ts` `scanFile` 按 `mtimeMs + size` 持久化缓存到 `session-scans.json`（写 `SCAN_CACHE_VERSION = 3`，兼容读 `v2` 并仅跳过 `v2` 中 `size > WINDOW * 2` 且 `hasMessages=false` 的可疑条目）。普通大文件（`> 128KiB`）先走头尾各 64KiB 窗口快路径并丢弃跨界截断行；仅在 `!scan.hasMessages` 时通过 `scanFallback` 以 256KiB 分块 + `LineSplitter` 补扫完整记录并沿用 `scanLines` 判定，识别到消息及用户标题或超出 512KiB 附加预算即提前停止，再与 `tail` 合并并保留原有 `scanRangeForTalk` 回退（未读到 EOF 时）。
 - Markdown：`renderMarkdownCached` 模块级 LRU（500 条 / 2M 字符），键含 hasBaseFile、hlVer 和文本，重挂载直接命中。
+- Mermaid 代码块由调用方防抖、处理过期结果和失败时的源码回退。`mermaidDiagram.ts` 的 `renderDiagram(text, dark)` 按需加载 Mermaid，串行初始化主题并渲染，避免并发串色。strict 模式下禁用 HTML 标签布局，中文嵌套分组和 `<br/>` 换行使用 SVG 文本。渲染前拒绝配置覆盖、交互和外部资源，结束时清理测量容器。用 viewBox 宽高替换百分比尺寸，透明 SVG data URL 供预览和大图共用。
 - 骨架：`MainApp` 以 `view.loading` 驱动 `useFlowSkeleton`，phase 只由 loading 推导；`FlowSkeleton.tsx`。
 - 预取：`selectSession` 点击即 `api.prefetchHistory(id, cwd, since?)`，有缓存时带缓存 version；按 cwd+id 多槽（最多 8，15s TTL 到期 abort），since/turns/limit 一致才单次消费，点当前会话不预取（`api.ts`）。
 - WS：`Socket.connect` 只在 onclose 后指数退避重连，`onReconnect` 触发 `loadHistory(quiet)` 后台补拉；服务端 `HEARTBEAT_MS=30_000` 每 30s ping，上轮无 pong 即 terminate（`server.ts`）。

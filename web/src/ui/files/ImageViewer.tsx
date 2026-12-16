@@ -29,6 +29,7 @@ interface ViewTransform {
 }
 
 interface ImgSize {
+  diagram: boolean;
   nw: number;
   nh: number;
 }
@@ -40,11 +41,18 @@ const ZOOM_MS = 180;
 const ZOOM_STEP = 1.25;
 const NARROW_W = 640;
 
+// 图表上下各预留文件名和触屏缩放栏的高度，放大后也能拖出首尾节点。
+function diagramInset(size: ImgSize, vh: number) {
+  return size.diagram ? Math.min(76, vh / 4) : 0;
+}
+
 /** 适应窗口参数：桌面留白 48px、窄屏 16px，不把小图放大超过原始尺寸 */
-function computeFit(nw: number, nh: number, vw: number, vh: number) {
+function computeFit(size: ImgSize, vw: number, vh: number) {
+  const { nw, nh } = size;
+  const inset = diagramInset(size, vh);
   const pad = vw <= NARROW_W ? 16 : 48;
   const availW = Math.max(1, vw - pad * 2);
-  const availH = Math.max(1, vh - pad * 2);
+  const availH = Math.max(1, vh - Math.max(pad, inset) * 2);
   const fitScale = Math.min(availW / nw, availH / nh, 1);
   const maxScale = Math.max(fitScale * 8, 4);
   const tx = (vw - nw * fitScale) / 2;
@@ -53,12 +61,14 @@ function computeFit(nw: number, nh: number, vw: number, vh: number) {
 }
 
 /** 平移边界：某个方向比视口小时该方向居中；超出视口时不允许拖出空白边 */
-function clampPan(tx: number, ty: number, scale: number, nw: number, nh: number, vw: number, vh: number) {
+function clampPan(tx: number, ty: number, scale: number, size: ImgSize, vw: number, vh: number) {
+  const { nw, nh } = size;
+  const inset = diagramInset(size, vh);
   const w = nw * scale;
   const h = nh * scale;
   return {
     tx: w <= vw ? (vw - w) / 2 : Math.min(0, Math.max(vw - w, tx)),
-    ty: h <= vh ? (vh - h) / 2 : Math.min(0, Math.max(vh - h, ty)),
+    ty: h <= vh - 2 * inset ? (vh - h) / 2 : Math.min(inset, Math.max(vh - inset - h, ty)),
   };
 }
 
@@ -68,17 +78,16 @@ function zoomAround(
   nextScaleRaw: number,
   cx: number,
   cy: number,
-  nw: number,
-  nh: number,
+  size: ImgSize,
   vw: number,
   vh: number,
 ): ViewTransform {
-  const { fitScale, maxScale } = computeFit(nw, nh, vw, vh);
+  const { fitScale, maxScale } = computeFit(size, vw, vh);
   const scale = Math.max(fitScale, Math.min(maxScale, nextScaleRaw));
   const ratio = cur.scale > 0 ? scale / cur.scale : 1;
   const rawTx = cx - (cx - cur.tx) * ratio;
   const rawTy = cy - (cy - cur.ty) * ratio;
-  const { tx, ty } = clampPan(rawTx, rawTy, scale, nw, nh, vw, vh);
+  const { tx, ty } = clampPan(rawTx, rawTy, scale, size, vw, vh);
   return { tx, ty, scale };
 }
 
@@ -232,10 +241,10 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
       setVp(nextVp);
       const sz = sizeRef.current;
       if (!sz || closingRef.current) return;
-      const { fitScale, maxScale } = computeFit(sz.nw, sz.nh, nextVp.vw, nextVp.vh);
+      const { fitScale, maxScale } = computeFit(sz, nextVp.vw, nextVp.vh);
       const cur = viewRef.current;
       const scale = Math.max(fitScale, Math.min(maxScale, cur.scale));
-      const { tx, ty } = clampPan(cur.tx, cur.ty, scale, sz.nw, sz.nh, nextVp.vw, nextVp.vh);
+      const { tx, ty } = clampPan(cur.tx, cur.ty, scale, sz, nextVp.vw, nextVp.vh);
       applyView({ tx, ty, scale }, 'none');
     };
     window.addEventListener('resize', onResize);
@@ -262,10 +271,11 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
     if (!nw || !nh) return;
     loadedPathRef.current = currentPath;
     const { vw, vh } = vpRef.current;
-    const fit = computeFit(nw, nh, vw, vh);
+    const size = { nw, nh, diagram: img.src.startsWith('data:image/svg+xml') };
+    const fit = computeFit(size, vw, vh);
     const target: ViewTransform = { tx: fit.tx, ty: fit.ty, scale: fit.fitScale };
-    sizeRef.current = { nw, nh };
-    setSize({ nw, nh });
+    sizeRef.current = size;
+    setSize(size);
     setStatus('ok');
 
     if (!firstLoadedRef.current) {
@@ -341,7 +351,7 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
     const sz = sizeRef.current;
     if (!sz || statusRef.current !== 'ok' || closingRef.current) return;
     const { vw, vh } = vpRef.current;
-    const next = zoomAround(viewRef.current, nextScale, cx, cy, sz.nw, sz.nh, vw, vh);
+    const next = zoomAround(viewRef.current, nextScale, cx, cy, sz, vw, vh);
     applyView(next, mode);
   }, [applyView]);
 
@@ -349,7 +359,7 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
     const sz = sizeRef.current;
     if (!sz || statusRef.current !== 'ok' || closingRef.current) return;
     const { vw, vh } = vpRef.current;
-    const fit = computeFit(sz.nw, sz.nh, vw, vh);
+    const fit = computeFit(sz, vw, vh);
     applyView({ tx: fit.tx, ty: fit.ty, scale: fit.fitScale }, mode);
   }, [applyView]);
 
@@ -357,7 +367,7 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
     const sz = sizeRef.current;
     if (!sz || statusRef.current !== 'ok' || closingRef.current) return;
     const { vw, vh } = vpRef.current;
-    const { fitScale, maxScale } = computeFit(sz.nw, sz.nh, vw, vh);
+    const { fitScale, maxScale } = computeFit(sz, vw, vh);
     if (viewRef.current.scale <= fitScale + 0.01) {
       const targetScale = 1 > fitScale + 0.01 ? 1 : Math.min(maxScale, fitScale * 2);
       zoomTo(targetScale, cx, cy, 'zoom');
@@ -455,8 +465,8 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
         const prev = pinchRef.current;
         if (prev && prev.dist > 0 && dist > 0) {
           const factor = dist / prev.dist;
-          const zoomed = zoomAround(viewRef.current, viewRef.current.scale * factor, prev.mx, prev.my, sz.nw, sz.nh, vw, vh);
-          const { tx, ty } = clampPan(zoomed.tx + (mx - prev.mx), zoomed.ty + (my - prev.my), zoomed.scale, sz.nw, sz.nh, vw, vh);
+          const zoomed = zoomAround(viewRef.current, viewRef.current.scale * factor, prev.mx, prev.my, sz, vw, vh);
+          const { tx, ty } = clampPan(zoomed.tx + (mx - prev.mx), zoomed.ty + (my - prev.my), zoomed.scale, sz, vw, vh);
           applyView({ tx, ty, scale: zoomed.scale }, 'none');
         }
         pinchRef.current = { dist, mx, my };
@@ -475,9 +485,9 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
         d.lastY = e.clientY;
         if (d.moved) {
           const cur = viewRef.current;
-          const canPanNow = sz.nw * cur.scale > vw + 0.5 || sz.nh * cur.scale > vh + 0.5;
+          const canPanNow = sz.nw * cur.scale > vw + 0.5 || sz.nh * cur.scale > vh - 2 * diagramInset(sz, vh) + 0.5;
           if (canPanNow) {
-            const { tx, ty } = clampPan(cur.tx + dx, cur.ty + dy, cur.scale, sz.nw, sz.nh, vw, vh);
+            const { tx, ty } = clampPan(cur.tx + dx, cur.ty + dy, cur.scale, sz, vw, vh);
             applyView({ tx, ty, scale: cur.scale }, 'none');
           }
         }
@@ -552,8 +562,8 @@ export function ImageViewer({ paths, initialIndex, srcs, virtual = false, opener
     if (canPan && startedOnImg) setDragging(true);
   };
 
-  const fit = size ? computeFit(size.nw, size.nh, vp.vw, vp.vh) : null;
-  const canPan = !!(size && status === 'ok' && (size.nw * view.scale > vp.vw + 0.5 || size.nh * view.scale > vp.vh + 0.5));
+  const fit = size ? computeFit(size, vp.vw, vp.vh) : null;
+  const canPan = !!(size && status === 'ok' && (size.nw * view.scale > vp.vw + 0.5 || size.nh * view.scale > vp.vh - 2 * diagramInset(size, vp.vh) + 0.5));
   const canZoomOut = !!(fit && status === 'ok' && view.scale > fit.fitScale + 0.005);
   const canZoomIn = !!(fit && status === 'ok' && view.scale < fit.maxScale - 0.005);
   const isOneToOne = !!(status === 'ok' && Math.abs(view.scale - 1) < 0.005);

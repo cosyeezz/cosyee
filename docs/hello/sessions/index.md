@@ -1,5 +1,5 @@
 - 状态点 → status-dots.md
-- 加载/扫描/心跳 → stream-load.md
+- 加载/扫描/心跳/Mermaid → stream-load.md
 - 分页/计数 → history-paging.md
 - 活动区 → activity.md
 - 提示词 → system-prompt.md
