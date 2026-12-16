@@ -1,5 +1,5 @@
 - 设计规范：ui-spec、棘轮基线、存量迁移节奏、主题包与外观、cosyee 预设、居中弹窗 Dialog 与删除确认 → design-system.md
 - 工具图标：toolIconName 映射、tool-generic 兜底 → tool-icons.md
 - 工具箱：客户端注册 __cosyeeToolbox、新增工具步骤、保险箱入口合并、登录态、旧网页兼容层、client-start.json 布局、顶栏托盘、拖动排序、cz-toolbox-layout、窄屏钉住入口 → toolbox.md
-- 文件预览浮窗：路径链接打开、目录浏览、X/Esc 返回上一层、同目录图片上一张/下一张 → file-preview.md
+- 文件预览浮窗、Mermaid 灯箱：路径链接、目录浏览、X/Esc 返回、同目录图片切换 → file-preview.md
 - 面板独立窗口：panel_window、__cosyeePanelWindow、ui/popout 注册表、cz-popout-<name>、BroadcastChannel 协调 → panel-window.md

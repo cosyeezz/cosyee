@@ -775,6 +775,19 @@
   user-select: none; /* 跨代码块选中文字时不带上语言标签和「复制」 */
 }
 .cz-flow__code-lang { font-family: var(--font-mono); }
+.cz-flow__code:has(.cz-flow__diagram) .cz-flow__code-head,
+.cz-flow__code:has(.cz-flow__diagram) .cz-flow__code-actions { flex-wrap: wrap; }
+.cz-flow__diagram {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--sp-3);
+  background: transparent;
+  border: 0;
+}
+button.cz-flow__diagram { cursor: zoom-in; }
+.cz-flow__diagram:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.cz-flow__diagram img { display: block; margin: auto; max-width: 100%; height: auto; }
 .cz-md-copy__act, .cz-flow__code-copy { user-select: none; }
 .cz-md-copy__act {
   background: none;

@@ -361,7 +361,59 @@ function RunOutput({ state, onClose }: { state: RunState; onClose: () => void })
  * 头部多一个「运行」按钮：在会话工作目录里执行，不限时，输出边跑边显示在代码块下方；运行中按钮变成「停止」。
  * 代码块卸载（切走会话等）时停止运行，免得进程失去控制入口。
  */
-export function CodeBlock({ lang, text, children, runnable = false }: { lang?: string; text: string; children: ReactNode; runnable?: boolean }) {
+type BlockProps = { lang?: string; text: string; children: ReactNode; runnable?: boolean };
+
+export function CodeBlock(props: BlockProps) {
+  return props.lang?.toLowerCase() === 'mermaid' ? <MermaidBlock {...props} /> : <CodeFrame {...props} />;
+}
+
+function MermaidBlock(props: BlockProps) {
+  const { text } = props;
+  const files = useFiles();
+  const [source, setSource] = useState(false);
+  const [diagram, setDiagram] = useState<{ text: string; url: string }>();
+  const [dark, setDark] = useState(() => typeof document !== 'undefined' && document.documentElement.dataset.theme !== 'light');
+  useEffect(() => {
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => setDark(root.dataset.theme !== 'light'));
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    let stale = false;
+    const timer = setTimeout(async () => {
+      try {
+        const { renderDiagram } = await import('./mermaidDiagram');
+        if (stale) return;
+        const url = await renderDiagram(text, dark);
+        if (!stale) setDiagram({ text, url });
+      } catch {
+        // 流式输出可能暂时不符合语法，继续显示可复制的源码。
+        if (!stale) setDiagram(undefined);
+      }
+    }, 250);
+    return () => { stale = true; clearTimeout(timer); };
+  }, [text, dark]);
+
+  const url = diagram?.text === text ? diagram.url : undefined;
+  const open = files?.openImage;
+  const zoom = url && open ? (el: HTMLElement) =>
+    open({ paths: ['Mermaid.svg'], srcs: [url], index: 0, virtual: true }, el) : undefined;
+  const image = url && !source && (
+    <img src={url} alt="Mermaid 图表" onError={() => setDiagram(undefined)} />
+  );
+  return <CodeFrame {...props} runnable={false}
+    actions={url && <>
+      {zoom && !source && <button type="button" className="cz-flow__code-copy" onClick={e => zoom(e.currentTarget)}>放大</button>}
+      <button type="button" className="cz-flow__code-copy" onClick={() => setSource(!source)}>{source ? '图表' : '源码'}</button>
+    </>}
+    preview={image && (zoom
+      ? <button type="button" className="cz-flow__diagram" aria-label="放大查看 Mermaid 图表" onClick={e => zoom(e.currentTarget)}>{image}</button>
+      : <div className="cz-flow__diagram">{image}</div>)}
+  />;
+}
+
+function CodeFrame({ lang, text, children, runnable = false, actions, preview }: BlockProps & { actions?: ReactNode; preview?: ReactNode }) {
   const files = useFiles();
   const [copied, setCopied] = useState(false);
   const [running, setRunning] = useState<AbortController | null>(null);
@@ -383,7 +435,7 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
     const ro = new ResizeObserver(check);
     ro.observe(pre);
     return () => ro.disconnect();
-  }, [wrap, text]);
+  }, [wrap, text, !!preview]);
   const vault = useContext(VaultMarkdownContext);
   const onCopy = async () => {
     if (await copyText(text)) {
@@ -433,7 +485,8 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
               {running ? '停止' : '运行'}
             </button>
           )}
-          {(overflow || wrap) && (
+          {actions}
+          {!preview && (overflow || wrap) && (
             <button
               type="button"
               className={`cz-flow__code-copy${wrap ? ' is-on' : ''}`}
@@ -457,7 +510,7 @@ export function CodeBlock({ lang, text, children, runnable = false }: { lang?: s
           </button>
         </span>
       </div>
-      <pre ref={preRef} className={`cz-flow__code-pre${wrap ? ' is-wrap' : ''}`}>{children}</pre>
+      {preview || <pre ref={preRef} className={`cz-flow__code-pre${wrap ? ' is-wrap' : ''}`}>{children}</pre>}
       {run && <RunOutput state={run} onClose={() => setRun(null)} />}
     </div>
   );
