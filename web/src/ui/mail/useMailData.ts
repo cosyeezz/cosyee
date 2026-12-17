@@ -216,6 +216,21 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
     if (open) void loadList();
   }, [acctFilter, category, query]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 列表可能先于正文返回，也可能在打开后才补出验证码。列表的临时 AI 分类不能当作重整结果。
+  const messageId = msg?.id;
+  useEffect(() => {
+    if (!messageId) return;
+    const row = list.items.find((item) => item.id === messageId);
+    const codes = row?.localCodes?.length ? row.localCodes : row?.ai?.codes;
+    if (!codes?.length) return;
+    setMsg((cur) => {
+      if (cur?.id !== messageId || cur.ai?.codes.length) return cur;
+      const prev = cur.localCodes;
+      if (prev?.length === codes.length && prev.every((c, i) => c.value === codes[i].value && c.label === codes[i].label)) return cur;
+      return { ...cur, localCodes: codes };
+    });
+  }, [list.items, messageId]);
+
   // 服务端推送：同步完成后刷新列表（关着时记下，打开再读）
   const loadListRef = useRef(loadList);
   loadListRef.current = loadList;
@@ -224,11 +239,20 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
       client.subscribe((m) => {
         if (m.t !== 'mail.synced') return;
         const rid = retriagingRef.current;
-        if (rid) {
+        if (rid && active.current) {
+          const seq = msgSeq.current;
           void client.message(rid).then(
             (fresh) => {
-              setMsg((cur) => (cur && cur.id === rid ? fresh : cur));
-              if (fresh.ai || fresh.aiError) setRetriaging((cur) => (cur === rid ? null : cur));
+              if (!active.current || fresh.id !== rid || retriagingRef.current !== rid) return;
+              const done = !!(fresh.ai || fresh.aiError);
+              if (seq === msgSeq.current && (done || fresh.localCodes?.length)) {
+                setMsg((cur) => cur?.id === rid ? {
+                  ...cur,
+                  ...(done ? { ai: fresh.ai, aiError: fresh.aiError } : {}),
+                  localCodes: fresh.localCodes?.length ? fresh.localCodes : cur.localCodes,
+                } : cur);
+              }
+              if (done) setRetriaging((cur) => (cur === rid ? null : cur));
             },
             () => undefined,
           );

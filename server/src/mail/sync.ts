@@ -596,8 +596,13 @@ export class MailSync {
               attachments,
               fetchedAt: this.now(),
             });
-            if (before && !before.ai && !before.localCodes?.length && this.cache.getMessage(item.id)?.localCodes?.length) {
-              this.notifyCodeUpdate(account.id);
+            if (before) {
+              const after = this.cache.getMessage(item.id);
+              const previous = before.ai?.codes ?? before.localCodes;
+              const current = after?.ai?.codes ?? after?.localCodes;
+              if (current?.some(code => !previous?.some(old => old.value === code.value))) {
+                this.notifyCodeUpdate(account.id);
+              }
             }
           });
         } catch {

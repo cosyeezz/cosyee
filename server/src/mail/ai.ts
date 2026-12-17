@@ -337,9 +337,15 @@ export class MailAi {
     for (const id of messageIds) {
       const msg = this.cache.getMessage(id);
       if (!msg) continue;
-      if (msg.ai) continue;
+      // 预取可能晚于模型完成。已有码只补刷新和通知，未命中时仍检查完整正文。
+      if (msg.ai?.codes.length) {
+        codeAccounts.add(msg.accountId);
+        this.maybeEmitNotice(msg, { ...msg.ai, notify: true });
+        continue;
+      }
       if (msg.aiErr && msg.aiAttempts >= 2) continue;
       const body = this.cache.getBody(id);
+      if (msg.ai && !body) continue;
       const rawText = body?.text?.trim()
         ? body.text.trim()
         : body?.html
@@ -360,7 +366,7 @@ export class MailAi {
           codes,
         });
       }
-      items.push({ msg, plainText: rawText });
+      if (!msg.ai) items.push({ msg, plainText: rawText });
     }
     for (const accountId of codeAccounts) this.onProcessed?.(accountId);
     if (!cfg.enabled || items.length === 0) return;
@@ -465,7 +471,7 @@ export class MailAi {
           notify,
           aiAt: ts,
         });
-        if (msg.localCodes?.length) continue; // 本轮已按验证码通知，避免通知被淘汰后再次发送。
+        if (msg.localCodes?.length) continue; // 本轮已按验证码处理通知。
         this.maybeEmitNotice(msg, {
           category: res.category,
           summary: res.summary,

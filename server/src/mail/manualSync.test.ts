@@ -1,6 +1,6 @@
 import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
-import { ImapPool, MailCache, MailSync, type ImapClientLike, type ResolvedMailAccount } from './index.js';
+import { ImapPool, MailAi, MailCache, MailSync, type ImapClientLike, type ResolvedMailAccount } from './index.js';
 
 const account: ResolvedMailAccount = {
   id: 'a', label: 'a', email: 'a@example.test', host: 'imap.example.test', port: 993,
@@ -200,4 +200,44 @@ it('正文识别首封即通知，连续命中合并，慢邮件不会阻塞面�
     sync.stop();
   }
   expect(onSynced).toHaveBeenCalledTimes(3);
+});
+
+it.for([false, true])('模型先完成，正文只在新增验证码时刷新面板，模型已有码=%s', async (hasCode, { onTestFinished }) => {
+  const { cache, pool, client, remote } = await setup(onTestFinished);
+  cache.archiveMessages(['a:7:100']);
+  const id = 'a:7:101';
+  const onSynced = vi.fn();
+  const onNotice = vi.fn();
+  const runModel = vi.fn(async () => '[]');
+  const ai = new MailAi({ cache, getConfig: () => ({ enabled: true, route: null }), runModel, onNotice });
+  const enqueue = vi.spyOn(ai, 'enqueue');
+  const sync = new MailSync({ cache, pool, ai, onSynced,
+    getAccounts: () => [account], getSettings: () => DEFAULT_MAIL_SETTINGS });
+  remote.messages = 2;
+  remote.uidNext = 102;
+  client.fetch = async function* (_range, query) {
+    if (query.envelope) yield { uid: 101, envelope: { subject: 'Welcome', date: new Date() } };
+  };
+  client.fetchOne = async () => {
+    // 正文仍在传输时，另一轮整理已经写入分类。
+    cache.updateAiResult(id, { category: 'important', summary: '已整理', importance: 2,
+      codes: hasCode ? [{ value: '123456', label: '登录' }] : [], facts: [], notify: false, aiAt: Date.now() });
+    return { source: Buffer.from('Content-Type: text/plain\r\n\r\nVerification code 123456') };
+  };
+  try {
+    expect(await sync.syncNow()).toEqual([{ accountId: 'a', added: 1 }]);
+    await sync.waitBackground();
+    await ai.flush();
+    expect(cache.getMessage(id)?.ai?.codes).toHaveLength(1);
+    expect(onSynced.mock.calls).toEqual(hasCode ? [['a', 1]] : [['a', 1], ['a', 0]]);
+    expect(enqueue).toHaveBeenCalledWith([id]);
+    if (!hasCode) expect(onSynced.mock.invocationCallOrder[1]).toBeLessThan(enqueue.mock.invocationCallOrder[0]);
+    expect(onNotice).toHaveBeenCalledTimes(1);
+    await ai.processMessages([id]);
+    expect(onNotice).toHaveBeenCalledTimes(1);
+    expect(runModel).not.toHaveBeenCalled();
+  } finally {
+    sync.stop();
+    ai.stop();
+  }
 });

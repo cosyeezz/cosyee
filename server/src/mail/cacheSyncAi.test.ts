@@ -388,6 +388,7 @@ describe('MailCache', () => {
       // category=all：允许未缓存的 IMAP 结果(uid 6)与未分类缓存(uid 5)加入，仍排除 promo(uid 4)
       const allRes = await svc.listMessages({ q: '电费', category: 'all' });
       expect(allRes.items.map((i) => i.id)).toEqual([id(6), id(5), id(3), id(2), id(1)]);
+      expect(allRes.counts).toEqual(billRes.counts);
     } finally {
       await svc.stop();
     }

@@ -144,6 +144,11 @@ function triageFields(msg?: MailSummary | null) {
   };
 }
 
+// 与缓存搜索的 SQLite LIKE 保持一致，只有 ASCII 字母忽略大小写。
+function foldSearchText(text: string): string {
+  return text.replace(/[A-Z]/g, c => c.toLowerCase());
+}
+
 function buildSummary(accountId: string, uidValidity: string, msg: any): MailSummary {
   const flags: Set<string> = msg.flags instanceof Set ? msg.flags : new Set(Array.isArray(msg.flags) ? msg.flags : []);
   const env = msg.envelope ?? {};
@@ -834,7 +839,17 @@ export class MailService {
     const errors: MailListError[] = [];
 
     if (q) {
-      // 先在本地缓存搜索（subject / from / snippet / summary）
+      // 先收齐 IMAP 命中，再同步读取本地列表和计数，避免等待期间分类发生变化。
+      const remote = await Promise.all(targets.map(async (acc) => {
+        try {
+          return (await this.searchAccount(acc, q)).items;
+        } catch (err) {
+          errors.push({ accountId: acc.id, message: formatImapError(err) });
+          return [];
+        }
+      }));
+      const counts = cache.getCounts(targetIds, q);
+      const needle = foldSearchText(q);
       const localRes = cache.listMessages({
         accountIds: targetIds,
         category: query.category,
@@ -847,33 +862,34 @@ export class MailService {
         byId.set(item.id, item);
       }
 
-      // 保留原有的 IMAP 搜索作为补充
-      await Promise.all(
-        targets.map(async (acc) => {
-          try {
-            const res = await this.searchAccount(acc, q);
-            for (const item of res.items) {
-              if (cache.isArchived(item.id)) continue;
-              if (!byId.has(item.id)) {
-                const cached = cache.getMessage(item.id);
-                if (cached) {
-                  const category = cached.ai?.category;
-                  // 与缓存的 CODE_FILTER 一致，含码邮件也可命中，但排除推广和垃圾邮件。
-                  const hasCode = query.category === 'code' && matchesCategory(category, 'all')
-                    && (cached.localCodes?.length || cached.ai?.codes.length);
-                  if (matchesCategory(category, query.category) || hasCode) {
-                    byId.set(item.id, cached);
-                  }
-                } else if (!query.category || query.category === 'all') {
-                  byId.set(item.id, item);
-                }
-              }
+      const processed = new Set(byId.keys());
+      for (const items of remote) {
+        for (const item of items) {
+          if (processed.has(item.id) || cache.isArchived(item.id)) continue;
+          processed.add(item.id);
+          const cached = cache.getMessage(item.id);
+          const category = cached?.ai?.category;
+          const filtered = matchesCategory(category, 'filtered');
+          const isCode = !filtered && (category === 'code' || !!cached?.localCodes?.length || !!cached?.ai?.codes.length);
+
+          // 普通搜索计数沿用本地匹配口径。仅补计已缓存且只由 IMAP 命中的验证码邮件。
+          if (cached && isCode) {
+            const localMatch = [cached.subject, cached.from?.name, cached.from?.address, cached.snippet, cached.ai?.summary]
+              .some(value => value && foldSearchText(value).includes(needle));
+            if (!localMatch) {
+              counts.all++;
+              counts.code++;
             }
-          } catch (err) {
-            errors.push({ accountId: acc.id, message: formatImapError(err) });
           }
-        }),
-      );
+
+          if (query.category === 'code' ? !isCode : !matchesCategory(category, query.category)) continue;
+          // 与 cache.listMessages 一致，只为列表提供标记，不写回 AI 分类。
+          if (cached?.localCodes?.length) {
+            cached.ai = { category: 'code', codes: cached.localCodes, summary: '', facts: [], importance: 0 };
+          }
+          byId.set(item.id, cached ?? item);
+        }
+      }
 
       const merged = [...byId.values()].sort((a, b) => b.date - a.date);
       const paged = merged.slice(offset, offset + limit);
@@ -887,7 +903,7 @@ export class MailService {
         hasMore: offset + paged.length < merged.length,
         unread: cache.getUnreadCounts(targetIds),
         errors,
-        counts: cache.getCounts(targetIds, q),
+        counts,
         syncedAt,
         archivedCount: cache.archivedCount(targetIds),
       };
@@ -1341,7 +1357,7 @@ export class MailService {
         targetIds = res.items.map((it) => it.id);
       }
     } else {
-      targetIds = cache ? cache.queryMessageIds(req.filter!) : [];
+      targetIds = cache ? cache.queryMessageIds(req.filter!, { forArchive: action === 'archive' }) : [];
     }
 
     const matched = targetIds.length;

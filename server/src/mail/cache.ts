@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS messages (
   codes TEXT,
   facts TEXT,
   notify INTEGER,
+  notice_sent INTEGER NOT NULL DEFAULT 0,
   ai_at INTEGER,
   ai_err TEXT,
   ai_attempts INTEGER NOT NULL DEFAULT 0
@@ -494,6 +495,13 @@ export class MailCache {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     }
     this.db.exec(SCHEMA_SQL);
+    // 旧库从仍可见的通知恢复标记。标记随邮件归档、账号清理或 UIDVALIDITY 换代一起删除。
+    if (!this.db.prepare('PRAGMA table_info(messages)').all().some((row) => row.name === 'notice_sent')) {
+      this.transaction(() => {
+        this.db.exec('ALTER TABLE messages ADD COLUMN notice_sent INTEGER NOT NULL DEFAULT 0');
+        this.db.exec('UPDATE messages SET notice_sent = 1 WHERE id IN (SELECT message_id FROM notices)');
+      });
+    }
   }
 
   get isClosed(): boolean {
@@ -671,7 +679,8 @@ export class MailCache {
   }
 
   saveLocalCodes(id: string, codes: MailCode[]): void {
-    this.db.prepare('UPDATE messages SET codes = ? WHERE id = ? AND category IS NULL').run(JSON.stringify(codes), id);
+    this.db.prepare(`UPDATE messages SET codes = ? WHERE id = ?
+      AND (category IS NULL OR codes IS NULL OR codes = '[]')`).run(JSON.stringify(codes), id);
   }
 
   resetAi(id: string): void {
@@ -732,7 +741,7 @@ export class MailCache {
   }
 
   /** 按批量筛选条件查询匹配的邮件 id（按 date 降序） */
-  queryMessageIds(filter: MailBatchFilter): string[] {
+  queryMessageIds(filter: MailBatchFilter, options: { forArchive?: boolean } = {}): string[] {
     const conds: string[] = [];
     const params: unknown[] = [];
 
@@ -741,9 +750,10 @@ export class MailCache {
       params.push(filter.accountId.trim());
     }
     if (filter.category) {
+      // 归档时让 code 走下方精确分类匹配，避免连带归档含码的账单、重要邮件和待分类邮件。
       if (filter.category === 'all') {
         conds.push(`(category IS NULL OR category NOT IN ('promo', 'spam'))`);
-      } else if (filter.category === 'code') {
+      } else if (filter.category === 'code' && !options.forArchive) {
         conds.push(CODE_FILTER);
       } else if (filter.category === 'filtered') {
         conds.push(`category IN ('promo', 'spam')`);
@@ -925,11 +935,12 @@ export class MailCache {
         )
         .run(body.id, body.accountId, body.html, body.text, toJson, ccJson, attachmentsJson, body.fetchedAt, bytes);
       // 预取逐封完成时即补识别，不等待整批正文或模型返回。
-      const row = this.db.prepare('SELECT subject, snippet, codes FROM messages WHERE id = ? AND category IS NULL').get(body.id);
+      const row = this.db.prepare(`SELECT subject, snippet, codes FROM messages WHERE id = ?
+        AND (category IS NULL OR codes IS NULL OR codes = '[]')`).get(body.id);
       if (row) {
         const subject = asStr(row.subject);
         // 已有主题或片段命中时保留首屏结果。长正文剩余部分交给后台整理时检查。
-        if (!row.codes || !extractLocalCodes(subject, asStr(row.snippet)).length) {
+        if (!row.codes || row.codes === '[]' || !extractLocalCodes(subject, asStr(row.snippet)).length) {
           const text = body.text.slice(0, LOCAL_BODY_PREVIEW_CHARS).trim()
             || htmlToPlainText(body.html.slice(0, LOCAL_BODY_PREVIEW_CHARS));
           const codes = extractLocalCodes(subject, text);
@@ -1034,6 +1045,7 @@ export class MailCache {
   /** 写入一条通知（按 message_id 去重），最多保留最近 50 条；返回是否新插入 */
   insertNotice(notice: MailNotice): boolean {
     return this.transaction(() => {
+      if (this.hasNoticeForMessage(notice.messageId)) return false;
       const res = this.db
         .prepare(
           `INSERT OR IGNORE INTO notices (id, message_id, account_id, kind, from_label, title, code, created_at, expires_at, read)
@@ -1052,6 +1064,7 @@ export class MailCache {
           notice.read ? 1 : 0,
         );
       if (Number(res.changes) === 0) return false;
+      this.db.prepare('UPDATE messages SET notice_sent = 1 WHERE id = ?').run(notice.messageId);
       this.db
         .prepare(
           `DELETE FROM notices WHERE id NOT IN (
@@ -1064,7 +1077,7 @@ export class MailCache {
   }
 
   hasNoticeForMessage(messageId: string): boolean {
-    return Boolean(this.db.prepare('SELECT 1 AS ok FROM notices WHERE message_id = ?').get(messageId));
+    return Boolean(this.db.prepare('SELECT 1 AS ok FROM messages WHERE id = ? AND notice_sent = 1').get(messageId));
   }
 
   /** 返回最近 ≤ limit 条通知，自动过滤掉已过期的验证码通知 */

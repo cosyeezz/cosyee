@@ -472,6 +472,45 @@ describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏
     return { call, acc, entry, insertMock, mail, twoFa };
   }
 
+  it('仅 IMAP 正文命中的本地验证码在全部和验证码列表都有标记，重复命中只计一次', async () => {
+    const fetchOne = vi.fn(async () => null);
+    const queries: Record<string, unknown>[] = [];
+    const { mail, acc } = await startTestServer(() => ({
+      ...makeFakeImapFactory()(),
+      mailbox: { exists: 1, uidValidity: 1n },
+      async search() { return [1, 1]; },
+      async *fetch(_range, query) {
+        queries.push(query);
+        yield { uid: 1 };
+        yield { uid: 1 };
+      },
+      fetchOne,
+    }));
+    const cache = mail.cache!;
+    const id = `${acc.id}:1:1`;
+    cache.upsertMessages([{
+      id, accountId: acc.id, uid: 1, uidValidity: '1', subject: '本地主题', from: null,
+      date: 1, seen: false, flagged: false, size: 1, hasAttachments: false,
+    }]);
+    cache.saveLocalCodes(id, [{ value: 'test' }]);
+    const local = cache.listMessages({ accountIds: [acc.id], category: 'code', limit: 1 }).items[0]!;
+    for (const category of ['code', 'all'] as const) {
+      for (const q of ['仅正文命中', '本地主题']) {
+        const result = await mail.listMessages({ category, q });
+        expect(result.errors).toEqual([]);
+        expect(result.items.map(m => m.id)).toEqual([id]);
+        expect(result.items[0]?.ai).toEqual(local.ai);
+        expect(result.counts).toMatchObject({ all: 1, code: 1 });
+      }
+    }
+    expect(cache.getMessage(id)?.ai).toBeUndefined();
+    expect(fetchOne).not.toHaveBeenCalled();
+    expect(queries).toHaveLength(4);
+    for (const query of queries) {
+      expect(query).toEqual({ uid: true, envelope: true, flags: true, internalDate: true, size: true, bodyStructure: true });
+    }
+  });
+
   it('关键词仅命中 IMAP 正文时，验证码筛选与缓存一致并排除垃圾和推广', async () => {
     const categories = [null, 'notification', 'code', 'spam', 'promo', 'bill'] as const;
     const uids = categories.map((_, i) => i + 1);
@@ -502,6 +541,15 @@ describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏
     expect(merged.errors).toEqual([]);
     expect(local.items.map(m => m.id)).toEqual(rows.slice(0, 3).reverse().map(m => m.id));
     expect(merged.items.map(m => m.id)).toEqual(local.items.map(m => m.id));
+    expect(merged.items.map(m => m.ai)).toEqual(local.items.map(m => m.ai));
+    expect(merged.counts).toEqual({ all: 3, code: 3, important: 0, bill: 0, subscription: 0, filtered: 0 });
+    const page = await mail.listMessages({ category: 'code', q: '仅正文命中', limit: 1 });
+    expect(page.items).toHaveLength(1);
+    expect(page.counts?.code).toBe(3);
+    const overlap = await mail.listMessages({ category: 'bill', q: '本地主题' });
+    expect(overlap.items.map(m => m.id)).toEqual([rows[5]!.id]);
+    // 未缓存的 UID 99 只补入全部列表，不参与任何分类计数。
+    expect(overlap.counts).toEqual({ all: 4, code: 3, important: 0, bill: 1, subscription: 0, filtered: 2 });
   });
 
   it('手动收信返回各账号结果，旧请求保留即时应答', async () => {

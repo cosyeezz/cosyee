@@ -21,8 +21,9 @@ function setup() {
     settings: async () => ({}),
     subscribe: vi.fn<MailClient['subscribe']>(() => () => {}),
     sync: vi.fn<MailClient['sync']>(),
+    retriage: vi.fn(async () => ({ ok: true })),
     list: vi.fn(async () => ({ items: [item], total: 1, errors: [], unread: {}, counts: { filtered: 17 }, archivedCount: 9 })),
-    message: vi.fn(async (id: string) => ({ ...item, id, text: '正文', to: [], cc: [], attachments: [
+    message: vi.fn<MailClient['message']>(async (id) => ({ ...item, id, from: null, html: '', text: '正文', to: [], cc: [], attachments: [
       { index: 3, filename: 'image.png', contentType: 'image/png', size: 5 },
       { index: 7, filename: 'file.pdf', contentType: 'application/pdf', size: 8 },
     ] })),
@@ -44,7 +45,10 @@ function setup() {
         client={client as unknown as MailClient} />);
     });
   const primary = () => ctx.registerActions.mock.calls.at(-1)![0].primary;
-  return { client, render, primary };
+  const pushSync = () => act(async () => {
+    client.subscribe.mock.calls.at(-1)![0]({ t: 'mail.synced', accountId: 'a', added: 0 });
+  });
+  return { client, render, primary, pushSync, item };
 }
 
 afterEach(() => {
@@ -52,6 +56,97 @@ afterEach(() => {
   setVaultUnlockToken('');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe('阅读区验证码', () => {
+  const target = { messageId: 'a:1:1' };
+  const codes = [{ value: 'TEST-CODE' }];
+  const ai = { category: 'code' as const, codes, summary: '', facts: [], importance: 0 };
+  const reader = () => host.querySelector('.cz-mail-reader');
+  const tile = () => reader()?.querySelector('.cz-mail-code');
+
+  it('推送只补当前详情的验证码，不自动打开或重复读取正文', async () => {
+    const { client, render, pushSync, item } = setup();
+    await render(1);
+    await pushSync();
+    expect(client.message).not.toHaveBeenCalled();
+    await render(2, target);
+    expect(tile()).toBeNull();
+    const data = await client.list.mock.results[0].value;
+    client.list.mockResolvedValue({ ...data, items: [{ ...item, localCodes: codes, ai }] });
+    await pushSync();
+    await pushSync();
+    expect(tile()?.textContent).toContain('TEST-CODE');
+    expect(reader()?.textContent).toContain('本地识别');
+    expect(reader()?.textContent).toContain('正文');
+    expect(reader()?.querySelector('[title^="下载 file"]')).toBeTruthy();
+    expect(client.message).toHaveBeenCalledOnce();
+    await render(3, { messageId: 'other' });
+    await pushSync();
+    expect(tile()).toBeNull();
+    expect(client.message).toHaveBeenCalledTimes(2);
+  });
+
+  it('详情迟到仍能补码，上锁前的列表响应不能写入新会话', async () => {
+    const { client, render, pushSync, item } = setup();
+    const read = client.message.getMockImplementation()!;
+    let finish!: () => void;
+    client.message.mockImplementationOnce(id => new Promise(resolve => { finish = () => resolve(read(id)); }));
+    await render(1, target);
+    const data = await client.list.mock.results[0].value;
+    const updated = { ...data, items: [{ ...item, ai }] };
+    client.list.mockResolvedValueOnce(updated);
+    await pushSync();
+    await act(async () => finish());
+    expect(tile()?.textContent).toContain('TEST-CODE');
+    let late!: () => void;
+    client.list.mockImplementationOnce(() => new Promise(resolve => { late = () => resolve(updated); }));
+    await pushSync();
+    await render(2, {}, true, 1);
+    expect(host.innerHTML).toBe('');
+    await render(3, target, false, 2);
+    await act(async () => late());
+    expect(reader()?.textContent).toContain('正文');
+    expect(tile()).toBeNull();
+  });
+
+  it('切走再打开同一邮件后丢弃旧的重整响应', async () => {
+    const { client, render, pushSync, item } = setup();
+    const detail = await client.message.getMockImplementation()!(item.id);
+    client.message.mockResolvedValueOnce({ ...detail, aiError: '失败' });
+    await render(1, target);
+    await act(async () => reader()!.querySelector<HTMLButtonElement>('.cz-mail-ai__fail button')!.click());
+    let late!: () => void;
+    client.message.mockImplementationOnce(() => new Promise(resolve => {
+      late = () => resolve({ ...detail, ai: { ...ai, summary: '旧结果' } });
+    }));
+    await pushSync();
+    await render(2, { messageId: 'other' });
+    await render(3, target);
+    await act(async () => late());
+    expect(reader()?.textContent).not.toContain('旧结果');
+    expect(tile()).toBeNull();
+  });
+
+  it('本地验证码不结束重新整理，详情结果返回后保留验证码和正文', async () => {
+    const { client, render, pushSync, item } = setup();
+    const detail = await client.message.getMockImplementation()!(item.id);
+    client.message.mockResolvedValueOnce({ ...detail, aiError: '失败' });
+    await render(1, target);
+    const data = await client.list.mock.results[0].value;
+    client.list.mockResolvedValue({ ...data, items: [{ ...item, ai, localCodes: codes }] });
+    await act(async () => reader()!.querySelector<HTMLButtonElement>('.cz-mail-ai__fail button')!.click());
+    await pushSync();
+    expect(reader()?.textContent).toContain('正在重新整理');
+    expect(tile()?.textContent).toContain('TEST-CODE');
+    client.message.mockResolvedValueOnce({ ...detail, ai: { ...ai, codes: [], summary: '整理完成' } });
+    await pushSync();
+    expect(reader()?.textContent).toContain('整理完成');
+    expect(reader()?.textContent).toContain('正文');
+    expect(tile()?.textContent).toContain('TEST-CODE');
+    await pushSync();
+    expect(client.message).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('手动收信', () => {
