@@ -139,6 +139,8 @@ export interface EngineAccountInfo {
   state: 'ready' | 'auth-required' | 'disabled' | 'unknown';
   isDefault: boolean;
   plan?: string;
+  /** 相同表示共用一份登录态（如 Claude 的 Kiro 账号与同一个 Kiro CLI 账号）：出口必须一致，绑定时一起移动 */
+  loginId?: string;
 }
 
 export interface EngineModel {
@@ -327,8 +329,12 @@ export interface ConfigureResult {
 /** 只读：出口由拓扑页决定，会话不保存、不能改 */
 export interface EgressInfo {
   mode: 'direct' | 'proxy';
+  /** Namespace 名称 */
   label?: string;
-  state: 'ok' | 'applying' | 'blocked' | 'fault';
+  /** idle：网关还没启动，启动并核验通过后才放行 */
+  state: 'idle' | 'applying' | 'ok' | 'blocked' | 'fault';
+  /** 阻断或故障原因，直接给用户看 */
+  reason?: string;
 }
 
 export interface EngineSessionInfo {
@@ -349,6 +355,8 @@ export interface EngineSessionInfo {
   epoch: string;
   lastSeq: number;
   egress: EgressInfo;
+  /** 在虚拟机里运行时的路径对应；事件里的路径不改写，打开文件时按它换回宿主路径 */
+  paths?: { guest: string; host: string }[];
 }
 
 export interface EngineQueueItem {

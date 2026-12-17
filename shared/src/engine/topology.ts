@@ -1,0 +1,181 @@
+/**
+ * 网络拓扑契约：账号 / 浏览器身份 → Namespace → 节点。服务端由 I 组实现，页面由 J 组使用。
+ *
+ * - 没放进 Namespace 是直连；放进后只走它的节点，没有节点或节点故障一律阻断。
+ * - 节点密钥、订阅地址永远不出现在返回给页面的数据里。
+ * - 所有修改都是：先预览影响，用户确认，再带着预览令牌应用。
+ */
+import type { EgressInfo, EngineError, EngineType, SessionKind } from './contract.ts';
+
+export type TopologyMember =
+  | { kind: 'account'; type: EngineType; accountId: string }
+  | { kind: 'browser'; profileId: string };
+
+/** 落盘形状；一个成员同时只属于一个 Namespace */
+export type TopologyBinding = TopologyMember & { namespaceId: string };
+
+export function topologyMemberKey(m: TopologyMember): string {
+  return m.kind === 'account' ? `account:${m.type}:${m.accountId}` : `browser:${m.profileId}`;
+}
+
+export interface TopologyExit {
+  ip: string;
+  country?: string;
+  city?: string;
+  org?: string;
+  checkedAt: number;
+}
+
+export interface TopologyNamespace {
+  id: string;
+  name: string;
+  nodeId: string | null;
+  state: EgressInfo['state'];
+  reason?: string;
+  /** 最近一次核验到的实际出口 */
+  exit?: TopologyExit;
+}
+
+export interface TopologyNode {
+  id: string;
+  name: string;
+  /** 展示用：ss、vmess、trojan、hysteria2、socks5 等 */
+  protocol: string;
+  /** 主机名和端口，不含凭据 */
+  address?: string;
+  source: 'manual' | 'subscription' | 'imported';
+  subscriptionId?: string;
+  region?: string;
+  state: 'unknown' | 'testing' | 'ok' | 'failed';
+  latencyMs?: number | null;
+  exit?: TopologyExit;
+  checkedAt?: number;
+  error?: string;
+}
+
+export interface TopologySubscription {
+  id: string;
+  name: string;
+  nodeCount: number;
+  updatedAt?: number;
+  expiresAt?: number;
+  usedBytes?: number;
+  totalBytes?: number;
+  error?: string;
+}
+
+export interface TopologyMemberInfo {
+  member: TopologyMember;
+  label: string;
+  /** 引擎或浏览器的显示名和图标资源名 */
+  groupLabel: string;
+  icon?: string;
+  namespaceId: string | null;
+  /** 共用一份登录态、会跟着一起移动的成员 */
+  linked?: TopologyMember[];
+  /** 不能放进 Namespace 的原因；有值时页面禁止拖入并显示原因 */
+  locked?: string;
+  /** 正在运行的会话或页签数 */
+  active: number;
+}
+
+/** 运行代理账号的 Linux 虚拟机 */
+export interface EngineVmStatus {
+  kind: 'wsl2' | 'macos' | 'none';
+  state: 'unsupported' | 'missing' | 'installing' | 'stopped' | 'starting' | 'running' | 'fault';
+  /** 不支持或故障原因，直接给用户看 */
+  reason?: string;
+  version?: string;
+  diskBytes?: number;
+  memoryBytes?: number;
+  /** 0 到 1 */
+  progress?: number;
+}
+
+export interface TopologyView {
+  machine: string;
+  /** 配置版本；状态、延迟、进度变化不改它 */
+  version: number;
+  vm: EngineVmStatus;
+  namespaces: TopologyNamespace[];
+  nodes: TopologyNode[];
+  subscriptions: TopologySubscription[];
+  members: TopologyMemberInfo[];
+  /** 旧内置代理里还没导入的节点和订阅数；0 时不显示导入入口 */
+  importable: { nodes: number; subscriptions: number };
+}
+
+export type TopologyChange =
+  /** id 由页面生成，便于同一批里接着引用 */
+  | { op: 'namespace.create'; id: string; name: string; nodeId?: string | null }
+  | { op: 'namespace.rename'; id: string; name: string }
+  /** 其中的成员全部移出，变为直连 */
+  | { op: 'namespace.remove'; id: string }
+  | { op: 'namespace.node'; id: string; nodeId: string | null }
+  /** namespaceId 为 null 表示移出，变为直连 */
+  | { op: 'bind'; member: TopologyMember; namespaceId: string | null }
+  /** uri 为分享链接或一段 Clash 节点 YAML；只写不读 */
+  | { op: 'node.add'; id: string; uri: string; name?: string }
+  | { op: 'node.rename'; id: string; name: string }
+  /** 还有 Namespace 在用时必须给 replaceWith：换成别的节点，或 null 明确断开 */
+  | { op: 'node.remove'; id: string; replaceWith?: string | null }
+  | { op: 'subscription.add'; id: string; url: string; name?: string }
+  | { op: 'subscription.refresh'; id: string }
+  | { op: 'subscription.remove'; id: string; replaceWith?: string | null }
+  /** 只读导入旧内置代理的节点和订阅，不改原文件 */
+  | { op: 'legacy.import' };
+
+export interface TopologyRequest {
+  /** 页面看到的版本；已过期返回 CONFLICT 和最新的 TopologyView */
+  version: number;
+  changes: TopologyChange[];
+}
+
+export interface TopologyImpact {
+  /** 应用时原样带回；期间受影响范围变了会返回 CONFLICT 和新的预览 */
+  token: string;
+  /** stop：先停止，下次运行走新出口；reconnect：会话不停，网络短暂阻断后自动恢复 */
+  sessions: {
+    effect: 'stop' | 'reconnect';
+    sessionId: string;
+    title?: string;
+    kind: SessionKind;
+    type: EngineType;
+    accountId: string;
+    running: boolean;
+  }[];
+  browsers: { effect: 'stop' | 'reconnect'; profileId: string; label: string; tabs: number }[];
+  /** 会移动的成员，含因共用登录态被带上的 */
+  moves: { member: TopologyMember; label: string; from: string | null; to: string | null; linked?: boolean }[];
+  /** 没有出口、会立即断网的 Namespace 等提醒 */
+  warnings: string[];
+  /** 有值时不能应用 */
+  blocked?: string;
+}
+
+export interface TopologyApply extends TopologyRequest {
+  token: string;
+}
+
+/**
+ * HTTP 接口。失败统一返回 { error: EngineError } 加下面可能附带的最新数据。
+ * 接线时 WebSocket 推送 { t: 'engine.topology', view: TopologyView }，配置、状态、进度变化都推整份。
+ */
+export const TOPOLOGY_ROUTES = {
+  /** GET → TopologyView */
+  view: '/api/engine/topology',
+  /** POST TopologyRequest → TopologyImpact */
+  preview: '/api/engine/topology/preview',
+  /** POST TopologyApply → TopologyView；409 → TopologyConflict */
+  apply: '/api/engine/topology/apply',
+  /** POST { nodeId } → TopologyNode；只测连通和出口，不改配置 */
+  test: '/api/engine/topology/test',
+  /** POST { action: 'install' | 'start' | 'stop' } → EngineVmStatus；进度看推送 */
+  vm: '/api/engine/vm',
+} as const;
+
+export interface TopologyConflict {
+  error: EngineError;
+  view: TopologyView;
+  impact?: TopologyImpact;
+}
