@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref, SessionConfig } from '@cosyee/shared';
-import { Manager, type SessionAccounts } from './claude/manager.js';
+import { Manager, retryPromptText, type SessionAccounts } from './claude/manager.js';
 import type { DecisionStore } from './claude/decisionStore.js';
 import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './claude/handoff.js';
 import { Runner } from './claude/runner.js';
@@ -79,6 +79,7 @@ function userText(frame: Json): string {
 
 function makeHarness(opts: {
   now?: () => number;
+  deferRecover?: boolean;
   prefs?: Record<string, HandoffPref>;
   sessionDefaults?: SessionConfig | null;
   suggestAccount?: (excludeAccount: string) => { account: string; remainPct: number } | null;
@@ -131,6 +132,7 @@ function makeHarness(opts: {
   const prefs = opts.prefs ?? {};
   const manager = new Manager({
     dots,
+    deferRecover: opts.deferRecover,
     sessions,
     configs,
     queues,
@@ -164,7 +166,7 @@ function makeHarness(opts: {
     at: Date.now(),
     ...extra,
   });
-  return { store, stops, accounts, configs, manager, writesBySession, runnersBySession, started, handoffOrigins, sendOrigins, startSession, waitingStop };
+  return { store, stops, accounts, configs, manager, queues, writesBySession, runnersBySession, started, handoffOrigins, sendOrigins, startSession, waitingStop };
 }
 
 const PREF: HandoffPref = {
@@ -652,6 +654,225 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
   });
 });
 
+describe('额度压缩与原账号续跑', () => {
+  const compact = { account: 'acc-b', model: 'haiku' };
+  const original = { model: 'opus', effort: 'high', permissionMode: 'plan', ultracode: true } as const;
+  const boundary = { type: 'system', subtype: 'compact_boundary' };
+
+  function setup(bound: string | null = null, deferRecover = false) {
+    const h = makeHarness({ deferRecover });
+    if (bound) h.accounts.bind(SID, bound);
+    h.configs.set(SID, original);
+    const stop = h.waitingStop({ retryAt: 100, resetsAt: 1, account: bound ?? 'default', onReset: 'compact', onResetCompact: compact });
+    h.stops.set(SID, stop);
+    const client = { send: vi.fn() };
+    const start = () => h.manager.handle(client, { t: 'retry.compact', sessionId: SID, compact });
+    const running = async () => {
+      await vi.waitFor(() => expect(h.stops.get(SID)?.quotaCompact?.phase).toBe('compacting'));
+      const r = h.runnersBySession.get(SID)!;
+      r.handleMessage(initFrame);
+      return r;
+    };
+    return { ...h, start, client, stop, running };
+  }
+
+  it.each([null, 'acc-c'])('直接压缩并按原配置重试，恢复绑定 %s，隔离并发请求和用户消息', async bound => {
+    const h = setup(bound);
+    const send = vi.spyOn(Runner.prototype, 'send');
+    const resume = vi.spyOn(h.manager, 'resumeSession');
+    const restored = vi.fn();
+    h.stops.onChange((_, info) => { if (info?.state === 'waiting') restored(info); });
+    h.start();
+    expect(h.stops.get(SID)?.quotaCompact?.phase).toBe('switching-out');
+    h.manager.handle(h.client, { t: 'send', sessionId: SID, text: '第一条', cwd: dir, config: CFG, id: MSG, isNew: false });
+    const r = await h.running();
+    expect(h.accounts.boundAccount(SID)).toBe('acc-b');
+    expect(r.accountId).toBe('acc-b');
+    expect(r.config.model).toBe('haiku');
+    expect(h.stops.get(SID)?.quotaCompact).toMatchObject({
+      originalConfig: original, originalAccount: bound ?? 'default', originalBinding: { kind: 'claude', boundAccount: bound },
+    });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID, text: '第二条', cwd: dir, config: CFG, id: NEW_SID, isNew: false });
+    expect(h.queues.read(SID).map(q => q.text)).toEqual(['第一条', '第二条']);
+    expect(h.configs.get(SID)?.model).toBe('haiku');
+    h.start();
+    h.manager.handle(h.client, { t: 'retry.now', sessionId: SID });
+    h.manager.handle(h.client, { t: 'retry.cancel', sessionId: SID });
+    await h.manager.pollRetries();
+    expect(h.client.send.mock.calls.filter(([m]) => m.t === 'error')).toHaveLength(2);
+    expect(await h.manager.switchSessionAccount(SID, 'acc-c')).toMatchObject({ ok: false, code: 409 });
+    expect(h.manager.setStopOnReset(SID, 'retry')).toMatchObject({ ok: false });
+    expect(send.mock.calls.map(([text]) => text)).toEqual(['/compact']);
+    r.handleMessage(boundary);
+    r.handleMessage(resultOk);
+    expect(h.stops.get(SID)?.state).toBe('compacting'); // onTurnOk 不能清记录
+    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('retrying'));
+    expect(restored).toHaveBeenCalledWith(h.stop);
+    expect(h.accounts.boundAccount(SID)).toBe(bound);
+    expect(h.configs.get(SID)).toEqual(original);
+    expect(h.runnersBySession.get(SID)?.accountId).toBe(bound ?? 'default');
+    expect(send.mock.calls.map(([text]) => text)).toEqual(['/compact', retryPromptText('rate_limit'), '第一条', '第二条']);
+    expect(send.mock.calls.slice(1).every(([, config]) => config.model === 'opus' && config.effort === 'high')).toBe(true);
+    expect(resume).not.toHaveBeenCalled();
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+
+  it('服务启动恢复不接管本进程刚收到的压缩请求，空错误也按失败处理', async () => {
+    const h = setup(null, true);
+    h.start();
+    h.manager.startRecovery();
+    const r = await h.running();
+    h.manager['onRunnerStopped'](SID, { kind: 'transient', reason: '' });
+    r.handleMessage(boundary);
+    r.handleMessage(resultOk);
+    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('waiting'));
+    expect(h.stops.get(SID)?.error).toContain('压缩失败');
+    expect(h.accounts.boundAccount(SID)).toBeNull();
+    expect(h.manager.hasLiveRunner(SID)).toBe(false);
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+
+  it.each(['再次限额', '发送异常'])('续跑同步返回%s 时保留新错误，不释放暂存消息', async mode => {
+    const h = setup();
+    h.start();
+    const r = await h.running();
+    h.manager.handle(h.client, { t: 'send', sessionId: SID, text: '追加', cwd: dir, config: CFG, id: MSG, isNew: false });
+    const send = vi.spyOn(Runner.prototype, 'send').mockImplementation(() => {
+      if (mode === '发送异常') throw new Error(mode);
+      h.manager['onRunnerStopped'](SID, { kind: 'rate_limit', reason: mode });
+    });
+    r.handleMessage(boundary);
+    r.handleMessage(resultOk);
+    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('waiting'));
+    if (mode === '再次限额') {
+      expect(h.stops.get(SID)).toMatchObject({ reason: mode, attempts: 1 });
+      expect(h.stops.get(SID)?.onReset).toBeUndefined();
+    } else expect(h.stops.get(SID)).toMatchObject({ error: mode, onResetCompact: compact });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(h.queues.read(SID)).toMatchObject([{ text: '追加', state: 'held' }]);
+    await h.manager.shutdown(0); // 模拟同步失败的 send 不会启动子进程
+    await h.store.idle();
+  });
+
+  it('到点压缩后原账号再次额度用尽，产生全新的停止记录', async () => {
+    const h = setup();
+    await h.manager.pollRetries();
+    const r = await h.running();
+    r.handleMessage(boundary);
+    r.handleMessage(resultOk);
+    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('retrying'));
+    const retry = h.runnersBySession.get(SID)!;
+    retry.handleMessage(initFrame);
+    retry.handleMessage({ type: 'result', is_error: true, result: 'usage limit' });
+    expect(h.stops.get(SID)).toMatchObject({ kind: 'rate_limit', state: 'waiting', reason: 'usage limit', attempts: 1 });
+    expect(h.stops.get(SID)?.onReset).toBeUndefined();
+    expect(h.stops.get(SID)?.retryAt).toBeGreaterThan(Date.now());
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+
+  it('压缩中切回失败时移除临时绑定，保留显式原账号和暂存消息', async () => {
+    const h = setup('acc-c');
+    h.start();
+    const r = await h.running();
+    const check = h.accounts.validateTarget!;
+    h.accounts.validateTarget = id => id === 'acc-c' ? { ok: false, code: 400, error: '未登录' } : check(id);
+    h.manager.handle(h.client, { t: 'send', sessionId: SID, text: '追加', cwd: dir, config: CFG, id: MSG, isNew: false });
+    r.handleMessage(boundary);
+    r.handleMessage(resultOk);
+    await vi.waitFor(() => expect(h.stops.get(SID)?.error).toContain('切回原账号失败'));
+    expect(h.accounts.boundAccount(SID)).toBe('acc-c');
+    expect(h.configs.get(SID)).toEqual(original);
+    expect(h.manager.hasLiveRunner(SID)).toBe(false);
+    await h.manager.deliverPeerQueue(SID);
+    expect(h.queues.read(SID)).toMatchObject([{ text: '追加', state: 'held' }]);
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+
+  it.each(['无边界', '回合报错', '中断', '取消', '切回失败'])('%s 时恢复 waiting 和原绑定，不续跑也不反复触发', async mode => {
+    const h = setup();
+    const send = vi.spyOn(Runner.prototype, 'send');
+    h.start();
+    const r = await h.running();
+    if (mode === '切回失败') h.accounts.valid.delete('default');
+    if (mode === '取消') h.manager.handle(h.client, { t: 'interrupt', sessionId: SID });
+    else {
+      r.handleMessage(mode === '无边界' ? { ...boundary, parent_tool_use_id: 'child' } : boundary);
+      r.handleMessage(mode === '回合报错' ? { type: 'result', is_error: true, result: 'compact failed' }
+        : mode === '中断' ? { ...resultOk, terminal_reason: 'interrupted' } : resultOk);
+    }
+    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('waiting'));
+    const result = h.stops.get(SID);
+    expect(result).toMatchObject({ retryAt: 100, resetsAt: 1, error: expect.any(String), onReset: 'compact', onResetCompact: compact });
+    expect(result?.quotaCompact).toBeUndefined();
+    if (mode === '切回失败') expect(result?.error).toContain('切回原账号失败');
+    if (mode === '回合报错') expect(result?.error).toContain('compact failed');
+    expect(h.accounts.boundAccount(SID)).toBeNull();
+    expect(h.configs.get(SID)).toEqual(original);
+    await h.manager.pollRetries();
+    expect(h.stops.get(SID)?.state).toBe('waiting');
+    expect(send).toHaveBeenCalledTimes(1);
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+
+  it('重启从磁盘快照切回原账号，清除 inflight，不续跑', async () => {
+    const file = path.join(dir, 'state.json');
+    const store = new StateStore(file);
+    const snapshot = {
+      phase: 'compacting', target: compact, originalAccount: 'acc-c',
+      originalBinding: { kind: 'claude', boundAccount: 'acc-c' }, originalConfig: original,
+    } as const;
+    new StopStore(store).set(SID, {
+      kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', quotaCompact: snapshot,
+      at: 100, retryAt: 300, cwd: dir, onReset: 'compact', onResetCompact: compact,
+    });
+    new DotState(store).markInflight(SID, dir, 'generating');
+    await store.idle();
+    const h = makeHarness();
+    h.accounts.bind(SID, 'acc-b');
+    h.configs.set(SID, { ...CFG, model: 'haiku' });
+    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('waiting'));
+    expect(h.stops.get(SID)).toMatchObject({ error: expect.stringContaining('服务重启'), retryAt: 300, onResetCompact: compact });
+    expect(h.stops.get(SID)?.quotaCompact).toBeUndefined();
+    expect(h.accounts.boundAccount(SID)).toBe('acc-c');
+    expect(h.configs.get(SID)).toEqual(original);
+    expect(h.store.state.inflight[SID]).toBeUndefined();
+    expect(h.runnersBySession.size).toBe(0);
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+
+  it('WS 与到点动作校验目标，切换动作与取消清除目标和错误', async () => {
+    const h = setup();
+    for (const bad of [undefined, {}, { ...compact, account: 'default' }, { ...compact, account: 'gone' }, { ...compact, model: 'bad' }]) {
+      expect(h.manager.setStopOnReset(SID, 'compact', bad as typeof compact)).toMatchObject({ ok: false });
+      h.manager.handle(h.client, { t: 'retry.compact', sessionId: SID, compact: bad as typeof compact });
+    }
+    await vi.waitFor(() => expect(h.client.send.mock.calls.filter(([m]) => m.t === 'error')).toHaveLength(5));
+    expect(h.manager.setStopOnReset(SID, 'retry')).toEqual({ ok: true });
+    expect(h.stops.get(SID)).not.toHaveProperty('onReset');
+    expect(h.stops.get(SID)).not.toHaveProperty('onResetCompact');
+    expect(h.stops.get(SID)).not.toHaveProperty('error');
+    h.manager.setStopOnReset(SID, 'compact', compact);
+    h.manager.handle(h.client, { t: 'retry.cancel', sessionId: SID });
+    expect(h.stops.get(SID)).not.toHaveProperty('onResetCompact');
+    h.stops.set(SID, { ...h.stop, onResetCompact: undefined });
+    await h.manager.pollRetries();
+    expect(h.stops.get(SID)?.error).toContain('缺少');
+    h.stops.set(SID, h.stop);
+    h.accounts.valid.delete('acc-b');
+    await h.manager.pollRetries();
+    expect(h.stops.get(SID)).toMatchObject({ state: 'waiting', error: '账号不存在' });
+    expect(h.runnersBySession.size).toBe(0);
+    await h.manager.shutdown();
+    await h.store.idle();
+  });
+});
+
 describe('HTTP：handoff / handoff-prefs / retry-action', () => {
   async function startHttp(h: ReturnType<typeof makeHarness>, extra: Partial<HttpDeps> = {}) {
     let port = 0;
@@ -717,8 +938,16 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
       h.stops.set(SID, h.waitingStop());
       expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'handoff' })).status).toBe(200);
       expect(h.stops.get(SID)?.onReset).toBe('handoff');
+      const compact = { account: 'acc-c', model: 'haiku' };
+      const action = `/api/sessions/${SID}/retry-action`;
+      for (const bad of [undefined, {}, { account: 'acc-c', model: 1 }, { ...compact, account: 'acc-b' }]) {
+        expect((await srv.post(action, { action: 'compact', compact: bad })).status).toBe(400);
+      }
+      expect((await srv.post(action, { action: 'compact', compact })).status).toBe(200);
+      expect(h.stops.get(SID)).toMatchObject({ onReset: 'compact', onResetCompact: compact });
       expect((await srv.post(`/api/sessions/${SID}/retry-action`, { action: 'switch' })).status).toBe(200);
       expect(h.stops.get(SID)?.onReset).toBe('switch');
+      expect(h.stops.get(SID)).not.toHaveProperty('onResetCompact');
     } finally {
       await srv.close();
     }

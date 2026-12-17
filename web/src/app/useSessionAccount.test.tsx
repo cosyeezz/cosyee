@@ -130,6 +130,125 @@ it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表�
   expect(loadModels).not.toHaveBeenCalled();
 });
 
+describe('额度卡压缩模型', () => {
+  const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', attempts: 0, reason: 'limit', at: 1, retryAt: 60_000 };
+  const props: UseSessionAccountArgs = {
+    accounts: sampleAccounts([{ id: 'main', name: '当前' }, { id: 'other', name: '备用' }]),
+    current: sampleSession({ account: 'main' }),
+    view: { id: 's1', accountSwitch: null, stop },
+    running: false, pricing: emptyPricing, findSession: () => undefined,
+  };
+  const choices = () => latestApi!.stopHandoff?.compactChoices;
+
+  it('压缩期间的换号事件不提供普通换号操作，也不加载候选账号', async () => {
+    const loadModels = vi.fn();
+    const accountSwitch = { state: 'waiting' as const, to: 'other' };
+    render({ ...props, loadModels, view: { id: 's1', accountSwitch, stop: { ...stop, state: 'compacting' } } });
+    await flush();
+    expect(latestApi!.notice).toBeNull();
+    expect(latestApi!.stopHandoff).toBeNull();
+    expect(loadModels).not.toHaveBeenCalled();
+    render({ ...props, view: { id: 's1', accountSwitch, stop: null } });
+    expect(latestApi!.notice).not.toBeNull();
+  });
+
+  it('额度卡消失时停止加载排队中的账号，已返回的结果不再展示', async () => {
+    const accounts = sampleAccounts(['main', 'a', 'b', 'c', 'd'].map(id => ({ id, name: id })));
+    const pending: Array<() => void> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!url.includes('/api/engines')) return Response.json({});
+      await new Promise<void>(resolve => pending.push(resolve));
+      return Response.json([{ id: 'pi', models: [{ id: 'm', name: 'Model' }] }]);
+    }));
+    const args = { ...props, accounts, engine: 'pi' as const, current: sampleSession({ engine: 'pi', account: 'main' }) };
+    render(args);
+    await flush();
+    expect(pending).toHaveLength(3);
+    render({ ...args, view: { id: 's1', accountSwitch: null, stop: { ...stop, state: 'stopped' } } });
+    await act(async () => pending.forEach(resolve => resolve()));
+    expect(pending).toHaveLength(3);
+    expect(choices()).toEqual([]);
+  });
+
+  it('Claude 按当前会话账号排除，复用模型列表与映射名，并按动作保存或清除目标', async () => {
+    const loadModels = vi.fn();
+    const args = {
+      ...props, loadModels, current: sampleSession({ account: 'other' }),
+      view: { id: 's1', accountSwitch: null, stop: { ...stop, account: 'main' } },
+    };
+    render(args);
+    await flush();
+    expect(loadModels).toHaveBeenCalledWith('main');
+    expect(loadModels).not.toHaveBeenCalledWith('other');
+    expect(choices()).toEqual([]);
+    render({ ...args, models: {
+      other: { list: [{ value: 'opus', displayName: 'Opus' }], map: null },
+      main: { list: null, map: {
+        alias: { sonnet: { id: 'provider/default', label: '映射模型' } },
+        extra: [{ id: 'provider/fast', label: '快速模型' }],
+      } },
+    } });
+    const target = { account: 'main', model: 'sonnet' };
+    expect(choices()).toEqual([
+      { target, label: '当前 · 映射模型' },
+      { target: { account: 'main', model: 'provider/fast' }, label: '当前 · 快速模型' },
+    ]);
+    await latestApi!.stopHandoff!.onResetAction('compact', target);
+    await latestApi!.stopHandoff!.onResetAction('switch');
+    const calls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/api/sessions/s1/retry-action'));
+    expect(calls.map(([, init]) => [init?.method, JSON.parse(String(init?.body))])).toEqual([
+      ['POST', { action: 'compact', compact: target }], ['POST', { action: 'switch' }],
+    ]);
+  });
+
+  it('Claude 仅补读已登录的其它账号，未登录、过期、停用或只剩当前账号时无选项', async () => {
+    const accounts = sampleAccounts([
+      { id: 'main', name: '当前' }, { id: 'other', name: '备用' }, { id: 'off', name: '停用' },
+      { id: 'out', name: '未登录' }, { id: 'expired', name: '已过期' },
+    ]);
+    accounts.list[2]!.disabled = true;
+    accounts.list[3]!.loggedIn = false;
+    accounts.list[4]!.loginExpiresAt = 1;
+    const loadModels = vi.fn();
+    const src = { list: [{ value: 'sonnet', displayName: 'Sonnet', description: 'Sonnet 5 · 模型介绍' }], map: null };
+    const models = Object.fromEntries(accounts.list.map(a => [a.id, src]));
+    render({ ...props, accounts, current: sampleSession({}), models, loadModels });
+    await flush();
+    // 当前账号仍为交接说明读一次，压缩候选只读备用账号。
+    expect(loadModels.mock.calls).toEqual([['main'], ['other']]);
+    expect(choices()).toEqual([{ target: { account: 'other', model: 'sonnet' }, label: '备用 · Sonnet 5' }]);
+    render({ ...props, accounts: { ...accounts, list: accounts.list.filter(a => a.id !== 'other') }, models, loadModels });
+    expect(choices()).toEqual([]);
+  });
+
+  it.each(['agy', 'codex', 'pi'] as const)('%s 仅在额度等待时按账号加载，使用同引擎展示名，空表不冒出 Claude 模型', async engine => {
+    const fetcher = vi.fn(async (url: string) => {
+      if (!url.includes('/api/engines')) return Response.json({});
+      return Response.json([
+        { id: 'claude', models: [{ id: 'opus', name: 'Opus' }] },
+        { id: engine, models: url.includes('empty') ? [] : [{ id: 'vendor/m', name: '引擎模型' }] },
+      ]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const accounts = sampleAccounts([
+      { id: 'main', name: '当前' }, { id: 'other', name: '备用' }, { id: 'empty', name: '空表' },
+    ]);
+    const args = { ...props, accounts, engine, current: sampleSession({ account: 'main', engine }), loadModels: vi.fn() };
+    const urls = () => fetcher.mock.calls.map(([url]) => url).filter(url => url.includes('/api/engines'));
+    render({ ...args, view: { id: 's1', accountSwitch: null, stop: { ...stop, kind: 'transient' } } });
+    await flush();
+    expect(urls()).toEqual([]);
+    render(args);
+    await flush();
+    expect(urls()).toEqual(['/api/engines?account=other', '/api/engines?account=empty']);
+    expect(args.loadModels).not.toHaveBeenCalled();
+    expect(choices()).toEqual([{ target: { account: 'other', model: 'vendor/m' }, label: '备用 · 引擎模型' }]);
+    render({ ...args, view: { id: 's1', accountSwitch: null, stop: { ...stop, onReset: 'switch' } } });
+    await flush();
+    expect(urls()).toHaveLength(2);
+  });
+});
+
 describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => {
   it('打开 accountMissing 会话自动弹出一次切换框；关闭后不重复弹；切走再切回可再弹；单账号也显示 headerMark', async () => {
     const accounts = sampleAccounts([{ id: 'w1', name: 'Work1', active: true }]);

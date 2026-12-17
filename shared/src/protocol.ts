@@ -2931,19 +2931,43 @@ export type ClientMsg =
   | { t: 'delegate.send'; sessionId: string; toolUseId: string; text: string; mode?: DelegateSendMode }
   /** 立即重试一次因错误停止的会话（同样要求会话空闲）；没有停止记录时忽略 */
   | { t: 'retry.now'; sessionId: string }
+  /** 临时借用同一引擎下的另一个账号直接压缩，再切回原账号重试 */
+  | { t: 'retry.compact'; sessionId: string; compact: CompactTarget }
   /** 取消自动重试：停止记录保留（state=stopped）用于显示原因 */
   | { t: 'retry.cancel'; sessionId: string };
+
+export type StopResetAction = 'retry' | 'handoff' | 'switch' | 'compact';
+export interface CompactTarget {
+  account: string;
+  model: string;
+}
+
+export interface SessionEngineBinding {
+  engine: NonNullable<SessionConfig['engine']>;
+  accountId?: string;
+  nativeId?: string;
+}
+
+export interface QuotaCompactSnapshot {
+  phase: 'switching-out' | 'compacting' | 'switching-back';
+  target: CompactTarget;
+  originalAccount: string;
+  originalBinding:
+    | { kind: 'claude'; boundAccount: string | null }
+    | { kind: 'engine'; binding: SessionEngineBinding };
+  originalConfig: SessionConfig;
+}
 
 /**
  * 会话因错误停止的记录（服务端落盘，切换会话 / 重启后仍在）。
  * rate_limit：额度用尽，到 retryAt（额度重置时间之后）自动重试；transient：过载 / 5xx / 网络 / 进程异常退出，按退避自动重试；
  * fatal：安全拦截、未登录、上下文过长等，不自动重试，只用于显示原因；
  * interrupted：一轮执行中服务被关闭 / 重启 / 崩溃，启动时补记，state = stopped，只提供手动重试。
- * state：waiting = 等待自动重试；retrying = 已发出重试消息、这一轮在执行；gave_up = 多次自动重试仍失败；stopped = 用户取消、fatal 或 interrupted。
- * 用户自己发消息 / 回退 / 删除会话、或重试成功后记录清除。
+ * state：waiting = 等待重试；retrying = 正在重试；compacting = 临时换号压缩并恢复；gave_up = 多次自动重试仍失败；stopped = 用户取消、fatal 或 interrupted。
+ * 用户自己发消息 / 回退 / 删除会话、或重试成功后记录清除。额度压缩期间发来的消息暂存，保留停止记录。
  */
 export type StopKind = 'rate_limit' | 'transient' | 'fatal' | 'interrupted';
-export type StopState = 'waiting' | 'retrying' | 'gave_up' | 'stopped';
+export type StopState = 'waiting' | 'retrying' | 'compacting' | 'gave_up' | 'stopped';
 export interface StopInfo {
   kind: StopKind;
   /** 错误原文（额度提示 / API Error / 退出原因） */
@@ -2963,8 +2987,13 @@ export interface StopInfo {
   account?: string;
   /** rate_limit 时建议切换的其它可用账号（剩余额度最多的） */
   suggest?: { account: string; remainPct: number };
-  /** rate_limit 且 waiting 时，到点后做什么：retry = 自动重试（缺省）；handoff = 原账号整理后交给新会话；switch = 切到剩余额度最多的账号重跑原请求 */
-  onReset?: 'retry' | 'handoff' | 'switch';
+  /** 等待额度重置时的到点动作，缺省为自动重试 */
+  onReset?: StopResetAction;
+  onResetCompact?: CompactTarget;
+  /** 临时换号之前落盘，恢复原绑定及配置后清除 */
+  quotaCompact?: QuotaCompactSnapshot;
+  /** 额度压缩或恢复失败的原因，保留原停止原因 reason */
+  error?: string;
 }
 
 /** 交接时一组账号 / 模型 / 思考程度的选择 */

@@ -929,6 +929,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
       : engine === 'codex' ? id ? codexAccounts?.accountFor(id) : codexAccounts?.active()
       : id ? piAccounts?.accountFor(id) : piAccounts?.active()) ?? null,
+    engineLoggedIn: (engine, id) => !store.isAccountDisabled(engine, id) && (engine === 'agy'
+      ? agyAccounts?.loggedIn(id) : engine === 'codex' ? codexAccounts?.loggedIn(id) : piAccounts?.loggedIn(id)) === true,
     codexModels: async (accountId, refresh) => {
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
       return list.models.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts }));

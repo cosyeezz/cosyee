@@ -9,7 +9,7 @@ import type {
   MainPromptPreview,
   DelegatePromptPreview,
   GlobalPromptPreview,
-  Decision, PromptCountdownSettings,
+  Decision, PromptCountdownSettings, CompactTarget, StopResetAction,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
@@ -460,9 +460,9 @@ export const api = {
   /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
-  /** 额度等待中设置到点后做什么：retry = 自动重试，switch = 切到剩余额度最多的账号重跑原请求，handoff = 按交接设置整理到新会话执行（只允许 rate_limit 且等待中，否则 400） */
-  setRetryAction: (id: string, action: 'retry' | 'handoff' | 'switch') =>
-    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/retry-action`, { action }),
+  /** 等待额度重置时设置到点动作，只有压缩需要指定其它账号及模型 */
+  setRetryAction: (id: string, action: StopResetAction, compact?: CompactTarget) =>
+    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/retry-action`, action === 'compact' ? { action, compact } : { action }),
   /** 取消等待安全点中的单会话账号切换 */
   cancelSessionAccountSwitch: (id: string) =>
     req<{ ok: true; cancelled: boolean }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/account`),

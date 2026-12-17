@@ -1049,7 +1049,8 @@ button.cz-flow__diagram { cursor: zoom-in; }
 .cz-flow__stop.is-waiting {
   border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
 }
-.cz-flow__stop.is-retrying {
+.cz-flow__stop.is-retrying,
+.cz-flow__stop.is-compacting {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
 }
 .cz-flow__stop.is-gave_up,
@@ -1066,7 +1067,8 @@ button.cz-flow__diagram { cursor: zoom-in; }
 .cz-flow__stop.is-waiting .cz-flow__stop-dot {
   background: var(--warn);
 }
-.cz-flow__stop.is-retrying .cz-flow__stop-dot {
+.cz-flow__stop.is-retrying .cz-flow__stop-dot,
+.cz-flow__stop.is-compacting .cz-flow__stop-dot {
   background: var(--accent);
   animation: cz-flow-compact-pulse 1.4s var(--ease) infinite;
 }
@@ -1190,13 +1192,14 @@ button.cz-flow__diagram { cursor: zoom-in; }
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.cz-flow__stop-sub--error { color: var(--danger); }
+.cz-flow__stop-sub--error { color: var(--danger); white-space: normal; overflow-wrap: anywhere; }
 .cz-flow__stop-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* ---------- 切换执行账号的等待提示条（AccountSwitchNotice，复用停止提示条外观） ---------- */
 .cz-flow__stop.is-switching { border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
 .cz-flow__stop.is-switching .cz-flow__stop-dot { background: var(--accent); animation: cz-flow-compact-pulse 1.4s var(--ease) infinite; }
 .cz-flow__stop.is-switch-failed { border-color: color-mix(in srgb, var(--danger) 32%, var(--border)); }
+:root[data-motion="reduce"] .cz-flow__stop.is-compacting .cz-flow__stop-dot,
 :root[data-motion="reduce"] .cz-flow__stop.is-switching .cz-flow__stop-dot { animation: none; }
 
 .cz-flow__compression {

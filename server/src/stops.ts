@@ -1,6 +1,7 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import type { StopInfo, StopKind, StopState } from '@cosyee/shared';
+import type { CompactTarget, QuotaCompactSnapshot, StopInfo, StopKind, StopState } from '@cosyee/shared';
+import { isEngineId } from './engine/sessionEngines.js';
 import type { StateStore } from './workspaces.js';
 
 /** 额度用尽时在 resetsAt 之后额外等待的缓冲时间（毫秒） */
@@ -89,7 +90,48 @@ export interface StopEntry {
   info: StopInfo;
 }
 
-function cloneStop(info: StopInfo): StopInfo {
+function nonempty(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim();
+}
+
+export function isCompactTarget(value: unknown): value is CompactTarget {
+  const target = value as Partial<CompactTarget> | null;
+  return nonempty(target?.account) && nonempty(target.model);
+}
+
+function cloneTarget({ account, model }: CompactTarget): CompactTarget {
+  return { account, model };
+}
+
+// 读档和运行时复制使用同一白名单，避免快照携带额外字段或与正在变更的绑定共享引用。
+function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | undefined {
+  const { phase, target, originalAccount, originalBinding: b, originalConfig: c } = value;
+  if (phase !== 'switching-out' && phase !== 'compacting' && phase !== 'switching-back') return;
+  if (!isCompactTarget(target) || !nonempty(originalAccount) || originalAccount === target.account) return;
+  if (!nonempty(c?.model) || !['low', 'medium', 'high', 'xhigh', 'max'].includes(c.effort)) return;
+  let originalBinding: QuotaCompactSnapshot['originalBinding'];
+  if (b?.kind === 'claude' && (b.boundAccount === null || nonempty(b.boundAccount))) {
+    if (c.engine !== undefined && c.engine !== 'claude') return;
+    originalBinding = { kind: 'claude', boundAccount: b.boundAccount };
+  } else if (b?.kind === 'engine' && b.binding) {
+    const { engine, accountId, nativeId } = b.binding;
+    if (!isEngineId(engine) || engine === 'claude' || (c.engine !== undefined && c.engine !== engine)) return;
+    if (accountId !== undefined && accountId !== originalAccount) return;
+    if (nativeId !== undefined && !nonempty(nativeId)) return;
+    originalBinding = { kind: 'engine', binding: { engine, ...(accountId && { accountId }), ...(nativeId && { nativeId }) } };
+  } else return;
+  return {
+    phase, target: cloneTarget(target), originalAccount, originalBinding,
+    originalConfig: {
+      model: c.model, effort: c.effort,
+      ...(c.engine && { engine: c.engine }),
+      ...(typeof c.ultracode === 'boolean' && { ultracode: c.ultracode }),
+      ...((c.permissionMode === 'auto' || c.permissionMode === 'plan') && { permissionMode: c.permissionMode }),
+    },
+  };
+}
+
+export function cloneStop(info: StopInfo): StopInfo {
   const out: StopInfo = {
     kind: info.kind,
     reason: info.reason,
@@ -105,6 +147,15 @@ function cloneStop(info: StopInfo): StopInfo {
     out.suggest = { account: info.suggest.account, remainPct: info.suggest.remainPct };
   }
   if (info.onReset === 'retry' || info.onReset === 'handoff' || info.onReset === 'switch') out.onReset = info.onReset;
+  if (info.onReset === 'compact' && info.kind === 'rate_limit') {
+    out.onReset = 'compact';
+    if (isCompactTarget(info.onResetCompact)) out.onResetCompact = cloneTarget(info.onResetCompact);
+  }
+  if (nonempty(info.error)) out.error = info.error;
+  if (info.quotaCompact && info.kind === 'rate_limit') {
+    const snapshot = cloneQuotaCompact(info.quotaCompact);
+    if (snapshot) out.quotaCompact = snapshot;
+  }
   return out;
 }
 
@@ -127,7 +178,7 @@ export class StopStore {
     let changed = false;
     const fallbackRetryAt = this.now() + RECOVER_RETRY_DELAY_MS;
     for (const [id, info] of Object.entries(stops)) {
-      if (info.state === 'retrying') {
+      if (info.state === 'retrying' && !info.quotaCompact) {
         const hasRetryAt = typeof info.retryAt === 'number' && Number.isFinite(info.retryAt);
         const hasReset = typeof info.resetsAt === 'number' && Number.isFinite(info.resetsAt) && info.resetsAt > 0;
         const resetRetryAt = hasReset ? info.resetsAt! * 1000 + RATE_LIMIT_BUFFER_MS : undefined;
@@ -146,6 +197,11 @@ export class StopStore {
       }
     }
     if (changed) this.store.save();
+  }
+
+  /** 换号前先等恢复快照落盘，原生引擎绑定是独立文件。 */
+  async idle(): Promise<void> {
+    await this.store.idle();
   }
 
   /** 注册变化回调；返回取消订阅函数 */

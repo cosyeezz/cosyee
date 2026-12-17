@@ -18,7 +18,8 @@ paths:
 - server.ts 的 configs.set 先用 knownEngineId 检查绑定，未知时保留原配置。去重比较引擎时将缺省值视为 claude。会话额度查询先检查持久化绑定，未知时直接返回 null，即使请求显式指定引擎或账号也不查询凭据或调用 CLI。
 - 草稿创建、WS config 与首条 send 都经过 Manager.validateSessionConfig（claude/manager.ts:3644、claude/manager.ts:1558、claude/manager.ts:2136）。省略 engine 沿用绑定。只允许尚无绑定、正式 runner、档案绑定和历史的草稿改引擎。非 Claude 草稿校验后写账号，已有 nativeId 或档案绑定时不能借草稿改账号（claude/manager.ts:3650）。
 - validateEngineConfig 对 Claude 调 validateConfig。Agy、Pi 要求非空模型，账号模型表非空时还要命中，effort 限 low、medium、high、xhigh，permissionMode 可省略或选 auto、plan（engine/validate.ts:8、claude/manager.ts:3658）。默认设置和交接另有校验，见[账号模型](../accounts/engine.md)。
-- createEngine 对 Claude 沿用 createRunner，其他引擎复用 buildRunner 初始化与事件处理，onNativeId 更新绑定。Agy 保存原生 sessionId，Pi 保存会话文件路径，初始指向数据目录的 pi-sessions/<id>.jsonl（claude/manager.ts:3669、claude/manager.ts:3704）。
+- createEngine 对 Claude 沿用 createRunner，其他引擎复用 buildRunner 初始化与事件处理。onNativeId 更新绑定，Agy 保存原生 sessionId，Codex 保存 thread.id，Pi 保存会话文件路径，初始指向数据目录的 pi-sessions/<id>.jsonl。
+- [额度压缩](../accounts/quota.md)按快照恢复原来的 accountId，包括原本省略的情况。反向迁移成功时保留最新 nativeId。Agy 复制会话数据库，Codex 复制 rollout，Pi 沿用会话文件。
 
 ## 踩坑
 

@@ -7,7 +7,7 @@ import {
   type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
-import type { ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
+import type { CompactTarget, ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { DraftEnginePicker } from '../ui/composer/DraftEnginePicker';
 import { DraftSetupPicker } from '../ui/composer/DraftSetupPicker';
 import { useEngineAccountLists, useEngineData } from './useEngineData';
@@ -2041,6 +2041,9 @@ export function MainApp() {
   const onRetryCancel = useCallback(() => {
     if (sel) socket.send({ t: 'retry.cancel', sessionId: sel.id });
   }, [sel]);
+  const onCompactNow = useCallback((compact: CompactTarget) => {
+    if (sel) socket.send({ t: 'retry.compact', sessionId: sel.id, compact });
+  }, [sel]);
 
   // 委派任务：停止（子代理行与浮层里的按钮）
   const selId0 = sel?.id ?? null;
@@ -2465,22 +2468,25 @@ export function MainApp() {
   });
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
   const [claudeLoading, setClaudeLoading] = useState<Record<string, boolean>>({});
-  const claudeSeqs = useRef(new Map<string, number>());
-  const loadClaudeModels = useCallback((accountId: string, refresh: boolean) => {
+  const claudeRequests = useRef(new Map<string, Promise<void>>());
+  const loadClaudeModels = useCallback((accountId: string, refresh = false) => {
     if (!refresh && modelLists.current.has(accountId)) return;
-    const seq = (claudeSeqs.current.get(accountId) ?? 0) + 1;
-    claudeSeqs.current.set(accountId, seq);
+    const pending = claudeRequests.current.get(accountId);
+    if (!refresh && pending) return pending;
     setClaudeLoading((m) => ({ ...m, [accountId]: true }));
-    api.cliModels({ account: accountId, refresh })
+    const request = api.cliModels({ account: accountId, refresh })
       .then((r) => {
-        if (claudeSeqs.current.get(accountId) === seq) storeModels(accountId, r);
+        if (claudeRequests.current.get(accountId) === request) storeModels(accountId, r);
       })
       .catch(() => {})
       .finally(() => {
-        if (claudeSeqs.current.get(accountId) === seq) {
+        if (claudeRequests.current.get(accountId) === request) {
+          claudeRequests.current.delete(accountId);
           setClaudeLoading((m) => (m[accountId] ? { ...m, [accountId]: false } : m));
         }
       });
+    claudeRequests.current.set(accountId, request);
+    return request;
   }, [storeModels]);
   const claudeSubagentModels = useMemo(() => {
     const out: Record<string, ClaudeAccountModels> = {};
@@ -2714,7 +2720,7 @@ export function MainApp() {
     contextTokens: liveContext?.usedTokens ?? null,
     findSession,
     models: claudeSubagentModels,
-    loadModels: (id) => loadClaudeModels(id, false),
+    loadModels: loadClaudeModels,
     accountConfigs: boot?.accountConfigs,
     defaults: boot?.defaults ?? null,
     config: activeSessionId ? config : null,
@@ -3447,6 +3453,7 @@ export function MainApp() {
             stop={view?.stop ?? null}
             onRetryNow={onRetryNow}
             onRetryCancel={onRetryCancel}
+            onCompactNow={onCompactNow}
             stopHandoff={acctUi.stopHandoff}
             hasMore={view?.hasMore ?? false}
             loadingMore={view?.loadingMore ?? false}

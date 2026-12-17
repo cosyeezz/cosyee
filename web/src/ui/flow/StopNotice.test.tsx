@@ -197,8 +197,99 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
   const stopped: StopInfo = { ...waiting, state: 'stopped', retryAt: undefined };
   const resetTrig = () => host!.querySelector<HTMLElement>('[aria-label="额度重置到点后"]');
   const nextTrig = () => host!.querySelector<HTMLElement>('[aria-label="接下来怎么做"]');
+  const modelTrig = () => host!.querySelector<HTMLElement>('[aria-label="压缩模型"]');
   const btn = (text: string) => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')].find((b) => b.textContent === text)!;
   const texts = () => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')].map((b) => b.textContent);
+
+  const first = { account: 'a:b', model: 'c' };
+  const second = { account: 'a', model: 'b:c' };
+  const compactChoices = [
+    { target: first, label: '工作 · Sonnet' },
+    { target: second, label: '个人 · Opus' },
+  ];
+  const compactProps = () => ({
+    stop: waiting, now, compactChoices, onCompactNow: vi.fn(), onResetAction: vi.fn(),
+    onHandoff: vi.fn(), onHandoffNow: vi.fn(), onRetryNow: vi.fn(), onRetryCancel: vi.fn(),
+  });
+
+  it('额度等待时选择压缩默认回写首项，切换模型按完整账号和模型分派立即执行，改选重试清除目标', async () => {
+    const props = compactProps();
+    await mount(props);
+    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '整理到新会话执行', '压缩后继续执行']);
+    await pickSelect(resetTrig()!, 'compact');
+    expect(props.onResetAction).toHaveBeenCalledWith('compact', first);
+    expect(modelTrig()!.textContent).toBe('工作 · Sonnet');
+    expect(await openSelect(modelTrig()!)).toEqual(['工作 · Sonnet', '个人 · Opus']);
+    const values = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(selectValue);
+    expect(values[0]).not.toBe(values[1]);
+    await pickSelect(modelTrig()!, values[1]!);
+    expect(props.onResetAction).toHaveBeenLastCalledWith('compact', second);
+    expect(texts()).toEqual(['立即执行', '取消']);
+    await click(btn('立即执行'));
+    expect(props.onCompactNow).toHaveBeenCalledWith(second);
+    expect(props.onRetryNow).not.toHaveBeenCalled();
+    expect(props.onHandoffNow).not.toHaveBeenCalled();
+    await pickSelect(resetTrig()!, 'retry');
+    expect(props.onResetAction).toHaveBeenLastCalledWith('retry');
+    expect(modelTrig()).toBeNull();
+    await pickSelect(resetTrig()!, 'compact');
+    expect(props.onResetAction).toHaveBeenLastCalledWith('compact', first);
+  });
+
+  it('模型或动作回写失败都退回已保存的压缩目标，服务端只改目标也同步', async () => {
+    const props = compactProps();
+    const stop: StopInfo = { ...waiting, onReset: 'compact', onResetCompact: second };
+    props.onResetAction.mockRejectedValue(new Error('400'));
+    await mount({ ...props, stop });
+    expect(modelTrig()!.textContent).toBe('个人 · Opus');
+    await openSelect(modelTrig()!);
+    await pickSelect(modelTrig()!, selectValue(document.querySelector<HTMLElement>('[role="option"]')!));
+    expect(props.onResetAction).toHaveBeenCalledWith('compact', first);
+    expect(modelTrig()!.textContent).toBe('个人 · Opus');
+    await pickSelect(resetTrig()!, 'handoff');
+    expect(selectValue(resetTrig()!)).toBe('compact');
+    expect(modelTrig()!.textContent).toBe('个人 · Opus');
+    await act(async () => root!.render(<StopNotice {...props} stop={{ ...stop, onResetCompact: first }} />));
+    expect(modelTrig()!.textContent).toBe('工作 · Sonnet');
+  });
+
+  it('已保存的压缩目标失效时不自动换号，立即执行只在卡片内提示', async () => {
+    const props = compactProps();
+    await mount({ ...props, compactChoices: [compactChoices[0]!], stop: { ...waiting, onReset: 'compact', onResetCompact: second } });
+    expect(selectValue(modelTrig()!)).toBe('');
+    await click(btn('立即执行'));
+    expect(host!.querySelector('[role="alert"]')?.textContent).toContain('请选择可用的压缩模型');
+    expect(props.onCompactNow).not.toHaveBeenCalled();
+    expect(props.onResetAction).not.toHaveBeenCalled();
+  });
+
+  it('无目标或已取消等待时不提供压缩动作', async () => {
+    const props = compactProps();
+    await mount({ ...props, compactChoices: [] });
+    expect(await openSelect(resetTrig()!)).not.toContain('压缩后继续执行');
+    await pickSelect(resetTrig()!, 'handoff');
+    await act(async () => root!.render(<StopNotice {...props} stop={stopped} />));
+    expect(await openSelect(nextTrig()!)).not.toContain('压缩后继续执行');
+  });
+
+  it('压缩中隐藏倒计时和操作区，失败后显示服务端错误，再次执行或改动作清除', async () => {
+    const props = compactProps();
+    const stop: StopInfo = { ...waiting, onReset: 'compact', onResetCompact: second };
+    await mount({ ...props, stop: { ...stop, state: 'compacting' } });
+    expect(host!.querySelector('.is-compacting')?.getAttribute('aria-busy')).toBe('true');
+    expect(host!.textContent).toBe('正在压缩并切回原账号…');
+    expect(buttons()).toHaveLength(0);
+    const failed = { ...stop, error: '压缩失败，已切回原账号' };
+    await act(async () => root!.render(<StopNotice {...props} stop={failed} />));
+    expect(host!.querySelector('[role="alert"]')?.textContent).toBe(failed.error);
+    await click(btn('立即执行'));
+    expect(props.onCompactNow).toHaveBeenCalledWith(second);
+    expect(host!.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => root!.render(<StopNotice {...props} stop={{ ...failed, at: now + 1 }} />));
+    expect(host!.querySelector('[role="alert"]')?.textContent).toBe(failed.error);
+    await pickSelect(resetTrig()!, 'retry');
+    expect(host!.querySelector('[role="alert"]')).toBeNull();
+  });
 
   it('额度倒计时：「到点后」下拉默认自动重试，按钮为立即执行与取消（没有设置）', async () => {
     await mount({ stop: waiting, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onHandoffNow: vi.fn(), onResetAction: vi.fn(), now });

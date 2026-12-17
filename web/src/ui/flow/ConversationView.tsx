@@ -2,7 +2,7 @@
 // 未交付就被插话接上的几轮合成一组，只显示一个状态行，见 mergeSteer.ts。
 // 本地命令（/compact、/model 等 CLI 自己处理、不产生模型回复的输入）整轮不渲染，见 isHiddenTurn。
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react';
-import type { ReplyMap, ReplySource, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
+import type { CompactTarget, ReplyMap, ReplySource, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
 import type { QuoteReply } from '../../core/quote';
 import { canAnimate } from '../motion/reduced';
 import { buildDividers, placeDividers, type InlineDivider } from './dividers';
@@ -20,13 +20,13 @@ import { ScrollNav } from './ScrollNav';
 import { SelectionToolbar, type SelectionSource } from './SelectionToolbar';
 import { AnswerTranslations } from './translate/AnswerTranslations';
 import type { TranslationActions, TranslationItem } from './translate/useTranslations';
-import { StopNotice, type ResetAction } from './StopNotice';
+import { StopNotice, type CompactChoice, type ResetAction } from './StopNotice';
 import { TurnView } from './TurnView';
 import { UserMessage } from './UserMessage';
 import { useStickToBottom } from './useStickToBottom';
 import './flow.css';
 
-/** 停止提示条上「交给新会话 / 切换账号」相关的操作（由 useSessionAccount 提供） */
+/** 停止提示条上与账号相关的操作（由 useSessionAccount 提供） */
 export interface StopHandoff {
   /** 打开交接设置（停止提示条「设置」） */
   onOpen: () => void;
@@ -35,7 +35,8 @@ export interface StopHandoff {
   /** 打开切换账号框（传了才出现「切换账号执行」选项） */
   onSwitchNow?: () => void;
   /** 额度等待中改「到点后」的动作 */
-  onResetAction: (action: ResetAction) => Promise<void> | void;
+  onResetAction: (action: ResetAction, compact?: CompactTarget) => Promise<void> | void;
+  compactChoices?: readonly CompactChoice[];
   /** 选「整理到新会话执行」时的说明小字 */
   summary?: string | null;
   /** 选「切换账号执行」时的说明小字 */
@@ -82,6 +83,8 @@ export interface ConversationViewProps {
   onRetryNow?: () => void;
   /** 取消自动重试 */
   onRetryCancel?: () => void;
+  /** 立即借其它账号压缩，再切回原账号重试 */
+  onCompactNow?: (target: CompactTarget) => void;
   /** 停止提示条上的「交给新会话…」与额度等待的「到点后」动作 */
   stopHandoff?: StopHandoff | null;
   /** 分页：是否还有更早的历史页未加载 */
@@ -150,6 +153,7 @@ const TurnItem = memo(function TurnItem({
   stop,
   onRetryNow,
   onRetryCancel,
+  onCompactNow,
   stopHandoff,
   dividers,
   replies,
@@ -168,6 +172,7 @@ const TurnItem = memo(function TurnItem({
   stop?: StopInfo | null;
   onRetryNow?: () => void;
   onRetryCancel?: () => void;
+  onCompactNow?: (target: CompactTarget) => void;
   stopHandoff?: StopHandoff | null;
   replies?: ReplyMap;
   onJumpSource?: (source: ReplySource) => void;
@@ -230,7 +235,21 @@ const TurnItem = memo(function TurnItem({
         ),
       )}
       <TurnView turn={displayTurn} dividers={dividers} onForkAfter={onForkAfter} isLast={isLast} />
-      {showStop && stop && <StopNotice stop={stop} onRetryNow={onRetryNow} onRetryCancel={onRetryCancel} onHandoff={stopHandoff?.onOpen} onHandoffNow={stopHandoff?.onRunNow} onSwitchNow={stopHandoff?.onSwitchNow} onResetAction={stopHandoff?.onResetAction} handoffSummary={stopHandoff?.summary} switchSummary={stopHandoff?.switchSummary} />}
+      {showStop && stop && (
+        <StopNotice
+          stop={stop}
+          onRetryNow={onRetryNow}
+          onRetryCancel={onRetryCancel}
+          onCompactNow={onCompactNow}
+          compactChoices={stopHandoff?.compactChoices}
+          onHandoff={stopHandoff?.onOpen}
+          onHandoffNow={stopHandoff?.onRunNow}
+          onSwitchNow={stopHandoff?.onSwitchNow}
+          onResetAction={stopHandoff?.onResetAction}
+          handoffSummary={stopHandoff?.summary}
+          switchSummary={stopHandoff?.switchSummary}
+        />
+      )}
     </section>
   );
 });
@@ -278,6 +297,7 @@ export function ConversationView({
   stop = null,
   onRetryNow,
   onRetryCancel,
+  onCompactNow,
   stopHandoff = null,
   hasMore = false,
   loadingMore = false,
@@ -622,6 +642,7 @@ export function ConversationView({
                   stop={isLast ? stop : null}
                   onRetryNow={isLast ? onRetryNow : undefined}
                   onRetryCancel={isLast ? onRetryCancel : undefined}
+                  onCompactNow={isLast ? onCompactNow : undefined}
                   stopHandoff={isLast ? stopHandoff : null}
                   dividers={inlineFor(g.turn.id, placedDividers.inGroup[i])}
                   replies={replies}

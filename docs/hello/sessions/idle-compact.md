@@ -40,6 +40,7 @@ paths:
   - 手动 `/compact [focus]`：空闲时走 `CompactFlow` 两段（`stage: 'check' → 'compact'`，`origin: 'manual'`），清单轮结束后把用户 focus 拼在模型 focus 后；运行中先入 `pendingManualCompacts`，当前轮结束后出队再走两段。清单轮失败或被中断时不卡住，释放并投递暂存的 `held` 消息。
   - `idleCheckText` 去掉自带整理说明，统一交给清单；看门狗回合仍走 `origin: 'idle'`（不续接）。
 - **发送前压缩卡（`compactCost.ts` / `manager.ts` / `PromptPanel.tsx`）**：
+  - 卡片的直接压缩和[额度压缩](../accounts/quota.md)共用 `startDirectCompact`，从 `stage: 'compact'` 开始。额度压缩由 `quotaCompacts` 单独处理回合结束，跳过普通压缩的自动续接和队列投递。
   - `presend` 拆分：`resetPending` 且缓存未过期 → 直接走「清单轮 → 压缩轮」；缓存已过期 → 仅内存创建 `PendingPrompt(kind: 'compact')`（不落 `PromptStore`，服务重启不恢复，但暂存消息在 `QueueStore` 中以 `heldReason: 'compact'` 落盘保留）。
   - 倒计时复用 `promptCountdown.intentSeconds`，到点默认执行 `check`（「先整理再压缩」）；卡片等待中用户再发消息进入 `held` 按序处理，输入时通过 `prompt.hold` 暂停倒计时。
   - 三个选项：「先整理再压缩」（`check`）、「直接压缩」（`direct`）、「新会话执行」（`handoff`，无多账号能力时隐藏；把 `held` 原文追加到交接指令末尾，交接启动成功后才移除 `held`，失败则报错并恢复直接发送）。
