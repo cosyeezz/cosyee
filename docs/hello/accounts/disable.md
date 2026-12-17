@@ -22,7 +22,7 @@ paths:
   - `Accounts.resolve` 会话绑定账号已停用时回落新会话默认账号 `active`（绑定记录保留，启用后恢复）。
   - `Accounts.setDefaultAccount`（设新会话默认账号）：400「该账号已停用，先启用再使用」。
   - `/api/delegate-default-account` 与旧接口 `/api/accounts/subagent`（`setSubagentClaude`）拒绝停用账号。
-- Web：`AccountManager` 卡片加 `is-disabled`（Sidebar.css，内容变淡、按钮不变淡），隐藏委派默认相关按钮和徽标（前端待跟进：旧「切换」按钮已无对应接口）；「停用 / 启用」按钮放在「用量」之后（Claude 行中间还有「续期」），当前账号的「停用」禁用。`AccountMenu` 下拉可选列表（mainGroupRows、usableXxx）过滤停用账号；`useSessionAccount` 的 options / planAccounts / draftAccounts / 切换框 targets 用过滤后的 `selectable`，`labelOf` 仍用全量列表。
+- Web：`AccountManager` 卡片加 `is-disabled`（Sidebar.css，内容变淡、按钮不变淡），隐藏委派默认相关按钮和徽标；非 Claude 族行菜单仍有「切换」项（仅非当前、未停用、已登录的行显示），服务端有五个独立 switch 接口，只有 Claude 族无切换菜单与全局 switch 路由（旧 `/api/accounts/switch` 已 404）；「停用 / 启用」按钮放在「用量」之后（Claude 行中间还有「续期」），当前账号的「停用」禁用。`AccountMenu` 下拉可选列表（mainGroupRows、usableXxx）过滤停用账号；`useSessionAccount` 的 options / planAccounts / draftAccounts / 切换框 targets 用过滤后的 `selectable`，`labelOf` 仍用全量列表。
 - 原则：list 不过滤停用账号，额度、探针刷新、Kiro 凭据刷新等遍历全部账号的逻辑不改；只在「选用」入口拦。
 
 ## 踩坑
@@ -32,4 +32,4 @@ paths:
 ## 关键变更
 
 - 停用状态放在 Cosyee 自己的 state.json，不动各 CLI 的凭据目录，所以启用后立刻可用，不需要重新登录。
-- 取消切换模式后没有「全局切换账号」，停用当前账号（新会话默认账号）仍 409：它是新会话落点，停用后新会话没有可用默认；需先把默认改到别的账号（移除账号不受此限，移除当前账号会自动回落到下一个已登录未停用账号）。
+- 取消切换模式后没有「全局切换账号」，停用当前账号（新会话默认账号）仍 409：它是新会话落点，停用后新会话没有可用默认；Claude 族需先把默认改到别的账号（无显式入口，只能在新会话首条消息用别的账号发送触发 `setDefaultAccount`，或移除当前账号自动回落）；非 Claude 族在其他非当前账号行的菜单里点「切换」即可改 active（移除账号不受此限，移除当前账号会自动回落到下一个已登录未停用账号）。
