@@ -108,7 +108,160 @@ function setup(opts: { bodies?: Record<string, string>; active?: boolean; instal
   return { m, installs, procs, secrets, onChange, fetched, kernel: () => kernel };
 }
 
+function fakeChild() {
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null as number | null, signalCode: null,
+    kill() {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    },
+  });
+  return child;
+}
+
 describe('KernelManager', () => {
+  it('Xray 首次探测时退出，退避重启后恢复选中节点入口', async () => {
+    const { m } = setup();
+    const children: ReturnType<typeof fakeChild>[] = [];
+    const spawnFn = () => {
+      const child = fakeChild();
+      children.push(child);
+      return child;
+    };
+    const dir = tmpFile('run');
+    m.procs.xray = new KernelProcess('xray', {
+      runDir: () => dir, spawnFn: spawnFn as unknown as typeof spawn,
+      probe: async () => {
+        if (children.length === 1) {
+          children[0]!.exitCode = 1;
+          children[0]!.emit('close', 1, null);
+        }
+        return true;
+      },
+    });
+    vi.useFakeTimers();
+    try {
+      await m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+      expect(m.selectedReady()).toBe(false);
+      expect(m.upstream().upstream).toBeNull();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(children).toHaveLength(2);
+      expect(m.selectedReady()).toBe(true);
+      expect(m.upstream().upstream?.port).toBeGreaterThan(0);
+    } finally {
+      await m.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('旧 mihomo 探测完成时不能发布下一轮尚未就绪的端口', async () => {
+    const { m } = setup();
+    const dir = tmpFile('run');
+    const spawnFn = vi.fn(fakeChild);
+    let releaseOld!: () => void;
+    let releaseNew!: () => void;
+    const oldProbe = new Promise<void>(resolve => { releaseOld = resolve; });
+    const newProbe = new Promise<void>(resolve => { releaseNew = resolve; });
+    const published: Array<{ ready: boolean; port?: number; local?: number | null }> = [];
+    const proc = new KernelProcess('mihomo', {
+      runDir: () => dir, spawnFn: spawnFn as unknown as typeof spawn,
+      probe: async () => {
+        await (spawnFn.mock.calls.length === 1 ? oldProbe : newProbe);
+        return true;
+      },
+      onReady: () => published.push({
+        ready: m.selectedReady(), port: m.upstream().upstream?.port,
+        local: m.view().nodes.find(n => n.server === 'new.example.com')?.localPort,
+      }),
+    });
+    m.procs.mihomo = proc;
+    const start = vi.spyOn(proc, 'start');
+    try {
+      await m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+      await m.addSubscription({ content: TROJAN_INSECURE });
+      await vi.waitFor(() => expect(spawnFn).toHaveBeenCalledOnce());
+      await m.addSubscription({ kind: 'mihomo', content: VLESS('JP', 'new.example.com') });
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+      await m.select(m.view().nodes.find(n => n.server === 'new.example.com')!.id);
+      releaseOld();
+      await vi.waitFor(() => expect(spawnFn).toHaveBeenCalledTimes(2));
+      expect(published).toEqual([{ ready: false, port: undefined, local: null }]);
+      expect(m.upstream().upstream).toBeNull();
+      releaseNew();
+      await start.mock.results[1]!.value;
+      const port = m.upstream().upstream?.port;
+      expect(port).toBeGreaterThan(0);
+      expect(published[1]).toEqual({ ready: true, port, local: port });
+    } finally {
+      releaseOld();
+      releaseNew();
+      await m.stop();
+    }
+  });
+
+  it('后台 mihomo 探测期间相同配置只启动一次，节点变化后重新启动', async () => {
+    const { m } = setup();
+    const spawnFn = vi.fn(fakeChild);
+    let release!: (ready: boolean) => void;
+    const blocked = new Promise<boolean>(resolve => { release = resolve; });
+    const dir = tmpFile('run');
+    m.procs.mihomo = new KernelProcess('mihomo', {
+      runDir: () => dir, spawnFn: spawnFn as unknown as typeof spawn, probe: () => blocked,
+    });
+    try {
+      await m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+      await m.addSubscription({ content: TROJAN_INSECURE });
+      await vi.waitFor(() => expect(spawnFn).toHaveBeenCalledOnce());
+      await m.apply();
+      release(true);
+      await vi.waitFor(() => expect(m.view().nodes.every(n => n.localPort)).toBe(true));
+      expect(spawnFn).toHaveBeenCalledOnce();
+      await m.addSubscription({ kind: 'mihomo', content: VLESS('JP', 'jp.example.com') });
+      await vi.waitFor(() => expect(spawnFn).toHaveBeenCalledTimes(2));
+    } finally {
+      release(true);
+      await m.stop();
+    }
+  });
+
+  it.each([false, true])('选中 Xray 时先发布入口，后台 mihomo 完成前停止=%s', async stop => {
+    const { m, procs, onChange } = setup();
+    await m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const start = vi.spyOn(procs.mihomo, 'start').mockImplementation(async launch => {
+      await blocked;
+      if (!stop) await FakeProc.prototype.start.call(procs.mihomo, launch);
+    });
+    try {
+      await m.addSubscription({ content: TROJAN_INSECURE });
+      expect(m.upstream().upstream?.port).toBe(procs.xray.launches[0]!.ports[0]);
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+      expect(m.view().nodes.filter(n => n.localPort)).toHaveLength(1);
+      if (stop) await m.stop();
+      onChange.mockClear();
+      release();
+      await start.mock.results[0]!.value;
+      await Promise.resolve();
+      expect(m['ports'].size).toBe(stop ? 0 : 2);
+      expect(onChange).toHaveBeenCalledTimes(stop ? 0 : 1);
+    } finally {
+      release();
+      await m.stop();
+    }
+  });
+
+  it('keeps both launch errors when the background kernel also fails', async () => {
+    const { m, procs } = setup();
+    procs.xray.failWith = 'xray failed';
+    procs.mihomo.failWith = 'mihomo failed';
+    await m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    await m.addSubscription({ content: TROJAN_INSECURE });
+    await vi.waitFor(() => expect(m.kernelStates().map(k => k.error)).toEqual(['mihomo failed', 'xray failed']));
+    expect(m.upstream()).toEqual({ upstream: null, error: 'xray failed' });
+    await m.stop();
+  });
+
   it('imports a share-link subscription via xray, selects first node and exposes its port as upstream', async () => {
     const t = setup({ bodies: { 'https://sub.example.com/a': [VLESS('HK', 'hk.example.com'), VLESS('JP', 'jp.example.com')].join('\n') } });
     await expect(t.m.addSubscription({ url: 'https://sub.example.com/a' })).rejects.toThrow('没有可用');

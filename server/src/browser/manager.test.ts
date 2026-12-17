@@ -42,6 +42,32 @@ describe('内置浏览器身份', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it('冷恢复并发创建，乱序成功逐页保存，暂停页失败保留重试项', async () => {
+    const session = make().session();
+    const caller = 's123456789abcde';
+    const owners = session.ownership;
+    for (const id of ['a', 'b', 'c']) owners.claim(id, caller, 'https://' + id + '.test/');
+    owners.pause('b');
+    owners.touch(caller, 'a');
+    owners.bindChromeInstance('new');
+    const replies: Array<(result: { targetId?: string }) => void> = [];
+    const send = vi.fn(() => new Promise<{ targetId?: string }>(resolve => replies.push(resolve)));
+    vi.spyOn(session.chrome, 'cdp').mockReturnValue({ isOpen: () => true, send } as never);
+    const saved = vi.spyOn(owners, 'saveSync');
+    const restoring = session['restoreSessionTabs'](caller);
+    expect(send).toHaveBeenCalledTimes(3);
+    replies[1]!({});
+    replies[2]!({ targetId: 'third' });
+    await Promise.resolve();
+    expect(saved).toHaveBeenCalledOnce();
+    expect(owners.pendingTabs(caller)).toHaveLength(2);
+    replies[0]!({ targetId: 'first' });
+    await expect(restoring).rejects.toThrow('重建失败');
+    expect(saved).toHaveBeenCalledTimes(2);
+    expect(owners.currentOf(caller)).toBe('first');
+    expect(owners.pendingRestoreUrls(caller)).toEqual(['https://b.test/']);
+  });
+
   it('allTabs 只读取运行中的会话，不启动或实例化其他身份', () => {
     const m = make();
     const work = m.createProfile('工作');

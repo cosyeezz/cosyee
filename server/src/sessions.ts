@@ -350,6 +350,61 @@ export interface LocatedSession {
   dir: string;
 }
 
+const LOCATE_CACHE_MAX = 300;
+const LOCATE_SCAN_TTL_MS = 5000;
+interface LocateCacheEntry {
+  root: string;
+  location: LocatedSession;
+  expires: number;
+  /** 写入缓存时 Claude 根目录是否存在；之后出现/消失都要重新判定跨根优先级。 */
+  claudeRootPresent: boolean;
+}
+const locateCache = new Map<string, LocateCacheEntry>();
+const locateInflight = new Map<string, Promise<LocatedSession | null>>();
+const locateWatchers = new Map<string, fs.FSWatcher>();
+
+/** 根目录/子目录有变更时立即作废可能受影响的缓存（跨根与扫描顺序优先级可能变化，整体作废简单可靠）。 */
+function invalidateLocate(_dir: string): void {
+  locateCache.clear();
+}
+function watchLocateDir(dir: string): void {
+  const key = path.resolve(dir);
+  if (locateWatchers.has(key)) return;
+  try {
+    const watcher = fs.watch(key, { persistent: false }, () => invalidateLocate(key));
+    watcher.on('error', () => {
+      watcher.close();
+      if (locateWatchers.get(key) === watcher) locateWatchers.delete(key);
+    });
+    watcher.unref?.();
+    locateWatchers.set(key, watcher);
+  } catch {
+    // 目录不存在或平台不支持 watch：由 5 秒 TTL 兜底
+  }
+}
+/** 让出一次事件循环，派发已排队但尚未送达的 fs.watch 事件（Windows 上写文件后立即查询时尤其需要）。 */
+const flushWatchEvents = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+async function scanSession(root: string, id: string): Promise<LocatedSession | null> {
+  const names = await fs.promises.readdir(root).catch(() => []);
+  for (const name of names) {
+    const dir = path.join(root, name);
+    const file = path.join(dir, id + '.jsonl');
+    if (await exists(file)) return { file, dir };
+  }
+  return null;
+}
+
+async function locateInRoot(root: string, id: string): Promise<LocatedSession | null> {
+  const key = root + '\0' + id;
+  let task = locateInflight.get(key);
+  if (!task) {
+    task = scanSession(root, id).finally(() => locateInflight.delete(key));
+    locateInflight.set(key, task);
+  }
+  return task;
+}
+
 /** 置顶 / 软删除对列表的影响（由 Pins / Trash 提供；不设置则列表不过滤、都不置顶） */
 export interface SessionFlags {
   engineOf?(id: string): SessionSummary['engine'];
@@ -607,25 +662,40 @@ export class Sessions {
   /** 找会话文件：先按 cwd 编码找，找不到则扫描 projects 下所有目录。 */
   async locate(id: string, cwd?: string): Promise<LocatedSession | null> {
     if (!isSafeId(id)) return null;
-    for (const root of [projectsDir(), path.join(cosyeeHome(), 'engine-projects')]) {
-      if (cwd) {
-        const d = await this.projectDir(cwd, root);
-        if (d) {
-          const f = path.join(d, `${id}.jsonl`);
-          if (await exists(f)) return { file: f, dir: d };
-        }
-      }
-      let names: string[];
-      try {
-        names = await fs.promises.readdir(root);
-      } catch {
-        continue;
-      }
-      for (const n of names) {
-        const d = path.join(root, n);
-        const f = path.join(d, `${id}.jsonl`);
-        if (await exists(f)) return { file: f, dir: d };
-      }
+    const claude = projectsDir();
+    const engine = path.join(cosyeeHome(), 'engine-projects');
+    const key = [claude, engine, id, cwd].join('\0');
+    const fast = async (root: string) => {
+      const dir = cwd ? await this.projectDir(cwd, root) : null;
+      if (!dir) return null;
+      const file = path.join(dir, id + '.jsonl');
+      return await exists(file) ? { file, dir } : null;
+    };
+    const direct = await fast(claude);
+    if (direct) return direct;
+
+    // 只缓存确实存在的文件。fs.watch 监听两个根与命中目录，收到变更即作废缓存；
+    // 5 秒 TTL 与 Claude 根存在性校验兜底跨根/同根新副本的优先级变化。
+    await flushWatchEvents();
+    watchLocateDir(claude);
+    watchLocateDir(engine);
+    const claudeRootPresent = await exists(claude);
+    const cached = locateCache.get(key);
+    if (cached) {
+      if (cached.expires > Date.now() && cached.claudeRootPresent === claudeRootPresent && await exists(cached.location.file)) return cached.location;
+      if (locateCache.get(key) === cached) locateCache.delete(key);
+    }
+
+    for (const root of [claude, engine]) {
+      const match = root === engine ? await fast(root) : null;
+      const location = match ?? await locateInRoot(root, id);
+      if (!location) continue;
+      locateCache.set(key, { root, location, expires: Date.now() + LOCATE_SCAN_TTL_MS, claudeRootPresent });
+      if (locateCache.size > LOCATE_CACHE_MAX) locateCache.delete(locateCache.keys().next().value!);
+      watchLocateDir(claude);
+      watchLocateDir(engine);
+      watchLocateDir(location.dir);
+      return location;
     }
     return null;
   }

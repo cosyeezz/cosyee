@@ -11,6 +11,8 @@ describe('Cast 推流与不可见原生界面处理', () => {
   let serverSent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }>;
   let cdpSocket: WebSocket | null = null;
   let evalHandler: ((expr: string) => unknown) | null = null;
+  let attachHandler: ((target: string) => Promise<string>) | undefined;
+  let mouseDelay = 0;
   let evalDelayMs = 0;
   let evalHang = false;
   let cast: Cast;
@@ -20,6 +22,8 @@ describe('Cast 推流与不可见原生界面处理', () => {
 
   beforeEach(async () => {
     serverSent = [];
+    attachHandler = undefined;
+    mouseDelay = 0;
     evalHandler = null;
     evalDelayMs = 0;
     evalHang = false;
@@ -33,6 +37,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
       ws.on('message', async (data) => {
         const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown>; sessionId?: string };
         serverSent.push({ method: m.method, params: m.params, sessionId: m.sessionId });
+        if (m.method === 'Input.dispatchMouseEvent' && mouseDelay) await new Promise(r => setTimeout(r, mouseDelay));
         if (m.method === 'Runtime.evaluate' && evalDelayMs) await new Promise((r) => setTimeout(r, evalDelayMs));
         if (m.method === 'Target.getTargets') {
           ws.send(JSON.stringify({
@@ -40,7 +45,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
             result: { targetInfos: [{ targetId: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', type: 'page', url: 'https://example.com', title: 'Ex' }] },
           }));
         } else if (m.method === 'Target.attachToTarget') {
-          ws.send(JSON.stringify({ id: m.id, result: { sessionId: m.params?.targetId === 'B'.repeat(32) ? 'S2' : 'S1' } }));
+          ws.send(JSON.stringify({ id: m.id, result: { sessionId: attachHandler ? await attachHandler(String(m.params?.targetId)) : m.params?.targetId === 'B'.repeat(32) ? 'S2' : 'S1' } }));
         } else if (m.method === 'Runtime.evaluate' && evalHang) {
           // 模拟页面卡住：不回应
         } else if (m.method === 'Runtime.evaluate' && evalHandler) {
@@ -86,6 +91,99 @@ describe('Cast 推流与不可见原生界面处理', () => {
     await new Promise((r) => setTimeout(r, 30));
     return { client, msgs, serverSide };
   }
+
+  it('悬停共享附着，切页后迟到的会话全部关闭，最终会话继续处理 Fetch', async () => {
+    const { msgs } = await connectViewer('full');
+    const sessions = new Map<string, string>();
+    for (let i = 0; i < 15; i++) {
+      let release!: () => void;
+      let started!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      const attaching = new Promise<void>(resolve => { started = resolve; });
+      attachHandler = async target => {
+        const sid = 'sid' + sessions.size;
+        sessions.set(sid, target);
+        if (target === 'slow' + i) {
+          started();
+          await blocked;
+        }
+        return sid;
+      };
+      const slow = cast.setTarget('slow' + i);
+      await attaching;
+      const hover = cast.hover(1, 1);
+      await cast.setTarget('final' + i);
+      release();
+      await Promise.all([slow, hover]);
+    }
+    expect(sessions.size).toBe(30);
+    const detached = () => serverSent.filter(m => m.method === 'Target.detachFromTarget').map(m => m.params?.sessionId);
+    const live = [...sessions.keys()].filter(sid => !detached().includes(sid));
+    expect(live).toEqual(['sid29']);
+    expect(sessions.get(live[0]!)).toBe('final14');
+    for (const sid of detached()) expect(serverSent.some(m => m.method === 'Fetch.disable' && m.sessionId === sid)).toBe(true);
+    for (const method of ['Fetch.requestPaused', 'Fetch.authRequired']) {
+      cdpSocket!.send(JSON.stringify({ method, sessionId: live[0], params: { requestId: 'req' } }));
+    }
+    await vi.waitFor(() => {
+      expect(serverSent.some(m => m.method === 'Fetch.continueRequest' && m.sessionId === live[0])).toBe(true);
+      expect(msgs.some(m => m.type === 'cosyee_auth')).toBe(true);
+    });
+    cast.unbind();
+    await vi.waitFor(() => expect(detached()).toContain(live[0]));
+  });
+
+  it('解绑后迟到的附着只在原连接清理，不接管新连接', async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const attaching = new Promise<void>(resolve => { started = resolve; });
+    attachHandler = async target => {
+      if (target !== 'slow') return 'new';
+      started();
+      await blocked;
+      return 'late';
+    };
+    const slow = cast.setTarget('slow');
+    await attaching;
+    const next = await CdpConn.connect('ws://127.0.0.1:' + (cdpWss.address() as AddressInfo).port);
+    const detach = vi.spyOn(cdpConn, 'send');
+    try {
+      await cast.bind(next);
+      release();
+      await slow;
+      expect(detach).toHaveBeenCalledWith('Fetch.disable', {}, 'late');
+      expect(detach).toHaveBeenCalledWith('Target.detachFromTarget', { sessionId: 'late' });
+      expect(cast['sessionId']).toBe('new');
+    } finally {
+      release();
+      cast.unbind();
+      next.close();
+      detach.mockRestore();
+    }
+  });
+
+  it('慢面板移动不阻塞其他面板，断开丢弃积压，同面板按序合并移动', async () => {
+    const a = await connectViewer('full');
+    const b = await connectViewer('full');
+    mouseDelay = 45;
+    const send = (ws: WebSocket, x: number, eventType = 'mouseMoved') =>
+      ws.send(JSON.stringify({ type: 'input_mouse', eventType, x, y: 1 }));
+    const xs = () => serverSent.filter(m => m.method === 'Input.dispatchMouseEvent').map(m => m.params?.x);
+    for (let i = 0; i < 30; i++) send(a.client, i);
+    await vi.waitFor(() => expect(xs()).toEqual([0]), { interval: 2 });
+    const start = performance.now();
+    send(b.client, 40, 'mousePressed');
+    send(b.client, 41, 'mouseReleased');
+    a.client.close();
+    await vi.waitFor(() => expect(xs()).toContain(41), { interval: 3 });
+    expect(performance.now() - start).toBeLessThan(150);
+    for (let i = 50; i < 80; i++) send(b.client, i);
+    send(b.client, 80, 'mousePressed');
+    send(b.client, 81, 'mouseWheel');
+    send(b.client, 82, 'mouseReleased');
+    await vi.waitFor(() => expect(xs()).toEqual([0, 40, 41, 79, 80, 81, 82]));
+  });
 
   it('模拟只发给推流会话，切页签重设，清除后不再重设', async () => {
     const size = { width: 830, height: 2500 };

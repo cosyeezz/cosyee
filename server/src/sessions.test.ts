@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES, requestCost, uncachedCost, addCost, ZERO_COST } from '@cosyee/shared';
-import { encodeCwd, encodeCwdCandidates, isSafeId } from './paths.js';
+import { cosyeeHome, encodeCwd, encodeCwdCandidates, isSafeId } from './paths.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
@@ -32,6 +32,109 @@ beforeAll(() => {
   fs.writeFileSync(path.join(dir, '99999999-0000-4000-8000-000000000000.jsonl'), '{"type":"mode","mode":"normal"}\n');
   dots = new DotState(new StateStore(path.join(tmp, 'state.json')));
   sessions = new Sessions(dots);
+});
+
+it('locate 合并扫描、校验命中，按 cwd 和根优先级查找且删除后回退', async () => {
+  const id = 'locate-cache';
+  const root = path.join(tmp, 'projects');
+  const engine = path.join(cosyeeHome(), 'engine-projects', 'cache-test');
+  const other = path.join(root, 'cache-test');
+  const fast = path.join(root, encodeCwd(CWD));
+  const file = (dir: string) => path.join(dir, id + '.jsonl');
+  for (const dir of [engine, other]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file(dir), '');
+  }
+  const scan = vi.spyOn(fs.promises, 'readdir');
+  const batch = () => Promise.all(Array.from({ length: 8 }, () => sessions.locate(id)));
+  try {
+    expect((await batch()).every(r => r?.file === file(other))).toBe(true);
+    await batch();
+    expect(scan).toHaveBeenCalledTimes(1);
+    fs.writeFileSync(file(fast), '');
+    expect((await sessions.locate(id, CWD))?.file).toBe(file(fast));
+    fs.unlinkSync(file(fast));
+    fs.unlinkSync(file(other));
+    expect((await batch()).every(r => r?.file === file(engine))).toBe(true);
+    await batch();
+    expect(scan.mock.calls.filter(([dir]) => dir === root)).toHaveLength(2);
+    expect(scan).toHaveBeenCalledTimes(3);
+  } finally {
+    scan.mockRestore();
+    for (const dir of [engine, other, fast]) fs.rmSync(file(dir), { force: true });
+  }
+});
+
+it('引擎 cwd 快路径命中后复用正缓存，过期后重新判定同 ID 的根优先级', async () => {
+  const id = 'locate-engine-cwd';
+  const engine = path.join(cosyeeHome(), 'engine-projects', encodeCwd(CWD));
+  const claude = path.join(tmp, 'projects', 'cache-test');
+  const file = (dir: string) => path.join(dir, id + '.jsonl');
+  for (const dir of [engine, claude]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file(engine), '');
+  const scan = vi.spyOn(fs.promises, 'readdir');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  try {
+    expect((await sessions.locate(id, CWD))?.file).toBe(file(engine));
+    expect((await sessions.locate(id, CWD))?.file).toBe(file(engine));
+    expect(scan).toHaveBeenCalledOnce();
+    fs.writeFileSync(file(claude), '');
+    clock.mockReturnValue(6000);
+    expect((await sessions.locate(id, CWD))?.file).toBe(file(claude));
+  } finally {
+    clock.mockRestore();
+    scan.mockRestore();
+    for (const dir of [engine, claude]) fs.rmSync(file(dir), { force: true });
+  }
+});
+
+it('引擎和 Claude 回退扫描命中后，新出现的更优目录立即生效', async () => {
+  const id = 'locate-priority';
+  const root = path.join(tmp, 'projects');
+  const dirs = [path.join(cosyeeHome(), 'engine-projects', 'priority'), path.join(root, 'z-late'), path.join(root, '000-first')];
+  const file = (dir: string) => path.join(dir, id + '.jsonl');
+  try {
+    for (const dir of dirs) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(file(dir), '');
+      expect((await sessions.locate(id))?.file).toBe(file(dir));
+    }
+    fs.unlinkSync(file(dirs[2]!));
+    expect((await sessions.locate(id))?.file).toBe(file(dirs[1]!));
+  } finally {
+    for (const dir of dirs) fs.rmSync(file(dir), { force: true });
+  }
+});
+
+it('已有目录内新增同 ID 文件后按扫描顺序重新定位', async () => {
+  const id = 'locate-existing-priority';
+  const root = path.join(tmp, 'projects');
+  const first = path.join(root, 'a-existing');
+  const last = path.join(root, 'z-existing');
+  for (const dir of [first, last]) fs.mkdirSync(dir, { recursive: true });
+  const file = (dir: string) => path.join(dir, id + '.jsonl');
+  fs.writeFileSync(file(last), '');
+  try {
+    expect((await sessions.locate(id))?.file).toBe(file(last));
+    fs.writeFileSync(file(first), '');
+    await vi.waitFor(async () => {
+      expect((await sessions.locate(id))?.file).toBe(file(first));
+    }, { timeout: 6500 });
+  } finally {
+    for (const dir of [first, last]) fs.rmSync(file(dir), { force: true });
+  }
+});
+
+it('未找到的会话写入已有目录后立即可见', async () => {
+  const id = 'locate-created';
+  const file = path.join(tmp, 'projects', encodeCwd(CWD), id + '.jsonl');
+  expect(await sessions.locate(id)).toBeNull();
+  fs.writeFileSync(file, '');
+  try {
+    expect((await sessions.locate(id))?.file).toBe(file);
+  } finally {
+    fs.unlinkSync(file);
+  }
 });
 
 afterAll(() => {

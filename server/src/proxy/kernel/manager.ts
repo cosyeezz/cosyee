@@ -57,6 +57,7 @@ export class KernelManager {
   private applying: Promise<void> | null = null;
   private stopped = false;
   private stopEpoch = 0;
+  private applyGen = 0;
   private reapply = false;
   private kernelErrors: Partial<Record<KernelKind, string>> = {};
   private refreshTimer: NodeJS.Timeout | null = null;
@@ -112,9 +113,19 @@ export class KernelManager {
     return all.find((n) => n.node.id === sel) ?? null;
   }
 
+  private portReady(kind: KernelKind, port: number | undefined): port is number {
+    if (!port) return false;
+    const proc = this.procs[kind];
+    // 端口必须属于进程当前真正就绪的那次 launch；旧一轮探测完成时不能发布新一轮尚未就绪的端口。
+    // 测试替身可能只 mock ready 而没有 readyPorts，此时退回 ready 判断。
+    const readyPorts = typeof proc.readyPorts === 'function' ? proc.readyPorts() : undefined;
+    if (readyPorts === undefined) return proc.ready;
+    return proc.ready && readyPorts !== null && readyPorts.includes(port);
+  }
+
   selectedReady(): boolean {
     const sel = this.selectedNode();
-    return !!sel?.kernel && this.procs[sel.kernel].ready && this.ports.has(sel.node.id);
+    return !!sel?.kernel && this.portReady(sel.kernel, this.ports.get(sel.node.id));
   }
 
   /** kernel 模式的上游：所选节点的本地端口 */
@@ -128,7 +139,7 @@ export class KernelManager {
     if (!inst.installed) return { upstream: null, error: inst.installing ? `正在下载 ${sel.kernel} 内核` : (inst.error ? `${sel.kernel} 内核下载失败：${inst.error}` : `${sel.kernel} 内核未安装`) };
     const ps = this.procs[sel.kernel].state();
     const port = this.ports.get(sel.node.id);
-    if (!this.procs[sel.kernel].ready || !port) return { upstream: null, error: ps.error ?? this.kernelErrors[sel.kernel] ?? `${sel.kernel} 内核${ps.running ? '未就绪' : '未运行'}` };
+    if (!this.portReady(sel.kernel, port)) return { upstream: null, error: ps.error ?? this.kernelErrors[sel.kernel] ?? `${sel.kernel} 内核${ps.running ? '未就绪' : '未运行'}` };
     return { upstream: { kind: 'http', host: '127.0.0.1', port } };
   }
 
@@ -158,42 +169,60 @@ export class KernelManager {
     if (this.deps.active() && this.selectedNode()?.kernel) this.deps.onStarting?.();
     const groups: Record<KernelKind, KernelNode[]> = { mihomo: [], xray: [] };
     if (this.deps.active()) for (const { node, kernel } of this.allNodes()) if (kernel) groups[kernel].push(node);
-    const ports = new Map<string, number>();
-    for (const kind of KINDS) {
-      if (epoch !== this.stopEpoch) return;
+    const selected = this.selectedNode()?.kernel;
+    const primary = selected && groups[selected].length ? selected : KINDS[0]!;
+    const gen = ++this.applyGen;
+    const stale = () => epoch !== this.stopEpoch || gen !== this.applyGen;
+    const previous = this.ports;
+    this.ports = new Map();
+    const launch = async (kind: KernelKind) => {
+      if (stale()) return;
       const nodes = groups[kind];
       try {
         if (!nodes.length) {
           delete this.kernelErrors[kind];
           await this.procs[kind].shutdown();
-          continue;
+          return;
         }
         const inst = this.installs[kind];
         if (!inst.installed()) {
           if (this.deps.autoInstall === false) throw new Error(`${kind} 内核未安装`);
           this.deps.onChange();
           await inst.install();
+          if (stale()) return;
         }
         // 端口尽量沿用，内核配置不变时不重启
-        const reuse = nodes.every((n) => this.ports.has(n.id)) && this.procs[kind].ready;
-        const list = reuse ? nodes.map((n) => this.ports.get(n.id)!) : await freePorts(nodes.length);
-        if (epoch !== this.stopEpoch) return;
+        const proc = this.procs[kind];
+        const reuse = (proc.ready || proc.startingUp) && nodes.every((n) => previous.has(n.id));
+        const list = reuse ? nodes.map((n) => previous.get(n.id)!) : await freePorts(nodes.length);
+        if (stale()) return;
         const ported: PortedNode[] = nodes.map((node, i) => ({ node, port: list[i]! }));
         const config = kind === 'mihomo' ? mihomoConfig(ported) : xrayConfig(ported);
-        for (const p of ported) ports.set(p.node.id, p.port);
-        this.ports = new Map([...this.ports, ...ports]);
-        await this.procs[kind].start({ bin: inst.binPath(), config, ports: list });
-        if (epoch !== this.stopEpoch) return;
+        // 退避重启沿用同一份配置且不会再走 apply。先登记端口，发布仍由 ready 把关。
+        for (const p of ported) this.ports.set(p.node.id, p.port);
+        await proc.start({ bin: inst.binPath(), config, ports: list });
+        if (stale()) return;
         delete this.kernelErrors[kind];
       } catch (e) {
-        if (epoch !== this.stopEpoch) return;
+        if (stale()) return;
         // 进程自身的错误随 close 清除，不能在管理器中保留第二份 PID 状态。
         if (!nodes.length || this.procs[kind].state().error) delete this.kernelErrors[kind];
         else this.kernelErrors[kind] = (e as Error).message;
         console.warn(`[proxy] ${kind} 内核${nodes.length ? '启动' : '停止'}失败：${(e as Error).message}`);
       }
+    };
+
+    await launch(primary);
+    if (stale()) return;
+    this.deps.onChange();
+    for (const kind of KINDS) {
+      if (kind === primary || stale()) continue;
+      // 停用时仍等待进程退出。未选内核启动不阻塞当前节点。
+      if (!groups[kind].length) await launch(kind);
+      else void launch(kind).then(() => {
+        if (!stale()) this.deps.onChange();
+      });
     }
-    if (epoch === this.stopEpoch) this.ports = ports;
   }
 
   /** 没选或所选节点已不存在时，自动选第一个可用节点 */
@@ -302,7 +331,7 @@ export class KernelManager {
       while (i < targets.length) {
         const { node: { id }, kernel } = targets[i++]!;
         const port = this.ports.get(id);
-        if (!port || !kernel || !this.procs[kernel].ready) continue;
+        if (!kernel || !this.portReady(kernel, port)) continue;
         try {
           this.delays.set(id, { ms: await probe(port), at: Date.now() });
         } catch (e) {
@@ -386,7 +415,7 @@ export class KernelManager {
         server: node.server,
         port: node.port,
         kernel,
-        localPort: kernel && this.procs[kernel].ready ? this.ports.get(node.id) ?? null : null,
+        localPort: kernel && this.portReady(kernel, this.ports.get(node.id)) ? this.ports.get(node.id)! : null,
         delayMs: d?.ms ?? null,
         ...(d?.error ? { delayError: d.error } : {}),
         ...(d ? { testedAt: d.at } : {}),

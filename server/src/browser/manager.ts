@@ -1071,8 +1071,9 @@ export class BrowserSession {
     const cards = this.opts.cards?.pendingForCaller(caller, this.opts.profileId) ?? [];
     const unresolved = cards.some(c => !tabs.some(t => t.source === c.targetId) &&
       this.ownership.ownerOf(c.targetId) !== caller);
+    // pendingTabs 最多 5 页。每页独立落盘，全部收尾后才释放串行队列。
     const created: string[] = [];
-    for (const tab of tabs) {
+    const results = await Promise.allSettled(tabs.map(async (tab, index) => {
       const { url, source } = tab;
       const card = cards.find(c => c.targetId === source);
       // 旧网址清单无法判定哪一页被接管，保守暂停，由面板逐页确认。
@@ -1088,15 +1089,17 @@ export class BrowserSession {
         this.ownership.claim(tid, caller, url);
         if (paused) this.ownership.pause(tid);
         if (card && source) this.opts.cards?.rebindUser(card.sessionId, this.opts.profileId, source, tid);
-        created.push(tid);
+        created[index] = tid;
+        // 回包顺序不定，逐页快照也以原清单中最靠前的成功页为当前页。
+        this.ownership.touch(caller, created.find(Boolean)!);
       } catch {
         if (paused) throw new HttpError(409, '暂停的标签页重建失败，请重试');
       }
       this.ownership.finishRestore(caller, tab);
-    }
-    if (created.length === 0) return;
-    const currentId = created[0]!;
-    this.ownership.touch(caller, currentId);
+    }));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
+    if (!created.length) return;
     await this.chrome.removeStartupTab((id) => !this.ownership.isNonUser(id));
     this.scheduleWindowSync();
     void this.refreshChildren();

@@ -254,10 +254,16 @@ export class ProxyGateway {
       client.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       return;
     }
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    client.once('close', cancel);
+    // HTTP 升级后的 socket 允许半关闭，握手期间收到 FIN 时也要回收。
+    const onEnd = () => client.destroy();
+    client.once('end', onEnd);
     let up: net.Socket;
     try {
       const generation = req.headers['x-probe-generation'];
-      up = await this.open(target.host, target.port, req.headers['x-upstream-only'] === '1', undefined, generation?.toString());
+      up = await this.open(target.host, target.port, req.headers['x-upstream-only'] === '1', controller, generation?.toString());
     } catch (e) {
       if (client.destroyed) return;
       const status = e instanceof Blocked ? '403 Forbidden' : '502 Bad Gateway';
@@ -266,6 +272,9 @@ export class ProxyGateway {
         `HTTP/1.1 ${status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
       );
       return;
+    } finally {
+      client.off('close', cancel);
+      client.off('end', onEnd);
     }
     if (client.destroyed || up.destroyed) {
       client.destroy();

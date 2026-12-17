@@ -69,7 +69,7 @@ paths:
 
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
-| `browser.cast.visibility:<uuid>` | 浏览器可见标签轮询 | observe | 原生 interval 1 秒 | `observe` | 否 | `browser/cast.ts:742` |
+| `browser.cast.visibility:<uuid>` | 浏览器可见标签轮询 | observe | 原生 interval 1 秒 | `observe` | 否 | `browser/cast.ts:914` |
 | `browser.keepLogin.check:<id>` | 按绑定账号只读核验 | network / medium | nextAt，暂停、冷却和锁定时受限 | `browser.keepLogin` | 否 | `browser/keepLogin.ts` |
 | `browser.idle:<profileId>` | 关闭空闲浏览器 | process / medium | once：最后一次 `touchIdle` + 空闲时限（默认 60 分钟） | `browser:<profileId>` | 否 | `browser/manager.ts:582` |
 | `browser.upload.cleanup:<profileId>:<uploadId>` | 清理过期上传文件 | disk / low | once：最后一次写入 + 1 小时 | `browser:<profileId>` | 否 | `browser/manager.ts:1163` |

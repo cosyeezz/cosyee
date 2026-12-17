@@ -201,6 +201,35 @@ describe('网关', () => {
     } finally { await agent.close(); }
   });
 
+  it('CONNECT 等待握手时客户端断开，一秒内释放上游且不触达源站', async () => {
+    const peers = new Set<net.Socket>();
+    const handshake = deferred<void>();
+    const slow = net.createServer(sock => {
+      peers.add(sock);
+      sock.on('error', () => sock.destroy());
+      sock.once('data', () => handshake.resolve());
+      const timer = setTimeout(() => sock.write('HTTP/1.1 200 Connection Established\r\n\r\n'), 2000);
+      sock.once('close', () => {
+        clearTimeout(timer);
+        peers.delete(sock);
+      });
+    });
+    route.upstream = { kind: 'http', host: '127.0.0.1', port: await listen(slow) };
+    const client = net.connect(gw.port!, '127.0.0.1');
+    try {
+      client.write('CONNECT 127.0.0.1:' + orgPort + ' HTTP/1.1\r\nHost: test\r\nx-upstream-only: 1\r\n\r\n');
+      await handshake.promise;
+      client.destroy();
+      await vi.waitFor(() => expect(peers.size).toBe(0), { timeout: 1000 });
+      expect(await promisify(org.srv.getConnections.bind(org.srv))()).toBe(0);
+      expect(org.hits).toEqual([]);
+    } finally {
+      client.destroy();
+      for (const peer of peers) peer.destroy();
+      await closeSrv(slow);
+    }
+  });
+
   it('非白名单 CONNECT 经上游转发', async () => {
     // example.test 由假上游解析为 127.0.0.1；用 https 以外的端口走 CONNECT：ProxyAgent 对 http 目标也用 CONNECT 隧道
     const r = await viaGateway(`http://example.test:${orgPort}/a`);
@@ -955,6 +984,33 @@ describe('设置与服务', () => {
       await Promise.all([...servers, echo].filter(srv => srv.listening).map(closeSrv));
     }
   }, 30_000);
+
+  it.each([1, 2, 8])('%i 路首次启用只监听一次，停止释放随机端口', async n => {
+    const upstream = net.createServer();
+    const gateways: ProxyGateway[] = [];
+    const svc = new ProxyService({
+      store: new ProxySettingsStore(path.join(dir, 'settings.json')),
+      timers: false, applyGlobals: false, probe204: async () => true, probeExit: async () => rt().exit!,
+      gateway: route => {
+        const gw = new ProxyGateway({ route });
+        gateways.push(gw);
+        return gw;
+      },
+    });
+    try {
+      const customUrl = 'http://127.0.0.1:' + await listen(upstream);
+      await svc.start();
+      await Promise.all(Array.from({ length: n }, () => svc.update({ mode: 'custom', customUrl })));
+      expect(gateways).toHaveLength(1);
+      const listener = gateways[0]!['server']!;
+      expect(listener.listening).toBe(true);
+      await svc.stop();
+      expect(listener.listening).toBe(false);
+    } finally {
+      await svc.stop();
+      await closeSrv(upstream);
+    }
+  });
 
   it('并发启用与语言更新只监听一次，off 回收唯一网关上的代理隧道', async () => {
     const store = new ProxySettingsStore(path.join(dir, 'settings.json'));

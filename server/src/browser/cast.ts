@@ -237,7 +237,9 @@ export class Cast {
   private screencastOn = false;
   private fetchOn = false;
   private fileInterceptOn = false;
-  private mouseQueue = Promise.resolve();
+  private attachGen = 0;
+  private attaching?: { targetId: string | null; task: Promise<void> };
+  private mouseQueues = new Map<WebSocket, Array<Record<string, unknown>>>();
   private frameSlots = new Map<WebSocket, FrameSlot>();
   private frameSeq = 0;
   private gen = 0;
@@ -281,13 +283,19 @@ export class Cast {
     );
 
     await cdp.send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
+    if (this.cdp !== cdp) return;
     await this.syncTargets();
+    if (this.cdp !== cdp) return;
     await this.ensureAttached();
     if (this.cdp === cdp) this.startVisibilityPoll();
   }
 
   unbind(): void {
+    this.attachGen++;
+    this.attaching = undefined;
+    this.mouseQueues.clear();
     void this.setViewportOverride(null);
+    if (this.cdp && this.sessionId) void this.detach(this.cdp, this.sessionId);
     for (const u of this.cdpUnsubs) u();
     this.cdpUnsubs = [];
     if (this.visibilityTimer) {
@@ -386,6 +394,7 @@ export class Cast {
     const cleanup = (): void => {
       const wasFull = this.clients.get(ws) === 'full';
       if (!this.clients.delete(ws)) return;
+      this.mouseQueues.delete(ws);
       this.frameSlots.delete(ws);
       this.panelSizes.delete(ws);
       this.hiddenClients.delete(ws);
@@ -414,13 +423,7 @@ export class Cast {
       }
       if (view === 'full') {
         if (m.type === 'input_mouse') {
-          const sid = this.sessionId;
-          const target = this.currentTargetId();
-          this.mouseQueue = this.mouseQueue.then(async () => {
-            if (sid === this.sessionId && target === this.currentTargetId()) {
-              await this.handleClientMessage(m, ws);
-            }
-          }).catch(() => {});
+          this.onMouse(ws, m);
         } else {
           void this.handleClientMessage(m, ws);
         }
@@ -511,6 +514,7 @@ export class Cast {
     }
     this.frameSlots.clear();
     this.clients.clear();
+    this.mouseQueues.clear();
     this.panelSizes.clear();
     this.hiddenClients.clear();
   }
@@ -593,8 +597,9 @@ export class Cast {
 
   async syncTargets(): Promise<void> {
     if (!this.cdp?.isOpen()) return;
-    const r = await this.cdp.send<{ targetInfos?: Array<Record<string, unknown>> }>('Target.getTargets').catch(() => null);
-    if (!r || !Array.isArray(r.targetInfos)) return;
+    const cdp = this.cdp;
+    const r = await cdp.send<{ targetInfos?: Array<Record<string, unknown>> }>('Target.getTargets').catch(() => null);
+    if (this.cdp !== cdp || !r || !Array.isArray(r.targetInfos)) return;
     const seen = new Set<string>();
     for (const info of r.targetInfos) {
       if (info.type !== 'page' || typeof info.targetId !== 'string') continue;
@@ -615,7 +620,9 @@ export class Cast {
     }
     if (!this.activeTargetId || !this.targets.has(this.activeTargetId) || !this.isVisibleMainTarget(this.activeTargetId)) {
       const first = [...this.targets.values()].find((t) => this.isVisibleMainTarget(t.targetId));
+      const previous = this.currentTargetId();
       this.activeTargetId = first?.targetId ?? null;
+      if (previous !== this.currentTargetId() && (this.sessionId || this.attaching)) await this.ensureAttached();
     }
     this.broadcastTabs(false);
   }
@@ -691,15 +698,29 @@ export class Cast {
     this.broadcastTabs(false);
   }
 
-  private async ensureAttached(): Promise<void> {
+  private async detach(cdp: CdpConn, sid: string): Promise<void> {
+    if (cdp.isOpen()) await cdp.send('Fetch.disable', {}, sid).catch(() => {});
+    if (cdp.isOpen()) await cdp.send('Target.detachFromTarget', { sessionId: sid }).catch(() => {});
+  }
+
+  private ensureAttached(): Promise<void> {
     const cdp = this.cdp;
     const targetId = this.currentTargetId();
-    if (!cdp?.isOpen() || !targetId) return;
-    if (this.attachedTargetId === targetId && this.sessionId) {
-      await this.syncCapabilities();
-      return;
-    }
+    if (!cdp?.isOpen()) return Promise.resolve();
+    if (this.attaching?.targetId === targetId) return this.attaching.task;
+    if (this.attachedTargetId === targetId && this.sessionId) return this.syncCapabilities();
 
+    const gen = ++this.attachGen;
+    const task = this.attach(cdp, targetId, gen).finally(() => {
+      if (this.attachGen === gen) this.attaching = undefined;
+    });
+    this.attaching = { targetId, task };
+    return task;
+  }
+
+  private async attach(cdp: CdpConn, targetId: string | null, gen: number): Promise<void> {
+    const current = () => this.attachGen === gen && this.cdp === cdp && cdp.isOpen() && this.currentTargetId() === targetId;
+    this.mouseQueues.clear();
     this.clearPendingAck();
     // 清理旧会话
     this.lastViewport = null;
@@ -712,21 +733,31 @@ export class Cast {
       this.screencastCap = null;
       this.fetchOn = false;
       this.fileInterceptOn = false;
-      await cdp.send('Page.stopScreencast', {}, oldSid).catch(() => {});
-      await cdp.send('Fetch.disable', {}, oldSid).catch(() => {});
-      await cdp.send('Target.detachFromTarget', { sessionId: oldSid }).catch(() => {});
+      for (const [id, auth] of this.auths) {
+        if (auth.sessionId !== oldSid) continue;
+        this.auths.delete(id);
+        this.emitDismiss(id);
+      }
+      void cdp.send('Page.stopScreencast', {}, oldSid).catch(() => {});
+      await this.detach(cdp, oldSid);
     }
 
+    if (!targetId || !current()) return;
     const attached = await cdp.send<{ sessionId?: string }>('Target.attachToTarget', { targetId, flatten: true }).catch(() => null);
-    if (!attached?.sessionId || this.cdp !== cdp) return;
-    this.sessionId = attached.sessionId;
+    const sid = attached?.sessionId;
+    if (!sid) return;
+    if (!current()) return this.detach(cdp, sid);
+    this.sessionId = sid;
     this.attachedTargetId = targetId;
     if (this.viewportOverride) await this.setViewportOverride(this.viewportOverride);
-
-    await cdp.send('Page.enable', {}, this.sessionId).catch(() => {});
-    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, this.sessionId).catch(() => {});
+    if (!current()) return;
+    await cdp.send('Page.enable', {}, sid).catch(() => {});
+    if (!current()) return;
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid).catch(() => {});
+    if (!current()) return;
     await this.syncCapabilities();
-    void this.refreshFavicon(targetId, this.sessionId);
+    if (!current()) return;
+    void this.refreshFavicon(targetId, sid);
 
     const meta = this.targets.get(targetId);
     if (meta?.url) {
@@ -756,6 +787,7 @@ export class Cast {
       if (this.sessionId === sid && this.screencastOn) await this.startScreencast(cdp, sid);
     }
 
+    if (this.cdp !== cdp || this.sessionId !== sid || hasFull !== (this.fullViewerCount() > 0)) return;
     if (hasFull && !this.fetchOn) {
       this.fetchOn = true;
       await cdp.send(
@@ -763,13 +795,14 @@ export class Cast {
         { patterns: [{ urlPattern: '*', resourceType: 'Document' }], handleAuthRequests: true },
         sid,
       ).catch(() => {
-        this.fetchOn = false;
+        if (this.cdp === cdp && this.sessionId === sid) this.fetchOn = false;
       });
     } else if (!hasFull && this.fetchOn) {
       this.fetchOn = false;
       await cdp.send('Fetch.disable', {}, sid).catch(() => {});
     }
 
+    if (this.cdp !== cdp || this.sessionId !== sid) return;
     const wantFile = this.host.shouldInterceptFiles();
     if (wantFile !== this.fileInterceptOn) {
       this.fileInterceptOn = wantFile;
@@ -807,6 +840,7 @@ export class Cast {
       format: 'jpeg', quality: SCREENCAST_QUALITY, everyNthFrame: 1,
       ...(cap ? { maxWidth: cap.width, maxHeight: cap.height } : {}),
     }, sid).catch(() => {
+      if (this.cdp !== cdp || this.sessionId !== sid) return;
       this.screencastOn = false;
       this.screencastCap = null;
     });
@@ -1073,6 +1107,36 @@ export class Cast {
 
   // ───── 前端输入消息分发 ─────
 
+  private onMouse(ws: WebSocket, message: Record<string, unknown>): void {
+    if (!this.clients.has(ws) || !this.sessionId) return;
+    const queue = this.mouseQueues.get(ws);
+    if (queue) {
+      const tail = queue.at(-1);
+      if (tail && (tail.eventType ?? tail.event) === 'mouseMoved' &&
+          (message.eventType ?? message.event) === 'mouseMoved' &&
+          tail.buttons === message.buttons && tail.button === message.button && tail.modifiers === message.modifiers) {
+        queue[queue.length - 1] = message;
+      } else {
+        queue.push(message);
+      }
+      return;
+    }
+    const pending = [message];
+    this.mouseQueues.set(ws, pending);
+    void this.drainMouse(ws, pending);
+  }
+
+  private async drainMouse(ws: WebSocket, queue: Array<Record<string, unknown>>): Promise<void> {
+    while (this.mouseQueues.get(ws) === queue) {
+      const next = queue.shift();
+      if (!next) {
+        this.mouseQueues.delete(ws);
+        return;
+      }
+      await this.handleClientMessage(next, ws).catch(() => {});
+    }
+  }
+
   private async handleClientMessage(m: Record<string, unknown>, ws: WebSocket): Promise<void> {
     const type = String(m.type ?? '');
     if (type === 'ack') {
@@ -1126,6 +1190,7 @@ export class Cast {
           new Promise<null>((resolve) => { probeTimer = setTimeout(() => resolve(null), SELECT_PROBE_TIMEOUT_MS); }),
         ]);
         clearTimeout(probeTimer);
+        if (!this.clients.has(ws) || this.cdp !== cdp || this.sessionId !== sid) return;
         const sel = probe?.result?.value;
         if (sel && Array.isArray(sel.options)) {
           const id = crypto.randomBytes(6).toString('hex');

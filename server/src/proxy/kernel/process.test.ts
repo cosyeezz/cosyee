@@ -28,6 +28,24 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it('waits for the last of 32 inbound ports before publishing readiness', async () => {
+  const { proc, children, probe, onReady } = setup();
+  let release!: (ok: boolean) => void;
+  const last = new Promise<boolean>(resolve => { release = resolve; });
+  probe.mockImplementation(async port => port === 10031 ? last : true);
+  const starting = proc.start({ ...launch, ports: Array.from({ length: 32 }, (_, i) => 10000 + i) });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(proc.ready).toBe(false);
+  expect(onReady).not.toHaveBeenCalled();
+  release(true);
+  await starting;
+  expect(probe).toHaveBeenCalledTimes(32);
+  expect(onReady).toHaveBeenCalledOnce();
+  const stopping = proc.shutdown();
+  children[0]!.emit('close', 0, null);
+  await stopping;
+});
+
 it('cleans up a timed-out launch, waits for delayed close and allows a fresh start', async () => {
   const { proc, children, probe, onReady } = setup();
   probe.mockImplementation(async port => port === 10001);

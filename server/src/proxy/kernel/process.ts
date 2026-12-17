@@ -89,6 +89,16 @@ export class KernelProcess {
     return this.alive() && this.portsReady;
   }
 
+  /** 当前就绪 launch 的端口；从未启动（测试替身只 mock ready）时返回 undefined，由调用方退回 ready 判断。 */
+  readyPorts(): number[] | null | undefined {
+    if (!this.launch) return undefined;
+    return this.ready ? this.launch.ports : null;
+  }
+
+  get startingUp(): boolean {
+    return this.starting?.generation === this.generation;
+  }
+
   private startedAt = 0;
   private failures = 0;
   private tail = '';
