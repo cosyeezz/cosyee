@@ -13,7 +13,7 @@
 |---|---|---|
 | ① 盘点（R1–R6、V0 基线、R4 登录态） | 完成 | `research/00`–`08`、`05` |
 | ② 契约 | 完成 | `shared/src/engine/contract.ts`、`topology.ts`、`api.ts`，`server/src/engine/contract.ts`（`98750f81`、`7ae4f74d`） |
-| ② 能力表 | 起草中（research） | `capabilities.md` |
+| ② 能力表 | 完成（必备 9 项七种引擎均为支持，可选项按证据标支持/不支持/待实测） | `capabilities.md` |
 | ② 状态折叠、模拟引擎、接口测试 | 进行中（implement，账号 e5dc9c787b） | `shared/src/engine/state.ts`、`server/src/engine/testing/mock-engine.ts`、`server/src/engine/conformance/` |
 | ③ S1 网络隔离 | 通过 | `research/09-vm-spike-s1.md` |
 | ③ S2 真实 Claude 账号（Windows） | 通过 | `research/10-vm-spike-s2.md` |
@@ -26,7 +26,7 @@
 - 委派注意：账号额度用尽时委派工具会自动换到禁用账号续接（已上报）。遇到额度中断不要用续接，停掉后用允许的账号重派。
 
 ### 进入第 1 步前还差
-1. 能力表定稿并提交。
+1. （完成）能力表。待实测项由 B、C、D 组在第 1 步实测后再声明。
 2. 模拟引擎通过接口测试；处理它报出的契约问题（契约只由主代理改）。
 3. S3 结果出来后，带数字和推荐向用户报告项目目录访问慢约 20 倍的问题，以及 macOS 的 Claude 先只支持直连。
 4. 以上完成后进入第 1 步 A–K 并行开发。
