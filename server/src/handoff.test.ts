@@ -9,7 +9,8 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref, SessionConfig } from '@cosyee/shared';
 import { Manager, type SessionAccounts } from './claude/manager.js';
-import { HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './claude/handoff.js';
+import type { DecisionStore } from './claude/decisionStore.js';
+import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_INSTRUCTION, HANDOFF_PENDING_TTL_MS } from './claude/handoff.js';
 import { Runner } from './claude/runner.js';
 import { captureInputs } from './claude/startInputs.js';
 import { QueueStore } from './claude/queueStore.js';
@@ -408,10 +409,40 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'sonnet', effort: 'medium' });
   });
 
-  it('交接新建会话复制原会话纪要并广播、通过 pendingNote 注入首轮；普通 session_send 不复制；原会话纪要不动', async () => {
+  it('交接指令列出纪要供整理，暂存消息保留在末尾', () => {
+    const instruction = buildHandoffInstruction([{ text: '使用 npm', at: 1 }], ['第一条', '第二条']);
+    expect(instruction).toContain('不会自动带给新会话');
+    expect(instruction).toContain('当前纪要：\n- 使用 npm');
+    expect(instruction).not.toContain('record_decision(all=');
+    expect(instruction.endsWith('新会话首先处理用户这条消息：\n第一条\n\n第二条')).toBe(true);
+    expect(buildHandoffInstruction([])).toContain('当前纪要：无');
+  });
+
+  it('连续交接 A→B→C 时 B 只保留自己的纪要，C 从空白开始', async () => {
     const h = makeHarness();
-    const decisions = (h.manager as any).decisionStore as { append(sid: string, text: string): unknown; list(sid: string): Array<{ text: string }> };
+    const decisions = (h.manager as any).decisionStore as DecisionStore;
+    const third = '88888888-8888-4888-8888-888888888888';
+    const handoff = { account: 'acc-c', model: 'opus' };
+    decisions.append(SID, 'A 的决定');
+    await h.manager.deliverSessionMessage({
+      toId: NEW_SID, text: '交接给 B', msgId: MSG, mode: 'next', source: 'peer', createCwd: dir, handoff, handoffFrom: SID,
+    });
+    expect(decisions.list(NEW_SID)).toEqual([]);
+    decisions.append(NEW_SID, 'B 的决定');
+    await h.manager.deliverSessionMessage({
+      toId: third, text: '交接给 C', msgId: '99999999-9999-4999-8999-999999999999', mode: 'next',
+      source: 'peer', createCwd: dir, handoff, handoffFrom: NEW_SID,
+    });
+    expect(decisions.list(NEW_SID).map((d) => d.text)).toEqual(['B 的决定']);
+    expect(decisions.list(third)).toEqual([]);
+  });
+
+  it('交接新建会话只注入固定提示，原会话纪要不动；普通新建不注入提示', async () => {
+    const h = makeHarness();
+    const decisions = (h.manager as any).decisionStore as DecisionStore;
     decisions.append(SID, '必须用 npm，不用 pnpm。\n统一叫纪要。');
+    const file = path.join(dir, 'decisions', `${SID}.md`);
+    const before = fs.readFileSync(file);
 
     const received: Array<{ t: string; sessionId?: string; items?: unknown[] }> = [];
     const client = { send: (m: any) => received.push(m) };
@@ -431,11 +462,10 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
 
     // 原会话纪要保持不变
     expect(decisions.list(SID).map((d) => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
-    // 新会话已复制纪要并广播给订阅客户端
-    expect(decisions.list(NEW_SID).map((d) => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
-    expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && Array.isArray(m.items) && m.items.length === 2)).toBe(true);
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(decisions.list(NEW_SID)).toEqual([]);
+    expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && m.items?.length)).toBe(false);
 
-    // 纪要通过 pendingNote（UserPromptSubmit additionalContext）带入，不拼进用户可见消息文本
     const newRunner = h.runnersBySession.get(NEW_SID)!;
     newRunner.handleMessage(initFrame);
     await new Promise((res) => setTimeout(res, 20));
@@ -443,7 +473,9 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(userWrites).toEqual(['交接说明']);
     const promptStore = (h.manager as any).promptStore as { read(sid: string): { notes: string[] } };
     const notes = promptStore.read(NEW_SID).notes;
-    expect(notes.some((n) => n.includes('【纪要】（交接前记录的信息；后面的与前面冲突时以后面为准）') && n.includes('必须用 npm，不用 pnpm。'))).toBe(true);
+    expect(notes).toContain(HANDOFF_DECISIONS_NOTE);
+    expect(notes.join('\n')).not.toContain('必须用 npm，不用 pnpm。');
+    expect(notes.join('\n')).not.toContain('统一叫纪要。');
 
     // 普通 session_send 新建会话不复制纪要
     const NEW2 = '88888888-8888-4888-8888-888888888888';

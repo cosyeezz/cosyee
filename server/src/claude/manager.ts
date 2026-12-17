@@ -82,7 +82,7 @@ import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type St
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
-import { buildHandoffInstruction, HANDOFF_PENDING_TTL_MS } from './handoff.js';
+import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_PENDING_TTL_MS } from './handoff.js';
 import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost, type CompactFlow, type HeldMessage } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
@@ -91,7 +91,7 @@ import { estimateCompactCosts, pickSubscriptionUsdPer100 } from './compactCost.j
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
-import { DecisionStore, renderDecisions } from './decisionStore.js';
+import { DecisionStore } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
@@ -2159,14 +2159,8 @@ export class Manager {
       }
     }
     if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
-    // 交接新建会话：复制原会话的纪要，广播给横条并通过首轮 pendingNote（additionalContext）带入上下文
-    if (creating && p.handoff && p.handoffFrom && isSafeId(p.handoffFrom) && p.handoffFrom !== p.toId && this.decisionStore) {
-      const copied = this.decisionStore.copy(p.handoffFrom, p.toId);
-      if (copied.length > 0) {
-        this.emit(p.toId, { t: 'decisions', sessionId: p.toId, items: copied });
-        this.queueInitNote(p.toId, renderDecisions(copied, 'handoff'));
-      }
-    }
+    // 交接新建会话：纪要由原会话整理进交接说明，这里不复制；只提示新会话别把旧内容抄回纪要
+    if (creating && p.handoff) this.queueInitNote(p.toId, HANDOFF_DECISIONS_NOTE);
     this.sendInternal(p.toId, cwd!, p.text, config, {
       isNew: creating,
       msgId: p.msgId,
