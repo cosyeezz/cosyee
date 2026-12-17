@@ -20,7 +20,9 @@
 | V0 | verify | 改造前测试基线 | dlg_8469cd59c3f9c4dc53cd18e6 | research/08-baseline.md |
 | S1 | implement（416971b581） | 虚拟机网络隔离验证（无真实账号） | dlg_101e34ee87c0a7193f5b00d2 | spike/engine-vm/README.md |
 
-已回来并提炼到 [contract-notes.md](contract-notes.md)：R1、R2a、V0。已回来但还没读：R2b（03）、R3（04）、R5（06）、R6（07）。仍在跑：R4、S1。
+已回来并提炼到 [contract-notes.md](contract-notes.md)：R1、R2a、R2b、R3、R5、R6、V0（全部读完）。仍在跑：R4、S1。
+
+契约进度：`shared/src/engine/contract.ts` 已定稿（类型检查通过）；`server/src/engine/contract.ts` 和 `docs/engine-v2/capabilities.md` 待写。
 
 ### 接下来（主代理）
 1. 结果齐了：定稿能力表（`docs/engine-v2/capabilities.md`）和契约（`shared/src/engine/contract.ts`、`server/src/engine/contract.ts`，由主代理写）。
