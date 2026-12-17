@@ -4,9 +4,12 @@
 
 ## 两层接口
 
-- **第一层：契约**（`Engine`、`EngineSession`）。只给上层用。本机由会话运行时实现，其他机器由远程注册中心的代理对象实现。
-- **第二层：适配器接口**（`EngineAdapter`、`AdapterSession`）。只给引擎作者实现，不含排队、序号、续传、去重。由运行时调用，可以在 Cosyee 进程里，也可以在虚拟机的引擎宿主程序里。
-- 运行时始终在宿主机（会话归属的机器）：绑定、队列、事件序号、待答提问、历史写入都在宿主机，虚拟机崩溃不丢。虚拟机里只有适配器和 CLI。
+- **第一层：契约**（`EngineRegistry`、`Engine`、`EngineSession`）。只给上层用。本机由会话运行时实现，其他机器由远程注册中心的代理对象实现。
+- **第二层：引擎作者实现**，拆成两半（定稿见 `server/src/engine/contract.ts`）：
+  - `EngineAdapter`：永远在宿主机 Cosyee 进程里。账号列表、默认账号、登录目录位置（`site()` → `AccountSite`）、原生历史、迁移、旧会话认领、宿主侧反向调用。
+  - `EngineDriver` / `DriverSession`：在 CLI 所在位置。直连时在 Cosyee 进程里，走代理时在虚拟机的引擎宿主程序里加载同一份代码。不含排队、序号、续传、去重。
+- 运行时始终在宿主机（会话归属的机器）：绑定、队列、事件序号、待答提问、历史写入都在宿主机，虚拟机崩溃不丢。虚拟机里只有驱动和 CLI。
+- 第三层（运行时内部，主代理定）：`ResourceResolver`、`Placement`、`AccountGate`、`VmHost`、`NamespaceNetwork`、`SandboxHost`、`Link`。
 - 两层共用一套传输帧。链路层自带“未确认的帧重发”，桥接进程断开重连后不丢事件、不重复。
 
 ## 消息与回合
@@ -89,10 +92,10 @@
 - 宿主机替账号发的 HTTP 请求（CodeBuddy 网关、WorkBuddy 签到与余额、Kiro 登录与 OIDC、dsh 登录与余额、API 模型目录）统一走 `Placement.fetch`，绑定了 Namespace 时由沙箱里的引擎宿主代发。
 - CodeBuddy 网关会在额度或认证失败时换成别的账号。Claude 的 API 映射指定了 CodeBuddy 账号时必须严格用该账号，失败就返回错误；共享入口从候选池选，每次尝试都按选中的账号重新取出口。
 - 进化流程自带的 Python 评测脚本和委派探测脚本会直接启动 CLI，要改走 Engine。用户自己写的脚本和终端命令不归 Engine 管。
-- kiro.rs 一个服务带所有 Kiro 账号；账号级 `proxyUrl` 支持的协议、故障时是否回落直连都没有证据，需单独查证。证不出“故障即断网”就按 Namespace 各跑一个 kiro.rs。
+- kiro.rs（已查证，`research/11-kiro-rs.md`）：v0.9.11 账号级 `proxyUrl` 支持 HTTP/HTTPS/SOCKS5，显式代理失败不回落直连；但首次登录与重登、版本检查、自更新、远程计数走启动时的全局代理，后台代理轮换默认开启（可能改代理或写临时直连），同组多凭据会重选，两个进程共用凭据文件不安全。**定案：每个 Namespace 跑一个 kiro.rs 实例，每个账号一组、恰好一条凭据；迁移凭据前旧实例先失去写权。** Cosyee 首次 OIDC 登录（`loginOidc()`）现在走宿主机直连，要改走 `Placement.fetch`。Kiro CLI 拿到短期令牌后自己出网，它的出网清单未证实。
 
 ### 只读与工具白名单
-- 委派的 `readOnly / agentReadOnly` 现在没有任何引擎真正执行，只靠提示词。新契约用 `tools.only`（白名单）和 `disabledCategories: ['write']` 表达，适配器做不到就报 `UNSUPPORTED`，不许假装成功。
+- 委派的 `readOnly / agentReadOnly` 现在没有任何引擎真正执行，只靠提示词。新契约用 `ToolPolicy.only`（白名单）和 `ToolPolicy.disableCategories: ['edit']` 表达，适配器做不到就报 `UNSUPPORTED`，不许假装成功。
 - 有执行命令能力的只读智能体仍可能用命令写文件，这一点靠提示词，界面和文档写明。
 
 ### 各小引擎
@@ -108,3 +111,45 @@
 - `kit/core`、`kit/validate` 目前从 `claude/runner` 导入值，会把 Manager、委派、SQLite 全带进来。新适配器只能依赖 `shared`、契约、适配器工具包和各 CLI 的定位、协议模块；用打包后的依赖清单做测试，出现 `claude/manager`、`delegate/jobs`、`workspaces`、`sessions`、`node:sqlite` 就失败。
 - 可直接复用的假 CLI：Agy `fake.mjs`、Codex `fake-app-server.mjs`、Pi `fake-pi.mjs`、Claude `Runner` 测试的假 stdin、ACP 的 `PassThrough` 假进程。
 - dsh 当前版本要求 Node `^24.22.3 || >=26.13.1`，本机是 24.19.0，所以本机 dsh 暂不可用；虚拟机里要装满足要求的 Node。
+
+## 登录态（R4 盘点 + S2 实测，`research/05-credentials.md`、`10-vm-spike-s2.md`）
+
+### 共用原则
+- 每个账号的登录态只存一份，在它登录的那台机器上。虚拟机按账号映射**整个登录目录**，不复制、不单独绑定凭据文件。
+- 一个账号同一时刻只有一处在写：切换出口、重新登录、删除账号前，`AccountGate.exclusive()` 先排空全部占用者（会话、登录、查额度、查模型、代发请求）。
+- `flock` / `fcntl` 在 Windows 与虚拟机之间不互斥（S1）；建目录抢锁和临时文件 + 原子替换跨系统可靠（S1、S2）。
+
+### Claude（S2 已实测，CLI 2.1.351）
+- 凭据目录与配置目录分开：`CLAUDE_SECURESTORAGE_CONFIG_DIR` 指向账号登录目录的绑定位置（整目录，含 `.credentials.json` 与锁）；`CLAUDE_CONFIG_DIR` 指向虚拟机本地临时配置目录（只放完成引导标记），虚拟机里不留凭据副本。
+- 刷新锁是凭据目录下的 `.oauth_refresh.lock`：建空目录，删除即释放；Linux 版约 60 秒旧锁失效（Windows 阈值未测）；写回是临时文件加原子替换。Windows 与虚拟机双向持锁互斥、同毫秒并发刷新只写回一次，均已实测。
+- 刷新后对端的热进程不用重启继续对话；同一个原生会话可在两边交替 `--resume`。
+- 账号目录里 `projects/` 等是指向 `~/.claude` 的 junction，`settings.json`、`CLAUDE.md`、`history.jsonl` 是 symlink，虚拟机挂载命名空间里要逐项重建。默认账号用 `~/.claude`，它的 `~/.claude.json` 在目录外。子代理目录 `~/.claude-subagents/<id>` 用 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 指向主账号凭据目录。API 型账号是 `cosyee-api.json` + 环境变量。
+- 原生记录里的 cwd 在虚拟机里是 `/mnt/f/...`，会话索引读历史时转换回宿主路径（`EngineSessionInfo.paths`）。
+- **macOS**：钥匙串方案推荐「乙」（钥匙串是唯一来源、宿主 CLI 刷新、虚拟机只经 `CLAUDE_CODE_OAUTH_TOKEN` 拿短期访问令牌），但验证机没有已登录账号，三种做法都没实测（`research/12-macos.md`）。按方案：**macOS 上的 Claude 先只支持直连，绑定 Namespace 时明确提示不支持**，等有已登录账号的 Mac 补测乙方案后再开放。`claude setup-token` 是一年期只能推理的令牌，会关掉远程控制等功能，不采用。
+
+### 其他引擎（R4 盘点，未实测虚拟机共用）
+| 引擎 | 登录目录 | 锁与刷新 | 虚拟机注意 |
+|---|---|---|---|
+| Codex | `~/.cosyee/codex-accounts/<id>`（`CODEX_HOME`） | `auth.json.lock`、`auth.lock`，协议未知 | 整目录映射 |
+| Agy | `~/.cosyee/agy-accounts/<id>` | CLI 自管，协议未知 | 共享 `config/` 含宿主 Node 绝对路径，要重新生成；先去掉查额度的令牌副本 |
+| Pi | `PI_CODING_AGENT_DIR` | 未知 | 整目录映射 |
+| CodeBuddy | 假 home | 建目录锁 `.<凭据名>.workbuddy.lock`（10 秒过期、5 秒续期、等 15 秒），剩 5 分钟刷新，临时文件 + 改名 | Windows `AppData/Local/CodeBuddyExtension/Data/Public/auth` 映射到 Linux `.local/share/CodeBuddyExtension/Data/Public/auth`，`.codebuddy` 另挂 |
+| dsh | `DSH_HOME`（`.credentials.yaml`、`cosyee-account.json`） | 未知 | `cosyee.patch.yml` 按运行位置重新生成；虚拟机要装满足要求的 Node |
+| Kiro CLI | `KIRO_HOME` + `KIRO_TEST_DB_PATH` | 凭据由 kiro.rs 统一刷新，CLI 经 ACP 回调取短期令牌（剩 5 分钟刷新、低于 3 分钟拒发） | 与 Claude 的 Kiro 账号共用登录态（`EngineAccountInfo.loginId` 相同），出口必须一致、绑定时一起移动 |
+
+- 要去掉的登录态副本：Claude 子代理空间（`accounts/subagent-space.ts:472-563`）、agy 查额度（`usage.ts:279-303`，改用在线语言服务器或同账号短探针）、委派探测脚本复制 Agy 与 CodeBuddy 凭据（`delegateProbe/assets/scripts/probe.mjs:445-469`、`:544-573`）。
+- 重登统一走 `replaceAuthFiles`（`server/src/accounts/fs.ts:98-155`，改名换入，有短暂缺文件窗口），由 `AccountGate.exclusive()` 保护。
+- 登录回调：Codex 固定端口 1455；dsh 动态端口；Claude 支持粘贴授权码；Agy 设 `SSH_CONNECTION` 避免自动开浏览器；Kiro 设备码；Pi、CodeBuddy 内部端口未知。新账号第一次登录仍走直连（账号页这次不改）。
+
+## 虚拟机验证结论（第 0 步③）
+- **S1 网络隔离通过**（`research/09-vm-spike-s1.md`）：停节点或网关后目的端直连包 0；换节点互不影响；逃逸尝试全部阻断；通信 P95 0.4 毫秒；补发一万条 53 毫秒。
+- **S2 真实账号通过**（`research/10-vm-spike-s2.md`）：见上「Claude」。首字中位虚拟机 939 毫秒对 Windows 1484 毫秒；停节点/网关期间直连包 0，恢复后重试成功。
+- **项目目录性能**：DrvFS 约慢 20 倍（git status 57→1165 毫秒，rg 46→911 毫秒），超过 3 倍报告线；S3 在测不改全局设置的提速办法，结果出来后向用户报告。
+- **macOS**（`research/12-macos.md`）：vfkit + Alpine 可用，vsock P50 0.08 毫秒；virtiofs 宿主到虚拟机有 0.5–0.95 秒缓存不一致，git status 慢约 90 倍，项目不放共享目录做频繁 git。
+
+## 契约收尾时新定（已提交 `7ae4f74d`）
+- `EngineAccountInfo.loginId`：相同表示共用一份登录态（如 Claude 的 Kiro 账号和 Kiro CLI 账号），出口必须一致，绑定时一起移动。
+- `EgressInfo.state` 增加 `idle`（网关未启动，启动并核验后才放行），`label` 为 Namespace 名称，增加 `reason`。
+- `EngineSessionInfo.paths`：虚拟机路径与宿主路径对照，打开文件时转换。
+- 拓扑页契约 `shared/src/engine/topology.ts`：成员（账号或浏览器身份）、Namespace、节点、订阅、虚拟机状态；改动先 `preview` 得到受影响会话与浏览器，再带 token `apply`，版本冲突回 409。节点密钥只写不读。旧代理节点和订阅只读导入。存储 `~/.cosyee/network-topology.json`。
+- 页面 HTTP 契约 `shared/src/engine/api.ts`：引擎列表、账号、模型、额度、工具、Skill、MCP、资源策略、会话信息与配置、上下文、可选操作。发送、排队、中断、答复和事件推送沿用现有 WebSocket 消息，只加 `seq/epoch` 游标。
