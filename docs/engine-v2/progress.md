@@ -14,7 +14,7 @@
 | ① 盘点（R1–R6、V0 基线、R4 登录态） | 完成 | `research/00`–`08`、`05` |
 | ② 契约 | 完成 | `shared/src/engine/contract.ts`、`topology.ts`、`api.ts`，`server/src/engine/contract.ts`（`98750f81`、`7ae4f74d`） |
 | ② 能力表 | 完成（必备 9 项七种引擎均为支持，可选项按证据标支持/不支持/待实测） | `capabilities.md` |
-| ② 状态折叠、模拟引擎、接口测试 | 开发完成 91/91 通过，契约问题已处理；独立验收中（verify） | `shared/src/engine/state.ts`、`server/src/engine/testing/mock-engine.ts`、`server/src/engine/conformance/` |
+| ② 状态折叠、模拟引擎、接口测试 | 完成：95 例通过，独立验收通过（6 种变异全部捕获、全量测试无新增失败），提交 30828b4c | `shared/src/engine/state.ts`、`server/src/engine/testing/mock-engine.ts`、`server/src/engine/conformance/` |
 | ③ S1 网络隔离 | 通过 | `research/09-vm-spike-s1.md` |
 | ③ S2 真实 Claude 账号（Windows） | 通过 | `research/10-vm-spike-s2.md` |
 | ③ kiro.rs 出口查证 | 完成，定为每 Namespace 一个实例 | `research/11-kiro-rs.md` |
@@ -27,6 +27,6 @@
 
 ### 进入第 1 步前还差
 1. （完成）能力表。待实测项由 B、C、D 组在第 1 步实测后再声明。
-2. 模拟引擎通过接口测试（完成）；契约问题已处理（完成）；等独立验收。
+2. 模拟引擎通过接口测试与独立验收（完成）。
 3. 向用户报告项目目录访问慢约 20 倍及 S3 推荐、macOS 的 Claude 先只支持直连（已报告，等用户意见）。
-4. 以上完成后进入第 1 步 A–K 并行开发。
+4. 进入第 1 步 A–K 并行开发（任务书 `groups.md`，契约 2026-12-17 冻结为版本 1，之后只增不改）。
