@@ -14,12 +14,12 @@
 | ① 盘点（R1–R6、V0 基线、R4 登录态） | 完成 | `research/00`–`08`、`05` |
 | ② 契约 | 完成 | `shared/src/engine/contract.ts`、`topology.ts`、`api.ts`，`server/src/engine/contract.ts`（`98750f81`、`7ae4f74d`） |
 | ② 能力表 | 完成（必备 9 项七种引擎均为支持，可选项按证据标支持/不支持/待实测） | `capabilities.md` |
-| ② 状态折叠、模拟引擎、接口测试 | 进行中（implement，账号 e5dc9c787b） | `shared/src/engine/state.ts`、`server/src/engine/testing/mock-engine.ts`、`server/src/engine/conformance/` |
+| ② 状态折叠、模拟引擎、接口测试 | 开发完成 91/91 通过，契约问题已处理；独立验收中（verify） | `shared/src/engine/state.ts`、`server/src/engine/testing/mock-engine.ts`、`server/src/engine/conformance/` |
 | ③ S1 网络隔离 | 通过 | `research/09-vm-spike-s1.md` |
 | ③ S2 真实 Claude 账号（Windows） | 通过 | `research/10-vm-spike-s2.md` |
 | ③ kiro.rs 出口查证 | 完成，定为每 Namespace 一个实例 | `research/11-kiro-rs.md` |
 | ③ macOS | 未通过（无已登录账号，钥匙串三种做法未实测）→ 按方案 macOS 的 Claude 先只支持直连 | `research/12-macos.md` |
-| ③ S3 项目目录提速 | 进行中（implement，账号 7f45c18dd2） | 完成后存 `research/13-vm-spike-s3.md` |
+| ③ S3 项目目录提速 | 完成：宿主受限代跑 rg/status/diff，搜索 1.45 倍、枚举 1.65 倍 | `research/13-vm-spike-s3.md` |
 | ④ 修订架构稿 | 完成初版 | `docs/engine-architecture-plan.md` |
 
 - 验证脚本与证据在 `spike/engine-vm/`（被 `.gitignore` 忽略，不入库，结论都已写进 `research/`；第 3 步验收按真实实现重新测）。
@@ -27,6 +27,6 @@
 
 ### 进入第 1 步前还差
 1. （完成）能力表。待实测项由 B、C、D 组在第 1 步实测后再声明。
-2. 模拟引擎通过接口测试；处理它报出的契约问题（契约只由主代理改）。
-3. S3 结果出来后，带数字和推荐向用户报告项目目录访问慢约 20 倍的问题，以及 macOS 的 Claude 先只支持直连。
+2. 模拟引擎通过接口测试（完成）；契约问题已处理（完成）；等独立验收。
+3. 向用户报告项目目录访问慢约 20 倍及 S3 推荐、macOS 的 Claude 先只支持直连（已报告，等用户意见）。
 4. 以上完成后进入第 1 步 A–K 并行开发。
