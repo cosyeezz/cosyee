@@ -51,8 +51,8 @@ function ipv6ToBig(ip: string): bigint | null {
 /** 解析 CIDR（`a.b.c.d/n`、`x::/n`，或不带前缀的单个地址）；不合法返回 null */
 export function parseCidr(raw: string): Cidr | null {
   const s = raw.trim();
-  const [addr, len] = s.split('/');
-  if (!addr) return null;
+  const [addr, len, extra] = s.split('/');
+  if (!addr || extra !== undefined || (len !== undefined && !/^\d+$/.test(len))) return null;
   const kind = net.isIP(addr);
   if (!kind) return null;
   const v6 = kind === 6;
@@ -96,8 +96,9 @@ export function createDirectMatcher(cidrs: readonly string[], domains: readonly 
         let v6 = kind === 6;
         let bits = v6 ? ipv6ToBig(h) : ipv4ToBig(h);
         if (bits === null) return false;
-        // IPv4 映射地址按 IPv4 匹配
+        // 映射地址仅额外接受精确的 IPv6 /128，普通网段仍按 IPv4 匹配。
         if (v6 && bits >> 32n === 0xffffn) {
+          if (nets.some(c => c.v6 && c.mask === (1n << 128n) - 1n && c.bits === bits)) return true;
           v6 = false;
           bits &= 0xffffffffn;
         }

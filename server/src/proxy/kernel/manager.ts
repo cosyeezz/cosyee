@@ -55,6 +55,8 @@ export class KernelManager {
   private ports = new Map<string, number>();
   private readonly delays = new Map<string, { ms: number | null; error?: string; at: number }>();
   private applying: Promise<void> | null = null;
+  private stopped = false;
+  private stopEpoch = 0;
   private reapply = false;
   private kernelErrors: Partial<Record<KernelKind, string>> = {};
   private refreshTimer: NodeJS.Timeout | null = null;
@@ -76,7 +78,13 @@ export class KernelManager {
     }
   }
 
+  /** 同一管理器重新启动时显式恢复，迟到的 apply 不能自行恢复。 */
+  resume(): void {
+    this.stopped = false;
+  }
+
   startTimers(): void {
+    if (this.stopped || this.refreshTimer) return;
     this.refreshTimer = setInterval(() => void this.refreshDue(), 30 * 60_000);
     this.refreshTimer.unref?.();
   }
@@ -105,8 +113,8 @@ export class KernelManager {
   }
 
   selectedReady(): boolean {
-    const kind = this.selectedNode()?.kernel;
-    return !!kind && this.procs[kind].ready;
+    const sel = this.selectedNode();
+    return !!sel?.kernel && this.procs[sel.kernel].ready && this.ports.has(sel.node.id);
   }
 
   /** kernel 模式的上游：所选节点的本地端口 */
@@ -120,42 +128,46 @@ export class KernelManager {
     if (!inst.installed) return { upstream: null, error: inst.installing ? `正在下载 ${sel.kernel} 内核` : (inst.error ? `${sel.kernel} 内核下载失败：${inst.error}` : `${sel.kernel} 内核未安装`) };
     const ps = this.procs[sel.kernel].state();
     const port = this.ports.get(sel.node.id);
-    if (!ps.running || !port) return { upstream: null, error: this.kernelErrors[sel.kernel] ?? ps.error ?? `${sel.kernel} 内核未运行` };
+    if (!this.procs[sel.kernel].ready || !port) return { upstream: null, error: ps.error ?? this.kernelErrors[sel.kernel] ?? `${sel.kernel} 内核${ps.running ? '未就绪' : '未运行'}` };
     return { upstream: { kind: 'http', host: '127.0.0.1', port } };
   }
 
   /** 按当前订阅与模式（重新）启动或停掉内核；并发调用合并 */
   apply(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     if (this.applying) {
       this.reapply = true;
       return this.applying;
     }
+    let epoch = this.stopEpoch;
     this.applying = (async () => {
       do {
+        epoch = this.stopEpoch;
         this.reapply = false;
-        await this.doApply();
+        await this.doApply(epoch);
       } while (this.reapply);
     })().finally(() => {
       this.applying = null;
-      this.deps.onChange();
+      if (epoch === this.stopEpoch) this.deps.onChange();
     });
     return this.applying;
   }
 
-  private async doApply(): Promise<void> {
+  private async doApply(epoch: number): Promise<void> {
     this.ensureSelection();
     if (this.deps.active() && this.selectedNode()?.kernel) this.deps.onStarting?.();
     const groups: Record<KernelKind, KernelNode[]> = { mihomo: [], xray: [] };
     if (this.deps.active()) for (const { node, kernel } of this.allNodes()) if (kernel) groups[kernel].push(node);
     const ports = new Map<string, number>();
     for (const kind of KINDS) {
+      if (epoch !== this.stopEpoch) return;
       const nodes = groups[kind];
-      if (!nodes.length) {
-        delete this.kernelErrors[kind];
-        await this.procs[kind].shutdown();
-        continue;
-      }
       try {
+        if (!nodes.length) {
+          delete this.kernelErrors[kind];
+          await this.procs[kind].shutdown();
+          continue;
+        }
         const inst = this.installs[kind];
         if (!inst.installed()) {
           if (this.deps.autoInstall === false) throw new Error(`${kind} 内核未安装`);
@@ -163,20 +175,25 @@ export class KernelManager {
           await inst.install();
         }
         // 端口尽量沿用，内核配置不变时不重启
-        const reuse = nodes.every((n) => this.ports.has(n.id)) && this.procs[kind].state().running;
+        const reuse = nodes.every((n) => this.ports.has(n.id)) && this.procs[kind].ready;
         const list = reuse ? nodes.map((n) => this.ports.get(n.id)!) : await freePorts(nodes.length);
+        if (epoch !== this.stopEpoch) return;
         const ported: PortedNode[] = nodes.map((node, i) => ({ node, port: list[i]! }));
         const config = kind === 'mihomo' ? mihomoConfig(ported) : xrayConfig(ported);
         for (const p of ported) ports.set(p.node.id, p.port);
         this.ports = new Map([...this.ports, ...ports]);
         await this.procs[kind].start({ bin: inst.binPath(), config, ports: list });
+        if (epoch !== this.stopEpoch) return;
         delete this.kernelErrors[kind];
       } catch (e) {
-        this.kernelErrors[kind] = (e as Error).message;
-        console.warn(`[proxy] ${kind} 内核启动失败：${(e as Error).message}`);
+        if (epoch !== this.stopEpoch) return;
+        // 进程自身的错误随 close 清除，不能在管理器中保留第二份 PID 状态。
+        if (!nodes.length || this.procs[kind].state().error) delete this.kernelErrors[kind];
+        else this.kernelErrors[kind] = (e as Error).message;
+        console.warn(`[proxy] ${kind} 内核${nodes.length ? '启动' : '停止'}失败：${(e as Error).message}`);
       }
     }
-    this.ports = ports;
+    if (epoch === this.stopEpoch) this.ports = ports;
   }
 
   /** 没选或所选节点已不存在时，自动选第一个可用节点 */
@@ -200,7 +217,9 @@ export class KernelManager {
     let via: string | undefined;
     let guessed: string | undefined;
     if (url) {
+      const epoch = this.stopEpoch;
       const r = await this.fetchBody(url, false, input.allowDirect);
+      if (this.stopped || epoch !== this.stopEpoch) throw new Error('内核已停止，订阅导入已取消');
       body = r.body;
       via = r.via;
       guessed = r.name;
@@ -221,15 +240,21 @@ export class KernelManager {
     const meta = this.meta(id);
     const sec = this.deps.secrets.get(id);
     if (!sec?.url) throw new Error('这条订阅是粘贴的内容，没有可更新的链接');
+    const epoch = this.stopEpoch;
     const rt = this.subs.get(id) ?? { parsed: null };
     try {
       const r = await this.fetchBody(sec.url, scheduled, allowDirect);
+      if (this.stopped || epoch !== this.stopEpoch) {
+        if (scheduled) return;
+        throw new Error('内核已停止，订阅更新已取消');
+      }
       const parsed = parseSubscription(id, r.body);
       if (!parsed.nodes.length) throw new Error(`没有解析出可用节点：${parsed.errors.slice(0, 3).join('；') || '格式不支持'}`);
       this.deps.secrets.put(id, meta.name, { url: sec.url, body: r.body });
       this.subs.set(id, { parsed, fetchedVia: r.via });
       this.patchMeta(id, { updatedAt: Date.now() });
     } catch (e) {
+      if (this.stopped || epoch !== this.stopEpoch) throw e;
       this.subs.set(id, { ...rt, lastError: (e as Error).message });
       throw e;
     }
@@ -270,12 +295,14 @@ export class KernelManager {
 
   /** 测延迟：经各节点本地端口请求 generate_204 */
   async testDelays(ids?: string[]): Promise<void> {
-    const targets = [...this.ports.entries()].filter(([id]) => !ids || ids.includes(id));
+    const targets = this.allNodes().filter(({ node }) => !ids || ids.includes(node.id));
     const probe = this.deps.delayProbe ?? delayVia;
     let i = 0;
     const worker = async () => {
       while (i < targets.length) {
-        const [id, port] = targets[i++]!;
+        const { node: { id }, kernel } = targets[i++]!;
+        const port = this.ports.get(id);
+        if (!port || !kernel || !this.procs[kernel].ready) continue;
         try {
           this.delays.set(id, { ms: await probe(port), at: Date.now() });
         } catch (e) {
@@ -287,8 +314,9 @@ export class KernelManager {
   }
 
   private async refreshDue(): Promise<void> {
-    if (!this.deps.active()) return;
+    const epoch = this.stopEpoch;
     for (const s of this.deps.getKernel().subscriptions) {
+      if (this.stopped || epoch !== this.stopEpoch || !this.deps.active()) return;
       if (Date.now() - s.updatedAt < SUB_REFRESH_MS || !this.deps.secrets.get(s.id)?.url) continue;
       await this.updateSubscription(s.id, true).catch((e: Error) => console.warn(`[proxy] 订阅 ${s.name} 定时更新失败：${e.message}`));
     }
@@ -317,7 +345,7 @@ export class KernelManager {
     return KINDS.map((kind) => {
       const inst = this.installs[kind].status();
       const ps = this.procs[kind].state();
-      const error = this.kernelErrors[kind] ?? ps.error ?? inst.error ?? undefined;
+      const error = ps.error ?? this.kernelErrors[kind] ?? inst.error ?? undefined;
       return { kind, installed: inst.installed, version: inst.version, installing: inst.installing, running: ps.running, pid: ps.pid, ...(error ? { error } : {}) };
     });
   }
@@ -358,7 +386,7 @@ export class KernelManager {
         server: node.server,
         port: node.port,
         kernel,
-        localPort: this.ports.get(node.id) ?? null,
+        localPort: kernel && this.procs[kernel].ready ? this.ports.get(node.id) ?? null : null,
         delayMs: d?.ms ?? null,
         ...(d?.error ? { delayError: d.error } : {}),
         ...(d ? { testedAt: d.at } : {}),
@@ -372,14 +400,23 @@ export class KernelManager {
     return KINDS.map((k) => this.procs[k].pid()).filter((p): p is number => p !== null);
   }
 
-  async stop(): Promise<void> {
-    this.deps.onStop?.();
+  private invalidateWork(): void {
+    this.stopped = true;
+    this.stopEpoch++;
+    this.reapply = false;
+    this.ports.clear();
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = null;
+  }
+
+  async stop(): Promise<void> {
+    this.invalidateWork();
+    this.deps.onStop?.();
     await Promise.all(KINDS.map((k) => this.procs[k].shutdown()));
   }
 
   killSync(): void {
+    this.invalidateWork();
     for (const k of KINDS) this.procs[k].killSync();
   }
 }

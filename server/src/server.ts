@@ -29,7 +29,7 @@ import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
-import { SessionEngines } from './engine/sessionEngines.js';
+import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
 import type { EngineId } from './engine/types.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
@@ -532,7 +532,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
-    engineOf: (id) => manager.engineIdOf(id),
+    engineOf: (id) => engines.knownEngineId(id),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),
@@ -1042,10 +1042,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         }
       },
       set: (id, c) => {
+        const engine = engines.knownEngineId(id);
+        if (!engine) return;
         const cur = store.state.sessionConfigs[id];
-        if (cur && cur.model === c.model && cur.effort === c.effort && !!cur.ultracode === !!c.ultracode && (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')) return;
+        if (cur && (cur.engine ?? 'claude') === engine && cur.model === c.model && cur.effort === c.effort && !!cur.ultracode === !!c.ultracode && (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')) return;
         delete store.state.sessionConfigs[id]; // 重新插入，保持「最近使用」在末尾
-        const engine = engines.get(id).engine;
         store.state.sessionConfigs[id] = {
           ...(engine === 'claude' ? {} : { engine }),
           model: c.model,
@@ -1361,6 +1362,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const usage = {
     get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null, engineHint?: EngineId | null) => {
       const binding = session ? engines.get(session) : null;
+      if (binding && !isEngineId(binding.engine)) return Promise.resolve(null);
       const effEngine = engineHint ?? binding?.engine;
       if (effEngine === 'codex') {
         const id = accountId || (binding?.engine === 'codex' ? binding.accountId : undefined);
@@ -1506,7 +1508,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const onExitKiro = () => kiro?.disposeSync();
   process.once('exit', onExitKiro);
-  const onExitProxy = () => proxy.killSync();
+  const onExitProxy = () => {
+    try {
+      proxy.killSync();
+    } catch (error) {
+      console.error('[proxy] 同步终止内核失败:', error);
+    }
+  };
   process.once('exit', onExitProxy);
   agyAccounts = new AgyAccounts({
     store,
@@ -2318,10 +2326,18 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       collabPeers.stop();
       setRemoteAgentsProvider(null);
       network.stop();
-      process.off('exit', onExitProxy);
       unsubscribeBackendProxy();
       await proxyStart;
-      await proxy.stop().catch(() => {});
+      let proxyFailure: { error: unknown } | undefined;
+      try {
+        await proxy.stop();
+        process.off('exit', onExitProxy);
+      } catch (error) {
+        // 保留 exit 钩子，退出时仍可重试清理残留进程。
+        proxyFailure = { error };
+        console.error('[proxy] 关闭失败，尝试同步终止内核:', error);
+        onExitProxy();
+      }
       rdpStats.stop();
       transfer.stop();
       checkin?.stop();
@@ -2398,6 +2414,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       await sessions.flushScanCache();
       sessions.titles.close();
       await store.idle();
+      if (proxyFailure) throw proxyFailure.error;
     })();
     return stopping;
   };

@@ -204,6 +204,44 @@ describe('TabOwnership', () => {
     expect(o3.pendingRestoreUrls(sA)).toEqual([]);
   });
 
+  it('暂停随原 target 落盘，关闭、释放和实例切换都清理旧 target', () => {
+    const filePath = path.join(dir, 'default.json');
+    const caller = sessionCallerOf('restore');
+    const store = new TabOwnership({ filePath });
+    store.bindChromeInstance('first');
+    store.claim(T1, caller, 'https://same.test');
+    store.claim(T2, caller, 'https://same.test');
+    store.claim(T3, 'delegate');
+    for (const tid of [T1, T3, POP1, POP2]) store.pause(tid);
+    store.forget(POP1);
+    store.release('delegate');
+    store.saveSync();
+    store.load();
+    expect([...store.paused.keys()]).toEqual([T1, POP2]);
+    store.prune(new Set([T1, T2]));
+    expect([...store.paused.keys()]).toEqual([T1]);
+    store.bindChromeInstance('second');
+    expect(store.paused.size).toBe(0);
+    store.load();
+    expect(store.pendingTabs(caller)).toEqual([
+      { source: T2, url: 'https://same.test', paused: false },
+      { source: T1, url: 'https://same.test', paused: true },
+    ]);
+  });
+
+  it('旧网址没有接管证据时照常重建，新格式暂停字段未知时保守暂停', () => {
+    const filePath = path.join(dir, 'legacy.json');
+    const caller = sessionCallerOf('legacy');
+    fs.writeFileSync(filePath, JSON.stringify({ sessionUrls: {
+      [caller]: ['https://old.test', { url: 'https://new.test', source: T1 }],
+    } }));
+    const store = new TabOwnership({ filePath });
+    store.load();
+    expect(store.pendingTabs(caller)).toEqual([
+      { url: 'https://old.test' }, { url: 'https://new.test', source: T1, paused: true },
+    ]);
+  });
+
   it('坏文件容错：损坏的 JSON 或非法结构静默回退为空状态且可正常继续写入', () => {
     const file = path.join(dir, 'owners', 'broken.json');
     fs.mkdirSync(path.dirname(file), { recursive: true });

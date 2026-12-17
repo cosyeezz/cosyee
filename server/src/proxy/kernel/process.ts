@@ -79,8 +79,10 @@ function portOpen(port: number, timeoutMs = 800): Promise<boolean> {
 export class KernelProcess {
   private proc: ChildProcess | null = null;
   private launch: KernelLaunch | null = null;
-  private starting: Promise<void> | null = null;
+  private starting: { launch: KernelLaunch; generation: number; task: Promise<void> } | null = null;
+  private generation = 0;
   private stopping = false;
+  private closing: Promise<void> | null = null;
   private portsReady = false;
 
   get ready(): boolean {
@@ -90,12 +92,13 @@ export class KernelProcess {
   private startedAt = 0;
   private failures = 0;
   private tail = '';
+  private stopError: string | undefined;
   private error: string | undefined;
   private restartTimer: NodeJS.Timeout | null = null;
 
   constructor(
     readonly kind: KernelKind,
-    private readonly opts: { runDir?: () => string; spawnFn?: typeof spawn; onExit?: () => void; onReady?: () => void } = {},
+    private readonly opts: { runDir?: () => string; spawnFn?: typeof spawn; probe?: typeof portOpen; onExit?: () => void; onReady?: () => void } = {},
   ) {}
 
   private runDir(): string {
@@ -103,7 +106,8 @@ export class KernelProcess {
   }
 
   state(): KernelProcState {
-    return { running: this.alive(), pid: this.alive() ? (this.proc?.pid ?? null) : null, ...(this.error ? { error: this.error } : {}) };
+    const error = this.stopError ?? this.error;
+    return { running: this.alive(), pid: this.pid(), ...(error ? { error } : {}) };
   }
 
   pid(): number | null {
@@ -112,23 +116,31 @@ export class KernelProcess {
 
   private alive(): boolean {
     const p = this.proc;
-    return !!p && p.exitCode === null && p.signalCode === null && !this.stopping;
+    return !!p && p.exitCode === null && p.signalCode === null;
   }
 
-  /** 以新配置（重新）启动；配置相同且在跑则不动 */
-  async start(launch: KernelLaunch): Promise<void> {
-    if (this.alive() && this.launch && this.launch.config === launch.config && this.launch.bin === launch.bin) return;
-    if (this.starting) await this.starting.catch(() => undefined);
-    this.starting = this.doStart(launch).finally(() => {
-      this.starting = null;
+  /** 串行检查配置，外部 stop 使已排队的启动一起失效。 */
+  start(launch: KernelLaunch): Promise<void> {
+    const generation = this.generation;
+    const previous = this.starting;
+    if (previous?.generation === generation && previous.launch.config === launch.config && previous.launch.bin === launch.bin) {
+      return previous.task;
+    }
+    const task = (async () => {
+      if (previous) await previous.task.catch(() => undefined);
+      if (generation !== this.generation) throw new Error('内核启动已取消');
+      if (this.ready && this.launch?.config === launch.config && this.launch.bin === launch.bin) return;
+      await this.terminate();
+      if (generation !== this.generation) throw new Error('内核启动已取消');
+      await this.doStart(launch);
+    })().finally(() => {
+      if (this.starting?.task === task) this.starting = null;
     });
-    return this.starting;
+    this.starting = { launch, generation, task };
+    return task;
   }
 
   private async doStart(launch: KernelLaunch): Promise<void> {
-    if (this.restartTimer) clearTimeout(this.restartTimer);
-    this.restartTimer = null;
-    await this.stop();
     this.stopping = false;
     this.launch = launch;
     this.error = undefined;
@@ -143,6 +155,7 @@ export class KernelProcess {
     this.startedAt = Date.now();
     if (proc.pid) console.info(`[proxy] ${this.kind} 启动 pid=${proc.pid}`);
     const onData = (b: Buffer) => {
+      if (this.proc !== proc) return;
       this.tail = (this.tail + b.toString('utf8')).slice(-TAIL_MAX);
     };
     proc.stdout?.on('data', onData);
@@ -151,6 +164,7 @@ export class KernelProcess {
     if (this.kind === 'xray') proc.stdin?.end(launch.config);
     else proc.stdin?.end();
     proc.once('error', (e) => {
+      if (this.proc !== proc || this.stopping) return;
       this.error = `内核启动失败：${e.message}`;
     });
     proc.once('close', (code, signal) => this.onClose(proc, code, signal));
@@ -159,11 +173,14 @@ export class KernelProcess {
 
   private async waitReady(proc: ChildProcess, ports: number[]): Promise<void> {
     const deadline = Date.now() + READY_TIMEOUT_MS;
-    while (Date.now() < deadline) {
+    for (;;) {
+      if (this.stopping) throw new Error('内核启动已取消');
       if (this.proc !== proc || proc.exitCode !== null || proc.signalCode !== null) {
         throw new Error(this.error ?? `内核启动后立即退出：${lastLines(this.tail)}`);
       }
-      const ok = await Promise.all(ports.map((p) => portOpen(p)));
+      if (Date.now() >= deadline) break;
+      const ok = await Promise.all(ports.map((p) => (this.opts.probe ?? portOpen)(p)));
+      if (this.stopping || !this.alive() || Date.now() >= deadline) continue;
       if (ok.every(Boolean) && this.proc === proc) {
         this.portsReady = true;
         console.info(`[proxy] ${this.kind} 就绪耗时 ${Date.now() - this.startedAt}ms`);
@@ -172,21 +189,29 @@ export class KernelProcess {
       }
       await new Promise((r) => setTimeout(r, READY_POLL_MS));
     }
-    this.error = '内核启动超时（入站端口未就绪）';
-    throw new Error(this.error);
+    const timeout = '内核启动超时（入站端口未就绪）';
+    this.error = timeout;
+    try {
+      await this.terminate();
+    } catch (e) {
+      this.stopError = `${timeout}，${(e as Error).message}`;
+    }
+    throw new Error(this.stopError ?? timeout);
   }
 
   private onClose(proc: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
     if (this.proc !== proc) return;
     const intentional = this.stopping;
     this.proc = null;
+    this.portsReady = false;
+    this.stopError = undefined;
     if (intentional) return;
     const lived = Date.now() - this.startedAt;
     this.error = `内核异常退出（${signal ? `信号 ${signal}` : `退出码 ${code}`}）${this.tail ? `：${lastLines(this.tail)}` : ''}`;
     console.warn(`[proxy] ${this.kind} ${this.error}`);
     this.opts.onExit?.();
     this.failures = lived >= STABLE_RESET_MS ? 1 : this.failures + 1;
-    if (this.failures > AUTO_RESTART_MAX || !this.launch) return;
+    if (this.stopping || this.failures > AUTO_RESTART_MAX || !this.launch) return;
     const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, this.failures - 1));
     const launch = this.launch;
     this.restartTimer = setTimeout(() => {
@@ -196,18 +221,51 @@ export class KernelProcess {
     this.restartTimer.unref?.();
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.generation++;
+    this.error = undefined;
+    return this.terminate();
+  }
+
+  private terminate(): Promise<void> {
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = null;
-    const p = this.proc;
-    if (!p) return;
     this.stopping = true;
-    if (p.exitCode === null && p.signalCode === null) {
-      const closed = new Promise<void>((r) => p.once('close', () => r()));
-      if (p.pid) killTree(p.pid);
-      else p.kill();
-      await Promise.race([closed, new Promise((r) => setTimeout(r, 3000))]);
+    const wasReady = this.portsReady;
+    this.portsReady = false;
+    if (this.closing) return this.closing;
+    const p = this.proc;
+    if (!p) return Promise.resolve();
+    this.closing = this.waitStopped(p).finally(() => {
+      this.closing = null;
+    });
+    if (wasReady) this.opts.onExit?.();
+    return this.closing;
+  }
+
+  private async waitStopped(p: ChildProcess): Promise<void> {
+    if (this.alive()) {
+      let done!: () => void;
+      const closed = new Promise<void>((resolve) => { done = resolve; });
+      p.once('close', done);
+      p.once('exit', done);
+      const timer = setTimeout(done, 3000);
+      try {
+        if (p.pid) killTree(p.pid);
+        else p.kill();
+        await closed;
+      } finally {
+        clearTimeout(timer);
+        p.off('close', done);
+        p.off('exit', done);
+      }
     }
+    if (this.proc !== p) return;
+    if (this.alive()) {
+      this.stopError = `${this.kind} 内核停止超时（pid=${p.pid} 仍在运行）`;
+      throw new Error(this.stopError);
+    }
+    this.stopError = undefined;
     this.proc = null;
   }
 
@@ -215,11 +273,12 @@ export class KernelProcess {
   async shutdown(): Promise<void> {
     this.launch = null;
     this.failures = 0;
-    this.error = undefined;
     await this.stop();
   }
 
   killSync(): void {
+    this.generation++;
+    this.portsReady = false;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     const p = this.proc;
     this.stopping = true;
@@ -227,7 +286,6 @@ export class KernelProcess {
       if (p.pid) killTreeSync(p.pid);
       else p.kill();
     }
-    this.proc = null;
   }
 }
 

@@ -1,4 +1,5 @@
 // 代理服务：设置 → 网关 → 上游解析与健康检查 → 出口探测 → 发布运行时快照（环境变量、全局 dispatcher、注入点）。
+import { isDeepStrictEqual } from 'node:util';
 import type { ProxyReadiness, ProxyBrief, ProxyExitInfo, ProxyKernelView, ProxySettings, ProxyStatus, ProxyUpstreamHealth, ServerMsg } from '@cosyee/shared';
 import type { VaultService } from '../vault/index.js';
 import { readSystemProxy } from '../android/sysproxy.js';
@@ -31,8 +32,8 @@ export interface ProxyServiceDeps {
   applyGlobals?: boolean;
   /** 默认开启：启动定时健康检查 */
   timers?: boolean;
-  probeExit?: (port: number) => Promise<ProxyExitInfo>;
-  probe204?: (port: number) => Promise<boolean>;
+  probeExit?: (port: number, signal?: AbortSignal, generation?: number) => Promise<ProxyExitInfo>;
+  probe204?: (port: number, signal?: AbortSignal, generation?: number) => Promise<boolean>;
   now?: () => number;
   secrets?: SubscriptionSecrets;
   /** 测试注入：替换内核管理器的部分依赖 */
@@ -45,7 +46,7 @@ export class ProxyService {
   private cold?: { wait: (retry: boolean) => Promise<boolean>; finish: (ready: boolean) => void };
 
   private beginColdStart(): void {
-    if (this.settings.mode !== 'kernel' || this.cold) return;
+    if (this.lifecycle.stopped || this.settings.mode !== 'kernel' || this.cold) return;
     const pending = new Set<(ready: boolean) => void>();
     let logged = false;
     let completed: boolean | undefined;
@@ -85,6 +86,8 @@ export class ProxyService {
   private failures = 0;
   private retryAt = 0;
   private retryDelay = TCP_CHECK_MS;
+  // 跨 await 持有本轮对象，显式重启不能让上一轮的回调恢复执行。
+  private lifecycle: { stopped: boolean; listening?: Promise<void> } = { stopped: false };
   private gatewayError?: string;
   private gateway: ProxyGateway | null = null;
   private portChanged = false;
@@ -97,7 +100,10 @@ export class ProxyService {
   private exit: ProxyExitInfo | null = null;
   private exitAt = 0;
   private timers: NodeJS.Timeout[] = [];
+  private upstreamGeneration = 0;
+  private systemReadGeneration = 0;
   private exitProbing: Promise<void> | null = null;
+  private probes = new AbortController();
   private readonly now: () => number;
   private readonly secrets: SubscriptionSecrets;
   readonly kernel: KernelManager;
@@ -110,7 +116,7 @@ export class ProxyService {
   async check(ws: string | undefined) {
     return this.lastCheck = await selfCheck(this.status(), {
       ws, monitor: () => this.monitor.view(),
-      gateway: async port => (await (this.deps.probeExit ?? defaultProbeExit)(port)).ip,
+      gateway: async port => (await (this.deps.probeExit ?? defaultProbeExit)(port, this.probes.signal, this.upstreamGeneration)).ip,
     });
   }
 
@@ -154,6 +160,7 @@ export class ProxyService {
   /** vault 创建后挂上：订阅敏感数据改存 vault（首次启用时迁移） */
   attachVault(vault: VaultService): void {
     this.secrets.attachVault(vault, () => {
+      if (this.lifecycle.stopped) return;
       this.kernel.load();
       if (this.settings.mode === 'kernel') {
         this.beginColdStart();
@@ -170,13 +177,16 @@ export class ProxyService {
 
   /** 内核就绪 / 退出 / 切节点：重新解析上游并检查 */
   private async onKernelChange(): Promise<void> {
-    if (this.settings.mode !== 'kernel') return;
+    if (this.lifecycle.stopped || this.settings.mode !== 'kernel') return;
     if (this.gatewayError) return this.retryGateway();
+    const run = this.lifecycle;
     // 只合并健康检查，不能漏掉检查期间到达的就绪事件。
     await this.resolveUpstream();
+    if (run.stopped) return;
     this.publish();
+    const generation = this.upstreamGeneration;
     this.kernelChanging ??= this.tcpCheck().finally(() => {
-      this.kernelChanging = null;
+      if (generation === this.upstreamGeneration) this.kernelChanging = null;
     });
     return this.kernelChanging;
   }
@@ -191,14 +201,21 @@ export class ProxyService {
 
   /** 网关路由快照 */
   route(): GatewayRoute & { matcher: RouteMatcher } {
-    return { waitUpstream: this.cold?.wait, mode: this.settings.mode, matcher: this.matcher, upstream: this.upstream, upstreamError: this.upstreamError };
+    return { generation: this.upstreamGeneration, waitUpstream: this.cold?.wait, mode: this.settings.mode, matcher: this.matcher, upstream: this.upstream, upstreamError: this.upstreamError };
   }
 
   async start(): Promise<void> {
+    if (this.lifecycle.stopped) {
+      this.lifecycle = { stopped: false };
+      this.gatewayError = undefined;
+    }
+    const run = this.lifecycle;
+    this.kernel.resume();
     this.beginColdStart();
     this.rules.load();
     if (this.settings.mode !== 'off') await this.activate();
     else this.publish(); // 关闭代理时也要恢复委派直连设置，供历史事件过滤使用。
+    if (run.stopped) return;
     this.monitor.configure(this.settings, this.deps.timers);
     if (this.settings.mode === 'kernel') void this.kernel.apply();
     if (this.deps.timers !== false) this.kernel.startTimers();
@@ -210,13 +227,24 @@ export class ProxyService {
   }
 
   async stop(): Promise<void> {
+    this.lifecycle.stopped = true;
+    this.systemReadGeneration++;
+    this.cold?.finish(false);
     this.rules.stop();
     this.monitor.stop();
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
-    await this.kernel.stop();
-    await this.gateway?.close();
+    // 等待内核退出前就撤销路由和探测，任一关闭失败仍等另一方完成。
+    this.upstream = null;
+    this.resetUpstreamState();
+    const gateway = this.gateway;
     this.gateway = null;
+    this.gatewayError = this.settings.mode === 'off' ? undefined : '代理服务已停止';
+    const closing = Promise.allSettled([gateway?.close(), this.kernel.stop()]);
+    this.publish();
+    const errors = (await closing).filter(r => r.status === 'rejected').map(r => r.reason);
+    if (errors.length > 1) throw new AggregateError(errors, '网关和代理内核关闭失败');
+    if (errors.length) throw errors[0];
   }
 
   /** 进程退出钩子：同步杀掉内核 */
@@ -236,20 +264,23 @@ export class ProxyService {
 
   /** 保存设置并即时生效 */
   async update(patch: Record<string, unknown>): Promise<ProxySettings> {
+    const run = this.lifecycle;
+    if (run.stopped) throw new Error('代理服务已停止');
     const next = mergeSettings(this.settings, patch);
     const prevRules = this.settings.rules;
     const prevMode = this.settings.mode;
-    const upstreamChanged = next.mode !== this.settings.mode || next.customUrl !== this.settings.customUrl;
+    const upstreamChanged = next.mode !== prevMode || (next.mode === 'custom' && next.customUrl !== this.settings.customUrl);
     this.store.save(next);
     this.settings = next;
     if (upstreamChanged) {
-      this.health.reachable = null;
-      this.failures = 0;
+      this.systemReadGeneration++;
+      this.upstream = null;
+      this.upstreamError = undefined;
+      this.resetUpstreamState();
       this.retryDelay = TCP_CHECK_MS;
     }
     if (next.mode !== prevMode && (prevMode === 'kernel' || next.mode === 'kernel')) {
       this.cold?.finish(false);
-      this.upstream = null;
       this.beginColdStart();
     }
     this.matcher = this.buildMatcher();
@@ -262,12 +293,8 @@ export class ProxyService {
       this.health = { upstream: null, reachable: null, tcpCheckedAt: null, httpCheckedAt: null, httpOk: null };
       this.publish();
     }
+    if (run.stopped) return this.getSettings();
     if (next.mode !== prevMode && (next.mode === 'kernel' || prevMode === 'kernel')) void this.kernel.apply();
-    if (upstreamChanged && this.settings.mode !== 'off') {
-      this.exit = null;
-      this.exitAt = 0;
-      void this.refreshExit();
-    }
     this.monitor.configure(this.settings, this.deps.timers);
     if (patch.rules !== undefined || (upstreamChanged && this.deps.timers !== false)) this.rules.refreshDue(prevRules);
     return this.getSettings();
@@ -275,14 +302,19 @@ export class ProxyService {
 
   /** 确保网关在跑、解析上游、发布运行时 */
   private async activate(): Promise<void> {
+    const run = this.lifecycle;
     this.activatedAt = this.now();
     this.retryAt = Infinity;
     this.publish();
     try {
-      await this.ensureGateway();
+      // 只合并同一轮的监听，系统代理读取仍按各自的请求顺序生效。
+      run.listening ??= this.ensureGateway().finally(() => { run.listening = undefined; });
+      await run.listening;
+      if (run.stopped || this.settings.mode === 'off') return;
       this.retryDelay = TCP_CHECK_MS;
       this.gatewayError = undefined;
     } catch (e) {
+      if (run.stopped) return;
       this.retryAt = this.now() + this.retryDelay;
       this.retryDelay = Math.min(60_000, this.retryDelay * 2);
       this.gatewayError = String(e);
@@ -291,25 +323,30 @@ export class ProxyService {
       this.publish();
       return;
     }
-    await this.resolveUpstream(true);
+    if (await this.resolveUpstream(true) === false || run.stopped) return;
     this.publish();
+    const upstreamGeneration = this.upstreamGeneration;
     await this.tcpCheck();
-    void this.refreshExit();
+    if (upstreamGeneration === this.upstreamGeneration) void this.refreshExit();
   }
 
   private async ensureGateway(): Promise<void> {
     if (this.gateway?.running) return;
+    const run = this.lifecycle;
     const gw = (this.deps.gateway ?? ((route) => new ProxyGateway({ route, onUpstreamError: () => this.markUnreachable() })))(() => this.route());
     const want = this.settings.gatewayPort;
     let port: number;
     try {
       port = await gw.listen(want);
     } catch (e) {
+      if (run.stopped) return;
       if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE' || want === 0) throw e;
       port = await gw.listen(0);
+      if (run.stopped) return gw.close();
       this.portChanged = true;
       console.warn(`[proxy] 网关端口 ${want} 被占用，改用 ${port}；已运行的会话需要重启`);
     }
+    if (run.stopped) return gw.close();
     this.gateway = gw;
     console.info(`[proxy] 网关监听 127.0.0.1:${port}`);
     if (port !== this.settings.gatewayPort) {
@@ -318,16 +355,31 @@ export class ProxyService {
     }
   }
 
-  private async resolveUpstream(force = false): Promise<void> {
+  private resetUpstreamState(): void {
+    this.upstreamGeneration++;
+    this.gateway?.revokeUpstream();
+    this.kernelChanging = null;
+    this.exitProbing = null;
+    this.probes.abort();
+    this.probes = new AbortController();
+    this.exit = null;
+    this.exitAt = 0;
+    this.failures = 0;
+    this.health = { upstream: describeUpstream(this.upstream), reachable: null, tcpCheckedAt: null, httpOk: null, httpCheckedAt: null };
+  }
+
+  private async resolveUpstream(force = false): Promise<void | false> {
     const mode = this.settings.mode;
-    const before = describeUpstream(this.upstream);
+    const before = this.upstream;
     if (mode === 'custom') {
       this.upstream = parseUpstream(this.settings.customUrl);
       this.upstreamError = this.upstream ? undefined : '自定义代理地址不合法';
     } else if (mode === 'system') {
       if (!force && this.now() - this.systemCheckedAt < SYSTEM_REFRESH_MS) return;
       this.systemCheckedAt = this.now();
+      const generation = ++this.systemReadGeneration;
       const raw = await (this.deps.readSystemProxy ?? (() => readSystemProxy(process.platform)))().catch(() => null);
+      if (generation !== this.systemReadGeneration) return false;
       const up = raw ? parseUpstream(raw) : null;
       const self = this.gateway?.port;
       if (up && self && up.port === self && /^(127\.|localhost$|::1$)/.test(up.host)) {
@@ -346,13 +398,9 @@ export class ProxyService {
       this.upstream = null;
       this.upstreamError = undefined;
     }
-    if (describeUpstream(this.upstream) !== before) {
-      this.failures = 0;
-      this.health = { ...this.health, upstream: describeUpstream(this.upstream), reachable: null, httpOk: null, httpCheckedAt: null };
-      if (!force) {
-        this.exit = null;
-        void this.refreshExit();
-      }
+    if (!isDeepStrictEqual(this.upstream, before)) {
+      this.resetUpstreamState();
+      if (!force) void this.refreshExit();
       void this.httpCheck();
     }
   }
@@ -368,18 +416,21 @@ export class ProxyService {
   }
 
   private async tick(): Promise<void> {
-    if (this.settings.mode === 'off') return;
+    if (this.lifecycle.stopped || this.settings.mode === 'off') return;
     if (this.gatewayError) return this.retryGateway();
-    await this.resolveUpstream();
+    const run = this.lifecycle;
+    if (await this.resolveUpstream() === false || run.stopped) return;
     await this.tcpCheck();
-    if (this.health.reachable && this.now() - this.exitAt > EXIT_REFRESH_MS) void this.refreshExit();
+    if (!run.stopped && this.health.reachable && this.now() - this.exitAt > EXIT_REFRESH_MS) void this.refreshExit();
   }
 
   private async tcpCheck(): Promise<void> {
+    if (this.lifecycle.stopped) return;
     const up = this.upstream;
+    const generation = this.upstreamGeneration;
     const was = this.health.reachable;
     const ok = up ? await upstreamTcpOk(up) : false;
-    if (describeUpstream(up) !== describeUpstream(this.upstream)) return;
+    if (generation !== this.upstreamGeneration) return;
     this.failures = ok ? 0 : this.failures + 1;
     this.health = {
       ...this.health,
@@ -397,7 +448,9 @@ export class ProxyService {
   private async httpCheck(): Promise<void> {
     const port = this.gateway?.port;
     if (this.settings.mode === 'off' || !port || !this.upstream) return;
-    const ok = await (this.deps.probe204 ?? defaultProbe204)(port);
+    const generation = this.upstreamGeneration;
+    const ok = await (this.deps.probe204 ?? defaultProbe204)(port, this.probes.signal, generation).catch(() => false);
+    if (generation !== this.upstreamGeneration) return;
     this.health = { ...this.health, httpOk: ok, httpCheckedAt: this.now() };
   }
 
@@ -406,18 +459,23 @@ export class ProxyService {
     if (this.exitProbing) return this.exitProbing;
     const port = this.gateway?.port;
     if (this.settings.mode === 'off' || !port || !this.upstream) return Promise.resolve();
+    const generation = this.upstreamGeneration;
+    const signal = this.probes.signal;
     this.exitProbing = (async () => {
       try {
-        this.exit = await (this.deps.probeExit ?? defaultProbeExit)(port);
+        const exit = await (this.deps.probeExit ?? defaultProbeExit)(port, signal, generation);
+        if (generation !== this.upstreamGeneration) return;
+        this.exit = exit;
         this.health = { ...this.health, httpOk: true, httpCheckedAt: this.now() };
       } catch (e) {
-        console.warn('[proxy] 出口探测失败:', (e as Error).message);
-      } finally {
-        this.exitAt = this.now();
-        this.exitProbing = null;
-        this.publish();
+        if (generation === this.upstreamGeneration) console.warn('[proxy] 出口探测失败:', (e as Error).message);
       }
-    })();
+    })().finally(() => {
+      if (generation !== this.upstreamGeneration) return;
+      this.exitAt = this.now();
+      this.exitProbing = null;
+      this.publish();
+    });
     return this.exitProbing;
   }
 
@@ -497,20 +555,20 @@ export class ProxyService {
   }
 }
 
-async function defaultProbeExit(port: number): Promise<ProxyExitInfo> {
-  const f = gatewayFetcher(port);
+async function defaultProbeExit(port: number, signal?: AbortSignal, generation?: number): Promise<ProxyExitInfo> {
+  const f = gatewayFetcher(port, undefined, generation);
   try {
-    return await probeExit(f);
+    return await probeExit(f, Date.now, signal);
   } finally {
-    void f.close();
+    void f.close().catch(error => console.warn('[proxy] 关闭探测连接失败:', error));
   }
 }
 
-async function defaultProbe204(port: number): Promise<boolean> {
-  const f = gatewayFetcher(port);
+async function defaultProbe204(port: number, signal?: AbortSignal, generation?: number): Promise<boolean> {
+  const f = gatewayFetcher(port, undefined, generation);
   try {
-    return await probe204(f);
+    return await probe204(f, signal);
   } finally {
-    void f.close();
+    void f.close().catch(error => console.warn('[proxy] 关闭探测连接失败:', error));
   }
 }

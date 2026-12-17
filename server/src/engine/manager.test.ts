@@ -71,6 +71,43 @@ it.each(['claude', 'agy', 'pi', 'codex'] as const)('工厂按绑定创建 %s', e
   expect(runner.engine).toBe(engine);
 });
 
+it('列表按已知类型读取时保留未知引擎的历史和账号', async () => {
+  fs.writeFileSync(path.join(root, 'session-engines.json'), JSON.stringify({
+    [id]: { engine: 'retired', accountId: 'old', nativeId: 'native' },
+  }));
+  const bindings = new SessionEngines();
+  const sessions = manager['sessions'];
+  sessions.setFlags({
+    isDeleted: () => false, pinKind: () => null,
+    engineOf: sid => bindings.knownEngineId(sid),
+    accountOf: sid => bindings.get(sid).accountId ?? null,
+  });
+  await new TranscriptStore(id, root).user('first', '33333333-3333-4333-8333-333333333333');
+  expect(await sessions.list(root)).toMatchObject([{ id, engine: undefined, account: 'old' }]);
+});
+
+it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送和内部执行，指定类型 %s', engine => {
+  const old = { engine: 'retired', accountId: 'old', nativeId: 'native' };
+  fs.writeFileSync(path.join(root, 'session-engines.json'), JSON.stringify({ [id]: old }));
+  const resolve = vi.fn();
+  const engineAccount = vi.fn();
+  const m = new Manager({
+    engines: new SessionEngines(), dots: manager['dots'], sessions: manager['sessions'],
+    accounts: { resolve }, engineAccount, retryPollMs: 0,
+  } as never);
+  const build = vi.spyOn(m as any, 'buildRunner');
+  const send = vi.fn();
+  const cfg = { model: 'sonnet', effort: 'medium', engine };
+  m.handle({ send } as never, { t: 'send', sessionId: id, cwd: root, text: 'test', config: cfg } as never);
+  expect(send).toHaveBeenCalledWith({ t: 'error', message: '会话引擎不可用：retired' });
+  expect(() => m['sendInternal'](id, root, '继续', config)).toThrow('引擎不可用');
+  expect(() => m['createEngine'](id, root, false, config, false)).toThrow('引擎不可用');
+  expect(build).not.toHaveBeenCalled();
+  expect(resolve).not.toHaveBeenCalled();
+  expect(engineAccount).not.toHaveBeenCalled();
+  expect(new SessionEngines().get(id)).toEqual(old);
+});
+
 it('WS 新建时保存引擎与账号，拒绝更换引擎', () => {
   const send = vi.spyOn(manager as any, 'sendInternal').mockImplementation(() => {});
   manager.handle({ send: vi.fn() } as never, {

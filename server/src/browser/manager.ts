@@ -439,14 +439,14 @@ export class BrowserSession {
   private queue: Promise<unknown> = Promise.resolve();
   private last: { url: string | null; title: string | null } = { url: null, title: null };
   /** 按页签暂停（「我来操作」）：被暂停的 targetId 集合 */
-  private pausedTargets = new Map<string, symbol>();
+  private get pausedTargets() { return this.ownership.paused; }
   private stoppedByUser = false;
   private picking = false;
   private pickPrevDisplay: BrowserDisplay | null = null;
   /** 按页签记录 3 秒内 AI 指令活跃态 */
   private targetAiActive = new Set<string>();
   private targetAiTimers = new Map<string, NodeJS.Timeout>();
-  private pauseWaiters = new Set<() => void>();
+  private pauseWaiters = new Set<(cancel?: boolean) => void>();
   private hoverBusy = false;
   private hoverNext: { x: number; y: number; resolve: (v: BrowserHover | null) => void } | null = null;
 
@@ -474,6 +474,12 @@ export class BrowserSession {
       filePath: path.join(opts.dataDir, 'owners', `${opts.profileId}.json`),
     });
     this.ownership.load();
+    // 老版本只在卡片中记录接管，冷启动也要先恢复中转拦截。
+    for (const caller of this.ownership.owners()) {
+      for (const card of opts.cards?.pendingForCaller(caller, opts.profileId) ?? []) {
+        if (this.ownership.ownerOf(card.targetId) === caller) this.pausedTargets.set(card.targetId, Symbol());
+      }
+    }
 
     this.chrome = new ChromeProcess({
       profileId: opts.profileId,
@@ -502,9 +508,8 @@ export class BrowserSession {
       this.cancelWindowSync();
       this.cast.unbind();
       this.opts.disconnectRelay();
-      this.pausedTargets.clear();
       this.clearAllAiTimers();
-      this.wakePauseWaiters();
+      this.wakePauseWaiters(true);
       this.liveTabsCache = [];
       this.lastTabsSig = '';
       this.viewingChildTarget = null;
@@ -727,15 +732,17 @@ export class BrowserSession {
 
   private clearAllAiTimers(): void {
     for (const id of this.overlays.keys()) this.stopOverlay(id);
-    for (const id of this.ownership.ownedTargetIds()) this.opts.cards?.markDoneByTarget(this.opts.profileId, id);
+    for (const id of this.ownership.ownedTargetIds()) {
+      if (!this.pausedTargets.has(id)) this.opts.cards?.markDoneByTarget(this.opts.profileId, id);
+    }
     for (const timer of this.targetAiTimers.values()) clearTimeout(timer);
     this.targetAiTimers.clear();
     this.targetAiActive.clear();
   }
 
-  private wakePauseWaiters(): void {
+  private wakePauseWaiters(cancel = false): void {
     const waiters = [...this.pauseWaiters];
-    for (const w of waiters) w();
+    for (const w of waiters) w(cancel);
   }
 
   /**
@@ -769,7 +776,7 @@ export class BrowserSession {
   private onTabDestroyed(targetId: string): void {
     this.stopOverlay(targetId);
     this.opts.cards?.markDoneByTarget(this.opts.profileId, targetId);
-    let changed = this.pausedTargets.delete(targetId);
+    let changed = this.pausedTargets.has(targetId);
     const timer = this.targetAiTimers.get(targetId);
     if (timer) {
       clearTimeout(timer);
@@ -923,16 +930,51 @@ export class BrowserSession {
 
   /** 按页签切换操作权（user = 我来操作/暂停该页签；ai = 交还）；targetId 缺省为面板当前查看的页签 */
   async setOwner(owner: BrowserOwner, targetId?: string): Promise<void> {
-    const tid = targetId?.trim() || this.viewingTargetId();
+    const tid = targetId === undefined ? this.viewingTargetId() : targetId.trim();
+    if (targetId !== undefined && !tid) throw new HttpError(400, '请选择标签页');
     if (owner === 'user') {
       if (!tid) return;
       if (this.pausedTargets.has(tid)) return;
       if (tid === this.chrome.keepaliveTargetId() || isBackgroundTarget(tid)) throw new HttpError(404, '标签页不存在');
-      this.pausedTargets.set(tid, Symbol());
+      if (!this.ownership.hasSeen(tid) && this.viewingTargetId() !== tid &&
+          (!this.chrome.running() || !(await this.readPageTargets()).some(t => t.targetId === tid))) {
+        throw new HttpError(404, '标签页不存在');
+      }
+      this.ownership.pause(tid);
+      this.ownership.saveSync();
       this.stopOverlay(tid);
     } else {
-      if (!tid || !this.pausedTargets.delete(tid)) return;
+      if (!tid) throw new HttpError(400, '请选择要继续的标签页');
+      const version = this.pausedTargets.get(tid);
+      const pendingCaller = () => this.ownership.pendingCaller(tid, caller =>
+        this.opts.cards?.pendingForCaller(caller, this.opts.profileId).some(c => c.targetId === tid) ?? false);
+      if (!this.chrome.running() && (version || pendingCaller())) {
+        if (this.ownership.chromeInstance() || pendingCaller()) await this.ensureStarted();
+        else if (targetId !== undefined) throw new HttpError(409, '标签页状态未知，请刷新后重试');
+      }
+      const pending = !this.pausedTargets.has(tid) && pendingCaller();
+      if (pending) {
+        await this.serial(() => this.restoreSessionTabs(pending));
+        throw new HttpError(409, '标签页已重建，请在新标签页上继续');
+      }
+      if (!version || this.pausedTargets.get(tid) !== version) throw new HttpError(409, '标签页已关闭或未暂停');
+      if (this.chrome.running() || this.ownership.chromeInstance()) {
+        const targets = await this.readPageTargets();
+        if (!targets.some(t => t.targetId === tid) || this.pausedTargets.get(tid) !== version) {
+          throw new HttpError(409, '标签页已变化，请刷新后重试');
+        }
+      }
       this.opts.cards?.markDoneByTarget(this.opts.profileId, tid);
+      this.pausedTargets.delete(tid);
+      // 无来源的旧快照无法逐卡认领。最后一页确认后结束该会话遗留的接管卡，保留原 target。
+      const caller = this.ownership.ownerOf(tid);
+      if (isSessionCaller(caller) && !this.ownership.pendingTabs(caller).length &&
+          !this.ownership.tabsOf(caller).some(id => this.pausedTargets.has(id))) {
+        for (const card of this.opts.cards?.pendingForCaller(caller, this.opts.profileId) ?? []) {
+          if (this.ownership.ownerOf(card.targetId) !== caller) this.opts.cards?.finishUserCard(card);
+        }
+      }
+      this.ownership.saveSync();
       this.wakePauseWaiters();
     }
     this.broadcastState();
@@ -969,8 +1011,9 @@ export class BrowserSession {
         this.pauseWaiters.delete(check);
         resolve(ok);
       };
-      const check = (): void => {
-        if (!this.isCallerAllPaused(caller)) finish(true);
+      const check = (cancel = false): void => {
+        if (cancel) finish(false);
+        else if (!this.isCallerAllPaused(caller)) finish(true);
       };
       const timer = setTimeout(() => finish(!this.isCallerAllPaused(caller)), timeoutMs);
       timer.unref?.();
@@ -985,24 +1028,27 @@ export class BrowserSession {
       throw new HttpError(400, 'caller 不合法');
     }
     await this.ensureStarted();
-    const ok = await this.waitForAiControl(30_000, cleanCaller);
-    if (!ok) {
-      throw new HttpError(409, USER_CONTROL_BUSY);
+    // 重建后才能判断控制权。等待期间不能占用串行队列，否则面板和释放都会被阻塞。
+    if (this.ownership.pendingTabs(cleanCaller).length || this.isCallerAllPaused(cleanCaller)) {
+      await this.serial(async () => {
+        if (this.ownership.pendingTabs(cleanCaller).length) await this.restoreSessionTabs(cleanCaller);
+        else if (this.isCallerAllPaused(cleanCaller)) await this.readPageTargets();
+      });
     }
+    if (!await this.waitForAiControl(30_000, cleanCaller)) throw new HttpError(409, USER_CONTROL_BUSY);
     const port = this.opts.serverPort();
     if (!port) throw new HttpError(503, '服务端口未就绪');
     const url = `ws://127.0.0.1:${port}/api/browser/cdp/${this.opts.relayToken}/${this.opts.profileId}/${cleanCaller}`;
     if (cleanCaller !== USER_BROWSER_CALLER) {
       let pending = this.restoringCallers.get(cleanCaller);
       if (!pending && !this.hasAgentConnection(cleanCaller) &&
-          (this.ownership.currentOf(cleanCaller) || this.ownership.pendingRestoreUrls(cleanCaller).length > 0)) {
+          this.ownership.currentOf(cleanCaller)) {
         pending = this.serial(async () => {
           if (this.hasAgentConnection(cleanCaller)) return;
           await this.readPageTargets();
-          if (!this.ownership.currentOf(cleanCaller) && isSessionCaller(cleanCaller)) {
-            await this.restoreSessionTabs(cleanCaller);
-          }
-          const current = this.ownership.currentOf(cleanCaller);
+          const preferred = this.ownership.currentOf(cleanCaller);
+          const current = preferred && !this.pausedTargets.has(preferred) ? preferred :
+            this.ownership.tabsOf(cleanCaller).find(t => !this.pausedTargets.has(t));
           if (current && !this.hasAgentConnection(cleanCaller)) {
             await this.closeDisconnectedAgent(cleanCaller);
             await this.bindAgentTab(cleanCaller, current);
@@ -1012,28 +1058,41 @@ export class BrowserSession {
       }
       if (pending) await pending;
     }
+    if (this.isCallerAllPaused(cleanCaller)) throw new HttpError(409, USER_CONTROL_BUSY);
     return url;
   }
 
   /** Chrome 退出后主会话再次请求 CDP 时，按保存的网址清单重建其页签并用 --no-pin-tab 绑定当前页 */
   private async restoreSessionTabs(caller: string): Promise<void> {
-    const urls = this.ownership.consumeRestoreUrls(caller);
-    if (urls.length === 0) return;
+    const tabs = this.ownership.pendingTabs(caller);
+    if (!tabs.length) return;
     const cdp = this.chrome.cdp();
-    if (!cdp?.isOpen()) return;
+    if (!cdp?.isOpen()) throw new HttpError(502, '浏览器 CDP 连接已断开');
+    const cards = this.opts.cards?.pendingForCaller(caller, this.opts.profileId) ?? [];
+    const unresolved = cards.some(c => !tabs.some(t => t.source === c.targetId) &&
+      this.ownership.ownerOf(c.targetId) !== caller);
     const created: string[] = [];
-    for (const url of urls) {
+    for (const tab of tabs) {
+      const { url, source } = tab;
+      const card = cards.find(c => c.targetId === source);
+      // 旧网址清单无法判定哪一页被接管，保守暂停，由面板逐页确认。
+      const paused = tab.paused || card || unresolved;
       try {
         const res = await cdp.send<{ targetId?: string }>('Target.createTarget', {
           url,
           newWindow: true,
           background: true,
         });
-        if (typeof res?.targetId === 'string' && res.targetId) {
-          this.ownership.claim(res.targetId, caller, url);
-          created.push(res.targetId);
-        }
-      } catch { /* 单个网址重建失败跳过 */ }
+        const tid = res?.targetId;
+        if (!tid || typeof tid !== 'string' || this.chrome.cdp() !== cdp || !cdp.isOpen()) throw new Error();
+        this.ownership.claim(tid, caller, url);
+        if (paused) this.ownership.pause(tid);
+        if (card && source) this.opts.cards?.rebindUser(card.sessionId, this.opts.profileId, source, tid);
+        created.push(tid);
+      } catch {
+        if (paused) throw new HttpError(409, '暂停的标签页重建失败，请重试');
+      }
+      this.ownership.finishRestore(caller, tab);
     }
     if (created.length === 0) return;
     const currentId = created[0]!;
@@ -1775,7 +1834,9 @@ export class BrowserSession {
     const targets = targetInfosOf(r.targetInfos).filter(
       (t) => t.targetId !== this.chrome.keepaliveTargetId() && !isBackgroundTarget(t.targetId),
     );
-    this.ownership.prune(new Set(targets.map((t) => t.targetId)), revision);
+    const removed = this.ownership.prune(new Set(targets.map((t) => t.targetId)), revision);
+    for (const tid of removed) this.opts.cards?.markDoneByTarget(this.opts.profileId, tid);
+    if (removed.length) this.wakePauseWaiters();
     this.ownership.inheritFromTargets(targets);
     return targets;
   }
@@ -1791,19 +1852,13 @@ export class BrowserSession {
 
     this.childBusy = true;
     try {
-      const pauses = new Map(this.pausedTargets);
+      const pauseCount = this.pausedTargets.size;
       const aiTimers = new Map(this.targetAiTimers);
       const targets = await this.readPageTargets();
       if (this.chrome.cdp() !== cdp) return;
       const liveIds = new Set(targets.map((t) => t.targetId));
 
-      let pauseChanged = false;
-      for (const [tid, version] of pauses) {
-        if (!liveIds.has(tid) && this.pausedTargets.get(tid) === version) {
-          this.pausedTargets.delete(tid);
-          pauseChanged = true;
-        }
-      }
+      const pauseChanged = this.pausedTargets.size !== pauseCount;
       for (const [tid, timer] of aiTimers) {
         if (!liveIds.has(tid) && this.targetAiTimers.get(tid) === timer) {
           clearTimeout(timer);
@@ -2177,7 +2232,12 @@ export class BrowserSession {
         try {
           fs.rmSync(marker, { force: true });
         } catch { /* ignore */ }
-        this.ownership.release(caller);
+        for (const card of this.opts.cards?.pendingForCaller(caller, this.opts.profileId) ?? []) {
+          this.opts.cards?.finishUserCard(card);
+        }
+        for (const rec of this.ownership.release(caller)) {
+          this.opts.cards?.markDoneByTarget(this.opts.profileId, rec.targetId);
+        }
         this.ownership.flush();
         this.wakePauseWaiters();
         this.broadcastState();
@@ -2191,7 +2251,6 @@ export class BrowserSession {
     if (opts?.userStopped) this.stoppedByUser = true;
     scheduler.unregister(`${BROWSER_IDLE_JOB}:${this.opts.profileId}`);
     this.clearAllAiTimers();
-    this.pausedTargets.clear();
     this.picking = false;
     this.pickPrevDisplay = null;
     this.cancelPanelFollowTimer();
@@ -2201,10 +2260,9 @@ export class BrowserSession {
     this.stopChildPoll();
 
     // 唤醒所有等待控制权的 AI 请求
-    this.wakePauseWaiters();
-    this.pauseWaiters.clear();
+    this.wakePauseWaiters(true);
 
-    // 关闭 Chrome 前先刷新主会话页签网址并保存清单；同时把全部非用户页签传入 chrome.close，避免进入 chrome.ts 的 tabSnapshot 造成重复恢复
+    // 关闭 Chrome 前先刷新并保存主会话页签网址；同时把全部非用户页签传入 chrome.close，避免进入 chrome.ts 的 tabSnapshot 造成重复恢复
     const cdp = this.chrome.cdp();
     if (cdp?.isOpen()) {
       try {
@@ -2242,8 +2300,7 @@ export class BrowserSession {
   dispose(): void {
     scheduler.unregister(`${BROWSER_IDLE_JOB}:${this.opts.profileId}`);
     this.clearAllAiTimers();
-    this.pausedTargets.clear();
-    this.pauseWaiters.clear();
+    this.wakePauseWaiters(true);
     this.stopChildPoll();
     this.cancelWindowSync();
     this.ownership.dispose();
@@ -2573,6 +2630,9 @@ export class BrowserManager {
           const store = new TabOwnership({ filePath: ownersFile });
           try {
             store.load();
+            for (const card of this.opts.cards?.pendingForCaller(caller, p.id) ?? []) {
+              this.opts.cards?.finishUserCard(card);
+            }
             store.release(caller);
             store.flush();
           } catch { /* ignore */ } finally {

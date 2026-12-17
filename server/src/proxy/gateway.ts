@@ -35,6 +35,7 @@ export function createRouteMatcher(settings: ProxySettings, rules: Pick<RulesMan
 class Blocked extends Error {}
 
 export interface GatewayRoute {
+  generation?: number;
   mode: ProxyMode;
   matcher: DirectMatcher & Partial<RouteMatcher>;
   /** 当前上游；null 表示没有可用上游（附 upstreamError 说明） */
@@ -83,6 +84,8 @@ export class ProxyGateway {
   private readonly sockets = new Set<net.Socket>();
   private readonly direct = new Map<net.Socket, DirectSocketInfo>();
   private readonly pendingDirect = new Map<AbortController, { host: string; attempts: DirectTarget[] }>();
+  private readonly pendingProxy = new Set<AbortController>();
+  private readonly proxied = new Set<net.Socket>();
   private boundPort: number | null = null;
 
   constructor(private readonly deps: GatewayDeps) {}
@@ -102,6 +105,12 @@ export class ProxyGateway {
 
   pendingDirectTargets(): DirectTarget[] {
     return [...this.pendingDirect.values()].flatMap(entry => entry.attempts);
+  }
+
+  revokeUpstream(): void {
+    for (const controller of this.pendingProxy) controller.abort();
+    for (const sock of this.proxied) sock.destroy();
+    this.proxied.clear();
   }
 
   /** 重新开启代理或移除直连项后，旧 CONNECT 隧道也必须服从新策略。 */
@@ -156,6 +165,7 @@ export class ProxyGateway {
     this.server = null;
     this.boundPort = null;
     if (!s) return;
+    this.revokeUpstream();
     for (const sock of this.sockets) sock.destroy();
     for (const controller of this.pendingDirect.keys()) controller.abort();
     for (const sock of this.direct.keys()) sock.destroy();
@@ -175,16 +185,17 @@ export class ProxyGateway {
     return { upstream: rt.upstream };
   }
 
-  private async open(host: string, port: number, upstreamOnly = false): Promise<net.Socket> {
+  private async open(host: string, port: number, upstreamOnly = false, controller = new AbortController(), probeGeneration?: string): Promise<net.Socket> {
+    controller.signal.throwIfAborted();
     const rt = this.deps.route();
+    if (probeGeneration !== undefined && probeGeneration !== String(rt.generation)) throw new Error('探测已过期');
     const wait = rt.mode === 'kernel' ? rt.waitUpstream : undefined;
     const d = this.decide(rt, host, upstreamOnly);
     if ('error' in d) {
-      if (wait && await wait(false)) return this.open(host, port, upstreamOnly);
+      if (wait && await wait(false)) return this.open(host, port, upstreamOnly, controller, probeGeneration);
       throw new Error(d.error);
     }
     if ('direct' in d) {
-      const controller = new AbortController();
       const attempts: DirectTarget[] = [];
       this.pendingDirect.set(controller, { host, attempts });
       let sock: net.Socket;
@@ -211,16 +222,28 @@ export class ProxyGateway {
       sock.once('close', () => this.direct.delete(sock));
       return sock;
     }
+    this.pendingProxy.add(controller);
     try {
-      return await (this.deps.connectViaUpstream ?? connectViaUpstream)(d.upstream, host, port);
+      const sock = await (this.deps.connectViaUpstream ?? connectViaUpstream)(d.upstream, host, port, undefined, controller.signal);
+      if (controller.signal.aborted) {
+        sock.destroy();
+        throw new Error('上游已切换');
+      }
+      this.proxied.add(sock);
+      sock.once('close', () => this.proxied.delete(sock));
+      return sock;
     } catch (e) {
+      if (controller.signal.aborted) throw e;
       const err = e as NodeJS.ErrnoException;
       if (wait && d.upstream.host === '127.0.0.1' &&
           ((err.cause as NodeJS.ErrnoException)?.code ?? err.code) === 'ECONNREFUSED' && await wait(true)) {
-        return this.open(host, port, upstreamOnly);
+        return this.open(host, port, upstreamOnly, controller, probeGeneration);
       }
+      if (controller.signal.aborted) throw e;
       if (err.code === 'upstream_unreachable' || err.code === 'timeout') this.deps.onUpstreamError?.(err);
       throw err;
+    } finally {
+      this.pendingProxy.delete(controller);
     }
   }
 
@@ -233,7 +256,8 @@ export class ProxyGateway {
     }
     let up: net.Socket;
     try {
-      up = await this.open(target.host, target.port, req.headers['x-upstream-only'] === '1');
+      const generation = req.headers['x-probe-generation'];
+      up = await this.open(target.host, target.port, req.headers['x-upstream-only'] === '1', undefined, generation?.toString());
     } catch (e) {
       if (client.destroyed) return;
       const status = e instanceof Blocked ? '403 Forbidden' : '502 Bad Gateway';
@@ -243,7 +267,8 @@ export class ProxyGateway {
       );
       return;
     }
-    if (client.destroyed) {
+    if (client.destroyed || up.destroyed) {
+      client.destroy();
       up.destroy();
       return;
     }
@@ -275,13 +300,24 @@ export class ProxyGateway {
     if (url.protocol !== 'http:') return fail(400, `Cosyee 网关不支持 ${url.protocol} 的 absolute-form 请求，请用 CONNECT`);
     const host = url.hostname.replace(/^\[|\]$/g, '');
     const port = Number(url.port || 80);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once('close', cancel);
     let sock: net.Socket;
     try {
-      sock = await this.open(host, port);
+      sock = await this.open(host, port, false, controller);
     } catch (e) {
+      if (res.destroyed || controller.signal.aborted) return;
       if (e instanceof Blocked) return fail(403, e.message);
       return fail(502, `${UNREACHABLE_PREFIX}: ${(e as Error).message}`);
+    } finally {
+      res.off('close', cancel);
     }
+    if (res.destroyed || req.socket.destroyed || controller.signal.aborted) {
+      sock.destroy();
+      return;
+    }
+    if (sock.destroyed) return fail(502, UNREACHABLE_PREFIX);
     const headers: http.OutgoingHttpHeaders = {};
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined || HOP_HEADERS.has(k.toLowerCase())) continue;
@@ -308,6 +344,7 @@ export class ProxyGateway {
         h[k] = v;
       }
       res.writeHead(r.statusCode ?? 502, r.statusMessage, h);
+      r.on('aborted', () => res.destroy());
       r.pipe(res);
     });
     out.on('error', (e) => {

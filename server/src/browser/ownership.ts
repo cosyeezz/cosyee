@@ -4,7 +4,7 @@
 // - 弹窗沿 openerId 继承打开者的归属（支持多级弹窗）
 // - 移交支持记录 origin（借出方，供委派结束时归还用）
 // - 落盘到 <dataDir>/owners/<profileId>.json（0600、防抖写、原子替换、坏文件容错）：
-//   记录 Chrome 实例标识；服务重启且 Chrome 仍是同一个时按 targetId 恢复，换了新 Chrome 时只保留主会话的网址清单（最多 5 条 http/https）
+//   记录 Chrome 实例标识；服务重启且 Chrome 仍是同一个时按 targetId 恢复，换了新 Chrome 时保留主会话的来源、暂停和网址清单（最多 5 条，暂停页可用空白占位）
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSessionCaller, USER_BROWSER_CALLER } from './caller.js';
@@ -27,11 +27,18 @@ export interface TabOwnershipOptions {
   debounceMs?: number;
 }
 
+interface RestoreTab {
+  url: string;
+  source?: string;
+  paused?: boolean;
+}
+
 interface PersistedOwners {
+  paused?: string[];
   chromeInstance: string | null;
   tabs: Record<string, TabRecord>;
   current: Record<string, string>;
-  sessionUrls: Record<string, string[]>;
+  sessionUrls: Record<string, (string | RestoreTab)[]>;
   seen?: string[];
 }
 
@@ -40,13 +47,32 @@ export function isRestorableSessionUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
 }
 
+/** 只有暂停页允许用空白页替代无法恢复的地址。 */
+function restoreUrl(url: unknown, paused: boolean): string | undefined {
+  if (typeof url === 'string' && isRestorableSessionUrl(url)) return url;
+  return paused ? 'about:blank' : undefined;
+}
+
+/** 优先给暂停页留位置，保留入选页之间的当前页顺序。 */
+function limitRestoreTabs(tabs: RestoreTab[]): RestoreTab[] {
+  if (tabs.length <= MAX_RESTORE_URLS) return tabs;
+  const paused = tabs.filter(t => t.paused);
+  let free = MAX_RESTORE_URLS - paused.length;
+  if (free < 0) {
+    // 超限的接管不借用其他网页，末位用无来源占位，按未知接管流程确认。
+    return [...paused.slice(0, MAX_RESTORE_URLS - 1), { url: 'about:blank', paused: true }];
+  }
+  return tabs.filter(t => t.paused || free-- > 0);
+}
+
 export class TabOwnership {
   private readonly filePath: string | null;
   private readonly debounceMs: number;
   private chromeInstanceId: string | null = null;
   private tabs = new Map<string, TabRecord>();
   private current = new Map<string, string>();
-  private sessionUrls = new Map<string, string[]>();
+  private sessionUrls = new Map<string, RestoreTab[]>();
+  readonly paused = new Map<string, symbol>();
   /** 已经见过的 targetId 集合：弹窗继承只作用于从未见过的 targetId，避免移交后被轮询误判回原主人 */
   private seen = new Map<string, number>();
   private revision = 0;
@@ -75,6 +101,11 @@ export class TabOwnership {
 
   snapshotRevision(): number {
     return this.revision;
+  }
+
+  pause(targetId: string): void {
+    this.seen.set(targetId, ++this.revision);
+    this.paused.set(targetId, Symbol());
   }
 
   /** 标记页签已见过（不改变归属）；已见过的页签后续不再触发按 openerId 继承 */
@@ -313,7 +344,7 @@ export class TabOwnership {
   /** 移除单张已关闭的页签 */
   forget(targetId: string): boolean {
     const rec = this.tabs.get(targetId);
-    let changed = false;
+    let changed = this.paused.delete(targetId);
     if (rec) {
       this.tabs.delete(targetId);
       changed = true;
@@ -340,8 +371,15 @@ export class TabOwnership {
     for (const [tid, rec] of [...this.tabs.entries()]) {
       if (missing(tid)) {
         this.tabs.delete(tid);
+        this.paused.delete(tid);
         removed.push(tid);
         affectedOwners.add(rec.owner);
+      }
+    }
+    for (const tid of this.paused.keys()) {
+      if (missing(tid)) {
+        this.paused.delete(tid);
+        removed.push(tid);
       }
     }
     let seenRemoved = false;
@@ -367,6 +405,7 @@ export class TabOwnership {
     const released: Array<TabRecord & { targetId: string }> = [];
     for (const [targetId, rec] of [...this.tabs.entries()]) {
       if (rec.owner === caller) {
+        this.paused.delete(targetId);
         released.push({ targetId, ...rec });
         this.tabs.delete(targetId);
       }
@@ -385,27 +424,32 @@ export class TabOwnership {
   /**
    * 汇总当前存活的主会话页签网址到 sessionUrls（Chrome 关闭前或换新实例前调用）：
    * - 仅保存主会话（caller 为 s + 14 位 hex），委派子代理不重建
-   * - 仅保留 http/https，当前页排第一，最多 5 条
+   * - 仅导航到 http/https，暂停页可用空白占位，最多 5 条
    */
   snapshotSessionUrls(): void {
-    const grouped = new Map<string, string[]>();
+    const grouped = new Map<string, RestoreTab[]>();
     for (const [tid, rec] of this.tabs) {
       if (!isSessionCaller(rec.owner)) continue;
-      if (!isRestorableSessionUrl(rec.url)) continue;
+      const paused = this.paused.has(tid);
+      const url = restoreUrl(rec.url, paused);
+      if (!url) continue;
       let list = grouped.get(rec.owner);
       if (!list) {
         list = [];
         grouped.set(rec.owner, list);
       }
+      const entry = { source: tid, url, paused };
       // 当前页放到首位，重建后作为默认绑定页
       if (this.current.get(rec.owner) === tid) {
-        list.unshift(rec.url);
+        list.unshift(entry);
       } else {
-        list.push(rec.url);
+        list.push(entry);
       }
     }
     for (const [owner, urls] of grouped) {
-      const sliced = urls.slice(0, MAX_RESTORE_URLS);
+      // 重建中断后还可能有尚未消费的条目；只按来源去重，允许多个同网址页签。
+      const remaining = this.pendingTabs(owner).filter(t => !t.source || !this.tabs.has(t.source));
+      const sliced = limitRestoreTabs([...urls, ...remaining]);
       if (sliced.length > 0) {
         this.sessionUrls.set(owner, sliced);
       }
@@ -427,17 +471,34 @@ export class TabOwnership {
       this.current.clear();
       this.seen.clear();
     }
+    this.paused.clear();
     this.chromeInstanceId = instanceId;
     this.saveSync();
     return hadPrev ? 'new' : 'same';
   }
 
-  /** 查询某主会话待重建的网址清单（最多 5 条 http/https；非主会话始终返回空数组） */
+  /** 查询某主会话待重建的网址清单（最多 5 条，含暂停占位；非主会话始终返回空数组） */
   pendingRestoreUrls(caller: string): string[] {
     if (!isSessionCaller(caller)) return [];
-    const list = this.sessionUrls.get(caller);
-    if (!list?.length) return [];
-    return list.filter(isRestorableSessionUrl).slice(0, MAX_RESTORE_URLS);
+    return this.pendingTabs(caller).map(t => t.url);
+  }
+
+  pendingTabs(caller: string): readonly RestoreTab[] {
+    return this.sessionUrls.get(caller) ?? [];
+  }
+
+  pendingCaller(targetId: string, hasCard: (caller: string) => boolean): string | undefined {
+    for (const [caller, tabs] of this.sessionUrls) {
+      if (tabs.some(t => t.source === targetId && t.paused) || hasCard(caller)) return caller;
+    }
+    return undefined;
+  }
+
+  finishRestore(caller: string, tab: RestoreTab): void {
+    const remaining = this.pendingTabs(caller).filter(t => t !== tab);
+    if (remaining.length) this.sessionUrls.set(caller, remaining);
+    else this.sessionUrls.delete(caller);
+    this.saveSync();
   }
 
   /** 取出并消费某主会话的待重建网址清单（确保只重建一次） */
@@ -454,6 +515,7 @@ export class TabOwnership {
     this.tabs.clear();
     this.current.clear();
     this.sessionUrls.clear();
+    this.paused.clear();
     this.seen.clear();
     this.chromeInstanceId = null;
     if (!this.filePath) return;
@@ -486,6 +548,13 @@ export class TabOwnership {
         this.seen.set(tid, ++this.revision);
       }
     }
+    if (Array.isArray(obj.paused)) {
+      for (const tid of obj.paused) {
+        if (typeof tid === 'string' && tid) this.paused.set(tid, Symbol());
+      }
+    } else if (obj.paused !== undefined) {
+      for (const tid of this.tabs.keys()) this.paused.set(tid, Symbol());
+    }
     if (obj.current && typeof obj.current === 'object' && !Array.isArray(obj.current)) {
       for (const [caller, tid] of Object.entries(obj.current)) {
         if (typeof caller === 'string' && caller && typeof tid === 'string' && tid) {
@@ -496,10 +565,22 @@ export class TabOwnership {
     if (obj.sessionUrls && typeof obj.sessionUrls === 'object' && !Array.isArray(obj.sessionUrls)) {
       for (const [caller, urls] of Object.entries(obj.sessionUrls)) {
         if (!isSessionCaller(caller) || !Array.isArray(urls)) continue;
-        const valid = urls
-          .filter((u): u is string => typeof u === 'string' && isRestorableSessionUrl(u))
-          .slice(0, MAX_RESTORE_URLS);
-        if (valid.length > 0) this.sessionUrls.set(caller, valid);
+        const valid: RestoreTab[] = [];
+        for (const item of urls) {
+          if (typeof item === 'string') {
+            // 仅最早版本同时保存存活页和整份网址副本。已有暂停集合时，字符串也可能是中断后剩余的任务。
+            if (obj.paused === undefined && this.currentOf(caller)) continue;
+            if (isRestorableSessionUrl(item)) valid.push({ url: item });
+          } else if (item && typeof item === 'object') {
+            const source = typeof item.source === 'string' && item.source ? item.source : undefined;
+            if (source && this.tabs.has(source)) continue;
+            const paused = item.paused !== false;
+            const url = restoreUrl(item.url, paused);
+            if (url) valid.push({ url, source, paused });
+          }
+        }
+        const pending = limitRestoreTabs(valid);
+        if (pending.length > 0) this.sessionUrls.set(caller, pending);
       }
     }
   }
@@ -524,9 +605,11 @@ export class TabOwnership {
     if (!this.filePath) return;
     const data: PersistedOwners = {
       chromeInstance: this.chromeInstanceId,
+      paused: [...this.paused.keys()],
       tabs: Object.fromEntries(this.tabs.entries()),
       current: Object.fromEntries(this.current.entries()),
-      sessionUrls: Object.fromEntries(this.sessionUrls.entries()),
+      sessionUrls: Object.fromEntries([...this.sessionUrls].map(([caller, tabs]) =>
+        [caller, tabs.map(t => t.paused === undefined ? t.url : t)])),
       seen: [...this.seen.keys()],
     };
     try {

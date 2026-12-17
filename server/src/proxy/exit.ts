@@ -21,7 +21,7 @@ export function localeOf(acceptLanguage: string): string {
   return acceptLanguage.split(',')[0]?.trim() || 'en-US';
 }
 
-type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
+type Fetcher = (url: string, signal?: AbortSignal) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
 
 interface Source {
   name: string;
@@ -57,10 +57,15 @@ const SOURCES: Source[] = [
 ];
 
 /** 经网关的 fetcher（显式 dispatcher，不依赖全局 dispatcher） */
-export function gatewayFetcher(port: number, timeoutMs = 8000): Fetcher & { close: () => Promise<void> } {
-  const agent = new ProxyAgent({ uri: `http://127.0.0.1:${port}` });
-  const f = (async (url: string) => {
-    const r = await undiciFetch(url, { dispatcher: agent, signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json, text/plain' } });
+export function gatewayFetcher(port: number, timeoutMs = 8000, generation?: number): Fetcher & { close: () => Promise<void> } {
+  const agent = new ProxyAgent({
+    uri: `http://127.0.0.1:${port}`,
+    headers: generation === undefined ? undefined : { 'x-upstream-only': '1', 'x-probe-generation': String(generation) },
+  });
+  const f = (async (url: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const r = await undiciFetch(url, { dispatcher: agent, signal: signal ? AbortSignal.any([signal, timeout]) : timeout, headers: { accept: 'application/json, text/plain' } });
     return { ok: r.ok, status: r.status, text: () => r.text() };
   }) as Fetcher & { close: () => Promise<void> };
   f.close = () => agent.close();
@@ -68,11 +73,12 @@ export function gatewayFetcher(port: number, timeoutMs = 8000): Fetcher & { clos
 }
 
 /** 依次尝试各来源；全部失败抛最后一个错误 */
-export async function probeExit(fetcher: Fetcher, now: () => number = Date.now): Promise<ProxyExitInfo> {
+export async function probeExit(fetcher: Fetcher, now: () => number = Date.now, signal?: AbortSignal): Promise<ProxyExitInfo> {
   let last: unknown = new Error('没有可用的出口探测来源');
   for (const s of SOURCES) {
+    signal?.throwIfAborted();
     try {
-      const r = await fetcher(s.url);
+      const r = await fetcher(s.url, signal);
       if (!r.ok) throw new Error(`${s.name} 返回 ${r.status}`);
       const p = s.parse(await r.text());
       if (!p) throw new Error(`${s.name} 响应里没有 IP`);
@@ -85,9 +91,9 @@ export async function probeExit(fetcher: Fetcher, now: () => number = Date.now):
 }
 
 /** 经网关请求 generate_204，验证上游真正能出网 */
-export async function probe204(fetcher: Fetcher): Promise<boolean> {
+export async function probe204(fetcher: Fetcher, signal?: AbortSignal): Promise<boolean> {
   try {
-    const r = await fetcher('https://www.gstatic.com/generate_204');
+    const r = await fetcher('https://www.gstatic.com/generate_204', signal);
     return r.status === 204 || r.ok;
   } catch {
     return false;

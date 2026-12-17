@@ -104,7 +104,7 @@ import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { resolvePiInfo } from '../delegate/pi.js';
 import { validateEngineConfig } from '../engine/validate.js';
-import { isEngineId } from '../engine/sessionEngines.js';
+import { isEngineId, requireKnownBinding, unavailableEngineReason } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
 import type { SessionEngines } from '../engine/sessionEngines.js';
@@ -2416,6 +2416,7 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean } = {},
   ): void {
+    this.engineIdOf(id);
     if (!opts.origin && this.isHolding(id)) {
       const heldId = opts.msgId || randomUUID();
       const mode: QueueMode = opts.mode === 'later' ? 'later' : 'next';
@@ -2557,6 +2558,7 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source'] } = {},
   ): void {
+    this.engineIdOf(id);
     if (proxyPending()) {
       void waitProxyReady().then(() => {
         if (!this.shuttingDown) this.sendToRunner(id, cwd, text, config, opts);
@@ -3840,9 +3842,13 @@ export class Manager {
     } catch { /* ignore */ }
   }
 
+  private knownBinding(id: string) {
+    return this.engines && requireKnownBinding(this.engines.get(id));
+  }
+
   /** 会话绑定的主引擎（SessionEngines 无记录 = claude） */
   engineIdOf(id: string): EngineId {
-    return this.engines?.get(id).engine ?? 'claude';
+    return this.knownBinding(id)?.engine ?? 'claude';
   }
 
   private bindRunnerAccount(id: string, runner: MainEngine) {
@@ -3850,7 +3856,7 @@ export class Manager {
   }
 
   private sessionAccount(id: string) {
-    const b = this.engines?.get(id);
+    const b = this.knownBinding(id);
     return b && b.engine !== 'claude' ? this.engineAccount?.(b.engine, b.accountId) : this.accounts?.resolve(id);
   }
 
@@ -3915,10 +3921,11 @@ export class Manager {
   }
 
   validateSessionConfig(id: string, config: SessionConfig, draft = false, accountId?: string) {
-    const old = this.engines?.get(id);
-    const engine = config?.engine === undefined ? this.engineIdOf(id) : config.engine;
+    const old = this.knownBinding(id);
+    const bound = old?.engine ?? 'claude';
+    const engine = config?.engine === undefined ? bound : config.engine;
     if (!isEngineId(engine)) throw new Error('engine 不合法');
-    if (engine !== this.engineIdOf(id) && (!draft || this.engines?.has(id) || (this.runners.has(id) && !this.drafts.has(id))
+    if (engine !== bound && (!draft || this.engines?.has(id) || (this.runners.has(id) && !this.drafts.has(id))
         || this.profiles.isBound(id) || this.sessions?.locateSync?.(id))) throw new Error('不能更换已有会话引擎');
     const requestedAccount = draft ? accountId ?? old?.accountId : old?.accountId;
     const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
@@ -3934,10 +3941,10 @@ export class Manager {
   }
 
   private createEngine(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): MainEngine {
-    const engine = this.engineIdOf(id);
+    const binding = this.knownBinding(id);
+    const engine = binding?.engine ?? 'claude';
     if (engine === 'claude') return this.createRunner(id, cwd, isNew, config, probe);
     if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
-    const binding = this.engines?.get(id);
     let runner: MainEngine;
     const account = this.engineAccount?.(engine, binding?.accountId);
     if (!account) throw new Error('引擎账号不可用');
@@ -4807,7 +4814,7 @@ export class Manager {
     if (!this.accounts) throw new HttpError(400, '多账号未启用');
     const dir = normalizeDir(cwd);
     if (await this.sessions.locate(id, dir)) throw new HttpError(409, '会话已开始，请用「切换账号」');
-    const binding = this.engines?.get(id);
+    const binding = this.knownBinding(id);
     if (binding && binding.engine !== 'claude') {
       if (binding.nativeId) throw new HttpError(409, '会话已开始，请用「切换账号」');
       const next = this.engineAccount?.(binding.engine, account ?? undefined);
@@ -5685,7 +5692,7 @@ export class Manager {
     const srcProfileId = this.profileIdOf(id);
     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
     const srcAccountId = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? null;
-    const binding = this.engines?.get(id);
+    const binding = this.knownBinding(id);
     let nativeId: string | undefined;
     if (binding && binding.engine !== 'claude') {
       if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
@@ -5769,7 +5776,7 @@ export class Manager {
     const { permissionMode: _pm, ...base } = baseCfg;
     const config: SessionConfig = base;
     // 指定账号：在改动任何状态之前校验，失败时原会话不受影响
-    const binding = this.engines?.get(id);
+    const binding = this.knownBinding(id);
     const native = binding && binding.engine !== 'claude' ? { engine: binding.engine, accountId: binding.accountId } : null;
     if (native) {
       const target = opts.account ?? native.accountId;
@@ -5926,6 +5933,17 @@ export class Manager {
     return out;
   }
 
+  private stopUnavailableEngine(id: string): boolean {
+    const engine = this.engines?.get(id).engine;
+    if (engine === undefined || isEngineId(engine)) return false;
+    this.stops?.set(id, {
+      kind: 'interrupted', reason: unavailableEngineReason(engine),
+      attempts: 0, state: 'stopped', at: this.now(),
+    });
+    this.dots.markUnread(id);
+    return true;
+  }
+
   private fallbackRestartInterrupted(id: string): void {
     if (this.stops && !this.stops.get(id)) {
       this.stops.set(id, {
@@ -5969,7 +5987,7 @@ export class Manager {
     reason: ResumeReason,
     opts?: { cwd?: string },
   ): Promise<void> {
-    if (phase === 'waiting-user') return;
+    if (phase === 'waiting-user' || this.stopUnavailableEngine(id)) return;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     const existing = this.runners.get(id);
     if (existing && existing.status !== 'idle') return;
@@ -6046,6 +6064,7 @@ export class Manager {
    */
   private async deliverRecoveredQueue(id: string): Promise<void> {
     if (!this.queueStore || this.deliveringQueue.has(id)) return;
+    if (this.stopUnavailableEngine(id)) return;
     this.deliveringQueue.add(id);
     try {
       let cwd = this.cwdOf.get(id);
@@ -6111,6 +6130,7 @@ export class Manager {
     let delayIndex = 0;
     for (const { id, cwd, phase } of entries) {
       this.cwdOf.set(id, cwd);
+      if (this.stopUnavailableEngine(id)) continue;
       // 已有等待自动重试的记录（如 rate_limit / transient）：交由重试轮询按原 retryAt 触发，不抢跑
       if (this.stops?.get(id)?.state === 'waiting') {
         this.dots.markUnread(id);
@@ -6146,6 +6166,7 @@ export class Manager {
     let cleaned = false;
     for (const id of candidates) {
       if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id)) continue;
+      if (this.engines && !this.engines.knownEngineId(id)) continue;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
       if (cwd && !dirExists(cwd)) continue;
       const accountDir = this.sessionAccount(id)?.dir ?? null;
@@ -6274,6 +6295,7 @@ export class Manager {
       if (this.isDraining(sessionId) || this.isHolding(sessionId)) continue;
       if (info.state !== 'waiting' || typeof info.retryAt !== 'number' || info.retryAt > now) continue;
       if (this.retrying.has(sessionId) || !this.isSessionIdleForRetry(sessionId)) continue;
+      if (this.stopUnavailableEngine(sessionId)) continue;
       if (info.kind === 'rate_limit' && info.onReset === 'handoff') {
         await this.executeResetHandoff(sessionId, info);
         continue;
@@ -6809,13 +6831,13 @@ export class Manager {
     const valid = this.validateAccountSwitch(id, target, opts);
     if (!valid.ok) return Promise.resolve(valid);
 
-    const binding = this.engines?.get(id);
+    const binding = this.knownBinding(id);
     const native = binding && binding.engine !== 'claude' ? binding : undefined;
     const from = this.runners.get(id)?.accountId ?? native?.accountId ?? this.sessionAccount(id)?.id;
     if (!from) return Promise.resolve({ ok: false, error: '原账号不可用', code: 410 });
     const previous = native ? this.configs?.get(id) ?? this.runners.get(id)?.config : undefined;
     const bind = () => {
-      if (native) this.engines!.set(id, { ...this.engines!.get(id), accountId: target });
+      if (native) this.engines!.set(id, { ...this.knownBinding(id)!, accountId: target });
       else this.accounts!.bind(id, target);
     };
     const applyConfig = (): void => {
@@ -6921,7 +6943,7 @@ export class Manager {
         await this.awaitRunnerExit(id);
         this.clearSessionAccountCache(id);
 
-        const latest = this.engines?.get(id);
+        const latest = this.knownBinding(id);
         if (native && (!previous || !latest?.nativeId)) throw new Error('缺少原生会话或配置');
         if (latest?.engine === 'codex' && latest.nativeId) {
           const copied = await migrateCodexSession({ sessionId: latest.nativeId, cwd: cwd ?? '', fromAccountId: from, toAccountId: target });
@@ -6977,7 +6999,7 @@ export class Manager {
           try {
             if (native) {
               await this.awaitRunnerExit(id);
-              this.engines!.set(id, { ...this.engines!.get(id), accountId: from });
+              this.engines!.set(id, { ...this.knownBinding(id)!, accountId: from });
               if (previous) this.configs?.set(id, previous);
             } else if (prevBound) this.accounts?.bind(id, prevBound);
             else this.accounts?.unbind?.(id);

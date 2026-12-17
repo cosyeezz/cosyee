@@ -1,3 +1,5 @@
+import type { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,9 +7,11 @@ import type { ProxySettings } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pickAsset, type KernelInstall } from './install.js';
 import { KernelManager } from './manager.js';
-import { freePorts, kernelArgs, kernelEnv, type KernelLaunch, type KernelProcess } from './process.js';
+import { freePorts, kernelArgs, kernelEnv, type KernelLaunch, KernelProcess } from './process.js';
 import { FileSecretBackend, SubscriptionSecrets, VAULT_TYPE_PROXY_SUB } from './secrets.js';
 import type { KernelKind } from './subscription.js';
+
+vi.mock('../../claude/bin.js', () => ({ killTree: vi.fn(), killTreeSync: vi.fn() }));
 
 type KernelSettings = ProxySettings['kernel'];
 
@@ -48,6 +52,9 @@ class FakeInstall {
 class FakeProc {
   launches: KernelLaunch[] = [];
   running = false;
+  get ready() {
+    return this.running;
+  }
   failWith: string | null = null;
   constructor(readonly kind: KernelKind) {}
   state() {
@@ -140,6 +147,27 @@ describe('KernelManager', () => {
     await expect(t.m.select(v.nodes.find((n) => n.name === 'TR')!.id)).rejects.toThrow('不被');
   });
 
+  it('hides live but unready ports from routing, views and delay probes', async () => {
+    const t = setup();
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    vi.spyOn(t.procs.xray, 'ready', 'get').mockReturnValue(false);
+    expect(t.m.selectedReady()).toBe(false);
+    expect(t.m.upstream()).toEqual({ upstream: null, error: 'xray 内核未就绪' });
+    await t.m.testDelays();
+    expect(t.m.view().nodes[0]).toMatchObject({ localPort: null, delayMs: null });
+    expect(t.m.view().nodes[0]?.testedAt).toBeUndefined();
+    expect(t.m.pids()).toEqual([4242]);
+  });
+
+  it('does not resume an apply after stop during installation', async () => {
+    const t = setup({ installed: false });
+    vi.spyOn(t.installs.xray, 'install').mockImplementation(async () => {
+      await t.m.stop();
+    });
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    expect(t.procs.xray.launches).toHaveLength(0);
+  });
+
   it('auto-installs a missing kernel, and reports kernel errors through upstream()', async () => {
     const t = setup({ installed: false });
     await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
@@ -158,6 +186,75 @@ describe('KernelManager', () => {
     expect(t.procs.xray.launches).toHaveLength(0);
     expect(t.m.view().nodes).toHaveLength(1);
     expect(t.m.upstream().upstream).toBeNull();
+  });
+
+  it.each(['add', 'update', 'scheduled'])('discards a late %s fetch after stop', async mode => {
+    const url = 'https://s.example.com/x';
+    const body = VLESS('HK', 'hk.example.com');
+    const t = setup({ bodies: { [url]: body } });
+    const meta = await t.m.addSubscription({ url, allowDirect: true });
+    if (mode === 'scheduled') {
+      await t.m.addSubscription({ url, allowDirect: true });
+      for (const sub of t.kernel().subscriptions) sub.updatedAt = 0;
+      t.m['deps'].bootstrap = () => ({ gatewayPort: 10001, readSystemProxy: async () => null });
+    }
+    const launches = t.procs.xray.launches.length;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetch = vi.fn(async () => {
+      await gate;
+      return { body: VLESS('JP', 'jp.example.com') };
+    });
+    t.m['deps'].fetchSub = fetch;
+    const pending = mode === 'add' ? t.m.addSubscription({ url, allowDirect: true })
+      : mode === 'scheduled' ? t.m['refreshDue']() : t.m.updateSubscription(meta.id, false, true);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await t.m.stop();
+    // 恢复后旧请求也不能写入或触发新一轮 apply。
+    if (mode === 'add' || mode === 'scheduled') t.m.resume();
+    release();
+    if (mode === 'scheduled') await pending;
+    else await expect(pending).rejects.toThrow('已取消');
+    expect(t.procs.xray.launches).toHaveLength(launches);
+    expect(t.m.pids()).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(t.secrets.get(meta.id)?.body).toBe(body);
+    expect(t.m.view().nodes.map(n => n.name)).toEqual(mode === 'scheduled' ? ['HK', 'HK'] : ['HK']);
+  });
+
+  it('blocks delayed apply until the manager is explicitly resumed', async () => {
+    const t = setup();
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    await t.m.stop();
+    await t.m.apply();
+    expect(t.m.pids()).toEqual([]);
+    t.m.resume();
+    await t.m.apply();
+    expect(t.m.pids()).toEqual([4242]);
+  });
+
+  it('drops the shutdown timeout from the view on late close after leaving kernel mode', async () => {
+    const opts = { active: true };
+    const t = setup(opts);
+    const child = Object.assign(new EventEmitter(), { pid: 801, exitCode: null, signalCode: null });
+    t.m.procs.xray = new KernelProcess('xray', {
+      runDir: os.tmpdir, spawnFn: (() => child) as unknown as typeof spawn, probe: async () => true,
+    });
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    vi.useFakeTimers();
+    try {
+      opts.active = false;
+      const stopping = t.m.apply();
+      await vi.advanceTimersByTimeAsync(3000);
+      await stopping;
+      const state = () => t.m.view().kernels.find(k => k.kind === 'xray')!;
+      expect(state()).toMatchObject({ pid: 801, error: expect.stringContaining('pid=801 仍在运行') });
+      child.emit('close', 0, null);
+      expect(state()).toMatchObject({ running: false, pid: null });
+      expect(state().error).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects bad input and keeps the old nodes when an update fails', async () => {

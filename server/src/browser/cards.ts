@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { browserCallerInfo, isSessionCaller, sessionCallerOf } from './caller.js';
 import type { BrowserCard } from '@cosyee/shared';
 
 type Activity = Pick<BrowserCard, 'turnUserId' | 'profile' | 'targetId' | 'title' | 'url' | 'at'>;
@@ -35,6 +36,35 @@ export class BrowserCardStore {
 
   list(id: string) {
     return this.load(id).slice();
+  }
+
+  /** 重启时会话可能还未订阅，按 caller 反查卡片，绝不按网址匹配。 */
+  pendingForCaller(caller: string, profile: string) {
+    if (!isSessionCaller(caller)) return [];
+    let id = browserCallerInfo(caller)?.sessionId;
+    if (!id) {
+      try {
+        for (const file of fs.readdirSync(path.join(this.dataDir, 'browser-cards'))) {
+          if (!file.endsWith('.json')) continue;
+          const candidate = decodeURIComponent(file.slice(0, -5));
+          if (sessionCallerOf(candidate) === caller) {
+            id = candidate;
+            break;
+          }
+        }
+      } catch { /* 尚无卡片目录 */ }
+    }
+    return id ? this.load(id).filter(c => c.profile === profile && c.state === 'user') : [];
+  }
+
+  finishUserCard(card: BrowserCard) {
+    this.update(card.sessionId, c => c.id === card.id && c.state === 'user', { state: 'done' });
+    this.save(card.sessionId);
+  }
+
+  rebindUser(sessionId: string, profile: string, source: string, targetId: string) {
+    this.update(sessionId, c => c.profile === profile && c.targetId === source && c.state === 'user', { targetId });
+    this.save(sessionId);
   }
 
   /** 安排落盘（不推送） */
@@ -100,11 +130,14 @@ export class BrowserCardStore {
 
   markUser(card: BrowserCard, by: 'user' | 'ai', steps?: string[]) {
     this.update(card.sessionId, c => c.id === card.id, { state: 'user', by, steps });
+    this.save(card.sessionId);
   }
 
   markDoneByTarget(profile: string, targetId: string) {
     for (const id of this.sessions.keys()) {
+      const user = this.sessions.get(id)?.some(c => c.profile === profile && c.targetId === targetId && c.state === 'user');
       this.update(id, c => c.profile === profile && c.targetId === targetId && c.state !== 'done', { state: 'done' });
+      if (user) this.save(id);
     }
   }
 
