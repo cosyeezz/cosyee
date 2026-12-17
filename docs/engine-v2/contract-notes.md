@@ -66,3 +66,45 @@
 - 与改造无关的旧失败 5 例：`browser/cast.test.ts:174`、`browser/manager.test.ts:58`、`mail/routing.test.ts:514` 和 `:950`（Windows 文件权限）、`web designSpec.test.ts:29`（邮件面板样式）。
 - 换端口才会出现的 3 例：`http.test.ts:130`、`security.test.ts:23`、`:32`，它们写死了 5273。
 - 测试临时目录不能放在工作树里，否则另有 16 例因识别到仓库而失败。
+
+## 第二批盘点带来的补充（03、04、06、07）
+
+### 事件与历史
+- 前端渲染只认 CC 形状的帧（`ServerMsg.event.e`）。`EngineEvent` 的 `message` 原样携带它，前端 reducer 不重写。
+- Kit 合成的中断帧（`stop_reason:"aborted"` 且 `is_error:true`）会被前端当成错误显示。回合结果一律以 `turn.end` 为准，不再靠猜帧。
+- 原始 `result` 到达后引擎可能还在处理排队或后台任务，`turn.end` 只在引擎真正收尾时发一次。
+- 现在的补发只有当前回合的内存缓冲，满 10 万帧后保留最早的、丢新的，且没有截断标记。新实现按条数和字节双上限淘汰最旧的，游标落在范围外就发快照。
+- 现在恢复排队消息时“先从磁盘删、再交给引擎”，中间退出会丢消息。新实现先交付、确认后再删，靠 `messageId` 去重。
+- 停止原因、重试时间、换号建议（`StopInfo`）归上层，引擎只在 `turn.end.error` 里给错误码和可重试时间。
+- 非 Claude 的历史不保存插话标记和失败、中断结果。运行时要补存回合记录，让重开后的样子与实时一致。
+- 历史接口沿用现有形状（`version / entries / hasMore / range / meta`），前端 `fromHistory` 直接可用。
+
+### 账号选择
+- Engine 只实现“没传账号用默认账号”的规则；委派的路线链、候选排序、并发槽位、额度用尽后换号都是委派服务的策略，由它选好账号再显式传给 Engine。
+- 续接时原账号不可用：Engine 报错，不再像现在这样悄悄换成全局默认账号。换号是上层的显式操作（`configure({account})`），由适配器迁移原生历史，失败则保持原绑定。
+- 自动化现在指定坏账号会降级到默认账号，改为报错。
+
+### 出口
+- **适配器整体放进账号的沙箱里运行**：每个“Namespace + 账号”一个引擎宿主进程，与该账号的 CLI 在同一个网络命名空间和挂载空间。这样工具桥用的本机回环地址、登录回调、查额度请求都不用特殊处理，适配器代码也不知道代理的存在。
+- 宿主机替账号发的 HTTP 请求（CodeBuddy 网关、WorkBuddy 签到与余额、Kiro 登录与 OIDC、dsh 登录与余额、API 模型目录）统一走 `Placement.fetch`，绑定了 Namespace 时由沙箱里的引擎宿主代发。
+- CodeBuddy 网关会在额度或认证失败时换成别的账号。Claude 的 API 映射指定了 CodeBuddy 账号时必须严格用该账号，失败就返回错误；共享入口从候选池选，每次尝试都按选中的账号重新取出口。
+- 进化流程自带的 Python 评测脚本和委派探测脚本会直接启动 CLI，要改走 Engine。用户自己写的脚本和终端命令不归 Engine 管。
+- kiro.rs 一个服务带所有 Kiro 账号；账号级 `proxyUrl` 支持的协议、故障时是否回落直连都没有证据，需单独查证。证不出“故障即断网”就按 Namespace 各跑一个 kiro.rs。
+
+### 只读与工具白名单
+- 委派的 `readOnly / agentReadOnly` 现在没有任何引擎真正执行，只靠提示词。新契约用 `tools.only`（白名单）和 `disabledCategories: ['write']` 表达，适配器做不到就报 `UNSUPPORTED`，不许假装成功。
+- 有执行命令能力的只读智能体仍可能用命令写文件，这一点靠提示词，界面和文档写明。
+
+### 各小引擎
+- 原生会话定位要带类型：Pi 主会话用文件路径、委派用 UUID；旧记录两种都要能恢复。不得把宿主机绝对路径当作虚拟机路径。
+- 一个原生会话同一时刻只能有一个写入者，切换账号或出口时先停旧进程、等退出，再开新进程。
+- CodeBuddy：续接后要再设一次模型；取消后等 3 秒收尾；工具禁用写的是账号共享配置，要改成按会话。
+- dsh：资源策略靠启动补丁；用量会迟到修正，账本要接受同 ID 覆盖；压缩要先关会话、另开进程。
+- Kiro CLI：恢复顺序是加载 → 切回 Cosyee agent → 设模型 → 确认资源；没有思考强度选项；用量单位是 credits，没有 token 分项。
+- 提问请求：CodeBuddy、dsh、Kiro CLI 的原生提问格式没有实录，D 组先抓实际报文；拿不到就隐藏原生提问工具，改接 Cosyee 的提问工具。
+- 用量单位不统一（token、credits、美元），契约按“数值 + 单位 + 是否估算”表达，缺失写 `null`，不写 0。
+
+### 独立宿主程序与依赖
+- `kit/core`、`kit/validate` 目前从 `claude/runner` 导入值，会把 Manager、委派、SQLite 全带进来。新适配器只能依赖 `shared`、契约、适配器工具包和各 CLI 的定位、协议模块；用打包后的依赖清单做测试，出现 `claude/manager`、`delegate/jobs`、`workspaces`、`sessions`、`node:sqlite` 就失败。
+- 可直接复用的假 CLI：Agy `fake.mjs`、Codex `fake-app-server.mjs`、Pi `fake-pi.mjs`、Claude `Runner` 测试的假 stdin、ACP 的 `PassThrough` 假进程。
+- dsh 当前版本要求 Node `^24.22.3 || >=26.13.1`，本机是 24.19.0，所以本机 dsh 暂不可用；虚拟机里要装满足要求的 Node。
