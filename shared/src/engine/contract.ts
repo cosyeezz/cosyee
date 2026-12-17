@@ -2,7 +2,8 @@
  * 通用 Engine 契约：纯数据、可序列化，本机、虚拟机、其他机器用同一份。
  *
  * - 上层（主会话、委派、自动化、一问一答）只认这里的类型，不得按引擎类型写业务分支。
- * - 只增不改：字段只能新增可选项；未知的能力、事件种类、错误码一律忽略或按通用方式处理。
+ * - 只增不改：第 1 步并行开发开始后（版本 1 冻结），字段只能新增可选项；冻结前由主代理定稿，可调整。
+ *   未知的能力、事件种类、错误码一律忽略或按通用方式处理；快照缺少的字段按 createEngineSessionState 的默认值补齐。
  * - 数值缺失写 null，不写 0；估算值要标明。
  */
 import type { AskQuestion, ContextUsage, PermissionMode, RunStatus, SkillMode } from '../protocol.ts';
@@ -32,8 +33,9 @@ export type EngineErrorCode =
   /** 绑定了 Namespace 但没有节点或出口故障；绝不改走直连 */
   | 'EGRESS_BLOCKED'
   | 'UNSUPPORTED'
+  /** 指定的账号 ID 在该引擎下不存在（从未有过或已删除）；不换号 */
   | 'ACCOUNT_NOT_FOUND'
-  /** 账号存在但停用、目录丢失；指定账号不可用时报错，不换号 */
+  /** 账号存在但停用、未登录、目录丢失或被闸门占用；指定账号不可用时报错，不换号 */
   | 'ACCOUNT_UNAVAILABLE'
   | 'SESSION_NOT_FOUND'
   | 'SESSION_CLOSED'
@@ -464,6 +466,12 @@ export interface EngineSessionState {
   context: EngineContextUsage | null;
   compaction: EngineCompaction | null;
   egress: EgressInfo;
+  /**
+   * 当前回合的用量，按 requestId 覆盖；没有当前回合时是刚结束那一回合的。
+   * turn.start 时清空。没有进行中的回合时，turnId 等于 lastTurn 的迟到 usage 并入这里；
+   * 有进行中的回合时，只收本回合的 usage，其他回合的迟到修正不进镜像，只进历史。不带 turnId 的 usage 视为当前（或刚结束）回合。
+   */
+  usage: EngineUsage[];
 }
 
 export interface EngineCompaction {
@@ -506,7 +514,10 @@ export interface EngineSnapshot {
 }
 
 export interface EngineEventMap {
-  /** 游标缺失或失效时的第一条；它的 seq 就是水位，之后只投递更大的 seq */
+  /**
+   * 游标缺失或失效时的第一条。它不占新序号：seq 等于快照包含的最后一条普通事件的 seq
+   * （空会话为 0），之后只投递更大的 seq。
+   */
   snapshot: EngineSnapshot;
   /** 现有渲染帧，原样携带（cosyee_user、stream_event、assistant、user、system、result…） */
   message: unknown;
@@ -542,15 +553,20 @@ export interface EngineEventBase {
   sessionId: string;
   /** 事件流的连续性编号；运行时重建事件流时更换 */
   epoch: string;
-  /** 同一 epoch 内从 1 起连续递增 */
+  /** 同一 epoch 内普通事件从 1 起连续递增；snapshot 见 EngineEventMap.snapshot */
   seq: number;
   ts: number;
+  /** 回合内产生的事件都带；turn.start、turn.end 必带 */
   turnId?: string;
 }
 
+/** 必须带 turnId 的事件 */
+export type EngineTurnEventKind = 'turn.start' | 'turn.end';
+
 /** 收到不认识的 kind 直接忽略 */
 export type EngineEvent = {
-  [K in EngineEventKind]: EngineEventBase & { kind: K; data: EngineEventMap[K] };
+  [K in EngineEventKind]: EngineEventBase & { kind: K; data: EngineEventMap[K] } &
+    (K extends EngineTurnEventKind ? { turnId: string } : unknown);
 }[EngineEventKind];
 
 export interface EventCursor {

@@ -40,3 +40,4 @@ export * from './agyFile.ts';
 export * from './engine/contract.ts';
 export * from './engine/topology.ts';
 export * from './engine/api.ts';
+export * from './engine/state.ts';

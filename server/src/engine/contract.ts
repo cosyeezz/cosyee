@@ -5,6 +5,8 @@
  * 第二层 EngineAdapter（宿主机侧）+ EngineDriver（CLI 所在位置）：引擎作者实现。
  * 第三层 Placement / AccountGate / VmHost / SandboxHost / Link：内部接口，不给上层用。
  *
+ * 与共享契约同一规则：第 1 步并行开发开始后冻结，签名只增不改；冻结前由主代理定稿。
+ *
  * 所有失败都抛 EngineFault，不得返回假成功，不得悄悄换账号、换引擎或改走直连。
  */
 import type { ChildProcess } from 'node:child_process';
@@ -36,6 +38,7 @@ import type {
   EngineToolInfo,
   EngineType,
   EventCursor,
+  TopologyImpact,
   HistoryPage,
   HistoryQuery,
   McpServerSpec,
@@ -106,8 +109,13 @@ export type RegistryChange =
 /** machine 不传都指本机 */
 export interface EngineRegistry {
   readonly machine: string;
-  /** 重复类型抛 CONFLICT；返回注销函数 */
-  register(adapter: EngineAdapter): () => void;
+  /**
+   * 重复类型抛 CONFLICT；返回注销函数。Engine 没有单独的 dispose，注销就是销毁该类型：
+   * 先 close 该类型全部运行中的会话，之后旧 Engine 句柄调用抛 ENGINE_UNAVAILABLE，
+   * 旧会话句柄调用抛 SESSION_CLOSED；同类型可再次注册。
+   * 注销函数在全部会话关闭完成后 resolve；注销进行中再注册同类型抛 CONFLICT，重复调用注销函数返回同一个 Promise。
+   */
+  register(adapter: EngineAdapter): () => Promise<void>;
   /** 本机加已连接的其他机器 */
   machines(): Promise<string[]>;
   list(machine?: string): Promise<EngineDescriptor[]>;
@@ -550,6 +558,37 @@ export interface VmHost {
   readonly paths: PathMap;
   stop(): Promise<void>;
   onState(cb: (s: VmStatus) => void): () => void;
+}
+
+/** 由 I 组实现：拓扑里账号的绑定，A 组的 Placement 只读它 */
+export interface EgressBindings {
+  /** 同步读当前绑定；没放进 Namespace 返回 null（直连） */
+  namespaceOf(account: AccountRef): string | null;
+  /** 直连返回 { mode: 'direct', state: 'ok' } */
+  info(account: AccountRef): EgressInfo;
+  /** 绑定或 Namespace 状态变了；应用改动时，I 组先经 AccountGate.exclusive 停掉占用者再改绑定再通知 */
+  onChange(cb: (accounts: AccountRef[]) => void): () => void;
+}
+
+/** 由 A 组实现：给拓扑预览列出受影响的会话 */
+export interface EngineSessionLookup {
+  byAccounts(accounts: AccountRef[]): Promise<TopologyImpact['sessions']>;
+}
+
+/** 由 K 组实现：给拓扑预览列出、停止受影响的浏览器身份 */
+export interface BrowserProfileLookup {
+  list(): Promise<{ profileId: string; label: string; tabs: number }[]>;
+  byProfiles(profileIds: string[]): Promise<TopologyImpact['browsers']>;
+  /** 停掉该身份的浏览器并等它退出 */
+  stop(profileId: string): Promise<void>;
+  onChange(cb: () => void): () => void;
+}
+
+/** 由 I 组实现：浏览器身份的出口，K 组只读它 */
+export interface BrowserEgress {
+  namespaceOf(profileId: string): string | null;
+  info(profileId: string): EgressInfo;
+  onChange(cb: (profileIds: string[]) => void): () => void;
 }
 
 /** 由 I 组实现：建好网络命名空间、TUN 和网关 */
