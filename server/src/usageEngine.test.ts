@@ -68,7 +68,10 @@ beforeAll(async () => {
   // 预设一条绑定到 agy/agy2 的已有会话，验证跨引擎传 engineHint 时不串用旧引擎的 binding.accountId
   fs.writeFileSync(
     path.join(process.env.COSYEE_HOME, 'session-engines.json'),
-    JSON.stringify({ 'sess-agy-bound': { engine: 'agy', accountId: 'agy2' } }),
+    JSON.stringify({
+      'sess-agy-bound': { engine: 'agy', accountId: 'agy2' },
+      'sess-retired': { engine: 'retired', accountId: 'work1', nativeId: 'native' },
+    }),
   );
 
   vi.spyOn(CodexPool.prototype, 'readRateLimitsRaw').mockImplementation(async (o) => {
@@ -128,6 +131,15 @@ const getJson = async (q: string) => {
 };
 
 describe('GET /api/usage?engine=', () => {
+  it.each(['', '&engine=claude&account=work1', '&engine=agy', '&engine=codex', '&engine=pi'])(
+    '未知绑定不使用提示或默认账号查询额度 %s', async hint => {
+      expect(await getJson(`?session=sess-retired&refresh=1${hint}`)).toEqual({ status: 200, body: null });
+      expect(claudeCalls).toEqual([]);
+      expect(agyCalls).toEqual([]);
+      expect(codexCalls).toEqual([]);
+    },
+  );
+
   it('草稿未绑定 session + engine=agy：不传 account 走默认 Agy 账号，传 account 走指定 Agy 账号', async () => {
     const def = await getJson('?session=draft-agy-1&engine=agy');
     expect(def.status).toBe(200);

@@ -75,6 +75,7 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
             background: typeof q.params?.background === 'boolean' ? q.params.background : undefined,
           });
           const tid = id(++createSeq);
+          liveTargets.push({ targetId: tid, type: 'page', url: String(q.params?.url), title: '' });
           ws.send(JSON.stringify({ id: q.id, result: { targetId: tid } }));
           return;
         }
@@ -515,7 +516,10 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     store.forget(MAIN);
     store.forget(CHILD);
     store.saveSync();
+    const card = cards.touch('deleted', { profile: 'default', targetId: MAIN, url: 'https://deleted.test', title: '', at: 1 });
+    cards.markUser(card, 'user');
     await m.releaseCaller(deleted);
+    expect(cards.list('deleted')[0].state).toBe('done');
     store.load();
     expect(store.pendingRestoreUrls(deleted)).toEqual([]);
     expect(store.pendingRestoreUrls(kept)).toEqual(['https://kept.test']);
@@ -538,6 +542,185 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     expect(s.ownership.ownerOf(newPage)).toBe('new-caller');
     expect(s.isTabPaused(newPage)).toBe(true);
     expect(s.isCallerAllPaused('new-caller')).toBe(true);
+  });
+
+  function restart(endpoint: string) {
+    const { s } = makeManager();
+    vi.spyOn(s.chrome, 'ensure').mockResolvedValue({ wsUrl: endpoint, pid: 123, reused: true } as never);
+    vi.spyOn(s.chrome, 'wsEndpoint').mockReturnValue(endpoint);
+    vi.spyOn(s.cast, 'bind').mockResolvedValue();
+    return s;
+  }
+
+  it.each(['user', 'ai', 'manual'])('同实例冷启动保留 %s 暂停，显式继续唤醒等待并持久化', async kind => {
+    const { s } = makeManager();
+    const caller = sessionCallerOf('persist');
+    registerBrowserCaller({ caller, kind: 'session', sessionId: 'persist', label: '主' });
+    try {
+      s.ownership.bindChromeInstance('same');
+      s.ownership.claim(OTHER_CHILD, caller, 'https://other.test');
+      s.onRelayCommand({ profileId: 'default', callerId: caller, targetId: OTHER_CHILD, method: 'Page.navigate', at: Date.now() });
+      if (kind === 'manual') await s.setOwner('user', OTHER_CHILD);
+      else if (kind === 'user') await s.takeOver(OTHER_CHILD);
+      else await s.handoffToUser(caller, ['确认']);
+      cards.flush();
+    } finally {
+      unregisterBrowserCaller(caller);
+    }
+    const next = restart('same');
+    await next.ensureStarted();
+    expect(next.relayView().isPaused(OTHER_CHILD)).toBe(true);
+    if (kind !== 'manual') expect(cards.list('persist')[0]).toMatchObject({ state: 'user', by: kind });
+    const waiting = next.waitForAiControl(500, caller);
+    await expect(next.setOwner('ai', MAIN)).rejects.toMatchObject({ status: 409 });
+    expect(next.isCallerAllPaused(caller)).toBe(true);
+    await next.setOwner('ai', OTHER_CHILD);
+    expect(await waiting).toBe(true);
+    expect(cards.list('persist')[0].state).toBe('done');
+    await expect(next.setOwner('ai', OTHER_CHILD)).rejects.toMatchObject({ status: 409 });
+    expect(restart('same').isTabPaused(OTHER_CHILD)).toBe(false);
+  });
+
+  it('冷启动用旧 target 继续：创建失败保留暂停快照，重试重绑卡片后须确认新 target', async () => {
+    const { s } = makeManager();
+    const caller = sessionCallerOf('retry');
+    s.ownership.bindChromeInstance('old');
+    s.ownership.claim(OTHER_CHILD, caller, 'https://retry.test');
+    // 老数据只有接管卡片，归属文件没有暂停记录。
+    s.ownership.saveSync();
+    cards.markUser(cards.touch('retry', {
+      profile: 'default', targetId: OTHER_CHILD, url: 'https://retry.test', title: '', at: 1,
+    }), 'ai', ['验证']);
+    const next = restart('new');
+    vi.mocked(next.chrome.running).mockReturnValueOnce(false);
+    vi.spyOn(cdpConn!, 'send').mockRejectedValueOnce(new Error('failed'));
+    await expect(next.setOwner('ai', OTHER_CHILD)).rejects.toThrow('重建失败');
+    expect(next.ownership.pendingRestoreUrls(caller)).toEqual(['https://retry.test']);
+    await expect(next.setOwner('ai', OTHER_CHILD)).rejects.toMatchObject({ status: 409 });
+    expect(next.isTabPaused(id(101))).toBe(true);
+    expect(cards.list('retry')[0]).toMatchObject({ targetId: id(101), state: 'user', steps: ['验证'] });
+    await next.setOwner('ai', id(101));
+    expect(cards.list('retry')[0].state).toBe('done');
+  });
+
+  it('换实例按原 target 区分同网址，旧卡片不能放行，未暂停页照常绑定', async () => {
+    const { s } = makeManager();
+    const caller = sessionCallerOf('duplicate');
+    registerBrowserCaller({ caller, kind: 'session', sessionId: 'duplicate', label: '主' });
+    try {
+      s.ownership.bindChromeInstance('old');
+      s.ownership.claim(CHILD, caller, 'https://same.test');
+      s.ownership.claim(OTHER_CHILD, caller, 'https://same.test');
+      await s.handoffToUser(caller, ['验证']);
+      vi.spyOn(s.chrome, 'close').mockResolvedValue();
+      liveTargets = liveTargets.filter(t => t.targetId !== POP).map(t => ({ ...t, url: 'https://same.test' }));
+      await s.close();
+      expect(cards.list('duplicate')[0].state).toBe('user');
+    } finally {
+      unregisterBrowserCaller(caller);
+    }
+    const next = restart('new');
+    await next.agentCdpUrl(caller);
+    expect(createdTargets.map(t => t.url)).toEqual(['https://same.test', 'https://same.test']);
+    expect(cmds[0]).toContain(id(102));
+    expect(cards.list('duplicate')[0]).toMatchObject({ targetId: id(101), state: 'user', steps: ['验证'] });
+    await expect(next.setOwner('ai', OTHER_CHILD)).rejects.toMatchObject({ status: 409 });
+    expect(next.isTabPaused(id(101))).toBe(true);
+    expect(next.isTabPaused(id(102))).toBe(false);
+    await next.setOwner('ai', id(101));
+    expect(cards.list('duplicate')[0].state).toBe('done');
+  });
+
+  it('旧网址快照与待接管卡片无法对应时暂停新页，必须在新页显式继续', async () => {
+    const caller = sessionCallerOf('legacy');
+    const store = new BrowserCardStore(dir);
+    const card = store.touch('legacy', { profile: 'default', targetId: CHILD, url: 'https://same.test', title: '', at: 1 });
+    store.markUser(card, 'user');
+    fs.mkdirSync(path.join(dir, 'owners'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'owners', 'default.json'), JSON.stringify({
+      chromeInstance: 'old', sessionUrls: { [caller]: ['https://same.test'] },
+    }));
+    const next = restart('new');
+    vi.mocked(next.chrome.running).mockReturnValueOnce(false);
+    await expect(next.setOwner('ai', CHILD)).rejects.toMatchObject({ status: 409 });
+    expect(next.isTabPaused(id(101))).toBe(true);
+    const waiter = vi.spyOn(next, 'waitForAiControl');
+    const waiting = next.agentCdpUrl(caller);
+    await vi.waitFor(() => expect(waiter).toHaveBeenCalled());
+    expect(cmds).toEqual([]);
+    expect(cards.list('legacy')[0].targetId).toBe(CHILD);
+    await expect(next.setOwner('ai', CHILD)).rejects.toMatchObject({ status: 409 });
+    await next.setOwner('ai', id(101));
+    await expect(waiting).resolves.toContain(caller);
+    expect(cards.list('legacy')[0]).toMatchObject({ targetId: CHILD, state: 'done' });
+  });
+
+  it('旧清单部分重建失败后，同实例重启保留剩余页，确认第一页不结束遗留卡片', async () => {
+    const caller = sessionCallerOf('partial');
+    const store = new BrowserCardStore(dir);
+    store.markUser(store.touch('partial', {
+      profile: 'default', targetId: CHILD, url: 'https://second.test', title: '', at: 1,
+    }), 'user');
+    fs.mkdirSync(path.join(dir, 'owners'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'owners', 'default.json'), JSON.stringify({
+      chromeInstance: 'old', sessionUrls: { [caller]: ['https://first.test', 'https://second.test'] },
+    }));
+    const first = restart('new');
+    const send = cdpConn!.send.bind(cdpConn!);
+    let attempts = 0;
+    vi.spyOn(cdpConn!, 'send').mockImplementation((method, params, session) => {
+      if (method === 'Target.createTarget' && ++attempts === 2) return Promise.reject(new Error('failed'));
+      return send(method, params, session);
+    });
+    await expect(first.agentCdpUrl(caller)).rejects.toThrow('重建失败');
+    expect(first.isTabPaused(id(101))).toBe(true);
+    const next = restart('new');
+    await next.ensureStarted();
+    expect(next.ownership.pendingRestoreUrls(caller)).toEqual(['https://second.test']);
+    await next.setOwner('ai', id(101));
+    expect(cards.list('partial')[0].state).toBe('user');
+    await expect(next.setOwner('ai', CHILD)).rejects.toMatchObject({ status: 409 });
+    expect(createdTargets.map(t => t.url)).toEqual(['https://first.test', 'https://second.test']);
+    expect(next.isTabPaused(id(102))).toBe(true);
+    expect(next.isTabPaused(id(101))).toBe(false);
+    await next.setOwner('ai', id(102));
+    expect(cards.list('partial')[0].state).toBe('done');
+  });
+
+  it.each(['about:blank', 'file:///private', 'javascript:alert(1)', ''])('暂停页 %s 换实例使用空白占位，确认前阻断 CDP', async url => {
+    const { s } = makeManager();
+    const caller = sessionCallerOf('blank');
+    s.ownership.bindChromeInstance('old');
+    s.ownership.claim(CHILD, caller, url);
+    await s.setOwner('user', CHILD);
+    cards.markUser(cards.touch('blank', {
+      profile: 'default', targetId: CHILD, url, title: '', at: 1,
+    }), 'ai', ['确认']);
+    await restart('new').ensureStarted();
+    // 新实例已绑定，重建开始前服务再次重启。
+    const next = restart('new');
+    const waiter = vi.spyOn(next, 'waitForAiControl');
+    const waiting = next.agentCdpUrl(caller);
+    await vi.waitFor(() => expect(waiter).toHaveBeenCalled());
+    expect(createdTargets.map(t => t.url)).toEqual(['about:blank']);
+    expect(cmds).toEqual([]);
+    expect(next.relayView().isPaused(id(101))).toBe(true);
+    expect(cards.list('blank')[0]).toMatchObject({ targetId: id(101), state: 'user', steps: ['确认'] });
+    await expect(next.setOwner('ai', CHILD)).rejects.toMatchObject({ status: 409 });
+    await next.setOwner('ai', id(101));
+    await expect(waiting).resolves.toContain(caller);
+    expect(cards.list('blank')[0].state).toBe('done');
+  });
+
+  it('离线释放委派清除暂停，重启不会复活', async () => {
+    const { s } = makeManager();
+    s.ownership.bindChromeInstance('same');
+    s.ownership.claim(CHILD, 'delegate');
+    await s.setOwner('user', CHILD);
+    vi.mocked(s.chrome.cdp).mockReturnValue(null);
+    await s.releaseCaller('delegate');
+    expect(s.isTabPaused(CHILD)).toBe(false);
+    expect(restart('same').isTabPaused(CHILD)).toBe(false);
   });
 
   it('Chrome 换新实例后主会话并发调 agentCdpUrl：只重建一次（最多 5 个 http/https，--no-pin-tab 绑定），委派页签不重建', async () => {

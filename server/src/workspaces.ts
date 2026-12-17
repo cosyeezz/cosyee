@@ -27,6 +27,14 @@ export interface PlanOrigin {
   toolUseId?: string;
 }
 
+interface UnknownSessionConfig {
+  engine: string;
+  model: string;
+  effort: Effort;
+  ultracode?: true;
+  permissionMode?: 'plan';
+}
+
 export interface PersistedState {
   workspaces: Workspace[];
   current: string | null;
@@ -62,6 +70,8 @@ export interface PersistedState {
   evolveEnabled: boolean;
   /** 每个会话最近一次使用的配置（模型 / 思考强度 / ultracode）：发送与切换配置时写入，刷新页面后据此还原 */
   sessionConfigs: Record<string, SessionConfig>;
+  /** 未知引擎配置旁路保存，禁止进入运行时配置。 */
+  unknownSessionConfigs?: Record<string, UnknownSessionConfig>;
   /**
    * 分支（fork）出来的会话 → 它的来源会话：新会话 id -> { cwd, src, at }。
    * 分支只复制主记录，子代理记录仍在来源会话的 <src>/subagents/ 下，打开分支点之前的子代理面板要顺着这条链去找。
@@ -985,7 +995,12 @@ function sanitize(raw: unknown): PersistedState {
       const c = v as Record<string, unknown> | null;
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
       const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
-      if (typeof c.model !== 'string' || !(engine ? c.model.trim() : MODEL_ID_RE.test(c.model)) || !EFFORT_IDS.includes(c.effort as Effort)) continue;
+      if (typeof c.model !== 'string' || !(engine ? c.model.trim() : MODEL_ID_RE.test(c.model)) || !EFFORT_IDS.includes(c.effort as Effort)) {
+        if (typeof c.engine === 'string' && c.engine !== 'claude' && typeof c.model === 'string' && c.model.trim() && EFFORT_IDS.includes(c.effort as Effort)) {
+          (s.unknownSessionConfigs ??= {})[sid] = { engine: c.engine, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
+        }
+        continue;
+      }
       s.sessionConfigs[sid] = {
         ...(engine ? { engine } : {}),
         model: c.model,
@@ -1654,6 +1669,7 @@ export class StateStore {
       has(st.pinned) ||
       has(st.autoPinned) ||
       has(st.sessionConfigs) ||
+      has(st.unknownSessionConfigs) ||
       has(st.forks) ||
       has(st.replies) ||
       has(st.sessionProfiles) ||
@@ -1685,6 +1701,7 @@ export class StateStore {
     drop(st.autoPinned);
     drop(st.deleted);
     drop(st.sessionConfigs);
+    drop(st.unknownSessionConfigs);
     drop(st.forks);
     drop(st.replies);
     drop(st.sessionProfiles);
@@ -2059,7 +2076,12 @@ export class StateStore {
   }
 
   private async writeState(): Promise<void> {
-    const json = JSON.stringify(this.data, null, 2);
+    const output = { ...this.data, sessionConfigs: { ...this.data.sessionConfigs } } as PersistedState;
+    for (const [sid, config] of Object.entries(this.data.unknownSessionConfigs ?? {})) {
+      if (!(sid in output.sessionConfigs)) output.sessionConfigs[sid] = config as SessionConfig;
+    }
+    delete output.unknownSessionConfigs;
+    const json = JSON.stringify(output, null, 2);
     const dir = path.dirname(this.file);
     await fs.promises.mkdir(dir, { recursive: true });
     const tmp = `${this.file}.${process.pid}.${Date.now()}.${++this.tmpSeq}.tmp`;

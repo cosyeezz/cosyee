@@ -6,12 +6,16 @@ import { cosyeeHome } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 import type { EngineId } from './types.js';
 
-export interface SessionEngineBinding {
-  engine: EngineId;
+interface StoredBinding {
+  engine: string;
   /** agy 和 pi 的账号属于各自的后端，不能写入 Claude 的账号表。 */
   accountId?: string;
   /** 引擎原生会话 id（agy / pi 的会话 id；claude 与 sessionId 相同，不记） */
   nativeId?: string;
+}
+
+export interface SessionEngineBinding extends StoredBinding {
+  engine: EngineId;
 }
 
 const ENGINE_IDS: readonly EngineId[] = ['claude', 'agy', 'pi', 'codex'];
@@ -20,12 +24,23 @@ export function isEngineId(v: unknown): v is EngineId {
   return typeof v === 'string' && (ENGINE_IDS as readonly string[]).includes(v);
 }
 
+export function unavailableEngineReason(engine: string): string {
+  return `会话引擎不可用：${engine}`;
+}
+
+/** 只有当前版本支持的绑定才能交给执行路径。 */
+export function requireKnownBinding(binding: StoredBinding): SessionEngineBinding {
+  const { engine } = binding;
+  if (!isEngineId(engine)) throw new Error(unavailableEngineReason(engine));
+  return { ...binding, engine };
+}
+
 export function defaultSessionEnginesFile(): string {
   return path.join(cosyeeHome(), 'session-engines.json');
 }
 
 export class SessionEngines {
-  private table = new Map<string, SessionEngineBinding>();
+  private table = new Map<string, StoredBinding>();
   private seq = 0;
 
   constructor(private readonly file: string = defaultSessionEnginesFile()) {
@@ -43,11 +58,11 @@ export class SessionEngines {
     for (const [sid, v] of Object.entries(raw as Record<string, unknown>)) {
       if (!v || typeof v !== 'object') continue;
       const r = v as Record<string, unknown>;
-      if (!isEngineId(r.engine)) continue;
+      if (typeof r.engine !== 'string') continue;
       this.table.set(sid, {
         engine: r.engine,
-        ...(typeof r.accountId === 'string' && r.accountId ? { accountId: r.accountId } : {}),
-        ...(typeof r.nativeId === 'string' && r.nativeId ? { nativeId: r.nativeId } : {}),
+        ...(typeof r.accountId === 'string' ? { accountId: r.accountId } : {}),
+        ...(typeof r.nativeId === 'string' ? { nativeId: r.nativeId } : {}),
       });
     }
   }
@@ -57,9 +72,15 @@ export class SessionEngines {
   }
 
   /** 会话绑定的引擎；无记录 = claude */
-  get(sessionId: string): SessionEngineBinding {
+  get(sessionId: string): StoredBinding {
     const b = this.table.get(sessionId);
     return b ? { ...b } : { engine: 'claude' };
+  }
+
+  /** 列表协议只接收已知类型，未知绑定省略引擎字段。 */
+  knownEngineId(sessionId: string): EngineId | undefined {
+    const { engine } = this.get(sessionId);
+    return isEngineId(engine) ? engine : undefined;
   }
 
   /** 是否有显式记录 */

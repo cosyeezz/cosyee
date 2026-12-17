@@ -179,10 +179,10 @@ function expandV6(addr: string): number[] {
 }
 
 /** 经上游建立到 host:port 的隧道；返回的 socket 已暂停，调用方自行 pipe */
-export async function connectViaUpstream(up: Upstream, host: string, port: number, timeoutMs = CONNECT_TIMEOUT_MS): Promise<net.Socket> {
+export async function connectViaUpstream(up: Upstream, host: string, port: number, timeoutMs = CONNECT_TIMEOUT_MS, signal?: AbortSignal): Promise<net.Socket> {
   let sock: net.Socket;
   try {
-    sock = await connectTcp(up.host, up.port, timeoutMs);
+    sock = await connectTcp(up.host, up.port, timeoutMs, signal);
   } catch (e) {
     throw new TunnelError(`连不上上游代理 ${describeUpstream(up)}: ${(e as Error).message}`, 'upstream_unreachable', e);
   }

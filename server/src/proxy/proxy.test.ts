@@ -13,15 +13,23 @@ import { Agent, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher, setGlobal
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS } from '@cosyee/shared';
 import { createDirectMatcher, noProxyValue, parseCidr } from './match.js';
 import { createRouteMatcher, ProxyGateway, type GatewayRoute } from './gateway.js';
-import { parseUpstream, type Upstream } from './upstream.js';
+import { connectViaUpstream, parseUpstream, type Upstream } from './upstream.js';
 import { CosyeeDispatcher } from './dispatcher.js';
 import { applyProxyEnv, childExtraEnv, gitSshCommand, resetProxyEnvForTest, withGatewayDomainEnv, withProxyChildEnv } from './env.js';
 import { getProxyRuntime, resetProxyRuntimeForTest, setProxyRuntime, type ProxyRuntime } from './runtime.js';
 import { chromeProxyArgs, cdpOverrides } from './chrome.js';
 import { acceptLanguageFor, probeExit } from './exit.js';
 import { mergeSettings, defaultProxySettings, normalizeSettings, ProxySettingsStore } from './settings.js';
+import { FileSecretBackend, SubscriptionSecrets } from './kernel/secrets.js';
 import { ProxyService } from './service.js';
 import { cleanEnv } from '../claude/bin.js';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
 
 const listen = (srv: net.Server) => new Promise<number>((r) => srv.listen(0, '127.0.0.1', () => r((srv.address() as net.AddressInfo).port)));
 const closeSrv = (srv: net.Server) => new Promise<void>((r) => srv.close(() => r()));
@@ -69,6 +77,46 @@ const rt = (over: Partial<ProxyRuntime> = {}): ProxyRuntime => ({
 
 describe('白名单匹配', () => {
   const m = createDirectMatcher(DEFAULT_DIRECT_CIDRS, [...DEFAULT_DIRECT_DOMAINS, 'corp.example']);
+  it('显式映射单地址只匹配自身，网段仍按 IPv4 判定', () => {
+    const host = '::ffff:192.0.2.1';
+    for (const rule of [host, host + '/128']) {
+      const matcher = createDirectMatcher([rule], []);
+      expect(matcher.match(host)).toBe(true);
+      expect(matcher.match('[::ffff:c000:201]')).toBe(true);
+      expect(matcher.match('::ffff:192.0.2.2')).toBe(false);
+      expect(matcher.match('192.0.2.1')).toBe(false);
+    }
+    expect(createDirectMatcher(['::/0'], []).match(host)).toBe(false);
+    expect(createDirectMatcher(['192.0.2.0/24'], []).match(host)).toBe(true);
+  });
+
+  it('无效前缀不能放宽网关或 dispatcher 的直连范围', async () => {
+    const invalid = ['', '10.0.0.1/', '10.0.0.1//', '10.0.0.1/0/1', '::/0/', '::/', '::/0x0', '::/+0', '::/0e0', '::/0.0', '::/ 0'];
+    const valid = ['192.0.2.1', '2001:db8::1', '0.0.0.0/0', '::/0'];
+    for (const c of invalid) {
+      expect(parseCidr(c)).toBeNull();
+      expect(() => mergeSettings(defaultProxySettings(), { directCidrs: [c] })).toThrow('CIDR');
+    }
+    expect(normalizeSettings({ directCidrs: [...invalid, ...valid] }).directCidrs).toEqual(valid);
+    expect(mergeSettings(defaultProxySettings(), { directCidrs: valid }).directCidrs).toEqual(valid);
+    const single = createDirectMatcher(valid.slice(0, 2), ['*.corp.test']);
+    expect(single.match('192.0.2.1')).toBe(true);
+    expect(single.match('192.0.2.2')).toBe(false);
+    expect(single.match('2001:db8::1')).toBe(true);
+    expect(single.match('2001:db8::2')).toBe(false);
+    expect(single.match('api.corp.test')).toBe(true);
+    const matcher = createDirectMatcher(valid.slice(2), []);
+    expect(matcher.match('203.0.113.1')).toBe(true);
+    expect(matcher.match('2001:db8::2')).toBe(true);
+    const dispatcher = new CosyeeDispatcher(() => rt({ directCidrs: invalid }));
+    try {
+      expect(dispatcher.pick('https://203.0.113.1').via).toBe('gateway');
+      expect(dispatcher.pick('https://[2001:db8::2]').via).toBe('gateway');
+    } finally {
+      await dispatcher.close();
+    }
+  });
+
   it('CIDR（v4 / v6 / 映射地址）', () => {
     for (const h of ['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.1.5', '100.100.1.1', '::1', '[fe80::1]', '::ffff:192.168.0.1', '169.254.1.1']) {
       expect(m.match(h), h).toBe(true);
@@ -790,6 +838,412 @@ describe('设置与服务', () => {
       expect(svc.status().health.httpOk).toBe(false);
     } finally {
       await svc.stop();
+    }
+  });
+
+  it.each(['custom', 'kernel'] as const)('%s 切上游回收 CONNECT、握手和 HTTP 流，保留合法直连', async mode => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, probe204: async () => true, probeExit: async () => rt().exit!,
+      secrets: new SubscriptionSecrets(new FileSecretBackend(path.join(dir, 'subs.json'))),
+    });
+    const echo = net.createServer(s => s.pipe(s));
+    const peers = new Set<net.Socket>();
+    const servers = ['A', 'B'].map(label => {
+      const srv = http.createServer();
+      srv.on('connect', (req, sock) => {
+        sock.on('error', () => sock.destroy());
+        sock.on('end', () => sock.destroy());
+        if (req.url === 'hold.test:443') {
+          sock.resume();
+          return;
+        }
+        sock.write('HTTP/1.1 200 OK\r\n\r\n');
+        if (req.url === 'stream.test:80') {
+          sock.once('data', () => sock.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial'));
+        } else sock.on('data', data => sock.write(label + data));
+      });
+      return srv;
+    });
+    for (const srv of [...servers, echo]) {
+      srv.on('connection', (s: net.Socket) => {
+        peers.add(s);
+        s.once('close', () => peers.delete(s));
+      });
+    }
+    const [a, b] = servers;
+    const clients: net.Socket[] = [];
+    const request = (line: string) => {
+      const s = net.connect(svc.status().gatewayPort!, '127.0.0.1');
+      clients.push(s);
+      s.write(line + ' HTTP/1.1\r\nHost: x\r\n\r\n');
+      return s;
+    };
+    // TCP 可能拆包，按完整响应头或预期负载读取。
+    const read = async (s: net.Socket, marker = '\r\n\r\n') => {
+      const signal = AbortSignal.timeout(8000);
+      let data = '';
+      while (!data.includes(marker)) {
+        const chunk = s.read();
+        if (chunk !== null) data += chunk.toString();
+        else if (s.destroyed || s.readableEnded) throw new Error('连接提前关闭：' + data);
+        else await once(s, 'readable', { signal });
+      }
+      return data;
+    };
+    const waitReady = (srv: net.Server) => vi.waitFor(() => {
+      expect(srv.listening).toBe(true);
+      expect(svc.route().upstream?.port).toBe((srv.address() as net.AddressInfo).port);
+      expect(svc.status().readiness.state).toBe('ready');
+    }, { timeout: 8000 });
+    try {
+      const echoPort = await listen(echo);
+      await svc.start();
+      if (mode === 'kernel') {
+        vi.spyOn(svc.kernel.installs.xray, 'installed').mockReturnValue(true);
+        const proc = svc.kernel.procs.xray;
+        vi.spyOn(proc, 'ready', 'get').mockImplementation(() => servers.every(srv => srv.listening));
+        vi.spyOn(proc, 'start').mockImplementation(async ({ ports }) => {
+          await Promise.all(servers.map((srv, i) => {
+            srv.listen(ports[i], '127.0.0.1');
+            return once(srv, 'listening');
+          }));
+        });
+        await svc.update({ mode });
+        await svc.kernel.addSubscription({ content: ['a', 'b'].map(id =>
+          `vless://11111111-2222-3333-4444-555555555555@${id}.test:443?security=tls&type=ws#${id}`).join('\n') });
+      } else {
+        await svc.update({ mode, customUrl: `http://127.0.0.1:${await listen(a)}` });
+        await listen(b);
+      }
+      await waitReady(a);
+      const direct = request(`CONNECT 127.0.0.1:${echoPort}`);
+      expect(await read(direct)).toContain('200');
+      const old = request('CONNECT example.test:443');
+      expect(await read(old)).toContain('200');
+      old.write('ping');
+      expect(await read(old, 'Aping')).toBe('Aping');
+      const stream = request('GET http://stream.test/');
+      expect(await read(stream, 'partial')).toContain('partial');
+      const handshake = once(a, 'connect', { signal: AbortSignal.timeout(8000) });
+      const pending = request('CONNECT hold.test:443');
+      const [, peer] = await handshake;
+      if (mode === 'custom') await svc.update({ customUrl: `http://127.0.0.1:${(b.address() as net.AddressInfo).port}` });
+      else await svc.kernel.select(svc.kernelView().nodes[1].id);
+      expect(await read(pending)).toContain('502');
+      // 读完响应后恢复流动，确保 FIN 能被消费。
+      old.resume();
+      stream.resume();
+      await vi.waitFor(() => {
+        expect(old.closed).toBe(true);
+        expect(stream.closed).toBe(true);
+        expect(peer.closed).toBe(true);
+      }, { timeout: 8000 });
+      await waitReady(b);
+      direct.write('ping');
+      expect(await read(direct, 'ping')).toBe('ping');
+      const fresh = request('CONNECT example.test:443');
+      expect(await read(fresh)).toContain('200');
+      fresh.write('ping');
+      expect(await read(fresh, 'Bping')).toBe('Bping');
+      await svc.update({ mode: 'off' });
+      expect(await read(request(`CONNECT 127.0.0.1:${echoPort}`))).toContain('200');
+    } finally {
+      for (const s of clients) s.destroy();
+      for (const s of peers) s.destroy();
+      await svc.stop();
+      await Promise.all([...servers, echo].filter(srv => srv.listening).map(closeSrv));
+    }
+  }, 30_000);
+
+  it('并发启用与语言更新只监听一次，off 回收唯一网关上的代理隧道', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    const upstream = http.createServer();
+    upstream.on('connect', (_, s) => {
+      s.on('end', () => s.destroy());
+      s.on('error', () => s.destroy());
+      s.write('HTTP/1.1 200 OK\r\n\r\n');
+      s.pipe(s);
+    });
+    const gateways: ProxyGateway[] = [];
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, probe204: async () => true, probeExit: async () => rt().exit!,
+      gateway: route => {
+        const gw = new ProxyGateway({ route });
+        gateways.push(gw);
+        return gw;
+      },
+    });
+    let client: net.Socket | undefined;
+    try {
+      const customUrl = 'http://127.0.0.1:' + await listen(upstream);
+      await svc.start();
+      await Promise.all([svc.update({ mode: 'custom', customUrl }), svc.update({ browserLang: 'ja-JP' })]);
+      expect(gateways).toHaveLength(1);
+      const gw = gateways[0];
+      expect(gw.port).toBe(svc.status().gatewayPort);
+      client = await connectViaUpstream({ kind: 'http', host: '127.0.0.1', port: gw.port! }, 'example.test', 443);
+      client.resume();
+      await svc.update({ mode: 'off' });
+      await vi.waitFor(() => {
+        expect(client?.closed).toBe(true);
+        expect(gw['sockets'].size).toBe(0);
+        expect(gw['proxied'].size).toBe(0);
+      }, { timeout: 5000 });
+      expect(gw.running).toBe(true);
+    } finally {
+      client?.destroy();
+      await svc.stop();
+      await Promise.all(gateways.map(gw => gw.close()));
+      await closeSrv(upstream);
+    }
+  });
+
+  it.each([true, false])('系统代理重叠读取以最后发起者为准，旧读取先完成=%s', async olderFirst => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'system' });
+    const servers = [0, 1, 2].map(() => net.createServer(s => s.end()));
+    const [initial, a, b] = await Promise.all(servers.map(listen));
+    const endpoint = (port: number) => 'http://127.0.0.1:' + port;
+    const older = deferred<string>();
+    const newer = deferred<string>();
+    const readSystemProxy = vi.fn().mockResolvedValueOnce(endpoint(initial))
+      .mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, readSystemProxy,
+      probe204: async () => true, probeExit: async () => rt().exit!,
+    });
+    try {
+      await svc.start();
+      const first = svc.update({ browserLang: 'ja-JP' });
+      const second = svc.update({ browserLang: 'en-US' });
+      await vi.waitFor(() => expect(readSystemProxy).toHaveBeenCalledTimes(3));
+      if (olderFirst) {
+        older.resolve(endpoint(a));
+        await first;
+        expect(svc.route().upstream?.port).toBe(initial);
+      }
+      newer.resolve(endpoint(b));
+      await second;
+      older.resolve(endpoint(a));
+      await first;
+      expect(svc.route().upstream?.port).toBe(b);
+      expect(svc.status().health.reachable).toBe(true);
+    } finally {
+      older.resolve(endpoint(a));
+      newer.resolve(endpoint(b));
+      await svc.stop();
+      await Promise.all(servers.map(closeSrv));
+    }
+  });
+
+  it.each(['exit', 'http'] as const)('握手中取消 %s 不再直连或转发，临时 socket 全部释放', async kind => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    const upstream = http.createServer();
+    const peers = new Set<net.Socket>();
+    const data = vi.fn();
+    upstream.on('connection', s => {
+      peers.add(s);
+      s.on('error', () => s.destroy());
+      s.once('close', () => peers.delete(s));
+    });
+    upstream.on('connect', (_, s) => {
+      s.on('end', () => s.destroy());
+      s.on('data', data);
+    });
+    const direct = vi.fn(async () => { throw new Error('禁止直连'); });
+    let gw!: ProxyGateway;
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, probe204: async () => true,
+      probeExit: kind === 'exit' ? undefined : async () => rt().exit!,
+      gateway: route => gw = new ProxyGateway({ route, connectDirect: direct }),
+    });
+    let client: net.Socket | undefined;
+    try {
+      const customUrl = 'http://127.0.0.1:' + await listen(upstream);
+      const handshake = once(upstream, 'connect');
+      await svc.start();
+      await svc.update({ mode: 'custom', customUrl });
+      if (kind === 'http') {
+        client = net.connect(gw.port!, '127.0.0.1');
+        client.write('GET http://fixture.test/hold HTTP/1.1\r\nHost: fixture.test\r\n\r\n');
+      }
+      const [, peer] = await handshake;
+      expect(gw['pendingProxy'].size).toBe(1);
+      if (kind === 'exit') {
+        const old = svc.refreshExit();
+        await svc.update({ mode: 'off' });
+        await old;
+      } else {
+        client!.destroy();
+        await vi.waitFor(() => expect(gw['sockets'].size).toBe(0), { timeout: 5000 });
+        if (!peer.destroyed) peer.write('HTTP/1.1 200 OK\r\n\r\n');
+      }
+      await vi.waitFor(() => {
+        expect(gw['pendingProxy'].size).toBe(0);
+        expect(gw['proxied'].size).toBe(0);
+        expect(gw['sockets'].size).toBe(0);
+        expect(peers.size).toBe(0);
+      }, { timeout: 5000 });
+      expect(data).not.toHaveBeenCalled();
+      expect(direct).not.toHaveBeenCalled();
+    } finally {
+      client?.destroy();
+      await svc.stop();
+      for (const peer of peers) peer.destroy();
+      await closeSrv(upstream);
+    }
+  });
+
+  it('内核停止失败仍立即关闭旧隧道和网关，重启后忽略迟到的探测', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    const upstream = http.createServer();
+    upstream.on('connect', (_, s) => {
+      s.on('error', () => s.destroy());
+      s.on('end', () => s.destroy());
+      s.write('HTTP/1.1 200 OK\r\n\r\n');
+      s.pipe(s);
+    });
+    const port = await listen(upstream);
+    store.save({ ...defaultProxySettings(), mode: 'custom', customUrl: `http://127.0.0.1:${port}` });
+    const exit = deferred<NonNullable<ProxyRuntime['exit']>>();
+    const httpCheck = deferred<boolean>();
+    const shutdown = deferred<void>();
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false,
+      probeExit: vi.fn().mockReturnValueOnce(exit.promise).mockResolvedValue({ ...rt().exit!, ip: '192.0.2.8' }),
+      probe204: vi.fn().mockReturnValueOnce(httpCheck.promise).mockResolvedValue(true),
+    });
+    let tunnel: net.Socket | undefined;
+    try {
+      await svc.start();
+      const oldProbe = svc.refreshExit();
+      const gateway = { kind: 'http' as const, host: '127.0.0.1', port: svc.status().gatewayPort! };
+      tunnel = await connectViaUpstream(gateway, 'example.test', 443);
+      tunnel.resume();
+      vi.spyOn(svc.kernel.procs.xray, 'shutdown').mockReturnValueOnce(shutdown.promise);
+      const error = new Error('内核停止超时');
+      const stopped = expect(svc.stop()).rejects.toBe(error);
+      await vi.waitFor(() => expect(tunnel?.closed).toBe(true), { timeout: 5000 });
+      expect(svc.status()).toMatchObject({ gatewayRunning: false, gatewayPort: null, exit: null });
+      expect(getProxyRuntime().gatewayPort).toBeNull();
+      await expect(connectViaUpstream(gateway, 'example.test', 443)).rejects.toThrow();
+      shutdown.reject(error);
+      await stopped;
+      await svc.start();
+      await svc.refreshExit();
+      exit.resolve(rt().exit!);
+      httpCheck.reject(new Error('旧网关已关闭'));
+      await oldProbe;
+      expect(svc.status()).toMatchObject({ gatewayRunning: true, exit: { ip: '192.0.2.8' }, health: { httpOk: true } });
+    } finally {
+      shutdown.resolve();
+      tunnel?.destroy();
+      await svc.stop();
+      await closeSrv(upstream);
+    }
+  });
+
+  it('停机前发起的监听迟到完成时只关闭旧网关，不覆盖重启后的端口', async () => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    store.save({ ...defaultProxySettings(), mode: 'system' });
+    const release = deferred<void>();
+    const gateways: ProxyGateway[] = [];
+    const svc = new ProxyService({
+      store, timers: false, applyGlobals: false, readSystemProxy: async () => null,
+      gateway: route => {
+        const gw = new ProxyGateway({ route });
+        gateways.push(gw);
+        if (gateways.length === 1) {
+          const listen = gw.listen.bind(gw);
+          vi.spyOn(gw, 'listen').mockImplementation(async port => {
+            await release.promise;
+            return listen(port);
+          });
+        }
+        return gw;
+      },
+    });
+    const first = svc.start();
+    try {
+      await svc.stop();
+      await svc.start();
+      const port = svc.status().gatewayPort;
+      expect(port).toBeGreaterThan(0);
+      release.resolve();
+      await first;
+      expect(gateways[0].running).toBe(false);
+      expect(gateways[1].port).toBe(port);
+      expect(svc.status().gatewayPort).toBe(port);
+    } finally {
+      release.resolve();
+      await first;
+      await svc.stop();
+      await Promise.all(gateways.map(gw => gw.close()));
+    }
+  });
+
+  it('同实例仅显式 start 恢复内核，停机后的 apply 和通知不能重启网关', async () => {
+    const { svc } = await coldProxy();
+    const resume = vi.spyOn(svc.kernel, 'resume');
+    const shutdown = vi.spyOn(svc.kernel.procs.xray, 'shutdown');
+    try {
+      await svc.kernel.apply();
+      await svc.stop();
+      shutdown.mockClear();
+      await svc.kernel.apply();
+      await svc['onKernelChange']();
+      expect(resume).not.toHaveBeenCalled();
+      expect(shutdown).not.toHaveBeenCalled();
+      expect(svc.status().gatewayRunning).toBe(false);
+      await svc.start();
+      await svc.kernel.apply();
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(shutdown).toHaveBeenCalled();
+      expect(svc.status().gatewayRunning).toBe(true);
+    } finally {
+      await svc.stop();
+    }
+  });
+
+  it.each(['success', 'failure', 'afterB'] as const)('旧探测延迟 %s 不覆盖新出口或清除同代任务', async result => {
+    const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
+    const upstream = net.createServer(s => s.end());
+    const port = await listen(upstream);
+    const url = (user: string) => `http://${user}:pw@127.0.0.1:${port}`;
+    store.save({ ...defaultProxySettings(), mode: 'custom', customUrl: url('a') });
+    const exitA = deferred<NonNullable<ProxyRuntime['exit']>>();
+    const exitB = deferred<NonNullable<ProxyRuntime['exit']>>();
+    const httpA = deferred<boolean>();
+    const probeExit = vi.fn().mockReturnValueOnce(exitA.promise).mockReturnValue(exitB.promise);
+    const probe204 = vi.fn().mockReturnValueOnce(httpA.promise).mockResolvedValue(false);
+    const svc = new ProxyService({ store, timers: false, applyGlobals: false, probeExit, probe204 });
+    try {
+      await svc.start();
+      const old = svc.refreshExit();
+      await svc.update({ customUrl: url('b') });
+      const current = svc.refreshExit();
+      expect(current).not.toBe(old);
+      expect(probeExit).toHaveBeenCalledTimes(2);
+      if (result !== 'afterB') {
+        if (result === 'success') exitA.resolve(rt().exit!);
+        else exitA.reject(new Error('late'));
+        await old;
+        expect(svc.refreshExit()).toBe(current);
+        expect(svc.status()).toMatchObject({ exit: null, health: { httpOk: false } });
+      }
+      exitB.resolve({ ...rt().exit!, ip: '192.0.2.2' });
+      await current;
+      if (result === 'afterB') {
+        exitA.resolve(rt().exit!);
+        await old;
+      }
+      httpA.resolve(false);
+      await httpA.promise;
+      expect(svc.status()).toMatchObject({ exit: { ip: '192.0.2.2' }, health: { httpOk: true } });
+    } finally {
+      await svc.stop();
+      await closeSrv(upstream);
     }
   });
 

@@ -104,8 +104,8 @@ export function mergeSettings(cur: ProxySettings, patch: Record<string, unknown>
   }
   if (patch.directCidrs !== undefined) {
     if (!Array.isArray(patch.directCidrs)) throw new Error('directCidrs 必须是数组');
-    const bad = strList(patch.directCidrs).filter((c) => !isValidCidr(c));
-    if (bad.length) throw new Error(`不合法的 CIDR：${bad.join('、')}`);
+    const bad = patch.directCidrs.filter(c => typeof c !== 'string' || !isValidCidr(c));
+    if (bad.length) throw new Error(`不合法的 CIDR：${bad.map(String).join('、')}`);
     next.directCidrs = [...new Set(strList(patch.directCidrs))];
   }
   for (const key of ['directDomains', 'proxyDomains', 'blockDomains'] as const) {

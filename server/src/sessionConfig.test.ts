@@ -12,6 +12,10 @@ import { StateStore } from './workspaces.js';
 const A = '356bef19-b6ff-4428-a37c-12134e4e2bfd';
 const B = '11111111-2222-4333-8444-555555555555';
 
+const retired = '22222222-2222-4222-8222-222222222222';
+const pi = '33333333-3333-4333-8333-333333333333';
+const original = { model: 'sonnet', effort: 'medium' } as const;
+
 let tmp: string;
 let wsDir: string;
 let prevClaude: string | undefined;
@@ -42,6 +46,13 @@ beforeAll(async () => {
   putSession(A, user('hello') + asst('claude-opus-5-5') + user('again') + asst('claude-sonnet-5-5-20260101') + asst('claude-haiku-5-5', { isSidechain: true }) + asst('<synthetic>'));
   putSession(B, user('hello b') + asst('claude-opus-5-5'));
   stateFile = path.join(tmp, 'state.json');
+  putSession(retired, user('old conversation'));
+  fs.mkdirSync(process.env.COSYEE_HOME, { recursive: true });
+  fs.writeFileSync(path.join(process.env.COSYEE_HOME, 'session-engines.json'), JSON.stringify({
+    [retired]: { engine: 'retired', accountId: 'old', nativeId: 'native' },
+    [pi]: { engine: 'pi', accountId: 'pi-account' },
+  }));
+  fs.writeFileSync(stateFile, JSON.stringify({ sessionConfigs: { [retired]: original, [pi]: original } }));
   srv = await startServer({ port: 0, webDist: null, stateFile });
   srv.workspaces.add(wsDir);
 });
@@ -70,6 +81,19 @@ describe('transcript 扫描：最后一条主线程 assistant 的模型', () => 
 });
 
 describe('会话配置持久化与下发', () => {
+  it('未知引擎会话可列出，配置写入保留历史值，去重区分引擎', async () => {
+    const row = (await list()).find(r => r.id === retired);
+    expect(row).toMatchObject({ account: 'old', config: original });
+    expect(row).not.toHaveProperty('engine');
+    const configs = srv.manager['configs']!;
+    configs.set(retired, { model: 'opus', effort: 'high' });
+    configs.set(pi, original);
+    await srv.store.idle();
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')).sessionConfigs;
+    expect(saved[retired]).toEqual(original);
+    expect(saved[pi]).toEqual({ ...original, engine: 'pi' });
+  });
+
   it('没有记录的旧会话带 lastModel（最后一条主线程 assistant 的模型），不带 config', async () => {
     const rows = await list();
     const a = rows.find((r) => r.id === A)!;
@@ -113,6 +137,25 @@ describe('会话配置持久化与下发', () => {
 });
 
 describe('state.json 清洗', () => {
+  it('未知引擎配置旁路持久化，保存其它会话后仍保留并可显式删除', async () => {
+    const f = path.join(tmp, 'unknown-engine.json');
+    fs.writeFileSync(f, JSON.stringify({ sessionConfigs: {
+      [A]: { engine: 'future', model: 'provider/model', effort: 'medium', nativeId: 'must-not-enter-config' },
+    } }));
+    const store = new StateStore(f);
+    expect(store.state.sessionConfigs[A]).toBeUndefined();
+    store.state.sessionConfigs[B] = { model: 'sonnet', effort: 'low' };
+    store.save();
+    await store.idle();
+    const reloaded = new StateStore(f);
+    expect(reloaded.state.sessionConfigs[A]).toBeUndefined();
+    expect(reloaded.state.sessionConfigs[B]).toEqual({ model: 'sonnet', effort: 'low' });
+    expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toMatchObject({ engine: 'future', model: 'provider/model' });
+    expect(reloaded.clearSessionState(A)).toBe(true);
+    await reloaded.idle();
+    expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toBeUndefined();
+  });
+
   it('丢弃不合法的 sessionConfigs / disabledTools 条目', async () => {
     const f = path.join(tmp, 'dirty.json');
     fs.writeFileSync(f, JSON.stringify({

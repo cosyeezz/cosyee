@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { Manager, RESUME_STAGGER_MS, resumePromptText } from './claude/manager.js';
 import { encodeCwd } from './paths.js';
+import { SessionEngines } from './engine/sessionEngines.js';
+import { QueueStore } from './claude/queueStore.js';
 import { Pins } from './pins.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
@@ -166,6 +168,36 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
     const withExtras = resumePromptText('generating', ['  ', '待投递用户消息：继续修单测', '编译重启成功']);
     expect(withExtras).toBe('服务已重启，从中断处继续。\n\n待投递用户消息：继续修单测\n\n编译重启成功');
+  });
+
+  it('未知引擎在恢复前停止，保留绑定和队列，不取凭据', async () => {
+    vi.useFakeTimers();
+    const store = new StateStore(path.join(dir, 'state.json'));
+    const dots = new DotState(store);
+    const stops = new StopStore(store);
+    const queues = new QueueStore(dots.stateDir);
+    const file = path.join(dir, 'session-engines.json');
+    const binding = { engine: 'retired', accountId: 'old', nativeId: 'native' };
+    fs.writeFileSync(file, JSON.stringify({ [SID1]: binding }));
+    dots.markInflight(SID1, dir, 'generating');
+    queues.upsert(SID1, { id: SID2, text: '继续', mode: 'next', state: 'pending', createdAt: Date.now() });
+    const resolve = vi.fn();
+    const engineAccount = vi.fn();
+    const build = vi.spyOn(Manager.prototype as any, 'buildRunner');
+    const m = new Manager({
+      store, dots, stops, queues, engines: new SessionEngines(file), sessions: new Sessions(dots),
+      configs: { get: () => CFG, set: vi.fn() }, accounts: { resolve } as never, engineAccount, retryPollMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(RESUME_STAGGER_MS);
+    expect(stops.get(SID1)).toMatchObject({ state: 'stopped', reason: '会话引擎不可用：retired' });
+    await m.resumeSession(SID1, 'deliver-only', 'restart', { cwd: dir });
+    expect(queues.read(SID1).map(q => q.text)).toEqual(['继续']);
+    expect(new SessionEngines(file).get(SID1)).toEqual(binding);
+    expect(build).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(engineAccount).not.toHaveBeenCalled();
+    await m.shutdown(100);
+    await store.idle();
   });
 
   it('对非 waiting-user 会话按 1 秒错峰自动续跑，各 phase 文案正确，waiting-user 不续跑且保留原记录', async () => {

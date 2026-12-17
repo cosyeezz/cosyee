@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { SessionEngines } from './sessionEngines.js';
+import { requireKnownBinding, SessionEngines } from './sessionEngines.js';
 
 describe('SessionEngines', () => {
   let dir: string;
@@ -38,12 +38,21 @@ describe('SessionEngines', () => {
     t.delete('nope'); // 不存在不报错
   });
 
-  it('损坏文件 / 非法引擎名按空表处理', () => {
+  it('损坏文件按空表处理', () => {
     fs.writeFileSync(file, '{bad');
     expect(new SessionEngines(file).get('x').engine).toBe('claude');
-    fs.writeFileSync(file, JSON.stringify({ a: { engine: 'gpt' }, b: { engine: 'pi' } }));
+  });
+
+  it.each(['gpt', 'toString', ''])('未知绑定 %j 在其他会话写入和删除后仍原样保留', engine => {
+    const old = { engine, accountId: 'old-account', nativeId: 'old-native' };
+    fs.writeFileSync(file, JSON.stringify({ a: old }));
     const t = new SessionEngines(file);
-    expect(t.get('a').engine).toBe('claude');
-    expect(t.get('b').engine).toBe('pi');
+    expect(t.has('a')).toBe(true);
+    expect(t.get('a')).toEqual(old);
+    expect(() => requireKnownBinding(t.get('a'))).toThrow('引擎不可用');
+    t.set('b', { engine: 'pi' });
+    t.delete('b');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ a: old });
+    expect(new SessionEngines(file).get('a')).toEqual(old);
   });
 });
