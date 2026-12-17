@@ -20,6 +20,8 @@
 | V0 | verify | 改造前测试基线 | dlg_8469cd59c3f9c4dc53cd18e6 | research/08-baseline.md |
 | S1 | implement（416971b581） | 虚拟机网络隔离验证（无真实账号） | dlg_101e34ee87c0a7193f5b00d2 | spike/engine-vm/README.md |
 
+已回来：R1、R2a、V0（已存入 `research/`，要点已提炼到 [contract-notes.md](contract-notes.md)）。
+
 ### 接下来（主代理）
 1. 结果齐了：定稿能力表（`docs/engine-v2/capabilities.md`）和契约（`shared/src/engine/contract.ts`、`server/src/engine/contract.ts`，由主代理写）。
 2. 派 implement 做模拟引擎和接口测试 `server/src/engine/conformance/suite.ts`（导出 `runEngineConformance(name, makeEngine)`），模拟引擎必须全过。
