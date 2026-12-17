@@ -165,7 +165,8 @@ export class MailSync {
 
   private started = false;
   private stopped = false;
-  private readonly inflightByAccount = new Map<string, Promise<MailSyncResult>>();
+  private readonly inflightByAccount = new Map<string, { manual: boolean; result: Promise<MailSyncResult> }>();
+  private readonly codeUpdates = new Map<string, { timer: ReturnType<typeof setTimeout>; pending: boolean }>();
   private readonly backgroundTasks = new Set<Promise<void>>();
 
   constructor(opts: MailSyncOptions) {
@@ -196,7 +197,7 @@ export class MailSync {
       schedule: { kind: 'nextAt', nextAt: ({ now }) => this.nextSyncAt(now) },
       run: async ({ now, setNextAt }) => {
         try {
-          if (this.nextSyncAt(now()) !== null) await this.syncNow();
+          if (this.nextSyncAt(now()) !== null) await this.syncAccounts(false);
         } finally {
           setNextAt(this.nextSyncAt(now()));
         }
@@ -208,6 +209,8 @@ export class MailSync {
   stop(): void {
     this.stopped = true;
     this.started = false;
+    for (const update of this.codeUpdates.values()) clearTimeout(update.timer);
+    this.codeUpdates.clear();
     scheduler.unregister(MAIL_SYNC_JOB);
   }
 
@@ -232,31 +235,37 @@ export class MailSync {
 
   /** 手动或定时触发同步；同一账号正在同步时复用进行中的 Promise；多账号串行 */
   async syncNow(accountId?: string): Promise<MailSyncResult[]> {
+    return this.syncAccounts(true, accountId);
+  }
+
+  private async syncAccounts(manual: boolean, accountId?: string): Promise<MailSyncResult[]> {
     const accounts = this.getAccounts();
     if (accountId) {
       const target = accounts.find((a) => a.id === accountId);
       if (!target) return [];
-      return [await this.syncAccountDedup(target)];
+      return [await this.syncAccountDedup(target, manual)];
     }
 
     const results: MailSyncResult[] = [];
     for (const acc of accounts) {
       if (this.stopped) break;
-      results.push(await this.syncAccountDedup(acc));
+      results.push(await this.syncAccountDedup(acc, manual));
     }
     return results;
   }
 
-  private syncAccountDedup(account: ResolvedMailAccount): Promise<MailSyncResult> {
+  private syncAccountDedup(account: ResolvedMailAccount, manual: boolean): Promise<MailSyncResult> {
     const existing = this.inflightByAccount.get(account.id);
-    if (existing) return existing;
+    if (existing && (!manual || existing.manual)) return existing.result;
 
-    const p = this.syncAccount(account).finally(() => {
-      if (this.inflightByAccount.get(account.id) === p) {
+    // 定时同步可能已读过旧快照，后到的手动请求共用一次追加核实。
+    const run = () => this.syncAccount(account, manual);
+    const p = (existing ? existing.result.then(run) : run()).finally(() => {
+      if (this.inflightByAccount.get(account.id)?.result === p) {
         this.inflightByAccount.delete(account.id);
       }
     });
-    this.inflightByAccount.set(account.id, p);
+    this.inflightByAccount.set(account.id, { manual, result: p });
     return p;
   }
 
@@ -294,7 +303,7 @@ export class MailSync {
     }
   }
 
-  private async syncAccount(account: ResolvedMailAccount): Promise<MailSyncResult> {
+  private async syncAccount(account: ResolvedMailAccount, manual: boolean): Promise<MailSyncResult> {
     let added = 0;
     let newMessageIds: string[] = [];
 
@@ -357,16 +366,29 @@ export class MailSync {
         } else {
           // 增量同步：拉取 uidNext:* 的新邮件
           const prevUidNext = prev.uidNext;
-          if (prevUidNext > 0 && mb.exists > 0 && (mb.uidNext === undefined || mb.uidNext > prevUidNext)) {
-            const rawNew = await this.fetchHeadersWithSnippet(client, `${prevUidNext}:*`, { uid: true });
+          const range = `${prevUidNext}:*`;
+          const nonEmpty = prevUidNext > 0 && mb.exists > 0;
+          let checkNew = (mb.uidNext === undefined ? !manual : mb.uidNext > prevUidNext)
+            || mb.exists > prev.totalExists;
+          if (manual && nonEmpty && !checkNew) {
+            // 旧版可能只记下了增长后的数量。仅核对 UID，避免无新信时反复下载末封片段。
+            for await (const msg of client.fetch(range, { uid: true }, { uid: true })) {
+              const uid = Number(msg.uid);
+              if (Number.isSafeInteger(uid) && uid >= prevUidNext) checkNew = true;
+            }
+          }
+          if (nonEmpty && checkNew) {
+            const rawNew = await this.fetchHeadersWithSnippet(client, range, { uid: true });
+            const seen = new Set<number>();
             for (const msg of rawNew) {
               const uid = Number(msg.uid);
+              // n:* 在 n 超过最大 UID 时仍可能返回末封，不能让它改变翻页边界。
+              if (!Number.isSafeInteger(uid) || uid < prevUidNext || seen.has(uid)) continue;
+              seen.add(uid);
               observeUid(uid);
-              if (uid >= prevUidNext) {
-                const id = encodeMessageId(account.id, mb.uidValidity, uid);
-                if (this.cache.isArchived(id)) continue;
-                fetchedNew.push(buildCachedInput(account.id, mb.uidValidity, msg));
-              }
+              const id = encodeMessageId(account.id, mb.uidValidity, uid);
+              if (this.cache.isArchived(id)) continue;
+              fetchedNew.push(buildCachedInput(account.id, mb.uidValidity, msg));
             }
           }
 
@@ -430,9 +452,10 @@ export class MailSync {
 
         return {
           added: insertedCount,
+          flagsError,
           newIds: this.cache.filterArchived(fetchedNew.map((m) => m.id)),
         };
-      });
+      }, manual);
 
       added = outcome.added;
       newMessageIds = outcome.newIds;
@@ -449,6 +472,7 @@ export class MailSync {
         }
       }
 
+      if (manual && outcome.flagsError) return { accountId: account.id, added, error: outcome.flagsError };
       return { accountId: account.id, added };
     } catch (err) {
       const message = formatImapError(err);
@@ -510,6 +534,23 @@ export class MailSync {
     this.backgroundTasks.add(task);
   }
 
+  /** 首封立即刷新，同账号短时间内的后续命中合并刷新，不等待整批预取。 */
+  private notifyCodeUpdate(accountId: string): void {
+    const update = this.codeUpdates.get(accountId);
+    if (update) {
+      update.pending = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      const pending = this.codeUpdates.get(accountId)?.pending;
+      this.codeUpdates.delete(accountId);
+      if (pending && !this.stopped && !this.cache.isClosed) this.onSynced?.(accountId, 0);
+    }, 250);
+    timer.unref();
+    this.codeUpdates.set(accountId, { timer, pending: false });
+    this.onSynced?.(accountId, 0);
+  }
+
   private async prefetchBodiesAndEnqueueAi(account: ResolvedMailAccount, messageIds: string[]): Promise<void> {
     if (this.stopped || this.cache.isClosed) return;
 
@@ -543,6 +584,8 @@ export class MailSync {
                 contentType: a.contentType || 'application/octet-stream',
               }));
             if (this.cache.isClosed || this.cache.isArchived(item.id)) return;
+            // 写入前再核对，避免重叠预取、主题或片段已命中时重复广播。
+            const before = this.onSynced && !this.stopped ? this.cache.getMessage(item.id) : null;
             this.cache.putBody({
               id: item.id,
               accountId: account.id,
@@ -553,6 +596,9 @@ export class MailSync {
               attachments,
               fetchedAt: this.now(),
             });
+            if (before && !before.ai && !before.localCodes?.length && this.cache.getMessage(item.id)?.localCodes?.length) {
+              this.notifyCodeUpdate(account.id);
+            }
           });
         } catch {
           // 单封预取失败不影响其余邮件

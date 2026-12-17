@@ -180,6 +180,12 @@ export interface MailListError {
   message: string;
 }
 
+export interface MailSyncResponse {
+  ok: true;
+  /** 旧版即时应答不含结果 */
+  results?: { accountId: string; added: number; error?: string }[];
+}
+
 export interface MailListResponse {
   items: MailSummary[];
   total: number;

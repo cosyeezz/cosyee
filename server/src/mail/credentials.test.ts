@@ -367,11 +367,11 @@ describe('MailService：更新不重测 IMAP 与 vault 迁移', () => {
 });
 
 describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏', () => {
-  async function startTestServer() {
+  async function startTestServer(factory = makeFakeImapFactory()) {
     const dir = makeTmpDir('cosyee-mail-http-');
     const mail = new MailService({
       dataDir: path.join(dir, 'mail'),
-      factory: makeFakeImapFactory(),
+      factory,
     });
     cleanups.push(() => mail.stop());
 
@@ -471,6 +471,59 @@ describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏
 
     return { call, acc, entry, insertMock, mail, twoFa };
   }
+
+  it('关键词仅命中 IMAP 正文时，验证码筛选与缓存一致并排除垃圾和推广', async () => {
+    const categories = [null, 'notification', 'code', 'spam', 'promo', 'bill'] as const;
+    const uids = categories.map((_, i) => i + 1);
+    const { mail, acc } = await startTestServer(() => ({
+      ...makeFakeImapFactory()(),
+      mailbox: { exists: uids.length + 1, uidValidity: 1n },
+      async search() { return [...uids, 99]; },
+      async *fetch() {
+        for (const uid of [...uids, 99]) yield { uid };
+      },
+    }));
+    const cache = mail.cache!;
+    const rows = uids.map(uid => ({
+      id: `${acc.id}:1:${uid}`, accountId: acc.id, uid, uidValidity: '1',
+      subject: '本地主题', from: null, date: uid, seen: false, flagged: false, size: 1, hasAttachments: false,
+    }));
+    cache.upsertMessages(rows);
+    rows.forEach(({ id }, i) => {
+      const category = categories[i];
+      const codes = category === 'code' || category === 'bill' ? [] : [{ value: 'test' }];
+      if (!category) cache.saveLocalCodes(id, codes);
+      else cache.updateAiResult(id, {
+        category, codes, summary: '', importance: 1, facts: [], notify: false, aiAt: Date.now(),
+      });
+    });
+    const local = cache.listMessages({ accountIds: [acc.id], category: 'code', q: '本地主题', limit: 20, offset: 0 });
+    const merged = await mail.listMessages({ category: 'code', q: '仅正文命中' });
+    expect(merged.errors).toEqual([]);
+    expect(local.items.map(m => m.id)).toEqual(rows.slice(0, 3).reverse().map(m => m.id));
+    expect(merged.items.map(m => m.id)).toEqual(local.items.map(m => m.id));
+  });
+
+  it('手动收信返回各账号结果，旧请求保留即时应答', async () => {
+    const { call, mail, acc } = await startTestServer();
+    const sync = vi.spyOn(mail.sync!, 'syncNow');
+    const results = [{ accountId: acc.id, added: 0, error: '连接失败' }];
+    let finish!: () => void;
+    sync.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(results); }));
+    const legacy = await call('POST', '/api/mail/sync', { body: { accountId: acc.id } });
+    expect(legacy.json).toEqual({ ok: true });
+    expect(sync).toHaveBeenCalledWith(acc.id);
+    finish();
+    sync.mockResolvedValueOnce(results);
+    const single = await call('POST', '/api/mail/sync', { body: { account: acc.id, wait: true } });
+    expect(single.json).toEqual({ ok: true, results });
+    expect(sync).toHaveBeenLastCalledWith(acc.id);
+    const all = [...results, { accountId: 'b', added: 2 }];
+    sync.mockResolvedValueOnce(all);
+    const aggregate = await call('POST', '/api/mail/sync', { body: { wait: true } });
+    expect(aggregate.json).toEqual({ ok: true, results: all });
+    expect(sync).toHaveBeenLastCalledWith(undefined);
+  });
 
   it('reveal / fill / 2fa code 对带 x-cosyee-agent-token 或非同源返回 403', async () => {
     const { call, acc, entry } = await startTestServer();

@@ -19,7 +19,8 @@ function setup() {
     accounts: async () => [{ id: 'a', email: 'test@example.org' }],
     presets: async () => [],
     settings: async () => ({}),
-    subscribe: () => () => {},
+    subscribe: vi.fn<MailClient['subscribe']>(() => () => {}),
+    sync: vi.fn<MailClient['sync']>(),
     list: vi.fn(async () => ({ items: [item], total: 1, errors: [], unread: {}, counts: { filtered: 17 }, archivedCount: 9 })),
     message: vi.fn(async (id: string) => ({ ...item, id, text: '正文', to: [], cc: [], attachments: [
       { index: 3, filename: 'image.png', contentType: 'image/png', size: 5 },
@@ -42,7 +43,8 @@ function setup() {
       root.render(<MailTab ctx={{ ...ctx, gate: { locked, generation }, target: { tab: 'mail', seq, ...target } } as unknown as HubTabContext}
         client={client as unknown as MailClient} />);
     });
-  return { client, render };
+  const primary = () => ctx.registerActions.mock.calls.at(-1)![0].primary;
+  return { client, render, primary };
 }
 
 afterEach(() => {
@@ -50,6 +52,64 @@ afterEach(() => {
   setVaultUnlockToken('');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe('手动收信', () => {
+  it('聚合收信按当前筛选等待最新列表，推送不提前结束等待', async () => {
+    const { client, render, primary } = setup();
+    let complete!: () => void;
+    client.sync.mockImplementation(() => new Promise(resolve => {
+      complete = () => resolve({ ok: true, results: [
+        { accountId: 'a', added: 1 }, { accountId: 'b', added: 0, error: '连接失败' },
+      ] });
+    }));
+    await render(1);
+    const push = () => client.subscribe.mock.calls.at(-1)![0]({ t: 'mail.synced', accountId: 'other', added: 0 });
+    const start = primary();
+    await act(async () => { void start(); void start(); push(); });
+    expect(client.sync).toHaveBeenCalledOnce();
+    expect(client.sync).toHaveBeenCalledWith(undefined, expect.any(AbortSignal));
+    expect(primary()).toBeUndefined();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="分类"] .cz-mail-nav-row:last-child button')!.click());
+    const data = await client.list.mock.results[0].value;
+    let late!: () => void;
+    let latest!: () => void;
+    client.list.mockImplementationOnce(() => new Promise(resolve => { late = () => resolve({ ...data, items: [] }); }))
+      .mockImplementationOnce(() => new Promise(resolve => { latest = () => resolve(data); }));
+    await act(async () => complete());
+    expect(client.list).toHaveBeenLastCalledWith(expect.objectContaining({ category: 'filtered' }));
+    await act(async () => push());
+    expect(primary()).toBeUndefined();
+    await act(async () => latest());
+    expect(primary()).toBeTypeOf('function');
+    await act(async () => late());
+    expect(host.textContent).toContain('附件邮件');
+    expect(host.textContent).toContain('部分收信失败（1/2）：连接失败');
+    expect(client.list).toHaveBeenCalledTimes(5);
+  });
+
+  it('超时后允许重试，迟到的旧结果不影响下一轮', async () => {
+    const { client, render, primary } = setup();
+    await render(1);
+    vi.useFakeTimers();
+    try {
+      let late!: () => void;
+      client.sync.mockImplementationOnce(() => new Promise(resolve => {
+        late = () => resolve({ ok: true, results: [{ accountId: 'a', added: 0 }] });
+      }));
+      await act(async () => { void primary()(); });
+      await act(async () => { vi.advanceTimersByTime(30_000); });
+      expect(client.sync.mock.calls[0][1]?.aborted).toBe(true);
+      expect(host.textContent).toContain('收信超时');
+      client.sync.mockRejectedValueOnce(new Error('服务不可用'));
+      await act(async () => primary()());
+      await act(async () => late());
+      expect(host.textContent).toContain('收信失败：服务不可用');
+      expect(client.list).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('保险箱邮件', () => {

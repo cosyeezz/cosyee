@@ -11,6 +11,7 @@ import type {
   MailDigestSummary,
   MailFillField,
   MailListResponse,
+  MailSyncResponse,
   MailMessage,
   MailOAuthJob,
   MailOAuthStart,
@@ -46,7 +47,7 @@ export interface MailClient {
   setSeen(id: string, seen: boolean): Promise<unknown>;
   /** 清掉失败记录并重新投递模型整理；完成后服务端推 mail.synced */
   retriage(id: string): Promise<unknown>;
-  sync(account?: string): Promise<unknown>;
+  sync(account?: string, signal?: AbortSignal): Promise<MailSyncResponse>;
   settings(): Promise<MailSettings>;
   saveSettings(patch: MailSettingsPatch): Promise<MailSettings>;
   batch(input: MailBatchRequest): Promise<MailBatchResult>;
@@ -84,7 +85,7 @@ export const defaultClient: MailClient = {
   message: (id) => api.mailMessage(id),
   setSeen: (id, seen) => api.mailSetSeen(id, seen),
   retriage: (id) => api.mailRetriage(id),
-  sync: (account) => api.mailSync(account),
+  sync: (account, signal) => api.mailSync(account, signal),
   settings: () => api.mailSettings(),
   saveSettings: (p) => api.mailSaveSettings(p),
   batch: (i) => api.mailBatch(i),

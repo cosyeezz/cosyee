@@ -441,7 +441,16 @@ export function makeClient(scene: Scene): MailClient {
       if (s) s.seen = seen;
       return { ok: true };
     },
-    sync: async () => { await sleep(900); return { ok: true }; },
+    sync: async (account) => {
+      const targets = accounts.filter(a => !account || a.id === account);
+      await sleep(900);
+      const results = targets.map(({ id, needsReauth }) => ({
+        accountId: id,
+        added: 0,
+        error: needsReauth ? '请重新授权' : scene === 'error' && id === 'a2' ? '连接超时' : undefined,
+      }));
+      return { ok: true, results };
+    },
     settings: async () => settings,
     saveSettings: async (p) => {
       await sleep(200);

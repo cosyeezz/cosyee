@@ -23,7 +23,7 @@ import {
 } from './imap.js';
 import { MsOAuthManager } from './oauth.js';
 import { MailStore, type MailAccountStore } from './store.js';
-import { MailSync } from './sync.js';
+import { MailSync, type MailSyncResult } from './sync.js';
 import { VAULT_TYPE_MAIL, VaultMailStore } from './vaultStore.js';
 import type {
   ImapClientLike,
@@ -384,10 +384,17 @@ export class MailService {
 
   /** 立即触发同步（指定 accountId 或全部账号），等待完成 */
   async syncNow(accountId?: string): Promise<void> {
+    await this.syncWithResults(accountId);
+  }
+
+  async syncWithResults(accountId?: string): Promise<MailSyncResult[]> {
     this.ensureCache();
-    if (this._sync) {
-      await this._sync.syncNow(accountId);
-    }
+    const sync = this._sync;
+    if (!sync) throw new HttpError(503, '邮件同步不可用');
+    const results = await sync.syncNow(accountId);
+    if (sync !== this._sync) throw new HttpError(409, '邮件同步已中断');
+    if (accountId && !results.length) throw new HttpError(404, '未找到邮箱账号');
+    return results;
   }
 
   /** 获取最近 ≤10 条未过期的通知 */
@@ -850,7 +857,11 @@ export class MailService {
               if (!byId.has(item.id)) {
                 const cached = cache.getMessage(item.id);
                 if (cached) {
-                  if (matchesCategory(cached.ai?.category, query.category)) {
+                  const category = cached.ai?.category;
+                  // 与缓存的 CODE_FILTER 一致，含码邮件也可命中，但排除推广和垃圾邮件。
+                  const hasCode = query.category === 'code' && matchesCategory(category, 'all')
+                    && (cached.localCodes?.length || cached.ai?.codes.length);
+                  if (matchesCategory(category, query.category) || hasCode) {
                     byId.set(item.id, cached);
                   }
                 } else if (!query.category || query.category === 'all') {

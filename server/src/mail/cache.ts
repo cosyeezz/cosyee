@@ -24,6 +24,7 @@ import type {
   MailNoticeKind,
   MailSummary,
 } from './types.js';
+import { extractLocalCodes, htmlToPlainText } from './localCodes.js';
 import { decodeMessageId, encodeMessageId } from './imap.js';
 
 export const DEFAULT_MAX_BODY_BYTES = 300 * 1024 * 1024; // 300 MB
@@ -469,6 +470,11 @@ function rowToNotice(r: Record<string, unknown>): MailNotice {
   return out;
 }
 
+const LOCAL_BODY_PREVIEW_CHARS = 16_384;
+
+// 验证码筛选也包含尚未分类或已归入其他正常分类的含码邮件。
+const CODE_FILTER = "(category = 'code' OR ((category IS NULL OR category NOT IN ('promo', 'spam')) AND codes IS NOT NULL AND codes != '[]'))";
+
 export class MailCache {
   private readonly db: SqliteDb;
   private readonly maxBodyBytes: number;
@@ -538,8 +544,8 @@ export class MailCache {
       const stmt = this.db.prepare(
         `INSERT INTO messages (
            id, account_id, uid, uid_validity, subject, from_name, from_addr,
-           date, seen, flagged, size, has_att, snippet
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           date, seen, flagged, size, has_att, snippet, codes
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            subject = excluded.subject,
            from_name = excluded.from_name,
@@ -549,12 +555,14 @@ export class MailCache {
            flagged = excluded.flagged,
            size = excluded.size,
            has_att = excluded.has_att,
+           codes = CASE WHEN messages.category IS NULL THEN COALESCE(messages.codes, excluded.codes) ELSE messages.codes END,
            snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE messages.snippet END`,
       );
       let added = 0;
       for (const m of items) {
         if (archivedStmt.get(m.accountId, m.uidValidity, m.uid)) continue;
         const existed = Boolean(checkStmt.get(m.id));
+        const codes = extractLocalCodes(m.subject, m.snippet ?? '');
         stmt.run(
           m.id,
           m.accountId,
@@ -569,6 +577,7 @@ export class MailCache {
           m.size,
           m.hasAttachments ? 1 : 0,
           m.snippet ?? '',
+          codes.length ? JSON.stringify(codes) : null,
         );
         if (!existed) added++;
       }
@@ -734,6 +743,8 @@ export class MailCache {
     if (filter.category) {
       if (filter.category === 'all') {
         conds.push(`(category IS NULL OR category NOT IN ('promo', 'spam'))`);
+      } else if (filter.category === 'code') {
+        conds.push(CODE_FILTER);
       } else if (filter.category === 'filtered') {
         conds.push(`category IN ('promo', 'spam')`);
       } else {
@@ -772,6 +783,8 @@ export class MailCache {
     const cat = query.category ?? 'all';
     if (cat === 'all') {
       conds.push(`(category IS NULL OR category NOT IN ('promo', 'spam'))`);
+    } else if (cat === 'code') {
+      conds.push(CODE_FILTER);
     } else if (cat === 'filtered') {
       conds.push(`category IN ('promo', 'spam')`);
     } else {
@@ -800,7 +813,14 @@ export class MailCache {
       .all(...pageParams, limit, offset);
 
     return {
-      items: rows.map(rowToSummary),
+      items: rows.map((row) => {
+        const item = rowToSummary(row);
+        // 列表行只读取 ai.codes。数据库和整理队列仍以空分类表示待处理。
+        if (item.localCodes?.length) {
+          item.ai = { category: 'code', codes: item.localCodes, summary: '', facts: [], importance: 0 };
+        }
+        return item;
+      }),
       total,
     };
   }
@@ -824,7 +844,7 @@ export class MailCache {
     }
     appendSearchQueryCond(conds, params, q);
     const where = conds.length > 0 ? ` WHERE ${conds.join(' AND ')}` : '';
-    const sql = `SELECT category, COUNT(*) AS cnt FROM messages${where} GROUP BY category`;
+    const sql = `SELECT category, COUNT(*) AS cnt, COUNT(*) FILTER (WHERE ${CODE_FILTER}) AS code_count FROM messages${where} GROUP BY category`;
     const rows = this.db.prepare(sql).all(...params);
     for (const r of rows) {
       const cat = asNullableStr(r.category);
@@ -833,7 +853,8 @@ export class MailCache {
         counts.filtered += cnt;
       } else {
         counts.all += cnt;
-        if (cat === 'important' || cat === 'code' || cat === 'bill' || cat === 'subscription') {
+        counts.code += asNum(r.code_count);
+        if (cat === 'important' || cat === 'bill' || cat === 'subscription') {
           counts[cat] += cnt;
         }
       }
@@ -903,6 +924,18 @@ export class MailCache {
              bytes = excluded.bytes`,
         )
         .run(body.id, body.accountId, body.html, body.text, toJson, ccJson, attachmentsJson, body.fetchedAt, bytes);
+      // 预取逐封完成时即补识别，不等待整批正文或模型返回。
+      const row = this.db.prepare('SELECT subject, snippet, codes FROM messages WHERE id = ? AND category IS NULL').get(body.id);
+      if (row) {
+        const subject = asStr(row.subject);
+        // 已有主题或片段命中时保留首屏结果。长正文剩余部分交给后台整理时检查。
+        if (!row.codes || !extractLocalCodes(subject, asStr(row.snippet)).length) {
+          const text = body.text.slice(0, LOCAL_BODY_PREVIEW_CHARS).trim()
+            || htmlToPlainText(body.html.slice(0, LOCAL_BODY_PREVIEW_CHARS));
+          const codes = extractLocalCodes(subject, text);
+          if (codes.length) this.saveLocalCodes(body.id, codes);
+        }
+      }
       this.evictBodiesIfNeeded();
     });
   }

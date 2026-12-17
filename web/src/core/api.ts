@@ -42,7 +42,7 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
-import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailTestResult } from '@cosyee/shared';
+import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailSyncResponse, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginGroup, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
 import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
@@ -753,8 +753,9 @@ export const api = {
   /** 重要邮件通知（浮窗）：最近 ≤10 条；标已读（不传 ids = 全部） */
   mailNotices: () => req<MailNotice[]>('GET', '/api/mail/notices'),
   mailNoticesRead: (ids?: string[]) => req<{ ok: true }>('POST', '/api/mail/notices/read', ids ? { ids } : {}),
-  /** 立即同步（不等完成；完成后推送 mail.synced） */
-  mailSync: (account?: string) => req<{ ok: true }>('POST', '/api/mail/sync', account ? { account } : {}),
+  /** 等待本轮同步，期间仍接收 mail.synced 增量更新 */
+  mailSync: (account?: string, signal?: AbortSignal) =>
+    req<MailSyncResponse>('POST', '/api/mail/sync', { account, wait: true }, signal),
   mailSettings: () => req<MailSettings>('GET', '/api/mail/settings'),
   mailSaveSettings: (patch: MailSettingsPatch) => req<MailSettings>('POST', '/api/mail/settings', patch),
   /** 批量操作（归档 / 取消归档 / 标已读 / 标未读，支持 ids 或 filter + dryRun） */

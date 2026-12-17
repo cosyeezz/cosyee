@@ -101,15 +101,25 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
 
   // 解锁重试可能发生在旧标签已卸载之后，不能继续旧会话的凭据操作。
   const active = useRef(false);
+  const syncRun = useRef<{ controller: AbortController; timer: number; waitingList: boolean } | null>(null);
+  const finishSync = useCallback(() => {
+    const run = syncRun.current;
+    if (!run) return;
+    syncRun.current = null;
+    window.clearTimeout(run.timer);
+    run.controller.abort();
+    if (active.current) setSyncing(false);
+  }, []);
   useLayoutEffect(() => {
     active.current = true;
     return () => {
       active.current = false;
+      finishSync();
       reqSeq.current++;
       msgSeq.current++;
       stale.current = true;
     };
-  }, []);
+  }, [finishSync]);
   const withUnlock: typeof ctx.gate.withUnlock = useCallback(async <T>(fn: () => Promise<T>) => {
     const check = () => {
       if (!active.current) throw new DOMException('邮件已关闭', 'AbortError');
@@ -171,10 +181,12 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
         if (seq === reqSeq.current) {
           setListLoading(false);
           setMoreBusy(false);
+          // 若筛选或推送取代了本轮重读，只由最新列表请求结束等待。
+          if (syncRun.current?.waitingList) finishSync();
         }
       }
     },
-    [client, acctFilter, category, query],
+    [client, acctFilter, category, query, finishSync],
   );
 
   // 打开面板：账号、预设、设置、列表并行读；已读过的不再重复请求
@@ -211,7 +223,6 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
     () =>
       client.subscribe((m) => {
         if (m.t !== 'mail.synced') return;
-        setSyncing(false);
         const rid = retriagingRef.current;
         if (rid) {
           void client.message(rid).then(
@@ -227,12 +238,6 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
       }),
     [client],
   );
-
-  useEffect(() => {
-    if (!syncing) return;
-    const t = window.setTimeout(() => setSyncing(false), SYNC_WAIT_MS);
-    return () => window.clearTimeout(t);
-  }, [syncing]);
 
   // 搜索框停止输入 400ms 后生效
   useEffect(() => {
@@ -371,14 +376,32 @@ export function useMailData(ctx: HubTabContext, client: MailClient, initialView:
   );
 
   const syncNow = useCallback(async () => {
+    if (!active.current || syncRun.current) return;
     setSyncing(true);
+    setBatchNotice(null);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      finishSync();
+      setBatchNotice({ tone: 'err', text: '收信超时，后台可能仍在同步，请稍后重试' });
+    }, SYNC_WAIT_MS);
+    syncRun.current = { controller, timer, waitingList: false };
     try {
-      await client.sync(acctFilter || undefined);
+      const { results } = await client.sync(acctFilter || undefined, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!results?.length) throw new Error('未收到同步结果，请刷新后重试');
+      const failed = results.filter((r) => r.error);
+      if (failed.length) {
+        const prefix = failed.length === results.length ? '收信失败' : `部分收信失败（${failed.length}/${results.length}）`;
+        setBatchNotice({ tone: 'err', text: `${prefix}：${failed[0].error}` });
+      }
+      syncRun.current.waitingList = true;
+      await loadListRef.current({ quiet: true, limit: listLimit.current });
     } catch (e) {
-      setSyncing(false);
-      setListErr(errText(e));
+      if (controller.signal.aborted) return;
+      finishSync();
+      setBatchNotice({ tone: 'err', text: `收信失败：${errText(e)}` });
     }
-  }, [client, acctFilter]);
+  }, [client, acctFilter, finishSync]);
 
   const acctById = useMemo(() => new Map((accounts ?? []).map((a) => [a.id, a])), [accounts]);
   const totalUnread = useMemo(() => Object.values(list.unread).reduce((s, n) => s + n, 0), [list.unread]);

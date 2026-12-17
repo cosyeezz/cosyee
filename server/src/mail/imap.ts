@@ -443,13 +443,28 @@ export class ImapPool {
       client: ImapClientLike,
       mailbox: { exists: number; uidValidity: string; uidNext?: number; highestModseq?: string },
     ) => Promise<T>,
+    reselect = false,
   ): Promise<T> {
     const entry = await this.getConnectedEntry(account);
     const mailboxPath = account.mailbox || 'INBOX';
     let lock: { release(): void } | null = null;
     try {
+      const previous = entry.client.mailbox;
       lock = await entry.client.getMailboxLock(mailboxPath);
-      const mb = entry.client.mailbox;
+      let mb = entry.client.mailbox;
+      if (reselect) {
+        // 同名邮箱的锁会复用旧快照。mailboxOpen 即使同名也会发送 SELECT。
+        const client = entry.client as ImapClientLike & Partial<Pick<ImapFlow, 'mailboxOpen'>>;
+        if (client.mailboxOpen) {
+          mb = await client.mailboxOpen(mailboxPath);
+        } else if (mb === previous) {
+          // 仅支持加锁时直接返回新快照的简化客户端。
+          throw new Error('无法重新选择邮箱，请重试');
+        }
+        if (!mb || !mb.uidValidity || typeof mb.exists !== 'number') {
+          throw new Error('无法核实邮箱状态，请重试');
+        }
+      }
       const exists = mb && typeof mb.exists === 'number' ? mb.exists : 0;
       const uidValidity = mb && mb.uidValidity !== undefined ? String(mb.uidValidity) : '0';
       const uidNext = mb && typeof mb.uidNext === 'number' ? mb.uidNext : undefined;

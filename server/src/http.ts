@@ -910,6 +910,10 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       const rawAccount = typeof body.account === 'string' ? body.account : (typeof body.accountId === 'string' ? body.accountId : '');
       const accountId = rawAccount.trim() || undefined;
+      if (body.wait === true) {
+        const results = await svc.syncWithResults(accountId);
+        return sendJson(res, 200, { ok: true, results });
+      }
       void svc.syncNow(accountId).catch(() => {});
       return sendJson(res, 200, { ok: true });
     }
