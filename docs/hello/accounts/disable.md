@@ -22,7 +22,7 @@ paths:
   - `Accounts.resolve` 会话绑定账号已停用时回落新会话默认账号 `active`（绑定记录保留，启用后恢复）。
   - `Accounts.setDefaultAccount`（设新会话默认账号）：400「该账号已停用，先启用再使用」。
   - `/api/delegate-default-account` 与旧接口 `/api/accounts/subagent`（`setSubagentClaude`）拒绝停用账号。
-- Web：`AccountManager` 卡片加 `is-disabled`（Sidebar.css，内容变淡、按钮不变淡），隐藏委派默认相关按钮和徽标（前端待跟进：旧「切换」按钮已无对应接口）；「停用 / 启用」按钮放在「用量」之前，当前账号的「停用」禁用。`AccountMenu` 下拉可选列表（mainGroupRows、usableXxx）过滤停用账号；`useSessionAccount` 的 options / planAccounts / draftAccounts / 切换框 targets 用过滤后的 `selectable`，`labelOf` 仍用全量列表。
+- Web：`AccountManager` 卡片加 `is-disabled`（Sidebar.css，内容变淡、按钮不变淡），隐藏委派默认相关按钮和徽标（前端待跟进：旧「切换」按钮已无对应接口）；「停用 / 启用」按钮放在「用量」之后（Claude 行中间还有「续期」），当前账号的「停用」禁用。`AccountMenu` 下拉可选列表（mainGroupRows、usableXxx）过滤停用账号；`useSessionAccount` 的 options / planAccounts / draftAccounts / 切换框 targets 用过滤后的 `selectable`，`labelOf` 仍用全量列表。
 - 原则：list 不过滤停用账号，额度、探针刷新、Kiro 凭据刷新等遍历全部账号的逻辑不改；只在「选用」入口拦。
 
 ## 踩坑
