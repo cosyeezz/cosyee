@@ -33,10 +33,10 @@ paths:
 
 - 设置：`~/.cosyee/proxy/settings.json`（`proxy/settings.ts`），`mode: off|kernel|system|custom`，`gatewayPort` 首次分配后持久化，被占用时换端口并在状态里标 `portChanged`。
 - 内核冷启动等待：ProxyService 在 kernel 模式启动、Vault 切换或重新应用节点时开启共享窗口（upstreamWaitMs 默认 15 秒）。仅代理请求缺上游时挂起，所选内核端口探测通过后重新分流。已解析的本地入站拒绝连接时每 100ms 重试。超时、停内核或退出该模式时挂起请求返回 502，不回退直连。服务启动不等待内核，避免阻塞 Vault 加载。
-- 网关并发监听、系统代理读取、CONNECT、HTTP 提前断开、切上游回收隧道、出口探测取消、健康检查、关停兜底与重启 → gateway.md
-- CIDR 校验、单 IP、IPv4 映射地址、直连列表、域名分流与 dispatcher → routing.md
+- 网关并发监听、系统代理读取、CONNECT、HTTP 提前断开、拨号撤销返回 502、切上游回收隧道、出口探测取消、健康检查、关停兜底与重启 → gateway.md
+- CIDR 校验、单 IP、IPv4 映射地址、直连列表、域名分流、上游握手后复核拦截与 dispatcher → routing.md
 - 分流规则集 proxy/rules.ts 由 RulesManager 管理，存于 ~/.cosyee/proxy/rules/。Loyalsoldier 的 direct-list.txt 和 reject-list.txt 校验 release SHA256，按域名后缀或 full 精确匹配，跳过正则等不支持的规则并计数。cn.txt 校验全部 CIDR，按 IPv4/IPv6 区间二分，只匹配字面 IP，网关不为分流查询 DNS。低于 10000 条国内域名、1000 条广告或 1000 条 IP 时拒绝替换。默认启用国内域名、国内 IP 和自动更新，广告默认关闭。启动及每 30 分钟检查，满 24 小时自动刷新，开启新集时立即尝试。自动只经健康网关，手动可回退系统 HTTP 代理，禁止直连。GET /api/proxy/rules 和 POST /api/proxy/rules/update 返回 ProxyRulesView。ProxyService 将同一判定用于网关和泄露监控，规则变化后回收不再允许的直连。分流规则集不写入 NO_PROXY、dispatcher 或 Chrome bypass。
-- 内核进程、入站端口就绪、启动超时、停止重试 → kernel.md
+- 内核进程、端口就绪、启动超时、停止重试、跨内核端口归属、安装中关闭、更新失败保留旧版 → kernel.md
 - 内核 `proxy/kernel/`（P2）：
   - `subscription.ts` 解析订阅：Clash YAML、Xray JSON、分享链接列表（vless/vmess/trojan/ss/hy2/tuic，可 base64 整体编码）。格式判定 C1：Clash → mihomo；Xray JSON → xray；链接列表全部能转 Xray 则 xray，否则 mihomo；订阅 `kind` 可手动改 auto/mihomo/xray，强制的内核不支持的节点 `kernel=null`（列出但不能选）。节点 id = sha256(订阅 id + 名称 + 服务器 + 端口) 前 12 位，订阅更新后同名同地址的节点保持选中。
   - `config.ts` 生成配置：每节点一个 `127.0.0.1` HTTP 入站。mihomo 用 `listeners[{type:http,port,proxy:pN}]` + `rules: MATCH,REJECT`、无 external-controller、DoH 解析；Xray 入站 in-i → 出站 out-i，默认出站 blackhole。切节点只换网关上游端口，不重启内核。

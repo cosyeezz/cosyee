@@ -7,6 +7,7 @@ import type { ProxySettings } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pickAsset, type KernelInstall } from './install.js';
 import { KernelManager } from './manager.js';
+import * as processHelpers from './process.js';
 import { freePorts, kernelArgs, kernelEnv, type KernelLaunch, KernelProcess } from './process.js';
 import { FileSecretBackend, SubscriptionSecrets, VAULT_TYPE_PROXY_SUB } from './secrets.js';
 import type { KernelKind } from './subscription.js';
@@ -54,6 +55,9 @@ class FakeProc {
   running = false;
   get ready() {
     return this.running;
+  }
+  readyPorts() {
+    return this.ready ? this.launches.at(-1)?.ports : null;
   }
   failWith: string | null = null;
   constructor(readonly kind: KernelKind) {}
@@ -243,7 +247,8 @@ describe('KernelManager', () => {
       release();
       await start.mock.results[0]!.value;
       await Promise.resolve();
-      expect(m['ports'].size).toBe(stop ? 0 : 2);
+      expect(m['ports'].xray.size + m['ports'].mihomo.size).toBe(stop ? 0 : 2);
+      expect(m['ports'].xray.size).toBe(stop ? 0 : 1);
       expect(onChange).toHaveBeenCalledTimes(stop ? 0 : 1);
     } finally {
       release();
@@ -300,6 +305,59 @@ describe('KernelManager', () => {
     await expect(t.m.select(v.nodes.find((n) => n.name === 'TR')!.id)).rejects.toThrow('不被');
   });
 
+  it.each(['xray', 'mihomo'] as const)('isolates ports while migrating from %s', async from => {
+    const to = from === 'xray' ? 'mihomo' : 'xray';
+    const t = setup();
+    const allocate = vi.spyOn(processHelpers, 'freePorts')
+      .mockResolvedValueOnce([11000]).mockResolvedValueOnce([11003]).mockResolvedValue([11001, 11002]);
+    const a = await t.m.addSubscription({ content: VLESS('A', 'a.example.com'), kind: from });
+    await t.m.addSubscription({ content: VLESS('B', 'b.example.com'), kind: to });
+    await vi.waitFor(() => expect(t.procs[to].ready).toBe(true));
+    const id = t.kernel().selected!;
+    const old = t.m.upstream().upstream!.port;
+    const probe = vi.fn(async () => 10);
+    t.m['deps'].delayProbe = probe;
+    let published = t.m.upstream().upstream;
+    t.onChange.mockImplementation(() => { published = t.m.upstream().upstream; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const target = t.procs[to];
+    const start = target.start.bind(target);
+    const launch = vi.spyOn(target, 'start').mockImplementation(async l => {
+      await gate;
+      await start(l);
+    });
+    const shutdown = t.procs[from].shutdown.bind(t.procs[from]);
+    const stop = vi.spyOn(t.procs[from], 'shutdown').mockImplementation(async () => {
+      await gate;
+      await shutdown();
+    });
+    const pending = t.m.patchSubscription(a.id, { kind: to });
+    try {
+      await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce());
+      expect(stop).not.toHaveBeenCalled();
+      expect(target.ready).toBe(true); // 仍只有 B 的入站
+      expect(t.m.selectedReady()).toBe(false);
+      expect(t.m.upstream().upstream).toBeNull();
+      expect(published).toBeNull();
+      expect(t.m.view().nodes[0]?.localPort).toBeNull();
+      await t.m.testDelays([id]);
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await pending;
+      allocate.mockRestore();
+    }
+    expect(stop).toHaveBeenCalledOnce();
+    expect(launch.mock.calls[0]![0].ports).not.toContain(old);
+    expect(t.m.upstream().upstream?.port).toBe(11001);
+    expect(published?.port).toBe(11001);
+    expect(t.m.selectedReady()).toBe(true);
+    await t.m.select(t.m.view().nodes[1]!.id);
+    expect(t.m.upstream().upstream?.port).toBe(11002);
+    expect(launch).toHaveBeenCalledOnce();
+  });
+
   it('hides live but unready ports from routing, views and delay probes', async () => {
     const t = setup();
     await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
@@ -310,6 +368,32 @@ describe('KernelManager', () => {
     expect(t.m.view().nodes[0]).toMatchObject({ localPort: null, delayMs: null });
     expect(t.m.view().nodes[0]?.testedAt).toBeUndefined();
     expect(t.m.pids()).toEqual([4242]);
+  });
+
+  it.each([false, true])('checks kernel mode after installation (active=%s)', async active => {
+    const opts = { active: true };
+    const t = setup(opts);
+    await t.m.addSubscription({ content: TROJAN_INSECURE });
+    t.installs.xray.isInstalled = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const install = vi.spyOn(t.installs.xray, 'install').mockImplementation(async () => {
+      await gate;
+      t.installs.xray.isInstalled = true;
+    });
+    const start = vi.spyOn(t.procs.xray, 'start');
+    const pending = t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+    opts.active = active;
+    const reapplied = !active ? t.m.apply() : undefined;
+    release();
+    await pending;
+    await reapplied;
+    if (active) await vi.waitFor(() => expect(t.procs.xray.ready).toBe(true));
+    expect(start).toHaveBeenCalledTimes(active ? 1 : 0);
+    expect(t.procs.mihomo.running).toBe(active);
+    expect(t.procs.xray.ready).toBe(active);
+    expect(t.m.view().nodes[1]?.localPort).toBe(active ? t.procs.xray.launches[0]!.ports[0] : null);
   });
 
   it('does not resume an apply after stop during installation', async () => {
@@ -384,6 +468,41 @@ describe('KernelManager', () => {
     t.m.resume();
     await t.m.apply();
     expect(t.m.pids()).toEqual([4242]);
+  });
+
+  it.each([false, true])('rechecks replacement after the old child closes (active=%s)', async active => {
+    const opts = { active: true };
+    const t = setup(opts);
+    let stopping!: () => void;
+    const waiting = new Promise<void>(resolve => { stopping = resolve; });
+    const old = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: stopping });
+    const next = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: (): void => { next.emit('close', 0, null); } });
+    const spawnFn = vi.fn(() => next).mockReturnValueOnce(old);
+    const onReady = vi.fn(() => t.m.upstream().upstream?.port);
+    t.m.procs.xray = new KernelProcess('xray', {
+      runDir: os.tmpdir, spawnFn: spawnFn as unknown as typeof spawn, probe: async () => true, onReady,
+    });
+    await t.m.addSubscription({ content: VLESS('HK', 'hk.example.com') });
+    const replacing = t.m.addSubscription({ content: VLESS('JP', 'jp.example.com') });
+    await waiting;
+    expect(t.m.upstream().upstream).toBeNull();
+    spawnFn.mockClear();
+    onReady.mockClear();
+    opts.active = active;
+    const off = active ? undefined : t.m.apply();
+    old.emit('close', 0, null);
+    await Promise.all([replacing, off]);
+    expect({ starts: spawnFn.mock.calls.length, ready: onReady.mock.calls.length }).toEqual(
+      active ? { starts: 1, ready: 1 } : { starts: 0, ready: 0 },
+    );
+    if (active) {
+      expect(onReady).toHaveReturnedWith(expect.any(Number));
+      expect(t.m.upstream().upstream?.port).toBe(onReady.mock.results[0]!.value);
+    } else {
+      expect(t.m.upstream().upstream).toBeNull();
+      expect(t.m.view().nodes.every(n => n.localPort === null)).toBe(true);
+    }
+    await t.m.stop();
   });
 
   it('drops the shutdown timeout from the view on late close after leaving kernel mode', async () => {

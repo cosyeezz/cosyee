@@ -96,6 +96,23 @@ it('retains a stuck child, rejects replacement and retries stop before allowing 
   expect(proc.state().error).toBeUndefined();
 });
 
+it('starts a replacement once when a new caller still needs it while the old child is stopping', async () => {
+  const { proc, children } = setup();
+  await proc.start(launch);
+  const replacement = { ...launch, config: 'changed' };
+  let needed = true;
+  const first = proc.start(replacement, () => needed);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(killTree).toHaveBeenCalledWith(101);
+  needed = false;
+  const second = proc.start(replacement, () => true);
+  expect(second).toBe(first);
+  children[0]!.emit('close', 0, null);
+  await expect(second).resolves.toBeUndefined();
+  expect(proc.ready).toBe(true);
+  expect(children).toHaveLength(2);
+});
+
 it('cancels active and queued starts, shares stop and ignores late probe success', async () => {
   const { proc, probe, children, onReady } = setup();
   probe.mockImplementation(async () => new Promise(resolve => setTimeout(() => resolve(true), 500)));

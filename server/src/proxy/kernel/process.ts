@@ -79,7 +79,7 @@ function portOpen(port: number, timeoutMs = 800): Promise<boolean> {
 export class KernelProcess {
   private proc: ChildProcess | null = null;
   private launch: KernelLaunch | null = null;
-  private starting: { launch: KernelLaunch; generation: number; task: Promise<void> } | null = null;
+  private starting: { launch: KernelLaunch; generation: number; needed: Array<(() => boolean) | undefined>; task: Promise<void | 'cancelled'> } | null = null;
   private generation = 0;
   private stopping = false;
   private closing: Promise<void> | null = null;
@@ -130,23 +130,26 @@ export class KernelProcess {
   }
 
   /** 串行检查配置，外部 stop 使已排队的启动一起失效。 */
-  start(launch: KernelLaunch): Promise<void> {
+  start(launch: KernelLaunch, stillNeeded?: () => boolean): Promise<void | 'cancelled'> {
     const generation = this.generation;
     const previous = this.starting;
     if (previous?.generation === generation && previous.launch.config === launch.config && previous.launch.bin === launch.bin) {
+      previous.needed.push(stillNeeded);
       return previous.task;
     }
+    const needed = [stillNeeded];
     const task = (async () => {
       if (previous) await previous.task.catch(() => undefined);
       if (generation !== this.generation) throw new Error('内核启动已取消');
       if (this.ready && this.launch?.config === launch.config && this.launch.bin === launch.bin) return;
       await this.terminate();
       if (generation !== this.generation) throw new Error('内核启动已取消');
+      if (needed.every(f => f && !f())) return 'cancelled' as const;
       await this.doStart(launch);
     })().finally(() => {
       if (this.starting?.task === task) this.starting = null;
     });
-    this.starting = { launch, generation, task };
+    this.starting = { launch, generation, needed, task };
     return task;
   }
 

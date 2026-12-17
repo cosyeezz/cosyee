@@ -137,12 +137,15 @@ describe('会话配置持久化与下发', () => {
 });
 
 describe('state.json 清洗', () => {
-  it('未知引擎配置旁路持久化，保存其它会话后仍保留并可显式删除', async () => {
-    const f = path.join(tmp, 'unknown-engine.json');
+  it.each(['sonnet', 'provider/model'])('未知引擎配置旁路持久化，保存其它会话后仍保留并可显式删除（%s）', async (model) => {
+    const f = path.join(tmp, `unknown-engine-${model.replace('/', '-')}.json`);
+    const config = { engine: 'future', model, effort: 'medium', ultracode: true, permissionMode: 'plan' };
     fs.writeFileSync(f, JSON.stringify({ sessionConfigs: {
-      [A]: { engine: 'future', model: 'provider/model', effort: 'medium', nativeId: 'must-not-enter-config' },
+      [A]: { ...config, nativeId: 'must-not-enter-config' },
+      [B]: { model: 'sonnet', effort: 'medium' },
     } }));
     const store = new StateStore(f);
+    expect(store.state.sessionConfigs[B]).toEqual({ model: 'sonnet', effort: 'medium' });
     expect(store.state.sessionConfigs[A]).toBeUndefined();
     store.state.sessionConfigs[B] = { model: 'sonnet', effort: 'low' };
     store.save();
@@ -150,7 +153,7 @@ describe('state.json 清洗', () => {
     const reloaded = new StateStore(f);
     expect(reloaded.state.sessionConfigs[A]).toBeUndefined();
     expect(reloaded.state.sessionConfigs[B]).toEqual({ model: 'sonnet', effort: 'low' });
-    expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toMatchObject({ engine: 'future', model: 'provider/model' });
+    expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toEqual(config);
     expect(reloaded.clearSessionState(A)).toBe(true);
     await reloaded.idle();
     expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toBeUndefined();

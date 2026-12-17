@@ -1093,6 +1093,111 @@ describe('设置与服务', () => {
     }
   });
 
+  it.each(['switch', 'off', 'direct'] as const)('在线 GET 拨号撤销 %s 返回 502，不重放', async kind => {
+    const upstream = http.createServer();
+    const fresh = fakeUpstream();
+    const org = origin();
+    const started = deferred<void>();
+    const direct = vi.fn((_host: string, _port: number, _timeout?: number, signal?: AbortSignal) =>
+      new Promise<net.Socket>((_, reject) => {
+        signal!.addEventListener('abort', () => reject(new Error('直连取消')), { once: true });
+        started.resolve();
+      }));
+    const data = vi.fn();
+    upstream.on('connect', (_, s) => {
+      s.on('data', data);
+      s.on('end', () => s.destroy());
+      started.resolve();
+    });
+    const svc = new ProxyService({
+      store: new ProxySettingsStore(path.join(dir, 'settings.json')), timers: false, applyGlobals: false,
+      probe204: async () => true, probeExit: async () => rt().exit!,
+      gateway: route => new ProxyGateway({ route, connectDirect: direct }),
+    });
+    const clients: net.Socket[] = [];
+    try {
+      const target = 'example.test:' + await listen(org.srv);
+      const customUrl = 'http://127.0.0.1:' + await listen(upstream);
+      const next = 'http://127.0.0.1:' + await listen(fresh.srv);
+      await svc.start();
+      await svc.update({ mode: 'custom', customUrl, directDomains: kind === 'direct' ? ['example.test'] : [] });
+      const get = (path: string) => {
+        const client = net.connect(svc.status().gatewayPort!, '127.0.0.1');
+        clients.push(client);
+        let reply = '';
+        client.on('data', chunk => { reply += chunk; });
+        client.write('GET http://' + target + path + ' HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+        return () => reply;
+      };
+      const old = get('/old');
+      await started.promise;
+      if (kind === 'switch') await svc.update({ customUrl: next });
+      else if (kind === 'off') await svc.update({ mode: 'off' });
+      else await svc.update({ directDomains: [] });
+      await vi.waitFor(() => expect(old()).toMatch(/^HTTP\/1\.1 502/), { timeout: 2000 });
+      if (kind === 'switch') {
+        const reply = get('/new');
+        await vi.waitFor(() => expect(reply()).toContain('origin-ok'));
+        expect(fresh.seen).toEqual([target]);
+        expect(org.hits).toEqual([target + '/new']);
+      }
+      expect(data).not.toHaveBeenCalled();
+      expect(direct).toHaveBeenCalledTimes(kind === 'direct' ? 1 : 0);
+    } finally {
+      for (const client of clients) client.destroy();
+      await svc.stop();
+      await Promise.all([upstream, fresh.srv, org.srv].map(closeSrv));
+    }
+  });
+
+  it.each(['example.test', 'other.test'])('上游握手期间新增拦截 %s，转发前复核', async domain => {
+    const upstream = http.createServer();
+    const received = vi.fn();
+    upstream.on('connect', (_, s) => {
+      s.on('end', () => s.destroy());
+      s.on('data', chunk => { received(chunk); s.write(chunk); });
+    });
+    const svc = new ProxyService({
+      store: new ProxySettingsStore(path.join(dir, 'settings.json')), timers: false, applyGlobals: false,
+      probe204: async () => true, probeExit: async () => rt().exit!,
+    });
+    const clients: net.Socket[] = [];
+    const connect = () => {
+      const client = net.connect(svc.status().gatewayPort!, '127.0.0.1');
+      clients.push(client);
+      let reply = '';
+      client.on('data', chunk => { reply += chunk; });
+      client.write('CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\nping');
+      return () => reply;
+    };
+    try {
+      await svc.start();
+      await svc.update({ mode: 'custom', customUrl: 'http://127.0.0.1:' + await listen(upstream) });
+      const handshake = once(upstream, 'connect');
+      const old = connect();
+      const [, peer] = await handshake;
+      await svc.update({ blockDomains: [domain] });
+      if (domain === 'example.test') {
+        const fresh = connect();
+        await vi.waitFor(() => expect(fresh()).toMatch(/^HTTP\/1\.1 403/));
+      }
+      peer.write('HTTP/1.1 200 OK\r\n\r\n');
+      await vi.waitFor(() => expect(old()).toContain('\r\n\r\n'));
+      if (domain === 'example.test') {
+        expect(old()).toMatch(/^HTTP\/1\.1 403/);
+        await vi.waitFor(() => expect(peer.closed).toBe(true));
+        expect(received).not.toHaveBeenCalled();
+      } else {
+        expect(old()).toMatch(/^HTTP\/1\.1 200/);
+        await vi.waitFor(() => expect(old()).toContain('ping'));
+      }
+    } finally {
+      for (const client of clients) client.destroy();
+      await svc.stop();
+      await closeSrv(upstream);
+    }
+  });
+
   it.each(['exit', 'http'] as const)('握手中取消 %s 不再直连或转发，临时 socket 全部释放', async kind => {
     const store = new ProxySettingsStore(path.join(dir, 'settings.json'));
     const upstream = http.createServer();

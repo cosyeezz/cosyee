@@ -23,5 +23,6 @@ paths:
 
 ## 踩坑
 
+- 切换上游、切 off 或移除直连项会取消在途拨号。absolute-form GET 仍在线时返回 502，不能仅凭取消信号跳过响应。只有下游已断开才省略回包，旧请求不改道、不重放。
 - 切换自定义上游、系统代理或内核节点后，客户端仍可能复用旧隧道。ProxyGateway.open 统一登记 CONNECT 和 absolute-form 的代理连接。revokeUpstream 取消拨号与握手，销毁已连接的上游 socket，中断已开始的 HTTP 响应。合法直连由 revokeDisallowedDirect 单独判断。切 off 后监听端口仍可直连。
 - describeUpstream 隐去认证信息，相同显示地址也可能换了身份。ProxyService 比较完整上游，切换时 resetUpstreamState 清空出口和健康。TCP、204、出口探测和内核检查清理都核对 upstreamGeneration，防止迟到结果覆盖新状态或清除新任务。同代 refreshExit 共享进行中的 Promise。

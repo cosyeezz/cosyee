@@ -5,6 +5,7 @@ paths:
   - server/src/engine/validate.ts
   - server/src/claude/manager.ts
   - server/src/workspaces.ts
+  - server/src/sessionConfig.test.ts
   - server/src/http.ts
 ---
 
@@ -12,6 +13,7 @@ paths:
 
 以下路径相对 server/src。
 
+- workspaces.ts 加载 sessionConfigs 时，显式字符串引擎未通过 isEngineId 就先分流。即使模型名是 sonnet，也只把模型非空、effort 合法的配置放入 unknownSessionConfigs，保留 engine、model、effort 和有效的 ultracode、permissionMode。保存其他会话时合回磁盘 sessionConfigs，显式清除该会话时一并删除。
 - SessionEngines 按宿主会话 id 原子保存 `{engine, accountId?, nativeId?}`。默认文件为 `~/.cosyee/session-engines.json`，随 cosyeeHome 变化。get 仅在缺项时返回 claude。遇到当前版本不支持的引擎字符串，has 仍为真，get 和落盘保留原 engine、accountId、nativeId。requireKnownBinding 在执行前用 isEngineId 收窄类型，未知绑定在解析账号前报错。
 - server.ts 的 configs.set 先用 knownEngineId 检查绑定，未知时保留原配置。去重比较引擎时将缺省值视为 claude。会话额度查询先检查持久化绑定，未知时直接返回 null，即使请求显式指定引擎或账号也不查询凭据或调用 CLI。
 - 草稿创建、WS config 与首条 send 都经过 Manager.validateSessionConfig（claude/manager.ts:3644、claude/manager.ts:1558、claude/manager.ts:2136）。省略 engine 沿用绑定。只允许尚无绑定、正式 runner、档案绑定和历史的草稿改引擎。非 Claude 草稿校验后写账号，已有 nativeId 或档案绑定时不能借草稿改账号（claude/manager.ts:3650）。

@@ -994,13 +994,15 @@ function sanitize(raw: unknown): PersistedState {
     for (const [sid, v] of Object.entries(o.sessionConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
-      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
-      if (typeof c.model !== 'string' || !(engine ? c.model.trim() : MODEL_ID_RE.test(c.model)) || !EFFORT_IDS.includes(c.effort as Effort)) {
-        if (typeof c.engine === 'string' && c.engine !== 'claude' && typeof c.model === 'string' && c.model.trim() && EFFORT_IDS.includes(c.effort as Effort)) {
+      if (typeof c.model !== 'string' || !EFFORT_IDS.includes(c.effort as Effort)) continue;
+      if (typeof c.engine === 'string' && !isEngineId(c.engine)) {
+        if (c.model.trim()) {
           (s.unknownSessionConfigs ??= {})[sid] = { engine: c.engine, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
         }
         continue;
       }
+      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
+      if (!(engine ? c.model.trim() : MODEL_ID_RE.test(c.model))) continue;
       s.sessionConfigs[sid] = {
         ...(engine ? { engine } : {}),
         model: c.model,

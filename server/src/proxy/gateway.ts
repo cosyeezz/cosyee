@@ -229,6 +229,13 @@ export class ProxyGateway {
         sock.destroy();
         throw new Error('上游已切换');
       }
+      // 握手期间规则可能变化。只复核拦截，不改道或重放。
+      try {
+        this.decide(this.deps.route(), host, upstreamOnly);
+      } catch (e) {
+        sock.destroy();
+        throw e;
+      }
       this.proxied.add(sock);
       sock.once('close', () => this.proxied.delete(sock));
       return sock;
@@ -316,7 +323,8 @@ export class ProxyGateway {
     try {
       sock = await this.open(host, port, false, controller);
     } catch (e) {
-      if (res.destroyed || controller.signal.aborted) return;
+      // 切换上游或撤销直连也会取消拨号，在线客户端仍需收到响应。
+      if (res.destroyed || req.socket.destroyed) return;
       if (e instanceof Blocked) return fail(403, e.message);
       return fail(502, `${UNREACHABLE_PREFIX}: ${(e as Error).message}`);
     } finally {

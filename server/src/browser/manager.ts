@@ -908,7 +908,7 @@ export class BrowserSession {
     const info = browserCallerInfo(caller);
     if (info?.kind !== 'session' || !info.sessionId) throw new HttpError(403, '只能接管主会话的页签');
     if (this.pausedTargets.has(targetId)) return;
-    await this.setOwner('user', targetId);
+    await this.setOwner('user', targetId, 'card');
     const card = this.opts.cards?.list(info.sessionId).reverse().find(c =>
       c.profile === this.opts.profileId && c.targetId === targetId);
     if (card) this.opts.cards?.markUser(card, 'user');
@@ -924,25 +924,30 @@ export class BrowserSession {
     }
     if (this.pausedTargets.has(tid)) throw new HttpError(409, USER_CONTROL_BUSY);
     const card = this.touchCard(info.sessionId, tid, Date.now());
-    await this.setOwner('user', tid);
+    await this.setOwner('user', tid, 'card');
     if (card) this.opts.cards?.markUser(card, 'ai', steps);
   }
 
   /** 按页签切换操作权（user = 我来操作/暂停该页签；ai = 交还）；targetId 缺省为面板当前查看的页签 */
-  async setOwner(owner: BrowserOwner, targetId?: string): Promise<void> {
+  async setOwner(owner: BrowserOwner, targetId?: string, source: 'panel' | 'card' = 'panel'): Promise<void> {
     const tid = targetId === undefined ? this.viewingTargetId() : targetId.trim();
     if (targetId !== undefined && !tid) throw new HttpError(400, '请选择标签页');
     if (owner === 'user') {
       if (!tid) return;
-      if (this.pausedTargets.has(tid)) return;
-      if (tid === this.chrome.keepaliveTargetId() || isBackgroundTarget(tid)) throw new HttpError(404, '标签页不存在');
-      if (!this.ownership.hasSeen(tid) && this.viewingTargetId() !== tid &&
-          (!this.chrome.running() || !(await this.readPageTargets()).some(t => t.targetId === tid))) {
-        throw new HttpError(404, '标签页不存在');
+      const paused = this.pausedTargets.has(tid);
+      if (!paused) {
+        if (tid === this.chrome.keepaliveTargetId() || isBackgroundTarget(tid)) throw new HttpError(404, '标签页不存在');
+        if (!this.ownership.hasSeen(tid) && this.viewingTargetId() !== tid &&
+            (!this.chrome.running() || !(await this.readPageTargets()).some(t => t.targetId === tid))) {
+          throw new HttpError(404, '标签页不存在');
+        }
       }
-      this.ownership.pause(tid);
-      this.ownership.saveSync();
-      this.stopOverlay(tid);
+      const saved = this.ownership.savePauseSync(tid);
+      if (!paused) {
+        this.stopOverlay(tid);
+        this.onControlChanged();
+      }
+      if (!saved && source === 'panel') throw new HttpError(500, '当前已暂停，但未能保存暂停状态，请重试');
     } else {
       if (!tid) throw new HttpError(400, '请选择要继续的标签页');
       const version = this.pausedTargets.get(tid);
@@ -976,7 +981,11 @@ export class BrowserSession {
       }
       this.ownership.saveSync();
       this.wakePauseWaiters();
+      this.onControlChanged();
     }
+  }
+
+  private onControlChanged(): void {
     this.broadcastState();
     this.broadcastTabs();
     this.touchIdle();

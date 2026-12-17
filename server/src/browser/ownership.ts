@@ -73,6 +73,7 @@ export class TabOwnership {
   private current = new Map<string, string>();
   private sessionUrls = new Map<string, RestoreTab[]>();
   readonly paused = new Map<string, symbol>();
+  private readonly unsavedPauses = new Map<string, symbol>();
   /** 已经见过的 targetId 集合：弹窗继承只作用于从未见过的 targetId，避免移交后被轮询误判回原主人 */
   private seen = new Map<string, number>();
   private revision = 0;
@@ -106,6 +107,19 @@ export class TabOwnership {
   pause(targetId: string): void {
     this.seen.set(targetId, ++this.revision);
     this.paused.set(targetId, Symbol());
+  }
+
+  /** 重试只补写失败的暂停代次，保留继续操作正在核对的代次。 */
+  savePauseSync(targetId: string): boolean {
+    const version = this.paused.get(targetId);
+    if (version && this.unsavedPauses.get(targetId) !== version) return true;
+    if (!version) this.pause(targetId);
+    if (this.saveSync()) return true;
+    for (const [id, pending] of this.unsavedPauses) {
+      if (this.paused.get(id) !== pending) this.unsavedPauses.delete(id);
+    }
+    this.unsavedPauses.set(targetId, this.paused.get(targetId)!);
+    return false;
   }
 
   /** 标记页签已见过（不改变归属）；已见过的页签后续不再触发按 openerId 继承 */
@@ -597,12 +611,12 @@ export class TabOwnership {
   }
 
   /** 立即原子落盘（0600 权限，先写临时文件再 rename） */
-  saveSync(): void {
+  saveSync(): boolean {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    if (!this.filePath) return;
+    if (!this.filePath) return true;
     const data: PersistedOwners = {
       chromeInstance: this.chromeInstanceId,
       paused: [...this.paused.keys()],
@@ -612,12 +626,17 @@ export class TabOwnership {
         [caller, tabs.map(t => t.paused === undefined ? t.url : t)])),
       seen: [...this.seen.keys()],
     };
+    const tmp = `${this.filePath}.${process.pid}.${++tmpSeq}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-      const tmp = `${this.filePath}.${process.pid}.${++tmpSeq}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, this.filePath);
-    } catch { /* 写盘失败不影响运行 */ }
+      this.unsavedPauses.clear();
+      return true;
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* 尽力清理临时文件 */ }
+      return false;
+    }
   }
 
   /** 若有待写盘的防抖任务，立即刷盘 */

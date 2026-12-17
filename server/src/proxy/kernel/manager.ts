@@ -52,7 +52,7 @@ export class KernelManager {
   readonly installs: Record<KernelKind, KernelInstall>;
   readonly procs: Record<KernelKind, KernelProcess>;
   private readonly subs = new Map<string, SubRuntime>();
-  private ports = new Map<string, number>();
+  private readonly ports: Record<KernelKind, Map<string, number>> = { mihomo: new Map(), xray: new Map() };
   private readonly delays = new Map<string, { ms: number | null; error?: string; at: number }>();
   private applying: Promise<void> | null = null;
   private stopped = false;
@@ -113,19 +113,18 @@ export class KernelManager {
     return all.find((n) => n.node.id === sel) ?? null;
   }
 
-  private portReady(kind: KernelKind, port: number | undefined): port is number {
-    if (!port) return false;
+  private readyPort(kind: KernelKind | null, id: string): number | undefined {
+    if (!kind) return undefined;
     const proc = this.procs[kind];
-    // 端口必须属于进程当前真正就绪的那次 launch；旧一轮探测完成时不能发布新一轮尚未就绪的端口。
-    // 测试替身可能只 mock ready 而没有 readyPorts，此时退回 ready 判断。
-    const readyPorts = typeof proc.readyPorts === 'function' ? proc.readyPorts() : undefined;
-    if (readyPorts === undefined) return proc.ready;
-    return proc.ready && readyPorts !== null && readyPorts.includes(port);
+    const port = this.ports[kind].get(id);
+    if (!proc.ready || port === undefined) return undefined;
+    const readyPorts = proc.readyPorts?.();
+    return readyPorts === undefined || readyPorts?.includes(port) ? port : undefined;
   }
 
   selectedReady(): boolean {
     const sel = this.selectedNode();
-    return !!sel?.kernel && this.portReady(sel.kernel, this.ports.get(sel.node.id));
+    return !!sel && this.readyPort(sel.kernel, sel.node.id) !== undefined;
   }
 
   /** kernel 模式的上游：所选节点的本地端口 */
@@ -138,8 +137,8 @@ export class KernelManager {
     const inst = this.installs[sel.kernel].status();
     if (!inst.installed) return { upstream: null, error: inst.installing ? `正在下载 ${sel.kernel} 内核` : (inst.error ? `${sel.kernel} 内核下载失败：${inst.error}` : `${sel.kernel} 内核未安装`) };
     const ps = this.procs[sel.kernel].state();
-    const port = this.ports.get(sel.node.id);
-    if (!this.portReady(sel.kernel, port)) return { upstream: null, error: ps.error ?? this.kernelErrors[sel.kernel] ?? `${sel.kernel} 内核${ps.running ? '未就绪' : '未运行'}` };
+    const port = this.readyPort(sel.kernel, sel.node.id);
+    if (!port) return { upstream: null, error: ps.error ?? this.kernelErrors[sel.kernel] ?? `${sel.kernel} 内核${ps.running ? '未就绪' : '未运行'}` };
     return { upstream: { kind: 'http', host: '127.0.0.1', port } };
   }
 
@@ -166,21 +165,28 @@ export class KernelManager {
 
   private async doApply(epoch: number): Promise<void> {
     this.ensureSelection();
-    if (this.deps.active() && this.selectedNode()?.kernel) this.deps.onStarting?.();
+    const active = this.deps.active();
+    if (active && this.selectedNode()?.kernel) this.deps.onStarting?.();
     const groups: Record<KernelKind, KernelNode[]> = { mihomo: [], xray: [] };
-    if (this.deps.active()) for (const { node, kernel } of this.allNodes()) if (kernel) groups[kernel].push(node);
+    if (active) for (const { node, kernel } of this.allNodes()) if (kernel) groups[kernel].push(node);
     const selected = this.selectedNode()?.kernel;
     const primary = selected && groups[selected].length ? selected : KINDS[0]!;
     const gen = ++this.applyGen;
-    const stale = () => epoch !== this.stopEpoch || gen !== this.applyGen;
-    const previous = this.ports;
-    this.ports = new Map();
+    const stale = () => {
+      if (epoch !== this.stopEpoch || gen !== this.applyGen) return true;
+      if (active !== this.deps.active()) {
+        if (this.applying) this.reapply = true;
+        return true;
+      }
+      return this.reapply;
+    };
     const launch = async (kind: KernelKind) => {
       if (stale()) return;
       const nodes = groups[kind];
       try {
         if (!nodes.length) {
           delete this.kernelErrors[kind];
+          this.ports[kind].clear();
           await this.procs[kind].shutdown();
           return;
         }
@@ -193,14 +199,19 @@ export class KernelManager {
         }
         // 端口尽量沿用，内核配置不变时不重启
         const proc = this.procs[kind];
-        const reuse = (proc.ready || proc.startingUp) && nodes.every((n) => previous.has(n.id));
-        const list = reuse ? nodes.map((n) => previous.get(n.id)!) : await freePorts(nodes.length);
+        const current = this.ports[kind];
+        const reuse = (proc.ready || proc.startingUp) && nodes.every((n) => current.has(n.id));
+        const list = reuse ? nodes.map((n) => current.get(n.id)!) : await freePorts(nodes.length);
         if (stale()) return;
         const ported: PortedNode[] = nodes.map((node, i) => ({ node, port: list[i]! }));
         const config = kind === 'mihomo' ? mihomoConfig(ported) : xrayConfig(ported);
-        // 退避重启沿用同一份配置且不会再走 apply。先登记端口，发布仍由 ready 把关。
-        for (const p of ported) this.ports.set(p.node.id, p.port);
-        await proc.start({ bin: inst.binPath(), config, ports: list });
+        // 退避重启不会再走 apply，先登记端口，由 readyPort 校验就绪状态。
+        const next = new Map(ported.map(p => [p.node.id, p.port]));
+        this.ports[kind] = next;
+        if (await proc.start({ bin: inst.binPath(), config, ports: list }, () => !stale()) === 'cancelled') {
+          if (this.ports[kind] === next) next.clear();
+          return;
+        }
         if (stale()) return;
         delete this.kernelErrors[kind];
       } catch (e) {
@@ -302,7 +313,11 @@ export class KernelManager {
       p.kind = patch.kind;
     }
     this.patchMeta(id, p);
-    if (p.kind !== undefined) await this.apply();
+    if (p.kind !== undefined) {
+      // 网关缓存了上游，不能等迁移完成才撤下旧端口。
+      if (!this.stopped && this.deps.active() && !this.selectedReady()) this.deps.onChange();
+      await this.apply();
+    }
   }
 
   async removeSubscription(id: string): Promise<void> {
@@ -330,8 +345,8 @@ export class KernelManager {
     const worker = async () => {
       while (i < targets.length) {
         const { node: { id }, kernel } = targets[i++]!;
-        const port = this.ports.get(id);
-        if (!kernel || !this.portReady(kernel, port)) continue;
+        const port = this.readyPort(kernel, id);
+        if (!port) continue;
         try {
           this.delays.set(id, { ms: await probe(port), at: Date.now() });
         } catch (e) {
@@ -415,7 +430,7 @@ export class KernelManager {
         server: node.server,
         port: node.port,
         kernel,
-        localPort: kernel && this.portReady(kernel, this.ports.get(node.id)) ? this.ports.get(node.id)! : null,
+        localPort: this.readyPort(kernel, node.id) ?? null,
         delayMs: d?.ms ?? null,
         ...(d?.error ? { delayError: d.error } : {}),
         ...(d ? { testedAt: d.at } : {}),
@@ -433,7 +448,7 @@ export class KernelManager {
     this.stopped = true;
     this.stopEpoch++;
     this.reapply = false;
-    this.ports.clear();
+    for (const kind of KINDS) this.ports[kind].clear();
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     this.refreshTimer = null;
   }

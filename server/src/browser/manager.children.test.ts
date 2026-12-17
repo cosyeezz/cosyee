@@ -552,6 +552,70 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     return s;
   }
 
+  it('手动暂停落盘失败仍阻断 AI，重试补写后同实例重启仍需显式继续', async () => {
+    const { s } = makeManager();
+    const file = path.join(dir, 'owners', 'default.json');
+    s.ownership.bindChromeInstance('same');
+    s.ownership.claim(OTHER_CHILD, sessionCallerOf('retry'), 'https://other.test');
+    async function connectPanel(session: typeof s) {
+      vi.spyOn(session, 'ensureStarted').mockResolvedValue();
+      vi.spyOn(session.cast, 'setTarget').mockResolvedValue();
+      const client = Object.assign(new EventEmitter(), {
+        readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn(),
+      });
+      await (session as unknown as { refreshChildren(): Promise<void> }).refreshChildren();
+      await session.attach(client as unknown as WebSocket, 'full', 'retry');
+      expect(session.viewingTargetId()).toBe(OTHER_CHILD);
+      client.send.mockClear();
+      return client;
+    }
+    const panel = await connectPanel(s);
+    s.ownership.saveSync();
+    const paused = () => JSON.parse(fs.readFileSync(file, 'utf8')).paused;
+    expect(paused()).toEqual([]);
+
+    const rename = fs.renameSync;
+    let attempts = 0;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === file && ++attempts === 1) {
+        throw Object.assign(new Error('EPERM ' + file), { code: 'EPERM' });
+      }
+      rename(from, to);
+    });
+    try {
+      const request = s.setOwner('user', OTHER_CHILD);
+      expect(attempts).toBe(1);
+      await expect(request).rejects.toMatchObject({ status: 500, message: '当前已暂停，但未能保存暂停状态，请重试' });
+      expect(s.relayView().isPaused(OTHER_CHILD)).toBe(true);
+      expect(paused()).toEqual([]);
+      const messages = panel.send.mock.calls.map(([data]) => JSON.parse(data));
+      expect(messages).toContainEqual(expect.objectContaining({
+        type: 'cosyee_state', viewing: OTHER_CHILD, paused: true,
+      }));
+      expect(messages).toContainEqual(expect.objectContaining({ type: 'cosyee_tabs' }));
+      panel.send.mockClear();
+      await s.setOwner('user', OTHER_CHILD);
+      expect(paused()).toEqual([OTHER_CHILD]);
+      await s.setOwner('user', OTHER_CHILD);
+      expect(attempts).toBe(2);
+      expect(s.stateMessage().paused).toBe(true);
+      expect(panel.send).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      panel.emit('close');
+    }
+    const next = restart('same');
+    await next.ensureStarted();
+    expect(next.relayView().isPaused(OTHER_CHILD)).toBe(true);
+    const reconnected = await connectPanel(next);
+    await next.setOwner('ai', OTHER_CHILD);
+    expect(reconnected.send.mock.calls.map(([data]) => JSON.parse(data))).toContainEqual(
+      expect.objectContaining({ type: 'cosyee_state', viewing: OTHER_CHILD, paused: false }));
+    reconnected.emit('close');
+    expect(next.relayView().isPaused(OTHER_CHILD)).toBe(false);
+    expect(paused()).toEqual([]);
+  });
+
   it.each(['user', 'ai', 'manual'])('同实例冷启动保留 %s 暂停，显式继续唤醒等待并持久化', async kind => {
     const { s } = makeManager();
     const caller = sessionCallerOf('persist');

@@ -166,10 +166,14 @@ export class KernelInstall {
       fs.mkdirSync(this.dir(), { recursive: true });
       const dest = this.binPath();
       const staged = `${dest}.new`;
-      fs.copyFileSync(exe, staged);
-      if (platform !== 'win32') fs.chmodSync(staged, 0o755);
-      fs.rmSync(dest, { force: true });
-      fs.renameSync(staged, dest);
+      try {
+        fs.copyFileSync(exe, staged);
+        if (platform !== 'win32') fs.chmodSync(staged, 0o755);
+        fs.renameSync(staged, dest);
+      } catch (e) {
+        try { fs.rmSync(staged, { force: true }); } catch { /* 保留原始安装错误 */ }
+        throw e;
+      }
       this.writeMeta({ version: rel.tag, latest: rel.tag, checkedAt: Date.now(), checkError: null, via });
       this.say(`[cosyee] 已安装 ${this.kind} ${rel.tag}`);
     } finally {
