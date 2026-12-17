@@ -113,6 +113,8 @@ export function MailRoutingSection({ data, client }: MailRoutingSectionProps) {
   const [actionErr, setActionErr] = useState<string | null>(null);
 
   const configured = !!overview?.configured && overview.tokenValid;
+  /** 本地有 Token 但已失效（401/403）：仍提供断开连接入口，便于清除本地保存的 Token */
+  const staleToken = !!overview?.configured && !overview.tokenValid;
   const showTokenForm = !configured || changingToken;
 
   const submitToken = async () => {
@@ -191,7 +193,7 @@ export function MailRoutingSection({ data, client }: MailRoutingSectionProps) {
             <div className="cz-routing-guide">
               {!configured ? (
                 <>
-                  <div className="cz-routing-guide__title">连接 Cloudflare</div>
+                  <div className="cz-routing-guide__title">{staleToken ? '重新连接 Cloudflare' : '连接 Cloudflare'}</div>
                   <p className="cz-mail-accts__hint">
                     通过 Cloudflare Email Routing 管理自定义域名邮箱别名，创建的前缀会转发到你的接收邮箱。
                   </p>
@@ -222,13 +224,18 @@ export function MailRoutingSection({ data, client }: MailRoutingSectionProps) {
                 <Button variant="primary" loading={busy === 'token'} disabled={!!busy} onClick={() => void submitToken()}>
                   连接 Cloudflare
                 </Button>
+                {staleToken && (
+                  <Button variant="ghost" disabled={!!busy} onClick={() => { setConfirmClear(true); setActionErr(null); }}>
+                    断开连接
+                  </Button>
+                )}
                 {configured && (
                   <Button variant="ghost" disabled={!!busy} onClick={() => { setChangingToken(false); setToken(''); setTokenErr(null); }}>
                     取消
                   </Button>
                 )}
               </div>
-              <p className="cz-mail-accts__hint">Token 只加密保存在这台电脑，不会在界面回显。</p>
+              <p className="cz-mail-accts__hint">Token 只保存在本机，不会在界面回显；启用保险箱时加密存储。</p>
               {tokenErr && <div className="cz-mail-err" role="alert">{tokenErr}</div>}
             </div>
           )}

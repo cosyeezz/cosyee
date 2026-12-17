@@ -108,6 +108,21 @@ describe('AliasCard', () => {
     expect(host.textContent).toContain('域名异常');
   });
 
+  it('多个转发目标时编辑弹窗提示只保留所填目标', async () => {
+    const multi = { ...alias, to: ['lin.personal@gmail.com', 'lin.demo@outlook.com'] };
+    const { host } = render({ alias: multi });
+    const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="别名操作"]')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    });
+    const edit = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((i) => i.textContent === '编辑标签 / 转发目标')!;
+    await act(async () => { edit.click(); });
+    await act(async () => {});
+    const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dlg.textContent).toContain('当前有多个转发目标');
+    expect(dlg.textContent).toContain('只保留所填目标');
+  });
+
   it('更多菜单可停用 / 启用 / 删除确认', async () => {
     const onUpdate = vi.fn(async () => ({ ...alias, enabled: false }));
     const onDelete = vi.fn(async () => {});

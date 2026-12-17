@@ -1,5 +1,21 @@
 // 邮件聚合模块入口导出
 export { MailService, MAIL_CACHE_TTL_MS, MAIL_DEFAULT_WINDOW, MAIL_MAX_WINDOW, MAIL_WINDOW_STEP, type MailServiceOptions } from './service.js';
+export { MailRouting, type MailRoutingOptions } from './routing.js';
+export {
+  RoutingStore,
+  VAULT_TYPE_MAIL_ROUTING,
+  attachMailRoutingVault,
+  clearToken as clearRoutingToken,
+  createRoutingStore,
+  defaultRoutingFile,
+  get as getRoutingStore,
+  getDefaultRoutingStore,
+  setDefault as setRoutingDefault,
+  setToken as setRoutingToken,
+  type MailRoutingStore,
+  type MailRoutingStored,
+  type RoutingVaultHost,
+} from './routingStore.js';
 export {
   MailCache,
   DEFAULT_MAX_BODY_BYTES,

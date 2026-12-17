@@ -15,7 +15,7 @@ import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFa
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
-import { mailAttachmentDisposition, type MailService } from './mail/index.js';
+import { mailAttachmentDisposition, type MailRouting, type MailService } from './mail/index.js';
 import type { AddressService } from './address/index.js';
 import { AddressError } from './address/index.js';
 import type { DshAccounts } from './accounts/dsh.js';
@@ -203,6 +203,8 @@ export interface HttpDeps {
   vaultAi?: import('./vault/ai.js').VaultAi;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
   mail?: MailService;
+  /** 自定义域名邮箱转发管理（见 mail/routing.ts）；不传则 /api/mail/routing/* 返回 404 */
+  mailRouting?: MailRouting;
   /** 工具箱测试地址服务（见 address/）；不传则 /api/address 接口 404 */
   address?: AddressService;
   /** 视频理解服务（见 video/）；不传则 /api/video/* 返回 503 */
@@ -787,6 +789,50 @@ export function createHandler(deps: HttpDeps) {
 
   async function mailRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const svc = deps.mail;
+    let m: RegExpExecArray | null;
+    if (p === '/api/mail/routing' || p.startsWith('/api/mail/routing/')) {
+      const routing = deps.mailRouting;
+      if (!routing) throw new HttpError(404, '未找到');
+      assertVaultUnlocked(req, deps.vault);
+      if (method === 'GET' && p === '/api/mail/routing') {
+        return sendJson(res, 200, await routing.overview());
+      }
+      if (method === 'PUT' && p === '/api/mail/routing/token') {
+        const body = await readJson(req);
+        if (typeof body.apiToken !== 'string' || !body.apiToken.trim()) throw new HttpError(400, '缺少 Cloudflare API Token');
+        await routing.saveToken(body.apiToken.trim());
+        return sendJson(res, 200, await routing.overview());
+      }
+      if (method === 'DELETE' && p === '/api/mail/routing/token') {
+        await routing.clearToken();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'PUT' && (m = /^\/api\/mail\/routing\/domains\/([^/]+)\/default$/.exec(p))) {
+        const zoneId = decodeURIComponent(m[1]!);
+        const body = await readJson(req);
+        if (typeof body.email !== 'string' || !body.email.trim()) throw new HttpError(400, '缺少转发邮箱');
+        await routing.setDomainDefault(zoneId, body.email.trim());
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'POST' && (m = /^\/api\/mail\/routing\/domains\/([^/]+)\/aliases$/.exec(p))) {
+        const zoneId = decodeURIComponent(m[1]!);
+        const body = await readJson(req);
+        return sendJson(res, 200, await routing.createAlias(zoneId, body as never));
+      }
+      if (method === 'PATCH' && (m = /^\/api\/mail\/routing\/domains\/([^/]+)\/aliases\/([^/]+)$/.exec(p))) {
+        const zoneId = decodeURIComponent(m[1]!);
+        const ruleId = decodeURIComponent(m[2]!);
+        const body = await readJson(req);
+        return sendJson(res, 200, await routing.updateAlias(zoneId, ruleId, body as never));
+      }
+      if (method === 'DELETE' && (m = /^\/api\/mail\/routing\/domains\/([^/]+)\/aliases\/([^/]+)$/.exec(p))) {
+        const zoneId = decodeURIComponent(m[1]!);
+        const ruleId = decodeURIComponent(m[2]!);
+        await routing.deleteAlias(zoneId, ruleId);
+        return sendJson(res, 200, { ok: true });
+      }
+      throw new HttpError(404, '未找到');
+    }
     if (!svc) throw new HttpError(404, '未找到');
     const sessionAgentRead = p.startsWith('/api/mail/agent/') && (req as AuthedRequest).authKind !== 'agent';
     if ((method === 'GET' && (sessionAgentRead || /^\/api\/mail\/(accounts|messages|archived|notices|digests)(?:\/|$)/.test(p))) ||
@@ -824,7 +870,6 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       return sendJson(res, 200, await svc.createAccount(body as never));
     }
-    let m: RegExpExecArray | null;
     if (method === 'POST' && (m = /^\/api\/mail\/accounts\/([^/]+)\/reveal$/.exec(p))) {
       assertVaultSessionOnly(req as AuthedRequest, deps.vault);
       const id = decodeURIComponent(m[1]!);

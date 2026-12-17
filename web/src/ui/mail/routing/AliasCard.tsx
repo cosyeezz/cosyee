@@ -223,6 +223,11 @@ export function AliasCard({ domain, alias, data, busy, onUpdate, onDelete }: Ali
                 onChange={(e) => { setToDraft(e.target.value); setEditErr(null); }}
               />
             </label>
+            {alias.to.length > 1 && (
+              <p className="cz-mail-accts__hint" role="note">
+                当前有多个转发目标（{alias.to.join('、')}），修改并保存转发目标后只保留所填目标。
+              </p>
+            )}
             {verified.length > 0 && (
               <div className="ui-field">
                 <span className="ui-field__label">从已验证地址选择</span>

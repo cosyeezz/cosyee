@@ -338,33 +338,34 @@ export function makeClient(scene: Scene): MailClient {
   };
   let window = 50;
   const jobs = new Map<string, number>();
+  const demoRouting = (): MailRoutingOverview => ({
+    configured: true,
+    tokenValid: true,
+    domains: [
+      {
+        zoneId: 'zone-demo-1', accountId: 'acc-demo', name: 'example.me',
+        enabled: true, status: 'ready', errors: [], defaultTo: 'lin.personal@gmail.com',
+        destinations: [
+          { email: 'lin.personal@gmail.com', verified: true },
+          { email: 'lin.demo@outlook.com', verified: true },
+          { email: 'pending@example.me', verified: false },
+        ],
+        aliases: [
+          { id: 'rule-1', prefix: 'alice.chen', address: 'alice.chen@example.me', to: ['lin.personal@gmail.com'], enabled: true, tag: '购物' },
+          { id: 'rule-2', prefix: 'bob', address: 'bob@example.me', to: ['other@example.org'], enabled: false, tag: '' },
+        ],
+      },
+      {
+        zoneId: 'zone-demo-2', accountId: 'acc-demo', name: 'shop.example.dev',
+        enabled: false, status: 'misconfigured', errors: ['SPF record is missing or invalid'], defaultTo: '',
+        destinations: [{ email: 'lin.demo@outlook.com', verified: true }],
+        aliases: [],
+      },
+    ],
+  });
   let routing: MailRoutingOverview = scene === 'empty'
     ? { configured: false, tokenValid: false, domains: [] }
-    : {
-        configured: true,
-        tokenValid: true,
-        domains: [
-          {
-            zoneId: 'zone-demo-1', accountId: 'acc-demo', name: 'example.me',
-            enabled: true, status: 'ready', errors: [], defaultTo: 'lin.personal@gmail.com',
-            destinations: [
-              { email: 'lin.personal@gmail.com', verified: true },
-              { email: 'lin.demo@outlook.com', verified: true },
-              { email: 'pending@example.me', verified: false },
-            ],
-            aliases: [
-              { id: 'rule-1', prefix: 'alice.chen', address: 'alice.chen@example.me', to: ['lin.personal@gmail.com'], enabled: true, tag: '购物' },
-              { id: 'rule-2', prefix: 'bob', address: 'bob@example.me', to: ['other@example.org'], enabled: false, tag: '' },
-            ],
-          },
-          {
-            zoneId: 'zone-demo-2', accountId: 'acc-demo', name: 'shop.example.dev',
-            enabled: false, status: 'misconfigured', errors: ['SPF record is missing or invalid'], defaultTo: '',
-            destinations: [{ email: 'lin.demo@outlook.com', verified: true }],
-            aliases: [],
-          },
-        ],
-      };
+    : demoRouting();
   const routingDomain = (zoneId: string): MailRoutingDomain => {
     const d = routing.domains.find((x) => x.zoneId === zoneId);
     if (!d) throw new Error('未找到域名');
@@ -638,7 +639,8 @@ export function makeClient(scene: Scene): MailClient {
     routingSaveToken: async (token) => {
       await sleep(500);
       if (token === 'bad') throw new Error('Token 校验失败：Invalid API Token');
-      routing = { ...routing, configured: true, tokenValid: true, error: undefined };
+      // 重新连接恢复初始演示域名与别名
+      routing = demoRouting();
       return routing;
     },
     routingClearToken: async () => {

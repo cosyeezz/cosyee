@@ -16,7 +16,7 @@ import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CheckinService } from './checkin/index.js';
-import { MailService, ensureMailPlugin } from './mail/index.js';
+import { MailRouting, MailService, attachMailRoutingVault, ensureMailPlugin } from './mail/index.js';
 import { AddressService } from './address/index.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
@@ -1647,6 +1647,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onNoticesChanged: () => broadcastGlobal({ t: 'mail.notices' }),
     onDigest: (digest) => broadcastGlobal({ t: 'mail.digest', digest }),
   });
+  attachMailRoutingVault(vault);
+  const mailRouting = new MailRouting();
   // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
   const address = new AddressService({
     scriptPath: () => path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'scripts', 'address.py'),
@@ -2026,6 +2028,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     codebuddyAccounts,
     checkin,
     mail,
+    mailRouting,
     address,
     dshAccounts,
     piAccounts,
