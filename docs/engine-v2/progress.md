@@ -25,5 +25,5 @@
 2. 派 implement 做模拟引擎和接口测试 `server/src/engine/conformance/suite.ts`（导出 `runEngineConformance(name, makeEngine)`），模拟引擎必须全过。
 3. S1 通过后，在原会话（dlg_101e…）继续 S2：用一个非当前默认的 Claude 账号在 Namespace 里完成一轮真实对话、拔节点断网、刷新登录态后宿主机仍可用、历史目录互通。账号选择依据 R4；不用 `dda92cdcab`（主代理自己正在用）。节点用根网络里的 SOCKS5 进程，出口与宿主机相同（US/LAX，内置代理 mode=off），避免异地风险。
 4. R4 回来后派 `dane-mac` 只读验证 macOS 钥匙串里的 Claude 登录态映射办法和虚拟化框架可用性，不得弹授权窗。
-5. 修订 `docs/engine-architecture-plan.md`：出口按 Namespace 绑定、页面可新建 Namespace、不再分原生和代理两种注册类型。
+5. （已完成初版）修订 `docs/engine-architecture-plan.md`：出口按 Namespace 绑定、页面可新建 Namespace、不再分原生和代理两种注册类型。S1、S2 结论若改变网关做法，再改第五节。
 6. 两条都通过才进入第 1 步并行开发 A–K；不通过就停下来和用户商量。
