@@ -21,7 +21,7 @@ paths:
 
 - 跨身份标签页：GET /api/browser/profile-tabs 走普通会话鉴权与 assertVaultUnlocked，返回 { profiles: BrowserProfileTabs[] }。BrowserManager.allTabs 只读已实例化且运行中的 tabsMessage().tabs 缓存，避开会启动 Chrome 的 listTabs / agentListTabs。缓存可能延迟数秒，服务重启后尚未接管的身份显示未运行。
 
-- 主会话操作的页签由服务端通过 ChromeProcess.cdp() 临时附着，注入橙色内发光和「⏸ 接管任务」，约 4 秒无操作后淡出。网页与卡片共用 takeOver，暂停页签并打断运行中的主会话。包装脚本 handoff 则保留步骤，让 AI 自行结束本轮。
+- 主会话操作的页签由服务端通过 ChromeProcess.cdp() 临时附着，注入橙色内发光、全屏防误触遮罩和「⏸ 接管任务」按钮；AI 回合运行期间一直保持，点击按钮或回合结束/页签移交后移除，AI 自己的 CDP 输入由中转钩子临时放行。网页与卡片共用 takeOver，暂停页签并打断运行中的主会话。包装脚本 handoff 则保留步骤，让 AI 自行结束本轮。
 - 会话流浏览器卡片：`useSessionStream` 打开会话时拉取 HTTP 快照，收到 `browser_cards` 后忽略迟到的 HTTP 响应。`groupBrowserCards` 优先匹配原轮 userId，缺失或失配按 startedAt 兜底，合并插话后显示在答复前。接管暂停页签并打断回合，继续先归还控制再直接 sendText，避免被确认卡截获。本机调出 Chrome，远程和无界面主机切换面板身份与页签，独立窗口接收 focus 消息。
 
 - 服务端直接启动并管理真实有界面 Chrome（`chrome.ts`），Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 时兜底 `--headless=new`；运行状态持久化到 `<dataDir>/chrome/<profileId>.json`（0600），服务重启由 `tryAdopt()` 校验已保存端口、`/json/version` 返回的 WS 地址一致且 CDP 连接成功后接管运行中的 Chrome（PID 存活检查位于接管后的 Windows 窗口助手初始化分支）。
@@ -32,12 +32,14 @@ paths:
   - `Input.dispatchMouseEvent`（`mousePressed` / 按住拖动）补 `force: 0.5`；
   - 短路 `Emulation.setUserAgentOverride`、`Network.setUserAgentOverride`，以及非无界面模式下的 `Emulation.setDeviceMetricsOverride`，直接返回 `{}`；
   - 「接管」按 `targetId` 暂停，拦截 `Input.*`（放行松开事件）、跳转、刷新、历史跳转和关闭；移交封锁只等目标页签的 CDP 回包，最多 2 秒，超时回复 `Target was transferred` 并丢弃迟到回包；
-  - 带标识的主会话和委派子代理（`caller !== 'main'`）创建标签强制改写 `newWindow: true, background: true` 并登记 `onChildTargetCreated`；仅用户兼容入口 `main` 走 `beforeMainCreate`；
+  - 带标识的主会话和委派子代理（`caller !== 'main'`）创建后台标签用 `newWindow: false, background: true`，去掉窗口位置、尺寸及状态参数，按回包登记 `onChildTargetCreated`；仅用户兼容入口 `main` 走 `beforeMainCreate`；
   - WebSocket 消息上限 64 MB；`onCommand` 驱动每个页签 3 秒 AI 活跃状态。
 - 服务端直连推流与不可见原生界面（`cast.ts`）：支持 `/api/browser/stream?profile=&view=full|state`（`state` 不启动 screencast）。`full` 走 `Page.startScreencast`（JPEG q70 + ack 节流，按可见面板尺寸×dpr（上限 2）传 `maxWidth/maxHeight`，面板变化超 10% 才重启），同时接管原生 `<select>`、`javascriptDialog`、隐藏/无界面下的 `fileChooser`（配合 `POST /api/browser/file` 上传到 `<dataDir>/uploads/<id>/`，上限 200 MB，1h 清理）、`Fetch.enable(Document, handleAuthRequests)`（凭据绝不写日志）、`window.open` 弹窗追踪；本机抓取（`POST /api/browser/pick-mode`）前台高亮点选后推 `cosyee_picked` 并恢复前后台状态。
 - 按需推流：`full` 前端连上和 `visibilitychange` 时发 `cast_visible`。`Cast.visibleFullViewerCount()` 为 0（全部切后台/最小化）时 `Page.stopScreencast`，任一回到可见立即重开；帧只发给可见连接。`Fetch` 拦截、dialog/select/file/auth 弹层仍按 `fullViewerCount()` 发给所有 full 连接，面板尺寸跟随也不变。
-- 推流减负：前端收帧立即 ack，正在解码时只保留最新一帧；坐标换算用帧 metadata 的 `deviceWidth/Height`（截屏缩放后位图≠页面尺寸）。滚轮按 rAF 合并成一条。左键前的 `<select>` 探测限时 150ms，超时按普通点击派发。`broadcastTabs` 按序列化签名去重，Chrome 退出时清签名。
+- 推流减负：前端收帧立即 ack，正在解码时只保留最新一帧；坐标换算用帧 metadata 的 `deviceWidth/Height`（截屏缩放后位图≠页面尺寸）。滚轮按 rAF 合并成一条。左键前的 `<select>` 探测限时 150ms，超时按普通点击派发。`broadcastTabs` 按序列化签名去重，Chrome 退出时清签名。手动鼠标/滚轮事件发送到 Chrome 后不等待 CDP 回包（同一连接保序），避免连续移动和点击被逐条往返拖慢；左键按下仍等待下拉框探测结果后再派发，保持按下/松开顺序。
 - 投屏附着与鼠标输入：`ensureAttached` 同目标共享 in-flight 任务，切换目标递增 attachGen，迟到的 `Target.attachToTarget` 回包若已过期立即 `Fetch.disable` 并 detach，保证只保留当前目标的一个 SID。鼠标输入按面板 WebSocket 独立排队（各面板互不阻塞），同手势连续 `mouseMoved` 合并为最新坐标，按下/松开/滚轮保持顺序；面板断开清空其待发队列。
+- CDP 建页不能指定窗口 ID。Windows 仅剩保活窗时，并发代理建页先合并恢复一个后台主窗。主窗、保活窗和含用户标签的共享窗不按代理专窗隐藏，用户标签窗口未解析时跳过本轮隐藏。
+- `BrowserSession.runningCdpUrl()` 只读运行中实例地址，登录观察不启动浏览器。主窗识别与恢复快照按实例排除已登记的后台核验页。
 - Windows 调出和切换窗口时，`chrome.ts` 的 `front(targetId)` 通过 `windowOf(targetId)` 定位所选页签所在的窗口。切换窗口不改变页签归属。
 - 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。可见标签 1 秒轮询和子进程/标签 2 秒轮询在调度面板只读登记。`browser.idle` 按身份排程空闲关闭，`browser.upload.cleanup` 按身份和上传批次排程临时目录清理。
 - 编排与接口（`manager.ts`、`http.ts`、`server.ts`）：

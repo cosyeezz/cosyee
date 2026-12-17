@@ -13,7 +13,12 @@ import {
   type KeepLoginItem,
   type MailAccount,
   type MailAiInfo,
+  type MailAliasInput,
+  type MailAliasPatch,
   type MailArchivedItem,
+  type MailRoutingAlias,
+  type MailRoutingDomain,
+  type MailRoutingOverview,
   type MailBatchFilter,
   type MailCategoryFilter,
   type MailDigestDetail,
@@ -333,6 +338,43 @@ export function makeClient(scene: Scene): MailClient {
   };
   let window = 50;
   const jobs = new Map<string, number>();
+  let routing: MailRoutingOverview = scene === 'empty'
+    ? { configured: false, tokenValid: false, domains: [] }
+    : {
+        configured: true,
+        tokenValid: true,
+        domains: [
+          {
+            zoneId: 'zone-demo-1', accountId: 'acc-demo', name: 'example.me',
+            enabled: true, status: 'ready', errors: [], defaultTo: 'lin.personal@gmail.com',
+            destinations: [
+              { email: 'lin.personal@gmail.com', verified: true },
+              { email: 'lin.demo@outlook.com', verified: true },
+              { email: 'pending@example.me', verified: false },
+            ],
+            aliases: [
+              { id: 'rule-1', prefix: 'alice.chen', address: 'alice.chen@example.me', to: ['lin.personal@gmail.com'], enabled: true, tag: '购物' },
+              { id: 'rule-2', prefix: 'bob', address: 'bob@example.me', to: ['other@example.org'], enabled: false, tag: '' },
+            ],
+          },
+          {
+            zoneId: 'zone-demo-2', accountId: 'acc-demo', name: 'shop.example.dev',
+            enabled: false, status: 'misconfigured', errors: ['SPF record is missing or invalid'], defaultTo: '',
+            destinations: [{ email: 'lin.demo@outlook.com', verified: true }],
+            aliases: [],
+          },
+        ],
+      };
+  const routingDomain = (zoneId: string): MailRoutingDomain => {
+    const d = routing.domains.find((x) => x.zoneId === zoneId);
+    if (!d) throw new Error('未找到域名');
+    return d;
+  };
+  const routingAlias = (zoneId: string, ruleId: string): MailRoutingAlias => {
+    const a = routingDomain(zoneId).aliases.find((x) => x.id === ruleId);
+    if (!a) throw new Error('未找到别名');
+    return a;
+  };
 
   const matchFilter = (m: MailSummary, f: MailBatchFilter): boolean => {
     if (f.accountId && m.accountId !== f.accountId) return false;
@@ -589,6 +631,54 @@ export function makeClient(scene: Scene): MailClient {
     twoFaEntries: async () => MOCK_2FA,
     keepLoginList: async () => ({ items: scene === 'empty' || scene === 'outlook' ? [] : makeKeepLoginItems() }),
     openLoginPage: async () => {},
+    routingOverview: async () => {
+      await sleep(120);
+      return { ...routing, domains: routing.domains.map((d) => ({ ...d, aliases: d.aliases.map((a) => ({ ...a, to: [...a.to] })) })) };
+    },
+    routingSaveToken: async (token) => {
+      await sleep(500);
+      if (token === 'bad') throw new Error('Token 校验失败：Invalid API Token');
+      routing = { ...routing, configured: true, tokenValid: true, error: undefined };
+      return routing;
+    },
+    routingClearToken: async () => {
+      await sleep(200);
+      routing = { configured: false, tokenValid: false, domains: [] };
+      return { ok: true as const };
+    },
+    routingSetDomainDefault: async (zoneId, email) => {
+      await sleep(200);
+      const d = routingDomain(zoneId);
+      d.defaultTo = email;
+      return { ok: true as const };
+    },
+    routingCreateAlias: async (zoneId, input: MailAliasInput) => {
+      await sleep(500);
+      const d = routingDomain(zoneId);
+      if (input.to === 'unverified@example.org') throw new Error(`已向 ${input.to} 发送验证邮件，请先完成验证后再创建`);
+      const prefix = input.prefix.toLowerCase();
+      if (d.aliases.some((a) => a.prefix === prefix)) throw new Error('该前缀已被使用');
+      const alias: MailRoutingAlias = {
+        id: `rule-${Date.now()}`, prefix, address: `${prefix}@${d.name}`, to: [input.to], enabled: true, tag: input.tag ?? '',
+      };
+      d.aliases.push(alias);
+      if (!d.defaultTo) d.defaultTo = input.to;
+      return alias;
+    },
+    routingUpdateAlias: async (zoneId, ruleId, patch: MailAliasPatch) => {
+      await sleep(300);
+      const a = routingAlias(zoneId, ruleId);
+      if (patch.enabled !== undefined) a.enabled = patch.enabled;
+      if (patch.to !== undefined) a.to = [patch.to];
+      if (patch.tag !== undefined) a.tag = patch.tag;
+      return { ...a, to: [...a.to] };
+    },
+    routingDeleteAlias: async (zoneId, ruleId) => {
+      await sleep(300);
+      const d = routingDomain(zoneId);
+      d.aliases = d.aliases.filter((a) => a.id !== ruleId);
+      return { ok: true as const };
+    },
   };
 }
 

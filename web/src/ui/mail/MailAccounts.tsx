@@ -43,6 +43,8 @@ import type { MailClient } from './mailClient';
 import { BrowserProfilePicker, useBrowserProfiles } from '../browser/useBrowserProfiles';
 import type { VaultGate } from '../vault/hub/useVaultGate';
 import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
+import { MailRoutingSection } from './routing/MailRoutingSection';
+import type { MailData } from './useMailData';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -351,9 +353,11 @@ export interface MailAccountsProps {
   /** 打开时直接重新登录这个账号（微软登录失效） */
   reauthId?: string | null;
   onChanged: () => void;
+  /** 传给域名邮箱别名卡：反查接收邮箱并跳转收件箱 */
+  data: Pick<MailData, 'accounts' | 'navigate' | 'pickAcct'>;
 }
 
-export function MailAccounts({ client, withUnlock, accounts, presets, startAdding, reauthId, onChanged }: MailAccountsProps) {
+export function MailAccounts({ client, withUnlock, accounts, presets, startAdding, reauthId, onChanged, data }: MailAccountsProps) {
   /** null = 不在编辑；'' = 新增；其他 = 编辑该账号 */
   const [editing, setEditing] = useState<string | null>(startAdding || accounts.length === 0 ? '' : null);
   const [draft, setDraft] = useState<Draft>(() => emptyDraft(presets));
@@ -1166,6 +1170,8 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
           </div>
         </Dialog>
       )}
+
+      <MailRoutingSection data={data} client={client} />
     </div>
   );
 }

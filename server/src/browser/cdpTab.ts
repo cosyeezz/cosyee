@@ -17,7 +17,15 @@ export interface BackgroundTab {
   status(): number | null;
 }
 
+export class HiddenTabUnavailable extends Error {
+  constructor() {
+    super('无法在当前浏览器中静默检查，请打开对应身份并确认 Chrome 支持隐藏页后重试');
+  }
+}
+
 export interface BackgroundTabOptions {
+  /** 登录核验专用，无法确认隐藏能力时禁止回退到普通页。 */
+  hidden?: boolean;
   signal?: AbortSignal;
   /** 全程超时，默认 60000ms */
   timeoutMs?: number;
@@ -179,6 +187,21 @@ interface NetworkEntry {
   body?: string;
 }
 
+// 旧版 CDP 可能静默忽略未知参数，必须先问当前实例，不能按客户端协议版本猜测。
+async function requireHiddenTarget(cdpUrl: string, signal: AbortSignal): Promise<void> {
+  const endpoint = new URL('/json/protocol', cdpUrl);
+  endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
+  const response = await fetch(endpoint, {
+    redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+  });
+  if (!response.ok) throw new HiddenTabUnavailable();
+  const protocol = await response.json() as {
+    domains: { domain: string; commands: { name: string; parameters: { name: string; type: string }[] }[] }[];
+  };
+  const create = protocol.domains.find(d => d.domain === 'Target')?.commands.find(c => c.name === 'createTarget');
+  if (!create?.parameters.some(p => p.name === 'hidden' && p.type === 'boolean')) throw new HiddenTabUnavailable();
+}
+
 export async function withBackgroundTab<T>(
   cdpUrl: string,
   url: string,
@@ -257,7 +280,9 @@ export async function withBackgroundTab<T>(
   };
   ac.signal.addEventListener('abort', onInternalAbort, { once: true });
 
+  let ready = false;
   try {
+    if (o?.hidden) await requireHiddenTarget(cdpUrl, ac.signal);
     // 1. 建立浏览器级 CDP WebSocket 连接
     const socket = new WebSocket(cdpUrl, { perMessageDeflate: false, maxPayload: WS_MAX_PAYLOAD });
     ws = socket;
@@ -302,7 +327,11 @@ export async function withBackgroundTab<T>(
     });
 
     socket.on('error', (e) => rejectPending(e instanceof Error ? e : new Error(String(e)), true));
-    socket.on('close', () => rejectPending(new Error('CDP 连接已断开'), true));
+    socket.on('close', () => {
+      const error = new Error('CDP 连接已断开');
+      rejectPending(error, true);
+      if (o?.hidden) ac.abort(error);
+    });
     socket.on('message', (data) => {
       let m: CdpMessage;
       try {
@@ -363,8 +392,10 @@ export async function withBackgroundTab<T>(
       }
     });
 
-    // 2. 创建后台独立窗口标签（不切换活动标签，不落入主窗口标签栏）
-    const created = await sendRaw('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
+    // 2. 登录检查使用随本次 CDP 连接销毁的隐藏页，其余调用保持原有独立窗口。
+    const created = await sendRaw('Target.createTarget', {
+      url: 'about:blank', background: true, ...(o?.hidden ? { hidden: true } : { newWindow: true }),
+    });
     if (typeof created.targetId !== 'string' || !created.targetId) {
       throw new Error('Target.createTarget 未返回 targetId');
     }
@@ -373,6 +404,14 @@ export async function withBackgroundTab<T>(
     const bucket = backgroundTargets.get(key) ?? new Set<string>();
     bucket.add(targetId);
     backgroundTargets.set(key, bucket);
+
+    if (o?.hidden) {
+      // 即使协议声明支持，也只在 Chrome 明确报告目标没有窗口后才访问站点。
+      const windowless = await sendRaw('Browser.getWindowForTarget', { targetId }).then(
+        () => false, (err: Error) => err.message === 'Browser window not found',
+      );
+      if (!windowless) throw new HiddenTabUnavailable();
+    }
 
     // 3. Attach 并启用 Network / Page / Runtime
     const attached = await sendRaw('Target.attachToTarget', { targetId, flatten: true });
@@ -385,6 +424,7 @@ export async function withBackgroundTab<T>(
     await sendSession('Network.enable');
     await sendSession('Page.enable');
 
+    ready = true;
     // 4. 导航并等待 loadEventFired（最多 25 秒后继续）
     const nav = await sendSession('Page.navigate', { url });
     if (typeof nav.errorText === 'string' && nav.errorText) {
@@ -532,6 +572,11 @@ export async function withBackgroundTab<T>(
       ac.signal.addEventListener('abort', () => reject(toAbortError(ac.signal.reason)), { once: true });
     });
     return await Promise.race([fn(tab), abortPromise]);
+  } catch (error) {
+    if (o?.hidden && !o.signal?.aborted && (!ready || ws?.readyState !== WebSocket.OPEN)) {
+      throw new HiddenTabUnavailable();
+    }
+    throw error;
   } finally {
     clearTimeout(totalTimer);
     if (o?.signal) o.signal.removeEventListener('abort', onOuterAbort);

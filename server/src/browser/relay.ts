@@ -1,7 +1,7 @@
 // 本机回环 CDP 中转：AI（agent-browser）的所有浏览器指令都经此转发到真实 Chrome。
 // 路径：/api/browser/cdp/<token>/<profileId>/<main|callerId>
 // 职责：补按压力度 force=0.5、拦截用户操作期间的 Input.*（放行松开）、拦截危险生命周期命令与保活目标、
-// 短路有界面模式下的视口/UA 覆盖、子代理新目标强制独立隐藏窗口、主会话新建标签落主窗、记录最近指令供 AI 状态与空闲计时。
+// 短路有界面模式下的视口/UA 覆盖、代理新目标使用后台标签、用户入口新建标签落主窗、记录最近指令供 AI 状态与空闲计时。
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage } from 'node:http';
@@ -34,12 +34,16 @@ export interface RelayProfileView {
   /** 指定页签是否正被用户暂停（按页签暂停，不影响其他页签） */
   isPaused?: (targetId: string) => boolean;
   canSeeTarget?: (callerId: string, targetId: string, info?: Record<string, unknown>) => boolean;
+  beforeChildCreate?: () => Promise<void>;
   beforeMainCreate?: (params: Record<string, unknown>) => Promise<void> | void;
   onChildTargetCreated?: (callerId: string, targetId: string, url?: string) => void;
   /** 收到 Target.targetCreated / Target.attachedToTarget 时同步登记已见过与弹窗继承归属 */
   onTargetSeen?: (targetId: string, openerId?: string, url?: string) => void;
   /** 每条带 targetId 的命令更新该调用方的当前页（纯内存查表） */
   onCommandTarget?: (callerId: string, targetId: string) => void;
+  /** AI 即将向网页发送输入前/回包后调用：临时放行网页接管遮罩，避免挡住 AI 自己的 CDP 输入 */
+  beforeAiInput?: (callerId: string, targetId: string, method: string, inputType?: string) => Promise<void> | void;
+  afterAiInput?: (callerId: string, targetId: string, method: string, inputType?: string) => void;
 }
 
 export interface RelayOptions {
@@ -158,6 +162,7 @@ export function createRelay(opts: RelayOptions): CdpRelay {
     const internalReplies = new Map<number, (error?: string) => void>();
     const sessionParents = new Map<string, string>();
     const pendingChildCreate = new Map<number, string>();
+    const pendingInputReleases = new Map<number, () => void>();
     const hiddenSessions = new Set<string>();
     let queue = Promise.resolve();
     let queuedBytes = 0;
@@ -168,6 +173,8 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       disconnected = true;
       connections.delete(disconnect);
       for (const settle of internalReplies.values()) settle();
+      for (const release of [...pendingInputReleases.values()]) release();
+      pendingInputReleases.clear();
       if (upstream.readyState !== WebSocket.CLOSED) upstream.terminate();
       if (downstream) downstream.terminate();
       else rejectSocket(socket, '503 Service Unavailable');
@@ -217,6 +224,11 @@ export function createRelay(opts: RelayOptions): CdpRelay {
           reply({ id, sessionId: cmd.sessionId }, 'Target was transferred');
           pending.delete(id);
           discarded.add(id);
+          const release = pendingInputReleases.get(id);
+          if (release) {
+            pendingInputReleases.delete(id);
+            release();
+          }
         }
       },
       emitDownstream: (m) => send(downstream, JSON.stringify(m)),
@@ -297,7 +309,16 @@ export function createRelay(opts: RelayOptions): CdpRelay {
       }
       if (method === 'Target.createTarget') {
         if (callerId !== 'main') {
-          Object.assign(params, { newWindow: true, background: true });
+          if (cur.beforeChildCreate) {
+            try {
+              await cur.beforeChildCreate();
+            } catch {
+              return reply(msg, 'Failed to prepare browser window');
+            }
+          }
+          // 普通标签不接受独立窗口的位置、尺寸和状态参数。
+          for (const key of ['left', 'top', 'width', 'height', 'windowState']) delete params[key];
+          Object.assign(params, { newWindow: false, background: true });
           if (typeof msg.id === 'number') {
             pendingChildCreate.set(msg.id, typeof params.url === 'string' ? params.url : '');
           }
@@ -311,6 +332,20 @@ export function createRelay(opts: RelayOptions): CdpRelay {
         pendingAttach.set(msg.id, targetId);
       }
       if (targetId && typeof msg.id === 'number') pending.set(msg.id, { targetId, sessionId: msg.sessionId });
+      let releaseInput: (() => void) | undefined;
+      if (targetId && method.startsWith('Input.') && cur.beforeAiInput) {
+        const inputType = typeof params.type === 'string' ? params.type : undefined;
+        try {
+          await cur.beforeAiInput(callerId, targetId, method, inputType);
+        } catch { /* 遮罩放行失败不应拦住 AI 输入 */ }
+        releaseInput = () => {
+          try { cur.afterAiInput?.(callerId, targetId, method, inputType); } catch { /* ignore */ }
+        };
+      }
+      if (releaseInput) {
+        if (typeof msg.id === 'number') pendingInputReleases.set(msg.id, releaseInput);
+        else releaseInput();
+      }
       send(upstream, JSON.stringify(msg), binary);
     };
 
@@ -336,6 +371,11 @@ export function createRelay(opts: RelayOptions): CdpRelay {
           return;
         }
         pending.delete(msg.id);
+        const releaseInput = pendingInputReleases.get(msg.id);
+        if (releaseInput) {
+          pendingInputReleases.delete(msg.id);
+          releaseInput();
+        }
       }
       const params = msg.params;
       const targetInfo = (params?.targetInfo ?? msg.result?.targetInfo) as Record<string, unknown> | undefined;

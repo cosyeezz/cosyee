@@ -42,7 +42,7 @@ import type {
   TwoFaUsage,
 } from './twofa/types';
 import type { CheckinAccount, CheckinOverview } from './checkin/types';
-import type { MailAccount, MailAccountInput, MailArchivedListResponse, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailSyncResponse, MailTestResult } from '@cosyee/shared';
+import type { MailAccount, MailAccountInput, MailAliasInput, MailAliasPatch, MailArchivedListResponse, MailRoutingAlias, MailRoutingOverview, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailSyncResponse, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginGroup, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
 import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
@@ -783,6 +783,18 @@ export const api = {
   /** 微软设备码登录：开始 / 轮询 */
   mailOAuthStart: (input: { email: string; accountId?: string }) => req<MailOAuthStart>('POST', '/api/mail/oauth/start', input),
   mailOAuthJob: (jobId: string) => req<MailOAuthJob>('GET', `/api/mail/oauth/${encodeURIComponent(jobId)}`),
+  /** 自定义域名邮箱转发（Cloudflare Email Routing）；Token 只写入不回显 */
+  mailRoutingOverview: () => req<MailRoutingOverview>('GET', '/api/mail/routing'),
+  mailRoutingSaveToken: (apiToken: string) => req<MailRoutingOverview>('PUT', '/api/mail/routing/token', { apiToken }),
+  mailRoutingClearToken: () => req<{ ok: true }>('DELETE', '/api/mail/routing/token'),
+  mailRoutingSetDomainDefault: (zoneId: string, email: string) =>
+    req<{ ok: true }>('PUT', `/api/mail/routing/domains/${encodeURIComponent(zoneId)}/default`, { email }),
+  mailRoutingCreateAlias: (zoneId: string, input: MailAliasInput) =>
+    req<MailRoutingAlias>('POST', `/api/mail/routing/domains/${encodeURIComponent(zoneId)}/aliases`, input),
+  mailRoutingUpdateAlias: (zoneId: string, ruleId: string, patch: MailAliasPatch) =>
+    req<MailRoutingAlias>('PATCH', `/api/mail/routing/domains/${encodeURIComponent(zoneId)}/aliases/${encodeURIComponent(ruleId)}`, patch),
+  mailRoutingDeleteAlias: (zoneId: string, ruleId: string) =>
+    req<{ ok: true }>('DELETE', `/api/mail/routing/domains/${encodeURIComponent(zoneId)}/aliases/${encodeURIComponent(ruleId)}`),
   /** 定时任务与内部调度作业 */
   scheduleTasks: async (): Promise<ScheduleTask[]> =>
     (await req<{ tasks: ScheduleTask[] }>('GET', '/api/schedule/tasks')).tasks,

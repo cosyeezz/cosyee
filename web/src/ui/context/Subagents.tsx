@@ -23,7 +23,7 @@ import { Switch } from './Switch';
 import { useRowTip } from './useRowTip';
 import {
   Pick, RouteCards, brandOf, buildGroupMenuItems, buildRouteControls, effortLabel,
-  expandStep, fitEffort, formatRouteSummary, groupMeta, resolveGroupDefaultAccountId, routeSummaryText,
+  expandStep, fitEffort, formatDshUnavailableReason, formatRouteSummary, groupMeta, resolveGroupDefaultAccountId, routeSummaryText,
   switchRouteGroup, withFallbacks,
   type ClaudeAccountModels, type DelegateModelsEntry,
 } from './routeControls';
@@ -35,6 +35,12 @@ export {
   Pick, brandOf, buildGroupMenuItems, buildRouteControls, formatRouteSummary, resolveGroupDefaultAccountId, routeSummaryText,
   type ClaudeAccountModels, type DelegateModelsEntry,
 };
+
+/** 服务端 routeStatus 里的 DeepSeek 运行环境原因（受控格式），只在 dsh 组没有可用账号时给下拉替换无账号提示 */
+function dshGroupReasons(routeStatus: SubagentState['routeStatus']): Partial<Record<DelegateAccountGroup, string>> | undefined {
+  const reason = formatDshUnavailableReason(routeStatus?.['group:dsh']?.reason);
+  return reason ? { dsh: reason } : undefined;
+}
 
 export interface SubagentsProps {
   state: SubagentState;
@@ -452,11 +458,14 @@ export const Subagents = memo(function Subagents({
 
   // 委派默认路线
   const defaultRoute = config.delegate.default;
+  const defaultStatus = state.routeStatus?.default;
+  const dshReasons = dshGroupReasons(state.routeStatus);
   const defaultSummary = formatRouteSummary(defaultRoute, accounts, defaultAccounts, claudeModels, delegateModels, modelList, modelMap);
   const defaultGroupItems = buildGroupMenuItems({
     accounts,
     defaultAccounts,
     currentRoute: defaultRoute,
+    unavailableGroupReasons: dshReasons,
     usedGroups: (defaultRoute?.fallbacks ?? []).map((f) => f.group),
     onSelect: (group) =>
       setDelegateDefault(
@@ -465,7 +474,6 @@ export const Subagents = memo(function Subagents({
   });
 
   // 默认路线现在不可用的原因（只在委派模式提示；老服务端没有 routeStatus 时恒为 null）
-  const defaultStatus = state.routeStatus?.default;
   const defaultDown = config.mode === 'delegate' && defaultStatus && !defaultStatus.ok
     ? (defaultStatus.reason ?? '路线不可用')
     : null;
@@ -622,6 +630,7 @@ export const Subagents = memo(function Subagents({
         defaultSummaryText={routeSummaryText(defaultSummary)}
         accounts={accounts}
         defaultAccounts={defaultAccounts}
+        unavailableGroupReasons={dshReasons}
         onChangeRoute={(next) => setDelegateAgentRoute(v.agent.name, next)}
         claudeModels={claudeModels}
         onLoadClaudeModels={onLoadClaudeModels}
@@ -787,6 +796,7 @@ export const Subagents = memo(function Subagents({
                           route={defaultRoute}
                           accounts={accounts}
                           defaultAccounts={defaultAccounts}
+                          unavailableGroupReasons={dshReasons}
                           onChange={setDelegateDefault}
                           claudeModels={claudeModels}
                           onLoadClaudeModels={onLoadClaudeModels}
@@ -1162,6 +1172,7 @@ interface DelegateAgentConfigProps {
   defaultSummaryText: string;
   accounts: readonly SubagentAccountOption[];
   defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
+  unavailableGroupReasons?: Partial<Record<DelegateAccountGroup, string>>;
   onChangeRoute: (next: SubagentRoute | null) => void;
   claudeModels?: Record<string, ClaudeAccountModels>;
   onLoadClaudeModels?: (accountId: string, refresh: boolean) => void;
@@ -1173,7 +1184,7 @@ interface DelegateAgentConfigProps {
 
 /** 委派代理类型的单独路线：没单独设置时是一个「跟随默认」的账号类型下拉 */
 function DelegateAgentConfig({
-  agent, route, defaultRoute, defaultSummaryText, accounts, defaultAccounts, onChangeRoute, claudeModels, onLoadClaudeModels,
+  agent, route, defaultRoute, defaultSummaryText, accounts, defaultAccounts, unavailableGroupReasons, onChangeRoute, claudeModels, onLoadClaudeModels,
   delegateModels, onLoadDelegateModels, fallbackModelList, fallbackModelMap,
 }: DelegateAgentConfigProps) {
   const followNote = defaultRoute ? `跟随默认：${defaultSummaryText}` : '跟随默认路线';
@@ -1185,6 +1196,7 @@ function DelegateAgentConfig({
         route={route}
         accounts={accounts}
         defaultAccounts={defaultAccounts}
+        unavailableGroupReasons={unavailableGroupReasons}
         onChange={(next) => onChangeRoute(next)}
         followDefault={{ note: followNote, onSelect: () => onChangeRoute(null) }}
         claudeModels={claudeModels}
@@ -1200,6 +1212,7 @@ function DelegateAgentConfig({
     accounts,
     defaultAccounts,
     currentRoute: route,
+    unavailableGroupReasons,
     usedGroups: [],
     allowFollowDefault: true,
     followDefaultNote: followNote,

@@ -63,6 +63,7 @@ export function MailDetail({ data }: { data: MailData }) {
             presets={presets}
             startAdding={accounts.length === 0}
             reauthId={reauthId}
+            data={data}
             onChanged={() => {
               setReauthId(null);
               void loadAccounts().then((a) => {

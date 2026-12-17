@@ -1735,6 +1735,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     cards: manager.browserCards,
     currentTurnUserId: id => manager.currentTurnUserId(id),
     interruptSession: id => manager.interruptSession(id),
+    isSessionRunning: id => manager.isSessionRunning(id),
     install: browserInstall,
     dataDir: () => path.join(dataHome(), 'browser'),
     namespace: process.env.COSYEE_BROWSER_NAMESPACE || undefined,

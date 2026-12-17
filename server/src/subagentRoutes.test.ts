@@ -198,6 +198,214 @@ describe('delegate/routes.ts 路线计算', () => {
     });
   });
 
+  it('routeStatus 的 group:dsh：只有合格 dsh 候选全因 Node 版本被筛掉时才给版本原因；无账号、其它原因或组内仍可用时不给', () => {
+    const nodeReason = 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2';
+    const dshRoute: SubagentRoute = { backend: 'dsh', group: 'dsh', model: null, effort: null };
+    const cfg: SubagentConfig = {
+      mode: 'delegate',
+      native: { model: 'sonnet', effort: 'medium' },
+      delegate: {
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
+        agents: { verify: dshRoute },
+      },
+    };
+    const dshBackend = (avail: Record<string, SubagentAvailability>, calls: string[]): DelegateBackend => ({
+      id: 'dsh',
+      label: 'DeepSeek',
+      available: () => false,
+      accountAvailability: (id) => {
+        calls.push(id);
+        return avail[id] ?? { ok: false, reason: 'DeepSeek 账号已移除' };
+      },
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', accountId: 'd1', toolCalls: 0 }),
+    });
+    const claude = makeFakeBackend('claude');
+
+    // 1. 3 条合格 dsh 账号全部因 Node 版本不可用：只给版本原因，key 与其它路线并存
+    const calls: string[] = [];
+    const deps: RouteDeps = {
+      backendFor: (id) => (id === 'claude' ? claude : id === 'dsh' ? dshBackend({ d1: { ok: false, reason: nodeReason }, d2: { ok: false, reason: nodeReason }, d3: { ok: false, reason: nodeReason } }, calls) : null),
+      accountsForGroup: (g) => (g === 'claude' ? ['default'] : g === 'dsh' ? ['d1', 'd2', 'd3'] : []),
+    };
+    const s1 = routeStatus(cfg, deps);
+    expect(s1['group:dsh']).toEqual({ ok: false, reason: nodeReason });
+    expect(s1['agent:verify']).toMatchObject({ ok: false });
+    expect(s1.default).toEqual({ ok: true });
+    // 只做逐账号可用性检查（每个合格候选各一次），不额外探测
+    expect(calls.slice(0, 3)).toEqual(['d1', 'd2', 'd3']);
+    expect(calls.length).toBeLessThanOrEqual(6);
+
+    // 2. 组内有可用账号：不给 group:dsh
+    const okCalls: string[] = [];
+    const okDeps: RouteDeps = {
+      ...deps,
+      backendFor: (id) => (id === 'claude' ? claude : id === 'dsh' ? dshBackend({ d1: { ok: false, reason: nodeReason }, d2: { ok: true }, d3: { ok: false, reason: nodeReason } }, okCalls) : null),
+    };
+    expect(routeStatus(cfg, okDeps)['group:dsh']).toBeUndefined();
+    expect(okCalls.slice(0, 2)).toEqual(['d1', 'd2']);
+
+    // 3. 没有合格 dsh 账号（未登录 / 停用已被筛掉）：不给 group:dsh
+    const noAccDeps: RouteDeps = { ...deps, accountsForGroup: (g) => (g === 'claude' ? ['default'] : []) };
+    expect(routeStatus(cfg, noAccDeps)['group:dsh']).toBeUndefined();
+
+    // 4. 后端给的其它原因（未登录、已移除）不透传
+    const otherDeps: RouteDeps = {
+      ...deps,
+      backendFor: (id) => (id === 'claude' ? claude : id === 'dsh' ? dshBackend({ d1: { ok: false, reason: 'DeepSeek 账号未登录' } }, []) : null),
+      accountsForGroup: (g) => (g === 'claude' ? ['default'] : g === 'dsh' ? ['d1'] : []),
+    };
+    expect(routeStatus(cfg, otherDeps)).toEqual({
+      default: { ok: true },
+      'agent:verify': { ok: false, reason: 'DeepSeek 不可用' },
+    });
+  });
+
+  it('verify 主备组合（Codex 主、CodeBuddy deepseek-v4.1-flash 备选 1、API 备选 2）解析与调度：DeepSeek 版本不可用时仍按主备顺序选中可用类型和账号', async () => {
+    const nodeReason = 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2';
+    const runs: Record<string, BackendRunOptions[]> = { codex: [], codebuddy: [], claude: [] };
+    const backend = (id: 'codex' | 'codebuddy' | 'claude', label: string, avail: (accountId: string) => SubagentAvailability): DelegateBackend => ({
+      id,
+      label,
+      available: () => true,
+      accountAvailability: avail,
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run: async (o): Promise<BackendResult> => {
+        runs[id]!.push(o);
+        const accId = o.accountId ?? o.routeAccountId ?? 'default';
+        const sid = `${id}-${accId}-sid`;
+        o.onSession?.(sid, accId);
+        return { stopReason: 'end_turn', response: `${id}:${accId}`, sessionId: sid, accountId: accId, toolCalls: 0 };
+      },
+    });
+    let dshNodeProblem = true;
+    const backends: Record<string, DelegateBackend> = {
+      codex: backend('codex', 'Codex', (id) => (id === 'codex1' ? { ok: true } : { ok: false, reason: 'Codex 账号未登录' })),
+      codebuddy: backend('codebuddy', 'CodeBuddy', (id) => (id === 'cb1' ? { ok: true } : { ok: false, reason: 'CodeBuddy 账号未登录' })),
+      claude: backend('claude', 'Claude', (id) => (id === 'api1' || id === 'default' ? { ok: true } : { ok: false, reason: 'API 账号未登录' })),
+      dsh: {
+        id: 'dsh',
+        label: 'DeepSeek',
+        available: () => !dshNodeProblem,
+        availability: () => (dshNodeProblem ? { ok: false, reason: nodeReason } : { ok: true }),
+        accountAvailability: () => (dshNodeProblem ? { ok: false, reason: nodeReason } : { ok: true }),
+        models: async () => ({ models: [], current: null, at: 0 }),
+        run: async () => ({ stopReason: 'end_turn', response: '', sessionId: 's', accountId: 'dsh1', toolCalls: 0 }),
+      },
+    };
+    const accounts: Record<string, string[]> = {
+      claude: ['default'],
+      codex: ['codex1'],
+      codebuddy: ['cb1'],
+      api: ['api1'],
+      dsh: ['dsh1', 'dsh2', 'dsh3'],
+    };
+    const deps: RouteDeps = {
+      backendFor: (id) => backends[id] ?? null,
+      accountsForGroup: (g) => accounts[g] ?? [],
+    };
+    const verifyRoute: SubagentRoute = {
+      backend: 'codex',
+      group: 'codex',
+      model: null,
+      effort: null,
+      fallbacks: [
+        { group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: null },
+        { group: 'api', model: null, effort: null },
+      ],
+    };
+    const cfg: SubagentConfig = {
+      ...structuredClone(DEFAULT_SUBAGENTS),
+      mode: 'delegate',
+      delegate: {
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
+        agents: { verify: verifyRoute, implement: { backend: 'dsh', group: 'dsh', model: null, effort: null } },
+      },
+    };
+
+    // sanitize / 保存后重新打开：主备链与 CodeBuddy 的 deepseek 模型保留，不归入 DeepSeek
+    const saved = parseSubagents(structuredClone(cfg));
+    expect(saved?.delegate.agents?.verify).toEqual(verifyRoute);
+    expect(saved?.delegate.agents?.verify?.fallbacks?.map((f) => f.group)).toEqual(['codebuddy', 'api']);
+    expect(sanitizeRoute(verifyRoute)).toEqual(verifyRoute);
+
+    // 路线状态：verify 用主类型 Codex 可用；DeepSeek 路线不可用且给出 group:dsh 原因；CodeBuddy 仍可用
+    const st = routeStatus(cfg, deps);
+    expect(st.default).toEqual({ ok: true });
+    expect(st['agent:verify']).toEqual({ ok: true });
+    expect(st['group:dsh']).toEqual({ ok: false, reason: nodeReason });
+    expect(st['agent:implement']).toMatchObject({ ok: false, reason: nodeReason });
+
+    // 调度匹配主类型 Codex 与账号 codex1
+    const r0 = resolveRoute(cfg, 'verify', deps);
+    expect(r0).toMatchObject({ accountId: 'codex1', own: true, route: { backend: 'codex', group: 'codex' } });
+    expect(r0?.chainIndex).toBeUndefined();
+
+    // 主类型不可用 -> 备选 1 CodeBuddy 的 deepseek-v4.1-flash 用 CodeBuddy 账号 cb1
+    const r1 = resolveRoute(cfg, 'verify', { ...deps, accountsForGroup: (g) => (g === 'codex' ? [] : deps.accountsForGroup!(g)) });
+    expect(r1?.own).toBe(true);
+    expect(r1?.chainIndex).toBe(1);
+    expect(r1?.accountId).toBe('cb1');
+    expect(r1?.route).toMatchObject({ backend: 'codebuddy', group: 'codebuddy', model: 'deepseek-v4.1-flash' });
+
+    // CodeBuddy 也不可用 -> 备选 2 API 用 Claude 后端账号 api1
+    const r2 = resolveRoute(cfg, 'verify', {
+      ...deps,
+      accountsForGroup: (g) => (g === 'codex' || g === 'codebuddy' ? [] : deps.accountsForGroup!(g)),
+    });
+    expect(r2?.chainIndex).toBe(2);
+    expect(r2?.accountId).toBe('api1');
+    expect(r2?.route).toMatchObject({ backend: 'claude', group: 'api', model: null });
+
+    // DeepSeek 路线在当前 Node 版本下解析为 null（退回默认也不可用时），Node 可用后选中 dsh1
+    const dshOnly: SubagentConfig = {
+      ...structuredClone(cfg),
+      delegate: { default: { backend: 'dsh', group: 'dsh', model: null, effort: null } },
+    };
+    expect(resolveRoute(dshOnly, 'verify', { ...deps, accountsForGroup: (g) => (g === 'dsh' ? ['dsh1', 'dsh2', 'dsh3'] : []) })).toBeNull();
+    dshNodeProblem = false;
+    const rDsh = resolveRoute(dshOnly, 'verify', deps);
+    expect(rDsh?.accountId).toBe('dsh1');
+    expect(rDsh?.route).toMatchObject({ backend: 'dsh', group: 'dsh' });
+    expect(routeStatus(dshOnly, deps)['group:dsh']).toBeUndefined();
+
+    // DelegateJobs 实际派发 verify：运行的是 Codex 账号 codex1，不因 DeepSeek 备选存在而改走 DeepSeek
+    const cwd = mkTmp('cosyee-verify-route-');
+    const savedIds = new Map<string, DelegateIdRecord>();
+    const jobs = new DelegateJobs({
+      git: noGit,
+      ids: {
+        saveId: async (id, rec) => { savedIds.set(id, { ...rec }); },
+        readId: async (id) => savedIds.get(id) ?? null,
+      },
+    });
+    const scope = { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] as string[] };
+    const ctx = {
+      cwd,
+      backend: backends.codex!,
+      backendFor: (id: string) => backends[id] ?? null,
+      agents: scope,
+      route: (agentName: string) => {
+        if (agentName !== 'verify') return null;
+        const r = resolveRoute(saved!, 'verify', deps);
+        return r ? { backend: r.backend, accountId: r.accountId, defaults: routeDefaults(r, 'verify', {}, deps) } : null;
+      },
+    };
+    const out = await jobs.callTool(
+      'delegate',
+      { description: 'verify', prompt: 'check tests', agent: 'verify', run_in_background: false },
+      ctx,
+      'tu-verify',
+      new AbortController().signal,
+    );
+    expect(out.isError).toBeUndefined();
+    expect(runs.codex).toHaveLength(1);
+    expect(runs.codex[0]!.routeAccountId).toBe('codex1');
+    expect(runs.codebuddy).toHaveLength(0);
+    const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(out.content[0].text)![1]!;
+    expect(savedIds.get(cid)).toMatchObject({ backend: 'codex', accountId: 'codex1' });
+  });
+
   it('routeDefaults：自有路线放 agents[name]，默认路线放顶层，Claude 附带 parentModel/parentEffort', () => {
     const claude = makeFakeBackend('claude');
     const agy = makeFakeBackend('agy');

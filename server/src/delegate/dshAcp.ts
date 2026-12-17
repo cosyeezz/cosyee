@@ -29,7 +29,7 @@ import {
 } from './acpPool.js';
 import { BackendError, type BackendCompactResult, type BackendResult, type BackendRunOptions } from './backend.js';
 import { RpcError } from './codexProtocol.js';
-import { DSH_NOT_LOGGED_IN, dshNodeError, resolveDsh, resolveDshNode } from './dsh.js';
+import { DSH_NOT_LOGGED_IN, resolveDsh, resolveDshNodeDetailed } from './dsh.js';
 import { computeDshCompactRatios, dshEffectiveContextWindow, writeDshCompactPatch } from './dshPatch.js';
 import { JsonRpcConnection } from './jsonRpc.js';
 import { DshUsageAdapter, bareModel } from './usage/dshUsage.js';
@@ -459,7 +459,12 @@ export const dshAcpFlavor: AcpFlavor = {
   accountRemovedReason: 'DeepSeek 账号已移除',
 
   // bin.js 是 node 脚本：用 node 直接起（不经 npm 垫片 / cmd.exe，killTree 能杀干净）
-  spawnCommand: (binPath, args) => ({ command: resolveDshNode(binPath), args: [binPath, ...args], verbatim: false }),
+  // 与可用性检查/模型发现共用 resolveDshNodeDetailed：同一解析结果（同一绝对路径），不兼容时不启动
+  spawnCommand: (binPath, args) => {
+    const resolved = resolveDshNodeDetailed(binPath);
+    if (!resolved.ok) throw new Error(resolved.error ?? 'DeepSeek Harness 需要兼容的 Node.js 运行时');
+    return { command: resolved.node, args: [binPath, ...args], verbatim: false };
+  },
   spawnArgs: (account) => dshAccountArgs(homeOf(account)),
   spawnEnv: (account) => dshAccountEnv(homeOf(account)),
 
@@ -568,7 +573,7 @@ export class DshBackend extends AcpBackend {
       resolve: opts.resolve,
       accounts: opts.accounts,
     });
-    this.nodeErrorFn = opts.nodeError ?? ((bin) => dshNodeError(bin));
+    this.nodeErrorFn = opts.nodeError ?? ((bin) => resolveDshNodeDetailed(bin).error);
   }
 
   /** 装了 dsh 但 Node.js 版本不够：和没装一样不可用，原因写清楚 */

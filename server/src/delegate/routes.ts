@@ -451,8 +451,35 @@ export function routeFallbacks(cfg: SubagentConfig, deps: RouteDeps): Record<str
 }
 
 /**
+ * 某账号类型有已登录且未停用的候选账号，但这些候选全部因运行环境（dsh 的 Node 版本）被筛掉时，返回版本原因。
+ * 其它原因（未登录、停用、没有账号）不在这里透出，界面仍按普通的无可用账号处理。
+ */
+function filteredGroupReason(group: DelegateAccountGroup, deps: RouteDeps): string | undefined {
+  if (group !== 'dsh' || !deps.accountsForGroup) return undefined;
+  const raw = [...new Set(deps.accountsForGroup(group).filter(Boolean))];
+  if (raw.length === 0) return undefined;
+  const backend = deps.backendFor(backendForGroup(group));
+  if (!backend) return undefined;
+  let reason: string | undefined;
+  if (backend.availability) {
+    // 后端整体可用性一次检查；有可用账号时不会走到这里（accountCandidates 已非空）
+    const ba = backend.availability();
+    if (ba.ok) return undefined;
+    reason = ba.reason;
+  }
+  for (const id of raw) {
+    const a = backend.accountAvailability?.(id);
+    if (a?.ok) return undefined;
+    if (reason === undefined && a && !a.ok && a.reason) reason = a.reason;
+  }
+  if (!backend.availability && !backend.accountAvailability && backend.available()) return undefined;
+  return reason?.startsWith('DeepSeek Harness 需要 Node.js ') ? reason : undefined;
+}
+
+/**
  * 配置里每条路线现在能不能用（账号登录状态 + 全部候选账号的额度窗口，只读本地状态、不发请求）。
  * key：默认路线 'default'（没选也给，原因是还没选账号），类型自己的路线 `agent:<类型名>`。
+ * 另有 `group:<账号类型>`：该类型有合格候选账号但因运行环境（如 dsh 的 Node 版本）全部被筛掉时，给出该组不可用的简短原因。
  * 和 delegateAvailability 不同，默认路线这里也看额度：只用于界面提示，不影响实际走哪条路线。
  * mcp = false 表示该后端的子代理用不了 MCP（目前只有 agy），其它后端不给。
  */
@@ -470,6 +497,8 @@ export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<S
   };
   const out: NonNullable<SubagentState['routeStatus']> = { default: one(cfg.delegate.default) };
   for (const [name, route] of Object.entries(cfg.delegate.agents ?? {})) out[`agent:${name}`] = one(route);
+  const dshReason = filteredGroupReason('dsh', deps);
+  if (dshReason) out['group:dsh'] = { ok: false, reason: dshReason };
   return out;
 }
 

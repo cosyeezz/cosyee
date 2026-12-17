@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { scheduler } from '../scheduler/index.js';
 import { BrowserCardStore } from './cards.js';
 import type { CdpConn } from './cdpConn.js';
-import { acceptClick, pingOverlay, TakeoverOverlay } from './takeoverOverlay.js';
+import { pingOverlay, TakeoverOverlay } from './takeoverOverlay.js';
 
 it('按回合和页签合并，结束、继续和重新操作后状态正确，原子落盘保留最近 200 张', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-cards-'));
@@ -71,33 +71,59 @@ it('推送按会话 250ms 合并，只有 updatedAt 变化不推送，flush 立�
   }
 });
 
-it('单独附着目标页签，限频注入，接管后停止轮询并移除浮层', async () => {
+it('浮层附着目标页签并轻量轮询，不因 AI 指令停顿消失，点击接管后停止并移除', async () => {
   vi.useFakeTimers();
   scheduler.startForTest();
+  let pollValue = 0;
+  let present = false;
   const send = vi.fn(async (method: string, params: { expression?: string }, _session?: string) => {
     if (method === 'Target.attachToTarget') return { sessionId: 'attached' };
-    return { result: { value: params.expression?.includes('const at =') ? Date.now() : 0 } };
+    if (method === 'Runtime.evaluate' && params.expression?.includes('typeof window.__cosyeeOverlayPass')) {
+      return { result: { value: present ? pollValue : -1 } };
+    }
+    if (method === 'Runtime.evaluate' && params.expression?.includes(pingOverlay)) present = true;
+    return { result: { value: 0 } };
   });
   const click = vi.fn();
-  const overlay = new TakeoverOverlay({ send } as unknown as CdpConn, 'profile', 'target', click, vi.fn());
+  const expire = vi.fn();
+  const overlay = new TakeoverOverlay({ send } as unknown as CdpConn, 'profile', 'target', click, expire);
   const registered = () => scheduler.snapshot().some(job => job.id === 'browser.takeover.poll:profile:target');
-  const polls = () => send.mock.calls.filter(([, params]) => params.expression?.includes('const at =')).length;
+  const probes = () => send.mock.calls.filter(([, params]) => params.expression?.includes('typeof window.__cosyeeOverlayPass')).length;
   try {
     expect(registered()).toBe(true);
-    overlay.ping(Date.now());
-    await vi.advanceTimersByTimeAsync(550);
-    expect(click).not.toHaveBeenCalled();
     overlay.ping();
-    await vi.advanceTimersByTimeAsync(500);
-    expect(click).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(200);
     expect(send).toHaveBeenCalledWith('Target.attachToTarget', { targetId: 'target', flatten: true });
-    expect(send.mock.calls.filter(([, params]) => params.expression === pingOverlay)).toHaveLength(1);
+    expect(send.mock.calls.some(([, params]) => params.expression?.includes(pingOverlay))).toBe(true);
+    const firstProbes = probes();
+    expect(firstProbes).toBeGreaterThan(0);
+    // 长时间没有新的 AI 指令：仍每 200ms 轻量探测，不重复注入整段脚本，不自动过期
+    const injections = () => send.mock.calls.filter(([, params]) => params.expression?.includes(pingOverlay)).length;
+    const injected = injections();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(probes()).toBeGreaterThan(firstProbes + 8);
+    expect(injections()).toBe(injected);
+    expect(expire).not.toHaveBeenCalled();
+    expect(registered()).toBe(true);
+    expect(click).not.toHaveBeenCalled();
+
+    // 点击标记在下一次轻量轮询即被读取，感知延迟约 200ms 以内
+    pollValue = Date.now();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(click).toHaveBeenCalledTimes(1);
+
+    // 页面跳转后浮层丢失：下一次轮询重新注入
+    present = false;
+    await vi.advanceTimersByTimeAsync(200);
+    expect(injections()).toBe(injected + 1);
+
     overlay.stop();
     expect(registered()).toBe(false);
-    expect(polls()).toBe(2);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(polls()).toBe(2);
+    const before = probes();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(probes()).toBe(before);
     expect(click).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.some(([method, params]) => method === 'Runtime.evaluate' && params.expression?.includes('__cosyeeAiPass = false'))).toBe(true);
     expect(send).toHaveBeenLastCalledWith('Target.detachFromTarget', { sessionId: 'attached' });
   } finally {
     overlay.stop();
@@ -106,9 +132,68 @@ it('单独附着目标页签，限频注入，接管后停止轮询并移除浮�
   }
 });
 
-it('按点击时间排除 AI 鼠标按下后 600ms 内的事件', () => {
-  expect(acceptClick(0)).toBe(false);
-  expect(acceptClick(1600, 1000)).toBe(false);
-  expect(acceptClick(1601, 1000)).toBe(true);
-  expect(acceptClick(1000, 1100)).toBe(true);
+it('AI 输入前临时关闭网页遮罩，按压到松开期间保持放行，松开回包后立即恢复', async () => {
+  vi.useFakeTimers();
+  scheduler.startForTest();
+  const send = vi.fn(async (method: string, params: { expression?: string }, _session?: string) => {
+    if (method === 'Target.attachToTarget') return { sessionId: 'attached' };
+    if (method === 'Runtime.evaluate' && params.expression?.includes('typeof window.__cosyeeOverlayPass')) return { result: { value: 0 } };
+    return { result: { value: 0 } };
+  });
+  const overlay = new TakeoverOverlay({ send } as unknown as CdpConn, 'profile', 'target', vi.fn(), vi.fn());
+  const passValues = () => send.mock.calls
+    .filter(([method, params]) => method === 'Runtime.evaluate' && /^\(\(\) => \{\n  window\.__cosyeeAiPass = (?:true|false);\n  try/.test(params.expression ?? ''))
+    .map(([, params]) => params.expression?.includes('window.__cosyeeAiPass = true') ?? false);
+  try {
+    await overlay.beginInput('Input.dispatchMouseEvent', 'mouseMoved');
+    expect(passValues().at(-1)).toBe(true);
+    overlay.endInput('Input.dispatchMouseEvent', 'mouseMoved');
+    expect(passValues().at(-1)).toBe(false);
+    // 文本直插不经过遮罩命中检测，不需要放行遮罩
+    const evals = send.mock.calls.filter(([method]) => method === 'Runtime.evaluate').length;
+    await overlay.beginInput('Input.insertText');
+    overlay.endInput('Input.insertText');
+    expect(send.mock.calls.filter(([method]) => method === 'Runtime.evaluate').length).toBe(evals);
+    await overlay.beginInput('Input.dispatchMouseEvent', 'mousePressed');
+    overlay.endInput('Input.dispatchMouseEvent', 'mousePressed');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(passValues().at(-1)).toBe(true);
+    await overlay.beginInput('Input.dispatchMouseEvent', 'mouseReleased');
+    overlay.endInput('Input.dispatchMouseEvent', 'mouseReleased');
+    expect(passValues().at(-1)).toBe(false);
+    // 只有按下、没有松开时，兜底计时结束后恢复遮罩
+    await overlay.beginInput('Input.dispatchMouseEvent', 'mousePressed');
+    overlay.endInput('Input.dispatchMouseEvent', 'mousePressed');
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(passValues().at(-1)).toBe(false);
+  } finally {
+    overlay.stop();
+    await scheduler.shutdown();
+    vi.useRealTimers();
+  }
+});
+
+it('主会话回合结束或页签不再归该会话时浮层自动过期并移除', async () => {
+  vi.useFakeTimers();
+  scheduler.startForTest();
+  const send = vi.fn(async (method: string) => method === 'Target.attachToTarget' ? { sessionId: 'attached' } : { result: { value: 0 } });
+  let alive = true;
+  const expire = vi.fn();
+  const overlay = new TakeoverOverlay({ send } as unknown as CdpConn, 'profile', 'target', vi.fn(), expire, () => alive);
+  const registered = () => scheduler.snapshot().some(job => job.id === 'browser.takeover.poll:profile:target');
+  try {
+    overlay.ping();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(expire).not.toHaveBeenCalled();
+    alive = false;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(expire).toHaveBeenCalledTimes(1);
+    expect(registered()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(expire).toHaveBeenCalledTimes(1);
+  } finally {
+    overlay.stop();
+    await scheduler.shutdown();
+    vi.useRealTimers();
+  }
 });

@@ -1,2 +1,3 @@
 - 多邮箱 IMAP、iCloud 预设、统一代理：凭据与 Outlook OAuth2 加密落盘及 vault 同步、SQLite 缓存、正文 LRU、手动收信、SELECT 与 UID 补拉、增量同步与定期调度、归档墓碑与批量、模型整理、单封重试与日报/周报、本地验证码与通知、保险箱锁定脱敏、设置与账本、 `cosyee:mail` 刷新与搜索、保险箱邮件标签、深链、附件解锁与回收 → inbox.md
 - 邮箱凭据保管、网页登录用户名：网页密码与恢复码加密存储、关联 2FA 与倒计时环、session-only 查看与填入内置浏览器、按服务商分组 → credentials.md
+- 自定义域名邮箱转发：Cloudflare Email Routing API Token 校验与加密保存、域名状态 / 默认转发、别名增删改、人名前缀生成与卡片式界面 → routing.md

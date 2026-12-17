@@ -2,6 +2,10 @@ import type {
   KeepLoginItem,
   MailAccount,
   MailAccountInput,
+  MailAliasInput,
+  MailAliasPatch,
+  MailRoutingAlias,
+  MailRoutingOverview,
   MailArchivedListResponse,
   MailBatchRequest,
   MailBatchResult,
@@ -72,6 +76,14 @@ export interface MailClient {
   openLoginPage(url: string, profile?: string): Promise<void>;
   /** 订阅服务端推送（mail.synced / browser.login.changed 等）；返回取消函数 */
   subscribe(l: (m: ServerMsg) => void): () => void;
+  /** 自定义域名邮箱转发（Cloudflare Email Routing） */
+  routingOverview(): Promise<MailRoutingOverview>;
+  routingSaveToken(token: string): Promise<MailRoutingOverview>;
+  routingClearToken(): Promise<{ ok: true }>;
+  routingSetDomainDefault(zoneId: string, email: string): Promise<{ ok: true }>;
+  routingCreateAlias(zoneId: string, input: MailAliasInput): Promise<MailRoutingAlias>;
+  routingUpdateAlias(zoneId: string, ruleId: string, patch: MailAliasPatch): Promise<MailRoutingAlias>;
+  routingDeleteAlias(zoneId: string, ruleId: string): Promise<{ ok: true }>;
 }
 
 export const defaultClient: MailClient = {
@@ -106,5 +118,12 @@ export const defaultClient: MailClient = {
     if (!openInPanel(url, profile)) await api.browserOpen(profile || 'default', url);
   },
   subscribe: (l) => socket.on(l),
+  routingOverview: () => api.mailRoutingOverview(),
+  routingSaveToken: (token) => api.mailRoutingSaveToken(token),
+  routingClearToken: () => api.mailRoutingClearToken(),
+  routingSetDomainDefault: (zoneId, email) => api.mailRoutingSetDomainDefault(zoneId, email),
+  routingCreateAlias: (zoneId, input) => api.mailRoutingCreateAlias(zoneId, input),
+  routingUpdateAlias: (zoneId, ruleId, patch) => api.mailRoutingUpdateAlias(zoneId, ruleId, patch),
+  routingDeleteAlias: (zoneId, ruleId) => api.mailRoutingDeleteAlias(zoneId, ruleId),
 };
 export type View = 'inbox' | 'digests' | 'archived' | 'accounts' | 'settings';

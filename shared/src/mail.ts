@@ -478,3 +478,56 @@ export interface MailDigestEvent {
   title: string;
   kind: MailDigestKind;
 }
+
+// ───────────── 自定义域名邮箱转发（Cloudflare Email Routing） ─────────────
+
+/** Cloudflare Email Routing 已验证的目的邮箱 */
+export interface MailRoutingDestination {
+  email: string;
+  verified: boolean;
+}
+
+/** 域名下的一个转发别名（对应一条 literal 规则，不含 catch-all） */
+export interface MailRoutingAlias {
+  id: string;
+  prefix: string;
+  address: string;
+  to: string[];
+  enabled: boolean;
+  /** Cloudflare 规则名称，存标签，可空 */
+  tag: string;
+}
+
+/** 一个 Cloudflare 域名及其转发配置 */
+export interface MailRoutingDomain {
+  zoneId: string;
+  accountId: string;
+  name: string;
+  enabled: boolean;
+  status: string;
+  errors: string[];
+  /** 本地设置的默认转发目标，用于新建别名预填 */
+  defaultTo: string;
+  destinations: MailRoutingDestination[];
+  aliases: MailRoutingAlias[];
+}
+
+/** GET /api/mail/routing 的返回；永不包含 API Token */
+export interface MailRoutingOverview {
+  configured: boolean;
+  tokenValid: boolean;
+  error?: string;
+  domains: MailRoutingDomain[];
+}
+
+export interface MailAliasInput {
+  prefix: string;
+  to: string;
+  tag?: string;
+}
+
+export interface MailAliasPatch {
+  enabled?: boolean;
+  to?: string;
+  tag?: string;
+}

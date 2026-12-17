@@ -181,11 +181,11 @@ describe('ChromeProcess', () => {
     let createdSeq = 0;
     wss.on('connection', (ws) => {
       ws.on('message', (data) => {
-        const m = JSON.parse(String(data)) as { id: number; method: string };
+        const m = JSON.parse(String(data)) as { id: number; method: string; params?: { targetId?: string } };
         if (m.method === 'Target.getTargets') {
           ws.send(JSON.stringify({ id: m.id, result: { targetInfos: [{ targetId: 'T1', type: 'page', url: 'about:blank' }] } }));
         } else if (m.method === 'Browser.getWindowForTarget') {
-          ws.send(JSON.stringify({ id: m.id, result: { windowId: 2 } }));
+          ws.send(JSON.stringify({ id: m.id, result: { windowId: m.params?.targetId === 'NEW_TARGET_1' ? 3 : 2 } }));
         } else if (m.method === 'Target.createTarget') {
           createdSeq++;
           ws.send(JSON.stringify({ id: m.id, result: { targetId: `NEW_TARGET_${createdSeq}` } }));
@@ -254,6 +254,9 @@ describe('ChromeProcess', () => {
     helperCb?.({ event: 'mainClosed', pid: 54321, hwnd: 102 });
     expect(cp.display()).toBe('closed');
     const before2 = manageCount;
+    await cp.adoptNewMainWindow('NEW_TARGET_1');
+    expect(cp.display()).toBe('closed');
+    expect(manageCount).toBe(before2);
     await cp.adoptNewMainWindow('BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB');
     expect(cp.display()).toBe('hidden');
     expect(manageCount).toBeGreaterThan(before2);
@@ -650,6 +653,14 @@ describe('ChromeProcess', () => {
     expect(rig.helper!.exclude).toHaveBeenCalledWith(agent.hwnd, 60001);
     expect(user.alpha).toBe(255);
     expect(mixed.excluded).toBe(false);
+  });
+
+  it('用户页窗口尚未解析时不隐藏可能共享的窗口', async () => {
+    const rig = await createMultiWindowRig();
+    rig.windows.get(2)!.excluded = false;
+    vi.mocked(rig.helper!.exclude).mockClear();
+    await rig.cp.excludeExtraWindows(['AGENT1_T'], ['MAIN_T', 'PENDING_USER']);
+    expect(rig.helper!.exclude).not.toHaveBeenCalled();
   });
 
   it('清理启动占位页时保留用户随后打开的 about:blank', async () => {

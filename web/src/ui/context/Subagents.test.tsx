@@ -7,6 +7,7 @@ import {
   type DelegateModelList,
   type SubagentAccountOption,
   type SubagentConfig,
+  type SubagentRoute,
   type SubagentState,
   type SubagentTypeInfo,
 } from '@cosyee/shared';
@@ -14,6 +15,8 @@ import { api } from '../../core/api';
 import { mockContextUsage } from '../../mock/shell';
 import { ContextPanel } from './ContextPanel';
 import { resolveAgentTypes, type Subagents } from './Subagents';
+import { buildGroupMenuItems, formatDshUnavailableReason } from './routeControls';
+import type { MenuEntry } from '../menus/Menu';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -347,6 +350,40 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
 });
 
 describe('子代理 · 路线可用性标注', () => {
+  it('DeepSeek 仅因 Node 版本不可用时，路线下拉显示安全的版本原因；其它组不受影响', () => {
+    const textOf = (item: MenuEntry | undefined) => (item && 'note' in item ? item.note : undefined);
+    const items = buildGroupMenuItems({
+      accounts: [],
+      currentRoute: { backend: 'dsh', group: 'dsh', model: null, effort: null },
+      unavailableGroupReasons: { dsh: '运行环境不可用：DeepSeek Harness 需要 Node.js 24.22.3 以上，本机是 22.23.2' },
+      onSelect: () => undefined,
+    });
+    const dsh = items.find((item) => item.key === 'grp:dsh');
+    expect(textOf(dsh)).toContain('DeepSeek Harness 需要 Node.js 24.22.3 以上');
+    expect(textOf(dsh)).not.toContain('/');
+    expect(textOf(items.find((item) => item.key === 'grp:codebuddy'))).toContain('暂无可用账号');
+    // 组内有可用账号时，哪怕带着组原因也不改写该组提示
+    const available = buildGroupMenuItems({
+      accounts: [{ backend: 'dsh', id: 'd1', label: 'DeepSeek 主号', group: 'dsh' }],
+      currentRoute: null,
+      unavailableGroupReasons: { dsh: '运行环境不可用：DeepSeek Harness 需要 Node.js >=24.22.3 以上，本机是 v22.23.2' },
+      onSelect: () => undefined,
+    });
+    expect(textOf(available.find((item) => item.key === 'grp:dsh'))).toBe('1 个账号 · 默认 DeepSeek 主号');
+  });
+
+  it('formatDshUnavailableReason 只放行受控的版本提示，不透传任意错误或本地路径', () => {
+    expect(formatDshUnavailableReason('DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2'))
+      .toBe('运行环境不可用：DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2');
+    expect(formatDshUnavailableReason('DeepSeek Harness 需要 Node.js >=24.9 以上，没有找到可用的 node'))
+      .toBe('运行环境不可用：DeepSeek Harness 需要 Node.js >=24.9 以上，没有找到可用的 node');
+    // 路径、任意错误、其它原因都丢弃
+    expect(formatDshUnavailableReason('DeepSeek Harness 需要 Node.js >=24.9 以上，本机是 /Users/dane/.nvm/node')).toBeUndefined();
+    expect(formatDshUnavailableReason('DeepSeek Harness 需要 Node.js >=24.9 以上，本机是 C:\\node\\node.exe')).toBeUndefined();
+    expect(formatDshUnavailableReason('DeepSeek 账号未登录')).toBeUndefined();
+    expect(formatDshUnavailableReason('DeepSeek Harness 需要 Node.js ')).toBeUndefined();
+    expect(formatDshUnavailableReason(undefined)).toBeUndefined();
+  });
   const cfg: SubagentConfig = {
     ...DEFAULT_SUBAGENTS,
     mode: 'delegate',
@@ -361,6 +398,74 @@ describe('子代理 · 路线可用性标注', () => {
   const rerender = (p: Props, state: SubagentState) => act(() => root!.render(
     <ContextPanel usage={mockContextUsage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} subagents={{ ...p, state }} />,
   ));
+
+  it('verify 主备组合：Codex 主、CodeBuddy deepseek-v4.1-flash 备选 1、API 备选 2，DeepSeek 仅因 Node 版本不可用时下拉显示版本原因', () => {
+    const route: SubagentRoute = {
+      backend: 'codex',
+      group: 'codex',
+      model: null,
+      effort: null,
+      fallbacks: [
+        { group: 'codebuddy', model: 'deepseek-v4.1-flash', effort: null },
+        { group: 'api', model: null, effort: null },
+      ],
+    };
+    const verifyCfg: SubagentConfig = {
+      ...DEFAULT_SUBAGENTS,
+      mode: 'delegate',
+      delegate: {
+        default: { backend: 'claude', group: 'claude', model: null, effort: null },
+        agents: { verify: route },
+      },
+    };
+    const verifyAccounts: SubagentAccountOption[] = [
+      { backend: 'claude', id: 'default', label: 'cosyeey', group: 'claude' },
+      { backend: 'claude', id: 'api-1', label: '官方 API', group: 'api' },
+      { backend: 'codex', id: 'codex-1', label: 'codex@example.com', group: 'codex' },
+      { backend: 'codebuddy', id: 'cb-1', label: 'CodeBuddy 主号', group: 'codebuddy' },
+    ];
+    mount({
+      state: mkState({
+        config: verifyCfg,
+        accounts: verifyAccounts,
+        agents: [...sampleTypes, { name: 'verify', description: '运行检查并汇报结果', source: 'builtin', readOnly: true }],
+        disabledAgents: { native: [], delegate: [] },
+        routeStatus: {
+          default: { ok: true },
+          'agent:verify': {
+            ok: false,
+            reason: 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2',
+          },
+          'group:dsh': { ok: false, reason: 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2' },
+        },
+      }),
+    });
+    expect(chip('verify').getAttribute('aria-description')).toContain('单独配置：Codex → CodeBuddy · deepseek-v4.1-flash → API');
+    return openAgent('verify').then(() => {
+      // 主卡片展开后：主类型下拉里的 DeepSeek 置灰并显示版本原因，CodeBuddy 仍归 CodeBuddy 且有可用账号
+      open('verify 账号类型');
+      const dshRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'DeepSeek')!;
+      expect(dshRow.getAttribute('aria-disabled')).toBe('true');
+      expect(dshRow.textContent).toContain('运行环境不可用：DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2');
+      expect(dshRow.textContent).not.toContain('暂无可用账号');
+      expect(dshRow.textContent).not.toContain('/');
+      const cbRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'CodeBuddy')!;
+      expect(cbRow.getAttribute('aria-disabled')).toBe('true');
+      expect(cbRow.textContent).toContain('本路线里已经用了这个类型');
+      // 备选 1 是 CodeBuddy 的 deepseek-v4.1-flash：CodeBuddy 仍可选且保留在备选里，不与 DeepSeek 混淆
+      const apiRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'API')!;
+      expect(apiRow.getAttribute('aria-disabled')).toBe('true');
+      expect(apiRow.textContent).toContain('本路线里已经用了这个类型');
+      pick('Codex');
+      expandCard(1, dialog()!);
+      open('verify 备选 1 账号类型');
+      const cbPick = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'CodeBuddy')!;
+      expect(cbPick.getAttribute('aria-disabled')).toBeNull();
+      const dshPick = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'DeepSeek')!;
+      expect(dshPick.getAttribute('aria-disabled')).toBe('true');
+      expect(dshPick.textContent).toContain('DeepSeek Harness 需要 Node.js');
+    });
+  });
 
   it('默认路线不可用（仍是委派生效）时顶部醒目警示、默认路线旁标原因、收起标题可见；恢复后撤掉', () => {
     const p = mount({

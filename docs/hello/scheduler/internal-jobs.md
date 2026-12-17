@@ -74,7 +74,7 @@ paths:
 | `browser.idle:<profileId>` | 关闭空闲浏览器 | process / medium | once：最后一次 `touchIdle` + 空闲时限（默认 60 分钟） | `browser:<profileId>` | 否 | `browser/manager.ts:582` |
 | `browser.upload.cleanup:<profileId>:<uploadId>` | 清理过期上传文件 | disk / low | once：最后一次写入 + 1 小时 | `browser:<profileId>` | 否 | `browser/manager.ts:1163` |
 | `browser.children.poll:<profileId>` | 浏览器子进程和标签轮询 | observe | 原生 interval 2 秒 | `browser:<profileId>` | 否 | `browser/manager.ts:1630` |
-| `browser.takeover.poll:<profileId>:<targetId>` | 轮询网页接管按钮 | memory / low | interval 500 毫秒 | `browser:takeover` | 否 | `browser/takeoverOverlay.ts:49` |
+| `browser.takeover.poll:<profileId>:<targetId>` | 轮询网页接管按钮 | memory / low | interval 500 毫秒 | `browser:takeover` | 否 | `browser/takeoverOverlay.ts:89` |
 
 ### mail
 

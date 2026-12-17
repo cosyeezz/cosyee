@@ -1222,7 +1222,9 @@ export class Cast {
       if (eventType === 'mousePressed' || (eventType === 'mouseMoved' && heldButtons > 0)) {
         params.force = 0.5;
       }
-      await cdp.send('Input.dispatchMouseEvent', params, sid).catch(() => {});
+      // 发送后不等待回包：同一 CDP 连接上的消息保序，连续移动/滚轮/点击可以直接流水发下去，
+      // 不再每个事件串行等一次往返；左键按下前的下拉框探测仍在上面等待，保证顺序。
+      void cdp.send('Input.dispatchMouseEvent', params, sid).catch(() => {});
       return;
     }
 

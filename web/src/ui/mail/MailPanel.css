@@ -1355,3 +1355,133 @@ span.cz-mail-spin { display: inline-flex; }
 }
 :root[data-motion="reduce"] :is(.cz-mail-ai, .cz-mail-ai > *, .cz-mail-code::after, .cz-mail-code.is-done .cz-mail-code__v, .cz-mail-ai__fail-ic) { animation: none; }
 :root[data-motion="reduce"] .cz-mail-code:active { transform: none; }
+
+/* ───── 自定义域名邮箱转发（Cloudflare Email Routing） ───── */
+.cz-routing {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding-top: var(--sp-4);
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  min-width: 0;
+}
+.cz-routing__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-routing__title { margin: 0; font-size: var(--fs-md); font-weight: 600; color: var(--text); }
+.cz-routing__head-ops { display: flex; align-items: center; gap: var(--sp-1); flex: none; }
+.cz-routing-guide {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  min-width: 0;
+}
+.cz-routing-guide__title { font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
+.cz-routing-guide__title + .cz-mail-accts__hint { margin-top: calc(-1 * var(--sp-1)); }
+.cz-routing-token-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-routing-token-row > .ui-input { flex: 1 1 220px; min-width: 0; }
+.cz-routing-token-row > .ui-btn { flex: none; }
+.cz-routing-domains { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.cz-domain-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  min-width: 0;
+}
+.cz-domain-card__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-domain-card__title-wrap { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); min-width: 0; }
+.cz-domain-card__name { margin: 0; font-size: var(--fs-sm); font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.cz-domain-card__status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.cz-domain-card__errs {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-5);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.cz-domain-card__default { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
+.cz-domain-card__default-k { font-size: var(--fs-xs); color: var(--text-3); }
+.cz-domain-card__default-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
+.cz-domain-card__default-row > .ui-input { flex: 1 1 200px; min-width: 0; }
+.cz-domain-card__default-sel { flex: 0 1 200px; min-width: 0; }
+.cz-alias-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.cz-alias-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+  min-width: 0;
+}
+.cz-alias-card.is-disabled { opacity: .72; }
+.cz-alias-card__main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cz-alias-card__title { font-size: var(--fs-sm); font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.cz-alias-card__sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.cz-alias-card__state { display: inline-flex; align-items: center; gap: var(--sp-1); flex: none; }
+.cz-alias-card__warn { color: var(--warn); }
+.cz-alias-card__addr { color: var(--text-2); overflow-wrap: anywhere; user-select: text; }
+.cz-alias-card__to { color: var(--text-3); overflow-wrap: anywhere; }
+.cz-alias-card__tag { color: var(--text-3); }
+.cz-alias-card__ops { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1); }
+.cz-alias-card__ops > .ui-btn { max-width: 100%; }
+.cz-routing-dlg { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.cz-routing-dlg__addr { font-size: var(--fs-sm); font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.cz-routing-prefix-row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.cz-routing-prefix-row > .ui-input-wrap { flex: 1 1 auto; min-width: 0; }
+.cz-routing-prefix-row > .ui-btn { flex: none; }
+.cz-routing-preview {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+  margin-top: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  min-width: 0;
+}
+.cz-routing-preview__addr { color: var(--text); font-family: var(--font-mono); overflow-wrap: anywhere; user-select: text; }
+.cz-routing-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+}
+.cz-routing-menu-danger { color: var(--danger); }
+@media (max-width: 720px) {
+  .cz-domain-card__default-sel { flex: 1 1 100%; }
+  .cz-routing-token-row > .ui-input { flex: 1 1 100%; }
+}

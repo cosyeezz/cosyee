@@ -21,6 +21,7 @@ describe('CDP 中转 relay', () => {
   let childCreated: Array<{ callerId: string; targetId: string; url?: string }>;
   let inherited: Array<{ targetId: string; openerId: string; url?: string }>;
   let commandTargets: Array<{ callerId: string; targetId: string }>;
+  let inputHooks: string[];
   let upstreamSockets: WebSocket[];
   let ownedBy: Map<string, string>;
 
@@ -31,6 +32,7 @@ describe('CDP 中转 relay', () => {
     childCreated = [];
     inherited = [];
     commandTargets = [];
+    inputHooks = [];
     upstreamSockets = [];
     ownedBy = new Map();
     userControl = false;
@@ -44,6 +46,7 @@ describe('CDP 中转 relay', () => {
       ws.on('message', (data) => {
         const m = JSON.parse(String(data)) as { id: number; method: string; params?: Record<string, unknown> };
         upstreamSeen.push({ method: m.method, params: m.params });
+        if (m.method.startsWith('Input.')) inputHooks.push('upstream');
         if (m.method === 'Runtime.evaluate' && m.params?.expression === 'hold') return;
         if (m.method === 'Target.createTarget') {
           ws.send(JSON.stringify({ id: m.id, result: { targetId: 'CHILD_T1' } }));
@@ -87,6 +90,12 @@ describe('CDP 中转 relay', () => {
         },
         onCommandTarget: (callerId, targetId) => {
           commandTargets.push({ callerId, targetId });
+        },
+        beforeAiInput: async (callerId, targetId, method) => {
+          inputHooks.push(`before:${callerId}:${targetId}:${method}`);
+        },
+        afterAiInput: (callerId, targetId, method) => {
+          inputHooks.push(`after:${callerId}:${targetId}:${method}`);
         },
       } : null),
     });
@@ -167,6 +176,23 @@ describe('CDP 中转 relay', () => {
     ws.close();
   });
 
+  it('AI 向页签发输入指令前等待放行遮罩，回包后通知恢复；非输入指令不触发', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/main`);
+    await new Promise<void>((r) => ws.once('open', r));
+    await sendRpc(ws, 1, 'Target.attachToTarget', { targetId: 'MAIN_T1', flatten: true });
+    inputHooks = [];
+    await sendRpc(ws, 2, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 2 }, 'SESS_1');
+    expect(inputHooks).toEqual([
+      'before:main:MAIN_T1:Input.dispatchMouseEvent',
+      'upstream',
+      'after:main:MAIN_T1:Input.dispatchMouseEvent',
+    ]);
+    inputHooks = [];
+    await sendRpc(ws, 3, 'Runtime.evaluate', { expression: '1' }, 'SESS_1');
+    expect(inputHooks).toEqual([]);
+    ws.close();
+  });
+
   it('封锁等待该页签的 Chrome 回包，超时先明确拒绝再 detach，并丢弃迟到回包', async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/main`);
     const to = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/sub-b`);
@@ -206,13 +232,28 @@ describe('CDP 中转 relay', () => {
     to.close();
   });
 
-  it('子代理 Target.createTarget 强制 newWindow:true, background:true 并通知 onChildTargetCreated', async () => {
+  it('用户入口保留显式开窗参数，不登记任务归属', async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/main`);
+    await new Promise<void>((r) => ws.once('open', r));
+    const params = { url: 'about:blank', newWindow: true, background: false, width: 900 };
+    await sendRpc(ws, 1, 'Target.createTarget', params);
+    expect(upstreamSeen.at(-1)?.params).toEqual(params);
+    expect(childCreated).toEqual([]);
+    ws.close();
+  });
+
+  it('代理强制使用后台标签，丢弃窗口参数并按回包认领', async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/api/browser/cdp/${token}/default/sub-a`);
     await new Promise<void>((r) => ws.once('open', r));
 
-    const r = await sendRpc(ws, 1, 'Target.createTarget', { url: 'https://example.com' });
+    const r = await sendRpc(ws, 1, 'Target.createTarget', {
+      url: 'https://example.com', browserContextId: 'ctx', newWindow: true, background: false,
+      left: 10, top: 20, width: 800, height: 600, windowState: 'normal',
+    });
     expect((r.result as { targetId: string }).targetId).toBe('CHILD_T1');
-    expect(upstreamSeen.at(-1)?.params).toMatchObject({ newWindow: true, background: true });
+    expect(upstreamSeen.at(-1)?.params).toEqual({
+      url: 'https://example.com', browserContextId: 'ctx', newWindow: false, background: true,
+    });
     expect(childCreated).toEqual([{ callerId: 'sub-a', targetId: 'CHILD_T1', url: 'https://example.com' }]);
     ws.close();
   });

@@ -1,11 +1,13 @@
 // 定位 DeepSeek Harness（dsh）：COSYEE_DSH > PATH 里的 npm 垫片 > npm 全局目录。
 // dsh 是纯 node 包（bin = lib/bin.js），垫片只是 `node <pkg>/lib/bin.js`；直接 spawn 垫片既多一层 cmd.exe 又杀不干净，
-// 所以这里一律解析到 lib/bin.js，再用 node 启动（垫片同目录的 node.exe 优先，和 npm 垫片的行为一致）。
+// 所以这里一律解析到 lib/bin.js，再用按安装包 engines.node 筛选出的 node 启动（垫片邻近 Node/专用运行时优先）。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import semver from 'semver';
 import { cachedBinLookup, isFile } from '../claude/bin.js';
+import { cosyeeHome, pathKey } from '../paths.js';
 
 /** 未登录时给用户 / 模型看的提示 */
 export const DSH_NOT_LOGGED_IN = 'DeepSeek Harness 尚未登录：请先在左下角账号菜单「管理账号」里添加 DeepSeek 账号或 API Key，再重试。';
@@ -169,65 +171,231 @@ export function resetDshResolveCache(): void {
   cache = null;
 }
 
+/** 旧兜底门槛（安装包 engines.node 缺失/无效时使用，保持与旧版 dsh 要求一致） */
+const LEGACY_ENGINE_RANGE = `>=${DSH_MIN_NODE[0]}.${DSH_MIN_NODE[1]}.0`;
+const LEGACY_ENGINE_DISPLAY = `>=${DSH_MIN_NODE[0]}.${DSH_MIN_NODE[1]}`;
+
 /**
- * 跑 dsh 用的 node：npm 垫片同目录的 node(.exe) > PATH 里的 node > 当前进程的 node。
- * 包在 npm 全局目录（%APPDATA%\npm\node_modules\@deepseek-ai\dsh）时，垫片目录就是 node_modules 的上一级。
+ * 跑 dsh 用的 node 候选（按优先级去重）：
+ * npm 垫片邻近 node(.exe)（包在 npm 全局 node_modules 时垫片目录 = node_modules 上一级）
+ * > Cosyee 专用运行时 <COSYEE_HOME>/dsh-runtime/node（macOS/Linux bin/node，Windows node/node.exe）
+ * > PATH 里的 node > 当前进程的 node。
  */
-export function resolveDshNode(binJs: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+function nodeCandidates(binJs: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    if (!isFile(p)) return;
+    const key = pathKey(path.resolve(p));
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(p);
+  };
   const exe = isWinOf(platform) ? 'node.exe' : 'node';
   const pkgRoot = path.dirname(path.dirname(binJs));
   const nm = path.dirname(path.dirname(pkgRoot));
   const shimDir = path.basename(nm).toLowerCase() === 'node_modules' ? path.dirname(nm) : null;
   if (shimDir) {
-    const p = path.join(shimDir, exe);
-    if (isFile(p)) return p;
-    if (!isWinOf(platform)) {
-      const unixBin = path.join(path.dirname(shimDir), 'bin', 'node');
-      if (isFile(unixBin)) return unixBin;
-    }
+    add(path.join(shimDir, exe));
+    if (!isWinOf(platform)) add(path.join(path.dirname(shimDir), 'bin', 'node'));
   }
-  for (const d of splitPath(env, platform)) {
-    const p = path.join(d, exe);
-    if (isFile(p)) return p;
-  }
-  return process.execPath;
+  const home = env.COSYEE_HOME || cosyeeHome();
+  add(path.join(home, 'dsh-runtime', 'node', isWinOf(platform) ? 'node.exe' : 'bin/node'));
+  for (const d of splitPath(env, platform)) add(path.join(d, exe));
+  add(process.execPath);
+  return candidates;
 }
 
-/** 'v24.19.0' / '24.9.1' → [24, 19]；认不出返回 null */
+interface DshPackageEngine {
+  /** 有效 engines.node 范围；缺失/无效为 null（回退 LEGACY_ENGINE_RANGE） */
+  range: string | null;
+  /** 用于错误提示的范围（缺失/无效时为 >=24.9 兼容文案） */
+  displayRange: string;
+  mtimeMs: number;
+  size: number;
+}
+
+const packageEngineCache = new Map<string, DshPackageEngine>();
+
+/** 读 dsh 包 package.json 的 engines.node（按文件 mtime+size 缓存，不起进程；读不到/无效返回兜底） */
+function readDshEngine(binJs: string): DshPackageEngine {
+  const pkgPath = path.join(path.dirname(path.dirname(binJs)), 'package.json');
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(pkgPath);
+  } catch {
+    return { range: null, displayRange: LEGACY_ENGINE_DISPLAY, mtimeMs: -1, size: -1 };
+  }
+  const hit = packageEngineCache.get(pkgPath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit;
+  let range: string | null = null;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { engines?: { node?: unknown } };
+    const raw = pkg.engines?.node;
+    if (typeof raw === 'string' && raw.trim() && semver.validRange(raw)) range = raw.trim();
+  } catch { range = null; }
+  const entry: DshPackageEngine = { range, displayRange: range ?? LEGACY_ENGINE_DISPLAY, mtimeMs: st.mtimeMs, size: st.size };
+  packageEngineCache.set(pkgPath, entry);
+  return entry;
+}
+
+interface NodeProbe {
+  /** 探测时的可执行文件签名（mtime+size）；同路径被替换时失效重测 */
+  mtimeMs: number;
+  size: number;
+  at: number;
+  version: string | null;
+}
+
+const nodeVersionCache = new Map<string, NodeProbe>();
+let nodeProbeCount = 0;
+let nodeResolveCount = 0;
+
+/** 测试用：累计探测次数（真正 spawn `node --version` 的次数，不含 process.execPath 与缓存命中）与解析/检查调用次数 */
+export function dshNodeProbeStats(): { spawns: number; calls: number } {
+  return { spawns: nodeProbeCount, calls: nodeResolveCount };
+}
+
+/** 测试用：清 node 版本与 engines 缓存、探测计数 */
+export function resetDshNodeCache(): void {
+  nodeVersionCache.clear();
+  packageEngineCache.clear();
+  nodeProbeCount = 0;
+  nodeResolveCount = 0;
+}
+
+function fileSignature(p: string): { mtimeMs: number; size: number } | null {
+  try {
+    const st = fs.statSync(p);
+    return st.isFile() ? { mtimeMs: st.mtimeMs, size: st.size } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 探测 `node --version`（同步；缓存 10 分钟且按可执行文件 mtime/size 签名失效：同路径替换后重测）；
+ * 失败或输出不是有效版本返回 null。process.execPath 直接读 process.version，不计为探测。
+ */
+export function probeNodeVersion(nodePath: string, timeoutMs = 8000): string | null {
+  if (nodePath === process.execPath) return process.version;
+  const sig = fileSignature(nodePath);
+  if (!sig) return null;
+  const hit = nodeVersionCache.get(nodePath);
+  if (hit && hit.mtimeMs === sig.mtimeMs && hit.size === sig.size && Date.now() - hit.at < 10 * 60_000) return hit.version;
+  let version: string | null = null;
+  nodeProbeCount++;
+  try {
+    const r = spawnSync(nodePath, ['--version'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
+    if (!r.error && r.status === 0) version = String(r.stdout ?? '').trim() || null;
+  } catch { /* ignore */ }
+  if (version && !semver.valid(version.replace(/^v/, ''))) version = null;
+  nodeVersionCache.set(nodePath, { mtimeMs: sig.mtimeMs, size: sig.size, at: Date.now(), version });
+  return version;
+}
+
+/** `v24.19.0` / `24.9.1` → [24, 19]（兼容旧调用）；认不出返回 null */
 export function parseNodeVersion(raw: string): [number, number] | null {
   const m = /v?(\d+)\.(\d+)/.exec(raw.trim());
   return m ? [Number(m[1]), Number(m[2])] : null;
 }
 
+/** 旧兼容门槛判断（>=24.9，不读 engines）；保留导出供旧调用/测试使用 */
 export function nodeVersionOk(v: [number, number] | null): boolean {
   if (!v) return false;
   return v[0] > DSH_MIN_NODE[0] || (v[0] === DSH_MIN_NODE[0] && v[1] >= DSH_MIN_NODE[1]);
 }
 
-const nodeVersionCache = new Map<string, { at: number; v: string | null }>();
-
-/** `node --version`（同步、缓存 10 分钟）；失败返回 null */
-export function probeNodeVersion(nodePath: string, timeoutMs = 8000): string | null {
-  if (nodePath === process.execPath) return process.version;
-  const hit = nodeVersionCache.get(nodePath);
-  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.v;
-  let v: string | null = null;
-  try {
-    const r = spawnSync(nodePath, ['--version'], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
-    if (!r.error && r.status === 0) v = String(r.stdout ?? '').trim() || null;
-  } catch { /* ignore */ }
-  nodeVersionCache.set(nodePath, { at: Date.now(), v });
-  return v;
+function nodeVersionOfRaw(raw: string): string | null {
+  const clean = raw.trim().replace(/^v/, '');
+  return semver.valid(clean) ?? semver.coerce(clean)?.version ?? null;
 }
 
-/** Node.js 版本不够时的提示；够了返回 null */
-export function dshNodeError(binJs: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const node = resolveDshNode(binJs, env);
-  const raw = probeNodeVersion(node);
-  const v = raw ? parseNodeVersion(raw) : null;
-  if (nodeVersionOk(v)) return null;
-  const need = `${DSH_MIN_NODE[0]}.${DSH_MIN_NODE[1]}`;
-  return raw ? `DeepSeek Harness 需要 Node.js ${need} 以上，本机是 ${raw}` : `DeepSeek Harness 需要 Node.js ${need} 以上，没有找到可用的 node`;
+function probeSatisfies(raw: string | null, range: string): boolean {
+  if (!raw) return false;
+  const v = nodeVersionOfRaw(raw);
+  return !!v && semver.satisfies(v, range);
+}
+
+interface DshNodeChoice {
+  /** 选中的绝对路径：第一个兼容候选；都不兼容时为首个候选（供错误提示） */
+  node: string;
+  ok: boolean;
+  engine: DshPackageEngine;
+  /** 实际探测过的候选与版本（按探测顺序） */
+  tried: { node: string; raw: string | null }[];
+}
+
+/**
+ * 依次探测候选并按 engines 范围挑选第一个兼容项（不兼容/不可执行就继续下一个）。
+ * 结果并入 nodeVersionCache（按文件签名失效），不另设一层会过期的路径缓存：
+ * 同一 binJs + env 下重复调用只做 stat 与缓存命中，不再起进程；可执行文件被替换后候选版本重新探测并重新挑选。
+ */
+function chooseDshNode(binJs: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): DshNodeChoice {
+  const engine = readDshEngine(binJs);
+  const range = engine.range ?? LEGACY_ENGINE_RANGE;
+  const candidates = nodeCandidates(binJs, env, platform);
+  const tried: { node: string; raw: string | null }[] = [];
+  let firstNode = candidates[0] ?? process.execPath;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
+    const raw = probeNodeVersion(candidate);
+    if (i === 0) firstNode = candidate;
+    tried.push({ node: candidate, raw });
+    if (probeSatisfies(raw, range)) return { node: candidate, ok: true, engine, tried };
+  }
+  return { node: firstNode, ok: false, engine, tried };
+}
+
+/**
+ * 解析跑 dsh 用的 node 绝对路径：按安装包 engines.node（缺失/无效回退旧 >=24.9 门槛）筛选，
+ * 顺序为 npm 垫片邻近 Node > Cosyee 专用运行时 > PATH > 当前进程，跳过不兼容/不可执行候选；
+ * 没有任何兼容解释器时抛错（简短版本提示，不含本地路径），不返回不兼容的 node。
+ */
+export function resolveDshNode(binJs: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const resolved = resolveDshNodeDetailed(binJs, env, platform);
+  if (!resolved.ok) throw new Error(resolved.error ?? 'DeepSeek Harness 需要兼容的 Node.js 运行时');
+  return resolved.node;
+}
+
+/** 安装包声明的有效 engines.node 范围；缺失/无效返回 null（表示走旧门槛兜底） */
+export function dshNodeRange(binJs: string): string | null {
+  return readDshEngine(binJs).range;
+}
+
+/** 解析结果与拒绝原因（可用性检查、模型发现与 spawn 共用同一结果/绝对路径） */
+export interface DshNodeResolution {
+  node: string;
+  ok: boolean;
+  /** 无兼容解释器时的简短版本提示（不含本地路径）；可用为 null */
+  error: string | null;
+}
+
+function nodeErrorMessage(choice: DshNodeChoice): string {
+  const prefix = `DeepSeek Harness 需要 Node.js ${choice.engine.displayRange} 以上`;
+  const detected = choice.tried
+    .map((t) => (t.raw ? nodeVersionOfRaw(t.raw) ?? t.raw.replace(/^v/, '') : null))
+    .filter((v): v is string => !!v);
+  if (detected.length) return `${prefix}，本机是 ${detected[0]}`;
+  return `${prefix}，没有找到可用的 node`;
+}
+
+/**
+ * 解析 dsh 运行时 Node 并返回是否可用：ok=false 时 node 保留首个候选仅作兼容，
+ * error 是给界面展示的简短版本提示（不含本地路径）。
+ */
+export function resolveDshNodeDetailed(binJs: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): DshNodeResolution {
+  nodeResolveCount++;
+  const choice = chooseDshNode(binJs, env, platform);
+  return { node: choice.node, ok: choice.ok, error: choice.ok ? null : nodeErrorMessage(choice) };
+}
+
+/**
+ * Node.js 版本不满足 dsh 安装包 engines.node 时返回清晰提示，满足或找到兼容解释器返回 null。
+ * 保持 (binJs, env) 调用兼容；提示不含本地路径（只带版本范围与版本号），供 routeStatus.reason 展示给前端。
+ */
+export function dshNodeError(binJs: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | null {
+  return resolveDshNodeDetailed(binJs, env, platform).error;
 }
 
 const dshPkgVersionCache = new Map<string, { mtimeMs: number; size: number; version: string | null }>();

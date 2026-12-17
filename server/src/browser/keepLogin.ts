@@ -19,7 +19,7 @@ import type {
 import { ScheduleError } from '../scheduler/spec.js';
 import { scheduler } from '../scheduler/index.js';
 import { HttpError } from '../workspaces.js';
-import { withBackgroundTab } from './cdpTab.js';
+import { HiddenTabUnavailable, isBackgroundTarget, withBackgroundTab } from './cdpTab.js';
 import { isHeadlessHost as defaultIsHeadlessHost } from './chrome.js';
 import { hostMatches } from './keepLoginCookies.js';
 import { settledPage, type LoadedPage, type PageSnapshot } from './keepLoginPage.js';
@@ -57,6 +57,7 @@ const TAB_DWELL_MS: [number, number] = [2_000, 4_000];
 const RISK_BACKOFF_HOURS = [6, 24, 72] as const;
 const MAX_HISTORY = 30;
 const STAGGER_MS = 5_000;
+const WATCH_POLL_MS = 3_000;
 
 export class KeepLoginConflict extends HttpError {
   constructor(readonly code: string, message: string) { super(409, message); }
@@ -113,6 +114,7 @@ export interface LoginStoreLike {
 export interface KeepLoginSessionLike {
   isUserControl(): boolean;
   displayState(): BrowserDisplay;
+  runningCdpUrl?(): string | undefined;
   cdpUrl(): Promise<string>;
   loadedLoginPage?(targetId: string): Promise<LoadedPage | undefined>;
 }
@@ -158,7 +160,7 @@ export interface KeepLoginOptions {
   visitTab?: (
     cdpUrl: string,
     url: string,
-    opts: { timeoutMs: number; dwellMs: [number, number] },
+    opts: { signal: AbortSignal; timeoutMs: number; dwellMs: [number, number] },
   ) => Promise<PageSnapshot>;
   now?: () => number;
   random?: () => number;
@@ -201,20 +203,36 @@ interface ScheduleInfo {
 
 interface ManualLoginWatch {
   profile: string;
-  siteId: string;
-  startedAt: number;
+  revision: string;
+  hosts: readonly string[];
+  expires: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
+  poll?: NodeJS.Timeout;
+  tab?: { targetId: string; url: string };
+  last?: string;
+  running?: boolean;
+  dirty?: boolean;
+  attempts: number;
+  nextAt: number;
+}
+
+interface LoginCheck {
+  row: LoginRow;
+  controller: AbortController;
+  watch?: ManualLoginWatch;
+  promise: Promise<KeepLoginItem>;
 }
 
 async function defaultVisitTab(
   cdpUrl: string,
   url: string,
-  opts: { timeoutMs: number; dwellMs: [number, number] },
+  opts: { signal: AbortSignal; timeoutMs: number; dwellMs: [number, number] },
 ): Promise<PageSnapshot> {
   return withBackgroundTab(
     cdpUrl,
     url,
     settledPage,
-    { timeoutMs: opts.timeoutMs, dwellMs: opts.dwellMs },
+    { ...opts, hidden: true },
   );
 }
 
@@ -286,12 +304,9 @@ export class KeepLoginService {
   private started = false;
   private migrationReady: boolean;
   private lockEpoch = 0;
-  private reqSeq = 0;
-  private readonly latestSeq = new Map<string, number>();
-  private readonly inFlight = new Map<string, Promise<KeepLoginItem>>();
+  private readonly inFlight = new Map<string, LoginCheck>();
   private readonly scheduleMap = new Map<string, ScheduleInfo>();
   private readonly registeredIds = new Set<string>();
-  private readonly pendingPages = new Map<string, NodeJS.Timeout>();
   private readonly expiryTimers = new Map<string, NodeJS.Timeout>();
   private readonly manualLoginWatch = new Map<string, ManualLoginWatch>();
   private readonly ruleDrafts = new Map<string, RuleDraft>();
@@ -595,10 +610,7 @@ export class KeepLoginService {
     const saved = this.store.save(input);
     const item = this.buildItem(saved);
     const bindingChanged = !prev || prev.revision !== saved.revision || prev.profile !== saved.profile;
-    if (bindingChanged) {
-      this.latestSeq.set(saved.id, ++this.reqSeq);
-      this.manualLoginWatch.delete(saved.id);
-    }
+    if (bindingChanged || saved.paused) this.invalidate(saved.id);
     this.syncRowSchedule(saved, item, bindingChanged ? this.now() : undefined);
     this.emitChanged();
     return item;
@@ -611,13 +623,10 @@ export class KeepLoginService {
       this.store.removeProfile(profileId);
     }
     for (const [id, watch] of this.manualLoginWatch) {
-      if (watch.profile === profileId) this.manualLoginWatch.delete(id);
+      if (watch.profile === profileId) this.invalidate(id);
     }
-    for (const [key, timer] of this.pendingPages) {
-      if (key.startsWith(profileId + ':')) {
-        clearTimeout(timer);
-        this.pendingPages.delete(key);
-      }
+    for (const [id, check] of this.inFlight) {
+      if (check.row.profile === profileId) this.invalidate(id);
     }
     this.rebuildSchedules();
     this.emitChanged();
@@ -627,7 +636,6 @@ export class KeepLoginService {
   onVaultLocked(): void {
     this.lockEpoch++;
     this.clearPendingTimers();
-    this.manualLoginWatch.clear();
     this.ruleDrafts.clear();
     this.scheduleMap.clear();
     this.unregisterAllJobs();
@@ -666,17 +674,36 @@ export class KeepLoginService {
   }
 
   stop(): void {
-    if (!this.started) return;
     this.started = false;
     this.lockEpoch++;
     this.clearPendingTimers();
-    this.manualLoginWatch.clear();
     this.unregisterAllJobs();
   }
 
+  private endWatch(id: string): void {
+    const watch = this.manualLoginWatch.get(id);
+    if (!watch) return;
+    clearTimeout(watch.timer);
+    clearInterval(watch.poll);
+    clearTimeout(watch.expires);
+    this.manualLoginWatch.delete(id);
+    if (this.inFlight.get(id)?.watch === watch) this.cancelCheck(id);
+  }
+
+  private cancelCheck(id: string): void {
+    const check = this.inFlight.get(id);
+    this.inFlight.delete(id);
+    check?.controller.abort();
+  }
+
+  private invalidate(id: string): void {
+    this.endWatch(id);
+    this.cancelCheck(id);
+  }
+
   private clearPendingTimers(): void {
-    for (const timer of this.pendingPages.values()) clearTimeout(timer);
-    this.pendingPages.clear();
+    for (const id of this.manualLoginWatch.keys()) this.invalidate(id);
+    for (const id of this.inFlight.keys()) this.invalidate(id);
     for (const timer of this.expiryTimers.values()) clearTimeout(timer);
     this.expiryTimers.clear();
   }
@@ -827,7 +854,16 @@ export class KeepLoginService {
             return;
           }
         }
-        await this.checkNow(row.id);
+        try {
+          await this.requestCheck(row.id, undefined, ctx.signal);
+        } catch (error) {
+          if (ctx.manual || !(error instanceof KeepLoginConflict) || error.code !== 'silent_unavailable') throw error;
+          const later = this.now() + 1_800_000;
+          this.scheduleMap.set(row.id, { nextAt: later, nextReason: error.message });
+          ctx.skip(error.message);
+          ctx.setNextAt(later);
+          return;
+        }
         ctx.setNextAt(this.scheduleMap.get(row.id)?.nextAt ?? null);
       },
     }, row.id);
@@ -845,7 +881,17 @@ export class KeepLoginService {
       return;
     }
     const rows = this.store.list();
-    const keepIds = new Set(rows.map(r => r.id));
+    const keepIds = new Map(rows.map(r => [r.id, r]));
+    for (const [id, watch] of this.manualLoginWatch) {
+      const row = keepIds.get(id);
+      if (!row || row.paused || row.conflict || row.profile !== watch.profile || row.revision !== watch.revision
+        || this.isSnapshotRestoring()) this.invalidate(id);
+    }
+    for (const [id, check] of this.inFlight) {
+      const row = keepIds.get(id);
+      if (!row || row.conflict || row.paused !== check.row.paused || row.profile !== check.row.profile
+        || row.revision !== check.row.revision || this.isSnapshotRestoring()) this.cancelCheck(id);
+    }
     for (const id of [...this.registeredIds]) {
       if (!keepIds.has(id)) {
         this.engine.unregister(jobId(id));
@@ -896,6 +942,10 @@ export class KeepLoginService {
 
   /** 立即执行只读检查（同账号重复请求自动合并，跨身份串行排队，发起前复核目标是否变更） */
   checkNow(id: string): Promise<KeepLoginItem> {
+    return this.requestCheck(id);
+  }
+
+  private requestCheck(id: string, watch?: ManualLoginWatch, schedulerSignal?: AbortSignal): Promise<KeepLoginItem> {
     let initialRow: LoginRow;
     let initialRule: ResolvedSiteRule;
     let trimmed: string;
@@ -904,10 +954,13 @@ export class KeepLoginService {
       trimmed = typeof id === 'string' ? id.trim() : '';
       if (!trimmed) throw new HttpError(400, '缺少 id');
       const existing = this.inFlight.get(trimmed);
-      if (existing) return existing;
+      if (existing) return existing.promise;
 
       const found = this.findRow(trimmed);
       if (!found) throw new HttpError(404, '未找到该登录态条目');
+      if (watch && (found.paused || found.profile !== watch.profile || found.revision !== watch.revision)) {
+        throw new KeepLoginConflict('stale_check', '登录观察已失效');
+      }
       this.assertCheckable(found);
       initialRow = found;
       initialRule = this.resolveRule(found);
@@ -915,8 +968,8 @@ export class KeepLoginService {
       return Promise.reject(e);
     }
 
-    const reqSeq = ++this.reqSeq;
-    this.latestSeq.set(trimmed, reqSeq);
+    const controller = new AbortController();
+    const signal = schedulerSignal ? AbortSignal.any([controller.signal, schedulerSignal]) : controller.signal;
     const lockEpoch = this.lockEpoch;
     const expectedRevision = initialRow.revision;
     const expectedProfile = initialRow.profile;
@@ -930,12 +983,12 @@ export class KeepLoginService {
       if (this.isSnapshotRestoring()) {
         throw new KeepLoginConflict('snapshot_restoring', '快照恢复复核期间暂停登录态检查');
       }
-      if (this.latestSeq.get(trimmed) !== reqSeq) {
+      if (signal.aborted) {
         throw new KeepLoginConflict('stale_check', '账号绑定或规则已变更，已取消旧检查');
       }
       const row = this.findRow(trimmed);
       if (!row) throw new HttpError(404, '条目已不存在');
-      if (row.revision !== expectedRevision || row.profile !== expectedProfile) {
+      if (row.revision !== expectedRevision || row.profile !== expectedProfile || row.paused !== initialRow.paused) {
         throw new KeepLoginConflict('stale_check', '账号绑定已变更，已取消旧检查');
       }
       const rule = this.resolveRule(row);
@@ -943,16 +996,16 @@ export class KeepLoginService {
         throw new KeepLoginConflict('stale_check', '站点规则已变更，已取消旧检查');
       }
       const session = this.assertCheckable(row);
-      await this.runSingleCheck(row, rule, session, reqSeq, lockEpoch);
+      await this.runSingleCheck(row, rule, session, signal, lockEpoch, watch);
       const after = this.findRow(trimmed);
       return after ? this.buildItem(after) : this.buildItem(row);
     }).finally(() => {
-      if (this.inFlight.get(trimmed) === promise) {
+      if (this.inFlight.get(trimmed)?.controller === controller) {
         this.inFlight.delete(trimmed);
       }
     });
 
-    this.inFlight.set(trimmed, promise);
+    this.inFlight.set(trimmed, { row: initialRow, controller, promise, watch });
     return promise;
   }
 
@@ -960,8 +1013,9 @@ export class KeepLoginService {
     row: LoginRow,
     rule: ResolvedSiteRule,
     session: KeepLoginSessionLike,
-    reqSeq: number,
+    signal: AbortSignal,
     lockEpoch: number,
+    watch?: ManualLoginWatch,
   ): Promise<void> {
     const visit = this.opts.visitTab ?? defaultVisitTab;
     const checkedAt = this.now();
@@ -971,18 +1025,28 @@ export class KeepLoginService {
 
     let snap: PageSnapshot | null = null;
     let visitError: string | null = null;
+    let cdp: string | undefined;
     try {
-      const cdp = await session.cdpUrl();
-      snap = await visit(cdp, row.url, { timeoutMs: TAB_TIMEOUT_MS, dwellMs: TAB_DWELL_MS });
+      // 观察只复用现有实例。无界面主机仍可按原计划启动并检查。
+      cdp = session.runningCdpUrl?.();
+      if (!cdp && session.runningCdpUrl && (watch || !this.isHeadless())) {
+        throw new HiddenTabUnavailable();
+      }
+      cdp ??= await session.cdpUrl();
+      if (signal.aborted) return;
+      snap = await visit(cdp, row.url, { signal, timeoutMs: TAB_TIMEOUT_MS, dwellMs: TAB_DWELL_MS });
     } catch (e) {
+      if (signal.aborted) return;
+      if (e instanceof HiddenTabUnavailable) throw new KeepLoginConflict('silent_unavailable', e.message);
       visitError = sanitizeErrorText(e);
     }
 
-    // 写入前严格校验：锁定状态、快照恢复态、账号修订、本机身份实例、规则版本、请求序号全部必须仍匹配
+    // 写入前严格校验：锁定状态、快照恢复态、账号修订、本机身份实例、规则版本、请求仍有效
     if (this.lockEpoch !== lockEpoch || this.isLocked() || this.isSnapshotRestoring()) return;
-    if (this.latestSeq.get(row.id) !== reqSeq) return;
+    if (signal.aborted || session.isUserControl() || session.displayState() === 'front') return;
+    if (cdp && session.runningCdpUrl && session.runningCdpUrl() !== cdp) return;
     const fresh = this.findRow(row.id);
-    if (!fresh || fresh.revision !== expectedRevision || fresh.profile !== expectedProfile) return;
+    if (!fresh || fresh.conflict || fresh.paused !== row.paused || fresh.revision !== expectedRevision || fresh.profile !== expectedProfile) return;
     if (!this.hasLocalProfile(fresh.profile)) return;
     const freshRule = this.resolveRule(fresh);
     if (freshRule.version !== expectedRuleVersion || freshRule.error) return;
@@ -1030,7 +1094,6 @@ export class KeepLoginService {
       });
 
       if (evaluation.status === 'in') {
-        this.manualLoginWatch.delete(fresh.id);
         nextLocal = {
           revision: expectedRevision,
           profile: expectedProfile,
@@ -1104,6 +1167,7 @@ export class KeepLoginService {
     }
 
     this.store.writeLocal(fresh.id, expectedRevision, nextLocal as unknown as Record<string, unknown>);
+    if (nextLocal.status === 'in') this.endWatch(fresh.id);
     const updatedRow = this.findRow(fresh.id) ?? { ...fresh, local: nextLocal as unknown as Record<string, unknown> };
     const updatedItem = this.buildItem(updatedRow);
     this.syncRowSchedule(updatedRow, updatedItem);
@@ -1152,11 +1216,28 @@ export class KeepLoginService {
     if (!row.profile || !this.hasLocalProfile(row.profile)) {
       throw new KeepLoginConflict('missing_profile', '本机缺少对应浏览器身份，请先选择本机身份');
     }
-    this.manualLoginWatch.set(row.id, {
-      profile: row.profile,
-      siteId: normalizeSiteId(row.siteId, row.url),
-      startedAt: this.now(),
-    });
+    this.invalidate(row.id);
+    if (!row.paused) {
+      const { hosts } = this.resolveRule(row).spec;
+      const expires = setTimeout(() => this.endWatch(row.id), 15 * 60_000);
+      expires.unref?.();
+      const watch: ManualLoginWatch = {
+        profile: row.profile, revision: row.revision, expires, attempts: 0, nextAt: 0,
+        hosts: hosts.length ? hosts : [extractHost(row.url)].filter(Boolean),
+      };
+      this.manualLoginWatch.set(row.id, watch);
+      // 同网址 SPA 或页面加载完成可能不改变标签栏元数据，观察期内轮询页头身份信号。
+      const session = this.opts.getSession(row.profile);
+      if (session.loadedLoginPage) {
+        watch.poll = setInterval(() => {
+          if (this.manualLoginWatch.get(row.id) !== watch) return;
+          if (!this.started || this.isLocked() || this.isSnapshotRestoring()) return;
+          if (watch.running || watch.timer || !watch.tab || watch.attempts >= 5 || this.now() < watch.nextAt) return;
+          this.runInspect(row.id, watch);
+        }, WATCH_POLL_MS);
+        watch.poll.unref?.();
+      }
+    }
     return { url: row.url, profile: row.profile };
   }
 
@@ -1204,6 +1285,7 @@ export class KeepLoginService {
       ...(prev?.lastEvidence ? { lastEvidence: prev.lastEvidence } : {}),
       history,
     };
+    this.invalidate(row.id);
     this.store.writeLocal(row.id, row.revision, nextLocal as unknown as Record<string, unknown>);
     const updated = this.findRow(row.id) ?? { ...row, local: nextLocal as unknown as Record<string, unknown> };
     const item = this.buildItem(updated);
@@ -1234,7 +1316,7 @@ export class KeepLoginService {
     }
 
     const saved = this.store.save({ id: row.id, verifiedId });
-    this.latestSeq.set(saved.id, ++this.reqSeq);
+    this.invalidate(saved.id);
     const item = this.buildItem(saved);
     this.syncRowSchedule(saved, item, this.now());
     this.emitChanged();
@@ -1248,7 +1330,7 @@ export class KeepLoginService {
     if (!profile) throw new HttpError(400, '缺少 profile');
     if (!this.hasLocalProfile(profile)) throw new HttpError(400, `本机不存在浏览器身份：${profile}`);
     const saved = this.store.save({ id: row.id, profile, localOnly: true });
-    this.latestSeq.set(saved.id, ++this.reqSeq);
+    this.invalidate(saved.id);
     const item = this.buildItem(saved);
     this.syncRowSchedule(saved, item, this.now());
     this.emitChanged();
@@ -1663,7 +1745,7 @@ export class KeepLoginService {
     const rows = this.store.list().filter(r => normalizeSiteId(r.siteId, r.url) === siteId);
     let staggerIndex = 0;
     for (const row of rows) {
-      this.latestSeq.set(row.id, ++this.reqSeq);
+      this.invalidate(row.id);
       const item = this.buildItem(row);
       if (!this.canAutoSchedule(row, item)) {
         this.syncRowSchedule(row, item);
@@ -1675,40 +1757,79 @@ export class KeepLoginService {
     this.emitChanged();
   }
 
-  /** 监听手动登录后的页面变化，触发一次只读核验（打开/关闭页面本身绝不判成功） */
+  /** 标签列表是整份快照。每次人工登录只跟踪一个匹配页面，优先保留已有目标。 */
   observeTabs(profile: string, tabs: readonly { targetId: string; url: string }[]): void {
     if (!this.started || this.isLocked() || this.isSnapshotRestoring()) return;
-    const watched = [...this.manualLoginWatch.entries()].filter(([, w]) => w.profile === profile);
-    if (!watched.length) return;
-
-    for (const { targetId, url } of tabs) {
-      if (!URL.canParse(url)) continue;
-      const tabHost = extractHost(url);
-      const matchingIds = watched
-        .filter(([id]) => {
-          const row = this.findRow(id);
-          if (!row || row.profile !== profile) return false;
-          const rule = this.resolveRule(row);
-          const hosts = rule.spec.hosts.length ? rule.spec.hosts : [extractHost(row.url)].filter(Boolean);
-          return hosts.some(h => exactHostMatches(tabHost, h));
-        })
-        .map(([id]) => id);
-      if (!matchingIds.length) continue;
-
-      const key = `${profile}:${targetId}`;
-      if (this.pendingPages.has(key)) continue;
-      const timer = setTimeout(() => {
-        this.pendingPages.delete(key);
-        for (const rowId of matchingIds) {
-          const row = this.findRow(rowId);
-          if (!row) continue;
-          const item = this.buildItem(row);
-          if (item.cooldownUntil && item.cooldownUntil > this.now()) continue;
-          void this.checkNow(rowId).catch(() => {});
+    for (const [id, watch] of this.manualLoginWatch) {
+      if (watch.profile !== profile) continue;
+      const matches = tabs.filter(t => {
+        if (isBackgroundTarget(t.targetId)) return false;
+        const host = extractHost(t.url);
+        return !!host && watch.hosts.some(h => exactHostMatches(host, h));
+      });
+      const tab = matches.find(t => t.targetId === watch.tab?.targetId) ?? matches.at(-1);
+      if (!tab) {
+        if (watch.tab && !tabs.some(t => t.targetId === watch.tab?.targetId)) this.endWatch(id);
+        else {
+          clearTimeout(watch.timer);
+          watch.timer = undefined;
+          watch.tab = undefined;
         }
-      }, 1500);
-      timer.unref?.();
-      this.pendingPages.set(key, timer);
+        continue;
+      }
+      watch.tab = { targetId: tab.targetId, url: tab.url };
+      this.queueObservation(id, watch);
+    }
+  }
+
+  private queueObservation(id: string, watch: ManualLoginWatch): void {
+    if (watch.running) {
+      watch.dirty = true;
+      return;
+    }
+    // 标签通知与观察轮询合并到最新快照，未确认时最多再试四次。
+    if (watch.timer || !watch.tab || watch.attempts >= 5) return;
+    watch.timer = setTimeout(() => {
+      watch.timer = undefined;
+      this.runInspect(id, watch);
+    }, Math.max(1500, watch.nextAt - this.now()));
+    watch.timer.unref?.();
+  }
+
+  private runInspect(id: string, watch: ManualLoginWatch): void {
+    watch.running = true;
+    watch.dirty = false;
+    void this.inspectLogin(id, watch).catch(() => {}).finally(() => {
+      watch.running = false;
+      if (watch.dirty && this.manualLoginWatch.get(id) === watch) this.queueObservation(id, watch);
+    });
+  }
+
+  private async inspectLogin(id: string, watch: ManualLoginWatch): Promise<void> {
+    const tab = watch.tab;
+    if (!tab || !this.started || this.isLocked() || this.manualLoginWatch.get(id) !== watch) return;
+    const row = this.findRow(id);
+    if (!row || row.paused || row.revision !== watch.revision || row.profile !== watch.profile) return;
+    const session = this.assertCheckable(row);
+    const endpoint = session.runningCdpUrl?.();
+    if (session.runningCdpUrl && !endpoint) {
+      this.endWatch(id);
+      return;
+    }
+    // 同网址刷新看文档时间，SPA 看页头身份信号。读取失败不将缺失值当作一次新导航。
+    const page = await session.loadedLoginPage?.(tab.targetId);
+    if (this.manualLoginWatch.get(id) !== watch || watch.tab?.targetId !== tab.targetId || watch.tab.url !== tab.url) return;
+    if (session.runningCdpUrl?.() !== endpoint) return;
+    if (session.loadedLoginPage && (!page?.complete || new URL(page.finalUrl).href !== new URL(tab.url).href)) return;
+    if (this.isLocked() || this.isSnapshotRestoring()) return;
+    const key = JSON.stringify([tab.targetId, tab.url, page?.startedAt, page?.signedIn, page?.account, page?.userId]);
+    if (watch.last === key || session.isUserControl() || session.displayState() === 'front') return;
+    watch.last = key;
+    watch.attempts++;
+    try {
+      await this.requestCheck(id, watch);
+    } finally {
+      watch.nextAt = this.now() + 5000 * 2 ** (watch.attempts - 1);
     }
   }
 }

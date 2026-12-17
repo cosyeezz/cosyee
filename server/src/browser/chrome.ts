@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { BrowserDisplay } from '@cosyee/shared';
+import { isBackgroundTarget } from './cdpTab.js';
 import { CdpConn } from './cdpConn.js';
 import { CHROME_DISABLE_FEATURES, CHROME_HEADED_DISABLE_FEATURES, CHROME_SCREEN_INFO, resolveBrowserLang } from './skill.js';
 import type { WinHelperEvent, WindowHelperLike } from './winHelper.js';
@@ -914,16 +915,20 @@ export class ChromeProcess {
     const conn = this.cdp();
     if (!helper || !pid || !conn) return [];
     const userWindows = new Map<number, string>();
-    await Promise.all(userTargetIds.map(async (id) => {
+    const resolved = await Promise.all(userTargetIds.map(async (id) => {
       const windowId = await this.resolveWindowIdForTarget(conn, id);
       if (windowId !== null) userWindows.set(windowId, id);
+      return windowId;
     }));
+    // 用户页可能还在创建，无法确定归属窗口时跳过本轮整窗隐藏。
+    const canExclude = !resolved.includes(null);
     const st = await helper.state(pid).catch(() => null);
     if (!st) return [];
     const windowState = new Map(st.windows.map((w) => [w.hwnd, w]));
     const agentWindows = new Set<number>();
     const excluded: number[] = [];
     for (const id of agentTargetIds) {
+      if (!canExclude) break;
       const info = await this.windowOf(id).catch(() => null);
       if (!info || info.isMain || info.isKeepalive || userWindows.has(info.windowId)) continue;
       agentWindows.add(info.hwnd);
@@ -965,7 +970,7 @@ export class ChromeProcess {
     const r = await conn.send<{ targetInfos?: Array<{ targetId?: string; type?: string; url?: string; title?: string }> }>('Target.getTargets').catch(() => ({ targetInfos: [] }));
     const list = Array.isArray(r.targetInfos) ? r.targetInfos : [];
     return list
-      .filter((t) => t && t.type === 'page' && typeof t.targetId === 'string')
+      .filter((t) => t && t.type === 'page' && typeof t.targetId === 'string' && !isBackgroundTarget(t.targetId, this.wsUrl ?? undefined))
       .map((t) => ({ targetId: t.targetId!, url: String(t.url ?? ''), title: String(t.title ?? '') }));
   }
 
@@ -1038,13 +1043,15 @@ export class ChromeProcess {
 
   /** 主窗口曾被关掉后，由外部（如 AI 经中转建页）出现新主标签时重新接管窗口并恢复显示状态 */
   async adoptNewMainWindow(targetId: string): Promise<void> {
+    if (isBackgroundTarget(targetId, this.wsUrl ?? undefined)) return;
     if (this.recoveringMain || !this.running() || this.opts.headless || (this._display !== 'closed' && !this._mainWindowClosed)) return;
     const conn = this.cdp();
     if (!conn) return;
     this.recoveringMain = true;
     try {
       const w = await conn.send<{ windowId?: number }>('Browser.getWindowForTarget', { targetId }).catch(() => null);
-      if (typeof w?.windowId === 'number') this._mainWindowId = w.windowId;
+      if (typeof w?.windowId !== 'number' || w.windowId === this._keepaliveWindowId || this.cdp() !== conn) return;
+      this._mainWindowId = w.windowId;
       if (this.opts.helper && this.pid) {
         await this.manageMainWindow();
         this._mainWindowClosed = false;
@@ -1455,7 +1462,7 @@ export class ChromeProcess {
     } else if (this.followingWindowId === info.windowId) {
       await this.stopFollow(targetId);
     } else {
-      // 代理窗口由 newWindow 创建时会继承启动时的屏幕外坐标，首次调出前先移回工作区
+      // 旧版代理独立窗口可能继承启动时的屏幕外坐标，首次调出前先移回工作区
       await this.ensureOnScreenBeforeFront(conn, info.windowId);
     }
 

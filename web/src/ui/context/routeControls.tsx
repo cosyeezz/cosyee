@@ -100,6 +100,22 @@ export function expandStep(step: SubagentRouteStep): SubagentRoute {
   return { backend: backendForGroup(step.group), group: step.group, model: step.model, effort: step.effort };
 }
 
+/** DeepSeek Harness 版本不足提示的前缀（server/src/delegate/dsh.ts 的 dshNodeError） */
+const DSH_NODE_REASON_PREFIX = 'DeepSeek Harness 需要 Node.js ';
+
+/**
+ * 把服务端 routeStatus.reason 里的 DeepSeek Node 版本提示转成路线下拉的简短说明。
+ * 只接受以「DeepSeek Harness 需要 Node.js 版本范围...」开头的受控提示；任意错误、超长文本和含本地路径的内容返回 undefined。
+ */
+export function formatDshUnavailableReason(reason: string | undefined): string | undefined {
+  const text = reason?.trim();
+  if (!text || text.length > 160) return undefined;
+  if (!text.startsWith(DSH_NODE_REASON_PREFIX)) return undefined;
+  if (!/^[>=<^~\d]/.test(text.slice(DSH_NODE_REASON_PREFIX.length))) return undefined;
+  if (/[\/\\:\u0000-\u001f\u007f]/.test(text)) return undefined;
+  return `运行环境不可用：${text}`;
+}
+
 /** 构建按账号类型（group）展示的下拉菜单项：每项显示品牌图标、类型名、账号数与当前默认账号；无账号的类型置灰 */
 export function buildGroupMenuItems(o: {
   accounts: readonly SubagentAccountOption[];
@@ -114,6 +130,8 @@ export function buildGroupMenuItems(o: {
   usedGroups?: readonly DelegateAccountGroup[];
   /** 可选过滤：只展示满足条件的账号类型组 */
   filterGroup?: (group: DelegateAccountGroup) => boolean;
+  /** 组内没有可用账号时的替代说明（如 DeepSeek 的 Node 版本原因）；只替换无账号提示，不影响置灰条件 */
+  unavailableGroupReasons?: Partial<Record<DelegateAccountGroup, string>>;
 }): MenuEntry[] {
   const items: MenuEntry[] = [];
   if (o.allowFollowDefault) {
@@ -133,7 +151,10 @@ export function buildGroupMenuItems(o: {
     const noAccount = list.length === 0;
     const usedElsewhere = !!o.usedGroups?.includes(g.group) && o.currentRoute?.group !== g.group;
     const disabled = noAccount || usedElsewhere;
-    const note = noAccount
+    const unavailableReason = o.unavailableGroupReasons?.[g.group];
+    const note = noAccount && unavailableReason
+      ? unavailableReason
+      : noAccount
       ? '暂无可用账号，请先在账号管理中添加'
       : usedElsewhere
         ? '本路线里已经用了这个类型'
@@ -530,6 +551,8 @@ export interface RouteCardsProps {
   onLoadDelegateModels?: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
   fallbackModelList?: readonly CliModel[] | null;
   fallbackModelMap?: ApiModelMap | null;
+  /** 组内没有可用账号时的替代说明（如 DeepSeek 的 Node 版本原因） */
+  unavailableGroupReasons?: Partial<Record<DelegateAccountGroup, string>>;
 }
 
 /**
@@ -540,6 +563,7 @@ export function RouteCards({
   label, mainPrefix, route, accounts, defaultAccounts, onChange, followDefault,
   filterBackend, standalone = false, disabled = false, initialOpenMain = false, effortFieldLabel = '思考强度',
   claudeModels, onLoadClaudeModels, delegateModels, onLoadDelegateModels, fallbackModelList, fallbackModelMap,
+  unavailableGroupReasons,
 }: RouteCardsProps) {
   // 换了类型或刚添加的卡片保持展开（卡片按账号类型记 id，换类型等于换了一张）
   const [openHint, setOpenHint] = useState<string[]>(() => (initialOpenMain ? [route.group] : []));
@@ -585,6 +609,7 @@ export function RouteCards({
     const groupItems = buildGroupMenuItems({
       accounts,
       defaultAccounts,
+      unavailableGroupReasons,
       currentRoute: asRoute,
       usedGroups: steps.map((st) => st.group),
       filterGroup: filterBackend ? allowGroup : undefined,

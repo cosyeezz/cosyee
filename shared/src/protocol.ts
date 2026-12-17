@@ -600,7 +600,8 @@ export interface SubagentState {
   /**
    * 配置里每条路线现在能不能用（账号登录状态与额度窗口）：默认路线的 key 是 'default'，类型自己的路线是 `agent:<类型名>`。
    * 默认路线这里也算额度，所以可能 effective 仍是委派但 default.ok = false。mcp = false：该路线的子代理用不了 MCP。
-   * chainIndex：路线配了备选且当前生效的不是主类型时，生效的是第几项（0 = 主类型，1 = 备选 1…）。老服务端不给
+   * chainIndex：路线配了备选且当前生效的不是主类型时，生效的是第几项（0 = 主类型，1 = 备选 1…）。
+   * `group:<账号类型>`：该类型有合格候选账号但全部因运行环境（目前只有 dsh 的 Node.js 版本）被筛掉时的受控原因。老服务端不给
    */
   routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean; chainIndex?: number }>;
   /** 可配置的代理类型（按当前工作区解析项目级智能体；GET /api/subagents?cwd=...）；老服务端不给 */

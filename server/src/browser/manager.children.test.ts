@@ -244,21 +244,20 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     expect(broadcasts).toHaveLength(n + 1);
   });
 
-  it('接管浮层只在用户看得到时注入：无可见观众且本机窗口隐藏时不建，前台时建', () => {
+  it('接管浮层在 AI 指令后即创建并保持，不依赖窗口当前是否看得到；接管后移除', async () => {
     const { s } = makeManager();
     const caller = sessionCallerOf('overlay-session');
     registerBrowserCaller({ caller, kind: 'session', label: '主', sessionId: 'overlay-session' });
     const overlays = (s as unknown as { overlays: Map<string, { stop(): void }> }).overlays;
     try {
       s.relayView().onChildTargetCreated?.(caller, CHILD, 'https://a.test');
-      const display = vi.spyOn(s.chrome, 'display').mockReturnValue('hidden');
+      vi.spyOn(s.chrome, 'display').mockReturnValue('hidden');
       vi.spyOn(s.cast, 'visibleFullViewerCount').mockReturnValue(0);
       s.onRelayCommand({ profileId: 'default', callerId: caller, targetId: CHILD, method: 'Page.navigate', at: Date.now() });
       expect(cards.list('overlay-session')).toHaveLength(1);
-      expect(overlays.has(CHILD)).toBe(false);
-      display.mockReturnValue('front');
-      s.onRelayCommand({ profileId: 'default', callerId: caller, targetId: CHILD, method: 'Page.navigate', at: Date.now() });
       expect(overlays.has(CHILD)).toBe(true);
+      await s.setOwner('user', CHILD);
+      expect(overlays.has(CHILD)).toBe(false);
     } finally {
       for (const o of overlays.values()) o.stop();
       overlays.clear();
@@ -414,6 +413,32 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it('读取运行实例地址不会启动 Chrome', () => {
+    const { s } = makeManager();
+    const ensure = vi.spyOn(s.chrome, 'ensure');
+    const endpoint = vi.spyOn(s.chrome, 'wsEndpoint').mockReturnValue(null);
+    expect(s.runningCdpUrl()).toBeUndefined();
+    endpoint.mockReturnValue('ws://127.0.0.1:9222/devtools/browser/test');
+    expect(s.runningCdpUrl()).toBe('ws://127.0.0.1:9222/devtools/browser/test');
+    expect(ensure).not.toHaveBeenCalled();
+  });
+
+  it('Windows 只剩保活窗时并发建页只恢复一个主窗，不激活窗口', async () => {
+    const { s } = makeManager(true, undefined, new WindowHelper());
+    vi.spyOn(s.chrome, 'display').mockReturnValue('closed');
+    vi.spyOn(s.chrome, 'keepaliveTargetId').mockReturnValue(MAIN);
+    const ensure = vi.spyOn(s.chrome, 'ensureMainWindow').mockResolvedValue(CHILD);
+    const send = vi.spyOn(cdpConn!, 'send');
+    const view = s.relayView();
+    await view.beforeChildCreate();
+    expect(ensure).not.toHaveBeenCalled();
+    liveTargets = liveTargets.filter((t) => t.targetId === MAIN);
+    await Promise.all([view.beforeChildCreate(), view.beforeChildCreate()]);
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(ensure).toHaveBeenCalledWith('about:blank');
+    expect(send.mock.calls.some(([method]) => method === 'Target.activateTarget')).toBe(false);
+  });
+
   it('display 按指定页签或面板查看页调出窗口，已显露时切换窗口', async () => {
     const { s } = makeManager(true, undefined, new WindowHelper());
     vi.spyOn(s, 'ensureStarted').mockResolvedValue();
@@ -421,7 +446,9 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     const front = vi.spyOn(s.chrome, 'front').mockResolvedValue();
     s.ownership.claim(CHILD, sessionCallerOf('window-a'));
     s.ownership.claim(OTHER_CHILD, sessionCallerOf('window-b'));
+    const send = vi.spyOn(cdpConn!, 'send');
     await s.display('front', CHILD);
+    expect(send).toHaveBeenCalledWith('Target.activateTarget', { targetId: CHILD });
     await s.switchTab(OTHER_CHILD);
     await s.display('front');
     expect(front.mock.calls).toEqual([[CHILD], [OTHER_CHILD], [OTHER_CHILD]]);
@@ -824,8 +851,8 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     // 主会话并发 3 次调用 agentCdpUrl：只重建一次
     await Promise.all([s.agentCdpUrl(sA), s.agentCdpUrl(sA), s.agentCdpUrl(sA)]);
     expect(createdTargets).toHaveLength(5);
-    expect(createdTargets[0]).toEqual({ url: 'https://p2.example.com', newWindow: true, background: true });
-    expect(createdTargets.every((t) => t.newWindow && t.background && t.url?.startsWith('https://'))).toBe(true);
+    expect(createdTargets[0]).toEqual({ url: 'https://p2.example.com', newWindow: false, background: true });
+    expect(createdTargets.every((t) => t.newWindow === false && t.background && t.url?.startsWith('https://'))).toBe(true);
     expect(s.ownership.tabsOf(sA)).toHaveLength(5);
 
     // 使用 --no-pin-tab tab <targetId> 绑定当前页，只调用一次

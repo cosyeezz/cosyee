@@ -120,6 +120,8 @@ export interface BrowserManagerOptions {
   cards?: BrowserCardStore;
   currentTurnUserId?: (id: string) => string | undefined;
   interruptSession?: (id: string) => boolean;
+  /** 主会话是否仍在运行：接管浮层随 AI 回合结束自动消失 */
+  isSessionRunning?: (id: string) => boolean;
 }
 
 /** 标签页冲突信息：浏览器层只认 agent-browser 会话名与 caller，拿不到 Cosyee 会话 id */
@@ -427,6 +429,8 @@ interface SessionOptions {
   cards?: BrowserCardStore;
   currentTurnUserId?: (id: string) => string | undefined;
   interruptSession?: (id: string) => boolean;
+  /** 主会话是否仍在运行：接管浮层随 AI 回合结束自动消失 */
+  isSessionRunning?: (id: string) => boolean;
 }
 
 /** 一个身份对应的浏览器：由服务端直管 Chrome 进程、推流与控制权 */
@@ -459,6 +463,7 @@ export class BrowserSession {
   private childAgain = false;
   private windowSyncTimer: NodeJS.Timeout | null = null;
   /** Chrome 空闲退出后主会话按网址重建页签的并发去重表 */
+  private preparingAgentWindow?: Promise<void>;
   private restoringCallers = new Map<string, Promise<void>>();
 
   /** 前端 full 面板上报的最新内容区尺寸与跟随防抖/校准状态 */
@@ -874,8 +879,10 @@ export class BrowserSession {
         if (targetId && !(await this.readPageTargets()).some((t) => t.targetId === targetId)) {
           throw new HttpError(404, '标签页不存在');
         }
-        // 没有窗口助手（Mac / Linux）不按页签显露窗口，只保留原有的主窗口行为；推流目标由 switch 切换。
-        await this.chrome.front(this.opts.helper ? targetId ?? this.viewingTargetId() ?? undefined : undefined);
+        // 同窗可能有多张任务页，用户主动调出时还需选中对应标签。
+        const selected = targetId ?? (this.opts.helper ? this.viewingTargetId() ?? undefined : undefined);
+        if (this.opts.helper || !selected) await this.chrome.front(selected);
+        if (selected) await this.chrome.cdp()?.send('Target.activateTarget', { targetId: selected });
       } else {
         if (this.chrome.running()) await this.chrome.hide();
       }
@@ -1077,6 +1084,7 @@ export class BrowserSession {
     if (!tabs.length) return;
     const cdp = this.chrome.cdp();
     if (!cdp?.isOpen()) throw new HttpError(502, '浏览器 CDP 连接已断开');
+    await this.prepareAgentWindow();
     const cards = this.opts.cards?.pendingForCaller(caller, this.opts.profileId) ?? [];
     const unresolved = cards.some(c => !tabs.some(t => t.source === c.targetId) &&
       this.ownership.ownerOf(c.targetId) !== caller);
@@ -1090,7 +1098,7 @@ export class BrowserSession {
       try {
         const res = await cdp.send<{ targetId?: string }>('Target.createTarget', {
           url,
-          newWindow: true,
+          newWindow: false,
           background: true,
         });
         const tid = res?.targetId;
@@ -1114,6 +1122,18 @@ export class BrowserSession {
     void this.refreshChildren();
   }
 
+  /** Windows 只剩保活窗时合并并发建页请求，先恢复一个后台主窗。 */
+  private async prepareAgentWindow(): Promise<void> {
+    if (!this.opts.helper || this.chrome.display() !== 'closed') return;
+    this.preparingAgentWindow ??= (async () => {
+      if ((await this.readPageTargets()).length > 0 || this.chrome.display() !== 'closed') return;
+      if (!this.chrome.running() || !await this.chrome.ensureMainWindow('about:blank')) {
+        throw new HttpError(502, '无法创建浏览器主窗口');
+      }
+    })().finally(() => { this.preparingAgentWindow = undefined; });
+    await this.preparingAgentWindow;
+  }
+
   /** 给中转读取当前身份的视图 */
   relayView() {
     return {
@@ -1122,9 +1142,16 @@ export class BrowserSession {
       keepaliveTargetId: this.chrome.keepaliveTargetId(),
       isPaused: (targetId: string) => this.pausedTargets.has(targetId),
       canSeeTarget: (callerId: string, targetId: string) => this.canCallerSeeTarget(callerId, targetId),
+      beforeChildCreate: () => this.prepareAgentWindow(),
       beforeMainCreate: () => this.activateMainTabForCreate(),
       onChildTargetCreated: (callerId: string, targetId: string, url?: string) => this.noteRelayChildTarget(callerId, targetId, url),
       onTargetSeen: (targetId: string, openerId?: string, url?: string) => this.noteRelayTargetSeen(targetId, openerId, url),
+      beforeAiInput: async (_callerId: string, targetId: string, method: string, inputType?: string) => {
+        await this.overlays.get(targetId)?.beginInput(method, inputType);
+      },
+      afterAiInput: (_callerId: string, targetId: string, method: string, inputType?: string) => {
+        this.overlays.get(targetId)?.endInput(method, inputType);
+      },
     };
   }
 
@@ -1180,16 +1207,9 @@ export class BrowserSession {
       const targets = await this.readPageTargets();
       await this.chrome.excludeExtraWindows(
         targets.filter((t) => this.ownership.isNonUser(t.targetId)).map((t) => t.targetId),
-        targets.filter((t) => t.url && !this.ownership.isNonUser(t.targetId)).map((t) => t.targetId),
+        targets.filter((t) => !this.ownership.isNonUser(t.targetId)).map((t) => t.targetId),
       );
     } catch { /* 窗口可能刚关闭 */ }
-  }
-
-  /** 用户此刻看得到浏览器页面：有页面可见的推流观众，或本机 Chrome 窗口在前台 / 正常显示 */
-  private userCanSee(): boolean {
-    if (this.cast.visibleFullViewerCount() > 0) return true;
-    const d = this.chrome.display();
-    return d === 'front' || d === 'normal';
   }
 
   /** 中转收到一条 AI 发往 Chrome 的指令（按页签记录 3 秒内活跃态） */
@@ -1206,14 +1226,19 @@ export class BrowserSession {
       this.ownership.touch(obs.callerId, targetId);
       const info = browserCallerInfo(obs.callerId);
       if (info?.kind === 'session' && info.sessionId && !this.pausedTargets.has(targetId)) {
-        this.touchCard(info.sessionId, targetId, obs.at);
-        const cdp = this.userCanSee() ? this.chrome.cdp() : null;
+        const sessionId = info.sessionId;
+        this.touchCard(sessionId, targetId, obs.at);
+        const cdp = this.chrome.cdp();
         if (cdp && !this.overlays.has(targetId)) {
+          const isRunning = this.opts.isSessionRunning;
           this.overlays.set(targetId, new TakeoverOverlay(cdp, this.opts.profileId, targetId, () => {
             if (this.ownership.ownerOf(targetId) === obs.callerId) void this.takeOver(targetId).catch(() => {});
-          }, () => this.stopOverlay(targetId)));
+          }, () => this.stopOverlay(targetId),
+          isRunning
+            ? () => isRunning(sessionId) && this.ownership.ownerOf(targetId) === obs.callerId && !this.pausedTargets.has(targetId)
+            : undefined));
         }
-        if (cdp) this.overlays.get(targetId)?.ping(obs.mousePressed ? obs.at : undefined);
+        if (cdp) this.overlays.get(targetId)?.ping();
       }
       const wasActive = this.targetAiActive.has(targetId);
       this.targetAiActive.add(targetId);
@@ -1334,6 +1359,11 @@ export class BrowserSession {
     try {
       fs.rmSync(entry.dir, { recursive: true, force: true });
     } catch { /* ignore */ }
+  }
+
+  /** 只读当前运行实例，后台观察不得拉起已关闭的浏览器。 */
+  runningCdpUrl(): string | undefined {
+    return this.chrome.wsEndpoint() ?? undefined;
   }
 
   /** 浏览器级 CDP WebSocket 地址（仅本机）；未运行时会先启动 */
@@ -2297,7 +2327,8 @@ export class BrowserSession {
     }
     this.cast.unbind();
     const extraTargets = new Set<string>(this.ownership.ownedTargetIds());
-    for (const id of listBackgroundTargetIds()) extraTargets.add(id);
+    const runningUrl = this.runningCdpUrl();
+    if (runningUrl) for (const id of listBackgroundTargetIds(runningUrl)) extraTargets.add(id);
     await this.chrome.close([...extraTargets]);
     this.liveTabsCache = [];
     this.viewingChildTarget = null;
@@ -2513,6 +2544,7 @@ export class BrowserManager {
         cards: this.opts.cards,
         currentTurnUserId: this.opts.currentTurnUserId,
         interruptSession: this.opts.interruptSession,
+        isSessionRunning: this.opts.isSessionRunning,
       });
       this.sessions.set(id, s);
     }

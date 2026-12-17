@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { AddressInfo } from 'node:net';
 import { cdpCall, isBackgroundTarget, listBackgroundTargetIds, withBackgroundTab } from './cdpTab.js';
@@ -16,6 +16,7 @@ type Handler = (msg: Req, ws: WebSocket) => void;
 describe('cdpTab', () => {
   let wss: WebSocketServer | null = null;
   afterEach(async () => {
+    vi.unstubAllGlobals();
     if (wss) {
       await new Promise<void>((r) => wss!.close(() => r()));
       wss = null;
@@ -38,6 +39,52 @@ describe('cdpTab', () => {
       seen,
     };
   };
+
+  it.each(['不支持', '协议不可读', '忽略参数', '创建失败', '导航失败', '断连', '取消', '超时', '成功'])(
+    '隐藏核验页：%s', async mode => {
+      const protocol = vi.fn(async () => Response.json({ domains: [{
+        domain: 'Target', commands: [{ name: 'createTarget', parameters: mode === '不支持' ? [] : [
+          { name: 'hidden', type: 'boolean' },
+        ] }],
+      }] }));
+      if (mode === '协议不可读') protocol.mockRejectedValueOnce(new Error('offline'));
+      vi.stubGlobal('fetch', protocol);
+      const controller = new AbortController();
+      const { url, seen } = await serve((m, ws) => {
+        const reply = (result: object) => ws.send(JSON.stringify({ id: m.id, result }));
+        const fail = (message: string) => ws.send(JSON.stringify({ id: m.id, error: { message } }));
+        switch (m.method) {
+          case 'Target.createTarget':
+            return mode === '创建失败' ? fail('unsupported') : reply({ targetId: 'hidden' });
+          case 'Browser.getWindowForTarget':
+            return mode === '忽略参数' ? reply({ windowId: 1 }) : fail('Browser window not found');
+          case 'Target.attachToTarget': return reply({ sessionId: 'session' });
+          case 'Page.navigate':
+            if (mode === '导航失败') return reply({ errorText: 'failed' });
+            if (mode === '断连') return ws.close();
+            if (mode === '取消') return controller.abort();
+            if (mode === '超时') return;
+            reply({ frameId: 'main' });
+            return ws.send(JSON.stringify({ method: 'Page.loadEventFired', sessionId: 'session' }));
+          default: return reply({});
+        }
+      });
+      const result = withBackgroundTab(url, 'about:blank', async () => listBackgroundTargetIds(url), {
+        hidden: true, dwellMs: [0, 0], signal: controller.signal, timeoutMs: mode === '超时' ? 300 : 3000,
+      });
+      if (mode === '成功') await expect(result).resolves.toEqual(['hidden']);
+      else await expect(result).rejects.toThrow();
+      expect(protocol).toHaveBeenCalledWith(new URL('/json/protocol', url.replace('ws:', 'http:')), expect.anything());
+      expect(listBackgroundTargetIds(url)).toEqual([]);
+      if (mode === '不支持' || mode === '协议不可读') return expect(seen).toEqual([]);
+      expect(seen.filter(m => m.method === 'Target.createTarget').map(m => m.params))
+        .toEqual([{ url: 'about:blank', hidden: true, background: true }]);
+      if (mode === '忽略参数') expect(seen.some(m => m.method === 'Page.navigate')).toBe(false);
+      if (mode !== '创建失败' && mode !== '断连') {
+        expect(seen.at(-1)).toMatchObject({ method: 'Target.closeTarget', params: { targetId: 'hidden' } });
+      }
+    },
+  );
 
   it('完整流程：创建后台标签 → attach → 导航 → 读取数据与响应 → 关闭标签，且不激活标签', async () => {
     let tidCounter = 0;
