@@ -45,9 +45,9 @@ export interface KiroHost {
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 function quotaWindows(bal: KiroBalance | null | undefined, now: number): QuotaWindow[] | null {
-  if (!bal || !(bal.limit > 0)) return null;
+  if (!bal || !Number.isFinite(bal.limit) || bal.limit <= 0 || !Number.isFinite(bal.used)) return null;
   const resetsAt = bal.resetsAt ?? null;
-  if (resetsAt !== null && resetsAt <= now) return null;
+  if (resetsAt !== null && (!Number.isFinite(resetsAt) || resetsAt <= now)) return null;
   const usedPercent = Math.max(0, Math.min(100, Math.round((bal.used / bal.limit) * 100)));
   return [{
     id: 'monthly',

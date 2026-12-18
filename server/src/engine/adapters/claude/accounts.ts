@@ -23,8 +23,9 @@ export interface ClaudeAccountInfo extends EngineAccountInfo {
   kiroId?: string;
 }
 
-const GROUP_LABELS: Record<string, string> = { claude: 'Claude 订阅', api: 'API', kiro: 'Kiro', wb: 'CodeBuddy' };
-const GROUP_ICONS: Record<string, string> = { claude: 'claude', api: 'api', kiro: 'kiro', wb: 'codebuddy' };
+// 与旧菜单分区一致：Claude 订阅 / API（含 CodeBuddy 主账号）/ Kiro（类型标签只作组内子分组）。
+const SECTION_LABELS = { claude: 'Claude 订阅', api: 'API', kiro: 'Kiro' } as const;
+const SECTION_ICONS = { claude: 'claude', api: 'api', kiro: 'kiro' } as const;
 
 // 只依赖原账号服务的本地只读接口。账号页和网关由宿主在接线时注入。
 export interface ClaudeAccounts {
@@ -66,12 +67,13 @@ export class AccountSites {
 
   private info(a: ClaudeAccountEntry): ClaudeAccountInfo {
     const group = a.apiTag || (a.kiro ? 'kiro' : a.codebuddy ? 'wb' : a.api ? 'api' : 'claude');
+    const section = a.api || a.codebuddy ? 'api' : a.kiro ? 'kiro' : 'claude';
     const kiroId = a.kiroId ?? (a.kiro ? a.id : undefined);
     return {
       ref: this.ref(a.id), label: a.label || (a.isDefault ? '默认账号' : 'Claude'),
       group,
-      groupLabel: a.groupLabel || GROUP_LABELS[group] || group,
-      icon: a.icon || GROUP_ICONS[group] || 'api',
+      groupLabel: a.groupLabel || SECTION_LABELS[section],
+      icon: a.icon || SECTION_ICONS[section],
       ...(a.locked ? { locked: a.locked } : {}),
       ...(kiroId ? { kiroId } : {}),
       isDefault: a.active, plan: a.plan ?? undefined,

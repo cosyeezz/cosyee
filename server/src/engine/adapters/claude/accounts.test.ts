@@ -130,6 +130,8 @@ it('账号投影补齐分组显示名、图标、锁定原因与 Kiro 凭据组 
     apiRow,
     { ...apiRow, id: 'tagged', apiTag: 'custom' },
     { ...apiRow, id: 'locked', locked: '仅限直连', groupLabel: '自选组', icon: 'pi' },
+    { ...apiRow, id: 'wb', apiTag: 'wb', codebuddy: { accountId: 'cb-1', loggedIn: true } },
+    { ...row, id: 'kiro-tagged', apiTag: 'custom' },
   ];
   const sites = new AccountSites({
     ...options,
@@ -140,6 +142,8 @@ it('账号投影补齐分组显示名、图标、锁定原因与 Kiro 凭据组 
   expect(got[1]).toMatchObject({ group: 'api', groupLabel: 'API', icon: 'api' });
   expect(got[1].locked).toBeUndefined();
   expect('kiroId' in got[1]).toBe(false);
-  expect(got[2]).toMatchObject({ group: 'custom', groupLabel: 'custom', icon: 'api' });
+  expect(got[2]).toMatchObject({ group: 'custom', groupLabel: 'API', icon: 'api' });
   expect(got[3]).toMatchObject({ group: 'api', groupLabel: '自选组', icon: 'pi', locked: '仅限直连' });
+  expect(got[4]).toMatchObject({ group: 'wb', groupLabel: 'API', icon: 'api' });
+  expect(got[5]).toMatchObject({ group: 'custom', groupLabel: 'Kiro', icon: 'kiro', kiroId: 'kiro-tagged' });
 });

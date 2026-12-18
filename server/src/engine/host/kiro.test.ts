@@ -226,6 +226,18 @@ it('quota 复用旧余额接口及缓存并换算成本月窗口；无额度或�
   expect(kiroQuotaWindows(null, h.clock.now)).toBeNull();
 });
 
+it.each(['limit', 'used', 'resetsAt'] as const)('quota 对 %s 的非有限值丢弃窗口', field => {
+  const now = 1_700_000_000_000;
+  const valid = { subscription: null, used: 25, limit: 100, resetsAt: now + 60_000 };
+  for (const bad of [NaN, Infinity, -Infinity, 'not-a-number'] as const) {
+    const bal = { ...valid, [field]: bad } as unknown as KiroBalance;
+    expect(kiroQuotaWindows(bal, now), `${field}=${String(bad)}`).toBeNull();
+  }
+  // 字符串数字也不是有限数
+  const numericString = { ...valid, [field]: '100' } as unknown as KiroBalance;
+  expect(kiroQuotaWindows(numericString, now), `${field} 数字字符串`).toBeNull();
+});
+
 it('账号列表复用旧账号源，投影状态、loginId 与 kiroId（不用 loginId 代替 kiroId）', async () => {
   const h = makeHarness();
   const list = await h.host.accounts();

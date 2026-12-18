@@ -1,57 +1,65 @@
-import path from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
-import type { GuestInstall } from '../contract.js';
-import type { AdapterOptions } from './acp/adapter.js';
-import { createCodeBuddyAdapter } from './codebuddy/index.js';
-import { createDshAdapter } from './dsh/index.js';
-import { createPiAdapter } from './pi/index.js';
-import { createKiroCliAdapter } from './kirocli/index.js';
-import { createClaudeAdapter } from './claude/index.js';
-import { createCodexAdapter } from './codex/index.js';
-import { createAgyAdapter } from './agy/index.js';
+import type { EngineAdapter, GuestInstall } from '../contract.js';
 
 const install: GuestInstall = { kind: 'npm', package: 'fixture', bin: 'fixture', version: '1' };
+const adaptersDir = path.dirname(fileURLToPath(import.meta.url));
 
-it('所有适配器的 login 能力声明与实际实现一致', async () => {
-  const base: AdapterOptions = { machine: 'local', accounts: async () => [], install: async () => install };
-  const hosts = {
+/** 兼容 HostOptions、ClaudeOptions 与 ACP AdapterOptions 的最小测试替身，不启动真实 CLI。 */
+function fixtureOptions() {
+  const accounts = Object.assign(async () => [], {
+    list: (_o?: { probe?: boolean }) => ({ list: [] }),
+    accountFor: () => null,
+    listAsync: async () => ({ list: [] }),
+    activeId: () => 'default',
+    subagentClaudeId: () => 'default',
+    dirFor: () => null,
+    sessionAccountState: (id: string) => ({ id, missing: false }),
+  });
+  return {
     machine: 'local',
-    accounts: { list: () => ({ list: [] }), accountFor: () => null },
-  };
-  const claude = createClaudeAdapter({
-    machine: 'local',
-    baseHome: path.join(tmpdir(), 'cosyee-capability-fixture'),
-    accounts: {
-      listAsync: async () => ({ list: [] }),
-      activeId: () => 'default',
-      subagentClaudeId: () => 'default',
-      dirFor: () => null,
-      sessionAccountState: id => ({ id, missing: false }),
-    },
+    accounts,
+    install: async () => install,
+    guest: install,
     version: async () => '1.0.0',
-  });
-  const codex = createCodexAdapter({ ...hosts, cli: { command: 'fixture-codex' } });
-  const agy = createAgyAdapter({ ...hosts, cli: { command: 'fixture-agy' } });
-  const pi = createPiAdapter(base);
-  const codebuddy = createCodeBuddyAdapter(base);
-  const dsh = createDshAdapter(base);
-  const kirocli = createKiroCliAdapter({
-    ...base, instances: { forAccount: async () => { throw new Error('unused'); } },
-  });
+    baseHome: path.join(tmpdir(), 'cosyee-capability-fixture'),
+    cli: { command: 'fixture' },
+    instances: { forAccount: async () => { throw new Error('unused'); } },
+  };
+}
 
-  for (const adapter of [claude, codex, agy, pi, codebuddy, dsh, kirocli]) {
+it('自动枚举所有已注册适配器，login 能力声明与实际实现一致', async () => {
+  const dirs = readdirSync(adaptersDir, { withFileTypes: true })
+    .filter(e => e.isDirectory() && existsSync(path.join(adaptersDir, e.name, 'index.ts')))
+    .map(e => e.name)
+    .sort();
+  const adapters: EngineAdapter[] = [];
+  for (const dir of dirs) {
+    const mod = await import(`./${dir}/index.ts`) as Record<string, unknown>;
+    const factories = Object.entries(mod).filter(([key, value]) =>
+      /^create\w*Adapter$/.test(key) && typeof value === 'function');
+    expect(factories.length, `${dir} 缺少适配器工厂`).toBeGreaterThan(0);
+    for (const [key, factory] of factories) {
+      const adapter = (factory as (o: unknown) => EngineAdapter)(fixtureOptions());
+      expect(adapter.type, `${dir}.${key}`).toBe(dir);
+      adapters.push(adapter);
+    }
+  }
+  // 目录里新增引擎会自动纳入；这里锁定枚举覆盖全部已注册适配器目录。
+  expect(adapters.map(a => a.type).sort()).toEqual(dirs);
+  for (const adapter of adapters) {
     const declared = adapter.capabilities.some(c => c.id === 'login');
     const implemented = typeof adapter.login === 'function';
     expect(declared, `${adapter.type} 声明与实现不一致`).toBe(implemented);
   }
-  expect([claude, codex, agy].every(a => a.capabilities.some(c => c.id === 'login'))).toBe(true);
-  expect([pi, codebuddy, dsh, kirocli].every(a => !a.capabilities.some(c => c.id === 'login'))).toBe(true);
-  expect(claude.login).toBeTypeOf('function');
-  expect(codex.login).toBeTypeOf('function');
-  expect(agy.login).toBeTypeOf('function');
-  expect(pi.login).toBeUndefined();
-  expect(codebuddy.login).toBeUndefined();
-  expect(dsh.login).toBeUndefined();
-  expect(kirocli.login).toBeUndefined();
+  const byType = new Map(adapters.map(a => [a.type, a]));
+  expect(byType.get('claude')?.capabilities.some(c => c.id === 'login')).toBe(true);
+  expect(byType.get('codex')?.capabilities.some(c => c.id === 'login')).toBe(true);
+  expect(byType.get('agy')?.capabilities.some(c => c.id === 'login')).toBe(true);
+  for (const type of ['pi', 'codebuddy', 'dsh', 'kirocli']) {
+    expect(byType.get(type)?.login, type).toBeUndefined();
+  }
 });

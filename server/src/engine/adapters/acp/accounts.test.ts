@@ -1,6 +1,7 @@
-import { expect, it } from 'vitest';
-import type { GuestInstall } from '../../contract.js';
+import { expect, it, vi } from 'vitest';
+import type { DriverProcess, GuestInstall } from '../../contract.js';
 import type { AdapterOptions, Account } from './adapter.js';
+import { createDshAdapter } from '../dsh/index.js';
 import { createPiAdapter } from '../pi/index.js';
 import { createKiroCliAdapter } from '../kirocli/index.js';
 
@@ -43,4 +44,26 @@ it('Pi 账号投影使用引擎显示名/图标并脱敏邮箱标签，且过滤
   });
   expect(pi.capabilities.some(c => c.id === 'login')).toBe(false);
   expect(pi.login).toBeUndefined();
+});
+
+it('dsh 账号投影分组显示名与旧菜单一致为 DeepSeek', async () => {
+  const accounts: Account[] = [
+    { id: 'd1', label: 'D1', home: '/tmp/d1', state: 'ready', group: 'account' },
+  ];
+  const dsh = createDshAdapter({ machine: 'local', accounts: async () => accounts, install: async () => install });
+  expect((await dsh.accounts())[0]).toMatchObject({ group: 'account', groupLabel: 'DeepSeek', icon: 'dsh' });
+});
+
+it('ACP 适配器仅在注入 login 实现时声明并暴露 login 能力', async () => {
+  const proc = { pid: 1 } as unknown as DriverProcess;
+  const login = vi.fn(async () => proc);
+  const base: AdapterOptions = { machine: 'local', accounts: async () => [], install: async () => install };
+  const withLogin = createDshAdapter({ ...base, login });
+  expect(withLogin.capabilities.some(c => c.id === 'login')).toBe(true);
+  expect(withLogin.login).toBeTypeOf('function');
+  expect(await withLogin.login!('d1', { mode: 'custom' })).toBe(proc);
+  expect(login).toHaveBeenCalledWith('d1', { mode: 'custom' });
+  const withoutLogin = createDshAdapter(base);
+  expect(withoutLogin.capabilities.some(c => c.id === 'login')).toBe(false);
+  expect(withoutLogin.login).toBeUndefined();
 });

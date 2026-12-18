@@ -1,7 +1,7 @@
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { REQUIRED_CAPS, type AccountRef, type CapabilityId, type EngineAccountInfo, type OptionalCap, type QuotaWindow } from '@cosyee/shared';
-import { fault, type AccountSite, type AdoptedSession, type EngineAdapter, type GuestInstall } from '../../contract.js';
+import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter, type GuestInstall } from '../../contract.js';
 import { migrateHistory } from './migrate.js';
 import type { Cli, Family } from './rpc.js';
 
@@ -37,6 +37,8 @@ export interface AdapterOptions {
   observeQuota?(account: AccountRef, window: QuotaWindow): void;
   /** 引擎支持但当前按会话无法保证可用的能力，原因直接给用户看 */
   disabledCapabilities?: Partial<Record<CapabilityId, string>>;
+  /** 交互登录实现；只有注入时才声明并暴露 login 能力 */
+  login?(accountId: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess>;
 }
 
 export function unsetIdentity() {
@@ -49,6 +51,11 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
   driver: (ctx: Parameters<EngineAdapter['createDriver']>[0], cli?: Cli) => ReturnType<EngineAdapter['createDriver']>,
   call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter {
   const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
+  const login = o.login;
+  const hasLogin = typeof login === 'function';
+  const caps = [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])];
+  if (hasLogin && !caps.includes('login')) caps.push('login');
+  const declaredCaps = caps.filter((id, i) => caps.indexOf(id) === i && (id !== 'login' || hasLogin));
   async function account(id: string) {
     const a = (await o.accounts()).find(a => a.id === id);
     if (!a) throw fault('ACCOUNT_NOT_FOUND', '找不到指定账号');
@@ -59,21 +66,20 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
   }
   return {
     type, label, icon: type, history: 'runtime',
-    // ACP 四引擎（Pi / CodeBuddy / dsh / Kiro CLI）的交互登录与账号状态机仍由旧账号服务负责，
-    // 本适配器层没有独立的 login 实现；统一过滤掉各引擎声明里的 login，避免能力声明与实现不一致
-    // （Pi 的声明文件不在本组修改范围内，因此在这里收口）。
-    capabilities: [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])]
-      .filter(id => id !== 'login').map(id => {
+    // 能力声明与实现一致：没有注入 login 实现就不声明；注入后声明并暴露 login。
+    capabilities: declaredCaps.map(id => {
       const disabledReason = o.disabledCapabilities?.[id];
       return disabledReason ? { id, version: 1, disabledReason } : { id, version: 1 };
     }),
+    ...(hasLogin ? { login: (accountId: string, opts?: { signal?: AbortSignal; mode?: string }) => login!(accountId, opts) } : {}),
     async accounts(): Promise<AcpAccountInfo[]> {
       const fallbackIcon = type === 'kirocli' ? 'kiro' : type;
+      const fallbackGroupLabel = type === 'dsh' ? 'DeepSeek' : label;
       return (await o.accounts()).map(a => {
         const kiroId = a.kiroId ?? (type === 'kirocli' ? a.id : undefined);
         return {
           ref: ref(a.id), label: a.label.replace(/\S+@\S+/g, label), state: a.state, group: a.group,
-          groupLabel: a.groupLabel || label, icon: a.icon || fallbackIcon,
+          groupLabel: a.groupLabel || fallbackGroupLabel, icon: a.icon || fallbackIcon,
           ...(a.locked ? { locked: a.locked } : {}),
           isDefault: !!a.isDefault, loginId: type === 'kirocli' ? a.loginId ?? 'kiro:' + a.id : a.loginId,
           ...(kiroId ? { kiroId } : {}),

@@ -23,7 +23,7 @@ interface Entry {
 export interface HostOptions {
   machine: string;
   accounts: {
-    list(o: { probe: false }): { list: Entry[] };
+    list(o?: { probe?: boolean }): { list: Entry[] };
     accountFor(id: string): { dir: string | null } | null;
   };
   watchAccounts?: EngineAdapter['watchAccounts'];
@@ -53,7 +53,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   const label = codex ? 'Codex' : 'Antigravity';
   const kind = codex ? 'thread' : 'session';
   const ref = (accountId: string) => ({ machine: options.machine, type, accountId });
-  const list = () => options.accounts.list({ probe: false }).list;
+  // 与旧账号菜单一致：list 时交给旧账号源按 probe:true 触发后台探测（旧源内部单飞与缓存），本层不自己起进程。
+  const list = () => options.accounts.list({ probe: true }).list;
   async function directory(id: string) {
     const dir = options.accounts.accountFor(id)?.dir;
     if (!dir || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !path.isAbsolute(dir)) throw fault('ACCOUNT_NOT_FOUND', '找不到账号目录');
@@ -64,18 +65,11 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
 
   async function accounts(entries = list()): Promise<EngineAccountInfo[]> {
     const result = await Promise.all(entries.map(async (a): Promise<EngineAccountInfo> => {
-      let state: EngineAccountInfo['state'] = a.disabled ? 'disabled' : a.loggedIn === false ? 'auth-required' : 'ready';
-      if (state === 'ready') {
-        try {
-          const dir = await directory(a.id);
-          const file = codex ? 'auth.json' : 'antigravity-oauth-token';
-          const st = await lstat(path.join(dir, file)).catch(() => null);
-          if (!st?.isFile()) state = 'auth-required';
-        } catch { state = 'unknown'; }
-      }
-      const modeLabel = a.authMode === 'chatgpt' ? 'ChatGPT' : a.authMode === 'apiKey' ? 'API Key' : undefined;
+      const state: EngineAccountInfo['state'] = a.disabled ? 'disabled'
+        : a.loggedIn === true ? 'ready'
+          : a.loggedIn === false ? 'auth-required' : 'unknown';
       return { ref: ref(a.id), label: a.label || label, group: a.authMode ?? undefined,
-        groupLabel: a.groupLabel || modeLabel || (a.authMode ?? label), icon: a.icon || type,
+        groupLabel: a.groupLabel || label, icon: a.icon || type,
         ...(a.locked ? { locked: a.locked } : {}),
         plan: a.plan ?? undefined, state, isDefault: false };
     }));
