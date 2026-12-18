@@ -11,6 +11,7 @@
   - 公共 ACP：`ToolBridge.update` 重算当前工具集，`inventory()`、`tools/list`、`mcp()`、`plan()` 反映 configure 后的策略；`AdapterOptions.disabledCapabilities` 与 `ACCOUNT_NOT_FOUND/ACCOUNT_UNAVAILABLE` 直接用例。
 - 测试结果：`pi/driver.test.ts` 6 项、`acp/driver.test.ts` 45 项、`acp/conformance.test.ts` 164 项（Pi 41/41、CodeBuddy 41/41、dsh 41/41、Kiro CLI 40/41 并通过 1 项跳过），合计 214 项通过、1 项跳过；连续 3 轮通过。`tsc -p server/tsconfig.json --noEmit` 退出码 0，无诊断。
 - 剩余：第 2 步接线（宿主账号目录/账号服务投影、kiro.rs 实例注入、运行时注册中心组装、替换旧入口与删除旧 ACP/Pi 重复实现）和第 3 步实机验证（真实 CLI、账号、网关、kiro.rs、虚拟机挂载）。不得把本页的假 CLI 结论当成真实 CLI 已实测。
+- 本轮 P1-a 修复：Pi 适配器 `createPiAdapter` 选项新增可选 `returnReminders?(accountId, sessionId)`（`takeReminders` 返回类型兼容同步数组），`hostCall` 路由 `returnReminders`（缺 `sessionId` 报 `UNSUPPORTED`，未配置返回 `null`）；驱动在普通 chat 回合取出压缩后提醒后，若 `requireIdle` 抛错或 prompt RPC 同步抛错/异步失败则经 `returnReminders` 归还宿主，下一正常回合仍收到同一提醒；RPC 成功后不归还，避免重复下发。`adapters/pi` 下声明文件未改。
 
 ## 驱动与适配器入口
 

@@ -157,6 +157,44 @@ it('markCompacted 清除清单标记并投递一次纪要提醒；无纪要或�
   expect(host.takeReminders('a1', 'other-session')).toEqual([]);
 });
 
+it('resetCycle 复位压缩周期，之后 request_compaction 重新返回清单；不丢弃未取走的压缩请求', () => {
+  const host = createDecisionHost({ store });
+  store.append(SID, '- 结论', 1000);
+  expect(textOf(host.request_compaction(call('request_compaction', { focus: '第一次' }))))
+    .toContain('完成后以一行状态结束本轮。');
+  host.resetCycle(SID);
+  expect(host.takeCompactRequest(SID)).toBe('第一次');
+  const again = host.request_compaction(call('request_compaction', {}));
+  expect(textOf(again)).toContain('- 结论');
+  expect(textOf(again)).toContain('完成后以一行状态结束本轮。');
+  expect(textOf(host.request_compaction(call('request_compaction', {}))))
+    .toContain('Compaction scheduled.');
+
+  host.compactContext({ sessionId: SID, phase: 'before' });
+  expect(textOf(host.request_compaction(call('request_compaction', {}))))
+    .toContain('Compaction scheduled.');
+  host.resetCycle(SID);
+  expect(textOf(host.request_compaction(call('request_compaction', {}))))
+    .toContain('完成后以一行状态结束本轮。');
+});
+
+it('returnReminders 归还已取走的提醒，下一次取走后再归还不会重复；无提醒时不投递', () => {
+  const host = createDecisionHost({ store });
+  store.append(SID, '- 结论', 1000);
+  host.markCompacted(SID);
+  const expected = [renderDecisions(store.list(SID), store.archivePath(SID))];
+  expect(host.takeReminders('a1', SID)).toEqual(expected);
+  expect(host.takeReminders('a1', SID)).toEqual([]);
+  host.returnReminders('a1', SID);
+  expect(host.takeReminders('a1', SID)).toEqual(expected);
+  expect(host.takeReminders('a1', SID)).toEqual([]);
+
+  host.returnReminders('a1', 'empty-session');
+  expect(host.takeReminders('a1', 'empty-session')).toEqual([]);
+  store.append('empty-session', '- 后来补充', 2000);
+  expect(host.takeReminders('a1', 'empty-session')).toEqual([]);
+});
+
 it('snapshot 返回当前纪要与已归档条数', () => {
   const host = createDecisionHost({ store });
   expect(host.snapshot(SID)).toEqual({ items: [], archived: 0 });

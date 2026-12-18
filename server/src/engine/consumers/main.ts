@@ -23,6 +23,7 @@ export interface DecisionsHost {
   snapshot(sessionId: string): { items: Decision[]; archived: number };
   takeCompactRequest(sessionId: string): string | null;
   markCompacted(sessionId: string): void;
+  resetCycle?(sessionId: string): void;
 }
 
 export interface MainOptions extends CardOptions {
@@ -114,16 +115,14 @@ export class MainSession {
           this.setStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts));
         } else this.setStop(null);
         const focus = this.options.decisions?.takeCompactRequest(this.id);
-        if (focus !== null && focus !== undefined) {
-          void this.session.invoke('compact', 'start', { focus }).catch((error) => {
-            this.publish({
-              t: 'error', sessionId: this.id,
-              message: error instanceof EngineFault ? error.message : '压缩失败',
-            });
-          });
+        if (event.data.outcome !== 'ok') {
+          this.options.decisions?.resetCycle?.(this.id);
+        } else if (focus !== null && focus !== undefined) {
+          this.startCompaction(focus);
         }
-      } else if (event.kind === 'compaction' && event.data.phase === 'done') {
-        this.options.decisions?.markCompacted(this.id);
+      } else if (event.kind === 'compaction') {
+        if (event.data.phase === 'done') this.options.decisions?.markCompacted(this.id);
+        else if (event.data.phase === 'failed') this.options.decisions?.resetCycle?.(this.id);
       } else if (event.kind === 'closed') {
         this.cards.cancel();
         // 运行实例退出后，仍可通过新消息续答运行时保留的请求。
@@ -140,6 +139,21 @@ export class MainSession {
 
   private publish(msg: ServerMsg) {
     for (const listener of this.listeners) listener(msg);
+  }
+
+  private startCompaction(focus: string) {
+    const fail = (error: unknown) => {
+      this.options.decisions?.resetCycle?.(this.id);
+      this.publish({
+        t: 'error', sessionId: this.id,
+        message: error instanceof EngineFault ? error.message : '压缩失败',
+      });
+    };
+    try {
+      void this.session.invoke('compact', 'start', { focus }).catch(fail);
+    } catch (error) {
+      fail(error);
+    }
   }
 
   hostSnapshot(): ServerMsg[] {

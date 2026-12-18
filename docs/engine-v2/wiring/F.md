@@ -36,17 +36,23 @@
 | `oneshot.ts` | `oneShot(registry, request)`：按路线尝试临时会话；首个增量前允许回退；最终文本优先非空 `end.text`、其次首个完整帧、再累计增量；完整帧只采纳一次、前缀增量去重只补发剩余后缀，非前缀不追加；超时/取消；finally 关闭；返回 `{info, text, turnId}`。 |
 | `delegate.ts` | `DelegateService`：`candidates`/`run`/`updateLimit`；路线冻结、显式账号与续接不换号、并发槽位、额度/临时错误重试、额度耗尽换号并转移名额（每次按当前额度状态重选目标、等槽位后再复查；启动失败无同路线就绪账号时抛 `StartFailure` 跨路线回退）、limited 账号不参与自动选号且仅排队就绪槽位（显式/ pin limited 报 `QUOTA_EXCEEDED`，pin 不回退默认路线）、账号级通配额度记录（成功只清指定模型）、返回形态（未执行回合失败 reject；已执行回合失败无可用账号 resolve 最后执行账号结果并保留原始错误）、`meta.retryOf`、`onSession/onQueued/onRetry/noteQuota`。 |
 | `cards.ts` | `SessionCards`：question/plan 请求同步、计划/意图/压缩卡倒计时、hold/retime、reply 校验与 onApproved、cancel。一个会话只有一组计时器；浏览器断线不重建。 |
-| `main.ts` | `stopInfo`、`MainSession`（事件镜像、cards 同步、stop 落盘/自动重试/到点 onReset、watch/publish、hostSnapshot/refreshHostCards、send/configure/cancelQueued/rewind/interrupt/detach、`cancelRetry` 对已 stopped 且无 retryAt 的记录幂等早退）、`MainSessions`（active 共享观察者、open/resume/observe/deliver/updated/release/dispose；`attach` 已有 current 时复用当前句柄并刷新元数据）。 |
+| `main.ts` | `stopInfo`、`MainSession`（事件镜像、cards 同步、stop 落盘/自动重试/到点 onReset、watch/publish、hostSnapshot/refreshHostCards/refreshDecisions、send/configure/cancelQueued/rewind/interrupt/detach、`cancelRetry` 对已 stopped 且无 retryAt 的记录幂等早退）、`MainSessions`（active 共享观察者、open/resume/observe/deliver/updated/release/dispose；`attach` 已有 current 时复用当前句柄并刷新元数据）；配置 `MainOptions.decisions` 时在 `turn.end`/`compaction` 驱动压缩周期与纪要提醒。 |
 | `routes.ts` | `engineRoute(sessions, method, url, readBody?)`：全部 `ENGINE_ROUTES`（engines/accounts/models/quota/tools/skills/mcp/policy/session/context/invoke），严格参数校验、HTTP 状态映射、`invoke` 能力白名单。 |
 | `bridge.ts` | `EngineSocketBridge`：浏览器 WebSocket 消息桥；复用 `ServerMsg`（契约已含会话帧可选 `epoch/seq`），仅保留 subscribe 顶层 `epoch/seq` 兼容旧前端；订阅维护请求列表与 watch 缓冲（有效游标即时放行；快照/补发追到订阅水位后才放行 watch）；除 `later` 外发送前按能力预判 steer/queue；提供 `addClient/removeClient/handle/dispose` 与给 G 组 mirror 用的原始事件 `subscribe(sessionId, after, receive, machine?)`。 |
+
+### 纪要与压缩接入语义（P1-a）
+
+- 正常结束判定：契约 `EngineTurnEnd.outcome` 只有 `'ok' | 'interrupted' | 'error'`（`shared/src/engine/contract.ts:461-469`），只有 `outcome === 'ok'` 视为正常结束；对应旧 runner `info.ok = !stopped && !turnInterrupted && turnOk`（`claude/runner.ts:3102`、退出路径 `3267`）与旧 manager 仅在 `!interrupted && ok !== false` 才启动压缩（`claude/manager.ts:3605,3620`）。
+- `MainSession.track` 在 `turn.end` 总是 `takeCompactRequest`：仅 `ok` 且有请求才 `invoke('compact','start',{focus})`；`interrupted`/`error` 取出的请求直接丢弃，不跨回合保留，同时调用 `resetCycle` 复位压缩前清单周期（旧实现中断清 `turnCompactRequested/checklistIssued`，`runner.ts:2515-2518`；回合收尾清请求并在中断时清清单，`runner.ts:3112-3118`、`3275-3278`）。`invoke` 同步抛错或返回的 Promise 被拒绝时发 error 帧并 `resetCycle`；`compaction` 进入 `failed` 时 `resetCycle`，只有 `done` 才 `markCompacted`（清清单标记并排队一次压缩后纪要提醒，行为与旧实现一致）。
+- Pi 适配器在普通 chat 回合取压缩后提醒；提醒取出后若 `requireIdle` 抛错或 prompt RPC 同步抛错/异步失败，经 `returnReminders` 宿主操作还给 `DecisionHost`，下一正常回合仍可收到；prompt RPC 成功后不归还，避免重复下发。
 
 ### 浏览器桥协议与兼容映射
 
 - 契约类型与桥兼容层：
-  - 出站 `BridgeMsg = ServerMsg`（`shared/src/protocol.ts` 已给会话事件/快照帧加可选 `epoch/seq`）；订阅 snapshot 派生的快照帧（`status/mode/stop/replay/queue/prompts/delegates/browser_cards/vault_cards/settings/context`）全部附该 snapshot 的 `epoch/seq`，事件派生的帧附事件游标；只有 live watch 帧（`stop/prompts/delegates/browser_cards/vault_cards` 等由 `MainSession.watch` 发布的帧）不携带游标。
+  - 出站 `BridgeMsg = ServerMsg`（`shared/src/protocol.ts` 已给会话事件/快照帧加可选 `epoch/seq`）；订阅 snapshot 派生的快照帧（`status/mode/stop/replay/queue/prompts/delegates/browser_cards/vault_cards/decisions/settings/context`）全部附该 snapshot 的 `epoch/seq`，事件派生的帧附事件游标；只有 live watch 帧（`stop/prompts/delegates/browser_cards/vault_cards/decisions` 等由 `MainSession.watch` 发布的帧）不携带游标。`decisions` 帧仅在配置了 `MainOptions.decisions` 宿主时发送，未配置时不发。
   - 契约入站 `subscribe` 已带 `after?: { epoch, seq }`；`BridgeClientMsg` 只局部保留 `subscribe` 顶层 `epoch`+`seq` 兼容旧前端；`unsubscribe` 不使用 `machine`（只按 `sessionId` 清当前客户端订阅），其余会话操作消息可带可选 `machine`；`send` 的 `id` 缺失时用 `randomUUID()` 补齐（兼容旧客户端）。
 - 订阅语义：
-  - 无游标/游标失效/epoch 替换：`EngineSession.events(after)` 先产出 snapshot，桥映射为旧快照帧并全部附该 snapshot 的 `epoch/seq`：`status`、`mode`（有 permissionMode）、`stop`、`replay`（当前回合消息）、`queue`、`prompts`、`delegates`、`browser_cards`、`vault_cards`、`settings`（有 model/effort/permissionMode 任一存在时）、`context`（有 `detail` 时）。
+  - 无游标/游标失效/epoch 替换：`EngineSession.events(after)` 先产出 snapshot，桥映射为旧快照帧并全部附该 snapshot 的 `epoch/seq`：`status`、`mode`（有 permissionMode）、`stop`、`replay`（当前回合消息）、`queue`、`prompts`、`delegates`、`browser_cards`、`vault_cards`、`decisions`（仅配置了 `MainOptions.decisions` 宿主时发送，经 `bridge.ts` 转发）、`settings`（有 model/effort/permissionMode 任一存在时）、`context`（有 `detail` 时）。
   - 同 epoch 有效游标：只转发游标之后的事件帧，不重发完整快照；游标恰在当前水位时立即放行订阅期间缓冲的 watch 帧；若游标落后，缓冲的 watch 帧在补发事件追到订阅时水位后才放行，保证全部重放帧都排在 watch 帧之前；若需要等待快照，watch 帧排在快照帧之后。已知兜底（接受为已知项）：`info()` 探测订阅时水位失败且游标落后多条时，拿不到水位只能退回首个事件/snapshot 放行 watch（避免订阅永久挂起），此时 watch 帧可能夹在剩余重放帧中间。`request`/`request.closed` 同时产出当前 `prompts` 帧，请求列表由订阅自身按事件维护（不依赖 `MainSession.track` 迭代时序），断线期间新增的卡片也能在补发时恢复。
   - `unsubscribe`/`removeClient` 会 abort 迭代器并置 stopped/active 标记；异步等待中的旧订阅不会再转发（满足 G mirror「注销后不得再转发上一次订阅事件」）。重复订阅替换旧订阅；草稿/不存在会话先回旧空快照（status idle、空 queue/prompts/卡片），`send` 后自动挂到新 `MainSession`。
   - 原始 `bridge.subscribe` 直接透传 `EngineEvent`（含 snapshot/usage/compaction 等旧 `ServerMsg` 无法表达的事件），供 G 组 mirror 使用。
@@ -56,8 +62,8 @@
   - `queue` → `queue`，`EngineQueueItem` 映射为旧 `QueueItem`：`messageId→id`、`content→displayText`、`mode: queue→later`、`steer/now→next`（旧 `source/meta` 无字段，见契约问题）。
   - `settings` → `settings { applied: {model?, effort?} }`，有 `permissionMode` 时另发 `mode`。
   - `context` → 仅当 `EngineContextUsage.detail` 存在时发 `context { usage: detail }`。
-  - `request`/`request.closed` + `MainSession.watch` → `prompts`（倒计时/hold 字段直接取 `SessionCards.list()`；桥不新建计时器）；`stop/prompts/delegates/browser_cards/vault_cards` 由 `MainSession` watch/hostSnapshot 提供，`refreshHostCards()` 触发全量刷新。
-  - 旧 `ServerMsg` 无对应变体的 `usage/phase/background/compaction/egress/notice` 不转成旧帧；G 组新 UI 走原始 `subscribe`。
+  - `request`/`request.closed` + `MainSession.watch` → `prompts`（倒计时/hold 字段直接取 `SessionCards.list()`；桥不新建计时器）；`stop/prompts/delegates/browser_cards/vault_cards/decisions` 由 `MainSession` watch/hostSnapshot 提供，`refreshHostCards()` 触发全量刷新；`decisions` 仅在配置了 `MainOptions.decisions` 宿主时提供。`refreshDecisions()` 推送一次带游标的 decisions 帧。
+  - 旧 `ServerMsg` 无对应变体的 `usage/phase/background/egress/notice` 不转成旧帧；`compaction` 仅 `failed` 时映射为 error 帧（超时文案为压缩超时，运行/完成不出帧）；G 组新 UI 走原始 `subscribe`。
 - 客户端消息处理：
   - `subscribe`/`unsubscribe`；`send`（`isNew` 用 `config.engine` 或 `options.defaultType` 打开会话，`account` 作为新会话账号；`mode:'later'` 直接 `queue` 且不探测能力；其余模式在发送前按引擎 `describe().capabilities` 判断 `steer` 且无 `disabledReason`，有则发 `steer`，无能力或探测失败直接发 `queue`；不再依赖 `UNSUPPORTED` 失败重发，能力可用但 `send` 抛 `UNSUPPORTED` 时返回 error 帧；`replyTo/peer` 写入 `meta`，`peer` 同时作为 `source:'peer'`；发送者自动订阅）。
   - `interrupt`；`queue.cancel`（先取原文再回 `queue.cancelled {ok,text?}`）；`queue.sendNow`；`rewind`（回 `rewind.result {reqId,targetId,ok,prefillText?/error?}`）。

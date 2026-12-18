@@ -204,6 +204,12 @@ class PiSession extends Session {
     return Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string' && !!s) : [];
   }
 
+  private async returnReminders(reminders: string[]) {
+    if (!reminders.length) return;
+    await this.ctx.host.call('returnReminders', {}, { sessionId: this.spec.sessionId })
+      .catch(e => { if (e?.code !== 'UNSUPPORTED') throw e; });
+  }
+
   async prompt(turn: Turn) {
     this.requireIdle();
     const params = await this.content(turn.messages);
@@ -211,17 +217,30 @@ class PiSession extends Session {
     this.error = undefined;
     this.stopReason = 'stop';
     const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(params.message.trim());
+    let reminders: string[] = [];
     if (!compact && !this.spec.ephemeral && this.spec.kind === 'chat') {
-      const reminders = await this.reminders();
+      reminders = await this.reminders();
       if (reminders.length) params.message = [...reminders, params.message].join('\n\n');
-      this.requireIdle();
+      try {
+        this.requireIdle();
+      } catch (e) {
+        await this.returnReminders(reminders).catch(() => {});
+        throw e;
+      }
     }
-    const sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId);
+    let sent: Promise<Json> | undefined;
+    try {
+      sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId);
+    } catch (e) {
+      await this.returnReminders(reminders).catch(() => {});
+      throw e;
+    }
     this.begin(turn);
     // RPC 的确认与 agent_settled 分离。压缩期间也允许调用方中断。
     void (sent ?? this.runCompact(compact?.[1])).then(() => {
       if (compact && this.turn === turn) this.finish('stop');
-    }, e => {
+    }, async e => {
+      if (sent) await this.returnReminders(reminders).catch(() => {});
       if (this.turn !== turn) return;
       const error = cliError(e);
       if (error.code === 'TIMEOUT') this.crash(error.error);

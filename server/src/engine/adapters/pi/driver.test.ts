@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { DriverEvent, DriverProcess, EngineDriver } from '../../contract.js';
+import { fault, type DriverEvent, type DriverProcess, type EngineDriver } from '../../contract.js';
 import { cosyeeTools, FakeCli, turn } from '../acp/fake.js';
 import { createPiAdapter } from './index.js';
 import { createPiDriver } from './driver.js';
@@ -81,15 +81,20 @@ it('原版 fake-pi 取消只收尾一次，同一会话可继续', async () => {
   expect(f.events.filter(e => e.kind === 'turn.end').map(e => e.data.outcome)).toEqual(['interrupted', 'ok']);
 });
 
-it('Pi 适配器仅路由 takeReminders，缺 sessionId 报 UNSUPPORTED，未配置时返回空', async () => {
+it('Pi 适配器仅路由 takeReminders/returnReminders，缺 sessionId 报 UNSUPPORTED，未配置时返回空', async () => {
   const takeReminders = vi.fn(async (accountId: string, sessionId: string) => [`提醒:${accountId}:${sessionId}`]);
-  const adapter = createPiAdapter({ ...f.options, takeReminders });
+  const returnReminders = vi.fn(async () => {});
+  const adapter = createPiAdapter({ ...f.options, takeReminders, returnReminders });
   expect(await adapter.hostCall!('takeReminders', {}, { accountId: 'a', sessionId: 'session' }))
     .toEqual(['提醒:a:session']);
   expect(takeReminders).toHaveBeenCalledWith('a', 'session');
   await expect(adapter.hostCall!('takeReminders', {}, { accountId: 'a' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(await adapter.hostCall!('returnReminders', {}, { accountId: 'a', sessionId: 'session' })).toBeNull();
+  expect(returnReminders).toHaveBeenCalledWith('a', 'session');
+  await expect(adapter.hostCall!('returnReminders', {}, { accountId: 'a' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   const bare = createPiAdapter({ ...f.options });
   expect(await bare.hostCall!('takeReminders', {}, { accountId: 'a', sessionId: 'session' })).toEqual([]);
+  expect(await bare.hostCall!('returnReminders', {}, { accountId: 'a', sessionId: 'session' })).toBeNull();
   await expect(adapter.hostCall!('unknown', {}, { accountId: 'a' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
@@ -114,6 +119,112 @@ it('每轮开始经宿主取一次压缩后纪要提醒，仅拼进下一轮普�
   expect(all).toHaveLength(2);
   expect(all[1].message).toBe('again');
   expect(calls).toEqual([['takeReminders', 'session'], ['takeReminders', 'session']]);
+});
+
+it('提醒取出后 requireIdle 失败会归还宿主，下一正常回合仍收到且成功后不重复', async () => {
+  const reminder = '【纪要】\n- 保留结论';
+  let pending = [reminder];
+  const calls: string[] = [];
+  let first = true;
+  let firstInFlight = false;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let firstStarted!: () => void;
+  const started = new Promise<void>(resolve => { firstStarted = resolve; });
+  vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, _payload, o) => {
+    calls.push(`${op}:${o?.sessionId}`);
+    if (op === 'takeReminders') {
+      if (first) {
+        first = false;
+        firstInFlight = true;
+        firstStarted();
+        await gate;
+        firstInFlight = false;
+        const out = pending;
+        pending = [];
+        return out;
+      }
+      if (firstInFlight) return [];
+      const out = pending;
+      pending = [];
+      return out;
+    }
+    if (op === 'returnReminders') {
+      if (!pending.includes(reminder)) pending.push(reminder);
+      return null;
+    }
+    throw new Error('unexpected ' + op);
+  });
+  const s = await driver.start(await f.spec(), emit);
+  const p1 = s.prompt(turn('first')).then(() => null, (e) => e);
+  await started;
+  const p2 = s.prompt(turn('hold'));
+  await vi.waitFor(() => expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(1), { interval: 5 });
+  release();
+  expect(await p1).toMatchObject({ code: 'CONFLICT' });
+  expect(pending).toEqual([reminder]);
+  await p2;
+  await s.interrupt();
+  await ended();
+  await s.prompt(turn('hello'));
+  await ended(2);
+  const prompts = async () => (await trace()).filter(c => c.type === 'prompt');
+  let all = await prompts();
+  expect(all.map(p => p.message)).toEqual(['hold', `${reminder}\n\nhello`]);
+  expect(pending).toEqual([]);
+  await s.prompt(turn('again'));
+  await ended(3);
+  all = await prompts();
+  expect(all.map(p => p.message)).toEqual(['hold', `${reminder}\n\nhello`, 'again']);
+  expect(calls.filter(c => c.startsWith('returnReminders'))).toHaveLength(1);
+  expect(calls.filter(c => c.startsWith('takeReminders'))).toHaveLength(4);
+});
+
+it('rpc prompt 失败时提醒归还宿主，下一正常回合仍收到且成功后不重复', async () => {
+  const reminder = '【纪要】\n- RPC 失败保留';
+  let pending = [reminder];
+  const calls: string[] = [];
+  vi.spyOn(f.ctx.host, 'call').mockImplementation(async (op, _payload, o) => {
+    calls.push(`${op}:${o?.sessionId}`);
+    if (op === 'takeReminders') {
+      const out = pending;
+      pending = [];
+      return out;
+    }
+    if (op === 'returnReminders') {
+      if (!pending.includes(reminder)) pending.push(reminder);
+      return null;
+    }
+    throw new Error('unexpected ' + op);
+  });
+  const s = await driver.start(await f.spec(), emit);
+  const rpc = (s as any).rpc;
+  const original = rpc.request.bind(rpc);
+  let failPrompt = true;
+  const request = vi.spyOn(rpc, 'request').mockImplementation((...args: any[]) => {
+    const [method, ...rest] = args;
+    if (method === 'prompt' && failPrompt) {
+      failPrompt = false;
+      return Promise.reject(fault('ENGINE_UNAVAILABLE', 'prompt 失败'));
+    }
+    return original(method, ...rest);
+  });
+  try {
+    await s.prompt(turn('first'));
+    await ended();
+    expect(f.events.find(e => e.kind === 'turn.end')?.data).toMatchObject({ outcome: 'error' });
+    expect(pending).toEqual([reminder]);
+    await s.prompt(turn('hello'));
+    await ended(2);
+    await s.prompt(turn('again'));
+    await ended(3);
+  } finally {
+    request.mockRestore();
+  }
+  const prompts = (await trace()).filter(c => c.type === 'prompt');
+  expect(prompts.map(p => p.message)).toEqual([`${reminder}\n\nhello`, 'again']);
+  expect(pending).toEqual([]);
+  expect(calls.filter(c => c.startsWith('returnReminders'))).toHaveLength(1);
 });
 
 it('压缩回合与 ephemeral 回合不取提醒，提醒留给下一个普通回合', async () => {

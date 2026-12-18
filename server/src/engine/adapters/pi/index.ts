@@ -5,7 +5,8 @@ import { createPiDriver } from './driver.js';
 
 export function createPiAdapter(o: AdapterOptions & {
   legacySessions?: string;
-  takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
+  takeReminders?(accountId: string, sessionId: string): Promise<string[]> | string[];
+  returnReminders?(accountId: string, sessionId: string): Promise<void> | void;
 }) {
   const pi = adapter('pi', 'Pi', ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
     { ...o, quota: undefined }, (a, sandbox) => {
@@ -19,6 +20,11 @@ export function createPiAdapter(o: AdapterOptions & {
     if (op === 'takeReminders') {
       if (!ctx.sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
       return o.takeReminders?.(ctx.accountId, ctx.sessionId) ?? [];
+    }
+    if (op === 'returnReminders') {
+      if (!ctx.sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
+      await o.returnReminders?.(ctx.accountId, ctx.sessionId);
+      return null;
     }
     if (!hostCall) throw fault('UNSUPPORTED', '不支持该宿主操作');
     return hostCall(op, payload, ctx);
