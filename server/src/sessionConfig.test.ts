@@ -176,4 +176,31 @@ describe('state.json 清洗', () => {
     expect(s.disabledTools).toEqual(['NotebookEdit', 'mcp__a__b', 'mcp__cosyee__custom']);
     expect(s.knownTools).toEqual(['Bash', 'mcp__a__b', 'Read', 'mcp__cosyee__delegate']);
   });
+
+  it('Codex 配置允许真实档位与 default 占位；其他引擎仍拒绝 Codex 扩展档位', () => {
+    const f = path.join(tmp, 'codex-efforts.json');
+    const agySid = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const futureSid = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    fs.writeFileSync(f, JSON.stringify({
+      defaults: { engine: 'codex', model: 'gpt-5', effort: 'default' },
+      engineConfigs: {
+        'codex:default': { engine: 'codex', model: 'gpt-5', effort: 'persistent' },
+        'agy:default': { engine: 'agy', model: 'gemini', effort: 'persistent' },
+      },
+      sessionConfigs: {
+        [A]: { engine: 'codex', model: 'gpt-5', effort: 'default' },
+        [B]: { engine: 'codex', model: 'gpt-5', effort: 'persistent' },
+        [agySid]: { engine: 'agy', model: 'gemini', effort: 'persistent' },
+        [futureSid]: { engine: 'future', model: 'x', effort: 'default' },
+      },
+    }));
+    const s = new StateStore(f).state;
+    expect(s.defaults).toEqual({ model: 'gpt-5', effort: 'default' });
+    expect(s.engineConfigs).toEqual({ 'codex:default': { engine: 'codex', model: 'gpt-5', effort: 'persistent' } });
+    expect(s.sessionConfigs[A]).toEqual({ engine: 'codex', model: 'gpt-5', effort: 'default' });
+    expect(s.sessionConfigs[B]).toEqual({ engine: 'codex', model: 'gpt-5', effort: 'persistent' });
+    expect(s.sessionConfigs[agySid]).toBeUndefined();
+    expect(s.sessionConfigs[futureSid]).toBeUndefined();
+    expect(s.unknownSessionConfigs?.[futureSid]).toEqual({ engine: 'future', model: 'x', effort: 'default' });
+  });
 });

@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -920,6 +920,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(store.collabWorkspace()))) workspaces.add(cwd);
     notifySidebar();
   };
+  const mapCodexModels = (list: DelegateModelList) => list.models.map(m => ({
+    id: m.value,
+    name: m.displayName,
+    efforts: m.efforts,
+    ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+  }));
   const manager = new Manager({
     deferRecover: true,
     browserCardDir: dataHome(),
@@ -932,7 +938,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ? agyAccounts?.loggedIn(id) : engine === 'codex' ? codexAccounts?.loggedIn(id) : piAccounts?.loggedIn(id)) === true,
     codexModels: async (accountId, refresh) => {
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
-      return list.models.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts }));
+      return mapCodexModels(list);
+    },
+    codexCachedModels: (accountId) => {
+      try {
+        const list = codexBackend.cachedModels(accountId);
+        return list?.models.length ? mapCodexModels(list) : null;
+      } catch {
+        return null;
+      }
     },
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();

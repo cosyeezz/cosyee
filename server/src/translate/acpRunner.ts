@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import { scheduler } from '../scheduler/index.js';
 import path from 'node:path';
-import type { CachePoint, DelegateEffort } from '@cosyee/shared';
+import { isDelegateEffort, type CachePoint, type DelegateEffort } from '@cosyee/shared';
 import { agyAccountArgs, agyGeminiDir } from '../accounts/agy-env.js';
 import { dshAccountArgs } from '../accounts/dsh-env.js';
 import { type AcpAccountRef, type AcpFlavor, AcpPool, type AcpPoolBaseOptions } from '../delegate/acpPool.js';
@@ -175,7 +175,9 @@ export class AcpTranslatePools {
       schedule: { kind: 'interval', everyMs: 60_000 },
       run: () => { if (!disposed) pool.prewarm(bin, cwd, account); },
     }, `${account.id}:${++runnerSequence}`);
-    const effort = backend === 'kirocli' ? null : (opts?.effort ?? route.effort ?? LOWEST_EFFORT[backend]);
+    const routeFallback = route.effort && route.effort !== 'persistent' ? route.effort : null;
+    const effort = backend === 'kirocli' ? null
+      : (isDelegateEffort(opts?.effort) && opts.effort !== 'persistent' ? opts.effort : routeFallback ?? LOWEST_EFFORT[backend]);
 
     const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
       if (r.signal.aborted) throw new Error('已取消');

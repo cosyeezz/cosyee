@@ -11,6 +11,7 @@ import { Sessions } from '../sessions.js';
 import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
 import { SessionEngines } from './sessionEngines.js';
+import type { EngineModel } from './types.js';
 
 vi.mock('../delegate/agy.js', async importOriginal => ({
   ...await importOriginal<typeof import('../delegate/agy.js')>(), resolveAgy: () => 'fake-agy',
@@ -26,7 +27,7 @@ const id = '22222222-2222-4222-8222-222222222222';
 let root: string;
 let engines: SessionEngines;
 let manager: Manager;
-const codexModels = vi.fn<(account?: string) => Promise<{ id: string; name: string }[]>>();
+const codexModels = vi.fn<(account?: string, refresh?: boolean) => Promise<EngineModel[]>>();
 const agyModels = vi.fn<() => Promise<{ id: string; name: string }[]>>();
 const config = { model: 'gemini-4-neon-low', effort: 'high' } as const;
 
@@ -430,6 +431,27 @@ it('Codex 模型按账号缓存，旧响应不能覆盖强刷结果', async () =
   expect(await list('a')).toEqual([{ id: 'a', name: 'new' }]);
   expect(await list('b')).toEqual([{ id: 'b', name: 'new' }]);
   expect(codexModels).toHaveBeenCalledTimes(3);
+});
+
+it('主会话 Codex 优先读取最新账号模型能力：刷新立即生效且不串账号', async () => {
+  engines.set(id, { engine: 'codex', accountId: 'a' });
+  codexModels.mockImplementation(async (account, refresh) => [{
+    id: account === 'a' ? (refresh ? 'a-new' : 'a-old') : 'b-new',
+    name: 'Model',
+    efforts: account === 'a' && refresh ? ['low', 'high', 'persistent'] : ['low'],
+    defaultEffort: account === 'a' && refresh ? 'high' : 'low',
+  }]);
+  await manager.engineList('a');
+  const run = manager['createEngine'](id, root, true, { engine: 'codex', model: 'a-old', effort: 'default' }, false);
+  expect(await run.caps.models()).toEqual([{ id: 'a-old', name: 'Model', efforts: ['low'], defaultEffort: 'low' }]);
+  await manager.engineList('a', true);
+  expect(await run.caps.models()).toEqual([{
+    id: 'a-new', name: 'Model', efforts: ['low', 'high', 'persistent'], defaultEffort: 'high',
+  }]);
+  await manager.engineList('b', true);
+  expect(await run.caps.models()).toEqual([{
+    id: 'a-new', name: 'Model', efforts: ['low', 'high', 'persistent'], defaultEffort: 'high',
+  }]);
 });
 
 it('Codex 缺失 rollout 时保留原绑定并报错', async () => {

@@ -1,6 +1,7 @@
 // 会话流用到的纯函数（无 React 依赖，便于单测）。
 import type { Attachment, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
-import { agyFilePath, EFFORTS, modelLabel } from '@cosyee/shared';
+import { agyFilePath, modelLabel } from '@cosyee/shared';
+import { effortLabel } from '../../core/effort';
 import { toolLabel } from '../../core/reducer/util';
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
@@ -442,8 +443,7 @@ export function prettyModel(id: string | undefined): string {
   return `${name} ${m[2]}${m[3] ? `.${m[3]}` : ''}`;
 }
 
-const EXTRA_EFFORT_NAMES: Record<string, string> = { none: '关闭', minimal: '极低', ultra: '极高' };
-const effortName = (e: string): string => EFFORTS.find((x) => x.id === e)?.label ?? EXTRA_EFFORT_NAMES[e] ?? e;
+const effortName = (e: string): string => effortLabel(e);
 
 export function effortText(effort: string | undefined): string {
   return effort ? `思考 ${effortName(effort)}` : '';

@@ -35,4 +35,16 @@ describe('validateEngineConfig', () => {
     expect(() => validateEngineConfig('pi', { model: 'm', effort: 'max' })).toThrow('effort');
     expect(() => validateEngineConfig('pi', { model: 'm', effort: 'low', permissionMode: 'x' as never })).toThrow('permissionMode');
   });
+  it('Codex 接受真实档位与 default 占位，其他引擎仍拒绝 Codex 扩展档位', () => {
+    for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'default'] as const) {
+      expect(() => validateEngineConfig('codex', { model: 'gpt-5', effort })).not.toThrow();
+    }
+    expect(() => validateEngineConfig('codex', { model: 'gpt-5', effort: 'bogus' as never })).toThrow('effort');
+    expect(() => validateEngineConfig('claude', { model: 'sonnet', effort: 'persistent' })).toThrow('effort');
+    for (const engine of ['agy', 'pi'] as const) {
+      for (const effort of ['none', 'persistent', 'default'] as const) {
+        expect(() => validateEngineConfig(engine, { model: 'm', effort })).toThrow('effort');
+      }
+    }
+  });
 });

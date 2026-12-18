@@ -14,6 +14,7 @@ paths:
 - CodexEvents 把通知交给 CcShaper。system init 和 result 仅实时发送，TranscriptStore 与 Agy、Pi 共用落盘规则。CodexUsageAdapter 单独向账本报告用量。get_context_usage 取最近一次 last.totalTokens 和 modelContextWindow，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
+- 模型档位：parseCodexModels / CodexPool.models 过滤隐藏模型，efforts 取 CODEX_EFFORTS 与模型支持项交集并带 defaultEffort；主会话按当前账号模型列表解析强度，支持值保留，选择默认时用当前模型实际默认值，不支持回退该默认，未知模型保留显式值且不下发 `'default'` 占位（engine/codex/index.ts:143–154、369–381、591–594）；委派 fixEffort 同规则，未知缓存保留显式值、默认省略（delegate/codexAppServer.ts:1081–1109、1147–1155、1468）。
 - 桥按裸名注册，Codex 为工具加 mcp__cosyee__ 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `externalMcpDisableArgs` 注入 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（engine/codex/index.ts:64-121、228-238、319-352）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
 - turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
 - 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程；压缩期间若在拿到 `turnId` 前（`compacting && !turnId`）取消，置 `cancelPending` 保留原 app-server 子进程，待 `turn/started` 后再发 `turn/interrupt`，避免误杀进程丢失压缩态（engine/codex/index.ts:168、593-596、652-661）。

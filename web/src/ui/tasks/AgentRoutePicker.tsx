@@ -6,7 +6,7 @@ import {
   backendForGroup,
   type DelegateAccountGroup,
   type DelegateBackendId,
-  type Effort,
+  type DelegateEffort,
   type ScheduleTaskPayload,
   type SubagentRoute,
 } from '@cosyee/shared';
@@ -21,6 +21,7 @@ import {
   buildRouteControls,
   delegateCacheKey,
   groupMeta,
+  normalizeRouteStepEffort,
   type ClaudeAccountModels,
   type DelegateModelsEntry,
 } from '../context/routeControls';
@@ -89,7 +90,14 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
     else loadDelegateModels(backend, value.account, false);
   }, [backend, value.account, loadClaudeModels, loadDelegateModels]);
 
-  const route: SubagentRoute = { backend, group, model: value.model ?? null, effort: value.effort ?? null };
+  const route: SubagentRoute = { backend, group, model: value.model ?? null, effort: (value.effort ?? null) as DelegateEffort | null };
+  // Codex：模型列表刷新 / 换账号后，不再被模型支持的强度回默认
+  useEffect(() => {
+    if (backend !== 'codex' || !value.effort) return;
+    const effort = normalizeRouteStepEffort(route, accounts, defaultAccounts, delegateModels);
+    if (effort !== (value.effort ?? null)) onChange({ ...value, effort: effort ?? undefined });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backend, value, accounts, defaultAccounts, delegateModels]);
 
   const groupItems = buildGroupMenuItems({
     accounts,
@@ -105,7 +113,7 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
   const controls = buildRouteControls({
     route,
     defaultAccountId: value.account,
-    onChangeRoute: (next) => onChange({ ...value, model: next.model ?? undefined, effort: (next.effort ?? undefined) as Effort | undefined }),
+    onChangeRoute: (next) => onChange({ ...value, model: next.model ?? undefined, effort: (next.effort ?? undefined) as DelegateEffort | undefined }),
     claudeModels,
     onLoadClaudeModels: loadClaudeModels,
     delegateModels,
@@ -118,7 +126,7 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
   const effortItems = controls.effortItems.map((m) => {
     if (!('key' in m)) return m;
     if (m.key === 'ce:follow') return { ...m, label: '不思考', note: '关闭思考，最快、省额度' };
-    if (m.key === 'default') return { ...m, label: '最低', note: '用该类型最低的思考强度' };
+    if (m.key === 'default' && backend !== 'codex') return { ...m, label: '最低', note: '用该类型最低的思考强度' };
     return m;
   });
 
@@ -162,7 +170,7 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
           <span className="cz-tasks-form__label">思考等级</span>
           <RoutePick
             name="思考等级"
-            label={value.effort ? controls.effortText : backend === 'claude' ? '不思考' : '最低'}
+            label={value.effort ? controls.effortText : backend === 'claude' ? '不思考' : backend === 'codex' ? '默认' : '最低'}
             items={effortItems}
             onOpen={controls.onOpenEffort}
             effort

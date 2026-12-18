@@ -4,7 +4,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { EFFORTS } from '@cosyee/shared';
-import type { Effort, LedgerAccountKind } from '@cosyee/shared';
+import type { DelegateEffort, Effort, LedgerAccountKind } from '@cosyee/shared';
 import { readApiConfig } from '../accounts/api-config.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
@@ -63,7 +63,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
   const apiCfg = readApiConfig(account.mainDir);
   const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
   let model = route.model;
-  const effort = EFFORTS.find((e) => e.id === (opts?.effort ?? route.effort))?.id ?? null;
+  const effort = (EFFORTS.find((e) => e.id === (opts?.effort ?? route.effort))?.id ?? null) as DelegateEffort | null;
   if (apiCfg?.kiro) {
     const check = kiroModelCheck(apiCfg.models, { model: route.model, effort });
     if (check.error) throw new Error(`Kiro 账号没有 ${check.error} 模型`);

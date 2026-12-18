@@ -3,6 +3,7 @@
 import type { HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
 import { defaultModelConfig } from './SwitchAccountDialog';
 import { NO_MODEL_SOURCE } from './modelPick';
+import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
 import type { ModelSource } from '../../app/useDraftModelMemory';
 
 /**
@@ -11,6 +12,8 @@ import type { ModelSource } from '../../app/useDraftModelMemory';
  */
 export function handoffDefaults(args: {
   from: string;
+  /** 原会话引擎（Codex 的默认强度与其它引擎不同） */
+  engine?: SessionConfig['engine'];
   pref?: HandoffPref | null;
   /** 会话当前的模型 / 思考程度；缺失时退回原账号的默认模型 */
   session?: Partial<SessionConfig> | null;
@@ -18,11 +21,13 @@ export function handoffDefaults(args: {
   defaults: SessionConfig;
   models?: Record<string, ModelSource | undefined>;
 }): { organize: HandoffChoice; target: HandoffChoice } {
-  const { from, pref, session, memory, defaults, models } = args;
+  const { from, engine, pref, session, memory, defaults, models } = args;
   if (pref) return { organize: { ...pref.organize }, target: { ...pref.target } };
-  const own = defaultModelConfig(from, memory, defaults, models?.[from] ?? NO_MODEL_SOURCE);
+  const src = models?.[from] ?? NO_MODEL_SOURCE;
+  const own = defaultModelConfig(from, memory, defaults, src, engine);
   const model = session?.model || own.model;
-  const effort = session?.model ? session.effort ?? own.effort : own.effort;
+  const rawEffort = session?.model ? session.effort ?? own.effort : own.effort;
+  const effort = engine === 'codex' ? fitCodexEffort(rawEffort, codexModelEfforts(model, src.list)) : rawEffort;
   return {
     organize: { account: from, model, ...(effort ? { effort } : {}) },
     target: { account: from, model: own.model, ...(own.effort ? { effort: own.effort } : {}) },

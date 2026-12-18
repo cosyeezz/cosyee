@@ -17,7 +17,6 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  EFFORTS,
   MODEL_ALIASES,
   canonicalModel,
   type ApiModelMap,
@@ -30,6 +29,7 @@ import {
   type Workspace,
 } from '@cosyee/shared';
 import { formatTokens } from '../context/formatTokens';
+import { effortLabel } from '../../core/effort';
 import { prettyModel } from '../flow/format';
 import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
@@ -660,7 +660,7 @@ export function mappedModelText(model: string, map: ApiModelMap | null | undefin
 function formatModelFact(target: SessionCardTarget, d: SessionDetail | null, map?: ApiModelMap | null): string | null {
   if (target.config) {
     const m = mappedModelText(target.config.model, map) ?? prettyModel(canonicalModel(target.config.model) ?? target.config.model);
-    const e = EFFORTS.find((x) => x.id === target.config!.effort)?.label;
+    const e = target.config.effort ? effortLabel(target.config.effort) : undefined;
     return e ? `${m} · 思考 ${e}` : m;
   }
   const raw = d?.model ?? target.lastModel;

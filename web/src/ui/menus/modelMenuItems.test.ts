@@ -185,3 +185,76 @@ describe('CLI 列表驱动的菜单', () => {
     expect(find(buildModelMenu(cfg, () => {}, true, { list: SUB, onRefresh, refreshing: true }), 'refresh')!.disabled).toBe(true);
   });
 });
+
+describe('Codex 模型与真实思考强度', () => {
+  const find = (items: ReturnType<typeof buildModelMenu>, key: string) => items.find((i) => i.key === key) as MenuItem | undefined;
+  const ASTRA = engineModels({
+    id: 'codex',
+    models: [{
+      id: 'gpt-5.3-codex',
+      name: 'GPT-5.3 Codex',
+      efforts: ['persistent', 'ultra', 'max', 'xhigh', 'high', 'medium', 'low'],
+      defaultEffort: 'low',
+    }],
+  });
+
+  it('engineModels 保留模型真实档位与默认值，不补档、不伪造缺省能力', () => {
+    expect(ASTRA[0]).toEqual({
+      value: 'gpt-5.3-codex',
+      displayName: 'GPT-5.3 Codex',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+      defaultEffort: 'low',
+    });
+    expect(engineModels({ id: 'codex', models: [{ id: 'x', name: 'X' }] })[0]).not.toHaveProperty('efforts');
+    expect(engineModels({ id: 'codex', models: [{ id: 'x', name: 'X', efforts: [] }] })[0]!.efforts).toEqual([]);
+  });
+
+  it('主菜单：默认项提示实际档位，真实档位按序含持续（最后、带说明），无推荐徽标', () => {
+    const onChange = vi.fn();
+    const cfg: SessionConfig = { engine: 'codex', model: 'gpt-5.3-codex', effort: 'default' };
+    const sub = find(buildModelMenu(cfg, onChange, true, { list: ASTRA }), 'effort')!.submenu!;
+    const efforts = sub.filter((e): e is MenuItem => e.kind === undefined && e.key.startsWith('e:'));
+    expect(efforts.map((e) => e.key)).toEqual([
+      'e:default', 'e:low', 'e:medium', 'e:high', 'e:xhigh', 'e:max', 'e:ultra', 'e:persistent',
+    ]);
+    expect(efforts.map((e) => e.label)).toEqual(['默认', '低', '中等', '高', '超高', '最高', '极高', '持续']);
+    expect(efforts[0]!.note).toBe('模型默认：低');
+    expect(efforts[0]!.checked).toBe(true);
+    expect(efforts.at(-1)!.note).toBe('适合长时间任务');
+    expect(efforts.every((e) => !e.badge)).toBe(true);
+    expect(modelSummary(cfg, { list: ASTRA })).toBe('GPT-5.3 Codex · 默认');
+    expect(modelSummary({ ...cfg, effort: 'medium' }, { list: ASTRA })).toBe('GPT-5.3 Codex · 中等');
+    efforts.find((e) => e.key === 'e:persistent')!.onSelect!();
+    expect(onChange).toHaveBeenLastCalledWith({ ...cfg, effort: 'persistent' });
+    efforts[0]!.onSelect!();
+    expect(onChange).toHaveBeenLastCalledWith({ ...cfg, effort: 'default' });
+  });
+
+  it('换模型：仍支持的档位保留，不支持的 Codex 档位回 default；未知能力不伪造选项', () => {
+    const list = engineModels({
+      id: 'codex',
+      models: [
+        { id: 'a', name: 'A', efforts: ['low', 'high'], defaultEffort: 'high' },
+        { id: 'b', name: 'B', efforts: ['low', 'persistent'], defaultEffort: 'low' },
+        { id: 'u', name: 'U' },
+        { id: 'empty', name: 'Empty', efforts: [] },
+      ],
+    });
+    const onChange = vi.fn();
+    const items = buildModelMenu({ engine: 'codex', model: 'a', effort: 'high' }, onChange, true, { list });
+    find(items, 'm:b')!.onSelect!();
+    expect(onChange).toHaveBeenLastCalledWith({ engine: 'codex', model: 'b', effort: 'default' });
+
+    const onChange2 = vi.fn();
+    const items2 = buildModelMenu({ engine: 'codex', model: 'a', effort: 'low' }, onChange2, true, { list });
+    find(items2, 'm:b')!.onSelect!();
+    expect(onChange2).toHaveBeenLastCalledWith({ engine: 'codex', model: 'b', effort: 'low' });
+
+    const unknown = buildModelMenu({ engine: 'codex', model: 'u', effort: 'high' }, () => {}, true, { list });
+    expect(find(unknown, 'effort')).toBeUndefined();
+    expect(modelSummary({ engine: 'codex', model: 'u', effort: 'high' }, { list })).toBe('U · 高');
+    const empty = buildModelMenu({ engine: 'codex', model: 'empty', effort: 'high' }, () => {}, true, { list });
+    expect(find(empty, 'effort')).toBeUndefined();
+    expect(modelSummary({ engine: 'codex', model: 'empty', effort: 'high' }, { list })).toBe('Empty');
+  });
+});

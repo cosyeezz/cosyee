@@ -1,7 +1,7 @@
 // Codex 文本运行器：使用独立的受限 CodexPool，固定 cwd 预热，每次新建临时线程，用完关闭。
 import fs from 'node:fs';
 import { scheduler } from '../scheduler/index.js';
-import type { CachePoint } from '@cosyee/shared';
+import { isDelegateEffort, type CachePoint } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../delegate/backend.js';
 import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
@@ -55,7 +55,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
         routeAccountId: accountId,
         images: r.images,
         developerInstructions: opts?.systemPrompt ?? translateSystemPromptHot(),
-        defaults: { model: route.model, effort: opts?.effort ?? route.effort ?? 'low' },
+        defaults: { model: route.model, effort: isDelegateEffort(opts?.effort) ? opts.effort : route.effort ?? 'low' },
         signal: r.signal,
         onSession: (s, a) => {
           sid = s;

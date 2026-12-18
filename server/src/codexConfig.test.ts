@@ -81,7 +81,10 @@ describe('DelegateEffort 校验', () => {
     });
     expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'none' })?.effort).toBe('none');
     expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'minimal' })?.effort).toBe('minimal');
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'persistent' })?.effort).toBe('persistent');
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'default' })?.effort).toBeNull();
     expect(sanitizeRoute({ backend: 'agy', group: 'agy', model: null, effort: 'ultra' })?.effort).toBe('ultra');
+    expect(sanitizeRoute({ backend: 'agy', group: 'agy', model: null, effort: 'persistent' })?.effort).toBeNull();
     expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'ultra' })).toEqual({
       backend: 'claude',
       group: 'claude',

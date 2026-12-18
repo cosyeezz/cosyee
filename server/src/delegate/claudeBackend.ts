@@ -19,6 +19,7 @@ import {
   type ApiModelMap,
   type CachePoint,
   type CliModel,
+  type DelegateEffort,
   type DelegateModel,
   type DelegateModelList,
   type Effort,
@@ -412,7 +413,7 @@ export function resolveClaudeDelegateParams(o: Pick<BackendRunOptions, 'sessionI
 } {
   if (o.sessionId) return { model: null, effort: null };
   const model = o.defaults?.model ?? o.defaults?.parentModel ?? null;
-  const effort = asClaudeEffort(o.defaults?.effort) ?? asClaudeEffort(o.effort) ?? o.defaults?.parentEffort ?? null;
+  const effort = asClaudeEffort(o.defaults?.effort) ?? asClaudeEffort(o.effort) ?? asClaudeEffort(o.defaults?.parentEffort) ?? null;
   return { model, effort };
 }
 
@@ -515,18 +516,20 @@ export function claudeNativeCompactWindow(model: string | null | undefined, apiM
  * 强度沿用 effortsFor：CLI 列表没拉到 / 不在列表里 = 全部 5 档，列表里没有强度 = 不支持（空数组）。
  */
 export function mappedDelegateModels(map: ApiModelMap, list: readonly CliModel[] | null | undefined): DelegateModel[] {
+  const asDelegateEfforts = (efforts: Effort[] | null): DelegateEffort[] =>
+    (efforts ?? []).filter((e): e is DelegateEffort => e !== 'default');
   const out: DelegateModel[] = [];
   const seen = new Set<string>();
   for (const a of ALIAS_ORDER) {
     const t = map.alias?.[a];
     if (!t?.id) continue;
-    out.push({ value: a, displayName: t.label?.trim() || claudeModelDisplayName(t.id), efforts: [...(effortsFor(a, list) ?? [])] });
+    out.push({ value: a, displayName: t.label?.trim() || claudeModelDisplayName(t.id), efforts: asDelegateEfforts(effortsFor(a, list)) });
     seen.add(a).add(t.id);
   }
   for (const e of map.extra ?? []) {
     if (!e.id || seen.has(e.id)) continue;
     seen.add(e.id);
-    out.push({ value: e.id, displayName: e.label?.trim() || e.id, efforts: [...(effortsFor(e.id, list) ?? [])] });
+    out.push({ value: e.id, displayName: e.label?.trim() || e.id, efforts: asDelegateEfforts(effortsFor(e.id, list)) });
   }
   return out;
 }
@@ -790,7 +793,7 @@ export class ClaudeBackend implements DelegateBackend {
         };
       }
     }
-    const allEfforts = EFFORTS.map((e) => e.id);
+    const allEfforts = EFFORTS.map((e) => e.id).filter((e): e is DelegateEffort => e !== 'default');
     return {
       models: PRIMARY_MODELS.map((m) => ({ value: m.id, displayName: m.label, efforts: [...allEfforts] })),
       current: null,

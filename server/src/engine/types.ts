@@ -7,6 +7,7 @@ import type {
   QueueMode,
   RunStatus,
   SessionConfig,
+  Effort,
   WaitingDetail,
   CosyeeUserEvent,
 } from '@cosyee/shared';
@@ -22,6 +23,8 @@ export interface EngineModel {
   id: string;
   name: string;
   efforts?: string[];
+  /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
+  defaultEffort?: Effort | null;
 }
 
 export interface EngineCaps {

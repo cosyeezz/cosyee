@@ -100,7 +100,7 @@ import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
 import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { resolvePiInfo } from '../delegate/pi.js';
-import { validateEngineConfig } from '../engine/validate.js';
+import { effortAllowedForEngine, validateEngineConfig } from '../engine/validate.js';
 import { isEngineId, requireKnownBinding, unavailableEngineReason } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
@@ -253,6 +253,8 @@ export interface ManagerOptions {
   engineLoggedIn?: (engine: 'agy' | 'pi' | 'codex', account: string) => boolean;
   agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
   codexModels?: ManagerOptions['agyModels'];
+  /** 同步读取指定 Codex 账号最新缓存模型能力（优先 CodexPool，不触发 RPC）；主会话解析档位复用 */
+  codexCachedModels?: (accountId?: string) => EngineModel[] | null;
   piModels?: (account?: string) => Promise<EngineModel[]>;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
@@ -840,6 +842,7 @@ export class Manager {
   private readonly engineLoggedIn: ManagerOptions['engineLoggedIn'];
   private readonly agyModels: ManagerOptions['agyModels'];
   private readonly codexModels: ManagerOptions['codexModels'];
+  private readonly codexCachedModels: ManagerOptions['codexCachedModels'];
   private readonly modelRequests = new Map<string, number>();
   private readonly piModels: ManagerOptions['piModels'];
   private readonly hostCompact = this.compression.due;
@@ -1027,6 +1030,7 @@ export class Manager {
     this.engineAccount = opts.engineAccount;
     this.engineLoggedIn = opts.engineLoggedIn;
     this.codexModels = opts.codexModels;
+    this.codexCachedModels = opts.codexCachedModels;
     this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
@@ -2373,8 +2377,9 @@ export class Manager {
       const engine = p.handoff.engine ?? (p.handoffFrom ? this.engineIdOf(p.handoffFrom) : 'claude');
       if (engine === 'claude') config = this.applyHandoffTarget(p.toId, p.handoff, config);
       else {
-        const effort = p.handoff.effort;
-        config = { engine, model: p.handoff.model, effort: effort && ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium' };
+        const fallback: Effort = engine === 'codex' ? 'default' : 'medium';
+        const effort: Effort = p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback;
+        config = { engine, model: p.handoff.model, effort };
         this.validateSessionConfig(p.toId, config, true, p.handoff.account);
       }
     }
@@ -4124,6 +4129,15 @@ export class Manager {
     ].map(async ({ id, name, caps: { models, ...caps } }) => ({ id, name, caps, models: await models() })));
   }
 
+  private codexModelCapabilities(accountId: string): EngineModel[] | null {
+    try {
+      const shared = this.codexCachedModels?.(accountId);
+      if (shared?.length) return shared;
+    } catch { /* 读取共享缓存失败时退回 Manager 自己的缓存 */ }
+    const cached = this.modelLists.get('codex:' + accountId);
+    return cached?.length ? cached : null;
+  }
+
   createDraft(id: string, cwd: string, config: SessionConfig, account?: string) {
     this.validateSessionConfig(id, config, true, account);
     this.configs?.set(id, config);
@@ -4200,6 +4214,7 @@ export class Manager {
         onContext: contextReporter(init),
         baseDeny: this.denyForSession(id, this.profileOf(id), 'codex'),
         codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
+        cachedModels: () => this.codexModelCapabilities(account.id),
       }));
     } else {
       const pi = resolvePiInfo();

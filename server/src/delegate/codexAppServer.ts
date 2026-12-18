@@ -5,7 +5,7 @@ import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime
 import { type ChildProcess, spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
-import { EMPTY_DELEGATE_TUNING, contextWindowOf, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
+import { DELEGATE_EFFORTS, EMPTY_DELEGATE_TUNING, contextWindowOf, isDelegateEffort, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -755,6 +755,9 @@ export class CodexPool {
   private readonly modelCache = new Map<string, DelegateModelList>();
   /** (execPath + accountId) → 模型 id → 支持的强度（用于把不支持的强度落到默认） */
   private readonly effortCache = new Map<string, Map<string, { efforts: string[]; def: string | null }>>();
+  /** 同一账号并发刷新模型表时的请求代次：旧请求不能覆盖新缓存 */
+  private modelRequestSeq = 0;
+  private readonly modelLatestRequest = new Map<string, number>();
   private generation = 0;
   /** 运行期发现协议不兼容（-32601 / 子命令不认识）时的原因；null = 正常 */
   private incompatible: string | null = null;
@@ -1083,6 +1086,8 @@ export class CodexPool {
     const mKey = this.modelKeyOf(o.execPath, account.id);
     const cached = this.modelCache.get(mKey);
     if (cached && !o.refresh) return cached;
+    const seq = ++this.modelRequestSeq;
+    this.modelLatestRequest.set(mKey, seq);
     try {
       const proc = await this.getAnyProc(o.execPath, o.cwd, account);
       const pages: ModelListPage[] = [];
@@ -1097,7 +1102,16 @@ export class CodexPool {
       const list = parseCodexModels(pages, this.now());
       if (!list.models.length) throw new Error('没有返回模型列表，请稍后重试');
       const eff = new Map<string, { efforts: string[]; def: string | null }>();
-      for (const pg of pages) for (const m of pg.data) if (!m.hidden) eff.set(m.model, { efforts: m.supportedReasoningEfforts, def: m.defaultReasoningEffort });
+      for (const pg of pages) for (const m of pg.data) {
+        if (m.hidden) continue;
+        eff.set(m.model, {
+          efforts: DELEGATE_EFFORTS.filter((e) => m.supportedReasoningEfforts.includes(e)),
+          def: isDelegateEffort(m.defaultReasoningEffort) ? m.defaultReasoningEffort : null,
+        });
+      }
+      if (this.modelLatestRequest.get(mKey) !== seq) {
+        return this.modelCache.get(mKey) ?? list;
+      }
       this.modelCache.set(mKey, list);
       this.effortCache.set(mKey, eff);
       return list;
@@ -1134,12 +1148,18 @@ export class CodexPool {
     return parseRateLimitsResponse(await this.readRateLimitsRaw(o));
   }
 
-  /** 按缓存里的强度表校正：不支持的强度落到该模型默认（没有缓存时原样透传） */
+  /**
+   * 按缓存里的强度表校正：不支持的强度落到该模型默认；未指定 / default 占位解析为模型默认真实值
+   * （没有缓存时原样透传，default 占位一律不下发）。
+   */
   private fixEffort(execPath: string, accountId: string, model: string | undefined, effort: string | undefined): string | undefined {
-    if (!effort || !model) return effort;
+    const wantDefault = !effort || effort === 'default';
+    if (!model) return wantDefault ? undefined : effort;
     const m = this.effortCache.get(this.modelKeyOf(execPath, accountId))?.get(model);
-    if (!m || !m.efforts.length || m.efforts.includes(effort)) return effort;
-    return m.def ?? undefined;
+    if (!m) return wantDefault ? undefined : effort;
+    if (wantDefault) return m.def ?? undefined;
+    if (m.efforts.length && !m.efforts.includes(effort)) return m.def ?? undefined;
+    return effort;
   }
 
   // ── 运行 ──
@@ -1187,8 +1207,7 @@ export class CodexPool {
           choice.model = list.current.model;
         }
         const eff = o.defaults?.effort ?? o.effort ?? undefined;
-        if (eff) choice.effort = eff;
-        const fixed = this.fixEffort(o.execPath, account.id, choice.model ?? list?.current?.model, choice.effort);
+        const fixed = this.fixEffort(o.execPath, account.id, choice.model ?? list?.current?.model, eff ?? undefined);
         if (fixed) choice.effort = fixed;
         else delete choice.effort;
       }
@@ -1454,7 +1473,7 @@ export class CodexPool {
         sandboxPolicy,
         ...(this.textOnly ? { environments: [] } : {}),
         ...(choice.model ? { model: choice.model } : {}),
-        ...(choice.effort ? { effort: choice.effort } : {}),
+        ...(choice.effort && choice.effort !== 'default' ? { effort: choice.effort } : {}),
       })
       .then(
         (r) => {
@@ -1786,6 +1805,7 @@ export class CodexPool {
     const suffix = '\0' + accountId;
     for (const k of [...this.modelCache.keys()]) if (k.endsWith(suffix)) this.modelCache.delete(k);
     for (const k of [...this.effortCache.keys()]) if (k.endsWith(suffix)) this.effortCache.delete(k);
+    for (const k of [...this.modelLatestRequest.keys()]) if (k.endsWith(suffix)) this.modelLatestRequest.delete(k);
   }
 
   /** 正在执行的委派任务数（含排队中）；传 accountId 时只统计该账号 */
@@ -1804,6 +1824,7 @@ export class CodexPool {
     this.generation++;
     this.modelCache.clear();
     this.effortCache.clear();
+    this.modelLatestRequest.clear();
     const err = new Error('CLI 已更新，回收旧版委派进程');
     for (const bucket of [...this.buckets.values()]) {
       for (const p of [...bucket.procs]) {
@@ -1821,6 +1842,7 @@ export class CodexPool {
     this.generation++;
     this.modelCache.clear();
     this.effortCache.clear();
+    this.modelLatestRequest.clear();
     const err = new Error(force ? '委派进程已强制重启' : '委派进程已重启');
     for (const [key, bucket] of [...this.buckets]) {
       for (const w of bucket.waiters.splice(0)) {

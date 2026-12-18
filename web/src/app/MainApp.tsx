@@ -26,6 +26,7 @@ import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
+import { fitCodexEffort } from '../core/effort';
 import { createPromptReplyTracker } from '../core/promptReply';
 import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
 import { addQuote, type QuoteReply } from '../core/quote';
@@ -159,6 +160,10 @@ function startSocket() {
 }
 
 const FALLBACK_CONFIG: SessionConfig = { model: 'sonnet', effort: 'medium' };
+/** 非 Claude 新会话草稿的初始配置：Codex 跟随模型默认（'default'），其它引擎沿用 medium */
+const engineDraftConfig = (engine: EngineId): SessionConfig => ({
+  engine, model: '', effort: engine === 'codex' ? 'default' : 'medium',
+});
 const NO_ACCOUNT_CONFIGS: Record<string, SessionConfig> = {};
 const NO_PROMPTS: PendingPrompt[] = [];
 const NO_JOBS: DelegateJobInfo[] = [];
@@ -1288,7 +1293,7 @@ export function MainApp() {
         setDraftEngine(savedEngine);
         setBoot(b);
         if (!selRef.current) {
-          setConfig(savedEngine === 'claude' ? b.defaults : { engine: savedEngine, model: '', effort: 'medium' });
+          setConfig(savedEngine === 'claude' ? b.defaults : engineDraftConfig(savedEngine));
         }
       })
       .catch((e) => setFatal(errText(e)));
@@ -1595,7 +1600,7 @@ export function MainApp() {
     setConfig((c) => (
       nextEngine === 'claude'
         ? (boot?.defaults ?? FALLBACK_CONFIG)
-        : (c.engine === nextEngine ? c : { engine: nextEngine, model: '', effort: 'medium' })
+        : (c.engine === nextEngine ? c : engineDraftConfig(nextEngine))
     ));
     setDraftEpoch((n) => n + 1); // 沿用同一个草稿时也重新选回账号记忆的模型
   }, [boot, draftEngine]);
@@ -2448,7 +2453,7 @@ export function MainApp() {
     draftInitRef.current = null;
     setDraftEpoch((n) => n + 1);
     setConfig((c) => ({
-      ...(next === 'claude' ? boot?.defaults ?? FALLBACK_CONFIG : { model: '', effort: 'medium' as const }),
+      ...(next === 'claude' ? boot?.defaults ?? FALLBACK_CONFIG : engineDraftConfig(next)),
       engine: next, permissionMode: c.permissionMode,
     }));
     setBoot((b) => (b ? withRememberedDraftEngine(b, next) : b));
@@ -2462,10 +2467,22 @@ export function MainApp() {
     memory: boot ? (claude ? boot.accountConfigs : boot.engineConfigs) ?? NO_ACCOUNT_CONFIGS : undefined,
     list: modelList,
     map: modelMap,
+    loading: !claude && engineData.loading,
     epoch: draftEpoch,
     fallback: boot?.defaults ?? null,
     setConfig,
   });
+  // 已有 Codex 会话：模型能力明确且当前强度不被支持时回默认，并同步会话配置 / 记忆
+  useEffect(() => {
+    if (engine !== 'codex' || draftId || !sel) return;
+    if (config.engine && config.engine !== 'codex') return;
+    if (!modelList?.length) return;
+    const raw = modelList.find((m) => m.value === config.model)?.efforts;
+    if (raw === undefined) return;
+    const effort = fitCodexEffort(config.effort, raw);
+    if (effort === config.effort) return;
+    onConfigChange({ ...config, effort });
+  }, [engine, draftId, sel, config, modelList, onConfigChange]);
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
   const [claudeLoading, setClaudeLoading] = useState<Record<string, boolean>>({});
   const claudeRequests = useRef(new Map<string, Promise<void>>());

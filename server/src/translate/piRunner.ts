@@ -3,7 +3,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import type { DelegateEffort } from '@cosyee/shared';
+import { isDelegateEffort, type DelegateEffort } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
 import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
 import { fitPiLevel, type PiAccountRef } from '../delegate/piBackend.js';
@@ -52,7 +52,9 @@ export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts
     provider: account.provider,
     model: route.model,
     system: opts?.systemPrompt ?? translateSystemPromptHot(),
-    effort: opts?.effort ?? route.effort,
+    effort: isDelegateEffort(opts?.effort) && opts.effort !== 'persistent'
+      ? opts.effort
+      : route.effort && route.effort !== 'persistent' ? route.effort : null,
   }));
   let onEvent: ((ev: Obj) => void) | null = null;
   const proc = new PiRpcProcess(

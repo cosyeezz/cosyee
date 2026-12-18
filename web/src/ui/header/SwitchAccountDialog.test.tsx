@@ -243,4 +243,44 @@ describe('SwitchAccountDialog', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('Codex：思考程度只列真实档位 + 默认项（含实际默认档位），不伪造；不支持档位回 default', async () => {
+    const CODEX = {
+      list: [
+        { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'], defaultEffort: 'low' },
+        { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'], defaultEffort: 'high' },
+      ] as never,
+      map: null,
+    };
+    mount({ engine: 'codex', models: { b: CODEX }, defaults: { model: 'astra', effort: 'default' } });
+    const effortTrigger = dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!;
+    expect(selectValue(effortTrigger)).toBe('default');
+    expect(await openSelect(effortTrigger)).toEqual(['默认（低）', '低', '中等', '高', '持续']);
+    act(() => root!.unmount());
+    host!.remove();
+
+    const p2 = mount({
+      engine: 'codex',
+      models: { b: CODEX },
+      memory: { b: { model: 'astra', effort: 'persistent' } },
+      defaults: { model: 'astra', effort: 'default' },
+    });
+    await pickSelect(dlg().querySelector<HTMLElement>('[aria-label="模型"]')!, 'mini');
+    expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!)).toBe('default');
+    expect(await openSelect(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!)).toEqual(['默认（高）', '低', '高']);
+    await click(btn('仅切换'));
+    expect(p2.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b', model: 'mini', effort: 'default' }));
+    act(() => root!.unmount());
+    host!.remove();
+
+    const p3 = mount({
+      engine: 'codex',
+      models: { b: CODEX },
+      memory: { b: { model: 'astra', effort: 'max' } },
+      defaults: { model: 'astra', effort: 'max' },
+    });
+    expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!)).toBe('default');
+    await click(btn('仅切换'));
+    expect(p3.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b', model: 'astra', effort: 'default' }));
+  });
 });

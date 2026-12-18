@@ -518,8 +518,9 @@ export function parseCodexModels(pages: ModelListPage[], now: number = Date.now(
       if (m.hidden || seen.has(m.model)) continue;
       seen.add(m.model);
       const efforts = DELEGATE_EFFORTS.filter((e) => m.supportedReasoningEfforts.includes(e));
-      models.push({ value: m.model, displayName: m.displayName, efforts });
-      const entry = { model: m.model, effort: isDelegateEffort(m.defaultReasoningEffort) ? m.defaultReasoningEffort : null };
+      const defaultEffort = isDelegateEffort(m.defaultReasoningEffort) ? m.defaultReasoningEffort : null;
+      models.push({ value: m.model, displayName: m.displayName, efforts, ...(defaultEffort ? { defaultEffort } : {}) });
+      const entry = { model: m.model, effort: defaultEffort };
       first ??= entry;
       if (m.isDefault && !cur) cur = entry;
     }

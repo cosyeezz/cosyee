@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { isDelegateBackendId, type DelegateBackendId, type ScheduleTaskPayload } from '@cosyee/shared';
+import { isDelegateBackendId, isDelegateEffort, type DelegateBackendId, type ScheduleTaskPayload } from '@cosyee/shared';
 import type { Manager } from '../../claude/manager.js';
 import type { DelegateBackend } from '../../delegate/backend.js';
 import { BackendError } from '../../delegate/backend.js';
@@ -66,7 +66,8 @@ export async function executeAgent(payload: Agent, run: AgentRun, deps: AgentDep
 
   if (!isDelegateBackendId(payload.backend)) return { status: 'fail', summary: '未知委派后端' };
   const backend = deps.backendFor(payload.backend);
-  const defaults = { model: payload.model || null, effort: payload.effort ?? 'none' } as const;
+  const fallbackEffort = payload.backend === 'codex' ? null : 'none';
+  const defaults = { model: payload.model || null, effort: isDelegateEffort(payload.effort) ? payload.effort : fallbackEffort } as const;
   try {
     const result = await backend.run({
       cwd: payload.cwd, cwdExplicit: true, prompt, signal, readOnly: payload.readOnly,

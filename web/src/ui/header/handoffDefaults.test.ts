@@ -67,3 +67,41 @@ describe('handoffSummaryText', () => {
     expect(text).toBe('整理 个人·M1 → 新会话 团队·M2');
   });
 });
+
+describe('Codex 交接默认', () => {
+  const models = {
+    a: {
+      list: [
+        { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'], defaultEffort: 'low' },
+        { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'], defaultEffort: 'high' },
+      ] as never,
+      map: null,
+    },
+  };
+  const codexBase = {
+    from: 'a',
+    engine: 'codex' as const,
+    memory: { a: { model: 'astra', effort: 'persistent' as const } },
+    defaults: { model: 'astra', effort: 'default' as const },
+    models,
+  };
+
+  it('无记忆：整理保留会话当前的持久档位，新会话取原账号默认', () => {
+    expect(handoffDefaults({ ...codexBase, memory: undefined, session: { model: 'astra', effort: 'persistent' } })).toEqual({
+      organize: { account: 'a', model: 'astra', effort: 'persistent' },
+      target: { account: 'a', model: 'astra', effort: 'default' },
+    });
+  });
+
+  it('记忆 / 会话档位不被模型支持时回 default', () => {
+    expect(handoffDefaults({
+      ...codexBase,
+      memory: { a: { model: 'mini', effort: 'persistent' } },
+      defaults: { model: 'mini', effort: 'default' },
+      session: { model: 'mini', effort: 'persistent' },
+    })).toEqual({
+      organize: { account: 'a', model: 'mini', effort: 'default' },
+      target: { account: 'a', model: 'mini', effort: 'default' },
+    });
+  });
+});

@@ -874,7 +874,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
   it('委派路线支持 Codex 后端：使用 codex 品牌图标、按 backend=codex 拉取模型并支持 DelegateEffort', () => {
     const codexList: DelegateModelList = {
       models: [
-        { value: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', efforts: ['none', 'minimal', 'low', 'medium', 'high', 'ultra'] },
+        { value: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], defaultEffort: 'low' },
       ],
       current: { model: 'gpt-5.3-codex', effort: 'medium' },
       at: 0,
@@ -897,7 +897,12 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     expect(host.querySelector('[data-brand="codex"]')).toBeTruthy();
     expandCard(0);
     open('默认路线思考强度');
-    expect(labels()).toEqual(['默认', '关闭', '极低', '低', '中等', '高', '极高']);
+    expect(labels()).toEqual(['默认', '关闭', '极低', '低', '中等', '高', '超高', '最高', '极高', '持续']);
+    const defaultRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === '默认')!;
+    expect(defaultRow.querySelector('.cz-menu__note')?.textContent).toBe('模型默认：低');
+    const persistentRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === '持续')!;
+    expect(persistentRow.querySelector('.cz-menu__note')?.textContent).toBe('适合长时间任务');
+    expect(rows().some((r) => r.querySelector('.cz-menu__badge'))).toBe(false);
     pick('极低');
     expect(p.onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({

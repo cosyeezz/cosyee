@@ -87,6 +87,8 @@ describe('子代理的模型 / 思考等级', () => {
     expect(effortText('none')).toBe('思考 关闭');
     expect(effortText('minimal')).toBe('思考 极低');
     expect(effortText('ultra')).toBe('思考 极高');
+    expect(effortText('persistent')).toBe('思考 持续');
+    expect(effortText('default')).toBe('思考 默认');
     expect(effortText(undefined)).toBe('');
   });
 });

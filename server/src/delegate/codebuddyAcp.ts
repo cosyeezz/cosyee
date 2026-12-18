@@ -53,7 +53,8 @@ export interface CodeBuddyModel {
   maxInputTokens: number | null;
 }
 
-const EFFORT_SET = new Set<string>(DELEGATE_EFFORTS);
+/** CodeBuddy 只使用原有委托档位；persistent 是 Codex 专属，不作为它的模型选项 */
+const EFFORT_SET = new Set<string>(DELEGATE_EFFORTS.filter((e) => e !== 'persistent'));
 
 export function parseCodeBuddyModels(models: Json | undefined): CodeBuddyModel[] {
   const list: Json[] = Array.isArray(models?.availableModels) ? models.availableModels : [];

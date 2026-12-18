@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   canonicalCosyeeToolName,
+  DELEGATE_EFFORTS,
   filterDisabledToolsForEngine,
+  isDelegateEffort,
+  type DelegateModelList,
   type CachePoint,
 } from '@cosyee/shared';
 import { sessionCallerOf } from '../../browser/caller.js';
@@ -22,7 +25,7 @@ import {
   codexNativeSubagentArgs,
   codexVersionTooOldMessage,
 } from '../../delegate/codexAppServer.js';
-import { MIN_CODEX_VERSION, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
+import { MIN_CODEX_VERSION, type ModelListPage, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { baseClaudeHome } from '../../paths.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
@@ -34,8 +37,8 @@ import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
 import { ccTool, nativeToolName } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
-import type { EngineCaps, MainEngine } from '../types.js';
-import { fileToolShape, parseChanges, unwrapShellCommand } from '../../delegate/codexEvents.js';
+import type { EngineCaps, EngineModel, MainEngine } from '../types.js';
+import { fileToolShape, parseChanges, parseCodexModels, unwrapShellCommand } from '../../delegate/codexEvents.js';
 import { gate, registerBridge } from './bridge.js';
 import { HttpError } from '../../workspaces.js';
 import { historyPoint, revert } from './history.js';
@@ -49,6 +52,11 @@ export interface CodexExtra {
   onNativeId: (threadId: string) => void;
   onContext?: (used: number, window: number) => void;
   onUsage?: (points: CachePoint[]) => void;
+  /**
+   * 同步读取当前账号最新的缓存模型能力（Manager 优先取 CodexPool 刚刷新的账号缓存），
+   * 不发起 RPC；返回 null/空表示尚无共享能力，由引擎自行读取一次。
+   */
+  cachedModels?: () => readonly EngineModel[] | null | undefined;
 }
 
 export const codexCaps = {
@@ -142,16 +150,23 @@ export class CodexEngine extends EngineCore implements MainEngine {
   readonly caps: EngineCaps = {
     ...codexCaps,
     models: async () => {
-      const proc = await this.ensure();
-      const models = [];
-      let cursor: string | null = null;
-      for (let i = 0; i < 20; i++) {
-        const page = parseModelPage(await proc.request('model/list', { limit: 100, includeHidden: false, cursor }));
-        for (const m of page.data) if (!m.hidden) models.push({ id: m.model, name: m.displayName, efforts: m.supportedReasoningEfforts });
-        cursor = page.nextCursor;
-        if (!cursor) break;
+      const shared = this.sharedModelList();
+      if (shared) {
+        return shared.models.map((m) => ({
+          id: m.value,
+          name: m.displayName,
+          efforts: [...m.efforts],
+          ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+        }));
       }
-      return models;
+      const proc = await this.ensure();
+      const list = await this.fetchModelList(proc);
+      return list.models.map((m) => ({
+        id: m.value,
+        name: m.displayName,
+        efforts: [...m.efforts],
+        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+      }));
     },
   };
   readonly cwd: string;
@@ -164,6 +179,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private externalMcpServers = new Set<string>();
   private externalMcpDiscovered = false;
   private currentModel: string;
+  /** 按账号缓存 model/list 能力（同一引擎实例只请求一次，后续轮次复用） */
+  private modelListCache?: DelegateModelList;
+  private modelListPromise?: Promise<DelegateModelList>;
   private readonly mcpExposure = new Map<string, 'deferred' | 'resident'>();
   get toolExposure() { return { codexMcp: this.mcpExposure.get(this.currentModel) }; }
 
@@ -336,6 +354,68 @@ export class CodexEngine extends EngineCore implements MainEngine {
       if (!this.proc) { this.bridge?.dispose(); this.exit(String(e)); }
       throw e;
     });
+  }
+
+  private async fetchModelList(proc: CodexProc): Promise<DelegateModelList> {
+    const pages: ModelListPage[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 20; i++) {
+      const page = parseModelPage(await proc.request('model/list', { limit: 100, includeHidden: false, cursor }));
+      pages.push(page);
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    return parseCodexModels(pages);
+  }
+
+  /** 把 Manager/CodexPool 的当前账号模型能力转成引擎内部列表；不发起 RPC */
+  private sharedModelList(): DelegateModelList | null {
+    let source: readonly EngineModel[] | null | undefined;
+    try {
+      source = this.extra.cachedModels?.();
+    } catch {
+      source = undefined;
+    }
+    if (!source?.length) return null;
+    const models = source.map((m) => {
+      const raw = m.efforts ?? [];
+      const efforts = DELEGATE_EFFORTS.filter((e) => raw.includes(e));
+      const defaultEffort = isDelegateEffort(m.defaultEffort) ? m.defaultEffort : null;
+      return { value: m.id, displayName: m.name, efforts, ...(defaultEffort ? { defaultEffort } : {}) };
+    });
+    return { models, current: null, at: 0 };
+  }
+
+  private async cachedModelList(proc: CodexProc): Promise<DelegateModelList> {
+    const shared = this.sharedModelList();
+    if (shared) return shared;
+    if (this.modelListCache) return this.modelListCache;
+    if (!this.modelListPromise) {
+      this.modelListPromise = this.fetchModelList(proc).then((list) => {
+        const latest = this.sharedModelList();
+        if (latest) return latest;
+        this.modelListCache = list;
+        return list;
+      }).finally(() => {
+        this.modelListPromise = undefined;
+      });
+    }
+    return this.modelListPromise;
+  }
+
+  /** Codex 不下发 default 占位：按模型真实支持的档位校正，默认 / 不支持时用模型默认真实值（未知则省略） */
+  private async resolveEffort(proc: CodexProc, model: string, effort: string): Promise<string | undefined> {
+    let list: DelegateModelList | undefined;
+    try {
+      list = await this.cachedModelList(proc);
+    } catch {
+      list = undefined;
+    }
+    const entry = list?.models.find((m) => m.value === model);
+    if (!entry) return effort === 'default' ? undefined : effort;
+    if (effort === 'default') return entry.defaultEffort ?? undefined;
+    if (entry.efforts.includes(effort as (typeof entry.efforts)[number])) return effort;
+    return entry.defaultEffort ?? undefined;
   }
 
   private createProc(env: NodeJS.ProcessEnv, disabledTools: readonly string[] = []) {
@@ -516,6 +596,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       }
       return;
     }
+    const resolvedEffort = opts.steer ? undefined : await this.resolveEffort(proc, model, effort);
     const expectedTurnId = opts.steer ? this.turnId : undefined;
     const notes = opts.injected ? [...opts.notes, text] : opts.notes;
     let message = opts.injected ? '' : this.options.expandText?.(text) ?? text;
@@ -548,7 +629,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.watch(120_000);
       const { turn } = await proc.request('turn/start', {
         threadId, input, clientUserMessageId,
-        cwd: this.cwd, model, effort, approvalPolicy: 'untrusted', approvalsReviewer: 'user',
+        cwd: this.cwd, model, ...(resolvedEffort ? { effort: resolvedEffort } : {}), approvalPolicy: 'untrusted', approvalsReviewer: 'user',
         sandboxPolicy: { type: this.config.permissionMode === 'plan' ? 'readOnly' : 'dangerFullAccess' },
       });
       if (this.events === events) this.turnId = turn.id;

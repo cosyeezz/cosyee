@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EFFORTS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
-import type { CachePoint, DelegateEffort, Effort, LedgerAccountKind, LedgerBackend, MailAiRoute } from '@cosyee/shared';
+import type { CachePoint, DelegateEffort, LedgerAccountKind, LedgerBackend, MailAiRoute } from '@cosyee/shared';
 import { createClaudeOneShot, runWithConcurrency } from '../evolve/triggerEval.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { assetDir, readSkillAsset } from '../skillAssets.js';
@@ -32,8 +32,8 @@ const MAIL_AI_THINKING_TIMEOUT_MS = 120_000;
 const PROMPT_CACHE_TTL_MS = 30_000;
 class MailAiTimeout extends Error {}
 
-const asClaudeEffort = (e: DelegateEffort | null | undefined): Effort | null =>
-  e && EFFORTS.some((x) => x.id === e) ? (e as Effort) : null;
+const asClaudeEffort = (e: DelegateEffort | null | undefined): DelegateEffort | null =>
+  e && EFFORTS.some((x) => x.id === e) ? e : null;
 
 const VALID_CATEGORIES = new Set<MailCategory>([
   'important',

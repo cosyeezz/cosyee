@@ -11,7 +11,8 @@ import { engineRpc } from '../kit/mcpBridge.js';
 import { CcShaper } from '../kit/shaper.js';
 import { CodexEvents } from './events.js';
 import { TranscriptStore } from '../kit/transcript.js';
-import { createCodexEngine, type CodexEngine } from './index.js';
+import type { EngineModel } from '../types.js';
+import { createCodexEngine, type CodexEngine, type CodexExtra } from './index.js';
 
 const config = { model: 'gpt-5.3-codex', effort: 'low' } as const;
 let cwd: string;
@@ -25,7 +26,7 @@ const context = vi.fn();
 const usage = vi.fn();
 const native = vi.fn();
 
-function make(isNew = true, nativeId = 'thread-test', opts?: { model?: string; baseDeny?: string[] }) {
+function make(isNew = true, nativeId = 'thread-test', opts?: { model?: string; baseDeny?: string[] }, extra?: Partial<CodexExtra>) {
   const signals = lifecycle = new EventEmitter();
   const cfg = opts?.model ? { ...config, model: opts.model } : config;
   return createCodexEngine({
@@ -53,6 +54,7 @@ function make(isNew = true, nativeId = 'thread-test', opts?: { model?: string; b
     baseDeny: opts?.baseDeny,
     codexPath: fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url)),
     accountDir: path.join(cwd, 'agent'), nativeId: isNew ? undefined : nativeId, onUsage: usage, onNativeId: native,
+    ...extra,
   });
 }
 
@@ -597,6 +599,51 @@ it('gpt-5.4 与 gpt-5.5 原生工具目录区分 apply_patch，并展开外部 M
 
   engine.setConfig({ model: 'gpt-5.4', effort: 'low' });
   expect(engine.bootTools).not.toContain('apply_patch');
+});
+
+it('同一线程按最新 Codex 模型能力解析 turn/start 档位：默认/刷新新增移除/默认变化/其他模型回退，均不下发占位', async () => {
+  await close();
+  const MODEL = 'gpt-5.3-codex';
+  let models: EngineModel[] = [{ id: MODEL, name: 'GPT', efforts: ['low', 'persistent'], defaultEffort: 'low' }];
+  engine = make(true, 'thread-test', {}, { cachedModels: () => models });
+  const send = async (model: string, effort: 'persistent' | 'default' | 'max') => {
+    engine.send('hello', { model, effort });
+    await idle();
+  };
+
+  await send(MODEL, 'persistent');
+  await send(MODEL, 'default');
+
+  // 刷新：新增 max，默认从 low 改为 high
+  models = [{ id: MODEL, name: 'GPT', efforts: ['low', 'high', 'max', 'persistent'], defaultEffort: 'high' }];
+  await send(MODEL, 'max');
+  await send(MODEL, 'default');
+
+  // 刷新：移除 persistent，默认改回 low；旧显式档位回退到新默认
+  models = [{ id: MODEL, name: 'GPT', efforts: ['low', 'high', 'max'], defaultEffort: 'low' }];
+  await send(MODEL, 'persistent');
+  expect((await engine.caps.models()).map((m) => m.id)).toEqual([MODEL]);
+
+  // 其他模型不支持该档位时回退到该模型自己的默认
+  models = [...models, { id: 'other-model', name: 'Other', efforts: ['low', 'medium'], defaultEffort: 'medium' }];
+  await send('other-model', 'persistent');
+
+  const starts = read().filter((r) => r.method === 'turn/start');
+  expect(starts.map((r) => ({
+    threadId: r.params.threadId,
+    model: r.params.model,
+    effort: r.params.effort,
+  }))).toEqual([
+    { threadId: 'thread-test', model: MODEL, effort: 'persistent' },
+    { threadId: 'thread-test', model: MODEL, effort: 'low' },
+    { threadId: 'thread-test', model: MODEL, effort: 'max' },
+    { threadId: 'thread-test', model: MODEL, effort: 'high' },
+    { threadId: 'thread-test', model: MODEL, effort: 'low' },
+    { threadId: 'thread-test', model: 'other-model', effort: 'medium' },
+  ]);
+  expect(starts.every((r) => r.params.effort !== 'default')).toBe(true);
+  // 有共享账号模型能力时，主会话不再额外发 model/list RPC
+  expect(read().filter((r) => r.method === 'model/list')).toHaveLength(0);
 });
 
 it('主会话禁用原生子代理，新建与恢复进程都传同样参数', async () => {

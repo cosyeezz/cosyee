@@ -489,6 +489,23 @@ describe('CodexPool 基本流程', () => {
     const turn = children[0]!.msgs.find((m) => m.method === 'turn/start')!;
     expect(turn.params.effort).toBe('medium');
   });
+
+  it('默认强度解析为模型默认真实值，支持 persistent 且不下发 default 占位', async () => {
+    const { pool, children } = h({}, (m) => {
+      if (m.method !== 'model/list') return undefined;
+      return { result: { data: [{
+        id: 'g', model: 'g', displayName: 'G', hidden: false, isDefault: true,
+        defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'persistent' }],
+      }], nextCursor: null } };
+    });
+    await pool.run(runOpts({ defaults: { model: 'g', effort: null } }));
+    expect(children[0]!.msgs.find((m) => m.method === 'turn/start')!.params.effort).toBe('low');
+    await pool.run(runOpts({ defaults: { model: 'g', effort: 'persistent' } }));
+    const turns = children[0]!.msgs.filter((m) => m.method === 'turn/start');
+    expect(turns.at(-1)!.params.effort).toBe('persistent');
+    expect(turns.every((m) => m.params.effort !== 'default')).toBe(true);
+  });
 });
 
 describe('服务端请求', () => {
@@ -805,6 +822,38 @@ describe('协议不兼容 / 模型 / 账号读取', () => {
     expect(all('model/list')).toHaveLength(4);
     const acc = await pool.readAccount({ execPath: 'codex', cwd: process.cwd() });
     expect(acc.account).toMatchObject({ type: 'chatgpt', email: 'a@b.c' });
+  });
+
+  it('并发刷新模型列表：旧结果不能覆盖新缓存（含新增档位、移除档位与默认变化）', async () => {
+    const pending: Array<{ m: Json; c: FakeChild }> = [];
+    const { pool } = h({}, (m, c) => {
+      if (m.method !== 'model/list') return undefined;
+      pending.push({ m, c });
+      return 'none';
+    });
+    const p1 = pool.models({ execPath: 'codex', cwd: process.cwd(), refresh: true });
+    const p2 = pool.models({ execPath: 'codex', cwd: process.cwd(), refresh: true });
+    await until(() => pending.length === 2);
+    const newer = pending[1]!;
+    newer.c.reply(newer.m.id, { data: [{
+      id: 'g', model: 'g', displayName: 'G', hidden: false, isDefault: true,
+      defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+    }], nextCursor: null });
+    const latest = await p2;
+    expect(latest.models[0]).toMatchObject({ value: 'g', efforts: ['high'], defaultEffort: 'high' });
+
+    const older = pending[0]!;
+    older.c.reply(older.m.id, { data: [{
+      id: 'g', model: 'g', displayName: 'G', hidden: false, isDefault: true,
+      defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+    }], nextCursor: null });
+    await p1;
+    expect(pool.cachedModels('codex', 'default')?.models[0]).toMatchObject({
+      value: 'g', efforts: ['high'], defaultEffort: 'high',
+    });
+    await expect(pool.models({ execPath: 'codex', cwd: process.cwd() })).resolves.toMatchObject({
+      models: [{ value: 'g', efforts: ['high'], defaultEffort: 'high' }],
+    });
   });
 });
 

@@ -13,11 +13,19 @@ import type { KeepLoginItem } from './keepLogin.ts';
 
 // ───────────── 基础数据 ─────────────
 
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+/** 思考强度：Claude 仍只用 low..max；Codex 另支持 none..persistent；'default' 仅主会话 Codex 的「跟随模型默认」占位 */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'none' | 'minimal' | 'ultra' | 'persistent' | 'default';
 
-/** 委派后端（Antigravity / Codex）的思考强度，按强弱排序；Claude 原生仍只用 Effort */
-export type DelegateEffort = Effort | 'none' | 'minimal' | 'ultra';
-export const DELEGATE_EFFORTS: readonly DelegateEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+/** Codex 模型实际可选的思考强度（不含 default 占位），按界面展示顺序 */
+export const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+
+/** 委派后端（Antigravity / Codex 等）的思考强度，按强弱排序；Claude 原生仍只用 Effort，委派不使用 default 占位 */
+export type DelegateEffort = Exclude<Effort, 'default'>;
+export const DELEGATE_EFFORTS: readonly DelegateEffort[] = [...CODEX_EFFORTS];
+
+export function isDelegateEffort(v: unknown): v is DelegateEffort {
+  return typeof v === 'string' && (DELEGATE_EFFORTS as readonly string[]).includes(v);
+}
 
 export interface Workspace {
   /** 绝对路径，作为唯一 ID */
@@ -353,6 +361,8 @@ export interface CliModel {
   description?: string;
   /** 支持的思考强度；不存在 = 不支持强度 */
   efforts?: Effort[];
+  /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
+  defaultEffort?: Effort | null;
 }
 
 export interface CliModelList {
@@ -602,6 +612,8 @@ export interface DelegateModel {
   value: string;
   displayName: string;
   efforts: DelegateEffort[];
+  /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
+  defaultEffort?: DelegateEffort | null;
 }
 
 /**

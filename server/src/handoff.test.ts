@@ -346,7 +346,11 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     if (engine === 'claude') expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
     else {
       expect(engines.get(NEW_SID).accountId).toBe('native');
-      expect(send.mock.calls[0]?.[3]).toEqual({ engine, model: 'native/model', effort: engine === 'pi' ? 'high' : 'medium' });
+      expect(send.mock.calls[0]?.[3]).toEqual({
+        engine,
+        model: 'native/model',
+        effort: engine === 'codex' ? 'default' : engine === 'pi' ? 'high' : 'medium',
+      });
     }
   });
 

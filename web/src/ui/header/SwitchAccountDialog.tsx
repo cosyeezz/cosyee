@@ -2,9 +2,10 @@
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { clampEffort, effortsFor, type Effort, type SessionConfig } from '@cosyee/shared';
+import { effortsFor, type Effort, type SessionConfig } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
-import { NO_MODEL_SOURCE, effortOptionList, modelOptionList } from './modelPick';
+import { codexEfforts, codexModelEfforts, fitCodexEffort } from '../../core/effort';
+import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
 import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
@@ -105,9 +106,13 @@ export function defaultModelConfig(
   memory: Record<string, SessionConfig> | undefined,
   defaults: SessionConfig,
   src: ModelSource,
+  engine?: SessionConfig['engine'],
 ): SessionConfig {
-  const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults);
-  return { ...fit, effort: clampEffort(fit.effort, effortsFor(fit.model, src.list)) };
+  const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults, engine);
+  const effort = engine === 'codex'
+    ? fitCodexEffort(fit.effort, codexModelEfforts(fit.model, src.list))
+    : clampEffortFor(fit.effort, fit.model, src);
+  return { ...fit, effort };
 }
 
 const LOW_PCT = 5;
@@ -178,19 +183,25 @@ export function SwitchAccountDialog({
     if (needModels && pick) onNeedModels?.(pick);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [needModels, pick]);
-  const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src) : null;
+  const codex = engine === 'codex';
+  const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src, engine) : null;
   const ov = override && override.account === pick ? override : null;
   const model = showModel ? ov?.model ?? base!.model : null;
-  const levels = model ? effortsFor(model, src.list) : null;
-  const effort = model ? clampEffort(ov?.effort ?? base!.effort, levels) : null;
+  const codexLevels = codex && model ? codexEfforts(codexModelEfforts(model, src.list)) : [];
+  const levels = model ? (codex ? (codexLevels.length ? codexLevels : null) : effortsFor(model, src.list)) : null;
+  const effort = model
+    ? (codex
+        ? fitCodexEffort(ov?.effort ?? base!.effort, codexModelEfforts(model, src.list))
+        : clampEffortFor(ov?.effort ?? base!.effort, model, src))
+    : null;
   const modelOptions = useMemo(() => (showModel ? modelOptionList(src, model) : []), [showModel, src, model]);
   // 选的是会话当前账号：没改模型 / 思考程度就等于什么都没变，「仅切换」不可点
   const sameAccount = !pickOnly && !!target?.current;
   const unchanged = sameAccount && (!ov || ((ov.model ?? base?.model) === base?.model && (ov.effort ?? base?.effort) === base?.effort));
-  const effortOptions = model && levels ? effortOptionList(model, src) : [];
+  const effortOptions = model && levels ? effortOptionList(model, src, engine) : [];
   const pickModel = (id: string) => {
     if (!pick) return;
-    setOverride({ account: pick, model: id, effort: clampEffort(effort ?? base!.effort, effortsFor(id, src.list)) });
+    setOverride({ account: pick, model: id, effort: clampEffortFor(effort ?? base!.effort, id, src, engine) });
   };
   const pickEffort = (e: Effort) => {
     if (!pick) return;

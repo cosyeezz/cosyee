@@ -13,6 +13,7 @@ import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail'
 import { AccountAvailRow } from './AccountAvailRow';
 import { handoffDefaults } from './handoffDefaults';
 import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
+import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
 import './HandoffDialog.css';
 
 export interface HandoffAccountOption {
@@ -87,11 +88,14 @@ export function resolveGroup(
   models: HandoffDialogProps['models'],
   memory: HandoffDialogProps['memory'],
   defaults: SessionConfig,
+  engine?: EngineId,
 ): HandoffChoice {
   const src = models?.[g.account] ?? NO_MODEL_SOURCE;
-  const base = defaultModelConfig(g.account, memory, defaults, src);
+  const base = defaultModelConfig(g.account, memory, defaults, src, engine);
   const model = g.model ?? base.model;
-  const effort = clampEffort(g.effort ?? base.effort, effortsFor(model, src.list));
+  const effort = engine === 'codex'
+    ? fitCodexEffort(g.effort ?? base.effort, codexModelEfforts(model, src.list))
+    : clampEffort(g.effort ?? base.effort, effortsFor(model, src.list));
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
 
@@ -106,6 +110,7 @@ export function HandoffGroup({
   models,
   memory,
   defaults,
+  engine,
   disabled,
   fromId,
   recommended,
@@ -125,6 +130,7 @@ export function HandoffGroup({
   models: HandoffDialogProps['models'];
   memory: HandoffDialogProps['memory'];
   defaults: SessionConfig;
+  engine?: EngineId;
   disabled: boolean;
   fromId?: string;
   recommended?: string | null;
@@ -135,13 +141,13 @@ export function HandoffGroup({
   const acc = accounts.find((a) => a.id === value.account) ?? null;
   const src = models?.[value.account] ?? NO_MODEL_SOURCE;
   const loading = !!models?.[value.account]?.loading;
-  const eff = resolveGroup(value, models, memory, defaults);
+  const eff = resolveGroup(value, models, memory, defaults, engine);
   useEffect(() => {
     onNeedModels?.(value.account);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value.account]);
   const modelOptions = useMemo(() => modelOptionList(src, eff.model), [src, eff.model]);
-  const effortOptions = effortOptionList(eff.model, src);
+  const effortOptions = effortOptionList(eff.model, src, engine);
   const avail = acc ? accountAvail(acc, now) : null;
   const remain = avail?.remain ?? null;
   const low = remain !== null && remain < LOW_PCT;
@@ -188,7 +194,7 @@ export function HandoffGroup({
             value={eff.model}
             disabled={disabled || loading}
             options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
-            onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor(eff.effort ?? 'medium', model, src) })}
+            onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor(eff.effort ?? (engine === 'codex' ? 'default' : 'medium'), model, src, engine) })}
           />
         </div>
         {effortOptions.length > 0 && (
@@ -223,7 +229,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   const dialogRef = useRef<DialogHandle>(null);
 
   // 「新会话用」的引擎类型：记忆里有就用记忆的（没给其它类型的数据时只能是原类型）
-  const [init] = useState(() => handoffDefaults({ from: from.id, pref, session, memory, defaults, models }));
+  const [init] = useState(() => handoffDefaults({ engine: sourceEngine, from: from.id, pref, session, memory, defaults, models }));
   const [targetEngine, setTargetEngine] = useState<EngineId>(() => (targets ? init.target.engine ?? sourceEngine : sourceEngine));
   const same = targetEngine === sourceEngine;
   const own: HandoffTargetSource = { accounts, models, memory, defaults, onNeedModels, onRefreshQuota };
@@ -293,9 +299,9 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
     setBusy(true);
     setError(null);
     try {
-      const target = resolveGroup(state.target, tgt.models, tgt.memory, tgt.defaults);
+      const target = resolveGroup(state.target, tgt.models, tgt.memory, tgt.defaults, targetEngine);
       await onConfirm({
-        organize: resolveGroup(state.organize, models, memory, defaults),
+        organize: resolveGroup(state.organize, models, memory, defaults, sourceEngine),
         target: targets ? { ...target, engine: targetEngine } : target,
       });
       dialogRef.current?.leave();
@@ -341,6 +347,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         models={models}
         memory={memory}
         defaults={defaults}
+        engine={sourceEngine}
         disabled={busy}
         fromId={from.id}
         recommended={recommended}
@@ -367,6 +374,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         models={tgt.models}
         memory={tgt.memory}
         defaults={tgt.defaults}
+        engine={targetEngine}
         disabled={busy}
         fromId={same ? from.id : undefined}
         recommended={tgtRecommended}

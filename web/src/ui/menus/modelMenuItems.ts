@@ -3,8 +3,11 @@
 // - map：配了模型映射的 API 账号，常用项换成映射过的别名，「更多模型」换成「自定义模型」（映射里的全部模型）。
 // 子菜单每行带复制按钮，复制实际模型名（别名复制它映射到的模型）。
 // 思考强度子菜单只列当前模型支持的档位，不支持强度的模型整项隐藏。
-import type { ApiModelMap, CliModel, SessionConfig } from '@cosyee/shared';
+import type { ApiModelMap, CliModel, Effort, SessionConfig } from '@cosyee/shared';
 import { EFFORTS, EFFORT_HINT, clampEffort, effortsFor, findModel, menuModelLabel, menuModels } from '@cosyee/shared';
+import {
+  codexDefaultEffortNote, codexEfforts, effortLabel, fitCodexEffort, PERSISTENT_EFFORT_NOTE,
+} from '../../core/effort';
 import type { MenuEntry } from './Menu';
 
 export interface ModelMenuCtx {
@@ -20,6 +23,18 @@ export interface ModelMenuCtx {
 /** 触发按钮上的强度文字；当前模型不支持强度时为 null */
 export function effortSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): string | null {
   if (config.engine && config.engine !== 'claude' && !ctx.list?.length) return null;
+  if (config.engine === 'codex') {
+    const model = ctx.list?.find((m) => m.value === config.model);
+    if (model?.efforts) {
+      const supported = codexEfforts(model.efforts);
+      if (!supported.length) return null;
+      return config.effort === 'default' || !supported.includes(config.effort as Effort)
+        ? '默认'
+        : effortLabel(config.effort);
+    }
+    // 模型能力未知：不凭空补档位，只显示当前值
+    return config.effort === 'default' ? '默认' : effortLabel(config.effort);
+  }
   if (!effortsFor(config.model, ctx.list)) return null;
   return EFFORTS.find((e) => e.id === config.effort)?.label ?? config.effort;
 }
@@ -35,6 +50,10 @@ export function modelSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): str
 
 /** 换模型：强度不在新模型支持范围内时落到最接近的档位 */
 function withModel(config: SessionConfig, id: string, ctx: ModelMenuCtx): SessionConfig {
+  if (config.engine === 'codex') {
+    const raw = ctx.list?.find((m) => m.value === id)?.efforts;
+    return { ...config, model: id, effort: fitCodexEffort(config.effort, raw) };
+  }
   return { ...config, model: id, effort: clampEffort(config.effort, effortsFor(id, ctx.list)) };
 }
 
@@ -73,7 +92,9 @@ export function buildModelMenu(
   const pick = (id: string) => () => onChange(withModel(config, id, ctx));
   // 会话里的 id 可能是全名 / 带日期后缀，归一到列表里的那一项再勾选
   const current = findModel(config.model, ctx.list)?.value ?? config.model;
-  const levels = foreign ? ctx.list?.find((m) => m.value === config.model)?.efforts : effortsFor(config.model, ctx.list);
+  const codex = config.engine === 'codex';
+  const currentModel = ctx.list?.find((m) => m.value === config.model);
+  const levels = foreign ? currentModel?.efforts : effortsFor(config.model, ctx.list);
   const item = (m: (typeof primary)[number], withKey: boolean): MenuEntry => ({
     key: `m:${m.id}`,
     label: m.label,
@@ -87,22 +108,40 @@ export function buildModelMenu(
   // 映射过的别名（有 target）排在前面，和后面的自定义条目之间加一条分隔线
   const moreItems = more.flatMap((m, i): MenuEntry[] =>
     i > 0 && more[i - 1]!.target && !m.target ? [{ kind: 'sep', key: 'sep-more' }, item(m, false)] : [item(m, false)]);
-  const efforts = levels?.length ? EFFORTS.filter((e) => levels.includes(e.id)) : [];
+  // Codex：只有模型真实返回的档位（按固定顺序），不显示 Claude 的「中等（推荐）」，另加「默认」项
+  const codexLevels = codex ? codexEfforts(currentModel?.efforts) : [];
+  const efforts = codex
+    ? codexLevels.map((e) => ({ id: e, label: effortLabel(e), badge: undefined as string | undefined, info: false, note: e === 'persistent' ? PERSISTENT_EFFORT_NOTE : undefined }))
+    : levels?.length ? EFFORTS.filter((e) => levels.includes(e.id)).map((e) => ({ ...e, note: undefined as string | undefined })) : [];
+  const hasEfforts = codex ? codexLevels.length > 0 : efforts.length > 0;
+  const currentEffort = codex && (config.effort === 'default' || !codexLevels.includes(config.effort as Effort))
+    ? 'default'
+    : config.effort;
   const rest: MenuEntry[] = [
     // 不支持强度的模型（如 Haiku 4.5）整项隐藏
-    ...(efforts.length
+    ...(hasEfforts
       ? ([{
           key: 'effort',
           label: '思考强度',
           submenu: [
             { kind: 'text', key: 'hint', text: EFFORT_HINT },
+            ...(codex
+              ? ([{
+                  key: 'e:default',
+                  label: '默认',
+                  note: codexDefaultEffortNote(currentModel?.defaultEffort),
+                  checked: currentEffort === 'default',
+                  onSelect: () => onChange({ ...config, effort: 'default' }),
+                }] as MenuEntry[])
+              : []),
             ...efforts.map((e): MenuEntry => ({
               key: `e:${e.id}`,
               label: e.label,
+              note: e.note,
               badge: e.badge,
               info: e.info ? EFFORT_HINT : undefined,
-              checked: config.effort === e.id,
-              onSelect: () => onChange({ ...config, effort: e.id }),
+              checked: currentEffort === e.id,
+              onSelect: () => onChange({ ...config, effort: e.id as Effort }),
             })),
             ...(showUltracode
               ? ([

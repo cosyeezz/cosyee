@@ -9,6 +9,7 @@ import { BackendError, type DelegateBackend } from '../../delegate/backend.js';
 import { executeAgent, type AgentDeps } from './agent.js';
 import { executeReminder } from './remind.js';
 import { executeScript } from './script.js';
+import { parsePayload } from '../spec.js';
 
 type Script = Extract<ScheduleTaskPayload, { kind: 'script' }>;
 type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
@@ -217,6 +218,35 @@ describe('executeAgent：其它后端走委派后端', () => {
     const result = await executeAgent(codex, runOf(), deps);
     expect(result.status).toBe('fail');
     expect(result.summary).toContain('refusal');
+  });
+
+  it('Codex 的 ultra / persistent 保存后执行会透传给委派后端', async () => {
+    for (const effort of ['ultra', 'persistent'] as const) {
+      const payload = parsePayload({ kind: 'agent', prompt: 'go', cwd: '/w', backend: 'codex', session: 'reuse', sessionId: 'bs1', account: 'route1', effort });
+      if (payload.kind !== 'agent') throw new Error('应为 agent payload');
+      const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1' }) as never);
+      await executeAgent(payload, runOf(), deps);
+      const arg = (backend.run as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+      expect(arg.defaults).toEqual({ model: null, effort });
+      expect(arg.resume).toEqual({ model: null, effort });
+    }
+  });
+
+  it('Codex 未指定强度传 null 跟随模型，显式 none 保留；其他后端未指定仍回退 none', async () => {
+    const runWith = async (extra: Partial<Agent>) => {
+      const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1' }) as never);
+      await executeAgent({ ...codex, ...extra }, runOf(), deps);
+      return (backend.run as ReturnType<typeof vi.fn>).mock.calls[0]![0];
+    };
+    const unspecified = await runWith({ effort: undefined });
+    expect(unspecified.defaults).toEqual({ model: null, effort: null });
+    expect(unspecified.resume).toEqual({ model: null, effort: null });
+    const explicitNone = await runWith({ effort: 'none' });
+    expect(explicitNone.defaults).toEqual({ model: null, effort: 'none' });
+    expect(explicitNone.resume).toEqual({ model: null, effort: 'none' });
+    const other = await runWith({ backend: 'agy', effort: undefined });
+    expect(other.defaults).toEqual({ model: null, effort: 'none' });
+    expect(other.resume).toEqual({ model: null, effort: 'none' });
   });
 
   it('BackendError 保留会话信息；普通异常判 fail', async () => {

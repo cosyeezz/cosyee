@@ -69,7 +69,7 @@ export function piLevelToEffort(l: PiThinkingLevel): DelegateEffort {
 
 export function effortToPiLevel(e: DelegateEffort): PiThinkingLevel {
   if (e === 'none') return 'off';
-  if (e === 'ultra') return 'max';
+  if (e === 'ultra' || e === 'persistent') return 'max';
   return e;
 }
 

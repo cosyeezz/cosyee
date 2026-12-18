@@ -21,10 +21,12 @@ import {
   type DelegateRunRoute,
   type DelegateSendMode,
   delegateRouteOf,
+  EFFORTS,
   familyForBackend,
   familyForGroup,
   isDelegateAccountGroup,
   isDelegateBackendId,
+  isDelegateEffort,
   type LedgerAccountKind,
   type LedgerBackend,
   type OrphanProcess,
@@ -748,12 +750,16 @@ function runDefaults(
   let fallbackEffort: BackendRunOptions['effort'];
   if (backendId === 'claude') {
     const fmModel = agent.model === 'inherit' ? (defaults?.parentModel ?? null) : (agent.model ?? null);
+    const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
+    const parentRaw = defaults?.parentEffort;
+    const parentEffort = isDelegateEffort(parentRaw) && EFFORTS.some((e) => e.id === parentRaw) ? parentRaw : null;
     model = ov?.model ?? fmModel ?? defaults?.model ?? defaults?.parentModel ?? null;
-    effort = ov?.effort ?? agent.effort ?? defaults?.effort ?? defaults?.parentEffort ?? null;
+    effort = ov?.effort ?? agentEffort ?? defaults?.effort ?? parentEffort ?? null;
   } else {
+    const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
     model = ov?.model ?? defaults?.model ?? null;
     effort = ov?.effort ?? defaults?.effort ?? null;
-    if (agent.effort) fallbackEffort = agent.effort;
+    if (agentEffort) fallbackEffort = agentEffort;
   }
   if (accountDefault) model = null;
   return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };

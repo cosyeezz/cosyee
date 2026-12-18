@@ -146,6 +146,33 @@ describe('纯函数', () => {
       .toEqual({ model: 'deepseek-v3.2', effort: 'low', permissionMode: 'plan', ultracode: true });
     expect(configForAccount(cfg, undefined, { list: subList, map: null })).toBe(cfg);
   });
+
+  it('Codex：models 列表按真实档位收敛（支持保留 / 不支持回 default / 能力未知保留）', () => {
+    const list: CliModel[] = [
+      { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'] },
+      { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'] },
+      { value: 'unknown', displayName: 'Unknown' },
+    ];
+    const src = { list, map: null };
+    expect(fitConfigToModels({ engine: 'codex', model: 'astra', effort: 'persistent' }, src, null, 'codex'))
+      .toEqual({ engine: 'codex', model: 'astra', effort: 'persistent' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'astra', effort: 'max' }, src, null, 'codex'))
+      .toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'unknown', effort: 'max' }, src, null, 'codex'))
+      .toEqual({ engine: 'codex', model: 'unknown', effort: 'max' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'ghost', effort: 'max' }, src, { model: 'mini', effort: 'high' }, 'codex'))
+      .toEqual({ engine: 'codex', model: 'mini', effort: 'high' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'ghost', effort: 'high' }, src, { model: 'mini', effort: 'medium' }, 'codex'))
+      .toEqual({ engine: 'codex', model: 'mini', effort: 'default' });
+    expect(configForAccount(
+      { engine: 'codex', model: 'astra', effort: 'high', permissionMode: 'plan' },
+      { model: 'mini', effort: 'medium' }, src, null, 'codex',
+    )).toEqual({ engine: 'codex', model: 'mini', effort: 'default', permissionMode: 'plan' });
+    expect(configForAccount(
+      { engine: 'codex', model: 'astra', effort: 'high' },
+      { model: 'astra', effort: 'persistent' }, src, null, 'codex',
+    )).toEqual({ engine: 'codex', model: 'astra', effort: 'persistent' });
+  });
 });
 
 describe('useDraftModelMemory', () => {
@@ -229,5 +256,60 @@ describe('useDraftModelMemory', () => {
     expect(h.config().model).toBe('sonnet');
     h.rerender({ ...base, account: 'cb000001', map: cbMap, list: null, epoch: 1 });
     expect(h.config()).toEqual({ model: 'deepseek-v3.2', effort: 'low' });
+  });
+
+  const codexList: CliModel[] = [
+    { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'] },
+    { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'] },
+  ];
+  const codexBase: Props = {
+    draftId: 'd1', engine: 'codex', account: 'acc', memory: {}, list: null, map: null, loading: true, epoch: 0,
+  };
+
+  it('Codex 草稿：加载中不覆盖当前设置；列表到达后无记忆取第一项 + default', () => {
+    const h = mount({ engine: 'codex', model: 'old', effort: 'high' }, codexBase);
+    expect(h.config()).toEqual({ engine: 'codex', model: 'old', effort: 'high' });
+    h.rerender({ ...codexBase, list: codexList, loading: false });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+  });
+
+  it('Codex 草稿：记忆仍支持则保留，不支持 / 模型缺失则回 default', () => {
+    const h = mount({ engine: 'codex', model: 'astra', effort: 'medium' }, {
+      ...codexBase,
+      memory: { 'codex:acc': { model: 'astra', effort: 'persistent' } },
+      list: codexList,
+      loading: false,
+    });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'persistent' });
+
+    h.rerender({
+      ...codexBase,
+      epoch: 1,
+      memory: { 'codex:acc': { model: 'astra', effort: 'max' } },
+      list: codexList,
+      loading: false,
+    });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+
+    h.rerender({
+      ...codexBase,
+      epoch: 1,
+      memory: { 'codex:acc': { model: 'ghost', effort: 'persistent' } },
+      list: codexList,
+      loading: false,
+    });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+  });
+
+  it('Codex 草稿：空列表加载中保留当前选择，加载完成后清空模型并回 default', () => {
+    const h = mount({ engine: 'codex', model: 'astra', effort: 'high' }, {
+      ...codexBase,
+      memory: {},
+      list: [],
+      loading: true,
+    });
+    expect(h.config()).toMatchObject({ engine: 'codex', model: 'astra', effort: 'high' });
+    h.rerender({ ...codexBase, memory: {}, list: [], loading: false });
+    expect(h.config()).toMatchObject({ engine: 'codex', model: '', effort: 'default' });
   });
 });

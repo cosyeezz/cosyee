@@ -1,4 +1,4 @@
-import { type ApiModelMap, type CliModel, type Effort, MODEL_ALIASES } from './protocol.ts';
+import { DELEGATE_EFFORTS, type ApiModelMap, type CliModel, type DelegateEffort, type Effort, MODEL_ALIASES } from './protocol.ts';
 
 export interface ModelOption {
   /** 传给 --model 的值 */
@@ -199,9 +199,10 @@ export function effortsFor(id: string | undefined | null, list: readonly CliMode
 /** 强度不在支持范围内时落到最接近的档位：先往低找，找不到再往高；不支持强度时原样保留（切回来还能用） */
 export function clampEffort(effort: Effort, levels: readonly Effort[] | null): Effort {
   if (!levels?.length || levels.includes(effort)) return effort;
-  const i = ALL_EFFORTS.indexOf(effort);
-  for (let j = i - 1; j >= 0; j--) if (levels.includes(ALL_EFFORTS[j]!)) return ALL_EFFORTS[j]!;
-  for (let j = i + 1; j < ALL_EFFORTS.length; j++) if (levels.includes(ALL_EFFORTS[j]!)) return ALL_EFFORTS[j]!;
+  const i = DELEGATE_EFFORTS.indexOf(effort as DelegateEffort);
+  if (i < 0) return levels[0]!;
+  for (let j = i - 1; j >= 0; j--) if (levels.includes(DELEGATE_EFFORTS[j]!)) return DELEGATE_EFFORTS[j]!;
+  for (let j = i + 1; j < DELEGATE_EFFORTS.length; j++) if (levels.includes(DELEGATE_EFFORTS[j]!)) return DELEGATE_EFFORTS[j]!;
   return levels[0]!;
 }
 

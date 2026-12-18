@@ -22,6 +22,8 @@ import type { SessionView } from './useSessionStream';
 /** 额度读一次后这么久内不重读 */
 const QUOTA_TTL_MS = 30_000;
 const FALLBACK_DEFAULTS: SessionConfig = { model: 'sonnet', effort: 'medium' };
+/** 非 Claude 引擎未选模型时的默认配置：Codex 跟随模型默认，其它引擎沿用 medium */
+const engineEmptyDefaults = (e: EngineId): SessionConfig => ({ model: '', effort: e === 'codex' ? 'default' : 'medium' });
 
 export interface UseSessionAccountArgs {
   engine?: EngineId;
@@ -267,7 +269,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   }, [models]);
   const resetChoices = useMemo(() => {
     if (!resetFrom) return null;
-    return resetHandoffChoices({ from: resetFrom, pref: prefs?.[handoffPrefKey(engine, resetFrom)] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
+    return resetHandoffChoices({ engine, from: resetFrom, pref: prefs?.[handoffPrefKey(engine, resetFrom)] ?? null, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
   }, [engine, resetFrom, prefs, config, accountConfigs, defaults, models]);
   // 交接框与额度压缩共用非 Claude 引擎的模型列表（按「引擎:账号」存）
   const [sources, setSources] = useState<Record<string, AccountModelSource>>({});
@@ -278,7 +280,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     const pending = requests.current.get(key);
     if (pending) return pending;
     const request = api.engines(account).then(items => {
-      const list = engineModels(items.find(x => x.id === e));
+      const list = engineModels(items.find(x => x.id === e), e);
       setSources(prev => ({ ...prev, [key]: { list, map: null } }));
     }).catch(() => {}).finally(() => requests.current.delete(key));
     requests.current.set(key, request);
@@ -338,9 +340,9 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   const switchSummary = useMemo(() => {
     if (!resetFrom) return null;
     if (!suggestAccount) return '换到剩余额度最多的账号';
-    const conf = defaultModelConfig(suggestAccount, accountConfigs, defaults ?? FALLBACK_DEFAULTS, models?.[suggestAccount] ?? NO_MODEL_SOURCE);
+    const conf = defaultModelConfig(suggestAccount, accountConfigs, defaults ?? FALLBACK_DEFAULTS, models?.[suggestAccount] ?? NO_MODEL_SOURCE, engine);
     return `切换 ${labelOf(suggestAccount)}·${modelLabel(suggestAccount, conf.model)}`;
-  }, [resetFrom, suggestAccount, accountConfigs, defaults, models, labelOf, modelLabel]);
+  }, [resetFrom, suggestAccount, accountConfigs, defaults, models, labelOf, modelLabel, engine]);
   const stopHandoff = useMemo<StopHandoff | null>(() => {
     if (!current || !list || !actionable) return null;
     const id = current.id;
@@ -415,7 +417,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     if (!foreign || !pick) return;
     let alive = true;
     api.engines(pick).then((items) => {
-      if (alive) setSource({ engine: dialogEngine, account: pick, models: { list: engineModels(items.find((e) => e.id === dialogEngine)), map: null } });
+      if (alive) setSource({ engine: dialogEngine, account: pick, models: { list: engineModels(items.find((e) => e.id === dialogEngine), dialogEngine), map: null } });
     }).catch(() => {
       if (alive) setSource({ engine: dialogEngine, account: pick, models: { list: [], map: null } });
     });
@@ -453,7 +455,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
         engine={dialogEngine}
         models={foreign ? pick ? { [pick]: pickedSource } : undefined : models}
         memory={foreign ? undefined : accountConfigs}
-        defaults={foreign ? pref ?? { model: pickedSource?.list?.[0]?.value ?? '', effort: 'medium' } : defaults}
+        defaults={foreign ? pref ?? { ...engineEmptyDefaults(dialogEngine), model: pickedSource?.list?.[0]?.value ?? '' } : defaults}
         onNeedModels={foreign ? setPick : loadModels}
         contextTokens={ctx}
         recacheUsd={ctx ? recacheCost(pricing, isCurrent ? model : s.lastModel, ctx) : null}
@@ -510,7 +512,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     const base = { accounts: handoffOptions(e, data), onNeedModels: (a: string) => needModels(e, a), onRefreshQuota: () => refreshEngine(e) };
     if (e === 'claude') return { ...base, models, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS };
     // 不继承 Claude / 原会话的配置（Claude 的 max 思考程度在其它引擎不合法）
-    return { ...base, models: byAccount(e, data, sources), memory: byAccount(e, data, engineConfigs), defaults: engineConfigs?.[e + ':'] ?? { model: '', effort: 'medium' } };
+    return { ...base, models: byAccount(e, data, sources), memory: byAccount(e, data, engineConfigs), defaults: engineConfigs?.[e + ':'] ?? engineEmptyDefaults(e) };
   };
 
   let handoffNode: ReactNode = null;
@@ -537,7 +539,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
           session={isCurrent ? config ?? null : null}
           models={native ? byAccount(handoffEngine, handoffAccounts ?? null, sources) : models}
           memory={native ? byAccount(handoffEngine, handoffAccounts ?? null, engineConfigs) : accountConfigs}
-          defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? config ?? { model: '', effort: 'medium' } : defaults ?? FALLBACK_DEFAULTS}
+          defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? config ?? engineEmptyDefaults(handoffEngine) : defaults ?? FALLBACK_DEFAULTS}
           onNeedModels={(a) => needModels(handoffEngine, a)}
           running={sRunning}
           onRefreshQuota={handoffEngine === engine ? refreshQuota : () => refreshEngine(handoffEngine)}

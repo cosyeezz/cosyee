@@ -153,6 +153,38 @@ describe('HandoffDialog', () => {
     });
   });
 
+  it('Codex：思考程度只列真实档位 + 默认项，保留支持的持续档位；换模型不支持回 default', async () => {
+    const CODEX = {
+      list: [
+        { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'], defaultEffort: 'low' },
+        { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'], defaultEffort: 'high' },
+      ] as never,
+      map: null,
+    };
+    const onConfirm = vi.fn();
+    mount({
+      sourceEngine: 'codex',
+      models: { a: CODEX, b: CODEX },
+      memory: { a: { model: 'astra', effort: 'persistent' } },
+      defaults: { model: 'astra', effort: 'default' },
+      session: { model: 'astra', effort: 'persistent' },
+      onConfirm,
+    });
+    expect(sel('整理用思考程度').value).toBe('persistent');
+    expect(sel('新会话用思考程度').value).toBe('persistent');
+    expect(await openSelect(trig('新会话用思考程度'))).toEqual(['默认（低）', '低', '中等', '高', '持续']);
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await pickSelect(trig('新会话用模型'), 'mini');
+    expect(sel('新会话用思考程度').value).toBe('default');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledWith({
+      organize: { account: 'a', model: 'astra', effort: 'persistent' },
+      target: { account: 'a', model: 'mini', effort: 'default' },
+    });
+  });
+
   it('提交失败：错误显示在框内，不关闭', async () => {
     const onClose = vi.fn();
     mount({ onConfirm: () => Promise.reject(new Error('会话正在执行，停下后再交接')), onClose });
