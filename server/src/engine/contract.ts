@@ -386,9 +386,16 @@ export type DriverEventKind = Exclude<
   'snapshot' | 'queue' | 'status' | 'egress' | 'closed' | 'turn.start'
 >;
 
+export interface DriverCompactOptions {
+  focus?: string;
+  /** 仅运行时与驱动之间关联一次手动压缩，不传给 CLI，不进入事件 data。 */
+  operationId?: string;
+}
+
 /** 驱动只管如实上报；序号、状态、排队、用户消息帧、转录都由运行时处理 */
 export type DriverEvent =
-  | { [K in DriverEventKind]: { kind: K; data: EngineEventMap[K]; ts?: number } }[DriverEventKind]
+  | { [K in DriverEventKind]: { kind: K; data: EngineEventMap[K]; ts?: number } &
+      (K extends 'compaction' ? Pick<DriverCompactOptions, 'operationId'> : {}) }[DriverEventKind]
   /** prompt 触发的回合用传入的 turnId；引擎自己续的回合由驱动生成。anchor 供回退和分叉定位，运行时原样保存 */
   | { kind: 'turn.start'; data: EngineEventMap['turn.start'] & { anchor?: string }; ts?: number }
   | { kind: 'native'; data: NativeSessionRef }
@@ -433,7 +440,7 @@ export interface DriverSession {
   /** 回退和分叉传 anchor 而不是 messageId；分叉返回新的原生会话 */
   rewind?(to: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
   fork?(at: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
-  compact?(o: { focus?: string }): Promise<void>;
+  compact?(o: DriverCompactOptions): Promise<void>;
   plan?(on: boolean): Promise<void>;
   stopBackground?(taskId: string): Promise<boolean>;
   /** 等进程真正退出才 resolve：同一原生会话同一时刻只能有一个写入者 */

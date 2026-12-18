@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { EngineError, EngineModel } from '@cosyee/shared';
-import { fault, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import type { EngineCompaction, EngineError, EngineModel } from '@cosyee/shared';
+import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+  type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
@@ -52,8 +53,9 @@ class PiSession extends Session {
   private streamed = new Set<number>();
   private error?: EngineError;
   private stopReason = 'stop';
-  private trigger: 'manual' | 'auto' = 'auto';
-  private compactResult?: (success: boolean) => void;
+  private trigger?: 'manual' | 'auto';
+  private compactResult?: { operationId?: string; phase?: 'running' | 'ended'; resolve(data?: EngineCompaction): void };
+  private compactBlocked = false;
   private provider?: string;
   private seq = 0;
 
@@ -237,7 +239,7 @@ class PiSession extends Session {
     }
     this.begin(turn);
     // RPC 的确认与 agent_settled 分离。压缩期间也允许调用方中断。
-    void (sent ?? this.runCompact(compact?.[1])).then(() => {
+    void (sent ?? this.runCompact({ focus: compact?.[1] })).then(() => {
       if (compact && this.turn === turn) this.finish('stop');
     }, async e => {
       if (sent) await this.returnReminders(reminders).catch(() => {});
@@ -267,26 +269,39 @@ class PiSession extends Session {
   }
 
   protected override async shutdown() {
-    this.compactResult?.(false);
+    this.compactResult?.resolve();
     await super.shutdown();
   }
 
-  async compact(o: { focus?: string }) { this.requireIdle(); await this.runCompact(o.focus); }
+  async compact(o: DriverCompactOptions) { this.requireIdle(); await this.runCompact(o); }
 
-  private async runCompact(focus?: string) {
+  private async runCompact({ focus, operationId }: DriverCompactOptions) {
+    if (this.compactBlocked) throw fault('CONFLICT', '上次 Pi 压缩未确认，请重新启动会话后重试');
     this.compacting = true;
-    this.trigger = 'manual';
+    // 旧调用兼容只给 end 的 CLI。私有标记必须等到可识别的手动 start。
+    this.trigger = operationId === undefined ? 'manual' : undefined;
+    let sent = false;
     let timer: NodeJS.Timeout | undefined;
-    const done = new Promise<boolean>(resolve => {
-      this.compactResult = resolve;
-      timer = setTimeout(() => resolve(false), 120_000);
+    const done = new Promise<EngineCompaction | undefined>(resolve => {
+      this.compactResult = { operationId, resolve };
+      timer = setTimeout(() => resolve(undefined), 120_000);
     });
     try {
-      await this.rpc.request('compact', { customInstructions: focus }, 120_000);
-      if (!await done) throw fault('TIMEOUT', 'Pi 压缩未完成');
+      const response = this.rpc.request('compact', { customInstructions: focus }, 120_000);
+      sent = true;
+      await response;
+      const data = await done;
+      if (data?.phase !== 'done') throw fault('TIMEOUT', 'Pi 压缩未完成');
+      // compaction_end 可以先于 RPC 应答。带标记的成功需两者齐备，期间不可交给下一次调用。
+      if (operationId !== undefined) this.emit({ kind: 'compaction', operationId, data });
+    } catch (e) {
+      // 只有应答有请求号。发出后失败，旧进程迟到的 start/end 无法和下次压缩区分。
+      if (sent) this.compactBlocked = true;
+      throw e;
     } finally {
       clearTimeout(timer);
       this.compactResult = undefined;
+      this.trigger = undefined;
       this.compacting = false;
     }
   }
@@ -378,20 +393,36 @@ class PiSession extends Session {
         this.frame({ type: 'tool_progress', tool_use_id: e.toolCallId, tool_name: e.toolName, partial_result: e.partialResult });
         break;
       case 'tool_execution_end': this.result(e.toolCallId, e.result?.content ?? e.result, !!e.isError); break;
-      case 'compaction_start':
+      case 'compaction_start': {
+        const pending = this.compactResult;
+        const manual = e.reason === 'manual' || (e.reason == null && pending && pending.operationId === undefined);
+        if (manual && (this.compactBlocked || pending?.phase === 'ended')) break;
+        const owner = manual ? pending : undefined;
+        if (owner) owner.phase = 'running';
         this.compacting = true;
-        this.trigger = e.reason === 'manual' || this.compactResult ? 'manual' : 'auto';
-        this.emit({ kind: 'compaction', data: { phase: 'running', trigger: this.trigger } });
+        this.trigger = manual ? 'manual' : 'auto';
+        this.emit({ kind: 'compaction', ...(owner?.operationId !== undefined && { operationId: owner.operationId }),
+          data: { phase: 'running', trigger: this.trigger } });
         break;
+      }
       case 'compaction_end': {
-        if (e.willRetry) break;
+        if (e.willRetry || (!this.trigger && (this.compactResult || this.compactBlocked))) break;
+        const trigger = this.trigger ?? 'auto';
+        const owner = trigger === 'manual' ? this.compactResult : undefined;
         const ok = !!e.result && !e.aborted && !e.errorMessage;
         if (ok) this.usage = undefined;
         this.record(e.result?.usage);
-        this.emit({ kind: 'compaction', data: { phase: ok ? 'done' : 'failed', trigger: this.trigger,
-          beforeTokens: number(e.result?.tokensBefore), afterTokens: number(e.result?.estimatedTokensAfter) } });
-        this.compactResult?.(ok);
-        this.compacting = false;
+        const data: EngineCompaction = { phase: ok ? 'done' : 'failed', trigger,
+          beforeTokens: number(e.result?.tokensBefore), afterTokens: number(e.result?.estimatedTokensAfter) };
+        if (!ok || owner?.operationId === undefined) {
+          this.emit({ kind: 'compaction', ...(owner?.operationId !== undefined && { operationId: owner.operationId }), data });
+        }
+        if (owner) {
+          owner.phase = 'ended';
+          owner.resolve(data);
+        }
+        this.trigger = this.compactResult?.phase === 'running' ? 'manual' : undefined;
+        this.compacting = !!this.compactResult;
         break;
       }
       case 'auto_retry_start':

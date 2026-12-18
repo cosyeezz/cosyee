@@ -2,7 +2,7 @@ import { mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { EngineContextUsage, EngineModel } from '@cosyee/shared';
-import { fault, type DriverContext, type DriverInventory, type DriverPatch, type DriverStart } from '../../contract.js';
+import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverPatch, type DriverStart } from '../../contract.js';
 import { codeBuddyArgs, CodeBuddyUsage, SYSTEM_PROMPT_ARG_LIMIT } from '../codebuddy/protocol.js';
 import { checkNode, patchArgs } from '../dsh/profile.js';
 import { DshUsage } from '../dsh/usage.js';
@@ -13,6 +13,7 @@ import { cliError, spawnRpc, type Cli, type Family, type Json } from './rpc.js';
 import { createDriver, environment, nearest, number, Session, type Emit, type Turn } from './session.js';
 
 type Acp = Exclude<Family, 'pi'>;
+interface CompactReceipt { marker: boolean; wake?(): void; settled?(): void }
 const options = (r: Json, id: string): Json | undefined => r.configOptions?.find((x: Json) => x.id === id || x.category === id);
 
 function parseModels(type: Acp, r: Json): EngineModel[] {
@@ -44,8 +45,8 @@ export class AcpSession extends Session {
   private cancelUntil = 0;
   private settling?: AbortController;
   private retrying = false;
-  private marker = false;
-  private markerDone?: () => void;
+  private compactReceipt?: CompactReceipt;
+  private compactBlocked = false;
   private code?: CodeBuddyUsage;
   private dsh?: DshUsage;
   private delivered = false;
@@ -120,6 +121,7 @@ export class AcpSession extends Session {
       await this.set('contentCollection', 'disabled');
       if (!s.ephemeral) await remember(s, this.sid);
     }
+    this.compactBlocked = false;
     // load 产生的旧消息和旧用量不混入当前回合。cosyee/turn/* 由引擎宿主/假 CLI 模拟自发回合（后台任务后续轮）。
     rpc.event = m => {
       if (m.method === 'session/update') {
@@ -183,7 +185,8 @@ export class AcpSession extends Session {
       const models = parseModels(this.type, u);
       if (models.length) this.models = models;
     }
-    if (!this.turn && !this.compacting) return;
+    // 只有本次命令发出后才接收压缩证据，尤其不能用 dsh 旧进程关闭时送来的标记或用量。
+    if (!this.turn && !this.compactReceipt) return;
     this.activity();
     if (kind === 'usage_update' && number(u.used) !== null) this.contextUsage(u.used, number(u.size), this.type === 'dsh');
     if (meta?.kind === 'context_usage') {
@@ -194,18 +197,18 @@ export class AcpSession extends Session {
     if (point) this.point(point.id, point.usage);
     const id = this.dsh?.live(u);
     if (id) this.point(id, { input: u.used, estimated: true });
-    const compacted = meta?.kind === 'summarization_completed' ||
-      kind === 'agent_message_chunk' && u._meta?.['codebuddy.ai/isCompactInternal'] === true &&
+    const compacted = this.type === 'kirocli' && kind === 'session_info_update' && meta?.kind === 'summarization_completed' ||
+      this.type === 'codebuddy' && kind === 'agent_message_chunk' && u._meta?.['codebuddy.ai/isCompactInternal'] === true &&
         [undefined, 'user-command'].includes(u._meta.compactType ?? u._meta['codebuddy.ai/compactType'] ?? u.compactType) ||
       this.type === 'dsh' && /compact/i.test(kind) && !/start|begin|fail|error|pending|running/i.test(kind + u.status);
     if (compacted && this.type === 'dsh') {
       const after = number(u.after ?? u.tokensAfter ?? u.usedAfter ?? u.used);
       if (after !== null) this.contextUsage(after, this.usage?.windowTokens ?? null, true);
     }
-    if (this.compacting) {
+    if (this.compactReceipt) {
       if (compacted) {
-        this.marker = true;
-        this.markerDone?.();
+        this.compactReceipt.marker = true;
+        this.compactReceipt.wake?.();
       }
       return;
     }
@@ -262,10 +265,21 @@ export class AcpSession extends Session {
 
   private send(text: string, turn: Turn) {
     const command = this.type === 'codebuddy' && /^\/compact(?:\s|$)/.test(text.trim());
+    if (command && this.compactBlocked) throw fault('CONFLICT', '上次压缩未确认，请重新启动会话后重试');
     const prompt = [{ type: 'text', text: command ? text : this.prefix + text }];
     const result = this.rpc.request('session/prompt', { sessionId: this.sid, prompt }, 3_600_000, turn.messages[0]?.messageId);
-    if (!command) this.prefix = '';
-    return result;
+    if (!command) {
+      this.prefix = '';
+      return result;
+    }
+    // 消息形式的 /compact 也会产生相同的无请求号通知。取消后若原有重试路径重建连接，boot 会重置。
+    return result.then(response => {
+      if (response.stopReason !== 'end_turn') this.compactBlocked = true;
+      return response;
+    }, e => {
+      this.compactBlocked = true;
+      throw e;
+    });
   }
 
   async prompt(turn: Turn) {
@@ -321,29 +335,33 @@ export class AcpSession extends Session {
   protected override async shutdown() {
     this.closingRpc = true;
     this.settling?.abort();
-    this.markerDone?.();
+    this.compactReceipt?.wake?.();
     if (this.sid && this.rpc) {
       try { await this.rpc.request('session/close', { sessionId: this.sid }, 5000); } catch { /* 仍须等待进程退出 */ }
     }
     await this.rpc?.stop();
+    // exit 会让 Link 移除会话。先等被唤醒的压缩发完失败事件，dsh 主动换进程时没有在途回执。
+    const pending = this.compactReceipt;
+    if (pending) await new Promise<void>(resolve => { pending.settled = resolve; });
     await this.bridge.reset();
     if (this.temporary) await unlink(this.temporary).catch(() => {});
     this.temporary = undefined;
   }
 
-  async compact({ focus }: { focus?: string }) {
+  async compact({ focus, operationId }: DriverCompactOptions) {
     this.requireIdle();
+    if (this.compactBlocked) throw fault('CONFLICT', '上次压缩未确认，请重新启动会话后重试');
     const before = this.usage;
     const dsh = this.type === 'dsh';
     if (dsh && (!before || (before.usedTokens ?? 0) < 6000)) throw fault('INVALID_ARGUMENT', 'dsh 上下文不足以触发压缩');
     if (dsh && focus) throw fault('UNSUPPORTED', 'dsh 兼容压缩不支持指定重点');
     this.compacting = true;
-    this.marker = false;
     const emit = (phase: 'running' | 'done' | 'failed', error?: unknown) => {
       const after = this.usage !== before ? this.usage?.usedTokens : undefined;
-      this.emit({ kind: 'compaction', data: { phase, trigger: 'manual', beforeTokens: before?.usedTokens,
-        afterTokens: after != null && (!before?.usedTokens || after < before.usedTokens) ? after : null,
-        ...(error && { error: cliError(error).error } || {}) } });
+      this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
+        data: { phase, trigger: 'manual', beforeTokens: before?.usedTokens,
+          afterTokens: after != null && (!before?.usedTokens || after < before.usedTokens) ? after : null,
+          ...(error && { error: cliError(error).error } || {}) } });
     };
     emit('running');
     try {
@@ -353,29 +371,35 @@ export class AcpSession extends Session {
         await this.boot(before);
       }
       await this.prepareUsage('compact-' + Date.now());
-      if (this.type === 'kirocli') {
-        const result = await this.rpc.request('_kiro/session/compact', { sessionId: this.sid, ...(focus && { value: focus }) }, 120_000);
-        if (!result.success) throw cliError('');
-        if (!this.marker) await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, 5000);
-          this.markerDone = () => { clearTimeout(timer); resolve(); };
-        });
-      } else {
-        const result = await this.rpc.request('session/prompt', { sessionId: this.sid, prompt: [{ type: 'text',
-          text: dsh ? 'ok' : ['/compact', focus].filter(Boolean).join(' ') }] }, dsh ? 180_000 : 60_000);
-        if (result.stopReason !== 'end_turn') throw cliError('');
-      }
-      await sleep(150);
       if (this.closed) throw fault('CANCELLED', '会话已关闭');
-      await this.settle();
+      const response = this.type === 'kirocli'
+        ? this.rpc.request('_kiro/session/compact', { sessionId: this.sid, ...(focus && { value: focus }) }, 120_000)
+        : this.rpc.request('session/prompt', { sessionId: this.sid, prompt: [{ type: 'text',
+          text: dsh ? 'ok' : ['/compact', focus].filter(Boolean).join(' ') }] }, dsh ? 180_000 : 60_000);
+      const receipt: CompactReceipt = { marker: false };
+      this.compactReceipt = receipt;
+      const result = await response;
+      if (this.type === 'kirocli') {
+        if (!result.success) throw cliError('');
+        if (!receipt.marker && !this.closed) await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 5000);
+          receipt.wake = () => { clearTimeout(timer); resolve(); };
+        });
+      } else if (result.stopReason !== 'end_turn') throw cliError('');
+      if (!this.closed) await sleep(150);
+      if (!this.closed) await this.settle();
+      if (this.closed) throw fault('CANCELLED', '会话已关闭');
       const reduced = before?.usedTokens && this.usage?.usedTokens != null && this.usage.usedTokens < before.usedTokens;
-      if (!this.marker && (!reduced || this.type === 'kirocli')) throw fault('TIMEOUT', '未收到压缩完成确认');
+      if (!receipt.marker && (!reduced || this.type === 'kirocli')) throw fault('TIMEOUT', '未收到压缩完成确认');
       emit('done');
     } catch (e) {
+      // session/update 没有请求号。发出后失败只停用该连接的手动压缩，重新 boot 后才可重试。
+      if (this.compactReceipt) this.compactBlocked = true;
       emit('failed', e);
       throw cliError(e);
     } finally {
-      this.markerDone = undefined;
+      this.compactReceipt?.settled?.();
+      this.compactReceipt = undefined;
       if (dsh && !this.closed) {
         try { await this.shutdown(); await this.boot(); }
         catch (e) { this.crash(cliError(e).error); throw cliError(e); }

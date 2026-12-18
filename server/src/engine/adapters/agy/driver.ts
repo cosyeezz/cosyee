@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
-import { fault, toEngineError, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart, type EngineDriver } from '../../contract.js';
+import { fault, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
+  type DriverStart, type EngineDriver } from '../../contract.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
 import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
 import { Session, type Limits, type Prompt } from '../codex/common/session.js';
@@ -320,11 +321,21 @@ class AgySession extends Session {
     this.run(input, t);
   }
 
-  async compact({ focus }: { focus?: string }) {
+  async compact({ focus, operationId }: DriverCompactOptions) {
     this.checkIdle();
     if (!this.native) throw fault('SESSION_NOT_FOUND', '尚无可压缩的 Agy 会话');
+    const text = summaryPrompt(focus, undefined, this.pendingSummary);
+    // 共用基类在 begin/finish（包括超时、退出）里发手动事件。只在本次摘要轮绑定，自动用量观测原样透传。
+    if (operationId !== undefined) {
+      const emit = this.emit;
+      this.emit = event => {
+        if (event.kind !== 'compaction' || event.data.trigger !== 'manual') return emit(event);
+        if (event.data.phase !== 'running') this.emit = emit;
+        emit({ ...event, operationId });
+      };
+    }
     this.hostCompact = { focus };
-    this.run([{ type: 'text', text: summaryPrompt(focus, undefined, this.pendingSummary) }]);
+    this.run([{ type: 'text', text }]);
   }
 
   private run(input: Json[], t?: Prompt) {

@@ -1,6 +1,6 @@
 import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
-import { fault, toEngineError, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
+import { fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { Scheduler } from '../../../scheduler/index.js';
 import { launch, type ClaudeCli } from './cli.js';
@@ -43,7 +43,7 @@ export class ClaudeSession implements DriverSession {
   private stopping = false;
   private waiting?: EngineTurnEnd;
   private exited = false;
-  private compacting?: 'manual' | 'auto';
+  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
   private planMode = false;
   private pendingCompact?: string;
@@ -190,7 +190,7 @@ export class ClaudeSession implements DriverSession {
     this.turn.interrupted = true;
     this.cancel('interrupted');
     // 压缩进程可能尚未启动，不能向旧进程发送中断再继续写入 /compact。
-    if (this.compacting === 'manual') {
+    if (this.compacting?.trigger === 'manual') {
       void this.abort();
       return;
     }
@@ -341,7 +341,7 @@ export class ClaudeSession implements DriverSession {
 
   /** 自动压缩前先问宿主有没有清单；有时暂缓一次压缩，清单经下次上下文注入。 */
   private async beforeCompact(cli: ClaudeCli, id: string, input: Json) {
-    if (input.trigger === 'manual' || this.compacting === 'manual') {
+    if (input.trigger === 'manual' || this.compacting?.trigger === 'manual') {
       cli.respond(id, {});
       return;
     }
@@ -498,7 +498,7 @@ export class ClaudeSession implements DriverSession {
       const metadata = msg.compact_metadata ?? {};
       this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens });
       this.emit({ kind: 'context', data: this.lastContext });
-      if (this.compacting === 'auto') this.endCompaction();
+      if (this.compacting?.trigger === 'auto') this.endCompaction();
       return;
     }
     const add = (task: Json) => {
@@ -555,7 +555,7 @@ export class ClaudeSession implements DriverSession {
       this.timeout(() => this.finish(end), awaited ? 15 * 60_000 : 20_000);
       return;
     }
-    if (this.compacting === 'manual') {
+    if (this.compacting?.trigger === 'manual') {
       if (end.outcome === 'ok' && !turn.compacted) {
         end.outcome = 'error';
         end.error = fault('ENGINE_UNAVAILABLE', 'Claude 未确认压缩完成').error;
@@ -594,16 +594,18 @@ export class ClaudeSession implements DriverSession {
     this.armIdle();
   }
 
-  private startCompaction(trigger: 'manual' | 'auto') {
+  private startCompaction(trigger: 'manual' | 'auto', operationId?: string) {
     if (this.compacting) return;
-    this.compacting = trigger;
-    this.emit({ kind: 'compaction', data: { phase: 'running', trigger, beforeTokens: this.lastContext?.usedTokens } });
+    this.compacting = { trigger, operationId };
+    this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
+      data: { phase: 'running', trigger, beforeTokens: this.lastContext?.usedTokens } });
   }
 
   private endCompaction(error?: EngineTurnEnd['error']) {
     if (!this.compacting) return;
-    this.emit({ kind: 'compaction', data: { phase: error ? 'failed' : 'done',
-      trigger: this.compacting, error, afterTokens: this.lastContext?.usedTokens } });
+    const { trigger, operationId } = this.compacting;
+    this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
+      data: { phase: error ? 'failed' : 'done', trigger, error, afterTokens: this.lastContext?.usedTokens } });
     this.compacting = undefined;
   }
 
@@ -612,16 +614,16 @@ export class ClaudeSession implements DriverSession {
     if (!this.stopping && !this.exited && (compact || !this.closing)) await this.open(compact);
   }
 
-  async compact(o: { focus?: string }) {
+  async compact({ focus, operationId }: DriverCompactOptions) {
     if (this.exited || this.closing) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
     if (!this.native) throw fault('SESSION_NOT_FOUND', '尚无可压缩的会话');
-    if (this.turn || this.tasks.size) throw fault('CONFLICT', '当前会话仍有任务运行');
+    if (this.turn || this.compacting || this.tasks.size) throw fault('CONFLICT', '当前会话仍有任务运行');
     this.begin(crypto.randomUUID(), []);
-    this.startCompaction('manual');
+    this.startCompaction('manual', operationId);
     // 只有压缩进程允许原生斜杠命令。先等原写入者退出，完成后恢复普通进程。
     this.rotating = this.replace(true).then(() => {
       if (this.stopping || this.exited) return;
-      const text = '/compact' + (o.focus ? ' ' + o.focus : '');
+      const text = '/compact' + (focus ? ' ' + focus : '');
       this.cli.write({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: [{ type: 'text', text }] } });
     }).catch(async () => {
       await this.cli.stop();
