@@ -587,7 +587,7 @@ print("browser args ok")
     expect(runPython(load + `
 for good in ("a", "abc_-1", "A" * 128):
     assert sandbox.browser_key(good), ascii(good)
-for bad in ("", "测试", "a" * 129, "a/b", "a b", "a\\tb", "١٢٣", "é"):
+for bad in ("", "abc\\n", "测试", "ＡＢ", "../", "a" * 129, "a/b", "a b", "a\\tb", "١٢٣", "é"):
     assert not sandbox.browser_key(bad), ascii(bad)
 print("browser_key ok")
 `)).toBe('browser_key ok');
@@ -729,5 +729,86 @@ with tempfile.TemporaryDirectory() as tmp:
         sandbox.browser_node = real_browser_node
 print("browser launch checks ok")
 `)).toBe('browser launch checks ok');
+  });
+
+  it('launch_browser 拒绝在自身 netns 启动浏览器', () => {
+    expect(runPython(load + `
+import os, stat, tempfile
+from pathlib import Path
+
+key = "c" * 16
+spec = {
+    "key": key,
+    "netns": "/run/netns/browser-" + key,
+    "dataDir": "/var/lib/cosyee/browser/" + key,
+    "uid": 1000,
+    "gid": 1000,
+}
+fake_dir = type("Info", (), {
+    "st_mode": stat.S_IFDIR | 0o700, "st_uid": 1000, "st_gid": 1000,
+})()
+SAME_INO = 4026532001
+NET_FD = 4242
+closed = []
+real_lstat, real_open, real_fstat, real_stat, real_close = os.lstat, os.open, os.fstat, os.stat, os.close
+real_chown = getattr(os, "chown", None)
+real_popen = sandbox.subprocess.Popen
+real_browser_args = sandbox.browser_args
+real_browser_node = sandbox.browser_node
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    scratch = root / "mnt"
+    scratch.mkdir()
+    run_dir = root / "run"
+    run_dir.mkdir()
+    sandbox.scratch = scratch
+    sandbox.run = run_dir
+    sandbox.browser_args = lambda *args, **kwargs: ["fake-browser"]
+    sandbox.browser_node = lambda: "/usr/bin/node"
+    os.lstat = lambda path: fake_dir
+    os.open = lambda path, flags, *a, **k: NET_FD if path == spec["netns"] else real_open(path, flags, *a, **k)
+    def fake_fstat(fd):
+        if fd == NET_FD:
+            return type("Stat", (), {"st_ino": SAME_INO})()
+        return real_fstat(fd)
+    os.fstat = fake_fstat
+    def fake_stat(path, *a, **k):
+        if str(path) == "/proc/self/ns/net":
+            return type("Stat", (), {"st_ino": SAME_INO})()
+        return real_stat(path, *a, **k)
+    os.stat = fake_stat
+    def fake_close(fd):
+        if fd == NET_FD:
+            closed.append(fd)
+            return None
+        return real_close(fd)
+    os.close = fake_close
+    os.chown = lambda *a, **k: None
+    def fake_popen(*args, **kwargs):
+        raise AssertionError("browser spawned in own netns")
+    sandbox.subprocess.Popen = fake_popen
+    try:
+        try:
+            sandbox.launch_browser(spec)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted own netns")
+        assert closed == [NET_FD], closed
+    finally:
+        os.lstat = real_lstat
+        os.open = real_open
+        os.fstat = real_fstat
+        os.stat = real_stat
+        os.close = real_close
+        if real_chown is None:
+            del os.chown
+        else:
+            os.chown = real_chown
+        sandbox.subprocess.Popen = real_popen
+        sandbox.browser_args = real_browser_args
+        sandbox.browser_node = real_browser_node
+print("browser own netns ok")
+`)).toBe('browser own netns ok');
   });
 });

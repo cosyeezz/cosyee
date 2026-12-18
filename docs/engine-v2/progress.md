@@ -67,7 +67,7 @@
 - 浏览器 `release(actor)` 与 `VmBrowserOptions`。
 留到第 2 步接线：
 - Codex 用 `EngineAdapter.login` 包装 `spawnLogin`（需注入 Placement）：已完成，01782f19（Placement 经 `HostOptions.placement` 注入；Agy 不变）。
-- `forwardLogin` / `attachBrowser` 的生产实现：已完成，`forwardLogin` 43b88ab2、`attachBrowser` 01782f19；`openBrowser` 仍在进行中。
+- `forwardLogin` / `attachBrowser` 的生产实现：已完成，`forwardLogin` 43b88ab2、`attachBrowser` 01782f19；`openBrowser` 已完成（提交 55b91f8e，补测试待复验）。
 - `kiroId` 能否用 `loginId` 代替。
 - `engine-host` 进构建：已完成，ac709623（纳入 server typecheck；`npm run build:engine-host` 输出 `server/dist/engine-host`，server predev 自动构建；服务端独立包与桌面包都产出 `engine-host/`；`locateEngineHost` 先打包态再开发态，缺失报 `ENGINE_UNAVAILABLE`）。
 - 旧顶层 `epoch/seq` 合法游标增量补发缺少断言：已完成，01782f19（bridge 补测试）。

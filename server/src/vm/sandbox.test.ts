@@ -816,6 +816,24 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     } finally { await f.cleanup(); }
   });
 
+  it('openBrowser 拒绝 key 与 netns/dataDir 一致拼接的非法 key', async () => {
+    const f = await fixture();
+    try {
+      for (const key of ['../x', 'a b', 'a\n', 'ＡＢ', 'a'.repeat(129)]) {
+        const spec = {
+          key, namespaceId: 'ns-1',
+          netns: '/run/netns/browser-' + key,
+          dataDir: '/var/lib/cosyee/browser/' + key,
+        };
+        await expect(f.host.openBrowser(spec), JSON.stringify(key))
+          .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      }
+      expect(f.execs).toHaveLength(0);
+      expect(f.browserProcs).toHaveLength(0);
+      expect(f.connectCalls).toHaveLength(0);
+    } finally { await f.cleanup(); }
+  });
+
   it('openBrowser 准备用户与 dataDir、部署 guest 并等待链路打开，关闭幂等且保留 dataDir', async () => {
     const f = await fixture();
     const key = 'c'.repeat(64);

@@ -38,7 +38,7 @@
    - `EngineSessionLookup` 直接由 registry 实现：`byAccounts` 按 `machine + type + accountId` 精确匹配、只返回非临时且处于占用中的会话（用于预览影响与 `AccountGate.exclusive` 排空）；拓扑关闭时不会泄漏会话引用。`browsers` 注入 K 组 `BrowserProfileLookup`（`list/byProfiles/stop/onChange`）。
    - 通知：`TopologyService` 已订阅 `vm.onState` 与 `browsers.onChange`，接线还需在账号目录变化（账号适配器 watch/登录列表更新）和 registry 会话变化（`registry.watch(() => topology.changed())` 或等价事件，包括启动/停止/占用状态变化）时调用 `topology.changed()`；`changed()` 已做微任务合并并推送整份 view，无需额外重复推送。`topology.bindings.onChange`/`browserEgress.onChange` 分别通知受影响账号与浏览器，`bindings.onChange` 应转发给 registry 的 Placement 以更新会话出口，K 组订阅 `browserEgress.onChange`。
    - 锁与关闭：A 组 `gate.exclusive`、拓扑应用与重登必须共用同一个 `gate`；正常停机先停止新会话/接收请求，再按构造的逆序关闭（registry 停止会话、`topology.close()` 清预览/关 Kiro/关网络），不要在迁移进行中并发调用 `topology.close()`（会得到可重试 `CONFLICT`）。
-5. **H/K 组**：`VmHost` 提供 status/ensure/exec/spawn/stop/onState；`vmGateways` 默认使用它。K 组注入 `BrowserProfileLookup`（list/byProfiles/stop/onChange）并只读 `browserEgress`。浏览器专属网络已由 `NamespaceNetwork.attachBrowser`（I 组生产实现，见下）提供；`SandboxHost.openBrowser` 仍在进行中。
+5. **H/K 组**：`VmHost` 提供 status/ensure/exec/spawn/stop/onState；`vmGateways` 默认使用它。K 组注入 `BrowserProfileLookup`（list/byProfiles/stop/onChange）并只读 `browserEgress`。浏览器专属网络已由 `NamespaceNetwork.attachBrowser`（I 组生产实现，见下）提供；`SandboxHost.openBrowser` 已完成（提交 55b91f8e，补测试待复验）。
 6. **B/D 组（Kiro）**：`topology` 的 `kiro` 目前注入具体 `KiroPool`。建议构造顺序：先定义惰性转发网络和 `locate` 闭包，再 `TopologyService.open`，避免循环：
    ```ts
    let topology!: TopologyService;
@@ -117,7 +117,7 @@
        Promise<{ verified: boolean; close(): Promise<void> }>;
    }
    ```
-   I 组已生产实现该入口（`server/src/egress/network.ts` 的 `NamespaceNetworks.attachBrowser` + `gateway.ts` 的 `vmGateways.verifyBrowser`，01782f19）：只在身份 netns 建 TUN，核验 IPv6 关闭、只有 lo+TUN、默认路由唯一经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连，随 Namespace 停止/切换/重置/关闭联动；K 组单测仍用 fake 覆盖，生产接线待后续。`openBrowser` 属 H 组 `SandboxHost`，仍在进行中。
+   I 组已生产实现该入口（`server/src/egress/network.ts` 的 `NamespaceNetworks.attachBrowser` + `gateway.ts` 的 `vmGateways.verifyBrowser`，01782f19）：只在身份 netns 建 TUN，核验 IPv6 关闭、只有 lo+TUN、默认路由唯一经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连，随 Namespace 停止/切换/重置/关闭联动；K 组单测仍用 fake 覆盖，生产接线待后续。`openBrowser` 属 H 组 `SandboxHost`，已完成（提交 55b91f8e，补测试待复验）。
 4. **WebSocket 推送帧已入 `ServerMsg`**：`shared/src/protocol.ts` 的 `ServerMsg` 已包含 `{ t: 'engine.topology'; view }`，J 组 `topology.ts` 已直接使用 `ServerMsg` 监听、不再维护局部 `Push` 类型（J.md 已记录）。
 5. **独立 VM 路由**：`POST /api/engine/vm` 不经过预览令牌，`install`/`start`/`stop` 可能停止会话但契约没有 VM 影响模型；J 组页面已按独立确认实现，如果产品要求将 VM 操作纳入影响预览，需要扩展 `TopologyChange`/`TopologyImpact` 和令牌语义。
 6. **`KiroPool` 注入类型**：`TopologyOptions.kiro?: KiroPool` 目前是具体类而非契约接口，第 2 步可直接用真实 `KiroDriver` 构造；若跨进程或测试需替换实现，可改用 `KiroEndpoints & { transfer(...); close(): Promise<void> }` 的公共接口，待主代理确认。
