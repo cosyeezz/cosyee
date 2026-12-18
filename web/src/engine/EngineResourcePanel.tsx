@@ -1,0 +1,105 @@
+import { useCallback, useState } from 'react';
+import type {
+  CapabilityDecl, EngineScopeQuery, EngineType, ResourcePolicy,
+} from '@cosyee/shared';
+import { Stack, Text } from '../ui/kit';
+import { engineApi } from './client';
+import { fieldStatus, useEngineSave } from './configuration';
+import { canUse } from './EngineDisplay';
+import { LoadFailure } from './EnginePickers';
+import { useEngineQuery } from './queries';
+import { ReadOnlyWarning, SkillPanel, ToolPanel } from './ResourceLists';
+
+interface Props {
+  type: EngineType;
+  capabilities: readonly CapabilityDecl[];
+  scope: EngineScopeQuery;
+  /** 传 {} 表示确认本会话沿用引擎默认值。旧会话覆盖未知时，不能重写整个 tools。 */
+  sessionPolicy?: ResourcePolicy;
+  onSessionPolicyChange?: (policy: ResourcePolicy) => void;
+  readOnly?: boolean;
+}
+
+export function EngineResourcePanel(props: Props) {
+  const { machine, accountId, sessionId, cwd } = props.scope;
+  return <Resources key={JSON.stringify([machine, props.type, accountId, sessionId, cwd])} {...props} />;
+}
+
+function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyChange, readOnly }: Props) {
+  const { machine, accountId, sessionId, cwd } = scope;
+  const showTools = canUse(capabilities, 'tools');
+  const showSkills = canUse(capabilities, 'skills');
+  const loadPolicy = useCallback((signal: AbortSignal) => engineApi.policy(type, { machine }, signal), [type, machine]);
+  const loadTools = useCallback((signal: AbortSignal) =>
+    engineApi.tools(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd]);
+  const loadSkills = useCallback((signal: AbortSignal) =>
+    engineApi.skills(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd]);
+
+  const tools = useEngineQuery(showTools ? loadTools : null);
+  const skills = useEngineQuery(showSkills ? loadSkills : null);
+  const needsDefaults = sessionId
+    ? showTools && sessionPolicy !== undefined && !sessionPolicy.tools
+    : showTools || showSkills;
+  const defaults = useEngineQuery(needsDefaults ? loadPolicy : null);
+  const [saved, setSaved] = useState<ResourcePolicy>();
+  const policy = saved ?? (sessionId ? sessionPolicy : defaults.data);
+  const toolPolicy = policy?.tools ?? defaults.data?.tools ?? {};
+  const { save, pending, feedback } = useEngineSave();
+
+  function write(field: 'tools' | 'skills', patch: ResourcePolicy) {
+    void save(async (signal) => {
+      const next = { ...policy, ...patch };
+      if (patch.skills) next.skills = { ...policy?.skills, ...patch.skills };
+      let message: string;
+      if (sessionId) {
+        const result = await engineApi.configure(sessionId, { resources: patch }, { machine }, signal);
+        message = fieldStatus(result, field);
+        if (signal.aborted) return message;
+        if (policy) {
+          setSaved(next);
+          onSessionPolicyChange?.(next);
+        }
+      } else {
+        const updated = await engineApi.setPolicy(type, next, { machine }, signal);
+        message = '已保存引擎默认设置';
+        if (signal.aborted) return message;
+        setSaved(updated);
+      }
+      // 以引擎重新列举的实际状态为准，不能从执行拦截推断模型可见性。
+      (field === 'tools' ? tools : skills).reload();
+      return message;
+    });
+  }
+
+  if (!showTools && !showSkills) return null;
+  return (
+    <Stack gap="4" className="engine-wrap">
+      <Text variant="caption" tone="muted">{sessionId ? '仅此会话' : '引擎默认设置'}</Text>
+      {feedback}
+      {defaults.error && <LoadFailure message={defaults.error} retry={defaults.reload} />}
+      {tools.error && <LoadFailure message={tools.error} retry={tools.reload} />}
+      {tools.data && (
+        <>
+          <ReadOnlyWarning
+            tools={tools.data}
+            readOnly={readOnly || toolPolicy.disableCategories?.includes('edit')}
+          />
+          {sessionId && !policy && <Text variant="caption">未取得会话的工具策略，暂时只能查看。</Text>}
+          <ToolPanel
+            tools={tools.data} policy={toolPolicy}
+            disabled={pending || !policy || defaults.loading || !!defaults.error || tools.loading}
+            onChange={(tools) => write('tools', { tools })}
+          />
+        </>
+      )}
+      {skills.error && <LoadFailure message={skills.error} retry={skills.reload} />}
+      {skills.data && (
+        <SkillPanel
+          skills={skills.data} disabled={pending || (!sessionId && !policy) || skills.loading}
+          onChange={(id, mode) => write('skills', { skills: { [id]: mode } })}
+        />
+      )}
+      {(tools.loading || skills.loading) && <Text role="status" variant="caption">正在读取资源…</Text>}
+    </Stack>
+  );
+}

@@ -1,0 +1,49 @@
+.engine-wrap,
+.engine-option {
+  overflow-wrap: anywhere;
+}
+
+.engine-option {
+  display: grid;
+  gap: var(--sp-1);
+  white-space: normal;
+}
+
+.engine-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.engine-identity > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.engine-models > .ui-select {
+  flex: 1 1 8rem;
+}
+
+.engine-models > .ui-select:first-child {
+  flex-grow: 2;
+}
+
+.engine-entry > :first-child {
+  flex: 1 1 9rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.engine-entry > :last-child {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.engine-wrap .ui-badge {
+  font-variant-numeric: tabular-nums;
+}
