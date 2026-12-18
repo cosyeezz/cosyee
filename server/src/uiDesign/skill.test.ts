@@ -68,9 +68,10 @@ describe('内置 cosyee:ui-design', () => {
     expect(w).toContain("exec 'C:/App/app.exe' 'C:/p/ui.mjs' \"$@\"");
   });
 
-  it('委派模式的小改也按角色分工，原生模式保持原流程', () => {
+  it('小改也按角色分工，不再保留原生流程分支', () => {
     const text = uiDesignSkillMarkdown();
-    expect(text).toMatch(/仅委派模式.*几行小改.*原生模式/);
+    expect(text).toMatch(/按下表分工.*几行小改/);
+    expect(text).not.toContain('原生模式');
     expect(text).not.toMatch(/主会话自己完成|小改除外|自己收尾|可自己跑/);
   });
 

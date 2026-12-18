@@ -90,12 +90,12 @@ describe('DelegateEffort 校验', () => {
     });
     expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'none' })?.effort).toBeNull();
     expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' })?.effort).toBe('high');
-    // native 拒绝 ultra
+    // 旧 mode='native' 写请求拒绝；旧 mode='delegate' 与非法 mode 行为
     expect(parseSubagents({ mode: 'native', native: { model: 'sonnet', effort: 'ultra' }, delegate: { default: null } })).toBeNull();
+    expect(parseSubagents({ mode: 'other', delegate: { default: null } })).toBeNull();
     // delegate 默认路线支持 codex + ultra
     const parsed = parseSubagents({
       mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } },
     });
     expect(parsed?.delegate.default?.effort).toBe('ultra');

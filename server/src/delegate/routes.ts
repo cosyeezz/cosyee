@@ -1,5 +1,5 @@
 // 委派路线：每个代理类型由哪个账号类型（group，唯一决定 backend）、用什么模型执行（SubagentConfig.delegate）。
-// 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派模式整体能不能生效。
+// 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派整体能不能生效。
 import {
   backendForGroup,
   type DelegateAccountGroup,
@@ -175,7 +175,7 @@ export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: R
 
 /**
  * 类型自己的路线现在该不该走：先看后端 / 账号可用（routeAvailability），再看额度（全部候选账号都用完且没到重置时间就不走）。
- * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派模式整体的可用性不看额度
+ * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派整体的可用性不看额度
  * （默认路线额度用完也没别的可退，照样跑、照样报错）。
  */
 function stepOwnAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
@@ -250,7 +250,7 @@ function stepAvailability(route: SubagentRoute | null | undefined, deps: RouteDe
   return { ok: false, reason: `${GROUP_LABEL[route.group] ?? LABEL[route.backend] ?? route.group} 没有已登录账号` };
 }
 
-/** 委派模式整体能否生效：看默认路线（类型自己的路线不可用时都要退回它） */
+/** 委派整体能否生效：看默认路线（类型自己的路线不可用时都要退回它） */
 export function delegateAvailability(cfg: SubagentConfig, deps: RouteDeps): SubagentAvailability {
   return routeAvailability(cfg.delegate.default, deps);
 }

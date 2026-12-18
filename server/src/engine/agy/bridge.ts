@@ -6,7 +6,15 @@ import { RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mc
 import { resolveAgent } from '../../delegate/agents.js';
 import { sharedAgyBackend } from '../../delegate/agyAcp.js';
 import { type DelegateJobs } from '../../delegate/jobs.js';
-import { resolveRoute, routeDefaults, nextChainGroup, fallbackRoute, type RouteDeps } from '../../delegate/routes.js';
+import {
+  delegateAvailability,
+  fallbackRoute,
+  nextChainGroup,
+  resolveRoute,
+  routeDefaults,
+  type RouteDeps,
+} from '../../delegate/routes.js';
+import { unavailableDelegateBackend, routeUnavailableReason } from '../kit/delegateContext.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
 import { joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { EngineCore } from '../kit/core.js';
@@ -24,7 +32,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
     defaultAccountForGroup: group => init.delegateDefaultAccounts?.()[group],
   };
   const scope = () => ({
-    cwd: init.cwd, configDir: baseClaudeHome(), disabled: init.disabledAgents?.('delegate') ?? [],
+    cwd: init.cwd, configDir: baseClaudeHome(), disabled: init.disabledAgents?.() ?? [],
   });
   const skills = (): SkillScope => ({
     cwd: init.cwd, configDir: baseClaudeHome(), pluginDir: init.pluginDir?.() ?? undefined,
@@ -43,14 +51,14 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
   const names = visibleSkills(skills()).map(s => s.name);
   const bootProfile = {
     disabledTools: bridgeDisabled(),
-    disabledAgents: { delegate: [...scope().disabled], native: [] },
+    disabledAgents: [...scope().disabled],
   };
   const registration = registerEngineMcp(core.sessionId, {
     vaultDeps: init.vaultDeps,
     naming: 'bare', exposureEngine: 'agy',
     immediate: true, jobs, skills, intentTools: true,
     bootProfile,
-    profile: () => ({ disabledTools: bridgeDisabled(), disabledAgents: { delegate: [...scope().disabled], native: [] } }),
+    profile: () => ({ disabledTools: bridgeDisabled(), disabledAgents: [...scope().disabled] }),
     host: {
       openCard: card => core.openCard(card),
       async enterPlanMode() {
@@ -61,8 +69,8 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
     ctx: () => {
       const cfg = init.subagents?.() ?? DEFAULT_SUBAGENTS;
       const def = resolveRoute(cfg, '', deps);
-      const backend = def?.backend ?? Object.values(init.delegateBackends ?? {}).find(Boolean) ?? deps.backendFor('agy');
-      if (!backend) throw Error('No delegate backend is available.');
+      const noRouteReason = delegateAvailability(cfg, deps).reason ?? '没有可用的委派路线';
+      const backend = def?.backend ?? unavailableDelegateBackend(noRouteReason);
       const parent = core.config;
       return {
         cwd: init.cwd, agents: scope(), readOnly: parent.permissionMode === 'plan',
@@ -77,6 +85,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
           const r = resolveRoute(cfg, name, deps);
           return r && { ...r, group: r.route.group, defaults: routeDefaults(r, name, parent, deps) };
         },
+        routeUnavailableReason: agentName => routeUnavailableReason(cfg, deps, agentName),
         fallbackRoute: (name, opts) => {
           const r = fallbackRoute(cfg, name, deps, opts);
           return r && { ...r, group: r.route.group, defaults: routeDefaults(r, name, parent, deps) };

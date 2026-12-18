@@ -34,10 +34,7 @@ type BridgeProfile = Pick<ToolProfile, 'disabledTools' | 'disabledAgents'>;
 function cloneBridgeProfile(p: BridgeProfile): BridgeProfile {
   return {
     disabledTools: [...p.disabledTools],
-    disabledAgents: {
-      native: [...p.disabledAgents.native],
-      delegate: [...p.disabledAgents.delegate],
-    },
+    disabledAgents: [...p.disabledAgents],
   };
 }
 
@@ -57,7 +54,7 @@ const sessions = new Map<string, () => void>();
 export function registerEngineMcp(sessionId: string, opts: EngineMcpOptions) {
   const ctx = () => {
     const current = opts.ctx();
-    return { ...current, agents: { ...current.agents, disabled: opts.profile().disabledAgents.delegate } };
+    return { ...current, agents: { ...current.agents, disabled: opts.profile().disabledAgents } };
   };
   const skills = opts.skills ?? (() => ctx().agents);
   const kit = kitTools(opts.host, skills, opts.immediate)
@@ -165,7 +162,7 @@ export async function engineRpc(token: string, read: () => Promise<Json>) {
   }
   const agent = msg.params.arguments?.agent;
   if (name === 'delegate' && typeof agent === 'string' &&
-      profile.disabledAgents.delegate.some((a) => a.toLowerCase() === agent.trim().toLowerCase())) {
+      profile.disabledAgents.some((a) => a.toLowerCase() === agent.trim().toLowerCase())) {
     return error(-32602, 'Agent disabled. Do not dispatch to disabled agents. Report the blocker if a required capability is unavailable.');
   }
   const params = { ...msg.params, name };

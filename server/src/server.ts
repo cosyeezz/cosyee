@@ -333,10 +333,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let kiro: KiroService | null = null;
   let codebuddyGateway: CodeBuddyGateway | null = null;
   const codebuddyKeys = new GatewayKeyStore();
-  // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号（子代理模式为 delegate 时）
+  // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号
   const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'kirocli'): string[] => {
     const cfg = store.state.subagents;
-    if (cfg.mode !== 'delegate') return [];
     const ids: string[] = [];
     for (const r of [cfg.delegate.default, ...Object.values(cfg.delegate.agents ?? {})]) {
       if (r?.backend === backend) {

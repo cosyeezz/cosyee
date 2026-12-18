@@ -64,11 +64,11 @@ interface MainToolSpec {
 
 /** 主会话 cosyee MCP 工具清单，顺序与 runner.ts + CosyeeMcp tools/list 一致 */
 const MAIN_TOOL_SPECS: readonly MainToolSpec[] = [
-  { def: DELEGATE_TOOL_BASE as unknown as ToolDef, condition: '委派模式启用时', placeholders: [AGENT_LIST_PLACEHOLDER] },
-  { def: DELEGATE_SEND_TOOL as unknown as ToolDef, condition: '委派模式启用时' },
-  { def: DELEGATE_STOP_TOOL as unknown as ToolDef, condition: '委派模式启用时' },
-  { def: DELEGATE_RESULT_TOOL as unknown as ToolDef, condition: '委派模式启用时' },
-  { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef, condition: '委派模式启用时' },
+  { def: DELEGATE_TOOL_BASE as unknown as ToolDef, condition: '委派工具启用时', placeholders: [AGENT_LIST_PLACEHOLDER] },
+  { def: DELEGATE_SEND_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
+  { def: DELEGATE_STOP_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
+  { def: DELEGATE_RESULT_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
+  { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef, condition: '委派工具启用时' },
   { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
   { def: SESSION_SEND_TOOL as unknown as ToolDef },
   { def: CONFIRM_INTENT_TOOL as unknown as ToolDef },

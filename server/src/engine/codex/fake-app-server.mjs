@@ -5,6 +5,13 @@ import readline from 'node:readline';
 
 const cwd = process.cwd();
 const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
+const fakeVersion = process.env.COSYEE_FAKE_CODEX_VERSION || '0.179.0';
+const fakeVersionMatch = /^\d+\.(\d+)\.\d+/.exec(fakeVersion);
+const fakeMinor = fakeVersionMatch ? Number(fakeVersionMatch[1]) : 999;
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli ' + fakeVersion + '\n');
+  process.exit(0);
+}
 let threadId = 'thread-test';
 let bridge;
 function claimWriter(id) {
@@ -57,6 +64,10 @@ for (const key of ['features.hooks', 'features.multi_agent', 'features.apps', 'f
   'skills.include_instructions', 'skills.bundled.enabled', 'tools.experimental_request_user_input.enabled']) {
   assert.ok(process.argv.includes(key + '=false'));
 }
+assert.ok(process.argv.includes('features.multi_agent_v2=false'));
+assert.ok(process.argv.includes('features.multi_agent_v2.max_concurrent_threads_per_session=1'));
+assert.ok(process.argv.includes('agents.enabled=false'));
+assert.equal(process.argv.includes('features.multi_agent_v2.disable_native_tools=true'), fakeMinor >= 163);
 fs.appendFileSync('argv.jsonl', JSON.stringify(process.argv) + '\n');
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params: p, result } = JSON.parse(line);

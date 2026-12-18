@@ -243,8 +243,10 @@ export const DELEGATE_AUX_TOOL_NAMES: readonly string[] = DELEGATE_TOOL_NAMES.fi
  */
 export const NATIVE_SUBAGENT_TOOLS: readonly string[] = [
   'Agent',
+  'Task',
   'SendMessage',
   'ListAgents',
+  'ListPeers',
   'TeamCreate',
   'TeamDelete',
 ];

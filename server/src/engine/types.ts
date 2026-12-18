@@ -7,7 +7,6 @@ import type {
   QueueMode,
   RunStatus,
   SessionConfig,
-  SubagentMode,
   WaitingDetail,
   CosyeeUserEvent,
 } from '@cosyee/shared';
@@ -138,7 +137,6 @@ export interface MainEngine {
   readonly runningTools?: string[];
   readonly gateAlert?: string;
   liveApply(baseDeny: string[], profileId: string): Promise<void>;
-  runningSubagent(baseDeny?: readonly string[]): SubagentMode;
 
   // 观察
   snapshot(): { status: RunStatus; events: unknown[] };

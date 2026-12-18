@@ -536,7 +536,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 });
 
 describe('HTTP 路由与 Manager codex 路线选择', () => {
-  it('/api/codex-accounts* 与 /api/delegate/models?backend=codex 路由及 Manager fallbackReason', async () => {
+  it('/api/codex-accounts* 与 /api/delegate/models?backend=codex 路由及 Manager routeStatus', async () => {
     const store = new StateStore(path.join(tmp, 'state.json'));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
@@ -624,22 +624,22 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          mode: 'delegate',
-          native: { model: 'sonnet', effort: 'medium' },
           delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } },
         }),
       });
       expect(postRes.status).toBe(200);
       const postJson = (await postRes.json()) as any;
-      expect(postJson.state.effective).toBe('delegate');
+      expect('effective' in postJson.state).toBe(false);
+      expect(postJson.state.routeStatus?.default?.ok).toBe(true);
       expect(postJson.state.accounts).toEqual([{ backend: 'codex', id: 'default', label: '默认账号', group: 'codex', delegateDefault: true }]);
       expect(postJson.state.defaultAccounts).toEqual({ codex: 'default' });
 
-      // codex 不可用时回退 native 并报告 fallbackReason
+      // codex 不可用时仍固定委派，routeStatus 报告原因
       codexAvail = { ok: false, reason: 'Codex 账号未登录' };
       const st2 = (await (await fetch(`${base}/api/subagents`)).json()) as any;
-      expect(st2.effective).toBe('native');
-      expect(st2.fallbackReason).toBe('Codex 账号未登录');
+      expect('effective' in st2).toBe(false);
+      expect('fallbackReason' in st2).toBe(false);
+      expect(st2.routeStatus?.default).toMatchObject({ ok: false, reason: 'Codex 账号未登录' });
     } finally {
       codexAccounts.dispose();
       await new Promise<void>((r) => srv.close(() => r()));

@@ -64,7 +64,7 @@ describe('video 设置校验与持久化', () => {
     expect(cleaned.getVideoSettings()).toEqual(DEFAULT_VIDEO_SETTINGS);
   });
 
-  it('toolProfiles.disabledAgents 迁移：旧版数组复制到两种模式，对象形式按模式清洗，平铺镜像取当前模式', () => {
+  it('toolProfiles.disabledAgents 迁移：旧版数组保留单份，对象形式只取 delegate，平铺镜像用当前 profile', () => {
     const file = path.join(tmp, 'state-agents.json');
 
     // 1. 旧版 toolProfiles.disabledAgents 为 string[]
@@ -82,13 +82,10 @@ describe('video 设置校验与持久化', () => {
       }),
     );
     const s1 = new StateStore(file);
-    expect(s1.state.toolProfiles.p1.disabledAgents).toEqual({
-      native: ['Explore', 'Plan'],
-      delegate: ['Explore', 'Plan'],
-    });
+    expect(s1.state.toolProfiles.p1.disabledAgents).toEqual(['Explore', 'Plan']);
     expect(s1.state.disabledAgents).toEqual(['Explore', 'Plan']);
 
-    // 2. 新版对象形式：分别清洗，平铺镜像取所选模式（delegate）
+    // 2. 旧版对象形式：只取 delegate 名单，native 名单忽略
     fs.writeFileSync(
       file,
       JSON.stringify({
@@ -103,10 +100,7 @@ describe('video 设置校验与持久化', () => {
       }),
     );
     const s2 = new StateStore(file);
-    expect(s2.state.toolProfiles.p2.disabledAgents).toEqual({
-      native: ['Explore'],
-      delegate: ['Plan'],
-    });
+    expect(s2.state.toolProfiles.p2.disabledAgents).toEqual(['Plan']);
     expect(s2.state.disabledAgents).toEqual(['Plan']);
   });
 
@@ -410,17 +404,32 @@ describe('账号级委派并发上限清洗与存储', () => {
     });
     expect('hiddenAgents' in c2).toBe(false);
 
+    // 有效新格式保留隐藏名单（去重去空）
     const parsed = parseSubagents({
-      mode: 'native',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: null },
       hiddenAgents: ['verify', 'verify', ''],
     });
-    expect(parsed?.hiddenAgents).toEqual(['verify']);
+    expect(parsed).toEqual({ delegate: { default: null }, hiddenAgents: ['verify'] });
+    // 旧 mode='delegate' 请求兼容，忽略 native 字段并保留隐藏名单
+    expect(
+      parseSubagents({
+        mode: 'delegate',
+        native: { model: 'sonnet', effort: 'medium' },
+        delegate: { default: null },
+        hiddenAgents: ['verify', ''],
+      }),
+    ).toEqual({ delegate: { default: null }, hiddenAgents: ['verify'] });
+    // 旧 mode='native' 全量表单被拒绝，不能用它重置隐藏名单
     expect(
       parseSubagents({
         mode: 'native',
         native: { model: 'sonnet', effort: 'medium' },
+        delegate: { default: null },
+        hiddenAgents: ['verify', 'verify', ''],
+      }),
+    ).toBeNull();
+    expect(
+      parseSubagents({
         delegate: { default: null },
         hiddenAgents: 'not-an-array',
       }),

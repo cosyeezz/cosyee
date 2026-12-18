@@ -712,7 +712,7 @@ describe('ContextPanel 用量与花费', () => {
     );
     expect(section(el).querySelector('.cz-ctx__info-tip')?.getAttribute('title')).not.toContain('子代理的花费还在读取');
     click(section(el).querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row')!);
-    expect(section(el).textContent).toContain('原生子代理');
+    expect(section(el).textContent).toContain('子代理');
     expect(section(el).textContent).toContain('$1.00');
     expect(section(el).querySelector('rect.cz-ctx__cost-bar.is-sub')).not.toBeNull();
   });

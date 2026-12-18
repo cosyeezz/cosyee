@@ -285,8 +285,6 @@ describe('Runner 主会话埋点', () => {
         evolve: svc,
         delegateBackends: { claude: okBackend as never },
         subagents: () => ({
-          mode: 'delegate',
-          native: { model: 'sonnet', effort: 'medium' },
           delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
         }),
         now: () => now,

@@ -119,7 +119,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private startInputSources(): StartInputSource[] {
     return [
       { key: 'disabledTools', read: () => JSON.stringify([...this.effectiveDeny()].sort()) },
-      { key: 'disabledAgents', read: () => JSON.stringify([...(this.opts.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.opts.disabledAgents?.() ?? [])].sort()) },
       { key: 'systemPrompt', read: () => this.mcp?.currentAppend() ?? this.bootAppend },
       { key: 'account', read: () => this.accountId ?? '' },
       { key: 'model', read: () => this.bootModel },
@@ -131,7 +131,6 @@ export class AgyEngine extends EngineCore implements MainEngine {
   override get runningTools(): string[] {
     return [...new Set([...super.runningTools, ...(this.mcp?.runningTools() ?? [])])];
   }
-  runningSubagent() { return 'delegate' as const; }
   async liveApply(baseDeny: string[], profileId: string) {
     this.deny = [...baseDeny];
     this.profileId = profileId;
@@ -170,8 +169,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private gate(name: string, input: Json) {
     const tool = ccTool('agy', name, input);
     return denyNative(name) ?? this.stopForDrain() ?? planReason(this.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-      mode: 'delegate', deny: this.effectiveDeny(), disabledAgents: [...(this.opts.disabledAgents?.('delegate') ?? [])],
-      delegatePromptSent: true,
+      deny: this.effectiveDeny(), disabledAgents: [...(this.opts.disabledAgents?.() ?? [])],
     }) ?? undefined;
   }
 

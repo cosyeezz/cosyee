@@ -134,7 +134,6 @@ it('只运行委派子代理，initInfo 与主会话初始化事件列出相同�
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'SKILL.md'), 'test');
   }
-  expect(engine.runningSubagent()).toBe('delegate');
   const info = await engine.initInfo();
   expect(info.model).toBe(config.model);
   expect(info.tools).toEqual(expect.arrayContaining(['exec_command', 'write_stdin', 'web_search', 'view_image',
@@ -598,6 +597,81 @@ it('gpt-5.4 与 gpt-5.5 原生工具目录区分 apply_patch，并展开外部 M
 
   engine.setConfig({ model: 'gpt-5.4', effort: 'low' });
   expect(engine.bootTools).not.toContain('apply_patch');
+});
+
+it('主会话禁用原生子代理，新建与恢复进程都传同样参数', async () => {
+  await engine.initInfo();
+  await close();
+  engine = make(false);
+  await engine.initInfo();
+  const argvs = fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as string[]);
+  expect(argvs).toHaveLength(2);
+  for (const argv of argvs) {
+    expect(argv).toEqual(expect.arrayContaining([
+      'features.multi_agent=false',
+      'features.multi_agent_v2=false',
+      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+      'features.multi_agent_v2.disable_native_tools=true',
+      'agents.enabled=false',
+      'features.hooks=false',
+      'skills.include_instructions=false',
+      'skills.bundled.enabled=false',
+      'tools.experimental_request_user_input.enabled=false',
+    ]));
+  }
+});
+
+it('Codex 0.144.0 在创建会话前拒绝并提示升级', async () => {
+  const prev = process.env.COSYEE_FAKE_CODEX_VERSION;
+  process.env.COSYEE_FAKE_CODEX_VERSION = '0.144.0';
+  try {
+    await expect(engine.initInfo()).rejects.toThrow(/Codex CLI 版本过低（0\.144\.0，需要 0\.145\.0 或更新），请升级/);
+    expect(fs.existsSync(path.join(cwd, 'argv.jsonl'))).toBe(false);
+  } finally {
+    if (prev === undefined) delete process.env.COSYEE_FAKE_CODEX_VERSION;
+    else process.env.COSYEE_FAKE_CODEX_VERSION = prev;
+  }
+});
+
+it('Codex 0.145.0 用 agents.enabled 关闭原生子代理，不带 0.163 才支持的参数', async () => {
+  const prev = process.env.COSYEE_FAKE_CODEX_VERSION;
+  process.env.COSYEE_FAKE_CODEX_VERSION = '0.145.0';
+  try {
+    await engine.initInfo();
+    const argv = JSON.parse(fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n')[0]) as string[];
+    expect(argv).toEqual(expect.arrayContaining([
+      'features.multi_agent=false',
+      'features.multi_agent_v2=false',
+      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+      'agents.enabled=false',
+      'tools.experimental_request_user_input.enabled=false',
+    ]));
+    expect(argv).not.toContain('features.multi_agent_v2.disable_native_tools=true');
+  } finally {
+    if (prev === undefined) delete process.env.COSYEE_FAKE_CODEX_VERSION;
+    else process.env.COSYEE_FAKE_CODEX_VERSION = prev;
+  }
+});
+
+it('未知 Codex 版本按全量禁用参数启动（不放开原生子代理）', async () => {
+  const prev = process.env.COSYEE_FAKE_CODEX_VERSION;
+  process.env.COSYEE_FAKE_CODEX_VERSION = 'not-a-version';
+  try {
+    await engine.initInfo();
+    const argv = JSON.parse(fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n')[0]) as string[];
+    expect(argv).toEqual(expect.arrayContaining([
+      'features.multi_agent=false',
+      'features.multi_agent_v2=false',
+      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+      'agents.enabled=false',
+      'features.multi_agent_v2.disable_native_tools=true',
+      'tools.experimental_request_user_input.enabled=false',
+    ]));
+  } finally {
+    if (prev === undefined) delete process.env.COSYEE_FAKE_CODEX_VERSION;
+    else process.env.COSYEE_FAKE_CODEX_VERSION = prev;
+  }
 });
 
 it('运行中停用桥工具即时拦截但 tools/list 不变，撤销停用或无关配置后 resetPending 为 false', async () => {

@@ -48,6 +48,7 @@ export function EvolveSection({ summary, onOpen, onToggle }: EvolveSectionProps)
     <Fold
       title="自我优化"
       icon="wand"
+      iconSize={15}
       dot={enabled && dueCount > 0}
       tone={!enabled ? 'off' : undefined}
       extra={extra}

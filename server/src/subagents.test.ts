@@ -1,4 +1,4 @@
-// 子代理配置、迁移、权限 deny 互斥、退回原生、settings.json 隔离与并发串行化测试。
+// 子代理配置、迁移、权限 deny、固定委派（不退回原生）、settings.json 隔离与并发串行化测试。
 // 全程使用临时目录与 mock，绝不触碰真实 ~/.claude 或 ~/.cosyee。
 import fs from 'node:fs';
 import http from 'node:http';
@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DEFAULT_SUBAGENTS, type SubagentConfig, type SubagentState } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, type DelegateEffort, type SubagentConfig, type SubagentState } from '@cosyee/shared';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DELEGATE_TOOL_NAMES } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -32,20 +32,14 @@ afterEach(() => {
 const routeOf = (
   backend: 'claude' | 'agy',
   model: string | null = null,
-  effort: SubagentConfig['native']['effort'] | null = null,
+  effort: DelegateEffort | null = null,
 ) => ({ backend, group: backend, model, effort });
 
-const cfgOf = (mode: SubagentConfig['mode'], overrides: Partial<SubagentConfig> = {}): SubagentConfig => ({
-  ...structuredClone(DEFAULT_SUBAGENTS),
-  mode,
-  ...overrides,
-});
-
 const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig =>
-  cfgOf('delegate', { delegate: { ...structuredClone(DEFAULT_SUBAGENTS.delegate), default: routeOf(backend) } });
+  ({ ...structuredClone(DEFAULT_SUBAGENTS), delegate: { ...structuredClone(DEFAULT_SUBAGENTS.delegate), default: routeOf(backend) } });
 
 describe('StateStore 老配置迁移与健壮性', () => {
-  it('只有 agentModels：保留 native 模型，mode 默认 native，不丢其它状态', async () => {
+  it('只有 agentModels：旧原生模型设置被丢弃，不丢其它状态', async () => {
     const dir = mkTmp();
     const file = path.join(dir, 'state.json');
     fs.writeFileSync(
@@ -63,11 +57,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     );
 
     const store = new StateStore(file);
-    expect(store.state.subagents).toEqual({
-      mode: 'native',
-      native: { model: 'opus', effort: 'high', agents: DEFAULT_SUBAGENTS.native.agents },
-      delegate: { default: null, agents: DEFAULT_SUBAGENTS.delegate.agents },
-    });
+    expect(store.state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
     // 其它用户数据完整保留
     expect(store.state.workspaces).toEqual([{ path: dir, name: 'ws' }]);
     expect(store.state.current).toBe(dir);
@@ -89,7 +79,6 @@ describe('StateStore 老配置迁移与健壮性', () => {
   it('出厂预设迁移：只补缺少的键、保留已有路线、只跑一次（删掉后不再补回）', async () => {
     const dir = mkTmp();
     const file = path.join(dir, 'presets.json');
-    const customExplore = { model: 'opus', effort: 'low' } as const;
     const customResearch = { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } as const;
     fs.writeFileSync(
       file,
@@ -98,7 +87,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
           p0: {
             subagents: {
               mode: 'delegate',
-              native: { model: 'sonnet', effort: 'medium', agents: { Explore: customExplore } },
+              native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: 'opus', effort: 'low' } } },
               delegate: {
                 default: routeOf('claude'),
                 agents: { research: customResearch, custom: routeOf('agy', 'gemini-4-pro', 'high') },
@@ -115,12 +104,9 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const store = new StateStore(file);
     expect(store.state.subagentPresets).toBe(2);
     const p0 = store.state.toolProfiles.p0!.subagents;
-    // 已有的键保持原样，缺少的键补齐
-    expect(p0.native.agents).toEqual({
-      Explore: customExplore,
-      Plan: { model: 'opus', effort: 'high' },
-      'general-purpose': { model: 'sonnet', effort: 'high' },
-    });
+    // 已有的键保持原样，缺少的键补齐；旧 native 字段被丢弃
+    expect('native' in p0).toBe(false);
+    expect('mode' in p0).toBe(false);
     expect(p0.delegate.agents).toEqual({
       research: customResearch,
       custom: routeOf('agy', 'gemini-4-pro', 'high'),
@@ -130,7 +116,6 @@ describe('StateStore 老配置迁移与健壮性', () => {
     });
     // 删除一条预设并落盘后，再次加载不会补回
     delete p0.delegate.agents!.verify;
-    delete p0.native.agents!.Plan;
     store.state.subagents = structuredClone(p0);
     store.save();
     await store.idle();
@@ -138,7 +123,6 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const reloaded = new StateStore(file);
     expect(reloaded.state.subagentPresets).toBe(2);
     expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.verify).toBeUndefined();
-    expect(reloaded.state.toolProfiles.p0!.subagents.native.agents?.Plan).toBeUndefined();
     expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.implement).toEqual({
       backend: 'claude',
       group: 'claude',
@@ -201,7 +185,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(store.state.subagentPresets).toBe(2);
     const p0 = store.state.toolProfiles.p0!.subagents;
     // p0：补上 ui-review，research 不变，已删的 verify / implement / Plan 不补回
-    expect(p0.native.agents).toEqual({ Explore: { model: 'haiku', effort: 'xhigh' } });
+    expect('native' in p0).toBe(false);
     expect(p0.delegate.agents).toEqual({
       research: customResearch,
       'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
@@ -243,7 +227,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s1.state.toolProfiles.p0).toEqual({
       subagents: delegateCfg('claude'),
       disabledTools: ['NotebookEdit'],
-      disabledAgents: { native: ['Explore'], delegate: ['Explore'] },
+      disabledAgents: ['Explore'],
     });
 
     // 已有 toolProfiles：清理非法项与悬空引用，并把 currentProfile 镜像回旧平铺字段
@@ -254,7 +238,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
       JSON.stringify({
         disabledTools: ['StaleMirror'],
         toolProfiles: {
-          p0: { subagents: cfgOf('native'), disabledTools: ['NotebookEdit', 'bad tool'], disabledAgents: ['Explore', 'bad(agent)'] },
+          p0: { subagents: delegateCfg('agy'), disabledTools: ['NotebookEdit', 'bad tool'], disabledAgents: ['Explore', 'bad(agent)'] },
           p1: { subagents: delegateCfg('claude'), disabledTools: ['LSP'], disabledAgents: { native: ['Explore'], delegate: ['Plan'] } },
         },
         currentProfile: 'p1',
@@ -267,8 +251,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s2.state.legacyProfile).toBe('p0');
     expect(s2.state.sessionProfiles).toEqual({ [sid]: 'p0' });
     expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
-    expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Explore'] });
-    expect(s2.state.toolProfiles.p1?.disabledAgents).toEqual({ native: ['Explore'], delegate: ['Plan'] });
+    expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual(['Explore']);
+    expect(s2.state.toolProfiles.p1?.disabledAgents).toEqual(['Plan']);
     expect(s2.state.disabledTools).toEqual(['LSP']);
     expect(s2.state.disabledAgents).toEqual(['Plan']);
     expect(s2.state.subagents).toEqual(delegateCfg('claude'));
@@ -293,8 +277,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
       JSON.stringify({
         disabledTools: ['Read', 'LSP'],
         toolProfiles: {
-          p0: { subagents: cfgOf('native'), disabledTools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__delegate'], disabledAgents: { native: [], delegate: [] } },
-          p1: { subagents: delegateCfg('claude'), disabledTools: ['WebSearch', 'Glob', 'LSP', 'TodoWrite'], disabledAgents: { native: [], delegate: [] } },
+          p0: { subagents: delegateCfg('claude'), disabledTools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__delegate'], disabledAgents: [] },
+          p1: { subagents: delegateCfg('claude'), disabledTools: ['WebSearch', 'Glob', 'LSP', 'TodoWrite'], disabledAgents: [] },
         },
         currentProfile: 'p1',
       }),
@@ -305,7 +289,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s2.state.disabledTools).toEqual(['LSP', 'TodoWrite']);
   });
 
-  it('只有 nativeAgents=false：有 agy 账号时迁移为 delegate(agy)，无账号退回 native；nativeAgents=true 迁移为 native', () => {
+  it('只有旧 nativeAgents：有 agy 账号时迁移出 agy 默认路线，无账号时为空委派配置（不再有 native 模式）', () => {
     const dir = mkTmp();
     const f1 = path.join(dir, 's1.json');
     const f2 = path.join(dir, 's2.json');
@@ -322,12 +306,12 @@ describe('StateStore 老配置迁移与健壮性', () => {
 
     expect(new StateStore(f1).state.subagents).toEqual(delegateCfg('agy'));
     expect(new StateStore(f1).state.delegateDefaultAccounts.agy).toBe('agy1');
-    expect(new StateStore(f2).state.subagents).toEqual(cfgOf('native'));
-    expect(new StateStore(f3).state.subagents).toEqual(cfgOf('native'));
+    expect(new StateStore(f2).state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
+    expect(new StateStore(f3).state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
   });
 
-  it('agentModels 与 nativeAgents 同时存在时，按 nativeAgents 决定 mode 并保留对应模型设置', () => {
-    // nativeAgents=false（启用 agy）且有 agy 账号，保留 native 模型并建 agy 默认路线
+  it('agentModels 与 nativeAgents 同时存在时，只迁移旧 agy 路线，旧原生模型设置丢弃', () => {
+    // nativeAgents=false（启用 agy）且有 agy 账号，建 agy 默认路线；旧 agentModels.claude 不再进入配置
     expect(
       migrateSubagents({
         nativeAgents: false,
@@ -335,20 +319,16 @@ describe('StateStore 老配置迁移与健壮性', () => {
         agentModels: { claude: { model: 'haiku', effort: 'xhigh' } },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'haiku', effort: 'xhigh' },
       delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     });
 
-    // nativeAgents=true：保持 native，不生成 delegate 路线
+    // nativeAgents=true：不生成 delegate 路线
     expect(
       migrateSubagents({
         nativeAgents: true,
         agentModels: { agy: { model: 'provider/model:tag', effort: 'max' } },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: null },
     });
   });
@@ -364,8 +344,6 @@ describe('StateStore 老配置迁移与健壮性', () => {
         },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'opus', effort: 'medium' },
       delegate: { default: null },
     });
 
@@ -387,19 +365,23 @@ describe('StateStore 老配置迁移与健壮性', () => {
   it('已有 subagents 时不覆盖新配置，即使旧字段仍残留在文件中', () => {
     const dir = mkTmp();
     const file = path.join(dir, 'state.json');
-    const current = cfgOf('delegate', {
-      native: { model: 'haiku', effort: 'low', agents: structuredClone(DEFAULT_SUBAGENTS.native.agents) },
+    const current: SubagentConfig = {
       delegate: {
         default: routeOf('claude', 'opus', 'max'),
         agents: { ...structuredClone(DEFAULT_SUBAGENTS.delegate.agents), Explore: routeOf('agy', 'gemini-4-neon', 'medium') },
       },
-    });
+    };
     fs.writeFileSync(
       file,
       JSON.stringify({
         nativeAgents: false,
         agentModels: { claude: { model: 'sonnet', effort: 'high' }, agy: { model: 'old-model', effort: 'low' } },
-        subagents: current,
+        // 旧客户端字段仍残留在 subagents 里：不得覆盖有效的 delegate 配置
+        subagents: {
+          ...current,
+          mode: 'native',
+          native: { model: 'haiku', effort: 'low', agents: { Explore: { model: 'haiku', effort: null } } },
+        },
       }),
     );
 
@@ -417,11 +399,12 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(parseSubagents([])).toBeNull();
     expect(parseSubagents('claude')).toBeNull();
     expect(parseSubagents({ ...base, mode: 123 })).toBeNull();
-    expect(parseSubagents({ ...base, native: [] })).toBeNull();
+    // 旧 mode='native' 写请求拒绝（避免旧全量表单重置现有 delegate 配置 / hiddenAgents）；旧 delegate 请求兼容
+    expect(parseSubagents({ ...base, mode: 'native', native: [] })).toBeNull();
+    expect(parseSubagents({ ...base, mode: 'native' })).toBeNull();
+    expect(parseSubagents({ ...base, mode: 'delegate', native: { model: 'opus', effort: 'high' } })).toEqual(base);
     expect(parseSubagents({ ...base, delegate: null })).toBeNull();
     expect(parseSubagents({ ...base, delegate: 'x' })).toBeNull();
-    expect(parseSubagents({ ...base, native: { model: 'sonnet' } })).toBeNull();
-    expect(parseSubagents({ ...base, native: { effort: 'medium' } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { default: { backend: 'unknown', accountId: 'default', model: null, effort: null } } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { default: { backend: 'claude', accountId: 'bad id!', model: null, effort: null } } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { default: null, agents: [] } })).toBeNull();
@@ -431,6 +414,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(
       sanitizeSubagents({
         mode: 'delegate',
+        native: { model: 'opus', effort: 'high' },
         delegate: { default: { backend: 'agy', group: 'agy', model: 'a'.repeat(121), effort: 'high' } },
       }).delegate.default,
     ).toEqual({
@@ -448,10 +432,10 @@ describe('StateStore 老配置迁移与健壮性', () => {
     const cfgs: SubagentConfig[] = [
       delegateCfg('claude'),
       delegateCfg('agy'),
-      cfgOf('native'),
+      delegateCfg('agy'),
       delegateCfg('claude'),
       delegateCfg('agy'),
-      cfgOf('native'),
+      delegateCfg('agy'),
       delegateCfg('claude'),
     ];
     for (const c of cfgs) {
@@ -460,7 +444,6 @@ describe('StateStore 老配置迁移与健壮性', () => {
     }
     await store.idle();
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { subagents: SubagentConfig };
-    expect(raw.subagents.mode).toBe('delegate');
     expect(raw.subagents.delegate.default?.backend).toBe('claude');
     // 临时文件应全部清理干净
     const leftTmp = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
@@ -468,7 +451,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
   });
 });
 
-describe('委派后端不可用退回原生与恢复', () => {
+describe('固定委派：委派后端不可用时也不退回原生', () => {
   function makeBackend(id: 'claude' | 'agy', isAvailable: () => boolean): DelegateBackend {
     return {
       id,
@@ -479,7 +462,7 @@ describe('委派后端不可用退回原生与恢复', () => {
     };
   }
 
-  it('默认路线后端不可用时 effective 退回 native，后端恢复可用后切回 delegate', async () => {
+  it('默认路线后端不可用时状态报告路线原因，后端恢复可用后路线变可用；没有 effective/fallbackReason', async () => {
     const dir = mkTmp();
     const store = new StateStore(path.join(dir, 'state.json'));
     const dots = new DotState(store);
@@ -515,33 +498,33 @@ describe('委派后端不可用退回原生与恢复', () => {
       },
     });
 
-    // 1. 切到 claude 默认路线，但 claude 后端不可用 -> effective 退回 native
+    // 1. 切到 claude 默认路线，但 claude 后端不可用 -> 仍保持固定委派，routeStatus 报告原因
     const s1 = await manager.setSubagents(delegateCfg('claude'));
-    expect(s1.config.mode).toBe('delegate');
-    expect(s1.effective).toBe('native');
-    expect(s1.fallbackReason).toBeTruthy();
+    expect(s1.config.delegate.default?.backend).toBe('claude');
+    expect('effective' in s1).toBe(false);
+    expect('fallbackReason' in s1).toBe(false);
+    expect(s1.routeStatus?.default?.ok).toBe(false);
+    expect(s1.routeStatus?.default?.reason).toBeTruthy();
 
-    // 2. claude 后端恢复可用 -> subagentState 立即切回 delegate
+    // 2. claude 后端恢复可用 -> routeStatus 变为可用
     claudeAvail = true;
     const s2 = manager.subagentState();
-    expect(s2.effective).toBe('delegate');
-    expect(s2.fallbackReason).toBeUndefined();
+    expect(s2.routeStatus?.default?.ok).toBe(true);
+    expect(s2.routeStatus?.default?.reason).toBeUndefined();
 
-    // 3. 切到 agy 默认路线，但 agy 不可用 -> effective 退回 native（不会误用 claude）
+    // 3. 切到 agy 默认路线，但 agy 不可用 -> 不改变默认路线，也不误用 claude
     const s3 = await manager.setSubagents(delegateCfg('agy'));
-    expect(s3.config.mode).toBe('delegate');
-    expect(s3.effective).toBe('native');
-    expect(s3.fallbackReason).toBeTruthy();
+    expect(s3.config.delegate.default?.backend).toBe('agy');
+    expect(s3.routeStatus?.default?.ok).toBe(false);
+    expect(s3.routeStatus?.default?.reason).toBeTruthy();
 
-    // 4. agy 恢复可用 -> effective 切回 delegate
+    // 4. agy 恢复可用
     agyAvail = true;
     const s4 = manager.subagentState();
-    expect(s4.effective).toBe('delegate');
-    expect(s4.fallbackReason).toBeUndefined();
+    expect(s4.routeStatus?.default?.ok).toBe(true);
 
-    // 5. mcp__cosyee__delegate 已锁定，不能经接口停用，返回 400 且 effective 保持 delegate
+    // 5. mcp__cosyee__delegate 已锁定，不能经接口停用
     await expect(manager.setToolEnabled('mcp__cosyee__delegate', false)).rejects.toMatchObject({ status: 400 });
-    expect(manager.subagentState().effective).toBe('delegate');
     expect(store.state.disabledTools).toEqual([]);
 
     await store.idle();
@@ -563,7 +546,6 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
     const fakeManager = {
       subagentState: (): SubagentState => ({
         config: structuredClone(current),
-        effective: current.mode,
         accounts: [],
         routeFallbacks: {},
       }),
@@ -571,10 +553,10 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
         const idx = ++callCount;
         inFlight++;
         maxInFlight = Math.max(maxInFlight, inFlight);
-        order.push(`start:${idx}:${c.mode}`);
+        order.push(`start:${idx}:${c.delegate.default?.backend ?? 'none'}`);
         await new Promise((r) => setTimeout(r, idx === 1 ? 60 : 5));
         current = structuredClone(c);
-        order.push(`end:${idx}:${c.mode}`);
+        order.push(`end:${idx}:${c.delegate.default?.backend ?? 'none'}`);
         inFlight--;
         return fakeManager.subagentState();
       },
@@ -586,17 +568,15 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
         inFlight--;
         return enabled ? [] : [name];
       },
-      setAgentEnabled: async (mode: 'native' | 'delegate', name: string, enabled: boolean): Promise<{ native: string[]; delegate: string[] }> => {
+      setAgentEnabled: async (name: string, enabled: boolean): Promise<string[]> => {
         inFlight++;
         maxInFlight = Math.max(maxInFlight, inFlight);
-        order.push(`agent:${mode}:${name}:${enabled}`);
+        order.push(`agent:${name}:${enabled}`);
         await new Promise((r) => setTimeout(r, 10));
         inFlight--;
-        return {
-          native: mode === 'native' && !enabled ? [name] : [],
-          delegate: mode === 'delegate' && !enabled ? [name] : [],
-        };
+        return enabled ? [] : [name];
       },
+      currentDisabledAgents: (): string[] => [],
     };
 
     let port = 0;
@@ -624,18 +604,20 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
       fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
     try {
-      const [r1, r2, r3] = await Promise.all([
+      const [r1, r2, r3, r4] = await Promise.all([
         post('/api/subagents', delegateCfg('claude')),
         post('/api/tools', { name: 'WebFetch', enabled: false }),
-        post('/api/subagents', cfgOf('native')),
+        post('/api/agents', { name: 'reviewer', enabled: false }),
+        post('/api/subagents', delegateCfg('agy')),
       ]);
       expect(r1.status).toBe(200);
       expect(r2.status).toBe(200);
       expect(r3.status).toBe(200);
+      expect(r4.status).toBe(200);
       // 关键断言：不能重叠执行
       expect(maxInFlight).toBe(1);
       // 第一次（delegate）必须完整结束后，后续操作才开始
-      expect(order.indexOf('end:1:delegate')).toBeLessThan(order.indexOf('start:2:native'));
+      expect(order.indexOf('end:1:claude')).toBeLessThan(order.indexOf('start:2:agy'));
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

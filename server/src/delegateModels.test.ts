@@ -55,14 +55,8 @@ describe('agy 模型 id', () => {
 
 describe('子代理配置与迁移', () => {
   it('sanitize 落回默认；parse 有非法字段就拒绝', () => {
-    expect(sanitizeSubagents(null)).toEqual({
-      mode: 'native',
-      native: { model: 'sonnet', effort: 'medium' },
-      delegate: { default: null },
-    });
+    expect(sanitizeSubagents(null)).toEqual({ delegate: { default: null } });
     const ok: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'opus', effort: 'max' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
         agents: {
@@ -72,25 +66,28 @@ describe('子代理配置与迁移', () => {
     };
     expect(sanitizeSubagents(ok)).toEqual(ok);
     expect(parseSubagents(ok)).toEqual(ok);
-    const withNulls: SubagentConfig = {
-      mode: 'delegate',
+    // 旧配置读取忽略 mode/native；旧 native 写请求被 parseSubagents 拒绝，旧 delegate 请求兼容
+    const legacy = {
+      ...ok,
+      mode: 'native',
       native: { model: 'opus', effort: 'max' },
+    };
+    expect(sanitizeSubagents(legacy)).toEqual(ok);
+    expect(parseSubagents(legacy)).toBeNull();
+    expect(parseSubagents({ ...legacy, mode: 'delegate' })).toEqual(ok);
+    const withNulls: SubagentConfig = {
       delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     };
     expect(parseSubagents(withNulls)).toEqual(withNulls);
     expect(parseSubagents({ ...ok, delegate: { default: null } })).toEqual({
-      mode: 'delegate',
-      native: { model: 'opus', effort: 'max' },
       delegate: { default: null },
     });
     for (const bad of [
       null,
       {},
+      { ...ok, mode: 'native' },
       { ...ok, mode: 'other' },
-      { ...ok, native: undefined },
       { ...ok, delegate: undefined },
-      { ...ok, native: { model: 'gpt', effort: 'low' } },
-      { ...ok, native: { model: 'opus', effort: 'x' } },
       { ...ok, delegate: { default: { backend: 'unknown', accountId: 'default', model: null, effort: null } } },
       { ...ok, delegate: { default: { backend: 'claude', accountId: 'bad id!', model: null, effort: null } } },
       { ...ok, delegate: { default: null, agents: [] } },
@@ -101,12 +98,8 @@ describe('子代理配置与迁移', () => {
 
   it('migrateSubagents：老数据从 agentModels + nativeAgents 迁移，已有 subagents 优先', () => {
     // 空对象 -> 默认基础配置（不含出厂预设，预设由 StateStore 一次性迁移补齐）
-    expect(migrateSubagents({})).toEqual({
-      mode: 'native',
-      native: { model: 'sonnet', effort: 'medium' },
-      delegate: { default: null },
-    });
-    // nativeAgents: false 且有 agy 账号 -> mode: 'delegate'，老 agentModels.claude -> native，agentModels.agy -> delegate.default
+    expect(migrateSubagents({})).toEqual({ delegate: { default: null } });
+    // nativeAgents: false 且有 agy 账号 -> 只迁移 agy 默认路线，旧 agentModels.claude 丢弃
     expect(
       migrateSubagents({
         nativeAgents: false,
@@ -117,11 +110,9 @@ describe('子代理配置与迁移', () => {
         },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'opus', effort: 'high' },
       delegate: { default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } },
     });
-    // nativeAgents: false 但无 agy 账号 -> 退回 native
+    // nativeAgents: false 但无 agy 账号 -> 空委派配置（不再有原生模式）
     expect(
       migrateSubagents({
         nativeAgents: false,
@@ -131,19 +122,15 @@ describe('子代理配置与迁移', () => {
         },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'opus', effort: 'high' },
       delegate: { default: null },
     });
-    // nativeAgents: true -> mode: 'native'
+    // nativeAgents: true -> 空委派配置
     expect(
       migrateSubagents({
         nativeAgents: true,
         agentModels: { claude: { model: 'haiku', effort: 'low' }, agy: { model: null, effort: null } },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'haiku', effort: 'low' },
       delegate: { default: null },
     });
     // 已有 subagents（旧 kind 结构）时忽略更老的 nativeAgents / agentModels，按 kind 迁移
@@ -160,8 +147,6 @@ describe('子代理配置与迁移', () => {
         },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' } },
     });
   });

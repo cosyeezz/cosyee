@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, SUBAGENT_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AccountUsage, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentMode, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, isAccountFamily, isDelegateAccountGroup, snippetShell, type Account, type AccountUsage, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type DelegateAccountGroup, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type CodeBuddyAccountEntry, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { AgyAccounts } from './accounts/agy.js';
 import type { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import type { CheckinService } from './checkin/index.js';
@@ -3951,16 +3951,21 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true, disabledTools });
     }
 
-    // 开启 / 关闭一个智能体（按模式分开保存；native 经 permissions.deny 的 Agent(名字) 下发，delegate 过滤委派可见列表）
+    // 开启 / 关闭一个委派角色（单份名单，过滤委派可见列表）；兼容旧客户端的 mode 字段
     if (method === 'POST' && p === '/api/agents') {
       const body = await readJson(req);
-      if (typeof body.mode !== 'string' || !(SUBAGENT_MODES as readonly string[]).includes(body.mode)) {
-        throw new HttpError(400, 'mode 不合法');
-      }
       if (typeof body.name !== 'string' || !AGENT_NAME_RE.test(body.name)) throw new HttpError(400, '智能体名不合法');
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
+      if (body.mode !== undefined && body.mode !== 'delegate' && body.mode !== 'native') {
+        throw new HttpError(400, '参数不合法');
+      }
+      // 旧 native 写请求不得被当作 Cosyee 角色修改：直接返回当前状态，不改任何配置
+      if (body.mode === 'native') {
+        const disabledAgents = await serializeDeny(async () => deps.manager.currentDisabledAgents());
+        return sendJson(res, 200, { ok: true, disabledAgents });
+      }
       const disabledAgents = await serializeDeny(() =>
-        deps.manager.setAgentEnabled(body.mode as SubagentMode, body.name, body.enabled),
+        deps.manager.setAgentEnabled(body.name, body.enabled),
       );
       return sendJson(res, 200, { ok: true, disabledAgents });
     }
@@ -4180,7 +4185,7 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true, group, accountId, defaultAccounts });
     }
 
-    // 读取代理定义正文（内置与项目/用户/插件自定义代理；原生无正文的代理返回 404）
+    // 读取代理定义正文（内置与项目/用户/插件自定义代理；无正文的代理返回 404）
     if (method === 'GET' && p === '/api/subagents/agent-prompt') {
       const name = (q.get('name') ?? '').trim();
       if (!name) throw new HttpError(400, '缺少代理名');
@@ -4190,7 +4195,7 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, info);
     }
 
-    // 子代理配置与状态（全局：native / delegate 及各路线配置）；提交后对运行中的会话立即推送 deny
+    // 子代理配置与状态（全局：委派路线与隐藏名单）；提交后对运行中的会话立即推送 deny
     if (p === '/api/subagents') {
       const cwd = q.get('cwd');
       if (method === 'GET') {

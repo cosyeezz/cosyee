@@ -256,7 +256,7 @@ export function checkClaudeLoggedIn(dir: string | null, prev?: boolean, platform
     const hasAccess = typeof ai?.accessToken === 'string' && ai.accessToken.trim().length > 0;
     if (hasRefresh || hasAccess) return true;
   } else if (credsRead.kind === 'transient') {
-    // 拿不准（凭据正被改写）时宁可当已登录：误判未登录会把子代理无故退回原生，真没登录派任务时自然会报错
+    // 拿不准（凭据正被改写）时宁可当已登录：误判未登录会让委派无故不可用，真没登录派任务时自然会报错
     return prev ?? true;
   } else if (platform === 'darwin') {
     // .credentials.json 明确不存在：macOS 凭据在钥匙串，改看 .claude.json 的 oauthAccount
@@ -782,7 +782,7 @@ export class Accounts {
     }
   }
 
-  /** 设置 Claude 委派子代理使用的默认账号（旧接口兼容；只影响新的委派，与主代理模式和当前账号无关） */
+  /** 设置 Claude 委派子代理使用的默认账号（旧接口兼容；只影响新的委派，与主代理当前账号无关） */
   setSubagentClaude(id: string): AccountList {
     const dir = this.dirOf(id);
     if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '账号已停用');

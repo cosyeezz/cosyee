@@ -1,4 +1,4 @@
-// 按代理类型单独配置模型/强度、/api/subagents?cwd=、原生 hook 优先级、
+// 按代理类型单独配置模型/强度、/api/subagents?cwd=、
 // Claude/agy 委派优先级与续接、只读类型 --disallowedTools、自定义 tools 映射与类型开关测试。
 // 全程使用临时目录与 mock，绝不触碰真实 ~/.claude 或 ~/.cosyee。
 import fs from 'node:fs';
@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type ServerMsg, type SubagentConfig, type SubagentState } from '@cosyee/shared';
 import { checkClaudeLoggedIn } from './accounts/index.js';
 import { Manager } from './claude/manager.js';
-import { type AgentDefaults, Runner } from './claude/runner.js';
 import { ComponentUpdater } from './components/updater.js';
 import { AgyBackend } from './delegate/acp.js';
 import { listAllAgents } from './delegate/agents.js';
@@ -48,13 +47,12 @@ function writeAgentMd(dir: string, filename: string, content: string): void {
 }
 
 describe('配置校验与落盘（agents 类型覆写）', () => {
-  const base: SubagentConfig = { mode: 'native', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } };
+  const base: SubagentConfig = { delegate: { default: null } };
 
   it('合法的 agents 覆写通过校验并落盘；全 null 项与非法项静默丢弃不导致 400', () => {
     const input = {
       ...base,
       native: {
-        ...base.native,
         agents: {
           Explore: { model: 'haiku', effort: 'low' },
           Plan: { model: null, effort: 'high' },
@@ -83,10 +81,8 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     };
     const parsed = parseSubagents(input);
     expect(parsed).not.toBeNull();
-    expect(parsed!.native.agents).toEqual({
-      Explore: { model: 'haiku', effort: 'low' },
-      Plan: { model: null, effort: 'high' },
-    });
+    expect('native' in parsed!).toBe(false);
+    expect('mode' in parsed!).toBe(false);
     expect(parsed!.delegate.agents).toEqual({
       'my-agent': { backend: 'claude', group: 'claude', model: 'opus', effort: null },
       'plugin:review': { backend: 'claude', group: 'api', model: 'sonnet', effort: 'max' },
@@ -97,24 +93,24 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     });
   });
 
-  it('顶层 agents 非对象（数组 / null / 原始值）返回 null（400）', () => {
-    expect(parseSubagents({ ...base, native: { ...base.native, agents: [] } })).toBeNull();
+  it('顶层 delegate.agents 非对象返回 null（400）；旧 native 字段忽略', () => {
+    expect(parseSubagents({ ...base, native: { model: 'sonnet', agents: [] } })).toEqual(base);
     expect(parseSubagents({ ...base, delegate: { ...base.delegate, agents: null } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { ...base.delegate, agents: 'bad' } })).toBeNull();
   });
 
   it('最多保留 200 项；全丢弃时不保留空 agents 字段；老配置无 agents 照常可用', async () => {
-    const many: Record<string, { model: string; effort: null }> = {};
-    for (let i = 0; i < 230; i++) many[`agent-${i}`] = { model: 'haiku', effort: null };
-    const sanitized = sanitizeSubagents({ ...base, native: { ...base.native, agents: many } });
-    expect(Object.keys(sanitized.native.agents ?? {})).toHaveLength(200);
+    const many: Record<string, { backend: string; group: string; model: null; effort: null }> = {};
+    for (let i = 0; i < 230; i++) many[`agent-${i}`] = { backend: 'claude', group: 'claude', model: null, effort: null };
+    const sanitized = sanitizeSubagents({ ...base, delegate: { default: null, agents: many } });
+    expect(Object.keys(sanitized.delegate.agents ?? {})).toHaveLength(200);
 
     const allDropped = parseSubagents({
       ...base,
-      native: { ...base.native, agents: { Explore: { model: null, effort: null } } },
+      delegate: { default: null, agents: { Explore: { backend: 'bad' } } },
     });
     expect(allDropped).toEqual(base);
-    expect(allDropped!.native.agents).toBeUndefined();
+    expect(allDropped!.delegate.agents).toBeUndefined();
 
     // 老配置落盘与重载兼容
     const dir = mkTmp();
@@ -214,12 +210,13 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
     const base = `http://127.0.0.1:${port}`;
 
     try {
-      // 关掉 native 的 Explore 与 delegate 的 reviewer
-      await fetch(`${base}/api/agents`, {
+      // 旧 native 写请求不修改 Cosyee 角色；delegate 的 reviewer 正常关闭
+      const oldNative = await fetch(`${base}/api/agents`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ mode: 'native', name: 'Explore', enabled: false }),
       });
+      expect(oldNative.status).toBe(200);
       await fetch(`${base}/api/agents`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -228,7 +225,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
 
       // 1. 带合法 cwd：含内置、项目级、用户级，且已关闭的仍在列表里
       const sWithCwd = (await (await fetch(`${base}/api/subagents?cwd=${encodeURIComponent(cwd)}`)).json()) as SubagentState;
-      expect(sWithCwd.disabledAgents).toEqual({ native: ['Explore'], delegate: ['reviewer'] });
+      expect(sWithCwd.disabledAgents).toEqual(['reviewer']);
       const byName = new Map((sWithCwd.agents ?? []).map((a) => [a.name, a]));
       expect(byName.get('Explore')).toMatchObject({ source: 'builtin', readOnly: true });
       expect(byName.get('Plan')).toMatchObject({ source: 'builtin', readOnly: true });
@@ -258,7 +255,6 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       // 3. POST /api/subagents?cwd=... 带覆写保存并在返回的 state 中包含 agents 与 disabledAgents
       const nextCfg: SubagentConfig = {
         ...structuredClone(DEFAULT_SUBAGENTS),
-        mode: 'delegate',
         delegate: {
           default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
           agents: {
@@ -279,7 +275,7 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
         Explore: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' },
       });
       expect(body.state.agents?.some((a) => a.name === 'reviewer')).toBe(true);
-      expect(body.state.disabledAgents).toEqual({ native: ['Explore'], delegate: ['reviewer'] });
+      expect(body.state.disabledAgents).toEqual(['reviewer']);
 
       // 确认 listAllAgents 与 listAgents 区别
       expect(listAllAgents({ configDir, cwd }).some((a) => a.name === 'Explore')).toBe(true);
@@ -287,107 +283,6 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await store.idle();
     }
-  });
-});
-
-describe('原生 PreToolUse hook（onAgentHook）优先级', () => {
-  function makeRunner(cwd: string, configDir: string, defaults: AgentDefaults) {
-    const writes: Json[] = [];
-    const events: Json[] = [];
-    const r = new Runner({
-      sessionId: '11111111-2222-4333-8444-555555555555',
-      cwd,
-      isNew: true,
-      config: { model: 'opus', effort: 'high' },
-      account: { id: 'acc', dir: configDir },
-      agentDefaults: () => defaults,
-      hooks: {
-        onEvent: (e) => events.push(e as Json),
-        onStatus: () => {},
-        onSettings: () => {},
-        onTurnEnd: () => {},
-        onExit: () => {},
-      },
-    });
-    (r as any).writeLine = (o: Json) => writes.push(o);
-    const call = (tool_input: Json) => {
-      writes.length = 0;
-      events.length = 0;
-      r.handleMessage({
-        type: 'control_request',
-        request_id: 'h1',
-        request: {
-          subtype: 'hook_callback',
-          callback_id: 'agent-defaults',
-          input: { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_use_id: 'tu_1', tool_input },
-        },
-      });
-      return {
-        res: writes[0]!.response.response as Json,
-        params: events.find((e) => e.subtype === 'cosyee_agent_params'),
-      };
-    };
-    return { call };
-  }
-
-  it('优先级：点名 > 类型单独配置 > 磁盘自定义 frontmatter（不注入）> 原生默认；缺省为 general-purpose；fork 不补', () => {
-    const dir = mkTmp();
-    const configDir = path.join(dir, 'cfg');
-    const cwd = path.join(dir, 'ws');
-    fs.mkdirSync(cwd, { recursive: true });
-    writeAgentMd(
-      path.join(cwd, '.claude', 'agents'),
-      'custom.md',
-      ['---', 'name: custom', 'description: Custom agent', 'model: haiku', 'effort: low', '---', 'Body'].join('\n'),
-    );
-    writeAgentMd(
-      path.join(cwd, '.claude', 'agents'),
-      'inherit-agent.md',
-      ['---', 'name: inherit-agent', 'description: Inherit model agent', 'model: inherit', '---', 'Body'].join('\n'),
-    );
-
-    const { call } = makeRunner(cwd, configDir, {
-      native: {
-        model: 'sonnet',
-        effort: 'medium',
-        agents: {
-          'general-purpose': { model: 'opus', effort: 'max' },
-          Explore: { model: 'haiku' },
-          custom: { effort: 'high' },
-        },
-      },
-    });
-
-    // 1. 缺省 subagent_type -> general-purpose -> 命中 general-purpose 单独配置
-    const rDefault = call({ prompt: 'p' });
-    expect(rDefault.res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', model: 'opus', effort: 'max' });
-    expect(rDefault.params).toMatchObject({ model: 'opus', effort: 'max' });
-
-    // 2. 点名的值最高优先
-    const rExplicit = call({ prompt: 'p', subagent_type: 'Explore', model: 'opus', effort: 'xhigh' });
-    expect(rExplicit.res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', subagent_type: 'Explore', model: 'opus', effort: 'xhigh' });
-    expect(rExplicit.params).toMatchObject({ model: 'opus', effort: 'xhigh' });
-
-    // 3. Explore：model 用类型覆写 haiku，effort 回退默认 medium
-    const rExplore = call({ prompt: 'p', subagent_type: 'Explore' });
-    expect(rExplore.res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', subagent_type: 'Explore', model: 'haiku', effort: 'medium' });
-    expect(rExplore.params).toMatchObject({ model: 'haiku', effort: 'medium' });
-
-    // 4. custom：无 model 覆写且 frontmatter 写了 model: haiku -> 不注入 model（让 CLI 用定义）；effort 有覆写 high -> 注入 high
-    const rCustom = call({ prompt: 'p', subagent_type: 'custom' });
-    expect(rCustom.res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', subagent_type: 'custom', effort: 'high' });
-    expect(rCustom.res.hookSpecificOutput.updatedInput.model).toBeUndefined();
-    expect(rCustom.params).toMatchObject({ model: 'haiku', effort: 'high' });
-
-    // 5. inherit-agent：frontmatter 写了 model: inherit -> 不注入 model，事件上报主会话模型 opus；effort 未写 -> 注入默认 medium
-    const rInherit = call({ prompt: 'p', subagent_type: 'inherit-agent' });
-    expect(rInherit.res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', subagent_type: 'inherit-agent', effort: 'medium' });
-    expect(rInherit.params).toMatchObject({ model: 'opus', effort: 'medium' });
-
-    // 6. fork 不介入
-    const rFork = call({ prompt: 'p', subagent_type: 'fork' });
-    expect(rFork.res).toEqual({});
-    expect(rFork.params).toBeUndefined();
   });
 });
 
@@ -580,7 +475,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     expect(toolsOf(['  '])).toBeUndefined();
   });
 
-  it('类型开关：关闭某类型后，委派 resolveAgent 报错拦截，原生 denyList 包含 Agent(name)', async () => {
+  it('类型开关：关闭某类型后，委派 resolveAgent 报错拦截；原生 Agent(name) deny 不再生成', async () => {
     const dir = mkTmp();
     const cwd = path.join(dir, 'ws');
     fs.mkdirSync(cwd, { recursive: true });
@@ -594,7 +489,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     expect(res.content[0].text).toContain('turned off in settings');
     expect(runs).toHaveLength(0);
 
-    // 原生 denyList 拦截
+    // 单份角色名单
     const store = new StateStore(path.join(dir, 'state.json'));
     const manager = new Manager({
       dots: new DotState(store),
@@ -606,14 +501,14 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
         setAgents: (n) => { store.state.disabledAgents = [...n]; },
       },
     });
-    await manager.setAgentEnabled('delegate', 'Plan', false);
-    // delegate 名单不影响 native 的 denyList
+    expect(await manager.setAgentEnabled('Plan', false)).toEqual(['Plan']);
     expect((manager as any).denyList()).not.toContain('Agent(Plan)');
+    expect(manager.currentDisabledAgents()).toEqual(['Plan']);
 
-    const afterNative = await manager.setAgentEnabled('native', 'Explore', false);
-    expect(afterNative).toEqual({ native: ['Explore'], delegate: ['Plan'] });
-    expect((manager as any).denyList()).toContain('Agent(Explore)');
-    expect((manager as any).denyList()).not.toContain('Agent(Plan)');
+    const after = await manager.setAgentEnabled('Explore', false);
+    expect(after).toEqual(['Plan', 'Explore']);
+    expect(manager.currentDisabledAgents()).toEqual(['Plan', 'Explore']);
+    expect((manager as any).denyList()).toEqual([]);
   });
 });
 
@@ -648,17 +543,16 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     // 1. setSubagents 广播一次
     await manager.setSubagents({
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     });
     expect(countSub()).toBe(1);
 
     // 2. setAgentEnabled 实际变化广播一次，重复设置相同值不再广播
-    await manager.setAgentEnabled('native', 'Explore', false);
+    await manager.setAgentEnabled('Explore', false);
     expect(countSub()).toBe(2);
-    await manager.setAgentEnabled('native', 'Explore', false);
+    await manager.setAgentEnabled('Explore', false);
     expect(countSub()).toBe(2);
-    await manager.setAgentEnabled('native', 'Explore', true);
+    await manager.setAgentEnabled('Explore', true);
     expect(countSub()).toBe(3);
 
     // 3. 开关普通工具不广播；锁定的 mcp__cosyee__delegate 不能停用（400 且不广播），重复启用无变化也不广播
@@ -705,7 +599,7 @@ describe('多窗口同步（subagents.changed 广播）', () => {
   });
 });
 
-describe('登录检测（防抖动）与 fallbackReason', () => {
+describe('登录检测（防抖动）与 routeStatus 原因', () => {
   /** 登录检测会读环境变量和基础目录的 settings.json：测试里隔离掉宿主机的真实配置 */
   const isolateAuthEnv = () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', mkTmp());
@@ -779,7 +673,7 @@ describe('登录检测（防抖动）与 fallbackReason', () => {
     vi.unstubAllEnvs();
   });
 
-  it('ClaudeBackend / AgyBackend availability() 与 Manager.subagentState().fallbackReason', async () => {
+  it('ClaudeBackend / AgyBackend availability() 与 Manager.subagentState().routeStatus（无 effective/fallbackReason）', async () => {
     const dir = mkTmp();
     const store = new StateStore(path.join(dir, 'state.json'));
     const dots = new DotState(store);
@@ -823,50 +717,46 @@ describe('登录检测（防抖动）与 fallbackReason', () => {
 
     const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig => ({
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend, group: backend, model: null, effort: null } },
     });
 
-    // 1. 选 claude 但未登录 -> 退回 native，带 fallbackReason
+    // 1. 选 claude 但未登录 -> 仍固定委派，routeStatus 给出原因
     const s1 = await manager.setSubagents(delegateCfg('claude'));
     expect(claudeBackend.availability()).toEqual({ ok: false, reason: 'Claude 子代理账号未登录' });
     expect(claudeBackend.accountAvailability('default')).toEqual({ ok: false, reason: 'Claude 账号未登录' });
-    expect(s1.effective).toBe('native');
-    expect(s1.fallbackReason).toBe('Claude 账号未登录');
+    expect('effective' in s1).toBe(false);
+    expect('fallbackReason' in s1).toBe(false);
+    expect(s1.routeStatus?.default).toMatchObject({ ok: false, reason: 'Claude 账号未登录' });
 
-    // 2. Claude 登录后 -> 不再退回，无 fallbackReason
+    // 2. Claude 登录后 -> 路线变为可用
     claudeLoggedIn = true;
     const s2 = manager.subagentState();
     expect(claudeBackend.accountAvailability('default')).toEqual({ ok: true });
-    expect(s2.effective).toBe('delegate');
-    expect(s2.fallbackReason).toBeUndefined();
+    expect(s2.routeStatus?.default?.ok).toBe(true);
+    expect('effective' in s2).toBe(false);
 
-    // 3. mcp__cosyee__delegate 已锁定，不能经接口停用（返回 400 且保持 delegate）
+    // 3. mcp__cosyee__delegate 已锁定，不能经接口停用
     await expect(manager.setToolEnabled(DELEGATE_TOOL_NAME, false)).rejects.toMatchObject({ status: 400 });
     const s3 = manager.subagentState();
-    expect(s3.effective).toBe('delegate');
-    expect(s3.fallbackReason).toBeUndefined();
+    expect(s3.routeStatus?.default?.ok).toBe(true);
 
-    // 4. 选 agy 但未安装 -> 退回 native
+    // 4. 选 agy 但未安装 -> routeStatus 给出原因
     const s4 = await manager.setSubagents(delegateCfg('agy'));
     expect(agyBackend.accountAvailability('default')).toEqual({ ok: false, reason: '未安装 Antigravity CLI' });
-    expect(s4.effective).toBe('native');
-    expect(s4.fallbackReason).toBe('未安装 Antigravity CLI');
+    expect(s4.routeStatus?.default).toMatchObject({ ok: false, reason: '未安装 Antigravity CLI' });
 
-    // 5. agy 安装了但未登录 -> 退回 native，原因为未登录
+    // 5. agy 安装了但未登录 -> 原因为未登录
     agyBin = 'fake-agy';
     agyLoggedIn = false;
     const s5 = manager.subagentState();
     expect(agyBackend.accountAvailability('default')).toEqual({ ok: false, reason: 'Antigravity 账号未登录' });
-    expect(s5.effective).toBe('native');
-    expect(s5.fallbackReason).toBe('Antigravity 账号未登录');
+    expect(s5.routeStatus?.default).toMatchObject({ ok: false, reason: 'Antigravity 账号未登录' });
 
     // 6. agy 未知（null，后台探测中）不误判为未登录
     agyLoggedIn = null;
     const s6 = manager.subagentState();
     expect(agyBackend.accountAvailability('default')).toEqual({ ok: true });
-    expect(s6.effective).toBe('delegate');
-    expect(s6.fallbackReason).toBeUndefined();
+    expect(s6.routeStatus?.default?.ok).toBe(true);
 
     // 7. claude 未安装时优先报未安装
     claudeBin = null;

@@ -170,11 +170,15 @@ try {
       .flatMap((e) => e.message.content)
       .filter((b: any) => b?.type === 'tool_result');
 
-  // 8.1 原生子代理模式启动新会话并跑一轮
+  // 8.1 固定委派模式启动新会话并跑一轮
   const subInit = await api(`/api/subagents?cwd=${encodeURIComponent(CWD)}`);
-  const subAccounts = (subInit.json?.accounts ?? []) as { backend: string; id: string }[];
+  const subAccounts = (subInit.json?.accounts ?? []) as { backend: string; id: string; group: string }[];
   const dlgAcct = subAccounts.find((a) => a.backend === 'claude') ?? subAccounts[0];
-  check('chain 1: 初始为 native 模式且存在可用委派账号', subInit.status === 200 && subInit.json?.config?.mode === 'native' && !!dlgAcct, dlgAcct ? `${dlgAcct.backend}:${dlgAcct.id}` : 'no account');
+  check(
+    'chain 1: 固定委派初始配置且存在可用委派账号',
+    subInit.status === 200 && !!subInit.json?.config?.delegate && !!dlgAcct,
+    dlgAcct ? `${dlgAcct.backend}:${dlgAcct.group}:${dlgAcct.id}` : 'no account',
+  );
 
   wsSend({ t: 'subscribe', sessionId: sid2 });
   await waitFor(() => msgs.some((m) => m.t === 'status' && m.sessionId === sid2), 3000, 'sid2 subscribe status');
@@ -196,16 +200,21 @@ try {
   const hasNative1 = init1Tools.has('Agent') || init1Tools.has('Task');
   const rBefore = getRunner(sid2);
   const pidBefore = rBefore?.pid;
-  const c1Ok = c1Res && hasNative1 && init1Tools.has(targetTool) && init1Tools.has('mcp__cosyee__request_compaction') && !init1Tools.has('mcp__cosyee__delegate');
+  const c1Ok =
+    c1Res &&
+    !hasNative1 &&
+    init1Tools.has(targetTool) &&
+    init1Tools.has('mcp__cosyee__request_compaction') &&
+    init1Tools.has('mcp__cosyee__delegate');
   check(
-    `chain 1: native 首轮完成且 wire 含 Agent/Task、${targetTool}、request_compaction、不含 delegate`,
+    `chain 1: 首轮完成且 wire 含 ${targetTool}、request_compaction、delegate，不含 Agent/Task`,
     c1Ok,
     c1Ok
       ? `pid=${pidBefore} tools=${init1Tools.size} target=${targetTool}`
       : `pid=${pidBefore} hasNative=${hasNative1} hasTarget=${init1Tools.has(targetTool)} hasReqCompact=${init1Tools.has('mcp__cosyee__request_compaction')} hasDelegate=${init1Tools.has('mcp__cosyee__delegate')} tools=[${[...init1Tools].join(',')}]`,
   );
 
-  // 8.2 实时切到 delegate + 实时停用目标内置工具 -> resetPending=true -> 下一轮通知 + PreToolUse 拦截理由
+  // 8.2 实时停用目标内置工具 -> resetPending=true -> 下一轮通知 + PreToolUse 拦截理由
   if (dlgAcct) {
     const profRes = await api('/api/tool-profile', {
       method: 'POST',
@@ -213,21 +222,16 @@ try {
         apply: 'live',
         cwd: CWD,
         patch: {
-          subagents: {
-            mode: 'delegate',
-            native: subInit.json.config.native,
-            delegate: { default: { backend: dlgAcct.backend, accountId: dlgAcct.id, model: null, effort: null } },
-          },
           tools: { [targetTool]: false },
         },
       }),
     });
     check(
-      `chain 2: POST /api/tool-profile (live) 切 delegate 并停用 ${targetTool}`,
-      profRes.status === 200 && profRes.json?.state?.effective === 'delegate' && Array.isArray(profRes.json?.disabledTools) && profRes.json.disabledTools.includes(targetTool),
-      `status=${profRes.status} eff=${profRes.json?.state?.effective}`,
+      `chain 2: POST /api/tool-profile (live) 停用 ${targetTool}`,
+      profRes.status === 200 && !('effective' in (profRes.json?.state ?? {})) && Array.isArray(profRes.json?.disabledTools) && profRes.json.disabledTools.includes(targetTool),
+      `status=${profRes.status} disabledTools=${JSON.stringify(profRes.json?.disabledTools)}`,
     );
-    check('chain 2: runner.resetPending 为 true（E6 运行中不能切子代理模式）', rBefore?.resetPending === true, `resetPending=${rBefore?.resetPending}`);
+    check('chain 2: runner.resetPending 为 true（运行中停用的工具待压缩后重建进程）', rBefore?.resetPending === true, `resetPending=${rBefore?.resetPending}`);
 
     const ctxMid = await api(`/api/context/${sid2}/refresh`, { method: 'POST', body: JSON.stringify({ cwd: CWD }) });
     check(
@@ -329,14 +333,14 @@ try {
 
     const ctxAfter = await api(`/api/context/${sid2}/refresh`, { method: 'POST', body: JSON.stringify({ cwd: CWD }) });
     check(
-      `chain 4: 重建后 ContextUsage 反映 delegate 模式、无 resetPending、无 liveDisabled(${targetTool})`,
+      `chain 4: 重建后 ContextUsage 反映固定委派、无 resetPending、无 liveDisabled(${targetTool})`,
       ctxAfter.status === 200 &&
         !ctxAfter.json?.resetPending &&
-        ctxAfter.json?.nativeAgents === false &&
+        !('nativeAgents' in (ctxAfter.json ?? {})) &&
         Array.isArray(ctxAfter.json?.disabledTools) &&
         ctxAfter.json.disabledTools.includes(targetTool) &&
         !(ctxAfter.json?.liveDisabled ?? []).includes(targetTool),
-      `nativeAgents=${ctxAfter.json?.nativeAgents} resetPending=${ctxAfter.json?.resetPending} liveDisabled=${JSON.stringify(ctxAfter.json?.liveDisabled)}`,
+      `resetPending=${ctxAfter.json?.resetPending} liveDisabled=${JSON.stringify(ctxAfter.json?.liveDisabled)}`,
     );
   }
 

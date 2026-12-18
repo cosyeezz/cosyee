@@ -79,8 +79,6 @@ describe('delegate/routes.ts 路线计算', () => {
     };
 
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
@@ -161,8 +159,6 @@ describe('delegate/routes.ts 路线计算', () => {
     const route = (group: DelegateAccountGroup, model: string | null = null): SubagentRoute =>
       ({ backend: backendForGroup(group), group, model, effort: null });
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: route('claude'),
         agents: {
@@ -193,7 +189,7 @@ describe('delegate/routes.ts 路线计算', () => {
     expect(delegateAvailability(onQuota, deps)).toEqual({ ok: true });
 
     // 还没选默认路线
-    expect(routeStatus({ mode: 'native', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } }, deps)).toEqual({
+    expect(routeStatus({ delegate: { default: null } }, deps)).toEqual({
       default: { ok: false, reason: '还没有选择委派账号' },
     });
   });
@@ -202,8 +198,6 @@ describe('delegate/routes.ts 路线计算', () => {
     const nodeReason = 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2';
     const dshRoute: SubagentRoute = { backend: 'dsh', group: 'dsh', model: null, effort: null };
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: { verify: dshRoute },
@@ -316,7 +310,6 @@ describe('delegate/routes.ts 路线计算', () => {
     };
     const cfg: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: {
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: { verify: verifyRoute, implement: { backend: 'dsh', group: 'dsh', model: null, effort: null } },
@@ -536,8 +529,6 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'opus', effort: 'high' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
@@ -577,8 +568,6 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'high' },
         agents: {
@@ -597,12 +586,10 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         subagents: { kind: 'agy', agy: { model: 'm1', effort: null } },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: { backend: 'agy', group: 'agy', model: 'm1', effort: null } },
     });
 
-    // 3. kind=codex -> 退回原生模式，保留 native 配置
+    // 3. kind=codex -> 空委派配置（旧原生配置丢弃）
     expect(
       migrateSubagents({
         subagents: {
@@ -612,12 +599,10 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'haiku', effort: 'low' },
       delegate: { default: null },
     });
 
-    // 4. kind=native -> 原生模式，保留 native 与 native.agents
+    // 4. kind=native -> 空委派配置（旧原生配置丢弃）
     expect(
       migrateSubagents({
         subagents: {
@@ -626,8 +611,6 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'opus', effort: 'max', agents: { Explore: { model: 'haiku', effort: 'low' } } },
       delegate: { default: null },
     });
   });
@@ -742,12 +725,12 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
 
     const valid: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     };
     expect(parseSubagents(valid)).toEqual(valid);
     expect(parseSubagents({ ...valid, mode: 'claude' })).toBeNull();
-    expect(parseSubagents({ ...valid, native: { model: 'bad', effort: 'medium' } })).toBeNull();
+    expect(parseSubagents({ ...valid, mode: 'native', native: { model: 'bad', effort: 'medium' } })).toBeNull();
+    expect(parseSubagents({ ...valid, mode: 'delegate', native: { model: 'bad', effort: 'medium' } })).toEqual(valid);
     expect(parseSubagents({ ...valid, delegate: { default: { backend: 'unknown', group: 'unknown', model: null, effort: null } } })).toBeNull();
     expect(parseSubagents({ ...valid, delegate: { default: { backend: 'agy', group: 'claude', model: null, effort: null } } })).toBeNull();
   });

@@ -126,7 +126,7 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
         title: '委派',
         text: guidance,
         source: { kind: 'factory', ref: 'delegate/prompts/guidance.md' },
-        condition: '委派模式启用时',
+        condition: '委派工具启用时',
         editable: 'evolve',
       });
     }

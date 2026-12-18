@@ -535,8 +535,8 @@ export const COST_KINDS: { key: keyof CostParts; label: string; hint: string }[]
 /** 花费的来源（分段条与图例共用；颜色复用 ContextPanel.css 变量） */
 export const COST_SOURCES: { key: CostSource; label: string; color: string }[] = [
   { key: 'main', label: '主线程', color: 'var(--cz-ctx-messages)' },
-  { key: 'native', label: '原生子代理', color: 'var(--cz-ctx-sys-tools)' },
-  { key: 'claude', label: 'Claude 委派', color: 'var(--cz-ctx-sys-prompt)' },
+  { key: 'native', label: '子代理', color: 'var(--cz-ctx-sys-tools)' },
+  { key: 'claude', label: 'Claude', color: 'var(--cz-ctx-sys-prompt)' },
   { key: 'codex', label: 'Codex', color: 'var(--cz-ctx-skills)' },
   { key: 'agy', label: 'Antigravity', color: 'var(--cz-ctx-agents)' },
   { key: 'codebuddy', label: 'CodeBuddy', color: 'var(--cz-ctx-mcp-tools)' },

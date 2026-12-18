@@ -2,7 +2,7 @@ import { guidanceTemplate } from '../delegate/texts.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { assembleMainPrompt, enabledDelegateCoreAgents, type MainPromptOptions, type SkillScope } from './assemble.js';
 
-/** 桥接引擎只看本引擎的有效禁用列表，不套用 Claude 的 native 回退规则。 */
+/** 桥接引擎按本引擎的有效禁用列表拼装，委派段仅在 delegate 工具启用时加入。 */
 export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'peer' | 'caveman'> & {
   engine: 'agy' | 'pi' | 'codex';
   disabledTools: readonly string[];

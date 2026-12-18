@@ -124,6 +124,11 @@ export interface DelegateCtx {
    */
   route?: (agentName: string) => Omit<DelegateRouteChoice, 'accountDefault'> | null;
   /**
+   * 新建派发时 route(agentName) 返回 null 的具体原因（供错误提示用）；
+   * 不传时 jobs 用通用原因。非新建操作（续聊 / 查结果 / 列表）不调用。
+   */
+  routeUnavailableReason?: (agentName: string) => string | undefined;
+  /**
    * 新委派还没开始（没有模型输出 / 工具调用）就失败时换的路线：类型自己的路线 → 默认路线；默认路线 → 同账号默认模型
    * （accountDefault = true，不传模型）。返回 null 或不传 = 不回退，直接报错。
    * opts.onDefault = 类型自己的路线一开始就因额度跳过、这次跑的是默认路线
@@ -2035,6 +2040,15 @@ export class DelegateJobs {
       // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
       const requestedCwd = typeof a.cwd === 'string' ? normalizeDir(a.cwd.trim()) : null;
       chosenRoute = ctx.route?.(chosen.name) ?? null;
+      if (ctx.route && !chosenRoute) {
+        const why = ctx.routeUnavailableReason?.(chosen.name)?.trim();
+        return toolError(
+          `无法派发角色「${chosen.name}」：没有可用的委派路线` +
+            `（${why || '未配置该角色的单独路线，且默认路线未选择或当前不可用'}）。` +
+            '请在子代理设置中选择可用的默认路线或为该角色配置单独路线，并确认对应账号已登录、未停用且额度可用；' +
+            '可用 delegate_agents 查看角色与可选账号后再试。',
+        );
+      }
       if (requestedAccountId) {
         const selected = this.selectAccount(ctx, chosen, chosenRoute, requestedAccountId);
         if ('error' in selected) return toolError(`account_id=${requestedAccountId}：${selected.error}`);

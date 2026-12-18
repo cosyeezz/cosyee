@@ -16,25 +16,21 @@ import {
   DELEGATE_ACCOUNT_GROUPS,
   DELEGATE_BACKEND_IDS,
   isAccountFamily,
-  SUBAGENT_MODES,
   type AccountFamily,
   type DelegateAccountGroup,
   type DelegateBackendId,
   type DelegateNotification,
   type LedgerWindowKind,
   type LedgerWindowList,
-  type ModelAlias,
   type PriceTable,
   type SubagentAccountOption,
   type SubagentAgentPromptResponse,
   type SubagentConfig,
-  type SubagentMode,
   type SubagentState,
   type ToolProfile,
   type ToolProfileApply,
   type ToolProfilePatch,
   formatDelegateNotification,
-  hasModelMapping,
   clampEffort,
   effortsFor,
   BUILTIN_SKILLS,
@@ -64,7 +60,7 @@ import type { DelegateBackend } from '../delegate/backend.js';
 import { type DelegateCtx, DelegateJobs } from '../delegate/jobs.js';
 import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js';
 import { delegateQuota } from '../delegate/quota.js';
-import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
+import { accountCandidates, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, isSafeId, isSessionUuid, normalizeDir } from '../paths.js';
 import { BROWSER_CALLER_ENV, registerBrowserCaller, releaseBrowserCallerId, sessionCallerOf, unregisterBrowserCaller } from '../browser/caller.js';
@@ -109,7 +105,7 @@ import { isEngineId, requireKnownBinding, unavailableEngineReason } from '../eng
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
 import type { SessionEngines } from '../engine/sessionEngines.js';
-import { type AgentDefaults, type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
+import { type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
 import { guidanceTemplate } from '../delegate/texts.js';
 import { bridgePromptParts } from '../systemPrompt/runtime.js';
@@ -3514,37 +3510,8 @@ export class Manager {
   private mirrorCurrentProfile(): void {
     const { profile } = this.profiles.current();
     this.tools?.set(profile.disabledTools);
-    this.tools?.setAgents?.(profile.disabledAgents[profile.subagents.mode]);
+    this.tools?.setAgents?.(profile.disabledAgents);
     this.subagents?.set(profile.subagents);
-  }
-
-  /**
-   * 原生子代理的默认模型 / 强度。API 账号配了模型映射且映射表里没有选中的别名（第三方网关不认 Claude 原名）时不补 model。
-   * 设了 CLAUDE_CODE_EFFORT_LEVEL 时 CLI 全局锁定强度，Agent 工具没有 effort 参数，也不补。
-   */
-  private agentDefaults(sessionId: string, accountDir: string | null | undefined): AgentDefaults | null {
-    if (!this.subagents && !this.customProfiles) return null;
-    const cfg = this.profileOf(sessionId).subagents;
-    const map = readEffectiveApiConfig(accountDir)?.models;
-    const canUseModel = (m: ModelAlias): boolean => !(map && hasModelMapping(map) && !map.alias?.[m]);
-    const canUseEffort = !process.env.CLAUDE_CODE_EFFORT_LEVEL;
-    let agents: Record<string, { model?: string; effort?: string }> | undefined;
-    if (cfg.native.agents) {
-      const out: Record<string, { model?: string; effort?: string }> = {};
-      for (const [name, ov] of Object.entries(cfg.native.agents)) {
-        const m = ov.model && canUseModel(ov.model) ? ov.model : undefined;
-        const e = ov.effort && canUseEffort ? ov.effort : undefined;
-        if (m || e) out[name] = { ...(m ? { model: m } : {}), ...(e ? { effort: e } : {}) };
-      }
-      if (Object.keys(out).length > 0) agents = out;
-    }
-    return {
-      native: {
-        ...(canUseModel(cfg.native.model) ? { model: cfg.native.model } : {}),
-        ...(canUseEffort ? { effort: cfg.native.effort } : {}),
-        ...(agents ? { agents } : {}),
-      },
-    };
   }
 
   /** 会话内存中活跃委派表的实时状态快照（不触盘、不建表；无则返回空数组） */
@@ -3751,7 +3718,7 @@ export class Manager {
           }
         : {}),
       account,
-      agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents.delegate },
+      agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents },
       readOnly: (savedCfg?.permissionMode ?? 'auto') === 'plan',
     };
   }
@@ -3853,7 +3820,7 @@ export class Manager {
     const runner = this.runners.get(id);
     const engine = runner?.engine ?? this.engineIdOf(id);
     const disabledTools = this.denyForSession(id, profile, engine);
-    const disabledAgents = profile.disabledAgents.delegate ?? [];
+    const disabledAgents = profile.disabledAgents;
     if (engine !== 'claude') {
       const cwd = runner?.cwd ?? this.cwdOf.get(id);
       return bridgePromptParts({
@@ -3865,13 +3832,12 @@ export class Manager {
         peer: this.peerPromptOf(id), caveman: this.cavemanLevel?.() ?? null,
       });
     }
-    const { effective } = this.effectiveSubagentOf(profile);
     return assembleMainPrompt({
       planMode: !disabledTools.includes('EnterPlanMode'),
       intentTools: true,
-      delegate: effective === 'delegate'
-        ? { enabled: enabledDelegateCoreAgents(disabledAgents), template: guidanceTemplate() }
-        : null,
+      delegate: disabledTools.includes(DELEGATE_TOOL_NAME)
+        ? null
+        : { enabled: enabledDelegateCoreAgents(disabledAgents), template: guidanceTemplate() },
       global: readGlobalInjection('main'),
       caveman: this.cavemanLevel?.() ?? null,
       peer: this.peerPromptOf(id),
@@ -4121,9 +4087,8 @@ export class Manager {
       ...(this.delegateAccounts !== undefined ? { delegateAccounts: this.delegateAccounts } : {}),
       ...(this.delegateDefaultAccounts !== undefined ? { delegateDefaultAccounts: this.delegateDefaultAccounts } : {}),
       ...(this.accountMaxRuns !== undefined ? { accountMaxRuns: this.accountMaxRuns } : {}),
-      disabledAgents: (mode) => this.profileOf(id).disabledAgents[mode],
+      disabledAgents: () => this.profileOf(id).disabledAgents,
       subagents: () => this.profileOf(id).subagents,
-      ...(this.subagents || this.customProfiles ? { agentDefaults: () => this.agentDefaults(id, account?.dir) } : {}),
       profileId: () => this.profileIdOf(id),
       advisor: this.advisorFor(id),
       announced: {
@@ -4528,7 +4493,8 @@ export class Manager {
   }
 
   /**
-   * 该会话实际下发的 permissions.deny：按引擎过滤后的停用工具，加上 Claude 原生关闭的智能体与 CodeBuddy 网关主会话的 WebSearch。
+   * 该会话实际下发的 permissions.deny：按引擎过滤后的停用工具，加上 CodeBuddy 网关主会话的 WebSearch。
+   * delegate 在通用工具表中锁定，但旧快照显式停用它时仍需生效（固定委派侧，不回退原生）。
    * CodeBuddy 网关不支持服务端 WebSearch（请求里会原样回一段伪装的 web_search 文本，没有任何结果），
    * 停用它让模型改用 WebFetch，而不是「看起来搜过其实没搜」。
    */
@@ -4537,13 +4503,10 @@ export class Manager {
     const engine = engineOverride ?? this.runners.get(sessionId)?.engine ?? this.engineIdOf(sessionId);
     const known = this.knownToolsSetForSession(sessionId, engine);
     const tools = filterDisabledToolsForEngine(prof.disabledTools, engine, known);
-    // delegate 在通用工具表中锁定，但旧快照显式停用它时，Claude 仍须据此退回 native。
-    if (engine === 'claude' && prof.disabledTools.includes(DELEGATE_TOOL_NAME) && !tools.includes(DELEGATE_TOOL_NAME)) {
+    if (prof.disabledTools.includes(DELEGATE_TOOL_NAME) && !tools.includes(DELEGATE_TOOL_NAME)) {
       tools.push(DELEGATE_TOOL_NAME);
     }
-    const list = engine === 'claude'
-      ? [...tools, ...prof.disabledAgents.native.map((a) => `Agent(${a})`)]
-      : [...tools];
+    const list = [...tools];
     if (engine === 'claude' && !list.includes('WebSearch') && this.isCodeBuddySession(sessionId)) list.push('WebSearch');
     return list;
   }
@@ -4620,15 +4583,12 @@ export class Manager {
     const desc = this.descriptions(r, init, disk);
     const cur = this.profiles.current();
     const sessionProfileId = this.profileIdOf(r.sessionId);
-    const sessionProfile = this.profiles.get(sessionProfileId);
     const hasTools = !!(this.tools || this.customProfiles);
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
-    const hasSubagents = !!(this.subagents || this.customProfiles);
     this.seedSeenSkills(r, disk, synced, eff);
     const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
     const newSkills = this.skills ? this.newSkillNames(r.sessionId, r.cwd, this.skills.get(), disk ?? []) : null;
     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
-    const runningMode = hasSubagents ? r.runningSubagent(this.denyForSession(r.sessionId, sessionProfile, engine)) : null;
     const observedTools = init?.tools?.length ? init.tools : this.cachedInitTools(r.sessionId, engine, model);
     const resolvedTools = engine === 'claude'
       ? (this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null)
@@ -4649,11 +4609,7 @@ export class Manager {
       newSkills,
       mcpStatus: mcp,
       disabledTools,
-      disabledAgents: hasAgents
-        ? { native: [...cur.profile.disabledAgents.native], delegate: [...cur.profile.disabledAgents.delegate] }
-        : null,
-      sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
-      nativeAgents: runningMode !== null ? runningMode === 'native' : null,
+      disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,
       tools: resolvedTools,
       slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
@@ -4949,10 +4905,8 @@ export class Manager {
     } catch { /* ignore */ }
     const cur = this.profiles.current();
     const sessionProfileId = this.profileIdOf(id);
-    const sessionProfile = this.profiles.get(sessionProfileId);
     const hasTools = !!(this.tools || this.customProfiles);
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
-    const hasSubagents = !!(this.subagents || this.customProfiles);
     const modes = this.skills ? this.skillModes(id, cwd) : null;
     const newSkills = this.skills ? this.newSkillNames(id, cwd, this.skills.get(), disk ?? []) : null;
     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
@@ -4960,7 +4914,6 @@ export class Manager {
     const resolvedTools = this.resolveEngineTools(engine, model, observedTools);
     const knownSet = new Set(resolvedTools);
     const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
-    const runningMode = hasSubagents ? this.effectiveSubagentOf(sessionProfile).effective : null;
     const usage = toContextUsage(cachedRaw, Date.now(), {
       engine,
       initSkills: this.initSkills.get(id) ?? this.initSkillsByCwd.get(cwd) ?? null,
@@ -4971,11 +4924,7 @@ export class Manager {
       hiddenBases: modes ? [...this.activeOverlapBases(modes)] : null,
       newSkills,
       disabledTools,
-      disabledAgents: hasAgents
-        ? { native: [...cur.profile.disabledAgents.native], delegate: [...cur.profile.disabledAgents.delegate] }
-        : null,
-      sessionDisabledAgents: runningMode !== null ? [...sessionProfile.disabledAgents[runningMode]] : null,
-      nativeAgents: runningMode !== null ? runningMode === 'native' : null,
+      disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,
       tools: resolvedTools,
       slashCommands: this.initSlash.get(id) ?? this.initSlashByCwd.get(cwd) ?? null,
       compactWindow: this.compactWindow?.get() ?? null,
@@ -5140,21 +5089,31 @@ export class Manager {
       if (!patch.agents || typeof patch.agents !== 'object' || Array.isArray(patch.agents)) {
         throw new HttpError(400, 'agents 不合法');
       }
-      const agents: Partial<Record<SubagentMode, Record<string, boolean>>> = {};
-      for (const [mode, toggles] of Object.entries(patch.agents)) {
-        if (!(SUBAGENT_MODES as readonly string[]).includes(mode)) {
-          throw new HttpError(400, 'mode 不合法');
+      const entries = Object.entries(patch.agents as Record<string, unknown>);
+      const agents: Record<string, boolean> = {};
+      if (entries.every(([, v]) => typeof v === 'boolean')) {
+        for (const [name, enabled] of entries) {
+          if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
+          agents[name] = enabled as boolean;
         }
-        if (!toggles || typeof toggles !== 'object' || Array.isArray(toggles)) {
+      } else {
+        // 兼容旧客户端 { delegate: {...}, native: {...} }：只应用 delegate 部分，native 部分忽略
+        if (!entries.every(([k]) => k === 'delegate' || k === 'native')) {
           throw new HttpError(400, 'agents 不合法');
         }
-        const modeAgents: Record<string, boolean> = {};
-        for (const [name, enabled] of Object.entries(toggles)) {
-          if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
-          if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
-          modeAgents[name] = enabled;
+        for (const [, toggles] of entries) {
+          if (!toggles || typeof toggles !== 'object' || Array.isArray(toggles)) {
+            throw new HttpError(400, 'agents 不合法');
+          }
         }
-        agents[mode as SubagentMode] = modeAgents;
+        const delegateToggles = (patch.agents as { delegate?: Record<string, unknown> }).delegate;
+        if (delegateToggles) {
+          for (const [name, enabled] of Object.entries(delegateToggles)) {
+            if (!AGENT_NAME_RE.test(name)) throw new HttpError(400, '智能体名不合法');
+            if (typeof enabled !== 'boolean') throw new HttpError(400, 'enabled 不合法');
+            agents[name] = enabled;
+          }
+        }
       }
       clean.agents = agents;
     }
@@ -5245,20 +5204,6 @@ export class Manager {
     };
   }
 
-  /** 按给定快照计算实际生效的子代理模式与退回原因 */
-  private effectiveSubagentOf(profile: ToolProfile, deps: RouteDeps = this.routeDeps()): { effective: SubagentMode; fallbackReason?: string } {
-    const config = profile.subagents;
-    if (config.mode !== 'delegate') return { effective: 'native' };
-    if (profile.disabledTools.includes(DELEGATE_TOOL_NAME)) {
-      return { effective: 'native', fallbackReason: '委派工具已在工具面板停用' };
-    }
-    const avail = delegateAvailability(config, deps);
-    if (!avail.ok) {
-      return { effective: 'native', fallbackReason: avail.reason ?? '默认委派账号不可用' };
-    }
-    return { effective: 'delegate' };
-  }
-
   /** 是否存在任意存活进程仍在用旧快照 */
   private hasStaleRunner(): boolean {
     const curId = this.profiles.current().id;
@@ -5289,7 +5234,7 @@ export class Manager {
     apply: ToolProfileApply,
     sessionId?: string,
     cwd?: string,
-  ): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: Record<SubagentMode, string[]> }> {
+  ): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: string[] }> {
     if (apply !== 'new' && apply !== 'live' && apply !== 'session') {
       throw new HttpError(400, 'apply 只能是 new、live 或 session');
     }
@@ -5297,7 +5242,7 @@ export class Manager {
       throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
     }
     const clean = this.validateToolProfilePatch(patch);
-    const run = async (): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: Record<SubagentMode, string[]> }> => {
+    const run = async (): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: string[] }> => {
       const hadStale = this.hasStaleRunner();
       // 记录提交前每个存活 runner 的生效快照，用于精确判断是否需要 liveApply
       const prevRunnerProfiles = new Map<string, ToolProfile>();
@@ -5336,8 +5281,7 @@ export class Manager {
           const nextDeny = this.denyForSession(r.sessionId, current, r.engine);
           const effectiveUnchanged =
             sameStringSet(prevDeny, nextDeny) &&
-            sameStringSet(prevProf.disabledAgents.native, current.disabledAgents.native) &&
-            sameStringSet(prevProf.disabledAgents.delegate, current.disabledAgents.delegate) &&
+            sameStringSet(prevProf.disabledAgents, current.disabledAgents) &&
             JSON.stringify(prevProf.subagents) === JSON.stringify(current.subagents);
           if (effectiveUnchanged) {
             r.profileId = newId;
@@ -5350,11 +5294,6 @@ export class Manager {
       // 刷新有订阅者的会话上下文（有存活进程重采，无进程直接改缓存）
       const hasTools = !!(this.tools || this.customProfiles);
       const hasAgents = !!(this.tools?.agents || this.customProfiles);
-      const hasSubagents = !!(this.subagents || this.customProfiles);
-      const cloneDisabledAgents = (m: Record<SubagentMode, readonly string[]>): Record<SubagentMode, string[]> => ({
-        native: [...m.native],
-        delegate: [...m.delegate],
-      });
       for (const r of this.runners.values()) {
         if (r.alive && this.hasSubscribers(r.sessionId)) {
           void this.fetchContext(r).catch(() => {});
@@ -5363,14 +5302,12 @@ export class Manager {
       for (const [id, usage] of this.contextCache) {
         if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
         const pid = this.profileIdOf(id);
-        const prof = this.profiles.get(pid);
         const eng = this.engineIdOf(id);
         const filteredDisabled = filterDisabledToolsForEngine(current.disabledTools, eng, usage.tools ? new Set(usage.tools) : undefined);
         const next: ContextUsage = {
           ...usage,
           ...(hasTools ? { disabledTools: filteredDisabled } : {}),
-          ...(hasAgents ? { disabledAgents: cloneDisabledAgents(current.disabledAgents) } : {}),
-          ...(hasSubagents ? { nativeAgents: this.effectiveSubagentOf(prof).effective === 'native' } : {}),
+          ...(hasAgents ? { disabledAgents: [...current.disabledAgents] } : {}),
           ...(usage.toolCatalog
             ? {
                 toolCatalog: buildToolCatalog({
@@ -5398,7 +5335,7 @@ export class Manager {
       return {
         state: await this.subagentStateAsync(cwd, sessionId),
         disabledTools: [...current.disabledTools],
-        disabledAgents: cloneDisabledAgents(current.disabledAgents),
+        disabledAgents: [...current.disabledAgents],
       };
     };
     const next = this.denyChain.then(run, run);
@@ -5424,18 +5361,22 @@ export class Manager {
   }
 
   /**
-   * 开启 / 关闭一个智能体（按模式分开，等价于 applyToolProfile(..., 'live')）。
+   * 开启 / 关闭一个委派角色（等价于 applyToolProfile(..., 'live')）。
    */
-  async setAgentEnabled(mode: SubagentMode, name: string, enabled: boolean): Promise<Record<SubagentMode, string[]>> {
+  async setAgentEnabled(name: string, enabled: boolean): Promise<string[]> {
     if ((!this.tools?.agents || !this.tools.setAgents) && !this.customProfiles) throw new HttpError(500, '未启用智能体设置');
-    if (!(SUBAGENT_MODES as readonly string[]).includes(mode)) throw new HttpError(400, 'mode 不合法');
     const cur = this.profiles.current().profile.disabledAgents;
-    const has = cur[mode].includes(name);
+    const has = cur.includes(name);
     if (enabled === !has && !this.hasStaleRunner()) {
-      return { native: [...cur.native], delegate: [...cur.delegate] };
+      return [...cur];
     }
-    const res = await this.applyToolProfile({ agents: { [mode]: { [name]: enabled } } }, 'live');
+    const res = await this.applyToolProfile({ agents: { [name]: enabled } }, 'live');
     return res.disabledAgents;
+  }
+
+  /** 当前全局生效的已关闭委派角色名单（副本） */
+  currentDisabledAgents(): string[] {
+    return [...this.profiles.current().profile.disabledAgents];
   }
 
   private buildSubagentState(agents: ReturnType<typeof toSubagentTypeInfo>[], sessionId?: string | null): SubagentState {
@@ -5443,7 +5384,6 @@ export class Manager {
     const config = cur.profile.subagents;
     const allAccounts = this.delegateAccounts ? this.delegateAccounts() : null;
     const deps = this.snapshotRouteDeps(allAccounts);
-    const { effective, fallbackReason } = this.effectiveSubagentOf(cur.profile, deps);
     const rawAccounts = (allAccounts ?? []).filter((a) => {
       const b = deps.backendFor(a.backend);
       if (!b) return false;
@@ -5462,20 +5402,15 @@ export class Manager {
     const accounts: SubagentAccountOption[] = rawAccounts.map((a) =>
       defaultAccounts[a.group] === a.id ? { ...a, delegateDefault: true } : a,
     );
-    const disabledAgents: Record<SubagentMode, string[]> = {
-      native: [...cur.profile.disabledAgents.native],
-      delegate: [...cur.profile.disabledAgents.delegate],
-    };
+    const disabledAgents = [...cur.profile.disabledAgents];
     const sessionStale = typeof sessionId === 'string' && sessionId.length > 0 && this.profileIdOf(sessionId) !== cur.id;
     return {
       config: structuredClone(config),
       ...(sessionStale ? { sessionStale: true } : {}),
-      effective,
       accounts,
       defaultAccounts,
-      routeFallbacks: config.mode === 'delegate' ? routeFallbacks(config, deps) : {},
+      routeFallbacks: routeFallbacks(config, deps),
       routeStatus: routeStatus(config, deps),
-      ...(fallbackReason ? { fallbackReason } : {}),
       agents,
       disabledAgents,
     };
@@ -5539,9 +5474,9 @@ export class Manager {
     return res.state;
   }
 
-  /** 完整的 permissions.deny：停用的工具 + 原生模式关闭的智能体（Agent(名字)） */
+  /** 完整的 permissions.deny：停用的工具（原生子代理由固定委派规则在启动/运行时补齐） */
   private denyList(profile: ToolProfile = this.profiles.current().profile): string[] {
-    return [...profile.disabledTools, ...profile.disabledAgents.native.map((a) => `Agent(${a})`)];
+    return [...profile.disabledTools];
   }
 
   /**

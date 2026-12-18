@@ -9,8 +9,8 @@ paths:
 ## 概要
 - 按执行账号的 models_cache.json 和当前模型推断 MCP 默认加载策略，支持搜索或 code_mode_only 时按需访问。缓存缺失时不分类。模型信息不能证明具体工具已加载，不标 loaded。
 
-- createCodexEngine 为每个会话创建独立 CodexProc。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
-- runningSubagent 固定返回 delegate。initInfo 和 turnStart 共用 sessionInfo。工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 经 `unwrapShellCommand` 保留识别出的 `PowerShell`/`Cmd`/`Bash` 展示名（`rawTool` 仍为 `exec_command`），`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（engine/codex/events.ts:35-40、engine/kit/catalog.ts:86-137、engine/kit/toolNames.ts:75-99）。
+- createCodexEngine 为每个会话创建独立 CodexProc。最低支持 Codex 0.145.0，探测到 0.144.x 在创建进程前直接提示升级（不再拼可运行但暴露原生子代理的弱参数）。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份，并固定带主会话原生子代理禁用参数（`codexNativeSubagentArgs` 按版本分层：支持的 >= 0.145.0 版本都传 `-c features.multi_agent_v2=false`、线程上限 1 与 `-c agents.enabled=false`；`-c features.multi_agent_v2.disable_native_tools=true` 仅在 >= 0.163.0 传；未知版本按全量参数处理）；保留原来的 `-c tools.experimental_request_user_input.enabled=false` 策略，主会话通过 Cosyee 桥的 AskUserQuestion 提问，不开放原生 request_user_input。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。
+- initInfo 和 turnStart 共用 sessionInfo。工具目录按模型区分原生工具差异（`staticEngineTools` 中 `gpt-5.5` 含 `apply_patch`，`gpt-5.4` 等不含），维持 `-c features.hooks=false`、`skills.include_instructions=false` 等禁用项；`fileChange` 映射到 Write 或 Edit，`webSearch` 映射到 WebSearch 或 WebFetch，`commandExecution` 经 `unwrapShellCommand` 保留识别出的 `PowerShell`/`Cmd`/`Bash` 展示名（`rawTool` 仍为 `exec_command`），`imageView` 独立映射到 `view_image`（不再折叠进 Read）并作为原生必需工具锁定（engine/codex/events.ts:35-40、engine/kit/catalog.ts:86-137、engine/kit/toolNames.ts:75-99）。
 - CodexEvents 把通知交给 CcShaper。system init 和 result 仅实时发送，TranscriptStore 与 Agy、Pi 共用落盘规则。CodexUsageAdapter 单独向账本报告用量。get_context_usage 取最近一次 last.totalTokens 和 modelContextWindow，缺数据时返回空对象。
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 account/rateLimits/read。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
@@ -23,6 +23,8 @@ paths:
 
 ## 踩坑
 
+- Codex 0.179.0 离线 `debug prompt-input` 实测：模型目录的 `multi_agent_version` 会把部分模型切到 v1/v2 并通过 `spawn_agent` 等暴露原生子代理；只传 `features.multi_agent=false` 或 `multi_agent_v2.max_concurrent_threads_per_session=1` 都仍能看到原生工具。主会话和委派 Codex 都补 `features.multi_agent_v2=false`、`agents.enabled=false`（官方禁用多代理工具）与 `features.multi_agent_v2.disable_native_tools=true`，并保留线程上限 1 兜底；`agents.enabled=false` 只关多代理工具，`apply_patch`、shell 等保持可用，主会话仍按原策略关闭原生 `request_user_input`。用户 config.toml 显式打开 `multi_agent_v2`/`agents.enabled` 时 CLI `-c`（禁用参数放在参数末尾）仍能压住。
+- Codex 0.144.0 隔离目录离线实测：`agents.enabled=false` 会被当成 `[agents]` 角色表项（AgentRoleToml）导致启动失败，`features.multi_agent_v2.disable_native_tools=true` 也会触发 FeatureToml 解析失败；只传 `features.multi_agent_v2=false` 与线程上限 1 时仍显示 `spawn_agent` 等原生工具，无法保证关闭。因此最低支持版本提升到 0.145.0：主会话与委派池/可用性检查对 0.144.x 都在创建会话前返回升级提示，不再为该版本拼弱参数。`agents.enabled` 自 0.145.0 起存在，`disable_native_tools` 自 0.163.0 起存在（GitHub 标签源码与隔离二进制实测），0.145–0.162.x 用 `agents.enabled=false`，>=0.163.0 再加 `disable_native_tools=true`；未知版本按全量参数启动（不放开原生子代理）。CodexPool 不依赖调用方传 versionOf：默认按 execPath 缓存调用 `--version`（脚本包装器按 node 跑）并复用已有版本探测；额外参数排在固定功能参数之前，防止用户额外参数覆盖禁用项。
 - Codex 0.177.3 在 untrusted 下会用 mcpServer/elicitation/request 审批未注解的 MCP 工具，decline 会导致 user rejected MCP tool call。仅给 cosyee 桥设置 default_tools_approval_mode = "approve"，由宿主 tools/call 执行权限检查。普通 elicitation 仍拒绝。
 - thread/fork 会加载新线程并占用写锁，thread/unsubscribe 有卸载宽限期。独立 app-server 按源 threadId 从磁盘分支，等进程退出再返回新 ID，避免立即恢复报 active writer。
 

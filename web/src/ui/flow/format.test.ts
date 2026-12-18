@@ -43,10 +43,8 @@ const baseTurn: Turn = {
 
 describe('子代理的模型 / 思考等级', () => {
   const run = (o: Partial<SubagentRun> = {}): SubagentRun => ({ toolUseId: 't', title: '', status: 'running', turn: baseTurn, ...o });
-  it('实际值优先，缺的按类型用设置补；fork 不补；支持原生覆盖与委派按类型路线', () => {
+  it('实际值优先；委派路线只按服务端上报的实际路线显示，不读当前设置', () => {
     const agyCfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: 'haiku', effort: 'low' } } },
       delegate: {
         default: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low' },
         agents: {
@@ -55,20 +53,10 @@ describe('子代理的模型 / 思考等级', () => {
         },
       },
     };
-    // 原生 Agent 工具调用：优先用 native.agents[type]，否则 native 默认
-    expect(runParams(run(), agyCfg)).toEqual({ model: 'sonnet', effort: 'medium' });
-    expect(runParams(run({ subagentType: 'Explore' }), agyCfg)).toEqual({ model: 'haiku', effort: 'low' });
-    expect(runParams(run({ model: 'opus', effort: 'max' }), agyCfg)).toEqual({ model: 'opus', effort: 'max' });
+    // 历史非委派调用：只显示 run 自身的值，不再用当前设置兜底
+    expect(runParams(run(), agyCfg)).toEqual({});
     expect(runParams(run({ subagentType: 'fork' }), agyCfg)).toEqual({});
-    // 原生：类型单独配置优先于默认值，没配的字段回落到默认
-    const nativeOvCfg: SubagentConfig = {
-      ...DEFAULT_SUBAGENTS,
-      native: { model: 'sonnet', effort: 'high', agents: { Explore: { model: null, effort: 'medium' }, 'general-purpose': { model: 'opus', effort: null } } },
-    };
-    expect(runParams(run({ subagentType: 'Explore' }), nativeOvCfg)).toEqual({ model: 'sonnet', effort: 'medium' });
-    expect(runParams(run(), nativeOvCfg)).toEqual({ model: 'opus', effort: 'high' });
-    expect(runParams(run({ subagentType: 'Plan' }), nativeOvCfg)).toEqual({ model: 'sonnet', effort: 'high' });
-    expect(runParams(run({ subagentType: 'Explore', effort: 'low' }), nativeOvCfg)).toEqual({ model: 'sonnet', effort: 'low' });
+    expect(runParams(run({ model: 'opus', effort: 'max' }), agyCfg)).toEqual({ model: 'opus', effort: 'max' });
     // 委派任务无 route 时一律不读当前设置，只返回 run 自身的 model / effort
     expect(runParams(run({ delegate: true, subagentType: 'Explore' }), agyCfg)).toEqual({});
     expect(runParams(run({ delegate: true, subagentType: 'Explore', model: 'orch' }), agyCfg)).toEqual({ model: 'orch' });
@@ -78,8 +66,6 @@ describe('子代理的模型 / 思考等级', () => {
     expect(runParams(run({ delegate: true, subagentType: 'Explore' }), DEFAULT_SUBAGENTS)).toEqual({});
     // 委派路线使用 codex 后端与 DelegateEffort：无 route 时同样不拿 codexCfg 兜底
     const codexCfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'minimal' },
       },
@@ -96,7 +82,7 @@ describe('子代理的模型 / 思考等级', () => {
       { backend: 'codex', id: 'default', label: '新账号', group: 'codex' },
     ] as SubagentAccountOption[];
     expect(resolveSubagentAccountText({ run: run({ delegate: true, route }), subagents: codexCfg, subagentAccounts: accounts })).toBe('旧账号 (CodeBuddy)');
-    expect(resolveSubagentAccountText({ run: run({ delegate: true }), subagents: codexCfg, subagentAccounts: accounts })).toBe('委派账号');
+    expect(resolveSubagentAccountText({ run: run({ delegate: true }), subagents: codexCfg, subagentAccounts: accounts })).toBe('子代理');
     expect(effortText('medium')).toBe('思考 中等');
     expect(effortText('none')).toBe('思考 关闭');
     expect(effortText('minimal')).toBe('思考 极低');

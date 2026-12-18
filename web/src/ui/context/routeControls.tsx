@@ -532,7 +532,7 @@ export function switchRouteGroup(
 export interface RouteCardsProps {
   /** 控件可访问名称前缀（默认路线 / 代理类型名 / 辅助能力名） */
   label: string;
-  /** 主类型下拉的可访问名称前缀（如「默认委派」「Plan 」「翻译」），接「账号类型 / 模型 / 思考强度」 */
+  /** 主类型下拉的可访问名称前缀（如「默认路线」「Plan 」「翻译」），接「账号类型 / 模型 / 思考强度」 */
   mainPrefix: string;
   route: SubagentRoute;
   accounts: readonly SubagentAccountOption[];

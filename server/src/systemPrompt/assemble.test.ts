@@ -78,7 +78,7 @@ describe('assembleMainPrompt', () => {
     );
   });
 
-  it.each([true, false])('native 全文保留小改免计划且不含委派规则，intentTools=%s', intentTools => {
+  it.each([true, false])('未启用委派时全文保留小改免计划且不含委派规则，intentTools=%s', intentTools => {
     const text = joinPromptSegments(assembleMainPrompt({
       engine: 'claude', planMode: true, intentTools, delegate: null,
       global: '', caveman: null, peer: '', report: '',

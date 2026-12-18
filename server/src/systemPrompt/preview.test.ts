@@ -24,9 +24,9 @@ import {
 } from './preview.js';
 
 describe('mainPromptPreview', () => {
-  function fixture(engine: string, disabledTools: string[], available = true, mode = 'delegate') {
-    const subagents = { mode, delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
-    const disabledAgents = { delegate: ['verify'], native: [] };
+  function fixture(engine: string, disabledTools: string[], available = true) {
+    const subagents = { delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
+    const disabledAgents = ['verify'];
     const delegateBackends = { claude: { id: 'claude', available: () => available } };
     const manager = new Manager({
       skills: { get: () => ({ 'preview-sample': 'on' }) },
@@ -35,7 +35,7 @@ describe('mainPromptPreview', () => {
     } as never);
     const init = {
       sessionId: 'test', config: { model: 'sonnet', effort: 'medium' }, hooks: {}, isNew: true,
-      delegateBackends, subagents: () => subagents, disabledAgents: () => disabledAgents.delegate,
+      delegateBackends, subagents: () => subagents, disabledAgents: () => disabledAgents,
       flagSettings: () => manager['toolFlagSettings']('test'),
     } as unknown as RunnerInit;
     const preview = () => mainPromptPreview({ appPromptParts: id => manager.appPromptParts(id) }, 'test').segments;
@@ -43,15 +43,14 @@ describe('mainPromptPreview', () => {
   }
 
   it.each([
-    ['delegate', true, false, true],
-    ['delegate', true, true, false],
-    ['delegate', false, false, false],
-    ['native', true, false, false],
-  ] as const)('Claude 模式 %s、可用 %s、停用 %s 与启动参数一致', (mode, available, disabled, expected) => {
+    [true, false, true],
+    [true, true, false],
+    [false, false, true],
+  ] as const)('Claude 可用 %s、停用 delegate 工具 %s 与启动参数一致', (available, disabled, expected) => {
     const deny = disabled ? ['mcp__cosyee__delegate'] : [];
-    const { init, preview } = fixture('claude', deny, available, mode);
+    const { init, preview } = fixture('claude', deny, available);
     const runner = new Runner({ ...init, cwd: process.cwd(), claudePath: 'claude.exe' });
-    // 走完 Runner.start 的模式选择和参数构造，在创建子进程前截获实参。
+    // 走完 Runner.start 的工具禁用与参数构造，在创建子进程前截获实参。
     let args: string[] = [];
     const spawn = vi.spyOn(bin, 'spawnSpec').mockImplementation((_, argv) => {
       args = argv;
@@ -65,12 +64,13 @@ describe('mainPromptPreview', () => {
       spawn.mockRestore();
     }
     const settings = JSON.parse(args[args.indexOf('--settings') + 1]!);
-    expect(new Set(settings.permissions.deny)).toEqual(new Set(expected ? NATIVE_SUBAGENT_TOOLS : DELEGATE_TOOL_NAMES));
+    expect(new Set(settings.permissions.deny)).toEqual(
+      new Set([...NATIVE_SUBAGENT_TOOLS, ...(disabled ? DELEGATE_TOOL_NAMES : [])]),
+    );
     const segments = preview();
     expect(segments.filter(s => s.id === 'main:delegate')).toHaveLength(expected ? 1 : 0);
     const text = args[args.indexOf('--append-system-prompt') + 1]!;
     expect(joinPromptSegments(segments)).toBe(text);
-    if (!expected) expect(text).not.toContain('委派规则仍适用');
   });
 
   it.each(['auto', 'plan', undefined] as const)('agy 从 %s 切换权限后预览仍按启动权限拼装', permissionMode => {
@@ -101,7 +101,7 @@ describe('mainPromptPreview', () => {
       const project = path.join(cwd, 'project');
       fs.mkdirSync(project);
       fs.writeFileSync(path.join(project, 'CLAUDE.md'), '项目指令');
-      const { manager, init, preview } = fixture(engine, [], false, 'native');
+      const { manager, init, preview } = fixture(engine, [], false);
       const skill = path.join(project, '.claude', 'skills', 'preview-sample');
       fs.mkdirSync(skill, { recursive: true });
       fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\ndescription: 测试技能\n---\n正文');
@@ -206,7 +206,7 @@ describe('mainPromptPreview', () => {
       expect(tool.target).toBe(`tool:${tool.name}`);
     }
     for (const name of ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']) {
-      expect(preview.tools.find((t) => t.name === name)?.condition).toBe('委派模式启用时');
+      expect(preview.tools.find((t) => t.name === name)?.condition).toBe('委派工具启用时');
     }
     for (const name of ['request_compaction', 'session_send', 'confirm_intent', 'record_decision']) {
       expect(preview.tools.find((t) => t.name === name)?.condition).toBeUndefined();

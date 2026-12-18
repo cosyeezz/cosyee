@@ -63,7 +63,7 @@ export class PiBridge {
       bootProfile: opts.bootProfile,
       profile: () => ({
         disabledTools: engine.effectiveDisabled(),
-        disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
+        disabledAgents: [...(init.disabledAgents?.() ?? [])],
       }),
       extra: [
         { def: SESSION_SEND_TOOL, call: async args => {
@@ -162,8 +162,7 @@ export class PiBridge {
       }
       if (/^(?:subagent|invoke_subagent|define_subagent)$/i.test(tool.name)) return 'Use mcp__cosyee__delegate.';
       return planReason(engine.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-        mode: 'delegate', deny: effectiveDisabled, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
-        delegatePromptSent: true,
+        deny: effectiveDisabled, disabledAgents: [...(init.disabledAgents?.() ?? [])],
       });
     }
     if (!this.mcp || !['tools/list', 'tools/call'].includes(method)) throw new Error('Unknown request');

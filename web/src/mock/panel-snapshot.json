@@ -166,8 +166,6 @@
   ],
   "subagents": {
     "config": {
-      "mode": "delegate",
-      "native": { "default": { "model": null, "effort": null }, "agents": { "Explore": { "model": "haiku", "effort": "low" } } },
       "delegate": {
         "default": { "backend": "claude", "group": "claude", "model": null, "effort": null },
         "agents": {
@@ -176,7 +174,6 @@
         }
       }
     },
-    "effective": "delegate",
     "accounts": [
       { "backend": "claude", "id": "default", "label": "主账号", "group": "claude" },
       { "backend": "claude", "id": "api-1", "label": "官方 API", "group": "api" },
@@ -192,7 +189,7 @@
       { "name": "code-reviewer", "description": "按团队规范审查变更与边界条件。", "source": "projectSettings", "model": "opus", "effort": "high" },
       { "name": "security-audit", "description": "扫描敏感信息与权限问题。", "source": "plugin", "readOnly": true }
     ],
-    "disabledAgents": { "native": ["security-audit"], "delegate": ["security-audit"] }
+    "disabledAgents": ["security-audit"]
   },
   "evolve": {
     "enabled": true,

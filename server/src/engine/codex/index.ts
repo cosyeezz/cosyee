@@ -1,7 +1,7 @@
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { randomUUID } from 'node:crypto';
 import { scheduler } from '../../scheduler/index.js';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -15,8 +15,14 @@ import { killTree, killTreeSync } from '../../claude/bin.js';
 import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
-import { autoCompactConfigParam, CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
-import { MIN_CODEX_VERSION, N, SR, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
+import {
+  autoCompactConfigParam,
+  CodexProc,
+  CODEX_DELEGATE_DISABLED_FEATURES,
+  codexNativeSubagentArgs,
+  codexVersionTooOldMessage,
+} from '../../delegate/codexAppServer.js';
+import { MIN_CODEX_VERSION, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { baseClaudeHome } from '../../paths.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
@@ -54,6 +60,19 @@ const extraArgs = [
   'features.hooks', 'skills.include_instructions', 'skills.bundled.enabled',
   'tools.experimental_request_user_input.enabled', ...CODEX_DELEGATE_DISABLED_FEATURES.map(f => 'features.' + f),
 ].flatMap(key => ['-c', key + '=false']);
+
+/** 主会话脚本包装器按 node 探测版本；普通 exe 走 probeCodexVersion。失败返回 null，按不放开原生子代理处理。 */
+function probeScriptCodexVersion(execPath: string): string | null {
+  try {
+    const r = spawnSync(process.execPath, [execPath, '--version'], {
+      env: process.env, encoding: 'utf8', timeout: 8000, windowsHide: true,
+    });
+    if (r.error || r.status !== 0) return null;
+    return parseCodexVersion(String(r.stdout ?? ''));
+  } catch {
+    return null;
+  }
+}
 
 const MCP_SERVER_ID_RE = /^[A-Za-z0-9_-]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -215,7 +234,6 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   get pid() { return this.proc?.pid; }
-  runningSubagent() { return 'delegate' as const; }
   currentDeny(): string[] { return [...this.rawDeny]; }
 
   private computeBootTools(model = this.currentModel): string[] {
@@ -291,7 +309,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const peerPrompt = this.options.peerPrompt?.() ?? '';
     const segments = bridgePromptParts({
       ...this.skills(), engine: 'codex', peer: peerPrompt, caveman: this.options.cavemanLevel?.() ?? null,
-      disabledTools: disabled, disabledAgents: this.options.disabledAgents?.('delegate') ?? [],
+      disabledTools: disabled, disabledAgents: this.options.disabledAgents?.() ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
@@ -300,7 +318,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private buildInputSources(): StartInputSource[] {
     return [
       { key: 'disabledTools', read: () => JSON.stringify(this.effectiveDisabledTools()) },
-      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.() ?? [])].sort()) },
       { key: 'prompt', read: () => this.renderPrompt() },
       { key: 'model', read: () => this.currentModel },
     ];
@@ -325,9 +343,10 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const info = resolveCodexInfo({ ...process.env, COSYEE_CODEX: codexPath });
     if (!info) throw new Error('找不到 Codex');
     const script = /\.[cm]?js$/i.test(info.execPath);
-    const version = script ? null : probeCodexVersion(info.execPath, process.env);
-    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error('Codex 版本过低，需要 ' + MIN_CODEX_VERSION);
-    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools)];
+    const version = script ? probeScriptCodexVersion(info.execPath) : probeCodexVersion(info.execPath, process.env);
+    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error(codexVersionTooOldMessage(version));
+    // 原生子代理禁用参数放最后，避免被前面的配置覆盖
+    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools), ...codexNativeSubagentArgs(version)];
     return new CodexProc(this.sessionId, info, this.cwd,
       { id: this.accountId ?? 'default', dir: accountDir }, 0, {
         textOnly: false, skipDelegateArgs: true, extraArgs: procArgs,

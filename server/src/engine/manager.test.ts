@@ -359,7 +359,6 @@ it('agy / pi / codex 上下文保留真实原生工具名、合并静态目录�
       cwd: root,
       engine: c.engine,
       caps: { controlRequests: [] },
-      runningSubagent: () => 'delegate' as const,
       initInfo: async () => ({ model: config.model, tools: c.raw, skills: [] }),
     } as never;
     const usage = await manager['fetchContext'](r);
@@ -475,7 +474,6 @@ it('跨引擎 live 广播隔离：停用仅属 pi 的 ls 不触发 agy/codex/cla
     liveChangedAt: 0,
     caps: { controlRequests: [] },
     config: { model: 'm', effort: 'low' as const },
-    runningSubagent: () => 'delegate' as const,
     liveApply: vi.fn(async function (this: any, deny: string[], pid: string) {
       this.liveDisabled = [...deny];
       this.profileId = pid;

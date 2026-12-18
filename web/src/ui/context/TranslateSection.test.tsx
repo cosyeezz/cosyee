@@ -73,7 +73,6 @@ async function mount(initial: AuxiliaryModelsState = mkAuxState(), accounts = sa
   const sub: SubSource = {
     state: {
       config: DEFAULT_SUBAGENTS,
-      effective: 'delegate',
       accounts,
       routeFallbacks: {},
     },

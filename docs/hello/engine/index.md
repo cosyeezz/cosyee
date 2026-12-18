@@ -2,5 +2,5 @@
 - 引擎绑定、nativeId、未知引擎配置旁路、session-engines.json、配置校验与恢复 → binding.md
 - Agy、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩 → agy.md
 - Pi、RPC、上下文用量、扩展、WS 代理、分支与压缩 → pi.md
-- Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接 → codex.md
+- Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用 → codex.md
 - 前端选引擎、新会话主代理与账号记忆、useEngineData、模型刷新与 caps 入口 → frontend.md

@@ -149,7 +149,7 @@ describe('agent 接口 /api/delegate/agent/*', () => {
       authToken: 'main-token',
       agentToken: AGENT,
       store,
-      manager: { notifySubagents: () => { notified++; }, subagentState: () => ({ config: {}, effective: 'native', accounts: [], routeFallbacks: {} }) },
+      manager: { notifySubagents: () => { notified++; }, subagentState: () => ({ config: { delegate: { default: null } }, accounts: [], routeFallbacks: {} }) },
       delegateVersions: async () => ({ codex: codexVersion, agy: null }),
     } as unknown as Parameters<typeof createHandler>[0]);
     const server = http.createServer((req, res) => void handler(req, res));

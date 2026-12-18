@@ -169,15 +169,15 @@ describe('UsageSection', () => {
     expect(crumbs1.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('子代理');
 
     const sources = [...el.querySelectorAll('.cz-ctx__usage-row.is-source')];
-    expect(sources.map((r) => r.querySelector('.cz-ctx__usage-name')?.textContent)).toEqual(['原生子代理', 'Antigravity等价']);
+    expect(sources.map((r) => r.querySelector('.cz-ctx__usage-name')?.textContent)).toEqual(['子代理', 'Antigravity等价']);
 
-    // 下钻：子代理 → 原生子代理 → Explore
-    click(rowByLabel(el, '.cz-ctx__usage-row.is-source', '原生子代理'));
+    // 下钻：子代理 → 子代理 → Explore
+    click(rowByLabel(el, '.cz-ctx__usage-row.is-source', '子代理'));
     expect([...el.querySelectorAll('nav.cz-ctx__usage-crumb button')].map((b) => b.textContent)).toEqual(['全部', '子代理']);
-    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('原生子代理');
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('子代理');
 
     click(rowByLabel(el, '.cz-ctx__usage-row.is-type', 'Explore'));
-    expect([...el.querySelectorAll('nav.cz-ctx__usage-crumb button')].map((b) => b.textContent)).toEqual(['全部', '子代理', '原生子代理']);
+    expect([...el.querySelectorAll('nav.cz-ctx__usage-crumb button')].map((b) => b.textContent)).toEqual(['全部', '子代理', '子代理']);
     expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('Explore');
 
     // tu_e1 有 cache 点：完整渲染长标题、可展开按钮 + Chevron
@@ -232,8 +232,8 @@ describe('UsageSection', () => {
   it('节点消失（如切换会话）时下钻状态自动重置回根层级', () => {
     const el = render({ points, turns, subs, billing: 'api' });
     click(el.querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row'));
-    click(rowByLabel(el, '.cz-ctx__usage-row.is-source', '原生子代理'));
-    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('原生子代理');
+    click(rowByLabel(el, '.cz-ctx__usage-row.is-source', '子代理'));
+    expect(el.querySelector('.cz-ctx__usage-crumb-cur')?.textContent).toBe('子代理');
 
     // 切换到没有子代理的新会话
     rerender({ points, turns: [], subs: [], billing: 'api' });

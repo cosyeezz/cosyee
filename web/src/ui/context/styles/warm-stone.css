@@ -1,0 +1,470 @@
+/* B 暖石：本会话统计行（无框）+ 全局设置托盘（整块浅托盘）。
+   只作用于 ContextPanel 的这两个分组；颜色、字号与圆角都从现有主题 token 派生。 */
+:is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) {
+  --cz-b-stat-h: 52px;
+  --cz-b-pref-h: 41px;
+  --cz-b-row-r: calc(var(--r-sm) + 2px);
+  --cz-b-tray-r: calc(var(--r-md) + 2px);
+  --cz-b-tile-bg: linear-gradient(158deg, var(--bg-elev), color-mix(in srgb, var(--bg-sidebar) 96%, var(--text)));
+  --cz-b-tile-edge: color-mix(in srgb, var(--text) 9%, transparent);
+  --cz-b-tile-shadow: 0 2px 4px -1px color-mix(in srgb, var(--text) 11%, transparent);
+  --cz-b-bar-a: color-mix(in srgb, var(--text-3) 86%, var(--bg-elev));
+  --cz-b-bar-b: var(--accent);
+  --cz-b-bar-mid: color-mix(in srgb, var(--text-2) 38%, var(--bg-elev));
+  --cz-b-bar-off: color-mix(in srgb, var(--text) 10%, var(--bg-sidebar));
+  --cz-b-hover-bg: color-mix(in srgb, var(--bg-elev) 78%, transparent);
+  --cz-b-hover-shadow:
+    0 1px 3px color-mix(in srgb, var(--text) 10%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--text) 7%, transparent),
+    var(--mat-hi);
+  --cz-b-press-bg: color-mix(in srgb, var(--text) 8%, var(--bg-elev));
+  --cz-b-press-shadow:
+    inset 0 1px 3px color-mix(in srgb, var(--text) 12%, transparent),
+    0 1px color-mix(in srgb, var(--bg-elev) 70%, transparent);
+  --cz-b-hair: color-mix(in srgb, var(--text) 7%, transparent);
+  --cz-b-tray-bg: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--bg-elev) 66%, transparent),
+    color-mix(in srgb, var(--bg-elev) 38%, transparent)
+  );
+  --cz-b-tray-shadow:
+    var(--mat-hi),
+    0 0 0 1px color-mix(in srgb, var(--text) 5%, transparent),
+    0 2px 5px -2px color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+:root[data-theme="dark"] :is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) {
+  --cz-b-tile-bg: linear-gradient(
+    162deg,
+    color-mix(in srgb, var(--bg-hover) 94%, var(--text)),
+    color-mix(in srgb, var(--bg-elev) 96%, var(--text))
+  );
+  --cz-b-tile-edge: color-mix(in srgb, var(--text) 9%, transparent);
+  --cz-b-tile-shadow:
+    inset 0 1px color-mix(in srgb, var(--text) 6%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--text) 9%, transparent),
+    0 1px 2px color-mix(in srgb, var(--bg-sidebar) 70%, transparent);
+  --cz-b-bar-a: color-mix(in srgb, var(--accent) 78%, var(--text-3));
+  --cz-b-bar-mid: color-mix(in srgb, var(--text-2) 62%, var(--bg-elev));
+  --cz-b-bar-off: color-mix(in srgb, var(--text) 16%, var(--bg-elev));
+  --cz-b-hover-bg: color-mix(in srgb, var(--text) 5.5%, transparent);
+  --cz-b-hover-shadow:
+    0 1px 3px color-mix(in srgb, var(--bg-sidebar) 50%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--text) 7%, transparent),
+    var(--mat-hi);
+  --cz-b-press-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --cz-b-press-shadow:
+    inset 0 1px 3px color-mix(in srgb, var(--bg-sidebar) 60%, transparent),
+    0 1px color-mix(in srgb, var(--text) 5%, transparent);
+  --cz-b-hair: color-mix(in srgb, var(--text) 6%, transparent);
+  --cz-b-tray-bg: linear-gradient(
+    150deg,
+    color-mix(in srgb, var(--text) 5%, transparent),
+    color-mix(in srgb, var(--text) 3%, transparent)
+  );
+  --cz-b-tray-shadow:
+    inset 0 1px color-mix(in srgb, var(--text) 4%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--text) 4%, transparent),
+    0 2px 5px color-mix(in srgb, var(--bg-sidebar) 60%, transparent);
+}
+
+/* 组标签：字距小标题 */
+:is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) .cz-ctx__fgroup-label {
+  margin: 0 0 7px;
+  color: var(--text-3);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: .105em;
+}
+
+/* 悬停 / 按下：暖石浅底 + 极短投影 */
+:is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) .cz-ctx__fold:hover:not(:disabled),
+.cz-ctx__fgroup--session .cz-ctx__foldbar:hover:not(.is-disabled) {
+  background: var(--cz-b-hover-bg);
+  box-shadow: var(--cz-b-hover-shadow);
+  color: var(--text);
+}
+.cz-ctx__fgroup--session .cz-ctx__fold:hover:not(:disabled) .cz-ctx__fold-ico,
+.cz-ctx__fgroup--session .cz-ctx__foldbar:hover:not(.is-disabled) .cz-ctx__fold-ico,
+.cz-ctx__fgroup--global .cz-ctx__fold:hover:not(:disabled) :is(.cz-ctx__fold-ico, .cz-ctx__fold-extra) {
+  color: var(--accent);
+}
+:is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) .cz-ctx__fold:active:not(:disabled) {
+  background: var(--cz-b-press-bg);
+  box-shadow: var(--cz-b-press-shadow);
+}
+
+/* ───── 本会话：52px 统计行 ───── */
+.cz-ctx__fgroup--session .cz-ctx__section--fold { position: relative; }
+.cz-ctx__fgroup--session .cz-ctx__fold {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  align-items: center;
+  align-content: center;
+  column-gap: 9px;
+  row-gap: 2px;
+  min-height: var(--cz-b-stat-h);
+  margin-inline: calc(-1 * var(--sp-2));
+  padding: 6px var(--sp-2);
+  border-radius: var(--cz-b-row-r);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  transition:
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease),
+    transform 320ms var(--cz-ctx-ease-spring);
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-ico {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  width: 24px;
+  height: 24px;
+  border-radius: calc(var(--r-sm) + 1px);
+  background: var(--cz-b-tile-bg);
+  color: var(--text-2);
+  box-shadow:
+    0 0 0 1px var(--cz-b-tile-edge),
+    var(--cz-b-tile-shadow),
+    inset 0 1px color-mix(in srgb, var(--bg-elev) 80%, transparent);
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-label { display: contents; }
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-line {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-title {
+  flex: none;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-count {
+  flex: none;
+  margin-left: auto;
+  color: var(--text);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-meter {
+  grid-column: 2;
+  grid-row: 2;
+  width: 45%;
+  max-width: 100%;
+  height: 3px;
+  margin: 0;
+  gap: 2px;
+  overflow: visible;
+  border-radius: calc(var(--r-xs) - 2px);
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-meter > i {
+  border-radius: calc(var(--r-xs) - 2px);
+  background: var(--cz-b-bar-mid);
+  opacity: 1;
+  box-shadow: inset 0 1px 1px color-mix(in srgb, var(--text) 8%, transparent);
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-meter > i.is-w0 {
+  background: linear-gradient(180deg, var(--cz-b-bar-a), var(--cz-b-bar-b));
+  box-shadow: inset 0 1px color-mix(in srgb, var(--bg-elev) 28%, transparent);
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-meter > i.is-w1 { background: var(--cz-b-bar-mid); }
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-meter > i.is-w2 {
+  background: var(--cz-b-bar-off);
+  opacity: 1;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-extra {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: end;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 52%;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  font-weight: 400;
+  line-height: 14px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-extra:is(.is-on, .is-warn, .is-due),
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-extra.is-off {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-pip {
+  width: 6px;
+  height: 6px;
+  background: var(--warn);
+}
+/* 统计行不显示展开箭头 */
+.cz-ctx__fgroup--session .cz-ctx__fold > .cz-ctx__chev,
+.cz-ctx__fgroup--session .cz-ctx__foldbar-chev { display: none; }
+
+/* Skills 快捷入口：悬停 / 聚焦出现，贴标题右侧；触屏常显 */
+.cz-ctx__fgroup--session .cz-ctx__foldbar {
+  position: relative;
+  align-items: stretch;
+  gap: 0;
+  min-height: var(--cz-b-stat-h);
+  margin-inline: calc(-1 * var(--sp-2));
+  padding-right: 0;
+  border-radius: var(--cz-b-row-r);
+}
+.cz-ctx__fgroup--session .cz-ctx__foldbar .cz-ctx__foldbar-btn {
+  flex: 1 1 auto;
+  width: 100%;
+  margin-inline: 0;
+  padding: 6px var(--sp-2);
+  border-radius: inherit;
+}
+.cz-ctx__fgroup--session .cz-ctx__foldbar .cz-ctx__foldbar-btn:hover:not(:disabled) {
+  background: transparent;
+  box-shadow: none;
+}
+.cz-ctx__fgroup--session .cz-ctx__foldbar-act {
+  position: absolute;
+  z-index: 2;
+  left: 86px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+.cz-ctx__fgroup--session .cz-ctx__foldbar:is(:hover, :focus-within) .cz-ctx__foldbar-act,
+.cz-ctx__fgroup--session .cz-ctx__foldbar-act:focus-within,
+.cz-ctx__fgroup--session .cz-ctx__section.is-open .cz-ctx__foldbar-act {
+  opacity: 1;
+  pointer-events: auto;
+}
+.cz-ctx__fgroup--session .cz-ctx__foldbar-act .cz-ctx__foldbar-jump {
+  border-radius: calc(var(--r-sm) + 1px);
+  color: var(--accent);
+  background: linear-gradient(180deg, var(--bg-elev), color-mix(in srgb, var(--bg-sidebar) 80%, var(--text)));
+  box-shadow:
+    0 0 0 1px var(--cz-b-tile-edge),
+    0 1px 2px color-mix(in srgb, var(--text) 12%, transparent),
+    inset 0 1px var(--bg-elev);
+}
+.cz-ctx__fgroup--session .cz-ctx__section.is-open > .cz-ctx__foldbar.is-stuck {
+  margin-inline: calc(-1 * var(--sp-4));
+  padding-inline: var(--sp-2);
+}
+.cz-ctx__fgroup--session .cz-ctx__foldbar.is-stuck .cz-ctx__foldbar-btn {
+  padding-inline: var(--sp-2);
+}
+
+/* ───── 全局设置：整块浅托盘 ───── */
+.cz-ctx__fgroup--global .cz-ctx__prefs {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-inline: calc(-1 * var(--sp-2));
+  border-radius: var(--cz-b-tray-r);
+  background: var(--cz-b-tray-bg);
+  box-shadow: var(--cz-b-tray-shadow);
+}
+.cz-ctx__fgroup--global .cz-ctx__prefs > .cz-ctx__section--fold { position: relative; }
+.cz-ctx__fgroup--global .cz-ctx__prefs > .cz-ctx__section--fold:not(:first-child)::before {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 41px;
+  right: 11px;
+  height: 1px;
+  background: var(--cz-b-hair);
+  pointer-events: none;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: var(--cz-b-pref-h);
+  margin-inline: 0;
+  padding: 4px var(--sp-2);
+  border-radius: var(--cz-b-row-r);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  transition:
+    background var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease),
+    transform 320ms var(--cz-ctx-ease-spring);
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-2);
+  transition: color var(--dur-fast) var(--ease);
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-label {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-width: 0;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-line {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-extra {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  gap: 6px;
+  max-width: 58%;
+  height: auto;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  line-height: 16px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-extra:is(.is-on, .is-warn, .is-due) {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-extra.is-off {
+  border: 0;
+  color: var(--text-3);
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 自我优化：一粒琥珀色点 */
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-dot {
+  width: 6px;
+  height: 6px;
+  background: radial-gradient(
+    circle at 33% 30%,
+    color-mix(in srgb, var(--warn) 58%, var(--bg-elev)),
+    var(--dot-attention) 68%
+  );
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--dot-attention) 18%, transparent),
+    0 1px 1px var(--bg-elev);
+  animation: none;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-dot::after { display: none; }
+.cz-ctx__fgroup--global .cz-ctx__fold .cz-ctx__fold-pip {
+  width: 6px;
+  height: 6px;
+  background: var(--warn);
+}
+:root[data-theme="dark"] .cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-meter > i.is-w0 {
+  background: var(--cz-b-bar-a);
+}
+/* 右箭头：常显淡色，悬停 / 聚焦变清 */
+.cz-ctx__fgroup--global .cz-ctx__fold > .cz-ctx__chev {
+  display: inline-flex;
+  flex: none;
+  width: 11px;
+  margin-left: -3px;
+  opacity: .58;
+  color: var(--text-3);
+  transition: opacity var(--dur-fast) var(--ease), transform 220ms var(--ease-out);
+}
+.cz-ctx__fgroup--global .cz-ctx__fold > .cz-ctx__chev svg {
+  width: 11px;
+  height: 12px;
+}
+.cz-ctx__fgroup--global .cz-ctx__fold:is(:hover, :focus-visible) > .cz-ctx__chev { opacity: 1; }
+.cz-ctx__fgroup--global .cz-ctx__section.is-open > .cz-ctx__fold {
+  margin-inline: 0;
+  padding-inline: var(--sp-2);
+  border-radius: var(--cz-b-row-r);
+}
+.cz-ctx__fgroup--global .cz-ctx__section.is-open > .cz-ctx__fold.is-stuck {
+  margin-inline: 0;
+  padding-inline: var(--sp-2);
+  border-radius: 0;
+  background: var(--bg);
+  box-shadow: 0 1px 0 var(--border);
+}
+.cz-ctx__fgroup--global .cz-ctx__prefs > .cz-ctx__section--fold > .cz-ctx__reveal { margin-inline: 0; }
+.cz-ctx__fgroup--global .cz-ctx__prefs > .cz-ctx__section--fold > .cz-ctx__reveal > .cz-ctx__reveal-in {
+  padding-inline: var(--sp-2);
+}
+.cz-ctx__fgroup--global .cz-ctx__prefs > .cz-ctx__section--fold > .cz-ctx__reveal > .cz-ctx__reveal-in > :last-child {
+  margin-bottom: var(--sp-2);
+}
+
+@container cz-ctx (min-width: 286px) {
+  :is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) .cz-ctx__fold { column-gap: 11px; }
+  .cz-ctx__fgroup--global .cz-ctx__fold { gap: 11px; }
+  .cz-ctx__fgroup--global .cz-ctx__fold > .cz-ctx__chev { margin-left: -5px; }
+  .cz-ctx__fgroup--session .cz-ctx__fold .cz-ctx__fold-extra { font-size: var(--fs-xs); }
+}
+
+@media (hover: none), (pointer: coarse) {
+  :is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) { --cz-b-pref-h: 44px; }
+  .cz-ctx__fgroup--global .cz-ctx__fold { min-height: var(--cz-b-pref-h); }
+  .cz-ctx__fgroup--global .cz-ctx__fold > .cz-ctx__chev { opacity: .7; }
+  .cz-ctx__fgroup--session .cz-ctx__section:not(.is-open) .cz-ctx__foldbar-act {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+:root[data-motion="reduce"] :is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) :is(.cz-ctx__fold, .cz-ctx__foldbar, .cz-ctx__fold-ico, .cz-ctx__chev, .cz-ctx__foldbar-act) {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.cz-ctx__fgroup--session, .cz-ctx__fgroup--global) :is(.cz-ctx__fold, .cz-ctx__foldbar, .cz-ctx__fold-ico, .cz-ctx__chev, .cz-ctx__foldbar-act) {
+    transition: none;
+  }
+}

@@ -170,7 +170,7 @@ const mkPt = (over: Partial<CachePoint> & { id: string; input: number; create: n
 
 const OVERLAY_DEMOS: Record<OverlayDemoKind, { label: string; run: SubagentRun; job?: DelegateJobInfo }> = {
   native: {
-    label: '原生（精确）',
+    label: 'Claude（精确）',
     run: {
       toolUseId: 'demo-native',
       title: '梳理 reducer 用量统计链路',
@@ -357,7 +357,6 @@ function initialSubagents(): SubagentState {
   const baseConfig: SubagentConfig = {
     ...DEFAULT_SUBAGENTS,
     hiddenAgents: ['ui-review'],
-    native: { ...DEFAULT_SUBAGENTS.native, agents: { Explore: { model: 'haiku', effort: 'low' } } },
     delegate: {
       default: { backend: 'claude', group: 'claude', model: null, effort: null },
       agents: {
@@ -371,16 +370,15 @@ function initialSubagents(): SubagentState {
     defaultAccounts: { claude: 'default', api: 'api-1', kiro: 'kiro-1', agy: 'agy-1', codex: 'default', kirocli: 'kiro-1' },
     routeFallbacks: {},
     agents: devSubagentTypes,
-    disabledAgents: { native: ['security-audit'], delegate: ['security-audit'] },
+    disabledAgents: ['security-audit'],
   };
   if (subMode === 'delegate' || subMode === 'claude') {
-    return { config: { ...baseConfig, mode: 'delegate' }, effective: 'delegate', ...common };
+    return { config: baseConfig, ...common };
   }
   if (subMode === 'chain') {
     return {
       config: {
         ...baseConfig,
-        mode: 'delegate',
         delegate: {
           ...baseConfig.delegate,
           default: {
@@ -389,7 +387,6 @@ function initialSubagents(): SubagentState {
           },
         },
       },
-      effective: 'delegate',
       ...common,
     };
   }
@@ -397,13 +394,11 @@ function initialSubagents(): SubagentState {
     return {
       config: {
         ...baseConfig,
-        mode: 'delegate',
         delegate: {
           ...baseConfig.delegate,
           default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'high' },
         },
       },
-      effective: 'delegate',
       ...common,
     };
   }
@@ -411,13 +406,11 @@ function initialSubagents(): SubagentState {
     return {
       config: {
         ...baseConfig,
-        mode: 'delegate',
         delegate: {
           ...baseConfig.delegate,
           default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'high' },
         },
       },
-      effective: 'delegate',
       ...common,
     };
   }
@@ -427,7 +420,6 @@ function initialSubagents(): SubagentState {
     return {
       config: {
         ...baseConfig,
-        mode: 'delegate',
         delegate: {
           ...baseConfig.delegate,
           agents: {
@@ -438,7 +430,6 @@ function initialSubagents(): SubagentState {
           },
         },
       },
-      effective: 'delegate',
       ...common,
       agents: [
         ...devSubagentTypes,
@@ -446,7 +437,7 @@ function initialSubagents(): SubagentState {
         { name: 'impeccable-documenter', description: 'Records DESIGN.md and its sidecar notes after a build.', source: 'userSettings' },
         { name: 'impeccable-manual-edit-applier', description: 'Applies manual edits the user made back into the source design.', source: 'userSettings' },
       ],
-      disabledAgents: { native: [], delegate: ['Explore', 'Plan', 'general-purpose', 'security-audit', 'impeccable-asset-producer', 'impeccable-documenter', 'impeccable-manual-edit-applier'] },
+      disabledAgents: ['Explore', 'Plan', 'general-purpose', 'security-audit', 'impeccable-asset-producer', 'impeccable-documenter', 'impeccable-manual-edit-applier'],
       routeStatus: {
         default: { ok: false, reason: quota },
         'agent:implement': { ok: true, mcp: false },
@@ -457,15 +448,14 @@ function initialSubagents(): SubagentState {
   }
   if (subMode === 'fallback') {
     return {
-      config: { ...baseConfig, mode: 'delegate' },
-      effective: 'native',
+      config: baseConfig,
       ...common,
       accounts: [],
       routeFallbacks: { Explore: 'Antigravity 账号未登录' },
-      fallbackReason: '默认委派账号未登录',
+      routeStatus: { default: { ok: false, reason: '默认委派账号未登录' } },
     };
   }
-  return { config: baseConfig, effective: 'native', ...common };
+  return { config: baseConfig, ...common };
 }
 const devUsage: ContextUsage = stress
   ? {
@@ -914,12 +904,7 @@ export default function ShellDev() {
           }}
           subagents={{
             state: subagents,
-            onChange: (c: SubagentConfig) =>
-              setSubagents((prev) => {
-                const def = c.delegate.default;
-                const defOk = !!def && prev.accounts.some((a) => a.backend === def.backend && a.id === def.accountId);
-                return { ...prev, config: c, effective: c.mode === 'delegate' && defOk ? 'delegate' : 'native' };
-              }),
+            onChange: (c: SubagentConfig) => setSubagents((prev) => ({ ...prev, config: c })),
             delegateModels: {
               'agy:agy-1': { list: devDelegate, error: null, loading: false },
               'codex:default': { list: devCodexDelegate, error: null, loading: false },
@@ -928,10 +913,10 @@ export default function ShellDev() {
             onLoadDelegateModels: () => undefined,
             onStartInNewSession: (text: string) => console.info('[dev] start in new session', text),
             sessionAgents: ['Explore', 'Plan', 'general-purpose', 'statusline-setup', 'fork'],
-            onToggleAgent: (mode, name, enabled) =>
+            onToggleAgent: (name, enabled) =>
               setSubagents((prev) => {
-                const cur = prev.disabledAgents ?? { native: [], delegate: [] };
-                return { ...prev, disabledAgents: { ...cur, [mode]: flip(cur[mode], name, enabled) } };
+                const cur = prev.disabledAgents ?? [];
+                return { ...prev, disabledAgents: flip(cur, name, enabled) };
               }),
             defaultOpen: !!subMode,
           }}

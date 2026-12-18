@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureCodexHome } from './accounts/codex-env.js';
 import { setBrowserCallerReleaser } from './browser/caller.js';
 import { BackendError } from './delegate/backend.js';
-import { CodexBackend, DELEGATE_FEATURE_ARGS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
+import { CodexBackend, codexNativeSubagentArgs, DELEGATE_FEATURE_ARGS, type CodexAccountRef, type CodexAccountSource, CodexPool, type CodexPoolOptions, type CodexRunOptions } from './delegate/codexAppServer.js';
 import { codexDefaultAccountHome } from './paths.js';
 import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 
@@ -109,7 +109,7 @@ function harness(opts: CodexPoolOptions = {}, handler: Handler = () => undefined
     children.push(c);
     return c;
   }) as any;
-  const pool = new CodexPool({ spawn, kill, firstUpdateMs: 10_000, cancelGraceMs: 10_000, baseEnv: { PATH: 'p', CODEX_API_KEY: 'sk-secret-key-1', OPENAI_API_KEY: 'sk-secret-key-2', COSYEE_AGENT_TOKEN: 'tok' }, ...opts });
+  const pool = new CodexPool({ spawn, kill, firstUpdateMs: 10_000, cancelGraceMs: 10_000, versionOf: () => '0.179.0', baseEnv: { PATH: 'p', CODEX_API_KEY: 'sk-secret-key-1', OPENAI_API_KEY: 'sk-secret-key-2', COSYEE_AGENT_TOKEN: 'tok' }, ...opts });
   const all = (method: string) => children.flatMap((c) => c.msgs.filter((m) => m.method === method));
   return { pool, spawn, kill, children, all };
 }
@@ -265,14 +265,74 @@ describe('CodexPool 基本流程', () => {
       'features.tool_suggest=false',
       'features.image_generation=false',
       'features.browser_use=false',
-      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
       'skills.include_instructions=false',
       'skills.bundled.enabled=false',
       'tools.experimental_request_user_input.enabled=false',
+      'features.multi_agent_v2=false',
+      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+      'agents.enabled=false',
+      'features.multi_agent_v2.disable_native_tools=true',
     ];
     const caller = children[0]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
     expect(caller).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
     expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), '-c', caller, 'app-server', '--listen', 'stdio://']);
+  });
+
+  it('原生子代理禁用参数按 Codex 版本分层', () => {
+    const base = [
+      '-c', 'features.multi_agent_v2=false',
+      '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+      '-c', 'agents.enabled=false',
+    ];
+    expect(codexNativeSubagentArgs('0.144.0')).toEqual(base);
+    expect(codexNativeSubagentArgs('0.145.0')).toEqual(base);
+    expect(codexNativeSubagentArgs('0.162.0')).toEqual(base);
+    expect(codexNativeSubagentArgs('0.163.0')).toEqual([
+      ...base, '-c', 'features.multi_agent_v2.disable_native_tools=true',
+    ]);
+    expect(codexNativeSubagentArgs('0.179.0')).toEqual(codexNativeSubagentArgs('0.163.0'));
+    expect(codexNativeSubagentArgs(null)).toEqual(codexNativeSubagentArgs('0.163.0'));
+    expect(codexNativeSubagentArgs()).toEqual(codexNativeSubagentArgs('0.163.0'));
+  });
+
+  it('默认池冷启动无版本缓存时主动探测版本；未知版本也不放开原生子代理', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-version-'));
+    const script = (name: string, stdout: string) => {
+      const file = path.join(dir, process.platform === 'win32' ? name + '.cmd' : name);
+      if (process.platform === 'win32') fs.writeFileSync(file, `@echo off\r\necho ${stdout}\r\n`);
+      else fs.writeFileSync(file, `#!/bin/sh\necho "${stdout}"\n`, { mode: 0o755 });
+      return file;
+    };
+    try {
+      for (const c of [
+        { name: 'v179', stdout: 'codex-cli 0.179.0', old: false, disable: true },
+        { name: 'v145', stdout: 'codex-cli 0.145.0', old: false, disable: false },
+        { name: 'v144', stdout: 'codex-cli 0.144.0', old: true, disable: false },
+        { name: 'unknown', stdout: 'not-a-version', old: false, disable: true },
+      ]) {
+        const { pool, children } = h({ versionOf: undefined });
+        const execPath = script(c.name, c.stdout);
+        if (c.old) {
+          await expect(pool.run(runOpts({ execPath }))).rejects.toThrow(/Codex CLI 版本过低（0\.144\.0，需要 0\.145\.0 或更新），请升级/);
+          expect(children, c.name).toHaveLength(0);
+          continue;
+        }
+        await pool.run(runOpts({ execPath }));
+        const args = children[0]!.args.join(' ');
+        expect(args.includes('agents.enabled=false'), c.name).toBe(true);
+        expect(args.includes('features.multi_agent_v2.disable_native_tools=true'), c.name).toBe(c.disable);
+        expect(args.includes('features.multi_agent_v2=false'), c.name).toBe(true);
+        expect(args.includes('features.multi_agent_v2.max_concurrent_threads_per_session=1'), c.name).toBe(true);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('0.144.0 委派池在创建进程前拒绝并提示升级', async () => {
+    const { pool, children } = h({ versionOf: () => '0.144.0' });
+    await expect(pool.run(runOpts())).rejects.toThrow(/Codex CLI 版本过低（0\.144\.0，需要 0\.145\.0 或更新），请升级/);
+    expect(children).toHaveLength(0);
   });
 
   it('同步的 MCP 作为线程级 config 覆盖传给 thread/start 与 thread/resume；没有时不带 config', async () => {
@@ -716,6 +776,8 @@ describe('协议不兼容 / 模型 / 账号读取', () => {
     installed = info;
     expect((be.availability() as any).reason).toContain('版本过低');
     version = '0.144.0';
+    expect((be.availability() as any).reason).toContain('0.145.0');
+    version = '0.145.0';
     expect((be.availability() as any).reason).toContain('未登录');
     logged = 'unknown';
     expect(be.availability()).toEqual({ ok: true });

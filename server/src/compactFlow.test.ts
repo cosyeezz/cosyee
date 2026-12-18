@@ -892,7 +892,7 @@ describe('动态压缩流水线（Step 6）', () => {
 
     // resetAll 清空全部
     mgr.advisorFor(sid1);
-    mgr.announced.set(sid1, { mode: 'native', deny: [], disabledAgents: [], delegatePromptSent: false });
+    mgr.announced.set(sid1, { deny: [], disabledAgents: [] });
     await env.manager.resetAll(2000);
     expect(mgr.advisors.size).toBe(0);
     expect(mgr.announced.size).toBe(0);

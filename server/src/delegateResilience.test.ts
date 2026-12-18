@@ -527,7 +527,6 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
       subagents: {
         get: () => ({
           ...structuredClone(DEFAULT_SUBAGENTS),
-          mode: 'delegate',
           delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
         }),
         set: () => {},

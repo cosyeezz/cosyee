@@ -243,7 +243,7 @@ process.stdin.on('end', () => {
     expect(claudeRuns).toHaveLength(1);
   });
 
-  it('Bug 6: Runner.effectiveSubagent 未传 baseDeny 时也应尊重 flagSettings 中停用的 mcp__cosyee__delegate', () => {
+  it('Bug 6: 旧 delegate 停用项仍留在 deny 中，并固定停用原生子代理工具', () => {
     let denied: string[] = [];
     const agyBackend: DelegateBackend = {
       id: 'agy',
@@ -259,8 +259,6 @@ process.stdin.on('end', () => {
       config: { model: 'haiku', effort: 'low' },
       delegateBackends: { agy: agyBackend },
       subagents: () => ({
-        mode: 'delegate',
-        native: { model: 'sonnet', effort: 'medium' },
         delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
       }),
       flagSettings: () => (denied.length ? { permissions: { deny: denied } } : {}),
@@ -272,12 +270,14 @@ process.stdin.on('end', () => {
         onExit: () => {},
       },
     });
-    expect(r.effectiveSubagent()).toBe('delegate');
     denied = [DELEGATE_TOOL_NAME];
-    expect(r.effectiveSubagent()).toBe('native');
+    expect((r as any).withSubagentDeny([DELEGATE_TOOL_NAME])).toEqual([
+      ...DELEGATE_TOOL_NAMES,
+      ...NATIVE_SUBAGENT_TOOLS,
+    ]);
   });
 
-  it('Bug 7: Manager 运行中切换子代理类型（apply_flag_settings 全量替换）正确停用原生子代理工具且切回原生不误放用户停用的项', async () => {
+  it('Bug 7: Manager 运行中切换子代理类型（apply_flag_settings 全量替换）始终停用原生子代理工具，保留用户停用项', async () => {
     let subCfg: SubagentConfig = structuredClone(DEFAULT_SUBAGENTS);
     let userDisabled: string[] = ['SendMessage', 'NotebookEdit'];
     const okBackend = (id: string): DelegateBackend => ({
@@ -313,26 +313,36 @@ process.stdin.on('end', () => {
 
     const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig => ({
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend, group: backend, model: null, effort: null } },
     });
 
     // 1. 切到 claude：补齐全部原生子代理工具，SendMessage 不重复，保留用户停用的 NotebookEdit
     await m.setSubagents(delegateCfg('claude'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'ListAgents', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
     expect(pushedDenies.at(-1)).not.toContain('TaskStop');
     expect(pushedDenies.at(-1)).not.toContain('Monitor');
 
     // 2. 切到 agy：同样全量停用原生子代理工具
     await m.setSubagents(delegateCfg('agy'));
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'ListAgents', 'TeamCreate', 'TeamDelete']);
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
 
-    // 3. 切回 native：移除我们加的 Agent/ListAgents/TeamCreate/TeamDelete，但保留用户停用的 SendMessage 与 NotebookEdit，并停用 delegate 系列
-    await m.setSubagents({ ...structuredClone(DEFAULT_SUBAGENTS), mode: 'native' });
-    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', ...DELEGATE_TOOL_NAMES]);
+    // 3. 切回 claude：仍然只有固定委派一侧，原生子代理工具继续停用，用户停用项保留
+    await m.setSubagents(delegateCfg('claude'));
+    expect(pushedDenies.at(-1)).toEqual(['SendMessage', 'NotebookEdit', 'Agent', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
+
+    // 旧快照显式停用 delegate 时：deny 保留 delegate（不回退原生），但仍阻止原生子代理工具
+    const profile = (m as any).profileOf(r.sessionId);
+    const deniedOld = (m as any).denyForSession(r.sessionId, {
+      ...profile,
+      disabledTools: [...profile.disabledTools, DELEGATE_TOOL_NAME],
+    });
+    expect(deniedOld).toContain(DELEGATE_TOOL_NAME);
+    expect(deniedOld).not.toContain('Agent(Explore)');
+    const fixedDeny = (r as any).withSubagentDeny(deniedOld);
+    expect(fixedDeny).toEqual(expect.arrayContaining(['SendMessage', 'NotebookEdit', ...DELEGATE_TOOL_NAMES, ...NATIVE_SUBAGENT_TOOLS]));
 
     // 4. 确认 NATIVE_SUBAGENT_TOOLS 导出值
-    expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'SendMessage', 'ListAgents', 'TeamCreate', 'TeamDelete']);
+    expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
   });
 
   it('Bug 8: AgyBackend.getPath 不应永久缓存 null 或已卸载路径，安装/卸载 agy 后 available() 应实时反映', () => {
@@ -347,10 +357,9 @@ process.stdin.on('end', () => {
     expect(b.available()).toBe(false);
   });
 
-  it('Bug 9: 启动时未注册 cosyee MCP 的会话，后续切到 claude/agy 时 fetchContext 应按该 runner 实际状态上报 nativeAgents: true', async () => {
+  it('Bug 9: fetchContext 固定委派，不再上报 nativeAgents 字段（与是否注册 MCP 无关）', async () => {
     let subCfg: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     };
     const okBackend = (id: string): DelegateBackend => ({
@@ -378,13 +387,12 @@ process.stdin.on('end', () => {
       return null;
     };
     const usage = await (m as any).fetchContext(r);
-    // 该进程未注册 MCP，实际仍在用原生 Agent，nativeAgents 应为 true
-    expect(usage.nativeAgents).toBe(true);
+    expect('nativeAgents' in usage).toBe(false);
 
-    // 若注册了 MCP，则按 claude 模式生效，nativeAgents 为 false
+    // 注册 MCP 也不改变固定委派状态
     (r as any).mcp = {};
     const usage2 = await (m as any).fetchContext(r);
-    expect(usage2.nativeAgents).toBe(false);
+    expect('nativeAgents' in usage2).toBe(false);
   });
 
   it('Bug 10: Manager.pushDeny 并发调用时应串行化且不让早先的调用乱序覆盖 contextCache', async () => {
@@ -439,21 +447,22 @@ process.stdin.on('end', () => {
       skills: [],
       mcpServers: [],
       disabledTools: [],
-      disabledAgents: { native: [], delegate: [] },
-      nativeAgents: true,
+      disabledAgents: [],
     });
 
     // 先发起第一次切换（delegate）并等待它进入在途的 apply_flag_settings
     const p1 = m.setSubagents({
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(resolvers).toHaveLength(1);
 
-    // p1 仍在 await 期间并发发起第二次切换（native）：串行链应让 p2 排队，不并发发出第二个 request
-    const p2 = m.setSubagents({ ...structuredClone(DEFAULT_SUBAGENTS), mode: 'native' });
+    // p1 仍在 await 期间并发发起第二次切换（agy）：串行链应让 p2 排队，不并发发出第二个 request
+    const p2 = m.setSubagents({
+      ...structuredClone(DEFAULT_SUBAGENTS),
+      delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
+    });
     await new Promise((r) => setTimeout(r, 10));
     expect(resolvers).toHaveLength(1);
     resolvers.shift()!();
@@ -462,13 +471,13 @@ process.stdin.on('end', () => {
     resolvers.shift()!();
     await Promise.all([p1, p2]);
 
-    // 最终 contextCache 必须反映最后一次（native）状态
-    expect(m.getContext(sidIdle)?.nativeAgents).toBe(true);
-    expect(emitted.at(-1)?.usage?.nativeAgents).toBe(true);
-    // 发给 CLI 的顺序也严格先 claude 后 native
+    // 最终 contextCache 不再携带 nativeAgents
+    expect('nativeAgents' in (m.getContext(sidIdle) ?? {})).toBe(false);
+    expect('nativeAgents' in (emitted.at(-1)?.usage ?? {})).toBe(false);
+    // 两次下发都固定停用原生子代理工具
     expect(applyOrder).toHaveLength(2);
     expect(applyOrder[0]).toEqual([...NATIVE_SUBAGENT_TOOLS]);
-    expect(applyOrder[1]).toEqual([...DELEGATE_TOOL_NAMES]);
+    expect(applyOrder[1]).toEqual([...NATIVE_SUBAGENT_TOOLS]);
   });
 
   it('Bug 11: server.ts 的 Accounts.running(id) 应计入运行中的 Claude 委派子进程（主代理无会话时禁止删除/修改该账号）', async () => {

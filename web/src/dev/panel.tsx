@@ -204,7 +204,6 @@ function buildScenario(block: BlockName | null, state: StateName) {
         default: { ok: false, reason: quota },
         'agent:Explore': { ok: false, reason: quota },
       };
-      subagents.fallbackReason = '默认委派账号额度不足';
       subagents.probeStale = [{ backend: 'agy', from: '1.5.20', to: '1.5.21' }];
     }
   } else if (state === 'long') {
@@ -430,7 +429,7 @@ export default function PanelDev() {
           billing={SNAPSHOT.billing}
           subagents={{
             state: subState,
-            onChange: (cfg) => setSubState((s) => ({ ...s, config: cfg, effective: cfg.mode })),
+            onChange: (cfg) => setSubState((s) => ({ ...s, config: cfg })),
             modelList: [
               { value: 'claude-sonnet-4-5-20250929', displayName: 'Sonnet 4.5', efforts: ['low', 'medium', 'high'] },
               { value: 'claude-opus-4-1', displayName: 'Opus', efforts: ['low', 'medium', 'high'] },

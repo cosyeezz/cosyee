@@ -17,7 +17,7 @@ interface Sent { text: string; attachments: Attachment[] }
 
 const PLAN: InlinePrompt = {
   kind: 'plan', id: 'dev-plan', at: 0, planFilePath: 'C:/Users/me/.claude/plans/demo-plan.md',
-  plan: ['# 委派子代理按读写拆分', '', '## Context', '', '委派模式下新增三个按职责划分的内置类型，agent 参数必须显式填写。', '', '- 类型开关按模式分开记住', '- 去掉 API 账号的子代理模型环境变量'].join(String.fromCharCode(10)),
+  plan: ['# 委派子代理按读写拆分', '', '## Context', '', '派发子代理时新增三个按职责划分的内置类型，agent 参数必须显式填写。', '', '- 类型开关统一一份记住', '- 去掉 API 账号的子代理模型环境变量'].join(String.fromCharCode(10)),
 };
 
 export default function ComposerDev() {

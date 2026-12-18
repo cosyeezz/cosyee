@@ -67,7 +67,6 @@ const R = (group: DelegateAccountGroup, model: string | null = null, fallbacks?:
 });
 const cfgOf = (def: SubagentRoute | null, agents: Record<string, SubagentRoute> = {}): SubagentConfig => ({
   ...structuredClone(DEFAULT_SUBAGENTS),
-  mode: 'delegate',
   delegate: { default: def, agents },
 });
 

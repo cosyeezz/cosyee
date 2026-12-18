@@ -1030,30 +1030,10 @@ describe('排队消息（steering / follow-up / 撤回 / 立即发送 / 回退�
   });
 });
 
-describe('子代理默认模型 / 强度（PreToolUse hook）', () => {
+describe('系统 hook（compact / gate / 通知）', () => {
   const hook = (tool_input: Json, callback_id = 'agent-defaults') => ({
     type: 'control_request', request_id: 'h1',
     request: { subtype: 'hook_callback', callback_id, input: { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_use_id: 'toolu_a', tool_input } },
-  });
-  const run = (tool_input: Json, d: Json | null = { native: { model: 'sonnet', effort: 'medium' } }) => {
-    const { r, anyR, writes, log } = make();
-    anyR.accountDir = path.join(os.tmpdir(), 'cosyee-runner-test-no-agents');
-    anyR.agentDefaults = () => d;
-    r.handleMessage(hook(tool_input));
-    expect(writes[0]).toMatchObject({ type: 'control_response', response: { subtype: 'success', request_id: 'h1' } });
-    return { res: writes[0]!.response.response, events: log.events.filter((e) => e.subtype === 'cosyee_agent_params') };
-  };
-  it('没写的补上，点名的不动，不带 permissionDecision；并告诉前端实际值', () => {
-    const a = run({ description: 'd', prompt: 'p', subagent_type: 'Explore' });
-    expect(a.res).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: { description: 'd', prompt: 'p', subagent_type: 'Explore', model: 'sonnet', effort: 'medium' } } });
-    expect(a.events).toEqual([{ type: 'system', subtype: 'cosyee_agent_params', tool_use_id: 'toolu_a', model: 'sonnet', effort: 'medium' }]);
-    const b = run({ prompt: 'p', model: 'opus', effort: 'max' });
-    expect(b.res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', model: 'opus', effort: 'max' });
-  });
-  it('fork / 没有配置：不介入；只配了强度就只补强度', () => {
-    expect(run({ prompt: 'p', subagent_type: 'fork' })).toEqual({ res: {}, events: [] });
-    expect(run({ prompt: 'p' }, null)).toEqual({ res: {}, events: [] });
-    expect(run({ prompt: 'p' }, { native: { effort: 'low' } }).res.hookSpecificOutput.updatedInput).toEqual({ prompt: 'p', effort: 'low' });
   });
   it('SessionStart(compact)：有委派状态就作为 additionalContext 返回，没有则不介入', () => {
     const compact = { type: 'control_request', request_id: 'c1', request: { subtype: 'hook_callback', callback_id: 'delegate-compact', input: { hook_event_name: 'SessionStart', source: 'compact' } } };
@@ -1106,17 +1086,13 @@ ${HANDOFF_BLOCK}`);
     anyR.advisor = advisor;
     anyR.now = () => now;
     const { captureInputs } = await import('./claude/startInputs.js');
-    // 模拟 native 启动快照 + init.tools
+    // 模拟启动快照 + init.tools
     anyR.startBaseDeny = ['Read'];
-    anyR.startMode = 'native';
-    anyR.startDelegatePrompt = '';
-    anyR.liveMode = 'native';
     anyR.liveBaseDeny = ['Read'];
     anyR.desiredBaseDeny = ['Read'];
-    anyR.desiredMode = 'native';
     anyR.desiredDelegatePrompt = '';
     anyR._startSnapshot = { profileId: 'p0', inputs: captureInputs(anyR.startInputSources()) };
-    anyR.setAnnounced({ mode: 'native', deny: ['Read'], disabledAgents: [], delegatePromptSent: false });
+    anyR.setAnnounced({ deny: ['Read'], disabledAgents: [] });
     r.handleMessage({ type: 'system', subtype: 'init', tools: ['Bash', 'WebFetch', 'Agent'] });
     expect(r.wireTools?.has('WebFetch')).toBe(true);
 
@@ -1258,26 +1234,20 @@ describe('delegate（cosyee MCP）', () => {
     expect(none).toContain('缺少必要能力时说明阻塞');
     expect(none).not.toMatch(/research|verify|implement/);
   });
-  it('委派模式下关闭 research 后 desiredDelegatePrompt 变化触发 resetPending', async () => {
+  it('关闭 research 后 desiredDelegatePrompt 变化触发 resetPending', async () => {
     let delegateDisabled: string[] = [];
     const { r, anyR } = make();
     const okBackend = { id: 'claude', label: 'claude', available: () => true };
     anyR.backends = { claude: okBackend };
     anyR.subagents = () => ({
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     });
-    anyR.disabledAgents = (m: string) => (m === 'delegate' ? delegateDisabled : []);
+    anyR.disabledAgents = () => delegateDisabled;
     anyR.request = async () => ({});
     const { captureInputs } = await import('./claude/startInputs.js');
     const startPrompt = delegatePrompt(new Set(['research', 'verify', 'implement']));
     anyR.startBaseDeny = [];
-    anyR.startMode = 'delegate';
-    anyR.startDelegatePrompt = startPrompt;
-    anyR.liveMode = 'delegate';
     anyR.desiredBaseDeny = [];
-    anyR.desiredMode = 'delegate';
     anyR.desiredDelegatePrompt = startPrompt;
     anyR._startSnapshot = { profileId: 'p0', inputs: captureInputs(anyR.startInputSources()) };
     expect(r.resetPending).toBe(false);
@@ -1357,10 +1327,7 @@ describe('delegate（cosyee MCP）', () => {
       const { r, anyR } = make();
       anyR.now = () => now;
       anyR.startBaseDeny = [];
-      anyR.startMode = 'native';
-      anyR.startDelegatePrompt = '';
       anyR.desiredBaseDeny = [];
-      anyR.desiredMode = 'native';
       anyR.desiredDelegatePrompt = '';
       anyR._startSnapshot = { profileId: 'p0', inputs: captureInputs(anyR.startInputSources()) };
       expect(r.resetPending).toBe(false);
@@ -1378,18 +1345,8 @@ describe('delegate（cosyee MCP）', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
-  it('withSubagentDeny：三种类型互斥；后端不可用或 delegate 被停用时退回 native；不重复', () => {
+  it('withSubagentDeny：固定停用原生子代理工具；delegate 旧停用项保持全停用；不重复', () => {
     const { anyR } = make();
-    const okBackend = (id: string) => ({ id, label: id, available: () => true });
-    const badBackend = (id: string) => ({ id, label: id, available: () => false });
-    const mkCfg = (kind: 'native' | 'claude' | 'agy') =>
-      kind === 'native'
-        ? { mode: 'native' as const, native: { model: 'sonnet' as const, effort: 'medium' as const }, delegate: { default: null } }
-        : {
-            mode: 'delegate' as const,
-            native: { model: 'sonnet' as const, effort: 'medium' as const },
-            delegate: { default: { backend: kind, group: kind, model: null, effort: null } },
-          };
     const allDelegate = [
       'mcp__cosyee__delegate',
       'mcp__cosyee__delegate_send',
@@ -1397,32 +1354,21 @@ describe('delegate（cosyee MCP）', () => {
       'mcp__cosyee__delegate_result',
       'mcp__cosyee__delegate_agents',
     ];
-    // 始终注册 cosyee MCP：claude / agy 可用时停用全部原生子代理相关工具（不含 TaskStop / Monitor），永不停用 request_compaction
-    anyR.backends = { claude: okBackend('claude'), agy: okBackend('agy') };
-    anyR.subagents = () => mkCfg('claude');
-    expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'SendMessage', 'ListAgents', 'TeamCreate', 'TeamDelete']);
+    // 始终停用全部原生子代理相关工具（不含 TaskStop / Monitor），永不禁用 request_compaction
+    expect(NATIVE_SUBAGENT_TOOLS).toEqual(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
     expect(NATIVE_SUBAGENT_TOOLS).not.toContain('TaskStop');
     expect(NATIVE_SUBAGENT_TOOLS).not.toContain('Monitor');
+    expect(NATIVE_SUBAGENT_TOOLS).not.toContain('TaskCreate');
+    expect(NATIVE_SUBAGENT_TOOLS).not.toContain('TaskList');
+    expect(NATIVE_SUBAGENT_TOOLS).not.toContain('TodoWrite');
+    expect(NATIVE_SUBAGENT_TOOLS).not.toContain('Workflow');
     expect(anyR.withSubagentDeny(['Glob', 'mcp__cosyee__request_compaction'])).toEqual(['Glob', ...NATIVE_SUBAGENT_TOOLS]);
     // 用户自己停用了其中某些项时去重不重复
-    expect(anyR.withSubagentDeny(['Agent', 'SendMessage'])).toEqual(['Agent', 'SendMessage', 'ListAgents', 'TeamCreate', 'TeamDelete']);
-    anyR.subagents = () => mkCfg('agy');
-    expect(anyR.withSubagentDeny(['Glob'])).toEqual(['Glob', ...NATIVE_SUBAGENT_TOOLS]);
-
-    // native：放行原生子代理工具，停用全部 delegate 系列工具；用户自己停用的 SendMessage / Agent 仍保留不误放
-    anyR.subagents = () => mkCfg('native');
-    expect(anyR.withSubagentDeny(['Glob'])).toEqual(['Glob', ...allDelegate]);
-    expect(anyR.withSubagentDeny(['SendMessage', 'Glob'])).toEqual(['SendMessage', 'Glob', ...allDelegate]);
-    expect(anyR.withSubagentDeny(['mcp__cosyee__delegate'])).toEqual(allDelegate);
-
-    // 选中的后端不可用：退回 native 行为
-    anyR.backends = { claude: okBackend('claude'), agy: badBackend('agy') };
-    anyR.subagents = () => mkCfg('agy');
-    expect(anyR.withSubagentDeny(['Glob'])).toEqual(['Glob', ...allDelegate]);
-
-    // 用户手动停用了 delegate：退回 native 行为（不加原生子代理工具）
-    anyR.subagents = () => mkCfg('claude');
-    expect(anyR.withSubagentDeny(['mcp__cosyee__delegate'])).toEqual(allDelegate);
+    expect(anyR.withSubagentDeny(['Agent', 'SendMessage'])).toEqual(['Agent', 'SendMessage', 'Task', 'ListAgents', 'ListPeers', 'TeamCreate', 'TeamDelete']);
+    // 历史残留的辅助工具停用项被清掉（辅助工具跟随 delegate）
+    expect(anyR.withSubagentDeny(['mcp__cosyee__delegate_result', 'Glob'])).toEqual(['Glob', ...NATIVE_SUBAGENT_TOOLS]);
+    // 用户停用了 delegate：委派系列全部保持停用，同时仍阻止原生子代理工具（不回退原生）
+    expect(anyR.withSubagentDeny(['mcp__cosyee__delegate'])).toEqual([...allDelegate, ...NATIVE_SUBAGENT_TOOLS]);
   });
   it('isDenied：permissions.deny 里整条停用 delegate 才算（启动时据此不注册 cosyee MCP）', () => {
     expect(isDenied({ permissions: { deny: ['Bash', 'mcp__cosyee__delegate'] } }, 'mcp__cosyee__delegate')).toBe(true);

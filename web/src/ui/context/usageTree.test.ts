@@ -91,7 +91,7 @@ describe('computeUsageTree', () => {
     expect(r.subs.children.map((n) => n.key)).toEqual(['src:codex', 'src:native']);
 
     const native = r.subs.children[1]!;
-    expect(native).toMatchObject({ label: '原生子代理', color: 'var(--cz-ctx-sys-tools)', count: 2 });
+    expect(native).toMatchObject({ label: '子代理', color: 'var(--cz-ctx-sys-tools)', count: 2 });
     expect(native.cost).toBeCloseTo(r.cost.bySource.native, 9);
     expect(native.children.map((n) => [n.key, n.label, n.count])).toEqual([
       ['type:native:Plan', 'Plan', 1],

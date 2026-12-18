@@ -120,8 +120,6 @@ function makeHarness(opts: {
     this.closed = false;
     this.intentional = false;
     this.startBaseDeny = [];
-    this.startMode = 'native';
-    this.startDelegatePrompt = '';
     this._startSnapshot = { profileId: '', inputs: captureInputs(this.startInputSources()) };
     if (this.probeMode) this._status = 'idle';
     else this.setStatus('starting');

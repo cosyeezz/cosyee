@@ -159,7 +159,6 @@ export class PiEngine extends EngineCore implements MainEngine {
     return this.effectiveDisabled().filter(t => bootSet.has(canonicalCosyeeToolName(t)));
   }
 
-  runningSubagent() { return 'delegate' as const; }
   async liveApply(deny: string[], profileId: string) {
     this.deny = [...deny];
     this.profileId = profileId;
@@ -169,7 +168,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private startInputSources(): StartInputSource[] {
     return [
       { key: 'disabledTools', read: () => JSON.stringify([...this.effectiveDisabled()].sort()) },
-      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.() ?? [])].sort()) },
       { key: 'prompt', read: () => this.buildPrompt(this.options.peerPrompt?.() ?? '') },
       { key: 'globalMain', read: () => readGlobalInjection('main') },
       { key: 'caveman', read: () => this.options.cavemanLevel?.() ?? '' },
@@ -196,7 +195,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private buildPrompt(peerPrompt: string) {
     const segments = bridgePromptParts({
       ...this.skills(), engine: 'pi', peer: peerPrompt, caveman: this.options.cavemanLevel?.() ?? null,
-      disabledTools: this.effectiveDisabled(), disabledAgents: this.options.disabledAgents?.('delegate') ?? [],
+      disabledTools: this.effectiveDisabled(), disabledAgents: this.options.disabledAgents?.() ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
@@ -239,7 +238,7 @@ export class PiEngine extends EngineCore implements MainEngine {
     const bootActiveNative = PI_DEFAULT_ACTIVE_NATIVE.filter(t => !bootDisabledSet.has(t));
     const bootProfile = {
       disabledTools: [...bootDisabled],
-      disabledAgents: { native: [], delegate: [...(this.options.disabledAgents?.('delegate') ?? [])] },
+      disabledAgents: [...(this.options.disabledAgents?.() ?? [])],
     };
     const ws = await this.bridge.listen({ bootProfile, canonicalOrder });
     if (this.closing) {

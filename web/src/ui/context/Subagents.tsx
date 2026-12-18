@@ -1,29 +1,26 @@
-// 上下文栏最底部的「子代理」：原生 / 委派两种模式互斥。
-// 原生 = Claude 自带 Agent 工具（跟随主会话账号，按别名设默认模型 / 强度及按类型覆盖）；
-// 委派 = 自定义委派工具（默认路线 + 每个代理类型可单独指定账号、模型与思考强度）。
+// 上下文栏最底部的「子代理」：Cosyee 委派工具（默认路线 + 每个代理类型可单独指定账号、模型与思考强度）。
 // 全局设置（GET / POST /api/subagents），改动对运行中的会话立即生效。
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  EFFORTS, SUBAGENT_MODES, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels, normalizeDisabledAgents,
+  normalizeDisabledAgents,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId,
-  type Effort, type ModelAlias, type SubagentAccountOption, type SubagentConfig, type SubagentMode,
-  type SubagentRoute, type SubagentRouteStep, type SubagentState, type SubagentTypeInfo, type SubagentTypeOverride,
+  type Effort, type SubagentAccountOption, type SubagentConfig,
+  type SubagentRoute, type SubagentRouteStep, type SubagentState, type SubagentTypeInfo,
 } from '@cosyee/shared';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { type MenuEntry } from '../menus/Menu';
 import { useMorph } from '../motion/morph';
 import { Markdown } from '../flow/Markdown';
 import { leavingProps } from '../motion/usePresence';
 import { api } from '../../core/api';
-import { Badge, Button, IconButton, SegmentedControl } from '../kit';
+import { Badge, Button, IconButton } from '../kit';
 import { Chevron, Fold, Reveal, useFoldOpen } from './Fold';
 import { Switch } from './Switch';
 import { useRowTip } from './useRowTip';
 import {
-  Pick, RouteCards, brandOf, buildGroupMenuItems, buildRouteControls, effortLabel,
-  expandStep, fitEffort, formatDshUnavailableReason, formatRouteSummary, groupMeta, resolveGroupDefaultAccountId, routeSummaryText,
+  Pick, RouteCards, brandOf, buildGroupMenuItems, buildRouteControls,
+  effortLabel, expandStep, formatDshUnavailableReason, formatRouteSummary, groupMeta, resolveGroupDefaultAccountId, routeSummaryText,
   switchRouteGroup, withFallbacks,
   type ClaudeAccountModels, type DelegateModelsEntry,
 } from './routeControls';
@@ -45,7 +42,7 @@ function dshGroupReasons(routeStatus: SubagentState['routeStatus']): Partial<Rec
 export interface SubagentsProps {
   state: SubagentState;
   onChange: (c: SubagentConfig) => void;
-  /** 当前主会话账号的 Claude 模型列表 / 映射表（原生面板与 Claude 账号兜底） */
+  /** 当前主会话账号的 Claude 模型列表 / 映射表（Claude 账号兜底） */
   modelList?: readonly CliModel[] | null;
   modelMap?: ApiModelMap | null;
   /** 按 Claude 账号 id 缓存的模型列表与映射表（委派 Claude 后端按账号读取） */
@@ -56,12 +53,12 @@ export interface SubagentsProps {
   delegateModels?: Record<string, DelegateModelsEntry>;
   /** 打开 agy / codex / pi 菜单时按需拉取；refresh = 强制重新拉 */
   onLoadDelegateModels?: (backend: DelegateBackendId, accountId: string, refresh: boolean) => void;
-  /** 当前会话 CLI 报告的智能体名（SessionMeta.agents）：原生模式额外合并，老服务端兜底；排除 fork */
+  /** 当前会话 CLI 报告的智能体名（SessionMeta.agents）：老服务端没给 state.agents 时兜底；排除 fork */
   sessionAgents?: readonly string[];
-  /** 老服务端没给 state.disabledAgents 时兜底（来自 usage.disabledAgents；兼容旧版数组格式） */
-  fallbackDisabledAgents?: Record<SubagentMode, readonly string[]> | readonly string[];
-  /** 开关代理类型（按模式，POST /api/agents）；不传则开关只读 */
-  onToggleAgent?: (mode: SubagentMode, name: string, enabled: boolean) => void;
+  /** 老服务端没给 state.disabledAgents 时兜底（来自 usage.disabledAgents；兼容旧版数组或按模式分组对象） */
+  fallbackDisabledAgents?: readonly string[] | { readonly native?: readonly string[]; readonly delegate?: readonly string[] };
+  /** 开关代理类型（POST /api/agents）；不传则开关只读 */
+  onToggleAgent?: (name: string, enabled: boolean) => void;
   /** 「CLI 已更新」提示里的按钮：打开新会话并把这段文字填进输入框；不传则不显示按钮 */
   onStartInNewSession?: (text: string) => void;
   /** 当前工作区：查看代理定义正文时按工作区找项目级定义 */
@@ -69,22 +66,6 @@ export interface SubagentsProps {
   /** 初始展开状态（调试页使用） */
   defaultOpen?: boolean;
 }
-
-interface ModeMeta {
-  label: string;
-  desc: string;
-}
-
-const MODE_META: Record<SubagentMode, ModeMeta> = {
-  native: {
-    label: '原生',
-    desc: '使用 Claude 自带的 Agent 工具派发子代理。',
-  },
-  delegate: {
-    label: '委派',
-    desc: '通过自定义委派工具派发子代理，可按代理类型分别指定账号类型与模型。',
-  },
-};
 
 /** 内置智能体的中文说明（自定义智能体用它自己的描述） */
 const BUILTIN_AGENTS: Record<string, string> = {
@@ -102,33 +83,26 @@ const BUILTIN_AGENTS: Record<string, string> = {
   'web-fetch': '抓取并阅读网页的子智能体（没有 WebFetch 工具时代替它）。',
 };
 
-const DELEGATE_ONLY_BUILTINS = new Set(['research', 'verify', 'implement', 'ui-review']);
-
 const SOURCE_TAG: Partial<Record<SubagentTypeInfo['source'], { label: string; title: string }>> = {
   projectSettings: { label: '项目', title: '项目级自定义智能体' },
   userSettings: { label: '用户', title: '用户级自定义智能体' },
   plugin: { label: '插件', title: '插件提供的智能体' },
 };
 
-/** 合并可配置的代理类型：state.agents 优先，原生额外合并会话报告的类型，老服务端用会话列表兜底，始终排除 fork；内置 research/verify/implement/ui-review 仅在委派模式显示 */
+/** 合并可配置的代理类型：state.agents 优先，老服务端用会话列表兜底，始终排除 fork */
 export function resolveAgentTypes(
   stateAgents: readonly SubagentTypeInfo[] | undefined,
   sessionAgents: readonly string[] | undefined,
-  mode: SubagentMode,
 ): SubagentTypeInfo[] {
   const out: SubagentTypeInfo[] = [];
   const seen = new Set<string>();
   const add = (info: SubagentTypeInfo) => {
     if (!info.name || info.name === 'fork' || seen.has(info.name)) return;
-    if (mode !== 'delegate' && info.source === 'builtin' && DELEGATE_ONLY_BUILTINS.has(info.name)) return;
     seen.add(info.name);
     out.push(info);
   };
   if (stateAgents) {
     for (const a of stateAgents) add(a);
-    if (mode === 'native' && sessionAgents) {
-      for (const name of sessionAgents) add({ name, description: BUILTIN_AGENTS[name] ?? '', source: 'builtin' });
-    }
   } else if (sessionAgents) {
     for (const name of sessionAgents) add({ name, description: BUILTIN_AGENTS[name] ?? '', source: 'builtin' });
   }
@@ -289,7 +263,7 @@ interface AgentView {
   desc: string;
   enabled: boolean;
   hidden: boolean;
-  /** 单独配置的摘要（委派 = 单独路线；原生 = 模型 / 强度覆盖）；空 = 跟随默认 */
+  /** 单独路线的摘要；空 = 跟随默认 */
   custom: string;
   /** 单独路线的主账号类型品牌 */
   brand?: BrandKind;
@@ -315,101 +289,7 @@ export const Subagents = memo(function Subagents({
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
-  const { config, effective, accounts, defaultAccounts, routeFallbacks } = state;
-  const fallback = effective !== config.mode;
-
-  // 记录切换方向（-1 向左、+1 向右、0 首次渲染）与高度平滑过渡（不随 prefers-reduced-motion 关闭）
-  const prevMode = useRef<SubagentMode>(config.mode);
-  const dirRef = useRef<number>(0);
-  if (prevMode.current !== config.mode) {
-    dirRef.current = SUBAGENT_MODES.indexOf(config.mode) > SUBAGENT_MODES.indexOf(prevMode.current) ? 1 : -1;
-    prevMode.current = config.mode;
-  }
-  const panelRef = useRef<HTMLDivElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const lastHeight = useRef<number | null>(null);
-
-  useLayoutEffect(() => {
-    const panel = panelRef.current;
-    const stage = stageRef.current;
-    if (!open || !panel || !stage) {
-      lastHeight.current = null;
-      return;
-    }
-    const toH = stage.scrollHeight;
-    const fromH = lastHeight.current;
-    lastHeight.current = toH;
-    if (fromH === null || Math.abs(toH - fromH) < 1) {
-      panel.style.height = '';
-      panel.style.overflow = '';
-      return;
-    }
-    panel.style.height = `${fromH}px`;
-    panel.style.overflow = 'hidden';
-    void panel.offsetHeight;
-    panel.style.height = `${toH}px`;
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      panel.style.height = '';
-      panel.style.overflow = '';
-      lastHeight.current = stage.scrollHeight;
-    };
-    const onEnd = (e: TransitionEvent) => {
-      if (e.target === panel && e.propertyName === 'height') finish();
-    };
-    panel.addEventListener('transitionend', onEnd);
-    const timer = window.setTimeout(finish, 240);
-    return () => {
-      panel.removeEventListener('transitionend', onEnd);
-      window.clearTimeout(timer);
-      const curH = panel.getBoundingClientRect().height;
-      if (curH > 0) lastHeight.current = curH;
-    };
-  }, [config.mode, open, fallback]);
-
-  useEffect(() => {
-    if (open && stageRef.current && panelRef.current && !panelRef.current.style.height) {
-      lastHeight.current = stageRef.current.scrollHeight;
-    }
-  });
-
-  const setMode = (mode: SubagentMode) => {
-    if (mode === config.mode) return;
-    setDetail(null);
-    if (mode === 'delegate' && !config.delegate.default && accounts.length > 0) {
-      const first = accounts[0]!;
-      onChange({
-        ...config,
-        mode: 'delegate',
-        delegate: {
-          ...config.delegate,
-          default: { backend: backendForGroup(first.group), group: first.group, model: null, effort: null },
-        },
-      });
-      return;
-    }
-    onChange({ ...config, mode });
-  };
-
-  const setNative = (p: Partial<SubagentConfig['native']>) =>
-    onChange({ ...config, native: { ...config.native, ...p } });
-
-  const setNativeAgentOverride = (name: string, next: SubagentTypeOverride<ModelAlias>) => {
-    const prevAgents = config.native.agents ?? {};
-    const nextAgents: Record<string, SubagentTypeOverride<ModelAlias>> = { ...prevAgents };
-    if (next.model === null && next.effort === null) {
-      delete nextAgents[name];
-    } else {
-      nextAgents[name] = next;
-    }
-    const { agents: _a, ...rest } = config.native;
-    onChange({
-      ...config,
-      native: Object.keys(nextAgents).length > 0 ? { ...rest, agents: nextAgents } : rest,
-    });
-  };
+  const { config, accounts, defaultAccounts, routeFallbacks } = state;
 
   const setDelegateDefault = (route: SubagentRoute) =>
     onChange({ ...config, delegate: { ...config.delegate, default: route } });
@@ -439,23 +319,6 @@ export const Subagents = memo(function Subagents({
     onChange(next.size > 0 ? { ...rest, hiddenAgents: [...next] } : rest);
   };
 
-  // 原生：只有别名可选（Agent 工具的 model 参数是枚举）
-  const primaryModels = menuModels(modelList, modelMap).primary;
-  const nativeLevels = effortsFor(config.native.model, modelList);
-  const nativeModels: MenuEntry[] = primaryModels.map((m) => ({
-    key: `nm:${m.id}`,
-    label: m.label,
-    note: m.note,
-    checked: config.native.model === m.id,
-    onSelect: () => setNative({ model: m.id as ModelAlias, effort: clampEffort(config.native.effort, effortsFor(m.id, modelList)) }),
-  }));
-  const nativeEfforts: MenuEntry[] = EFFORTS.filter((e) => nativeLevels?.includes(e.id)).map((e) => ({
-    key: `ne:${e.id}`,
-    label: e.label,
-    checked: config.native.effort === e.id,
-    onSelect: () => setNative({ effort: e.id }),
-  }));
-
   // 委派默认路线
   const defaultRoute = config.delegate.default;
   const defaultStatus = state.routeStatus?.default;
@@ -473,15 +336,16 @@ export const Subagents = memo(function Subagents({
       ),
   });
 
-  // 默认路线现在不可用的原因（只在委派模式提示；老服务端没有 routeStatus 时恒为 null）
-  const defaultDown = config.mode === 'delegate' && defaultStatus && !defaultStatus.ok
+  // 默认路线现在不可用的原因（老服务端没有 routeStatus 时按账号是否可用兜底）
+  const defaultHasAccount = !defaultRoute || accounts.some((a) => a.group === defaultRoute.group);
+  const defaultDown = defaultStatus && !defaultStatus.ok
     ? (defaultStatus.reason ?? '路线不可用')
-    : null;
+    : defaultRoute && !defaultHasAccount
+      ? '默认路线没有可用的账号'
+      : null;
 
-  // 装的 CLI 自上次探测启动成本后升级了的委派后端（只在委派模式提醒；已点「忽略本次」的同版本不再显示）
-  const probeStale = config.mode === 'delegate'
-    ? (state.probeStale ?? []).filter((p) => dismissedProbe[p.backend] !== p.to)
-    : [];
+  // 装的 CLI 自上次探测启动成本后升级了的委派后端（已点「忽略本次」的同版本不再显示）
+  const probeStale = (state.probeStale ?? []).filter((p) => dismissedProbe[p.backend] !== p.to);
 
   useEffect(() => {
     if (probeStale.length === 0 && dismissProbeError) setDismissProbeError(null);
@@ -526,33 +390,16 @@ export const Subagents = memo(function Subagents({
     }
   };
 
-  // 标题右侧摘要：模式已由标题上的切换表明，这里只写模型 / 路线
-  const nativeLabel = menuModelLabel(config.native.model, modelList, modelMap);
-  const delegateExtraParts = [defaultSummary.groupLabel, defaultSummary.modelText].filter(Boolean);
-  const extra = fallback
-    ? `已退回原生 · ${nativeLabel}`
-    : effective === 'native'
-      ? nativeLabel
-      : defaultDown !== null
-        ? `默认路线不可用 · ${defaultSummary.groupLabel}`
-        : delegateExtraParts.join(' · ');
-
-  const fallbackText =
-    state.fallbackReason
-    || (accounts.length === 0 ? '暂无可用委派账号' : '默认路线不可用');
-  // 退回原生另有原因（如委派工具停用）时，和默认路线的原因一起说清楚
-  const extraFallback = state.fallbackReason && state.fallbackReason !== defaultDown ? state.fallbackReason : null;
-
   // 代理类型与开关状态：已启用排在已关闭之前（组内保序）。
-  // 面板展开期间冻结排序所用的停用名单，拨动开关时不跳动；切模式、类型集合变化或下次重新展开时再重排。
-  const agentTypes = useMemo(() => resolveAgentTypes(state.agents, sessionAgents, config.mode), [state.agents, sessionAgents, config.mode]);
+  // 面板展开期间冻结排序所用的停用名单，拨动开关时不跳动；类型集合变化或下次重新展开时再重排。
+  const agentTypes = useMemo(() => resolveAgentTypes(state.agents, sessionAgents), [state.agents, sessionAgents]);
   const disabledSet = useMemo(
-    () => new Set(normalizeDisabledAgents(state.disabledAgents ?? fallbackDisabledAgents)[config.mode]),
-    [state.disabledAgents, fallbackDisabledAgents, config.mode],
+    () => new Set(normalizeDisabledAgents(state.disabledAgents ?? fallbackDisabledAgents)),
+    [state.disabledAgents, fallbackDisabledAgents],
   );
   const typeNamesKey = useMemo(() => agentTypes.map((a) => a.name).sort().join('\0'), [agentTypes]);
   const prevOpenRef = useRef(open);
-  const sortSnapRef = useRef<{ mode: SubagentMode; namesKey: string; disabled: ReadonlySet<string> } | null>(null);
+  const sortSnapRef = useRef<{ namesKey: string; disabled: ReadonlySet<string> } | null>(null);
   const justOpened = open && !prevOpenRef.current;
   prevOpenRef.current = open;
   if (
@@ -560,13 +407,12 @@ export const Subagents = memo(function Subagents({
     && (
       justOpened
       || !sortSnapRef.current
-      || sortSnapRef.current.mode !== config.mode
       || sortSnapRef.current.namesKey !== typeNamesKey
     )
   ) {
-    sortSnapRef.current = { mode: config.mode, namesKey: typeNamesKey, disabled: new Set(disabledSet) };
+    sortSnapRef.current = { namesKey: typeNamesKey, disabled: new Set(disabledSet) };
   }
-  const sortDisabled = sortSnapRef.current?.mode === config.mode ? sortSnapRef.current.disabled : disabledSet;
+  const sortDisabled = sortSnapRef.current?.disabled ?? disabledSet;
   const orderedAgentTypes = useMemo(() => sortAgentTypes(agentTypes, sortDisabled), [agentTypes, sortDisabled]);
   const offTypesCount = useMemo(() => agentTypes.filter((a) => disabledSet.has(a.name)).length, [agentTypes, disabledSet]);
 
@@ -577,9 +423,6 @@ export const Subagents = memo(function Subagents({
       enabled: !disabledSet.has(agent.name),
       hidden: hiddenSet.has(agent.name),
     };
-    if (config.mode === 'native') {
-      return { ...base, custom: nativeOverrideSummary(config.native.agents?.[agent.name], modelList, modelMap), downText: '', noMcp: false };
-    }
     const route = config.delegate.agents?.[agent.name] ?? null;
     const summary = route
       ? formatRouteSummary(route, accounts, defaultAccounts, claudeModels, delegateModels, modelList, modelMap)
@@ -611,91 +454,51 @@ export const Subagents = memo(function Subagents({
   // 收回动画播完才清掉；期间又点开了别的类型就不动它
   const closeDetail = (name: string) => setDetail((cur) => (cur === name ? null : cur));
 
-  const renderAgentConfig = (v: AgentView) =>
-    config.mode === 'native' ? (
-      <NativeAgentConfig
-        agent={v.agent}
-        config={config}
-        onOverride={(next) => setNativeAgentOverride(v.agent.name, next)}
-        primaryModels={primaryModels}
-        modelList={modelList}
-        modelMap={modelMap}
-        nativeLabel={nativeLabel}
-      />
-    ) : (
-      <DelegateAgentConfig
-        agent={v.agent}
-        route={config.delegate.agents?.[v.agent.name] ?? null}
-        defaultRoute={defaultRoute}
-        defaultSummaryText={routeSummaryText(defaultSummary)}
-        accounts={accounts}
-        defaultAccounts={defaultAccounts}
-        unavailableGroupReasons={dshReasons}
-        onChangeRoute={(next) => setDelegateAgentRoute(v.agent.name, next)}
-        claudeModels={claudeModels}
-        onLoadClaudeModels={onLoadClaudeModels}
-        delegateModels={delegateModels}
-        onLoadDelegateModels={onLoadDelegateModels}
-        fallbackModelList={modelList}
-        fallbackModelMap={modelMap}
-      />
-    );
-
-  const modeSwitch = (
-    <SegmentedControl<SubagentMode>
-      size="sm"
-      role="radiogroup"
-      aria-label="子代理模式"
-      className={`cz-sub__mode${fallback ? ' is-fallback' : ''}`}
-      data-mode={config.mode}
-      value={config.mode}
-      onChange={setMode}
-      items={SUBAGENT_MODES.map((m) => ({
-        value: m,
-        label: (
-          <span className="cz-sub__mode-opt" title={MODE_META[m].desc}>
-            {MODE_META[m].label}
-            {fallback && effective === m && <span className="cz-sub__opt-eff" title="当前实际生效" aria-hidden="true" />}
-          </span>
-        ),
-      }))}
+  const renderAgentConfig = (v: AgentView) => (
+    <DelegateAgentConfig
+      agent={v.agent}
+      route={config.delegate.agents?.[v.agent.name] ?? null}
+      defaultRoute={defaultRoute}
+      defaultSummaryText={routeSummaryText(defaultSummary)}
+      accounts={accounts}
+      defaultAccounts={defaultAccounts}
+      unavailableGroupReasons={dshReasons}
+      onChangeRoute={(next) => setDelegateAgentRoute(v.agent.name, next)}
+      claudeModels={claudeModels}
+      onLoadClaudeModels={onLoadClaudeModels}
+      delegateModels={delegateModels}
+      onLoadDelegateModels={onLoadDelegateModels}
+      fallbackModelList={modelList}
+      fallbackModelMap={modelMap}
     />
   );
 
   const chip = (v: AgentView) => (
-    <AgentChip key={v.agent.name} view={v} mode={config.mode} onOpen={() => setDetail(v.agent.name)} />
+    <AgentChip key={v.agent.name} view={v} onOpen={() => setDetail(v.agent.name)} />
   );
 
   return (
     <Fold
       title="子代理"
       icon="tool-agent"
-      className={`cz-ctx__agents is-mode-${config.mode}`}
-      extra={extra}
-      tone={fallback || defaultDown !== null ? 'warn' : 'on'}
-      action={modeSwitch}
+      iconSize={15}
+      className="cz-ctx__agents"
+      tone={defaultDown !== null ? 'warn' : 'on'}
       open={open}
       onToggle={toggleOpen}
     >
-      <div className="cz-sub" data-mode={config.mode}>
+      <div className="cz-sub">
         {/* 提示卡：标题、原因、说明各占一行（「 · 」只留在文本里给读屏，视觉上换行） */}
-        <Appear show={fallback || defaultDown !== null} gap="var(--sp-2)">
+        <Appear show={defaultDown !== null} gap="var(--sp-2)">
           <div
-            // 默认路线不可用比一般的退回提示更要紧：同一张提示卡换成危险色
-            className={`cz-sub__banner${defaultDown !== null ? ' is-route-down' : ''}`}
-            role={defaultDown !== null ? 'alert' : 'status'}
+            className="cz-sub__banner is-route-down"
+            role="alert"
           >
             <Icon name="info" size={14} />
             <span className="cz-sub__banner-text">
-              <strong className="cz-sub__banner-title">{defaultDown !== null ? '默认路线不可用' : '已退回原生'}</strong>
-              <span className="cz-sub__banner-meta"><span className="cz-sub__banner-sep">{' · '}</span><KeepTime text={defaultDown ?? fallbackText} /></span>
-              {defaultDown !== null && (
-                <span className="cz-sub__banner-body">
-                  {fallback
-                    ? `已退回原生${extraFallback ? `：${extraFallback}` : ''}`
-                    : '跟随默认路线的子代理可能派发失败，可换一个账号类型或默认账号。'}
-                </span>
-              )}
+              <strong className="cz-sub__banner-title">默认路线不可用</strong>
+              <span className="cz-sub__banner-meta"><span className="cz-sub__banner-sep">{' · '}</span><KeepTime text={defaultDown ?? '路线不可用'} /></span>
+              <span className="cz-sub__banner-body">跟随默认路线的子代理可能派发失败，可换一个账号类型或默认账号。</span>
             </span>
           </div>
         </Appear>
@@ -741,90 +544,62 @@ export const Subagents = memo(function Subagents({
           )}
         </Appear>
 
-        <div ref={panelRef} className="cz-sub__panel">
-          <div
-            key={config.mode}
-            ref={stageRef}
-            className="cz-sub__stage"
-            style={{ '--sub-dir': dirRef.current } as React.CSSProperties}
-          >
-            <div className={`cz-sub__card${fallback ? ' is-dim' : ''}`}>
-              {config.mode === 'native' && (
-                <>
-                  <div className="cz-sub__acct">
-                    <span className="cz-sub__acct-k">账号：</span>
-                    <span className="cz-sub__acct-v" title="跟随主会话账号">跟随主会话账号</span>
-                  </div>
-                  <div className="cz-sub__fields">
-                    <div className={`cz-sub__field${nativeLevels ? '' : ' is-full'}`}>
-                      <span className="cz-sub__field-label">默认模型</span>
-                      <Pick name="原生子代理模型" label={nativeLabel} items={nativeModels} />
-                    </div>
-                    {nativeLevels && (
-                      <div className="cz-sub__field">
-                        <span className="cz-sub__field-label">默认思考强度</span>
-                        <Pick name="原生子代理思考强度" label={effortLabel(config.native.effort)} items={nativeEfforts} effort />
+        <div className="cz-sub__panel">
+          <div className="cz-sub__stage">
+            <div className="cz-sub__card">
+              <div className="cz-sub__route">
+                {/* 不可用的原因只在顶部提示卡里说一次，这里只标一个状态点 */}
+                <div className="cz-sub__route-head">
+                  <span className="cz-sub__route-title">默认路线</span>
+                  <span className="cz-sub__route-tags">
+                    {defaultStatus?.mcp === false && <NoMcpTag />}
+                    {defaultDown !== null && (
+                      <span className="cz-sub__tag is-down" title={defaultDown}>
+                        <span className="cz-sub__tag-dot" aria-hidden="true" />
+                        不可用
+                      </span>
+                    )}
+                  </span>
+                </div>
+                {accounts.length === 0 && !defaultRoute ? (
+                  <p className="cz-sub__route-empty">当前没有可用的子代理账号，请先在账号管理中添加或登录；未选择可用路线时无法派发子代理。</p>
+                ) : (
+                  <>
+                    {defaultRoute ? (
+                      <RouteCards
+                        label="默认路线"
+                        mainPrefix="默认路线"
+                        route={defaultRoute}
+                        accounts={accounts}
+                        defaultAccounts={defaultAccounts}
+                        unavailableGroupReasons={dshReasons}
+                        onChange={setDelegateDefault}
+                        claudeModels={claudeModels}
+                        onLoadClaudeModels={onLoadClaudeModels}
+                        delegateModels={delegateModels}
+                        onLoadDelegateModels={onLoadDelegateModels}
+                        fallbackModelList={modelList}
+                        fallbackModelMap={modelMap}
+                      />
+                    ) : (
+                      <div className="cz-sub__field is-full">
+                        <span className="cz-sub__field-label">账号类型</span>
+                        <Pick
+                          name="默认路线账号类型"
+                          label={defaultSummary.groupLabel}
+                          icon={defaultSummary.group ? <BrandIcon kind={brandOf(defaultSummary.group)} size={14} /> : undefined}
+                          items={defaultGroupItems}
+                          minWidth={228}
+                        />
                       </div>
                     )}
-                  </div>
-                </>
-              )}
-
-              {config.mode === 'delegate' && (
-                <div className="cz-sub__route">
-                  {/* 不可用的原因只在顶部提示卡里说一次，这里只标一个状态点 */}
-                  <div className="cz-sub__route-head">
-                    <span className="cz-sub__route-title">默认路线</span>
-                    <span className="cz-sub__route-tags">
-                      {defaultStatus?.mcp === false && <NoMcpTag />}
-                      {defaultDown !== null && (
-                        <span className="cz-sub__tag is-down" title={defaultDown}>
-                          <span className="cz-sub__tag-dot" aria-hidden="true" />
-                          不可用
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                  {accounts.length === 0 && !defaultRoute ? (
-                    <p className="cz-sub__route-empty">当前没有可用的委派账号，请先在账号管理中添加或登录，目前保持原生模式生效。</p>
-                  ) : (
-                    <>
-                      {defaultRoute ? (
-                        <RouteCards
-                          label="默认路线"
-                          mainPrefix="默认委派"
-                          route={defaultRoute}
-                          accounts={accounts}
-                          defaultAccounts={defaultAccounts}
-                          unavailableGroupReasons={dshReasons}
-                          onChange={setDelegateDefault}
-                          claudeModels={claudeModels}
-                          onLoadClaudeModels={onLoadClaudeModels}
-                          delegateModels={delegateModels}
-                          onLoadDelegateModels={onLoadDelegateModels}
-                          fallbackModelList={modelList}
-                          fallbackModelMap={modelMap}
-                        />
-                      ) : (
-                        <div className="cz-sub__field is-full">
-                          <span className="cz-sub__field-label">账号类型</span>
-                          <Pick
-                            name="默认委派账号类型"
-                            label={defaultSummary.groupLabel}
-                            icon={defaultSummary.group ? <BrandIcon kind={brandOf(defaultSummary.group)} size={14} /> : undefined}
-                            items={defaultGroupItems}
-                            minWidth={228}
-                          />
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
+                  </>
+                )}
+              </div>
             </div>
 
             {agentTypes.length > 0 && (
-              <div className={`cz-sub__types${fallback ? ' is-dim' : ''}`}>
+              <div className="cz-sub__types">
                 <div className="cz-sub__types-head">
                   <span className="cz-sub__types-title">代理类型</span>
                   <span className="cz-sub__types-meta">
@@ -860,9 +635,8 @@ export const Subagents = memo(function Subagents({
         <AgentDetail
           key={detailView.agent.name}
           view={detailView}
-          mode={config.mode}
           cwd={cwd}
-          onToggleAgent={onToggleAgent ? (name, enabled) => onToggleAgent(config.mode, name, enabled) : undefined}
+          onToggleAgent={onToggleAgent}
           onHide={(hide) => setAgentHidden(detailView.agent.name, hide)}
           onClose={() => closeDetail(detailView.agent.name)}
         >
@@ -873,24 +647,10 @@ export const Subagents = memo(function Subagents({
   );
 });
 
-/** 原生代理类型单独设置的摘要（「Haiku 5.5 · 低」「默认 · 高」）；没单独设置为空 */
-function nativeOverrideSummary(
-  ov: SubagentTypeOverride<ModelAlias> | undefined,
-  modelList?: readonly CliModel[] | null,
-  modelMap?: ApiModelMap | null,
-): string {
-  if (!ov || (ov.model === null && ov.effort === null)) return '';
-  const mStr = ov.model !== null ? menuModelLabel(ov.model, modelList, modelMap) : null;
-  const eStr = ov.effort !== null ? effortLabel(ov.effort) : null;
-  if (mStr && eStr) return `${mStr} · ${eStr}`;
-  if (mStr) return mStr;
-  return `默认 · ${eStr}`;
-}
-
 /**
  * 代理类型 chip：状态点 + 名字 + 单独路线的品牌图标；悬停显示描述与配置摘要，点击从 chip 位置展开详情浮窗。
  */
-function AgentChip({ view, mode, onOpen }: { view: AgentView; mode: SubagentMode; onOpen: () => void }) {
+function AgentChip({ view, onOpen }: { view: AgentView; onOpen: () => void }) {
   const { agent, desc, enabled, custom, brand, downText, noMcp } = view;
   const sourceTag = SOURCE_TAG[agent.source];
   const tip = useRowTip<HTMLButtonElement>(() => (
@@ -909,7 +669,7 @@ function AgentChip({ view, mode, onOpen }: { view: AgentView; mode: SubagentMode
         <span className="cz-ctx__tip-why">{enabled ? '已开启' : '已关闭'}</span>
       </div>
       <div className="cz-ctx__tip-row">
-        <span className="cz-ctx__tip-k">{mode === 'native' ? '模型' : '路线'}</span>
+        <span className="cz-ctx__tip-k">路线</span>
         <span className="cz-ctx__tip-why">{custom || '跟随默认'}</span>
       </div>
       {downText && (
@@ -960,10 +720,9 @@ function AgentChip({ view, mode, onOpen }: { view: AgentView; mode: SubagentMode
  * 点浮窗外或按 Esc 关闭；下拉菜单（portal）里的点击不算点外面。
  */
 function AgentDetail({
-  view, mode, cwd, onToggleAgent, onHide, onClose, children,
+  view, cwd, onToggleAgent, onHide, onClose, children,
 }: {
   view: AgentView;
-  mode: SubagentMode;
   cwd?: string | null;
   onToggleAgent?: (name: string, enabled: boolean) => void;
   onHide: (hide: boolean) => void;
@@ -1024,7 +783,7 @@ function AgentDetail({
     <section
       ref={panelRef}
       tabIndex={-1}
-      className={`cz-flow cz-fp cz-subd is-mode-${mode}`}
+      className="cz-flow cz-fp cz-subd"
       role="dialog"
       aria-modal="false"
       aria-label={`代理类型：${agent.name}`}
@@ -1066,8 +825,8 @@ function AgentDetail({
             <span><FallbackText text={downText} /></span>
           </p>
         )}
-        <section className="cz-subd__sec" aria-label={mode === 'native' ? '模型与思考强度' : '路线'}>
-          <h3 className="cz-subd__h">{mode === 'native' ? '模型与思考强度' : '路线'}</h3>
+        <section className="cz-subd__sec" aria-label="路线">
+          <h3 className="cz-subd__h">路线</h3>
           <div className={`cz-subd__config${enabled ? '' : ' is-off'}`}>{children}</div>
           {defHints.length > 0 && <p className="cz-sub__agent-def">定义里写的是 {defHints.join(' · ')}</p>}
         </section>
@@ -1089,79 +848,6 @@ function AgentDetail({
       </div>
     </section>,
     document.body,
-  );
-}
-
-interface NativeAgentConfigProps {
-  agent: SubagentTypeInfo;
-  config: SubagentConfig;
-  onOverride: (next: SubagentTypeOverride<ModelAlias>) => void;
-  primaryModels: ReturnType<typeof menuModels>['primary'];
-  modelList?: readonly CliModel[] | null;
-  modelMap?: ApiModelMap | null;
-  nativeLabel: string;
-}
-
-/** 原生代理类型的单独模型 / 思考强度 */
-function NativeAgentConfig({
-  agent, config, onOverride, primaryModels, modelList, modelMap, nativeLabel,
-}: NativeAgentConfigProps) {
-  const ov: SubagentTypeOverride<ModelAlias> = config.native.agents?.[agent.name] ?? { model: null, effort: null };
-  const followModelNote = `跟随默认：${nativeLabel}${agent.model ? `（定义里写的是 ${agent.model}）` : ''}`;
-  const followEffortNote = `跟随默认：${effortLabel(config.native.effort)}${agent.effort ? `（定义里写的是 ${effortLabel(agent.effort)}）` : ''}`;
-
-  const effModel = ov.model ?? config.native.model;
-  const levels = effortsFor(effModel, modelList);
-  const defaultLevels = effortsFor(config.native.model, modelList);
-  const showEffort = !!levels && levels.length > 0;
-  const modelLabel = ov.model ? menuModelLabel(ov.model, modelList, modelMap) : '跟随默认';
-  const effortText = ov.effort ? effortLabel(ov.effort) : '跟随默认';
-
-  const modelItems: MenuEntry[] = [
-    {
-      key: 'follow',
-      label: '跟随默认',
-      note: followModelNote,
-      checked: ov.model === null,
-      onSelect: () => onOverride({ model: null, effort: fitEffort(ov.effort, defaultLevels) }),
-    },
-    ...primaryModels.map((m): MenuEntry => ({
-      key: `m:${m.id}`,
-      label: m.label,
-      note: m.note,
-      checked: ov.model === m.id,
-      onSelect: () => onOverride({ model: m.id as ModelAlias, effort: fitEffort(ov.effort, effortsFor(m.id, modelList)) }),
-    })),
-  ];
-  const effortItems: MenuEntry[] = [
-    {
-      key: 'follow',
-      label: '跟随默认',
-      note: followEffortNote,
-      checked: ov.effort === null,
-      onSelect: () => onOverride({ model: ov.model, effort: null }),
-    },
-    ...EFFORTS.filter((e) => levels?.includes(e.id)).map((e): MenuEntry => ({
-      key: `e:${e.id}`,
-      label: e.label,
-      checked: ov.effort === e.id,
-      onSelect: () => onOverride({ model: ov.model, effort: e.id }),
-    })),
-  ];
-
-  return (
-    <div className="cz-sub__fields">
-      <div className={`cz-sub__field${showEffort ? '' : ' is-full'}`}>
-        <span className="cz-sub__field-label">模型</span>
-        <Pick name={`${agent.name} 模型`} label={modelLabel} items={modelItems} />
-      </div>
-      {showEffort && (
-        <div className="cz-sub__field">
-          <span className="cz-sub__field-label">思考强度</span>
-          <Pick name={`${agent.name} 思考强度`} label={effortText} items={effortItems} effort />
-        </div>
-      )}
-    </div>
   );
 }
 

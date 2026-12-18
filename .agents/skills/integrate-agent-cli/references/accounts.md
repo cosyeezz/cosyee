@@ -93,7 +93,7 @@
 - **后端可用性**（`DelegateBackend`）：
   - `availability()` 按顺序检查：未安装 → 版本过低或协议不兼容 → 没有 active 账号（文案「没有 <名称> 账号」）→ active 账号未登录。
   - `accountAvailability(id)` 按顺序检查：未安装 → 版本或协议问题 → 账号已移除 → `loggedIn(id) === false`。`'unknown'` 视为可用，避免冷启动时误拦截。
-- **路线**：`server.ts` 的 `delegateAccounts` 返回这个后端的全部账号，作为 `SubagentAccountOption` 选项，`group` 填新 id。`routeAvailability` 会逐个过滤；不可用时，`Manager.subagentState` 退回 native，并填写 `fallbackReason`。
+- **路线**：`server.ts` 的 `delegateAccounts` 返回这个后端的全部账号，作为 `SubagentAccountOption` 选项，`group` 填新 id。`routeAvailability` 会逐个过滤；主会话固定只走 Cosyee 委派（不再有 native 模式，也没有 `effective`/`fallbackReason`），路线不可用时由 `SubagentState.routeStatus` 给出具体原因，新建派发会直接报错并提示配置可用路线或检查账号，不会静默换后端或回退原生。
 - **委派中遇到认证失败**（CLI 返回 auth 类错误）：
   - 标记该账号 `loggedIn=false`，写入失败缓存；
   - 调用 `onChanged()`；

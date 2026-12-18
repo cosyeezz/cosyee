@@ -20,8 +20,7 @@ export function gate(engine: CodexEngine, init: RunnerInit, name: string, input:
   const denySet = new Set([...deny, ...deny.map(canonicalCosyeeToolName)]);
   if (denySet.has(name) || denySet.has(tool.name) || denySet.has(canon) || denySet.has(canonTool)) return 'Tool disabled.';
   return engine.stopForDrain() ?? planReason(engine.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-    mode: 'delegate', deny, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
-    delegatePromptSent: true,
+    deny, disabledAgents: [...(init.disabledAgents?.() ?? [])],
   }) ?? undefined;
 }
 
@@ -40,7 +39,7 @@ export function registerBridge(
   const jobs = init.delegateJobs ?? new DelegateJobs({ onEvents: events => events.forEach(e => engine.pushExternal(e)) });
   const bootProfile = {
     disabledTools: [...bootDisabled],
-    disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
+    disabledAgents: [...(init.disabledAgents?.() ?? [])],
   };
   const mcp = registerEngineMcp(init.sessionId, {
     vaultDeps: init.vaultDeps,
@@ -50,7 +49,7 @@ export function registerBridge(
     bootProfile,
     profile: () => ({
       disabledTools: engine.effectiveDisabledTools(),
-      disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
+      disabledAgents: [...(init.disabledAgents?.() ?? [])],
     }),
     extra: [
       { def: SESSION_SEND_TOOL, call: async args => {

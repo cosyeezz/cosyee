@@ -21,8 +21,8 @@ export const KIND_LABEL: Record<LedgerWindowKind, string> = {
 
 export const LAYER_LABEL: Record<LedgerLayer, string> = {
   main: '主代理',
-  native: '原生子代理',
-  delegate: '委派',
+  native: '子代理（历史）',
+  delegate: '子代理',
   internal: '内部调用',
   translate: '翻译',
   mail: '邮件整理',

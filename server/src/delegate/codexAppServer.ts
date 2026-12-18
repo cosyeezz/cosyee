@@ -2,7 +2,7 @@
 // 按「可执行文件 + 账号 + 工作区」分桶，每进程多线程（thread）并发 + 弹性扩容，绝不跨账号或跨 cwd 复用；
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
-import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
+import { type ChildProcess, spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
 import { EMPTY_DELEGATE_TUNING, contextWindowOf, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
@@ -37,6 +37,7 @@ import {
   type TokenUsageBreakdown,
   isProtocolIncompatible,
   parseAccount,
+  parseCodexVersion,
   parseModelPage,
   parseRateLimitsResponse,
   parseThreadOpen,
@@ -115,6 +116,8 @@ export interface CodexPoolOptions {
   spawn?: typeof nodeSpawn;
   kill?: (pid: number) => void;
   now?: () => number;
+  /** 版本探测（测试注入）；缺省按 execPath 缓存调用 `--version` */
+  versionOf?: (execPath: string) => string | null;
   /** 当前活跃账号 id（hold 语义：切账号后只保活新账号的桶） */
   activeAccountId?: () => string;
   /** 需要保活的 codex 账号 id（委派路线里用到的）；传了就代替 activeAccountId 判断 hold */
@@ -181,6 +184,8 @@ export interface Ctx {
   backend?: 'codex';
   onServerRequest?: (method: string, params: unknown) => unknown | Promise<unknown>;
   extraArgs?: string[];
+  /** 当前 Codex 版本（用于按版本裁剪原生子代理禁用参数）；null/缺省按不放开原生子代理处理 */
+  version?: string | null;
   skipDelegateArgs?: boolean;
   textOnly: boolean;
   spawn: typeof nodeSpawn;
@@ -314,8 +319,13 @@ function threadConfigParam(
  * - computer_use：操作用户桌面；委派是免审批 + 完全访问，不能让它接管键鼠。
  * - 下级代理：委派本身就是子代理，再派下级的话工具步骤全在下级线程里，界面看不到、额度和时长也不可控。
  *   v1（features.multi_agent）关开关即可；v2 由模型目录的 multi_agent_version 强制开启，features.multi_agent_v2=false 关不掉，
- *   只能把每个会话的线程上限压到 1（只剩根线程），spawn_agent 会直接返回 "agent thread limit reached"。
- *   用户配置里 multi_agent_v2 写成布尔或表都能被这条覆盖（离线假模型实测）。
+ *   同时用 agents.enabled=false 关闭原生多代理工具、features.multi_agent_v2.disable_native_tools=true 隐藏 v2 工具，
+ *   并把每个会话的线程上限压到 1（只剩根线程），spawn_agent 会直接返回 "agent thread limit reached"。
+ *   0.179.0 离线 prompt-input 实测 v1/v2 模型均不再出现 spawn_agent 等原生工具；用户配置里 multi_agent_v2
+ *   写成布尔或表都能被这条覆盖（离线假模型实测）。旧版必须按版本分层（见 codexNativeSubagentArgs）：
+ *   0.144.x 把 agents.enabled=false 解析成角色表项（AgentRoleToml）导致启动失败，且无法隐藏原生子代理工具，
+ *   因此最低支持版本提升到 0.145.0（创建会话前直接拒绝并提示升级）；0.145.0–0.162.x 支持 agents.enabled=false，
+ *   但不支持 disable_native_tools；disable_native_tools 从 0.163.0 起支持（离线旧版实测 + 源码标签核对）。
  * - 其余是委派用不上、只会撑大首请求的内容：整块 skill 清单与自带 skill（委派只用主代理传入的），
  *   以及目标、休眠、插件、应用、工具推荐、生图、浏览器这些功能的工具。
  * - 向用户提问：request_user_input / request_user_input_async 由 tools.experimental_request_user_input.enabled（默认开）控制，
@@ -337,21 +347,50 @@ export const CODEX_DELEGATE_DISABLED_FEATURES = [
   'browser_use',
 ] as const;
 
+export const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
+
+/** 旧版 Codex 的明确升级提示（主会话与委派创建进程前共用）。 */
+export function codexVersionTooOldMessage(version: string): string {
+  return `Codex CLI 版本过低（${version}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`;
+}
+
+/**
+ * 原生子代理禁用参数，按版本分层：
+ * - 所有支持的版本（>= 0.145.0）：关闭 multi_agent_v2 特性 + 线程上限压到 1 + agents.enabled=false；
+ * - >= 0.163.0：再加 features.multi_agent_v2.disable_native_tools=true（0.145.0–0.162.x 无此字段会报错）。
+ * 省略 version 或版本未知（null）都按当前全量参数启动：不默许未知版本时放开原生子代理；
+ * 探测到旧版时才按旧版支持的子集裁剪。
+ */
+export function codexNativeSubagentArgs(version?: string | null): string[] {
+  const args = [
+    '-c', 'features.multi_agent_v2=false',
+    '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+    '-c', 'agents.enabled=false',
+  ];
+  const v = version ?? CODEX_DISABLE_NATIVE_TOOLS_MIN;
+  if (!versionLess(v, CODEX_DISABLE_NATIVE_TOOLS_MIN)) {
+    args.push('-c', 'features.multi_agent_v2.disable_native_tools=true');
+  }
+  return args;
+}
+
 /** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、提问工具这些固定参数不受覆盖影响 */
-export function codexDelegateFeatureArgs(tuning: DelegateTuning = EMPTY_DELEGATE_TUNING): string[] {
+export function codexDelegateFeatureArgs(
+  tuning: DelegateTuning = EMPTY_DELEGATE_TUNING,
+  version?: string | null,
+): string[] {
   const args: string[] = [];
   for (const f of tunedDenyList(CODEX_DELEGATE_DISABLED_FEATURES, 'codex', tuning)) {
     if (/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/.test(f)) args.push('-c', `features.${f}=false`);
   }
   args.push(
     '-c',
-    'features.multi_agent_v2.max_concurrent_threads_per_session=1',
-    '-c',
     'skills.include_instructions=false',
     '-c',
     'skills.bundled.enabled=false',
     '-c',
     'tools.experimental_request_user_input.enabled=false',
+    ...codexNativeSubagentArgs(version),
   );
   return args;
 }
@@ -410,8 +449,9 @@ export class CodexProc {
           ...Object.entries(TEXT_ONLY_CONFIG).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
           ...(isWin ? ['-c', 'windows.sandbox="unelevated"'] : []),
         ]
-      : [...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller)];
-    const args = [...codexAccountArgs(account.dir), ...featureArgs, ...(ctx.extraArgs ?? [])];
+      : [...codexDelegateFeatureArgs(getDelegateTuning(), ctx.version), ...codexBrowserCallerArgs(this.browserCaller)];
+    // 额外参数放在固定功能参数之前，确保原生子代理禁用等固定项不会被覆盖
+    const args = [...codexAccountArgs(account.dir), ...(ctx.extraArgs ?? []), ...featureArgs];
     this.connect(info.execPath, cwd, args);
     this.ready = this.initialize()
       .then(async () => {
@@ -692,6 +732,7 @@ export class CodexPool {
   private readonly spawn: typeof nodeSpawn;
   private readonly kill: (pid: number) => void;
   private readonly now: () => number;
+  private readonly versionOf: (execPath: string) => string | null;
   private readonly activeAccountId: () => string;
   private readonly heldAccountIds?: () => readonly string[];
   private readonly onRateLimits?: (accountId: string, raw: unknown) => void;
@@ -722,6 +763,7 @@ export class CodexPool {
     this.spawn = opts.spawn ?? nodeSpawn;
     this.kill = opts.kill ?? killTree;
     this.now = opts.now ?? Date.now;
+    this.versionOf = opts.versionOf ?? cachedVersionForPath;
     this.activeAccountId = opts.activeAccountId ?? (() => DEFAULT_ID);
     this.heldAccountIds = opts.heldAccountIds;
     this.onRateLimits = opts.onRateLimits;
@@ -800,12 +842,15 @@ export class CodexPool {
   }
 
   private spawnProc(key: string, bucket: CwdPool, execPath: string, cwd: string, account: CodexAccountRef): CodexProc {
+    const version = this.versionOf(execPath);
+    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error(codexVersionTooOldMessage(version));
     const p = new CodexProc(key, { execPath }, cwd, account, this.generation, {
       backend: 'codex',
       spawn: this.spawn,
       kill: this.kill,
       killSync: this.kill === killTree ? killTreeSync : this.kill,
       now: this.now,
+      version,
       requestTimeoutMs: this.requestTimeoutMs,
       baseEnv: this.baseEnv,
       textOnly: this.textOnly,
@@ -1899,7 +1944,7 @@ let shared: CodexPool | null = null;
 /** 服务端共享的单例；首次创建时注册退出钩子 */
 export function sharedCodexPool(): CodexPool {
   if (!shared) {
-    const pool = new CodexPool();
+    const pool = new CodexPool({ versionOf: cachedVersionForPath });
     process.once('exit', () => pool.dispose(true));
     shared = pool;
   }
@@ -1922,14 +1967,33 @@ export interface CodexBackendOptions {
 
 const versionCache = new Map<string, { version: string | null; at: number }>();
 
-/** 默认的版本探测：按路径缓存（成功缓存到进程结束，失败 60 秒后重试） */
-function cachedVersion(info: CodexInfo): string | null {
-  const hit = versionCache.get(info.execPath);
+function probeCodexVersionPath(execPath: string): string | null {
+  if (/\.[cm]?js$/i.test(execPath)) {
+    try {
+      const r = spawnSync(process.execPath, [execPath, '--version'], {
+        env: process.env, encoding: 'utf8', timeout: 8000, windowsHide: true,
+      });
+      if (r.error || r.status !== 0) return null;
+      return parseCodexVersion(String(r.stdout ?? ''));
+    } catch {
+      return null;
+    }
+  }
+  return probeCodexVersion(execPath, codexAccountEnv(null));
+}
+
+/** 默认的版本探测：按 execPath 缓存（成功缓存到进程结束，失败 60 秒后重试） */
+function cachedVersionForPath(execPath: string): string | null {
+  const hit = versionCache.get(execPath);
   if (hit && (hit.version !== null || Date.now() - hit.at < 60_000)) return hit.version;
   if (proxyPending()) return hit?.version ?? null;
-  const version = probeCodexVersion(info.execPath, codexAccountEnv(null));
-  versionCache.set(info.execPath, { version, at: Date.now() });
+  const version = probeCodexVersionPath(execPath);
+  versionCache.set(execPath, { version, at: Date.now() });
   return version;
+}
+
+function cachedVersion(info: CodexInfo): string | null {
+  return cachedVersionForPath(info.execPath);
 }
 
 export class CodexBackend implements DelegateBackend {
@@ -1979,7 +2043,7 @@ export class CodexBackend implements DelegateBackend {
     const info = this.info();
     if (!info) return { ok: false, reason: '未安装 Codex CLI' };
     const v = this.versionOf(info);
-    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级` };
+    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: codexVersionTooOldMessage(v) };
     const inc = this.pool.protocolIncompatible();
     if (inc) return { ok: false, reason: inc };
     if (this.accounts.activeLoggedIn() === false) return { ok: false, reason: 'Codex 账号未登录' };
@@ -1990,7 +2054,7 @@ export class CodexBackend implements DelegateBackend {
     const info = this.info();
     if (!info) return { ok: false, reason: '未安装 Codex CLI' };
     const v = this.versionOf(info);
-    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级` };
+    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: codexVersionTooOldMessage(v) };
     const inc = this.pool.protocolIncompatible();
     if (inc) return { ok: false, reason: inc };
     if (!this.accounts.accountFor(accountId)) return { ok: false, reason: 'Codex 账号已移除' };

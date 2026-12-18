@@ -95,7 +95,7 @@ export function resolveSubagentAccountText(opts: {
   const { run, subagents, subagentAccounts, localMachine = null } = opts;
   if (run.delegate !== true) return '主会话账号';
   const route = resolveDelegateRoute(run, subagents);
-  if (!route) return '委派账号';
+  if (!route) return '子代理';
   const backend = route.backend === 'remote' && machineLabel(route.accountId ?? '', localMachine) === '本机' ? '本机' : BACKEND_LABEL[route.backend];
   const label = route.backend === 'remote'
     ? route.accountId
