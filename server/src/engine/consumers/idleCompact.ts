@@ -108,7 +108,7 @@ function delay(view: IdleAdvisorView | undefined, now: number) {
 
 export class IdleCompact {
   private readonly entries = new Map<string, Alarm | Checked>();
-  // 新轮可能没有 usage。拒绝复用用户接手前的助手时间，弱键不延长驱动生命周期。
+  // 时间只排除更早的回复。同毫秒的新旧用量由宿主按消息和回合过滤后再交给 advisor。
   private lastMessageAt = new WeakMap<object, number>();
   private settings: IdleCompactSettings;
   private disposed = false;
@@ -160,14 +160,13 @@ export class IdleCompact {
     if (previous) {
       if (!('job' in previous) && previous.live === o.live(id)) return;
       this.forget(id);
-      // 撤观测会同步通知调度面板，期间可能已重排或关闭。
-      if (this.disposed || !this.settings.enabled || this.entries.has(id)) return;
+      if (!this.canArm(id)) return;
     }
     const view = o.advisor(id);
     const ms = delay(view, o.now());
     if (!view || ms === undefined) return;
     const live = o.live(id);
-    if (!live || view.lastAssistantAt < (this.lastMessageAt.get(live) ?? 0)) return;
+    if (!live || view.lastAssistantAt < (this.lastMessageAt.get(live) ?? 0) || !this.canArm(id)) return;
     const job = `session.engine.idle-compact:${id}`;
     const alarm: Alarm = { id, live, job, handle: undefined };
     alarm.handle = o.setTimer(this.check, ms, alarm);
@@ -177,6 +176,11 @@ export class IdleCompact {
       id: job, owner: `session:${id}`, title: '闲置预压缩看门狗', group: 'session',
       note: '在提示缓存失效前检查一次',
     });
+  }
+
+  // 撤观测和读取宿主状态都可能同步重入，不能覆盖新登记或在关闭后重新挂计时。
+  private canArm(id: string) {
+    return !this.disposed && this.settings.enabled && !this.entries.has(id);
   }
 
   /** 所有新消息都结束上一空闲期，仅豁免本实例生成的检查消息。 */
@@ -211,6 +215,10 @@ export class IdleCompact {
     this.lastMessageAt = new WeakMap();
   }
 
+  private meetsThreshold(view: IdleAdvisorView) {
+    return Number.isFinite(view.used) && view.used >= this.settings.minTokens;
+  }
+
   private readonly check = (alarm: Alarm) => {
     const { id } = alarm;
     // 定时器句柄可能复用，按登记对象比较。先撤观测，再复核最新状态。
@@ -221,18 +229,27 @@ export class IdleCompact {
       if (this.entries.get(id) !== alarm || !this.settings.enabled || o.live(id) !== alarm.live) return;
       const view = o.advisor(id);
       const ms = delay(view, o.now());
-      if (!view || ms === undefined || view.lastAssistantAt < (this.lastMessageAt.get(alarm.live) ?? 0)) return;
+      if (this.entries.get(id) !== alarm || !view || ms === undefined
+        || view.lastAssistantAt < (this.lastMessageAt.get(alarm.live) ?? 0)) return;
       if (ms > 0) {
         this.entries.delete(id);
         this.schedule(id);
         return;
       }
-      if (!Number.isFinite(view.used) || view.used < this.settings.minTokens || !o.quiescent(id)) return;
-      if (this.entries.get(id) !== alarm || o.live(id) !== alarm.live) return;
-      const messageId = randomUUID();
-      const checked: Checked = { live: alarm.live, active: { messageId, quiet: true } };
+      const replyAt = view.lastAssistantAt;
+      if (!this.meetsThreshold(view) || !o.quiescent(id)) return;
+      const message: EngineMessage = {
+        messageId: randomUUID(), source: 'system', meta: { origin: 'idle-check' },
+        content: [{ type: 'text', text: idleCheckText() }],
+      };
+      // 静止检查可能跨过截止时间，宿主也可能原地更新用量或重排。最后读钟，再认领本次登记。
+      const latest = o.advisor(id);
+      const live = o.live(id);
+      if (!latest || latest.lastAssistantAt !== replyAt || !this.meetsThreshold(latest)) return;
+      if (delay(latest, o.now()) !== 0 || live !== alarm.live || this.entries.get(id) !== alarm) return;
+      const checked: Checked = { live, active: { messageId: message.messageId, quiet: true } };
       this.entries.set(id, checked);
-      void this.send(id, checked, messageId);
+      void this.send(id, checked, message);
     } catch (error) {
       void this.report(id, error);
     } finally {
@@ -240,12 +257,9 @@ export class IdleCompact {
     }
   };
 
-  private async send(id: string, checked: Checked, messageId: string) {
+  private async send(id: string, checked: Checked, message: EngineMessage) {
     try {
-      const result = await this.options.send(id, {
-        messageId, source: 'system', meta: { origin: 'idle-check' },
-        content: [{ type: 'text', text: idleCheckText() }],
-      }, checked.live);
+      const result = await this.options.send(id, message, checked.live);
       if (result.state !== 'started' && result.state !== 'queued') {
         throw fault('CONFLICT', '闲置预压缩检查消息未被接收');
       }

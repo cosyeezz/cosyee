@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  createEngineSessionState, IDLE_COMPACT_DEFAULT, type EngineEvent, type EngineMessage,
+  applyEngineEvent, createEngineSessionState, IDLE_COMPACT_DEFAULT, type EngineEvent, type EngineMessage,
   type EngineTurnEnd, type IdleCompactSettings, type SendResult,
 } from '@cosyee/shared';
 import { DecisionStore } from '../../claude/decisionStore.js';
@@ -138,7 +138,9 @@ describe('闲置检查', () => {
     const t = setup();
     t.watch.schedule('s');
     t.state.view!.used = used;
+    t.options.quiescent = vi.fn(() => true);
     t.advance(50 * MIN);
+    expect(t.options.quiescent).not.toHaveBeenCalled();
     expect(t.sent).toEqual([]);
     expect(t.scheduler.snapshot()).toEqual([]);
   });
@@ -173,6 +175,137 @@ describe('闲置检查', () => {
     expect(t.timers[2].at).toBe(AT + 55 * MIN);
     t.advance(15 * MIN - 1);
     expect(t.sent).toHaveLength(1);
+  });
+
+  it.each([0, 1, 3])('截止前 1 ms 起检，静止判定耗时 %i ms 后按交付时刻决定', cost => {
+    const t = setup();
+    const checks: number[] = [];
+    t.options.quiescent = () => {
+      checks.push(t.state.now);
+      t.state.now += cost;
+      return true;
+    };
+    t.watch.schedule('s');
+    t.advance(HOUR - 1);
+    expect(checks).toEqual([9_599_999]);
+    expect(t.sent).toHaveLength(cost === 0 ? 1 : 0);
+    expect(t.watch.size).toBe(cost === 0 ? 1 : 0);
+    expect(t.timers.filter(timer => !timer.cancelled)).toHaveLength(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+    expect(t.errors).toEqual([]);
+  });
+
+  it('静止判定通过后最后一次读取 live 跨过截止点也不投递', () => {
+    const t = setup();
+    t.options.quiescent = () => {
+      t.options.live = () => { t.state.now++; return t.state.live; };
+      return true;
+    };
+    t.watch.schedule('s');
+    t.advance(HOUR - 1);
+    expect(t.state.now).toBe(AT + HOUR);
+    expect(t.sent).toEqual([]);
+    expect(t.watch.size).toBe(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+  });
+
+  const changes: [string, (state: ReturnType<typeof setup>['state']) => void][] = [
+    ['撤下顾问', s => { s.view = undefined; }],
+    ['失去 TTL 证据', s => { s.view = { ...s.view!, ttlMs: undefined }; }],
+    ['压缩清零', s => { s.view = { ...s.view!, used: 0 }; }],
+    ['用量失效', s => { s.view!.used = Infinity; }],
+    ['原地换成仍在窗口内的另一回复', s => { s.view!.lastAssistantAt++; }],
+    ['时钟退回窗口之前', s => { s.now -= 2 * MIN; }],
+  ];
+  it.each(changes)('静止判定期间%s，旧检查不能发送', (_, change) => {
+    const t = setup();
+    t.options.quiescent = () => { change(t.state); return true; };
+    t.watch.schedule('s');
+    t.advance(51 * MIN);
+    expect(t.sent).toEqual([]);
+    expect(t.watch.size).toBe(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+    expect(t.errors).toEqual([]);
+  });
+
+  it.each(['重排', '禁用', '关闭'])('首次登记读取 live 时同步%s，外层不得另挂计时', action => {
+    const t = setup();
+    const live = t.options.live;
+    t.options.live = id => {
+      t.options.live = live;
+      if (action === '重排') t.watch.schedule(id);
+      if (action === '禁用') t.watch.setIdleCompact({ enabled: false });
+      if (action === '关闭') t.watch.dispose();
+      return live(id);
+    };
+    t.watch.schedule('s');
+    const count = action === '重排' ? 1 : 0;
+    expect(t.timers).toHaveLength(count);
+    expect(t.watch.size).toBe(count);
+    expect(t.scheduler.snapshot()).toHaveLength(count);
+    t.watch.dispose();
+    expect(t.timers.every(timer => timer.cancelled)).toBe(true);
+    expect(t.scheduler.snapshot()).toEqual([]);
+  });
+
+  it('重排撤观测时同步关闭，不再访问已关闭的宿主顾问', () => {
+    const t = setup();
+    t.watch.schedule('s');
+    t.options.scheduler = {
+      observe: job => t.scheduler.observe(job),
+      unobserve: job => {
+        const removed = t.scheduler.unobserve(job);
+        t.watch.dispose();
+        return removed;
+      },
+    };
+    t.options.advisor = vi.fn(t.options.advisor);
+    t.watch.schedule('s');
+    expect(t.options.advisor).not.toHaveBeenCalled();
+    expect(t.watch.size).toBe(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+  });
+
+  it('到点读取顾问时新消息已在同一 live 重排，早到分支不能删除新登记再开计时', () => {
+    const t = setup();
+    t.watch.schedule('s');
+    const advisor = t.options.advisor;
+    t.options.advisor = id => {
+      t.options.advisor = advisor;
+      t.watch.onMessage(id, 'user');
+      t.state.view!.lastAssistantAt = t.state.now;
+      t.watch.schedule(id);
+      return advisor(id);
+    };
+    t.advance(50 * MIN);
+    expect(t.sent).toEqual([]);
+    expect(t.timers.filter(timer => !timer.cancelled)).toHaveLength(1);
+    expect(t.scheduler.snapshot()).toHaveLength(1);
+    t.watch.dispose();
+    expect(t.timers.every(timer => timer.cancelled)).toBe(true);
+    expect(t.scheduler.snapshot()).toEqual([]);
+  });
+
+  it('最后读取 live 时同周期重排，旧检查不能抢占新登记', () => {
+    const t = setup();
+    const live = t.options.live;
+    t.options.quiescent = () => {
+      t.options.quiescent = () => true;
+      t.options.live = id => {
+        t.options.live = live;
+        t.watch.schedule(id);
+        return live(id);
+      };
+      return true;
+    };
+    t.fire();
+    expect(t.sent).toEqual([]);
+    expect(t.scheduler.snapshot()).toHaveLength(1);
+    t.advance(0);
+    expect(t.sent).toHaveLength(1);
+    expect(t.scheduler.snapshot()).toEqual([]);
+    t.watch.dispose();
+    expect(t.watch.size).toBe(0);
   });
 
   const idle = () => ({
@@ -241,6 +374,78 @@ describe('闲置检查', () => {
     expect(t.sent).toHaveLength(1);
   });
 
+  it('比用户消息早 1 ms 的助手用量不能登记，也不能在到点被换回', () => {
+    const t = setup();
+    t.advance(1);
+    t.watch.onMessage('s', 'user');
+    t.watch.schedule('s');
+    expect(t.timers).toHaveLength(0);
+    t.state.view!.lastAssistantAt = t.state.now;
+    t.watch.schedule('s');
+    expect(t.timers).toHaveLength(1);
+    t.state.view!.lastAssistantAt = AT;
+    t.advance(50 * MIN);
+    expect(t.sent).toEqual([]);
+    expect(t.watch.size).toBe(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+  });
+
+  it('宿主按消息和回合过滤，同毫秒旧用量不能重排，新回复可以释放后重排', () => {
+    const t = setup();
+    let mirror = createEngineSessionState();
+    let expected = 'first';
+    let seq = 0;
+    const fold = (event: EngineEvent) => {
+      mirror = applyEngineEvent(mirror, { ...event, seq: ++seq });
+    };
+    const usage = (turnId: string, explicit = true) => fold({
+      ...base, kind: 'usage', turnId, data: {
+        requestId: turnId, turnId: explicit ? turnId : undefined, scope: 'main', at: AT, input: 20_000, output: 0,
+        cacheRead: 0, cacheWrite: 30_000, cacheWrite1h: 30_000,
+      },
+    });
+    t.options.advisor = () => {
+      const turn = mirror.lastTurn;
+      if (mirror.turn || !turn?.messageIds.includes(expected)) return;
+      const u = mirror.usage.find(item => item.scope === 'main' && item.turnId === turn.turnId);
+      if (!u || !u.cacheWrite1h) return;
+      return { used: (u.input ?? 0) + (u.cacheWrite ?? 0), lastAssistantAt: u.at, ttlMs: HOUR };
+    };
+    fold(start(expected, 'old'));
+    usage('old');
+    fold(end('old'));
+    t.watch.schedule('s');
+    expect(t.scheduler.snapshot()).toHaveLength(1);
+
+    expected = 'second';
+    t.watch.onMessage('s', expected);
+    expect(t.timers[0].cancelled).toBe(true);
+    t.watch.setIdleCompact({ enabled: true }); // 新消息尚未开轮，镜像仍保留上一轮。
+    expect(t.watch.size).toBe(0);
+    fold(start(expected, 'new'));
+    fold(end('new'));
+    usage('old'); // 旧轮修正晚到，时间戳与新消息相同。
+    expect(mirror.usage).toEqual([]);
+    usage('new', false); // 运行时可以补事件外层 turnId，不能据此认定驱动明确标记了归属。
+    expect(mirror.usage).toHaveLength(1);
+    t.watch.schedule('s');
+    expect(t.timers).toHaveLength(1);
+    expect(t.scheduler.snapshot()).toEqual([]);
+
+    usage('new');
+    t.watch.schedule('s');
+    expect(t.scheduler.snapshot()).toHaveLength(1);
+    t.watch.setIdleCompact({ minTokens: 50_000 });
+    expect(t.timers.map(timer => timer.cancelled)).toEqual([true, true, false]);
+    t.timers[0].run();
+    t.timers[1].run();
+    t.advance(50 * MIN);
+    expect(t.sent).toHaveLength(1);
+    expect(t.scheduler.snapshot()).toEqual([]);
+    t.watch.forget('s', t.state.live);
+    expect(t.watch.size).toBe(0);
+  });
+
   it('静止检查期间用户接手或驱动被替换，不得沿用检查前的实例发送', () => {
     for (const action of ['message', 'replace']) {
       const t = setup();
@@ -294,6 +499,24 @@ describe('闲置检查', () => {
 });
 
 describe('闲置设置', () => {
+  it('禁用时不枚举未登记的会话、不检查静止或报错，只广播一次', () => {
+    const t = setup();
+    const sessions = vi.fn(() => ['a', 'b', 'c']);
+    const quiescent = vi.fn((id: string) => {
+      if (id === 'b') throw new Error('状态不可用');
+      return true;
+    });
+    const onError = vi.fn(t.options.onError);
+    Object.assign(t.options, { sessions, quiescent, onError });
+    t.watch.setIdleCompact({ enabled: false });
+    expect([sessions.mock.calls.length, quiescent.mock.calls.length, onError.mock.calls.length]).toEqual([0, 0, 0]);
+    expect(t.broadcast).toHaveBeenCalledOnce();
+    expect(t.broadcast).toHaveBeenCalledWith({ ...IDLE_COMPACT_DEFAULT, enabled: false });
+    expect(t.timers).toHaveLength(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+    expect(t.watch.size).toBe(0);
+  });
+
   it('载入时取共享默认值，部分设置先持久化再广播，读写对象隔离', () => {
     const t = setup({ enabled: 1, minTokens: -1 });
     expect(t.watch.idleCompactSettings()).toEqual(IDLE_COMPACT_DEFAULT);
