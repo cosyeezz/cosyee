@@ -54,7 +54,15 @@ export interface DelegateBackendDirectory {
   dispose(): void;
 }
 
-export function createDelegateBackends(registry: EngineRegistry): DelegateBackendDirectory {
+export interface DelegateBackendsOptions {
+  /** 等待同一会话在途 close 完成的上限；默认与 DelegateJobs.prevRunWaitMs 一致。 */
+  closeWaitMs?: number;
+}
+
+export function createDelegateBackends(
+  registry: EngineRegistry,
+  options: DelegateBackendsOptions = {},
+): DelegateBackendDirectory {
   const backends = new Map<EngineType, GenericDelegateBackend>();
   let disposed = false;
   let refreshing: Promise<void> | null = null;
@@ -84,7 +92,7 @@ export function createDelegateBackends(registry: EngineRegistry): DelegateBacken
       if (disposed) return;
       const existing = backends.get(descriptor.type);
       if (existing) existing.update(descriptor, accounts);
-      else backends.set(descriptor.type, new GenericDelegateBackend(registry, descriptor, accounts ?? []));
+      else backends.set(descriptor.type, new GenericDelegateBackend(registry, descriptor, accounts ?? [], options));
     }
     for (const [type, backend] of backends) {
       if (!seen.has(type)) backend.markGone();
@@ -146,7 +154,7 @@ export function createDelegateBackends(registry: EngineRegistry): DelegateBacken
 export async function createDelegateBackend(
   registry: EngineRegistry,
   type: EngineType,
-  options: { descriptor?: EngineDescriptor } = {},
+  options: { descriptor?: EngineDescriptor } & DelegateBackendsOptions = {},
 ): Promise<GenericDelegateBackend> {
   let descriptor = options.descriptor;
   if (!descriptor) {
@@ -166,7 +174,7 @@ export async function createDelegateBackend(
       available: false,
       reason: '引擎未注册',
       capabilities: [],
-    }, []);
+    }, [], options);
   }
   let accounts: EngineAccountInfo[] = [];
   if (descriptor.available) {
@@ -177,7 +185,7 @@ export async function createDelegateBackend(
       accounts = [];
     }
   }
-  return new GenericDelegateBackend(registry, descriptor, accounts);
+  return new GenericDelegateBackend(registry, descriptor, accounts, options);
 }
 
 // ───────────────────────── 事件与用量翻译 ─────────────────────────
@@ -678,12 +686,16 @@ function compactResultOf(compaction: EngineCompaction): BackendCompactResult {
 
 // 沿用旧 Codex 的启动到完成时限。运行时看门狗要等到首个 running 事件才启动。
 const COMPACT_TIMEOUT_MS = 5 * 60_000;
+/** 与 DelegateJobs.prevRunWaitMs 默认值一致（server/src/delegate/jobs.ts:1079）。 */
+export const CLOSE_WAIT_MS = 30_000;
 
 export class GenericDelegateBackend implements DelegateBackend {
   private descriptor: EngineDescriptor;
   private readonly accounts = new Map<string, EngineAccountInfo>();
   private readonly modelCache = new Map<string, DelegateModelList>();
   private readonly busy = new Map<string, string | undefined>(); // sessionId → 已知的 accountId
+  private readonly closing = new Map<string, Promise<void>>(); // sessionId → 在途 close
+  private readonly closeWaitMs: number;
   private readonly active = new Map<string, EngineSession>();
   private readonly activeRuns = new Map<string, Promise<BackendResult>>();
 
@@ -691,8 +703,10 @@ export class GenericDelegateBackend implements DelegateBackend {
     private readonly registry: EngineRegistry,
     descriptor: EngineDescriptor,
     accounts: readonly EngineAccountInfo[] = [],
+    options: DelegateBackendsOptions = {},
   ) {
     this.descriptor = descriptor;
+    this.closeWaitMs = options.closeWaitMs ?? CLOSE_WAIT_MS;
     for (const account of accounts) this.accounts.set(account.ref.accountId, account);
   }
 
@@ -780,6 +794,40 @@ export class GenericDelegateBackend implements DelegateBackend {
     return { ok: false, reason: cap?.disabledReason ?? `${this.label} 不支持宿主压缩` };
   }
 
+  private trackClosing(sessionId: string, close: Promise<void>) {
+    this.closing.set(sessionId, close);
+    void close.finally(() => {
+      if (this.closing.get(sessionId) === close) this.closing.delete(sessionId);
+    });
+  }
+
+  private async waitClosing(
+    pending: Promise<void>,
+    signal: AbortSignal,
+  ): Promise<'done' | 'timeout' | 'aborted'> {
+    if (signal.aborted) return 'aborted';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      return await new Promise<'done' | 'timeout' | 'aborted'>((resolve) => {
+        let settled = false;
+        const finish = (result: 'done' | 'timeout' | 'aborted') => {
+          if (settled) return;
+          settled = true;
+          resolve(result);
+        };
+        timer = setTimeout(() => finish('timeout'), this.closeWaitMs);
+        timer.unref?.();
+        onAbort = () => finish('aborted');
+        signal.addEventListener('abort', onAbort, { once: true });
+        void pending.then(() => finish('done'));
+      });
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   /**
    * 对空闲会话做一次按需压缩：恢复会话，调引擎 compact.start 并在事件流里等 compaction 终态。
    * 超时 / 失败返回 ok:false，不抛错；用户取消时抛 BackendError('已取消')。
@@ -803,6 +851,14 @@ export class GenericDelegateBackend implements DelegateBackend {
     try {
       // 压缩与 run 互斥：避免压缩收尾关闭会话时打断随后排队启动的 run。
       this.busy.set(o.sessionId, o.accountId);
+      const pendingClose = this.closing.get(o.sessionId);
+      if (pendingClose) {
+        const wait = await this.waitClosing(pendingClose, o.signal);
+        if (wait === 'aborted') {
+          throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
+        }
+        if (wait === 'timeout') return { ok: false, detail: '等待会话关闭超时，无法压缩' };
+      }
       try {
         binding = await resumeSession(this.registry, o.sessionId, {
           type: this.id,
@@ -943,8 +999,12 @@ export class GenericDelegateBackend implements DelegateBackend {
       try {
         if (binding) {
           // 取消或超时时驱动可能仍卡在 compact，不能让串行队列里的关闭拖住返回。
-          if (stopped || o.signal.aborted || timedOut) void binding.session.close().catch(() => {});
-          else await binding.session.close().catch(() => {});
+          if (stopped || o.signal.aborted || timedOut) {
+            const closeP = binding.session.close().catch(() => {});
+            this.trackClosing(o.sessionId, closeP);
+          } else {
+            await binding.session.close().catch(() => {});
+          }
         }
       } finally {
         this.busy.delete(o.sessionId);
@@ -977,6 +1037,15 @@ export class GenericDelegateBackend implements DelegateBackend {
     try {
       if (o.sessionId) {
         this.busy.set(o.sessionId, o.accountId);
+        const pendingClose = this.closing.get(o.sessionId);
+        if (pendingClose) {
+          const wait = await this.waitClosing(pendingClose, o.signal);
+          if (wait === 'aborted') throw new BackendError('已取消', o.sessionId, o.accountId);
+          if (wait === 'timeout') {
+            throw toBackendError({ code: 'CONFLICT', message: '等待会话关闭超时，无法继续该会话', retryable: false },
+              this.id, { sessionId: o.sessionId, accountId: this.busy.get(o.sessionId) ?? o.accountId });
+          }
+        }
         const binding = await resumeSession(this.registry, o.sessionId, {
           type: this.id,
           ...(o.accountId ? { accountId: o.accountId } : {}),
