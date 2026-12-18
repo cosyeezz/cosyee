@@ -224,12 +224,19 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     if (!s.record.ephemeral) this.notify({ kind: 'session.removed', machine: this.machine, sessionId: s.sessionId });
   }
 
-  session(id: string): Promise<Session>;
-  session(id: string, machine?: string): Promise<EngineSession>;
-  async session(id: string, machine = this.machine): Promise<EngineSession> {
+  isCurrent(session: Session) {
+    return this.handles.get(session.sessionId) === session;
+  }
+
+  /** 查询冷会话期间只看已存在的句柄，不能把一次查询变成常驻会话。 */
+  peekLocal(id: string) {
     this.check();
-    if (machine !== this.machine) return this.peer(machine).session(id);
-    const existing = this.handles.get(id);
+    return this.handles.get(id);
+  }
+
+  /** 只取已登记的本机会话。同步固定句柄，不接管原生会话、不启动驱动。 */
+  localSession(id: string) {
+    const existing = this.peekLocal(id);
     if (existing) return existing;
     const record = this.store.get(id);
     if (record) {
@@ -237,6 +244,17 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
       this.handles.set(id, s);
       return s;
     }
+  }
+
+  session(id: string): Promise<Session>;
+  session(id: string, machine?: string): Promise<EngineSession>;
+  async session(id: string, machine = this.machine): Promise<EngineSession> {
+    if (machine !== this.machine) {
+      this.check();
+      return this.peer(machine).session(id);
+    }
+    const existing = this.localSession(id);
+    if (existing) return existing;
     for (const e of this.engines.values()) {
       const adopted = await e.adapter.adopt?.(id);
       if (adopted) {

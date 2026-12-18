@@ -5,6 +5,7 @@ import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
 
 const JOB_ID = 'engine.retryPoll';
 type Reset = Exclude<StopResetAction, 'retry'>;
+type RetryCapture = { current: () => boolean; release?: () => void };
 
 export interface RetryPollerOptions {
   scheduler: Pick<Scheduler, 'register' | 'unregister'>;
@@ -22,8 +23,10 @@ export interface RetryPollerOptions {
   idle(sessionId: string): RetryIdleInput;
   cwdOf?(sessionId: string): string | undefined;
   findCwd?(sessionId: string): Promise<string | null | undefined>;
+  /** 普通重试在首个异步查询之前固定本机绑定。 */
+  captureRetry?(sessionId: string): RetryCapture;
   /** 由发送方一次性写 retrying、累加 attempts，且负责发送失败后的状态。 */
-  executeRetry(sessionId: string, expected: StopInfo, cwd: string): Promise<unknown>;
+  executeRetry(sessionId: string, expected: StopInfo, cwd: string, current?: () => boolean): Promise<unknown>;
   onReset: Record<Reset, (sessionId: string, expected: StopInfo) => Promise<unknown>>;
   onError?(sessionId: string, error: unknown): void | Promise<void>;
 }
@@ -82,7 +85,7 @@ export class RetryPoller {
         if (!due(stop, now) || seen.has(id) || this.retrying.has(id)) continue;
         seen.add(id);
         const action = stop.kind === 'rate_limit' ? stop.onReset : undefined;
-        const work = this.dispatch(id, { ...stop }, action);
+        const work = this.dispatch(id, structuredClone(stop), action);
         // 借号压缩可能跨越多轮轮询，单独保留该会话的占用。
         if (action !== 'compact') await work;
       }
@@ -93,6 +96,7 @@ export class RetryPoller {
 
   private async dispatch(id: string, expected: StopInfo, action?: StopResetAction) {
     const o = this.options;
+    let capture: RetryCapture | undefined;
     this.retrying.add(id);
     try {
       if (!this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)) return;
@@ -101,18 +105,22 @@ export class RetryPoller {
         return;
       }
 
+      capture = o.captureRetry?.(id);
+      const current = capture?.current;
       let cwd = o.cwdOf?.(id) ?? expected.cwd;
       if (!cwd && o.findCwd) {
         try { cwd = await o.findCwd(id) ?? undefined; } catch { /* 与旧管理器一样按缺失处理 */ }
       }
       // 查目录期间可能已经取消、重新排期或启动了新回合，包括同为 waiting 的新记录。
-      if (this.paused() || !this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)) return;
+      if (this.paused() || !this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)
+        || current?.() === false) return;
       if (!cwd) {
         const { kind, reason, attempts } = expected;
         o.stops.set(id, { kind, reason, attempts, state: 'gave_up', at: this.now() });
         return;
       }
-      await o.executeRetry(id, expected, cwd);
+      if (current) await o.executeRetry(id, expected, cwd, current);
+      else await o.executeRetry(id, expected, cwd);
     } catch (error) {
       try {
         if (o.onError) return await o.onError(id, error);
@@ -120,6 +128,7 @@ export class RetryPoller {
       console.warn('[engine] 到期重试失败', id, error);
     } finally {
       this.retrying.delete(id);
+      capture?.release?.();
     }
   }
 }

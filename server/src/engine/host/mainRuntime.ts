@@ -63,7 +63,10 @@ export class MainRuntime {
     this.mains = new MainSessions(registry, info => {
       const main = options.optionsFor?.(info) ?? {};
       if (info.account.machine !== registry.machine || info.kind !== 'chat') return main;
-      return { ...main, now, canRetry: id => !this.paused(id), retryIdle: session => this.activity(session.sessionId, session) };
+      return {
+        ...main, now, canRetry: id => !this.paused(id), retryDelivery: this.retryDelivery,
+        retryIdle: session => this.activity(session.sessionId, session),
+      };
     }, this.stops);
     this.unwatch = registry.watch(change => {
       if (change.kind === 'session.removed') void this.mains.release(change.sessionId, change.machine);
@@ -122,24 +125,83 @@ export class MainRuntime {
     };
   }
 
-  private async executeRetry(id: string, expected: StopInfo, cwd: string) {
+  private capturePoll(id: string) {
+    const { registry } = this.options;
+    if (registry.peekLocal(id)) return { current: this.captureRetry(id) };
+    // 冷记录没有进程或在途回合。只在本次查询期间监听删除，防止同 id 重建又释放后
+    // 数据完全相同。若别处已取得句柄，下一轮从实际句柄重新检查。
     const record = this.localRecord(id);
-    if (!record || record.cwd !== cwd) return;
-    const session = await this.options.registry.session(id);
-    const previous = session.current.lastTurn?.turnId;
-    const current = () => {
-      if (this.paused(id) || session.busy || session.current.lastTurn?.turnId !== previous
-        || !isDeepStrictEqual(session.record.account, record.account)
-        || !isDeepStrictEqual(this.stops.get(id), expected)) return false;
-      session.check(); // 删除后马上复用同一 id、同一份排期，也不能重新挂接旧句柄。
-      return true;
+    let removed = false;
+    const release = registry.watch(change => {
+      if (change.kind === 'session.removed' && change.machine === registry.machine && change.sessionId === id) removed = true;
+    });
+    return {
+      current: () => !!record && !removed && !registry.peekLocal(id) && isDeepStrictEqual(this.localRecord(id), record),
+      release,
     };
-    if (!current()) return;
-    const main = await this.mains.resume(id, record.account, binding => binding.session === session && current());
+  }
+
+  private captureRetry(id: string) {
+    const record = this.localRecord(id);
+    if (!record) return () => false;
+    const { registry } = this.options;
+    const session = registry.peekLocal(id);
+    if (!session) return () => false;
+    const binding = session.record;
+    const previous = session.current.lastTurn;
+    return () => {
+      // 换走再换回也会替换本机绑定，不能复用上次的账号复核。
+      return registry.isCurrent(session) && session.record === binding && session.record.cwd === record.cwd
+        && isDeepStrictEqual(session.record.account, record.account)
+        && session.current.lastTurn === previous && !session.busy;
+    };
+  }
+
+  private async executeRetry(id: string, expected: StopInfo, cwd: string, initial?: () => boolean) {
+    if (!initial) return;
+    const { registry } = this.options;
+    let session = registry.peekLocal(id);
+    const record = session?.record ?? this.localRecord(id);
+    if (!record || record.cwd !== cwd) return;
+    let bound = initial;
+    const current = () => bound() && !this.paused(id) && isDeepStrictEqual(this.stops.get(id), expected);
+    const main = session
+      ? await this.mains.resume(id, record.account, binding => binding.session === session && current())
+      : await this.mains.resumeCold(record.account, () => {
+          if (!current()) return;
+          session = registry.localSession(id);
+          if (!session) return;
+          // 尚未让出执行，立即把冷记录检查交接给实际句柄。
+          bound = this.captureRetry(id);
+          return { session, info: session.describe() };
+        });
     // 账号校验期间可能改期、取消、删会话，或已经开完另一轮。retry 同步复核全部空闲条件再写 retrying。
     if (!main || main.session !== session || !current()) return;
-    return main.retry(true);
+    return main.retry(true, bound);
   }
+
+  // 轮询沿用查目录前的快照。用户主动重试则同步固定点击时的绑定，不受原 retryAt 限制。
+  private readonly retryDelivery: NonNullable<MainOptions['retryDelivery']> = (main, bound = this.captureRetry(main.id)) => {
+    const { session } = main;
+    if (!(session instanceof Session) || !bound()) return;
+    const sameSession = () => this.options.registry.isCurrent(session);
+    if (!sameSession()) return;
+    return {
+      sameSession,
+      send: async (message, ready) => {
+        try { return !!await session.send(message, () => bound() && ready()); }
+        catch (error) {
+          if (!sameSession()) return false; // remove 排在 send 前面，旧句柄已被释放。
+          throw error;
+        } finally {
+          // 冷会话可能直接经 session.configure 换号。回滚广播前同步观察者的实际绑定。
+          if (sameSession() && !isDeepStrictEqual(main.binding.info.account, session.record.account)) {
+            main.binding.info = session.describe();
+          }
+        }
+      },
+    };
+  };
 
   private async track<T>(work: Promise<T>) {
     this.running.add(work);
@@ -173,7 +235,8 @@ export class MainRuntime {
       idle: id => this.idle(id),
       cwdOf: id => o.cwdOf?.(id) ?? mains.peek(id)?.binding.info.cwd,
       findCwd: id => o.findCwd ? this.track(o.findCwd(id)) : Promise.resolve(this.localRecord(id)?.cwd),
-      executeRetry: (id, expected, cwd) => this.track(this.executeRetry(id, expected, cwd)),
+      captureRetry: id => this.capturePoll(id),
+      executeRetry: (id, expected, cwd, bound) => this.track(this.executeRetry(id, expected, cwd, bound)),
       onReset: { compact: reset('compact'), handoff: reset('handoff'), switch: reset('switch') },
     });
     try {

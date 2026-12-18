@@ -40,6 +40,7 @@ export class Session implements EngineSession {
   private readonly temporaryIds = new Set<string>();
   private readonly knownTurns = new Set<string>();
   private readonly steering = new Set<string>();
+  private queueHeld = false;
   private pending?: {
     turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean; batch?: EngineQueueItem[];
     replyTo?: string;
@@ -192,7 +193,10 @@ export class Session implements EngineSession {
     this.publishPersisted(() => this.store.transaction(work));
   }
 
-  private queue(items: EngineQueueItem[]) { this.stream.publish('queue', { items }); }
+  private queue(items: EngineQueueItem[]) {
+    this.queueHeld = false;
+    this.stream.publish('queue', { items });
+  }
 
   private delivered(item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
     const t = this.current.turn!;
@@ -403,7 +407,7 @@ export class Session implements EngineSession {
     }
   }
 
-  warm() { return this.serial(async () => { await this.start(); await this.pump(); }); }
+  warm() { return this.serial(async () => { await this.start(); this.queueHeld = false; await this.pump(); }); }
 
   private message(item: EngineQueueItem): DriverMessage {
     const paths = this.paths;
@@ -413,7 +417,7 @@ export class Session implements EngineSession {
   }
 
   private async prompt(item: EngineQueueItem, queued: boolean,
-      recovery?: { live: DriverSession; batch: EngineQueueItem[] }, replyTo?: string): Promise<SendResult> {
+      recovery?: { live: DriverSession; batch?: EngineQueueItem[] }, replyTo?: string): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
     const batch = recovery?.batch;
     const turnId = randomUUID();
@@ -453,10 +457,46 @@ export class Session implements EngineSession {
       await this.start();
     }
     const item = this.current.queue[0];
-    if (item) await this.prompt(item, true);
+    if (item && !this.queueHeld) await this.prompt(item, true);
   }
 
-  send(input: EngineMessage) { return this.serial(() => this.submit(input)); }
+  // 第二个参数仅供本机到期重试使用，不进入 EngineSession 或 Link。
+  send(input: EngineMessage, ready: () => boolean): Promise<SendResult | undefined>;
+  send(input: EngineMessage): Promise<SendResult>;
+  send(input: EngineMessage, ready?: () => boolean) {
+    if (!ready) return this.serial(() => this.submit(input));
+    const generation = this.generation;
+    return this.serial(async () => {
+      if (this.generation !== generation || !ready()) return;
+      const live = await this.start();
+      if (this.live !== live || !ready()) return;
+      // 同启动续接一样，收到匹配的开轮回执才登记系统消息。空批次不吸收普通队列。
+      return this.prompt({ ...input, mode: 'queue', at: Date.now() }, false, { live, batch: [] });
+    });
+  }
+
+  /** 本机订阅恢复冷队列。只尝试调用时的队首，仍由匹配的 turn.start 确认出队。 */
+  resumeQueue(allowed: () => boolean): Promise<void> {
+    const item = this.current.queue[0];
+    if (!item) return Promise.resolve();
+    const { record, generation } = this;
+    const account = accountKey(record.account);
+    const { cwd } = record;
+    const previous = this.current.lastTurn;
+    const ready = () => allowed() && this.registry.isCurrent(this) && this.record === record
+      && accountKey(this.record.account) === account && this.record.cwd === cwd
+      && this.current.queue[0] === item && this.current.lastTurn === previous
+      && !this.busy && !this.current.requests.length && !this.record.requests?.length
+      && this.current.compaction?.phase !== 'running' && !this.current.background.some(t => t.state === 'running');
+    return this.serial(async () => {
+      if (this.generation !== generation || !ready()) return;
+      // 启动中的自主回合结束也会安排 pump。队列未改变前，只能由有效订阅或显式 warm 放行。
+      this.queueHeld = true;
+      const live = await this.start();
+      if (this.live !== live || !ready()) return;
+      await this.prompt(item, true, { live });
+    });
+  }
 
   /** 本机启动恢复专用。和用户发送串行，拉起驱动后再核对旧回合、请求与宿主状态。 */
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {

@@ -58,14 +58,20 @@ export async function resumeSession(
   if (!info.resumable && info.status === 'exited') {
     throw fault('SESSION_CLOSED', info.resumeBlockedReason ?? '会话无法继续');
   }
-  const { type, machine, accountId } = info.account;
+  await checkResumeAccount(registry, info.account);
+  return { session, info };
+}
+
+/** 冷重试先用持久化绑定查账号，通过后再取得会话句柄。 */
+export async function checkResumeAccount(registry: EngineRegistry, account: AccountRef) {
+  const { type, machine, accountId } = account;
   const engine = await registry.get(type, machine);
-  const bound = (await engine.accounts()).find((a) => a.ref.accountId === accountId);
+  const bound = (await engine.accounts()).find(({ ref }) =>
+    ref.machine === machine && ref.type === type && ref.accountId === accountId);
   if (!bound) throw fault('ACCOUNT_NOT_FOUND', '会话绑定的账号不存在');
   if (bound.state === 'disabled' || bound.state === 'auth-required') {
     throw fault('ACCOUNT_UNAVAILABLE', '会话绑定的账号不可用');
   }
-  return { session, info };
 }
 
 /** 内部投递必须检查逐字段失败。页面 PATCH 则原样返回，供用户处理部分生效。 */

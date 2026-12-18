@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   applyEngineEvent, createEngineSessionState, type AccountRef, type BrowserCard, type ConfigureSession,
   type Decision, type DelegateJobInfo, type EngineError, type EngineEvent, type EngineMessage,
@@ -12,7 +13,7 @@ import { SessionCards, type CardOptions } from './cards.js';
 import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
 import type { StopStore } from './stops.js';
 import {
-  checkBinding, configure, displayText, openSession, resumeSession, type Binding, type NewSession, type Target,
+  checkBinding, checkResumeAccount, configure, displayText, openSession, resumeSession, type Binding, type NewSession, type Target,
 } from './session.js';
 
 export interface HostCards {
@@ -37,11 +38,19 @@ export interface MainOptions extends CardOptions {
   saveStop?: (stop: StopInfo | null) => void;
   now?: () => number;
   canRetry?: (sessionId: string) => boolean;
+  /** 本机宿主为手动和轮询重试共用串行投递。已接入但绑定失效时不得退回普通发送。 */
+  retryDelivery?(main: MainSession, bound?: () => boolean): RetryDelivery | undefined;
   /** 宿主只补驱动和外部活动，不能覆盖当前会话的队列、请求和卡片。 */
   retryIdle?: (session: EngineSession) => Omit<RetryIdleInput, 'state' | 'pendingCards'>;
   suggestAccount?: (from: AccountRef) => StopInfo['suggest'];
   onInterrupt?: () => void;
   onReset?: (action: Exclude<StopResetAction, 'retry'>, stop: StopInfo) => Promise<void>;
+}
+
+/** 本机重试专用，取消或绑定失效时返回 false，真正的发送失败仍抛错。 */
+interface RetryDelivery {
+  sameSession(): boolean;
+  send(message: EngineMessage, ready: () => boolean): Promise<boolean>;
 }
 
 export function stopInfo(
@@ -234,7 +243,7 @@ export class MainSession {
   }
 
   /** 接到已有调度器的到期轮询。换号或交接只能由用户已选择的 onReset 触发。 */
-  async retry(dueOnly = false) {
+  async retry(dueOnly = false, bound?: () => boolean) {
     const stop = this.stop;
     if (!stop || this.resetting || this.retryId || this.controller.signal.aborted
       || this.options.canRetry?.(this.id) === false) return false;
@@ -242,12 +251,13 @@ export class MainSession {
     if (dueOnly && (stop.state !== 'waiting' || typeof stop.retryAt !== 'number'
       || !Number.isFinite(stop.retryAt) || stop.retryAt > now)) return false;
     if (!isSessionIdleForRetry(this.id, this.retryIdle())) return false;
+    if (this.stop !== stop) return false; // 宿主判忙回调可能同步取消或改期。
     // 只有恢复动作本身失败才改写 stopped，落盘异常直接交给调用方。
-    const execute = async (action: () => Promise<unknown>) => {
-      try { await action(); }
+    const execute = async <T>(action: () => Promise<T>, owns = () => true) => {
+      try { return await action(); }
       catch (e) {
         this.retryId = undefined;
-        this.setStop({ ...stop, state: 'stopped', reason: e instanceof EngineFault ? e.message : '恢复执行失败' });
+        if (owns()) this.setStop({ ...stop, state: 'stopped', reason: e instanceof EngineFault ? e.message : '恢复执行失败' });
         throw e;
       }
     };
@@ -262,16 +272,34 @@ export class MainSession {
         if (this.stop === stop) this.setStop(null);
         return true;
       }
+      const delivery = this.options.retryDelivery?.(this, bound);
+      if (this.options.retryDelivery && !delivery) return false;
       const reason = {
         rate_limit: '因额度用尽', transient: '因网络或服务异常', fatal: '出错', interrupted: '因服务重启',
       }[stop.kind];
       const text = (dueOnly ? '【自动重试】' : '【重试】') + '上一次请求' + reason +
         '中断，请从中断处继续，不要重复已完成的步骤。';
       const messageId = randomUUID();
-      this.setStop({ ...stop, attempts: stop.attempts + 1, state: 'retrying', at: now });
-      this.retryId = messageId;
-      await execute(() => this.send({ messageId, source: 'system', content: [{ type: 'text', text }] }));
-      return true;
+      const message: EngineMessage = { messageId, source: 'system', content: [{ type: 'text', text }] };
+      const retrying: StopInfo = { ...stop, attempts: stop.attempts + 1, state: 'retrying', at: now };
+      // 写入会同步广播，监听器可能立即取消或写回内容完全相同的另一份记录。
+      let changes = 0;
+      const off = delivery && this.options.stops?.onChange(() => { changes++; }, this.id);
+      const owns = () => !delivery || (delivery.sameSession() && changes === 1
+        && isDeepStrictEqual(this.options.stops?.get(this.id), retrying));
+      const ready = () => !this.controller.signal.aborted && this.options.canRetry?.(this.id) !== false
+        && isSessionIdleForRetry(this.id, this.retryIdle()) && owns();
+      try {
+        this.setStop(retrying);
+        this.retryId = messageId;
+        if (!delivery) await execute(() => this.send(message));
+        else if (!await execute(() => delivery.send(message, ready), owns)) {
+          this.retryId = undefined;
+          if (owns()) this.setStop(stop);
+          return false;
+        }
+        return true;
+      } finally { off?.(); }
     } finally {
       this.resetting = false;
     }
@@ -365,6 +393,15 @@ export class MainSessions {
     const binding = await resumeSession(this.registry, id, target);
     // 等账号校验时会话可能已被删除，不能在 session.removed 之后又挂上旧观察者。
     if (current && !current(binding)) return;
+    return this.attach(binding);
+  }
+
+  /** 本机冷重试通过账号校验后，同步复核排期并取得句柄，避免为已取消的请求创建观察者。 */
+  async resumeCold(account: AccountRef, acquire: () => Binding | undefined) {
+    await checkResumeAccount(this.registry, account);
+    const binding = acquire();
+    if (!binding) return;
+    checkBinding(binding.info, account);
     return this.attach(binding);
   }
 
