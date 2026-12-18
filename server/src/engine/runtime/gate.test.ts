@@ -38,6 +38,61 @@ describe('账号闸门', () => {
     expect(onProcessesIdle.mock.calls).toEqual([[b], [a], [a]]);
   });
 
+  it.each([
+    ['会话', '成功'],
+    ['会话', '失败'],
+    ['查询', '成功'],
+    ['查询', '失败'],
+  ])('%s先结束，模型查询%s时也只在同账号最后一个会话关闭时通知', async (first, result) => {
+    const onProcessesIdle = vi.fn();
+    const f = fixture(true, { onProcessesIdle });
+    const { gate, placement } = f.registry;
+    try {
+      const engine = await f.registry.get(f.type);
+      const session = await engine.open({ cwd: f.cwd, account: b });
+      await session.warm();
+      const { driver } = await placement.driver(b);
+      const started = latch();
+      const release = latch();
+      const models = vi.spyOn(driver, 'models').mockImplementationOnce(async () => {
+        started.done();
+        await release.wait;
+        if (result === '失败') throw fault('MODEL_UNAVAILABLE', '查询失败');
+        return [];
+      });
+      const settled = vi.fn();
+      const query = engine.models({ account: b }).finally(settled);
+      try {
+        await Promise.race([started.wait, query]);
+        const sessionHolder = { sessionId: session.sessionId };
+        const queryHolder = { label: '查询模型', sessionId: undefined };
+        expect(gate.holders(b)).toMatchObject([sessionHolder, queryHolder]);
+        expect(settled).not.toHaveBeenCalled();
+        expect(onProcessesIdle).not.toHaveBeenCalled();
+
+        if (first === '会话') {
+          await session.close();
+          expect(onProcessesIdle.mock.calls).toEqual([[b]]);
+          expect(settled).not.toHaveBeenCalled();
+          expect(gate.holders(b)).toEqual([queryHolder]);
+        }
+        release.done();
+        if (result === '失败') await expect(query).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' });
+        else await expect(query).resolves.toEqual([]);
+        expect(onProcessesIdle.mock.calls).toEqual(first === '会话' ? [[b]] : []);
+        expect(gate.holders(b)).toMatchObject(first === '会话' ? [] : [sessionHolder]);
+
+        await session.close();
+        expect(onProcessesIdle.mock.calls).toEqual([[b]]);
+        expect(gate.holders(b)).toEqual([]);
+      } finally {
+        release.done();
+        await Promise.allSettled([query]);
+        models.mockRestore();
+      }
+    } finally { await f.dispose(); }
+  });
+
   it('归零监听器拿到账号副本，异常不影响退出和再次启动', async () => {
     const log = vi.fn();
     const f = fixture(true, { log, onProcessesIdle(ref) {
