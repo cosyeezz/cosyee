@@ -1,0 +1,278 @@
+import {
+  TOPOLOGY_ROUTES, topologyMemberKey,
+  type EngineVmStatus, type ServerMsg, type TopologyApply, type TopologyChange,
+  type TopologyConflict, type TopologyImpact, type TopologyNode, type TopologyRequest, type TopologyView,
+} from '@cosyee/shared';
+import { socket } from '../../../core/api';
+
+// 接线时并入 ServerMsg。沿用应用已有的连接和重连通知。
+type Push = { t: 'engine.topology'; view: TopologyView };
+export type VmAction = 'install' | 'start' | 'stop';
+
+export interface Review {
+  title: string;
+  destructive: boolean;
+  impact?: Omit<TopologyImpact, 'token'>;
+  conflict?: boolean;
+  invalid?: string;
+}
+
+interface Snapshot {
+  view?: TopologyView;
+  review?: Review;
+  busy?: 'preview' | 'apply' | 'test' | 'vm';
+  error?: string;
+}
+
+class RequestError extends Error {
+  constructor(message: string, readonly conflict?: TopologyConflict) {
+    super(message);
+  }
+}
+
+async function request<T>(path: string, signal: AbortSignal, body?: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method: body ? 'POST' : 'GET', signal, cache: 'no-store',
+    headers: { 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    const conflict = (response.status === 409 || data?.error?.code === 'CONFLICT') && data?.view;
+    throw new RequestError(data?.error?.message || '网络拓扑请求失败', conflict ? data : undefined);
+  }
+  return data;
+}
+
+function message(error: unknown) {
+  return error instanceof RequestError ? error.message : '无法连接网络拓扑服务，请重试';
+}
+
+export function namespaceName(view: TopologyView, id: string | null) {
+  return id === null ? '直连' : view.namespaces.find(n => n.id === id)?.name ?? '未知 Namespace';
+}
+
+// 重放时重新解析对象和名称。撤销申请、锁定账号、目标消失时，绝不把旧凭据用于新操作。
+function describe(view: TopologyView, change: TopologyChange): Review {
+  const node = (id: string | null | undefined) => view.nodes.find(n => n.id === id);
+  const ns = (id: string) => view.namespaces.find(n => n.id === id);
+  const sub = (id: string) => view.subscriptions.find(s => s.id === id);
+  const missing = { title: '无法继续修改', destructive: false, invalid: '目标已变更，请关闭后重新选择。' };
+  const review = (title: string, destructive = false) => ({ title, destructive });
+  switch (change.op) {
+    case 'namespace.create':
+      if (change.nodeId && !node(change.nodeId)) return missing;
+      return review('新增 ' + change.name + '，' + (node(change.nodeId)?.name ?? '未接线，网络将阻断'));
+    case 'namespace.rename':
+      return ns(change.id) ? review('将 ' + ns(change.id)!.name + ' 改名为 ' + change.name) : missing;
+    case 'namespace.remove':
+      return ns(change.id) ? review('删除 ' + ns(change.id)!.name + '，所有成员改为直连', true) : missing;
+    case 'namespace.node':
+      if (!ns(change.id) || (change.nodeId && !node(change.nodeId))) return missing;
+      return review(ns(change.id)!.name + (change.nodeId ? ' 接入 ' + node(change.nodeId)!.name : ' 断开节点，网络将阻断'), !change.nodeId);
+    case 'bind': {
+      const key = topologyMemberKey(change.member);
+      const item = view.members.find(m => topologyMemberKey(m.member) === key);
+      if (!item || (change.namespaceId !== null && !ns(change.namespaceId))) return missing;
+      const title = item.label + ' → ' + namespaceName(view, change.namespaceId);
+      return { ...review(title), invalid: item.locked || (item.namespaceId === change.namespaceId ? '已在此位置' : undefined) };
+    }
+    case 'node.add': return review('添加节点 ' + (change.name ?? ''));
+    case 'node.rename':
+      return node(change.id) ? review('将 ' + node(change.id)!.name + ' 改名为 ' + change.name) : missing;
+    case 'node.remove':
+    case 'subscription.remove': {
+      const target = change.op === 'node.remove' ? node(change.id) : sub(change.id);
+      const replacementNode = change.replaceWith ? node(change.replaceWith) : undefined;
+      if (!target || (change.replaceWith && (!replacementNode ||
+          (change.op === 'node.remove' && change.replaceWith === change.id) ||
+          (change.op === 'subscription.remove' && replacementNode.subscriptionId === change.id)))) return missing;
+      const owners = view.namespaces.filter(n => n.nodeId &&
+        (change.op === 'node.remove' ? n.nodeId === change.id : node(n.nodeId)?.subscriptionId === change.id));
+      if (owners.length && change.replaceWith === undefined) {
+        const label = change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ';
+        return { ...review(label + target.name, true), invalid: '仍有 Namespace 在使用，请选择替换节点或明确断开。' };
+      }
+      const replacement = change.replaceWith === undefined ? '' : change.replaceWith === null
+        ? '，断开对应线路并阻断网络' : '，改用 ' + node(change.replaceWith)!.name;
+      return review((change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ') + target.name + replacement, true);
+    }
+    case 'subscription.add': return review('添加订阅 ' + (change.name ?? ''));
+    case 'subscription.refresh': return sub(change.id) ? review('更新订阅 ' + sub(change.id)!.name) : missing;
+    case 'legacy.import': return review('导入旧内置代理的节点和订阅，保留原文件');
+  }
+}
+
+export class TopologyModel {
+  private state: Snapshot = {};
+  private listeners = new Set<() => void>();
+  private lifecycle = new AbortController();
+  private load?: AbortController;
+  // 只在预览到确认期间持有原请求与令牌，不放进 React 快照、持久化状态或错误文案。
+  private pending?: TopologyRequest;
+  private approval?: string;
+
+  snapshot = () => this.state;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private update(patch: Partial<Snapshot>) {
+    this.state = { ...this.state, ...patch };
+    this.listeners.forEach(fn => fn());
+  }
+
+  connect = () => {
+    this.lifecycle = new AbortController();
+    const off = socket.on((msg: ServerMsg | Push) => {
+      if (msg.t === 'engine.topology') this.receive(msg.view);
+    });
+    const reconnect = socket.onReconnect(this.reload);
+    void this.reload();
+    return () => {
+      off();
+      reconnect();
+      this.lifecycle.abort();
+      this.load?.abort();
+      this.pending = this.approval = undefined;
+      this.state = {};
+    };
+  };
+
+  reload = async () => {
+    this.load?.abort();
+    const { signal } = this.load = new AbortController();
+    const before = this.state.view;
+    if (!this.state.review) this.update({ error: undefined });
+    try {
+      const view = await request<TopologyView>(TOPOLOGY_ROUTES.view, signal);
+      if (!signal.aborted && (before === this.state.view || view.version > this.state.view!.version)) this.receive(view);
+    } catch (error) {
+      if (!signal.aborted && before === this.state.view && !this.state.review) this.update({ error: message(error) });
+    }
+  };
+
+  private receive(view: TopologyView) {
+    const current = this.state.view;
+    if (current && (view.machine !== current.machine || view.version < current.version)) return;
+    const pending = this.pending;
+    if (pending && this.state.busy !== 'apply') {
+      const review = describe(view, pending.changes[0]);
+      if (pending.version !== view.version || review.invalid) {
+        this.approval = undefined;
+        this.update({ view, review: { ...review, conflict: true } });
+        return;
+      }
+    }
+    this.update(current ? { view } : { view, error: undefined });
+  }
+
+  cancel = () => {
+    if (this.state.busy) return;
+    this.pending = this.approval = undefined;
+    this.update({ review: undefined, error: undefined });
+  };
+
+  preview = async (change: TopologyChange) => {
+    const { view, busy } = this.state;
+    if (!view || busy) return;
+    const review = describe(view, change);
+    if (review.invalid) {
+      this.pending = this.approval = undefined;
+      this.update({ review });
+      return;
+    }
+    const body: TopologyRequest = { version: view.version, changes: [change] };
+    this.pending = body;
+    this.approval = undefined;
+    this.update({ busy: 'preview', review, error: undefined });
+    const { signal } = this.lifecycle;
+    try {
+      const impact = await request<TopologyImpact>(TOPOLOGY_ROUTES.preview, signal, body);
+      if (!signal.aborted && !this.state.review?.conflict) this.acceptImpact(impact, false);
+    } catch (error) {
+      if (!signal.aborted) this.failed(error);
+    } finally {
+      if (!signal.aborted) this.update({ busy: undefined });
+    }
+  };
+
+  replay = () => {
+    if (this.pending) return this.preview(this.pending.changes[0]);
+  };
+
+  private acceptImpact({ token, ...impact }: TopologyImpact, conflict: boolean) {
+    const review = describe(this.state.view!, this.pending!.changes[0]);
+    this.approval = token;
+    this.update({ review: { ...review, impact, conflict } });
+  }
+
+  private failed(error: unknown) {
+    const conflict = error instanceof RequestError && error.conflict;
+    const change = this.pending!.changes[0];
+    this.approval = undefined;
+    if (conflict) {
+      const current = this.state.view!;
+      if (conflict.view.version >= current.version) this.receive(conflict.view);
+      const view = this.state.view!;
+      if (conflict.impact && view.version === conflict.view.version && view.machine === conflict.view.machine) {
+        this.pending = { version: view.version, changes: [change] };
+        this.acceptImpact(conflict.impact, true);
+      } else {
+        this.update({ review: { ...describe(view, change), conflict: true } });
+      }
+      return;
+    }
+    const secret = change.op === 'node.add' || change.op === 'subscription.add';
+    this.update({
+      review: describe(this.state.view!, change),
+      error: secret ? '未能添加，请检查输入和网络后重试。' : message(error),
+    });
+  }
+
+  confirm = async () => {
+    const { review, view, busy } = this.state;
+    if (busy || !review?.impact || review.invalid || review.impact.blocked || !this.approval ||
+        !this.pending || this.pending.version !== view?.version) return;
+    const body: TopologyApply = { ...this.pending, token: this.approval };
+    this.approval = undefined;
+    this.update({ busy: 'apply' });
+    const { signal } = this.lifecycle;
+    try {
+      const applied = await request<TopologyView>(TOPOLOGY_ROUTES.apply, signal, body);
+      if (signal.aborted) return;
+      this.pending = undefined;
+      if (applied.version > this.state.view!.version || this.state.view === view) this.receive(applied);
+      this.update({ review: undefined, error: undefined });
+    } catch (error) {
+      if (!signal.aborted) this.failed(error);
+    } finally {
+      if (!signal.aborted) this.update({ busy: undefined });
+    }
+  };
+
+  // 节点探测、虚拟机生命周期不属于 TopologyChange。较晚返回的 HTTP 不覆盖推送的新状态。
+  run = async (operation: { action: VmAction } | { nodeId: string }) => {
+    const { view, busy, review } = this.state;
+    if (!view || busy || review) return;
+    const { signal } = this.lifecycle;
+    this.update({ busy: 'action' in operation ? 'vm' : 'test', error: undefined });
+    try {
+      if ('action' in operation) {
+        const vm = await request<EngineVmStatus>(TOPOLOGY_ROUTES.vm, signal, operation);
+        if (!signal.aborted && view === this.state.view) this.receive({ ...view, vm });
+      } else {
+        const node = await request<TopologyNode>(TOPOLOGY_ROUTES.test, signal, operation);
+        if (!signal.aborted && view === this.state.view) {
+          this.receive({ ...view, nodes: view.nodes.map(n => n.id === node.id ? node : n) });
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) this.update({ error: message(error) });
+    } finally {
+      if (!signal.aborted) this.update({ busy: undefined });
+    }
+  };
+}
