@@ -55,7 +55,7 @@ describe('内置浏览器身份', () => {
     vi.spyOn(session.chrome, 'cdp').mockReturnValue({ isOpen: () => true, send } as never);
     const saved = vi.spyOn(owners, 'saveSync');
     const restoring = session['restoreSessionTabs'](caller);
-    expect(send).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
     replies[1]!({});
     replies[2]!({ targetId: 'third' });
     await Promise.resolve();

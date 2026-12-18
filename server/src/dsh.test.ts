@@ -146,6 +146,19 @@ describe('dsh 定位', () => {
       fs.writeFileSync(pkgPath, JSON.stringify(pkg));
     };
     const DSH_RANGE = '^24.22.3 || >=26.13.1';
+    // 隔离宿主 node（process.execPath）对候选列表的影响，断言与宿主 Node 版本无关
+    const noHostEnv = (PATH: string) => ({ PATH, COSYEE_HOME: path.join(tmp, 'no-host-home') });
+    const setExecPath = (value: string) => {
+      Object.defineProperty(process, 'execPath', { value, configurable: true, writable: true });
+    };
+    let savedExecPath: PropertyDescriptor | undefined;
+    beforeEach(() => {
+      savedExecPath = Object.getOwnPropertyDescriptor(process, 'execPath');
+      setExecPath(path.join(tmp, 'no-host-node'));
+    });
+    afterEach(() => {
+      if (savedExecPath) Object.defineProperty(process, 'execPath', savedExecPath);
+    });
 
     it('真实范围边界：24.22.2 不满足、24.22.3 满足、25.x 不满足、26.13.0 不满足、26.13.1 满足', () => {
       const root = path.join(tmp, 'range');
@@ -156,18 +169,18 @@ describe('dsh 定位', () => {
       for (const [version, ok] of [['24.22.2', false], ['24.22.3', true], ['25.0.0', false], ['26.13.0', false], ['26.13.1', true]] as const) {
         writeFakeNode(nodeFile, version);
         resetDshNodeCache();
-        const detailed = resolveDshNodeDetailed(bin, { PATH: nodeDir }, 'linux');
+        const detailed = resolveDshNodeDetailed(bin, noHostEnv(nodeDir), 'linux');
         if (ok) {
           expect(detailed.ok).toBe(true);
           expect(detailed.node).toBe(nodeFile);
           expect(detailed.error).toBeNull();
-          expect(resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toBe(nodeFile);
+          expect(resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toBe(nodeFile);
         } else {
           // 不兼容候选被跳过，最终无匹配则拒绝并给出正确范围与版本提示
           expect(detailed.ok).toBe(false);
           expect(detailed.error).toMatch(new RegExp(`^DeepSeek Harness 需要 Node\\.js \\^24\\.22\\.3 \\|\\| >=26\\.13\\.1 以上，本机是 ${version.replace(/\./g, '\\.')}$`));
           expect(detailed.error).not.toContain(nodeDir);
-          expect(() => resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toThrow(/需要 Node\.js \^24\.22\.3 \|\| >=26\.13\.1 以上/);
+          expect(() => resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toThrow(/需要 Node\.js \^24\.22\.3 \|\| >=26\.13\.1 以上/);
         }
       }
     });
@@ -179,17 +192,17 @@ describe('dsh 定位', () => {
       const nodeDir = path.join(tmp, 'cache-node');
       const nodeFile = writeFakeNode(path.join(nodeDir, process.platform === 'win32' ? 'node.exe' : 'node'), '24.22.2');
       resetDshNodeCache();
-      expect(() => resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toThrow(/需要 Node\.js \^24\.22\.3 以上/);
+      expect(() => resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toThrow(/需要 Node\.js \^24\.22\.3 以上/);
       expect(dshNodeProbeStats().spawns).toBe(1);
       // 缓存未变：再次解析命中缓存，不再 spawn
-      expect(() => resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toThrow();
+      expect(() => resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toThrow();
       expect(dshNodeProbeStats().spawns).toBe(1);
       // 同路径替换成兼容版本（内容长度/大小变化）：重新探测并命中
       writeFakeNode(nodeFile, '24.22.3');
-      expect(resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toBe(nodeFile);
+      expect(resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toBe(nodeFile);
       expect(dshNodeProbeStats().spawns).toBe(2);
       // 再调用命中缓存
-      expect(resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toBe(nodeFile);
+      expect(resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toBe(nodeFile);
       expect(dshNodeProbeStats().spawns).toBe(2);
     });
 
@@ -202,13 +215,35 @@ describe('dsh 定位', () => {
         setEngines(bin, engines);
         resetDshNodeCache();
         writeFakeNode(nodeFile, '24.8.9');
-        expect(dshNodeError(bin, { PATH: nodeDir }, 'linux')).toBe('DeepSeek Harness 需要 Node.js >=24.9 以上，本机是 24.8.9');
-        expect(() => resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toThrow(/需要 Node\.js >=24\.9 以上/);
+        expect(dshNodeError(bin, noHostEnv(nodeDir), 'linux')).toBe('DeepSeek Harness 需要 Node.js >=24.9 以上，本机是 24.8.9');
+        expect(() => resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toThrow(/需要 Node\.js >=24\.9 以上/);
         writeFakeNode(nodeFile, '24.9.0');
         resetDshNodeCache();
-        expect(dshNodeError(bin, { PATH: nodeDir }, 'linux')).toBeNull();
-        expect(resolveDshNode(bin, { PATH: nodeDir }, 'linux')).toBe(nodeFile);
+        expect(dshNodeError(bin, noHostEnv(nodeDir), 'linux')).toBeNull();
+        expect(resolveDshNode(bin, noHostEnv(nodeDir), 'linux')).toBe(nodeFile);
       }
+    });
+
+    it('其他候选都不兼容时回退到当前进程 node（process.execPath）', () => {
+      const root = path.join(tmp, 'fallback');
+      const bin = makePkg(root);
+      // 任意版本都满足，确保与宿主 Node 的具体版本无关
+      setEngines(bin, '*');
+      const pathDir = path.join(tmp, 'fallback-path');
+      const broken = path.join(pathDir, process.platform === 'win32' ? 'node.exe' : 'node');
+      fs.mkdirSync(pathDir, { recursive: true });
+      fs.writeFileSync(broken, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      fs.chmodSync(broken, 0o755);
+      const hostNode = path.join(tmp, 'fallback-host-node');
+      fs.writeFileSync(hostNode, '');
+      setExecPath(hostNode);
+      resetDshNodeCache();
+      const detailed = resolveDshNodeDetailed(bin, noHostEnv(pathDir), 'linux');
+      expect(detailed.ok).toBe(true);
+      expect(detailed.node).toBe(hostNode);
+      expect(detailed.error).toBeNull();
+      expect(resolveDshNode(bin, noHostEnv(pathDir), 'linux')).toBe(hostNode);
+      expect(dshNodeProbeStats().spawns).toBe(1);
     });
 
     it('优先顺序：兼容相邻 Node > 专用运行时；跳过不兼容候选后命中后续候选/专用运行时；去重', () => {
