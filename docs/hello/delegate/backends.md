@@ -27,6 +27,7 @@ paths:
 - 原生子代理：CLI 转发带 parent_tool_use_id 的 assistant（含 usage），但不转发子代理 stream_event，实时 output_tokens 可能偏小。
 - 服务端 WebSearch 各后端能力（2026-12 实测）：claude 直连 Anthropic 真搜索；claude 账号走 CodeBuddy 网关时网关不支持服务端 WebSearch，只回一段伪装的 `web_search` 调用文本、没有任何结果（`codebuddy/anthropic.ts` 的 `toolsFor` 会丢掉 `web_search_20250305`，无法改成 400 拒绝）；codebuddy / codex / agy 等各自后端按自身能力（codex 需 `features.web_search`）；kirocli、pi 无；dsh 未确认。主会话用 CodeBuddy 网关账号时由 `Manager.denyForSession` 把 `WebSearch` 追加进 `permissions.deny`，模型改用 WebFetch；直连 Anthropic 与委派后端不受影响。
 - 轮末兜底：`DelegateJobs`（`server/src/delegate/jobs.ts`）在一轮 prompt 结束时若本轮有模型输出或工具调用但零用量点，写入一条 `cosyee_delegate_warn` 进委派过程记录。
+- 子代理 MCP 由 mcpSync 从主配置同步，stdio 的裸命令按服务进程 PATH 解析为绝对路径（dsh ACP 要求绝对路径），找不到时保留原值。
 
 - ACP 与 Codex 进程池有进程时登记定期回收，池空时注销。Claude 与 Pi 运行看门狗走统一调度，ACP 与 Codex 的首包与输出看门狗保留原定时器，停服排空期间继续生效并在调度面板只读展示。
 
