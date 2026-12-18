@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@cosyee/shared';
+import { fixture as createRuntimeFixture } from '../runtime/fake-adapter.js';
 import { createMockFixture } from '../testing/mock-engine.js';
 import { executeAgent, type AutomationPayload } from './automation.js';
 import { oneShot } from './oneshot.js';
@@ -140,17 +141,21 @@ it('自动化长错误摘要截断，回合错误返回 fail', async () => {
 });
 
 it.each([
-  { mode: 'new', closeFails: false },
-  { mode: 'reuse', closeFails: false }, // 首次复用还没有 sessionId，也走 open。
-  { mode: 'new', closeFails: true },
-] as const)('自动化 open 返回前取消：关闭新会话且不回写（$mode，closeFails=$closeFails）', async ({ mode, closeFails }) => {
-  const f = createMockFixture();
+  { mode: 'new', failure: 'none' },
+  { mode: 'reuse', failure: 'none' }, // 首次复用还没有 sessionId，也走 open。
+  { mode: 'new', failure: 'remove' },
+  { mode: 'new', failure: 'both' },
+] as const)('自动化 open 返回前取消：删除新会话，失败时兜底关闭（$mode，failure=$failure）', async ({ mode, failure }) => {
+  const f = createRuntimeFixture();
   cleanups.push(() => f.dispose());
   const engine = await f.registry.get(f.type);
   const session = await engine.open({ cwd: f.cwd, kind: 'automation', unattended: true });
+  expect(f.registry.store.get(session.sessionId)?.kind).toBe('automation');
+  const remove = vi.spyOn(session, 'remove');
   const close = vi.spyOn(session, 'close');
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  if (closeFails) close.mockRejectedValueOnce(new Error('关闭失败'));
+  if (failure !== 'none') remove.mockRejectedValueOnce(new Error('删除失败'));
+  if (failure === 'both') close.mockRejectedValueOnce(new Error('关闭失败'));
   const ac = new AbortController();
   const onSession = vi.fn();
   vi.spyOn(engine, 'open').mockImplementationOnce(async () => {
@@ -163,16 +168,27 @@ it.each([
   }, {
     id: 'r', taskName: 't', number: 1, signal: ac.signal, onSession,
   }, { registry: f.registry, toolkitCommand: 'tool' })).rejects.toBe('取消新建');
-  expect(close).toHaveBeenCalledTimes(1);
   expect(onSession).not.toHaveBeenCalled();
-  expect(warn).toHaveBeenCalledTimes(closeFails ? 1 : 0);
+  if (failure === 'none') {
+    expect(f.registry.store.get(session.sessionId)).toBeUndefined();
+    expect(await f.registry.sessions()).toEqual([]);
+    expect(close).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  } else {
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.map(([, message]) => message)).toEqual(
+      failure === 'both' ? ['删除失败', '关闭失败'] : ['删除失败'],
+    );
+  }
+  expect(remove).toHaveBeenCalledTimes(1);
 });
 
-it.each(['resume', 'configure'])('自动化 %s 返回前取消：不关闭复用会话且不回写', async (stage) => {
+it.each(['resume', 'configure'])('自动化 %s 返回前取消：不删除或关闭复用会话且不回写', async (stage) => {
   const f = createMockFixture();
   cleanups.push(() => f.dispose());
   const engine = await f.registry.get(f.type);
   const session = await engine.open({ cwd: f.cwd, kind: 'automation', unattended: true, model: 'small' });
+  const remove = vi.spyOn(session, 'remove');
   const close = vi.spyOn(session, 'close');
   const configure = vi.spyOn(session, 'configure');
   const ac = new AbortController();
@@ -194,6 +210,7 @@ it.each(['resume', 'configure'])('自动化 %s 返回前取消：不关闭复用
   }, {
     id: 'r', taskName: 't', number: 1, signal: ac.signal, onSession,
   }, { registry: f.registry, toolkitCommand: 'tool' })).rejects.toBe('取消复用');
+  expect(remove).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
   expect(onSession).not.toHaveBeenCalled();
   expect(configure).toHaveBeenCalledTimes(stage === 'resume' ? 0 : 1);

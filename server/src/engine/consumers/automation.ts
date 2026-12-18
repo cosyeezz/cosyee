@@ -1,6 +1,6 @@
 import type { ScheduleTaskPayload } from '@cosyee/shared';
 import type { ExecutionResult } from '../../scheduler/judge.js';
-import { EngineFault, fault, type EngineRegistry } from '../contract.js';
+import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
 import { checkBinding, configure, openSession, restrictedResources, resumeSession } from './session.js';
 import { runTurn, type TurnOptions } from './turn.js';
 
@@ -38,15 +38,8 @@ export async function executeAgent(
         }, 'automation');
     const { session, info } = binding;
     if (signal.aborted) {
-      // 调度器取消后会忽略 onSession，只回收本次新开的会话。
-      if (!reuse) {
-        try {
-          await session.close();
-        } catch (error) {
-          console.warn(`[automation] 取消后关闭新会话失败 (${session.sessionId.slice(0, 8)})`,
-            error instanceof Error ? error.message : error);
-        }
-      }
+      // 调度器取消后会忽略 onSession，只删除本次新建且尚未投递的空会话。
+      if (!reuse) await removeCancelledSession(session);
       signal.throwIfAborted();
     }
     if (reuse) {
@@ -80,5 +73,25 @@ export async function executeAgent(
       status: 'fail', sessionId, accountId,
       summary: error instanceof EngineFault ? error.message.slice(0, 500) : '自动化执行失败',
     };
+  }
+}
+
+async function removeCancelledSession(session: EngineSession) {
+  function warn(action: string, error: unknown) {
+    try {
+      console.warn(`[automation] 取消后${action}新会话失败 (${session.sessionId.slice(0, 8)})`,
+        error instanceof Error ? error.message : error);
+    } catch { /* 告警失败不能阻止兜底关闭或掩盖取消原因 */ }
+  }
+  try {
+    await session.remove();
+    return;
+  } catch (error) {
+    warn('删除', error);
+  }
+  try {
+    await session.close();
+  } catch (error) {
+    warn('关闭', error);
   }
 }
