@@ -7,10 +7,15 @@ import type { Json } from '../acp/rpc.js';
 import { number } from '../acp/session.js';
 
 const denied = [
-  'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList',
-  'TaskStop', 'TaskOutput', 'CronCreate', 'CronDelete', 'CronList', 'Workflow', 'WorkflowDone', 'EnterPlanMode',
-  'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree', 'PushNotification', 'AskUserQuestion', 'ReportFindings',
-  'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload', 'Skill',
+  'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage', 'ListAgents', 'InterruptAgent',
+  'CreateColleague', 'ManageColleague', 'DeleteColleague', 'ListColleagues', 'MessageColleague',
+  'CreateChannel', 'ManageChannel', 'SpeakInChannel', 'ChannelTasks',
+  'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
+  'A2AGetAgentCard', 'A2ASendMessage', 'A2AGetTask', 'A2ACancelTask',
+  'CronCreate', 'CronDelete', 'CronList', 'Workflow', 'WorkflowDone', 'EnterPlanMode',
+  'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree', 'PushNotification', 'AskUserQuestion',
+  'ReportFindings', 'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
+  'Skill', 'SkillManage', 'REPL',
 ];
 
 /** 保守低于 Windows 命令行约 32767 字符上限，超长时退回用户消息前缀。 */

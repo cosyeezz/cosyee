@@ -303,12 +303,18 @@ it('CodeBuddy 用 settings 写固定 deny，only 时用 --tools 隐藏内置并�
   expect(settings).toBeTruthy();
   const deny = JSON.parse(readFileSync(settings!, 'utf8')).permissions.deny as string[];
   expect(deny).toEqual(expect.arrayContaining([
-    'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList',
-    'TaskStop', 'TaskOutput', 'CronCreate', 'CronDelete', 'CronList', 'Workflow', 'WorkflowDone', 'EnterPlanMode',
-    'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree', 'PushNotification', 'AskUserQuestion', 'ReportFindings',
-    'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload', 'Skill',
+    'Agent', 'Task', 'TeamCreate', 'TeamDelete', 'SendMessage', 'ListAgents', 'InterruptAgent',
+    'CreateColleague', 'ManageColleague', 'DeleteColleague', 'ListColleagues', 'MessageColleague',
+    'CreateChannel', 'ManageChannel', 'SpeakInChannel', 'ChannelTasks',
+    'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
+    'A2AGetAgentCard', 'A2ASendMessage', 'A2AGetTask', 'A2ACancelTask',
+    'CronCreate', 'CronDelete', 'CronList', 'Workflow', 'WorkflowDone', 'EnterPlanMode',
+    'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree', 'PushNotification', 'AskUserQuestion',
+    'ReportFindings', 'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
+    'Skill', 'SkillManage', 'REPL',
   ]));
   expect(deny).toContain('Skill');
+  expect(deny).toContain('SkillManage');
   expect(f.adapter.capabilities.find(c => c.id === 'skills')?.disabledReason).toBeUndefined();
   const flag = f.child.args.indexOf('--tools');
   expect(flag).toBeGreaterThan(-1);
