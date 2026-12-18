@@ -2,7 +2,7 @@
 
 ## 范围与文件
 
-本次只新增以下文件，未修改任何旧生产文件：
+原接线包新增以下文件，未修改旧生产文件。
 
 | 文件 | 职责 |
 |---|---|
@@ -13,7 +13,7 @@
 | `server/src/engine/host/automation.test.ts` | 新执行器、默认强度、未知引擎、报告合并、取消/超时、提醒/通知测试（假引擎，无真实 CLI/账号）。 |
 | `server/src/engine/host/notice.test.ts` | notice / notify / remind 的假投递和广播测试。 |
 
-没有新建或修改 host 公共 `index.ts`；没有修改 `scheduler/**`、`claude/manager.ts`、`engine/consumers/**`、`engine/runtime/**`、`engine/adapters/**`、`shared/**`。
+验收修复另改了 `server/src/engine/consumers/automation.ts` 和 `automation-oneshot.test.ts`，处理会话打开或复用期间的取消（见第 19 条）。host 公共 `index.ts`、`scheduler/**`、`claude/manager.ts`、`engine/runtime/**`、`engine/adapters/**`、`shared/**` 均未改动。
 
 ## 模块接口与装配注入
 
@@ -37,7 +37,7 @@ export function executeAgent(payload: AgentPayload, run: AgentRun, deps: AgentDe
 - `payload.effort` 显式给出时优先；否则用 `deps.defaultEffort`，缺省用 `legacyDefaultEffort`。
 - 默认努力兼容表：`claude → 'low'`；旧委派后端 `agy / codex / codebuddy / dsh / pi → 'none'`。`kirocli` 在新层没有 effort 能力（旧驱动也忽略该字段），未知的新引擎类型不猜值，返回 `undefined` 让引擎使用自己的默认强度；这样无 effort 能力的陌生引擎也能直接作为自动化目标。装配层可注入能力感知的 `defaultEffort` 覆盖（返回 `undefined` 即不传 effort）。
 - 报告合并：`mergeAgentReport` 与原 `tasks.ts:369-371` 完全相同——报告覆盖 `status/summary`，报告无 `summary` 时保留执行摘要。装配时可传 `report` 让 host 合并；也可不传而继续由 `tasks.ts` 合并，两者结果一致。`report` 只在正常 resolve 后读取，abort 抛出不读取。
-- 超时由调度器侧 `AbortController` 触发（原 `tasks.ts:340-347` 风格）。`signal` 已取消会在打开会话前直接抛出 reason；运行中 abort 由 consumer `runTurn` 取消当前消息/回合后重抛 reason。host 不吞掉异常，保持旧执行器的抛错契约。
+- 超时由调度器侧 `AbortController` 触发（`tasks.ts:340-347`）。consumer 在打开会话前、打开或复用返回后、复用配置完成后检查取消。运行中的取消由 `runTurn` 处理当前消息或回合。host 原样传递取消原因。
 
 装配示例：
 
@@ -160,14 +160,17 @@ const result = await executeReminder(payload, notice);
 9. **通知/提醒**：旧 `Manager.sendNotice` 依赖 Manager 内存 cwd/config 并用 `sendInternal` 的默认 mode（next/插话语义）；新 `notice` 只定义带 `mode` 的注入接口，缺省 `'queue'`（空闲启动/忙碌排队），不直接读 Manager cwd/config；不存在返回 false、异常 warn 后 false 的返回语义保留。旧默认配置回落 `{model:'sonnet',effort:'medium'}` 不再由通知层提供，新层保留目标会话既有配置，除非装配层显式创建。旧广播 `schedule.notify` 字段/级别/频道过滤/会话消息文本完全保留；会话通知失败仍吞掉。`[manager]` 日志前缀改为 `[notice]`。
 10. **依赖形状**：新 `AgentDeps` 不再有 `manager`、`backendFor`、`defaultClaudeAccount`，改为 `registry`、`toolkitCommand`，可选 `defaultEffort`、`report`；`remind`/`notify` 接收 `NoticeSender` 而不是 `Pick<Manager,'sendNotice'>`。
 11. **默认模型**：旧 Claude 自动化用 `manager.defaultConfigForAccount(toId, account).model` 补默认模型（`server/src/scheduler/executors/agent.ts:38`，实现见 `server/src/claude/manager.ts:2274-2280`）；新 consumer 只在显式 `payload.model` 时传 `settings.model`（`server/src/engine/consumers/automation.ts:29`），未指定时交给引擎默认模型。
-12. **onSession 时机与参数**：旧 Claude 路径在投递前就调用 `onSession(toId)` 且不带 `accountId`（`server/src/scheduler/executors/agent.ts:39`；非 Claude 路径把 `onSession` 交给 `backend.run`，见 `agent.ts:76`）；新 consumer 在打开/复用、绑定校验与配置完成后才调用 `run.onSession(sessionId, accountId)`（`server/src/engine/consumers/automation.ts:50-52`），此前失败不调用。新开会话失败时新 consumer 返回的 `sessionId` 为 `undefined`（`automation.ts:30-31,64-65`）；旧 Claude 即使投递失败也已调用 `onSession(toId)` 并在失败结果中带回 `sessionId: toId`（`agent.ts:39,58`）。
-13. **非 EngineFault 异常摘要**：旧非 Claude 路径对普通 Error 取 `error.message.slice(0, 500)`（`server/src/scheduler/executors/agent.ts:84-88`，具体 `:86`；旧 Claude 的异常由 `server/src/scheduler/tasks.ts:372-377` 捕获为 `error.message`，随后在 `finish` 截断到 500）；新 consumer 只有 `EngineFault` 才保留 `message.slice(0, 500)`，其他异常摘要统一为 `自动化执行失败`（`server/src/engine/consumers/automation.ts:62-67`，具体 `:66`）。
-14. **复用校验更严格**：新 `resumeSession` 拒绝绑定账号为 `disabled` 或 `auth-required` 的会话（`server/src/engine/consumers/session.ts:63-67`），consumer 还要求 `run.backendAccount` 与会话绑定一致且 `payload.cwd` 与 `info.cwd` 相同（`server/src/engine/consumers/automation.ts:40-42`）；旧 Claude 复用已有会话时按 `toId` 找到会话即用，`createCwd` 只在目标不存在时使用、`handoff`（账号/模型）也只在新建时应用（`server/src/claude/manager.ts:2143-2150,2171-2189`；调用见 `server/src/scheduler/executors/agent.ts:54-59`），因此忽略既有会话的 cwd 和 account，也不校验账号是否禁用/auth-required。
-15. **投递模式**：旧 Claude 调用 `deliverSessionMessage` 传 `mode: 'later'`（`server/src/scheduler/executors/agent.ts:55`）；新 consumer 写消息用 `mode: 'queue'`（`server/src/engine/consumers/automation.ts:53-56`，具体 `:54`）。
+12. **onSession 时机与参数**：旧 Claude 路径在投递前就调用 `onSession(toId)` 且不带 `accountId`（`server/src/scheduler/executors/agent.ts:39`；非 Claude 路径把 `onSession` 交给 `backend.run`，见 `agent.ts:76`）；新 consumer 在打开/复用、绑定校验与配置完成后才调用 `run.onSession(sessionId, accountId)`（`server/src/engine/consumers/automation.ts:65-67`），此前失败不调用。新开会话失败时新 consumer 返回的 `sessionId` 为 `undefined`（`automation.ts:30-31,79-80`）；旧 Claude 即使投递失败也已调用 `onSession(toId)` 并在失败结果中带回 `sessionId: toId`（`agent.ts:39,58`）。
+13. **非 EngineFault 异常摘要**：旧非 Claude 路径对普通 Error 取 `error.message.slice(0, 500)`（`server/src/scheduler/executors/agent.ts:84-88`，具体 `:86`；旧 Claude 的异常由 `server/src/scheduler/tasks.ts:372-377` 捕获为 `error.message`，随后在 `finish` 截断到 500）；新 consumer 只有 `EngineFault` 才保留 `message.slice(0, 500)`，其他异常摘要统一为 `自动化执行失败`（`server/src/engine/consumers/automation.ts:77-82`，具体 `:81`）。
+14. **复用校验更严格**：新 `resumeSession` 拒绝绑定账号为 `disabled` 或 `auth-required` 的会话（`server/src/engine/consumers/session.ts:63-67`），consumer 还要求 `run.backendAccount` 与会话绑定一致且 `payload.cwd` 与 `info.cwd` 相同（`server/src/engine/consumers/automation.ts:52-54`）；旧 Claude 复用已有会话时按 `toId` 找到会话即用，`createCwd` 只在目标不存在时使用、`handoff`（账号/模型）也只在新建时应用（`server/src/claude/manager.ts:2143-2150,2171-2189`；调用见 `server/src/scheduler/executors/agent.ts:54-59`），因此忽略既有会话的 cwd 和 account，也不校验账号是否禁用/auth-required。
+15. **投递模式**：旧 Claude 调用 `deliverSessionMessage` 传 `mode: 'later'`（`server/src/scheduler/executors/agent.ts:55`）；新 consumer 写消息用 `mode: 'queue'`（`server/src/engine/consumers/automation.ts:68-71`，具体 `:69`）。
 16. **通知关闭/无 cwd 时的返回**：旧 `Manager.sendNotice` 在 `shuttingDown` 时直接静默返回 `false`（`server/src/claude/manager.ts:7537`），无 cwd 或目录不存在时也静默返回 `false`（`manager.ts:7541-7547`，只有 catch 才告警 `:7551-7553`）；新 `notice.sendNotice` 把这些判断交给注入的 `deliver`：`'not_found'` 返回 `false` 且不告警，抛错才告警并返回 `false`（`server/src/engine/host/notice.ts:40-56`）；装配示例把 `shuttingDown` 映射为 `'not_found'`（本文档 `:92-108`）。
 17. **fallbackCwd 透传**：旧 `Manager.sendNotice` 用 `fallbackCwd` 在 `dirExists` 时补会话 cwd 后再 `sendInternal`（`server/src/claude/manager.ts:7539-7549`）；新 `notice` 不查目录也不建会话，只把 `fallbackCwd` 作为 `NoticeMessage.fallbackCwd` 原样透传给 `deliver`（`server/src/engine/host/notice.ts:41-48`，具体 `:46`）。
 18. **新增 payload.machine**：旧 `ScheduleTaskPayload` 的 agent 分支没有 `machine`（`shared/src/schedule.ts:134-146`），跨机由任务级 `spec.machine` 另行路由（`shared/src/schedule.ts:159`、`server/src/scheduler/tasks.ts:203-205,262-302`）；新 `AutomationPayload` 增加可选 `machine?: string`（`server/src/engine/consumers/automation.ts:8`）并传给目标 `machine: payload.machine`（`automation.ts:27`）。
-19. **取消时序（openSession 进行中被取消）**：新 consumer 在 `await openSession(...)` 返回后未再检查 `signal`，会先设置并调用 `onSession`，随后在 `runTurn`/catch 处才 `throwIfAborted`（`server/src/engine/consumers/automation.ts:33-52,62-63`），新建会话会保留。旧实现同样会留下已打开的会话（且可能已提前触发 `onSession`）：旧 Claude 在投递前就调用 `onSession(toId)`（`server/src/scheduler/executors/agent.ts:39`），投递过程在查找 cwd 后检查 signal（`server/src/claude/manager.ts:2171-2172`）；旧非 Claude 后端在打开会话后先调用 `onSession` 再由后续检查抛出（`server/src/delegate/codexAppServer.ts:1151-1158`、`server/src/delegate/acpPool.ts:1346-1353`），而调度器用 `Promise.race([exec(), stopped])` 在 abort 时直接返回、不关闭已打开的会话（`server/src/scheduler/tasks.ts:340-377`，具体 `:369`）。因此保持现状，不额外关闭会话。
+19. **打开或复用会话时取消**。调度器在取消后忽略 `onSession` 回写，`Promise.race` 也可能先于会话打开返回（`server/src/scheduler/tasks.ts:360-369`）。
+   - 新 consumer 在 `openSession` 或 `resumeSession` 返回后立即检查 `signal.aborted`。若已取消，跳过 `onSession` 和投递，只对本次新开的会话等待一次 `close()`，关闭失败时告警，仍抛出原取消原因。首次指定 `reuse` 但没有 `sessionId` 也走新建。已有会话不关闭，若复用时需要 `configure`，返回后再检查一次取消（`server/src/engine/consumers/automation.ts:26,33-68`）。
+   - 在避免留下活动会话这一点上，新建路径与旧 Claude 一致。旧 Claude 的 `onSession(toId)` 只交出预生成的 UUID（`server/src/scheduler/executors/agent.ts:35-39`）。`findCwd` 返回后立即检查取消，到 `sendInternal` 前没有其他等待点，因此查找期间取消不会建会话（`server/src/claude/manager.ts:2171-2194`）。新版优于旧 Codex 和 ACP，它们在打开后先调用 `onSession` 再检查取消，未关闭新会话（`server/src/delegate/codexAppServer.ts:1152-1158`、`server/src/delegate/acpPool.ts:1346-1353`）。
+   - **剩余窗口**。打开操作本身无法中途取消，清理要等它返回，关闭失败可能留下活动会话。`close()` 保留可恢复的持久化记录，仍可能有未关联到运行的记录（`server/src/engine/contract.ts:182-185`）。复用时已生效的配置不会回滚。`onSession` 之后或 `runTurn` 内取消时，沿用消息撤回或回合中断逻辑，保留会话。
 
 ## 变异自证
 
@@ -186,15 +189,29 @@ const result = await executeReminder(payload, notice);
    - 失败：`notice.test.ts` 的“notice：系统通知投递 > 投递失败且告警回调自身抛错：仍返回 false 不向调用方抛出”失败（`promise rejected "Error: 日志坏了" instead of resolving`，定向 `-t` 1 failed | 14 skipped）。
    - 恢复后哈希：`C71FED72937608D96CA51F7501C7EA710410273A3BB54CC8E0B00298E7B3A48A`（前后一致）。
 
+以下三次变异只改 `server/src/engine/consumers/automation.ts`，每次单独运行 `automation-oneshot.test.ts` 中匹配 `自动化 .*返回前取消` 的 5 个用例。
+
+| 变异 | 失败 / 通过 | 失败原因 |
+|---|---|---|
+| 5. 删除打开或复用后的 `if (signal.aborted)` 检查块 | 4 / 1 | 三个新建用例未调用 `close()`，复用取消后仍调用了 `configure` |
+| 6. 删除 `await session.close()` | 3 / 2 | 三个新建用例的关闭次数均为 0，预期为 1 |
+| 7. 将 `if (!reuse)` 改为 `if (true)` | 1 / 4 | 复用已有会话时误调用一次 `close()` |
+
+每次变异前和恢复后的 SHA-256 均为 `F17AEA10FB7F0B72C9967E7C6B5E9AC2996DB73C595DF2BF9012207B14DA3E11`。恢复后重跑上述 5 个用例全部通过。
+
 ## 验证结果
 
 ```text
 npm run test -w server -- src/engine/host/automation.test.ts src/engine/host/notice.test.ts
 Test Files  2 passed (2)
 Tests       23 passed (23)
+
+vitest run src/engine/consumers/ --maxWorkers 2 --minWorkers 1
+Test Files  7 passed (7)
+Tests       91 passed (91)
 ```
 
-类型检查：根目录 `npm run typecheck` 已通过（shared/server/web/desktop）；`npx tsc -p server/tsconfig.json --noEmit` 退出码 0。工作树中其他并行改动的未提交文件未修改。
+原接线包已通过根目录 `npm run typecheck`（shared/server/web/desktop）。本次取消修复重跑了上述两组测试和 `npx tsc -p server/tsconfig.json --noEmit`，退出码均为 0。
 
 ## 验收标准 ↔ 测试 ↔ 结果
 
@@ -204,13 +221,14 @@ Tests       23 passed (23)
 | 复用：校验 cwd/目标账号/backendAccount/kind，按需配置 model+effort | “复用自动化会话：校验目录、账号与用途，按需配置模型和强度”；“复用只接受 automation 会话，普通 chat 会话不能复用”（automation.test.ts） | 通过 |
 | 账号不符/坏账号/未知引擎/回合失败/长摘要截断 | “回合错误、坏账号、未知引擎与长摘要截断”（automation.test.ts） | 通过 |
 | 超时与 AbortSignal 取消、取消已排队消息 | “AbortSignal：预取消直接抛原因且不打开会话；运行中取消/超时清除消息”（automation.test.ts） | 通过 |
+| 打开、复用或配置返回前取消，关闭失败仍抛原原因，已有会话不关闭 | `automation-oneshot.test.ts` 的 5 个“返回前取消”用例 | 通过 |
 | 报告合并 attention/fail/summary 规则 | “报告合并：attention/fail/summary 覆盖并保留未覆盖字段”（automation.test.ts） | 通过 |
 | 强度默认：claude low、其他旧后端 none、显式/注入覆盖 | “旧 claude 默认 low，其他旧后端默认 none，显式指定与注入覆盖优先”（automation.test.ts） | 通过 |
 | 仓库未见过的引擎类型作为自动化目标 | “仓库从未见过的引擎类型与无强度能力引擎也能运行”（automation.test.ts） | 通过 |
 | 通知：会话存在/不存在/投递失败/告警回调自身抛错 | “notice：系统通知投递”四条测试（notice.test.ts） | 通过 |
 | 提醒替换：成功/不存在/投递失败 | “remind：提醒执行器”两条测试（notice.test.ts） | 通过 |
 | 通知替换：事件级别、渠道、广播、sessionId 优先级、错误吞掉 | “notify：定时任务通知”六条测试（notice.test.ts） | 通过 |
-| 4 处变异自证与恢复哈希 | 见上节 | 通过 |
+| 7 处变异自证与恢复哈希 | 见“变异自证” | 通过 |
 
 ## 未测项与风险
 

@@ -48,6 +48,7 @@ it('自动化新建会话：拼接任务提示、无人值守、只读资源并�
   expect(content).toContain('cosyee-tool schedule report --run run-9');
   const info = await (await f.registry.session(result.sessionId!)).info();
   expect(info.kind).toBe('automation');
+  expect(info.status).toBe('idle');
   const raw = await f.registry.session(result.sessionId!) as any;
   expect(raw.options).toMatchObject({ unattended: true, ephemeral: false });
 });
@@ -64,13 +65,15 @@ it('自动化复用会话：校验绑定与目录，配置模型强度后沿用�
   }, { registry: f.registry, toolkitCommand: 'tool' });
   expect(first.status).toBe('ok');
   f.script([{ kind: 'text', text: '第二次' }, { kind: 'end' }]);
+  const onSession = vi.fn();
   const reused = await executeAgent({
     ...base, session: 'reuse', sessionId: first.sessionId, prompt: '继续', model: 'large', effort: 'high',
   }, {
     id: 'r2', taskName: '任务', number: 2, backendAccount: 'first',
-    signal: new AbortController().signal, onSession: () => {},
+    signal: new AbortController().signal, onSession,
   }, { registry: f.registry, toolkitCommand: 'tool' });
   expect(reused).toMatchObject({ status: 'ok', output: '第二次', sessionId: first.sessionId, accountId: 'first' });
+  expect(onSession.mock.calls).toEqual([[first.sessionId, 'first']]);
   expect(await f.lastRequest()).toMatchObject({ model: 'large', effort: 'high' });
   expect((await f.registry.session(first.sessionId!)).sessionId).toBe(first.sessionId);
 
@@ -134,6 +137,66 @@ it('自动化长错误摘要截断，回合错误返回 fail', async () => {
   }, { registry: f.registry, toolkitCommand: 'tool' });
   expect(result.status).toBe('fail');
   expect((result.summary ?? '').length).toBeLessThanOrEqual(500);
+});
+
+it.each([
+  { mode: 'new', closeFails: false },
+  { mode: 'reuse', closeFails: false }, // 首次复用还没有 sessionId，也走 open。
+  { mode: 'new', closeFails: true },
+] as const)('自动化 open 返回前取消：关闭新会话且不回写（$mode，closeFails=$closeFails）', async ({ mode, closeFails }) => {
+  const f = createMockFixture();
+  cleanups.push(() => f.dispose());
+  const engine = await f.registry.get(f.type);
+  const session = await engine.open({ cwd: f.cwd, kind: 'automation', unattended: true });
+  const close = vi.spyOn(session, 'close');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  if (closeFails) close.mockRejectedValueOnce(new Error('关闭失败'));
+  const ac = new AbortController();
+  const onSession = vi.fn();
+  vi.spyOn(engine, 'open').mockImplementationOnce(async () => {
+    ac.abort('取消新建');
+    return session;
+  });
+
+  await expect(executeAgent({
+    kind: 'agent', prompt: 'x', cwd: f.cwd, backend: f.type, session: mode,
+  }, {
+    id: 'r', taskName: 't', number: 1, signal: ac.signal, onSession,
+  }, { registry: f.registry, toolkitCommand: 'tool' })).rejects.toBe('取消新建');
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(onSession).not.toHaveBeenCalled();
+  expect(warn).toHaveBeenCalledTimes(closeFails ? 1 : 0);
+});
+
+it.each(['resume', 'configure'])('自动化 %s 返回前取消：不关闭复用会话且不回写', async (stage) => {
+  const f = createMockFixture();
+  cleanups.push(() => f.dispose());
+  const engine = await f.registry.get(f.type);
+  const session = await engine.open({ cwd: f.cwd, kind: 'automation', unattended: true, model: 'small' });
+  const close = vi.spyOn(session, 'close');
+  const configure = vi.spyOn(session, 'configure');
+  const ac = new AbortController();
+  const onSession = vi.fn();
+  if (stage === 'resume') {
+    vi.spyOn(f.registry, 'session').mockImplementationOnce(async () => {
+      ac.abort('取消复用');
+      return session;
+    });
+  } else {
+    configure.mockImplementationOnce(async () => {
+      ac.abort('取消复用');
+      return { revision: 1, fields: {} };
+    });
+  }
+
+  await expect(executeAgent({
+    kind: 'agent', prompt: 'x', cwd: f.cwd, backend: f.type, session: 'reuse', sessionId: session.sessionId, model: 'large',
+  }, {
+    id: 'r', taskName: 't', number: 1, signal: ac.signal, onSession,
+  }, { registry: f.registry, toolkitCommand: 'tool' })).rejects.toBe('取消复用');
+  expect(close).not.toHaveBeenCalled();
+  expect(onSession).not.toHaveBeenCalled();
+  expect(configure).toHaveBeenCalledTimes(stage === 'resume' ? 0 : 1);
 });
 
 it('自动化运行中 abort 中断回合并重抛取消原因', async () => {

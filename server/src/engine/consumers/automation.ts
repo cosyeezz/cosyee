@@ -37,6 +37,18 @@ export async function executeAgent(
           ...target, ...settings, cwd: payload.cwd, title: run.taskName,
         }, 'automation');
     const { session, info } = binding;
+    if (signal.aborted) {
+      // 调度器取消后会忽略 onSession，只回收本次新开的会话。
+      if (!reuse) {
+        try {
+          await session.close();
+        } catch (error) {
+          console.warn(`[automation] 取消后关闭新会话失败 (${session.sessionId.slice(0, 8)})`,
+            error instanceof Error ? error.message : error);
+        }
+      }
+      signal.throwIfAborted();
+    }
     if (reuse) {
       checkBinding(info, { accountId: run.backendAccount });
       if (info.cwd !== payload.cwd) throw fault('CONFLICT', '复用会话与任务的工作目录不一致');
@@ -45,7 +57,10 @@ export async function executeAgent(
         ...(settings.effort && settings.effort !== info.effort ? { effort: settings.effort } : {}),
         ...(resources ? { resources } : {}),
       };
-      if (Object.keys(patch).length) await configure(session, patch);
+      if (Object.keys(patch).length) {
+        await configure(session, patch);
+        signal.throwIfAborted();
+      }
     }
     sessionId = session.sessionId;
     accountId = info.account.accountId;
