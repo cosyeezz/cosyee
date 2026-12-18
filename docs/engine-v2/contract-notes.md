@@ -153,3 +153,29 @@
 - `EngineSessionInfo.paths`：虚拟机路径与宿主路径对照，打开文件时转换。
 - 拓扑页契约 `shared/src/engine/topology.ts`：成员（账号或浏览器身份）、Namespace、节点、订阅、虚拟机状态；改动先 `preview` 得到受影响会话与浏览器，再带 token `apply`，版本冲突回 409。节点密钥只写不读。旧代理节点和订阅只读导入。存储 `~/.cosyee/network-topology.json`。
 - 页面 HTTP 契约 `shared/src/engine/api.ts`：引擎列表、账号、模型、额度、工具、Skill、MCP、资源策略、会话信息与配置、上下文、可选操作。发送、排队、中断、答复和事件推送沿用现有 WebSocket 消息，只加 `seq/epoch` 游标。
+
+## 契约增补（2026-12-17，版本 1 只增）
+
+以下全部为可选字段、可选方法、注释或等价类型整理，不改变既有调用形状：
+- `ToolPolicy.unattended?: true`（`shared/src/engine/contract.ts`）：解析器写入最终策略，驱动不得只凭 only/disable/disableCategories 推断无人值守；判断顺序为 only → unattended 移除 ask/plan（不受 locked 豁免）→ locked → disable/disableCategories。`server/src/engine/resources/tools.ts` 保留 `EffectiveToolPolicy = ToolPolicy` 别名。
+- `ResolvedResources.disabledSkills?: { id; name }[]`（`server/src/engine/contract.ts`）：解析器把所有最终为 off 的 Skill 显式列出，`skills` 不再包含它们；驱动所有启动路径（含 Claude 普通/压缩/恢复进程）都要写入 `off`，避免沿用驱动默认值。该列表进入 resources revision。
+- `REQUIRED_CAPS` 注释：每个引擎都必须声明；暂不支持或版本受限时用 `CapabilityDecl.disabledReason` 声明，接口测试跳过依赖用例，缺声明才是失败。
+- `Placement.forwardLogin?(account, port)`（`server/src/engine/contract.ts`）：把宿主 `127.0.0.1:port` 转发到沙箱内同号端口并返回撤销函数；方向与 `AccountSite.loopback`（沙箱 → 宿主）相反，不可混用，Codex ChatGPT 登录固定用 1455。`AccountSite.loopback` 注释补充同 Namespace 多沙箱同号端口由沙箱宿主按槽位隔离、端口列表 open 后冻结。
+- `EngineAccountInfo.groupLabel? / icon? / locked?`（`shared/src/engine/contract.ts`）：拓扑页分组显示名、与 BrandIcon BrandKind 对齐的图标名、锁定的可读原因（有值时不能改绑定或出口）。`server/src/egress/topology.ts` 的 `TopologyAccount` 保留必填 `groupLabel` 与局部 `kiroId`，其余继承契约。
+- `ServerMsg` 增加 `engine.topology` 整份视图帧（`shared/src/protocol.ts`，type-only 引入 `TopologyView`）；`server/src/egress/topology.ts` 的 `TopologyOptions.push` 改引用 `Extract<ServerMsg, { t: 'engine.topology' }>`。
+- WebSocket 会话游标：`ClientMsg.subscribe` 增加可选 `after?: { epoch; seq }`；`ServerMsg` 的会话事件/快照帧增加可选 `epoch?`、`seq?`（`shared/src/protocol.ts`）。`server/src/engine/consumers/bridge.ts` 的 `BridgeMsg` 直接复用 `ServerMsg`，只保留局部 `machine?` 与旧顶层 `epoch/seq` 兼容字段，既有游标与失效快照行为不变。
+- `ResourceResolver.mcp? / skillContent?`（`server/src/engine/contract.ts`）：前者提供完整 MCP 清单供界面合并，`engine.mcp()` 优先调用并传入 `(request, seen)`，缺省回退 `seen?.mcp ?? []`；后者按 id 读取正文，source 由宿主判定（model 只能读 on，user 可点名普通/手动项，off 始终拒绝）。
+- `EngineSessionInfo.resources?: ResourcePolicy`（`shared/src/engine/contract.ts`）：会话显式配置的资源策略；`{}` 表示显式空覆盖，缺省表示旧会话或未知。`session.ts` 与冷会话列表区分 undefined 与 `{}`，`store` 直接持久化。
+- 浏览器专用入口：`NamespaceNetwork.attachBrowser?` 与 `SandboxHost.openBrowser?`（`server/src/engine/contract.ts`）；`server/src/browser/vm/network.ts` 的 `BrowserNetwork`/`BrowserSandboxHost` 用 `NonNullable<...>` 保持本地实现必填，禁止用账号沙箱或父 netns 代替。
+- Kiro 地址类型去重：`KiroEndpoint` / `KiroEndpoints` 移入 `server/src/engine/contract.ts`（`egress/kiro.ts` 导入）；注释明确只在 `AccountGate` 占用期内调用、每次按当前位置刷新、不得跨迁移缓存。`adapters/kirocli/index.ts` 同名局部类型改为 `KiroAccess` / `KiroAccessProvider`。
+- `EngineAdapter.login?(accountId, { signal?, mode? })`（`server/src/engine/contract.ts`）：统一交互式登录入口，账号闸门、界面与完成后刷新由账号服务负责；未知 mode 报 `INVALID_ARGUMENT` 或 `UNSUPPORTED`。Claude `AccountSites.login` 对齐新签名并对任何 mode 报 `UNSUPPORTED`；Codex 的 `spawnLogin` 暂保留局部扩展，等待第 2 步注入 Placement 后再统一包装（不改 Agy）。
+- 仅补注释：`HostServices.call` 说明 op 由引擎约定、未知报 `UNSUPPORTED` 及 Claude `compactContext` 入参/返回；`EngineSession.unqueue` 说明原文由调用方先从 `state().queue` 读取；`EngineVmStatus` 说明 `kind='none'` 时 `state='unsupported'` 且给 `reason`；`TOPOLOGY_ROUTES.vm` 说明生命周期操作不经拓扑预览与令牌、停止可能中断会话。
+- 接口一致性测试清理：`server/src/engine/conformance/suite.ts` 的 `afterEach` 与 `afterAll` 幂等释放所有夹具；Vitest 动态 `ctx.skip()` 跳过 `afterEach` 后由 `afterAll` 兜底，不遗留临时目录。
+
+保持内部、不提升为契约的项及理由：
+- 驱动侧内部协议：只服务宿主↔驱动的实现细节，升级应可随引擎版本内部调整。
+- `SandboxClient` / `withSandboxIO` 组合：属于宿主机沙箱适配实现，不是引擎作者接口。
+- `LinkOptions` / `AcceptingLink`：当前仅 H 组局部接线使用，接口形状尚未稳定。
+- 远程 `connectRemote` / `exposeRegistry`：远程注册中心传输细节，主接口 `EngineRegistry` 已覆盖语义。
+- 浏览器 `release(actor)` 与 `VmBrowserOptions`：K 组实现内部生命周期与选项，浏览器契约只暴露必要入口。
+- `engine-host` 进构建流程：属于第 2 步打包与接线，不影响第 1 步契约冻结。

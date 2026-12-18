@@ -160,7 +160,7 @@ export interface EngineSession {
   /** 提前启动进程，不调用模型 */
   warm(): Promise<void>;
   send(message: EngineMessage): Promise<SendResult>;
-  /** 撤回还没被引擎处理的消息；已处理返回 false */
+  /** 撤回还没被引擎处理的消息；已处理返回 false。要拿回原文时，调用方在调用前先从 state().queue 读取 */
   unqueue(messageId: string): Promise<boolean>;
   /** 把已排队的一条提前：中断当前回合后立刻执行 */
   sendNow(messageId: string): Promise<SendResult>;
@@ -210,7 +210,10 @@ export interface AccountSite {
   /** 必须从继承环境里清掉的变量 */
   unset?: string[];
   mounts: SandboxMount[];
-  /** 沙箱里要能访问的宿主机回环端口（如 CodeBuddy 网关）；同号转发，所以地址不用改写 */
+  /**
+   * 沙箱里要能访问的宿主机回环端口（如 CodeBuddy 网关）；同号转发，所以地址不用改写。
+   * 同一 Namespace 的多个沙箱使用同号端口时由沙箱宿主按槽位隔离；端口列表在 open 后冻结。
+   */
   loopback?: number[];
 }
 
@@ -260,6 +263,11 @@ export interface EngineAdapter {
   guestInstall(): Promise<GuestInstall>;
   /** 驱动代码：宿主机直接调用；虚拟机里的引擎宿主程序加载同一份 */
   createDriver(ctx: DriverContext): Promise<EngineDriver>;
+  /**
+   * 启动交互式登录进程；账号闸门、界面和登录完成后的刷新由账号服务负责。
+   * mode 由引擎自定义，未知 mode 报 INVALID_ARGUMENT 或 UNSUPPORTED。
+   */
+  login?(accountId: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess>;
   nativeHistory?: NativeHistory;
   /** 换账号时搬原生会话；缺失则换账号报 UNSUPPORTED。不得改动来源 */
   migrate?(m: { native: NativeSessionRef; from: string; to: string; cwd: string }): Promise<NativeSessionRef>;
@@ -347,6 +355,8 @@ export interface ResolvedResources {
   tools: ToolPolicy;
   /** 已关闭的 skill 不在列表里 */
   skills: ResolvedSkill[];
+  /** 最终关闭的 skill（含驱动侧有默认值的项）；驱动所有启动路径都要显式关闭，不能因不在 skills 里而沿用默认 */
+  disabledSkills?: { id: string; name: string }[];
   /** 用户、项目、会话级 MCP；不含 Cosyee 自带工具 */
   mcp: McpServerSpec[];
   /** 在宿主机执行的自带工具，驱动按各自方式接给模型 */
@@ -460,7 +470,10 @@ export interface HostServices {
   callTool(call: CosyeeToolCall, o?: { signal?: AbortSignal }): Promise<CosyeeToolResult>;
   /** Skill 脚本访问 Cosyee 接口用的地址和会话令牌，在本位置可直接访问 */
   api(sessionId: string): Promise<{ url: string; token: string }>;
-  /** 调用本引擎适配器的 hostCall */
+  /**
+   * 调用本引擎适配器的 hostCall；op 由引擎约定，未知 op 报 UNSUPPORTED。
+   * Claude 的 compactContext 入参为 { phase: 'before' | 'after'; planMode: boolean }，返回 string | null。
+   */
   call(op: string, payload: unknown, o?: { sessionId?: string; signal?: AbortSignal }): Promise<unknown>;
 }
 
@@ -485,6 +498,14 @@ export interface ResourceResolver {
   skills(r: ResourceRequest): Promise<EngineSkillInfo[]>;
   /** 把策略和驱动上报的可见性合成给界面看的列表 */
   tools(r: ResourceRequest, seen: DriverInventory | null): Promise<EngineToolInfo[]>;
+  /** 合成给界面看的完整 MCP 清单；提供时优先调用，seen 是驱动上报的清单，用于与配置项合并 */
+  mcp?(r: ResourceRequest, seen?: DriverInventory | null): Promise<EngineMcpInfo[]>;
+  /**
+   * 按 id 读取 Skill 正文；source 由宿主判定，不得信任客户端传入。
+   * model 只能读 on 项，user 可点名普通项和手动项（off 仍拒绝）。
+   */
+  skillContent?(r: ResourceRequest, id: string, source: 'user' | 'model'):
+    Promise<{ dir: string; body: string } | null>;
   policy(type: EngineType): Promise<ResourcePolicy>;
   setPolicy(type: EngineType, policy: ResourcePolicy): Promise<void>;
   watch(cb: (change: { type?: EngineType; cwd?: string }) => void): () => void;
@@ -517,7 +538,27 @@ export interface Placement {
     args: readonly string[],
     o?: Omit<DriverSpawnOptions, 'mounts'>,
   ): Promise<DriverProcess>;
+  /**
+   * 把宿主 127.0.0.1:port 转发到沙箱内同号端口，返回撤销函数。
+   * 与 AccountSite.loopback（沙箱 → 宿主）方向相反，不能混用；Codex ChatGPT 登录固定用 1455。
+   */
+  forwardLogin?(account: AccountRef, port: number): Promise<() => Promise<void>>;
   onChange(cb: (e: { account: AccountRef; target: PlacementTarget; egress: EgressInfo }) => void): () => void;
+}
+
+export interface KiroEndpoint {
+  namespaceId: string | null;
+  baseUrl: string;
+  group: string;
+  credentialId: number;
+}
+
+/**
+ * Kiro 账号当前位置上的实例地址；只在 AccountGate 占用期内调用，
+ * 每次按当前位置刷新，不得跨迁移缓存。
+ */
+export interface KiroEndpoints {
+  resolve(account: AccountRef): Promise<KiroEndpoint>;
 }
 
 /** 切换出口、重新登录、删除账号之前先清空所有占用者，保证登录态只有一处在写 */
@@ -596,6 +637,14 @@ export interface NamespaceNetwork {
   ensure(namespaceId: string): Promise<{ netns: string }>;
   state(namespaceId: string): EgressInfo['state'];
   onState(cb: (namespaceId: string, state: EgressInfo['state']) => void): () => void;
+  /** 为浏览器 netns 挂到所属 Namespace 网关；浏览器专用入口，不得用账号沙箱或父 netns 代替 */
+  attachBrowser?(spec: {
+    key: string;
+    namespaceId: string;
+    netns: string;
+    parentNetns: string;
+    allowDirect: false;
+  }): Promise<{ verified: boolean; close(): Promise<void> }>;
 }
 
 /** 由 H 组实现：每个「Namespace + 账号」一个沙箱和引擎宿主程序 */
@@ -605,6 +654,13 @@ export interface SandboxHost {
     namespaceId: string;
     type: EngineType;
     site: AccountSite;
+  }): Promise<SandboxHandle>;
+  /** 普通用户，私有 /tmp、IPC 和 PID；dataDir 只挂到 /home/browser，不挂项目或宿主套接字 */
+  openBrowser?(spec: {
+    key: string;
+    namespaceId: string;
+    netns: string;
+    dataDir: string;
   }): Promise<SandboxHandle>;
 }
 

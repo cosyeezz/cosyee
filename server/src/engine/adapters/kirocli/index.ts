@@ -3,7 +3,7 @@ import { fault } from '../../contract.js';
 import { adapter, homeSite, type AdapterOptions } from '../acp/adapter.js';
 import { createAcpDriver } from '../acp/driver.js';
 
-export interface KiroEndpoint {
+export interface KiroAccess {
   url: string;
   credentialId: number;
   apiKey(): Promise<string | null>;
@@ -14,11 +14,11 @@ export interface KiroEndpoint {
 }
 
 /** I 组按账号定位唯一实例。回调闭包已绑定该实例与凭据，不接收来自驱动的地址或账号。 */
-export interface KiroInstances {
-  forAccount(account: AccountRef): Promise<KiroEndpoint>;
+export interface KiroAccessProvider {
+  forAccount(account: AccountRef): Promise<KiroAccess>;
 }
 
-export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroInstances }) {
+export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccessProvider }) {
   const get = (ref: AccountRef) => o.instances.forAccount(ref);
   return adapter('kirocli', 'Kiro CLI', ['compact', 'ask', 'plan', 'login'],
     {

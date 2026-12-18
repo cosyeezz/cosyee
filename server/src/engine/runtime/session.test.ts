@@ -7,7 +7,7 @@ import { fault, type DriverEvent, type EngineAdapter, type NativeSessionRef } fr
 import { SessionEvents } from './events.js';
 import { fixture } from './fake-adapter.js';
 import type { Session } from './session.js';
-import { createHostTestRegistry } from './testing.js';
+import { createHostTestRegistry, createTestResources } from './testing.js';
 
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
 
@@ -528,4 +528,63 @@ it('原生历史合并元数据时未命中条目保持原对象身份', async (
     expect(page.entries?.[1]).toBe(raw[1]);
     expect(page.entries?.[2]).toBe(raw[2]);
   } finally { await registry.dispose(); }
+});
+
+it('会话信息区分缺省与显式空 resources，并在冷读与重启后保留', async () => {
+  await persisted(async (database) => {
+    let missingId = '';
+    let emptyId = '';
+    let explicitId = '';
+    const f = fixture(true, { database });
+    try {
+      const engine = await f.registry.get(f.type);
+      const missing = await engine.open({ cwd: f.cwd });
+      const empty = await engine.open({ cwd: f.cwd, resources: {} });
+      const explicit = await engine.open({ cwd: f.cwd, resources: { tools: { disable: ['Read'] } } });
+      missingId = missing.sessionId;
+      emptyId = empty.sessionId;
+      explicitId = explicit.sessionId;
+      expect(await missing.info()).not.toHaveProperty('resources');
+      expect((await empty.info()).resources).toEqual({});
+      expect((await explicit.info()).resources).toEqual({ tools: { disable: ['Read'] } });
+      const live = await f.registry.sessions();
+      expect(live.find(i => i.sessionId === missingId)).not.toHaveProperty('resources');
+      expect(live.find(i => i.sessionId === emptyId)?.resources).toEqual({});
+      expect(live.find(i => i.sessionId === explicitId)?.resources).toEqual({ tools: { disable: ['Read'] } });
+    } finally { await f.dispose(); }
+    const g = fixture(true, { database });
+    try {
+      expect(await (await g.registry.session(missingId)).info()).not.toHaveProperty('resources');
+      expect((await (await g.registry.session(emptyId)).info()).resources).toEqual({});
+      expect((await (await g.registry.session(explicitId)).info()).resources)
+        .toEqual({ tools: { disable: ['Read'] } });
+      const cold = await g.registry.sessions();
+      expect(cold.find(i => i.sessionId === missingId)).not.toHaveProperty('resources');
+      expect(cold.find(i => i.sessionId === emptyId)?.resources).toEqual({});
+      expect(cold.find(i => i.sessionId === explicitId)?.resources).toEqual({ tools: { disable: ['Read'] } });
+    } finally { await g.dispose(); }
+  });
+});
+
+it('engine.mcp 优先调用解析器合并清单，未提供时回退驱动上报', async () => {
+  const resources = createTestResources();
+  const base = resources.mcp!;
+  const calls: { accountId: string; seen: string[] }[] = [];
+  resources.mcp = async (r, seen) => {
+    calls.push({ accountId: r.accountId, seen: (seen?.mcp ?? []).map(m => m.name) });
+    return [...await base(r, seen), { name: 'merged', source: 'session', state: 'connected', toolIds: [] }];
+  };
+  const f = fixture(true, { resources });
+  try {
+    const listed = await (await f.registry.get(f.type)).mcp({ cwd: f.cwd });
+    expect(listed.map(m => m.name)).toEqual(expect.arrayContaining(['demo', 'merged']));
+    expect(calls).toEqual([{ accountId: 'a', seen: ['demo'] }]);
+  } finally { await f.dispose(); }
+  const fallbackResources = createTestResources();
+  delete fallbackResources.mcp;
+  const g = fixture(true, { resources: fallbackResources });
+  try {
+    const listed = await (await g.registry.get(g.type)).mcp({ cwd: g.cwd });
+    expect(listed.map(m => m.name)).toEqual(['demo']);
+  } finally { await g.dispose(); }
 });

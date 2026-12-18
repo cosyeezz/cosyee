@@ -2,25 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AccountRef } from '@cosyee/shared';
-import { EngineFault, fault, type DriverProcess, type NamespaceNetwork } from '../engine/contract.js';
+import {
+  EngineFault, fault, type DriverProcess, type KiroEndpoint, type KiroEndpoints, type NamespaceNetwork,
+} from '../engine/contract.js';
 import { acquireLock, type LockHandle, LockUnavailable } from './lock.js';
 
 export interface KiroMove {
   id: string;
   from: string | null;
   to: string | null;
-}
-
-export interface KiroEndpoint {
-  namespaceId: string | null;
-  baseUrl: string;
-  group: string;
-  credentialId: number;
-}
-
-/** 仅在账号的 AccountGate 占用期内使用，回环地址属于该账号的运行位置。 */
-export interface KiroEndpoints {
-  resolve(account: AccountRef): Promise<KiroEndpoint>;
 }
 
 type Space = string | null;

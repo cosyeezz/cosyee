@@ -132,7 +132,11 @@ export class LocalEngine implements Engine {
   async skills(scope: ResourceScope) {
     return this.registry.resources.skills((await this.scope(scope)).request);
   }
-  async mcp(scope: ResourceScope) { return (await this.scope(scope, true)).seen?.mcp ?? []; }
+  async mcp(scope: ResourceScope) {
+    const { request, seen } = await this.scope(scope, true);
+    const resolver = this.registry.resources;
+    return resolver.mcp ? resolver.mcp(request, seen) : seen?.mcp ?? [];
+  }
   async policy() { this.check(); return this.registry.resources.policy(this.type); }
   async setPolicy(p: ResourcePolicy) { this.check(); await this.registry.resources.setPolicy(this.type, p); }
 
@@ -159,4 +163,3 @@ export class LocalEngine implements Engine {
     });
   }
 }
-

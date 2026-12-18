@@ -1,19 +1,16 @@
 import { createHash } from 'node:crypto';
 import {
-  fault, type EngineFault, type NamespaceNetwork, type SandboxHandle, type SandboxHost, type VmHost,
+  fault, type EngineFault, type NamespaceNetwork, type SandboxHost, type VmHost,
 } from '../../engine/contract.js';
 
-// 契约缺少浏览器专用的两个入口。禁止用账号沙箱或父 netns 代替。
+// 浏览器专用的两个入口已纳入契约；本地接口要求实现方必填，禁止用账号沙箱或父 netns 代替。
 export interface BrowserNetwork extends NamespaceNetwork {
-  attachBrowser(spec: BrowserSite & { parentNetns: string; allowDirect: false }): Promise<{
-    verified: boolean;
-    close(): Promise<void>;
-  }>;
+  attachBrowser: NonNullable<NamespaceNetwork['attachBrowser']>;
 }
 
 export interface BrowserSandboxHost extends SandboxHost {
   /** 普通用户，私有 /tmp、IPC 和 PID，dataDir 仅挂到 /home/browser，不挂项目、宿主套接字。 */
-  openBrowser(spec: BrowserSite & { dataDir: string }): Promise<SandboxHandle>;
+  openBrowser: NonNullable<SandboxHost['openBrowser']>;
 }
 
 export interface BrowserSite {

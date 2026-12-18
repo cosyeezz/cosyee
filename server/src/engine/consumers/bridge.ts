@@ -8,8 +8,8 @@ import { EngineFault, fault } from '../contract.js';
 import type { MainSession, MainSessions } from './main.js';
 import { checkBinding, displayText, type NewSession } from './session.js';
 
-/** 沿用现有 ServerMsg，仅在由引擎事件派生出的帧上追加游标。 */
-export type BridgeMsg = ServerMsg & { epoch?: string; seq?: number };
+/** 契约中的 ServerMsg 已含引擎事件派生帧的可选 epoch/seq，这里直接复用。 */
+export type BridgeMsg = ServerMsg;
 
 export type BridgeClient = {
   send(msg: BridgeMsg): void;
@@ -18,9 +18,9 @@ export type BridgeClient = {
 
 type WithMachine<T> = T extends { t: string } ? T & { machine?: string } : never;
 type BridgeSubscribe = Extract<ClientMsg, { t: 'subscribe' }> & {
-  machine?: string; after?: EventCursor; epoch?: string; seq?: number;
+  machine?: string; epoch?: string; seq?: number;
 };
-/** 局部扩展 subscribe 的游标字段；不改 shared/src/protocol.ts。 */
+/** 局部保留 subscribe 的旧顶层游标字段（after 已入契约），兼容旧前端。 */
 export type BridgeClientMsg = WithMachine<Exclude<ClientMsg, { t: 'subscribe' }>> | BridgeSubscribe;
 
 type DelegateMsg = Extract<ClientMsg, { t: 'delegate.stop' | 'delegate.send' }>;
@@ -232,14 +232,14 @@ export class EngineSocketBridge {
     try { client.send(msg); } catch { /* 客户端连接已断开 */ }
   }
 
-  private deliver(sub: Subscription, msg: ServerMsg | BridgeMsg) {
+  private deliver(sub: Subscription, msg: BridgeMsg) {
     if (sub.stopped) return;
     if (msg.t === 'prompts') {
       const serialized = JSON.stringify(msg.items);
       if (serialized === sub.lastPrompts) return;
       sub.lastPrompts = serialized;
     }
-    this.safeSend(sub.client, msg as BridgeMsg);
+    this.safeSend(sub.client, msg);
   }
 
   private onWatch(sub: Subscription, msg: ServerMsg) {

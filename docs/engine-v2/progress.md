@@ -54,19 +54,20 @@
 已入契约：EngineUsage.turnId?（0072cd73）。
 
 待入契约（第 2 步接线前由主代理统一处理）：
-- 套件：原版接口套件已与锁定定案对齐并按 disabledReason 跳过（验收中）；需补契约注释：REQUIRED_CAPS 允许以 disabledReason 声明当前不支持；夹具给 ResolvedResources 加了 unattended:true，需确认是否入契约。
-- I/F：KiroEndpoints 入契约；TopologyAccount 补 groupLabel/icon/locked/kiroId；浏览器专属网络 attachBrowser；engine.topology 推送帧；WebSocket 会话帧可选 epoch/seq、subscribe 可选 after。
-- H：同 Namespace 多沙箱同号 loopback 端口冲突；engine-host 未进构建；内部驱动协议是否入契约。
-- K：SandboxHost 缺浏览器专用入口；浏览器宿主接线选项与 release(actor) 生命周期。
-- A1：SandboxHandle.link 缺统一驱动、流式 HTTP、进程转发协议（局部 SandboxClient）；EngineRegistry 缺远程连接与暴露（局部 connectRemote/exposeRegistry）；unqueue 返回 boolean 与能力表“撤回返回原文”不符（暂由上层从队列镜像取原文）。
-- A2：Link 的创建、重拨、接收承载暂由 transport 局部导出（LinkOptions、AcceptingLink.accept）；H 组须提供可重拨的桥工厂（每次拨号给一条新承载），不是一次性 connect(stream)。
-- E：ResourceResolver.mcp()；区分用户点名与模型调用的 Skill 正文读取（局部 skillContent()）；ResolvedResources.skills 不含关闭项。
-- G：会话视图完整资源覆盖策略；WebSocket 游标字段。
-- K：NamespaceNetwork 只能拿整个 Namespace 的网络；SandboxHost.open 只支持引擎账号。
-- C：Codex 登录需宿主 127.0.0.1:1455 转发到沙箱同号端口，与 AccountSite.loopback 注释方向相反。
-- kiro.rs 按账号取地址的接口，等 D、I 提议。
-- C：E 组 EffectiveToolPolicy.unattended 未进入 DriverStart.resources.tools 类型。
-- J：ServerMsg 缺拓扑推送帧；虚拟机操作独立于预览令牌、无停止影响预览；kind:'none' 与 state 组合约束；changes 批处理入口。
-- B：EngineAdapter 缺统一登录入口（局部 login）；压缩前后提醒走局部 hostCall 操作 compactContext，契约无通用宿主操作。
-- B/E：ResolvedResources 增加可选的关闭 Skill 名单（解析器填入 off 项），Claude 驱动在所有启动路径（含手动压缩进程）把它们以 off 写入 skillOverrides。
-- 套件：conformance/suite.ts 的夹具在 afterEach 清理，Vitest 动态 skip 时不执行 afterEach 会留临时目录；D 组已在 acp/conformance.test.ts 用 afterAll 兜底，接线时在 suite.ts 统一修。
+已入契约（见 `docs/engine-v2/contract-notes.md` 的「契约增补（2026-12-17，版本 1 只增）」小节）：
+- 套件：原版接口套件已与锁定定案对齐并按 disabledReason 跳过；REQUIRED_CAPS 注释、ToolPolicy.unattended（夹具不再用局部交叉类型）与 conformance/suite.ts 的 afterEach/afterAll 夹具清理已入契约小节。
+- I/F/K/H/J/G/WebSocket：KiroEndpoint/KiroEndpoints、EngineAccountInfo.groupLabel/icon/locked（TopologyAccount 保留必填 groupLabel 与局部 kiroId）、浏览器的 attachBrowser/openBrowser、engine.topology 推送帧、会话帧可选 epoch/seq 与 subscribe 可选 after、EngineSessionInfo.resources、ToolPolicy.unattended、ResolvedResources.disabledSkills、ResourceResolver.mcp/skillContent、EngineAdapter.login 已入契约；NamespaceNetwork/SandboxHost 的浏览器入口限制已由 attachBrowser/openBrowser 解决；同 Namespace 多沙箱同号 loopback 端口冲突、unqueue 原文读取、虚拟机不经预览令牌/停止影响/ kind:'none' 组合约束已补注释；changes 批处理入口原已在 `shared/src/engine/topology.ts` 的 `TopologyRequest.changes`。
+- C：Codex 登录用的 Placement.forwardLogin 及与 AccountSite.loopback 的方向注释已入契约；HostServices.call 的 op 约定与 Claude compactContext 入参/返回已补注释。
+- A2：H 组已提供可重拨桥工厂 `bridgeFactory`，`docs/engine-v2/wiring/A2.md` 已订正。
+保持内部（不入契约）：
+- 驱动侧内部协议。
+- `SandboxClient` / `withSandboxIO` 组合。
+- `LinkOptions` / `AcceptingLink`。
+- 远程 `connectRemote` / `exposeRegistry`。
+- 浏览器 `release(actor)` 与 `VmBrowserOptions`。
+留到第 2 步接线：
+- Codex 用 `EngineAdapter.login` 包装 `spawnLogin`（需注入 Placement）。
+- `forwardLogin` / `attachBrowser` / `openBrowser` 的生产实现。
+- `kiroId` 能否用 `loginId` 代替。
+- `engine-host` 进构建。
+- 旧顶层 `epoch/seq` 合法游标增量补发缺少断言。

@@ -197,9 +197,13 @@ export class EngineResourceResolver implements ResourceResolver {
       this.options.basePrompt?.(r),
     ]);
     const skills: ResolvedSkill[] = [];
+    const disabledSkills: { id: string; name: string }[] = [];
     const digests: string[] = [];
     for (const { info, dir, digest } of entries) {
-      if (info.mode === 'off') continue;
+      if (info.mode === 'off') {
+        disabledSkills.push({ id: info.id, name: info.name });
+        continue;
+      }
       skills.push({ ...info, mode: info.mode, dir: render.mount(dir),
         description: info.description && render.text(info.description) });
       digests.push(digest);
@@ -211,7 +215,7 @@ export class EngineResourceResolver implements ResourceResolver {
     const systemPrompt = render.text(prompt);
     const packs = r.paths ? packIds.filter(p => configuredMode('cosyee:' + p, settings, policy.defaults, r) !== 'off') : [];
     const mounts = await render.finish(prompt, packs);
-    const resources = { tools, skills, mcp, cosyeeTools };
+    const resources = { tools, skills, disabledSkills, mcp, cosyeeTools };
     const revision = hash({ ...resources, systemPrompt, digests, mounts });
     return { resources: { ...resources, revision }, systemPrompt, mounts };
   }

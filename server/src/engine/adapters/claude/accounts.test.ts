@@ -113,7 +113,10 @@ it('未登录的账号能按所属账号启动交互登录，不启动真实进�
   vi.stubEnv('COSYEE_CLAUDE', 'claude');
   row.loggedIn = false;
   const sites = new AccountSites(options);
-  await sites.login('extra');
+  const signal = new AbortController().signal;
+  await sites.login('extra', { signal });
   expect(spawn).toHaveBeenCalledWith({ machine: 'test', accountId: 'extra', type: 'claude' }, 'claude',
-    ['auth', 'login', '--claudeai'], expect.objectContaining({ env: expect.objectContaining({ CLAUDE_CONFIG_DIR: dir }) }));
+    ['auth', 'login', '--claudeai'],
+    expect.objectContaining({ signal, env: expect.objectContaining({ CLAUDE_CONFIG_DIR: dir }) }));
+  await expect(sites.login('extra', { mode: 'browser' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });

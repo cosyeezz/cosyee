@@ -161,8 +161,9 @@ export class AccountSites {
   }
 
   // 登录的交互、账号闸门和完成后刷新列表仍由账号服务处理。
-  async login(id: string, signal?: AbortSignal) {
+  async login(id: string, o?: { signal?: AbortSignal; mode?: string }) {
     if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    if (o?.mode !== undefined) throw fault('UNSUPPORTED', 'Claude 不支持该登录方式');
     if (!this.o.placement) throw fault('UNSUPPORTED', '尚未接入 Claude 登录服务');
     const placement = this.o.placement();
     const ref = this.ref(id);
@@ -175,7 +176,8 @@ export class AccountSites {
       const env: NodeJS.ProcessEnv = Object.fromEntries((site.unset ?? []).map(k => [k, undefined]));
       Object.assign(env, site.env);
       const cli = sandbox ? { command: '/cli/bin/claude', args: [] } : await resolveCli(this.o.platform ?? process.platform);
-      return await placement.spawn(ref, cli.command, [...cli.args ?? [], 'auth', 'login', '--claudeai'], { signal, env });
+      return await placement.spawn(ref, cli.command, [...cli.args ?? [], 'auth', 'login', '--claudeai'],
+        { signal: o?.signal, env });
     } finally {
       this.loggingIn.delete(id);
     }

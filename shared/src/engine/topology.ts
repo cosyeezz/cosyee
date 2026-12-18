@@ -79,7 +79,7 @@ export interface TopologyMemberInfo {
   active: number;
 }
 
-/** 运行代理账号的 Linux 虚拟机 */
+/** 运行代理账号的 Linux 虚拟机；kind='none' 时 state 应为 'unsupported' 并给出 reason */
 export interface EngineVmStatus {
   kind: 'wsl2' | 'macos' | 'none';
   state: 'unsupported' | 'missing' | 'installing' | 'stopped' | 'starting' | 'running' | 'fault';
@@ -170,7 +170,10 @@ export const TOPOLOGY_ROUTES = {
   apply: '/api/engine/topology/apply',
   /** POST { nodeId } → TopologyNode；只测连通和出口，不改配置 */
   test: '/api/engine/topology/test',
-  /** POST { action: 'install' | 'start' | 'stop' } → EngineVmStatus；进度看推送 */
+  /**
+   * POST { action: 'install' | 'start' | 'stop' } → EngineVmStatus；进度看推送。
+   * 虚拟机生命周期操作不经拓扑预览与令牌；停止可能中断会话，调用方需先确认。
+   */
   vm: '/api/engine/vm',
 } as const;
 

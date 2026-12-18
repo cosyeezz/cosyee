@@ -61,7 +61,10 @@ export interface EngineError {
 
 // ───────────────────────── 能力 ─────────────────────────
 
-/** 必备能力：每个引擎都必须做到，接口测试逐项检查 */
+/**
+ * 每个引擎都必须声明；当前不支持或版本受限时可用 CapabilityDecl.disabledReason 声明，
+ * 接口测试按不支持跳过依赖用例；缺声明才是失败。
+ */
 export const REQUIRED_CAPS = [
   'session',
   'queue',
@@ -138,6 +141,12 @@ export interface EngineAccountInfo {
   label: string;
   /** 同一引擎内的账号分组（如订阅、API）；上层只用来分组显示和匹配默认规则 */
   group?: string;
+  /** 分组显示名；缺省时显示 group */
+  groupLabel?: string;
+  /** 图标资源名，与 BrandIcon 的 BrandKind 对齐 */
+  icon?: string;
+  /** 锁定原因（直接给用户看）；有值时不能修改绑定或出口 */
+  locked?: string;
   state: 'ready' | 'auth-required' | 'disabled' | 'unknown';
   isDefault: boolean;
   plan?: string;
@@ -209,11 +218,17 @@ export interface EngineToolInfo {
   locked?: string;
 }
 
-/** 三者同时给出时：先按 only 圈定，再去掉 disable 和 disableCategories */
+/**
+ * 三者同时给出时：先按 only 圈定，再按 unattended 移除 ask/plan（不受 locked 豁免），
+ * 最后由 disable 和 disableCategories 过滤（锁定工具保留）。
+ * unattended 由解析器写入最终策略；驱动不得只凭三个名单推断无人值守。
+ */
 export interface ToolPolicy {
   only?: string[];
   disable?: string[];
   disableCategories?: ToolCategory[];
+  /** 无人值守：移除 ask/plan，且不受 locked 豁免；由解析器写入最终策略 */
+  unattended?: true;
 }
 
 export interface EngineSkillInfo {
@@ -357,6 +372,8 @@ export interface EngineSessionInfo {
   epoch: string;
   lastSeq: number;
   egress: EgressInfo;
+  /** 会话显式配置的资源策略；{} 表示显式沿用引擎默认，缺省表示旧会话或未知 */
+  resources?: ResourcePolicy;
   /** 在虚拟机里运行时的路径对应；事件里的路径不改写，打开文件时按它换回宿主路径 */
   paths?: { guest: string; host: string }[];
 }

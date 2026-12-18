@@ -233,7 +233,8 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
         sessionId: r.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent,
         title: r.title, status: 'exited' as const, model: r.model, effort: r.effort,
         createdAt: r.createdAt, lastActiveAt: r.lastActiveAt, resumable: this.engines.has(r.account.type),
-        epoch: '', lastSeq: 0, egress: this.placement.egress(r.account), paths: r.paths,
+        epoch: '', lastSeq: 0, egress: this.placement.egress(r.account),
+        ...(r.resources !== undefined ? { resources: r.resources } : {}), paths: r.paths,
       };
       if (matches(info, filter)) list.push(info);
     }
@@ -277,4 +278,3 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
 }
 
 export function createEngineRegistry(options: RegistryOptions) { return new RuntimeRegistry(options); }
-

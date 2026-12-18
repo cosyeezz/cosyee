@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   TOPOLOGY_ROUTES, topologyMemberKey as key,
   type AccountRef, type EgressInfo, type EngineAccountInfo, type EngineVmStatus,
+  type ServerMsg,
   type TopologyApply, type TopologyImpact, type TopologyMember, type TopologyMemberInfo, type TopologyNode,
   type TopologyRequest, type TopologyView,
 } from '@cosyee/shared';
@@ -18,8 +19,6 @@ import type { KiroMove, KiroPool } from './kiro.js';
 
 export interface TopologyAccount extends EngineAccountInfo {
   groupLabel: string;
-  icon?: string;
-  locked?: string;
   /** Claude 的 Kiro 账号和 Kiro CLI 都提供同一个实际分组 ID。 */
   kiroId?: string;
 }
@@ -35,7 +34,7 @@ export interface TopologyOptions {
   legacy?: LegacySource;
   gateways?: GatewayDriver;
   kiro?: KiroPool;
-  push?(event: { t: 'engine.topology'; view: TopologyView }): void;
+  push?(event: Extract<ServerMsg, { t: 'engine.topology' }>): void;
 }
 
 interface Entry extends Awaited<ReturnType<typeof plan>> {

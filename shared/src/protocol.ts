@@ -10,6 +10,7 @@ import type { TranslateState } from './translate.ts';
 import type { VaultChangedEvent, VaultLockEvent } from './vault.ts';
 import type { MailDigestEvent, MailNotice } from './mail.ts';
 import type { KeepLoginItem } from './keepLogin.ts';
+import type { TopologyView } from './engine/topology.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -2876,8 +2877,11 @@ export type ReplyMap = Record<string, ReplySource[]>;
 // ───────────── WebSocket ─────────────
 
 export type ClientMsg =
-  /** 订阅会话事件（打开会话时发送；可同时订阅多个） */
-  | { t: 'subscribe'; sessionId: string }
+  /**
+   * 订阅会话事件（打开会话时发送；可同时订阅多个）。
+   * after 缺省时先发快照；游标失效同样先发快照。
+   */
+  | { t: 'subscribe'; sessionId: string; after?: { epoch: string; seq: number } }
   | { t: 'unsubscribe'; sessionId: string }
   /**
    * 发送一条用户消息。
@@ -3410,45 +3414,63 @@ export type ServerMsg =
   /** 视频理解任务进度（全局广播；前端按 sessionId 过滤显示） */
   | { t: 'video.job'; job: VideoJobView }
   /** CLI stdout 的一行 JSON，原样转发（包括 stream_event、system、assistant、user、result 等） */
-  | { t: 'event'; sessionId: string; e: unknown }
+  | { t: 'event'; sessionId: string; e: unknown; epoch?: string; seq?: number }
   /**
    * 订阅时补发：如果该会话当前这一轮还没结束，后端把这一轮从 cosyee_user 开始缓存的全部事件一次性发来。
    * 前端加载历史时，若 replay 非空，就丢掉历史里最后一条真实用户消息及其之后的条目，再按顺序应用 replay，避免重复。
    */
-  | { t: 'replay'; sessionId: string; events: unknown[]; status: RunStatus }
-  | { t: 'status'; sessionId: string; status: RunStatus; error?: string }
+  | { t: 'replay'; sessionId: string; events: unknown[]; status: RunStatus; epoch?: string; seq?: number }
+  | { t: 'status'; sessionId: string; status: RunStatus; error?: string; epoch?: string; seq?: number }
   /** 运行中等后台的明细：变化时广播；订阅时若在等则补发一次；null=不在等 */
-  | { t: 'waiting'; sessionId: string; waiting: WaitingDetail | null }
+  | { t: 'waiting'; sessionId: string; waiting: WaitingDetail | null; epoch?: string; seq?: number }
   /** 排队消息列表（完整快照）。变化时广播；订阅时紧跟 replay 发一次（没有排队也发空数组） */
-  | { t: 'queue'; sessionId: string; items: QueueItem[]; compression?: CompressionProgress }
+  | {
+      t: 'queue'; sessionId: string; items: QueueItem[]; compression?: CompressionProgress;
+      epoch?: string; seq?: number;
+    }
   /**
    * 等用户回应的请求（完整快照，按到达顺序）。变化时广播；订阅时紧跟 queue 发一次（没有也发空数组）。
    * 计划被批准时后端已把会话切到 auto（runner 的已生效配置与服务端记下的会话配置都改成 auto），
    * 前端批准时自己把输入框的 config.permissionMode 改成 auto
    */
-  | { t: 'prompts'; sessionId: string; items: PendingPrompt[] }
+  | { t: 'prompts'; sessionId: string; items: PendingPrompt[]; epoch?: string; seq?: number }
   /** 会话纪要（完整快照），变更时广播 */
-  | { t: 'decisions'; sessionId: string; items: Decision[] }
+  | { t: 'decisions'; sessionId: string; items: Decision[]; epoch?: string; seq?: number }
   /** 意图确认卡 / 计划卡倒计时设置变更（全局广播） */
   | { t: 'promptCountdown'; value: PromptCountdownSettings }
   /** 会话权限模式由服务端主动变更（如模型调用 EnterPlanMode 经用户确认后切到 plan）：前端同步输入框与会话缓存 */
-  | { t: 'mode'; sessionId: string; permissionMode: PermissionMode }
+  | { t: 'mode'; sessionId: string; permissionMode: PermissionMode; epoch?: string; seq?: number }
   /** 会话的模型 / 强度由服务端改了（换账号后原模型在新账号不可用，已对齐到新账号的模型）：前端以它为准更新输入框与会话缓存 */
-  | { t: 'session.config'; sessionId: string; config: SessionConfig; account?: string }
+  | {
+      t: 'session.config'; sessionId: string; config: SessionConfig; account?: string;
+      epoch?: string; seq?: number;
+    }
   /** 标签页 AI 搜索创建会话后，请网页切换到该会话。 */
-  | { t: 'session.focus'; sessionId: string; cwd?: string }
+  | { t: 'session.focus'; sessionId: string; cwd?: string; epoch?: string; seq?: number }
   /** 本会话的委派任务（完整快照）。变化时广播；订阅时紧跟 prompts 发一次（没有也发空数组）。只在内存里，服务端重启后为空 */
-  | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[] }
+  | { t: 'delegates'; sessionId: string; jobs: DelegateJobInfo[]; epoch?: string; seq?: number }
   /** 本会话的浏览器卡片（完整快照）。变化时广播；订阅时紧跟 delegates 发一次（没有也发空数组）。落盘，重启后仍在 */
-  | { t: 'browser_cards'; sessionId: string; cards: BrowserCard[] }
-  | { t: 'vault_cards'; sessionId: string; cards: VaultCard[] }
+  | { t: 'browser_cards'; sessionId: string; cards: BrowserCard[]; epoch?: string; seq?: number }
+  | { t: 'vault_cards'; sessionId: string; cards: VaultCard[]; epoch?: string; seq?: number }
   /** queue.cancel 的结果。ok=true 时 text 为被撤回消息的原文，前端填回输入框；ok=false 表示已开始执行或不存在 */
-  | { t: 'queue.cancelled'; sessionId: string; id: string; ok: boolean; text?: string }
+  | {
+      t: 'queue.cancelled'; sessionId: string; id: string; ok: boolean; text?: string;
+      epoch?: string; seq?: number;
+    }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */
-  | { t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean; prefillText?: string; error?: string }
+  | {
+      t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean;
+      prefillText?: string; error?: string; epoch?: string; seq?: number;
+    }
   /** prompt.reply 的结果。ok=false 且 reason='stale' 表示请求已不存在（服务重启、被取消或已回应） */
-  | { t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: true }
-  | { t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: false; reason: 'stale' }
+  | {
+      t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: true;
+      epoch?: string; seq?: number;
+    }
+  | {
+      t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: false;
+      reason: 'stale'; epoch?: string; seq?: number;
+    }
   /** 会话列表需要刷新（新会话、状态点变化、改名） */
   | { t: 'sessions.changed'; cwd: string }
   /** 置顶 / 已删除集合变化（手动置顶、删除、恢复、自动置顶到期）：前端重取置顶、已删除与当前工作空间的会话列表 */
@@ -3476,11 +3498,11 @@ export type ServerMsg =
   /** 通用加密存储 vault 数据或同步状态变化 */
   | VaultChangedEvent
   | VaultLockEvent
-  | { t: 'context'; sessionId: string; usage: ContextUsage }
+  | { t: 'context'; sessionId: string; usage: ContextUsage; epoch?: string; seq?: number }
   /** 会话实际生效的设置（来自 control_request get_settings 的 applied）。ultracodeAvailable 为 true 时前端才显示 Ultracode 开关 */
-  | { t: 'settings'; sessionId: string; applied: AppliedSettings }
+  | { t: 'settings'; sessionId: string; applied: AppliedSettings; epoch?: string; seq?: number }
   /** 会话的停止记录（见 StopInfo）。变化时广播；订阅时紧跟 status 发一次（没有记录发 null） */
-  | { t: 'stop'; sessionId: string; info: StopInfo | null }
+  | { t: 'stop'; sessionId: string; info: StopInfo | null; epoch?: string; seq?: number }
   /** 会话级账号切换状态（推给订阅该会话的连接） */
   | {
       t: 'account-switch';
@@ -3491,6 +3513,8 @@ export type ServerMsg =
       phase?: string;
       error?: string;
       forced?: boolean;
+      epoch?: string;
+      seq?: number;
     }
   /** 自我优化：有对象达到阈值 / 出现严重问题（新出现时推送一次），或问题清单变化（trigger 为空，前端静默刷新） */
   | { t: 'evolve'; summary: EvolveSummary }
@@ -3523,6 +3547,8 @@ export type ServerMsg =
       level: 'info' | 'ok' | 'warn' | 'error';
       channels: ('app' | 'system')[];
     }
+  /** 网络拓扑整份视图推送（配置、状态、进度变化都推整份） */
+  | { t: 'engine.topology'; view: TopologyView }
   | { t: 'error'; message: string };
 
 // ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────

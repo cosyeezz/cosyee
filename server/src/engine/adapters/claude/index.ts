@@ -19,7 +19,7 @@ export interface ClaudeOptions extends AccountOptions {
 const capabilities = [...REQUIRED_CAPS, 'steer', 'rewind', 'fork', 'compact', 'images', 'ask',
   'plan', 'effort', 'quota', 'login', 'subagents'].map(id => ({ id, version: 1 }));
 
-export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<AccountSites, 'login'> {
+export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter {
   const sites = new AccountSites(o);
   const history = new ClaudeHistory(sites, id => {
     const old = o.legacy?.(id);
@@ -43,7 +43,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
     watchAccounts: o.watchAccounts,
     site: (id, where) => sites.site(id, where),
     projectMounts: async (id, p) => sites.projectMounts(id, p),
-    login: (id, signal) => sites.login(id, signal),
+    login: (id, o) => sites.login(id, o),
     async guestInstall() {
       const version = await o.version();
       if (!/^\d+\.\d+\.\d+$/.test(version)) throw fault('ENGINE_UNAVAILABLE', '无法确定宿主机的 Claude CLI 版本');

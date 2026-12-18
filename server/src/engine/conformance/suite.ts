@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ENGINE_CONTRACT_VERSION, isLockedTool, type CapabilityDecl, type CapabilityId, type EngineEvent, type EngineEventKind,
   type EngineMessage, type EventCursor, type OpenSession, type ResourcePolicy,
@@ -102,6 +102,11 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
     let caps: Set<string>;
     let declarations: Map<string, CapabilityDecl>;
     const streams = new Set<Events>();
+    const fixtures = new Set<ConformanceFixture>();
+    const disposeFixture = async (fixture: ConformanceFixture) => {
+      if (!fixtures.delete(fixture)) return;
+      await fixture.dispose();
+    };
     const supports = (cap: CapabilityId) => caps.has(cap);
     const locked = (tool: { id: string; name: string }) =>
       isLockedTool(tool.id, f.type) || isLockedTool(tool.name, f.type);
@@ -132,6 +137,7 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
 
     beforeEach(async () => {
       f = await makeFixture();
+      fixtures.add(f);
       engine = await f.registry.get(f.type, f.machine);
       const capabilities = (await engine.describe()).capabilities;
       declarations = new Map(capabilities.map((c) => [c.id, c]));
@@ -143,8 +149,17 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
         await Promise.all([...streams].map((r) => r.stop()));
       } finally {
         streams.clear();
-        await f.dispose();
+        await disposeFixture(f);
       }
+    });
+
+    // Vitest 在用例内动态 ctx.skip() 时不会执行 afterEach；这里兜底释放每个夹具及其临时目录。
+    afterAll(async () => {
+      const errors: unknown[] = [];
+      for (const fixture of [...fixtures]) {
+        try { await disposeFixture(fixture); } catch (error) { errors.push(error); }
+      }
+      if (errors.length) throw errors[0];
     });
 
     it('machines/list/get/describe 返回相同的引擎、版本和必备能力，未知类型不回落', async () => {

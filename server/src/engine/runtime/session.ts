@@ -82,7 +82,8 @@ export class Session implements EngineSession {
       sessionId: this.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent,
       title: r.title, status: this.current.status, model: r.model, effort: r.effort,
       createdAt: r.createdAt, lastActiveAt: r.lastActiveAt, resumable: this.persistent,
-      epoch: this.stream.epoch, lastSeq: this.stream.seq, egress: this.current.egress, paths: r.paths,
+      epoch: this.stream.epoch, lastSeq: this.stream.seq, egress: this.current.egress,
+      ...(r.resources !== undefined ? { resources: r.resources } : {}), paths: r.paths,
     });
   }
 

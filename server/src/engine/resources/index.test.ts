@@ -163,7 +163,9 @@ describe('Skill 发现与模式', () => {
     expect(await rr.skillContent(request, 'cosyee:hello', 'model')).toBeNull();
     expect((await rr.skillContent(request, 'cosyee:hello', 'user'))?.body).not.toContain('description');
     request.policy = { skills: { 'cosyee:hello': 'off' } };
-    expect((await rr.resolve(request)).resources.skills).toEqual([]);
+    const closed = (await rr.resolve(request)).resources;
+    expect(closed.skills).toEqual([]);
+    expect(closed.disabledSkills).toContainEqual({ id: 'cosyee:hello', name: 'cosyee:hello' });
     expect((await rr.skills(request))[0].mode).toBe('off');
     expect(await rr.skillContent(request, 'cosyee:hello', 'user')).toBeNull();
   });
@@ -303,12 +305,20 @@ describe('策略与目录', () => {
     const rr = resolver();
     const r = { ...request, type, unattended: true };
     const resolved = await rr.resolve(r);
+    expect(resolved.resources.tools.unattended).toBe(true);
     expect(resolved.resources.tools.disableCategories).toEqual(['ask', 'plan']);
     expect(toolAllowed(structuredClone(resolved.resources.tools), 'ExitPlanMode')).toBe(false);
     expect(resolved.resources.cosyeeTools.some(t => ['ask', 'plan'].includes(t.category))).toBe(false);
     const tools = await rr.tools(r, null);
     expect(tools.some(t => t.category === 'plan')).toBe(true);
     expect(tools.some(t => t.enabled && ['ask', 'plan'].includes(t.category))).toBe(false);
+  });
+
+  it('unattended 在锁定判断前移除提问和计划，locked 不能豁免', () => {
+    expect(toolAllowed({ unattended: true }, 'AskUserQuestion', 'ask', true)).toBe(false);
+    expect(toolAllowed({ unattended: true }, 'ExitPlanMode', 'plan', true)).toBe(false);
+    expect(toolAllowed({ only: ['Read'], unattended: true }, 'Read', 'read', true)).toBe(true);
+    expect(toolAllowed({ only: ['Read'], unattended: true }, 'Edit', 'edit', true)).toBe(false);
   });
 
   it('edit 类别覆盖各命名，外部同名工具不会得到内置白名单权限', () => {

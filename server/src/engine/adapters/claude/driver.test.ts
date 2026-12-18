@@ -144,6 +144,7 @@ it('撤回待消费插话后模型只收到原文', async () => {
 
 it('手动压缩两次换进程都等待前一个退出，传重点，恢复斜杠限制', async () => {
   spec.native = { kind: 'claude', id: spec.sessionId };
+  spec.resources.disabledSkills = [{ id: 'hidden', name: 'hidden' }];
   const session = await start();
   const hold = cli.hold(spec.sessionId);
   await session.compact!({ focus: '保留进展' });
@@ -154,6 +155,11 @@ it('手动压缩两次换进程都等待前一个退出，传重点，恢复斜�
   expect(order()).toEqual(['turn.start', 'running', 'done', 'ok']);
   expect(cli.processes.map(p => p.stopped)).toEqual([true, true, false]);
   expect(cli.processes.map(p => p.args.includes('--disable-slash-commands'))).toEqual([true, false, true]);
+  expect(cli.processes.map(p => {
+    const args = p.args;
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]!) as Json;
+    return (settings.skillOverrides as Json)?.hidden;
+  })).toEqual(['off', 'off', 'off']);
   expect(cli.requests[0].messages[0].content).toEqual([{ type: 'text', text: '/compact 保留进展' }]);
   expect(cli.processes.every(p => p.args.includes('--resume'))).toBe(true);
 });
@@ -415,6 +421,7 @@ it('普通会话通过 settings.skillOverrides 下发已解析 Skill 模式并�
     { name: 'demo', id: 'demo', dir: root, source: 'project', mode: 'on' },
     { name: 'manual', id: 'manual', dir: root, source: 'project', mode: 'user-invocable-only' },
   ];
+  spec.resources.disabledSkills = [{ id: 'hidden', name: 'hidden' }];
   ctx.host.api = vi.fn(async () => ({ url: 'http://127.0.0.1:19001', token: 'fixture-only' }));
   const session = await start();
   const args = cli.processes[0].args;
@@ -422,7 +429,7 @@ it('普通会话通过 settings.skillOverrides 下发已解析 Skill 模式并�
   const index = args.indexOf('--settings');
   expect(index).toBeGreaterThan(-1);
   const settings = JSON.parse(args[index + 1]!) as Json;
-  expect(settings.skillOverrides).toEqual({ demo: 'on', manual: 'user-invocable-only' });
+  expect(settings.skillOverrides).toEqual({ demo: 'on', manual: 'user-invocable-only', hidden: 'off' });
   expect(settings.permissions).toBeDefined();
   await session.close();
 });

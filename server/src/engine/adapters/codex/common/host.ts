@@ -1,6 +1,6 @@
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
-import { REQUIRED_CAPS, type AccountRef, type EngineAccountInfo } from '@cosyee/shared';
+import { REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter,
   type GuestInstall, type Placement } from '../../../contract.js';
 import { childEnv, type Cli } from './rpc.js';
@@ -32,9 +32,7 @@ export interface HostOptions {
 }
 
 type LoginMode = 'chatgpt' | 'apiKey' | 'deviceAuth' | 'agy';
-export interface LoginPlacement extends Pick<Placement, 'resolve' | 'spawn'> {
-  forwardLogin?(account: AccountRef, port: number): Promise<() => Promise<void>>;
-}
+export type LoginPlacement = Pick<Placement, 'resolve' | 'spawn' | 'forwardLogin'>;
 
 export interface CliAdapter extends EngineAdapter {
   // 保留账号服务现有的流式交互与登录状态机。登录数据只走 stdin/stdout。

@@ -25,8 +25,8 @@ export function toolCategory(id: string): ToolCategory {
   return categories.get(name) ?? 'other';
 }
 
-// 原契约的 disableCategories 无法区分用户禁用与无人值守的强制限制。标志随解析结果跨进程传递。
-export type EffectiveToolPolicy = ToolPolicy & { unattended?: true };
+// unattended 已纳入契约 ToolPolicy；保留别名供解析器、夹具与驱动共用。
+export type EffectiveToolPolicy = ToolPolicy;
 
 /** 白名单和无人值守先圈定范围，按名和类别禁用只对未锁定的工具生效。 */
 export function toolAllowed(

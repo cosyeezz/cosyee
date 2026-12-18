@@ -70,7 +70,9 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
   // API 账号不用用户/项目 settings 中的 env 覆盖登录和上游，凭据只随环境传递。
   const api = spec.account.env.ANTHROPIC_API_KEY || spec.account.env.ANTHROPIC_AUTH_TOKEN;
   if (api || spec.kind === 'delegate') args.push('--setting-sources', api ? '' : 'project,local');
-  const skillOverrides = Object.fromEntries(spec.resources.skills.map(s => [s.name, s.mode]));
+  const skillOverrides: Record<string, string> = Object.fromEntries(
+    spec.resources.skills.map(s => [s.name, s.mode]));
+  for (const skill of spec.resources.disabledSkills ?? []) skillOverrides[skill.name] = 'off';
   const settings: Record<string, unknown> = { permissions: { deny: current.deny } };
   if (Object.keys(skillOverrides).length) settings.skillOverrides = skillOverrides;
   args.push('--settings', JSON.stringify(settings));
