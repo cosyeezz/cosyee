@@ -487,6 +487,8 @@ export interface EngineCompaction {
 /** 一次模型请求的用量；同一个 requestId 后到的覆盖先到的 */
 export interface EngineUsage {
   requestId: string;
+  /** 所属回合；驱动知道时必须填，跨回合迟到的用量修正靠它归属。不填视为当前（或刚结束）回合（2026-12-17 增补） */
+  turnId?: string;
   at: number;
   model?: string;
   scope: 'main' | 'subagent' | 'compaction';
