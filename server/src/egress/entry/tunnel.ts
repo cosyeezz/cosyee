@@ -49,6 +49,7 @@ export function createTunnelHost(link: Link, options: TunnelHostOptions = {}): T
   let everOpened = link.state === 'open';
 
   const snapshot = (): TunnelState => {
+    if (closed) return { state: 'down', reason: '隧道已关闭' };
     if (link.state === 'open') return { state: 'up' };
     if (link.state === 'closed' || everOpened) return { state: 'down', reason: '隧道已断开' };
     return { state: 'down', reason: '隧道未连接' };
@@ -146,6 +147,7 @@ export function createTunnelHost(link: Link, options: TunnelHostOptions = {}): T
       if (closed) return;
       closed = true;
       offState?.();
+      notify(snapshot());
       listeners.clear();
       for (const stream of [...openingStreams]) {
         if (!stream.destroyed) stream.destroy(fault('CANCELLED', '隧道已关闭'));

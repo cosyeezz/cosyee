@@ -78,6 +78,30 @@ describe('Namespace 流隧道', () => {
     }
   });
 
+  it('错误 ack 拒绝打开并销毁流，释放并发名额', async () => {
+    const pair = transportPair();
+    await pair.open();
+    let first: Duplex | undefined;
+    const off = pair.server.onStream(TUNNEL_STREAM, stream => {
+      stream.on('error', () => {});
+      stream.write(Buffer.from([first ? 0x00 : 0xff]));
+      first ??= stream;
+    });
+    const host = createTunnelHost(pair.client, { maxStreams: 1 });
+    try {
+      await expect(host.open({ namespaceId: 'ns1' })).rejects.toMatchObject({
+        code: 'TRANSPORT_LOST', message: '隧道确认帧无效',
+      });
+      await waitFor(() => !!first?.destroyed);
+      const retry = await host.open({ namespaceId: 'ns1' });
+      retry.destroy();
+    } finally {
+      host.close();
+      off();
+      pair.close();
+    }
+  });
+
   it('白名单拒绝未知 namespace、额外 meta 字段和非对象 meta，拨号次数为 0', async () => {
     const pair = transportPair();
     await pair.open();
@@ -415,8 +439,11 @@ describe('Namespace 流隧道', () => {
       await waitFor(() => server.connections() === 2);
       const err1 = nextError(one);
       const err2 = nextError(two);
-      let stateEvents = 0;
-      env.host.onState(() => { stateEvents++; });
+      const stateEvents: unknown[] = [];
+      env.host.onState(state => { stateEvents.push(state); });
+      env.host.close();
+      expect(env.host.state()).toEqual({ state: 'down', reason: '隧道已关闭' });
+      expect(stateEvents).toEqual([env.host.state()]);
       env.host.close();
       expect((await err1 as Error & { code?: string }).code).toBe('CANCELLED');
       expect((await err2 as Error & { code?: string }).code).toBe('CANCELLED');
@@ -425,7 +452,7 @@ describe('Namespace 流隧道', () => {
       await expect(env.host.open({ namespaceId: 'ns1' })).rejects.toMatchObject({ code: 'CANCELLED' });
       env.pair.close();
       await sleep(50);
-      expect(stateEvents).toBe(0);
+      expect(stateEvents).toHaveLength(1);
     } finally {
       await env.close();
     }

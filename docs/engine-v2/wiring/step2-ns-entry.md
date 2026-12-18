@@ -61,7 +61,7 @@
 ```ts
 const tunnel = createTunnelHost(link, { maxStreams?: 256, openTimeoutMs?: 10000, closeLink?: false });
 const stream: Duplex = await tunnel.open({ namespaceId: 'ns-1' }, { signal });
-tunnel.state();          // { state: 'up' | 'down', reason?: '隧道未连接' | '隧道已断开' }
+tunnel.state();          // { state: 'up' | 'down', reason?: '隧道未连接' | '隧道已断开' | '隧道已关闭' }
 tunnel.onState(cb);      // 返回取消订阅
 tunnel.close();          // 终止活动流与打开中的流并解除监听；默认不关闭 Link
 ```
@@ -71,7 +71,8 @@ tunnel.close();          // 终止活动流与打开中的流并解除监听；�
 - 打开流程：`link.openStream('egress.namespace', { namespaceId })` → 精确读取 guest 发来的 1 字节 ack（必须为 `0x00`，不混入用户数据）→ 成功后才加入 active 并返回流。guest 拒绝/连不上会在 ack 前 reset，因此 `open()` 直接以对应 `EngineFault` 拒绝，不会产生半可用流。
 - 链路进入非 open 状态（关闭/重连）时，所有活动流以 `TRANSPORT_LOST` 销毁并清理。
 - 取消：`AbortSignal` 在 `openStream` 未 resolve 时会等 resolve 后立即销毁；读取 ack 期间取消/超时返回 `CANCELLED`/`TIMEOUT`。
-- 关闭：`close()` 同时销毁 `active` 流和仍在打开/等待 ack 的 `opening` 流（`CANCELLED/隧道已关闭`），解除 Link 状态监听并清空 `onState` 订阅；重复调用幂等。
+- 收到非 `0x00` 的 ack 时，`open()` 以 `TRANSPORT_LOST/隧道确认帧无效` 拒绝，销毁该流并释放并发名额。
+- `close()` 优先将 `state()` 置为 `down/隧道已关闭`，即使底层 Link 仍然打开。解除 Link 监听后，向订阅者发送一次最终状态并清空订阅，销毁活动流和等待 ack 的流（`CANCELLED/隧道已关闭`）。重复关闭或后续 Link 状态变化都不会再次通知。
 
 ### guest 隧道 API（`engine-host/egress-guest.ts`）
 
@@ -93,6 +94,9 @@ const stop = serveNamespaceTunnel(link, {
 ```ts
 const entries = createNamespaceEntries({
   tunnel,                 // TunnelHost
+  maxConnections: 256,    // 可选，每个入口允许 1 到 256 条连接
+  handshakeTimeoutMs: 10_000, // 可选，客户端握手总时限
+  vmInitTimeoutMs: 10_000,    // 可选，首次读取 VM 状态的时限
   vm?,                    // Pick<VmHost, 'status' | 'onState'>
   network?,               // Pick<NamespaceNetwork, 'state' | 'onState'>
   unavailable?,           // (namespaceId) => string | null | undefined
@@ -107,8 +111,8 @@ await entry.close();      // 幂等
 await entries.close();    // 关闭所有入口、解绑全部监听
 ```
 
-- 每个 Namespace 一个独立 `net.Server({ allowHalfOpen: true })`，只监听 `127.0.0.1:0`；同一端口按首字节分流：`0x05` 为 SOCKS5，其余为 HTTP。
-- 重复 `namespaceEntry(id)` 复用同一入口对象；`entry.close()` 后从管理表移除，再次获取会创建新端口/新凭据。拒绝非法 id（`INVALID_ARGUMENT`）；管理器 close 后获取返回 `CANCELLED`。
+- 每个 Namespace 一个独立 `net.Server({ allowHalfOpen: true })`，只监听 `127.0.0.1:0`。首字节 `0x05` 走 SOCKS5，ASCII 大写字母 `A–Z` 走 HTTP。其余首字节（包括 SOCKS4 的 `0x04`）立即断开，不应答、不拨号。
+- 重复 `namespaceEntry(id)` 复用同一入口对象。`entry.close()` 完成后从管理表移除，再次获取会创建新端口和凭据。非法 id 返回 `INVALID_ARGUMENT`。管理器开始关闭时取消 VM 初始化等待，在途和后续的合法请求都以 `CANCELLED/入口管理器已关闭` 拒绝。新建与复用路径交付句柄前都会复核关闭状态。
 - 每个入口生成独立随机凭据：用户 `c` + 18 字节 base64url，密码 24 字节 base64url；比较使用长度检查 + `timingSafeEqual`；**凭据只存在于 URL 与内存，不写入任何日志、错误信息或状态事件**。入口转发 HTTP 请求到 mihomo 前会剥离 `Proxy-Authorization` 头，避免本地入口凭据进入 Namespace。
 
 ---
@@ -121,15 +125,15 @@ await entries.close();    // 关闭所有入口、解绑全部监听
 2. 请求行要求 `METHOD target HTTP/1.0|1.1`，否则 400。
 3. 校验 `Proxy-Authorization: Basic ...`（大小写不敏感）；缺失/错误返回 `407 Proxy Authentication Required` + `Proxy-Authenticate: Basic realm="cosyee-egress"`，直接关闭，不打开隧道。
 4. 检查可用性（见下）；不可用返回 `502 Bad Gateway`，正文为简短中文原因，`Content-Length` + `Connection: close`，不拨号、不直连。
-5. 可用则 `tunnel.open({ namespaceId })`；失败按 `EngineFault` 映射为 502 短原因并发出 `error` 状态事件。
+5. 可用时调用 `tunnel.open({ namespaceId })`。失败返回 502。隧道主动关闭时正文为“代理入口不可用：隧道已关闭”，入口保持 `down`。隧道仍为 `up` 时按 `EngineFault` 映射短原因并发出 `error` 事件。
 6. 成功：剥离本地 `Proxy-Authorization` 后把**整条 HTTP 请求（含请求头与 leftover）**写入隧道，由 Namespace 内 mihomo 应答（CONNECT 的 `200 Connection Established`、普通 HTTP 的响应都由 mihomo 返回），入口双向 pipe。这样 mihomo 看到的仍是完整的代理请求，而不是裸字节。
 
 ### SOCKS5（RFC 1928 / RFC 1929）
 
 1. greeting 必须包含方法 `0x02`（用户名/密码）；否则回 `[0x05, 0xff]` 并关闭，不拨号。选择 `[0x05, 0x02]`。
 2. 读 RFC1929 认证帧（ver=1、ulen/user、plen/pass）；失败回 `[0x01, 0x01]` 并关闭，不拨号；成功回 `[0x01, 0x00]`。
-3. 精确读取 CONNECT 请求帧（VER=5、CMD=1、RSV=0、ATYP 1/3/4 + addr + port）；非 CONNECT 回 rep `0x07`；未知 ATYP 回 rep `0x08`。
-4. 检查可用性；不可用回 `[0x05, 0x01, 0x00, 0x01, 0,0,0,0, 0,0,0]` 并关闭，不拨号。
+3. 精确读取 CONNECT 请求帧（VER=5、CMD=1、RSV=0、ATYP 1/3/4 + addr + port）。ATYP=3 且域名长度为 0 时地址内容无效，沿用通用失败 REP `0x01`。未知 ATYP 用 `0x08`。非 CONNECT 命令（含 BIND、UDP ASSOCIATE）用 `0x07`。以上均由入口应答后关闭，不拨号。
+4. 检查可用性。不可用时回 `[0x05, 0x01, 0x00, 0x01, 0,0,0,0, 0,0]` 并关闭，不拨号。
 5. 可用则 `tunnel.open`；失败回 rep `0x01`。成功后向 mihomo 发送无认证握手 `[0x05, 0x01, 0x00]` 并精确读 2 字节确认 `[0x05, 0x00]`（失败回 rep `0x01`），再写入客户端原始 CONNECT 请求帧，随后双向 pipe；mihomo 的 SOCKS reply 与数据原样回客户端。
 
 ### 可用性判定顺序与原因
@@ -137,12 +141,12 @@ await entries.close();    // 关闭所有入口、解绑全部监听
 `availability(namespaceId)`：
 
 1. 管理器已关闭 → `入口管理器已关闭`；入口关闭后请求 → `入口已关闭`。
-2. 注入的 `vm`：初始化调用一次 `status()` 缓存并订阅 `onState`；仅 `running` 可用。映射：`stopped`/`missing`→`虚拟机未运行`；`starting`→`虚拟机正在启动`；`installing`→`虚拟机未安装`；`unsupported`→`虚拟机不可用`；`fault`→`虚拟机故障`。
+2. 注入 `vm` 时立即订阅 `onState`，首次获取入口时调用 `status()`，并发创建共享一次初始化。状态事件优先于初始查询结果。仅 `running` 可用。`stopped`/`missing` 对应“虚拟机未运行”，`starting` 对应“虚拟机正在启动”，`installing` 对应“虚拟机未安装”，`unsupported` 对应“虚拟机不可用”，`fault` 对应“虚拟机故障”。
 3. 注入的 `network`：`state(id) === 'ok'` 才可用；`idle`→`Namespace 已停止`；`blocked`→`Namespace 没有可用节点`；`applying`→`Namespace 正在切换出口`；`fault`→`Namespace 网关故障`。订阅 `onState(namespaceId, state)`，只刷新对应入口。
-4. 没有 tunnel 或 tunnel 非 `up` → 使用 tunnel 的 reason（`隧道未连接`/`隧道已断开`）。
+4. 没有 tunnel 或 tunnel 非 `up` 时使用 `隧道未连接`、`隧道已断开` 或 `隧道已关闭`。
 5. `unavailable(namespaceId)` 返回非空字符串时使用它。
 
-状态事件 `NamespaceEntryEvent = { namespaceId, status: 'up' | 'down' | 'error', reason? }`：只在值变化时发；入口创建并算出初始状态时发一次（需在 `namespaceEntry()` 前订阅 `entries.onState`，之后订阅者用 `state()` 读取当前值）；VM/network/tunnel 变化会重新计算并触发 up/down；tunnel 打开或连接阶段失败触发 error（成功后回到 up）；事件不含凭据/URL/端口。入口自己的 `onState` 收到不含 `namespaceId` 的 `{ status, reason? }`。
+`NamespaceEntryEvent = { namespaceId, status: 'up' | 'down' | 'error', reason? }` 只在值变化时发送。入口创建时发一次初始状态，需在 `namespaceEntry()` 前订阅 `entries.onState`，之后可用 `state()` 读取当前值。VM、network 或 tunnel 变化会重新计算 up/down。隧道主动关闭时，等待打开或已建立的流被取消，入口保持 `down/隧道已关闭`。隧道可用但单次连接失败时触发 error，成功后回到 up。事件不含凭据、URL 或端口，入口自己的 `onState` 收到 `{ status, reason? }`。
 
 关闭：`entry.close()` / `entries.close()` 幂等；销毁所有客户端 socket 与在途隧道流（`CANCELLED/入口已关闭`），关闭监听 server，解绑 VM/network/tunnel 监听；入口状态变为 `down/入口已关闭`。单入口关闭后可从管理器重建新入口。
 
@@ -150,7 +154,10 @@ await entries.close();    // 关闭所有入口、解绑全部监听
 
 - Link：单链路 256 条并发流（`link.ts:12`），每流 64 KiB 窗口，chunk 24 KiB，单帧上限 16 MiB，链路缓冲上限 32768 帧 / 32 MiB。
 - 隧道：`maxStreams` 默认 256（不得超过 256），打开超时 10s，ack 1 字节。
-- 入口：每个入口最多 256 条客户端连接；HTTP 请求头上限 64 KiB；每个入口独立随机凭据与端口。
+- `MAX_CONNECTIONS = 256`，`maxConnections` 可调低至 1。HTTP 请求头上限仍为 64 KiB。入口拒绝请求时写完失败应答即销毁 socket，无需等待客户端关闭写端。
+- `HANDSHAKE_TIMEOUT_MS = 10_000`，可传 `handshakeTimeoutMs`。每条连接从接入起共用一个计时器，覆盖首字节、HTTP 请求头或 SOCKS5 的方法协商、认证和请求。分片和阶段切换都不续期。到期销毁 socket，关闭时释放名额。打开隧道前清除该计时器，等待 ack 和上游 SOCKS5 协商各用原有时限，后续数据转发没有握手时限。
+- `VM_INIT_TIMEOUT_MS = 10_000`，可传 `vmInitTimeoutMs`。超时以 `TIMEOUT/虚拟机状态初始化超时` 拒绝（`retryable: true`），清除本次初始化，下一次获取可重试。`VmHost.status()` 不接受取消信号，超时或关闭后入口管理器停止等待并忽略迟到结果。普通查询异常沿用 `fault` 状态。
+- 两个超时选项均以毫秒计，接受 1 到 2,147,483,647 的整数。无效超时或连接数在创建管理器时抛 `INVALID_ARGUMENT`。
 
 ---
 
@@ -219,6 +226,8 @@ egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: strin
 
 ## 七、验证与性能记录
 
+### 初版（5c38dc2a）
+
 - 定向测试：`cd server && npx vitest run src/egress/entry src/vm/engine-host.test.ts` → 4 个测试文件、34 项通过、1 项跳过（`tunnel.test.ts` 11、`entry.test.ts` 8、`perf.test.ts` 1、`engine-host.test.ts` 14 通过 + 1 既有跳过）。
 - 类型检查：`npx tsc -p server/tsconfig.json --noEmit` → 退出码 0、无输出；本包 `engine-host/egress-guest.ts`、`engine-host/host.ts`、`server/src/egress/entry/*` 零错误。
 - `npm run build:engine-host` 成功：`server/dist/engine-host` 依赖清单 143 项，包含 `engine-host/egress-guest.ts`、`server/src/egress/entry/protocol.ts`，无禁止路径。
@@ -236,3 +245,43 @@ egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: strin
   - `engine-host/egress-guest.ts` `DA224452F0544C0C3496853D1D990F0C0B0678F394384C3CB181A301AE424157`
   - `server/src/egress/entry/entry.ts` `4255D184C2DFCD8FE9C11D9A3FDA4D3B2A3697EEAA4EFF7028C6A67DAA874A7A`
   - `server/src/egress/entry/tunnel.ts` `D080A33B7ADE22407DDF566B61C2A6B79D4CA1A7E1A5023DE2DB9A9FCFDD5296`
+
+### 独立验收修复复测
+
+Windows、Node 24.22.3、Vitest 2.1.9。使用临时 `COSYEE_HOME` 和 `COSYEE_PORT=0`，本包仅使用进程内 Link 和本地回环替身。未启动 VM、WSL 或真实 mihomo。
+
+- `entry.test.ts` 21 项、`tunnel.test.ts` 12 项、`perf.test.ts` 1 项全部通过。握手测试覆盖无首字节、SOCKS4、半包、阶段切换不续期，以及 `maxConnections=1`、`handshakeTimeoutMs=250` 下的回收和数据传输。
+- 附加 `engine-host.test.ts` 回归通过 13 项。Windows 自动跳过 `serveWrappers`，另按原任务书仅允许监听 `127.0.0.1` 的限制排除指定 `127.0.0.2` 的用例。
+- `npx tsc -p server/tsconfig.json --noEmit` 和 `npm run typecheck` 均通过。`npm run build:engine-host` 成功，依赖清单共 143 项，包含 guest 和隧道协议文件，未发现禁止路径。
+
+单独运行原 `perf.test.ts`，使用 memoryLink 和回环 TCP echo。单流 16 MiB、64 KiB 分块，按 write/drain 背压写入。100 并发流各往返 5 轮，每次 64 B，隧道和回环各 500 个样本。extra 为两组相同分位数之差。
+
+| 测量 | 吞吐 MiB/s | extra p50（ms） | extra p95（ms） |
+| --- | ---: | ---: | ---: |
+| 独立验收区间 | 201–279 | 未提供 | +0.88 至 +2.83 |
+| 本次修复前 | 327.9 | +0.783 | +1.355 |
+| 本次修复后 | 334.9 | −0.198 | +2.318 |
+
+修复后单流耗时 47.8 ms，隧道 p50/p95 为 10.947/16.254 ms，回环为 11.145/13.936 ms。吞吐高于验收区间，extra p95 在区间内，较同机修复前单次测量增加 0.963 ms。此测法测量已打开的流，未经过入口的 HTTP/SOCKS5 握手。单次差值受调度影响。
+
+### 修复变异验证
+
+每行单独改动一处，运行对应 Vitest 测试并确认退出码为 1，随后按原始字节恢复并重新计算 SHA-256。表中 E、T 分别表示以下文件，每行恢复后的摘要均与该次改动前一致。
+
+- E `server/src/egress/entry/entry.ts` `941F16D8450B38E4591F70BBB336EC60DFA0DA96E933A79E8F9E26DBEB922C21`
+- T `server/src/egress/entry/tunnel.ts` `13234AD369F39D7F2482BBE3275EF17E13F6A8CD156CB37A252215FF4CB932EB`
+
+| 问题 | 文件 | 临时改动 | 对应失败 |
+| --- | --- | --- | --- |
+| 1 | E | 去掉 ATYP=3 的零长度检查 | 空域名请求收到 `05 00`，预期 `05 01` |
+| 2 | E | 所有非 SOCKS5 首字节走 HTTP | SOCKS4 首包等待断开超时 |
+| 2 | E | 清空握手计时器回调 | 首字节及 HTTP、SOCKS5 半包等待断开超时 |
+| 2 | E | 握手超时仅 `socket.end()`，不销毁连接 | 客户端保留写端时唯一名额未释放，新连接收到 ECONNRESET |
+| 2 | E | 打开隧道前保留握手计时器 | 250 ms 时限到期后已建立的连接被关闭 |
+| 3 | E | 超时后保留失败的 `vmInit` | 第二次获取入口仍被拒绝 |
+| 3 | E | 删除 `close()` 中的 `cancelVmInit?.()` | 悬挂状态查询使关闭测试超过 1500 ms |
+| 3 | E | 删除 `getHandle()` 中的管理器关闭检查 | 并发获取结果为 fulfilled，预期 rejected |
+| 4 | T | `snapshot()` 忽略 `closed` | 关闭后仍为 up |
+| 4 | E | 隧道失败统一按单流错误处理 | 在途请求 502 原因变成“请求已取消” |
+| 5 | E | 删除 `command !== 0x01` 拦截分支 | BIND 和 UDP ASSOCIATE 两例都收到 `0x07`，但各拨号 1 次，预期 0 |
+| 5 | T | 删除 `ack[0] !== TUNNEL_ACK` 校验 | `0xff` 被接受，打开返回 LinkStream，预期拒绝 |

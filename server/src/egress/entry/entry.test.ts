@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { connect } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
@@ -84,6 +85,8 @@ function tcpDial(upstream: MihomoUpstream, signal: AbortSignal): Promise<Duplex>
 async function setup(options: {
   vmState?: VmStatus['state'];
   namespaceState?: NetworkState;
+  handshakeTimeoutMs?: number;
+  maxConnections?: number;
   namespaces?: Record<string, MihomoUpstream>;
   dial?: NamespaceDial;
 } = {}) {
@@ -110,6 +113,8 @@ async function setup(options: {
     tunnel,
     vm: vm.source,
     network: network.source,
+    handshakeTimeoutMs: options.handshakeTimeoutMs,
+    maxConnections: options.maxConnections,
   });
   const events: NamespaceEntryEvent[] = [];
   const offEvents = entries.onState(event => events.push(event));
@@ -234,7 +239,7 @@ async function socksAttempt(
       return { client, selection, authReply };
     }
     const command = options.command ?? 0x01;
-    const domain = options.domain ? Buffer.from(options.domain, 'utf8') : undefined;
+    const domain = options.domain !== undefined ? Buffer.from(options.domain, 'utf8') : undefined;
     const request = domain
       ? Buffer.concat([Buffer.from([0x05, command, 0x00, 0x03, domain.length]), domain, Buffer.from([0x00, 0x50])])
       : Buffer.from([0x05, command, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50]);
@@ -265,6 +270,14 @@ async function teardown() {
   const env = activeEnv;
   activeEnv = undefined;
   if (env) await env.close();
+}
+
+async function expectDisconnected(client: BufferedSocket) {
+  try {
+    await waitFor(() => client.socket.readableEnded || client.socket.destroyed, 1000);
+  } finally {
+    client.destroy();
+  }
 }
 
 describe('Namespace 本地代理入口', () => {
@@ -319,11 +332,6 @@ describe('Namespace 本地代理入口', () => {
       noAuthOnly.client.destroy();
       expect(env.gateway.requests.length).toBe(1);
 
-      const onlyUserPass = await socksAttempt(port, user, pass, { methods: [2], command: 0x02, domain: 'example.test' });
-      expect(onlyUserPass.selection).toEqual(Buffer.from([0x05, 0x02]));
-      expect(onlyUserPass.rep).toBe(0x07);
-      onlyUserPass.client.destroy();
-
       const unknownAtypClient = await connectBuffered(port);
       unknownAtypClient.write(Buffer.from([0x05, 0x01, 0x02]));
       expect(await unknownAtypClient.read(2)).toEqual(Buffer.from([0x05, 0x02]));
@@ -337,6 +345,121 @@ describe('Namespace 本地代理入口', () => {
       const reply = await unknownAtypClient.read(10);
       expect(reply[1]).toBe(0x08);
       unknownAtypClient.destroy();
+    } finally {
+      await teardown();
+    }
+  });
+
+  it.each([
+    { name: '空域名', command: 0x01, domain: '', rep: 0x01 },
+    { name: 'BIND', command: 0x02, domain: 'example.test', rep: 0x07 },
+    { name: 'UDP ASSOCIATE', command: 0x03, domain: 'example.test', rep: 0x07 },
+  ])('SOCKS5 入口拒绝 $name 并关闭，不拨号', async ({ command, domain, rep }) => {
+    const env = await useEnv();
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      const result = await socksAttempt(port, user, pass, { methods: [2], command, domain });
+      expect(result.selection).toEqual(Buffer.from([0x05, 0x02]));
+      expect(result.authReply).toEqual(Buffer.from([0x01, 0x00]));
+      expect(result.reply).toEqual(Buffer.from([0x05, rep, 0, 1, 0, 0, 0, 0, 0, 0]));
+      expect(env.dialCalls).toEqual([]);
+      expect(env.gateway.requests).toEqual([]);
+      await expectDisconnected(result.client);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it('SOCKS4 和非大写 ASCII 首字节立即断开，不等握手超时、不拨号', async () => {
+    const env = await useEnv();
+    try {
+      const { port } = parseEntry(env.entry);
+      for (const first of [Buffer.from([4, 1, 0, 80, 127, 0, 0, 1, 0]), 'c', '@', '[', Buffer.from([0xff])]) {
+        const client = await connectBuffered(port);
+        client.write(first);
+        await expectDisconnected(client);
+      }
+      expect(env.dialCalls).toEqual([]);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it('握手总时限覆盖首字节、HTTP 半包、SOCKS5 greeting、认证和请求半包，不拨号', async () => {
+    const env = await useEnv({ handshakeTimeoutMs: 150 });
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      const greeting = Buffer.from([5, 1, 2]);
+      const auth = Buffer.concat([Buffer.from([1, user.length]), Buffer.from(user), Buffer.from([pass.length]), Buffer.from(pass)]);
+      await Promise.all([
+        null,
+        'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n',
+        Buffer.from([5, 2, 2]),
+        Buffer.concat([greeting, auth.subarray(0, -1)]),
+        Buffer.concat([greeting, auth, Buffer.from([5, 1, 0, 3, 2, 97])]),
+      ].map(async data => {
+        const client = await connectBuffered(port);
+        if (data) client.write(data);
+        await expectDisconnected(client);
+      }));
+      expect(env.dialCalls).toEqual([]);
+      expect(env.gateway.connections()).toBe(0);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it('SOCKS5 认证成功不重置握手总时限', async () => {
+    const env = await useEnv({ handshakeTimeoutMs: 100 });
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const client = await connectBuffered(port);
+      const selected = once(client.socket, 'data');
+      client.write(Buffer.from([5, 1, 2]));
+      expect((await selected)[0]).toEqual(Buffer.from([5, 2]));
+      vi.advanceTimersByTime(80);
+      const authenticated = once(client.socket, 'data');
+      client.write(Buffer.concat([
+        Buffer.from([1, user.length]), Buffer.from(user), Buffer.from([pass.length]), Buffer.from(pass),
+      ]));
+      expect((await authenticated)[0]).toEqual(Buffer.from([1, 0]));
+      vi.advanceTimersByTime(20);
+      vi.useRealTimers();
+      await expectDisconnected(client);
+      expect(env.dialCalls).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      await teardown();
+    }
+  });
+
+  it('慢握手占用唯一名额，到期释放，新连接和已建立隧道正常传输', async () => {
+    const env = await useEnv({ maxConnections: 1, handshakeTimeoutMs: 250 });
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      const slow = await connectBuffered(port);
+      try {
+        slow.write(Buffer.from([5, 1, 2]));
+        expect(await slow.read(2)).toEqual(Buffer.from([5, 2]));
+        const excess = await connectBuffered(port);
+        await expectDisconnected(excess);
+        expect(slow.socket.readableEnded || slow.socket.destroyed).toBe(false);
+        // 保留客户端写端，验证入口自行回收名额。
+        await waitFor(() => slow.socket.readableEnded || slow.socket.destroyed, 1000);
+        expect(env.dialCalls).toEqual([]);
+
+        const { client } = await httpConnect(port, user, pass);
+        expect((await readHttpResponse(client)).head).toContain('200 Connection Established');
+        await new Promise(resolve => setTimeout(resolve, 300));
+        expect(client.socket.readableEnded || client.socket.destroyed).toBe(false);
+        client.write('ping');
+        expect((await client.read(4)).toString()).toBe('ping');
+        client.destroy();
+        expect(env.dialCalls).toHaveLength(1);
+      } finally {
+        slow.destroy();
+      }
     } finally {
       await teardown();
     }
@@ -427,6 +550,68 @@ describe('Namespace 本地代理入口', () => {
     }
   });
 
+  it('隧道主动关闭立即通知入口 down，后续请求返回 502 / REP 0x01 且不再打开流', async () => {
+    const env = await useEnv();
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      const open = vi.spyOn(env.tunnel, 'open');
+      env.tunnel.close();
+      expect(env.tunnel.state()).toEqual({ state: 'down', reason: '隧道已关闭' });
+      await waitFor(() => env.entry.state().status === 'down', 500);
+      expect(env.entries.state('ns1')).toEqual({ status: 'down', reason: '隧道已关闭' });
+      const { client } = await httpConnect(port, user, pass, 'ok', '127.0.0.1:' + env.origin.port);
+      const response = await readHttpResponse(client);
+      expect(response.head).toContain('502 Bad Gateway');
+      expect(response.body).toBe('代理入口不可用：隧道已关闭');
+      client.destroy();
+      const socks = await socksAttempt(port, user, pass);
+      expect(socks.rep).toBe(0x01);
+      socks.client.destroy();
+      expect(open).not.toHaveBeenCalled();
+      expect(env.dialCalls).toEqual([]);
+      expect(env.origin.connections()).toBe(0);
+      expect(env.entryStates).toEqual([{ status: 'down', reason: '隧道已关闭' }]);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it('已建立的流随隧道关闭，入口保持 down', async () => {
+    const env = await useEnv();
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      const { client } = await httpConnect(port, user, pass);
+      expect((await readHttpResponse(client)).head).toContain('200 Connection Established');
+      env.tunnel.close();
+      await expectDisconnected(client);
+      expect(env.entry.state()).toEqual({ status: 'down', reason: '隧道已关闭' });
+      expect(env.entryStates).toEqual([env.entry.state()]);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it('打开流期间关闭隧道，取消错误不会覆盖 down 或 502 原因', async () => {
+    const env = await useEnv({
+      dial: (_upstream, signal) => new Promise<Duplex>((_, reject) => {
+        signal.addEventListener('abort', () => reject(fault('CANCELLED', '取消拨号')), { once: true });
+      }),
+    });
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      const { client } = await httpConnect(port, user, pass);
+      await waitFor(() => env.dialCalls.length === 1);
+      env.tunnel.close();
+      const response = await readHttpResponse(client);
+      expect(response.head).toContain('502 Bad Gateway');
+      expect(response.body).toBe('代理入口不可用：隧道已关闭');
+      client.destroy();
+      expect(env.entryStates).toEqual([{ status: 'down', reason: '隧道已关闭' }]);
+    } finally {
+      await teardown();
+    }
+  });
+
   it('隧道打开失败（客户端不在 guest 白名单）返回 502 并发出 error 事件', async () => {
     const env = await useEnv({ namespaces: { other: { host: '127.0.0.1', port: 1 } } });
     try {
@@ -497,6 +682,60 @@ describe('Namespace 本地代理入口', () => {
         expect(calls).not.toContain(pass);
       }
     }
+  });
+
+  it('VM 初始化超时后可重试，并发共享初始化，迟到的状态不覆盖重试结果', async () => {
+    const vm = makeVm('running');
+    let finishLate!: (status: VmStatus) => void;
+    const status = vi.spyOn(vm.source, 'status').mockImplementationOnce(() =>
+      new Promise(resolve => { finishLate = resolve; }));
+    const entries = createNamespaceEntries({ vm: vm.source, vmInitTimeoutMs: 50 });
+    try {
+      const timeout = { code: 'TIMEOUT', message: '虚拟机状态初始化超时', error: { retryable: true } };
+      await Promise.all(['ns1', 'ns2'].map(id => expect(entries.namespaceEntry(id)).rejects.toMatchObject(timeout)));
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(entries.state('ns1')).toBeUndefined();
+      const entry = await entries.namespaceEntry('ns1');
+      expect(status).toHaveBeenCalledTimes(2);
+      expect(entry.state().reason).toBe('隧道未连接');
+      finishLate({ kind: 'wsl2', state: 'stopped' });
+      await new Promise(resolve => setImmediate(resolve));
+      const other = await entries.namespaceEntry('ns2');
+      expect(other.state().reason).toBe('隧道未连接');
+      expect(status).toHaveBeenCalledTimes(2);
+    } finally {
+      await entries.close();
+    }
+  }, 1500);
+
+  it('VM 状态悬挂时 close 立即取消所有等待并拒绝新的获取', async () => {
+    const vm = makeVm('running');
+    const status = vi.spyOn(vm.source, 'status').mockImplementation(() => new Promise(() => {}));
+    const entries = createNamespaceEntries({ vm: vm.source });
+    const cancelled = { code: 'CANCELLED', message: '入口管理器已关闭' };
+    const pending = ['ns1', 'ns1', 'ns2'].map(id => entries.namespaceEntry(id));
+    await waitFor(() => status.mock.calls.length === 1);
+    const closing = entries.close();
+    pending.push(entries.namespaceEntry('ns3'));
+    await Promise.all([closing, ...pending.map(p => expect(p).rejects.toMatchObject(cancelled))]);
+    await expect(entries.namespaceEntry('ns1')).rejects.toMatchObject(cancelled);
+    expect(vm.listenerCount()).toBe(0);
+    expect(entries.state('ns1')).toBeUndefined();
+  }, 1500);
+
+  it('close 与新建或复用入口并发时均拒绝交付句柄', async () => {
+    const entries = createNamespaceEntries({});
+    const entry = await entries.namespaceEntry('ns1');
+    const pending = [entries.namespaceEntry('ns1'), entries.namespaceEntry('ns2')];
+    const closing = entries.close();
+    const results = await Promise.allSettled(pending);
+    await closing;
+    for (const result of results) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') expect(result.reason.code).toBe('CANCELLED');
+    }
+    expect(entry.state().reason).toBe('入口已关闭');
+    expect(entries.state('ns2')).toBeUndefined();
   });
 
   it('close 幂等，清理监听/在途连接/隧道流，重复获取和重建入口语义正确', async () => {

@@ -34,6 +34,12 @@ export interface NamespaceEntry {
 
 export interface NamespaceEntriesOptions {
   tunnel?: TunnelHost;
+  /** 每个入口的连接上限，默认 256，只允许调低。 */
+  maxConnections?: number;
+  /** 从接入到开始打开隧道的总时限，默认 10 秒。 */
+  handshakeTimeoutMs?: number;
+  /** 首次读取 VM 状态的时限，默认 10 秒。 */
+  vmInitTimeoutMs?: number;
   /** 可选：VM 状态来源；非 running 时入口返回 502 / SOCKS 失败码。 */
   vm?: Pick<VmHost, 'status' | 'onState'>;
   /** 可选：Namespace 网络状态来源；非 ok 时入口返回 502 / SOCKS 失败码。 */
@@ -53,12 +59,14 @@ export interface NamespaceEntries {
 }
 
 interface EntryInternal {
-  handle: NamespaceEntry;
+  getHandle(): NamespaceEntry;
   refresh(): void;
   closeInternal(): Promise<void>;
 }
 
 const MAX_CONNECTIONS = 256;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const VM_INIT_TIMEOUT_MS = 10_000;
 const MAX_HTTP_HEAD = 64 * 1024;
 const SOCKS_REP_GENERAL_FAILURE = 0x01;
 const SOCKS_REP_COMMAND_NOT_SUPPORTED = 0x07;
@@ -127,6 +135,11 @@ function errorReason(error: unknown): string {
   return '隧道连接失败';
 }
 
+// 入口允许半关闭。拒绝请求时写完应答就释放连接，不依赖客户端回送 FIN。
+function rejectClient(socket: Socket, reply: Buffer): void {
+  if (!socket.destroyed) socket.end(reply, () => socket.destroy());
+}
+
 function respond(socket: Socket, status: number, reason: string, message: string, extraHeaders = ''): void {
   if (socket.destroyed) return;
   const body = Buffer.from(message, 'utf8');
@@ -134,12 +147,11 @@ function respond(socket: Socket, status: number, reason: string, message: string
     `Content-Type: text/plain; charset=utf-8\r\n` +
     `Content-Length: ${body.length}\r\n` +
     `Connection: close\r\n${extraHeaders}\r\n`;
-  socket.end(Buffer.concat([Buffer.from(head, 'latin1'), body]));
+  rejectClient(socket, Buffer.concat([Buffer.from(head, 'latin1'), body]));
 }
 
 function socksReply(socket: Socket, code: number): void {
-  if (socket.destroyed) return;
-  socket.end(Buffer.from([0x05, code, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
+  rejectClient(socket, Buffer.from([0x05, code, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]));
 }
 
 /** 去掉入口本地凭据头，避免把本地入口随机凭据转发进 Namespace。 */
@@ -207,6 +219,15 @@ function readHttpHead(socket: Socket, first: Buffer): Promise<{ head: Buffer; re
 }
 
 export function createNamespaceEntries(options: NamespaceEntriesOptions): NamespaceEntries {
+  const maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
+  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+  const vmInitTimeoutMs = options.vmInitTimeoutMs ?? VM_INIT_TIMEOUT_MS;
+  if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > MAX_CONNECTIONS) {
+    throw fault('INVALID_ARGUMENT', '入口连接上限无效');
+  }
+  for (const ms of [handshakeTimeoutMs, vmInitTimeoutMs]) {
+    if (!Number.isInteger(ms) || ms < 1 || ms > 0x7fffffff) throw fault('INVALID_ARGUMENT', '入口超时参数无效');
+  }
   const entries = new Map<string, Promise<EntryInternal>>();
   const entryStates = new Map<string, NamespaceEntryState>();
   const listeners = new Set<(event: NamespaceEntryEvent) => void>();
@@ -214,8 +235,9 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
   let closed = false;
   let closeAllPromise: Promise<void> | undefined;
   let vmStatus: VmStatus | undefined;
-  let vmVersion = 0;
-  let vmInit: Promise<void> = Promise.resolve();
+  let vmInit: Promise<void> | undefined;
+  let cancelVmInit: (() => void) | undefined;
+  const managerClosed = () => fault('CANCELLED', '入口管理器已关闭');
 
   const emit = (event: NamespaceEntryEvent) => {
     for (const cb of [...listeners]) {
@@ -255,17 +277,10 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
     offs.push(options.tunnel.onState(() => refreshAll()));
   }
   if (options.vm) {
-    const vm = options.vm;
-    offs.push(vm.onState(status => {
-      vmVersion++;
+    offs.push(options.vm.onState(status => {
       vmStatus = status;
       refreshAll();
     }));
-    vmInit = Promise.resolve().then(() => vm.status()).then(status => {
-      if (vmVersion === 0) vmStatus = status;
-    }, () => {
-      if (vmStatus === undefined) vmStatus = { kind: 'none', state: 'fault', reason: '虚拟机状态不可用' };
-    }).then(() => { refreshAll(); });
   }
   if (options.network) {
     offs.push(options.network.onState(namespaceId => {
@@ -274,8 +289,32 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
     }));
   }
 
+  async function initVm(vm: Pick<VmHost, 'status'>): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      cancelVmInit = () => reject(managerClosed());
+      timer = setTimeout(() => reject(fault('TIMEOUT', '虚拟机状态初始化超时', { retryable: true })), vmInitTimeoutMs);
+    });
+    try {
+      // status() 不支持取消。只采纳本次等待内的结果，且状态事件优先。
+      const status = await Promise.race([
+        Promise.resolve().then(() => closed ? undefined : vm.status()).catch((): VmStatus =>
+          ({ kind: 'none', state: 'fault', reason: '虚拟机状态不可用' })),
+        deadline,
+      ]);
+      vmStatus ??= status;
+    } catch (err) {
+      vmInit = undefined;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      cancelVmInit = undefined;
+    }
+  }
+
   async function createEntry(namespaceId: string, removeSelf: () => void): Promise<EntryInternal> {
-    await vmInit;
+    if (options.vm) await (vmInit ??= initVm(options.vm));
+    if (closed) throw managerClosed();
     const user = Buffer.from('c' + randomBytes(18).toString('base64url'), 'utf8');
     const pass = Buffer.from(randomBytes(24).toString('base64url'), 'utf8');
     const sockets = new Set<Socket>();
@@ -300,15 +339,27 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
       const reason = availability(namespaceId);
       updateState(reason ? { status: 'down', reason } : { status: 'up' });
     };
+    const tunnelFailure = (err: unknown) => {
+      // 关闭隧道会取消打开中的流和活动流，取消错误不能覆盖已知的不可用原因。
+      const state = options.tunnel?.state();
+      const down = state?.state === 'down';
+      const reason = down ? state.reason ?? '隧道已断开' : errorReason(err);
+      if (!entryClosed && !closed) updateState({ status: down ? 'down' : 'error', reason });
+      return reason;
+    };
 
     const server: Server = createServer({ allowHalfOpen: true }, socket => {
-      if (entryClosed) { socket.destroy(); return; }
-      if (sockets.size >= MAX_CONNECTIONS) { socket.destroy(); return; }
+      if (closed || entryClosed) { socket.destroy(); return; }
+      if (sockets.size >= maxConnections) { socket.destroy(); return; }
       sockets.add(socket);
+      // 一条连接共用一个截止时间，分片和握手阶段切换都不续期。
+      const handshakeTimer = setTimeout(() => socket.destroy(), handshakeTimeoutMs);
+      handshakeTimer.unref();
       let openAbort: AbortController | undefined;
       let activeTunnel: Duplex | undefined;
       socket.on('error', () => {});
       socket.once('close', () => {
+        clearTimeout(handshakeTimer);
         sockets.delete(socket);
         openAbort?.abort();
         if (activeTunnel && !activeTunnel.destroyed) activeTunnel.destroy();
@@ -318,13 +369,14 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
         tunnels.add(tunnel);
         tunnel.once('close', () => tunnels.delete(tunnel));
         tunnel.on('error', err => {
-          updateState({ status: 'error', reason: errorReason(err) });
+          tunnelFailure(err);
           if (!socket.destroyed) socket.destroy();
         });
         tunnel.pipe(socket);
         socket.pipe(tunnel);
       };
       const openTunnel = async (): Promise<Duplex | undefined> => {
+        clearTimeout(handshakeTimer);
         if (socket.destroyed) return undefined;
         const tunnel = options.tunnel;
         if (!tunnel) return undefined;
@@ -345,9 +397,6 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
           updateState({ status: 'up' });
           return stream;
         } catch (err) {
-          if (!ctrl.signal.aborted && !entryClosed) {
-            updateState({ status: 'error', reason: errorReason(err) });
-          }
           if (socket.destroyed) return undefined;
           throw err;
         } finally {
@@ -391,7 +440,7 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
         try {
           tunnel = await openTunnel();
         } catch (err) {
-          failHttp(errorReason(err));
+          failHttp(tunnelFailure(err));
           return;
         }
         if (!tunnel) return;
@@ -402,25 +451,24 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
         bridge(tunnel);
       };
 
-      const handleSocks = async (first: Buffer) => {
-        if (first[0] !== 0x05) { socket.end(); return; }
+      const handleSocks = async () => {
         const countBuf = await readExact(socket, 1);
         const methods = countBuf[0] ? await readExact(socket, countBuf[0]) : Buffer.alloc(0);
         if (!methods.includes(0x02)) {
-          socket.end(Buffer.from([0x05, 0xff]));
+          rejectClient(socket, Buffer.from([0x05, 0xff]));
           return;
         }
         socket.write(Buffer.from([0x05, 0x02]));
         const authHead = await readExact(socket, 2);
         if (authHead[0] !== 0x01 || authHead[1] === 0) {
-          socket.end(Buffer.from([0x01, 0x01]));
+          rejectClient(socket, Buffer.from([0x01, 0x01]));
           return;
         }
         const username = await readExact(socket, authHead[1]);
         const plenBuf = await readExact(socket, 1);
         const password = plenBuf[0] ? await readExact(socket, plenBuf[0]) : Buffer.alloc(0);
         if (!socksAuth(username, password, user, pass)) {
-          socket.end(Buffer.from([0x01, 0x01]));
+          rejectClient(socket, Buffer.from([0x01, 0x01]));
           return;
         }
         socket.write(Buffer.from([0x01, 0x00]));
@@ -436,7 +484,8 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
         else if (atyp === 0x04) address = await readExact(socket, 16);
         else if (atyp === 0x03) {
           const len = await readExact(socket, 1);
-          address = Buffer.concat([len, len[0] ? await readExact(socket, len[0]) : Buffer.alloc(0)]);
+          if (len[0] === 0) { failSocks(); return; }
+          address = Buffer.concat([len, await readExact(socket, len[0])]);
         } else {
           socksReply(socket, SOCKS_REP_ADDRESS_NOT_SUPPORTED);
           return;
@@ -456,7 +505,8 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
         let tunnel: Duplex | undefined;
         try {
           tunnel = await openTunnel();
-        } catch {
+        } catch (err) {
+          tunnelFailure(err);
           failSocks();
           return;
         }
@@ -472,7 +522,7 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
           tunnel.write(frame);
         } catch (err) {
           tunnel.destroy();
-          updateState({ status: 'error', reason: errorReason(err) });
+          tunnelFailure(err);
           failSocks();
           return;
         }
@@ -482,8 +532,9 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
       void (async () => {
         try {
           const first = await readExact(socket, 1);
-          if (first[0] === 0x05) await handleSocks(first);
-          else await handleHttp(first);
+          if (first[0] === 0x05) await handleSocks();
+          else if (first[0] >= 0x41 && first[0] <= 0x5a) await handleHttp(first);
+          else socket.destroy();
         } catch {
           if (!socket.destroyed) socket.destroy();
         }
@@ -548,14 +599,21 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
 
     const initialReason = availability(namespaceId);
     updateState(initialReason ? { status: 'down', reason: initialReason } : { status: 'up' });
-    return { handle, refresh, closeInternal };
+    return {
+      getHandle() {
+        if (closed) throw managerClosed();
+        if (entryClosed) throw fault('CANCELLED', '入口已关闭');
+        return handle;
+      },
+      refresh, closeInternal,
+    };
   }
 
   const namespaceEntry = (namespaceId: string): Promise<NamespaceEntry> => {
     if (!validNamespaceId(namespaceId)) return Promise.reject(fault('INVALID_ARGUMENT', 'Namespace 标识无效'));
-    if (closed) return Promise.reject(fault('CANCELLED', '入口管理器已关闭'));
+    if (closed) return Promise.reject(managerClosed());
     const existing = entries.get(namespaceId);
-    if (existing) return existing.then(entry => entry.handle);
+    if (existing) return existing.then(entry => entry.getHandle());
     let created!: Promise<EntryInternal>;
     created = createEntry(namespaceId, () => {
       if (entries.get(namespaceId) === created) entries.delete(namespaceId);
@@ -568,7 +626,7 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
       throw err;
     });
     entries.set(namespaceId, created);
-    return created.then(entry => entry.handle);
+    return created.then(entry => entry.getHandle());
   };
 
   return {
@@ -585,6 +643,7 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
     close() {
       if (closeAllPromise) return closeAllPromise;
       closed = true;
+      cancelVmInit?.();
       closeAllPromise = (async () => {
         for (const off of offs.splice(0)) off();
         const pending = [...entries.values()];
