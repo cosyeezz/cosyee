@@ -269,12 +269,13 @@ describe('GenericDelegateBackend compact', () => {
     expect(ctx.calls.closes - closesBefore).toBe(1);
   });
 
-  it('compact.start 已返回但没有任何 compaction 事件，5 分钟后超时并关闭会话', async () => {
+  it('compact.start 已返回但没有任何 compaction 事件，5 分钟后立即超时且不等待 close', async () => {
     let entered!: () => void;
     const enteredP = new Promise<void>((resolve) => { entered = resolve; });
     const ctx = setup(() => { entered(); });
     const backend = await ctx.backend();
     const { sessionId, accountId } = await newSession(backend, ctx.f);
+    const held = ctx.f.holdClose(sessionId);
     const closesBefore = ctx.calls.closes;
     const ac = new AbortController();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -285,12 +286,108 @@ describe('GenericDelegateBackend compact', () => {
       expect(await Promise.race([pending, '等待中'])).toBe('等待中');
       await vi.advanceTimersByTimeAsync(1);
       expect(await Promise.race([pending, '等待中'])).toEqual({ ok: false, detail: '上下文压缩超时' });
+      await held.entered;
       expect(ctx.calls.closes - closesBefore).toBe(1);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       ac.abort();
-      await pending.catch(() => {});
       vi.useRealTimers();
+      held.release();
+      await pending.catch(() => {});
+    }
+  });
+
+  it.each<[string, CompactHook]>([
+    ['驱动默认接受压缩', (_payload, emit) => {
+      emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual' } });
+    }],
+    ['驱动忙时抛 CONFLICT', () => {
+      throw fault('CONFLICT', '驱动会话正在执行中');
+    }],
+  ])('run 进行中 compact 返回占用且不 resume、不 close（%s）', async (_name, hook) => {
+    const ctx = setup(hook);
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, ctx.f);
+    ctx.f.script([{ kind: 'gate', id: 'running' }, { kind: 'text', text: '运行结果' }, { kind: 'end' }]);
+    const closesBefore = ctx.calls.closes;
+    const runP = backend.run({
+      cwd: ctx.f.cwd, prompt: '运行中', sessionId, accountId, signal: new AbortController().signal,
+    });
+    try {
+      const session = await ctx.registry.session(sessionId);
+      await waitFor(() => !!session.state().turn);
+      const lookup = vi.spyOn(ctx.registry, 'session');
+      const result = await backend.compact(compactOptions(ctx.f, sessionId, accountId, new AbortController().signal));
+      expect(result).toEqual({ ok: false, detail: '会话正在执行中，无法压缩' });
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockRestore();
+      expect(ctx.calls.compacts).toHaveLength(0);
+      expect(ctx.calls.closes - closesBefore).toBe(0);
+      expect(session.state().turn).not.toBeNull();
+    } finally {
+      ctx.f.release('running');
+      await runP.catch(() => {});
+    }
+    await expect(runP).resolves.toMatchObject({
+      stopReason: 'end_turn', response: '运行结果', sessionId, accountId,
+    });
+    expect(ctx.calls.compacts).toHaveLength(0);
+    expect(ctx.calls.closes - closesBefore).toBe(1);
+  });
+
+  it('compact 执行中拒绝同会话 run；压缩完成后释放占用并可续接', async () => {
+    let entered!: () => void;
+    const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const ctx = setup(async (_payload, emit) => {
+      emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual' } });
+      entered();
+      await held;
+      emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual' } });
+    });
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, ctx.f);
+    const closesBefore = ctx.calls.closes;
+    const compactP = backend.compact(compactOptions(ctx.f, sessionId, accountId, new AbortController().signal));
+    let runP: Promise<unknown> | undefined;
+    try {
+      await enteredP;
+      const startsBefore = ctx.calls.starts.length;
+      const lookup = vi.spyOn(ctx.registry, 'session');
+      runP = backend.run({
+        cwd: ctx.f.cwd, prompt: '压缩中运行', sessionId, accountId, signal: new AbortController().signal,
+      });
+      const outcome = await Promise.race([
+        runP.then(
+          (value) => ({ value, error: undefined }),
+          (error) => ({ value: undefined, error }),
+        ),
+        tick(50).then(() => null),
+      ]);
+      expect(outcome).not.toBeNull();
+      const error = outcome!.error;
+      expect(error).toBeInstanceOf(BackendError);
+      expect(error).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockRestore();
+      expect(ctx.calls.starts).toHaveLength(startsBefore);
+      expect(ctx.calls.closes - closesBefore).toBe(0);
+      release();
+      await expect(compactP).resolves.toEqual({ ok: true });
+      expect(ctx.calls.closes - closesBefore).toBe(1);
+
+      ctx.f.script([{ kind: 'text', text: '压缩后续接' }, { kind: 'end' }]);
+      await expect(backend.run({
+        cwd: ctx.f.cwd, prompt: '压缩后继续', sessionId, accountId, signal: new AbortController().signal,
+      })).resolves.toMatchObject({
+        stopReason: 'end_turn', response: '压缩后续接', sessionId, accountId,
+      });
+      expect(ctx.calls.closes - closesBefore).toBe(2);
+    } finally {
+      release();
+      await compactP.catch(() => {});
+      if (runP) await runP.catch(() => {});
     }
   });
 });

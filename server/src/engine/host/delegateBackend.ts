@@ -788,6 +788,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (o.signal.aborted) throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
     const support = this.compactSupport();
     if (!support.ok) return { ok: false, detail: support.reason };
+    if (this.busy.has(o.sessionId)) return { ok: false, detail: '会话正在执行中，无法压缩' };
 
     let binding: Awaited<ReturnType<typeof resumeSession>> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -800,6 +801,8 @@ export class GenericDelegateBackend implements DelegateBackend {
     const ac = new AbortController();
     o.signal.addEventListener('abort', onOuterAbort, { once: true });
     try {
+      // 压缩与 run 互斥：避免压缩收尾关闭会话时打断随后排队启动的 run。
+      this.busy.set(o.sessionId, o.accountId);
       try {
         binding = await resumeSession(this.registry, o.sessionId, {
           type: this.id,
@@ -937,10 +940,14 @@ export class GenericDelegateBackend implements DelegateBackend {
     } finally {
       clearTimeout(timer);
       o.signal.removeEventListener('abort', onOuterAbort);
-      if (binding) {
-        // 取消或超时时驱动可能仍卡在 compact，不能让串行队列里的关闭拖住返回。
-        if (stopped || o.signal.aborted || timedOut) void binding.session.close().catch(() => {});
-        else await binding.session.close().catch(() => {});
+      try {
+        if (binding) {
+          // 取消或超时时驱动可能仍卡在 compact，不能让串行队列里的关闭拖住返回。
+          if (stopped || o.signal.aborted || timedOut) void binding.session.close().catch(() => {});
+          else await binding.session.close().catch(() => {});
+        }
+      } finally {
+        this.busy.delete(o.sessionId);
       }
     }
   }
