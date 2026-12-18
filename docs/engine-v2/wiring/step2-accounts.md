@@ -28,7 +28,7 @@
 - 旧 Codex 账号源：`server/src/accounts/codex.ts:350-365` `loggedIn()` 返回 `true/false/'unknown'`（账号不存在才返回 `null`）；列表条目由 `partition()` `server/src/accounts/codex.ts:617-626` 生成：缓存有效取缓存；无 `auth.json` 为 `false`；有 `auth.json` 且元数据有 `authMode` 为 `true`；否则 `null`。旧菜单 `web/src/ui/sidebar/AccountManager.tsx:861-872`：`off = loggedIn === false`，`loggedIn === null` 时副标题显示「正在检测…」，`usable = !off && loggedIn === true`（`null` 不可用）。
 - 旧 Agy 账号源：`server/src/accounts/agy.ts:406-410,483` 每次都调用 `hasTokenFile(a.dir)`，`hasTokenFile`（`:168-174`）是 `fs.existsSync(path.join(dir, TOKEN_FILE))`，不是缓存三态。
 - 新投影：`codex/common/host.ts:66-79` 只读旧源条目的 `disabled/loggedIn`，不再 `lstat` 账号目录下 `auth.json` / `antigravity-oauth-token`：`disabled → disabled`；`loggedIn === true → ready`；`false → auth-required`；`null`（及其他非 true/false）→ `unknown`。`null` 对应契约 `shared/src/engine/contract.ts:150` 的 `'unknown'`（表示「检测中/未知且不可用」）；旧菜单的「正在检测…」与不可用语义落在新层的 `unknown`：Web `web/src/engine/EnginePickers.tsx:50` 显示「状态未知」，`:67` `state !== 'ready'` 视为禁用，`defaultAccount()` 只选 `ready`。修复前新层额外做 `lstat(...).isFile()` 文件检查（不跟随软链接、要求常规文件），与旧 Agy `existsSync`（跟随软链接，目录或任意存在项也算存在）只在软链接、目录等边界有差别；而对 Codex 会覆盖旧源三态（例如 `loggedIn:null` 且有文件时被误投影为 `ready`、目录缺失时误投影为 `unknown`），造成与旧菜单不一致。现在统一由旧源 `loggedIn` 决定，新层不再自行检查文件。
-- 探测时机：旧菜单打开账号页 GET `/api/agy-accounts`（`web/src/core/api.ts:630`）与 GET `/api/codex-accounts`（`web/src/core/api.ts:674`），服务端 `server/src/http.ts:656` `agy.list({ refresh })` 与 `:1136` `codex.list({ refresh: q.get('refresh') === '1' })`，默认 `refresh=false`。旧源 `list()` 默认按 `opts.probe !== false` 触发后台探测：Codex `server/src/accounts/codex.ts:682-698` 对默认可见账号及有 `auth.json` 的账号 `void triggerProbe(...)`（旧源内部单飞、TTL 缓存；`triggerProbe` `:493` 默认 `quota=true`，登录态与额度由旧源自身方法并发探测）；Agy `server/src/accounts/agy.ts:526-530,480-490` 在 `probe` 且 `loggedIn` 为真时，只要 `refresh || shouldProbe(c) || (hasLive && quotaStale(c))` 就 `void triggerRefresh(...)`（刷新额度/状态，同样单飞缓存）。
+- 探测时机：旧菜单打开账号页 GET `/api/agy-accounts`（`web/src/core/api.ts:630`）与 GET `/api/codex-accounts`（`web/src/core/api.ts:674`），服务端 `server/src/http.ts:656` `agy.list({ refresh })` 与 `:1136` `codex.list({ refresh: q.get('refresh') === '1' })`，默认 `refresh=false`。旧源 `list()` 默认按 `opts.probe !== false` 触发后台探测：Codex `server/src/accounts/codex.ts:682-698` 对默认可见账号及有 `auth.json` 的账号 `void triggerProbe(...)`（旧源内部单飞、TTL 缓存；`triggerProbe` `:493` 默认 `quota=true`，旧源按需先查登录态，再查额度（`:527-529,551-554`））；Agy `server/src/accounts/agy.ts:526-530,480-490` 在 `probe` 且 `loggedIn` 为真时，只要 `refresh || shouldProbe(c) || (hasLive && quotaStale(c))` 就 `void triggerRefresh(...)`（刷新额度/状态，同样单飞缓存）。
 - 新层对齐：`HostOptions.accounts.list(o?: { probe?: boolean })`（`codex/common/host.ts:23-28`），`list = () => options.accounts.list({ probe: true }).list`（`:57`）；`accounts()` 与 `defaultAccount()` 都经这个 `list` 调旧源。`probe:true` 且不传 `refresh` 与旧菜单默认 `{ refresh:false }` 等价，只是把探测交给旧源原有的后台方法，本层不自己起进程。
 
 ## 登录能力处理结论
@@ -37,12 +37,12 @@
 - Codex：原有 `login`（chatgpt/apiKey/deviceAuth）实现与能力声明一致，保留。
 - Agy：已有 `spawnLogin(..., 'agy')`，在 `codex/common/host.ts` 补 `login` 包装（缺 Placement → `UNSUPPORTED`；未知 mode → `UNSUPPORTED`），能力声明 `login` 与实现一致；更新旧测试断言。
 - Pi / CodeBuddy / dsh / Kiro CLI（ACP 通用适配器）：旧交互登录与账号状态机由旧账号服务管理；`AdapterOptions.login?` 是可选注入实现。`adapter()` 只在 `typeof o.login === 'function'` 时声明 `login` 能力（若引擎 optional 列表没带则补入并去重，`disabledCapabilities` 仍可给出禁用原因）并暴露 `login(accountId, opts)` 转发到注入实现；没有注入时不声明 `login` 也不暴露 `login` 方法。不自己起进程；`adapters/pi/**` 无需修改。现有四个 ACP 引擎在未注入 login 时均不声明。
-- 测试：`adapters/acp/accounts.test.ts` 新增 dsh 默认 `groupLabel:'DeepSeek'` 以及注入/未注入 login 的声明与转发断言；`adapters/capabilities.test.ts` 改为 `readdirSync` 自动枚举 `adapters/*/index.ts` 的 `create*Adapter` 工厂，用统一无副作用替身实例化，断言适配器类型覆盖全部适配器目录且每个实例 `login` 声明与 `typeof login === 'function'` 一致（当前 claude/codex/agy 声明、pi/codebuddy/dsh/kirocli 不声明只是现状断言；新增引擎目录自动纳入一致性检查，不再写死 7 项列表）。
+- 测试：`adapters/acp/accounts.test.ts` 新增 dsh 默认 `groupLabel:'DeepSeek'` 以及注入/未注入 login 的声明与转发断言；`adapters/capabilities.test.ts` 改为 `readdirSync` 自动枚举 `adapters/*/index.ts` 的 `create*Adapter` 工厂，用统一无副作用替身实例化。`knownTypes` 独立列出 agy、claude、codebuddy、codex、dsh、kirocli、pi，要求目录枚举和 `byType` 至少覆盖这七种类型。新增目录仍自动纳入检查，每个实例的 `login` 声明都须与 `typeof login === 'function'` 一致。
 
 ## 自测与变异自证
 
 - 定向测试（`COSYEE_PORT=0`、临时 `COSYEE_HOME`）：`server` 下 `npx vitest run src/engine/host/kiro.test.ts src/engine/adapters/acp/accounts.test.ts src/engine/adapters/claude/accounts.test.ts src/engine/adapters/codex/common/accounts.test.ts src/engine/adapters/codex/common/login.test.ts src/engine/adapters/capabilities.test.ts` → 6 文件、33 项通过（kiro 11、claude 8、acp 4、codex accounts 2、capabilities 1、codex login 7）；测试只用假数据源/临时目录，不运行真实 CLI。
-- 类型检查：`npx tsc -p server/tsconfig.json --noEmit` 中本次文件零错误；仓库仍有其他未提交改动文件的既有报错（如 `server/src/engine/adapters/pi/driver.test.ts`、`server/src/engine/contract.additions.test.ts`），不在本次范围，未触碰。
+- 本次复验在 `server` 下运行 `npx vitest run --no-cache --reporter=verbose src/engine/adapters/`，15 个文件全部通过，376 项通过，2 项跳过。仓库根目录下 `npx tsc -p server/tsconfig.json --noEmit` 退出码为 0。
 - 7 处变异（临时改坏 → 对应测试失败 → 恢复并核对 SHA-256 前后一致；claude/accounts.ts 本次未改坏，最终 hash `6A07E044320D4346778E018079C0B5F747F59A5079570EBA20B32E3CEF6416A4`）：
   1. `host/kiro.ts` 去掉 `Number.isFinite` 过滤（恢复旧判断）→ `kiro.test.ts` 3 项失败；恢复后 sha256 `6D28785F443AF92405B534E2231303A497A97099F37EDA62BCB7A98A29C11670` 与改前一致。
   2. `codex/common/host.ts` 把 `loggedIn` 为 `null` 时映射成 `ready` → `accounts.test.ts` 2 项失败；恢复后 sha256 `529D1DA74862EC040F9423A4F48534CDB7102039DBE287E631E056B26DC40FD1` 与改前一致。
@@ -50,11 +50,12 @@
   4. `codex/common/host.ts` 把 `list({ probe: true })` 改回 `list({ probe: false })` → `accounts.test.ts` 2 项失败（探测参数断言）；恢复后同一 sha256 一致。
   5. `acp/adapter.ts` 把 dsh 默认 `groupLabel` 改回适配器 `label`（DeepSeek Harness）→ `acp/accounts.test.ts` 1 项失败；恢复后 sha256 `DEBB6CEC8B4A648CEBF7F4966983299429C87BDF0C463DA8FB14DEE0E5399DE2` 与改前一致。
   6. `acp/adapter.ts` 恢复无条件过滤 `login` 能力 → `acp/accounts.test.ts` 注入 login 用例失败；恢复后同一 sha256 一致。
-  7. `capabilities.test.ts` 把自动枚举改成漏掉 `kirocli` 的写死列表 → `capabilities.test.ts` 目录覆盖断言失败；恢复后 sha256 `ACC0EA4490F663D81F17AF1A8E06815097D0A8FDFEDD46D67336BFE60A718E81` 与改前一致。
+  7. `capabilities.test.ts` 在修复前漏掉 `kirocli` 仍有 1 项通过。补上已知类型下限后实测，A 将自动枚举替换为固定列表 `['agy', 'claude', 'codebuddy', 'codex', 'dsh', 'pi']`，`arrayContaining(knownTypes)` 断言失败 1 项。B 保留目录枚举，仅在构建 `byType` 时过滤掉 `kirocli`，`byType.has(type)` 断言失败 1 项。两次变异前和各自恢复后的 SHA-256 均为 `294096939E0BA019D6F62BA1561F9766B7E794F40C476A27344881024313A818`。
 
 ## 风险与观察项
 
 - `server/src/engine/host/kiro.ts:84,95,113,123,134` 五处 `if (e instanceof EngineFault) throw e` 会把注入的旧 `KiroAccountSource`/`KiroPool`/`KiroTokenSource`/`KiroService` 抛出的 `EngineFault` 原样透传（连同其 `message`）。目前这些旧源路径只抛普通 Error，不会触发；若上游将来在 `EngineFault` 文案中带敏感信息，会绕过宿主其他分支的固定文案脱敏。本次按要求只记录，不改代码。
+- Codex/Agy 的 `accounts()` 和 `defaultAccount()` 都调用 `list({ probe: true })`（`server/src/engine/adapters/codex/common/host.ts:57,66,119-121`）。缓存缺失或过期时，旧账号源会对符合条件的账号发起后台探测，按账号单飞并用 TTL 限制频率（`server/src/accounts/codex.ts:493-510,682-698`、`server/src/accounts/agy.ts:480-490,551-560,635-659`）。Codex 无可复用进程时可能拉起 `codex app-server`（`server/src/delegate/codexAppServer.ts:965-974,1066-1084`），Agy 无存活委派进程时可能拉起一次性 `agy acp`（`server/src/accounts/agy.ts:748-758`）。接线时需逐一核对取默认账号的调用方在旧实现中是否也会触发探测，避免在高频读取路径上新增后台进程开销。
 
 ## 剩余工作 / 下一位接手
 

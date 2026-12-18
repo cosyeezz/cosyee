@@ -32,10 +32,13 @@ function fixtureOptions() {
 }
 
 it('自动枚举所有已注册适配器，login 能力声明与实际实现一致', async () => {
+  // 已知类型只限定覆盖下限，新增适配器仍由目录枚举自动纳入。
+  const knownTypes = ['agy', 'claude', 'codebuddy', 'codex', 'dsh', 'kirocli', 'pi'];
   const dirs = readdirSync(adaptersDir, { withFileTypes: true })
     .filter(e => e.isDirectory() && existsSync(path.join(adaptersDir, e.name, 'index.ts')))
     .map(e => e.name)
     .sort();
+  expect(dirs).toEqual(expect.arrayContaining(knownTypes));
   const adapters: EngineAdapter[] = [];
   for (const dir of dirs) {
     const mod = await import(`./${dir}/index.ts`) as Record<string, unknown>;
@@ -48,7 +51,6 @@ it('自动枚举所有已注册适配器，login 能力声明与实际实现一�
       adapters.push(adapter);
     }
   }
-  // 目录里新增引擎会自动纳入；这里锁定枚举覆盖全部已注册适配器目录。
   expect(adapters.map(a => a.type).sort()).toEqual(dirs);
   for (const adapter of adapters) {
     const declared = adapter.capabilities.some(c => c.id === 'login');
@@ -56,10 +58,13 @@ it('自动枚举所有已注册适配器，login 能力声明与实际实现一�
     expect(declared, `${adapter.type} 声明与实现不一致`).toBe(implemented);
   }
   const byType = new Map(adapters.map(a => [a.type, a]));
+  for (const type of knownTypes) {
+    expect(byType.has(type), type).toBe(true);
+  }
   expect(byType.get('claude')?.capabilities.some(c => c.id === 'login')).toBe(true);
   expect(byType.get('codex')?.capabilities.some(c => c.id === 'login')).toBe(true);
   expect(byType.get('agy')?.capabilities.some(c => c.id === 'login')).toBe(true);
   for (const type of ['pi', 'codebuddy', 'dsh', 'kirocli']) {
-    expect(byType.get(type)?.login, type).toBeUndefined();
+    expect(byType.get(type)!.login, type).toBeUndefined();
   }
 });
