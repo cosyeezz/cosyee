@@ -1,5 +1,6 @@
 // 构建桌面版产物到 desktop/dist：
 //   dist/server/server.mjs   后端单文件 bundle（ESM，入口 server/src/desktop-entry.ts）
+//   dist/server/windows-native/  仅 Windows x64 宿主使用的 koffi 和许可
 //   dist/server/win.ps1      Windows 选择窗口脚本（运行时由 picker/win.ts 从 bundle 同目录读取）
 //   dist/server/engine-host/ 虚拟机引擎宿主产物（host.mjs、依赖清单与沙箱脚本）
 //   dist/main.cjs            Electron 主进程
@@ -20,6 +21,7 @@ const serverPkg = JSON.parse(fs.readFileSync(path.join(repo, 'server', 'package.
 
 if (!mainOnly) {
   const { tsImport } = await import('tsx/esm/api');
+  const { packageWindowsNative } = await tsImport('../../server/scripts/windowsNative.ts', import.meta.url);
   const { buildHost } = await tsImport(pathToFileURL(path.join(repo, 'engine-host', 'build.ts')).href, import.meta.url);
   fs.rmSync(path.join(dist, 'server'), { recursive: true, force: true });
   await build({
@@ -37,6 +39,7 @@ if (!mainOnly) {
     define: { __COSYEE_VERSION__: JSON.stringify(serverPkg.version ?? '0.0.0') },
     logLevel: 'info',
   });
+  await packageWindowsNative(path.join(dist, 'server'));
   await buildHost(path.join(dist, 'server', 'engine-host'));
   // picker/win.ts 会在 bundle 同目录找 win.ps1；twofa/vault 会在同目录找解密脚本；skillAssets 会找 skill-assets/<dir>/
   fs.copyFileSync(path.join(repo, 'server/src/picker/win.ps1'), path.join(dist, 'server/win.ps1'));

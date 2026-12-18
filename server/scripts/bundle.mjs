@@ -1,6 +1,7 @@
 // 打独立服务端包（不依赖 Electron，需要本机装 Node.js 24+ 和已登录的 claude CLI）：
 //   server/dist/cosyee-server/
 //     server.mjs    后端单文件 bundle（入口 src/index.ts，ws 等依赖都打进去）
+//     windows-native/  仅 Windows x64 宿主使用的 koffi 和许可
 //     win.ps1       Windows 选择窗口脚本（picker/win.ts 在 bundle 同目录找它）
 //     web/          前端静态文件（需先 npm run build -w web）
 //     chrome-extension/  Chrome 扩展构建产物（工具箱一键装到 ~/.cosyee/chrome-extension）
@@ -26,6 +27,7 @@ if (!fs.existsSync(path.join(webDist, 'index.html'))) {
 }
 
 const { tsImport } = await import('tsx/esm/api');
+const { packageWindowsNative } = await tsImport('./windowsNative.ts', import.meta.url);
 const { buildHost } = await tsImport(pathToFileURL(path.join(repo, 'engine-host', 'build.ts')).href, import.meta.url);
 const version = process.env.COSYEE_VERSION || JSON.parse(fs.readFileSync(path.join(serverRoot, 'package.json'), 'utf8')).version || '0.0.0';
 
@@ -45,6 +47,7 @@ await build({
   define: { __COSYEE_VERSION__: JSON.stringify(version) },
   logLevel: 'info',
 });
+await packageWindowsNative(out);
 await buildHost(path.join(out, 'engine-host'));
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
@@ -102,6 +105,7 @@ fs.writeFileSync(
 需要：Node.js 24+；已安装并登录的 Claude Code CLI（终端里 claude auth status 显示已登录）。
 
 启动：Windows 双击 start.cmd；macOS / Linux 运行 ./start.sh
+Windows x64 请保留 server.mjs 同目录的 windows-native/（原生组件与许可）。
 默认端口 7878，Tailscale 模式：
   - 本机：http://127.0.0.1:7878/
   - tailnet 里的其它设备：http://<本机 Tailscale IP 或机器名>:7878/
@@ -147,7 +151,7 @@ fs.writeFileSync(
     {
       name: 'cosyee-server',
       version,
-      description: 'Cosyee 服务端（Claude Code 的网页界面后端），单文件、无依赖',
+      description: 'Cosyee 服务端（Claude Code 的网页界面后端），后端单文件、无 npm 运行时依赖',
       type: 'module',
       bin: { 'cosyee-server': 'cli.mjs' },
       main: 'server.mjs',
