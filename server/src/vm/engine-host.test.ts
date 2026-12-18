@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import type { DriverSession, EngineDriver } from '../engine/contract.ts';
 import { bundleHost, dependencies } from '../../../engine-host/bundle.ts';
 import { bindDriver } from '../../../engine-host/host.ts';
-import { listenLoopback } from '../../../engine-host/ports.ts';
+import { listenLoopback, serveLogin } from '../../../engine-host/ports.ts';
 import { memoryLink, tempDir, transportPair, waitFor } from './testkit.ts';
 
 describe('引擎宿主驱动协议代理', () => {
@@ -172,6 +172,32 @@ describe('打包依赖清单与宿主打包', () => {
 });
 
 describe('宿主机端口与 wrapper 协议监听', () => {
+  async function echoServer() {
+    let connections = 0;
+    let closed = 0;
+    const accepted = new Set<Socket>();
+    const server = createServer(socket => {
+      connections++;
+      accepted.add(socket);
+      socket.on('error', () => {});
+      socket.once('close', () => { closed++; accepted.delete(socket); });
+      socket.pipe(socket);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    return {
+      port: (server.address() as AddressInfo).port,
+      connections: () => connections,
+      closed: () => closed,
+      close: () => new Promise<void>((resolve) => {
+        for (const socket of [...accepted]) socket.destroy();
+        server.close(() => resolve());
+      }),
+    };
+  }
+
   it('listenLoopback 在 127.0.0.1 监听并打开 vm.loopback 流双向转发', async () => {
     const probe = createServer();
     await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
@@ -247,6 +273,56 @@ describe('宿主机端口与 wrapper 协议监听', () => {
     } catch (err) {
       stop();
       throw err;
+    }
+  });
+
+  it('serveLogin 只转发允许端口，双向传输并在清理时断开连接', async () => {
+    const allowed = await echoServer();
+    const other = await echoServer();
+    const links = memoryLink();
+    const stop = serveLogin(links.b, [allowed.port]);
+    try {
+      const stream = await links.a.openStream('vm.login', allowed.port);
+      const got = new Promise<Buffer>(resolve => stream.once('data', c => resolve(Buffer.from(c))));
+      stream.write('ping');
+      expect((await got).toString()).toBe('ping');
+      await waitFor(() => allowed.connections() === 1);
+
+      for (const meta of [other.port, 'port', allowed.port + 0.5]) {
+        const bad = await links.a.openStream('vm.login', meta);
+        bad.on('error', () => {});
+        const rejected = new Promise<void>(resolve => bad.once('close', () => resolve()));
+        await rejected;
+      }
+      expect(other.connections()).toBe(0);
+
+      stop();
+      await waitFor(() => stream.destroyed && allowed.closed() === 1);
+      await expect(links.a.openStream('vm.login', allowed.port)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    } finally {
+      stop();
+      await allowed.close();
+      await other.close();
+    }
+  });
+
+  it('serveLogin 限制 64 个并发转发连接', async () => {
+    const echo = await echoServer();
+    const links = memoryLink();
+    const stop = serveLogin(links.b, [echo.port]);
+    const streams: Duplex[] = [];
+    try {
+      for (let i = 0; i < 64; i++) streams.push(await links.a.openStream('vm.login', echo.port));
+      await waitFor(() => echo.connections() === 64);
+      const extra = await links.a.openStream('vm.login', echo.port);
+      extra.on('error', () => {});
+      const rejected = new Promise<void>(resolve => extra.once('close', () => resolve()));
+      await rejected;
+      expect(echo.connections()).toBe(64);
+    } finally {
+      stop();
+      for (const stream of streams) stream.destroy();
+      await echo.close();
     }
   });
 });

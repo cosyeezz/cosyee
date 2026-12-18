@@ -1,4 +1,4 @@
-import { createServer, type Socket } from 'node:net';
+import { createServer, connect as tcp, type Socket } from 'node:net';
 import { pipeline } from 'node:stream/promises';
 import type { Link } from '../server/src/engine/contract.ts';
 
@@ -30,6 +30,26 @@ export function listenLoopback(link: Link, port: number, host = '127.0.0.1') {
     stream.once('close', () => socket.destroy());
     socket.pipe(stream).pipe(socket);
   }, host);
+}
+
+export function serveLogin(link: Link, ports: readonly number[] = [1455]) {
+  const allowed = new Set(ports);
+  const sockets = new Set<Socket>();
+  const off = link.onStream('vm.login', (stream, port) => {
+    if (typeof port !== 'number' || !Number.isInteger(port) || !allowed.has(port) || sockets.size >= 64) {
+      stream.destroy();
+      return;
+    }
+    const socket = tcp({ host: '127.0.0.1', port, allowHalfOpen: true });
+    sockets.add(socket);
+    socket.setTimeout(300_000, () => socket.destroy());
+    socket.on('error', () => socket.destroy());
+    stream.on('error', () => socket.destroy());
+    stream.once('close', () => socket.destroy());
+    socket.once('close', () => { sockets.delete(socket); stream.destroy(); });
+    stream.pipe(socket).pipe(stream);
+  });
+  return () => { off(); sockets.forEach(socket => socket.destroy()); };
 }
 
 export function serveWrappers(link: Link) {

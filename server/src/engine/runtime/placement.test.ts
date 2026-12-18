@@ -1,14 +1,18 @@
+import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AccountRef, EgressInfo } from '@cosyee/shared';
 import {
-  fault, type DriverContext, type DriverStart, type EgressBindings, type EngineDriver, type SandboxHost,
+  fault, type DriverContext, type DriverStart, type EgressBindings, type EngineDriver, type Link,
+  type SandboxHost,
 } from '../contract.js';
 import { createEngineRegistry, type RuntimeRegistry, type SandboxClient } from './index.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
 import { createTestResources } from './testing.js';
+import { memoryLink, waitFor } from '../../vm/testkit.js';
 
 const machine = 'local';
 const ref = { machine, type: 'scripted', accountId: 'a' };
@@ -16,9 +20,15 @@ const cwd = join(tmpdir(), 'project');
 const paths = { toGuest: (p: string) => '/guest/' + p.slice(tmpdir().length).replaceAll('\\', '/'),
   toHost: (p: string) => p.startsWith('/guest/') ? join(tmpdir(), p.slice(7)) : null };
 const cleanups: RuntimeRegistry[] = [];
-afterEach(async () => { for (const registry of cleanups.splice(0)) await registry.dispose(); });
+const clientSockets: Socket[] = [];
+const serverCleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const registry of cleanups.splice(0)) await registry.dispose();
+  for (const socket of clientSockets.splice(0)) socket.destroy();
+  await Promise.all(serverCleanups.splice(0).map(close => close()));
+});
 
-function setup() {
+function setup(pair: readonly Link[] = memoryPair()) {
   const f = fakeAdapter();
   let namespaceId: string | null = 'space';
   let info: EgressInfo = { mode: 'proxy', state: 'ok' };
@@ -33,7 +43,7 @@ function setup() {
     info = { mode: id === null ? 'direct' : 'proxy', state };
     for (const listener of listeners) listener([ref]);
   }
-  const [link, guest] = memoryPair();
+  const [link, guest] = pair;
   const mount = vi.fn(async () => {});
   const close = vi.fn(async () => { link.close(); });
   const open = vi.fn<SandboxHost['open']>(async () => ({ link, mount, close }));
@@ -75,14 +85,81 @@ function setup() {
     release, starts, guest, extra, resource, p: registry.placement };
 }
 
+async function echoServer() {
+  let connections = 0;
+  let closed = 0;
+  const accepted = new Set<Socket>();
+  const server = createServer((socket) => {
+    connections++;
+    accepted.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => {
+      closed++;
+      accepted.delete(socket);
+    });
+    socket.pipe(socket);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  serverCleanups.push(async () => {
+    for (const socket of [...accepted]) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  return { port: (server.address() as AddressInfo).port, connections: () => connections, closed: () => closed };
+}
+
+async function freePort() {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', resolve);
+  });
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
+
+async function connectTcp(port: number) {
+  const socket = connect({ host: '127.0.0.1', port });
+  clientSockets.push(socket);
+  socket.on('error', () => {});
+  await new Promise<void>((resolve, reject) => {
+    const fail = (err: Error) => { socket.off('connect', ok); reject(err); };
+    const ok = () => { socket.off('error', fail); resolve(); };
+    socket.once('error', fail);
+    socket.once('connect', ok);
+  });
+  return socket;
+}
+
+function forwardTo(stream: Duplex, port: number) {
+  const socket = connect({ host: '127.0.0.1', port, allowHalfOpen: true });
+  clientSockets.push(socket);
+  socket.on('error', () => stream.destroy());
+  stream.on('error', () => socket.destroy());
+  stream.once('close', () => socket.destroy());
+  socket.once('close', () => stream.destroy());
+  stream.pipe(socket).pipe(stream);
+}
+
+function nextData(socket: Socket) {
+  return new Promise<string>((resolve) => {
+    socket.once('data', (chunk) => resolve(chunk.toString()));
+  });
+}
+
 describe('账号放置', () => {
   it.each(['blocked', 'fault', 'applying'] as const)('%s 拒绝全部出口并且不启动直连', async (state) => {
     const f = setup();
+    const port = await freePort();
     f.change(state);
     const engine = await f.registry.get(ref.type);
     for (const work of [
       () => engine.open({ cwd }), () => engine.quota(), () => engine.models(), () => f.p.driver(ref),
       () => f.p.fetch(ref, 'https://fake.invalid'), () => f.p.spawn(ref, 'fake', []), () => f.p.mount(ref, []),
+      () => f.p.forwardLogin(ref, port),
     ]) await expect(work()).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
     expect(f.open).not.toHaveBeenCalled();
     expect(f.hostDriver).not.toHaveBeenCalled();
@@ -187,5 +264,153 @@ describe('账号放置', () => {
     expect(f.hostDriver).not.toHaveBeenCalled();
     expect(f.hostFetch).not.toHaveBeenCalled();
     expect(f.hostSpawn).not.toHaveBeenCalled();
+  });
+});
+
+describe('登录回环转发', () => {
+  it('虚拟机登录把宿主 127.0.0.1 端口双向转发到沙箱同号端口，释放后关闭端口和连接', async () => {
+    const links = memoryLink();
+    const f = setup([links.a, links.b]);
+    const echo = await echoServer();
+    const port = await freePort();
+    const metas: unknown[] = [];
+    const off = f.guest.onStream('vm.login', (stream, meta) => {
+      metas.push(meta);
+      forwardTo(stream, echo.port);
+    });
+    const stop = await f.p.forwardLogin(ref, port);
+    const client = await connectTcp(port);
+    const first = nextData(client);
+    client.write('hello');
+    expect(await first).toBe('hello');
+    const second = nextData(client);
+    client.write('world');
+    expect(await second).toBe('world');
+    expect(metas).toEqual([port]);
+    expect(echo.connections()).toBe(1);
+    let closed = false;
+    client.once('close', () => { closed = true; });
+    await stop();
+    await waitFor(() => closed && echo.closed() === 1);
+    await expect(connectTcp(port)).rejects.toThrow();
+    const probe = createServer();
+    await new Promise<void>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(port, '127.0.0.1', resolve);
+    });
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    await Promise.all([stop(), stop()]);
+    off();
+  });
+
+  it('宿主登录回调端口被占用时报告 CONFLICT，不换端口', async () => {
+    const links = memoryLink();
+    const f = setup([links.a, links.b]);
+    const port = await freePort();
+    const blocker = createServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(port, '127.0.0.1', resolve);
+    });
+    try {
+      await expect(f.p.forwardLogin(ref, port)).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+
+  it('重复申请同一端口报 CONFLICT，释放后可重新申请', async () => {
+    const links = memoryLink();
+    const f = setup([links.a, links.b]);
+    const echo = await echoServer();
+    const port = await freePort();
+    const off = f.guest.onStream('vm.login', (stream) => forwardTo(stream, echo.port));
+    const stop = await f.p.forwardLogin(ref, port);
+    await expect(f.p.forwardLogin(ref, port)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await stop();
+    const second = await f.p.forwardLogin(ref, port);
+    const client = await connectTcp(port);
+    const got = nextData(client);
+    client.write('again');
+    expect(await got).toBe('again');
+    await second();
+    off();
+  });
+
+  it('直连放置的登录转发是无操作，不监听端口', async () => {
+    const f = setup();
+    f.change('ok', null);
+    const port = await freePort();
+    const stop = await f.p.forwardLogin(ref, port);
+    await expect(connectTcp(port)).rejects.toThrow();
+    expect(f.open).not.toHaveBeenCalled();
+    await stop();
+    await stop();
+  });
+
+  it('登录端口无效时拒绝且不创建沙箱', async () => {
+    const f = setup();
+    for (const port of [0, -1, 65536, 1.5, Number.NaN]) {
+      await expect(f.p.forwardLogin(ref, port)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    }
+    expect(f.open).not.toHaveBeenCalled();
+  });
+
+  it('打开沙箱失败时拒绝且不占用登录端口', async () => {
+    const links = memoryLink();
+    const f = setup([links.a, links.b]);
+    const port = await freePort();
+    f.open.mockRejectedValueOnce(new Error('offline'));
+    await expect(f.p.forwardLogin(ref, port)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    const probe = createServer();
+    await new Promise<void>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(port, '127.0.0.1', resolve);
+    });
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+  });
+
+  it('releaseAccount 关闭登录监听、活跃连接和沙箱', async () => {
+    const links = memoryLink();
+    const f = setup([links.a, links.b]);
+    const echo = await echoServer();
+    const port = await freePort();
+    const off = f.guest.onStream('vm.login', (stream) => forwardTo(stream, echo.port));
+    const stop = await f.p.forwardLogin(ref, port);
+    const client = await connectTcp(port);
+    const got = nextData(client);
+    client.write('ping');
+    expect(await got).toBe('ping');
+    let closed = false;
+    client.once('close', () => { closed = true; });
+    await f.p.releaseAccount(ref);
+    await waitFor(() => closed && echo.closed() === 1);
+    await expect(connectTcp(port)).rejects.toThrow();
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalled();
+    await stop();
+    off();
+  });
+
+  it('release 按引擎类型关闭登录监听、活跃连接和沙箱', async () => {
+    const links = memoryLink();
+    const f = setup([links.a, links.b]);
+    const echo = await echoServer();
+    const port = await freePort();
+    const off = f.guest.onStream('vm.login', (stream) => forwardTo(stream, echo.port));
+    const stop = await f.p.forwardLogin(ref, port);
+    const client = await connectTcp(port);
+    const got = nextData(client);
+    client.write('ping');
+    expect(await got).toBe('ping');
+    let closed = false;
+    client.once('close', () => { closed = true; });
+    await f.p.release('scripted');
+    await waitFor(() => closed && echo.closed() === 1);
+    await expect(connectTcp(port)).rejects.toThrow();
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(f.release).toHaveBeenCalled();
+    await stop();
+    off();
   });
 });

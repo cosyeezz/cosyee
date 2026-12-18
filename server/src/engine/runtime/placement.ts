@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
 import type { AccountRef } from '@cosyee/shared';
 import {
   fault, type AccountGate, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineLog,
@@ -46,6 +48,7 @@ interface Cached {
 export class RuntimePlacement implements Placement {
   private readonly sites = new Map<string, Cached>();
   private readonly transfers = new Set<{ type: string; stop(): Promise<void> }>();
+  private readonly logins = new Set<{ ref: AccountRef; stop: () => Promise<void> }>();
   private readonly forwarding: Pick<AccountGate, 'enter'>;
   constructor(
     readonly options: PlacementOptions,
@@ -182,17 +185,26 @@ export class RuntimePlacement implements Placement {
 
   async releaseAccount(ref: AccountRef) {
     const key = accountKey(ref);
+    const logins = this.stopLogins((item) => accountKey(item) === key);
     const item = this.sites.get(key);
-    if (!item) return;
-    return item.closing ??= item.ready.then((s) => s.dispose()).then(() => {
+    if (!item) { await logins; return; }
+    if (item.closing) { await logins; return item.closing; }
+    return item.closing = Promise.all([item.ready.then((s) => s.dispose()), logins]).then(() => {
       if (this.sites.get(key) === item) this.sites.delete(key);
     });
   }
 
   async release(type: string) {
-    await Promise.all([...this.transfers].filter((t) => t.type === type).map((t) => t.stop()));
+    await Promise.all([
+      ...[...this.transfers].filter((t) => t.type === type).map((t) => t.stop()),
+      this.stopLogins((ref) => ref.type === type),
+    ]);
     await Promise.all([...this.sites.values()].filter((item) => item.ref.type === type)
       .map((item) => this.releaseAccount(item.ref)));
+  }
+
+  private async stopLogins(match: (ref: AccountRef) => boolean) {
+    await Promise.all([...this.logins].filter((item) => match(item.ref)).map((item) => item.stop()));
   }
 
   async mount(ref: AccountRef, mounts: SandboxMount[], cwd?: string) {
@@ -233,5 +245,89 @@ export class RuntimePlacement implements Placement {
       return spawn(command, args, { ...o, signal });
     });
   }
-}
 
+  async forwardLogin(ref: AccountRef, port: number) {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+      throw fault('INVALID_ARGUMENT', '登录回调端口无效');
+    }
+    const target = await this.prepare(ref);
+    if (target.mode === 'host') return async () => {};
+    const { handle } = await this.site(ref, target);
+    if (!handle) throw blocked();
+    const link = handle.link;
+    const linkClosed = () => link.state === 'closed';
+    if (linkClosed()) throw blocked();
+
+    const sockets = new Set<Socket>();
+    const streams = new Set<Duplex>();
+    let stopping = false;
+    const server = createServer({ allowHalfOpen: true }, (socket) => {
+      sockets.add(socket);
+      socket.on('error', () => socket.destroy());
+      socket.once('close', () => sockets.delete(socket));
+      void (async () => {
+        let stream: Duplex;
+        try {
+          if (stopping || linkClosed()) { socket.destroy(); return; }
+          stream = await link.openStream('vm.login', port);
+        } catch {
+          socket.destroy();
+          return;
+        }
+        if (stopping || socket.destroyed) { stream.destroy(); return; }
+        streams.add(stream);
+        stream.once('close', () => {
+          streams.delete(stream);
+          socket.destroy();
+        });
+        stream.on('error', () => socket.destroy());
+        socket.once('close', () => stream.destroy());
+        socket.pipe(stream).pipe(socket);
+      })();
+    });
+    const closeAll = async () => {
+      stopping = true;
+      const closed = server.listening
+        ? new Promise<void>((resolve) => server.close(() => resolve())) : undefined;
+      for (const stream of [...streams]) stream.destroy();
+      streams.clear();
+      for (const socket of [...sockets]) socket.destroy();
+      sockets.clear();
+      await closed;
+    };
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const fail = (err: Error) => reject(err);
+        server.once('error', fail);
+        server.listen({ host: '127.0.0.1', port }, () => {
+          server.off('error', fail);
+          resolve();
+        });
+      });
+    } catch (e) {
+      await closeAll();
+      if ((e as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+        throw fault('CONFLICT', '本机登录回调端口已被占用', { cause: e });
+      }
+      throw asFault(e);
+    }
+    const key = accountKey(ref);
+    if (this.sites.get(key)?.closing || linkClosed()) {
+      await closeAll();
+      throw blocked();
+    }
+    try { this.check(ref, target); }
+    catch (e) { await closeAll(); throw e; }
+    let entry: { ref: AccountRef; stop: () => Promise<void> } | undefined;
+    let closing: Promise<void> | undefined;
+    const stop = () => {
+      if (closing) return closing;
+      if (entry) this.logins.delete(entry);
+      return closing = closeAll();
+    };
+    server.on('error', () => { void stop(); });
+    entry = { ref, stop };
+    this.logins.add(entry);
+    return stop;
+  }
+}

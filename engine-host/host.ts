@@ -6,7 +6,7 @@ import {
   fault, type GuestInstall, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
 } from '../server/src/engine/contract.ts';
 import { processes } from './process.ts';
-import { listenLoopback, serveWrappers } from './ports.ts';
+import { listenLoopback, serveLogin, serveWrappers } from './ports.ts';
 
 type Factory = (ctx: DriverContext) => Promise<EngineDriver>;
 interface Launch {
@@ -78,6 +78,7 @@ async function start(link: Link, spec: Launch, createDriver: Factory) {
       if (state === 'closed') void close().finally(() => process.exit());
     });
     for (const port of spec.ports) cleanups.push(await listenLoopback(link, port, spec.loopbackAddress));
+    cleanups.push(serveLogin(link));
     if (spec.accelerate) cleanups.push(await serveWrappers(link));
     const driver = await createDriver({
       machine: spec.machine, platform: 'linux', workDir, cli: spec.cli, spawn: tasks.start,
