@@ -14,6 +14,7 @@ import { serveRead, type IsolatedProject } from './readonly.ts';
 
 export type NextBridge = (signal: AbortSignal) => Promise<Duplex>;
 type Open = Parameters<SandboxHost['open']>[0];
+type BrowserOpen = Parameters<NonNullable<SandboxHost['openBrowser']>>[0];
 export interface SandboxOptions {
   vm: VmHost;
   network: NamespaceNetwork;
@@ -30,6 +31,44 @@ export interface SandboxOptions {
 const blocked = () => fault('EGRESS_BLOCKED', '隔离网络不可用，无法启动沙箱');
 const unavailable = () => fault('ENGINE_UNAVAILABLE', '虚拟机沙箱启动失败');
 const invalid = () => fault('INVALID_ARGUMENT', '不安全的沙箱挂载路径');
+const invalidBrowser = () => fault('INVALID_ARGUMENT', '浏览器沙箱参数无效');
+
+function validateBrowserSpec(spec: BrowserOpen) {
+  if (!spec || typeof spec !== 'object') throw invalidBrowser();
+  const { key, namespaceId, netns, dataDir } = spec;
+  if (typeof key !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(key)
+    || typeof namespaceId !== 'string' || !namespaceId || namespaceId.length > 256
+    || netns !== '/run/netns/browser-' + key
+    || dataDir !== '/var/lib/cosyee/browser/' + key) throw invalidBrowser();
+}
+
+const prepareBrowser = String.raw`
+set -eu
+if ! id -u browser >/dev/null 2>&1; then
+  useradd --system --no-create-home --home-dir /home/browser --shell /usr/sbin/nologin browser || true
+fi
+uid=$(id -u browser)
+gid=$(id -g browser)
+test "$uid" -ne 0
+if test "$uid" -ge 1001 && test "$uid" -le 1253; then exit 1; fi
+test "$gid" -ne 0
+dir=$1
+if test -L "$dir"; then exit 1; fi
+if test ! -e "$dir"; then
+  parent=$(dirname "$dir")
+  if test ! -e "$parent"; then
+    install -d -m 755 "$parent"
+  fi
+  install -d -m 700 -o "$uid" -g "$gid" "$dir"
+  created=created
+else
+  test -d "$dir"
+  chown "$uid:$gid" "$dir"
+  chmod 700 "$dir"
+  created=existing
+fi
+printf '%s %s %s\n' "$uid" "$gid" "$created"
+`;
 
 const MAX_SLOTS = 253;
 const slots = new Map<string, Set<number>>();
@@ -332,8 +371,95 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   }
 }
 
+async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: () => void): Promise<SandboxHandle> {
+  validateBrowserSpec(spec);
+  const { vm } = o;
+  let createdDataDir = false;
+  const removeDataDir = async () => {
+    if (!createdDataDir) return;
+    createdDataDir = false;
+    try { await vm.exec(['rm', '-rf', '--', spec.dataDir]); } catch { /* Best effort. */ }
+  };
+  try {
+    await vm.ensure();
+    const prepared = await vm.exec(['sh', '-eu', '-c', prepareBrowser, 'browser-prep', spec.dataDir], { timeoutMs: 30_000 });
+    const match = /^(\d+) (\d+) (created|existing)$/.exec(prepared.stdout.trim());
+    if (prepared.code !== 0 || !match) throw unavailable();
+    createdDataDir = match[3] === 'created';
+    const uid = Number(match[1]);
+    const gid = Number(match[2]);
+    if (!Number.isSafeInteger(uid) || !Number.isSafeInteger(gid) || uid <= 0 || gid <= 0 || (uid >= 1001 && uid <= 1253))
+      throw unavailable();
+    const host = await deployHost(vm, o.bundle ?? locateEngineHost(), { browser: true });
+    const id = randomUUID();
+    const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
+    const input = JSON.stringify({ netns: spec.netns, key: spec.key, dataDir: spec.dataDir, uid, gid }) + '\n';
+    if (Buffer.byteLength(input) > 2 ** 20) throw invalidBrowser();
+    const proc = vm.spawn([...launch, 'browser', id]);
+    const { stdin, stdout, stderr } = proc.child;
+    stderr?.resume();
+    const cleanup: (() => void)[] = [];
+    let link: Link | undefined;
+    let closing: Promise<void> | undefined;
+    function close(): Promise<void> {
+      return closing ??= Promise.resolve().then(async () => {
+        cleanup.forEach(fn => fn());
+        link?.close();
+        stdin?.end();
+        try { await proc.stop({ graceMs: 300 }); }
+        finally { forget(); }
+      });
+    }
+    try {
+      if (!stdin || !stdout) throw unavailable();
+      const ready = new Promise<void>((ok, fail) => {
+        const timer = setTimeout(() => fail(unavailable()), 45_000);
+        const read = () => {
+          const marker = stdout.read(3) as Buffer | null;
+          if (!marker) return;
+          stdout.off('readable', read);
+          if (marker.toString() !== 'OK\n') { fail(unavailable()); return; }
+          try {
+            const bridges = bridgeFactory(vm, host + '/sandbox.py', id);
+            cleanup.push(bridges.close);
+            link = o.connect(bridges.nextBridge);
+            cleanup.push(link.onState(state => {
+              if (state === 'open') { clearTimeout(timer); ok(); }
+              else if (state === 'closed') { fail(unavailable()); void close().catch(() => {}); }
+            }));
+            if (link.state === 'open') { clearTimeout(timer); ok(); }
+            else if (link.state === 'closed') fail(unavailable());
+          } catch { fail(unavailable()); }
+        };
+        cleanup.push(() => { clearTimeout(timer); stdout.off('readable', read); });
+        stdout.on('readable', read);
+        void proc.exited.then(() => { fail(unavailable()); void close().catch(() => {}); });
+      });
+      stdin.write(input);
+      await ready;
+      if (!link || closing) throw unavailable();
+      const handle: SandboxHandle = {
+        link,
+        close,
+        async mount() {
+          if (closing) throw fault('SESSION_CLOSED', '沙箱已关闭');
+          throw fault('UNSUPPORTED', '浏览器沙箱不支持额外挂载');
+        },
+      };
+      return handle;
+    } catch (err) {
+      await close().catch(() => {});
+      throw err;
+    }
+  } catch (err) {
+    await removeDataDir();
+    throw err;
+  }
+}
+
 export function createSandboxHost(options: SandboxOptions): SandboxHost {
   const live = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
+  const browserLive = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   return {
     async open(spec) {
       const key = JSON.stringify([spec.namespaceId, spec.key]);
@@ -349,6 +475,22 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost {
         throw err instanceof EngineFault ? err : unavailable();
       });
       live.set(key, { identity, handle });
+      return handle;
+    },
+    async openBrowser(spec) {
+      validateBrowserSpec(spec);
+      const identity = JSON.stringify([spec.namespaceId, spec.netns, spec.dataDir]);
+      const prior = browserLive.get(spec.key);
+      if (prior) {
+        if (prior.identity !== identity) throw fault('CONFLICT', '浏览器沙箱配置已变化，请先关闭旧沙箱');
+        return prior.handle;
+      }
+      const forget = () => { if (browserLive.get(spec.key)?.handle === handle) browserLive.delete(spec.key); };
+      const handle = openBrowserSandbox(options, spec, forget).catch(err => {
+        forget();
+        throw err instanceof EngineFault ? err : unavailable();
+      });
+      browserLive.set(spec.key, { identity, handle });
       return handle;
     },
   };

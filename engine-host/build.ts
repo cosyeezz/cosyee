@@ -6,7 +6,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const transport = resolve(here, '../server/src/engine/transport/index.ts');
 const drivers = resolve(here, 'drivers.ts');
 
-/** Bundle the VM engine host (host.mjs, dependencies.json and sandbox Python scripts). */
+/** Bundle the VM engine host (host.mjs, browser-guest.mjs, dependencies.json and sandbox Python scripts). */
 export function buildHost(out: string) {
   return bundleHost(resolve(out), transport, drivers);
 }

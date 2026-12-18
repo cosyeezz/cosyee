@@ -3,6 +3,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -279,6 +280,109 @@ def launch(spec):
             os.close(net)
 
 
+def browser_key(value):
+    return (isinstance(value, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None)
+
+
+def validate_browser(spec):
+    if not isinstance(spec, dict):
+        raise ValueError()
+    key = spec.get("key")
+    uid, gid = spec.get("uid"), spec.get("gid")
+    if (not browser_key(key)
+            or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0
+            or not isinstance(gid, int) or isinstance(gid, bool) or gid <= 0
+            or 1001 <= uid <= 1253
+            or spec.get("netns") != f"/run/netns/browser-{key}"
+            or spec.get("dataDir") != f"/var/lib/cosyee/browser/{key}"):
+        raise ValueError()
+
+
+def browser_node():
+    for candidate in ("/usr/local/bin/node", "/opt/runtime/bin/node", "/usr/bin/node"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError()
+
+
+def browser_args(spec, base_dir, ipc, start_file, node):
+    validate_browser(spec)
+    args = [
+        "nsenter", f"--net={spec['netns']}",
+        "runuser", "-u", "browser", "--",
+        "bwrap", "--unshare-pid", "--unshare-uts", "--unshare-ipc", "--new-session",
+        "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/etc", "/etc",
+        "--ro-bind", "/opt", "/opt",
+        "--proc", "/proc", "--dev", "/dev",
+        "--tmpfs", "/tmp", "--tmpfs", "/run",
+        "--ro-bind", str(base_dir), "/engine",
+        "--bind", str(ipc), "/ipc",
+        "--bind", spec["dataDir"], "/home/browser",
+    ]
+    for d in ("bin", "sbin", "lib", "lib64"):
+        args.extend(["--symlink", "usr/" + d, "/" + d])
+    args.extend(["--ro-bind", str(start_file), "/start.json"])
+    for key, value in {
+        "HOME": "/home/browser", "USER": "browser", "LANG": "C.UTF-8",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+    }.items():
+        args.extend(["--setenv", key, value])
+    args.extend(["--chdir", "/home/browser", "--", str(node), "/engine/browser-guest.mjs"])
+    return args
+
+
+def launch_browser(spec):
+    validate_browser(spec)
+    uid, gid = spec["uid"], spec["gid"]
+    info = os.lstat(spec["dataDir"])
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError()
+    net = os.open(spec["netns"], os.O_RDONLY)
+    try:
+        if os.fstat(net).st_ino == os.stat("/proc/self/ns/net").st_ino:
+            raise ValueError()
+        ipc = run / "ipc"
+        ipc.mkdir(mode=0o700)
+        os.chown(ipc, uid, gid)
+        start = scratch / "start.json"
+        start.write_text(json.dumps({"type": "browser", "key": spec["key"], "uid": uid, "gid": gid}))
+        os.chmod(start, 0o644)
+        args = browser_args(spec, base, ipc, start, browser_node())
+        child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        try:
+            with socket.socket(socket.AF_UNIX) as conn:
+                for _ in range(500):
+                    if child.poll() is not None:
+                        raise RuntimeError()
+                    try:
+                        conn.connect(str(ipc / "host"))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        time.sleep(.02)
+                else:
+                    raise TimeoutError()
+                pid, peer_uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if peer_uid != uid or os.stat(f"/proc/{pid}/ns/net").st_ino != os.fstat(net).st_ino:
+                    raise ValueError()
+                (run / "owner").write_text(json.dumps(
+                    [pid, os.stat(f"/proc/{pid}/ns/mnt").st_ino, uid, gid]))
+                os.rename(ipc / "host", run / "host")
+                os.write(1, b"OK\n")
+            while child.poll() is None:
+                if select.select([0], [], [], .25)[0]:
+                    break
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    finally:
+        os.close(net)
+
+
 def bridge():
     owner = json.loads((run / "owner").read_text())
     with socket.socket(socket.AF_UNIX) as conn:
@@ -325,7 +429,11 @@ if __name__ == "__main__":
             run.mkdir()
             os.chmod(run, 0o711)
             try:
-                launch(json.loads(sys.stdin.buffer.readline(2**20)))
+                spec = json.loads(sys.stdin.buffer.readline(2**20))
+                if sys.argv[1] == "browser":
+                    launch_browser(spec)
+                else:
+                    launch(spec)
             finally:
                 shutil.rmtree(run)
     except Exception as error:

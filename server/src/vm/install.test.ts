@@ -156,4 +156,40 @@ describe('虚拟机 CLI 与宿主部署', () => {
       } finally { await complete.remove(); }
     } finally { await dir.remove(); }
   });
+
+  it('deployHost 可按需部署 browser-guest.mjs 并区分内容哈希', async () => {
+    const dir = await tempDir('cosyee-deploy-browser-');
+    const baseFiles = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'];
+    const files = [...baseFiles, 'browser-guest.mjs'];
+    const contents = files.map((file, i) => `browser-content-${i}-${file}`);
+    await Promise.all(files.map((file, i) => writeFile(join(dir.path, file), contents[i])));
+    try {
+      const vm = fakeVm(argv => {
+        if (argv[0] === 'test') return { code: 1 };
+        if (argv[0] === 'mktemp') return { code: 0, stdout: '/opt/engine/host.abcd1234\n' };
+        if (argv[0] === 'bash' && argv[2].startsWith('cat >')) return { code: 0 };
+        if (argv[0] === 'rm') return { code: 0 };
+        return { code: 0 };
+      });
+      const root = await deployHost(vm, dir.path, { browser: true });
+      const expected = '/opt/engine/host-' + sha(contents.map(sha).join(':'));
+      expect(root).toBe(expected);
+      expect(root).not.toBe('/opt/engine/host-' + sha(contents.slice(0, 4).map(sha).join(':')));
+      const uploads = vm.calls.filter(call => call.argv[0] === 'bash' && call.argv[2].startsWith('cat >'));
+      expect(uploads).toHaveLength(5);
+      expect(uploads.map(call => call.argv[4])).toEqual(files.map(file => `/opt/engine/host.abcd1234/${file}`));
+      expect(uploads.map(call => Buffer.from(call.input as Uint8Array).toString())).toEqual(contents);
+
+      const plainVm = fakeVm(argv => {
+        if (argv[0] === 'test') return { code: 1 };
+        if (argv[0] === 'mktemp') return { code: 0, stdout: '/opt/engine/host.abcd1234\n' };
+        if (argv[0] === 'bash' && argv[2].startsWith('cat >')) return { code: 0 };
+        return { code: 0 };
+      });
+      const plain = await deployHost(plainVm, dir.path);
+      expect(plain).toBe('/opt/engine/host-' + sha(contents.slice(0, 4).map(sha).join(':')));
+      expect(plainVm.calls.filter(call =>
+        call.argv[0] === 'bash' && call.argv[2].startsWith('cat >'))).toHaveLength(4);
+    } finally { await dir.remove(); }
+  });
 });

@@ -30,6 +30,7 @@ interface HarnessOptions {
     key: string; namespaceId: string; netns: string; dataDir: string;
   }, index: number) => SimGuestOptions);
   bindProfile1?: boolean;
+  onFailure?: (profileId: string) => unknown;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -41,6 +42,7 @@ function makeHarness(options: HarnessOptions = {}) {
   const sims: SimGuest[] = [];
   const idleCalls: IdleCall[] = [];
   const onFailure = vi.fn((_profileId: string) => {});
+  const failureHandler = options.onFailure ?? onFailure;
   sandbox.linkImpl = spec => {
     const extra = typeof options.guest === 'function' ? options.guest(spec, sims.length)
       : options.guest ?? {};
@@ -63,7 +65,7 @@ function makeHarness(options: HarnessOptions = {}) {
     return entry.cancel;
   });
   const manager = new VmBrowserManager({
-    profiles: () => profiles, vm, network, sandbox, egress, authorize, scheduleIdle, onFailure,
+    profiles: () => profiles, vm, network, sandbox, egress, authorize, scheduleIdle, onFailure: failureHandler,
   });
   if (options.bindProfile1 !== false) egress.set(PROFILE, NS);
   const activeIdle = () => idleCalls.filter(entry => !entry.cancelled);
@@ -187,7 +189,7 @@ describe('VmBrowserManager 启动条件与成功路径', () => {
     const changed = vi.fn();
     h.manager.onChange(changed);
     const session = await h.manager.open(PROFILE, userActor());
-    expect(order).toEqual(['vm.ensure', 'network.ensure', 'prepare', 'attach', 'verify', 'sandbox.open']);
+    expect(order).toEqual(['vm.ensure', 'network.ensure', 'prepare', 'sandbox.open', 'attach', 'verify']);
     expect(h.vm.ensureCalls).toBe(1);
     expect(h.network.ensureCalls).toEqual([NS]);
     expect(h.network.attachCalls).toEqual([{
@@ -247,12 +249,13 @@ describe('VmBrowserManager 启动失败清理', () => {
       .toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
     expect(h.network.attachCalls).toHaveLength(1);
     expect(h.network.closedLeases).toBe(1);
-    expect(h.sandbox.openCalls).toHaveLength(0);
+    expect(h.sandbox.openCalls).toHaveLength(1);
+    expect(h.sandbox.closeCalls).toBe(1);
     expect(removeCommands(h)).toHaveLength(1);
     expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
   });
 
-  it('身份网络核验失败时清理租约和网络，不打开沙箱', async () => {
+  it('身份网络核验失败时关闭沙箱并清理租约和网络', async () => {
     const h = makeHarness();
     h.vm.execImpl = async argv => {
       if (argv[0] === 'nsenter') return { code: 1, stdout: '', stderr: '' };
@@ -261,7 +264,8 @@ describe('VmBrowserManager 启动失败清理', () => {
     await expect(h.manager.open(PROFILE, userActor())).rejects
       .toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
     expect(h.network.closedLeases).toBe(1);
-    expect(h.sandbox.openCalls).toHaveLength(0);
+    expect(h.sandbox.openCalls).toHaveLength(1);
+    expect(h.sandbox.closeCalls).toBe(1);
     expect(removeCommands(h)).toHaveLength(1);
     expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
   });
@@ -272,7 +276,12 @@ describe('VmBrowserManager 启动失败清理', () => {
     await expect(attachFail.manager.open(PROFILE, userActor())).rejects
       .toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
     expect(attachFail.network.closedLeases).toBe(0);
-    expect(attachFail.sandbox.openCalls).toHaveLength(0);
+    expect(attachFail.network.attachCalls).toEqual([{
+      ...site, parentNetns: '/run/netns/ns-' + NS, allowDirect: false,
+    }]);
+    expect(attachFail.sandbox.openCalls).toHaveLength(1);
+    expect(attachFail.sandbox.closeCalls).toBe(1);
+    expect(attachFail.sims[0].stopCalls).toBe(1);
     expect(removeCommands(attachFail)).toHaveLength(1);
     expect(await attachFail.manager.byProfiles([PROFILE])).toEqual([]);
 
@@ -311,7 +320,8 @@ describe('VmBrowserManager 启动失败清理', () => {
     sandboxFail.sandbox.openImpl = async () => { throw fault('ENGINE_UNAVAILABLE', '沙箱失败'); };
     await expect(sandboxFail.manager.open(PROFILE, userActor())).rejects
       .toMatchObject({ error: { code: 'ENGINE_UNAVAILABLE' } });
-    expect(sandboxFail.network.closedLeases).toBe(1);
+    expect(sandboxFail.network.attachCalls).toHaveLength(0);
+    expect(sandboxFail.network.closedLeases).toBe(0);
     expect(sandboxFail.sandbox.closeCalls).toBe(0);
     expect(removeCommands(sandboxFail)).toHaveLength(1);
     expect(await sandboxFail.manager.byProfiles([PROFILE])).toEqual([]);
@@ -399,10 +409,11 @@ describe('VmBrowserManager 启动中改绑与状态变化', () => {
     expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
     expect((await h.manager.list())[0].tabs).toBe(0);
     const early = stage === 'vm.ensure' || stage === 'network.ensure';
+    const opened = !early;
     expect(h.network.closedLeases).toBe(early ? 0 : 1);
     expect(removeCommands(h)).toHaveLength(stage === 'vm.ensure' ? 0 : 1);
-    expect(h.sandbox.openCalls).toHaveLength(stage === 'browser.start' ? 1 : 0);
-    if (stage === 'browser.start') {
+    expect(h.sandbox.openCalls).toHaveLength(opened ? 1 : 0);
+    if (opened) {
       expect(h.sandbox.closeCalls).toBe(1);
       expect(h.sims[0].stopCalls).toBe(1);
     }
@@ -428,7 +439,7 @@ describe('VmBrowserManager 启动中改绑与状态变化', () => {
     await abortStartup('browser.start', 'blocked');
   });
 
-  it('打开沙箱后、启动页签前发生绑定变化时清理全部资源', async () => {
+  it('打开沙箱阶段、启动页签前发生绑定变化时清理全部资源', async () => {
     const gate = deferred<void>();
     const entered = deferred<void>();
     const h = makeHarness();
@@ -445,7 +456,7 @@ describe('VmBrowserManager 启动中改绑与状态变化', () => {
     gate.resolve();
     await rejection;
     expect(h.onFailure).toHaveBeenCalledTimes(1);
-    expect(h.network.closedLeases).toBe(1);
+    expect(h.network.closedLeases).toBe(0);
     expect(removeCommands(h)).toHaveLength(1);
     expect(h.sandbox.openCalls).toHaveLength(1);
     expect(h.sandbox.closeCalls).toBe(1);
@@ -474,7 +485,7 @@ describe('VmBrowserManager 启动中改绑与状态变化', () => {
       gate.resolve();
       await rejection;
       expect(h.onFailure).toHaveBeenCalledTimes(1);
-      expect(h.network.closedLeases).toBe(1);
+      expect(h.network.closedLeases).toBe(0);
       expect(removeCommands(h)).toHaveLength(1);
       expect(h.sandbox.openCalls).toHaveLength(1);
       expect(h.sandbox.closeCalls).toBe(1);
@@ -840,12 +851,13 @@ describe('VmBrowserManager 并发启动与停止', () => {
       const error = await settled;
       expect(error).toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
       const early = stage === 'vm.ensure' || stage === 'network.ensure';
-      expect(h.network.closedLeases).toBe(early ? 0 : 1);
+      const opened = !early;
+      expect(h.network.closedLeases).toBe(early || stage === 'openBrowser' ? 0 : 1);
       expect(removeCommands(h)).toHaveLength(stage === 'vm.ensure' ? 0 : 1);
-      expect(h.sandbox.openCalls).toHaveLength(stage === 'openBrowser' || stage === 'browser.start' ? 1 : 0);
-      expect(h.sandbox.closeCalls).toBe(stage === 'openBrowser' || stage === 'browser.start' ? 1 : 0);
+      expect(h.sandbox.openCalls).toHaveLength(opened ? 1 : 0);
+      expect(h.sandbox.closeCalls).toBe(opened ? 1 : 0);
       expect(h.sims.length === 0 ? 0 : h.sims[0].stopCalls)
-        .toBe(stage === 'openBrowser' || stage === 'browser.start' ? 1 : 0);
+        .toBe(opened ? 1 : 0);
       expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
     });
   }
@@ -1079,12 +1091,6 @@ describe('VmBrowserManager 独立复验整改：故障上报去重、retiring �
     const gate = deferred<void>();
     const entered = deferred<void>();
     const h = makeHarness();
-    const open = h.sandbox.openBrowser.bind(h.sandbox);
-    h.sandbox.openBrowser = async spec => {
-      entered.resolve();
-      await gate.promise;
-      return open(spec);
-    };
     let sandboxCloses = 0;
     h.sandbox.closeImpl = async () => {
       sandboxCloses++;
@@ -1093,6 +1099,8 @@ describe('VmBrowserManager 独立复验整改：故障上报去重、retiring �
     const attach = h.network.attachBrowser.bind(h.network);
     let leaseCloses = 0;
     h.network.attachBrowser = async spec => {
+      entered.resolve();
+      await gate.promise;
       const lease = await attach(spec);
       return {
         verified: lease.verified,
@@ -1162,7 +1170,7 @@ describe('VmBrowserManager 独立复验整改：故障上报去重、retiring �
 
   it('dispose 停止仍有资源的 retiring 实例并关闭沙箱、移除 netns', async () => {
     const h = await setupRetiringOnly();
-    expect(h.sandbox.closeCalls).toBe(1);
+    expect(h.sandbox.closeCalls).toBe(2);
     expect(removeCommands(h)).toHaveLength(0);
     expect(await h.manager.byProfiles([PROFILE])).toEqual([
       { profileId: PROFILE, label: LABEL, tabs: 0, effect: 'stop' },
@@ -1201,57 +1209,76 @@ describe('VmBrowserManager 独立复验整改：故障上报去重、retiring �
     ['返回被拒绝的 Promise', () => Promise.reject(new Error('回调异步失败'))],
   ] as const) {
     it(`onFailure ${kind} 时运行中故障仍完成清理且只上报一次`, async () => {
-      const h = makeHarness();
-      h.onFailure.mockImplementation(failure as unknown as (profileId: string) => void);
-      await h.manager.open(PROFILE, userActor());
-      h.egress.setInfo(PROFILE, { state: 'blocked' });
-      await until(async () => (await h.manager.byProfiles([PROFILE])).length === 0);
-      expect(h.onFailure).toHaveBeenCalledTimes(1);
-      expect(h.network.closedLeases).toBe(1);
-      expect(removeCommands(h)).toHaveLength(1);
-      expect(h.sandbox.closeCalls).toBe(1);
-      expect(h.sims[0].stopCalls).toBe(1);
-      for (let i = 0; i < 3; i++) {
-        h.egress.emit([PROFILE]);
-        h.network.setState(NS, 'fault');
-        h.vm.setStatus({ kind: 'wsl2', state: 'fault' });
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        let reports = 0;
+        const h = makeHarness({ onFailure: () => { reports++; return failure(); } });
+        await h.manager.open(PROFILE, userActor());
+        h.egress.setInfo(PROFILE, { state: 'blocked' });
+        await until(async () => (await h.manager.byProfiles([PROFILE])).length === 0);
+        expect(reports).toBe(1);
+        expect(h.network.closedLeases).toBe(1);
+        expect(removeCommands(h)).toHaveLength(1);
+        expect(h.sandbox.closeCalls).toBe(1);
+        expect(h.sims[0].stopCalls).toBe(1);
+        for (let i = 0; i < 3; i++) {
+          h.egress.emit([PROFILE]);
+          h.network.setState(NS, 'fault');
+          h.vm.setStatus({ kind: 'wsl2', state: 'fault' });
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(reports).toBe(1);
+        await h.manager.stop(PROFILE);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
+        expect(reports).toBe(1);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
       }
-      await new Promise(resolve => setTimeout(resolve, 20));
-      expect(h.onFailure).toHaveBeenCalledTimes(1);
-      await h.manager.stop(PROFILE);
-      expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
     });
 
     it(`onFailure ${kind} 时晚到清理失败仍记录去重并可重试停止`, async () => {
-      const gate = deferred<void>();
-      const entered = deferred<void>();
-      const h = makeHarness();
-      const open = h.sandbox.openBrowser.bind(h.sandbox);
-      h.sandbox.openBrowser = async spec => {
-        entered.resolve();
-        await gate.promise;
-        return open(spec);
-      };
-      h.onFailure.mockImplementation(failure as unknown as (profileId: string) => void);
-      const opening = h.manager.open(PROFILE, userActor());
-      const settled = opening.then(() => 'fulfilled' as const, error => error);
-      await entered.promise;
-      await h.manager.stop(PROFILE);
-      h.sandbox.closeImpl = async () => {
-        h.sandbox.closeImpl = undefined;
-        throw new Error('关闭失败');
-      };
-      gate.resolve();
-      expect(await settled).toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
-      await until(() => h.onFailure.mock.calls.length === 1);
-      expect(h.onFailure).toHaveBeenCalledTimes(1);
-      expect(await h.manager.byProfiles([PROFILE])).toEqual([
-        { profileId: PROFILE, label: LABEL, tabs: 0, effect: 'stop' },
-      ]);
-      await h.manager.stop(PROFILE);
-      expect(h.sandbox.closeCalls).toBe(2);
-      expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
-      expect(h.onFailure).toHaveBeenCalledTimes(1);
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const gate = deferred<void>();
+        const entered = deferred<void>();
+        let reports = 0;
+        const h = makeHarness({ onFailure: () => { reports++; return failure(); } });
+        const open = h.sandbox.openBrowser.bind(h.sandbox);
+        h.sandbox.openBrowser = async spec => {
+          entered.resolve();
+          await gate.promise;
+          return open(spec);
+        };
+        const opening = h.manager.open(PROFILE, userActor());
+        const settled = opening.then(() => 'fulfilled' as const, error => error);
+        await entered.promise;
+        await h.manager.stop(PROFILE);
+        h.sandbox.closeImpl = async () => {
+          h.sandbox.closeImpl = undefined;
+          throw new Error('关闭失败');
+        };
+        gate.resolve();
+        expect(await settled).toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
+        await until(() => reports === 1);
+        expect(reports).toBe(1);
+        expect(await h.manager.byProfiles([PROFILE])).toEqual([
+          { profileId: PROFILE, label: LABEL, tabs: 0, effect: 'stop' },
+        ]);
+        await h.manager.stop(PROFILE);
+        expect(h.sandbox.closeCalls).toBe(2);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
+        expect(reports).toBe(1);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
     });
   }
 });

@@ -36,6 +36,21 @@ describe('引擎宿主产物定位', () => {
     }
   });
 
+  it('打包态与开发态同时存在时优先打包态', async () => {
+    const root = await tempDir('cosyee-engine-host-');
+    try {
+      const pkg = join(root.path, 'apps', 'cosyee-server');
+      const bundled = join(pkg, 'engine-host');
+      const dev = join(root.path, 'dist', 'engine-host');
+      await makeBundle(bundled);
+      await makeBundle(dev);
+      const moduleUrl = pathToFileURL(join(pkg, 'server.mjs')).href;
+      expect(locateEngineHost(moduleUrl)).toBe(bundled);
+    } finally {
+      await root.remove();
+    }
+  });
+
   it('两种布局都缺失时报错并给出候选路径', async () => {
     const root = await tempDir('cosyee-engine-host-');
     try {

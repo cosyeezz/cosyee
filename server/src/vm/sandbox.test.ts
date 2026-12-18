@@ -1,12 +1,13 @@
 import { createServer, type AddressInfo } from 'node:net';
-import type { ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { lstat as fsLstat, link as hardlink, mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   fault, type AccountSite, type DriverProcess, type GuestInstall, type Link,
-  type NamespaceNetwork, type SandboxHandle, type VmHost,
+  type NamespaceNetwork, type SandboxHandle, type SandboxHost, type VmHost,
 } from '../engine/contract.ts';
 import { drvfs } from './paths.ts';
 import {
@@ -16,6 +17,19 @@ import type { IsolatedProject } from './readonly.ts';
 import { junction, memoryLink, tempDir, waitFor } from './testkit.ts';
 
 const isWindows = process.platform === 'win32';
+
+function findBash() {
+  if (!isWindows) return 'bash';
+  for (const [root, ...parts] of [
+    [process.env.ProgramFiles, 'Git'],
+    [process.env['ProgramFiles(x86)'], 'Git'],
+    [process.env.LOCALAPPDATA, 'Programs', 'Git'],
+  ] as const) {
+    if (!root) continue;
+    const candidate = join(root, ...parts, 'bin', 'bash.exe');
+    if (existsSync(candidate)) return candidate;
+  }
+}
 
 describe('bridgeFactory 可重拨桥接', () => {
   function fakeVm() {
@@ -178,11 +192,20 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     netnsByNamespace?: Record<string, string>;
     netnsInodes?: Record<string, string>;
     spec?: GuestInstall;
+    browserUid?: number;
+    browserGid?: number;
+    browserMode?: 'created' | 'existing';
+    browserPrepCode?: number;
+    browserPrepStdout?: string;
+    browserMarker?: string;
+    browserExit?: boolean;
+    browserGuest?: boolean;
   } = {}) {
     const root = await tempDir('cosyee-sandbox-');
     const bundle = join(root.path, 'bundle');
     await mkdir(bundle);
-    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'])
+    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py',
+      ...(options.browserGuest === false ? [] : ['browser-guest.mjs'])])
       await writeFile(join(bundle, file), `${file}-content`);
     const account = join(root.path, 'account');
     await mkdir(account);
@@ -194,6 +217,9 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     const execs: { argv: readonly string[]; input?: string | Uint8Array }[] = [];
     const startInputs: string[] = [];
     const startProcs: { stop: ReturnType<typeof vi.fn>; stdin: PassThrough; exited: boolean }[] = [];
+    const browserInputs: string[] = [];
+    const browserProcs: { stop: ReturnType<typeof vi.fn>; stdin: PassThrough; exited: boolean }[] = [];
+    const browserSpawns: string[][] = [];
     let networkState = options.networkState ?? 'ok';
     let mountCode = options.mountCode ?? 0;
     const linkPair = { current: undefined as { a: Link; b: Link } | undefined };
@@ -223,13 +249,25 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
         if (argv[0] === 'bash' && argv[2]?.startsWith('cat >')) return { code: 0, stdout: '', stderr: '' };
         if (argv[0] === 'bash' && argv[2]?.includes('ln -s ../wrapper.py')) return { code: 0, stdout: '', stderr: '' };
         if (argv[0] === 'rm') return { code: 0, stdout: '', stderr: '' };
+        if (argv[0] === 'sh' && argv.includes('browser-prep')) {
+          return {
+            code: options.browserPrepCode ?? 0,
+            stdout: options.browserPrepStdout ??
+              `${options.browserUid ?? 1000} ${options.browserGid ?? 1000} ${options.browserMode ?? 'created'}\n`,
+            stderr: '',
+          };
+        }
         if (argv[0] === 'unshare' && argv.includes('mount')) {
           return { code: mountCode, stdout: '', stderr: '' };
         }
         return { code: 0, stdout: '', stderr: '' };
       },
       spawn(argv) {
-        if (argv[0] === 'unshare' && argv.includes('start')) {
+        if (argv[0] === 'unshare' && (argv.includes('start') || argv.includes('browser'))) {
+          const browser = argv.includes('browser');
+          if (browser) browserSpawns.push([...argv]);
+          const inputs = browser ? browserInputs : startInputs;
+          const procs = browser ? browserProcs : startProcs;
           const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
           let resolveExit!: (result: { code: number | null; signal: NodeJS.Signals | null }) => void;
           const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(r => { resolveExit = r; });
@@ -243,8 +281,13 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
           stdin.on('data', chunk => {
             input += Buffer.from(chunk).toString();
             if (input.includes('\n')) {
-              startInputs.push(input);
-              setTimeout(() => { if (!stdout.destroyed) stdout.write(options.marker ?? 'OK\n'); }, 5);
+              inputs.push(input);
+              if (browser && options.browserExit) {
+                finish({ code: 1, signal: null });
+              } else {
+                const marker = browser ? options.browserMarker ?? 'OK\n' : options.marker ?? 'OK\n';
+                setTimeout(() => { if (!stdout.destroyed) stdout.write(marker); }, 5);
+              }
             }
           });
           stdin.on('finish', () => finish());
@@ -256,7 +299,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
             await exited;
           });
           const record = { stop, stdin, get exited() { return done; } };
-          startProcs.push(record);
+          procs.push(record);
           return {
             child: { stdin, stdout, stderr, pid: 4242 } as unknown as ChildProcess,
             pid: 4242, exited, stop,
@@ -296,7 +339,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       guestInstall: async type => { installTypes.push(type); return installSpec; },
       report: message => { reports.push(message); },
       isolate: options.isolate,
-    });
+    }) as SandboxHost & { openBrowser: NonNullable<SandboxHost['openBrowser']> };
     async function open(overrides: Partial<Parameters<typeof host.open>[0]> = {}) {
       const spec: Parameters<typeof host.open>[0] = {
         key: 'account-1', namespaceId: 'ns-1', type: 'fake',
@@ -316,6 +359,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     }
     return {
       root, bundle, account, project, vm, network, reports, execs, startInputs, startProcs, linkPair,
+      browserInputs, browserProcs, browserSpawns,
       connectCalls, installTypes, installSpec, host, open, ensureLink: () => linkPair.current!,
       setNetwork: (state: 'ok' | 'blocked') => { networkState = state; },
       setMountCode: (code: number) => { mountCode = code; },
@@ -741,6 +785,274 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       expect(statCalls.map(item => item.argv.at(-1)).sort()).toEqual(['/proc/4242/ns/net', '/run/netns/shared']);
     } finally {
       for (const handle of handles) await handle.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+
+  it('openBrowser 在副作用前拒绝非法参数', async () => {
+    const f = await fixture();
+    const key = 'b'.repeat(64);
+    const spec = {
+      key, namespaceId: 'ns-1',
+      netns: '/run/netns/browser-' + key,
+      dataDir: '/var/lib/cosyee/browser/' + key,
+    };
+    try {
+      for (const bad of [
+        null,
+        { ...spec, key: '' },
+        { ...spec, key: 'a/b' },
+        { ...spec, key: 'a'.repeat(129) },
+        { ...spec, netns: '/run/netns/browser-other' },
+        { ...spec, dataDir: '/var/lib/cosyee/browser/other' },
+        { ...spec, namespaceId: '' },
+        { ...spec, namespaceId: 'x'.repeat(257) },
+      ]) {
+        await expect(f.host.openBrowser(bad as never)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      }
+      expect(f.execs).toHaveLength(0);
+      expect(f.browserProcs).toHaveLength(0);
+      expect(f.connectCalls).toHaveLength(0);
+    } finally { await f.cleanup(); }
+  });
+
+  it('openBrowser 准备用户与 dataDir、部署 guest 并等待链路打开，关闭幂等且保留 dataDir', async () => {
+    const f = await fixture();
+    const key = 'c'.repeat(64);
+    const spec = {
+      key, namespaceId: 'ns-1',
+      netns: '/run/netns/browser-' + key,
+      dataDir: '/var/lib/cosyee/browser/' + key,
+    };
+    let handle: SandboxHandle | undefined;
+    try {
+      handle = await f.host.openBrowser(spec);
+      expect(handle.link.state).toBe('open');
+      await waitFor(() => f.browserInputs.length === 1);
+      expect(JSON.parse(f.browserInputs[0].trim())).toEqual({
+        key, netns: spec.netns, dataDir: spec.dataDir, uid: 1000, gid: 1000,
+      });
+      const prep = f.execs.find(entry => entry.argv[0] === 'sh' && entry.argv.includes('browser-prep'));
+      expect(prep).toBeTruthy();
+      expect(prep!.argv.at(-1)).toBe(spec.dataDir);
+      expect(prep!.argv[3]).toContain('id -u browser');
+      expect(prep!.argv[3]).toContain('useradd --system --no-create-home --home-dir /home/browser --shell /usr/sbin/nologin browser');
+      const uploads = f.execs.filter(entry => entry.argv[0] === 'bash' && entry.argv[2]?.startsWith('cat >'));
+      expect(uploads).toHaveLength(5);
+      expect(uploads.map(entry => entry.argv[4])).toEqual(expect.arrayContaining([
+        expect.stringMatching(/\/browser-guest\.mjs$/),
+      ]));
+      expect(f.browserSpawns).toHaveLength(1);
+      expect(f.browserSpawns[0].slice(0, 7)).toEqual([
+        'unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I',
+      ]);
+      expect(f.browserSpawns[0][7]).toMatch(/\/sandbox\.py$/);
+      expect(f.browserSpawns[0][8]).toBe('browser');
+      expect(f.browserSpawns[0][9]).toMatch(/^[0-9a-f-]{36}$/);
+      await expect(handle.mount([])).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+      const proc = f.browserProcs[0];
+      await handle.close();
+      expect(proc.stop).toHaveBeenCalledTimes(1);
+      expect(handle.link.state).toBe('closed');
+      await handle.close();
+      expect(proc.stop).toHaveBeenCalledTimes(1);
+      expect(f.execs.some(entry => entry.argv[0] === 'rm' && entry.argv.includes(spec.dataDir))).toBe(false);
+    } finally {
+      await handle?.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+
+  it('openBrowser 同 key 复用、identity 冲突、关闭后可重开', async () => {
+    const f = await fixture();
+    const key = 'd'.repeat(64);
+    const spec = {
+      key, namespaceId: 'ns-1',
+      netns: '/run/netns/browser-' + key,
+      dataDir: '/var/lib/cosyee/browser/' + key,
+    };
+    const handles: SandboxHandle[] = [];
+    try {
+      const [a, b] = await Promise.all([f.host.openBrowser(spec), f.host.openBrowser(spec)]);
+      expect(a).toBe(b);
+      handles.push(a);
+      expect(f.browserProcs).toHaveLength(1);
+      await expect(f.host.openBrowser({ ...spec, namespaceId: 'ns-2' }))
+        .rejects.toMatchObject({ code: 'CONFLICT' });
+      await a.close();
+      const c = await f.host.openBrowser(spec);
+      handles.push(c);
+      expect(c).not.toBe(a);
+      expect(f.browserProcs).toHaveLength(2);
+    } finally {
+      for (const handle of handles) await handle.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+
+  it('openBrowser 拒绝不合规 uid/gid、prepare 失败和异常输出，不部署或启动', async () => {
+    const key = 'f'.repeat(64);
+    const spec = {
+      key, namespaceId: 'ns-1',
+      netns: '/run/netns/browser-' + key,
+      dataDir: '/var/lib/cosyee/browser/' + key,
+    };
+    const cases = [
+      ['uid=0', { browserUid: 0 }],
+      ['uid=1001', { browserUid: 1001 }],
+      ['uid=1253', { browserUid: 1253 }],
+      ['gid=0', { browserGid: 0 }],
+      ['prepare failed', { browserPrepCode: 1 }],
+      ['malformed output', { browserPrepStdout: 'bad\n' }],
+    ] as const;
+    for (const [name, options] of cases) {
+      const f = await fixture(options);
+      try {
+        await expect(f.host.openBrowser(spec), name).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+        expect(f.browserProcs, name).toHaveLength(0);
+        expect(f.execs.some(entry => entry.argv[0] === 'bash' && entry.argv[2]?.startsWith('cat >')), name).toBe(false);
+      } finally { await f.cleanup(); }
+    }
+  });
+
+  it('openBrowser 失败时按是否新建 dataDir 清理并遗忘，未就绪或提前退出也清理', async () => {
+    const key = 'e'.repeat(64);
+    const spec = {
+      key, namespaceId: 'ns-1',
+      netns: '/run/netns/browser-' + key,
+      dataDir: '/var/lib/cosyee/browser/' + key,
+    };
+    const createdOptions = { browserMarker: 'NO\n' };
+    const created = await fixture(createdOptions);
+    let createdHandle: SandboxHandle | undefined;
+    try {
+      await expect(created.host.openBrowser(spec)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(created.execs.some(entry => entry.argv[0] === 'rm' && entry.argv.includes(spec.dataDir))).toBe(true);
+      expect(created.browserProcs[0].stop).toHaveBeenCalledTimes(1);
+      createdOptions.browserMarker = 'OK\n';
+      createdHandle = await created.host.openBrowser(spec);
+      expect(created.browserProcs).toHaveLength(2);
+    } finally {
+      await createdHandle?.close().catch(() => {});
+      await created.cleanup();
+    }
+    const existingOptions: { browserMode: 'existing'; browserMarker: string } = {
+      browserMode: 'existing', browserMarker: 'NO\n',
+    };
+    const existing = await fixture(existingOptions);
+    let existingHandle: SandboxHandle | undefined;
+    try {
+      await expect(existing.host.openBrowser(spec)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(existing.execs.some(entry => entry.argv[0] === 'rm' && entry.argv.includes(spec.dataDir))).toBe(false);
+      existingOptions.browserMarker = 'OK\n';
+      existingHandle = await existing.host.openBrowser(spec);
+      expect(existing.browserProcs).toHaveLength(2);
+    } finally {
+      await existingHandle?.close().catch(() => {});
+      await existing.cleanup();
+    }
+    const broken = await fixture({ browserGuest: false });
+    try {
+      await expect(broken.host.openBrowser(spec)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(broken.execs.some(entry => entry.argv[0] === 'rm' && entry.argv.includes(spec.dataDir))).toBe(true);
+      expect(broken.browserProcs).toHaveLength(0);
+    } finally { await broken.cleanup(); }
+    const exitedOptions = { browserExit: true };
+    const exited = await fixture(exitedOptions);
+    let exitedHandle: SandboxHandle | undefined;
+    try {
+      await expect(exited.host.openBrowser(spec)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(exited.browserProcs).toHaveLength(1);
+      expect(exited.browserProcs[0].stop).toHaveBeenCalledTimes(1);
+      expect(exited.execs.some(entry => entry.argv[0] === 'rm' && entry.argv.includes(spec.dataDir))).toBe(true);
+      exitedOptions.browserExit = false;
+      exitedHandle = await exited.host.openBrowser(spec);
+      expect(exited.browserProcs).toHaveLength(2);
+    } finally {
+      await exitedHandle?.close().catch(() => {});
+      await exited.cleanup();
+    }
+    const down = await fixture({ ensureError: new Error('down') });
+    try {
+      await expect(down.host.openBrowser(spec)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(down.execs).toHaveLength(0);
+    } finally { await down.cleanup(); }
+  });
+
+  it('prepareBrowser 脚本拒绝非法 uid/gid 与符号链接 dataDir', async () => {
+    const f = await fixture();
+    let handle: SandboxHandle | undefined;
+    try {
+      const key = 'a'.repeat(64);
+      const spec = {
+        key, namespaceId: 'ns-1',
+        netns: '/run/netns/browser-' + key,
+        dataDir: '/var/lib/cosyee/browser/' + key,
+      };
+      handle = await f.host.openBrowser(spec);
+      await handle.close();
+      handle = undefined;
+      const prep = f.execs.find(entry => entry.argv[0] === 'sh' && entry.argv.includes('browser-prep'));
+      expect(prep).toBeTruthy();
+      const script = prep!.argv[3];
+      const bash = findBash();
+      if (bash) {
+        const temp = join(f.root.path, 'prepare-browser');
+        await mkdir(temp);
+        await writeFile(join(temp, 'prepare.sh'), script.replaceAll('\r\n', '\n'));
+        const wrapper = [
+          'id() {',
+          '  if [ "$1" = "-u" ]; then printf \'%s\\n\' "$FAKE_UID"; else printf \'%s\\n\' "$FAKE_GID"; fi',
+          '}',
+          'useradd() { :; }',
+          'install() { :; }',
+          'chown() { :; }',
+          'chmod() { :; }',
+          'script=$1; shift',
+          '. "./$script"',
+        ].join('\n') + '\n';
+        const run = (uid: number, gid: number, dataDir: string) => spawnSync(
+          bash,
+          ['-c', wrapper, 'bash', 'prepare.sh', dataDir.replaceAll('\\', '/')],
+          {
+            cwd: temp, encoding: 'utf8', timeout: 30_000, windowsHide: true,
+            env: { ...process.env, FAKE_UID: String(uid), FAKE_GID: String(gid) },
+          },
+        );
+        for (const [name, uid, gid] of [
+          ['uid=0', 0, 1000],
+          ['uid=1001', 1001, 1000],
+          ['uid=1253', 1253, 1000],
+          ['gid=0', 1000, 0],
+        ] as const) {
+          const result = run(uid, gid, join(temp, 'not-created'));
+          expect(result.error, name).toBeUndefined();
+          expect(result.status, name + ': ' + result.stderr).toBeGreaterThan(0);
+          expect(result.stdout, name).toBe('');
+        }
+        const target = join(temp, 'real-dir');
+        await mkdir(target);
+        const linked = join(temp, 'linked-dir');
+        const removeLink = await junction(target, linked);
+        try {
+          const result = run(1000, 1000, linked);
+          expect(result.error, 'symlink').toBeUndefined();
+          expect(result.status, 'symlink: ' + result.stderr).toBeGreaterThan(0);
+          expect(result.stdout, 'symlink').toBe('');
+        } finally {
+          await removeLink();
+        }
+        const ok = run(1000, 1000, join(temp, 'fresh-dir'));
+        expect(ok.error, 'accept').toBeUndefined();
+        expect(ok.status, ok.stderr).toBe(0);
+        expect(ok.stdout.trim(), ok.stderr).toBe('1000 1000 created');
+      }
+      expect(script).toContain('test "$uid" -ne 0');
+      expect(script).toContain('if test "$uid" -ge 1001 && test "$uid" -le 1253; then exit 1; fi');
+      expect(script).toContain('test "$gid" -ne 0');
+      expect(script).toContain('if test -L "$dir"; then exit 1; fi');
+    } finally {
+      await handle?.close().catch(() => {});
       await f.cleanup();
     }
   });

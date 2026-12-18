@@ -30,6 +30,7 @@ export function dependencies(meta: Metafile) {
  */
 export async function bundleHost(out: string, transport: string, drivers: Record<string, string> | string) {
   const quote = (path: string) => JSON.stringify(resolve(path));
+  const banner = { js: "import { createRequire as __cosyeeCreateRequire } from 'node:module'; const require = __cosyeeCreateRequire(import.meta.url);" };
   const entry = typeof drivers === 'string'
     ? [
         'import { serve } from "./host.ts"',
@@ -50,11 +51,18 @@ export async function bundleHost(out: string, transport: string, drivers: Record
     absWorkingDir: dirname(here), stdin: { contents: entry, resolveDir: here },
     bundle: true, platform: 'node', format: 'esm', target: 'node24', write: false,
     metafile: true, logLevel: 'silent', external: ['bufferutil', 'utf-8-validate'],
-    banner: { js: "import { createRequire as __cosyeeCreateRequire } from 'node:module'; const require = __cosyeeCreateRequire(import.meta.url);" },
+    banner,
   });
-  const manifest = dependencies(result.metafile);
+  const browserGuest = await build({
+    absWorkingDir: dirname(here), entryPoints: [join(here, 'browser-guest.ts')],
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', write: false,
+    metafile: true, logLevel: 'silent', external: ['bufferutil', 'utf-8-validate'],
+    banner,
+  });
+  const manifest = [...new Set([...dependencies(result.metafile), ...dependencies(browserGuest.metafile)])].sort();
   await mkdir(out, { recursive: true });
   await writeFile(join(out, 'host.mjs'), result.outputFiles[0].contents);
+  await writeFile(join(out, 'browser-guest.mjs'), browserGuest.outputFiles[0].contents);
   await writeFile(join(out, 'dependencies.json'), JSON.stringify(manifest, null, 2));
   for (const file of ['sandbox.py', 'guard.py', 'wrapper.py'])
     await copyFile(join(here, file), join(out, file));
