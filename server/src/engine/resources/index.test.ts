@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -515,5 +515,84 @@ describe('外部 MCP 与位置', () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe('外部 MCP 命令解析', () => {
+  const tool = 'engine-mcp-test-tool';
+
+  async function installTool() {
+    const bin = path.join(root, 'bin');
+    await mkdir(bin, { recursive: true });
+    const file = path.join(bin, process.platform === 'win32' ? `${tool}.cmd` : tool);
+    await writeFile(file, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\n');
+    if (process.platform !== 'win32') await chmod(file, 0o755);
+    const pathEnv: NodeJS.ProcessEnv = process.platform === 'win32'
+      ? { PATH: bin, PATHEXT: '.cmd' }
+      : { PATH: bin };
+    return { file, pathEnv };
+  }
+
+  it('宿主放置时解析用户、项目、.mcp.json 与会话策略的裸命令，VM 放置保持裸命令', async () => {
+    const { file, pathEnv } = await installTool();
+    const rr = resolver({ env: { TOOL: tool }, pathEnv });
+    await json(path.join(configDir, '.claude.json'), {
+      mcpServers: {
+        user: { command: '${TOOL}', args: ['--x'] },
+        userBare: { command: tool },
+      },
+      projects: {
+        [cwd]: { mcpServers: { local: { command: tool } } },
+      },
+    });
+    await json(path.join(cwd, '.mcp.json'), {
+      mcpServers: { file: { command: tool } },
+    });
+    request.policy = { mcp: { add: [
+      { name: 'session', transport: 'stdio', command: tool },
+      { name: 'web', transport: 'http', url: 'https://invalid.local/mcp' },
+    ] } };
+    const host = (await rr.resolve(request)).resources.mcp;
+    expect(host.map(spec => spec.name)).toEqual(['user', 'userBare', 'file', 'local', 'session', 'web']);
+    for (const spec of host) {
+      if (spec.transport === 'stdio') expect(spec.command).toBe(file);
+    }
+    expect(host.find(spec => spec.name === 'user')).toMatchObject({ args: ['--x'] });
+    expect(host.find(spec => spec.name === 'web')).toEqual({
+      name: 'web', transport: 'http', url: 'https://invalid.local/mcp',
+    });
+
+    const vm = { ...request, paths: { toGuest: () => '/shared', toHost: () => null } };
+    const guest = (await rr.resolve(vm)).resources.mcp;
+    expect(guest.map(spec => spec.name)).toEqual(host.map(spec => spec.name));
+    for (const spec of guest) {
+      if (spec.transport === 'stdio') expect(spec.command).toBe(tool);
+    }
+  });
+
+  it('含 / 的相对命令按 cwd 解析，找不到的命令原样返回，会话策略同样处理', async () => {
+    const rr = resolver({ pathEnv: { PATH: path.join(root, 'empty-bin') } });
+    request.policy = { mcp: { add: [
+      { name: 'relative', transport: 'stdio', command: './tools/server' },
+      { name: 'missing', transport: 'stdio', command: 'no-such-engine-mcp-command' },
+    ] } };
+    const mcp = (await rr.resolve(request)).resources.mcp;
+    expect(mcp.find(spec => spec.name === 'relative')).toMatchObject({
+      transport: 'stdio', command: path.resolve(cwd, 'tools/server'),
+    });
+    expect(mcp.find(spec => spec.name === 'missing')).toMatchObject({
+      transport: 'stdio', command: 'no-such-engine-mcp-command',
+    });
+  });
+
+  it('未传 pathEnv 时默认使用 process.env 解析且不抛错', async () => {
+    const rr = resolver();
+    request.policy = { mcp: { add: [
+      { name: 'unknown', transport: 'stdio', command: 'cosyee-missing-mcp-command-for-default-env' },
+    ] } };
+    const mcp = (await rr.resolve(request)).resources.mcp;
+    expect(mcp).toEqual([
+      { name: 'unknown', transport: 'stdio', command: 'cosyee-missing-mcp-command-for-default-env' },
+    ]);
   });
 });

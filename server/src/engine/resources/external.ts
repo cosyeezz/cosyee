@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { EngineMcpInfo, McpServerSpec, ResourcePolicy } from '@cosyee/shared';
 import { pathKey } from '../../paths.js';
 import { fault, type DriverInventory, type ResourceRequest } from '../contract.js';
+import { resolveMcpCommand } from './command.js';
 import { object, readJson, type Json, type ResourceWatch } from './files.js';
 
 type Mcp = NonNullable<ResourcePolicy['mcp']>;
@@ -45,6 +46,7 @@ export function validateMcp(policy?: Mcp) {
 
 export async function externalServers(
   r: ResourceRequest, json: Json, policy: Mcp, env: NodeJS.ProcessEnv, watch: ResourceWatch,
+  pathEnv: NodeJS.ProcessEnv = process.env,
 ) {
   const servers = new Map<string, { source: Source; spec: McpServerSpec }>();
   const disabled = new Set<string>();
@@ -75,7 +77,10 @@ export async function externalServers(
     disabled.delete(spec.name);
   }
   for (const name of policy.remove ?? []) servers.delete(name);
-  const specs = [...servers.values()].filter(({ spec }) => !disabled.has(spec.name)).map(({ spec }) => spec);
+  const specs = [...servers.values()].filter(({ spec }) => !disabled.has(spec.name)).map(({ spec }) =>
+    spec.transport === 'stdio' && !r.paths
+      ? { ...spec, command: resolveMcpCommand(spec.command, r.cwd, pathEnv) }
+      : spec);
   return { servers, specs, disabled };
 }
 

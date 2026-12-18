@@ -1,12 +1,14 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, vi } from 'vitest';
-import { REQUIRED_CAPS, type EngineMessage, type EngineUsage, type HistoryPage, type HistoryQuery } from '@cosyee/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  REQUIRED_CAPS, type EngineEvent, type EngineMessage, type EngineUsage, type HistoryPage, type HistoryQuery,
+} from '@cosyee/shared';
 import { fault, type DriverEvent, type EngineAdapter, type NativeSessionRef } from '../contract.js';
 import { SessionEvents } from './events.js';
 import { fixture } from './fake-adapter.js';
-import type { Session } from './session.js';
+import { COMPACT_TIMEOUT_MS, type Session } from './session.js';
 import { createHostTestRegistry, createTestResources } from './testing.js';
 
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
@@ -587,4 +589,316 @@ it('engine.mcp 优先调用解析器合并清单，未提供时回退驱动上�
     const listed = await (await g.registry.get(g.type)).mcp({ cwd: g.cwd });
     expect(listed.map(m => m.name)).toEqual(['demo']);
   } finally { await g.dispose(); }
+});
+
+describe('压缩看门狗', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const compaction = (phase: 'running' | 'done' | 'failed', trigger: 'manual' | 'auto' = 'manual') =>
+    ({ kind: 'compaction' as const, data: { phase, trigger } });
+
+  async function flush() {
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+  }
+
+  async function eventsOf(s: Session) {
+    const target = s.stream.seq;
+    const events: EngineEvent[] = [];
+    if (!target) return events;
+    for await (const event of s.events({ epoch: s.stream.epoch, seq: 0 })) {
+      if (event.kind === 'snapshot') break;
+      events.push(event);
+      if (event.seq >= target) break;
+    }
+    return events;
+  }
+
+  async function compactions(s: Session) {
+    return (await eventsOf(s)).flatMap(event => event.kind === 'compaction' ? [event.data] : []);
+  }
+
+  it('压缩 running 后未满 5 分钟不触发，满 5 分钟只触发一次并中断当前回合', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      const turnId = s.state().turn!.turnId;
+      emit(compaction('running'));
+      vi.advanceTimersByTime(2 * 60_000);
+      emit(compaction('running'));
+      vi.advanceTimersByTime(2 * 60_000 + 59_000);
+      await flush();
+      expect(s.state().compaction?.phase).toBe('running');
+      expect(s.state().turn?.turnId).toBe(turnId);
+      expect((await compactions(s)).map(c => c.phase)).toEqual(['running', 'running']);
+
+      vi.advanceTimersByTime(1_000);
+      await flush();
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect(s.state().turn).toBeNull();
+      expect(s.state().lastTurn).toMatchObject({ turnId, outcome: 'interrupted' });
+      const failed = (await compactions(s)).filter(c => c.phase === 'failed');
+      expect(failed).toHaveLength(1);
+      expect(failed[0]).toMatchObject({ trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' } });
+
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS * 2);
+      await flush();
+      expect((await compactions(s)).filter(c => c.phase === 'failed')).toHaveLength(1);
+      expect((await eventsOf(s)).filter(event => event.kind === 'turn.end')).toHaveLength(1);
+    } finally {
+      await s.close().catch(() => {});
+      f.release('hold');
+      await f.dispose();
+    }
+  }));
+
+  it('done 与 failed 清除压缩计时，不再触发超时', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      const turnId = s.state().turn!.turnId;
+
+      emit(compaction('running'));
+      vi.advanceTimersByTime(60_000);
+      emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual', afterTokens: 4 } });
+      expect(s.state().compaction).toMatchObject({ phase: 'done', afterTokens: 4 });
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS * 2);
+      await flush();
+      expect(s.state().compaction?.phase).toBe('done');
+      expect(s.state().turn?.turnId).toBe(turnId);
+      expect((await compactions(s)).some(c => c.error?.code === 'TIMEOUT')).toBe(false);
+
+      emit(compaction('running'));
+      vi.advanceTimersByTime(60_000);
+      emit({ kind: 'compaction', data: {
+        phase: 'failed', trigger: 'manual', error: fault('INTERNAL', '驱动失败').error,
+      } });
+      expect(s.state().compaction).toMatchObject({ phase: 'failed', error: { code: 'INTERNAL', message: '驱动失败' } });
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS * 2);
+      await flush();
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', error: { code: 'INTERNAL', message: '驱动失败' },
+      });
+      expect(s.state().turn?.turnId).toBe(turnId);
+      expect((await compactions(s)).some(c => c.error?.code === 'TIMEOUT')).toBe(false);
+    } finally {
+      await s.close().catch(() => {});
+      f.release('hold');
+      await f.dispose();
+    }
+  }));
+
+  it('超时后的迟到终态被丢弃，状态保持 failed，新的 running 重新计时', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      const turnId = s.state().turn!.turnId;
+      emit(compaction('running'));
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      await flush();
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect(s.state().lastTurn).toMatchObject({ turnId, outcome: 'interrupted' });
+
+      emit(compaction('done'));
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect((await compactions(s)).map(c => c.phase)).toEqual(['running', 'failed']);
+
+      emit(compaction('running', 'auto'));
+      expect(s.state().compaction).toMatchObject({ phase: 'running', trigger: 'auto' });
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS - 1);
+      await flush();
+      expect(s.state().compaction?.phase).toBe('running');
+      vi.advanceTimersByTime(1);
+      await flush();
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'auto', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect(s.state().turn).toBeNull();
+      expect(s.state().lastTurn).toMatchObject({ turnId, outcome: 'interrupted' });
+
+      emit({ kind: 'compaction', data: {
+        phase: 'failed', trigger: 'auto', error: fault('INTERNAL', '迟到失败').error,
+      } });
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'auto', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect((await compactions(s)).map(c => c.phase)).toEqual(['running', 'failed', 'running', 'failed']);
+    } finally {
+      await s.close().catch(() => {});
+      f.release('hold');
+      await f.dispose();
+    }
+  }));
+
+  it('超时前回合已切换时只发布 failed，不中断当前回合', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold-1' }]);
+      f.script([{ kind: 'gate', id: 'hold-2' }]);
+      await s.send(msg('one'));
+      const first = s.state().turn!.turnId;
+      emit(compaction('running'));
+      await s.send(msg('two'));
+      await s.interrupt();
+      await flush();
+      const second = s.state().turn?.turnId;
+      expect(second).toBeTruthy();
+      expect(second).not.toBe(first);
+
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      await flush();
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect(s.state().turn?.turnId).toBe(second);
+      expect(s.state().lastTurn).toMatchObject({ turnId: first, outcome: 'interrupted' });
+      expect((await eventsOf(s)).filter(event => event.kind === 'turn.end')).toHaveLength(1);
+    } finally {
+      await s.interrupt().catch(() => {});
+      f.release('hold-1');
+      f.release('hold-2');
+      await s.close().catch(() => {});
+      await f.dispose();
+    }
+  }));
+
+  it('回合结束不清除压缩计时，无当前回合时超时只发布 failed', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      const turnId = s.state().turn!.turnId;
+      emit(compaction('running'));
+      await s.interrupt();
+      await flush();
+      expect(s.state().turn).toBeNull();
+
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      await flush();
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect(s.state().lastTurn).toMatchObject({ turnId, outcome: 'interrupted' });
+      expect((await eventsOf(s)).filter(event => event.kind === 'turn.end')).toHaveLength(1);
+    } finally {
+      await s.close().catch(() => {});
+      f.release('hold');
+      await f.dispose();
+    }
+  }));
+
+  it('stop 与 close 清除压缩计时，之后不再触发', () => persisted(async (database) => {
+    const stopped = await recordingFixture(database);
+    try {
+      stopped.f.script([{ kind: 'gate', id: 'hold' }]);
+      await stopped.s.send(msg('one'));
+      stopped.emit(compaction('running'));
+      await stopped.s.stop();
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS * 2);
+      await flush();
+      expect(stopped.s.state().compaction?.phase).toBe('running');
+      expect((await compactions(stopped.s)).filter(c => c.phase === 'failed')).toHaveLength(0);
+    } finally {
+      stopped.f.release('hold');
+      await stopped.s.close().catch(() => {});
+      await stopped.f.dispose();
+    }
+
+    const closed = await recordingFixture(database);
+    try {
+      closed.f.script([{ kind: 'gate', id: 'hold' }]);
+      await closed.s.send(msg('one'));
+      closed.emit(compaction('running'));
+      await closed.s.close();
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS * 2);
+      await flush();
+      expect(closed.s.state().compaction?.phase).toBe('running');
+      expect((await compactions(closed.s)).filter(c => c.phase === 'failed')).toHaveLength(0);
+    } finally {
+      closed.f.release('hold');
+      await closed.f.dispose();
+    }
+  }));
+
+  it('超时中断当前回合后继续调度排队消息', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold-1' }]);
+      f.script([{ kind: 'gate', id: 'hold-2' }]);
+      await s.send(msg('one'));
+      const first = s.state().turn!.turnId;
+      await s.send(msg('two'));
+      expect(s.state().queue.map(q => q.messageId)).toEqual(['two']);
+      emit(compaction('running'));
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      await flush();
+
+      expect(s.state().compaction).toMatchObject({
+        phase: 'failed', trigger: 'manual', error: { code: 'TIMEOUT', message: '压缩超时' },
+      });
+      expect(s.state().lastTurn).toMatchObject({ turnId: first, outcome: 'interrupted' });
+      const second = s.state().turn?.turnId;
+      expect(second).toBeTruthy();
+      expect(second).not.toBe(first);
+      expect(s.state().queue).toEqual([]);
+      expect(f.lastRequest()?.messages.map(m => m.messageId)).toEqual(['two']);
+    } finally {
+      await s.interrupt().catch(() => {});
+      f.release('hold-1');
+      f.release('hold-2');
+      await s.close().catch(() => {});
+      await f.dispose();
+    }
+  }));
+
+  it('驱动直接 exit 清除压缩计时，之后不再触发', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      const interrupt = vi.spyOn(s.live!, 'interrupt');
+      emit(compaction('running'));
+      emit({ kind: 'exit', data: { reason: 'closed' } });
+      expect(s.state().turn).toBeNull();
+
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      await flush();
+      expect(s.state().compaction?.phase).toBe('running');
+      expect((await compactions(s)).filter(c => c.phase === 'failed')).toHaveLength(0);
+      expect(interrupt).not.toHaveBeenCalled();
+    } finally {
+      f.release('hold');
+      await s.close().catch(() => {});
+      await f.dispose();
+    }
+  }));
+
+  it('invalidate 清除压缩计时，之后不再触发', () => persisted(async (database) => {
+    const { f, s, emit } = await recordingFixture(database);
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      const interrupt = vi.spyOn(s.live!, 'interrupt');
+      emit(compaction('running'));
+      s.invalidate();
+
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      await flush();
+      expect(s.current.compaction?.phase).toBe('running');
+      expect(interrupt).not.toHaveBeenCalled();
+    } finally {
+      f.release('hold');
+      await s.close().catch(() => {});
+      await f.dispose();
+    }
+  }));
 });

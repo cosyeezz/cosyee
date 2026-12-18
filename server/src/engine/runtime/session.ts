@@ -7,10 +7,13 @@ import {
   fault, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
 } from '../contract.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
+import { CompactionWatchdog } from './compactionWatchdog.js';
 import { configure, invoke } from './operations.js';
 import { SessionEvents } from './events.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
+
+export { COMPACT_TIMEOUT_MS } from './compactionWatchdog.js';
 
 function nativeUserId(entry: unknown) {
   if (!entry || typeof entry !== 'object') return undefined;
@@ -39,6 +42,7 @@ export class Session implements EngineSession {
   private readonly steering = new Set<string>();
   private pending?: { turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean };
   private stopping = false;
+  private readonly compaction: CompactionWatchdog;
 
   constructor(readonly engine: LocalEngine, public record: RecordData) {
     this.registry = engine.registry;
@@ -50,6 +54,11 @@ export class Session implements EngineSession {
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
       queue: record.ephemeral ? [] : this.store.pending(this.sessionId),
     }, this.registry.options);
+    this.compaction = new CompactionWatchdog({
+      publish: (data) => this.stream.publish('compaction', data),
+      currentTurnId: () => this.current.turn?.turnId,
+      interrupt: (turnId) => { void this.interrupt({ turnId }).catch(() => {}); },
+    });
   }
 
   get store() { return this.registry.store; }
@@ -98,7 +107,7 @@ export class Session implements EngineSession {
     return this.stream.events(after, o?.signal);
   }
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
-  invalidate() { this.invalid = true; this.stream.finish(); }
+  invalidate() { this.invalid = true; this.compaction.reset(); this.stream.finish(); }
 
   private rememberRequests() {
     this.record.requests = this.current.requests;
@@ -158,6 +167,7 @@ export class Session implements EngineSession {
   }
 
   private exit(data: Extract<DriverEvent, { kind: 'exit' }>['data']) {
+    this.compaction.reset();
     if (!this.leave) return;
     const error = data.error ?? (data.reason === 'crashed' ? fault('ENGINE_UNAVAILABLE', '引擎进程意外退出').error : undefined);
     if (this.pending?.accepted) {
@@ -196,6 +206,10 @@ export class Session implements EngineSession {
       case 'exit': return this.exit(event.data);
       case 'turn.start': return this.startTurn(event.data, ts);
       case 'turn.end': return this.end(event.data, ts);
+      case 'compaction':
+        if (event.data.phase === 'running') this.compaction.running(event.data.trigger);
+        else if (!this.compaction.terminal()) return;
+        break;
       case 'steer.consumed': {
         const item = this.current.queue.find((q) => q.messageId === event.data.messageId);
         if (item && this.current.turn && this.steering.delete(item.messageId)) {
@@ -486,6 +500,7 @@ export class Session implements EngineSession {
     this.serial(() => invoke(this, cap, op, payload))) as EngineSession['invoke'];
 
   async stop(o?: { drain?: boolean }) {
+    this.compaction.reset();
     this.stopping = true;
     try {
       if (this.live) await this.live.close(o);

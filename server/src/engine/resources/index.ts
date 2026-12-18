@@ -31,6 +31,8 @@ export interface ResourceOptions {
   basePrompt?: (r: ResourceRequest) => string | Promise<string>;
   /** 只展开宿主显式提供的 MCP 环境变量。 */
   env?: NodeJS.ProcessEnv;
+  /** 解析外部 MCP 裸命令用的宿主完整环境，默认 process.env。 */
+  pathEnv?: NodeJS.ProcessEnv;
   policyStore?: Pick<ResourceResolver, 'policy' | 'setPolicy'>;
 }
 
@@ -179,7 +181,8 @@ export class EngineResourceResolver implements ResourceResolver {
   async mcp(r: ResourceRequest, seen: DriverInventory | null = null) {
     const policy = await this.effective(r);
     const json = await this.account(r, this.roots(r).file);
-    const external = await externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes);
+    const pathEnv = this.options.pathEnv ?? process.env;
+    const external = await externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes, pathEnv);
     const ids = this.bridge(r, policy).filter(t => toolAllowed(policy.tools, bridgeId(t.name), t.category))
       .map(t => bridgeId(t.name));
     return mcpInventory(external, ids, seen);
@@ -193,7 +196,7 @@ export class EngineResourceResolver implements ResourceResolver {
     const settings = noSkills(r) ? {} : this.options.skillSettings?.() ?? {};
     const [entries, external, base] = await Promise.all([
       noSkills(r) ? [] : this.discover(r, roots, json, policy.defaults, settings),
-      externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes),
+      externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes, this.options.pathEnv ?? process.env),
       this.options.basePrompt?.(r),
     ]);
     const skills: ResolvedSkill[] = [];
