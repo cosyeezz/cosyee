@@ -1,0 +1,169 @@
+import { randomBytes } from 'node:crypto';
+import { isIPv4 } from 'node:net';
+import { once } from 'node:events';
+import type { TopologyExit } from '@cosyee/shared';
+import { fault, type VmHost } from '../engine/contract.js';
+import { proxySpec, type ProxySpec } from './nodes.js';
+
+export interface Gateway {
+  exited: Promise<void>;
+  verify(): Promise<TopologyExit>;
+  stop(): Promise<void>;
+}
+
+export interface GatewayDriver {
+  create(): Promise<string>;
+  start(netns: string, proxy: ProxySpec): Promise<Gateway>;
+  remove(netns: string): Promise<void>;
+}
+
+export function gatewayConfig(proxy: ProxySpec) {
+  return {
+    mode: 'rule', 'log-level': 'silent', ipv6: false, 'allow-lan': false,
+    'find-process-mode': 'off', 'geo-auto-update': false,
+    tun: {
+      enable: true, device: 'tun0', stack: 'gvisor', mtu: 1500,
+      'auto-route': false, 'auto-redirect': false, 'auto-detect-interface': false,
+      'dns-hijack': ['any:53', 'tcp://any:53'],
+    },
+    dns: {
+      enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'use-hosts': false, 'use-system-hosts': false,
+      nameserver: ['https://1.1.1.1/dns-query#ONLY'],
+    },
+    proxies: [{ ...proxySpec(proxy), name: 'ONLY' }], rules: ['MATCH,ONLY'],
+  };
+}
+
+// 只有 fork 出的子进程进 netns。内核只把 TUN 的 FD 传回来，不在共享网络增删任何接口或规则。
+// 以空环境启动 mihomo，配置走 stdin → 内存。管理连接断开时关闭网关，非持久 TUN 同步消失。
+export const GATEWAY = String.raw`
+import base64, ctypes, fcntl, json, os, select, signal, socket, struct, subprocess as sp, sys, tempfile
+
+os.environ.clear()
+os.environ['PATH'] = '/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin'
+os.umask(0o077)
+config = json.loads(sys.stdin.readline())
+if b'v1.19.35 ' not in sp.check_output(['mihomo','-v']):
+    raise RuntimeError('mihomo version')
+target = sys.argv[1]
+if os.path.samefile(target, '/proc/self/ns/net'):
+    raise RuntimeError('root network')
+recv, send = socket.socketpair()
+child = os.fork()
+if not child:
+    recv.close()
+    try:
+        with open(target) as ns:
+            os.setns(ns.fileno(), os.CLONE_NEWNET)
+        if {name for _,name in socket.if_nameindex()} != {'lo'}:
+            raise RuntimeError('unexpected interfaces')
+        for name in ['default','all']:
+            with open('/proc/sys/net/ipv6/conf/'+name+'/disable_ipv6','w') as f:
+                f.write('1')
+        tun = os.open('/dev/net/tun', os.O_RDWR)
+        fcntl.ioctl(tun, 0x400454ca, struct.pack('16sH', b'tun0', 0x1001))
+        for cmd in ['link set lo up', 'addr add 198.18.0.1/30 dev tun0',
+                    'link set tun0 mtu 1500 up', 'route add default dev tun0']:
+            sp.run(['ip', *cmd.split()], check=True)
+        socket.send_fds(send, [b'x'], [tun])
+    finally:
+        os._exit(0)
+send.close()
+_, fds, _, _ = socket.recv_fds(recv, 1, 1)
+os.waitpid(child, 0)
+recv.close()
+fd, = fds
+config['tun']['file-descriptor'] = fd
+parent = os.getpid()
+def guard():
+    if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+        os._exit(1)
+with tempfile.TemporaryDirectory(prefix='egress-') as home:
+    os.chown(home, 65534, 65534)
+    env = dict(os.environ, HOME=home, CLASH_CONFIG_STRING=base64.b64encode(json.dumps(config).encode()).decode())
+    p = sp.Popen(['mihomo','-d',home], pass_fds=(fd,), env=env, user=65534, group=65534, extra_groups=[],
+                 stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, preexec_fn=guard)
+    os.close(fd)
+    try:
+        if p.poll() is None:
+            print('started', flush=True)
+        while p.poll() is None and not select.select([sys.stdin],[],[],0.25)[0]:
+            pass
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+`;
+
+const prefix = '/run/netns/';
+const blocked = () => fault('EGRESS_BLOCKED', '网关或出口未通过核验，已阻断网络');
+
+export function vmGateways(vm: VmHost): GatewayDriver {
+  async function command(argv: string[]) {
+    const r = await vm.exec(argv, { timeoutMs: 15_000 });
+    if (r.code !== 0) throw blocked();
+    return r.stdout;
+  }
+  return {
+    async create() {
+      await vm.ensure();
+      const name = 'ce-' + randomBytes(12).toString('hex');
+      await command(['ip', 'netns', 'add', name]);
+      return prefix + name;
+    },
+    async remove(netns) {
+      if (!/^\/run\/netns\/ce-[0-9a-f]{24}$/.test(netns)) throw blocked();
+      await command(['ip', 'netns', 'del', netns.slice(prefix.length)]);
+    },
+    async start(netns, proxy) {
+      const config = gatewayConfig(proxy);
+      const proc = vm.spawn(['/usr/bin/python3', '-I', '-u', '-c', GATEWAY, netns]);
+      const { stdin, stdout, stderr } = proc.child;
+      const exited = proc.exited.then(() => {}, () => {});
+      stderr?.resume();
+      stdin?.on('error', () => {});
+      async function stop() {
+        stdin?.end();
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([exited, new Promise<void>((_, reject) => {
+            timer = setTimeout(() => reject(blocked()), 5000);
+          })]);
+        } catch (e) {
+          // 超时不能只报错丢下仍在运行的网关：终止整个进程树并等 close 回收后再抛出。
+          try {
+            if (typeof proc.stop === 'function') await proc.stop({ graceMs: 500 });
+            else proc.child.kill();
+          } catch {
+            try { proc.child.kill(); } catch { /* 子进程可能已退出 */ }
+          }
+          await exited;
+          throw e;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      try {
+        if (!stdin || !stdout) throw blocked();
+        const ready = once(stdout, 'data', { signal: AbortSignal.timeout(10_000) });
+        stdin.write(JSON.stringify(config) + '\n');
+        if (!await Promise.race([ready, exited])) throw blocked();
+      } catch {
+        await stop();
+        throw blocked();
+      }
+      return {
+        exited, stop,
+        async verify() {
+          // 核验请求也必须进入工作负载所在的 netns，不能读取宿主代理环境。
+          const trace = await command(['nsenter', '--net=' + netns, '--', '/usr/bin/env', '-i',
+            '/usr/bin/curl', '-q', '-4', '-fsS', '--max-time', '10', '--retry', '1', '--retry-connrefused',
+            '--max-filesize', '4096', 'https://www.cloudflare.com/cdn-cgi/trace']);
+          const ip = /^ip=([0-9.]+)$/m.exec(trace)?.[1];
+          if (!ip || !isIPv4(ip)) throw blocked();
+          return { ip, country: /^loc=([A-Z]{2})$/m.exec(trace)?.[1], checkedAt: Date.now() };
+        },
+      };
+    },
+  };
+}

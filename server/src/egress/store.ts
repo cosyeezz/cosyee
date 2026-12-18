@@ -1,0 +1,129 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { topologyMemberKey, type TopologyBinding, type TopologyMember, type TopologyNamespace } from '@cosyee/shared';
+import { fault } from '../engine/contract.js';
+import { acquireLock, LockUnavailable } from './lock.js';
+import { label, maxNodes, proxySpec, subscriptionUrl, validId, type NodeEntry, type Subscription } from './nodes.js';
+
+export type Namespace = Pick<TopologyNamespace, 'id' | 'name' | 'nodeId'>;
+export interface Configuration {
+  version: number;
+  namespaces: Namespace[];
+  nodes: NodeEntry[];
+  subscriptions: Subscription[];
+  bindings: TopologyBinding[];
+}
+
+export function memberOf(m: TopologyMember): TopologyMember {
+  if (m.kind === 'account') {
+    validId(m.type);
+    label(m.accountId);
+    return { kind: 'account', type: m.type, accountId: m.accountId };
+  }
+  if (m.kind === 'browser') return { kind: 'browser', profileId: label(m.profileId) };
+  throw fault('INVALID_ARGUMENT', '未知的拓扑成员');
+}
+
+export function check(ok: unknown, message = '拓扑配置不合法'): asserts ok {
+  if (!ok) throw fault('INVALID_ARGUMENT', message);
+}
+
+function ids(rows: { id: string }[]) {
+  const set = new Set<string>();
+  for (const row of rows) {
+    validId(row.id);
+    check(!set.has(row.id), '标识重复');
+    set.add(row.id);
+  }
+  return set;
+}
+
+export function validate(c: Configuration) {
+  check(Number.isSafeInteger(c.version) && c.version >= 0);
+  check([c.namespaces, c.nodes, c.subscriptions, c.bindings].every(Array.isArray));
+  check(c.nodes.length <= maxNodes && c.subscriptions.length <= 256 && c.namespaces.length <= 256);
+  const nodes = ids(c.nodes);
+  const namespaces = ids(c.namespaces);
+  const subs = ids(c.subscriptions);
+  const members = new Set<string>();
+  for (const n of c.namespaces) {
+    label(n.name);
+    check(n.nodeId === null || nodes.has(n.nodeId), '节点不存在');
+  }
+  for (const b of c.bindings) {
+    const key = topologyMemberKey(memberOf(b));
+    check(!members.has(key) && namespaces.has(b.namespaceId));
+    members.add(key);
+  }
+  for (const node of c.nodes) {
+    label(node.name);
+    proxySpec(node.proxy);
+    check(['manual', 'subscription', 'imported'].includes(node.source));
+    check(node.subscriptionId === undefined || subs.has(node.subscriptionId));
+  }
+  for (const s of c.subscriptions) {
+    label(s.name);
+    if (s.url !== undefined) subscriptionUrl(s.url);
+    for (const n of [s.nodeCount, s.updatedAt, s.expiresAt, s.usedBytes, s.totalBytes]) {
+      check(n === undefined || Number.isSafeInteger(n) && n >= 0);
+    }
+  }
+}
+
+const maxBytes = 32 * 1024 * 1024;
+const ownTmpSuffix = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i;
+
+export class TopologyStore {
+  readonly file: string;
+  constructor(readonly home: string) {
+    this.file = path.join(home, 'network-topology.json');
+  }
+
+  async read(): Promise<Configuration> {
+    try {
+      if ((await stat(this.file)).size > maxBytes) throw new Error();
+      const data = JSON.parse(await readFile(this.file, 'utf8'));
+      validate(data);
+      return data;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { version: 0, namespaces: [], nodes: [], subscriptions: [], bindings: [] };
+      }
+      // 不能把读取失败当作空拓扑，否则所有绑定都会变成直连。
+      throw fault('EGRESS_BLOCKED', '网络拓扑无法读取，已阻止启动');
+    }
+  }
+
+  /** 先占写锁、复核版本、准备好完整文件，再让调用方排空使用者。 */
+  async write(next: Configuration, around: (commit: () => Promise<void>) => Promise<void> = commit => commit()) {
+    validate(next);
+    const data = JSON.stringify(next);
+    check(Buffer.byteLength(data) <= maxBytes, '拓扑配置过大');
+    await mkdir(this.home, { recursive: true, mode: 0o700 });
+    const lock = this.file + '.lock';
+    const handle = await acquireLock(lock, 'topology').catch(e => {
+      if (e instanceof LockUnavailable) throw fault('CONFLICT', '拓扑正在修改，请稍后刷新');
+      throw e;
+    });
+    let tmp: string | undefined;
+    try {
+      // 持锁后只清理强杀遗留的数据临时文件（<basename>.<标准 UUID>.tmp），
+      // 不删除锁或守卫的临时文件，也不碰无关文件。
+      const base = path.basename(this.file);
+      for (const name of await readdir(this.home)) {
+        if (name.startsWith(base) && ownTmpSuffix.test(name.slice(base.length))) {
+          await rm(path.join(this.home, name), { force: true }).catch(() => {});
+        }
+      }
+      if (next.version !== (await this.read()).version + 1) throw fault('CONFLICT', '拓扑版本已过期');
+      const file = this.file + '.' + randomUUID() + '.tmp';
+      tmp = file;
+      await writeFile(file, data, { flag: 'wx', mode: 0o600, flush: true });
+      await around(() => rename(file, this.file));
+    } finally {
+      if (tmp) await rm(tmp, { force: true }).catch(() => {});
+      await handle.release();
+    }
+  }
+}

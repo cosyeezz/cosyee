@@ -1,0 +1,419 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  TOPOLOGY_ROUTES, topologyMemberKey as key,
+  type AccountRef, type EgressInfo, type EngineAccountInfo, type EngineVmStatus,
+  type TopologyApply, type TopologyImpact, type TopologyMember, type TopologyMemberInfo, type TopologyNode,
+  type TopologyRequest, type TopologyView,
+} from '@cosyee/shared';
+import {
+  EngineFault, fault, type AccountGate, type BrowserEgress, type BrowserProfileLookup,
+  type EgressBindings, type EngineSessionLookup, type VmHost,
+} from '../engine/contract.js';
+import { plan } from './changes.js';
+import { vmGateways, type GatewayDriver } from './gateway.js';
+import { changedSpaces, NamespaceNetworks } from './network.js';
+import { legacySource, publicNode, publicSubscription, validId, type LegacySource } from './nodes.js';
+import { check, TopologyStore, type Configuration } from './store.js';
+import type { KiroMove, KiroPool } from './kiro.js';
+
+export interface TopologyAccount extends EngineAccountInfo {
+  groupLabel: string;
+  icon?: string;
+  locked?: string;
+  /** Claude 的 Kiro 账号和 Kiro CLI 都提供同一个实际分组 ID。 */
+  kiroId?: string;
+}
+export interface TopologyOptions {
+  machine: string;
+  home: string;
+  accounts(): Promise<TopologyAccount[]>;
+  sessions: EngineSessionLookup;
+  browsers: BrowserProfileLookup;
+  gate: AccountGate;
+  vm: VmHost;
+  subscriptionFetch: typeof fetch;
+  legacy?: LegacySource;
+  gateways?: GatewayDriver;
+  kiro?: KiroPool;
+  push?(event: { t: 'engine.topology'; view: TopologyView }): void;
+}
+
+interface Entry extends Awaited<ReturnType<typeof plan>> {
+  catalogId: string;
+  spaces: Set<string>;
+  stop: TopologyMember[];
+  migrations: Map<string, KiroMove>;
+  scope: string;
+  impact: TopologyImpact;
+  expires: number;
+  requestId: string;
+}
+type Account = Extract<TopologyMember, { kind: 'account' }>;
+const account = (m: TopologyMember): m is Account => m.kind === 'account';
+const browser = (m: TopologyMember): m is Extract<TopologyMember, { kind: 'browser' }> => m.kind === 'browser';
+
+function events<T>() {
+  const listeners = new Set<(items: T[]) => void>();
+  return {
+    on(cb: (items: T[]) => void) {
+      listeners.add(cb);
+      return () => { listeners.delete(cb); };
+    },
+    emit(items: T[]) {
+      if (items.length) for (const cb of listeners) {
+        try { cb(items); } catch { /* 监听者异常不能回滚已落盘的绑定 */ }
+      }
+    },
+  };
+}
+
+function digest(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+export class TopologyService {
+  readonly network: NamespaceNetworks;
+  readonly bindings: EgressBindings;
+  readonly browserEgress: BrowserEgress;
+  private readonly accountEvents = events<AccountRef>();
+  private readonly browserEvents = events<string>();
+  private readonly release: (() => void)[] = [];
+  private readonly tests = new Map<string, TopologyNode>();
+  private readonly previews = new Map<string, Entry>();
+  private bindingsByKey = new Map<string, string>();
+  private imported?: ReturnType<LegacySource['list']>;
+  private pending = false;
+  private dirty = false;
+  private closed = false;
+  private applying = false;
+  private testing = 0;
+
+  static async open(options: TopologyOptions) {
+    const store = new TopologyStore(options.home);
+    return new TopologyService(options, store, await store.read());
+  }
+
+  private constructor(private o: TopologyOptions, private store: TopologyStore, private config: Configuration) {
+    this.index();
+    this.network = new NamespaceNetworks(o.gateways ?? vmGateways(o.vm), () => this.config);
+    const lookup = (m: TopologyMember) => this.bindingsByKey.get(key(m)) ?? null;
+    const info = (id: string | null): EgressInfo => {
+      if (id === null) return { mode: 'direct', state: 'ok' };
+      const { name, state, reason } = this.network.view(id);
+      return { mode: 'proxy', label: name, state, reason };
+    };
+    this.bindings = {
+      namespaceOf: a => {
+        check(a.machine === o.machine, '请在账号所属机器查询出口');
+        return lookup({ kind: 'account', type: a.type, accountId: a.accountId });
+      },
+      info: a => info(this.bindings.namespaceOf(a)),
+      onChange: this.accountEvents.on,
+    };
+    this.browserEgress = {
+      namespaceOf: profileId => lookup({ kind: 'browser', profileId }),
+      info: id => info(this.browserEgress.namespaceOf(id)),
+      onChange: this.browserEvents.on,
+    };
+    this.release.push(
+      this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
+      o.vm.onState(s => {
+        if (s.state === 'stopped' || s.state === 'missing') this.network.reset();
+        this.changed();
+      }),
+      o.browsers.onChange(() => this.changed()),
+    );
+  }
+
+  private index() {
+    this.bindingsByKey = new Map(this.config.bindings.map(b => [key(b), b.namespaceId]));
+  }
+
+  private ref(m: Account): AccountRef {
+    return { machine: this.o.machine, type: m.type, accountId: m.accountId };
+  }
+
+  private notify(members: TopologyMember[]) {
+    this.accountEvents.emit(members.filter(account).map(m => this.ref(m)));
+    this.browserEvents.emit(members.filter(browser).map(m => m.profileId));
+    this.changed();
+  }
+
+  /** 同一轮进度、账号和状态变化合并推送。接线处的账号目录/会话变动也调用这里。 */
+  changed() {
+    if (!this.o.push || this.closed) return;
+    this.dirty = true;
+    if (this.pending) return;
+    this.pending = true;
+    queueMicrotask(async () => {
+      try {
+        while (this.dirty && !this.closed) {
+          this.dirty = false;
+          const view = await this.view();
+          if (!this.closed) this.o.push?.({ t: 'engine.topology', view });
+        }
+      } catch { /* 瞬时查询失败不影响已提交的绑定 */ }
+      finally { this.pending = false; }
+    });
+  }
+
+  invalidateLegacy() {
+    this.imported = undefined;
+    this.changed();
+  }
+
+  private async legacy() {
+    this.imported ??= (this.o.legacy ?? legacySource(this.o.home)).list().catch(() => {
+      this.imported = undefined;
+      return [];
+    });
+    const imported = new Set(this.config.subscriptions.map(s => s.legacyId));
+    return (await this.imported).filter(x => !imported.has(x.subscription.id));
+  }
+
+  private async catalog(vm: EngineVmStatus) {
+    const [accounts, profiles] = await Promise.all([this.o.accounts(), this.o.browsers.list()]);
+    const members: TopologyMemberInfo[] = [];
+    const groups = new Map<string, TopologyMemberInfo[]>();
+    const kiro = new Map<string, string>();
+    const unsupported = vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined;
+    for (const a of accounts) {
+      const { type, accountId, machine } = a.ref;
+      if (machine !== this.o.machine) continue;
+      const member: Account = { kind: 'account', type, accountId };
+      const info = {
+        member, label: a.label, groupLabel: a.groupLabel, icon: a.icon, locked: a.locked || unsupported,
+        namespaceId: this.bindings.namespaceOf(a.ref), active: 0,
+      };
+      if (a.kiroId) kiro.set(key(member), a.kiroId);
+      const login = a.loginId || (a.kiroId && 'kiro:' + a.kiroId);
+      if (login) {
+        const group = groups.get(login) ?? [];
+        group.push(info);
+        groups.set(login, group);
+      }
+      members.push(info);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const locked = group.find(m => m.locked)?.locked;
+      for (const m of group) {
+        m.linked = group.filter(other => m !== other).map(other => other.member);
+        m.locked ??= locked;
+      }
+    }
+    for (const { profileId, label, tabs } of profiles) {
+      members.push({
+        member: { kind: 'browser', profileId }, label, groupLabel: '浏览器', active: tabs,
+        namespaceId: this.browserEgress.namespaceOf(profileId), locked: unsupported,
+      });
+    }
+    return { members, kiro };
+  }
+
+  async view(): Promise<TopologyView> {
+    const vm = await this.o.vm.status();
+    const [{ members }, legacy] = await Promise.all([this.catalog(vm), this.legacy()]);
+    const refs = members.map(m => m.member).filter(account).map(a => this.ref(a));
+    const counts = new Map<string, number>();
+    if (refs.length) for (const s of await this.o.sessions.byAccounts(refs)) {
+      const k = key({ kind: 'account', type: s.type, accountId: s.accountId });
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    for (const m of members) {
+      m.namespaceId = this.bindingsByKey.get(key(m.member)) ?? null;
+      if (account(m.member)) m.active = counts.get(key(m.member)) ?? 0;
+    }
+    const c = this.config;
+    return {
+      machine: this.o.machine, version: c.version, vm, members,
+      namespaces: c.namespaces.map(n => this.network.view(n.id)),
+      nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
+      subscriptions: c.subscriptions.map(publicSubscription),
+      importable: { subscriptions: legacy.length, nodes: legacy.reduce((count, row) => count + row.nodes.length, 0) },
+    };
+  }
+
+  private version(request: TopologyRequest) {
+    check(request && Number.isSafeInteger(request.version) && Array.isArray(request.changes) &&
+      request.changes.length > 0 && request.changes.length <= 128, '无效的拓扑变更');
+    if (request.version !== this.config.version || this.applying) throw fault('CONFLICT', '拓扑已变化，请重新预览');
+  }
+
+  /** 不从客户端接收候选配置。只留有时限、数量受限的一次性快照，应用时不再次下载订阅。 */
+  private async prepare(request: TopologyRequest, previous?: Entry): Promise<Entry> {
+    this.version(request);
+    const { members, kiro } = await this.catalog(await this.o.vm.status());
+    const catalogId = digest([members.map(({ active, ...m }) => m), [...kiro]]);
+    const reuse = previous && previous.catalogId === catalogId;
+    const { next, moves, blocked } = reuse ? previous : await plan(this.config, request.changes, members, {
+      fetch: this.o.subscriptionFetch, legacy: await this.legacy(),
+    });
+    const spaces = changedSpaces(this.config, next);
+    const effects = new Map<string, 'stop' | 'reconnect'>();
+    const migrations = new Map<string, KiroMove>();
+    for (const move of moves) {
+      effects.set(key(move.member), 'stop');
+      const id = kiro.get(key(move.member));
+      if (id) migrations.set(id, { id, from: move.from, to: move.to });
+    }
+    const restart = new Set([...migrations.values()].flatMap(m => [m.from, m.to]));
+    for (const { member, namespaceId } of members) {
+      const k = key(member);
+      if (kiro.has(k) && restart.has(namespaceId)) effects.set(k, 'stop');
+      if (!effects.has(k) && namespaceId && spaces.has(namespaceId)) effects.set(k, 'reconnect');
+    }
+    const affected = members.map(m => m.member).filter(m => effects.has(key(m)));
+    const refs = affected.filter(account).map(a => this.ref(a));
+    const profiles = affected.filter(browser).map(m => m.profileId);
+    const [sessions, browsers] = await Promise.all([
+      refs.length ? this.o.sessions.byAccounts(refs) : [],
+      profiles.length ? this.o.browsers.byProfiles(profiles) : [],
+    ]);
+    const impact: TopologyImpact = {
+      token: randomUUID(), moves,
+      blocked: blocked || (migrations.size && !this.o.kiro ? 'Kiro 服务尚未就绪，无法安全移交凭据' : undefined),
+      sessions: sessions.map(({ sessionId, title, kind, type, accountId, running }) => ({
+        sessionId, title, kind, type, accountId, running,
+        effect: effects.get(key({ kind: 'account', type, accountId }))!,
+      })).sort((a, b) => a.sessionId.localeCompare(b.sessionId)),
+      browsers: browsers.map(({ profileId, label, tabs }) => ({
+        profileId, label, tabs, effect: effects.get(key({ kind: 'browser', profileId }))!,
+      })).sort((a, b) => a.profileId.localeCompare(b.profileId)),
+      warnings: next.namespaces.filter(n => !n.nodeId &&
+        (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
+        .map(n => n.name + ' 没有节点，成员将无法联网'),
+    };
+    const stop = affected.filter(m => effects.get(key(m)) === 'stop').sort((a, b) => key(a).localeCompare(key(b)));
+    const holders = stop.filter(account).map(m => this.o.gate.holders(this.ref(m)));
+    const scope = digest([{ ...impact, token: '' }, holders, stop, [...migrations]]);
+    this.version(request);
+    return {
+      next, moves, blocked, catalogId, spaces, stop, migrations, scope, impact,
+      expires: Date.now() + 120_000, requestId: digest([request.version, request.changes]),
+    };
+  }
+
+  async preview(request: TopologyRequest) {
+    const entry = await this.prepare(request);
+    for (const [token, old] of this.previews) if (old.expires <= Date.now()) this.previews.delete(token);
+    while (this.previews.size >= 8) this.previews.delete(this.previews.keys().next().value!);
+    this.previews.set(entry.impact.token, entry);
+    return structuredClone(entry.impact);
+  }
+
+  async apply(request: TopologyApply) {
+    this.version(request);
+    const preview = this.previews.get(request.token);
+    this.previews.delete(request.token);
+    if (!preview || preview.expires <= Date.now() || preview.requestId !== digest([request.version, request.changes])) {
+      throw fault('CONFLICT', '预览已失效，请重新预览');
+    }
+    const p = await this.prepare(request, preview);
+    if (p.scope !== preview.scope || p.catalogId !== preview.catalogId) {
+      this.previews.set(p.impact.token, p);
+      throw new ImpactConflict(p.impact);
+    }
+    check(!p.impact.blocked, '当前变更无法应用');
+    this.applying = true;
+    try {
+      await this.store.write(p.next, async commit => {
+        const refs = p.stop.filter(account).map(m => this.ref(m));
+        const apply = async () => {
+          for (const m of p.stop.filter(browser)) await this.o.browsers.stop(m.profileId);
+          const publish = async () => {
+            await commit();
+            const before = this.config;
+            this.config = p.next;
+            this.index();
+            this.previews.clear();
+            this.tests.clear();
+            const renamed = new Set(p.next.namespaces.filter(n =>
+              before.namespaces.some(old => old.id === n.id && old.name !== n.name)).map(n => n.id));
+            this.notify([...p.moves.map(m => m.member), ...p.next.bindings.filter(b =>
+              p.spaces.has(b.namespaceId) || renamed.has(b.namespaceId))]);
+          };
+          await this.network.switch(p.spaces, () => p.migrations.size ?
+            this.o.kiro!.transfer([...p.migrations.values()], publish) : publish());
+        };
+        // 固定顺序嵌套，最后一个账号也排空后才允许改变绑定。
+        const lock = (i: number): Promise<void> => i === refs.length ? apply() :
+          this.o.gate.exclusive(refs[i], '网络出口变更', () => lock(i + 1));
+        await lock(0);
+      });
+    } finally {
+      this.applying = false;
+    }
+    return this.view();
+  }
+
+  async test(nodeId: string) {
+    validId(nodeId);
+    const node = this.config.nodes.find(n => n.id === nodeId);
+    check(node, '节点不存在');
+    check(this.testing < 4 && this.tests.get(nodeId)?.state !== 'testing', '测速正在进行，请稍后重试');
+    const result = publicNode(node);
+    result.state = 'testing';
+    this.testing++;
+    this.tests.set(nodeId, result);
+    this.changed();
+    try {
+      Object.assign(result, await this.network.test(node.proxy));
+      result.state = 'ok';
+    } catch {
+      result.state = 'failed';
+      result.latencyMs = null;
+      result.error = '节点出口核验失败';
+    } finally {
+      result.checkedAt = Date.now();
+      this.testing--;
+      this.changed();
+    }
+    return result;
+  }
+
+  /** 第 2 步由已鉴权的 HTTP 路由调用。错误永远不回显请求、内部异常或外部服务的响应正文。 */
+  async handle(method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> {
+    try {
+      const routes = TOPOLOGY_ROUTES;
+      if (path === routes.view && method === 'GET') return { status: 200, body: await this.view() };
+      check(method === 'POST' && body && typeof body === 'object');
+      if (path === routes.preview) return { status: 200, body: await this.preview(body as TopologyRequest) };
+      if (path === routes.apply) return { status: 200, body: await this.apply(body as TopologyApply) };
+      if (path === routes.test) return { status: 200, body: await this.test((body as { nodeId: string }).nodeId) };
+      check(path === routes.vm);
+      const { action } = body as { action: string };
+      if (action === 'stop') await this.o.vm.stop();
+      else {
+        check(action === 'install' || action === 'start');
+        await this.o.vm.ensure({ onProgress: () => this.changed() });
+      }
+      return { status: 200, body: await this.o.vm.status() };
+    } catch (e) {
+      if (e instanceof EngineFault && e.code === 'CONFLICT') {
+        try {
+          const view = await this.view();
+          return { status: 409, body: { error: fault('CONFLICT', '拓扑或影响范围已变化，请重新确认').error,
+            view, impact: e instanceof ImpactConflict ? e.impact : undefined } };
+        } catch { /* 不透出查询错误 */ }
+      }
+      const bad = e instanceof EngineFault && e.code === 'INVALID_ARGUMENT';
+      return { status: bad ? 400 : 503, body: { error: bad ? fault('INVALID_ARGUMENT', '拓扑变更无效，请检查输入').error :
+        fault('ENGINE_UNAVAILABLE', '拓扑操作失败，请检查虚拟机、节点或订阅', { retryable: true }).error } };
+    }
+  }
+
+  async close() {
+    this.closed = true;
+    for (const fn of this.release) fn();
+    this.previews.clear();
+    await this.o.kiro?.close();
+    await this.network.close();
+  }
+}
+
+class ImpactConflict extends EngineFault {
+  constructor(readonly impact: TopologyImpact) {
+    super(fault('CONFLICT', '影响范围已变化，请重新确认').error);
+  }
+}

@@ -1,0 +1,389 @@
+import { PassThrough } from 'node:stream';
+import { describe, expect, it, vi } from 'vitest';
+import type { EgressInfo, TopologyExit } from '@cosyee/shared';
+import { EngineFault, type VmHost } from '../engine/contract.js';
+import { GATEWAY, gatewayConfig, vmGateways } from './gateway.js';
+import { changedSpaces, NamespaceNetworks } from './network.js';
+import type { Gateway, GatewayDriver } from './gateway.js';
+import type { NodeEntry, ProxySpec } from './nodes.js';
+import type { Configuration } from './store.js';
+
+const node = (id: string, port = 1080): NodeEntry => ({
+  id, name: '节点' + id, source: 'manual',
+  proxy: { type: 'socks5', server: '203.0.113.' + port, port, udp: true },
+});
+
+function config(ns: { id: string; nodeId: string | null }[], nodes = [node('n1'), node('n2', 1081)]): Configuration {
+  return {
+    version: 1, nodes, subscriptions: [], bindings: [],
+    namespaces: ns.map((n, i) => ({ id: n.id, name: '出口' + (i + 1), nodeId: n.nodeId })),
+  };
+}
+
+interface FakeGateway extends Gateway {
+  stopped: boolean;
+  crash(): void;
+  verify: ReturnType<typeof vi.fn>;
+  stop: ReturnType<typeof vi.fn>;
+}
+
+function fakeDriver(options: { verify?: (proxy: ProxySpec) => Promise<TopologyExit> } = {}) {
+  const starts: { netns: string; proxy: ProxySpec }[] = [];
+  const gateways: FakeGateway[] = [];
+  const removed: string[] = [];
+  const events: string[] = [];
+  let created = 0;
+  let failStart = false;
+  let verify = options.verify ?? (async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 100 }));
+  const driver: GatewayDriver = {
+    async create() {
+      created++;
+      events.push('create');
+      return `/run/netns/ce-${created.toString(16).padStart(24, '0')}`;
+    },
+    async start(netns, proxy) {
+      events.push('start');
+      if (failStart) throw new Error('start failed');
+      starts.push({ netns, proxy });
+      let resolveExit!: () => void;
+      const exited = new Promise<void>(resolve => { resolveExit = resolve; });
+      const gw: FakeGateway = {
+        exited, stopped: false,
+        crash() { resolveExit(); },
+        verify: vi.fn(async () => verify(proxy)),
+        stop: vi.fn(async () => { gw.stopped = true; events.push('stop'); resolveExit(); }),
+      };
+      gateways.push(gw);
+      return gw;
+    },
+    async remove(netns) {
+      events.push('remove');
+      removed.push(netns);
+    },
+  };
+  return {
+    driver, starts, gateways, removed, events,
+    setVerify(fn: (proxy: ProxySpec) => Promise<TopologyExit>) { verify = fn; },
+    setFailStart(value: boolean) { failStart = value; },
+  };
+}
+
+async function faultOf(fn: () => Promise<unknown>) {
+  try {
+    await fn();
+  } catch (e) {
+    expect(e).toBeInstanceOf(EngineFault);
+    return e as EngineFault;
+  }
+  throw new Error('预期失败但没有抛出');
+}
+
+describe('NamespaceNetworks', () => {
+  it('没有节点一律阻断，不创建网络命名空间', async () => {
+    const fake = fakeDriver();
+    let cfg = config([{ id: 'ns1', nodeId: null }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    expect(network.state('ns1')).toBe('blocked');
+    expect(network.view('ns1')).toMatchObject({ id: 'ns1', state: 'blocked', reason: '没有可用节点，已断网' });
+    const e = await faultOf(() => network.ensure('ns1'));
+    expect(e.code).toBe('EGRESS_BLOCKED');
+    expect(fake.events).toEqual([]);
+    cfg = config([{ id: 'ns0', nodeId: null }]);
+    expect(network.state('missing')).toBe('blocked');
+    await network.close();
+  });
+
+  it('有节点时进入命名空间启动网关并核验出口', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const states: EgressInfo['state'][] = [];
+    network.onState((id, state) => { expect(id).toBe('ns1'); states.push(state); });
+    expect(network.state('ns1')).toBe('idle');
+    const { netns } = await network.ensure('ns1');
+    expect(netns).toBe(fake.starts[0].netns);
+    expect(fake.starts[0].proxy).toEqual(cfg.nodes[0].proxy);
+    expect(network.state('ns1')).toBe('ok');
+    expect(network.view('ns1')).toMatchObject({ state: 'ok', exit: { ip: '198.51.100.1', country: 'US', checkedAt: 100 } });
+    expect(states).toEqual(['applying', 'ok']);
+    await network.close();
+    expect(fake.gateways[0].stopped).toBe(true);
+    expect(fake.removed).toEqual([netns]);
+    expect(network.state('ns1')).toBe('blocked');
+  });
+
+  it('出口核验失败时阻断并关闭网关，重试复用原命名空间', async () => {
+    const fake = fakeDriver({ verify: async () => { throw new Error('curl failed'); } });
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const e = await faultOf(() => network.ensure('ns1'));
+    expect(e.code).toBe('EGRESS_BLOCKED');
+    expect(network.state('ns1')).toBe('fault');
+    expect(network.view('ns1').reason).toBe('网关或节点故障，已断网');
+    expect(fake.gateways[0].stopped).toBe(true);
+    expect(fake.starts).toHaveLength(1);
+
+    fake.setVerify(async () => ({ ip: '198.51.100.2', country: 'JP', checkedAt: 200 }));
+    const { netns } = await network.ensure('ns1');
+    expect(netns).toBe(fake.starts[0].netns);
+    expect(fake.starts).toHaveLength(2);
+    expect(fake.starts[1].netns).toBe(netns);
+    expect(network.state('ns1')).toBe('ok');
+    await network.close();
+  });
+
+  it('网关启动失败时阻断并在关闭时清理命名空间', async () => {
+    const fake = fakeDriver();
+    fake.setFailStart(true);
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const e = await faultOf(() => network.ensure('ns1'));
+    expect(e.code).toBe('EGRESS_BLOCKED');
+    expect(network.state('ns1')).toBe('fault');
+    await network.close();
+    expect(fake.removed).toHaveLength(1);
+  });
+
+  it('同一 Namespace 换节点保留 netns、停旧网关并用新节点重连，状态不误报故障', async () => {
+    const fake = fakeDriver();
+    let cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const states: EgressInfo['state'][] = [];
+    network.onState((_id, state) => states.push(state));
+    const first = await network.ensure('ns1');
+    const oldGateway = fake.gateways[0];
+    let duringCommit: EgressInfo['state'] = 'idle';
+    cfg = config([{ id: 'ns1', nodeId: 'n2' }]);
+    await network.switch(new Set(['ns1']), async () => {
+      duringCommit = network.state('ns1');
+    });
+    expect(duringCommit).toBe('applying');
+    expect(oldGateway.stopped).toBe(true);
+    const again = await network.ensure('ns1');
+    expect(again.netns).toBe(first.netns);
+    expect(fake.starts).toHaveLength(2);
+    expect(fake.starts[1].netns).toBe(first.netns);
+    expect(fake.starts[1].proxy).toEqual(cfg.nodes[1].proxy);
+    expect(network.state('ns1')).toBe('ok');
+    expect(states).not.toContain('fault');
+    await network.close();
+  });
+
+  it('switch 提交失败时用旧配置恢复网关', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    await network.ensure('ns1');
+    await expect(network.switch(new Set(['ns1']), async () => { throw new Error('commit failed'); })).rejects.toThrow('commit failed');
+    await network.ensure('ns1');
+    expect(fake.starts).toHaveLength(2);
+    expect(fake.starts[1].proxy).toEqual(cfg.nodes[0].proxy);
+    expect(network.state('ns1')).toBe('ok');
+    await network.close();
+  });
+
+  it('switch 删除 Namespace 时释放 netns 句柄', async () => {
+    const fake = fakeDriver();
+    let cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const { netns } = await network.ensure('ns1');
+    cfg = config([]);
+    await network.switch(new Set(['ns1']), async () => {});
+    expect(fake.removed).toEqual([netns]);
+    expect(network.state('ns1')).toBe('blocked');
+    await network.close();
+  });
+
+  it('网关意外退出后标记故障，再次 ensure 会重建网关', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const { netns } = await network.ensure('ns1');
+    fake.gateways[0].crash();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(network.state('ns1')).toBe('fault');
+    expect(network.view('ns1').reason).toBe('网关或节点故障，已断网');
+    const retried = await network.ensure('ns1');
+    expect(retried.netns).toBe(netns);
+    expect(fake.starts).toHaveLength(2);
+    expect(network.state('ns1')).toBe('ok');
+    await network.close();
+  });
+
+  it('网关退出后立即 ensure 不会误走快速路径，而是复用 netns 重建网关', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const first = await network.ensure('ns1');
+    fake.gateways[0].crash();
+    const retried = await network.ensure('ns1');
+    expect(retried.netns).toBe(first.netns);
+    expect(fake.starts).toHaveLength(2);
+    expect(fake.starts[1].netns).toBe(first.netns);
+    expect(network.state('ns1')).toBe('ok');
+    await network.close();
+  });
+
+  it('测速使用临时 netns，成功或失败后都会清理，不影响业务网关', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const business = await network.ensure('ns1');
+    const result = await network.test(cfg.nodes[1].proxy);
+    expect(result.exit).toMatchObject({ ip: '198.51.100.1' });
+    expect(result.latencyMs).toBeGreaterThanOrEqual(0);
+    expect(fake.starts).toHaveLength(2);
+    const testNetns = fake.starts[1].netns;
+    expect(testNetns).not.toBe(business.netns);
+    expect(fake.gateways[1].stopped).toBe(true);
+    expect(fake.removed).toEqual([testNetns]);
+    expect(fake.gateways[0].stopped).toBe(false);
+    expect(network.state('ns1')).toBe('ok');
+
+    fake.setVerify(async () => { throw new Error('verify failed'); });
+    await expect(network.test(cfg.nodes[1].proxy)).rejects.toThrow('verify failed');
+    expect(fake.gateways[2].stopped).toBe(true);
+    expect(fake.removed).toHaveLength(2);
+
+    fake.setFailStart(true);
+    await expect(network.test(cfg.nodes[1].proxy)).rejects.toThrow('start failed');
+    expect(fake.removed).toHaveLength(3);
+    await network.close();
+  });
+
+  it('虚拟机停止后 reset 清空句柄并通知故障', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const states: EgressInfo['state'][] = [];
+    network.onState((_id, state) => states.push(state));
+    await network.ensure('ns1');
+    network.reset();
+    expect(network.state('ns1')).toBe('fault');
+    expect(states.at(-1)).toBe('fault');
+    expect(fake.gateways[0].stopped).toBe(false);
+    await network.close();
+    expect(fake.removed).toEqual([]);
+  });
+
+  it('reset 把配置里已绑定但从未 ensure 的 Namespace 也标记为故障', async () => {
+    const fake = fakeDriver();
+    const cfg = config([
+      { id: 'ns1', nodeId: 'n1' }, { id: 'ns2', nodeId: 'n2' }, { id: 'ns3', nodeId: 'n2' },
+    ]);
+    cfg.bindings = [
+      { kind: 'account', type: 'claude', accountId: 'a1', namespaceId: 'ns2' },
+      { kind: 'browser', profileId: 'p1', namespaceId: 'ns3' },
+    ];
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const states: [string, EgressInfo['state']][] = [];
+    network.onState((id, state) => states.push([id, state]));
+    expect(network.state('ns2')).toBe('idle');
+    network.reset();
+    expect(network.state('ns2')).toBe('fault');
+    expect(network.state('ns3')).toBe('fault');
+    expect(network.view('ns2')).toMatchObject({ state: 'fault', reason: '网关或节点故障，已断网' });
+    expect(network.state('ns1')).toBe('idle');
+    expect(states).toContainEqual(['ns2', 'fault']);
+    expect(states).toContainEqual(['ns3', 'fault']);
+    await network.close();
+  });
+});
+
+describe('网关配置与变更范围', () => {
+  it('changedSpaces 只在 Namespace 的节点或其代理定义变化时返回', () => {
+    const before = config([{ id: 'ns1', nodeId: 'n1' }, { id: 'ns2', nodeId: 'n2' }, { id: 'ns3', nodeId: null }]);
+    expect(changedSpaces(before, structuredClone(before)).size).toBe(0);
+    const renamed = structuredClone(before);
+    renamed.namespaces[0].name = '改名';
+    expect(changedSpaces(before, renamed).size).toBe(0);
+    const switched = structuredClone(before);
+    switched.namespaces[0].nodeId = 'n2';
+    expect([...changedSpaces(before, switched)]).toEqual(['ns1']);
+    const proxyChanged = structuredClone(before);
+    proxyChanged.nodes[1].proxy.password = 'changed';
+    expect([...changedSpaces(before, proxyChanged)]).toEqual(['ns2']);
+    const addedNode = structuredClone(before);
+    addedNode.nodes.push(node('n3'));
+    expect(changedSpaces(before, addedNode).size).toBe(0);
+  });
+
+  it('gatewayConfig 固定 mihomo 参数并只带一个代理出站', () => {
+    const proxy = {
+      type: 'socks5', server: '203.0.113.1', port: 1080, username: 'u', password: 'secret-password',
+      name: '上游名', 'dialer-proxy': 'x', rules: ['MATCH,DIRECT'],
+    };
+    const cfg = gatewayConfig(proxy);
+    expect(cfg).toMatchObject({
+      mode: 'rule', 'log-level': 'silent', ipv6: false, 'allow-lan': false,
+      'find-process-mode': 'off', 'geo-auto-update': false,
+      tun: {
+        enable: true, device: 'tun0', stack: 'gvisor', mtu: 1500,
+        'auto-route': false, 'auto-redirect': false, 'auto-detect-interface': false,
+        'dns-hijack': ['any:53', 'tcp://any:53'],
+      },
+      dns: {
+        enable: true, ipv6: false, 'enhanced-mode': 'fake-ip', 'use-hosts': false,
+        'use-system-hosts': false, nameserver: ['https://1.1.1.1/dns-query#ONLY'],
+      },
+      rules: ['MATCH,ONLY'],
+    });
+    expect(cfg.proxies).toEqual([{
+      type: 'socks5', server: '203.0.113.1', port: 1080, username: 'u', password: 'secret-password', name: 'ONLY',
+    }]);
+    expect(JSON.stringify(cfg)).not.toContain('dialer-proxy');
+    expect(JSON.stringify(cfg)).not.toContain('上游名');
+    expect(GATEWAY).toContain('v1.19.35');
+    expect(GATEWAY).toContain('CLONE_NEWNET');
+    expect(GATEWAY).toContain('disable_ipv6');
+    expect(GATEWAY).toContain('/dev/net/tun');
+    expect(GATEWAY).toContain('file-descriptor');
+    expect(GATEWAY).toContain('CLASH_CONFIG_STRING');
+    expect(GATEWAY).toContain('65534');
+    expect(GATEWAY).toContain('prctl');
+  });
+});
+
+describe('网关停止', () => {
+  it('停止超时会终止子进程并等待回收后再报错', async () => {
+    const events: string[] = [];
+    let resolveExit!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => { resolveExit = resolve; });
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    stdin.on('data', () => stdout.write('started\n'));
+    const child = { stdin, stdout, stderr, pid: 123, kill: vi.fn(() => resolveExit({ code: null, signal: 'SIGKILL' })) };
+    const procStop = vi.fn(async () => {
+      events.push('stop');
+      await Promise.resolve();
+      resolveExit({ code: null, signal: 'SIGKILL' });
+      events.push('reclaimed');
+    });
+    const vm = {
+      ensure: vi.fn(async () => {}),
+      exec: vi.fn(async () => ({ code: 0, stdout: '', stderr: '' })),
+      spawn: vi.fn(() => ({ child, pid: 123, exited, stop: procStop })),
+    } as unknown as VmHost;
+    const driver = vmGateways(vm);
+    const gateway = await driver.start('/run/netns/ce-000000000000000000000000', {
+      type: 'socks5', server: '203.0.113.1', port: 1080,
+    });
+    vi.useFakeTimers();
+    try {
+      const stopping = gateway.stop().then(
+        () => { events.push('resolved'); return undefined; },
+        (error: unknown) => { events.push('rejected'); return error; },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      const error = await stopping;
+      expect(error).toBeInstanceOf(EngineFault);
+      expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
+      expect(procStop).toHaveBeenCalledWith({ graceMs: 500 });
+      expect(events).toEqual(['stop', 'reclaimed', 'rejected']);
+      expect(child.kill).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
