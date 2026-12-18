@@ -1,5 +1,6 @@
 import type { CosyeeToolCall, CosyeeToolResult } from '../contract.js';
 import type { ToolHandler } from './tools.js';
+import { createSkillHandler, type SkillHandlerDeps } from './skill.js';
 import type { DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
 import { sessionSendOkText, type SessionSendResult } from '../../collab/sessionMsg.js';
 import { vaultTools } from '../../vault/mcp.js';
@@ -25,6 +26,8 @@ export interface HostToolHandlerDeps {
   /** 与旧 runner 相同：注入时才注册 vault 工具，immediate 固定为 false。 */
   vault?: VaultHostDeps;
   confirmIntentFor?(sessionId: string): ConfirmIntentCards | undefined;
+  /** 注入时才注册 Skill，供非 Claude 驱动经宿主读取技能正文。 */
+  skill?: SkillHandlerDeps;
 }
 
 const DELEGATE_TOOLS = ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents'] as const;
@@ -88,6 +91,8 @@ export function createHostToolHandlers(deps: HostToolHandlerDeps): Record<string
     if (result.outcome === 'corrected') return text(`corrected：用户纠正如下，按纠正执行：\n${result.text}`);
     return text('cancelled：本轮已中断。');
   };
+
+  if (deps.skill) handlers.Skill = createSkillHandler(deps.skill);
 
   return handlers;
 }

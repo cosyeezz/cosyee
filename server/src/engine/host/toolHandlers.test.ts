@@ -350,13 +350,16 @@ it('目录覆盖：新层工具目录里的每个 cosyee 工具名都有处理�
         sessionMessenger: { send: vi.fn(async (): Promise<SessionSendResult> => ({ ok: false, error: 'x' })) },
         vault: { vault: f.vault, cards: f.cards, currentTurnUserId: f.currentTurnUserId },
         confirmIntentFor: () => ({ intent: vi.fn(async (): Promise<ConfirmIntentOutcome> => ({ outcome: 'confirmed' })) }),
+        skill: {
+          resolver: { skillContent: async () => null },
+          requestFor: () => ({ type: 'pi', accountId: 'a1', cwd: '/tmp', kind: 'chat', unattended: false, ephemeral: false }),
+        },
       })),
       ...decisions.handlers,
     };
 
     // 豁免：kit 卡片/计划工具由驱动或后续 kit 接线处理，不经本包的宿主工具处理器。
     const exempt = new Map<string, string>([
-      ['Skill', '旧 kitTools 的 Skill 工具；非 Claude 引擎的 Skill 接线不在本包，需由后续 kit 接线处理'],
       ['EnterPlanMode', '计划模式由引擎适配器（ACP/Codex Bridge）内置处理，不转 HostServices.callTool'],
       ['ExitPlanMode', '计划审批卡片由引擎适配器（ACP/Codex Bridge / Claude 原生）处理，不转 HostServices.callTool'],
       ['AskUserQuestion', '提问卡片由引擎适配器（ACP/Codex Bridge / Claude、Agy 原生）处理，不转 HostServices.callTool'],
@@ -398,6 +401,7 @@ it('目录覆盖：新层工具目录里的每个 cosyee 工具名都有处理�
     for (const vaultName of ['vault_save', 'vault_search', 'vault_get', 'vault_request_secret']) {
       expect(plain[vaultName]).toBeUndefined();
     }
+    expect(plain.Skill).toBeUndefined();
   } finally {
     cards.flush();
     fs.rmSync(dir, { recursive: true, force: true });
