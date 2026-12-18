@@ -3,6 +3,7 @@ import { getEventListeners } from 'node:events';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { EngineFault, fault, type VmHost } from '../engine/contract.ts';
 import {
@@ -167,6 +168,23 @@ async function pausedInstall(...signals: (AbortSignal | undefined)[]) {
   return { ...fake, scripts, results, shared: shared!, release };
 }
 
+// 模拟底层命令晚于取消才返回，由用例决定退出时机和退出码。
+async function pausedCommand(command: 'printenv' | 'bash') {
+  const { vm, state } = await fakeVm();
+  const calls: string[] = [];
+  const paused: { signal?: AbortSignal; finish: (code: number) => void }[] = [];
+  vm.exec = async ([name], options) => {
+    if (name !== 'printenv' && name !== 'bash') throw new Error('unexpected command');
+    calls.push(name);
+    const code = name === command ? await new Promise<number>(finish => {
+      paused.push({ signal: options?.signal, finish });
+    }) : 0;
+    return { code, stdout: name === 'printenv' ? state.distro + '\n' : '', stderr: '' };
+  };
+  onTestFinished(() => { for (const call of paused) call.finish(0); });
+  return { vm, calls, paused };
+}
+
 describe('虚拟机浏览器运行环境按需安装', () => {
   it('首次调用安装浏览器运行环境并写入含方案版本与 Chrome 版本的标记', async () => {
     const { vm, calls, events, read, path } = await fakeVm();
@@ -319,6 +337,41 @@ describe('虚拟机浏览器运行环境按需安装', () => {
     expect(read(browserVersionPath)).toBe(marker);
   });
 
+  it('两方取消后旧安装迟到的失败不会移除同一发行版的新准备', async () => {
+    const { vm, paused: scripts } = await pausedCommand('bash');
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = ensureBrowserRuntime(vm, { signal: first.signal });
+    const b = ensureBrowserRuntime(vm, { signal: second.signal });
+    await nextTurn();
+    expect(scripts).toHaveLength(1);
+    for (const caller of [first, second])
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(1);
+
+    first.abort();
+    await expect(a).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(scripts[0].signal?.aborted).toBe(false);
+    second.abort();
+    await expect(b).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(scripts[0].signal?.aborted).toBe(true);
+
+    const third = ensureBrowserRuntime(vm);
+    await nextTurn();
+    expect(scripts).toHaveLength(2);
+    expect(scripts[1].signal?.aborted).toBe(false);
+    scripts[0].finish(1);
+    // 旧命令失败经 run、prepare 到清理去重表只经过微任务，下一轮再加入第四方。
+    await nextTurn();
+    const last = new AbortController();
+    const fourth = ensureBrowserRuntime(vm, { signal: last.signal });
+    await nextTurn();
+    expect(getEventListeners(last.signal, 'abort')).toHaveLength(1);
+    expect(scripts).toHaveLength(2);
+    scripts[1].finish(0);
+    await expect(Promise.all([third, fourth])).resolves.toEqual([undefined, undefined]);
+    expect(scripts).toHaveLength(2);
+  });
+
   it('后到者取消时先到者继续并成功，不中止共享任务', async () => {
     const first = new AbortController();
     const second = new AbortController();
@@ -366,6 +419,18 @@ describe('虚拟机浏览器运行环境按需安装', () => {
     await ensureBrowserRuntime(vm);
     expect(scripts()).toHaveLength(2);
     expect(read(browserVersionPath)).toBe(marker);
+  });
+
+  it('读取发行版名期间取消，即使随后读到有效名称也不启动安装', async () => {
+    const { vm, calls, paused } = await pausedCommand('printenv');
+    const caller = new AbortController();
+    const result = ensureBrowserRuntime(vm, { signal: caller.signal });
+    expect(calls).toEqual(['printenv']);
+    expect(paused[0].signal).toBe(caller.signal);
+    caller.abort();
+    paused[0].finish(0);
+    await expect(result).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(calls).toEqual(['printenv']);
   });
 
   it('取不到发行版名时拒绝共用空键', async () => {

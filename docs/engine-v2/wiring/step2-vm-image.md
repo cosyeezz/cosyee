@@ -4,7 +4,7 @@
 
 - 修改 `server/src/vm/vm.ts`：只在第 9 行重导出 `ensureBrowserRuntime`；`provision`（44-50 行）与 Node 版本标记 `/opt/engine/version`（22、156-166 行）的现有语义不变。
 - 新增 `server/src/vm/browserRuntime.ts`：按需安装与完整性探测、Google 官方 apt 源公钥指纹校验、版本标记、并发去重。
-- 新增 `server/src/vm/browserRuntime.test.ts`：26 个单测，覆盖验收要求的全部场景、聚合取消、锁内并发/重查、原子写与失败语义。
+- `server/src/vm/browserRuntime.test.ts` 现有 28 个单测，覆盖聚合取消、锁内并发/重查、原子写与失败语义。
 - 新增 `docs/engine-v2/wiring/step2-vm-image.md`：本文件。
 - 未修改 `server/src/vm/sandbox.ts`、`server/src/vm/install.ts`、`server/src/browser/**`、`docs/engine-v2/wiring/K.md`。
 
@@ -97,10 +97,10 @@ export function ensureBrowserRuntime(vm: VmHost, options?: BrowserRuntimeOptions
 | 原子写 | 源配置原子替换失败时旧源保持完整，不执行 apt；标记原子替换失败时保留原内容 |
 | 安装后探测失败不写标记 | 安装后探测失败时不写版本标记（探测失败/非法版本号两例） |
 | 超时与取消 | 已有标记时探测超时报 TIMEOUT，不触发重装或泄露命令输出；透传宿主的 TIMEOUT/CANCELLED 和固定文案，不泄露命令输出 |
-| 聚合取消 | 任一方取消不影响另一方，无 `signal` 的后到者继续成功且脚本只执行一次。最后一人取消时中止安装，不留标记且可重试。结束后清理去重表和 `abort` 监听。 |
+| 聚合取消 | 单方取消不影响其他等待者（含未传 `signal` 的调用方），全部取消后可重试，桩内取消不留成功标记。旧安装迟到的失败不移除新准备，读发行版名时取消不启动安装。结束后清理去重表和 `abort` 监听。 |
 | 额外 | 内置公钥与固定指纹一致；底层普通异常包装为不含内部信息的 EngineFault |
 
-聚合取消修复后的验证结果
+聚合取消修复（`3bf7cf68`）当轮的验证结果
 
 - `npx vitest run src/vm/browserRuntime.test.ts` → 26 passed。
 - `npx vitest run src/vm` → 10 passed | 1 skipped（11 个文件），105 passed | 9 skipped（`wsl.integration.test.ts` 8 例默认跳过；`engine-host.test.ts` 1 例跳过）。
@@ -143,11 +143,20 @@ export function ensureBrowserRuntime(vm: VmHost, options?: BrowserRuntimeOptions
 ## 未测项与风险
 
 - 尚未接入生产 `openBrowser` 路径（按规则本包不改 `sandbox.ts`/`manager.ts`）；WSL 实测直接调用 `ensureBrowserRuntime(vm)`，未覆盖真实 manager 并发/取消链路与 UI 首开浏览器的端到端时延。本次验收修复按要求未重跑 WSL 实机与真实并发复测。
-- 聚合取消由共享 `prepare` 自己的 `AbortController` 控制。调用方的 `signal` 触发时，只有该调用立即收到 `CANCELLED`「虚拟机操作已取消」。只要还有调用方在等待，共享任务就继续运行。未传 `signal` 的调用方视为永不取消。最后一名等待者取消时才中止安装，单个调用方中途取消仍会中止安装、释放 `flock` 且不留安装成功标记。
+- 聚合取消由共享 `prepare` 自己的 `AbortController` 控制。已加入准备的调用方触发 `signal` 时，只有该调用立即收到 `CANCELLED`「虚拟机操作已取消」。只要还有调用方在等待，共享任务就继续运行。未传 `signal` 的调用方视为永不取消。唯一或最后一名等待者取消才中止共享安装。
 - 每个调用在取消或任务结束时移除自己的 `abort` 监听。最后一名等待者取消时立即移除去重条目，旧任务退出时不会误删同一发行版的新任务。等待 `/run/engine-browser-install.lock` 超过 600 秒会按「浏览器运行环境安装失败」返回，由调用方下次重试。
 - 透传风险：第三方 `VmHost` 抛出的 `EngineFault` 会原样透传，若其消息含命令输出/敏感文本，本模块不会过滤；生产 `vm.ts` 的 `EngineFault` 均为固定文案。
 - 安装依赖 apt 与 `dl.google.com` 网络可达；Google 若轮换签名主密钥，需要同步更新内置公钥块、指纹常量与 `browserSchemeVersion`。包版本不固定，随 Ubuntu/Google 仓库更新；每次探测发现 Chrome 版本变化会更新 marker。
 - 首次打开需下载并安装 Chrome 与依赖，耗时与磁盘增量明显；后续每次打开仍有两次 `vm.exec` 探测开销（`printenv` + 锁内探测脚本）。安装失败没有自动重试/退避，由调用方下次打开或显式重试触发。
 - 探测使用 rootfs 自带的 `nobody` 用户；若未来更换 rootfs 或删除该用户/`setpriv`，需同步调整 probe。仅安装 `fonts-liberation`，未额外安装 CJK 等字体。
 - **接线前置（必须满足）**：WSLg 会把 `/tmp/.X11-unix` 以只读 tmpfs（root 777）挂载，`installScript` 不修改它；非 root Xvfb 直接访问根文件系统 `/tmp` 需要可写且可由当前用户 chmod/创建 socket 的 `/tmp/.X11-unix`（例如私有 tmpfs `/tmp`）。生产 `openBrowser` 沙箱必须为浏览器用户提供私有可写 `/tmp`（`K.md:51`），否则 Xvfb 会因该目录只读/属主不符而启动失败；该记录已在「接线位置」列为前置条件。
-- 单测覆盖探测超时（退出码 124 → `TIMEOUT`）、宿主 `TIMEOUT`/`CANCELLED` 原样透传、聚合取消与监听清理。取消用例在模拟的 `VmHost.exec` 中暂停安装，检查共享信号、标记和重试结果。本轮未在真实 WSL 中复测中途取消和文件锁释放。
+- 单测覆盖探测超时（退出码 124 → `TIMEOUT`）、宿主 `TIMEOUT`/`CANCELLED` 原样透传、聚合取消与监听清理。取消用例使用模拟的 `VmHost.exec`。本轮未运行 WSL，未验证实机中途取消、`flock` 释放或 `dpkg` 中断恢复。
+
+## 聚合取消补测（基于 `44655262`）
+
+`browserRuntime.test.ts` 原有 26 例通过，补测后全文件 28 例通过。两次变异均只在 Vitest 加载 `browserRuntime.ts` 时替换指定行，每次独立运行全文件，移除插件后各复跑 28 例全过。磁盘源码 SHA256 始终为 `18D945B16557AF42D1CF1A834665A454C7BEF41EAF79B3EBA0CCE87D97F7B66F`。
+
+1. 两方已加入同一准备，先后取消均收到 `CANCELLED`，共享信号在第二方退出时中止。第三方已启动同一发行版的第二次 `bash` 后才让旧命令失败。用 `setImmediate` 等旧任务的清理微任务执行完，再让第四方加入。后两方均成功，总计两次 `bash`。去掉第 497 行的条目身份判断后，测试第 369 行预期 2 次，实际 3 次。全文件 1 失败、27 通过。
+2. `printenv` 在途时取消，随后返回有效发行版名，调用仍以 `CANCELLED` 拒绝。`printenv` 1 次，`bash` 0 次。删除第 534 行的取消复核后，测试第 432 行收到成功结果 `undefined`，1 失败、27 通过。
+
+本轮 `server/src/engine/` 在共享树复跑通过（77 个文件，1483 通过、7 跳过）。单独检出 `44655262` 并仅加入本包测试后，76 个文件、1461 通过、7 跳过。两次 server 类型检查均通过。共享树多出的 22 例来自其他包的未提交测试，以上计数均不含 VM 定向用例。
