@@ -549,6 +549,43 @@ it('两个账号依次额度失败后返回最后执行账号的 QUOTA_EXCEEDED 
   expect(seen).toEqual(['first', 'second']);
 });
 
+it('已执行回合登录失效且另一账号初始 limited 时保留 AUTH_REQUIRED 结果', async () => {
+  const { f, service, route } = await setup();
+  f.script([{ kind: 'fail', code: 'QUOTA_EXCEEDED', retryAt: Date.now() + 60_000 }]);
+  const mark = await service.run({
+    routes: [route], cwd: f.cwd, accountId: 'second',
+    message: { messageId: 'm0', content: text('占额') },
+  });
+  expect(mark).toMatchObject({ outcome: 'error', info: { account: { accountId: 'second' } } });
+  f.script([{ kind: 'fail', code: 'AUTH_REQUIRED' }]);
+  const seen: string[] = [];
+  const result = await service.run({
+    routes: [route], cwd: f.cwd,
+    message: { messageId: 'm1', content: text('单就绪登录失效') },
+    onSession: (info) => seen.push(info.account.accountId),
+  });
+  expect(result).toMatchObject({
+    outcome: 'error', error: { code: 'AUTH_REQUIRED' }, info: { account: { accountId: 'first' } },
+  });
+  expect(seen).toEqual(['first']);
+});
+
+it('两个账号依次登录失效后保留最后执行账号的 AUTH_REQUIRED 结果', async () => {
+  const { f, service, route } = await setup();
+  f.script([{ kind: 'fail', code: 'AUTH_REQUIRED' }]);
+  f.script([{ kind: 'fail', code: 'AUTH_REQUIRED' }]);
+  const seen: string[] = [];
+  const result = await service.run({
+    routes: [route], cwd: f.cwd,
+    message: { messageId: 'm1', content: text('双就绪登录失效') },
+    onSession: (info) => seen.push(info.account.accountId),
+  });
+  expect(result).toMatchObject({
+    outcome: 'error', error: { code: 'AUTH_REQUIRED' }, info: { account: { accountId: 'second' } },
+  });
+  expect(seen).toEqual(['first', 'second']);
+});
+
 it('pinAccount 指向 limited 账号时不回退默认路线并报 QUOTA_EXCEEDED', async () => {
   const { f, service, route } = await setup();
   f.script([{ kind: 'fail', code: 'QUOTA_EXCEEDED', retryAt: Date.now() + 60_000 }]);

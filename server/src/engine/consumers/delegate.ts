@@ -284,10 +284,8 @@ export class DelegateService {
           if (locked || !(quota || transient || error.code === 'AUTH_REQUIRED')) return done;
           const next = await this.transfer(held.slot, accounts, attempted, turnModel, run);
           if (!next) {
-            // 已执行过回合：无可用换号账号时不再抛错，统一返回最后执行账号的额度错误结果。
-            return done.error?.code === 'QUOTA_EXCEEDED'
-              ? done
-              : { ...done, outcome: 'error', error: fault('QUOTA_EXCEEDED', '没有就绪的委派账号').error };
+            // 已执行过回合：无可用换号账号时不再抛错，保留最后执行账号的原始错误返回。
+            return done;
           }
           run.signal?.throwIfAborted();
           await configure(binding.session, { account: next });

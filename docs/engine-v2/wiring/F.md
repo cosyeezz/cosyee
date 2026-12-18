@@ -12,7 +12,7 @@
 - 本轮验收修复（均在本组范围内）：
   - `bridge.ts`：有效游标/当前水位重连时立即放行 watch 缓冲；需要快照或补发时，watch 帧排在快照帧/全部重放帧之后（补发追到订阅时水位后才放行）；订阅按 `request`/`request.closed` 自己维护请求列表，不依赖 `MainSession.track` 迭代时序；除 `mode:'later'` 外，发送前按 `describe().capabilities` 预判 `steer`/`queue`，不靠 `UNSUPPORTED` 重发（能力可用但 `send` 抛 `UNSUPPORTED` 时只调用一次并回 error 帧）。
   - `oneshot.ts`：最终文本优先级为非空 `end.text` > 首个完整 assistant 帧 > 已累计增量；完整帧只采纳第一个，完整帧之后忽略 delta；完整帧与已输出增量是前缀关系时只补发剩余后缀，非前缀关系时不追加完整帧（已发增量无法撤回），最终仍以首个完整帧为准；只渲染 `onDelta` 的调用方在非前缀关系下可能看到与最终 `text` 不同的临时文本，应以返回的 `text` 为准。
-  - `delegate.ts`：额度耗尽记录同时按指定模型与账号级通配查询生效，成功只清除该指定模型的记录，不删除账号级兜底记录；`retryAt` 前 limited 账号不参与自动选号，就绪账号槽位满时只排队等待就绪账号槽位，显式账号或 `pinAccount` 指向 limited 账号时直接报 `QUOTA_EXCEEDED`，不换号也不执行；换号时每次按当前额度状态重新选择目标，等待目标槽位后再复查一次，无就绪账号时报 `QUOTA_EXCEEDED`；`pinAccount` 指向 limited 时报错不回退 `defaults`/后续路线；启动失败后仅当本路线还有未尝试且当前就绪的账号才同路线换号，否则抛 `StartFailure` 走 `defaults`/后续路线回退（limited 不算未尝试候选）；返回形态规则：尚未执行任何回合即失败（还没建立会话、pin 指向 limited）→ reject，已执行过回合后才失败且无可用账号 → 一律 resolve `{outcome:'error', error:'QUOTA_EXCEEDED', info 为最后执行的账号}`。
+  - `delegate.ts`：额度耗尽记录同时按指定模型与账号级通配查询生效，成功只清除该指定模型的记录，不删除账号级兜底记录；`retryAt` 前 limited 账号不参与自动选号，就绪账号槽位满时只排队等待就绪账号槽位，显式账号或 `pinAccount` 指向 limited 账号时直接报 `QUOTA_EXCEEDED`，不换号也不执行；换号时每次按当前额度状态重新选择目标，等待目标槽位后再复查一次，无就绪账号时报 `QUOTA_EXCEEDED`；`pinAccount` 指向 limited 时报错不回退 `defaults`/后续路线；启动失败后仅当本路线还有未尝试且当前就绪的账号才同路线换号，否则抛 `StartFailure` 走 `defaults`/后续路线回退（limited 不算未尝试候选）；返回形态规则：尚未执行任何回合即失败（还没建立会话、pin 指向 limited）→ reject，已执行过回合后才失败且无可用账号 → 一律 resolve `outcome:'error'`、`info` 为最后执行的账号，`error` 保留该账号的原始错误（额度失败为 `QUOTA_EXCEEDED`，登录失效为 `AUTH_REQUIRED` 等，不改写为 QUOTA_EXCEEDED）。
   - `main.ts`：`cancelRetry` 对已 `stopped` 且无 `retryAt` 的记录幂等早退；`MainSessions.attach` 已有 `current` 时复用当前句柄并只刷新会话元数据，不关闭 registry 返回的新包装句柄。
   - `session.ts`/`routes.ts` 生产代码未改；仅补 `resumeSession` 的 `ACCOUNT_NOT_FOUND`、`runTurn` 同 `messageId` 重复投递、`routes` invoke 白名单与非法字段测试。
 - 剩余事项（均属第 2/3 步，不在本组改动范围）：
@@ -21,9 +21,9 @@
   - 浏览器桥尚无生产连接；第 2 步由 `server.ts` 的 WebSocket 入口调用 `EngineSocketBridge.addClient/removeClient/handle`。
   - `usage.turnId` 增补只约束生成 `usage` 的驱动；F 组不生成 `usage`，`unseen.test.ts` 的假驱动已带 `turnId` 覆盖该字段能被运行时接收。
 - 验证结果（在本工作树执行）：
-  - `cd server && npx vitest run src/engine/consumers` → **7 个测试文件、73 例全部通过，连续 3 轮均全过**。
+  - `cd server && npx vitest run src/engine/consumers` → **7 个测试文件、75 例全部通过，连续 3 轮均全过**。
   - `npx tsc -p server/tsconfig.json --noEmit` → **0 条错误（含 consumers 目录）**。
-  - 回退/自证变异：本轮把启动失败判断改回 `accounts.every(attempted)` 后 `delegate.test.ts` 失败 2 例（含新增“启动失败遇同路线 limited 账号仍跨路线回退默认路线”），按 sha256 恢复修改版后 73 例全过；此前两轮 6 个变异记录仍成立。`session.ts`/`routes.ts` 生产代码未改。
+  - 回退/自证变异：本轮把启动失败判断改回 `accounts.every(attempted)` 后 `delegate.test.ts` 失败 2 例（含新增“启动失败遇同路线 limited 账号仍跨路线回退默认路线”），按 sha256 恢复修改版后 75 例全过；此前两轮 6 个变异记录仍成立。`session.ts`/`routes.ts` 生产代码未改。
   - 未提交、未推送；只改 `server/src/engine/consumers/` 与本文。
 
 ## 模块与用法
@@ -34,7 +34,7 @@
 | `turn.ts` | `runTurn`（发送前水位、短回合同步结束、按消息所属 turnId 过滤事件、duplicate/快照/历史恢复、abort 时取消消息）、`cancelMessage`（先 unqueue 再按 turnId interrupt）、`assistantText`。 |
 | `automation.ts` | `executeAgent(payload, run, {registry, toolkitCommand})`：拼接提示和回报命令，复用或新建 `automation` 会话，无人值守、只读资源、`ExecutionResult`，异常转 fail、abort 重抛。 |
 | `oneshot.ts` | `oneShot(registry, request)`：按路线尝试临时会话；首个增量前允许回退；最终文本优先非空 `end.text`、其次首个完整帧、再累计增量；完整帧只采纳一次、前缀增量去重只补发剩余后缀，非前缀不追加；超时/取消；finally 关闭；返回 `{info, text, turnId}`。 |
-| `delegate.ts` | `DelegateService`：`candidates`/`run`/`updateLimit`；路线冻结、显式账号与续接不换号、并发槽位、额度/临时错误重试、额度耗尽换号并转移名额（每次按当前额度状态重选目标、等槽位后再复查；启动失败无同路线就绪账号时抛 `StartFailure` 跨路线回退）、limited 账号不参与自动选号且仅排队就绪槽位（显式/ pin limited 报 `QUOTA_EXCEEDED`，pin 不回退默认路线）、账号级通配额度记录（成功只清指定模型）、返回形态（未执行回合失败 reject；已执行回合失败无可用账号 resolve 最后执行账号的 `QUOTA_EXCEEDED` 结果）、`meta.retryOf`、`onSession/onQueued/onRetry/noteQuota`。 |
+| `delegate.ts` | `DelegateService`：`candidates`/`run`/`updateLimit`；路线冻结、显式账号与续接不换号、并发槽位、额度/临时错误重试、额度耗尽换号并转移名额（每次按当前额度状态重选目标、等槽位后再复查；启动失败无同路线就绪账号时抛 `StartFailure` 跨路线回退）、limited 账号不参与自动选号且仅排队就绪槽位（显式/ pin limited 报 `QUOTA_EXCEEDED`，pin 不回退默认路线）、账号级通配额度记录（成功只清指定模型）、返回形态（未执行回合失败 reject；已执行回合失败无可用账号 resolve 最后执行账号结果并保留原始错误）、`meta.retryOf`、`onSession/onQueued/onRetry/noteQuota`。 |
 | `cards.ts` | `SessionCards`：question/plan 请求同步、计划/意图/压缩卡倒计时、hold/retime、reply 校验与 onApproved、cancel。一个会话只有一组计时器；浏览器断线不重建。 |
 | `main.ts` | `stopInfo`、`MainSession`（事件镜像、cards 同步、stop 落盘/自动重试/到点 onReset、watch/publish、hostSnapshot/refreshHostCards、send/configure/cancelQueued/rewind/interrupt/detach、`cancelRetry` 对已 stopped 且无 retryAt 的记录幂等早退）、`MainSessions`（active 共享观察者、open/resume/observe/deliver/updated/release/dispose；`attach` 已有 current 时复用当前句柄并刷新元数据）。 |
 | `routes.ts` | `engineRoute(sessions, method, url, readBody?)`：全部 `ENGINE_ROUTES`（engines/accounts/models/quota/tools/skills/mcp/policy/session/context/invoke），严格参数校验、HTTP 状态映射、`invoke` 能力白名单。 |
