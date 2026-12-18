@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { EngineFault, fault, type DriverProcess, type VmHost, type VmStatus } from '../engine/contract.ts';
 import { drvfs } from './paths.ts';
 
+export { ensureBrowserRuntime } from './browserRuntime.ts';
+
 type Options = NonNullable<Parameters<VmHost['exec']>[1]>;
 export interface WslOptions {
   name: string;
