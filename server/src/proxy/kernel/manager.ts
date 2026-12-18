@@ -9,7 +9,7 @@ import { KernelInstall } from './install.js';
 import { withBootstrap, type BootstrapOpts, type FetchFn } from './net.js';
 import { freePorts, KernelProcess } from './process.js';
 import type { SubscriptionSecrets } from './secrets.js';
-import { parseSubscription, type KernelKind, type KernelNode, type ParsedSubscription } from './subscription.js';
+import { parseSubscription, type KernelKind, type KernelNode, type ParsedSubscription } from '../../egress/subscription.js';
 
 const KINDS: KernelKind[] = ['mihomo', 'xray'];
 const SUB_MAX_BYTES = 10 * 1024 * 1024;

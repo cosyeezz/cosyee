@@ -6,7 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { killTree, killTreeSync } from '../../claude/bin.js';
 import { proxyDir } from '../settings.js';
-import type { KernelKind } from './subscription.js';
+import type { KernelKind } from '../../egress/subscription.js';
 
 const READY_TIMEOUT_MS = 10_000;
 const READY_POLL_MS = 150;

@@ -4,7 +4,7 @@ import { isIP } from 'node:net';
 import path from 'node:path';
 import type { TopologyNode, TopologySubscription } from '@cosyee/shared';
 import { parse as parseYaml } from 'yaml';
-import { parseSubscription } from '../proxy/kernel/subscription.js';
+import { parseSubscription } from './subscription.js';
 import { fault } from '../engine/contract.js';
 
 export type ProxySpec = Record<string, unknown> & { type: string; server: string; port: number };

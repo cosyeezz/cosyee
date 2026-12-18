@@ -113,6 +113,77 @@ it('有效游标只补发后续事件；失效游标先发快照', async () => {
   bridge.removeClient(third.c);
 });
 
+it('合法顶层 epoch/seq 只补发之后的事件，不重发旧帧也不发快照', async () => {
+  const { f, bridge, main } = await setup();
+  const first = client();
+  await bridge.handle(first.c, { t: 'subscribe', sessionId: main.id });
+  const snap = await waitFor(() => first.frames.find((m) => m.t === 'status'));
+  f.script([{ kind: 'text', text: '旧帧' }, { kind: 'end' }]);
+  await bridge.handle(first.c, {
+    t: 'send', sessionId: main.id, cwd: f.cwd, isNew: false, text: 'a', id: 'u1',
+    config: { model: 'small', effort: 'low' },
+  });
+  const before = await waitFor(() => first.frames.find((m) => m.t === 'status' && m.status === 'idle' && m.seq! > 0));
+  const cursor = { epoch: before.epoch!, seq: before.seq! };
+  const oldSeqs = first.frames.filter((m) => m.epoch !== undefined).map((m) => m.seq!);
+  expect(oldSeqs.length).toBeGreaterThan(0);
+  bridge.removeClient(first.c);
+
+  f.script([{ kind: 'text', text: '新帧' }, { kind: 'end' }]);
+  await main.send({ messageId: 'u2', content: [{ type: 'text', text: 'b' }] });
+  const info = await main.session.info();
+  expect(info.epoch).toBe(snap.epoch);
+  expect(info.lastSeq).toBeGreaterThan(cursor.seq);
+
+  const top = client();
+  await bridge.handle(top.c, { t: 'subscribe', sessionId: main.id, epoch: cursor.epoch, seq: cursor.seq });
+  const assistant = await waitFor(() => top.frames.find((m) => m.t === 'event' && eventType(m) === 'assistant'));
+  expect(assistant.seq).toBeGreaterThan(cursor.seq);
+  expect(top.frames.filter((m) => m.epoch !== undefined).every((m) => m.seq! > cursor.seq)).toBe(true);
+  expect(top.frames.some((m) => m.epoch === undefined && m.t !== 'stop')).toBe(false);
+  expect(top.frames.some((m) => m.t === 'queue' && m.seq === info.lastSeq)).toBe(false);
+  expect(top.frames.some((m) => m.t === 'replay')).toBe(false);
+  expect(top.frames.some((m) => m.epoch !== undefined && m.t === 'stop')).toBe(false);
+  expect(top.frames.some((m) => oldSeqs.includes(m.seq!))).toBe(false);
+  bridge.removeClient(top.c);
+});
+
+it('旧 epoch 或越界序号游标回退新快照', async () => {
+  const { f, bridge, main } = await setup();
+  const first = client();
+  await bridge.handle(first.c, { t: 'subscribe', sessionId: main.id });
+  await waitFor(() => first.frames.find((m) => m.t === 'status'));
+  f.script([{ kind: 'text', text: '已有' }, { kind: 'end' }]);
+  await bridge.handle(first.c, {
+    t: 'send', sessionId: main.id, cwd: f.cwd, isNew: false, text: 'a', id: 'u1',
+    config: { model: 'small', effort: 'low' },
+  });
+  await waitFor(() => first.frames.find((m) => m.t === 'status' && m.status === 'idle' && m.seq! > 0));
+  const info = await main.session.info();
+  bridge.removeClient(first.c);
+
+  for (const cursor of [
+    { epoch: 'old-epoch', seq: info.lastSeq },
+    { epoch: info.epoch, seq: info.lastSeq + 100 },
+  ]) {
+    const withAfter = client();
+    await bridge.handle(withAfter.c, { t: 'subscribe', sessionId: main.id, after: cursor });
+    const snapshotAfter = await waitFor(() => withAfter.frames.find((m) => m.t === 'status'));
+    expect(snapshotAfter.seq).toBe(info.lastSeq);
+    expect(withAfter.frames.some((m) => m.t === 'queue' && m.seq === info.lastSeq)).toBe(true);
+    expect(withAfter.frames.some((m) => m.t === 'stop' && m.epoch !== undefined)).toBe(true);
+    bridge.removeClient(withAfter.c);
+
+    const topLevel = client();
+    await bridge.handle(topLevel.c, { t: 'subscribe', sessionId: main.id, ...cursor });
+    const snapshotTop = await waitFor(() => topLevel.frames.find((m) => m.t === 'status'));
+    expect(snapshotTop.seq).toBe(info.lastSeq);
+    expect(topLevel.frames.some((m) => m.t === 'queue' && m.seq === info.lastSeq)).toBe(true);
+    expect(topLevel.frames.some((m) => m.t === 'stop' && m.epoch !== undefined)).toBe(true);
+    bridge.removeClient(topLevel.c);
+  }
+});
+
 it('取消订阅后不再转发旧事件，重订阅重新发快照', async () => {
   const { f, bridge, main } = await setup();
   const { c, frames } = client();

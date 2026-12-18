@@ -1195,4 +1195,63 @@ describe('VmBrowserManager 独立复验整改：故障上报去重、retiring �
     await h.manager.stop(PROFILE);
     expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
   });
+
+  for (const [kind, failure] of [
+    ['同步抛错', () => { throw new Error('回调同步失败'); }],
+    ['返回被拒绝的 Promise', () => Promise.reject(new Error('回调异步失败'))],
+  ] as const) {
+    it(`onFailure ${kind} 时运行中故障仍完成清理且只上报一次`, async () => {
+      const h = makeHarness();
+      h.onFailure.mockImplementation(failure as unknown as (profileId: string) => void);
+      await h.manager.open(PROFILE, userActor());
+      h.egress.setInfo(PROFILE, { state: 'blocked' });
+      await until(async () => (await h.manager.byProfiles([PROFILE])).length === 0);
+      expect(h.onFailure).toHaveBeenCalledTimes(1);
+      expect(h.network.closedLeases).toBe(1);
+      expect(removeCommands(h)).toHaveLength(1);
+      expect(h.sandbox.closeCalls).toBe(1);
+      expect(h.sims[0].stopCalls).toBe(1);
+      for (let i = 0; i < 3; i++) {
+        h.egress.emit([PROFILE]);
+        h.network.setState(NS, 'fault');
+        h.vm.setStatus({ kind: 'wsl2', state: 'fault' });
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(h.onFailure).toHaveBeenCalledTimes(1);
+      await h.manager.stop(PROFILE);
+      expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
+    });
+
+    it(`onFailure ${kind} 时晚到清理失败仍记录去重并可重试停止`, async () => {
+      const gate = deferred<void>();
+      const entered = deferred<void>();
+      const h = makeHarness();
+      const open = h.sandbox.openBrowser.bind(h.sandbox);
+      h.sandbox.openBrowser = async spec => {
+        entered.resolve();
+        await gate.promise;
+        return open(spec);
+      };
+      h.onFailure.mockImplementation(failure as unknown as (profileId: string) => void);
+      const opening = h.manager.open(PROFILE, userActor());
+      const settled = opening.then(() => 'fulfilled' as const, error => error);
+      await entered.promise;
+      await h.manager.stop(PROFILE);
+      h.sandbox.closeImpl = async () => {
+        h.sandbox.closeImpl = undefined;
+        throw new Error('关闭失败');
+      };
+      gate.resolve();
+      expect(await settled).toMatchObject({ error: { code: 'EGRESS_BLOCKED' } });
+      await until(() => h.onFailure.mock.calls.length === 1);
+      expect(h.onFailure).toHaveBeenCalledTimes(1);
+      expect(await h.manager.byProfiles([PROFILE])).toEqual([
+        { profileId: PROFILE, label: LABEL, tabs: 0, effect: 'stop' },
+      ]);
+      await h.manager.stop(PROFILE);
+      expect(h.sandbox.closeCalls).toBe(2);
+      expect(await h.manager.byProfiles([PROFILE])).toEqual([]);
+      expect(h.onFailure).toHaveBeenCalledTimes(1);
+    });
+  }
 });

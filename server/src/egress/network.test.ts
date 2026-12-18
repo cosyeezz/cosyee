@@ -32,6 +32,8 @@ function fakeDriver(options: { verify?: (proxy: ProxySpec) => Promise<TopologyEx
   const gateways: FakeGateway[] = [];
   const removed: string[] = [];
   const events: string[] = [];
+  const browserVerified: string[] = [];
+  let verifyBrowser = async (_netns: string) => {};
   let created = 0;
   let failStart = false;
   let verify = options.verify ?? (async () => ({ ip: '198.51.100.1', country: 'US', checkedAt: 100 }));
@@ -60,10 +62,15 @@ function fakeDriver(options: { verify?: (proxy: ProxySpec) => Promise<TopologyEx
       events.push('remove');
       removed.push(netns);
     },
+    async verifyBrowser(netns) {
+      browserVerified.push(netns);
+      await verifyBrowser(netns);
+    },
   };
   return {
-    driver, starts, gateways, removed, events,
+    driver, starts, gateways, removed, events, browserVerified,
     setVerify(fn: (proxy: ProxySpec) => Promise<TopologyExit>) { verify = fn; },
+    setBrowserVerify(fn: (netns: string) => Promise<void>) { verifyBrowser = fn; },
     setFailStart(value: boolean) { failStart = value; },
   };
 }
@@ -287,6 +294,247 @@ describe('NamespaceNetworks', () => {
     expect(states).toContainEqual(['ns2', 'fault']);
     expect(states).toContainEqual(['ns3', 'fault']);
     await network.close();
+  });
+});
+
+describe('NamespaceNetworks.attachBrowser', () => {
+  const key = 'a'.repeat(64);
+  const netnsFor = (id = key) => '/run/netns/browser-' + id;
+  async function ready(fake = fakeDriver()) {
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const parent = await network.ensure('ns1');
+    return { fake, cfg, network, parent };
+  }
+
+  it('在身份 netns 用所属 Namespace 节点启动网关并核验，close 幂等且不删 netns', async () => {
+    const { fake, cfg, network, parent } = await ready();
+    const lease = await network.attachBrowser({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false,
+    });
+    expect(lease.verified).toBe(true);
+    expect(fake.starts).toHaveLength(2);
+    expect(fake.starts[1]).toEqual({ netns: netnsFor(), proxy: cfg.nodes[0].proxy });
+    expect(fake.browserVerified).toEqual([netnsFor()]);
+    expect(fake.gateways[1].stopped).toBe(false);
+    await lease.close();
+    expect(fake.gateways[1].stopped).toBe(true);
+    expect(fake.gateways[0].stopped).toBe(false);
+    expect(fake.removed).toEqual([]);
+    await lease.close();
+    expect(fake.gateways[1].stop).toHaveBeenCalledTimes(1);
+    await network.close();
+    expect(fake.gateways[0].stopped).toBe(true);
+    expect(fake.removed).toEqual([parent.netns]);
+  });
+
+  it('无节点、未就绪、非法参数、缺少核验或核验失败均阻断且不回落直连', async () => {
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }, { id: 'ns2', nodeId: null }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const spec = (extra: Partial<Parameters<NamespaceNetworks['attachBrowser']>[0]> = {}) => ({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: '/run/netns/ce-000000000000000000000000',
+      allowDirect: false as const, ...extra,
+    });
+    const idle = await faultOf(() => network.attachBrowser(spec()));
+    expect(idle).toMatchObject({ code: 'EGRESS_BLOCKED', error: { retryable: true } });
+    expect(fake.starts).toEqual([]);
+
+    const parent = await network.ensure('ns1');
+    expect(fake.starts).toHaveLength(1);
+    const noNode = await faultOf(() => network.attachBrowser(spec({
+      namespaceId: 'ns2', parentNetns: parent.netns,
+    })));
+    expect(noNode).toMatchObject({ code: 'EGRESS_BLOCKED', error: { retryable: true } });
+    for (const bad of [
+      spec({ parentNetns: parent.netns === netnsFor() ? '/run/netns/other' : netnsFor() }),
+      spec({ parentNetns: `/run/netns/ce-${'f'.repeat(24)}` }),
+      spec({ netns: '/run/netns/other' }),
+      spec({ key: 'bad key', netns: netnsFor('bad key') }),
+      spec({ parentNetns: parent.netns, allowDirect: true as unknown as false }),
+    ]) {
+      const error = await faultOf(() => network.attachBrowser(bad));
+      expect(error).toMatchObject({ code: 'EGRESS_BLOCKED', error: { retryable: true } });
+    }
+    expect(fake.starts).toHaveLength(1);
+
+    const original = fake.driver.verifyBrowser;
+    fake.driver.verifyBrowser = undefined;
+    const noVerify = await faultOf(() => network.attachBrowser(spec({ parentNetns: parent.netns })));
+    expect(noVerify).toMatchObject({ code: 'EGRESS_BLOCKED', error: { retryable: true } });
+    expect(fake.starts).toHaveLength(1);
+    fake.driver.verifyBrowser = original;
+
+    fake.setBrowserVerify(async () => { throw new Error('隔离核验失败'); });
+    const failed = await faultOf(() => network.attachBrowser(spec({ parentNetns: parent.netns })));
+    expect(failed).toMatchObject({ code: 'EGRESS_BLOCKED', error: { retryable: true } });
+    expect(fake.starts).toHaveLength(2);
+    expect(fake.starts[1]).toEqual({ netns: netnsFor(), proxy: cfg.nodes[0].proxy });
+    expect(fake.gateways[1].stopped).toBe(true);
+
+    fake.setBrowserVerify(async () => {});
+    const lease = await network.attachBrowser(spec({ parentNetns: parent.netns }));
+    expect(lease.verified).toBe(true);
+    expect(fake.starts).toHaveLength(3);
+    expect(fake.gateways[2].stopped).toBe(false);
+    await lease.close();
+    await network.close();
+  });
+
+  it('同 key 重复挂载先停旧网关，旧租约 close 不影响新租约', async () => {
+    const { fake, network, parent } = await ready();
+    const spec = { key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false as const };
+    const first = await network.attachBrowser(spec);
+    const oldGateway = fake.gateways[1];
+    const second = await network.attachBrowser(spec);
+    expect(oldGateway.stopped).toBe(true);
+    const newGateway = fake.gateways[2];
+    expect(newGateway.stopped).toBe(false);
+    await first.close();
+    expect(newGateway.stopped).toBe(false);
+    expect(newGateway.stop).not.toHaveBeenCalled();
+    await second.close();
+    expect(newGateway.stopped).toBe(true);
+    await network.close();
+  });
+
+  it('lease.close 失败保留租约，重试关闭后可重新挂载', async () => {
+    const { fake, network, parent } = await ready();
+    const spec = { key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false as const };
+    const first = await network.attachBrowser(spec);
+    const gateway = fake.gateways[1];
+    gateway.stop.mockRejectedValueOnce(new Error('关闭失败'));
+    await expect(first.close()).rejects.toThrow('关闭失败');
+    const second = await network.attachBrowser(spec);
+    expect(gateway.stopped).toBe(true);
+    expect(second.verified).toBe(true);
+    expect(fake.starts).toHaveLength(3);
+    await second.close();
+    await network.close();
+  });
+
+  it('Namespace 网关意外退出时立即停止所属浏览器网关', async () => {
+    const { fake, network, parent } = await ready();
+    const lease = await network.attachBrowser({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false,
+    });
+    const browserGateway = fake.gateways[1];
+    fake.gateways[0].crash();
+    await vi.waitFor(() => expect(browserGateway.stopped).toBe(true));
+    expect(network.state('ns1')).toBe('fault');
+    await lease.close();
+    expect(browserGateway.stop).toHaveBeenCalledTimes(1);
+    await network.close();
+  });
+
+  it('switch 与 close 停止浏览器网关，reset 只失效句柄且不调用已死 VM 网关 stop', async () => {
+    const fake = fakeDriver();
+    let cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    const parent = await network.ensure('ns1');
+    const lease = await network.attachBrowser({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false,
+    });
+    const browserGateway = fake.gateways[1];
+    cfg = config([{ id: 'ns1', nodeId: 'n2' }]);
+    await network.switch(new Set(['ns1']), async () => {});
+    expect(browserGateway.stopped).toBe(true);
+    expect(fake.gateways[0].stopped).toBe(true);
+    await lease.close();
+    expect(browserGateway.stop).toHaveBeenCalledTimes(1);
+    await network.ensure('ns1');
+    expect(network.state('ns1')).toBe('ok');
+    await network.close();
+
+    const resetFake = fakeDriver();
+    const resetCfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const resetNetwork = new NamespaceNetworks(resetFake.driver, () => resetCfg);
+    const resetParent = await resetNetwork.ensure('ns1');
+    const resetLease = await resetNetwork.attachBrowser({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: resetParent.netns, allowDirect: false,
+    });
+    const resetBrowser = resetFake.gateways[1];
+    resetNetwork.reset();
+    expect(resetNetwork.state('ns1')).toBe('fault');
+    expect(resetFake.gateways[0].stopped).toBe(false);
+    expect(resetBrowser.stopped).toBe(false);
+    await resetLease.close();
+    expect(resetBrowser.stop).not.toHaveBeenCalled();
+    expect(resetFake.removed).toEqual([]);
+    await resetNetwork.close();
+    expect(resetFake.removed).toEqual([]);
+  });
+
+  it('close 停止活动浏览器网关，只删除父 Namespace netns', async () => {
+    const { fake, network, parent } = await ready();
+    const lease = await network.attachBrowser({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false,
+    });
+    expect(lease.verified).toBe(true);
+    const browserGateway = fake.gateways[1];
+    await network.close();
+    expect(browserGateway.stopped).toBe(true);
+    expect(fake.gateways[0].stopped).toBe(true);
+    expect(fake.removed).toEqual([parent.netns]);
+    await lease.close();
+    expect(browserGateway.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('经 vmGateways 在身份 netns 启动非持久 TUN 并通过 VM 执行层核验', async () => {
+    const calls: string[][] = [];
+    const spawns: { argv: string[]; configs: any[]; exited: () => void }[] = [];
+    const exec = vi.fn(async (argv: string[]) => {
+      calls.push(argv);
+      if (argv[0] === 'nsenter' && argv.includes('sh')) return { code: 0, stdout: 'net:[4242]\n', stderr: '' };
+      if (argv[0] === 'nsenter' && argv.some(arg => arg === 'curl' || arg.endsWith('/curl'))) {
+        return { code: 0, stdout: 'ip=198.51.100.1\nloc=US\n', stderr: '' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const spawn = vi.fn((argv: string[]) => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let resolveExit!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => { resolveExit = resolve; });
+      const configs: any[] = [];
+      stdin.on('data', (chunk: Buffer) => {
+        configs.push(JSON.parse(chunk.toString().trim()));
+        stdout.write('started\n');
+      });
+      stdin.on('end', () => resolveExit({ code: 0, signal: null }));
+      const proc = {
+        child: { stdin, stdout, stderr, pid: 123, kill: vi.fn(() => resolveExit({ code: null, signal: 'SIGKILL' })) },
+        pid: 123, exited, stop: vi.fn(async () => { resolveExit({ code: null, signal: 'SIGKILL' }); }),
+      };
+      spawns.push({ argv, configs, exited: () => resolveExit({ code: 0, signal: null }) });
+      return proc;
+    });
+    const vm = { ensure: vi.fn(async () => {}), exec, spawn } as unknown as VmHost;
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    const network = new NamespaceNetworks(vmGateways(vm), () => cfg);
+    const parent = await network.ensure('ns1');
+    const lease = await network.attachBrowser({
+      key, namespaceId: 'ns1', netns: netnsFor(), parentNetns: parent.netns, allowDirect: false,
+    });
+    expect(lease.verified).toBe(true);
+    expect(spawns).toHaveLength(2);
+    expect(spawns[0].argv.at(-1)).toBe(parent.netns);
+    expect(spawns[1].argv.at(-1)).toBe(netnsFor());
+    expect(spawns[1].configs[0]).toMatchObject({
+      mode: 'rule', rules: ['MATCH,ONLY'],
+      proxies: [expect.objectContaining({ server: '203.0.113.1080', port: 1080, name: 'ONLY' })],
+    });
+    const verifyCall = calls.find(argv => argv[0] === 'nsenter' && argv.includes('sh'));
+    expect(verifyCall).toEqual(expect.arrayContaining(['--net=' + netnsFor(), 'sh', '-eu', '-c']));
+    expect(verifyCall!.at(-1)).toContain('tun type tun');
+    expect(verifyCall!.at(-1)).toContain('disable_ipv6');
+    await lease.close();
+    expect(calls.some(argv => argv[0] === 'ip' && argv[1] === 'netns' && argv[2] === 'del'
+      && argv[3] === 'browser-' + key)).toBe(false);
+    await network.close();
+    expect(calls.some(argv => argv[0] === 'ip' && argv[1] === 'netns' && argv[2] === 'del'
+      && argv[3] === 'browser-' + key)).toBe(false);
   });
 });
 

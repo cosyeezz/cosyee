@@ -29,6 +29,8 @@ export interface HostOptions {
   takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
   guest?: GuestInstall;
   cli?: Cli;
+  /** 运行时注入的位置解析与宿主回环转发能力；缺省时 login 明确报不支持。 */
+  placement?: (() => LoginPlacement) | LoginPlacement;
 }
 
 type LoginMode = 'chatgpt' | 'apiKey' | 'deviceAuth' | 'agy';
@@ -87,6 +89,29 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     };
   }
 
+  async function spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess> {
+    if (codex ? !['chatgpt', 'apiKey', 'deviceAuth'].includes(mode) : mode !== 'agy') throw fault('UNSUPPORTED', '不支持该登录方式');
+    const account = ref(id);
+    const vm = placement.resolve(account).mode === 'vm';
+    const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');
+    const cli = vm ? { command: type } : options.cli ?? { command: type };
+    const args = codex ? ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
+      ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] :
+      ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
+    if (!codex) env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
+    let stop: (() => Promise<void>) | undefined;
+    if (vm && mode === 'chatgpt') {
+      if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口 1455 转发');
+      stop = await placement.forwardLogin(account, 1455);
+    }
+    try {
+      const proc = await placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
+        { env: childEnv({ accountId: id, home, env, unset }), signal });
+      if (stop) void proc.exited.then(stop, stop).catch(() => {});
+      return proc;
+    } catch (e) { await stop?.(); throw e; }
+  }
+
   return {
     type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login',
@@ -123,27 +148,13 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       if (!r.ok) throw fault('SESSION_NOT_FOUND', '迁移原生会话失败');
       return { ...native, id: r.sessionId };
     },
-    async spawnLogin(placement, id, mode, signal) {
-      if (codex ? !['chatgpt', 'apiKey', 'deviceAuth'].includes(mode) : mode !== 'agy') throw fault('UNSUPPORTED', '不支持该登录方式');
-      const account = ref(id);
-      const vm = placement.resolve(account).mode === 'vm';
-      const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');
-      const cli = vm ? { command: type } : options.cli ?? { command: type };
-      const args = codex ? ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
-        ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] :
-        ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
-      if (!codex) env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
-      let stop: (() => Promise<void>) | undefined;
-      if (vm && mode === 'chatgpt') {
-        if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口 1455 转发');
-        stop = await placement.forwardLogin(account, 1455);
-      }
-      try {
-        const proc = await placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
-          { env: childEnv({ accountId: id, home, env, unset }), signal });
-        if (stop) void proc.exited.then(stop, stop).catch(() => {});
-        return proc;
-      } catch (e) { await stop?.(); throw e; }
-    },
+    spawnLogin,
+    ...codex ? {
+      async login(id: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess> {
+        if (!options.placement) throw fault('UNSUPPORTED', '尚未接入 Codex 登录服务');
+        const placement = typeof options.placement === 'function' ? options.placement() : options.placement;
+        return spawnLogin(placement, id, (o?.mode ?? 'chatgpt') as LoginMode, o?.signal);
+      },
+    } : {},
   };
 }

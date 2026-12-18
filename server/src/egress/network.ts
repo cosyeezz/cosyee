@@ -1,6 +1,6 @@
 import type { EgressInfo, TopologyExit, TopologyNamespace } from '@cosyee/shared';
 import { fault, type NamespaceNetwork } from '../engine/contract.js';
-import type { Gateway, GatewayDriver } from './gateway.js';
+import { browserBlocked, type Gateway, type GatewayDriver } from './gateway.js';
 import type { ProxySpec } from './nodes.js';
 import type { Configuration } from './store.js';
 
@@ -13,6 +13,16 @@ interface Space {
   timer?: NodeJS.Timeout;
   opening?: Promise<{ netns: string }>;
   exited?: boolean;
+}
+
+interface BrowserLease {
+  key: string;
+  namespaceId: string;
+  netns: string;
+  parentNetns: string;
+  gateway?: Gateway;
+  closed: boolean;
+  closing?: Promise<void>;
 }
 
 function blocked() {
@@ -29,10 +39,13 @@ export function changedSpaces(before: Configuration, after: Configuration) {
 
 export class NamespaceNetworks implements NamespaceNetwork {
   private readonly spaces = new Map<string, Space>();
+  private readonly browsers = new Map<string, BrowserLease>();
+  private readonly browserQueue = new Map<string, Promise<unknown>>();
   private readonly listeners = new Set<(id: string, state: State) => void>();
   private readonly paused = new Set<string>();
   private readonly faults = new Set<string>();
   private closed = false;
+  private generation = 0;
 
   constructor(private driver: GatewayDriver, private config: () => Configuration) {}
 
@@ -40,6 +53,63 @@ export class NamespaceNetworks implements NamespaceNetwork {
     const c = this.config();
     const nodeId = c.namespaces.find(n => n.id === id)?.nodeId;
     return nodeId && c.nodes.find(n => n.id === nodeId)?.proxy;
+  }
+
+  private requireBrowserTarget(
+    namespaceId: string, parentNetns: string, generation: number,
+    expected?: { space: Space; gateway: Gateway; proxy: ProxySpec },
+  ) {
+    if (this.closed || this.generation !== generation || this.paused.has(namespaceId)) throw browserBlocked();
+    const proxy = this.proxy(namespaceId);
+    const space = this.spaces.get(namespaceId);
+    if (!proxy || !space || space.netns !== parentNetns || space.state !== 'ok' || space.exited || !space.gateway) {
+      throw browserBlocked();
+    }
+    const gateway = space.gateway;
+    if (expected && (space !== expected.space || gateway !== expected.gateway || proxy !== expected.proxy)) {
+      throw browserBlocked();
+    }
+    return { space, gateway, proxy };
+  }
+
+  private closeBrowser(lease: BrowserLease): Promise<void> {
+    if (lease.closed) return Promise.resolve();
+    if (lease.closing) return lease.closing;
+    const gateway = lease.gateway;
+    if (!gateway) {
+      lease.closed = true;
+      if (this.browsers.get(lease.key) === lease) this.browsers.delete(lease.key);
+      return Promise.resolve();
+    }
+    const pending = (async () => {
+      await gateway.stop();
+      if (lease.gateway === gateway) {
+        lease.gateway = undefined;
+        lease.closed = true;
+        if (this.browsers.get(lease.key) === lease) this.browsers.delete(lease.key);
+      }
+    })();
+    lease.closing = pending;
+    const clear = () => { if (lease.closing === pending) lease.closing = undefined; };
+    void pending.then(clear, clear);
+    return pending;
+  }
+
+  private async stopBrowsers(id: string): Promise<void> {
+    const results = await Promise.allSettled(
+      [...this.browsers.values()].filter(lease => lease.namespaceId === id).map(lease => this.closeBrowser(lease)),
+    );
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+
+  private serializeBrowser<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.browserQueue.get(key) ?? Promise.resolve();
+    const run = previous.catch(() => {}).then(fn);
+    const tail = run.then(() => {}, () => {});
+    this.browserQueue.set(key, tail);
+    void tail.then(() => { if (this.browserQueue.get(key) === tail) this.browserQueue.delete(key); });
+    return run;
   }
 
   state(id: string): State {
@@ -75,21 +145,31 @@ export class NamespaceNetworks implements NamespaceNetwork {
     s.timer.unref();
   }
 
-  private async stop(s: Space) {
+  private async stop(id: string, s: Space) {
     clearTimeout(s.timer);
     const gw = s.gateway;
-    if (!gw) return;
-    // 主动停止前先摘掉引用，避免 exited 回调把这次正常停止当成故障并重试。
-    s.gateway = undefined;
-    await gw.stop();
+    if (gw) {
+      // 主动停止前先摘掉引用，避免 exited 回调把这次正常停止当成故障并重试。
+      s.gateway = undefined;
+    }
+    const tasks: Promise<void>[] = [];
+    if (gw) {
+      try { tasks.push(gw.stop()); } catch (error) { tasks.push(Promise.reject(error)); }
+    }
+    for (const lease of [...this.browsers.values()]) {
+      if (lease.namespaceId === id) tasks.push(this.closeBrowser(lease));
+    }
+    const results = await Promise.allSettled(tasks);
     clearTimeout(s.timer);
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed) throw failed.reason;
   }
 
   private async start(id: string, s: Space, proxy: ProxySpec) {
     try {
       if (!s.gateway || s.state !== 'ok') {
         this.publish(id, s, 'applying');
-        await this.stop(s);
+        await this.stop(id, s);
         s.netns ??= await this.driver.create();
         const gateway = await this.driver.start(s.netns, proxy);
         s.gateway = gateway;
@@ -100,6 +180,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
           s.gateway = undefined;
           if (this.spaces.get(id) !== s) return;
           this.publish(id, s, 'fault');
+          void this.stopBrowsers(id).catch(() => {});
           this.monitor(id, s);
         });
       }
@@ -111,7 +192,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
       return { netns: s.netns! };
     } catch {
       this.publish(id, s, 'fault');
-      await this.stop(s).catch(() => {});
+      await this.stop(id, s).catch(() => {});
       throw blocked();
     } finally {
       this.monitor(id, s);
@@ -141,6 +222,66 @@ export class NamespaceNetworks implements NamespaceNetwork {
     return this.connect(id, false);
   }
 
+  async attachBrowser(spec: {
+    key: string;
+    namespaceId: string;
+    netns: string;
+    parentNetns: string;
+    allowDirect: false;
+  }): Promise<{ verified: boolean; close(): Promise<void> }> {
+    if (!spec || typeof spec !== 'object') throw browserBlocked();
+    const { key, namespaceId, netns, parentNetns, allowDirect } = spec;
+    if (allowDirect !== false) throw browserBlocked();
+    if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(key)) throw browserBlocked();
+    if (typeof namespaceId !== 'string' || !namespaceId) throw browserBlocked();
+    if (typeof netns !== 'string' || netns !== '/run/netns/browser-' + key) throw browserBlocked();
+    if (typeof parentNetns !== 'string' || parentNetns === netns
+      || !/^\/run\/netns\/[A-Za-z0-9_-]{1,128}$/.test(parentNetns)) throw browserBlocked();
+
+    return this.serializeBrowser(key, async () => {
+      if (this.closed) throw browserBlocked();
+      const generation = this.generation;
+      this.requireBrowserTarget(namespaceId, parentNetns, generation);
+      const existing = this.browsers.get(key);
+      if (existing) {
+        try { await this.closeBrowser(existing); } catch { throw browserBlocked(); }
+      }
+      const target = this.requireBrowserTarget(namespaceId, parentNetns, generation);
+      const verifyBrowser = this.driver.verifyBrowser?.bind(this.driver);
+      if (!verifyBrowser) throw browserBlocked();
+      let gateway: Gateway;
+      try { gateway = await this.driver.start(netns, target.proxy); } catch { throw browserBlocked(); }
+      try {
+        this.requireBrowserTarget(namespaceId, parentNetns, generation, target);
+      } catch (error) {
+        await gateway.stop().catch(() => {});
+        throw error;
+      }
+      const lease: BrowserLease = {
+        key, namespaceId, netns, parentNetns, gateway, closed: false,
+      };
+      this.browsers.set(key, lease);
+      void gateway.exited.then(() => {
+        if (lease.gateway !== gateway || lease.closing) return;
+        lease.gateway = undefined;
+        lease.closed = true;
+        if (this.browsers.get(key) === lease) this.browsers.delete(key);
+      });
+      try {
+        await verifyBrowser(netns);
+        await Promise.resolve();
+        this.requireBrowserTarget(namespaceId, parentNetns, generation, target);
+        if (lease.gateway !== gateway || lease.closed || this.browsers.get(key) !== lease) {
+          throw browserBlocked();
+        }
+      } catch {
+        await this.closeBrowser(lease).catch(() => {});
+        throw browserBlocked();
+      }
+      return { verified: true, close: () => this.closeBrowser(lease) };
+    });
+  }
+
   /** 先撤老 TUN，保留 netns 和正在运行的进程，提交后仅重建变过的出口。 */
   async switch(ids: Set<string>, commit: () => Promise<void>) {
     const active = [...ids].filter(id => this.spaces.has(id));
@@ -149,7 +290,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
       for (const id of active) {
         const s = this.spaces.get(id)!;
         await s.opening?.catch(() => {});
-        await this.stop(s);
+        await this.stop(id, s);
         this.publish(id, s, 'applying');
       }
       await commit();
@@ -189,6 +330,13 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   /** 虚拟机已经退出，原有 netns 句柄全部失效。 */
   reset() {
+    this.generation++;
+    for (const lease of this.browsers.values()) {
+      lease.gateway = undefined;
+      lease.closed = true;
+      lease.closing = undefined;
+    }
+    this.browsers.clear();
     const affected = new Set<string>();
     for (const [id, s] of this.spaces) {
       clearTimeout(s.timer);
@@ -207,13 +355,23 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   async close() {
     this.closed = true;
-    await Promise.all([...this.spaces.values()].map(async s => {
+    this.generation++;
+    const spaces = [...this.spaces.entries()];
+    const ids = new Set(spaces.map(([id]) => id));
+    const mutations: Promise<void>[] = spaces.map(async ([id, s]) => {
       await s.opening?.catch(() => {});
-      await this.stop(s);
+      await this.stop(id, s);
       if (s.netns) await this.driver.remove(s.netns);
-    }));
+    });
+    for (const lease of [...this.browsers.values()]) {
+      if (!ids.has(lease.namespaceId)) mutations.push(this.closeBrowser(lease));
+    }
+    const results = await Promise.allSettled(mutations);
     this.spaces.clear();
+    this.browsers.clear();
     this.faults.clear();
     this.listeners.clear();
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed) throw failed.reason;
   }
 }

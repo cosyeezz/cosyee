@@ -10,7 +10,7 @@ import { KernelManager } from './manager.js';
 import * as processHelpers from './process.js';
 import { freePorts, kernelArgs, kernelEnv, type KernelLaunch, KernelProcess } from './process.js';
 import { FileSecretBackend, SubscriptionSecrets, VAULT_TYPE_PROXY_SUB } from './secrets.js';
-import type { KernelKind } from './subscription.js';
+import type { KernelKind } from '../../egress/subscription.js';
 
 vi.mock('../../claude/bin.js', () => ({ killTree: vi.fn(), killTreeSync: vi.fn() }));
 

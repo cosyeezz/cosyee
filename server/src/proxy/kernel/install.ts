@@ -9,7 +9,7 @@ import { fetchJsonLimited } from '../../components/common.js';
 import { DOWNLOAD_HOSTS, downloadFile, extractArchive, findFile } from '../../pack/fetchFile.js';
 import { proxyDir } from '../settings.js';
 import { withBootstrap, type BootstrapOpts } from './net.js';
-import type { KernelKind } from './subscription.js';
+import type { KernelKind } from '../../egress/subscription.js';
 
 const REPOS: Record<KernelKind, string> = { mihomo: 'MetaCubeX/mihomo', xray: 'XTLS/Xray-core' };
 const MAX_BYTES = 120 * 1024 * 1024;
@@ -221,4 +221,3 @@ async function unzipLinux(file: string, out: string): Promise<void> {
   }
   throw new Error(`解压失败（需要 unzip、bsdtar 或 python3 之一）：${errs.join('；')}`);
 }
-

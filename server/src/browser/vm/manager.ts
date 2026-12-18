@@ -140,7 +140,17 @@ export class VmBrowserManager implements BrowserProfileLookup {
     if (instance.stopped || this.running.get(id) !== instance || instance.failureReported) return;
     instance.failureReported = true;
     void this.stop(id).catch(() => {});
-    this.options.onFailure(id);
+    this.reportFailure(id);
+  }
+
+  /** 宿主回调异常不能影响清理、去重或调用方流程；回调返回被拒绝的 Promise 时也一并吞掉。 */
+  private reportFailure(id: string): void {
+    try {
+      const result: unknown = this.options.onFailure(id);
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(result).catch(() => {});
+      }
+    } catch { /* 回调异常已隔离 */ }
   }
 
   private changed(id: string, instance: Instance): void {
@@ -240,7 +250,7 @@ export class VmBrowserManager implements BrowserProfileLookup {
     }
     if (!instance.failureReported) {
       instance.failureReported = true;
-      this.options.onFailure(id);
+      this.reportFailure(id);
     }
   }
 

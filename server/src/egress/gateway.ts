@@ -15,6 +15,8 @@ export interface GatewayDriver {
   create(): Promise<string>;
   start(netns: string, proxy: ProxySpec): Promise<Gateway>;
   remove(netns: string): Promise<void>;
+  /** 浏览器身份 netns 的隔离核验；缺失时必须由调用方按断网处理，不能假成功。 */
+  verifyBrowser?(netns: string): Promise<void>;
 }
 
 export function gatewayConfig(proxy: ProxySpec) {
@@ -97,6 +99,47 @@ with tempfile.TemporaryDirectory(prefix='egress-') as home:
 
 const prefix = '/run/netns/';
 const blocked = () => fault('EGRESS_BLOCKED', '网关或出口未通过核验，已阻断网络');
+export const browserBlocked = () =>
+  fault('EGRESS_BLOCKED', '隔离浏览器出口未核验或已阻断', { retryable: true });
+
+// 与 K 组 verifyNetwork 相同标准：身份 netns 只有 lo + 非持久 TUN、默认路由经 TUN、IPv6 关闭。
+const BROWSER_VERIFY = `
+test "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" = 1
+links=$(ip -o link show)
+test "$(printf '%s\\n' "$links" | awk 'NF {n++} END {print n+0}')" = 2
+test "$(printf '%s\\n' "$links" | awk -F': ' '
+  {
+    name=$2; sub(/@.*/, "", name);
+    if (name != "lo") next;
+    count++;
+    if (match($0, /<[^>]*>/)) {
+      flags=substr($0, RSTART+1, RLENGTH-2);
+      n=split(flags, parts, ",");
+      for (i=1; i<=n; i++) if (parts[i]=="UP") up=1;
+    }
+  }
+  END { print count+0, up+0 }')" = "1 1"
+tun=$(printf '%s\\n' "$links" | awk -F': ' '
+  {
+    name=$2; sub(/@.*/, "", name);
+    if (name == "lo") next;
+    count++;
+    if (count == 1) out=name;
+    if (match($0, /<[^>]*>/)) {
+      flags=substr($0, RSTART+1, RLENGTH-2);
+      n=split(flags, parts, ",");
+      for (i=1; i<=n; i++) if (parts[i]=="UP") up=1;
+    }
+  }
+  END { if (count == 1 && up == 1) print out }')
+test -n "$tun"
+ip -d link show dev "$tun" | grep -q 'tun type tun'
+routes=$(ip -o -4 route show default)
+test "$(printf '%s\\n' "$routes" | awk 'NF {n++} END {print n+0}')" = 1
+route_dev=$(printf '%s\\n' "$routes" | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}')
+test "$route_dev" = "$tun"
+readlink /proc/self/ns/net
+`;
 
 export function vmGateways(vm: VmHost): GatewayDriver {
   async function command(argv: string[]) {
@@ -114,6 +157,16 @@ export function vmGateways(vm: VmHost): GatewayDriver {
     async remove(netns) {
       if (!/^\/run\/netns\/ce-[0-9a-f]{24}$/.test(netns)) throw blocked();
       await command(['ip', 'netns', 'del', netns.slice(prefix.length)]);
+    },
+    async verifyBrowser(netns) {
+      if (!/^\/run\/netns\/browser-[A-Za-z0-9_-]{1,128}$/.test(netns)) throw browserBlocked();
+      let result;
+      try {
+        result = await vm.exec(['nsenter', '--net=' + netns, 'sh', '-eu', '-c', BROWSER_VERIFY], { timeoutMs: 5000 });
+      } catch {
+        throw browserBlocked();
+      }
+      if (result.code !== 0 || !/^net:\[\d+\]$/.test(result.stdout.trim())) throw browserBlocked();
     },
     async start(netns, proxy) {
       const config = gatewayConfig(proxy);
