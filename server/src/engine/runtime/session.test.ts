@@ -1,11 +1,12 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
-import type { EngineMessage } from '@cosyee/shared';
-import { fault, type DriverEvent } from '../contract.js';
+import { expect, it, vi } from 'vitest';
+import { REQUIRED_CAPS, type EngineMessage, type HistoryQuery } from '@cosyee/shared';
+import { fault, type DriverEvent, type EngineAdapter, type NativeSessionRef } from '../contract.js';
 import { SessionEvents } from './events.js';
 import { fixture } from './fake-adapter.js';
+import { createHostTestRegistry } from './testing.js';
 
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
 
@@ -116,4 +117,91 @@ it.each([{ eventLimit: 1 }, { byteLimit: 400 }])('补发窗口 %o 淘汰最旧�
   expect((await iter.next()).value).toMatchObject({ kind: 'message', seq: 4, data: 'after' });
   stream.finish();
   expect((await iter.next()).done).toBe(true);
+});
+
+function nativeAdapter(entries: unknown[]) {
+  const type = 'native-mock';
+  const ref = { machine: 'local', type, accountId: 'a' };
+  const native: NativeSessionRef = { kind: 'mock', id: 'native-1' };
+  const views: { native: NativeSessionRef; cwd: string; q: HistoryQuery }[] = [];
+  const adapter: EngineAdapter = {
+    type, label: '原生模拟', icon: 'test', history: 'native',
+    capabilities: [...REQUIRED_CAPS, 'steer'].map((id) => ({ id, version: 1 })),
+    async accounts() { return [{ ref, label: 'a', state: 'ready', isDefault: true }]; },
+    async defaultAccount() { return 'a'; },
+    async site() { return { home: tmpdir(), env: {}, mounts: [] }; },
+    async guestInstall() { throw fault('UNSUPPORTED', '不安装测试驱动'); },
+    nativeHistory: {
+      async page(nativeRef, cwd, q) {
+        views.push({ native: nativeRef, cwd, q });
+        return { version: 'native-v1', entries: structuredClone(entries) };
+      },
+      async toolDetail() { return null; },
+      async remove() {},
+    },
+    async createDriver() {
+      return {
+        async probe() { return { available: true }; },
+        async models() { return [{ id: 'one', label: 'one', efforts: [] }]; },
+        async inventory() { return { tools: [], mcp: [] }; },
+        async start(_spec, emit) {
+          return {
+            native,
+            async prompt({ turnId, messages }) {
+              emit({ kind: 'turn.start', data: { turnId, messageIds: messages.map((m) => m.messageId),
+                startedBy: 'message', startedAt: Date.now() } });
+            },
+            async steer(message) {
+              emit({ kind: 'steer.consumed', data: { messageId: message.messageId } });
+            },
+            async interrupt() {},
+            async configure() { return {}; },
+            async reply() { return { ok: true }; },
+            async inventory() { return { tools: [], mcp: [] }; },
+            async close() {},
+          };
+        },
+        async release() {},
+        async dispose() {},
+      };
+    },
+  };
+  return { adapter, registry: createHostTestRegistry([adapter]), views };
+}
+
+it('原生历史按消息 ID 批量合并 prompt 与 steer 的元数据，无关条目保持不变', async () => {
+  const entries = [
+    { type: 'user', uuid: 'prompt-1', message: { role: 'user', content: '提问' } },
+    { type: 'assistant', uuid: 'answer-1', message: { role: 'assistant', content: [{ type: 'text', text: '回答' }] } },
+    { type: 'attachment', uuid: 'attach-1',
+      attachment: { type: 'queued_command', commandMode: 'prompt', prompt: '插话', source_uuid: 'steer-1' } },
+    { type: 'user', uuid: 'native-only', message: { role: 'user', content: '原生消息' } },
+  ];
+  const { adapter, registry, views } = nativeAdapter(entries);
+  try {
+    const s = await (await registry.get(adapter.type)).open({ cwd: tmpdir() });
+    await s.send({ messageId: 'prompt-1', content: [{ type: 'text', text: '提问' }], meta: { ref: 'prompt' } });
+    expect(await s.send({ messageId: 'steer-1', content: [{ type: 'text', text: '插话' }],
+      mode: 'steer', meta: { ref: 'steer' } })).toMatchObject({ state: 'steered' });
+    await s.close();
+
+    const stored = registry.store.page(s.sessionId, { turns: 'all' }).entries as
+      { uuid?: string; meta?: unknown }[];
+    expect(stored.find((e) => e.uuid === 'prompt-1')?.meta).toEqual({ ref: 'prompt' });
+    expect(stored.find((e) => e.uuid === 'steer-1')?.meta).toEqual({ ref: 'steer' });
+
+    const batch = vi.spyOn(registry.store, 'messageMetas');
+    const page = await s.history({ turns: 'all' });
+    expect(batch).toHaveBeenCalledOnce();
+    expect(batch.mock.calls[0][1]).toEqual(['prompt-1', 'steer-1', 'native-only']);
+    expect(views).toEqual([{ native: { kind: 'mock', id: 'native-1' }, cwd: tmpdir(), q: { turns: 'all' } }]);
+    expect(page).toMatchObject({ version: 'native-v1' });
+    expect(page.entries).toEqual([
+      { ...entries[0], meta: { ref: 'prompt' } },
+      entries[1],
+      { ...entries[2], meta: { ref: 'steer' } },
+      entries[3],
+    ]);
+    expect(page.entries[3]).not.toHaveProperty('meta');
+  } finally { await registry.dispose(); }
 });

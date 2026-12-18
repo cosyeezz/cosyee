@@ -34,6 +34,7 @@ type Turn = NonNullable<HistoryPage['turns']>[number];
 export class Store {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
+  private depth = 0;
 
   constructor(file: string) {
     const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -63,14 +64,21 @@ export class Store {
   }
 
   transaction<T>(work: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+    const savepoint = `runtime_sp_${this.depth}`;
+    const root = this.depth === 0;
+    this.db.exec(root ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`);
+    this.depth++;
     try {
       const result = work();
-      this.db.exec('COMMIT');
+      this.db.exec(root ? 'COMMIT' : `RELEASE ${savepoint}`);
       return result;
     } catch (e) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec(root ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+      } catch {}
       throw e;
+    } finally {
+      this.depth--;
     }
   }
 
@@ -119,17 +127,23 @@ export class Store {
     this.sql('UPDATE sessions SET version=? WHERE id=?').run(randomUUID(), s);
   }
   start(s: string, turn: EngineTurn, anchor?: string) {
-    this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
-    this.bump(s);
+    this.transaction(() => {
+      this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
+      this.bump(s);
+    });
   }
   end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number) {
-    this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
-      .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
-    this.bump(s);
+    this.transaction(() => {
+      this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
+        .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
+      this.bump(s);
+    });
   }
   usage(s: string, t: string, data: EngineUsage) {
-    this.sql('INSERT OR REPLACE INTO usages VALUES(?,?,?,?)').run(s, data.requestId, t, JSON.stringify(data));
-    this.bump(s);
+    this.transaction(() => {
+      this.sql('INSERT OR REPLACE INTO usages VALUES(?,?,?,?)').run(s, data.requestId, t, JSON.stringify(data));
+      this.bump(s);
+    });
   }
 
   user(record: RecordData, t: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
@@ -142,17 +156,35 @@ export class Store {
     const frame = input as Frame;
     if (!frame || (frame.type !== 'assistant' && frame.type !== 'user'
         && !(frame.type === 'system' && frame.subtype === 'compact_boundary'))) return;
-    const s = record.sessionId;
-    const n = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=?').get(s)?.n ?? 0) + 1;
-    const uuid = frame.uuid ?? randomUUID();
-    const data = { sessionId: s, cwd: record.cwd, timestamp: new Date(ts).toISOString(), ...frame, uuid };
-    this.sql('INSERT INTO frames VALUES(?,?,?,?)').run(s, t, n, JSON.stringify(data));
-    const ids = [uuid, frame.message?.id];
-    if (Array.isArray(frame.message?.content)) {
-      for (const block of frame.message.content) if (block?.type === 'tool_use') ids.push(block.id);
+    this.transaction(() => {
+      const s = record.sessionId;
+      const n = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=?').get(s)?.n ?? 0) + 1;
+      const uuid = frame.uuid ?? randomUUID();
+      const data = { sessionId: s, cwd: record.cwd, timestamp: new Date(ts).toISOString(), ...frame, uuid };
+      this.sql('INSERT INTO frames VALUES(?,?,?,?)').run(s, t, n, JSON.stringify(data));
+      const ids = [uuid, frame.message?.id];
+      if (Array.isArray(frame.message?.content)) {
+        for (const block of frame.message.content) if (block?.type === 'tool_use') ids.push(block.id);
+      }
+      for (const id of ids) if (id) this.sql('INSERT OR IGNORE INTO locations VALUES(?,?,?)').run(s, id, n);
+      this.bump(s);
+    });
+  }
+
+  messageMetas(s: string, ids: readonly string[]): Map<string, Record<string, unknown>> {
+    const result = new Map<string, Record<string, unknown>>();
+    const all = [...new Set(ids)];
+    for (let i = 0; i < all.length; i += 500) {
+      const chunk = all.slice(i, i + 500);
+      const rows = this.sql(`SELECT l.id, f.data FROM locations l JOIN frames f ON f.s=l.s AND f.n=l.n
+        WHERE l.s=? AND l.id IN (${chunk.map(() => '?').join(',')})`).all(s, ...chunk);
+      for (const row of rows) {
+        const id = String(row.id);
+        const data = JSON.parse(String(row.data)) as { type?: unknown; uuid?: unknown; meta?: Record<string, unknown> };
+        if (data.type === 'user' && data.uuid === id && data.meta !== undefined) result.set(id, data.meta);
+      }
     }
-    for (const id of ids) if (id) this.sql('INSERT OR IGNORE INTO locations VALUES(?,?,?)').run(s, id, n);
-    this.bump(s);
+    return result;
   }
 
   detail(s: string, id: string) {
@@ -214,4 +246,3 @@ export class Store {
     });
   }
 }
-

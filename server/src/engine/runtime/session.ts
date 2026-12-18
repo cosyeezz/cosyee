@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   AccountRef, ConfigureSession, EgressInfo, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
-  EngineSessionInfo, EventCursor, HistoryQuery, SendResult,
+  EngineSessionInfo, EventCursor, HistoryPage, HistoryQuery, SendResult,
 } from '@cosyee/shared';
 import {
   fault, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
@@ -11,6 +11,14 @@ import { configure, invoke } from './operations.js';
 import { SessionEvents } from './events.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
+
+function nativeUserId(entry: unknown) {
+  if (!entry || typeof entry !== 'object') return undefined;
+  const e = entry as { type?: unknown; uuid?: unknown; attachment?: { source_uuid?: unknown } };
+  const source = e.attachment?.source_uuid;
+  if (typeof source === 'string') return source;
+  return e.type === 'user' && typeof e.uuid === 'string' ? e.uuid : undefined;
+}
 
 export class Session implements EngineSession {
   readonly sessionId: string;
@@ -416,9 +424,27 @@ export class Session implements EngineSession {
     const adapter = this.engine.adapter;
     if (adapter.history === 'native' && this.record.native) {
       supported(adapter.nativeHistory);
-      return adapter.nativeHistory.page(this.record.native, this.record.cwd, q);
+      const page = await adapter.nativeHistory.page(this.record.native, this.record.cwd, q);
+      return this.mergeNativeMeta(page);
     }
     return this.store.page(this.sessionId, q);
+  }
+
+  private mergeNativeMeta(page: HistoryPage) {
+    if (!page.entries?.length) return page;
+    const ids = new Set<string>();
+    for (const entry of page.entries) {
+      const id = nativeUserId(entry);
+      if (id) ids.add(id);
+    }
+    if (!ids.size) return page;
+    const metas = this.store.messageMetas(this.sessionId, [...ids]);
+    if (!metas.size) return page;
+    return { ...page, entries: page.entries.map((entry) => {
+      const id = nativeUserId(entry);
+      const meta = id === undefined ? undefined : metas.get(id);
+      return meta === undefined ? entry : { ...(entry as Record<string, unknown>), meta };
+    }) };
   }
 
   async toolDetail(id: string) {
