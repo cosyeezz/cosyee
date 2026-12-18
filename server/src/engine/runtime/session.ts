@@ -1,0 +1,471 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  AccountRef, ConfigureSession, EgressInfo, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
+  EngineSessionInfo, EventCursor, HistoryQuery, SendResult,
+} from '@cosyee/shared';
+import {
+  fault, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
+} from '../contract.js';
+import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
+import { configure, invoke } from './operations.js';
+import { SessionEvents } from './events.js';
+import type { LocalEngine } from './engine.js';
+import type { RecordData } from './store.js';
+
+export class Session implements EngineSession {
+  readonly sessionId: string;
+  readonly machine: string;
+  readonly registry;
+  readonly stream: SessionEvents;
+  live?: DriverSession;
+  tools = new Set<string>();
+  paths?: PathMap;
+  private target?: PlacementTarget;
+  restart = false;
+  private invalid = false;
+  private chain = Promise.resolve();
+  private generation = 0;
+  private leave?: () => void;
+  private readonly temporaryIds = new Set<string>();
+  private readonly steering = new Set<string>();
+  private pending?: { turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean };
+  private stopping = false;
+
+  constructor(readonly engine: LocalEngine, public record: RecordData) {
+    this.registry = engine.registry;
+    this.sessionId = record.sessionId;
+    this.machine = engine.machine;
+    this.stream = new SessionEvents(this.sessionId, {
+      egress: this.registry.placement.egress(record.account),
+      settings: { model: record.model, effort: record.effort, revision: record.revision },
+      requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
+      queue: record.ephemeral ? [] : this.store.pending(this.sessionId),
+    }, this.registry.options);
+  }
+
+  get store() { return this.registry.store; }
+  get current() { return this.stream.state; }
+  get busy() { return !!this.current.turn || !!this.pending; }
+  owns(ref: AccountRef) { return !!this.leave && accountKey(ref) === accountKey(this.record.account); }
+  private get persistent() { return !this.record.ephemeral; }
+
+  check() {
+    if (this.invalid || this.engine.closing) throw fault('SESSION_CLOSED', '会话已释放');
+  }
+
+  // 只串行化控制命令，驱动回报直接折叠，不等当前命令完成。
+  private serial<T>(fn: () => Promise<T>, shutdown = false): Promise<T> {
+    const operation = this.chain.then(async () => {
+      if (!shutdown) this.check();
+      try { return await fn(); } catch (e) { throw asFault(e); }
+    });
+    this.chain = operation.then(() => {}, () => {});
+    return operation;
+  }
+
+  describe(): EngineSessionInfo {
+    const r = this.record;
+    return structuredClone({
+      sessionId: this.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent,
+      title: r.title, status: this.current.status, model: r.model, effort: r.effort,
+      createdAt: r.createdAt, lastActiveAt: r.lastActiveAt, resumable: this.persistent,
+      epoch: this.stream.epoch, lastSeq: this.stream.seq, egress: this.current.egress, paths: r.paths,
+    });
+  }
+
+  changed() {
+    if (this.persistent) this.registry.notify({ kind: 'session', machine: this.machine, info: this.describe() });
+  }
+
+  async info() { this.check(); return this.describe(); }
+  state() { this.check(); return structuredClone(this.current); }
+  events(after?: EventCursor, o?: { signal?: AbortSignal }) {
+    this.check();
+    return this.stream.events(after, o?.signal);
+  }
+  egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
+  invalidate() { this.invalid = true; this.stream.finish(); }
+
+  private rememberRequests() {
+    this.record.requests = this.current.requests;
+    this.store.save(this.record);
+  }
+
+  private closeRequests(reason: string) {
+    for (const request of this.current.requests) {
+      if (!request.stale) this.stream.publish('request.closed', { requestId: request.requestId, reason });
+    }
+    this.rememberRequests();
+  }
+
+  private queue(items: EngineQueueItem[]) { this.stream.publish('queue', { items }); }
+
+  private delivered(item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
+    const t = this.current.turn!;
+    if (this.persistent) {
+      this.store.acknowledge(this.sessionId, item.messageId);
+      this.store.user(this.record, t.turnId, item, mode);
+    }
+    if (this.current.queue.some((q) => q.messageId === item.messageId)) {
+      this.queue(this.current.queue.filter((q) => q.messageId !== item.messageId));
+    }
+    this.stream.publish('message', userFrame(item, mode));
+  }
+
+  private startTurn(data: EngineEventMap['turn.start'] & { anchor?: string }, ts: number) {
+    if (this.current.turn || this.current.lastTurn?.turnId === data.turnId) return;
+    const pending = this.pending;
+    if (data.startedBy === 'message' && data.turnId !== pending?.turnId) return;
+    const { anchor, ...turn } = data;
+    this.store.transaction(() => {
+      if (this.persistent) this.store.start(this.sessionId, turn, anchor);
+      this.stream.publish('turn.start', turn, ts);
+      if (pending?.turnId === turn.turnId) {
+        this.pending = undefined;
+        this.delivered(pending.item, pending.queued ? 'later' : 'start');
+      }
+    });
+    this.changed();
+  }
+
+  private end(data: EngineEventMap['turn.end'], ts = Date.now()) {
+    const turn = this.current.turn;
+    if (!turn) return;
+    this.steering.clear();
+    this.record.lastActiveAt = ts;
+    this.store.transaction(() => {
+      this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled');
+      if (this.persistent) this.store.end(this.sessionId, turn, data, ts);
+    });
+    this.stream.publish('turn.end', data, ts);
+    this.changed();
+    if (!this.stopping) this.schedule();
+  }
+
+  private exit(data: Extract<DriverEvent, { kind: 'exit' }>['data']) {
+    if (!this.leave) return;
+    const error = data.error ?? (data.reason === 'crashed' ? fault('ENGINE_UNAVAILABLE', '引擎进程意外退出').error : undefined);
+    if (this.pending?.accepted) {
+      const { turnId, item } = this.pending;
+      this.startTurn({ turnId, messageIds: [item.messageId], startedAt: Date.now(), startedBy: 'message' }, Date.now());
+    } else if (this.pending) {
+      // 没收到 turn.start，prompt 也没有确认接收。失联本身不能充当交付回执。
+      const { item, queued } = this.pending;
+      this.pending = undefined;
+      if (!queued) this.queue([item, ...this.current.queue]);
+    }
+    if (error) {
+      for (const request of this.current.requests) this.stream.publish('request', { ...request, stale: true });
+      this.rememberRequests();
+    }
+    this.end(error ? { outcome: 'error', error } : { outcome: 'interrupted' });
+    if (!error && this.current.requests.length) this.closeRequests('closed');
+    if (this.current.background.length) this.stream.publish('background', { tasks: [] });
+    this.generation++;
+    this.live = undefined;
+    this.tools.clear();
+    this.leave();
+    this.leave = undefined;
+    this.stream.publish('closed', { ...data, error, resumable: this.persistent });
+    this.changed();
+  }
+
+  private receive(event: DriverEvent) {
+    const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
+    const id = this.sessionId;
+    switch (event.kind) {
+      case 'native':
+        this.record.native = event.data;
+        this.store.save(this.record);
+        return;
+      case 'exit': return this.exit(event.data);
+      case 'turn.start': return this.startTurn(event.data, ts);
+      case 'turn.end': return this.end(event.data, ts);
+      case 'steer.consumed': {
+        const item = this.current.queue.find((q) => q.messageId === event.data.messageId);
+        if (item && this.current.turn && this.steering.delete(item.messageId)) {
+          this.store.transaction(() => this.delivered(item, 'next'));
+        }
+        return;
+      }
+      case 'message':
+        if ((event.data as { type?: string })?.type === 'cosyee_user') return;
+        if (this.persistent && this.engine.adapter.history === 'runtime' && this.current.turn) {
+          this.store.frame(this.record, this.current.turn.turnId, event.data, ts);
+        }
+        break;
+      case 'usage': {
+        const turn = this.current.turn ?? this.current.lastTurn;
+        if (turn && this.persistent) this.store.usage(id, turn.turnId, event.data);
+        break;
+      }
+      case 'request.closed':
+        if (!this.current.requests.some((r) => r.requestId === event.data.requestId)) return;
+        break;
+    }
+    this.stream.publish(event.kind, event.data, ts);
+    if (event.kind === 'request' || event.kind === 'request.closed') this.rememberRequests();
+  }
+
+  async start() {
+    const r = this.record;
+    const placement = this.registry.placement;
+    if (this.live) {
+      placement.check(r.account, this.target);
+      return this.live;
+    }
+    const generation = ++this.generation;
+    let released!: () => void;
+    let draining = false;
+    const exited = new Promise<void>((resolve) => { released = resolve; });
+    const leave = await this.registry.gate.enter(r.account, {
+      label: '引擎会话', sessionId: this.sessionId, stop: () => Promise.race([exited,
+        this.serial(async () => {
+          if (generation !== this.generation) return;
+          draining = true;
+          await this.stop();
+        }, true)]),
+    });
+    this.leave = () => { leave(); if (!draining) released(); };
+    this.stream.publish('status', { status: 'starting' });
+    try {
+      await this.engine.account(r.account);
+      const { driver, account, paths } = await placement.driver(r.account);
+      this.target = placement.check(r.account);
+      this.paths = paths;
+      const request = { ...this.engine.request(r), paths };
+      const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
+      await placement.mount(r.account, mounts, r.cwd);
+      const cwd = paths?.toGuest(r.cwd) ?? r.cwd;
+      r.paths = paths ? [{ guest: cwd, host: r.cwd }, ...mounts.map(({ host, guest }) => ({ host, guest }))] : undefined;
+      this.tools = new Set(resources.cosyeeTools.map((t) => t.name));
+      placement.check(r.account, this.target);
+      const live = await driver.start({
+        sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
+        kind: r.kind, resources, systemPrompt, native: r.native,
+        unattended: !!r.unattended, ephemeral: !!r.ephemeral,
+      }, (event) => { if (generation === this.generation) this.receive(event); });
+      if (generation !== this.generation) throw fault('ENGINE_UNAVAILABLE', '引擎启动时退出');
+      this.live = live;
+      if (live.native) r.native = live.native;
+      this.store.save(r);
+      if (!this.current.turn) this.stream.publish('status', { status: 'idle' });
+      this.changed();
+      return live;
+    } catch (e) {
+      this.exit({ reason: 'crashed', error: asFault(e).error });
+      throw e;
+    }
+  }
+
+  warm() { return this.serial(async () => { await this.start(); await this.pump(); }); }
+
+  private message(item: EngineQueueItem): DriverMessage {
+    const paths = this.paths;
+    return { messageId: item.messageId, source: item.source ?? 'user',
+      content: item.content.map((p) => paths && p.type !== 'text' && p.path
+        ? { ...p, path: paths.toGuest(p.path) } : p) };
+  }
+
+  private async prompt(item: EngineQueueItem, queued: boolean): Promise<SendResult> {
+    const live = await this.start();
+    const turnId = randomUUID();
+    this.pending = { turnId, item, queued, accepted: false };
+    try {
+      await live.prompt({ turnId, messages: [this.message(item)] });
+      if (this.pending?.turnId === turnId) this.pending.accepted = true;
+      else if (this.current.queue.includes(item)) throw fault('TRANSPORT_LOST', '消息尚未确认交付');
+    } catch (e) {
+      if (this.pending?.turnId === turnId) {
+        this.pending = undefined;
+        throw e;
+      }
+      if (this.current.queue.includes(item)) throw e;
+      // 已有 turn.start 是明确的交付证明，不能因迟到的失败而重发。
+      if (this.current.turn?.turnId === turnId) this.end({ outcome: 'error', error: asFault(e).error });
+    }
+    return { state: 'started', turnId };
+  }
+
+  private schedule() {
+    if (!this.current.queue.length && !this.restart) return;
+    void this.serial(() => this.pump()).catch((e) => {
+      if (!this.invalid && !this.engine.closing) {
+        this.stream.publish('notice', { level: 'warn', message: asFault(e).message, code: asFault(e).code });
+      }
+    });
+  }
+
+  private async pump() {
+    if (this.busy || !this.live) return;
+    if (this.restart) {
+      await this.stop();
+      await this.start();
+    }
+    const item = this.current.queue[0];
+    if (item) await this.prompt(item, true);
+  }
+
+  send(input: EngineMessage) { return this.serial(() => this.submit(input)); }
+
+  private async submit(input: EngineMessage): Promise<SendResult> {
+    const id = input.messageId;
+    if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {
+      throw fault('INVALID_ARGUMENT', '消息参数无效');
+    }
+    if (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id)) return { state: 'duplicate' };
+    if (this.live) this.registry.placement.check(this.record.account, this.target);
+    if (input.mode === 'steer') supported(this.engine.has('steer'));
+    if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
+    const live = await this.start();
+    const item = structuredClone({ ...input, mode: input.mode ?? 'queue', at: Date.now() });
+    if (this.persistent) this.store.enqueue(this.sessionId, item);
+    else this.temporaryIds.add(id);
+    if (!this.busy && !this.current.queue.length) {
+      try { return await this.prompt(item, false); }
+      catch (e) {
+        if (this.current.queue.includes(item)) throw e;
+        if (this.persistent) this.store.reject(this.sessionId, id);
+        else this.temporaryIds.delete(id);
+        throw e;
+      }
+    }
+    this.queue([...this.current.queue, item]);
+    if (item.mode === 'now') return this.urgent(item);
+    if (item.mode === 'steer' && this.current.turn) {
+      supported(live.steer);
+      this.steering.add(id);
+      const turnId = this.current.turn.turnId;
+      try { await live.steer(this.message(item)); }
+      catch (e) {
+        if (this.steering.delete(id)) {
+          this.queue(this.current.queue.filter((q) => q !== item));
+          if (this.persistent) this.store.reject(this.sessionId, id);
+          else this.temporaryIds.delete(id);
+          throw e;
+        }
+      }
+      return { state: 'steered', turnId };
+    }
+    this.schedule();
+    return { state: 'queued' };
+  }
+
+  private async retract(id: string) {
+    if (!this.steering.has(id)) return true;
+    if (!await this.live?.retract?.(id)) return false;
+    return this.steering.delete(id);
+  }
+
+  unqueue(id: string) {
+    return this.serial(async () => {
+      if (this.pending?.item.messageId === id || !this.current.queue.some((q) => q.messageId === id)
+          || !await this.retract(id)) return false;
+      if (this.persistent) this.store.acknowledge(this.sessionId, id);
+      this.queue(this.current.queue.filter((q) => q.messageId !== id));
+      return true;
+    });
+  }
+
+  private async urgent(item: EngineQueueItem) {
+    if (!await this.retract(item.messageId)) throw fault('CONFLICT', '插话已交付');
+    if (this.busy) {
+      await this.live!.interrupt();
+      if (this.busy) await this.stop();
+    }
+    return this.prompt(item, true);
+  }
+
+  sendNow(id: string) {
+    return this.serial(async () => {
+      const item = this.current.queue.find((q) => q.messageId === id);
+      if (!item || this.pending?.item === item) throw fault('INVALID_ARGUMENT', '消息不在队列中');
+      return this.urgent(item);
+    });
+  }
+
+  interrupt(o?: { turnId?: string }) {
+    return this.serial(async () => {
+      const id = this.current.turn?.turnId ?? this.pending?.turnId;
+      if (!id || !this.live || (o?.turnId && id !== o.turnId)) return false;
+      await this.live.interrupt();
+      return true;
+    });
+  }
+
+  reply(requestId: string, reply: EngineReply) {
+    return this.serial(async () => {
+      const r = this.current.requests.find((r) => r.requestId === requestId);
+      if (!r) return { ok: false, reason: 'stale' };
+      if (r.stale) {
+        const text = reply.kind === 'answer' ? JSON.stringify(reply.answers) : reply.kind === 'revise'
+          ? reply.feedback : reply.kind === 'approve' ? '批准计划' : reply.message ?? '跳过问题';
+        await this.submit({ messageId: 'reply-' + requestId, content: [{ type: 'text', text }], meta: { requestId } });
+      } else {
+        const result = await this.live?.reply(requestId, reply);
+        if (!result?.ok) return result ?? { ok: false, reason: 'stale' };
+      }
+      this.receive({ kind: 'request.closed', data: { requestId, reason: 'answered' } });
+      return { ok: true };
+    });
+  }
+
+  async history(q: HistoryQuery = {}) {
+    this.check();
+    if (!this.persistent) return { version: '', entries: [] };
+    const adapter = this.engine.adapter;
+    if (adapter.history === 'native' && this.record.native) {
+      supported(adapter.nativeHistory);
+      return adapter.nativeHistory.page(this.record.native, this.record.cwd, q);
+    }
+    return this.store.page(this.sessionId, q);
+  }
+
+  async toolDetail(id: string) {
+    this.check();
+    const { native, cwd } = this.record;
+    const adapter = this.engine.adapter;
+    if (!this.persistent) return null;
+    if (adapter.history === 'native' && native) {
+      supported(adapter.nativeHistory);
+      return adapter.nativeHistory.toolDetail(native, cwd, id);
+    }
+    return this.store.detail(this.sessionId, id);
+  }
+
+  async context() { this.check(); return this.live?.context ? this.live.context() : this.current.context; }
+  configure(patch: ConfigureSession) { return this.serial(() => configure(this, patch)); }
+  refresh() {
+    void this.configure({ resources: {} }).catch(() => {
+      if (this.live) this.stream.publish('notice', { level: 'warn', message: '刷新会话资源失败' });
+    });
+  }
+  invoke = ((cap: string, op: string, payload: unknown) =>
+    this.serial(() => invoke(this, cap, op, payload))) as EngineSession['invoke'];
+
+  async stop(o?: { drain?: boolean }) {
+    this.stopping = true;
+    try {
+      if (this.live) await this.live.close(o);
+      this.exit({ reason: 'closed' });
+      this.restart = false;
+    } finally { this.stopping = false; }
+  }
+
+  shutdown() { return this.serial(() => this.stop(), true); }
+  close(o?: { drain?: boolean }) {
+    return this.serial(async () => {
+      await this.stop(o);
+      if (!this.persistent) this.registry.forget(this);
+    });
+  }
+  remove() {
+    return this.serial(async () => {
+      await this.stop();
+      const { native, cwd } = this.record;
+      if (native) await this.engine.adapter.nativeHistory?.remove(native, cwd);
+      if (this.persistent) this.store.remove(this.sessionId);
+      this.registry.forget(this);
+    });
+  }
+}

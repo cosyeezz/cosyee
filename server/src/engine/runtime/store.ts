@@ -1,0 +1,217 @@
+// 只在宿主机加载。队列、交付凭据和转录共用事务，流增量只进内存补发窗口。
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type {
+  AccountRef, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
+  EngineUsage, HistoryPage, HistoryQuery, OpenSession,
+} from '@cosyee/shared';
+import { fault, type NativeSessionRef } from '../contract.js';
+import { userFrame } from './common.js';
+
+export interface RecordData extends OpenSession {
+  sessionId: string;
+  account: AccountRef;
+  model: string;
+  kind: string;
+  createdAt: number;
+  lastActiveAt: number;
+  revision: number;
+  native?: NativeSessionRef;
+  paths?: EngineSessionInfo['paths'];
+  requests?: EngineRequest[];
+}
+
+interface Frame {
+  type?: string;
+  subtype?: string;
+  uuid?: string;
+  message?: { id?: string; content?: { type: string; id?: string; tool_use_id?: string }[] };
+}
+
+type Turn = NonNullable<HistoryPage['turns']>[number];
+
+export class Store {
+  private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
+
+  constructor(file: string) {
+    const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+    this.db = new sqlite.DatabaseSync(file);
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS inputs(s TEXT, id TEXT, item TEXT, PRIMARY KEY(s,id));
+      CREATE INDEX IF NOT EXISTS pending ON inputs(s) WHERE item IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS turns(s TEXT, id TEXT, data TEXT, anchor TEXT, PRIMARY KEY(s,id));
+      CREATE INDEX IF NOT EXISTS ordered_turns ON turns(s);
+      CREATE TABLE IF NOT EXISTS frames(s TEXT, t TEXT, n INTEGER, data TEXT, PRIMARY KEY(s,n));
+      CREATE INDEX IF NOT EXISTS turn_frames ON frames(s,t,n);
+      CREATE TABLE IF NOT EXISTS locations(s TEXT, id TEXT, n INTEGER, PRIMARY KEY(s,id));
+      CREATE TABLE IF NOT EXISTS usages(s TEXT, id TEXT, t TEXT, data TEXT, PRIMARY KEY(s,id));
+    `);
+  }
+
+  private sql(query: string) {
+    let statement = this.statements.get(query);
+    if (!statement) {
+      statement = this.db.prepare(query);
+      this.statements.set(query, statement);
+    }
+    return statement;
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  close() { this.db.close(); }
+
+  save(record: RecordData) {
+    if (record.ephemeral) return;
+    this.sql('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
+      .run(record.sessionId, JSON.stringify(record), randomUUID());
+  }
+
+  get(id: string): RecordData | undefined {
+    const row = this.sql('SELECT data FROM sessions WHERE id=?').get(id);
+    return row && JSON.parse(String(row.data));
+  }
+
+  *records(): Generator<RecordData> {
+    for (const row of this.sql('SELECT data FROM sessions').iterate()) yield JSON.parse(String(row.data));
+  }
+
+  remove(id: string) {
+    this.transaction(() => {
+      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages']) {
+        this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
+      }
+      this.sql('DELETE FROM sessions WHERE id=?').run(id);
+    });
+  }
+
+  seen(s: string, id: string) { return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND id=?').get(s, id); }
+  pending(s: string): EngineQueueItem[] {
+    return this.sql('SELECT item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid').all(s)
+      .map((row) => JSON.parse(String(row.item)));
+  }
+  enqueue(s: string, item: EngineQueueItem) {
+    this.sql('INSERT INTO inputs VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
+  }
+  acknowledge(s: string, id: string) {
+    this.sql('UPDATE inputs SET item=NULL WHERE s=? AND id=?').run(s, id);
+  }
+  reject(s: string, id: string) {
+    this.sql('DELETE FROM inputs WHERE s=? AND id=? AND item IS NOT NULL').run(s, id);
+  }
+
+  private bump(s: string) {
+    this.sql('UPDATE sessions SET version=? WHERE id=?').run(randomUUID(), s);
+  }
+  start(s: string, turn: EngineTurn, anchor?: string) {
+    this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
+    this.bump(s);
+  }
+  end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number) {
+    this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
+      .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
+    this.bump(s);
+  }
+  usage(s: string, t: string, data: EngineUsage) {
+    this.sql('INSERT OR REPLACE INTO usages VALUES(?,?,?,?)').run(s, data.requestId, t, JSON.stringify(data));
+    this.bump(s);
+  }
+
+  user(record: RecordData, t: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
+    const { text, id, ...extra } = userFrame(item, mode);
+    this.frame(record, t, { ...extra, type: 'user', uuid: id, content: item.content,
+      message: { role: 'user', content: text } }, item.at);
+  }
+
+  frame(record: RecordData, t: string, input: unknown, ts: number) {
+    const frame = input as Frame;
+    if (!frame || (frame.type !== 'assistant' && frame.type !== 'user'
+        && !(frame.type === 'system' && frame.subtype === 'compact_boundary'))) return;
+    const s = record.sessionId;
+    const n = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=?').get(s)?.n ?? 0) + 1;
+    const uuid = frame.uuid ?? randomUUID();
+    const data = { sessionId: s, cwd: record.cwd, timestamp: new Date(ts).toISOString(), ...frame, uuid };
+    this.sql('INSERT INTO frames VALUES(?,?,?,?)').run(s, t, n, JSON.stringify(data));
+    const ids = [uuid, frame.message?.id];
+    if (Array.isArray(frame.message?.content)) {
+      for (const block of frame.message.content) if (block?.type === 'tool_use') ids.push(block.id);
+    }
+    for (const id of ids) if (id) this.sql('INSERT OR IGNORE INTO locations VALUES(?,?,?)').run(s, id, n);
+    this.bump(s);
+  }
+
+  detail(s: string, id: string) {
+    const row = this.sql('SELECT data FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?)')
+      .get(s, s, id);
+    return row ? JSON.parse(String(row.data)) : null;
+  }
+
+  page(s: string, q: HistoryQuery): HistoryPage {
+    const version = String(this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version ?? '');
+    if (!q.before && !q.locate && version === q.since) return { version, entries: [], unchanged: true };
+    const end = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=? AND n<?')
+      .get(s, q.before ?? Number.MAX_SAFE_INTEGER)?.n ?? 0);
+    const count = q.turns === 'all' ? -1 : Math.min(200, Math.max(1, q.turns ?? (q.limit ? 200 : 1)));
+    const rows = this.sql(`SELECT t.id,t.data,(SELECT min(n) FROM frames WHERE s=t.s AND t=t.id) AS first
+      FROM turns t WHERE t.s=? AND (first<=? OR first IS NULL) ORDER BY rowid DESC LIMIT ?`).all(s, end, count);
+    let start = Number(rows.at(-1)?.first ?? 1);
+    if (q.limit && !q.turns) start = Math.max(start, end - Math.min(2000, Math.max(1, q.limit)) + 1);
+    if (q.locate) {
+      const hit = this.sql('SELECT n FROM locations WHERE s=? AND id=?').get(s, q.locate);
+      if (hit) start = Math.min(start, Number(hit.n));
+    }
+    const frames = this.sql('SELECT data FROM frames WHERE s=? AND n BETWEEN ? AND ? ORDER BY n').all(s, start, end);
+    const turns = this.sql(`SELECT data FROM turns WHERE s=? AND id IN
+      (SELECT DISTINCT t FROM frames WHERE s=? AND n BETWEEN ? AND ?) ORDER BY rowid`).all(s, s, start, end);
+    return { version, entries: frames.map((row) => JSON.parse(String(row.data))),
+      turns: turns.map((row) => JSON.parse(String(row.data))), hasMore: start > 1,
+      range: { startLine: start, endLine: end } };
+  }
+
+  point(s: string, messageId?: string) {
+    if (messageId === undefined) return { dropTurns: 0, row: Number.MAX_SAFE_INTEGER };
+    const hit = this.sql(`SELECT rowid,anchor,data FROM turns WHERE s=? AND id=
+      (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
+    if (!hit || !(JSON.parse(String(hit.data)) as Turn).messageIds.includes(messageId)) {
+      throw fault('INVALID_ARGUMENT', '找不到该回合的起始消息');
+    }
+    const row = Number(hit.rowid);
+    const dropTurns = Number(this.sql('SELECT count(*) AS n FROM turns WHERE s=? AND rowid>=?').get(s, row)?.n);
+    return { row, dropTurns, anchor: hit.anchor === null ? undefined : String(hit.anchor),
+      prefill: this.detail(s, messageId)?.content };
+  }
+
+  branch(s: string, row: number, target?: string) {
+    this.transaction(() => {
+      if (target) {
+        this.sql('INSERT INTO turns SELECT ?,id,data,anchor FROM turns WHERE s=? AND rowid<? ORDER BY rowid')
+          .run(target, s, row);
+        this.sql('INSERT INTO frames SELECT ?,t,n,data FROM frames WHERE s=? AND t IN (SELECT id FROM turns WHERE s=?)')
+          .run(target, s, target);
+        this.sql('INSERT INTO locations SELECT ?,id,n FROM locations WHERE s=? AND n IN (SELECT n FROM frames WHERE s=?)')
+          .run(target, s, target);
+      } else {
+        this.sql('DELETE FROM turns WHERE s=? AND rowid>=?').run(s, row);
+        this.sql('DELETE FROM frames WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);
+        this.sql('DELETE FROM locations WHERE s=? AND n NOT IN (SELECT n FROM frames WHERE s=?)').run(s, s);
+        this.bump(s);
+      }
+    });
+  }
+}
+

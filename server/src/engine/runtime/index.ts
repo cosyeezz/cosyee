@@ -1,0 +1,280 @@
+import { randomUUID } from 'node:crypto';
+import type { AccountRef, EngineSessionInfo, OpenSession, TopologyImpact } from '@cosyee/shared';
+import {
+  fault, type AccountGate, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
+  type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter,
+} from '../contract.js';
+import { accountKey, asFault, supported } from './common.js';
+import { bindGate, RuntimeGate } from './gate.js';
+import { RuntimePlacement, type PlacementOptions } from './placement.js';
+import { LocalEngine } from './engine.js';
+import { RemoteRegistry } from './remote.js';
+import { Session } from './session.js';
+import { Store, type RecordData } from './store.js';
+import type { ReplayOptions } from './events.js';
+
+export { RuntimeGate, RuntimePlacement };
+export { exposeRegistry } from './remote.js';
+export { spawnHost } from './process.js';
+export { exposeHost, connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
+export interface RegistryOptions extends ReplayOptions, PlacementOptions {
+  machine: string;
+  database: string;
+  resources: ResourceResolver;
+  gate?: AccountGate;
+  callTool?: HostServices['callTool'];
+  api?: HostServices['api'];
+}
+
+function matches(info: EngineSessionInfo, f: SessionFilter) {
+  return (f.type === undefined || f.type === info.account.type)
+    && (f.accountId === undefined || f.accountId === info.account.accountId)
+    && (f.kind === undefined || f.kind === info.kind)
+    && (f.parentId === undefined || f.parentId === info.parent?.sessionId)
+    && (f.cwd === undefined || f.cwd === info.cwd);
+}
+
+export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
+  readonly machine: string;
+  readonly store: Store;
+  readonly placement: RuntimePlacement;
+  readonly gate: AccountGate;
+  readonly resources: ResourceResolver;
+  private readonly engines = new Map<string, LocalEngine>();
+  private readonly peers = new Map<string, RemoteRegistry>();
+  private readonly handles = new Map<string, Session>();
+  private readonly listeners = new Set<(change: RegistryChange) => void>();
+  private readonly unwatch: (() => void)[];
+  private disposed?: Promise<void>;
+
+  constructor(readonly options: RegistryOptions) {
+    this.machine = options.machine;
+    this.store = new Store(options.database);
+    const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
+    this.gate = bound.gate;
+    this.resources = options.resources;
+    this.placement = new RuntimePlacement(options, (type) => this.local(type).adapter, (ref) => this.host(ref), this.gate);
+    this.unwatch = [
+      bound.off,
+      this.placement.onChange(({ account, egress }) => {
+        for (const s of this.handles.values()) {
+          if (accountKey(s.record.account) === accountKey(account)) s.egress(egress);
+        }
+      }),
+      this.resources.watch(({ type, cwd }) => {
+        for (const s of this.handles.values()) {
+          if (s.live && (!type || type === s.engine.type) && (!cwd || cwd === s.record.cwd)) s.refresh();
+        }
+      }),
+    ];
+  }
+
+  private host(ref: AccountRef): HostServices {
+    const target = this.placement.resolve(ref);
+    const check = (id: string) => {
+      const s = this.handles.get(id);
+      if (!s || !s.owns(ref)) throw fault('SESSION_CLOSED', '该账号未持有会话');
+      return s;
+    };
+    const run = async <T>(fn: () => Promise<T>, signal?: AbortSignal) => {
+      if (signal?.aborted) throw fault('CANCELLED', '宿主请求已取消');
+      this.placement.check(ref, target);
+      try { return await fn(); } catch (e) { throw asFault(e); }
+    };
+    return {
+      callTool: (call, o) => run(() => {
+        const s = check(call.sessionId);
+        supported(s.tools.has(call.name) && this.options.callTool);
+        return this.options.callTool(call, o);
+      }, o?.signal),
+      api: (id) => run(() => {
+        check(id);
+        supported(this.options.api);
+        return this.options.api(id);
+      }),
+      call: (op, payload, o) => run(() => {
+        if (o?.sessionId !== undefined) check(o.sessionId);
+        const adapter = this.local(ref.type).adapter;
+        supported(adapter.hostCall);
+        return adapter.hostCall(op, payload, { accountId: ref.accountId, sessionId: o?.sessionId });
+      }, o?.signal),
+    };
+  }
+
+  private check() {
+    if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '注册中心已关闭');
+  }
+
+  private peer(machine: string) {
+    const remote = this.peers.get(machine);
+    if (!remote) throw fault('TRANSPORT_LOST', '远程机器未连接');
+    return remote;
+  }
+
+  connectRemote(machine: string, link: Link) {
+    this.check();
+    if (!machine || machine === this.machine || this.peers.has(machine)) throw fault('CONFLICT', '机器名已占用');
+    if (link.state === 'closed') throw fault('TRANSPORT_LOST', '远程机器未连接');
+    const remote = new RemoteRegistry(machine, link, (change) => this.notify(change), () => {
+      this.peers.delete(machine);
+      this.notify({ kind: 'engines', machine });
+    });
+    this.peers.set(machine, remote);
+    this.notify({ kind: 'engines', machine });
+    return () => remote.dispose();
+  }
+
+  private local(type: string) {
+    const engine = this.engines.get(type);
+    if (!engine) throw fault('ENGINE_UNAVAILABLE', '引擎未注册');
+    engine.check();
+    return engine;
+  }
+
+  register(adapter: EngineAdapter) {
+    this.check();
+    const type = adapter.type;
+    if (this.engines.has(type)) throw fault('CONFLICT', '该引擎已注册');
+    const engine = new LocalEngine(this, adapter);
+    this.engines.set(type, engine);
+    this.notify({ kind: 'engines', machine: this.machine });
+    return () => engine.unregister();
+  }
+
+  unregister(type: string) { return this.localOrClosing(type).unregister(); }
+  private localOrClosing(type: string) {
+    const engine = this.engines.get(type);
+    if (!engine) throw fault('ENGINE_UNAVAILABLE', '引擎未注册');
+    return engine;
+  }
+
+  async detach(engine: LocalEngine) {
+    const sessions = [...this.handles.values()].filter((s) => s.engine === engine);
+    await Promise.all(sessions.map((s) => s.shutdown()));
+    await this.placement.release(engine.type);
+    await engine.adapter.dispose?.();
+    for (const s of sessions) {
+      s.invalidate();
+      this.handles.delete(s.sessionId);
+    }
+    this.engines.delete(engine.type);
+    this.notify({ kind: 'engines', machine: this.machine });
+  }
+
+  async machines() { this.check(); return [this.machine, ...this.peers.keys()]; }
+  async list(machine = this.machine) {
+    this.check();
+    if (machine !== this.machine) return this.peer(machine).list();
+    return Promise.all([...this.engines.values()].filter((e) => !e.closing).map((e) => e.describe()));
+  }
+  get(type: string): Promise<LocalEngine>;
+  get(type: string, machine?: string): Promise<Engine>;
+  async get(type: string, machine = this.machine): Promise<Engine> {
+    this.check();
+    return machine === this.machine ? this.local(type) : this.peer(machine).get(type);
+  }
+
+  add(engine: LocalEngine, o: OpenSession & { account: AccountRef; model: string },
+      extra?: Partial<RecordData>) {
+    this.check();
+    engine.check();
+    const sessionId = o.sessionId ?? randomUUID();
+    if (this.handles.has(sessionId) || this.store.get(sessionId)) throw fault('CONFLICT', '会话 ID 已存在');
+    const record: RecordData = structuredClone({ ...o, sessionId, kind: o.kind ?? 'chat',
+      createdAt: Date.now(), lastActiveAt: Date.now(), revision: 0, ...extra });
+    this.store.save(record);
+    const s = new Session(engine, record);
+    this.handles.set(sessionId, s);
+    s.changed();
+    return s;
+  }
+
+  forget(s: Session) {
+    if (this.handles.get(s.sessionId) !== s) return;
+    this.handles.delete(s.sessionId);
+    s.invalidate();
+    if (!s.record.ephemeral) this.notify({ kind: 'session.removed', machine: this.machine, sessionId: s.sessionId });
+  }
+
+  session(id: string): Promise<Session>;
+  session(id: string, machine?: string): Promise<EngineSession>;
+  async session(id: string, machine = this.machine): Promise<EngineSession> {
+    this.check();
+    if (machine !== this.machine) return this.peer(machine).session(id);
+    const existing = this.handles.get(id);
+    if (existing) return existing;
+    const record = this.store.get(id);
+    if (record) {
+      const s = new Session(this.local(record.account.type), record);
+      this.handles.set(id, s);
+      return s;
+    }
+    for (const e of this.engines.values()) {
+      const adopted = await e.adapter.adopt?.(id);
+      if (adopted) {
+        const { accountId, native, createdAt, model, ...o } = adopted;
+        const account = { machine: this.machine, type: e.type, accountId };
+        return this.handles.get(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '' },
+          { native, createdAt: createdAt ?? Date.now() });
+      }
+    }
+    throw fault('SESSION_NOT_FOUND', '会话不存在');
+  }
+
+  async sessions(filter: SessionFilter = {}, machine = this.machine) {
+    this.check();
+    if (machine !== this.machine) return this.peer(machine).sessions(filter);
+    const list: EngineSessionInfo[] = [];
+    const records = filter.live ? Array.from(this.handles.values(), (s) => s.record) : this.store.records();
+    for (const r of records) {
+      const s = this.handles.get(r.sessionId);
+      if (r.ephemeral || (filter.live && !s?.live)) continue;
+      const info = s?.describe() ?? {
+        sessionId: r.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent,
+        title: r.title, status: 'exited' as const, model: r.model, effort: r.effort,
+        createdAt: r.createdAt, lastActiveAt: r.lastActiveAt, resumable: this.engines.has(r.account.type),
+        epoch: '', lastSeq: 0, egress: this.placement.egress(r.account), paths: r.paths,
+      };
+      if (matches(info, filter)) list.push(info);
+    }
+    return list;
+  }
+
+  async byAccounts(accounts: AccountRef[]): Promise<TopologyImpact['sessions']> {
+    this.check();
+    const keys = new Set(accounts.map(accountKey));
+    const result: TopologyImpact['sessions'] = [];
+    for (const s of this.handles.values()) {
+      const { account, sessionId, title, kind, ephemeral } = s.record;
+      if (ephemeral || !keys.has(accountKey(account)) || !s.owns(account)) continue;
+      result.push({ effect: 'stop', sessionId, title, kind, type: account.type, accountId: account.accountId,
+        running: s.busy });
+    }
+    return result;
+  }
+
+  watch(cb: (change: RegistryChange) => void) {
+    this.check();
+    this.listeners.add(cb);
+    return () => { this.listeners.delete(cb); };
+  }
+
+  notify(change: RegistryChange) {
+    for (const cb of this.listeners) {
+      try { cb(structuredClone(change)); } catch { this.options.log?.('warn', '引擎监听器执行失败'); }
+    }
+  }
+
+  dispose() {
+    return this.disposed ??= Promise.resolve().then(async () => {
+      for (const remote of this.peers.values()) remote.dispose();
+      for (const off of this.unwatch) off();
+      await Promise.all([...this.engines.values()].map((e) => e.unregister()));
+      this.listeners.clear();
+      this.store.close();
+    }).catch((e) => { throw asFault(e); });
+  }
+}
+
+export function createEngineRegistry(options: RegistryOptions) { return new RuntimeRegistry(options); }
+
