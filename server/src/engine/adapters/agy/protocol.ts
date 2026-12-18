@@ -1,5 +1,7 @@
 import path from 'node:path';
-import { open, opendir } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
+import { mkdir, open, opendir, unlink } from 'node:fs/promises';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
@@ -35,15 +37,160 @@ export function catalog(info: Json) {
 
 export const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-export async function spawnAgy(ctx: DriverContext, cli: Cli | undefined, a: DriverAccount, spec?: DriverStart, hook?: string) {
+type AgyLogKind = 'fallback' | 'unknown';
+interface AgyLogState {
+  file: string;
+  offset: number;
+  carry: string;
+  fallback?: string;
+  unknown?: string;
+  listeners: Set<(line: string, kind: AgyLogKind) => void>;
+}
+const logStates = new WeakMap<Rpc, AgyLogState>();
+const fallbackPattern = /Agent\s+"[^"]*"\s+not found[^\n]*falling back to default/i;
+const unknownPattern = /unknown component:?\s*tool\s+"[^"]*"\s+not found in registry/i;
+
+/** 把 Cosyee 侧阈值转换成 agy 的 AGY_CLI_AUTO_COMPACT_OVERRIDE；支持百分比数字及 80%、800K、0.5M 写法。 */
+export function agyAutoCompactOverride(value?: number | string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0 || value > 100) throw fault('INVALID_ARGUMENT', 'Agy 自动压缩阈值不合法');
+    return `${value}%`;
+  }
+  const text = value.trim();
+  if (!/^(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?[KkMm])$/.test(text)) throw fault('INVALID_ARGUMENT', 'Agy 自动压缩阈值不合法');
+  return text;
+}
+
+export async function spawnAgy(ctx: DriverContext, cli: Cli | undefined, a: DriverAccount, spec?: DriverStart, hook?: string,
+  agent?: string, autoCompactThreshold?: number | string) {
   const delegate = spec?.kind === 'delegate';
-  const args = ['acp', ...(delegate ? ['--dangerously-skip-permissions'] : []),
-    '--gemini-dir', path.dirname(a.home), '--app-data-dir', path.basename(a.home)];
-  return new Rpc(ctx, await locate(ctx, 'agy', cli), args, spec?.cwd ?? ctx.workDir, {
-    ...childEnv(a), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_AUTO_COMPACT_OVERRIDE: '95%',
+  const override = agyAutoCompactOverride(autoCompactThreshold);
+  // 每个进程都传 --log-file，落在 Cosyee 管理账号目录的 log 下；agy 的 fallback / unknown component 只写日志。
+  const logFile = path.join(a.home, 'log', 'cosyee-acp-' + randomUUID() + '.log');
+  await mkdir(path.dirname(logFile), { recursive: true });
+  const args = ['acp', ...(delegate ? ['--dangerously-skip-permissions'] : []), ...(agent ? ['--agent', agent] : []),
+    '--gemini-dir', path.dirname(a.home), '--app-data-dir', path.basename(a.home), '--log-file', logFile];
+  const rpc = new Rpc(ctx, await locate(ctx, 'agy', cli), args, spec?.cwd ?? ctx.workDir, {
+    ...childEnv(a), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    AGY_CLI_AUTO_COMPACT_OVERRIDE: override,
     ...(spec && { COSYEE_SESSION_ID: spec.sessionId, COSYEE_BROWSER_CALLER: caller(spec.sessionId),
       COSYEE_AGY_MAIN_HOOK: hook, ...(delegate && { COSYEE_TASK_ID: spec.sessionId }) }),
   }, true);
+  logStates.set(rpc, { file: logFile, offset: 0, carry: '', listeners: new Set() });
+  return rpc;
+}
+
+/** agy 1.6.0 自定义 Agent 文件缺失/工具名非法时的回退日志。绝不带着默认全量工具继续运行。 */
+export function agyUnknownComponentError(line: string) {
+  const text = line.trim().replace(/\s+/g, ' ').slice(0, 200);
+  return fault('UNSUPPORTED', 'Agy 自定义 Agent 工具名无效（unknown component）：' + text);
+}
+
+export function agyFallbackError(line: string) {
+  if (/unknown component/i.test(line)) return agyUnknownComponentError(line);
+  const text = line.trim().replace(/\s+/g, ' ').slice(0, 200);
+  return fault('UNSUPPORTED', 'Agy 自定义 Agent 未加载（falling back to default），已拒绝以默认全量工具运行：' + text);
+}
+
+function logMatch(state: AgyLogState, line: string) {
+  if (!state.fallback && fallbackPattern.test(line)) {
+    state.fallback = line;
+    for (const listener of state.listeners) listener(line, 'fallback');
+  }
+  if (!state.unknown && unknownPattern.test(line)) {
+    state.unknown = line;
+    for (const listener of state.listeners) listener(line, 'unknown');
+  }
+}
+
+/** 增量读取 --log-file 新增内容，避免每次轮询重读整个日志。 */
+function scanLog(rpc: Rpc) {
+  const state = logStates.get(rpc);
+  if (!state) return;
+  try {
+    const st = lstatSync(state.file);
+    if (!st.isFile()) return;
+    if (st.size < state.offset) { state.offset = 0; state.carry = ''; }
+    if (st.size === state.offset) return;
+    const len = Math.min(st.size - state.offset, 256 * 1024);
+    const buffer = Buffer.allocUnsafe(len);
+    const fd = openSync(state.file, 'r');
+    let read = 0;
+    try { read = readSync(fd, buffer, 0, len, state.offset); } finally { closeSync(fd); }
+    if (read <= 0) return;
+    state.offset += read;
+    const text = state.carry + buffer.toString('utf8', 0, read);
+    const lines = text.split('\n');
+    const tail = lines.pop() ?? '';
+    state.carry = tail.length > 8192 ? tail.slice(-8192) : tail;
+    for (const line of lines) logMatch(state, line);
+    if (state.carry) logMatch(state, state.carry);
+  } catch { /* 日志尚未创建或已清理 */ }
+}
+
+/** 监听日志与 stderr 中的 agent fallback / unknown component 文本；返回清理函数。 */
+export function watchAgyFallback(rpc: Rpc, onHit: (line: string, kind: AgyLogKind) => void) {
+  const stream = rpc.proc.child.stderr;
+  let buffer = '';
+  let fallbackSeen = false;
+  let unknownSeen = false;
+  const notify = (line: string, kind: AgyLogKind) => {
+    if (kind === 'fallback') { if (fallbackSeen) return; fallbackSeen = true; }
+    else { if (unknownSeen) return; unknownSeen = true; }
+    onHit(line, kind);
+  };
+  const feed = (line: string) => {
+    if (!fallbackSeen && fallbackPattern.test(line)) notify(line, 'fallback');
+    if (!unknownSeen && unknownPattern.test(line)) notify(line, 'unknown');
+  };
+  const listener = (chunk: Buffer | string) => {
+    buffer = (buffer + String(chunk)).slice(-16384);
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) feed(line);
+    if (buffer) feed(buffer);
+  };
+  stream?.on('data', listener);
+  const state = logStates.get(rpc);
+  if (state) state.listeners.add(notify);
+  const timer = setInterval(() => scanLog(rpc), 50);
+  timer.unref?.();
+  scanLog(rpc);
+  return () => {
+    clearInterval(timer);
+    stream?.off?.('data', listener);
+    state?.listeners.delete(notify);
+  };
+}
+
+export function agyLogFallback(rpc: Rpc) {
+  scanLog(rpc);
+  return logStates.get(rpc)?.fallback;
+}
+
+export function agyLogUnknown(rpc: Rpc) {
+  scanLog(rpc);
+  return logStates.get(rpc)?.unknown;
+}
+
+export function agyLogFault(rpc: Rpc) {
+  scanLog(rpc);
+  const state = logStates.get(rpc);
+  if (state?.fallback) return agyFallbackError(state.fallback);
+  if (state?.unknown) return agyUnknownComponentError(state.unknown);
+  return undefined;
+}
+
+export async function cleanupAgyLog(rpc: Rpc) {
+  const state = logStates.get(rpc);
+  if (!state) return;
+  logStates.delete(rpc);
+  await unlink(state.file).catch(() => {});
+}
+
+export function fallbackRace<T>(work: Promise<T>, fallback: Promise<never>): Promise<T> {
+  return Promise.race([work, fallback]);
 }
 
 export async function initialize(rpc: Rpc, cwd: string, spec?: DriverStart, bridge?: Bridge) {

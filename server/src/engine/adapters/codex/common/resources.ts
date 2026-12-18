@@ -22,10 +22,9 @@ export const natives: Record<Family, Record<string, string[]>> = {
     read: ['read_file'],
     shell: ['run_command'], web: ['search_web'], ask: ['ask_question'],
     edit: ['write_file', 'edit_file'],
-    agent: ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow'],
-    plan: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
     task: ['manage_task', 'schedule', 'update_steps'],
-    other: ['list_resources', 'read_resource', 'generate_image', 'call_mcp_tool'],
+    // 1.6.0 基线不带 generate_image；MCP meta 工具在挂 MCP 时由 agy 自动加入，不能写入 agent tools。
+    other: ['list_resources', 'read_resource', 'call_mcp_tool'],
   },
 };
 
@@ -153,22 +152,13 @@ export function validate(type: Family, r: ResolvedResources, _textOnly = false) 
     ['view_file', 'grep_search', 'find_by_name', 'list_dir', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'].includes(id))) {
     throw fault('UNSUPPORTED', '无法隐藏旧版 Agy 原生工具');
   }
-  if (type === 'agy' && policy.only && !_textOnly) {
-    // ACP 只能传整服 mcpServers，模型侧原生工具无法裁剪；only 白名单排除任何原生工具都做不到。
-    const only = new Set(policy.only);
-    for (const t of nativeTools(type)) {
-      if (!only.has(t.id) && !only.has(t.name)) {
-        throw fault('UNSUPPORTED', '当前 CLI 无法隐藏原生工具 ' + t.id);
-      }
-    }
-  }
   for (const s of r.mcp) {
     const invalid = mcpInvalid(s);
     if (invalid) throw fault('INVALID_ARGUMENT', '外部 MCP 配置不合法：' + invalid);
     if (type === 'codex' && s.transport === 'sse') throw fault('UNSUPPORTED', 'Codex 不支持 SSE 服务');
-    if (type === 'agy' && (policy.only || policy.disableCategories?.length || policy.disable?.some(t =>
-      canonicalCosyeeToolName(t).startsWith('mcp__' + s.name + '__')))) {
-      throw fault('UNSUPPORTED', 'Agy 外部 MCP 仅支持按服务移除，无法逐工具或按类别裁剪');
+    if (type === 'agy' && policy.disable?.some(t =>
+      canonicalCosyeeToolName(t).startsWith('mcp__' + s.name + '__'))) {
+      throw fault('UNSUPPORTED', 'Agy 外部 MCP 仅支持按服务移除；按名裁剪只能走全局配置，会影响所有账号会话');
     }
   }
 }
@@ -326,19 +316,60 @@ export class Bridge {
   async elicit(p: Json) {
     const fields = Object.entries<Json>(p.requestedSchema?.properties ?? {});
     if (!fields.length) return { action: 'decline' };
-    const questions = fields.map(([key, field]) => ({
-      header: field.title ?? key, question: field.description || field.title || (fields.length === 1 && p.message) || key,
+    const keys = new Set(fields.map(([key]) => key));
+    // agy 1.6.0 的 elicitation：q1 的选择项是 oneOf const "1"/"2"…，q1_other 承载自由输入；
+    // 二者合并成 Cosyee 的一道提问，回答时按选择项回 const、自由文本只回 q<n>_other。
+    // 多题可只答部分题，未答题不传字段（agy 显示 User Skipped）。
+    const otherOf = new Map<string, string>();
+    for (const [key] of fields) {
+      if (!key.endsWith('_other')) continue;
+      const base = key.slice(0, -'_other'.length);
+      if (keys.has(base)) otherOf.set(base, key);
+    }
+    const paired = new Set(otherOf.values());
+    const groups = fields.filter(([key]) => !paired.has(key)).map(([key, field]) => ({
+      key, field, otherKey: otherOf.get(key),
+      question: field.description || field.title || (fields.length === 1 && p.message) || key,
+    }));
+    const questions = groups.map(({ key, field, question }) => ({
+      header: field.title ?? key,
+      question: question || key,
       options: (field.oneOf ?? []).map((o: Json) => ({ label: o.title ?? String(o.const), description: o.description })),
     }));
     const reply = await this.ask({ kind: 'question', questions }, p.toolCallId ?? p.itemId);
+    if (reply.kind === 'skip') return { action: 'cancel' };
     if (reply.kind !== 'answer') return { action: 'decline' };
     const content: Json = Object.create(null);
-    for (const [i, [key, field]] of fields.entries()) {
-      const answer = reply.answers[questions[i].question] ?? reply.answers[key];
-      const choice = field.oneOf?.find((o: Json) => o.title === answer || String(o.const) === answer);
-      if (answer == null || (field.oneOf && !choice)) return { action: 'decline' };
-      content[key] = choice ? choice.const : answer;
+    for (const group of groups) {
+      const primary = reply.answers[group.question] ?? reply.answers[group.key];
+      const separateOther = group.otherKey ? reply.answers[group.otherKey] : undefined;
+      const raw = primary ?? separateOther;
+      if (raw == null) continue;
+      const options = (group.field.oneOf ?? []) as Json[];
+      let choice = options.find((o: Json) => o.title === raw || String(o.const) === raw);
+      let extra = primary != null ? separateOther : undefined;
+      if (!choice && options.length) {
+        // 选项和补充文本同时回答时，Cosyee 以 ", " 连接；拆出选项并保留补充文本。
+        const prefixed = options
+          .filter((o: Json) => typeof o.title === 'string' && raw.startsWith(o.title + ', '))
+          .sort((a: Json, b: Json) => String(b.title).length - String(a.title).length)[0];
+        if (prefixed) {
+          choice = prefixed;
+          extra = raw.slice(String(prefixed.title).length + 2).trim();
+        }
+      }
+      if (choice) {
+        content[group.key] = String(choice.const);
+        if (group.otherKey && extra) content[group.otherKey] = extra;
+      } else if (options.length) {
+        if (!group.otherKey) continue;
+        // 自由文本绝不能放进 q<n>，否则 agy 会静默当作跳过。
+        content[group.otherKey] = raw;
+      } else {
+        content[group.key] = raw;
+      }
     }
+    if (!Object.keys(content).length) return { action: 'cancel' };
     return { action: 'accept', content };
   }
 

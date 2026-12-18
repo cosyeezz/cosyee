@@ -1,6 +1,7 @@
 // 原版接口套件使用内存管道上的假 CLI。捕获点只有 JSON-RPC、CLI 参数和 MCP 的实际响应。
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -63,6 +64,18 @@ export async function scripted(type: Family) {
     let history: Json[] = [];
     let model = 'base', effort = 'low', systemPrompt = '', url = '';
     let table: string[] = [];
+    const agentIndex = args.indexOf('--agent');
+    const agentName = agentIndex >= 0 ? args[agentIndex + 1] : undefined;
+    const geminiIndex = args.indexOf('--gemini-dir');
+    const geminiDir = geminiIndex >= 0 ? args[geminiIndex + 1] : undefined;
+    let agentTools: string[] | undefined;
+    if (agentName && geminiDir) {
+      const file = path.join(geminiDir, 'config', 'agents', agentName + '.md');
+      if (existsSync(file)) {
+        const match = /^tools:\s*\[(.*?)\]/m.exec(readFileSync(file, 'utf8'));
+        if (match) agentTools = match[1].split(',').map(s => s.trim()).filter(Boolean);
+      }
+    }
     const sessions = new Map<string, { url: string; table: string[]; systemPrompt: string; sid: string }>();
     const turns = new Map<string, { abort: ReturnType<typeof barrier>; turnId: string; id: number; request: ModelRequest }>();
     const pending = new Map<string, () => void>();
@@ -204,7 +217,15 @@ export async function scripted(type: Family) {
             if (p.config['features.multi_agent_v2.disable_native_tools'] !== true) {
               table.push('spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent');
             }
-          } else table.push('read_file', 'write_file', 'edit_file', 'ask_question', 'run_command', 'search_web');
+          } else {
+            // Agy 1.6.0 自定义 agent 的 tools 白名单真实决定模型工具表；
+            // fixture 只模拟可配置部分（manage_task 与 MCP meta 自动加入是不可控限制，见 C.md）。
+            table.push(...(agentTools ?? []));
+            if (agentTools?.length && (p.mcpServers ?? []).length) {
+              table.push('call_mcp_tool', 'list_resources', 'read_resource');
+            }
+            table = [...new Set(table)];
+          }
           systemPrompt = p.developerInstructions ?? p._meta?.antigravity?.systemPrompt?.append ?? '';
           sessions.set(key, { sid, url, table, systemPrompt });
           if (baseline && method === 'thread/resume') notify(thread, 'thread/tokenUsage/updated', { tokenUsage: baseline });
@@ -239,7 +260,10 @@ export async function scripted(type: Family) {
       stop();
     } };
   };
-  const registry = createHostTestRegistry([adapter], { spawn, workRoot: cwd, cosyeeTools: tools,
+  const fixtureTools = type === 'agy'
+    ? [...tools, { name: 'FixtureAgent', category: 'agent' as const, inputSchema: { type: 'object' }, description: 'fixture' }]
+    : tools;
+  const registry = createHostTestRegistry([adapter], { spawn, workRoot: cwd, cosyeeTools: fixtureTools,
     skills: [{ id: 'demo', name: 'demo', source: 'project', mode: 'on', dir: cwd }],
     mcp: [{ name: 'demo', transport: 'http', url: external }],
     async fetch(input, init) {

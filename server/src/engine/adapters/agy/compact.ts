@@ -1,0 +1,197 @@
+// Agy 宿主侧压缩：自定义 Agent 会话不支持 agy 原生 /compact，由宿主生成摘要并接续到新的受控会话。
+import type { DriverAccount, DriverContext, DriverStart } from '../../contract.js';
+import type { Cli, Json, Rpc } from '../codex/common/rpc.js';
+import { agySummaryAgent, ensureAgentFile } from './agents.js';
+import {
+  agyFallbackError, cleanupAgyLog, fallbackRace, initialize, responseError, spawnAgy, watchAgyFallback,
+} from './protocol.js';
+
+export const AGY_COMPACT_MARKER = '[COSYEE_COMPACT]';
+
+export function summaryPrompt(focus?: string, transcript?: string, previous?: string) {
+  const parts = [
+    AGY_COMPACT_MARKER,
+    '请把当前对话压缩成一份供后续回合继续工作的中文摘要。保留用户目标与约束、已完成工作与关键结论、涉及的文件路径、未决问题和下一步。不要调用工具，只输出摘要正文。',
+  ];
+  if (focus?.trim()) parts.push('压缩重点：' + focus.trim());
+  if (previous?.trim()) parts.push('<previous_summary>\n' + previous.trim() + '\n</previous_summary>');
+  if (transcript?.trim()) parts.push('<history>\n' + transcript.trim() + '\n</history>');
+  return parts.join('\n\n');
+}
+
+function minimalSpec(spec: DriverStart, overrides: Partial<DriverStart> = {}): DriverStart {
+  return {
+    ...spec,
+    kind: 'oneshot',
+    unattended: true,
+    ephemeral: true,
+    systemPrompt: '',
+    native: undefined,
+    resources: {
+      ...spec.resources,
+      tools: {},
+      skills: [],
+      mcp: [],
+      cosyeeTools: [],
+    },
+    ...overrides,
+  };
+}
+
+function fallbackGuard(rpc: Rpc) {
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<never>((_, rej) => { reject = rej; });
+  promise.catch(() => {});
+  let error: ReturnType<typeof agyFallbackError> | undefined;
+  const stop = watchAgyFallback(rpc, (line) => {
+    error ??= agyFallbackError(line);
+    reject(error);
+    void rpc.stop().catch(() => {});
+  });
+  return {
+    promise,
+    stop,
+    get error() { return error; },
+  };
+}
+
+function capTranscript(lines: string[], max = 60000) {
+  const text = lines.join('\n\n');
+  if (text.length <= max) return text;
+  const head = 20000;
+  const tail = max - head - 60;
+  return text.slice(0, head) + '\n\n…（中间历史已截断）…\n\n' + text.slice(-tail);
+}
+
+/**
+ * ACP session/load 要求 Agent 回放历史。这里只加载旧会话收集回放，绝不向旧会话发送 prompt，
+ * 因而不论旧会话保存的是默认 15 工具还是旧策略 agent，都不会产生模型请求。
+ */
+export async function replayOldSession(
+  ctx: DriverContext, cli: Cli | undefined, account: DriverAccount, spec: DriverStart,
+  nativeId: string, agentName: string | undefined, autoCompactThreshold?: number | string,
+): Promise<string> {
+  const rpc = await spawnAgy(ctx, cli, account, { ...minimalSpec(spec), native: { kind: 'session', id: nativeId } },
+    undefined, agentName, autoCompactThreshold);
+  const guard = fallbackGuard(rpc);
+  try {
+    const lines: string[] = [];
+    let role = '';
+    let buffer = '';
+    const flush = () => {
+      const text = buffer.trim();
+      buffer = '';
+      if (!text) return;
+      lines.push((role === 'user' ? '用户：' : role === 'agent' ? '助手：' : '') + text);
+    };
+    const toolIds = new Map<string, string>();
+    const collector = {
+      update(method: string, p: Json) {
+        if (method !== 'session/update' || p.sessionId !== nativeId) return;
+        const u = p.update ?? {};
+        const text = u.content?.text;
+        switch (u.sessionUpdate) {
+          case 'user_message_chunk':
+            if (typeof text !== 'string') return;
+            if (role !== 'user') { flush(); role = 'user'; }
+            buffer += text;
+            break;
+          case 'agent_message_chunk':
+            if (typeof text !== 'string') return;
+            if (role !== 'agent') { flush(); role = 'agent'; }
+            buffer += text;
+            break;
+          case 'tool_call':
+          case 'tool_call_update': {
+            const id = String(u.toolCallId ?? '');
+            const name = String(u.name ?? u.title ?? toolIds.get(id) ?? 'tool');
+            if (id) toolIds.set(id, name);
+            if (u.sessionUpdate === 'tool_call') {
+              flush();
+              role = '';
+              let input = u.rawInput ?? u.args ?? {};
+              if (typeof input === 'string') input = { value: input };
+              let raw = '';
+              try { raw = JSON.stringify(input); } catch { raw = String(input); }
+              lines.push('[工具调用 ' + name + '] ' + raw.slice(0, 500));
+            }
+            break;
+          }
+        }
+      },
+      request() { return Promise.resolve({ outcome: { outcome: 'cancelled' } }); },
+      gone() {},
+    };
+    rpc.listeners.set(nativeId, collector);
+    await fallbackRace(rpc.call('initialize', { protocolVersion: 1, clientCapabilities: {} }, 10000), guard.promise);
+    await fallbackRace(rpc.call('session/load', {
+      sessionId: nativeId, cwd: spec.cwd, mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: '' } } },
+    }, 180000), guard.promise);
+    if (guard.error) throw guard.error;
+    flush();
+    await rpc.call('session/close', { sessionId: nativeId }, 2000).catch(() => {});
+    return capTranscript(lines);
+  } catch (e) {
+    if (guard.error) throw guard.error;
+    throw e;
+  } finally {
+    guard.stop();
+    await rpc.stop();
+    await cleanupAgyLog(rpc);
+  }
+}
+
+/** 启动一个 tools: [] 的临时摘要 Agent，把 transcript 压缩成摘要。 */
+export async function summarizeText(
+  ctx: DriverContext, cli: Cli | undefined, account: DriverAccount, spec: DriverStart,
+  transcript: string, focus?: string, previous?: string, autoCompactThreshold?: number | string,
+): Promise<string> {
+  const agent = agySummaryAgent();
+  await ensureAgentFile(account.home, agent);
+  const temp = minimalSpec(spec);
+  const rpc = await spawnAgy(ctx, cli, account, temp, undefined, agent.name, autoCompactThreshold);
+  const guard = fallbackGuard(rpc);
+  let sessionId = '';
+  try {
+    const info = await fallbackRace(initialize(rpc, spec.cwd, temp), guard.promise);
+    sessionId = typeof info.sessionId === 'string' ? info.sessionId : '';
+    if (!sessionId) {
+      await rpc.call('session/new', { cwd: spec.cwd, mcpServers: [] }, 30000);
+      throw new Error('summary session missing sessionId');
+    }
+    let answer = '';
+    const collector = {
+      update(method: string, p: Json) {
+        if (method !== 'session/update' || p.sessionId !== sessionId) return;
+        if (p.update?.sessionUpdate === 'agent_message_chunk' && typeof p.update?.content?.text === 'string') {
+          answer += p.update.content.text;
+        }
+      },
+      request() { return Promise.resolve({ outcome: { outcome: 'cancelled' } }); },
+      gone() {},
+    };
+    rpc.listeners.set(sessionId, collector);
+    const result = await fallbackRace(rpc.call('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: summaryPrompt(focus, transcript, previous) }],
+      _meta: { messageIds: ['cosyee-compact'] },
+    }, 180000), guard.promise);
+    if (result.stopReason !== 'end_turn') {
+      throw new Error(result.stopReason === 'cancelled' ? '压缩已取消' : '摘要生成未正常结束');
+    }
+    const error = responseError(answer);
+    if (error) throw error;
+    const summary = answer.trim();
+    if (!summary || summary.startsWith('⚠')) throw new Error('摘要为空或模型不可用');
+    await rpc.call('session/close', { sessionId }, 2000).catch(() => {});
+    return summary;
+  } catch (e) {
+    if (guard.error) throw guard.error;
+    throw e;
+  } finally {
+    guard.stop();
+    await rpc.stop();
+    await cleanupAgyLog(rpc);
+  }
+}

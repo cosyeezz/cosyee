@@ -90,9 +90,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   return {
     type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login',
-      ...codex ? ['rewind'] : []].map(id => ({ id, version: 1,
-        ...(!codex && id === 'tools'
-          ? { disabledReason: 'ACP 只能传整服 MCP 与系统提示词，无法从模型工具表移除或按名裁剪原生工具' } : {}) })),
+      ...codex ? ['rewind'] : []].map(id => ({ id, version: 1 })),
     async defaultAccount({ kind }) {
       const entries = list();
       const all = await accounts(entries);

@@ -1,4 +1,4 @@
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { runEngineConformance } from '../../conformance/suite.js';
@@ -6,21 +6,31 @@ import { scripted } from '../codex/common/conformance.js';
 
 if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('agy', () => scripted('agy'));
 import { fixture, mcp, message, prompt } from '../codex/common/fixture.js';
-import { natives } from '../codex/common/resources.js';
 import { createAgyAdapter } from './index.js';
 import { AgyUsageAdapter } from './usage.js';
 
-it('原生工具锁定，无法隐藏时拒绝策略，桥只发布裁剪后的工具', async () => {
+async function agentOf(f: Awaited<ReturnType<typeof fixture>>) {
+  const first = (await f.wire())[0];
+  const argv = first.argv as string[];
+  const name = argv[argv.indexOf('--agent') + 1];
+  const content = await readFile(path.join(f.spec.cwd, 'config', 'agents', name + '.md'), 'utf8');
+  return { name, content, argv };
+}
+
+it('按策略生成并启动自定义 Agent 白名单，桥按策略裁剪，hook 仍兜底', async () => {
   const f = await fixture('agy');
   const base = f.spec.resources;
-  await expect(f.start({ unattended: true })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
-  await expect(f.start({ resources: {
-    ...base, tools: { unattended: true } as unknown as typeof base.tools,
-  } })).rejects.toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('原生提问') });
-  await expect(f.start({ resources: { ...base, tools: { only: ['mcp__cosyee__Read'] } } })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
-  expect(f.processes.size).toBe(0);
   const s = await f.start({ resources: { ...base, tools: { disableCategories: ['edit'] } } });
-  const url = (await f.wire()).find(l => l.method === 'session/new')!.params.mcpServers[0].url;
+  const wire = await f.wire();
+  const { name, content, argv } = await agentOf(f);
+  expect(name).toMatch(/^cosyee-[0-9a-f]{16}$/);
+  expect(content).toContain('excludeDefaultComponents: false');
+  expect(content).toContain('tools: [ask_question, edit_file, manage_task, read_file, run_command, schedule, search_web, update_steps, write_file]');
+  expect(argv).toContain('--log-file');
+  const logFile = argv[argv.indexOf('--log-file') + 1];
+  expect(logFile).toBe(path.join(f.spec.account.home, 'log', path.basename(logFile)));
+  expect(path.basename(logFile)).toMatch(/^cosyee-acp-[0-9a-f-]+\.log$/);
+  const url = wire.find(l => l.method === 'session/new')!.params.mcpServers[0].url;
   expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read', 'ExitPlanMode']);
   const inv = await s.inventory();
   expect(inv.tools.find(t => t.id === 'ask_question')?.locked).toBeTruthy();
@@ -86,19 +96,51 @@ it('额度查询从在线同账号日志取端口，复用请求且不写入登�
   expect(f.processes.size).toBe(1);
 });
 
-it('压缩失败不写边界，成功后上下文取 usage_update，限额给出重试时间', async () => {
+it('手动压缩走宿主摘要并换新原生会话，摘要回注下一轮', async () => {
   const f = await fixture('agy');
   const s = await f.start();
-  for (const [i, focus] of ['fail-error', 'fail-empty', 'fail-cancel', 'keep'].entries()) {
+  const oldId = s.native!.id;
+  await s.prompt(prompt('first'));
+  await f.wait('turn.end');
+  await s.compact!({});
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok', compacted: true });
+  expect(s.native!.id).not.toBe(oldId);
+  expect(s.native!.extra).toMatchObject({
+    agent: expect.stringMatching(/^cosyee-/), pendingSummary: '压缩摘要内容',
+  });
+  expect(await s.context!()).toMatchObject({ usedTokens: null, windowTokens: null });
+  const compaction = f.events.filter(e => e.kind === 'compaction')
+    .map(e => e.data as { phase: string; trigger?: string });
+  expect(compaction.some(e => e.phase === 'done' && e.trigger === 'manual')).toBe(true);
+  await s.prompt(prompt('after'));
+  expect(await f.wait('turn.end', 3)).toMatchObject({ outcome: 'ok' });
+  const prompts = (await f.wire()).filter(l => l.method === 'session/prompt');
+  expect(prompts.some(l => JSON.stringify(l.params.prompt).includes('[COSYEE_COMPACT]'))).toBe(true);
+  const injected = prompts.at(-1)!.params.prompt[0].text as string;
+  expect(injected).toContain('<conversation_summary>');
+  expect(injected).toContain('压缩摘要内容');
+  expect(s.native!.extra).not.toHaveProperty('pendingSummary');
+  await s.close();
+});
+
+it('压缩失败或取消不换会话，限额给出重试时间', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const oldId = s.native!.id;
+  for (const [i, focus] of ['compact-fail-error', 'compact-fail-empty', 'compact-fail-cancel'].entries()) {
     await s.compact!({ focus });
-    expect((await f.wait('turn.end', i + 1)).outcome).toBe(i === 3 ? 'ok' : i === 2 ? 'interrupted' : 'error');
+    expect((await f.wait('turn.end', i + 1)).outcome).toBe(i === 2 ? 'interrupted' : 'error');
+    expect(s.native!.id).toBe(oldId);
   }
-  expect(JSON.stringify(f.events).match(/compact_boundary/g)).toHaveLength(1);
+  expect(JSON.stringify(f.events).match(/compact_boundary/g) ?? []).toHaveLength(0);
+  await s.prompt(prompt('first'));
+  await f.wait('turn.end', 4);
   expect(await s.context!()).toMatchObject({ usedTokens: 20, windowTokens: 1000 });
   await s.prompt(prompt('quota'));
   const end = await f.wait('turn.end', 5);
   expect(end.error?.code).toBe('QUOTA_EXCEEDED');
   expect(end.error?.retryAt).toBeGreaterThan(Date.now());
+  await s.close();
 });
 
 it('原生工具已执行后不重放，取消长工具只发一次 end', async () => {
@@ -142,13 +184,14 @@ it('空闲时实质输出开启引擎自发回合，迟到用量不误开回合'
   await s.close();
 });
 
-it('能力声明如实标记无法隐藏的原生工具', () => {
+it('能力声明 tools 可用且不再声明 disabledReason，unattended 放开', () => {
   const adapter = createAgyAdapter({
     machine: 'local',
     accounts: { list: () => ({ list: [] }), accountFor: () => null },
   });
   const caps = new Map(adapter.capabilities.map(c => [c.id, c]));
-  expect(caps.get('tools')?.disabledReason).toContain('无法');
+  expect(caps.get('tools')).toBeTruthy();
+  expect(caps.get('tools')?.disabledReason).toBeUndefined();
   expect(caps.get('mcp')?.disabledReason).toBeUndefined();
   expect(caps.get('skills')?.disabledReason).toBeUndefined();
   expect(caps.get('ask')?.disabledReason).toBeUndefined();
@@ -167,7 +210,7 @@ it('原生锁定只标核心与固定内置，宿主封禁项不标 locked', asy
   await s.close();
 });
 
-it('桥锁定工具不受禁用影响，only 仍拒绝未覆盖的宿主封禁原生项', async () => {
+it('桥锁定工具不受禁用影响，only 只保留白名单内工具且跳过宿主封禁项', async () => {
   const f = await fixture('agy');
   const base = f.spec.resources;
   const s = await f.start({ resources: { ...base, tools: {
@@ -178,13 +221,20 @@ it('桥锁定工具不受禁用影响，only 仍拒绝未覆盖的宿主封禁�
   expect(names).toContain('ExitPlanMode');
   expect(names).not.toContain('AskUserQuestion');
   await s.close();
-  const blocked = ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow',
-    'enter_plan_mode', 'exit_plan_mode', 'submit_plan'];
-  const only = Object.values(natives.agy).flat().filter(id => !blocked.includes(id));
-  await expect(f.start({ resources: { ...base, tools: { only } } })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  const s2 = await f.start({ resources: { ...base, tools: {
+    only: ['read_file', 'search_web', 'send_message', 'invoke_subagent'],
+  } } });
+  const lines = await f.wire();
+  const argv = lines.filter(l => Array.isArray(l.argv)).at(-1)!.argv as string[];
+  const name = argv[argv.indexOf('--agent') + 1];
+  const content = await readFile(path.join(f.spec.cwd, 'config', 'agents', name + '.md'), 'utf8');
+  expect(content).toContain('tools: [read_file, search_web]');
+  expect(content).not.toContain('send_message');
+  expect(content).not.toContain('invoke_subagent');
+  await s2.close();
 });
 
-it('外部 MCP 校验拒绝畸形配置和 Agy 逐工具策略', async () => {
+it('外部 MCP 校验拒绝畸形与按名策略，整服移除与保留正确下发', async () => {
   const f = await fixture('agy');
   const base = f.spec.resources;
   await expect(f.start({ resources: { ...base,
@@ -200,17 +250,29 @@ it('外部 MCP 校验拒绝畸形配置和 Agy 逐工具策略', async () => {
     tools: { disable: ['mcp__demo__tool'] } } })).rejects
     .toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('仅支持按服务移除') });
   await expect(f.start({ resources: { ...base, mcp: [{ name: 'demo', transport: 'http', url: 'http://x' }],
-    tools: { disableCategories: ['other'] } } })).rejects
+    tools: { only: ['read_file', 'mcp__demo__tool'] } } })).rejects
     .toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('仅支持按服务移除') });
   expect(f.processes.size).toBe(0);
+  const removed = await f.start({ resources: { ...base, mcp: [{ name: 'demo', transport: 'http', url: 'http://x' }],
+    tools: { only: ['read_file'] } } });
+  const removedWire = await f.wire();
+  const removedLoad = removedWire.filter(l => l.method === 'session/new').at(-1)!;
+  expect(removedLoad.params.mcpServers.some((m: { name: string }) => m.name === 'demo')).toBe(false);
+  await removed.close();
+  const otherRemoved = await f.start({ resources: { ...base, mcp: [{ name: 'demo', transport: 'http', url: 'http://x' }],
+    tools: { disableCategories: ['other'] } } });
+  const otherWire = await f.wire();
+  const otherLoad = otherWire.filter(l => l.method === 'session/new').at(-1)!;
+  expect(otherLoad.params.mcpServers.some((m: { name: string }) => m.name === 'demo')).toBe(false);
+  await otherRemoved.close();
   const ok = await f.start({ resources: { ...base, mcp: [{ name: 'demo', transport: 'http', url: 'http://x' }] } });
-  const load = (await f.wire()).find(l => l.method === 'session/new')!;
+  const load = (await f.wire()).filter(l => l.method === 'session/new').at(-1)!;
   expect(load.params.mcpServers.find((m: { name: string }) => m.name === 'demo'))
     .toMatchObject({ type: 'http', url: 'http://x', headers: [] });
   await ok.close();
 });
 
-it('ephemeral 在 tools 能力不可用时可运行且桥不暴露工具', async () => {
+it('ephemeral 仅运行空白名单且桥不暴露工具', async () => {
   const f = await fixture('agy');
   const s = await f.start({ ephemeral: true, kind: 'oneshot',
     resources: { ...f.spec.resources, tools: { only: [] } } });
@@ -259,5 +321,196 @@ it('空闲迟到 usage_update 归上一回合且不开自发回合', async () =>
   await expect.poll(() => f.events.filter(e => e.kind === 'usage').length).toBe(before + 1);
   expect(f.events.filter(e => e.kind === 'usage').at(-1)!.data).toMatchObject({ turnId: 'first', estimated: true });
   expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(1);
+  await s.close();
+});
+
+it('日志出现 Agent 回退告警时报错终止，不带着默认工具继续', async () => {
+  const f = await fixture('agy');
+  await expect(f.start({
+    account: { ...f.spec.account, env: { FAKE_AGY_FALLBACK: '1' } },
+  })).rejects.toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('falling back to default') });
+  await expect.poll(() => f.processes.size).toBe(0);
+  expect(await readdir(path.join(f.spec.account.home, 'log'))).toEqual([]);
+});
+
+it('空回合加日志 unknown component 时报错', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  await s.prompt(prompt('unknown-component'));
+  const end = await f.wait('turn.end');
+  expect(end).toMatchObject({ outcome: 'error', error: { code: 'UNSUPPORTED' } });
+  expect(end.error?.message).toContain('unknown component');
+  await s.close();
+  expect(f.processes.size).toBe(0);
+});
+
+it('elicitation 映射 q1/q1_other，取消返回 cancel，无人值守不带 elicitation', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const init = (await f.wire()).find(l => l.method === 'initialize')!;
+  expect(init.params.clientCapabilities.elicitation.form).toBe(true);
+
+  await s.prompt(prompt('ask-form'));
+  const q = await f.wait('request');
+  if (q.kind !== 'question') throw Error('expected question');
+  expect(q.questions).toHaveLength(1);
+  expect(q.questions[0].question).toBe('Which option should the probe choose?');
+  expect(q.questions[0].options.map(o => o.label)).toEqual(['Alpha option', 'Beta option']);
+  await s.reply(q.requestId, { kind: 'answer', answers: { 'Which option should the probe choose?': 'Beta option' } });
+  expect((await f.wait('turn.end')).text).toContain('"q1":"2"');
+
+  await s.prompt(prompt('ask-form'));
+  const q2 = await f.wait('request', 2);
+  if (q2.kind !== 'question') throw Error('expected question');
+  await s.reply(q2.requestId, { kind: 'answer', answers: { 'Which option should the probe choose?': '自定义答案' } });
+  const free = (await f.wait('turn.end', 2)).text;
+  expect(free).toContain('"q1_other":"自定义答案"');
+  expect(free).not.toContain('"q1":');
+
+  await s.prompt(prompt('ask-form'));
+  const q3 = await f.wait('request', 3);
+  await s.reply(q3.requestId, { kind: 'skip' });
+  expect((await f.wait('turn.end', 3)).text).toContain('"action":"cancel"');
+  await s.close();
+
+  const u = await f.start({ unattended: true });
+  const lines = await f.wire();
+  const lastInit = lines.filter(l => l.method === 'initialize').at(-1)!;
+  expect(lastInit.params.clientCapabilities.elicitation).toBeUndefined();
+  const argv = lines.filter(l => Array.isArray(l.argv)).at(-1)!.argv as string[];
+  const name = argv[argv.indexOf('--agent') + 1];
+  const content = await readFile(path.join(f.spec.cwd, 'config', 'agents', name + '.md'), 'utf8');
+  expect(content).not.toContain('ask_question');
+  await u.close();
+});
+
+it('elicitation 多题部分作答、选项加补充文本，自由文本不写进 q1', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  await s.prompt(prompt('ask-form'));
+  const combinedReq = await f.wait('request');
+  if (combinedReq.kind !== 'question') throw Error('expected question');
+  await s.reply(combinedReq.requestId, {
+    kind: 'answer', answers: { 'Which option should the probe choose?': 'Beta option, 补充DEF' },
+  });
+  expect(JSON.parse((await f.wait('turn.end')).text!)).toEqual({
+    action: 'accept', content: { q1: '2', q1_other: '补充DEF' },
+  });
+
+  await s.prompt(prompt('ask-form-2'));
+  const twoReq = await f.wait('request', 2);
+  if (twoReq.kind !== 'question') throw Error('expected question');
+  expect(twoReq.questions.map(q => q.question))
+    .toEqual(['Which option should the probe choose?', 'Which second option should the probe choose?']);
+  expect(twoReq.questions[1]?.options.map(o => o.label)).toEqual(['Gamma option', 'Delta option']);
+  await s.reply(twoReq.requestId, {
+    kind: 'answer', answers: { 'Which option should the probe choose?': 'Alpha option' },
+  });
+  const partial = JSON.parse((await f.wait('turn.end', 2)).text!);
+  expect(partial).toEqual({ action: 'accept', content: { q1: '1' } });
+
+  await s.prompt(prompt('ask-form-2'));
+  const bothReq = await f.wait('request', 3);
+  if (bothReq.kind !== 'question') throw Error('expected question');
+  await s.reply(bothReq.requestId, {
+    kind: 'answer', answers: {
+      'Which option should the probe choose?': 'Beta option',
+      'Which second option should the probe choose?': 'Delta option',
+    },
+  });
+  expect(JSON.parse((await f.wait('turn.end', 3)).text!)).toEqual({
+    action: 'accept', content: { q1: '2', q2: '2' },
+  });
+
+  await s.prompt(prompt('ask-form-2'));
+  const freeReq = await f.wait('request', 4);
+  if (freeReq.kind !== 'question') throw Error('expected question');
+  await s.reply(freeReq.requestId, {
+    kind: 'answer', answers: { 'Which option should the probe choose?': '自由文本XYZ' },
+  });
+  const free = JSON.parse((await f.wait('turn.end', 4)).text!) as { content: Record<string, string> };
+  expect(free).toEqual({ action: 'accept', content: { q1_other: '自由文本XYZ' } });
+  expect(free.content).not.toHaveProperty('q1');
+  await s.close();
+});
+
+it('恢复时策略一致复用旧会话，不一致或缺少记录时宿主压缩并换新会话', async () => {
+  const f = await fixture('agy');
+  const s1 = await f.start();
+  await s1.prompt(prompt('first'));
+  await f.wait('turn.end');
+  const old = { ...s1.native! };
+  const oldAgent = old.extra!.agent as string;
+  await s1.close();
+
+  const s2 = await f.start({ native: { ...old, extra: { agent: oldAgent } } });
+  expect(s2.native!.id).toBe(old.id);
+  expect(s2.native!.extra).toMatchObject({ agent: oldAgent });
+  await s2.prompt(prompt('second'));
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok' });
+  expect(f.events.filter(e => e.kind === 'compaction')).toHaveLength(0);
+  await s2.close();
+
+  const wireBefore = (await f.wire()).length;
+  const mismatch = await f.start({
+    native: { ...old, extra: { agent: 'cosyee-legacy' } },
+    resources: { ...f.spec.resources, tools: { only: ['read_file'] } },
+  });
+  expect(mismatch.native!.id).not.toBe(old.id);
+  expect(mismatch.native!.extra).toMatchObject({ pendingSummary: '压缩摘要内容' });
+  const newAgent = mismatch.native!.extra!.agent as string;
+  expect(newAgent).not.toBe(oldAgent);
+  const file = path.join(f.spec.cwd, 'config', 'agents', newAgent + '.md');
+  expect(await readFile(file, 'utf8')).toContain('tools: [read_file]');
+  const phases = f.events.filter(e => e.kind === 'compaction')
+    .map(e => (e.data as { phase: string }).phase);
+  expect(phases).toEqual(['running', 'done']);
+  const added = (await f.wire()).slice(wireBefore);
+  expect(added.some(l => l.method === 'session/load' && l.params.sessionId === old.id)).toBe(true);
+  expect(added.some(l => l.method === 'session/prompt' && l.params.sessionId === old.id)).toBe(false);
+  expect(added.some(l => l.method === 'session/prompt' && JSON.stringify(l.params.prompt).includes('[COSYEE_COMPACT]'))).toBe(true);
+  await mismatch.prompt(prompt('continue'));
+  expect(await f.wait('turn.end', 3)).toMatchObject({ outcome: 'ok' });
+  const lastPrompt = (await f.wire()).filter(l => l.method === 'session/prompt').at(-1)!.params.prompt[0].text as string;
+  expect(lastPrompt).toContain('<conversation_summary>');
+  expect(lastPrompt).toContain('压缩摘要内容');
+  expect(mismatch.native!.extra).not.toHaveProperty('pendingSummary');
+  await mismatch.close();
+
+  const legacy = await f.start({ native: { kind: 'session', id: old.id } });
+  expect(legacy.native!.id).not.toBe(old.id);
+  await legacy.close();
+});
+
+it('AGY_CLI_AUTO_COMPACT_OVERRIDE 仅在配置阈值时传入', async () => {
+  const dflt = await fixture('agy');
+  const s1 = await dflt.start();
+  expect((await dflt.wire())[0].autoCompact).toBeNull();
+  await s1.close();
+  const percent = await fixture('agy', {}, { autoCompactThreshold: 80 });
+  const s2 = await percent.start();
+  expect((await percent.wire())[0].autoCompact).toBe('80%');
+  await s2.close();
+  const bytes = await fixture('agy', {}, { autoCompactThreshold: '800K' });
+  const s3 = await bytes.start();
+  expect((await bytes.wire())[0].autoCompact).toBe('800K');
+  await s3.close();
+});
+
+it('观测 agy 自带自动压缩：同一原生会话 used 回落一半以上发自动压缩事件', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const compactions = () => f.events.filter(e => e.kind === 'compaction');
+  await s.prompt(prompt('usage-200'));
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok' });
+  await s.prompt(prompt('usage-190'));
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok' });
+  expect(compactions()).toHaveLength(0);
+  await s.prompt(prompt('usage-80'));
+  expect(await f.wait('turn.end', 3)).toMatchObject({ outcome: 'ok' });
+  expect(compactions()).toHaveLength(1);
+  expect(compactions()[0]!.data).toMatchObject({
+    phase: 'done', trigger: 'auto', beforeTokens: 190, afterTokens: 80,
+  });
   await s.close();
 });

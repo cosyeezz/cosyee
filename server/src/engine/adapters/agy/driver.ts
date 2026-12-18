@@ -2,9 +2,15 @@ import path from 'node:path';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, toEngineError, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart, type EngineDriver } from '../../contract.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
-import { inventory, isUnattended, validate, type Emit } from '../codex/common/resources.js';
+import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
 import { Session, type Limits, type Prompt } from '../codex/common/session.js';
-import { agyModelNotReady, agyModelNotReadyPrefix, blocks, catalog, initialize, levels, load, quota, responseError, spawnAgy, split } from './protocol.js';
+import { agyAgentForSpec, agyMcpServers, ensureAgentFile, AGY_MCP_META_TOOLS, type AgyAgent } from './agents.js';
+import { replayOldSession, summarizeText, summaryPrompt } from './compact.js';
+import {
+  agyFallbackError, agyLogFallback, agyLogFault, agyLogUnknown, agyModelNotReady, agyModelNotReadyPrefix,
+  agyUnknownComponentError, blocks, catalog, cleanupAgyLog, fallbackRace, initialize, levels, load, quota,
+  responseError, spawnAgy, split, watchAgyFallback,
+} from './protocol.js';
 import { permit, prepare, register } from './hooks.js';
 import { AgyUsageAdapter } from './usage.js';
 
@@ -14,10 +20,15 @@ export interface AgyOptions {
   retryMs?: number[];
   delegateAllow?: string[];
   idleMs?: number;
+  /** 宿主侧自动压缩默认关闭，Agy 的自动压缩交给 agy 自身；保留配置位供宿主选择。 */
+  autoCompact?: boolean;
+  /** Cosyee 侧阈值配置；数字按百分比，字符串支持 80%、800K、0.5M，通过 AGY_CLI_AUTO_COMPACT_OVERRIDE 传入。 */
+  autoCompactThreshold?: number | string;
 }
 
 class AgySession extends Session {
   rpc?: Rpc;
+  private live?: Rpc;
   private unregister?: () => Promise<void>;
   private get id() { return this.native!.id; }
   private raw: string[] = [];
@@ -42,8 +53,14 @@ class AgySession extends Session {
   private idle?: NodeJS.Timeout;
   private spontaneous = false;
   private spontaneousIdle?: NodeJS.Timeout;
+  private agent!: AgyAgent;
+  private pendingSummary?: string;
+  private hostCompact?: { focus?: string; rotating?: boolean };
+  private watcher?: () => void;
+  private lastUsageUsed: number | null = null;
 
-  constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private opts: AgyOptions, private cleanup: () => void) {
+  constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private opts: AgyOptions, private cleanup: () => void,
+    private onNative?: (oldId: string | undefined, newId: string | undefined) => void) {
     super('agy', ctx, spec, emit, { cancel: 3000, ...opts.limits });
     this.bridge.hook = p => {
       if (p.conversationId && p.conversationId !== this.id) return { decision: 'deny' };
@@ -74,20 +91,148 @@ class AgySession extends Session {
     return !this.cancelled && !!this.turn && permit(this.bridge, this.spec.kind === 'delegate', name, args, this.opts.delegateAllow);
   }
 
-  async open() {
-    await prepare(this.spec.account.home);
-    await this.bridge.listen();
-    const rpc = this.rpc = await spawnAgy(this.ctx, this.opts.cli, this.spec.account, this.spec, this.bridge.hookUrl);
-    const info = await initialize(rpc, this.spec.cwd, this.spec, this.bridge);
-    const id = info.sessionId ?? this.spec.native?.id;
+  protected override bind(id: string) {
+    if (!id || (this.spec.native && id !== this.spec.native.id)) throw fault('SESSION_NOT_FOUND', '原生会话标识不匹配');
+    const old = this.native?.id;
+    this.lastUsageUsed = null;
+    this.native = this.nativeRef(id, this.pendingSummary);
+    this.onNative?.(old, id);
+    this.emit({ kind: 'native', data: this.native });
+    this.emit({ kind: 'settings', data: { model: this.model, effort: this.effort } });
+  }
+
+  private nativeRef(id: string, summary?: string) {
+    const extra: Record<string, unknown> = { agent: this.agent.name };
+    if (summary) extra.pendingSummary = summary;
+    return { kind: 'session' as const, id, extra };
+  }
+
+  private emitNative() {
+    if (!this.native) return;
+    this.native = this.nativeRef(this.native.id, this.pendingSummary);
+    this.emit({ kind: 'native', data: this.native });
+  }
+
+  private mcpActive() {
+    return !!this.bridge.url || this.spec.resources.mcp.length > 0;
+  }
+
+  override async inventory() {
+    const { tools, mcp } = this.bridge.inventory();
+    const active = new Set(this.agent?.tools ?? []);
+    const meta = new Set<string>(AGY_MCP_META_TOOLS);
+    const mcpActive = this.mcpActive();
+    const native = nativeTools('agy', this.model).map((t) => ({
+      ...t,
+      // agy 会自动补 manage_task 和 MCP meta，无法从工具表移除；测试夹具/展示一致性：
+      // 仅配置了原生工具时才把自动项标为可见（真实 agy 在 tools: [] + MCP 时仍会自动加，见 C.md 已知限制）。
+      visible: active.has(t.id) || (active.size > 0 && (t.id === 'manage_task' || (meta.has(t.id) && mcpActive))),
+    }));
+    return { tools: [...native, ...tools.map((t) => ({ ...t, visible: true }))], mcp };
+  }
+
+  private guard(rpc: Rpc) {
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<never>((_, rej) => { reject = rej; });
+    promise.catch(() => {});
+    let error: ReturnType<typeof agyFallbackError> | undefined;
+    const cleanup = watchAgyFallback(rpc, (line, kind) => {
+      const failure = kind === 'unknown' ? agyUnknownComponentError(line) : agyFallbackError(line);
+      if (kind === 'unknown') {
+        // 运行中的空回合由 settle() 结合日志与输出判定；启动/加载阶段直接失败。
+        if (this.live === rpc && this.turn && !this.closing) return;
+        error ??= failure;
+        reject(failure);
+        return;
+      }
+      error ??= failure;
+      reject(failure);
+      // 回退到默认 15 工具绝不允许继续运行；连接建立后直接终止会话。
+      if (this.live === rpc && !this.closing) this.gone(failure);
+    });
+    return { promise, cleanup, get error() { return error; } };
+  }
+
+  private applyInfo(info: Json) {
     this.current = this.defaults = info.models?.currentModelId ?? '';
     this.model ||= this.current;
     this.raw = (info.models?.availableModels ?? []).map((m: Json) => m.modelId).filter(Boolean);
     if (this.current && !this.raw.includes(this.current)) this.raw.push(this.current);
-    this.bind(id);
-    this.unregister = await register(this.spec.account.home, id, this.bridge.hookUrl, this.spec.sessionId);
-    rpc.listeners.set(id, this);
-    await this.sync(true);
+  }
+
+  private async connect(native = this.spec.native) {
+    await ensureAgentFile(this.spec.account.home, this.agent);
+    const rpc = await spawnAgy(this.ctx, this.opts.cli, this.spec.account, this.spec, this.bridge.hookUrl,
+      this.agent.name, this.opts.autoCompactThreshold);
+    this.rpc = rpc;
+    const guard = this.guard(rpc);
+    try {
+      const info = await fallbackRace(
+        initialize(rpc, this.spec.cwd, native ? { ...this.spec, native } : { ...this.spec, native: undefined }, this.bridge),
+        guard.promise,
+      );
+      const logError = guard.error ?? agyLogFault(rpc);
+      if (logError) throw logError;
+      this.applyInfo(info);
+      const id = typeof info.sessionId === 'string' && info.sessionId ? info.sessionId : native?.id;
+      if (!id) throw fault('ENGINE_UNAVAILABLE', 'Agy 会话未返回会话标识');
+      this.bind(id);
+      this.unregister = await register(this.spec.account.home, id, this.bridge.hookUrl, this.spec.sessionId);
+      rpc.listeners.set(id, this);
+      this.watcher = guard.cleanup;
+      this.live = rpc;
+      const lateError = guard.error ?? agyLogFault(rpc);
+      if (lateError) throw lateError;
+      await this.sync(true);
+    } catch (e) {
+      guard.cleanup();
+      if (this.live === rpc) this.live = undefined;
+      if (this.rpc === rpc) this.rpc = undefined;
+      await rpc.stop().catch(() => {});
+      await cleanupAgyLog(rpc);
+      throw guard.error ?? e;
+    }
+  }
+
+  private async migrateLegacy() {
+    const old = this.spec.native!;
+    this.emit({ kind: 'compaction', data: { phase: 'running', trigger: 'auto', beforeTokens: null } });
+    try {
+      const transcript = await replayOldSession(this.ctx, this.opts.cli, this.spec.account, this.spec, old.id,
+        this.agent.name, this.opts.autoCompactThreshold);
+      let summary = '';
+      if (transcript.trim()) {
+        summary = await summarizeText(this.ctx, this.opts.cli, this.spec.account, this.spec, transcript, undefined,
+          this.pendingSummary, this.opts.autoCompactThreshold);
+      } else {
+        this.emit({ kind: 'notice', data: { level: 'warn', message: '旧 Agy 会话未提供可回放历史，未能生成迁移摘要' } });
+      }
+      this.onNative?.(old.id, undefined);
+      this.spec.native = undefined;
+      this.pendingSummary = summary || undefined;
+      await this.connect(undefined);
+      this.emit({ kind: 'compaction', data: { phase: 'done', trigger: 'auto', beforeTokens: null, afterTokens: null } });
+    } catch (e) {
+      this.emit({ kind: 'compaction', data: { phase: 'failed', trigger: 'auto', beforeTokens: null, error: toEngineError(e) } });
+      throw e;
+    }
+  }
+
+  async open() {
+    await prepare(this.spec.account.home);
+    await this.bridge.listen();
+    this.agent = agyAgentForSpec(this.spec);
+    await ensureAgentFile(this.spec.account.home, this.agent);
+    const servers = await agyMcpServers(this.ctx, this.spec.resources);
+    if (servers.length !== this.spec.resources.mcp.length) {
+      this.spec.resources = { ...this.spec.resources, mcp: servers };
+      this.bridge.update(this.spec.resources);
+    }
+    const extra = this.spec.native?.extra;
+    this.pendingSummary = typeof extra?.pendingSummary === 'string' && extra.pendingSummary ? extra.pendingSummary : undefined;
+    const recorded = typeof extra?.agent === 'string' ? extra.agent : undefined;
+    if (this.spec.native && recorded !== this.agent.name) await this.migrateLegacy();
+    else await this.connect();
     this.recycle();
     return this;
   }
@@ -144,7 +289,7 @@ class AgySession extends Session {
     const { sessionId } = await this.call('fork', { cwd: this.spec.cwd, mcpServers: [] });
     if (!sessionId || sessionId === this.id) throw fault('ENGINE_UNAVAILABLE', 'Agy 分叉失败');
     await this.call('close', { sessionId });
-    return { kind: 'session', id: sessionId };
+    return { kind: 'session', id: sessionId, extra: { agent: this.agent.name } };
   }
 
   async request(method: string, p: Json) {
@@ -163,13 +308,23 @@ class AgySession extends Session {
 
   async prompt(t: Prompt) {
     this.checkIdle();
-    const input = await blocks(this.spec, t.messages);
+    let input = await blocks(this.spec, t.messages);
+    if (this.pendingSummary) {
+      const summary = this.pendingSummary;
+      this.pendingSummary = undefined;
+      input = [{ type: 'text', text: '<conversation_summary>\n' + summary + '\n</conversation_summary>\n\n' +
+        '[以上是此前会话的压缩摘要，请据此继续处理下面的新消息]\n\n' }, ...input];
+      this.emitNative();
+    }
     await this.sync();
     this.run(input, t);
   }
 
   async compact({ focus }: { focus?: string }) {
-    this.run([{ type: 'text', text: ['/compact', focus?.trim()].filter(Boolean).join(' ') }]);
+    this.checkIdle();
+    if (!this.native) throw fault('SESSION_NOT_FOUND', '尚无可压缩的 Agy 会话');
+    this.hostCompact = { focus };
+    this.run([{ type: 'text', text: summaryPrompt(focus, undefined, this.pendingSummary) }]);
   }
 
   private run(input: Json[], t?: Prompt) {
@@ -265,6 +420,16 @@ class AgySession extends Session {
 
   private settle() {
     if (!this.turn || this.pending || this.retry || (this.activeTools.size && !this.cancelled && !this.failed)) return;
+    if (this.rpc && this.native) {
+      const fallback = agyLogFallback(this.rpc);
+      if (fallback) {
+        this.failed ??= agyFallbackError(fallback).error;
+      } else if (!this.failed && !this.cancelled && !this.compacting && !this.answerText.trim() && !this.sideEffect &&
+          this.reason === 'end_turn') {
+        const unknown = agyLogUnknown(this.rpc);
+        if (unknown) this.failed ??= agyUnknownComponentError(unknown).error;
+      }
+    }
     const notReady = agyModelNotReady(this.answerText);
     const delay = (this.opts.retryMs ?? [5000, 20000, 60000])[this.retries];
     if (notReady && !this.sideEffect && !this.cancelled && !this.failed && !this.closing && !this.compacting && !this.spontaneous &&
@@ -314,6 +479,39 @@ class AgySession extends Session {
   }
 
   private end() {
+    if (this.hostCompact) {
+      const hc = this.hostCompact;
+      if (hc.rotating) return;
+      const summary = this.answerText.trim();
+      if (this.failed || this.cancelled || this.reason !== 'end_turn' || !summary) {
+        this.hostCompact = undefined;
+        this.finish(this.reason);
+        this.spontaneous = false;
+        this.recycle();
+        return;
+      }
+      hc.rotating = true;
+      const turn = this.turn;
+      void this.rotateAfterSummary(summary).then(() => {
+        if (this.turn !== turn) return;
+        this.hostCompact = undefined;
+        this.failed = undefined;
+        this.cancelled = false;
+        this.answerText = '';
+        this.contextUpdate(null, null);
+        this.finish(this.reason || 'end_turn');
+        this.spontaneous = false;
+        this.recycle();
+      }, (e) => {
+        if (this.turn !== turn) return;
+        this.hostCompact = undefined;
+        this.failed = toEngineError(e);
+        this.finish(this.reason || 'end_turn');
+        this.spontaneous = false;
+        this.recycle();
+      });
+      return;
+    }
     clearTimeout(this.spontaneousIdle);
     this.spontaneousIdle = undefined;
     if (this.held) this.frame({ type: 'textDelta', text: this.answerText });
@@ -326,6 +524,59 @@ class AgySession extends Session {
     this.finish(this.reason);
     this.spontaneous = false;
     this.recycle();
+  }
+
+  private async rotateAfterSummary(summary: string) {
+    const oldRpc = this.rpc;
+    const oldId = this.id;
+    const oldUnregister = this.unregister;
+    const oldWatcher = this.watcher;
+    await ensureAgentFile(this.spec.account.home, this.agent);
+    const rpc = await spawnAgy(this.ctx, this.opts.cli, this.spec.account, this.spec, this.bridge.hookUrl,
+      this.agent.name, this.opts.autoCompactThreshold);
+    const guard = this.guard(rpc);
+    let swapped = false;
+    try {
+      const info = await fallbackRace(
+        initialize(rpc, this.spec.cwd, { ...this.spec, native: undefined }, this.bridge),
+        guard.promise,
+      );
+      const logError = guard.error ?? agyLogFault(rpc);
+      if (logError) throw logError;
+      const newId = typeof info.sessionId === 'string' ? info.sessionId : '';
+      if (!newId) throw fault('ENGINE_UNAVAILABLE', 'Agy 新会话未返回会话标识');
+      if (oldWatcher) oldWatcher();
+      if (oldRpc) {
+        oldRpc.listeners.delete(oldId);
+        await oldRpc.call('session/close', { sessionId: oldId }, 2000).catch(() => {});
+        await oldRpc.stop().catch(() => {});
+        await cleanupAgyLog(oldRpc);
+      }
+      this.unregister = undefined;
+      if (oldUnregister) await oldUnregister().catch(() => {});
+      this.rpc = rpc;
+      this.spec.native = undefined;
+      this.applyInfo(info);
+      this.pendingSummary = summary;
+      this.bind(newId);
+      this.unregister = await register(this.spec.account.home, newId, this.bridge.hookUrl, this.spec.sessionId);
+      rpc.listeners.set(newId, this);
+      this.watcher = guard.cleanup;
+      this.live = rpc;
+      const lateError = guard.error ?? agyLogFault(rpc);
+      if (lateError) throw lateError;
+      swapped = true;
+      await this.sync(true);
+    } catch (e) {
+      if (!swapped) {
+        guard.cleanup();
+        if (this.live === rpc) this.live = undefined;
+        await rpc.stop().catch(() => {});
+        await cleanupAgyLog(rpc);
+        throw guard.error ?? e;
+      }
+      throw guard.error ?? e;
+    }
   }
 
   private points(raw: Json, target = this.currentUsage) {
@@ -348,6 +599,7 @@ class AgySession extends Session {
       void super.plan(u.currentModeId === 'plan');
       return;
     }
+    if (u.sessionUpdate === 'usage_update') this.observeUsage(u);
     if (!this.turn && !this.beginSpontaneous(u)) {
       if (u.sessionUpdate === 'usage_update' && this.lastUsageId) {
         const state = this.usageStates.get(this.lastUsageId);
@@ -364,6 +616,7 @@ class AgySession extends Session {
     switch (u.sessionUpdate) {
       case 'agent_message_chunk': {
         if (typeof text !== 'string') return;
+        if (this.hostCompact) { this.answerText += text; break; }
         const check = !this.answerText || this.held;
         this.answerText += text;
         this.held = check && agyModelNotReadyPrefix(this.answerText);
@@ -411,6 +664,19 @@ class AgySession extends Session {
     }
   }
 
+  /** agy 自带自动压缩没有独立通知；同一原生会话内 used 回落到上次一半及以下即视为压缩完成。 */
+  private observeUsage(u: Json) {
+    const used = u.used;
+    if (typeof used !== 'number' || !Number.isFinite(used) || used <= 0) return;
+    const previous = this.lastUsageUsed;
+    this.lastUsageUsed = used;
+    if (previous !== null && used * 2 <= previous) {
+      this.emit({ kind: 'compaction', data: {
+        phase: 'done', trigger: 'auto', beforeTokens: previous, afterTokens: used,
+      } });
+    }
+  }
+
   /** ACP 没有后台回合结束通知：空闲时收到实质输出，按无用户帧的引擎自发回合收尾。 */
   private beginSpontaneous(u: Json) {
     if (this.turn || this.closing || this.retry) return false;
@@ -437,6 +703,9 @@ class AgySession extends Session {
     clearTimeout(this.retry);
     clearTimeout(this.idle);
     clearTimeout(this.spontaneousIdle);
+    this.watcher?.();
+    this.watcher = undefined;
+    this.live = undefined;
     try {
       if (this.rpc) {
         if (this.native) {
@@ -444,6 +713,7 @@ class AgySession extends Session {
           if (!this.rpc.closed) await this.call('close', {}, 3000).catch(() => {});
         }
         await this.rpc.stop();
+        await cleanupAgyLog(this.rpc);
       }
     } finally { try { await this.unregister?.(); } finally { this.cleanup(); } }
   }
@@ -458,7 +728,7 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
   const rates = new Map<string, { at: number; value: Promise<QuotaWindow[] | null> }>();
 
   async function probe<T>(a: DriverAccount, fn: (rpc: Rpc, info: Json) => Promise<T>) {
-    const rpc = await spawnAgy(ctx, opts.cli, a);
+    const rpc = await spawnAgy(ctx, opts.cli, a, undefined, undefined, undefined, opts.autoCompactThreshold);
     probes.set(rpc, a.accountId);
     try {
       const info = await initialize(rpc, ctx.workDir);
@@ -468,6 +738,7 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       }
     } finally {
       await rpc.stop();
+      await cleanupAgyLog(rpc);
       probes.delete(rpc);
     }
   }
@@ -521,7 +792,6 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
     },
     async start(spec, emit) {
       validate('agy', spec.resources, spec.ephemeral);
-      if (isUnattended(spec)) throw fault('UNSUPPORTED', 'Agy 无法保证从模型请求移除原生提问工具');
       const accountId = spec.account.accountId;
       const key = JSON.stringify([accountId, path.resolve(spec.cwd)]);
       const writer = (id: string) => accountId + ':' + id;
@@ -534,13 +804,16 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
         try { give = await group.slots.take(); }
         catch (e) { if (spec.native) writers.delete(writer(spec.native.id)); throw e; }
       }
+      const onNative = (oldId: string | undefined, newId: string | undefined) => {
+        if (oldId) writers.delete(writer(oldId));
+        if (newId) writers.add(writer(newId));
+      };
       const session = new AgySession(ctx, { ...spec }, emit, opts, () => {
         live.delete(session);
-        const id = spec.native?.id ?? session.native?.id;
-        if (id) writers.delete(writer(id));
+        for (const id of [spec.native?.id, session.native?.id]) if (id) writers.delete(writer(id));
         give?.();
         if (give && group.slots.empty) pools.delete(key);
-      });
+      }, onNative);
       live.set(session, accountId);
       try {
         await session.open();

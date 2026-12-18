@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart, EngineDriver } from '../../../contract.js';
 import { createCodexDriver } from '../driver.js';
-import { createAgyDriver } from '../../agy/driver.js';
+import { createAgyDriver, type AgyOptions } from '../../agy/driver.js';
 import type { Family } from './resources.js';
 import type { Json } from './rpc.js';
 import type { Limits } from './session.js';
@@ -20,16 +20,18 @@ export function message(text: string): DriverMessage {
   return { messageId: text, source: 'user', content: [{ type: 'text', text }] };
 }
 
-export async function fixture(type: Family, limits: Limits = {}) {
+export async function fixture(type: Family, limits: Limits = {}, agyOptions: Pick<AgyOptions, 'autoCompactThreshold' | 'autoCompact'> = {}) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'engine-c-'));
   const home = path.join(cwd, 'a');
   await mkdir(home);
   const events: DriverEvent[] = [];
   const processes = new Set<number>();
-  const cli = type === 'codex' ? 'codex/fake-app-server.mjs' : 'agy/fake.mjs';
+  const cli = type === 'codex'
+    ? new URL('../../../codex/fake-app-server.mjs', import.meta.url)
+    : new URL('../../agy/fake.mjs', import.meta.url);
   const ctx: DriverContext = {
     workDir: cwd, machine: 'local', platform: process.platform, log() {},
-    cli: { command: process.execPath, args: [fileURLToPath(new URL('../../../' + cli, import.meta.url))] },
+    cli: { command: process.execPath, args: [fileURLToPath(cli)] },
     host: { async call() { return []; }, async api() { throw Error(); },
       async callTool({ name }) { return { content: [{ type: 'text', text: name }] }; } },
     async fetch() { throw Error('unexpected fetch'); },
@@ -47,7 +49,9 @@ export async function fixture(type: Family, limits: Limits = {}) {
     kind: 'chat', model: type === 'codex' ? 'gpt-5.5' : 'gemini-4-hydrogen', effort: 'low',
     unattended: false, ephemeral: false, resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: tools },
   };
-  const driver: EngineDriver = type === 'codex' ? createCodexDriver(ctx, { limits }) : createAgyDriver(ctx, { limits, retryMs: [5, 5] });
+  const driver: EngineDriver = type === 'codex'
+    ? createCodexDriver(ctx, { limits })
+    : createAgyDriver(ctx, { limits, retryMs: [5, 5], ...agyOptions });
   onTestFinished(async () => {
     await driver.dispose();
     expect(processes.size).toBe(0);
