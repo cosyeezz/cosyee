@@ -1,0 +1,107 @@
+{
+  "button": {
+    "html": "<button type=\"button\" class=\"ui-btn $mod\" $attrs>保存更改</button>"
+  },
+  "icon-button": {
+    "html": "<button type=\"button\" class=\"ui-icon-btn $mod\" aria-label=\"刷新\" $attrs>↻</button>"
+  },
+  "toggle-group": {
+    "html": "<div class=\"ui-toggle-group $mod\" role=\"toolbar\" aria-label=\"对齐方式\" $attrs><button type=\"button\" class=\"ui-toggle-group__item\" aria-pressed=\"false\">左对齐</button><button type=\"button\" class=\"ui-toggle-group__item\" aria-pressed=\"false\">居中</button><button type=\"button\" class=\"ui-toggle-group__item\" aria-pressed=\"false\">右对齐</button></div>"
+  },
+  "link": {
+    "html": "<a href=\"#demo\" class=\"ui-link $mod\" $attrs>查看文档</a>"
+  },
+  "text-field": {
+    "html": "<input type=\"text\" class=\"ui-input $mod\" placeholder=\"输入项目名称\" $attrs />"
+  },
+  "textarea": {
+    "html": "<textarea class=\"ui-textarea $mod\" rows=\"3\" placeholder=\"输入补充说明\" $attrs></textarea>"
+  },
+  "select": {
+    "html": "<select class=\"ui-select $mod\" aria-label=\"主题模式\" $attrs><option>自动跟随</option><option>深色模式</option><option>浅色模式</option></select>"
+  },
+  "checkbox": {
+    "html": "<label class=\"ui-checkbox $mod\" $attrs><input type=\"checkbox\" class=\"ui-checkbox__input\" /><span class=\"ui-checkbox__box\" aria-hidden=\"true\"></span><span class=\"ui-checkbox__label\">记住偏好</span></label>"
+  },
+  "radio": {
+    "html": "<label class=\"ui-radio $mod\" $attrs><input type=\"radio\" class=\"ui-radio__input\" name=\"demo-radio\" /><span class=\"ui-radio__dot\" aria-hidden=\"true\"></span><span class=\"ui-radio__label\">标准模式</span></label>"
+  },
+  "switch": {
+    "html": "<button type=\"button\" role=\"switch\" class=\"ui-switch $mod\" aria-label=\"自动同步\" $attrs><span class=\"ui-switch__thumb\"></span></button>"
+  },
+  "slider": {
+    "html": "<div class=\"ui-slider $mod\" role=\"slider\" aria-label=\"音量\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"60\" tabindex=\"0\" $attrs><div class=\"ui-slider__track\"><div class=\"ui-slider__fill\"></div><div class=\"ui-slider__thumb\"></div></div></div>"
+  },
+  "segmented-control": {
+    "html": "<div class=\"ui-seg $mod\" role=\"tablist\" $attrs><button type=\"button\" class=\"ui-seg__item\" role=\"tab\" aria-selected=\"true\">概览</button><button type=\"button\" class=\"ui-seg__item\" role=\"tab\">配置</button><button type=\"button\" class=\"ui-seg__item\" role=\"tab\">日志</button></div>"
+  },
+  "form-field": {
+    "html": "<div class=\"ui-field $mod\" $attrs><label class=\"ui-field__label\">项目名称</label><input type=\"text\" class=\"ui-input\" placeholder=\"例如：文档中心\" /><span class=\"ui-field__hint\">用于展示和检索</span><span class=\"ui-field__error\">名称不能为空</span></div>"
+  },
+  "badge": {
+    "html": "<span class=\"ui-badge $mod\" $attrs>运行中</span>"
+  },
+  "chip": {
+    "html": "<button type=\"button\" class=\"ui-chip $mod\" $attrs><span class=\"ui-chip__label\">前端开发</span></button>"
+  },
+  "card": {
+    "html": "<div class=\"ui-card $mod\" $attrs><h4 class=\"ui-card__title\">工作区概览</h4><p class=\"ui-card__body\">当前有 3 项待处理任务，均在正常进度内。</p></div>"
+  },
+  "list": {
+    "html": "<ul class=\"ui-list $mod\" role=\"listbox\" $attrs><li class=\"ui-list__item\" role=\"option\"><span class=\"ui-list__text\">常规设置</span><span class=\"ui-list__meta\">已启用</span></li><li class=\"ui-list__item\" role=\"option\"><span class=\"ui-list__text\">通知偏好</span><span class=\"ui-list__meta\">3 项</span></li><li class=\"ui-list__item\" role=\"option\"><span class=\"ui-list__text\">快捷键映射</span><span class=\"ui-list__meta\">默认</span></li></ul>"
+  },
+  "divider": {
+    "html": "<hr class=\"ui-divider $mod\" $attrs />"
+  },
+  "tooltip": {
+    "html": "<div class=\"ui-tooltip $mod\" role=\"tooltip\" $attrs>按 Ctrl+S 立即保存当前修改</div>"
+  },
+  "toast": {
+    "html": "<div class=\"ui-toast $mod\" role=\"status\" $attrs><span class=\"ui-toast__dot\" aria-hidden=\"true\"></span><span class=\"ui-toast__text\">已保存本次更改</span><button type=\"button\" class=\"ui-toast__action\">撤销</button></div>"
+  },
+  "progress": {
+    "html": "<div class=\"ui-progress $mod\" role=\"progressbar\" aria-valuenow=\"62\" aria-valuemin=\"0\" aria-valuemax=\"100\" $attrs><div class=\"ui-progress__bar\"></div></div>"
+  },
+  "skeleton": {
+    "html": "<div class=\"ui-skeleton $mod\" aria-hidden=\"true\" $attrs></div>"
+  },
+  "popover": {
+    "html": "<div class=\"ui-popover $mod\" role=\"dialog\" $attrs><p class=\"ui-popover__title\">筛选条件</p><p class=\"ui-popover__body\">可按状态或更新时间快速定位条目。</p></div>"
+  },
+  "dropdown-menu": {
+    "html": "<div class=\"ui-menu $mod\" role=\"menu\" $attrs><button type=\"button\" class=\"ui-menu__item\" role=\"menuitem\"><span class=\"ui-menu__label\">重命名</span></button><button type=\"button\" class=\"ui-menu__item\" role=\"menuitem\"><span class=\"ui-menu__label\">复制副本</span></button><div class=\"ui-menu__sep\" role=\"separator\"></div><button type=\"button\" class=\"ui-menu__item\" role=\"menuitem\"><span class=\"ui-menu__label\">删除条目</span></button></div>"
+  },
+  "dialog": {
+    "html": "<div class=\"ui-dialog $mod\" role=\"dialog\" aria-modal=\"true\" $attrs><h3 class=\"ui-dialog__title\">确认发布版本</h3><p class=\"ui-dialog__body\">发布后所有成员将立即看到最新配置，确定继续吗？</p><div class=\"ui-dialog__footer\"><button type=\"button\" class=\"ui-btn ui-btn--ghost\">取消</button><button type=\"button\" class=\"ui-btn ui-btn--primary\">确认发布</button></div></div>"
+  },
+  "tabs": {
+    "html": "<div class=\"ui-tabs $mod\" role=\"tablist\" $attrs><button type=\"button\" class=\"ui-tabs__tab\" role=\"tab\" aria-selected=\"true\">全部</button><button type=\"button\" class=\"ui-tabs__tab\" role=\"tab\">进行中</button><button type=\"button\" class=\"ui-tabs__tab\" role=\"tab\">已完成</button></div>"
+  },
+  "collapsible": {
+    "html": "<div class=\"ui-collapsible $mod\" $attrs><button type=\"button\" class=\"ui-collapsible__trigger\"><span>高级设置</span><span class=\"ui-collapsible__chevron\" aria-hidden=\"true\"></span></button><div class=\"ui-collapsible__panel\">包含缓存策略与网络超时等可调参数。</div></div>"
+  },
+  "text": {
+    "html": "<span class=\"ui-text $mod\" $attrs>界面排版示例文字</span>"
+  },
+  "stack": {
+    "html": "<div class=\"ui-stack $mod\" $attrs><div class=\"ui-card\">条目一</div><div class=\"ui-card\">条目二</div><div class=\"ui-card\">条目三</div></div>"
+  },
+  "row": {
+    "html": "<div class=\"ui-row $mod\" $attrs><div class=\"ui-card\">模块 A</div><div class=\"ui-card\">模块 B</div><div class=\"ui-card\">模块 C</div></div>"
+  },
+  "grid": {
+    "html": "<div class=\"ui-grid $mod\" $attrs><div class=\"ui-card\">网格 1</div><div class=\"ui-card\">网格 2</div><div class=\"ui-card\">网格 3</div></div>"
+  },
+  "split": {
+    "html": "<div class=\"ui-split $mod\" $attrs><aside class=\"ui-split__side\"><div class=\"ui-card\">侧栏导航</div></aside><main class=\"ui-split__main\"><div class=\"ui-card\">主内容区域</div></main></div>"
+  },
+  "surface": {
+    "html": "<div class=\"ui-surface $mod\" $attrs><p class=\"ui-card__body\">承载内容的底面容器</p></div>"
+  },
+  "scroll-area": {
+    "html": "<div class=\"ui-scroll $mod\" $attrs><div class=\"ui-stack\"><div class=\"ui-card\">滚动项 1</div><div class=\"ui-card\">滚动项 2</div><div class=\"ui-card\">滚动项 3</div><div class=\"ui-card\">滚动项 4</div></div></div>"
+  },
+  "spacer": {
+    "html": "<div class=\"ui-row\"><span class=\"ui-badge\">左侧</span><div class=\"ui-spacer $mod\" $attrs></div><span class=\"ui-badge\">右侧</span></div>"
+  }
+}

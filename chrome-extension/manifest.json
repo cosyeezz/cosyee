@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Cosyee 标签页整理",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwylm+E04OevvSIvnihD4iU9imXKMhOhE64N93XPF+rg5bUSnYRRB2g0bZtQQcue864xCZ49jB9nYKYKy+eZu2x5S86CxBlNTvYa5qvuj2vxE0NKSxbOH56YPfR9gpsnNzKUCc/2DvHYpmng8wfzNWHTyPLN5UONpuHygVrGo4eHbB/5JyVd7wDC34oyc8aL0apgB0kt9IHYJDh4hLTrzdcqy4B4geWwbYTA4zLBaPUuuX7c6J6gKlSu7B0w6SrLhINhKOJ2NlTxGQJqr1OQDyBXDdg+9k8u0Pby9IxXGkSnJzzOEWdAfuAnDo+3pF9fW/k+zuh8w9RaBo2E4EXXS2QIDAQAB",
+  "permissions": [
+    "tabs",
+    "history",
+    "bookmarks",
+    "alarms",
+    "notifications",
+    "storage",
+    "unlimitedStorage",
+    "scripting",
+    "identity",
+    "identity.email"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "options_page": "pair.html"
+}
