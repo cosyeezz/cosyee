@@ -6,22 +6,23 @@
   - 导出 `createHostToolHandlers(deps)`，返回 `Record<string, ToolHandler>`，可与 `createDecisionHost().handlers` 合并后交给 `createToolRouter`。
   - 注册 delegate 系列 5 个工具、`session_send`、`confirm_intent`；仅在注入 `vault` 时注册 `vault_save` / `vault_search` / `vault_get` / `vault_request_secret`（与旧 runner 的条件一致）。
   - 通过注入的 `jobsFor(sessionId)` / `ctxFor(sessionId)` / `sessionMessenger` / `vault` / `confirmIntentFor(sessionId)` 取得旧服务，不新增全局状态、不修改热点文件。
-- 已新增 `server/src/engine/host/toolHandlers.test.ts`，7 例全部通过（假 jobs/messenger/vault/confirm 卡片，含真实 `VaultCardStore` 临时目录与 `createDecisionHost` 合并、目录覆盖；不启动真实 CLI、网络、账号服务，不写用户目录）。
+- 已新增 `server/src/engine/host/toolHandlers.test.ts`，8 例全部通过（假 jobs/messenger/vault/confirm 卡片，含真实 `VaultCardStore` 临时目录与 `createDecisionHost` 合并、目录覆盖；不启动真实 CLI、网络、账号服务，不写用户目录）。
 - 未修改任务禁止清单中的任何文件；未改 `host/tools.ts`、`host/decisions.ts`、`consumers/**`、`runtime/**`、`contract.ts`、旧 `claude/**`、`delegate/**`、`collab/**`、`vault/**`、`kit/**`、`resources/**`、`server.ts`、`http.ts`、`progress.md`，也没有在宿主入口接线或删除旧代码。
 - 剩余事项（属后续第 2 步装配）：
   - 在宿主创建新引擎会话时组装 `HostToolHandlerDeps` 并调用 `createHostToolHandlers`，把返回表与 `createDecisionHost().handlers` 合并交给 `createToolRouter` 后注入 `RegistryOptions.callTool`（装配映射见下）。
+  - `DelegateCtx` 字段装配不在本包：装配时要补齐旧 `DelegateCtx` 各字段（定义见 `server/src/delegate/jobs.ts:113-150`：`cwd`、`backend`、`agents`，以及可选 `backendFor`、`defaults`、`routeDeps`、`route`、`fallbackRoute`、`chainInfo`、`maxRuns`、`account`、`readOnly`）；`sessionId` 来源对应旧 `server/src/claude/manager.ts:3599-3600`（`jobsFor(id)` 中 `new DelegateJobs({ sessionId: id, ... })`）。
   - 真实 `DelegateJobs` / `DelegateCtx` / `SessionMessenger` / vault 服务 / `MainSession.cards` 注入、旧 runner 删除、真实 CLI/多机联调不在本包范围。
 - 验证结果（在本工作树执行，测试时设置临时 `COSYEE_HOME` 与 `COSYEE_PORT=0`）：
-  - `npm run test -w server -- src/engine/host/toolHandlers.test.ts src/engine/host/decisions.test.ts` → **2 个文件、14 例全部通过**（本包 7 例 + decisions 7 例）。
-  - 4 处变异自证全部先失败、恢复后 7 例全过；最终 `toolHandlers.ts` sha256 与原始一致（`7CE7A1F5D48F9AD595C132D026481A49787BB2948C878DCE39D5F514A79396B2`）。
-  - 根目录 `npm run typecheck`：shared 通过；server 阶段因其他包未跟踪文件的既有错误失败，**本包 `toolHandlers.ts` / `toolHandlers.test.ts` 0 条错误**（server 阶段停止，未继续 web/desktop；最终工作树命令输出见文末）。
+  - `npm run test -w server -- src/engine/host/toolHandlers.test.ts` → **1 个文件、8 例全部通过**。
+  - 5 处变异自证全部先失败、恢复后 8 例全过；最终 `toolHandlers.ts` sha256 与本次修改前一致（`58F7674AE3FBDC87DC428B6E1090AD473D801577ED3C68F8CCBDEB8E199E1E09`；`7CE7A1…96B2` 是 bb10721d 时的哈希，后续 skill 提交新增 Skill 注入后文件已变化）。
+  - 根目录 `npm run typecheck` **已通过**（shared/server/web/desktop）；`npx tsc -p server/tsconfig.json --noEmit` 退出码 0，本包 `toolHandlers.ts` / `toolHandlers.test.ts` 0 条错误。
 
 ## 模块与 API
 
 | 文件 | 导出 / 职责 |
 |---|---|
 | `server/src/engine/host/toolHandlers.ts` | `createHostToolHandlers(deps): Record<string, ToolHandler>`：创建 delegate、session_send、可选 vault、confirm_intent 的宿主处理器；`HostToolHandlerDeps`、`VaultHostDeps`、`ConfirmIntentCards`、`ConfirmIntentOutcome` 为注入契约。 |
-| `server/src/engine/host/toolHandlers.test.ts` | 7 例：delegate 5 工具成功/错误与透传、session_send、vault 4 工具与条件注册、confirm_intent 校验/结果映射/未注入、与 decisions 合并、新层工具目录覆盖与豁免表。 |
+| `server/src/engine/host/toolHandlers.test.ts` | 8 例：delegate 5 工具成功/错误与透传、session_send、vault 4 工具与条件注册、confirm_intent 校验/结果映射/未注入/子代理且 understanding 为空优先拒绝、与 decisions 合并、新层工具目录覆盖与豁免表。 |
 
 ```ts
 import { createHostToolHandlers } from './engine/host/toolHandlers.js';
@@ -47,7 +48,7 @@ const callTool = createToolRouter(handlers);
 | 依赖字段 | 旧实现对应 | 说明 |
 |---|---|---|
 | `jobsFor(sessionId)` | 旧 `CosyeeMcp` 构造时注入的 `DelegateJobs`（`server/src/delegate/jobs.ts`） | 每次 delegate 工具调用按 `call.sessionId` 取；缺失（`null`/`undefined`）时处理器返回 `isError: true` 的 `委派服务暂不可用`。 |
-| `ctxFor(sessionId)` | 旧 `CosyeeMcp` 的 `ctx: () => DelegateCtx`（runner 按会话构造） | 传给 `jobs.callTool(name, args, ctx, toolUseId, signal)`；`DelegateCtx` 需含 `cwd`、`backend`、`agents` 等会话上下文。 |
+| `ctxFor(sessionId)` | 旧 `CosyeeMcp` 的 `ctx: () => DelegateCtx`（runner 按会话构造） | 传给 `jobs.callTool(name, args, ctx, toolUseId, signal)`；`DelegateCtx` 需含 `cwd`、`backend`、`agents` 等会话上下文。字段装配不在本包，装配时要补齐旧 `DelegateCtx` 各字段（`server/src/delegate/jobs.ts:113-150`）；对应会话 `sessionId` 来源见 `server/src/claude/manager.ts:3599-3600`。 |
 | `sessionMessenger` | 旧 runner `this.sessionSend` / manager 的 `SessionMessenger`（`server/src/collab/sessionMsg.ts`） | 只需 `send(fromSessionId, args): Promise<SessionSendResult>`；参数校验与文案在 `SessionMessenger.send`，本包只按旧 runner 包装成功/失败结果。缺失时返回 `会话间消息暂不可用`。 |
 | `vault`（可选） | 旧 runner `this.vaultDeps`（manager 仅在 `this.vault && this.vaultCards` 时注入，`claude/manager.ts:4145` 附近） | 含 `vault`、`cards`、`currentTurnUserId(sessionId)`；只有传入时才注册四个 `vault_*` 工具。处理器每次调用以 `immediate: false` 和 `call.sessionId` 构造 `vaultTools` 子工具，不缓存会话级工具（避免无上限 map）。 |
 | `confirmIntentFor(sessionId)`（可选） | 旧 runner 的 `confirm_intent` 卡片等待（`claude/runner.ts:2048-2104`） | 返回 `{ intent(understanding, toolUseId?): Promise<ConfirmIntentOutcome> }`；新层由 `MainSession.cards`（`SessionCards.intent`）提供，缺失或返回 `undefined` 时返回 `confirm_intent 暂不可用`。 |
@@ -98,13 +99,13 @@ const callTool = createToolRouter(handlers);
 | delegate 其余 4 个工具成功与错误路径 | `delegate 系列 > delegate_send、delegate_stop、delegate_result、delegate_agents 成功与错误路径`。 |
 | `session_send` 接注入 messenger、参数校验/文本同旧版 | `session_send > 透传会话与参数，成功文本与错误结果同旧 runner`（已有会话/新建会话文案、失败 isError、未注入 `会话间消息暂不可用`、抛错、参数与来源会话原样传给 messenger；校验在 `SessionMessenger.send`）。 |
 | vault 四工具成功与错误、仅注入时注册 | `vault 工具 > 仅注入 vault 服务时注册，四个工具成功与错误路径`（save 成功含敏感参数拒收/空标题、search 摘要与参数校验、get 存在/不存在、request_secret 等待真实卡片并由 `resolveSecretRequest` 完成且明文不泄漏、putItem 三参 secrets、未注入时路由报 UNSUPPORTED）。 |
-| `confirm_intent` 四种 outcome 文案、toolUseId 透传、子代理/空 understanding/未注入/异常 | `confirm_intent > 校验主会话与 understanding，映射结果并透传 toolUseId`。 |
+| `confirm_intent` 四种 outcome 文案、toolUseId 透传、子代理/空 understanding/子代理+空 understanding 优先拒绝/未注入/异常 | `confirm_intent > 校验主会话与 understanding，映射结果并透传 toolUseId`；`confirm_intent > 子代理且 understanding 为空时仍先返回子代理拒绝文案`。 |
 | 新层默认目录工具覆盖与豁免明确 | `目录覆盖：新层工具目录里的每个 cosyee 工具名都有处理器，豁免项有明确理由`。 |
 | 测试不写用户目录、不启动真实 CLI/服务 | 全部用临时 `os.tmpdir()` 目录 + 假 jobs/messenger/vault/confirm，通过 `onTestFinished` 清理 `VaultCardStore`、`abortSessionSecretWaiters` 与临时目录；测试进程环境设置临时 `COSYEE_HOME`、`COSYEE_PORT=0`。 |
 
 ### 变异自证
 
-原始 `server/src/engine/host/toolHandlers.ts` sha256：`7CE7A1F5D48F9AD595C132D026481A49787BB2948C878DCE39D5F514A79396B2`。每处临时改坏 → 跑定向 vitest 确认失败 → 用备份原样恢复 → 核对 sha256 一致：
+`server/src/engine/host/toolHandlers.ts` 在 bb10721d 时 sha256 为 `7CE7A1F5D48F9AD595C132D026481A49787BB2948C878DCE39D5F514A79396B2`，当前工作树（含后续 skill 提交）为 `58F7674AE3FBDC87DC428B6E1090AD473D801577ED3C68F8CCBDEB8E199E1E09`。每处临时改坏 → 跑定向 vitest 确认失败 → 原样恢复 → 核对 sha256 一致（第 1-4 处记录于 bb10721d，第 5 处为本次新增）：
 
 | # | 变异 | 定向测试与失败结果 | 恢复后 sha256 |
 |---|---|---|---|
@@ -112,6 +113,7 @@ const callTool = createToolRouter(handlers);
 | 2 | `if (call.subagent)` 改为 `if (call.subagent && false)` | `-t "校验主会话"`：1 failed / 6 skipped；子代理调用返回 confirmed 文本而非拒绝错误 | `7CE7A1…96B2` 一致 |
 | 3 | delegate 处理器将返回结果改为 `{ ...result, content: [] }`（吞掉后台标记文本） | `-t "透传 ctx"`：1 failed / 6 skipped；content 为空而非含 `Delegate launched in background.` | `7CE7A1…96B2` 一致 |
 | 4 | `DELEGATE_TOOLS` 去掉 `delegate_agents` | `-t "目录覆盖"`：1 failed / 6 skipped；报 `缺少 delegate_agents 的处理器` | `7CE7A1…96B2` 一致 |
+| 5 | confirm_intent 校验顺序改为先判 understanding，再判 `call.subagent`（仅 understanding 非空时才拒绝子代理） | `-t "子代理且 understanding 为空"`：1 failed / 7 skipped；收到 `understanding 不能为空。` 而非子代理拒绝文案 | `58F7674A…E1E09` 一致 |
 
 ## 未测项 / 风险 / 需复核选择
 
@@ -127,6 +129,6 @@ const callTool = createToolRouter(handlers);
 ## 最终命令输出摘要
 
 - 定向测试（临时 `COSYEE_HOME`、`COSYEE_PORT=0`）：
-  `npm run test -w server -- src/engine/host/toolHandlers.test.ts src/engine/host/decisions.test.ts`
-  → `Test Files 2 passed (2)`、`Tests 14 passed (14)`、退出码 0；恢复变异后 `toolHandlers.ts` sha256 为 `7CE7A1F5D48F9AD595C132D026481A49787BB2948C878DCE39D5F514A79396B2`。
-- 类型检查：`npm run typecheck`（根目录）→ shared 通过；server 阶段因其他包未跟踪的测试文件报告 3 条既有错误（`src/engine/adapters/acp/accounts.test.ts:15,38` 与 `src/engine/adapters/capabilities.test.ts:17`，均与本包无关），命令退出码 2；对本包 `toolHandlers.ts` / `toolHandlers.test.ts` 的过滤结果为 0 条错误。
+  `npm run test -w server -- src/engine/host/toolHandlers.test.ts`
+  → `Test Files 1 passed (1)`、`Tests 8 passed (8)`、退出码 0；恢复变异后 `toolHandlers.ts` sha256 为 `58F7674AE3FBDC87DC428B6E1090AD473D801577ED3C68F8CCBDEB8E199E1E09`（与修改前一致）。
+- 类型检查：根目录 `npm run typecheck` 已通过（shared/server/web/desktop）；`npx tsc -p server/tsconfig.json --noEmit` 退出码 0，本包 `toolHandlers.ts` / `toolHandlers.test.ts` 0 条错误。

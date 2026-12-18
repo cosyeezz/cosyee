@@ -301,6 +301,18 @@ describe('confirm_intent', () => {
       content: [{ type: 'text', text: '卡片服务异常' }], isError: true,
     });
   });
+
+  it('子代理且 understanding 为空时仍先返回子代理拒绝文案', async () => {
+    const intent = vi.fn(async (): Promise<ConfirmIntentOutcome> => ({ outcome: 'confirmed' }));
+    const confirmIntentFor = vi.fn(() => ({ intent }));
+    const router = createToolRouter(createHostToolHandlers(baseDeps({ confirmIntentFor })));
+
+    expect(await router(call('confirm_intent', { understanding: '   ' }, { subagent: true }))).toEqual({
+      content: [{ type: 'text', text: 'confirm_intent 只能在主会话调用，不能在子代理中调用。' }], isError: true,
+    });
+    expect(confirmIntentFor).not.toHaveBeenCalled();
+    expect(intent).not.toHaveBeenCalled();
+  });
 });
 
 it('与 createDecisionHost().handlers 合并后经 createToolRouter 跑通', async () => {

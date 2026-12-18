@@ -46,6 +46,13 @@ describe('notice：系统通知投递', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith('[notice] 补发内部通知失败 (session-):', error);
   });
+
+  it('投递失败且告警回调自身抛错：仍返回 false 不向调用方抛出', async () => {
+    const deliver = vi.fn(async () => { throw new Error('写入失败'); });
+    const warn = vi.fn(() => { throw new Error('日志坏了'); });
+    await expect(sendNotice('session-12345678', '你好', { deliver, warn })).resolves.toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('remind：提醒执行器', () => {

@@ -47,7 +47,11 @@ export async function sendNotice(
     };
     return await deps.deliver(message) === 'ok';
   } catch (error) {
-    (deps.warn ?? defaultWarn)(`[notice] 补发内部通知失败 (${sessionId.slice(0, 8)}):`, error);
+    try {
+      (deps.warn ?? defaultWarn)(`[notice] 补发内部通知失败 (${sessionId.slice(0, 8)}):`, error);
+    } catch {
+      /* 告警回调自身失败不应影响通知返回值 */
+    }
     return false;
   }
 }
