@@ -736,6 +736,7 @@ export class Manager {
     decisions: id => this.decisionStore?.list(id) ?? [],
     idle: id => this.idleTurns.has(id),
     publish: id => this.emitQueue(id),
+    interrupt: id => this.runners.get(id)?.interrupt(),
   });
   private readonly advisors = this.compression.advisors;
   /** 按会话记录 CLI 曾报告过的 MCP 工具 token 数（运行中停用后 CLI 不再计，用它补回） */
@@ -3399,7 +3400,7 @@ export class Manager {
 
     const progress = this.compression.snapshot(id);
     if (progress?.origin === 'native' && progress.phase === 'compact' && !info?.compactedInTurn) {
-      this.compression.finish(id, '原生压缩未完成');
+      this.compression.finish(id, progress.error ?? '原生压缩未完成');
     }
     if (progress?.phase === 'check' && (info?.interrupted || info?.ok === false || !runner.alive)) {
       this.compression.finish(id, info?.interrupted ? '整理已中断' : '整理失败');

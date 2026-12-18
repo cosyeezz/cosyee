@@ -36,7 +36,8 @@ paths:
 - **统一压缩前清单（`compactChecklist.ts` / `runner.ts` / `manager.ts`）**：
   - `precompactChecklist(items)` 生成【压缩前清单】（先整理纪要再用 `record_decision(all=…)` 写回，再调 `request_compaction` 写 focus），`cleanCompactFocus` 在拼 `/compact <focus>` 前把 `\s+` 折成单空格。
   - `Runner` 按压缩周期（上次 `compact_boundary` 之后）用 `checklistIssued` 保证清单最多下发一次（`compact_boundary` 和中断重置）：首次调 `request_compaction` 返回清单 +「完成后以一行状态结束本轮」，再调返回短文案且以最后一次 focus 为准。
-  - `PreCompact(auto)` hook（`PRECOMPACT_HOOK_ID`，仅主会话注册）：`used < autoAt + 18_000` 期间一直返回 `{ decision: 'block', reason: 'host will compact after checklist' }`（不带 `SessionStart` hookEventName）（CLI 每次请求模型前都会重新触发，只拦一次等于没拦），清单 pending note 每周期只追加一次；到放行线后放行 `{}`。`compact_boundary` 清标记并移除未送达的这条 note。
+  - `PreCompact(auto)` hook（`PRECOMPACT_HOOK_ID`，仅主会话注册）：首次到达自动压缩线时返回 `{ decision: 'block', reason: 'host will compact after checklist' }`，清单 pending note 每周期只追加一次；若 CLI 重试时用量没有前进则立即放行，避免 hook 无限重试；到放行线后也放行 `{}`。`compact_boundary` 清标记并移除未送达的这条 note。
+  - 压缩状态进入 `compact` 后由宿主启动 5 分钟看门狗；超时只中断当前回合，保留流水线到统一收尾，暂存消息按失败路径继续投递，避免永久停在「压缩中」。
   - 手动 `/compact [focus]`：空闲时走 `CompactFlow` 两段（`stage: 'check' → 'compact'`，`origin: 'manual'`），清单轮结束后把用户 focus 拼在模型 focus 后；运行中先入 `pendingManualCompacts`，当前轮结束后出队再走两段。清单轮失败或被中断时不卡住，释放并投递暂存的 `held` 消息。
   - `idleCheckText` 去掉自带整理说明，统一交给清单；看门狗回合仍走 `origin: 'idle'`（不续接）。
 - **发送前压缩卡（`compactCost.ts` / `manager.ts` / `PromptPanel.tsx`）**：
