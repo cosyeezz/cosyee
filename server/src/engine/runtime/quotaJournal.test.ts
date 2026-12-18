@@ -137,6 +137,42 @@ it('清原件不能解隔离，重新隔离或隔离中再写使旧修复确认�
   expect([...store.quotaSessions()]).toEqual([]);
 }));
 
+function checkQuarantineRotation(change: (store: Store) => void, expected: string) {
+  usingStore(store => {
+    store.save(record);
+    store.quarantineQuotaSession('s');
+    store.writeQuotaJournal('s', original);
+    const before = store.readQuotaState('s')!;
+    expect(before).toEqual({ value: original, quarantine: expect.any(String) });
+
+    change(store);
+    const current = store.readQuotaState('s')!;
+    expect(current).toEqual({ value: expected, quarantine: expect.any(String) });
+    expect(current.quarantine).not.toBe(before.quarantine);
+    // 先清掉当前原件，旧确认只能因标记过期被拒绝。
+    expect(store.clearQuotaJournal('s', expected)).toBe(true);
+    expect(store.releaseQuotaQuarantine('s', before.quarantine!)).toBe(false);
+    expect(store.readQuotaState('s')).toStrictEqual({ value: undefined, quarantine: current.quarantine });
+    expect(store.releaseQuotaQuarantine('s', current.quarantine!)).toBe(true);
+    expect(store.readQuotaState('s')).toBeUndefined();
+  }, temporaryFile());
+}
+
+it('隔离中用不同原件覆盖已有原件，覆盖前的修复确认失效', () => {
+  checkQuarantineRotation(store => store.writeQuotaJournal('s', next), next);
+});
+
+it('已有原件时再次隔离，原件不变但上一次的修复确认失效', () => {
+  checkQuarantineRotation(store => store.quarantineQuotaSession('s'), original);
+});
+
+it('建表 CHECK 约束拒绝原件和隔离标记均为 NULL 的行', () => usingStore(store => {
+  store.save(record);
+  const insert = raw(store).prepare('INSERT INTO quota_journals(s,data,quarantine) VALUES(?,NULL,NULL)');
+  expect(() => insert.run('s')).toThrow(/CHECK constraint failed: data IS NOT NULL OR quarantine IS NOT NULL/);
+  expect(store.readQuotaState('s')).toBeUndefined();
+}));
+
 it('两个隔离会话原件相同也只清指定会话，单独隔离随删除清理', () => usingStore(store => {
   for (const sessionId of ['s', 'other']) {
     store.save({ ...record, sessionId });
