@@ -3123,6 +3123,11 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');
       return sendJson(res, 200, { items: deps.manager.decisionsOf(id) });
     }
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/decisions\/archive$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');
+      return sendJson(res, 200, deps.manager.decisionArchiveOf(id));
+    }
 
     if (method === 'GET' && p === '/api/auxiliary/config') {
       return sendJson(res, 200, auxiliaryState());

@@ -3,7 +3,7 @@
 import { memo, useDeferredValue, useId, useMemo, useState, type ReactNode } from 'react';
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
-import { useDecisions } from '../../core/decisions';
+import { useDecisionArchived, useDecisions } from '../../core/decisions';
 import { resolveDelegateState } from '../../core/delegateState';
 import { DecisionList, decisionActivity } from './DecisionPanel';
 import { useFlowMeta } from './flowContext';
@@ -75,7 +75,8 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   const summary = useActivitySummary(sessionKey);
   const decisions = useDecisions(sessionKey);
   const decisionItems = decisions ?? [];
-  const { live: decisionLive, busy: decisionBusy } = useMemo(() => decisionActivity(deferredTurns), [deferredTurns]);
+  const decisionArchived = useDecisionArchived(sessionKey);
+  const { busy: decisionBusy } = useMemo(() => decisionActivity(deferredTurns), [deferredTurns]);
   const local = useMemo(() => collectActivity(deferredTurns, mcpServers), [deferredTurns, mcpServers]);
   const activity = useMemo(
     () => mergeActivitySummary(local, deferredTurns, summary, { turnOffset, mcpServers, delegates }),
@@ -165,13 +166,15 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
           icon={<DecisionIcon size={18} className={decisionBusy ? undefined : 'is-still'} />}
           busy={decisionBusy}
           label={
-            decisionBusy
+            (decisionBusy
               ? (decisionItems.length > 0 ? `正在记录纪要 … 共 ${decisionItems.length} 条` : '正在记录纪要 …')
-              : `已记录 ${decisionItems.length} 条纪要`
+              : `已记录 ${decisionItems.length} 条纪要`) + (decisionArchived > 0 ? ` · 已归档 ${decisionArchived} 条` : '')
           }
-          live={decisionLive}
+          live={false}
         >
-          {decisionItems.length > 0 ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} /> : null}
+          {decisionItems.length > 0
+            ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} sessionId={sessionKey} archived={decisionArchived} />
+            : null}
         </DockPanel>
       )}
     </div>

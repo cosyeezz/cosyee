@@ -2458,6 +2458,16 @@ export interface Decision {
   at: number;
 }
 
+/** 纪要整理前归档的一个版本（<stateDir>/decisions/<sessionId>.archive.md 中的一节） */
+export interface DecisionArchiveVersion {
+  version: number;
+  /** 节标题里的 ISO 时间 */
+  at: string;
+  from: number;
+  to: number;
+  items: string[];
+}
+
 export type UsageSeverity = 'normal' | 'warning' | 'critical';
 
 /** 订阅额度的一项限制（来自 CLI control_request get_usage 的 rate_limits.limits） */
@@ -3457,7 +3467,7 @@ export type ServerMsg =
    */
   | { t: 'prompts'; sessionId: string; items: PendingPrompt[] }
   /** 会话纪要（完整快照），变更时广播 */
-  | { t: 'decisions'; sessionId: string; items: Decision[] }
+  | { t: 'decisions'; sessionId: string; items: Decision[]; archived?: number }
   /** 意图确认卡 / 计划卡倒计时设置变更（全局广播） */
   | { t: 'promptCountdown'; value: PromptCountdownSettings }
   /** 会话权限模式由服务端主动变更（如模型调用 EnterPlanMode 经用户确认后切到 plan）：前端同步输入框与会话缓存 */

@@ -2388,7 +2388,7 @@ export class Runner implements MainEngine {
     }
     if ((this.applied.permissionMode ?? 'auto') === 'plan') parts.push(HANDOFF_BLOCK);
     if (this.decisionStore) {
-      const decNote = renderDecisions(this.decisionStore.list(this.sessionId));
+      const decNote = renderDecisions(this.decisionStore.list(this.sessionId), this.decisionStore.archivePath(this.sessionId));
       if (decNote) parts.push(decNote);
     }
     return parts.length ? parts.join('\n\n') : null;

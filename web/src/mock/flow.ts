@@ -305,6 +305,95 @@ export const subagentTurn: Turn = base({
   subagents,
 });
 
+// 6b. 44 个子代理（折叠演示）：3 个未结束（running / resuming / paused）始终置顶，
+// 41 个已结束（done 35 / error 4 / stopped 2）折叠成一行汇总，默认收起
+const MANY_CONFIGS: Array<Partial<SubagentRun>> = [
+  { model: 'claude-sonnet-4-6' },
+  {
+    delegate: true,
+    subagentType: 'research',
+    model: 'gemini-3-pro',
+    route: { backend: 'agy', accountId: 'agy-default', model: 'gemini-3-pro' },
+  },
+  {
+    delegate: true,
+    subagentType: 'verify',
+    model: 'gpt-5.3-codex',
+    route: { backend: 'codex', accountId: 'codex-default', model: 'gpt-5.3-codex' },
+  },
+  {
+    delegate: true,
+    subagentType: 'ops',
+    model: 'claude-haiku-4-5',
+    route: { backend: 'kirocli', accountId: 'kiro-default', model: 'claude-haiku-4-5' },
+  },
+];
+
+const manySubagents: SubagentRun[] = Array.from({ length: 44 }, (_, i) => {
+  const n = i + 1;
+  const cfg = MANY_CONFIGS[i % MANY_CONFIGS.length]!;
+  const model = cfg.model ?? 'claude-sonnet-4-6';
+  if (i >= 41) {
+    const state: 'running' | 'resuming' | 'paused' = i === 41 ? 'running' : i === 42 ? 'resuming' : 'paused';
+    const title =
+      state === 'running'
+        ? `统计折叠后的可见行数（#${n}）`
+        : state === 'resuming'
+          ? `重启后续跑：检查快照恢复（#${n}）`
+          : `已暂停：等待确认后续步骤（#${n}）`;
+    return {
+      toolUseId: `tu_many_${n}`,
+      title,
+      status: 'running',
+      ...(state !== 'running' ? { delegateState: state } : { background: true }),
+      ...cfg,
+      cache: [usage(`many-${n}`, model, 12_000 + i * 100, 800)],
+      turn: subTurn({
+        id: `sub-many-${n}`,
+        userText: `第 ${n} 个子代理：${title}。`,
+        status: 'running',
+        statusText: '处理中',
+      }),
+    };
+  }
+  const error = i >= 35 && i < 39;
+  const stopped = i >= 39;
+  const title = error
+    ? `检查模块 ${n} 的类型定义（失败）`
+    : stopped
+      ? `清理临时构建缓存 ${n}（已停止）`
+      : `调研模块 ${n} 的实现并记录结论`;
+  return {
+    toolUseId: `tu_many_${n}`,
+    title,
+    status: error ? 'error' : 'done',
+    ...(stopped ? { delegate: true, delegateState: 'stopped' as const } : {}),
+    ...cfg,
+    cache: [usage(`many-${n}`, model, 20_000 + i * 500, 1200)],
+    turn: subTurn({
+      id: `sub-many-${n}`,
+      userText: `第 ${n} 个子代理的原始任务说明。`,
+      status: error ? 'error' : stopped ? 'interrupted' : 'done',
+      ...(error
+        ? { reason: '校验未通过：发现 2 处类型错误', endedAt: NOW - min(5) + 30_000 + i * 1000 }
+        : stopped
+          ? { reason: '已被用户停止', endedAt: NOW - min(5) + 12_000 + i * 1000 }
+          : { answer: `第 ${n} 个子代理已完成，结论已写入纪要。`, endedAt: NOW - min(5) + 20_000 + i * 1000 }),
+      steps: [],
+    }),
+  };
+});
+
+export const manySubagentsTurn: Turn = base({
+  id: 'turn-many-subagents',
+  userText: '并行处理 44 个子代理任务（折叠演示：3 个进行中，41 个已结束）',
+  status: 'running',
+  statusText: '已派出 44 个子代理，等待剩余 3 个完成',
+  startedAt: NOW - min(5),
+  steps: [{ kind: 'text', text: '把这个大任务拆成 44 个子代理并行处理；已结束的会在下方汇总成一行。' }],
+  subagents: manySubagents,
+});
+
 // 7. 带标签的用户消息
 export const attachmentTurn: Turn = base({
   id: 'turn-attachments',

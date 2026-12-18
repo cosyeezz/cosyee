@@ -3,7 +3,7 @@
 // 压缩后通过 renderDecisions 重新注入上下文。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Decision } from '@cosyee/shared';
+import type { Decision, DecisionArchiveVersion } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 
 export const MAX_DECISIONS_PER_SESSION = 200;
@@ -101,6 +101,50 @@ function serializeDecisionsMarkdown(items: readonly Decision[]): string {
   return `${items.map((item) => `- ${normalizeText(item.text)}`).join('\n')}\n`;
 }
 
+const ARCHIVE_HEADING_RE = /^## 第 (\d+) 版 · (\S+) · (\d+) → (\d+)\s*$/;
+
+function parseDecisionArchive(raw: string): DecisionArchiveVersion[] {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const versions: DecisionArchiveVersion[] = [];
+  let current: { version: number; at: string; from: number; to: number; lines: string[] } | null = null;
+  const flush = () => {
+    if (!current) return;
+    const items: string[] = [];
+    for (const line of current.lines) {
+      if (!line.startsWith('- ')) continue;
+      const text = normalizeText(line.slice(2));
+      if (text) items.push(text);
+    }
+    versions.push({ version: current.version, at: current.at, from: current.from, to: current.to, items });
+    current = null;
+  };
+  for (const line of lines) {
+    const m = ARCHIVE_HEADING_RE.exec(line);
+    if (m) {
+      flush();
+      current = {
+        version: Number(m[1]),
+        at: m[2]!,
+        from: Number(m[3]),
+        to: Number(m[4]),
+        lines: [],
+      };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  flush();
+  return versions;
+}
+
+function sameDecisionTexts(a: readonly Decision[], b: readonly Decision[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.text !== b[i]!.text) return false;
+  }
+  return true;
+}
+
 function readLegacyJson(file: string): Decision[] {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -139,10 +183,17 @@ function readLegacyJson(file: string): Decision[] {
  * 将纪要渲染为压缩后重注入的上下文段落。
  * 没有条目时返回空串。
  */
-export function renderDecisions(items: readonly Decision[]): string {
+export function renderDecisions(items: readonly Decision[], archivePath?: string): string {
   if (items.length === 0) return '';
   const header = '【纪要】（压缩前记录的信息；后面的与前面冲突时以后面为准）';
   const lines = items.map((item) => `- ${item.text}`);
+  if (archivePath) {
+    try {
+      if (fs.existsSync(archivePath)) {
+        lines.push(`整理前的完整纪要已归档在 ${archivePath}，确认缺信息时可读取。`);
+      }
+    } catch { /* ignore */ }
+  }
   return [header, ...lines].join('\n');
 }
 
@@ -171,6 +222,11 @@ export class DecisionStore {
   legacyJsonPath(sessionId: string): string {
     if (!isSafeId(sessionId)) throw new Error(`非法的 sessionId: ${sessionId}`);
     return path.join(this.dir, `${sessionId}.json`);
+  }
+
+  archivePath(sessionId: string): string {
+    if (!isSafeId(sessionId)) throw new Error(`非法的 sessionId: ${sessionId}`);
+    return path.resolve(this.dir, `${sessionId}.archive.md`);
   }
 
   list(sessionId: string): Decision[] {
@@ -215,6 +271,17 @@ export class DecisionStore {
     this.removeFile(this.legacyJsonPath(sessionId));
   }
 
+  private appendArchive(sessionId: string, oldItems: readonly Decision[], nextCount: number, at: number): void {
+    const file = this.archivePath(sessionId);
+    const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+    const versions = parseDecisionArchive(existing);
+    const version = versions.reduce((max, v) => Math.max(max, v.version), 0) + 1;
+    const heading = `## 第 ${version} 版 · ${new Date(at).toISOString()} · ${oldItems.length} → ${nextCount}`;
+    const body = serializeDecisionsMarkdown(oldItems);
+    const gap = existing ? (existing.endsWith('\n\n') ? '' : existing.endsWith('\n') ? '\n' : '\n\n') : '';
+    writeTextAtomicSync(file, `${existing}${gap}${heading}\n${body}`, String(++this.tmpSeq));
+  }
+
   append(sessionId: string, text: string, at = Date.now()): AppendDecisionResult {
     if (!isSafeId(sessionId)) return { ok: false, error: '非法的 sessionId' };
     if (typeof text !== 'string') return { ok: false, error: '内容不能为空' };
@@ -252,14 +319,49 @@ export class DecisionStore {
       }
     }
     const next: Decision[] = parsed.map((text) => ({ text, at }));
+    const oldItems = this.list(sessionId);
+    const keepHint = '请保留用户要求、决定、id、实测结论后重新整理';
+    if (oldItems.length > 0 && next.length === 0) {
+      return { ok: false, error: `整理后为空（原 ${oldItems.length} 条），删得过多，未替换。${keepHint}` };
+    }
+    if (oldItems.length >= 8 && next.length * 4 < oldItems.length) {
+      return { ok: false, error: `整理后只剩 ${next.length} 条（原 ${oldItems.length} 条），删得过多，未替换。${keepHint}` };
+    }
+    if (oldItems.length > 0 && !sameDecisionTexts(oldItems, next)) {
+      this.appendArchive(sessionId, oldItems, next.length, at);
+    }
     this.write(sessionId, next);
     return { ok: true, count: next.length, items: next };
+  }
+
+  archiveVersions(sessionId: string): DecisionArchiveVersion[] {
+    if (!isSafeId(sessionId)) return [];
+    try {
+      const file = this.archivePath(sessionId);
+      if (!fs.existsSync(file)) return [];
+      return parseDecisionArchive(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return [];
+    }
+  }
+
+  archivedCount(sessionId: string): number {
+    if (!isSafeId(sessionId)) return 0;
+    const current = new Set(this.list(sessionId).map((item) => item.text));
+    const archived = new Set<string>();
+    for (const version of this.archiveVersions(sessionId)) {
+      for (const text of version.items) {
+        if (!current.has(text)) archived.add(text);
+      }
+    }
+    return archived.size;
   }
 
   delete(sessionId: string): void {
     if (!isSafeId(sessionId)) return;
     this.mem.delete(sessionId);
     this.removeFile(this.filePath(sessionId));
+    this.removeFile(this.archivePath(sessionId));
     this.removeFile(this.legacyJsonPath(sessionId));
   }
 

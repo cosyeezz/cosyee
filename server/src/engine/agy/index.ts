@@ -446,8 +446,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
     if (compactOk) {
       this.emit({ type: 'compactEnd' });
       this.markCompacted();
-      const decisions = this.opts.decisionStore?.list(this.sessionId);
-      if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
+      const store = this.opts.decisionStore;
+      const decisions = store?.list(this.sessionId);
+      if (store && decisions?.length) this.addPendingNote(renderDecisions(decisions, store.archivePath(this.sessionId)));
     }
     for (const id of turn.tools) this.emit({ type: 'toolEnd', id, output: error ?? 'cancelled', isError: true });
     this.emit({ type: 'turnEnd', stopReason: turn.cancelled ? 'cancelled' : turn.reason, error });

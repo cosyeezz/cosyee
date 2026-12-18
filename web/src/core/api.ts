@@ -9,7 +9,7 @@ import type {
   MainPromptPreview,
   DelegatePromptPreview,
   GlobalPromptPreview,
-  Decision, PromptCountdownSettings, CompactTarget, StopResetAction,
+  Decision, DecisionArchiveVersion, PromptCountdownSettings, CompactTarget, StopResetAction,
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
@@ -1135,6 +1135,8 @@ export const api = {
   setPromptCountdown: (patch: Partial<PromptCountdownSettings>) => req<PromptCountdownSettings>('POST', '/api/prompt-countdown', patch),
   /** 会话纪要（record_decision 记的） */
   decisions: (sessionId: string) => req<{ items: Decision[] }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/decisions`),
+  /** 会话纪要归档（整理前旧版本） */
+  decisionArchive: (sessionId: string) => req<{ archivedCount: number; versions: DecisionArchiveVersion[] }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/decisions/archive`),
   evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange; warnings?: string[] }>('POST', '/api/evolve/apply', input),
   /** Prompt 页预览：与运行时同一组拼装函数产出的最终提示词（主会话 / 子代理 / 用户偏好） */
   evolvePromptMain: (sessionId?: string | null) =>

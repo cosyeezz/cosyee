@@ -386,6 +386,8 @@ async function prepareCompact(mode: string) {
 
 it('request_compaction 经宿主触发原生压缩，先注入重点再压缩，不额外起轮且仅一次边界和一次纪要注入', async () => {
   const before = await prepareCompact('ok');
+  const store = engine['options'].decisionStore!;
+  expect(store.replaceAll('codex-test', '- keep-me-updated', 200).ok).toBe(true);
   expect(await call('request_compaction', { focus: 'focus' })).toMatchObject({ isError: false });
   const focus = engine['options'].advisor!.takeRequest();
   expect(focus).toBe('focus');
@@ -408,7 +410,23 @@ it('request_compaction 经宿主触发原生压缩，先注入重点再压缩，
   const notes = read().filter(r => r.method === 'thread/inject_items');
   expect(notes).toHaveLength(2);
   expect(notes[0].params.items[0].content[0].text).toContain('focus');
-  expect(notes[1].params.items[0].content[0].text).toContain('keep-me');
+  expect(notes[1].params.items[0].content[0].text).toContain('- keep-me-updated');
+  expect(notes[1].params.items[0].content[0].text).toContain(
+    `整理前的完整纪要已归档在 ${store.archivePath('codex-test')}，确认缺信息时可读取。`,
+  );
+});
+
+it('record_decision(all=…) 防误删拒绝作为工具错误返回且原纪要不动', async () => {
+  await engine.initInfo();
+  const store = engine['options'].decisionStore!;
+  const seed = Array.from({ length: 8 }, (_, i) => `- 规则 ${i + 1}`).join('\n');
+  expect(store.append('codex-test', seed, 100).ok).toBe(true);
+  const res = await call('record_decision', { all: '- 只剩一条' });
+  expect(res).toMatchObject({ isError: true });
+  expect(res.content[0].text).toContain('删得过多');
+  expect(res.content[0].text).toContain('整理后只剩 1 条（原 8 条）');
+  expect(store.list('codex-test')).toHaveLength(8);
+  expect(store.archiveVersions('codex-test')).toEqual([]);
 });
 
 it.each(['/compact', '/compact   \n\t '])('空重点 %j 压缩不调用 thread/inject_items', async cmd => {

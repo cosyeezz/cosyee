@@ -50,7 +50,7 @@ import { VaultCardStore } from '../vault/cards.js';
 import { abortSessionSecretWaiters } from '../vault/mcp.js';
 import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
-import type { AppliedSettings, ClientMsg, Decision, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
 import { scheduler } from '../scheduler/index.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -4240,7 +4240,7 @@ export class Manager {
         },
         onQueue: (items) => this.emitQueue(id, items),
         onPrompts: (items) => this.emitPrompts(id, items),
-        onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items }),
+        onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items, archived: this.decisionStore?.archivedCount(id) ?? 0 }),
         onPlanAutoApproved: (promptId, toolUseId) => this.recordPlanAutoApproved(id, promptId, toolUseId),
         onMode: (permissionMode) => {
           const other = this.runners.get(id);
@@ -7508,6 +7508,13 @@ export class Manager {
   /** 读取会话纪要列表 */
   decisionsOf(sessionId: string): Decision[] {
     return this.decisionStore?.list(sessionId) ?? [];
+  }
+
+  /** 读取会话纪要归档摘要与按版本分组的条目 */
+  decisionArchiveOf(sessionId: string): { archivedCount: number; versions: DecisionArchiveVersion[] } {
+    const store = this.decisionStore;
+    if (!store) return { archivedCount: 0, versions: [] };
+    return { archivedCount: store.archivedCount(sessionId), versions: store.archiveVersions(sessionId) };
   }
 
   /** 同步强杀（process 'exit' 事件里使用）。 */

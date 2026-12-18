@@ -105,6 +105,21 @@ describe('SessionDock：进行中展开，交付后收起', () => {
     render(<SessionDock turns={[done]} sessionKey="s2" />);
     expect(isOpen('.cz-flow__mcp')).toBe(false);
   });
+
+  it('子代理汇总行展开状态在同一会话内保留，切换 sessionKey 复位', () => {
+    const runs = ['a', 'b', 'c', 'd'].map((id) => mkRun(id));
+    const turns = [mkTurn({ id: 't1', status: 'running', subagents: runs })];
+    const fold = () => host!.querySelector<HTMLButtonElement>('.cz-flow__agents-fold')!;
+    render(<SessionDock turns={turns} sessionKey="s1" />);
+    expect(fold().getAttribute('aria-expanded')).toBe('false');
+    act(() => fold().click());
+    expect(fold().getAttribute('aria-expanded')).toBe('true');
+
+    render(<SessionDock turns={turns} sessionKey="s1" />);
+    expect(fold().getAttribute('aria-expanded')).toBe('true');
+    render(<SessionDock turns={turns} sessionKey="s2" />);
+    expect(fold().getAttribute('aria-expanded')).toBe('false');
+  });
 });
 
 describe('SessionDock', () => {
@@ -186,8 +201,8 @@ describe('SessionDock', () => {
     expect(host!.querySelector('.cz-flow__skills .cz-flow__agents-head')!.textContent).toBe('正在加载技能 … 共 2 个');
     expect(host!.querySelector('.cz-flow__mcp .cz-flow__agents-head')!.textContent).toBe('调用了 2 个 MCP 服务');
     expect([...host!.querySelectorAll('.cz-flow__agent-item .cz-flow__agent-title')].map((el) => el.textContent)).toEqual([
-      '子代理 a',
       '子代理 b',
+      '子代理 a',
     ]);
     expect([...host!.querySelectorAll('.cz-flow__skills .cz-flow__pitem-row')].map((el) => el.textContent)).toEqual([
       expect.stringContaining('impeccable'),
