@@ -84,6 +84,46 @@ function storedSession() {
   return { f, db, stops, sessions, onError };
 }
 
+it('没有宿主注入时手动重试也检查实时快照、卡片和正在启动的驱动', async () => {
+  const { f, sessions, stops } = storedSession();
+  const main = await sessions.open({ type: f.type, cwd: f.cwd });
+  const waiting: StopInfo = { kind: 'transient', reason: '超时', state: 'waiting', attempts: 0, at: 1, retryAt: 2 };
+  stops.set(main.id, waiting);
+  const idle = main.session.state();
+  const state = vi.spyOn(main.session, 'state');
+  state.mockReturnValueOnce({ ...idle, requests: [{ kind: 'question', questions: [], requestId: 'q', at: 1, stale: true }] })
+    .mockReturnValueOnce({ ...idle, compaction: { trigger: 'auto', phase: 'running' } })
+    .mockReturnValueOnce({ ...idle, background: [{ taskId: 'task', state: 'running' }] })
+    .mockReturnValueOnce({ ...idle, status: 'starting' });
+  const send = vi.spyOn(main, 'send');
+  for (let i = 0; i < 4; i++) expect(await main.retry()).toBe(false);
+  const answer = main.cards.intent('请确认');
+  expect(await main.retry(true)).toBe(false);
+  main.cards.cancel();
+  await answer;
+  expect(send).not.toHaveBeenCalled();
+  expect(stops.get(main.id)).toEqual(waiting);
+  expect(await main.retry()).toBe(true);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('写 retrying 同步重入及发送已接收但尚未开轮时不重复重试，解绑后拒绝旧句柄', async () => {
+  const { f, sessions, stops } = storedSession();
+  const main = await sessions.open({ type: f.type, cwd: f.cwd });
+  stops.set(main.id, { kind: 'transient', reason: '超时', state: 'waiting', attempts: 0, at: 1, retryAt: 2 });
+  const send = vi.spyOn(main, 'send').mockResolvedValue({ state: 'started', turnId: 'pending' });
+  let nested: Promise<boolean> | undefined;
+  const off = stops.onChange(() => { off(); nested = main.retry(); }, main.id);
+  expect(await main.retry()).toBe(true);
+  expect(await nested).toBe(false);
+  expect(await main.retry()).toBe(false);
+  expect(send).toHaveBeenCalledOnce();
+  const next = await sessions.open({ type: f.type, cwd: f.cwd });
+  stops.set(next.id, main.stop!);
+  await sessions.release(next.id);
+  expect(await next.retry()).toBe(false);
+});
+
 it('共享 StopStore 更新活跃观察者，开轮、正常结束和回退均落盘清除，释放后取消订阅', async () => {
   const { f, stops, sessions } = storedSession();
   const id = 'main-store';

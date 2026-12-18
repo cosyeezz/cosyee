@@ -29,6 +29,8 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
    * 不影响会话、事件持久化或其他监听器。监听器收到副本，修改它不会改变事件内容。
    */
   onEvent?: (sessionId: string, event: EngineEvent) => void;
+  /** 本机同一账号最后一个会话释放时通知，包含空闲回收。注册中心停机时不触发。 */
+  onProcessesIdle?: (account: AccountRef) => void;
 }
 
 function matches(info: EngineSessionInfo, f: SessionFilter) {
@@ -56,7 +58,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     this.machine = options.machine;
     this.store = new Store(options.database);
     const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
-    this.gate = bound.gate;
+    this.gate = options.onProcessesIdle ? this.watchProcesses(bound.gate, options.onProcessesIdle) : bound.gate;
     this.resources = options.resources;
     this.placement = new RuntimePlacement(options, (type) => this.local(type).adapter, (ref) => this.host(ref), this.gate);
     this.unwatch = [
@@ -72,6 +74,27 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
         }
       }),
     ];
+  }
+
+  private watchProcesses(gate: AccountGate, onIdle: NonNullable<RegistryOptions['onProcessesIdle']>): AccountGate {
+    return {
+      holders: ref => gate.holders(ref),
+      exclusive: (ref, reason, fn) => gate.exclusive(ref, reason, fn),
+      enter: async (ref, holder) => {
+        const leave = await gate.enter(ref, holder);
+        // 登记会话、查模型等短操作没有 sessionId，不代表会话进程。
+        if (holder.sessionId === undefined) return leave;
+        let left = false;
+        return () => {
+          if (left) return;
+          left = true;
+          leave();
+          if (this.disposed || gate.holders(ref).some(h => h.sessionId !== undefined)) return;
+          try { onIdle({ ...ref }); }
+          catch { this.options.log?.('warn', '账号进程归零监听器执行失败'); }
+        };
+      },
+    };
   }
 
   private host(ref: AccountRef): HostServices {

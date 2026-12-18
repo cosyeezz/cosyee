@@ -14,6 +14,47 @@ function latch() {
 }
 
 describe('账号闸门', () => {
+  it('每个账号最后一个会话退出才通知，归零可重复，探测、重复关闭和停机不误报', async () => {
+    const onProcessesIdle = vi.fn();
+    const f = fixture(true, { onProcessesIdle });
+    try {
+      const engine = await f.registry.get(f.type);
+      const first = await engine.open({ cwd: f.cwd, account: a });
+      const second = await engine.open({ cwd: f.cwd, account: a, kind: 'delegate' });
+      const other = await engine.open({ cwd: f.cwd, account: b });
+      await engine.models({ account: a });
+      await Promise.all([first.warm(), second.warm(), other.warm()]);
+      await first.close();
+      expect(onProcessesIdle).not.toHaveBeenCalled();
+      await other.close();
+      await other.close();
+      expect(onProcessesIdle.mock.calls).toEqual([[b]]);
+      await f.registry.gate.exclusive(a, '排空', async () => {});
+      expect(onProcessesIdle.mock.calls).toEqual([[b], [a]]);
+      await first.warm();
+      await first.close();
+      await second.warm();
+    } finally { await f.dispose(); }
+    expect(onProcessesIdle.mock.calls).toEqual([[b], [a], [a]]);
+  });
+
+  it('归零监听器拿到账号副本，异常不影响退出和再次启动', async () => {
+    const log = vi.fn();
+    const f = fixture(true, { log, onProcessesIdle(ref) {
+      ref.accountId = 'changed';
+      throw new Error('listener');
+    } });
+    try {
+      const session = await (await f.registry.get(f.type)).open({ cwd: f.cwd, account: a });
+      await session.warm();
+      await session.close();
+      expect(log).toHaveBeenCalledWith('warn', expect.stringContaining('归零'));
+      expect((await session.info()).account).toEqual(a);
+      await session.warm();
+      expect(session.live).toBeDefined();
+    } finally { await f.dispose(); }
+  });
+
   it('全部占用者并行停止，排空失败禁止写入，新登记按账号隔离且等待所有独占操作', async () => {
     const gate = new RuntimeGate();
     const stopped = latch();

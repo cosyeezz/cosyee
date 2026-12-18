@@ -7,8 +7,9 @@ import {
 import {
   MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, transientRetryDelay,
 } from '../../stops.js';
-import { EngineFault, fault, type EngineRegistry } from '../contract.js';
+import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
 import { SessionCards, type CardOptions } from './cards.js';
+import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
 import type { StopStore } from './stops.js';
 import {
   checkBinding, configure, displayText, openSession, resumeSession, type Binding, type NewSession, type Target,
@@ -34,6 +35,10 @@ export interface MainOptions extends CardOptions {
   stops?: StopStore;
   loadStop?: () => StopInfo | null;
   saveStop?: (stop: StopInfo | null) => void;
+  now?: () => number;
+  canRetry?: (sessionId: string) => boolean;
+  /** 宿主只补驱动和外部活动，不能覆盖当前会话的队列、请求和卡片。 */
+  retryIdle?: (session: EngineSession) => Omit<RetryIdleInput, 'state' | 'pendingCards'>;
   suggestAccount?: (from: AccountRef) => StopInfo['suggest'];
   onInterrupt?: () => void;
   onReset?: (action: Exclude<StopResetAction, 'retry'>, stop: StopInfo) => Promise<void>;
@@ -218,12 +223,25 @@ export class MainSession {
     this.setStop({ ...stop, state: 'stopped', retryAt: undefined });
   }
 
+  retryIdle(): RetryIdleInput {
+    const state = this.session.state();
+    return {
+      hasBackground: () => false, hasRunningDelegateJobs: () => false, isCompacting: () => false,
+      driver: state.status === 'exited' ? undefined : { alive: true, idle: state.status === 'idle' },
+      ...this.options.retryIdle?.(this.session),
+      state, pendingCards: this.cards.list().length,
+    };
+  }
+
   /** 接到已有调度器的到期轮询。换号或交接只能由用户已选择的 onReset 触发。 */
   async retry(dueOnly = false) {
     const stop = this.stop;
-    const state = this.session.state();
-    if (!stop || this.resetting || this.retryId || state.turn || state.queue.length || this.cards.list().length) return false;
-    if (dueOnly && (stop.state !== 'waiting' || !stop.retryAt || stop.retryAt > Date.now())) return false;
+    if (!stop || this.resetting || this.retryId || this.controller.signal.aborted
+      || this.options.canRetry?.(this.id) === false) return false;
+    const now = this.options.now?.() ?? Date.now();
+    if (dueOnly && (stop.state !== 'waiting' || typeof stop.retryAt !== 'number'
+      || !Number.isFinite(stop.retryAt) || stop.retryAt > now)) return false;
+    if (!isSessionIdleForRetry(this.id, this.retryIdle())) return false;
     // 只有恢复动作本身失败才改写 stopped，落盘异常直接交给调用方。
     const execute = async (action: () => Promise<unknown>) => {
       try { await action(); }
@@ -235,7 +253,7 @@ export class MainSession {
     };
     this.resetting = true;
     try {
-      const reset = stop.onReset;
+      const reset = stop.kind === 'rate_limit' ? stop.onReset : undefined;
       if (dueOnly && reset && reset !== 'retry') {
         await execute(async () => {
           if (!this.options.onReset) throw fault('UNSUPPORTED', '未接入该恢复操作');
@@ -250,7 +268,7 @@ export class MainSession {
       const text = (dueOnly ? '【自动重试】' : '【重试】') + '上一次请求' + reason +
         '中断，请从中断处继续，不要重复已完成的步骤。';
       const messageId = randomUUID();
-      this.setStop({ ...stop, attempts: stop.attempts + 1, state: 'retrying', at: Date.now() });
+      this.setStop({ ...stop, attempts: stop.attempts + 1, state: 'retrying', at: now });
       this.retryId = messageId;
       await execute(() => this.send({ messageId, source: 'system', content: [{ type: 'text', text }] }));
       return true;
@@ -310,6 +328,11 @@ export class MainSessions {
     return JSON.stringify([machine, id]);
   }
 
+  /** 轮询只读已有观察者，避免为尚未到期或仍忙的冷会话开订阅。 */
+  peek(id: string, machine?: string) {
+    return this.active.get(this.key(id, machine));
+  }
+
   /** 页面 PATCH 可能只成功一部分，以会话的实际绑定为准，不为冷会话创建观察者。 */
   updated(info: EngineSessionInfo) {
     const main = this.active.get(this.key(info.sessionId, info.account.machine));
@@ -336,12 +359,17 @@ export class MainSessions {
     return this.attach(await openSession(this.registry, options, 'chat'));
   }
 
-  async resume(id: string, target: Partial<Target> = {}) {
-    return this.attach(await resumeSession(this.registry, id, target));
+  async resume(id: string, target?: Partial<Target>): Promise<MainSession>;
+  async resume(id: string, target: Partial<Target>, current: (binding: Binding) => boolean): Promise<MainSession | undefined>;
+  async resume(id: string, target: Partial<Target> = {}, current?: (binding: Binding) => boolean) {
+    const binding = await resumeSession(this.registry, id, target);
+    // 等账号校验时会话可能已被删除，不能在 session.removed 之后又挂上旧观察者。
+    if (current && !current(binding)) return;
+    return this.attach(binding);
   }
 
   async observe(id: string, machine?: string) {
-    const current = this.active.get(this.key(id, machine));
+    const current = this.peek(id, machine);
     if (current) return current;
     const session = await this.registry.session(id, machine);
     return this.attach({ session, info: await session.info() });
