@@ -4,6 +4,7 @@
 //     win.ps1       Windows 选择窗口脚本（picker/win.ts 在 bundle 同目录找它）
 //     web/          前端静态文件（需先 npm run build -w web）
 //     chrome-extension/  Chrome 扩展构建产物（工具箱一键装到 ~/.cosyee/chrome-extension）
+//     engine-host/  虚拟机引擎宿主产物（host.mjs、依赖清单与沙箱脚本）
 //     start.cmd     Windows 启动脚本（默认 Tailscale 模式）
 //     start.sh      macOS / Linux 启动脚本
 //     README.txt
@@ -11,7 +12,7 @@
 import { build } from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const serverRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repo = path.resolve(serverRoot, '..');
@@ -24,6 +25,8 @@ if (!fs.existsSync(path.join(webDist, 'index.html'))) {
   process.exit(1);
 }
 
+const { tsImport } = await import('tsx/esm/api');
+const { buildHost } = await tsImport(pathToFileURL(path.join(repo, 'engine-host', 'build.ts')).href, import.meta.url);
 const version = process.env.COSYEE_VERSION || JSON.parse(fs.readFileSync(path.join(serverRoot, 'package.json'), 'utf8')).version || '0.0.0';
 
 fs.rmSync(out, { recursive: true, force: true });
@@ -42,6 +45,7 @@ await build({
   define: { __COSYEE_VERSION__: JSON.stringify(version) },
   logLevel: 'info',
 });
+await buildHost(path.join(out, 'engine-host'));
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/engine/pi/ext/cosyee-pi.mjs'), path.join(out, 'cosyee-pi.mjs'));

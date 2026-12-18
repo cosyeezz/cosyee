@@ -23,16 +23,29 @@ export function dependencies(meta: Metafile) {
   return manifest;
 }
 
-/** Each module exports createDriver(ctx). Pass the transport module as a build-time dependency. */
-export async function bundleHost(out: string, transport: string, drivers: Record<string, string>) {
-  const modules = Object.entries(drivers);
+/**
+ * Each module exports createDriver(ctx), or pass a module path exporting a
+ * `drivers` map (engine type -> factory). Pass the transport module as a
+ * build-time dependency.
+ */
+export async function bundleHost(out: string, transport: string, drivers: Record<string, string> | string) {
   const quote = (path: string) => JSON.stringify(resolve(path));
-  const entry = [
-    'import { serve } from "./host.ts"',
-    'import * as transport from ' + quote(transport),
-    ...modules.map(([, path], i) => 'import { createDriver as driver' + i + ' } from ' + quote(path)),
-    'serve(transport, new Map([' + modules.map(([type], i) => '[' + JSON.stringify(type) + ',driver' + i + ']').join(',') + ']))',
-  ].join('\n');
+  const entry = typeof drivers === 'string'
+    ? [
+        'import { serve } from "./host.ts"',
+        'import * as transport from ' + quote(transport),
+        'import { drivers as driverFactories } from ' + quote(drivers),
+        'serve(transport, new Map(Object.entries(driverFactories)))',
+      ].join('\n')
+    : (() => {
+        const modules = Object.entries(drivers);
+        return [
+          'import { serve } from "./host.ts"',
+          'import * as transport from ' + quote(transport),
+          ...modules.map(([, path], i) => 'import { createDriver as driver' + i + ' } from ' + quote(path)),
+          'serve(transport, new Map([' + modules.map(([type], i) => '[' + JSON.stringify(type) + ',driver' + i + ']').join(',') + ']))',
+        ].join('\n');
+      })();
   const result = await build({
     absWorkingDir: dirname(here), stdin: { contents: entry, resolveDir: here },
     bundle: true, platform: 'node', format: 'esm', target: 'node24', write: false,

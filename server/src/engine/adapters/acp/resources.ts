@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import path from 'node:path';
-import { type EngineReply, type McpServerSpec, type ReplyResult } from '@cosyee/shared';
+import type { EngineReply, McpServerSpec, ReplyResult } from '@cosyee/shared';
 import {
   fault, type DriverInventory, type CosyeeToolCall, type CosyeeToolResult, type DriverContext, type DriverEvent, type DriverMessage, type DriverStart,
   type ResolvedResources,

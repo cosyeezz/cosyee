@@ -7,6 +7,7 @@ import {
   EngineFault, fault, type GuestInstall, type Link, type NamespaceNetwork, type SandboxHandle,
   type SandboxHost, type SandboxMount, type VmHost,
 } from '../engine/contract.ts';
+import { locateEngineHost } from './engineHost.ts';
 import { deployHost, installCli } from './install.ts';
 import { drvfs } from './paths.ts';
 import { serveRead, type IsolatedProject } from './readonly.ts';
@@ -17,8 +18,8 @@ export interface SandboxOptions {
   vm: VmHost;
   network: NamespaceNetwork;
   machine: string;
-  /** Directory produced by bundleHost. */
-  bundle: string;
+  /** Directory produced by bundleHost; defaults to locateEngineHost(). */
+  bundle?: string;
   connect(nextBridge: NextBridge): Link;
   guestInstall(type: string): Promise<GuestInstall>;
   report(message: string): void;
@@ -179,7 +180,7 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
     || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
   const key = await netnsIdentity(vm, net);
   const cli = await installCli(vm, await o.guestInstall(spec.type));
-  const host = await deployHost(vm, o.bundle);
+  const host = await deployHost(vm, o.bundle ?? locateEngineHost());
   const id = randomUUID();
   const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
   let slot = 0;

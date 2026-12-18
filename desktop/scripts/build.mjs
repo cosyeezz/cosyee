@@ -1,6 +1,7 @@
 // 构建桌面版产物到 desktop/dist：
 //   dist/server/server.mjs   后端单文件 bundle（ESM，入口 server/src/desktop-entry.ts）
 //   dist/server/win.ps1      Windows 选择窗口脚本（运行时由 picker/win.ts 从 bundle 同目录读取）
+//   dist/server/engine-host/ 虚拟机引擎宿主产物（host.mjs、依赖清单与沙箱脚本）
 //   dist/main.cjs            Electron 主进程
 //   dist/preload.cjs         主窗口 preload（sandbox 下必须是 CJS）
 //   dist/settings-preload.cjs + dist/settings.html   设置窗口（独立页面，不依赖 web/）
@@ -8,7 +9,7 @@
 import { build } from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repo = path.resolve(root, '..');
@@ -18,6 +19,8 @@ const mainOnly = process.argv.includes('--main-only');
 const serverPkg = JSON.parse(fs.readFileSync(path.join(repo, 'server', 'package.json'), 'utf8'));
 
 if (!mainOnly) {
+  const { tsImport } = await import('tsx/esm/api');
+  const { buildHost } = await tsImport(pathToFileURL(path.join(repo, 'engine-host', 'build.ts')).href, import.meta.url);
   fs.rmSync(path.join(dist, 'server'), { recursive: true, force: true });
   await build({
     entryPoints: [path.join(repo, 'server/src/desktop-entry.ts')],
@@ -34,6 +37,7 @@ if (!mainOnly) {
     define: { __COSYEE_VERSION__: JSON.stringify(serverPkg.version ?? '0.0.0') },
     logLevel: 'info',
   });
+  await buildHost(path.join(dist, 'server', 'engine-host'));
   // picker/win.ts 会在 bundle 同目录找 win.ps1；twofa/vault 会在同目录找解密脚本；skillAssets 会找 skill-assets/<dir>/
   fs.copyFileSync(path.join(repo, 'server/src/picker/win.ps1'), path.join(dist, 'server/win.ps1'));
   fs.copyFileSync(path.join(repo, 'server/src/browser/win-window.ps1'), path.join(dist, 'server/win-window.ps1'));
