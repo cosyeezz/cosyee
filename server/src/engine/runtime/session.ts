@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  AccountRef, ConfigureSession, EgressInfo, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
+  AccountRef, ConfigureSession, EgressInfo, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
   EngineSessionInfo, EventCursor, HistoryPage, HistoryQuery, SendResult,
 } from '@cosyee/shared';
 import {
@@ -43,6 +43,7 @@ export class Session implements EngineSession {
   private pending?: { turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean };
   private stopping = false;
   private readonly compaction: CompactionWatchdog;
+  private deferNotify?: EngineEvent[];
 
   constructor(readonly engine: LocalEngine, public record: RecordData) {
     this.registry = engine.registry;
@@ -54,6 +55,22 @@ export class Session implements EngineSession {
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
       queue: record.ephemeral ? [] : this.store.pending(this.sessionId),
     }, this.registry.options);
+    const stream = this.stream;
+    const publish = SessionEvents.prototype.publish as (
+      this: SessionEvents, kind: Exclude<keyof EngineEventMap, 'snapshot'>, data: unknown,
+      ts?: number, envelopeTurnId?: string,
+    ) => void;
+    stream.publish = ((
+      kind: Exclude<keyof EngineEventMap, 'snapshot'>, data: unknown, ts = Date.now(), envelopeTurnId?: string,
+    ) => {
+      const turnId = envelopeTurnId
+        ?? (kind === 'turn.start' ? (data as EngineEventMap['turn.start']).turnId : stream.state.turn?.turnId);
+      const event = { v: 1, sessionId: this.sessionId, epoch: stream.epoch, seq: stream.seq + 1,
+        ts, kind, data, turnId } as EngineEvent;
+      publish.call(stream, kind, data, ts, envelopeTurnId);
+      if (this.deferNotify) this.deferNotify.push(event);
+      else this.notifyEvent(event);
+    }) as SessionEvents['publish'];
     this.compaction = new CompactionWatchdog({
       publish: (data) => this.stream.publish('compaction', data),
       currentTurnId: () => this.current.turn?.turnId,
@@ -115,10 +132,34 @@ export class Session implements EngineSession {
   }
 
   private closeRequests(reason: string) {
-    for (const request of this.current.requests) {
-      if (!request.stale) this.stream.publish('request.closed', { requestId: request.requestId, reason });
+    this.publishPersisted(() => {
+      for (const request of this.current.requests) {
+        if (!request.stale) this.stream.publish('request.closed', { requestId: request.requestId, reason });
+      }
+    }, () => this.rememberRequests());
+  }
+
+  private notifyEvent(event: EngineEvent) {
+    const listener = this.registry.options.onEvent;
+    if (!listener) return;
+    try {
+      listener(this.sessionId, structuredClone(event));
+    } catch {
+      this.registry.options.log?.('warn', '会话事件监听器执行失败');
     }
-    this.rememberRequests();
+  }
+
+  /** 先发布事件并把相关数据落盘，再按顺序通知监听器。 */
+  private publishPersisted(emit: () => void, persist: () => void) {
+    const deferred: EngineEvent[] = [];
+    this.deferNotify = deferred;
+    try {
+      emit();
+      persist();
+    } finally {
+      this.deferNotify = undefined;
+    }
+    for (const event of deferred) this.notifyEvent(event);
   }
 
   private queue(items: EngineQueueItem[]) { this.stream.publish('queue', { items }); }
@@ -180,8 +221,9 @@ export class Session implements EngineSession {
       if (!queued) this.queue([item, ...this.current.queue]);
     }
     if (error) {
-      for (const request of this.current.requests) this.stream.publish('request', { ...request, stale: true });
-      this.rememberRequests();
+      this.publishPersisted(() => {
+        for (const request of this.current.requests) this.stream.publish('request', { ...request, stale: true });
+      }, () => this.rememberRequests());
     }
     this.end(error ? { outcome: 'error', error } : { outcome: 'interrupted' });
     if (!error && this.current.requests.length) this.closeRequests('closed');
@@ -241,8 +283,13 @@ export class Session implements EngineSession {
         if (!this.current.requests.some((r) => r.requestId === event.data.requestId)) return;
         break;
     }
-    this.stream.publish(event.kind, event.data, ts);
-    if (event.kind === 'request' || event.kind === 'request.closed') this.rememberRequests();
+    if (event.kind === 'request' || event.kind === 'request.closed') {
+      this.publishPersisted(() => {
+        this.stream.publish(event.kind, event.data, ts);
+      }, () => this.rememberRequests());
+    } else {
+      this.stream.publish(event.kind, event.data, ts);
+    }
   }
 
   async start() {

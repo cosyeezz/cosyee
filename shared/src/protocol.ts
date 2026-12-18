@@ -11,6 +11,7 @@ import type { VaultChangedEvent, VaultLockEvent } from './vault.ts';
 import type { MailDigestEvent, MailNotice } from './mail.ts';
 import type { KeepLoginItem } from './keepLogin.ts';
 import type { TopologyView } from './engine/topology.ts';
+import type { EngineErrorCode } from './engine/contract.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -3459,7 +3460,11 @@ export type ServerMsg =
    * 前端加载历史时，若 replay 非空，就丢掉历史里最后一条真实用户消息及其之后的条目，再按顺序应用 replay，避免重复。
    */
   | { t: 'replay'; sessionId: string; events: unknown[]; status: RunStatus; epoch?: string; seq?: number }
-  | { t: 'status'; sessionId: string; status: RunStatus; error?: string; epoch?: string; seq?: number }
+  /** error 是直接展示的文本；code 是对应的引擎错误码（可选） */
+  | {
+      t: 'status'; sessionId: string; status: RunStatus; error?: string; code?: EngineErrorCode;
+      epoch?: string; seq?: number;
+    }
   /** 运行中等后台的明细：变化时广播；订阅时若在等则补发一次；null=不在等 */
   | { t: 'waiting'; sessionId: string; waiting: WaitingDetail | null; epoch?: string; seq?: number }
   /** 排队消息列表（完整快照）。变化时广播；订阅时紧跟 replay 发一次（没有排队也发空数组） */
@@ -3589,7 +3594,7 @@ export type ServerMsg =
   /** 网络拓扑整份视图推送（配置、状态、进度变化都推整份） */
   | { t: 'engine.topology'; view: TopologyView }
   | { t: 'error'; message: string }
-  | { t: 'error'; message: string; sessionId: string };
+  | { t: 'error'; message: string; sessionId: string; epoch?: string; seq?: number };
 
 // ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────
 

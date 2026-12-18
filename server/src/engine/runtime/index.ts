@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountRef, EngineSessionInfo, OpenSession, TopologyImpact } from '@cosyee/shared';
+import type { AccountRef, EngineEvent, EngineSessionInfo, OpenSession, TopologyImpact } from '@cosyee/shared';
 import {
   fault, type AccountGate, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
   type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter,
@@ -24,6 +24,11 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
   gate?: AccountGate;
   callTool?: HostServices['callTool'];
   api?: HostServices['api'];
+  /**
+   * 每个会话事件在持久化之后同步调用一次，按会话内事件顺序；监听器异常被隔离，
+   * 不影响会话、事件持久化或其他监听器。监听器收到副本，修改它不会改变事件内容。
+   */
+  onEvent?: (sessionId: string, event: EngineEvent) => void;
 }
 
 function matches(info: EngineSessionInfo, f: SessionFilter) {

@@ -317,6 +317,10 @@ export interface ConfigureSession {
   model?: string;
   /** null 表示恢复该模型的默认强度 */
   effort?: string | null;
+  /** 权限模式；类型同 EngineSettings.permissionMode */
+  permissionMode?: EngineSettings['permissionMode'];
+  /** 与旧 SessionConfig.ultracode 一致 */
+  ultracode?: boolean;
   /** 换账号：先停旧进程、迁移原生历史、验证目标能打开，再提交；失败保持原账号 */
   account?: AccountRef;
   resources?: ResourcePolicy;
@@ -385,6 +389,10 @@ export interface EngineQueueItem {
   at: number;
   source?: EngineMessage['source'];
   meta?: Record<string, unknown>;
+  /** 暂存原因；对齐旧 QueueItem.held 与 queueStore 的 heldReason */
+  heldReason?: 'compact' | 'restart';
+  /** 队列条目状态；对齐旧 queueStore 的 QueuedMessage.state */
+  state?: 'pending' | 'started' | 'held';
 }
 
 /** 引擎只产生这两种请求；确认意图、保险箱、浏览器接管等卡片归上层 */
@@ -494,6 +502,12 @@ export interface EngineSessionState {
 export interface EngineCompaction {
   phase: 'running' | 'done' | 'failed';
   trigger: 'manual' | 'auto';
+  /** 压缩来源；对齐旧 CompressionProgress.origin */
+  origin?: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native';
+  /** 开始时间（毫秒时间戳）；对齐旧 CompressionProgress.startedAt */
+  startedAt?: number;
+  /** 细阶段，只在 phase === 'running' 时有意义；对齐旧 CompressionProgress.phase 中更细的阶段 */
+  stage?: 'waiting' | 'check' | 'compact' | 'restore';
   beforeTokens?: number | null;
   afterTokens?: number | null;
   error?: EngineError;
