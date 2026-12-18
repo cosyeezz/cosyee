@@ -12,9 +12,9 @@
 检查结果：
 
 - 类型检查：`npx tsc -p web/tsconfig.json --noEmit` 通过（无输出，本组目录 0 错误；运行时组外也无报错）。
-- 本组测试：`cd web && npx vitest run src/ui/evolve/topology` —— 2 个文件、23 个测试全部通过（连续 5 轮）。
+- 本组测试：`cd web && npx vitest run src/ui/evolve/topology` —— 2 个文件、26 个测试全部通过（连续 3 轮）。
   - `topology.test.ts`（12）：连接/推送/重连/销毁、预览确认与令牌不入快照、blocked/locked/删除替换校验、密钥失败不回显、预览/应用 409 与推送重放、同版本状态推送、vm/test 迟到响应不覆盖推送、评审打开时拒绝独立操作。
-  - `NetworkTopology.test.tsx`（11）：添加节点/订阅的密钥不进入 DOM、预览→确认带令牌应用、冲突提示重新预览及影响按停止/重连分组、虚拟机安装单独确认与进度推送、节点列表搜索分页、Routes 锁定成员禁拖并显示原因、未锁定成员拖入 Namespace、移动编辑器锁定提示；新增 `ResizeObserver` 真实浏览器路径（假实现记录被观察目标并断言是 Element、挂载不抛错、内容与线路正常渲染、卸载断开）和 `vm.kind === 'none'` 不显示安装/启动入口、显示不可用及原因。
+  - `NetworkTopology.test.tsx`（14）：添加节点/订阅的密钥不进入 DOM、预览→确认带令牌应用、冲突提示重新预览及影响按停止/重连分组、虚拟机安装单独确认与进度推送、节点列表搜索分页、Routes 锁定成员禁拖并显示原因、未锁定成员拖入 Namespace、移动编辑器锁定提示；`ResizeObserver` 真实浏览器路径（假实现记录被观察目标并断言是 Element、挂载不抛错、内容与线路正常渲染、卸载断开）；挂起帧在卸载前取消且卸载后不再调用 setState；同一组件换布局不同视图后重新测量并更新线路数量与端点；`vm.kind === 'none'` 不显示安装/启动入口、显示不可用及原因，且 `installing`/`starting` 不显示进度条。
 - 设计规范：对 J 组文件单独跑 `node server/src/uiDesign/assets/scripts/ui.mjs spec lint --root F:/Cosyee-engine --files ...` 为 0 违规。整仓 `designSpec.test.ts` 的 baseline 检查当前仍因 `web/src/ui/mail/MailPanel.css` 的 `no-custom-component` 从 0 增至 20 而失败，与本组无关，未改。
 - 真实浏览器验证：在系统临时目录复制 `web`/`shared` 与实际依赖目录搭独立副本，用 Vite 独立空闲端口（`strictPort`，配置中不代理到用户服务）并由本地 mock 的 `GET /api/engine/topology` 返回完整 `TopologyView`，渲染真实的 `NetworkTopology`（未绕过组件代码）。用指定的 `chrome-headless-shell`（`--no-proxy-server`、独立临时 `--user-data-dir`）验证 1280×900 与 390×844 的深/浅色 4 组：页面渲染出完整拓扑内容和连线，控制台无错误/异常/错误级日志，`scrollWidth === clientWidth` 无横向溢出；截图保存在系统临时目录 `%TEMP%\cosyee-j-shots\topology-desktop-1280-light.png`、`topology-desktop-1280-dark.png`、`topology-narrow-390-light.png`、`topology-narrow-390-dark.png`。
 - 回退验证：临时还原改动前备份的 `Routes.tsx`、`NetworkTopology.tsx` 后，新测试 3 项失败（`ResizeObserver.observe(null)` 抛错、两处 `kind: 'none'` 仍按旧 `state` 显示），无头 Chrome 复现 `TypeError: Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'` 和整页空白（`%TEMP%\cosyee-j-rollback\old-white-desktop-1280-light.png`）；恢复修复文件后 sha256 与还原前一致。
@@ -65,7 +65,7 @@
 - 删除节点/订阅时，若有 Namespace 引用，编辑器要求选择替换节点或「未接线 · 阻断网络」，本地 `describe` 也会拦截缺失替换、替换成自身或同订阅节点；`replaceWith: null` 明确断开并提示阻断。
 - 成员影响分停止与重连两组展示会话（标题、引擎、账号名、运行中标记）与浏览器（名称、页签数）；`blocked` 时确认按钮禁用并显示原因。
 - `locked` 成员按钮 `disabled`、`draggable={false}`、显示锁定原因和 aria-label；`dropChange` 再查 `!info.locked`；移动编辑器禁用绑定按钮并显示原因；模型对锁定成员直接返回 invalid，不发 preview。
-- 性能：节点/订阅列表本地搜索、每页 20 条，筛选结果用 `useMemo`；拓扑线路在 ref 挂载后的 `useEffect` 中首次测量，`ResizeObserver` 只监听图形容器与端口尺寸，变化时用 `requestAnimationFrame` 合并测量，卸载或布局变化时断开观察并取消帧，不开启逐帧测量；推送只更新视图。
+- 性能：节点/订阅列表本地搜索、每页 20 条，筛选结果用 `useMemo`；拓扑线路在 ref 挂载后的 `useEffect` 中首次测量，`ResizeObserver` 监听 `.nt-graph` 根节点及 `.nt-space`/`.nt-node`/`.nt-host`/`.nt-direct`/`.nt-members`/`.nt-proxy` 元素，变化时用 `requestAnimationFrame` 合并测量，卸载或布局变化时断开观察并取消帧，不开启逐帧测量；推送只更新视图。
 
 ## 本次复核并修正的边界
 

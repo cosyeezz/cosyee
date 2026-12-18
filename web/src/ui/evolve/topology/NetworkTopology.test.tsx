@@ -11,6 +11,20 @@ import { EditorDialog } from './Editors';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const reactStateProbe = vi.hoisted(() => ({ unmounted: false, updatesAfterUnmount: 0 }));
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  const useState = ((initial?: any) => {
+    const [value, setValue] = actual.useState(initial);
+    const set = (action: any) => {
+      if (reactStateProbe.unmounted) reactStateProbe.updatesAfterUnmount++;
+      return setValue(action);
+    };
+    return [value, set];
+  }) as typeof actual.useState;
+  return { ...actual, useState };
+});
+
 const socketMock = vi.hoisted(() => {
   const listeners = new Set<(msg: unknown) => void>();
   const reconnects = new Set<() => void>();
@@ -148,12 +162,43 @@ function fireDrag(type: 'dragstart' | 'dragover' | 'drop', el: Element) {
   return event;
 }
 
+class TestResizeObserver {
+  static instances: TestResizeObserver[] = [];
+  readonly targets: Element[] = [];
+  disconnected = false;
+  constructor(private readonly callback: ResizeObserverCallback) {
+    TestResizeObserver.instances.push(this);
+  }
+  observe(target: Element) {
+    if (!(target instanceof Element)) throw new TypeError('observe target must be an Element');
+    this.targets.push(target);
+  }
+  unobserve() {}
+  disconnect() {
+    this.disconnected = true;
+  }
+  trigger() {
+    this.callback([], this as unknown as ResizeObserver);
+  }
+}
+
+function domRect(left: number, top: number, width: number, height: number): DOMRect {
+  return {
+    x: left, y: top, left, top, width, height, right: left + width, bottom: top + height,
+    toJSON() { return {}; },
+  } as DOMRect;
+}
+
 afterEach(() => {
   act(() => root?.unmount());
   host?.remove();
   root = host = null;
   document.body.innerHTML = '';
   socketMock.reset();
+  TestResizeObserver.instances = [];
+  reactStateProbe.unmounted = false;
+  reactStateProbe.updatesAfterUnmount = 0;
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -476,6 +521,97 @@ describe('Routes 锁定成员与拖拽', () => {
     host = null;
     expect(observer.disconnected).toBe(true);
   });
+
+  it('触发尺寸变化后帧未执行即卸载：取消挂起帧且卸载后不再调用 setState', () => {
+    TestResizeObserver.instances = [];
+    vi.stubGlobal('ResizeObserver', TestResizeObserver);
+    let nextFrame = 1;
+    const frames = new Map<number, FrameRequestCallback>();
+    const callbacks: FrameRequestCallback[] = [];
+    const requestFrame = vi.fn((callback: FrameRequestCallback) => {
+      const id = nextFrame++;
+      frames.set(id, callback);
+      callbacks.push(callback);
+      return id;
+    });
+    const cancelFrame = vi.fn((id: number) => { frames.delete(id); });
+    vi.stubGlobal('requestAnimationFrame', requestFrame);
+    vi.stubGlobal('cancelAnimationFrame', cancelFrame);
+
+    const view = makeView();
+    mount(<Routes view={view} edit={vi.fn()} preview={vi.fn()} motion={false} />);
+    const observer = TestResizeObserver.instances[0];
+    expect(observer).toBeTruthy();
+    expect(requestFrame).toHaveBeenCalledTimes(1);
+    const firstFrame = requestFrame.mock.results[0]!.value as number;
+    expect(frames.has(firstFrame)).toBe(true);
+
+    cancelFrame.mockClear();
+    act(() => observer.trigger());
+    expect(cancelFrame).toHaveBeenCalledWith(firstFrame);
+    expect(frames.has(firstFrame)).toBe(false);
+    expect(requestFrame).toHaveBeenCalledTimes(2);
+    const secondFrame = requestFrame.mock.results[1]!.value as number;
+    expect(frames.has(secondFrame)).toBe(true);
+
+    cancelFrame.mockClear();
+    act(() => root!.unmount());
+    root = null;
+    host?.remove();
+    host = null;
+    expect(cancelFrame).toHaveBeenCalledWith(secondFrame);
+    expect(frames.size).toBe(0);
+    expect(observer.disconnected).toBe(true);
+
+    reactStateProbe.unmounted = true;
+    // 任何残留帧在卸载后执行也不得触发 setState
+    for (const callback of callbacks) callback(0);
+    expect(reactStateProbe.updatesAfterUnmount).toBe(0);
+    expect(document.querySelector('.nt-graph')).toBeNull();
+  });
+
+  it('同一组件换用布局不同的视图后重新测量，线路数量和端点随之更新', async () => {
+    TestResizeObserver.instances = [];
+    vi.stubGlobal('ResizeObserver', TestResizeObserver);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const all = (selector: string) => [...document.querySelectorAll(selector)];
+      if (this.classList.contains('nt-graph')) return domRect(0, 0, 1000, 800);
+      if (this.classList.contains('nt-host')) return domRect(900, 100, 100, 120);
+      if (this.classList.contains('nt-direct')) return domRect(20, 20, 760, 200);
+      if (this.classList.contains('nt-proxy')) return domRect(20, 240, 760, 400);
+      if (this.classList.contains('nt-space')) {
+        const spaces = all('.nt-space');
+        const index = spaces.indexOf(this);
+        return domRect(40, 220 + index * 100 + spaces.length * 10, 300, 80);
+      }
+      if (this.classList.contains('nt-node')) {
+        const nodes = all('.nt-node');
+        const index = nodes.indexOf(this);
+        return domRect(420, 220 + index * 100 + nodes.length * 10, 220, 90);
+      }
+      return domRect(0, 0, 0, 0);
+    });
+    const edit = vi.fn();
+    const preview = vi.fn();
+    const view1 = makeView();
+    const view2 = makeView({
+      version: 2,
+      namespaces: [{ id: 'ns-3', name: '新增', nodeId: 'n-2', state: 'ok' }, ...view1.namespaces],
+    });
+    const paths = () => [...document.querySelectorAll<SVGPathElement>('.nt-lines path')].map(p => p.getAttribute('d'));
+
+    mount(<Routes view={view1} edit={edit} preview={preview} motion={false} />);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+    expect(TestResizeObserver.instances).toHaveLength(1);
+    expect(paths()).toEqual(['M190 320 V240', 'M190 420 V340']);
+
+    act(() => root!.render(<Routes view={view2} edit={edit} preview={preview} motion={false} />));
+    expect(TestResizeObserver.instances).toHaveLength(2);
+    expect(TestResizeObserver.instances[0].disconnected).toBe(true);
+    expect(TestResizeObserver.instances[1].targets.filter(el => el.classList.contains('nt-space'))).toHaveLength(3);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+    expect(paths()).toEqual(['M190 330 V250', 'M190 430 V350', 'M190 530 V450']);
+  });
 });
 
 describe('虚拟机状态', () => {
@@ -505,6 +641,34 @@ describe('虚拟机状态', () => {
     await flush();
     expect(document.body.textContent).toContain('Linux VM · 不可用');
     expect(document.body.textContent).toContain('当前平台不支持 Linux 虚拟机。');
+    expect(buttons('启动虚拟机')).toHaveLength(0);
+  });
+
+  it('vm.kind 为 none 时 installing/starting 也不显示进度条', async () => {
+    const base = makeView({
+      vm: { kind: 'none', state: 'installing', progress: 0.5, reason: '当前平台不支持 Linux 虚拟机' },
+    });
+    stubFetch((url) => {
+      if (url === TOPOLOGY_ROUTES.view) return reply(200, base);
+      throw new Error('unexpected ' + url);
+    });
+    mount(<NetworkTopology active />);
+    await flush();
+    expect(document.body.textContent).toContain('Linux VM · 不可用');
+    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('50%');
+
+    act(() => {
+      socketMock.emit({
+        t: 'engine.topology',
+        view: { ...base, vm: { kind: 'none', state: 'starting', progress: 0.2, reason: '当前平台不支持 Linux 虚拟机' } },
+      });
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Linux VM · 不可用');
+    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    expect(document.body.textContent).not.toContain('20%');
+    expect(buttons('安装虚拟机')).toHaveLength(0);
     expect(buttons('启动虚拟机')).toHaveLength(0);
   });
 });
