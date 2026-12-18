@@ -1,0 +1,183 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { AccountEntry, AccountRef, EngineAccountInfo, SessionKind } from '@cosyee/shared';
+import { apiSettingsEnv, applyApiEnv, readApiConfigAsync, withEffectiveModels, type ApiConfig, type ApiGroupMaps } from '../../../accounts/api-config.js';
+import { baseClaudeHome, encodeCwd, isSafeId } from '../../../paths.js';
+import { EngineFault, fault, type AccountSite, type Placement, type SandboxMount } from '../../contract.js';
+import { resolveCli } from './cli.js';
+
+const storage = '/storage';
+const config = '/home/self/.claude';
+const unsupported = () => fault('UNSUPPORTED', 'macOS 的 Claude 暂只支持直连');
+
+// 只依赖原账号服务的本地只读接口。账号页和网关由宿主在接线时注入。
+export interface ClaudeAccounts {
+  listAsync(): Promise<{ list: AccountEntry[]; apiGroups?: ApiGroupMaps }>;
+  activeId(): string;
+  subagentClaudeId(): string;
+  dirFor(id: string): string | null | undefined;
+  sessionAccountState(id: string): { id: string; missing: boolean };
+}
+
+export interface ClaudeBridge {
+  claude: AccountRef;
+  upstream: AccountRef;
+  /** 此入口仅限指定账号，网关不得调用公共候选池。 */
+  fetch(input: string | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface AccountOptions {
+  machine: string;
+  accounts: ClaudeAccounts;
+  /** 宿主机原有的共享目录（其他账号的 projects 链接指向这里）。 */
+  baseHome?: string;
+  platform?: NodeJS.Platform;
+  placement?: () => Pick<Placement, 'fetch' | 'spawn' | 'resolve'>;
+  /** 注册或更新指定账号的网关路由，返回只监听回环的 Claude API 入口。 */
+  bindBridge?(binding: ClaudeBridge): Promise<string>;
+}
+
+export class AccountSites {
+  readonly base: string;
+  private readonly loggingIn = new Set<string>();
+  constructor(private o: AccountOptions) {
+    this.base = o.baseHome ?? baseClaudeHome();
+  }
+
+  private ref(accountId: string, type = 'claude'): AccountRef {
+    return { machine: this.o.machine, type, accountId };
+  }
+
+  private info(a: AccountEntry): EngineAccountInfo {
+    return {
+      ref: this.ref(a.id), label: a.label || (a.isDefault ? '默认账号' : 'Claude'),
+      group: a.apiTag || (a.kiro ? 'kiro' : a.codebuddy ? 'wb' : a.api ? 'api' : 'claude'),
+      isDefault: a.active, plan: a.plan ?? undefined,
+      state: a.disabled ? 'disabled' : a.loggedIn && a.codebuddy?.loggedIn !== false ? 'ready' : 'auth-required',
+      loginId: a.kiro ? 'kiro:' + a.id : undefined,
+    };
+  }
+
+  async list() {
+    return (await this.o.accounts.listAsync()).list.map(a => this.info(a));
+  }
+
+  async defaultAccount(kind?: SessionKind) {
+    const delegate = kind === 'delegate';
+    const preferred = delegate ? this.o.accounts.subagentClaudeId() : this.o.accounts.activeId();
+    const ready = (await this.list()).filter(a => a.state === 'ready');
+    const selected = ready.find(a => a.ref.accountId === preferred) ?? ready.find(a => a.ref.accountId === 'default')
+      ?? (delegate ? ready.find(a => a.group === 'claude') : undefined) ?? ready[0];
+    return selected?.ref.accountId ?? null;
+  }
+
+  async resolve(id: string) {
+    if (!isSafeId(id)) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    const { list, apiGroups } = await this.o.accounts.listAsync();
+    const entry = list.find(a => a.id === id);
+    if (!entry) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    const dir = this.o.accounts.dirFor(id);
+    const state = this.info(entry).state;
+    if (dir === undefined || state === 'disabled' || state !== 'ready' && !this.loggingIn.has(id)) {
+      throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号不可用');
+    }
+    const home = dir ?? this.base;
+    if (!(await fs.stat(home).catch(() => null))?.isDirectory()) throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号目录不可用');
+    const api = withEffectiveModels(await readApiConfigAsync(dir), apiGroups ?? {});
+    if ((entry.api || entry.kiro || entry.codebuddy) && !api ||
+        entry.codebuddy?.accountId !== api?.codebuddy?.accountId || !!entry.kiro !== !!api?.kiro) {
+      throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号配置不可用');
+    }
+    return { dir, home, api };
+  }
+
+  private async bridge(id: string, api: ApiConfig) {
+    const { bindBridge, placement } = this.o;
+    if (!bindBridge || !placement) throw fault('EGRESS_BLOCKED', 'Claude 账号桥接未就绪');
+    const upstream = api.codebuddy ? this.ref(api.codebuddy.accountId, 'codebuddy') : this.ref(id, 'kirocli');
+    try {
+      const url = new URL(await bindBridge({
+        claude: this.ref(id), upstream: { ...upstream },
+        fetch: async (input, init) => {
+          try { return await placement().fetch(upstream, input, init); }
+          catch (e) {
+            if (e instanceof EngineFault) throw e;
+            throw fault('ENGINE_UNAVAILABLE', '指定上游账号请求失败');
+          }
+        },
+      }));
+      if (url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port && !url.username && !url.password) return url;
+    } catch (e) {
+      if (e instanceof EngineFault) throw e;
+    }
+    throw fault('EGRESS_BLOCKED', 'Claude 账号桥接不可用');
+  }
+
+  private checkSandbox() {
+    if ((this.o.platform ?? process.platform) === 'darwin') throw unsupported();
+  }
+
+  async site(id: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
+    const sandbox = where === 'sandbox';
+    if (sandbox) this.checkSandbox();
+    const { home, dir, api } = await this.resolve(id);
+    const env: Record<string, string> = { CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' };
+    const unset = new Set(Object.keys(process.env).filter(k => /^(CLAUDE_CODE_|CLAUDECODE$)/i.test(k)));
+    unset.add('CLAUDE_CODE_OAUTH_TOKEN');
+    unset.add('COSYEE_API_URL');
+    unset.add('COSYEE_AGENT_TOKEN');
+    const site: AccountSite = { home, env, mounts: [] };
+    if (sandbox) {
+      const host = dir || process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || home;
+      site.home = storage;
+      site.mounts.push({ host, guest: storage, mode: 'rw' });
+      env.CLAUDE_SECURESTORAGE_CONFIG_DIR = storage;
+      env.CLAUDE_CONFIG_DIR = config;
+    } else if (dir) {
+      env.CLAUDE_CONFIG_DIR = dir;
+      unset.add('CLAUDE_SECURESTORAGE_CONFIG_DIR');
+    }
+    if (api) {
+      if (api.codebuddy || api.kiro) {
+        const url = await this.bridge(id, api);
+        api.baseUrl = url.href.replace(/\/$/, '');
+        if (sandbox) site.loopback = [Number(url.port)];
+      }
+      for (const key of Object.keys(apiSettingsEnv(api))) unset.add(key);
+      applyApiEnv(env, api);
+    } else if (dir || sandbox) {
+      for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']) unset.add(k);
+    }
+    site.unset = [...unset].filter(k => !Object.hasOwn(env, k));
+    return site;
+  }
+
+  projectMounts(id: string, p: { hostCwd: string; guestCwd: string }): SandboxMount[] {
+    this.checkSandbox();
+    if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    if (!path.isAbsolute(p.hostCwd) || !path.posix.isAbsolute(p.guestCwd)) throw fault('INVALID_ARGUMENT', '需要绝对项目路径');
+    return [{ host: path.join(this.base, 'projects', encodeCwd(p.hostCwd)),
+      guest: config + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
+  }
+
+  // 登录的交互、账号闸门和完成后刷新列表仍由账号服务处理。
+  async login(id: string, signal?: AbortSignal) {
+    if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    if (!this.o.placement) throw fault('UNSUPPORTED', '尚未接入 Claude 登录服务');
+    const placement = this.o.placement();
+    const ref = this.ref(id);
+    if (this.loggingIn.has(id)) throw fault('CONFLICT', 'Claude 正在登录');
+    this.loggingIn.add(id);
+    try {
+      const sandbox = placement.resolve(ref).mode === 'vm';
+      const site = await this.site(id, sandbox ? 'sandbox' : 'host');
+      if (site.env.ANTHROPIC_API_KEY || site.env.ANTHROPIC_AUTH_TOKEN) throw fault('UNSUPPORTED', 'API 账号请在来源处登录');
+      const env: NodeJS.ProcessEnv = Object.fromEntries((site.unset ?? []).map(k => [k, undefined]));
+      Object.assign(env, site.env);
+      const cli = sandbox ? { command: '/cli/bin/claude', args: [] } : await resolveCli(this.o.platform ?? process.platform);
+      return await placement.spawn(ref, cli.command, [...cli.args ?? [], 'auth', 'login', '--claudeai'], { signal, env });
+    } finally {
+      this.loggingIn.delete(id);
+    }
+  }
+}

@@ -1,0 +1,652 @@
+import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
+  type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
+import { fault, toEngineError, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
+  type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import { launch, type ClaudeCli } from './cli.js';
+import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
+import { inventory, policy, sdkRequest, userFrame, type Json, type Policy } from './resources.js';
+
+type Emit = (event: DriverEvent) => void;
+
+export class ClaudeSession implements DriverSession {
+  native: NativeSessionRef | null;
+  models: EngineModel[] = [];
+  private cli!: ClaudeCli;
+  private current: Policy;
+  private boot!: Policy['defs'];
+  private initTools?: string[];
+  private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
+  private lastContext: EngineContextUsage | null = null;
+  private readonly cards = new Map<string, Json>();
+  private readonly calls = new Map<string, { controller: AbortController; rpcId: unknown }>();
+  private readonly steering = new Set<string>();
+  private readonly tasks = new Map<string, EngineBackgroundTask>();
+  private readonly taskTools = new Map<string, Json>();
+  private readonly usageOwners = new Map<string, Pick<EngineUsage, 'turnId' | 'scope' | 'toolUseId'>>();
+  private timer?: NodeJS.Timeout;
+  private idle?: NodeJS.Timeout;
+  private draining?: () => void;
+  private closing?: Promise<void>;
+  private stopping = false;
+  private waiting?: EngineTurnEnd;
+  private exited = false;
+  private compacting?: 'manual' | 'auto';
+  private rotating?: Promise<void>;
+  private planMode = false;
+  private pendingCompact?: string;
+  private compactDeferred = false;
+
+  constructor(private ctx: DriverContext, readonly spec: DriverStart, private emit: Emit) {
+    this.native = spec.native ?? null;
+    this.current = policy(spec);
+  }
+
+  async open(compact = false) {
+    const cli = await launch(this.ctx, { ...this.spec, native: this.native ?? undefined }, compact,
+      msg => this.frame(msg), () => this.exit(false));
+    this.cli = cli;
+    this.initTools = undefined;
+    this.boot = this.current.defs;
+    try {
+      const init = await cli.request('initialize', {
+        sdkMcpServers: this.current.defs.length ? ['cosyee'] : [],
+        hooks: {
+          PreToolUse: [{ hookCallbackIds: ['tool-policy'] }],
+          PreCompact: [{ matcher: 'auto', hookCallbackIds: ['before-compact'] }],
+          SessionStart: [{ matcher: 'compact', hookCallbackIds: ['after-compact'] }],
+          UserPromptSubmit: [{ hookCallbackIds: ['prompt-context'] }],
+          PostToolUse: [{ hookCallbackIds: ['tool-context'] }],
+        },
+      });
+      this.models = modelsFrom(init);
+      this.checkModel(this.spec.model, this.spec.effort);
+      await this.restrictMcp();
+      if (this.planMode) await this.plan(true);
+      void cli.request('set_max_thinking_tokens', { thinking_display: 'summarized' }).catch(() => {});
+      if (!compact) this.armIdle();
+    } catch (error) {
+      await cli.stop();
+      throw error;
+    }
+    return this;
+  }
+
+  private checkModel(id?: string, effort?: string | null) {
+    const model = this.models.find(m => id ? m.id === id : m.isDefault);
+    if (id && this.models.length && !model) throw fault('MODEL_UNAVAILABLE', '当前账号不支持所选模型');
+    if (effort && model && !model.efforts.includes(effort)) throw fault('UNSUPPORTED', '当前模型不支持该思考强度');
+    return model;
+  }
+
+  // --tools 只筛内置工具。外部服务没有整表白名单参数，先查出同服务其余工具，
+  // 写入 deny 并回读实际上下文。无法确认时禁止发送首条消息。
+  private async restrictMcp() {
+    const { only, disableCategories } = this.spec.resources.tools;
+    if (!only && !this.spec.unattended && !disableCategories?.length) return;
+    const servers = Object.keys(this.current.servers).filter(name => name !== 'cosyee');
+    if (!servers.length) return;
+    const status = await this.cli.request('mcp_status');
+    const { mcp } = inventory({}, status, this.current);
+    const deny = new Set(this.current.deny);
+    for (const name of servers) {
+      const server = mcp.find(s => s.name === name);
+      if (server?.state !== 'connected' || !server.toolIds.length) throw fault('UNSUPPORTED', '无法确认 MCP 工具白名单');
+      for (const id of server.toolIds) if (!this.current.allows(id)) deny.add(id);
+    }
+    if (deny.size !== this.current.deny.length) {
+      await this.cli.request('apply_flag_settings', { settings: { permissions: { deny: [...deny] } } });
+    }
+    const seen = inventory(await this.cli.request('get_context_usage'), status, this.current);
+    if (seen.tools.some(t => !this.current.allows(t.id))) throw fault('UNSUPPORTED', 'Claude 未能隐藏白名单外工具');
+  }
+
+  async quota() {
+    return quotaFrom(await this.cli.request('get_usage'));
+  }
+
+  async inventory() {
+    const [raw, status] = await Promise.all([
+      this.cli.request('get_context_usage'), this.cli.request('mcp_status'),
+    ]);
+    return inventory(raw, status, this.current, this.initTools);
+  }
+
+  async context() {
+    if (this.exited) return this.lastContext;
+    this.lastContext = contextFrom(await this.cli.request('get_context_usage'));
+    return this.lastContext;
+  }
+
+  private begin(id: string, messageIds: string[]) {
+    clearTimeout(this.idle);
+    this.turn = { id, interrupted: false };
+    this.emit({ kind: 'turn.start', data: { turnId: id, messageIds, anchor: messageIds[0],
+      startedBy: messageIds.length ? 'message' : 'engine', startedAt: Date.now() } });
+  }
+
+  private async prepare(messages: DriverMessage[]) {
+    const model = this.checkModel(this.spec.model);
+    return userFrame(messages, this.spec, model?.images !== false);
+  }
+
+  async prompt(turn: { turnId: string; messages: DriverMessage[] }) {
+    if (this.rotating) await this.rotating;
+    const frame = await this.prepare(turn.messages);
+    if (this.exited || this.closing || this.stopping) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+    if (this.turn) throw fault('CONFLICT', 'Claude 正在执行上一轮');
+    this.cli.write(frame);
+    if (!this.native && !this.spec.ephemeral) {
+      this.native = { kind: 'claude', id: this.spec.sessionId };
+      this.emit({ kind: 'native', data: this.native });
+    }
+    this.begin(turn.turnId, turn.messages.map(m => m.messageId));
+  }
+
+  async steer(message: DriverMessage) {
+    const turn = this.turn;
+    const frame = await this.prepare([message]);
+    if (!turn || this.turn !== turn || turn.interrupted || this.compacting) throw fault('CONFLICT', '当前无法插话');
+    this.steering.add(message.messageId);
+    try {
+      this.cli.write({ ...frame, priority: 'next' });
+    } catch (error) {
+      this.steering.delete(message.messageId);
+      throw error;
+    }
+  }
+
+  async retract(messageId: string) {
+    if (!this.steering.has(messageId)) return false;
+    const result = await this.cli.request('cancel_async_message', { message_uuid: messageId });
+    if (result.cancelled !== true) return false;
+    this.steering.delete(messageId);
+    return true;
+  }
+
+  async interrupt() {
+    if (!this.turn || this.turn.interrupted) return;
+    this.turn.interrupted = true;
+    this.cancel('interrupted');
+    // 压缩进程可能尚未启动，不能向旧进程发送中断再继续写入 /compact。
+    if (this.compacting === 'manual') {
+      void this.abort();
+      return;
+    }
+    this.timeout(() => { void this.abort(); }, 5000);
+    void this.cli.request('interrupt', {}, 5000).catch(() => {});
+  }
+
+  async configure(patch: DriverPatch) {
+    const fields: Partial<Record<ConfigField, ConfigFieldResult>> = {};
+    if (patch.resources) {
+      const next = { ...this.spec, resources: patch.resources };
+      const desired = policy(next);
+      this.current = desired;
+      this.spec.resources = next.resources;
+      // PreToolUse 与 SDK 立即收紧，运行时在空闲后重建以更新模型工具定义。
+      fields.tools = { effective: 'next-start', enforced: true };
+      fields.skills = { effective: 'next-start' };
+      fields.mcp = { effective: 'next-start' };
+      await this.cli.request('apply_flag_settings', { settings: { permissions: { deny: desired.deny } } })
+        .catch(() => this.emit({ kind: 'notice', data: { level: 'warn', message: 'Claude 将在重启后刷新工具列表' } }));
+    }
+    if (patch.systemPrompt !== undefined) {
+      this.spec.systemPrompt = patch.systemPrompt;
+      fields.systemPrompt = { effective: 'next-start' };
+    }
+    for (const key of ['model', 'effort'] as const) {
+      if (patch[key] === undefined) continue;
+      try {
+        if (key === 'model') {
+          this.checkModel(patch.model);
+          await this.cli.request('set_model', { model: patch.model });
+        } else {
+          this.checkModel(this.spec.model, patch.effort);
+          await this.cli.request('apply_flag_settings', { settings: { effortLevel: patch.effort } });
+        }
+        const applied = (await this.cli.request('get_settings')).applied;
+        const value = applied?.[key] ?? patch[key];
+        if (key === 'model' && value) this.spec.model = value;
+        else if (key === 'effort') this.spec.effort = value;
+        fields[key] = { effective: 'next-turn', actual: value ?? undefined };
+        this.emit({ kind: 'settings', data: { [key]: value } });
+      } catch (error) {
+        fields[key] = { effective: 'next-turn', error: toEngineError(error) };
+      }
+    }
+    return fields;
+  }
+
+  async plan(on: boolean) {
+    if (this.spec.unattended) throw fault('UNSUPPORTED', '无人答复会话不能使用计划审批');
+    await this.cli.request('set_permission_mode', { mode: on ? 'plan' : 'bypassPermissions' });
+    this.planMode = on;
+    this.emit({ kind: 'settings', data: { permissionMode: on ? 'plan' : 'auto' } });
+  }
+
+  async reply(id: string, reply: EngineReply): Promise<ReplyResult> {
+    const request = this.cards.get(id);
+    if (!request) return { ok: false, reason: 'stale' };
+    const plan = request.tool_name === 'ExitPlanMode';
+    if (plan !== (reply.kind === 'approve' || reply.kind === 'revise')) return { ok: false, reason: 'invalid' };
+    this.cli.respond(id, reply.kind === 'skip' || reply.kind === 'revise' ?
+      { behavior: 'deny', message: reply.kind === 'skip' ? reply.message || '用户跳过了提问' : reply.feedback } :
+      { behavior: 'allow', updatedInput: reply.kind === 'answer' ?
+        { ...request.input, answers: reply.answers } : request.input });
+    this.drop(id, 'answered');
+    if (reply.kind === 'approve') this.switchPlan(false);
+    return { ok: true };
+  }
+
+  private switchPlan(on: boolean) {
+    void this.plan(on).catch(() => this.emit({ kind: 'notice', data: { level: 'warn', message: '未能同步 Claude 计划模式' } }));
+  }
+
+  private drop(id: string, reason: string) {
+    if (this.cards.delete(id)) this.emit({ kind: 'request.closed', data: { requestId: id, reason } });
+    this.calls.get(id)?.controller.abort();
+    this.calls.delete(id);
+  }
+
+  private cancel(reason: string) {
+    for (const id of this.cards.keys()) this.drop(id, reason);
+    for (const id of this.calls.keys()) this.drop(id, reason);
+  }
+
+  private reverse(id: string, req: Json) {
+    const cli = this.cli;
+    const input = req.input ?? {};
+    const deny = { behavior: 'deny', message: '当前会话禁用了此工具' };
+    switch (req.subtype) {
+      case 'hook_callback': {
+        const callback = req.callback_id;
+        if (callback === 'before-compact') {
+          void this.beforeCompact(cli, id, input);
+          return;
+        }
+        if (callback === 'after-compact') {
+          void this.afterCompact(cli, id);
+          return;
+        }
+        if (callback === 'prompt-context' || callback === 'tool-context') {
+          this.deliverCompactContext(cli, id,
+            callback === 'prompt-context' ? 'UserPromptSubmit' : 'PostToolUse', input);
+          return;
+        }
+        if (callback === 'tool-policy' && !this.current.allows(input.tool_name)) {
+          cli.respond(id, { hookSpecificOutput: { hookEventName: 'PreToolUse',
+            permissionDecision: 'deny', permissionDecisionReason: deny.message } });
+        } else cli.respond(id, {});
+        return;
+      }
+      case 'can_use_tool': {
+        const name = req.tool_name;
+        if (!this.current.allows(name) || this.turn?.interrupted) return cli.respond(id, deny);
+        if (name === 'AskUserQuestion' || name === 'ExitPlanMode') {
+          const base = { requestId: id, toolUseId: req.tool_use_id, at: Date.now() };
+          this.cards.set(id, req);
+          this.emit({ kind: 'request', data: name === 'AskUserQuestion' ?
+            { ...base, kind: 'question', questions: input.questions ?? [] } :
+            { ...base, kind: 'plan', plan: input.plan ?? '', planFilePath: input.planFilePath } });
+          return;
+        }
+        cli.respond(id, { behavior: 'allow', updatedInput: input });
+        if (name === 'EnterPlanMode') this.switchPlan(true);
+        return;
+      }
+      case 'mcp_message': {
+        if (req.server_name !== 'cosyee' || !req.message) break;
+        if (req.message.method === 'notifications/cancelled') {
+          for (const [key, pending] of this.calls) {
+            if (pending.rpcId === req.message.params?.requestId) this.drop(key, 'cancelled');
+          }
+          return cli.respond(id, {});
+        }
+        const controller = new AbortController();
+        this.calls.set(id, { controller, rpcId: req.message.id });
+        void sdkRequest(this.ctx.host, req.message, this.current,
+          { sessionId: this.spec.sessionId, turnId: this.turn?.id, toolUseId: req.tool_use_id }, controller.signal, this.boot)
+          .then(result => {
+            if (this.calls.get(id)?.controller === controller && this.calls.delete(id)) cli.respond(id, { mcp_response: result });
+          }).catch(() => this.drop(id, 'cancelled'));
+        return;
+      }
+    }
+    cli.respond(id);
+  }
+
+  /** 自动压缩前先问宿主有没有清单；有时暂缓一次压缩，清单经下次上下文注入。 */
+  private async beforeCompact(cli: ClaudeCli, id: string, input: Json) {
+    if (input.trigger === 'manual' || this.compacting === 'manual') {
+      cli.respond(id, {});
+      return;
+    }
+    if (this.compactDeferred || this.compacting) {
+      this.startCompaction('auto');
+      cli.respond(id, {});
+      return;
+    }
+    let text: string | null = null;
+    try {
+      const result = await this.ctx.host.call('compactContext',
+        { phase: 'before', planMode: this.planMode }, { sessionId: this.spec.sessionId });
+      if (typeof result === 'string' && result) text = result;
+    } catch { /* 出错就放行 */ }
+    if (this.exited || this.stopping || this.cli !== cli) return;
+    if (text) {
+      this.compactDeferred = true;
+      this.pendingCompact = text;
+      try {
+        cli.respond(id, { decision: 'block', reason: 'host will compact after checklist' });
+      } catch { /* 进程已退出 */ }
+      return;
+    }
+    this.startCompaction('auto');
+    try {
+      cli.respond(id, {});
+    } catch { /* 进程已退出 */ }
+  }
+
+  private async afterCompact(cli: ClaudeCli, id: string) {
+    let text: string | null = null;
+    try {
+      const result = await this.ctx.host.call('compactContext',
+        { phase: 'after', planMode: this.planMode }, { sessionId: this.spec.sessionId });
+      if (typeof result === 'string' && result) text = result;
+    } catch { /* 出错就不介入 */ }
+    try {
+      cli.respond(id, text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : {});
+    } catch { /* 进程已退出 */ }
+  }
+
+  private deliverCompactContext(cli: ClaudeCli, id: string,
+    event: 'UserPromptSubmit' | 'PostToolUse', input: Json) {
+    if (event === 'PostToolUse' && (input.parent_tool_use_id || input.agent_id)) {
+      cli.respond(id, {});
+      return;
+    }
+    const text = this.pendingCompact;
+    if (!text) {
+      cli.respond(id, {});
+      return;
+    }
+    this.pendingCompact = undefined;
+    cli.respond(id, { hookSpecificOutput: { hookEventName: event, additionalContext: text } });
+  }
+
+  private frame(msg: Json) {
+    if (this.exited || this.stopping) return;
+    if (msg.type === 'control_request') return this.reverse(msg.request_id, msg.request);
+    if (msg.type === 'control_cancel_request') return this.drop(msg.request_id, 'cancelled');
+    if (msg.type === 'command_lifecycle' || msg.isReplay) {
+      const messageId = msg.command_uuid ?? msg.uuid;
+      if ((msg.state === 'started' || msg.isReplay) && this.steering.delete(messageId)) {
+        this.emit({ kind: 'steer.consumed', data: { messageId } });
+      } else if (['cancelled', 'discarded', 'refused'].includes(msg.state)) {
+        this.steering.delete(messageId);
+      }
+      return;
+    }
+    if (msg.type === 'system' && msg.subtype === 'init') this.initTools = msg.tools;
+    const usage = msg.type === 'assistant' ? usageFrom(msg, !!this.compacting) : null;
+    if (usage) {
+      const owner = this.usageOwners.get(usage.requestId);
+      // 迟到的 usage 更新只修正原请求，不启动续轮或污染当前回合的正文与上下文。
+      if (owner && owner.turnId !== this.turn?.id) {
+        this.emit({ kind: 'usage', data: { ...usage, ...owner } });
+        return;
+      }
+    }
+    if (!this.turn && (msg.type === 'assistant' || msg.type === 'stream_event') && !msg.parent_tool_use_id) {
+      this.begin(crypto.randomUUID(), []);
+    }
+    if (msg.type === 'result' && (!this.turn || msg.parent_tool_use_id)) return;
+    if (this.waiting && !this.turn?.interrupted && !msg.parent_tool_use_id && ['stream_event', 'assistant'].includes(msg.type)) {
+      clearTimeout(this.timer);
+      this.waiting = undefined;
+    }
+    if (msg.type === 'system') this.system(msg);
+    if (msg.type === 'assistant') this.assistant(msg, usage);
+    if (msg.type === 'rate_limit_event' && this.turn) this.turn.limit = msg.rate_limit_info;
+    if (msg.type === 'stream_event' && !msg.parent_tool_use_id && this.turn) {
+      const e = msg.event;
+      if (e?.type === 'content_block_start') {
+        const b = e.content_block;
+        this.emit({ kind: 'phase', data: { phase: b?.name ?? b?.type ?? null, toolUseId: b?.id } });
+        if (b?.type === 'text') this.turn.text = '';
+      }
+      if (e?.delta?.type === 'text_delta') this.turn.text = (this.turn.text ?? '') + e.delta.text;
+    }
+    this.emit({ kind: 'message', data: msg });
+    if (msg.type === 'result') this.result(msg);
+  }
+
+  private assistant(msg: Json, usage: EngineUsage | null) {
+    if (usage) {
+      if (this.turn) {
+        usage.turnId = this.turn.id;
+        const { turnId, scope, toolUseId } = usage;
+        this.usageOwners.set(usage.requestId, { turnId, scope, toolUseId });
+        if (this.usageOwners.size > 256) this.usageOwners.delete(this.usageOwners.keys().next().value!);
+      }
+      this.emit({ kind: 'usage', data: usage });
+    }
+    if (msg.parent_tool_use_id || !this.turn) return;
+    if (usage && usage.input != null) {
+      const window = this.models.find(m => m.id === (this.spec.model ?? usage.model))?.contextWindow;
+      const totalTokens = usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) + (usage.output ?? 0);
+      this.lastContext = contextFrom({ totalTokens, maxTokens: window }, true);
+      this.emit({ kind: 'context', data: this.lastContext });
+    }
+    const content = msg.message?.content;
+    if (!Array.isArray(content)) return;
+    for (const c of content) {
+      if (c.type === 'text' && !msg.isApiErrorMessage) this.turn.text = c.text;
+      if (c.type === 'tool_use' && ['Bash', 'Monitor', 'Agent'].includes(c.name)) {
+        this.taskTools.set(c.id, { toolName: c.name, toolInput: { command: c.input?.command } });
+        if (this.taskTools.size > 256) this.taskTools.delete(this.taskTools.keys().next().value!);
+      }
+    }
+  }
+
+  private system(msg: Json) {
+    if (msg.parent_tool_use_id) return;
+    if (msg.subtype === 'compact_boundary') {
+      this.compactDeferred = false;
+      this.pendingCompact = undefined;
+      this.startCompaction('auto');
+      if (this.turn) this.turn.compacted = true;
+      const metadata = msg.compact_metadata ?? {};
+      this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens });
+      this.emit({ kind: 'context', data: this.lastContext });
+      if (this.compacting === 'auto') this.endCompaction();
+      return;
+    }
+    const add = (task: Json) => {
+      if (typeof task?.task_id !== 'string') return;
+      const awaited = classifyBackgroundTask({ ...this.taskTools.get(task.tool_use_id), taskType: task.task_type }) === 'awaited';
+      this.tasks.set(task.task_id, { taskId: task.task_id, state: 'running', toolUseId: task.tool_use_id,
+        description: task.description, kind: task.task_type, awaited });
+    };
+    switch (msg.subtype) {
+      case 'background_tasks_changed': {
+        const ids = new Set<string>();
+        for (const t of msg.tasks ?? []) {
+          ids.add(t.task_id);
+          if (!this.tasks.has(t.task_id)) add(t);
+        }
+        for (const id of this.tasks.keys()) if (!ids.has(id)) this.tasks.delete(id);
+        break;
+      }
+      case 'task_started': add(msg); break;
+      case 'task_updated':
+        if (!['completed', 'failed', 'killed', 'cancelled', 'stopped'].includes(msg.patch?.status)) return;
+        this.tasks.delete(msg.task_id);
+        break;
+      case 'task_notification': this.tasks.delete(msg.task_id); break;
+      default: return;
+    }
+    this.emit({ kind: 'background', data: { tasks: [...this.tasks.values()] } });
+    if (!this.turn) this.armIdle();
+    if (this.waiting && !this.turn?.interrupted && ![...this.tasks.values()].some(t => t.awaited)) {
+      const end = this.waiting;
+      this.timeout(() => this.finish(end), 20_000);
+    }
+  }
+
+  private result(msg: Json) {
+    const turn = this.turn!;
+    const failed = msg.is_error || String(msg.subtype).startsWith('error');
+    const reason = typeof msg.stop_reason === 'string' ? msg.stop_reason : undefined;
+    const end: EngineTurnEnd = { outcome: 'ok', rawReason: reason, text: turn.text, compacted: turn.compacted };
+    if (turn.interrupted || reason === 'aborted') end.outcome = 'interrupted';
+    else if (failed) {
+      end.outcome = 'error';
+      end.error = failure(msg, turn.limit);
+    } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
+    const window = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
+    if (window && this.lastContext) {
+      this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: window }, this.lastContext.estimated);
+      this.emit({ kind: 'context', data: this.lastContext });
+    }
+    // 等待型后台任务可能在 result 后继续输出，常驻任务允许后续自行开轮。
+    const awaited = [...this.tasks.values()].some(t => t.awaited);
+    if (end.outcome === 'ok' && !this.compacting && (awaited || this.steering.size)) {
+      // CLI 可以先给出上一段的 result 再回显刚入队的插话。
+      this.waiting = end;
+      this.timeout(() => this.finish(end), awaited ? 15 * 60_000 : 20_000);
+      return;
+    }
+    if (this.compacting === 'manual') {
+      if (end.outcome === 'ok' && !turn.compacted) {
+        end.outcome = 'error';
+        end.error = fault('ENGINE_UNAVAILABLE', 'Claude 未确认压缩完成').error;
+      }
+      // 恢复普通进程后才释放队列。排空关闭时无需再启动。
+      if (!this.closing) {
+        this.rotating = this.replace(false).then(() => {
+          if (!this.stopping) this.finish(end);
+        }).catch(() => this.exit(false));
+        return;
+      }
+    }
+    this.finish(end);
+  }
+
+  private finish(end: EngineTurnEnd) {
+    if (!this.turn) return;
+    clearTimeout(this.timer);
+    this.cancel(end.outcome === 'interrupted' ? 'interrupted' : 'closed');
+    if (this.compacting) this.endCompaction(end.error ?? (!this.turn.compacted || end.outcome !== 'ok'
+      ? fault('ENGINE_UNAVAILABLE', 'Claude 未确认压缩完成').error : undefined));
+    this.turn = undefined;
+    this.waiting = undefined;
+    this.steering.clear();
+    this.taskTools.clear();
+    let dropped = false;
+    for (const [id, task] of this.tasks) {
+      if (task.awaited) {
+        this.tasks.delete(id);
+        dropped = true;
+      }
+    }
+    if (dropped && !this.exited) this.emit({ kind: 'background', data: { tasks: [...this.tasks.values()] } });
+    this.emit({ kind: 'turn.end', data: end });
+    this.draining?.();
+    this.armIdle();
+  }
+
+  private startCompaction(trigger: 'manual' | 'auto') {
+    if (this.compacting) return;
+    this.compacting = trigger;
+    this.emit({ kind: 'compaction', data: { phase: 'running', trigger, beforeTokens: this.lastContext?.usedTokens } });
+  }
+
+  private endCompaction(error?: EngineTurnEnd['error']) {
+    if (!this.compacting) return;
+    this.emit({ kind: 'compaction', data: { phase: error ? 'failed' : 'done',
+      trigger: this.compacting, error, afterTokens: this.lastContext?.usedTokens } });
+    this.compacting = undefined;
+  }
+
+  private async replace(compact: boolean) {
+    await this.cli.stop();
+    if (!this.stopping && !this.exited && (compact || !this.closing)) await this.open(compact);
+  }
+
+  async compact(o: { focus?: string }) {
+    if (this.exited || this.closing) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+    if (!this.native) throw fault('SESSION_NOT_FOUND', '尚无可压缩的会话');
+    if (this.turn || this.tasks.size) throw fault('CONFLICT', '当前会话仍有任务运行');
+    this.begin(crypto.randomUUID(), []);
+    this.startCompaction('manual');
+    // 只有压缩进程允许原生斜杠命令。先等原写入者退出，完成后恢复普通进程。
+    this.rotating = this.replace(true).then(() => {
+      if (this.stopping || this.exited) return;
+      const text = '/compact' + (o.focus ? ' ' + o.focus : '');
+      this.cli.write({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: [{ type: 'text', text }] } });
+    }).catch(async () => {
+      await this.cli.stop();
+      this.exit(false);
+    });
+  }
+
+  async rewind(to: { anchor?: string; dropTurns: number }) {
+    if (!this.native || !to.anchor) throw fault('UNSUPPORTED', 'Claude 回退需要消息锚点');
+    const result = await this.cli.request('rewind_conversation', { target_message_uuid: to.anchor, interrupt_if_running: !!this.turn });
+    if (!result.rewound) throw fault('UNSUPPORTED', 'Claude 未确认回退');
+    return this.native;
+  }
+
+  async fork(at: { anchor?: string; dropTurns: number }) {
+    if (!this.native || this.turn) throw fault('CONFLICT', '请在 Claude 会话空闲时分叉');
+    if (at.dropTurns && !at.anchor) throw fault('UNSUPPORTED', 'Claude 分叉需要消息锚点');
+    return await this.ctx.host.call('fork', { native: this.native, cwd: this.spec.cwd, anchor: at.anchor },
+      { sessionId: this.spec.sessionId }) as NativeSessionRef;
+  }
+
+  private timeout(fn: () => void, ms: number) {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(fn, ms);
+    this.timer.unref();
+  }
+
+  private armIdle() {
+    clearTimeout(this.idle);
+    if (this.exited || this.closing || this.turn || this.tasks.size || this.cards.size) return;
+    this.idle = setTimeout(() => { void this.close(); }, 30 * 60_000);
+    this.idle.unref();
+  }
+
+  private exit(closed: boolean) {
+    if (this.exited) return;
+    this.exited = true;
+    clearTimeout(this.timer);
+    clearTimeout(this.idle);
+    this.cancel('closed');
+    const error = closed ? undefined : fault('ENGINE_UNAVAILABLE', 'Claude 进程意外退出', { retryable: true }).error;
+    if (this.tasks.size) this.emit({ kind: 'background', data: { tasks: [] } });
+    if (this.turn) this.finish(closed || this.turn.interrupted
+      ? { outcome: 'interrupted', text: this.turn.text }
+      : { outcome: 'error', text: this.turn.text, error });
+    this.emit({ kind: 'exit', data: { reason: closed ? 'closed' : 'crashed', error } });
+  }
+
+  close(o?: { drain?: boolean }): Promise<void> {
+    return this.closing ??= this.shutdown(!!o?.drain);
+  }
+
+  private async shutdown(drain: boolean) {
+    if (drain && this.turn) await new Promise<void>(resolve => { this.draining = resolve; });
+    await this.abort();
+  }
+
+  private async abort() {
+    this.stopping = true;
+    if (this.turn) this.turn.interrupted = true;
+    this.cancel('closed');
+    await this.rotating;
+    await this.cli.stop();
+    this.exit(true);
+  }
+}

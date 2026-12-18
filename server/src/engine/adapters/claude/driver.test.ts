@@ -1,0 +1,435 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
+import { createClaudeDriver } from './driver.js';
+import { FakeClaude } from './fake.js';
+import { failure, quotaFrom, usageFrom } from './protocol.js';
+import type { Json } from './resources.js';
+
+let root: string;
+let cli: FakeClaude;
+let ctx: DriverContext;
+let spec: DriverStart;
+let driver: ReturnType<typeof createClaudeDriver>;
+const events: DriverEvent[] = [];
+const message = (text: string): DriverMessage => ({
+  messageId: crypto.randomUUID(), content: [{ type: 'text', text }], source: 'user',
+});
+const prompt = () => ({ turnId: crypto.randomUUID(), messages: [message('开始')] });
+const start = () => driver.start(spec, e => events.push(e));
+const order = () => events.filter(e => ['turn.start', 'turn.end', 'exit', 'request.closed', 'compaction'].includes(e.kind))
+  .map(e => e.kind === 'turn.end' ? e.data.outcome : e.kind === 'compaction' ? e.data.phase : e.kind);
+const wait = (kind: DriverEvent['kind']) => vi.waitFor(() => expect(events.some(e => e.kind === kind)).toBe(true), { interval: 5 });
+
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-driver-'));
+  events.length = 0;
+  cli = new FakeClaude(root);
+  ctx = { machine: 'local', platform: process.platform, workDir: root,
+    cli: { command: 'fake' }, spawn: cli.spawn, log: vi.fn(), fetch: vi.fn(),
+    host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn(async () => ({ content: [] })) } };
+  driver = createClaudeDriver(ctx);
+  spec = { cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false, unattended: false,
+    account: { accountId: 'one', home: root, env: {} }, systemPrompt: '规则',
+    resources: { revision: '1', tools: {}, mcp: [], skills: [], cosyeeTools: [] } };
+});
+afterEach(async () => {
+  await driver.dispose();
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+it('探测版本、模型、额度、工具不发模型请求，临时进程全部释放', async () => {
+  expect(await driver.probe()).toMatchObject({ available: true, cliVersion: '2.1.351' });
+  expect(await driver.models(spec.account)).toMatchObject([{ id: 'sonnet' }, { id: 'opus' }]);
+  expect(await driver.quota!(spec.account)).toMatchObject([{ usedPercent: 26 }]);
+  expect((await driver.inventory(spec.account, spec)).tools.length).toBeGreaterThan(0);
+  expect(cli.requests).toEqual([]);
+  expect(cli.processes.every(p => p.stopped)).toBe(true);
+});
+
+it('崩溃保留部分正文，先收轮再退出，重复关闭无多余终态', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'text', text: '前半段' }, { kind: 'crash' }]);
+  await session.prompt(prompt());
+  await wait('exit');
+  await session.close();
+  expect(order()).toEqual(['turn.start', 'error', 'exit']);
+  expect(events.find(e => e.kind === 'turn.end')?.data).toMatchObject({ text: '前半段', error: { retryable: true } });
+});
+
+it('用量修正归属原回合，空闲和下一轮到达都不产生额外续轮或覆盖新正文', async () => {
+  const session = await start();
+  const first = prompt(), second = prompt();
+  cli.scripts.push([{ kind: 'text', text: '第一轮' }], [{ kind: 'text', text: '第二轮' }, { kind: 'gate', id: 'hold' }]);
+  await session.prompt(first);
+  await wait('turn.end');
+  const initial = events.find(e => e.kind === 'usage')!.data;
+  expect(initial).toMatchObject({ turnId: first.turnId, scope: 'main' });
+  const correct = (output: number) => cli.processes[0].send({
+    type: 'assistant', message: { id: initial.requestId, usage: { output_tokens: output },
+      content: [{ type: 'text', text: '迟到' }] },
+  });
+  correct(7);
+  expect(order()).toEqual(['turn.start', 'ok']);
+  await session.prompt(second);
+  await vi.waitFor(() => expect(events.some(e => e.kind === 'usage' && e.data.turnId === second.turnId)).toBe(true), { interval: 5 });
+  correct(9);
+  cli.wait('hold').release();
+  await vi.waitFor(() => expect(order()).toEqual(['turn.start', 'ok', 'turn.start', 'ok']), { interval: 5 });
+  expect(events.filter(e => e.kind === 'usage').at(-1)?.data).toMatchObject({
+    turnId: first.turnId, requestId: initial.requestId, output: 9,
+  });
+  expect(events.filter(e => e.kind === 'turn.end').at(-1)?.data.text).toBe('第二轮');
+});
+
+it('中断先关卡片，重复结果和中断不重复结束', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'question', questions: [] }]);
+  await session.prompt(prompt());
+  await wait('request');
+  await session.interrupt();
+  await session.interrupt();
+  await wait('turn.end');
+  cli.processes[0].send({ type: 'result' });
+  await session.close();
+  expect(order()).toEqual(['turn.start', 'request.closed', 'interrupted', 'exit']);
+});
+
+it('等待型任务结束后继续当前轮，常驻任务完成后自行开新轮', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }, { kind: 'background', taskId: 'p' }], [{ kind: 'text', text: '自动续轮' }]);
+  await session.prompt(prompt());
+  const { send } = cli.processes[0];
+  send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'a' });
+  send({ type: 'result' });
+  expect(order()).toEqual(['turn.start']);
+  send({ type: 'system', subtype: 'task_notification', task_id: 'a' });
+  send({ type: 'assistant', message: { content: [{ type: 'text', text: '继续' }] } });
+  cli.wait('hold').release();
+  await vi.waitFor(() => expect(order()).toEqual(['turn.start', 'ok', 'turn.start', 'ok']), { interval: 5 });
+  const auto = events.filter(e => e.kind === 'turn.start').at(-1)!;
+  expect(events.filter(e => e.kind === 'usage').at(-1)?.data).toMatchObject({ turnId: auto.data.turnId });
+});
+
+it('插话回显晚于本段 result，继续本轮且只消费一次', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }, { kind: 'text', text: '已看到插话' }]);
+  await session.prompt(prompt());
+  const extra = message('补充');
+  await session.steer!(extra);
+  cli.processes[0].send({ type: 'result' });
+  expect(order()).toEqual(['turn.start']);
+  await wait('steer.consumed');
+  cli.processes[0].send({ type: 'command_lifecycle', command_uuid: extra.messageId, state: 'started' });
+  cli.wait('hold').release();
+  await wait('turn.end');
+  expect(events.filter(e => e.kind === 'steer.consumed')).toHaveLength(1);
+  expect(order()).toEqual(['turn.start', 'ok']);
+});
+
+it('撤回待消费插话后模型只收到原文', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await session.prompt(prompt());
+  const extra = message('撤回');
+  await session.steer!(extra);
+  expect(await session.retract!(extra.messageId)).toBe(true);
+  cli.wait('hold').release();
+  await wait('turn.end');
+  expect(cli.requests[0].messages).toHaveLength(1);
+  expect(events.some(e => e.kind === 'steer.consumed')).toBe(false);
+});
+
+it('手动压缩两次换进程都等待前一个退出，传重点，恢复斜杠限制', async () => {
+  spec.native = { kind: 'claude', id: spec.sessionId };
+  const session = await start();
+  const hold = cli.hold(spec.sessionId);
+  await session.compact!({ focus: '保留进展' });
+  await hold.entered;
+  expect(cli.processes).toHaveLength(1);
+  hold.release();
+  await wait('turn.end');
+  expect(order()).toEqual(['turn.start', 'running', 'done', 'ok']);
+  expect(cli.processes.map(p => p.stopped)).toEqual([true, true, false]);
+  expect(cli.processes.map(p => p.args.includes('--disable-slash-commands'))).toEqual([true, false, true]);
+  expect(cli.requests[0].messages[0].content).toEqual([{ type: 'text', text: '/compact 保留进展' }]);
+  expect(cli.processes.every(p => p.args.includes('--resume'))).toBe(true);
+});
+
+it.each(['drain', 'interrupt', 'close'])('压缩换进程期间 %s 不死锁且只收尾一次', async action => {
+  spec.native = { kind: 'claude', id: spec.sessionId };
+  const session = await start();
+  const hold = cli.hold(spec.sessionId);
+  await session.compact!({});
+  await hold.entered;
+  const done = action === 'interrupt' ? session.interrupt() : session.close({ drain: action === 'drain' });
+  hold.release();
+  await done;
+  await wait('exit');
+  expect(order()).toEqual(['turn.start', 'running', ...(action === 'drain' ? ['done', 'ok'] : ['failed', 'interrupted']), 'exit']);
+  expect(cli.requests.length).toBe(action === 'drain' ? 1 : 0);
+});
+
+it('压缩过程崩溃报告失败，不能因已有边界误报完成', async () => {
+  spec.native = { kind: 'claude', id: spec.sessionId };
+  const session = await start();
+  cli.scripts.push([{ kind: 'crash' }]);
+  await session.compact!({});
+  await wait('exit');
+  expect(order()).toEqual(['turn.start', 'running', 'failed', 'error', 'exit']);
+});
+
+it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上下文，压缩后 SessionStart 带回提醒', async () => {
+  const calls: { op: string; payload: Json; sessionId?: string }[] = [];
+  ctx.host.call = vi.fn(async (op: string, payload: unknown, o?: { sessionId?: string }) => {
+    calls.push({ op, payload: payload as Json, sessionId: o?.sessionId });
+    return (payload as { phase: string }).phase === 'before' ? '压缩前清单' : '委派与计划提醒';
+  });
+  spec.native = { kind: 'claude', id: spec.sessionId };
+  const session = await start();
+  const proc = cli.processes[0];
+  const hook = (id: string, callback_id: string, input: Json = {}) => proc.send({
+    type: 'control_request', request_id: id, request: { subtype: 'hook_callback', callback_id, input },
+  });
+  const reply = (id: string) => (proc.stdin.find(f => f.type === 'control_response'
+    && f.response?.request_id === id)?.response.response) as Json | undefined;
+  const ready = (id: string) => vi.waitFor(() => expect(proc.stdin.some(f => f.type === 'control_response'
+    && f.response?.request_id === id)).toBe(true), { interval: 5 });
+
+  hook('manual', 'before-compact', { trigger: 'manual' });
+  expect(reply('manual')).toEqual({});
+  expect(calls).toHaveLength(0);
+
+  hook('pre1', 'before-compact', { trigger: 'auto' });
+  await ready('pre1');
+  expect(reply('pre1')).toEqual({ decision: 'block', reason: 'host will compact after checklist' });
+  expect(calls[0]).toEqual({ op: 'compactContext',
+    payload: { phase: 'before', planMode: false }, sessionId: spec.sessionId });
+
+  hook('prompt1', 'prompt-context', { hook_event_name: 'UserPromptSubmit' });
+  expect(reply('prompt1')).toEqual({ hookSpecificOutput: {
+    hookEventName: 'UserPromptSubmit', additionalContext: '压缩前清单' } });
+  hook('prompt2', 'prompt-context', { hook_event_name: 'UserPromptSubmit' });
+  expect(reply('prompt2')).toEqual({});
+
+  hook('pre2', 'before-compact', { trigger: 'auto' });
+  expect(reply('pre2')).toEqual({});
+  expect(calls).toHaveLength(1);
+  expect(order()).toContain('running');
+
+  proc.send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 10 } });
+  hook('pre3', 'before-compact', { trigger: 'auto' });
+  await ready('pre3');
+  expect(reply('pre3')).toEqual({ decision: 'block', reason: 'host will compact after checklist' });
+  expect(calls).toHaveLength(2);
+
+  hook('tool1', 'tool-context', { hook_event_name: 'PostToolUse', parent_tool_use_id: 'sub' });
+  expect(reply('tool1')).toEqual({});
+  hook('tool2', 'tool-context', { hook_event_name: 'PostToolUse' });
+  expect(reply('tool2')).toEqual({ hookSpecificOutput: {
+    hookEventName: 'PostToolUse', additionalContext: '压缩前清单' } });
+
+  await session.plan!(true);
+  hook('post1', 'after-compact', { hook_event_name: 'SessionStart', source: 'compact' });
+  await ready('post1');
+  expect(calls.at(-1)).toEqual({ op: 'compactContext',
+    payload: { phase: 'after', planMode: true }, sessionId: spec.sessionId });
+  expect(reply('post1')).toEqual({ hookSpecificOutput: {
+    hookEventName: 'SessionStart', additionalContext: '委派与计划提醒' } });
+});
+
+it('压缩钩子宿主失败时放行且不伪装提醒', async () => {
+  ctx.host.call = vi.fn(async () => { throw new Error('boom'); });
+  const session = await start();
+  const proc = cli.processes[0];
+  const hook = (id: string, callback_id: string, input: Json = {}) => proc.send({
+    type: 'control_request', request_id: id, request: { subtype: 'hook_callback', callback_id, input },
+  });
+  const ready = (id: string) => vi.waitFor(() => expect(proc.stdin.some(f => f.type === 'control_response'
+    && f.response?.request_id === id)).toBe(true), { interval: 5 });
+  const reply = (id: string) => proc.stdin.find(f => f.type === 'control_response'
+    && f.response?.request_id === id)?.response.response;
+
+  hook('pre', 'before-compact', { trigger: 'auto' });
+  await ready('pre');
+  expect(reply('pre')).toEqual({});
+  expect(order()).toContain('running');
+  hook('after', 'after-compact', { hook_event_name: 'SessionStart', source: 'compact' });
+  await ready('after');
+  expect(reply('after')).toEqual({});
+  await session.close();
+});
+
+it('外部 MCP 同服务有两个工具，模型只见允许项，关闭清理配置', async () => {
+  spec.resources.mcp = [{ name: 'docs', transport: 'stdio', command: 'fake' }];
+  spec.resources.tools.only = ['Read', 'mcp__docs__search'];
+  const session = await start();
+  await session.prompt(prompt());
+  await wait('turn.end');
+  expect(cli.requests[0].tools).toEqual(['Read', 'mcp__docs__search']);
+  await session.close();
+  expect((await fs.readdir(root)).filter(n => n.endsWith('.json'))).toEqual([]);
+});
+
+it('SDK 以实际请求的工具名调用宿主，热禁用后立即拒绝执行', async () => {
+  spec.resources.cosyeeTools.push({ name: 'query', category: 'read', description: '读取', inputSchema: {} });
+  const session = await start();
+  const p = cli.processes[0];
+  const call = (id: string) => p.send({ type: 'control_request', request_id: id, request: {
+    subtype: 'mcp_message', server_name: 'cosyee', message: { id, method: 'tools/call', params: { name: 'query' } },
+  } });
+  await session.prompt(prompt());
+  await wait('turn.end');
+  expect(cli.requests[0].tools).toContain('mcp__cosyee__query');
+  call('one');
+  await cli.wait('one').entered;
+  expect(ctx.host.callTool).toHaveBeenCalledOnce();
+  await session.configure({ resources: { ...spec.resources, tools: { disableCategories: ['read'] } } });
+  call('two');
+  await cli.wait('two').entered;
+  expect(ctx.host.callTool).toHaveBeenCalledOnce();
+  expect(p.stdin.at(-1)?.response.response.mcp_response.error).toBeTruthy();
+});
+
+it.each(['release', 'dispose'])('初始握手期间 %s 必须等到进程退出', async action => {
+  const hold = cli.hold(spec.sessionId);
+  const started = expect(start()).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+  let released = false;
+  const done = (action === 'release' ? driver.release('one') : driver.dispose()).then(() => { released = true; });
+  await hold.entered;
+  expect(released).toBe(false);
+  hold.release();
+  await Promise.all([started, done]);
+  expect(cli.processes[0].stopped).toBe(true);
+  expect(order()).toEqual(['exit']);
+});
+
+it('独立配置首次引导只写标记，续接不覆盖，Skill API 只经当前进程环境传入', async () => {
+  const dir = path.join(root, 'config');
+  spec.account.env = { CLAUDE_CONFIG_DIR: dir, CLAUDE_SECURESTORAGE_CONFIG_DIR: root };
+  spec.resources.skills = [{ name: 'sample', id: 'sample', dir: root, source: 'project', mode: 'on' }];
+  ctx.host.api = vi.fn(async () => ({ url: 'http://127.0.0.1:19001', token: 'fixture-only' }));
+  const session = await start();
+  const file = path.join(dir, '.claude.json');
+  expect(await fs.readdir(dir)).toEqual(['.claude.json']);
+  expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({ hasCompletedOnboarding: true });
+  expect(cli.processes[0].args.join(' ')).not.toContain('fixture-only');
+  expect(cli.processes[0].env?.COSYEE_AGENT_TOKEN).toBe('fixture-only');
+  expect(spec.account.env.COSYEE_AGENT_TOKEN).toBeUndefined();
+  await session.close();
+  await fs.writeFile(file, '{"keep":1}');
+  await (await start()).close();
+  expect(await fs.readFile(file, 'utf8')).toBe('{"keep":1}');
+});
+
+it('热移除 MCP 服务立即拒绝原工具，禁用后不会偷偷复用', async () => {
+  spec.resources.mcp = [{ name: 'docs', transport: 'stdio', command: 'fake' }];
+  const session = await start();
+  const change = await session.configure({ resources: { ...spec.resources, mcp: [] } });
+  expect(change.mcp?.effective).toBe('next-start');
+  const proc = cli.processes[0];
+  proc.send({ type: 'control_request', request_id: 'check', request: {
+    subtype: 'hook_callback', callback_id: 'tool-policy', input: { tool_name: 'mcp__docs__search' },
+  } });
+  expect(proc.stdin.at(-1)?.response.response.hookSpecificOutput.permissionDecision).toBe('deny');
+});
+
+it('多条输入含 Skill 点名时仅用户原文展开，保留脚本目录', async () => {
+  spec.resources.skills = [{ name: 'demo', id: 'demo', dir: root, source: 'project', mode: 'user-invocable-only' }];
+  ctx.host.api = vi.fn(async () => ({ url: 'http://127.0.0.1:19001', token: 'fixture-only' }));
+  await fs.writeFile(path.join(root, 'SKILL.md'), '---\nname: demo\n---\nrule ${CLAUDE_SKILL_DIR}');
+  const session = await start();
+  await session.prompt({ turnId: crypto.randomUUID(), messages: [
+    { ...message('/demo'), source: 'peer' }, message('运行 /demo'),
+  ] });
+  await wait('turn.end');
+  const req = cli.requests[0];
+  expect(req.skills).toEqual(['demo']);
+  expect(req.systemPrompt).not.toContain('demo');
+  expect(req.messages[0].content[0]).toEqual({ type: 'text', text: '/demo' });
+  expect(req.messages[0].content[1]).toMatchObject({ text: expect.stringContaining('rule ' + root) });
+});
+
+it('模型或思考强度不支持时拒绝启动并清理进程', async () => {
+  spec.model = 'missing';
+  await expect(start()).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' });
+  spec.model = 'sonnet';
+  spec.effort = 'max';
+  await expect(start()).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(cli.processes.every(p => p.stopped)).toBe(true);
+  expect(cli.requests).toEqual([]);
+});
+
+it('锁定工具不受按名和按类别禁用，only 仍可排除，无人值守仍移除问答与计划', async () => {
+  const modelTools = async (tools: DriverStart['resources']['tools'], unattended = false) => {
+    const session = await driver.start({ ...spec, sessionId: crypto.randomUUID(), unattended,
+      resources: { ...spec.resources, tools } }, () => {});
+    const count = cli.requests.length;
+    await session.prompt(prompt());
+    await vi.waitFor(() => expect(cli.requests.length).toBeGreaterThan(count), { interval: 5 });
+    const names = cli.requests.at(-1)!.tools;
+    await session.close();
+    return names;
+  };
+  expect(await modelTools({ disableCategories: ['edit'] })).toEqual(expect.arrayContaining(['Write', 'Edit']));
+  expect(await modelTools({ disable: ['Read'] })).toContain('Read');
+  const only = await modelTools({ only: ['Read'] });
+  expect(only).toContain('Read');
+  expect(only).not.toContain('Write');
+  expect(await modelTools({})).toEqual(expect.arrayContaining([
+    'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
+  ]));
+  const unattended = await modelTools({}, true);
+  for (const name of ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']) {
+    expect(unattended).not.toContain(name);
+  }
+});
+
+it('only 可排除锁定的 Cosyee SDK 工具，模型清单和 SDK 调用都看不到它', async () => {
+  spec.resources.cosyeeTools.push(
+    { name: 'delegate', category: 'agent', description: '委派', inputSchema: {} },
+    { name: 'query', category: 'read', description: '读取', inputSchema: {} },
+  );
+  spec.resources.tools.only = ['Read', 'mcp__cosyee__query'];
+  const session = await start();
+  const p = cli.processes[0];
+  await session.prompt(prompt());
+  await wait('turn.end');
+  expect(cli.requests[0].tools).toContain('Read');
+  expect(cli.requests[0].tools).toContain('mcp__cosyee__query');
+  expect(cli.requests[0].tools).not.toContain('mcp__cosyee__delegate');
+  p.send({ type: 'control_request', request_id: 'delegate', request: {
+    subtype: 'mcp_message', server_name: 'cosyee',
+    message: { id: 'delegate', method: 'tools/call', params: { name: 'delegate', arguments: {} } },
+  } });
+  await cli.wait('delegate').entered;
+  expect(ctx.host.callTool).not.toHaveBeenCalled();
+  expect(p.stdin.at(-1)?.response.response.mcp_response.error).toBeTruthy();
+  await session.close();
+});
+
+it('普通会话通过 settings.skillOverrides 下发已解析 Skill 模式并保留原生 Skill 关闭', async () => {
+  spec.resources.skills = [
+    { name: 'demo', id: 'demo', dir: root, source: 'project', mode: 'on' },
+    { name: 'manual', id: 'manual', dir: root, source: 'project', mode: 'user-invocable-only' },
+  ];
+  ctx.host.api = vi.fn(async () => ({ url: 'http://127.0.0.1:19001', token: 'fixture-only' }));
+  const session = await start();
+  const args = cli.processes[0].args;
+  expect(args).toContain('--disable-slash-commands');
+  const index = args.indexOf('--settings');
+  expect(index).toBeGreaterThan(-1);
+  const settings = JSON.parse(args[index + 1]!) as Json;
+  expect(settings.skillOverrides).toEqual({ demo: 'on', manual: 'user-invocable-only' });
+  expect(settings.permissions).toBeDefined();
+  await session.close();
+});
+
+it('协议中的未知用量保留 null，子代理独立归因，错误不带原文', () => {
+  expect(usageFrom({ requestId: 'r', parent_tool_use_id: 'p', message: { usage: { output_tokens: 6 } } }, false))
+    .toMatchObject({ requestId: 'r', scope: 'subagent', input: null, output: 6, cacheRead: null });
+  expect(quotaFrom({ rate_limits_available: false })).toBeNull();
+  expect(failure({ result: '401 sensitive' })).toMatchObject({ code: 'AUTH_REQUIRED', message: 'Claude 账号需要重新登录' });
+});
