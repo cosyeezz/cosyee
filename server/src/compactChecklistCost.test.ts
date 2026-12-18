@@ -219,6 +219,16 @@ describe('precompactChecklist 与 cleanCompactFocus', () => {
     const empty = precompactChecklist([]);
     expect(empty).toContain('【压缩前清单】');
     expect(empty).toContain('当前纪要：无');
+    expect(empty).toContain('用户的要求和选择');
+    expect(empty).toContain('否决的方案及理由');
+    expect(empty).toContain('拿到的 id');
+    expect(empty).toContain('实测结论');
+    expect(empty).toContain('仍未解决的问题');
+    expect(empty).toContain('进度类（某步完成、某任务在跑）');
+    expect(empty).toContain('已结束任务的中间状态');
+    expect(empty).toContain('被后来决定取代的旧条目（合并为最新一条）');
+    expect(empty).toContain('一条只讲一件事，脱离对话也能看懂');
+    expect(empty).toContain('旧版本会自动归档');
 
     const withItems = precompactChecklist([
       { text: '用 npm 不用 pnpm', at: 1 },
@@ -355,7 +365,7 @@ describe('Runner：压缩前清单单周期一次 + PreCompact hook', () => {
     expect(lastMcpReplyText(writes, 'rc_4')).toContain('【压缩前清单】');
   });
 
-  it('PreCompact(auto)：未到放行线一直拦、清单 note 只写一次，到放行线后放行，compact_boundary 清标记并移除未送达 note', async () => {
+  it('PreCompact(auto)：用量无进展时有界拦截、清单 note 只写一次，到放行线后放行，compact_boundary 清标记并移除未送达 note', async () => {
     const h = makeHarness();
     const r = await h.startIdle();
     const writes = h.writesBySession.get(SID)!;
@@ -375,13 +385,13 @@ describe('Runner：压缩前清单单周期一次 + PreCompact hook', () => {
     const notes1 = mgr.promptStore.read(SID).notes as string[];
     expect(notes1.some((n) => n.includes('【压缩前清单】') && n.includes('上下文已到压缩线'))).toBe(true);
 
-    // CLI 下一次请求模型前会再次触发：仍拦住，但不重复下发清单
+    // CLI 没有产生新用量时只再拦一次，随后放行原生压缩，避免 hook 无限重试
     r.handleMessage({
       type: 'control_request',
       request_id: 'pc_2',
       request: { subtype: 'hook_callback', callback_id: 'pre-compact', input: {} },
     });
-    expect(lastHookReply(writes, 'pc_2')).toEqual({ decision: 'block', reason: 'host will compact after checklist' });
+    expect(lastHookReply(writes, 'pc_2')).toEqual({});
     expect((mgr.promptStore.read(SID).notes as string[]).filter((n) => n.includes('上下文已到压缩线'))).toHaveLength(1);
 
     // 同周期涨过放行线：放行，由 CLI 自动压缩

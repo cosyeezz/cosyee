@@ -9,6 +9,7 @@ import {
   codexMcpConfig,
   mcpServersFor,
   readMainMcpServers,
+  resolveMcpCommand,
   type SyncedMcp,
 } from './delegate/mcpSync.js';
 
@@ -34,6 +35,14 @@ afterEach(() => {
 });
 
 const write = (p: string, v: unknown) => fs.writeFileSync(p, JSON.stringify(v), 'utf8');
+
+function makeExecutable(dir: string, name: string, mode = 0o755): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, '#!/bin/sh\n');
+  fs.chmodSync(file, mode);
+  return file;
+}
 
 describe('readMainMcpServers', () => {
   it('合并用户 / .mcp.json / 项目本地（后者优先），去掉停用的，解析 stdio 与 http / sse，展开 ${VAR}', () => {
@@ -62,6 +71,52 @@ describe('readMainMcpServers', () => {
 
   it('配置不存在时返回空', () => {
     expect(readMainMcpServers({ cwd, accountDir: configDir })).toEqual([]);
+  });
+
+  it('.mcp.json 里的裸命令按 env.PATH 解析成绝对路径', () => {
+    const bin = path.join(tmp, 'bin-flow');
+    const tool = makeExecutable(bin, 'flow-tool');
+    write(path.join(cwd, '.mcp.json'), { mcpServers: { bare: { command: 'flow-tool' } } });
+    expect(readMainMcpServers({ cwd, accountDir: configDir, env: { PATH: bin } })).toEqual([
+      { name: 'bare', type: 'stdio', command: tool, args: [], env: {} },
+    ]);
+  });
+});
+
+describe('resolveMcpCommand', () => {
+  it('PATH 里的可执行文件解析为绝对路径', () => {
+    const bin = path.join(tmp, 'bin');
+    const tool = makeExecutable(bin, 'mytool');
+    const env = { PATH: `${path.join(tmp, 'missing')}${path.delimiter}${bin}` };
+    expect(resolveMcpCommand('mytool', cwd, env)).toBe(tool);
+  });
+
+  it('已是绝对路径的保持不变', () => {
+    const abs = path.join(tmp, 'bin', 'node');
+    expect(resolveMcpCommand(abs, cwd, { PATH: path.join(tmp, 'bin') })).toBe(abs);
+  });
+
+  it('./x 按 cwd 解析', () => {
+    expect(resolveMcpCommand('./x', cwd, {})).toBe(path.join(cwd, 'x'));
+  });
+
+  it('找不到的命令保持原值', () => {
+    expect(resolveMcpCommand('no-such-cmd', cwd, { PATH: tmp })).toBe('no-such-cmd');
+    expect(resolveMcpCommand('no-such-cmd', cwd, {})).toBe('no-such-cmd');
+  });
+
+  it.skipIf(process.platform === 'win32')('没有执行权限的文件被跳过', () => {
+    const bin = path.join(tmp, 'bin-noexec');
+    makeExecutable(bin, 'plain', 0o644);
+    expect(resolveMcpCommand('plain', cwd, { PATH: bin })).toBe('plain');
+  });
+
+  it('win32 按 PATHEXT 命中 .cmd', () => {
+    const bin = path.join(tmp, 'winbin');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'mytool.cmd'), '@echo off\r\n');
+    const got = resolveMcpCommand('mytool', cwd, { PATH: bin, PATHEXT: '.EXE;.cmd' }, 'win32');
+    expect(got).toBe(path.win32.join(bin, 'mytool.cmd'));
   });
 });
 

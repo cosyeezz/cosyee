@@ -29,7 +29,7 @@ export function useDecisionsSync(args: {
     return socket.on((m) => {
       if (m.t !== 'decisions') return;
       if (peekDecisions(m.sessionId) === null && m.sessionId !== selKey) return;
-      setDecisions(m.sessionId, m.items);
+      setDecisions(m.sessionId, m.items, m.archived);
     });
   }, [selKey]);
 

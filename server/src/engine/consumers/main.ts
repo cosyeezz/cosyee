@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   applyEngineEvent, createEngineSessionState, type AccountRef, type BrowserCard, type ConfigureSession,
   type DelegateJobInfo, type EngineError, type EngineEvent, type EngineMessage, type EngineSessionInfo,
-  type ServerMsg, type StopInfo, type VaultCard,
+  type ServerMsg, type StopInfo, type StopResetAction, type VaultCard,
 } from '@cosyee/shared';
 import {
   MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, transientRetryDelay,
@@ -26,7 +26,7 @@ export interface MainOptions extends CardOptions {
   saveStop?: (stop: StopInfo | null) => void;
   suggestAccount?: (from: AccountRef) => StopInfo['suggest'];
   onInterrupt?: () => void;
-  onReset?: (action: 'switch' | 'handoff', stop: StopInfo) => Promise<void>;
+  onReset?: (action: Exclude<StopResetAction, 'retry'>, stop: StopInfo) => Promise<void>;
 }
 
 export function stopInfo(

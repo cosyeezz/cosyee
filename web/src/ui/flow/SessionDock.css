@@ -1,6 +1,9 @@
 /* 会话级活动区（放在会话流末尾，跟着内容一起滚动）：无外框，高度随内容。 */
 
 .cz-dock {
+  /* 吸顶行离滚动区顶部的距离（主会话流里让出顶栏）；第二层吸顶行再加标题行高度 */
+  --dock-sticky-top: 0px;
+  --dock-head-h: 24px;
   min-width: 0;
 }
 
@@ -17,10 +20,20 @@
   cursor: pointer;
 }
 :root[data-input="keyboard"] .cz-dock__head:focus-visible { outline: none; background: var(--focus-fill); border-radius: var(--r-sm); }
+/* 展开时标题行吸顶：不透明底遮住滚动内容，底边线表示下面还有内容 */
+.cz-dock__head.is-sticky {
+  position: sticky;
+  top: var(--dock-sticky-top);
+  z-index: 3;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+:root[data-input="keyboard"] .cz-dock__head.is-sticky:focus-visible { background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
 .cz-dock__head > svg { flex: none; }
 .cz-dock__label { min-width: 0; line-height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .cz-dock > .cz-flow__agents { padding: var(--sp-1) 0; }
 @media (pointer: coarse) {
+  .cz-dock { --dock-head-h: 36px; }
   .cz-dock__head { min-height: 36px; }
   .cz-dock > .cz-flow__agents { padding: 0; }
 }

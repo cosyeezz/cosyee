@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Json } from '../../transcript.js';
+import { DecisionStore } from '../../claude/decisionStore.js';
 import { engineRpc } from '../kit/mcpBridge.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { createPiEngine, piCanonicalToolOrder, type PiEngine } from './index.js';
@@ -12,6 +13,7 @@ import { createPiEngine, piCanonicalToolOrder, type PiEngine } from './index.js'
 const config = { model: 'test/one', effort: 'low' } as const;
 let cwd: string;
 let engine: PiEngine;
+let decisionStore: DecisionStore;
 let events: Json[];
 let lifecycle: EventEmitter;
 const stopped = vi.fn();
@@ -21,8 +23,9 @@ const context = vi.fn();
 
 function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[]) {
   const signals = lifecycle = new EventEmitter();
+  decisionStore = new DecisionStore(cwd);
   return createPiEngine({
-    sessionId: 'pi-test', cwd, config, isNew,
+    sessionId: 'pi-test', cwd, config, isNew, decisionStore,
     ...(deny ? { flagSettings: () => ({ permissions: { deny } }) } : {}),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
@@ -173,6 +176,18 @@ it('宿主压缩命令走 compact RPC 并结束回合', async () => {
   engine.send('/compact focus', config);
   await idle();
   expect(ended).toHaveBeenCalledWith(expect.objectContaining({ ok: true, compactedInTurn: true }));
+});
+
+it('压缩指令与压缩后注入的纪要包含归档路径', async () => {
+  expect(decisionStore.append('pi-test', '旧结论', 100).ok).toBe(true);
+  expect(decisionStore.replaceAll('pi-test', '- 新结论', 200).ok).toBe(true);
+  const archive = decisionStore.archivePath('pi-test');
+  const hint = `整理前的完整纪要已归档在 ${archive}，确认缺信息时可读取。`;
+  expect(engine.instructions()).toContain('- 新结论');
+  expect(engine.instructions()).toContain(hint);
+  await engine.compact('keep');
+  const notes = engine.takePendingNotes();
+  expect(notes.some((n) => n.includes('- 新结论') && n.includes(hint))).toBe(true);
 });
 
 it('get_context_usage 声明能力、上报真实用量并兜底缺失值', async () => {

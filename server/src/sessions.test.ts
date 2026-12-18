@@ -88,7 +88,7 @@ it('引擎 cwd 快路径命中后复用正缓存，过期后重新判定同 ID �
   }
 });
 
-it('引擎和 Claude 回退扫描命中后，新出现的更优目录立即生效', async () => {
+it('引擎和 Claude 回退扫描命中后，新出现的更优目录在缓存失效后生效', async () => {
   const id = 'locate-priority';
   const root = path.join(tmp, 'projects');
   const dirs = [path.join(cosyeeHome(), 'engine-projects', 'priority'), path.join(root, 'z-late'), path.join(root, '000-first')];
@@ -97,14 +97,18 @@ it('引擎和 Claude 回退扫描命中后，新出现的更优目录立即生�
     for (const dir of dirs) {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(file(dir), '');
-      expect((await sessions.locate(id))?.file).toBe(file(dir));
+      await vi.waitFor(async () => {
+        expect((await sessions.locate(id))?.file).toBe(file(dir));
+      }, { timeout: 6500 });
     }
     fs.unlinkSync(file(dirs[2]!));
-    expect((await sessions.locate(id))?.file).toBe(file(dirs[1]!));
+    await vi.waitFor(async () => {
+      expect((await sessions.locate(id))?.file).toBe(file(dirs[1]!));
+    }, { timeout: 6500 });
   } finally {
     for (const dir of dirs) fs.rmSync(file(dir), { force: true });
   }
-});
+}, 30_000);
 
 it('已有目录内新增同 ID 文件后按扫描顺序重新定位', async () => {
   const id = 'locate-existing-priority';

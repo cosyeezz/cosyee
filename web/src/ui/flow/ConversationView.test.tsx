@@ -62,6 +62,27 @@ const interruptedStop: StopInfo = {
 };
 
 describe('ConversationView：StopNotice 与重启中断展示', () => {
+  it('最后一轮的额度卡显示已保存的压缩模型并透传立即执行目标', async () => {
+    const target = { account: 'backup', model: 'sonnet' };
+    const onCompactNow = vi.fn();
+    const stop: StopInfo = {
+      kind: 'rate_limit', state: 'waiting', attempts: 0, reason: 'limit', at: Date.now(),
+      retryAt: Date.now() + 60_000, onReset: 'compact', onResetCompact: target,
+    };
+    await mount({
+      turns: [makeTurn('t1'), makeTurn('t2', { status: 'error' })], stop, onCompactNow,
+      stopHandoff: {
+        onOpen: vi.fn(), onRunNow: vi.fn(), onResetAction: vi.fn(),
+        compactChoices: [{ target, label: '备用 · Sonnet' }],
+      },
+    });
+    expect(host!.querySelectorAll('.cz-flow__stop')).toHaveLength(1);
+    const item = host!.querySelector('[data-turn-id="t2"]')!;
+    expect(item.querySelector('[aria-label="压缩模型"]')?.textContent).toBe('备用 · Sonnet');
+    await act(async () => item.querySelector<HTMLButtonElement>('.cz-flow__stop-btn--primary')!.click());
+    expect(onCompactNow).toHaveBeenCalledWith(target);
+  });
+
   it('最后一轮 done + interrupted stop：显示提示条与重试按钮，且该轮按「已中断」展示（不改原对象）', async () => {
     const prevTurn = makeTurn('t1', { status: 'done', answer: '上一轮回答' });
     const lastTurn = makeTurn('t2', { status: 'done', answer: '' });

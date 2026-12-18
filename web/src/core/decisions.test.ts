@@ -4,7 +4,8 @@ import type { Decision } from '@cosyee/shared';
 import { api } from './api';
 import {
   clearDecisions, decisionTitle, DECISIONS_CACHE_MAX, dropDecisions, ensureDecisions,
-  hasDecisions, peekDecisions, setActiveDecisionSession, setDecisions,
+  hasDecisions, peekDecisionArchived, peekDecisions, refreshDecisions, setActiveDecisionSession,
+  setDecisionArchived, setDecisions,
 } from './decisions';
 
 const d = (n: number, over: Partial<Decision> = {}): Decision => ({
@@ -54,17 +55,68 @@ describe('core/decisions 缓存', () => {
     expect(hasDecisions('b')).toBe(false);
   });
 
+  it('归档计数可随列表写入、单独更新，省略参数时保留；未加载时暂存不建空缓存', () => {
+    setDecisionArchived('s', 2);
+    expect(peekDecisionArchived('s')).toBe(2);
+    expect(hasDecisions('s')).toBe(false);
+
+    const a = [d(1)];
+    expect(setDecisions('s', a)).toBe(a);
+    expect(hasDecisions('s')).toBe(true);
+    expect(peekDecisionArchived('s')).toBe(2);
+
+    // 列表变了但未传归档计数：保留旧值；显式传则覆盖
+    setDecisions('s', [d(2)]);
+    expect(peekDecisionArchived('s')).toBe(2);
+    setDecisions('s', [d(2)], 5);
+    expect(peekDecisionArchived('s')).toBe(5);
+
+    setDecisionArchived('s', 3);
+    expect(peekDecisionArchived('s')).toBe(3);
+    setDecisions('s', [d(2)]);
+    expect(peekDecisionArchived('s')).toBe(3);
+
+    clearDecisions();
+    expect(peekDecisionArchived('s')).toBe(0);
+  });
+
   it('ensureDecisions 已有缓存不发请求，并发只请求一次', async () => {
     const spy = vi.spyOn(api, 'decisions').mockResolvedValue({ items: [d(1)] });
+    const archiveSpy = vi.spyOn(api, 'decisionArchive').mockResolvedValue({ archivedCount: 2, versions: [] });
     setDecisions('cached', [d(9)]);
     await ensureDecisions('cached');
     expect(spy).not.toHaveBeenCalled();
+    expect(archiveSpy).not.toHaveBeenCalled();
 
     await Promise.all([ensureDecisions('fresh'), ensureDecisions('fresh')]);
     expect(spy).toHaveBeenCalledTimes(1);
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(archiveSpy).toHaveBeenCalledWith('fresh');
     expect(peekDecisions('fresh')).toHaveLength(1);
+    expect(peekDecisionArchived('fresh')).toBe(2);
     await ensureDecisions('fresh');
     expect(spy).toHaveBeenCalledTimes(1);
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshDecisions 强制更新纪要与归档计数；归档接口失败时仍写入纪要', async () => {
+    vi.spyOn(api, 'decisions')
+      .mockResolvedValueOnce({ items: [d(1)] })
+      .mockResolvedValueOnce({ items: [d(1), d(2)] });
+    vi.spyOn(api, 'decisionArchive')
+      .mockResolvedValueOnce({ archivedCount: 0, versions: [] })
+      .mockResolvedValueOnce({ archivedCount: 4, versions: [] });
+    await refreshDecisions('r');
+    expect(peekDecisionArchived('r')).toBe(0);
+    await refreshDecisions('r');
+    expect(peekDecisions('r')).toHaveLength(2);
+    expect(peekDecisionArchived('r')).toBe(4);
+
+    vi.spyOn(api, 'decisions').mockResolvedValue({ items: [d(3)] });
+    vi.spyOn(api, 'decisionArchive').mockRejectedValue(new Error('boom'));
+    await ensureDecisions('fail');
+    expect(peekDecisions('fail')).toHaveLength(1);
+    expect(peekDecisionArchived('fail')).toBe(0);
   });
 });
 

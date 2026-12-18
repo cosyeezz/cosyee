@@ -618,6 +618,60 @@
 .cz-flow__agent-row > :is(svg, .icon) { flex: none; }
 .cz-flow__agent-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); }
 .cz-flow__agent-row:hover .cz-flow__agent-title { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--text-3); }
+/* 已结束子代理汇总行：与普通行同样的尺寸 / hover / 焦点，计数小字等宽数字，⚠ 用错误红色 */
+.cz-flow__agents-fold {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 28px;
+  margin-left: calc(-1 * var(--sp-1));
+  padding: 0 var(--sp-1);
+  background: none;
+  border: 0;
+  border-radius: var(--r-sm);
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cz-flow__agents-fold:hover { background: var(--bg-hover); }
+:root[data-input="keyboard"] .cz-flow__agents-fold:focus-visible { outline: none; background: var(--focus-fill); }
+.cz-flow__agents-fold-label { flex: none; color: var(--text-2); white-space: nowrap; }
+.cz-flow__agents-fold:hover .cz-flow__agents-fold-label {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--text-3);
+}
+.cz-flow__agents-fold-counts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cz-flow__agents-fold-counts::before { content: '·'; margin: 0 5px; opacity: .7; }
+.cz-flow__agents-fold-count { display: inline-flex; align-items: center; gap: 3px; }
+.cz-flow__agents-fold-count + .cz-flow__agents-fold-count::before { content: '·'; margin: 0 5px; opacity: .7; }
+.cz-flow__agents-fold-count--error { color: var(--tk-err); }
+.cz-flow__agents-fold-count > :is(svg, .icon) { flex: none; }
+.cz-flow__agents-fold > .cz-flow__chev { flex: none; margin-left: auto; }
+/* 展开时「已结束 N」汇总行吸在面板标题行下面，两层依次叠放 */
+.cz-flow__agents-fold-item.is-sticky {
+  position: sticky;
+  top: calc(var(--dock-sticky-top, 0px) + var(--dock-head-h, 24px));
+  z-index: 2;
+  /* 背景和底边线铺到 dock 左缘（列表缩进 = 9px margin + 2px 引导线 + 12px 内边距），文字仍在原处 */
+  margin-left: calc(-9px - 2px - var(--sp-3));
+  padding-left: calc(9px + 2px + var(--sp-3));
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
 /* ---------- 技能 / MCP 面板（复用子代理面板外观） ---------- */
 .cz-flow__pitem-row { cursor: pointer; }
 .cz-flow__mcp-row { cursor: default; flex-wrap: wrap; }
@@ -1049,7 +1103,8 @@ button.cz-flow__diagram { cursor: zoom-in; }
 .cz-flow__stop.is-waiting {
   border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
 }
-.cz-flow__stop.is-retrying {
+.cz-flow__stop.is-retrying,
+.cz-flow__stop.is-compacting {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
 }
 .cz-flow__stop.is-gave_up,
@@ -1066,7 +1121,8 @@ button.cz-flow__diagram { cursor: zoom-in; }
 .cz-flow__stop.is-waiting .cz-flow__stop-dot {
   background: var(--warn);
 }
-.cz-flow__stop.is-retrying .cz-flow__stop-dot {
+.cz-flow__stop.is-retrying .cz-flow__stop-dot,
+.cz-flow__stop.is-compacting .cz-flow__stop-dot {
   background: var(--accent);
   animation: cz-flow-compact-pulse 1.4s var(--ease) infinite;
 }
@@ -1190,13 +1246,14 @@ button.cz-flow__diagram { cursor: zoom-in; }
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.cz-flow__stop-sub--error { color: var(--danger); }
+.cz-flow__stop-sub--error { color: var(--danger); white-space: normal; overflow-wrap: anywhere; }
 .cz-flow__stop-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* ---------- 切换执行账号的等待提示条（AccountSwitchNotice，复用停止提示条外观） ---------- */
 .cz-flow__stop.is-switching { border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
 .cz-flow__stop.is-switching .cz-flow__stop-dot { background: var(--accent); animation: cz-flow-compact-pulse 1.4s var(--ease) infinite; }
 .cz-flow__stop.is-switch-failed { border-color: color-mix(in srgb, var(--danger) 32%, var(--border)); }
+:root[data-motion="reduce"] .cz-flow__stop.is-compacting .cz-flow__stop-dot,
 :root[data-motion="reduce"] .cz-flow__stop.is-switching .cz-flow__stop-dot { animation: none; }
 
 .cz-flow__compression {

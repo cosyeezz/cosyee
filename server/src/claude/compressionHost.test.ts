@@ -81,3 +81,38 @@ describe.each(['claude', 'agy', 'pi', 'codex'])('%s 宿主压缩契约', engine 
     expect(host.snapshot(id)).toBeUndefined();
   });
 });
+
+it('压缩长期没有完成边界时中断回合并保留超时原因', () => {
+  vi.useFakeTimers();
+  try {
+    const advisor = new CompactAdvisor({ now: () => 1000, limits: () => ({ window: 200000, autoAt: null }) });
+    const interrupt = vi.fn();
+    const publish = vi.fn();
+    const host = new CompressionHost({
+      now: () => 1000,
+      advisor: () => advisor,
+      decisions: () => [],
+      publish,
+      interrupt,
+      compactTimeoutMs: 100,
+    });
+    host.advisors.set(id, advisor);
+    const flow: CompactFlow = {
+      origin: 'request', stage: 'compact', held: [], startedAt: 1000, cwd: '.',
+      config: { model: 'sonnet', effort: 'medium' },
+    };
+
+    host.begin(id, flow);
+    vi.advanceTimersByTime(99);
+    expect(interrupt).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(interrupt).toHaveBeenCalledWith(id);
+    expect(host.snapshot(id)).toMatchObject({ phase: 'compact', error: '压缩超时' });
+
+    const outcome = host.endStage(id, flow, { ...ok, interrupted: true }, true);
+    expect(outcome).toEqual({ command: null, resume: false });
+    expect(host.snapshot(id)).toMatchObject({ phase: 'failed', error: '压缩超时' });
+  } finally {
+    vi.useRealTimers();
+  }
+});

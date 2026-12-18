@@ -105,7 +105,83 @@ describe('SessionDock：进行中展开，交付后收起', () => {
     render(<SessionDock turns={[done]} sessionKey="s2" />);
     expect(isOpen('.cz-flow__mcp')).toBe(false);
   });
+
+  it('子代理汇总行展开状态在同一会话内保留，切换 sessionKey 复位', () => {
+    const runs = ['a', 'b', 'c', 'd'].map((id) => mkRun(id));
+    const turns = [mkTurn({ id: 't1', status: 'running', subagents: runs })];
+    const fold = () => host!.querySelector<HTMLButtonElement>('.cz-flow__agents-fold')!;
+    render(<SessionDock turns={turns} sessionKey="s1" />);
+    expect(fold().getAttribute('aria-expanded')).toBe('false');
+    act(() => fold().click());
+    expect(fold().getAttribute('aria-expanded')).toBe('true');
+
+    render(<SessionDock turns={turns} sessionKey="s1" />);
+    expect(fold().getAttribute('aria-expanded')).toBe('true');
+    render(<SessionDock turns={turns} sessionKey="s2" />);
+    expect(fold().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('展开的面板标题行带吸顶类，收起后去掉', () => {
+    const turns = [mkTurn({ id: 't1', status: 'running', skills: [skill('k1', 'verify')] })];
+    render(<SessionDock turns={turns} sessionKey="s1" />);
+    expect(head('.cz-flow__skills').classList.contains('is-sticky')).toBe(true);
+    tap('.cz-flow__skills');
+    expect(head('.cz-flow__skills').classList.contains('is-sticky')).toBe(false);
+  });
+
+  it('吸顶状态下收起面板会修正滚动位置，停在标题行', () => {
+    const turns = [mkTurn({ id: 't1', status: 'running', skills: [skill('k1', 'verify')] })];
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <SessionDock turns={turns} sessionKey="s1" />
+      </div>,
+    );
+    const scroller = host!.querySelector<HTMLDivElement>('[data-testid="scroller"]')!;
+    const h = head('.cz-flow__skills');
+    scroller.getBoundingClientRect = () => domRect(100, 400);
+    h.style.position = 'sticky';
+    h.style.top = '0px';
+    scroller.scrollTop = 1200;
+    const naturalTop = 200;
+    h.getBoundingClientRect = () => domRect(h.classList.contains('is-sticky') ? 100 : 100 + naturalTop - scroller.scrollTop);
+
+    tap('.cz-flow__skills');
+    expect(scroller.scrollTop).toBe(200);
+  });
+
+  it('没有吸顶（原位可见）时收起面板不改滚动位置', () => {
+    const turns = [mkTurn({ id: 't1', status: 'running', skills: [skill('k1', 'verify')] })];
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <SessionDock turns={turns} sessionKey="s1" />
+      </div>,
+    );
+    const scroller = host!.querySelector<HTMLDivElement>('[data-testid="scroller"]')!;
+    const h = head('.cz-flow__skills');
+    scroller.getBoundingClientRect = () => domRect(100, 400);
+    h.style.position = 'sticky';
+    h.style.top = '0px';
+    scroller.scrollTop = 1200;
+    h.getBoundingClientRect = () => domRect(h.classList.contains('is-sticky') ? 400 : 700);
+
+    tap('.cz-flow__skills');
+    expect(scroller.scrollTop).toBe(1200);
+  });
 });
+
+function domRect(top: number, height = 0): DOMRect {
+  return {
+    x: 0,
+    y: top,
+    top,
+    left: 0,
+    right: 300,
+    bottom: top + height,
+    width: 300,
+    height,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
 
 describe('SessionDock', () => {
   it('三类都没有数据时返回 null', () => {
@@ -186,8 +262,8 @@ describe('SessionDock', () => {
     expect(host!.querySelector('.cz-flow__skills .cz-flow__agents-head')!.textContent).toBe('正在加载技能 … 共 2 个');
     expect(host!.querySelector('.cz-flow__mcp .cz-flow__agents-head')!.textContent).toBe('调用了 2 个 MCP 服务');
     expect([...host!.querySelectorAll('.cz-flow__agent-item .cz-flow__agent-title')].map((el) => el.textContent)).toEqual([
-      '子代理 a',
       '子代理 b',
+      '子代理 a',
     ]);
     expect([...host!.querySelectorAll('.cz-flow__skills .cz-flow__pitem-row')].map((el) => el.textContent)).toEqual([
       expect.stringContaining('impeccable'),

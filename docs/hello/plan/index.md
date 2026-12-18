@@ -1,2 +1,2 @@
 - 模型主动进入计划模式：EnterPlanMode 直接放行切 plan、模式同步（含 CLI status 兜底同步、订阅快照补发 mode）与交接提示注入 → enter-plan.md
-- 意图识别、划词回复暂停、纪要（嵌套列表、标题合并）与计划卡倒计时：confirm_intent、record_decision、DecisionStore、prompt.hold、prompt.retime 操作条改时长与自动通过 → intent-and-decisions.md
+- 意图识别、划词回复暂停、纪要（嵌套列表、标题合并、归档与防误删）与计划卡倒计时：confirm_intent、record_decision、DecisionStore、prompt.hold、prompt.retime 操作条改时长与自动通过 → intent-and-decisions.md

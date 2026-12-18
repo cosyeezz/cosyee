@@ -1,20 +1,30 @@
 // 出错轮下方的停止提示条：显示自动重试倒计时 / 进行态 / 失败或停止原因。
-// 能交接时（传了 onHandoff + onHandoffNow）额度等待与已停止用同一套操作：下拉选「重试 / 切换账号执行 / 整理到新会话执行」+「立即执行」，
+// 能交接时（传了 onHandoff + onHandoffNow）用下拉选动作 +「立即执行」，额度等待时还可借其它账号压缩。
 // 选整理到新会话执行时多出「设置」（打开交接设置）；额度等待倒计时时下拉前写「到点后」，到点由服务端按所选执行，不弹框。
-import { memo, useEffect, useState } from 'react';
-import type { StopInfo } from '@cosyee/shared';
+import { memo, useEffect, useMemo, useState } from 'react';
+import type { CompactTarget, StopInfo, StopResetAction } from '@cosyee/shared';
 import { formatCountdown } from './format';
 import { Select } from '../kit';
 import './flow.css';
 
 /** 额度重置到点后的动作 */
-export type ResetAction = 'retry' | 'handoff' | 'switch';
+export type ResetAction = StopResetAction;
 
 export const RESET_ACTION_LABELS: Record<ResetAction, string> = {
   retry: '自动重试',
   switch: '切换账号执行',
   handoff: '整理到新会话执行',
+  compact: '压缩后继续执行',
 };
+
+export interface CompactChoice {
+  target: CompactTarget;
+  label: string;
+}
+
+function compactValue({ account, model }: CompactTarget) {
+  return JSON.stringify([account, model]);
+}
 
 export interface StopNoticeProps {
   stop: StopInfo;
@@ -26,8 +36,10 @@ export interface StopNoticeProps {
   onHandoffNow?: () => Promise<void> | void;
   /** 打开切换账号框（传了才在下拉里出现「切换账号执行」） */
   onSwitchNow?: () => void;
+  compactChoices?: readonly CompactChoice[];
+  onCompactNow?: (target: CompactTarget) => void;
   /** 额度等待中改「到点后」的动作；不传时不显示下拉。返回的 Promise 失败时下拉退回原值 */
-  onResetAction?: (action: ResetAction) => Promise<void> | void;
+  onResetAction?: (action: ResetAction, compact?: CompactTarget) => Promise<void> | void;
   /** 选「整理到新会话执行」时下方的说明小字，如「整理 工作账号·Opus → 新会话 工作账号·Sonnet」 */
   handoffSummary?: string | null;
   /** 选「切换账号执行」时下方的说明小字，如「切换 个人 Pro·Sonnet 4.6」 */
@@ -41,7 +53,7 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
+export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactChoices, onCompactNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
   const needsTick = now === undefined && stop.state === 'waiting' && stop.retryAt != null;
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -51,32 +63,21 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
     return () => window.clearInterval(timer);
   }, [needsTick, stop.retryAt]);
 
-  // 「到点后」下拉：改动先本地生效，服务端随 stop 更新广播回来后以 stop.onReset 为准
-  const serverAction: ResetAction = stop.onReset ?? 'retry';
-  const [action, setAction] = useState<ResetAction>(serverAction);
-  useEffect(() => setAction(serverAction), [serverAction]);
-  const changeAction = (next: ResetAction) => {
-    setAction(next);
-    try {
-      const r = onResetAction?.(next);
-      if (r && typeof r.then === 'function') r.catch(() => setAction(serverAction));
-    } catch {
-      setAction(serverAction);
-    }
-  };
-
   const curNow = now ?? tick;
   const rawReason = stop.reason.trim();
   const reasonLine = singleLine(rawReason);
   // 能交接时的统一操作：下拉 +「立即执行」+（选整理时）「设置」
-  const pick = !!onHandoff && !!onHandoffNow && stop.state !== 'retrying';
+  const inProgress = stop.state === 'retrying' || stop.state === 'compacting';
+  const pick = !!onHandoff && !!onHandoffNow && !inProgress;
   // 额度等待且知道重置时刻：倒计时写「后重置」，下拉前写「到点后」，所选动作存到服务端
   const resetPick = pick && stop.state === 'waiting' && stop.kind === 'rate_limit' && stop.retryAt != null && !!onResetAction;
 
   let text = '';
   let title: string | undefined;
 
-  if (stop.state === 'retrying') {
+  if (stop.state === 'compacting') {
+    text = '正在压缩并切回原账号…';
+  } else if (stop.state === 'retrying') {
     if (stop.kind === 'rate_limit') {
       text = '已达额度上限 · 正在自动重试';
     } else {
@@ -109,24 +110,50 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
     title = rawReason || text;
   }
 
-  // 不在「到点后」时下拉只在本地生效
-  const [localAction, setLocalAction] = useState<ResetAction>('retry');
-  const cur: ResetAction = resetPick ? action : localAction;
-  const canSwitch = !!onSwitchNow;
-  // 手动选「切换账号执行」：选中即打开切换账号框（到点场景只记动作，到点由服务端自动切）
-  const setLocal = (next: ResetAction) => {
-    setLocalAction(next);
-    if (next === 'switch') onSwitchNow?.();
+  // 动作和目标一起预选、一起回退。新 stop 广播到达后，直接以服务端记录为准。
+  const [edit, setEdit] = useState<{ stop: StopInfo; action: ResetAction; target?: CompactTarget }>();
+  const local = edit?.stop === stop ? edit : undefined;
+  const cur = local?.action ?? (resetPick ? stop.onReset ?? 'retry' : 'retry');
+  const target = local ? local.target : stop.onResetCompact;
+  const compactOptions = useMemo(() => compactChoices?.map(c => ({ ...c, value: compactValue(c.target) })) ?? [], [compactChoices]);
+  // 已保存的目标可能尚未加载或已失效，不能静默换成另一个账号。
+  const selected = target && compactOptions.find(o => o.target.account === target.account && o.target.model === target.model);
+  const [saving, setSaving] = useState(false);
+  const [runBusy, setRunBusy] = useState(false);
+  const [error, setError] = useState(stop.error);
+  useEffect(() => setError(stop.error), [stop.error, stop.at, stop.state]);
+  const changeAction = async (action: ResetAction, target?: CompactTarget) => {
+    if (action === 'compact' && !target) {
+      setError('请选择可用的压缩模型');
+      return;
+    }
+    setError(undefined);
+    setEdit({ stop, action, target });
+    if (!resetPick) {
+      if (action === 'switch') onSwitchNow?.();
+      return;
+    }
+    setSaving(true);
+    try {
+      await (target ? onResetAction(action, target) : onResetAction(action));
+    } catch {
+      setEdit(undefined);
+    } finally {
+      setSaving(false);
+    }
   };
-  const pickAction = resetPick ? changeAction : setLocal;
   const options = [
     { value: 'retry' as const, label: resetPick ? RESET_ACTION_LABELS.retry : '重试' },
-    ...(canSwitch ? [{ value: 'switch' as const, label: RESET_ACTION_LABELS.switch }] : []),
+    ...(onSwitchNow ? [{ value: 'switch' as const, label: RESET_ACTION_LABELS.switch }] : []),
     { value: 'handoff' as const, label: RESET_ACTION_LABELS.handoff },
+    ...(resetPick && compactOptions.length ? [{ value: 'compact' as const, label: RESET_ACTION_LABELS.compact }] : []),
   ];
-  const [runBusy, setRunBusy] = useState(false);
-  const [runError, setRunError] = useState<string | null>(null);
   const runNow = async () => {
+    if (cur === 'compact') {
+      if (!selected) setError('请选择可用的压缩模型');
+      else onCompactNow?.(selected.target);
+      return;
+    }
     if (cur === 'retry') {
       onRetryNow?.();
       return;
@@ -137,11 +164,10 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
     }
     if (runBusy) return;
     setRunBusy(true);
-    setRunError(null);
     try {
       await onHandoffNow?.();
     } catch (e) {
-      setRunError(e instanceof Error ? e.message : String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setRunBusy(false);
     }
@@ -152,7 +178,7 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
     <div
       className={`cz-flow__stop is-${stop.state}${stop.kind === 'interrupted' ? ' is-interrupted' : ''}${resetPick ? ' has-reset' : ''}`}
       role="status"
-      aria-busy={stop.state === 'retrying' || runBusy || undefined}
+      aria-busy={inProgress || runBusy || saving || undefined}
     >
       <span className="cz-flow__stop-dot" aria-hidden />
       <span className="cz-flow__stop-text" title={title}>
@@ -166,20 +192,36 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
             className="cz-flow__stop-select"
             aria-label={resetPick ? '额度重置到点后' : '接下来怎么做'}
             value={cur}
-            disabled={runBusy}
+            placeholder={RESET_ACTION_LABELS[cur]}
+            disabled={runBusy || saving}
             options={options}
-            onValueChange={pickAction}
+            onValueChange={action => void changeAction(action, action === 'compact' ? compactOptions[0]?.target : undefined)}
           />
         </span>
       )}
-      {stop.state !== 'retrying' && (
-        <span className="cz-flow__stop-actions">
+      {pick && cur === 'compact' && (
+        <span className="cz-flow__stop-reset">
+          <span className="cz-flow__stop-reset-label">压缩模型</span>
+          <Select
+            size="sm"
+            className="cz-flow__stop-select"
+            aria-label="压缩模型"
+            value={selected?.value ?? ''}
+            placeholder={compactOptions.length ? '请选择压缩模型' : '暂无可用模型'}
+            disabled={saving || !compactOptions.length}
+            options={compactOptions}
+            onValueChange={value => void changeAction('compact', compactOptions.find(o => o.value === value)?.target)}
+          />
+        </span>
+      )}
+      {!inProgress && (
+        <span className="cz-flow__stop-actions" onClickCapture={() => setError(undefined)}>
           {pick ? (
             <>
               <button
                 type="button"
                 className="cz-flow__stop-btn cz-flow__stop-btn--primary"
-                disabled={runBusy || (cur === 'retry' && !onRetryNow) || (cur === 'switch' && !onSwitchNow)}
+                disabled={runBusy || saving || (cur === 'retry' && !onRetryNow) || (cur === 'switch' && !onSwitchNow) || (cur === 'compact' && !onCompactNow)}
                 onClick={() => void runNow()}
               >
                 {runBusy ? '正在交接…' : cur === 'switch' && !resetPick ? '切换账号…' : '立即执行'}
@@ -190,7 +232,7 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
                 </button>
               )}
               {stop.state === 'waiting' && onRetryCancel && (
-                <button type="button" className="cz-flow__stop-btn" onClick={onRetryCancel} disabled={runBusy}>
+                <button type="button" className="cz-flow__stop-btn" onClick={onRetryCancel} disabled={runBusy || saving}>
                   取消
                 </button>
               )}
@@ -218,7 +260,7 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
         </span>
       )}
       {subText && <span className="cz-flow__stop-sub">{subText}</span>}
-      {runError && <span className="cz-flow__stop-sub cz-flow__stop-sub--error" role="alert">{runError}</span>}
+      {error && <span className="cz-flow__stop-sub cz-flow__stop-sub--error" role="alert">{error}</span>}
     </div>
   );
 });

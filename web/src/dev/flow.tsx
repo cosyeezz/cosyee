@@ -14,7 +14,7 @@ import { FilesContext, type FilesApi, type ImageOpenRequest } from '../ui/files/
 import { FlowMetaContext, type FlowMeta } from '../ui/flow/flowContext';
 import { FilePreview } from '../ui/files/FilePreview';
 import { ImageViewer } from '../ui/files/ImageViewer';
-import { mockTurns } from '../mock/flow';
+import { manySubagentsTurn, mockTurns } from '../mock/flow';
 import { mockWorkspaces } from '../mock/shell';
 import {
   MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload,
@@ -400,9 +400,15 @@ function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queu
   return { stop, prompt, queue };
 }
 
+function initialTurns(): Turn[] {
+  const many = new URLSearchParams(window.location.search).get('many') === '1';
+  if (!many) return [...mockTurns, PANEL_DEMO];
+  return [...mockTurns.filter((t) => t.id !== 'turn-subagents'), manySubagentsTurn, PANEL_DEMO];
+}
+
 export default function FlowDev() {
   const init = useMemo(initialRecoveryParams, []);
-  const [turns, setTurns] = useState<Turn[]>(() => [...mockTurns, PANEL_DEMO]);
+  const [turns, setTurns] = useState<Turn[]>(initialTurns);
   const [openSub, setOpenSub] = useState<{ turnId: string; toolUseId: string } | null>(null);
   const [stopPreset, setStopPreset] = useState<StopPreset>(init.stop);
   const [stopInfo, setStopInfo] = useState<StopInfo | null>(() => makeStopPreset(init.stop));
@@ -535,7 +541,7 @@ export default function FlowDev() {
   const reset = () => {
     clearTimers();
     setOpenSub(null);
-    setTurns([...mockTurns, PANEL_DEMO]);
+    setTurns(initialTurns());
     setStopPreset('waiting');
     setStopInfo(makeStopPreset('waiting'));
     setPromptPreset('stale-plan');

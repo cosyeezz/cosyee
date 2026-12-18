@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { Decision, Turn } from '@cosyee/shared';
+import { api } from '../../core/api';
 import { clearDecisions, setDecisions } from '../../core/decisions';
 import { SessionDock } from './SessionDock';
 
@@ -17,6 +18,7 @@ afterEach(() => {
   host?.remove();
   root = host = null;
   clearDecisions();
+  vi.restoreAllMocks();
 });
 
 const d = (text: string, at = 1_700_000_000_000): Decision => ({ text, at });
@@ -41,9 +43,10 @@ async function renderDock(opts: {
   sessionKey: string | null;
   turns?: readonly Turn[];
   items?: Decision[];
+  archived?: number;
   onCorrect?: (text: string) => void;
 }) {
-  if (opts.sessionKey && opts.items !== undefined) setDecisions(opts.sessionKey, opts.items);
+  if (opts.sessionKey && opts.items !== undefined) setDecisions(opts.sessionKey, opts.items, opts.archived);
   if (!host) {
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -93,7 +96,7 @@ describe('SessionDock 纪要面板', () => {
     ]);
   });
 
-  it('当前活动轮记录纪要时自动展开，流式执行中显示动态标题，轮次结束后自动收起', async () => {
+  it('当前活动轮记录纪要时默认仍收起，busy 状态显示动态标题，轮次结束后保持收起，可手动展开', async () => {
     const busyTurn = makeTurn({
       status: 'running',
       steps: [{
@@ -107,10 +110,10 @@ describe('SessionDock 纪要面板', () => {
     });
     await renderDock({ sessionKey: 's1', turns: [busyTurn], items: [d('结论 A')] });
     expect(headBtn()?.textContent).toBe('正在记录纪要 … 共 1 条');
-    expect(headBtn()?.getAttribute('aria-expanded')).toBe('true');
-    expect(rows()).toHaveLength(1);
+    expect(headBtn()?.getAttribute('aria-expanded')).toBe('false');
+    expect(rows()).toHaveLength(0);
 
-    // 工具完成但当前轮仍在继续：保持展开，标题变为已记录
+    // 工具完成但当前轮仍在继续：仍保持默认收起，标题变为已记录
     const liveTurn = makeTurn({
       status: 'running',
       steps: [{
@@ -125,9 +128,10 @@ describe('SessionDock 纪要面板', () => {
     });
     await renderDock({ sessionKey: 's1', turns: [liveTurn] });
     expect(headBtn()?.textContent).toBe('已记录 1 条纪要');
-    expect(headBtn()?.getAttribute('aria-expanded')).toBe('true');
+    expect(headBtn()?.getAttribute('aria-expanded')).toBe('false');
+    expect(rows()).toHaveLength(0);
 
-    // 当前轮结束：自动收起成一行标题
+    // 当前轮结束：仍收起，可手动点击展开
     const doneTurn = makeTurn({
       status: 'done',
       steps: liveTurn.steps,
@@ -135,6 +139,54 @@ describe('SessionDock 纪要面板', () => {
     await renderDock({ sessionKey: 's1', turns: [doneTurn] });
     expect(headBtn()?.getAttribute('aria-expanded')).toBe('false');
     expect(rows()).toHaveLength(0);
+    await click(headBtn()!);
+    expect(headBtn()?.getAttribute('aria-expanded')).toBe('true');
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('有归档时标题追加计数，展开后懒加载只读归档并只显示已移出当前纪要的条目', async () => {
+    const archiveSpy = vi.spyOn(api, 'decisionArchive').mockResolvedValue({
+      archivedCount: 3,
+      versions: [
+        { version: 2, at: '2026-01-02T03:04:05.000Z', from: 4, to: 2, items: ['保留条目', '旧条目 A'] },
+        { version: 1, at: '2026-01-01T00:00:00.000Z', from: 3, to: 2, items: ['保留条目', '旧条目 B', '旧条目 C'] },
+      ],
+    });
+    await renderDock({
+      sessionKey: 's1',
+      items: [d('保留条目'), d('当前新增')],
+      archived: 3,
+    });
+    expect(headBtn()?.textContent).toBe('已记录 2 条纪要 · 已归档 3 条');
+    await click(headBtn()!);
+    expect(rows()).toHaveLength(2);
+    const toggle = host!.querySelector<HTMLButtonElement>('.cz-decision__archive-toggle');
+    expect(toggle?.textContent).toBe('查看归档');
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(archiveSpy).not.toHaveBeenCalled();
+
+    await click(toggle!);
+    expect(archiveSpy).toHaveBeenCalledWith('s1');
+    await act(async () => { await Promise.resolve(); });
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+    const body = host!.querySelector<HTMLElement>('.cz-decision__archive-body')!;
+    expect(body.textContent).toContain('第 2 版');
+    expect(body.textContent).toContain('第 1 版');
+    expect(body.textContent).toContain('旧条目 A');
+    expect(body.textContent).toContain('旧条目 B');
+    expect(body.textContent).toContain('旧条目 C');
+    expect(body.textContent).not.toContain('保留条目');
+    expect(body.textContent).not.toContain('当前新增');
+    expect(body.querySelectorAll('button')).toHaveLength(0);
+    expect([...body.querySelectorAll('time')].map((t) => t.getAttribute('dateTime'))).toEqual([
+      '2026-01-02T03:04:05.000Z',
+      '2026-01-01T00:00:00.000Z',
+    ]);
+
+    // 收起再打开使用已加载的归档，不重复请求
+    await click(toggle!);
+    await click(toggle!);
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
   });
 
   it('点击纪要行在行内展开 Markdown 全文，「纠正」触发回调并收起详情', async () => {

@@ -3,6 +3,9 @@ import { CompactAdvisor, firstThreshold } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import type { TurnEndInfo } from './runner.js';
 
+/** CLI 进入压缩后没有继续发事件时，最多等待这段时间再中断当前回合。 */
+export const COMPACT_TIMEOUT_MS = 5 * 60_000;
+
 /** 宿主暂存、等压缩完成后再投递的用户消息 */
 export interface HeldMessage {
   id: string;
@@ -45,6 +48,8 @@ export class CompressionHost {
   readonly due = new Set<string>();
   private readonly issued = new Set<string>();
   private readonly states = new Map<string, CompressionProgress>();
+  private readonly compactTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly timedOut = new Set<string>();
 
   constructor(private readonly io: {
     now(): number;
@@ -52,7 +57,30 @@ export class CompressionHost {
     decisions(id: string): readonly Decision[];
     idle?(id: string): boolean;
     publish(id: string): void;
+    interrupt?(id: string): void;
+    compactTimeoutMs?: number;
   }) {}
+
+  private clearCompactTimer(id: string): void {
+    const timer = this.compactTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.compactTimers.delete(id);
+  }
+
+  private armCompactTimer(id: string): void {
+    this.clearCompactTimer(id);
+    const timer = setTimeout(() => {
+      this.compactTimers.delete(id);
+      const state = this.states.get(id);
+      if (!state || state.phase !== 'compact' || this.timedOut.has(id)) return;
+      this.timedOut.add(id);
+      this.update(id, { error: '压缩超时' });
+      // 保留 flow 到 turn end，由 manager 统一收尾并投递 held 消息。
+      this.io.interrupt?.(id);
+    }, this.io.compactTimeoutMs ?? COMPACT_TIMEOUT_MS);
+    timer.unref?.();
+    this.compactTimers.set(id, timer);
+  }
 
   connect(id: string, policy: () => 'host' | 'native'): CompressionPort {
     const advisor = this.io.advisor(id);
@@ -75,6 +103,8 @@ export class CompressionHost {
         return this.checklist(id) + '\n\n完成后以一行状态结束本轮。';
       },
       boundary: after => {
+        this.clearCompactTimer(id);
+        this.timedOut.delete(id);
         this.due.delete(id);
         advisor.observeCompact();
         this.issued.delete(id);
@@ -99,6 +129,7 @@ export class CompressionHost {
     } else {
       this.show(id, flow.origin, flow.stage);
     }
+    if (flow.stage === 'compact') this.armCompactTimer(id);
   }
 
   private command(id: string, flow: CompactFlow): string {
@@ -106,6 +137,7 @@ export class CompressionHost {
       .map(value => cleanCompactFocus(value ?? '')).filter(Boolean).join(' ');
     flow.stage = 'compact';
     this.update(id, { phase: 'compact' });
+    this.armCompactTimer(id);
     return focus ? '/compact ' + focus : '/compact';
   }
 
@@ -122,7 +154,7 @@ export class CompressionHost {
       return { command: this.command(id, flow), resume: false };
     }
     const success = info?.compactedInTurn === true;
-    const error = info?.interrupted ? '压缩已中断'
+    const error = this.timedOut.has(id) ? '压缩超时' : info?.interrupted ? '压缩已中断'
       : flow.stage === 'check' ? '整理失败' : '未收到压缩完成信号';
     this.finish(id, success ? undefined : error);
     return { command: null, resume: success && info.ok && !info.interrupted &&
@@ -141,6 +173,7 @@ export class CompressionHost {
 
   show(id: string, origin: CompressionProgress['origin'], phase: CompressionProgress['phase']) {
     this.states.set(id, { origin, phase, startedAt: this.io.now(), before: this.advisors.get(id)?.used || undefined });
+    if (phase === 'compact') this.armCompactTimer(id);
     this.io.publish(id);
   }
 
@@ -152,29 +185,36 @@ export class CompressionHost {
   }
 
   cancel(id: string) {
+    this.clearCompactTimer(id);
     this.issued.delete(id);
     this.advisors.get(id)?.cancelRequest();
   }
 
   finish(id: string, error?: string) {
+    this.clearCompactTimer(id);
     this.flows.delete(id);
     this.cancel(id);
+    this.timedOut.delete(id);
     this.update(id, { phase: error ? 'failed' : 'done', error });
   }
 
   forget(id: string) {
+    this.clearCompactTimer(id);
     this.flows.delete(id);
     this.advisors.delete(id);
     this.issued.delete(id);
     this.states.delete(id);
     this.due.delete(id);
+    this.timedOut.delete(id);
   }
 
   clear() {
+    for (const id of this.compactTimers.keys()) this.clearCompactTimer(id);
     this.flows.clear();
     this.advisors.clear();
     this.issued.clear();
     this.states.clear();
     this.due.clear();
+    this.timedOut.clear();
   }
 }

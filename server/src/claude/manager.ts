@@ -50,7 +50,7 @@ import { VaultCardStore } from '../vault/cards.js';
 import { abortSessionSecretWaiters } from '../vault/mcp.js';
 import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
-import type { AppliedSettings, ClientMsg, Decision, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
 import { scheduler } from '../scheduler/index.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -78,7 +78,8 @@ import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 import { stripAdded } from '../transcript.js';
 import type { DotState, InflightPhase } from '../state.js';
-import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
+import { isCompactTarget, MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
+import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosyee/shared';
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
@@ -125,6 +126,13 @@ interface CompactPromptEntry {
   isNew?: boolean;
   timer: NodeJS.Timeout | null;
   remainingMs: number;
+}
+
+interface QuotaCompactRuntime {
+  snapshot: QuotaCompactSnapshot;
+  cancelled?: string;
+  failure?: string;
+  settle?: (error?: string) => void;
 }
 
 /** 会话运行中收到的手动 /compact：先排队，等当前轮结束出队后再走「清单轮 → 压缩轮」 */
@@ -225,6 +233,7 @@ export interface ManagerOptions {
   /** 会话 → 主引擎绑定表；不传 = 全部按 claude */
   engines?: SessionEngines;
   engineAccount?: (engine: 'agy' | 'pi' | 'codex', account?: string) => { id: string; dir: string | null } | null;
+  engineLoggedIn?: (engine: 'agy' | 'pi' | 'codex', account: string) => boolean;
   agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
   codexModels?: ManagerOptions['agyModels'];
   piModels?: (account?: string) => Promise<EngineModel[]>;
@@ -478,6 +487,8 @@ const CONTEXT_LIVE_MS = 3000;
 const DELEGATE_SEND_MAX = 100_000;
 /** 自动重试轮询默认间隔（毫秒） */
 const DEFAULT_RETRY_POLL_MS = 60_000;
+/** 临时账号不能因引擎缺失结束事件而一直占用会话。 */
+const QUOTA_COMPACT_TIMEOUT_MS = 10 * 60_000;
 /** 重启自动续接多会话之间的错峰间隔（毫秒） */
 export const RESUME_STAGGER_MS = 1_000;
 
@@ -725,6 +736,7 @@ export class Manager {
     decisions: id => this.decisionStore?.list(id) ?? [],
     idle: id => this.idleTurns.has(id),
     publish: id => this.emitQueue(id),
+    interrupt: id => this.runners.get(id)?.interrupt(),
   });
   private readonly advisors = this.compression.advisors;
   /** 按会话记录 CLI 曾报告过的 MCP 工具 token 数（运行中停用后 CLI 不再计，用它补回） */
@@ -733,6 +745,7 @@ export class Manager {
   private announced = new Map<string, Announced>();
   /** 进行中的动态压缩流水线（含宿主暂存的待发送用户消息） */
   private readonly compactFlows = this.compression.flows;
+  private readonly quotaCompacts = new Map<string, QuotaCompactRuntime>();
   /** 发送前压缩卡（内存态，不写 promptStore） */
   private compactPrompts = new Map<string, CompactPromptEntry>();
   /** 会话运行中排队的手动 /compact，出队时再走「清单轮 → 压缩轮」 */
@@ -801,6 +814,7 @@ export class Manager {
   /** 主会话消息队列持久化存储 */
   private readonly queueStore?: QueueStore;
   private readonly engineAccount: ManagerOptions['engineAccount'];
+  private readonly engineLoggedIn: ManagerOptions['engineLoggedIn'];
   private readonly agyModels: ManagerOptions['agyModels'];
   private readonly codexModels: ManagerOptions['codexModels'];
   private readonly modelRequests = new Map<string, number>();
@@ -894,7 +908,12 @@ export class Manager {
   }
 
   interruptSession(id: string): boolean {
-    if (!this.isSessionRunning(id)) return false;
+    const quota = this.quotaCompacts.get(id);
+    if (quota) {
+      quota.cancelled = '压缩已取消';
+      quota.settle?.(quota.cancelled);
+      if (quota.snapshot.phase !== 'compacting') return true;
+    } else if (!this.isSessionRunning(id)) return false;
     this.compression.cancel(id);
     abortSessionSecretWaiters(id);
     this.runners.get(id)?.interrupt();
@@ -983,6 +1002,7 @@ export class Manager {
     this.cavemanLevel = opts.cavemanLevel;
     this.engines = opts.engines;
     this.engineAccount = opts.engineAccount;
+    this.engineLoggedIn = opts.engineLoggedIn;
     this.codexModels = opts.codexModels;
     this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
@@ -1041,6 +1061,7 @@ export class Manager {
   startRecovery(): void {
     if (this.recoveryStarted || this.shuttingDown) return;
     this.recoveryStarted = true;
+    this.recoverQuotaCompacts();
     if (this.stops) this.startRetryPoller();
     this.recoverInterrupted();
     this.reconcileGhostSessions();
@@ -1505,7 +1526,7 @@ export class Manager {
     if (this.queueStore) {
       const sids = id !== undefined ? [id] : this.queueStore.listSessions();
       for (const sid of sids) {
-        if (this.isHolding(sid) || this.isDraining(sid)) continue;
+        if (this.isHolding(sid) || this.isDraining(sid) || this.isQuotaCompactActive(sid)) continue;
         const items = this.queueStore.read(sid);
         const restartHeld = items.filter((m) => m.state === 'held' && m.heldReason === 'restart');
         if (restartHeld.length === 0) continue;
@@ -1647,12 +1668,17 @@ export class Manager {
           break;
         case 'interrupt':
           this.requireId(msg.sessionId);
+          if (this.isQuotaCompactActive(msg.sessionId)) {
+            this.interruptSession(msg.sessionId);
+            break;
+          }
           this.compression.cancel(msg.sessionId);
           abortSessionSecretWaiters(msg.sessionId);
           this.runners.get(msg.sessionId)?.interrupt();
           break;
         case 'config':
           this.requireId(msg.sessionId);
+          if (this.isQuotaCompactActive(msg.sessionId)) throw new Error('会话正在压缩并切回原账号');
           this.validateSessionConfig(msg.sessionId, msg.config, true);
           this.configs?.set(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
           this.runners.get(msg.sessionId)?.setConfig(msg.config);
@@ -1702,6 +1728,10 @@ export class Manager {
         case 'retry.now':
           this.requireId(msg.sessionId);
           void this.retryNow(client, msg.sessionId);
+          break;
+        case 'retry.compact':
+          this.requireId(msg.sessionId);
+          void this.retryCompact(client, msg.sessionId, msg.compact);
           break;
         case 'retry.cancel':
           this.requireId(msg.sessionId);
@@ -2271,7 +2301,7 @@ export class Manager {
     const id = params.sessionId;
     const cwd = normalizeDir(params.cwd);
     this.peerSessions.add(id);
-    this.stops?.clear(id);
+    if (!this.isQuotaCompactActive(id)) this.stops?.clear(id);
     const peerChanged = this.peers?.set(id, params.peer) ?? false;
     this.sendInternal(id, cwd, params.text, params.config, {
       isNew: params.isNew,
@@ -2328,7 +2358,7 @@ export class Manager {
 
   /** B 侧启动扫描入口：会话是否正在运行、压缩流水线中或处于重启自动续跑计划中 */
   isSessionActiveOrPendingResume(sessionId: string): boolean {
-    if (this.pendingResume.has(sessionId) || this.resumingSession.has(sessionId) || this.compactFlows.has(sessionId)) {
+    if (this.pendingResume.has(sessionId) || this.resumingSession.has(sessionId) || this.compactFlows.has(sessionId) || this.isQuotaCompactActive(sessionId)) {
       return true;
     }
     const r = this.runners.get(sessionId);
@@ -2353,7 +2383,7 @@ export class Manager {
     set.add(client);
 
     // 用户手动发送消息：清除之前的错误停止记录
-    this.stops?.clear(id);
+    if (!this.isQuotaCompactActive(id)) this.stops?.clear(id);
     if (msg.id && Array.isArray(msg.replyTo) && msg.replyTo.length > 0) {
       const clean = sanitizeReplySources(msg.replyTo);
       if (clean.length > 0) this.replies?.record(id, msg.id, clean);
@@ -2408,10 +2438,11 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean; afterQuotaCompact?: boolean } = {},
   ): void {
     this.engineIdOf(id);
-    if (!opts.origin && this.isHolding(id)) {
+    const quota = this.isQuotaCompactActive(id);
+    if (quota || (!opts.origin && this.isHolding(id))) {
       const heldId = opts.msgId || randomUUID();
       const mode: QueueMode = opts.mode === 'later' ? 'later' : 'next';
       const at = this.now();
@@ -2422,11 +2453,13 @@ export class Manager {
         mode,
         createdAt: at,
         state: 'held',
-        heldReason: 'restart',
+        heldReason: quota ? 'compact' : 'restart',
         ...(opts.source ? { source: opts.source } : {}),
       });
-      this.configs?.set(id, config);
-      this.cwdOf.set(id, cwd);
+      if (!quota) {
+        this.configs?.set(id, config);
+        this.cwdOf.set(id, cwd);
+      }
       this.emitQueue(id);
       return;
     }
@@ -2550,9 +2583,13 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source'] } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; preserveBinding?: boolean } = {},
   ): void {
     this.engineIdOf(id);
+    if (this.isQuotaCompactActive(id) && opts.origin !== 'compact-presend') {
+      this.sendInternal(id, cwd, text, config, opts);
+      return;
+    }
     if (proxyPending()) {
       void waitProxyReady().then(() => {
         if (!this.shuttingDown) this.sendToRunner(id, cwd, text, config, opts);
@@ -2573,7 +2610,7 @@ export class Manager {
     }
     // 若冷会话还有重启残留的未投递队列（且非合并续接/压缩内部消息），先按原顺序发旧消息，再发当前新消息
     if (
-      !opts.origin &&
+      !opts.origin && !opts.afterQuotaCompact &&
       !this.isHolding(id) &&
       !this.resumingSession.has(id) &&
       !this.deliveringQueue.has(id) &&
@@ -2631,8 +2668,11 @@ export class Manager {
       }
       this.configs?.set(id, config);
       this.cwdOf.set(id, r.cwd);
-      this.bindRunnerAccount(id, r);
+      if (!opts.afterQuotaCompact && !opts.preserveBinding) this.bindRunnerAccount(id, r);
       this.changed(r.cwd);
+      if (opts.afterQuotaCompact && this.stops?.get(id)?.state === 'retrying') {
+        this.flushPersistedQueueBeforeSend(id, cwd, config, true);
+      }
       // 进程刚因发送而就绪（新建或探测转正）：补发待送达的委派通知（含重启恢复的中断通知）
       void this.flushPending(id, { allowSpawn: false });
     };
@@ -2833,6 +2873,7 @@ export class Manager {
     reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
     this.checkRewind(id);
     if (proxyPending()) await waitProxyReady();
+    if (this.isQuotaCompactActive(id)) throw new HttpError(409, '会话正在压缩并切回原账号');
     let r = this.runners.get(id);
     if (r && !r.alive) throw new Error('claude 进程正在关闭，请稍后重试');
     if (!r) {
@@ -2886,7 +2927,7 @@ export class Manager {
   private idleQuiescent(id: string): boolean {
     const r = this.runners.get(id);
     if (!r || !r.alive || r.status !== 'idle') return false;
-    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return false;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.isQuotaCompactActive(id)) return false;
     if (
       this.compactFlows.has(id) ||
       this.compactPrompts.has(id) ||
@@ -3126,6 +3167,21 @@ export class Manager {
     }
   }
 
+  /** 发送前选择直接压缩、额度停止后借号压缩都跳过清单轮。 */
+  private startDirectCompact(id: string, entry: Pick<CompactPromptEntry, 'cwd' | 'config' | 'held' | 'isNew'>): void {
+    const flow: CompactFlow = {
+      origin: 'presend', stage: 'compact', startedAt: this.now(),
+      cwd: entry.cwd, config: entry.config, held: [...entry.held],
+    };
+    this.compression.begin(id, flow);
+    try {
+      this.sendToRunner(id, entry.cwd, '/compact', entry.config, { isNew: entry.isNew, origin: 'compact-presend' });
+    } catch (e) {
+      if (this.compactFlows.get(id) === flow) this.compression.finish(id, '无法启动压缩');
+      throw e;
+    }
+  }
+
   /** 处理发送前压缩卡的三个分支：先整理再压缩 / 直接压缩 / 新会话执行 */
   private resolveCompactPrompt(id: string, choice: 'check' | 'direct' | 'handoff'): void {
     const entry = this.dismissCompactPrompt(id, true);
@@ -3153,19 +3209,9 @@ export class Manager {
     }
 
     if (choice === 'direct') {
-      const flow: CompactFlow = {
-        origin: 'presend',
-        stage: 'compact',
-        startedAt: this.now(),
-        cwd: entry.cwd,
-        config: entry.config,
-        held: [...entry.held],
-      };
-      this.compression.begin(id, flow);
       try {
-        this.sendToRunner(id, entry.cwd, '/compact', entry.config, { isNew: entry.isNew, origin: 'compact-presend' });
+        this.startDirectCompact(id, entry);
       } catch (e) {
-        if (this.compactFlows.get(id) === flow) this.compression.finish(id, '无法启动压缩');
         this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
         this.deliverHeldMessages(id, entry.held);
       }
@@ -3238,6 +3284,16 @@ export class Manager {
       this.dots.markInflight(id, cwd, 'drained');
       this.drainedSessions.add(id);
       drainWaiter.resolve(outcome);
+    }
+
+    // 额度压缩自己负责切回和续跑，不能让普通压缩收尾投递消息或重建临时进程。
+    const quota = this.quotaCompacts.get(id);
+    if (quota) {
+      if (this.runners.get(id) === runner && quota.settle) {
+        const boundary = info?.compactedInTurn || this.compression.snapshot(id)?.phase === 'restore';
+        quota.settle(info?.interrupted ? '压缩已中断' : !info?.ok ? '压缩失败' : !boundary ? '未收到压缩完成信号' : undefined);
+      }
+      return;
     }
 
     // 看门狗回合：按回合精确消费标记（进程已换的旧标记直接丢弃）
@@ -3344,7 +3400,7 @@ export class Manager {
 
     const progress = this.compression.snapshot(id);
     if (progress?.origin === 'native' && progress.phase === 'compact' && !info?.compactedInTurn) {
-      this.compression.finish(id, '原生压缩未完成');
+      this.compression.finish(id, progress.error ?? '原生压缩未完成');
     }
     if (progress?.phase === 'check' && (info?.interrupted || info?.ok === false || !runner.alive)) {
       this.compression.finish(id, info?.interrupted ? '整理已中断' : '整理失败');
@@ -3712,7 +3768,7 @@ export class Manager {
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
   private notifyDelegateProgress(id: string, text: string): void {
-    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.isQuotaCompactActive(id)) return;
     const r = this.runners.get(id);
     if (!r?.alive) return;
     try {
@@ -3737,6 +3793,7 @@ export class Manager {
         return false;
       }
       if (proxyPending()) await waitProxyReady();
+      if (this.isQuotaCompactActive(id)) return false;
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
       let r = this.runners.get(id);
       if (r && !r.alive) return false;
@@ -3768,7 +3825,7 @@ export class Manager {
 
   /** 依次补发该会话待送达的委派通知（含服务重启恢复 / 续跑完成的通知） */
   private async flushPending(id: string, opts: { allowSpawn: boolean }): Promise<void> {
-    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.flushing.has(id)) return;
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.flushing.has(id) || this.isQuotaCompactActive(id)) return;
     const jobs = this.peekJobs(id);
     if (!jobs) return;
     const list = jobs.pendingNotifications();
@@ -3915,6 +3972,13 @@ export class Manager {
   }
 
   validateSessionConfig(id: string, config: SessionConfig, draft = false, accountId?: string) {
+    if (this.isQuotaCompactActive(id)) {
+      if (draft) throw new Error('会话正在压缩并切回原账号');
+      const engine = this.engineIdOf(id);
+      if (config?.engine && config.engine !== engine) throw new Error('不能更换已有会话引擎');
+      validateEngineConfig(engine, config);
+      return engine;
+    }
     const old = this.knownBinding(id);
     const bound = old?.engine ?? 'claude';
     const engine = config?.engine === undefined ? bound : config.engine;
@@ -4176,7 +4240,7 @@ export class Manager {
         },
         onQueue: (items) => this.emitQueue(id, items),
         onPrompts: (items) => this.emitPrompts(id, items),
-        onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items }),
+        onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items, archived: this.decisionStore?.archivedCount(id) ?? 0 }),
         onPlanAutoApproved: (promptId, toolUseId) => this.recordPlanAutoApproved(id, promptId, toolUseId),
         onMode: (permissionMode) => {
           const other = this.runners.get(id);
@@ -4228,6 +4292,7 @@ export class Manager {
           if (!cur || cur === runner) this.onRunnerStopped(id, ev);
         },
         onTurnOk: () => {
+          if (this.isQuotaCompactActive(id)) return;
           this.stops?.clear(id);
           this.noteQuotaTurnOk(id, runner.accountId);
         },
@@ -4252,6 +4317,7 @@ export class Manager {
           this.cancelLiveContext(id);
           this.cancelMcpRetry(id);
           if (other === runner) this.runners.delete(id);
+          this.quotaCompacts.get(id)?.settle?.('压缩进程已退出');
           this.noteAccountProcessesGone(runner.accountId);
           // 进程退出后 Claude 后台子代理不再存活，清掉；delegate 由 Cosyee 托管，保留其状态
           const hadWaiting = this.waitingOf.delete(id);
@@ -4843,6 +4909,7 @@ export class Manager {
   }
 
   async refreshContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
+    if (this.isQuotaCompactActive(id)) return this.getContext(id);
     if (draft && !this.profiles.isBound(id)) this.drafts.add(id);
     const r = this.runners.get(id);
     if (r) {
@@ -4967,6 +5034,7 @@ export class Manager {
     if (!cwd) throw new HttpError(404, '会话不存在');
     const loc = await this.sessions.locate(id, cwd);
     if (!loc && !draft) throw new HttpError(404, '会话不存在');
+    if (this.isQuotaCompactActive(id)) throw new HttpError(409, '会话正在压缩并切回原账号');
     const existing = this.runners.get(id);
     if (existing?.alive) return existing;
     // 配置只用于启动参数；进程随后可复用，真正发消息时 send 会按需 set_model 等
@@ -5981,7 +6049,7 @@ export class Manager {
     reason: ResumeReason,
     opts?: { cwd?: string },
   ): Promise<void> {
-    if (phase === 'waiting-user' || this.stopUnavailableEngine(id)) return;
+    if (phase === 'waiting-user' || this.isQuotaCompactActive(id) || this.stopUnavailableEngine(id)) return;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     const existing = this.runners.get(id);
     if (existing && existing.status !== 'idle') return;
@@ -5991,7 +6059,7 @@ export class Manager {
       try {
         cwd = (await this.sessions.findCwd(id)) ?? undefined;
       } catch { /* ignore */ }
-      if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
+      if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.isQuotaCompactActive(id)) return;
       const cur = this.runners.get(id);
       if (cur && cur.status !== 'idle') return;
     }
@@ -6057,7 +6125,7 @@ export class Manager {
    * 第 1 条开轮消费，第 2 条及以后进入 running 状态下的 runner.send 重新落盘为 pending 并写 CLI stdin。
    */
   private async deliverRecoveredQueue(id: string): Promise<void> {
-    if (!this.queueStore || this.deliveringQueue.has(id)) return;
+    if (!this.queueStore || this.deliveringQueue.has(id) || this.isQuotaCompactActive(id)) return;
     if (this.stopUnavailableEngine(id)) return;
     this.deliveringQueue.add(id);
     try {
@@ -6069,7 +6137,7 @@ export class Manager {
         } catch { /* ignore */ }
       }
       if (!cwd || !dirExists(cwd)) return;
-      if (this.shuttingDown || this.isHolding(id) || this.pendingResume.has(id) || this.compactFlows.has(id)) return;
+      if (this.shuttingDown || this.isHolding(id) || this.pendingResume.has(id) || this.compactFlows.has(id) || this.isQuotaCompactActive(id) || this.stops?.get(id)?.error) return;
       const curRunner = this.runners.get(id);
       if (curRunner && curRunner.status !== 'idle') return;
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
@@ -6080,7 +6148,7 @@ export class Manager {
   }
 
   /** 同步取出磁盘上该会话的 pending/held 消息并按原顺序送入 runner；若中途抛错，未发出的条目写回磁盘 */
-  private flushPersistedQueueBeforeSend(id: string, cwd: string, config: SessionConfig): void {
+  private flushPersistedQueueBeforeSend(id: string, cwd: string, config: SessionConfig, preserveBinding = false): void {
     if (!this.queueStore) return;
     const queued = this.queueStore.read(id).filter((m) => m.state !== 'started');
     if (queued.length === 0) return;
@@ -6092,7 +6160,7 @@ export class Manager {
     try {
       for (; idx < queued.length; idx++) {
         const m = queued[idx]!;
-        this.sendToRunner(id, cwd, m.text, config, { msgId: m.id, mode: m.mode, ...(m.source ? { source: m.source } : {}) });
+        this.sendToRunner(id, cwd, m.text, config, { msgId: m.id, mode: m.mode, preserveBinding, ...(m.source ? { source: m.source } : {}) });
       }
     } catch (e) {
       // 将尚未发出的条目写回磁盘，避免丢失
@@ -6124,6 +6192,10 @@ export class Manager {
     let delayIndex = 0;
     for (const { id, cwd, phase } of entries) {
       this.cwdOf.set(id, cwd);
+      if (this.isQuotaCompactActive(id)) {
+        this.dots.markUnread(id);
+        continue;
+      }
       if (this.stopUnavailableEngine(id)) continue;
       // 已有等待自动重试的记录（如 rate_limit / transient）：交由重试轮询按原 retryAt 触发，不抢跑
       if (this.stops?.get(id)?.state === 'waiting') {
@@ -6159,7 +6231,7 @@ export class Manager {
     if (candidates.size === 0) return;
     let cleaned = false;
     for (const id of candidates) {
-      if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id)) continue;
+      if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id) || this.isQuotaCompactActive(id)) continue;
       if (this.engines && !this.engines.knownEngineId(id)) continue;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
       if (cwd && !dirExists(cwd)) continue;
@@ -6173,6 +6245,14 @@ export class Manager {
 
   /** Runner 报告本轮因错误停止或进程异常退出：按规则记录并安排自动重试 */
   private onRunnerStopped(id: string, ev: RunnerStopInfo): void {
+    const quota = this.quotaCompacts.get(id);
+    if (quota) {
+      if (quota.snapshot.phase === 'compacting') {
+        quota.failure = ev.reason.trim() || '压缩失败';
+        quota.settle?.(quota.failure);
+      }
+      return;
+    }
     if (!this.stops) return;
     const now = this.now();
     const prev = this.stops.get(id);
@@ -6250,7 +6330,7 @@ export class Manager {
 
   /** 判断会话当前是否满足重试的空闲条件 */
   private isSessionIdleForRetry(id: string): boolean {
-    if (this.compactFlows.has(id)) return false;
+    if (this.isQuotaCompactActive(id) || this.compactFlows.has(id)) return false;
     const r = this.runners.get(id);
     if (r) {
       if (!r.alive || r.status !== 'idle') return false;
@@ -6288,7 +6368,14 @@ export class Manager {
       if (this.shuttingDown || this._draining || this._holdForRestart) return;
       if (this.isDraining(sessionId) || this.isHolding(sessionId)) continue;
       if (info.state !== 'waiting' || typeof info.retryAt !== 'number' || info.retryAt > now) continue;
+      // 已经到点并失败的动作等用户重新选择，避免每次轮询重复借号。未到点的原排期仍有效。
+      if (info.error && info.retryAt <= info.at) continue;
       if (this.retrying.has(sessionId) || !this.isSessionIdleForRetry(sessionId)) continue;
+      if (info.kind === 'rate_limit' && info.onReset === 'compact') {
+        // 原生压缩可能耗时数分钟，不阻塞其它会话的到点动作。
+        void this.executeResetCompact(sessionId, info).catch(e => console.warn('[manager] 到点压缩失败', sessionId, e));
+        continue;
+      }
       if (this.stopUnavailableEngine(sessionId)) continue;
       if (info.kind === 'rate_limit' && info.onReset === 'handoff') {
         await this.executeResetHandoff(sessionId, info);
@@ -6319,7 +6406,7 @@ export class Manager {
 
   /** 取消自动重试：保留记录用于展示原因，state 置为 stopped 并去掉 retryAt */
   private retryCancel(id: string): void {
-    if (!this.stops) return;
+    if (!this.stops || this.isQuotaCompactActive(id)) return;
     const info = this.stops.get(id);
     if (!info) return;
     if (info.state === 'stopped' && info.retryAt === undefined) return;
@@ -6336,7 +6423,7 @@ export class Manager {
     });
   }
 
-  private async executeRetry(id: string, expected: StopInfo): Promise<{ ok: boolean; error?: string }> {
+  private async executeRetry(id: string, expected: StopInfo, afterQuotaCompact = false): Promise<{ ok: boolean; error?: string }> {
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || !this.stops) return { ok: false, error: '服务正在关闭' };
     if (this.retrying.has(id)) return { ok: false, error: '正在重试中' };
     if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
@@ -6369,8 +6456,7 @@ export class Manager {
       if (!latest || latest.state !== expected.state) return { ok: false, error: '停止记录已变更' };
       if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
-      this.sendInternal(id, cwd, retryPromptText(latest.kind), config, { source: 'system' });
-      this.stops.set(id, {
+      const retrying: StopInfo = {
         kind: latest.kind,
         reason: latest.reason,
         ...(latest.retryAt !== undefined ? { retryAt: latest.retryAt } : {}),
@@ -6379,7 +6465,13 @@ export class Manager {
         attempts: latest.attempts + 1,
         state: 'retrying',
         at: this.now(),
+      };
+      // 切回后引擎可能在 send 内立即报告新限额，不能覆盖新记录或提前释放暂存消息。
+      if (afterQuotaCompact) this.stops.set(id, retrying);
+      this.sendInternal(id, cwd, retryPromptText(latest.kind), config, {
+        source: 'system', ...(afterQuotaCompact && { skipCompactCheck: true, afterQuotaCompact }),
       });
+      if (!afterQuotaCompact) this.stops.set(id, retrying);
       return { ok: true };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -6406,6 +6498,10 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    for (const quota of this.quotaCompacts.values()) {
+      quota.cancelled = '服务正在关闭';
+      quota.settle?.(quota.cancelled);
+    }
     this.autoTitle?.stop();
     if (this.retryPollRegistered) {
       scheduler.unregister('claude.retryPoll');
@@ -6565,7 +6661,7 @@ export class Manager {
       null;
     if (!cwd) return { ok: false, error: '会话不存在', code: 404 };
     if (this.isSessionBusy(id)) return { ok: false, error: '会话正在执行，停下后再交接', code: 409 };
-    if (this.activeAccountSwitches.has(id)) return { ok: false, error: '该会话正在切换账号', code: 409 };
+    if (this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id)) return { ok: false, error: '该会话正在切换账号', code: 409 };
     const engine = this.engineIdOf(id);
     if (req.organize.engine !== undefined && req.organize.engine !== engine) {
       return { ok: false, error: '整理引擎必须与原会话一致', code: 400 };
@@ -6697,17 +6793,219 @@ export class Manager {
     if (error !== null) markFailed(error);
   }
 
-  /**
-   * 设置额度到点后的动作：retry = 自动重试（缺省）、switch = 切到剩余额度最多的账号重跑原请求、handoff = 原账号开新会话继续。
-   * 只在 rate_limit 且 waiting 时允许，否则 400；设置后随 stop 更新广播并落盘。
-   */
-  setStopOnReset(id: string, action: 'retry' | 'handoff' | 'switch'): { ok: true } | { ok: false; error: string; code: 400 } {
+  isQuotaCompactActive(id: string): boolean {
+    if (this.quotaCompacts.has(id)) return true;
+    // 服务可在代理就绪、startRecovery 执行之前接收 HTTP / WS 请求。
+    if (this.recoveryStarted) return false;
     const info = this.stops?.get(id);
-    if (!info || info.kind !== 'rate_limit' || info.state !== 'waiting') {
+    return info?.state === 'compacting' || !!info?.quotaCompact;
+  }
+
+  private checkCompactTarget(id: string, target: CompactTarget): string | undefined {
+    if (!isCompactTarget(target)) return '请选择压缩账号和模型';
+    try {
+      const engine = this.engineIdOf(id);
+      const original = this.sessionAccount(id);
+      if (!original) return '原账号不可用';
+      if (original.id === target.account) return '请选择其它账号进行压缩';
+      validateEngineConfig(engine, { model: target.model, effort: 'medium' });
+      const valid = this.validateEngineChoice(engine, target.account, target.model, id);
+      if (!valid.ok) return valid.error;
+      if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target.account)) return '压缩账号已停用或未登录';
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  private async retryCompact(client: Client, id: string, target: CompactTarget): Promise<void> {
+    try {
+      const info = this.stops?.get(id);
+      const result = info ? await this.executeQuotaCompact(id, info, target) : { ok: false, error: '该会话没有停止记录' };
+      if (!result.ok) this.safeSend(client, { t: 'error', message: result.error ?? '压缩失败' });
+    } catch (e) {
+      this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  private async executeResetCompact(id: string, expected: StopInfo): Promise<void> {
+    const info = this.stops?.get(id);
+    if (!info || info.at !== expected.at || info.state !== 'waiting' || info.onReset !== 'compact') return;
+    if (!info.onResetCompact) {
+      this.stops!.set(id, { ...info, error: '缺少压缩账号或模型', at: this.now() });
+      return;
+    }
+    await this.executeQuotaCompact(id, info, info.onResetCompact);
+  }
+
+  private async executeQuotaCompact(id: string, expected: StopInfo, target: CompactTarget): Promise<{ ok: boolean; error?: string }> {
+    if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.activeAccountSwitches.has(id)
+        || this.retrying.has(id) || this.replacingRunner.has(id) || this.pendingResume.has(id)
+        || this.pendingManualCompacts.has(id) || !this.isSessionIdleForRetry(id) || this.hasPendingPrompt(id)) {
+      return { ok: false, error: '会话正在执行中，无法压缩' };
+    }
+    const stop = this.stops?.get(id);
+    if (!this.stops || !stop || stop.kind !== 'rate_limit' || stop.state !== 'waiting' || stop.at !== expected.at) {
+      return { ok: false, error: '只有等待额度重置的会话可以压缩后继续执行' };
+    }
+    const invalid = this.checkCompactTarget(id, target);
+    const config = this.configs?.get(id) ?? this.runners.get(id)?.config;
+    if (invalid || !config) {
+      const error = invalid ?? '缺少原会话配置';
+      this.stops.set(id, { ...stop, error, at: this.now() });
+      return { ok: false, error };
+    }
+    const binding = this.knownBinding(id);
+    const snapshot: QuotaCompactSnapshot = {
+      phase: 'switching-out',
+      target: { account: target.account, model: target.model },
+      originalAccount: this.sessionAccount(id)!.id,
+      originalBinding: binding && binding.engine !== 'claude'
+        ? { kind: 'engine', binding }
+        : { kind: 'claude', boundAccount: this.accounts?.boundAccount?.(id) ?? null },
+      originalConfig: { ...config },
+    };
+    const runtime: QuotaCompactRuntime = { snapshot };
+    this.quotaCompacts.set(id, runtime);
+    const original: StopInfo = { ...stop, error: undefined };
+    this.idleWatch.cancel(id);
+    this.stops.set(id, { ...original, state: 'compacting', quotaCompact: snapshot });
+    let error: string | undefined;
+    try {
+      await this.stops.idle();
+      const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? stop.cwd ?? await this.sessions.findCwd(id);
+      if (!cwd) throw new Error('找不到会话的工作目录');
+      this.cwdOf.set(id, cwd);
+      const engine = this.engineIdOf(id);
+      if (engine !== 'claude' && !this.modelLists.get(engine + ':' + target.account)?.length) {
+        await this.validateEngineModels(engine, [target]);
+      }
+      if (runtime.cancelled) throw new Error(runtime.cancelled);
+      const switched = await this.performAccountSwitch(id, target.account, { model: target.model, run: false }, snapshot);
+      if (!switched.ok) throw new Error(switched.error);
+      if (proxyPending()) await waitProxyReady();
+      if (runtime.cancelled) throw new Error(runtime.cancelled);
+      if (this.isDraining(id) || this.isHolding(id) || this.shuttingDown) throw new Error('服务正在关闭');
+      const selected = this.configs?.get(id);
+      if (this.sessionAccount(id)?.id !== target.account || selected?.model !== target.model) throw new Error('压缩账号或模型不可用');
+      snapshot.phase = 'compacting';
+      this.stops.set(id, { ...original, state: 'compacting', quotaCompact: snapshot });
+      const result = await new Promise<string | undefined>(resolve => {
+        const timer = setTimeout(() => runtime.settle?.('压缩超时'), QUOTA_COMPACT_TIMEOUT_MS);
+        timer.unref?.();
+        runtime.settle = reason => {
+          clearTimeout(timer);
+          runtime.settle = undefined;
+          resolve(reason);
+        };
+        try {
+          this.startDirectCompact(id, { cwd, config: selected, held: [] });
+        } catch (e) {
+          runtime.settle?.((e instanceof Error ? e.message : String(e)) || '无法启动压缩');
+        }
+      });
+      error = runtime.cancelled ?? runtime.failure ?? result;
+      this.compression.finish(id, error);
+    } catch (e) {
+      error = (e instanceof Error ? e.message : String(e)) || '压缩失败';
+    }
+    return this.finishQuotaCompact(id, original, runtime, error);
+  }
+
+  private async restoreQuotaCompact(id: string, snapshot: QuotaCompactSnapshot, resume: boolean): Promise<void> {
+    const { originalAccount, originalBinding, originalConfig, target } = snapshot;
+    let restored = false;
+    try {
+      // 中断和进程错误可能先于 turnEnd 到达。即使反向换号的同步校验失败，也必须先停临时进程。
+      await this.awaitRunnerExit(id);
+      const current = originalBinding.kind === 'engine' ? this.engines?.get(id).accountId : this.accounts?.boundAccount?.(id);
+      if (current === target.account) {
+        const result = await this.performAccountSwitch(id, originalAccount, {
+          run: false, model: originalConfig.model, effort: originalConfig.effort,
+        }, snapshot, resume);
+        if (!result.ok) throw new Error(result.error);
+      }
+      restored = true;
+    } finally {
+      // 普通换号失败会回滚到出发账号（本轮为临时账号），因此无论结果都要按原快照修复。
+      if (!restored) this.clearSessionAccountCache(id);
+      try {
+        if (originalBinding.kind === 'claude') {
+          const bound = originalBinding.boundAccount;
+          if (!bound || this.accounts?.boundAccount?.(id) === target.account) this.accounts?.unbind?.(id);
+          if (bound) this.accounts?.bind(id, bound);
+        } else {
+          const nativeId = restored && this.engines?.get(id).nativeId;
+          this.engines!.set(id, { ...originalBinding.binding, ...(nativeId && { nativeId }) });
+        }
+      } finally {
+        this.configs?.set(id, originalConfig);
+        this.broadcast({ t: 'session.config', sessionId: id, config: originalConfig, account: originalAccount });
+        this.notifySidebar();
+      }
+    }
+    if (this.sessionAccount(id)?.id !== originalAccount) throw new Error('原账号已不可用或默认账号已改变');
+  }
+
+  private async finishQuotaCompact(id: string, stop: StopInfo, runtime: QuotaCompactRuntime, error?: string) {
+    const { snapshot } = runtime;
+    snapshot.phase = 'switching-back';
+    this.stops!.set(id, { ...stop, state: 'compacting', quotaCompact: snapshot });
+    try {
+      await this.restoreQuotaCompact(id, snapshot, !error);
+      error = runtime.cancelled ?? error;
+    } catch (e) {
+      error = '切回原账号失败：' + (e instanceof Error ? e.message : String(e));
+      console.warn('[manager] 额度压缩', id, error);
+    } finally {
+      this.quotaCompacts.delete(id);
+    }
+    const restored: StopInfo = { ...stop, state: 'waiting', quotaCompact: undefined, error, ...(error && { at: this.now() }) };
+    this.stops!.set(id, restored);
+    if (error) return { ok: false, error };
+    const result = await this.executeRetry(id, restored, true);
+    if (!result.ok) {
+      const current = this.stops!.get(id);
+      if (current?.state === 'retrying' || (current?.state === 'waiting' && current.at === restored.at)) {
+        this.stops!.set(id, { ...restored, error: result.error || '续跑失败', at: this.now() });
+      }
+    }
+    return result;
+  }
+
+  private recoverQuotaCompacts(): void {
+    for (const { sessionId: id, info } of this.stops?.list() ?? []) {
+      // 代理就绪前 WS 可能已经接受了本次进程中的新操作。
+      if (this.quotaCompacts.has(id) || (!info.quotaCompact && info.state !== 'compacting')) continue;
+      if (!info.quotaCompact) {
+        this.stops!.set(id, { ...info, state: 'waiting', error: '服务重启时缺少压缩快照，请检查账号', at: this.now() });
+        continue;
+      }
+      const runtime = { snapshot: info.quotaCompact };
+      this.quotaCompacts.set(id, runtime);
+      if (info.cwd) this.cwdOf.set(id, info.cwd);
+      void this.finishQuotaCompact(id, info, runtime, '服务重启已切回原账号，压缩已中断');
+    }
+  }
+
+  /** 只在 rate_limit 且 waiting 时允许；重新选择会清除上一次的错误和旧目标。 */
+  setStopOnReset(id: string, action: StopResetAction, compact?: CompactTarget): { ok: true } | { ok: false; error: string; code: 400 } {
+    const info = this.stops?.get(id);
+    if (!info || info.kind !== 'rate_limit' || info.state !== 'waiting' || this.isQuotaCompactActive(id)) {
       return { ok: false, error: '只有等待额度重置的会话可以设置到点后的动作', code: 400 };
     }
-    const { onReset: _old, ...rest } = info;
-    this.stops!.set(id, action === 'retry' ? rest : { ...rest, onReset: action });
+    const { onReset: _old, onResetCompact: _target, error: _error, ...rest } = info;
+    if (action === 'compact') {
+      if (!compact) return { ok: false, error: '请选择压缩账号和模型', code: 400 };
+      const error = this.checkCompactTarget(id, compact);
+      if (error) return { ok: false, error, code: 400 };
+      const engine = this.engineIdOf(id);
+      if (engine !== 'claude' && !this.modelLists.get(engine + ':' + compact.account)?.length) {
+        return { ok: false, error: '压缩账号模型列表不可用', code: 400 };
+      }
+      this.stops!.set(id, { ...rest, onReset: action, onResetCompact: compact });
+    } else if (action === 'retry' || action === 'handoff' || action === 'switch') {
+      this.stops!.set(id, action === 'retry' ? rest : { ...rest, onReset: action });
+    } else return { ok: false, error: 'action 不合法', code: 400 };
     return { ok: true };
   }
 
@@ -6784,6 +7082,7 @@ export class Manager {
     target: string,
     opts: { model?: string; run?: boolean } = {},
   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
+    if (this.isQuotaCompactActive(id)) return { ok: false, error: '会话正在压缩并切回原账号', code: 409 };
     const valid = this.validateEngineChoice(this.engineIdOf(id), target, opts.model, id);
     if (!valid.ok) return valid;
     if (opts.run === true) {
@@ -6810,6 +7109,17 @@ export class Manager {
     target: string,
     opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort } = {},
   ): Promise<SwitchAccountResult> {
+    if (this.isQuotaCompactActive(id)) return Promise.resolve({ ok: false, error: '会话正在压缩并切回原账号', code: 409 });
+    return this.performAccountSwitch(id, target, opts);
+  }
+
+  private performAccountSwitch(
+    id: string,
+    target: string,
+    opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort },
+    quota?: QuotaCompactSnapshot,
+    loadSession = true,
+  ): Promise<SwitchAccountResult> {
     const existing = this.activeAccountSwitches.get(id);
     if (existing) {
       if (existing.to === target) {
@@ -6822,19 +7132,30 @@ export class Manager {
       return Promise.resolve({ ok: false, error: '该会话正在切换账号', code: 409 });
     }
 
-    const valid = this.validateAccountSwitch(id, target, opts);
+    const validate = (): SwitchAccountResult => {
+      if (!quota) return this.validateAccountSwitch(id, target, opts);
+      const engine = this.engineIdOf(id);
+      if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target)) {
+        return { ok: false, error: '账号已停用或未登录', code: 400 };
+      }
+      return this.validateEngineChoice(engine, target, opts.model, id);
+    };
+    const valid = validate();
     if (!valid.ok) return Promise.resolve(valid);
 
     const binding = this.knownBinding(id);
     const native = binding && binding.engine !== 'claude' ? binding : undefined;
-    const from = this.runners.get(id)?.accountId ?? native?.accountId ?? this.sessionAccount(id)?.id;
+    const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
+      : this.runners.get(id)?.accountId ?? native?.accountId ?? this.sessionAccount(id)?.id;
     if (!from) return Promise.resolve({ ok: false, error: '原账号不可用', code: 410 });
-    const previous = native ? this.configs?.get(id) ?? this.runners.get(id)?.config : undefined;
+    const previous = native ? this.configs?.get(id) ?? this.runners.get(id)?.config ?? quota?.originalConfig : undefined;
     const bind = () => {
       if (native) this.engines!.set(id, { ...this.knownBinding(id)!, accountId: target });
       else this.accounts!.bind(id, target);
     };
     const applyConfig = (): void => {
+      // 反向切换由 restoreQuotaCompact 完整写回，避免夹取强度、重复广播。
+      if (quota?.phase === 'switching-back') return;
       if (native) {
         if (previous) this.applyModelToSession(id, target, opts.model ?? previous.model, opts.effort);
         return;
@@ -6911,10 +7232,10 @@ export class Manager {
           return { ok: false, error: '已取消切换', code: 409 };
         }
 
-        const recheck = native ? this.validateAccountSwitch(id, target, opts) : this.accounts!.validateTarget?.(target);
+        const recheck = native || quota ? validate() : this.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
-          this.cancelSessionDrain(id, { release: true });
+          this.cancelSessionDrain(id, { release: !quota });
           drainStarted = false;
           this.emitAccountSwitch({
             sessionId: id,
@@ -6951,10 +7272,14 @@ export class Manager {
         }
         bind();
         bindWritten = true;
-        if (native && previous && cwd && latest?.nativeId) {
+        if (native && previous && cwd && latest?.nativeId && loadSession && (!quota || !this.quotaCompacts.get(id)?.cancelled)) {
           const next = this.createEngine(id, cwd, false, { ...previous, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort }, true);
           this.runners.set(id, next);
           await next.loadSession?.();
+          // Agy 拒绝 set_model 时仍能加载会话，但 config 会保留实际模型。
+          if (quota && native.engine === 'agy' && next.config.model !== opts.model) {
+            throw new Error('Agy 未能切换到所选模型');
+          }
         }
 
         const forced = Boolean(opts.force || entry.forced || outcome === 'forced');
@@ -6974,7 +7299,7 @@ export class Manager {
         applyConfig();
 
         const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
-        await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
+        if (!quota) await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
 
         this.emitAccountSwitch({
           sessionId: id,
@@ -7000,9 +7325,9 @@ export class Manager {
           } catch { /* ignore */ }
         }
         if (drainStarted) {
-          this.cancelSessionDrain(id, { release: true });
+          this.cancelSessionDrain(id, { release: !quota });
         }
-        if (native?.engine === 'agy' && previous && drainStarted && entry.stage === 'switching') {
+        if (!quota && native?.engine === 'agy' && previous && drainStarted && entry.stage === 'switching') {
           this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: '迁移失败，改用交接' });
           this.activeAccountSwitches.delete(id);
           const organize = { account: from, model: previous.model, effort: previous.effort };
@@ -7030,6 +7355,7 @@ export class Manager {
 
   /** 取消等待阶段的单会话账号切换，放行暂存消息到原账号 */
   cancelSessionSwitch(id: string): boolean {
+    if (this.isQuotaCompactActive(id)) return this.interruptSession(id);
     const entry = this.activeAccountSwitches.get(id);
     if (!entry || entry.cancelled || entry.stage === 'switching') return false;
     entry.cancelled = true;
@@ -7045,6 +7371,7 @@ export class Manager {
 
   /** 强制立即中断正在等待安全点的单会话切换（对全局切换等待中的会话也生效） */
   forceSessionSwitch(id: string): boolean {
+    if (this.isQuotaCompactActive(id)) return false;
     const entry = this.activeAccountSwitches.get(id);
     if (entry && !entry.cancelled) {
       entry.forced = true;
@@ -7181,6 +7508,13 @@ export class Manager {
   /** 读取会话纪要列表 */
   decisionsOf(sessionId: string): Decision[] {
     return this.decisionStore?.list(sessionId) ?? [];
+  }
+
+  /** 读取会话纪要归档摘要与按版本分组的条目 */
+  decisionArchiveOf(sessionId: string): { archivedCount: number; versions: DecisionArchiveVersion[] } {
+    const store = this.decisionStore;
+    if (!store) return { archivedCount: 0, versions: [] };
+    return { archivedCount: store.archivedCount(sessionId), versions: store.archiveVersions(sessionId) };
   }
 
   /** 同步强杀（process 'exit' 事件里使用）。 */

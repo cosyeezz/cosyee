@@ -9,6 +9,8 @@ paths:
   - shared/src/protocol.ts
   - shared/src/peerHeader.ts
   - web/src/app/useSessionAccount.tsx
+  - web/src/app/MainApp.tsx
+  - web/src/core/api.ts
   - web/src/ui/header/HandoffDialog.tsx
   - web/src/ui/header/accountAvail.ts
   - web/src/ui/header/AccountAvailRow.tsx
@@ -33,14 +35,17 @@ paths:
 - **接线** `useSessionAccount.tsx`：交接框按引擎组装 `HandoffTargetSource`（账号可用性按账号自身登录状态；额度 Claude 用 `accountsQuota`，Agy / Codex 用 `useEngineData` 的 `loadEngineAccounts` 随账号列表带回的 `quotas`（`agyWindows` / `codexWindows` 转成 `QuotaWindow[]`，`accountAvail` 两种都认），Pi 无额度；非 Claude 的模型按 `api.engines(account)` 读、记忆按 `engineConfigs[引擎:账号]`，默认取 `engineConfigs[引擎:]`，不继承 Claude 配置）；页面上还没有的引擎账号列表在框打开时补读。停止提示条小字跨类型时写成「新会话 Agy 账号·模型」。`onHandoff`（当前会话）、`handoffDialog`（框节点，`MainApp` 渲染）、`stopHandoff`（给 `ConversationView` → `StopNotice`：`onOpen`（打开 settings 模式）/ `onRunNow`（按 `resetHandoffChoices` 立即调 `handoffSession`）/ `onSwitchNow`（多账号时打开 `SwitchAccountDialog`，默认选中 `stop.suggest?.account`）/ `onResetAction / summary / switchSummary`）。打开框时 `accountsQuota({refresh})` 并读 `handoffPrefs`，读到后才渲染框（框内默认值只在打开时算一次）。提交调 `api.handoffSession(id, {organize, target})`。
 - **服务端流程** `Manager.handoffSession`（`POST /api/sessions/:id/handoff`，202）：先校验（会话不存在 404、执行中或正在切换账号 409、两组账号 / 模型不可用 400；organize 按原引擎校验，带了不同的 `engine` 返回 400；target 按 `target.engine ?? 原引擎` 校验，`validateHandoffChoice(engine, c, id)` → `validateEngineChoice`）→ 有 waiting 的 stop 先 `retryCancel`（原请求不再自动重试）→ 原会话切到整理账号 + 模型（同账号只 `applyModelToSession`，不同账号 `switchSessionAccount` 不带 run）→ `pendingHandoffs[原会话] = target`（有效期 `HANDOFF_PENDING_TTL_MS` 30 分钟）→ `sendInternal` 注入 `buildHandoffInstruction(decisions, heldTexts)`（`HANDOFF_INSTRUCTION` 后附当前纪要列表，空时写「无」，要求将对未完成工作仍有效的纪要和此前交接说明中的决策与约束合并去重，写入说明第 5 项，保留原会话纪要不动；由发送前压缩卡触发时末尾附带暂存用户消息原文，`source:'system'`）→ 清 stop → 记设置。
 - **新会话套用与纪要提示**：原会话调 `session_send` 不带 `session_id` 也不带 `machine` 时，`SessionMessenger.send` 调 `Manager.takePendingHandoff` 取出 target 放进 `session.msg` 的 `handoff` 字段；接收方只信本机发来的 `handoff`（跨机消息不能指定本机新会话的账号 / 模型），`deliverSessionMessage` 新建会话时按 `handoff.engine ?? 原会话引擎` 建：Claude 走 `applyHandoffTarget` 绑定账号并写模型配置，不可用就 warn 并退回默认配置；Agy / Codex / Pi 独立构造 `{engine, model, effort}`（effort 不在 low/medium/high/xhigh 内——如 Claude 的 `max`——取 `medium`）后 `validateSessionConfig` 绑定账号。来源行后的说明行换成交接文案（`appendSessionMsgFooter(..., {handoff:true})`）。带 `handoff` 的新会话纪要从空白开始，旧决策与约束由交接说明传递。`deliverSessionMessage` 通过 `queueInitNote` 将 `HANDOFF_DECISIONS_NOTE` 注入首轮，提醒只记新决定、压缩时将仍有效的约束写进 `focus`；提示不拼进可见消息，普通新建不注入。`handleMsg` 把 `fromSession` 作为 `handoffFrom` 传入，`deliverSessionMessage` 经 `PlanStore.setHandoffOrigin` 写持久化 `handoffOrigins[新会话id]={sessionId:原会话id}`（清洗、条数上限同 `planOrigins`，`forget` 时清理）；普通本机新建另写 `sendOrigins`。会话摘要 `SessionSummary.origin` 按 plan、handoff、send 的优先顺序下发，侧栏据此把原会话收在新会话下。
-- **额度到点自动动作**：`StopInfo.onReset?: 'retry' | 'handoff' | 'switch'`。`POST /api/sessions/:id/retry-action {action}`（`Manager.setStopOnReset`）只在 `rate_limit` 且 `waiting` 时允许，否则 400；随 stop 广播并落盘。
+- **额度到点自动动作**。只有 `rate_limit` 且 `waiting` 时才能通过 `POST /api/sessions/:id/retry-action` 设置 `retry / handoff / switch / compact`，服务端广播并落盘。选择 `retry` 清除 `onReset`。
+  - `compact` 需同时传 `compact: {account, model}`，保存为 `onResetCompact`。取消或改选其它动作清除目标。立即执行用 WS `retry.compact`，与到点执行共用[额度压缩流程](quota.md)。
   - `onReset==='handoff'` 走 `executeResetHandoff`：取值 `resetHandoffRequest`（两组都取原账号交接记忆，target 按其 `engine` 校验，账号失效时整理 = 原账号 + 会话当前模型、新会话 = 原账号 + 该账号默认模型），失败时 stop 转 `stopped`，原因「交接失败：…」。
   - `onReset==='switch'` 走 `executeResetSwitch`：用 `suggestAccount(fromAccount)` 选剩余额度最多的其它可用账号，取 `defaultConfigForAccount(id, pick.account)`，调 `switchSessionAccount(id, pick.account, {model, effort, run: true})` 切号并重跑原请求，不改交接设置；无可用账号、切换失败或返回后 stop 仍为 `waiting` 时转 `stopped`（清 `onReset`），原因「切换账号失败：…」。靠 `activeAccountSwitches` 防止跨轮询重复进入。
 - **停止提示条** `StopNotice.tsx`：传了 `onHandoff` + `onHandoffNow` 时，额度等待、请求异常等待、stopped、gave_up 用同一套操作：[下拉 重试 /（传了 `onSwitchNow` 时）切换账号执行 / 整理到新会话执行][立即执行]，选「整理到新会话执行」时多出 [设置]，waiting 时末尾保留 [取消]。
-  - rate_limit + waiting + 有 retryAt + 有 `onResetAction`：文案「已达额度上限 · {倒计时}后重置」，下拉前写「到点后」，选项「自动重试 / 切换账号执行 / 整理到新会话执行」；当前值取 `stop.onReset ?? 'retry'`，改动先本地生效再调 `api.setRetryAction`，失败退回；到点由服务端执行。选整理时下方小字「整理 {账号}·{模型} → 新会话 {账号}·{模型}」（`resetHandoffChoices` + `handoffSummaryText`）；选切换账号执行时下方小字 `switchSummary`（有 `stop.suggest` 时「切换 {账号}·{模型}」，否则「换到剩余额度最多的账号」）。
+  - 额度等待时（`rate_limit`、`waiting`、有 `retryAt` 和 `onResetAction`），提示「已达额度上限 · {倒计时}后重置」。在「到点后」下拉中选自动重试、切换账号执行、整理到新会话执行或压缩后继续执行。当前值取 `stop.onReset ?? 'retry'`，修改后先在本地选中，再调 `api.setRetryAction`，失败时动作和目标一起退回。选整理时下方显示 `handoffSummaryText`，选切换账号时显示 `switchSummary`。
+  - 有可用目标时才提供「压缩后继续执行」。`useSessionAccount` 排除当前解析账号，只加载同一主引擎下其它已登录且未停用账号的模型。Claude 复用 `/api/models` 缓存与映射名，Agy / Codex / Pi 复用交接框按账号读取的 `/api/engines` 列表。`stopHandoff.compactChoices` 经 `ConversationView` 传给 `StopNotice`。
+  - 选压缩后出现「压缩模型」下拉，按「账号名 · 模型名」平铺。首次选首项，换模型也保存。立即执行由 `MainApp.onCompactNow` 发 `retry.compact`。已保存目标缺失或失效时在卡内提示，不自动改选。压缩进度仍由 `CompressionStatus` 展示，`stop.error` 在卡内显示至再次操作。
   - 其余状态下拉只在本地生效，选项「重试 / 切换账号执行 / 整理到新会话执行」；选中「切换账号执行」当场调 `onSwitchNow` 打开切换账号框（与侧栏「切换账号」同一能力，框内默认选中 `stop.suggest` 账号、可改选、可改模型 / 思考程度），主按钮随之变成「切换账号…」，再点一次也能打开框。
   - 「立即执行」：选重试调 `onRetryNow`；选切换账号执行调 `onSwitchNow`（打开切换账号框，不进入异步 busy）；选整理等 `onHandoffNow`，进行中按钮「正在交接…」并禁用，失败原因显示在提示条下方（`.cz-flow__stop-sub--error`）。
-  - 没有 `onHandoffNow` 时退回旧按钮（waiting [立即重试][取消]；stopped [重试]）。retrying 不显示按钮。提示条 `flex-wrap`，窄屏折行不溢出。
+  - 没有 `onHandoffNow` 时退回旧按钮（waiting [立即重试][取消]，stopped [重试]）。`retrying` 和 `compacting` 只显示进行态。提示条用 `flex-wrap` 适应窄屏。
 - **预览**：`/?dev=shell&handoff=1`（无记忆）、`&handoff=saved`（有记忆）、`&handoff=running`（执行中）、`&handoff=engines`（可切类型）、`&handoff=agy`（记忆为 Agy）、`&handoff=empty`（Agy 无可用账号）、`&handoff=claude-only`（不给 targets 的旧样子）；`/?dev=flow&stop=rate_limit`（额度倒计时）、`&stop=rate_limit_switch`（到点切号 + 小字）、`&stop=rate_limit_handoff`（到点交接 + 小字）、`&stop=quota_stopped`（额度停止）。
 
 ## 踩坑

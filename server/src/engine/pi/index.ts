@@ -186,10 +186,11 @@ export class PiEngine extends EngineCore implements MainEngine {
 
   instructions() {
     if (this.compactInstructions) return this.compactInstructions;
-    const decisions = this.options.decisionStore?.list(this.sessionId) ?? [];
+    const store = this.options.decisionStore;
+    const decisions = store?.list(this.sessionId) ?? [];
     return [this.extra.summaryInstructions?.() ||
       'Preserve user goals, constraints, decisions, paths, changes, verification and unfinished work.',
-      decisions.length ? renderDecisions(decisions) : ''].filter(Boolean).join('\n');
+      store && decisions.length ? renderDecisions(decisions, store.archivePath(this.sessionId)) : ''].filter(Boolean).join('\n');
   }
 
   private buildPrompt(peerPrompt: string) {
@@ -390,8 +391,9 @@ export class PiEngine extends EngineCore implements MainEngine {
       this.lastUsed = undefined;
       this.extra.onContext?.(0, this.usage.window() ?? 0);
       this.markCompacted();
-      const decisions = this.options.decisionStore?.list(this.sessionId);
-      if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
+      const store = this.options.decisionStore;
+      const decisions = store?.list(this.sessionId);
+      if (store && decisions?.length) this.addPendingNote(renderDecisions(decisions, store.archivePath(this.sessionId)));
     }
     if (event.type === 'toolEnd') this.toolUseEnd(event.id);
     for (const msg of this.shaper.push(event)) {

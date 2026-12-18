@@ -78,7 +78,7 @@ function sanitizeInflightMap(raw: unknown, deleted?: Record<string, unknown>): R
 /** 停止记录对应的状态点：等自动重试（含重试那一轮）→ retry；放弃 / 停止 / 中断 → error */
 function stopMark(info: StopInfo | null | undefined): 'error' | 'retry' | null {
   if (!info) return null;
-  return info.state === 'waiting' || info.state === 'retrying' ? 'retry' : 'error';
+  return info.state === 'waiting' || info.state === 'retrying' || info.state === 'compacting' ? 'retry' : 'error';
 }
 
 /** 状态点变化回调：before / after 为变化前后的状态点 */

@@ -596,6 +596,8 @@ export class Runner implements MainEngine {
   private preCompactBlocked = false;
   /** PreCompact 拦截时写入的待送达清单 note（compact_boundary 时若未消费则移除） */
   private preCompactNote: string | null = null;
+  /** 最近一次 PreCompact 拦截时的用量，用于识别 CLI 重试但上下文没有前进。 */
+  private preCompactBlockUsed = 0;
   /** 最近一次 compact_boundary 之后是否已收到过主线程 assistant 响应（判断重建时是否需补发压缩带回内容） */
   private _postCompactAssistant = false;
 
@@ -1636,7 +1638,11 @@ export class Runner implements MainEngine {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
-    if (this.turnInterrupted) this.checklistIssued = false;
+    if (this.turnInterrupted) {
+      this.checklistIssued = false;
+      this.preCompactBlocked = false;
+      this.preCompactBlockUsed = 0;
+    }
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.activeToolUses.clear();
@@ -2382,7 +2388,7 @@ export class Runner implements MainEngine {
     }
     if ((this.applied.permissionMode ?? 'auto') === 'plan') parts.push(HANDOFF_BLOCK);
     if (this.decisionStore) {
-      const decNote = renderDecisions(this.decisionStore.list(this.sessionId));
+      const decNote = renderDecisions(this.decisionStore.list(this.sessionId), this.decisionStore.archivePath(this.sessionId));
       if (decNote) parts.push(decNote);
     }
     return parts.length ? parts.join('\n\n') : null;
@@ -2432,17 +2438,30 @@ export class Runner implements MainEngine {
 
   /**
    * PreCompact(auto) hook：CLI 每次请求模型前都会重新判断自动压缩，所以在 autoAt + 18k 之前一直拦，
-   * 给模型留出执行清单的步数；清单每周期只经 pendingNote 下发一次。超过放行线、或拿不到放行线时已拦过一次，就放行。
+   * 给模型留出执行清单的步数；清单每周期只经 pendingNote 下发一次。超过放行线，或连续拦截但用量没有前进时，就放行。
    */
   private onPreCompactHook(requestId: string): void {
     let response: Json = {};
     try {
       if (this.advisor) {
         const autoAt = this.advisor.currentLimits()?.autoAt;
-        const block = autoAt != null ? this.advisor.used < autoAt + PRECOMPACT_OVERFLOW_MARGIN : !this.preCompactBlocked;
+        const used = this.advisor.used;
+        let block = false;
+        if (autoAt == null) {
+          block = !this.preCompactBlocked;
+        } else if (used < autoAt + PRECOMPACT_OVERFLOW_MARGIN) {
+          if (!this.preCompactBlocked) {
+            block = true;
+          } else if (used > this.preCompactBlockUsed) {
+            // 模型已经继续生成内容，给它一个新的清单执行机会。
+            this.preCompactBlockUsed = used;
+            block = true;
+          }
+        }
         if (block) {
           if (!this.preCompactBlocked) {
             this.preCompactBlocked = true;
+            this.preCompactBlockUsed = used;
             this.checklistIssued = true;
             const items = this.decisionStore ? this.decisionStore.list(this.sessionId) : [];
             const note = `${this.compression?.checklist() ?? precompactChecklist(items)}
@@ -2593,6 +2612,8 @@ export class Runner implements MainEngine {
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
     this.checklistIssued = false;
+    this.preCompactBlocked = false;
+    this.preCompactBlockUsed = 0;
     if (this.compression) this.compression.cancel();
     else this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
@@ -2849,6 +2870,7 @@ export class Runner implements MainEngine {
         this.turnCompacted = true;
         this.checklistIssued = false;
         this.preCompactBlocked = false;
+        this.preCompactBlockUsed = 0;
         this.clearPreCompactNote();
         if (!this.compression) this.advisor?.observeCompact();
       } else if (msg.subtype === 'status' && !msg.parent_tool_use_id) {
@@ -3187,7 +3209,11 @@ export class Runner implements MainEngine {
     this.turnCompacted = false;
     this.turnCompactRequested = false;
     this.turnCompactPipeline = false;
-    if (this.turnInterrupted) this.checklistIssued = false;
+    if (this.turnInterrupted) {
+      this.checklistIssued = false;
+      this.preCompactBlocked = false;
+      this.preCompactBlockUsed = 0;
+    }
     this.turnInterrupted = false;
     this._drainStoppedInTurn = false;
     this.lastRateLimit = null;

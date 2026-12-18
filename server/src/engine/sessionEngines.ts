@@ -5,17 +5,15 @@ import path from 'node:path';
 import { cosyeeHome } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 import type { EngineId } from './types.js';
+import type { SessionEngineBinding } from '@cosyee/shared';
+export type { SessionEngineBinding } from '@cosyee/shared';
 
 interface StoredBinding {
   engine: string;
-  /** agy 和 pi 的账号属于各自的后端，不能写入 Claude 的账号表。 */
+  /** Agy、Codex 和 Pi 的账号属于各自的后端，不能写入 Claude 的账号表。 */
   accountId?: string;
-  /** 引擎原生会话 id（agy / pi 的会话 id；claude 与 sessionId 相同，不记） */
+  /** Agy 会话 ID、Codex 线程 ID 或 Pi 会话文件路径。Claude 与 sessionId 相同，不记。 */
   nativeId?: string;
-}
-
-export interface SessionEngineBinding extends StoredBinding {
-  engine: EngineId;
 }
 
 const ENGINE_IDS: readonly EngineId[] = ['claude', 'agy', 'pi', 'codex'];

@@ -1,8 +1,9 @@
 // 会话纪要列表（供 SessionDock 使用）：按时间先后展示本会话通过 record_decision 记录的纪要，最新一条在最下面；
 // 点行在下方展开全文 Markdown 与「纠正」按钮（将纪要作为引用带入输入框）。
-import { memo, useCallback, useState } from 'react';
-import type { Decision, Turn } from '@cosyee/shared';
-import { decisionTitle } from '../../core/decisions';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Decision, DecisionArchiveVersion, Turn } from '@cosyee/shared';
+import { api } from '../../core/api';
+import { decisionTitle, setDecisionArchived } from '../../core/decisions';
 import { Icon } from '../icons/Icon';
 import { formatStamp, isTurnActive } from './format';
 import { Markdown } from './Markdown';
@@ -14,7 +15,7 @@ export function isDecisionStep(name: string): boolean {
   return name === 'mcp__cosyee__record_decision' || name === 'record_decision';
 }
 
-/** 当前活动轮中是否有纪要记录活动（live 决定面板默认展开，busy 决定标题流光与图标书写动效） */
+/** 当前活动轮中是否有纪要记录活动（live 表示出现过记录动作；busy 决定标题流光与图标书写动效；面板本身默认收起） */
 export function decisionActivity(turns: readonly Turn[]): { live: boolean; busy: boolean } {
   let live = false;
   let busy = false;
@@ -83,16 +84,128 @@ const DecisionRow = memo(function DecisionRow({ index, item, onCorrect }: {
   );
 });
 
-export const DecisionList = memo(function DecisionList({ items, onCorrect }: {
+function archiveStamp(at: string): string {
+  const ts = Date.parse(at);
+  return Number.isFinite(ts) ? formatStamp(ts) : at;
+}
+
+export const DecisionList = memo(function DecisionList({ items, onCorrect, sessionId, archived = 0 }: {
   items: readonly Decision[];
   onCorrect?: (text: string) => void;
+  sessionId?: string | null;
+  archived?: number;
 }) {
   const digitsCls = items.length >= 100 ? ' is-3d' : items.length >= 10 ? ' is-2d' : '';
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [versions, setVersions] = useState<DecisionArchiveVersion[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(false);
+  const requestRef = useRef(0);
+  const aliveRef = useRef(true);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      requestRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    requestRef.current++;
+    setArchiveOpen(false);
+    setVersions(null);
+    setLoading(false);
+    setError(false);
+  }, [sessionId]);
+
+  const loadArchive = useCallback(async () => {
+    if (!sessionId) return;
+    const request = ++requestRef.current;
+    setLoading(true);
+    setError(false);
+    try {
+      const result = await api.decisionArchive(sessionId);
+      if (!aliveRef.current || request !== requestRef.current) return;
+      setVersions(result.versions);
+      setDecisionArchived(sessionId, result.archivedCount);
+    } catch {
+      if (aliveRef.current && request === requestRef.current) setError(true);
+    } finally {
+      if (aliveRef.current && request === requestRef.current) setLoading(false);
+    }
+  }, [sessionId]);
+
+  const toggleArchive = useCallback(() => {
+    const next = !archiveOpen;
+    setArchiveOpen(next);
+    if (next && versions === null && !loading) void loadArchive();
+  }, [archiveOpen, versions, loading, loadArchive]);
+
+  const removedGroups = useMemo(() => {
+    if (!versions) return [];
+    const current = new Set(items.map((item) => item.text));
+    return versions
+      .map((version) => ({
+        ...version,
+        removed: version.items.filter((text) => !current.has(text)),
+      }))
+      .filter((version) => version.removed.length > 0);
+  }, [versions, items]);
+
   return (
-    <ul className={`cz-flow__agents-list cz-decision__list${digitsCls}`}>
-      {items.map((d, idx) => (
-        <DecisionRow key={`${idx}-${d.at}`} index={idx} item={d} onCorrect={onCorrect} />
-      ))}
-    </ul>
+    <>
+      <ul className={`cz-flow__agents-list cz-decision__list${digitsCls}`}>
+        {items.map((d, idx) => (
+          <DecisionRow key={`${idx}-${d.at}`} index={idx} item={d} onCorrect={onCorrect} />
+        ))}
+      </ul>
+      {archived > 0 && (
+        <div className="cz-decision__archive">
+          <button
+            type="button"
+            className="cz-flow__agent-row cz-decision__archive-toggle"
+            aria-expanded={archiveOpen}
+            onClick={toggleArchive}
+          >
+            <span className="cz-flow__agent-title">查看归档</span>
+            <Icon name="chevron" size={14} open={archiveOpen} />
+          </button>
+          {archiveOpen && (
+            <div className="cz-decision__archive-body">
+              {loading && <div className="cz-decision__archive-state">正在读取归档…</div>}
+              {!loading && error && <div className="cz-decision__archive-state">读取归档失败</div>}
+              {!loading && !error && versions !== null && (
+                removedGroups.length === 0
+                  ? <div className="cz-decision__archive-state">归档中的条目都还在当前纪要里</div>
+                  : removedGroups.map((version) => (
+                    <section
+                      key={`${version.version}-${version.at}`}
+                      className="cz-decision__archive-ver"
+                      aria-label={`第 ${version.version} 版归档`}
+                    >
+                      <div className="cz-decision__archive-head">
+                        <span>第 {version.version} 版</span>
+                        <time className="cz-decision__archive-time" dateTime={version.at} title={version.at}>
+                          {archiveStamp(version.at)}
+                        </time>
+                        <span className="cz-decision__archive-meta">{version.from} → {version.to} 条</span>
+                      </div>
+                      <ul className="cz-flow__agents-list cz-decision__list cz-decision__archive-list">
+                        {version.removed.map((text, idx) => (
+                          <li key={`${idx}-${text}`} className="cz-decision__archive-item">
+                            <span className="cz-decision__no">#{idx + 1}</span>
+                            <span className="cz-decision__archive-text">{text}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </section>
+                  ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </>
   );
 });

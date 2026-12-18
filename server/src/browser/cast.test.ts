@@ -14,6 +14,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
   let attachHandler: ((target: string) => Promise<string>) | undefined;
   let mouseDelay = 0;
   let evalDelayMs = 0;
+  let evalGate: (() => Promise<void>) | null = null;
   let evalHang = false;
   let cast: Cast;
   let panelSizes: Array<{ width: number; height: number }>;
@@ -26,6 +27,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
     mouseDelay = 0;
     evalHandler = null;
     evalDelayMs = 0;
+    evalGate = null;
     evalHang = false;
     panelSizes = [];
     panelGoneCount = 0;
@@ -39,6 +41,7 @@ describe('Cast 推流与不可见原生界面处理', () => {
         serverSent.push({ method: m.method, params: m.params, sessionId: m.sessionId });
         if (m.method === 'Input.dispatchMouseEvent' && mouseDelay) await new Promise(r => setTimeout(r, mouseDelay));
         if (m.method === 'Runtime.evaluate' && evalDelayMs) await new Promise((r) => setTimeout(r, evalDelayMs));
+        if (m.method === 'Runtime.evaluate' && evalGate) await evalGate();
         if (m.method === 'Target.getTargets') {
           ws.send(JSON.stringify({
             id: m.id,
@@ -166,23 +169,77 @@ describe('Cast 推流与不可见原生界面处理', () => {
   it('慢面板移动不阻塞其他面板，断开丢弃积压，同面板按序合并移动', async () => {
     const a = await connectViewer('full');
     const b = await connectViewer('full');
-    mouseDelay = 45;
-    const send = (ws: WebSocket, x: number, eventType = 'mouseMoved') =>
-      ws.send(JSON.stringify({ type: 'input_mouse', eventType, x, y: 1 }));
-    const xs = () => serverSent.filter(m => m.method === 'Input.dispatchMouseEvent').map(m => m.params?.x);
-    for (let i = 0; i < 30; i++) send(a.client, i);
-    await vi.waitFor(() => expect(xs()).toEqual([0]), { interval: 2 });
-    const start = performance.now();
-    send(b.client, 40, 'mousePressed');
-    send(b.client, 41, 'mouseReleased');
+    const send = (ws: WebSocket, event: Record<string, unknown>) =>
+      ws.send(JSON.stringify({ type: 'input_mouse', y: 1, ...event }));
+    const dispatched = () => serverSent
+      .filter(m => m.method === 'Input.dispatchMouseEvent')
+      .map(m => ({ type: m.params?.type, x: m.params?.x }));
+    const holdEval = () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      evalGate = () => gate;
+      return release;
+    };
+    // 同连接消息保序：用 panel_size 回调确认此前的鼠标消息都已处理入队
+    const markProcessed = async (ws: WebSocket, width: number) => {
+      const before = panelSizes.length;
+      ws.send(JSON.stringify({ type: 'panel_size', width, height: 100, dpr: 1 }));
+      await vi.waitFor(() => expect(panelSizes.length).toBeGreaterThan(before));
+    };
+
+    // 左键按下会先 await 下拉框探测；探测卡住期间，后续移动入队并只保留最新一个
+    const releaseA = holdEval();
+    send(a.client, { eventType: 'mousePressed', button: 'left', x: 0 });
+    for (let i = 1; i <= 10; i++) send(a.client, { eventType: 'mouseMoved', x: i });
+    await markProcessed(a.client, 500);
+    // 慢面板未放行时，另一个面板的事件照常派发
+    send(b.client, { eventType: 'mousePressed', x: 40 });
+    send(b.client, { eventType: 'mouseReleased', x: 41 });
+    await vi.waitFor(() => expect(dispatched()).toEqual([
+      { type: 'mousePressed', x: 40 },
+      { type: 'mouseReleased', x: 41 },
+    ]));
+    releaseA();
+    await vi.waitFor(() => expect(dispatched()).toEqual([
+      { type: 'mousePressed', x: 40 },
+      { type: 'mouseReleased', x: 41 },
+      { type: 'mousePressed', x: 0 },
+      { type: 'mouseMoved', x: 10 },
+    ]));
+
+    // 断开时丢弃积压：探测未回包前关闭连接，放行后不再派发按下/移动
+    const releaseDrop = holdEval();
+    send(a.client, { eventType: 'mousePressed', button: 'left', x: 20 });
+    for (let i = 21; i <= 29; i++) send(a.client, { eventType: 'mouseMoved', x: i });
+    await markProcessed(a.client, 501);
     a.client.close();
-    await vi.waitFor(() => expect(xs()).toContain(41), { interval: 3 });
-    expect(performance.now() - start).toBeLessThan(150);
-    for (let i = 50; i < 80; i++) send(b.client, i);
-    send(b.client, 80, 'mousePressed');
-    send(b.client, 81, 'mouseWheel');
-    send(b.client, 82, 'mouseReleased');
-    await vi.waitFor(() => expect(xs()).toEqual([0, 40, 41, 79, 80, 81, 82]));
+    await vi.waitFor(() => expect(cast['clients'].has(a.serverSide)).toBe(false));
+    releaseDrop();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(dispatched()).toEqual([
+      { type: 'mousePressed', x: 40 },
+      { type: 'mouseReleased', x: 41 },
+      { type: 'mousePressed', x: 0 },
+      { type: 'mouseMoved', x: 10 },
+    ]);
+
+    // 流水发送下最终派发顺序不乱序，合并保留的最后一个移动坐标正确
+    const beforeTail = dispatched().length;
+    for (let i = 50; i < 80; i++) send(b.client, { eventType: 'mouseMoved', x: i });
+    send(b.client, { eventType: 'mousePressed', x: 80 });
+    send(b.client, { eventType: 'mouseWheel', x: 81 });
+    send(b.client, { eventType: 'mouseReleased', x: 82 });
+    await vi.waitFor(() => expect(dispatched().some(e => e.x === 82)).toBe(true));
+    const tail = dispatched().slice(beforeTail);
+    const moves = tail.filter(e => e.type === 'mouseMoved').map(e => e.x as number);
+    expect(moves.length).toBeGreaterThan(0);
+    expect(moves.at(-1)).toBe(79);
+    expect(moves).toEqual([...moves].sort((x, y) => x - y));
+    expect(tail.slice(-3)).toEqual([
+      { type: 'mousePressed', x: 80 },
+      { type: 'mouseWheel', x: 81 },
+      { type: 'mouseReleased', x: 82 },
+    ]);
   });
 
   it('模拟只发给推流会话，切页签重设，清除后不再重设', async () => {

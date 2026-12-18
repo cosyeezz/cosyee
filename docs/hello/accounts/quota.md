@@ -1,5 +1,8 @@
 ---
 paths:
+  - server/src/claude/manager.ts
+  - server/src/stops.ts
+  - server/src/workspaces.ts
   - server/src/server.ts
   - server/src/accounts/pi.ts
   - server/src/engine/pi/index.ts
@@ -22,10 +25,16 @@ paths:
 - 手动建议账号 `suggestAccountFromQuota`（stop 记录的 `suggest`）保留，换号弹框默认选中它；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
 - 前端：`api.accountsQuota`（`useSessionAccount.tsx` `loadQuota`）供会话换号、账户选择使用。
 
+### 额度停止后压缩再继续
+
+- `Manager.executeQuotaCompact` 处理 `retry.compact` 和到点的 `executeResetCompact`。只接受等待额度重置的空闲会话，核对同一主引擎下的其它已登录账号及模型。先把 `state: 'compacting'` 和 `quotaCompact` 写入停止记录并等落盘，再临时换号。快照记切出、压缩、切回阶段，以及原账号、绑定形态、完整配置和目标。
+- `startDirectCompact` 直接发 `/compact`，等待上限 10 分钟。只有回合正常完成并收到主线程压缩边界才算成功。切回后恢复停止记录，由 `executeRetry` 用原配置续跑，再放行暂存消息。原账号仍超限时生成新停止记录。
+- 失败、中断、取消或重启均尝试切回，回到 `waiting` 并显示 `error`。已到点而失败的动作等用户重新选择，避免每轮轮询重复借号。重启时先按实际绑定判断是否需要反向迁移，避免重复覆盖原生历史。
+
 ## 踩坑
 
 - 停用 / 未登录账号的额度判断不要在这里过滤，只做窗口过期裁剪；「选用」入口的拦截见 disable.md。
 
 ## 关键变更
 
-- 已移除额度用尽自动换号（`autoSwitch.ts`、`Manager.maybeAutoSwitchAccount`、`state.autoSwitchAccount`、`account-switch` 事件与 switchLog 的 `auto` 字段）：换号应由用户在弹框里决定，自动换号会让会话在用户不知情时换账号并重写缓存；服务端只给 suggest。
+- 额度用尽时默认只建议其它账号，避免未经选择就切换并重写缓存。用户显式选了到点换号或借号压缩时，由服务端按停止记录执行。

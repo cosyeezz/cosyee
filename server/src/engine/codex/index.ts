@@ -619,8 +619,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.emit({ type: 'compactEnd' });
       this.markCompacted();
       this.context = {};
-      const decisions = this.options.decisionStore?.list(this.sessionId);
-      if (decisions?.length) this.addPendingNote(renderDecisions(decisions));
+      const store = this.options.decisionStore;
+      const decisions = store?.list(this.sessionId);
+      if (store && decisions?.length) this.addPendingNote(renderDecisions(decisions, store.archivePath(this.sessionId)));
     } else {
       events.push(N.error, { error: turn.error ?? { message: compact.failure || 'Codex 压缩未完成' } });
     }

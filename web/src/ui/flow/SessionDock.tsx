@@ -1,9 +1,9 @@
 // 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能、MCP 与纪要。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
-import { memo, useDeferredValue, useId, useMemo, useState, type ReactNode } from 'react';
+import { memo, useDeferredValue, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
-import { useDecisions } from '../../core/decisions';
+import { useDecisionArchived, useDecisions } from '../../core/decisions';
 import { resolveDelegateState } from '../../core/delegateState';
 import { DecisionList, decisionActivity } from './DecisionPanel';
 import { useFlowMeta } from './flowContext';
@@ -15,6 +15,7 @@ import { AgentIcon, DecisionIcon, McpIcon, SkillIcon, TalkIcon } from './StatusI
 import { SubagentList } from './SubagentList';
 import { TalkList } from './TalkPanel';
 import { collectSessionMsgs, groupTalkThreads, mergeSessionMsgs } from './sessionTalk';
+import { useCollapseAnchor } from './useCollapseAnchor';
 import './flow.css';
 import './status.css';
 import './SessionDock.css';
@@ -50,19 +51,26 @@ function DockPanel({ className, icon, busy, label, live, children }: {
   const open = userOpen ?? live;
   const id = useId();
   const hasBody = children != null;
+  const expanded = open && hasBody;
+  const headRef = useRef<HTMLButtonElement>(null);
+  const captureAnchor = useCollapseAnchor(expanded, headRef);
   return (
     <div className={`cz-flow__agents${className ? ` ${className}` : ''}`}>
       <button
+        ref={headRef}
         type="button"
-        className="cz-flow__agents-head cz-dock__head"
-        aria-expanded={open && hasBody}
-        aria-controls={open && hasBody ? id : undefined}
-        onClick={() => setUserOpen(!open)}
+        className={`cz-flow__agents-head cz-dock__head${expanded ? ' is-sticky' : ''}`}
+        aria-expanded={expanded}
+        aria-controls={expanded ? id : undefined}
+        onClick={() => {
+          captureAnchor();
+          setUserOpen(!open);
+        }}
       >
         {icon}
         <span className={`cz-dock__label${busy ? ' cz-st cz-st-compacting' : ''}`}>{label}</span>
       </button>
-      {open && hasBody && <div id={id}>{children}</div>}
+      {expanded && <div id={id}>{children}</div>}
     </div>
   );
 }
@@ -75,7 +83,8 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   const summary = useActivitySummary(sessionKey);
   const decisions = useDecisions(sessionKey);
   const decisionItems = decisions ?? [];
-  const { live: decisionLive, busy: decisionBusy } = useMemo(() => decisionActivity(deferredTurns), [deferredTurns]);
+  const decisionArchived = useDecisionArchived(sessionKey);
+  const { busy: decisionBusy } = useMemo(() => decisionActivity(deferredTurns), [deferredTurns]);
   const local = useMemo(() => collectActivity(deferredTurns, mcpServers), [deferredTurns, mcpServers]);
   const activity = useMemo(
     () => mergeActivitySummary(local, deferredTurns, summary, { turnOffset, mcpServers, delegates }),
@@ -165,13 +174,15 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
           icon={<DecisionIcon size={18} className={decisionBusy ? undefined : 'is-still'} />}
           busy={decisionBusy}
           label={
-            decisionBusy
+            (decisionBusy
               ? (decisionItems.length > 0 ? `正在记录纪要 … 共 ${decisionItems.length} 条` : '正在记录纪要 …')
-              : `已记录 ${decisionItems.length} 条纪要`
+              : `已记录 ${decisionItems.length} 条纪要`) + (decisionArchived > 0 ? ` · 已归档 ${decisionArchived} 条` : '')
           }
-          live={decisionLive}
+          live={false}
         >
-          {decisionItems.length > 0 ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} /> : null}
+          {decisionItems.length > 0
+            ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} sessionId={sessionKey} archived={decisionArchived} />
+            : null}
         </DockPanel>
       )}
     </div>

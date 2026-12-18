@@ -121,6 +121,39 @@ describe('classifyStop', () => {
 // ───────────── StopStore 落盘与重启恢复 ─────────────
 
 describe('StopStore 持久化与重启恢复', () => {
+  it('压缩快照逐层复制，读档白名单丢弃非法字段并保留待恢复状态', async () => {
+    const file = path.join(dir, 'state.json');
+    const stops = new StopStore(new StateStore(file));
+    const target = { account: 'b', model: 'provider/model' };
+    const snapshot = {
+      phase: 'switching-back', target, originalAccount: 'a',
+      originalBinding: { kind: 'engine', binding: { engine: 'pi', nativeId: 'native' } },
+      originalConfig: { ...cfg, engine: 'pi', model: 'provider/original', permissionMode: 'plan' },
+    } as const;
+    const info: StopInfo = {
+      kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1,
+      onReset: 'compact', onResetCompact: target, quotaCompact: snapshot,
+    };
+    stops.set(SID, info);
+    const read = stops.get(SID)!;
+    read.onResetCompact!.model = 'other';
+    read.quotaCompact!.originalConfig.effort = 'high';
+    read.quotaCompact!.target.account = 'other';
+    expect(stops.list()[0]?.info).toEqual(info);
+    await stops.idle();
+    expect(new StopStore(new StateStore(file)).get(SID)).toEqual(info);
+    fs.writeFileSync(file, JSON.stringify({ stops: {
+      [SID]: { ...info, state: 'retrying', error: '未完成', quotaCompact: { ...snapshot, extra: 'discard' } },
+      [SID2]: { ...info, error: 1, onResetCompact: { account: 'b' }, quotaCompact: { ...snapshot, phase: 'bad' } },
+      [MSG_ID]: { ...info, onReset: 'handoff', quotaCompact: { ...snapshot, originalBinding: { kind: 'engine' } } },
+    } }));
+    const loaded = new StopStore(new StateStore(file));
+    expect(loaded.get(SID)).toEqual({ ...info, state: 'retrying', error: '未完成' });
+    expect(loaded.get(SID2)).toEqual({ kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1, onReset: 'compact' });
+    expect(loaded.get(MSG_ID)?.onResetCompact).toBeUndefined();
+    expect(loaded.get(MSG_ID)?.quotaCompact).toBeUndefined();
+  });
+
   it('set/get/list/clear 触发 onChange，重启时无原 retryAt/resetsAt 的 retrying 兜底为 now + 1min', async () => {
     const file = path.join(dir, 'state.json');
     const store1 = new StateStore(file);

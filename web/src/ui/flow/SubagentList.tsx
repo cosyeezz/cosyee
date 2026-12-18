@@ -1,5 +1,5 @@
 // 子代理列表：每行一个子代理（后端图标 + 标题 + 状态徽章 + 用时 / token / 花费 + 模型 + 类型胶囊 + 后台标 + 状态图标 + 运行中委派的停止按钮），点击打开子代理浮层。
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { DelegateJobInfo, DelegateJobState, PriceTable, SubagentConfig, SubagentRun } from '@cosyee/shared';
 import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { formatCredits, formatUsd, inferRunSource, sessionCost, sourceBrand } from '../context/cost';
@@ -12,6 +12,7 @@ import { machineLabel, useLocalMachine } from '../../core/localMachine';
 import { formatDuration, prettyModel, runParams } from './format';
 import type { ActivityRun } from './sessionActivity';
 import { BACKEND_LABEL } from './subagentLabels';
+import { useCollapseAnchor } from './useCollapseAnchor';
 
 // 子代理标题文字特效：执行中流光（同状态行）；出错标红；完成保持正文色（图标已表示完成）
 export const SUBAGENT_TITLE_CLASS: Record<SubagentRun['status'], string> = {
@@ -175,26 +176,97 @@ export const SubagentList = memo(function SubagentList({
 }) {
   const delegate = useDelegateActions();
   const { subagentConfig, pricing, delegates } = useFlowMeta();
+  const [finishedOpen, setFinishedOpen] = useState(false);
+  const foldRef = useRef<HTMLLIElement>(null);
+  const captureFoldAnchor = useCollapseAnchor(finishedOpen, foldRef);
   const delegateByTool = useMemo(() => {
     if (!delegates || delegates.length === 0) return null;
     const map = new Map<string, DelegateJobInfo>();
     for (const j of delegates) map.set(j.toolUseId, j);
     return map;
   }, [delegates]);
+
+  // 未结束的（running / resuming / paused）始终在列表上方逐行显示；已结束的保持原顺序，
+  // 超过 3 条时在下方合成一行汇总，默认收起；展开状态留在组件 state，切会话时随 SessionDock 的 key 复位
+  const unfinished: Array<{ turnId: string; run: SubagentRun; job?: DelegateJobInfo }> = [];
+  const finished: Array<{ turnId: string; run: SubagentRun; job?: DelegateJobInfo }> = [];
+  let doneCount = 0;
+  let errorCount = 0;
+  let stoppedCount = 0;
+  for (const { turnId, run } of runs) {
+    const job = run.delegate === true ? delegateByTool?.get(run.toolUseId) : undefined;
+    const state = resolveDelegateState(run, job);
+    if (isDelegateUnfinished(state)) {
+      unfinished.push({ turnId, run, job });
+    } else {
+      finished.push({ turnId, run, job });
+      if (state === 'error') errorCount += 1;
+      else if (state === 'stopped') stoppedCount += 1;
+      else doneCount += 1;
+    }
+  }
+  const hasFold = finished.length > 3;
+  const showFinished = !hasFold || finishedOpen;
+  const renderRow = ({ turnId, run, job }: { turnId: string; run: SubagentRun; job?: DelegateJobInfo }) => (
+    <SubagentRow
+      key={run.toolUseId}
+      turnId={turnId}
+      run={run}
+      cfg={subagentConfig}
+      pricing={pricing}
+      job={job}
+      onOpenSubagent={onOpenSubagent}
+      onStop={delegate?.stop}
+    />
+  );
+
   return (
     <ul className="cz-flow__agents-list">
-      {runs.map(({ turnId, run }) => (
-        <SubagentRow
-          key={run.toolUseId}
-          turnId={turnId}
-          run={run}
-          cfg={subagentConfig}
-          pricing={pricing}
-          job={run.delegate === true ? delegateByTool?.get(run.toolUseId) : undefined}
-          onOpenSubagent={onOpenSubagent}
-          onStop={delegate?.stop}
-        />
-      ))}
+      {unfinished.map(renderRow)}
+      {hasFold && (
+        <li
+          ref={foldRef}
+          className={`cz-flow__agent-item cz-flow__agents-fold-item${finishedOpen ? ' is-sticky' : ''}`}
+        >
+          <button
+            type="button"
+            className="cz-flow__agents-fold"
+            aria-expanded={finishedOpen}
+            title={finishedOpen ? '收起已结束的子代理' : '展开已结束的子代理'}
+            onClick={() => {
+              captureFoldAnchor();
+              setFinishedOpen((open) => !open);
+            }}
+          >
+            <span className="cz-flow__agents-fold-label">已结束 {finished.length}</span>
+            <span className="cz-flow__agents-fold-counts">
+              {doneCount > 0 && (
+                <span className="cz-flow__agents-fold-count" data-delegate-state="done">
+                  <Icon name={DELEGATE_ICON.done} size={14} />
+                  {doneCount}
+                </span>
+              )}
+              {errorCount > 0 && (
+                <span
+                  className="cz-flow__agents-fold-count cz-flow__agents-fold-count--error cz-st-error"
+                  data-delegate-state="error"
+                >
+                  <Icon name={DELEGATE_ICON.error} size={14} />
+                  {errorCount}
+                </span>
+              )}
+              {stoppedCount > 0 && (
+                <span className="cz-flow__agents-fold-count" data-delegate-state="stopped">
+                  <Icon name={DELEGATE_ICON.stopped} size={14} />
+                  {stoppedCount}
+                </span>
+              )}
+            </span>
+            <Icon name="chevron" size={14} open={finishedOpen} className="cz-flow__chev" />
+          </button>
+        </li>
+      )}
+      {showFinished && finished.map(renderRow)}
     </ul>
   );
 });

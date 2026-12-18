@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Manager } from '../claude/manager.js';
+import type { SessionConfig, StopInfo } from '@cosyee/shared';
+import { Manager, retryPromptText } from '../claude/manager.js';
+import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { Sessions } from '../sessions.js';
@@ -199,6 +201,136 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
   expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: true });
   expect(engines.get(id).accountId).toBe('a');
   expect(handoff).toHaveBeenCalledOnce();
+});
+
+it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复原绑定形态', async engine => {
+  const store = new StateStore(path.join(root, 'quota.json'));
+  const stops = new StopStore(store);
+  const original: SessionConfig = { engine, model: 'original', effort: 'high', permissionMode: 'plan' };
+  let current = original;
+  const target = { account: 'b', model: 'provider/compact' };
+  const models = async () => [{ id: target.model, name: 'Compact' }];
+  const loggedIn = vi.fn(() => true);
+  const m = new Manager({
+    engines, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
+    configs: { get: () => current, set: (_, cfg) => { current = cfg; } },
+    engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    engineLoggedIn: loggedIn, agyModels: models, codexModels: models, piModels: models,
+  });
+  const nativeId = 'native';
+  const binding = { engine, nativeId, ...(engine === 'pi' ? {} : { accountId: 'a' }) };
+  engines.set(id, binding);
+  vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(root, 'codex-accounts'));
+  const file = (account: string) => engine === 'agy' ? path.join(root, account, 'conversations', 'native.db')
+    : engine === 'codex' ? path.join(root, 'codex-accounts', account, 'sessions', 'native.jsonl') : path.join(root, 'shared.jsonl');
+  fs.mkdirSync(path.dirname(file('a')), { recursive: true });
+  fs.writeFileSync(file('a'), 'initial');
+  const events: string[] = [];
+  vi.spyOn(m as any, 'createEngine').mockImplementation((...args: unknown[]) => {
+    const accountId = engines.get(id).accountId!;
+    const runner = {
+      accountId, engine, config: args[3], status: 'idle', alive: true, exited: true, cwd: root,
+      setDraining() {}, setHoldForRestart() {}, queueItems: () => [], promptItems: () => [],
+      shutdown() { events.push('stop ' + accountId); },
+      async loadSession() {
+        events.push('load ' + accountId + ' ' + fs.readFileSync(file(accountId), 'utf8'));
+        if (engine === 'pi') engines.set(id, { engine, accountId, nativeId: 'updated' });
+      },
+      send(text: string, cfg: SessionConfig) {
+        events.push([accountId, cfg.model, text].join(' '));
+        if (text === '/compact') {
+          fs.writeFileSync(file(accountId), 'compacted');
+          m['onRunnerTurnEnd'](id, runner as never, root, { ok: true, compactedInTurn: true } as never);
+        }
+      },
+    };
+    return runner;
+  });
+  const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: 'limit', at: 1, attempts: 0, cwd: root };
+  stops.set(id, stop);
+  loggedIn.mockReturnValueOnce(false);
+  expect(m.setStopOnReset(id, 'compact', target)).toMatchObject({ ok: false, error: expect.stringContaining('未登录') });
+  expect(await m['executeQuotaCompact'](id, stop, target)).toEqual({ ok: true });
+  expect(events).toEqual([
+    'load b initial', 'b provider/compact /compact', 'stop b', 'load a compacted', 'a original ' + retryPromptText('rate_limit'),
+  ]);
+  expect(current).toEqual(original);
+  expect(engines.get(id)).toEqual(engine === 'pi' ? { engine, nativeId: 'updated' } : binding);
+  expect(stops.get(id)?.state).toBe('retrying');
+  await m.awaitRunnerExit(id);
+  await m.shutdown();
+  await store.idle();
+});
+
+it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 Codex，不拉起 CLI', async () => {
+  const store = new StateStore(path.join(root, 'quota.json'));
+  const stops = new StopStore(store);
+  const originalConfig = { engine: 'codex', model: 'original', effort: 'high' } as const;
+  const target = { account: 'b', model: 'borrowed' };
+  const originalBinding = { kind: 'engine', binding: { engine: 'codex', nativeId: 'native' } } as const;
+  const info: StopInfo = {
+    kind: 'rate_limit', state: 'compacting', attempts: 0, at: 1, cwd: root, reason: 'limit',
+    quotaCompact: { phase: 'switching-out', originalAccount: 'a', originalBinding, originalConfig, target },
+  };
+  stops.set(id, info);
+  engines.set(id, { engine: 'codex', nativeId: 'native', accountId: 'b' });
+  vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(root, 'codex-accounts'));
+  const file = (account: string) => path.join(root, 'codex-accounts', account, 'sessions', 'native.jsonl');
+  fs.mkdirSync(path.dirname(file('b')), { recursive: true });
+  fs.writeFileSync(file('b'), 'compacted');
+  const set = vi.fn();
+  const m = new Manager({
+    engines, stops, dots: new DotState(store), sessions: manager['sessions'], deferRecover: true, retryPollMs: 0,
+    configs: { get: () => null, set },
+    engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+  });
+  const create = vi.spyOn(m as any, 'createEngine');
+  m.handle({ send: vi.fn() }, { t: 'send', sessionId: id, id, cwd: root, config: originalConfig, text: '追加', isNew: false });
+  expect(stops.get(id)).toEqual(info);
+  expect(m['queueStore']?.read(id)).toMatchObject([{ text: '追加', state: 'held' }]);
+  expect(await m.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, code: 409 });
+  m.startRecovery();
+  await vi.waitFor(() => expect(stops.get(id)?.state).toBe('waiting'));
+  expect(stops.get(id)?.error).toContain('服务重启');
+  expect(engines.get(id)).toEqual(originalBinding.binding);
+  expect(set).toHaveBeenCalledWith(id, originalConfig);
+  expect(fs.readFileSync(file('a'), 'utf8')).toBe('compacted');
+  expect(create).not.toHaveBeenCalled();
+  await m.shutdown();
+  await store.idle();
+});
+
+it.each(['迁移失败', '拒绝切换模型'])('Agy 额度压缩%s 不转为交接或用其它模型发送', async mode => {
+  const store = new StateStore(path.join(root, 'quota.json'));
+  const stops = new StopStore(store);
+  const m = new Manager({
+    engines, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
+    configs: { get: () => ({ ...config, engine: 'agy' }), set: vi.fn() },
+    engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    agyModels: async () => [{ id: 'compact', name: 'Compact' }],
+  });
+  engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'missing' });
+  const send = vi.fn();
+  if (mode === '拒绝切换模型') {
+    const src = path.join(root, 'a', 'conversations');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'missing.db'), 'initial');
+    vi.spyOn(m as any, 'createEngine').mockReturnValue({
+      config: { model: 'other' }, loadSession: vi.fn(), shutdown: vi.fn(), exited: true, send,
+    });
+  }
+  const handoff = vi.spyOn(m, 'handoffSession');
+  const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: 'limit', at: 1, attempts: 0, cwd: root };
+  stops.set(id, stop);
+  expect(await m['executeQuotaCompact'](id, stop, { account: 'b', model: 'compact' })).toMatchObject({ ok: false });
+  expect(handoff).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  expect(stops.get(id)).toMatchObject({
+    state: 'waiting', error: expect.stringContaining(mode === '迁移失败' ? 'ENOENT' : '未能切换到所选模型'),
+  });
+  expect(engines.get(id).accountId).toBe('a');
+  await m.shutdown();
+  await store.idle();
 });
 
 it('agy 上下文使用最近上报的窗口，返回静态原生+桥工具目录并开放 toolsManaged', async () => {

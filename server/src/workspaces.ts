@@ -1,5 +1,6 @@
 // 工作空间列表与持久化：~/.cosyee/state.json = { workspaces, current, unread }，原子写。
 import { isEngineId } from './engine/sessionEngines.js';
+import { cloneStop } from './stops.js';
 import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1387,23 +1388,14 @@ function sanitize(raw: unknown): PersistedState {
       if (!STOP_KINDS.includes(e.kind as StopKind) || !STOP_STATES.includes(e.state as StopState)) continue;
       if (typeof e.reason !== 'string') continue;
       const attempts = Math.max(0, Math.floor(num(e.attempts, 0)));
-      const info: StopInfo = {
+      s.stops[sid] = cloneStop({
+        ...e,
         kind: e.kind as StopKind,
         reason: e.reason,
         attempts,
         state: e.state as StopState,
         at: num(e.at, 0),
-      };
-      if (typeof e.retryAt === 'number' && Number.isFinite(e.retryAt)) info.retryAt = e.retryAt;
-      if (typeof e.resetsAt === 'number' && Number.isFinite(e.resetsAt) && e.resetsAt > 0) info.resetsAt = e.resetsAt;
-      if (typeof e.cwd === 'string' && e.cwd.length > 0) info.cwd = e.cwd;
-      if (typeof e.account === 'string' && e.account.length > 0) info.account = e.account;
-      const sg = e.suggest as Record<string, unknown> | undefined;
-      if (sg && typeof sg === 'object' && typeof sg.account === 'string' && sg.account.length > 0 && typeof sg.remainPct === 'number' && Number.isFinite(sg.remainPct)) {
-        info.suggest = { account: sg.account, remainPct: sg.remainPct };
-      }
-      if (e.onReset === 'retry' || e.onReset === 'handoff' || e.onReset === 'switch') info.onReset = e.onReset;
-      s.stops[sid] = info;
+      });
     }
   }
   s.handoffPrefs = sanitizeHandoffPrefs(o.handoffPrefs, (aid, engine) => {
@@ -1457,7 +1449,7 @@ export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engi
 }
 const PLAN_STATUSES: PlanStatus[] = ['pending', 'approved', 'handoff', 'dropped'];
 const STOP_KINDS: StopKind[] = ['rate_limit', 'transient', 'fatal', 'interrupted'];
-const STOP_STATES: StopState[] = ['waiting', 'retrying', 'gave_up', 'stopped'];
+const STOP_STATES: StopState[] = ['waiting', 'retrying', 'compacting', 'gave_up', 'stopped'];
 
 export function workspaceName(p: string): string {
   const base = path.basename(p);
