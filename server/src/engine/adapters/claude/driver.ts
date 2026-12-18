@@ -1,16 +1,16 @@
 import { fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverStart,
   type EngineDriver, type ResolvedResources } from '../../contract.js';
 import { execute, resolveCli } from './cli.js';
-import { ClaudeSession } from './session.js';
+import { ClaudeSession, type ClaudeIdleOptions } from './session.js';
 
 const empty: ResolvedResources = { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] };
 
 /** engine-host 与宿主使用同一个入口。每个驱动只定位一次。 */
-export async function createDriver(ctx: DriverContext): Promise<EngineDriver> {
-  return createClaudeDriver(ctx.cli ? ctx : { ...ctx, cli: await resolveCli(ctx.platform) });
+export async function createDriver(ctx: DriverContext, idle?: ClaudeIdleOptions): Promise<EngineDriver> {
+  return createClaudeDriver(ctx.cli ? ctx : { ...ctx, cli: await resolveCli(ctx.platform) }, idle);
 }
 
-export function createClaudeDriver(ctx: DriverContext): EngineDriver {
+export function createClaudeDriver(ctx: DriverContext, idle?: ClaudeIdleOptions): EngineDriver {
   const sessions = new Map<ClaudeSession, { ready: Promise<ClaudeSession>; released: boolean }>();
   const probes = new Set<ReturnType<typeof execute>>();
   let disposed = false;
@@ -19,7 +19,7 @@ export function createClaudeDriver(ctx: DriverContext): EngineDriver {
     const session = new ClaudeSession(ctx, { ...spec }, event => {
       if (event.kind === 'exit') sessions.delete(session);
       emit(event);
-    });
+    }, idle);
     const pending = { ready: session.open(), released: false };
     sessions.set(session, pending);
     try {

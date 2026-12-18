@@ -3,9 +3,11 @@ import { REQUIRED_CAPS } from '@cosyee/shared';
 import { fault, type EngineAdapter, type NativeSessionRef } from '../../contract.js';
 import { AccountSites, type AccountOptions } from './accounts.js';
 import { createDriver } from './driver.js';
+import type { ClaudeIdleOptions } from './session.js';
 import { ClaudeHistory, type ClaudeMessageMeta, type LegacySession } from './history.js';
 
 export interface ClaudeOptions extends AccountOptions {
+  idle?: ClaudeIdleOptions;
   /** 已安装的宿主 CLI 版本，由组件管理服务提供。 */
   version(): Promise<string>;
   legacy?(id: string): LegacySession | undefined;
@@ -49,7 +51,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter {
       if (!/^\d+\.\d+\.\d+$/.test(version)) throw fault('ENGINE_UNAVAILABLE', '无法确定宿主机的 Claude CLI 版本');
       return { kind: 'npm', package: '@anthropic-ai/claude-code', version, bin: 'claude' };
     },
-    createDriver,
+    createDriver: ctx => createDriver(ctx, o.idle),
     nativeHistory: history,
     migrate: m => history.migrate(m),
     adopt: id => history.adopt(id),

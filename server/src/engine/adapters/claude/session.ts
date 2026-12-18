@@ -2,11 +2,20 @@ import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type 
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
 import { fault, toEngineError, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import type { Scheduler } from '../../../scheduler/index.js';
 import { launch, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
 import { inventory, policy, sdkRequest, userFrame, type Json, type Policy } from './resources.js';
 
 type Emit = (event: DriverEvent) => void;
+
+export interface ClaudeIdleOptions {
+  idleMs?: number;
+  probeIdleMs?: number;
+  scheduler?: Pick<Scheduler, 'upsertKeyed' | 'unregister'>;
+  /** 宿主后台任务和委派，另加驱动自己追踪的 CLI 任务。 */
+  hasBackground?(sessionId: string): boolean;
+}
 
 export class ClaudeSession implements DriverSession {
   native: NativeSessionRef | null;
@@ -26,7 +35,9 @@ export class ClaudeSession implements DriverSession {
   private readonly subagentTools = new Set<string>();
   private readonly usageOwners = new Map<string, Pick<EngineUsage, 'turnId' | 'scope' | 'toolUseId'>>();
   private timer?: NodeJS.Timeout;
-  private idle?: NodeJS.Timeout;
+  private idle?: () => void;
+  private idleKey?: string;
+  private probe = true;
   private draining?: () => void;
   private closing?: Promise<void>;
   private stopping = false;
@@ -38,7 +49,8 @@ export class ClaudeSession implements DriverSession {
   private pendingCompact?: string;
   private compactDeferred = false;
 
-  constructor(private ctx: DriverContext, readonly spec: DriverStart, private emit: Emit) {
+  constructor(private ctx: DriverContext, readonly spec: DriverStart, private emit: Emit,
+    private readonly idleOptions: ClaudeIdleOptions = {}) {
     this.native = spec.native ?? null;
     this.current = policy(spec);
   }
@@ -120,7 +132,8 @@ export class ClaudeSession implements DriverSession {
   }
 
   private begin(id: string, messageIds: string[]) {
-    clearTimeout(this.idle);
+    this.clearIdle();
+    this.probe = false;
     this.turn = { id, interrupted: false };
     this.emit({ kind: 'turn.start', data: { turnId: id, messageIds, anchor: messageIds[0],
       startedBy: messageIds.length ? 'message' : 'engine', startedAt: Date.now() } });
@@ -133,10 +146,17 @@ export class ClaudeSession implements DriverSession {
 
   async prompt(turn: { turnId: string; messages: DriverMessage[] }) {
     if (this.rotating) await this.rotating;
-    const frame = await this.prepare(turn.messages);
-    if (this.exited || this.closing || this.stopping) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
-    if (this.turn) throw fault('CONFLICT', 'Claude 正在执行上一轮');
-    this.cli.write(frame);
+    // 展开 Skill 要异步读取文件，不能等到 write 成功才撤掉回收。
+    this.clearIdle();
+    try {
+      const frame = await this.prepare(turn.messages);
+      if (this.exited || this.closing || this.stopping) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+      if (this.turn) throw fault('CONFLICT', 'Claude 正在执行上一轮');
+      this.cli.write(frame);
+    } catch (error) {
+      this.armIdle();
+      throw error;
+    }
     if (!this.native && !this.spec.ephemeral) {
       this.native = { kind: 'claude', id: this.spec.sessionId };
       this.emit({ kind: 'native', data: this.native });
@@ -391,7 +411,11 @@ export class ClaudeSession implements DriverSession {
       }
       return;
     }
-    if (msg.type === 'system' && msg.subtype === 'init') this.initTools = msg.tools;
+    if (msg.type === 'system' && msg.subtype === 'init') {
+      this.initTools = msg.tools;
+      // 续轮 init 可能先于正文。刷新旧截止时间，正式开轮时由 begin 撤销。
+      if (this.idle && !msg.parent_tool_use_id) this.armIdle();
+    }
     const usage = msg.type === 'assistant' ? usageFrom(msg, !!this.compacting) : null;
     if (usage) {
       const owner = this.usageOwners.get(usage.requestId);
@@ -502,7 +526,6 @@ export class ClaudeSession implements DriverSession {
       default: return;
     }
     this.emit({ kind: 'background', data: { tasks: [...this.tasks.values()] } });
-    if (!this.turn) this.armIdle();
     if (this.waiting && !this.turn?.interrupted && ![...this.tasks.values()].some(t => t.awaited)) {
       const end = this.waiting;
       this.timeout(() => this.finish(end), 20_000);
@@ -626,18 +649,55 @@ export class ClaudeSession implements DriverSession {
     this.timer.unref();
   }
 
-  private armIdle() {
-    clearTimeout(this.idle);
-    if (this.exited || this.closing || this.turn || this.tasks.size || this.cards.size) return;
-    this.idle = setTimeout(() => { void this.close(); }, 30 * 60_000);
-    this.idle.unref();
+  private clearIdle() {
+    const cancel = this.idle;
+    this.idle = undefined;
+    cancel?.();
+  }
+
+  private armIdle(): void {
+    this.clearIdle();
+    if (this.exited || this.closing || this.stopping || this.turn) return;
+    const { scheduler, hasBackground, probeIdleMs = 60_000, idleMs = 30 * 60_000 } = this.idleOptions;
+    const delayMs = Math.max(1, this.probe ? probeIdleMs : idleMs);
+    const { sessionId } = this.spec;
+    let cancel: () => void;
+    const run = () => {
+      if (this.idle !== cancel) return;
+      this.clearIdle();
+      if (this.exited || this.closing || this.stopping || this.turn) return;
+      try {
+        if (this.tasks.size || this.cards.size || this.calls.size || this.compacting || hasBackground?.(sessionId)) {
+          return this.armIdle();
+        }
+      } catch {
+        this.ctx.log('warn', '无法确认 Claude 后台任务状态，延后回收');
+        return this.armIdle();
+      }
+      return this.close();
+    };
+    if (scheduler) {
+      const id = scheduler.upsertKeyed({
+        id: 'session.claude.idle-reclaim', owner: `session:${sessionId}`, title: 'Claude 会话空闲回收',
+        group: 'session', lane: 'memory', cost: 'low', schedule: { kind: 'delay', delayMs }, run,
+      }, this.idleKey ??= `${sessionId}:${crypto.randomUUID()}`);
+      cancel = () => scheduler.unregister(id);
+    } else {
+      // 独立 engine-host 没有启动宿主的调度器。
+      const timer = setTimeout(() => {
+        void run()?.catch(() => this.ctx.log('warn', 'Claude 空闲回收失败'));
+      }, delayMs);
+      timer.unref();
+      cancel = () => clearTimeout(timer);
+    }
+    this.idle = cancel;
   }
 
   private exit(closed: boolean) {
     if (this.exited) return;
     this.exited = true;
     clearTimeout(this.timer);
-    clearTimeout(this.idle);
+    this.clearIdle();
     this.subagentTools.clear();
     this.cancel('closed');
     const error = closed ? undefined : fault('ENGINE_UNAVAILABLE', 'Claude 进程意外退出', { retryable: true }).error;
@@ -649,6 +709,7 @@ export class ClaudeSession implements DriverSession {
   }
 
   close(o?: { drain?: boolean }): Promise<void> {
+    this.clearIdle();
     return this.closing ??= this.shutdown(!!o?.drain);
   }
 

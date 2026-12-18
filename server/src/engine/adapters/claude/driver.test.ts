@@ -2,9 +2,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Scheduler } from '../../../scheduler/index.js';
+import { MainSessions } from '../../consumers/main.js';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
+import { createHostTestRegistry } from '../../runtime/testing.js';
 import { createClaudeDriver } from './driver.js';
 import { FakeClaude } from './fake.js';
+import { createClaudeAdapter } from './index.js';
+import type { ClaudeIdleOptions } from './session.js';
 import { failure, quotaFrom, usageFrom } from './protocol.js';
 import type { Json } from './resources.js';
 
@@ -13,6 +18,7 @@ let cli: FakeClaude;
 let ctx: DriverContext;
 let spec: DriverStart;
 let driver: ReturnType<typeof createClaudeDriver>;
+let scheduler: Scheduler | undefined;
 const events: DriverEvent[] = [];
 const message = (text: string): DriverMessage => ({
   messageId: crypto.randomUUID(), content: [{ type: 'text', text }], source: 'user',
@@ -37,7 +43,129 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await driver.dispose();
+  await scheduler?.shutdown();
+  scheduler = undefined;
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
   await fs.rm(root, { recursive: true, force: true });
+});
+
+async function timed(options: ClaudeIdleOptions = {}) {
+  await driver.dispose();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  scheduler = new Scheduler();
+  scheduler.startForTest();
+  driver = createClaudeDriver(ctx, { scheduler, ...options });
+  const session = await start();
+  return { session, clock: scheduler, proc: cli.processes[0] };
+}
+
+it.each(['宿主', '独立驱动'])('%s 首轮前 60 秒回收，按主动关闭上报', async mode => {
+  const { clock, proc } = await timed(mode === '宿主' ? {} : { scheduler: undefined });
+  if (mode === '宿主') {
+    expect(clock.snapshot()).toMatchObject([{ baseId: 'session.claude.idle-reclaim',
+      id: expect.stringContaining('session.claude.idle-reclaim:' + spec.sessionId + ':'),
+      owner: 'session:' + spec.sessionId, lane: 'memory', nextAt: Date.now() + 60_000 }]);
+  }
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(proc.stopped).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(proc.stopped).toBe(true);
+  await wait('exit');
+  expect(events.at(-1)).toMatchObject({ kind: 'exit', data: { reason: 'closed', error: undefined } });
+  expect(clock.snapshot()).toEqual([]);
+});
+
+it('发消息立即撤销计时，跨过探测截止点仍运行，回合结束重新计满 30 分钟', async () => {
+  const { session, clock, proc } = await timed();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await vi.advanceTimersByTimeAsync(59_999);
+  const sending = session.prompt(prompt());
+  expect(clock.snapshot()).toEqual([]);
+  await sending;
+  await vi.advanceTimersByTimeAsync(60_001);
+  expect(proc.stopped).toBe(false);
+  cli.wait('hold').release();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(order()).toEqual(['turn.start', 'ok']);
+  expect(clock.snapshot()[0].nextAt).toBe(Date.now() + 30 * 60_000);
+  await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+  expect(proc.stopped).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(proc.stopped).toBe(true);
+});
+
+it('准备消息失败恢复探测计时，自发续轮撤销计时，采用自定义回收周期', async () => {
+  const { session, clock, proc } = await timed({ probeIdleMs: 500, idleMs: 1000 });
+  await expect(session.prompt({ turnId: 't', messages: [{ ...message(''), content: [
+    { type: 'image', data: 'bad', mediaType: 'invalid' },
+  ] }] })).rejects.toThrow();
+  expect(clock.snapshot()[0].nextAt).toBe(Date.now() + 500);
+  await vi.advanceTimersByTimeAsync(499);
+  proc.send({ type: 'system', subtype: 'init', tools: [] });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(proc.stopped).toBe(false);
+  expect(clock.snapshot()[0].nextAt).toBe(Date.now() + 499);
+  proc.send({ type: 'assistant', message: { content: [{ type: 'text', text: '续轮' }] } });
+  expect(clock.snapshot()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(500);
+  proc.send({ type: 'result' });
+  expect(clock.snapshot()[0].nextAt).toBe(Date.now() + 1000);
+  await session.close();
+  expect(clock.snapshot()).toEqual([]);
+});
+
+it('后台委派和 CLI 常驻任务在截止点重新排期，清空后按同一周期回收', async () => {
+  const hasBackground = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  const { clock, proc } = await timed({ probeIdleMs: 100, hasBackground });
+  const [job] = clock.snapshot();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(hasBackground).toHaveBeenCalledWith(spec.sessionId);
+  expect(proc.stopped).toBe(false);
+  expect(clock.snapshot()).toMatchObject([{ id: job.id, nextAt: Date.now() + 100 }]);
+  proc.send({ type: 'system', subtype: 'task_started', task_type: 'local_bash', task_id: 'bg' });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(proc.stopped).toBe(false);
+  expect(clock.snapshot()).toMatchObject([{ id: job.id, nextAt: Date.now() + 100 }]);
+  proc.send({ type: 'system', subtype: 'task_notification', task_id: 'bg' });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(proc.stopped).toBe(true);
+  expect(clock.snapshot()).toEqual([]);
+});
+
+it('Claude 回收经运行时进入 MainSession，关闭不产生停止记录', async () => {
+  vi.stubEnv('COSYEE_CLAUDE', 'fake-claude');
+  scheduler = new Scheduler();
+  scheduler.startForTest();
+  const adapter = createClaudeAdapter({
+    machine: 'local', baseHome: root, version: async () => '2.1.351', idle: { scheduler },
+    accounts: {
+      listAsync: async () => ({ list: [{ id: 'one', label: 'one', name: null, plan: null, loggedIn: true,
+        disabled: false, isDefault: true, active: true }] }),
+      dirFor: () => null, activeId: () => 'one', subagentClaudeId: () => 'one',
+      sessionAccountState: () => ({ id: 'one', missing: false }),
+    },
+  });
+  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn });
+  const saveStop = vi.fn(), closed = vi.fn();
+  const sessions = new MainSessions(registry, () => ({
+    saveStop, onEvent: e => { if (e.kind === 'closed') closed(e.data); },
+  }));
+  try {
+    const main = await sessions.open({ type: adapter.type, cwd: root, sessionId: spec.sessionId });
+    cli.scripts.push([{ kind: 'text', text: '完成' }]);
+    await main.send(message('开始'));
+    await vi.waitFor(() => expect(main.state.lastTurn?.outcome).toBe('ok'));
+    saveStop.mockClear();
+    await scheduler.runNow(scheduler.snapshot()[0].id);
+    await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+    expect(cli.processes.at(-1)?.stopped).toBe(true);
+    expect(main.stop).toBeNull();
+    expect(saveStop).not.toHaveBeenCalled();
+  } finally {
+    await sessions.dispose();
+    await registry.dispose();
+  }
 });
 
 it('探测版本、模型、额度、工具不发模型请求，临时进程全部释放', async () => {
@@ -56,6 +184,7 @@ it('崩溃保留部分正文，先收轮再退出，重复关闭无多余终态'
   await wait('exit');
   await session.close();
   expect(order()).toEqual(['turn.start', 'error', 'exit']);
+  expect(events.at(-1)).toMatchObject({ kind: 'exit', data: { reason: 'crashed' } });
   expect(events.find(e => e.kind === 'turn.end')?.data).toMatchObject({ text: '前半段', error: { retryable: true } });
 });
 
