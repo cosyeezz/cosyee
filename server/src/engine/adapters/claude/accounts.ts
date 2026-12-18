@@ -10,9 +10,25 @@ const storage = '/storage';
 const config = '/home/self/.claude';
 const unsupported = () => fault('UNSUPPORTED', 'macOS 的 Claude 暂只支持直连');
 
+/** 旧账号源可补充的展示字段；未提供时按分组/引擎推导。 */
+export interface ClaudeAccountEntry extends AccountEntry {
+  groupLabel?: string;
+  icon?: string;
+  locked?: string;
+  /** Kiro 凭据组 ID；缺省时 Claude 的 Kiro 账号按账号 id（旧 kiro.rs 分组名）推导。 */
+  kiroId?: string;
+}
+
+export interface ClaudeAccountInfo extends EngineAccountInfo {
+  kiroId?: string;
+}
+
+const GROUP_LABELS: Record<string, string> = { claude: 'Claude 订阅', api: 'API', kiro: 'Kiro', wb: 'CodeBuddy' };
+const GROUP_ICONS: Record<string, string> = { claude: 'claude', api: 'api', kiro: 'kiro', wb: 'codebuddy' };
+
 // 只依赖原账号服务的本地只读接口。账号页和网关由宿主在接线时注入。
 export interface ClaudeAccounts {
-  listAsync(): Promise<{ list: AccountEntry[]; apiGroups?: ApiGroupMaps }>;
+  listAsync(): Promise<{ list: ClaudeAccountEntry[]; apiGroups?: ApiGroupMaps }>;
   activeId(): string;
   subagentClaudeId(): string;
   dirFor(id: string): string | null | undefined;
@@ -48,10 +64,16 @@ export class AccountSites {
     return { machine: this.o.machine, type, accountId };
   }
 
-  private info(a: AccountEntry): EngineAccountInfo {
+  private info(a: ClaudeAccountEntry): ClaudeAccountInfo {
+    const group = a.apiTag || (a.kiro ? 'kiro' : a.codebuddy ? 'wb' : a.api ? 'api' : 'claude');
+    const kiroId = a.kiroId ?? (a.kiro ? a.id : undefined);
     return {
       ref: this.ref(a.id), label: a.label || (a.isDefault ? '默认账号' : 'Claude'),
-      group: a.apiTag || (a.kiro ? 'kiro' : a.codebuddy ? 'wb' : a.api ? 'api' : 'claude'),
+      group,
+      groupLabel: a.groupLabel || GROUP_LABELS[group] || group,
+      icon: a.icon || GROUP_ICONS[group] || 'api',
+      ...(a.locked ? { locked: a.locked } : {}),
+      ...(kiroId ? { kiroId } : {}),
       isDefault: a.active, plan: a.plan ?? undefined,
       state: a.disabled ? 'disabled' : a.loggedIn && a.codebuddy?.loggedIn !== false ? 'ready' : 'auth-required',
       loginId: a.kiro ? 'kiro:' + a.id : undefined,

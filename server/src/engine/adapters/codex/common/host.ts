@@ -15,6 +15,9 @@ interface Entry {
   disabled?: boolean;
   authMode?: string | null;
   plan?: string | null;
+  groupLabel?: string;
+  icon?: string;
+  locked?: string;
 }
 
 export interface HostOptions {
@@ -70,7 +73,10 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
           if (!st?.isFile()) state = 'auth-required';
         } catch { state = 'unknown'; }
       }
+      const modeLabel = a.authMode === 'chatgpt' ? 'ChatGPT' : a.authMode === 'apiKey' ? 'API Key' : undefined;
       return { ref: ref(a.id), label: a.label || label, group: a.authMode ?? undefined,
+        groupLabel: a.groupLabel || modeLabel || (a.authMode ?? label), icon: a.icon || type,
+        ...(a.locked ? { locked: a.locked } : {}),
         plan: a.plan ?? undefined, state, isDefault: false };
     }));
     const active = result.find((a, i) => entries[i].active && a.state === 'ready') ?? result.find(a => a.state === 'ready');
@@ -149,12 +155,11 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       return { ...native, id: r.sessionId };
     },
     spawnLogin,
-    ...codex ? {
-      async login(id: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess> {
-        if (!options.placement) throw fault('UNSUPPORTED', '尚未接入 Codex 登录服务');
-        const placement = typeof options.placement === 'function' ? options.placement() : options.placement;
-        return spawnLogin(placement, id, (o?.mode ?? 'chatgpt') as LoginMode, o?.signal);
-      },
-    } : {},
+    async login(id: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess> {
+      if (!options.placement)
+        throw fault('UNSUPPORTED', codex ? '尚未接入 Codex 登录服务' : '尚未接入 Antigravity 登录服务');
+      const placement = typeof options.placement === 'function' ? options.placement() : options.placement;
+      return spawnLogin(placement, id, (o?.mode ?? (codex ? 'chatgpt' : 'agy')) as LoginMode, o?.signal);
+    },
   };
 }

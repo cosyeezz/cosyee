@@ -134,14 +134,28 @@ it('Codex login 对未知方式和缺少 Placement 报 UNSUPPORTED', async () =>
   expect(h.spawn).not.toHaveBeenCalled();
 });
 
-it('Agy 不新增 login，原有能力与 spawnLogin 保持不变', () => {
+it('Agy login 复用 spawnLogin 的 agy 模式，能力与实现一致', async () => {
   const h = codexHarness();
+  const resolve = vi.fn(() => ({ mode: 'host' as const }));
+  const placement: LoginPlacement = { resolve, spawn: h.spawn, forwardLogin: h.forwardLogin };
   const agy = createAgyAdapter({
-    machine: 'local', accounts: accounts(), cli: { command: 'fake-agy' }, placement: () => h.placement,
+    machine: 'local', accounts: accounts(), cli: { command: 'fake-agy' }, placement: () => placement,
   });
-  expect(Object.hasOwn(agy, 'login')).toBe(false);
-  expect(agy.login).toBeUndefined();
+  expect(Object.hasOwn(agy, 'login')).toBe(true);
+  expect(typeof agy.login).toBe('function');
   expect(typeof agy.spawnLogin).toBe('function');
   expect(agy.capabilities.some(c => c.id === 'login')).toBe(true);
   expect(agy.capabilities.some(c => c.id === 'rewind')).toBe(false);
+  expect(await agy.login!('acc')).toBe(h.proc);
+  expect(h.spawn).toHaveBeenCalledWith(
+    { machine: 'local', type: 'agy', accountId: 'acc' }, 'fake-agy',
+    expect.arrayContaining(['acp', '--login', '--gemini-dir', '--app-data-dir']),
+    expect.objectContaining({ env: expect.objectContaining({ SSH_CONNECTION: expect.any(String) }) }));
+  h.exited.resolve({ code: 0, signal: null });
+
+  const before = resolve.mock.calls.length;
+  await expect(agy.login!('acc', { mode: 'bogus' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(resolve.mock.calls.length).toBe(before);
+  const noPlacement = createAgyAdapter({ machine: 'local', accounts: accounts(), cli: { command: 'fake-agy' } });
+  await expect(noPlacement.login!('acc')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });

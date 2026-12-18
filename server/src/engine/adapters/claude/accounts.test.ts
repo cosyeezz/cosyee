@@ -120,3 +120,26 @@ it('未登录的账号能按所属账号启动交互登录，不启动真实进�
     expect.objectContaining({ signal, env: expect.objectContaining({ CLAUDE_CONFIG_DIR: dir }) }));
   await expect(sites.login('extra', { mode: 'browser' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
+
+it('账号投影补齐分组显示名、图标、锁定原因与 Kiro 凭据组 ID', async () => {
+  row.kiro = { method: 'apiKey', proxy: 'ready', error: null, credential: 'ok' };
+  const apiRow: AccountEntry = { ...row, id: 'api-1', api: { baseUrl: '', authType: 'apiKey', keyHint: '' } };
+  delete apiRow.kiro;
+  const list = [
+    row,
+    apiRow,
+    { ...apiRow, id: 'tagged', apiTag: 'custom' },
+    { ...apiRow, id: 'locked', locked: '仅限直连', groupLabel: '自选组', icon: 'pi' },
+  ];
+  const sites = new AccountSites({
+    ...options,
+    accounts: { ...options.accounts, listAsync: async () => ({ list }) },
+  });
+  const got = await sites.list();
+  expect(got[0]).toMatchObject({ group: 'kiro', groupLabel: 'Kiro', icon: 'kiro', loginId: 'kiro:extra', kiroId: 'extra' });
+  expect(got[1]).toMatchObject({ group: 'api', groupLabel: 'API', icon: 'api' });
+  expect(got[1].locked).toBeUndefined();
+  expect('kiroId' in got[1]).toBe(false);
+  expect(got[2]).toMatchObject({ group: 'custom', groupLabel: 'custom', icon: 'api' });
+  expect(got[3]).toMatchObject({ group: 'api', groupLabel: '自选组', icon: 'pi', locked: '仅限直连' });
+});

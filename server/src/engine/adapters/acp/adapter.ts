@@ -12,9 +12,17 @@ export interface Account {
   state: EngineAccountInfo['state'];
   isDefault?: boolean;
   group?: string;
+  groupLabel?: string;
+  icon?: string;
+  locked?: string;
   provider?: string;
   loginId?: string;
+  kiroId?: string;
   loopback?: number[];
+}
+
+export interface AcpAccountInfo extends EngineAccountInfo {
+  kiroId?: string;
 }
 
 /** 由注册点注入旧账号索引的只读投影。不得调用会顺带直连刷新额度的 list()。 */
@@ -51,15 +59,26 @@ export function adapter(type: Family, label: string, optional: OptionalCap[], o:
   }
   return {
     type, label, icon: type, history: 'runtime',
-    capabilities: [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])].map(id => {
+    // ACP 四引擎（Pi / CodeBuddy / dsh / Kiro CLI）的交互登录与账号状态机仍由旧账号服务负责，
+    // 本适配器层没有独立的 login 实现；统一过滤掉各引擎声明里的 login，避免能力声明与实现不一致
+    // （Pi 的声明文件不在本组修改范围内，因此在这里收口）。
+    capabilities: [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])]
+      .filter(id => id !== 'login').map(id => {
       const disabledReason = o.disabledCapabilities?.[id];
       return disabledReason ? { id, version: 1, disabledReason } : { id, version: 1 };
     }),
-    async accounts() {
-      return (await o.accounts()).map(a => ({
-        ref: ref(a.id), label: a.label.replace(/\S+@\S+/g, label), state: a.state, group: a.group,
-        isDefault: !!a.isDefault, loginId: type === 'kirocli' ? a.loginId ?? 'kiro:' + a.id : a.loginId,
-      }));
+    async accounts(): Promise<AcpAccountInfo[]> {
+      const fallbackIcon = type === 'kirocli' ? 'kiro' : type;
+      return (await o.accounts()).map(a => {
+        const kiroId = a.kiroId ?? (type === 'kirocli' ? a.id : undefined);
+        return {
+          ref: ref(a.id), label: a.label.replace(/\S+@\S+/g, label), state: a.state, group: a.group,
+          groupLabel: a.groupLabel || label, icon: a.icon || fallbackIcon,
+          ...(a.locked ? { locked: a.locked } : {}),
+          isDefault: !!a.isDefault, loginId: type === 'kirocli' ? a.loginId ?? 'kiro:' + a.id : a.loginId,
+          ...(kiroId ? { kiroId } : {}),
+        };
+      });
     },
     async defaultAccount() {
       const list = (await o.accounts()).filter(a => a.state === 'ready');
