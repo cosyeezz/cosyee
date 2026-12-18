@@ -10,7 +10,7 @@
 - `dialogs.tsx`：开关菜单、批量选择账号、Namespace/节点/订阅编辑器、接线管理工作台、虚拟机面板、影响预览面板与文案/格式化辅助函数。
 - `network-topology.css`：原型样式作用域化到 `.nt-root`，支持 `data-theme="light|dark"`，保留嵌入式 `--bar:52px` / workspace / inset 覆盖，新增会话数胶囊、Namespace 状态、锁原因、管理分页、预览分组、虚拟机进度等样式。
 - `topology.ts`：`TopologyModel`、HTTP/推送接入、预览/确认/冲突重放；本次扩展批量预览与共享的确认条件判断（见下）。
-- `topology.test.ts`（14 项）、`NetworkTopology.test.tsx`（16 项）。
+- `topology.test.ts`（14 项）、`NetworkTopology.test.tsx`（17 项）。
 - 旧实现 `Routes.tsx`、`Editors.tsx`、`topology.css`、`host.svg`、`web/src/ui/evolve/NetworkTopology.tsx`（旧 iframe 壳）已删除。
 - `web/src/ui/evolve/network-topology.html` 暂留，仅作截图对照参考，代码不再引用；第 2 步清理旧演示文件时可删。
 
@@ -49,8 +49,8 @@
 ## 检查结果
 
 - 根类型检查 `npm run typecheck`：shared/server/web/desktop 全部通过。
-- 本组测试 `cd web && npx vitest run src/ui/evolve/topology`：2 个文件 30 项通过（`topology.test.ts` 14 项 + `NetworkTopology.test.tsx` 16 项）。
-- 相关测试 `cd web && npx vitest run src/ui/evolve`：9 个文件 96 项通过。
+- 本组测试 `cd web && npx vitest run src/ui/evolve/topology`：2 个文件 31 项通过（`topology.test.ts` 14 项 + `NetworkTopology.test.tsx` 17 项）。
+- 相关测试 `cd web && npx vitest run src/ui/evolve`：9 个文件 97 项通过。
 - 全量 `cd web && npm run test -w web`：239 个文件通过、1 个失败；2229 项通过、1 项失败。唯一失败为 `src/styles/designSpec.test.ts` 的 baseline 检查：
   - 本组新增样式/插画被规范 lint 计入：`art.tsx no-raw-color 0 → 96`；`network-topology.css no-raw-color 0 → 83`、`radius-on-scale 0 → 17`、`ctl-on-scale 0 → 4`、`no-fixed-width 0 → 2`、`fs-on-scale 0 → 10`（原型配色/圆角/尺寸直译，非组件库样式）。
   - 另有既有失败 `web/src/ui/mail/MailPanel.css no-custom-component 0 → 20`，与本组无关。

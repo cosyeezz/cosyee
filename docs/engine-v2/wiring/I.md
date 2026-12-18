@@ -5,7 +5,7 @@
 已实现 `server/src/egress/` 全部第 1 步代码与单元测试，类型检查本目录零错误。
 
 - 存储与解析：`store.ts` 版本递增、单写锁、原子替换、完整校验、损坏阻止启动，并在持锁后只清理同目录符合标准 UUID 命名的 `network-topology.json.<uuid>.tmp` 旧数据临时文件（不碰 `.lock`/`.reclaim` 的临时文件）；`lock.ts` 提供可恢复的 JSON 写锁（锁只在单机内保证，不支持多台机器共享同一个 `COSYEE_HOME`；同 hostname 同 boot 且能确认持有进程已死的残留锁才经 `.reclaim` 守卫回收，守卫回收使用独立的 `.recovery` 恢复目录锁，损坏/不同 boot/不可判定/`damaged` 永不回收，正常获取后会在持有新锁期间顺带安全清理已确认死亡的恢复目录/守卫与死进程锁临时文件；非 Linux boot 用原始启动时刻估算值按 60 秒容差比较，同名主机在容差内可能被误判为同一次开机）；`nodes.ts` 节点协议/字段白名单、分享链接与 Clash YAML 解析、订阅下载限制、公开投影脱敏（URL 凭据同时匹配原始编码与解码两种形式，命中只替换命中片段为 `***`）、旧代理只读导入；`changes.ts` 覆盖全部拓扑操作的批量预览规划、共用登录态联动、锁定阻断和移动影响。
-- 网络：`gateway.ts` 固定 mihomo v1.19.35 配置与 TUN FD 方案，`vmGateways` 经 VmHost 建/启/核验/删 netns，超时停止会终止进程并等待回收后再报错；`network.ts` 懒启动（快速路径复核网关引用与退出标记，避免崩溃竞态误复用）、核验阻断、换节点保留 netns 重连、测速临时 netns、VM 停止 `reset` 将已绑定 Namespace 标记为 fault、关闭清理。
+- 网络：`gateway.ts` 固定 mihomo v1.19.35 配置与 TUN FD 方案，`vmGateways` 经 VmHost 建/启/核验/删 netns，超时停止会终止进程并等待回收后再报错；`network.ts` 懒启动（快速路径复核网关引用与退出标记，避免崩溃竞态误复用）、核验阻断、换节点保留 netns 重连、测速临时 netns、VM 停止 `reset` 将已绑定 Namespace 标记为 fault、关闭清理。`NamespaceNetworks.attachBrowser` 生产实现（`network.ts`、`gateway.ts` 的 `verifyBrowser`）：只在浏览器身份 netns 建非持久 TUN 并挂到所属 Namespace 网关，核验 IPv6 关闭、只有 lo+TUN、默认路由唯一经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连；租约随 Namespace 停止/切换/重置/关闭联动关闭。
 - 拓扑服务：`topology.ts` 实现 `TOPOLOGY_ROUTES` 的 view/preview/apply/test/vm，公开 view 不含密钥、订阅地址与旧配置秘密；预览令牌一次性、120 秒过期、最多 8 个；影响范围变化返回 409 + 最新 view + 新 impact（含新令牌），版本变化/令牌失效等返回 409 + 最新 view、无新 impact 需重新预览；账号与浏览器出口在无节点 Namespace 返回 `proxy/blocked`、网关故障或 VM 停止返回 `proxy/fault`，绝不回落 `direct`；应用按固定嵌套顺序经 `AccountGate.exclusive`，先停浏览器，再 `network.switch` + Kiro 迁移 + 提交，最后通知变更并合并推送；错误响应不回显请求或内部异常。
 - Kiro：`kiro.ts` 实现 `KiroPool`（`KiroEndpoints`）：全宿主单写者 `kiro-instances/owner.lock`，每 Space 一个实例，启动前清洗代理字段（含 `direct`）并校验每账号恰好一组一条凭据，就绪后核对凭据表与端口；`transfer` 先停源/目标实例并等退出，再读取最后写回的凭据、校验唯一分组、原子移动、`publish` 后才提交；写入或提交失败回滚已写文件，回滚也失败写 `damaged:true` 与 `.damaged` 标记并永久保留锁。并发语义：`resolve` 捕获进入时的 `revision`，目标 Space 正在迁移或期间 `transfer` 改变了 `revision` 才返回可重试 `CONFLICT`；迁移期间新发起、针对无关 Space 的 `resolve` 会成功；`transfer` 进行中再次 `transfer` 返回 `CONFLICT`；`close` 在 `moving` 非空时返回 `CONFLICT`，否则关闭后 `resolve` 返回 `ENGINE_UNAVAILABLE`。
 - 测试：`npx vitest run src/egress` 在 `F:/Cosyee-engine/server` 连续 3 轮通过 95 例、跳过 1 例（手动 WSL 集成测试）；`store.test.ts` 11、`lock.test.ts` 20、`nodes.test.ts` 14、`changes.test.ts` 8、`network.test.ts` 15、`kiro.test.ts` 14、`topology.test.ts` 13。锁测试含注入钩子的确定性交错（含 `afterRecoveryAcquired`）、跨 hostname/跨 boot 守卫不回收、持恢复目录锁重读守卫 nonce、staging/守卫临时文件清理、无锁/持锁正常获取清理死 owner 恢复目录/死亡守卫/死进程锁前缀标准 UUID `.tmp`（存活与无法判定现场保留）；变异 M7/M8/M13、去掉守卫内重读锁 nonce、release 去掉 nonce、恢复旧“移动/放回守卫”写法（30 轮 guard-reuse 压测残留 `.reclaim` 14 轮）及新增清理逻辑 M19/M20/M21 均被测试/压测捕获并按备份恢复（sha256 一致）。外部压力脚本 8 进程并发：plain/guard-dead/guard-reuse 各 100 轮均双成功 0、无成功 0、`.reclaim`/`.tmp`/`.recovery` 及 staging 残留 0；强杀持守卫进程 20 轮全部在守卫存在且原残留锁仍在时杀死，守卫全部回收、单成功 20、无残留、均可再次获取；强杀持恢复目录锁 D 进程 10 轮全部在 D 存在且 owner 为 victim 时杀死，单成功 10、无残留、均可再次获取。节点脱敏含 27 个常见节点名 × 4 个 URL 的误伤矩阵、敏感查询短值阈值和原始/解码双形式单测；性能无争用 acquire 中位 5.12ms（基线 5.03ms）、release 中位 1.01ms（基线 1.00ms），死 pid 残留锁回收 acquire 中位 18.77ms（基线 18.63ms）。
@@ -38,7 +38,7 @@
    - `EngineSessionLookup` 直接由 registry 实现：`byAccounts` 按 `machine + type + accountId` 精确匹配、只返回非临时且处于占用中的会话（用于预览影响与 `AccountGate.exclusive` 排空）；拓扑关闭时不会泄漏会话引用。`browsers` 注入 K 组 `BrowserProfileLookup`（`list/byProfiles/stop/onChange`）。
    - 通知：`TopologyService` 已订阅 `vm.onState` 与 `browsers.onChange`，接线还需在账号目录变化（账号适配器 watch/登录列表更新）和 registry 会话变化（`registry.watch(() => topology.changed())` 或等价事件，包括启动/停止/占用状态变化）时调用 `topology.changed()`；`changed()` 已做微任务合并并推送整份 view，无需额外重复推送。`topology.bindings.onChange`/`browserEgress.onChange` 分别通知受影响账号与浏览器，`bindings.onChange` 应转发给 registry 的 Placement 以更新会话出口，K 组订阅 `browserEgress.onChange`。
    - 锁与关闭：A 组 `gate.exclusive`、拓扑应用与重登必须共用同一个 `gate`；正常停机先停止新会话/接收请求，再按构造的逆序关闭（registry 停止会话、`topology.close()` 清预览/关 Kiro/关网络），不要在迁移进行中并发调用 `topology.close()`（会得到可重试 `CONFLICT`）。
-5. **H/K 组**：`VmHost` 提供 status/ensure/exec/spawn/stop/onState；`vmGateways` 默认使用它。K 组注入 `BrowserProfileLookup`（list/byProfiles/stop/onChange）并只读 `browserEgress`。浏览器专属网络见契约缺口（K 组局部 `BrowserNetwork.attachBrowser`）。
+5. **H/K 组**：`VmHost` 提供 status/ensure/exec/spawn/stop/onState；`vmGateways` 默认使用它。K 组注入 `BrowserProfileLookup`（list/byProfiles/stop/onChange）并只读 `browserEgress`。浏览器专属网络已由 `NamespaceNetwork.attachBrowser`（I 组生产实现，见下）提供；`SandboxHost.openBrowser` 仍在进行中。
 6. **B/D 组（Kiro）**：`topology` 的 `kiro` 目前注入具体 `KiroPool`。建议构造顺序：先定义惰性转发网络和 `locate` 闭包，再 `TopologyService.open`，避免循环：
    ```ts
    let topology!: TopologyService;
@@ -60,7 +60,7 @@
 
 | 旧入口 | 接线后 |
 |---|---|
-| `server/src/proxy/service.ts`、`proxy/gateway.ts`、`proxy/kernel/*`、`proxy/settings.ts`、`proxy/upstream.ts`、`proxy/secrets.ts` 等全局单网关/系统代理路径 | 由 `TopologyService` + `NamespaceNetworks` + `gateway.ts` 的每 Namespace netns/mihomo 替代；旧 `proxy/kernel/subscription.js` 只作为 `nodes.ts` 的只读格式解析依赖保留，旧代理子系统整体待其全部消费者迁出后删除。 |
+| `server/src/proxy/service.ts`、`proxy/gateway.ts`、`proxy/kernel/*`、`proxy/settings.ts`、`proxy/upstream.ts`、`proxy/secrets.ts` 等全局单网关/系统代理路径 | 由 `TopologyService` + `NamespaceNetworks` + `gateway.ts` 的每 Namespace netns/mihomo 替代；订阅解析器已迁到 `server/src/egress/subscription.ts`（01782f19），`nodes.ts` 与旧 `proxy/kernel/*` 都从新位置导入，旧代理子系统其余部分待其全部消费者迁出后删除。 |
 | `server/src/kiro/proxy.ts`（单 kiro.rs 进程、单 `service/` 目录、统一改写账号 Base URL）、`server/src/kiro/index.ts`、`server/src/kiro/service-admin.ts`、`server/src/kiro/accessToken.ts` 中的单实例假设 | 由 `KiroPool` + 真实 `KiroDriver` 替代：每 Namespace 一实例、按账号定位实例和凭据组；B/D 通过 `KiroEndpoints.resolve(account)` 取地址。旧登录/管理员/令牌桥的接口可以保留但内部实现必须按账号走池，不能继续写全局 `proxyUrl`/统一 Base URL。 |
 | `web/src/ui/evolve/NetworkTopology.tsx`（旧 iframe 壳）与 `network-topology.html` 演示页 | J 组已用 `web/src/ui/evolve/topology/NetworkTopology.tsx` 替换并接入 `EvolvePanel.tsx` / `dev/network.tsx`，旧 iframe 壳与旧 `Routes`/`Editors`/`topology.css`/`host.svg` 已删；`network-topology.html` 暂留对照，第 2 步清理（详见 J.md）。本组只提供 `TOPOLOGY_ROUTES` 与 `engine.topology` 推送。 |
 | 旧代理设置中的节点/订阅 | 通过 `legacy.import` 只读导入到新存储；原文件保留，直到主代理决定迁移策略。 |
@@ -72,7 +72,7 @@
 | `@cosyee/shared` | 拓扑/账号/网络/引擎状态与错误类型；保留。 |
 | `../engine/contract.js`（`EngineFault`、`fault`、`AccountGate`、`EgressBindings`、`EngineSessionLookup`、`BrowserProfileLookup`、`VmHost`、`NamespaceNetwork`、`DriverProcess` 等） | 允许的第三层接口；保留。若主代理按提议把 `KiroEndpoints` 移入契约，`kiro.ts` 改为从该文件导入，删除本组重复定义。 |
 | `yaml` | 解析用户粘贴的 Clash 节点 YAML；保留（已有依赖）。 |
-| `../proxy/kernel/subscription.js` | 仅 `parseSubscription` 解析旧/分享链接订阅格式；第 2 步在旧 `server/src/proxy/` 删除前必须保留该文件或把解析器移入 egress/共享库再更新 import；删除整个旧代理属于接线末尾的清理项，不能先删此依赖。 |
+| 无（已内迁 `./subscription.ts`） | 订阅解析格式已从 `../proxy/kernel/subscription.js` 原样迁入 `server/src/egress/subscription.ts`（01782f19），`nodes.ts` 与旧内核都从新位置导入，不再依赖 `server/src/proxy/`。 |
 | Node 内置 `node:crypto`、`node:fs/promises`、`node:net`、`node:path`、`node:events`、`node:os`、`node:child_process` | 哈希/文件存储/IP 校验/路径/等待流事件；`lock.ts` 用 `node:os` 取 hostname/uptime；Linux 读 `/proc/sys/kernel/random/boot_id`、`/proc/stat`、`/proc/<pid>/stat` 使用的是 `node:fs/promises`，`node:child_process` 只用于 Windows（PowerShell `Get-Process` 查询其他存活进程启动时间）和 macOS（`ps` 查询启动时间、`sysctl -n kern.boottime`）；查询失败按不可判定持有，不用于启动网关；保留。 |
 | `vitest`（测试文件）与 Node 测试内置模块 `node:child_process`、`node:crypto`、`node:fs`、`node:fs/promises`、`node:os`、`node:path`、`node:stream`、`node:url` | 单元测试与手动 WSL 集成测试（`node:stream` 用于网关停止的 fake 进程，`wsl.integration.test.ts` 用 `node:child_process`/`node:fs`/`node:url`）；保留。 |
 
@@ -110,15 +110,15 @@
    ```
    语义：`resolve` 可能触发实例启动和网络 `ensure`；返回地址不得跨迁移/出口切换缓存；不返回凭据；调用方须在 `AccountGate.enter`/`exclusive` 占用内使用，迁移后重新调用。并发语义按实现：`resolve` 进入时捕获 `revision`，只有目标 Space 在 `moving` 中或 `transfer` 改变了 `revision` 时抛可重试 `CONFLICT`；迁移期间新发起、针对无关 Space 的 `resolve` 会成功；`close()` 后或关闭中 `resolve` 返回 `ENGINE_UNAVAILABLE`，`transfer` 进行中再次 `transfer` 返回 `CONFLICT`，`close()` 在迁移中调用返回 `CONFLICT`。错误码：`ACCOUNT_UNAVAILABLE`（凭据文件缺失/损坏/分组不唯一/组缺失/服务就绪后凭据表不一致）、`EGRESS_BLOCKED`（Namespace 无节点、网关故障、出口断开）、`ENGINE_UNAVAILABLE`（池关闭/损坏/`damaged` 锁/实例启停或交接失败）、`CONFLICT`（retryable，目标 Space 迁移中/调用后发生迁移/另一宿主写入者占用或损坏锁以外的残留锁）。B/D 需把 `TopologyAccount.kiroId` 对应的分组 ID 提供给 `locate`；若接线暂时无法提供，真实账号迁移不会被识别。
 2. **`TopologyAccount` 是 I 组局部形状**：它扩展 `EngineAccountInfo`，另需 `groupLabel`、`icon?`、`locked?`、`kiroId?`。`EngineAccountInfo` 目前只有 `group` 等字段；第 2 步账号目录提供方必须补齐这些字段（或主代理把它们加入共享/契约），否则页面缺少分组名/图标/锁定原因，且 Kiro 迁移无法触发。
-3. **K 组浏览器网络缺口**：`NamespaceNetwork` 只有 Namespace 级 `ensure/state/onState`，没有“为单个浏览器身份创建独立 netns 并挂到所属 Namespace 网关下”的入口。K 组在 `server/src/browser/vm/network.ts:7-12` 定义了局部接口：
+3. **K 组浏览器网络入口（已补契约与实现）**：契约已在 `server/src/engine/contract.ts` 增加可选 `NamespaceNetwork.attachBrowser`；K 组在 `server/src/browser/vm/network.ts:7-12` 的局部 `BrowserNetwork` 用 `NonNullable` 保持必填：
    ```ts
    interface BrowserNetwork extends NamespaceNetwork {
      attachBrowser(spec: { key: string; namespaceId: string; netns: string; parentNetns: string; allowDirect: false }):
        Promise<{ verified: boolean; close(): Promise<void> }>;
    }
    ```
-   要求 I 组网关核验身份专属网络（只有 lo+TUN，默认路由经 tun，IPv6 关）后才允许启动，停止时 `close()` 释放。第 2 步需由 I 组实现该入口或主代理扩展契约；当前未实现，K 组用 fake 覆盖。
-4. **WebSocket 推送帧未入 `ServerMsg`**：`push` 发出 `{ t: 'engine.topology', view }`，J 组已用局部 `Push` 类型监听；需主代理把该帧加入 `shared/src/protocol.ts` 的 `ServerMsg`，之后删除双方局部类型（J.md 已记录）。
+   I 组已生产实现该入口（`server/src/egress/network.ts` 的 `NamespaceNetworks.attachBrowser` + `gateway.ts` 的 `vmGateways.verifyBrowser`，01782f19）：只在身份 netns 建 TUN，核验 IPv6 关闭、只有 lo+TUN、默认路由唯一经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连，随 Namespace 停止/切换/重置/关闭联动；K 组单测仍用 fake 覆盖，生产接线待后续。`openBrowser` 属 H 组 `SandboxHost`，仍在进行中。
+4. **WebSocket 推送帧已入 `ServerMsg`**：`shared/src/protocol.ts` 的 `ServerMsg` 已包含 `{ t: 'engine.topology'; view }`，J 组 `topology.ts` 已直接使用 `ServerMsg` 监听、不再维护局部 `Push` 类型（J.md 已记录）。
 5. **独立 VM 路由**：`POST /api/engine/vm` 不经过预览令牌，`install`/`start`/`stop` 可能停止会话但契约没有 VM 影响模型；J 组页面已按独立确认实现，如果产品要求将 VM 操作纳入影响预览，需要扩展 `TopologyChange`/`TopologyImpact` 和令牌语义。
 6. **`KiroPool` 注入类型**：`TopologyOptions.kiro?: KiroPool` 目前是具体类而非契约接口，第 2 步可直接用真实 `KiroDriver` 构造；若跨进程或测试需替换实现，可改用 `KiroEndpoints & { transfer(...); close(): Promise<void> }` 的公共接口，待主代理确认。
 7. **`Network.stop` / 快速路径语义**：本组修正为主动停止前摘除 gateway 引用，避免 `exited` 回调把正常 `stop` 误判为故障并调度重连；`ensure` 快速路径在让出一个微任务后复核 gateway 引用/退出标记/状态，避免刚崩溃的网关被误复用；`network.reset()` 在 VM 停止后清空句柄，并将配置中已绑定的 Namespace 标记为 fault 通知直到重新 `ensure`。旧代码/其他组若有自己的 NamespaceNetwork 实现需对齐这一语义。

@@ -21,9 +21,9 @@
   - 浏览器桥尚无生产连接；第 2 步由 `server.ts` 的 WebSocket 入口调用 `EngineSocketBridge.addClient/removeClient/handle`。
   - `usage.turnId` 增补只约束生成 `usage` 的驱动；F 组不生成 `usage`，`unseen.test.ts` 的假驱动已带 `turnId` 覆盖该字段能被运行时接收。
 - 验证结果（在本工作树执行）：
-  - `cd server && npx vitest run src/engine/consumers` → **7 个测试文件、75 例全部通过，连续 3 轮均全过**。
+  - `cd server && npx vitest run src/engine/consumers` → **7 个测试文件、77 例全部通过**（2026-12-17 复核）。
   - `npx tsc -p server/tsconfig.json --noEmit` → **0 条错误（含 consumers 目录）**。
-  - 回退/自证变异：本轮把启动失败判断改回 `accounts.every(attempted)` 后 `delegate.test.ts` 失败 2 例（含新增“启动失败遇同路线 limited 账号仍跨路线回退默认路线”），按 sha256 恢复修改版后 75 例全过；此前两轮 6 个变异记录仍成立。`session.ts`/`routes.ts` 生产代码未改。
+  - 回退/自证变异：本轮把启动失败判断改回 `accounts.every(attempted)` 后 `delegate.test.ts` 失败 2 例（含新增“启动失败遇同路线 limited 账号仍跨路线回退默认路线”），按 sha256 恢复修改版后 77 例全过；此前两轮 6 个变异记录仍成立。`session.ts`/`routes.ts` 生产代码未改。
   - 未提交、未推送；只改 `server/src/engine/consumers/` 与本文。
 
 ## 模块与用法
@@ -38,13 +38,13 @@
 | `cards.ts` | `SessionCards`：question/plan 请求同步、计划/意图/压缩卡倒计时、hold/retime、reply 校验与 onApproved、cancel。一个会话只有一组计时器；浏览器断线不重建。 |
 | `main.ts` | `stopInfo`、`MainSession`（事件镜像、cards 同步、stop 落盘/自动重试/到点 onReset、watch/publish、hostSnapshot/refreshHostCards、send/configure/cancelQueued/rewind/interrupt/detach、`cancelRetry` 对已 stopped 且无 retryAt 的记录幂等早退）、`MainSessions`（active 共享观察者、open/resume/observe/deliver/updated/release/dispose；`attach` 已有 current 时复用当前句柄并刷新元数据）。 |
 | `routes.ts` | `engineRoute(sessions, method, url, readBody?)`：全部 `ENGINE_ROUTES`（engines/accounts/models/quota/tools/skills/mcp/policy/session/context/invoke），严格参数校验、HTTP 状态映射、`invoke` 能力白名单。 |
-| `bridge.ts` | `EngineSocketBridge`：浏览器 WebSocket 消息桥；沿用现有 `ServerMsg` 并局部附加 `epoch/seq` 游标；订阅维护请求列表与 watch 缓冲（有效游标即时放行；快照/补发追到订阅水位后才放行 watch）；除 `later` 外发送前按能力预判 steer/queue；提供 `addClient/removeClient/handle/dispose` 与给 G 组 mirror 用的原始事件 `subscribe(sessionId, after, receive, machine?)`。 |
+| `bridge.ts` | `EngineSocketBridge`：浏览器 WebSocket 消息桥；复用 `ServerMsg`（契约已含会话帧可选 `epoch/seq`），仅保留 subscribe 顶层 `epoch/seq` 兼容旧前端；订阅维护请求列表与 watch 缓冲（有效游标即时放行；快照/补发追到订阅水位后才放行 watch）；除 `later` 外发送前按能力预判 steer/queue；提供 `addClient/removeClient/handle/dispose` 与给 G 组 mirror 用的原始事件 `subscribe(sessionId, after, receive, machine?)`。 |
 
 ### 浏览器桥协议与兼容映射
 
-- 局部类型（不改 `shared/src/protocol.ts`）：
-  - 出站 `BridgeMsg = ServerMsg & { epoch?: string; seq?: number }`；订阅 snapshot 派生的快照帧（`status/mode/stop/replay/queue/prompts/delegates/browser_cards/vault_cards/settings/context`）全部附该 snapshot 的 `epoch/seq`，事件派生的帧附事件游标；只有 live watch 帧（`stop/prompts/delegates/browser_cards/vault_cards` 等由 `MainSession.watch` 发布的帧）不携带游标。
-  - 入站 `BridgeClientMsg` 扩展 `subscribe` 支持 `after?: { epoch, seq }`，也兼容顶层 `epoch`+`seq`；`unsubscribe` 不使用 `machine`（只按 `sessionId` 清当前客户端订阅），其余会话操作消息可带可选 `machine`；`send` 的 `id` 缺失时用 `randomUUID()` 补齐（兼容旧客户端）。
+- 契约类型与桥兼容层：
+  - 出站 `BridgeMsg = ServerMsg`（`shared/src/protocol.ts` 已给会话事件/快照帧加可选 `epoch/seq`）；订阅 snapshot 派生的快照帧（`status/mode/stop/replay/queue/prompts/delegates/browser_cards/vault_cards/settings/context`）全部附该 snapshot 的 `epoch/seq`，事件派生的帧附事件游标；只有 live watch 帧（`stop/prompts/delegates/browser_cards/vault_cards` 等由 `MainSession.watch` 发布的帧）不携带游标。
+  - 契约入站 `subscribe` 已带 `after?: { epoch, seq }`；`BridgeClientMsg` 只局部保留 `subscribe` 顶层 `epoch`+`seq` 兼容旧前端；`unsubscribe` 不使用 `machine`（只按 `sessionId` 清当前客户端订阅），其余会话操作消息可带可选 `machine`；`send` 的 `id` 缺失时用 `randomUUID()` 补齐（兼容旧客户端）。
 - 订阅语义：
   - 无游标/游标失效/epoch 替换：`EngineSession.events(after)` 先产出 snapshot，桥映射为旧快照帧并全部附该 snapshot 的 `epoch/seq`：`status`、`mode`（有 permissionMode）、`stop`、`replay`（当前回合消息）、`queue`、`prompts`、`delegates`、`browser_cards`、`vault_cards`、`settings`（有 model/effort/permissionMode 任一存在时）、`context`（有 `detail` 时）。
   - 同 epoch 有效游标：只转发游标之后的事件帧，不重发完整快照；游标恰在当前水位时立即放行订阅期间缓冲的 watch 帧；若游标落后，缓冲的 watch 帧在补发事件追到订阅时水位后才放行，保证全部重放帧都排在 watch 帧之前；若需要等待快照，watch 帧排在快照帧之后。已知兜底（接受为已知项）：`info()` 探测订阅时水位失败且游标落后多条时，拿不到水位只能退回首个事件/snapshot 放行 watch（避免订阅永久挂起），此时 watch 帧可能夹在剩余重放帧中间。`request`/`request.closed` 同时产出当前 `prompts` 帧，请求列表由订阅自身按事件维护（不依赖 `MainSession.track` 迭代时序），断线期间新增的卡片也能在补发时恢复。
@@ -99,13 +99,13 @@
 
 ## 契约问题 / 缺口清单
 
-1. **WebSocket 游标字段不在契约**：`shared/src/protocol.ts` 的 `ServerMsg` 无 `epoch/seq`，`ClientMsg subscribe` 无游标。F 用局部 `BridgeMsg`/`BridgeClientMsg` 扩展并保持旧字段兼容；建议第 2 步评审后正式加入 `ServerMsg` 会话事件帧可选 `epoch/seq`、`subscribe` 可选 `after`（或顶层 `epoch`+`seq`），避免长期局部类型分叉。G 组 `mirror.ts` 的 `SubscribeEngine` 目前由 `EngineSocketBridge.subscribe` 适配。
+1. **WebSocket 游标已入契约**：`shared/src/protocol.ts` 的 `ClientMsg subscribe` 已带可选 `after?: { epoch: string; seq: number }`，会话事件/快照帧已带可选 `epoch?/seq?`；`bridge.ts` 的 `BridgeMsg = ServerMsg`，仅保留 subscribe 顶层 `epoch`/`seq` 兼容旧前端。`ServerMsg` 也已包含 `engine.topology` 等新增帧。G 组 `mirror.ts` 的 `SubscribeEngine` 目前由 `EngineSocketBridge.subscribe` 适配。
 2. **`EngineQueueItem` 与旧 `QueueItem` 差异**：字段名/内容形态/mode 枚举不同；桥映射 `queue→later`、`steer/now→next`，`now` 无法在旧队列 UI 区分，`source/meta` 丢失；旧 `QueueItem.held`（compact/restart 暂存）在引擎新模型中无对应。若第 2 步新 UI 直接读 `EngineEvent` 可保留完整语义。
 3. **`EngineSettings` 与旧 `AppliedSettings` 差异**：新 `effort: string | null`，旧为 `Effort` 联合；`ultracode/ultracodeAvailable` 新模型无字段。桥只映射字符串 effort 与 model，其余字段丢弃。
 4. **`EngineContextUsage` 与旧 `ContextUsage` 差异**：旧 `context` 帧需要完整 `ContextUsage`，新结构只在 `detail?: ContextUsage` 存在时可无损映射；无 detail 时桥不发 `context`（旧 UI 会退回 HTTP context 读取）。live context 事件同理。
 5. **`EngineRequest` 与 `PendingPrompt` 差异**：`requestId→id`；计划卡倒计时 `seconds/deadline/held/paused/remainingMs` 只在 `SessionCards` 维护，桥读取 `cards.list()` 补齐，绝不另起计时器；stale 请求的续答与旧持久化卡片映射仍需第 2 步按 RuntimeStore 数据验证。
 6. **`EngineError` 与旧 `ServerMsg.status.error?: string` 差异**：桥只把 `error.message` 放入 status，错误码/重试时间不体现在旧 status 帧；停止详情通过 `StopInfo` 由宿主 `MainSession` 发布。
-7. **旧 `ServerMsg` 缺新事件类型**：`usage/phase/background/compaction/egress/notice` 无旧帧；桥跳过（不影响旧 reducer，但旧 UI 看不到新状态）。G 组新 UI 应使用原始 `EngineEvent` 订阅；如要逐步迁移旧 UI，需在协议增补对应帧或约定通过 `state` 快照字段渲染。
+7. **旧 `ServerMsg` 缺新事件类型 / 新引擎缺 `waiting` 帧**：`EngineEventMap` 的 `usage/phase/background/compaction/egress/notice` 在旧 `ServerMsg` 无对应帧，桥跳过（不影响旧 reducer，但旧 UI 看不到新状态）；反向缺口是旧 `ServerMsg` 有 `{ t: 'waiting'; waiting: WaitingDetail | null }` 帧，但新引擎事件没有 waiting 类型、桥也不产出该帧，旧 UI 需要等待明细时暂无来源。G 组新 UI 应使用原始 `EngineEvent` 订阅；如要逐步迁移旧 UI，需在协议增补对应帧或约定通过 `state` 快照字段渲染。
 8. **旧客户端可能缺 `send.id`**：旧类型要求 `id`，但历史客户端可能省略；桥允许省略并生成 UUID 作为 `messageId`（幂等标识）。同时 `delegate.*` 仍是宿主业务，桥通过 `onDelegate` 注入，不在 F 重写 DelegateJobs。
 9. **`OpenSession` 无 `permissionMode`**：桥对 `config.permissionMode` 走可选能力 `plan.set`；引擎不支持 plan 时切换 plan 模式会返回 `UNSUPPORTED`，旧 `SessionConfig.permissionMode` 的语义需上层明确是否允许降级。
 10. **停止/重试展示依赖宿主数据**：`StopInfo` 分类、`suggestAccount`、`onReset`（switch/handoff）、`loadStop/saveStop` 由 `MainSessions` 选项注入；`stopInfo` 已按新 `EngineError` 重写分类与上限，但旧 stop 磁盘格式与自动重试调度器的接线未在本组验证。

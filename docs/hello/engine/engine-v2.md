@@ -10,7 +10,12 @@ paths:
   - server/src/engine/consumers/bridge.ts
   - server/src/egress/topology.ts
   - server/src/egress/kiro.ts
+  - server/src/egress/network.ts
+  - server/src/egress/gateway.ts
+  - server/src/egress/subscription.ts
   - server/src/browser/vm/network.ts
+  - engine-host/
+  - server/src/vm/engineHost.ts
   - docs/engine-v2/contract-notes.md
 ---
 
@@ -21,8 +26,10 @@ paths:
 - WebSocket `subscribe` 支持 `after?: {epoch, seq}`；会话事件/快照帧可选带 `epoch?`/`seq?`，`BridgeMsg = ServerMsg`；桥仍兼容旧顶层 `epoch/seq`。`ServerMsg` 增加整份 `engine.topology` 帧。
 - `ResourceResolver.mcp` 提供时 `engine.mcp()` 优先调用并传 `(request, seen)`，否则回退 `seen?.mcp ?? []`；`skillContent` 的安全判断在宿主，model 只能读 on，user 可点名普通/手动项。
 - `EngineSessionInfo.resources` 缺省表示旧/未知，`{}` 表示显式空覆盖；冷列表、会话信息和持久化都保留两者区别。
-- 浏览器网络/沙箱在契约中为可选 `attachBrowser`、`openBrowser`，`browser/vm/network.ts` 的本地接口用 `NonNullable` 要求实现必填。Kiro 地址类型统一为契约的 `KiroEndpoint`/`KiroEndpoints`；kirocli 局部命名 `KiroAccess`/`KiroAccessProvider`。
-- `EngineAdapter.login(accountId,{signal,mode})` 统一登录入口；Claude 走 `AccountSites.login` 并拒绝任何 mode，Codex 的 `spawnLogin` 仍是局部扩展，待第 2 步注入 Placement 后包装（不改 Agy）。
+- 浏览器网络/沙箱在契约中为可选 `attachBrowser`、`openBrowser`，`browser/vm/network.ts` 的本地接口用 `NonNullable` 要求实现必填；I 组已生产实现 `NamespaceNetworks.attachBrowser`（`server/src/egress/network.ts`、`gateway.ts`）：只在浏览器身份 netns 建 TUN 并挂到所属 Namespace 网关，核验 IPv6 关闭、只有 lo+TUN、唯一默认路由经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连，随 Namespace 停止/切换/重置/关闭联动；`openBrowser` 仍在进行中。Kiro 地址类型统一为契约的 `KiroEndpoint`/`KiroEndpoints`；kirocli 局部命名 `KiroAccess`/`KiroAccessProvider`。
+- `EngineAdapter.login(accountId,{signal,mode})` 统一登录入口；Claude 走 `AccountSites.login` 并拒绝任何 mode；Codex 的 `login` 已包装 `spawnLogin`，Placement 经 `HostOptions.placement` 注入（缺省报 `UNSUPPORTED`；chatgpt 模式在 VM 时经 `Placement.forwardLogin` 申请 1455 回环转发，进程退出/取消/启动失败都会释放）；Agy 不提供 `login`，保留 `spawnLogin`。
+- `Placement.forwardLogin` 生产实现（`server/src/engine/runtime/placement.ts`）：宿主只在 `127.0.0.1:<port>` 监听，经 Link `vm.login` 流转发到沙箱同号端口；直连放置为空操作；端口占用报 `CONFLICT`、端口非法报 `INVALID_ARGUMENT`、出口或沙箱不可用报 `EGRESS_BLOCKED`；释放幂等，随 `releaseAccount`/`release` 联动关闭。沙箱侧 `engine-host/ports.ts` 的 `serveLogin` 用端口白名单（默认只放行 1455），最多 64 个并发连接、300 秒空闲超时。
+- `engine-host` 已纳入 server 的 typecheck（`server/tsconfig.json` 的 include 增加 `../engine-host`），新增 `engine-host/drivers.ts` 与 `build.ts`；`npm run build:engine-host` 输出到 `server/dist/engine-host`，server 的 `predev` 会自动构建；独立服务端包（`server/scripts/bundle.mjs`）和桌面包（`desktop/scripts/build.mjs`）都会产出 `engine-host/`。`server/src/vm/engineHost.ts` 的 `locateEngineHost` 先找打包态（`server.mjs` 同目录的 `engine-host/`），再找开发态（`server/dist/engine-host/`），都找不到报 `ENGINE_UNAVAILABLE`；`openSandbox` 未传 `bundle` 时自动定位。
 - Agy（C）适配器已落地自定义 Agent 显式工具白名单（主 9/委派 5/无人值守去 `ask_question`，策略哈希 Agent 文件只增不删）、恢复策略不一致时摘要迁移、手动压缩宿主摘要+换新原生会话、同会话 `usage_update.used` 回落 ≥50% 发 `compaction`（`trigger:'auto'`）观测、`--log-file` 回退/unknown component 终止、外部 MCP 整服裁剪规则和 `Bridge.elicit` 按 5.10 节映射；方案与限制见 `docs/engine-v2/wiring/C.md`，证据见 `docs/engine-v2/wiring/agy-acp-evidence.md`。
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
@@ -37,3 +44,6 @@ paths:
 ## 关键变更
 - 2026-12-17 契约增补（版本 1 只增）及保持内部清单见 `docs/engine-v2/contract-notes.md`；H 组可重拨桥工厂订正见 `docs/engine-v2/wiring/A2.md`。
 - 2026-12-17（未提交）：Agy engine-v2 适配器白名单/迁移/压缩观测/回退检测/elicitation 映射与文档同步，见 `docs/engine-v2/wiring/C.md`。
+- 2026-12-17（提交 01782f19）：订阅解析器原样迁到 `server/src/egress/subscription.ts`，旧内核改从新位置导入；`NamespaceNetworks.attachBrowser` 生产实现；Codex `EngineAdapter.login` 包装 `spawnLogin`；`VmBrowserManager` 隔离 `onFailure` 回调异常；bridge 补顶层游标测试。
+- 2026-12-17（提交 43b88ab2）：`Placement.forwardLogin` 生产实现，沙箱侧 `serveLogin` 端口白名单与并发/空闲限制。
+- 2026-12-17（提交 ac709623）：`engine-host` 纳入 typecheck 与构建，`locateEngineHost` 定位打包态/开发态产物。
