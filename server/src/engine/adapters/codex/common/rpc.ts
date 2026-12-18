@@ -58,7 +58,7 @@ export function rpcError(error: Json): EngineFault {
 export interface Listener {
   update(method: string, params: Json): void;
   request(method: string, params: Json): Promise<Json>;
-  gone(error: EngineFault): void;
+  gone(error: EngineFault, wasReported?: (reason: unknown) => boolean): void | Promise<void>;
 }
 
 export class Rpc {
@@ -66,20 +66,34 @@ export class Rpc {
   private pending = new Map<number, (msg?: Json, error?: EngineFault) => void>();
   private stopTask?: Promise<void>;
   private dead = false;
+  private exited = false;
+  private reported?: (reason: unknown) => boolean;
+  private readonly pooled: boolean;
   readonly listeners = new Map<string, Listener>();
   readonly proc: DriverProcess;
   onGlobal?: (method: string, params: Json) => void;
   onLateResult?: (result: Json) => void;
 
-  constructor(ctx: DriverContext, cli: Cli, args: string[], cwd: string, env: NodeJS.ProcessEnv, readonly acp = false) {
+  constructor(private ctx: DriverContext, cli: Cli, args: string[], cwd: string, env: NodeJS.ProcessEnv,
+    readonly acp = false, own?: (rpc: Rpc) => void) {
     this.proc = ctx.spawn(cli.command, [...cli.args ?? [], ...args], { cwd, env });
+    this.pooled = !!own;
     const { child } = this.proc;
     const fail = () => this.fail();
+    // 即使构造因缺少管道而失败，退出观察和进程归属也不能丢。
+    void this.proc.exited.then(() => {
+      this.exited = true;
+      fail();
+    }, reason => {
+      if (this.pooled && !this.stopTask) this.reportStop('Codex 进程退出未确认', reason);
+      fail();
+    });
+    own?.(this);
     child.on('error', fail);
     child.stdin?.on('error', fail);
     child.stderr?.resume();
     if (!child.stdout || !child.stdin) {
-      void this.stop();
+      void this.cleanup('标准流不可用');
       throw fault('ENGINE_UNAVAILABLE', 'CLI 标准流不可用');
     }
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -87,22 +101,58 @@ export class Rpc {
       try { this.receive(JSON.parse(line)); } catch { /* 部分 CLI 在协议外输出诊断 */ }
     });
     lines.on('error', fail);
-    this.proc.exited.then(fail, fail);
   }
 
   get closed() { return this.dead || !!this.stopTask; }
 
+  private async report(message: string) {
+    try { await this.ctx.log('error', message); } catch { /* 日志通道自身也可能已关闭 */ }
+  }
+
+  private reportStop(message: string, cause: unknown) {
+    if (this.reported) return;
+    this.reported = reason => Object.is(reason, cause);
+    void this.report(message);
+  }
+
+  private async disconnect(listener: Listener, error: EngineFault) {
+    // 退出与会话关闭可能拒绝同一个原因。只在该 RPC 内比较，不把原错写入日志。
+    try { await listener.gone(error, reason => this.reported?.(reason) ?? false); }
+    catch { await this.report('引擎进程断开监听回调失败'); }
+  }
+
   private fail() {
     if (this.dead) return;
     this.dead = true;
-    const error = fault('ENGINE_UNAVAILABLE', '引擎进程已退出', { retryable: true });
-    for (const listener of this.listeners.values()) listener.gone(error);
+    const message = this.exited ? '引擎进程已退出' : '引擎进程连接已关闭';
+    const error = fault('ENGINE_UNAVAILABLE', message, { retryable: true });
+    if (this.pooled) {
+      this.onGlobal = undefined;
+      this.onLateResult = undefined;
+    }
+    for (const listener of this.listeners.values()) void this.disconnect(listener, error);
     this.listeners.clear();
     for (const finish of this.pending.values()) finish(undefined, error);
   }
 
   stop() {
-    return this.stopTask ??= this.proc.stop({ graceMs: 250 }).finally(() => this.fail());
+    if (!this.pooled) return this.stopTask ??= this.proc.stop({ graceMs: 250 }).finally(() => this.fail());
+    // 先缓存再调用底层，含同步抛错、回调重入在内都只发起一次。等待方仍取得原拒绝。
+    return this.stopTask ??= Promise.resolve().then(async () => {
+      try {
+        if (!this.exited) await this.proc.stop({ graceMs: 250 });
+        if (!this.exited) throw fault('ENGINE_UNAVAILABLE', 'Codex 进程退出未确认');
+      } finally { this.fail(); }
+    });
+  }
+
+  // 只有发起停止的后台路径负责上报。并发清理和显式 release 都复用同一任务。
+  async cleanup(reason: '标准流不可用' | '空闲回收' | '迟到线程注销' | '启动撤回') {
+    const first = !this.stopTask;
+    try { await this.stop(); }
+    catch (error) {
+      if (first) this.reportStop((this.pooled ? 'Codex' : 'CLI') + ' 进程停止失败（' + reason + '）', error);
+    }
   }
 
   private write(msg: Json) {

@@ -173,7 +173,7 @@ export abstract class Session implements DriverSession, Listener {
       this.failed ??= fault('TIMEOUT', '引擎响应超时', { retryable: true }).error;
       if (phase === 'cancel') {
         this.finish();
-        void this.close();
+        void this.closeInBackground('取消超时');
       } else {
         this.bridge.cancel();
         this.watch('cancel');
@@ -218,10 +218,22 @@ export abstract class Session implements DriverSession, Listener {
 
   protected waitForId() { return false; }
 
-  gone(error: EngineFault) {
+  gone(error: EngineFault, wasReported?: (reason: unknown) => boolean) {
     this.crash = error.error;
     this.finish('crashed', error);
-    void this.close();
+    void this.closeInBackground('断连', wasReported);
+  }
+
+  private async closeInBackground(phase: '断连' | '取消超时', wasReported?: (reason: unknown) => boolean) {
+    // 显式关闭由调用方接收错误。先标记关闭，避免同步抛错后日志回调重入。
+    if (this.closing) return;
+    this.closing = true;
+    try { await this.close(); }
+    catch (error) {
+      try {
+        if (!wasReported?.(error)) await this.ctx.log('error', '引擎会话关闭失败（' + phase + '）');
+      } catch { /* 日志通道失败不能再产生无人接收的拒绝。 */ }
+    }
   }
 
   close(o?: { drain?: boolean }) {

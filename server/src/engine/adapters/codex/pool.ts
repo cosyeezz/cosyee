@@ -51,6 +51,7 @@ type Worker = {
   controller: AbortController;
   waiters: Set<Waiter<Rpc>>;
   starting?: Promise<void>;
+  opening?: Rpc;
   rpc?: Rpc;
   timer?: NodeJS.Timeout;
   retired?: boolean;
@@ -63,7 +64,8 @@ export class CodexPool {
   readonly rates = new Map<string, { at: number; windows: QuotaWindow[] }>();
   constructor(private ctx: DriverContext, private cli?: Cli, private idleMs?: number) {}
 
-  async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal): Promise<Rpc> {
+  async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
+    worker?: Worker): Promise<Rpc> {
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
     const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=false'),
@@ -72,9 +74,12 @@ export class CodexPool {
     if (textOnly) config.push(...Object.entries(textConfig).map(([k, v]) => k + '=' + JSON.stringify(v)));
     if (hidden.length) config.push('mcp_servers={ ' + hidden.map(n => JSON.stringify(n) + '={ enabled=false }').join(', ') + ' }');
     const rpc = new Rpc(this.ctx, cli, [...config.flatMap(v => ['-c', v]), 'app-server', '--listen', 'stdio://'],
-      cwd, { ...childEnv(account), CODEX_HOME: account.home });
-    this.all.set(rpc, account.accountId);
-    void rpc.proc.exited.then(() => this.all.delete(rpc), () => this.all.delete(rpc));
+      cwd, { ...childEnv(account), CODEX_HOME: account.home }, false, owned => {
+        if (worker) worker.opening = owned;
+        this.all.set(owned, account.accountId);
+        void owned.proc.exited.then(() => this.all.delete(owned),
+          () => { /* 退出观察失败不是退出，继续保留给显式释放。 */ });
+      });
     rpc.onGlobal = (method, p) => {
       if (rpc.closed || method !== 'account/rateLimits/updated') return;
       const windows = limits(p);
@@ -97,11 +102,11 @@ export class CodexPool {
         if (inherited.length) {
           if (hidden.length) throw fault('UNSUPPORTED', '无法关闭文本模式的 MCP 服务');
           await rpc.stop();
-          return await this.open(account, cwd, true, inherited, signal);
+          return await this.open(account, cwd, true, inherited, signal, worker);
         }
       }
       return rpc;
-    } catch (e) { await rpc.stop(); throw e; }
+    } catch (e) { await rpc.cleanup('启动撤回'); throw e; }
   }
 
   private prune(key: string, group: Group) {
@@ -121,8 +126,8 @@ export class CodexPool {
     worker.starting = withoutStartAttempt(async () => {
       const { signal } = worker.controller;
       try {
-        const rpc = await this.open(account, cwd, textOnly, [], signal);
-        if (signal.aborted) return await rpc.stop();
+        const rpc = await this.open(account, cwd, textOnly, [], signal, worker);
+        if (signal.aborted) return await rpc.cleanup('启动撤回');
         worker.rpc = rpc;
         const retire = () => {
           worker.retired = true;
@@ -134,7 +139,7 @@ export class CodexPool {
           if (!thread?.id || rpc.listeners.has(thread.id)) return;
           void rpc.call('thread/unsubscribe', { threadId: thread.id }, 5000).catch(() => {
             retire();
-            if (!worker.refs) void rpc.stop();
+            if (!worker.refs) void rpc.cleanup('迟到线程注销');
           });
         };
         for (const waiter of worker.waiters) waiter.resolve(rpc);
@@ -165,14 +170,11 @@ export class CodexPool {
       this.prune(key, group);
       throw cancelled(signal);
     }
-    const worker = group.workers.find(w => !w.retired && w.refs < 4)
+    const worker = group.workers.find(w => !w.retired && !w.rpc?.closed && w.refs < 4)
       ?? this.create(key, group, account, cwd, purpose === 'text');
     clearTimeout(worker.timer);
     worker.refs++;
-    let returned = false;
-    const release = async (force = false) => {
-      if (returned) return;
-      returned = true;
+    const giveBack = async (force: boolean) => {
       const rpc = worker.rpc;
       if (force || rpc?.closed) worker.retired = true;
       give();
@@ -186,15 +188,17 @@ export class CodexPool {
       } else {
         worker.timer = withoutStartAttempt(() => setTimeout(() => {
           this.remove(key, group, worker);
-          void rpc.stop();
+          void rpc.cleanup('空闲回收');
         }, this.idleMs ?? (group.workers.length > 1 ? 120000 : 600000)));
         worker.timer.unref();
       }
     };
+    let returning: Promise<void> | undefined;
+    const release = (force = false) => returning ??= giveBack(force);
     const rpc = worker.rpc ?? await waitFor(worker.waiters, signal, () => { void release(); });
     if (signal?.aborted || rpc.closed || this.groups.get(key) !== group) {
       await release();
-      throw signal?.aborted ? cancelled(signal) : fault('ENGINE_UNAVAILABLE', '进程已退出');
+      throw signal?.aborted ? cancelled(signal) : fault('ENGINE_UNAVAILABLE', this.all.has(rpc) ? '进程不可用' : '进程已退出');
     }
     return { rpc, release };
   }
@@ -202,7 +206,7 @@ export class CodexPool {
   async release(accountId?: string) {
     const stops: Promise<unknown>[] = [];
     for (const [key, g] of this.groups) {
-      if (accountId && g.account !== accountId) continue;
+      if (accountId !== undefined && g.account !== accountId) continue;
       this.groups.delete(key);
       g.slots.cancel();
       for (const w of g.workers) {
@@ -210,13 +214,15 @@ export class CodexPool {
         if (!w.rpc) {
           w.controller.abort();
           for (const waiter of w.waiters) waiter.reject(cancelled());
-          stops.push(w.starting!);
+          // spawn 本身也可重入 release。此时 all 尚未登记，需等待该次握手的停止结果。
+          stops.push(w.starting!.then(() => w.opening?.stop()));
         }
       }
     }
-    for (const [rpc, id] of this.all) if (!accountId || accountId === id) stops.push(rpc.stop());
-    if (accountId) this.rates.delete(accountId);
+    for (const [rpc, id] of this.all) if (accountId === undefined || id === accountId) stops.push(rpc.stop());
+    if (accountId !== undefined) this.rates.delete(accountId);
     else this.rates.clear();
-    await Promise.all(stops);
+    const results = await Promise.allSettled(stops);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
 }
