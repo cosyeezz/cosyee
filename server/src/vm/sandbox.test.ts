@@ -175,6 +175,8 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     marker?: string;
     ensureError?: Error;
     netns?: string;
+    netnsByNamespace?: Record<string, string>;
+    netnsInodes?: Record<string, string>;
     spec?: GuestInstall;
   } = {}) {
     const root = await tempDir('cosyee-sandbox-');
@@ -197,12 +199,24 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     const linkPair = { current: undefined as { a: Link; b: Link } | undefined };
     let nextBridgeSeen: NextBridge | undefined;
     const connectCalls: NextBridge[] = [];
+    const netnsInodes = new Map<string, string>(Object.entries(options.netnsInodes ?? {}));
+    const inodeFor = (path: string) => {
+      let inode = netnsInodes.get(path);
+      if (!inode) {
+        inode = String(4026530000 + netnsInodes.size);
+        netnsInodes.set(path, inode);
+      }
+      return inode;
+    };
     const vm: VmHost = {
       paths: drvfs,
       async status() { return { kind: 'wsl2', state: 'running' }; },
       async ensure() { if (options.ensureError) throw options.ensureError; },
       async exec(argv, o) {
         execs.push({ argv, input: o?.input });
+        if (argv[0] === 'stat' && argv[1] === '-Lc' && argv[2] === '%i') {
+          return { code: 0, stdout: inodeFor(argv[argv.length - 1]) + '\n', stderr: '' };
+        }
         if (argv[0] === 'bash' && argv[2]?.includes('install.lock')) return { code: 0, stdout: '', stderr: '' };
         if (argv[0] === 'test') return { code: 1, stdout: '', stderr: '' };
         if (argv[0] === 'mktemp') return { code: 0, stdout: '/opt/engine/host.abcd1234\n', stderr: '' };
@@ -261,9 +275,9 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       onState() { return () => {}; },
     };
     const network: NamespaceNetwork = {
-      async ensure() {
+      async ensure(namespaceId) {
         if (networkState !== 'ok') throw fault('EGRESS_BLOCKED', '网络不可用');
-        return { netns: options.netns ?? '/run/netns/test' };
+        return { netns: options.netnsByNamespace?.[namespaceId] ?? options.netns ?? '/run/netns/test' };
       },
       state() { return networkState as 'ok' | 'blocked'; },
       onState() { return () => {}; },
@@ -684,15 +698,47 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       expect(sa.loopbackAddress).not.toBe(sb.loopbackAddress);
       expect(sa.loopbackAddress).toBe(`127.0.0.${Number(sa.uid) - 999}`);
       expect(sb.loopbackAddress).toBe(`127.0.0.${Number(sb.uid) - 999}`);
-      const firstUid = sa.uid;
-      const firstAddress = sa.loopbackAddress;
+      const priorUids = inputs.map(item => item.uid);
       await a.close();
       const c = await f.host.open(spec('c'));
       handles.push(c);
       await waitFor(() => f.startInputs.length === 3);
       const sc = JSON.parse(f.startInputs[2].trim()).start as Record<string, unknown>;
-      expect(sc.uid).toBe(firstUid);
-      expect(sc.loopbackAddress).toBe(firstAddress);
+      expect(priorUids).toContain(sc.uid);
+      expect(sc.loopbackAddress).toBe(`127.0.0.${Number(sc.uid) - 999}`);
+    } finally {
+      for (const handle of handles) await handle.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+
+  it('同一 netns 的 /run/netns 与 /proc/<pid>/ns/net 写法按身份共享槽位，不会冲突', async () => {
+    const f = await fixture({
+      netnsByNamespace: { 'ns-run': '/run/netns/shared', 'ns-proc': '/proc/4242/ns/net' },
+      netnsInodes: { '/run/netns/shared': '4026532001', '/proc/4242/ns/net': '4026532001' },
+    });
+    const handles: SandboxHandle[] = [];
+    try {
+      const site = {
+        home: '/storage', env: {}, mounts: [{ host: f.account, guest: '/storage', mode: 'ro' as const }],
+      };
+      const [a, b] = await Promise.all([
+        f.host.open({ key: 'a', namespaceId: 'ns-run', type: 'fake', site }),
+        f.host.open({ key: 'b', namespaceId: 'ns-proc', type: 'fake', site }),
+      ]);
+      handles.push(a, b);
+      await waitFor(() => f.startInputs.length === 2);
+      const inputs = f.startInputs.map(text => JSON.parse(text.trim()) as {
+        netns: string; start: { uid: number; loopbackAddress: string };
+      });
+      expect(inputs.map(item => item.netns).sort()).toEqual(['/proc/4242/ns/net', '/run/netns/shared']);
+      expect(new Set(inputs.map(item => item.start.uid)).size).toBe(2);
+      expect(new Set(inputs.map(item => item.start.loopbackAddress)).size).toBe(2);
+      for (const item of inputs) {
+        expect(item.start.loopbackAddress).toBe(`127.0.0.${item.start.uid - 999}`);
+      }
+      const statCalls = f.execs.filter(item => item.argv[0] === 'stat');
+      expect(statCalls.map(item => item.argv.at(-1)).sort()).toEqual(['/proc/4242/ns/net', '/run/netns/shared']);
     } finally {
       for (const handle of handles) await handle.close().catch(() => {});
       await f.cleanup();

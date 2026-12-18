@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -247,5 +248,118 @@ describe('宿主机端口与 wrapper 协议监听', () => {
       stop();
       throw err;
     }
+  });
+});
+
+describe('sandbox.py 校验', () => {
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+  const sandboxPy = fileURLToPath(new URL('../../../engine-host/sandbox.py', import.meta.url));
+  const runPython = (script: string) => {
+    const result = spawnSync(py, ['-I', '-B', '-c', script, sandboxPy], {
+      encoding: 'utf8', windowsHide: true, timeout: 30_000,
+    });
+    expect(result.error, result.stderr).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout.trim();
+  };
+  const load = `import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sandbox_under_test", sys.argv[1])
+sandbox = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sandbox)
+`;
+
+  it('guest_parts 独立拒绝所有保留顶层路径与非法路径', () => {
+    expect(runPython(load + `
+assert sandbox.guest_parts("/storage/a/b") == ["storage", "a", "b"]
+for guest in [
+    "/usr/x", "/bin/x", "/sbin/x", "/lib", "/lib/x", "/lib64", "/lib64/x",
+    "/etc/x", "/proc/x", "/dev/x", "/sys/x", "/engine/x", "/cli/x", "/ipc/x",
+    "/start.json", "/run/x", "storage", "/storage/", "/storage//x",
+    "/storage/../x", "/storage/./x", "/storage/x\\\\y", "/storage/x\\0y", "/storage/x\\ny",
+]:
+    try:
+        sandbox.guest_parts(guest)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted " + repr(guest))
+print("guest_parts ok")
+`)).toBe('guest_parts ok');
+  });
+
+  it('target 核对 setfsuid/setfsgid 生效、恢复失败抛错且 dup 异常也恢复', () => {
+    expect(runPython(load + `
+import os
+class FakeLibc:
+    def __init__(self, deny=()):
+        self.fsuid = 0
+        self.fsgid = 0
+        self.calls = []
+        self.deny = set(deny)
+    def _set(self, kind, value):
+        self.calls.append((kind, value))
+        current = self.fsuid if kind == "uid" else self.fsgid
+        if (kind, value) in self.deny:
+            return current
+        if kind == "uid":
+            self.fsuid = value
+        else:
+            self.fsgid = value
+        return current
+    def setfsuid(self, value):
+        return self._set("uid", value)
+    def setfsgid(self, value):
+        return self._set("gid", value)
+
+real_dup, real_open, real_close = os.dup, os.open, os.close
+for name in ("O_PATH", "O_NOFOLLOW", "O_DIRECTORY"):
+    if not hasattr(os, name):
+        setattr(os, name, 1)
+try:
+    os.close = lambda fd: None
+    for kind in ("uid", "gid"):
+        libc = FakeLibc(deny={(kind, 1001)})
+        sandbox.libc = libc
+        dup_calls = []
+        os.dup = lambda fd, calls=dup_calls: calls.append(fd) or 99
+        os.open = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("open reached"))
+        try:
+            sandbox.target(99, {"guest": "/storage", "file": True}, 1001, 1001)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("expected setfsuid/setfsgid failure: " + kind)
+        assert not dup_calls, (kind, dup_calls)
+        assert (libc.fsuid, libc.fsgid) == (0, 0), (kind, libc.fsuid, libc.fsgid)
+
+    libc = FakeLibc()
+    sandbox.libc = libc
+    os.open = real_open
+    os.dup = lambda fd: (_ for _ in ()).throw(RuntimeError("dup boom"))
+    try:
+        sandbox.target(99, {"guest": "/storage", "file": True}, 1001, 1001)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected dup failure")
+    assert (libc.fsuid, libc.fsgid) == (0, 0), (libc.fsuid, libc.fsgid)
+
+    for kind in ("uid", "gid"):
+        libc = FakeLibc(deny={(kind, 0)})
+        sandbox.libc = libc
+        os.dup = lambda fd: 99
+        os.open = lambda *a, **k: (_ for _ in ()).throw(PermissionError("stop"))
+        try:
+            sandbox.target(99, {"guest": "/storage", "file": True}, 1001, 1001)
+        except OSError as error:
+            assert error.strerror == "restore setfs" + kind + " failed", str(error)
+        else:
+            raise AssertionError("expected restore failure: " + kind)
+        expected = (1001, 0) if kind == "uid" else (0, 1001)
+        assert (libc.fsuid, libc.fsgid) == expected, (kind, libc.fsuid, libc.fsgid)
+finally:
+    os.dup, os.open, os.close = real_dup, real_open, real_close
+print("target fsids ok")
+`)).toBe('target fsids ok');
   });
 });

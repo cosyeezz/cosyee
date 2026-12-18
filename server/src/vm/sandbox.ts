@@ -33,6 +33,15 @@ const invalid = () => fault('INVALID_ARGUMENT', '不安全的沙箱挂载路径'
 const MAX_SLOTS = 253;
 const slots = new Map<string, Set<number>>();
 
+async function netnsIdentity(vm: VmHost, net: string) {
+  // Both /run/netns/<name> (bind mount) and /proc/<pid>/ns/net resolve to the
+  // same nsfs inode for one live network namespace, regardless of spelling.
+  const result = await vm.exec(['stat', '-Lc', '%i', '--', net]);
+  const inode = result.stdout.trim();
+  if (result.code !== 0 || !/^[0-9]+$/.test(inode)) throw blocked();
+  return inode;
+}
+
 function acquireSlot(net: string) {
   let used = slots.get(net);
   if (!used) {
@@ -168,6 +177,7 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   const net = netns.includes('/') ? netns : '/run/netns/' + netns;
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
     || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
+  const key = await netnsIdentity(vm, net);
   const cli = await installCli(vm, await o.guestInstall(spec.type));
   const host = await deployHost(vm, o.bundle);
   const id = randomUUID();
@@ -178,7 +188,7 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
     if (!slot) return;
     const held = slot;
     slot = 0;
-    releaseSlot(net, held);
+    releaseSlot(key, held);
   };
   try {
     const prepared = await Promise.allSettled(spec.site.mounts.map(prepareTracked));
@@ -195,7 +205,7 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
       throw invalid();
     if (!o.isolate) o.report('宿主机无法保证只读、禁联网和路径隔离，搜索和 Git 查询将由虚拟机执行');
     if (network.state(spec.namespaceId) !== 'ok') throw blocked();
-    slot = acquireSlot(net);
+    slot = acquireSlot(key);
     const uid = 1000 + slot;
     const start = {
       machine: o.machine, type: spec.type, cli: { command: cli.command, version: cli.version },

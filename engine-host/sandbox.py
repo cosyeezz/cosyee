@@ -16,12 +16,17 @@ import threading
 import time
 
 base = Path(__file__).parent
-run = Path("/run/engine") / sys.argv[2]
-libc = ctypes.CDLL(None, use_errno=True)
-libc.setfsuid.argtypes = [ctypes.c_uint]
-libc.setfsuid.restype = ctypes.c_int
-libc.setfsgid.argtypes = [ctypes.c_uint]
-libc.setfsgid.restype = ctypes.c_int
+run = Path("/run/engine")
+if os.name == "posix":
+    libc = ctypes.CDLL(None, use_errno=True)
+    if hasattr(libc, "setfsuid"):
+        libc.setfsuid.argtypes = [ctypes.c_uint]
+        libc.setfsuid.restype = ctypes.c_int
+    if hasattr(libc, "setfsgid"):
+        libc.setfsgid.argtypes = [ctypes.c_uint]
+        libc.setfsgid.restype = ctypes.c_int
+else:
+    libc = None
 RESERVED_TOP = {"usr", "bin", "sbin", "lib", "lib64", "etc", "proc", "dev", "sys",
                 "engine", "cli", "ipc", "start.json", "run"}
 
@@ -67,40 +72,57 @@ def target(root, item, uid, gid):
     # path string: the workload shares this mount namespace and could swap a
     # component for a symlink between any two path-based operations.
     parts = guest_parts(item["guest"])
-    old_fsuid = libc.setfsuid(uid)
-    old_fsgid = libc.setfsgid(gid)
-    fd = os.dup(root)
+    old_fsuid = old_fsgid = None
     try:
-        for i, part in enumerate(parts):
-            is_file = bool(item["file"]) and i == len(parts) - 1
-            flags = os.O_PATH | os.O_NOFOLLOW | (0 if is_file else os.O_DIRECTORY)
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if is_file:
-                    try:
-                        created = os.open(
-                            part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o644, dir_fd=fd)
-                    except FileExistsError:
-                        pass
+        old_fsuid = libc.setfsuid(uid)
+        old_fsgid = libc.setfsgid(gid)
+        # setfsuid/setfsgid return the previous id; call again to confirm the
+        # requested id is actually active before creating or mounting anything.
+        if libc.setfsuid(uid) != uid:
+            raise OSError(ctypes.get_errno(), "setfsuid failed")
+        if libc.setfsgid(gid) != gid:
+            raise OSError(ctypes.get_errno(), "setfsgid failed")
+        fd = os.dup(root)
+        try:
+            for i, part in enumerate(parts):
+                is_file = bool(item["file"]) and i == len(parts) - 1
+                flags = os.O_PATH | os.O_NOFOLLOW | (0 if is_file else os.O_DIRECTORY)
+                try:
+                    child = os.open(part, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if is_file:
+                        try:
+                            created = os.open(
+                                part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                0o644, dir_fd=fd)
+                        except FileExistsError:
+                            pass
+                        else:
+                            os.close(created)
                     else:
-                        os.close(created)
-                else:
-                    try:
-                        os.mkdir(part, 0o755, dir_fd=fd)
-                    except FileExistsError:
-                        pass
-                child = os.open(part, flags, dir_fd=fd)
+                        try:
+                            os.mkdir(part, 0o755, dir_fd=fd)
+                        except FileExistsError:
+                            pass
+                    child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            if item["file"] and not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError()
+            return os.dup(fd)
+        finally:
             os.close(fd)
-            fd = child
-        if item["file"] and not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError()
-        return os.dup(fd)
     finally:
-        os.close(fd)
-        libc.setfsgid(old_fsgid)
-        libc.setfsuid(old_fsuid)
+        try:
+            if old_fsgid is not None:
+                libc.setfsgid(old_fsgid)
+                if libc.setfsgid(old_fsgid) != old_fsgid:
+                    raise OSError(ctypes.get_errno(), "restore setfsgid failed")
+        finally:
+            if old_fsuid is not None:
+                libc.setfsuid(old_fsuid)
+                if libc.setfsuid(old_fsuid) != old_fsuid:
+                    raise OSError(ctypes.get_errno(), "restore setfsuid failed")
 
 
 def attach(items):
@@ -287,25 +309,27 @@ def terminate(*_):
     raise SystemExit()
 
 
-try:
-    signal.signal(signal.SIGTERM, terminate)
-    if sys.argv[1] == "bridge":
-        bridge()
-        sys.exit(0)
-    # Mounts and temporary account configuration disappear with this namespace.
-    subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=755,size=256m", "tmpfs", "/mnt"], check=True)
-    scratch = Path("/mnt")
-    if sys.argv[1] == "mount":
-        attach(json.load(sys.stdin))
-    else:
-        run.mkdir()
-        os.chmod(run, 0o711)
-        try:
-            launch(json.loads(sys.stdin.buffer.readline(2**20)))
-        finally:
-            shutil.rmtree(run)
-except Exception as error:
-    # No launch arguments or account data on the diagnostic channel.
-    print(type(error).__name__, error.__traceback__.tb_next.tb_lineno if error.__traceback__.tb_next else 0,
-          getattr(error, "errno", None), file=sys.stderr)
-    sys.exit(1)
+if __name__ == "__main__":
+    run = Path("/run/engine") / sys.argv[2]
+    try:
+        signal.signal(signal.SIGTERM, terminate)
+        if sys.argv[1] == "bridge":
+            bridge()
+            sys.exit(0)
+        # Mounts and temporary account configuration disappear with this namespace.
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=755,size=256m", "tmpfs", "/mnt"], check=True)
+        scratch = Path("/mnt")
+        if sys.argv[1] == "mount":
+            attach(json.load(sys.stdin))
+        else:
+            run.mkdir()
+            os.chmod(run, 0o711)
+            try:
+                launch(json.loads(sys.stdin.buffer.readline(2**20)))
+            finally:
+                shutil.rmtree(run)
+    except Exception as error:
+        # No launch arguments or account data on the diagnostic channel.
+        print(type(error).__name__, error.__traceback__.tb_next.tb_lineno if error.__traceback__.tb_next else 0,
+              getattr(error, "errno", None), file=sys.stderr)
+        sys.exit(1)
