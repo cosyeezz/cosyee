@@ -62,7 +62,7 @@
 |---|---|
 | `server/src/proxy/service.ts`、`proxy/gateway.ts`、`proxy/kernel/*`、`proxy/settings.ts`、`proxy/upstream.ts`、`proxy/secrets.ts` 等全局单网关/系统代理路径 | 由 `TopologyService` + `NamespaceNetworks` + `gateway.ts` 的每 Namespace netns/mihomo 替代；旧 `proxy/kernel/subscription.js` 只作为 `nodes.ts` 的只读格式解析依赖保留，旧代理子系统整体待其全部消费者迁出后删除。 |
 | `server/src/kiro/proxy.ts`（单 kiro.rs 进程、单 `service/` 目录、统一改写账号 Base URL）、`server/src/kiro/index.ts`、`server/src/kiro/service-admin.ts`、`server/src/kiro/accessToken.ts` 中的单实例假设 | 由 `KiroPool` + 真实 `KiroDriver` 替代：每 Namespace 一实例、按账号定位实例和凭据组；B/D 通过 `KiroEndpoints.resolve(account)` 取地址。旧登录/管理员/令牌桥的接口可以保留但内部实现必须按账号走池，不能继续写全局 `proxyUrl`/统一 Base URL。 |
-| `web/src/ui/evolve/NetworkTopology.tsx` 与 `network-topology.html` 演示页 | J 组已用 `web/src/ui/evolve/topology/NetworkTopology.tsx` 替换（J.md 记录）；本组只提供 `TOPOLOGY_ROUTES` 与 `engine.topology` 推送。 |
+| `web/src/ui/evolve/NetworkTopology.tsx`（旧 iframe 壳）与 `network-topology.html` 演示页 | J 组已用 `web/src/ui/evolve/topology/NetworkTopology.tsx` 替换并接入 `EvolvePanel.tsx` / `dev/network.tsx`，旧 iframe 壳与旧 `Routes`/`Editors`/`topology.css`/`host.svg` 已删；`network-topology.html` 暂留对照，第 2 步清理（详见 J.md）。本组只提供 `TOPOLOGY_ROUTES` 与 `engine.topology` 推送。 |
 | 旧代理设置中的节点/订阅 | 通过 `legacy.import` 只读导入到新存储；原文件保留，直到主代理决定迁移策略。 |
 
 ### 目录外依赖

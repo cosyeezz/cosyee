@@ -7,7 +7,7 @@
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
 import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
-import { NetworkTopology } from '../ui/evolve/NetworkTopology';
+import { NetworkTopology } from '../ui/evolve/topology/NetworkTopology';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import { ProxySection } from '../ui/evolve/ProxySection';
 import { SegmentedControl } from '../ui/kit';

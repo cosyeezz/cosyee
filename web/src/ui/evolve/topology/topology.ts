@@ -5,8 +5,6 @@ import {
 } from '@cosyee/shared';
 import { socket } from '../../../core/api';
 
-// 接线时并入 ServerMsg。沿用应用已有的连接和重连通知。
-type Push = { t: 'engine.topology'; view: TopologyView };
 export type VmAction = 'install' | 'start' | 'stop';
 
 export interface Review {
@@ -103,6 +101,31 @@ function describe(view: TopologyView, change: TopologyChange): Review {
   }
 }
 
+function describeChanges(view: TopologyView, changes: TopologyChange[]): Review {
+  if (changes.length === 1) return describe(view, changes[0]);
+  const reviews = changes.map(change => describe(view, change));
+  const invalid = reviews.find(review => review.invalid);
+  return {
+    title: reviews.map(review => review.title).join('；'),
+    destructive: reviews.some(review => review.destructive),
+    ...(invalid ? { invalid: invalid.invalid } : {}),
+  };
+}
+
+/**
+ * 有影响才弹确认框；其余直接应用并提示。
+ * 删除类即使没有会话影响也要确认；linked 被一起带走（未在本次 bind 里直接指定）同样算影响。
+ */
+export function requiresReview(changes: TopologyChange[], impact: Omit<TopologyImpact, 'token'>): boolean {
+  if (impact.blocked || impact.sessions.length || impact.browsers.length || impact.warnings.length) return true;
+  if (changes.some(change =>
+    change.op === 'namespace.remove' || change.op === 'node.remove' || change.op === 'subscription.remove')) return true;
+  const requested = new Set(changes
+    .filter((change): change is Extract<TopologyChange, { op: 'bind' }> => change.op === 'bind')
+    .map(change => topologyMemberKey(change.member)));
+  return impact.moves.some(move => !requested.has(topologyMemberKey(move.member)) || !!move.linked);
+}
+
 export class TopologyModel {
   private state: Snapshot = {};
   private listeners = new Set<() => void>();
@@ -126,7 +149,7 @@ export class TopologyModel {
 
   connect = () => {
     this.lifecycle = new AbortController();
-    const off = socket.on((msg: ServerMsg | Push) => {
+    const off = socket.on((msg: ServerMsg) => {
       if (msg.t === 'engine.topology') this.receive(msg.view);
     });
     const reconnect = socket.onReconnect(this.reload);
@@ -159,7 +182,7 @@ export class TopologyModel {
     if (current && (view.machine !== current.machine || view.version < current.version)) return;
     const pending = this.pending;
     if (pending && this.state.busy !== 'apply') {
-      const review = describe(view, pending.changes[0]);
+      const review = describeChanges(view, pending.changes);
       if (pending.version !== view.version || review.invalid) {
         this.approval = undefined;
         this.update({ view, review: { ...review, conflict: true } });
@@ -175,16 +198,19 @@ export class TopologyModel {
     this.update({ review: undefined, error: undefined });
   };
 
-  preview = async (change: TopologyChange) => {
+  preview = (change: TopologyChange | TopologyChange[]) =>
+    this.previewMany(Array.isArray(change) ? change : [change]);
+
+  previewMany = async (changes: TopologyChange[]): Promise<Review | undefined> => {
     const { view, busy } = this.state;
-    if (!view || busy) return;
-    const review = describe(view, change);
+    if (!view || busy || !changes.length) return this.state.review;
+    const review = describeChanges(view, changes);
     if (review.invalid) {
       this.pending = this.approval = undefined;
       this.update({ review });
-      return;
+      return this.state.review;
     }
-    const body: TopologyRequest = { version: view.version, changes: [change] };
+    const body: TopologyRequest = { version: view.version, changes };
     this.pending = body;
     this.approval = undefined;
     this.update({ busy: 'preview', review, error: undefined });
@@ -197,37 +223,38 @@ export class TopologyModel {
     } finally {
       if (!signal.aborted) this.update({ busy: undefined });
     }
+    return this.state.review;
   };
 
   replay = () => {
-    if (this.pending) return this.preview(this.pending.changes[0]);
+    if (this.pending) return this.previewMany(this.pending.changes);
   };
 
   private acceptImpact({ token, ...impact }: TopologyImpact, conflict: boolean) {
-    const review = describe(this.state.view!, this.pending!.changes[0]);
+    const review = describeChanges(this.state.view!, this.pending!.changes);
     this.approval = token;
     this.update({ review: { ...review, impact, conflict } });
   }
 
   private failed(error: unknown) {
     const conflict = error instanceof RequestError && error.conflict;
-    const change = this.pending!.changes[0];
+    const changes = this.pending!.changes;
     this.approval = undefined;
     if (conflict) {
       const current = this.state.view!;
       if (conflict.view.version >= current.version) this.receive(conflict.view);
       const view = this.state.view!;
       if (conflict.impact && view.version === conflict.view.version && view.machine === conflict.view.machine) {
-        this.pending = { version: view.version, changes: [change] };
+        this.pending = { version: view.version, changes };
         this.acceptImpact(conflict.impact, true);
       } else {
-        this.update({ review: { ...describe(view, change), conflict: true } });
+        this.update({ review: { ...describeChanges(view, changes), conflict: true } });
       }
       return;
     }
-    const secret = change.op === 'node.add' || change.op === 'subscription.add';
+    const secret = changes.some(c => c.op === 'node.add' || c.op === 'subscription.add');
     this.update({
-      review: describe(this.state.view!, change),
+      review: describeChanges(this.state.view!, changes),
       error: secret ? '未能添加，请检查输入和网络后重试。' : message(error),
     });
   }

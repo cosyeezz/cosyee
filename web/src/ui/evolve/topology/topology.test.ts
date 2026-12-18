@@ -3,7 +3,7 @@ import {
   TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMember,
   type TopologyNode, type TopologyView,
 } from '@cosyee/shared';
-import { namespaceName, TopologyModel } from './topology';
+import { namespaceName, requiresReview, TopologyModel } from './topology';
 
 const socketMock = vi.hoisted(() => {
   const listeners = new Set<(msg: unknown) => void>();
@@ -500,5 +500,68 @@ describe('TopologyModel 独立操作', () => {
     expect(fetchFn).toHaveBeenCalledTimes(1);
     model.cancel();
     expect(model.snapshot().review).toBeUndefined();
+  });
+});
+
+describe('批量修改与确认条件', () => {
+  it('previewMany 提交完整 changes，批量标题合并且保留首个无效项', async () => {
+    const view = makeView();
+    const bodies: any[] = [];
+    stubFetch((url, body) => {
+      if (url === TOPOLOGY_ROUTES.view) return reply(200, view);
+      if (url === TOPOLOGY_ROUTES.preview) {
+        bodies.push(body);
+        return reply(200, makeImpact({
+          moves: [{ member: { kind: 'account', type: 'claude', accountId: 'a1' }, label: '工作号', from: 'ns-1', to: 'ns-2' }],
+        }));
+      }
+      throw new Error('unexpected ' + url);
+    });
+    const model = new TopologyModel();
+    const stop = model.connect();
+    await settle();
+
+    const changes = [
+      { op: 'bind' as const, member: { kind: 'account' as const, type: 'claude' as const, accountId: 'a1' }, namespaceId: 'ns-2' },
+      { op: 'namespace.rename' as const, id: 'ns-1', name: '新工作' },
+    ];
+    const review = await model.previewMany(changes);
+    expect(bodies[0]).toEqual({ version: 1, changes });
+    expect(review?.title).toBe('工作号 → 备用；将 工作 改名为 新工作');
+    expect(review?.destructive).toBe(false);
+    expect(review?.invalid).toBeUndefined();
+
+    // 批量中任一无效：不请求服务端，标题保留各个操作
+    const invalid = await model.previewMany([
+      { op: 'namespace.remove', id: 'ns-1' },
+      { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a2' }, namespaceId: 'ns-2' },
+    ]);
+    expect(bodies).toHaveLength(1);
+    expect(invalid?.title).toBe('删除 工作，所有成员改为直连；锁定号 → 备用');
+    expect(invalid?.destructive).toBe(true);
+    expect(invalid?.invalid).toBe('共用登录态，不能单独移动');
+    stop();
+  });
+
+  it('requiresReview 覆盖删除、linked 与非本次直接指定的移动', () => {
+    const bind = {
+      op: 'bind' as const,
+      member: { kind: 'account' as const, type: 'claude' as const, accountId: 'a1' },
+      namespaceId: 'ns-2' as const,
+    };
+    const move = { member: { kind: 'account' as const, type: 'claude' as const, accountId: 'a1' }, label: '工作号', from: 'ns-1', to: 'ns-2' };
+    const quiet = { sessions: [], browsers: [], moves: [], warnings: [] };
+    expect(requiresReview([bind], quiet)).toBe(false);
+    expect(requiresReview([bind], { ...quiet, moves: [move] })).toBe(false);
+    expect(requiresReview([bind], { ...quiet, moves: [move], sessions: [{ effect: 'stop', sessionId: 's1', kind: 'cli', type: 'claude', accountId: 'a1', running: true }] })).toBe(true);
+    expect(requiresReview([bind], { ...quiet, warnings: ['会暂时断网'] })).toBe(true);
+    expect(requiresReview([bind], { ...quiet, blocked: '虚拟机不可用' })).toBe(true);
+    expect(requiresReview([bind], { ...quiet, browsers: [{ effect: 'stop', profileId: 'p1', label: '资料', tabs: 1 }] })).toBe(true);
+    expect(requiresReview([{ op: 'namespace.remove', id: 'ns-1' }], quiet)).toBe(true);
+    expect(requiresReview([bind], { ...quiet, moves: [{ ...move, linked: true }] })).toBe(true);
+    expect(requiresReview([bind], {
+      ...quiet,
+      moves: [{ ...move, member: { kind: 'account', type: 'claude', accountId: 'a9' } }],
+    })).toBe(true);
   });
 });

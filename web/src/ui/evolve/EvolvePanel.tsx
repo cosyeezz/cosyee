@@ -38,7 +38,7 @@ import { Count, IssueRow } from './IssueRow';
 import { MemoryTab } from './MemoryTab';
 import { MetricsTab } from './MetricsTab';
 import { MonitorTab } from './MonitorTab';
-import { NetworkTopology } from './NetworkTopology';
+import { NetworkTopology } from './topology/NetworkTopology';
 import { NetworkTab } from './NetworkTab';
 import { ProxySection } from './ProxySection';
 import { PromptTab } from './PromptTab';
