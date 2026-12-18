@@ -58,8 +58,8 @@ export interface BrowserPanelProps {
   onPopout?: () => void;
   /** 独立窗口模式：停靠回主窗口；主窗口没有响应时返回 false */
   onDock?: () => Promise<boolean>;
-  /** 当前页面连的是别的机器（bootstrap.remote）：浏览器跑在那台机器上，只能看推流画面，安装也只能在那台机器上做 */
-  remote?: boolean;
+  /** 当前页面连的是别的机器（bootstrap.remote）：浏览器跑在那台机器上，只能看推流画面，安装也只能在那台机器上做；null 表示远程状态还没确认 */
+  remote?: boolean | null;
   sessionId?: string | null;
   /** 顶栏地球按钮在面板已打开时又按了一次（值变了才算）：本机按前后台切换，远程直接关闭 */
   toggleSeq?: number;
@@ -83,6 +83,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
+  // 远程连接默认只连状态流，点「查看实时画面」才开推流（见下方 wantFull）
+  const [liveView, setLiveView] = useState(false);
   const [profile, setProfileState] = useState(() => focus?.profile || link?.profile || localStorage.getItem(PROFILE_KEY) || DEFAULT_PROFILE);
   const setProfile = useCallback((id: string) => {
     setProfileState(id);
@@ -104,13 +106,16 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   const installed = status?.installed === true;
   // 本机窄栏：服务端就在这台电脑上且有桌面（状态没读到时先按窄栏，无界面主机读到后再换成画面）
   const strip = !isWindow && !remote && !status?.headless;
+  // 需要画面：本机无界面 / 独立窗口，或远程已点开实时画面；本机窄栏、远程和远程状态未确认时默认只连状态流
+  const wantFull = !strip && (remote === false || (remote === true && liveView));
+  const streamView: 'full' | 'state' = wantFull ? 'full' : 'state';
   // 记住的身份已被删掉（比如在别的窗口里删的）：退回默认身份
   const profiles = status?.profiles;
   useEffect(() => {
     if (profiles && !profiles.some((p) => p.id === profile)) setProfile(DEFAULT_PROFILE);
   }, [profiles, profile, setProfile]);
   const profileStatus = profiles?.find((p) => p.id === profile) ?? null;
-  // 换身份：地址栏换成那个身份的当前地址，退出抓取模式
+  // 换身份：地址栏换成那个身份的当前地址，退出抓取模式和实时画面
   const profileUrlRef = useRef(profileStatus?.url ?? null);
   profileUrlRef.current = profileStatus?.url ?? null;
   useEffect(() => {
@@ -118,6 +123,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     setUrl(u && u !== 'about:blank' ? u : '');
     setEditing(false);
     setCapture(false);
+    setLiveView(false);
   }, [profile]);
 
   const say = useCallback((text: string, error = false) => setNotice({ text, error }), []);
@@ -139,7 +145,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     [onPick, say, isWindow],
   );
 
-  const stream = useBrowserStream(canvasRef, profile, installed, { view: strip ? 'state' : 'full', onPicked, sessionId });
+  const stream = useBrowserStream(canvasRef, profile, installed, { view: streamView, onPicked, sessionId });
   const { tab } = stream;
   const [marks, setMarks] = useBrowserMarks(profile, installed && !strip);
   const urlRef = useRef<HTMLInputElement>(null);
@@ -346,6 +352,10 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
     }
   }, [onDock, say]);
   const cancelCapture = useCallback(() => setCapture(false), []);
+  const collapseLive = useCallback(() => {
+    setCapture(false);
+    setLiveView(false);
+  }, []);
 
   const profileMenu = installed && status ? (
     <>
@@ -401,7 +411,12 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
   }
 
   // ── 远程画面 ──
-  const live = installed && stream.state === 'open';
+  const live = installed && stream.state === 'open' && wantFull;
+  const collapseLiveBtn = remote && installed && liveView ? (
+    <button type="button" className="cz-br__btn" title="收起实时画面" aria-label="收起实时画面" onClick={collapseLive}>
+      <Icon name="eye-off" size={15} />
+    </button>
+  ) : null;
   const aiText = statusText(stream.status)?.text ?? (mine ? '你在操作这个页签' : null);
   const aiBadge = aiText && (
     <span className={`cz-br__ai${mine ? ' is-paused' : ' is-busy'}`} role="status" title={aiText}>
@@ -534,6 +549,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
       {narrow ? (
         <header className="cz-br__bar">
           {urlForm}
+          {collapseLiveBtn}
           {closeBtn}
         </header>
       ) : null}
@@ -546,6 +562,7 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
           {urlForm}
           {aiBadge}
           {pickBtn}
+          {collapseLiveBtn}
           {profileMenu}
           {isWindow ? (
             onDock && (
@@ -585,6 +602,16 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
             {remote && <p className="cz-br__note">{REMOTE_ONLY}。</p>}
             <button type="button" className="cz-br__action is-primary" disabled={remote || installing} title={remote ? REMOTE_ONLY : undefined} onClick={() => void install()}>
               {installing ? '正在安装…' : '安装'}
+            </button>
+          </div>
+        ) : remote === null ? (
+          <div className="cz-br__empty"><p>正在加载…</p></div>
+        ) : !wantFull ? (
+          <div className="cz-br__empty">
+            <Icon name="globe" size={28} />
+            <p>实时画面默认关闭，需要时再开启。</p>
+            <button type="button" className="cz-br__action is-primary" onClick={() => setLiveView(true)}>
+              查看实时画面
             </button>
           </div>
         ) : (

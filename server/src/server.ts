@@ -2099,7 +2099,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   server.on('connection', (socket) => {
     if (!connectionAllowed(socket.localAddress, socket.remoteAddress, bindHost)) socket.destroy();
   });
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 1024 * 1024,
+    perMessageDeflate: { threshold: 1024, concurrencyLimit: 10, zlibDeflateOptions: { level: 3, memLevel: 7 } },
+  });
   broadcastGlobal = (msg) => {
     const raw = JSON.stringify(msg);
     for (const ws of wss.clients) {
@@ -2217,6 +2221,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
       sendRaw(raw: string): void {
         if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+      },
+      bufferedAmount(): number {
+        return ws.bufferedAmount;
+      },
+      close(code?: number, reason?: string): void {
+        if (ws.readyState === WebSocket.OPEN) ws.close(code, reason);
       },
     };
     client.send({ t: 'proxy.state', readiness: getProxyReadiness() });

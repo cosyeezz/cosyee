@@ -52,6 +52,8 @@ it('推送按会话 250ms 合并，只有 updatedAt 变化不推送，flush 立�
     // 同一页连续操作：只更新 updatedAt，不推送，但内存与落盘是新的
     pushed.length = 0;
     store.touch('s', { ...tab, at: 3, title: 'B' });
+    // fake timers 下先同步 flush，避免推进时间触发异步写盘后目录被提前清理
+    store.flush();
     vi.advanceTimersByTime(1000);
     expect(pushed).toEqual([]);
     expect(store.list('s')[0]?.updatedAt).toBe(3);
@@ -67,6 +69,102 @@ it('推送按会话 250ms 合并，只有 updatedAt 变化不推送，flush 立�
   } finally {
     store.flush();
     vi.useRealTimers();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('防抖异步落盘最终一致且不残留临时文件', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-cards-'));
+  const store = new BrowserCardStore(dir);
+  try {
+    const tab = { turnUserId: 't', targetId: 'a', profile: 'default', title: '', url: '', at: 1 };
+    for (let n = 1; n <= 10; n++) store.touch('s', { ...tab, at: n, title: '标题' + n });
+    const file = path.join(dir, 'browser-cards', encodeURIComponent('s') + '.json');
+    expect(fs.existsSync(file)).toBe(false);
+    await vi.waitFor(() => expect(fs.existsSync(file)).toBe(true));
+    expect(new BrowserCardStore(dir).list('s')[0]).toMatchObject({ title: '标题10', updatedAt: 10 });
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+  } finally {
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('异步防抖写盘期间同步保存后旧快照不覆盖新状态并清理 tmp', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-cards-'));
+  const store = new BrowserCardStore(dir);
+  const file = path.join(dir, 'browser-cards', encodeURIComponent('s') + '.json');
+  let releaseWrite!: () => void;
+  let markStarted!: () => void;
+  let markWritten!: () => void;
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const written = new Promise<void>(resolve => { markWritten = resolve; });
+  let first = true;
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (p, data, opts) => {
+    if (first && String(p).startsWith(file + '.')) {
+      first = false;
+      markStarted();
+      await gate;
+      await writeFile(p, data, opts);
+      markWritten();
+      return;
+    }
+    return writeFile(p, data, opts);
+  });
+  try {
+    const tab = { turnUserId: 't', targetId: 'a', profile: 'default', title: '旧', url: '', at: 1 };
+    const card = store.touch('s', tab);
+    await started;
+    store.markUser(card, 'user');
+    expect(new BrowserCardStore(dir).list('s')[0]).toMatchObject({ state: 'user', by: 'user' });
+    releaseWrite();
+    await written;
+    await vi.waitFor(() => expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp'))).toEqual([]));
+    const saved = new BrowserCardStore(dir).list('s')[0];
+    expect(saved).toMatchObject({ state: 'user', by: 'user', title: '旧' });
+  } finally {
+    releaseWrite();
+    spy.mockRestore();
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('同会话异步写盘串行且只补写最新快照', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-cards-'));
+  const store = new BrowserCardStore(dir);
+  const file = path.join(dir, 'browser-cards', encodeURIComponent('s') + '.json');
+  let releaseWrite!: () => void;
+  let markStarted!: () => void;
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  let first = true;
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (p, data, opts) => {
+    if (first && String(p).startsWith(file + '.')) {
+      first = false;
+      markStarted();
+      await gate;
+    }
+    return writeFile(p, data, opts);
+  });
+  try {
+    const tab = { turnUserId: 't', targetId: 'a', profile: 'default', title: '旧', url: '', at: 1 };
+    store.touch('s', tab);
+    const firstSave = store.saveAsync('s');
+    await started;
+    store.touch('s', { ...tab, at: 2, title: '新' });
+    const queued = store.saveAsync('s');
+    releaseWrite();
+    await Promise.all([firstSave, queued]);
+    expect(new BrowserCardStore(dir).list('s')).toMatchObject([{ title: '新', updatedAt: 2 }]);
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+  } finally {
+    releaseWrite();
+    spy.mockRestore();
+    store.flush();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -72,7 +72,7 @@ import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSk
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
-import { stripAdded } from '../transcript.js';
+import { EventNameIndex, stripAdded, stripEventImages } from '../transcript.js';
 import type { DotState, InflightPhase } from '../state.js';
 import { isCompactTarget, MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
 import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosyee/shared';
@@ -147,6 +147,27 @@ export interface Client {
   send(msg: ServerMsg): void;
   /** 可选：广播 / 多端推送时直接发已序列化好的 JSON 字符串，避免每个客户端重复 JSON.stringify */
   sendRaw?(raw: string): void;
+  /** 可选：底层连接待发送字节数；超过阈值时丢弃消息并断开慢连接 */
+  bufferedAmount?(): number;
+  close?(code?: number, reason?: string): void;
+}
+
+const MAX_CLIENT_BUFFERED_BYTES = 16 * 1024 * 1024;
+
+/** 事件里是否还有 tool_result 图片块（用于判断普通的非 MCP 裁剪与 forceAll 裁剪结果是否不同） */
+function hasToolResultImages(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const ev = e as { type?: unknown; message?: { content?: unknown } };
+  if (ev.type !== 'user' || !Array.isArray(ev.message?.content)) return false;
+  for (const c of ev.message.content as unknown[]) {
+    const b = c as { type?: unknown; content?: unknown } | null;
+    if (!b || b.type !== 'tool_result' || !Array.isArray(b.content)) continue;
+    for (const x of b.content as unknown[]) {
+      const img = x as { type?: unknown; source?: unknown } | null;
+      if (img?.type === 'image' && img.source) return true;
+    }
+  }
+  return false;
 }
 
 export interface ManagerOptions {
@@ -695,6 +716,12 @@ export class Manager {
   private runners = new Map<string, MainEngine>();
   private clients = new Set<Client>();
   private subs = new Map<string, Set<Client>>();
+  /** 带 omitImages 选项的客户端订阅（只记开启的会话；普通订阅无需额外记录） */
+  private omitImagesSubs = new WeakMap<Client, Set<string>>();
+  /** 单条大消息入队后的临时积压额度（字节）：buffer 回落到基础阈值以下时清除 */
+  private bufferAllowance = new WeakMap<Client, number>();
+  /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
+  private eventNames = new Map<string, EventNameIndex>();
   private settingsCache = new Map<string, AppliedSettings>();
   private contextCache = new Map<string, ContextUsage>();
   private cwdOf = new Map<string, string>();
@@ -1587,10 +1614,74 @@ export class Manager {
 
   removeClient(c: Client): void {
     this.clients.delete(c);
+    this.omitImagesSubs.delete(c);
+    this.bufferAllowance.delete(c);
     for (const [id, set] of this.subs) {
       set.delete(c);
       if (set.size === 0) this.subs.delete(id);
     }
+  }
+
+  private isOmitImages(c: Client, sessionId: string): boolean {
+    return this.omitImagesSubs.get(c)?.has(sessionId) === true;
+  }
+
+  private setOmitImages(c: Client, sessionId: string, omit: boolean): void {
+    if (omit) {
+      let ids = this.omitImagesSubs.get(c);
+      if (!ids) this.omitImagesSubs.set(c, (ids = new Set()));
+      ids.add(sessionId);
+      return;
+    }
+    const ids = this.omitImagesSubs.get(c);
+    if (!ids) return;
+    ids.delete(sessionId);
+    if (ids.size === 0) this.omitImagesSubs.delete(c);
+  }
+
+  private eventNameIndex(sessionId: string): EventNameIndex {
+    let idx = this.eventNames.get(sessionId);
+    if (!idx) this.eventNames.set(sessionId, (idx = new EventNameIndex()));
+    return idx;
+  }
+
+  private bufferedBytes(c: Client): number | null {
+    if (!c.bufferedAmount) return null;
+    try {
+      const n = c.bufferedAmount();
+      return typeof n === 'number' && Number.isFinite(n) ? Math.max(0, n) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 慢连接保护：基础阈值 16MB；单条合法大消息（如 replay）入队时临时增加等量额度，
+   * buffer 回落到基础阈值以下后清除。因此 replay 后的快照消息不会被误断，
+   * 慢连接在 replay 之上继续积压超过基础阈值仍会断开。
+   */
+  private backpressured(c: Client, buffered: number | null): boolean {
+    if (buffered === null) return false;
+    if (buffered <= MAX_CLIENT_BUFFERED_BYTES) {
+      this.bufferAllowance.delete(c);
+      return false;
+    }
+    const allowance = this.bufferAllowance.get(c) ?? 0;
+    if (buffered <= MAX_CLIENT_BUFFERED_BYTES + allowance) return false;
+    try {
+      c.close?.(1013, 'backpressure');
+    } catch { /* 连接可能已经断开 */ }
+    this.removeClient(c);
+    return true;
+  }
+
+  /** 消息成功入队后，若它使 buffer 首次越过基础阈值，按本条新增字节授予一次临时额度 */
+  private afterSend(c: Client, before: number | null): void {
+    if (before === null || this.bufferAllowance.has(c)) return;
+    const after = this.bufferedBytes(c);
+    if (after === null || after <= MAX_CLIENT_BUFFERED_BYTES) return;
+    const added = after - before;
+    if (added > 0) this.bufferAllowance.set(c, added);
   }
 
   private broadcast(m: ServerMsg): void {
@@ -1599,7 +1690,89 @@ export class Manager {
 
   private emit(sessionId: string, m: ServerMsg): void {
     const set = this.subs.get(sessionId);
+    if (m.t === 'event') {
+      this.eventNameIndex(sessionId).observe(m.e);
+      if (set && set.size > 0) this.sendEventToSet(sessionId, set, m);
+      return;
+    }
     if (set) this.sendToSet(set, m);
+  }
+
+  /** 实时事件按订阅者选项裁剪图片；同选项的客户端共享一次 JSON.stringify，只有普通/omitImages 混合且确有图片时才多序列化一份 */
+  private sendEventToSet(sessionId: string, set: ReadonlySet<Client>, m: Extract<ServerMsg, { t: 'event' }>): void {
+    let needNormal = false;
+    let needOmit = false;
+    for (const c of set) {
+      if (this.isOmitImages(c, sessionId)) needOmit = true;
+      else needNormal = true;
+      if (needNormal && needOmit) break;
+    }
+    if (!needNormal && !needOmit) return;
+
+    const names = this.eventNameIndex(sessionId);
+    let normalMsg: ServerMsg | null = null;
+    let omitMsg: ServerMsg | null = null;
+    if (needNormal) {
+      const e = stripEventImages(m.e, names, false);
+      normalMsg = e === m.e ? m : { t: 'event', sessionId: m.sessionId, e };
+    }
+    if (needOmit) {
+      if (needNormal && normalMsg) {
+        // 普通裁剪后已无工具结果图片时，forceAll 结果完全相同：复用同一份，不重复序列化
+        if (hasToolResultImages((normalMsg as Extract<ServerMsg, { t: 'event' }>).e)) {
+          const e = stripEventImages(m.e, names, true);
+          omitMsg = e === m.e ? m : { t: 'event', sessionId: m.sessionId, e };
+        } else {
+          omitMsg = normalMsg;
+        }
+      } else {
+        const e = stripEventImages(m.e, names, true);
+        omitMsg = e === m.e ? m : { t: 'event', sessionId: m.sessionId, e };
+      }
+    }
+
+    if (set.size === 1) {
+      for (const c of set) {
+        const msg = this.isOmitImages(c, sessionId) ? omitMsg : normalMsg;
+        if (msg) this.safeSend(c, msg);
+      }
+      return;
+    }
+
+    const sameVariant = normalMsg !== null && omitMsg === normalMsg;
+    let normalRaw: string | null = null;
+    let omitRaw: string | null = null;
+    for (const c of set) {
+      const omit = this.isOmitImages(c, sessionId);
+      const msg = omit ? omitMsg : normalMsg;
+      if (!msg) continue;
+      const before = this.bufferedBytes(c);
+      if (this.backpressured(c, before)) continue;
+      const sendRaw = c.sendRaw;
+      if (!sendRaw) {
+        try {
+          c.send(msg);
+        } catch {
+          continue; /* 连接已断，由 removeClient 清理 */
+        }
+        this.afterSend(c, before);
+        continue;
+      }
+      try {
+        let raw: string;
+        if (omit && !sameVariant) {
+          if (omitRaw === null) omitRaw = JSON.stringify(msg);
+          raw = omitRaw;
+        } else {
+          if (normalRaw === null) normalRaw = JSON.stringify(msg);
+          raw = normalRaw;
+        }
+        sendRaw(raw);
+      } catch {
+        continue; /* 连接已断，由 removeClient 清理 */
+      }
+      this.afterSend(c, before);
+    }
   }
 
   private sendToSet(set: ReadonlySet<Client>, m: ServerMsg): void {
@@ -1610,21 +1783,32 @@ export class Manager {
     }
     let raw: string | null = null;
     for (const c of set) {
-      if (c.sendRaw) {
-        if (raw === null) raw = JSON.stringify(m);
-        try {
-          c.sendRaw(raw);
-        } catch { /* 连接已断，由 removeClient 清理 */ }
-      } else {
-        this.safeSend(c, m);
+      const before = this.bufferedBytes(c);
+      if (this.backpressured(c, before)) continue;
+      const sendRaw = c.sendRaw;
+      try {
+        if (sendRaw) {
+          if (raw === null) raw = JSON.stringify(m);
+          sendRaw(raw);
+        } else {
+          c.send(m);
+        }
+      } catch {
+        continue; /* 连接已断，由 removeClient 清理 */
       }
+      this.afterSend(c, before);
     }
   }
 
   private safeSend(c: Client, m: ServerMsg): void {
+    const before = this.bufferedBytes(c);
+    if (this.backpressured(c, before)) return;
     try {
       c.send(m);
-    } catch { /* 连接已断，由 removeClient 清理 */ }
+    } catch {
+      return; /* 连接已断，由 removeClient 清理 */
+    }
+    this.afterSend(c, before);
   }
 
   private changed(cwd: string): void {
@@ -1651,12 +1835,14 @@ export class Manager {
       switch (msg?.t) {
         case 'subscribe':
           this.requireId(msg.sessionId);
-          void this.subscribe(client, msg.sessionId);
+          if (msg.omitImages !== undefined && typeof msg.omitImages !== 'boolean') throw new Error('omitImages 不合法');
+          void this.subscribe(client, msg.sessionId, msg.omitImages === true);
           break;
         case 'unsubscribe': {
           const set = this.subs.get(msg.sessionId);
           set?.delete(client);
           if (set && set.size === 0) this.subs.delete(msg.sessionId);
+          this.setOmitImages(client, msg.sessionId, false);
           break;
         }
         case 'send':
@@ -1972,10 +2158,11 @@ export class Manager {
     this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: true });
   }
 
-  private async subscribe(client: Client, id: string): Promise<void> {
+  private async subscribe(client: Client, id: string, omitImages = false): Promise<void> {
     let set = this.subs.get(id);
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
+    this.setOmitImages(client, id, omitImages);
 
     // 已查看：清除蓝点；置顶顺延 15 分钟
     this.pins?.touch(id);
@@ -1996,7 +2183,14 @@ export class Manager {
     this.safeSend(client, { t: 'stop', sessionId: id, info: this.stops?.get(id) ?? null });
     if (r) {
       const snap = r.snapshot();
-      if (snap.events.length > 0) this.safeSend(client, { t: 'replay', sessionId: id, events: snap.events, status: snap.status });
+      if (snap.events.length > 0) {
+        const names = new EventNameIndex();
+        const events = snap.events.map((e) => {
+          names.observe(e);
+          return stripEventImages(e, names, omitImages);
+        });
+        this.safeSend(client, { t: 'replay', sessionId: id, events, status: snap.status });
+      }
     }
     // 排队消息快照（紧跟 replay；没有排队也发空数组，前端据此清掉旧状态）
     this.safeSend(client, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id), items: this.mergedQueueItems(id) });
@@ -5845,6 +6039,7 @@ export class Manager {
   forgetSession(id: string, opts?: { notify?: boolean }): void {
     this.drafts.delete(id);
     this.cwdOf.delete(id);
+    this.eventNames.delete(id);
     this.compression.forget(id);
     this.idleWatch.forget(id);
     this.idleTurns.delete(id);
@@ -6450,6 +6645,7 @@ export class Manager {
     this.compactPrompts.clear();
     this.pendingManualCompacts.clear();
     this.pendingInitNotes.clear();
+    this.eventNames.clear();
     this.unsubStops?.();
     this.unsubStops = null;
     try {
@@ -6539,6 +6735,7 @@ export class Manager {
   clearSessionAccountCache(id: string): void {
     this.cancelLiveContext(id);
     this.cancelMcpRetry(id);
+    this.eventNames.delete(id);
     this.settingsCache.delete(id);
     this.contextCache.delete(id);
     this.probing.delete(id);
@@ -7349,6 +7546,7 @@ export class Manager {
     this.idleTurns.clear();
     this.learnedToolTokens.clear();
     this.announced.clear();
+    this.eventNames.clear();
   }
 
   /**

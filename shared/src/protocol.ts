@@ -2856,7 +2856,12 @@ export type ReplyMap = Record<string, ReplySource[]>;
 
 export type ClientMsg =
   /** 订阅会话事件（打开会话时发送；可同时订阅多个） */
-  | { t: 'subscribe'; sessionId: string }
+  | {
+      t: 'subscribe';
+      sessionId: string;
+      /** 省略所有工具结果图片（跨机进度订阅等低带宽场景）；缺省只省略非 MCP 工具的图片 */
+      omitImages?: boolean;
+    }
   | { t: 'unsubscribe'; sessionId: string }
   /**
    * 发送一条用户消息。

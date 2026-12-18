@@ -78,6 +78,11 @@ export class TabOwnership {
   private seen = new Map<string, number>();
   private revision = 0;
   private saveTimer: NodeJS.Timeout | null = null;
+  /** 每次落盘快照（同步或异步）递增，旧异步快照据此放弃，避免覆盖更新的同步写入 */
+  private saveVersion = 0;
+  private asyncSaving = false;
+  private asyncQueued = false;
+  private asyncWaiters: Array<() => void> = [];
 
   constructor(opts: TabOwnershipOptions = {}) {
     this.filePath = opts.filePath ?? null;
@@ -605,9 +610,60 @@ export class TabOwnership {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      this.saveSync();
+      void this.saveAsync();
     }, this.debounceMs);
     this.saveTimer.unref?.();
+  }
+
+  /** 防抖后的异步原子落盘：串行执行并合并为最新快照，失败只告警 */
+  async saveAsync(): Promise<void> {
+    if (!this.filePath) return;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.asyncSaving) {
+      this.asyncQueued = true;
+      await new Promise<void>(resolve => this.asyncWaiters.push(resolve));
+      return;
+    }
+    this.asyncSaving = true;
+    try {
+      do {
+        this.asyncQueued = false;
+        const filePath = this.filePath;
+        if (!filePath) break;
+        const version = ++this.saveVersion;
+        const tmp = `${filePath}.${process.pid}.${++tmpSeq}.tmp`;
+        let tmpCreated = false;
+        try {
+          const payload = JSON.stringify(this.persisted(), null, 2) + '\n';
+          await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+          if (version !== this.saveVersion) continue;
+          tmpCreated = true;
+          await fs.promises.writeFile(tmp, payload, { mode: 0o600 });
+          if (version !== this.saveVersion) {
+            await fs.promises.unlink(tmp).catch(() => {});
+            tmpCreated = false;
+            continue;
+          }
+          await fs.promises.rename(tmp, filePath);
+          tmpCreated = false;
+          if (version !== this.saveVersion) {
+            // rename 期间发生同步写：异步 rename 可能迟到覆盖，按最新内存状态补写
+            this.saveSync();
+          } else {
+            this.unsavedPauses.clear();
+          }
+        } catch (err) {
+          if (tmpCreated) await fs.promises.unlink(tmp).catch(() => {});
+          console.warn('保存浏览器归属失败', err);
+        }
+      } while (this.asyncQueued && this.filePath);
+    } finally {
+      this.asyncSaving = false;
+      for (const resolve of this.asyncWaiters.splice(0)) resolve();
+    }
   }
 
   /** 立即原子落盘（0600 权限，先写临时文件再 rename） */
@@ -616,16 +672,10 @@ export class TabOwnership {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
+    this.saveVersion++;
+    this.asyncQueued = false;
     if (!this.filePath) return true;
-    const data: PersistedOwners = {
-      chromeInstance: this.chromeInstanceId,
-      paused: [...this.paused.keys()],
-      tabs: Object.fromEntries(this.tabs.entries()),
-      current: Object.fromEntries(this.current.entries()),
-      sessionUrls: Object.fromEntries([...this.sessionUrls].map(([caller, tabs]) =>
-        [caller, tabs.map(t => t.paused === undefined ? t.url : t)])),
-      seen: [...this.seen.keys()],
-    };
+    const data = this.persisted();
     const tmp = `${this.filePath}.${process.pid}.${++tmpSeq}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
@@ -639,15 +689,27 @@ export class TabOwnership {
     }
   }
 
-  /** 若有待写盘的防抖任务，立即刷盘 */
+  /** 若有待写盘的防抖或异步任务，立即同步刷盘 */
   flush(): void {
-    if (this.saveTimer) {
+    if (this.saveTimer || this.asyncSaving || this.asyncQueued) {
       this.saveSync();
     }
   }
 
   dispose(): void {
     this.flush();
+  }
+
+  private persisted(): PersistedOwners {
+    return {
+      chromeInstance: this.chromeInstanceId,
+      paused: [...this.paused.keys()],
+      tabs: Object.fromEntries(this.tabs.entries()),
+      current: Object.fromEntries(this.current.entries()),
+      sessionUrls: Object.fromEntries([...this.sessionUrls].map(([caller, tabs]) =>
+        [caller, tabs.map(t => t.paused === undefined ? t.url : t)])),
+      seen: [...this.seen.keys()],
+    };
   }
 
   private repairCurrent(owner: string): void {

@@ -271,7 +271,55 @@ function slimUsage(u: Json): Json {
 }
 
 /** 前端只有 MCP 面板会显示工具结果里的图片，其它工具（Read 等）只显示「[图片]」，图片数据不必下发 */
-const keepsImages = (toolName: string | undefined): boolean => !toolName || toolName.startsWith('mcp__');
+export const keepsImages = (toolName: string | undefined): boolean => !toolName || toolName.startsWith('mcp__');
+
+const EVENT_NAME_LIMIT = 4096;
+
+/** 实时事件流里的 tool_use id → 工具名索引（assistant 事件收集，user tool_result 查名字决定是否省略图片） */
+export class EventNameIndex {
+  private names = new Map<string, string>();
+
+  observe(e: unknown): void {
+    if (!e || typeof e !== 'object') return;
+    const ev = e as Json;
+    if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content)) return;
+    for (const c of ev.message.content as unknown[]) {
+      const b = c as Json;
+      if (!b || typeof b !== 'object' || b.type !== 'tool_use' || typeof b.id !== 'string' || !b.id || typeof b.name !== 'string') continue;
+      this.names.delete(b.id);
+      this.names.set(b.id, b.name);
+      // 长会话只保留最近一批：过期 id 没有名字时按未知工具保留图片，不误删 MCP 截图
+      if (this.names.size > EVENT_NAME_LIMIT) {
+        const oldest = this.names.keys().next().value;
+        if (oldest !== undefined) this.names.delete(oldest);
+      }
+    }
+  }
+
+  get(id: string): string | undefined {
+    return this.names.get(id);
+  }
+
+  clear(): void {
+    this.names.clear();
+  }
+}
+
+function isImageBlock(x: unknown): boolean {
+  const b = x as Json | null;
+  return !!b && b.type === 'image' && !!b.source;
+}
+
+/** 把图片块换成占位符；没有图片返回 null */
+function omitImageBlocks(content: unknown[]): unknown[] | null {
+  let changed = false;
+  const out = content.map((x) => {
+    if (!isImageBlock(x)) return x;
+    changed = true;
+    return { type: 'image', omitted: true };
+  });
+  return changed ? out : null;
+}
 
 function slimToolResult(r: unknown): Json | undefined {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return undefined;
@@ -282,16 +330,45 @@ function slimToolResult(r: unknown): Json | undefined {
 }
 
 /** tool_result 里的图片块去掉 base64（保留 type: 'image'，前端据此显示「[图片]」）；没有改动时返回原数组 */
-function dropImages(content: unknown[], toolName: (id: string) => string | undefined): unknown[] {
+export function dropImages(content: unknown[], toolName: (id: string) => string | undefined): unknown[] {
   let changed = false;
   const out = content.map((c) => {
     const b = c as Json;
     if (!b || b.type !== 'tool_result' || !Array.isArray(b.content) || keepsImages(toolName(String(b.tool_use_id)))) return c;
-    if (!b.content.some((x: Json) => x?.type === 'image' && x.source)) return c;
+    const next = omitImageBlocks(b.content);
+    if (!next) return c;
     changed = true;
-    return { ...b, content: b.content.map((x: Json) => (x?.type === 'image' && x.source ? { type: 'image', omitted: true } : x)) };
+    return { ...b, content: next };
   });
   return changed ? out : content;
+}
+
+/**
+ * 发送前裁剪实时事件里的工具结果图片：只处理 user 事件的 tool_result 块，不碰用户自己贴的顶层图片。
+ * forceAll=true 省略全部图片；否则按工具名（未知保留）。不修改原对象，未改动时返回原引用。
+ */
+export function stripEventImages(
+  e: unknown,
+  names: Map<string, string> | { get(id: string): string | undefined },
+  forceAll = false,
+): unknown {
+  if (!e || typeof e !== 'object') return e;
+  const ev = e as Json;
+  if (ev.type !== 'user') return e;
+  const msg = ev.message;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || !Array.isArray(msg.content)) return e;
+  let changed = false;
+  const content = (msg.content as unknown[]).map((c) => {
+    const b = c as Json;
+    if (!b || typeof b !== 'object' || b.type !== 'tool_result' || !Array.isArray(b.content)) return c;
+    if (!forceAll && keepsImages(names.get(String(b.tool_use_id)))) return c;
+    const next = omitImageBlocks(b.content);
+    if (!next) return c;
+    changed = true;
+    return { ...b, content: next };
+  });
+  if (!changed) return e;
+  return { ...ev, message: { ...msg, content } };
 }
 
 /** 用户消息的文字块去掉附加的 skill 正文；没有改动时返回原数组 */

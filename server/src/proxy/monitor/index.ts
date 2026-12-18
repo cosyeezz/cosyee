@@ -200,7 +200,11 @@ export class ProxyMonitor {
         this.lastScanAt = Date.now();
         this.scanMs = this.lastScanAt - started;
       }
-      if (this.running) this.timer = setTimeout(() => void this.poll(), this.intervalMs).unref();
+      if (this.running) {
+        // macOS 每轮要起 ps/lsof 子进程，调度间隔下限降到 5 秒以降低常驻开销。
+        const delay = process.platform === 'darwin' ? Math.max(this.intervalMs, 5000) : this.intervalMs;
+        this.timer = setTimeout(() => void this.poll(), delay).unref();
+      }
     }
   }
 
