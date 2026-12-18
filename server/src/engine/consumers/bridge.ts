@@ -29,6 +29,8 @@ export interface BridgeOptions {
   /** 新建会话时未指定引擎类型才使用的默认类型；不按引擎名写任何业务分支。 */
   defaultType?: string;
   machine?: string;
+  /** 仅本机页面的显式订阅。观察者已挂接，替换或撤销订阅时 signal 失效。 */
+  onSubscribe?(main: MainSession, signal: AbortSignal): void;
   onDelegate?: (msg: DelegateMsg, client: BridgeClient, sessions: MainSessions) => void | Promise<void>;
 }
 
@@ -262,6 +264,7 @@ export class EngineSocketBridge {
     const controller = new AbortController();
     sub.controller = controller;
     sub.task = this.pump(sub, main, after, controller);
+    return controller.signal;
   }
 
   /** 订阅自身维护请求列表，不依赖 MainSession.track 迭代到同一事件的时序。 */
@@ -538,7 +541,8 @@ export class EngineSocketBridge {
       throw error;
     }
     if (sub.stopped || state.subs.get(key) !== sub) return;
-    this.attachMain(sub, main, after);
+    const signal = this.attachMain(sub, main, after);
+    if (!signal.aborted && machine === this.sessions.registry.machine) this.options.onSubscribe?.(main, signal);
   }
 
   private async handleSend(client: BridgeClient, raw: Record<string, unknown>) {
