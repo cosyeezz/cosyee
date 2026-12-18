@@ -349,9 +349,8 @@ export class DelegateEventTranslator {
         return step;
       }
       if (ev?.type === 'message_stop') {
+        // 无 id 的完整 assistant 帧可能在 stop 之后才到，保留增量到消费或下一次 start。
         this.currentMsgId = '';
-        this.pendingText = '';
-        this.pendingThink = '';
         return step;
       }
       const apiMsgId = (typeof msg.api_message_id === 'string' && msg.api_message_id) || this.currentMsgId;
@@ -677,10 +676,14 @@ function compactResultOf(compaction: EngineCompaction): BackendCompactResult {
 
 // ───────────────────────── 通用委派后端 ─────────────────────────
 
+// 沿用旧 Codex 的启动到完成时限。运行时看门狗要等到首个 running 事件才启动。
+const COMPACT_TIMEOUT_MS = 5 * 60_000;
+
 export class GenericDelegateBackend implements DelegateBackend {
   private descriptor: EngineDescriptor;
   private readonly accounts = new Map<string, EngineAccountInfo>();
   private readonly modelCache = new Map<string, DelegateModelList>();
+  private readonly busy = new Map<string, string | undefined>(); // sessionId → 已知的 accountId
   private readonly active = new Map<string, EngineSession>();
   private readonly activeRuns = new Map<string, Promise<BackendResult>>();
 
@@ -787,6 +790,8 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (!support.ok) return { ok: false, detail: support.reason };
 
     let binding: Awaited<ReturnType<typeof resumeSession>> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     let stopped = false;
     const onOuterAbort = () => {
       stopped = true;
@@ -818,6 +823,11 @@ export class GenericDelegateBackend implements DelegateBackend {
       let invokeFailed = false;
       let invokeFinished = false;
       let invokeError: unknown;
+      timer = setTimeout(() => {
+        timedOut = true;
+        ac.abort();
+      }, COMPACT_TIMEOUT_MS);
+      timer.unref?.();
       const invP = session.invoke('compact', 'start', {
         ...(o.instructions?.trim() ? { focus: o.instructions.trim() } : {}),
       }).then(
@@ -897,6 +907,7 @@ export class GenericDelegateBackend implements DelegateBackend {
             }
             next = await nextP;
           }
+          if (timedOut) return { ok: false, detail: '上下文压缩超时' };
           if (next.done) {
             if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
             if (invokeFailed) return { ok: false, detail: errorMessageOf(invokeError) };
@@ -909,6 +920,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (o.signal.aborted || stopped || (error instanceof BackendError && error.message === '已取消')) {
           throw new BackendError('已取消', sid, aid);
         }
+        if (timedOut) return { ok: false, detail: '上下文压缩超时' };
         if (invokeFailed) return { ok: false, detail: errorMessageOf(invokeError) };
         if (error instanceof BackendError) throw error;
         return { ok: false, detail: errorMessageOf(error) };
@@ -923,10 +935,11 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       return { ok: false, detail: errorMessageOf(error) };
     } finally {
+      clearTimeout(timer);
       o.signal.removeEventListener('abort', onOuterAbort);
       if (binding) {
-        // 取消时驱动可能仍卡在 compact 上：关闭排在会话串行队列后面，不能等它拖住取消返回
-        if (stopped || o.signal.aborted) void binding.session.close().catch(() => {});
+        // 取消或超时时驱动可能仍卡在 compact，不能让串行队列里的关闭拖住返回。
+        if (stopped || o.signal.aborted || timedOut) void binding.session.close().catch(() => {});
         else await binding.session.close().catch(() => {});
       }
     }
@@ -943,6 +956,11 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw new BackendError('已取消');
+    // 续接在首次 await 前占用，冲突方不能进 finally 关闭正在运行的会话。
+    if (o.sessionId && this.busy.has(o.sessionId)) {
+      throw toBackendError({ code: 'CONFLICT', message: '该 conversation_id 正在执行中', retryable: false },
+        this.id, { sessionId: o.sessionId, accountId: this.busy.get(o.sessionId) ?? o.accountId });
+    }
     let stopped = false;
     const onAbort = () => { stopped = true; };
     o.signal.addEventListener('abort', onAbort, { once: true });
@@ -951,6 +969,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     let activeId: string | undefined;
     try {
       if (o.sessionId) {
+        this.busy.set(o.sessionId, o.accountId);
         const binding = await resumeSession(this.registry, o.sessionId, {
           type: this.id,
           ...(o.accountId ? { accountId: o.accountId } : {}),
@@ -991,6 +1010,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       const sid = info.sessionId;
       const aid = info.account.accountId;
       activeId = sid;
+      this.busy.set(sid, aid);
       if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
       if (!stopped) o.onSession?.(sid, aid);
       let model = info.model;
@@ -1085,7 +1105,12 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (session && this.active.get(activeId) === session) this.active.delete(activeId);
         this.activeRuns.delete(activeId);
       }
-      if (session) await session.close().catch(() => {});
+      try {
+        if (session) await session.close().catch(() => {});
+      } finally {
+        const busyId = activeId ?? o.sessionId;
+        if (busyId) this.busy.delete(busyId);
+      }
     }
   }
 

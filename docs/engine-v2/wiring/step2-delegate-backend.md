@@ -7,28 +7,42 @@
 
 ### `server/src/engine/host/delegateBackend.ts`
 - 目录：`createDelegateBackends(registry)`（57 行）同步返回 `DelegateBackendDirectory`；监听 `kind:'engines'` 自动刷新，`refresh()` 并发合并、期间监听变化补刷；每次刷新用 `registry.list(registry.machine)` 更新 `EngineDescriptor`，再用 `registry.get(type).accounts()` 更新账号缓存；注销时标记 `available=false`（`markGone`）。`list()` 等待初始/进行中刷新；`get(type)` 未命中时强制刷新再查；`byId(type)` 读同步缓存。`createDelegateBackend(registry,type,options?)`（146 行）按需创建单个后端。
-- `GenericDelegateBackend`（680 行）实现 `DelegateBackend`：
-  - `models()`（745 行）调用引擎 `models`，`efforts` 按 `DELEGATE_EFFORTS` 过滤排序，返回默认 `current`，结果按账号缓存；`cachedModels(accountId?)` 返回缓存副本。失败抛 `BackendError`。
-  - `compact()`（784 行）：检查 descriptor 的 `compact` 能力（存在且未 `disabledReason`），恢复 delegate 会话并校验 `cwd`，以事件游标从当前 `lastSeq` 开始监听，调用 `session.invoke('compact','start',{focus})`，等待 `compaction` 终态（done → `ok:true` 带 before/after；failed/invoke 失败/closed → `ok:false` 带 detail），转发 `onUpdate`/`onUsage`/`onWarn`；外部 abort 抛 `BackendError('已取消')`；正常路径 `await session.close()`，取消路径关闭任务排在会话串行队列后不阻塞返回。
-  - `run()`（944 行）：开头检查 abort；新会话走 `openSession(..., 'delegate')`（只用 `routeAccountId`，不用旧 `o.account` 兜底），续接走 `resumeSession` + cwd 校验 + `configure`；MCP 转 `ResourcePolicy.mcp.add`；`restrictedResources` 处理只读/工具限制；`runTurn` 消费事件流；事件翻译（`DelegateEventTranslator` 271 行）、用量点（`cachePointFromUsage` 464 行）、故障映射（`normalizeFailureMessage` 519 行 / `toBackendError` 582 行）；abort 设置 `stopped`，之后不再回调 `onUpdate/onUsage/onModel/onWarn`；finally 移除监听、清理 active、等待 `session.close()`。
-  - `steer`/`queue`/`stop`（1134/1140/1146 行）维护 `active`/`activeRuns`；池化后端的 `prewarm`/`hold`/`forgetSession`/`processFor` 与 `onPid` 按设计省略。
+- `GenericDelegateBackend`（682 行）实现 `DelegateBackend`。
+  - `models()`（748 行）调用引擎 `models`，`efforts` 按 `DELEGATE_EFFORTS` 过滤排序，返回默认 `current`，结果按账号缓存；`cachedModels(accountId?)` 返回缓存副本。失败抛 `BackendError`。
+  - `compact()`（787 行）检查能力和目录，从 `lastSeq` 订阅事件，调用 `session.invoke('compact','start',{focus})`。转发更新、用量和警告。`done` 返回 `ok:true` 和可用的 token 计数，失败、关闭或 5 分钟超时返回 `ok:false` 和原因。外部取消抛 `BackendError('已取消')`。正常路径等待关闭，取消和超时只发起关闭。
+  - `run()`（957 行）在续接前检查占用。新会话用 `openSession` 和 `routeAccountId`，续接用 `resumeSession`、目录校验和 `configure`。`restrictedResources` 处理只读和工具限制，MCP 转为 `ResourcePolicy.mcp.add`。`runTurn` 消费事件，取消后停止回调。`finally` 清理监听、关闭会话并释放占用。事件翻译、用量点和故障映射分别见 271、463、518、581 行。
+  - `steer`、`queue`、`stop`（1159、1165、1171 行）使用 `active` 和 `activeRuns` 操作在途回合。按设计省略池化后端的 `prewarm`、`hold`、`forgetSession`、`processFor` 和 `onPid`。
 - 纯辅助函数均导出：`DelegateEventTranslator`、`cachePointFromUsage`、`normalizeFailureMessage`、`toBackendError`、`sendDelegateMessage`、`stopDelegateSession`。
 - 设计偏差：
-  - `replyIsError` 在规范公式外增加「与原始错误文本归一化相等」判断（1110、1120 行附近），避免错误文本被后缀改写后误判为非错误回复。
+  - `replyIsError` 在规范公式外增加「与原始错误文本归一化相等」判断（1136、1146 行附近），避免错误文本被后缀改写后误判为非错误回复。
   - `accountAvailability(id)` 对缓存中不存在的账号返回不可用（`账号不存在`）；规范只列了 disabled/auth-required 与 ready/unknown。
-  - `compact` 的 cwd 不一致/能力不可用返回 `{ok:false,detail}` 而非抛错（遵循接口「失败返回 ok:false」）；内部不设独立超时，依赖 runtime 的 `CompactionWatchdog`（5 分钟）发布 `failed TIMEOUT`。
+  - `compact` 在 cwd 不一致或能力不可用时按接口约定返回 `{ok:false,detail}`。无压缩事件时的时限见下文「新旧行为差异」。
   - `compact` 收到 `snapshot` 且其 `state.compaction` 为终态时也会作为结果返回（游标失效重放时的兜底，见未测项）。
   - 目录监听未过滤 `change.machine`，其他机器引擎变化也会触发一次本机刷新（只列本机引擎）。
 
 ### 测试
-- `server/src/engine/host/delegateBackend.test.ts`：15 个测试，覆盖 D1-D7（目录/模型缓存、新会话与 MCP、续接与 cwd 校验、只读/工具限制、事件形状与纯函数、故障码映射、abort/stop/steer/queue）。
-- `server/src/engine/host/delegateBackend.compact.test.ts`：5 个测试（成功与 token 前后值、失败/能力缺失、cwd 不一致与会话关闭、invoke 失败、取消与清理）。
-- `server/src/engine/host/delegateBackend.jobs.test.ts`：5 个测试，使用真实 `DelegateJobs` + 假 `RuntimeRegistry`/adapter（type=codex 代表本地引擎）验证完整链路：结果、事件/用量/续接；`QUOTA_EXCEEDED`/`ACCOUNT_UNAVAILABLE` 换号与迁移失败兜底新开会话；`RATE_LIMIT`/临时错误重试与致命错误不重试；前台取消映射「已取消」与续接；宿主自动压缩交接/压缩/续接链路。
-- 运行命令（`F:/Cosyee-engine/server`，临时 `COSYEE_HOME`、`COSYEE_PORT=0`）：
-  `npx vitest run src/engine/host/delegateBackend.test.ts src/engine/host/delegateBackend.compact.test.ts src/engine/host/delegateBackend.jobs.test.ts` → **3 文件 / 25 测试全部通过**。
-- `npx tsc -p server/tsconfig.json --noEmit`：本包文件 0 错误；并行 P1-a 包正在修改的 `server/src/engine/adapters/pi/driver.test.ts` 存在无关类型错误，未处理。
+- `server/src/engine/host/delegateBackend.test.ts` 共 22 个测试，覆盖 D1–D7。D3 检查同一会话的并发续接、关闭期间的占用，以及正常结束、异常或取消后的释放。D5 检查带 id 和无 id 的流式去重、内容不同的补发和下一条消息的清理。
+- `server/src/engine/host/delegateBackend.compact.test.ts` 共 6 个测试，覆盖成功与 token 计数、失败、能力缺失、目录不符、invoke 失败、取消和无事件超时。正常与取消路径都相对建会话后的计数检查 `close` 恰好增加一次。
+- `server/src/engine/host/delegateBackend.jobs.test.ts` 共 5 个测试。真实 `DelegateJobs` 配合测试注册中心和假 codex 适配器，覆盖结果、事件、用量、续接、前台取消及自动压缩交接。第 229 行循环 `QUOTA_EXCEEDED` 和 `AUTH_REQUIRED` 验证换号及迁移失败后新开会话。第 255 行用 `RATE_LIMITED` 和 `ENGINE_UNAVAILABLE` 验证同账号重试，第 272 行验证致命错误不重试。`ACCOUNT_UNAVAILABLE` 只有 D6 的 `auth` 分类单测（`delegateBackend.test.ts:656,674`），没有集成换号用例。
+- 在 `server` 下使用临时 `COSYEE_HOME` 和 `COSYEE_PORT=0`。上述 3 个文件 33 例通过，另跑 `src/delegate/jobs.compact.test.ts` 11 例及 `src/delegate.test.ts:1320,1355` 两个并发用例，共 46 例通过。仓库内匹配 `jobs.test.ts` 的只有 `delegateBackend.jobs.test.ts`。
+- 仓库根目录的 `npm run typecheck` 和 `npx tsc -p server/tsconfig.json --noEmit` 退出码均为 0。
 
-### 变异自证（基线 sha256 `30CDF07A8FB49EFB302A94CCDD817F2BA81C882981C7AD21AE598BC775B6F40A`）
+### 独立验收复测
+
+修复前，D5 两例重复输出，D3 四例未及时拒绝并发，压缩无事件时到达 5 分钟仍未返回。原实现会正常关闭，直接跑新计数断言通过。对原实现删掉正常路径的关闭调用后，旧断言 `closes >= 1` 通过，新断言检测到增量为 0。
+
+以下每次变异前和恢复后 `delegateBackend.ts` 的 SHA-256 均为 `2DD0EB4F2B3580D0AF851F7E38F100DBC2FACBC99EDD56563D521448646E7B95`。每次只跑对应的单测文件。
+
+| 变异 | 失败数 | 检出的行为 |
+|---|---:|---|
+| `message_stop` 清空两类 pending | 2 | 无 id 的正文和思考重复输出 |
+| 删除正常压缩的 `close()` | 1 | 成功用例关闭增量为 0 |
+| 仅跳过取消压缩的 `close()` | 1 | 第 5 例等不到关闭 |
+| 删除 `run` 的占用检查 | 4 | 后到者进入续接或排队 |
+| 删除 `finally` 内的占用释放 | 6 | 首轮退出后仍拒绝续接 |
+| 超时延后 1 毫秒 | 1 | 到 5 分钟仍在等待 |
+
+### 原提交 a3af029c 变异自证，行号按该提交（基线 sha256 `30CDF07A8FB49EFB302A94CCDD817F2BA81C882981C7AD21AE598BC775B6F40A`）
 
 | # | 覆盖点 | 变异 | 失败测试/断言 | 恢复后 sha256 |
 |---|--------|------|---------------|---------------|
@@ -42,7 +56,7 @@
 
 ## 装配时要注入什么
 
-1. 在服务装配处创建 `RuntimeRegistry`（`server/src/engine/runtime/index.ts:280` `createEngineRegistry(options)`，需 `machine`、`database`、`resources`，以及 `gate`/`callTool`/`api` 等），并为每种引擎 `register(adapter)`（`claude`、`agy`、`codex`、`codebuddy`、`dsh`、`pi`、`kirocli`；后续新引擎类型会自动纳入目录）。
+1. 在服务装配处创建 `RuntimeRegistry`（`server/src/engine/runtime/index.ts:285` `createEngineRegistry(options)`，需 `machine`、`database`、`resources`，以及 `gate`/`callTool`/`api` 等），并为每种引擎 `register(adapter)`（`claude`、`agy`、`codex`、`codebuddy`、`dsh`、`pi`、`kirocli`；后续新引擎类型会自动纳入目录）。
 2. `const delegateDirectory = createDelegateBackends(registry)`；启动时在构建旧同步映射前 `await delegateDirectory.list()`，让 `byId(id)` 同步缓存就绪。目录监听 `kind:'engines'` 自动刷新；注销时旧对象 `markGone()`；关闭时调用 `delegateDirectory.dispose()`（先于/随 registry dispose）。
 3. 组装旧调用方需要的 `delegateBackends` 映射：
    - 7 个本地 id 取 `delegateDirectory.byId(id)`（返回的对象在刷新时原地 `update`，可直接持有引用）；`remote` 继续用旧 `RemoteBackend`。
@@ -70,8 +84,8 @@
 | `server/src/server.ts:775` | `delegateBackends` 映射（7 本地 + remote） | 本地项换成 `delegateDirectory.byId(...)`（先 await list）；remote 保留 |
 | `server/src/server.ts:844-848`（845 `backendFor`） | `setDefaultRouteDeps` 读本地映射/remote | 本地分支改读 `delegateDirectory.byId`；账号与默认账号回调沿用 |
 | `server/src/server.ts:924-1025`（1025 `delegateBackends`） | `new Manager({ delegateBackends, ... })` | 注入包含目录后端的映射；确保异步目录已就绪 |
-| `server/src/server.ts:1629` | `ScheduleService` 的 `backendFor: (id) => delegateBackends[id]` | 换用目录/更新后的映射；`scheduler/executors/agent.ts:68` 的 `backend.run` 与 `BackendError.sessionId/accountId`（87-88）兼容通用后端 |
-| `server/src/server.ts:1990` | `delegateModels` 直接调旧实例 `.models()` | 可改走通用后端 `models({cwd,refresh,accountId})`，或随旧实例下线一并迁移 |
+| `server/src/server.ts:1629` | `ScheduleService` 的 `backendFor: (id) => delegateBackends[id]` | 换用目录或更新后的映射。`server/src/scheduler/executors/agent.ts:68` 取后端，71–77 调 `backend.run`，87–88 读取 `BackendError.sessionId/accountId` |
+| `server/src/server.ts:1989-1990` | 第 1989 行定义 `delegateModels`，第 1990 行调用旧实例 `.models()` | 可改走通用后端 `models({cwd,refresh,accountId})`，或随旧实例下线一并迁移 |
 | `server/src/server.ts:1427,1433,1670-1673,1842,1877,1892,2329,2368` | 旧实例专有方法（claude running/stopDelegate/retireAll、pi invalidate/stopAccount、codex clearIncompatible、dispose） | 通用后端未提供；迁到对应 adapter/runtime 或保留旧实例处理 |
 | `server/src/claude/manager.ts:202,875,993,3637-3642,3664,3676-3691,4120,5173-5175,5204-5206` | `DelegateBackend` 字段、`jobsFor` 的 `routeDeps`、`buildResumeCtx` 后端选择与 fallback、runner 注入、`routeDeps()`/`snapshotRouteDeps()` 的 `backendFor` | 注入的映射指向通用后端后行为自动切换；3676-3691 的「任意可用本地后端」fallback 需确保目录已 `list()`；5173/5204 的 remote 分支不变 |
 | `server/src/claude/runner.ts:60,200,626,991-1002,1153,1186,1204,1210` | 导入 `sharedAgyBackend`、默认回退 `{agy: sharedAgyBackend()}`、`backendFor`/`routeDeps`、`prewarmRoutes`（1153）、`localJobs` 兜底（1186）、`ctx().backendFor`（1204）、remote（1210） | 生产由 Manager 传入通用映射；测试/无注入路径的旧 fallback 可保留到下线；`prewarm?.(...)` 对通用后端是 no-op |
@@ -87,14 +101,31 @@
 - **模型/资源**：`models()` 调新引擎接口并过滤排序 efforts，`current` 取默认模型加 `defaultEffort`，按账号缓存；`cachedModels` 返回副本。`SyncedMcp` 转 `ResourcePolicy.mcp.add`；只读把 `edit` 类工具禁用，`tools`/`disallowedTools` 合并进策略。
 - **事件与用量**：通用事件翻译保持 ACP `session/update` 形状；流式增量按消息 id（或 pending 文本）去重，thinking/text 不重复；`model` 变化即回调（旧 Claude 只在首次记录）；同时处理 `system/compact_boundary` 与运行时 `compaction done`，可能各发一次 `compact_boundary`；`result` 帧错误文案为通用文案；用量点经 `cachePointFromUsage` 计算，不通过 `BackendResult.usage` 重复返回（`jobs` 用 `onUsage` 累计）。
 - **故障**：统一按 `failure.ts` 分类写后缀；`CANCELLED` 固定为「已取消」；`ENGINE_UNAVAILABLE` 原始文本含 `未安装`/`当前不可用`/`ENOENT` 时因 `FATAL_RE` 先行归为 fatal；`INTERNAL`/未知错误且 `retryable` 为真时追加 `temporarily unavailable`；`BackendError` 尽量携带 `sessionId`/`accountId` 以便续接/换号；`replyIsError` 见设计偏差。
-- **compact**：由后端能力声明决定是否支持；不支持直接返回 `ok:false` 不启动会话；成功/失败以运行时 `compaction` 事件终态为准；外部取消抛 `BackendError('已取消')` 且不等待关闭完成；超时依赖运行时 watchdog（本层不另设超时）。旧后端各自的超时/用量回落识别语义未逐一复刻，但 `DelegateJobs` 交接/续接链路已测通。
-- **并发/清理**：目录刷新并发合并且 dispose 后不再更新；`run`/`compact` 在 finally 移除 abort 监听并关闭会话；取消时 `compact` 的关闭排在会话串行队列后避免拖住取消返回。
+- **压缩时限**。旧 Codex 在请求 `thread/compact/start` 前启动 5 分钟计时，启动成功后仍等完成通知，超时中断并返回 `上下文压缩超时`（`server/src/delegate/codexAppServer.ts:736,1596,1645-1669`）。Pi 也默认 5 分钟（`piBackend.ts:242,799-818`）。Claude 按无输出计时，默认 10 分钟，有输出重置（`claudeBackend.ts:657,1363-1393,1500,1529`）。
+- **通用后端的选择**。沿用同样需要等待异步完成通知的 Codex 时限。`delegateBackend.ts:826-831,910,923,937-943` 从调用 `compact.start` 起计 5 分钟，即使没有任何 `compaction` 事件也会中止订阅并返回 `{ok:false,detail:'上下文压缩超时'}`。`runtime/compactionWatchdog.ts:4-5,24-30` 只在 `running` 后开始计时，不能覆盖这段空窗。退出时清除计时器和监听。超时或取消时发起关闭，不等待可能阻塞在 `invoke` 后面的关闭操作。
+
+## 接线前必须有结论
+
+下列旧后端和任务层路径均相对 `server/src/delegate/`。
+
+### a. 首次更新和空闲超时由哪一层负责
+
+`claudeBackend.ts:657-658,1028-1066` 按无输出时长计时，默认 10 分钟，有工具运行时为 30 分钟。`codexAppServer.ts:1339-1354` 和 `acpPool.ts:1616-1631` 分别处理首包、输出和工具停滞。通用 `run` 没有这些看门狗，本地任务层只有 `jobs.ts:2706-2709` 的 `maxJobMs` 总时限兜底。接线前要决定由通用后端还是运行时补齐，并明确首包、输出和工具活动各自的重置条件。
+
+### b. 同会话并发与占用范围
+
+`DelegateJobs` 在单个实例内按 `conversation_id` 防重复启动。`jobs.ts:998,1972-1989,2299` 在读记录前后都检查 `running` 和 `resuming`，`delegate` 拒绝续跑。`delegate_send` 对活跃任务改为追加（2116–2133）。但停止后的上一轮最多等 `prevRunWaitMs`，默认 30 秒（1079、2494–2507）。真正传给后端的是记录里的 `sessionId`（3467–3468、3704）。任务层不能保证同一个 `sessionId` 的所有调用互斥。
+
+`delegateBackend.ts:957-972,1010-1015,1103-1113` 在同一后端实例内按 `sessionId` 占用，续接在首次 `await` 前登记，新会话在 `onSession` 前登记，关闭完成后在 `finally` 释放。冲突方不获取或关闭会话。`CONFLICT` 映射为 `BackendError`，原文 `该 conversation_id 正在执行中` 与 `codexAppServer.ts:1237` 和 `acpPool.ts:1497` 一致。`failure.ts:192` 归为 `fatal`，同一会话的占用冲突无需换号或自动重试。接线时所有本地入口应复用目录中的后端实例，独立创建的实例不共享占用记录。
+
+### c. 运行中注销引擎的返回值
+
+注销会关闭会话（`server/src/engine/runtime/index.ts:156-164`、`runtime/session.ts:252,573-583`）。在途回合收到 `interrupted` 且调用方未取消时，`delegateBackend.ts:1127-1129` 返回 `{stopReason:'cancelled'}`，保留已有回复和会话信息。外部信号已取消时才走 `BackendError('已取消')`。调用方须检查 `stopReason`，不能只在 `catch` 中处理取消。`jobs.ts:3764-3772` 对尚无产出且非主动取消的情形有单独处理。
 
 ## 未测项与风险
 
 - 未运行任何真实 CLI、真实账号或网络；测试仅用 `createMockFixture` / `fakeAdapter` / `createHostTestRegistry`。7 个真实 adapter 的完整事件形状、compact 行为、进程启动/关闭耗时均未端到端验证；集成测试用 codex 类型代表通用后端逻辑。
-- `compact` 的 `snapshot`、`closed` 分支与游标失效重放、重复并发调用未单独测试；真实驱动的 watchdog 超时路径（5 分钟）未测试。
+- `compact` 的 `snapshot`、`closed` 分支、游标失效重放、并发压缩及与 `run` 交错未单测。无事件超时用假时钟验证，真实驱动的运行时看门狗、超时后底层操作能否及时退出未验证。
 - 目录监听只覆盖 `kind:'engines'`，账号状态变化/刷新失败保留旧缓存的时序、其他机器引擎变化触发的额外刷新未测；`byId` 启动竞态依赖装配方 `await list()`。
 - `DelegateJobs` 的进程级健康检查、孤儿进程检测、browser caller PID 关联、重启恢复中的 `forgetSession`/迁移成功路径（fake adapter 未实现 migrate）未在集成测试覆盖；这些在省略可选方法后会退化或依赖新运行时。
-- 同一会话并发 run、abort 与 open/resume 慢启动重叠、`close()` 阻塞取消等边界未测；无性能/加载时间基准。
-- 全局 `npx tsc -p server/tsconfig.json --noEmit` 当前受并行 P1-a 包 `server/src/engine/adapters/pi/driver.test.ts` 改动影响有 1 处无关类型错误；本包文件单独无报错。
+- 未覆盖多个后端实例操作同一会话、abort 与慢启动交错或 `run` 的关闭长期阻塞。未做性能与加载时间基准。

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CachePoint } from '@cosyee/shared';
 import { BackendError } from '../../delegate/backend.js';
 import { classifyFailure } from '../../delegate/failure.js';
@@ -282,6 +282,68 @@ describe('D3 续接', () => {
     const request = await f.lastRequest();
     expect(request).toMatchObject({ model: 'large', effort: 'high', systemPrompt: '更新' });
   });
+
+  it.each(['完成', '抛错', '取消'])('同一会话拒绝并发 run，首轮%s后可续接', async (outcome) => {
+    const { f, backend } = await setupBackend();
+    f.script([
+      { kind: 'gate', id: 'busy' },
+      outcome === '抛错' ? { kind: 'fail', code: 'INVALID_ARGUMENT' } : { kind: 'text', text: '首轮结果' },
+      { kind: 'end' },
+    ]);
+    let sessionId = '';
+    const ac = new AbortController();
+    const first = backend.run({
+      cwd: f.cwd, prompt: '首轮', signal: ac.signal,
+      onSession: (id) => { sessionId = id; },
+    });
+    await waitPrompt(f, '首轮');
+    const session = await f.registry.session(sessionId);
+    const close = vi.spyOn(session, 'close');
+    const options = { cwd: f.cwd, sessionId, signal: signal() };
+    try {
+      const second = backend.run({ ...options, prompt: '并发续接' });
+      // 首轮还停在 gate，后到者必须立即失败，不能入队等首轮结束。
+      const error = await Promise.race([second.catch((e) => e), tick(0)]);
+      expect(error).toBeInstanceOf(BackendError);
+      expect(error).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId: 'first' });
+      expect(classifyFailure({ backend: f.type, message: error.message, now: Date.now() }).kind).toBe('fatal');
+      expect(close).not.toHaveBeenCalled();
+      expect(session.state().queue).toHaveLength(0);
+    } finally {
+      if (outcome === '取消') ac.abort();
+      await f.release('busy');
+      await first.catch(() => {});
+    }
+    if (outcome === '完成') {
+      await expect(first).resolves.toMatchObject({ stopReason: 'end_turn', response: '首轮结果', sessionId });
+    } else {
+      await expect(first).rejects.toMatchObject({ message: outcome === '取消' ? '已取消' : '模型请求失败', sessionId });
+    }
+    expect(close).toHaveBeenCalledTimes(1);
+    f.script([{ kind: 'text', text: '继续成功' }, { kind: 'end' }]);
+    await expect(backend.run({ ...options, prompt: '继续' })).resolves.toMatchObject({ sessionId, response: '继续成功' });
+  });
+
+  it('同一会话从续接开始到 close 完成前都拒绝其他 run', async () => {
+    const { f, backend } = await setupBackend();
+    const { sessionId, accountId } = await backend.run({ cwd: f.cwd, prompt: '新建', signal: signal() });
+    const held = await f.holdClose!(sessionId);
+    const options = { cwd: f.cwd, sessionId, accountId, signal: signal() };
+    const lookup = vi.spyOn(f.registry, 'session');
+    const first = backend.run({ ...options, prompt: '继续' });
+    try {
+      const second = backend.run({ ...options, prompt: '同时续接' }).catch((e) => e);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(await second).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+      await held.entered;
+      const third = backend.run({ ...options, prompt: '关闭中续接' }).catch((e) => e);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(await third).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+    } finally {
+      await held.release();
+      await first;
+    }
+  });
 });
 
 describe('D4 只读与工具限制', () => {
@@ -395,6 +457,7 @@ describe('D5 事件形状与纯函数', () => {
     expect(delta2.updates).toEqual([
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好' } },
     ]);
+    tr.push({ type: 'stream_event', event: { type: 'message_stop' } });
     const full = tr.push({
       type: 'assistant',
       message: { id: 'm1', model: 'small', content: [{ type: 'text', text: '你好' }] },
@@ -483,6 +546,40 @@ describe('D5 事件形状与纯函数', () => {
       isError: true,
       errorMessage: '出错了',
     });
+  });
+
+  it.each([
+    { field: 'text', update: 'agent_message_chunk' },
+    { field: 'thinking', update: 'agent_thought_chunk' },
+  ])('无 id 的 $field 在 message_stop 后仍去重，消费后清空', ({ field, update }) => {
+    const tr = new DelegateEventTranslator();
+    tr.push({ type: 'stream_event', event: { type: 'message_start', message: {} } });
+    const delta = tr.push({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: field + '_delta', [field]: '流式' } },
+    });
+    tr.push({ type: 'stream_event', event: { type: 'message_stop' } });
+    const full = { type: 'assistant', message: { content: [{ type: field, [field]: '流式' }] } };
+    expect(delta.updates).toEqual([{ sessionUpdate: update, content: { type: 'text', text: '流式' } }]);
+    expect(tr.push(full).updates).toEqual([]);
+    expect(tr.finalText).toBe(field === 'text' ? '流式' : '');
+    expect(tr.push(full).updates).toEqual(delta.updates);
+  });
+
+  it('无 id 的完整帧补发不同内容，下一条 message_start 清除上一条的去重记录', () => {
+    const tr = new DelegateEventTranslator();
+    const start = { type: 'stream_event', event: { type: 'message_start', message: {} } };
+    tr.push(start);
+    tr.push({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '草稿' } } });
+    tr.push({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '思考' } } });
+    tr.push({ type: 'stream_event', event: { type: 'message_stop' } });
+    expect(tr.push({ type: 'assistant', message: { content: textContent('定稿') } }).updates).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '定稿' } },
+    ]);
+    tr.push(start);
+    expect(tr.push({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: '思考' }] } }).updates).toEqual([
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '思考' } },
+    ]);
   });
 
   it('tool_use 种类、locations、compact_boundary 与 cosyee_user 忽略', () => {

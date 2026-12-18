@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CachePoint } from '@cosyee/shared';
 import { BackendError, type BackendCompactOptions } from '../../delegate/backend.js';
 import { fault, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter } from '../contract.js';
@@ -142,6 +142,7 @@ describe('GenericDelegateBackend compact', () => {
     const updates: unknown[] = [];
     const usages: { point: CachePoint; window: number | null }[] = [];
     const warns: string[] = [];
+    const closesBefore = calls.closes;
     const result = await backend.compact(compactOptions(f, sessionId, accountId, new AbortController().signal, {
       instructions: '保留进度与路径',
       onUpdate: (u) => { updates.push(u); },
@@ -165,7 +166,7 @@ describe('GenericDelegateBackend compact', () => {
     expect(updates).toContainEqual(expect.objectContaining({
       sessionUpdate: 'compact_boundary', trigger: 'manual', before: 2000, after: 320,
     }));
-    expect(calls.closes).toBeGreaterThanOrEqual(1);
+    expect(calls.closes - closesBefore).toBe(1);
 
     // 压缩后会话仍可续接
     f.script([{ kind: 'text', text: '压缩后继续' }, { kind: 'end' }]);
@@ -254,6 +255,7 @@ describe('GenericDelegateBackend compact', () => {
     expect((preError as BackendError).message).toBe('已取消');
 
     const ac = new AbortController();
+    const closesBefore = ctx.calls.closes;
     const pending = backend.compact(compactOptions(f, sessionId, accountId, ac.signal));
     await enteredP;
     ac.abort();
@@ -263,6 +265,32 @@ describe('GenericDelegateBackend compact', () => {
     expect((error as BackendError).sessionId).toBe(sessionId);
     expect((error as BackendError).accountId).toBe(accountId);
     release();
-    await waitFor(() => ctx.calls.closes >= 2);
+    await waitFor(() => ctx.calls.closes > closesBefore);
+    expect(ctx.calls.closes - closesBefore).toBe(1);
+  });
+
+  it('compact.start 已返回但没有任何 compaction 事件，5 分钟后超时并关闭会话', async () => {
+    let entered!: () => void;
+    const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+    const ctx = setup(() => { entered(); });
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, ctx.f);
+    const closesBefore = ctx.calls.closes;
+    const ac = new AbortController();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = backend.compact(compactOptions(ctx.f, sessionId, accountId, ac.signal));
+    try {
+      await enteredP;
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+      expect(await Promise.race([pending, '等待中'])).toBe('等待中');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await Promise.race([pending, '等待中'])).toEqual({ ok: false, detail: '上下文压缩超时' });
+      expect(ctx.calls.closes - closesBefore).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      ac.abort();
+      await pending.catch(() => {});
+      vi.useRealTimers();
+    }
   });
 });
