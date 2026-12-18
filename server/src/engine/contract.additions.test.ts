@@ -8,6 +8,7 @@ import type {
 } from '@cosyee/shared';
 import type { EngineSession, ResourceRequest } from './contract.js';
 import type { RegistryOptions } from './runtime/index.js';
+import type { Session } from './runtime/session.js';
 import type { QueuedMessageHeldReason, QueuedMessageState } from '../claude/queueStore.js';
 import { fixture } from './runtime/fake-adapter.js';
 
@@ -55,6 +56,16 @@ async function eventsFromStart(session: EngineSession, lastSeq: number): Promise
     if (event.seq >= lastSeq) break;
   }
   return out;
+}
+
+async function withEventSession(onEvent: (event: EngineEvent) => void, run: (session: Session) => void | Promise<void>) {
+  const f = fixture(true, { onEvent: (_, event) => onEvent(event) });
+  try {
+    const session = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
+    await run(session);
+  } finally {
+    await f.dispose();
+  }
 }
 
 describe('契约只增类型', () => {
@@ -211,6 +222,107 @@ describe('RegistryOptions.onEvent', () => {
       } finally {
         await f.dispose();
       }
+    });
+  });
+
+  it('批量关闭请求时监听器同步重入并抛错，通知仍与重放同序', async () => {
+    const seen: EngineEvent[] = [];
+    let reenter!: () => void;
+    await withEventSession((event) => {
+      seen.push(event);
+      if (event.kind === 'request.closed' && event.data.requestId === 'a') {
+        reenter();
+        throw new Error('监听器故障');
+      }
+    }, async (session) => {
+      const request = (requestId: string) => session['receive']({
+        kind: 'request', data: { kind: 'plan', requestId, at: 1, plan: '计划' },
+      });
+      reenter = () => request('c');
+      session['receive']({ kind: 'turn.start', data: {
+        turnId: 't', messageIds: [], startedBy: 'engine', startedAt: 1,
+      } });
+      request('a');
+      request('b');
+      session['receive']({ kind: 'turn.end', data: { outcome: 'ok' } });
+      const replayed = await eventsFromStart(session, session.stream.seq);
+      expect(replayed.slice(3, 6).map((e) => e.kind)).toEqual(['request.closed', 'request.closed', 'request']);
+      expect(seen.map((e) => e.seq)).toEqual(replayed.map((e) => e.seq));
+      expect(session.store.get(session.sessionId)?.requests?.map((r) => r.requestId)).toEqual(['c']);
+    });
+  });
+
+  it('嵌套 publishPersisted 等外层持久化完成后才按发布顺序通知', async () => {
+    const trace: (number | string)[] = [];
+    await withEventSession((event) => trace.push(event.seq), (session) => {
+      session['publishPersisted'](() => {
+        session.stream.publish('message', 'outer1');
+        session['publishPersisted'](() => session.stream.publish('message', 'inner'), () => trace.push('inner'));
+        session.stream.publish('message', 'outer2');
+      }, () => trace.push('outer'));
+      expect(trace).toEqual(['inner', 'outer', 1, 2, 3]);
+    });
+  });
+
+  it('监听器深改事件副本不影响 publish 返回的事件、重放和会话状态', async () => {
+    const changed: EngineEvent[] = [];
+    await withEventSession((event) => {
+      if (event.kind !== 'request' || event.data.kind !== 'question') return;
+      event.sessionId = 'changed';
+      event.data.questions[0]!.options[0]!.label = '否';
+      changed.push(event);
+    }, async (session) => {
+      const publish = vi.spyOn(session.stream, 'publish');
+      session['receive']({ kind: 'request', data: {
+        kind: 'question', requestId: 'q', at: 1, questions: [{ question: '继续吗？', options: [{ label: '是' }] }],
+      } });
+      expect(changed).toHaveLength(1);
+      const original = { questions: [{ options: [{ label: '是' }] }] };
+      const replayed = await eventsFromStart(session, 1);
+      expect(replayed).toMatchObject([{ sessionId: session.sessionId, data: original }]);
+      expect(session.state().requests).toMatchObject([original]);
+      expect(publish.mock.results[0]!.value).toEqual(replayed[0]);
+    });
+  });
+
+  it('无法克隆时警告并跳过当前通知，后续事件照常派发', async () => {
+    const seen: number[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await withEventSession((event) => seen.push(event.seq), (session) => {
+        session.stream.publish('message', { fn: () => {} });
+        session.stream.publish('message', 'ok');
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(seen).toEqual([2]);
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each(['turn.start', 'turn.end'] as const)('%s 事务回滚丢弃本次通知且不影响后续派发', async (kind) => {
+    const seen: string[] = [];
+    await withEventSession((event) => seen.push(event.kind), (session) => {
+      const start = () => session['receive']({ kind: 'turn.start', data: {
+        turnId: 't', messageIds: [], startedBy: 'engine', startedAt: 1,
+      } });
+      if (kind === 'turn.end') {
+        start();
+        session['receive']({ kind: 'request', data: { kind: 'plan', requestId: 'a', at: 1, plan: '计划' } });
+        seen.length = 0;
+      }
+      const { store, sessionId } = session;
+      const transaction = store.transaction.bind(store);
+      vi.spyOn(store, 'transaction').mockImplementationOnce((work) => transaction(() => {
+        work();
+        throw new Error('注入回滚');
+      }));
+      const end = () => session['receive']({ kind: 'turn.end', data: { outcome: 'ok' } });
+      expect(kind === 'turn.start' ? start : end).toThrow('注入回滚');
+      if (kind === 'turn.start') expect(store.hasTurn(sessionId, 't')).toBe(false);
+      else expect(store.get(sessionId)?.requests).toHaveLength(1);
+      session.stream.publish('message', 'ok');
+      expect(seen).toEqual(['message']);
     });
   });
 

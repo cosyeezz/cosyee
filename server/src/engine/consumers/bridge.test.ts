@@ -79,6 +79,26 @@ it('订阅先发兼容快照，事件帧带连续 epoch/seq 游标；发送者�
     .toMatchObject({ text: '再来', id: expect.any(String) });
 });
 
+it('status 从快照到增量只变错误码也发帧，相同错误码仍去重', async () => {
+  const { bridge, main } = await setup();
+  const { c, frames } = client();
+  vi.spyOn(main.session, 'events').mockImplementationOnce(async function* (): AsyncGenerator<EngineEvent> {
+    const base = { v: 1 as const, sessionId: main.id, epoch: 'e', ts: 1 };
+    const status = (code: string) => ({ status: 'idle' as const, error: fault(code, '失败').error });
+    yield { ...base, seq: 0, kind: 'snapshot', data: {
+      state: { ...main.session.state(), ...status('TIMEOUT') }, turnMessages: [],
+    } };
+    yield { ...base, seq: 1, kind: 'status', data: status('TIMEOUT') };
+    yield { ...base, seq: 2, kind: 'status', data: status('INTERNAL') };
+    yield { ...base, seq: 3, kind: 'status', data: status('INTERNAL') };
+    yield { ...base, seq: 4, kind: 'status', data: status('CANCELLED') };
+    yield { ...base, seq: 5, kind: 'status', data: { status: 'running' } };
+  });
+  await bridge.handle(c, { t: 'subscribe', sessionId: main.id });
+  await waitFor(() => frames.find((m) => m.t === 'status' && m.seq === 5));
+  expect(frames.filter((m) => m.t === 'status').map((m) => m.seq)).toEqual([0, 2, 4, 5]);
+});
+
 it('有效游标只补发后续事件；失效游标先发快照', async () => {
   const { f, bridge, main } = await setup();
   const first = client();

@@ -1,6 +1,6 @@
 # engine-v2 第 2 步契约只增包接线说明
 
-本包只做契约的只增不改扩展与第 6 项 `RegistryOptions.onEvent` 的最小运行时接线，不改 bridge、main、cards、routes、operations、store、events 的行为。旧定义行号均按改动前 `HEAD` 核对（括号内为改动后的当前行号，便于在提交后的工作树定位）。
+初版 `5458fa0e` 增加可选契约字段和 `RegistryOptions.onEvent`。独立验收后修复了会话通知时机、顺序与 status 去重。下表旧定义行号以初版提交前为准，括号内为初版提交后的行号。
 
 ## 新增项一览
 
@@ -25,116 +25,39 @@
 - `EngineErrorCode` 与 `EngineError.code` 已存在于 `shared/src/engine/contract.ts:25-50`、`:52-60`（当前同位置）。
 - 新 `bridge` 的 `status()`（`server/src/engine/consumers/bridge.ts:386-395`）只传 `error` 文本，未传错误码；会话状态事件本身带 `error?: EngineError`（含 `code`）。压缩失败 error 帧（`bridge.ts:428-431`）经 `marked()` 带上 `epoch/seq`。
 
-结论：旧 protocol 的 status 帧本身没有 `error.code`，故按任务书分支新增可选 `code?: EngineErrorCode`，不改 bridge。后续 P1-e1 在 `bridge.ts` 的 `status()` 中把 `event.data.error?.code` 填进 `code` 即可；注意当前 `statusKey()`（`bridge.ts:73-75`）只按 `status + error` 文本去重，若仅错误码变化而文本相同，后续补帧时需评估是否把 `code` 纳入去重键。另：旧 error 成员缺少 `epoch/seq` 的情况已在第 7 项补上可选类型，未改 bridge。
+协议增加可选 `code?: EngineErrorCode`。验收修复后，`bridge.ts:73-75,303-305,386-395,416-424` 对快照、`status`、`turn.end` 和 `closed` 使用同一去重键。键按顺序编码状态、错误文本和错误码，只有错误码变化也发帧。P1-e1 仍需在快照和增量的 status 帧中填入可选 `code`。
 
-## onEvent 接线方式、diff 与影响
+## onEvent 接线与提交时机
 
-### 位置
+`server/src/engine/runtime/index.ts:26-31` 约定每个会话内按持久化顺序同步通知。宿主通过 `RegistryOptions.onEvent` 接收事件副本，用于用量账本和全局通知。
 
-- `server/src/engine/runtime/index.ts:26-31`：`RegistryOptions` 增加可选的 `onEvent`，注释约定「每个会话事件在持久化之后同步调用一次，按会话内事件顺序；监听器异常被隔离，不影响会话、事件持久化或其他监听器。监听器收到副本，修改它不会改变事件内容」。
-- `server/src/engine/runtime/session.ts`：
-  - `:46` 新增 `private deferNotify?: EngineEvent[]`；
-  - `:57-73` 构造函数在创建 `SessionEvents` 后包装 `stream.publish` 实例方法；
-  - `:142-150` `notifyEvent` 调用监听器并 `structuredClone` 事件、隔离异常；
-  - `:153-163` `publishPersisted(emit, persist)` 先发布并持久化，再按序通知；
-  - `:135-139` `closeRequests`、`:224-227` `exit` 的 stale request 分支、`:286-289` `receive` 的 `request`/`request.closed` 事件均走 `publishPersisted`。
+- `runtime/events.ts:56-74` 的 `SessionEvents.publish` 更新状态、写入重放窗口并唤醒订阅者后，返回写入的事件。`runtime/session.ts:60-68` 绑定实例方法并使用它的返回值，因此 `operations.ts` 直接发布的 `settings` 也使用相同的事件封装。
+- `session.ts:46-48,154-187` 维护会话内通知队列。每层 `publishPersisted` 记住进入时的队列长度，执行发布和持久化。内层成功只退出本层，失败截掉本层及其嵌套调用追加的通知并重新抛错。最外层成功后依次派发。监听器同步重入时，新事件等当前批次派发完再处理，已有的第二个 `request.closed` 会先于重入产生的 `request` 送达。
+- `session.ts:130-135,248-250,310-316` 在 `rememberRequests()` 保存请求列表后才允许派发。普通消息和用量事件沿用先写入再发布的顺序。
+- `store.ts:67-83` 的 `Store.transaction` 同步执行，根事务在 `COMMIT` 后返回，嵌套事务使用保存点，失败回滚并抛错。`session.ts:185-187,208-215,225-228,282` 将开始回合、结束回合和插话交付的事务调用整体包在 `publishPersisted` 内。这样 `turn.start`、`request.closed` 和事务中的队列、消息事件都等提交完成才通知。
+- 回滚时丢弃的是 `onEvent` 的待发通知。既有的内存状态和重放窗口仍在 `publish` 时更新，SQLite 回滚不会撤回已写入窗口的事件。若将来要求回滚同步撤销内存状态和重放，需要单独处理这两个写入点。
+- `session.ts:137-152` 在派发前执行一次 `structuredClone`。克隆失败用 `console.warn` 记录事件种类和序号，跳过该条，不输出载荷。监听器同步抛错走已有的可选日志，后续事件继续派发。未配置监听器时不入队、不克隆。同步回调会占用发布线程，耗时随载荷大小和监听器工作量增加。
 
-未改 `runtime/events.ts` 与 `runtime/operations.ts`（不在允许修改范围）。为覆盖 `operations.ts:102` 直接调用 `s.stream.publish('settings', ...)` 的事件，以及 `events.ts` 中 `SessionEvents.publish` 生成的事件，采用替换实例上 `stream.publish` 包装器的方式：
+## 独立验收修复验证
 
-```ts
-// session.ts 构造函数（摘录）
-const stream = this.stream;
-const publish = SessionEvents.prototype.publish as (
-  this: SessionEvents, kind: Exclude<keyof EngineEventMap, 'snapshot'>, data: unknown,
-  ts?: number, envelopeTurnId?: string,
-) => void;
-stream.publish = ((
-  kind: Exclude<keyof EngineEventMap, 'snapshot'>, data: unknown, ts = Date.now(), envelopeTurnId?: string,
-) => {
-  const turnId = envelopeTurnId
-    ?? (kind === 'turn.start' ? (data as EngineEventMap['turn.start']).turnId : stream.state.turn?.turnId);
-  const event = { v: 1, sessionId: this.sessionId, epoch: stream.epoch, seq: stream.seq + 1,
-    ts, kind, data, turnId } as EngineEvent;
-  publish.call(stream, kind, data, ts, envelopeTurnId);
-  if (this.deferNotify) this.deferNotify.push(event);
-  else this.notifyEvent(event);
-}) as SessionEvents['publish'];
-```
+`contract.additions.test.ts:228-327` 新增 6 例，覆盖同步重入、嵌套持久化、副本深改与返回值、克隆失败、开始与结束回合的事务回滚。`consumers/bridge.test.ts:82-100` 从含错误的快照开始，验证相同错误码仍去重，只有错误码变化时保留帧。
 
-### 语义与顺序
+原实现上新增 7 例均失败。原实现已有克隆，深改用例在 `publish` 返回空值处失败。单独把原实现改为直传后，同一用例在重放的嵌套选项值处失败。
 
-- 所有会话事件先由 `SessionEvents.prototype.publish` 应用状态、入补发窗口，再通知 `onEvent`；事件对象与 `stream.publish` 生成的一致（`v/sessionId/epoch/seq/ts/kind/data/turnId`），每个事件恰好调用一次，`seq` 连续。
-- `publishPersisted` 用于发布事件后还需要 `rememberRequests()` 落盘记录的路径：`receive` 的 `request`/`request.closed`、`closeRequests`（`turn.end`/`exit` 关闭请求）以及 `exit` 错误分支的 stale `request` 重发。它先临时收集事件，执行 `emit()` 与 `persist()`，再按序通知；监听器看到的是已写入 SQLite 的记录（例如 `request` 时 `store.get(...).requests` 已含该请求，`request.closed` 时已移除）。
-- 其他事件（含 `operations.ts` 直接发布的 `settings`、`turn.start`、`message`、`usage`、`turn.end` 等）在 `receive`/`events.ts` 中已先持久化（如 `store.start`、`store.frame`、`store.usage` 在发布前完成），包装器发布后立即通知。
-- `notifyEvent` 对监听器做 `try/catch`，异常只以 `warn` 记录（`this.registry.options.log?.('warn', '会话事件监听器执行失败')`），不影响会话、事件流、持久化或 registry 其他监听器；监听器收到 `structuredClone(event)` 副本，修改副本不会改变事件内容。
-- 不配置 `onEvent` 时：`notifyEvent` 直接返回，`deferNotify` 仅在 `publishPersisted` 中短暂使用，会话与原行为一致；所有测试（含 runtime/consumers 回归）通过。
-- 性能影响：配置了 `onEvent` 时每个事件多一次 `structuredClone`（事件 payload 含消息/计划等，大小随事件类型变化）；无监听器时零 clone、零额外通知。`onEvent` 同步执行，慢监听器会阻塞会话事件发布（与旧同步广播语义一致）。
+每次只改一个文件并运行对应测试文件，Vitest 均以 1 退出。每次恢复后重新计算 SHA256，均与变异前一致。
 
-### 改动 diff 摘录
+| 变异 | 失败数 | 变异前与恢复后的 SHA256 | 变异时的 SHA256 |
+|---|---:|---|---|
+| 原版 session.ts 直传事件（含原有失败） | 6/12 | `CEBF0B917532E492DBFB057D62D597C305312C301B3C5F2591B507EF2E9BE480` | `685B746E542C2D1C458363DB5C6C67D3BE72BFEA106CD1A481637A64668FB3EF` |
+| session.ts 直传事件（M2） | 2/12 | `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514` | `2E458F8B02BC6A8FB726A22B50EA2F5CCD070AF6CFD7825E4EC70F0723BFECAE` |
+| session.ts 重入时直接派发 | 1/12 | `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514` | `288744065634F906B96396B4239996A7F4D172E818870CA920D40C0FB6CC31F8` |
+| session.ts 内层清零持久化深度 | 2/12 | `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514` | `755972DDFF239C13770B36DE4593449E30AF0E3F68E6968CAD0FDCF31DDB2A89` |
+| session.ts 取消事务外的通知延迟 | 2/12 | `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514` | `72C09CFA4241159C2981B488BF638AF33C94B2E7B2CE8832043C4493D4243A5F` |
+| bridge.ts 去重键去掉 code | 1/21 | `71764C3D57F9A4C54265E208E9163285144C8EB22A2C9064529FA16191EBD07D` | `3B9979497ED44434FBCB6C47B6D9529AF1391376C6E3758DBBEB1EF6C60DEF30` |
 
-```diff
- // server/src/engine/runtime/index.ts
--import type { AccountRef, EngineSessionInfo, OpenSession, TopologyImpact } from '@cosyee/shared';
-+import type { AccountRef, EngineEvent, EngineSessionInfo, OpenSession, TopologyImpact } from '@cosyee/shared';
-@@
-   api?: HostServices['api'];
-+  /**
-+   * 每个会话事件在持久化之后同步调用一次，按会话内事件顺序；监听器异常被隔离，
-+   * 不影响会话、事件持久化或其他监听器。监听器收到副本，修改它不会改变事件内容。
-+   */
-+  onEvent?: (sessionId: string, event: EngineEvent) => void;
- }
-```
+恢复后，runtime 和 consumers 共 271 例、契约 12 例、shared 35 例全部通过。`npm run typecheck` 与 `npx tsc -p server/tsconfig.json --noEmit` 退出码均为 0。
 
-```diff
- // server/src/engine/runtime/session.ts
--import type {
-+import type {
--  AccountRef, ConfigureSession, EgressInfo, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
-+  AccountRef, ConfigureSession, EgressInfo, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
-@@
-   private readonly compaction: CompactionWatchdog;
-+  private deferNotify?: EngineEvent[];
-@@
-+    const stream = this.stream;
-+    const publish = SessionEvents.prototype.publish as (...);
-+    stream.publish = (...) => { ... publish.call(stream, ...); if (this.deferNotify) ... else this.notifyEvent(event); };
-@@
-   private closeRequests(reason: string) {
--    for (const request of this.current.requests) {
--      if (!request.stale) this.stream.publish('request.closed', { requestId: request.requestId, reason });
--    }
--    this.rememberRequests();
-+    this.publishPersisted(() => { ... }, () => this.rememberRequests());
-   }
-@@
-   private notifyEvent(event: EngineEvent) {
-     const listener = this.registry.options.onEvent;
-     if (!listener) return;
-     try {
-       listener(this.sessionId, structuredClone(event));
-     } catch {
-       this.registry.options.log?.('warn', '会话事件监听器执行失败');
-     }
-   }
-+
-+  private publishPersisted(emit: () => void, persist: () => void) {
-+    const deferred: EngineEvent[] = [];
-+    this.deferNotify = deferred;
-+    try { emit(); persist(); } finally { this.deferNotify = undefined; }
-+    for (const event of deferred) this.notifyEvent(event);
-+  }
-@@
--    this.stream.publish(event.kind, event.data, ts);
--    if (event.kind === 'request' || event.kind === 'request.closed') this.rememberRequests();
-+    if (event.kind === 'request' || event.kind === 'request.closed') {
-+      this.publishPersisted(() => { this.stream.publish(event.kind, event.data, ts); }, () => this.rememberRequests());
-+    } else {
-+      this.stream.publish(event.kind, event.data, ts);
-+    }
-```
-
-## 测试与验证
+## 原提交 5458fa0e 的测试与验证
 
 新建 `server/src/engine/contract.additions.test.ts`（6 例）：
 
@@ -152,7 +75,7 @@ stream.publish = ((
 - 全仓 `npm run typecheck`：开发过程中 server 工作区曾因并行改动包未提交的 `src/engine/adapters/pi/driver.test.ts(204,63): TS2769` 报错（非本包）；该改动包随后已自行提交，提交前最终复跑 `npm run typecheck` 在 shared、server、web、desktop 四个工作区全部通过（退出码 0），本包文件 0 条类型错误（修正测试中可选字段的 `| undefined` 与 `Exclude<..., undefined>` 断言后确认）。
 - 未运行真实 CLI、未启动服务、未联网；测试进程均已结束，无常驻进程。
 
-## 变异自证（3 处，均已恢复并核对 SHA256）
+## 原提交 5458fa0e 的变异自证（3 处，均已恢复并核对 SHA256）
 
 备份位于系统临时目录 `C:\Users\dane\AppData\Local\Temp\engine-v2-contract-mut\`（不在工作树内）。备份时：
 - `server/src/engine/runtime/session.ts` SHA256：`CEBF0B917532E492DBFB057D62D597C305312C301B3C5F2591B507EF2E9BE480`
@@ -164,7 +87,7 @@ stream.publish = ((
 
 （第 3 处首轮修正前，测试在监听器回调内直接 `expect`，被 `notifyEvent` 的隔离 `catch` 吞掉导致未失败；已将回调内断言改为收集 `failures` 并在回调外 `expect(failures).toEqual([])`，重新在变异下确认失败后再恢复。）
 
-## 未测项与说明
+## 原提交 5458fa0e 的未测项与说明
 
 - 未接线真实宿主入口、`server.ts`、`http.ts` 或旧 `Manager`；未验证 `bridge`/`main`/`operations` 下游对新字段的实际消费（后续 P1-e1、P1-d2、P1-e2 包）。
 - 未修改 `consumers/**`（bridge 补帧、无泄漏的 status `code` 透传尚未实现）；未改 `runtime/events.ts`、`runtime/operations.ts`、`host/**`、`adapters/**`、`web/**`、`progress.md`、`docs/hello/`（均不在本包允许文件范围）。

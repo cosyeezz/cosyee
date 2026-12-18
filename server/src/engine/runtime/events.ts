@@ -55,7 +55,7 @@ export class SessionEvents {
 
   publish<K extends Exclude<keyof EngineEventMap, 'snapshot'>>(
     kind: K, data: EngineEventMap[K], ts = Date.now(), envelopeTurnId?: string,
-  ) {
+  ): EngineEvent {
     const turnId = envelopeTurnId
       ?? (kind === 'turn.start' ? (data as EngineEventMap['turn.start']).turnId : this.state.turn?.turnId);
     const event = { v: 1, sessionId: this.id, epoch: this.epoch, seq: this.seq + 1,
@@ -70,6 +70,7 @@ export class SessionEvents {
       if (this.messages.push(this.seq, data, size)) this.truncated = true;
     }
     this.wake();
+    return event;
   }
 
   private wake() {

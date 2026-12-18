@@ -43,7 +43,9 @@ export class Session implements EngineSession {
   private pending?: { turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean };
   private stopping = false;
   private readonly compaction: CompactionWatchdog;
-  private deferNotify?: EngineEvent[];
+  private notifications: EngineEvent[] = [];
+  private persistDepth = 0;
+  private dispatching = false;
 
   constructor(readonly engine: LocalEngine, public record: RecordData) {
     this.registry = engine.registry;
@@ -55,22 +57,15 @@ export class Session implements EngineSession {
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
       queue: record.ephemeral ? [] : this.store.pending(this.sessionId),
     }, this.registry.options);
-    const stream = this.stream;
-    const publish = SessionEvents.prototype.publish as (
-      this: SessionEvents, kind: Exclude<keyof EngineEventMap, 'snapshot'>, data: unknown,
-      ts?: number, envelopeTurnId?: string,
-    ) => void;
-    stream.publish = ((
-      kind: Exclude<keyof EngineEventMap, 'snapshot'>, data: unknown, ts = Date.now(), envelopeTurnId?: string,
-    ) => {
-      const turnId = envelopeTurnId
-        ?? (kind === 'turn.start' ? (data as EngineEventMap['turn.start']).turnId : stream.state.turn?.turnId);
-      const event = { v: 1, sessionId: this.sessionId, epoch: stream.epoch, seq: stream.seq + 1,
-        ts, kind, data, turnId } as EngineEvent;
-      publish.call(stream, kind, data, ts, envelopeTurnId);
-      if (this.deferNotify) this.deferNotify.push(event);
-      else this.notifyEvent(event);
-    }) as SessionEvents['publish'];
+    const publish = this.stream.publish.bind(this.stream);
+    this.stream.publish = (...params) => {
+      const event = publish(...params);
+      if (this.registry.options.onEvent) {
+        this.notifications.push(event);
+        this.flushNotifications();
+      }
+      return event;
+    };
     this.compaction = new CompactionWatchdog({
       publish: (data) => this.stream.publish('compaction', data),
       currentTurnId: () => this.current.turn?.turnId,
@@ -142,24 +137,53 @@ export class Session implements EngineSession {
   private notifyEvent(event: EngineEvent) {
     const listener = this.registry.options.onEvent;
     if (!listener) return;
+    let copy: EngineEvent;
     try {
-      listener(this.sessionId, structuredClone(event));
+      copy = structuredClone(event);
+    } catch {
+      console.warn('会话事件克隆失败，跳过本次通知', event.kind, event.seq);
+      return;
+    }
+    try {
+      listener(this.sessionId, copy);
     } catch {
       this.registry.options.log?.('warn', '会话事件监听器执行失败');
     }
   }
 
-  /** 先发布事件并把相关数据落盘，再按顺序通知监听器。 */
-  private publishPersisted(emit: () => void, persist: () => void) {
-    const deferred: EngineEvent[] = [];
-    this.deferNotify = deferred;
+  private flushNotifications() {
+    if (this.persistDepth || this.dispatching || !this.notifications.length) return;
+    this.dispatching = true;
+    try {
+      // 监听器同步重入时，新事件排在当前批次之后，由最外层继续派发。
+      while (this.notifications.length) {
+        const batch = this.notifications;
+        this.notifications = [];
+        for (const event of batch) this.notifyEvent(event);
+      }
+    } finally {
+      this.dispatching = false;
+    }
+  }
+
+  /** 最外层落盘成功才派发，失败只撤销本层及其嵌套调用追加的通知。 */
+  private publishPersisted(emit: () => void, persist?: () => void) {
+    const start = this.notifications.length;
+    this.persistDepth++;
     try {
       emit();
-      persist();
+      persist?.();
+    } catch (error) {
+      this.notifications.length = start;
+      throw error;
     } finally {
-      this.deferNotify = undefined;
+      this.persistDepth--;
     }
-    for (const event of deferred) this.notifyEvent(event);
+    this.flushNotifications();
+  }
+
+  private transaction(work: () => void) {
+    this.publishPersisted(() => this.store.transaction(work));
   }
 
   private queue(items: EngineQueueItem[]) { this.stream.publish('queue', { items }); }
@@ -181,7 +205,7 @@ export class Session implements EngineSession {
     const pending = this.pending;
     if (data.startedBy === 'message' && data.turnId !== pending?.turnId) return;
     const { anchor, ...turn } = data;
-    this.store.transaction(() => {
+    this.transaction(() => {
       if (this.persistent) this.store.start(this.sessionId, turn, anchor);
       this.stream.publish('turn.start', turn, ts);
       if (pending?.turnId === turn.turnId) {
@@ -198,7 +222,7 @@ export class Session implements EngineSession {
     if (!turn) return;
     this.steering.clear();
     this.record.lastActiveAt = ts;
-    this.store.transaction(() => {
+    this.transaction(() => {
       this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled');
       if (this.persistent) this.store.end(this.sessionId, turn, data, ts);
     });
@@ -255,7 +279,7 @@ export class Session implements EngineSession {
       case 'steer.consumed': {
         const item = this.current.queue.find((q) => q.messageId === event.data.messageId);
         if (item && this.current.turn && this.steering.delete(item.messageId)) {
-          this.store.transaction(() => this.delivered(item, 'next'));
+          this.transaction(() => this.delivered(item, 'next'));
         }
         return;
       }

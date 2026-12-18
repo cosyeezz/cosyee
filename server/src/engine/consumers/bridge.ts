@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  AppliedSettings, ClientMsg, ConfigureSession, Effort, EngineContent, EngineEvent, EngineMessage,
+  AppliedSettings, ClientMsg, ConfigureSession, Effort, EngineContent, EngineError, EngineEvent, EngineMessage,
   EngineQueueItem, EngineRequest, EngineSettings, EventCursor, PendingPrompt, PromptReply, QueueItem,
   RunStatus, ServerMsg, SessionConfig,
 } from '@cosyee/shared';
@@ -70,8 +70,8 @@ function marked(msg: ServerMsg, event: EngineEvent): BridgeMsg {
   return { ...msg, epoch: event.epoch, seq: event.seq } as BridgeMsg;
 }
 
-function statusKey(status: string, error?: string) {
-  return status + '\0' + (error ?? '');
+function statusKey(status: RunStatus, error?: EngineError) {
+  return JSON.stringify([status, error?.message ?? '', error?.code]);
 }
 
 function errorText(error: unknown) {
@@ -302,7 +302,7 @@ export class EngineSocketBridge {
     const add = (msg: ServerMsg) => frames.push(marked(msg, event));
     const error = state.error?.message;
     add({ t: 'status', sessionId, status: state.status, ...(error ? { error } : {}) });
-    sub.lastStatus = statusKey(state.status, error);
+    sub.lastStatus = statusKey(state.status, state.error);
     if (state.settings.permissionMode) {
       add({ t: 'mode', sessionId, permissionMode: state.settings.permissionMode });
     }
@@ -383,15 +383,15 @@ export class EngineSocketBridge {
     const sessionId = sub.main!.id;
     const out: ServerMsg[] = [];
     const add = (msg: ServerMsg) => out.push(marked(msg, event));
-    const status = (next: RunStatus, error?: string) => {
+    const status = (next: RunStatus, error?: EngineError) => {
       const key = statusKey(next, error);
       if (sub.lastStatus === key) return;
       sub.lastStatus = key;
-      add({ t: 'status', sessionId, status: next, ...(error ? { error } : {}) });
+      add({ t: 'status', sessionId, status: next, ...(error?.message ? { error: error.message } : {}) });
     };
     switch (event.kind) {
       case 'status':
-        status(event.data.status, event.data.error?.message);
+        status(event.data.status, event.data.error);
         break;
       case 'message':
         add({ t: 'event', sessionId, e: event.data });
@@ -417,10 +417,10 @@ export class EngineSocketBridge {
         status('running');
         break;
       case 'turn.end':
-        status('idle', event.data.error?.message);
+        status('idle', event.data.error);
         break;
       case 'closed':
-        status('exited', event.data.error?.message);
+        status('exited', event.data.error);
         break;
       case 'compaction':
         if (event.data.phase === 'failed') {
