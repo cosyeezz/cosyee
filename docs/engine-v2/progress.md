@@ -34,24 +34,27 @@
 ### 第 1 步
 
 - 用户 2026-12-17 同意 S3 推荐、放开 Codex 账号 7bb7f23daa 与 dcc40f87c8，要求不再消耗 Claude 额度（implement 用 Codex，verify 用 DeepSeek）。
-- 实测只有 7bb7f23daa 有额度，四组并行；其余组等额度恢复后按 wiring/<组>.md 接手。
+- Codex 六个账号与 Antigravity 先后用尽；用户 2026-12-17 把 implement 改为 DeepSeek（f887544b11、6073e6db81），十组与修复并行。各组中断时的进度与剩余工作存于系统临时目录 engine-handoff/round3。
 
 | 组 | 状态 | 验收 |
 |---|---|---|
-| A1 运行时 | 开发中（里程碑 1：createHostTestRegistry 可用） | |
+| A1 运行时 | 通过，已提交 e73bd14b；修复中（原生历史合并元数据、写入同一事务） | 11 条全过：145/145 连续 5 轮；补发 1 万条约 72 ms；直连首字额外 P95 1.2–2.0 ms；6/6 变异捕获；同步 SQLite 5 万帧历史 220 ms、分叉 352 ms 阻塞事件循环，记为第 3 步风险 |
 | A2 链路 | 通过，已提交 | 33/33 连续 5 轮通过；P95 0.068–0.113 ms，补发 1 万条 70–110 ms；6/6 变异捕获；本组类型诊断 0 |
-| B Claude | 开发中 | |
-| C Codex 与 Agy | 开发中 | |
-| D 四个 ACP 类 | 开发中 | |
-| E 工具与 Skill | 已交回，验收中 | |
-| F 上层服务 | 等额度 | |
-| G 会话界面 | 等额度 | |
-| H 虚拟机 | 等额度 | |
-| I 出口 | 等额度（真实 WSL2 隔离测试已通过） | |
-| J 拓扑页 | 等额度 | |
-| K 隔离浏览器 | 等额度 | |
+| B Claude | 开发中（DeepSeek 接手） | |
+| C Codex 与 Agy | 开发中（DeepSeek 接手） | |
+| D 四个 ACP 类 | 开发中（DeepSeek 接手） | |
+| E 工具与 Skill | 验收发现 3 缺陷，修复中 | 锁定工具可被禁用、ephemeral 空对象全开、管理包子项未迁移 |
+| F 上层服务 | 开发中（DeepSeek 接手） | |
+| G 会话界面 | 开发中（DeepSeek 接手） | |
+| H 虚拟机 | 开发中（DeepSeek 接手） | |
+| I 出口 | 开发中（DeepSeek 接手；真实 WSL2 隔离测试已通过） | |
+| J 拓扑页 | 开发中（DeepSeek 接手） | |
+| K 隔离浏览器 | 开发中（DeepSeek 接手） | |
+
+已入契约：EngineUsage.turnId?（0072cd73）。
 
 待入契约（第 2 步接线前由主代理统一处理）：
+- A1：SandboxHandle.link 缺统一驱动、流式 HTTP、进程转发协议（局部 SandboxClient）；EngineRegistry 缺远程连接与暴露（局部 connectRemote/exposeRegistry）；unqueue 返回 boolean 与能力表“撤回返回原文”不符（暂由上层从队列镜像取原文）。
 - A2：Link 的创建、重拨、接收承载暂由 transport 局部导出（LinkOptions、AcceptingLink.accept）；H 组须提供可重拨的桥工厂（每次拨号给一条新承载），不是一次性 connect(stream)。
 - E：ResourceResolver.mcp()；区分用户点名与模型调用的 Skill 正文读取（局部 skillContent()）；ResolvedResources.skills 不含关闭项。
 - G：会话视图完整资源覆盖策略；WebSocket 游标字段。
