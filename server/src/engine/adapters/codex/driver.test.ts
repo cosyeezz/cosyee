@@ -178,6 +178,24 @@ it('外部 MCP 配置校验拒绝畸形项和 Codex SSE', async () => {
   expect(f.processes.size).toBe(0);
 });
 
+it('外部 MCP 在 disableCategories 含 other 时整服禁用', async () => {
+  const server = { name: 'demo', transport: 'http' as const, url: 'http://example.invalid/mcp' };
+  const f = await fixture('codex');
+  const s = await f.start({ resources: { ...f.spec.resources, mcp: [server],
+    tools: { disableCategories: ['other'], disable: ['mcp__demo__lookup'] } } });
+  const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;
+  expect(config['mcp_servers.demo']).toMatchObject({
+    url: 'http://example.invalid/mcp', enabled: false, disabled_tools: ['lookup'],
+  });
+  await s.close();
+
+  const g = await fixture('codex');
+  const s2 = await g.start({ resources: { ...g.spec.resources, mcp: [server] } });
+  const normal = (await g.wire()).find(l => l.method === 'thread/start')!.params.config;
+  expect(normal['mcp_servers.demo'].enabled).toBeUndefined();
+  await s2.close();
+});
+
 it('跨回合迟到用量归原回合且空闲不丢弃', async () => {
   const f = await fixture('codex');
   const s = await f.start();

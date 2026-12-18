@@ -36,9 +36,13 @@ function configFor(spec: DriverStart, url: string) {
     const prefix = 'mcp__' + s.name + '__';
     const forServer = (ids: string[]) => ids.filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length));
     const enabled = policy.only && forServer(policy.only);
+    // 外部 MCP 工具归入 other 类别；共享 toolAllowed 不允许按类别禁用时只保留 locked，
+    // 外部工具不是 locked，因此禁用 other 等价于整服关闭。
+    const otherDisabled = policy.disableCategories?.includes('other');
     config['mcp_servers.' + s.name] = {
       ...(s.transport === 'stdio' ? { command: s.command, args: s.args, env: s.env } : { url: s.url, http_headers: s.headers }),
-      ...(enabled ? { enabled_tools: enabled, enabled: !!enabled.length } : {}),
+      ...(otherDisabled ? { enabled: false }
+        : enabled ? { enabled_tools: enabled, enabled: !!enabled.length } : {}),
       disabled_tools: forServer(policy.disable ?? []),
     };
   }
