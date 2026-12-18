@@ -115,6 +115,12 @@ npx --offline tsc -p F:/Cosyee-engine/server/tsconfig.json --noEmit
 
 较本轮修复前，额外开销 P50 增加 0.141ms，P95 增加 0.282ms。P50 仍在独立验收原测 +0.12～0.31ms 范围内，两个分位数均通过 50ms 上限。数据仅反映 mock 下调用至首个非空增量的延迟。
 
+### 验收数据（640fec07）
+
+- 变异：16 处变异全部被测试抓到。
+- 性能：deltaP95 +0.19～+0.46ms。
+- 无 signal 时调用顺序与旧版一致：open / start / prompt / close 各 1 次，不预热。
+
 ## 本轮变异自证
 
 每次只改一处，运行表中目标测试，均仅该用例失败且退出码为 1。随后在 finally 中恢复原始字节，逐次比较 SHA-256。下表 A 和 B 分别表示改前与恢复后的相同哈希。
@@ -192,3 +198,43 @@ npx --offline tsc -p F:/Cosyee-engine/server/tsconfig.json --noEmit
 5. **超时与 fallback 语义**：`timeoutMs` 超时抛 `TIMEOUT 辅助请求超时`；若尚未输出任何增量，`runAuxiliaryText` 会像其他失败一样继续尝试后续路线（已测 fallback 成功），与旧辅助文本沿路线链继续的语义一致；全部超时则抛最后错误。
 6. **CLI 状态**。要在完全没有默认账号时优先报告 CLI 缺失，生产接线需提供上文的 `cliInstalled`，并按目标机器检查。
 7. **未测项**：未跑真实 CLI / 真实账号 / 网络；测试只用自定义契约 adapter 与 `createMockFixture`，真实适配器只静态读取能力声明并与 `assertImagesSupported` 联测（不启动 CLI），因此真实 warm 进程行为、真实进程启动耗时与真实参数校验仍待接生产后验证。未修改 `docs/hello`（任务范围限制）。
+
+## 已知限制 / 接线待办
+
+以下为验收提出的后续项，均为非阻塞项；行号按当前工作树核对。
+
+1. **【中，runtime 后续项】`driver.start` 永不返回时会话与可能已起的进程泄漏**
+   - 现象：取消/超时能很快返回且不发 prompt，但 `close` 排在挂住的 `start` 后面的串行队列里执行不了：consumer 侧 close=0；host 侧 close=1 但底层 `closed=false`，放行 `start` 后才真正关闭。根因是 `driver.start` 没有取消契约。
+   - 位置：`server/src/engine/consumers/oneshot.ts:92-98`、`server/src/engine/host/oneshotRunner.ts:547-553`、`server/src/engine/runtime/session.ts:91-98,319-367,370,573-588`（`start()` 在 352-356 行等待 `driver.start`，`warm()` 与 `close()` 都走 `serial` 串行队列，`stop()` 仅在 `this.live` 存在时关闭）。
+   - 影响：慢启动或永不返回的 driver 会让临时会话和可能已起的进程长期泄漏；取消/超时只解决调用方等待，不解决资源回收。
+   - 处理归属：runtime 后续项，补启动超时或强杀，与进程托管（整树回收）一并处理。
+
+2. **【中，接线前提】必须注入真实 `cliInstalled` 钩子并完成分组对齐**
+   - 现象：必须注入真实 `cliInstalled` 钩子（Codex 还要保留旧 backend 为空的前置条件），且 `route.group` 与账号 `group` 对齐；否则「无默认账号 + CLI 未安装」会报无账号而非缺 CLI。旧 `triggerEval` 路径先跳过空组（`server/src/engine/host/auxiliary.ts:268-275`），与旧版一致。
+   - 位置：`server/src/engine/host/oneshotRunner.ts:81-100,253-258,277-286`、`server/src/engine/runtime/engine.ts:42-54`。
+   - 影响：漏注入钩子或分组未对齐时，CLI 缺失会被误报为「没有可用账号」，用户难以定位是未安装 CLI 还是未登录/停用。
+   - 处理归属：第 2 步接线前提，在 `createEngineRunnerFactory` / `runAuxiliaryText` / `createEngineOneShot` 装配真实 `cliInstalled`、保留 Codex 旧 backend 为空前置条件，并把旧 `route.group` 映射到新层 account `group`。
+
+3. **【低】图片预检不参与取消竞速**
+   - 现象：图片预检 `await assertImagesSupported(...)` 在 `waitForReady` 之后执行，不参与取消竞速；取消后要等预检结束。预检失败时报 `UNSUPPORTED`「不支持图片输入」而非「已取消」；两种情况下均不发 prompt。
+   - 位置：`server/src/engine/host/oneshotRunner.ts:469-476`（预检调用）、`:226-244`（`assertImagesSupported`）。
+   - 影响：取消响应可能被慢预检延迟；取消与预检失败同时发生时错误文案优先报图片不支持，但不会发送 prompt。
+   - 处理归属：oneshot 包（host runner）后续优化；不影响当前正确性，接线前无需阻塞。
+
+4. **【低】consumer 的 `openSession` 阶段不参与取消竞速**
+   - 现象：consumer 在 `openSession` 前检查取消，但 `openSession` 本身不接收 `signal`，也不参与取消竞速；取消/超时要等 `open` 返回才结束，不发 prompt，最后由 `finally` 关闭一次会话。
+   - 位置：`server/src/engine/consumers/oneshot.ts:38-45,92-98`。
+   - 影响：打开会话较慢时，取消/超时返回会被延迟；不会发送 prompt，会话最终只关闭一次。
+   - 处理归属：oneshot 包（consumer）/runtime 后续优化；若后续 `openSession` 支持取消可改为竞速，当前不影响功能正确性。
+
+5. **【低】host runner 预热因非取消原因失败时，`run()` 在 `close` 完成前返回**
+   - 现象：host runner 预热（init）因非取消原因失败时，catch 中 `void closeCurrent()`（`server/src/engine/host/oneshotRunner.ts:450-456`）；`run()` 的 `finally` 在 `readyResolved=false` 时也只 `void closeCurrent()`（`:547-553`），因此 `run()` 在 close 完成前返回。consumer 同场景会等待 close（`server/src/engine/consumers/oneshot.ts:92-98`）。`close` 最终完成、会话被移除。
+   - 位置：`server/src/engine/host/oneshotRunner.ts:450-456,547-553`；对照 `server/src/engine/consumers/oneshot.ts:92-98`。
+   - 影响：调用方收到失败时，底层关闭/移除尚未完成，短时间内可能仍有未释放的句柄/资源；不会长期残留。
+   - 处理归属：oneshot 包（host runner）后续优化；可在失败路径返回前等待 `closeCurrent()`，不影响当前验收结论。
+
+6. **【低，设计取舍】模型列表变化无事件，图片能力缓存只靠 60 秒 TTL 失效**
+   - 现象：图片能力缓存按 machine/type/accountId 保存 `describe()` 与 `models()` 探测结果，仅监听 `accounts`/`engines` 事件失效；模型列表变化没有事件，只能靠 60 秒 TTL（`IMAGE_CACHE_TTL_MS = 60_000`）过期，TTL 内会放行旧结果。账号变化、默认账号切换、引擎注册/注销都会正确失效。
+   - 位置：`server/src/engine/host/oneshotRunner.ts:159-170,192-223`（缓存与事件失效）、`:226-244`（按缓存结果检查图片能力）。
+   - 影响：模型列表更新后最多 60 秒内仍可能按旧模型列表判断图片能力（放行或拒绝延迟），其他账号/引擎变化不受影响。
+   - 处理归属：设计取舍，保持现状；若后续要求模型列表实时生效，可引入模型变化事件或缩短 TTL（需权衡探测量）。
