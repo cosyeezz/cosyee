@@ -180,7 +180,8 @@ it('提醒取出后 requireIdle 失败会归还宿主，下一正常回合仍收
   expect(calls.filter(c => c.startsWith('takeReminders'))).toHaveLength(4);
 });
 
-it('rpc prompt 失败时提醒归还宿主，下一正常回合仍收到且成功后不重复', async () => {
+it.each(['异步拒绝', '同步抛错'])('rpc prompt %s时提醒归还宿主，下一正常回合仍收到且成功后不重复', async mode => {
+  const sync = mode === '同步抛错';
   const reminder = '【纪要】\n- RPC 失败保留';
   let pending = [reminder];
   const calls: string[] = [];
@@ -205,19 +206,26 @@ it('rpc prompt 失败时提醒归还宿主，下一正常回合仍收到且成�
     const [method, ...rest] = args;
     if (method === 'prompt' && failPrompt) {
       failPrompt = false;
+      if (sync) throw fault('TRANSPORT_LOST', 'CLI 输入积压');
       return Promise.reject(fault('ENGINE_UNAVAILABLE', 'prompt 失败'));
     }
     return original(method, ...rest);
   });
   try {
-    await s.prompt(turn('first'));
-    await ended();
-    expect(f.events.find(e => e.kind === 'turn.end')?.data).toMatchObject({ outcome: 'error' });
-    expect(pending).toEqual([reminder]);
+    const first = s.prompt(turn('first'));
+    if (sync) {
+      await expect(first).rejects.toMatchObject({ code: 'TRANSPORT_LOST' });
+      expect(f.events.some(e => e.kind === 'turn.start')).toBe(false);
+    } else {
+      await first;
+      await ended();
+      expect(f.events.find(e => e.kind === 'turn.end')?.data).toMatchObject({ outcome: 'error' });
+      expect(pending).toEqual([reminder]);
+    }
     await s.prompt(turn('hello'));
-    await ended(2);
+    await ended(sync ? 1 : 2);
     await s.prompt(turn('again'));
-    await ended(3);
+    await ended(sync ? 2 : 3);
   } finally {
     request.mockRestore();
   }

@@ -42,8 +42,8 @@
 
 ### 纪要与压缩接入语义（P1-a）
 
-- 正常结束判定：契约 `EngineTurnEnd.outcome` 只有 `'ok' | 'interrupted' | 'error'`（`shared/src/engine/contract.ts:461-469`），只有 `outcome === 'ok'` 视为正常结束；对应旧 runner `info.ok = !stopped && !turnInterrupted && turnOk`（`claude/runner.ts:3102`、退出路径 `3267`）与旧 manager 仅在 `!interrupted && ok !== false` 才启动压缩（`claude/manager.ts:3605,3620`）。
-- `MainSession.track` 在 `turn.end` 总是 `takeCompactRequest`：仅 `ok` 且有请求才 `invoke('compact','start',{focus})`；`interrupted`/`error` 取出的请求直接丢弃，不跨回合保留，同时调用 `resetCycle` 复位压缩前清单周期（旧实现中断清 `turnCompactRequested/checklistIssued`，`runner.ts:2515-2518`；回合收尾清请求并在中断时清清单，`runner.ts:3112-3118`、`3275-3278`）。`invoke` 同步抛错或返回的 Promise 被拒绝时发 error 帧并 `resetCycle`；`compaction` 进入 `failed` 时 `resetCycle`，只有 `done` 才 `markCompacted`（清清单标记并排队一次压缩后纪要提醒，行为与旧实现一致）。
+- 正常结束判定：契约 `EngineTurnEnd.outcome` 只有 `'ok' | 'interrupted' | 'error'`（`shared/src/engine/contract.ts:469-477`），只有 `outcome === 'ok'` 视为正常结束；对应旧 runner `info.ok = !stopped && !turnInterrupted && turnOk`（`claude/runner.ts:3198-3200`、退出路径 `3359`、`3365`）与旧 manager 仅在 `!interrupted && ok !== false` 才启动压缩（`claude/manager.ts:3408-3449`，`3411`、`3414`、`3429`）。
+- `MainSession.track` 在 `turn.end` 总是 `takeCompactRequest`：仅 `ok` 且有请求才 `invoke('compact','start',{focus})`；`interrupted`/`error` 取出的请求直接丢弃，不跨回合保留，同时调用 `resetCycle` 复位压缩前清单周期（旧实现中断清 `turnCompactRequested/checklistIssued`，`runner.ts:2611-2616`；回合收尾清请求并在中断时清清单，`runner.ts:3210-3216`、`3373-3376`）。`invoke` 同步抛错或返回的 Promise 被拒绝时发 error 帧并 `resetCycle`；`compaction` 进入 `failed` 时 `resetCycle`，只有 `done` 才 `markCompacted`（清清单标记并排队一次压缩后纪要提醒，行为与旧实现一致）。
 - Pi 适配器在普通 chat 回合取压缩后提醒；提醒取出后若 `requireIdle` 抛错或 prompt RPC 同步抛错/异步失败，经 `returnReminders` 宿主操作还给 `DecisionHost`，下一正常回合仍可收到；prompt RPC 成功后不归还，避免重复下发。
 
 ### 浏览器桥协议与兼容映射
@@ -125,3 +125,9 @@
 - 未做旧会话/旧数据迁移与真实 Web UI reducer 联调；游标在真实断线重连、卡片倒计时跨刷新、stop 落盘重启、委派持久化/恢复上的表现需第 3 步实机验证。
 - 未测并发大流量/事件缓冲截断（`snapshot.truncated`）下的浏览器映射；桥只透传当前 `turnMessages` 与 trace 状态。
 - 未处理 `delegate.stop/delegate.send` 的宿主业务实现与全局广播帧（请第 2 步在宿主入口保留/接线）。
+
+## 变异记录
+
+- `7f11ba30` 的 7 处变异无法从提交说明和测试结构逐一还原。原清单未留档，验收方独立变异 13 处、12 处被抓到，存活 M10 已由本次补测。
+- 本次复验 M10 时，Vitest 在内存中删除 `server/src/engine/adapters/pi/driver.ts:235` 同步抛错分支的 `returnReminders` 调用。`driver.test.ts` 共 12 例，只有新增的同步抛错用例失败。下一回合的 prompt 只有 `hello`，缺少纪要提醒。
+- 关闭变异后，`driver.test.ts` 的 12 例全部通过。恢复后 `driver.ts` 的 SHA-256 与变异前一致，均为 `f08bec1b0b594848d568e100764671eff48685063fb808da12decd119ee3b86f`。
