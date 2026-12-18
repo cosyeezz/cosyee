@@ -73,7 +73,7 @@ describe('计划标记四态与等待后台点', () => {
     }
   });
 
-  it('SessionRow 等待后台点（--waiting）禁用删除，persistent>0 显示常驻任务图标', () => {
+  it('SessionRow 等待后台状态（data-state=waiting）禁用删除，persistent>0 显示常驻任务图标', () => {
     const el = mount(
       <SessionRow
         session={mkSession('w1', { dot: 'waiting', persistent: 2 })}
@@ -84,7 +84,10 @@ describe('计划标记四态与等待后台点', () => {
         onDelete={() => {}}
       />,
     );
-    expect(el.querySelector('.cz-sidebar__dot--waiting')).not.toBeNull();
+    const avatar = el.querySelector('.ui-session-avatar')!;
+    expect(avatar.getAttribute('role')).toBe('img');
+    expect(avatar.getAttribute('data-state')).toBe('waiting');
+    expect(el.querySelector('.cz-sidebar__dot')).toBeNull();
     const persistent = el.querySelector('.cz-sidebar__persistent');
     expect(persistent).not.toBeNull();
     expect(persistent!.getAttribute('title')).toContain('2');
@@ -94,7 +97,7 @@ describe('计划标记四态与等待后台点', () => {
     expect(del!.getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('PinnedRail 渲染等待后台点、计划标记与悬停提示', () => {
+  it('PinnedRail 渲染等待后台头像状态、计划标记与悬停提示', () => {
     const el = mount(
       <PinnedRail
         open
@@ -111,16 +114,20 @@ describe('计划标记四态与等待后台点', () => {
         onSelectSession={() => {}}
       />,
     );
-    expect(el.querySelector('.cz-prail__dot--waiting')).not.toBeNull();
+    const avatar = el.querySelector('.cz-prail__btn .ui-session-avatar')!;
+    expect(avatar.getAttribute('data-state')).toBe('waiting');
+    expect(el.querySelector('.cz-prail__dot')).toBeNull();
     const mark = el.querySelector('.cz-prail__plan');
     expect(mark).not.toBeNull();
     expect(mark!.getAttribute('title')).toBe('计划：已转新会话执行');
     const btn = el.querySelector<HTMLButtonElement>('.cz-prail__btn');
     expect(btn!.getAttribute('title')).toContain('等待后台');
     expect(btn!.getAttribute('title')).toContain('计划：已转新会话执行');
+    expect(btn!.getAttribute('aria-label')).toContain('重构任务');
+    expect(btn!.getAttribute('aria-label')).toContain('等待后台');
   });
 
-  it('SessionCard 状态行显示等待后台点与计划状态文案', async () => {
+  it('SessionCard 状态行显示等待后台状态、引擎信息与计划状态文案', async () => {
     vi.useFakeTimers();
     const loader = vi.fn(async () => ({
       createdAt: null,
@@ -139,6 +146,7 @@ describe('计划标记四态与等待后台点', () => {
         <SessionCardProvider placement="side" workspaces={[]}>
           <SessionRow
             session={mkSession('c1', {
+              engine: 'codex',
               dot: 'waiting',
               plan: { status: 'pending', at: 1 },
               persistent: 1,
@@ -165,6 +173,7 @@ describe('计划标记四态与等待后台点', () => {
     const card = document.body.querySelector('.cz-scard');
     expect(card).not.toBeNull();
     expect(card!.querySelector('.cz-scard__dot--waiting')).not.toBeNull();
+    expect(card!.textContent).toContain('Codex');
     expect(card!.textContent).toContain('等待后台');
     expect(card!.textContent).toContain('计划：待审批');
     expect(card!.textContent).toContain('1 个任务');

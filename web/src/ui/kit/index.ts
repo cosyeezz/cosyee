@@ -47,6 +47,7 @@ export { GhostButton, type GhostButtonProps } from './GhostButton';
 export { MeterBar, type MeterBarProps, type MeterSegment } from './MeterBar';
 export { SettingRow, type SettingRowProps } from './SettingRow';
 export { StatusDot, type StatusDotProps, type StatusDotTone } from './StatusDot';
+export { SessionAvatar } from './SessionAvatar';
 export { Toast, type ToastProps, type ToastVariant } from './Toast';
 export { Stack, type StackProps, type StackAlign, type SpaceStep } from './Stack';
 export {

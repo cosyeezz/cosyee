@@ -1,4 +1,4 @@
-- 状态点、压缩中 → status-dots.md
+- 会话头像、状态点、压缩中 → status-dots.md
 - 加载/扫描/心跳/Mermaid → stream-load.md
 - 分页/计数 → history-paging.md
 - 活动区、子代理折叠、纪要面板 → activity.md

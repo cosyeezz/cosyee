@@ -1,0 +1,88 @@
+/* Stack independent SVG viewports. Animating a path inside an SVG makes
+   Chromium lay out the SVG on each frame, even for transform alone. */
+.ui-session-avatar {
+  display: inline-grid;
+  flex: none;
+  user-select: none;
+  vertical-align: middle;
+}
+.ui-session-avatar::before {
+  content: '';
+  grid-area: 1 / 1;
+  border-radius: 25%;
+  background: currentColor;
+  opacity: .055;
+}
+.ui-session-avatar > svg {
+  grid-area: 1 / 1;
+  /* Keep grid paint order when a transform creates a stacking context. */
+  z-index: 0;
+  display: block;
+  pointer-events: none;
+  overflow: visible;
+}
+.ui-session-avatar .portrait { transform-origin: 50% 53.125%; }
+.ui-session-avatar .signal { transform-origin: 79% 79%; }
+
+@keyframes session-look {
+  0%, 18%, 100% { transform: translateX(-2.5%); }
+  42%, 72% { transform: translateX(3.125%); }
+}
+@keyframes session-beat {
+  0%, 100% { transform: scaleY(.58); }
+  50% { transform: scaleY(1.22); }
+}
+@keyframes session-sand {
+  0%, 71% { transform: rotate(0); }
+  88%, 100% { transform: rotate(180deg); }
+}
+@keyframes session-inquire {
+  0%, 64%, 100% { transform: rotate(0); }
+  76%, 87% { transform: rotate(-6deg); }
+}
+@keyframes session-stop {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-1.2px); }
+  68% { transform: translateX(1px); }
+}
+@keyframes session-again {
+  0%, 62% { transform: rotate(0); }
+  93%, 100% { transform: rotate(360deg); }
+}
+@keyframes session-letter {
+  0%, 100% { transform: translateY(0); }
+  45% { transform: translateY(-1.6px) rotate(-6deg); }
+}
+@keyframes session-settle {
+  0% { transform: translateY(-.9px); }
+  60% { transform: translateY(.35px); }
+  100% { transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-session-avatar .avatar-look { animation: session-look 2.8s ease-in-out infinite; }
+  .ui-session-avatar .beat {
+    transform-origin: 79% 81%;
+    animation: session-beat 1.25s ease-in-out infinite;
+  }
+  .ui-session-avatar .beat.sides { --offset: -.625s; }
+  .ui-session-avatar[data-state="waiting"] .signal {
+    transform-origin: 80.47% 78.75%;
+    animation: session-sand 4.6s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="attention"] .portrait { animation: session-inquire 4.8s ease-in-out infinite; }
+  .ui-session-avatar[data-state="error"] .signal { animation: session-stop .36s ease-out; }
+  .ui-session-avatar[data-state="retry"] .signal {
+    transform-origin: 78.75% 78.75%;
+    animation: session-again 3.6s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="unread"] .signal { animation: session-letter .55s ease-out; }
+  .ui-session-avatar[data-state="idle"] .portrait { animation: session-settle .32s ease-out; }
+
+  .ui-session-avatar :is(.beat, .avatar-look),
+  .ui-session-avatar:is([data-state="waiting"], [data-state="retry"]) .signal,
+  .ui-session-avatar[data-state="attention"] .portrait {
+    animation-delay: calc(var(--phase, 0s) + var(--offset, 0s));
+  }
+}
+[data-motion="reduce"] .ui-session-avatar > svg { animation: none !important; }

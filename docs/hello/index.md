@@ -4,14 +4,14 @@
 - accounts：换号、额度
 - collab：跨机
 - engine：主会话引擎
-- sessions：状态点
+- sessions：会话头像、状态点
 - plan：计划模式
 - evolve：自我优化
 - social：社交
 - hub：管家
 - restart-logs：重启
 - browser：浏览器、逐账号登录态、人工登录、判断规则
-- ui：设计、主题
+- ui：设计、主题、图标
 - speech：朗读
 - android：模拟器、投屏
 - mail：邮箱
