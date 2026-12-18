@@ -1,6 +1,8 @@
+import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CachePoint } from '@cosyee/shared';
 import { BackendError, type BackendCompactOptions } from '../../delegate/backend.js';
+import { classifyFailure } from '../../delegate/failure.js';
 import { fault, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
@@ -107,6 +109,12 @@ function compactOptions(
 
 function tick(ms = 10) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function barrier() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  return { wait, release };
 }
 
 async function waitFor(check: () => boolean, ms = 1000) {
@@ -653,6 +661,153 @@ describe('GenericDelegateBackend compact', () => {
       if (second) await second.catch(() => {});
       if (runP) await runP.catch(() => {});
     }
+  });
+
+  it('同键先后登记两次 close，旧 Promise 结算不能提前放行 run', async () => {
+    const ctx = setup();
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, ctx.f);
+    const older = barrier();
+    const newer = barrier();
+    // 公开入口的 busy 和等待会阻止这种重叠，只借用登记方法构造防御性分支。
+    const probe = backend as unknown as { trackClosing(id: string, close: Promise<void>): void };
+    probe.trackClosing(sessionId, older.wait);
+    probe.trackClosing(sessionId, newer.wait);
+    older.release();
+    await older.wait;
+
+    const lookup = vi.spyOn(ctx.registry, 'session');
+    ctx.f.script([{ kind: 'text', text: '新关闭完成' }, { kind: 'end' }]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = backend.run({
+      cwd: ctx.f.cwd, prompt: '检查关闭顺序', sessionId, accountId, signal: new AbortController().signal,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(await Promise.race([pending, '等待中'])).toBe('等待中');
+      newer.release();
+      await expect(pending).resolves.toMatchObject({
+        stopReason: 'end_turn', response: '新关闭完成', sessionId, accountId,
+      });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      newer.release();
+      lookup.mockRestore();
+      vi.useRealTimers();
+      await pending.catch(() => {});
+    }
+  });
+
+  describe.each(['compact', 'run'])('%s 等待在途 close', (method) => {
+    it.each(['正常放行', '等待超时', '等待中取消', '入口预取消'])('%s 后立即清理计时器和两层监听', async (path) => {
+      // 模拟驱动仍在处理 compact.start，取消后的 close 排在它后面，尚未进入驱动。
+      const blocked = barrier();
+      const ctx = setup((_payload, emit) => {
+        if (ctx.calls.compacts.length === 1) return blocked.wait;
+        emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual' } });
+      });
+      const backend = await ctx.backend();
+      const { sessionId, accountId } = await newSession(backend, ctx.f);
+      const closesBefore = ctx.calls.closes;
+      const initial = new AbortController();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const first = backend.compact(compactOptions(ctx.f, sessionId, accountId, initial.signal));
+      cleanups.push(async () => {
+        initial.abort();
+        blocked.release();
+        await first.catch(() => {});
+        vi.useRealTimers();
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.calls.compacts).toHaveLength(1);
+      const cancelled = first.catch((error: unknown) => error);
+      initial.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await Promise.race([cancelled, '等待中'])).toMatchObject({ message: '已取消', sessionId, accountId });
+      expect(ctx.calls.closes).toBe(closesBefore);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const ac = new AbortController();
+      const preAborted = path === '入口预取消';
+      if (preAborted) ac.abort();
+      const lookup = vi.spyOn(ctx.registry, 'session');
+      const schedule = vi.spyOn(globalThis, 'setTimeout');
+      const clear = vi.spyOn(globalThis, 'clearTimeout');
+      const add = vi.spyOn(ac.signal, 'addEventListener');
+      const remove = vi.spyOn(ac.signal, 'removeEventListener');
+      const before = getEventListeners(ac.signal, 'abort');
+      const call = (signal: AbortSignal) => method === 'compact'
+        ? backend.compact(compactOptions(ctx.f, sessionId, accountId, signal))
+        : backend.run({ cwd: ctx.f.cwd, prompt: '继续执行', sessionId, accountId, signal });
+      ctx.f.script([{ kind: 'text', text: '继续成功' }, { kind: 'end' }]);
+      const pending = call(ac.signal);
+      const settled = pending.then(() => true, () => true);
+      let retry: ReturnType<typeof call> | undefined;
+      try {
+        const listeners = getEventListeners(ac.signal, 'abort');
+        expect(listeners).toHaveLength(preAborted ? 0 : 2);
+        expect(schedule).toHaveBeenCalledTimes(preAborted ? 0 : 1);
+        expect(vi.getTimerCount()).toBe(preAborted ? 0 : 1);
+        const waitTimer = schedule.mock.results[0]?.value;
+        if (preAborted) {
+          expect(add).not.toHaveBeenCalled();
+        } else {
+          await vi.advanceTimersByTimeAsync(path === '等待超时' ? 29_999 : 0);
+          expect(await Promise.race([settled, false])).toBe(false);
+          expect(lookup).not.toHaveBeenCalled();
+          if (path === '正常放行') blocked.release();
+          if (path === '等待中取消') ac.abort();
+        }
+        await vi.advanceTimersByTimeAsync(path === '等待超时' ? 1 : 0);
+        expect(await Promise.race([settled, false])).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(getEventListeners(ac.signal, 'abort')).toEqual(before);
+        // 超时会自然移除定时器，abort 也会自动摘掉 once 监听。逐个核对显式清理的对象。
+        if (!preAborted) expect(clear.mock.calls.some(([timer]) => timer === waitTimer)).toBe(true);
+        for (const listener of listeners) expect(remove).toHaveBeenCalledWith('abort', listener);
+
+        if (path !== '正常放行') {
+          if (path === '等待超时' && method === 'compact') {
+            await expect(pending).resolves.toEqual({ ok: false, detail: '等待会话关闭超时，无法压缩' });
+          } else {
+            await expect(pending).rejects.toBeInstanceOf(BackendError);
+            const message = path === '等待超时' ? '等待会话关闭超时，无法继续该会话' : '已取消';
+            await expect(pending).rejects.toMatchObject(preAborted && method === 'run'
+              ? { message } : { message, sessionId, accountId });
+            if (path === '等待超时') {
+              expect(classifyFailure({ backend: ctx.f.type, message, now: Date.now() }).kind).toBe('fatal');
+            }
+          }
+          expect(lookup).not.toHaveBeenCalled();
+          expect(ctx.calls.compacts).toHaveLength(1);
+          expect(ctx.calls.closes).toBe(closesBefore);
+          // 同键重入要拿到 busy，但仍受原 close 约束。
+          retry = call(new AbortController().signal);
+          const outcome = retry.catch((error: unknown) => error);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(await Promise.race([outcome, '等待中'])).toBe('等待中');
+          expect(lookup).not.toHaveBeenCalled();
+          expect(vi.getTimerCount()).toBe(1);
+          blocked.release();
+        }
+        await expect(retry ?? pending).resolves.toMatchObject(method === 'compact'
+          ? { ok: true } : { stopReason: 'end_turn', response: '继续成功', sessionId, accountId });
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expect(ctx.calls.closes - closesBefore).toBe(2);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        ac.abort();
+        blocked.release();
+        await Promise.allSettled([pending, retry]);
+        remove.mockRestore();
+        add.mockRestore();
+        clear.mockRestore();
+        schedule.mockRestore();
+        lookup.mockRestore();
+      }
+    });
   });
 
   it('同一 tick 两个 compact 只有一个生效，另一个返回占用', async () => {
