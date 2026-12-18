@@ -465,6 +465,50 @@ describe('Namespace 本地代理入口', () => {
     }
   });
 
+  it('拒绝应答后不依赖客户端关闭写端即释放连接名额，后续连接可正常握手拨号', async () => {
+    const env = await useEnv({ maxConnections: 1 });
+    let rejected: BufferedSocket | undefined;
+    let accepted: BufferedSocket | undefined;
+    try {
+      const { user, pass, port } = parseEntry(env.entry);
+      rejected = await connectBuffered(port);
+      rejected.write(
+        `CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n${authHeader(user, pass, 'wrong')}\r\n`,
+      );
+      const response = await readHttpResponse(rejected);
+      expect(response.head.startsWith('HTTP/1.1 407')).toBe(true);
+      // 保留客户端写端，验证入口拒绝后自行销毁连接并释放名额，不等客户端回送 FIN。
+      expect(rejected.socket.writableEnded).toBe(false);
+
+      const deadline = Date.now() + 1000;
+      let lastError: unknown;
+      while (Date.now() < deadline) {
+        let candidate: BufferedSocket | undefined;
+        try {
+          candidate = (await httpConnect(port, user, pass)).client;
+          const head = readHttpHeadText(await candidate.readUntil('\r\n\r\n'));
+          if (!head.startsWith('HTTP/1.1 200')) throw new Error(`意外应答：${head.split('\r\n')[0]}`);
+          accepted = candidate;
+          break;
+        } catch (err) {
+          lastError = err;
+          candidate?.destroy();
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
+      if (!accepted) throw lastError ?? new Error('等待连接名额释放超时');
+      accepted.write('after-reject');
+      expect((await accepted.read(12)).toString('utf8')).toBe('after-reject');
+      expect(env.gateway.requests).toHaveLength(1);
+      expect(env.gateway.requests[0]!.line).toBe('CONNECT example.test:443 HTTP/1.1');
+      expect(env.dialCalls).toHaveLength(1);
+    } finally {
+      rejected?.destroy();
+      accepted?.destroy();
+      await teardown();
+    }
+  });
+
   it('HTTP 缺/错凭据返回 407，SOCKS 错凭据 auth 失败，均不拨号、不连 origin', async () => {
     const env = await useEnv();
     try {

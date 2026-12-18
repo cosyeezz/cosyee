@@ -219,6 +219,7 @@ egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: strin
 - **mihomo 安装/升级链**：镜像预装版本与 `v1.19.35 ` 校验、以及未来自动安装/升级未在本包实现或验证。
 - **HTTP 解析边界**：入口按单请求读取请求头并转发；同一客户端连接上的 pipelining/keep-alive 多请求依赖 mihomo 与双向 pipe 的行为，未专门做多请求复用测试；请求头限制 64 KiB，超出返回错误/关闭。
 - **状态一致性**：入口的可用性来自注入的 `VmHost`/`NamespaceNetwork`/tunnel 状态；真实接线时这些状态源的更新顺序与网络切换时点未做联合压测。
+- **已知备注（SOCKS5 检查顺序）**：BIND/UDP 同时带 ATYP=3 且 `len=0` 时，`len=0` 检查先命中并返回 `0x01` 而非 `0x07`；规范未规定优先级，保持现状不改。
 - **性能数据落条件**：见下节，仅作记录不设硬门槛；低并发并发数较高时 RTT 受事件循环批量调度影响，extra 值可能为负（噪声范围内）。
 - **Windows 与其他平台差异**：测试只在当前环境运行；`nsenter` 逻辑面向 Linux guest，未在 Linux 实机执行。
 
@@ -251,7 +252,7 @@ egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: strin
 Windows、Node 24.22.3、Vitest 2.1.9。使用临时 `COSYEE_HOME` 和 `COSYEE_PORT=0`，本包仅使用进程内 Link 和本地回环替身。未启动 VM、WSL 或真实 mihomo。
 
 - `entry.test.ts` 21 项、`tunnel.test.ts` 12 项、`perf.test.ts` 1 项全部通过。握手测试覆盖无首字节、SOCKS4、半包、阶段切换不续期，以及 `maxConnections=1`、`handshakeTimeoutMs=250` 下的回收和数据传输。
-- 附加 `engine-host.test.ts` 回归通过 13 项。Windows 自动跳过 `serveWrappers`，另按原任务书仅允许监听 `127.0.0.1` 的限制排除指定 `127.0.0.2` 的用例。
+- 附加 `engine-host.test.ts` 实测 15 项：14 项通过、1 项跳过（Windows 自动跳过 `serveWrappers`）；`listenLoopback 可在指定的回环地址监听`（`127.0.0.2`，238-261 行）实际运行并通过。
 - `npx tsc -p server/tsconfig.json --noEmit` 和 `npm run typecheck` 均通过。`npm run build:engine-host` 成功，依赖清单共 143 项，包含 guest 和隧道协议文件，未发现禁止路径。
 
 单独运行原 `perf.test.ts`，使用 memoryLink 和回环 TCP echo。单流 16 MiB、64 KiB 分块，按 write/drain 背压写入。100 并发流各往返 5 轮，每次 64 B，隧道和回环各 500 个样本。extra 为两组相同分位数之差。
@@ -263,6 +264,10 @@ Windows、Node 24.22.3、Vitest 2.1.9。使用临时 `COSYEE_HOME` 和 `COSYEE_P
 | 本次修复后 | 334.9 | −0.198 | +2.318 |
 
 修复后单流耗时 47.8 ms，隧道 p50/p95 为 10.947/16.254 ms，回环为 11.145/13.936 ms。吞吐高于验收区间，extra p95 在区间内，较同机修复前单次测量增加 0.963 ms。此测法测量已打开的流，未经过入口的 HTTP/SOCKS5 握手。单次差值受调度影响。
+
+### 拒绝应答释放名额回归补测
+
+`entry.test.ts` 新增用例「拒绝应答后不依赖客户端关闭写端即释放连接名额，后续连接可正常握手拨号」：`maxConnections=1`，首条连接以 407 被拒绝后保持写端打开，第二条连接正常完成 CONNECT 握手和回显。`entry.test.ts` 22 项、`tunnel.test.ts` 12 项、`perf.test.ts` 1 项全部通过；`npx tsc -p server/tsconfig.json --noEmit` 与 `npm run typecheck` 退出码均为 0。
 
 ### 修复变异验证
 
@@ -285,3 +290,4 @@ Windows、Node 24.22.3、Vitest 2.1.9。使用临时 `COSYEE_HOME` 和 `COSYEE_P
 | 4 | E | 隧道失败统一按单流错误处理 | 在途请求 502 原因变成“请求已取消” |
 | 5 | E | 删除 `command !== 0x01` 拦截分支 | BIND 和 UDP ASSOCIATE 两例都收到 `0x07`，但各拨号 1 次，预期 0 |
 | 5 | T | 删除 `ack[0] !== TUNNEL_ACK` 校验 | `0xff` 被接受，打开返回 LinkStream，预期拒绝 |
+| S6 | E | `rejectClient` 去掉 `destroy` 回调，改为 `socket.end(reply)` | 新用例「拒绝应答后不依赖客户端关闭写端即释放连接名额，后续连接可正常握手拨号」失败：`read ECONNRESET`（1 failed / 21 passed） |
