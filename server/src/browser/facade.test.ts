@@ -747,26 +747,29 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
     expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
   });
 
-  it('两个过期 open 按大序号到小序号返回，清理后不残留也不误停后续会话', async () => {
+  it('过期 open 按序号从大到小返回，C、B 各 stop 一次，A 不误停已登记的新会话', async () => {
     const { facade, vm, egress, startOpen } = makeControlledHarness();
     const a = await startOpen();
     const b = await startOpen();
-    egress.set(VM_PROFILE, NS2);
-    await until(() => vm.stopCalls.length === 1);
-    await b.returnStale();
-    await a.returnStale();
-    expect(facade['pendingVmStops'].size).toBe(0);
-    expect(facade['openTokens'].size).toBe(0);
-    expect(facade['sessions'].size).toBe(0);
-    const stops = [...vm.stopCalls];
-    expect(stops.length).toBeGreaterThan(1);
-    const fresh = fakeVmSession();
     const c = await startOpen();
-    c.gate.resolve(fresh.session);
-    expect(expectVm(await c.opening).session).toBe(fresh.session);
-    const next = await startOpen();
-    await next.fail();
-    expect(vm.stopCalls).toEqual(stops);
+    egress.set(VM_PROFILE, NS2);
+    await until(() => vm.stopCalls.length === 1); // 改绑先停一次。
+    await c.returnStale();
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
+    await b.returnStale();
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE, VM_PROFILE]);
+    expect(facade['pendingVmStops'].size).toBe(0);
+    expect(facade['sessions'].size).toBe(0);
+
+    // 最早发起的 A 在新会话登记后才返回，此时没有其他在途 open 能阻止 stop。
+    const fresh = fakeVmSession();
+    const current = await startOpen();
+    current.gate.resolve(fresh.session);
+    expect(expectVm(await current.opening).session).toBe(fresh.session);
+    await a.returnStale();
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE, VM_PROFILE]);
+    expect(facade['openTokens'].size).toBe(0);
+    expect(facade['pendingVmStops'].size).toBe(0);
     expect(fresh.release).not.toHaveBeenCalled();
   });
 

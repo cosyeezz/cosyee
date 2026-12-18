@@ -25,7 +25,7 @@
 ## 分流与绑定变化语义
 
 1. **归属唯一**：`egress.namespaceOf(profileId) === null` 只走 `local.session(profileId)`，绝不调用 VM；非 null 只走 `vm.open(profileId, actor)`，VM 报错原样向外抛，catch 中绝不回退本机或直连。
-2. **观察门禁**：`watch()` 先等待当前绑定稳定；未绑定身份直接 `UNSUPPORTED`，不会创建本机会话。VM `watch()` 期间若绑定变化、表项失效，会在拿到底层 watcher 后立即关闭并抛 `EGRESS_BLOCKED`（retryable）。
+2. **观察门禁**。`watch()` 等待绑定稳定后，未绑定身份直接抛 `UNSUPPORTED`，不会创建本机会话。VM 会话打开后、创建底层 watcher 前，若表项已被释放，或其中的会话、Namespace 与打开结果不符，抛 `SESSION_CLOSED`。等待底层 watcher 返回期间若表项失效，门面关闭返回的 watcher，抛可重试的 `EGRESS_BLOCKED`（`facade.ts:531-544`）。
 3. **首次观察不误停**：`readBinding` 首次只记录 `namespaceOf` 结果，不主动 stop；仅在已知旧值 `prev !== next` 时启动过渡，避免构造后 `egress.onChange` 初始化事件误停本机。
 4. **过渡清理**：绑定变化时同步 `dropProfileSessions(profileId)`（关闭该身份所有 watcher、清空表中所有 actor 的该身份条目），再按 profile 串行执行旧后端关闭：
    - `null → ns`：`local.stopProfile`
@@ -38,7 +38,7 @@
    - 这个判断按序号逐个进行，并不保证多个过期结果合并成一次 stop：**序号大的过期 open 先返回时，没有更大的在途 open，会先立即 stop；随后序号小的过期 open 返回时会再 stop 一次**。`VmBrowserManager.stop` 在没有运行实例时直接返回，重复 stop 无功能危害；如果中途有新 open 成功登记，待补标记会被清除，不会误停有效会话。
    - A 先返回、更新的 B/C 仍在途时，要等所有比待补序号大的 open 结束（全部失败且没有登记会话）才补停：先清标记再调用一次 stop；补停失败仍向调用方抛出原始 open 错误。
    - 新会话一旦登记就取消补停。门面只保留在途序号和每个相关 profile 的一个待补序号，不保存过期句柄。
-7. **连接关闭时只释放该连接的 watcher**。WebSocket `close/error` 调用 `watcher.close()` 或 `facade.releaseWatcher(watcher)`，其他连接、页签和会话表不受影响。会话删除或委派结束才调用 `facade.release(actor)`。门面先递增该 actor 的在途打开代次（使尚未返回的 open/watch 过期），再删除该 actor 的表项（键为 `${kind}\0${caller}`），关闭其全部 watcher 并逐个调用 VM 会话的 `release(actor)`。未登记且没有在途 open 的 actor 无操作，重复调用幂等。
+7. **连接关闭时只释放该连接的 watcher**。WebSocket `close/error` 调用 `watcher.close()` 或 `facade.releaseWatcher(watcher)`，其他连接、页签和会话表不受影响。会话删除或委派结束才调用 `facade.release(actor)`。门面先递增该 actor 的在途打开代次（使旧代次的 VM 打开请求过期），再删除该 actor 的表项（键为 `${kind}\0${caller}`），关闭其全部 watcher 并逐个调用 VM 会话的 `release(actor)`。未登记且没有在途 open 的 actor 无操作，重复调用幂等。
 8. **门面和后端分别销毁**。`dispose()` 退订出口和 VM 监听，清空 listeners、watchers、会话表、绑定记录、版本号、在途序号、待补停标记与在途 actor 代次，并标记门面已销毁：之后的 `open`/`watch` 在读绑定前即抛 `SESSION_CLOSED`，已在途的 open 成功返回时只丢弃句柄并抛 `SESSION_CLOSED`（不登记、不读绑定、不 stop），失败时原样抛错且不再补 stop。外部持有的本机和 VM 后端由宿主负责销毁。
 
 ### actor 释放与旧版本机行为的差异
@@ -56,7 +56,7 @@
 补充说明：
 
 - **paused 语义**：旧版归还借来的页签走 `transferTab(..., { returning: true })`，跳过权限检查且不改写暂停状态（`manager.ts:2067-2068,2117-2121`）。新版已对齐：`BrowserSession.release` 归还给 `origin` 或用户时保留当前 `paused`，仅在归还时清掉完整窗口的 `windowPaused` 标记，不在转给用户时强制设 `paused=true`。
-- **release 代次与 dispose 检查**：`open`/`watch` 在进入时记录所属 actor 的释放代次；`release(actor)` 递增该代次（即使该 actor 还没有登记会话），因此仍在等待绑定或 `vm.open` 在途的请求会在恢复后以 `SESSION_CLOSED`（`retryable: false`）失败，`vm.open` 迟到成功时调用 `discardStaleVmSession(profileId, 0)` 但绝不登记为新会话，也不会覆盖或误停同一身份上新的有效会话。`dispose()` 同样会在进入时、绑定返回后、`vm.open` 返回后拒绝继续；并清空 `openingActors`、`openTokens`、`pendingVmStops`、`bindings`、`bindingVersions` 等内部标记，迟到失败不再补 stop、迟到成功不再登记或 stop。
+- **release 代次与 dispose 检查**。`open` 和 `watch` 通过 `openSession` 记录代次。`release(actor)` 仅在该 actor 有在途 `openSession` 时递增代次。绑定查询成功后，只有 VM 分支检查代次。本机 `open` 仍返回本机会话，`watch` 仍抛 `UNSUPPORTED`。旧代次的 VM 请求抛 `SESSION_CLOSED`（`retryable: false`），若 `vm.open` 迟到成功，先调用 `discardStaleVmSession(profileId, 0)`，不登记。门面在进入 `openSession`、绑定查询成功和 `vm.open` 成功后检查是否已销毁。若已销毁，直接抛 `SESSION_CLOSED`，不登记也不 stop。`vm.open` 失败时原样抛错，只有门面未销毁且有待补停标记时才检查是否补停（`facade.ts:412-428,443-458,565-570`）。
 - **为什么用 `SESSION_CLOSED`**：actor 已被释放或门面已销毁是确定性的生命周期终止，不是可重试的出口绑定变化（后者用 `EGRESS_BLOCKED` 以便换绑后重开），也不是能力/参数不支持（`UNSUPPORTED`）。`mapBrowserError` 已把它映射为 HTTP 409「会话已关闭」且 `retryable: false`，调用方在没有新会话授权时不会自动重试。
 
 ## 合并 lookup 与拓扑接线
@@ -119,7 +119,7 @@
 | 未通知的单次改绑 | `静默改绑由 open 返回时的 readBinding 补同步，拒绝旧会话` |
 | 过期 open 独立收尾 | `无更新 open 或登记会话时，过期 open 返回后必须单独 stop`、`较新的 B 先失败，A 晚到时不受失败令牌阻挡` |
 | 较新 open 全部失败后补停 | `A 先返回，较新的 open 按 %s 失败后只补一次 stop`（B、B→C、C→B），以及 `C 先失败，A 返回时仍保护在途的 B，补停报错也保留 B 的原始错误` |
-| 过期 open 不误停新会话 | `旧 open 晚到时不误停新会话，只丢弃自己的句柄`、`A 先返回，C 失败时保护仍在途的 B，B 登记成功后清除待补 stop`、`两个过期 open 按大序号到小序号返回，清理后不残留也不误停后续会话` |
+| 过期 open 不误停新会话 | `旧 open 晚到时不误停新会话，只丢弃自己的句柄`、`A 先返回，C 失败时保护仍在途的 B，B 登记成功后清除待补 stop`、`过期 open 按序号从大到小返回，C、B 各 stop 一次，A 不误停已登记的新会话`（`facade.test.ts:750-774`） |
 | open 在途时 release(actor) 取消登记并隔离代次 | `release 在 vm.open 期间取消同一 actor 的登记，旧会话单独 stop`、`release 后同一 actor 可以重开，旧代次迟到不会覆盖或停止新会话`、`release 只取消对应 actor，保护同一身份较早发起的其他 actor 的 open`、`等待绑定时 release 也能取消 open 和 watch，不启动 VM`、`watch 等待 open 返回期间表项被释放，不重新登记也不创建底层 watcher` |
 | open 在途时 dispose 与迟到结果 | `dispose 后 open 在读绑定前就拒绝，两个后端都不启动`、`等待绑定时 dispose 也能取消 open，不返回本机会话也不启动 VM`、`vm.open 期间 dispose，迟到成功不登记也不 stop（版本已递增 %s）`、`dispose 清空待补停标记，迟到的失败和成功都不能再 stop` |
 | 归还页签保留暂停状态 | `release(actor) 关闭观察者、释放页签并清空表，重复调用幂等`、`连接级释放只关本连接的 watcher，其他连接的 watcher 和页签不受影响；release(actor) 行为不变`（`vm/session.test.ts` 另有 `give 授权与 origin 委派链；release 归还 origin 与用户时保留暂停状态`、`release 对未归属页签只清理 origin，被委派页签归还用户时仍未暂停`、`完整窗口内归还已暂停的页签，窗口关闭后仍由用户接管`） |
@@ -141,12 +141,23 @@
 以下命令均从仓库根目录执行：
 
 - `npx vitest run server/src/browser/facade.test.ts server/src/browser/vm/session.test.ts`：2 个文件、80 例全部通过（门面 59 例，VM 会话 21 例）。
-- `npx vitest run server/src/browser`：36 个文件通过、1 个跳过；464 例通过、1 例跳过（真实 WSL 测试）。
+- `npx vitest run server/src/browser` 共 36 个文件通过、1 个跳过，464 例通过、1 例跳过。该路径过滤还匹配了相邻的 `server/src/browserSkillModes.test.ts`（15 例）。单独枚举 `server/src/browser/` 下的测试文件复跑，449 例通过，1 例真实 WSL 测试按开关跳过。
 - `npm run typecheck` 与 `npx tsc -p server/tsconfig.json --noEmit`，退出码均为 0，无错误。
 
 ## 变异自证记录
 
-### 本轮（release/dispose 竞态与 paused 语义）
+### 过期 open 的 stop 顺序与已登记会话保护
+
+`facade.test.ts:750-774` 依次发起 A、B、C，改绑先 stop 一次。C、B 依次返回后分别断言累计 2 次和 3 次。新会话登记后才让 A 返回，此时没有其他在途 open，靠 `hasTrackedVmSession` 保护新会话，累计仍为 3 次。
+
+用 Vitest 的 Vite `load` 钩子逐次替换 `facade.ts` 的内存副本，每次运行 `facade.test.ts` 全部 59 例。两次退出码均为 1，变异前及每次卸载后重读原文件的 SHA256 均为 `57B6DE58FC83FC459769E19AAB4B4408574773F8E91A255234420354CC131B10`。
+
+| 变异 | 失败数 | 变异时 SHA256 | 结果 |
+| --- | ---: | --- | --- |
+| `facade.ts:479` 将 `Math.max` 改为 `Math.min` | 1/59 | `5250EE91A4CA729A6D9F02AB9B6373CE09C0177211BC224B06A483CD5CF54A56` | C 返回后只停了 1 次，`facade.test.ts:758` 期望 2 次 |
+| 删除 `facade.ts:478` 的 `if (this.hasTrackedVmSession(profileId)) return;` | 3/59 | `B2DF4D18A43701D8D9ADAF728C868BD4C3F9028452AE0A4981F6C31F761B73E4` | A 返回后累计 4 次，`facade.test.ts:770` 期望 3 次。另两处失败在 `facade.test.ts:538,721` |
+
+### 之前的 release/dispose 竞态与 paused 语义验证（断言收紧前）
 
 每次只改坏目标文件中的一处逻辑，运行 `npx vitest run server/src/browser/facade.test.ts server/src/browser/vm/session.test.ts`（80 例），随后按原始字节恢复并核对 SHA-256。
 
@@ -158,11 +169,11 @@
 | 2 | `facade.ts` 删去 `vm.open` 返回后的 release 代次比较块 | 3 | release 在 vm.open 期间取消登记、同 actor 重开后旧代次晚到、仅取消对应 actor |
 | 3 | `facade.ts` 删去 `dispose` 中的 `pendingVmStops.clear()` | 1 | `dispose 清空待补停标记，迟到的失败和成功都不能再 stop` |
 | 4 | `vm/session.ts` 归还给用户时加回强制 `paused=true` | 4 | 门面 2 例（`release(actor)` 幂等与连接级释放）及 VM 会话 2 例（origin 委派链、未归属页签） |
-| 5 | **已知存活（近似等价）**：`facade.ts` `discardStaleVmSession` 的 `Math.max` → `Math.min` | 0 | 序号大的过期 open 先返回时不再立即 stop，而是等序号更小的过期 open 返回后合并为一次 stop；最终同样无残留、不会误停已登记的新会话，现有用例只断言最终清理且 stop 次数大于 1，不锁死重复 stop 次数 |
+| 5 | `facade.ts` `discardStaleVmSession` 的 `Math.max` → `Math.min` | 0 | 当时仅断言最终清理且 stop 次数大于 1，未发现两次 stop 被合并。上方收紧后的用例已能检出。 |
 
 恢复后两文件 SHA-256 均与起始一致，重跑 80 例通过。
 
-### 上一轮（48 例门面测试时）
+### 更早的验证（48 例门面测试时）
 
 每次只改坏 `server/src/browser/facade.ts` 中的一处逻辑，运行全部 48 例门面测试后从内存恢复原始字节。11 次恢复后逐次核对 SHA-256，均与当时修复完成、开始变异前的 `D22D6C959451AF6802DDB6EF150D8F8DE767AD4FD682338F1897899E2804F2DB` 一致。
 
@@ -217,7 +228,7 @@
 11. **`server/src/browser/caller.ts:262-289`（caller releaser）与注册处**
     - 本机 caller 登记/注销/释放完全不变（`setBrowserCallerReleaser` 仍接 `browser.releaseCaller`）。
    - 宿主侧收到 VM WebSocket 连接关闭时只关闭该连接自己的 watcher（`watcher.close()` / `facade.releaseWatcher(watcher)`）；会话删除或委派结束时在独立分支保存受信 actor 并调用 `facade.release(actor)`；不要把 VM 身份混入本机 `BrowserManager.session(profile)` 或本机 caller 表。
-12. **`server/src/browser/keepLogin.ts:114-120`、`793`**
+12. **`server/src/browser/keepLogin.ts:114-120,848-849,936-937,1035,1230`**
     - `KeepLoginSessionLike` 依赖 `isUserControl/displayState/cdpUrl/loadedLoginPage`；VM 当前无 `keep-login`/CDP 能力，应仅对本机身份启用或直接拒绝 VM 身份，后续适配 VM session/ CDP 桥再开放。
 13. **`server/src/video/service.ts:41-47, 447, 487-489` 与 `server.ts:1947-1953`**
     - VM 身份没有 `cdpUrl/cookies/userAgent/isUserControl` 旧接口：视频模块按 backend/capabilities 禁用 VM 身份抓取，或后续 CDP 桥补齐；本机不变。

@@ -45,7 +45,9 @@
   - `end` 回滚：重放有 `request.closed`，而 store 仍保留该请求；重启读回该过期请求（会话构造时置 `stale: true`）。
   - `steer.consumed` 回滚：重放有 `queue` 和 `message`，重启后队列又从 store 读回该消息。
 - 本包新增的差异只有：回滚时 `onEvent` 通知被丢弃，而重放窗口仍保留未落盘事件。只在 SQLite 事务失败（IO/磁盘异常）时出现。定案：本包不改，列为后续待办。
-- 载荷克隆失败时 `console.warn` 告警并跳过该通知，持久化与后续通知不受影响；但不可克隆载荷仍留在重放窗口（会折叠进状态的种类也留在状态里），之后 `events()`/`state()` 会在 `structuredClone` 处抛 `could not be cloned`（`SessionEvents` 原有行为；`publish` 计算大小用 `JSON.stringify`，真实驱动载荷可 JSON 化）。
+- 对能通过 `JSON.stringify` 但无法被 `structuredClone` 克隆的载荷，`onEvent` 路径会用 `console.warn` 告警并跳过本条通知，持久化与后续通知不受影响。读取时是否抛出 `DataCloneError` 取决于克隆的内容（`runtime/events.ts:63-71,86-97`、`runtime/session.ts:116-119,137-146`）。
+  - `contract.additions.test.ts:350-358` 的 `message` 含函数且没有 `turnId`。用较早的游标迭代 `events()`，读到这条消息时会抛错。用已越过它的游标继续读取、无游标读取快照或调用 `state()` 都不会因它抛错。
+  - 带有效 `turnId` 的消息还会进入 `turnMessages`，只要该消息仍在其中，读取快照也会抛错。`turn.start` 和 `turn.end` 会清空这个窗口。`message` 本身不写入会话状态（`shared/src/engine/state.ts:74-77`）。如果其他事件把不可克隆的值写进状态，在该值移除前，`state()` 和读取快照都会抛错。
 
 ## 独立验收修复验证
 
@@ -81,7 +83,23 @@
 | S3 | `flushNotifications` 的 `while (this.notifications.length)` 改为 `if (...)` | 1/15 | `81DF34C7832F3E8B830F0670FFD82118723D61D2D2FA64D28A6F96A8C5DD1989` | `监听器多层重入发布时在最外层返回前按序送达且不重复` 失败（只收到 seq 1，缺 2、3） |
 | S4 | `publishPersisted` 的 `const start = this.notifications.length` 改为 `const start = 0` | 1/15 | `65774FBFDE4057A53B24B4050D5E9845A1461A9D4666BC96C215A79913634E9F` | `派发中内层持久化失败只撤销本层通知，已入队的通知仍送达` 失败（queued-Q 丢失，只收到 seq 1、4） |
 | S13 | `steer.consumed` 的 `this.transaction(...)` 改回 `this.store.transaction(...)` | 1/15 | `B278A2A4242CD575EB717A3C43E5D27091EC6B458FC9837FFF2CC136C4D0B32D` | `steer.consumed 事务回滚时 queue 与 message 通知均不发出` 失败（收到 `queue`、`queue`、`message`） |
-| S8 | 包装器自建同字段事件再返回（字段相同，仅对象身份不同） | 0/15（弱等价存活） | `70B0347F447A599E9EE8E98E043A7DF8B893F148F2AEE90D4F57607FB53221E9` | 无失败：调用方只使用字段；监听器本就收 `structuredClone` 副本，重放与 `state()` 也重新克隆，身份差异不构成外部可观察契约 |
+| S8 | 包装器返回事件的浅拷贝（下方 diff） | 0/15（弱等价存活） | `2936C609482700FD2BCD41C30EF987AFE734EE8840E79C73E8675C8B331E1B8B` | `contract.additions.test.ts:329-346` 比较返回值与重放事件的字段。外层对象身份变化不影响字段，监听器和重放仍各自收到克隆副本。 |
+
+S8 复现时仅替换 `server/src/engine/runtime/session.ts:67`，保持 UTF-8、LF 和文件末尾换行不变。
+
+```diff
+--- a/server/src/engine/runtime/session.ts
++++ b/server/src/engine/runtime/session.ts
+@@ -64,5 +64,5 @@
+         this.notifications.push(event);
+         this.flushNotifications();
+       }
+-      return event;
++      return { ...event };
+     };
+```
+
+本次用 Vitest 的 Vite `load` 钩子加载上述变异后的完整源码，按转换前的文件字节计算 SHA256。契约测试 15 例通过、0 例失败，退出码 0，1 个变异中存活 1 个。卸载钩子后重读原文件，SHA256 与变异前一致。
 
 每个变异恢复后 `session.ts` SHA256 均回到基线 `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514`。未变异代码上 15 例全部通过。
 
