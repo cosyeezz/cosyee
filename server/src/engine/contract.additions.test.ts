@@ -264,6 +264,68 @@ describe('RegistryOptions.onEvent', () => {
     });
   });
 
+  it('监听器多层重入发布时在最外层返回前按序送达且不重复', async () => {
+    const seen: EngineEvent[] = [];
+    let session!: Session;
+    await withEventSession((event) => {
+      seen.push(event);
+      if (event.kind !== 'message') return;
+      if (event.data === 'level-1') session.stream.publish('message', 'level-2');
+      else if (event.data === 'level-2') session.stream.publish('message', 'level-3');
+    }, async (s) => {
+      session = s;
+      session.stream.publish('message', 'level-1');
+      expect(seen.map((event) => event.seq)).toEqual([1, 2, 3]);
+      const replayed = await eventsFromStart(session, session.stream.seq);
+      expect(seen.map((event) => event.seq)).toEqual(replayed.map((event) => event.seq));
+      expect(new Set(seen.map((event) => event.seq)).size).toBe(seen.length);
+      expect(seen.map((event) => [event.seq, event.kind, event.data]))
+        .toEqual(replayed.map((event) => [event.seq, event.kind, event.data]));
+    });
+  });
+
+  it('派发中内层持久化失败只撤销本层通知，已入队的通知仍送达', async () => {
+    const seen: EngineEvent[] = [];
+    const errors: string[] = [];
+    let session!: Session;
+    await withEventSession((event) => {
+      seen.push(event);
+      if (event.kind !== 'message' || event.data !== 'trigger') return;
+      session.stream.publish('message', 'queued-Q');
+      const { store } = session;
+      const original = store.transaction.bind(store);
+      const spy = vi.spyOn(store, 'transaction').mockImplementationOnce((work) => original(() => {
+        work();
+        throw new Error('写入失败');
+      }));
+      try {
+        session['receive']({ kind: 'turn.start', data: {
+          turnId: 'failed', messageIds: [], startedBy: 'engine', startedAt: 1,
+        } });
+      } catch (error) {
+        errors.push((error as Error).message);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(store.hasTurn(session.sessionId, 'failed')).toBe(false);
+    }, async (s) => {
+      session = s;
+      session.stream.publish('message', 'trigger');
+      expect(errors).toEqual(['写入失败']);
+      expect(session.store.hasTurn(session.sessionId, 'failed')).toBe(false);
+      session.stream.publish('message', 'after');
+      expect(seen.map((event) => [event.seq, event.kind, event.data])).toEqual([
+        [1, 'message', 'trigger'],
+        [2, 'message', 'queued-Q'],
+        [4, 'message', 'after'],
+      ]);
+      const replayed = await eventsFromStart(session, session.stream.seq);
+      expect(replayed.map((event) => [event.seq, event.kind])).toEqual([
+        [1, 'message'], [2, 'message'], [3, 'turn.start'], [4, 'message'],
+      ]);
+    });
+  });
+
   it('监听器深改事件副本不影响 publish 返回的事件、重放和会话状态', async () => {
     const changed: EngineEvent[] = [];
     await withEventSession((event) => {
@@ -324,6 +386,44 @@ describe('RegistryOptions.onEvent', () => {
       session.stream.publish('message', 'ok');
       expect(seen).toEqual(['message']);
     });
+  });
+
+  it('steer.consumed 事务回滚时 queue 与 message 通知均不发出', async () => {
+    const seen: EngineEvent[] = [];
+    const f = fixture(true, { onEvent: (_, event) => seen.push(event) });
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      const session = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
+      try {
+        await session.send({ messageId: 'first', content: [{ type: 'text', text: '先' }] });
+        await vi.waitFor(() => expect(session.state().turn).toBeTruthy());
+        seen.length = 0;
+        const { store } = session;
+        const original = store.transaction.bind(store);
+        const spy = vi.spyOn(store, 'transaction').mockImplementationOnce((work) => original(() => {
+          work();
+          throw new Error('写入失败');
+        }));
+        let result: Awaited<ReturnType<typeof session.send>>;
+        try {
+          result = await session.send({
+            messageId: 'steer-1', content: [{ type: 'text', text: '插话' }], mode: 'steer',
+          });
+        } finally {
+          spy.mockRestore();
+        }
+        expect(result).toMatchObject({ state: 'steered' });
+        expect(store.pending(session.sessionId).map((item) => item.messageId)).toEqual(['steer-1']);
+        expect(seen.map((event) => event.kind)).toEqual(['queue']);
+        expect(seen[0]!.kind === 'queue' && seen[0]!.data.items.map((item) => item.messageId))
+          .toEqual(['steer-1']);
+      } finally {
+        await session.close();
+        f.release('hold');
+      }
+    } finally {
+      await f.dispose();
+    }
   });
 
   it('监听器抛错被隔离：会话继续运行，事件照常持久化', async () => {

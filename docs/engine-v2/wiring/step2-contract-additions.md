@@ -38,9 +38,18 @@
 - 回滚时丢弃的是 `onEvent` 的待发通知。既有的内存状态和重放窗口仍在 `publish` 时更新，SQLite 回滚不会撤回已写入窗口的事件。若将来要求回滚同步撤销内存状态和重放，需要单独处理这两个写入点。
 - `session.ts:137-152` 在派发前执行一次 `structuredClone`。克隆失败用 `console.warn` 记录事件种类和序号，跳过该条，不输出载荷。监听器同步抛错走已有的可选日志，后续事件继续派发。未配置监听器时不入队、不克隆。同步回调会占用发布线程，耗时随载荷大小和监听器工作量增加。
 
+### 已知边界
+
+- 事务回滚后内存状态与重放窗口不恢复：这是初版之前的既有行为，与 `5458fa0e^` 一致。`publish` 会先更新内存状态和重放窗口，SQLite 回滚不会撤回这些写入。
+  - `startTurn` 回滚：`state()` 仍为 `status: 'running'`、`turn` 为 `t1`，重放有 `turn.start`，而 store 中没有该回合。
+  - `end` 回滚：重放有 `request.closed`，而 store 仍保留该请求；重启读回该过期请求（会话构造时置 `stale: true`）。
+  - `steer.consumed` 回滚：重放有 `queue` 和 `message`，重启后队列又从 store 读回该消息。
+- 本包新增的差异只有：回滚时 `onEvent` 通知被丢弃，而重放窗口仍保留未落盘事件。只在 SQLite 事务失败（IO/磁盘异常）时出现。定案：本包不改，列为后续待办。
+- 载荷克隆失败时 `console.warn` 告警并跳过该通知，持久化与后续通知不受影响；但不可克隆载荷仍留在重放窗口（会折叠进状态的种类也留在状态里），之后 `events()`/`state()` 会在 `structuredClone` 处抛 `could not be cloned`（`SessionEvents` 原有行为；`publish` 计算大小用 `JSON.stringify`，真实驱动载荷可 JSON 化）。
+
 ## 独立验收修复验证
 
-`contract.additions.test.ts:228-327` 新增 6 例，覆盖同步重入、嵌套持久化、副本深改与返回值、克隆失败、开始与结束回合的事务回滚。`consumers/bridge.test.ts:82-100` 从含错误的快照开始，验证相同错误码仍去重，只有错误码变化时保留帧。
+`contract.additions.test.ts` 新增 6 例（因本轮补测插入，原 6 例现位于 `:228-389` 区间），覆盖同步重入、嵌套持久化、副本深改与返回值、克隆失败、开始与结束回合的事务回滚。`consumers/bridge.test.ts:82-100` 从含错误的快照开始，验证相同错误码仍去重，只有错误码变化时保留帧。
 
 原实现上新增 7 例均失败。原实现已有克隆，深改用例在 `publish` 返回空值处失败。单独把原实现改为直传后，同一用例在重放的嵌套选项值处失败。
 
@@ -56,6 +65,27 @@
 | bridge.ts 去重键去掉 code | 1/21 | `71764C3D57F9A4C54265E208E9163285144C8EB22A2C9064529FA16191EBD07D` | `3B9979497ED44434FBCB6C47B6D9529AF1391376C6E3758DBBEB1EF6C60DEF30` |
 
 恢复后，runtime 和 consumers 共 271 例、契约 12 例、shared 35 例全部通过。`npm run typecheck` 与 `npx tsc -p server/tsconfig.json --noEmit` 退出码均为 0。
+
+## 通知语义补测（独立验收补漏）
+
+`contract.additions.test.ts:267,287,391` 补 3 例，覆盖 3 处核心修复行（用例总数 12 → 15）：
+
+- `:267` 监听器多层重入发布（level-1 → level-2 → level-3），此后不再 publish；断言最外层 publish 返回前 3 条通知全部送达，通知序号与 `events()` 重放序号完全一致且各恰好一次。
+- `:287` 派发中监听器先发布会入队的普通事件 `queued-Q`，再执行持久化失败的内层 `turn.start` 事务（store.transaction 注入写入失败）；断言只撤销本层追加的 `turn.start` 通知，queued-Q 与随后 publish 的事件按序送达，store 无回滚回合。
+- `:391` `steer.consumed` 所在事务回滚（注入 store 写入失败），断言 `queue` 与 `message` 通知均不发出，store 队列仍保留该消息。
+
+变异记录（每次只改 `session.ts`，运行 `npx vitest run src/engine/contract.additions.test.ts`，变异前、变异时、恢复后均记 SHA256；基线 `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514`）：
+
+| 编号 | 变异 | 失败数 | 变异时 SHA256 | 新用例抓到的结果 |
+|---|---|---:|---|---|
+| S3 | `flushNotifications` 的 `while (this.notifications.length)` 改为 `if (...)` | 1/15 | `81DF34C7832F3E8B830F0670FFD82118723D61D2D2FA64D28A6F96A8C5DD1989` | `监听器多层重入发布时在最外层返回前按序送达且不重复` 失败（只收到 seq 1，缺 2、3） |
+| S4 | `publishPersisted` 的 `const start = this.notifications.length` 改为 `const start = 0` | 1/15 | `65774FBFDE4057A53B24B4050D5E9845A1461A9D4666BC96C215A79913634E9F` | `派发中内层持久化失败只撤销本层通知，已入队的通知仍送达` 失败（queued-Q 丢失，只收到 seq 1、4） |
+| S13 | `steer.consumed` 的 `this.transaction(...)` 改回 `this.store.transaction(...)` | 1/15 | `B278A2A4242CD575EB717A3C43E5D27091EC6B458FC9837FFF2CC136C4D0B32D` | `steer.consumed 事务回滚时 queue 与 message 通知均不发出` 失败（收到 `queue`、`queue`、`message`） |
+| S8 | 包装器自建同字段事件再返回（字段相同，仅对象身份不同） | 0/15（弱等价存活） | `70B0347F447A599E9EE8E98E043A7DF8B893F148F2AEE90D4F57607FB53221E9` | 无失败：调用方只使用字段；监听器本就收 `structuredClone` 副本，重放与 `state()` 也重新克隆，身份差异不构成外部可观察契约 |
+
+每个变异恢复后 `session.ts` SHA256 均回到基线 `5AC67741BA12CF28F72DB2E2C8D0F15F6650ED4660B437805A61CACDF0738514`。未变异代码上 15 例全部通过。
+
+补测后复跑：`contract.additions.test.ts` 15 例、`runtime` 8 个文件 179 例、`consumers` 7 个文件 93 例全部通过；`npx tsc -p server/tsconfig.json --noEmit` 与 `npm run typecheck` 退出码均为 0。
 
 ## 原提交 5458fa0e 的测试与验证
 
