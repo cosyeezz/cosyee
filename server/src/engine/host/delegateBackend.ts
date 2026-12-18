@@ -12,6 +12,7 @@ import {
   type DelegateModel,
   type DelegateModelList,
   type EngineAccountInfo,
+  type EngineCompaction,
   type EngineDescriptor,
   type EngineError,
   type EngineEvent,
@@ -548,7 +549,6 @@ export function normalizeFailureMessage(backend: string, error: FailureInput, no
   if (code === 'TIMEOUT') return withSuffix('请求超时');
   if (code === 'TRANSPORT_LOST') return withSuffix('connection closed');
   if (FATAL_CODES.has(code) || code.startsWith('SESSION_')) return raw || '执行失败';
-  if (code === 'INTERNAL' || code === '') return raw || '执行失败';
   if (error.retryable === true) return withSuffix('temporarily unavailable');
   return raw || '执行失败';
 }
@@ -655,6 +655,26 @@ function normText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+function errorMessageOf(error: unknown): string {
+  if (error instanceof EngineFault) return error.error.message;
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string') {
+    return (error as { message: string }).message;
+  }
+  return String(error);
+}
+
+function compactResultOf(compaction: EngineCompaction): BackendCompactResult {
+  const before = typeof compaction.beforeTokens === 'number' ? compaction.beforeTokens : undefined;
+  const after = typeof compaction.afterTokens === 'number' ? compaction.afterTokens : undefined;
+  const tokens = {
+    ...(before !== undefined ? { before } : {}),
+    ...(after !== undefined ? { after } : {}),
+  };
+  if (compaction.phase === 'done') return { ok: true, ...tokens };
+  return { ok: false, detail: compaction.error?.message || '上下文压缩失败', ...tokens };
+}
+
 // ───────────────────────── 通用委派后端 ─────────────────────────
 
 export class GenericDelegateBackend implements DelegateBackend {
@@ -751,9 +771,165 @@ export class GenericDelegateBackend implements DelegateBackend {
     return cached ? structuredClone(cached) : null;
   }
 
-  // TODO(第 2 部分): 接入 EngineSession 压缩能力与压缩结果识别。
-  async compact(_o: BackendCompactOptions): Promise<BackendCompactResult> {
-    return { ok: false, detail: '尚未实现' };
+  private compactSupport(): { ok: boolean; reason?: string } {
+    const cap = this.descriptor.capabilities.find((item) => item.id === 'compact');
+    if (cap && !cap.disabledReason) return { ok: true };
+    return { ok: false, reason: cap?.disabledReason ?? `${this.label} 不支持宿主压缩` };
+  }
+
+  /**
+   * 对空闲会话做一次按需压缩：恢复会话，调引擎 compact.start 并在事件流里等 compaction 终态。
+   * 超时 / 失败返回 ok:false，不抛错；用户取消时抛 BackendError('已取消')。
+   */
+  async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
+    if (o.signal.aborted) throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
+    const support = this.compactSupport();
+    if (!support.ok) return { ok: false, detail: support.reason };
+
+    let binding: Awaited<ReturnType<typeof resumeSession>> | undefined;
+    let stopped = false;
+    const onOuterAbort = () => {
+      stopped = true;
+      ac.abort();
+    };
+    const ac = new AbortController();
+    o.signal.addEventListener('abort', onOuterAbort, { once: true });
+    try {
+      try {
+        binding = await resumeSession(this.registry, o.sessionId, {
+          type: this.id,
+          ...(o.accountId ? { accountId: o.accountId } : {}),
+        }, 'delegate');
+      } catch (error) {
+        if (o.signal.aborted || stopped) {
+          throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
+        }
+        return { ok: false, detail: errorMessageOf(error) };
+      }
+      const { session, info } = binding;
+      const sid = info.sessionId;
+      const aid = info.account.accountId;
+      if (info.cwd !== o.cwd) return { ok: false, detail: '委派续接目录不一致' };
+      if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
+
+      const translator = new DelegateEventTranslator(info.model);
+      let contextWindow: number | null = null;
+      const iter = session.events({ epoch: info.epoch, seq: info.lastSeq }, { signal: ac.signal })[Symbol.asyncIterator]();
+      let invokeFailed = false;
+      let invokeFinished = false;
+      let invokeError: unknown;
+      const invP = session.invoke('compact', 'start', {
+        ...(o.instructions?.trim() ? { focus: o.instructions.trim() } : {}),
+      }).then(
+        () => { invokeFinished = true; },
+        (error: unknown) => {
+          invokeFinished = true;
+          invokeFailed = true;
+          invokeError = error;
+          ac.abort();
+        },
+      );
+
+      const handleEvent = (event: EngineEvent): BackendCompactResult | null => {
+        if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
+        switch (event.kind) {
+          case 'message': {
+            for (const update of translator.push(event.data as Json).updates) o.onUpdate?.(update);
+            return null;
+          }
+          case 'usage': {
+            const point = cachePointFromUsage(event.data);
+            if (point) o.onUsage?.(point, contextWindow);
+            return null;
+          }
+          case 'context':
+            contextWindow = event.data.windowTokens ?? null;
+            return null;
+          case 'notice':
+            if (event.data.level === 'warn') o.onWarn?.(event.data.message);
+            return null;
+          case 'snapshot': {
+            contextWindow = event.data.state.context?.windowTokens ?? contextWindow;
+            const compaction = event.data.state.compaction;
+            return compaction && compaction.phase !== 'running' ? compactResultOf(compaction) : null;
+          }
+          case 'compaction': {
+            if (event.data.phase === 'running') return null;
+            if (event.data.phase === 'done') {
+              o.onUpdate?.({
+                sessionUpdate: 'compact_boundary',
+                ...(event.data.trigger ? { trigger: event.data.trigger } : {}),
+                ...(typeof event.data.beforeTokens === 'number' ? { before: event.data.beforeTokens } : {}),
+                ...(typeof event.data.afterTokens === 'number' ? { after: event.data.afterTokens } : {}),
+              });
+            }
+            return compactResultOf(event.data);
+          }
+          case 'closed':
+            return { ok: false, detail: event.data.error?.message ?? '会话已关闭，压缩未完成' };
+          default:
+            return null;
+        }
+      };
+
+      try {
+        while (true) {
+          const nextP = iter.next();
+          let next: IteratorResult<EngineEvent>;
+          if (!invokeFinished) {
+            const first = await Promise.race([
+              nextP.then((value) => ({ source: 'event' as const, value })),
+              invP.then(() => ({ source: 'invoke' as const })),
+            ]);
+            if (first.source === 'invoke') {
+              if (invokeFailed) {
+                if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
+                return { ok: false, detail: errorMessageOf(invokeError) };
+              }
+              next = await nextP;
+            } else {
+              next = first.value;
+            }
+          } else {
+            if (invokeFailed) {
+              if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
+              return { ok: false, detail: errorMessageOf(invokeError) };
+            }
+            next = await nextP;
+          }
+          if (next.done) {
+            if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
+            if (invokeFailed) return { ok: false, detail: errorMessageOf(invokeError) };
+            return { ok: false, detail: '会话事件流已结束，压缩未完成' };
+          }
+          const result = handleEvent(next.value);
+          if (result) return result;
+        }
+      } catch (error) {
+        if (o.signal.aborted || stopped || (error instanceof BackendError && error.message === '已取消')) {
+          throw new BackendError('已取消', sid, aid);
+        }
+        if (invokeFailed) return { ok: false, detail: errorMessageOf(invokeError) };
+        if (error instanceof BackendError) throw error;
+        return { ok: false, detail: errorMessageOf(error) };
+      } finally {
+        ac.abort();
+        await iter.return?.().catch(() => {});
+      }
+    } catch (error) {
+      if (error instanceof BackendError) throw error;
+      if (o.signal.aborted || stopped) {
+        throw new BackendError('已取消', binding?.info.sessionId, binding?.info.account.accountId);
+      }
+      return { ok: false, detail: errorMessageOf(error) };
+    } finally {
+      o.signal.removeEventListener('abort', onOuterAbort);
+      if (binding) {
+        // 取消时驱动可能仍卡在 compact 上：关闭排在会话串行队列后面，不能等它拖住取消返回
+        if (stopped || o.signal.aborted) void binding.session.close().catch(() => {});
+        else await binding.session.close().catch(() => {});
+      }
+    }
   }
 
   private resourcesFor(o: BackendRunOptions): ResourcePolicy | undefined {

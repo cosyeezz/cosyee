@@ -1,0 +1,268 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { CachePoint } from '@cosyee/shared';
+import { BackendError, type BackendCompactOptions } from '../../delegate/backend.js';
+import { fault, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter } from '../contract.js';
+import { fakeAdapter } from '../runtime/fake-adapter.js';
+import { createHostTestRegistry } from '../runtime/testing.js';
+import { createDelegateBackends, type GenericDelegateBackend } from './delegateBackend.js';
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+type CompactHook = (
+  payload: { focus?: string },
+  emit: (event: DriverEvent) => void,
+  sessionId: string,
+) => Promise<void> | void;
+
+function setup(compact?: CompactHook, opts: { compactDisabledReason?: string; removeCompactCap?: boolean } = {}) {
+  const f = fakeAdapter('local', true);
+  const calls = {
+    starts: [] as DriverStart[],
+    compacts: [] as { focus?: string; sessionId: string }[],
+    closes: 0,
+  };
+  const capabilities = opts.removeCompactCap
+    ? f.adapter.capabilities.filter((item) => item.id !== 'compact')
+    : opts.compactDisabledReason
+      ? f.adapter.capabilities.map((item) =>
+          item.id === 'compact' ? { ...item, disabledReason: opts.compactDisabledReason } : item)
+      : f.adapter.capabilities;
+  const adapter: EngineAdapter = {
+    ...f.adapter,
+    capabilities,
+    async createDriver(ctx) {
+      const driver = await f.adapter.createDriver(ctx);
+      return {
+        ...driver,
+        async start(spec: DriverStart, emit: (event: DriverEvent) => void) {
+          calls.starts.push(spec);
+          const session = await driver.start(spec, emit);
+          const wrapped: DriverSession = {
+            ...session,
+            ...(compact
+              ? {
+                  async compact(payload: { focus?: string }) {
+                    calls.compacts.push({ ...(payload?.focus ? { focus: payload.focus } : {}), sessionId: spec.sessionId });
+                    await compact(payload ?? {}, emit, spec.sessionId);
+                  },
+                }
+              : {}),
+            async close(o) {
+              calls.closes++;
+              await session.close(o);
+            },
+          };
+          return wrapped;
+        },
+      };
+    },
+  };
+  const registry = createHostTestRegistry([adapter]);
+  const dir = createDelegateBackends(registry);
+  cleanups.push(async () => {
+    dir.dispose();
+    await registry.dispose();
+  });
+  return {
+    f,
+    registry,
+    dir,
+    calls,
+    async backend(): Promise<GenericDelegateBackend> {
+      const backend = await dir.get(f.type);
+      if (!backend) throw new Error('没有找到默认后端');
+      return backend;
+    },
+  };
+}
+
+async function newSession(backend: GenericDelegateBackend, f: ReturnType<typeof setup>['f']) {
+  let sessionId = '';
+  f.script([{ kind: 'text', text: '先建个会话' }, { kind: 'end' }]);
+  const result = await backend.run({
+    cwd: f.cwd,
+    prompt: '建会话',
+    signal: new AbortController().signal,
+    onSession: (id) => { sessionId = id; },
+  });
+  expect(sessionId).toBeTruthy();
+  return { sessionId, accountId: result.accountId! };
+}
+
+function compactOptions(
+  f: ReturnType<typeof setup>['f'],
+  sessionId: string,
+  accountId: string,
+  signal: AbortSignal,
+  overrides: Partial<BackendCompactOptions> = {},
+): BackendCompactOptions {
+  return { cwd: f.cwd, sessionId, accountId, signal, ...overrides };
+}
+
+function tick(ms = 10) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(check: () => boolean, ms = 1000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return;
+    await tick(2);
+  }
+  throw new Error('等待超时');
+}
+
+describe('GenericDelegateBackend compact', () => {
+  it('恢复空闲会话、调 compact.start、转发更新/用量/告警并返回压缩前后 token', async () => {
+    let seenFocus: string | undefined;
+    let seenSessionId = '';
+    const ctx = setup((payload, emit, sessionId) => {
+      seenFocus = payload.focus;
+      seenSessionId = sessionId;
+      emit({ kind: 'context', data: { usedTokens: 2000, windowTokens: 128000, percent: 1.56, estimated: false, asOf: 1 } });
+      emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual', beforeTokens: 2000 } });
+      emit({ kind: 'notice', data: { level: 'warn', code: 'compact', message: '压缩进度提示' } });
+      emit({ kind: 'usage', data: {
+        requestId: 'cmp-1', at: 10, scope: 'compaction', model: 'one',
+        input: 100, output: 20, cacheRead: 50, cacheWrite: 10,
+        amounts: [{ unit: 'credit', value: 2 }],
+      } });
+      emit({ kind: 'message', data: { type: 'assistant', message: {
+        model: 'one', role: 'assistant', content: [{ type: 'text', text: '压缩摘要' }],
+      } } });
+      emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual', beforeTokens: 2000, afterTokens: 320 } });
+    });
+    const { f, calls } = ctx;
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, f);
+
+    const updates: unknown[] = [];
+    const usages: { point: CachePoint; window: number | null }[] = [];
+    const warns: string[] = [];
+    const result = await backend.compact(compactOptions(f, sessionId, accountId, new AbortController().signal, {
+      instructions: '保留进度与路径',
+      onUpdate: (u) => { updates.push(u); },
+      onUsage: (point, window) => { usages.push({ point, window }); },
+      onWarn: (message) => { warns.push(message); },
+    }));
+
+    expect(result).toEqual({ ok: true, before: 2000, after: 320 });
+    expect(seenFocus).toBe('保留进度与路径');
+    expect(seenSessionId).toBe(sessionId);
+    expect(calls.compacts).toEqual([{ focus: '保留进度与路径', sessionId }]);
+    expect(warns).toEqual(['压缩进度提示']);
+    expect(usages).toEqual([{
+      point: {
+        id: 'cmp-1', turn: 0, input: 100, output: 20, create: 10, read: 50, rate: 31.25,
+        at: 10, model: 'one', credits: 2,
+      },
+      window: 128000,
+    }]);
+    expect(updates).toContainEqual(expect.objectContaining({ sessionUpdate: 'agent_message_chunk' }));
+    expect(updates).toContainEqual(expect.objectContaining({
+      sessionUpdate: 'compact_boundary', trigger: 'manual', before: 2000, after: 320,
+    }));
+    expect(calls.closes).toBeGreaterThanOrEqual(1);
+
+    // 压缩后会话仍可续接
+    f.script([{ kind: 'text', text: '压缩后继续' }, { kind: 'end' }]);
+    const resumed = await backend.run({ cwd: f.cwd, prompt: '继续', sessionId, signal: new AbortController().signal });
+    expect(resumed).toMatchObject({ response: '压缩后继续', sessionId, accountId });
+  });
+
+  it('instructions 为空时不带 focus；compaction failed 返回 ok:false 与 detail', async () => {
+    const ctx = setup((payload, emit) => {
+      expect(payload).toEqual({});
+      emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual', beforeTokens: 900 } });
+      emit({ kind: 'compaction', data: {
+        phase: 'failed', trigger: 'manual', beforeTokens: 900, afterTokens: null,
+        error: fault('INTERNAL', '摘要生成失败', { retryable: false }).error,
+      } });
+    });
+    const { f } = ctx;
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, f);
+    const result = await backend.compact(compactOptions(f, sessionId, accountId, new AbortController().signal));
+    expect(result).toEqual({ ok: false, detail: '摘要生成失败', before: 900 });
+  });
+
+  it('未声明 compact 或声明 disabledReason 时不调用引擎，直接返回 ok:false', async () => {
+    const without = setup(undefined, { removeCompactCap: true });
+    const backend1 = await without.backend();
+    const s1 = await newSession(backend1, without.f);
+    expect(await backend1.compact(compactOptions(without.f, s1.sessionId, s1.accountId, new AbortController().signal)))
+      .toEqual({ ok: false, detail: '模拟驱动 不支持宿主压缩' });
+    expect(without.calls.compacts).toHaveLength(0);
+
+    const disabled = setup(undefined, { compactDisabledReason: '当前版本过低' });
+    const backend2 = await disabled.backend();
+    const s2 = await newSession(backend2, disabled.f);
+    expect(await backend2.compact(compactOptions(disabled.f, s2.sessionId, s2.accountId, new AbortController().signal)))
+      .toEqual({ ok: false, detail: '当前版本过低' });
+    expect(disabled.calls.compacts).toHaveLength(0);
+  });
+
+  it('cwd 不一致、会话不存在、invoke 立即失败都返回 ok:false，不挂起', async () => {
+    const mismatched = setup((_payload, emit) => {
+      emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual' } });
+    });
+    const backend1 = await mismatched.backend();
+    const s1 = await newSession(backend1, mismatched.f);
+    expect(await backend1.compact(compactOptions(mismatched.f, s1.sessionId, s1.accountId,
+      new AbortController().signal, { cwd: mismatched.f.cwd + '-other' })))
+      .toEqual({ ok: false, detail: '委派续接目录不一致' });
+    expect(mismatched.calls.compacts).toHaveLength(0);
+
+    const missing = await backend1.compact(compactOptions(mismatched.f, 'missing-session', s1.accountId,
+      new AbortController().signal));
+    expect(missing.ok).toBe(false);
+    expect(missing.detail).toBeTruthy();
+
+    const rejecting = setup(() => {
+      throw fault('UNSUPPORTED', '引擎拒绝压缩');
+    });
+    const backend2 = await rejecting.backend();
+    const s2 = await newSession(backend2, rejecting.f);
+    const failed = await backend2.compact(compactOptions(rejecting.f, s2.sessionId, s2.accountId,
+      new AbortController().signal));
+    expect(failed).toEqual({ ok: false, detail: '引擎拒绝压缩' });
+  });
+
+  it('已取消或压缩中 abort 抛 BackendError 已取消，并清理会话与监听', async () => {
+    let entered!: () => void;
+    const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const ctx = setup(async (_payload, emit) => {
+      emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual' } });
+      entered();
+      await held;
+      emit({ kind: 'compaction', data: { phase: 'done', trigger: 'manual' } });
+    });
+    const { f } = ctx;
+    const backend = await ctx.backend();
+    const { sessionId, accountId } = await newSession(backend, f);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preError = await backend.compact(compactOptions(f, sessionId, accountId, preAborted.signal))
+      .catch((error) => error);
+    expect(preError).toBeInstanceOf(BackendError);
+    expect((preError as BackendError).message).toBe('已取消');
+
+    const ac = new AbortController();
+    const pending = backend.compact(compactOptions(f, sessionId, accountId, ac.signal));
+    await enteredP;
+    ac.abort();
+    const error = await pending.catch((e) => e);
+    expect(error).toBeInstanceOf(BackendError);
+    expect((error as BackendError).message).toBe('已取消');
+    expect((error as BackendError).sessionId).toBe(sessionId);
+    expect((error as BackendError).accountId).toBe(accountId);
+    release();
+    await waitFor(() => ctx.calls.closes >= 2);
+  });
+});
