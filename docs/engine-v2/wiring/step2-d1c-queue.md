@@ -2,6 +2,8 @@
 
 ## 切换包接法
 
+以下按 `a084b0d7` 已提交的桥说明接法。共享树在制版会等订阅初始化完成后通知，具体时点见文末补证。
+
 `server/src/engine/consumers/bridge.ts:32–33,267,543–545` 提供可选的 `BridgeOptions.onSubscribe(main, signal)`。页面发来指向本机的合法 `subscribe`，`observe` 返回时该订阅仍有效，`attachMain` 挂好观察者并启动事件转发后即调用钩子，无需等待浏览器确认。支持初始快照、重连游标正好在当前水位和增量重放。草稿空快照、发送者自动挂接、镜像订阅、单独 `resume` / `observe` 和未注入钩子的桥都保持原行为。传入 `queue.onSubscribe` 即可，桥不会等待检查完成。
 
 沿用 `step2-d1c.md` 的装配顺序，先完成迁移和调度器启动。每个本机库只建一份 `RecoveredQueue`，所有页面共用。以下代码放在 `server/src/engine/host/` 的切换装配处，`host` 是已有 `MainRuntimeOptions`，`socket` 是原桥配置。
@@ -25,7 +27,7 @@ const options: MainRuntimeOptions = {
 const runtime = new MainRuntime(options);
 try {
   await runtime.start();
-  queue = new RecoveredQueue(runtime.mains, options);
+  queue = new RecoveredQueue(runtime.mains, { ...options, shutdownGraceMs: 1_000 });
   bridge = new EngineSocketBridge(runtime.mains, { ...socket, onSubscribe: queue.onSubscribe });
 } catch (error) {
   await runtime.dispose();
@@ -35,7 +37,7 @@ try {
 
 - 等 `runtime.start()` 完成才构造队列钩子。此时可选的借号压缩恢复已结束、到期轮询已登记，Recovery 已为普通中断轮排期并消费 waiting 等保留状态的旧 inflight。接好桥后才开放外部投递。宿主对同一连接使用 `bridge.addClient`、`bridge.handle`、`bridge.removeClient`。保持旧 Manager 与新层对同一会话的投递权互斥。
 - `canResume(record)` 核验目录确实存在、当前引擎及配置可用。`record.model === ''` 表示没有显式指定模型，宿主按驱动的默认能力判定能否交付，不能仅按模型字符串是否非空来判定。复用同一宿主的全局和单会话 `holding`、`draining`、`shuttingDown`，以及注入 MainRuntime 的 `driverOf`、`hasBackground`、`hasRunningDelegateJobs`、`isHostCompacting` 和 `isQuotaCompactActive`。可投递性不能仅凭会话存在判定。
-- 关闭或装配失败时 `await runtime.dispose()`。原 `host.stopDelivery` 仍须同步撤下实际入口。桥撤销订阅信号，队列钩子同步停止接收，等待已进入的检查和 `resumeQueue`，再由 MainRuntime 依约释放观察者、注册中心和库。页面无需等待驱动启动。这里没有修改生产入口。
+- 关闭或装配失败时 `await runtime.dispose()`。原 `host.stopDelivery` 仍须同步撤下实际入口。桥撤销订阅信号，队列钩子同步停止接收。`shutdownGraceMs` 只限制本钩子等待宿主检查和上报的时间，已进入 `Session.resumeQueue` 的命令必须等到结束。MainRuntime 随后依约释放观察者、注册中心和库。页面无需等待驱动启动。这里没有修改生产入口。
 
 ## 归属与时点
 
@@ -46,16 +48,30 @@ try {
 | 非保留的旧 inflight、原输入 | 归 Recovery，错峰和异步检查期间都不抢。其续接说明和原队列仍合并为一次 prompt。旧标记已消失时，同 id 新会话不继承旧占用 |
 | 无 inflight 的普通冷队列 | 无需 waiting。仍须通过同样的宿主和运行时检查 |
 
-`MainSession` 已在观察事件，页面重订阅不会创建新的主观察者。按当前 MainSession 对象合并并发检查，前一个页面断开时还有另一个有效订阅就继续。成功、拒绝和异常都会移除临时取消监听并释放在途项。没有新增轮询、定时器或逐帧数据库读取。
+`MainSession` 已在观察事件，页面重订阅不会创建新的主观察者。只合并同一 MainSession 上仍可投递的检查。前一个页面断开时还有另一个有效订阅就继续。决定不投时立即撤下登记并释放取消监听，后续显式订阅按当时状态重新检查。没有新增轮询、常驻计时器或逐帧数据库读取。
 
 ## 接管检查和失败出口
 
-- `host/recoveredQueue.ts:19–53` 在 Recovery 扫描结束后额外读取一次剩余 inflight，记录会话和回合编号。订阅只对命中的旧回合做 `hasInflight` 点查。空队列、外库和已中止的订阅直接返回。重复订阅共用同一个 Promise，每个有效页面贡献一次取消监听。最后一个页面离开会使检查失败。连接断开须调用 `removeClient`，单会话退出用 `unsubscribe`。
-- `host/recoveredQueue.ts:56–101` 在订阅回调中固定主观察者、会话记录、队列对象、上一轮、模型和停止记录。只允许本机持久 chat，须有账号、目录和有效的模型字段（允许缺省空串），整队每条都为 pending 或未设 state，任何位置带 heldReason 都保留整队。停机、暂停、排空、待答、忙碌、后台、委派、压缩、已有普通热驱动、已开完新轮、停止记录带 error、retrying、compacting、quotaCompact 或账号与目录不符时均不接管。
+- `host/recoveredQueue.ts:32–73,151–155` 在 Recovery 扫描结束后额外读取一次剩余 inflight，记录会话和回合编号。订阅只对命中的旧回合做 `hasInflight` 点查。空队列、外库和已中止的订阅直接返回。仍在检查时重复订阅共用同一个 Promise，每个有效页面贡献一次取消监听。复核时无人订阅则不投。连接断开须调用 `removeClient`，单会话退出用 `unsubscribe`。
+- `host/recoveredQueue.ts:99–126,143–161` 在订阅回调中固定主观察者、会话记录、队列对象、上一轮、模型和停止记录。只允许本机持久 chat，须有账号、目录和有效的模型字段（允许缺省空串），整队每条都为 pending 或未设 state，任何位置带 heldReason 都保留整队。停机、暂停、排空、待答、忙碌、后台、委派、压缩、已有普通热驱动、已开完新轮、停止记录带 error、retrying、compacting、quotaCompact 或账号与目录不符时均不接管。
 - 仅在本次检查的副本里把 queue 置空，复用 `consumers/idle.ts:14–20` 其余条件。保持 `MainSession.retryIdle()`、轮询和手动重试的原判空规则。通过宿主 `canResume` 和引擎账号检查后各复核一次。在途的停止记录既核对观察者对象也核对磁盘内容，能拦截同值重写和未广播的改期。当前会话须仍在注册中心，绑定、创建时间、目录、用途和模型须与库中一致。
-- `host/recoveredQueue.ts:102–108` 使用 d1C 提供的本机 `Session.resumeQueue(allowed)`。回调同步复用同一套检查。串行排到时先核验，启动完成后在调用驱动 `prompt` 前再次核验，并检查出口。已撤销的订阅、换号、旧队列、旧代句柄都不能授权投递。驱动接受 prompt 后无法撤回。后续输入归运行时推进，未逐条重新要求页面在线。
-- `runtime/session.ts:478–499` 只取原队首，启动期间先阻止自主回合结束触发的自动发送。重检失败仍保留队列。Q 用 `WeakMap` 按原条目记账号，只让本次启动的驱动和同一批尚未确认的原输入在原账号继续。新订阅可以复用已启动的驱动。普通主动输入仍由 `Session.submit` 更新队列并调度，匹配 `turn.start` 后再出队，见 `runtime/session.ts:196–209,233–242,514–554`。不要给同一订阅另接 `warm()` 或第二个接管器。
-- `canResume` 返回 false 时保留队列，等待下次有效订阅。检查、启动和首条拒收异常由 `onError(id, error)` 接收，缺省或上报本身异常时回退到 warn。仅忽略已被注册中心撤销的旧句柄报出的 SESSION_CLOSED。首条已确认后下一条被拒，运行时发布 `notice`，宿主在 `optionsFor(info).onEvent` 接收，见 `runtime/session.ts:444–451` 和 `consumers/main.ts:149`。该事件没有新增网页错误帧。重订阅只尝试未确认的剩余输入。没有新增自动重试循环。
+- `host/recoveredQueue.ts:127–141` 使用 d1C 提供的本机 `Session.resumeQueue(allowed)`。回调同步复用同一套检查。串行排到时先核验，启动完成后在调用驱动 `prompt` 前再次核验，并检查出口。已撤销的订阅、换号、旧队列、旧代句柄都不能授权投递。驱动接受 prompt 后无法撤回。后续输入归运行时推进，未逐条重新要求页面在线。
+- `runtime/session.ts:580–601` 只取原队首，启动期间先阻止自主回合结束触发的自动发送。重检失败仍保留队列。Q 用 `WeakMap` 按原条目记账号，只让本次启动的驱动和同一批尚未确认的原输入在原账号继续。新订阅可以复用已启动的驱动。普通主动输入仍由 `Session.submit` 更新队列并调度，匹配 `turn.start` 后再出队，见 `runtime/session.ts:199–229,616–658`。不要给同一订阅另接 `warm()` 或第二个接管器。
+- `canResume` 返回 false 时保留队列，等待下次有效订阅。检查、启动和首条拒收异常由 `onError(id, error)` 接收，上报缺省、异常或超过关停宽限时用 `console.warn` 记录原始错误。过期后才返回的实际交付失败直接告警。仅忽略已被注册中心撤销的旧句柄报出的 `SESSION_CLOSED`。首条已确认后下一条被拒，运行时发布 `notice`，宿主在 `optionsFor(info).onEvent` 接收，见 `runtime/session.ts:546–553` 和 `consumers/main.ts:149`。该事件没有新增网页错误帧。重订阅只尝试未确认的剩余输入。没有新增自动重试循环。
+
+## 重订交错与关停
+
+`host/recoveredQueue.ts:37–97,127–161` 把可供新订阅加入的检查 `delivering`、关闭必须等待的 Promise `running` 和可以放弃的回调 `waiting` 分开管理。
+
+1. A 通过真实桥订阅，进入 `canResume`。若 A 退出后 B 在检查返回前挂好，B 加入同一个 Promise，放行后只检查一次。仍无人时原队列和 waiting 留存。
+2. 若先撤销 A，再让旧检查返回，并在同一轮发起 B 的 `subscribe`，旧检查决定不投的微任务先于 B 的 `attachMain`。`53792076` 留到外层 `finally` 才删除登记，B 因此拿到失效的 Promise。现在检查否决、抛错或复核不通过时立即撤下。`resumeQueue` 的 `allowed` 返回 false 或出口检查抛错时也立即撤下。B 复核一次，随后重叠的 C 只加入 B。旧清理须同时匹配 MainSession 和该次登记对象。
+3. 错误上报前已撤下旧登记，`onError` 内新发的订阅可以独立检查。旧上报仍计入关闭等待。无新订阅时，明确否决或失败不会自行重试。旧任务的完成只清理自己的 Promise。
+
+`host/recoveredQueue.ts:9–20,75–97,164–185` 的 `shutdownGraceMs` 按毫秒注入。直接依赖没有可复用的停机期限。本包默认给短时本机目录、账号查询和错误上报共 1,000 ms 的清退时间，宿主可以按自己的关停预算调短。该值是本包选取的默认值，不代表驱动启动上限。只有存在在途工作且首次调用 `dispose()` 时才创建一个计时器，所有会话及后续上报共用剩余时间，提前完成就撤销。无任务时分配 0 个。
+
+- 期限内照常等 `canResume`、本钩子调用的 `engine.account` 和 `onError`。关停后复核不得继续投递。期限届满，解除三类回调对本钩子的引用，结束本地等待。原 Promise 已装好成功和失败处理，迟到的两种结果均不再触发本钩子的读库、发送、清理或二次上报。放弃只读检查本身不告警，放弃上报则记录原始错误一次。外部回调内部已经启动的工作没有取消参数，仍须由提供方管理。
+- 进入真实 `Session.resumeQueue` 前已从可放弃集合移除。`runtime/session.ts:99–106,447–508,519–544,581–601,781–799` 中的串行等待、`gate.enter`、启动内部的账号和驱动查询、资源解析、挂载、`driver.start`、`live.prompt` 和驱动关闭仍可能阻塞。即使已收到 `turn.start` 并出队，也必须等 prompt 返回。后续需要运行时提供可取消的启动和交付接口，并区分已确认与未确认队首。不能靠提前关库结束这些操作。
+- `host/mainRuntime.ts:251–267` 还会等待宿主自己的 `stopDelivery`、poller、Recovery 和启动任务。`consumers/recovery.ts:84,99–104` 的等待仍由该包负责。本宽限不保证 `MainRuntime.dispose()` 在固定时间内返回。
 
 ## 旧实现核对
 
@@ -68,11 +84,11 @@ try {
 | 6150–6174 | 旧队列取出所有非 started 项，含 held，先移除再逐项发，异常时写回余项并发错误帧。Q 遵照本包要求保留含 held 或 heldReason 的整队，只让引擎在开轮时确认交付，原消息编号、来源、内容和文件均保留 |
 | 5998–6007、6129 | 旧版未知引擎写 interrupted 并标未读。Q 沿用新层观察、校验和异常出口，不新增停止记录或未读写入 |
 
-旧 `manager.ts:6143` 在残留队列交付时允许配置缺省，旧默认是 sonnet 和 medium。普通启动续接在 `6205–6208` 另有配置要求。新层常规 open 在 `runtime/engine.ts:153–159` 选择模型，认领原生会话时 `contract.ts:226–235` 的 model 可选，`runtime/index.ts:258–264` 将未指定值存为 `''`。`runtime/store.ts:12–19` 的持久字段须为字符串。Q 允许空串，仍拒绝缺字段或纯空白，仍核验宿主许可及模型是否改变。由 `runtime/session.ts:393` 传 undefined 给当前驱动，未写入固定模型。普通中断续接的 `consumers/recovery.ts:84` 未改动。
+旧 `manager.ts:6143` 在残留队列交付时允许配置缺省，旧默认是 sonnet 和 medium。普通启动续接在 `6205–6208` 另有配置要求。新层常规 open 在 `runtime/engine.ts:153–159` 选择模型，认领原生会话时 `contract.ts:226–235` 的 model 可选，`runtime/index.ts:258–264` 将未指定值存为 `''`。`runtime/store.ts:12–19` 的持久字段须为字符串。Q 允许空串，仍拒绝缺字段或纯空白，仍核验宿主许可及模型是否改变。由 `runtime/session.ts:493` 传 undefined 给当前驱动，未写入固定模型。普通中断续接的 `consumers/recovery.ts:84` 未改动。
 
-另见 `server/src/engine/contract.ts:161–162` 的 `warm` 注释。具体实现 `runtime/session.ts:410,453–460` 在已有队列时会推进输入，无法传入取消判断。该差异留给第 2 步统一处理。
+另见 `server/src/engine/contract.ts:161–162` 的 `warm` 注释。具体实现 `runtime/session.ts:510,555–562` 在已有队列时会推进输入，无法传入取消判断。该差异留给第 2 步统一处理。
 
-## 定向验证
+## 首版定向验证（53792076）
 
 路径相对 `server/src/engine/`，新增用例均在 `host/recoveredQueue.test.ts`。测试只使用脚本驱动、内存客户端和可触发的调度任务，没有连接真实服务、浏览器或模型。
 
@@ -146,7 +162,7 @@ D 组用 `node serial.mjs F:/Cosyee-engine model.json 起号 止号`，按 1–4
 
 ## 隔离变异记录（缺省模型修正前）
 
-M 组保留原始 85 项结果、原文件行号和散列。对照当前文件时，Q 原 66 行及以后加 2，原模型条件改在 Q67。T 原 53–360 行加 1，原 361 行及以后加 20。B 未改。
+M 组保留原始 85 项结果、原文件行号和散列。对照 `53792076` 的文件时，Q 原 66 行及以后加 2，原模型条件改在 Q67。T 原 53–360 行加 1，原 361 行及以后加 20。B 未改。
 
 B 为 `server/src/engine/consumers/bridge.ts`，Q 为 `server/src/engine/host/recoveredQueue.ts`，T 为 `server/src/engine/host/recoveredQueue.test.ts`。下表以字母加行号定位。验证只运行 T，每次完整执行 101 项。
 
@@ -248,18 +264,18 @@ M71 直接还原为 warm，触发 22 项断言失败，其中换号、最后一�
 | M84 | Q103 | 误拦拒收后原批次的剩余输入 | T131 | 2 | 6194a4345495 | 2055 / 2767 |
 | M85 | Q102 | 串行及启动后不再听从宿主检查 | T680、761 | 17 | 596023f38f29 | 2286 / 2249 |
 
-## 开放订阅与实测事件顺序
+## 开放订阅与实测事件顺序（5a9f01f3）
 
 换号修复 `5a9f01f3` 提供了带投递前检查的本机入口。切换宿主须在 `await runtime.start()` 完成、共享的队列钩子和桥都装好之后，再向连接分发订阅。启动过程中收到的请求应由宿主挡在入口外。关停时先同步撤下入口，避免旧连接在 `dispose` 之后再进入 `handle`。本包没有修改 `server.ts`、`http.ts`、旧 Manager 或启动链。未注入钩子的生产路径没有因此开始交付冷队列。
 
 1. 本机连接 A 调用 `bridge.addClient(client)`，再调用 `bridge.handle(client, { t: 'subscribe', sessionId })`。同连接上相同机器、相同会话的旧订阅先撤销。`observe` 返回后核对订阅仍是当前实例，先挂 `main.watch`，再启动事件转发，最后将本次信号交给 `onSubscribe`。桥不会等页面收到快照才检查队列。实测首次 `canResume` 早于 A 收到 `stop(waiting)` 和两条输入的 `queue` 帧。见 `consumers/bridge.ts:217–225,256–268,517–545,608–629`。
 2. 驱动启动被闸门阻塞时，B 也订阅，收到两条输入的快照。对 A 调用 `removeClient` 后，A 的信号中止。B 仍订阅时，放行启动后只有一次宿主检查、一次启动。先后只交付 `old-1` 和 `old-2` 各一次，系统消息 0。
 3. 另一次在放行前对 B 再发 `{ t: 'unsubscribe', sessionId }`。两个信号均已中止，启动返回时复核拒绝投递。再轮询一次仍为 0，waiting 和两条输入均保留。B 再次显式订阅后重新检查，复用同一驱动，再次收到两条输入的快照，然后按原顺序交付。若改为主动发送，更新队列会解除 `queueHeld`，按 `old-1 → old-2 → new` 交付。见 `host/recoveredQueue.test.ts:708–761,828–850`。
-4. 两种交付中，通过 `optionsFor(info).onEvent` 记录开轮、队列、消息和结束四类事件，每轮依次为 `turn.start → queue → message → turn.end`。第一轮的 `turn.start` 处理清除 waiting 并广播空 stop，B 的队列从两条变为仅 `old-2`，再变为空。两轮后内存和库中队列、stop、inflight 均空。驱动调用与异步观察者回调没有统一时序，不能据观察者尚未收到上一轮的 `turn.end` 判定驱动提前投递。见 `consumers/main.ts:120–149,202–213` 和 `runtime/session.ts:196–210,218–244`。
+4. 两种交付中，通过 `optionsFor(info).onEvent` 记录开轮、队列、消息和结束四类事件，每轮依次为 `turn.start → queue → message → turn.end`。第一轮的 `turn.start` 处理清除 waiting 并广播空 stop，B 的队列从两条变为仅 `old-2`，再变为空。两轮后内存和库中队列、stop、inflight 均空。驱动调用与异步观察者回调没有统一时序，不能据观察者尚未收到上一轮的 `turn.end` 判定驱动提前投递。见 `5a9f01f3` 的 `consumers/main.ts:120–149,202–213` 和 `runtime/session.ts:196–210,218–244`。
 
 补充观察使用 `5a9f01f3` 的独立物理副本。由 `e26f3a00` 补齐该提交 10 个文件，逐一核对 3,042 个 Git 文件后只叠加本包四文件，依赖无链接。单独的临时用例取本包测试 1–139 和 645–668 行夹具，记录订阅信号、驱动请求、主观察者和 B 的帧，断言两条路径的回合事件、队列顺序、宿主检查次数及全退后的零投递和驱动复用。使用文件 SQLite 关库重开、真实 MainRuntime、桥和 Session，客户端为内存对象，驱动受控。未开放网络端口或启动生产服务。以副本 Vitest 执行 `run --root <观察目录> --config <副本>/server/vitest.config.ts --no-cache <观察目录>/order.test.ts --maxWorkers=1 --minWorkers=1`，2/2 通过，1.24 s，外层 2,657 ms。这两项独立于共享全量。
 
-## 独占窗口自测
+## 首版独占窗口自测（53792076）
 
 在 `engine-v2` 共享工作树、HEAD `5a9f01f3` 上执行。两个命令各用独立临时 HOME、用户配置、缓存、TEMP 和 COSYEE_HOME，COSYEE_PORT=0，禁用定价及上游抓取。执行前核对本包四文件 SHA256 与并行阶段记录一致，沿用当时的定向和变异数据。
 
@@ -268,4 +284,191 @@ node F:/Cosyee-engine/node_modules/vitest/vitest.mjs run --root F:/Cosyee-engine
 node F:/Cosyee-engine/node_modules/typescript/bin/tsc -p F:/Cosyee-engine/server/tsconfig.json --pretty false
 ```
 
-共享首轮 engine 106 个文件通过，2,304 项通过，既有 7 项跳过，失败 0。耗时 55.74 s，外层 56,379 ms，含本包 105 项。跳过项为 conformance/capabilities 3、conformance/skip-cleanup 2、Claude 1、ACP 1。server tsc 无诊断，退出码 0，外层 23,482 ms。共享结果包含其他在制包。独立副本只用于上述补充观察，未重复执行全量或 tsc。本包自测通过，待独立复验。
+共享首轮 engine 106 个文件通过，2,304 项通过，既有 7 项跳过，失败 0。耗时 55.74 s，外层 56,379 ms，含本包 105 项。跳过项为 conformance/capabilities 3、conformance/skip-cleanup 2、Claude 1、ACP 1。server tsc 无诊断，退出码 0，外层 23,482 ms。共享结果包含其他在制包。独立副本只用于上述补充观察，未重复执行全量或 tsc。该轮自测通过。随后独立复验发现重订漏投，下文单列修复与补证。
+
+## 重订与关停修复的定向验证
+
+本轮从已提交的 `53792076` 建物理副本，经 `8fd75e48`、`3b4af180`、`c49054b2` 同步到 `7e37db81`。逐项核验 Git 对象，只叠加本包 Q、T 和本文。最终基线 3,052 个受控文件，36,041 个物理依赖文件，未跟随工作区链接，`@cosyee/shared` 取已提交的实体副本。没有带入并行在制源码。Windows、Node 24.22.3、Vitest 2.1.9，每次运行各用独立 HOME、用户配置、TEMP、COSYEE_HOME、COSYEE_PORT=0，npm 离线。订阅经公开 `bridge.handle` 进入，使用内存客户端、真实 MainRuntime、Session 和受控假驱动，未开放生产订阅。
+
+| T129 行号 | 业务证据 |
+|---|---|
+| 989–1057、1436–1468 | 文件 SQLite 关库重开。最后一端退出、宿主拒绝、宿主 Promise 拒绝、暂停后恢复均有同轮重订。新的有效订阅得到不同 Promise，合计两次检查。新检查挂起时再次订阅仍只用该次检查。若新订阅早于旧结果到达，总共一次检查 |
+| 1223–1307、1401–1434 | 同一观察者的旧清理、同号重建后旧句柄的 SESSION_CLOSED、驱动就绪时全退或出口抛错、上报内重订及上报长期未完成。新检查不被旧清理删除，交付仅 old-1 → old-2 各一次，系统 0。原拒绝和失败不自转仍见 492–518，无人不投见 708–761 |
+| 1066–1165 | 三类挂起各配迟到成功和失败。假时钟 39 ms 时未关库，40 ms 时关库一次。桥信号监听、任务、可放弃回调、计时器均清零。迟到结果没有再次查库、核对实例、操作登记、上报或发送。两会话两次关闭只用一个期限，短检查仍等返回 |
+| 1167–1221、1345–1379 | 分别挂起 driver.start、尚未开轮的 prompt、已开轮但尚未返回的 prompt。并发调用 Session.close、队列与运行时 dispose，80 ms 时后两者和 close 均未完成，库仍开着。放行后关库一次，三组驱动请求计数分别为 0、0、1。另测超期后 prompt 拒收，告警保留原错误 |
+| 1309–1343、1381–1434 | 默认期限内 900 ms 才失败，仍调用 onError，999 ms 不关库，1,000 ms 释放并告警。无任务零计时。上报异常或放弃后迟到拒绝只记录一次原错误 |
+
+以下 `<副本>` 为物理副本 repo 的绝对路径，`<引擎>` 为其 `server/src/engine`，`<源树>` 为 `F:/Cosyee-engine`，临时脚本均在副本外。npm 使用随 Node 安装的 npm-cli.js。
+
+```text
+npm --prefix <副本> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 <引擎>/host/recoveredQueue.test.ts -t "接手交错|关停宽限"
+node before.mjs <副本> <源树>
+npm --prefix <副本> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 <引擎>/host/recoveredQueue.test.ts <引擎>/consumers/bridge.test.ts <引擎>/host/mainRuntime.test.ts <引擎>/runtime/session.resumeQueue.test.ts <引擎>/consumers/recovery.test.ts <引擎>/consumers/main.test.ts <引擎>/consumers/retryPoller.test.ts <引擎>/consumers/idle.test.ts
+npm --prefix <副本> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 <引擎>/host/recoveredQueue.test.ts <引擎>/runtime/session.resumeQueue.test.ts
+```
+
+- 修复前 `53792076` 的首批 15 项，4 通过、11 失败，1.55 s，外层 2,650 ms。三种重订漏投，上报内重订未重检，六种长挂到期仍未关库，多会话没有共享期限。最初错误使用固定入库时间的结果排除，改用实际文件快照后计数。另将原版 Q 单独载入最终暂停用例，预期两次检查实际一次，2,008 ms，外层 3,053 ms。
+- 修复过程中投前出口抛错时仍可能漏掉 idle 触发的重订，补上同一处撤销后通过。`3b4af180` 副本最终新增 24/24，3.39 s，外层 4,718 ms。`c49054b2` 副本八文件 304/304，10.53 s，外层 12,441 ms，其中 Q 129/129，原 105 项均保留。
+- `7e37db81` 更新了 Session 的开轮确认和失败处理。同步该提交后，针对受影响的 Q 和 session.resumeQueue 两文件验证，129 + 24 = 153 项全部通过，4.28 s，外层 5,336 ms。上文接管与关停的运行时行号对应此提交。保留八文件、变异和性能的实测基线。本轮未执行 engine 全量或 server tsc。
+
+### 同机对照
+
+目标是保留空队列的直接返回、明确否决时零交付和有效冷队列的顺序交付，让只读回调不再无限延长关停。运行 `node measure.mjs <副本> <源树>`，使用 `c49054b2` 副本和同一测试夹具。A 在内存加载 `53792076` 的 Q，B 加载本轮 Q。一个 fork，按 ABBA BAAB 顺序，每轮预热一次后测七次，每版本每项 28 个样本。总耗时 27,199 ms。下表单位为毫秒，依次为中位数、P95 和范围。
+
+| 负载 | A 修复前 | B 修复后 |
+|---|---:|---:|
+| 空队列同端重订 1,000 次，宿主检查和请求均 0 | 37.366 / 50.114 / 28.461–53.835 | 43.213 / 59.959 / 31.006–64.509 |
+| 明确否决 100 次，每次等检查退出，保留两条原输入 | 15.193 / 24.103 / 11.562–24.400 | 15.917 / 26.797 / 10.762–28.582 |
+| 文件重启后订阅、交付两条和三轮 poll | 3.553 / 5.325 / 3.019–6.240 | 3.982 / 7.718 / 2.991–8.922 |
+| canResume 约 120 ms 后返回，注入 40 ms 宽限，从调用关停计至运行时释放 | 129.275 / 135.231 / 120.561–135.724 | 47.285 / 54.414 / 40.555–54.593 |
+
+前三组的中位数均上升，空队列每千次多 5.847 ms。文件组排除建库、关库重启和 runtime.start。其余组使用内存 SQLite。关停组两版均等迟到结果后再开始下一样本，计时只到 dispose 完成。真实计时受事件循环调度影响，40 ms 是触发宽限的参数。未测真实网络、驱动、长期内存、大队列或系统并发负载，未推断整体吞吐或所有关闭路径的最坏耗时。
+
+### 交错与关停的隔离变异
+
+Q 为 `server/src/engine/host/recoveredQueue.ts`，T128 和 T129 均为 `server/src/engine/host/recoveredQueue.test.ts`，后缀表示当时的用例数。每行采用该版本的断言行号。变异 C1–C34、C36–C39 在 `3b4af180` 副本核验，C35 最终证据在 `c49054b2` 副本核验。这两个提交之间未改 Q、T 或本包直接依赖。
+
+- Q 原版 SHA256 `4541957156f73e24b1b346f109ee2da5653da16105416e3201b7712312572ff6`
+- Q 修复版 SHA256 `83de269ee4fdefb6de9a2cc68707f818c2e57d50e531536770bcd7713de9a614`
+- T128 SHA256 `5a5ee4fa0d0f2562293e82d05d62b6dec0c7e07a3f41bca61ed7e881b21f70ac`
+- T129 SHA256 `27b5eefdd621576a6d27c67b0612e404f089170479caf2cbff54695d6738d194`
+
+使用 `node serial.mjs <副本> <清单> 起号 止号` 和 `node serial2.mjs <副本> <清单> 起号 止号`，前者使用 cases.json、joins.json、shutdown.json，后者使用 extra.json 和 confirm35.json。每批至多四项。每项单独在 Vitest 的 Vite 前置 load 钩子中替换 Q 的一段精确文本。原串和模块均只命中一次。核对指定业务断言、退出码和未处理错误，排除语法、环境、超时失败。每项立即卸载插件，反向还原内存文本，复核磁盘 Q、T 的 SHA256，再在无插件的新上下文复跑该版 T 并复核散列。
+
+39 项均命中，共 61 个失败用例计次。变异 56,517 ms，恢复 137,933 ms，均含上下文启停。其中 25 项每次恢复 128/128，分别累计 32,400 和 81,671 ms。另 14 项每次恢复 129/129，分别累计 24,117 和 56,262 ms。各次磁盘和还原后的内存 SHA256 与该次执行前一致。
+
+C27 初次负向试验伴随未处理的 close 拒绝，未计入。T129 显式跟踪两种结算，重做后在三个真实交付阶段均命中提前退出断言，未处理拒绝 0。C35 只筛暂停恢复时存活，因解除暂停前多让了一个微任务。保持同一变异散列，加入更早的全退同轮重订，实际请求为空，预期两条。表中只计这次有效证据。
+
+| 编号 | 改动行 | 独立变异 | 断言行 | 失败数 | 变异 SHA256 前缀 | 变异 / 恢复 ms |
+|---|---|---|---|---:|---|---:|
+| C1 | Q88 | 未继续时等外层结算才撤下 | T128 L132、1005 | 1 | 4690b8424c6b | 1402 / 2920 |
+| C2 | Q80 | 异步检查拒绝时不及时撤下 | T128 L132、1005 | 1 | cb26453498fc | 1461 / 2988 |
+| C3 | Q57 | 旧清理删除同观察者的新任务 | T128 L1233 | 1 | 10c6e9e4b847 | 1121 / 2934 |
+| C4 | Q43 | 活跃检查不接纳新连接 | T128 L132、1025 | 1 | 0c45ee00815a | 1233 / 2985 |
+| C5 | Q42 | 停用合并，重复创建任务 | T128 L1022 | 1 | 21aab131db57 | 1229 / 3077 |
+| C6 | Q58 | 上报期间保留多余取消监听 | T128 L1047 | 1 | 68a562e78f7e | 1380 / 3109 |
+| C7 | Q133 | 投前否决后仍可加入 | T128 L132、1254 | 1 | 23bb5a5f4bee | 1279 / 2933 |
+| C8 | Q137 | 出口抛错后仍可加入 | T128 L132、1303 | 1 | 9f2c681f7346 | 1194 / 2862 |
+| C9 | Q159 | 忽略校验明确否决 | T128 L511 | 1 | e117bd23d482 | 1200 / 3051 |
+| C10 | Q159 | 宿主许可后不复核退订 | T128 L1006 | 1 | aba538bce748 | 1480 / 2937 |
+| C11 | Q65 | 旧实例关闭仍上报 | T128 L1280 | 1 | 7d99925a4353 | 1101 / 3132 |
+| C12 | Q65 | 误吞当前实例关闭错误 | T128 L912 | 1 | 78f368b79b84 | 1079 / 2862 |
+| C13 | Q68 | 任务完成不移除运行登记 | T128 L1419 | 1 | 01745122247c | 1259 / 4156 |
+| C14 | Q94 | 到期仍保留回调，迟到结果再清理 | T129 L1121 | 6 | a1bf247f351a | 1657 / 3485 |
+| C15 | Q79 | 放弃时未清理只读登记 | T128 L1104 | 2 | d76f986dc610 | 1233 / 2933 |
+| C16 | Q85 | 交给真实交付仍留只读登记 | T128 L1195 | 3 | 32b7495b2988 | 1288 / 3308 |
+| C17 | Q95 | 宿主等待未纳入关停名单 | T128 L1102 | 2 | 85d23cda9bdc | 1189 / 3292 |
+| C18 | Q63 | 把关停放弃误报为业务失败 | T128 L1108 | 2 | f9bc908577fa | 1549 / 3360 |
+| C19 | Q180 | 超期后仍等外部上报 | T129 L1373 | 1 | 07e2b39908dd | 1134 / 3480 |
+| C20 | Q181 | 到期不撤销挂起的宿主检查 | T128 L1102 | 2 | 444c1a555acc | 1203 / 3324 |
+| C21 | Q177 | 空闲关闭也分配计时器 | T128 L1394 | 1 | 1b2883c0c6e8 | 1185 / 3204 |
+| C22 | Q172 | 多次关闭重复创建期限 | T128 L1154 | 1 | 663fcc64ec8f | 1441 / 3457 |
+| C23 | Q178 | 忽略注入期限 | T128 L1102 | 2 | 9f5e8c58d6c0 | 1556 / 3796 |
+| C24 | Q178 | 未注入时超过一秒还不释放 | T128 L1330 | 1 | 2f8c922897c6 | 1282 / 4413 |
+| C25 | Q184 | 短等待结束后不撤期限 | T128 L1158 | 1 | e94f3d06a133 | 1447 / 3551 |
+| C26 | Q183 | 只等待可合并的任务，漏掉错误上报 | T129 L1099 | 2 | 0a8c7f123efd | 1341 / 4065 |
+| C27 | Q183 | 可放弃集合为空就跳过真实串行投递 | T129 L1203 | 3 | 2c8414e02206 | 1274 / 3297 |
+| C28 | Q159 | 账号检查绕过有界释放 | T129 L1102 | 2 | 56beb1e4b4db | 1805 / 4274 |
+| C29 | Q166 | 慢上报绕过期限 | T129 L1102 | 2 | 34955ad13553 | 1821 / 4215 |
+| C30 | Q168 | 省略回退告警 | T128 L1332、1372、1389 | 3 | 1abfa0c5362a | 1393 / 3250 |
+| C31 | Q166 | 宽限刚开始就拒绝上报真实失败 | T128 L1323 | 1 | 26ee9ad408a2 | 1216 / 3837 |
+| C32 | Q71 | 不登记运行中的任务，漏等上报 | T129 L1099 | 2 | 30683a88ec09 | 1793 / 5139 |
+| C33 | Q158 | 宿主检查绕过关闭期限 | T129 L1102 | 2 | 0cd1ef084e6b | 1977 / 4329 |
+| C34 | Q161 | 同步抛错不撤登记 | T129 L132、517 | 1 | 35548be3411f | 2231 / 4484 |
+| C35 | Q88 | 撤销推迟两个微任务，全退后同轮重订漏投 | T129 L132、1005 | 1 | 602820238829 | 1722 / 3526 |
+| C36 | Q39 | 关停后仍受理新接手 | T129 L929 | 1 | 933a22b36186 | 1641 / 4477 |
+| C37 | Q107 | 账号返回时忽略已关闭的接管器 | T129 L640 | 1 | 60f68dca4607 | 2027 / 4363 |
+| C38 | Q128 | 账号返回跳过末次复核 | T129 L464 | 2 | 7ec1fa208c7d | 2174 / 3643 |
+| C39 | Q166 | 上报只挂拒绝处理，提前结束任务 | T129 L1413 | 1 | 332d8f60c443 | 1520 / 3485 |
+
+## a084b0d7 重订与同号重建补证
+
+本轮只补夹具、断言和接线记录。沿用上文 Q 的投递与关停保护，未接入生产。以下源文件均相对 `server/src/engine/`，T133 指本轮的 `host/recoveredQueue.test.ts`。历史记录保留各次实测对应的版本和行号。
+
+### 删除会话时的排期差异
+
+旧 T129 在删除后按会话号从 `timers` 取回调。独立副本 `host/mainRuntime.ts:71–73` 只释放主观察者，`consumers/recovery.ts:52–58,99–104` 保留排期至触发或关停。共享树在制版 `host/mainRuntime.ts:79–82` 在本机 `session.removed` 时还调用 `recovery.removed`。`consumers/recovery.ts:94–102,112–117` 注销该次任务，夹具 T133 L87–89 同步移除对应回调。故旧 T129 L581 在共享树得到 `undefined`。注销发生在重建订阅之前，和关停宽限、订阅初始化耗时无关。
+
+T133 L574–617 在删除前取得真实排期，缺失就失败。一支在同号新实例投完后强制调用旧回调，另一支先触发回调，等旧 `canResume` 实际入闸，再删除重建，直到新实例投完才放行旧检查。两支都核实原 `turnId` 已消失，新旧会话号、创建时间、队首消息号相同，Session 及队首对象各自不同。只允许新实例执行一次 `resumeQueue`，在旧回调结束前后均核对原消息只投一次，队列、stop、inflight 全空。
+
+### 公开订阅交错
+
+在制 `consumers/bridge.ts:364–381,405–414,641–672` 先挂观察者，再由 `pump` 到达快照或重放水位、清空挂起帧后通知仍有效的订阅。慢初始化可晚于 `handle` 返回。T133 L1023–1031 在真实钩子中检查 B 的信号，必要时同时核对 A 的原 Promise 还在 `running`，即 Q L68 的清理尚未执行。无需固定延时或猜测微任务数。
+
+- T133 L50–71、105–138、1033–1064 使用文件 SQLite 关库重开。启动前有 waiting、旧 inflight 和两条输入。`MainRuntime.start` 消费旧 inflight，留下 waiting 和原队列。A 经 `bridge.handle` 订阅，等 `canResume` 入闸后同一调用栈依次执行 `removeClient(A)`、`gate.resolve(true)`、`bridge.handle(B, subscribe)`。旧检查已决定不投，B 仍在旧清理前取得新 Promise。合计检查两次。保留显式退订、明确否决和抛错分支。
+- T133 L1066–1097 由适配器拒绝首次账号查询，在真实 `engine.account` 返回拒绝时发起 B 订阅。`ACCOUNT_UNAVAILABLE` 上报一次，恢复后只调用一次 `resumeQueue`。
+- T133 L1099–1127 反向控制顺序。B 先挂好，再结算 A 的检查，两个订阅共用一个 Promise。放行只检查一次。否决后轮询三次仍零请求，原 waiting 和两条输入均在，后续新订阅才重新检查。
+- 同轮重订、账号恢复和共用检查放行后，均再执行三轮 `engine.retryPoll`，确认没有追加投递。T133 L131–138 逐条比对 `old-1 → old-2` 的用户来源和内容，系统消息为 0，内存与文件库的队列、stop 和库中 inflight 全空。
+
+### 定向结果
+
+独立副本从 `7e37db81` 补齐 `a084b0d75532173d4c3dc62a1a92f61c1f51a3ac` 的 20 个已提交文件，叠加本包三文件。依赖为无链接物理副本。集成组在同一 HEAD 的共享工作树执行。按 `host/mainRuntime.ts`、`consumers/recovery.ts`、`consumers/bridge.ts`、`runtime/session.ts` 顺序，独立组 SHA256 前 12 位为 `d2b2c7dc37a9 / 57d9a1d1d032 / fb17f5fbf157 / da0957aad98e`，集成组为 `a5d359574184 / 1c591042cd4d / 892936872206 / fbba3937f245`。
+
+各轮独立隔离 HOME、COSYEE_HOME、临时目录，`COSYEE_PORT=0`。两组使用相同的 npm 命令，旧失败复现另加 `-t "Recovery 的旧回合已被删除"`。计时分列 Vitest 和外层命令耗时，筛选范围不同，不作性能比较。
+
+```text
+npm --prefix <repo> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 <repo>/server/src/engine/host/recoveredQueue.test.ts
+```
+
+| 范围 | 独立副本 | 共享树集成 |
+| --- | --- | --- |
+| T129 旧同号重建单项 | 1/1，1.05 s，2017 ms | 0/1，1.11 s，2148 ms，L581 报 `h.timers.get(...) is not a function` |
+| T133 单文件 | 133/133，3.95 s，5476 ms | 133/133，3.59 s，5040 ms |
+
+### 退出点与旧回合保护的隔离变异
+
+独立副本执行 `node serial-a084-end.mjs <repo> <a084-cases.json> 40 43`。沿用 C1–C39 的 Vite 内存注入方法，每项只改 Q 一处，独立加载一次，撤销后关闭插件重开并跑 T133 全文件。四项均因业务断言失败，共五个失败用例，无超时或未处理拒绝。每次恢复均为 133/133。变异累计 5569 ms，恢复累计 14324 ms，整批外层 20523 ms。
+
+| 编号 | Q 行 | 单处改动与实际失败 | T133 断言行 | 失败数 | 变异 SHA256 前 12 位 | 变异 / 恢复 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| C40 | 88 | 不投时延后撤下登记，removeClient 重订后实际 0 条 | 132、1058 | 1 | 4690b8424c6b | 1700 / 3868 |
+| C41 | 80 | 账号拒绝时延后撤下登记，B 得到 A 的 Promise | 1093 | 1 | cb26453498fc | 1288 / 3504 |
+| C42 | 153 | 只看旧回合号，两个重建分支均未调用 resumeQueue | 609 | 2 | 834008b08839 | 1368 / 3451 |
+| C43 | 159 | 忽略仍有效检查的否决，实际误投两条 | 1116 | 1 | e117bd23d482 | 1213 / 3501 |
+
+每次逆向恢复的 Q 内存字节及磁盘 Q、T133 执行前后 SHA256 一致。
+
+- Q `83de269ee4fdefb6de9a2cc68707f818c2e57d50e531536770bcd7713de9a614`
+- T133 `1f5b68bb9ac148feb673bfed0e5c604c2e45c0c26e3d08d229c66e6cd600802a`
+
+本轮未执行 engine 全量、server tsc 或生产接线。产品代码与前述关停对照一致，未重复测性能。
+
+## 订阅重入和停机只读回调修复的独占自测
+
+`53792076` 原独验不合格。四组有效重订 40/40 漏投，另 10 次在检查仍然有效时加入并共同接收拒绝，符合预期。原定向 256 过，独验 85 文件 1,778 过、7 跳，server tsc 0，97 个编号对应 96 种独立变异均命中。首版共享自测与上述独验分别保留。此次修复待独立复验。
+
+Q 在检查决定退出时撤下可加入的登记，按对象身份清理。只有关停中的 `canResume`、Q 发起的 `engine.account` 和错误上报共享宽限。已进入 `Session.resumeQueue` 的启动和 `live.prompt` 仍由运行时负责，即使已经开轮也要等命令返回。没有给整个关库流程设超时，生产入口仍未接线。前述 C1–C39 和后补 C40–C43 分开计，均命中原定业务断言。未重复运行已完成的定向及变异。
+
+### 独立副本和清单
+
+从 `a084b0d7` 补入 `da82a0e7` 的五个已提交文件。核对 3,062 个 Git 文件和三项覆盖，独立物理依赖 36,041 个文件，无重解析点。Node 24.22.3，进程工作目录为副本 `server`，`<repo>` 指副本绝对路径。各进程独立隔离 HOME、COSYEE_HOME 和临时目录，`COSYEE_PORT=0`。只在副本运行以下门禁。
+
+```text
+node <repo>/node_modules/vitest/vitest.mjs run --root <repo>/server --no-cache <repo>/server/src/engine/ --maxWorkers=4 --minWorkers=1
+node <repo>/node_modules/typescript/bin/tsc -p <repo>/server/tsconfig.json --pretty false
+```
+
+| 2026-12-18 UTC | 开始 | 结束 | 进程耗时 | 结果 |
+|---|---|---|---:|---|
+| engine | 20:37:23.537 | 20:38:22.784 | 59.247 s | 92 文件，1,994 过、既有 7 跳，退出 0 |
+| server tsc | 20:38:25.865 | 20:38:47.842 | 21.977 s | 无诊断，退出 0 |
+| 单包同机基准 | 20:45:48.703 | 20:46:10.736 | 22.033 s | A、B 各 28 样本，退出 0 |
+
+首次核对清单时，PowerShell `Where-Object` 中的 `param` 未取得管道项，误筛成 Git 0 对 Vitest 92，报 `Test list or count mismatch` 后停报。获准后改用显式循环，按前缀、后缀和完整相对路径比较。复用同次 `gate-da82a0e7-engine/result.json` 中的进程记录和 `out.log` 中的逐文件结果，没有重跑。原命令未启用 Vitest JSON 报告器。`out.log` SHA256 为 `0ae541383e8782fe021de99d23d67eddbe72d17d8c2c9f6cda97cc1142164a2d`。
+
+Git、副本和实际运行均为 92 个文件。本包覆盖已有 `recoveredQueue.test.ts`，新增路径 0，缺失、多余、重复均为 0。逐文件合计 2,001 项，与汇总一致，含本包 133/133 和 `session.staleAtomic.test.ts` 15/15。跳过项分布为 `conformance/capabilities` 3、`conformance/skip-cleanup` 2、Claude 和 ACP 的 `conformance` 各 1。
+
+### 原负载复测
+
+`node <本轮临时根>/measure-da82a0e7-q133.mjs <repo>` 使用同一副本和 T133 前 139 行夹具。A 为 `53792076` 的 Q，B 为修复版，SHA256 与上文一致。按 ABBA BAAB 串行，单 worker，每轮预热一次再测七次。单位为毫秒，数据依次为中位数、P95 和范围。先行对照见上文「同机对照」，两批结果分列。
+
+| 负载 | A 修复前 | B 修复后 | 中位数变化 |
+|---|---:|---:|---:|
+| 空队列同端重订 1,000 次 | 31.231 / 39.702 / 24.872–40.304 | 28.742 / 38.910 / 24.883–39.909 | −2.489 |
+| 明确否决 100 次，等待每次检查退出 | 11.658 / 19.116 / 9.557–22.026 | 12.360 / 21.036 / 9.778–26.598 | +0.702 |
+| 文件重启后订阅、交付两条和三轮 poll | 3.124 / 5.243 / 2.704–5.696 | 3.146 / 3.984 / 2.616–5.199 | +0.022 |
+| 只读检查约 120 ms 后返回，注入宽限 40 ms | 130.216 / 134.100 / 120.939–134.148 | 45.870 / 55.030 / 40.315–55.050 | −84.346 |
+
+空队列仍在 Q L39–40 返回，未进入只读检查，先行每千次增加 5.847 ms 的现象未重现。明确否决路径两批中位数均上升，先行每百次增加 0.724 ms，本次增加 0.702 ms（约 6.0%，每次约 7 µs），P95 同样上升。该路径经过 Q L55–95 的任务登记、可撤销回调与同步撤销，正常运行不建关停计时器。整段计时含桥和存储，无法单独归因。保留重入和关停保护。文件组本次中位数略升，P95 下降。关停组只计至运行时释放，两版均等迟到检查结算再开始下一样本。
+
+未测真实驱动、网络、生产接线、W1 原生件专项、长期内存或大队列并发。不能据只读关停对照推断启动或 prompt 长挂的清退时间。

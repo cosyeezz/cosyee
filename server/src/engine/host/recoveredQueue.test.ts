@@ -63,8 +63,8 @@ async function shutdown(database: string, items: EngineQueueItem[], stop: StopIn
   }
 }
 
-async function setup({ restart = false, items = old, stop = waiting, patch }: {
-  restart?: boolean | 'adopt'; items?: EngineQueueItem[]; stop?: StopInfo | null; patch?: Partial<RecordData>;
+async function setup({ restart = false, items = old, stop = waiting, patch, shutdownGraceMs }: {
+  restart?: boolean | 'adopt'; items?: EngineQueueItem[]; stop?: StopInfo | null; patch?: Partial<RecordData>; shutdownGraceMs?: number;
 } = {}) {
   const database = restart ? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite') : ':memory:';
   if (restart) await shutdown(database, items, stop, restart === 'adopt');
@@ -112,7 +112,7 @@ async function setup({ restart = false, items = old, stop = waiting, patch }: {
     if (stop) stops.set('s', stop);
   }
   await runtime.start();
-  queue = new RecoveredQueue(mains, options);
+  queue = new RecoveredQueue(mains, { ...options, shutdownGraceMs });
   const onSubscribe = vi.fn(queue.onSubscribe);
   bridge = new EngineSocketBridge(mains, { onSubscribe });
   const { frames, client } = page();
@@ -571,14 +571,48 @@ it.each(['account', 'cwd'])('原停止记录 %s 与现有会话不符，保留�
   expect(h.store.pending('s')).toEqual(old);
 });
 
-it('Recovery 的旧回合已被删除，复用 id 不继承旧中断占用', async () => {
+it.each(['已排期', '检查中'])('Recovery 的旧回合已被删除，复用 id 不继承旧中断占用（%s）', async phase => {
   const h = await setup({ restart: true, stop: null });
-  await (await h.registry.session('s')).remove();
-  seed(h.f);
-  for (const item of old) h.store.enqueue('s', item);
-  await h.subscribe();
-  await h.settle();
-  await h.timers.get('s')!();
+  const original = await h.registry.session('s');
+  const head = original.current.queue[0];
+  expect(head.messageId).toBe('old-1');
+  const [turn] = [...h.store.inflight()];
+  expect(turn.sessionId).toBe('s');
+  // 删除可能同步注销排期。事先取得本次回调，仍要验证已经出队的回调晚到。
+  const scheduled = h.timers.get('s');
+  if (!scheduled) throw new Error('未登记旧回合的 Recovery 排期');
+  const entered = deferred<RecordData>(), gate = deferred<boolean>();
+  let work: Promise<void> | undefined;
+  try {
+    if (phase === '检查中') {
+      h.canResume.mockImplementationOnce(record => { entered.resolve(record); return gate.wait; });
+      work = scheduled();
+      expect(await Promise.race([entered.wait, work])).toMatchObject({ sessionId: 's', createdAt: original.record.createdAt });
+      expect(h.timers.has('s')).toBe(false);
+    }
+    expect(h.store.hasInflight('s', turn.turnId)).toBe(true);
+    await original.remove();
+    expect(h.store.hasInflight('s', turn.turnId)).toBe(false);
+    seed(h.f);
+    for (const item of old) h.store.enqueue('s', item);
+    const replacement = await h.registry.session('s');
+    expect(replacement).not.toBe(original);
+    expect(replacement.record.createdAt).toBe(original.record.createdAt);
+    expect(replacement.current.queue[0].messageId).toBe(head.messageId);
+    expect(replacement.current.queue[0]).not.toBe(head);
+    const resume = vi.spyOn(replacement, 'resumeQueue');
+    const attached = nextAttachment(h);
+    await h.subscribe();
+    expect(await attached).toBe(true);
+    await h.settle();
+    expect(h.mains.peek('s')?.session).toBe(replacement);
+    expect(resume).toHaveBeenCalledOnce();
+    delivered(h);
+    if (phase === '已排期') await scheduled();
+  } finally { gate.resolve(true); await work; }
+  expect(h.canResume).toHaveBeenCalledTimes(phase === '检查中' ? 2 : 1);
+  expect(h.timers.size).toBe(0);
+  expect(h.onError).not.toHaveBeenCalled();
   delivered(h);
 });
 
@@ -977,4 +1011,558 @@ it('损坏的记录缺少 model 字段时保留队列', async () => {
   expect(h.canResume).not.toHaveBeenCalled();
   expect(h.f.requests).toEqual([]);
   expect(h.store.pending('s')).toEqual(old);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const wait = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { wait, resolve, reject };
+}
+
+// 初始化可能延后通知。只在真实订阅钩子中检查新信号和旧任务，running 在 finally 才会移除旧 Promise。
+function nextAttachment(h: Host, prior?: Promise<void>) {
+  const attached = deferred<boolean>();
+  h.onSubscribe.mockImplementationOnce((main, signal) => {
+    attached.resolve(!signal.aborted && (!prior || h.queue['running'].has(prior)));
+    return h.queue.onSubscribe(main, signal);
+  });
+  return attached.wait;
+}
+
+it.each(['全退', 'removeClient', '否决', '抛错'])('接手交错：%s 已决定不投，同一轮微任务内的新订阅必须重新检查', async reason => {
+  const h = await setup({ restart: true });
+  const next = page();
+  const entered = latch(), gate = deferred<boolean>();
+  const failure = new Error('宿主校验失败');
+  const disconnected = reason === '全退' || reason === 'removeClient';
+  h.canResume.mockImplementationOnce(() => { entered.release(); return gate.wait; });
+  try {
+    await h.subscribe();
+    await entered.wait;
+    const first = h.onSubscribe.mock.results[0];
+    if (first.type !== 'return' || !first.value) throw new Error('首个订阅未登记检查');
+    expect(h.canResume).toHaveBeenCalledOnce();
+    const attached = nextAttachment(h, first.value);
+    // 退出、放行、发起 B 的订阅之间不能让出执行权。
+    const leaving = reason === '全退' ? h.bridge.handle(h.client, { t: 'unsubscribe', sessionId: 's' }) : undefined;
+    if (reason === 'removeClient') h.bridge.removeClient(h.client);
+    if (reason === '抛错') gate.reject(failure);
+    else gate.resolve(disconnected);
+    const again = h.subscribe(next.client);
+    await Promise.all([leaving, again]);
+    expect(await attached).toBe(true);
+  } finally { gate.resolve(false); }
+  await h.settle();
+  for (let n = 0; n < 3; n++) await h.poll();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  expect(h.onSubscribe.mock.calls.map(([, signal]) => signal.aborted)).toEqual([disconnected, false]);
+  expect(h.onSubscribe.mock.results[1].value).not.toBe(h.onSubscribe.mock.results[0].value);
+  if (reason === '抛错') expect(h.onError).toHaveBeenCalledWith('s', failure);
+  else expect(h.onError).not.toHaveBeenCalled();
+});
+
+it('接手交错：账号拒绝后恢复，新订阅不加入已失败的账号检查', async () => {
+  const h = await setup({ restart: true });
+  const session = await h.registry.session('s');
+  const account = vi.spyOn(session.engine, 'account');
+  const resume = vi.spyOn(session, 'resumeQueue');
+  const entered = latch(), gate = deferred<Awaited<ReturnType<typeof h.f.adapter.accounts>>>();
+  const failure = fault('ACCOUNT_UNAVAILABLE', '账号暂不可用');
+  vi.spyOn(h.f.adapter, 'accounts').mockImplementationOnce(() => { entered.release(); return gate.wait; });
+  const next = page();
+  try {
+    await h.subscribe();
+    await entered.wait;
+    expect(account).toHaveBeenCalledOnce();
+    expect(resume).not.toHaveBeenCalled();
+    // 以引擎向 Q 返回的真实拒绝为时点，适配器返回后还要经过引擎的账号校验。
+    const first = account.mock.results[0];
+    if (first.type !== 'return') throw new Error('账号检查未返回 Promise');
+    const attached = nextAttachment(h);
+    const again = first.value.catch(() => h.subscribe(next.client));
+    gate.reject(failure);
+    await again;
+    expect(await attached).toBe(true);
+  } finally { gate.resolve([]); }
+  await h.settle();
+  for (let n = 0; n < 3; n++) await h.poll();
+  expect(h.onError).toHaveBeenCalledOnce();
+  expect(h.onError).toHaveBeenCalledWith('s', failure);
+  expect(h.onSubscribe.mock.results[1].value).not.toBe(h.onSubscribe.mock.results[0].value);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  expect(resume).toHaveBeenCalledOnce();
+  delivered(h);
+});
+
+it.each([true, false])('接手交错：全退后新订阅先于检查返回，继续共用一次有效检查（许可 %s）', async allowed => {
+  const h = await setup({ restart: true });
+  const entered = latch(), gate = deferred<boolean>();
+  h.canResume.mockImplementationOnce(() => { entered.release(); return gate.wait; });
+  try {
+    await h.subscribe();
+    await entered.wait;
+    const attached = nextAttachment(h);
+    h.bridge.removeClient(h.client);
+    await h.subscribe(page().client);
+    expect(await attached).toBe(true);
+    expect(h.onSubscribe.mock.results[1].value).toBe(h.onSubscribe.mock.results[0].value);
+  } finally { gate.resolve(allowed); }
+  await h.settle();
+  for (let n = 0; n < 3; n++) await h.poll();
+  expect(h.canResume).toHaveBeenCalledOnce();
+  if (!allowed) {
+    expect(h.f.requests).toEqual([]);
+    expect(h.stops.get('s')).toEqual(waiting);
+    expect(h.store.pending('s').map(item => item.messageId)).toEqual(['old-1', 'old-2']);
+    const attached = nextAttachment(h);
+    await h.subscribe(page().client);
+    expect(await attached).toBe(true);
+    await h.settle();
+    expect(h.canResume).toHaveBeenCalledTimes(2);
+  }
+  delivered(h);
+  expect(h.onError).not.toHaveBeenCalled();
+});
+
+it('接手交错：onError 内重新订阅，迟到的旧上报不能阻挡或删除新任务', async () => {
+  const h = await setup({ restart: true });
+  const original = h.store.pending('s');
+  const failure = new Error('读取目录失败');
+  const reporting = latch(), checking = deferred<boolean>();
+  const next = page();
+  h.canResume.mockRejectedValueOnce(failure).mockReturnValueOnce(checking.wait);
+  h.onError.mockImplementationOnce(() => {
+    void h.subscribe(next.client);
+    return reporting.wait;
+  });
+  try {
+    await h.subscribe();
+    await drain();
+    expect(h.onError).toHaveBeenCalledWith('s', failure);
+    expect(h.canResume).toHaveBeenCalledTimes(2);
+    expect(h.f.requests).toEqual([]);
+    expect(h.store.pending('s')).toEqual(original);
+    expect(getEventListeners(h.onSubscribe.mock.calls[0][1], 'abort')).toHaveLength(1);
+    reporting.release();
+    await drain();
+    await h.subscribe(page().client);
+    expect(h.onSubscribe.mock.results[2].value).toBe(h.onSubscribe.mock.results[1].value);
+  } finally { reporting.release(); checking.resolve(true); }
+  await h.settle();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  expect(h.onError).toHaveBeenCalledOnce();
+});
+
+const grace = 40;
+
+// 桥和宿主均为真实入口。额外检查内部登记数，防止库看似关闭而监听或任务仍被保留。
+function counts(h: Host) {
+  return [h.queue['delivering'].size, h.queue['running'].size, h.queue['waiting'].size];
+}
+
+it.each(['canResume', 'accounts', 'onError'].flatMap(phase =>
+  ['resolve', 'reject'].map(late => ({ phase, late })),
+))('关停宽限：$phase 长挂，放弃后迟到 $late 无后续动作', async ({ phase, late }) => {
+  const h = await setup({ restart: true, shutdownGraceMs: grace });
+  const original = h.store.pending('s');
+  const session = await h.registry.session('s');
+  const gate = deferred<boolean>();
+  const accounts = await h.f.adapter.accounts();
+  const check = vi.spyOn(h.f.adapter, 'accounts');
+  const resume = vi.spyOn(session, 'resumeQueue');
+  const close = vi.spyOn(h.store, 'close');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const error = new Error('宿主检查异常');
+  if (phase === 'canResume') h.canResume.mockReturnValueOnce(gate.wait);
+  if (phase === 'accounts') check.mockImplementationOnce(async () => { await gate.wait; return accounts; });
+  if (phase === 'onError') {
+    h.canResume.mockRejectedValueOnce(error);
+    h.onError.mockImplementationOnce(async () => { await gate.wait; });
+  }
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await h.subscribe();
+    await drain();
+    expect(h.canResume).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledTimes(phase === 'accounts' ? 1 : 0);
+    if (phase === 'onError') expect(h.onError).toHaveBeenCalledWith('s', error);
+    expect(h.store.pending('s')).toEqual(original);
+    expect(vi.getTimerCount()).toBe(0);
+    const done = vi.fn();
+    void h.runtime.dispose().then(done);
+    await vi.advanceTimersByTimeAsync(grace - 1);
+    expect(h.jobs.size).toBe(0);
+    expect(h.onSubscribe.mock.calls[0][1].aborted).toBe(true);
+    expect(close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await drain();
+    expect(close).toHaveBeenCalledOnce();
+    expect(done).toHaveBeenCalledOnce();
+    expect(counts(h)).toEqual([0, 0, 0]);
+    expect(getEventListeners(h.onSubscribe.mock.calls[0][1], 'abort')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(h.mains.peek('s')).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(phase === 'onError' ? 1 : 0);
+    if (phase === 'onError') expect(warn).toHaveBeenCalledWith(expect.any(String), 's', error);
+    const get = vi.spyOn(h.store, 'get');
+    const read = vi.spyOn(h.store, 'readStop');
+    const current = vi.spyOn(h.registry, 'isCurrent');
+    const cleanup = vi.spyOn(h.queue['waiting'], 'delete');
+    const lookup = vi.spyOn(h.queue['delivering'], 'get');
+    if (late === 'resolve') gate.resolve(true);
+    else gate.reject(new Error('逾期拒绝'));
+    await drain();
+    expect(get).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(current).not.toHaveBeenCalled();
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(check).toHaveBeenCalledTimes(phase === 'accounts' ? 1 : 0);
+    expect(h.onError).toHaveBeenCalledTimes(phase === 'onError' ? 1 : 0);
+    expect(warn).toHaveBeenCalledTimes(phase === 'onError' ? 1 : 0);
+    expect(resume).not.toHaveBeenCalled();
+    expect(h.f.requests).toEqual([]);
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    gate.resolve(false);
+    vi.useRealTimers();
+    await h.runtime.dispose();
+  }
+});
+
+it('关停宽限：两会话和多次 dispose 共用单个期限，短等待自行清退并撤掉计时', async () => {
+  const h = await setup({ shutdownGraceMs: grace });
+  h.store.save({ ...h.store.get('s')!, sessionId: 't' });
+  h.store.enqueue('t', old[0]);
+  const gate = deferred<boolean>();
+  h.canResume.mockReturnValue(gate.wait);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await h.subscribe();
+    await h.bridge.handle(h.client, { t: 'subscribe', sessionId: 't' });
+    await drain();
+    expect(h.canResume).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(counts(h)).toEqual([2, 2, 2]);
+    const done = vi.fn();
+    const first = h.queue.dispose().then(done);
+    const second = h.queue.dispose();
+    await drain();
+    expect(vi.getTimerCount()).toBe(1);
+    expect(done).not.toHaveBeenCalled();
+    gate.resolve(true);
+    await Promise.all([first, second]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(counts(h)).toEqual([0, 0, 0]);
+    expect(h.f.requests).toEqual([]);
+    expect(h.store.pending('s')).toEqual(old);
+    expect(h.store.pending('t')).toEqual([old[0]]);
+    for (const [, signal] of h.onSubscribe.mock.calls) expect(getEventListeners(signal, 'abort')).toHaveLength(1);
+  } finally { gate.resolve(false); vi.useRealTimers(); }
+});
+
+it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('关停宽限：%s 不可放弃，close 等待串行交付', async phase => {
+  const h = await setup({ restart: true, items: [old[0]], shutdownGraceMs: grace });
+  const original = h.store.pending('s');
+  const session = await h.registry.session('s');
+  const { driver } = await h.registry.placement.driver(session.record.account);
+  const start = driver.start;
+  const entered = latch(), gate = latch();
+  const close = vi.spyOn(h.store, 'close');
+  const prompt = vi.fn();
+  vi.spyOn(driver, 'start').mockImplementationOnce(async (spec, emit) => {
+    if (phase === 'driver.start') { entered.release(); await gate.wait; }
+    const live = await start(spec, emit);
+    const send = live.prompt;
+    vi.spyOn(live, 'prompt').mockImplementationOnce(async request => {
+      prompt();
+      if (phase === 'prompt 已开轮') await send(request);
+      entered.release();
+      await gate.wait;
+    });
+    return live;
+  });
+  try {
+    await h.subscribe();
+    await Promise.race([entered.wait, h.settle()]);
+    if (phase === 'driver.start') expect(session.current.status).toBe('starting');
+    else expect(session.live).toBeDefined();
+    expect(prompt).toHaveBeenCalledTimes(phase === 'driver.start' ? 0 : 1);
+    expect(h.store.pending('s')).toEqual(phase === 'prompt 已开轮' ? [] : original);
+    expect(counts(h)).toEqual([1, 1, 0]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const stopped = vi.fn(), failed = vi.fn(), retired = vi.fn(), drained = vi.fn();
+    void session.close().then(stopped, failed);
+    void h.runtime.dispose().then(retired);
+    void h.queue.dispose().then(drained);
+    await vi.advanceTimersByTimeAsync(grace * 2);
+    await drain();
+    expect(drained).not.toHaveBeenCalled();
+    expect(retired).not.toHaveBeenCalled();
+    expect(stopped).not.toHaveBeenCalled();
+    expect(failed).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(counts(h)).toEqual([1, 1, 0]);
+    gate.release();
+    await h.runtime.dispose();
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(failed).not.toHaveBeenCalled();
+    expect(drained).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(counts(h)).toEqual([0, 0, 0]);
+    expect(h.f.requests).toHaveLength(phase === 'prompt 已开轮' ? 1 : 0);
+    expect(prompt).toHaveBeenCalledTimes(phase === 'driver.start' ? 0 : 1);
+    expect(h.onError).not.toHaveBeenCalled();
+  } finally { gate.release(); vi.useRealTimers(); await h.runtime.dispose(); }
+});
+
+it('接手交错：旧检查结束后的清理不能删掉同一观察者的新检查', async () => {
+  const h = await setup();
+  const first = deferred<boolean>(), next = deferred<boolean>();
+  h.canResume.mockReturnValueOnce(first.wait).mockReturnValueOnce(next.wait);
+  try {
+    await h.subscribe();
+    await drain();
+    first.resolve(false);
+    await h.subscribe(page().client);
+    await drain();
+    await h.subscribe(page().client);
+    await drain();
+    expect(h.canResume).toHaveBeenCalledTimes(2);
+    expect(h.onSubscribe.mock.results[1].value).toBe(h.onSubscribe.mock.results[2].value);
+    expect(h.f.requests).toEqual([]);
+    expect(counts(h)).toEqual([1, 1, 1]);
+  } finally { first.resolve(false); next.resolve(true); }
+  await h.settle();
+  delivered(h);
+  expect(counts(h)).toEqual([0, 0, 0]);
+});
+
+it('接手交错：驱动就绪时旧订阅已全退，idle 事件触发的真实重订不能错过队首', async () => {
+  const h = await setup({ restart: true });
+  const next = page();
+  let again: Promise<void> | undefined;
+  h.onEvent.mockImplementation(event => {
+    if (!again && event.kind === 'status' && event.data.status === 'idle') again = h.subscribe(next.client);
+  });
+  await duringStart(h, async () => { h.bridge.removeClient(h.client); });
+  expect(again).toBeDefined();
+  await again;
+  await h.settle();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  expect(h.onError).not.toHaveBeenCalled();
+});
+
+it('接手交错：同号新观察者独立接手，迟到的旧句柄关闭不会上报或清掉新任务', async () => {
+  const h = await setup();
+  const first = deferred<boolean>(), next = deferred<boolean>();
+  const original = await h.registry.session('s');
+  h.canResume.mockReturnValueOnce(first.wait).mockReturnValueOnce(next.wait);
+  try {
+    await h.subscribe();
+    await drain();
+    await h.mains.release('s');
+    await original.remove();
+    seed(h.f);
+    for (const item of old) h.store.enqueue('s', item);
+    h.stops.set('s', waiting);
+    await h.subscribe(page().client);
+    await drain();
+    expect(h.mains.peek('s')!.session).not.toBe(original);
+    expect(h.canResume).toHaveBeenCalledTimes(2);
+    expect(counts(h)).toEqual([2, 2, 2]);
+    first.reject(fault('SESSION_CLOSED', '旧检查失效'));
+    await drain();
+    await h.subscribe(page().client);
+    expect(h.onError).not.toHaveBeenCalled();
+    expect(h.f.requests).toEqual([]);
+    expect(counts(h)).toEqual([1, 1, 1]);
+  } finally { first.resolve(false); next.resolve(true); }
+  await h.settle();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+});
+
+it('接手交错：投前出口检查抛错，idle 事件触发的新订阅可重新检查', async () => {
+  const h = await setup({ restart: true });
+  const next = page();
+  let again: Promise<void> | undefined;
+  h.onEvent.mockImplementation(event => {
+    if (!again && event.kind === 'status' && event.data.status === 'idle') again = h.subscribe(next.client);
+  });
+  await duringStart(h, async () => {
+    vi.spyOn(h.registry.placement, 'check').mockImplementationOnce(() => { throw fault('EGRESS_BLOCKED', '出口暂不可用'); });
+  });
+  expect(again).toBeDefined();
+  await again;
+  await h.settle();
+  expect(h.onError).toHaveBeenCalledWith('s', expect.objectContaining({ code: 'EGRESS_BLOCKED' }));
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+});
+
+it('关停宽限：默认期限内的检查失败仍上报，后续上报只用剩余时间', async () => {
+  const h = await setup();
+  const checking = deferred<boolean>(), report = latch();
+  const failure = new Error('关停中的检查失败');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const close = vi.spyOn(h.store, 'close');
+  h.canResume.mockReturnValueOnce(checking.wait);
+  h.onError.mockReturnValueOnce(report.wait);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await h.subscribe();
+    await drain();
+    const done = h.runtime.dispose();
+    await vi.advanceTimersByTimeAsync(900);
+    checking.reject(failure);
+    await drain();
+    expect(h.onError).toHaveBeenCalledWith('s', failure);
+    expect(counts(h)).toEqual([0, 1, 1]);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await drain();
+    expect(close).toHaveBeenCalledOnce();
+    await done;
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 's', failure);
+    expect(counts(h)).toEqual([0, 0, 0]);
+    expect(h.f.requests).toEqual([]);
+  } finally {
+    checking.resolve(false);
+    report.release();
+    vi.useRealTimers();
+    await h.runtime.dispose();
+  }
+});
+
+it('关停宽限：超期后真正的投递才失败，保留告警且不再等待新的外部上报', async () => {
+  const h = await setup({ shutdownGraceMs: grace });
+  const session = await h.registry.session('s');
+  const { driver } = await h.registry.placement.driver(session.record.account);
+  const start = driver.start;
+  const entered = latch(), gate = latch(), report = latch();
+  const close = vi.spyOn(h.store, 'close');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  h.onError.mockReturnValueOnce(report.wait);
+  vi.spyOn(driver, 'start').mockImplementationOnce(async (spec, emit) => {
+    const live = await start(spec, emit);
+    vi.spyOn(live, 'prompt').mockImplementationOnce(async () => {
+      entered.release();
+      await gate.wait;
+      throw fault('TRANSPORT_LOST', '关停中拒收');
+    });
+    return live;
+  });
+  try {
+    await h.subscribe();
+    await Promise.race([entered.wait, h.settle()]);
+    expect(session.busy).toBe(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const closing = h.runtime.dispose();
+    await vi.advanceTimersByTimeAsync(grace);
+    expect(close).not.toHaveBeenCalled();
+    gate.release();
+    await drain();
+    expect(h.onError).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 's', expect.objectContaining({ code: 'TRANSPORT_LOST' }));
+    await closing;
+    expect(close).toHaveBeenCalledOnce();
+    expect(counts(h)).toEqual([0, 0, 0]);
+  } finally { gate.release(); report.release(); vi.useRealTimers(); await h.runtime.dispose(); }
+});
+
+it('关停宽限：无任务不计时，持续运行中拒绝上报只回退告警一次', async () => {
+  const h = await setup();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const failure = new Error('只读检查失败');
+  h.canResume.mockRejectedValueOnce(failure);
+  h.onError.mockRejectedValueOnce(new Error('上报失败'));
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await h.subscribe();
+    await h.settle();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 's', failure);
+    expect(h.store.pending('s')).toEqual(old);
+    expect(counts(h)).toEqual([0, 0, 0]);
+    const done = h.queue.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    await done;
+  } finally { vi.useRealTimers(); }
+});
+
+it('接手交错：旧上报未完成时新订阅可以投完，关闭只保留上报的宽限', async () => {
+  const h = await setup({ restart: true, shutdownGraceMs: grace });
+  const failure = new Error('首个订阅检查出错');
+  const report = deferred<void>();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const start = vi.spyOn(h.registry.placement, 'driver');
+  h.canResume.mockRejectedValueOnce(failure);
+  h.onError.mockReturnValueOnce(report.wait);
+  try {
+    await h.subscribe();
+    await drain();
+    expect(h.onError).toHaveBeenCalledWith('s', failure);
+    expect(counts(h)).toEqual([0, 1, 1]);
+    await h.subscribe();
+    const next = h.onSubscribe.mock.results[1].value;
+    expect(next).not.toBe(h.onSubscribe.mock.results[0].value);
+    await next;
+    await drain();
+    delivered(h);
+    expect(start).toHaveBeenCalledOnce();
+    expect(counts(h)).toEqual([0, 1, 1]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const closing = h.runtime.dispose();
+    await vi.advanceTimersByTimeAsync(grace);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), 's', failure);
+    await closing;
+    expect(counts(h)).toEqual([0, 0, 0]);
+    report.reject(new Error('迟到的旧上报'));
+    await drain();
+    expect(warn).toHaveBeenCalledOnce();
+    expect(h.onError).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledOnce();
+  } finally { report.resolve(); vi.useRealTimers(); await h.runtime.dispose(); }
+});
+
+it('接手交错：旧检查遇暂停，下一微任务解除暂停后重订只复核一次', async () => {
+  const h = await setup({ restart: true });
+  const first = deferred<boolean>(), next = deferred<boolean>();
+  h.canResume.mockReturnValueOnce(first.wait).mockReturnValueOnce(next.wait);
+  const other = page();
+  const original = h.store.pending('s');
+  try {
+    await h.subscribe();
+    await drain();
+    h.busy.add('hold:s');
+    first.resolve(true);
+    // 旧检查已看见暂停并返回。此刻登记若留到外层 finally，重订就会加入已作废的尝试。
+    await Promise.resolve();
+    h.busy.delete('hold:s');
+    h.bridge.removeClient(h.client);
+    await h.subscribe(other.client);
+    await drain();
+    expect(h.canResume).toHaveBeenCalledTimes(2);
+    const [a, b] = h.onSubscribe.mock.results;
+    expect(a.value).not.toBe(b.value);
+    expect(h.onSubscribe.mock.calls.map(([, signal]) => signal.aborted)).toEqual([true, false]);
+    expect(h.store.pending('s')).toEqual(original);
+    expect(h.stops.get('s')).toEqual(waiting);
+    expect([...h.store.inflight()]).toEqual([]);
+    expect(h.f.requests).toEqual([]);
+    await h.subscribe(page().client);
+    expect(h.onSubscribe.mock.results[2].value).toBe(b.value);
+  } finally { first.resolve(false); next.resolve(true); }
+  await h.settle();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  expect(h.onError).not.toHaveBeenCalled();
 });
