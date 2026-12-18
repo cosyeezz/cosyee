@@ -8,6 +8,8 @@ import { DecisionStore } from '../../claude/decisionStore.js';
 import { fault } from '../contract.js';
 import { createDecisionHost } from '../host/decisions.js';
 import { createMockFixture } from '../testing/mock-engine.js';
+import { Store } from '../runtime/store.js';
+import { StopStore } from './stops.js';
 import { MainSessions, stopInfo, type MainOptions } from './main.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -70,6 +72,71 @@ it('stopInfo 分类额度、临时、致命错误与重试次数', () => {
   expect(fallback.kind).toBe('rate_limit');
   expect(fallback.retryAt).toBe(now + RATE_LIMIT_FALLBACK_MS);
   expect(stopInfo(fault('RATE_LIMITED', '限流').error, sessionInfo, retrying, undefined, now).attempts).toBe(2);
+});
+
+function storedSession() {
+  const f = createMockFixture();
+  const db = new Store(':memory:');
+  const stops = new StopStore(db);
+  const onError = vi.fn();
+  const sessions = new MainSessions(f.registry, () => ({ onError }), stops);
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); db.close(); });
+  return { f, db, stops, sessions, onError };
+}
+
+it('共享 StopStore 更新活跃观察者，开轮、正常结束和回退均落盘清除，释放后取消订阅', async () => {
+  const { f, stops, sessions } = storedSession();
+  const id = 'main-store';
+  const info: StopInfo = { kind: 'transient', state: 'waiting', attempts: 1, at: 1, reason: '断线' };
+  stops.set(id, info);
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: id });
+  expect(main.stop).toEqual(info);
+  const frames: ServerMsg[] = [];
+  main.watch((m) => frames.push(m));
+  f.script([{ kind: 'gate', id: 'work' }]);
+  await main.send({ messageId: 'm', content: [{ type: 'text', text: '工作' }] });
+  await waitFor(() => main.state.turn);
+  expect(stops.get(id)).toBeNull();
+  stops.set(id, info);
+  expect(main.stop).toEqual(info);
+  f.release('work');
+  await waitFor(() => main.state.lastTurn);
+  expect(stops.get(id)).toBeNull();
+  stops.set(id, info);
+  vi.spyOn(main.session, 'invoke').mockResolvedValueOnce({} as never);
+  await main.rewind('m');
+  expect(stops.get(id)).toBeNull();
+  expect(frames.filter((m) => m.t === 'stop' && !m.info)).toHaveLength(3);
+  await sessions.release(id);
+  stops.set(id, info);
+  expect(main.stop).toBeNull();
+});
+
+it('事件写入失败报告错误、保持镜像且继续跟踪下一轮，主动取消失败同步抛出', async () => {
+  const { f, db, stops, sessions, onError } = storedSession();
+  const main = await sessions.open({ type: f.type, cwd: f.cwd });
+  const frames: ServerMsg[] = [];
+  main.watch((m) => frames.push(m));
+  const fail = () => { throw new Error('disk full'); };
+  const write = vi.spyOn(db, 'writeStop').mockImplementationOnce(fail);
+  for (const messageId of ['first', 'next']) {
+    f.script([{ kind: 'fail', code: 'RATE_LIMITED' }]);
+    await main.send({ messageId, content: [{ type: 'text', text: '工作' }] });
+    if (messageId === 'first') {
+      await waitFor(() => onError.mock.calls.length);
+      expect(main.stop).toBeNull();
+      expect(frames.some((m) => m.t === 'error')).toBe(true);
+      expect(frames.some((m) => m.t === 'stop')).toBe(false);
+    }
+  }
+  await waitFor(() => main.stop);
+  write.mockImplementationOnce(fail);
+  expect(() => main.cancelRetry()).toThrow('disk full');
+  write.mockImplementationOnce(fail);
+  await expect(main.retry()).rejects.toThrow('disk full');
+  expect(main.stop?.state).toBe('waiting');
+  expect(stops.get(main.id)).toEqual(main.stop);
+  expect(await main.retry()).toBe(true);
 });
 
 it('MainSession 汇总卡片、停止记录并随事件 watch 广播', async () => {

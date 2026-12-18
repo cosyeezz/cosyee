@@ -68,6 +68,26 @@ function usageRows(store: unknown, sessionId: string) {
     .map((row) => ({ t: String(row.t), id: String(row.id), data: JSON.parse(String(row.data)) as EngineUsage }));
 }
 
+it('重开库后冷会话 exited 直接 send 就会拉起驱动', () => persisted(async (database) => {
+  const f = fixture(true, { database });
+  try {
+    const s = await (await f.registry.get(f.type)).open({ sessionId: 'cold', cwd: f.cwd });
+    await s.send(msg('first'));
+  } finally { await f.dispose(); }
+  const g = fixture(true, { database });
+  try {
+    expect((await g.registry.sessions())[0].status).toBe('exited');
+    const s = await g.registry.session('cold');
+    expect(s.state().status).toBe('idle');
+    expect(g.requests).toHaveLength(0);
+    expect(await s.send(msg('next'))).toMatchObject({ state: 'started' });
+    await s.close();
+    expect(s.state().status).toBe('exited');
+    expect(await s.send(msg('again'))).toMatchObject({ state: 'started' });
+    expect(g.requests.map((r) => r.messages[0].messageId)).toEqual(['next', 'again']);
+  } finally { await g.dispose(); }
+}));
+
 it('排队在关闭及重开后保留，撤回与已交付均保留去重记录，旧游标先拿快照', () => persisted(async (database) => {
   const f = fixture(true, { database });
   const s = await (await f.registry.get(f.type)).open({ cwd: f.cwd, systemPrompt: '指令' });

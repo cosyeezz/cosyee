@@ -9,6 +9,7 @@ import {
 } from '../../stops.js';
 import { EngineFault, fault, type EngineRegistry } from '../contract.js';
 import { SessionCards, type CardOptions } from './cards.js';
+import type { StopStore } from './stops.js';
 import {
   checkBinding, configure, displayText, openSession, resumeSession, type Binding, type NewSession, type Target,
 } from './session.js';
@@ -30,6 +31,7 @@ export interface MainOptions extends CardOptions {
   hostCards?: () => HostCards;
   decisions?: DecisionsHost;
   onEvent?: (event: EngineEvent) => void;
+  stops?: StopStore;
   loadStop?: () => StopInfo | null;
   saveStop?: (stop: StopInfo | null) => void;
   suggestAccount?: (from: AccountRef) => StopInfo['suggest'];
@@ -74,11 +76,13 @@ export class MainSession {
   private tracking?: Promise<void>;
   private mirror = createEngineSessionState();
   private stopped: StopInfo | null;
+  private readonly offStop?: () => void;
   private retryId?: string;
   private resetting = false;
 
   constructor(readonly binding: Binding, private readonly options: MainOptions = {}) {
-    this.stopped = options.loadStop?.() ?? null;
+    this.stopped = options.stops ? options.stops.get(this.id) : options.loadStop?.() ?? null;
+    this.offStop = options.stops?.onChange((_, info) => this.updateStop(info), this.id);
     this.cards = new SessionCards(this.session, () => {
       this.publish({ t: 'prompts', sessionId: this.id, items: this.cards.list() });
     }, { ...options, onApproved: (id, auto) => {
@@ -107,13 +111,13 @@ export class MainSession {
       if (event.kind === 'snapshot' || event.kind === 'request' || event.kind === 'request.closed') {
         this.cards.sync(this.mirror.requests);
       } else if (event.kind === 'turn.start') {
-        if (!this.retryId || !event.data.messageIds.includes(this.retryId)) this.setStop(null);
+        if (!this.retryId || !event.data.messageIds.includes(this.retryId)) this.trackStop(null);
       } else if (event.kind === 'turn.end') {
         this.retryId = undefined;
         if (event.data.outcome === 'error') {
           const error = event.data.error ?? fault('INTERNAL', '引擎执行失败').error;
-          this.setStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts));
-        } else this.setStop(null);
+          this.trackStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts));
+        } else this.trackStop(null);
         const focus = this.options.decisions?.takeCompactRequest(this.id);
         if (event.data.outcome !== 'ok') {
           this.options.decisions?.resetCycle?.(this.id);
@@ -181,11 +185,31 @@ export class MainSession {
     this.publish({ t: 'decisions', sessionId: this.id, items, archived });
   }
 
+  private updateStop(info: StopInfo | null) {
+    this.stopped = info;
+    this.publish({ t: 'stop', sessionId: this.id, info });
+  }
+
   private setStop(info: StopInfo | null) {
     if (this.stopped === info) return;
-    this.stopped = info;
-    this.options.saveStop?.(info);
-    this.publish({ t: 'stop', sessionId: this.id, info });
+    const { stops, saveStop } = this.options;
+    if (stops) {
+      if (info) stops.set(this.id, info);
+      else stops.clear(this.id);
+      return; // onChange 在写成功后统一刷新镜像并广播
+    }
+    saveStop?.(info);
+    this.updateStop(info);
+  }
+
+  // 事件没有等待写入结果的调用方。报告失败并继续观察后续回合。
+  private trackStop(info: StopInfo | null) {
+    try { this.setStop(info); }
+    catch (error) {
+      if (this.options.onError) this.options.onError(error);
+      else console.error('保存会话停止状态失败', error);
+      this.publish({ t: 'error', sessionId: this.id, message: '保存会话停止状态失败' });
+    }
   }
 
   cancelRetry() {
@@ -200,11 +224,23 @@ export class MainSession {
     const state = this.session.state();
     if (!stop || this.resetting || this.retryId || state.turn || state.queue.length || this.cards.list().length) return false;
     if (dueOnly && (stop.state !== 'waiting' || !stop.retryAt || stop.retryAt > Date.now())) return false;
+    // 只有恢复动作本身失败才改写 stopped，落盘异常直接交给调用方。
+    const execute = async (action: () => Promise<unknown>) => {
+      try { await action(); }
+      catch (e) {
+        this.retryId = undefined;
+        this.setStop({ ...stop, state: 'stopped', reason: e instanceof EngineFault ? e.message : '恢复执行失败' });
+        throw e;
+      }
+    };
     this.resetting = true;
     try {
-      if (dueOnly && stop.onReset && stop.onReset !== 'retry') {
-        if (!this.options.onReset) throw fault('UNSUPPORTED', '未接入该恢复操作');
-        await this.options.onReset(stop.onReset, stop);
+      const reset = stop.onReset;
+      if (dueOnly && reset && reset !== 'retry') {
+        await execute(async () => {
+          if (!this.options.onReset) throw fault('UNSUPPORTED', '未接入该恢复操作');
+          await this.options.onReset(reset, stop);
+        });
         if (this.stop === stop) this.setStop(null);
         return true;
       }
@@ -213,14 +249,11 @@ export class MainSession {
       }[stop.kind];
       const text = (dueOnly ? '【自动重试】' : '【重试】') + '上一次请求' + reason +
         '中断，请从中断处继续，不要重复已完成的步骤。';
-      this.retryId = randomUUID();
+      const messageId = randomUUID();
       this.setStop({ ...stop, attempts: stop.attempts + 1, state: 'retrying', at: Date.now() });
-      await this.send({ messageId: this.retryId, source: 'system', content: [{ type: 'text', text }] });
+      this.retryId = messageId;
+      await execute(() => this.send({ messageId, source: 'system', content: [{ type: 'text', text }] }));
       return true;
-    } catch (e) {
-      this.retryId = undefined;
-      this.setStop({ ...stop, state: 'stopped', reason: e instanceof EngineFault ? e.message : '恢复执行失败' });
-      throw e;
     } finally {
       this.resetting = false;
     }
@@ -256,6 +289,7 @@ export class MainSession {
 
   async detach() {
     this.controller.abort();
+    this.offStop?.();
     this.listeners.clear();
     this.cards.cancel();
     await this.tracking;
@@ -269,6 +303,7 @@ export class MainSessions {
   constructor(
     readonly registry: EngineRegistry,
     private readonly options: (info: EngineSessionInfo) => MainOptions = () => ({}),
+    private readonly stops?: StopStore,
   ) {}
 
   private key(id: string, machine = this.registry.machine) {
@@ -290,7 +325,9 @@ export class MainSessions {
       current.binding.info = binding.info;
       return current;
     }
-    const main = new MainSession(binding, this.options(binding.info));
+    const options = this.options(binding.info);
+    const local = binding.session.machine === this.registry.machine && binding.info.kind === 'chat';
+    const main = new MainSession(binding, local && this.stops ? { ...options, stops: this.stops } : options);
     this.active.set(key, main);
     return main.start();
   }

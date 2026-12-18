@@ -43,6 +43,7 @@ export class Store {
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS stops(session_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS inputs(s TEXT, id TEXT, item TEXT, PRIMARY KEY(s,id));
       CREATE INDEX IF NOT EXISTS pending ON inputs(s) WHERE item IS NOT NULL;
       CREATE TABLE IF NOT EXISTS turns(s TEXT, id TEXT, data TEXT, anchor TEXT, PRIMARY KEY(s,id));
@@ -53,6 +54,16 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usages(s TEXT, id TEXT, t TEXT, data TEXT, PRIMARY KEY(s,id));
       CREATE INDEX IF NOT EXISTS turn_usages ON usages(s,t);
     `);
+    // 老库只在建表时按 ordered_turns 取每个会话的最后一轮。旧的 interrupted 无法区分用户中断。
+    if (!this.sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inflight'").get()) {
+      this.transaction(() => this.db.exec(`
+        CREATE TABLE inflight(s TEXT PRIMARY KEY, t TEXT NOT NULL, tool INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO inflight(s,t)
+          SELECT sessions.id, turns.id FROM sessions JOIN turns ON turns.rowid=(
+            SELECT rowid FROM turns WHERE s=sessions.id ORDER BY rowid DESC LIMIT 1
+          ) WHERE json_extract(turns.data,'$.endedAt') IS NULL;
+      `));
+    }
   }
 
   private sql(query: string) {
@@ -102,11 +113,49 @@ export class Store {
 
   remove(id: string) {
     this.transaction(() => {
-      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages']) {
+      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
+      this.deleteStop(id);
       this.sql('DELETE FROM sessions WHERE id=?').run(id);
     });
+  }
+
+  readStop(s: string): unknown {
+    const row = this.sql('SELECT data FROM stops WHERE session_id=?').get(s);
+    return row && JSON.parse(String(row.data));
+  }
+  writeStop(s: string, data: unknown, updatedAt: number) {
+    this.sql(`INSERT INTO stops VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+      data=excluded.data, updated_at=excluded.updated_at`).run(s, JSON.stringify(data), updatedAt);
+  }
+  deleteStop(s: string) {
+    return this.sql('DELETE FROM stops WHERE session_id=?').run(s).changes > 0;
+  }
+  *stops() {
+    for (const row of this.sql('SELECT session_id,data FROM stops').iterate()) {
+      yield { sessionId: String(row.session_id), data: JSON.parse(String(row.data)) as unknown };
+    }
+  }
+  orphanStops() {
+    return this.sql('SELECT session_id FROM stops WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=session_id)')
+      .all().map((row) => String(row.session_id));
+  }
+
+  // 开轮和交付回执共用事务。宿主停机中断时保留这一行，下一轮覆盖，不随 fork 复制。
+  *inflight() {
+    for (const row of this.sql('SELECT s,t,tool FROM inflight ORDER BY rowid').iterate()) {
+      yield { sessionId: String(row.s), turnId: String(row.t), tool: !!row.tool };
+    }
+  }
+  hasInflight(s: string, t: string) {
+    return !!this.sql('SELECT 1 FROM inflight WHERE s=? AND t=?').get(s, t);
+  }
+  finishInflight(s: string, t: string) {
+    this.sql('DELETE FROM inflight WHERE s=? AND t=?').run(s, t);
+  }
+  toolRunning(s: string, t: string, running: boolean) {
+    this.sql('UPDATE inflight SET tool=? WHERE s=? AND t=?').run(Number(running), s, t);
   }
 
   seen(s: string, id: string) { return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND id=?').get(s, id); }
@@ -130,13 +179,15 @@ export class Store {
   start(s: string, turn: EngineTurn, anchor?: string) {
     this.transaction(() => {
       this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
+      this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
       this.bump(s);
     });
   }
-  end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number) {
+  end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number, hostInterrupted = false) {
     this.transaction(() => {
       this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
         .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
+      if (!hostInterrupted) this.finishInflight(s, turn.turnId);
       this.bump(s);
     });
   }
@@ -260,6 +311,7 @@ export class Store {
           .run(target, s, s, row);
       } else {
         this.sql('DELETE FROM turns WHERE s=? AND rowid>=?').run(s, row);
+        this.sql('DELETE FROM inflight WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);
         this.sql('DELETE FROM frames WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);
         this.sql('DELETE FROM locations WHERE s=? AND n NOT IN (SELECT n FROM frames WHERE s=?)').run(s, s);
         this.sql('DELETE FROM usages WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);

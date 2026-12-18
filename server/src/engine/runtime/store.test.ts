@@ -47,14 +47,48 @@ it('打开缺少新索引的旧 schema 数据库时自动补建索引并保留�
     `);
     old.prepare('INSERT INTO usages VALUES(?,?,?,?)').run('s', 'req-old', 'turn-old',
       JSON.stringify({ requestId: 'req-old', at: 1, scope: 'main', input: 1, output: 1, cacheRead: null, cacheWrite: null }));
+    old.prepare('INSERT INTO sessions VALUES(?,?,?)').run('s', JSON.stringify(record), 'old');
+    old.exec(`INSERT INTO turns VALUES('s','earlier','{}',NULL),('s','latest','{}',NULL)`);
     old.close();
     const store = new Store(file);
     try {
       expect(raw(store).prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='turn_usages'").get()?.name)
         .toBe('turn_usages');
       expect(raw(store).prepare('SELECT t FROM usages WHERE s=? AND id=?').get('s', 'req-old')?.t).toBe('turn-old');
+      expect([...store.inflight()]).toEqual([{ sessionId: 's', turnId: 'latest', tool: false }]);
+      store.finishInflight('s', 'latest');
+      store.writeStop('s', { opaque: [1] }, 10);
+      store.writeStop('s', { opaque: [2] }, 20);
     } finally { store.close(); }
+    const reopened = new Store(file);
+    try {
+      expect(reopened.readStop('s')).toEqual({ opaque: [2] });
+      expect(raw(reopened).prepare('SELECT updated_at FROM stops').get()?.updated_at).toBe(20);
+      expect([...reopened.inflight()]).toEqual([]);
+    } finally { reopened.close(); }
   } finally { await rm(root, { force: true, recursive: true }); }
+});
+
+it('删除会话和 stop 共用事务，最后一步失败时一并回滚', () => {
+  const store = new Store(':memory:');
+  try {
+    store.save(record);
+    store.start('s', { turnId: 't', messageIds: [], startedBy: 'engine', startedAt: 1 });
+    store.writeStop('s', { data: 1 }, 1);
+    store.writeStop('other', { data: 2 }, 2);
+    raw(store).exec(`CREATE TRIGGER fail_remove BEFORE DELETE ON sessions
+      BEGIN SELECT RAISE(ABORT, 'remove failure'); END`);
+    expect(() => store.remove('s')).toThrow(/remove failure/);
+    expect(store.readStop('s')).toEqual({ data: 1 });
+    expect(store.hasInflight('s', 't')).toBe(true);
+    expect(store.get('s')).toEqual(record);
+    raw(store).exec('DROP TRIGGER fail_remove');
+    store.remove('s');
+    expect(store.readStop('s')).toBeUndefined();
+    expect(store.hasInflight('s', 't')).toBe(false);
+    expect(store.get('s')).toBeUndefined();
+    expect(store.readStop('other')).toEqual({ data: 2 });
+  } finally { store.close(); }
 });
 
 it('usage 中途失败时不会留下半条用量或版本变更', async () => {
