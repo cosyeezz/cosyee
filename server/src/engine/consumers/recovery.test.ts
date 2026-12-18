@@ -127,6 +127,276 @@ it('停机保留待答请求，冷启动不续跑、不改写请求', async () =
   expect((await f.registry.session('s')).state().requests).toMatchObject([{ stale: true, plan: '原计划' }]);
 });
 
+async function unanswered(database: string) {
+  const old = fixture(true, { database });
+  try {
+    const s = await (await old.registry.get(old.type)).open({ sessionId: 's', cwd: old.cwd });
+    old.script([{ kind: 'question', questions: [{ question: '继续吗？', options: [] }] }]);
+    await s.send(msg('first'));
+    return s.state().requests[0].requestId;
+  } finally { await old.dispose(); }
+}
+
+it('冷启动后普通消息即使仿冒答复编号和元数据，也只会取消旧提问，正常结束后不再续跑', async () => {
+  const database = file();
+  const requestId = await unanswered(database);
+  const current = fixture(true, { database });
+  const events: unknown[] = [];
+  const mains = new MainSessions(current.registry, () => ({
+    onEvent(event) {
+      if (event.kind === 'request.closed' || event.kind === 'turn.start') events.push(event);
+    },
+  }));
+  try {
+    const main = await mains.resume('s');
+    await advance(0);
+    expect(main.cards.list()).toMatchObject([{ id: requestId, stale: true }]);
+    const { turnId } = await main.send({ ...msg('reply-' + requestId), meta: { requestId } });
+    await advance(0);
+    expect(events).toMatchObject([
+      { kind: 'request.closed', data: { requestId, reason: 'cancelled' } },
+      { kind: 'turn.start', data: { turnId } },
+    ]);
+    expect(main.state.lastTurn).toMatchObject({ turnId, outcome: 'ok' });
+    expect(main.session.state().requests).toEqual([]);
+    expect(main.state.requests).toEqual([]);
+    expect(main.cards.list()).toEqual([]);
+    expect(current.registry.store.get('s')?.requests).toEqual([]);
+  } finally { await mains.dispose(); await current.dispose(); }
+  const { recovery, resume, store } = setup(database);
+  recovery.start();
+  await advance();
+  expect(store.get('s')?.requests).toEqual([]);
+  expect([...store.inflight()]).toEqual([]);
+  expect(resume).not.toHaveBeenCalled();
+});
+
+it.each(['send', 'reply'])('%s 回执不匹配、尚未接收及最终拒收都保留旧提问和卡片', async (operation) => {
+  const database = file();
+  const requestId = await unanswered(database);
+  const current = fixture(true, { database });
+  const closed = vi.fn();
+  const mains = new MainSessions(current.registry, () => ({
+    onEvent(event) { if (event.kind === 'request.closed') closed(event.data); },
+  }));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const main = await mains.resume('s');
+    const s = await current.registry.session('s');
+    const saved = s.store.get('s')!.requests;
+    const previous = [...s.store.inflight()];
+    const { driver } = await current.registry.placement.driver(s.record.account);
+    const start = driver.start;
+    driver.start = async (spec, emit) => ({
+      ...await start(spec, emit),
+      async prompt({ messages }) {
+        emit({ kind: 'turn.start', data: { turnId: 'other', startedAt: 1, startedBy: 'message',
+          messageIds: messages.map(m => m.messageId) } });
+        await gate;
+        throw new Error('拒收');
+      },
+    });
+    const retained = () => {
+      expect(s.state().requests).toMatchObject([{ requestId, stale: true }]);
+      expect(s.store.get('s')?.requests).toEqual(saved);
+      expect([...s.store.inflight()]).toEqual(previous);
+      expect(main.cards.list()).toMatchObject([{ id: requestId, stale: true }]);
+      expect(closed).not.toHaveBeenCalled();
+    };
+    const sending = operation === 'send' ? main.send(msg('next')) : s.reply(requestId, { kind: 'skip' });
+    try {
+      await advance(0);
+      expect(s.busy).toBe(true);
+      expect(s.state().turn).toBeNull();
+      retained();
+    } finally {
+      release();
+      await expect(sending).rejects.toMatchObject({ code: 'INTERNAL', cause: expect.objectContaining({ message: '拒收' }) });
+    }
+    await advance(0);
+    retained();
+    expect(s.store.pending('s')).toEqual([]);
+  } finally { await mains.dispose(); await current.dispose(); }
+});
+
+it('旧答复已接收但只有不匹配的回执，等开轮才关闭原请求一次', async () => {
+  const database = file();
+  const requestId = await unanswered(database);
+  const { f, store } = setup(database);
+  const s = await f.registry.session('s');
+  const { driver } = await f.registry.placement.driver(s.record.account);
+  const start = driver.start;
+  const closed = vi.fn();
+  f.registry.options.onEvent = (_, event) => { if (event.kind === 'request.closed') closed(event.data); };
+  let deliver!: () => Promise<void>;
+  driver.start = async (spec, emit) => {
+    const live = await start(spec, emit);
+    return { ...live, async prompt(turn) {
+      emit({ kind: 'turn.start', data: { turnId: 'other', startedAt: 1, startedBy: 'message',
+        messageIds: turn.messages.map(m => m.messageId) } });
+      deliver = () => live.prompt(turn);
+    } };
+  };
+  expect(await s.reply(requestId, { kind: 'skip' })).toEqual({ ok: true });
+  expect(closed).not.toHaveBeenCalled();
+  expect(s.state().requests).toMatchObject([{ requestId, stale: true }]);
+  expect(store.get('s')?.requests).toMatchObject([{ requestId }]);
+  await deliver();
+  expect(closed.mock.calls).toEqual([[{ requestId, reason: 'answered' }]]);
+  expect(s.state().requests).toEqual([]);
+  expect(store.get('s')?.requests).toEqual([]);
+});
+
+it('旧答复编号已被占用时不假报 answered，也不丢掉待答快照', async () => {
+  const database = file();
+  const requestId = await unanswered(database);
+  const { f, store } = setup(database);
+  store.enqueue('s', { ...msg('reply-' + requestId), mode: 'queue', at: 2 });
+  const s = await f.registry.session('s');
+  const before = store.get('s')?.requests;
+  await expect(s.reply(requestId, { kind: 'skip' })).resolves.toEqual({ ok: false, reason: 'invalid' });
+  expect(f.requests).toEqual([]);
+  expect(s.state().requests).toMatchObject([{ requestId, stale: true }]);
+  expect(store.get('s')?.requests).toEqual(before);
+});
+
+it('直接答复旧提问只发一次 answered，同编号的新提问仍在卡片和磁盘中', async () => {
+  const database = file();
+  const requestId = await unanswered(database);
+  const f = fixture(true, { database });
+  const closed = vi.fn();
+  const mains = new MainSessions(f.registry, () => ({
+    onEvent(event) { if (event.kind === 'request.closed') closed(event.data); },
+  }));
+  try {
+    const main = await mains.resume('s');
+    await advance(0);
+    const { driver } = await f.registry.placement.driver(main.binding.info.account);
+    const start = driver.start;
+    const live = { kind: 'question' as const, requestId, questions: [{ question: '新问题', options: [] }], at: 2 };
+    driver.start = async (spec, emit) => {
+      const instance = await start(spec, emit);
+      return { ...instance, async prompt(turn) {
+        await instance.prompt(turn);
+        emit({ kind: 'request', data: live });
+      } };
+    };
+    f.script([{ kind: 'gate', id: 'hold' }]);
+    expect(await main.cards.reply(requestId, { kind: 'answer', answers: { '继续吗？': '是' } })).toEqual({ ok: true });
+    await advance(0);
+    expect(closed.mock.calls).toEqual([[{ requestId, reason: 'answered' }]]);
+    expect(f.requests).toMatchObject([{ messages: [{ messageId: 'reply-' + requestId }] }]);
+    expect(main.state.requests).toEqual([live]);
+    expect(main.cards.list()).toMatchObject([{ id: requestId, questions: live.questions }]);
+    expect(f.registry.store.get('s')?.requests).toEqual([live]);
+  } finally { await mains.dispose(); await f.dispose(); f.release('hold'); }
+});
+
+it.each(['dispose', 'close', '活跃库副本'])('冷启动后新消息取代旧提问，%s 重开只续新轮一次', async (method) => {
+  const database = file();
+  const requestId = await unanswered(database);
+  const current = fixture(true, { database });
+  const reopen = method === '活跃库副本' ? file() : database;
+  let turnId: string;
+  try {
+    const s = await current.registry.session('s');
+    expect(s.state().requests).toMatchObject([{ requestId, stale: true }]);
+    current.script([{ kind: 'gate', id: 'hold' }]);
+    await s.send(msg('next'));
+    turnId = s.state().turn!.turnId;
+    if (method === 'close') await s.close();
+    if (method === '活跃库副本') {
+      // 在宿主收尾之前取一致副本模拟崩溃，原库仍正常释放。
+      const { db } = s.store as unknown as { db: DatabaseSync };
+      db.prepare('VACUUM INTO ?').run(reopen);
+    }
+  } finally { await current.dispose(); current.release('hold'); }
+  const { recovery, f, store, options } = setup(reopen);
+  expect([...store.inflight()]).toEqual([{ sessionId: 's', turnId, tool: false }]);
+  const requests = store.get('s')?.requests;
+  const resume = vi.spyOn(await f.registry.session('s'), 'resumeInterrupted');
+  recovery.start();
+  await advance();
+  expect(resume.mock.calls.map(([id]) => id)).toEqual([turnId]);
+  expect(requests).toEqual([]);
+  expect(f.requests).toMatchObject([{ messages: [{ source: 'system', content: [{ text: '服务已重启，从中断处继续。' }] }] }]);
+  expect([...store.inflight()]).toEqual([]);
+  const next = new Recovery(options);
+  next.start();
+  await advance();
+  await next.dispose();
+  expect(resume).toHaveBeenCalledTimes(1);
+  expect(f.requests).toHaveLength(1);
+});
+
+it.each(['unqueue', 'sendNow'])('恢复批次已接收但未开轮时 %s 不能抢走 q1，开轮只交付一次', async (operation) => {
+  const { recovery, seed, f, store } = setup();
+  seed();
+  for (const id of ['q1', 'q2']) store.enqueue('s', { ...msg(id), mode: 'queue', at: 2 });
+  const session = await f.registry.session('s');
+  const { driver } = await f.registry.placement.driver(session.record.account);
+  const start = driver.start;
+  let deliver!: () => Promise<void>;
+  driver.start = async (spec, emit) => {
+    const live = await start(spec, emit);
+    // prompt 已 resolve，延后模拟驱动的 turn.start，让控制命令进入 pending.batch 窗口。
+    return { ...live, async prompt(turn) { deliver = () => live.prompt(turn); } };
+  };
+  recovery.start();
+  await advance();
+  expect(session.busy).toBe(true);
+  expect(session.state().turn).toBeNull();
+  expect(session.state().queue.map(q => q.messageId)).toEqual(['q1', 'q2']);
+  if (operation === 'unqueue') expect(await session.unqueue('q1')).toBe(false);
+  else await expect(session.sendNow('q1')).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+  expect(store.pending('s').map(q => q.messageId)).toEqual(['q1', 'q2']);
+  await deliver();
+  expect(f.requests).toMatchObject([{ messages: [{ source: 'system' }, { messageId: 'q1' }, { messageId: 'q2' }] }]);
+  expect(session.state().queue).toEqual([]);
+  expect(store.pending('s')).toEqual([]);
+  expect((await session.history()).entries).toMatchObject([{ uuid: expect.any(String) }, { uuid: 'q1' }, { uuid: 'q2' }]);
+  expect(await session.send(msg('q1'))).toEqual({ state: 'duplicate' });
+});
+
+it('旧计划答复遇到 duplicate 不触发批准，保留原卡片和同编号的普通排队消息', async () => {
+  const database = file();
+  const old = fixture(true, { database });
+  let requestId: string;
+  try {
+    const s = await (await old.registry.get(old.type)).open({ sessionId: 's', cwd: old.cwd });
+    old.script([{ kind: 'plan', plan: '原计划' }]);
+    await s.send(msg('first'));
+    requestId = s.state().requests[0].requestId;
+    // 普通客户端可以先占用这个编号，重启后仍有去重凭据，但从未投递过批准。
+    expect(await s.send(msg('reply-' + requestId))).toEqual({ state: 'queued' });
+  } finally { await old.dispose(); }
+
+  const f = fixture(true, { database });
+  const { store } = f.registry;
+  const onApproved = vi.fn();
+  const closed = vi.fn();
+  const mains = new MainSessions(f.registry, () => ({
+    onApproved,
+    onEvent(event) { if (event.kind === 'request.closed') closed(event.data); },
+  }));
+  try {
+    const main = await mains.resume('s');
+    await advance(0);
+    const snapshot = () => ({
+      requests: main.session.state().requests, cards: main.cards.list(), saved: store.get('s')?.requests,
+      pending: store.pending('s'), inflight: [...store.inflight()],
+    });
+    const before = snapshot();
+    expect(before.cards).toMatchObject([{ id: requestId, stale: true, plan: '原计划' }]);
+    expect(before.pending).toMatchObject([msg('reply-' + requestId)]);
+    const result = await main.cards.reply(requestId, { kind: 'approve' });
+    await advance(0);
+    expect({ result, closed: closed.mock.calls, approved: onApproved.mock.calls, sent: f.requests, after: snapshot() })
+      .toEqual({ result: { ok: false, reason: 'invalid' }, closed: [], approved: [], sent: [], after: before });
+  } finally { await mains.dispose(); await f.dispose(); }
+});
+
 it('工具执行中停机补核实提示，结束工具后恢复通用提示', async () => {
   const database = file();
   const old = fixture(true, { database });

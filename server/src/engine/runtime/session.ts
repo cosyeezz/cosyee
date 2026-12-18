@@ -42,6 +42,7 @@ export class Session implements EngineSession {
   private readonly steering = new Set<string>();
   private pending?: {
     turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean; batch?: EngineQueueItem[];
+    replyTo?: string;
   };
   private stopping = false;
   private hostClosing = false;
@@ -212,8 +213,18 @@ export class Session implements EngineSession {
     const { anchor, ...turn } = data;
     this.transaction(() => {
       if (this.persistent) this.store.start(this.sessionId, turn, anchor);
-      // 显式 close 后本实例又被直接复用，前一轮的待答快照不再属于新回合。
-      if (this.record.requests?.length && !this.current.requests.length) this.rememberRequests();
+      if (this.record.requests?.length && turn.startedBy === 'message' && pending?.turnId === turn.turnId) {
+        // 只在交付事务中撤下被新轮取代的旧卡片。答复身份来自 reply，不能相信客户端的编号或 meta。
+        const requests = this.current.requests;
+        for (const request of requests) {
+          if (!request.stale) continue;
+          const { requestId } = request;
+          const reason = requestId === pending.replyTo ? 'answered' : 'cancelled';
+          this.stream.publish('request.closed', { requestId, reason }, ts);
+        }
+        // 显式 close 后复用同一句柄时，旧快照只留在磁盘上。
+        if (!requests.length || requests.length !== this.current.requests.length) this.rememberRequests();
+      }
       this.stream.publish('turn.start', turn, ts);
       if (pending?.turnId === turn.turnId) {
         this.pending = undefined;
@@ -402,11 +413,11 @@ export class Session implements EngineSession {
   }
 
   private async prompt(item: EngineQueueItem, queued: boolean,
-      recovery?: { live: DriverSession; batch: EngineQueueItem[] }): Promise<SendResult> {
+      recovery?: { live: DriverSession; batch: EngineQueueItem[] }, replyTo?: string): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
     const batch = recovery?.batch;
     const turnId = randomUUID();
-    this.pending = { turnId, item, queued, accepted: false, batch };
+    this.pending = { turnId, item, queued, accepted: false, batch, replyTo };
     const unconfirmed = () => batch ? !this.store.seen(this.sessionId, item.messageId) : this.current.queue.includes(item);
     try {
       const messages = [this.message(item)];
@@ -460,7 +471,7 @@ export class Session implements EngineSession {
     });
   }
 
-  private async submit(input: EngineMessage): Promise<SendResult> {
+  private async submit(input: EngineMessage, replyTo?: string): Promise<SendResult> {
     const id = input.messageId;
     if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {
       throw fault('INVALID_ARGUMENT', '消息参数无效');
@@ -474,7 +485,7 @@ export class Session implements EngineSession {
     if (this.persistent) this.store.enqueue(this.sessionId, item);
     else this.temporaryIds.add(id);
     if (!this.busy && !this.current.queue.length) {
-      try { return await this.prompt(item, false); }
+      try { return await this.prompt(item, false, undefined, replyTo); }
       catch (e) {
         if (this.current.queue.includes(item)) throw e;
         if (this.persistent) this.store.reject(this.sessionId, id);
@@ -556,7 +567,12 @@ export class Session implements EngineSession {
       if (r.stale) {
         const text = reply.kind === 'answer' ? JSON.stringify(reply.answers) : reply.kind === 'revise'
           ? reply.feedback : reply.kind === 'approve' ? '批准计划' : reply.message ?? '跳过问题';
-        await this.submit({ messageId: 'reply-' + requestId, content: [{ type: 'text', text }], meta: { requestId } });
+        const result = await this.submit({
+          messageId: 'reply-' + requestId, content: [{ type: 'text', text }], meta: { requestId },
+        }, requestId);
+        if (result.state === 'duplicate') return { ok: false, reason: 'invalid' };
+        // 直接投递由匹配的开轮回执关闭，不能抢在回执之前或误关同编号的新请求。
+        if (result.state === 'started' || !this.current.requests.includes(r)) return { ok: true };
       } else {
         const result = await this.live?.reply(requestId, reply);
         if (!result?.ok) return result ?? { ok: false, reason: 'stale' };

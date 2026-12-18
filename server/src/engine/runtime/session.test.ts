@@ -165,16 +165,92 @@ it('请求在进程失联后保留，重开时答复一次作为新消息续接'
     exit({ kind: 'exit', data: { reason: 'crashed' } });
     expect(s.state().requests[0]?.stale).toBe(true);
   } finally { await f.dispose(); }
-  const g = fixture(true, { database });
+  const closed: unknown[] = [];
+  const g = fixture(true, { database, onEvent(_, event) {
+    if (event.kind === 'request.closed') closed.push(event.data);
+  } });
   try {
     const resumed = await g.registry.session(s.sessionId);
     const [r] = resumed.state().requests;
     expect(r).toMatchObject({ stale: true, plan: '安排' });
     expect(await resumed.reply(r.requestId, { kind: 'approve' })).toEqual({ ok: true });
     expect(await resumed.reply(r.requestId, { kind: 'approve' })).toEqual({ ok: false, reason: 'stale' });
-    expect(g.requests).toHaveLength(1);
+    expect(g.requests).toMatchObject([{ messages: [{ messageId: 'reply-' + r.requestId }] }]);
+    expect(closed).toEqual([{ requestId: r.requestId, reason: 'answered' }]);
+    expect(resumed.store.get(s.sessionId)?.requests).toEqual([]);
     expect(resumed.state().requests).toEqual([]);
   } finally { await g.dispose(); }
+}));
+
+it('显式 close 后同句柄开新轮也清除仅留在磁盘的旧待答快照', () => persisted(async (database) => {
+  const f = fixture(true, { database });
+  try {
+    const s = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
+    f.script([{ kind: 'plan', plan: '旧计划' }]);
+    await s.send(msg('first'));
+    await s.close();
+    expect(s.state().requests).toEqual([]);
+    expect(s.store.get(s.sessionId)?.requests).toMatchObject([{ plan: '旧计划' }]);
+    f.script([{ kind: 'gate', id: 'hold' }]);
+    await s.send(msg('new'));
+    expect(s.store.get(s.sessionId)?.requests).toEqual([]);
+    expect(s.store.hasInflight(s.sessionId, s.state().turn!.turnId)).toBe(true);
+  } finally { await f.dispose(); f.release('hold'); }
+}));
+
+it.each(['回执', '退出补开轮'])('待投递时自主事件不清旧请求，匹配%s只关闭 stale 并同步保存', method => persisted(async (database) => {
+  const old = fixture(true, { database });
+  try {
+    const s = await (await old.registry.get(old.type)).open({ sessionId: 's', cwd: old.cwd });
+    old.script([{ kind: 'plan', plan: '旧计划' }]);
+    await s.send(msg('first'));
+  } finally { await old.dispose(); }
+
+  const events: EngineEvent[] = [];
+  const f = fixture(true, { database, onEvent(_, event) { events.push(event); } });
+  try {
+    const s = await f.registry.session('s');
+    const [stale] = s.state().requests;
+    const { driver } = await f.registry.placement.driver(s.record.account);
+    const start = driver.start;
+    let emit!: (event: DriverEvent) => void;
+    driver.start = async (spec, send) => {
+      emit = send;
+      return { ...await start(spec, send), async prompt() {
+        // 在确认接收前另有自主回合，不能把它当作这条消息的交付回执。
+        send({ kind: 'turn.start', data: { turnId: 'auto', startedBy: 'engine', messageIds: [], startedAt: 1 } });
+        send({ kind: 'turn.end', data: { outcome: 'ok' } });
+      } };
+    };
+    const { turnId } = await s.send(msg('new'));
+    expect(s.state().requests).toEqual([stale]);
+    expect(s.store.get('s')?.requests).toMatchObject([{ requestId: stale.requestId }]);
+    expect(events.filter(e => e.kind === 'request.closed')).toEqual([]);
+    events.length = 0;
+    if (method === '回执') {
+      const live = { kind: 'question' as const, requestId: 'live', questions: [], at: 2 };
+      emit({ kind: 'request', data: live });
+      const receipt: DriverEvent = { kind: 'turn.start',
+        data: { turnId: turnId!, startedBy: 'message', messageIds: ['new'], startedAt: 3 } };
+      vi.spyOn(s.store, 'start').mockImplementationOnce(() => { throw new Error('开轮写入失败'); });
+      expect(() => emit(receipt)).toThrow('开轮写入失败');
+      expect(s.state().requests).toEqual([stale, live]);
+      expect(s.store.get('s')?.requests).toEqual([stale, live]);
+      emit(receipt);
+      expect(s.state().requests).toEqual([live]);
+      expect(s.store.get('s')?.requests).toEqual([live]);
+    } else {
+      await s.close();
+      expect(s.state().requests).toEqual([]);
+      expect(s.store.get('s')?.requests).toEqual([]);
+    }
+    expect(events.filter(e => e.kind === 'request.closed' || e.kind === 'turn.start')).toMatchObject([
+      { kind: 'request.closed', data: { requestId: stale.requestId, reason: 'cancelled' } },
+      { kind: 'turn.start', data: { turnId } },
+    ]);
+    expect([...s.store.inflight()]).toEqual([{ sessionId: 's', turnId, tool: false }]);
+    expect(s.store.pending('s')).toEqual([]);
+  } finally { await f.dispose(); }
 }));
 
 it.each([{ eventLimit: 1 }, { byteLimit: 400 }])('补发窗口 %o 淘汰最旧的帧，慢订阅先收截断快照', async (limits) => {

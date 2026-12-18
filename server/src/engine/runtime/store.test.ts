@@ -47,8 +47,14 @@ it('打开缺少新索引的旧 schema 数据库时自动补建索引并保留�
     `);
     old.prepare('INSERT INTO usages VALUES(?,?,?,?)').run('s', 'req-old', 'turn-old',
       JSON.stringify({ requestId: 'req-old', at: 1, scope: 'main', input: 1, output: 1, cacheRead: null, cacheWrite: null }));
-    old.prepare('INSERT INTO sessions VALUES(?,?,?)').run('s', JSON.stringify(record), 'old');
-    old.exec(`INSERT INTO turns VALUES('s','earlier','{}',NULL),('s','latest','{}',NULL)`);
+    const save = old.prepare('INSERT INTO sessions VALUES(?,?,?)');
+    for (const sessionId of ['s', 'done', 'mixed']) {
+      save.run(sessionId, JSON.stringify({ ...record, sessionId }), 'old');
+    }
+    old.exec(`INSERT INTO turns VALUES
+      ('s','earlier','{}',NULL),('s','latest','{}',NULL),
+      ('done','finished','{"endedAt":2}',NULL),
+      ('mixed','unfinished','{}',NULL),('mixed','last','{"endedAt":3,"outcome":"interrupted"}',NULL)`);
     old.close();
     const store = new Store(file);
     try {
