@@ -163,10 +163,10 @@ export class BrowserSession {
     for (const t of this.tabs.values()) {
       if (t.origin && same(t.origin, actor)) t.origin = undefined;
       if (!same(t.owner, actor)) continue;
+      // 归还保留当前暂停状态，完整窗口关闭时也不替新主人恢复操作。
       t.owner = t.origin ?? user;
       t.origin = undefined;
       t.windowPaused = undefined;
-      if (t.owner.kind === 'user') t.paused = true;
     }
     this.notify();
   }

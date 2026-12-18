@@ -497,7 +497,7 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
     expect(session.busy).toBe(false);
     const tab = session.list(user).tabs.find(t => t.targetId === tabId);
     expect(tab?.owner.kind).toBe('user');
-    expect(tab?.paused).toBe(true);
+    expect(tab?.paused).toBe(false);
     await expect(watcher.receive({ type: 'ack', seq: 1 }))
       .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
 
@@ -506,6 +506,150 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
     expect(session.busy).toBe(false);
     expect(h.local.sessionCalls).toEqual([]);
     expect(h.local.stopCalls).toEqual([]);
+  });
+
+  it('release 在 vm.open 期间取消同一 actor 的登记，旧会话单独 stop', async () => {
+    const { facade, vm, startOpen } = makeControlledHarness();
+    const actor = sessionActor();
+    const a = await startOpen(actor);
+    facade.release({ ...actor, label: '改名后' });
+    const stale = fakeVmSession();
+    a.gate.resolve(stale.session);
+    await expect(a.opening).rejects.toMatchObject({ code: 'SESSION_CLOSED', error: { retryable: false } });
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    facade.release(actor);
+    expect(stale.release).not.toHaveBeenCalled();
+    expect(facade['sessions'].size).toBe(0);
+    expect(facade['openTokens'].size).toBe(0);
+    expect(facade['openingActors'].size).toBe(0);
+  });
+
+  it('release 后同一 actor 可以重开，旧代次迟到不会覆盖或停止新会话', async () => {
+    const { facade, vm, startOpen } = makeControlledHarness();
+    const actor = sessionActor();
+    const a = await startOpen(actor);
+    facade.release(actor);
+    const b = await startOpen(actor);
+    const fresh = fakeVmSession();
+    b.gate.resolve(fresh.session);
+    expect(expectVm(await b.opening).session).toBe(fresh.session);
+    a.gate.resolve(fakeVmSession().session);
+    await expect(a.opening).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    expect(vm.stopCalls).toEqual([]);
+    expect(fresh.release).not.toHaveBeenCalled();
+    facade.release(actor);
+    expect(fresh.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('release 只取消对应 actor，保护同一身份较早发起的其他 actor 的 open', async () => {
+    const { facade, vm, startOpen } = makeControlledHarness();
+    const a = await startOpen(userActor());
+    const actor = sessionActor();
+    const b = await startOpen(actor);
+    facade.release(actor);
+    b.gate.resolve(fakeVmSession().session);
+    await expect(b.opening).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    expect(vm.stopCalls).toEqual([]);
+    a.gate.resolve(fakeVmSession().session);
+    expectVm(await a.opening);
+    expect(facade['pendingVmStops'].size).toBe(0);
+    expect(vm.stopCalls).toEqual([]);
+  });
+
+  it('等待绑定时 release 也能取消 open 和 watch，不启动 VM', async () => {
+    const { facade, vmHost } = makeHarness();
+    const actor = sessionActor();
+    const opening = facade.open(VM_PROFILE, actor);
+    const watching = facade.watch(VM_PROFILE, actor, 'tab-a', vi.fn());
+    facade.release(actor);
+    await expect(opening).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    await expect(watching).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    expect(vmHost.ensureCalls).toBe(0);
+  });
+
+  it('watch 等待 open 返回期间表项被释放，不重新登记也不创建底层 watcher', async () => {
+    const { facade, vm } = makeControlledHarness();
+    const actor = sessionActor();
+    const watching = facade.watch(VM_PROFILE, actor, 'tab-a', vi.fn());
+    await until(() => vm.openCalls.length === 1);
+    const { session, release } = fakeVmSession();
+    const watch = vi.fn();
+    vm.openCalls[0]!.gate.resolve(Object.assign(session, { watch }));
+    // 让 vm.open 的续体先登记，再在 watch 的续体读取表项前释放。
+    await Promise.resolve();
+    facade.release(actor);
+    await expect(watching).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(watch).not.toHaveBeenCalled();
+    expect(facade['sessions'].size).toBe(0);
+  });
+
+  it('dispose 后 open 在读绑定前就拒绝，两个后端都不启动', async () => {
+    const { facade, local, egress, vmHost } = makeHarness();
+    facade.dispose();
+    const lookup = vi.spyOn(egress, 'namespaceOf');
+    for (const id of ['default', VM_PROFILE]) {
+      await expect(facade.open(id, userActor())).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    }
+    expect(lookup).not.toHaveBeenCalled();
+    expect(local.sessionCalls).toEqual([]);
+    expect(vmHost.ensureCalls).toBe(0);
+  });
+
+  it('等待绑定时 dispose 也能取消 open，不返回本机会话也不启动 VM', async () => {
+    const { facade, local, vmHost } = makeHarness();
+    const actor = sessionActor();
+    const localOpening = facade.open('default', actor);
+    const vmOpening = facade.open(VM_PROFILE, actor);
+    facade.dispose();
+    for (const opening of [localOpening, vmOpening]) {
+      await expect(opening).rejects.toMatchObject({
+        code: 'SESSION_CLOSED', error: { retryable: false },
+      });
+    }
+    expect(local.sessionCalls).toEqual([]);
+    expect(vmHost.ensureCalls).toBe(0);
+  });
+
+  it.each([false, true])('vm.open 期间 dispose，迟到成功不登记也不 stop（版本已递增 %s）', async bumped => {
+    const { facade, vm, egress, startOpen } = makeControlledHarness();
+    if (bumped) {
+      facade.backendOf(VM_PROFILE);
+      egress.set(VM_PROFILE, NS2);
+    }
+    const a = await startOpen();
+    const stops = [...vm.stopCalls];
+    expect(stops).toEqual(bumped ? [VM_PROFILE] : []);
+    facade.dispose();
+    const late = fakeVmSession();
+    a.gate.resolve(late.session);
+    const result = await a.opening.catch(error => error);
+    expect(vm.stopCalls).toEqual(stops);
+    expect(late.release).not.toHaveBeenCalled();
+    expect(facade['sessions'].size).toBe(0);
+    expect(facade['bindings'].size).toBe(0);
+    expect(result).toMatchObject({ code: 'SESSION_CLOSED', error: { retryable: false } });
+  });
+
+  it('dispose 清空待补停标记，迟到的失败和成功都不能再 stop', async () => {
+    const { facade, vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    const b = await startOpen();
+    const c = await startOpen();
+    await a.returnStale();
+    expect(facade['pendingVmStops'].has(VM_PROFILE)).toBe(true);
+    facade.dispose();
+    expect(facade['pendingVmStops'].size).toBe(0);
+    expect(facade['openTokens'].size).toBe(0);
+    expect(facade['openingActors'].size).toBe(0);
+    await b.fail();
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    c.gate.resolve(fakeVmSession().session);
+    const result = await c.opening.catch(error => error);
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    expect(result).toMatchObject({ code: 'SESSION_CLOSED' });
+    expect(facade['pendingVmStops'].size).toBe(0);
   });
 
   it('VM 改回未绑定：同步关闭观察者，等待旧 VM 停止后打开本机，不回退旧 VM', async () => {
@@ -603,6 +747,29 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
     expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
   });
 
+  it('两个过期 open 按大序号到小序号返回，清理后不残留也不误停后续会话', async () => {
+    const { facade, vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    const b = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    await until(() => vm.stopCalls.length === 1);
+    await b.returnStale();
+    await a.returnStale();
+    expect(facade['pendingVmStops'].size).toBe(0);
+    expect(facade['openTokens'].size).toBe(0);
+    expect(facade['sessions'].size).toBe(0);
+    const stops = [...vm.stopCalls];
+    expect(stops.length).toBeGreaterThan(1);
+    const fresh = fakeVmSession();
+    const c = await startOpen();
+    c.gate.resolve(fresh.session);
+    expect(expectVm(await c.opening).session).toBe(fresh.session);
+    const next = await startOpen();
+    await next.fail();
+    expect(vm.stopCalls).toEqual(stops);
+    expect(fresh.release).not.toHaveBeenCalled();
+  });
+
   it.each(['B', 'B→C', 'C→B'])('A 先返回，较新的 open 按 %s 失败后只补一次 stop', async order => {
     const { vm, egress, startOpen } = makeControlledHarness();
     const a = await startOpen();
@@ -686,11 +853,12 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
       .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
     expect(session.list(actor).tabs.map(t => t.targetId).sort()).toEqual([tab1, tab2].sort());
 
+    const before = session.list(user).tabs;
     h.facade.release(actor);
     const released = session.list(user).tabs;
+    expect(released.map(tab => [tab.targetId, tab.paused])).toEqual(before.map(tab => [tab.targetId, tab.paused]));
     for (const tab of released) {
       expect(tab.owner.kind).toBe('user');
-      expect(tab.paused).toBe(true);
     }
     expect(session.busy).toBe(false);
     expect(h.local.sessionCalls).toEqual([]);

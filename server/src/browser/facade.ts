@@ -221,6 +221,8 @@ export class BrowserFacade implements BrowserProfileLookup {
   /** 等待更新的 open 结束后再补 stop，只记已返回的最新过期序号，不持有会话句柄。 */
   private readonly pendingVmStops = new Map<string, number>();
   private openSequence = 0;
+  /** 只为有在途请求的 actor 保留释放代次，最后一个请求结束即移除。 */
+  private readonly openingActors = new Map<string, { generation: number; pending: number }>();
   private readonly sessions = new Map<string, Map<string, VmSessionEntry>>();
   private readonly listeners = new Set<() => void>();
   private readonly closeChains = new Map<string, Promise<void>>();
@@ -400,12 +402,36 @@ export class BrowserFacade implements BrowserProfileLookup {
 
   // ───────────────────────── 打开与宿主会话表 ─────────────────────────
 
-  async open(profileId: string, actor: BrowserTabOwner): Promise<OpenedBrowserSession> {
-    const namespaceId = await this.currentBinding(profileId);
-    if (namespaceId === null) {
-      // 未绑定 Namespace：完全交给本机 BrowserManager，不改旧 caller 登记/释放路径。
-      return { backend: 'local', profileId, namespaceId: null, session: this.local.session(profileId) };
+  open(profileId: string, actor: BrowserTabOwner): Promise<OpenedBrowserSession> {
+    return this.openSession(profileId, actor, false);
+  }
+
+  private async openSession(
+    profileId: string, actor: BrowserTabOwner, vmOnly: boolean,
+  ): Promise<OpenedBrowserSession> {
+    if (this.disposed) throw fault('SESSION_CLOSED', '浏览器门面已关闭');
+    const key = actorKey(actor);
+    const state = this.openingActors.get(key) ?? { generation: 0, pending: 0 };
+    const generation = state.generation;
+    if (state.pending++ === 0) this.openingActors.set(key, state);
+    try {
+      const namespaceId = await this.currentBinding(profileId);
+      if (this.disposed) throw fault('SESSION_CLOSED', '浏览器门面已关闭');
+      if (namespaceId === null) {
+        if (vmOnly) throw fault('UNSUPPORTED', '本机浏览器身份不使用隔离浏览器观察');
+        // 本机 caller 仍由 BrowserManager 管理。
+        return { backend: 'local', profileId, namespaceId, session: this.local.session(profileId) };
+      }
+      if (state.generation !== generation) throw fault('SESSION_CLOSED', '浏览器会话已释放');
+      return await this.openVmSession(profileId, actor, namespaceId, generation);
+    } finally {
+      if (--state.pending === 0) this.openingActors.delete(key);
     }
+  }
+
+  private async openVmSession(
+    profileId: string, actor: BrowserTabOwner, namespaceId: string, generation: number,
+  ): Promise<OpenedBrowserSession> {
     const bindingVersion = this.bindingVersionOf(profileId);
     const openToken = ++this.openSequence;
     const tokens = this.openTokens.get(profileId) ?? new Set<number>();
@@ -418,11 +444,18 @@ export class BrowserFacade implements BrowserProfileLookup {
     } catch (error) {
       this.finishVmOpen(profileId, openToken);
       const pending = this.pendingVmStops.get(profileId);
-      if (pending !== undefined) await this.discardStaleVmSession(profileId, pending);
+      if (!this.disposed && pending !== undefined) await this.discardStaleVmSession(profileId, pending);
       // VM 报错原样传播；绝不调用本机浏览器，也绝不直连。
       throw error;
     }
     this.finishVmOpen(profileId, openToken);
+    // dispose 后由宿主负责后端生命周期，迟到的结果不能再读绑定、登记或 stop。
+    if (this.disposed) throw fault('SESSION_CLOSED', '浏览器门面已关闭');
+    if (this.openingActors.get(actorKey(actor))?.generation !== generation) {
+      // release 只使当前 actor 过期。其它 actor 更早发起的 open 也可能有效，序号从 1 开始。
+      await this.discardStaleVmSession(profileId, 0);
+      throw fault('SESSION_CLOSED', '浏览器会话已释放');
+    }
 
     // 先同步漏掉的绑定变化（按值更新版本），再按版本判断是否发生过改绑（包括 ns1→ns2→ns1 的 ABA）。
     this.readBinding(profileId);
@@ -495,17 +528,14 @@ export class BrowserFacade implements BrowserProfileLookup {
     send: VmWatchSend,
     window = false,
   ): Promise<VmWatcher> {
-    const namespaceId = await this.currentBinding(profileId);
-    if (namespaceId === null) {
-      throw fault('UNSUPPORTED', '本机浏览器身份不使用隔离浏览器观察');
-    }
-    const opened = await this.open(profileId, actor);
+    const opened = await this.openSession(profileId, actor, true);
     if (opened.backend !== 'vm') {
       throw fault('UNSUPPORTED', '本机浏览器身份不使用隔离浏览器观察');
     }
-    let entry = this.sessions.get(actorKey(actor))?.get(profileId);
+    const entry = this.sessions.get(actorKey(actor))?.get(profileId);
     if (!entry || entry.session !== opened.session || entry.namespaceId !== opened.namespaceId) {
-      entry = this.trackVmSession(actor, profileId, opened.namespaceId, opened.session);
+      // open 返回到建立观察之间可能已被释放或替换，不得重新登记旧会话。
+      throw fault('SESSION_CLOSED', '浏览器会话已关闭');
     }
     const raw = await entry.session.watch(actor, targetId, send, window);
     if (this.sessions.get(actorKey(actor))?.get(profileId) !== entry) {
@@ -534,6 +564,8 @@ export class BrowserFacade implements BrowserProfileLookup {
   /** 会话删除或委派结束时移除该 actor 的 VM 表项、关闭观察者并交还页签归属。连接关闭不用此方法。 */
   release(actor: BrowserTabOwner): void {
     const key = actorKey(actor);
+    const opening = this.openingActors.get(key);
+    if (opening) opening.generation++;
     const byProfile = this.sessions.get(key);
     if (!byProfile) return;
     this.sessions.delete(key);
@@ -635,6 +667,7 @@ export class BrowserFacade implements BrowserProfileLookup {
     this.sessions.clear();
     this.bindings.clear();
     this.bindingVersions.clear();
+    this.openingActors.clear();
     this.openTokens.clear();
     this.pendingVmStops.clear();
   }

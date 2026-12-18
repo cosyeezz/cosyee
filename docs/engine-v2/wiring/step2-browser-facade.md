@@ -1,13 +1,13 @@
 # engine-v2 step2：浏览器门面（BrowserFacade）
 
-门面已实现按绑定版本判定过期、保护新会话、在更新的 open 全部失败后补停旧会话，以及按连接释放 watcher。生产 HTTP/WebSocket 调用点尚未接入。
+门面已实现按绑定版本判定过期、保护新会话、在更新的 open 全部失败后补停旧会话、open 在途时 release(actor) / dispose 的取消语义，以及按连接释放 watcher。生产 HTTP/WebSocket 调用点尚未接入。
 
 ## 交付文件
 
 | 文件 | 说明 |
 | --- | --- |
 | `server/src/browser/facade.ts` | 新增 `BrowserFacade`：按出口绑定分流本机 / VM、绑定变化清理、合并 `BrowserProfileLookup`、宿主 VM 会话表与 `release(actor)` / `releaseWatcher(watcher)`、错误映射、能力描述 |
-| `server/src/browser/facade.test.ts` | 48 个用例，使用真实 `VmBrowserManager` + `vm/fakes.ts` 及可控的 `ControlledVm`，不启动真实浏览器 / WSL |
+| `server/src/browser/facade.test.ts` | 59 个用例，使用真实 `VmBrowserManager` + `vm/fakes.ts` 及可控的 `ControlledVm`，不启动真实浏览器 / WSL |
 | `docs/engine-v2/wiring/step2-browser-facade.md` | 本文档 |
 
 导出接口摘要：
@@ -33,20 +33,31 @@
    - 清理失败记入 `closeErrors`：`open/stop` 先等待清理链，失败会 `fault('EGRESS_BLOCKED', ...)`（retryable），不会静默切到新后端；后续再次调用会重试旧后端关闭，成功后才放行。
 5. **每个 profile 独立记录绑定版本**。`handleEgressChange` 或 `readBinding` 每观察到一次绑定变化，版本号就递增。`open` 在等待 `vm.open` 前记录版本号，返回后用 `readBinding` 补同步再比较版本号。版本不同就拒绝登记，抛可重试的 `EGRESS_BLOCKED`。识别 ns1→ns2→ns1 依赖 `onChange` 逐次通知，让门面看到中间值（`server/src/egress/topology.ts:112-116,137`）。如果改绑全程没有通知，且两次读取都只看到 ns1，门面无法识别这次静默 ABA。
 6. **过期 open 返回时需重新判断能否停止该身份的浏览器**。`VmBrowserBackend.stop(profileId)` 会影响整个身份。改绑时的过渡 stop 可能早于旧 open A 返回，不能据此认定 A 已清理。
-   - A 返回时已有登记会话，跳过 stop 且不留待补标记。没有登记会话和更新的在途 open 时，立即为 A 调用一次 stop。
-   - 若只有更新的在途 open 阻止了清理，记录待补停的过期序号，多个过期结果合并为最新序号。每次 open 结束都移除自己的在途序号。若 A 之后还有 B、C 两个请求，无论谁先失败，都要等另一个结束才能决定是否补停。全部失败且没有登记会话时，先清标记再补一次 stop。补停失败仍向调用方抛出原始 open 错误。
+   - A 返回时已有登记会话，跳过 stop 且不留待补标记。没有登记会话、也没有比 A 序号更大的在途 open 时，立即为 A 调用一次 stop。
+   - 只有当仍有**序号更大**的在途 open 时，才把本次过期结果记为待补停序号（取本次序号与该 profile 已有待补序号的较大值），暂不 stop。每次 open 结束（成功、失败或 dispose 清理）都会移除自己的在途序号。
+   - 这个判断按序号逐个进行，并不保证多个过期结果合并成一次 stop：**序号大的过期 open 先返回时，没有更大的在途 open，会先立即 stop；随后序号小的过期 open 返回时会再 stop 一次**。`VmBrowserManager.stop` 在没有运行实例时直接返回，重复 stop 无功能危害；如果中途有新 open 成功登记，待补标记会被清除，不会误停有效会话。
+   - A 先返回、更新的 B/C 仍在途时，要等所有比待补序号大的 open 结束（全部失败且没有登记会话）才补停：先清标记再调用一次 stop；补停失败仍向调用方抛出原始 open 错误。
    - 新会话一旦登记就取消补停。门面只保留在途序号和每个相关 profile 的一个待补序号，不保存过期句柄。
-7. **连接关闭时只释放该连接的 watcher**。WebSocket `close/error` 调用 `watcher.close()` 或 `facade.releaseWatcher(watcher)`，其他连接、页签和会话表不受影响。会话删除或委派结束才调用 `facade.release(actor)`。门面先删除该 actor 的表项（键为 `${kind}\0${caller}`），再关闭其全部 watcher 并逐个调用 VM 会话的 `release(actor)`。未登记或已释放的 actor 无操作。
-8. **门面和后端分别销毁**。`dispose()` 退订出口和 VM 监听，清空 listeners、watchers、会话表、绑定记录、版本号、在途序号与待补停标记。外部持有的本机和 VM 后端由宿主负责销毁。
+7. **连接关闭时只释放该连接的 watcher**。WebSocket `close/error` 调用 `watcher.close()` 或 `facade.releaseWatcher(watcher)`，其他连接、页签和会话表不受影响。会话删除或委派结束才调用 `facade.release(actor)`。门面先递增该 actor 的在途打开代次（使尚未返回的 open/watch 过期），再删除该 actor 的表项（键为 `${kind}\0${caller}`），关闭其全部 watcher 并逐个调用 VM 会话的 `release(actor)`。未登记且没有在途 open 的 actor 无操作，重复调用幂等。
+8. **门面和后端分别销毁**。`dispose()` 退订出口和 VM 监听，清空 listeners、watchers、会话表、绑定记录、版本号、在途序号、待补停标记与在途 actor 代次，并标记门面已销毁：之后的 `open`/`watch` 在读绑定前即抛 `SESSION_CLOSED`，已在途的 open 成功返回时只丢弃句柄并抛 `SESSION_CLOSED`（不登记、不读绑定、不 stop），失败时原样抛错且不再补 stop。外部持有的本机和 VM 后端由宿主负责销毁。
 
 ### actor 释放与旧版本机行为的差异
 
 | 项目 | 本机 `releaseCaller` | 门面 `release(actor)` 与 VM 会话 |
 | --- | --- | --- |
-| 页签归属 | CDP 可用时关闭 caller 自开的页签。借来的归还原主人，原主人已失效时交给用户（`manager.ts:2247-2268`） | 保留页签，归还给 `origin`，没有 `origin` 则交给用户。仅转给用户时强制设 `paused=true`，归还给非用户时保留原暂停状态（`vm/session.ts:161-171`） |
+| 页签归属 | CDP 可用时关闭 caller 自开的页签。借来的归还原主人，原主人已失效时交给用户（`manager.ts:2247-2268`） | 保留页签，归还给 `origin`，没有 `origin` 则交给用户。归还时不再修改 `paused`，保留当前暂停状态（含完整窗口关闭后也不替新主人恢复操作；`vm/session.ts:161-171`） |
 | 用户 | `releaseCaller(user)` 直接返回（`manager.ts:2239,2663`） | 门面照常删除 user 表项、关闭其 watcher。VM 会话的 `release(user)` 直接返回，页签归属不变 |
 | 持久化清理 | 更新磁盘上的 owners，删除 marker，处理关联 cards（`manager.ts:2273-2286,2671-2690`） | VM 侧没有对应的 owners、marker、cards 清理设施 |
 | caller 字符集 | 仅接受 `^[A-Za-z0-9_.-]+$`（`manager.ts:2239,2663`） | 门面按 actor 查表，不校验 caller 字符集，接线方须提供可信 actor |
+| origin 有效性 | 归还借来的页签前用 `browserCallerInfo(rec.origin)` 校验，origin 已失效则交给用户（`manager.ts:2248-2249`） | 新层（`vm/session.ts`、`vm/manager.ts`、`facade.ts`）没有 caller 注册表或等价的有效性查询手段，`release` 直接取 `t.origin ?? user`，不校验 origin。**接线待办**：接线方须只传入仍有效的会话/委派 actor，或在接入时给新层注入 caller 有效性谓词并在 `BrowserSession.release` 使用 |
+| 归还时关闭浏览器会话 | 有关联 agent-browser 会话（marker 或活动连接）时执行 `agent-browser --namespace ... --session ... close`（`manager.ts:2270-2272`）；自开页签随 CDP 关闭（`manager.ts:2265-2268`） | VM 没有按 caller 维护的 agent-browser 子会话或 marker，`release(actor)` 只归还页签并 `notify()`，不会立即关闭整个身份的 VM 浏览器。VM 浏览器按身份共享，空闲回收由 `VmBrowserManager` 的 `scheduleIdle` 负责（`vm/manager.ts:156-165`），显式关闭走 `facade.stop`/出口改绑/宿主 `dispose`。若要求释放后立即停整个身份浏览器，列为接线待办 |
+| 释放后的唤醒与广播 | `finally` 中调用 `wakePauseWaiters()`、`broadcastState()`、`broadcastTabs()`（`manager.ts:2284-2286`） | VM 会话没有等待控制权的 pause 队列，无需 `wakePauseWaiters` 等价物。`session.release()` 调用 `notify()`（`vm/session.ts:171`）：通知本会话 watcher、经 `changed()` 触发 `VmBrowserManager` 的 `onChange`（门面据此 `emitChange`）与空闲调度；门面 `release` 还会同步关闭该 actor 的全部 watcher。旧版面向所有前端连接的全局状态/页签广播在新层没有直接等价物，由接线方基于门面 `onChange` 与 watcher 消息推送（接线待办） |
+
+补充说明：
+
+- **paused 语义**：旧版归还借来的页签走 `transferTab(..., { returning: true })`，跳过权限检查且不改写暂停状态（`manager.ts:2067-2068,2117-2121`）。新版已对齐：`BrowserSession.release` 归还给 `origin` 或用户时保留当前 `paused`，仅在归还时清掉完整窗口的 `windowPaused` 标记，不在转给用户时强制设 `paused=true`。
+- **release 代次与 dispose 检查**：`open`/`watch` 在进入时记录所属 actor 的释放代次；`release(actor)` 递增该代次（即使该 actor 还没有登记会话），因此仍在等待绑定或 `vm.open` 在途的请求会在恢复后以 `SESSION_CLOSED`（`retryable: false`）失败，`vm.open` 迟到成功时调用 `discardStaleVmSession(profileId, 0)` 但绝不登记为新会话，也不会覆盖或误停同一身份上新的有效会话。`dispose()` 同样会在进入时、绑定返回后、`vm.open` 返回后拒绝继续；并清空 `openingActors`、`openTokens`、`pendingVmStops`、`bindings`、`bindingVersions` 等内部标记，迟到失败不再补 stop、迟到成功不再登记或 stop。
+- **为什么用 `SESSION_CLOSED`**：actor 已被释放或门面已销毁是确定性的生命周期终止，不是可重试的出口绑定变化（后者用 `EGRESS_BLOCKED` 以便换绑后重开），也不是能力/参数不支持（`UNSUPPORTED`）。`mapBrowserError` 已把它映射为 HTTP 409「会话已关闭」且 `retryable: false`，调用方在没有新会话授权时不会自动重试。
 
 ## 合并 lookup 与拓扑接线
 
@@ -95,7 +106,7 @@
 - `takeover.give` 是 `BROWSER_CAPABILITY_IDS` 中的操作权交还能力，对应 `control(user, id, 'ai')`，用户允许 AI 继续操作，页签归属不变（`vm/session.ts:141-148`）。
 - `BrowserSession.give(actor, id, to)` 移交页签归属（`vm/session.ts:150-159`）。该操作没有独立的能力 ID，调用方需结合 actor、页签归属和会话授权判断，不能用 `takeover.give` 推断权限。
 
-## 验收标准 ↔ 测试映射（`server/src/browser/facade.test.ts`，共 48 用例）
+## 验收标准 ↔ 测试映射（`server/src/browser/facade.test.ts`，共 59 用例）
 
 | 验收标准 | 测试用例 |
 | --- | --- |
@@ -107,8 +118,11 @@
 | open 挂起期间改绑（含 ABA） | `vm.open 挂起期间改绑，返回过期会话时关闭并抛 EGRESS_BLOCKED`；`vm.open 挂起期间 ABA 改绑（ns1→ns2→ns1）仍拒绝旧会话` |
 | 未通知的单次改绑 | `静默改绑由 open 返回时的 readBinding 补同步，拒绝旧会话` |
 | 过期 open 独立收尾 | `无更新 open 或登记会话时，过期 open 返回后必须单独 stop`、`较新的 B 先失败，A 晚到时不受失败令牌阻挡` |
-| 新 open 全部失败时只补停一次 | `A 先返回，较新的 open 按 %s 失败后只补一次 stop`（B、B→C、C→B），以及 `C 先失败，A 返回时仍保护在途的 B，补停报错也保留 B 的原始错误` |
-| 过期 open 不误停新会话 | `旧 open 晚到时不误停新会话，只丢弃自己的句柄`、`A 先返回，C 失败时保护仍在途的 B，B 登记成功后清除待补 stop` |
+| 较新 open 全部失败后补停 | `A 先返回，较新的 open 按 %s 失败后只补一次 stop`（B、B→C、C→B），以及 `C 先失败，A 返回时仍保护在途的 B，补停报错也保留 B 的原始错误` |
+| 过期 open 不误停新会话 | `旧 open 晚到时不误停新会话，只丢弃自己的句柄`、`A 先返回，C 失败时保护仍在途的 B，B 登记成功后清除待补 stop`、`两个过期 open 按大序号到小序号返回，清理后不残留也不误停后续会话` |
+| open 在途时 release(actor) 取消登记并隔离代次 | `release 在 vm.open 期间取消同一 actor 的登记，旧会话单独 stop`、`release 后同一 actor 可以重开，旧代次迟到不会覆盖或停止新会话`、`release 只取消对应 actor，保护同一身份较早发起的其他 actor 的 open`、`等待绑定时 release 也能取消 open 和 watch，不启动 VM`、`watch 等待 open 返回期间表项被释放，不重新登记也不创建底层 watcher` |
+| open 在途时 dispose 与迟到结果 | `dispose 后 open 在读绑定前就拒绝，两个后端都不启动`、`等待绑定时 dispose 也能取消 open，不返回本机会话也不启动 VM`、`vm.open 期间 dispose，迟到成功不登记也不 stop（版本已递增 %s）`、`dispose 清空待补停标记，迟到的失败和成功都不能再 stop` |
+| 归还页签保留暂停状态 | `release(actor) 关闭观察者、释放页签并清空表，重复调用幂等`、`连接级释放只关本连接的 watcher，其他连接的 watcher 和页签不受影响；release(actor) 行为不变`（`vm/session.test.ts` 另有 `give 授权与 origin 委派链；release 归还 origin 与用户时保留暂停状态`、`release 对未归属页签只清理 origin，被委派页签归还用户时仍未暂停`、`完整窗口内归还已暂停的页签，窗口关闭后仍由用户接管`） |
 | 合并 list 不丢本机、不重复 | `list 合并不重复，按归属取本机或 VM 的标签与页签数` |
 | byProfiles 按归属转发 | `byProfiles 只把绑定身份交给 VM，本机只报告运行中的身份` |
 | stop 按归属转发 | `stop 只调用当前归属后端` |
@@ -124,15 +138,33 @@
 
 ## 命令与结果摘要
 
-测试在 `server` 下使用临时 `COSYEE_HOME`、`COSYEE_PORT=0` 和 `COSYEE_BROWSER_WSL_TEST=0`。
+以下命令均从仓库根目录执行：
 
-- `vitest run src/browser/facade.test.ts` 通过 48 例，含原 40 例。
-- `vitest run src/browser/ --exclude "**/browser/skill.test.ts" --maxWorkers=3 --minWorkers=1` 通过 417 例，跳过 1 例真实 WSL 测试。排除的文件会直接执行 CLI 包装脚本。
-- 仓库根目录运行 `npx tsc -p server/tsconfig.json --noEmit`，退出码 0，无错误。
+- `npx vitest run server/src/browser/facade.test.ts server/src/browser/vm/session.test.ts`：2 个文件、80 例全部通过（门面 59 例，VM 会话 21 例）。
+- `npx vitest run server/src/browser`：36 个文件通过、1 个跳过；464 例通过、1 例跳过（真实 WSL 测试）。
+- `npm run typecheck` 与 `npx tsc -p server/tsconfig.json --noEmit`，退出码均为 0，无错误。
 
 ## 变异自证记录
 
-每次只改坏 `server/src/browser/facade.ts` 中的一处逻辑，运行全部 48 例门面测试后从内存恢复原始字节。11 次恢复后逐次核对 SHA-256，均与本次修复完成、开始变异前的 `D22D6C959451AF6802DDB6EF150D8F8DE767AD4FD682338F1897899E2804F2DB` 一致。全部恢复后重跑浏览器测试，门面 48 例通过。
+### 本轮（release/dispose 竞态与 paused 语义）
+
+每次只改坏目标文件中的一处逻辑，运行 `npx vitest run server/src/browser/facade.test.ts server/src/browser/vm/session.test.ts`（80 例），随后按原始字节恢复并核对 SHA-256。
+
+`facade.ts` 起始与每次恢复后 SHA-256 均为 `57B6DE58FC83FC459769E19AAB4B4408574773F8E91A255234420354CC131B10`；`vm/session.ts` 起始与恢复后均为 `87D0DB79B8CCE24387B6D45445353ECFC138D286E0C91AF528AA8D5A64A3E72F`。前 4 项均有用例失败：
+
+| # | 改坏对象与方式 | 失败例数 | 触发场景 |
+| --- | --- | ---: | --- |
+| 1 | `facade.ts` 删去 `vm.open` 返回后的 `disposed` 检查 | 3 | 两个「vm.open 期间 dispose（版本已递增）」（2 例）与 `dispose 清空待补停标记，迟到的失败和成功都不能再 stop`：迟到成功会走代次清理再 `stop` |
+| 2 | `facade.ts` 删去 `vm.open` 返回后的 release 代次比较块 | 3 | release 在 vm.open 期间取消登记、同 actor 重开后旧代次晚到、仅取消对应 actor |
+| 3 | `facade.ts` 删去 `dispose` 中的 `pendingVmStops.clear()` | 1 | `dispose 清空待补停标记，迟到的失败和成功都不能再 stop` |
+| 4 | `vm/session.ts` 归还给用户时加回强制 `paused=true` | 4 | 门面 2 例（`release(actor)` 幂等与连接级释放）及 VM 会话 2 例（origin 委派链、未归属页签） |
+| 5 | **已知存活（近似等价）**：`facade.ts` `discardStaleVmSession` 的 `Math.max` → `Math.min` | 0 | 序号大的过期 open 先返回时不再立即 stop，而是等序号更小的过期 open 返回后合并为一次 stop；最终同样无残留、不会误停已登记的新会话，现有用例只断言最终清理且 stop 次数大于 1，不锁死重复 stop 次数 |
+
+恢复后两文件 SHA-256 均与起始一致，重跑 80 例通过。
+
+### 上一轮（48 例门面测试时）
+
+每次只改坏 `server/src/browser/facade.ts` 中的一处逻辑，运行全部 48 例门面测试后从内存恢复原始字节。11 次恢复后逐次核对 SHA-256，均与当时修复完成、开始变异前的 `D22D6C959451AF6802DDB6EF150D8F8DE767AD4FD682338F1897899E2804F2DB` 一致。
 
 | # | 改坏方式 | 失败例数 | 触发场景 |
 | --- | --- | ---: | --- |

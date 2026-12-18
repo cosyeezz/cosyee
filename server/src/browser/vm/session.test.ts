@@ -256,7 +256,7 @@ describe('BrowserSession 页签授权与生命周期', () => {
     await session.control(user, id, 'ai');
   });
 
-  it('give 授权与 origin 委派链；release 归还 origin 与用户并暂停', async () => {
+  it('give 授权与 origin 委派链；release 归还 origin 与用户时保留暂停状态', async () => {
     const { session, authCalls } = await setup();
     const user = userActor();
     const agent = sessionActor('sess-1');
@@ -273,7 +273,7 @@ describe('BrowserSession 页签授权与生命周期', () => {
     session.release(delegate2);
     expect(session.list(agent).tabs[0]).toMatchObject({ owner: agent, paused: false });
     session.release(agent);
-    expect(session.list(user).tabs[0]).toMatchObject({ owner: user, paused: true });
+    expect(session.list(user).tabs[0]).toMatchObject({ owner: user, paused: false });
 
     // 被用户暂停的页签只能由用户移交。
     await session.give(user, 'p1', agent);
@@ -282,9 +282,13 @@ describe('BrowserSession 页签授权与生命周期', () => {
     await expect(session.give(user, 'p1', delegate1)).resolves.toBeUndefined();
     session.release(user);
     expect(session.list(user).tabs[0]).toMatchObject({ owner: delegate1 });
+    session.release(delegate1);
+    expect(session.list(user).tabs[0]).toMatchObject({ owner: agent, paused: true });
+    session.release(agent);
+    expect(session.list(user).tabs[0]).toMatchObject({ owner: user, paused: true });
   });
 
-  it('release 对未归属页签只清理 origin，被委派页签最终暂停归还用户', async () => {
+  it('release 对未归属页签只清理 origin，被委派页签归还用户时仍未暂停', async () => {
     const { session } = await setup();
     const user = userActor();
     const agent = sessionActor('sess-1');
@@ -298,10 +302,22 @@ describe('BrowserSession 页签授权与生命周期', () => {
     });
     session.release(delegate);
     expect(session.list(user).tabs.find(t => t.targetId === 'p1')).toMatchObject({
-      owner: user, paused: true,
+      owner: user, paused: false,
     });
     session.release(user);
     expect(session.list(user).tabs.find(t => t.targetId === 'p1')).toMatchObject({ owner: user });
+  });
+
+  it('完整窗口内归还已暂停的页签，窗口关闭后仍由用户接管', async () => {
+    const { session } = await setup();
+    const agent = sessionActor();
+    const user = userActor();
+    const id = await session.create(agent);
+    const flow = await session.watch(user, id, () => {}, true);
+    session.release(agent);
+    expect(session.list(user).tabs.find(t => t.targetId === id)).toMatchObject({ owner: user, paused: true });
+    flow.close();
+    expect(session.list(user).tabs.find(t => t.targetId === id)?.paused).toBe(true);
   });
 });
 
