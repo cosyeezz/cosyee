@@ -7,6 +7,8 @@ import {
 } from '../server/src/engine/contract.ts';
 import { processes } from './process.ts';
 import { listenLoopback, serveLogin, serveWrappers } from './ports.ts';
+import { serveNamespaceTunnel } from './egress-guest.ts';
+import type { MihomoUpstream } from '../server/src/egress/entry/protocol.ts';
 
 type Factory = (ctx: DriverContext) => Promise<EngineDriver>;
 interface Launch {
@@ -18,6 +20,8 @@ interface Launch {
   gid: number;
   loopbackAddress: string;
   accelerate: boolean;
+  /** 可选：Namespace mihomo 白名单；不提供时完全不注册该流处理器。 */
+  egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: string }[];
 }
 
 export async function bindDriver(link: Link, driver: EngineDriver) {
@@ -77,6 +81,25 @@ async function start(link: Link, spec: Launch, createDriver: Factory) {
     link.onState(state => {
       if (state === 'closed') void close().finally(() => process.exit());
     });
+    if (spec.egressTunnel !== undefined) {
+      if (!Array.isArray(spec.egressTunnel)) {
+        throw fault('INVALID_ARGUMENT', '隧道白名单配置无效');
+      }
+      const namespaces = new Map<string, MihomoUpstream>();
+      for (const row of spec.egressTunnel) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)
+          || typeof row.namespaceId !== 'string' || namespaces.has(row.namespaceId)) {
+          throw fault('INVALID_ARGUMENT', '隧道白名单配置无效');
+        }
+        const upstream: MihomoUpstream = {
+          host: (row.host ?? '127.0.0.1') as '127.0.0.1',
+          port: row.port,
+        };
+        if (row.netns !== undefined) upstream.netns = row.netns;
+        namespaces.set(row.namespaceId, upstream);
+      }
+      cleanups.push(serveNamespaceTunnel(link, { namespaces }));
+    }
     for (const port of spec.ports) cleanups.push(await listenLoopback(link, port, spec.loopbackAddress));
     cleanups.push(serveLogin(link));
     if (spec.accelerate) cleanups.push(await serveWrappers(link));
