@@ -1,0 +1,285 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import type { EngineSessionInfo, ServerMsg, StopInfo } from '@cosyee/shared';
+import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS } from '../../stops.js';
+import { fault } from '../contract.js';
+import { createMockFixture } from '../testing/mock-engine.js';
+import { MainSessions, stopInfo, type MainOptions } from './main.js';
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+function tick(ms = 10) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+async function waitFor<T>(check: () => T | undefined | false, ms = 1500): Promise<T> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const value = check();
+    if (value) return value;
+    await tick(2);
+  }
+  throw new Error('等待超时');
+}
+
+const sessionInfo = {
+  sessionId: 's1', kind: 'chat', cwd: '/work', status: 'running', model: 'm', resumable: true,
+  createdAt: 1, lastActiveAt: 1, epoch: 'e', lastSeq: 0, egress: { mode: 'direct', state: 'ok' },
+  account: { type: 't', machine: 'm', accountId: 'a' },
+} as EngineSessionInfo;
+
+it('stopInfo 分类额度、临时、致命错误与重试次数', () => {
+  const now = 1_000_000;
+  const quota = fault('QUOTA_EXCEEDED', '额度用尽', { retryAt: now + 10_000 }).error;
+  const suggest = vi.fn(() => ({ account: 'b', remainPct: 90 }));
+  const stop = stopInfo(quota, sessionInfo, null, suggest, now);
+  expect(stop).toMatchObject({
+    kind: 'rate_limit', state: 'waiting', reason: '额度用尽', attempts: 0, cwd: '/work',
+    account: 'a', suggest: { account: 'b', remainPct: 90 },
+  });
+  expect(stop.resetsAt).toBe(Math.floor((now + 10_000) / 1000));
+  expect(stop.retryAt).toBe(now + 10_000 + RATE_LIMIT_BUFFER_MS);
+  expect(suggest).toHaveBeenCalledWith(sessionInfo.account);
+
+  const transient = fault('TIMEOUT', '网络超时', { retryable: true }).error;
+  const t = stopInfo(transient, sessionInfo, null, undefined, now);
+  expect(t).toMatchObject({ kind: 'transient', state: 'waiting', attempts: 0 });
+  expect(t.retryAt).toBeGreaterThan(now);
+  expect(t.resetsAt).toBeUndefined();
+
+  const fatal = fault('AUTH_REQUIRED', '需要登录').error;
+  const fatalStop = stopInfo(fatal, sessionInfo, null, undefined, now);
+  expect(fatalStop).toMatchObject({ kind: 'fatal', state: 'stopped' });
+  expect(fatalStop.retryAt).toBeUndefined();
+
+  const retrying: StopInfo = { ...t, state: 'retrying', attempts: 2 };
+  const next = stopInfo(fault('TIMEOUT', '又超时', { retryable: true }).error, sessionInfo, retrying, undefined, now);
+  expect(next.attempts).toBe(2);
+  expect(next.state).toBe('waiting');
+  const gaveUp = stopInfo(fault('TIMEOUT', '还超时', { retryable: true }).error, sessionInfo,
+    { ...retrying, attempts: MAX_AUTO_RETRIES }, undefined, now);
+  expect(gaveUp).toMatchObject({ state: 'gave_up', attempts: MAX_AUTO_RETRIES });
+
+  // 无数值 retryAt 的额度错误使用兜底时间，达到上限后放弃
+  const fallback = stopInfo(fault('RATE_LIMITED', '限流').error, sessionInfo, null, undefined, now);
+  expect(fallback.kind).toBe('rate_limit');
+  expect(fallback.retryAt).toBe(now + RATE_LIMIT_FALLBACK_MS);
+  expect(stopInfo(fault('RATE_LIMITED', '限流').error, sessionInfo, retrying, undefined, now).attempts).toBe(2);
+});
+
+it('MainSession 汇总卡片、停止记录并随事件 watch 广播', async () => {
+  const f = createMockFixture();
+  const saved: (StopInfo | null)[] = [];
+  let hosts = {
+    delegates: [{ toolUseId: 'd1' }], browser: [{ id: 'b1' }], vault: [{ id: 'v1' }],
+  };
+  const options: MainOptions = {
+    hostCards: () => hosts as any,
+    saveStop: (info) => saved.push(info),
+    suggestAccount: () => ({ account: 'second', remainPct: 88 }),
+    countdown: () => ({ intentSeconds: 10, planSeconds: 20 }),
+    onEvent: vi.fn(),
+  };
+  const sessions = new MainSessions(f.registry, () => options);
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'main-1' });
+  const snapshot = main.hostSnapshot();
+  expect(snapshot.map((m) => m.t)).toEqual(['stop', 'prompts', 'delegates', 'browser_cards', 'vault_cards']);
+  expect(snapshot.find((m) => m.t === 'delegates')).toMatchObject({ jobs: [{ toolUseId: 'd1' }] });
+  const watched: ServerMsg[] = [];
+  const off = main.watch((m) => watched.push(m));
+  expect(main.rewind).toBeTypeOf('function');
+
+  f.script([{ kind: 'fail', code: 'QUOTA_EXCEEDED', retryAt: Date.now() + 5000 }]);
+  await main.send({ messageId: 'u1', content: [{ type: 'text', text: '工作' }] });
+  const stop = await waitFor(() => main.stop);
+  expect(stop).toMatchObject({ kind: 'rate_limit', state: 'waiting', account: 'first', cwd: f.cwd });
+  expect(saved.at(-1)).toBe(stop);
+  expect(watched.some((m) => m.t === 'stop' && m.info === stop)).toBe(true);
+  hosts = { ...hosts, browser: [] };
+  main.refreshHostCards();
+  expect(watched.some((m) => m.t === 'browser_cards' && m.cards.length === 0)).toBe(true);
+
+  main.cancelRetry();
+  expect(main.stop).toMatchObject({ state: 'stopped', retryAt: undefined });
+  expect(saved.at(-1)).toMatchObject({ state: 'stopped' });
+  const savesAfterCancel = saved.length;
+  main.cancelRetry();
+  expect(saved.length).toBe(savesAfterCancel);
+
+  // 立即重试：发送系统消息，成功后清除停止记录
+  f.script([{ kind: 'text', text: '重试恢复' }, { kind: 'end' }]);
+  expect(await main.retry()).toBe(true);
+  await waitFor(() => main.stop === null && main.state.lastTurn?.text === '重试恢复');
+  expect(saved.at(-1)).toBeNull();
+  expect(watched.some((m) => m.t === 'stop' && m.info === null)).toBe(true);
+  expect(await main.retry()).toBe(false);
+  off();
+});
+
+it('MainSession 倒计时卡片、中断、配置更新与回退', async () => {
+  const f = createMockFixture();
+  const sessions = new MainSessions(f.registry, () => ({
+    countdown: () => ({ intentSeconds: 10, planSeconds: 20 }),
+  }));
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'main-2' });
+  f.script([{ kind: 'plan', plan: '# p' }, { kind: 'end' }]);
+  await main.send({ messageId: 'u1', content: [{ type: 'text', text: '计划' }] });
+  await waitFor(() => main.cards.list().some((p) => p.kind === 'plan'));
+  expect(main.cards.list()[0]).toMatchObject({ id: expect.any(String), seconds: 20 });
+  expect(main.cards.list()[0]).toMatchObject({ deadline: expect.any(Number) });
+  expect(await main.interrupt()).toBe(true);
+  expect(main.cards.list()).toEqual([]);
+  await tick(20);
+  expect(main.cards.list()).toEqual([]);
+
+  await main.configure({ model: 'large', effort: 'high' });
+  expect(main.binding.info).toMatchObject({ model: 'large', effort: 'high' });
+
+  vi.spyOn(main.session, 'invoke').mockResolvedValueOnce({
+    prefill: [{ type: 'text', text: '旧消息' }],
+  } as any);
+  expect(await main.rewind('u0')).toBe('旧消息');
+  expect(main.session.invoke).toHaveBeenCalledWith('rewind', 'apply', { messageId: 'u0' });
+
+  // 排队撤回返回原文
+  f.script([{ kind: 'gate', id: 'g' }, { kind: 'end' }]);
+  await main.send({ messageId: 'u2', content: [{ type: 'text', text: '占用' }] });
+  await waitFor(() => main.state.turn);
+  f.script([{ kind: 'end' }]);
+  await main.send({ messageId: 'u3', content: [{ type: 'text', text: '待撤回' }], mode: 'queue' });
+  await waitFor(() => main.state.queue.length === 1);
+  expect(await main.cancelQueued('missing')).toEqual({ ok: false, text: undefined });
+  expect(await main.cancelQueued('u3')).toEqual({ ok: true, text: '待撤回' });
+  f.release('g');
+  await waitFor(() => main.state.turn === null);
+});
+
+it('MainSession 加载停止记录并执行 onReset', async () => {
+  const f = createMockFixture();
+  const onReset = vi.fn(async () => {});
+  const makeStop = (state: StopInfo['state'], retryAt: number): StopInfo => ({
+    kind: 'rate_limit', reason: '额度', retryAt, state,
+    attempts: 1, at: Date.now() - 100, account: 'first', onReset: 'switch',
+  });
+  const stops = new Map<string, StopInfo>([
+    ['reset-due', makeStop('waiting', Date.now() - 10)],
+    ['reset-future', makeStop('waiting', Date.now() + 60_000)],
+    ['reset-retry', makeStop('stopped', Date.now() - 10)],
+  ]);
+  const sessions = new MainSessions(f.registry, (info) => ({
+    onReset,
+    loadStop: () => stops.get(info.sessionId) ?? null,
+  }));
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const due = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'reset-due' });
+  expect(await due.retry(true)).toBe(true);
+  expect(onReset).toHaveBeenCalledWith('switch', stops.get('reset-due'));
+  expect(due.stop).toBeNull();
+  const future = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'reset-future' });
+  expect(await future.retry(true)).toBe(false);
+  const stopped = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'reset-retry' });
+  expect(await stopped.retry(true)).toBe(false);
+  // 无 onReset 时恢复动作报错，停止记录变 stopped
+  const sessions2 = new MainSessions(f.registry, (info) => ({
+    loadStop: () => info.sessionId === 'no-reset' ? makeStop('waiting', Date.now() - 10) : null,
+  }));
+  const noReset = await sessions2.open({ type: f.type, cwd: f.cwd, sessionId: 'no-reset' });
+  await expect(noReset.retry(true)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(noReset.stop?.state).toBe('stopped');
+  await sessions2.dispose();
+});
+
+it('cancelRetry 对已 stopped 且无 retryAt 的记录不落盘不广播', async () => {
+  const f = createMockFixture();
+  const stop: StopInfo = {
+    kind: 'rate_limit', reason: '额度', state: 'stopped', attempts: 1, at: 1, cwd: f.cwd,
+  };
+  const saved: (StopInfo | null)[] = [];
+  const sessions = new MainSessions(f.registry, () => ({
+    loadStop: () => stop,
+    saveStop: (info) => saved.push(info),
+  }));
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'cancel-stopped' });
+  const watched: ServerMsg[] = [];
+  main.watch((m) => watched.push(m));
+  main.cancelRetry();
+  main.cancelRetry();
+  expect(main.stop).toBe(stop);
+  expect(saved).toEqual([]);
+  expect(watched.filter((m) => m.t === 'stop')).toEqual([]);
+});
+
+it('MainSessions open/resume/observe/deliver/release 生命周期', async () => {
+  const f = createMockFixture();
+  const sessions = new MainSessions(f.registry);
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'life-1' });
+  expect(await sessions.observe('life-1')).toBe(main);
+  expect(await sessions.resume('life-1')).toBe(main);
+  f.script([{ kind: 'text', text: '发送' }, { kind: 'end' }]);
+  const sent = await sessions.deliver('life-1', { messageId: 'm1', content: [{ type: 'text', text: 'x' }] });
+  expect(sent.state).toBe('started');
+  await waitFor(() => main.state.lastTurn?.text === '发送');
+
+  f.script([{ kind: 'text', text: '新会话' }, { kind: 'end' }]);
+  const created = await sessions.deliver('life-2', { messageId: 'm2', content: [{ type: 'text', text: 'y' }] },
+    { type: f.type, cwd: f.cwd });
+  expect(created.state).toBe('started');
+  const main2 = await sessions.observe('life-2');
+  expect(main2.id).toBe('life-2');
+
+  // 已存在会话的绑定不一致时不发送
+  await expect(sessions.deliver('life-1', { messageId: 'm3', content: [{ type: 'text', text: 'z' }] },
+    { type: f.type, cwd: f.cwd, accountId: 'second' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  await expect(sessions.resume('missing')).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
+
+  // updated 更新绑定但不创建观察者
+  const info = await main.binding.session.info();
+  sessions.updated({ ...info, model: 'large' });
+  expect(main.binding.info.model).toBe('large');
+  const freshInfo = { ...info, sessionId: 'cold-only' };
+  sessions.updated(freshInfo);
+  await expect(sessions.resume('cold-only')).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
+
+  // release 清理监听和 active，之后 observe 创建新观察者
+  const frames: ServerMsg[] = [];
+  main.watch((m) => frames.push(m));
+  await sessions.release('life-1');
+  const before = frames.length;
+  f.script([{ kind: 'text', text: '释放后' }, { kind: 'end' }]);
+  await main.binding.session.send({ messageId: 'm4', content: [{ type: 'text', text: 'after' }] });
+  await tick(30);
+  expect(frames.length).toBe(before);
+  const reopened = await sessions.observe('life-1');
+  expect(reopened).not.toBe(main);
+  await sessions.release('life-1');
+  await sessions.release('life-2');
+  await sessions.dispose();
+});
+
+it('MainSessions.attach 已有 current 时复用当前句柄，不关闭新句柄', async () => {
+  const f = createMockFixture();
+  const sessions = new MainSessions(f.registry);
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'handle-1' });
+  const real = main.session;
+  const info = await real.info();
+  const close = vi.fn(async () => {});
+  const wrapper = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'close') return close;
+      if (prop === 'info') return async () => ({ ...info, model: 'wrapped' });
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  vi.spyOn(f.registry, 'session').mockResolvedValueOnce(wrapper as any);
+  const attached = await sessions.resume('handle-1');
+  expect(attached).toBe(main);
+  expect(attached.session).toBe(real);
+  expect(attached.binding.info.model).toBe('wrapped');
+  expect(close).not.toHaveBeenCalled();
+});

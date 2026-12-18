@@ -1,0 +1,296 @@
+import { randomUUID } from 'node:crypto';
+import {
+  applyEngineEvent, createEngineSessionState, type AccountRef, type BrowserCard, type ConfigureSession,
+  type DelegateJobInfo, type EngineError, type EngineEvent, type EngineMessage, type EngineSessionInfo,
+  type ServerMsg, type StopInfo, type VaultCard,
+} from '@cosyee/shared';
+import {
+  MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, transientRetryDelay,
+} from '../../stops.js';
+import { EngineFault, fault, type EngineRegistry } from '../contract.js';
+import { SessionCards, type CardOptions } from './cards.js';
+import {
+  checkBinding, configure, displayText, openSession, resumeSession, type Binding, type NewSession, type Target,
+} from './session.js';
+
+export interface HostCards {
+  browser?: BrowserCard[];
+  vault?: VaultCard[];
+  delegates?: DelegateJobInfo[];
+}
+
+export interface MainOptions extends CardOptions {
+  hostCards?: () => HostCards;
+  onEvent?: (event: EngineEvent) => void;
+  loadStop?: () => StopInfo | null;
+  saveStop?: (stop: StopInfo | null) => void;
+  suggestAccount?: (from: AccountRef) => StopInfo['suggest'];
+  onInterrupt?: () => void;
+  onReset?: (action: 'switch' | 'handoff', stop: StopInfo) => Promise<void>;
+}
+
+export function stopInfo(
+  error: EngineError, info: EngineSessionInfo, previous: StopInfo | null,
+  suggest?: MainOptions['suggestAccount'], now = Date.now(),
+): StopInfo {
+  const attempts = previous?.state === 'retrying' ? previous.attempts : 0;
+  const limited = error.code === 'QUOTA_EXCEEDED' || error.code === 'RATE_LIMITED';
+  const reset = limited && error.retryAt && error.retryAt > now ? error.retryAt : undefined;
+  const transient = error.retryable && !['EGRESS_BLOCKED', 'TRANSPORT_LOST', 'ACCOUNT_UNAVAILABLE',
+    'ACCOUNT_NOT_FOUND', 'AUTH_REQUIRED', 'MODEL_UNAVAILABLE'].includes(error.code);
+  const stop: StopInfo = {
+    attempts, reason: error.message, at: now, cwd: info.cwd, state: 'stopped',
+    kind: limited ? 'rate_limit' : transient ? 'transient' : 'fatal',
+  };
+  if (limited) {
+    stop.account = info.account.accountId;
+    stop.suggest = suggest?.(info.account);
+  }
+  if (stop.kind === 'fatal') return stop;
+  if (!reset && attempts >= MAX_AUTO_RETRIES) return { ...stop, state: 'gave_up' };
+  stop.state = 'waiting';
+  if (reset) {
+    stop.resetsAt = Math.floor(reset / 1000);
+    stop.retryAt = reset + RATE_LIMIT_BUFFER_MS;
+  } else {
+    stop.retryAt = limited ? now + RATE_LIMIT_FALLBACK_MS : error.retryAt ?? now + transientRetryDelay(attempts);
+  }
+  return stop;
+}
+
+/** 和 WebSocket 的生命周期分开。没有网页订阅时也要处理停止、提问倒计时和账本。 */
+export class MainSession {
+  readonly cards: SessionCards;
+  private readonly controller = new AbortController();
+  private readonly listeners = new Set<(msg: ServerMsg) => void>();
+  private tracking?: Promise<void>;
+  private mirror = createEngineSessionState();
+  private stopped: StopInfo | null;
+  private retryId?: string;
+  private resetting = false;
+
+  constructor(readonly binding: Binding, private readonly options: MainOptions = {}) {
+    this.stopped = options.loadStop?.() ?? null;
+    this.cards = new SessionCards(this.session, () => {
+      this.publish({ t: 'prompts', sessionId: this.id, items: this.cards.list() });
+    }, { ...options, onApproved: (id, auto) => {
+      this.publish({ t: 'mode', sessionId: this.id, permissionMode: 'auto' });
+      options.onApproved?.(id, auto);
+    } });
+  }
+
+  get id() { return this.binding.session.sessionId; }
+  get session() { return this.binding.session; }
+  get state() { return this.mirror; }
+  get stop() { return this.stopped; }
+
+  start() {
+    if (!this.tracking) this.tracking = this.track().catch((error) => {
+      if (!this.controller.signal.aborted) this.options.onError?.(error);
+    });
+    return this;
+  }
+
+  private async track() {
+    const { signal } = this.controller;
+    for await (const event of this.session.events(undefined, { signal })) {
+      if (signal.aborted) break;
+      this.mirror = applyEngineEvent(this.mirror, event);
+      if (event.kind === 'snapshot' || event.kind === 'request' || event.kind === 'request.closed') {
+        this.cards.sync(this.mirror.requests);
+      } else if (event.kind === 'turn.start') {
+        if (!this.retryId || !event.data.messageIds.includes(this.retryId)) this.setStop(null);
+      } else if (event.kind === 'turn.end') {
+        this.retryId = undefined;
+        if (event.data.outcome === 'error') {
+          const error = event.data.error ?? fault('INTERNAL', '引擎执行失败').error;
+          this.setStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts));
+        } else this.setStop(null);
+      } else if (event.kind === 'closed') {
+        this.cards.cancel();
+        // 运行实例退出后，仍可通过新消息续答运行时保留的请求。
+        if (this.mirror.requests.length) this.cards.sync(this.mirror.requests);
+      }
+      this.options.onEvent?.(event);
+    }
+  }
+
+  watch(listener: (msg: ServerMsg) => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private publish(msg: ServerMsg) {
+    for (const listener of this.listeners) listener(msg);
+  }
+
+  hostSnapshot(): ServerMsg[] {
+    const sessionId = this.id;
+    const cards = this.options.hostCards?.();
+    return [
+      { t: 'stop', sessionId, info: this.stop },
+      { t: 'prompts', sessionId, items: this.cards.list() },
+      { t: 'delegates', sessionId, jobs: cards?.delegates ?? [] },
+      { t: 'browser_cards', sessionId, cards: cards?.browser ?? [] },
+      { t: 'vault_cards', sessionId, cards: cards?.vault ?? [] },
+    ];
+  }
+
+  refreshHostCards() {
+    for (const msg of this.hostSnapshot()) this.publish(msg);
+  }
+
+  private setStop(info: StopInfo | null) {
+    if (this.stopped === info) return;
+    this.stopped = info;
+    this.options.saveStop?.(info);
+    this.publish({ t: 'stop', sessionId: this.id, info });
+  }
+
+  cancelRetry() {
+    const stop = this.stop;
+    if (!stop || (stop.state === 'stopped' && stop.retryAt === undefined)) return;
+    this.setStop({ ...stop, state: 'stopped', retryAt: undefined });
+  }
+
+  /** 接到已有调度器的到期轮询。换号或交接只能由用户已选择的 onReset 触发。 */
+  async retry(dueOnly = false) {
+    const stop = this.stop;
+    const state = this.session.state();
+    if (!stop || this.resetting || this.retryId || state.turn || state.queue.length || this.cards.list().length) return false;
+    if (dueOnly && (stop.state !== 'waiting' || !stop.retryAt || stop.retryAt > Date.now())) return false;
+    this.resetting = true;
+    try {
+      if (dueOnly && stop.onReset && stop.onReset !== 'retry') {
+        if (!this.options.onReset) throw fault('UNSUPPORTED', '未接入该恢复操作');
+        await this.options.onReset(stop.onReset, stop);
+        if (this.stop === stop) this.setStop(null);
+        return true;
+      }
+      const reason = {
+        rate_limit: '因额度用尽', transient: '因网络或服务异常', fatal: '出错', interrupted: '因服务重启',
+      }[stop.kind];
+      const text = (dueOnly ? '【自动重试】' : '【重试】') + '上一次请求' + reason +
+        '中断，请从中断处继续，不要重复已完成的步骤。';
+      this.retryId = randomUUID();
+      this.setStop({ ...stop, attempts: stop.attempts + 1, state: 'retrying', at: Date.now() });
+      await this.send({ messageId: this.retryId, source: 'system', content: [{ type: 'text', text }] });
+      return true;
+    } catch (e) {
+      this.retryId = undefined;
+      this.setStop({ ...stop, state: 'stopped', reason: e instanceof EngineFault ? e.message : '恢复执行失败' });
+      throw e;
+    } finally {
+      this.resetting = false;
+    }
+  }
+
+  send(message: EngineMessage) {
+    return this.session.send(message);
+  }
+
+  async configure(patch: ConfigureSession) {
+    const result = await configure(this.session, patch);
+    this.binding.info = await this.session.info();
+    return result;
+  }
+
+  async cancelQueued(id: string) {
+    const item = this.session.state().queue.find((m) => m.messageId === id);
+    const ok = !!item && await this.session.unqueue(id);
+    return { ok, text: ok ? displayText(item.content) : undefined };
+  }
+
+  async rewind(messageId: string) {
+    const result = await this.session.invoke('rewind', 'apply', { messageId });
+    this.setStop(null);
+    return result.prefill && displayText(result.prefill);
+  }
+
+  interrupt() {
+    this.options.onInterrupt?.();
+    this.cards.cancel();
+    return this.session.interrupt();
+  }
+
+  async detach() {
+    this.controller.abort();
+    this.listeners.clear();
+    this.cards.cancel();
+    await this.tracking;
+  }
+}
+
+/** 每个运行会话共享一个观察者；关闭页面只取消页面订阅，运行实例回收时调用 release。 */
+export class MainSessions {
+  private readonly active = new Map<string, MainSession>();
+
+  constructor(
+    readonly registry: EngineRegistry,
+    private readonly options: (info: EngineSessionInfo) => MainOptions = () => ({}),
+  ) {}
+
+  private key(id: string, machine = this.registry.machine) {
+    return JSON.stringify([machine, id]);
+  }
+
+  /** 页面 PATCH 可能只成功一部分，以会话的实际绑定为准，不为冷会话创建观察者。 */
+  updated(info: EngineSessionInfo) {
+    const main = this.active.get(this.key(info.sessionId, info.account.machine));
+    if (main) main.binding.info = info;
+  }
+
+  private attach(binding: Binding) {
+    const key = this.key(binding.info.sessionId, binding.session.machine);
+    const current = this.active.get(key);
+    if (current) {
+      // registry.session 可能返回同 id 的新句柄（如远端包装）；关闭它反而会停掉同一底层会话，
+      // 因此复用当前句柄，只刷新会话元数据。
+      current.binding.info = binding.info;
+      return current;
+    }
+    const main = new MainSession(binding, this.options(binding.info));
+    this.active.set(key, main);
+    return main.start();
+  }
+
+  async open(options: NewSession) {
+    return this.attach(await openSession(this.registry, options, 'chat'));
+  }
+
+  async resume(id: string, target: Partial<Target> = {}) {
+    return this.attach(await resumeSession(this.registry, id, target));
+  }
+
+  async observe(id: string, machine?: string) {
+    const current = this.active.get(this.key(id, machine));
+    if (current) return current;
+    const session = await this.registry.session(id, machine);
+    return this.attach({ session, info: await session.info() });
+  }
+
+  async deliver(id: string, message: EngineMessage, create?: NewSession, machine?: string) {
+    let main: MainSession;
+    try {
+      main = await this.resume(id, { machine: machine ?? create?.machine });
+    } catch (error) {
+      if (!create || !(error instanceof EngineFault) || error.code !== 'SESSION_NOT_FOUND') throw error;
+      main = await this.open({ ...create, sessionId: id, machine: machine ?? create.machine });
+    }
+    if (create) checkBinding(main.binding.info, create);
+    return main.send(message);
+  }
+
+  async release(id: string, machine?: string) {
+    const key = this.key(id, machine);
+    const main = this.active.get(key);
+    this.active.delete(key);
+    await main?.detach();
+  }
+
+  async dispose() {
+    const handles = [...this.active.values()];
+    this.active.clear();
+    await Promise.all(handles.map((main) => main.detach()));
+  }
+}
