@@ -1,0 +1,106 @@
+import { access } from 'node:fs/promises';
+import path from 'node:path';
+import { REQUIRED_CAPS, type AccountRef, type CapabilityId, type EngineAccountInfo, type OptionalCap, type QuotaWindow } from '@cosyee/shared';
+import { fault, type AccountSite, type AdoptedSession, type EngineAdapter, type GuestInstall } from '../../contract.js';
+import { migrateHistory } from './migrate.js';
+import type { Cli, Family } from './rpc.js';
+
+export interface Account {
+  id: string;
+  label: string;
+  home: string;
+  state: EngineAccountInfo['state'];
+  isDefault?: boolean;
+  group?: string;
+  provider?: string;
+  loginId?: string;
+  loopback?: number[];
+}
+
+/** 由注册点注入旧账号索引的只读投影。不得调用会顺带直连刷新额度的 list()。 */
+export interface AdapterOptions {
+  machine: string;
+  accounts(): Promise<Account[]>;
+  watchAccounts?(cb: () => void): () => void;
+  locate?(): Promise<Cli | undefined>;
+  install(): Promise<GuestInstall>;
+  legacy?(sessionId: string): Promise<AdoptedSession | null>;
+  quota?(account: AccountRef): Promise<QuotaWindow[] | null>;
+  observeQuota?(account: AccountRef, window: QuotaWindow): void;
+  /** 引擎支持但当前按会话无法保证可用的能力，原因直接给用户看 */
+  disabledCapabilities?: Partial<Record<CapabilityId, string>>;
+}
+
+export function unsetIdentity() {
+  const identity = /^(?:CLAUDECODE|CLAUDE_CODE_|COSYEE_|KIRO_|CODEBUDDY_|DSH_|PI_|ANTHROPIC_|OPENAI_|AZURE_OPENAI_|GEMINI_|GOOGLE_|LLAMA_|KIMI_|MOONSHOT_|ZAI_|XAI_|OPENROUTER_|DEEPSEEK_|MINIMAX_|COPILOT_|MISTRAL_|GROQ_|CEREBRAS_|FIREWORKS_|TOGETHER_|NVIDIA_|HUGGINGFACE_|OPENCODE_|AI_GATEWAY_|QWEN_|DASHSCOPE_|AWS_|GH_TOKEN|HF_TOKEN|GITHUB_TOKEN)|_API_KEY$/i;
+  return Object.keys(process.env).filter(k => identity.test(k));
+}
+
+export function adapter(type: Family, label: string, optional: OptionalCap[], o: AdapterOptions,
+  makeSite: (account: Account, sandbox: boolean) => AccountSite,
+  driver: (ctx: Parameters<EngineAdapter['createDriver']>[0], cli?: Cli) => ReturnType<EngineAdapter['createDriver']>,
+  call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter {
+  const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
+  async function account(id: string) {
+    const a = (await o.accounts()).find(a => a.id === id);
+    if (!a) throw fault('ACCOUNT_NOT_FOUND', '找不到指定账号');
+    if (a.state !== 'ready') throw fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
+    if (!path.isAbsolute(a.home)) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');
+    if (type !== 'kirocli') await access(a.home).catch(() => { throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用'); });
+    return a;
+  }
+  return {
+    type, label, icon: type, history: 'runtime',
+    capabilities: [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])].map(id => {
+      const disabledReason = o.disabledCapabilities?.[id];
+      return disabledReason ? { id, version: 1, disabledReason } : { id, version: 1 };
+    }),
+    async accounts() {
+      return (await o.accounts()).map(a => ({
+        ref: ref(a.id), label: a.label.replace(/\S+@\S+/g, label), state: a.state, group: a.group,
+        isDefault: !!a.isDefault, loginId: type === 'kirocli' ? a.loginId ?? 'kiro:' + a.id : a.loginId,
+      }));
+    },
+    async defaultAccount() {
+      const list = (await o.accounts()).filter(a => a.state === 'ready');
+      return (list.find(a => a.isDefault) ?? list[0])?.id ?? null;
+    },
+    watchAccounts: o.watchAccounts,
+    async site(id, where) {
+      const a = await account(id);
+      const site = makeSite(a, where === 'sandbox');
+      site.unset = unsetIdentity();
+      if (where === 'sandbox' && a.loopback?.length) site.loopback = a.loopback;
+      return site;
+    },
+    async guestInstall() { return o.install(); },
+    async createDriver(ctx) { return driver(ctx, ctx.cli ?? await o.locate?.()); },
+    async adopt(id) {
+      const old = await o.legacy?.(id);
+      if (!old) return null;
+      await account(old.accountId);
+      return old;
+    },
+    async migrate({ from, to, native }) {
+      const src = await account(from);
+      const dest = await account(to);
+      if (from !== to) await migrateHistory(type, src.home, dest.home, native);
+      return native;
+    },
+    async hostCall(op, payload, { accountId }) {
+      const a = ref(accountId);
+      if (op === 'quota' && o.quota) return o.quota(a);
+      if (op === 'observeQuota' && o.observeQuota) {
+        o.observeQuota(a, payload as QuotaWindow);
+        return null;
+      }
+      if (call) return call(op, a);
+      throw fault('UNSUPPORTED', '不支持该账号操作');
+    },
+  };
+}
+
+export function homeSite(a: Account, sandbox: boolean, name: string): AccountSite {
+  const home = sandbox ? '/home/engine/' + name : a.home;
+  return { home, env: {}, mounts: sandbox ? [{ host: a.home, guest: home, mode: 'rw', create: name === '.kiro' }] : [] };
+}

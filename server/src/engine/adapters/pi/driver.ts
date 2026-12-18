@@ -1,0 +1,382 @@
+import { randomUUID } from 'node:crypto';
+import { access, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import type { EngineError, EngineModel } from '@cosyee/shared';
+import { fault, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import { safeName } from '../acp/migrate.js';
+import { effectivePolicy, policyAllowed } from '../acp/policy.js';
+import { systemText, textContent } from '../acp/resources.js';
+import { cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
+import { createDriver, environment, nearest, number, Session, type Emit, type Turn } from '../acp/session.js';
+import { extension } from './extension.js';
+import { native, piToolShape } from './tools.js';
+
+function parseModels(models: Json[], provider?: string): EngineModel[] {
+  return models.filter(m => m.id && m.provider && (!provider || provider === m.provider)).map(m => {
+    const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].filter(level =>
+      m.reasoning && m.thinkingLevelMap?.[level] !== null && (!['xhigh', 'max'].includes(level) || m.thinkingLevelMap?.[level]));
+    return { id: m.provider + '/' + m.id, label: m.name || m.id, contextWindow: number(m.contextWindow),
+      efforts: levels.length > 1 ? levels.map(k => k === 'off' ? 'none' : k) : [], images: m.input?.includes('image') };
+  });
+}
+
+async function images(messages: DriverMessage[], cwd: string) {
+  const list = [];
+  let bytes = 0;
+  for (const m of messages) for (const part of m.content) {
+    const files = part.type === 'text' ? Array.from(part.text.matchAll(/@"([^"]+\.(?:png|jpe?g|gif|webp))"/gi), x => x[1]) : [];
+    const attachments = part.type === 'image' ? [part] : files.map(file => ({ path: file, data: undefined, mediaType: undefined }));
+    for (const item of attachments) {
+      const mimeType = item.mediaType ?? 'image/' + path.extname(item.path ?? '').slice(1).toLowerCase().replace(/^jpg$/, 'jpeg');
+      if (!/^image\/(png|jpeg|gif|webp)$/.test(mimeType)) throw fault('INVALID_ARGUMENT', '不支持该图片格式');
+      let data = item.data;
+      if (!data && item.path) {
+        const file = await realpath(path.resolve(cwd, item.path));
+        const rel = path.relative(await realpath(cwd), file);
+        if (part.type === 'text' && (rel.startsWith('..') || path.isAbsolute(rel))) throw fault('INVALID_ARGUMENT', '图片超出项目目录');
+        const info = await stat(file);
+        if (!info.isFile() || info.size + bytes > 16 * 1024 * 1024) throw fault('INVALID_ARGUMENT', '图片过大或无法读取');
+        data = await readFile(file, 'base64');
+      }
+      if (!data || (bytes += Buffer.byteLength(data, 'base64')) > 16 * 1024 * 1024 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(data))
+        throw fault('INVALID_ARGUMENT', '图片数据无效或过大');
+      list.push({ type: 'image', data, mimeType });
+    }
+  }
+  return list;
+}
+
+class PiSession extends Session {
+  private file = '';
+  private seen?: DriverInventory;
+  private streamed = new Set<number>();
+  private error?: EngineError;
+  private stopReason = 'stop';
+  private trigger: 'manual' | 'auto' = 'auto';
+  private compactResult?: (success: boolean) => void;
+  private provider?: string;
+  private seq = 0;
+
+  constructor(ctx: DriverContext, cli: Cli, spec: DriverStart, emit: Emit, dir: string) {
+    super(ctx, cli, spec, emit, dir, 'pi');
+  }
+
+  protected override hasGate() { return true; }
+
+  private permitted(name: string) {
+    const policy = effectivePolicy(this.resources.tools, this.spec.unattended);
+    const tool = this.resources.cosyeeTools.find(t => t.name === name);
+    if (tool) return policyAllowed('pi', policy, 'mcp__cosyee__' + name, tool.category);
+    if (name.startsWith('mcp__')) return this.resources.mcp.some(m => name.startsWith('mcp__' + m.name + '__')) &&
+      policyAllowed('pi', policy, name);
+    return Object.hasOwn(native, name) && policyAllowed('pi', policy, name, native[name]);
+  }
+
+  async boot() {
+    const s = this.spec;
+    const env = environment(s.account);
+    this.provider = env.COSYEE_PI_PROVIDER;
+    const sessions = s.ephemeral ? this.dir : path.join(s.account.home, 'sessions');
+    await mkdir(sessions, { recursive: true, mode: 0o700 });
+    const uuid = this.native?.kind === 'uuid' ? safeName(this.native.id) : undefined;
+    if (uuid && !s.systemPrompt) s.systemPrompt = await readFile(path.join(s.account.home, 'prompts', uuid + '.md'), 'utf8')
+      .catch(e => { if (e.code !== 'ENOENT') throw e; return ''; });
+    this.file = path.join(sessions, this.native && !uuid ? safeName(this.native.id) : safeName(s.sessionId) + '.jsonl');
+    const ext = path.join(this.dir, 'cosyee-pi.mjs');
+    const prompt = path.join(this.dir, 'prompt.md');
+    await Promise.all([writeFile(ext, extension), writeFile(prompt, systemText(s), { mode: 0o600 }), this.bridge.listen()]);
+    const args = ['--mode', 'rpc', '--session-dir', sessions, ...uuid ? ['--session-id', uuid] : ['--session', this.file],
+      '--no-extensions', '--no-skills', '--no-themes', '--no-prompt-templates', '--no-approve', '-e', ext,
+      '--append-system-prompt', prompt];
+    const mcp = await this.bridge.mcp(this.dir, true);
+    if (!mcp.length) args.push('--no-mcp');
+    else {
+      const file = path.join(this.dir, 'mcp.json');
+      await writeFile(file, JSON.stringify({ mcpServers: Object.fromEntries(mcp.map(({ name, transport, ...m }) =>
+        [name, { type: transport, ...m }])) }), { mode: 0o600 });
+      args.push('--mcp-config', file);
+    }
+    const exclude = Object.keys(native).filter(n => !this.permitted(n));
+    if (exclude.length) args.push('--exclude-tools', exclude.join(','));
+    const active = (s.kind === 'delegate' ? ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'powershell'] :
+      ['read', 'bash', 'edit', 'write']).filter(n => this.permitted(n));
+    if (s.resources.tools.only) for (const n of s.resources.tools.only) {
+      if (Object.hasOwn(native, n) && this.permitted(n) && !active.includes(n)) active.push(n);
+    }
+    const bin = this.cli.args?.[0];
+    if (bin && this.permitted('tool_search')) {
+      const search = path.join(path.dirname(bin), 'extensions', 'tool-search', 'index.js');
+      if (await access(search).then(() => true, () => false)) args.push('-e', search);
+    }
+    this.bridge.gate = (name, input) => {
+      if (!this.permitted(name)) return false;
+      if (!this.bridge.planning) return true;
+      if (native[name] === 'edit') return false;
+      if (native[name] === 'shell') return /^(ls|pwd|git status|git diff)(\s+[\w./-]+)*$/.test(input?.command);
+      return !this.resources.cosyeeTools.some(t => t.name === name && ['edit', 'shell'].includes(t.category));
+    };
+    this.bridge.seen = (names, enabled) => {
+      const tools = names.map(name => {
+        const t = this.bridge.tools.find(t => t.name === name);
+        const server = mcp.find(m => name.startsWith('mcp__' + m.name + '__'))?.name;
+        const source = t ? 'cosyee' as const : server ? 'mcp' as const : 'builtin' as const;
+        return { id: t ? 'mcp__cosyee__' + name : name, name, source, category: t?.category ?? native[name] ?? 'other',
+          server, visible: enabled.includes(name) };
+      });
+      const cosyee = tools.filter(t => t.source === 'cosyee');
+      this.seen = {
+        tools,
+        mcp: [
+          ...(cosyee.length ? [{ name: 'cosyee', source: 'cosyee' as const, state: 'connected' as const,
+            toolIds: cosyee.map(t => t.id) }] : []),
+          ...mcp.map(m => {
+            const toolIds = tools.filter(t => t.server === m.name).map(t => t.id);
+            return { name: m.name, source: 'session' as const, state: toolIds.length ? 'connected' as const : 'unknown' as const, toolIds };
+          }),
+        ],
+      };
+    };
+    Object.assign(env, { COSYEE_SESSION_ID: s.sessionId, COSYEE_PI_PIPE: this.bridge.pipe,
+      COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),
+      COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(active) });
+    const rpc = this.rpc = spawnRpc(this.ctx, this.cli, args, s.cwd, env, true);
+    rpc.event = e => this.receive(e);
+    const state = await rpc.request('get_state');
+    if (!this.seen) throw fault('ENGINE_UNAVAILABLE', 'Pi 工具扩展未就绪');
+    if (this.seen.tools.some(t => t.visible && !this.permitted(t.name))) throw fault('UNSUPPORTED', 'Pi 仍暴露已禁用工具');
+    this.file = state.sessionFile || this.file;
+    this.native = uuid ? { kind: 'uuid', id: uuid } : this.fileRef(this.file);
+    this.models = parseModels((await rpc.request('get_available_models')).models ?? [], this.provider);
+    const current = state.model && state.model.provider + '/' + state.model.id;
+    this.model = current ?? '';
+    const model = s.model || (this.provider && state.model?.provider !== this.provider ? this.models[0]?.id : undefined);
+    if (this.provider && state.model?.provider !== this.provider && !model) throw fault('MODEL_UNAVAILABLE', '账号没有可用的 Pi 模型');
+    await this.apply({ model, effort: s.effort });
+    rpc.onExit = e => this.crash(e.error);
+  }
+
+  private fileRef(file: string): NativeSessionRef {
+    const root = this.spec.ephemeral ? this.dir : path.join(this.spec.account.home, 'sessions');
+    if (path.dirname(file) !== root) throw fault('INVALID_ARGUMENT', 'Pi 会话超出账号历史目录');
+    return { kind: 'file', id: safeName(path.basename(file)) };
+  }
+
+  async apply(patch: DriverPatch) {
+    let selected = this.model;
+    if (patch.model) {
+      const model = this.models.find(m => m.id === patch.model || m.id === this.provider + '/' + patch.model);
+      if (!model) throw fault('MODEL_UNAVAILABLE', '指定的 Pi 模型不可用');
+      selected = model.id;
+      const i = model.id.indexOf('/');
+      await this.rpc.request('set_model', { provider: model.id.slice(0, i), modelId: model.id.slice(i + 1) });
+    }
+    if (patch.effort !== undefined) {
+      const m = this.models.find(m => m.id === selected);
+      if (patch.effort && !m?.efforts.length) throw fault('UNSUPPORTED', '模型没有可选思考强度');
+      if (m?.efforts.length) {
+        const level = nearest(m.efforts, patch.effort ?? m.defaultEffort ?? 'medium');
+        await this.rpc.request('set_thinking_level', { level: level === 'none' ? 'off' : level });
+      }
+    }
+    const state = await this.rpc.request('get_state');
+    if (state.model) this.model = state.model.provider + '/' + state.model.id;
+    if (patch.model && this.model !== selected) throw fault('MODEL_UNAVAILABLE', 'Pi 没有采用指定模型');
+    this.effort = state.thinkingLevel === 'off' ? 'none' : state.thinkingLevel;
+    this.emit({ kind: 'settings', data: { model: this.model, effort: this.effort } });
+  }
+
+  async inventory() { return this.seen!; }
+  override async context() {
+    const stats = await this.rpc.request('get_session_stats');
+    const c = stats.contextUsage;
+    if (c) this.contextUsage(number(c.tokens), number(c.contextWindow) ?? this.window());
+    return this.usage ?? null;
+  }
+  private window() { return this.models.find(m => m.id === this.model)?.contextWindow ?? null; }
+
+  private async content(messages: DriverMessage[]) {
+    return { message: await textContent(messages, this.resources), images: await images(messages, this.spec.cwd) };
+  }
+
+  async prompt(turn: Turn) {
+    this.requireIdle();
+    const params = await this.content(turn.messages);
+    this.requireIdle();
+    this.error = undefined;
+    this.stopReason = 'stop';
+    const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(params.message.trim());
+    const sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId);
+    this.begin(turn);
+    // RPC 的确认与 agent_settled 分离。压缩期间也允许调用方中断。
+    void (sent ?? this.runCompact(compact?.[1])).then(() => {
+      if (compact && this.turn === turn) this.finish('stop');
+    }, e => {
+      if (this.turn !== turn) return;
+      const error = cliError(e);
+      if (error.code === 'TIMEOUT') this.crash(error.error);
+      else this.finish('error', error.error);
+    });
+  }
+
+  async steer(m: DriverMessage) {
+    if (!this.turn) throw fault('CONFLICT', '当前没有正在执行的回合');
+    const turn = this.turn;
+    const payload = await this.content([m]);
+    if (this.turn !== turn) throw fault('CONFLICT', '原回合已结束');
+    await this.rpc.request('steer', payload, 30_000, m.messageId);
+    this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
+  }
+
+  async interrupt() {
+    if (!this.turn || this.interrupted) return;
+    this.interrupted = true;
+    this.bridge.cancel();
+    this.watch(10_000, () => this.crash(fault('TIMEOUT', '中断 Pi 超时').error));
+    await this.rpc.request('abort', {}, 5000).catch(e => this.crash(cliError(e).error));
+    await this.settled;
+  }
+
+  protected override async shutdown() {
+    this.compactResult?.(false);
+    await super.shutdown();
+  }
+
+  async compact(o: { focus?: string }) { this.requireIdle(); await this.runCompact(o.focus); }
+
+  private async runCompact(focus?: string) {
+    this.compacting = true;
+    this.trigger = 'manual';
+    let timer: NodeJS.Timeout | undefined;
+    const done = new Promise<boolean>(resolve => {
+      this.compactResult = resolve;
+      timer = setTimeout(() => resolve(false), 120_000);
+    });
+    try {
+      await this.rpc.request('compact', { customInstructions: focus }, 120_000);
+      if (!await done) throw fault('TIMEOUT', 'Pi 压缩未完成');
+    } finally {
+      clearTimeout(timer);
+      this.compactResult = undefined;
+      this.compacting = false;
+    }
+  }
+
+  private async branch(dropTurns: number, restore: boolean) {
+    this.requireIdle();
+    let entryId;
+    if (dropTurns) {
+      const { messages } = await this.rpc.request('get_fork_messages');
+      entryId = messages?.at(-dropTurns)?.entryId;
+      if (!entryId) throw fault('SESSION_NOT_FOUND', '无法定位 Pi 分叉点');
+    }
+    let changed = false;
+    try {
+      const res = await this.rpc.request(entryId ? 'fork' : 'clone', { entryId });
+      if (res.cancelled) throw fault('CANCELLED', 'Pi 取消分叉');
+      changed = true;
+      const { sessionFile } = await this.rpc.request('get_state');
+      if (!sessionFile || sessionFile === this.file) throw fault('CONFLICT', 'Pi 分叉未切换文件');
+      const ref = this.fileRef(sessionFile);
+      if (!restore) {
+        this.native = ref;
+        this.file = sessionFile;
+        this.usage = undefined;
+        changed = false;
+      }
+      return ref;
+    } finally {
+      if (changed) {
+        const res = await this.rpc.request('switch_session', { sessionPath: this.file });
+        if (res.cancelled || (await this.rpc.request('get_state')).sessionFile !== this.file) {
+          const e = fault('CONFLICT', 'Pi 原分支恢复失败');
+          this.crash(e.error);
+          throw e;
+        }
+      }
+    }
+  }
+  rewind(o: { dropTurns: number }) { return this.branch(o.dropTurns, false); }
+  fork(o: { dropTurns: number }) { return this.branch(o.dropTurns, true); }
+
+  private record(u: Json, mid?: string) {
+    if (!u) return;
+    const values = { input: number(u.input), output: number(u.output), cacheRead: number(u.cacheRead), cacheWrite: number(u.cacheWrite) };
+    this.point('pi:' + this.spec.sessionId + ':' + (mid || (this.turn?.turnId ?? randomUUID()) + ':' + ++this.seq),
+      { ...values, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
+    if (!this.compacting && values.input != null) this.contextUsage(Object.values(values).reduce<number>((a, b) => a + (b ?? 0), 0),
+      this.window(), Object.values(values).includes(null));
+  }
+
+  private receive(e: Json) {
+    // 引擎自发回合（后台任务完成后续轮）由 agent_start 开启；空闲时的迟到输出不续轮。
+    if (e?.type === 'agent_start') {
+      if (!this.turn && !this.compacting && !this.closed) this.beginEngineTurn();
+      return;
+    }
+    if (!this.turn && !this.compacting) return;
+    const m = e.message;
+    const d = e.assistantMessageEvent;
+    this.activity();
+    switch (e.type) {
+      case 'message_start': this.streamed.clear(); break;
+      case 'message_update':
+        if (d?.type === 'text_delta' || d?.type === 'thinking_delta') {
+          this.streamed.add(d.contentIndex ?? 0);
+          this.delta(d.delta, d.type === 'thinking_delta');
+        }
+        break;
+      case 'message_end':
+        if (m?.role !== 'assistant') break;
+        if (Array.isArray(m.content)) m.content.forEach((b: Json, i: number) => {
+          if (b.type === 'toolCall') {
+            const tool = piToolShape(b.name, b.arguments);
+            this.tool(b.id, tool.name, tool.rawInput, b.name);
+          }
+          if (this.streamed.has(i)) return;
+          if (b.type === 'text' || b.type === 'thinking') this.delta(b[b.type], b.type === 'thinking');
+        });
+        this.stopReason = m.stopReason ?? 'stop';
+        this.error = m.errorMessage || this.stopReason === 'error' ? cliError(m.errorMessage ?? this.text).error : undefined;
+        this.record(m.usage, m.responseId ?? m.id);
+        break;
+      case 'tool_execution_start': {
+        const tool = piToolShape(e.toolName, e.args);
+        this.tool(e.toolCallId, tool.name, tool.rawInput, e.toolName);
+        break;
+      }
+      case 'tool_execution_update':
+        this.frame({ type: 'tool_progress', tool_use_id: e.toolCallId, tool_name: e.toolName, partial_result: e.partialResult });
+        break;
+      case 'tool_execution_end': this.result(e.toolCallId, e.result?.content ?? e.result, !!e.isError); break;
+      case 'compaction_start':
+        this.compacting = true;
+        this.trigger = e.reason === 'manual' || this.compactResult ? 'manual' : 'auto';
+        this.emit({ kind: 'compaction', data: { phase: 'running', trigger: this.trigger } });
+        break;
+      case 'compaction_end': {
+        if (e.willRetry) break;
+        const ok = !!e.result && !e.aborted && !e.errorMessage;
+        if (ok) this.usage = undefined;
+        this.record(e.result?.usage);
+        this.emit({ kind: 'compaction', data: { phase: ok ? 'done' : 'failed', trigger: this.trigger,
+          beforeTokens: number(e.result?.tokensBefore), afterTokens: number(e.result?.estimatedTokensAfter) } });
+        this.compactResult?.(ok);
+        this.compacting = false;
+        break;
+      }
+      case 'auto_retry_start':
+        this.emit({ kind: 'notice', data: { level: 'warn', message: 'Pi 正在重试当前请求' } });
+        break;
+      case 'agent_settled':
+        this.interrupted ||= !!e.aborted || this.stopReason === 'aborted';
+        if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text))
+          this.error = cliError(this.text).error;
+        this.finish(this.interrupted ? 'aborted' : this.stopReason, this.error);
+        break;
+    }
+  }
+}
+
+export function createPiDriver(ctx: DriverContext, cli = ctx.cli) {
+  return createDriver('pi', ctx, cli, (bin, spec, emit, dir) => new PiSession(ctx, bin, spec, emit, dir));
+}
