@@ -34,13 +34,12 @@ const running = {
   ...base, kind: 'compaction', turnId: 'compact', data: { trigger: 'manual', phase: 'running' },
 } as const;
 
-function setup(initial: unknown = IDLE_COMPACT_DEFAULT) {
+function setup(initial: unknown = IDLE_COMPACT_DEFAULT, scheduler = new Scheduler()) {
   const state = {
     now: AT, live: {} as object | undefined,
     view: { used: 50_000, lastAssistantAt: AT, ttlMs: HOUR } as IdleAdvisorView | undefined,
   };
   const timers: { run(): void; at: number; cancelled: boolean; unref(): void }[] = [];
-  const scheduler = new Scheduler();
   const sent: EngineMessage[] = [];
   const errors: unknown[] = [];
   const write = vi.fn<(s: IdleCompactSettings) => void>();
@@ -264,6 +263,48 @@ describe('闲置检查', () => {
     expect(t.options.advisor).not.toHaveBeenCalled();
     expect(t.watch.size).toBe(0);
     expect(t.scheduler.snapshot()).toEqual([]);
+  });
+
+  it.each(['关闭', '关闭并注销 live', '同一 live 重排'])('撤观测同步通知触发%s，旧回调不再读取宿主', async action => {
+    const scheduler = new Scheduler({ changeThrottleMs: 0 });
+    const t = setup(IDLE_COMPACT_DEFAULT, scheduler);
+    scheduler.startForTest();
+    t.watch.schedule('s');
+    const live = vi.fn(t.options.live);
+    const advisor = vi.fn(t.options.advisor);
+    Object.assign(t.options, { live, advisor });
+    const rearm = action === '同一 live 重排';
+    const observed: number[] = [];
+    // Scheduler 会捕获监听器异常。只在首次撤观测时重入，等同步通知返回后再断言。
+    const unsubscribe = scheduler.onChange(() => {
+      observed.push(scheduler.snapshot().length);
+      if (observed.length !== 1) return;
+      if (rearm) {
+        t.watch.schedule('s');
+      } else {
+        t.watch.dispose();
+        if (action === '关闭并注销 live') live.mockImplementation(() => { throw new Error('live 已注销'); });
+      }
+    });
+    try {
+      t.advance(50 * MIN);
+      expect(observed).toEqual(rearm ? [0, 1] : [0]);
+      expect(t.sent).toEqual([]);
+      expect(t.watch.size).toBe(rearm ? 1 : 0);
+      expect(t.timers.filter(timer => !timer.cancelled)).toHaveLength(rearm ? 1 : 0);
+      expect(t.errors).toEqual([]);
+      expect([live.mock.calls.length, advisor.mock.calls.length]).toEqual(rearm ? [1, 1] : [0, 0]);
+      if (rearm) {
+        t.advance(0);
+        expect(t.sent).toHaveLength(1);
+      }
+    } finally {
+      unsubscribe();
+      t.watch.dispose();
+      await scheduler.shutdown();
+    }
+    expect(t.watch.size).toBe(0);
+    expect(scheduler.snapshot()).toEqual([]);
   });
 
   it('到点读取顾问时新消息已在同一 live 重排，早到分支不能删除新登记再开计时', () => {
@@ -515,6 +556,25 @@ describe('闲置设置', () => {
     expect(t.timers).toHaveLength(0);
     expect(t.scheduler.snapshot()).toEqual([]);
     expect(t.watch.size).toBe(0);
+  });
+
+  it.each(['宿主可用', 'advisor 已注销', 'live 已注销'])('显式禁用后主动排期（%s），不读宿主、不抛错也不报错', state => {
+    const t = setup();
+    t.watch.setIdleCompact({ enabled: false });
+    const advisor = vi.fn(t.options.advisor);
+    const live = vi.fn(t.options.live);
+    if (state === 'advisor 已注销') advisor.mockImplementation(() => { throw new Error(state); });
+    if (state === 'live 已注销') live.mockImplementation(() => { throw new Error(state); });
+    Object.assign(t.options, { advisor, live });
+    const escaped: unknown[] = [];
+    try { t.watch.schedule('s'); } catch (error) { escaped.push(error); }
+    expect(t.errors).toEqual([]);
+    expect(escaped).toEqual([]);
+    expect([advisor.mock.calls.length, live.mock.calls.length]).toEqual([0, 0]);
+    expect(t.timers).toHaveLength(0);
+    expect(t.scheduler.snapshot()).toEqual([]);
+    expect(t.watch.size).toBe(0);
+    expect(t.sent).toEqual([]);
   });
 
   it('载入时取共享默认值，部分设置先持久化再广播，读写对象隔离', () => {
