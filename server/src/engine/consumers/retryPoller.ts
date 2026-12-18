@@ -5,7 +5,12 @@ import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
 
 const JOB_ID = 'engine.retryPoll';
 type Reset = Exclude<StopResetAction, 'retry'>;
-type RetryCapture = { current: () => boolean; release?: () => void };
+type RetryCapture = {
+  current(): boolean;
+  release?(): void;
+  /** 目录未就绪或引擎未知时，由宿主接管这次到期处理，不能因缺 cwd 改写排期。 */
+  unavailable?(expected: StopInfo): Promise<void> | undefined;
+};
 
 export interface RetryPollerOptions {
   scheduler: Pick<Scheduler, 'register' | 'unregister'>;
@@ -29,6 +34,8 @@ export interface RetryPollerOptions {
   executeRetry(sessionId: string, expected: StopInfo, cwd: string, current?: () => boolean): Promise<unknown>;
   onReset: Record<Reset, (sessionId: string, expected: StopInfo) => Promise<unknown>>;
   onError?(sessionId: string, error: unknown): void | Promise<void>;
+  /** 宿主关停等整次分派退出，包括解除冷会话监听。 */
+  track?(work: Promise<void>): Promise<void>;
 }
 
 function due(stop: StopInfo, now: number) {
@@ -85,7 +92,8 @@ export class RetryPoller {
         if (!due(stop, now) || seen.has(id) || this.retrying.has(id)) continue;
         seen.add(id);
         const action = stop.kind === 'rate_limit' ? stop.onReset : undefined;
-        const work = this.dispatch(id, structuredClone(stop), action);
+        const dispatched = this.dispatch(id, structuredClone(stop), action);
+        const work = this.options.track?.(dispatched) ?? dispatched;
         // 借号压缩可能跨越多轮轮询，单独保留该会话的占用。
         if (action !== 'compact') await work;
       }
@@ -107,9 +115,17 @@ export class RetryPoller {
 
       capture = o.captureRetry?.(id);
       const current = capture?.current;
+      const blocked = capture?.unavailable?.(expected);
+      if (blocked) return await blocked;
       let cwd = o.cwdOf?.(id) ?? expected.cwd;
       if (!cwd && o.findCwd) {
         try { cwd = await o.findCwd(id) ?? undefined; } catch { /* 与旧管理器一样按缺失处理 */ }
+      }
+      if (!cwd && capture?.unavailable) {
+        // 查目录期间注册快照也可能变化。同步读取之后仍要复核排期和绑定。
+        if (this.paused()) return;
+        const unavailable = capture.unavailable(expected);
+        if (unavailable) return await unavailable;
       }
       // 查目录期间可能已经取消、重新排期或启动了新回合，包括同为 waiting 的新记录。
       if (this.paused() || !this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)

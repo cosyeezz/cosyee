@@ -4,16 +4,18 @@ import type { Scheduler } from '../../scheduler/index.js';
 import type { StopChangeListener } from '../../stops.js';
 import type { ClaudeIdleOptions } from '../adapters/claude/session.js';
 import { fault, type EngineSession } from '../contract.js';
-import type { RetryIdleInput } from '../consumers/idle.js';
+import { isSessionIdleForRetry, type RetryIdleInput } from '../consumers/idle.js';
 import { MainSessions, type MainOptions } from '../consumers/main.js';
-import { Recovery, type RecoveryOptions } from '../consumers/recovery.js';
+import { Recovery, RecoveryChecks, type RecoveryOptions } from '../consumers/recovery.js';
+import { ResetActions } from '../consumers/resetActions.js';
 import { RetryPoller, type RetryPollerOptions } from '../consumers/retryPoller.js';
 import { StopStore } from '../consumers/stops.js';
 import type { RuntimeRegistry } from '../runtime/index.js';
 import { Session } from '../runtime/session.js';
+import { engineStatus, type MainRetryActions } from './engineAvailability.js';
 
 export interface MainRuntimeOptions extends
-  Pick<RecoveryOptions, 'canResume' | 'markUnread' | 'schedule' | 'staggerMs'>,
+  Pick<RecoveryOptions, 'canResume' | 'markUnread' | 'schedule' | 'staggerMs' | 'shutdownGraceMs'>,
   Pick<RetryPollerOptions, 'now' | 'retryPollMs' | 'draining' | 'holding' | 'shuttingDown' | 'cwdOf' | 'findCwd' | 'onError'> {
   /** 已完成本机会话和停止记录迁移。dispose 最后关闭这个注册中心。 */
   registry: RuntimeRegistry;
@@ -31,6 +33,8 @@ export interface MainRuntimeOptions extends
   driverOf?(id: string): RetryIdleInput['driver'];
   /** d2 在轮询登记前恢复借号压缩。未接入的到点动作保留原排期。 */
   recoverQuotaCompacts?(stops: StopStore, mains: MainSessions): void | Promise<void>;
+  /** 接入权威目录和 d2 后，普通与特殊动作共用一个实例，不再另调 onReset。 */
+  retryActions?: MainRetryActions;
   onReset?: RetryPollerOptions['onReset'];
 }
 
@@ -49,7 +53,11 @@ export function mainClaudeIdle(
 export class MainRuntime {
   readonly stops: StopStore;
   readonly mains: MainSessions;
+  readonly actions?: ResetActions;
   private readonly recovery: Recovery;
+  private readonly checks = new RecoveryChecks();
+  /** 仅在本次冷重试期间，凭查目录前的原函数交接到实际句柄。 */
+  private readonly cold = new WeakMap<() => boolean, (next: () => boolean) => void>();
   private readonly unwatch: () => void;
   private readonly running = new Set<Promise<unknown>>();
   private poller?: RetryPoller;
@@ -58,7 +66,7 @@ export class MainRuntime {
   private disposed?: Promise<void>;
 
   constructor(private readonly options: MainRuntimeOptions) {
-    const { registry, now, onChange, canResume, markUnread, schedule, staggerMs } = options;
+    const { registry, now, onChange, canResume, markUnread, schedule, staggerMs, retryActions } = options;
     this.stops = new StopStore(registry.store, { now, onChange });
     this.mains = new MainSessions(registry, info => {
       const main = options.optionsFor?.(info) ?? {};
@@ -69,16 +77,30 @@ export class MainRuntime {
       };
     }, this.stops);
     this.unwatch = registry.watch(change => {
-      if (change.kind === 'session.removed') void this.mains.release(change.sessionId, change.machine);
+      if (change.kind !== 'session.removed') return;
+      void this.mains.release(change.sessionId, change.machine);
+      if (change.machine === registry.machine) this.recovery.removed(change.sessionId);
+    });
+    if (retryActions) this.actions = new ResetActions({
+      ...retryActions, stops: this.stops, now, markUnread,
+      engineStatus: type => engineStatus(retryActions.directory(), type),
+      paused: id => this.paused(id),
+      idle: id => isSessionIdleForRetry(id, this.idle(id)),
+      isQuotaCompactActive: id => options.isQuotaCompactActive(id),
+      findCwd: id => this.findCwd(id),
+      retryOriginal: (id, expected, cwd, beforeRetrying, initial) =>
+        this.executeRetry(id, expected, cwd, initial, beforeRetrying),
     });
     this.recovery = new Recovery({
       store: registry.store, stops: this.stops, now, canResume, markUnread, schedule, staggerMs,
+      onError: options.onError, shutdownGraceMs: options.shutdownGraceMs,
       resume: async id => {
         const main = await this.mains.resume(id, { machine: registry.machine }, ({ session }) => {
-          if (!(session instanceof Session) || !this.localRecord(id)) return false;
+          if (this.closing || !(session instanceof Session) || !this.localRecord(id)) return false;
           session.check();
           return true;
         });
+        if (this.closing) return;
         const session = main?.session;
         if (!(session instanceof Session)) throw fault('SESSION_NOT_FOUND', '本机会话不存在');
         return {
@@ -125,19 +147,41 @@ export class MainRuntime {
     };
   }
 
+  private findCwd(id: string) {
+    const o = this.options;
+    return o.findCwd ? this.checks.after(o.findCwd(id)) : Promise.resolve(this.localRecord(id)?.cwd);
+  }
+
   private capturePoll(id: string) {
-    const { registry } = this.options;
-    if (registry.peekLocal(id)) return { current: this.captureRetry(id) };
+    const { registry, retryActions } = this.options;
+    const session = registry.peekLocal(id);
     // 冷记录没有进程或在途回合。只在本次查询期间监听删除，防止同 id 重建又释放后
     // 数据完全相同。若别处已取得句柄，下一轮从实际句柄重新检查。
-    const record = this.localRecord(id);
+    const record = session?.record ?? this.localRecord(id);
     let removed = false;
-    const release = registry.watch(change => {
+    const release = session ? undefined : registry.watch(change => {
       if (change.kind === 'session.removed' && change.machine === registry.machine && change.sessionId === id) removed = true;
     });
+    let bound = session ? this.captureRetry(id)
+      : () => !!record && !removed && !registry.peekLocal(id) && isDeepStrictEqual(this.localRecord(id), record);
+    const { actions } = this;
+    if (!retryActions || !actions || !record) return { current: bound, release };
+    // 查目录期间即使重写成同一份 waiting，也是新的排期。retrying 之后由 MainSession 接管。
+    let rescheduled = false;
+    const off = this.stops.onChange((_, stop) => { if (stop?.state === 'waiting') rescheduled = true; }, id);
+    const current = () => !rescheduled && bound();
+    if (!session) this.cold.set(current, next => { bound = next; });
+    const { type } = record.account;
     return {
-      current: () => !!record && !removed && !registry.peekLocal(id) && isDeepStrictEqual(this.localRecord(id), record),
-      release,
+      current,
+      release: () => { this.cold.delete(current); off(); release?.(); },
+      unavailable: (stop: StopInfo) => {
+        const status = engineStatus(retryActions.directory(), type);
+        if (status === 'registered') return;
+        if (status === 'unavailable') return Promise.resolve();
+        // d2 在检查 cwd 之前复核 unknown。空目录保证不能越过 d1 的查找发消息。
+        return actions.executeRetry(id, stop, '', current);
+      },
     };
   }
 
@@ -157,27 +201,43 @@ export class MainRuntime {
     };
   }
 
-  private async executeRetry(id: string, expected: StopInfo, cwd: string, initial?: () => boolean) {
-    if (!initial) return;
-    const { registry } = this.options;
+  private async executeRetry(id: string, expected: StopInfo, cwd: string, initial?: () => boolean,
+    beforeRetrying?: () => boolean) {
+    if (!initial || this.closing || beforeRetrying?.() === false) return;
+    const { registry, retryActions } = this.options;
     let session = registry.peekLocal(id);
     const record = session?.record ?? this.localRecord(id);
     if (!record || record.cwd !== cwd) return;
     let bound = initial;
-    const current = () => bound() && !this.paused(id) && isDeepStrictEqual(this.stops.get(id), expected);
-    const main = session
-      ? await this.mains.resume(id, record.account, binding => binding.session === session && current())
-      : await this.mains.resumeCold(record.account, () => {
+    const registered = () => !retryActions || engineStatus(retryActions.directory(), record.account.type) === 'registered';
+    // d2 的 watch 已包含同一个 initial 和完整停止记录。未接入时仍由 d1 直接复核。
+    const current = () => !this.paused(id) && registered() && (beforeRetrying
+      ? beforeRetrying() : bound() && isDeepStrictEqual(this.stops.get(id), expected));
+    const main = await this.checks.after(session
+      ? this.mains.resume(id, record.account, binding => binding.session === session && current())
+      : this.mains.resumeCold(record.account, () => {
           if (!current()) return;
           session = registry.localSession(id);
           if (!session) return;
-          // 尚未让出执行，立即把冷记录检查交接给实际句柄。
-          bound = this.captureRetry(id);
+          // 同步替换冷记录检查，保留原捕获的改期标记和 d2 的 waiting 守卫直到交付。
+          const adopt = this.cold.get(initial);
+          if (adopt) adopt(this.captureRetry(id));
+          else bound = this.captureRetry(id);
           return { session, info: session.describe() };
-        });
+        }));
     // 账号校验期间可能改期、取消、删会话，或已经开完另一轮。retry 同步复核全部空闲条件再写 retrying。
     if (!main || main.session !== session || !current()) return;
-    return main.retry(true, bound);
+    if (!retryActions) return main.retry(true, bound);
+    // 写 retrying 后 beforeRetrying 必然失效。目录异常先让发送方按未投递回滚，再交给轮询上报。
+    let failure: { error: unknown } | undefined;
+    const sent = await main.retry(true, () => {
+      if (this.closing) return false;
+      try { if (!registered()) return false; }
+      catch (error) { failure = { error }; return false; }
+      return bound();
+    });
+    if (failure) throw failure.error;
+    return sent;
   }
 
   // 轮询沿用查目录前的快照。用户主动重试则同步固定点击时的绑定，不受原 retryAt 限制。
@@ -218,11 +278,15 @@ export class MainRuntime {
     const { stops, mains } = this;
     await o.recoverQuotaCompacts?.(stops, mains);
     if (this.closing) return;
-    const reset = (action: keyof RetryPollerOptions['onReset']) => async (id: string, expected: StopInfo) => {
-      if (o.onReset) await this.track(o.onReset[action](id, expected));
-    };
+    const { actions } = this;
+    const reset = actions?.onReset ?? o.onReset;
+    const skip = async () => {};
     this.poller = new RetryPoller({
-      scheduler: o.scheduler, retryPollMs: o.retryPollMs, now: o.now, onError: o.onError,
+      scheduler: o.scheduler, retryPollMs: o.retryPollMs, now: o.now,
+      onError: o.onError && (async (id, error) => {
+        if (!this.checks.expired) await this.checks.after(o.onError!(id, error));
+      }),
+      track: work => this.track(work),
       stops: {
         *list() {
           for (const { sessionId, info } of stops.list()) yield { sessionId, stop: info };
@@ -234,10 +298,10 @@ export class MainRuntime {
       draining: id => o.draining(id), holding: id => o.holding(id),
       idle: id => this.idle(id),
       cwdOf: id => o.cwdOf?.(id) ?? mains.peek(id)?.binding.info.cwd,
-      findCwd: id => o.findCwd ? this.track(o.findCwd(id)) : Promise.resolve(this.localRecord(id)?.cwd),
+      findCwd: id => this.findCwd(id),
       captureRetry: id => this.capturePoll(id),
-      executeRetry: (id, expected, cwd, bound) => this.track(this.executeRetry(id, expected, cwd, bound)),
-      onReset: { compact: reset('compact'), handoff: reset('handoff'), switch: reset('switch') },
+      executeRetry: actions?.executeRetry ?? ((id, expected, cwd, bound) => this.executeRetry(id, expected, cwd, bound)),
+      onReset: reset ?? { compact: skip, handoff: skip, switch: skip },
     });
     try {
       this.recovery.start(); // 扫描并登记续接后清除孤立 stop。
@@ -255,9 +319,10 @@ export class MainRuntime {
   private async close() {
     this.closing = true;
     // 按序同步撤下三个入口。即使宿主某一步抛错，其余入口仍须注销，在途操作仍须排空。
-    const stop = [() => this.options.stopDelivery(), () => this.poller?.dispose(), () => this.recovery.dispose()];
+    const stop = [() => this.options.stopDelivery(), () => this.poller?.dispose(), () => this.actions?.dispose(),
+      () => this.recovery.dispose(), () => this.checks.drain(this.running, this.options.shutdownGraceMs)];
     const results = await Promise.allSettled(stop.map(async fn => fn()));
-    await Promise.allSettled([this.started, ...this.running]);
+    await Promise.allSettled([this.started]);
     try { await this.mains.dispose(); }
     finally {
       this.unwatch();
