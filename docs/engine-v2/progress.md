@@ -30,3 +30,31 @@
 2. 模拟引擎通过接口测试与独立验收（完成）。
 3. 向用户报告项目目录访问慢约 20 倍及 S3 推荐、macOS 的 Claude 先只支持直连（已报告，等用户意见）。
 4. 进入第 1 步 A–K 并行开发（任务书 `groups.md`，契约 2026-12-17 冻结为版本 1，之后只增不改）。
+
+### 第 1 步
+
+- 用户 2026-12-17 同意 S3 推荐、放开 Codex 账号 7bb7f23daa 与 dcc40f87c8，要求不再消耗 Claude 额度（implement 用 Codex，verify 用 DeepSeek）。
+- 实测只有 7bb7f23daa 有额度，四组并行；其余组等额度恢复后按 wiring/<组>.md 接手。
+
+| 组 | 状态 | 验收 |
+|---|---|---|
+| A1 运行时 | 开发中（里程碑 1：createHostTestRegistry 可用） | |
+| A2 链路 | 通过，已提交 | 33/33 连续 5 轮通过；P95 0.068–0.113 ms，补发 1 万条 70–110 ms；6/6 变异捕获；本组类型诊断 0 |
+| B Claude | 开发中 | |
+| C Codex 与 Agy | 开发中 | |
+| D 四个 ACP 类 | 开发中 | |
+| E 工具与 Skill | 已交回，验收中 | |
+| F 上层服务 | 等额度 | |
+| G 会话界面 | 等额度 | |
+| H 虚拟机 | 等额度 | |
+| I 出口 | 等额度（真实 WSL2 隔离测试已通过） | |
+| J 拓扑页 | 等额度 | |
+| K 隔离浏览器 | 等额度 | |
+
+待入契约（第 2 步接线前由主代理统一处理）：
+- A2：Link 的创建、重拨、接收承载暂由 transport 局部导出（LinkOptions、AcceptingLink.accept）；H 组须提供可重拨的桥工厂（每次拨号给一条新承载），不是一次性 connect(stream)。
+- E：ResourceResolver.mcp()；区分用户点名与模型调用的 Skill 正文读取（局部 skillContent()）；ResolvedResources.skills 不含关闭项。
+- G：会话视图完整资源覆盖策略；WebSocket 游标字段。
+- K：NamespaceNetwork 只能拿整个 Namespace 的网络；SandboxHost.open 只支持引擎账号。
+- C：Codex 登录需宿主 127.0.0.1:1455 转发到沙箱同号端口，与 AccountSite.loopback 注释方向相反。
+- kiro.rs 按账号取地址的接口，等 D、I 提议。
