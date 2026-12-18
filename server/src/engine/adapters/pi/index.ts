@@ -1,8 +1,12 @@
 import { adapter, homeSite, type AdapterOptions } from '../acp/adapter.js';
 import { importPiFile } from '../acp/migrate.js';
+import { fault } from '../../contract.js';
 import { createPiDriver } from './driver.js';
 
-export function createPiAdapter(o: AdapterOptions & { legacySessions?: string }) {
+export function createPiAdapter(o: AdapterOptions & {
+  legacySessions?: string;
+  takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
+}) {
   const pi = adapter('pi', 'Pi', ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
     { ...o, quota: undefined }, (a, sandbox) => {
       const site = homeSite(a, sandbox, '.pi/agent');
@@ -10,6 +14,15 @@ export function createPiAdapter(o: AdapterOptions & { legacySessions?: string })
         ...(a.provider && { COSYEE_PI_PROVIDER: a.provider }) };
       return site;
     }, async (ctx, cli) => createPiDriver(ctx, cli));
+  const hostCall = pi.hostCall;
+  pi.hostCall = async (op, payload, ctx) => {
+    if (op === 'takeReminders') {
+      if (!ctx.sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
+      return o.takeReminders?.(ctx.accountId, ctx.sessionId) ?? [];
+    }
+    if (!hostCall) throw fault('UNSUPPORTED', '不支持该宿主操作');
+    return hostCall(op, payload, ctx);
+  };
   const adopt = pi.adopt!;
   pi.adopt = async id => {
     const old = await adopt(id);

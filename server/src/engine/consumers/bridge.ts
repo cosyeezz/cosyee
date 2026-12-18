@@ -314,7 +314,7 @@ export class EngineSocketBridge {
     const prompts = promptItems(main, state.requests);
     add({ t: 'prompts', sessionId, items: prompts });
     const host = main.hostSnapshot();
-    for (const kind of ['delegates', 'browser_cards', 'vault_cards'] as const) {
+    for (const kind of ['delegates', 'browser_cards', 'vault_cards', 'decisions'] as const) {
       const msg = host.find((item) => item.t === kind);
       if (msg) add(msg);
     }
@@ -422,8 +422,17 @@ export class EngineSocketBridge {
       case 'closed':
         status('exited', event.data.error?.message);
         break;
+      case 'compaction':
+        if (event.data.phase === 'failed') {
+          const error = event.data.error;
+          add({
+            t: 'error', sessionId,
+            message: error?.code === 'TIMEOUT' ? '压缩超时' : `压缩失败：${error?.message ?? '未知错误'}`,
+          });
+        }
+        break;
       default:
-        // usage/background/compaction/egress/notice/phase 旧 ServerMsg 无对应帧。
+        // usage/background/egress/notice/phase 旧 ServerMsg 无对应帧。
         break;
     }
     return out;

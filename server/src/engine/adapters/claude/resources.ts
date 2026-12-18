@@ -104,7 +104,8 @@ export function inventory(raw: Json, status: Json, current: Policy, initTools?: 
 }
 
 export async function sdkRequest(host: HostServices, msg: Json, current: Policy,
-  call: { sessionId: string; turnId?: string; toolUseId?: string }, signal: AbortSignal, boot = current.defs) {
+  call: { sessionId: string; turnId?: string; toolUseId?: string; subagent?: boolean },
+  signal: AbortSignal, boot = current.defs) {
   if (msg.id == null) return undefined;
   const base = { jsonrpc: '2.0', id: msg.id };
   switch (msg.method) {

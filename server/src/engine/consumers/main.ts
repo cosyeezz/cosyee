@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import {
   applyEngineEvent, createEngineSessionState, type AccountRef, type BrowserCard, type ConfigureSession,
-  type DelegateJobInfo, type EngineError, type EngineEvent, type EngineMessage, type EngineSessionInfo,
-  type ServerMsg, type StopInfo, type StopResetAction, type VaultCard,
+  type Decision, type DelegateJobInfo, type EngineError, type EngineEvent, type EngineMessage,
+  type EngineSessionInfo, type ServerMsg, type StopInfo, type StopResetAction, type VaultCard,
 } from '@cosyee/shared';
 import {
   MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, transientRetryDelay,
@@ -19,8 +19,15 @@ export interface HostCards {
   delegates?: DelegateJobInfo[];
 }
 
+export interface DecisionsHost {
+  snapshot(sessionId: string): { items: Decision[]; archived: number };
+  takeCompactRequest(sessionId: string): string | null;
+  markCompacted(sessionId: string): void;
+}
+
 export interface MainOptions extends CardOptions {
   hostCards?: () => HostCards;
+  decisions?: DecisionsHost;
   onEvent?: (event: EngineEvent) => void;
   loadStop?: () => StopInfo | null;
   saveStop?: (stop: StopInfo | null) => void;
@@ -106,6 +113,17 @@ export class MainSession {
           const error = event.data.error ?? fault('INTERNAL', '引擎执行失败').error;
           this.setStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts));
         } else this.setStop(null);
+        const focus = this.options.decisions?.takeCompactRequest(this.id);
+        if (focus !== null && focus !== undefined) {
+          void this.session.invoke('compact', 'start', { focus }).catch((error) => {
+            this.publish({
+              t: 'error', sessionId: this.id,
+              message: error instanceof EngineFault ? error.message : '压缩失败',
+            });
+          });
+        }
+      } else if (event.kind === 'compaction' && event.data.phase === 'done') {
+        this.options.decisions?.markCompacted(this.id);
       } else if (event.kind === 'closed') {
         this.cards.cancel();
         // 运行实例退出后，仍可通过新消息续答运行时保留的请求。
@@ -127,17 +145,26 @@ export class MainSession {
   hostSnapshot(): ServerMsg[] {
     const sessionId = this.id;
     const cards = this.options.hostCards?.();
-    return [
+    const decisions = this.options.decisions?.snapshot(sessionId);
+    const frames: ServerMsg[] = [
       { t: 'stop', sessionId, info: this.stop },
       { t: 'prompts', sessionId, items: this.cards.list() },
       { t: 'delegates', sessionId, jobs: cards?.delegates ?? [] },
       { t: 'browser_cards', sessionId, cards: cards?.browser ?? [] },
       { t: 'vault_cards', sessionId, cards: cards?.vault ?? [] },
     ];
+    if (decisions) frames.push({ t: 'decisions', sessionId, items: decisions.items, archived: decisions.archived });
+    return frames;
   }
 
   refreshHostCards() {
     for (const msg of this.hostSnapshot()) this.publish(msg);
+  }
+
+  refreshDecisions() {
+    if (!this.options.decisions) return;
+    const { items, archived } = this.options.decisions.snapshot(this.id);
+    this.publish({ t: 'decisions', sessionId: this.id, items, archived });
   }
 
   private setStop(info: StopInfo | null) {

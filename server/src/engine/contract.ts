@@ -457,6 +457,8 @@ export interface CosyeeToolCall {
   sessionId: string;
   turnId?: string;
   toolUseId?: string;
+  /** 调用来自引擎内的子代理；宿主据此拒绝只允许主会话调用的工具 */
+  subagent?: boolean;
   name: string;
   args: Record<string, unknown>;
 }

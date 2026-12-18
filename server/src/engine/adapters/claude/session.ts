@@ -22,6 +22,8 @@ export class ClaudeSession implements DriverSession {
   private readonly steering = new Set<string>();
   private readonly tasks = new Map<string, EngineBackgroundTask>();
   private readonly taskTools = new Map<string, Json>();
+  /** 子代理 assistant 消息里的 tool_use id，用于把 MCP 调用标记为 subagent。 */
+  private readonly subagentTools = new Set<string>();
   private readonly usageOwners = new Map<string, Pick<EngineUsage, 'turnId' | 'scope' | 'toolUseId'>>();
   private timer?: NodeJS.Timeout;
   private idle?: NodeJS.Timeout;
@@ -304,8 +306,10 @@ export class ClaudeSession implements DriverSession {
         }
         const controller = new AbortController();
         this.calls.set(id, { controller, rpcId: req.message.id });
+        const subagent = typeof req.tool_use_id === 'string' && this.subagentTools.has(req.tool_use_id);
         void sdkRequest(this.ctx.host, req.message, this.current,
-          { sessionId: this.spec.sessionId, turnId: this.turn?.id, toolUseId: req.tool_use_id }, controller.signal, this.boot)
+          { sessionId: this.spec.sessionId, turnId: this.turn?.id, toolUseId: req.tool_use_id, subagent },
+          controller.signal, this.boot)
           .then(result => {
             if (this.calls.get(id)?.controller === controller && this.calls.delete(id)) cli.respond(id, { mcp_response: result });
           }).catch(() => this.drop(id, 'cancelled'));
@@ -422,6 +426,7 @@ export class ClaudeSession implements DriverSession {
   }
 
   private assistant(msg: Json, usage: EngineUsage | null) {
+    if (msg.parent_tool_use_id) this.recordSubagentTools(msg);
     if (usage) {
       if (this.turn) {
         usage.turnId = this.turn.id;
@@ -447,6 +452,16 @@ export class ClaudeSession implements DriverSession {
         if (this.taskTools.size > 256) this.taskTools.delete(this.taskTools.keys().next().value!);
       }
     }
+  }
+
+  private recordSubagentTools(msg: Json) {
+    const content = msg.message?.content;
+    if (!Array.isArray(content)) return;
+    for (const c of content) {
+      if (c?.type !== 'tool_use' || typeof c.id !== 'string' || !c.id) continue;
+      this.subagentTools.add(c.id);
+    }
+    while (this.subagentTools.size > 500) this.subagentTools.delete(this.subagentTools.keys().next().value!);
   }
 
   private system(msg: Json) {
@@ -623,6 +638,7 @@ export class ClaudeSession implements DriverSession {
     this.exited = true;
     clearTimeout(this.timer);
     clearTimeout(this.idle);
+    this.subagentTools.clear();
     this.cancel('closed');
     const error = closed ? undefined : fault('ENGINE_UNAVAILABLE', 'Claude 进程意外退出', { retryable: true }).error;
     if (this.tasks.size) this.emit({ kind: 'background', data: { tasks: [] } });

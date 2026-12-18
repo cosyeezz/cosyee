@@ -198,6 +198,12 @@ class PiSession extends Session {
     return { message: await textContent(messages, this.resources), images: await images(messages, this.spec.cwd) };
   }
 
+  private async reminders() {
+    const value = await this.ctx.host.call('takeReminders', {}, { sessionId: this.spec.sessionId })
+      .catch(e => { if (e?.code !== 'UNSUPPORTED') throw e; });
+    return Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string' && !!s) : [];
+  }
+
   async prompt(turn: Turn) {
     this.requireIdle();
     const params = await this.content(turn.messages);
@@ -205,6 +211,11 @@ class PiSession extends Session {
     this.error = undefined;
     this.stopReason = 'stop';
     const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(params.message.trim());
+    if (!compact && !this.spec.ephemeral && this.spec.kind === 'chat') {
+      const reminders = await this.reminders();
+      if (reminders.length) params.message = [...reminders, params.message].join('\n\n');
+      this.requireIdle();
+    }
     const sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId);
     this.begin(turn);
     // RPC 的确认与 agent_settled 分离。压缩期间也允许调用方中断。

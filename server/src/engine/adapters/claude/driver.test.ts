@@ -299,6 +299,94 @@ it('SDK 以实际请求的工具名调用宿主，热禁用后立即拒绝执行
   expect(p.stdin.at(-1)?.response.response.mcp_response.error).toBeTruthy();
 });
 
+it('子代理 assistant 中记录的 tool_use 才标记 subagent，主线程与未知编号均按主会话处理', async () => {
+  spec.resources.cosyeeTools.push({ name: 'query', category: 'read', description: '读取', inputSchema: {} });
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  const session = await start();
+  await session.prompt(prompt());
+  const p = cli.processes[0];
+  const mcp = (id: string, toolUseId?: string) => p.send({ type: 'control_request', request_id: id, request: {
+    subtype: 'mcp_message', server_name: 'cosyee',
+    ...(toolUseId !== undefined ? { tool_use_id: toolUseId } : {}),
+    message: { id, method: 'tools/call', params: { name: 'query', arguments: {} } },
+  } });
+  // 主线程 assistant 的 tool_use 不应让后续 MCP 调用标记为子代理
+  p.send({ type: 'assistant', message: { role: 'assistant',
+    content: [{ type: 'tool_use', id: 'main-tool', name: 'query', input: {} }] } });
+  mcp('main', 'main-tool');
+  await cli.wait('main').entered;
+  // 未在子代理 assistant 中出现过的编号也按主会话处理
+  mcp('unknown', 'unknown-tool');
+  await cli.wait('unknown').entered;
+  // 带 parent_tool_use_id 的 assistant 中的 tool_use 记为子代理
+  p.send({ type: 'assistant', parent_tool_use_id: 'parent-1', message: { role: 'assistant',
+    content: [{ type: 'tool_use', id: 'sub-tool', name: 'query', input: {} }] } });
+  mcp('sub', 'sub-tool');
+  await cli.wait('sub').entered;
+  mcp('absent');
+  await cli.wait('absent').entered;
+  const calls = (ctx.host.callTool as ReturnType<typeof vi.fn>).mock.calls.map(([call]) => call);
+  expect(calls).toHaveLength(4);
+  expect(calls[0]).toMatchObject({ toolUseId: 'main-tool', subagent: false });
+  expect(calls[1]).toMatchObject({ toolUseId: 'unknown-tool', subagent: false });
+  expect(calls[2]).toMatchObject({ toolUseId: 'sub-tool', subagent: true });
+  expect(calls[3]).toMatchObject({ subagent: false });
+  expect(calls[3].toolUseId).toBeUndefined();
+  cli.wait('hold').release();
+  await wait('turn.end');
+  await session.close();
+});
+
+it('子代理 tool_use id 集合最多保留 500 个，超出后最早的被淘汰', async () => {
+  spec.resources.cosyeeTools.push({ name: 'query', category: 'read', description: '读取', inputSchema: {} });
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  const session = await start();
+  await session.prompt(prompt());
+  const p = cli.processes[0];
+  const mcp = (id: string, toolUseId: string) => p.send({ type: 'control_request', request_id: id, request: {
+    subtype: 'mcp_message', server_name: 'cosyee', tool_use_id: toolUseId,
+    message: { id, method: 'tools/call', params: { name: 'query', arguments: {} } },
+  } });
+  p.send({ type: 'assistant', parent_tool_use_id: 'parent-1', message: { role: 'assistant',
+    content: Array.from({ length: 501 }, (_, i) => ({
+      type: 'tool_use', id: `sub-cap-${i}`, name: 'query', input: {},
+    })) } });
+  mcp('evicted', 'sub-cap-0');
+  await cli.wait('evicted').entered;
+  mcp('kept', 'sub-cap-500');
+  await cli.wait('kept').entered;
+  const calls = (ctx.host.callTool as ReturnType<typeof vi.fn>).mock.calls.map(([call]) => call);
+  expect(calls[0]).toMatchObject({ toolUseId: 'sub-cap-0', subagent: false });
+  expect(calls[1]).toMatchObject({ toolUseId: 'sub-cap-500', subagent: true });
+  cli.wait('hold').release();
+  await wait('turn.end');
+  await session.close();
+});
+
+it('会话退出时清空已记录的子代理 tool_use id', async () => {
+  spec.resources.cosyeeTools.push({ name: 'query', category: 'read', description: '读取', inputSchema: {} });
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  const session = await start();
+  await session.prompt(prompt());
+  const p = cli.processes[0];
+  p.send({ type: 'assistant', parent_tool_use_id: 'parent-1', message: { role: 'assistant',
+    content: [{ type: 'tool_use', id: 'sub-exit', name: 'query', input: {} }] } });
+  p.send({ type: 'control_request', request_id: 'probe', request: {
+    subtype: 'mcp_message', server_name: 'cosyee', tool_use_id: 'sub-exit',
+    message: { id: 'probe', method: 'tools/call', params: { name: 'query', arguments: {} } },
+  } });
+  await cli.wait('probe').entered;
+  expect(ctx.host.callTool).toHaveBeenCalledWith(
+    expect.objectContaining({ toolUseId: 'sub-exit', subagent: true }), expect.anything(),
+  );
+  const tools = (session as any).subagentTools as Set<string>;
+  expect(tools.size).toBe(1);
+  cli.wait('hold').release();
+  await wait('turn.end');
+  await session.close();
+  expect(tools.size).toBe(0);
+});
+
 it.each(['release', 'dispose'])('初始握手期间 %s 必须等到进程退出', async action => {
   const hold = cli.hold(spec.sessionId);
   const started = expect(start()).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });

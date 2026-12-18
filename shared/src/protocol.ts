@@ -3588,7 +3588,8 @@ export type ServerMsg =
     }
   /** 网络拓扑整份视图推送（配置、状态、进度变化都推整份） */
   | { t: 'engine.topology'; view: TopologyView }
-  | { t: 'error'; message: string };
+  | { t: 'error'; message: string }
+  | { t: 'error'; message: string; sessionId: string };
 
 // ───────────── Tailscale 官方 API v2（OAuth 凭据管理） ─────────────
 

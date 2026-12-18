@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { EngineSessionInfo, ServerMsg, StopInfo } from '@cosyee/shared';
+import type { EngineEvent, EngineSessionInfo, ServerMsg, StopInfo } from '@cosyee/shared';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS } from '../../stops.js';
 import { fault } from '../contract.js';
 import { createMockFixture } from '../testing/mock-engine.js';
@@ -85,6 +85,7 @@ it('MainSession 汇总卡片、停止记录并随事件 watch 广播', async () 
   const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'main-1' });
   const snapshot = main.hostSnapshot();
   expect(snapshot.map((m) => m.t)).toEqual(['stop', 'prompts', 'delegates', 'browser_cards', 'vault_cards']);
+  expect(snapshot.some((m) => m.t === 'decisions')).toBe(false);
   expect(snapshot.find((m) => m.t === 'delegates')).toMatchObject({ jobs: [{ toolUseId: 'd1' }] });
   const watched: ServerMsg[] = [];
   const off = main.watch((m) => watched.push(m));
@@ -115,6 +116,107 @@ it('MainSession 汇总卡片、停止记录并随事件 watch 广播', async () 
   expect(watched.some((m) => m.t === 'stop' && m.info === null)).toBe(true);
   expect(await main.retry()).toBe(false);
   off();
+});
+
+it('未配置 decisions 时 hostSnapshot 不生成 decisions 帧，refreshDecisions 静默', async () => {
+  const f = createMockFixture();
+  const sessions = new MainSessions(f.registry);
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'no-decisions-1' });
+  const watched: ServerMsg[] = [];
+  main.watch((m) => watched.push(m));
+  expect(main.hostSnapshot().some((m) => m.t === 'decisions')).toBe(false);
+  main.refreshDecisions();
+  expect(watched.some((m) => m.t === 'decisions')).toBe(false);
+});
+
+it('MainSession 汇总纪要快照与刷帧，turn.end 按需请求压缩且失败只发 error 帧', async () => {
+  const f = createMockFixture();
+  let data = { items: [{ text: '已记录结论', at: 1 }], archived: 2 };
+  const takeCompactRequest = vi.fn((): string | null => null);
+  const markCompacted = vi.fn();
+  const decisions = { snapshot: vi.fn(() => data), takeCompactRequest, markCompacted };
+  const sessions = new MainSessions(f.registry, () => ({ decisions }));
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'decisions-1' });
+  expect(main.hostSnapshot().at(-1)).toEqual({
+    t: 'decisions', sessionId: 'decisions-1', items: data.items, archived: 2,
+  });
+  const watched: ServerMsg[] = [];
+  main.watch((m) => watched.push(m));
+  main.refreshDecisions();
+  expect(watched.at(-1)).toEqual({
+    t: 'decisions', sessionId: 'decisions-1', items: data.items, archived: 2,
+  });
+  data = { items: [{ text: '更新后', at: 2 }], archived: 3 };
+  main.refreshHostCards();
+  expect(watched.filter((m) => m.t === 'decisions').at(-1)).toEqual({
+    t: 'decisions', sessionId: 'decisions-1', items: data.items, archived: 3,
+  });
+
+  const invoke = vi.spyOn(main.session, 'invoke').mockResolvedValue({} as any);
+  watched.length = 0;
+  takeCompactRequest.mockReturnValueOnce('保留焦点');
+  f.script([{ kind: 'text', text: '完成' }, { kind: 'end' }]);
+  await main.send({ messageId: 'u1', content: [{ type: 'text', text: '开始' }] });
+  await waitFor(() => invoke.mock.calls.length > 0);
+  expect(invoke).toHaveBeenCalledWith('compact', 'start', { focus: '保留焦点' });
+  expect(takeCompactRequest).toHaveBeenCalledWith('decisions-1');
+  await tick(10);
+  expect(watched.some((m) => m.t === 'error')).toBe(false);
+
+  takeCompactRequest.mockReturnValueOnce('失败焦点');
+  invoke.mockRejectedValueOnce(fault('UNSUPPORTED', '压缩暂不可用'));
+  f.script([{ kind: 'text', text: '第二轮' }, { kind: 'end' }]);
+  await main.send({ messageId: 'u2', content: [{ type: 'text', text: '继续' }] });
+  const error = await waitFor(() => watched.find((m) => m.t === 'error'));
+  expect(error).toEqual({ t: 'error', sessionId: 'decisions-1', message: '压缩暂不可用' });
+  expect(invoke).toHaveBeenLastCalledWith('compact', 'start', { focus: '失败焦点' });
+
+  f.script([{ kind: 'text', text: '第三轮' }, { kind: 'end' }]);
+  await main.send({ messageId: 'u3', content: [{ type: 'text', text: '还在' }] });
+  await waitFor(() => main.state.lastTurn?.text === '第三轮');
+});
+
+it('MainSession 仅在压缩完成事件通知 markCompacted，运行与失败不触发', async () => {
+  const f = createMockFixture();
+  const markCompacted = vi.fn();
+  const decisions = {
+    snapshot: () => ({ items: [], archived: 0 }),
+    takeCompactRequest: () => null,
+    markCompacted,
+  };
+  const engine = await f.registry.get(f.type);
+  const originalOpen = engine.open.bind(engine);
+  vi.spyOn(engine, 'open').mockImplementation(async (options) => {
+    const real = await originalOpen(options);
+    const realEvents = real.events.bind(real);
+    vi.spyOn(real, 'events').mockImplementation(((after?: any, o?: any) => (async function* () {
+      if (after === undefined) {
+        const base = { v: 1, sessionId: 'compaction-1', epoch: 'e', ts: Date.now() } as const;
+        yield { ...base, seq: 1, kind: 'compaction',
+          data: { phase: 'running', trigger: 'manual' } } as EngineEvent;
+        yield { ...base, seq: 2, kind: 'compaction',
+          data: { phase: 'failed', trigger: 'manual', error: fault('TIMEOUT', '超时').error } } as EngineEvent;
+        yield { ...base, seq: 3, kind: 'compaction',
+          data: { phase: 'done', trigger: 'manual' } } as EngineEvent;
+        await new Promise<void>((resolve) => {
+          if (o?.signal?.aborted) return resolve();
+          o?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return;
+      }
+      yield* realEvents(after, o);
+    })()) as any);
+    return real;
+  });
+  const sessions = new MainSessions(f.registry, () => ({ decisions }));
+  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
+  await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'compaction-1' });
+  await waitFor(() => markCompacted.mock.calls.length > 0);
+  await tick(20);
+  expect(markCompacted).toHaveBeenCalledTimes(1);
+  expect(markCompacted).toHaveBeenCalledWith('compaction-1');
 });
 
 it('MainSession 倒计时卡片、中断、配置更新与回退', async () => {

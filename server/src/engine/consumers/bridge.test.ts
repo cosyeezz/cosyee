@@ -433,6 +433,95 @@ it('steer 能力可用但 session.send 抛 UNSUPPORTED 时只发一次并回 err
   expect(frames.find((m) => m.t === 'error')).toMatchObject({ message: '引擎不支持插话' });
 });
 
+it('配置 decisions 时快照与刷新经桥接转发，草稿空快照不推 decisions', async () => {
+  let data = { items: [{ text: '甲结论', at: 1 }], archived: 2 };
+  const decisions = {
+    snapshot: () => data,
+    takeCompactRequest: () => null,
+    markCompacted: () => {},
+  };
+  const { bridge, main } = await setup({ decisions });
+  const { c, frames } = client();
+  await bridge.handle(c, { t: 'subscribe', sessionId: main.id });
+  const snap = await waitFor(() => frames.find((m) => m.t === 'decisions'));
+  expect(snap).toMatchObject({
+    t: 'decisions', sessionId: main.id, items: data.items, archived: 2,
+    epoch: expect.any(String), seq: 0,
+  });
+  data = { items: [{ text: '乙结论', at: 2 }], archived: 3 };
+  main.refreshDecisions();
+  const watched = await waitFor(() => frames.find((m) => m.t === 'decisions' && m.archived === 3));
+  expect(watched).toMatchObject({ t: 'decisions', sessionId: main.id, items: data.items, archived: 3 });
+  expect(watched.seq).toBeUndefined();
+
+  const draft = client();
+  await bridge.handle(draft.c, { t: 'subscribe', sessionId: 'draft-decisions' });
+  await waitFor(() => draft.frames.find((m) => m.t === 'vault_cards'));
+  expect(draft.frames.some((m) => m.t === 'decisions')).toBe(false);
+});
+
+it('未配置 decisions 时真实会话订阅快照与空快照都不推 decisions 帧', async () => {
+  const { bridge, main } = await setup();
+  const { c, frames } = client();
+  await bridge.handle(c, { t: 'subscribe', sessionId: main.id });
+  await waitFor(() => frames.find((m) => m.t === 'vault_cards'));
+  expect(frames.some((m) => m.t === 'decisions')).toBe(false);
+
+  const draft = client();
+  await bridge.handle(draft.c, { t: 'subscribe', sessionId: 'draft-no-decisions' });
+  await waitFor(() => draft.frames.find((m) => m.t === 'vault_cards'));
+  expect(draft.frames.some((m) => m.t === 'decisions')).toBe(false);
+});
+
+it('compaction 仅失败时发 error 帧，超时文案为压缩超时，运行与完成不出帧', async () => {
+  const { bridge, main } = await setup();
+  const realEvents = main.session.events.bind(main.session);
+  vi.spyOn(main.session, 'events').mockImplementation(((after?: any, o?: any) => {
+    if (after === undefined) {
+      return (async function* () {
+        const base = { v: 1, sessionId: main.id, epoch: 'e', ts: Date.now() };
+        yield {
+          ...base, seq: 0, kind: 'snapshot',
+          data: { state: main.session.state(), turnMessages: [] },
+        } as EngineEvent;
+        yield {
+          ...base, seq: 1, kind: 'compaction',
+          data: { phase: 'failed', trigger: 'manual', error: fault('TIMEOUT', '等待超时').error },
+        } as EngineEvent;
+        yield {
+          ...base, seq: 2, kind: 'compaction',
+          data: { phase: 'failed', trigger: 'manual', error: fault('INTERNAL', '引擎坏了').error },
+        } as EngineEvent;
+        yield {
+          ...base, seq: 3, kind: 'compaction',
+          data: { phase: 'running', trigger: 'manual' },
+        } as EngineEvent;
+        yield {
+          ...base, seq: 4, kind: 'compaction',
+          data: { phase: 'done', trigger: 'manual' },
+        } as EngineEvent;
+        await new Promise<void>((resolve) => {
+          if (o?.signal?.aborted) return resolve();
+          o?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+      })();
+    }
+    return realEvents(after, o);
+  }) as any);
+  const { c, frames } = client();
+  await bridge.handle(c, { t: 'subscribe', sessionId: main.id });
+  const errors = await waitFor(() => {
+    const list = frames.filter((m) => m.t === 'error');
+    return list.length === 2 ? list : undefined;
+  });
+  expect(errors).toMatchObject([
+    { sessionId: main.id, message: '压缩超时', epoch: 'e', seq: 1 },
+    { sessionId: main.id, message: '压缩失败：引擎坏了', epoch: 'e', seq: 2 },
+  ]);
+  await tick(20);
+  expect(frames.filter((m) => m.t === 'error')).toHaveLength(2);
+});
+
 it('有效游标落后多条重放时 watch 帧排在全部补发帧之后', async () => {
   const { f, bridge, main } = await setup();
   f.script([{ kind: 'text', text: '历史' }, { kind: 'end' }]);
