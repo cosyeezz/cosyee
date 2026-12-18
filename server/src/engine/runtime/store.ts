@@ -44,6 +44,9 @@ export class Store {
       PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stops(session_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS quota_journals(
+        s TEXT PRIMARY KEY NOT NULL, data TEXT, quarantine TEXT, CHECK(data IS NOT NULL OR quarantine IS NOT NULL)
+      );
       CREATE TABLE IF NOT EXISTS inputs(s TEXT, id TEXT, item TEXT, PRIMARY KEY(s,id));
       CREATE INDEX IF NOT EXISTS pending ON inputs(s) WHERE item IS NOT NULL;
       CREATE TABLE IF NOT EXISTS turns(s TEXT, id TEXT, data TEXT, anchor TEXT, PRIMARY KEY(s,id));
@@ -113,7 +116,7 @@ export class Store {
 
   remove(id: string) {
     this.transaction(() => {
-      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight']) {
+      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
       this.deleteStop(id);
@@ -140,6 +143,45 @@ export class Store {
   orphanStops() {
     return this.sql('SELECT session_id FROM stops WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=session_id)')
       .all().map((row) => String(row.session_id));
+  }
+
+  // 宿主核对真实会话实例后同步调用。只保存已去除凭据的原文，不投影到 stop 或会话信息。
+  readQuotaState(s: string) {
+    const row = this.sql('SELECT data,quarantine FROM quota_journals WHERE s=?').get(s);
+    if (!row) return;
+    if ((row.data !== null && typeof row.data !== 'string')
+        || (row.quarantine !== null && typeof row.quarantine !== 'string')) {
+      throw fault('INTERNAL', '额度压缩日志存储类型无效');
+    }
+    return { value: row.data ?? undefined, quarantine: row.quarantine ?? undefined };
+  }
+  *quotaSessions() {
+    for (const row of this.sql('SELECT s FROM quota_journals ORDER BY s').iterate()) yield String(row.s);
+  }
+  writeQuotaJournal(s: string, value: string) {
+    // 隔离期间换了原件，旧的修复确认也随之失效。
+    const result = this.sql(`INSERT INTO quota_journals(s,data) SELECT id,? FROM sessions WHERE id=?
+      ON CONFLICT(s) DO UPDATE SET data=excluded.data,
+        quarantine=CASE WHEN quarantine IS NOT NULL THEN ? END`).run(value, s, randomUUID());
+    if (!result.changes) throw fault('SESSION_NOT_FOUND', '找不到持久会话');
+  }
+  clearQuotaJournal(s: string, expected: string) {
+    return this.transaction(() => {
+      if (this.sql('DELETE FROM quota_journals WHERE s=? AND data=? AND quarantine IS NULL')
+        .run(s, expected).changes) return true;
+      return this.sql('UPDATE quota_journals SET data=NULL WHERE s=? AND data=? AND quarantine IS NOT NULL')
+        .run(s, expected).changes > 0;
+    });
+  }
+  quarantineQuotaSession(s: string) {
+    const result = this.sql(`INSERT INTO quota_journals(s,quarantine) SELECT id,? FROM sessions WHERE id=?
+      ON CONFLICT(s) DO UPDATE SET quarantine=excluded.quarantine`).run(randomUUID(), s);
+    if (!result.changes) throw fault('SESSION_NOT_FOUND', '找不到持久会话');
+  }
+  // 仅在宿主验证修复并清掉对应原件后，用本次隔离标记解除。
+  releaseQuotaQuarantine(s: string, expected: string) {
+    return this.sql('DELETE FROM quota_journals WHERE s=? AND quarantine=? AND data IS NULL')
+      .run(s, expected).changes > 0;
   }
 
   // 开轮和交付回执共用事务。宿主停机中断时保留这一行，下一轮覆盖，不随 fork 复制。
