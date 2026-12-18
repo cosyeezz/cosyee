@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CachePoint, SubagentRoute } from '@cosyee/shared';
 import { QuotaMemory } from '../../delegate/quota.js';
-import type { TranslateQuotaHooks } from '../../translate/engine.js';
+import { NoTranslateAccountError, type TranslateQuotaHooks } from '../../translate/engine.js';
 import type { AuxiliaryTextUsageInfo } from '../../translate/auxiliaryText.js';
 import { createKit } from './oneshotTestKit.js';
 import { createEngineRunnerFactory } from './oneshotRunner.js';
@@ -208,6 +208,36 @@ describe('host/auxiliary 额度、超时与取消', () => {
     }
   });
 
+  it.each(['取消', '超时', '触发评估取消'])('启动挂起时%s：200ms 内返回，放行后关闭且不发送 prompt', async (kind) => {
+    const kit = createKit([{ type: 'slow' }]);
+    cleanups.push(() => kit.dispose());
+    const deps = { registry: kit.registry, cwd: tempCwd() };
+    const gate = kit.holdNextStart('slow');
+    const ac = new AbortController();
+    const task = kind === '触发评估取消'
+      ? createEngineOneShot({ ...deps, type: 'slow' }, 'small')('sys', 'u', ac.signal)
+      : runAuxiliaryText(deps, {
+          route: route('slow'), systemPrompt: 'sys', userMessage: 'u',
+          ...(kind === '超时' ? { timeoutMs: 40 } : { signal: ac.signal }),
+        });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await gate.entered;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('启动阻塞超过 200ms')), 200);
+      });
+      if (kind !== '超时') ac.abort();
+      await expect(Promise.race([task, deadline])).rejects.toMatchObject(kind === '超时'
+        ? { code: 'TIMEOUT', message: '辅助请求超时' } : { message: '已取消' });
+    } finally {
+      clearTimeout(timer);
+      gate.release();
+    }
+    await waitFor(() => kit.sessions[0]?.closed === true);
+    expect(kit.counts).toMatchObject({ start: 1, prompt: 0, close: 1 });
+    await expect(kit.registry.session(kit.starts[0]!.sessionId)).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
+  });
+
   it('父 signal：预先取消不建会话；运行中取消抛「已取消」', async () => {
     const preKit = createKit([{ type: 'pre', accounts: [{ id: 'a', group: 'g' }] }]);
     cleanups.push(() => preKit.dispose());
@@ -315,8 +345,84 @@ describe('host/auxiliary 用量、未知引擎与分组', () => {
     const cwd = tempCwd();
     await expect(runAuxiliaryText({ registry: kit.registry, cwd }, {
       route: route('claude', 'api'), systemPrompt: 'sys', userMessage: 'u',
-    })).rejects.toThrow('没有可用的 api 账号');
+    })).rejects.toThrow('没有可用的 Claude 账号（未登录或已停用）');
     expect(kit.counts).toMatchObject({ open: 0, prompt: 0 });
     expect(kit.prompts).toHaveLength(0);
+  });
+});
+
+describe('翻译和辅助请求沿用旧 runner 错误', () => {
+  async function checkBoth(deps: Parameters<typeof createEngineRunnerFactory>[0], backend: string, group: string,
+    type: typeof Error | typeof NoTranslateAccountError, message: string) {
+    const step = route(backend, group);
+    const runner = createEngineRunnerFactory(deps).create(step);
+    await expect(runner.ready).rejects.toMatchObject({ constructor: type, message });
+    await expect(runAuxiliaryText(deps, {
+      route: step, systemPrompt: 'sys', userMessage: 'u',
+    })).rejects.toMatchObject({ constructor: type, message });
+  }
+
+  it.each([
+    ['claude', 'claude', 'Claude'],
+    ['claude', 'api', 'Claude'],
+    ['claude', 'kiro', 'Claude'],
+    ['claude', 'no-such-group', 'Claude'],
+    ['agy', 'agy', 'Antigravity'],
+    ['codex', 'codex', 'Codex'],
+    ['codebuddy', 'codebuddy', 'CodeBuddy'],
+    ['dsh', 'dsh', 'DeepSeek'],
+    ['pi', 'pi', 'Pi'],
+    ['kirocli', 'kirocli', 'Kiro CLI'],
+    ['unseen', 'g', '自定义引擎'],
+  ])('分组严格 %s / %s：按 runner 显示名报无账号', async (backend, group, label) => {
+    const kit = createKit([{
+      type: backend, label: '自定义引擎', accounts: [
+        { id: 'other', group: 'other' },
+        ...(group === 'no-such-group' ? [] : [{ id: 'off', group, state: 'disabled' as const }]),
+      ],
+    }]);
+    cleanups.push(() => kit.dispose());
+    await checkBoth({ registry: kit.registry, cwd: tempCwd() }, backend, group,
+      NoTranslateAccountError, `没有可用的 ${label} 账号（未登录或已停用）`);
+    expect(kit.counts.open).toBe(0);
+  });
+
+  it.each([
+    ['claude', '找不到可用的 Claude CLI', '未安装 Claude CLI'],
+    ['agy', '未安装 Antigravity CLI', '没有安装 Antigravity CLI'],
+    ['codex', '未安装 Codex', '没有安装 Codex CLI'],
+    ['codebuddy', '未找到可用的 codebuddy CLI', '没有安装 CodeBuddy CLI'],
+    ['dsh', '未找到可用的 dsh CLI', '没有安装 DeepSeek CLI'],
+    ['pi', '未找到可用的 pi CLI', '未安装 Pi'],
+    ['kirocli', '未找到可用的 kirocli CLI', '没有安装 Kiro CLI CLI'],
+  ])('%s CLI 缺失：空组和有候选均抛原版普通 Error', async (backend, unavailableReason, message) => {
+    const kit = createKit([{ type: backend, accounts: [{ id: 'a', group: backend }], unavailableReason }]);
+    cleanups.push(() => kit.dispose());
+    const deps = { registry: kit.registry, cwd: tempCwd() };
+    await checkBoth(deps, backend, 'no-such-group', Error, message);
+    expect(kit.counts.open).toBe(0);
+    await checkBoth(deps, backend, backend, Error, message);
+    expect(kit.counts.start).toBe(0);
+  });
+
+  it('无默认账号时可注入 CLI 检查，触发评估先跳过空组', async () => {
+    const kit = createKit([{ type: 'claude', accounts: [] }]);
+    cleanups.push(() => kit.dispose());
+    const deps = { registry: kit.registry, cwd: tempCwd() };
+    await checkBoth({ ...deps, cliInstalled: () => true }, 'claude', 'api',
+      NoTranslateAccountError, '没有可用的 Claude 账号（未登录或已停用）');
+    expect(kit.counts.describe).toBe(0);
+    await checkBoth(deps, 'claude', 'api', NoTranslateAccountError, '没有可用的 Claude 账号（未登录或已停用）');
+    const missing = { ...deps, cliInstalled: () => false };
+    await checkBoth(missing, 'claude', 'api', Error, '未安装 Claude CLI');
+    const signal = new AbortController().signal;
+    await expect(createEngineOneShot(missing)('sys', 'u', signal)).rejects.toMatchObject({
+      constructor: Error, message: '没有可用的 Claude / API / Kiro 账号执行触发评估',
+    });
+    const api = createKit([{ type: 'claude', accounts: [{ id: 'a', group: 'api' }] }]);
+    cleanups.push(() => api.dispose());
+    await expect(createEngineOneShot({ ...missing, registry: api.registry })('sys', 'u', signal))
+      .rejects.toMatchObject({ constructor: Error, message: '未安装 Claude CLI' });
+    expect(api.counts.open).toBe(0);
   });
 });

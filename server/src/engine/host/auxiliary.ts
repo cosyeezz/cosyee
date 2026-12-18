@@ -8,15 +8,13 @@ import type {
 import { routeChain } from '../../delegate/routes.js';
 import type { Engine, EngineRegistry } from '../contract.js';
 import { oneShot } from '../consumers/oneshot.js';
-import {
-  NoTranslateAccountError, type TextRouteStep, type TranslateQuotaHooks, type TranslateRun, type TranslateUsageMeta,
-} from '../../translate/engine.js';
+import type { TextRouteStep, TranslateQuotaHooks, TranslateRun, TranslateUsageMeta } from '../../translate/engine.js';
 import type {
   AuxiliaryTextRequest, AuxiliaryTextResult, AuxiliaryTextUsageInfo,
 } from '../../translate/auxiliaryText.js';
 import {
-  assertImagesSupported, cachePointFromEngineUsage, inferAccountKind, orderedAccountIds,
-  type EngineAccountOrder, type EngineRouteStep,
+  assertImagesSupported, cachePointFromEngineUsage, checkRunnerCli, inferAccountKind, noAccountError,
+  orderedAccountIds, runnerError, type EngineAccountOrder, type EngineRouteStep, type EngineRunnerFactoryOptions,
 } from './oneshotRunner.js';
 
 export type {
@@ -28,6 +26,7 @@ export interface AuxiliaryTextDeps {
   registry: EngineRegistry;
   cwd: string | (() => string);
   machine?: string;
+  cliInstalled?: EngineRunnerFactoryOptions['cliInstalled'];
   quota?: TranslateQuotaHooks;
   log?: (msg: string) => void;
   /** 可选账号排序（如把额度用尽的排后），语义同 oneshotRunner 的 order */
@@ -64,10 +63,6 @@ function usageMeta(
   };
 }
 
-function noAccountError(step: EngineRouteStep): NoTranslateAccountError {
-  return new NoTranslateAccountError(`没有可用的 ${step.group ?? step.backend} 账号（未登录或已停用）`);
-}
-
 function routeSteps(route: SubagentRoute): EngineRouteStep[] {
   // routeChain 的选项结构就是 EngineRouteStep（未知 backend 的 route 会在运行时原样留在主路线）
   return routeChain(route) as unknown as EngineRouteStep[];
@@ -93,13 +88,14 @@ export async function runAuxiliaryText(
     let accounts: EngineAccountInfo[];
     let ids: string[];
     try {
+      const cliChecked = checkRunnerCli(step.backend, deps.cliInstalled);
       engine = await deps.registry.get(step.backend, deps.machine);
       accounts = await engine.accounts();
       ids = await orderedAccountIds(step, accounts, deps.order);
-      if (!ids.length) throw noAccountError(step);
+      if (!ids.length) throw await noAccountError(engine, cliChecked);
     } catch (e) {
       if (req.signal?.aborted) throw new Error('已取消');
-      lastError = e;
+      lastError = runnerError(step.backend, e);
       continue;
     }
     if (req.signal?.aborted) throw new Error('已取消');
@@ -113,7 +109,7 @@ export async function runAuxiliaryText(
 
       const attempt = async () => {
         if (hasImages) {
-          await assertImagesSupported(engine, step, candidateId, step.model ?? undefined);
+          await assertImagesSupported(engine, step, candidateId, step.model, deps.registry);
         }
         const cwd = resolveCwd(deps.cwd);
         const target = {
@@ -160,8 +156,9 @@ export async function runAuxiliaryText(
       let res: Awaited<ReturnType<typeof oneShot>> | undefined;
       try {
         res = await attempt();
-      } catch (e) {
+      } catch (error) {
         if (req.signal?.aborted) throw new Error('已取消');
+        const e = runnerError(step.backend, error);
         const accountId = info?.account.accountId ?? candidateId;
         let exhausted = false;
         if (accountId && deps.quota) {
@@ -210,6 +207,7 @@ export interface EngineOneShotDeps {
   registry: EngineRegistry;
   cwd: string | (() => string);
   machine?: string;
+  cliInstalled?: EngineRunnerFactoryOptions['cliInstalled'];
   /** 默认 'claude'：与旧 createClaudeOneShot 一样按 claude → api → kiro 组尝试 */
   type?: string;
   groups?: readonly string[];
@@ -273,6 +271,8 @@ export function createEngineOneShot(
       let info: EngineSessionInfo | undefined;
 
       try {
+        // 旧触发评估先跳过无候选组，再创建 Claude runner。
+        checkRunnerCli(template.type, deps.cliInstalled);
         const cwd = resolveCwd(deps.cwd);
         const target = {
           type: template.type,
@@ -306,7 +306,7 @@ export function createEngineOneShot(
         return result.text;
       } catch (e) {
         if (signal.aborted) throw new Error('已取消');
-        lastErr = e;
+        lastErr = runnerError(template.type, e);
       }
     }
 

@@ -28,6 +28,8 @@ import {
 import { createHostTestRegistry } from '../runtime/testing.js';
 
 export interface KitCounts {
+  describe: number;
+  models: number;
   open: number;
   warm: number;
   start: number;
@@ -49,6 +51,7 @@ export interface KitEngineOptions {
   accounts?: KitAccount[];
   capabilities?: readonly string[];
   models?: EngineModel[];
+  unavailableReason?: string;
 }
 
 export interface KitStartRecord {
@@ -154,6 +157,8 @@ function wrapSession(session: EngineSession, counts: KitCounts): EngineSession {
 function wrapEngine(engine: Engine, counts: KitCounts): Engine {
   return new Proxy(engine, {
     get(target, prop) {
+      if (prop === 'describe') return () => { counts.describe++; return target.describe(); };
+      if (prop === 'models') return (o: Parameters<Engine['models']>[0]) => { counts.models++; return target.models(o); };
       if (prop === 'open') {
         return async (o: OpenSession) => {
           counts.open++;
@@ -182,7 +187,7 @@ function instrumentRegistry(base: EngineRegistry, counts: KitCounts): EngineRegi
 
 export function createKit(options: readonly KitEngineOptions[]): Kit {
   const machine = 'local';
-  const counts: KitCounts = { open: 0, warm: 0, start: 0, prompt: 0, close: 0 };
+  const counts: KitCounts = { describe: 0, models: 0, open: 0, warm: 0, start: 0, prompt: 0, close: 0 };
   const starts: KitStartRecord[] = [];
   const prompts: KitPromptRecord[] = [];
   const sessions: KitSessionHandle[] = [];
@@ -228,7 +233,7 @@ export function createKit(options: readonly KitEngineOptions[]): Kit {
       async createDriver() {
         const inventory: DriverInventory = { tools: [], mcp: [] };
         return {
-          async probe() { return { available: true }; },
+          async probe() { return { available: !opt.unavailableReason, reason: opt.unavailableReason }; },
           async models() { return structuredClone(models); },
           async quota() { return null; },
           async inventory() { return structuredClone(inventory); },

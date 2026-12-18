@@ -3,13 +3,16 @@
 // 预热就是提前 open + warm()（进程起好但不调用模型）；用完由 TranslateEngine 丢弃并补位。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { isDelegateBackendId, type DelegateBackendId } from '@cosyee/shared';
 import type {
   CachePoint, EngineAccountInfo, EngineContent, EngineModel, EngineUsage,
   LedgerAccountKind, LedgerBackend,
 } from '@cosyee/shared';
 import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession } from '../contract.js';
+import { waitForReady } from '../consumers/oneshot.js';
 import { openSession, type Binding } from '../consumers/session.js';
 import { assistantText, runTurn, type TurnResult } from '../consumers/turn.js';
+import { groupLabel } from '../../delegate/routes.js';
 import {
   NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun,
   type TranslateRunResult, type TranslateRunner, type TranslateRunnerFactory, type TextRouteStep,
@@ -39,6 +42,8 @@ export interface EngineRunnerFactoryOptions {
   /** 固定空工作目录（通常 translate/）；字符串或延迟取值的函数 */
   cwd: string | (() => string);
   machine?: string;
+  /** 接线时可注入旧 runner 的前置检查。无默认账号时，describe 无法探测 CLI。 */
+  cliInstalled?: (backend: DelegateBackendId) => boolean | undefined;
   order?: EngineAccountOrder;
   accountKind?: (backend: string, accountId: string) => LedgerAccountKind | null | undefined;
   log?: (msg: string) => void;
@@ -151,33 +156,86 @@ export function inferAccountKind(
   return undefined;
 }
 
-/**
- * 图片输入支持检查：先看引擎 capability 是否声明且未禁用，再看所选模型是否 images === false。
- * 不支持时给出明确错误，避免落到运行时的通用「该引擎不支持此操作」。
- */
+type ImageSupport = { unsupported: string } | { models: EngineModel[] };
+type ImageProbe = {
+  machine: string;
+  type: string;
+  expires: number;
+  result: Promise<ImageSupport | undefined>;
+};
+
+// 每个 runner 只用一次。按 registry 隔离，翻译补位和辅助请求共用同一份账号能力。
+const imageCaches = new WeakMap<EngineRegistry, Map<string, ImageProbe>>();
+const IMAGE_CACHE_LIMIT = 64;
+const IMAGE_CACHE_TTL_MS = 60_000;
+
+async function probeImages(engine: Engine, accountId?: string): Promise<ImageSupport | undefined> {
+  const descriptor = await engine.describe();
+  const capability = descriptor.capabilities.find((c) => c.id === 'images');
+  if (!capability) {
+    return { unsupported: `引擎「${descriptor.label}」（${descriptor.type}）不支持图片输入` };
+  }
+  if (capability.disabledReason) {
+    return { unsupported: `引擎「${descriptor.label}」（${descriptor.type}）暂不支持图片输入：${capability.disabledReason}` };
+  }
+  try {
+    const models = await engine.models(accountId
+      ? { account: { type: engine.type, machine: engine.machine, accountId } }
+      : undefined);
+    return { models };
+  } catch {
+    // 账号/模型查询失败交给 openSession 报更准确的账号或模型错误
+    return;
+  }
+}
+
+function cachedImages(registry: EngineRegistry, engine: Engine, accountId: string) {
+  let cache = imageCaches.get(registry);
+  if (!cache) {
+    const entries = new Map<string, ImageProbe>();
+    // 每个 registry 只订阅一次，registry.dispose 统一清理。会话事件不扫描缓存。
+    registry.watch((change) => {
+      if (change.kind !== 'accounts' && change.kind !== 'engines') return;
+      for (const [key, probe] of entries) {
+        if (probe.machine === change.machine && (change.kind === 'engines' || probe.type === change.type)) {
+          entries.delete(key);
+        }
+      }
+    });
+    imageCaches.set(registry, entries);
+    cache = entries;
+  }
+  const { machine, type } = engine;
+  const key = JSON.stringify([machine, type, accountId]);
+  const hit = cache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.result;
+  if (hit) cache.delete(key);
+  if (cache.size >= IMAGE_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+
+  // 合并并发探测。失败不缓存，也不能删除变更事件后新建的条目。
+  const result = probeImages(engine, accountId);
+  cache.set(key, { machine, type, result, expires: Date.now() + IMAGE_CACHE_TTL_MS });
+  const discard = () => {
+    if (cache.get(key)?.result === result) cache.delete(key);
+  };
+  void result.then((support) => { if (!support) discard(); }, discard);
+  return result;
+}
+
+/** 仅复用引擎能力和模型列表，每次按本次请求的模型判断。 */
 export async function assertImagesSupported(
   engine: Engine,
   route: Pick<EngineRouteStep, 'model'>,
   accountId: string | undefined,
   modelId?: string | null,
+  registry?: EngineRegistry,
 ): Promise<void> {
-  const descriptor = await engine.describe();
-  const capability = descriptor.capabilities.find((c) => c.id === 'images');
-  if (!capability) {
-    throw fault('UNSUPPORTED', `引擎「${descriptor.label}」（${descriptor.type}）不支持图片输入`);
-  }
-  if (capability.disabledReason) {
-    throw fault('UNSUPPORTED', `引擎「${descriptor.label}」（${descriptor.type}）暂不支持图片输入：${capability.disabledReason}`);
-  }
-  let models: EngineModel[];
-  try {
-    models = await engine.models(accountId
-      ? { account: { type: engine.type, machine: engine.machine, accountId } }
-      : undefined);
-  } catch {
-    // 账号/模型查询失败交给 openSession 报更准确的账号或模型错误
-    return;
-  }
+  const support = registry && accountId
+    ? await cachedImages(registry, engine, accountId)
+    : await probeImages(engine, accountId);
+  if (!support) return;
+  if ('unsupported' in support) throw fault('UNSUPPORTED', support.unsupported);
+  const { models } = support;
   const wanted = modelId ?? route.model ?? undefined;
   const model = wanted ? models.find((m) => m.id === wanted) : models.find((m) => m.isDefault) ?? models[0];
   if (model && model.images === false) {
@@ -185,29 +243,50 @@ export async function assertImagesSupported(
   }
 }
 
-function noAccountError(route: EngineRouteStep): NoTranslateAccountError {
-  const label = route.group || route.backend;
+function missingCli(backend: DelegateBackendId): Error {
+  if (backend === 'claude') return new Error('未安装 Claude CLI');
+  if (backend === 'pi') return new Error('未安装 Pi');
+  // 旧 ACP 按 flavor.label 直接追加 CLI，包括「Kiro CLI CLI」。
+  return new Error(`没有安装 ${groupLabel(backend)} CLI`);
+}
+
+export function checkRunnerCli(backend: string, installed: EngineRunnerFactoryOptions['cliInstalled']): boolean {
+  if (!installed || !isDelegateBackendId(backend)) return false;
+  const present = installed(backend);
+  if (present === false) throw missingCli(backend);
+  return present === true;
+}
+
+/** 只转换适配器明确报告的 CLI 缺失。账号、出口、版本、注册中心等错误保留原样。 */
+function cliProbeError(backend: string, reason?: string): Error | undefined {
+  if (!isDelegateBackendId(backend) || !reason) return;
+  const label = groupLabel(backend);
+  if (reason === `未找到可用的 ${backend} CLI` || reason === `找不到可用的 ${label} CLI`
+    || reason === `未安装 ${label}` || reason === `未安装 ${label} CLI` || reason === `没有安装 ${label} CLI`) {
+    return missingCli(backend);
+  }
+}
+
+export function runnerError(backend: string, error: unknown): Error {
+  if (error instanceof EngineFault && error.code === 'ENGINE_UNAVAILABLE') {
+    return cliProbeError(backend, error.message) ?? error;
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+export async function noAccountError(engine: Engine, cliChecked: boolean): Promise<Error> {
+  // open 会自行 probe。只在没候选且未做前置检查时补查，避免重复启动 CLI。
+  const descriptor = cliChecked ? undefined : await engine.describe().catch(() => undefined);
+  if (descriptor && !descriptor.available) {
+    const error = cliProbeError(engine.type, descriptor.reason);
+    if (error) return error;
+  }
+  const label = isDelegateBackendId(engine.type) ? groupLabel(engine.type) : descriptor?.label || engine.type;
   return new NoTranslateAccountError(`没有可用的 ${label} 账号（未登录或已停用）`);
 }
 
 function closedReason(data: { reason: string; error?: { message?: string } }): string {
   return data.error?.message ?? `翻译会话已结束（${data.reason}）`;
-}
-
-function waitForReady(ready: Promise<void>, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(new Error('已取消'));
-  return new Promise<void>((resolve, reject) => {
-    let done = false;
-    const finish = (fn: () => void) => {
-      if (done) return;
-      done = true;
-      signal.removeEventListener('abort', onAbort);
-      fn();
-    };
-    const onAbort = () => finish(() => reject(new Error('已取消')));
-    signal.addEventListener('abort', onAbort, { once: true });
-    ready.then(() => finish(resolve), (e) => finish(() => reject(e)));
-  });
 }
 
 /**
@@ -292,7 +371,9 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       const dispose = (): void => {
         if (!disposed) {
           disposed = true;
-          settleReadyError(new Error('已取消'));
+          // 已占用的待命仍被 TranslateEngine 监听。主动释放只唤醒等待者，
+          // run 检查 disposed 抛「已取消」，ready 拒绝留给真实启动失败。
+          settleReady();
         }
         monitorAbort?.abort();
         void closeCurrent();
@@ -319,12 +400,12 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
 
       const init = async (): Promise<void> => {
         try {
-          if (disposed) { settleReadyError(new Error('已取消')); return; }
+          const cliChecked = checkRunnerCli(route.backend, deps.cliInstalled);
           const engine = await deps.registry.get(route.backend, deps.machine);
           engineRef = engine;
-          if (disposed) { settleReadyError(new Error('已取消')); return; }
+          if (disposed) return;
           const accounts = await engine.accounts();
-          if (disposed) { settleReadyError(new Error('已取消')); return; }
+          if (disposed) return;
           rememberAccounts(engine.type, engine.machine, accounts);
           rememberAccounts(route.backend, deps.machine, accounts);
 
@@ -332,12 +413,11 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           if (!chosen) {
             accountId = undefined;
             const ids = await orderedAccountIds(route, accounts, deps.order);
-            if (disposed) { settleReadyError(new Error('已取消')); return; }
+            if (disposed) return;
             const picked = pickAccount(ids, exclude);
-            if (!picked) throw noAccountError(route);
-            accountId = picked;
-            chosen = accounts.find((a) => a.ref.accountId === picked);
-            if (!chosen) throw noAccountError(route);
+            chosen = picked ? accounts.find((a) => a.ref.accountId === picked) : undefined;
+            if (!chosen) throw await noAccountError(engine, cliChecked);
+            accountId = chosen.ref.accountId;
           }
           selectedAccount = chosen;
 
@@ -354,13 +434,8 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             cwd,
             systemPrompt,
           }, 'oneshot');
-          if (disposed) {
-            closePromise ??= Promise.resolve().then(() => binding.session.close()).catch(() => {});
-            settleReadyError(new Error('已取消'));
-            await closePromise;
-            return;
-          }
           session = binding.session;
+          if (disposed) return closeCurrent();
           bindingRef = binding;
           accountId = binding.info.account.accountId;
           selectedAccount = accounts.find((a) => a.ref.accountId === accountId) ?? selectedAccount;
@@ -370,19 +445,11 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           monitorAbort = ac;
           startMonitor(session, ac);
           await session.warm();
-          if (disposed) {
-            settleReadyError(new Error('已取消'));
-            await closeCurrent();
-            return;
-          }
+          if (disposed) return;
           settleReady();
         } catch (e) {
-          const error = e instanceof Error ? e : new Error(String(e));
-          if (disposed) {
-            settleReadyError(new Error('已取消'));
-            await closeCurrent();
-            return;
-          }
+          if (disposed) return;
+          const error = runnerError(route.backend, e);
           settleReadyError(error);
           resolveExited(error.message);
           void closeCurrent();
@@ -399,13 +466,13 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         let readyResolved = false;
         try {
           await waitForReady(ready, r.signal);
-          readyResolved = true;
           if (r.signal.aborted) throw new Error('已取消');
           if (disposed || !bindingRef || !session) throw new Error('已取消');
+          readyResolved = true;
           const binding = bindingRef;
           if (r.images?.length) {
             if (!engineRef) throw fault('ENGINE_UNAVAILABLE', '引擎不可用');
-            await assertImagesSupported(engineRef, route, accountId, route.model || binding.info.model || undefined);
+            await assertImagesSupported(engineRef, route, accountId, route.model || binding.info.model, deps.registry);
           }
           const content: EngineContent[] = [
             { type: 'text', text: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text) },

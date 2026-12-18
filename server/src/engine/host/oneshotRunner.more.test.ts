@@ -36,6 +36,18 @@ function cfg(r: SubagentRoute, warm = true): AuxiliaryTranslateConfig {
 
 function tick(ms = 5) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+async function expectCancelled(task: Promise<unknown>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('启动阻塞超过 200ms')), 200);
+  });
+  try {
+    await expect(Promise.race([task, deadline])).rejects.toThrow('已取消');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function waitFor(check: () => boolean, ms = 1500) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -363,27 +375,56 @@ describe('host/oneshotRunner 首增量、额度与路径', () => {
     const cwd = tempCwd();
     const gate = kit.holdNextStart('cancel');
     const factory = createEngineRunnerFactory({ registry: kit.registry, cwd });
-    const engine = new TranslateEngine({ factory, log: () => {} });
+    const states: string[] = [];
+    const engine = new TranslateEngine({ factory, log: () => {}, onState: (s) => states.push(s.status) });
     cleanups.push(() => engine.dispose());
     engine.applyConfig(cfg(route('cancel', 'g')));
     await gate.entered;
+    const cancelledId = kit.starts[0]!.sessionId;
     try {
       const ac = new AbortController();
       const p = engine.translate({
         lang: 'zh', text: 'x', signal: ac.signal, onDelta: () => {},
       });
       await tick(10);
-      const started = Date.now();
       ac.abort();
-      await expect(p).rejects.toThrow('已取消');
-      expect(Date.now() - started).toBeLessThan(300);
+      await expectCancelled(p);
+      expect(states).not.toContain('error');
+      await waitFor(() => engine.state().status === 'ready', 200);
+      expect(kit.counts.start).toBe(2);
       expect(kit.counts.prompt).toBe(0);
       expect(kit.prompts).toHaveLength(0);
     } finally {
       gate.release();
     }
-    await tick(20);
+    await waitFor(() => kit.sessions.some((s) => s.sessionId === cancelledId && s.closed));
+    await expect(kit.registry.session(cancelledId)).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
+    expect(states).not.toContain('error');
+    expect(kit.counts.close).toBe(1);
     expect(kit.prompts).toHaveLength(0);
+  });
+
+  it('预热中主动 dispose 唤醒 run，迟到的启动失败不作为意外退出', async () => {
+    const kit = createKit([{ type: 'dispose' }]);
+    cleanups.push(() => kit.dispose());
+    const gate = kit.holdNextStart('dispose');
+    kit.failNextStart('dispose');
+    const runner = createEngineRunnerFactory({ registry: kit.registry, cwd: tempCwd() }).create(route('dispose'));
+    const exited = vi.fn();
+    void runner.exited.then(exited);
+    await gate.entered;
+    const task = runner.run({ lang: 'zh', text: 'x', signal: new AbortController().signal, onDelta: () => {} });
+    try {
+      runner.dispose();
+      await expectCancelled(task);
+    } finally {
+      gate.release();
+    }
+    await vi.waitFor(async () => {
+      await expect(kit.registry.session(kit.starts[0]!.sessionId)).rejects.toMatchObject({ code: 'SESSION_NOT_FOUND' });
+    });
+    expect(kit.counts).toMatchObject({ prompt: 0, close: 1 });
+    expect(exited).not.toHaveBeenCalled();
   });
 
   it('用量映射：忽略 subagent，映射 main 的缓存点与账号类型，onUsage 抛错不影响翻译', async () => {
@@ -436,7 +477,7 @@ describe('host/oneshotRunner 首增量、额度与路径', () => {
 
     const factory = createEngineRunnerFactory({ registry: kit.registry, cwd });
     const runner = factory.create({ backend: 'claude', group: 'api', model: 'small', effort: null });
-    await expect(runner.ready).rejects.toThrow('没有可用的 api 账号');
+    await expect(runner.ready).rejects.toThrow('没有可用的 Claude 账号（未登录或已停用）');
     expect(kit.counts).toMatchObject({ open: 0, warm: 0, start: 0, prompt: 0 });
     expect(kit.starts).toHaveLength(0);
   });

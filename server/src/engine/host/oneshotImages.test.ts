@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   CapabilityDecl, EngineContent, EngineDescriptor, EngineModel, SubagentRoute,
 } from '@cosyee/shared';
@@ -137,6 +137,64 @@ describe('host/oneshot 图片能力（真实适配器声明 + assertImagesSuppor
 });
 
 describe('host/oneshot 图片内容到 driver 的形状与拒绝路径', () => {
+  it('同一账号第二次带图复用能力，辅助请求共享缓存，切模型仍逐次判断', async () => {
+    const kit = createKit([{
+      type: 'img', capabilities: ['images'], models: MODELS,
+      accounts: [{ id: 'a', group: 'a' }, { id: 'b', group: 'b' }],
+    }, { type: 'other', capabilities: ['images'], models: MODELS, accounts: [{ id: 'a', group: 'a' }] }]);
+    cleanups.push(() => kit.dispose());
+    const watch = vi.spyOn(kit.registry, 'watch');
+    const deps = { registry: kit.registry, cwd: tempCwd() };
+    const factory = createEngineRunnerFactory(deps);
+    const images = [{ mimeType: 'image/png', data: 'AQID' }];
+    const run = () => factory.create({ backend: 'img', group: 'a', model: 'm-on' }).run({
+      lang: 'zh', text: '看图', images, signal: new AbortController().signal, onDelta: () => {},
+    });
+    const aux = (backend: string, group: string, model = 'm-on') => runAuxiliaryText(deps, {
+      route: { ...route(backend, group), model }, images, systemPrompt: 'sys', userMessage: 'u',
+    });
+    await run();
+    await run();
+    expect(kit.counts).toMatchObject({ describe: 1, models: 1, prompt: 2 });
+    await expect(aux('img', 'a', 'm-off')).rejects.toThrow('模型「关闭」不支持图片输入');
+    expect(kit.counts).toMatchObject({ describe: 1, models: 1, prompt: 2 });
+    await aux('img', 'b');
+    await aux('other', 'a');
+    expect(kit.counts).toMatchObject({ describe: 3, models: 3 });
+    expect(watch).toHaveBeenCalledTimes(1);
+    const change = watch.mock.calls[0]![0];
+    change({ kind: 'accounts', machine: 'local', type: 'img' });
+    await aux('other', 'a');
+    expect(kit.counts.models).toBe(3);
+    await run();
+    expect(kit.counts).toMatchObject({ describe: 4, models: 4 });
+    change({ kind: 'engines', machine: 'local' });
+    await aux('other', 'a');
+    await run();
+    expect(kit.counts).toMatchObject({ describe: 6, models: 6 });
+  });
+
+  it('并发带图只探测一次，查询失败后重试，过期后重新校验', async () => {
+    const kit = createKit([]);
+    cleanups.push(() => kit.dispose());
+    const engine = fakeEngine(realAdapters()[0]!.adapter);
+    const models = vi.spyOn(engine, 'models').mockRejectedValueOnce(new Error('临时失败'));
+    const check = () => assertImagesSupported(engine, { model: 'm-off' }, 'a', undefined, kit.registry);
+    await Promise.all([check(), check()]);
+    expect(models).toHaveBeenCalledTimes(1);
+    await expect(check()).rejects.toThrow('模型「关闭」不支持图片输入');
+    await expect(check()).rejects.toThrow('模型「关闭」不支持图片输入');
+    expect(models).toHaveBeenCalledTimes(2);
+    const later = Date.now() + 60_001;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      await expect(check()).rejects.toThrow('模型「关闭」不支持图片输入');
+      expect(models).toHaveBeenCalledTimes(3);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('runAuxiliaryText 与 runner 都把图片映射为 {type:image,data,mediaType} 并保留文本在前', async () => {
     const kit = createKit([{
       type: 'img',

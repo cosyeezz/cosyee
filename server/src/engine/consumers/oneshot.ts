@@ -17,6 +17,16 @@ export interface OneShotRequest extends TurnOptions {
   onDelta?: (text: string) => void;
 }
 
+/** 只竞速启动，不把 send 排到尚未完成的 warm 后面。取消后仍接收迟到的启动错误。 */
+export function waitForReady(ready: Promise<void>, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(new Error('已取消'));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    ready.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
 export async function oneShot(registry: EngineRegistry, request: OneShotRequest) {
   const { cwd, content, systemPrompt, timeoutMs, onSession, onEvent, onDelta } = request;
   const timeout = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
@@ -27,8 +37,16 @@ export async function oneShot(registry: EngineRegistry, request: OneShotRequest)
     try {
       signal?.throwIfAborted();
       const binding = await openSession(registry, { ...route, cwd, systemPrompt }, 'oneshot');
+      let warming: Promise<void> | undefined;
       try {
         onSession?.(binding.info);
+        if (signal) {
+          signal.throwIfAborted();
+          warming = binding.session.warm();
+          await waitForReady(warming, signal);
+          warming = undefined;
+          // runTurn 入口会在 send 前再次检查 signal。
+        }
         let text = '';
         let streamed = false;
         let fullText: string | undefined;
@@ -72,7 +90,12 @@ export async function oneShot(registry: EngineRegistry, request: OneShotRequest)
         if (!emitted && finalText) emit(finalText);
         return { info: binding.info, text: finalText, turnId: end.turnId };
       } finally {
-        await binding.session.close();
+        if (warming && signal?.aborted) {
+          // start 无法中断。无论它最终成功还是失败，都在后台释放这个临时会话。
+          void warming.finally(() => binding.session.close()).catch(() => {});
+        } else {
+          await binding.session.close();
+        }
       }
     } catch (e) {
       request.signal?.throwIfAborted();

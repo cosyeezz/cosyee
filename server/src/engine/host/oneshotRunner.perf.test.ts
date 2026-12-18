@@ -155,6 +155,7 @@ describe('host/oneshotRunner 性能实测', () => {
     expect(baseline.n).toBe(N);
     expect(hit.n).toBe(N);
     expect(cold.n).toBe(N);
+    expect(hit.p50 - baseline.p50).toBeLessThanOrEqual(50);
     expect(hit.p95 - baseline.p95).toBeLessThanOrEqual(50);
   }, 60_000);
 });
