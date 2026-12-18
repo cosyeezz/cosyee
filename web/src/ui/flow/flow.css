@@ -661,6 +661,17 @@
 .cz-flow__agents-fold-count--error { color: var(--tk-err); }
 .cz-flow__agents-fold-count > :is(svg, .icon) { flex: none; }
 .cz-flow__agents-fold > .cz-flow__chev { flex: none; margin-left: auto; }
+/* 展开时「已结束 N」汇总行吸在面板标题行下面，两层依次叠放 */
+.cz-flow__agents-fold-item.is-sticky {
+  position: sticky;
+  top: calc(var(--dock-sticky-top, 0px) + var(--dock-head-h, 24px));
+  z-index: 2;
+  /* 背景和底边线铺到 dock 左缘（列表缩进 = 9px margin + 2px 引导线 + 12px 内边距），文字仍在原处 */
+  margin-left: calc(-9px - 2px - var(--sp-3));
+  padding-left: calc(9px + 2px + var(--sp-3));
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
 /* ---------- 技能 / MCP 面板（复用子代理面板外观） ---------- */
 .cz-flow__pitem-row { cursor: pointer; }
 .cz-flow__mcp-row { cursor: default; flex-wrap: wrap; }

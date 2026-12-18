@@ -24,6 +24,7 @@
 }
 /* 展开的步骤行吸顶：吸在顶栏下沿，而不是钻到顶栏后面 */
 .cz-app__flow .cz-flow__status.is-open { top: var(--top-h, 52px); }
+.cz-app__flow .cz-dock { --dock-sticky-top: var(--top-h, 52px); }
 .cz-app__flow .cz-flow__nav--top { top: calc(var(--top-h, 52px) + var(--sp-3)); }
 .cz-app__flow .cz-flow__nav--bottom { bottom: calc(var(--composer-h, 120px) + var(--sp-2)); }
 /* 新会话 / 失败提示：在顶栏与输入框之间的可见区域里居中 */

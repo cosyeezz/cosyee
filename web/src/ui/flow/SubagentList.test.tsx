@@ -403,4 +403,67 @@ describe('SubagentList 折叠', () => {
     expect(foldButton()!.querySelector('.cz-flow__agents-fold-label')?.textContent).toBe('已结束 6');
     expect(titleTexts()).toEqual(['任务 d1', '任务 d2', '任务 d3', '任务 d4', '任务 run', '任务 run2']);
   });
+
+  it('展开时汇总行带吸顶类，收起后去掉', () => {
+    render(<SubagentList runs={[1, 2, 3, 4].map((i) => mkItem(`d${i}`))} />);
+    const foldItem = () => host!.querySelector<HTMLLIElement>('.cz-flow__agents-fold-item')!;
+    expect(foldItem().classList.contains('is-sticky')).toBe(false);
+    act(() => foldButton()!.click());
+    expect(foldItem().classList.contains('is-sticky')).toBe(true);
+    act(() => foldButton()!.click());
+    expect(foldItem().classList.contains('is-sticky')).toBe(false);
+  });
+
+  it('吸顶状态下收起汇总行会修正滚动位置，留在标题行下方', () => {
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <SubagentList runs={[1, 2, 3, 4].map((i) => mkItem(`d${i}`))} />
+      </div>,
+    );
+    const scroller = host!.querySelector<HTMLDivElement>('[data-testid="scroller"]')!;
+    scroller.getBoundingClientRect = () => domRect(100, 400);
+    act(() => foldButton()!.click());
+    const li = host!.querySelector<HTMLLIElement>('.cz-flow__agents-fold-item')!;
+    li.style.position = 'sticky';
+    li.style.top = '24px';
+    scroller.scrollTop = 900;
+    const naturalTop = 40;
+    li.getBoundingClientRect = () => domRect(li.classList.contains('is-sticky') ? 124 : 100 + naturalTop - scroller.scrollTop);
+
+    act(() => foldButton()!.click());
+    expect(scroller.scrollTop).toBe(16);
+  });
+
+  it('没有吸顶（原位可见）时收起汇总行不改滚动位置', () => {
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <SubagentList runs={[1, 2, 3, 4].map((i) => mkItem(`d${i}`))} />
+      </div>,
+    );
+    const scroller = host!.querySelector<HTMLDivElement>('[data-testid="scroller"]')!;
+    scroller.getBoundingClientRect = () => domRect(100, 400);
+    act(() => foldButton()!.click());
+    const li = host!.querySelector<HTMLLIElement>('.cz-flow__agents-fold-item')!;
+    li.style.position = 'sticky';
+    li.style.top = '24px';
+    scroller.scrollTop = 900;
+    li.getBoundingClientRect = () => domRect(li.classList.contains('is-sticky') ? 400 : 700);
+
+    act(() => foldButton()!.click());
+    expect(scroller.scrollTop).toBe(900);
+  });
 });
+
+function domRect(top: number, height = 0): DOMRect {
+  return {
+    x: 0,
+    y: top,
+    top,
+    left: 0,
+    right: 300,
+    bottom: top + height,
+    width: 300,
+    height,
+    toJSON: () => ({}),
+  } as DOMRect;
+}

@@ -120,7 +120,68 @@ describe('SessionDock：进行中展开，交付后收起', () => {
     render(<SessionDock turns={turns} sessionKey="s2" />);
     expect(fold().getAttribute('aria-expanded')).toBe('false');
   });
+
+  it('展开的面板标题行带吸顶类，收起后去掉', () => {
+    const turns = [mkTurn({ id: 't1', status: 'running', skills: [skill('k1', 'verify')] })];
+    render(<SessionDock turns={turns} sessionKey="s1" />);
+    expect(head('.cz-flow__skills').classList.contains('is-sticky')).toBe(true);
+    tap('.cz-flow__skills');
+    expect(head('.cz-flow__skills').classList.contains('is-sticky')).toBe(false);
+  });
+
+  it('吸顶状态下收起面板会修正滚动位置，停在标题行', () => {
+    const turns = [mkTurn({ id: 't1', status: 'running', skills: [skill('k1', 'verify')] })];
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <SessionDock turns={turns} sessionKey="s1" />
+      </div>,
+    );
+    const scroller = host!.querySelector<HTMLDivElement>('[data-testid="scroller"]')!;
+    const h = head('.cz-flow__skills');
+    scroller.getBoundingClientRect = () => domRect(100, 400);
+    h.style.position = 'sticky';
+    h.style.top = '0px';
+    scroller.scrollTop = 1200;
+    const naturalTop = 200;
+    h.getBoundingClientRect = () => domRect(h.classList.contains('is-sticky') ? 100 : 100 + naturalTop - scroller.scrollTop);
+
+    tap('.cz-flow__skills');
+    expect(scroller.scrollTop).toBe(200);
+  });
+
+  it('没有吸顶（原位可见）时收起面板不改滚动位置', () => {
+    const turns = [mkTurn({ id: 't1', status: 'running', skills: [skill('k1', 'verify')] })];
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <SessionDock turns={turns} sessionKey="s1" />
+      </div>,
+    );
+    const scroller = host!.querySelector<HTMLDivElement>('[data-testid="scroller"]')!;
+    const h = head('.cz-flow__skills');
+    scroller.getBoundingClientRect = () => domRect(100, 400);
+    h.style.position = 'sticky';
+    h.style.top = '0px';
+    scroller.scrollTop = 1200;
+    h.getBoundingClientRect = () => domRect(h.classList.contains('is-sticky') ? 400 : 700);
+
+    tap('.cz-flow__skills');
+    expect(scroller.scrollTop).toBe(1200);
+  });
 });
+
+function domRect(top: number, height = 0): DOMRect {
+  return {
+    x: 0,
+    y: top,
+    top,
+    left: 0,
+    right: 300,
+    bottom: top + height,
+    width: 300,
+    height,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
 
 describe('SessionDock', () => {
   it('三类都没有数据时返回 null', () => {

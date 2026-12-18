@@ -1,5 +1,5 @@
 // 子代理列表：每行一个子代理（后端图标 + 标题 + 状态徽章 + 用时 / token / 花费 + 模型 + 类型胶囊 + 后台标 + 状态图标 + 运行中委派的停止按钮），点击打开子代理浮层。
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { DelegateJobInfo, DelegateJobState, PriceTable, SubagentConfig, SubagentRun } from '@cosyee/shared';
 import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { formatCredits, formatUsd, inferRunSource, sessionCost, sourceBrand } from '../context/cost';
@@ -12,6 +12,7 @@ import { machineLabel, useLocalMachine } from '../../core/localMachine';
 import { formatDuration, prettyModel, runParams } from './format';
 import type { ActivityRun } from './sessionActivity';
 import { BACKEND_LABEL } from './subagentLabels';
+import { useCollapseAnchor } from './useCollapseAnchor';
 
 // 子代理标题文字特效：执行中流光（同状态行）；出错标红；完成保持正文色（图标已表示完成）
 export const SUBAGENT_TITLE_CLASS: Record<SubagentRun['status'], string> = {
@@ -176,6 +177,8 @@ export const SubagentList = memo(function SubagentList({
   const delegate = useDelegateActions();
   const { subagentConfig, pricing, delegates } = useFlowMeta();
   const [finishedOpen, setFinishedOpen] = useState(false);
+  const foldRef = useRef<HTMLLIElement>(null);
+  const captureFoldAnchor = useCollapseAnchor(finishedOpen, foldRef);
   const delegateByTool = useMemo(() => {
     if (!delegates || delegates.length === 0) return null;
     const map = new Map<string, DelegateJobInfo>();
@@ -221,13 +224,19 @@ export const SubagentList = memo(function SubagentList({
     <ul className="cz-flow__agents-list">
       {unfinished.map(renderRow)}
       {hasFold && (
-        <li className="cz-flow__agent-item cz-flow__agents-fold-item">
+        <li
+          ref={foldRef}
+          className={`cz-flow__agent-item cz-flow__agents-fold-item${finishedOpen ? ' is-sticky' : ''}`}
+        >
           <button
             type="button"
             className="cz-flow__agents-fold"
             aria-expanded={finishedOpen}
             title={finishedOpen ? '收起已结束的子代理' : '展开已结束的子代理'}
-            onClick={() => setFinishedOpen((open) => !open)}
+            onClick={() => {
+              captureFoldAnchor();
+              setFinishedOpen((open) => !open);
+            }}
           >
             <span className="cz-flow__agents-fold-label">已结束 {finished.length}</span>
             <span className="cz-flow__agents-fold-counts">
