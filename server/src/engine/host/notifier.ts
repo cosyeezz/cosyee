@@ -1,7 +1,7 @@
 import type { ServerMsg } from '@cosyee/shared';
 import type { EngineRegistry, RegistryChange } from '../contract.js';
 
-/** 只需 type 与 watchAccounts；EngineAdapter 结构上满足。 */
+/** 旧版直订参数的元素类型；仅为兼容调用方保留，createGlobalNotifier 不再读取。 */
 export interface AccountWatchAdapter {
   readonly type: string;
   watchAccounts?(cb: () => void): () => void;
@@ -10,7 +10,10 @@ export interface AccountWatchAdapter {
 export interface GlobalNotifierOptions {
   /** 只需要 machine 与 watch；RuntimeRegistry / 模拟注册中心结构上满足。 */
   registry: Pick<EngineRegistry, 'machine' | 'watch'>;
-  /** 本机适配器；其 watchAccounts 直接映射为账号变化帧。 */
+  /**
+   * 已弃用：账号变化只走 registry 转发。LocalEngine 在注册适配器时已订阅 watchAccounts
+   * 并同步转发为 registry 的 accounts 事件，这里不再直接订阅；保留参数只为兼容旧调用方。
+   */
   adapters?: Iterable<AccountWatchAdapter>;
   broadcast: (msg: ServerMsg) => void;
   /** 回调/广播异常默认吞掉，不影响其他订阅；可选记录。 */
@@ -18,6 +21,12 @@ export interface GlobalNotifierOptions {
 }
 
 export interface GlobalNotifier {
+  /**
+   * 组件更新时由装配层调用，逐帧还原旧 ComponentUpdater.onUpdated（server.ts:1875-1901）：
+   * codex/codebuddy/dsh/pi/kirocli 先发家族帧再发 subagents.changed（kirocli 追加
+   * account.changed(false)）；claude/agy 与未知类型只发 subagents.changed。
+   */
+  engineUpdated(type: string): void;
   dispose(): void;
 }
 
@@ -53,6 +62,37 @@ export function accountFrames(type: string): ServerMsg[] {
   }
 }
 
+/**
+ * 组件更新 → 旧版全局帧（server.ts:1864-1902 ComponentUpdater.onUpdated 及其 1306-1327
+ * 的 notifyXChanged；manager.ts:7459-7496 定义各帧）。未知类型只发 subagents.changed。
+ */
+export function engineUpdatedFrames(type: string): ServerMsg[] {
+  switch (type) {
+    case 'codex':
+      // 旧 server.ts:1875-1879 → notifyCodexChanged
+      return [{ t: 'codex.changed' }, { t: 'subagents.changed' }];
+    case 'codebuddy':
+      // 旧 server.ts:1881-1885 → notifyCodeBuddyChanged（checkin 副作用由宿主保留）
+      return [{ t: 'codebuddy.changed' }, { t: 'subagents.changed' }];
+    case 'dsh':
+      // 旧 server.ts:1886-1890 → notifyDshChanged
+      return [{ t: 'dsh.changed' }, { t: 'subagents.changed' }];
+    case 'pi':
+      // 旧 server.ts:1891-1895 → notifyPiChanged
+      return [{ t: 'pi.changed' }, { t: 'subagents.changed' }];
+    case 'kirocli':
+      // 旧 server.ts:1896-1900 → notifyKirocliChanged：kirocli → subagents → account(false)
+      return [{ t: 'kirocli.changed' }, { t: 'subagents.changed' }, { t: 'account.changed', reload: false }];
+    case 'claude':
+    case 'agy':
+      // 旧 server.ts:1901：claude/agy 组件更新只 notifySubagents()
+      return [{ t: 'subagents.changed' }];
+    default:
+      // 未知类型只刷新后端可用性（任务约定）
+      return [{ t: 'subagents.changed' }];
+  }
+}
+
 /** RegistryChange → 旧版全局帧；逐字段与旧 Manager.broadcast 一致，无额外字段。 */
 export function changeFrames(change: RegistryChange): ServerMsg[] {
   switch (change.kind) {
@@ -73,6 +113,10 @@ export function changeFrames(change: RegistryChange): ServerMsg[] {
 /**
  * 把新引擎层的全局变化映射成旧前端全局帧。
  * 旧版逐事件同步广播、没有去抖；这里同样立即广播。帧形状与旧版一致。
+ *
+ * 账号变化只订阅 registry：RuntimeRegistry.register 构造 LocalEngine 时即同步订阅
+ * adapter.watchAccounts 并转发为 registry 的 accounts 事件（HEAD runtime/engine.ts:19-25、
+ * runtime/index.ts:134-141），所以不再直接订阅适配器，避免同一变化双发。
  */
 export function createGlobalNotifier(options: GlobalNotifierOptions): GlobalNotifier {
   const { registry, broadcast } = options;
@@ -80,10 +124,6 @@ export function createGlobalNotifier(options: GlobalNotifierOptions): GlobalNoti
     try { options.onError?.(context, error); } catch { /* 记录失败不影响通知 */ }
   };
   const cleanups: { context: string; off: () => void }[] = [];
-  // 已直接订阅 watchAccounts 的本机类型：RuntimeRegistry 的 LocalEngine 会把同一次变化
-  // 再转发成 registry.watch 的 accounts 事件，这里跳过该转发以免重复发帧。
-  // 远端机器或没有直接订阅适配器的类型仍走 registry accounts 映射。
-  const directTypes = new Set<string>();
   let disposed = false;
 
   const emit = (frames: ServerMsg[]) => {
@@ -97,7 +137,6 @@ export function createGlobalNotifier(options: GlobalNotifierOptions): GlobalNoti
     const off = registry.watch((change) => {
       if (disposed) return;
       try {
-        if (change.kind === 'accounts' && change.machine === registry.machine && directTypes.has(change.type)) return;
         emit(changeFrames(change));
       } catch (error) {
         report('registry', error);
@@ -108,30 +147,17 @@ export function createGlobalNotifier(options: GlobalNotifierOptions): GlobalNoti
     report('registry.watch', error);
   }
 
-  for (const adapter of options.adapters ?? []) {
-    if (!adapter || typeof adapter.type !== 'string' || typeof adapter.watchAccounts !== 'function') continue;
-    if (directTypes.has(adapter.type)) continue;
-    directTypes.add(adapter.type);
-    try {
-      const off = adapter.watchAccounts(() => {
-        if (disposed) return;
-        try { emit(accountFrames(adapter.type)); } catch (error) { report('account:' + adapter.type, error); }
-      });
-      if (typeof off === 'function') cleanups.push({ context: 'accounts:' + adapter.type, off });
-    } catch (error) {
-      directTypes.delete(adapter.type);
-      report('watchAccounts:' + adapter.type, error);
-    }
-  }
-
   return {
+    engineUpdated(type) {
+      if (disposed) return;
+      try { emit(engineUpdatedFrames(type)); } catch (error) { report('engineUpdated:' + type, error); }
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
       for (const { context, off } of cleanups.splice(0)) {
         try { off(); } catch (error) { report('dispose:' + context, error); }
       }
-      directTypes.clear();
     },
   };
 }
