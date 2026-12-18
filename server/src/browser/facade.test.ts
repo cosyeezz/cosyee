@@ -175,6 +175,35 @@ function fakeVmSession(): { session: VmBrowserSession; release: ReturnType<typeo
   return { session, release };
 }
 
+function makeControlledHarness() {
+  const local = new FakeLocal(defaultLocalRows());
+  const vm = new ControlledVm();
+  const egress = new FakeEgress();
+  egress.set(VM_PROFILE, NS);
+  const facade = new BrowserFacade({ local, vm, egress });
+  cleanups.push(() => facade.dispose());
+
+  async function startOpen(actor = userActor()) {
+    const index = vm.openCalls.length;
+    const opening = facade.open(VM_PROFILE, actor);
+    await until(() => vm.openCalls.length === index + 1);
+    const { gate } = vm.openCalls[index]!;
+    return {
+      gate, opening,
+      async returnStale() {
+        gate.resolve(fakeVmSession().session);
+        await expect(opening).rejects.toMatchObject({ code: 'EGRESS_BLOCKED', error: { retryable: true } });
+      },
+      async fail() {
+        const error = fault('ENGINE_UNAVAILABLE', 'VM 启动失败');
+        gate.reject(error);
+        await expect(opening).rejects.toBe(error);
+      },
+    };
+  }
+  return { facade, local, vm, egress, startOpen };
+}
+
 async function until(check: () => boolean, timeout = 2000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (!check()) {
@@ -273,19 +302,13 @@ describe('BrowserFacade 身份分流与不回退', () => {
   });
 
   it('vm.open 挂起期间改绑，返回过期会话时关闭并抛 EGRESS_BLOCKED', async () => {
-    const local = new FakeLocal(defaultLocalRows());
-    const vm = new ControlledVm();
-    const egress = new FakeEgress();
-    egress.set(VM_PROFILE, NS);
-    const facade = new BrowserFacade({ local, vm, egress });
-    cleanups.push(() => facade.dispose());
+    const { facade, local, vm, egress, startOpen } = makeControlledHarness();
     const actor = userActor();
     const { session, release } = fakeVmSession();
 
-    const opening = facade.open(VM_PROFILE, actor);
-    await until(() => vm.openCalls.length === 1);
+    const { opening, gate } = await startOpen(actor);
     egress.set(VM_PROFILE, NS2);
-    vm.openCalls[0]!.gate.resolve(session);
+    gate.resolve(session);
     const error = await opening.catch(e => e);
     expect(error).toBeInstanceOf(EngineFault);
     expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
@@ -297,26 +320,29 @@ describe('BrowserFacade 身份分流与不回退', () => {
   });
 
   it('vm.open 挂起期间 ABA 改绑（ns1→ns2→ns1）仍拒绝旧会话', async () => {
-    const local = new FakeLocal(defaultLocalRows());
-    const vm = new ControlledVm();
-    const egress = new FakeEgress();
-    egress.set(VM_PROFILE, NS);
-    const facade = new BrowserFacade({ local, vm, egress });
-    cleanups.push(() => facade.dispose());
+    const { facade, local, egress, startOpen } = makeControlledHarness();
     const actor = userActor();
     const { session, release } = fakeVmSession();
 
-    const opening = facade.open(VM_PROFILE, actor);
-    await until(() => vm.openCalls.length === 1);
+    const { opening, gate } = await startOpen(actor);
     egress.set(VM_PROFILE, NS2);
     egress.set(VM_PROFILE, NS);
-    vm.openCalls[0]!.gate.resolve(session);
+    gate.resolve(session);
     const error = await opening.catch(e => e);
     expect(error).toBeInstanceOf(EngineFault);
     expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
     facade.release(actor);
     expect(release).not.toHaveBeenCalled();
     expect(local.sessionCalls).toEqual([]);
+  });
+
+  it('静默改绑由 open 返回时的 readBinding 补同步，拒绝旧会话', async () => {
+    const { facade, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    // 只改变查询结果，不触发 onChange。
+    vi.spyOn(egress, 'namespaceOf').mockReturnValue(NS2);
+    await a.returnStale();
+    expect(facade.capabilitiesOf(VM_PROFILE).namespaceId).toBe(NS2);
   });
 });
 
@@ -527,32 +553,24 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
   });
 
   it('旧 open 晚到时不误停新会话，只丢弃自己的句柄', async () => {
-    const local = new FakeLocal(defaultLocalRows());
-    const vm = new ControlledVm();
-    const egress = new FakeEgress();
-    egress.set(VM_PROFILE, NS);
-    const facade = new BrowserFacade({ local, vm, egress });
-    cleanups.push(() => facade.dispose());
+    const { facade, vm, egress, startOpen } = makeControlledHarness();
     const actorA = sessionActor('sess-a', '会话 A');
     const actorB = sessionActor('sess-b', '会话 B');
     const stale = fakeVmSession();
     const fresh = fakeVmSession();
 
-    const openingA = facade.open(VM_PROFILE, actorA);
-    await until(() => vm.openCalls.length === 1);
+    const a = await startOpen(actorA);
     egress.set(VM_PROFILE, NS2);
-    await until(() => vm.stopCalls.length === 1);
 
-    const openingB = facade.open(VM_PROFILE, actorB);
-    await until(() => vm.openCalls.length === 2);
-    vm.openCalls[1]!.gate.resolve(fresh.session);
-    const openedB = expectVm(await openingB);
+    const b = await startOpen(actorB);
+    b.gate.resolve(fresh.session);
+    const openedB = expectVm(await b.opening);
     expect(openedB.namespaceId).toBe(NS2);
     expect(openedB.session).toBe(fresh.session);
     expect(vm.stopCalls).toEqual([VM_PROFILE]);
 
-    vm.openCalls[0]!.gate.resolve(stale.session);
-    const error = await openingA.catch(e => e);
+    a.gate.resolve(stale.session);
+    const error = await a.opening.catch(e => e);
     expect(error).toBeInstanceOf(EngineFault);
     expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
     // 过期 A 的收尾不能 profile 级 stop，否则会把 B 的新会话一起停掉。
@@ -562,6 +580,81 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
     facade.release(actorB);
     expect(fresh.release).toHaveBeenCalledTimes(1);
     expect(fresh.release).toHaveBeenCalledWith(actorB);
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+  });
+
+  it('无更新 open 或登记会话时，过期 open 返回后必须单独 stop', async () => {
+    const { vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    await until(() => vm.stopCalls.length === 1); // 改绑时的 stop 不能算作 A 返回后的清理。
+    await a.returnStale();
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
+  });
+
+  it('较新的 B 先失败，A 晚到时不受失败令牌阻挡', async () => {
+    const { vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    const b = await startOpen();
+    await b.fail();
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    await a.returnStale();
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
+  });
+
+  it.each(['B', 'B→C', 'C→B'])('A 先返回，较新的 open 按 %s 失败后只补一次 stop', async order => {
+    const { vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    const newer = [await startOpen()]; // B
+    if (order !== 'B') newer.push(await startOpen()); // C
+    if (order === 'C→B') newer.reverse();
+    await a.returnStale();
+    for (const request of newer) {
+      expect(vm.stopCalls).toEqual([VM_PROFILE]); // 只要还有更新的 open 在途就不能补停。
+      await request.fail();
+    }
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
+    const next = await startOpen();
+    await next.fail(); // 后续无关的失败不能再次触发补停。
+    expect(vm.stopCalls).toEqual([VM_PROFILE, VM_PROFILE]);
+  });
+
+  it('C 先失败，A 返回时仍保护在途的 B，补停报错也保留 B 的原始错误', async () => {
+    const { vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    const b = await startOpen();
+    const c = await startOpen();
+    await c.fail();
+    await a.returnStale();
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    const stop = vi.spyOn(vm, 'stop').mockRejectedValueOnce(new Error('补停失败'));
+    await b.fail();
+    expect(stop.mock.calls).toEqual([[VM_PROFILE]]);
+    const next = await startOpen();
+    await next.fail();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('A 先返回，C 失败时保护仍在途的 B，B 登记成功后清除待补 stop', async () => {
+    const { facade, vm, egress, startOpen } = makeControlledHarness();
+    const a = await startOpen();
+    egress.set(VM_PROFILE, NS2);
+    const actor = sessionActor('sess-b', '会话 B');
+    const b = await startOpen(actor);
+    const c = await startOpen();
+    await a.returnStale();
+    await c.fail();
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    const fresh = fakeVmSession();
+    b.gate.resolve(fresh.session);
+    expect(expectVm(await b.opening).session).toBe(fresh.session);
+    facade.release(actor);
+    expect(fresh.release).toHaveBeenCalledTimes(1);
+    const next = await startOpen();
+    await next.fail();
     expect(vm.stopCalls).toEqual([VM_PROFILE]);
   });
 
@@ -740,9 +833,11 @@ describe('BrowserFacade 能力描述与实际一致', () => {
     await session.operate(agent, tabId, { type: 'navigate', url: 'https://example.test/' });
     expect(h.sims[0]?.actions.some(a => a.type === 'navigate')).toBe(true);
 
-    // takeover.pause / takeover.give
+    // takeover.pause / takeover.give：用户接管操作权，再交还 AI。
     await session.control(user, tabId, 'user');
     await session.control(user, tabId, 'ai');
+
+    // give 移交页签归属，不能用 takeover.give 判断权限。
     await session.give(agent, tabId, other);
     expect(session.list(other).tabs.find(t => t.targetId === tabId)?.owner)
       .toMatchObject({ kind: 'session', caller: 'sess-2' });

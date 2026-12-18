@@ -216,8 +216,10 @@ export class BrowserFacade implements BrowserProfileLookup {
   private readonly bindings = new Map<string, string | null>();
   /** 每个 profile 的绑定版本：每次已知绑定值变化（含 ABA）都递增，用于识别等待期间的改绑。 */
   private readonly bindingVersions = new Map<string, number>();
-  /** 每个 profile 最近一次 VM open 的递增序号：用于判断过期 open 返回时是否已有更新的开会话。 */
-  private readonly openTokens = new Map<string, number>();
+  /** 同一 profile 的 VM open 可以乱序结束，最新一次失败时仍可能有其它 open 在途。 */
+  private readonly openTokens = new Map<string, Set<number>>();
+  /** 等待更新的 open 结束后再补 stop，只记已返回的最新过期序号，不持有会话句柄。 */
+  private readonly pendingVmStops = new Map<string, number>();
   private openSequence = 0;
   private readonly sessions = new Map<string, Map<string, VmSessionEntry>>();
   private readonly listeners = new Set<() => void>();
@@ -406,16 +408,21 @@ export class BrowserFacade implements BrowserProfileLookup {
     }
     const bindingVersion = this.bindingVersionOf(profileId);
     const openToken = ++this.openSequence;
-    this.openTokens.set(profileId, openToken);
+    const tokens = this.openTokens.get(profileId) ?? new Set<number>();
+    tokens.add(openToken);
+    this.openTokens.set(profileId, tokens);
 
     let session: VmBrowserSession;
     try {
       session = await this.vm.open(profileId, actor);
     } catch (error) {
-      if (this.openTokens.get(profileId) === openToken) this.openTokens.delete(profileId);
+      this.finishVmOpen(profileId, openToken);
+      const pending = this.pendingVmStops.get(profileId);
+      if (pending !== undefined) await this.discardStaleVmSession(profileId, pending);
       // VM 报错原样传播；绝不调用本机浏览器，也绝不直连。
       throw error;
     }
+    this.finishVmOpen(profileId, openToken);
 
     // 先同步漏掉的绑定变化（按值更新版本），再按版本判断是否发生过改绑（包括 ns1→ns2→ns1 的 ABA）。
     this.readBinding(profileId);
@@ -428,14 +435,23 @@ export class BrowserFacade implements BrowserProfileLookup {
     return { backend: 'vm', profileId, namespaceId, session };
   }
 
-  /**
-   * 过期 open 返回后的收尾：只有确认该 profile 没有更新的 open/会话时才可调用 profile 级 stop，
-   * 否则只丢弃本次拿到的句柄，避免误停新会话。不改 VmBrowserBackend 契约。
-   */
+  private finishVmOpen(profileId: string, openToken: number): void {
+    const tokens = this.openTokens.get(profileId);
+    if (tokens?.delete(openToken) && tokens.size === 0) this.openTokens.delete(profileId);
+  }
+
+  /** stop 会影响整个 profile。新会话登记时取消补停，更新的 open 全部失败时再补停一次。 */
   private async discardStaleVmSession(profileId: string, openToken: number): Promise<void> {
-    const latestToken = this.openTokens.get(profileId) ?? 0;
-    if (latestToken > openToken || this.hasTrackedVmSession(profileId)) return;
-    try { await this.vm.stop(profileId); } catch { /* 过渡清理会继续负责 */ }
+    if (this.hasTrackedVmSession(profileId)) return;
+    const staleToken = Math.max(openToken, this.pendingVmStops.get(profileId) ?? 0);
+    for (const token of this.openTokens.get(profileId) ?? []) {
+      if (token > staleToken) {
+        this.pendingVmStops.set(profileId, staleToken);
+        return;
+      }
+    }
+    this.pendingVmStops.delete(profileId);
+    try { await this.vm.stop(profileId); } catch { /* 清理失败不覆盖原错误 */ }
   }
 
   private hasTrackedVmSession(profileId: string): boolean {
@@ -451,6 +467,7 @@ export class BrowserFacade implements BrowserProfileLookup {
     namespaceId: string,
     session: VmBrowserSession,
   ): VmSessionEntry {
+    this.pendingVmStops.delete(profileId);
     const key = actorKey(actor);
     let byProfile = this.sessions.get(key);
     if (!byProfile) {
@@ -514,7 +531,7 @@ export class BrowserFacade implements BrowserProfileLookup {
     try { watcher.close(); } catch { /* 已关闭或绑定变化已清理 */ }
   }
 
-  /** 会话删除或委派结束时释放该 actor 的全部 VM 会话表、观察者与页签；重复调用幂等。连接关闭不用此方法。 */
+  /** 会话删除或委派结束时移除该 actor 的 VM 表项、关闭观察者并交还页签归属。连接关闭不用此方法。 */
   release(actor: BrowserTabOwner): void {
     const key = actorKey(actor);
     const byProfile = this.sessions.get(key);
@@ -619,5 +636,6 @@ export class BrowserFacade implements BrowserProfileLookup {
     this.bindings.clear();
     this.bindingVersions.clear();
     this.openTokens.clear();
+    this.pendingVmStops.clear();
   }
 }
