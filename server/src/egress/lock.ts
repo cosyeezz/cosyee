@@ -40,6 +40,8 @@ export interface LockOptions {
   afterGuardStaleDecision?(file: string): Promise<void> | void;
   /** 仅测试使用：发布或取得 `.reclaim` 守卫后、开始清理残留锁前插入确定性并发交错。 */
   afterGuardAcquired?(file: string): Promise<void> | void;
+  /** 仅测试使用：取得恢复目录锁 D 后、重读旧守卫前插入确定性并发交错。 */
+  afterRecoveryAcquired?(file: string): Promise<void> | void;
 }
 
 const maxLockBytes = 64 * 1024;
@@ -422,6 +424,128 @@ async function cleanupGuardTmp(guardFile: string) {
   }
 }
 
+/** 清理内容可证明属于已死进程的标准 UUID 锁临时文件；无法判定时保留。 */
+async function cleanupLockTmp(
+  tmpFile: string, kind: string, identity: Awaited<ReturnType<typeof currentLockIdentity>>,
+) {
+  let raw: string;
+  try {
+    raw = await readFile(tmpFile, 'utf8');
+  } catch {
+    return;
+  }
+  const record = parseRecord(raw);
+  if (!record || record.damaged || record.kind !== kind ||
+      record.host !== identity.host || !sameBoot(record.boot, identity.boot)) return;
+  const state = await probeProcess(record.pid, record.startedAt);
+  if (state === 'alive' || state === 'unknown') return;
+  await rm(tmpFile, { force: true }).catch(() => {});
+}
+
+/** 正常获取路径清理已确认 owner 死亡的恢复目录锁；存活/未知/损坏/跨机一律保留。 */
+async function cleanupDeadRecovery(
+  guardFile: string, kind: string, identity: Awaited<ReturnType<typeof currentLockIdentity>>,
+) {
+  const dir = guardFile + recoverySuffix;
+  try {
+    await stat(dir);
+  } catch {
+    return;
+  }
+  try {
+    const recovery = await acquireRecoveryDirectory(guardFile, kind, identity);
+    await recovery.release().catch(() => {});
+  } catch {
+    // 持有者仍存活、记录不可判定或损坏时保留现场。
+  }
+}
+
+/** 正常获取路径清理已确认死亡的遗留守卫：取得 D 后复核 nonce 再精确 unlink。 */
+async function cleanupDeadGuard(
+  guardFile: string, kind: string, identity: Awaited<ReturnType<typeof currentLockIdentity>>,
+) {
+  let raw: string;
+  try {
+    raw = await readFile(guardFile, 'utf8');
+  } catch {
+    return;
+  }
+  const existing = parseRecord(raw);
+  if (!existing || existing.damaged || existing.kind !== kind ||
+      existing.host !== identity.host || !sameBoot(existing.boot, identity.boot)) return;
+  const state = await probeProcess(existing.pid, existing.startedAt);
+  if (state === 'alive' || state === 'unknown') return;
+
+  let recovery: RecoveryHandle;
+  try {
+    recovery = await acquireRecoveryDirectory(guardFile, kind, identity);
+  } catch {
+    return;
+  }
+  try {
+    let currentRaw: string;
+    try {
+      currentRaw = await readFile(guardFile, 'utf8');
+    } catch {
+      return;
+    }
+    const current = parseRecord(currentRaw);
+    if (!current || current.damaged || current.kind !== kind ||
+        current.host !== identity.host || !sameBoot(current.boot, identity.boot) ||
+        current.nonce !== existing.nonce) return;
+    try {
+      await unlink(guardFile);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return;
+    }
+    await cleanupGuardTmp(guardFile);
+  } finally {
+    await recovery.release().catch(() => {});
+  }
+}
+
+/** 取得锁后顺带清理可安全判定的遗留恢复目录、死亡守卫、staging 与锁临时文件。 */
+async function cleanupStaleArtifacts(
+  file: string, guardFile: string, kind: string,
+  identity: Awaited<ReturnType<typeof currentLockIdentity>>,
+) {
+  const parent = path.dirname(file);
+  const base = path.basename(file);
+  const guardBase = path.basename(guardFile);
+  const dirName = guardBase + recoverySuffix;
+  const stagePrefix = dirName + '.stage-';
+  const tmpPrefix = base + '.';
+  let entries: string[];
+  try {
+    entries = await readdir(parent);
+  } catch {
+    return;
+  }
+  const guardPresent = entries.includes(guardBase);
+  const recoveryPresent = entries.includes(dirName);
+  const hasStage = entries.some((name) => name.startsWith(stagePrefix) &&
+    uuidPattern.test(name.slice(stagePrefix.length)));
+  const lockTmpNames = entries.filter((name) => name.startsWith(tmpPrefix) && name.endsWith('.tmp') &&
+    uuidPattern.test(name.slice(tmpPrefix.length, -'.tmp'.length)));
+  if (!guardPresent && !recoveryPresent && !hasStage && lockTmpNames.length === 0) return;
+  if (recoveryPresent) await cleanupDeadRecovery(guardFile, kind, identity);
+  if (hasStage) await cleanupOrphanStages(guardFile, kind, identity);
+  if (guardPresent) await cleanupDeadGuard(guardFile, kind, identity);
+  for (const name of lockTmpNames) await cleanupLockTmp(path.join(parent, name), kind, identity);
+}
+
+async function acquiredHandle(
+  file: string, guardFile: string, kind: string,
+  identity: Awaited<ReturnType<typeof currentLockIdentity>>, record: LockRecord,
+) {
+  try {
+    await cleanupStaleArtifacts(file, guardFile, kind, identity);
+  } catch {
+    // 清理遗留物是尽力而为，不能影响已经取得的锁。
+  }
+  return makeHandle(file, record);
+}
+
 /**
  * 回收守卫：同一时刻只有持有 `.reclaim` 的人能清理残留锁或发布自己的锁。
  * 守卫本身也只在确认持有者已死（ESRCH 或启动时间不匹配）时才回收；
@@ -454,6 +578,7 @@ async function acquireGuard(
     await cleanupOrphanStages(guardFile, kind, identity);
     const recovery = await acquireRecoveryDirectory(guardFile, kind, identity);
     try {
+      await options?.afterRecoveryAcquired?.(guardFile);
       let currentRaw: string | undefined;
       try {
         currentRaw = await readFile(guardFile, 'utf8');
@@ -494,7 +619,9 @@ export async function acquireLock(file: string, kind: string, options?: LockOpti
   for (let attempt = 0; attempt < 8; attempt++) {
     if (await markerPresent(file)) throw new LockUnavailable('damaged');
     const record: LockRecord = { ...identity, nonce: randomUUID(), kind };
-    if (await createExclusive(file, JSON.stringify(record))) return makeHandle(file, record);
+    if (await createExclusive(file, JSON.stringify(record))) {
+      return acquiredHandle(file, guardFile, kind, identity, record);
+    }
 
     if (await markerPresent(file)) throw new LockUnavailable('damaged');
     let raw: string;
@@ -513,7 +640,7 @@ export async function acquireLock(file: string, kind: string, options?: LockOpti
     if (state === 'alive' || state === 'unknown') throw new LockUnavailable('held');
 
     await options?.afterStaleDecision?.(file);
-    // 绝不 rename/删除锁文件本身；只有持有守卫并复核 nonce 后才 unlink 残留锁。
+    // 不移动、不放回锁文件；只有持有守卫并复核 nonce 后才精确 unlink 残留锁。
     const guard = await acquireGuard(guardFile, kind, identity, options);
     try {
       let guardRaw: string;
@@ -546,7 +673,9 @@ export async function acquireLock(file: string, kind: string, options?: LockOpti
         if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
         throw new LockUnavailable('held');
       }
-      if (await createExclusive(file, JSON.stringify(record))) return makeHandle(file, record);
+      if (await createExclusive(file, JSON.stringify(record))) {
+        return acquiredHandle(file, guardFile, kind, identity, record);
+      }
       throw new LockUnavailable('held');
     } finally {
       await guard.release();

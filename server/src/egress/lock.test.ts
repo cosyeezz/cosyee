@@ -301,6 +301,78 @@ describe('acquireLock', () => {
     expect(await readdir(home)).toEqual(['other.tmp']);
   });
 
+  it('无锁无守卫时正常获取清理已确认 owner 死亡的恢复目录锁', async () => {
+    const dead = await deadPid();
+    const identity = await currentLockIdentity();
+    const recovery = lock + '.reclaim.recovery';
+    const ownerNonce = 'dead-owner';
+    await mkdir(recovery);
+    await writeFile(path.join(recovery, 'owner-' + sha(ownerNonce)),
+      JSON.stringify({ ...identity, pid: dead, nonce: ownerNonce, kind: 'test' }));
+    const handle = await acquireLock(lock, 'test');
+    await handle.release();
+    expect(await readdir(home)).toEqual([]);
+  });
+
+  it('清理 unlink 残留锁后、发布新锁前被强杀遗留的死亡守卫与恢复目录锁', async () => {
+    const dead = await deadPid();
+    const identity = await currentLockIdentity();
+    const guard = lock + '.reclaim';
+    const recovery = guard + '.recovery';
+    await writeFile(guard, JSON.stringify({ ...identity, pid: dead, nonce: 'dead-guard', kind: 'test' }));
+    const ownerNonce = 'dead-owner';
+    await mkdir(recovery);
+    await writeFile(path.join(recovery, 'owner-' + sha(ownerNonce)),
+      JSON.stringify({ ...identity, pid: dead, nonce: ownerNonce, kind: 'test' }));
+    const handle = await acquireLock(lock, 'test');
+    await handle.release();
+    expect(await readdir(home)).toEqual([]);
+  });
+
+  it('无锁时正常获取清理已确认死亡的遗留守卫', async () => {
+    const dead = await deadPid();
+    const identity = await currentLockIdentity();
+    const guard = lock + '.reclaim';
+    await writeFile(guard, JSON.stringify({ ...identity, pid: dead, nonce: 'dead-guard', kind: 'test' }));
+    const handle = await acquireLock(lock, 'test');
+    await handle.release();
+    expect(await readdir(home)).toEqual([]);
+  });
+
+  it('正常获取清理锁前缀下已死进程遗留的标准 UUID 临时文件', async () => {
+    const dead = await deadPid();
+    const identity = await currentLockIdentity();
+    const tmp = lock + '.' + randomUUID() + '.tmp';
+    await writeFile(tmp, JSON.stringify({ ...identity, pid: dead, nonce: 'dead-tmp', kind: 'test' }));
+    const handle = await acquireLock(lock, 'test');
+    await handle.release();
+    expect(await readdir(home)).toEqual([]);
+  });
+
+  it('正常获取清理保留存活或无法判定的守卫、恢复目录与临时文件', async () => {
+    const identity = await currentLockIdentity();
+    const guard = lock + '.reclaim';
+    const recovery = guard + '.recovery';
+    const liveGuard: LockRecord = { ...identity, nonce: 'live-guard', kind: 'test' };
+    await writeFile(guard, JSON.stringify(liveGuard));
+    const liveNonce = 'live-owner';
+    await mkdir(recovery);
+    await writeFile(path.join(recovery, 'owner-' + sha(liveNonce)),
+      JSON.stringify({ ...identity, nonce: liveNonce, kind: 'test' }));
+    const liveTmp = lock + '.' + randomUUID() + '.tmp';
+    await writeFile(liveTmp, JSON.stringify({ ...identity, nonce: 'live-tmp', kind: 'test' }));
+    const badTmp = lock + '.' + randomUUID() + '.tmp';
+    await writeFile(badTmp, '{bad');
+    const handle = await acquireLock(lock, 'test');
+    await handle.release();
+    expect((await readdir(home)).sort()).toEqual([
+      path.basename(guard), path.basename(recovery), path.basename(liveTmp), path.basename(badTmp),
+    ].sort());
+    expect(JSON.parse(await readFile(guard, 'utf8'))).toEqual(liveGuard);
+    expect(JSON.parse(await readFile(path.join(recovery, 'owner-' + sha(liveNonce)), 'utf8')))
+      .toMatchObject({ nonce: liveNonce });
+  });
+
   it('release 只删除自己的锁，不删除被替换的活锁', async () => {
     const handle = await acquireLock(lock, 'test');
     const identity = await currentLockIdentity();
