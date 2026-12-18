@@ -18,8 +18,8 @@ function tempCwd() {
   return dir;
 }
 
-function route(backend: string, group: string): SubagentRoute {
-  return { backend, group, model: 'small', effort: null } as unknown as SubagentRoute;
+function route(backend: string, group?: string): SubagentRoute {
+  return { backend, ...(group !== undefined ? { group } : {}), model: 'small', effort: null } as unknown as SubagentRoute;
 }
 
 function tick(ms = 5) { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -38,7 +38,7 @@ describe('host/oneshotRunner', () => {
     cleanups.push(() => f.dispose());
     const cwd = tempCwd();
     const factory = createEngineRunnerFactory({ registry: f.registry, cwd });
-    const runner = factory.create({ backend: f.type, group: 'unknown-group', model: 'small', effort: null });
+    const runner = factory.create({ backend: f.type, model: 'small', effort: null });
     expect(runner.oneShot).toBe(true);
     await runner.ready;
     expect(runner.accountId).toBe('first');
@@ -49,7 +49,7 @@ describe('host/oneshotRunner', () => {
     });
     expect(out.text).toBe('hello');
     expect(deltas.join('')).toBe('hello');
-    const req = f.lastRequest()!;
+    const req = (await f.lastRequest())!;
     expect(req.tools).toEqual([]);
     expect(req.model).toBe('small');
     expect(req.systemPrompt).toContain('翻译引擎');
@@ -66,7 +66,7 @@ describe('host/oneshotRunner', () => {
     const factory = createEngineRunnerFactory({ registry: f.registry, cwd });
     const engine = new TranslateEngine({ factory, log: () => {} });
     cleanups.push(() => engine.dispose());
-    const cfg = { route: route(f.type, 'scripted'), warm: true, target: 'zh', alt: 'en' } as unknown as AuxiliaryTranslateConfig;
+    const cfg = { route: route(f.type), warm: true, target: 'zh', alt: 'en' } as unknown as AuxiliaryTranslateConfig;
     engine.applyConfig(cfg);
     await waitFor(() => engine.state().status === 'ready');
     f.script([{ kind: 'text', text: '第一次' }, { kind: 'end' }]);

@@ -17,8 +17,8 @@ function tempCwd() {
   return dir;
 }
 
-function route(backend: string, group: string): SubagentRoute {
-  return { backend, group, model: 'small', effort: null } as unknown as SubagentRoute;
+function route(backend: string, group?: string): SubagentRoute {
+  return { backend, ...(group !== undefined ? { group } : {}), model: 'small', effort: null } as unknown as SubagentRoute;
 }
 
 describe('host/auxiliary', () => {
@@ -30,7 +30,7 @@ describe('host/auxiliary', () => {
     const out = await runAuxiliaryText(
       { registry: f.registry, cwd },
       {
-        route: route(f.type, 'scripted'),
+        route: route(f.type),
         systemPrompt: '你是标题模型',
         userMessage: '帮我起标题',
         validate: (raw) => raw.replace(/<\/?clean>/g, '').trim(),
@@ -39,7 +39,7 @@ describe('host/auxiliary', () => {
     expect(out.text).toBe('标题');
     expect(out.step.backend).toBe(f.type);
     expect(out.accountId).toBe('first');
-    const req = f.lastRequest()!;
+    const req = (await f.lastRequest())!;
     expect(req.tools).toEqual([]);
     expect(req.systemPrompt).toBe('你是标题模型');
     expect((req.messages[0]!.content[0] as { text: string }).text).toBe('帮我起标题');
@@ -52,7 +52,7 @@ describe('host/auxiliary', () => {
     f.script([{ kind: 'text', text: '{"skill":null}' }, { kind: 'end' }]);
     const fn = createEngineOneShot({ registry: f.registry, cwd, type: f.type }, 'small');
     await expect(fn('sys', 'user', new AbortController().signal)).resolves.toBe('{"skill":null}');
-    expect(f.lastRequest()?.systemPrompt).toBe('sys');
-    expect(f.lastRequest()?.tools).toEqual([]);
+    expect((await f.lastRequest())?.systemPrompt).toBe('sys');
+    expect((await f.lastRequest())?.tools).toEqual([]);
   });
 });

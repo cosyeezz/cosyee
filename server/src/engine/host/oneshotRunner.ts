@@ -68,11 +68,14 @@ function normalizeEffort(effort: string | null | undefined): string | undefined 
   return typeof effort === 'string' && effort ? effort : undefined;
 }
 
-/** 账号候选：仅 ready；若存在 group 与路线一致的账号则只取该组，否则回退到全部 ready 账号；默认账号优先 */
+/**
+ * 账号候选：仅 ready，且严格按路线分组筛选（与旧 accountCandidates / runner candidates 一致：
+ * 组里没有账号就返回空，由调用方抛 NoTranslateAccountError，绝不回退到其他组的账号）；
+ * 路线未指定 group 时才取全部 ready 账号。默认账号优先。
+ */
 export function candidateEngineAccounts(route: EngineRouteStep, accounts: readonly EngineAccountInfo[]): EngineAccountInfo[] {
   const ready = accounts.filter((a) => a.state === 'ready');
-  const matched = route.group ? ready.filter((a) => a.group === route.group) : [];
-  const pool = matched.length ? matched : ready;
+  const pool = route.group !== undefined ? ready.filter((a) => a.group === route.group) : ready;
   return [...pool.filter((a) => a.isDefault), ...pool.filter((a) => !a.isDefault)];
 }
 
@@ -241,11 +244,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
     exclude: readonly string[],
   ): EngineAccountInfo | undefined {
     if (exclude.includes(accountId)) return undefined;
-    const info = accounts.find((a) => a.ref.accountId === accountId);
-    if (!info || info.state !== 'ready') return undefined;
-    const groupMatched = !!route.group && accounts.some((a) => a.state === 'ready' && a.group === route.group);
-    if (groupMatched && info.group !== route.group) return undefined;
-    return info;
+    return candidateEngineAccounts(route, accounts).find((a) => a.ref.accountId === accountId);
   }
 
   return {
@@ -397,8 +396,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           dispose();
           throw new Error('已取消');
         }
+        let readyResolved = false;
         try {
           await waitForReady(ready, r.signal);
+          readyResolved = true;
           if (r.signal.aborted) throw new Error('已取消');
           if (disposed || !bindingRef || !session) throw new Error('已取消');
           const binding = bindingRef;
@@ -478,7 +479,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           return { text: finalText, ...(model ? { model } : {}) };
         } finally {
           dispose();
-          await closeCurrent();
+          // 预热尚未完成就被取消/释放时，close 会排在尚未返回的 driver.start 后面；
+          // 此时不阻塞取消方，等进程启动返回后由串行队列继续关闭，避免取消被慢启动拖住。
+          if (readyResolved) await closeCurrent();
+          else void closeCurrent();
         }
       };
 

@@ -243,7 +243,7 @@ export function createEngineOneShot(
     : '没有可用的 Claude / API / Kiro 账号执行触发评估';
 
   return async (systemPrompt: string, userPrompt: string, signal: AbortSignal): Promise<string> => {
-    signal.throwIfAborted();
+    if (signal.aborted) throw new Error('已取消');
     let lastErr: unknown = null;
 
     for (const template of templates) {

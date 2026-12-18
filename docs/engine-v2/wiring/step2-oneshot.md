@@ -1,6 +1,6 @@
 # step2-oneshot：翻译 / 通用辅助文本改用新 Engine 会话
 
-状态：**部分完成（仅两个模块与 4 条冒烟测试已自测通过并提交；完整验收测试、性能实测、变异自证尚未完成）**。
+状态：**已完成（实现、验收测试、性能实测、变异自证、文档均已通过；未接生产调用点）**。
 本包没有改任何生产调用点，旧 `translate/*`、`mail/ai.ts`、`tabs/ai.ts`、`vault/ai.ts`、`evolve/*`、`server.ts` 等保持原样。
 
 ## 已实现
@@ -8,14 +8,15 @@
 ### `server/src/engine/host/oneshotRunner.ts`
 - `EngineRouteStep`（`backend` 放宽为 `string`，仓库未见过的引擎类型也可作为路线）、`EngineRunnerFactoryOptions`、`EngineAccountOrder`。
 - `EngineTranslateRunnerFactory extends TranslateRunnerFactory`（`create` 接受 `EngineRouteStep`，可直接注入旧 `TranslateEngine`）。
-- `createEngineRunnerFactory` / 别名 `createEngineTranslateRunnerFactory`（215 行）：
-  - `create()` 同步返回一次性的 `TranslateRunner`（`oneShot: true`，486 行），异步选号后 `openSession(..., 'oneshot')`（ephemeral、无人值守、无工具、无历史）并调用 `session.warm()`（373 行）；`ready` 在 warm 完成后 resolve。
-  - 账号选择：`candidateEngineAccounts`（72 行）仅保留 `state === 'ready'`，存在 `account.group === route.group` 的账号时优先该组，否则回退全部 ready；默认账号优先；`orderedAccountIds`（92 行）支持注入旧 `accountCandidates`/`delegateQuota` 排序（同步返回值可在 `create()` 内立刻同步确定 `accountId`）。
+- `createEngineRunnerFactory` / 别名 `createEngineTranslateRunnerFactory`（218 行）：
+  - `create()` 同步返回一次性的 `TranslateRunner`（`oneShot: true`，490 行），异步选号后 `openSession(..., 'oneshot')`（ephemeral、无人值守、无工具、无历史）并调用 `session.warm()`（372 行）；`ready` 在 warm 完成后 resolve。
+  - 账号选择：`candidateEngineAccounts`（76 行）仅保留 `state === 'ready'`；**严格按组**：路线指定 `group` 时只取 `account.group === route.group` 的账号，组里没有账号返回空（由工厂抛 `NoTranslateAccountError`），绝不回退到其他组；路线未指定 `group` 时才取全部 ready 账号。默认账号优先；`orderedAccountIds`（95 行）支持注入旧 `accountCandidates`/`delegateQuota` 排序（同步返回值可在 `create()` 内立刻同步确定 `accountId`）。
   - 缓存上一次 `engine.accounts()`，后续 `create()` 可同步选号，满足 `TranslateEngine.acquire/release` 对 `runner.accountId` 的同步读取；首候选仍可能有短暂 `accountId === undefined`（见风险）。
-  - `run()`：等待 `ready`（可被 `signal` 立即取消，抛「已取消」）；`rawMessage` 控制是否套 `translateUserMessage`；图片映射为 `{type:'image', data, mediaType}`；`runTurn` 流式转发 `onDelta`（沿用 `oneShot` 的增量/完整帧去重）；`EngineUsage` 经 `cachePointFromEngineUsage`（104 行）映射为 `CachePoint` 并回调 `onUsage`；每次运行结束自动 `dispose()` + 关闭会话，只能运行一次。
+  - `run()`：等待 `ready`（可被 `signal` 立即取消，抛「已取消」）；`rawMessage` 控制是否套 `translateUserMessage`；图片映射为 `{type:'image', data, mediaType}`；`runTurn` 流式转发 `onDelta`（沿用 `oneShot` 的增量/完整帧去重）；`EngineUsage` 经 `cachePointFromEngineUsage`（107 行）映射为 `CachePoint` 并回调 `onUsage`；每次运行结束自动 `dispose()` + 关闭会话，只能运行一次。
+    - 预热尚未完成就被父 signal 取消 / `dispose` 时（`readyResolved` 仍为 false，481-486 行），不等待 `closeCurrent()`，先立即拒绝「已取消」；启动返回后由 runtime 串行队列继续关闭，避免取消被慢 `driver.start` 拖住。
   - `exited`：监听会话 `closed`/启动失败，非主动 dispose 的退出 resolve 原因，供 `TranslateEngine` 退避重启。
-  - 图片预检 `assertImagesSupported`（155 行）：先看 `describe().capabilities` 中 `images` 是否声明且未禁用，再看 `models()` 中目标模型 `images === false`，不支持时抛明确 `UNSUPPORTED` 文案。
-- `inferAccountKind`（130 行）：按注入回调或 account/route group 推断 `subscription/api/kiro`，不按引擎类型分支。
+  - 图片预检 `assertImagesSupported`（158 行）：先看 `describe().capabilities` 中 `images` 是否声明且未禁用，再看 `models()` 中目标模型 `images === false`，不支持时抛明确 `UNSUPPORTED` 文案。
+- `inferAccountKind`（133 行）：按注入回调或 account/route group 推断 `subscription/api/kiro`，不按引擎类型分支。
 
 ### `server/src/engine/host/auxiliary.ts`
 - `runAuxiliaryText(deps, req)`（77 行）：与旧 `translate/auxiliaryText.ts` 的 `runAuxiliaryText` 同参数形状/返回形状，`AuxiliaryTextDeps`（27 行）改为 `{ registry, cwd, machine?, quota?, log?, order?, accountKind? }`，`req/result/usageInfo` 类型直接复用旧文件。
@@ -23,58 +24,110 @@
   - 失败处理：`emitted`（`onDelta` 已收到非空增量）后失败直接抛出，不再换号/换路线（173 行）；额度耗尽（`exhausted`）继续同路线下一候选（174 行）；`validate` 在 `noteSuccess` 之后执行，结果 `null`/空串换下一路线（186 行）。
   - 有图片时在每次尝试前调用 `assertImagesSupported`（116 行）。
 - `createEngineOneShot(deps, model = 'haiku', timeoutMs = 45_000, onUsage?)`（227 行）：与旧 `createClaudeOneShot` 用途等价；默认 `type='claude'` 按 `claude → api → kiro` 组尝试，`deps.routes`/`deps.groups`/`deps.type` 可指定其他引擎或路线；返回 `OneShotModelFn`（222 行）；每次尝试独立超时、失败换下一组、可回调 `onUsage`；全部无账号时抛「没有可用的 Claude / API / Kiro 账号执行触发评估」（自定义 type/routes 时为对应提示）。
+  - 入口与循环内用 `if (signal.aborted) throw new Error('已取消')`（246、308 行），与 `runAuxiliaryText` / runner 的取消文案一致。
 
-### 测试（已提交）
-- `server/src/engine/host/oneshotRunner.test.ts`：2 条冒烟测试（ephemeral 无工具、warm、一次性、systemPrompt/原文模板；`TranslateEngine` 待命预热命中 + 用后状态回到 ready）。
-- `server/src/engine/host/auxiliary.test.ts`：2 条冒烟测试（`runAuxiliaryText` 走 oneShot、显式 systemPrompt/validate 清洗/无工具；`createEngineOneShot` 非 Claude 类型 `scripted` 成功）。
-- 运行方式（已通过，4/4）：`server` 目录下 `vitest run src/engine/host/oneshotRunner.test.ts src/engine/host/auxiliary.test.ts --root F:/Cosyee-engine/server`，`COSYEE_PORT=0`、临时 `COSYEE_HOME`。
-- 类型检查：`tsc -p server/tsconfig.json --noEmit` 对本任务 4 个文件零错误；全仓 `npm run typecheck` 尚未运行，当前存在其他并行包的既有类型错误（如 `engine-host/egress-guest.ts`、若干 adapter 测试、`server/src/egress/entry/entry.ts`），与本次文件无关。
+## 账号分组结论与证据（严格按组，无 fallback）
 
-## 验收标准对照（当前）
+结论：旧生产实现就是严格按 `group` 取账号，组里没有 ready 账号时返回空并由上层沿路线链抛错，**不会**回退到其他组；新层 `candidateEngineAccounts` 已改为相同语义，并补 `eligibleAccount` 复用同一筛选（避免缓存指定账号绕过分组）。
 
-| 验收项 | 状态 | 说明 |
+旧实现证据（主线只读代码）：
+- `server/src/server.ts:851`：`translateCandidates = (r) => accountCandidates(r.group, { model: r.model })`。
+- `server/src/delegate/routes.ts:84-105`：`accountCandidates` 只从 `accountsForGroup(group)` 取账号；没有账号返回 `[]`（105 行）。
+- `server/src/server.ts:776-831`：`delegateAccountsForGroup` 按 group 严格过滤（claude/api/kiro 等分支），无匹配组返回空。
+- 各旧运行器取号失败即抛 `NoTranslateAccountError`：`translate/claudeRunner.ts:59-60`、`acpRunner.ts:153-155`、`codexRunner.ts:27-28`、`piRunner.ts:45-47`。
+- 失败后沿路线链继续、最终抛最后错误：`translate/engine.ts:355-361,431`、`translate/auxiliaryText.ts:63-73,144`。
+
+风险：新层适配器账号的 `group` 字符串与旧 route group 不完全一致（如 codex 新层为 `chatgpt`/`apiKey`，见 `adapters/codex/common/host.ts:77`；Claude 适配器为 `claude/api/kiro/wb/apiTag`，见 `adapters/claude/accounts.ts:68`；ACP 系透传 `a.group`）。生产接线必须让 `route.group` 与新层 `account.group` 对齐；旧 `route.group='codex'` 等在新层没有同名账号时会按严格语义报「没有可用的 codex 账号」（与旧语义一致，但需要接线时做映射）。
+
+## 验收测试（38 条全部通过）
+
+运行命令（`server` 目录下，`COSYEE_PORT=0`，vitest setup 已隔离临时 `COSYEE_HOME`）：
+
+```powershell
+npx vitest run src/engine/host/oneshotRunner.test.ts src/engine/host/oneshotRunner.more.test.ts `
+  src/engine/host/auxiliary.test.ts src/engine/host/auxiliary.more.test.ts `
+  src/engine/host/oneshotImages.test.ts src/engine/host/oneshotRunner.perf.test.ts `
+  --root F:/Cosyee-engine/server
+```
+
+测试文件（新增测试辅助 `server/src/engine/host/oneshotTestKit.ts`，仅用第一层契约的自定义 adapter，可统计 `open/warm/start/prompt/close`、编排延迟/失败/挂起/退出）：
+
+| 文件 | 条数 | 覆盖内容 |
 | --- | --- | --- |
-| 工厂兼容旧 `TranslateRunnerFactory`、未知引擎类型可作路线 | 部分已测 | 类型兼容；冒烟测试用 `scripted` 经 `TranslateEngine`/`createEngineOneShot` 跑通；未用独立 `unseen` adapter 测试 |
-| 待命预热命中 | 已测冒烟 | `TranslateEngine` warm 后 `translate()` 成功，用后状态回 ready；未断言底层只启动一次/warm 调用次数 |
-| 待命预热未命中（`warm:false`/并发） | 未测 | 实现由工厂 `create()+warm()` 支持 |
-| 用后补位 | 已测冒烟（间接） | 初次翻译后再次等待 `state().status === 'ready'` 再翻译成功；未统计新会话/新 warm 次数 |
-| 预热失败退避 | 未测 | 复用 `TranslateEngine` 既有退避；`runner.exited`/`ready` 失败路径实现但未覆盖 |
-| 首增量前失败换路线 / 首增量后不换路线 | 未测 | `auxiliary.ts:173` 有此判断；`TranslateEngine` 侧由 runner 的 `onDelta` 驱动 |
-| 同候选额度耗尽换号 + noteFailure/noteSuccess | 未测 | `auxiliary.ts:174` 与工厂 `exclude`/`order` 已实现；生产需注入 `order` 以让补位待命跳过额度耗尽账号 |
-| validate 清洗 | 已测冒烟 | 仅测非空清洗；无效/空串换路线未测 |
-| timeout / 取消 | 未测 | 依赖 `oneShot` 的 `timeoutMs`/signal；取消统一「已取消」 |
-| 图片支持矩阵与明确错误 | 未测 | 实现 `assertImagesSupported`；矩阵见下 |
-| 陌生引擎类型作翻译路线（扩展 adapter 测试） | 未测 | 代码不按 backend 分派，`registry.get(route.backend)` 直接取 |
-| 性能（translate→首 delta，命中/未命中各 ≥30 次，P50/P95，命中额外开销 ≤50ms） | **未测** | 未编写/运行性能测量，无数据可报 |
-| 变异自证 4 处 + sha256 前后一致 | **未完成** | 尚未改坏/恢复验证 |
-| 文档 | 已完成 | 本文件 |
+| `oneshotRunner.test.ts` | 2 | 冒烟：ephemeral 无工具、warm、一次性、systemPrompt/原文模板；`TranslateEngine` 预热命中与用后回 ready |
+| `oneshotRunner.more.test.ts` | 11 | 预热命中计数（请求时 open/warm/start=1/1/1，完成后补位=2/2/2 且新 sessionId、旧会话 closed）；`warm:false` 无预热/单临时会话/不补位；并发两请求第二路临时会话、计数 2/2/2、输出不串流；启动失败按 100ms 退避重启且 ready reject 不与 exited 双计；`exited`（crashed）状态报「引擎进程意外退出」并退避补位；TranslateEngine 首增量后失败不换路线、首增量前换 fallback 并给 onSwitch 文案；同候选额度耗尽换号（`QuotaMemory` + order 注入），断言 starts 账号序列 `['a','b','b']`、hooks 参数、耗尽记录、第二次仍用 b；等待预热时父 signal 取消立即抛「已取消」且 0 prompt；usage 映射（忽略 subagent、main 映射字段与 `accountKind:'api'`、onUsage 抛错不影响结果）；分组严格（单元 + 工厂 create 报「没有可用的 api 账号」且 0 open） |
+| `auxiliary.test.ts` | 2 | 冒烟：`runAuxiliaryText` oneShot/systemPrompt/validate/无工具；`createEngineOneShot` 非 Claude 类型 |
+| `auxiliary.more.test.ts` | 11 | 首增量前失败切 fallback；首个非空增量后失败不换路线、fallback 0 prompt；`validate` 返回 null/空串/缺省空白换下一路线且主路线只试一次；validate 正常清洗/trim；同候选额度耗尽 `noteFailure` 非 null 换 b 且 `noteSuccess(b)`、prompts `[a,b]`；非额度错误不换号；超时（30ms/200ms）抛「辅助请求超时」，带 fallback 时超时后换下一路线成功；父 signal 预先取消 0 open/0 prompt、运行中取消抛「已取消」；usage 映射与 onUsage 抛错；未知引擎 `unseen` 跑通 factory / `runAuxiliaryText` / `createEngineOneShot`（含 onUsage、预取消 0 新会话）；分组严格报「没有可用的 api 账号」且 0 open |
+| `oneshotImages.test.ts` | 11 | 7 个真实适配器（claude/codex/agy/pi/codebuddy/dsh/kirocli）静态能力声明与 `assertImagesSupported` 一致：有 `images` 时模型开启通过、模型 `images:false` 拒绝（显式模型与默认模型）、无 `images` 拒绝并给引擎文案；disabledReason 文案；`models()` 抛错交 openSession；`runAuxiliaryText` 与 runner 把图片映射为 `[{type:'text'...},{type:'image',data,mediaType}]`；模型 `images:false` 在发送前拒绝（辅助 0 open/0 prompt，runner prompt=0）；未声明 images 的引擎 0 open |
+| `oneshotRunner.perf.test.ts` | 1 | 性能实测与断言（见下表） |
 
-## 图片支持矩阵（按适配器代码核对；自动矩阵测试尚未写）
+类型检查：`npx tsc -p F:/Cosyee-engine/server/tsconfig.json --noEmit` 本包所有文件（含新测试与 helper）零错误；本次运行该命令整体无输出（退出码 0）。
+
+## 性能实测
+
+方法：`createMockFixture`（`type='scripted'`，账号 `first`，路线无 group），每轮一个剧本 `[{kind:'text',text:'译文'},{kind:'end'}]`；用 `performance.now()` 从调用 `engine.translate()` / 直接 `oneShot()` 前开始，到第一个非空 `onDelta` 收到为止；每场景 40 次（≥30）；P50/P95 用 nearest-rank `sorted[ceil(p*n)-1]`。预热命中场景先等 `TranslateEngine.state().status === 'ready'`，每轮完成后再等 ready 补位；未命中场景 `warm:false` 每次临时会话；基线用同一 fixture 直接调用 `oneShot(registry, { cwd, systemPrompt: translateSystemPromptHot(), content:[{type:'text', text: translateUserMessage('zh','原文')}], routes:[{type, accountId:'first', model:'small'}], onDelta })`。
+
+最近一次运行（单位 ms）：
+
+| 场景 | N | min | P50 | P95 | max | mean |
+| --- | --- | --- | --- | --- | --- | --- |
+| 基线直接 `oneShot` | 40 | 0.133 | 0.177 | 0.468 | 4.128 | 0.310 |
+| 预热命中（`warm:true` 待命） | 40 | 0.212 | 0.312 | 1.034 | 1.995 | 0.433 |
+| 未命中（`warm:false` 临时会话） | 40 | 0.442 | 0.547 | 2.431 | 48.899 | 2.780 |
+
+- 命中相对基线额外开销：P50 = **+0.135ms**，P95 = **+0.566ms**（≤50ms 目标通过）。前一次完整运行同口径为 P50 +0.196ms / P95 -0.292ms（命中 P50 0.381 / P95 0.714，基线 P50 0.185 / P95 1.006，未命中 P50 0.488 / P95 0.623），两次均远低于 50ms。未命中场景本轮有一个 48.899ms 的单次离群值（P95 仍为 2.431ms），之前运行未复现，推测为测试进程的 OS 调度/GC 抖动，不作为预热路径指标。
+- 环境：Node v24.22.3，win32 x64，16 CPU，空闲内存 82.53GB / 总内存 127.89GB；`os.loadavg()` 在 Windows 固定为 `[0,0,0]`（仅供参考）。测量期间只运行本 vitest 进程，无网络/真实 CLI。
+- 结论：mock 引擎下 warm 命中省掉 open + warm(driver.start) 的路径达到预期，首增量没有额外同步开销；真实进程启动是否命中主要取决于 driver.start 的耗时（未用真实 CLI 实测，见风险）。
+
+## 变异自证（5 处，全部改坏→对应测试失败→恢复→sha256 一致）
+
+基线 sha256：
+- `server/src/engine/host/oneshotRunner.ts`：`B7FB58E7998A773E59AA10B0054BAF871F25C26509ADAEDE793EF9E9FA573A39`
+- `server/src/engine/host/auxiliary.ts`：`A7BF6AD5E1B2B2271D6F12A155E7F4CE0E688F5F6F6C5E665948595F5DA751B0`
+
+| # | 变异 | 相关测试（失败） | 失败证据 | 恢复后 sha256 |
+| --- | --- | --- | --- | --- |
+| 1 | `oneshotRunner.ts:490` `oneShot: true` → `false` | `oneshotRunner.more.test.ts` -t「预热命中」 | 期望计数 open/warm/start=2/2/2，实际 1/1/1（不补位） | 与基线一致（`B7FB…3A39`） |
+| 2 | `auxiliary.ts:173` 删除 `if (emitted) throw e;` | `auxiliary.more.test.ts` -t「首个非空增量后失败」 | 期望 reject「中途挂了」，实际返回 fallback 结果「备用」 | 与基线一致（`A7BF…51B0`） |
+| 3 | `auxiliary.ts:174` `continue` → `break` | `auxiliary.more.test.ts` -t「同候选额度用尽」 | 期望换到 b 成功，实际抛 `EngineFault: quota exceeded` | 与基线一致（`A7BF…51B0`） |
+| 4 | `auxiliary.ts:186` 跳过 validate，改为 `const cleaned = rawText.trim();` | `auxiliary.more.test.ts` -t「validate 返回」 | 期望 `备用-好`，实际返回 `RAW` | 与基线一致（`A7BF…51B0`） |
+| 5 | `oneshotRunner.ts:78` 恢复旧回退（matched 为空取全部 ready） | `oneshotRunner.more.test.ts` -t「分组严格」 | `candidateEngineAccounts({group:'api'})` 期望 `[]`，实际返回 claude 组账号 `sub` | 与基线一致（`B7FB…3A39`） |
+
+每次均在恢复后重新校验了文件 sha256 与改前完全相等；最终工作树文件即上述基线内容。
+
+## 本次修复的问题
+
+1. **严格分组**：`candidateEngineAccounts` 去掉「组内无账号回退全部 ready」，`eligibleAccount` 也复用同一筛选，与旧 `accountCandidates`/`delegateAccountsForGroup` 语义一致。
+2. **取消文案统一**：`createEngineOneShot` 入口的 `signal.throwIfAborted()`（DOMException）改为 `if (signal.aborted) throw new Error('已取消')`，与同文件循环内、`runAuxiliaryText`、runner 一致。
+3. **慢启动时等待预热的取消不再被关闭流程阻塞**：runner `run()` 的 `finally` 原先总是 `await closeCurrent()`，而 `EngineSession.close()` 串行排在未完成的 `warm()`/`driver.start` 之后；父 signal 取消等待预热会一直卡到 driver.start 返回。现在若 `ready` 尚未 resolve（`readyResolved === false`）则不等待关闭（关闭仍在后台串行完成），立即抛「已取消」。正常请求完成/已就绪后仍等待关闭，保证一次性会话释放。
+4. **既有测试适配严格分组与类型**：mock fixture 账号无 `group`，原有测试路线去掉不存在的 `group`；`f.lastRequest()` 按类型 `await`。
+
+## 图片支持矩阵（已由 `oneshotImages.test.ts` 自动覆盖）
 
 | 引擎 | 引擎 capability | 更细校验/实现 | 本包行为 |
 | --- | --- | --- | --- |
 | claude | `images`（`adapters/claude/index.ts:19`） | 模型 `images:false` 时 `resources.userFrame` 抛 `UNSUPPORTED 当前模型不支持图片`；mime 仅 png/jpeg/gif/webp、base64 ≤7,000,000 字符、`INVALID_ARGUMENT` | 有图片先预检 capability + 模型 `images===false`，否则交给适配器 |
-| codex | `images`（`adapters/codex/common/host.ts:117`） | 模型 `images===false` 抛 `UNSUPPORTED 模型不接受图片`；mime png/jpeg/gif/webp、≤20 MiB、否则 `UNSUPPORTED/INVALID_ARGUMENT` | 同上 |
+| codex | `images`（`adapters/codex/common/host.ts:123`） | 模型 `images===false` 抛 `UNSUPPORTED 模型不接受图片`；mime png/jpeg/gif/webp、≤20 MiB、否则 `UNSUPPORTED/INVALID_ARGUMENT` | 同上 |
 | agy | `images`（复用 codex common host） | `agy/protocol.ts` 用 `imageBlock`（mime/≤20 MiB 校验）；未发现模型级 `images===false` 拒绝 | 预检 capability；模型 `images===false` 时由本包预检拒绝；其余交给适配器 |
 | pi | `images`（`adapters/pi/index.ts:10`） | 格式 png/jpeg/gif/webp、data/path、总字节 ≤16 MiB；`models()` 给出 `images` 标记但 driver prompt 未按 `images===false` 拒绝 | 本包预检模型 `images===false` 补上拒绝；其余交给适配器 |
 | codebuddy | 无 `images`（`adapters/codebuddy/index.ts:11`） | ACP driver 收到 image 抛 `UNSUPPORTED 未确认该 CLI 的图片能力`；runtime `submit` 对无 capability 抛通用不支持 | 本包 `assertImagesSupported` 在 open 前返回明确文案「引擎「…」不支持图片输入」 |
 | dsh | 无 `images`（`adapters/dsh/index.ts:6`） | 同上 | 同上 |
 | kirocli | 无 `images`（`adapters/kirocli/index.ts:23`） | 同上 | 同上 |
-| 未知/新引擎 | 读 `describe().capabilities` 的 `images` 声明与 `disabledReason` | 模型 `images===false` 经 `models()` 拒绝 | 通用判断，不按引擎名分支 |
+| 未知/新引擎 | 读 `describe().capabilities` 的 `images` 声明与 `disabledReason` | 模型 `images===false` 经 `models()` 拒绝；`models()` 抛错暂放行交给 openSession 报更准确错误 | 通用判断，不按引擎名分支 |
 
-注意：`assertImagesSupported` 仅在请求含图片时调用 `engine.describe()` 与 `engine.models()`；真实引擎的 `describe()`/`models()` 可能触发探测 CLI（ACP 的 `models()` 会起临时会话），后续接线时需评估这层开销或缓存。
+注意：`assertImagesSupported` 仅在请求含图片时调用 `engine.describe()` 与 `engine.models()`；真实引擎（尤其 ACP 系）的 `describe()`/`models()` 可能触发 CLI 探测或临时会话，接线时需评估开销或缓存。
 
 ## 切换调用点清单（本次均未修改）
 
 - 翻译运行器工厂：
   - `server/src/server.ts:850` `translateCwd`；`:878-889` `makeTextFactory`（旧 `routeFactory` 按 backend 分派）；`:892-898` `TranslateEngine` 注入 `factory`；`:906` `titleTextFactory`。
-  - 切换：用 `createEngineRunnerFactory({ registry, cwd: translateCwd, order })` 取代 `makeTextFactory`（翻译/标题/mail 可共用一个工厂或按 cwd 分）；`TranslateEngine` 的 `quota: delegateQuota`、`accountLabel` 保持不变；`order` 需注入 `accountCandidates`/`delegateQuota` 排序（见下风险）。
+  - 切换：用 `createEngineRunnerFactory({ registry, cwd: translateCwd, order })` 取代 `makeTextFactory`（翻译/标题/mail 可共用一个工厂或按 cwd 分）；`TranslateEngine` 的 `quota: delegateQuota`、`accountLabel` 保持不变；`order` 需注入 `accountCandidates`/`delegateQuota` 排序（见风险）。
 - 通用辅助文本 `runAuxiliaryText`：
   - `server/src/server.ts:130` import；`:966-967`（自动标题）；`:1793-1794`（keep-login 规则）。旧 `translate/auxiliaryText.ts`。
   - 切换：改从新 `host/auxiliary.ts` 导入同名 `runAuxiliaryText`，deps 从 `{factory: titleTextFactory, quota: delegateQuota}` 改为 `{registry, cwd: translateCwd, quota: delegateQuota, accountKind?}`。
 - `createClaudeOneShot` → `createEngineOneShot`：
   - `server/src/evolve/triggerEval.ts:6` import old `createClaudeRunner`；`:96-148` `createClaudeOneShot`（`claude→api→kiro`，`rawMessage`）。
-  - `server/src/server.ts:163` import；`:859`（`'sonnet'`,120000，conflictScan）；`:860`（`'haiku'`，oneShotModel）。
+  - `server/src/server.ts:163` import；`:859`（`'sonnet'`,120000，conflictScan）；`:860`（`'haiku'`, oneShotModel）。
   - `server/src/mail/ai.ts:7` import；`:502`（`'haiku'`, `MAIL_AI_TIMEOUT_MS`, onUsage）。
   - `server/src/tabs/ai.ts:3` import；`:73`（`'haiku'`,60000）。
   - `server/src/vault/ai.ts:3` import；`:266`（`'haiku'`,60000）。
@@ -87,27 +140,14 @@
   - 这些调用点仍依赖旧工厂接口与 `NoTranslateAccountError`；新工厂的 `create` 选号异步，首次调用可能同步暴露不了 `accountId`（见风险），建议后续统一改走新 `runAuxiliaryText` 的显式账号循环或给 mail/tabs/vault 增加异步候选接口后再切换。
 - `evolve/*`：`server/src/evolve/triggerEval.ts` 的 `createClaudeOneShot` 可保留旧实现，调用方逐步替换为 `createEngineOneShot`；本次未改。
 
-## 剩余工作（给下一位开发）
+## 残余风险与接线注意事项
 
-1. **补齐验收测试**（在 `oneshotRunner.test.ts` / `auxiliary.test.ts` 中继续加）：
-   - 预热：统计真实 start/warm 次数验证预热命中（不再 open/warm）、`warm:false` 未命中、并发临时运行器、用后补位新会话、启动失败/`exited` 退避重试（可参考 `translate.test.ts:390-430` 的 fake timers 写法，或真实短 backoff）；核对 `runner.ready` 失败/`exited` 期间不重复触发 `onStandbyFailed`。
-   - 首增量：`TranslateEngine` 下首候选先 `text` 后 `fail` 不换路线（且 `auxiliary.ts:173` 首增量后直接抛出）；首增量前失败换路线。
-   - 额度：`auxiliary.ts:174` 同候选 `noteFailure` 返回非 null 换下一账号并最终 `noteSuccess`；`TranslateEngine` 侧配合注入 `order`（如用 `QuotaMemory.check` 模拟 `accountCandidates`）验证换号与补位待命跳过耗尽账号。
-   - timeout（`timeoutMs` 触发 `TIMEOUT`；带 fallback 时是否继续下一路线的预期需先定）、父 signal 取消（等待预热期间取消立即抛「已取消」且不发 prompt）。
-   - `validate` 返回 null/空串换下一路线、`onUsage` 回调字段（`EngineUsage`→`CachePoint`: turn=0、rate、input/create/read/output/model/create1h/at/estimated，scope 非 main 忽略）与异常不影响主流程。
-   - 独立 `unseen` adapter（参考 `consumers/unseen.test.ts:34-130`）跑工厂/auxiliary/`createEngineOneShot`，证明无 backend 分支。
-   - 图片矩阵自动化：table 覆盖 claude/codex/agy/pi/codebuddy/dsh/kirocli + 未知引擎，断言 `assertImagesSupported` 明确文案与真实适配器声明能力一致；补充模型 `images:false` 用例与 `image` content 实际送到 driver 的消息形状。
-2. **性能实测**：写临时/独立脚本（不提交或作为 `.perf.test.ts`）用 `createMockFixture`，计时 `performance.now()` 从调用 `engine.translate()` 到首个非空 `onDelta`；场景：预热命中（`warm:true`，等待 `state().status==='ready'` 后测量）、未命中（`warm:false` 或并发临时运行器），各 ≥30 次；基线用同 fixture 直接 `oneShot` 一次请求到首 delta；报 P50/P95、次数、机器负载、计时方法；目标：命中相对 mock 基线额外开销 ≤50ms。结果回填本文件与最终报告。
-3. **变异自证 4 处**（每次改坏→对应测试失败→恢复→`sha256` 前后一致；保留记录写入报告/文档）：
-   - 预热补位：`oneshotRunner.ts:486` `oneShot: true` 改 `false`（或去掉 `await session.warm()` 373 行），验证补位/预热测试失败。
-   - 首增量后不换路：`auxiliary.ts:173` 删除 `if (emitted) throw e;`，验证 fallback 被误触发测试失败。
-   - 额度换号：`auxiliary.ts:174` `continue` 改 `break`（或去掉 `exhausted` 判断），验证换号测试失败。
-   - validate：`auxiliary.ts:186` 改为跳过 `req.validate` 直接 `rawText.trim()`（或放宽空串判断），验证清洗/无效换路线测试失败。
-4. **文档与提交**：产出完整性能/测试/切换数据后更新本文件；全仓 `npm run typecheck`（需先处理其他并行包现有错误或确认本包零错误）并只提交自有文件。
-5. **生产接线注意点/风险**：
-   - `order` 必须接 `accountCandidates`（同旧 `server.ts` 的 `translateCandidates`）并把 `delegateQuota.check` 排后的账号顺序传入；否则 `TranslateEngine.release` 重建待命时默认顺序可能又选中刚额度耗尽的账号，`acquire` 的 `tried` 同步 `accountId` 检查也可能在首次异步选号未完成时失效（当前实现靠 accounts 缓存缓解第二次及以后；首个 runner 在 accounts 返回前 `accountId` 为 undefined）。
-   - 账号分组严格性：`candidateEngineAccounts` 只有在存在 `account.group === route.group` 时才按组筛选，否则回退全部 ready。codex/agy 新层 account.group 可能是 `chatgpt`/`apiKey`（`codex/common/host.ts:73`）而 route.group 是 `codex`/`agy`，Claude 选择 `api` 组但无 api 账号时也可能错误回退到订阅账号；生产接线若要求严格匹配，需要在调用前校验或给工厂增加显式选号器/显式 `order`（建议后续扩展 `selectAccounts` 钩子而非在模块里写引擎名分支）。
-   - ACP 的 `engine.models()` 会起临时会话探测模型，已在 `engine.open` 中存在；本包图片预检又额外调用 `describe()/models()`，图片请求需关注开销。
-   - 工厂 `create` 选号异步：`ready` 才保证 `accountId` 已确定；mail/tabs/vault 现有同步读取 `runner.accountId` 的循环首次调用可能拿不到账号，切到本包前应改走辅助模块的显式候选循环或先预热一次 accounts 缓存。
-   - 本次未运行真实 CLI/账号，未验证真实适配器 warm 进程行为；只有 mock 引擎冒烟。
-   - 未修改 docs/hello（任务限定文件范围且本包尚未接生产）。
+1. **`order` 必须同步注入额度排序**：`TranslateEngine.release` 重建待命时按 `order` 选号；必须把旧 `accountCandidates`/`delegateQuota.check` 的排序传进来（测试中已用 `QuotaMemory` + 同步 `order` 验证：换号后 starts 为 `a,b,b` 且第二次仍用 b）。不注入时默认顺序会在 `a` 额度耗尽后再次选中 `a`（补位待命留 `a`、本次临时 runner 才选 `b`）。`order` 若返回 Promise，`create()` 内无法同步确定首个 `accountId`，`TranslateEngine.acquire` 对排除账号的同步检查可能失效；建议生产接线保持同步 `order`。
+2. **异步首候选 `accountId`**：工厂首个 runner 在 `engine.accounts()` 返回前 `runner.accountId` 为 `undefined`（后续靠缓存同步）；mail/tabs/vault 现有循环同步读取 `runner.accountId`，切换前需改走显式候选循环或先预热一次 accounts 缓存。
+3. **新层 group 命名差异**：见前文分组结论；严格按组后，若 route.group 与新层 account.group 不一致会直接报无可用账号，接线时需对齐（或注入显式排序/选号器）。
+4. **慢启动时取消的边界**：
+   - `oneshotRunner` 的翻译路径已修复为立即拒绝（不等待关闭）；
+   - `runAuxiliaryText` / `createEngineOneShot` 走 `consumers/oneshot.ts`（不在本包可改范围），其 `finally` 的 `await binding.session.close()` 会排在未完成的 `warm/start` 之后；`runTurn` 的 `await session.send(message)` 在 runtime `driver.start` 慢时也不会立即响应 abort。因此辅助路径在 driver 启动挂起时取消/超时可能要等 start 返回或 runtime 支持可取消启动后才返回；正常启动后取消/超时已测通过。建议后续在 runtime/session 或 oneShot consumer 层补可取消启动。
+5. **超时与 fallback 语义**：`timeoutMs` 超时抛 `TIMEOUT 辅助请求超时`；若尚未输出任何增量，`runAuxiliaryText` 会像其他失败一样继续尝试后续路线（已测 fallback 成功），与旧辅助文本沿路线链继续的语义一致；全部超时则抛最后错误。
+6. **图片预检探测开销**：每次带图尝试调用 `describe()` + `models()`（ACP 可能额外起临时会话）；生产图片高频场景建议缓存 `describe()`/`models()` 结果或下沉到账号路由层。
+7. **未测项**：未跑真实 CLI / 真实账号 / 网络；测试只用自定义契约 adapter 与 `createMockFixture`，真实适配器只静态读取能力声明并与 `assertImagesSupported` 联测（不启动 CLI），因此真实 warm 进程行为、真实进程启动耗时与真实参数校验仍待接生产后验证。未修改 `docs/hello`（任务范围限制）。
