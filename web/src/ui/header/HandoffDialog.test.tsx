@@ -141,6 +141,27 @@ describe('HandoffDialog', () => {
     expect(dlg().textContent).toContain(HANDOFF_RUNNING_HINT);
   });
 
+  it.each([true, false])('有委派时提示收尾和时限，双击仅提交一次（主轮执行中=%s）', (running) => {
+    const onConfirm = vi.fn(() => new Promise<void>(() => {}));
+    mount({ running, delegatesRunning: 3, onConfirm });
+    expect(dlg().textContent).toContain('将请 3 个子代理先收尾，最多等待 2 分钟');
+    expect(dlg().textContent).toContain('收尾消息无法撤回');
+    expect(dlg().textContent).not.toContain(HANDOFF_RUNNING_HINT);
+    const submit = btn('交给新会话');
+    expect(submit.disabled).toBe(false);
+    act(() => { submit.click(); submit.click(); });
+    expect(onConfirm).toHaveBeenCalledOnce();
+    expect(submit.disabled).toBe(true);
+  });
+
+  it('仅保存设置不受收尾、执行或其他后台工作影响', async () => {
+    const { onConfirm } = mount({ mode: 'settings', running: true, delegatesRunning: 2, blocker: 'background' });
+    expect(dlg().querySelector('.cz-handoff__running')).toBeNull();
+    expect(btn('保存').disabled).toBe(false);
+    await click(btn('保存'));
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
   it('提交：回调收到两组生效值（换账号后模型取该账号默认）', async () => {
     const onConfirm = vi.fn();
     mount({ onConfirm });
@@ -185,12 +206,20 @@ describe('HandoffDialog', () => {
     });
   });
 
-  it('提交失败：错误显示在框内，不关闭', async () => {
+  it('提交失败：错误显示在框内，保留选择并可重试', async () => {
     const onClose = vi.fn();
-    mount({ onConfirm: () => Promise.reject(new Error('会话正在执行，停下后再交接')), onClose });
+    const onConfirm = vi.fn().mockRejectedValueOnce(new Error(HANDOFF_RUNNING_HINT)).mockResolvedValueOnce(undefined);
+    mount({ onConfirm, onClose });
+    await pickSelect(trig('新会话用账号'), 'b');
     await click(btn('交给新会话'));
-    expect(dlg().textContent).toContain('会话正在执行，停下后再交接');
+    expect(dlg().textContent).toContain(HANDOFF_RUNNING_HINT);
     expect(onClose).not.toHaveBeenCalled();
+    expect(btn('交给新会话').disabled).toBe(false);
+    expect(sel('新会话用账号').value).toBe('b');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+    expect(onConfirm.mock.calls[1]).toEqual(onConfirm.mock.calls[0]);
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it('下拉打开时按 Esc 只关下拉，再按 Esc 才关弹窗', async () => {

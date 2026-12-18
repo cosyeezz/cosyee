@@ -13,13 +13,13 @@ import {
 } from '../../claude/runner.js';
 import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
 import { type PromptStore, sanitizeQuestions } from '../../claude/promptStore.js';
-import type { QueueStore } from '../../claude/queueStore.js';
+import type { QueuedMessageHeldReason, QueueStore } from '../../claude/queueStore.js';
 import type { DecisionStore } from '../../claude/decisionStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from '../../claude/startInputs.js';
 
 const EVENT_BUFFER_MAX = 100_000;
 type Json = Record<string, unknown>;
-type Item = QueueItem & { source?: CosyeeUserEvent['source'] };
+type Item = QueueItem & { held?: QueuedMessageHeldReason; source?: CosyeeUserEvent['source'] };
 
 export interface Delivery {
   id: string;
@@ -346,7 +346,7 @@ export class EngineCore {
     return this.queue.map(({ source: _source, ...q }) => q);
   }
 
-  private setQueue(items: Array<QueueItem & { source?: CosyeeUserEvent['source'] }>): void {
+  private setQueue(items: Item[]): void {
     if (items.length === 0 && this.queue.length === 0) return;
     this.queue = items;
     this.hooks.onQueue?.(this.queueItems());
@@ -354,7 +354,7 @@ export class EngineCore {
   }
 
   /** 按 id 去重插入或更新一条内存队列项 */
-  private upsertQueueItem(item: QueueItem & { source?: CosyeeUserEvent['source'] }): void {
+  private upsertQueueItem(item: Item): void {
     const idx = this.queue.findIndex((q) => q.id === item.id);
     if (idx >= 0) {
       const next = this.queue.slice();
@@ -366,7 +366,7 @@ export class EngineCore {
   }
 
   /** 把一条消息移出排队列表（已开始 / 已完成 / 被取消 / 被拒绝）；返回被移出的记录 */
-  private takeQueued(id: string): (QueueItem & { source?: CosyeeUserEvent['source'] }) | undefined {
+  private takeQueued(id: string): Item | undefined {
     const i = this.queue.findIndex((q) => q.id === id);
     if (i < 0) return undefined;
     const item = this.queue[i]!;
@@ -895,8 +895,8 @@ export class EngineCore {
     if (this.limbo) this.resume();
   }
 
-  waitingDetail(): WaitingDetail | null {
-    if (!this.limbo) return null;
+  waitingDetail(includeActive = false): WaitingDetail | null {
+    if (!this.limbo && !includeActive) return null;
     const queued = this.queue.filter(q => !q.held).length + this.injected.size;
     return { delegates: this.delegates, awaited: this.awaited, queued };
   }

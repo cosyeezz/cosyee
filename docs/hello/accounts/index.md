@@ -1,7 +1,7 @@
 - 会话侧栏换号、临时绑定恢复 → session-switch.md
 - 引擎账号与 Codex 强度 → engine.md
 - 额度接口、压缩后继续执行、重启恢复 → quota.md
-- 交接、额度到点动作 → handoff.md
+- 交给新会话、子代理收尾与取消、交接暂存、额度到点动作 → handoff.md
 - MCP 同步 → mcp-sync.md
 - 账户菜单与授权 → account-menu.md
 - 额度看板、续期 → quota-panel.md

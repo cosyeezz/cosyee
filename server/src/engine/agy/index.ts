@@ -393,6 +393,12 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.finishIfQuiet(turn);
   }
 
+  /** 交接不能等下一次轮询。仅刷新由委派产生的计数，保留其他后台任务。 */
+  settleWaiting(): void {
+    const waiting = this.waitingDetail(true);
+    if (waiting?.delegates && !waiting.queued && waiting.awaited === waiting.delegates) this.syncJobs();
+  }
+
   private syncJobs() {
     const active = this.jobs.list().filter(j => ['running', 'resuming', 'paused'].includes(j.state) && j.background);
     this.setBackground(active.length, active.length);

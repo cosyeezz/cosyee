@@ -2,6 +2,6 @@
 - 进程池回收、看门狗、后端接入、模型报错、KiroCLI 与各后端 usage 口径 → backends.md
 - agy 模型未就绪重载、AcpPool、委派守卫、hook 顺序 → agy.md
 - 委派自动压缩、阈值、交接续接、失败处理 → compact.md
-- 追加消息：steer/queue 浮层气泡、续接 → send-display.md
+- 追加消息、steer/queue 浮层气泡、交接安全收尾、续接 → send-display.md
 - 额度、远端重连、路线、指定账号 account_id、并发、换号、回退、账号失效、Codex 强度 → routes.md
 - DeepSeek Harness Node 运行时、engines 版本筛选、专用运行时路径 → backends.md

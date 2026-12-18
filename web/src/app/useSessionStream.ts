@@ -2,7 +2,7 @@
 // 时序：先挂监听再 subscribe（后端先发 status，若本轮未结束再发 replay），同时拉历史；
 // 历史回来之前收到的 event / replay / status 先排队，历史载入后按顺序应用，避免与历史重复或丢失。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AppliedSettings, ContextUsage, DelegateJobInfo, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ContextUsage, DelegateJobInfo, HandoffProgress, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { setBrowserCards } from '../core/browserCards';
 import { setVaultCards } from '../core/vaultCards';
 import { api, socket } from '../core/api';
@@ -31,6 +31,8 @@ export interface SessionView {
   waiting: WaitingDetail | null;
   /** 会话因错误停止与自动重试的状态（后端推送；没有记录为 null） */
   stop: StopInfo | null;
+  /** 原会话交接进度，订阅 / 重连时由服务端补发完整快照 */
+  handoff?: HandoffProgress | null;
   /** 单会话账号切换状态（后端 account-switch 事件推送；done / cancelled 后清空） */
   accountSwitch?: {
     state: 'waiting' | 'done' | 'failed' | 'cancelled';
@@ -135,6 +137,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       delegatesKnown: false,
       waiting: null,
       stop: null,
+      handoff: null,
       accountSwitch: null,
       replies: {},
       translations: {},
@@ -193,6 +196,9 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           break;
         case 'stop':
           cur.stop = m.info;
+          break;
+        case 'handoff':
+          cur.handoff = m.info;
           break;
         case 'account-switch':
           if (m.state === 'done' || m.state === 'cancelled') {

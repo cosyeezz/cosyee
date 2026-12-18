@@ -714,6 +714,8 @@ export class Runner implements MainEngine {
    * 但 onResult 要把它当作“还有待执行的消息”，免得 result 后状态闪成 idle。
    */
   private injected = new Set<string>();
+  /** 空闲注入后到 CLI 真正开轮之间仍显示 idle，交接和进程重建必须避开这段时间。 */
+  private idleInjected = new Set<string>();
 
   /** delegate 的进程内 MCP 服务（只要有任意可用委派后端且 delegate 未被停用就在启动时注册，以便运行中切换立即生效） */
   private mcp: CosyeeMcp | null = null;
@@ -941,6 +943,7 @@ export class Runner implements MainEngine {
       this._status === 'idle' &&
       this.queue.length === 0 &&
       this.injected.size === 0 &&
+      this.idleInjected.size === 0 &&
       this.prompts.length === 0 &&
       this.tasks.size === 0
     );
@@ -1511,7 +1514,10 @@ export class Runner implements MainEngine {
         if (this.pendingWrites.get(uuid) === token) this.pendingWrites.delete(uuid);
         if (priority) this.stdinWritten.add(uuid);
       })
-      .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 发送失败:`, e instanceof Error ? e.message : e))
+      .catch((e) => {
+        this.idleInjected.delete(uuid);
+        console.warn(`[runner ${this.sessionId.slice(0, 8)}] 发送失败:`, e instanceof Error ? e.message : e);
+      })
       .finally(() => {
         if (this.pendingWrites.get(uuid) === token) this.pendingWrites.delete(uuid);
       });
@@ -1535,6 +1541,7 @@ export class Runner implements MainEngine {
       this.beginTurn();
       this.queueWrite(text, config, uuid);
     } else if (this._status === 'idle') {
+      this.idleInjected.add(uuid);
       this.queueWrite(text, config, uuid);
       // CLI 若没有因此开轮，进程不能永远悬着：补一个空闲回收（开轮时会 clearIdle）
       this.armIdle(this.timings.idleMs);
@@ -1570,12 +1577,14 @@ export class Runner implements MainEngine {
   }
 
   private dropInjected(id: string): void {
+    this.idleInjected.delete(id);
     if (!this.takeInjected(id)) return;
     if (this.limbo && this.canFinishLimbo()) this.finishTurn();
     else if (this.limbo) this.emitWaiting();
   }
 
   private beginTurn(): void {
+    this.idleInjected.clear();
     this.turnSeq++;
     this.buffer = [];
     this.interrupting = false;
@@ -2867,17 +2876,21 @@ export class Runner implements MainEngine {
     return n;
   }
 
-  /** 当前在 limbo 等后台时的明细；非 limbo 返回 null */
-  waitingDetail(): WaitingDetail | null {
-    if (!this.limbo) return null;
+  /** 默认只返回 limbo 明细；交接检查时额外读取执行中、空闲注入中的状态。 */
+  waitingDetail(includeActive = false): WaitingDetail | null {
+    if (!this.limbo && !includeActive) return null;
     const src = this.delegateJobs ?? this.localJobs;
     const delegates =
       typeof src?.list === 'function'
         ? src.list().filter((j) => (j.state === 'running' || j.state === 'resuming') && j.background).length
         : src?.hasBackground?.() ? 1 : 0;
     const awaited = this.awaitedTaskCount();
-    const queued = this.queue.filter((q) => !q.held).length + this.injected.size;
+    const queued = this.queue.filter((q) => !q.held).length + this.injected.size + this.idleInjected.size;
     return { delegates, awaited, queued };
+  }
+
+  settleWaiting(): void {
+    if (this.limbo && this.canFinishLimbo()) this.finishTurn();
   }
 
   private emitWaiting(): void {
@@ -3238,6 +3251,7 @@ export class Runner implements MainEngine {
     this.control.rejectAll('claude 进程已退出');
     this.setQueue([]); // 进程没了，排队的消息也没了
     this.injected.clear();
+    this.idleInjected.clear();
     this.tasks.clear();
     this.toolUses.clear();
     this.activeToolUses.clear();

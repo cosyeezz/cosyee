@@ -1430,9 +1430,13 @@ describe('inject（委派任务完成通知）', () => {
     r.handleMessage(echo(fs_[0]!.uuid));
     expect(users(log.events)).toEqual([]);
     expect(r.status).toBe('idle');
+    expect(r.waitingDetail()).toBeNull();
+    expect(r.waitingDetail(true)?.queued).toBe(1);
+    expect(r.canReset()).toBe(false);
     // CLI 因此开了一轮
     r.handleMessage(init);
     expect(r.status).toBe('running');
+    expect(r.waitingDetail(true)?.queued).toBe(0);
     r.handleMessage(asst);
     expect(r.snapshot().events).toHaveLength(2);
     r.handleMessage(result);
@@ -1548,6 +1552,23 @@ describe('inject（委派任务完成通知）', () => {
 });
 
 describe('等后台委派：整轮保持进行中，完成通知续轮后只收尾一次', () => {
+  it('交接只主动结束已收 result 且最后一个委派已结束的等待轮', () => {
+    const { r, anyR, log } = make();
+    let bg = true;
+    anyR.delegateJobs = { hasBackground: () => bg };
+    r.handleMessage(init);
+    r.settleWaiting();
+    expect(log.turnEnds).toBe(0);
+    r.handleMessage(result);
+    r.settleWaiting();
+    expect(r.status).toBe('running');
+    bg = false;
+    r.settleWaiting();
+    r.settleWaiting();
+    expect(r.status).toBe('idle');
+    expect(log.turnEnds).toBe(1);
+  });
+
   const frames = (writes: Json[]) => writes.filter((w) => w.type === 'user');
   const text = (w: Json) => w.message.content[0].text;
   it('result 时有后台委派：不回 idle；委派一直在跑就一直等（不受 limbo 超时影响）', () => {

@@ -1,7 +1,7 @@
 // 「交给新会话」确认框：先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再交给「新会话用」的账号 / 模型继续。
 // 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
 // 「新会话用」可切换引擎类型（Claude / Agy / Pi / Codex），账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
-// 会话正在执行时不能交接（主按钮灰掉并提示），目标类型没有可用账号时也不能交接，错误显示在框内。
+// 有活跃委派时可先请求收尾；其它阻塞原因和提交错误显示在框内。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
@@ -59,8 +59,12 @@ export interface HandoffDialogProps {
   defaults: SessionConfig;
   /** 选中某账号时调用（让调用方去读该账号的模型列表） */
   onNeedModels?: (account: string) => void;
-  /** 会话正在执行：不能交接（settings 模式不受限） */
+  /** 主轮执行中且没有活跃委派时不能交接（settings 模式不受限） */
   running: boolean;
+  /** null 表示侧栏未订阅的忙碌会话，只能说明可能会请求收尾 */
+  delegatesRunning?: number | null;
+  /** 即使有活跃委派也需要先处理的状态 */
+  blocker?: keyof typeof BLOCKING_HINTS;
   /** run（默认）= 确认后立即交接；settings = 停止提示条「设置」，只保存设置（到点或「立即执行」时使用） */
   mode?: 'run' | 'settings';
   /** 强制重读各账号额度：打开时调一次，之后定时再调 */
@@ -81,6 +85,13 @@ const LOW_PCT = 5;
 const NO_TARGET: HandoffTargetSource = { accounts: null, defaults: { model: '', effort: 'medium' } };
 const engineLabel = (e: EngineId) => ENGINE_ITEMS.find((x) => x.value === e)?.label ?? e;
 export const HANDOFF_RUNNING_HINT = '会话正在执行，停下后再交接';
+const BLOCKING_HINTS = {
+  handoff: '本会话正在交接，请勿重复提交',
+  compressing: '会话正在压缩，完成后再交接',
+  switching: '正在切换账号，完成后再交接',
+  background: '还有其他后台任务在运行，结束后再交接',
+  queued: '还有排队消息，处理完后再交接',
+};
 
 /** 某组当前生效的账号 / 模型 / 思考程度（思考程度按模型收敛） */
 export function resolveGroup(
@@ -223,9 +234,13 @@ export function HandoffGroup({
 }
 const Group = HandoffGroup;
 
-export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running: runningProp, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets }: HandoffDialogProps) {
+export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running, delegatesRunning = 0, blocker, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets }: HandoffDialogProps) {
   const settings = mode === 'settings';
-  const running = settings ? false : runningProp;
+  const reason = settings ? null : blocker ? BLOCKING_HINTS[blocker]
+    : running && delegatesRunning === 0 ? HANDOFF_RUNNING_HINT : null;
+  const wrapHint = delegatesRunning === null ? '如有子代理在工作，将先请它们收尾'
+    : delegatesRunning > 0 ? `将请 ${delegatesRunning} 个子代理先收尾` : null;
+  const submitting = useRef(false);
   const dialogRef = useRef<DialogHandle>(null);
 
   // 「新会话用」的引擎类型：记忆里有就用记忆的（没给其它类型的数据时只能是原类型）
@@ -290,12 +305,13 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
     : !tgtUsable
       ? { tone: 'warn', text: `没有可用的 ${engineLabel(targetEngine)} 账号，先在账号管理里登录或启用一个。` }
       : null;
-  const blocked = !!notice || !state.target.account;
+  const blocked = !!reason || !!notice || !state.target.account;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const confirm = async () => {
-    if (busy || running || blocked) return;
+    if (submitting.current || blocked) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -307,6 +323,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
       dialogRef.current?.leave();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      submitting.current = false;
       setBusy(false);
     }
   };
@@ -323,7 +340,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
       footer={({ close }) => (
         <>
           <Button onClick={close} disabled={busy}>取消</Button>
-          <Button variant="primary" onClick={() => void confirm()} disabled={running || blocked} loading={busy}>
+          <Button variant="primary" onClick={() => void confirm()} disabled={blocked} loading={busy}>
             {settings ? '保存' : '交给新会话'}
           </Button>
         </>
@@ -383,10 +400,10 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         onNeedModels={state.target.account ? tgt.onNeedModels : undefined}
       />
 
-      {running && (
+      {!settings && (reason || wrapHint) && (
         <p className="cz-handoff__running" role="status">
           <span className="cz-handoff__pulse" aria-hidden="true" />
-          {HANDOFF_RUNNING_HINT}
+          {reason ?? `${wrapHint}，最多等待 2 分钟。已发出的收尾消息无法撤回。`}
         </p>
       )}
       {error && <p className="cz-handoff__err" role="alert">{error}</p>}

@@ -3007,6 +3007,17 @@ export interface HandoffPref {
 }
 export type HandoffPrefs = Record<string, HandoffPref>;
 
+/** 手动交接进度。wrapping 时 remaining 为 0 表示仅等主轮安全结束。 */
+export interface HandoffProgress {
+  state: 'wrapping' | 'preparing' | 'failed' | 'cancelled' | 'done';
+  total?: number;
+  remaining?: number;
+  /** 收尾截止时间（毫秒时间戳） */
+  deadlineAt?: number;
+  error?: string;
+  newSessionId?: string;
+}
+
 export function handoffPrefKey(engine: SessionConfig['engine'], account: string) {
   return !engine || engine === 'claude' ? account : engine + ':' + account;
 }
@@ -3068,8 +3079,8 @@ export interface QueueItem {
   mode: QueueMode;
   /** 入队时间，毫秒时间戳 */
   at: number;
-  /** compact = 宿主暂存、等压缩完成后再发；restart = 服务重启排空期间暂存（均未写给 CLI，可撤回） */
-  held?: 'compact' | 'restart';
+  /** 暂存消息均可撤回。compact 等压缩完成，restart 等服务重启，handoff 仅用于快照，交接结束后发到原会话。 */
+  held?: 'compact' | 'restart' | 'handoff';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────
@@ -3506,6 +3517,8 @@ export type ServerMsg =
   | { t: 'settings'; sessionId: string; applied: AppliedSettings }
   /** 会话的停止记录（见 StopInfo）。变化时广播；订阅时紧跟 status 发一次（没有记录发 null） */
   | { t: 'stop'; sessionId: string; info: StopInfo | null }
+  /** 交接进度，订阅时补发当前快照。 */
+  | { t: 'handoff'; sessionId: string; info: HandoffProgress | null }
   /** 会话级账号切换状态（推给订阅该会话的连接） */
   | {
       t: 'account-switch';

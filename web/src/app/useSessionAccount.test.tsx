@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountList, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import type { AccountList, DelegateJobInfo, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
 import { rowAccountText } from '../ui/sidebar/SessionRowMenu';
 import { useEngineAccountLists, useEngineData } from './useEngineData';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
@@ -46,6 +46,7 @@ function Harness(props: UseSessionAccountArgs) {
       {res.headerMark && <span data-testid="header-mark">{res.headerMark.label}</span>}
       {res.dialog}
       {res.handoffDialog}
+      {res.notice}
     </div>
   );
 }
@@ -357,6 +358,160 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
     expect(dlg).not.toBeNull();
     expect(dlg!.textContent).toContain('已移除的账号');
     expect(host!.querySelector('[data-testid="header-mark"]')?.textContent).toBe('已移除的账号');
+  });
+});
+
+describe('交接前请求子代理收尾', () => {
+  const accounts = sampleAccounts([{ id: 'a', name: 'Main' }]);
+  const session = sampleSession({ account: 'a', engine: 'codex' });
+  const base = {
+    accounts, engine: 'codex', engineAccounts: { codex: accounts }, current: session, running: true,
+    pricing: emptyPricing, findSession: () => undefined,
+    config: { engine: 'codex', model: 'astra', effort: 'persistent' },
+  } satisfies Omit<UseSessionAccountArgs, 'view'>;
+  const jobs = (...states: DelegateJobInfo['state'][]): DelegateJobInfo[] => states.map((state, i) => ({
+    toolUseId: 'tool' + i, conversationId: 'c' + i, description: '任务', background: i !== 0,
+    state, startedAt: 1, pending: 0, tail: '',
+  }));
+  const view = { id: session.id, stop: null, waiting: null, delegatesKnown: true, delegates: jobs('running', 'resuming', 'done', 'paused', 'error', 'stopped') };
+  const open = async () => {
+    act(() => latestApi!.onHandoff!());
+    await flush();
+  };
+  const hint = () => document.querySelector('.cz-handoff__running')?.textContent;
+  const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find(b => b.textContent === '交给新会话')!;
+
+  it.each([true, false])('Codex waiting 为空时按 running / resuming 快照交接，主轮执行中=%s', async (running) => {
+    render({ ...base, running, view });
+    await open();
+    expect(hint()).toContain('将请 2 个子代理先收尾');
+    expect(submit().disabled).toBe(false);
+    await act(async () => submit().click());
+    const requests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/sessions/s1/handoff'));
+    expect(requests).toHaveLength(1);
+    expect(requests[0][1]?.method).toBe('POST');
+    expect(JSON.parse(String(requests[0][1]?.body))).toMatchObject({
+      organize: { account: 'a', model: 'astra', effort: 'persistent' },
+      target: { account: 'a', engine: 'codex' },
+    });
+  });
+
+  it('只等委派时允许提交，快照到达后优先于旧等待数；无委派的忙碌会话恢复禁用', async () => {
+    const waiting = { delegates: 1, awaited: 0, queued: 0 };
+    render({ ...base, view: { ...view, waiting, delegatesKnown: false, delegates: [] } });
+    await open();
+    expect(hint()).toContain('将请 1 个子代理先收尾');
+    expect(submit().disabled).toBe(false);
+    render({ ...base, view: { ...view, waiting, delegates: jobs('done', 'paused') } });
+    expect(hint()).toContain('会话正在执行');
+    expect(submit().disabled).toBe(true);
+    render({ ...base, running: false, view: { ...view, delegates: [] } });
+    expect(hint()).toBeUndefined();
+    expect(submit().disabled).toBe(false);
+  });
+
+  it('Agy 的 awaited 与委派重复时只算一次，等额外任务时阻止交接', async () => {
+    const current = sampleSession({ account: 'a', engine: 'agy' });
+    const props = { ...base, engine: 'agy' as const, engineAccounts: { agy: accounts }, current, config: null };
+    const waiting = { delegates: 2, awaited: 2, queued: 0 };
+    render({ ...props, view: { ...view, waiting } });
+    await open();
+    expect(hint()).toContain('将请 2 个子代理先收尾');
+    expect(submit().disabled).toBe(false);
+    render({ ...props, view: { ...view, waiting: { ...waiting, awaited: 3 } } });
+    expect(hint()).toContain('其他后台任务');
+    expect(submit().disabled).toBe(true);
+  });
+
+  it('活跃委派不能绕过压缩、换号、其他后台工作、待处理消息或已开始的交接', async () => {
+    const waiting = { delegates: 2, awaited: 0, queued: 0 };
+    const compression = { phase: 'compact', origin: 'manual', startedAt: 1 } as const;
+    const cases: [Partial<NonNullable<UseSessionAccountArgs['view']>>, string][] = [
+      [{ compression }, '正在压缩'],
+      [{ stop: { state: 'compacting', kind: 'rate_limit', reason: 'limit', attempts: 0, at: 1 } }, '正在压缩'],
+      [{ accountSwitch: { state: 'waiting', to: 'b' } }, '正在切换账号'],
+      [{ waiting: { ...waiting, awaited: 1 } }, '其他后台任务'],
+      [{ waiting: { ...waiting, queued: 1 } }, '排队消息'],
+      [{ queue: [{ id: 'q', text: '待处理', mode: 'later', at: 1 }] }, '排队消息'],
+      [{ handoff: { state: 'wrapping', remaining: 0 } }, '正在交接'],
+      [{ handoff: { state: 'preparing' } }, '正在交接'],
+    ];
+    render({ ...base, view });
+    await open();
+    for (const [patch, reason] of cases) {
+      render({ ...base, view: { ...view, ...patch } });
+      expect(hint()).toContain(reason);
+      expect(submit().disabled).toBe(true);
+    }
+    render({ ...base, view: { ...view, compression: { ...compression, phase: 'done' }, handoff: { state: 'failed', error: '超时' } } });
+    expect(host!.textContent).toContain('交接失败 · 超时');
+    expect(submit().disabled).toBe(false);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/handoff'))).toHaveLength(0);
+  });
+
+  it('取消使用原会话 DELETE，切换后旧进度不得串入，完成后只在点击时打开新会话', async () => {
+    const selectSession = vi.fn();
+    const props = { ...base, selectSession, view: { ...view, handoff: { state: 'wrapping' as const, remaining: 0 } } };
+    render(props);
+    expect(host!.textContent).toContain('等待主会话结束本轮');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, cancelled: true }));
+    await act(async () => host!.querySelector('button')!.click());
+    expect(fetch).toHaveBeenCalledWith('/api/sessions/s1/handoff', expect.objectContaining({ method: 'DELETE' }));
+    expect(host!.textContent).toContain('取消中');
+    render({ ...props, current: { ...session, id: 's2' } });
+    expect(host!.querySelector('.is-handoff')).toBeNull();
+    expect(latestApi!.transferring).toBe(false);
+    render({ ...props, view: { ...view, handoff: { state: 'done', newSessionId: 'next' } } });
+    expect(selectSession).not.toHaveBeenCalled();
+    act(() => host!.querySelector('button')!.click());
+    expect(selectSession).toHaveBeenCalledWith('next', session.cwd);
+  });
+
+  it('重连补发同一结果不重开已关闭的提示，补发新的交接结果时重新显示', () => {
+    const failed = (error: string) => render({ ...base, view: { ...view, handoff: { state: 'failed', error } } });
+    failed('等待主会话超时');
+    act(() => host!.querySelector('button')!.click());
+    failed('等待主会话超时');
+    expect(host!.querySelector('.is-handoff')).toBeNull();
+    failed('整理账号不可用');
+    expect(host!.textContent).toContain('整理账号不可用');
+  });
+
+  it('停止提示条的设置只保存偏好，不触发收尾', async () => {
+    const stop: StopInfo = { kind: 'rate_limit', reason: 'limit', state: 'waiting', attempts: 0, at: 1, account: 'a' };
+    render({ ...base, view: { ...view, stop } });
+    await flush();
+    act(() => latestApi!.stopHandoff!.onOpen());
+    await flush();
+    const save = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '保存')!;
+    expect(hint()).toBeUndefined();
+    await act(async () => save.click());
+    expect(fetch).toHaveBeenCalledWith('/api/handoff-prefs/a', expect.objectContaining({ method: 'PUT' }));
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/handoff'))).toBe(false);
+  });
+
+  it.each(['running', 'waiting'] as const)('侧栏其他会话状态点为 %s 时由服务端校验，不继承当前会话进度', async (dot) => {
+    const flash = vi.fn();
+    const selectSession = vi.fn();
+    render({ ...base, flash, selectSession, view: { ...view, handoff: { state: 'wrapping', remaining: 2 } } });
+    const other = { ...session, id: 'other', dot };
+    act(() => latestApi!.rowAccountOf(other)!.onHandoff!(other));
+    await flush();
+    expect(submit().disabled).toBe(false);
+    expect(hint()).toContain('如有子代理在工作，将先请它们收尾');
+    expect(hint()).not.toContain('2 个子代理');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: '正在压缩' }, { status: 409 }));
+    await act(async () => submit().click());
+    expect(fetch).toHaveBeenCalledWith('/api/sessions/other/handoff', expect.objectContaining({ method: 'POST' }));
+    expect(document.querySelector('.cz-handoff__err')?.textContent).toContain('正在压缩');
+    expect(submit().disabled).toBe(false);
+    expect(flash).not.toHaveBeenCalled();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, wrapping: 1 }, { status: 202 }));
+    await act(async () => submit().click());
+    expect(flash).toHaveBeenCalledWith('已请 1 个子代理收尾，可在原会话查看进度或取消交接');
+    expect(selectSession).not.toHaveBeenCalled();
+    expect(host!.textContent).toContain('还剩 2 个子代理待收尾');
   });
 });
 

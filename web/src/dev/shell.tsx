@@ -661,9 +661,10 @@ export default function ShellDev() {
   // 点标题栏账号按钮或会话行菜单「切换账号」也会打开（devSwitch 为空串 = 不预选）
   const devSwdlg = new URLSearchParams(location.search).get('swdlg');
   const [devSwitch, setDevSwitch] = useState<string | null>(devSwdlg ? (devSwdlg === 'low' ? 'a' : '') : null);
-  // 交给新会话框演示：?handoff=1（第一次，无记忆）| saved（有记忆）| running（会话执行中，主按钮置灰）；点标题下方「交给新会话」也会打开
+  // 交接框：?handoff=1 | saved | running | delegates | idle-delegates | other | background | compressing | settings
   const devHandoffQ = new URLSearchParams(location.search).get('handoff');
   const [devHandoff, setDevHandoff] = useState(!!devHandoffQ);
+  const [failHandoff, setFailHandoff] = useState(() => new URLSearchParams(location.search).get('handoffFail') === '1');
   const devQuota = (used5h: number, usedWeek: number): UsageInfo => ({
     at: Date.now(),
     limits: [
@@ -770,7 +771,11 @@ export default function ShellDev() {
           session={{ model: 'claude-opus-4-8', effort: 'high' }}
           memory={{ c: { model: 'claude-sonnet-4-6', effort: 'high' } }}
           defaults={{ model: 'claude-opus-4-8', effort: 'medium' }}
-          running={devHandoffQ === 'running'}
+          running={devHandoffQ === 'running' || devHandoffQ === 'delegates' || devHandoffQ === 'background'}
+          delegatesRunning={devHandoffQ === 'other' ? null
+            : devHandoffQ === 'delegates' || devHandoffQ === 'idle-delegates' || devHandoffQ === 'background' ? 3 : 0}
+          blocker={devHandoffQ === 'background' || devHandoffQ === 'compressing' ? devHandoffQ : undefined}
+          mode={devHandoffQ === 'settings' ? 'settings' : 'run'}
           sourceEngine="claude"
           targets={devHandoffQ === 'claude-only' ? undefined : {
             agy: {
@@ -791,7 +796,13 @@ export default function ShellDev() {
             },
             pi: { accounts: null, defaults: { model: '', effort: 'medium' } },
           }}
-          onConfirm={async () => { await new Promise((ok) => setTimeout(ok, 600)); }}
+          onConfirm={async () => {
+            await new Promise((ok) => setTimeout(ok, 600));
+            if (failHandoff) {
+              setFailHandoff(false);
+              throw new Error('网络中断，请重试');
+            }
+          }}
           onClose={() => setDevHandoff(false)}
         />
       )}

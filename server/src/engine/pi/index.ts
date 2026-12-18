@@ -437,6 +437,12 @@ export class PiEngine extends EngineCore implements MainEngine {
     this.events?.push(ev, this.usage.window() ?? 0);
   }
 
+  /** 交接不能等下一次轮询。仅刷新由委派产生的计数，保留其他后台任务。 */
+  settleWaiting(): void {
+    const waiting = this.waitingDetail(true);
+    if (waiting?.delegates && !waiting.queued && !waiting.awaited) this.syncJobs();
+  }
+
   private syncJobs() {
     const count = this.bridge.background();
     this.setBackground(count);

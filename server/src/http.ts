@@ -3669,19 +3669,20 @@ export function createHandler(deps: HttpDeps) {
     }
 
     // 整理后交给新会话：校验通过后原会话切到整理账号 / 模型并注入交接指令，原会话用 session_send 新建会话（带上新会话设置）
-    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p))) {
+    if ((method === 'POST' || method === 'DELETE') && (m = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
+      if (method === 'DELETE') return sendJson(res, 200, { ok: true, cancelled: deps.manager.cancelHandoff(id) });
       const body = await readJson(req);
       const engine = deps.manager.engineIdOf(id);
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       await validateHandoffModels(deps.manager, engine, organize, target);
-      const r = await deps.manager.handoffSession(id, { organize, target });
+      const r = await deps.manager.startHandoff(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();
-      return sendJson(res, 202, { ok: true });
+      return sendJson(res, 202, r);
     }
 
     // 额度重置到点后的动作，只在 rate_limit 且 waiting 时允许

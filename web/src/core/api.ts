@@ -457,9 +457,12 @@ export const api = {
   /** 保存某原账号的交接设置（只保存，到点或「立即执行」时使用） */
   saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }, engine?: EngineId) =>
     req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, { ...pref, engine }),
-  /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
+  /** 202 已受理；有活跃委派时先收尾，后续进度由会话订阅推送 */
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
-    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
+    req<{ ok: true; wrapping?: number }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
+  /** 仅取消收尾阶段的交接，不撤回已发出的消息 */
+  cancelHandoff: (id: string) =>
+    req<{ ok: true; cancelled: boolean }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/handoff`),
   /** 等待额度重置时设置到点动作，只有压缩需要指定其它账号及模型 */
   setRetryAction: (id: string, action: StopResetAction, compact?: CompactTarget) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/retry-action`, action === 'compact' ? { action, compact } : { action }),

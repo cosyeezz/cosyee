@@ -61,6 +61,38 @@ describe('DelegateJobs remote routing', () => {
     setRemoteAgentsProvider(null);
   });
 
+  it.each([false, true])('交接不触发跨机 task.cancel，正常追加前取消=%s', async cancelled => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
+    const calls: BackendRunOptions[] = [];
+    let finish!: () => void;
+    const remote = makeBackend('remote', async o => {
+      calls.push(o);
+      o.onSession?.('remote-sess', 'mac-mini');
+      if (calls.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+      return { stopReason: 'end_turn', response: '已回复', sessionId: 'remote-sess', accountId: 'mac-mini', toolCalls: 0 };
+    });
+    const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
+    const ctx: DelegateCtx = {
+      cwd: '/work/a', agents: { configDir: '', cwd: '', disabled: [] },
+      backend: remote, backendFor: id => id === 'remote' ? remote : null,
+      route: () => ({ backend: remote, accountId: 'mac-mini', defaults: { model: null, effort: null } }),
+    };
+    await jobs.callTool('delegate', { description: '远端', prompt: '开始', agent: 'mac-mini' }, ctx, 'remote', new AbortController().signal);
+    await waitUntil(() => calls.length === 1);
+    jobs.beginWrapUp();
+    await tick();
+    expect(calls[0]!.signal.aborted).toBe(false);
+    if (cancelled) jobs.endWrapUp();
+    finish();
+    await waitUntil(() => jobs.list()[0]?.state === 'done');
+    expect(calls).toHaveLength(cancelled ? 1 : 2);
+    if (!cancelled) {
+      expect(calls[1]!.sessionId).toBe('remote-sess');
+      expect(calls[1]!.prompt).toContain('尽快收尾');
+    }
+    jobs.endWrapUp();
+  });
+
   it('passes origin, emits DELEGATE_ROUTE_SUBTYPE with backend remote, and does not infer group as claude', async () => {
     setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
 

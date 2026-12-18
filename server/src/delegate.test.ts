@@ -373,7 +373,7 @@ describe('CosyeeMcp', () => {
 });
 
 /** 可手动放行的假 run：支持延迟触发 onSession */
-function fakeRun(opts: { autoSession?: boolean } = {}) {
+function fakeRun(opts: { autoSession?: boolean; delayedAbort?: boolean } = {}) {
   interface Call {
     o: BackendRunOptions;
     sessionId: string;
@@ -390,7 +390,7 @@ function fakeRun(opts: { autoSession?: boolean } = {}) {
         const sessionId = o.sessionId ?? `backend-sess-${++fresh}`;
         const emitSession = () => o.onSession?.(sessionId);
         if (opts.autoSession !== false) emitSession();
-        o.signal.addEventListener('abort', () => reject(new Error('已取消')));
+        if (!opts.delayedAbort) o.signal.addEventListener('abort', () => reject(new Error('已取消')));
         calls.push({
           o,
           sessionId,
@@ -416,7 +416,7 @@ describe('DelegateJobs', () => {
   const ctx = makeCtx();
   const text = (r: Json): string => r.content[0].text;
   const sig = () => new AbortController().signal;
-  const setup = (extra: Partial<DelegateJobsOptions> = {}, runOpts?: { autoSession?: boolean }) => {
+  const setup = (extra: Partial<DelegateJobsOptions> = {}, runOpts?: Parameters<typeof fakeRun>[0]) => {
     const f = fakeRun(runOpts);
     const evs: Json[] = [];
     const finished: DelegateNotification[] = [];
@@ -1508,6 +1508,213 @@ describe('DelegateJobs', () => {
     expect(stopFull).toContain(bigPartial);
     await tick();
     expect(s3.finished).toEqual([]);
+  });
+
+  it('交接催收尾不走 30 秒强停，同批新工具结束后只发一次，保留已排队的追加', async () => {
+    const s = setup();
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    const first = s.calls[0]!;
+    const tool = (toolCallId: string, status: string) => first.o.onUpdate?.({
+      sessionUpdate: status === 'in_progress' ? 'tool_call' : 'tool_call_update', toolCallId, kind: 'execute', status,
+    });
+    tool('one', 'in_progress');
+    expect(s.jobs.sendByToolUse('toolu_1', '追加原文', 'queue')).toBe(true);
+    vi.useFakeTimers();
+    try {
+      s.jobs.beginWrapUp();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(first.o.signal.aborted).toBe(false);
+      tool('one', 'completed');
+      tool('two', 'in_progress');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(first.o.signal.aborted).toBe(false);
+      expect(s.jobs.list()[0]?.pending).toBe(1);
+      tool('two', 'completed');
+      tool('two', 'completed');
+      await vi.advanceTimersByTimeAsync(1);
+    } finally { vi.useRealTimers(); }
+    await until(() => s.calls.length === 2);
+    expect(first.o.signal.aborted).toBe(true);
+    expect(s.calls[1]!.o.prompt).toMatch(/尽快收尾.*安全位置.*未完成.*验证/);
+    expect(s.jobs.list()[0]?.pending).toBe(1);
+    s.calls[1]!.finish('收尾结论');
+    await until(() => s.calls.length === 3);
+    expect(s.calls[2]!.o.prompt).toBe('追加原文');
+    s.calls[2]!.finish('追加结论');
+    await until(() => s.finished.length === 1);
+    expect(userTexts(s.evs).filter(e => e.t.includes('尽快收尾'))).toHaveLength(1);
+    const digest = s.jobs.handoffDigest()!;
+    expect(digest.text.match(/收尾结论/g)).toHaveLength(1);
+    expect(digest.text).toContain('追加结论');
+    s.jobs.ackNotification(digest.notifications);
+    expect(s.jobs.pendingNotifications()).toEqual([]);
+    s.jobs.endWrapUp();
+  });
+
+  it('交接等后端会话建立后才插话；锁挡住新委派和追加，已发指令取消重试也不会重复', async () => {
+    const s = setup({}, { autoSession: false });
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    const cid = s.jobs.list()[0]!.conversationId;
+    s.jobs.beginWrapUp();
+    expect(text(await s.bg('new'))).toContain('正在交接');
+    expect(text(await s.tool('delegate_send', { conversation_id: cid, message: '继续' }))).toContain('正在交接');
+    expect(s.jobs.sendByToolUse('toolu_1', '继续')).toBe(false);
+    expect(s.jobs.list()).toHaveLength(1);
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    s.calls[0]!.emitSession();
+    await until(() => s.calls.length === 2);
+    expect(s.calls[1]!.o.prompt).toContain('尽快收尾');
+    s.jobs.endWrapUp();
+    s.jobs.beginWrapUp();
+    s.calls[1]!.emitSession();
+    await tick();
+    expect(s.calls[1]!.o.signal.aborted).toBe(false);
+    s.calls[1]!.finish('已交回');
+    await until(() => s.finished.length === 1);
+    s.jobs.endWrapUp();
+    s.jobs.beginWrapUp();
+    await tick();
+    expect(s.jobs.list()[0]!.state).toBe('done');
+    expect(s.calls).toHaveLength(2);
+    s.jobs.endWrapUp();
+  });
+
+  it.each(['取消', '立即重试', '自然结束'])('交接插话已请求中断，后端延迟返回时%s，不串旧请求或移走用户排队消息', async action => {
+    const s = setup({}, { delayedAbort: true });
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    expect(s.jobs.sendByToolUse('toolu_1', '原始排队消息', 'queue')).toBe(true);
+    s.jobs.beginWrapUp();
+    await Promise.resolve();
+    const first = s.calls[0]!;
+    expect(first.o.signal.aborted).toBe(true);
+    s.jobs.endWrapUp();
+    expect(s.jobs.list()[0]?.pending).toBe(1);
+    if (action === '立即重试') s.jobs.beginWrapUp();
+    if (action === '自然结束') first.finish('原任务已完成');
+    else if (action === '立即重试') first.fail(new Error('已取消'));
+    else first.finish('', 'cancelled');
+    let count = 1;
+    if (action !== '自然结束') {
+      count++;
+      await until(() => s.calls.length === count);
+      const next = s.calls[1]!;
+      expect(next.o.sessionId).toBe(first.sessionId);
+      if (action === '立即重试') {
+        expect(next.o.prompt).toContain('尽快收尾');
+        expect(next.o.prompt).not.toContain('继续完成原任务');
+      } else {
+        expect(next.o.prompt).toContain('继续完成原任务');
+        expect(next.o.prompt).not.toContain('尽快收尾');
+      }
+      next.finish('已恢复或收尾');
+    }
+    count++;
+    await until(() => s.calls.length === count);
+    expect(s.calls.at(-1)!.o.prompt).toBe('原始排队消息');
+    s.calls.at(-1)!.finish('排队已处理');
+    await until(() => s.finished.length === 1);
+    expect(s.calls).toHaveLength(count);
+    expect(userTexts(s.evs).filter(e => e.t.includes('尽快收尾'))).toHaveLength(action === '立即重试' ? 1 : 0);
+    s.jobs.endWrapUp();
+  });
+
+  it('交接摘要排除既往未读，纳入本次交接中签收但未读的结果且不重复签收', async () => {
+    const s = setup();
+    await s.bg('past');
+    await until(() => s.calls.length === 1);
+    s.calls[0]!.finish('以往未读结果');
+    await until(() => s.finished.length === 1);
+    s.jobs.ackNotification(s.finished[0]!);
+    s.jobs.beginWrapUp();
+    expect(s.jobs.handoffDigest()).toBeNull();
+    s.jobs.endWrapUp();
+    await s.bg('new');
+    await until(() => s.calls.length === 2);
+    s.jobs.beginWrapUp();
+    await until(() => s.calls.length === 3);
+    s.calls[2]!.finish('本次交回的结果');
+    await until(() => s.finished.length === 2);
+    s.jobs.ackNotification(s.finished[1]!);
+    const digest = s.jobs.handoffDigest()!;
+    expect(digest.notifications).toEqual([]);
+    expect(digest.text.match(/本次交回的结果/g)).toHaveLength(1);
+    expect(digest.text).not.toContain('以往未读结果');
+    s.jobs.endWrapUp();
+  });
+
+  it('无活跃委派时，交接开始仍在待投、整理前已签收的结果仍进摘要', async () => {
+    const s = setup();
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    s.calls[0]!.finish('刚送达的结果');
+    await until(() => s.finished.length === 1);
+    s.jobs.beginWrapUp();
+    s.jobs.ackNotification(s.finished[0]!);
+    expect(s.jobs.handoffDigest()?.text).toContain('刚送达的结果');
+    s.jobs.endWrapUp();
+    s.jobs.beginWrapUp();
+    expect(s.jobs.handoffDigest()).toBeNull();
+    s.jobs.endWrapUp();
+  });
+
+  it('取消未发催促后不重开已完成者，普通追加照旧', async () => {
+    const s = setup();
+    await s.bg();
+    await until(() => s.calls.length === 1);
+    s.jobs.beginWrapUp();
+    s.jobs.endWrapUp();
+    await tick();
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    expect(s.jobs.sendByToolUse('toolu_1', '正常消息', 'queue')).toBe(true);
+    s.calls[0]!.finish('原轮完成');
+    await until(() => s.calls.length === 2);
+    expect(s.calls[1]!.o.prompt).toBe('正常消息');
+    s.calls[1]!.finish('结束');
+    await until(() => s.finished.length === 1);
+    expect(s.jobs.handoffDigest()!.text).not.toContain('尽快收尾');
+  });
+
+  it.each([true, false])('恢复中的委派在首个真实提示中带上收尾要求，提前取消=%s', async cancelled => {
+    const s = setup({
+      persist: {
+        save: async () => {},
+        load: () => ({
+          jobs: [{
+            conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'general-purpose',
+            state: 'running', background: true, description: '恢复任务', prompt: '原任务', startedAt: Date.now(),
+          }],
+          pendingNotifications: [],
+        }),
+      },
+      resolveResumeCtx: async () => ctx,
+    });
+    expect(s.jobs.list()[0]?.state).toBe('resuming');
+    s.jobs.beginWrapUp();
+    if (cancelled) s.jobs.endWrapUp();
+    await until(() => s.calls.length === 1);
+    expect(s.calls[0]!.o.prompt).toContain('原任务');
+    expect(s.calls[0]!.o.prompt.includes('尽快收尾')).toBe(!cancelled);
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    s.calls[0]!.finish('已就绪');
+    await until(() => s.finished.length === 1);
+    expect(s.calls).toHaveLength(1);
+    s.jobs.endWrapUp();
+  });
+
+  it('前台委派不生成完成通知，仍将安全收尾结果汇入摘要', async () => {
+    const s = setup();
+    const result = s.tool('delegate', { agent: 'general-purpose', description: '前台任务', prompt: '执行', run_in_background: false });
+    await until(() => s.calls.length === 1);
+    s.jobs.beginWrapUp();
+    await until(() => s.calls.length === 2);
+    s.calls[1]!.finish('前台验证完毕');
+    expect(text(await result)).toContain('前台验证完毕');
+    expect(s.finished).toEqual([]);
+    expect(s.jobs.handoffDigest()?.text).toContain('前台验证完毕');
+    s.jobs.endWrapUp();
   });
 
   it('steer 遇到进行中的工具调用时等待其结束（合并期间追加的 steer），或超 steerWaitMs 后强制打断', async () => {

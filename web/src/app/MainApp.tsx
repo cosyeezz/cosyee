@@ -2730,6 +2730,8 @@ export function MainApp() {
     refreshByEngine,
     engineConfigs: boot?.engineConfigs,
     current: activeSessionId ? current : null,
+    selectSession,
+    flash,
     view,
     running,
     pricing,
@@ -3467,7 +3469,7 @@ export function MainApp() {
             onForkAfter={canForkMessage ? onForkAfter : undefined}
             sessionKey={sel?.id ?? null}
             reveal={skeleton.reveal}
-            stop={view?.stop ?? null}
+            stop={acctUi.transferring ? null : view?.stop ?? null}
             onRetryNow={onRetryNow}
             onRetryCancel={onRetryCancel}
             onCompactNow={onCompactNow}

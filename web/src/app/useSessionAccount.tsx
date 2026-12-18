@@ -15,6 +15,7 @@ import { ENGINE_ITEMS } from '../ui/composer/DraftEnginePicker';
 import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
 import { modelOptionList, NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
+import { HandoffNotice } from '../ui/flow/HandoffNotice';
 import type { StopHandoff } from '../ui/flow/ConversationView';
 import { AccountTrail } from '../ui/context/AccountTrail';
 import type { SessionView } from './useSessionStream';
@@ -36,7 +37,10 @@ export interface UseSessionAccountArgs {
   /** 当前选中的（非草稿）会话 */
   current: SessionSummary | null;
   /** 当前会话的流状态（id 不同时忽略） */
-  view: Pick<SessionView, 'id' | 'accountSwitch' | 'stop'> | null;
+  view: Pick<SessionView, 'id' | 'accountSwitch' | 'stop' | 'handoff' | 'compression'>
+    & Partial<Pick<SessionView, 'delegates' | 'delegatesKnown' | 'waiting' | 'queue'>> | null;
+  selectSession?: (id: string, dirHint?: string) => void;
+  flash?: (message: string) => void;
   running: boolean;
   pricing: PriceTable;
   model?: string | null;
@@ -69,7 +73,7 @@ function fromLabel(s: SessionSummary, id: string, accounts?: AccountList | null)
   return id === 'default' ? '默认账号' : id;
 }
 
-export function useSessionAccount({ engine = 'claude', accounts, engineAccounts, refreshByEngine, claudeAccounts, refreshAccounts = refreshByEngine?.[engine], engineConfigs, current, view, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
+export function useSessionAccount({ engine = 'claude', accounts, engineAccounts, refreshByEngine, claudeAccounts, refreshAccounts = refreshByEngine?.[engine], engineConfigs, current, view, selectSession, flash, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
   const list = accounts?.list;
   const activeId = list?.find((a) => a.active)?.id ?? null;
   const lists = useMemo<EngineAccountLists>(() => ({
@@ -246,6 +250,22 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
         onDismiss={() => setDismissed(failKey)}
       />
     );
+  }
+
+  const progress = live?.handoff;
+  const transferring = progress?.state === 'wrapping' || progress?.state === 'preparing';
+  const liveId = live?.id;
+  const handoffNotice = useMemo(() => liveId && progress ? (
+    <HandoffNotice
+      key={`${liveId}:${progress.state}:${progress.deadlineAt ?? progress.newSessionId ?? progress.error ?? ''}`}
+      info={progress}
+      onCancel={() => api.cancelHandoff(liveId)}
+      onOpen={selectSession && (id => selectSession(id, current?.cwd))}
+    />
+  ) : null, [liveId, progress, selectSession, current?.cwd]);
+  // 交接过程中可能临时切到整理账号，不提供强制停止和换号操作。
+  if (handoffNotice) {
+    notice = transferring || !notice ? handoffNotice : <>{handoffNotice}{notice}</>;
   }
 
   const curAccount = current ? current.account ?? activeId ?? null : null;
@@ -522,7 +542,24 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
     const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
     if (from) {
-      const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
+      // 侧栏其它会话没有订阅明细，状态点不能区分主轮和委派，由服务端校验。
+      const source = isCurrent ? live : null;
+      const waiting = source?.waiting;
+      // Codex 主轮执行时 waiting 可能为空。已拿到全量快照后只算仍在工作的委派。
+      const active = source?.delegates?.reduce((n, job) =>
+        n + Number(job.state === 'running' || job.state === 'resuming'), 0) ?? 0;
+      const delegatesRunning = !isCurrent && (s.running || s.dot === 'running' || s.dot === 'waiting') ? null
+        : source?.delegatesKnown ? active : Math.max(active, waiting?.delegates ?? 0);
+      // Agy 的 awaited 里也包含同一批委派。
+      const otherTasks = waiting && waiting.awaited > (handoffEngine === 'agy' ? waiting.delegates : 0);
+      const phase = source?.compression?.phase;
+      const blocker = !isCurrent ? undefined
+        : transferring ? 'handoff'
+        : compacting || (phase && phase !== 'done' && phase !== 'failed') ? 'compressing'
+        : pendingTo || sw?.state === 'waiting' ? 'switching'
+        : otherTasks ? 'background'
+        : waiting?.queued || source?.queue?.length ? 'queued'
+        : undefined;
       const close = () => setHandoff(null);
       const native = handoffEngine !== 'claude';
       const settings = handoff.mode === 'settings';
@@ -541,11 +578,16 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
           memory={native ? byAccount(handoffEngine, handoffAccounts ?? null, engineConfigs) : accountConfigs}
           defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? config ?? engineEmptyDefaults(handoffEngine) : defaults ?? FALLBACK_DEFAULTS}
           onNeedModels={(a) => needModels(handoffEngine, a)}
-          running={sRunning}
+          running={isCurrent && (!view || !!live) && running}
+          delegatesRunning={delegatesRunning}
+          blocker={blocker}
           onRefreshQuota={handoffEngine === engine ? refreshQuota : () => refreshEngine(handoffEngine)}
           onConfirm={async (r) => {
             if (settings) await api.saveHandoffPref(from, r, handoffEngine);
-            else await api.handoffSession(s.id, r);
+            else {
+              const { wrapping } = await api.handoffSession(s.id, r);
+              if (!isCurrent && wrapping) flash?.(`已请 ${wrapping} 个子代理收尾，可在原会话查看进度或取消交接`);
+            }
             void loadPrefs();
           }}
           onClose={close}
@@ -557,5 +599,5 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   // 账号列表还没拉到（例如新会话刚切换引擎）：手机端合并选择器据此给账号段占位，不让面板忽高忽低
   const draftAccountsLoading = !list;
 
-  return { rowAccount, rowAccountOf, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
+  return { rowAccount, rowAccountOf, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, transferring, stopHandoff, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

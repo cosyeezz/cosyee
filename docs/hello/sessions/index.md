@@ -1,5 +1,5 @@
 - 会话头像、状态点、压缩中 → status-dots.md
-- 加载/扫描/心跳/Mermaid → stream-load.md
+- 加载/扫描/心跳/交接收尾与重连/Mermaid → stream-load.md
 - 分页/计数 → history-paging.md
 - 活动区、子代理折叠、纪要面板 → activity.md
 - 提示词预览 → system-prompt.md

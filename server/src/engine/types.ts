@@ -143,7 +143,10 @@ export interface MainEngine {
 
   // 观察
   snapshot(): { status: RunStatus; events: unknown[] };
-  waitingDetail(): WaitingDetail | null;
+  /** 交接准入也需检查尚未进入等待态的排队消息与后台任务。 */
+  waitingDetail(includeActive?: boolean): WaitingDetail | null;
+  /** 委派通知被交接暂留时，主动复核已经收到 result 的等待轮。 */
+  settleWaiting?(): void;
 
   // 能力可选（由 caps 声明，Manager 先查再调）
   request(subtype: string, extra?: Json, timeoutMs?: number): Promise<Json>;
