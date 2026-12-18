@@ -83,11 +83,55 @@ it.each([{ version: '3.5.0' }, { resolved: 'https://example.invalid/archive.tgz'
   },
 );
 
-it('下载失败和超大响应均在解包前中止', async () => {
+it('下载将 30 秒超时信号原样传给 fetch，保留请求失败原因', async () => {
   vi.spyOn(native, 'windowsNativePath').mockReturnValue(join(dir, 'missing'));
-  await expect(packageWindowsNative(dir)).rejects.toThrow(/HTTP 403/);
-  fetchMock.mockResolvedValueOnce(new Response(new Uint8Array(2 * 1024 * 1024 + 1)));
-  await expect(packageWindowsNative(dir)).rejects.toThrow(/归档过大/);
+  const signal = new AbortController().signal;
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(signal);
+  const failure = new TypeError('fetch failed');
+  fetchMock.mockRejectedValueOnce(failure);
+  await expect(packageWindowsNative(dir)).rejects.toBe(failure);
+  expect(timeout.mock.calls).toEqual([[30_000]]);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(signal);
+});
+
+it.each([
+  { status: 403, body: 'Forbidden' },
+  { status: 200, body: null },
+])('下载失败时保留包名和 HTTP $status 诊断', async ({ status, body }) => {
+  vi.spyOn(native, 'windowsNativePath').mockReturnValue(join(dir, 'missing'));
+  fetchMock.mockResolvedValueOnce(new Response(body, { status }));
+  await expect(packageWindowsNative(dir)).rejects.toMatchObject({
+    name: 'Error', message: `下载 ${pkg} 失败：HTTP ${status}`,
+  });
+  expect(existsSync(join(dir, 'windows-native'))).toBe(false);
+});
+
+const limit = 2 * 1024 * 1024;
+const mismatch = `${pkg} 归档 SHA-512 不匹配`;
+const tooLarge = `${pkg} 归档过大`;
+it.each([
+  { chunks: [], expected: mismatch },
+  { chunks: [1], expected: mismatch },
+  { chunks: [limit - 1], expected: mismatch },
+  { chunks: [limit], expected: mismatch },
+  { chunks: [limit + 1], expected: tooLarge },
+  { chunks: [limit - 2, 1], expected: mismatch },
+  { chunks: [limit - 1, 1], expected: mismatch },
+  { chunks: [limit - 1, 2], expected: tooLarge },
+  { chunks: [limit, 1], expected: tooLarge },
+])('下载按累计字节数限制归档，分块 $chunks 应报 $expected', async ({ chunks, expected }) => {
+  vi.spyOn(native, 'windowsNativePath').mockReturnValue(join(dir, 'missing'));
+  // 显式控制块边界。空流有 body，仍须进入摘要校验。
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const size of chunks) controller.enqueue(new Uint8Array(size));
+      controller.close();
+    },
+  });
+  fetchMock.mockResolvedValueOnce(new Response(stream));
+  await expect(packageWindowsNative(dir)).rejects.toMatchObject({ name: 'Error', message: expected });
+  expect(existsSync(join(dir, 'windows-native'))).toBe(false);
 });
 
 async function testArchive() {

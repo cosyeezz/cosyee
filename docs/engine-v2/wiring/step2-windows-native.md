@@ -20,6 +20,8 @@ Windows x64 直连宿主在首次需要进程托管时调用 `loadWindowsNative(
 
 - `server/src/engine/runtime/windowsNative.test.ts` 模拟文件和模块边界，覆盖懒加载、平台、开发与发布定位、缺件、截断、同尺寸篡改、ABI 和缓存。非 Windows 不加载原生件。
 - `server/scripts/windowsNative.test.ts` 覆盖锁、下载失败、归档限额、摘要、条目和许可。Windows x64 已装平台包时额外验证源码及独立 ESM 包的 `GetCurrentProcessId`。VM 检查只运行 `server/src/vm/engine-host.test.ts` 的「打包依赖清单与宿主打包」。
+- 下载边界用例强制模拟本地缺件，拦截 `fetch`，核对 `AbortSignal.timeout(30_000)` 返回的信号按原对象传入，且请求失败时保留原错误。HTTP 403 带正文和 HTTP 200 无响应体都要报告包名及状态码。有响应体的空流和 1 字节流进入 SHA-512 校验。
+- 用受控流分别按单块和多块送入 2 MiB 减 1 字节、恰好 2 MiB、2 MiB 加 1 字节。前两种测试数据应报「归档 SHA-512 不匹配」，后一种应报「归档过大」。首块恰达上限后再来 1 字节也要拒绝。这组测试离线运行，原生件与许可仍需单独实核。
 - 在隔离前缀用 `npm ci --os=linux --cpu=x64 --ignore-scripts` 模拟无 Windows 可选包。独立和桌面构建均放到新临时目录，替换 web 占位文件并禁用清空目录。实际入口只打包，另用加载器作为安全入口验证调用。两边 VM 清单均为 145 项，与改前逐字节一致。未运行真实 Linux CI、Electron、安装程序和引擎服务。
 
 ## 首载和复用
