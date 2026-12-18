@@ -3,8 +3,9 @@ import { contextWindowOf, type EngineModel } from '@cosyee/shared';
 import { N, SR } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver } from '../../contract.js';
+import { currentStartSignal } from '../../shared/startScope.js';
 import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
-import { locate, rpcError, type Cli, type Json } from './common/rpc.js';
+import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 import { Session, type Limits, type Prompt } from './common/session.js';
 import { fileToolShape, mcpOutput, parseChanges, unwrapShellCommand } from './items.js';
 import { CodexPool, limits, models, textConfig } from './pool.js';
@@ -94,37 +95,54 @@ class CodexSession extends Session {
     super('codex', ctx, spec, emit, limits);
   }
 
-  async open() {
+  async open(signal: AbortSignal, claim: (id: string) => void) {
     const spec = this.spec;
     const purpose = spec.ephemeral ? 'text' : spec.kind === 'delegate' ? 'delegate' : 'chat';
+    const resume = spec.native?.id;
     await this.bridge.listen();
-    this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose);
+    this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose, signal);
+    checkCancelled(signal);
     const params = {
       threadId: spec.native?.id, cwd: spec.cwd, model: spec.model, developerInstructions: instructions(spec),
       config: configFor(spec, this.bridge.url), ...(spec.ephemeral ? { ephemeral: true, environments: [], sandbox: 'read-only' } : {}),
     };
     // resume 的累计用量会早于响应到达。只接收基线，绝不重放历史消息。
-    const resume = spec.native?.id;
     if (resume) {
       if (this.rpc.listeners.has(resume)) throw fault('CONFLICT', '线程正忙');
       this.rpc.listeners.set(resume, this);
     }
-    const { thread, model } = await this.rpc.call(resume ? 'thread/resume' : 'thread/start', params, 180000)
-      .finally(() => { if (resume) this.rpc.listeners.delete(resume); });
-    if (this.rpc.listeners.has(thread?.id)) throw fault('CONFLICT', '线程正忙');
+    const detach = () => {
+      if (resume && this.rpc.listeners.get(resume) === this) this.rpc.listeners.delete(resume);
+    };
+    // 取消与迟到回复可能在同一调用栈。失败立即摘除，成功则一直保留到线程绑定。
+    const result = await this.rpc.call(resume ? 'thread/resume' : 'thread/start', params, 180000, resume ? msg => {
+      if (msg?.error || msg?.result?.thread?.id !== resume) detach();
+    } : undefined, signal);
+    // 响应已被 RPC 接收，await 续体执行前仍可能取消。
+    if (signal.aborted) {
+      detach();
+      this.rpc.onLateResult?.(result);
+      throw cancelled(signal);
+    }
+    const { thread, model } = result;
+    if (!resume && thread?.id) {
+      if (this.rpc.listeners.has(thread.id)) throw fault('CONFLICT', '线程正忙');
+      claim(thread.id);
+      this.rpc.listeners.set(thread.id, this);
+    }
     this.model = model || spec.model || this.model;
     this.legacy = thread?.historyMode === 'legacy';
     this.bind(thread?.id);
-    this.rpc.listeners.set(this.id, this);
     this.opening = false;
-    await this.discover();
-    return this;
+    await this.discover(signal);
+    if (this.closing || this.rpc.closed) throw fault('ENGINE_UNAVAILABLE', '进程已退出');
   }
 
-  private async discover() {
+  private async discover(signal: AbortSignal) {
     let cursor: string | null = null;
     for (let page = 0; page < 100; page++) {
-      const res: Json | null = await this.rpc.call('mcpServerStatus/list', { threadId: this.id, cursor }, 5000).catch(() => null);
+      const res: Json | null = await this.rpc.call('mcpServerStatus/list', { threadId: this.id, cursor }, 5000,
+        undefined, signal).catch(() => null);
       if (!res) return;
       for (const server of res.data ?? res.servers ?? []) {
         if (!server.name || server.name === 'cosyee') continue;
@@ -524,18 +542,38 @@ class CodexSession extends Session {
 
 export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): EngineDriver {
   const pool = new CodexPool(ctx, opts.cli, opts.idleMs);
-  const catalog = new Map<string, { at: number; list: Promise<EngineModel[]> }>();
+  type Catalog = { at: number; list: Promise<EngineModel[]>; ready?: EngineModel[]; waiters: Set<Waiter<EngineModel[]>> };
+  const catalog = new Map<string, Catalog>();
+  const starting = new Map<AbortController, { account: string; done: Promise<void> }>();
+  const releasing = new Map<string | undefined, Promise<void>>();
   const sessions = new Map<CodexSession, string>();
-  const writers = new Set<string>();
+  const writers = new Map<string, CodexSession>();
   const probe = async <T>(a: DriverAccount, fn: (rpc: Lease['rpc']) => Promise<T>) => {
+    if (releasing.has(undefined) || releasing.has(a.accountId)) throw cancelled();
     const lease = await pool.acquire(a, ctx.workDir, 'probe');
     try { return await fn(lease.rpc); } finally { await lease.release(); }
   };
-  async function release(id?: string) {
-    await Promise.all([...sessions].filter(([, a]) => !id || a === id).map(([s]) => s.close()));
-    await pool.release(id);
-    if (id) catalog.delete(id);
-    else catalog.clear();
+  async function drain(id?: string) {
+    const closing: Promise<void>[] = [];
+    for (const [controller, entry] of starting) {
+      if (id && entry.account !== id) continue;
+      controller.abort(cancelled());
+      closing.push(entry.done);
+    }
+    for (const [session, account] of sessions) if (!id || account === id) closing.push(session.close());
+    try { await Promise.all(closing); }
+    finally {
+      if (id) catalog.delete(id);
+      else catalog.clear();
+      await pool.release(id);
+    }
+  }
+  function release(id?: string) {
+    const active = releasing.get(undefined) ?? releasing.get(id);
+    if (active) return active;
+    const task = drain(id).finally(() => releasing.delete(id));
+    releasing.set(id, task);
+    return task;
   }
   return {
     async probe() {
@@ -545,9 +583,17 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
     async models(a) {
       const hit = catalog.get(a.accountId);
       if (hit && Date.now() - hit.at < 60000) return hit.list;
-      const list = probe(a, models);
-      catalog.set(a.accountId, { at: Date.now(), list });
-      try { return await list; } catch (e) { catalog.delete(a.accountId); throw e; }
+      const entry: Catalog = { at: Date.now(), list: probe(a, models), waiters: new Set() };
+      catalog.set(a.accountId, entry);
+      try {
+        entry.ready = await entry.list;
+        for (const waiter of entry.waiters) waiter.resolve(entry.ready);
+        return entry.ready;
+      } catch (e) {
+        if (catalog.get(a.accountId) === entry) catalog.delete(a.accountId);
+        for (const waiter of entry.waiters) waiter.reject(e);
+        throw e;
+      }
     },
     async quota(a) {
       const hit = pool.rates.get(a.accountId);
@@ -567,21 +613,38 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
     async start(spec, emit) {
       validate('codex', spec.resources, spec.ephemeral);
       const account = spec.account.accountId;
-      const list = await catalog.get(account)?.list ?? [];
-      const key = (id: string) => account + ':' + id;
-      if (spec.native && writers.has(key(spec.native.id))) throw fault('CONFLICT', '线程正忙');
-      if (spec.native) writers.add(key(spec.native.id));
-      const session = new CodexSession(ctx, { ...spec }, emit, pool, list, opts.limits, () => {
-        sessions.delete(session);
-        const id = spec.native?.id ?? session.native?.id;
-        if (id) writers.delete(key(id));
-      });
-      sessions.set(session, account);
+      if (releasing.has(undefined) || releasing.has(account)) throw cancelled();
+      const attempt = currentStartSignal();
+      const controller = new AbortController();
+      const signal = attempt ? AbortSignal.any([attempt, controller.signal]) : controller.signal;
+      let finish!: () => void;
+      starting.set(controller, { account, done: new Promise(resolve => { finish = resolve; }) });
       try {
-        await session.open();
-        writers.add(key(session.native!.id));
-        return session;
-      } catch (e) { await session.close(); throw e; }
+        const cached = catalog.get(account);
+        const list = cached ? cached.ready ?? await waitFor(cached.waiters, signal) : [];
+        checkCancelled(signal);
+        let writer: string | undefined;
+        const claim = (id: string) => {
+          const key = account + ':' + id;
+          if (writers.has(key)) throw fault('CONFLICT', '线程正忙');
+          writers.set(key, session);
+          writer = key;
+        };
+        const session = new CodexSession(ctx, { ...spec }, emit, pool, list, opts.limits, () => {
+          sessions.delete(session);
+          if (writer && writers.get(writer) === session) writers.delete(writer);
+        });
+        if (spec.native) claim(spec.native.id);
+        try {
+          await session.open(signal, claim);
+          checkCancelled(signal);
+          sessions.set(session, account);
+          return session;
+        } catch (e) { await session.close(); throw e; }
+      } finally {
+        starting.delete(controller);
+        finish();
+      }
     },
     release, dispose: () => release(),
   };

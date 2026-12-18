@@ -6,6 +6,14 @@ import { EngineFault, fault, type DriverAccount, type DriverContext, type Driver
 export type Json = Record<string, any>;
 export type Cli = NonNullable<DriverContext['cli']>;
 
+export function cancelled(signal?: AbortSignal) {
+  return signal?.reason instanceof EngineFault ? signal.reason : fault('CANCELLED', '启动已取消');
+}
+
+export function checkCancelled(signal?: AbortSignal) {
+  if (signal?.aborted) throw cancelled(signal);
+}
+
 export function childEnv(account: DriverAccount): Record<string, string | undefined> {
   const unset = new Set((account.unset ?? []).map(k => k.toUpperCase()));
   const env: Record<string, string | undefined> = {};
@@ -61,6 +69,7 @@ export class Rpc {
   readonly listeners = new Map<string, Listener>();
   readonly proc: DriverProcess;
   onGlobal?: (method: string, params: Json) => void;
+  onLateResult?: (result: Json) => void;
 
   constructor(ctx: DriverContext, cli: Cli, args: string[], cwd: string, env: NodeJS.ProcessEnv, readonly acp = false) {
     this.proc = ctx.spawn(cli.command, [...cli.args ?? [], ...args], { cwd, env });
@@ -106,14 +115,16 @@ export class Rpc {
   }
 
   call(method: string, params: Json, timeout = 30_000,
-    onSettle?: (msg?: Json, error?: EngineFault) => void): Promise<Json> {
+    onSettle?: (msg?: Json, error?: EngineFault) => void, signal?: AbortSignal): Promise<Json> {
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       const timer = timeout ? setTimeout(() => finish(undefined, fault('TIMEOUT', '引擎请求超时', { retryable: true })), timeout) : undefined;
+      const abort = () => finish(undefined, cancelled(signal));
       const finish = (msg?: Json, error?: EngineFault) => {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         let failure = error;
         try {
           onSettle?.(msg, error);
@@ -124,6 +135,8 @@ export class Rpc {
         else resolve(msg?.result ?? {});
       };
       this.pending.set(id, finish);
+      if (signal?.aborted) return abort();
+      signal?.addEventListener('abort', abort, { once: true });
       try { this.write({ id, method, params }); }
       catch (e) { finish(undefined, e as EngineFault); }
     });
@@ -131,7 +144,14 @@ export class Rpc {
 
   private receive(msg: Json) {
     const { id, method, params = {} } = msg;
-    if (!method) return this.pending.get(id)?.(msg);
+    if (!method) {
+      const finish = this.pending.get(id);
+      if (finish) finish(msg);
+      else if (!this.closed && msg.result && Number.isSafeInteger(id) && id > 0 && id <= this.id) {
+        this.onLateResult?.(msg.result);
+      }
+      return;
+    }
     const key = params.threadId ?? params.thread?.id ?? params.sessionId ?? params.conversationId;
     const listener = this.listeners.get(key) ?? (this.acp && !key ? this.listeners.values().next().value : undefined);
     if (id == null) {
@@ -145,28 +165,53 @@ export class Rpc {
   }
 }
 
+export interface Waiter<T> {
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+// 只向共享任务登记一个可移除的等待者，取消后不在挂起的 Promise 上留下回调。
+export function waitFor<T>(waiting: Set<Waiter<T>>, signal?: AbortSignal, onReject?: () => void) {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => waiter.reject(cancelled(signal));
+    const detach = () => {
+      waiting.delete(waiter);
+      signal?.removeEventListener('abort', abort);
+    };
+    const waiter: Waiter<T> = {
+      resolve(value) { detach(); resolve(value); },
+      reject(error) { detach(); onReject?.(); reject(error); },
+    };
+    waiting.add(waiter);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
 // FIFO 容量与运行时的会话消息队列分开。空闲后按最后释放时间回收。
 export class Slots {
   private busy = 0;
-  private waiting: { resolve: () => void; reject: (e: EngineFault) => void }[] = [];
+  private waiting = new Set<Waiter<void>>();
   constructor(private max: number) {}
 
-  async take() {
-    if (this.busy >= this.max) {
-      await new Promise<void>((resolve, reject) => this.waiting.push({ resolve, reject }));
-    } else this.busy++;
+  async take(signal?: AbortSignal) {
+    if (this.busy >= this.max) await waitFor(this.waiting, signal);
+    else this.busy++;
     let released = false;
-    return () => {
+    const give = () => {
       if (released) return;
       released = true;
-      const next = this.waiting.shift();
+      const next = this.waiting.values().next().value;
       if (next) next.resolve();
       else this.busy--;
     };
+    // 前一个租户已让出槽位，但排队者还没从 await 返回。
+    if (signal?.aborted) { give(); throw cancelled(signal); }
+    return give;
   }
 
   cancel() {
-    for (const w of this.waiting.splice(0)) w.reject(fault('CANCELLED', '账号正在释放'));
+    for (const waiter of this.waiting) waiter.reject(fault('CANCELLED', '账号正在释放'));
   }
 
   get empty() { return !this.busy; }

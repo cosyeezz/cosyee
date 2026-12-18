@@ -1,28 +1,13 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { EngineFault, fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverSession } from '../contract.js';
+import { EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession } from '../contract.js';
+import { currentStartSignal, starts, withoutStartAttempt, type Scope } from '../shared/startScope.js';
+
+export { currentStartSignal, withoutStartAttempt } from '../shared/startScope.js';
 
 // 一次启动可能串行执行安装检查、握手、恢复和工具发现。单个恢复 RPC 就允许 180 秒。
 export const START_TIMEOUT_MS = 15 * 60_000;
 
 type Emit = (event: DriverEvent) => void;
 type Spawn = DriverContext['spawn'];
-interface Scope {
-  signal?: AbortSignal;
-  children?: Set<DriverProcess>;
-  clean?: (fn: () => Promise<void>) => void;
-}
-
-const starts = new AsyncLocalStorage<Scope | undefined>();
-
-/** 事件回调和由池独立管理的共享进程不归触发它们的那次启动所有。 */
-export function withoutStartAttempt<T>(fn: () => T): T {
-  return starts.run(undefined, fn);
-}
-
-/** 仅供本地代理取信号，不能把它放进 DriverStart。 */
-export function currentStartSignal() {
-  return starts.getStore()?.signal;
-}
 
 /** 每个 DriverContext 包一次。成功后同一异步链上的正常重启直接走原 spawn。 */
 export function trackStartSpawn(spawn: Spawn): Spawn {

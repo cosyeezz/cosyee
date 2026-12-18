@@ -98,6 +98,7 @@
 - `server/src/delegate/codexProtocol.ts`：Codex 驱动/池仍用于协议常量、分页解析；第 2 步删除旧 delegate 前再迁入。
 - `server/src/paths.ts`、`server/src/delegate/migrate/{codex,agy}.ts`：`host.ts`、`agy/index.ts` 用于账号根与旧原生会话迁移，保留到旧数据兼容验证结束。
 - `server/src/engine/resources/tools.ts`：仅共享纯策略函数 `toolAllowed`/`EffectiveToolPolicy`，避免 C/E 两套语义漂移。
+- Codex 的 `driver.ts` 和 `pool.ts` 使用 `server/src/engine/shared/startScope.ts` 读取本地启动信号、隔离共享进程。该模块仅运行时依赖 `node:async_hooks`，第 2 步保留。只有 `pool.test.ts` 直接引用 `runtime/startAttempt.ts` 来验证取消和交接，详见 [Codex 池取消隔离](step2-codex-pool.md)。
 - 测试资产：`adapters/agy/fake.mjs`（支持 `ask-form`、`ask-form-2`、`usage-<N>`、`unknown-component`、`FAKE_AGY_FALLBACK/UNKNOWN` 等）、`adapters/codex/common/{conformance,fixture}.ts`、`conformance/suite.ts`、`runtime/testing.ts`；旧 `engine/codex/fake-app-server.mjs` 仍由 Codex fixture 引用。
 
 ## 已知限制

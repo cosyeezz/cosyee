@@ -1,7 +1,8 @@
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { MIN_CODEX_VERSION, parseModelPage, versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverContext } from '../../contract.js';
-import { childEnv, locate, Rpc, Slots, type Cli, type Json } from './common/rpc.js';
+import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope.js';
+import { cancelled, checkCancelled, childEnv, locate, Rpc, Slots, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 
 const disabled = ['hooks', 'computer_use', 'multi_agent', 'goals', 'sleep_tool', 'plugins', 'apps', 'tool_suggest',
   'image_generation', 'browser_use'].map(k => 'features.' + k);
@@ -45,7 +46,15 @@ export async function models(rpc: Rpc) {
   return list;
 }
 
-type Worker = { refs: number; ready: Promise<Rpc>; timer?: NodeJS.Timeout; retired?: boolean };
+type Worker = {
+  refs: number;
+  controller: AbortController;
+  waiters: Set<Waiter<Rpc>>;
+  starting?: Promise<void>;
+  rpc?: Rpc;
+  timer?: NodeJS.Timeout;
+  retired?: boolean;
+};
 type Group = { account: string; slots: Slots; workers: Worker[] };
 
 export class CodexPool {
@@ -54,8 +63,9 @@ export class CodexPool {
   readonly rates = new Map<string, { at: number; windows: QuotaWindow[] }>();
   constructor(private ctx: DriverContext, private cli?: Cli, private idleMs?: number) {}
 
-  async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = []): Promise<Rpc> {
+  async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal): Promise<Rpc> {
     const cli = await locate(this.ctx, 'codex', this.cli);
+    checkCancelled(signal);
     const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=false'),
       'features.multi_agent_v2.max_concurrent_threads_per_session=1', 'skills.include_instructions=false',
       'skills.bundled.enabled=false', 'tools.experimental_request_user_input.enabled=false'];
@@ -66,81 +76,127 @@ export class CodexPool {
     this.all.set(rpc, account.accountId);
     void rpc.proc.exited.then(() => this.all.delete(rpc), () => this.all.delete(rpc));
     rpc.onGlobal = (method, p) => {
-      if (method !== 'account/rateLimits/updated') return;
+      if (rpc.closed || method !== 'account/rateLimits/updated') return;
       const windows = limits(p);
       if (windows) this.rates.set(account.accountId, { at: Date.now(), windows });
     };
     try {
       const res = await rpc.call('initialize', {
         clientInfo: { name: 'cosyee', version: '1' }, capabilities: { experimentalApi: textOnly, requestAttestation: false },
-      });
+      }, undefined, undefined, signal);
+      checkCancelled(signal);
       rpc.notify('initialized', {});
       const version = /(\d+\.\d+\.\d+)/.exec(res.userAgent)?.[1] ?? cli.version;
       if (version && versionLess(version, MIN_CODEX_VERSION)) throw fault('ENGINE_UNAVAILABLE', 'Codex 版本过低');
       if (textOnly) {
         if (!version || versionLess(version, '0.175.0')) throw fault('UNSUPPORTED', '当前 Codex 不支持安全文本模式');
-        const { config } = await rpc.call('config/read', { cwd });
+        const { config } = await rpc.call('config/read', { cwd }, undefined, undefined, signal);
+        checkCancelled(signal);
         if (!config || typeof config !== 'object') throw fault('UNSUPPORTED', '无法核实文本模式配置');
         const inherited = Object.entries<Json>(config.mcp_servers ?? {}).filter(([, v]) => v?.enabled !== false).map(([k]) => k);
         if (inherited.length) {
           if (hidden.length) throw fault('UNSUPPORTED', '无法关闭文本模式的 MCP 服务');
           await rpc.stop();
-          return await this.open(account, cwd, true, inherited);
+          return await this.open(account, cwd, true, inherited, signal);
         }
       }
       return rpc;
     } catch (e) { await rpc.stop(); throw e; }
   }
 
-  async acquire(account: DriverAccount, cwd: string, purpose: 'chat' | 'text' | 'delegate' | 'probe') {
+  private prune(key: string, group: Group) {
+    if (!group.workers.length && group.slots.empty && this.groups.get(key) === group) this.groups.delete(key);
+  }
+
+  private remove(key: string, group: Group, worker: Worker) {
+    clearTimeout(worker.timer);
+    group.workers = group.workers.filter(w => w !== worker);
+    this.prune(key, group);
+  }
+
+  private create(key: string, group: Group, account: DriverAccount, cwd: string, textOnly: boolean) {
+    const worker: Worker = { refs: 0, controller: new AbortController(), waiters: new Set() };
+    group.workers.push(worker);
+    // 进程、握手和退出回调都归池。首租户可能早于其他等待者离开。
+    worker.starting = withoutStartAttempt(async () => {
+      const { signal } = worker.controller;
+      try {
+        const rpc = await this.open(account, cwd, textOnly, [], signal);
+        if (signal.aborted) return await rpc.stop();
+        worker.rpc = rpc;
+        const retire = () => {
+          worker.retired = true;
+          if (!worker.refs) this.remove(key, group, worker);
+        };
+        void rpc.proc.exited.then(retire, retire);
+        // 已取消的 thread/start 可能仍成功。不要保留原会话或注销已被再次续接的线程。
+        rpc.onLateResult = ({ thread }) => {
+          if (!thread?.id || rpc.listeners.has(thread.id)) return;
+          void rpc.call('thread/unsubscribe', { threadId: thread.id }, 5000).catch(() => {
+            retire();
+            if (!worker.refs) void rpc.stop();
+          });
+        };
+        for (const waiter of worker.waiters) waiter.resolve(rpc);
+      } catch (e) {
+        this.remove(key, group, worker);
+        for (const waiter of worker.waiters) waiter.reject(e);
+      }
+    });
+    return worker;
+  }
+
+  async acquire(account: DriverAccount, cwd: string, purpose: 'chat' | 'text' | 'delegate' | 'probe',
+    signal = currentStartSignal()) {
+    checkCancelled(signal);
     if (purpose === 'chat') {
-      const rpc = await this.open(account, cwd);
+      const rpc = await this.open(account, cwd, false, [], signal);
+      if (signal?.aborted) { await rpc.stop(); throw cancelled(signal); }
       return { rpc, release: async () => rpc.stop() };
     }
     const key = JSON.stringify([account.accountId, account.home, cwd, purpose]);
     const group = this.groups.get(key) ?? { account: account.accountId, slots: new Slots(12), workers: [] as Worker[] };
     this.groups.set(key, group);
-    const give = await group.slots.take();
-    if (this.groups.get(key) !== group) { give(); throw fault('CANCELLED', '进程池已关闭'); }
-    let worker = group.workers.find(w => !w.retired && w.refs < 4);
-    const created = !worker;
-    if (!worker) {
-      worker = { refs: 0, ready: this.open(account, cwd, purpose === 'text') };
-      group.workers.push(worker);
+    let give: () => void;
+    try { give = await group.slots.take(signal); }
+    catch (e) { this.prune(key, group); throw e; }
+    if (signal?.aborted || this.groups.get(key) !== group) {
+      give();
+      this.prune(key, group);
+      throw cancelled(signal);
     }
+    const worker = group.workers.find(w => !w.retired && w.refs < 4)
+      ?? this.create(key, group, account, cwd, purpose === 'text');
     clearTimeout(worker.timer);
     worker.refs++;
-    const remove = () => {
-      clearTimeout(worker.timer);
-      group.workers = group.workers.filter(w => w !== worker);
-      if (!group.workers.length && group.slots.empty && this.groups.get(key) === group) this.groups.delete(key);
+    let returned = false;
+    const release = async (force = false) => {
+      if (returned) return;
+      returned = true;
+      const rpc = worker.rpc;
+      if (force || rpc?.closed) worker.retired = true;
+      give();
+      if (--worker.refs) return;
+      if (!rpc) {
+        this.remove(key, group, worker);
+        worker.controller.abort();
+      } else if (worker.retired || this.groups.get(key) !== group) {
+        this.remove(key, group, worker);
+        await rpc.stop();
+      } else {
+        worker.timer = withoutStartAttempt(() => setTimeout(() => {
+          this.remove(key, group, worker);
+          void rpc.stop();
+        }, this.idleMs ?? (group.workers.length > 1 ? 120000 : 600000)));
+        worker.timer.unref();
+      }
     };
-    try {
-      const rpc = await worker.ready;
-      if (created) void rpc.proc.exited.then(() => {
-        worker.retired = true;
-        if (worker.refs === 0) remove();
-      }, () => { worker.retired = true; });
-      if (rpc.closed || this.groups.get(key) !== group) throw fault('ENGINE_UNAVAILABLE', '进程已退出');
-      let returned = false;
-      return { rpc, release: async (force = false) => {
-        if (returned) return;
-        returned = true;
-        if (force || rpc.closed) worker.retired = true;
-        give();
-        if (--worker.refs) return;
-        if (worker.retired || this.groups.get(key) !== group) {
-          remove();
-          await rpc.stop();
-        } else {
-          worker.timer = setTimeout(() => {
-            remove();
-            void rpc.stop();
-          }, this.idleMs ?? (group.workers.length > 1 ? 120000 : 600000));
-          worker.timer.unref();
-        }
-      } };
-    } catch (e) { give(); remove(); throw e; }
+    const rpc = worker.rpc ?? await waitFor(worker.waiters, signal, () => { void release(); });
+    if (signal?.aborted || rpc.closed || this.groups.get(key) !== group) {
+      await release();
+      throw signal?.aborted ? cancelled(signal) : fault('ENGINE_UNAVAILABLE', '进程已退出');
+    }
+    return { rpc, release };
   }
 
   async release(accountId?: string) {
@@ -151,12 +207,16 @@ export class CodexPool {
       g.slots.cancel();
       for (const w of g.workers) {
         clearTimeout(w.timer);
-        stops.push(w.ready.then(r => r.stop(), () => {}));
+        if (!w.rpc) {
+          w.controller.abort();
+          for (const waiter of w.waiters) waiter.reject(cancelled());
+          stops.push(w.starting!);
+        }
       }
     }
     for (const [rpc, id] of this.all) if (!accountId || accountId === id) stops.push(rpc.stop());
-    await Promise.all(stops);
     if (accountId) this.rates.delete(accountId);
     else this.rates.clear();
+    await Promise.all(stops);
   }
 }
