@@ -1,0 +1,701 @@
+import { createServer, type AddressInfo } from 'node:net';
+import type { ChildProcess } from 'node:child_process';
+import { lstat as fsLstat, link as hardlink, mkdir, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  fault, type AccountSite, type DriverProcess, type GuestInstall, type Link,
+  type NamespaceNetwork, type SandboxHandle, type VmHost,
+} from '../engine/contract.ts';
+import { drvfs } from './paths.ts';
+import {
+  bridgeFactory, createSandboxHost, loopback, prepare, type NextBridge, type SandboxOptions,
+} from './sandbox.ts';
+import type { IsolatedProject } from './readonly.ts';
+import { junction, memoryLink, tempDir, waitFor } from './testkit.ts';
+
+const isWindows = process.platform === 'win32';
+
+describe('bridgeFactory 可重拨桥接', () => {
+  function fakeVm() {
+    const spawns: { argv: readonly string[]; stdin: PassThrough; stdout: PassThrough; stderr: PassThrough;
+      finish: (result?: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      stopped: () => boolean; exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> }[] = [];
+    const vm: VmHost = {
+      paths: drvfs,
+      async status() { return { kind: 'wsl2', state: 'running' }; },
+      async ensure() {},
+      async exec() { return { code: 0, stdout: '', stderr: '' }; },
+      spawn(argv) {
+        const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+        let resolveExit!: (result: { code: number | null; signal: NodeJS.Signals | null }) => void;
+        const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(r => { resolveExit = r; });
+        let done = false, stopped = false;
+        const finish = (result: { code: number | null; signal: NodeJS.Signals | null } = { code: 0, signal: null }) => {
+          if (done) return;
+          done = true;
+          resolveExit(result);
+        };
+        const task: DriverProcess = {
+          child: { stdin, stdout, stderr } as unknown as ChildProcess,
+          pid: 100 + spawns.length,
+          exited,
+          async stop() {
+            stopped = true;
+            stdin.end();
+            stdout.end();
+            stderr.end();
+            finish();
+            await exited;
+          },
+        };
+        spawns.push({ argv, stdin, stdout, stderr, finish, stopped: () => stopped, exited });
+        return task;
+      },
+      async stop() {},
+      onState() { return () => {}; },
+    };
+    return { vm, spawns };
+  }
+
+  it('每次拨号起独立桥进程和 Duplex，close 销毁全部并拒绝后续拨号', async () => {
+    const { vm, spawns } = fakeVm();
+    const bf = bridgeFactory(vm, '/opt/engine/host-x/sandbox.py', 'sandbox-id');
+    const [a, b] = await Promise.all([bf.nextBridge(new AbortController().signal), bf.nextBridge(new AbortController().signal)]);
+    expect(a).not.toBe(b);
+    expect(spawns.map(s => s.argv)).toEqual([
+      ['python3', '-I', '/opt/engine/host-x/sandbox.py', 'bridge', 'sandbox-id'],
+      ['python3', '-I', '/opt/engine/host-x/sandbox.py', 'bridge', 'sandbox-id'],
+    ]);
+    const fromTask = new Promise<Buffer>(resolve => spawns[0].stdin.once('data', c => resolve(Buffer.from(c))));
+    a.write('to-vm');
+    expect((await fromTask).toString()).toBe('to-vm');
+    const fromIo = new Promise<Buffer>(resolve => a.once('data', c => resolve(Buffer.from(c))));
+    spawns[0].stdout.write('to-host');
+    expect((await fromIo).toString()).toBe('to-host');
+    expect(spawns[0].stderr.readableFlowing).toBe(true);
+    bf.close();
+    expect(a.destroyed).toBe(true);
+    expect(b.destroyed).toBe(true);
+    await expect(bf.nextBridge(new AbortController().signal)).rejects.toMatchObject({ code: 'CANCELLED' });
+  });
+
+  it('拨号前/后的取消、进程退出和缺少流都会销毁桥', async () => {
+    const { vm, spawns } = fakeVm();
+    const bf = bridgeFactory(vm, '/sandbox.py', 'id');
+    const pre = new AbortController();
+    pre.abort();
+    await expect(bf.nextBridge(pre.signal)).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(spawns).toHaveLength(0);
+    const post = new AbortController();
+    const io = await bf.nextBridge(post.signal);
+    post.abort();
+    expect(io.destroyed).toBe(true);
+    const io2 = await bf.nextBridge(new AbortController().signal);
+    spawns[1].finish({ code: 1, signal: null });
+    await waitFor(() => io2.destroyed);
+    const missing = fakeVm();
+    const badVm = missing.vm;
+    badVm.spawn = () => ({
+      child: { stdin: null, stdout: null, stderr: null } as unknown as ChildProcess,
+      pid: -1, exited: Promise.resolve({ code: -1, signal: null }), stop: vi.fn(async () => {}),
+    });
+    await expect(bridgeFactory(badVm, '/x', 'id').nextBridge(new AbortController().signal))
+      .rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+  });
+});
+
+describe('loopback 宿主机回环转发', () => {
+  const servers: ReturnType<typeof createServer>[] = [];
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  });
+
+  async function echoServer() {
+    let connections = 0;
+    const server = createServer(socket => {
+      connections++;
+      socket.on('error', () => {});
+      socket.pipe(socket);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    return { port: (server.address() as AddressInfo).port, connections: () => connections };
+  }
+
+  it('只转发白名单端口，双向传输并在清理时断开连接', async () => {
+    const allowed = await echoServer();
+    const other = await echoServer();
+    const links = memoryLink();
+    const stop = loopback(links.b, [allowed.port]);
+    const stream = await links.a.openStream('vm.loopback', allowed.port);
+    const got = new Promise<Buffer>(resolve => stream.once('data', c => resolve(Buffer.from(c))));
+    stream.write('ping');
+    expect((await got).toString()).toBe('ping');
+    let rejected: boolean | undefined;
+    // Use a second live listener so bypassing the whitelist keeps the stream
+    // open and fails this wait instead of failing to connect anyway.
+    const bad = await links.a.openStream('vm.loopback', other.port);
+    bad.on('error', () => {});
+    bad.once('close', () => { rejected = true; });
+    try {
+      await waitFor(() => rejected === true, 3000);
+      expect(other.connections()).toBe(0);
+    } finally {
+      stop();
+      stream.destroy();
+      bad.destroy();
+    }
+    await waitFor(() => stream.destroyed);
+  });
+
+  it('限制 64 个并发转发连接', async () => {
+    const { port, connections } = await echoServer();
+    const links = memoryLink();
+    const stop = loopback(links.b, [port]);
+    const streams = await Promise.all(Array.from({ length: 64 }, () => links.a.openStream('vm.loopback', port)));
+    await waitFor(() => connections() === 64);
+    let rejected = false;
+    const extra = await links.a.openStream('vm.loopback', port);
+    extra.on('error', () => {});
+    extra.once('close', () => { rejected = true; });
+    await waitFor(() => rejected);
+    expect(connections()).toBe(64);
+    for (const stream of streams) stream.destroy();
+    stop();
+  });
+});
+
+describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
+  async function fixture(options: {
+    isolate?: SandboxOptions['isolate'];
+    networkState?: 'ok' | 'blocked';
+    mountCode?: number;
+    marker?: string;
+    ensureError?: Error;
+    netns?: string;
+    spec?: GuestInstall;
+  } = {}) {
+    const root = await tempDir('cosyee-sandbox-');
+    const bundle = join(root.path, 'bundle');
+    await mkdir(bundle);
+    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'])
+      await writeFile(join(bundle, file), `${file}-content`);
+    const account = join(root.path, 'account');
+    await mkdir(account);
+    const project = join(root.path, 'project');
+    await mkdir(project);
+    const reports: string[] = [];
+    const installSpec: GuestInstall = options.spec ?? { kind: 'npm', package: 'fake-cli', version: '1.0.0', bin: 'fake' };
+    const installTypes: string[] = [];
+    const execs: { argv: readonly string[]; input?: string | Uint8Array }[] = [];
+    const startInputs: string[] = [];
+    const startProcs: { stop: ReturnType<typeof vi.fn>; stdin: PassThrough; exited: boolean }[] = [];
+    let networkState = options.networkState ?? 'ok';
+    let mountCode = options.mountCode ?? 0;
+    const linkPair = { current: undefined as { a: Link; b: Link } | undefined };
+    let nextBridgeSeen: NextBridge | undefined;
+    const connectCalls: NextBridge[] = [];
+    const vm: VmHost = {
+      paths: drvfs,
+      async status() { return { kind: 'wsl2', state: 'running' }; },
+      async ensure() { if (options.ensureError) throw options.ensureError; },
+      async exec(argv, o) {
+        execs.push({ argv, input: o?.input });
+        if (argv[0] === 'bash' && argv[2]?.includes('install.lock')) return { code: 0, stdout: '', stderr: '' };
+        if (argv[0] === 'test') return { code: 1, stdout: '', stderr: '' };
+        if (argv[0] === 'mktemp') return { code: 0, stdout: '/opt/engine/host.abcd1234\n', stderr: '' };
+        if (argv[0] === 'bash' && argv[2]?.startsWith('cat >')) return { code: 0, stdout: '', stderr: '' };
+        if (argv[0] === 'bash' && argv[2]?.includes('ln -s ../wrapper.py')) return { code: 0, stdout: '', stderr: '' };
+        if (argv[0] === 'rm') return { code: 0, stdout: '', stderr: '' };
+        if (argv[0] === 'unshare' && argv.includes('mount')) {
+          return { code: mountCode, stdout: '', stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      spawn(argv) {
+        if (argv[0] === 'unshare' && argv.includes('start')) {
+          const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+          let resolveExit!: (result: { code: number | null; signal: NodeJS.Signals | null }) => void;
+          const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(r => { resolveExit = r; });
+          let done = false;
+          const finish = (result = { code: 0, signal: null as NodeJS.Signals | null }) => {
+            if (done) return;
+            done = true;
+            resolveExit(result);
+          };
+          let input = '';
+          stdin.on('data', chunk => {
+            input += Buffer.from(chunk).toString();
+            if (input.includes('\n')) {
+              startInputs.push(input);
+              setTimeout(() => { if (!stdout.destroyed) stdout.write(options.marker ?? 'OK\n'); }, 5);
+            }
+          });
+          stdin.on('finish', () => finish());
+          const stop = vi.fn(async () => {
+            stdin.end();
+            stdout.end();
+            stderr.end();
+            finish();
+            await exited;
+          });
+          const record = { stop, stdin, get exited() { return done; } };
+          startProcs.push(record);
+          return {
+            child: { stdin, stdout, stderr, pid: 4242 } as unknown as ChildProcess,
+            pid: 4242, exited, stop,
+          };
+        }
+        if (argv[0] === 'python3' && argv.includes('bridge')) {
+          const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+          return {
+            child: { stdin, stdout, stderr, pid: 5000 } as unknown as ChildProcess,
+            pid: 5000, exited: new Promise(() => {}), stop: async () => {},
+          };
+        }
+        throw new Error('未知 spawn: ' + argv.join(' '));
+      },
+      async stop() {},
+      onState() { return () => {}; },
+    };
+    const network: NamespaceNetwork = {
+      async ensure() {
+        if (networkState !== 'ok') throw fault('EGRESS_BLOCKED', '网络不可用');
+        return { netns: options.netns ?? '/run/netns/test' };
+      },
+      state() { return networkState as 'ok' | 'blocked'; },
+      onState() { return () => {}; },
+    };
+    const connect = (nextBridge: NextBridge) => {
+      connectCalls.push(nextBridge);
+      nextBridgeSeen = nextBridge;
+      const pair = memoryLink();
+      pair.b.handle('vm.mountpoints', async () => undefined);
+      linkPair.current = pair;
+      setTimeout(() => { if (pair.b.state !== 'closed') pair.b.emit('vm.ready', {}); }, 5);
+      return pair.a;
+    };
+    const host = createSandboxHost({
+      vm, network, machine: 'local', bundle, connect,
+      guestInstall: async type => { installTypes.push(type); return installSpec; },
+      report: message => { reports.push(message); },
+      isolate: options.isolate,
+    });
+    async function open(overrides: Partial<Parameters<typeof host.open>[0]> = {}) {
+      const spec: Parameters<typeof host.open>[0] = {
+        key: 'account-1', namespaceId: 'ns-1', type: 'fake',
+        site: {
+          home: '/storage', env: { TEST_ENV: '1' }, unset: ['OLD_ENV'], mounts: [
+            { host: account, guest: '/storage', mode: 'rw' },
+          ],
+        },
+        ...overrides,
+      };
+      const handle = await host.open(spec);
+      await waitFor(() => startInputs.length > 0);
+      return { handle, spec, input: JSON.parse(startInputs.at(-1)!.trim()) as {
+        netns: string; mounts: { host: string; guest: string; mode: string; file: boolean }[];
+        cliRoot: string; start: Record<string, unknown>;
+      } };
+    }
+    return {
+      root, bundle, account, project, vm, network, reports, execs, startInputs, startProcs, linkPair,
+      connectCalls, installTypes, installSpec, host, open, ensureLink: () => linkPair.current!,
+      setNetwork: (state: 'ok' | 'blocked') => { networkState = state; },
+      setMountCode: (code: number) => { mountCode = code; },
+      nextBridge: () => nextBridgeSeen,
+      cleanup: async () => {
+        // 所有打开的沙箱由测试自己关闭；这里只清理临时目录和未关闭的对端。
+        await root.remove();
+      },
+    };
+  }
+
+  it('prepare 校验 guest 路径、模式、存在性、硬链接与联接点', async () => {
+      const dir = await tempDir('cosyee-prepare-');
+    try {
+      const ok = await prepare({ host: join(dir.path, 'nested', 'dir'), guest: '/storage', mode: 'ro', create: true });
+      expect(ok).toEqual({ host: resolve(join(dir.path, 'nested', 'dir')), guest: '/storage', mode: 'ro', file: false });
+      await writeFile(join(dir.path, 'file.txt'), 'x');
+      const file = await prepare({ host: join(dir.path, 'file.txt'), guest: '/storage/f', mode: 'rw' });
+      expect(file.file).toBe(true);
+      const hard = join(dir.path, 'hard.txt');
+      await hardlink(join(dir.path, 'file.txt'), hard);
+      await expect(prepare({ host: hard, guest: '/storage/f', mode: 'ro' }))
+        .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      const target = await tempDir('cosyee-prepare-target-');
+      try {
+        await mkdir(target.path, { recursive: true });
+        const linkPath = join(dir.path, 'linked');
+        const remove = await junction(target.path, linkPath);
+        try {
+          await expect(prepare({ host: linkPath, guest: '/storage/link', mode: 'ro' }))
+            .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+        } finally { await remove(); }
+      } finally { await target.remove(); }
+      await expect(prepare({ host: join(dir.path, 'missing'), guest: '/storage/x', mode: 'ro' }))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+      const guests: { guest: string; mode: string }[] = [
+        { guest: '/etc/passwd', mode: 'ro' },
+        { guest: '/usr/local', mode: 'ro' },
+        { guest: '/bin/x', mode: 'ro' },
+        { guest: '/sbin/x', mode: 'ro' },
+        { guest: '/lib', mode: 'ro' },
+        { guest: '/lib/x', mode: 'ro' },
+        { guest: '/lib64', mode: 'ro' },
+        { guest: '/lib64/x', mode: 'ro' },
+        { guest: '/proc/x', mode: 'ro' },
+        { guest: '/dev/x', mode: 'ro' },
+        { guest: '/sys/x', mode: 'ro' },
+        { guest: '/engine/x', mode: 'ro' },
+        { guest: '/cli/x', mode: 'ro' },
+        { guest: '/ipc/x', mode: 'ro' },
+        { guest: '/start.json', mode: 'ro' },
+        { guest: '/run/x', mode: 'ro' },
+        { guest: 'storage', mode: 'ro' },
+        { guest: '/storage/', mode: 'ro' },
+        { guest: '/storage//x', mode: 'ro' },
+        { guest: '/storage/../x', mode: 'ro' },
+        { guest: '/storage/./x', mode: 'ro' },
+        { guest: '/storage/x\\y', mode: 'ro' },
+        { guest: '/storage/x\0y', mode: 'ro' },
+        { guest: '/storage/x\ny', mode: 'ro' },
+        { guest: '/storage', mode: 'bad' },
+      ];
+      let fileIndex = 0;
+      for (const guard of guests) {
+        const file = join(dir.path, `guard-${fileIndex++}.txt`);
+        await writeFile(file, 'x');
+        await expect(prepare({ host: file, ...guard } as never), JSON.stringify(guard))
+          .rejects.toMatchObject({ code: 'INVALID_ARGUMENT', message: '不安全的沙箱挂载路径' });
+      }
+      for (const host of ['/home/self/x', 'relative/path', '\\\\server\\share']) {
+        await expect(prepare({ host, guest: '/storage', mode: 'ro' } as never), host)
+          .rejects.toMatchObject({ code: 'INVALID_ARGUMENT', message: '只支持本地盘上的绝对路径' });
+      }
+      expect(ok.guest).toBe('/storage');
+      // A create:true mount that later fails validation must remove the
+      // directories it just created (including through a junction).
+      const rollbackTarget = await tempDir('cosyee-prepare-rollback-');
+      try {
+        const linkPath = join(dir.path, 'rollback-link');
+        const remove = await junction(rollbackTarget.path, linkPath);
+        try {
+          await expect(prepare({
+            host: join(linkPath, 'new', 'deep'), guest: '/storage', mode: 'ro', create: true,
+          })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT', message: '不安全的沙箱挂载路径' });
+          await expect(fsLstat(join(rollbackTarget.path, 'new'))).rejects.toMatchObject({ code: 'ENOENT' });
+        } finally { await remove(); }
+      } finally { await rollbackTarget.remove(); }
+    } finally { await dir.remove(); }
+  });
+
+  it('初始挂载失败会回滚本次 create 新建的宿主目录', async () => {
+    const f = await fixture();
+    try {
+      const first = join(f.root.path, 'batch-rollback', 'nested');
+      await expect(f.host.open({
+        key: 'rollback-1', namespaceId: 'ns-rollback', type: 'fake',
+        site: {
+          home: '/storage', env: {}, mounts: [
+            { host: first, guest: '/storage', mode: 'ro', create: true },
+            { host: join(f.root.path, 'never-created'), guest: '/etc/evil', mode: 'ro', create: true },
+          ],
+        },
+      })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      expect(f.startProcs).toHaveLength(0);
+      await expect(fsLstat(join(f.root.path, 'batch-rollback'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const a = join(f.root.path, 'nested-a');
+      const b = join(f.root.path, 'nested-b');
+      await expect(f.host.open({
+        key: 'rollback-2', namespaceId: 'ns-rollback', type: 'fake',
+        site: {
+          home: '/storage', env: {}, mounts: [
+            { host: a, guest: '/one', mode: 'ro', create: true },
+            { host: b, guest: '/one/two', mode: 'ro', create: true },
+          ],
+        },
+      })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      expect(f.startProcs).toHaveLength(0);
+      await expect(fsLstat(a)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fsLstat(b)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally { await f.cleanup(); }
+  });
+
+  it('无 isolate 时报告回退，启动参数、挂载、补挂和关闭清理正确', async () => {
+    const f = await fixture();
+    let handle: SandboxHandle | undefined;
+    try {
+      const opened = await f.open();
+      handle = opened.handle;
+      expect(f.reports).toContain('宿主机无法保证只读、禁联网和路径隔离，搜索和 Git 查询将由虚拟机执行');
+      expect(f.installTypes).toEqual(['fake']);
+      const input = opened.input;
+      expect(input.netns).toBe('/run/netns/test');
+      expect(input.mounts).toEqual([{ host: resolve(f.account), guest: '/storage', mode: 'rw', file: false }]);
+      expect(input.cliRoot).toMatch(/^\/opt\/engine\/cli-[a-f0-9]{64}$/);
+      expect(input.start).toMatchObject({
+        machine: 'local', type: 'fake', cli: { command: '/cli/bin/fake', version: '1.0.0' },
+        ports: [], env: { TEST_ENV: '1' }, unset: ['OLD_ENV'], accelerate: false,
+      });
+      // 安装目录/宿主部署以及启动参数都经过 fake vm.exec。
+      expect(f.execs.some(e => e.argv[0] === 'bash' && e.argv[2]?.includes('install.lock'))).toBe(true);
+      expect(f.execs.some(e => e.argv[0] === 'mktemp')).toBe(true);
+      expect(f.execs.some(e => e.argv[0] === 'bash' && e.argv[2]?.includes('ln -s ../wrapper.py'))).toBe(true);
+      expect(f.linkPair.current!.a.state).toBe('open');
+
+      // 运行中补挂项目：写入 mount 输入并记录活动挂载。
+      await handle.mount([{ host: f.project, guest: '/mnt/f/project', mode: 'ro' }]);
+      const mountCall = f.execs.find(e => e.argv[0] === 'unshare' && e.argv.includes('mount'));
+      expect(mountCall).toBeTruthy();
+      expect(JSON.parse(mountCall!.input!.toString())).toEqual([
+        { host: resolve(f.project), guest: '/mnt/f/project', mode: 'ro', file: false },
+      ]);
+      // 幂等重挂不重复执行。
+      const before = f.execs.filter(e => e.argv[0] === 'unshare' && e.argv.includes('mount')).length;
+      await handle.mount([{ host: f.project, guest: '/mnt/f/project', mode: 'ro' }]);
+      expect(f.execs.filter(e => e.argv[0] === 'unshare' && e.argv.includes('mount'))).toHaveLength(before);
+      // 同目标不同 host 或路径嵌套冲突。
+      await expect(handle.mount([{ host: f.account, guest: '/mnt/f/project', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(handle.mount([{ host: f.project, guest: '/storage/sub', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(handle.mount([{ host: f.account, guest: '/storage/sub', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'CONFLICT' });
+      await handle.mount([{ host: f.project, guest: '/project', mode: 'ro' }]);
+      await expect(handle.mount([{ host: f.account, guest: '/project/sub', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(handle.mount([{ host: f.project, guest: '/etc/x', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      f.setNetwork('blocked');
+      await expect(handle.mount([{ host: f.project, guest: '/blocked', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      f.setNetwork('ok');
+
+      const proc = f.startProcs[0];
+      expect(proc.exited).toBe(false);
+      await handle.close();
+      expect(proc.stop).toHaveBeenCalled();
+      expect(f.linkPair.current!.a.state).toBe('closed');
+      expect(f.linkPair.current!.b.state).toBe('closed');
+      await expect(handle.close()).resolves.toBeUndefined();
+    } finally {
+      await handle?.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+
+  it('isolate 启用加速并在补挂时授予项目视图，失败时报告并回退', async () => {
+    const grants: { root: string; closed: number }[] = [];
+    const isolate = vi.fn(async (root: string): Promise<IsolatedProject> => {
+      const grant = { root, closed: 0 };
+      grants.push(grant);
+      return {
+        async acquire() { throw new Error('未使用'); },
+        async close() { grant.closed++; },
+      };
+    });
+    const f = await fixture({ isolate });
+    let handle: SandboxHandle | undefined;
+    try {
+      const opened = await f.open({
+        site: {
+          home: '/storage', env: {}, mounts: [{ host: f.account, guest: '/storage', mode: 'ro' }],
+          loopback: [12345, 12345, 23456],
+        },
+      });
+      handle = opened.handle;
+      expect(f.reports).toHaveLength(0);
+      expect(opened.input.start.accelerate).toBe(true);
+      expect(opened.input.start.ports).toEqual([12345, 23456]);
+      expect(isolate).not.toHaveBeenCalled();
+      const guest = drvfs.toGuest(f.project);
+      await handle.mount([{ host: f.project, guest, mode: 'ro' }]);
+      expect(isolate).toHaveBeenCalledWith(resolve(f.project));
+      expect(grants).toHaveLength(1);
+      // 非一一映射 guest 的挂载不交给宿主隔离视图。
+      await handle.mount([{ host: f.project, guest: '/renamed', mode: 'ro' }]);
+      expect(grants).toHaveLength(1);
+      // 使用隔离项目时启动参数和 accelerate 保持真。
+      expect(f.startInputs[0]).toContain('"accelerate":true');
+      // 隔离失败只报告回退，补挂仍成功。
+      isolate.mockRejectedValueOnce(new Error('broker 不可用'));
+      const another = join(f.root.path, 'another');
+      await mkdir(another);
+      await handle.mount([{ host: another, guest: drvfs.toGuest(another), mode: 'ro' }]);
+      expect(f.reports).toContain('项目无法隔离，已回退虚拟机内执行');
+      await handle.close();
+      expect(grants.every(g => g.closed === 1)).toBe(true);
+    } finally {
+      await handle?.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+
+  it('挂载/启动失败会关闭沙箱，网络和路径错误在启动前拒绝', async () => {
+    const f = await fixture({ mountCode: 1 });
+    let handle: SandboxHandle | undefined;
+    try {
+      const opened = await f.open();
+      handle = opened.handle;
+      await expect(handle.mount([{ host: f.project, guest: '/project', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(f.startProcs[0].stop).toHaveBeenCalled();
+      expect(f.linkPair.current!.a.state).toBe('closed');
+      await expect(handle.mount([{ host: f.project, guest: '/project', mode: 'ro' }]))
+        .rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    } finally {
+      await handle?.close().catch(() => {});
+      await f.cleanup();
+    }
+
+    const blocked = await fixture({ networkState: 'blocked' });
+    try {
+      await expect(blocked.host.open({
+        key: 'a', namespaceId: 'ns', type: 'fake',
+        site: { home: '/storage', env: {}, mounts: [] },
+      })).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      expect(blocked.startProcs).toHaveLength(0);
+    } finally { await blocked.cleanup(); }
+
+    const badNet = await fixture({ netns: '../etc/passwd' });
+    try {
+      await expect(badNet.host.open({
+        key: 'a', namespaceId: 'ns', type: 'fake',
+        site: { home: '/storage', env: {}, mounts: [] },
+      })).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    } finally { await badNet.cleanup(); }
+
+    for (const netns of [
+      '/var/run/netns/test', '/run/netns/../test', '/run/netns/x/../test', '/run/netns/.',
+      '/run/other/test', '/proc/self/ns/net', '/proc/0/ns/net', '/proc/12/root/ns/net',
+    ]) {
+      const bad = await fixture({ netns });
+      try {
+        await expect(bad.host.open({
+          key: 'a', namespaceId: 'ns', type: 'fake',
+          site: { home: '/storage', env: {}, mounts: [] },
+        }), netns).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+        expect(bad.startProcs).toHaveLength(0);
+      } finally { await bad.cleanup(); }
+    }
+
+    const procNet = await fixture({ netns: '/proc/4242/ns/net' });
+    try {
+      const opened = await procNet.open();
+      expect(opened.input.netns).toBe('/proc/4242/ns/net');
+      expect(opened.input.start.uid).toBeGreaterThanOrEqual(1001);
+      expect(opened.input.start.loopbackAddress).toMatch(/^127\.0\.0\.\d+$/);
+      await opened.handle.close();
+    } finally { await procNet.cleanup(); }
+
+    const nested = await fixture();
+    try {
+      await expect(nested.host.open({
+        key: 'a', namespaceId: 'ns', type: 'fake',
+        site: {
+          home: '/storage', env: {},
+          mounts: [
+            { host: nested.account, guest: '/storage', mode: 'ro' },
+            { host: nested.project, guest: '/storage/sub', mode: 'ro' },
+          ],
+        },
+      })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      expect(nested.startProcs).toHaveLength(0);
+    } finally { await nested.cleanup(); }
+
+    const wrong = await fixture({ marker: 'NO\n' });
+    try {
+      await expect(wrong.host.open({
+        key: 'a', namespaceId: 'ns', type: 'fake',
+        site: { home: '/storage', env: {}, mounts: [] },
+      })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+      expect(wrong.startProcs[0].stop).toHaveBeenCalled();
+    } finally { await wrong.cleanup(); }
+
+    const plainError = await fixture({ ensureError: new Error('boom') });
+    try {
+      await expect(plainError.host.open({
+        key: 'a', namespaceId: 'ns', type: 'fake',
+        site: { home: '/storage', env: {}, mounts: [] },
+      })).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    } finally { await plainError.cleanup(); }
+  });
+
+  it('createSandboxHost 按 key 复用、identity 变化冲突、失败遗忘、关闭后可重开', async () => {
+    const f = await fixture();
+    const site: AccountSite = { home: '/storage', env: {}, mounts: [{ host: f.account, guest: '/storage', mode: 'ro' }] };
+    const spec = { key: 'k', namespaceId: 'ns', type: 'fake' as const, site };
+    const handles: SandboxHandle[] = [];
+    try {
+      const [first, second] = await Promise.all([f.host.open(spec), f.host.open(spec)]);
+      expect(first).toBe(second);
+      handles.push(first);
+      expect(f.startProcs).toHaveLength(1);
+      await waitFor(() => f.startInputs.length === 1);
+      await expect(f.host.open({ ...spec, site: { ...site, env: { CHANGED: '1' } } }))
+        .rejects.toMatchObject({ code: 'CONFLICT' });
+      const otherNs = await f.host.open({ ...spec, namespaceId: 'ns-2' });
+      handles.push(otherNs);
+      expect(otherNs).not.toBe(first);
+      await waitFor(() => f.startProcs.length === 2);
+      await first.close();
+      const reopened = await f.host.open(spec);
+      handles.push(reopened);
+      expect(reopened).not.toBe(first);
+      await waitFor(() => f.startProcs.length === 3);
+      // 关闭后再用相同 key 会创建新沙箱，旧 identity 不再冲突。
+      await expect(f.host.open(spec)).resolves.toBe(reopened);
+    } finally {
+      for (const handle of handles) await handle.close().catch(() => {});
+      await f.cleanup();
+    }
+
+    const flaky = await fixture({ networkState: 'blocked' });
+    try {
+      const spec2 = { key: 'k', namespaceId: 'ns', type: 'fake' as const,
+        site: { home: '/storage', env: {}, mounts: [] as never[] } };
+      await expect(flaky.host.open(spec2)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      flaky.setNetwork('ok');
+      const opened = await flaky.host.open(spec2);
+      expect(opened).toBeTruthy();
+      await opened.close();
+    } finally { await flaky.cleanup(); }
+  });
+
+  it('同一 namespace 并发沙箱分配独立 uid 与回环地址，关闭后释放槽位', async () => {
+    const f = await fixture();
+    const handles: SandboxHandle[] = [];
+    try {
+      const spec = (key: string) => ({
+        key, namespaceId: 'ns-shared', type: 'fake' as const,
+        site: { home: '/storage', env: {}, mounts: [{ host: f.account, guest: '/storage', mode: 'ro' as const }] },
+      });
+      const [a, b] = await Promise.all([f.host.open(spec('a')), f.host.open(spec('b'))]);
+      handles.push(a, b);
+      const inputs = f.startInputs.map(text => JSON.parse(text.trim()).start as Record<string, unknown>);
+      expect(inputs).toHaveLength(2);
+      const [sa, sb] = inputs;
+      expect(typeof sa.uid).toBe('number');
+      expect(sa.uid).not.toBe(sb.uid);
+      expect(sa.loopbackAddress).not.toBe(sb.loopbackAddress);
+      expect(sa.loopbackAddress).toBe(`127.0.0.${Number(sa.uid) - 999}`);
+      expect(sb.loopbackAddress).toBe(`127.0.0.${Number(sb.uid) - 999}`);
+      const firstUid = sa.uid;
+      const firstAddress = sa.loopbackAddress;
+      await a.close();
+      const c = await f.host.open(spec('c'));
+      handles.push(c);
+      await waitFor(() => f.startInputs.length === 3);
+      const sc = JSON.parse(f.startInputs[2].trim()).start as Record<string, unknown>;
+      expect(sc.uid).toBe(firstUid);
+      expect(sc.loopbackAddress).toBe(firstAddress);
+    } finally {
+      for (const handle of handles) await handle.close().catch(() => {});
+      await f.cleanup();
+    }
+  });
+});

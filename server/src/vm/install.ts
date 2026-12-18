@@ -1,0 +1,100 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { satisfies, valid } from 'semver';
+import { fault, type GuestInstall, type VmHost } from '../engine/contract.ts';
+
+const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+
+export function checkInstall(spec: GuestInstall) {
+  const invalid = () => fault('INVALID_ARGUMENT', '无效的虚拟机 CLI 安装描述');
+  if (!spec || typeof spec !== 'object' || typeof spec.bin !== 'string' || typeof spec.version !== 'string'
+    || !spec.version || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(spec.bin)) throw invalid();
+  if (spec.kind === 'npm') {
+    if (typeof spec.package !== 'string'
+      || !/^(?:@[a-z0-9][a-z0-9_.-]*\/)?[a-z0-9][a-z0-9_.-]*$/.test(spec.package)
+      || !valid(spec.version)) throw invalid();
+    if (spec.node !== undefined && (typeof spec.node !== 'string' || !satisfies('24.24.0', spec.node)))
+      throw fault('ENGINE_UNAVAILABLE', '虚拟机 Node 版本不满足 CLI 要求');
+  } else if (spec.kind === 'archive') {
+    if (typeof spec.url !== 'string' || typeof spec.sha256 !== 'string') throw invalid();
+    const url = URL.parse(spec.url);
+    if (!url || url.protocol !== 'https:' || url.username || url.password || !/^[a-f0-9]{64}$/.test(spec.sha256))
+      throw invalid();
+  } else throw invalid();
+}
+
+// No account mounts or login environment during installation. Never run package scripts as root.
+const install = String.raw`
+set -euo pipefail
+prefix=$1
+exec 9>/opt/engine/install.lock
+flock 9
+test ! -x "$prefix/bin/$2" || exit 0
+stage=$(mktemp -d /opt/engine/stage.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/cli" "$stage/home"
+chown 65534:65534 "$stage/cli" "$stage/home"
+chmod 711 "$stage"
+as_user() {
+  setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
+}
+if test "$3" = npm; then
+  as_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$4"
+else
+  as_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --max-time 180 -o "$stage/home/archive" -- "$4"
+  echo "$5  $stage/home/archive" | sha256sum -c --status
+  as_user python3 -I - "$stage/home/archive" "$stage/cli" "$2" <<'PY'
+import pathlib, sys, tarfile, shutil
+src, dest, name = sys.argv[1:]
+out = pathlib.Path(dest) / "bin" / name
+out.parent.mkdir()
+with tarfile.open(src, "r:*") as tar:
+    items = [m for m in tar if m.isfile() and pathlib.PurePosixPath(m.name).name == name]
+    if len(items) != 1 or items[0].size > 1024**3:
+        raise ValueError()
+    with out.open("xb") as f:
+        shutil.copyfileobj(tar.extractfile(items[0]), f)
+out.chmod(0o755)
+PY
+fi
+test -x "$stage/cli/bin/$2"
+case "$(realpath -e "$stage/cli/bin/$2")" in "$stage/cli/"*) ;; *) exit 1 ;; esac
+mv -T "$stage/cli" "$prefix"
+`;
+
+export async function installCli(vm: VmHost, spec: GuestInstall) {
+  checkInstall(spec);
+  const root = '/opt/engine/cli-' + digest(JSON.stringify(spec));
+  const args = spec.kind === 'npm' ? [spec.package + '@' + spec.version] : [spec.url, spec.sha256];
+  const result = await vm.exec(['bash', '-c', install, 'install', root, spec.bin, spec.kind, ...args], { timeoutMs: 300_000 });
+  if (result.code) throw fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败');
+  return { root, command: '/cli/bin/' + spec.bin, version: spec.version };
+}
+
+export async function deployHost(vm: VmHost, directory: string) {
+  const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'];
+  const contents = await Promise.all(files.map(file => readFile(join(directory, file))));
+  const root = '/opt/engine/host-' + digest(contents.map(digest).join(':'));
+  if ((await vm.exec(['test', '-x', root + '/bin/rg'])).code === 0) return root;
+  const stage = await vm.exec(['mktemp', '-d', '/opt/engine/host.XXXXXXXX']);
+  const dir = stage.stdout.trim();
+  if (stage.code || !/^\/opt\/engine\/host\.[a-zA-Z0-9]{8}$/.test(dir)) throw fault('ENGINE_UNAVAILABLE', '无法建立引擎宿主目录');
+  try {
+    for (const [i, file] of files.entries()) {
+      const result = await vm.exec(['bash', '-ec', 'cat > "$1"; echo "$2  $1" | sha256sum --status -c',
+        'write', dir + '/' + file, digest(contents[i])], { input: contents[i] });
+      if (result.code) throw fault('ENGINE_UNAVAILABLE', '引擎宿主文件传输失败');
+    }
+    const result = await vm.exec(['bash', '-ec', `
+chmod 755 "$1" "$1/wrapper.py"
+mkdir "$1/bin"
+ln -s ../wrapper.py "$1/bin/git"
+ln -s ../wrapper.py "$1/bin/rg"
+mv -T "$1" "$2" || test -x "$2/bin/rg"`, 'deploy', dir, root]);
+    if (result.code) throw fault('ENGINE_UNAVAILABLE', '部署引擎宿主失败');
+    return root;
+  } finally {
+    await vm.exec(['rm', '-rf', '--', dir]);
+  }
+}

@@ -1,0 +1,344 @@
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
+import { connect as tcp } from 'node:net';
+import { resolve, win32 } from 'node:path';
+import { Duplex } from 'node:stream';
+import {
+  EngineFault, fault, type GuestInstall, type Link, type NamespaceNetwork, type SandboxHandle,
+  type SandboxHost, type SandboxMount, type VmHost,
+} from '../engine/contract.ts';
+import { deployHost, installCli } from './install.ts';
+import { drvfs } from './paths.ts';
+import { serveRead, type IsolatedProject } from './readonly.ts';
+
+export type NextBridge = (signal: AbortSignal) => Promise<Duplex>;
+type Open = Parameters<SandboxHost['open']>[0];
+export interface SandboxOptions {
+  vm: VmHost;
+  network: NamespaceNetwork;
+  machine: string;
+  /** Directory produced by bundleHost. */
+  bundle: string;
+  connect(nextBridge: NextBridge): Link;
+  guestInstall(type: string): Promise<GuestInstall>;
+  report(message: string): void;
+  /** Omit unless the OS broker can enforce the full IsolatedProject contract. */
+  isolate?(root: string): Promise<IsolatedProject>;
+}
+
+const blocked = () => fault('EGRESS_BLOCKED', '隔离网络不可用，无法启动沙箱');
+const unavailable = () => fault('ENGINE_UNAVAILABLE', '虚拟机沙箱启动失败');
+const invalid = () => fault('INVALID_ARGUMENT', '不安全的沙箱挂载路径');
+
+const MAX_SLOTS = 253;
+const slots = new Map<string, Set<number>>();
+
+function acquireSlot(net: string) {
+  let used = slots.get(net);
+  if (!used) {
+    used = new Set();
+    slots.set(net, used);
+  }
+  for (let slot = 1; slot <= MAX_SLOTS; slot++) {
+    if (!used.has(slot)) {
+      used.add(slot);
+      return slot;
+    }
+  }
+  if (used.size === 0) slots.delete(net);
+  throw fault('ENGINE_UNAVAILABLE', '同一网络命名空间的沙箱数量已达上限');
+}
+
+function releaseSlot(net: string, slot: number) {
+  const used = slots.get(net);
+  if (!used) return;
+  used.delete(slot);
+  if (used.size === 0) slots.delete(net);
+}
+
+async function removeCreatedDirs(dirs: readonly string[]) {
+  for (const dir of [...dirs].reverse()) {
+    try { await rmdir(dir); } catch { /* Best effort: pre-existing or non-empty. */ }
+  }
+}
+
+async function prepareTracked(mount: SandboxMount) {
+  const { guest, mode } = mount;
+  if (!/^\/[^/]+/.test(guest) || guest.split('/').slice(1).some(part => !part || part === '.' || part === '..')
+    || /[\\\0\r\n]/.test(guest) || /^\/(usr|bin|sbin|lib(?:64)?|etc|proc|dev|sys|engine|cli|ipc|start\.json|run)(\/|$)/.test(guest)
+    || !['ro', 'rw'].includes(mode)) throw invalid();
+  drvfs.toGuest(mount.host);
+  const host = win32.normalize(mount.host);
+  const created: string[] = [];
+  try {
+    if (mount.create) {
+      const missing: string[] = [];
+      let current = host;
+      while (true) {
+        const info = await lstat(current).catch(err => {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw err;
+        });
+        if (info) break;
+        missing.push(current);
+        const parent = win32.dirname(current);
+        if (parent === current) throw invalid();
+        current = parent;
+      }
+      if (!missing.length) await mkdir(host, { recursive: true });
+      else {
+        for (const dir of missing.reverse()) {
+          try {
+            await mkdir(dir);
+            created.push(dir);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+          }
+        }
+      }
+    }
+    const info = await lstat(host);
+    if ((!info.isDirectory() && !info.isFile()) || (info.isFile() && info.nlink > 1)
+      || resolve(await realpath(host)).toLowerCase() !== resolve(host).toLowerCase()) throw invalid();
+    return { mount: { host, guest, mode, file: info.isFile() }, created };
+  } catch (err) {
+    await removeCreatedDirs(created);
+    throw err;
+  }
+}
+
+export async function prepare(mount: SandboxMount) {
+  return (await prepareTracked(mount)).mount;
+}
+
+/** A bridge owns one carrier only. The supervisor and the logical Link outlive it. */
+export function bridgeFactory(vm: VmHost, script: string, id: string) {
+  const live = new Set<Duplex>();
+  let closed = false;
+  const nextBridge: NextBridge = async signal => {
+    if (closed || signal.aborted) throw fault('CANCELLED', '沙箱桥接已取消');
+    const task = vm.spawn(['python3', '-I', script, 'bridge', id]);
+    const { stdin, stdout, stderr } = task.child;
+    stderr?.resume();
+    if (!stdin || !stdout) {
+      await task.stop();
+      throw unavailable();
+    }
+    const io = Duplex.from({ readable: stdout, writable: stdin });
+    const abort = () => io.destroy();
+    live.add(io);
+    io.on('error', abort);
+    signal.addEventListener('abort', abort, { once: true });
+    io.once('close', () => {
+      signal.removeEventListener('abort', abort);
+      live.delete(io);
+      stdin.destroy();
+      stdout.destroy();
+    });
+    void task.exited.then(abort);
+    return io;
+  };
+  return { nextBridge, close() { closed = true; for (const io of live) io.destroy(); } };
+}
+
+export function loopback(link: Link, ports: number[]) {
+  const sockets = new Set<Duplex>();
+  const off = link.onStream('vm.loopback', (stream, port) => {
+    if (typeof port !== 'number' || !ports.includes(port) || sockets.size >= 64) { stream.destroy(); return; }
+    const socket = tcp({ host: '127.0.0.1', port, allowHalfOpen: true });
+    sockets.add(socket);
+    socket.setTimeout(300_000, () => socket.destroy());
+    socket.on('error', () => socket.destroy());
+    stream.on('error', () => socket.destroy());
+    stream.once('close', () => socket.destroy());
+    socket.once('close', () => { sockets.delete(socket); stream.destroy(); });
+    stream.pipe(socket).pipe(stream);
+  });
+  return () => { off(); sockets.forEach(socket => socket.destroy()); };
+}
+
+async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): Promise<SandboxHandle> {
+  const { vm, network } = o;
+  const ports = [...new Set(spec.site.loopback ?? [])];
+  if (spec.site.mounts.length > 256 || ports.length > 64) throw invalid();
+  if (ports.some(p => !Number.isInteger(p) || p <= 0 || p > 65535)) throw fault('INVALID_ARGUMENT', '回环端口无效');
+  await vm.ensure();
+  const { netns } = await network.ensure(spec.namespaceId);
+  if (!netns || network.state(spec.namespaceId) !== 'ok') throw blocked();
+  const net = netns.includes('/') ? netns : '/run/netns/' + netns;
+  if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
+    || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
+  const cli = await installCli(vm, await o.guestInstall(spec.type));
+  const host = await deployHost(vm, o.bundle);
+  const id = randomUUID();
+  const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
+  let slot = 0;
+  let createdInitial: string[] = [];
+  const release = () => {
+    if (!slot) return;
+    const held = slot;
+    slot = 0;
+    releaseSlot(net, held);
+  };
+  try {
+    const prepared = await Promise.allSettled(spec.site.mounts.map(prepareTracked));
+    const rejected = prepared.find((item): item is PromiseRejectedResult => item.status === 'rejected');
+    if (rejected) {
+      await removeCreatedDirs(prepared.flatMap(item => item.status === 'fulfilled' ? item.value.created : []));
+      throw rejected.reason;
+    }
+    const mounts = prepared.map(item => (item as PromiseFulfilledResult<Awaited<ReturnType<typeof prepareTracked>>>).value.mount);
+    createdInitial = prepared.flatMap(item =>
+      item.status === 'fulfilled' ? item.value.created : []);
+    const active = new Map(mounts.map(m => [m.guest, m]));
+    if (active.size !== mounts.length || mounts.some(m => mounts.some(n => m.guest.startsWith(n.guest + '/'))))
+      throw invalid();
+    if (!o.isolate) o.report('宿主机无法保证只读、禁联网和路径隔离，搜索和 Git 查询将由虚拟机执行');
+    if (network.state(spec.namespaceId) !== 'ok') throw blocked();
+    slot = acquireSlot(net);
+    const uid = 1000 + slot;
+    const start = {
+      machine: o.machine, type: spec.type, cli: { command: cli.command, version: cli.version },
+      ports, env: spec.site.env, unset: spec.site.unset, accelerate: !!o.isolate,
+      uid, gid: uid, loopbackAddress: `127.0.0.${slot + 1}`,
+    };
+    const input = JSON.stringify({ netns: net, mounts, cliRoot: cli.root, start }) + '\n';
+    if (Buffer.byteLength(input) > 2 ** 20) throw invalid();
+    const proc = vm.spawn([...launch, 'start', id]);
+    const { stdin, stdout, stderr } = proc.child;
+    stderr?.resume();
+    const projects = new Map<string, IsolatedProject>();
+    const cleanup: (() => void)[] = [];
+    let link: Link | undefined;
+    let closing: Promise<void> | undefined;
+    let tail = Promise.resolve();
+
+    function close(): Promise<void> {
+      return closing ??= Promise.resolve().then(async () => {
+        cleanup.forEach(fn => fn());
+        link?.close();
+        stdin?.end();
+        try { await proc.stop({ graceMs: 300 }); }
+        finally {
+          await Promise.allSettled([...projects.values()].map(view => view.close()));
+          forget();
+          release();
+        }
+      });
+    }
+
+    try {
+    if (!stdin || !stdout) throw unavailable();
+    const ready = new Promise<void>((ok, fail) => {
+      const timer = setTimeout(() => fail(unavailable()), 45_000);
+      const read = () => {
+        const marker = stdout.read(3) as Buffer | null;
+        if (!marker) return;
+        stdout.off('readable', read);
+        if (marker.toString() !== 'OK\n') { fail(unavailable()); return; }
+        try {
+          const bridges = bridgeFactory(vm, host + '/sandbox.py', id);
+          cleanup.push(bridges.close);
+          link = o.connect(bridges.nextBridge);
+          cleanup.push(loopback(link, ports), serveRead(link, projects));
+          cleanup.push(link.on('vm.ready', () => { clearTimeout(timer); ok(); }));
+          cleanup.push(link.onState(state => {
+            if (state === 'closed') { fail(unavailable()); void close().catch(() => {}); }
+          }));
+        } catch { fail(unavailable()); }
+      };
+      cleanup.push(() => { clearTimeout(timer); stdout.off('readable', read); });
+      stdout.on('readable', read);
+      void proc.exited.then(() => { fail(unavailable()); void close().catch(() => {}); });
+    });
+    stdin.write(input);
+    await ready;
+    if (!link || closing) throw unavailable();
+    const handle: SandboxHandle = {
+      link, close,
+      mount(batch) {
+        const result = tail.then(async () => {
+          if (closing) throw fault('SESSION_CLOSED', '沙箱已关闭');
+          if (network.state(spec.namespaceId) !== 'ok') throw blocked();
+          if (batch.length > 256) throw fault('INVALID_ARGUMENT', '沙箱挂载数量超限');
+          const additions: Awaited<ReturnType<typeof prepare>>[] = [];
+          const created: string[] = [];
+          let keepCreated = false;
+          try {
+            for (const item of batch) {
+              const preparedItem = await prepareTracked(item);
+              const mount = preparedItem.mount;
+              created.push(...preparedItem.created);
+              const prev = active.get(item.guest) ?? additions.find(m => m.guest === mount.guest);
+              if (prev) {
+                if (prev.host !== mount.host || prev.mode !== mount.mode) throw fault('CONFLICT', '沙箱挂载目标已被使用');
+              } else {
+                if ([...active.values(), ...additions].some(m =>
+                  mount.guest.startsWith(m.guest + '/') || m.guest.startsWith(mount.guest + '/')))
+                  throw fault('CONFLICT', '沙箱挂载路径重叠');
+                additions.push(mount);
+              }
+            }
+            if (!additions.length) return;
+            if (active.size + additions.length > 256) throw fault('INVALID_ARGUMENT', '沙箱挂载数量超限');
+            try {
+              await link!.call('vm.mountpoints', {
+                items: additions.map(mount => ({ guest: mount.guest, file: mount.file })),
+              });
+              const result = await vm.exec([...launch, 'mount', id], { input: JSON.stringify(additions) });
+              if (result.code !== 0) throw invalid();
+            } catch {
+              await close();
+              throw fault('ENGINE_UNAVAILABLE', '挂载失败，已关闭沙箱');
+            }
+            keepCreated = true;
+            for (const mount of additions) {
+              active.set(mount.guest, mount);
+              if (!o.isolate || mount.file || drvfs.toGuest(mount.host) !== mount.guest) continue;
+              try {
+                const grant = await o.isolate(mount.host);
+                if (closing) await grant.close();
+                else projects.set(mount.guest, grant);
+              } catch { o.report('项目无法隔离，已回退虚拟机内执行'); }
+            }
+          } finally {
+            if (!keepCreated) await removeCreatedDirs(created);
+          }
+        });
+        tail = result.catch(() => {});
+        return result;
+      },
+    };
+    return handle;
+    } catch (err) {
+      await close();
+      throw err;
+    }
+  } catch (err) {
+    release();
+    await removeCreatedDirs(createdInitial);
+    throw err;
+  }
+}
+
+export function createSandboxHost(options: SandboxOptions): SandboxHost {
+  const live = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
+  return {
+    async open(spec) {
+      const key = JSON.stringify([spec.namespaceId, spec.key]);
+      const identity = JSON.stringify([spec.type, spec.site]);
+      const prior = live.get(key);
+      if (prior) {
+        if (identity !== prior.identity) throw fault('CONFLICT', '账号挂载已变化，请先关闭旧沙箱');
+        return prior.handle;
+      }
+      const forget = () => { if (live.get(key)?.handle === handle) live.delete(key); };
+      const handle = openSandbox(options, spec, forget).catch(err => {
+        forget();
+        throw err instanceof EngineFault ? err : unavailable();
+      });
+      live.set(key, { identity, handle });
+      return handle;
+    },
+  };
+}
