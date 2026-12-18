@@ -214,6 +214,11 @@ interface CloseFailure {
  */
 export class BrowserFacade implements BrowserProfileLookup {
   private readonly bindings = new Map<string, string | null>();
+  /** 每个 profile 的绑定版本：每次已知绑定值变化（含 ABA）都递增，用于识别等待期间的改绑。 */
+  private readonly bindingVersions = new Map<string, number>();
+  /** 每个 profile 最近一次 VM open 的递增序号：用于判断过期 open 返回时是否已有更新的开会话。 */
+  private readonly openTokens = new Map<string, number>();
+  private openSequence = 0;
   private readonly sessions = new Map<string, Map<string, VmSessionEntry>>();
   private readonly listeners = new Set<() => void>();
   private readonly closeChains = new Map<string, Promise<void>>();
@@ -267,6 +272,7 @@ export class BrowserFacade implements BrowserProfileLookup {
     }
     if (previous !== current) {
       this.bindings.set(profileId, current);
+      this.bumpBindingVersion(profileId);
       this.beginTransition(profileId, previous, current);
     }
     return current;
@@ -285,10 +291,19 @@ export class BrowserFacade implements BrowserProfileLookup {
       }
       if (previous === next) continue;
       this.bindings.set(id, next);
+      this.bumpBindingVersion(id);
       this.beginTransition(id, previous, next);
       changed = true;
     }
     if (changed) this.emitChange();
+  }
+
+  private bumpBindingVersion(profileId: string): void {
+    this.bindingVersions.set(profileId, this.bindingVersionOf(profileId) + 1);
+  }
+
+  private bindingVersionOf(profileId: string): number {
+    return this.bindingVersions.get(profileId) ?? 0;
   }
 
   private beginTransition(profileId: string, previous: string | null, next: string | null): void {
@@ -389,27 +404,45 @@ export class BrowserFacade implements BrowserProfileLookup {
       // 未绑定 Namespace：完全交给本机 BrowserManager，不改旧 caller 登记/释放路径。
       return { backend: 'local', profileId, namespaceId: null, session: this.local.session(profileId) };
     }
+    const bindingVersion = this.bindingVersionOf(profileId);
+    const openToken = ++this.openSequence;
+    this.openTokens.set(profileId, openToken);
 
     let session: VmBrowserSession;
     try {
       session = await this.vm.open(profileId, actor);
     } catch (error) {
+      if (this.openTokens.get(profileId) === openToken) this.openTokens.delete(profileId);
       // VM 报错原样传播；绝不调用本机浏览器，也绝不直连。
       throw error;
     }
 
-    const current = this.egress.namespaceOf(profileId);
-    if (current !== namespaceId) {
-      if (this.bindings.get(profileId) === namespaceId) {
-        this.bindings.set(profileId, current);
-        this.beginTransition(profileId, namespaceId, current);
-      }
-      try { await this.vm.stop(profileId); } catch { /* 过渡清理会继续负责 */ }
+    // 先同步漏掉的绑定变化（按值更新版本），再按版本判断是否发生过改绑（包括 ns1→ns2→ns1 的 ABA）。
+    this.readBinding(profileId);
+    if (this.bindingVersionOf(profileId) !== bindingVersion) {
+      await this.discardStaleVmSession(profileId, openToken);
       throw fault('EGRESS_BLOCKED', '浏览器出口绑定已变更，已关闭旧会话', { retryable: true });
     }
 
     this.trackVmSession(actor, profileId, namespaceId, session);
     return { backend: 'vm', profileId, namespaceId, session };
+  }
+
+  /**
+   * 过期 open 返回后的收尾：只有确认该 profile 没有更新的 open/会话时才可调用 profile 级 stop，
+   * 否则只丢弃本次拿到的句柄，避免误停新会话。不改 VmBrowserBackend 契约。
+   */
+  private async discardStaleVmSession(profileId: string, openToken: number): Promise<void> {
+    const latestToken = this.openTokens.get(profileId) ?? 0;
+    if (latestToken > openToken || this.hasTrackedVmSession(profileId)) return;
+    try { await this.vm.stop(profileId); } catch { /* 过渡清理会继续负责 */ }
+  }
+
+  private hasTrackedVmSession(profileId: string): boolean {
+    for (const byProfile of this.sessions.values()) {
+      if (byProfile.has(profileId)) return true;
+    }
+    return false;
   }
 
   private trackVmSession(
@@ -437,7 +470,7 @@ export class BrowserFacade implements BrowserProfileLookup {
     return entry;
   }
 
-  /** 为 VM 身份建立受控观察；watcher 归属于 actor，release(actor) 会一并关闭。 */
+  /** 为 VM 身份建立受控观察；连接关闭用 watcher.close()/releaseWatcher()，release(actor) 也会一并关闭。 */
   async watch(
     profileId: string,
     actor: BrowserTabOwner,
@@ -476,7 +509,12 @@ export class BrowserFacade implements BrowserProfileLookup {
     return watcher;
   }
 
-  /** 调用方结束或连接关闭时释放该 actor 的 VM 会话表、观察者与页签；重复调用幂等。 */
+  /** 连接级释放：只关闭该连接自己的 watcher（幂等），不影响其它连接、actor 的页签和会话表；WS close/error 调用。 */
+  releaseWatcher(watcher: VmWatcher): void {
+    try { watcher.close(); } catch { /* 已关闭或绑定变化已清理 */ }
+  }
+
+  /** 会话删除或委派结束时释放该 actor 的全部 VM 会话表、观察者与页签；重复调用幂等。连接关闭不用此方法。 */
   release(actor: BrowserTabOwner): void {
     const key = actorKey(actor);
     const byProfile = this.sessions.get(key);
@@ -579,5 +617,7 @@ export class BrowserFacade implements BrowserProfileLookup {
     }
     this.sessions.clear();
     this.bindings.clear();
+    this.bindingVersions.clear();
+    this.openTokens.clear();
   }
 }

@@ -10,12 +10,14 @@ import { TopologyService } from '../egress/topology.js';
 import {
   BROWSER_CAPABILITY_IDS, BrowserFacade, LOCAL_BROWSER_CAPABILITIES, VM_BROWSER_CAPABILITIES,
   VM_UNSUPPORTED_CAPABILITIES, mapBrowserError,
-  type LocalBrowserBackend, type OpenedBrowserSession,
+  type LocalBrowserBackend, type OpenedBrowserSession, type VmBrowserBackend,
 } from './facade.js';
 import type { BrowserSession as LocalBrowserSession } from './manager.js';
 import { VmBrowserManager } from './vm/manager.js';
+import type { BrowserSession as VmBrowserSession } from './vm/session.js';
 import {
-  FakeEgress, FakeNetwork, FakeSandboxHost, FakeVmHost, JPEG, createGuestLink, sessionActor, userActor,
+  FakeEgress, FakeNetwork, FakeSandboxHost, FakeVmHost, JPEG, createGuestLink, deferred, sessionActor,
+  userActor,
   type SimGuest, type SimGuestOptions,
 } from './vm/fakes.js';
 
@@ -138,6 +140,49 @@ function expectVm(opened: OpenedBrowserSession) {
   return opened;
 }
 
+interface ControlledOpen {
+  profileId: string;
+  actor: BrowserTabOwner;
+  gate: ReturnType<typeof deferred<VmBrowserSession>>;
+}
+
+/** 可手动控制每次 open 何时返回的 VM 后端，用于复现 open 挂起期间的改绑时序。 */
+class ControlledVm implements VmBrowserBackend {
+  readonly stopCalls: string[] = [];
+  readonly openCalls: ControlledOpen[] = [];
+
+  async list() { return []; }
+  async byProfiles() { return []; }
+
+  async stop(profileId: string): Promise<void> {
+    this.stopCalls.push(profileId);
+  }
+
+  onChange(_cb: () => void): () => void {
+    return () => {};
+  }
+
+  open(profileId: string, actor: BrowserTabOwner): Promise<VmBrowserSession> {
+    const gate = deferred<VmBrowserSession>();
+    this.openCalls.push({ profileId, actor, gate });
+    return gate.promise;
+  }
+}
+
+function fakeVmSession(): { session: VmBrowserSession; release: ReturnType<typeof vi.fn> } {
+  const release = vi.fn();
+  const session = { release } as unknown as VmBrowserSession;
+  return { session, release };
+}
+
+async function until(check: () => boolean, timeout = 2000): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('等待条件超时');
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+}
+
 describe('BrowserFacade 身份分流与不回退', () => {
   it('未绑定身份只走本机 BrowserManager，不调用 VM', async () => {
     const h = makeHarness();
@@ -225,6 +270,53 @@ describe('BrowserFacade 身份分流与不回退', () => {
     expect(opened.backend).toBe('vm');
     expect(h.local.stopCalls.length).toBeGreaterThanOrEqual(2);
     expect(h.network.ensureCalls).toEqual([NS]);
+  });
+
+  it('vm.open 挂起期间改绑，返回过期会话时关闭并抛 EGRESS_BLOCKED', async () => {
+    const local = new FakeLocal(defaultLocalRows());
+    const vm = new ControlledVm();
+    const egress = new FakeEgress();
+    egress.set(VM_PROFILE, NS);
+    const facade = new BrowserFacade({ local, vm, egress });
+    cleanups.push(() => facade.dispose());
+    const actor = userActor();
+    const { session, release } = fakeVmSession();
+
+    const opening = facade.open(VM_PROFILE, actor);
+    await until(() => vm.openCalls.length === 1);
+    egress.set(VM_PROFILE, NS2);
+    vm.openCalls[0]!.gate.resolve(session);
+    const error = await opening.catch(e => e);
+    expect(error).toBeInstanceOf(EngineFault);
+    expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
+    expect((error as EngineFault).error.retryable).toBe(true);
+    expect(vm.stopCalls).toContain(VM_PROFILE);
+    facade.release(actor);
+    expect(release).not.toHaveBeenCalled();
+    expect(local.sessionCalls).toEqual([]);
+  });
+
+  it('vm.open 挂起期间 ABA 改绑（ns1→ns2→ns1）仍拒绝旧会话', async () => {
+    const local = new FakeLocal(defaultLocalRows());
+    const vm = new ControlledVm();
+    const egress = new FakeEgress();
+    egress.set(VM_PROFILE, NS);
+    const facade = new BrowserFacade({ local, vm, egress });
+    cleanups.push(() => facade.dispose());
+    const actor = userActor();
+    const { session, release } = fakeVmSession();
+
+    const opening = facade.open(VM_PROFILE, actor);
+    await until(() => vm.openCalls.length === 1);
+    egress.set(VM_PROFILE, NS2);
+    egress.set(VM_PROFILE, NS);
+    vm.openCalls[0]!.gate.resolve(session);
+    const error = await opening.catch(e => e);
+    expect(error).toBeInstanceOf(EngineFault);
+    expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
+    facade.release(actor);
+    expect(release).not.toHaveBeenCalled();
+    expect(local.sessionCalls).toEqual([]);
   });
 });
 
@@ -433,6 +525,84 @@ describe('BrowserFacade 会话表、release 与绑定变化', () => {
     expect(() => oldSession.list(userActor())).toThrowError();
     expect(reopened.session.list(userActor()).tabs.map(t => t.targetId)).toEqual(['tab-a']);
   });
+
+  it('旧 open 晚到时不误停新会话，只丢弃自己的句柄', async () => {
+    const local = new FakeLocal(defaultLocalRows());
+    const vm = new ControlledVm();
+    const egress = new FakeEgress();
+    egress.set(VM_PROFILE, NS);
+    const facade = new BrowserFacade({ local, vm, egress });
+    cleanups.push(() => facade.dispose());
+    const actorA = sessionActor('sess-a', '会话 A');
+    const actorB = sessionActor('sess-b', '会话 B');
+    const stale = fakeVmSession();
+    const fresh = fakeVmSession();
+
+    const openingA = facade.open(VM_PROFILE, actorA);
+    await until(() => vm.openCalls.length === 1);
+    egress.set(VM_PROFILE, NS2);
+    await until(() => vm.stopCalls.length === 1);
+
+    const openingB = facade.open(VM_PROFILE, actorB);
+    await until(() => vm.openCalls.length === 2);
+    vm.openCalls[1]!.gate.resolve(fresh.session);
+    const openedB = expectVm(await openingB);
+    expect(openedB.namespaceId).toBe(NS2);
+    expect(openedB.session).toBe(fresh.session);
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+
+    vm.openCalls[0]!.gate.resolve(stale.session);
+    const error = await openingA.catch(e => e);
+    expect(error).toBeInstanceOf(EngineFault);
+    expect((error as EngineFault).code).toBe('EGRESS_BLOCKED');
+    // 过期 A 的收尾不能 profile 级 stop，否则会把 B 的新会话一起停掉。
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+    expect(stale.release).not.toHaveBeenCalled();
+
+    facade.release(actorB);
+    expect(fresh.release).toHaveBeenCalledTimes(1);
+    expect(fresh.release).toHaveBeenCalledWith(actorB);
+    expect(vm.stopCalls).toEqual([VM_PROFILE]);
+  });
+
+  it('连接级释放只关本连接的 watcher，其他连接的 watcher 和页签不受影响；release(actor) 行为不变', async () => {
+    const h = makeHarness();
+    const actor = sessionActor('sess-conn', '连接会话');
+    const user = userActor();
+    const opened = expectVm(await h.facade.open(VM_PROFILE, actor));
+    const session = opened.session;
+    const tab1 = await session.create(actor);
+    const tab2 = await session.create(actor);
+    const watcher1 = await h.facade.watch(VM_PROFILE, actor, tab1, vi.fn());
+    const watcher2 = await h.facade.watch(VM_PROFILE, actor, tab2, vi.fn());
+
+    h.facade.releaseWatcher(watcher1);
+    h.facade.releaseWatcher(watcher1);
+    await expect(watcher1.receive({ type: 'ack', seq: 1 }))
+      .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    await expect(watcher2.receive({ type: 'ack', seq: 1 })).resolves.toBeUndefined();
+    const owned = session.list(actor).tabs;
+    expect(owned.map(t => t.targetId).sort()).toEqual([tab1, tab2].sort());
+    for (const tab of owned) {
+      expect(tab.owner).toMatchObject({ kind: 'session', caller: 'sess-conn' });
+      expect(tab.paused).toBe(false);
+    }
+
+    watcher2.close();
+    await expect(watcher2.receive({ type: 'ack', seq: 1 }))
+      .rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    expect(session.list(actor).tabs.map(t => t.targetId).sort()).toEqual([tab1, tab2].sort());
+
+    h.facade.release(actor);
+    const released = session.list(user).tabs;
+    for (const tab of released) {
+      expect(tab.owner.kind).toBe('user');
+      expect(tab.paused).toBe(true);
+    }
+    expect(session.busy).toBe(false);
+    expect(h.local.sessionCalls).toEqual([]);
+    expect(h.local.stopCalls).toEqual([]);
+  });
 });
 
 describe('BrowserFacade 错误映射', () => {
@@ -475,6 +645,20 @@ describe('BrowserFacade 错误映射', () => {
     const mapped = mapBrowserError(fault('EGRESS_BLOCKED', 'secret', { retryable: true, retryAt: 12345 }));
     expect(mapped).toMatchObject({ status: 403, code: 'EGRESS_BLOCKED', retryable: true, retryAt: 12345 });
     expect(mapped.message).not.toContain('secret');
+  });
+
+  it('retryAt 为 Infinity 或 NaN 时不透出', () => {
+    for (const retryAt of [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+      const mapped = mapBrowserError(fault('EGRESS_BLOCKED', 'secret', {
+        retryable: true, retryAt,
+      }));
+      expect(mapped.status).toBe(403);
+      expect(mapped.retryable).toBe(true);
+      expect('retryAt' in mapped).toBe(false);
+      expect(mapped.retryAt).toBeUndefined();
+      expect(JSON.parse(JSON.stringify(mapped))).not.toHaveProperty('retryAt');
+      expect(mapped.message).not.toContain('secret');
+    }
   });
 
   it('未知错误码、普通 Error 与字符串统一 500 兜底，不泄露文本', () => {

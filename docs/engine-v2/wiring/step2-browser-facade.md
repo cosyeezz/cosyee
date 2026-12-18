@@ -1,13 +1,13 @@
 # engine-v2 step2：浏览器门面（BrowserFacade）
 
-状态：已完成实现、单元测试、类型检查（新文件 0 错误）、变异自证；未接生产 HTTP/WebSocket 调用点，未改其他包文件。
+状态：已完成实现、单元测试、类型检查（新文件 0 错误）、变异自证；已修复独立验收问题（绑定版本号判定、过期 open 不误停新会话、连接级释放、补充用例与文档说明）；未接生产 HTTP/WebSocket 调用点，未改其他包文件。
 
 ## 交付文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `server/src/browser/facade.ts` | 新增 `BrowserFacade`：按出口绑定分流本机 / VM、绑定变化清理、合并 `BrowserProfileLookup`、宿主 VM 会话表与 `release(actor)`、错误映射、能力描述 |
-| `server/src/browser/facade.test.ts` | 新增 35 个用例，使用真实 `VmBrowserManager` + `vm/fakes.ts`，不启动真实浏览器 / WSL |
+| `server/src/browser/facade.ts` | 新增 `BrowserFacade`：按出口绑定分流本机 / VM、绑定变化清理、合并 `BrowserProfileLookup`、宿主 VM 会话表与 `release(actor)` / `releaseWatcher(watcher)`、错误映射、能力描述 |
+| `server/src/browser/facade.test.ts` | 新增 40 个用例，使用真实 `VmBrowserManager` + `vm/fakes.ts`，不启动真实浏览器 / WSL |
 | `docs/engine-v2/wiring/step2-browser-facade.md` | 本文档 |
 
 导出接口摘要：
@@ -15,7 +15,8 @@
 - `BrowserFacade implements BrowserProfileLookup`，构造参数 `{ local, vm, egress }`；`local`/`vm` 用结构化最小接口，直接适配真实 `BrowserManager` / `VmBrowserManager`。
 - `open(profileId, actor)` → 判别联合 `{ backend:'local', profileId, namespaceId:null, session } | { backend:'vm', profileId, namespaceId, session }`。
 - `watch(profileId, actor, targetId, send, window?)` → 仅 VM 身份可用，返回受门面管理的 watcher；本机身份抛 `UNSUPPORTED`。
-- `release(actor)`：同步、幂等，清理宿主表中该 actor 的所有 VM watcher 与页签；本机 caller 不经过此表。
+- `releaseWatcher(watcher)`：连接级释放，幂等，只关闭该连接自己的 watcher（`watcher.close()` 也可单独关闭）；不释放 actor 的其它连接、页签或会话表。
+- `release(actor)`：会话删除或委派结束时调用；同步、幂等，清理宿主表中该 actor 的所有 VM watcher 与页签；本机 caller 不经过此表。
 - `list()` / `byProfiles()` / `stop()` / `onChange()` / `notifyChanged()` / `dispose()`。
 - `backendOf(profileId)`、`capabilitiesOf(profileId)`。
 - 常量：`BROWSER_CAPABILITY_IDS`、`VM_UNSUPPORTED_CAPABILITIES`、`LOCAL_UNSUPPORTED_CAPABILITIES`、`LOCAL_BROWSER_CAPABILITIES`、`VM_BROWSER_CAPABILITIES`。
@@ -30,9 +31,10 @@
    - `null → ns`：`local.stopProfile`
    - `ns → null` 或 `ns → 另一 ns`：`vm.stop`
    - 清理失败记入 `closeErrors`：`open/stop` 先等待清理链，失败会 `fault('EGRESS_BLOCKED', ...)`（retryable），不会静默切到新后端；后续再次调用会重试旧后端关闭，成功后才放行。
-5. **并发重查**：`open` 在 `vm.open` await 完成后再次核对绑定；若期间改绑，尝试 `vm.stop` 并抛 `EGRESS_BLOCKED`，不登记旧会话。
-6. **释放**：`release(actor)` 先删宿主表（key 为 `${kind}\0${caller}`），再关闭该 actor 的全部 watcher 并调用各 VM 会话 `release(actor)`（异常吞掉仅用于清理）；重复调用幂等，未登记 actor 无操作，不触碰本机侧。
-7. **生命周期**：`dispose()` 退订 `egress` / VM 监听，清 listeners、watchers、会话表和绑定记录；不 dispose 外部持有的 local / VM 后端（由宿主的 `browser.dispose()` / VM manager 生命周期负责）。
+5. **并发重查与绑定版本号**：每个 profile 维护绑定版本号，每次观察到绑定值变化（`readBinding` 或 `handleEgressChange`，含 ns1→ns2→ns1 的 ABA）都递增 1。`open` 在等待 `vm.open` 前记录版本号，返回后先同步一次漏掉的绑定读取（`readBinding`），再比较版本号而不是比较值；版本号变化即判定过期并抛 `EGRESS_BLOCKED`（retryable），不登记旧会话。只比较当前值会漏掉 ABA（中间已执行过 `vm.stop` 且值又改回原 ns）。
+6. **过期 open 收尾**：`VmBrowserBackend` 只有 profile 级 `stop(profileId)`。过期 open 返回时，若该 profile 已有更新的 open（按递增 open 序号判断）或已有登记会话，则只丢弃本次拿到的句柄，不调用 `vm.stop(profileId)`，避免误停新会话；确认没有更新会话时才调用 `vm.stop(profileId)`（异常吞掉，后续过渡清理继续负责）。不改 `VmBrowserBackend` 契约。
+7. **连接级释放与 actor 释放**：`watch` 返回的 watcher 句柄 `close()` 与 `facade.releaseWatcher(watcher)` 只关闭该连接自己的 watcher（幂等），不影响同一 actor 其他连接的 watcher、页签和会话表；WebSocket `close/error` 调用这个（与旧 `manager.ts` 的 `attach` 在 WS close 时只移除本连接 cast client 对齐）。`release(actor)` 仅用于会话删除或委派结束：先删宿主表（key 为 `${kind}\0${caller}`），再关闭该 actor 的全部 watcher 并调用各 VM 会话 `release(actor)`（异常吞掉仅用于清理）；重复调用幂等，未登记 actor 无操作，不触碰本机侧（与旧 `manager.ts` 的 `releaseCaller` 在会话删除/委派结束时清理全部页签对齐）。
+8. **生命周期**：`dispose()` 退订 `egress` / VM 监听，清 listeners、watchers、会话表、绑定记录、版本号与 open 序号；不 dispose 外部持有的 local / VM 后端（由宿主的 `browser.dispose()` / VM manager 生命周期负责）。
 
 ## 合并 lookup 与拓扑接线
 
@@ -44,7 +46,7 @@
 
 ## 错误映射
 
-`mapBrowserError(error)` 只读取 `EngineFault` 的 `code`、`error.retryable`、有限数值 `retryAt`，**不读取也不拼接 `error.message`、`detail` 或 cause**，输出固定文案：
+`mapBrowserError(error)` 只读取 `EngineFault` 的 `code`、`error.retryable`、有限数值 `retryAt`（`Infinity` / `-Infinity` / `NaN` 不输出，结果对象不带 `retryAt` 字段），**不读取也不拼接 `error.message`、`detail` 或 cause**，输出固定文案：
 
 | code | HTTP | 固定安全文案 |
 | --- | --- | --- |
@@ -76,7 +78,9 @@
 
 说明：当前 VM 会话没有 pick / 上传 / marks / history / keep-login / dialog / 面板尺寸 / 会话上下文 / 卡片 / CDP relay 等实现；后续 CDP 桥补齐后再更新这些布尔值与清单。`tabs.metadata` 的 title/url 目前为空、`ai` 恒 false，故也不声明支持。
 
-## 验收标准 ↔ 测试映射（`server/src/browser/facade.test.ts`，共 35 用例）
+**actor 相关的限制（capabilitiesOf 不区分 actor）**：`capabilitiesOf(profileId)` 只按身份绑定返回后端能力上限，不接收 actor，因此不能反映单个 actor 的权限。VM 的 `view.window`（同一时刻仅一个 user 窗口）与 `takeover.*`（当前支持 `takeover.pause`、`takeover.give`，`takeover.handoff` 本就不支持）实际只有 user actor 可用，非 user actor 调用会被会话授权拒绝（`AUTH_REQUIRED`）。另外 `BrowserSession.give` 没有在 `BROWSER_CAPABILITY_IDS` 中对应独立能力 ID，调用方不能按能力 ID 判断 give，需结合 actor 与页签归属自行控制；本包不修改契约。
+
+## 验收标准 ↔ 测试映射（`server/src/browser/facade.test.ts`，共 40 用例）
 
 | 验收标准 | 测试用例 |
 | --- | --- |
@@ -85,34 +89,38 @@
 | VM 阻断报错且不调本机 | `出口阻断时报 EGRESS_BLOCKED，不调用本机也不 stop 本机` |
 | VM 错误原样传播、不回退 | `VM 启动错误原样传播，不吞掉也不回退本机` |
 | 本机改绑先停本机再走 VM | `本机身份改绑 Namespace 后先停本机再走 VM，不静默串后端`；`改绑时旧后端关闭失败会拒绝打开，修复后重试才切到 VM` |
+| open 挂起期间改绑（含 ABA） | `vm.open 挂起期间改绑，返回过期会话时关闭并抛 EGRESS_BLOCKED`；`vm.open 挂起期间 ABA 改绑（ns1→ns2→ns1）仍拒绝旧会话` |
+| 过期 open 不误停新会话 | `旧 open 晚到时不误停新会话，只丢弃自己的句柄` |
 | 合并 list 不丢本机、不重复 | `list 合并不重复，按归属取本机或 VM 的标签与页签数` |
 | byProfiles 按归属转发 | `byProfiles 只把绑定身份交给 VM，本机只报告运行中的身份` |
 | stop 按归属转发 | `stop 只调用当前归属后端` |
 | onChange 通知/退订 | `onChange 汇总 VM 与出口绑定变化，可通知与退订` |
 | 可注入 TopologyService | `可直接作为 BrowserProfileLookup 注入 TopologyService 并出现在视图中` |
+| 连接级释放与 actor 释放分工 | `连接级释放只关本连接的 watcher，其他连接的 watcher 和页签不受影响；release(actor) 行为不变` |
 | release 清 watcher/表、幂等 | `release(actor) 关闭观察者、释放页签并清空表，重复调用幂等` |
 | 绑定变化同步关闭观察者、等旧后端停止 | `VM 改回未绑定：同步关闭观察者，等待旧 VM 停止后打开本机，不回退旧 VM`；`Namespace 变化关闭旧 VM 会话与观察者，再在新 Namespace 打开新会话` |
-| 错误映射状态码、固定文案、不泄露 | `错误映射` 下 16 个参数化码用例 + `保留安全 retryable/retryAt 元数据` + `未知错误码、普通 Error 与字符串统一 500 兜底，不泄露文本` |
+| 错误映射状态码、固定文案、不泄露 | `错误映射` 下 16 个参数化码用例 + `保留安全 retryable/retryAt 元数据` + `retryAt 为 Infinity 或 NaN 时不透出` + `未知错误码、普通 Error 与字符串统一 500 兜底，不泄露文本` |
 | 能力描述与真实一致 | `本机能力表：除 view.window 外均可用，不带 namespaceId`；`VM 能力表：暂不支持清单正好是全部 false 项，且旧能力清单齐全`；`VM 实际能力与能力表一致：支持项可执行，旧能力方法不存在` |
 
 测试使用 `FakeEgress` 预置绑定、`FakeVmHost` / `FakeNetwork` / `FakeSandboxHost` / `createGuestLink` 模拟 guest，真实 `VmBrowserManager` 执行授权/启动/清理；未使用真实浏览器、WSL 或网络。
 
 ## 命令与结果摘要
 
-- 测试（`F:/Cosyee-engine/server`）：`npx vitest run src/browser/facade.test.ts` → `1 passed`，`35 passed`。
-- 类型检查（`F:/Cosyee-engine`）：`npx tsc -p server/tsconfig.json --noEmit` → 本包新文件 0 错误；其他位置已有 9 个错误（未处理）：`engine-host/egress-guest.ts` 3 个、`server/src/egress/entry/entry.ts` 1 个、`server/src/engine/adapters/acp/accounts.test.ts` 2 个、`server/src/engine/adapters/capabilities.test.ts` 1 个、`server/src/engine/host/auxiliary.ts` 1 个、`server/src/engine/host/oneshotRunner.ts` 1 个。
+- 测试（`F:/Cosyee-engine/server`，临时 `COSYEE_HOME` + `COSYEE_PORT=0`）：`npx vitest run src/browser/facade.test.ts` → `1 passed`，`40 passed`。
+- 类型检查（`F:/Cosyee-engine`）：`npx tsc -p server/tsconfig.json --noEmit` → 无输出（0 错误，本包新文件 0 错误）。
 
 ## 变异自证记录
 
 初始与每次恢复后 `server/src/browser/facade.ts` 的 SHA-256 均为：
-`2C4082632AC50630BDC5B9AF471DCC8AF980261CFCF143F384517F2157601918`（备份位于临时目录，恢复后逐次比对一致）。
+`4C95730567864DB965E5CCDA34450B98730CA1CF603B155E557FC486CA04C9D2`（备份位于临时目录，恢复后逐次比对一致）。
 
 | # | 改坏方式 | 结果（失败用例） | 恢复后 |
 | --- | --- | --- | --- |
-| 1 | `open` 的 VM catch 改为返回本机会话（回退） | 2 failed：`出口阻断时报 EGRESS_BLOCKED，不调用本机也不 stop 本机`、`VM 启动错误原样传播，不吞掉也不回退本机` | SHA-256 一致，测试恢复通过 |
-| 2 | `list()` 开头直接 `return this.vm.list()`（丢掉本机身份） | 2 failed：`list 合并不重复，按归属取本机或 VM 的标签与页签数`、`可直接作为 BrowserProfileLookup 注入 TopologyService 并出现在视图中` | SHA-256 一致，测试恢复通过 |
-| 3 | `beginTransition` 开头直接 `return`（改绑不关闭旧会话） | 3 failed：`本机身份改绑 Namespace 后先停本机再走 VM，不静默串后端`、`改绑时旧后端关闭失败会拒绝打开，修复后重试才切到 VM`、`VM 改回未绑定：同步关闭观察者，等待旧 VM 停止后打开本机，不回退旧 VM` | SHA-256 一致，测试恢复通过 |
-| 4 | `mapBrowserError` 使用 `error.message`（透传内部文本） | 17 failed：16 个参数化错误码不泄露用例 + `保留安全 retryable/retryAt 元数据`（断言文案/不泄露） | SHA-256 一致，测试恢复通过 |
+| 1 | `open` 的版本号比较改回当前值比较（原 M4） | 1 failed：`vm.open 挂起期间 ABA 改绑（ns1→ns2→ns1）仍拒绝旧会话` | SHA-256 一致，测试恢复通过 |
+| 2 | 去掉 `retryAt` 的 `Number.isFinite` 检查（原 M11） | 1 failed：`retryAt 为 Infinity 或 NaN 时不透出` | SHA-256 一致，测试恢复通过 |
+| 3 | `discardStaleVmSession` 改回无条件 profile 级 `vm.stop` | 1 failed：`旧 open 晚到时不误停新会话，只丢弃自己的句柄` | SHA-256 一致，测试恢复通过 |
+| 4 | `releaseWatcher` 改为清空该 actor/全部会话的 watcher | 1 failed：`连接级释放只关本连接的 watcher，其他连接的 watcher 和页签不受影响；release(actor) 行为不变` | SHA-256 一致，测试恢复通过 |
+| 5 | `handleEgressChange` 去掉 `bumpBindingVersion`（改绑不递增版本号） | 3 failed：`vm.open 挂起期间改绑，返回过期会话时关闭并抛 EGRESS_BLOCKED`、`vm.open 挂起期间 ABA 改绑（ns1→ns2→ns1）仍拒绝旧会话`、`旧 open 晚到时不误停新会话，只丢弃自己的句柄` | SHA-256 一致，测试恢复通过 |
 
 ## 切换调用点改法清单（只列，不在本包修改）
 
@@ -123,7 +131,7 @@
    - 在旁创建 `VmBrowserManager`（注入 profiles/vm/network/sandbox/egress/authorize/scheduleIdle/onFailure）与 `BrowserFacade({ local: browser, vm: vmManager, egress: lazyTopologyEgress })`。
    - `1738` 的 `onLoginTabs` 仅本机；`1749-1751` 的 `onProfileDeleted` 需同时删除 VM/拓扑身份并调用 `facade.notifyChanged()`。
    - `1753-1754` 的 proxy monitor 不能对绑定 VM 身份调本机 `browser.session(p.id).chrome.processPid()`：按 `facade.backendOf(p.id) === 'local'` 过滤，VM 身份 pid 需另走 VM 查询或跳过。
-   - `1755` 现有 releaser 只处理本机 caller；VM actor 的释放必须在可信调用方/连接结束时调 `facade.release(actor)`，不要把一个 VM caller 塞进本机 `manager.session(profile)`。
+   - `1755` 现有 releaser 只处理本机 caller；VM 侧区分连接级释放与会话级释放：WebSocket close/error 关闭该连接自己的 watcher（`watcher.close()` / `facade.releaseWatcher(watcher)`），只有会话删除或委派结束才调用 `facade.release(actor)`；不要把一个 VM caller 塞进本机 `manager.session(profile)`。
 2. **`server/src/server.ts:1756-1765`（session lookup、loginStates）**
    - `setBrowserSessionLookup` 标题/归属查询保持本机；对 VM 身份需改为 VM 会话/无数据兜底。
    - `1763` 的 `session: id => browser.session(id)` 被 loginStates 使用；VM 身份不应创建本机登录状态会话，按 backend/capabilities 隐藏或拒绝。
@@ -137,7 +145,7 @@
    - `browser.handleRelayUpgrade` 仍是本机 agent-browser CDP relay；绑定 VM 身份暂不支持 `agent-cdp`，应识别 profile 后拒绝或走后续 VM CDP relay，不可回退本机。
 7. **`server/src/server.ts:2170-2177`（`/api/browser/stream` WebSocket）**
    - 按 `facade.backendOf(profile)` 分流：本机保持 `browser.attach(ws, profile, view, sessionId)`；VM 使用 `facade.watch(profile, trustedActor, targetId, send, window?)`（需从鉴权/会话解析受信 `BrowserTabOwner`，不能信任查询参数；`view` 的 `full/state` 映射到 VM page/window 观察及消息字段，完整窗口仅 user）。
-   - `ws` close/error 时调用 `facade.release(actor)`；注意 `release(actor)` 当前按 actor 清全部 VM 身份，接线若一个 actor 多连接需改为引用计数或扩展释放粒度。
+   - `ws` close/error 时只做连接级释放：关闭该连接自己的 watcher（`watcher.close()` 或 `facade.releaseWatcher(watcher)`），不要调用 `facade.release(actor)`。`release(actor)` 保留给会话删除或委派结束（与旧本机 `releaseCaller` 一致），会清该 actor 全部 VM 身份、watcher 与页签；同一 actor 的多面板/弹窗/重连各持自己的 watcher，互不影响。
    - 旧前端消息缺省字段（`title/url/ai/active` 等）需由适配层按 VM 当前能力补齐/降级。
 8. **`server/src/server.ts:2296-2298`（启动 keepLogin / allTabs）**
    - `keepLogin.start()` 与 `browser.allTabs()` 观察仅本机；VM 身份无 `keep-login`，过滤或禁用，避免对 VM 身份调本机会话。
@@ -150,7 +158,7 @@
     - 错误 JSON 注意只输出 `{ code, message, retryable, retryAt? }` 的安全字段。
 11. **`server/src/browser/caller.ts:262-289`（caller releaser）与注册处**
     - 本机 caller 登记/注销/释放完全不变（`setBrowserCallerReleaser` 仍接 `browser.releaseCaller`）。
-    - 宿主侧收到 VM 连接关闭或调用方结束时，在独立分支保存受信 actor 并调用 `facade.release(actor)`；不要把 VM 身份混入本机 `BrowserManager.session(profile)` 或本机 caller 表。
+   - 宿主侧收到 VM WebSocket 连接关闭时只关闭该连接自己的 watcher（`watcher.close()` / `facade.releaseWatcher(watcher)`）；会话删除或委派结束时在独立分支保存受信 actor 并调用 `facade.release(actor)`；不要把 VM 身份混入本机 `BrowserManager.session(profile)` 或本机 caller 表。
 12. **`server/src/browser/keepLogin.ts:114-120`、`793`**
     - `KeepLoginSessionLike` 依赖 `isUserControl/displayState/cdpUrl/loadedLoginPage`；VM 当前无 `keep-login`/CDP 能力，应仅对本机身份启用或直接拒绝 VM 身份，后续适配 VM session/ CDP 桥再开放。
 13. **`server/src/video/service.ts:41-47, 447, 487-489` 与 `server.ts:1947-1953`**
@@ -162,8 +170,8 @@
 
 - 未接生产 `server.ts` / `http.ts` / WebSocket / Video / KeepLogin / 本机 manager 调用点；切换清单中的行号仅作接线指引，实际改造需另包测试。
 - 未启动真实 WSL/Chrome/VM、未跑真实网络与浏览器；所有 VM 行为基于 fake guest/VmHost/Network。
-- 未测试并发绑定变化与 `vm.open` await 交错、多次改绑链、清理链并发重试的极端时序（代码已做重查与串行链，但无专项用例）。
-- 未测试多 actor 同时操作同一 VM 身份的隔离/释放（当前 `release(actor)` 粒度是整个 actor 的所有 profile；单连接场景已测）。
+- 已覆盖 `vm.open` 挂起期间改绑/ABA 与过期 open 晚到不误停新会话；未覆盖多次连续改绑链、清理链并发重试的极端时序。
+- 已测连接级 watcher 释放、同一 actor 多 watcher 互不影响与 `release(actor)` 全量释放；未接生产 WS 调用点，多 actor 同时操作同一 VM 身份的隔离仍只有单会话/open 场景覆盖。
 - 绑定关闭失败后不会后台自动重试，只在后续 `open/stop` 时重试并拒绝静默切换；若需要自动恢复需接线方加调度器。
 - `TopologyService` 与 `browserEgress` 存在构造期循环依赖，生产必须使用 lazy 代理解法；测试里注入的是现有 Topology 配置视图，不等同于生产循环接线验证。
 - 本机 `view.window` 标 `false` 是保守描述（旧推流为视口）；若产品把旧页面推流也算作 window，需要按产品口径调整能力常量与文档。
