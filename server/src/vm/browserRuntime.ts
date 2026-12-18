@@ -314,7 +314,6 @@ EFRbD9Lhk5tL9ArJlsUZ3Wg/a2N+cNFSkXzUmw0Rj/iUmZcSITcM8QOSK6U=
 =CkA1
 -----END PGP PUBLIC KEY BLOCK-----`;
 
-const PROBE_TIMEOUT = 60_000;
 const INSTALL_TIMEOUT = 900_000;
 
 const probeScript = String.raw`
@@ -330,47 +329,59 @@ case "$version" in
   *Chrome*|*Chromium*) ;;
   *) exit 1 ;;
 esac
-version=$(printf '%s\n' "$version" | awk '{print $NF}')
-case "$version" in
-  [0-9]*.[0-9]*) ;;
-  *) exit 1 ;;
-esac
-printf '%s\n' "$version"
-`;
-
-const keySetupScript = String.raw`
-set -eu
-umask 022
-mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
-tmp=$(mktemp /usr/share/keyrings/.google-chrome.XXXXXXXX)
-trap 'rm -f -- "$tmp"' EXIT
-cat > "$tmp"
-chmod 0644 "$tmp"
-mv -f -- "$tmp" /usr/share/keyrings/google-chrome.gpg
-arch=$(dpkg --print-architecture)
-printf 'deb [arch=%s signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main\n' "$arch" > /etc/apt/sources.list.d/google-chrome.list
+printf '%s\n' "$version" | awk '{print $NF}'
 `;
 
 const installScript = String.raw`
 set -eu
-export DEBIAN_FRONTEND=noninteractive
+umask 022
 exec 9>/run/engine-browser-install.lock
 flock -w 600 9
-rm -f -- /opt/engine/browser-version
-apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update -qq
-apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends --reinstall xvfb python3-xlib python3-pil xdotool fonts-liberation google-chrome-stable
-apt-get clean
-chmod 0755 /opt/google /opt/google/chrome /opt/google/chrome/chrome
-`;
 
-const writeMarkerScript = String.raw`
-set -eu
-umask 022
+# 探测独立运行，确保条件分支中仍执行 sh -e，也不消耗 stdin 中的公钥。
+probeScript=$1
+versionPattern='[0-9]+(\.[0-9]+){1,3}'
+probe() {
+  version=$(timeout 60 sh -eu -c "$probeScript" </dev/null) || {
+    if [[ $? == 124 ]]; then exit 124; fi
+    return 1
+  }
+  [[ $version =~ ^$versionPattern$ ]]
+}
+
+tmp=
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
+marker=$(cat ${browserVersionPath} 2>/dev/null || :)
+if [[ $marker =~ ^"${browserSchemeVersion} "$versionPattern$ ]] && probe; then
+  if [[ $marker == "${browserSchemeVersion} $version" ]]; then exit 0; fi
+else
+  trap 'exit 20' ERR
+  mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+  tmp=$(mktemp /usr/share/keyrings/.google-chrome.XXXXXXXX)
+  cat > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" /usr/share/keyrings/google-chrome.gpg
+  arch=$(dpkg --print-architecture)
+  tmp=$(mktemp /etc/apt/sources.list.d/.google-chrome.XXXXXXXX)
+  printf 'deb [arch=%s signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main\n' "$arch" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" /etc/apt/sources.list.d/google-chrome.list
+  trap - ERR
+
+  rm -f -- ${browserVersionPath}
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update -qq
+  apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends --reinstall xvfb python3-xlib python3-pil xdotool fonts-liberation google-chrome-stable
+  apt-get clean
+  chmod 0755 /opt/google /opt/google/chrome /opt/google/chrome/chrome
+  probe || exit 21
+fi
+
+trap 'exit 22' ERR
 mkdir -p /opt/engine
 tmp=$(mktemp /opt/engine/.browser-version.XXXXXX)
-trap 'rm -f -- "$tmp"' EXIT
-printf '%s\n' "$1" > "$tmp"
-mv -f -- "$tmp" /opt/engine/browser-version
+printf '%s\n' "${browserSchemeVersion} $version" > "$tmp"
+mv -f -- "$tmp" ${browserVersionPath}
 `;
 
 export interface BrowserRuntimeOptions {
@@ -457,63 +468,40 @@ async function run(vm: VmHost, argv: readonly string[], o: Parameters<VmHost['ex
   }
 }
 
-function parseMarker(marker: string) {
-  const match = /^(\S+) (\d+(?:\.\d+){1,3})$/.exec(marker);
-  return match ? { scheme: match[1], version: match[2] } : undefined;
-}
-
-async function probe(vm: VmHost, signal?: AbortSignal) {
-  const result = await run(vm, ['sh', '-eu', '-c', probeScript], { signal, timeoutMs: PROBE_TIMEOUT });
-  if (result.code !== 0) return undefined;
-  const version = result.stdout.trim();
-  return /^\d+(?:\.\d+){1,3}$/.test(version) ? version : undefined;
-}
-
-async function writeMarker(vm: VmHost, marker: string, signal?: AbortSignal) {
-  const result = await run(vm, ['sh', '-eu', '-c', writeMarkerScript, 'browser-version', marker], {
-    signal, timeoutMs: 30_000,
+async function prepare(vm: VmHost, key: Buffer, signal?: AbortSignal) {
+  const result = await run(vm, ['bash', '-eu', '-c', installScript, 'browser-runtime', probeScript], {
+    input: key, signal, timeoutMs: INSTALL_TIMEOUT,
   });
-  if (result.code !== 0) throw fault('ENGINE_UNAVAILABLE', '浏览器运行环境版本标记写入失败');
+  switch (result.code) {
+    case 0: return;
+    case 20: throw fault('ENGINE_UNAVAILABLE', 'Chrome 安装源配置失败');
+    case 21: throw fault('ENGINE_UNAVAILABLE', '浏览器运行环境安装后校验失败');
+    case 22: throw fault('ENGINE_UNAVAILABLE', '浏览器运行环境版本标记写入失败');
+    case 124: throw fault('TIMEOUT', '虚拟机命令超时');
+    default: throw fault('ENGINE_UNAVAILABLE', '浏览器运行环境安装失败');
+  }
 }
 
-async function prepare(vm: VmHost, options: BrowserRuntimeOptions) {
-  const signal = options.signal;
-  const read = await run(vm, ['cat', browserVersionPath], { signal, timeoutMs: 15_000 });
-  const marker = read.code === 0 ? read.stdout.trim() : '';
-  const parsed = parseMarker(marker);
-  if (parsed?.scheme === browserSchemeVersion) {
-    const version = await probe(vm, signal);
-    if (version) {
-      const current = `${browserSchemeVersion} ${version}`;
-      if (marker !== current) await writeMarker(vm, current, signal);
-      return;
-    }
-  }
+const pending = new Map<string, Promise<void>>();
+
+/**
+ * 在虚拟机首次打开浏览器前按需安装浏览器运行环境，同一发行版的并发调用共享准备任务。
+ * 只维护浏览器部分和 /opt/engine/browser-version，不触碰基础包与 Node 版本标记。
+ */
+export async function ensureBrowserRuntime(vm: VmHost, options: BrowserRuntimeOptions = {}): Promise<void> {
   const key = verifySigningKey(
     options.signingKey ?? chromeSigningKey,
     options.signingFingerprint ?? chromeSigningFingerprint,
   );
-  const keyResult = await run(vm, ['sh', '-eu', '-c', keySetupScript], { input: key, signal, timeoutMs: 30_000 });
-  if (keyResult.code !== 0) throw fault('ENGINE_UNAVAILABLE', 'Chrome 安装源配置失败');
-  const installResult = await run(vm, ['sh', '-eu', '-c', installScript], { signal, timeoutMs: INSTALL_TIMEOUT });
-  if (installResult.code !== 0) throw fault('ENGINE_UNAVAILABLE', '浏览器运行环境安装失败');
-  const version = await probe(vm, signal);
-  if (!version) throw fault('ENGINE_UNAVAILABLE', '浏览器运行环境安装后校验失败');
-  await writeMarker(vm, `${browserSchemeVersion} ${version}`, signal);
-}
-
-const pending = new WeakMap<VmHost, Promise<void>>();
-
-/**
- * 在虚拟机首次打开浏览器前按需安装浏览器运行环境；同一 VmHost 并发调用只执行一次。
- * 只维护浏览器部分和 /opt/engine/browser-version，不触碰基础包与 Node 版本标记。
- */
-export function ensureBrowserRuntime(vm: VmHost, options: BrowserRuntimeOptions = {}): Promise<void> {
-  const existing = pending.get(vm);
+  // VmHost 不公开 wsl -d 的目标名。从当前发行版读取，不能用镜像版本或共享的 paths 代替。
+  const identity = await run(vm, ['printenv', 'WSL_DISTRO_NAME'], { signal: options.signal, timeoutMs: 15_000 });
+  const distro = identity.stdout.trim();
+  if (identity.code !== 0 || !distro) throw fault('ENGINE_UNAVAILABLE', '无法识别虚拟机发行版');
+  const existing = pending.get(distro);
   if (existing) return existing;
-  const task = prepare(vm, options).finally(() => {
-    if (pending.get(vm) === task) pending.delete(vm);
+  const task = prepare(vm, key, options.signal).finally(() => {
+    pending.delete(distro);
   });
-  pending.set(vm, task);
+  pending.set(distro, task);
   return task;
 }
