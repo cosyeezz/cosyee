@@ -3,8 +3,9 @@ import { createServer } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Duplex } from 'node:stream';
 import {
-  fault, type GuestInstall, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
+  EngineFault, fault, type GuestInstall, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
 } from '../server/src/engine/contract.ts';
+import { StartAttempt, trackStartSpawn } from '../server/src/engine/runtime/startAttempt.ts';
 import { processes } from './process.ts';
 import { listenLoopback, serveLogin, serveWrappers } from './ports.ts';
 import { serveNamespaceTunnel } from './egress-guest.ts';
@@ -24,9 +25,12 @@ interface Launch {
   egressTunnel?: { namespaceId: string; host?: string; port: number; netns?: string }[];
 }
 
-export async function bindDriver(link: Link, driver: EngineDriver) {
-  const sessions = new Map<string, DriverSession>();
-  const starting = new Set<string>();
+export async function bindDriver(link: Link, ...source: [driver: EngineDriver] | [create: Factory, ctx: DriverContext]) {
+  const driver = source.length === 1 ? source[0] : await source[0]({
+    ...source[1], spawn: trackStartSpawn(source[1].spawn),
+  });
+  type Binding = { pending?: StartAttempt; session?: DriverSession; closing?: Promise<unknown> };
+  const sessions = new Map<string, Binding>();
   const methods = ['prompt', 'steer', 'retract', 'interrupt', 'configure', 'reply', 'inventory', 'context',
     'rewind', 'fork', 'compact', 'plan', 'stopBackground', 'close'] as const;
   const off = (['probe', 'models', 'quota', 'inventory', 'release'] as const).map(op =>
@@ -34,37 +38,78 @@ export async function bindDriver(link: Link, driver: EngineDriver) {
       if (!driver[op]) throw fault('UNSUPPORTED', '驱动不支持该操作');
       return Reflect.apply(driver[op], driver, (args as { args: unknown[] }).args);
     }));
-  off.push(link.handle('driver.start', async raw => {
+  off.push(link.onState(state => {
+    if (state === 'open') return;
+    for (const entry of sessions.values()) entry.pending?.cancel(fault('TRANSPORT_LOST', '启动时连接中断'));
+  }));
+  const cleanupError = () => {
+    if (link.state === 'closed') return;
+    try { link.emit('driver.log', { level: 'error', message: '启动失败后清理引擎资源失败' }); }
+    catch { /* 断链时没有日志接收端 */ }
+  };
+  off.push(link.handle('driver.start', async (raw, { signal }) => {
     const { id, spec } = raw as { id: string; spec: DriverStart };
-    if (sessions.has(id) || starting.has(id)) throw fault('CONFLICT', '该会话已启动');
-    starting.add(id);
+    if (sessions.has(id)) throw fault('CONFLICT', '该会话已启动');
+    const pending = new StartAttempt();
+    const entry: Binding = { pending };
+    sessions.set(id, entry);
     try {
-      let exited = false;
-      const session = await driver.start(spec, event => {
-        if (event.kind === 'exit') { exited = true; sessions.delete(id); }
+      let result!: { native: DriverSession['native']; methods: string[] };
+      await pending.run(emit => driver.start(spec, emit), event => {
+        if (event.kind === 'exit') {
+          sessions.delete(id);
+          entry.pending?.cancel(event.data?.error ? new EngineFault(event.data.error) : fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
+        }
         if (link.state !== 'closed') link.emit('driver.event', { id, event });
+      }, {
+        signal, isCurrent: () => sessions.get(id) === entry,
+        commit(live) {
+          result = { native: live.native, methods: methods.filter(m => !!live[m]) };
+          entry.session = live;
+          entry.pending = undefined;
+        },
+        onCleanupError: cleanupError,
       });
-      if (!exited) sessions.set(id, session);
-      return { native: session.native, methods: methods.filter(m => !!session[m]) };
-    } finally { starting.delete(id); }
+      return result;
+    } catch (e) {
+      if (sessions.get(id) === entry) sessions.delete(id);
+      throw e;
+    }
+  }));
+  function close(id: string, entry: Binding, args: unknown[]) {
+    if (entry.pending) { entry.pending.cancel(); return; }
+    const session = entry.session!;
+    return entry.closing ??= Promise.resolve().then(() => Reflect.apply(session.close, session, args)).then(result => {
+      if (sessions.get(id) === entry) sessions.delete(id);
+      return result;
+    }, e => { entry.closing = undefined; throw e; });
+  }
+  off.push(link.on('driver.discardStart', async raw => {
+    const { id } = raw as { id: string };
+    const entry = sessions.get(id);
+    if (entry) {
+      try { await close(id, entry, []); }
+      catch { cleanupError(); }
+    }
   }));
   for (const op of methods) {
     off.push(link.handle('session.' + op, async raw => {
       const { id, args } = raw as { id: string; args: unknown[] };
-      const session = sessions.get(id);
-      if (!session && op === 'close') return;
+      const entry = sessions.get(id);
+      if (op === 'close') return entry && close(id, entry, args);
+      const session = entry?.session;
       if (!session) throw fault('SESSION_CLOSED', '会话已关闭');
       if (!session[op]) throw fault('UNSUPPORTED', '会话不支持该操作');
-      const result = await Reflect.apply(session[op], session, args);
-      if (op === 'close') sessions.delete(id);
-      return result;
+      return Reflect.apply(session[op], session, args);
     }));
   }
-  return async () => {
+  let disposing: Promise<void> | undefined;
+  return () => disposing ??= (async () => {
     off.forEach(remove => remove());
-    await Promise.allSettled([...sessions.values()].map(s => s.close()));
+    await Promise.allSettled([...sessions].map(([id, entry]) => close(id, entry, [])));
+    sessions.clear();
     await driver.dispose();
-  };
+  })();
 }
 
 async function start(link: Link, spec: Launch, createDriver: Factory) {
@@ -103,7 +148,7 @@ async function start(link: Link, spec: Launch, createDriver: Factory) {
     for (const port of spec.ports) cleanups.push(await listenLoopback(link, port, spec.loopbackAddress));
     cleanups.push(serveLogin(link));
     if (spec.accelerate) cleanups.push(await serveWrappers(link));
-    const driver = await createDriver({
+    cleanups.push(await bindDriver(link, createDriver, {
       machine: spec.machine, platform: 'linux', workDir, cli: spec.cli, spawn: tasks.start,
       fetch: globalThis.fetch,
       host: {
@@ -112,8 +157,7 @@ async function start(link: Link, spec: Launch, createDriver: Factory) {
         call: (op, payload, o) => link.call('host.call', { op, payload, sessionId: o?.sessionId }, { signal: o?.signal }),
       },
       log: (level, message, fields) => link.emit('driver.log', { level, message, fields }),
-    });
-    cleanups.push(await bindDriver(link, driver));
+    }));
     link.handle('driver.dispose', close);
     link.handle('vm.mountpoints', async raw => {
       const { items } = raw as { items: { guest: string; file: boolean }[] };
