@@ -1,0 +1,715 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { CachePoint } from '@cosyee/shared';
+import { BackendError } from '../../delegate/backend.js';
+import { classifyFailure } from '../../delegate/failure.js';
+import type { SyncedMcp } from '../../delegate/mcpSync.js';
+import type { EngineAdapter } from '../contract.js';
+import type { ConformanceFixture, ScriptStep } from '../conformance/fixture.js';
+import { createMockFixture } from '../testing/mock-engine.js';
+import {
+  cachePointFromUsage,
+  createDelegateBackend,
+  createDelegateBackends,
+  DelegateEventTranslator,
+  normalizeFailureMessage,
+  toBackendError,
+  type GenericDelegateBackend,
+} from './delegateBackend.js';
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+function tick(ms = 10) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(check: () => boolean | Promise<boolean>, ms = 1500) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await tick(2);
+  }
+  throw new Error('等待超时');
+}
+
+function setup() {
+  const f = createMockFixture();
+  cleanups.push(() => f.dispose());
+  return f;
+}
+
+async function setupBackend() {
+  const f = setup();
+  const dir = createDelegateBackends(f.registry);
+  cleanups.push(() => dir.dispose());
+  const backend = await dir.get(f.type);
+  if (!backend) throw new Error('没有找到默认后端');
+  return { f, dir, backend };
+}
+
+function textContent(text: string) {
+  return [{ type: 'text' as const, text }];
+}
+
+async function waitPrompt(f: ConformanceFixture, text: string) {
+  await waitFor(async () => {
+    const request = await f.lastRequest();
+    return !!request?.messages.some((m) => m.content.some((c) => c.type === 'text' && c.text === text));
+  });
+}
+
+async function captureError(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('预期失败但没有抛错');
+}
+
+function signal() {
+  return new AbortController().signal;
+}
+
+function makeUnseenAdapter(type: string, label = '新引擎') {
+  return { type, label, icon: 'test' } as unknown as EngineAdapter;
+}
+
+function unseenEngine(f: ConformanceFixture, type: string) {
+  return f.registry.get(type) as unknown as Promise<{ scripts: ScriptStep[][] }>;
+}
+
+describe('D1 目录', () => {
+  it('list/byId/get、可用性、模型与缓存，以及 watch 自动加入新注册引擎', async () => {
+    const f = setup();
+    const dir = createDelegateBackends(f.registry);
+    cleanups.push(() => dir.dispose());
+
+    const list = await dir.list();
+    expect(list.map((b) => b.id)).toEqual(['scripted']);
+    const backend = dir.byId(f.type);
+    expect(backend).not.toBeNull();
+    expect(await dir.get(f.type)).toBe(backend);
+    expect(await dir.get('missing')).toBeNull();
+    expect(backend!.label).toBe('模拟引擎');
+    expect(backend!.available()).toBe(true);
+    expect(backend!.availability()).toEqual({ ok: true });
+    expect(backend!.accountAvailability('first')).toEqual({ ok: true });
+    expect(backend!.accountAvailability('disabled').ok).toBe(false);
+
+    const models = await backend!.models({ cwd: f.cwd });
+    expect(models.models).toEqual([
+      { value: 'small', displayName: 'small', efforts: ['low', 'high'] },
+      { value: 'large', displayName: 'large', efforts: ['low', 'high'] },
+    ]);
+    expect(models.current).toEqual({ model: 'small', effort: 'low' });
+    expect(typeof models.at).toBe('number');
+    expect(backend!.cachedModels()).toEqual(models);
+    expect(backend!.cachedModels('first')).toEqual(models);
+    const copy = backend!.cachedModels()!;
+    copy.models.pop();
+    expect(backend!.cachedModels()!.models).toHaveLength(2);
+    const second = await backend!.models({ cwd: f.cwd, accountId: 'second' });
+    expect(backend!.cachedModels('second')).toEqual(second);
+
+    const unregister = f.registry.register(makeUnseenAdapter('unseen'));
+    cleanups.push(() => unregister());
+    await waitFor(() => dir.byId('unseen') !== null);
+    const unseenBackend = dir.byId('unseen')!;
+    expect(unseenBackend.label).toBe('新引擎');
+    expect(await dir.get('unseen')).toBe(unseenBackend);
+    const engine = await unseenEngine(f, 'unseen');
+    engine.scripts.push([{ kind: 'text', text: '来自新引擎' }, { kind: 'end' }]);
+    const result = await unseenBackend.run({ cwd: f.cwd, prompt: '你好', signal: signal() });
+    expect(result).toMatchObject({
+      stopReason: 'end_turn',
+      response: '来自新引擎',
+      accountId: 'first',
+      toolCalls: 0,
+    });
+    expect(result.sessionId).toBeTruthy();
+
+    const unregisterTmp = f.registry.register(makeUnseenAdapter('tmp', '临时引擎'));
+    await waitFor(() => dir.byId('tmp') !== null);
+    const tmp = dir.byId('tmp')!;
+    await unregisterTmp();
+    await waitFor(() => !tmp.available());
+    expect(tmp.availability().ok).toBe(false);
+  });
+
+  it('createDelegateBackend 可单独按类型创建，未知类型保持不可用', async () => {
+    const f = setup();
+    const backend = await createDelegateBackend(f.registry, f.type);
+    expect(backend.label).toBe('模拟引擎');
+    expect(backend.available()).toBe(true);
+    expect(backend.accountAvailability('first').ok).toBe(true);
+    const missing = await createDelegateBackend(f.registry, 'nope');
+    expect(missing.available()).toBe(false);
+    expect(missing.availability().ok).toBe(false);
+  });
+});
+
+describe('D2 新会话', () => {
+  it('建会话、账号/模型回调、MCP 两种传输与 routeAccountId', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([{ kind: 'text', text: '你好' }, { kind: 'end' }]);
+    const sessions: [string, string | undefined][] = [];
+    const models: { model: string; effort?: string | null }[] = [];
+    const updates: unknown[] = [];
+    const mcpServers: SyncedMcp[] = [
+      { name: 's1', type: 'stdio' as const, command: 'node', args: ['a.js'], env: { K: 'V' } },
+      { name: 's2', type: 'http' as const, url: 'http://x', headers: { H: '1' } },
+      { name: 's3', type: 'sse' as const, url: 'http://y', headers: {} },
+    ];
+    const result = await backend.run({
+      cwd: f.cwd,
+      prompt: '做点事',
+      systemPrompt: '提示词',
+      defaults: { model: 'large', effort: 'high' },
+      mcpServers,
+      signal: signal(),
+      onSession: (sessionId, accountId) => { sessions.push([sessionId, accountId]); },
+      onModel: (m) => { models.push(m); },
+      onUpdate: (u) => { updates.push(u); },
+    });
+    expect(result).toMatchObject({
+      stopReason: 'end_turn',
+      response: '你好',
+      accountId: 'first',
+      toolCalls: 0,
+    });
+    expect(sessions).toEqual([[result.sessionId, 'first']]);
+    expect(models).toEqual([{ model: 'large', effort: 'high' }]);
+    expect(updates).toContainEqual({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '你好' },
+    });
+
+    const session = await f.registry.session(result.sessionId) as unknown as { options: Record<string, any> };
+    expect(session.options).toMatchObject({
+      cwd: f.cwd,
+      kind: 'delegate',
+      unattended: true,
+      ephemeral: false,
+      systemPrompt: '提示词',
+      model: 'large',
+      effort: 'high',
+      account: { accountId: 'first' },
+    });
+    expect(session.options.resources).toEqual({
+      mcp: {
+        add: [
+          { name: 's1', transport: 'stdio', command: 'node', args: ['a.js'], env: { K: 'V' } },
+          { name: 's2', transport: 'http', url: 'http://x', headers: { H: '1' } },
+          { name: 's3', transport: 'sse', url: 'http://y', headers: {} },
+        ],
+      },
+    });
+
+    f.script([{ kind: 'text', text: '二号' }, { kind: 'end' }]);
+    const secondSessions: [string, string | undefined][] = [];
+    const second = await backend.run({
+      cwd: f.cwd,
+      prompt: '换账号',
+      routeAccountId: 'second',
+      signal: signal(),
+      onSession: (sessionId, accountId) => { secondSessions.push([sessionId, accountId]); },
+    });
+    expect(second).toMatchObject({ response: '二号', accountId: 'second' });
+    expect(secondSessions).toEqual([[second.sessionId, 'second']]);
+    const secondSession = await f.registry.session(second.sessionId) as unknown as { options: Record<string, any> };
+    expect(secondSession.options.account).toMatchObject({ accountId: 'second' });
+
+    // 旧的 o.account 不再给新引擎兜底：无 routeAccountId 时交给引擎默认账号
+    f.script([{ kind: 'end' }]);
+    const fallback = await backend.run({
+      cwd: f.cwd,
+      prompt: '旧账号字段',
+      account: { id: 'second', dir: null },
+      signal: signal(),
+    });
+    expect(fallback.accountId).toBe('first');
+  });
+});
+
+describe('D3 续接', () => {
+  it('同会话 configure 更新模型/强度/系统提示，cwd 不一致带 sessionId 与 accountId 报错', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([{ kind: 'text', text: '一' }, { kind: 'end' }]);
+    const first = await backend.run({ cwd: f.cwd, prompt: '开始', signal: signal() });
+    expect(first.response).toBe('一');
+
+    const mismatch = await captureError(backend.run({
+      cwd: '/other/dir',
+      prompt: '目录不对',
+      sessionId: first.sessionId,
+      signal: signal(),
+    }));
+    expect(mismatch).toBeInstanceOf(BackendError);
+    const mismatchError = mismatch as BackendError;
+    expect(mismatchError.sessionId).toBe(first.sessionId);
+    expect(mismatchError.accountId).toBe('first');
+
+    f.script([{ kind: 'text', text: '二' }, { kind: 'end' }]);
+    const models: { model: string; effort?: string | null }[] = [];
+    const sessions: [string, string | undefined][] = [];
+    const second = await backend.run({
+      cwd: f.cwd,
+      prompt: '继续',
+      sessionId: first.sessionId,
+      resume: { model: 'large', effort: 'high' },
+      systemPrompt: '更新',
+      signal: signal(),
+      onSession: (sessionId, accountId) => { sessions.push([sessionId, accountId]); },
+      onModel: (m) => { models.push(m); },
+    });
+    expect(second).toMatchObject({
+      stopReason: 'end_turn',
+      response: '二',
+      sessionId: first.sessionId,
+      accountId: 'first',
+      toolCalls: 0,
+    });
+    expect(sessions).toEqual([[first.sessionId, 'first']]);
+    expect(models.at(-1)).toEqual({ model: 'large', effort: 'high' });
+
+    const engine = await f.registry.get(f.type) as unknown as { sessions: Map<string, unknown> };
+    expect(engine.sessions.size).toBe(1);
+    const session = await f.registry.session(first.sessionId) as unknown as { options: Record<string, any> };
+    expect(session.options).toMatchObject({ model: 'large', effort: 'high', systemPrompt: '更新' });
+    const request = await f.lastRequest();
+    expect(request).toMatchObject({ model: 'large', effort: 'high', systemPrompt: '更新' });
+  });
+});
+
+describe('D4 只读与工具限制', () => {
+  it('readOnly 禁用 edit 类工具并拒绝 Edit、放行 Read', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([
+      { kind: 'tool', name: 'Edit', input: { file_path: '/x.ts' }, result: 'edited' },
+      { kind: 'tool', name: 'Read', input: { path: '/x.ts' }, result: 'readok' },
+      { kind: 'end' },
+    ]);
+    const updates: any[] = [];
+    await backend.run({
+      cwd: f.cwd,
+      prompt: '只读任务',
+      readOnly: true,
+      signal: signal(),
+      onUpdate: (u) => { updates.push(u); },
+    });
+    const toolEnds = updates.filter((u) => u.sessionUpdate === 'tool_call_update');
+    expect(toolEnds.find((u) => u.rawOutput === '工具已禁用')).toMatchObject({
+      status: 'failed',
+      rawOutput: '工具已禁用',
+    });
+    expect(toolEnds.find((u) => u.rawOutput === 'readok')).toMatchObject({
+      status: 'completed',
+      rawOutput: 'readok',
+    });
+    const request = await f.lastRequest();
+    expect(request!.tools).not.toContain('Edit');
+    expect(request!.tools).toContain('Read');
+  });
+
+  it('tools 白名单与 disallowedTools 限制传给引擎', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([{ kind: 'end' }]);
+    await backend.run({ cwd: f.cwd, prompt: '白名单', tools: ['Read'], signal: signal() });
+    const only = await f.lastRequest();
+    expect(only!.tools).toContain('Read');
+    expect(only!.tools).not.toContain('Edit');
+    expect(only!.tools).not.toContain('Shell');
+
+    f.script([{ kind: 'end' }]);
+    await backend.run({ cwd: f.cwd, prompt: '禁用 Shell', disallowedTools: ['Shell'], signal: signal() });
+    const denied = await f.lastRequest();
+    expect(denied!.tools).toContain('Read');
+    expect(denied!.tools).toContain('Edit');
+    expect(denied!.tools).not.toContain('Shell');
+  });
+});
+
+describe('D5 事件形状与纯函数', () => {
+  it('tool + text 剧本输出完整 update 字段', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([
+      { kind: 'tool', name: 'Edit', input: { file_path: '/a.ts' }, result: 'ok' },
+      { kind: 'text', text: '完成' },
+      { kind: 'end' },
+    ]);
+    const updates: any[] = [];
+    const result = await backend.run({
+      cwd: f.cwd,
+      prompt: '改文件',
+      signal: signal(),
+      onUpdate: (u) => { updates.push(u); },
+    });
+    expect(result.toolCalls).toBe(1);
+    const call = updates.find((u) => u.sessionUpdate === 'tool_call');
+    expect(call).toMatchObject({
+      sessionUpdate: 'tool_call',
+      name: 'Edit',
+      title: 'Edit',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { file_path: '/a.ts' },
+      locations: [{ path: '/a.ts' }],
+    });
+    expect(typeof call.toolCallId).toBe('string');
+    expect(call.toolCallId.length).toBeGreaterThan(0);
+    expect(updates).toContainEqual({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: call.toolCallId,
+      status: 'completed',
+      rawOutput: 'ok',
+    });
+    expect(updates).toContainEqual({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '完成' },
+    });
+  });
+
+  it('DelegateEventTranslator：流式去重、thinking、tool_result 归一化与 result 帧', () => {
+    const tr = new DelegateEventTranslator();
+    const start = tr.push({
+      type: 'stream_event',
+      event: { type: 'message_start', message: { id: 'm1', model: 'small' } },
+    });
+    expect(start.model).toBe('small');
+    const delta1 = tr.push({
+      type: 'stream_event',
+      api_message_id: 'm1',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '你' } },
+    });
+    expect(delta1.updates).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '你' } },
+    ]);
+    const delta2 = tr.push({
+      type: 'stream_event',
+      api_message_id: 'm1',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '好' } },
+    });
+    expect(delta2.updates).toEqual([
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好' } },
+    ]);
+    const full = tr.push({
+      type: 'assistant',
+      message: { id: 'm1', model: 'small', content: [{ type: 'text', text: '你好' }] },
+    });
+    expect(full.updates).toEqual([]);
+    expect(tr.seenText).toBe('你好');
+    expect(tr.finalText).toBe('你好');
+
+    // 无消息 id 时按 pending 文本去重
+    const pending = new DelegateEventTranslator();
+    pending.push({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '无编号' } },
+    });
+    const noIdAssistant = pending.push({
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: '无编号' }] },
+    });
+    expect(noIdAssistant.updates).toEqual([]);
+    expect(pending.seenText).toBe('无编号');
+
+    // thinking 流式去重与补发
+    const thinking = new DelegateEventTranslator();
+    const thinkDelta = thinking.push({
+      type: 'stream_event',
+      api_message_id: 'm2',
+      event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '想' } },
+    });
+    expect(thinkDelta.updates).toEqual([
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想' } },
+    ]);
+    expect(thinking.push({
+      type: 'assistant',
+      message: { id: 'm2', content: [{ type: 'thinking', thinking: '想' }] },
+    }).updates).toEqual([]);
+    const thinkFull = thinking.push({
+      type: 'assistant',
+      message: { id: 'm3', content: [{ type: 'thinking', thinking: '想更多' }] },
+    });
+    expect(thinkFull.updates).toEqual([
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想更多' } },
+    ]);
+
+    // tool_result 数组归一化与状态
+    const toolResult = thinking.push({
+      type: 'user',
+      message: {
+        content: [{
+          type: 'tool_result', tool_use_id: 't1', is_error: true,
+          content: [{ type: 'text', text: 'a' }, 'b', { type: 'text', text: 'c' }],
+        }],
+      },
+    });
+    expect(toolResult.updates).toEqual([{
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't1',
+      status: 'failed',
+      rawOutput: 'a\nb\nc',
+    }]);
+    expect(thinking.toolCalls).toBe(1);
+
+    // result 帧 stopReason / response / finalText
+    const resultTr = new DelegateEventTranslator();
+    resultTr.push({
+      type: 'assistant',
+      message: { id: 'r1', content: [{ type: 'text', text: '正文' }] },
+    });
+    const resultStep = resultTr.push({
+      type: 'result', subtype: 'success', stop_reason: 'max_tokens', result: '',
+    });
+    expect(resultStep.result).toEqual({
+      stopReason: 'max_tokens',
+      response: '正文',
+      isError: false,
+    });
+    expect(resultTr.result).toEqual(resultStep.result);
+    const normalStop = new DelegateEventTranslator().push({
+      type: 'result', subtype: 'success', stop_reason: 'tool_use', result: '完成',
+    });
+    expect(normalStop.result).toEqual({ stopReason: 'end_turn', response: '完成', isError: false });
+    const errorResult = new DelegateEventTranslator().push({
+      type: 'result', subtype: 'error_during_execution', errors: ['出错了'],
+    });
+    expect(errorResult.result).toMatchObject({
+      stopReason: 'end_turn',
+      isError: true,
+      errorMessage: '出错了',
+    });
+  });
+
+  it('tool_use 种类、locations、compact_boundary 与 cosyee_user 忽略', () => {
+    const tr = new DelegateEventTranslator();
+    expect(tr.push({ type: 'cosyee_user', id: 'u1', text: 'hi' }).updates).toEqual([]);
+    const tool = tr.push({
+      type: 'assistant',
+      message: {
+        id: 'm1',
+        content: [
+          { type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'ls' } },
+          { type: 'tool_use', id: 'b2', name: 'Read', input: { path: '/x' } },
+          { type: 'tool_use', id: 'b3', name: 'Write', input: { notebook_path: '/n.ipynb' } },
+        ],
+      },
+    });
+    expect(tool.updates[0]).toMatchObject({ name: 'Bash', kind: 'execute', rawInput: { command: 'ls' } });
+    expect(tool.updates[1]).toMatchObject({ name: 'Read', kind: 'read' });
+    expect(tool.updates[1]).not.toHaveProperty('locations');
+    expect(tool.updates[2]).toMatchObject({
+      name: 'Write', kind: 'edit', locations: [{ path: '/n.ipynb' }],
+    });
+    const boundary = tr.push({
+      type: 'system', subtype: 'compact_boundary',
+      compact_metadata: { trigger: 'auto', pre_tokens: 100, post_tokens: 20 },
+    });
+    expect(boundary.updates).toEqual([{
+      sessionUpdate: 'compact_boundary', trigger: 'auto', before: 100, after: 20,
+    }]);
+  });
+
+  it('cachePointFromUsage：数值、rate、credits、model、estimated 与全空跳过', () => {
+    expect(cachePointFromUsage({
+      requestId: 'r1', scope: 'main', at: 123, model: 'small',
+      input: 100, output: 20, cacheWrite: 50, cacheRead: 850, cacheWrite1h: 10,
+    })).toEqual<CachePoint>({
+      id: 'r1', turn: 0, input: 100, create: 50, read: 850, rate: 85, at: 123,
+      output: 20, model: 'small', create1h: 10,
+    });
+    expect(cachePointFromUsage({
+      requestId: 'r2', scope: 'main', at: 1, model: 'small',
+      input: null, output: null, cacheRead: null, cacheWrite: null,
+    })).toBeNull();
+    expect(cachePointFromUsage({
+      requestId: 'r3', scope: 'main', at: 1,
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
+    })).toBeNull();
+    expect(cachePointFromUsage({
+      requestId: 'r4', scope: 'main', at: 2, model: 'big', estimated: true,
+      input: null, output: null, cacheRead: null, cacheWrite: null,
+      amounts: [{ unit: 'credit', value: 3 }],
+    })).toEqual({
+      id: 'r4', turn: 0, input: 0, create: 0, read: 0, rate: 0, at: 2,
+      model: 'big', estimated: true, credits: 3,
+    });
+  });
+});
+
+describe('D6 故障码', () => {
+  it('各引擎错误码映射到 classifyFailure 的 kind、resetsAt，并保留 sessionId/accountId', async () => {
+    const { f, backend } = await setupBackend();
+    const now = Date.now();
+    const retryAt = now + 60_000;
+    const cases: {
+      code: string;
+      retryAt?: number;
+      kind: string;
+      resetsAt?: number | null;
+      message?: string;
+    }[] = [
+      { code: 'QUOTA_EXCEEDED', retryAt, kind: 'quota', resetsAt: retryAt },
+      { code: 'RATE_LIMITED', retryAt, kind: 'rate_limit', resetsAt: retryAt },
+      { code: 'AUTH_REQUIRED', kind: 'auth', resetsAt: null },
+      { code: 'ACCOUNT_UNAVAILABLE', kind: 'auth', resetsAt: null },
+      { code: 'ACCOUNT_NOT_FOUND', kind: 'auth', resetsAt: null },
+      { code: 'ENGINE_UNAVAILABLE', kind: 'transient', resetsAt: null },
+      { code: 'TIMEOUT', kind: 'transient', resetsAt: null },
+      { code: 'TRANSPORT_LOST', kind: 'transient', resetsAt: null },
+      { code: 'CANCELLED', kind: 'cancelled', resetsAt: null, message: '已取消' },
+      { code: 'MODEL_UNAVAILABLE', kind: 'fatal', resetsAt: null, message: '模型请求失败' },
+      { code: 'INVALID_ARGUMENT', kind: 'fatal', resetsAt: null, message: '模型请求失败' },
+    ];
+    for (const item of cases) {
+      f.script([{ kind: 'fail', code: item.code, ...(item.retryAt !== undefined ? { retryAt: item.retryAt } : {}) }]);
+      const error = await captureError(backend.run({ cwd: f.cwd, prompt: item.code, signal: signal() }));
+      expect(error).toBeInstanceOf(BackendError);
+      const backendError = error as BackendError;
+      expect(backendError.sessionId).toBeTruthy();
+      expect(backendError.accountId).toBe('first');
+      if (item.message !== undefined) expect(backendError.message).toBe(item.message);
+      const classified = classifyFailure({ backend: f.type, message: backendError.message, now });
+      expect(classified.kind, item.code).toBe(item.kind);
+      if (item.resetsAt !== undefined) expect(classified.resetsAt, item.code).toBe(item.resetsAt);
+    }
+  });
+
+  it('纯函数：claude、agy 的 quota 消息格式可被 failure.ts 识别', () => {
+    const now = 1_800_000_000_000;
+    const claudeAt = now + 3_600_000;
+    const claude = normalizeFailureMessage(
+      'claude', { code: 'QUOTA_EXCEEDED', message: '上游错误', retryAt: claudeAt }, now,
+    );
+    expect(claude).toContain(`usage limit reached|${claudeAt}`);
+    expect(classifyFailure({ backend: 'claude', message: claude, now })).toMatchObject({
+      kind: 'quota', resetsAt: claudeAt,
+    });
+    const claudeNoReset = normalizeFailureMessage('claude', { code: 'QUOTA_EXCEEDED', message: '上游错误' }, now);
+    expect(claudeNoReset).toContain('usage limit reached');
+    expect(classifyFailure({ backend: 'claude', message: claudeNoReset, now })).toMatchObject({
+      kind: 'quota', resetsAt: null,
+    });
+
+    const agyAt = now + 90_000;
+    const agy = normalizeFailureMessage(
+      'agy', { code: 'QUOTA_EXCEEDED', message: '上游错误', retryAt: agyAt }, now,
+    );
+    expect(agy).toContain('额度已用完');
+    expect(agy).toContain('约 1m30s 后重置');
+    expect(classifyFailure({
+      backend: 'agy', message: agy, model: 'gemini-2.5-pro', now,
+    })).toMatchObject({ kind: 'quota', resetsAt: agyAt, pool: 'gemini' });
+    const agyNoReset = normalizeFailureMessage('agy', { code: 'QUOTA_EXCEEDED', message: '上游错误' }, now);
+    expect(agyNoReset).toContain('额度已用完');
+    expect(agyNoReset).not.toContain('后重置');
+    expect(classifyFailure({
+      backend: 'agy', message: agyNoReset, model: 'claude-opus', now,
+    })).toMatchObject({ kind: 'quota', resetsAt: null });
+
+    const to = toBackendError(
+      { code: 'ENGINE_UNAVAILABLE', message: '引擎出错', retryable: false },
+      'scripted',
+      { sessionId: 's1', accountId: 'a1', now },
+    );
+    expect(to.message).toContain('503 service unavailable');
+    expect(to.sessionId).toBe('s1');
+    expect(to.accountId).toBe('a1');
+  });
+});
+
+describe('D7 abort 与 stop', () => {
+  it('abort 期间拒绝为已取消、不再迟到回调、会话可续接', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: '迟到' }, { kind: 'end' }]);
+    const updates: unknown[] = [];
+    let sid = '';
+    const models: unknown[] = [];
+    const ac = new AbortController();
+    const running = backend.run({
+      cwd: f.cwd,
+      prompt: '取消测试',
+      signal: ac.signal,
+      onSession: (id) => { sid = id; },
+      onUpdate: (u) => { updates.push(u); },
+      onModel: (m) => { models.push(m); },
+    });
+    await waitPrompt(f, '取消测试');
+    const beforeUpdates = updates.length;
+    const beforeModels = models.length;
+    ac.abort();
+    const error = await captureError(running);
+    expect(error).toBeInstanceOf(BackendError);
+    expect((error as BackendError).message).toBe('已取消');
+    expect((error as BackendError).sessionId).toBe(sid);
+    expect((error as BackendError).accountId).toBe('first');
+    await tick(15);
+    expect(updates.length).toBe(beforeUpdates);
+    expect(models.length).toBe(beforeModels);
+    const session = await f.registry.session(sid) as unknown as { live: boolean; state(): any };
+    expect(session.live).toBe(false);
+    expect(session.state().lastTurn?.outcome).toBe('interrupted');
+
+    f.script([{ kind: 'text', text: '续上' }, { kind: 'end' }]);
+    const resumed = await backend.run({
+      cwd: f.cwd,
+      prompt: '继续',
+      sessionId: sid,
+      signal: signal(),
+    });
+    expect(resumed).toMatchObject({
+      stopReason: 'end_turn',
+      response: '续上',
+      sessionId: sid,
+      accountId: 'first',
+    });
+  });
+
+  it('stop 中断运行并返回 stopReason=cancelled', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([{ kind: 'gate', id: 'g2' }, { kind: 'end' }]);
+    let sid = '';
+    const running = backend.run({
+      cwd: f.cwd,
+      prompt: '停止测试',
+      signal: signal(),
+      onSession: (id) => { sid = id; },
+    });
+    await waitPrompt(f, '停止测试');
+    const stopped = await backend.stop(sid);
+    expect(stopped?.stopReason).toBe('cancelled');
+    const result = await running;
+    expect(result.stopReason).toBe('cancelled');
+    expect(result.sessionId).toBe(sid);
+  });
+
+  it('gate 期间 steer 插话、queue 排队', async () => {
+    const { f, backend } = await setupBackend();
+    f.script([{ kind: 'gate', id: 'g3' }, { kind: 'end' }]);
+    let sid = '';
+    const ac = new AbortController();
+    const running = backend.run({
+      cwd: f.cwd,
+      prompt: '插话测试',
+      signal: ac.signal,
+      onSession: (id) => { sid = id; },
+    });
+    await waitPrompt(f, '插话测试');
+    const steered = await backend.steer(sid, '插话');
+    expect(steered).toMatchObject({ state: 'steered' });
+    const request = await f.lastRequest();
+    expect(request!.messages.some((m) =>
+      m.content.some((c) => c.type === 'text' && c.text === '插话'))).toBe(true);
+    const queued = await backend.queue(sid, '排队');
+    expect(queued).toMatchObject({ state: 'queued' });
+    const session = await f.registry.session(sid);
+    expect(session.state().queue.some((q) =>
+      q.content.some((c) => c.type === 'text' && c.text === '排队'))).toBe(true);
+    ac.abort();
+    await captureError(running);
+  });
+});

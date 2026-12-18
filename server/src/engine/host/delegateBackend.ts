@@ -1,0 +1,976 @@
+// 基于 RuntimeRegistry 的通用委派后端：注册表里的每种引擎类型自动获得一个 DelegateBackend。
+// 旧 DelegateJobs 任务层保持不变，只把旧的本地后端实现替换成这里创建的对象；跨机 remote 后端不在这里。
+//
+// 池化后端才需要的可选方法（prewarm / hold / forgetSession / processFor）在通用引擎上没有对应概念，直接省略，
+// 调用方按可选方法处理；onPid 也没有可报告的子进程 PID。
+import { randomUUID } from 'node:crypto';
+import {
+  DELEGATE_EFFORTS,
+  type CachePoint,
+  type ConfigureSession,
+  type DelegateEffort,
+  type DelegateModel,
+  type DelegateModelList,
+  type EngineAccountInfo,
+  type EngineDescriptor,
+  type EngineError,
+  type EngineEvent,
+  type EngineMessage,
+  type EngineModel,
+  type EngineSessionInfo,
+  type EngineType,
+  type EngineUsage,
+  type McpServerSpec,
+  type ResourcePolicy,
+  type SendResult,
+  type SubagentAvailability,
+} from '@cosyee/shared';
+import type { Json } from '../../transcript.js';
+import {
+  BackendError,
+  type BackendCompactOptions,
+  type BackendCompactResult,
+  type BackendResult,
+  type BackendRunOptions,
+  type DelegateBackend,
+} from '../../delegate/backend.js';
+import type { SyncedMcp } from '../../delegate/mcpSync.js';
+import { EngineFault, type EngineRegistry, type EngineSession } from '../contract.js';
+import { configure, openSession, restrictedResources, resumeSession } from '../consumers/session.js';
+import { runTurn, type TurnResult } from '../consumers/turn.js';
+
+// ───────────────────────── 后端目录 ─────────────────────────
+
+export interface DelegateBackendDirectory {
+  /** 等待初始刷新或正在进行中的刷新，再返回当前全部后端（包括已注销、available=false 的对象） */
+  list(): Promise<GenericDelegateBackend[]>;
+  /** 未命中时强制 refresh 后再查一次；引擎从未注册返回 null */
+  get(type: EngineType): Promise<GenericDelegateBackend | null>;
+  /** 同步读缓存，供旧 backendFor(id) 注入 */
+  byId(type: EngineType): GenericDelegateBackend | null;
+  /** 刷新 descriptor 与账号缓存；并发调用合并为一次，期间收到的监听变化会在本轮结束后补刷 */
+  refresh(): Promise<void>;
+  dispose(): void;
+}
+
+export function createDelegateBackends(registry: EngineRegistry): DelegateBackendDirectory {
+  const backends = new Map<EngineType, GenericDelegateBackend>();
+  let disposed = false;
+  let refreshing: Promise<void> | null = null;
+  let pending = false;
+
+  const doRefresh = async () => {
+    let descriptors: EngineDescriptor[];
+    try {
+      descriptors = await registry.list(registry.machine);
+    } catch {
+      // 注册中心不可用或已销毁：保留旧对象但标为不可用
+      for (const backend of backends.values()) backend.markGone();
+      return;
+    }
+    if (disposed) return;
+    const seen = new Set<EngineType>();
+    for (const descriptor of descriptors) {
+      seen.add(descriptor.type);
+      let accounts: EngineAccountInfo[] | undefined;
+      try {
+        const engine = await registry.get(descriptor.type);
+        accounts = await engine.accounts();
+      } catch {
+        // 取账号失败时保留上一次缓存，避免瞬时故障把账号状态清空
+        accounts = undefined;
+      }
+      if (disposed) return;
+      const existing = backends.get(descriptor.type);
+      if (existing) existing.update(descriptor, accounts);
+      else backends.set(descriptor.type, new GenericDelegateBackend(registry, descriptor, accounts ?? []));
+    }
+    for (const [type, backend] of backends) {
+      if (!seen.has(type)) backend.markGone();
+    }
+  };
+
+  const refresh = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    if (refreshing) {
+      pending = true;
+      return refreshing;
+    }
+    refreshing = (async () => {
+      try {
+        do {
+          pending = false;
+          await doRefresh();
+        } while (pending && !disposed);
+      } finally {
+        refreshing = null;
+      }
+    })();
+    return refreshing;
+  };
+
+  const unwatch = registry.watch((change) => {
+    if (change.kind === 'engines') void refresh().catch(() => {});
+  });
+  const initial = refresh().catch(() => {});
+  const waitSettled = async () => {
+    await initial;
+    if (refreshing) await refreshing;
+  };
+
+  return {
+    async list() {
+      await waitSettled();
+      return [...backends.values()];
+    },
+    async get(type) {
+      await waitSettled();
+      const hit = backends.get(type);
+      if (hit) return hit;
+      await refresh();
+      return backends.get(type) ?? null;
+    },
+    byId(type) {
+      return backends.get(type) ?? null;
+    },
+    refresh,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      unwatch();
+    },
+  };
+}
+
+export async function createDelegateBackend(
+  registry: EngineRegistry,
+  type: EngineType,
+  options: { descriptor?: EngineDescriptor } = {},
+): Promise<GenericDelegateBackend> {
+  let descriptor = options.descriptor;
+  if (!descriptor) {
+    try {
+      descriptor = (await registry.list(registry.machine)).find((d) => d.type === type);
+    } catch {
+      descriptor = undefined;
+    }
+  }
+  if (!descriptor) {
+    return new GenericDelegateBackend(registry, {
+      type,
+      label: type,
+      icon: '',
+      machine: registry.machine,
+      contractVersion: 1,
+      available: false,
+      reason: '引擎未注册',
+      capabilities: [],
+    }, []);
+  }
+  let accounts: EngineAccountInfo[] = [];
+  if (descriptor.available) {
+    try {
+      const engine = await registry.get(type);
+      accounts = await engine.accounts();
+    } catch {
+      accounts = [];
+    }
+  }
+  return new GenericDelegateBackend(registry, descriptor, accounts);
+}
+
+// ───────────────────────── 事件与用量翻译 ─────────────────────────
+
+export interface TranslatedResult {
+  stopReason: string;
+  response: string;
+  isError: boolean;
+  errorMessage?: string;
+}
+
+export interface TranslateStep {
+  updates: Json[];
+  model?: string;
+  result?: TranslatedResult;
+}
+
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+const NORMAL_STOP_REASONS = new Set([
+  'end_turn', 'stop', 'stop_sequence', 'pause_turn', 'tool_use', 'completed', 'success',
+]);
+
+function normalizeStopReason(raw: string): string {
+  return NORMAL_STOP_REASONS.has(raw) ? 'end_turn' : raw;
+}
+
+function toolKindOf(name: string): string {
+  if (EDIT_TOOLS.has(name)) return 'edit';
+  if (name === 'Read') return 'read';
+  if (name === 'Bash' || name === 'Shell' || name === 'PowerShell') return 'execute';
+  if (name === 'Glob' || name === 'Grep') return 'search';
+  return 'other';
+}
+
+function toolLocations(name: string, input: Json): { path: string }[] | undefined {
+  if (!EDIT_TOOLS.has(name)) return undefined;
+  const raw = typeof input.file_path === 'string'
+    ? input.file_path
+    : typeof input.path === 'string'
+      ? input.path
+      : typeof input.notebook_path === 'string'
+        ? input.notebook_path
+        : '';
+  const path = raw.trim();
+  return path ? [{ path }] : undefined;
+}
+
+/** 把 tool_result 的 content（字符串或内容块数组）压成文本（与旧 Claude 后端一致） */
+export function normalizeToolResultContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === 'string') parts.push(item);
+      else if (item && typeof item === 'object' && item.type === 'text' && typeof item.text === 'string') {
+        parts.push(item.text);
+      }
+    }
+    return parts.join('\n');
+  }
+  if (content === undefined || content === null) return '';
+  try {
+    return JSON.stringify(content);
+  } catch {
+    return String(content);
+  }
+}
+
+function parseCompactBoundary(msg: Json): { trigger?: string; before?: number; after?: number } | null {
+  if (!msg || typeof msg !== 'object') return null;
+  if (msg.type !== 'system' || msg.subtype !== 'compact_boundary' || msg.parent_tool_use_id) return null;
+  const meta = msg.compact_metadata && typeof msg.compact_metadata === 'object'
+    ? msg.compact_metadata as Json
+    : null;
+  const num = (value: unknown): number | undefined =>
+    (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined);
+  const trigger = typeof meta?.trigger === 'string' && meta.trigger ? meta.trigger : undefined;
+  const before = num(meta?.pre_tokens);
+  const after = num(meta?.post_tokens);
+  return {
+    ...(trigger ? { trigger } : {}),
+    ...(before !== undefined ? { before } : {}),
+    ...(after !== undefined ? { after } : {}),
+  };
+}
+
+/**
+ * 纯函数状态机：把引擎 message 帧翻译成 ACP session/update 形状，并汇总最终文本、工具调用数与 result 帧。
+ * 流式帧与随后到达的完整 assistant 帧按消息 id（没有 id 时按 pending 文本）去重。
+ */
+export class DelegateEventTranslator {
+  model: string | undefined;
+  result: TranslatedResult | undefined;
+  private allText = '';
+  private afterToolText = '';
+  private readonly completedTools = new Set<string>();
+  private readonly streamedTextForMsg = new Set<string>();
+  private readonly streamedThinkForMsg = new Set<string>();
+  private currentMsgId = '';
+  private pendingText = '';
+  private pendingThink = '';
+  private seq = 0;
+  private lastTextMsg: string | null = null;
+
+  constructor(initialModel?: string) {
+    this.model = initialModel;
+  }
+
+  get seenText(): string {
+    return this.allText;
+  }
+
+  get toolCalls(): number {
+    return this.completedTools.size;
+  }
+
+  get finalText(): string {
+    return this.afterToolText.trim() ? this.afterToolText : this.allText;
+  }
+
+  private setModel(value: unknown, step: TranslateStep) {
+    if (typeof value !== 'string' || !value || value === this.model) return;
+    this.model = value;
+    step.model = value;
+  }
+
+  private addText(mid: string, text: string): string {
+    let out = text;
+    if (this.lastTextMsg !== null && mid !== this.lastTextMsg && this.afterToolText && !/\n\s*$/.test(this.afterToolText)) {
+      out = '\n\n' + text;
+    }
+    this.lastTextMsg = mid;
+    this.allText += out;
+    this.afterToolText += out;
+    return out;
+  }
+
+  push(msg: Json): TranslateStep {
+    const step: TranslateStep = { updates: [] };
+    if (!msg || typeof msg !== 'object') return step;
+
+    if (msg.type === 'cosyee_user') return step;
+
+    if (msg.type === 'system' && msg.subtype === 'init') {
+      this.setModel(msg.model, step);
+      return step;
+    }
+
+    if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+      const boundary = parseCompactBoundary(msg);
+      if (boundary) {
+        step.updates.push({
+          sessionUpdate: 'compact_boundary',
+          ...(boundary.trigger ? { trigger: boundary.trigger } : {}),
+          ...(boundary.before !== undefined ? { before: boundary.before } : {}),
+          ...(boundary.after !== undefined ? { after: boundary.after } : {}),
+        });
+      }
+      return step;
+    }
+
+    if (msg.type === 'stream_event') {
+      const ev = msg.event;
+      if (ev?.type === 'message_start') {
+        this.currentMsgId = typeof ev.message?.id === 'string' ? ev.message.id : '';
+        this.pendingText = '';
+        this.pendingThink = '';
+        this.setModel(ev.message?.model, step);
+        return step;
+      }
+      if (ev?.type === 'message_stop') {
+        this.currentMsgId = '';
+        this.pendingText = '';
+        this.pendingThink = '';
+        return step;
+      }
+      const apiMsgId = (typeof msg.api_message_id === 'string' && msg.api_message_id) || this.currentMsgId;
+      if (ev?.type === 'content_block_delta' && ev.delta && typeof ev.delta === 'object') {
+        const delta = ev.delta as Json;
+        if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+          if (apiMsgId) this.streamedTextForMsg.add(apiMsgId);
+          else this.pendingText += delta.text;
+          const text = this.addText(apiMsgId, delta.text);
+          step.updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+        } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+          if (apiMsgId) this.streamedThinkForMsg.add(apiMsgId);
+          else this.pendingThink += delta.thinking;
+          step.updates.push({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: delta.thinking } });
+        }
+      }
+      return step;
+    }
+
+    if (msg.type === 'assistant') {
+      const m = msg.message;
+      const mid = typeof m?.id === 'string' ? m.id : '';
+      this.setModel(m?.model, step);
+      const blocks: Json[] = Array.isArray(m?.content) ? m.content : [];
+      let sawText = false;
+      let sawThink = false;
+      for (const block of blocks) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+          const streamed = mid ? this.streamedThinkForMsg.has(mid) : this.pendingThink.includes(block.thinking);
+          if (!streamed) {
+            step.updates.push({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: block.thinking } });
+          }
+          sawThink = true;
+        } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+          const streamed = mid ? this.streamedTextForMsg.has(mid) : this.pendingText.includes(block.text);
+          if (!streamed) {
+            const text = this.addText(mid, block.text);
+            step.updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+          }
+          sawText = true;
+        } else if (block.type === 'tool_use') {
+          this.afterToolText = '';
+          this.lastTextMsg = null;
+          const toolCallId = typeof block.id === 'string' && block.id ? block.id : `c${this.seq++}`;
+          const name = typeof block.name === 'string' && block.name ? block.name : 'tool';
+          const input: Json = block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+            ? block.input as Json
+            : {};
+          const kind = toolKindOf(name);
+          const locations = toolLocations(name, input);
+          step.updates.push({
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            name,
+            title: name,
+            kind,
+            status: 'in_progress',
+            rawInput: input,
+            ...(locations ? { locations } : {}),
+          });
+        }
+      }
+      if (sawText) this.pendingText = '';
+      if (sawThink) this.pendingThink = '';
+      return step;
+    }
+
+    if (msg.type === 'user') {
+      const blocks: Json[] = Array.isArray(msg.message?.content) ? msg.message.content : [];
+      for (const block of blocks) {
+        if (!block || typeof block !== 'object' || block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') {
+          continue;
+        }
+        this.afterToolText = '';
+        this.completedTools.add(block.tool_use_id);
+        step.updates.push({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: block.tool_use_id,
+          status: block.is_error === true ? 'failed' : 'completed',
+          rawOutput: normalizeToolResultContent(block.content),
+        });
+      }
+      return step;
+    }
+
+    if (msg.type === 'result') {
+      const subtype = typeof msg.subtype === 'string' ? msg.subtype : '';
+      const isError = msg.is_error === true || (subtype !== '' && subtype !== 'success');
+      const errFromList = Array.isArray(msg.errors)
+        ? msg.errors.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join('\n')
+        : '';
+      const text = typeof msg.result === 'string' ? msg.result : '';
+      const rawStop = typeof msg.stop_reason === 'string' && msg.stop_reason ? msg.stop_reason : 'end_turn';
+      const translated: TranslatedResult = {
+        stopReason: normalizeStopReason(rawStop),
+        response: text || this.finalText,
+        isError,
+        ...(isError ? { errorMessage: text || errFromList || `后端执行失败（${subtype || 'error'}）` } : {}),
+      };
+      this.result = translated;
+      step.result = translated;
+    }
+
+    return step;
+  }
+}
+
+/** 把引擎 usage 事件转成账本用的 CachePoint；全为 null/0 且没有 amounts 时返回 null 跳过 */
+export function cachePointFromUsage(usage: EngineUsage): CachePoint | null {
+  const raw = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite];
+  const input = usage.input ?? 0;
+  const create = usage.cacheWrite ?? 0;
+  const read = usage.cacheRead ?? 0;
+  const output = usage.output ?? 0;
+  const amounts = usage.amounts ?? [];
+  const allNull = raw.every((v) => v === null || v === undefined);
+  const allZero = input === 0 && create === 0 && read === 0 && output === 0;
+  if ((allNull || allZero) && amounts.length === 0) return null;
+  const total = input + create + read;
+  const credits = amounts.find((a) => a.unit === 'credit')?.value;
+  return {
+    id: usage.requestId,
+    turn: 0,
+    input,
+    create,
+    read,
+    rate: total > 0 ? (read / total) * 100 : 0,
+    at: usage.at,
+    ...(typeof usage.output === 'number' ? { output: usage.output } : {}),
+    ...(usage.model ? { model: usage.model } : {}),
+    ...(typeof usage.cacheWrite1h === 'number' ? { create1h: usage.cacheWrite1h } : {}),
+    ...(usage.estimated ? { estimated: true } : {}),
+    ...(typeof credits === 'number' ? { credits } : {}),
+  };
+}
+
+// ───────────────────────── 失败映射 ─────────────────────────
+
+export interface FailureInput {
+  code?: string;
+  message?: string;
+  retryable?: boolean;
+  retryAt?: number;
+}
+
+const FATAL_CODES = new Set(['MODEL_UNAVAILABLE', 'UNSUPPORTED', 'INVALID_ARGUMENT', 'CONFLICT', 'EGRESS_BLOCKED']);
+
+function formatHms(ms: number): string {
+  let total = Math.max(1, Math.ceil(ms / 1000));
+  const d = Math.floor(total / 86_400);
+  total -= d * 86_400;
+  const h = Math.floor(total / 3_600);
+  total -= h * 3_600;
+  const m = Math.floor(total / 60);
+  const s = total - m * 60;
+  return `${d ? `${d}d` : ''}${h ? `${h}h` : ''}${m ? `${m}m` : ''}${s ? `${s}s` : ''}` || '1s';
+}
+
+/**
+ * 保留原始错误文本并在后面追加 failure.ts 能识别的后缀：
+ * aborted/CANCELLED_RE 锚定 → quota → rate_limit → auth → agy 特判 → fatal → transient → 兜底 fatal。
+ * 注意 ENGINE_UNAVAILABLE 若原文含「未安装」「当前不可用」「ENOENT」会先命中 FATAL_RE（failure.ts 现有语义）。
+ */
+export function normalizeFailureMessage(backend: string, error: FailureInput, now = Date.now()): string {
+  const code = typeof error.code === 'string' ? error.code : '';
+  const raw = typeof error.message === 'string' ? error.message.trim() : '';
+  const retryAt = typeof error.retryAt === 'number' && Number.isFinite(error.retryAt) && error.retryAt > now
+    ? error.retryAt
+    : null;
+  const seconds = retryAt !== null ? Math.max(1, Math.ceil((retryAt - now) / 1000)) : 0;
+  const withSuffix = (suffix: string) => (raw ? `${raw} ${suffix}` : suffix);
+
+  if (code === 'CANCELLED') return '已取消';
+
+  if (code === 'QUOTA_EXCEEDED') {
+    if (backend === 'claude') {
+      return withSuffix(retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached');
+    }
+    if (backend === 'agy') {
+      const reset = retryAt !== null ? `，约 ${formatHms(retryAt - now)} 后重置` : '';
+      return withSuffix(`额度已用完${reset}`);
+    }
+    const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
+    return withSuffix(`quota exceeded${reset}`);
+  }
+  if (code === 'RATE_LIMITED') {
+    const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
+    return withSuffix(`429 rate limit${reset}`);
+  }
+  if (code === 'AUTH_REQUIRED') return withSuffix('authentication required');
+  if (code === 'ACCOUNT_UNAVAILABLE') return withSuffix('账号不可用');
+  if (code === 'ACCOUNT_NOT_FOUND') return withSuffix('账号不存在');
+  if (code === 'ENGINE_UNAVAILABLE') return withSuffix('503 service unavailable');
+  if (code === 'TIMEOUT') return withSuffix('请求超时');
+  if (code === 'TRANSPORT_LOST') return withSuffix('connection closed');
+  if (FATAL_CODES.has(code) || code.startsWith('SESSION_')) return raw || '执行失败';
+  if (code === 'INTERNAL' || code === '') return raw || '执行失败';
+  if (error.retryable === true) return withSuffix('temporarily unavailable');
+  return raw || '执行失败';
+}
+
+export interface BackendErrorOptions {
+  sessionId?: string;
+  accountId?: string;
+  replyIsError?: boolean;
+  now?: number;
+}
+
+function engineErrorOf(error: unknown): FailureInput & { message: string } {
+  if (error instanceof EngineFault) {
+    const e = error.error;
+    return { code: e.code, message: e.message, retryable: e.retryable, retryAt: e.retryAt };
+  }
+  if (error && typeof error === 'object') {
+    const e = error as Partial<EngineError> & { message?: unknown };
+    if (typeof e.message === 'string') {
+      return {
+        ...(typeof e.code === 'string' ? { code: e.code } : {}),
+        message: e.message,
+        ...(e.retryable === true ? { retryable: true } : {}),
+        ...(typeof e.retryAt === 'number' ? { retryAt: e.retryAt } : {}),
+      };
+    }
+  }
+  return { message: error instanceof Error ? error.message : String(error) };
+}
+
+export function toBackendError(error: unknown, backend: string, options: BackendErrorOptions = {}): BackendError {
+  if (error instanceof BackendError) {
+    if (error.sessionId === options.sessionId && error.accountId === options.accountId) return error;
+    return new BackendError(error.message, error.sessionId ?? options.sessionId, error.accountId ?? options.accountId, {
+      replyIsError: error.replyIsError || options.replyIsError === true,
+    });
+  }
+  const raw = engineErrorOf(error);
+  const message = normalizeFailureMessage(backend, raw, options.now ?? Date.now());
+  return new BackendError(message, options.sessionId, options.accountId, { replyIsError: options.replyIsError === true });
+}
+
+// ───────────────────────── 消息发送与停止 ─────────────────────────
+
+export function sendDelegateMessage(
+  session: EngineSession,
+  text: string,
+  mode: 'steer' | 'queue' = 'queue',
+): Promise<SendResult> {
+  const message: EngineMessage = {
+    messageId: randomUUID(),
+    content: [{ type: 'text', text }],
+    mode,
+  };
+  return session.send(message);
+}
+
+export async function stopDelegateSession(
+  session: EngineSession,
+  activeRun?: Promise<BackendResult>,
+): Promise<BackendResult | null> {
+  await session.interrupt().catch(() => false);
+  if (!activeRun) return null;
+  try {
+    return await activeRun;
+  } catch {
+    return null;
+  }
+}
+
+function asDelegateEffort(value: string | null | undefined): DelegateEffort | null {
+  return value && (DELEGATE_EFFORTS as readonly string[]).includes(value) ? value as DelegateEffort : null;
+}
+
+function delegateEfforts(efforts: readonly string[] | undefined): DelegateEffort[] {
+  if (!efforts?.length) return [];
+  const seen = new Set<DelegateEffort>();
+  for (const e of efforts) {
+    if ((DELEGATE_EFFORTS as readonly string[]).includes(e)) seen.add(e as DelegateEffort);
+  }
+  return [...seen].sort((a, b) => DELEGATE_EFFORTS.indexOf(a) - DELEGATE_EFFORTS.indexOf(b));
+}
+
+function syncedMcpPolicy(servers?: readonly SyncedMcp[]): ResourcePolicy | undefined {
+  if (!servers?.length) return undefined;
+  const add: McpServerSpec[] = servers.map((server) => server.type === 'stdio'
+    ? {
+        name: server.name,
+        transport: 'stdio',
+        command: server.command,
+        args: [...server.args],
+        env: { ...server.env },
+      }
+    : {
+        name: server.name,
+        transport: server.type,
+        url: server.url,
+        headers: { ...server.headers },
+      });
+  return { mcp: { add } };
+}
+
+function normText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+// ───────────────────────── 通用委派后端 ─────────────────────────
+
+export class GenericDelegateBackend implements DelegateBackend {
+  private descriptor: EngineDescriptor;
+  private readonly accounts = new Map<string, EngineAccountInfo>();
+  private readonly modelCache = new Map<string, DelegateModelList>();
+  private readonly active = new Map<string, EngineSession>();
+  private readonly activeRuns = new Map<string, Promise<BackendResult>>();
+
+  constructor(
+    private readonly registry: EngineRegistry,
+    descriptor: EngineDescriptor,
+    accounts: readonly EngineAccountInfo[] = [],
+  ) {
+    this.descriptor = descriptor;
+    for (const account of accounts) this.accounts.set(account.ref.accountId, account);
+  }
+
+  get id(): string {
+    return this.descriptor.type;
+  }
+
+  get label(): string {
+    return this.descriptor.label;
+  }
+
+  update(descriptor: EngineDescriptor, accounts?: readonly EngineAccountInfo[]) {
+    this.descriptor = descriptor;
+    if (!accounts) return;
+    this.accounts.clear();
+    for (const account of accounts) this.accounts.set(account.ref.accountId, account);
+  }
+
+  markGone() {
+    this.descriptor = {
+      ...this.descriptor,
+      available: false,
+      reason: this.descriptor.reason ?? '引擎已注销',
+    };
+    this.accounts.clear();
+    this.modelCache.clear();
+  }
+
+  available(): boolean {
+    return this.descriptor.available;
+  }
+
+  availability(): SubagentAvailability {
+    if (this.descriptor.available) return { ok: true };
+    return { ok: false, ...(this.descriptor.reason ? { reason: this.descriptor.reason } : {}) };
+  }
+
+  accountAvailability(accountId: string): SubagentAvailability {
+    if (!this.descriptor.available) return this.availability();
+    const account = this.accounts.get(accountId);
+    if (!account) return { ok: false, reason: '账号不存在' };
+    if (account.state === 'disabled' || account.state === 'auth-required') {
+      return { ok: false, reason: account.state === 'disabled' ? '账号不可用' : '账号未登录' };
+    }
+    return { ok: true };
+  }
+
+  private defaultAccountId(): string | undefined {
+    const list = [...this.accounts.values()];
+    return (list.find((a) => a.isDefault) ?? list.find((a) => a.state === 'ready') ?? list[0])?.ref.accountId;
+  }
+
+  async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
+    const targetId = o.accountId ?? this.defaultAccountId();
+    try {
+      const engine = await this.registry.get(this.id);
+      const account = o.accountId
+        ? { machine: this.registry.machine, type: this.id, accountId: o.accountId }
+        : undefined;
+      const raw = await engine.models({ ...(account ? { account } : {}), fresh: o.refresh === true });
+      const models: DelegateModel[] = raw.map((model: EngineModel) => ({
+        value: model.id,
+        displayName: model.label || model.id,
+        efforts: delegateEfforts(model.efforts),
+      }));
+      const def = raw.find((model) => model.isDefault) ?? raw[0];
+      const current = def ? { model: def.id, effort: asDelegateEffort(def.defaultEffort) } : null;
+      const list: DelegateModelList = { models, current, at: Date.now() };
+      this.modelCache.set(targetId ?? '', structuredClone(list));
+      return list;
+    } catch (error) {
+      throw toBackendError(error, this.id, { accountId: targetId });
+    }
+  }
+
+  cachedModels(accountId?: string): DelegateModelList | null {
+    const key = accountId ?? this.defaultAccountId() ?? '';
+    const cached = this.modelCache.get(key);
+    return cached ? structuredClone(cached) : null;
+  }
+
+  // TODO(第 2 部分): 接入 EngineSession 压缩能力与压缩结果识别。
+  async compact(_o: BackendCompactOptions): Promise<BackendCompactResult> {
+    return { ok: false, detail: '尚未实现' };
+  }
+
+  private resourcesFor(o: BackendRunOptions): ResourcePolicy | undefined {
+    return restrictedResources(
+      syncedMcpPolicy(o.mcpServers),
+      o.readOnly || o.agentReadOnly,
+      o.tools ? [...o.tools] : undefined,
+      o.disallowedTools ? [...o.disallowedTools] : undefined,
+    );
+  }
+
+  async run(o: BackendRunOptions): Promise<BackendResult> {
+    if (o.signal.aborted) throw new BackendError('已取消');
+    let stopped = false;
+    const onAbort = () => { stopped = true; };
+    o.signal.addEventListener('abort', onAbort, { once: true });
+    let session: EngineSession | undefined;
+    let info: EngineSessionInfo | undefined;
+    let activeId: string | undefined;
+    try {
+      if (o.sessionId) {
+        const binding = await resumeSession(this.registry, o.sessionId, {
+          type: this.id,
+          ...(o.accountId ? { accountId: o.accountId } : {}),
+        }, 'delegate');
+        session = binding.session;
+        info = binding.info;
+        if (info.cwd !== o.cwd) {
+          throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
+        }
+        const resources = this.resourcesFor(o);
+        const patch: ConfigureSession = {};
+        if (resources) patch.resources = resources;
+        if (o.systemPrompt !== undefined) patch.systemPrompt = o.systemPrompt;
+        if (o.resume?.model) patch.model = o.resume.model;
+        if (o.resume?.effort) patch.effort = o.resume.effort;
+        if (Object.keys(patch).length) {
+          await configure(session, patch);
+          info = await session.info();
+        }
+      } else {
+        const resources = this.resourcesFor(o);
+        const binding = await openSession(this.registry, {
+          type: this.id,
+          accountId: o.routeAccountId,
+          cwd: o.cwd,
+          model: o.defaults?.model ?? undefined,
+          effort: (o.defaults?.effort ?? o.effort) ?? undefined,
+          systemPrompt: o.systemPrompt,
+          resources,
+          parent: o.parentSessionId
+            ? { sessionId: o.parentSessionId, ...(o.taskId !== undefined ? { taskId: o.taskId } : {}) }
+            : undefined,
+        }, 'delegate');
+        session = binding.session;
+        info = binding.info;
+      }
+
+      const sid = info.sessionId;
+      const aid = info.account.accountId;
+      activeId = sid;
+      if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
+      if (!stopped) o.onSession?.(sid, aid);
+      let model = info.model;
+      if (!stopped && model) o.onModel?.({ model, effort: info.effort ?? null });
+
+      const translator = new DelegateEventTranslator(model);
+      let contextWindow: number | null = null;
+      const emitUpdate = (update: Json) => {
+        if (!stopped) o.onUpdate?.(update);
+      };
+      const handleEvent = (event: EngineEvent) => {
+        if (stopped) return;
+        switch (event.kind) {
+          case 'message': {
+            const step = translator.push(event.data as Json);
+            for (const update of step.updates) emitUpdate(update);
+            if (step.model && step.model !== model) {
+              model = step.model;
+              if (!stopped) o.onModel?.({ model });
+            }
+            break;
+          }
+          case 'usage': {
+            const point = cachePointFromUsage(event.data);
+            if (!point) break;
+            const reasoning = event.data.reasoning;
+            o.onUsage?.(point, contextWindow, typeof reasoning === 'number' ? { reasoning } : undefined);
+            break;
+          }
+          case 'context':
+            contextWindow = event.data.windowTokens ?? null;
+            break;
+          case 'settings': {
+            const data = event.data;
+            const next = typeof data.model === 'string' && data.model ? data.model : model;
+            if (next && (data.model !== undefined || data.effort !== undefined)) {
+              model = next;
+              if (!stopped) o.onModel?.({ model: next, effort: data.effort ?? null });
+            }
+            break;
+          }
+          case 'notice':
+            if (event.data.level === 'warn') o.onWarn?.(event.data.message);
+            break;
+          case 'compaction':
+            if (event.data.phase === 'done') {
+              emitUpdate({
+                sessionUpdate: 'compact_boundary',
+                ...(event.data.trigger ? { trigger: event.data.trigger } : {}),
+                ...(typeof event.data.beforeTokens === 'number' ? { before: event.data.beforeTokens } : {}),
+                ...(typeof event.data.afterTokens === 'number' ? { after: event.data.afterTokens } : {}),
+              });
+            }
+            break;
+          default:
+            break;
+        }
+      };
+
+      this.active.set(sid, session);
+      const turnPromise = (async (): Promise<BackendResult> => {
+        const turn = await runTurn({ session: session!, info: info! }, {
+          messageId: randomUUID(),
+          content: [{ type: 'text', text: o.prompt }],
+          mode: 'queue',
+        }, {
+          signal: o.signal,
+          onEvent: (event) => {
+            if (!stopped) handleEvent(event);
+          },
+        });
+        return this.turnResult(o, turn, translator, sid, aid, () => stopped);
+      })();
+      this.activeRuns.set(sid, turnPromise);
+      let result: BackendResult;
+      try {
+        result = await turnPromise;
+      } finally {
+        if (this.activeRuns.get(sid) === turnPromise) this.activeRuns.delete(sid);
+        if (this.active.get(sid) === session) this.active.delete(sid);
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof BackendError) throw error;
+      const sid = info?.sessionId ?? o.sessionId;
+      const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;
+      if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
+      throw toBackendError(error, this.id, { sessionId: sid, accountId: aid });
+    } finally {
+      o.signal.removeEventListener('abort', onAbort);
+      if (activeId) {
+        if (session && this.active.get(activeId) === session) this.active.delete(activeId);
+        this.activeRuns.delete(activeId);
+      }
+      if (session) await session.close().catch(() => {});
+    }
+  }
+
+  private turnResult(
+    o: BackendRunOptions,
+    turn: TurnResult,
+    translator: DelegateEventTranslator,
+    sid: string,
+    aid: string,
+    isStopped: () => boolean,
+  ): BackendResult {
+    const response = turn.text || translator.result?.response || translator.finalText;
+    const toolCalls = translator.toolCalls;
+    if (turn.outcome === 'interrupted') {
+      if (o.signal.aborted || isStopped()) throw new BackendError('已取消', sid, aid);
+      return { stopReason: 'cancelled', response, sessionId: sid, accountId: aid, toolCalls };
+    }
+    if (turn.outcome === 'error') {
+      if (o.signal.aborted || isStopped()) throw new BackendError('已取消', sid, aid);
+      const original = turn.error?.message ?? '';
+      const error = toBackendError(turn.error, this.id, { sessionId: sid, accountId: aid });
+      const seen = translator.seenText;
+      const replyIsError = toolCalls === 0 && (
+        !seen.trim()
+        || normText(seen) === normText(error.message)
+        || (original !== '' && normText(seen) === normText(original))
+      );
+      throw new BackendError(error.message, error.sessionId ?? sid, error.accountId ?? aid, { replyIsError });
+    }
+    if (translator.result?.isError) {
+      const message = translator.result.errorMessage || translator.result.response || '后端执行失败';
+      const seen = translator.seenText;
+      const replyIsError = toolCalls === 0 && (!seen.trim() || normText(seen) === normText(message));
+      throw new BackendError(message, sid, aid, { replyIsError });
+    }
+    const rawStop = turn.rawReason ?? translator.result?.stopReason ?? 'end_turn';
+    return {
+      stopReason: normalizeStopReason(rawStop),
+      response,
+      sessionId: sid,
+      accountId: aid,
+      toolCalls,
+    };
+  }
+
+  async steer(sessionId: string, text: string): Promise<SendResult> {
+    const session = this.active.get(sessionId);
+    if (!session) throw new BackendError('会话未在运行', sessionId);
+    return sendDelegateMessage(session, text, 'steer');
+  }
+
+  async queue(sessionId: string, text: string): Promise<SendResult> {
+    const session = this.active.get(sessionId);
+    if (!session) throw new BackendError('会话未在运行', sessionId);
+    return sendDelegateMessage(session, text, 'queue');
+  }
+
+  async stop(sessionId: string): Promise<BackendResult | null> {
+    const session = this.active.get(sessionId);
+    if (!session) return null;
+    const activeRun = this.activeRuns.get(sessionId);
+    return stopDelegateSession(session, activeRun);
+  }
+}
