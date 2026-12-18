@@ -129,19 +129,23 @@ export class Session implements EngineSession {
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
   invalidate() { this.invalid = true; this.compaction.reset(); this.stream.finish(); }
 
-  private rememberRequests() {
+  private rememberRequests(ending?: RecordData, hostClosing = this.hostClosing) {
     // close 仍按契约关闭本实例的请求。宿主关闭时保留磁盘上的待答快照，冷启动时标 stale。
-    if (this.hostClosing && this.current.turn && this.record.requests?.length) return;
-    this.record.requests = this.current.requests;
-    this.store.save(this.record);
+    if (hostClosing && this.current.turn && this.record.requests?.length) return false;
+    const record = ending ?? this.record;
+    const requests = this.current.requests;
+    record.requests = ending && requests.length ? requests.filter(r => r.stale) : requests;
+    const saved = this.store.save(record) === true;
+    if (ending && this.persistent && !saved) throw fault('INTERNAL', '回合结束时会话未保存');
+    return saved;
   }
 
-  private closeRequests(reason: string) {
+  private closeRequests(reason: string, persist = true) {
     this.publishPersisted(() => {
       for (const request of this.current.requests) {
         if (!request.stale) this.stream.publish('request.closed', { requestId: request.requestId, reason });
       }
-    }, () => this.rememberRequests());
+    }, persist ? () => this.rememberRequests() : undefined);
   }
 
   private notifyEvent(event: EngineEvent) {
@@ -316,15 +320,20 @@ export class Session implements EngineSession {
   private end(data: EngineEventMap['turn.end'], ts = Date.now()) {
     const turn = this.current.turn;
     if (!turn) return;
+    // 先保存收尾后的快照，提交成功再改内存和重放窗口。
+    const next = { ...this.record, lastActiveAt: ts };
+    // drain 等到自然结束时，不保留请求或中断标记。
+    const hostClosing = this.hostClosing && data.outcome !== 'ok';
+    this.transaction(() => {
+      const saved = this.rememberRequests(next, hostClosing);
+      if (this.persistent) this.store.end(this.sessionId, turn, data, ts,
+        hostClosing && data.outcome === 'interrupted', saved);
+    });
+    this.hostClosing = hostClosing;
     this.steering.clear();
     this.record.lastActiveAt = ts;
-    // drain 等到自然结束时，不保留请求或中断标记。
-    if (data.outcome === 'ok') this.hostClosing = false;
-    this.transaction(() => {
-      this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled');
-      if (this.persistent) this.store.end(this.sessionId, turn, data, ts,
-        this.hostClosing && data.outcome === 'interrupted');
-    });
+    this.record.requests = next.requests;
+    this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled', false);
     this.stream.publish('turn.end', data, ts);
     this.changed();
     if (!this.stopping) this.schedule();

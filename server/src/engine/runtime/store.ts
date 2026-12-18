@@ -99,10 +99,11 @@ export class Store {
 
   close() { this.db.close(); }
 
-  save(record: RecordData) {
+  save(record: RecordData): true | void {
     if (record.ephemeral) return;
-    this.sql('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
+    const result = this.sql('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
       .run(record.sessionId, JSON.stringify(record), randomUUID());
+    if (result.changes > 0) return true;
   }
 
   get(id: string): RecordData | undefined {
@@ -194,7 +195,7 @@ export class Store {
     return !!this.sql('SELECT 1 FROM inflight WHERE s=? AND t=?').get(s, t);
   }
   finishInflight(s: string, t: string) {
-    this.sql('DELETE FROM inflight WHERE s=? AND t=?').run(s, t);
+    return this.sql('DELETE FROM inflight WHERE s=? AND t=?').run(s, t).changes > 0;
   }
   toolRunning(s: string, t: string, running: boolean) {
     this.sql('UPDATE inflight SET tool=? WHERE s=? AND t=?').run(Number(running), s, t);
@@ -216,7 +217,7 @@ export class Store {
   }
 
   private bump(s: string) {
-    this.sql('UPDATE sessions SET version=? WHERE id=?').run(randomUUID(), s);
+    return this.sql('UPDATE sessions SET version=? WHERE id=?').run(randomUUID(), s).changes > 0;
   }
   start(s: string, turn: EngineTurn, anchor?: string) {
     this.transaction(() => {
@@ -225,12 +226,20 @@ export class Store {
       this.bump(s);
     });
   }
-  end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number, hostInterrupted = false) {
+  end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number,
+      hostInterrupted = false, activitySaved = false) {
     this.transaction(() => {
-      this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
+      const ended = this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
         .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
-      if (!hostInterrupted) this.finishInflight(s, turn.turnId);
-      this.bump(s);
+      if (!ended.changes) throw fault('INTERNAL', '回合结束结果未写入');
+      if (!hostInterrupted && !this.finishInflight(s, turn.turnId) && this.hasInflight(s, turn.turnId)) {
+        throw fault('INTERNAL', '回合执行标记未清除');
+      }
+      // 只有本轮在同一事务中已保存时间才能略过 JSON 改写。保留待答时仍需单独补时间。
+      const updated = activitySaved ? this.bump(s)
+        : this.sql("UPDATE sessions SET version=?, data=json_set(data,'$.lastActiveAt',json(?)) WHERE id=?")
+          .run(randomUUID(), JSON.stringify(endedAt), s).changes > 0;
+      if (!updated) throw fault('INTERNAL', '会话结束状态未写入');
     });
   }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
