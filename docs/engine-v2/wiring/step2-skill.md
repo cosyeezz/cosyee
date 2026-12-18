@@ -151,8 +151,8 @@ const callTool = createToolRouter(handlers);
 
 - 定向测试（工作目录 `server/`，临时 `COSYEE_HOME` 与 `COSYEE_PORT=0`）：
   `npx vitest run src/engine/host/skill.test.ts src/engine/host/toolHandlers.test.ts src/engine/host/decisions.test.ts src/engine/resources/mcp.subagent.test.ts src/engine/resources/mcp.test.ts src/engine/resources/index.test.ts`
-  → **6 个文件、79 例全部通过**（skill 6 + toolHandlers 7 + decisions 7 + mcp.subagent 4 + mcp 16 + resources/index 39）。
-- 类型检查：`npx tsc -p server/tsconfig.json --noEmit`（仓库根目录）→ 退出码 0，零错误。
+  → **6 个文件、82 例全部通过**（skill 6 + toolHandlers 8 + decisions 9 + mcp.subagent 4 + mcp 16 + resources/index 39）。
+- 类型检查（按当前工作树实测）：仓库根目录 `npx tsc -p server/tsconfig.json --noEmit` 退出码 0、零错误；根目录 `npm run typecheck`（shared/server/web/desktop）同样退出码 0。
 - 测试不启动真实 CLI、不使用真实账号、不访问外网、不写用户目录；仅 `mcp.subagent.test.ts` 按既有 `mcp.test.ts` 方式在 `127.0.0.1` 临时端口测试 Bridge/MCP。
 
 ## 未测项与风险

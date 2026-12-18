@@ -140,7 +140,8 @@ it('MainSession 汇总纪要快照与刷帧，turn.end 按需请求压缩且失�
   let data = { items: [{ text: '已记录结论', at: 1 }], archived: 2 };
   const takeCompactRequest = vi.fn((): string | null => null);
   const markCompacted = vi.fn();
-  const decisions = { snapshot: vi.fn(() => data), takeCompactRequest, markCompacted };
+  const resetCycle = vi.fn();
+  const decisions = { snapshot: vi.fn(() => data), takeCompactRequest, markCompacted, resetCycle };
   const sessions = new MainSessions(f.registry, () => ({ decisions }));
   cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
   const main = await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'decisions-1' });

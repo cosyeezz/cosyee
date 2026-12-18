@@ -71,3 +71,19 @@
 - `kiroId` 能否用 `loginId` 代替。
 - `engine-host` 进构建：已完成，ac709623（纳入 server typecheck；`npm run build:engine-host` 输出 `server/dist/engine-host`，server predev 自动构建；服务端独立包与桌面包都产出 `engine-host/`；`locateEngineHost` 先打包态再开发态，缺失报 `ENGINE_UNAVAILABLE`）。
 - 旧顶层 `epoch/seq` 合法游标增量补发缺少断言：已完成，01782f19（bridge 补测试）。
+
+### 第 2 步
+
+| 项 | 状态 | 提交 |
+|---|---|---|
+| notifier | 合格结案 | `9b0fb3a1` |
+| P1-a | 合格结案 | `7f11ba30`、`2518ae3d` |
+| 账号投影 | 合格结案 | `559ac4cb`、`46ef4661`、`52ac78a4` |
+| automation | 合格结案 | `304a0ec3`、`def3e232` |
+| 知识库更正 | 合格结案 | `9466a15b` |
+| ns-entry | 不合格已修待复验 | `822dbeaa` → `23a737cb` |
+| 委派后端 | 不合格已修待复验 | `cbcca16f`、`a3af029c` → `14f0721b` |
+| 浏览器门面 | 不合格已修待复验 | `235d60b3` → `1972eb12` |
+| 契约 onEvent | 不合格修复中 | `0264add4`（补测试中） |
+| VM 浏览器 | 不合格修复中 | `8e4ab05f`（安装锁修复中） |
+| oneshot | 待复验 | `640fec07` |

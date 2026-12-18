@@ -459,6 +459,7 @@ it('配置 decisions 时快照与刷新经桥接转发，草稿空快照不推 d
     snapshot: () => data,
     takeCompactRequest: () => null,
     markCompacted: () => {},
+    resetCycle: () => {},
   };
   const { bridge, main } = await setup({ decisions });
   const { c, frames } = client();
