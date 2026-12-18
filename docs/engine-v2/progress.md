@@ -38,22 +38,26 @@
 
 | 组 | 状态 | 验收 |
 |---|---|---|
-| A1 运行时 | 通过，已提交 e73bd14b；修复复验通过，已提交 fe6d86d4；补充中：消费 EngineUsage.turnId、补三处永久测试 | 11 条全过：145/145 连续 5 轮；补发 1 万条约 72 ms；直连首字额外 P95 1.2–2.0 ms；6/6 变异捕获；同步 SQLite 5 万帧历史 220 ms、分叉 352 ms 阻塞事件循环，记为第 3 步风险 |
+| A1 运行时 | 通过，已提交 e73bd14b、fe6d86d4；补充（消费 EngineUsage.turnId）复验通过，另发现分叉丢回合用量（中）、回退残留用量（低），已修，复验中 | 修复后 160 例连续 3 轮过；补发 1 万条 71–103 ms |
 | A2 链路 | 通过，已提交 | 33/33 连续 5 轮通过；P95 0.068–0.113 ms，补发 1 万条 70–110 ms；6/6 变异捕获；本组类型诊断 0 |
-| B Claude | 已交回，验收中 | 自测 78 过 1 跳过 |
-| C Codex 与 Agy | 已交回，验收中 | 自测 26 例；接口套件 Codex 41/41，Agy 37/41（4 项为原生工具无法从模型工具表隐藏而报 UNSUPPORTED） |
-| D 四个 ACP 类 | 开发中（DeepSeek 接手） | |
+| B Claude | 修复已交回（locked 跳过、默认账号回退、skillOverrides）；接口套件已对齐，复验中 | Claude 套件 40 过 1 跳过 |
+| C Codex 与 Agy | 验收不通过，整改中（locked 桥工具、Agy 如实声明能力、apply_patch 可见性、迟到用量、MCP 校验、RPC 悬空）；Agy 执行时拦截待用户决定，本次不做 | 26 例连续 5 轮过；8 变异 7 捕获；套件 Agy 4 失败 |
+| D 四个 ACP 类 | 套件对齐后四引擎各 1 例 ToolPolicy 失败（按字面过滤锁定工具），对齐中，之后验收 | 自测 202 项 |
 | E 工具与 Skill | 通过，已提交 975d4b7f | 复验 A–G 全过：51 项连续 5 轮；8/8 变异捕获；类型诊断 0；3 处缺陷已修，与旧默认值、插件同名先到先得对齐 |
-| F 上层服务 | 开发中（DeepSeek 接手） | |
-| G 会话界面 | 已交回，验收中 | 自测 28 例 |
-| H 虚拟机 | 开发中（DeepSeek 接手） | |
-| I 出口 | 开发中（DeepSeek 接手；真实 WSL2 隔离测试已通过） | |
-| J 拓扑页 | 已交回，验收中 | 自测 20 例；直连/代理配色改为设计角色色，待截图确认 |
-| K 隔离浏览器 | 开发中（DeepSeek 接手） | |
+| F 上层服务 | 9 项修复已交回（游标重连、发送前按能力选 steer/queue、一问一答去重、额度通配等），复验中 | 修复后 60 例连续 5 轮过 |
+| G 会话界面 | 通过，已提交 199b8b4f | 35 例；复验 8/8 变异捕获；tsc 0 |
+| H 虚拟机 | 验收：中（/lib 保留路径正则漏、补挂占位 TOCTOU、缺 CLONE_NEWTIME、同 Namespace 跨沙箱回环可达）及低项，整改中；host.ts 不加令牌定为已接受风险 | 50 过 6 跳过连续 5 轮；真实 WSL 4 过 1 跳过；10 变异 7 捕获 |
+| I 出口 | 修复已交回（新锁协议：pid/启动时间/主机/boot/nonce，确认持有者已死才原子回收），复验中 | 修复后 77 过 1 跳过连续 5 轮 |
+| J 拓扑页 | 白屏修复已交回，复验中；配色待用户确认 | 修复后 23 例连续 5 轮过；真实无头浏览器 4 组正常；截图 C:/Users/dane/AppData/Local/Temp/cosyee-j-shots/ |
+| K 隔离浏览器 | 验收：中（完整窗口修饰键/双击/文本未实现、断网错误映射过窄、guest/window/并发 open 缺单测）及低项，整改中 | 68 过 1 跳过连续 5 轮；8/8 变异；真实 WSL 1 过 |
 
 已入契约：EngineUsage.turnId?（0072cd73）。
 
 待入契约（第 2 步接线前由主代理统一处理）：
+- 套件：原版接口套件已与锁定定案对齐并按 disabledReason 跳过（验收中）；需补契约注释：REQUIRED_CAPS 允许以 disabledReason 声明当前不支持；夹具给 ResolvedResources 加了 unattended:true，需确认是否入契约。
+- I/F：KiroEndpoints 入契约；TopologyAccount 补 groupLabel/icon/locked/kiroId；浏览器专属网络 attachBrowser；engine.topology 推送帧；WebSocket 会话帧可选 epoch/seq、subscribe 可选 after。
+- H：同 Namespace 多沙箱同号 loopback 端口冲突；engine-host 未进构建；内部驱动协议是否入契约。
+- K：SandboxHost 缺浏览器专用入口；浏览器宿主接线选项与 release(actor) 生命周期。
 - A1：SandboxHandle.link 缺统一驱动、流式 HTTP、进程转发协议（局部 SandboxClient）；EngineRegistry 缺远程连接与暴露（局部 connectRemote/exposeRegistry）；unqueue 返回 boolean 与能力表“撤回返回原文”不符（暂由上层从队列镜像取原文）。
 - A2：Link 的创建、重拨、接收承载暂由 transport 局部导出（LinkOptions、AcceptingLink.accept）；H 组须提供可重拨的桥工厂（每次拨号给一条新承载），不是一次性 connect(stream)。
 - E：ResourceResolver.mcp()；区分用户点名与模型调用的 Skill 正文读取（局部 skillContent()）；ResolvedResources.skills 不含关闭项。

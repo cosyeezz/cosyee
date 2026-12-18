@@ -2,10 +2,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { REQUIRED_CAPS, type EngineMessage, type HistoryQuery } from '@cosyee/shared';
+import { REQUIRED_CAPS, type EngineMessage, type EngineUsage, type HistoryPage, type HistoryQuery } from '@cosyee/shared';
 import { fault, type DriverEvent, type EngineAdapter, type NativeSessionRef } from '../contract.js';
 import { SessionEvents } from './events.js';
 import { fixture } from './fake-adapter.js';
+import type { Session } from './session.js';
 import { createHostTestRegistry } from './testing.js';
 
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
@@ -14,6 +15,55 @@ async function persisted(test: (database: string) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'engine-history-'));
   try { await test(join(root, 'test.sqlite')); }
   finally { await rm(root, { force: true, recursive: true }); }
+}
+
+async function recordingFixture(database: string, ephemeral = false) {
+  const f = fixture(true, { database });
+  const s = await (await f.registry.get(f.type)).open({ cwd: f.cwd, ephemeral });
+  const { driver } = await f.registry.placement.driver((await s.info()).account);
+  const start = driver.start;
+  let send: ((event: DriverEvent) => void) | undefined;
+  driver.start = async (spec, callback) => { send = callback; return start(spec, callback); };
+  await s.warm();
+  return {
+    f, s,
+    emit(event: DriverEvent) {
+      if (!send) throw new Error('模拟驱动未启动');
+      send(event);
+    },
+  };
+}
+
+async function emitEvent(s: Session, emit: (event: DriverEvent) => void, event: DriverEvent) {
+  const { epoch, lastSeq } = await s.info();
+  const iter = s.events({ epoch, seq: lastSeq })[Symbol.asyncIterator]();
+  try {
+    emit(event);
+    const next = await iter.next();
+    if (next.done) throw new Error('缺少事件');
+    return next.value;
+  } finally {
+    await iter.return?.(undefined);
+  }
+}
+
+function usageEvent(turnId: string | undefined, requestId: string, input: number): DriverEvent {
+  const data: EngineUsage = {
+    requestId, at: input, scope: 'main', input, output: 1, cacheRead: null, cacheWrite: null,
+  };
+  if (turnId !== undefined) data.turnId = turnId;
+  return { kind: 'usage', data };
+}
+
+function turnUsage(page: HistoryPage, turnId: string) {
+  const turns = page.turns as ({ turnId: string; usage?: EngineUsage[] }[] | undefined);
+  return turns?.find((turn) => turn.turnId === turnId)?.usage;
+}
+
+function usageRows(store: unknown, sessionId: string) {
+  const db = (store as { db: { prepare(sql: string): { all(...args: unknown[]): Record<string, unknown>[] } } }).db;
+  return db.prepare('SELECT t,id,data FROM usages WHERE s=? ORDER BY rowid').all(sessionId)
+    .map((row) => ({ t: String(row.t), id: String(row.id), data: JSON.parse(String(row.data)) as EngineUsage }));
 }
 
 it('排队在关闭及重开后保留，撤回与已交付均保留去重记录，旧游标先拿快照', () => persisted(async (database) => {
@@ -119,11 +169,262 @@ it.each([{ eventLimit: 1 }, { byteLimit: 400 }])('补发窗口 %o 淘汰最旧�
   expect((await iter.next()).done).toBe(true);
 });
 
+it('usage 带本会话已知 turnId 时归入该回合并作为信封 turnId，同 requestId 后到覆盖', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database);
+  try {
+    f.script([{ kind: 'gate', id: 'hold' }]);
+    await s.send(msg('one'));
+    const turnId = s.state().turn!.turnId;
+    const first = await emitEvent(s, emit, usageEvent(turnId, 'req-1', 10));
+    expect(first).toMatchObject({ kind: 'usage', turnId, data: { requestId: 'req-1', turnId, input: 10 } });
+    const corrected = await emitEvent(s, emit, usageEvent(turnId, 'req-1', 20));
+    expect(corrected).toMatchObject({ kind: 'usage', turnId, data: { requestId: 'req-1', turnId, input: 20 } });
+    expect(s.state().usage).toHaveLength(1);
+    expect(s.state().usage[0]).toMatchObject({ requestId: 'req-1', turnId, input: 20 });
+    const page = await s.history({ turns: 'all' });
+    expect(turnUsage(page, turnId)).toMatchObject([{ requestId: 'req-1', turnId, input: 20 }]);
+    expect(turnUsage(page, turnId)).toHaveLength(1);
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold');
+    await f.dispose();
+  }
+}));
+
+it('跨回合迟到修正只更新原回合及历史页，不影响新回合', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database);
+  try {
+    f.script([{ kind: 'gate', id: 'hold' }]);
+    f.script([{ kind: 'gate', id: 'hold-2' }]);
+    await s.send(msg('one'));
+    const first = s.state().turn!.turnId;
+    await emitEvent(s, emit, usageEvent(first, 'req-1', 10));
+    expect(turnUsage(await s.history({ turns: 'all' }), first)).toMatchObject([
+      { requestId: 'req-1', turnId: first, input: 10 },
+    ]);
+    await s.send(msg('two'));
+    await s.interrupt();
+    f.release('hold');
+    await vi.waitFor(() => {
+      const id = s.state().turn?.turnId;
+      expect(id).toBeTruthy();
+      expect(id).not.toBe(first);
+    });
+    const second = s.state().turn!.turnId;
+    expect(s.state().turn?.turnId).toBe(second);
+    await emitEvent(s, emit, usageEvent(second, 'req-current', 5));
+    const late = await emitEvent(s, emit, usageEvent(first, 'req-1', 99));
+    expect(late).toMatchObject({
+      kind: 'usage', turnId: first, data: { requestId: 'req-1', turnId: first, input: 99 },
+    });
+    expect(s.state().usage).toHaveLength(1);
+    expect(s.state().usage[0]).toMatchObject({ requestId: 'req-current', input: 5 });
+    const page = await s.history({ turns: 'all' });
+    expect(turnUsage(page, first)).toMatchObject([
+      { requestId: 'req-1', turnId: first, input: 99 },
+    ]);
+    expect(turnUsage(page, first)).toHaveLength(1);
+    expect(turnUsage(page, second)).toMatchObject([
+      { requestId: 'req-current', input: 5 },
+    ]);
+    expect(turnUsage(page, second)).toHaveLength(1);
+    await s.interrupt();
+    f.release('hold-2');
+    expect(s.state().lastTurn?.turnId).toBe(second);
+    const older = await emitEvent(s, emit, usageEvent(first, 'req-1', 120));
+    expect(older).toMatchObject({
+      kind: 'usage', turnId: first, data: { requestId: 'req-1', turnId: first, input: 120 },
+    });
+    expect(s.state().usage).toMatchObject([{ requestId: 'req-current', input: 5 }]);
+    const finalPage = await s.history({ turns: 'all' });
+    expect(turnUsage(finalPage, first)).toMatchObject([
+      { requestId: 'req-1', turnId: first, input: 120 },
+    ]);
+    expect(turnUsage(finalPage, second)).toMatchObject([
+      { requestId: 'req-current', input: 5 },
+    ]);
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold');
+    f.release('hold-2');
+    await f.dispose();
+  }
+}));
+
+it('usage 未带 turnId 时归当前回合，空闲时归刚结束回合', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database);
+  try {
+    f.script([{ kind: 'gate', id: 'hold' }]);
+    await s.send(msg('one'));
+    const turnId = s.state().turn!.turnId;
+    const active = await emitEvent(s, emit, usageEvent(undefined, 'req-active', 3));
+    expect(active).toMatchObject({ kind: 'usage', turnId, data: { requestId: 'req-active' } });
+    expect(active.data).not.toHaveProperty('turnId');
+    expect(s.state().usage).toMatchObject([{ requestId: 'req-active', input: 3 }]);
+    await s.interrupt();
+    f.release('hold');
+    expect(s.state().lastTurn?.turnId).toBe(turnId);
+    const ended = await emitEvent(s, emit, usageEvent(undefined, 'req-ended', 4));
+    expect(ended).toMatchObject({ kind: 'usage', turnId, data: { requestId: 'req-ended' } });
+    expect(ended.data).not.toHaveProperty('turnId');
+    expect(s.state().usage).toMatchObject([
+      { requestId: 'req-active' }, { requestId: 'req-ended', input: 4 },
+    ]);
+    expect(turnUsage(await s.history({ turns: 'all' }), turnId)).toMatchObject([
+      { requestId: 'req-active', input: 3 }, { requestId: 'req-ended', input: 4 },
+    ]);
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold');
+    await f.dispose();
+  }
+}));
+
+it('usage 给出非本会话 turnId 时按未给处理并回退，不抛错', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database);
+  try {
+    f.script([{ kind: 'gate', id: 'hold' }]);
+    await s.send(msg('one'));
+    const turnId = s.state().turn!.turnId;
+    const active = await emitEvent(s, emit, usageEvent('other-session-turn', 'req-1', 7));
+    expect(active).toMatchObject({ kind: 'usage', turnId, data: { requestId: 'req-1', input: 7 } });
+    expect(active.data).not.toHaveProperty('turnId');
+    expect(s.state().usage).toHaveLength(1);
+    expect(s.state().usage[0]).toMatchObject({ requestId: 'req-1', input: 7 });
+    expect(s.state().usage[0]).not.toHaveProperty('turnId');
+    await s.interrupt();
+    f.release('hold');
+    const ended = await emitEvent(s, emit, usageEvent('missing-turn', 'req-2', 8));
+    expect(ended).toMatchObject({ kind: 'usage', turnId, data: { requestId: 'req-2', input: 8 } });
+    expect(ended.data).not.toHaveProperty('turnId');
+    const usage = turnUsage(await s.history({ turns: 'all' }), turnId);
+    expect(usage).toMatchObject([
+      { requestId: 'req-1', input: 7 }, { requestId: 'req-2', input: 8 },
+    ]);
+    expect(usage?.every((item) => item.turnId === undefined)).toBe(true);
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold');
+    await f.dispose();
+  }
+}));
+
+it('临时会话跨回合迟到 usage 仍归首回合，不混入当前回合', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database, true);
+  try {
+    f.script([{ kind: 'gate', id: 'hold-1' }]);
+    f.script([{ kind: 'gate', id: 'hold-2' }]);
+    f.script([{ kind: 'gate', id: 'hold-3' }]);
+    const endTurn = async (hold: string) => {
+      await s.interrupt();
+      f.release(hold);
+    };
+    await s.send(msg('one'));
+    const first = s.state().turn!.turnId;
+    await emitEvent(s, emit, usageEvent(first, 'req-first', 10));
+    await endTurn('hold-1');
+    await s.send(msg('two'));
+    const second = s.state().turn!.turnId;
+    expect(second).not.toBe(first);
+    await endTurn('hold-2');
+    await s.send(msg('three'));
+    const third = s.state().turn!.turnId;
+    expect(third).not.toBe(second);
+    const current = await emitEvent(s, emit, usageEvent(third, 'req-current', 5));
+    expect(current).toMatchObject({ kind: 'usage', turnId: third, data: { requestId: 'req-current' } });
+    const late = await emitEvent(s, emit, usageEvent(first, 'req-late', 99));
+    expect(late).toMatchObject({
+      kind: 'usage', turnId: first, data: { requestId: 'req-late', turnId: first, input: 99 },
+    });
+    expect(s.state().usage).toMatchObject([{ requestId: 'req-current', turnId: third, input: 5 }]);
+    expect(s.state().usage).toHaveLength(1);
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold-1');
+    f.release('hold-2');
+    f.release('hold-3');
+    await f.dispose();
+  }
+}));
+
+it('fork 复制被保留回合的 usage，不带入未复制回合的用量', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database);
+  try {
+    f.script([{ kind: 'gate', id: 'hold-1' }]);
+    await s.send(msg('one'));
+    const first = s.state().turn!.turnId;
+    await emitEvent(s, emit, usageEvent(first, 'req-1', 10));
+    await emitEvent(s, emit, usageEvent(first, 'req-1', 12));
+    await emitEvent(s, emit, usageEvent(first, 'req-2', 20));
+    await s.interrupt();
+    f.release('hold-1');
+    f.script([{ kind: 'gate', id: 'hold-2' }]);
+    await s.send(msg('two'));
+    const second = s.state().turn!.turnId;
+    expect(second).not.toBe(first);
+    await emitEvent(s, emit, usageEvent(second, 'req-3', 30));
+    await s.interrupt();
+    f.release('hold-2');
+    const source = await s.history({ turns: 'all' });
+    expect(turnUsage(source, first)).toMatchObject([
+      { requestId: 'req-1', turnId: first, input: 12 },
+      { requestId: 'req-2', turnId: first, input: 20 },
+    ]);
+    expect(turnUsage(source, second)).toMatchObject([{ requestId: 'req-3', turnId: second, input: 30 }]);
+    const fork = await s.invoke('fork', 'create', { messageId: 'two' }) as { sessionId: string };
+    const child = await f.registry.session(fork.sessionId);
+    const page = await child.history({ turns: 'all' });
+    expect(page.turns?.map((turn) => turn.turnId)).toEqual([first]);
+    expect(turnUsage(page, first)).toEqual(turnUsage(source, first));
+    expect(turnUsage(page, second)).toBeUndefined();
+    expect(usageRows(f.registry.store, fork.sessionId).map((row) => row.id)).toEqual(['req-1', 'req-2']);
+    expect(turnUsage(await s.history({ turns: 'all' }), second)).toMatchObject([
+      { requestId: 'req-3', turnId: second, input: 30 },
+    ]);
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold-1');
+    f.release('hold-2');
+    await f.dispose();
+  }
+}));
+
+it('rewind 删除被回退回合的 usage，保留回合的用量仍在历史页', () => persisted(async (database) => {
+  const { f, s, emit } = await recordingFixture(database);
+  try {
+    f.script([{ kind: 'gate', id: 'hold-1' }]);
+    await s.send(msg('one'));
+    const first = s.state().turn!.turnId;
+    await emitEvent(s, emit, usageEvent(first, 'req-1', 10));
+    await s.interrupt();
+    f.release('hold-1');
+    f.script([{ kind: 'gate', id: 'hold-2' }]);
+    await s.send(msg('r2'));
+    const second = s.state().turn!.turnId;
+    await emitEvent(s, emit, usageEvent(second, 'req-2', 20));
+    await s.interrupt();
+    f.release('hold-2');
+    expect(usageRows(f.registry.store, s.sessionId).map((row) => row.t)).toEqual([first, second]);
+    await s.invoke('rewind', 'apply', { messageId: 'r2' });
+    expect(usageRows(f.registry.store, s.sessionId).map((row) => row.t)).toEqual([first]);
+    const page = await s.history({ turns: 'all' });
+    expect(page.turns?.map((turn) => turn.turnId)).toEqual([first]);
+    expect(turnUsage(page, first)).toMatchObject([{ requestId: 'req-1', turnId: first, input: 10 }]);
+    expect(turnUsage(page, second)).toBeUndefined();
+  } finally {
+    await s.close().catch(() => {});
+    f.release('hold-1');
+    f.release('hold-2');
+    await f.dispose();
+  }
+}));
+
 function nativeAdapter(entries: unknown[]) {
   const type = 'native-mock';
   const ref = { machine: 'local', type, accountId: 'a' };
   const native: NativeSessionRef = { kind: 'mock', id: 'native-1' };
   const views: { native: NativeSessionRef; cwd: string; q: HistoryQuery }[] = [];
+  const pages: unknown[][] = [];
   const adapter: EngineAdapter = {
     type, label: '原生模拟', icon: 'test', history: 'native',
     capabilities: [...REQUIRED_CAPS, 'steer'].map((id) => ({ id, version: 1 })),
@@ -134,7 +435,9 @@ function nativeAdapter(entries: unknown[]) {
     nativeHistory: {
       async page(nativeRef, cwd, q) {
         views.push({ native: nativeRef, cwd, q });
-        return { version: 'native-v1', entries: structuredClone(entries) };
+        const pageEntries = structuredClone(entries);
+        pages.push(pageEntries);
+        return { version: 'native-v1', entries: pageEntries };
       },
       async toolDetail() { return null; },
       async remove() {},
@@ -166,7 +469,7 @@ function nativeAdapter(entries: unknown[]) {
       };
     },
   };
-  return { adapter, registry: createHostTestRegistry([adapter]), views };
+  return { adapter, registry: createHostTestRegistry([adapter]), views, pages };
 }
 
 it('原生历史按消息 ID 批量合并 prompt 与 steer 的元数据，无关条目保持不变', async () => {
@@ -203,5 +506,26 @@ it('原生历史按消息 ID 批量合并 prompt 与 steer 的元数据，无关
       entries[3],
     ]);
     expect(page.entries[3]).not.toHaveProperty('meta');
+  } finally { await registry.dispose(); }
+});
+
+it('原生历史合并元数据时未命中条目保持原对象身份', async () => {
+  const entries = [
+    { type: 'user', uuid: 'prompt-1', message: { role: 'user', content: '提问' } },
+    { type: 'assistant', uuid: 'answer-1', message: { role: 'assistant', content: [{ type: 'text', text: '回答' }] } },
+    { type: 'user', uuid: 'native-only', message: { role: 'user', content: '原生消息' } },
+  ];
+  const { adapter, registry, pages } = nativeAdapter(entries);
+  try {
+    const s = await (await registry.get(adapter.type)).open({ cwd: tmpdir() });
+    await s.send({ messageId: 'prompt-1', content: [{ type: 'text', text: '提问' }], meta: { ref: 'prompt' } });
+    await s.close();
+    const page = await s.history({ turns: 'all' });
+    expect(pages).toHaveLength(1);
+    const raw = pages[0];
+    expect(page.entries?.[0]).toMatchObject({ meta: { ref: 'prompt' } });
+    expect(page.entries?.[0]).not.toBe(raw[0]);
+    expect(page.entries?.[1]).toBe(raw[1]);
+    expect(page.entries?.[2]).toBe(raw[2]);
   } finally { await registry.dispose(); }
 });

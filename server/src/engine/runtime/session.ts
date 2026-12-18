@@ -35,6 +35,7 @@ export class Session implements EngineSession {
   private generation = 0;
   private leave?: () => void;
   private readonly temporaryIds = new Set<string>();
+  private readonly knownTurns = new Set<string>();
   private readonly steering = new Set<string>();
   private pending?: { turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean };
   private stopping = false;
@@ -56,6 +57,10 @@ export class Session implements EngineSession {
   get busy() { return !!this.current.turn || !!this.pending; }
   owns(ref: AccountRef) { return !!this.leave && accountKey(ref) === accountKey(this.record.account); }
   private get persistent() { return !this.record.ephemeral; }
+  private knownTurn(turnId: string) {
+    return this.current.turn?.turnId === turnId || this.current.lastTurn?.turnId === turnId
+      || (this.persistent ? this.store.hasTurn(this.sessionId, turnId) : this.knownTurns.has(turnId));
+  }
 
   check() {
     if (this.invalid || this.engine.closing) throw fault('SESSION_CLOSED', '会话已释放');
@@ -133,6 +138,7 @@ export class Session implements EngineSession {
         this.delivered(pending.item, pending.queued ? 'later' : 'start');
       }
     });
+    if (!this.persistent) this.knownTurns.add(data.turnId);
     this.changed();
   }
 
@@ -203,9 +209,18 @@ export class Session implements EngineSession {
         }
         break;
       case 'usage': {
-        const turn = this.current.turn ?? this.current.lastTurn;
-        if (turn && this.persistent) this.store.usage(id, turn.turnId, event.data);
-        break;
+        const raw = event.data;
+        const supplied = typeof raw.turnId === 'string' ? raw.turnId : undefined;
+        const explicit = supplied !== undefined && this.knownTurn(supplied) ? supplied : undefined;
+        const target = explicit ?? (this.current.turn ?? this.current.lastTurn)?.turnId;
+        let data = event.data;
+        if (raw.turnId !== undefined && explicit === undefined) {
+          const { turnId: _invalid, ...rest } = raw;
+          data = rest;
+        }
+        if (target && this.persistent) this.store.usage(id, target, data);
+        this.stream.publish('usage', data, ts, target);
+        return;
       }
       case 'request.closed':
         if (!this.current.requests.some((r) => r.requestId === event.data.requestId)) return;

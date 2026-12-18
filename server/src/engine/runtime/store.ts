@@ -51,6 +51,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS turn_frames ON frames(s,t,n);
       CREATE TABLE IF NOT EXISTS locations(s TEXT, id TEXT, n INTEGER, PRIMARY KEY(s,id));
       CREATE TABLE IF NOT EXISTS usages(s TEXT, id TEXT, t TEXT, data TEXT, PRIMARY KEY(s,id));
+      CREATE INDEX IF NOT EXISTS turn_usages ON usages(s,t);
     `);
   }
 
@@ -139,9 +140,12 @@ export class Store {
       this.bump(s);
     });
   }
+  hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
   usage(s: string, t: string, data: EngineUsage) {
     this.transaction(() => {
-      this.sql('INSERT OR REPLACE INTO usages VALUES(?,?,?,?)').run(s, data.requestId, t, JSON.stringify(data));
+      this.sql(`INSERT INTO usages VALUES(?,?,?,?)
+        ON CONFLICT(s,id) DO UPDATE SET t=excluded.t, data=excluded.data`)
+        .run(s, data.requestId, t, JSON.stringify(data));
       this.bump(s);
     });
   }
@@ -208,10 +212,24 @@ export class Store {
       if (hit) start = Math.min(start, Number(hit.n));
     }
     const frames = this.sql('SELECT data FROM frames WHERE s=? AND n BETWEEN ? AND ? ORDER BY n').all(s, start, end);
-    const turns = this.sql(`SELECT data FROM turns WHERE s=? AND id IN
+    const turns = this.sql(`SELECT id,data FROM turns WHERE s=? AND id IN
       (SELECT DISTINCT t FROM frames WHERE s=? AND n BETWEEN ? AND ?) ORDER BY rowid`).all(s, s, start, end);
+    const usages = this.sql(`SELECT t,data FROM usages WHERE s=? AND t IN
+      (SELECT DISTINCT t FROM frames WHERE s=? AND n BETWEEN ? AND ?) ORDER BY rowid`).all(s, s, start, end);
+    const usageByTurn = new Map<string, EngineUsage[]>();
+    for (const row of usages) {
+      const turnId = String(row.t);
+      const usage = JSON.parse(String(row.data)) as EngineUsage;
+      const list = usageByTurn.get(turnId);
+      if (list) list.push(usage);
+      else usageByTurn.set(turnId, [usage]);
+    }
     return { version, entries: frames.map((row) => JSON.parse(String(row.data))),
-      turns: turns.map((row) => JSON.parse(String(row.data))), hasMore: start > 1,
+      turns: turns.map((row) => {
+        const turn = JSON.parse(String(row.data)) as Turn;
+        const usage = usageByTurn.get(String(row.id));
+        return usage ? { ...turn, usage } : turn;
+      }), hasMore: start > 1,
       range: { startLine: start, endLine: end } };
   }
 
@@ -237,10 +255,14 @@ export class Store {
           .run(target, s, target);
         this.sql('INSERT INTO locations SELECT ?,id,n FROM locations WHERE s=? AND n IN (SELECT n FROM frames WHERE s=?)')
           .run(target, s, target);
+        this.sql(`INSERT INTO usages SELECT ?,id,t,data FROM usages
+          WHERE s=? AND t IN (SELECT id FROM turns WHERE s=? AND rowid<?)`)
+          .run(target, s, s, row);
       } else {
         this.sql('DELETE FROM turns WHERE s=? AND rowid>=?').run(s, row);
         this.sql('DELETE FROM frames WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);
         this.sql('DELETE FROM locations WHERE s=? AND n NOT IN (SELECT n FROM frames WHERE s=?)').run(s, s);
+        this.sql('DELETE FROM usages WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);
         this.bump(s);
       }
     });

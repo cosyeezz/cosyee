@@ -54,9 +54,10 @@ export class SessionEvents {
   }
 
   publish<K extends Exclude<keyof EngineEventMap, 'snapshot'>>(
-    kind: K, data: EngineEventMap[K], ts = Date.now(),
+    kind: K, data: EngineEventMap[K], ts = Date.now(), envelopeTurnId?: string,
   ) {
-    const turnId = kind === 'turn.start' ? (data as EngineEventMap['turn.start']).turnId : this.state.turn?.turnId;
+    const turnId = envelopeTurnId
+      ?? (kind === 'turn.start' ? (data as EngineEventMap['turn.start']).turnId : this.state.turn?.turnId);
     const event = { v: 1, sessionId: this.id, epoch: this.epoch, seq: this.seq + 1,
       ts, kind, data, turnId } as EngineEvent;
     const size = Buffer.byteLength(JSON.stringify(event));
@@ -106,4 +107,3 @@ export class SessionEvents {
     }
   }
 }
-
