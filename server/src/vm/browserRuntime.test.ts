@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +18,26 @@ const bash = process.platform === 'win32'
 const version = '143.0.7499.146';
 const marker = `${browserSchemeVersion} ${version}`;
 const source = 'etc/apt/sources.list.d/google-chrome.list';
+
+function abortableGate(gate: Promise<void>, signal?: AbortSignal) {
+  if (!signal) return gate;
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(fault('CANCELLED', '虚拟机操作已取消'));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    void gate.then(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    });
+  });
+}
+
+// 安装仍暂停时，取消的调用必须在下一轮事件循环前收到错误。
+async function expectCancelled(result: Promise<unknown>) {
+  const error = await Promise.race([result, new Promise<void>(resolve => setImmediate(resolve))]);
+  expect(error).toBeInstanceOf(EngineFault);
+  expect(error).toMatchObject({ code: 'CANCELLED', message: '虚拟机操作已取消' });
+}
 
 interface FakeState {
   distro?: string;
@@ -104,7 +125,8 @@ async function fakeVm(initial: FakeState = {}) {
         return { code: value ? 0 : 1, stdout: value ?? '', stderr: '' };
       }
       if (argv[0] !== 'bash' && argv[0] !== 'sh') throw new Error('unexpected command');
-      if (state.gate) await state.gate;
+      if (state.gate) await abortableGate(state.gate, options?.signal);
+      if (options?.signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
       const local = (script: string) => script
         .replaceAll(/(?<!=)\/(opt|run|etc|usr\/share)\//g, './$1/')
         .replaceAll('/usr/bin/python3', ':')
@@ -129,6 +151,20 @@ async function fakeVm(initial: FakeState = {}) {
   };
   const events = () => read('events')?.split(/\r?\n/) ?? [];
   return { vm, calls, state, events, read, path };
+}
+
+async function pausedInstall(...signals: (AbortSignal | undefined)[]) {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fake = await fakeVm({ gate });
+  onTestFinished(release);
+  const scripts = () => fake.calls.filter(call => call.argv[0] === 'bash');
+  const results = signals.map(signal =>
+    ensureBrowserRuntime(fake.vm, { signal }).catch((error: unknown) => error));
+  await waitFor(() => scripts().length > 0);
+  const shared = scripts()[0].options?.signal;
+  expect(shared).toBeInstanceOf(AbortSignal);
+  return { ...fake, scripts, results, shared: shared!, release };
 }
 
 describe('虚拟机浏览器运行环境按需安装', () => {
@@ -245,6 +281,93 @@ describe('虚拟机浏览器运行环境按需安装', () => {
     expect(b.read(browserVersionPath)).toBe(marker);
   });
 
+  it('先到者取消时只拒绝先到者，后到者继续并成功且共享脚本只执行一次', async () => {
+    const first = new AbortController();
+    const { results, shared, release, scripts, events, read } = await pausedInstall(first.signal, undefined);
+    first.abort();
+    await expectCancelled(results[0]);
+    expect(shared.aborted).toBe(false);
+    expect(getEventListeners(first.signal, 'abort')).toHaveLength(0);
+
+    release();
+    await expect(results[1]).resolves.toBeUndefined();
+    expect(scripts()).toHaveLength(1);
+    expect(events().filter(event => event === 'lock')).toHaveLength(1);
+    expect(read(browserVersionPath)).toBe(marker);
+  });
+
+  it('两方都带 signal 时只有第二个取消后才中止共享任务', async () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const { results, shared, release, vm, scripts, read } = await pausedInstall(first.signal, second.signal);
+    first.abort();
+    await expectCancelled(results[0]);
+    expect(shared.aborted).toBe(false);
+    expect(getEventListeners(first.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(second.signal, 'abort')).toHaveLength(1);
+
+    second.abort();
+    await expectCancelled(results[1]);
+    expect(shared.aborted).toBe(true);
+    expect(getEventListeners(second.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(shared, 'abort')).toHaveLength(0);
+    expect(read(browserVersionPath)).toBeUndefined();
+
+    release();
+    await ensureBrowserRuntime(vm);
+    expect(scripts()).toHaveLength(2);
+    expect(read(browserVersionPath)).toBe(marker);
+  });
+
+  it('后到者取消时先到者继续并成功，不中止共享任务', async () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const { results, shared, release, scripts, read } = await pausedInstall(first.signal, second.signal);
+    second.abort();
+    await expectCancelled(results[1]);
+    expect(shared.aborted).toBe(false);
+    expect(getEventListeners(first.signal, 'abort')).toHaveLength(1);
+    expect(getEventListeners(second.signal, 'abort')).toHaveLength(0);
+
+    release();
+    await expect(results[0]).resolves.toBeUndefined();
+    expect(getEventListeners(first.signal, 'abort')).toHaveLength(0);
+    expect(scripts()).toHaveLength(1);
+    expect(read(browserVersionPath)).toBe(marker);
+  });
+
+  it('共享任务结束后清空去重表并移除所有 abort 监听', async () => {
+    const first = new AbortController();
+    const second = new AbortController();
+    const { results, shared, release, scripts, vm } = await pausedInstall(first.signal, second.signal);
+    expect(getEventListeners(first.signal, 'abort')).toHaveLength(1);
+    expect(getEventListeners(second.signal, 'abort')).toHaveLength(1);
+    release();
+    await expect(Promise.all(results)).resolves.toEqual([undefined, undefined]);
+    for (const signal of [first.signal, second.signal, shared])
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+    expect(scripts()).toHaveLength(1);
+    await ensureBrowserRuntime(vm);
+    expect(scripts()).toHaveLength(2);
+  });
+
+  it('单个调用方取消时中止共享安装，失败后可重试且不留标记', async () => {
+    const caller = new AbortController();
+    const { results, shared, release, vm, scripts, events, read } = await pausedInstall(caller.signal);
+    caller.abort();
+    await expectCancelled(results[0]);
+    expect(shared.aborted).toBe(true);
+    expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(shared, 'abort')).toHaveLength(0);
+    expect(read(browserVersionPath)).toBeUndefined();
+    expect(events()).not.toContain('marker');
+
+    release();
+    await ensureBrowserRuntime(vm);
+    expect(scripts()).toHaveLength(2);
+    expect(read(browserVersionPath)).toBe(marker);
+  });
+
   it('取不到发行版名时拒绝共用空键', async () => {
     const { vm, events } = await fakeVm({ distro: '' });
     await expect(ensureBrowserRuntime(vm)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
@@ -314,7 +437,12 @@ describe('虚拟机浏览器运行环境按需安装', () => {
     expect(error).toBe(original);
     expect(error).toMatchObject({ code, message });
     expect(error.message).not.toContain('hidden command output');
-    for (const call of calls) expect(call.options?.signal).toBe(signal);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].options?.signal).toBe(signal);
+    expect(calls[1].options?.signal).toBeInstanceOf(AbortSignal);
+    expect(calls[1].options?.signal).not.toBe(signal);
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(calls[1].options!.signal!, 'abort')).toHaveLength(0);
   });
 
   it('虚拟机命令抛出的普通异常包装为不含内部信息的 EngineFault', async () => {

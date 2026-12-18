@@ -482,7 +482,42 @@ async function prepare(vm: VmHost, key: Buffer, signal?: AbortSignal) {
   }
 }
 
-const pending = new Map<string, Promise<void>>();
+type PrepareWaiter = (failure?: unknown) => void;
+
+interface SharedPrepare {
+  controller: AbortController;
+  waiters: Set<PrepareWaiter>;
+}
+
+// 去重键只用发行版名，前提是 VmHost 目前只操作本机 WSL；将来若出现远程 VmHost，需在键中加入机器身份。
+const pending = new Map<string, SharedPrepare>();
+
+function finishSharedPrepare(distro: string, entry: SharedPrepare, failure?: unknown) {
+  // 最后一个等待者取消后，同一发行版可能已经开始了下一次准备。
+  if (pending.get(distro) === entry) pending.delete(distro);
+  for (const settle of entry.waiters) settle(failure);
+  entry.waiters.clear();
+}
+
+function waitForSharedPrepare(distro: string, entry: SharedPrepare, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const settle: PrepareWaiter = failure => {
+      signal?.removeEventListener('abort', onAbort);
+      if (failure === undefined) resolve();
+      else reject(failure);
+    };
+    const onAbort = () => {
+      entry.waiters.delete(settle);
+      reject(fault('CANCELLED', '虚拟机操作已取消'));
+      if (entry.waiters.size === 0) {
+        pending.delete(distro);
+        entry.controller.abort();
+      }
+    };
+    entry.waiters.add(settle);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /**
  * 在虚拟机首次打开浏览器前按需安装浏览器运行环境，同一发行版的并发调用共享准备任务。
@@ -493,15 +528,21 @@ export async function ensureBrowserRuntime(vm: VmHost, options: BrowserRuntimeOp
     options.signingKey ?? chromeSigningKey,
     options.signingFingerprint ?? chromeSigningFingerprint,
   );
+  if (options.signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
   // VmHost 不公开 wsl -d 的目标名。从当前发行版读取，不能用镜像版本或共享的 paths 代替。
   const identity = await run(vm, ['printenv', 'WSL_DISTRO_NAME'], { signal: options.signal, timeoutMs: 15_000 });
+  if (options.signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
   const distro = identity.stdout.trim();
   if (identity.code !== 0 || !distro) throw fault('ENGINE_UNAVAILABLE', '无法识别虚拟机发行版');
   const existing = pending.get(distro);
-  if (existing) return existing;
-  const task = prepare(vm, key, options.signal).finally(() => {
-    pending.delete(distro);
-  });
-  pending.set(distro, task);
-  return task;
+  if (existing) return waitForSharedPrepare(distro, existing, options.signal);
+
+  const entry: SharedPrepare = { controller: new AbortController(), waiters: new Set() };
+  pending.set(distro, entry);
+  const result = waitForSharedPrepare(distro, entry, options.signal);
+  void prepare(vm, key, entry.controller.signal).then(
+    () => finishSharedPrepare(distro, entry),
+    failure => finishSharedPrepare(distro, entry, failure),
+  );
+  return result;
 }
