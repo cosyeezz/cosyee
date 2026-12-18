@@ -1,0 +1,95 @@
+import path from 'node:path';
+import type { EngineMcpInfo, McpServerSpec, ResourcePolicy } from '@cosyee/shared';
+import { pathKey } from '../../paths.js';
+import { fault, type DriverInventory, type ResourceRequest } from '../contract.js';
+import { object, readJson, type Json, type ResourceWatch } from './files.js';
+
+type Mcp = NonNullable<ResourcePolicy['mcp']>;
+type Source = EngineMcpInfo['source'];
+
+function parse(name: string, raw: unknown, env: NodeJS.ProcessEnv): McpServerSpec | undefined {
+  const v = object(raw);
+  const type = v.type ?? v.transport;
+  const expand = (s: string) => s.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g,
+    (original, key: string, fallback?: string) => env[key] || (fallback ?? original));
+  const strings = (input: unknown) => Object.fromEntries(Object.entries(object(input)).flatMap(([key, value]) =>
+    ['string', 'number', 'boolean'].includes(typeof value) ? [[key, expand(String(value))]] : []));
+  if ((type === undefined || type === 'stdio') && typeof v.command === 'string' && v.command.trim()) {
+    const args = Array.isArray(v.args) ? v.args.filter((a): a is string => typeof a === 'string').map(expand) : [];
+    return { name, transport: 'stdio', command: expand(v.command), args, env: strings(v.env) };
+  }
+  if ((type === 'http' || type === 'sse') && typeof v.url === 'string' && v.url.trim()) {
+    return { name, transport: type, url: expand(v.url), headers: strings(v.headers) };
+  }
+}
+
+// 磁盘旧配置可容错读取，策略中的 spec 会直接传入驱动，不能只校验容错解析后的副本。
+function validSpec(spec: McpServerSpec) {
+  const strings = (v: unknown) => v === undefined
+    || (v !== null && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every(s => typeof s === 'string'));
+  if (typeof spec?.name !== 'string' || !spec.name.trim() || spec.name.trim() === 'cosyee') return false;
+  if (spec.transport === 'stdio') {
+    return typeof spec.command === 'string' && !!spec.command.trim() && strings(spec.env)
+      && (spec.args === undefined || (Array.isArray(spec.args) && spec.args.every(a => typeof a === 'string')));
+  }
+  return (spec.transport === 'http' || spec.transport === 'sse')
+    && typeof spec.url === 'string' && !!spec.url.trim() && strings(spec.headers);
+}
+
+export function validateMcp(policy?: Mcp) {
+  const add = policy?.add;
+  if (add !== undefined && (!Array.isArray(add) || !add.every(validSpec))) {
+    throw fault('INVALID_ARGUMENT', 'MCP 配置不合法或占用了内置服务名');
+  }
+}
+
+export async function externalServers(
+  r: ResourceRequest, json: Json, policy: Mcp, env: NodeJS.ProcessEnv, watch: ResourceWatch,
+) {
+  const servers = new Map<string, { source: Source; spec: McpServerSpec }>();
+  const disabled = new Set<string>();
+  if (!r.ephemeral) {
+    const key = pathKey(r.cwd);
+    const project = object(Object.entries(object(json.projects)).find(([dir]) => pathKey(dir) === key)?.[1]);
+    for (const list of [project.disabledMcpServers, project.disabledMcpjsonServers]) {
+      if (Array.isArray(list)) for (const name of list) if (typeof name === 'string') disabled.add(name);
+    }
+    const merge = (input: unknown, source: Source) => {
+      for (const [name, raw] of Object.entries(object(input))) {
+        if (!name.trim() || name === 'cosyee') continue;
+        const spec = parse(name, raw, env);
+        if (spec) servers.set(name, { source, spec });
+        else servers.delete(name);
+      }
+    };
+    merge(json.mcpServers, 'user');
+    if (r.cwd) {
+      const file = path.join(r.cwd, '.mcp.json');
+      watch.track(file, r.cwd);
+      merge((await readJson(file)).mcpServers, 'project');
+    }
+    merge(project.mcpServers, 'project');
+  }
+  for (const spec of policy.add ?? []) {
+    servers.set(spec.name, { source: 'session', spec: structuredClone(spec) });
+    disabled.delete(spec.name);
+  }
+  for (const name of policy.remove ?? []) servers.delete(name);
+  const specs = [...servers.values()].filter(({ spec }) => !disabled.has(spec.name)).map(({ spec }) => spec);
+  return { servers, specs, disabled };
+}
+
+export function mcpInventory(
+  external: Awaited<ReturnType<typeof externalServers>>, ids: string[], seen: DriverInventory | null,
+) {
+  const inventory = new Map<string, EngineMcpInfo>();
+  for (const [name, { source }] of external.servers) {
+    inventory.set(name, { name, source, state: external.disabled.has(name) ? 'disabled' : 'unknown', toolIds: [] });
+  }
+  if (ids.length) inventory.set('cosyee', { name: 'cosyee', source: 'cosyee', state: 'unknown', toolIds: ids });
+  // 已有会话可能尚待重启，即使配置已移除也要如实显示当前连接。
+  for (const server of seen?.mcp ?? []) {
+    inventory.set(server.name, { ...server, source: inventory.get(server.name)?.source ?? server.source });
+  }
+  return [...inventory.values()];
+}
