@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { REQUIRED_CAPS, type EngineToolInfo } from '@cosyee/shared';
+import { REQUIRED_CAPS, type EngineToolInfo, type ToolCategory } from '@cosyee/shared';
 import {
   fault, type DriverEvent, type DriverInventory, type DriverSession, type DriverStart,
   type EngineAdapter, type ResolvedResources,
@@ -28,9 +28,9 @@ export function fakeAdapter(machine = 'local', optional = true) {
   };
   function inventory(resources: ResolvedResources): DriverInventory {
     const tools: Omit<EngineToolInfo, 'enabled'>[] = [];
-    function add(id: string, category: string, server?: string) {
+    function add(id: string, category: ToolCategory, server?: string) {
       tools.push({ id, name: id, category, source: server ? 'mcp' : 'builtin',
-        visible: allowed(resources.tools, id, category), server });
+        visible: allowed(resources.tools, id, category, type), server });
     }
     add('Read', 'read');
     add('Edit', 'edit');
@@ -194,4 +194,3 @@ export function fixture(optional = true, options?: HostTestOptions) {
     dispose: () => registry.dispose(),
   } satisfies ConformanceFixture;
 }
-

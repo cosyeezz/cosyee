@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import type {
-  AccountRef, EgressInfo, EngineSkillInfo, McpServerSpec, ResourcePolicy,
+  AccountRef, EgressInfo, EngineSkillInfo, McpServerSpec, ResourcePolicy, ToolPolicy,
 } from '@cosyee/shared';
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
@@ -22,6 +22,12 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
   ];
   const servers: McpServerSpec[] = o.mcp ?? [{ name: 'demo', transport: 'stdio', command: 'fake-mcp' }];
   const policy = (r: ResourceRequest) => mergePolicy(r.ephemeral ? {} : policies.get(r.type), r.policy);
+  const toolsPolicy = (r: ResourceRequest): ToolPolicy & { unattended?: true } => {
+    const p: ToolPolicy & { unattended?: true } = { ...policy(r).tools };
+    if (r.unattended) p.unattended = true;
+    if (r.ephemeral) p.only ??= [];
+    return p;
+  };
   const list = (r: ResourceRequest): EngineSkillInfo[] => {
     const modes = policy(r).skills;
     return skills.map(({ dir: _, ...s }) => ({ ...s, mode: modes?.[s.id] ?? (r.ephemeral ? 'off' : s.mode) }));
@@ -36,14 +42,13 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       for (const m of p.mcp?.add ?? []) mcp.set(m.name, m);
       for (const id of p.mcp?.remove ?? []) mcp.delete(id);
       const resolved = list(r).flatMap((s, i) => s.mode === 'off' ? [] : [{ ...skills[i], mode: s.mode }]);
-      const resources = { tools: p.tools ?? {}, skills: resolved, mcp: [...mcp.values()], cosyeeTools: o.cosyeeTools ?? [] };
+      const resources = { tools: toolsPolicy(r), skills: resolved, mcp: [...mcp.values()], cosyeeTools: o.cosyeeTools ?? [] };
       const revision = createHash('sha256').update(JSON.stringify([resources, r.unattended, r.ephemeral])).digest('hex');
       return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };
     },
     async tools(r, seen) {
-      const p = policy(r).tools ?? {};
-      return (seen?.tools ?? []).map((t) => ({ ...t, enabled: allowed(p, t.id, t.category)
-        && !(r.unattended && ['ask', 'plan'].includes(t.category)) && (!r.ephemeral || !!r.policy?.tools) }));
+      const p = toolsPolicy(r);
+      return (seen?.tools ?? []).map((t) => ({ ...t, enabled: allowed(p, t.id, t.category, r.type) }));
     },
     watch: () => () => {},
   };
@@ -72,4 +77,3 @@ export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: Ho
     },
   });
 }
-

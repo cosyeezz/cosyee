@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import {
   ENGINE_CONTRACT_VERSION, REQUIRED_CAPS, applyEngineEvent, createEngineSessionState,
+  isLockedTool,
   type AccountRef, type CapabilityOps, type ConfigureResult, type ConfigureSession, type EgressInfo,
   type EngineAccountInfo, type EngineDescriptor, type EngineEvent, type EngineEventMap, type EngineMcpInfo,
   type EngineMessage, type EngineModel, type EngineReply, type EngineSessionInfo, type EngineSessionState,
   type EngineSkillInfo, type EngineToolInfo, type EngineTurnEnd, type EngineTurnEventKind, type EventCursor, type HistoryPage,
-  type HistoryQuery, type OpenSession, type ResourcePolicy, type SendResult,
+  type HistoryQuery, type OpenSession, type ResourcePolicy, type SendResult, type ToolCategory,
 } from '@cosyee/shared';
 import {
   EngineFault, fault, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type RegistryChange, type ResourceScope,
 } from '../contract.js';
 import type { ConformanceFixture, ModelRequest, ScriptStep } from '../conformance/fixture.js';
+import { toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
 
 type MockCap = 'steer' | 'ask' | 'plan' | 'background' | 'quota' | 'effort' | 'images';
 const defaults: MockCap[] = ['steer', 'ask', 'plan', 'background', 'quota', 'effort', 'images'];
@@ -129,12 +131,12 @@ class MockEngine implements Engine {
     if (!s) this.resolve(scope.account);
     const { ephemeral, unattended, resources } = s?.options ?? {};
     const policy = mergePolicy(ephemeral ? {} : this.resources, resources);
+    const toolPolicy: EffectiveToolPolicy = { ...policy.tools };
+    if (unattended) toolPolicy.unattended = true;
+    if (ephemeral) toolPolicy.only ??= [];
     const tools: EngineToolInfo[] = [];
-    const add = (name: string, category: string, server?: string) => {
-      const p = policy.tools;
-      const enabled = (!ephemeral || !!p) && (!p?.only || p.only.includes(name))
-        && !p?.disable?.includes(name) && !p?.disableCategories?.includes(category)
-        && !(unattended && (category === 'ask' || category === 'plan'));
+    const add = (name: string, category: ToolCategory, server?: string) => {
+      const enabled = toolAllowed(toolPolicy, name, category, isLockedTool(name, this.type));
       tools.push({
         id: name, name, category, server, source: server ? 'mcp' : 'builtin',
         enabled, visible: s?.live ? enabled : null,

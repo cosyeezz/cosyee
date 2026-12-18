@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  ENGINE_CONTRACT_VERSION, REQUIRED_CAPS, type EngineEvent, type EngineEventKind,
-  type EngineMessage, type EventCursor, type OpenSession, type OptionalCap,
+  ENGINE_CONTRACT_VERSION, isLockedTool, type CapabilityDecl, type CapabilityId, type EngineEvent, type EngineEventKind,
+  type EngineMessage, type EventCursor, type OpenSession, type ResourcePolicy,
 } from '@cosyee/shared';
 import type { Engine, EngineSession } from '../contract.js';
-import type { ConformanceFixture } from './fixture.js';
+import { missingRequiredCapabilities, skipUnsupportedCapability } from './capabilities.js';
+import type { ConformanceFixture, ScriptStep } from './fixture.js';
 
 type EventOf<K> = Extract<EngineEvent, { kind: K }>;
 
@@ -99,8 +100,14 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
     let f: ConformanceFixture;
     let engine: Engine;
     let caps: Set<string>;
+    let declarations: Map<string, CapabilityDecl>;
     const streams = new Set<Events>();
-    const supports = (cap: OptionalCap) => caps.has(cap);
+    const supports = (cap: CapabilityId) => caps.has(cap);
+    const locked = (tool: { id: string; name: string }) =>
+      isLockedTool(tool.id, f.type) || isLockedTool(tool.name, f.type);
+    const skipUnsupported = (ctx: { skip(note?: string): void }, ...ids: string[]) => {
+      return skipUnsupportedCapability(ctx, declarations, ...ids);
+    };
     const open = (o?: Partial<OpenSession>) => engine.open({ cwd: f.cwd, ...o });
     const events = (s: EngineSession, after?: EventCursor) => {
       const reader = new Events(s, after);
@@ -126,7 +133,9 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
     beforeEach(async () => {
       f = await makeFixture();
       engine = await f.registry.get(f.type, f.machine);
-      caps = new Set((await engine.describe()).capabilities.filter((c) => !c.disabledReason).map((c) => c.id));
+      const capabilities = (await engine.describe()).capabilities;
+      declarations = new Map(capabilities.map((c) => [c.id, c]));
+      caps = new Set(capabilities.filter((c) => !c.disabledReason).map((c) => c.id));
     });
 
     afterEach(async () => {
@@ -146,7 +155,7 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       });
       const listed = (await f.registry.list(f.machine)).find((e) => e.type === f.type);
       expect(listed?.capabilities).toEqual(d.capabilities);
-      for (const id of REQUIRED_CAPS) expect(caps.has(id), id).toBe(true);
+      expect(missingRequiredCapabilities(d.capabilities), '必备能力声明').toEqual([]);
       for (const c of d.capabilities) expect(c.version).toBeGreaterThan(0);
       await expect(f.registry.get(randomUUID(), f.machine)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
     });
@@ -186,34 +195,58 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       else expect(quota).toBeNull();
     });
 
-    it('tools/skills/mcp 列出实际资源，only 按工具 id 限制模型工具表', async () => {
+    it('tools/skills/mcp 列出实际资源，only 按工具 id 限制模型工具表', async (ctx) => {
       const scope = { cwd: f.cwd };
-      const tools = await engine.tools(scope);
-      const read = tools.find((t) => t.category === 'read' && t.enabled)!;
-      expect((await engine.skills(scope)).length).toBeGreaterThan(0);
-      expect((await engine.mcp(scope)).length).toBeGreaterThan(0);
-      const s = await open({ resources: { tools: { only: [read.id] } } });
-      expect((await run(s)).tools).toEqual([read.name]);
-      const visible = (await engine.tools({ sessionId: s.sessionId })).filter((t) => t.visible);
-      expect(visible.map((t) => t.id)).toEqual([read.id]);
+      if (!supports('tools') && !supports('skills') && !supports('mcp')) {
+        (ctx as { skip(note?: string): void }).skip('tools、skills、mcp 均不可用');
+        return;
+      }
+      if (supports('tools')) {
+        const tools = await engine.tools(scope);
+        const read = tools.find((t) => t.category === 'read' && t.enabled)!;
+        expect(read, '需要可用的 read 工具').toBeTruthy();
+        const s = await open({ resources: { tools: { only: [read.id] } } });
+        const request = await run(s);
+        expect(request.tools).toEqual([read.name]);
+        for (const t of tools.filter((t) => t.id !== read.id && locked(t))) {
+          expect(request.tools).not.toContain(t.name);
+        }
+        const visible = (await engine.tools({ sessionId: s.sessionId })).filter((t) => t.visible);
+        expect(visible.map((t) => t.id)).toEqual([read.id]);
+      }
+      if (supports('skills')) expect((await engine.skills(scope)).length).toBeGreaterThan(0);
+      if (supports('mcp')) expect((await engine.mcp(scope)).length).toBeGreaterThan(0);
     });
 
-    it('ToolPolicy 先 only 再禁用单项和 edit 类别，禁用项从实际请求消失', async () => {
+    it('ToolPolicy 先 only 再禁用单项和 edit 类别，锁定工具保留、非锁定工具移除', async (ctx) => {
+      if (skipUnsupported(ctx, 'tools')) return;
       const tools = (await engine.tools({ cwd: f.cwd })).filter((t) => t.enabled);
       const edit = tools.filter((t) => t.category === 'edit');
-      const [read, other] = tools.filter((t) => t.category !== 'edit');
+      const lockedTools = tools.filter(locked);
+      const categories = [...new Set(['edit', ...lockedTools.map((t) => t.category)])];
+      const other = tools.find((t) => !locked(t) && t.category !== 'edit' && !categories.includes(t.category))
+        ?? tools.find((t) => !locked(t) && t.category !== 'edit')
+        ?? tools.find((t) => !locked(t));
       expect(edit.length).toBeGreaterThan(0);
+      expect(other, '需要可禁用的非锁定工具').toBeTruthy();
+      const targets = [...new Set([...edit, other!, ...lockedTools])];
       const baseline = await run(await open());
-      for (const t of [...edit, other]) expect(baseline.tools).toContain(t.name);
+      for (const t of targets) expect(baseline.tools).toContain(t.name);
       const s = await open({ resources: { tools: {
-        only: tools.map((t) => t.id), disableCategories: ['edit'], disable: [other.id],
+        only: tools.map((t) => t.id), disableCategories: categories,
+        disable: [...new Set([other!.id, ...lockedTools.map((t) => t.id)])],
       } } });
       const { tools: actual } = await run(s);
-      expect(actual).toContain(read.name);
-      for (const t of [...edit, other]) expect(actual).not.toContain(t.name);
+      const keep = tools.find((t) => !locked(t) && !targets.includes(t) && !categories.includes(t.category));
+      if (keep) expect(actual).toContain(keep.name);
+      for (const t of targets) {
+        if (locked(t)) expect(actual).toContain(t.name);
+        else expect(actual).not.toContain(t.name);
+      }
     });
 
-    it('policy/setPolicy 的 Skill 默认值可覆盖，手动模式只在点名时加载，关闭后不加载', async () => {
+    it('policy/setPolicy 的 Skill 默认值可覆盖，手动模式只在点名时加载，关闭后不加载', async (ctx) => {
+      if (skipUnsupported(ctx, 'skills')) return;
       const [skill] = await engine.skills({ cwd: f.cwd });
       await engine.setPolicy({ skills: { [skill.id]: 'on' } });
       expect((await engine.policy()).skills?.[skill.id]).toBe('on');
@@ -226,17 +259,25 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       expect((await run(s, '/' + skill.name)).skills).not.toContain(skill.name);
     });
 
-    it('mcp 移除服务后模型不再看到它的工具', async () => {
+    it('mcp 移除服务后模型不再看到它的工具', async (ctx) => {
+      if (skipUnsupported(ctx, 'mcp')) return;
       const scope = { cwd: f.cwd };
       const server = (await engine.mcp(scope)).find((m) => m.source !== 'cosyee' && m.toolIds.length)!;
+      expect(server, '需要带工具的外部 MCP 服务').toBeTruthy();
+      const resources = { mcp: { remove: [server.name] } };
+      if (!supports('tools')) {
+        await run(await open({ resources }));
+        return;
+      }
       const tools = (await engine.tools(scope)).filter((t) => server.toolIds.includes(t.id));
       expect(tools.length).toBeGreaterThan(0);
-      const s = await open({ resources: { mcp: { remove: [server.name] } } });
+      const s = await open({ resources });
       const request = await run(s);
       for (const t of tools) expect(request.tools).not.toContain(t.name);
     });
 
-    it('unattended 从请求中移除 ask 和 plan，保留普通工具', async () => {
+    it('unattended 从请求中移除 ask 和 plan，保留普通工具', async (ctx) => {
+      if (skipUnsupported(ctx, 'tools')) return;
       const tools = await engine.tools({ cwd: f.cwd });
       const normal = await run(await open());
       const unattended = await run(await open({ unattended: true, kind: 'delegate' }));
@@ -251,8 +292,16 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
     it('ephemeral 不进列表、不留历史，默认关闭工具、MCP 和 Skill', async () => {
       const s = await open({ ephemeral: true, kind: 'oneshot' });
       const request = await run(s);
-      expect(request.tools).toEqual([]);
-      expect(request.skills).toEqual([]);
+      if (supports('tools')) {
+        expect(request.tools).toEqual([]);
+        const disabled = await open({ ephemeral: true, kind: 'oneshot', resources: { tools: { disable: ['Read'] } } });
+        expect((await run(disabled)).tools).toEqual([]);
+        await disabled.close();
+      }
+      if (supports('skills')) expect(request.skills).toEqual([]);
+      if (supports('mcp')) {
+        expect(await engine.mcp({ cwd: f.cwd, sessionId: s.sessionId })).toEqual([]);
+      }
       expect((await s.history()).entries).toEqual([]);
       const listed = async () => (await f.registry.sessions({}, f.machine)).map((i) => i.sessionId);
       expect(await listed()).not.toContain(s.sessionId);
@@ -305,11 +354,14 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
 
     it('send 重试幂等，用户帧和 turn.end 各一次，保留 meta、工具详情、usage 与正文', async () => {
       const s = await open();
-      const tool = (await engine.tools({ cwd: f.cwd })).find((t) => t.category === 'read' && t.enabled)!;
-      await f.script([
-        { kind: 'gate', id: 'ready' }, { kind: 'tool', name: tool.name, result: '内容' },
+      const tool = supports('tools')
+        ? (await engine.tools({ cwd: f.cwd })).find((t) => t.category === 'read' && t.enabled)
+        : undefined;
+      const steps: ScriptStep[] = [
+        { kind: 'gate', id: 'ready' }, ...(tool ? [{ kind: 'tool' as const, name: tool.name, result: '内容' }] : []),
         { kind: 'text', text: '读完' }, { kind: 'end' },
-      ]);
+      ];
+      await f.script(steps);
       const reader = await listen(s);
       const input = { ...message('读取'), meta: { ref: 'example' } };
       expect((await s.send(input)).state).toBe('started');
@@ -324,12 +376,14 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       await reader.closed(['ok']);
       expect(reader.users()).toMatchObject([{ id: input.messageId, meta: input.meta }]);
       expect(reader.all('usage').length).toBeGreaterThan(0);
-      const id = reader.all('message').flatMap((e) => {
-        const frame = e.data as { message?: { content?: { type: string; id?: string }[] } };
-        return Array.isArray(frame.message?.content) ? frame.message.content : [];
-      }).find((block) => block.type === 'tool_use')?.id;
-      expect(id).toBeTruthy();
-      expect(await s.toolDetail(id!)).not.toBeNull();
+      if (tool) {
+        const id = reader.all('message').flatMap((e) => {
+          const frame = e.data as { message?: { content?: { type: string; id?: string }[] } };
+          return Array.isArray(frame.message?.content) ? frame.message.content : [];
+        }).find((block) => block.type === 'tool_use')?.id;
+        expect(id).toBeTruthy();
+        expect(await s.toolDetail(id!)).not.toBeNull();
+      }
       expect((await s.history()).entries).toContainEqual(expect.objectContaining({ meta: input.meta }));
     });
 
@@ -463,7 +517,9 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       const s = await open();
       if (!supports(cap)) {
         if (cap === 'plan') await expect(s.invoke('plan', 'set', { on: true })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
-        expect((await engine.tools({ cwd: f.cwd })).some((t) => t.category === cap && t.enabled)).toBe(false);
+        if (supports('tools')) {
+          expect((await engine.tools({ cwd: f.cwd })).some((t) => t.category === cap && t.enabled)).toBe(false);
+        }
         return;
       }
       const reader = await listen(s);
@@ -610,23 +666,35 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       const { account } = await s.info();
       const models = await engine.models({ account });
       const model = models.slice().reverse().find((m) => m.efforts.length) ?? models.at(-1)!;
-      const edit = (await engine.tools({ cwd: f.cwd })).find((t) => t.category === 'edit')!;
+      const tools = supports('tools') ? (await engine.tools({ cwd: f.cwd })).filter((t) => t.enabled) : [];
+      const edit = tools.find((t) => t.category === 'edit' && !locked(t))
+        ?? tools.find((t) => t.category === 'edit');
+      const resources: ResourcePolicy = {};
+      if (supports('tools')) {
+        expect(edit, '需要可配置的 edit 工具').toBeTruthy();
+        resources.tools = { disable: [edit!.id] };
+      }
+      if (supports('skills')) resources.skills = {};
+      if (supports('mcp')) resources.mcp = {};
       const reader = await listen(s);
       await f.script([{ kind: 'gate', id: 'hold' }]);
       await s.send(message('第一轮'));
       await reader.until('turn.start');
       const patch = {
         account: { ...account, accountId: randomUUID() }, model: model.id, effort: model.efforts.at(-1) ?? 'high',
-        resources: { tools: { disable: [edit.id] }, skills: {}, mcp: {} },
+        ...(Object.keys(resources).length ? { resources } : {}),
         title: '测试标题', systemPrompt: '使用项目术语',
       };
       const { revision, fields } = await s.configure(patch);
-      for (const key of ['account', 'model', 'effort', 'tools', 'skills', 'mcp', 'systemPrompt', 'title'] as const) {
+      for (const key of ['account', 'model', 'effort', 'systemPrompt', 'title'] as const) {
         expect(['now', 'next-turn', 'next-start']).toContain(fields[key]?.effective);
+      }
+      for (const key of ['tools', 'skills', 'mcp'] as const) {
+        if (supports(key)) expect(['now', 'next-turn', 'next-start']).toContain(fields[key]?.effective);
       }
       expect(fields.account?.error?.code).toBe('ACCOUNT_NOT_FOUND');
       expect(fields.model?.actual).toBe(model.id);
-      expect(fields.tools?.enforced).toBe(true);
+      if (supports('tools')) expect(fields.tools?.enforced).toBe(true);
       if (supports('effort')) expect(fields.effort?.actual).toBe(patch.effort);
       else expect(fields.effort?.error?.code).toBe('UNSUPPORTED');
       await f.release('hold');
@@ -634,7 +702,10 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       const request = await run(s, '第二轮');
       expect(request.model).toBe(model.id);
       expect(request.systemPrompt).toContain(patch.systemPrompt);
-      expect(request.tools).not.toContain(edit.name);
+      if (supports('tools') && edit) {
+        if (locked(edit)) expect(request.tools).toContain(edit.name);
+        else expect(request.tools).not.toContain(edit.name);
+      }
       if (supports('effort')) expect(request.effort).toBe(patch.effort);
       expect((await s.info()).account).toEqual(account);
       expect((await events(s).until('snapshot')).data.state.settings.revision).toBe(revision);
