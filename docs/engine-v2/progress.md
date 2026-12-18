@@ -38,17 +38,17 @@
 
 | 组 | 状态 | 验收 |
 |---|---|---|
-| A1 运行时 | 通过，已提交 e73bd14b；修复已交回，复验中（原生历史合并元数据、写入同一事务）；待补：消费 EngineUsage.turnId | 11 条全过：145/145 连续 5 轮；补发 1 万条约 72 ms；直连首字额外 P95 1.2–2.0 ms；6/6 变异捕获；同步 SQLite 5 万帧历史 220 ms、分叉 352 ms 阻塞事件循环，记为第 3 步风险 |
+| A1 运行时 | 通过，已提交 e73bd14b；修复复验通过，已提交 fe6d86d4；补充中：消费 EngineUsage.turnId、补三处永久测试 | 11 条全过：145/145 连续 5 轮；补发 1 万条约 72 ms；直连首字额外 P95 1.2–2.0 ms；6/6 变异捕获；同步 SQLite 5 万帧历史 220 ms、分叉 352 ms 阻塞事件循环，记为第 3 步风险 |
 | A2 链路 | 通过，已提交 | 33/33 连续 5 轮通过；P95 0.068–0.113 ms，补发 1 万条 70–110 ms；6/6 变异捕获；本组类型诊断 0 |
 | B Claude | 已交回，验收中 | 自测 78 过 1 跳过 |
-| C Codex 与 Agy | 开发中（DeepSeek 接手） | |
+| C Codex 与 Agy | 已交回，验收中 | 自测 26 例；接口套件 Codex 41/41，Agy 37/41（4 项为原生工具无法从模型工具表隐藏而报 UNSUPPORTED） |
 | D 四个 ACP 类 | 开发中（DeepSeek 接手） | |
 | E 工具与 Skill | 通过，已提交 975d4b7f | 复验 A–G 全过：51 项连续 5 轮；8/8 变异捕获；类型诊断 0；3 处缺陷已修，与旧默认值、插件同名先到先得对齐 |
 | F 上层服务 | 开发中（DeepSeek 接手） | |
 | G 会话界面 | 已交回，验收中 | 自测 28 例 |
 | H 虚拟机 | 开发中（DeepSeek 接手） | |
 | I 出口 | 开发中（DeepSeek 接手；真实 WSL2 隔离测试已通过） | |
-| J 拓扑页 | 开发中（DeepSeek 接手） | |
+| J 拓扑页 | 已交回，验收中 | 自测 20 例；直连/代理配色改为设计角色色，待截图确认 |
 | K 隔离浏览器 | 开发中（DeepSeek 接手） | |
 
 已入契约：EngineUsage.turnId?（0072cd73）。
@@ -61,4 +61,6 @@
 - K：NamespaceNetwork 只能拿整个 Namespace 的网络；SandboxHost.open 只支持引擎账号。
 - C：Codex 登录需宿主 127.0.0.1:1455 转发到沙箱同号端口，与 AccountSite.loopback 注释方向相反。
 - kiro.rs 按账号取地址的接口，等 D、I 提议。
+- C：E 组 EffectiveToolPolicy.unattended 未进入 DriverStart.resources.tools 类型。
+- J：ServerMsg 缺拓扑推送帧；虚拟机操作独立于预览令牌、无停止影响预览；kind:'none' 与 state 组合约束；changes 批处理入口。
 - B：EngineAdapter 缺统一登录入口（局部 login）；压缩前后提醒走局部 hostCall 操作 compactContext，契约无通用宿主操作。
