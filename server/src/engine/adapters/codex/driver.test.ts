@@ -1,0 +1,217 @@
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { expect, it } from 'vitest';
+import { runEngineConformance } from '../../conformance/suite.js';
+import { scripted } from './common/conformance.js';
+
+if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('codex', () => scripted('codex'));
+import { fixture, message, mcp, prompt } from './common/fixture.js';
+import { Bridge } from './common/resources.js';
+
+it('分页列模型并复用探针，按真实帧收尾，读上下文和缓存分项', async () => {
+  const f = await fixture('codex');
+  const models = await f.driver.models(f.spec.account);
+  expect(models.map(m => m.id)).toEqual(['one', 'two']);
+  expect(await f.driver.models(f.spec.account)).toBe(models);
+  const s = await f.start();
+  await s.prompt(prompt('@"demo.png"'));
+  expect(await f.wait('turn.end')).toMatchObject({ text: 'done', outcome: 'ok' });
+  expect(await f.wait('usage')).toMatchObject({ turnId: '@"demo.png"', input: 70, cacheRead: 30, output: 20, reasoning: 5 });
+  expect(await s.context?.()).toMatchObject({ usedTokens: 120, windowTokens: 400000 });
+  expect(JSON.stringify(f.events)).toContain('exec_command');
+  await s.close();
+  await f.driver.release('a');
+  expect(f.processes.size).toBe(0);
+});
+
+it('仅一名写入者，原生目标轮插话，按轮分叉及回退，失败不改绑定', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  const native = s.native!;
+  await expect(f.start({ native })).rejects.toMatchObject({ code: 'CONFLICT' });
+  await s.prompt(prompt('hold'));
+  await expect(s.compact!({})).rejects.toMatchObject({ code: 'CONFLICT' });
+  await s.steer!(message('follow'));
+  expect(await f.wait('steer.consumed')).toEqual({ messageId: 'follow' });
+  await f.wait('turn.end');
+  await s.prompt(prompt('second'));
+  await f.wait('turn.end', 2);
+  const point = { anchor: 'turn-2', dropTurns: 1 };
+  expect(await s.fork!(point)).toMatchObject({ id: 'fork-test' });
+  await expect(s.rewind!({ ...point, anchor: 'unrelated' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  expect(await s.rewind!(point)).toEqual(native);
+  await s.close();
+  const resumed = await f.start({ native, systemPrompt: 'replacement' });
+  expect(resumed.native).toEqual(native);
+  expect((await f.wire()).find(l => l.method === 'thread/resume')?.params.developerInstructions).toBe('replacement');
+});
+
+it('同轮审批校验补丁，计划只读，提问仅可答一次', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  await s.prompt(prompt('allow'));
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok' });
+  await s.plan!(true);
+  await s.prompt(prompt('plan'));
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok' });
+  await s.plan!(false);
+  await s.prompt(prompt('question'));
+  const q = await f.wait('request');
+  expect(await s.reply(q.requestId, { kind: 'answer', answers: { 'Color?': 'red' } })).toEqual({ ok: true });
+  expect(await s.reply(q.requestId, { kind: 'skip' })).toMatchObject({ reason: 'stale' });
+  expect(await f.wait('turn.end', 3)).toMatchObject({ outcome: 'ok' });
+});
+
+it.each(['ok', 'inject-fail', 'failed', 'declined', 'turn-error', 'error', 'timeout', 'delayed-interrupt'])('压缩 %s 仅在确认成功后产生边界', async mode => {
+  const f = await fixture('codex', { compact: 600, cancel: 40 });
+  await writeFile(path.join(f.spec.cwd, 'compact-mode'), mode);
+  const s = await f.start();
+  await s.compact!({ focus: '保留进度' });
+  if (mode === 'delayed-interrupt') {
+    await expect.poll(async () => (await f.wire()).some(l => l.method === 'thread/compact/start'), { interval: 5 }).toBe(true);
+    await s.interrupt();
+  }
+  const end = await f.wait('turn.end');
+  expect(end.outcome).toBe(mode === 'ok' ? 'ok' : mode === 'delayed-interrupt' ? 'interrupted' : 'error');
+  const wire = await f.wire();
+  expect(wire.some(l => l.method === 'thread/compact/start')).toBe(mode !== 'inject-fail');
+  if (mode === 'delayed-interrupt') expect(wire.filter(l => l.method === 'turn/interrupt')).toHaveLength(1);
+  expect(JSON.stringify(f.events).includes('compact_boundary')).toBe(mode === 'ok');
+  expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(1);
+});
+
+it('热停用立即拒绝调用，重建后真实 tools/list 不再列出', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  const url = async () => (await f.wire()).filter(l => /^thread\/(start|resume)$/.test(l.method)).at(-1)!.params.config['mcp_servers.cosyee'].url;
+  const before = await url();
+  await s.prompt(prompt('hold'));
+  expect((await mcp(before, 'tools/call', { name: 'Write' })).isError).toBeFalsy();
+  const resources = { ...f.spec.resources, tools: { disable: ['mcp__cosyee__Write'] } };
+  expect((await s.configure({ resources })).tools).toMatchObject({ effective: 'next-start', enforced: true });
+  expect((await mcp(before, 'tools/call', { name: 'Write' })).isError).toBe(true);
+  await s.close();
+  await f.start({ native: s.native!, resources });
+  expect((await mcp(await url(), 'tools/list')).tools.map((t: { name: string }) => t.name)).not.toContain('Write');
+});
+
+it('only 白名单按 id 裁剪模型工具，原生锁定工具经配置隐藏并标为不可见', async () => {
+  const f = await fixture('codex');
+  const s = await f.start({ resources: { ...f.spec.resources, tools: { only: ['mcp__cosyee__Read'] } } });
+  const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;
+  expect(config['features.shell_tool']).toBe(false);
+  expect(config['features.view_image']).toBe(false);
+  expect(config['features.multi_agent_v2.disable_native_tools']).toBe(true);
+  expect(config.web_search).toBe('disabled');
+  const url = config['mcp_servers.cosyee'].url;
+  expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read']);
+  const inv = await s.inventory();
+  expect(inv.tools.find(t => t.id === 'exec_command')).toMatchObject({ visible: false, locked: expect.any(String) });
+  expect(inv.tools.find(t => t.name === 'Read')).toMatchObject({ visible: true });
+  await s.close();
+});
+
+it('only 无法隐藏 apply_patch 时如实报告可见与原因', async () => {
+  const f = await fixture('codex');
+  const s = await f.start({ resources: { ...f.spec.resources, tools: { only: ['exec_command', 'mcp__cosyee__Read'] } } });
+  const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;
+  expect(config['features.shell_tool']).toBeUndefined();
+  const inv = await s.inventory();
+  expect(inv.tools.find(t => t.id === 'apply_patch')).toMatchObject({
+    visible: true, locked: expect.stringContaining('移除'),
+  });
+  expect(inv.tools.find(t => t.id === 'exec_command')?.visible).toBe(true);
+  await s.close();
+});
+
+it('锁定桥工具不受禁用影响，unattended 读取 ResolvedResources 生效策略', async () => {
+  const f = await fixture('codex');
+  const base = f.spec.resources;
+  const s = await f.start({ resources: { ...base, tools: {
+    only: ['mcp__cosyee__Read', 'mcp__cosyee__ExitPlanMode'],
+    disable: ['mcp__cosyee__ExitPlanMode', 'Write'],
+    disableCategories: ['plan'],
+  } } });
+  const url = (await f.wire()).find(l => l.method === 'thread/start')!.params.config['mcp_servers.cosyee'].url;
+  expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read', 'ExitPlanMode']);
+  await s.close();
+
+  const g = await fixture('codex');
+  const s2 = await g.start({ resources: { ...g.spec.resources, tools: { unattended: true } } as unknown as typeof base });
+  const url2 = (await g.wire()).find(l => l.method === 'thread/start')!.params.config['mcp_servers.cosyee'].url;
+  const names = (await mcp(url2, 'tools/list')).tools.map((t: { name: string }) => t.name);
+  expect(names).not.toContain('AskUserQuestion');
+  expect(names).not.toContain('ExitPlanMode');
+  expect(names).toContain('Read');
+  await s2.close();
+});
+
+it('DriverStart.unattended 也裁剪桥工具，Bridge 卡片按有效策略跳过', async () => {
+  const f = await fixture('codex');
+  const s = await f.start({ unattended: true });
+  const url = (await f.wire()).find(l => l.method === 'thread/start')!.params.config['mcp_servers.cosyee'].url;
+  const names = (await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name);
+  expect(names).not.toContain('AskUserQuestion');
+  expect(names).not.toContain('ExitPlanMode');
+  expect(names).toContain('Read');
+  await s.close();
+
+  const bridge = new Bridge('codex', f.ctx, {
+    ...f.spec,
+    resources: { ...f.spec.resources, tools: { unattended: true } as unknown as typeof f.spec.resources.tools },
+  }, () => {});
+  bridge.turnId = 'turn';
+  await expect(bridge.ask({ kind: 'question', questions: [] })).resolves.toEqual({ kind: 'skip' });
+  await bridge.close();
+});
+
+it('外部 MCP 配置校验拒绝畸形项和 Codex SSE', async () => {
+  const f = await fixture('codex');
+  const base = f.spec.resources;
+  await expect(f.start({ resources: { ...base,
+    mcp: [{ name: 'demo', transport: 'stdio', command: '   ' }] } })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+  await expect(f.start({ resources: { ...base,
+    mcp: [{ name: 'demo', transport: 'http', url: 'http://x', headers: { A: 1 as unknown as string } }] } })).rejects
+    .toMatchObject({ code: 'INVALID_ARGUMENT' });
+  await expect(f.start({ resources: { ...base,
+    mcp: [{ name: 'demo', transport: 'sse', url: 'http://x' }] } })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(f.processes.size).toBe(0);
+});
+
+it('跨回合迟到用量归原回合且空闲不丢弃', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  const session = s as unknown as { update(method: string, p: unknown): void; turnId?: string };
+  await s.prompt(prompt('first'));
+  await f.wait('turn.end');
+  const native = session.turnId!;
+  session.update('thread/tokenUsage/updated', { threadId: s.native!.id, turnId: native,
+    tokenUsage: { last: { totalTokens: 60, inputTokens: 50, cachedInputTokens: 10, outputTokens: 10, reasoningOutputTokens: 4 },
+      total: { totalTokens: 999, inputTokens: 800, cachedInputTokens: 100, outputTokens: 99, reasoningOutputTokens: 4 },
+      modelContextWindow: 400000 } });
+  await expect.poll(() => f.events.filter(e => e.kind === 'usage' && e.data.turnId === 'first').length).toBe(2);
+  expect(f.events.filter(e => e.kind === 'usage').at(-1)!.data)
+    .toMatchObject({ turnId: 'first', input: 40, output: 10, cacheRead: 10, reasoning: 4 });
+  await s.prompt(prompt('hold'));
+  await f.wait('turn.start', 2);
+  session.update('thread/tokenUsage/updated', { threadId: s.native!.id, turnId: native,
+    tokenUsage: { last: { totalTokens: 61, inputTokens: 51, cachedInputTokens: 10, outputTokens: 10, reasoningOutputTokens: 4 },
+      total: { totalTokens: 1000, inputTokens: 801, cachedInputTokens: 100, outputTokens: 99, reasoningOutputTokens: 4 } } });
+  await expect.poll(() => f.events.filter(e => e.kind === 'usage' && e.data.turnId === 'first').length).toBe(3);
+  expect(f.events.filter(e => e.kind === 'usage' && e.data.turnId === 'hold')).toHaveLength(0);
+  await s.interrupt();
+  await f.wait('turn.end', 2);
+  await s.close();
+});
+
+it.each(['idle-watch', 'tool-watch', 'stuck', 'limit', 'crash'])('处理 %s，出错或中断只结算一次', async text => {
+  const f = await fixture('codex', { idle: 100, tool: 100, cancel: 80 });
+  const s = await f.start();
+  await s.prompt(prompt(text));
+  if (text === 'stuck') await s.interrupt();
+  const end = await f.wait('turn.end');
+  if (text === 'stuck') expect(end.outcome).toBe('interrupted');
+  else expect(end.error?.code).toBe(text === 'limit' ? 'QUOTA_EXCEEDED' : text === 'crash' ? 'ENGINE_UNAVAILABLE' : 'TIMEOUT');
+  await s.close();
+  expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(1);
+});

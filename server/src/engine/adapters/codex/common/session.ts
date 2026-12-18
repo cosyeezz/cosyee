@@ -1,0 +1,241 @@
+import { randomUUID } from 'node:crypto';
+import type { ConfigField, ConfigFieldResult, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
+import { fault, toEngineError, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
+  type DriverSession, type DriverStart, type EngineFault, type NativeSessionRef } from '../../../contract.js';
+import { CcShaper, type EngineEvent } from './frames.js';
+import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
+import type { Json, Listener } from './rpc.js';
+
+export type Settings = Partial<Record<ConfigField, ConfigFieldResult>>;
+export type Prompt = { turnId: string; messages: DriverMessage[] };
+export type Limits = Partial<Record<'first' | 'idle' | 'tool' | 'compact' | 'cancel', number>>;
+
+export abstract class Session implements DriverSession, Listener {
+  native: NativeSessionRef | null = null;
+  protected readonly bridge: Bridge;
+  protected model: string;
+  protected effort?: string | null;
+  protected turn?: Prompt;
+  protected cancelled = false;
+  protected compacting = false;
+  protected failed?: EngineError;
+  protected contextValue: EngineContextUsage | null = null;
+  protected activeTools = new Set<string>();
+  protected closing = false;
+  private closed?: Promise<void>;
+  private timer?: NodeJS.Timeout;
+  private resolveTurn?: () => void;
+  private done = Promise.resolve();
+  private before?: number | null;
+  private frames: CcShaper;
+  private answer = '';
+  protected started = false;
+  private crash?: EngineError;
+
+  constructor(protected type: Family, protected ctx: DriverContext, protected spec: DriverStart,
+    protected emit: Emit, protected limits: Limits = {}) {
+    this.model = spec.model ?? '';
+    this.effort = spec.effort;
+    this.bridge = new Bridge(type, ctx, spec, emit);
+    this.bridge.mode = on => this.plan(on);
+    this.frames = new CcShaper({ source: type, model: this.model, sessionId: spec.sessionId, cwd: spec.cwd });
+  }
+
+  abstract prompt(t: Prompt): Promise<void>;
+  abstract steer(m: DriverMessage): Promise<void>;
+  abstract update(method: string, params: Json): void;
+  abstract request(method: string, p: Json): Promise<Json>;
+  abstract compact(o: { focus?: string }): Promise<void>;
+  protected abstract cancel(): void;
+  protected abstract release(force: boolean): Promise<void>;
+
+  async plan(on: boolean) {
+    this.bridge.readOnly = on;
+    const mode = on ? 'plan' : 'auto';
+    this.frame({ type: 'mode', mode });
+    this.emit({ kind: 'settings', data: { permissionMode: mode } });
+  }
+
+  async context() { return this.contextValue; }
+  async inventory(): Promise<DriverInventory> {
+    const { tools, mcp } = this.bridge.inventory();
+    const policy = effectivePolicy(this.spec.resources.tools, this.spec.unattended);
+    const native = nativeTools(this.type, this.model).map(t => {
+      if (this.type !== 'codex') return t;
+      // apply_patch 没有启动隐藏开关，只有按配置确认隐藏的工具才能标 visible:false。
+      return { ...t, visible: t.id === 'apply_patch' ? true : !codexNativeHidden(policy, t.id) };
+    });
+    return { tools: [...native, ...tools], mcp };
+  }
+
+  reply(id: string, reply: EngineReply) { return this.bridge.reply(id, reply); }
+
+  async configure(p: DriverPatch): Promise<Settings> {
+    const fields: Settings = {};
+    if (p.resources) {
+      try {
+        validate(this.type, p.resources, this.spec.ephemeral);
+        this.bridge.update(p.resources);
+        fields.tools = { effective: 'next-start', enforced: true };
+        fields.skills = fields.mcp = { effective: 'next-start' };
+      } catch (e) {
+        fields.tools = fields.skills = fields.mcp = { effective: 'now', error: toEngineError(e) };
+      }
+    }
+    if (p.systemPrompt !== undefined) fields.systemPrompt = { effective: 'next-start' };
+    if (p.model) fields.model = { effective: 'next-turn', actual: this.spec.model = p.model };
+    if (p.effort !== undefined) {
+      this.spec.effort = p.effort;
+      fields.effort = { effective: 'next-turn', actual: p.effort ?? undefined };
+    }
+    return fields;
+  }
+
+  protected bind(id: string) {
+    if (!id || (this.spec.native && id !== this.spec.native.id)) throw fault('SESSION_NOT_FOUND', '原生会话标识不匹配');
+    this.native = { kind: this.type === 'codex' ? 'thread' : 'session', id };
+    this.emit({ kind: 'native', data: this.native });
+    this.emit({ kind: 'settings', data: { model: this.model, effort: this.effort } });
+  }
+
+  protected checkIdle() {
+    if (this.closing) throw fault('SESSION_CLOSED', '会话已关闭');
+    if (this.turn) throw fault('CONFLICT', '会话正在运行');
+  }
+
+  protected async reminders() {
+    const value = await this.ctx.host.call('takeReminders', {}, { sessionId: this.spec.sessionId })
+      .catch(e => { if (e?.code !== 'UNSUPPORTED') throw e; });
+    return Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string' && !!s) : [];
+  }
+
+  protected begin(prompt?: Prompt, spontaneous = false) {
+    this.checkIdle();
+    this.turn = prompt ?? { turnId: randomUUID(), messages: [] };
+    this.done = new Promise(resolve => { this.resolveTurn = resolve; });
+    this.compacting = !prompt && !spontaneous;
+    this.failed = undefined;
+    this.answer = '';
+    this.cancelled = this.started = false;
+    this.bridge.turnId = this.turn.turnId;
+    if (this.compacting) {
+      this.before = this.contextValue?.usedTokens;
+      this.start();
+      this.emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual', beforeTokens: this.before } });
+      this.frame({ type: 'compactStart', trigger: 'manual' });
+    }
+    this.watch('first');
+  }
+
+  protected start(anchor?: string) {
+    if (!this.turn || this.started) return;
+    this.started = true;
+    this.emit({ kind: 'turn.start', data: {
+      turnId: this.turn.turnId, messageIds: this.turn.messages.map(m => m.messageId),
+      startedBy: this.turn.messages.length ? 'message' : 'engine', startedAt: Date.now(), anchor,
+    } });
+    this.frame({ type: 'turnStart', model: this.model, tools: this.bridge.inventory().tools.map(t => t.id),
+      skills: this.spec.resources.skills.filter(s => s.mode === 'on').map(s => s.name) });
+  }
+
+  protected frame(e: EngineEvent) {
+    if (e.type === 'textDelta') this.answer += e.text;
+    if (e.type === 'toolStart') {
+      this.activeTools.add(e.id);
+      this.emit({ kind: 'phase', data: { phase: e.name, toolUseId: e.id } });
+    }
+    if (e.type === 'toolEnd') {
+      this.activeTools.delete(e.id);
+      this.answer = '';
+      if (!this.activeTools.size) this.emit({ kind: 'phase', data: { phase: null } });
+    }
+    for (const data of this.frames.push(e)) this.emit({ kind: 'message', data });
+  }
+
+  protected usage(point: Omit<EngineUsage, 'scope' | 'at' | 'model'>, scope: EngineUsage['scope'] = this.compacting ? 'compaction' : 'main') {
+    this.emit({ kind: 'usage', data: { ...point, turnId: point.turnId ?? this.turn?.turnId, scope,
+      model: this.model, at: Date.now() } });
+  }
+
+  protected contextUpdate(used: number | null, size: number | null) {
+    this.contextValue = { usedTokens: used, windowTokens: size, percent: used != null && size ? used * 100 / size : null,
+      estimated: false, asOf: Date.now() };
+    this.emit({ kind: 'context', data: this.contextValue });
+  }
+
+  protected watch(phase: keyof Limits = this.activeTools.size ? 'tool' : 'idle') {
+    if (!this.turn || (this.compacting && phase !== 'first' && phase !== 'cancel') ||
+        ((this.cancelled || this.failed?.code === 'TIMEOUT') && phase !== 'cancel')) return;
+    if (this.compacting && phase === 'first') phase = 'compact';
+    clearTimeout(this.timer);
+    const delay = this.limits[phase] ?? { first: 120000, idle: 600000, tool: 1800000, cancel: 5000, compact: 300000 }[phase];
+    this.timer = setTimeout(() => {
+      this.failed ??= fault('TIMEOUT', '引擎响应超时', { retryable: true }).error;
+      if (phase === 'cancel') {
+        this.finish();
+        void this.close();
+      } else {
+        this.bridge.cancel();
+        this.watch('cancel');
+        this.cancel();
+      }
+    }, delay);
+  }
+
+  // prompt 在收到 CLI 的交付确认之前失败，运行时仍持有消息。
+  protected rejected() {
+    clearTimeout(this.timer);
+    this.turn = this.bridge.turnId = undefined;
+    this.resolveTurn?.();
+  }
+
+  protected finish(reason?: string, error?: unknown) {
+    if (!this.turn) return;
+    clearTimeout(this.timer);
+    this.start();
+    this.bridge.cancel('cancelled');
+    for (const id of this.activeTools) this.frame({ type: 'toolEnd', id, output: 'Incomplete', isError: true });
+    const failure = this.failed ?? (error ? toEngineError(error) : undefined);
+    const outcome = this.cancelled ? 'interrupted' : failure ? 'error' : 'ok';
+    if (this.compacting) {
+      if (outcome === 'ok') this.frame({ type: 'compactEnd' });
+      this.emit({ kind: 'compaction', data: { phase: outcome === 'ok' ? 'done' : 'failed', trigger: 'manual',
+        beforeTokens: this.before, afterTokens: this.contextValue?.usedTokens, error: failure } });
+    }
+    this.frame({ type: 'turnEnd', stopReason: this.cancelled ? 'aborted' : failure ? 'error' : 'stop', error: this.cancelled ? undefined : failure?.message });
+    const data = { text: this.answer, rawReason: reason, compacted: this.compacting && outcome === 'ok' };
+    this.rejected();
+    this.emit({ kind: 'turn.end', data: { ...data, outcome, error: this.cancelled ? undefined : failure } });
+  }
+
+  async interrupt() {
+    if (!this.turn || this.cancelled) return;
+    this.cancelled = true;
+    this.bridge.cancel();
+    if (!this.waitForId()) this.watch('cancel');
+    this.cancel();
+  }
+
+  protected waitForId() { return false; }
+
+  gone(error: EngineFault) {
+    this.crash = error.error;
+    this.finish('crashed', error);
+    void this.close();
+  }
+
+  close(o?: { drain?: boolean }) {
+    return this.closed ??= this.shutdown(o?.drain);
+  }
+
+  private async shutdown(drain = false) {
+    this.closing = true;
+    if (this.turn && !drain) await this.interrupt();
+    await this.done;
+    try { await this.release(!!this.failed || !!this.crash); }
+    finally {
+      await this.bridge.close();
+      this.emit({ kind: 'exit', data: { reason: this.crash ? 'crashed' : 'closed', error: this.crash } });
+    }
+  }
+}

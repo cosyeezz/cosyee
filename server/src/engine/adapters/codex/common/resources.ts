@@ -1,0 +1,399 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineReply,
+  type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
+import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
+import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
+import type { Json } from './rpc.js';
+
+export type Emit = (event: DriverEvent) => void;
+export type Family = 'codex' | 'agy';
+export const caller = (id: string) => 's' + createHash('sha1').update(id).digest('hex').slice(0, 14);
+
+export const natives: Record<Family, Record<string, string[]>> = {
+  codex: {
+    shell: ['exec_command', 'write_stdin'], edit: ['apply_patch'], web: ['web_search'], read: ['view_image'],
+    agent: ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'],
+  },
+  agy: {
+    read: ['read_file'],
+    shell: ['run_command'], web: ['search_web'], ask: ['ask_question'],
+    edit: ['write_file', 'edit_file'],
+    agent: ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow'],
+    plan: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
+    task: ['manage_task', 'schedule', 'update_steps'],
+    other: ['list_resources', 'read_resource', 'generate_image', 'call_mcp_tool'],
+  },
+};
+
+export function nativeTools(type: Family, model?: string): DriverInventory['tools'] {
+  return Object.entries(natives[type]).flatMap(([category, ids]) => ids
+    .filter(id => id !== 'apply_patch' || (!!model && /gpt-5\.5/i.test(model)))
+    .map(id => {
+      const locked = isLockedTool(id, type);
+      return {
+        id, name: id, source: 'builtin' as const, category, visible: null,
+        ...(locked ? { locked: type === 'codex' && id === 'apply_patch'
+          ? 'CLI 原生工具，无法通过启动配置从模型请求中移除'
+          : 'CLI 原生工具，无法保证从模型请求中移除' } : {}),
+      };
+    }));
+}
+
+/** ResolvedResources 已是最终策略；只在 DriverStart.unattended 为真、上游未带标记时补 unattended。 */
+export function effectivePolicy(policy: ToolPolicy, unattended?: boolean): EffectiveToolPolicy {
+  const current = policy as EffectiveToolPolicy;
+  return current.unattended || !unattended ? current : { ...current, unattended: true };
+}
+
+export function isUnattended(spec: Pick<DriverStart, 'unattended' | 'resources'>) {
+  return !!effectivePolicy(spec.resources.tools, spec.unattended).unattended;
+}
+
+export function allowed(policy: ToolPolicy, id: string, category: ToolCategory, type?: Family, unattended?: boolean) {
+  return toolAllowed(effectivePolicy(policy, unattended), id, category, isLockedTool(id, type));
+}
+
+const codexAgentTools = ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'];
+
+/** Codex 启动配置实际能隐藏的原生工具；apply_patch 没有独立开关，不能谎报为不可见。 */
+export function codexNativeHidden(policy: ToolPolicy, id: string): boolean {
+  const only = policy.only;
+  if (!only) return false;
+  const has = (x: string) => only.includes(x);
+  if (id === 'exec_command' || id === 'write_stdin') return !has('exec_command') && !has('write_stdin');
+  if (id === 'view_image') return !has('view_image');
+  if (id === 'web_search') return !has('web_search');
+  if (codexAgentTools.includes(id)) return !codexAgentTools.some(has);
+  return false;
+}
+
+function bridgeTools(type: Family, resources: ResolvedResources, unattended?: boolean) {
+  const policy = effectivePolicy(resources.tools, unattended);
+  return resources.cosyeeTools.filter(t => {
+    const id = 'mcp__cosyee__' + t.name;
+    const locked = isLockedTool(id, type);
+    // 工具目录与随机调用使用 MCP id，旧裸名禁用也按 canonical 匹配；锁定工具不受 disable 影响。
+    const bareDisabled = !locked && policy.disable?.some(n =>
+      canonicalCosyeeToolName(n) === canonicalCosyeeToolName(t.name));
+    return !(type === 'agy' && t.name === 'AskUserQuestion') &&
+      /^[a-zA-Z0-9_-]+$/.test(t.name) && id.length <= 128 &&
+      toolAllowed(policy, id, t.category, locked) && !bareDisabled;
+  });
+}
+
+function bridgeInventory(list: ResolvedResources['cosyeeTools'], seen = false): DriverInventory {
+  const tools = list.map(t => ({
+    id: 'mcp__cosyee__' + t.name, name: t.name, description: t.description, server: 'cosyee',
+    category: t.category, source: 'cosyee' as const, visible: seen || null,
+  }));
+  return { tools, mcp: tools.length ? [{ name: 'cosyee', source: 'cosyee', state: seen ? 'connected' : 'unknown',
+    toolIds: tools.map(t => t.id) }] : [] };
+}
+
+/** 冷目录只标出已知的工具。HTTP 可以单独询问服务，不能据此推断模型已加载。 */
+export async function inventory(ctx: DriverContext, type: Family, resources: ResolvedResources, unattended?: boolean) {
+  const result = bridgeInventory(bridgeTools(type, resources, unattended));
+  result.tools.push(...nativeTools(type));
+  const signal = AbortSignal.timeout(4000);
+  for (const s of resources.mcp) {
+    const item: DriverInventory['mcp'][number] = { name: s.name, source: 'session', state: 'unknown', toolIds: [] };
+    result.mcp.push(item);
+    if (s.transport !== 'http' || signal.aborted) continue;
+    const headers = new Headers(s.headers);
+    headers.set('Content-Type', 'application/json');
+    headers.set('Accept', 'application/json, text/event-stream');
+    const post = async (method: string, params: Json, id?: number) => {
+      const res = await ctx.fetch(s.url, { headers, redirect: 'error', signal, method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', method, params, id }) });
+      if (res.status === 401 || res.status === 403) item.state = 'needs-auth';
+      if (!res.ok || !id || !res.headers.get('content-type')?.includes('application/json')) {
+        await res.body?.cancel();
+        if (!res.ok || id) throw Error();
+        return {};
+      }
+      const session = res.headers.get('mcp-session-id');
+      if (session) headers.set('Mcp-Session-Id', session);
+      const data = await res.json() as Json;
+      if (data.id !== id || !data.result) throw Error();
+      return data.result as Json;
+    };
+    try {
+      const init = await post('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'cosyee', version: '1' } }, 1);
+      if (init.protocolVersion) headers.set('MCP-Protocol-Version', init.protocolVersion);
+      await post('notifications/initialized', {});
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        const list = await post('tools/list', { cursor }, 2 + page);
+        for (const t of list.tools) {
+          if (!t?.name) continue;
+          const id = 'mcp__' + s.name + '__' + t.name;
+          item.toolIds.push(id);
+          result.tools.push({ id, name: t.name, source: 'mcp', server: s.name, category: 'other', visible: null });
+        }
+        if (!list.nextCursor || list.nextCursor === cursor) break;
+        cursor = list.nextCursor;
+      }
+    } catch (e) {
+      if ((e as { code?: string }).code === 'EGRESS_BLOCKED') throw e;
+    } finally {
+      if (headers.has('Mcp-Session-Id')) await ctx.fetch(s.url, { headers, method: 'DELETE', redirect: 'error', signal })
+        .then(r => r.body?.cancel()).catch(() => {});
+    }
+  }
+  return result;
+}
+
+export function validate(type: Family, r: ResolvedResources, _textOnly = false) {
+  const policy = r.tools;
+  if (type === 'agy' && policy.disable?.some(id =>
+    ['view_file', 'grep_search', 'find_by_name', 'list_dir', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'].includes(id))) {
+    throw fault('UNSUPPORTED', '无法隐藏旧版 Agy 原生工具');
+  }
+  if (type === 'agy' && policy.only && !_textOnly) {
+    // ACP 只能传整服 mcpServers，模型侧原生工具无法裁剪；only 白名单排除任何原生工具都做不到。
+    const only = new Set(policy.only);
+    for (const t of nativeTools(type)) {
+      if (!only.has(t.id) && !only.has(t.name)) {
+        throw fault('UNSUPPORTED', '当前 CLI 无法隐藏原生工具 ' + t.id);
+      }
+    }
+  }
+  for (const s of r.mcp) {
+    const invalid = mcpInvalid(s);
+    if (invalid) throw fault('INVALID_ARGUMENT', '外部 MCP 配置不合法：' + invalid);
+    if (type === 'codex' && s.transport === 'sse') throw fault('UNSUPPORTED', 'Codex 不支持 SSE 服务');
+    if (type === 'agy' && (policy.only || policy.disableCategories?.length || policy.disable?.some(t =>
+      canonicalCosyeeToolName(t).startsWith('mcp__' + s.name + '__')))) {
+      throw fault('UNSUPPORTED', 'Agy 外部 MCP 仅支持按服务移除，无法逐工具或按类别裁剪');
+    }
+  }
+}
+
+function mcpInvalid(s: ResolvedResources['mcp'][number]): string | undefined {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return '配置不是对象';
+  if (typeof s.name !== 'string' || !s.name.trim()) return '缺少服务名';
+  if (!/^[a-zA-Z0-9_-]+$/.test(s.name)) return 'MCP 服务名无效';
+  if (s.name === 'cosyee') return '占用了内置服务名';
+  const stringMap = (v: unknown) => v === undefined ||
+    (v !== null && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every(x => typeof x === 'string'));
+  if (s.transport === 'stdio') {
+    if (typeof s.command !== 'string' || !s.command.trim()) return 'stdio 服务缺少命令';
+    if (s.args !== undefined && (!Array.isArray(s.args) || !s.args.every(a => typeof a === 'string'))) return 'stdio 参数必须是字符串数组';
+    if (!stringMap(s.env)) return 'stdio 环境变量必须是字符串键值';
+    return undefined;
+  }
+  if (s.transport === 'http' || s.transport === 'sse') {
+    if (typeof s.url !== 'string' || !s.url.trim()) return '远程服务缺少地址';
+    if (!stringMap(s.headers)) return '远程服务请求头必须是字符串键值';
+    return undefined;
+  }
+  return '不支持的传输方式';
+}
+
+export function instructions(spec: DriverStart) {
+  const list = spec.resources.skills.filter(s => s.mode === 'on').map(s => '- ' + s.name + ' ' + (s.description ?? ''));
+  return [spec.systemPrompt, list.length ? '可用技能\n' + list.join('\n') : ''].filter(Boolean).join('\n\n');
+}
+
+export async function expand(spec: DriverStart, content: EngineContent[]) {
+  const out: EngineContent[] = [];
+  for (const block of content) {
+    if (block.type !== 'text') { out.push(block); continue; }
+    const name = /^\/([^\s/]+)(?:\s|$)/.exec(block.text)?.[1];
+    const skill = name && spec.resources.skills.find(s => s.name === name);
+    if (skill) {
+      const file = path.join(skill.dir, 'SKILL.md');
+      try {
+        if ((await stat(file)).size > 1024 * 1024) throw Error();
+        const text = await readFile(file, 'utf8');
+        out.push({ type: 'text', text: '<skill-content name="' + skill.name + '">\n' + text + '\n</skill-content>' });
+      } catch { throw fault('INVALID_ARGUMENT', '无法加载点名的技能'); }
+    }
+    out.push(block);
+  }
+  return out;
+}
+
+export async function imageBlock(block: Extract<EngineContent, { type: 'image' }>, cwd: string) {
+  const file = block.path && path.resolve(cwd, block.path);
+  const mimeType = block.mediaType || 'image/' + (file ? path.extname(file).slice(1).toLowerCase().replace('jpg', 'jpeg') : 'png');
+  if (!/^image\/(jpeg|png|gif|webp)$/.test(mimeType)) throw fault('UNSUPPORTED', '不支持此图片格式');
+  const max = 20 * 1024 * 1024;
+  try {
+    if (file && (await stat(file)).size > max) throw Error();
+    const data = file ? await readFile(file, 'base64') : block.data;
+    if (!data || Buffer.byteLength(data, 'base64') > max) throw Error();
+    return { type: 'image', mimeType, data };
+  } catch { throw fault('INVALID_ARGUMENT', '图片不可读或超过 20 MiB'); }
+}
+
+type Card = { kind: 'question'; questions: Extract<EngineRequest, { kind: 'question' }>['questions'] } |
+  { kind: 'plan'; plan: string; planFilePath?: string };
+const eager = new Set(['Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'delegate', 'delegate_send',
+  'delegate_result', 'delegate_stop', 'request_compaction', 'confirm_intent', 'record_decision', 'session_send']);
+
+export class Bridge {
+  private server = createServer(async (req, res) => {
+    if (req.method !== 'POST' || ![this.route, this.hookRoute].includes(req.url ?? '')) return void res.writeHead(403).end();
+    try {
+      let raw = '';
+      req.setEncoding('utf8');
+      for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 8 * 1024 * 1024) return void res.writeHead(413).end();
+      }
+      const msg = JSON.parse(raw);
+      const result = req.url === this.hookRoute ? await this.hook?.(msg) : await this.handle(msg);
+      if (!result) return void res.writeHead(202).end();
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+    } catch { res.writeHead(400).end(); }
+  });
+  private route = '/mcp/engine/' + randomBytes(32).toString('hex');
+  private hookRoute = '/' + randomBytes(32).toString('hex');
+  private cards = new Map<string, { kind: Card['kind']; resolve: (reply: EngineReply) => void }>();
+  private controller = new AbortController();
+  private seen = false;
+  private resources: ResolvedResources;
+  private boot;
+  url = '';
+  hookUrl = '';
+  turnId?: string;
+  readOnly = false;
+  hook?: (body: Json) => Promise<Json> | Json;
+  mode!: (on: boolean) => Promise<void>;
+
+  constructor(private type: Family, private ctx: DriverContext, private spec: DriverStart, private emit: Emit) {
+    this.resources = spec.resources;
+    this.boot = this.tools();
+  }
+
+  private tools() {
+    return bridgeTools(this.type, this.resources, this.spec.unattended);
+  }
+
+  get unattended() {
+    return !!effectivePolicy(this.resources.tools, this.spec.unattended).unattended;
+  }
+
+  async listen() {
+    if (!this.boot.length && this.type !== 'agy') return;
+    this.server.listen(0, '127.0.0.1');
+    await once(this.server, 'listening');
+    const addr = this.server.address();
+    if (!addr || typeof addr === 'string') throw fault('ENGINE_UNAVAILABLE', '工具桥启动失败');
+    const prefix = 'http://127.0.0.1:' + addr.port;
+    this.hookUrl = prefix + this.hookRoute;
+    if (this.boot.length) this.url = prefix + this.route;
+  }
+
+  inventory(): DriverInventory {
+    return bridgeInventory(this.boot, this.seen);
+  }
+
+  update(resources: ResolvedResources) { this.resources = resources; }
+  permitsExternal(id: string, server: string) {
+    return allowed(this.resources.tools, id, 'other', this.type, this.spec.unattended) &&
+      (!this.spec.resources.mcp.some(m => m.name === server) || this.resources.mcp.some(m => m.name === server));
+  }
+  permits(name: string) {
+    const t = this.tools().find(t => t.name === name);
+    return !!t && this.boot.some(b => b.name === name) && !(this.readOnly && ['edit', 'shell'].includes(t.category));
+  }
+
+  ask(card: Card, toolUseId?: string): Promise<EngineReply> {
+    if (!this.turnId || this.unattended || this.controller.signal.aborted) return Promise.resolve({ kind: 'skip' });
+    const requestId = randomUUID();
+    return new Promise(resolve => {
+      this.cards.set(requestId, { kind: card.kind, resolve });
+      this.emit({ kind: 'request', data: { ...card, requestId, toolUseId, at: Date.now() } });
+    });
+  }
+
+  async reply(requestId: string, reply: EngineReply): Promise<ReplyResult> {
+    const card = this.cards.get(requestId);
+    if (!card) return { ok: false, reason: 'stale' };
+    if (reply.kind !== 'skip' && (card.kind === 'plan') !== ['approve', 'revise'].includes(reply.kind)) return { ok: false, reason: 'invalid' };
+    this.cards.delete(requestId);
+    this.emit({ kind: 'request.closed', data: { requestId, reason: 'answered' } });
+    card.resolve(reply);
+    return { ok: true };
+  }
+
+  async elicit(p: Json) {
+    const fields = Object.entries<Json>(p.requestedSchema?.properties ?? {});
+    if (!fields.length) return { action: 'decline' };
+    const questions = fields.map(([key, field]) => ({
+      header: field.title ?? key, question: field.description || field.title || (fields.length === 1 && p.message) || key,
+      options: (field.oneOf ?? []).map((o: Json) => ({ label: o.title ?? String(o.const), description: o.description })),
+    }));
+    const reply = await this.ask({ kind: 'question', questions }, p.toolCallId ?? p.itemId);
+    if (reply.kind !== 'answer') return { action: 'decline' };
+    const content: Json = Object.create(null);
+    for (const [i, [key, field]] of fields.entries()) {
+      const answer = reply.answers[questions[i].question] ?? reply.answers[key];
+      const choice = field.oneOf?.find((o: Json) => o.title === answer || String(o.const) === answer);
+      if (answer == null || (field.oneOf && !choice)) return { action: 'decline' };
+      content[key] = choice ? choice.const : answer;
+    }
+    return { action: 'accept', content };
+  }
+
+  private async handle({ id, method, params }: Json) {
+    if (id == null) return;
+    const base = { jsonrpc: '2.0', id };
+    if (method === 'initialize') return { ...base, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+      serverInfo: { name: 'cosyee', version: '1' } } };
+    if (method === 'ping') return { ...base, result: {} };
+    if (method === 'tools/list') {
+      this.seen = true;
+      const tools = this.boot.map(({ name, description, inputSchema }) => ({
+        name, description, inputSchema, ...(this.type === 'agy' && eager.has(name) ? { _meta: { 'antigravity/alwaysLoad': true } } : {}),
+      }));
+      return { ...base, result: { tools } };
+    }
+    if (method !== 'tools/call') return { ...base, error: { code: -32601, message: 'Unsupported request' } };
+    const name = params.name;
+    const args = params.arguments ?? {};
+    const result = (text: string, isError = false) => ({ ...base, result: { content: [{ type: 'text', text }], isError } });
+    if (!this.turnId || !this.permits(name)) return result('工具已停用', true);
+    const toolUseId = params._meta?.toolUseId;
+    if (name === 'EnterPlanMode') {
+      await this.mode(true);
+      return result('已进入计划模式');
+    }
+    if (name === 'ExitPlanMode' || name === 'AskUserQuestion') {
+      const reply = await this.ask(name === 'ExitPlanMode' ? { kind: 'plan', plan: args.plan ?? '', planFilePath: args.planFilePath } :
+        { kind: 'question', questions: args.questions ?? [] }, toolUseId);
+      if (reply.kind === 'approve') await this.mode(false);
+      return result(JSON.stringify(reply));
+    }
+    const value = await this.ctx.host.callTool({ name, args, sessionId: this.spec.sessionId, turnId: this.turnId, toolUseId },
+      { signal: this.controller.signal });
+    return { ...base, result: { ...value, content: value.content.map(c => c.type === 'image' ?
+      { type: c.type, data: c.data, mimeType: c.mediaType } : c) } };
+  }
+
+  cancel(reason = 'interrupted') {
+    this.turnId = undefined;
+    this.controller.abort();
+    this.controller = new AbortController();
+    for (const [requestId, card] of this.cards) {
+      this.emit({ kind: 'request.closed', data: { requestId, reason } });
+      card.resolve({ kind: 'skip' });
+    }
+    this.cards.clear();
+  }
+
+  async close() {
+    this.cancel('closed');
+    this.controller.abort();
+    if (!this.server.listening) return;
+    const done = new Promise<void>(resolve => this.server.close(() => resolve()));
+    this.server.closeAllConnections();
+    await done;
+  }
+}

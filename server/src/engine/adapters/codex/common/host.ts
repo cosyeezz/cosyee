@@ -1,0 +1,153 @@
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { REQUIRED_CAPS, type AccountRef, type EngineAccountInfo } from '@cosyee/shared';
+import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter,
+  type GuestInstall, type Placement } from '../../../contract.js';
+import { childEnv, type Cli } from './rpc.js';
+import type { Family } from './resources.js';
+
+interface Entry {
+  id: string;
+  label: string;
+  loggedIn: boolean | null;
+  active: boolean;
+  delegateDefault?: boolean;
+  disabled?: boolean;
+  authMode?: string | null;
+  plan?: string | null;
+}
+
+export interface HostOptions {
+  machine: string;
+  accounts: {
+    list(o: { probe: false }): { list: Entry[] };
+    accountFor(id: string): { dir: string | null } | null;
+  };
+  watchAccounts?: EngineAdapter['watchAccounts'];
+  // 旧绑定表没有 cwd 和模型，接线时与旧会话索引合并后传入。
+  legacy?(id: string): Promise<(Omit<AdoptedSession, 'native'> & { engine: string; nativeId?: string }) | null>;
+  takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
+  guest?: GuestInstall;
+  cli?: Cli;
+}
+
+type LoginMode = 'chatgpt' | 'apiKey' | 'deviceAuth' | 'agy';
+export interface LoginPlacement extends Pick<Placement, 'resolve' | 'spawn'> {
+  forwardLogin?(account: AccountRef, port: number): Promise<() => Promise<void>>;
+}
+
+export interface CliAdapter extends EngineAdapter {
+  // 保留账号服务现有的流式交互与登录状态机。登录数据只走 stdin/stdout。
+  spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess>;
+}
+
+type Migrate = (o: { sessionId: string; fromAccountId: string; toAccountId: string; cwd: string }) =>
+  Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }>;
+
+export function createAdapter(type: Family, options: HostOptions, createDriver: EngineAdapter['createDriver'],
+  root: () => string, migrate: Migrate): CliAdapter {
+  const codex = type === 'codex';
+  const label = codex ? 'Codex' : 'Antigravity';
+  const kind = codex ? 'thread' : 'session';
+  const ref = (accountId: string) => ({ machine: options.machine, type, accountId });
+  const list = () => options.accounts.list({ probe: false }).list;
+  async function directory(id: string) {
+    const dir = options.accounts.accountFor(id)?.dir;
+    if (!dir || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !path.isAbsolute(dir)) throw fault('ACCOUNT_NOT_FOUND', '找不到账号目录');
+    const st = await lstat(dir).catch(() => null);
+    if (!st?.isDirectory()) throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用');
+    return path.resolve(dir);
+  }
+
+  async function accounts(entries = list()): Promise<EngineAccountInfo[]> {
+    const result = await Promise.all(entries.map(async (a): Promise<EngineAccountInfo> => {
+      let state: EngineAccountInfo['state'] = a.disabled ? 'disabled' : a.loggedIn === false ? 'auth-required' : 'ready';
+      if (state === 'ready') {
+        try {
+          const dir = await directory(a.id);
+          const file = codex ? 'auth.json' : 'antigravity-oauth-token';
+          const st = await lstat(path.join(dir, file)).catch(() => null);
+          if (!st?.isFile()) state = 'auth-required';
+        } catch { state = 'unknown'; }
+      }
+      return { ref: ref(a.id), label: a.label || label, group: a.authMode ?? undefined,
+        plan: a.plan ?? undefined, state, isDefault: false };
+    }));
+    const active = result.find((a, i) => entries[i].active && a.state === 'ready') ?? result.find(a => a.state === 'ready');
+    if (active) active.isDefault = true;
+    return result;
+  }
+
+  async function site(accountId: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
+    const local = await directory(accountId);
+    const home = where === 'host' ? local : '/home/engine/.' + type + '-accounts/' + accountId;
+    return {
+      home, env: codex ? { CODEX_HOME: home } : { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' },
+      unset: codex ? ['CODEX_HOME', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'] :
+        ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS'],
+      mounts: home === local ? [] : [{ host: local, guest: home, mode: 'rw' }],
+    };
+  }
+
+  return {
+    type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
+    capabilities: [...REQUIRED_CAPS, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login',
+      ...codex ? ['rewind'] : []].map(id => ({ id, version: 1,
+        ...(!codex && id === 'tools'
+          ? { disabledReason: 'ACP 只能传整服 MCP 与系统提示词，无法从模型工具表移除或按名裁剪原生工具' } : {}) })),
+    async defaultAccount({ kind }) {
+      const entries = list();
+      const all = await accounts(entries);
+      const preferred = kind === 'delegate' && all.find((a, i) => entries[i].delegateDefault && a.state === 'ready');
+      return (preferred || all.find(a => a.isDefault))?.ref.accountId ?? null;
+    },
+    async guestInstall() {
+      if (options.guest) return options.guest;
+      if (codex && options.cli?.version) return { kind: 'npm', package: '@openai/codex', bin: type, version: options.cli.version };
+      throw fault('ENGINE_UNAVAILABLE', '缺少与宿主版本匹配的 CLI 安装清单');
+    },
+    async hostCall(op, _, { sessionId, accountId }) {
+      if (op !== 'takeReminders' || !sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
+      return options.takeReminders?.(accountId, sessionId) ?? [];
+    },
+    async adopt(id) {
+      const record = await options.legacy?.(id);
+      if (!record || record.engine !== type) return null;
+      const { engine: _, nativeId, ...data } = record;
+      if (!nativeId || !data.accountId || !data.cwd) throw fault('SESSION_NOT_FOUND', '旧会话缺少账号、项目或原生编号');
+      return { ...data, native: { kind, id: nativeId } };
+    },
+    async migrate({ native, from, to, cwd }) {
+      if (native.kind !== kind || !/^[a-zA-Z0-9_-]{1,128}$/.test(native.id)) throw fault('INVALID_ARGUMENT', '原生会话编号无效');
+      // 旧迁移函数由账号根推导源和目的地，先核实两端确为登记的托管目录。
+      for (const id of [from, to]) {
+        if (await directory(id) !== path.resolve(root(), id)) throw fault('UNSUPPORTED', '无法迁移非托管目录');
+      }
+      const r = await migrate({ sessionId: native.id, fromAccountId: from, toAccountId: to, cwd });
+      if (!r.ok) throw fault('SESSION_NOT_FOUND', '迁移原生会话失败');
+      return { ...native, id: r.sessionId };
+    },
+    async spawnLogin(placement, id, mode, signal) {
+      if (codex ? !['chatgpt', 'apiKey', 'deviceAuth'].includes(mode) : mode !== 'agy') throw fault('UNSUPPORTED', '不支持该登录方式');
+      const account = ref(id);
+      const vm = placement.resolve(account).mode === 'vm';
+      const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');
+      const cli = vm ? { command: type } : options.cli ?? { command: type };
+      const args = codex ? ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
+        ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] :
+        ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
+      if (!codex) env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
+      let stop: (() => Promise<void>) | undefined;
+      if (vm && mode === 'chatgpt') {
+        if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口 1455 转发');
+        stop = await placement.forwardLogin(account, 1455);
+      }
+      try {
+        const proc = await placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
+          { env: childEnv({ accountId: id, home, env, unset }), signal });
+        if (stop) void proc.exited.then(stop, stop).catch(() => {});
+        return proc;
+      } catch (e) { await stop?.(); throw e; }
+    },
+  };
+}
