@@ -42,7 +42,7 @@
 ## 自测与变异自证
 
 - 定向测试（`COSYEE_PORT=0`、临时 `COSYEE_HOME`）：`server` 下 `npx vitest run src/engine/host/kiro.test.ts src/engine/adapters/acp/accounts.test.ts src/engine/adapters/claude/accounts.test.ts src/engine/adapters/codex/common/accounts.test.ts src/engine/adapters/codex/common/login.test.ts src/engine/adapters/capabilities.test.ts` → 6 文件、33 项通过（kiro 11、claude 8、acp 4、codex accounts 2、capabilities 1、codex login 7）；测试只用假数据源/临时目录，不运行真实 CLI。
-- 本次复验在 `server` 下运行 `npx vitest run --no-cache --reporter=verbose src/engine/adapters/`，15 个文件全部通过，376 项通过，2 项跳过。仓库根目录下 `npx tsc -p server/tsconfig.json --noEmit` 退出码为 0。
+- `46ef4661` 验收时，适配器目录的 15 个测试文件全部通过，375 项通过，2 项跳过（共 377 项）。`2518ae3d` 新增 1 项 Pi 同步抛错测试后，在 `server` 下重跑 `npx vitest run --no-cache --reporter=verbose src/engine/adapters/`，15 个文件全部通过，376 项通过，2 项跳过（共 378 项）。仓库根目录下 `npx tsc -p server/tsconfig.json --noEmit` 退出码为 0。
 - 7 处变异（临时改坏 → 对应测试失败 → 恢复并核对 SHA-256 前后一致；claude/accounts.ts 本次未改坏，最终 hash `6A07E044320D4346778E018079C0B5F747F59A5079570EBA20B32E3CEF6416A4`）：
   1. `host/kiro.ts` 去掉 `Number.isFinite` 过滤（恢复旧判断）→ `kiro.test.ts` 3 项失败；恢复后 sha256 `6D28785F443AF92405B534E2231303A497A97099F37EDA62BCB7A98A29C11670` 与改前一致。
   2. `codex/common/host.ts` 把 `loggedIn` 为 `null` 时映射成 `ready` → `accounts.test.ts` 2 项失败；恢复后 sha256 `529D1DA74862EC040F9423A4F48534CDB7102039DBE287E631E056B26DC40FD1` 与改前一致。
