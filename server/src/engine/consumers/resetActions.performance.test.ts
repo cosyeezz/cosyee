@@ -64,13 +64,13 @@ it('缓存建议同负载对照，256 账号 × 4 窗口 × 500 次', async () =
 class CountStore extends Store {
   reads = 0;
   writes = 0;
-  override readStop(id: string) {
+  override readStopRow(id: string) {
     this.reads++;
-    return super.readStop(id);
+    return super.readStopRow(id);
   }
-  override writeStop(id: string, data: unknown, at: number) {
+  override writeStop(...params: Parameters<Store['writeStop']>) {
     this.writes++;
-    super.writeStop(id, data, at);
+    return super.writeStop(...params);
   }
 }
 

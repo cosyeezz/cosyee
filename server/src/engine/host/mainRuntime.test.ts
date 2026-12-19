@@ -161,16 +161,42 @@ it('写 retrying 失败时不发送、不清排期、不计数，下一轮仍能
   h.seed();
   h.stops.set('s', waiting);
   await h.runtime.start();
-  const fail = new Error('disk full');
-  const write = vi.spyOn(h.store, 'writeStop').mockImplementationOnce(() => { throw fail; });
+  const before = h.store.readStopRow('s');
+  if (!before?.identity.token || !/^[0-9a-f-]+$/.test(before.identity.token)) throw new Error('停止记录身份无效');
+  expect(before.data).toStrictEqual(waiting);
+  const retrying: StopInfo = { ...waiting, state: 'retrying', attempts: 3, at: now };
+  const write = vi.spyOn(h.store, 'writeStop');
+  const db = h.store['db'];
+  // 只在本连接的 BEFORE 触发器已换代后中止，验证同一条 UPDATE 回滚数据和身份。
+  db.exec(`
+    CREATE TEMP TRIGGER main_runtime_abort_retrying AFTER UPDATE OF data ON main.stops
+    WHEN NEW.session_id='s' AND json_extract(NEW.data,'$.state')='retrying'
+      AND EXISTS (SELECT 1 FROM main.journal_identity WHERE kind='stop' AND session_id=NEW.session_id
+        AND token<>'${before.identity.token}')
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+  `);
+  try {
+    await h.poll();
+    expect(write).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledWith('s', retrying, now, before.identity);
+    const result = write.mock.results[0];
+    expect(result?.type).toBe('throw');
+    const fail: unknown = result?.value;
+    expect(fail).toMatchObject({ message: 'disk full', errcode: 1811 }); // SQLITE_CONSTRAINT_TRIGGER
+    expect(h.onError).toHaveBeenCalledWith('s', fail);
+    expect(h.onError.mock.calls[0]?.[1]).toBe(fail);
+    expect(h.store.readStopRow('s')).toStrictEqual(before);
+    expect(h.f.requests).toEqual([]);
+    expect(h.mains.peek('s')?.stop).toEqual(waiting);
+    expect(h.stops.get('s')).toEqual(waiting);
+    expect(h.onChange).toHaveBeenCalledOnce();
+    expect(h.onChange).toHaveBeenCalledWith('s', waiting);
+  } finally {
+    db.exec('DROP TRIGGER temp.main_runtime_abort_retrying');
+  }
   await h.poll();
-  expect(write).toHaveBeenCalledWith('s', { ...waiting, state: 'retrying', attempts: 3, at: now }, now);
-  expect(h.onError).toHaveBeenCalledWith('s', fail);
-  expect(h.f.requests).toEqual([]);
-  expect(h.mains.peek('s')?.stop).toEqual(waiting);
-  expect(h.stops.get('s')).toEqual(waiting);
-  expect(h.onChange).toHaveBeenCalledOnce();
-  await h.poll();
+  expect(write).toHaveBeenNthCalledWith(2, 's', retrying, now, before.identity);
+  expect(h.onError).toHaveBeenCalledOnce();
   expect(h.f.requests).toHaveLength(1);
 });
 

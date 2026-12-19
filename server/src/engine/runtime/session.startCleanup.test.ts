@@ -260,6 +260,51 @@ it('多进程停止失败时，任一退出通知拒绝都使归还令牌为 fal
   await expect(token).resolves.toBe(false);
 });
 
+it('停止失败且退出通知拒绝后，会话仍占用账号，排空重试也不能放行', async () => {
+  const { RuntimeGate } = await import('./gate.js');
+  const h = await host();
+  // 退出永远无法确认，只把本次启动登记在独立的真实闸门中。
+  const gate = new RuntimeGate();
+  const admission = vi.spyOn(h.f.registry.gate, 'enter').mockImplementationOnce(gate.enter.bind(gate));
+  const lost = controlledChild(2);
+  h.spawn.mockReturnValueOnce(lost);
+  vi.spyOn(h.driver, 'start').mockImplementationOnce(async () => {
+    h.ctx.spawn('fake', []);
+    return new Promise<never>(() => {});
+  });
+  const opened = observe(h.s.warm());
+  await until(() => h.spawn.mock.calls.length === 1);
+  const [account] = admission.mock.calls[0]!;
+  const startup = h.s['startup']!;
+  // 仅在用例结束后摘除测试代，避免宿主销毁时重试；不补发退出或调用 leave。
+  cleanups.push(async () => { if (h.s['startup'] === startup) h.s['startup'] = undefined; });
+  const cleanup = vi.spyOn(startup.attempt, 'cleanupExited');
+  const closed = observe(h.s.close());
+  await until(() => opened() === 'failed' && closed() === 'failed' && cleanup.mock.calls.length === 1);
+  const drain = () => gate.exclusive(account, '测试排空', h.enter);
+  const holders = () => gate.holders(account).map(holder => holder.sessionId);
+  const drained = observe(drain());
+  await until(() => drained() === 'failed');
+  expect(holders()).toEqual(['s']);
+
+  // 同一令牌上，Session 的归还回调先于下面的观察者登记。
+  const token = cleanup.mock.results[0];
+  if (token?.type !== 'return') throw new Error('未取得启动清理令牌');
+  const confirmed = observe(token.value);
+  lost.loseExit();
+  await until(() => confirmed() === 'ok');
+  await expect(token.value).resolves.toBe(false);
+  expect(holders()).toEqual(['s']);
+  expect(h.s['startup']).toBe(startup);
+  const retry = drain();
+  const retried = observe(retry);
+  await until(() => retried() !== 'pending');
+  await expect(retry).rejects.toMatchObject({ code: 'INTERNAL' });
+  expect(holders()).toEqual(['s']);
+  expect(h.enter).not.toHaveBeenCalled();
+  expect(lost.stop).toHaveBeenCalledTimes(1);
+});
+
 it('withoutStartAttempt 中的共享进程不接收本次启动的取消信号，也不参与清理', async () => {
   const { withoutStartAttempt } = await import('./startAttempt.js');
   const h = await host();

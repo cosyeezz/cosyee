@@ -6,7 +6,7 @@ import type {
 import { isCompactTarget } from '../../stops.js';
 import { EngineFault } from '../contract.js';
 import type { RetryPollerOptions } from './retryPoller.js';
-import type { StopStore } from './stops.js';
+import { copyScheduledStop, sameScheduledStop, type StopStore } from './stops.js';
 
 type MaybePromise<T> = T | Promise<T>;
 type Config = Pick<SessionConfig, 'model' | 'effort'>;
@@ -132,6 +132,7 @@ interface Watch {
   current(): boolean;
   guard(target: string): ResetGuard;
   replace(next: StopInfo): boolean;
+  clear(): void;
   release(): void;
 }
 
@@ -179,15 +180,16 @@ export class ResetActions {
     const { instance, turnId, cwd } = binding;
     const account = { ...binding.account };
     let expected = initial;
+    let notifying: StopInfo | undefined;
     let changes = 0;
     let released = false;
-    const off = o.stops.onChange((_, next) => { if (isDeepStrictEqual(next, expected)) changes++; }, id);
+    const off = o.stops.onChange((_, next) => { if (isDeepStrictEqual(next, notifying ?? expected)) changes++; }, id);
     const matches = (accountId: string) => {
       if (released || changes || bound?.() === false || this.paused(id) || o.isQuotaCompactActive(id) || !o.idle(id)) return false;
       const live = o.binding(id);
       return live?.instance === instance && live.turnId === turnId && live.cwd === cwd
         && live.account.type === account.type && live.account.machine === account.machine
-        && live.account.accountId === accountId && isDeepStrictEqual(o.stops.get(id), expected)
+        && live.account.accountId === accountId && sameScheduledStop(o.stops.get(id), expected)
         && !released && !changes; // 上面的宿主回调也可能同步重排或取消。
     };
     const current = () => matches(account.accountId);
@@ -202,13 +204,19 @@ export class ResetActions {
         },
       }),
       replace(next: StopInfo) {
-        const written = o.stops.setIfCurrent(id, next, () => {
+        const written = o.stops.writeIfCurrent(id, next, () => {
           if (!current()) return false;
-          expected = next;
+          notifying = next; // 只用于计数，不能在通知中把同值的另一笔写入认作自己。
           return true;
-        });
-        if (written) changes--; // 只消费自己的通知，监听器重入产生的写入仍使旧操作失效。
-        return written;
+        }, undefined, expected);
+        notifying = undefined;
+        if (!written) return false;
+        expected = written;
+        changes--; // 只消费自己的通知，监听器重入产生的写入仍使旧操作失效。
+        return true;
+      },
+      clear() {
+        if (current()) o.stops.clear(id, expected);
       },
       release() {
         if (!released) off();
@@ -228,6 +236,7 @@ export class ResetActions {
     const info = o.stops.get(id);
     if (info?.kind !== 'rate_limit' || info.state !== 'waiting' || o.isQuotaCompactActive(id)) return rejected(cannotSet);
     const { onReset: _old, onResetCompact: _target, error: _error, ...rest } = info;
+    let next: StopInfo;
     if (action === 'compact') {
       if (!isCompactTarget(compact)) return rejected(selectTarget);
       const binding = o.binding(id);
@@ -251,12 +260,12 @@ export class ResetActions {
       } finally {
         if (this.validating.get(id) === watch) this.cancelValidation(id);
       }
-      o.stops.set(id, { ...rest, onReset: action, onResetCompact: target });
+      next = { ...rest, onReset: action, onResetCompact: target };
     } else if (action === 'retry' || action === 'handoff' || action === 'switch') {
       this.cancelValidation(id);
-      o.stops.set(id, action === 'retry' ? rest : { ...rest, onReset: action });
+      next = action === 'retry' ? rest : { ...rest, onReset: action };
     } else return rejected('action 不合法');
-    return { ok: true };
+    return o.stops.setIfCurrent(id, next, undefined, undefined, info) ? { ok: true } : rejected(changed);
   }
 
   retryCancel(id: string) {
@@ -266,7 +275,9 @@ export class ResetActions {
     // 交接预撤排期后仍可取消。先撤旧占用，以免同步通知中启动的新校验被一起撤掉。
     this.running.get(id)?.release();
     this.cancelValidation(id);
-    if (info && (info.state !== 'stopped' || info.retryAt !== undefined)) o.stops.set(id, cancelled(info));
+    if (info && (info.state !== 'stopped' || info.retryAt !== undefined)) {
+      o.stops.setIfCurrent(id, cancelled(info), undefined, undefined, info);
+    }
   }
 
   async retryCompact(id: string, target: CompactTarget): Promise<Result> {
@@ -281,24 +292,24 @@ export class ResetActions {
     const entry = this.options.stops.pin(id);
     let work: Promise<Result>;
     try {
-      if (!due(expected, this.now())) return;
-      const planned = expected.kind === 'rate_limit' ? expected.onReset ?? 'retry' : 'retry';
+      // 旧入口可直传纯值，只在这里核值一次。时钟和宿主回调之后始终使用这次读取的身份。
+      const info = this.options.stops.get(id);
+      if (!info || !sameScheduledStop(info, expected) || !due(info, this.now())) return;
+      const planned = info.kind === 'rate_limit' ? info.onReset ?? 'retry' : 'retry';
       if (planned !== action) return;
-      work = this.run(id, expected, action, retry, undefined, entry.current);
+      work = this.run(id, info, action, retry, undefined, entry.current);
     } finally { entry.release(); }
     await work;
   }
 
-  private async run(id: string, expected: StopInfo, action: Action | 'retry', retry?: RetryInput,
+  private async run(id: string, info: StopInfo, action: Action | 'retry', retry?: RetryInput,
       manual?: { target: CompactTarget }, scheduled?: () => boolean): Promise<Result> {
     const o = this.options;
     if (this.running.has(id) || this.validating.has(id) || this.paused(id)
       || o.isQuotaCompactActive(id) || !o.idle(id)) return failure(busy);
-    if (manual && (expected.kind !== 'rate_limit' || expected.state !== 'waiting' || expected.quotaCompact)) {
+    if (manual && (info.kind !== 'rate_limit' || info.state !== 'waiting' || info.quotaCompact)) {
       return failure('只有等待额度重置的会话可以压缩后继续执行');
     }
-    const info = o.stops.get(id);
-    if (!info || !isDeepStrictEqual(info, expected)) return failure(changed);
     if (retry?.initial?.() === false) return failure(changed);
     const binding = o.binding(id);
     if (!binding) return failure('会话不存在');
@@ -320,7 +331,7 @@ export class ResetActions {
       if (status !== 'registered') return failure('会话引擎不可用');
       if (action === 'retry') {
         if (!retry?.cwd || (binding.cwd && retry.cwd !== binding.cwd) || !watch.current()) return failure(changed);
-        await o.retryOriginal(id, structuredClone(info), retry.cwd, watch.current, retry.initial);
+        await o.retryOriginal(id, copyScheduledStop(info), retry.cwd, watch.current, retry.initial);
         return { ok: true }; // 仅确认已委托，发送结果和回滚由 d1 处理。
       }
       if (action === 'handoff') return await this.handoff(id, info, binding, watch);
@@ -338,7 +349,7 @@ export class ResetActions {
       result = failure(manual ? selectTarget : '缺少压缩账号或模型');
     } else {
       if (!watch.current()) return failure(changed);
-      const request = manual ? { target: { account: target.account, model: target.model } } : { due: structuredClone(info) };
+      const request = manual ? { target: { account: target.account, model: target.model } } : { due: copyScheduledStop(info) };
       try { result = await this.options.compact(id, request, watch.current); }
       catch (error) { result = failure(error, '压缩失败'); }
     }
@@ -404,7 +415,7 @@ export class ResetActions {
       result = failure(error);
     }
     if (!result.ok) return fail(result.error);
-    if (watch.current()) o.stops.clear(id);
+    watch.clear();
     return result;
   }
 

@@ -771,7 +771,7 @@ it.each(['普通', 'switch', 'handoff', 'compact'] as const)('权威目录同轮
   });
   const erase = vi.spyOn(h.registry.store, 'deleteStop');
   await h.poll();
-  expect(erase.mock.calls).toEqual([['first']]);
+  expect(erase.mock.calls).toStrictEqual([['first', undefined]]);
   expect(h.stops.get('s')).toStrictEqual(info);
   expect(h.registry.peekLocal('s')).toBeUndefined();
   expect(h.accounts).not.toHaveBeenCalled();
@@ -831,16 +831,18 @@ it.each(['未装配目录', '权威目录'])('热点 SQL 对照 %s，同一在�
   expect(h.prompts).toEqual(['a']);
   const sql = vi.spyOn(h.registry.store as unknown as { sql(query: string): unknown }, 'sql');
   const samples: number[] = [];
+  const batchSql = "SELECT session_id,token FROM journal_identity WHERE kind='stop' AND session_id IN (SELECT value FROM json_each(?))";
   for (let i = 0; i < 3; i++) {
     h.stops.set('s', waiting);
     sql.mockClear();
     await h.poll();
     samples.push(sql.mock.calls.length);
+    expect(sql.mock.calls.filter(([query]) => query === batchSql)).toHaveLength(1);
     expect(h.stops.get('s')).toBeNull();
   }
   expect(h.prompts).toEqual(['a', 'a', 'a', 'a']);
   expect(h.onError).not.toHaveBeenCalled();
-  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 30 : 27));
+  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 31 : 28));
   console.info('hot SQL', mode, samples);
 });
 

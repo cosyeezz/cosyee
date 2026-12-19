@@ -3,6 +3,7 @@ import type { AccountRef, EngineQueueItem } from '@cosyee/shared';
 import { EngineFault } from '../contract.js';
 import { isSessionIdleForRetry } from '../consumers/idle.js';
 import type { MainSession, MainSessions } from '../consumers/main.js';
+import { matchesStoredStop } from '../consumers/stops.js';
 import { Session } from '../runtime/session.js';
 import type { MainRuntimeOptions } from './mainRuntime.js';
 
@@ -123,7 +124,7 @@ export class RecoveredQueue {
       // 只在这次接管的副本里排除队列本身。轮询、手动重试仍看完整的空闲条件。
       const idle = main.retryIdle();
       if (!isSessionIdleForRetry(id, { ...idle, state: { ...session.current, queue: [] } })) return;
-      if (!isDeepStrictEqual(registry.store.readStop(id) ?? null, stop)) return;
+      if (!matchesStoredStop(registry.store, id, stop)) return;
       const saved = registry.store.get(id);
       if (saved && saved.kind === record.kind && !saved.requests?.length && saved.createdAt === record.createdAt
         && saved.cwd === record.cwd && saved.model === model && isDeepStrictEqual(saved.account, record.account)) return saved;

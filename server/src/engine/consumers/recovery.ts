@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { StopInfo } from '@cosyee/shared';
 import type { Session } from '../runtime/session.js';
 import type { RecordData, Store } from '../runtime/store.js';
-import type { StopStore } from './stops.js';
+import { sameScheduledStop, type StopStore } from './stops.js';
 
 export const RESUME_STAGGER_MS = 1_000;
 
@@ -74,21 +75,33 @@ export class Recovery {
 
   constructor(private readonly options: RecoveryOptions) {}
 
-  private reserved(id: string, stop = this.options.stops.get(id)) {
-    return stop?.state === 'waiting' || stop?.state === 'retrying' || stop?.state === 'compacting' || !!stop?.quotaCompact;
+  private reserved(stop: StopInfo) {
+    return stop.state === 'waiting' || stop.state === 'retrying' || stop.state === 'compacting' || !!stop.quotaCompact;
+  }
+
+  private finishReserved(id: string, turnId: string, expected: StopInfo) {
+    const { store, stops } = this.options;
+    let finished = false;
+    store.transaction(() => {
+      if (!sameScheduledStop(stops.get(id), expected) || !store.hasInflight(id, turnId)) return;
+      store.finishInflight(id, turnId);
+      finished = true;
+    });
+    return finished;
   }
 
   start() {
     if (this.started || this.disposed) return;
     this.started = true;
     const { store, stops, schedule, staggerMs = RESUME_STAGGER_MS } = this.options;
-    const reserved: [string, string][] = [];
+    const reserved: [string, string, StopInfo][] = [];
     let index = 0;
     for (const { sessionId: id, turnId, tool } of store.inflight()) {
       const record = store.get(id);
       if (!record || record.kind !== 'chat' || record.requests?.length) continue;
-      if (this.reserved(id)) {
-        reserved.push([id, turnId]);
+      const previous = stops.get(id);
+      if (previous && this.reserved(previous)) {
+        reserved.push([id, turnId, previous]);
         continue;
       }
       const job: { cancel?: () => void } = {};
@@ -96,17 +109,19 @@ export class Recovery {
       job.cancel = schedule(id, index++ * staggerMs, async () => {
         if (this.jobs.get(id) !== job) return;
         job.cancel = undefined;
-        const work = this.recover(id, turnId, tool);
+        const work = this.recover(id, turnId, tool, previous);
         this.running.add(work);
         try { await work; } finally { this.running.delete(work); this.jobs.delete(id); }
       });
     }
     // 等 SQLite 游标关闭再消费已交给轮询/压缩的旧标记，取消重试后不能在下次启动误续跑。
-    for (const [id, turnId] of reserved) {
-      store.finishInflight(id, turnId);
-      this.options.markUnread(id);
+    for (const [id, turnId, previous] of reserved) {
+      if (this.finishReserved(id, turnId, previous)) this.options.markUnread(id);
     }
-    for (const id of store.orphanStops()) stops.clear(id);
+    for (const id of store.orphanStops()) {
+      const previous = stops.get(id);
+      if (previous && !store.get(id)) stops.clear(id, previous);
+    }
   }
 
   /** 同 id 重建甚至可能复用原回合标识。已开始的投递仍由 running 等待。 */
@@ -116,30 +131,32 @@ export class Recovery {
     job?.cancel?.();
   }
 
-  private async recover(id: string, turnId: string, tool: boolean) {
+  private async recover(id: string, turnId: string, tool: boolean, previous: StopInfo | null) {
     const { store, stops, canResume, resume, onError, now = Date.now } = this.options;
     if (this.disposed) return;
-    const previous = stops.get(id);
     let changes = 0;
+    const active = () => !this.disposed && this.jobs.has(id);
     const allowed = () => {
-      if (this.disposed || !this.jobs.has(id)) return false;
+      if (!active()) return false;
       const stop = stops.get(id);
-      if (!this.reserved(id, stop)) return !changes && isDeepStrictEqual(stop, previous);
-      store.finishInflight(id, turnId);
+      if (!stop || !this.reserved(stop)) return !changes && sameScheduledStop(stop, previous);
+      this.finishReserved(id, turnId, stop);
       return false;
     };
     const current = () => {
-      if (!allowed() || !store.hasInflight(id, turnId)) return;
+      if (!store.hasInflight(id, turnId)) return;
       const record = store.get(id);
       if (record?.kind === 'chat' && !record.requests?.length) return record;
     };
+    if (!allowed()) return;
     const record = current();
     if (!record) return;
-    const same = () => {
+    const sameRecord = () => {
       const live = current();
       return live && live.createdAt === record.createdAt && live.cwd === record.cwd
         && isDeepStrictEqual(live.account, record.account);
     };
+    const same = () => allowed() && sameRecord();
     const off = stops.onChange(() => { changes++; }, id);
     try {
       try {
@@ -156,10 +173,11 @@ export class Recovery {
         } catch { /* 上报失败不影响原有中断回退。 */ }
       }
       // 上报可重入。新回合、待答、接管的排期和同值重写都不能被旧失败覆盖。
-      if (!same()) return;
-      stops.set(id, { kind: 'interrupted', state: 'stopped', reason: '服务重启，这一轮没有执行完',
-        attempts: 0, at: now() }, turnId);
-      if (changes === 1 && this.jobs.has(id) && !this.disposed) this.options.markUnread(id);
+      if (!allowed()) return;
+      // 时钟也可重入。只在旧停止记录的条件写成功时，同事务消费这一轮的中断标记。
+      const written = stops.writeIfCurrent(id, { kind: 'interrupted', state: 'stopped', reason: '服务重启，这一轮没有执行完',
+        attempts: 0, at: now() }, () => active() && !changes && !!sameRecord(), turnId, previous);
+      if (written && changes === 1 && active() && sameScheduledStop(stops.get(id), written)) this.options.markUnread(id);
     } finally { off(); }
   }
 

@@ -31,6 +31,42 @@ interface Frame {
 
 type Turn = NonNullable<HistoryPage['turns']>[number];
 
+export type OperationIdentity = Readonly<{ kind: 'stop' | 'quota'; sessionId: string; token: string | null }>;
+
+const stopToken = "(SELECT token FROM journal_identity WHERE kind='stop' AND session_id=stops.session_id)";
+const quotaToken = "(SELECT token FROM journal_identity WHERE kind='quota' AND session_id=quota_journals.s)";
+
+function identity(kind: OperationIdentity['kind'], sessionId: string, token: unknown, legacy = false): OperationIdentity {
+  if (typeof token === 'string' || (legacy && token === null)) return { kind, sessionId, token };
+  throw fault('INTERNAL', '日志操作身份无效');
+}
+
+function matches(expected: OperationIdentity | undefined, kind: OperationIdentity['kind'], s: string): expected is OperationIdentity {
+  return expected?.kind === kind && expected.sessionId === s
+    && (expected.token === null || typeof expected.token === 'string');
+}
+
+// 旧程序的同值写也要换代。UPSERT 已有行只走 UPDATE 轮换，RETURNING 在 AFTER 触发器之前取值。
+function identityTriggers(kind: OperationIdentity['kind']) {
+  const table = kind === 'stop' ? 'stops' : 'quota_journals';
+  const key = kind === 'stop' ? 'session_id' : 's';
+  const rotate = `INSERT INTO journal_identity(kind,session_id,token) VALUES('${kind}',NEW.${key},
+        lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)),2)
+          || '-' || substr('89ab',1+(random() & 3),1) || substr(hex(randomblob(2)),2) || '-' || hex(randomblob(6))))
+        ON CONFLICT(kind,session_id) DO UPDATE SET token=excluded.token;`;
+  const remove = `DELETE FROM journal_identity WHERE kind='${kind}' AND session_id=OLD.${key}`;
+  return `
+    CREATE TRIGGER IF NOT EXISTS ${kind}_identity_insert BEFORE INSERT ON ${table}
+    WHEN NOT EXISTS (SELECT 1 FROM ${table} WHERE ${key}=NEW.${key})
+    BEGIN ${rotate} END;
+    CREATE TRIGGER IF NOT EXISTS ${kind}_identity_update BEFORE UPDATE ON ${table} BEGIN
+      ${remove} AND OLD.${key} IS NOT NEW.${key};
+      ${rotate}
+    END;
+    CREATE TRIGGER IF NOT EXISTS ${kind}_identity_delete AFTER DELETE ON ${table}
+    BEGIN ${remove}; END;`;
+}
+
 export class Store {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
@@ -57,6 +93,15 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usages(s TEXT, id TEXT, t TEXT, data TEXT, PRIMARY KEY(s,id));
       CREATE INDEX IF NOT EXISTS turn_usages ON usages(s,t);
     `);
+    // 不扩旧表，也不回填：旧行的空身份只能匹配到它第一次被改写或删除为止。
+    this.transaction(() => this.db.exec(`
+      CREATE TABLE IF NOT EXISTS journal_identity(
+        kind TEXT NOT NULL CHECK(kind IN ('stop','quota')), session_id TEXT NOT NULL, token TEXT NOT NULL,
+        PRIMARY KEY(kind,session_id)
+      ) WITHOUT ROWID;
+      ${identityTriggers('stop')}
+      ${identityTriggers('quota')}
+    `));
     // 老库只在建表时按 ordered_turns 取每个会话的最后一轮。旧的 interrupted 无法区分用户中断。
     if (!this.sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inflight'").get()) {
       this.transaction(() => this.db.exec(`
@@ -79,9 +124,13 @@ export class Store {
   }
 
   transaction<T>(work: () => T): T {
+    return this.runTransaction(work, 'BEGIN IMMEDIATE');
+  }
+
+  private runTransaction<T>(work: () => T, begin: 'BEGIN IMMEDIATE' | 'BEGIN DEFERRED'): T {
     const savepoint = `runtime_sp_${this.depth}`;
     const root = this.depth === 0;
-    this.db.exec(root ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`);
+    this.db.exec(root ? begin : `SAVEPOINT ${savepoint}`);
     this.depth++;
     try {
       const result = work();
@@ -125,21 +174,66 @@ export class Store {
     });
   }
 
+  readStopRow(s: string): { data: unknown; identity: OperationIdentity } | undefined {
+    const row = this.sql(`SELECT data,${stopToken} AS token FROM stops WHERE session_id=?`).get(s);
+    return row && { data: JSON.parse(String(row.data)), identity: identity('stop', s, row.token, true) };
+  }
   readStop(s: string): unknown {
-    const row = this.sql('SELECT data FROM stops WHERE session_id=?').get(s);
-    return row && JSON.parse(String(row.data));
+    return this.readStopRow(s)?.data;
   }
-  writeStop(s: string, data: unknown, updatedAt: number) {
-    this.sql(`INSERT INTO stops VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET
-      data=excluded.data, updated_at=excluded.updated_at`).run(s, JSON.stringify(data), updatedAt);
+  writeStop(s: string, data: unknown, updatedAt: number, expected?: OperationIdentity | null): OperationIdentity | false {
+    if (expected != null && !matches(expected, 'stop', s)) return false;
+    const value = JSON.stringify(data);
+    const row = expected === undefined
+      ? this.sql(`INSERT INTO stops(session_id,data,updated_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET
+          data=excluded.data, updated_at=excluded.updated_at RETURNING ${stopToken} AS token`).get(s, value, updatedAt)
+      : expected === null
+        ? this.sql(`INSERT INTO stops(session_id,data,updated_at) SELECT ?,?,?
+            WHERE NOT EXISTS (SELECT 1 FROM stops WHERE session_id=?) RETURNING ${stopToken} AS token`)
+          .get(s, value, updatedAt, s)
+        : this.sql(`UPDATE stops SET data=?,updated_at=? WHERE session_id=? AND ${stopToken} IS ?
+            RETURNING ${stopToken} AS token`).get(value, updatedAt, s, expected.token);
+    return row ? identity('stop', s, row.token) : false;
   }
-  deleteStop(s: string) {
-    return this.sql('DELETE FROM stops WHERE session_id=?').run(s).changes > 0;
+  deleteStop(s: string, expected?: OperationIdentity): boolean {
+    if (expected === undefined) return this.sql('DELETE FROM stops WHERE session_id=?').run(s).changes > 0;
+    return matches(expected, 'stop', s) && this.sql(`DELETE FROM stops WHERE session_id=? AND ${stopToken} IS ?`)
+      .run(s, expected.token).changes > 0;
+  }
+  *stopRows(): Iterable<{ sessionId: string; data: unknown; identity: OperationIdentity }> {
+    for (const row of this.sql(`SELECT session_id,data,${stopToken} AS token FROM stops`).iterate()) {
+      const sessionId = String(row.session_id);
+      yield { sessionId, data: JSON.parse(String(row.data)), identity: identity('stop', sessionId, row.token, true) };
+    }
   }
   *stops() {
     for (const row of this.sql('SELECT session_id,data FROM stops').iterate()) {
-      yield { sessionId: String(row.session_id), data: JSON.parse(String(row.data)) as unknown };
+      const sessionId = String(row.session_id);
+      const data: unknown = JSON.parse(String(row.data));
+      yield { sessionId, data };
     }
+  }
+  // 只在同一读快照内清洗和筛选。整轮身份取齐后才交给轮询器，不能逐项重读。
+  readDueStops(now: number, select: (data: unknown, now: number) => import('@cosyee/shared').StopInfo | null) {
+    const read = () => {
+      const entries: { sessionId: string; info: import('@cosyee/shared').StopInfo }[] = [];
+      for (const { sessionId, data } of this.stops()) {
+        const info = select(data, now);
+        if (info) entries.push({ sessionId, info });
+      }
+      const byId = new Map<string, OperationIdentity>();
+      if (entries.length) {
+        const ids = entries.map(entry => entry.sessionId);
+        const rows = this.sql("SELECT session_id,token FROM journal_identity WHERE kind='stop' AND session_id IN (SELECT value FROM json_each(?))")
+          .all(JSON.stringify(ids));
+        for (const row of rows) {
+          const sessionId = String(row.session_id);
+          byId.set(sessionId, identity('stop', sessionId, row.token));
+        }
+      }
+      return { entries, byId };
+    };
+    return this.depth ? read() : this.runTransaction(read, 'BEGIN DEFERRED');
   }
   orphanStops() {
     return this.sql('SELECT session_id FROM stops WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=session_id)')
@@ -147,42 +241,72 @@ export class Store {
   }
 
   // 宿主核对真实会话实例后同步调用。只保存已去除凭据的原文，不投影到 stop 或会话信息。
-  readQuotaState(s: string) {
-    const row = this.sql('SELECT data,quarantine FROM quota_journals WHERE s=?').get(s);
+  readQuotaRow(s: string): { value?: string; quarantine?: string; identity: OperationIdentity } | undefined {
+    const row = this.sql(`SELECT data,quarantine,${quotaToken} AS token FROM quota_journals WHERE s=?`).get(s);
     if (!row) return;
     if ((row.data !== null && typeof row.data !== 'string')
         || (row.quarantine !== null && typeof row.quarantine !== 'string')) {
       throw fault('INTERNAL', '额度压缩日志存储类型无效');
     }
-    return { value: row.data ?? undefined, quarantine: row.quarantine ?? undefined };
+    const state: { value?: string; quarantine?: string; identity: OperationIdentity } = {
+      identity: identity('quota', s, row.token, true),
+    };
+    if (row.data !== null) state.value = row.data;
+    if (row.quarantine !== null) state.quarantine = row.quarantine;
+    return state;
+  }
+  readQuotaState(s: string) {
+    const row = this.readQuotaRow(s);
+    return row && { value: row.value, quarantine: row.quarantine };
   }
   *quotaSessions() {
     for (const row of this.sql('SELECT s FROM quota_journals ORDER BY s').iterate()) yield String(row.s);
   }
-  writeQuotaJournal(s: string, value: string) {
-    // 隔离期间换了原件，旧的修复确认也随之失效。
-    const result = this.sql(`INSERT INTO quota_journals(s,data) SELECT id,? FROM sessions WHERE id=?
-      ON CONFLICT(s) DO UPDATE SET data=excluded.data,
-        quarantine=CASE WHEN quarantine IS NOT NULL THEN ? END`).run(value, s, randomUUID());
-    if (!result.changes) throw fault('SESSION_NOT_FOUND', '找不到持久会话');
+  writeQuotaJournal(s: string, value: string, expected?: OperationIdentity | null): OperationIdentity | false {
+    return this.putQuota(s, 'data', value, expected);
   }
-  clearQuotaJournal(s: string, expected: string) {
+  quarantineQuotaSession(s: string, expected?: OperationIdentity | null): OperationIdentity | false {
+    return this.putQuota(s, 'quarantine', randomUUID(), expected);
+  }
+  private putQuota(s: string, field: 'data' | 'quarantine', value: string,
+      expected: OperationIdentity | null | undefined): OperationIdentity | false {
+    if (expected != null && !matches(expected, 'quota', s)) return false;
+    const put = (): OperationIdentity | false => {
+      const insert = `INSERT INTO quota_journals(s,${field}) SELECT id,? FROM sessions WHERE id=?`;
+      // 隔离期间换了原件，旧的修复确认也随之失效。标记和操作身份分别生成。
+      const reset = field === 'data' ? ', quarantine=CASE WHEN quarantine IS NOT NULL THEN ? END' : '';
+      const mark = field === 'data' && expected !== null ? [randomUUID()] : [];
+      const row = expected === undefined
+        ? this.sql(`${insert} ON CONFLICT(s) DO UPDATE SET ${field}=excluded.${field}${reset}
+            RETURNING ${quotaToken} AS token`).get(value, s, ...mark)
+        : expected === null
+          ? this.sql(`${insert} AND NOT EXISTS (SELECT 1 FROM quota_journals WHERE s=sessions.id)
+              RETURNING ${quotaToken} AS token`).get(value, s)
+          : this.sql(`UPDATE quota_journals SET ${field}=?${reset} WHERE s=? AND ${quotaToken} IS ?
+              AND EXISTS (SELECT 1 FROM sessions WHERE id=quota_journals.s) RETURNING ${quotaToken} AS token`)
+            .get(value, ...mark, s, expected.token);
+      if (row) return identity('quota', s, row.token);
+      if (expected === undefined || !this.sql('SELECT 1 FROM sessions WHERE id=?').get(s)) {
+        throw fault('SESSION_NOT_FOUND', '找不到持久会话');
+      }
+      return false;
+    };
+    // 仅条件写未命中时需要区分会话消失与身份过期，在同一写锁内判断。
+    return expected !== undefined && this.depth === 0 ? this.transaction(put) : put();
+  }
+  clearQuotaJournal(s: string, expectedValue: string, expected: OperationIdentity | undefined): boolean {
+    if (!matches(expected, 'quota', s)) return false;
     return this.transaction(() => {
-      if (this.sql('DELETE FROM quota_journals WHERE s=? AND data=? AND quarantine IS NULL')
-        .run(s, expected).changes) return true;
-      return this.sql('UPDATE quota_journals SET data=NULL WHERE s=? AND data=? AND quarantine IS NOT NULL')
-        .run(s, expected).changes > 0;
+      if (this.sql(`DELETE FROM quota_journals WHERE s=? AND data=? AND quarantine IS NULL AND ${quotaToken} IS ?`)
+        .run(s, expectedValue, expected.token).changes) return true;
+      return this.sql(`UPDATE quota_journals SET data=NULL WHERE s=? AND data=? AND quarantine IS NOT NULL
+        AND ${quotaToken} IS ?`).run(s, expectedValue, expected.token).changes > 0;
     });
   }
-  quarantineQuotaSession(s: string) {
-    const result = this.sql(`INSERT INTO quota_journals(s,quarantine) SELECT id,? FROM sessions WHERE id=?
-      ON CONFLICT(s) DO UPDATE SET quarantine=excluded.quarantine`).run(randomUUID(), s);
-    if (!result.changes) throw fault('SESSION_NOT_FOUND', '找不到持久会话');
-  }
   // 仅在宿主验证修复并清掉对应原件后，用本次隔离标记解除。
-  releaseQuotaQuarantine(s: string, expected: string) {
-    return this.sql('DELETE FROM quota_journals WHERE s=? AND quarantine=? AND data IS NULL')
-      .run(s, expected).changes > 0;
+  releaseQuotaQuarantine(s: string, expectedMark: string, expected: OperationIdentity | undefined): boolean {
+    return matches(expected, 'quota', s) && this.sql(`DELETE FROM quota_journals WHERE s=? AND quarantine=?
+      AND data IS NULL AND ${quotaToken} IS ?`).run(s, expectedMark, expected.token).changes > 0;
   }
 
   // 开轮和交付回执共用事务。宿主停机中断时保留这一行，下一轮覆盖，不随 fork 复制。
@@ -207,7 +331,7 @@ export class Store {
       .map((row) => JSON.parse(String(row.item)));
   }
   enqueue(s: string, item: EngineQueueItem) {
-    this.sql('INSERT INTO inputs VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
+    this.sql('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
   }
   updatePending(s: string, expected: EngineQueueItem, next: EngineQueueItem): boolean {
     if (expected.messageId !== next.messageId) return false;

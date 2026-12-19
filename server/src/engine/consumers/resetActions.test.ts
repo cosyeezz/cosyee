@@ -701,6 +701,16 @@ it('复核晚到目录成功和同步校验期间的重写，均不撤掉新排�
   stops.set('s', info);
   o.validateChoice.mockImplementationOnce(() => { stops.set('s', next); return ok; });
   await actions.onReset.handoff('s', info);
+  // 同值写回后旧快照已过期，只有当前快照能进入校验。
+  expect(o.validateChoice).not.toHaveBeenCalled();
+  expect(o.handoffSession).not.toHaveBeenCalled();
+  const current = stops.get('s')!;
+  expect(current).toStrictEqual({ ...next, retryAt: 100 });
+  const rewrite = vi.spyOn(stops, 'set');
+  await actions.onReset.handoff('s', current);
+  expect(o.validateChoice.mock.results[0]?.value).toBe(ok);
+  expect(rewrite).toHaveBeenCalledTimes(1);
+  expect(rewrite.mock.calls[0]).toStrictEqual(['s', next]);
   expect(o.handoffSession).not.toHaveBeenCalled();
   expect(stops.get('s')).toStrictEqual(next);
 });
@@ -924,13 +934,17 @@ it('压缩前复核绑定解析中的写入，空失败结果按旧文案显示'
 
 it('清计划在交给 StopStore 之前就移除旧压缩目标，不能依赖存储过滤误写', async () => {
   const { actions, stops } = setup();
-  const write = vi.spyOn(stops, 'set');
+  const write = vi.spyOn(stops, 'setIfCurrent');
   for (const action of ['retry', 'handoff', 'switch', 'cancel'] as const) {
     stops.set('s', compact({ error: '旧失败' }));
     write.mockClear();
+    const previous = stops.get('s');
     if (action === 'cancel') actions.retryCancel('s');
     else expect(await actions.setStopOnReset('s', action)).toEqual(ok);
     expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]).toStrictEqual(['s', stops.get('s'), undefined, undefined, previous]);
+    expect(write.mock.results[0].type).toBe('return');
+    expect(write.mock.results[0].value).toBe(true);
     expect(write.mock.calls[0][1]).not.toHaveProperty('onResetCompact');
     expect(write.mock.calls[0][1]).toStrictEqual(stops.get('s'));
   }

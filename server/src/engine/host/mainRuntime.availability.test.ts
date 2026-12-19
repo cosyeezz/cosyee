@@ -559,7 +559,7 @@ it('文件库万条未到期只扫描一次，混入五条到期也只点读和�
   await h.runtime.start();
   const sql = h.store['sql'].bind(h.store);
   const queries = vi.spyOn(h.store as unknown as { sql: typeof sql }, 'sql');
-  const records = vi.spyOn(h.store, 'get'), stops = vi.spyOn(h.store, 'readStop');
+  const records = vi.spyOn(h.store, 'get'), stops = vi.spyOn(h.store, 'readStopRow');
   const scan = vi.spyOn(h.store, 'stops');
   const handles = vi.spyOn(h.registry, 'localSession');
   const listeners = h.registry['listeners'].size;
@@ -576,6 +576,8 @@ it('文件库万条未到期只扫描一次，混入五条到期也只点读和�
   queries.mockClear();
   await h.poll();
   expect(scan).toHaveBeenCalledTimes(2);
+  const batch = "SELECT session_id,token FROM journal_identity WHERE kind='stop' AND session_id IN (SELECT value FROM json_each(?))";
+  expect(queries.mock.calls.filter(([query]) => query === batch)).toStrictEqual([[batch]]);
   expect(new Set(records.mock.calls.map(([id]) => id))).toEqual(new Set(due));
   expect(new Set(stops.mock.calls.map(([id]) => id))).toEqual(new Set(due));
   expect(handles.mock.calls.map(([id]) => id)).toEqual(due);

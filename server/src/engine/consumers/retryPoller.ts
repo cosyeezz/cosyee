@@ -1,7 +1,7 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { StopInfo, StopResetAction } from '@cosyee/shared';
 import type { Scheduler } from '../../scheduler/index.js';
 import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
+import { copyScheduledStop, due, sameScheduledStop } from './stops.js';
 
 const JOB_ID = 'engine.retryPoll';
 type Reset = Exclude<StopResetAction, 'retry'>;
@@ -18,9 +18,10 @@ export interface RetryPollerOptions {
   retryPollMs?: number;
   now?: () => number;
   stops: {
-    list(): Iterable<{ sessionId: string; stop: StopInfo }>;
+    list(now?: number): Iterable<{ sessionId: string; stop: StopInfo }>;
     get(sessionId: string): StopInfo | null | undefined;
     set(sessionId: string, stop: StopInfo, current?: () => boolean): void;
+    setScheduled?(sessionId: string, next: StopInfo, current: (() => boolean) | undefined, expected: StopInfo): void;
     pin?(sessionId: string): Schedule;
   };
   shuttingDown(): boolean;
@@ -41,13 +42,6 @@ export interface RetryPollerOptions {
   track?(work: Promise<void>): Promise<void>;
 }
 
-function due(stop: StopInfo, now: number) {
-  if (stop.state !== 'waiting' || typeof stop.retryAt !== 'number'
-    || !Number.isFinite(stop.retryAt) || stop.retryAt > now) return false;
-  // 已到期的动作失败后等待用户重新选择，失败时尚未到期的原排期仍有效。
-  if (stop.error && stop.retryAt <= stop.at) return false;
-  return true;
-}
 
 export class RetryPoller {
   private readonly retrying = new Set<string>();
@@ -98,9 +92,9 @@ export class RetryPoller {
       const now = this.now();
       // 在首个会话回调前固定整轮到期项。前一项的同步通知也可能重排后一项。
       const { stops } = this.options;
-      for (const { sessionId: id, stop } of stops.list()) {
+      for (const { sessionId: id, stop } of stops.list(now)) {
         if (!due(stop, now) || this.pending.has(id) || this.retrying.has(id)) continue;
-        this.pending.set(id, { stop: structuredClone(stop), schedule: stops.pin?.(id) });
+        this.pending.set(id, { stop: copyScheduledStop(stop), schedule: stops.pin?.(id) });
       }
       for (const [id, { stop, schedule }] of this.pending) {
         if (this.paused()) return;
@@ -123,7 +117,7 @@ export class RetryPoller {
     let capture: RetryCapture | undefined;
     this.retrying.add(id);
     try {
-      if (!this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected) || scheduled?.() === false) return;
+      if (!this.idle(id) || !sameScheduledStop(o.stops.get(id), expected) || scheduled?.() === false) return;
       if (action && action !== 'retry') {
         await o.onReset[action](id, expected);
         return;
@@ -145,12 +139,13 @@ export class RetryPoller {
         if (unavailable) return await unavailable;
       }
       // 查目录期间可能已经取消、重新排期或启动了新回合，包括同为 waiting 的新记录。
-      if (this.paused() || !this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)
+      if (this.paused() || !this.idle(id) || !sameScheduledStop(o.stops.get(id), expected)
         || current?.() === false || scheduled?.() === false) return;
       if (!cwd) {
         const { kind, reason, attempts } = expected;
         const next: StopInfo = { kind, reason, attempts, state: 'gave_up', at: this.now() };
-        if (scheduled) o.stops.set(id, next, scheduled);
+        if (o.stops.setScheduled) o.stops.setScheduled(id, next, scheduled, expected);
+        else if (scheduled) o.stops.set(id, next, scheduled);
         else o.stops.set(id, next);
         return;
       }

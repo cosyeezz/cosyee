@@ -9,7 +9,7 @@ import { MainSessions, type MainOptions } from '../consumers/main.js';
 import { Recovery, RecoveryChecks, type RecoveryOptions } from '../consumers/recovery.js';
 import { ResetActions } from '../consumers/resetActions.js';
 import { RetryPoller, type RetryPollerOptions } from '../consumers/retryPoller.js';
-import { StopStore } from '../consumers/stops.js';
+import { sameScheduledStop, StopStore } from '../consumers/stops.js';
 import type { RuntimeRegistry } from '../runtime/index.js';
 import { Session } from '../runtime/session.js';
 import { engineStatus, type MainRetryActions } from './engineAvailability.js';
@@ -212,7 +212,7 @@ export class MainRuntime {
     const registered = () => !retryActions || engineStatus(retryActions.directory(), record.account.type) === 'registered';
     // d2 的 watch 已包含同一个 initial 和完整停止记录。未接入时仍由 d1 直接复核。
     const current = () => !this.paused(id) && registered() && (beforeRetrying
-      ? beforeRetrying() : bound() && scheduled?.() !== false && isDeepStrictEqual(this.stops.get(id), expected));
+      ? beforeRetrying() : bound() && scheduled?.() !== false && sameScheduledStop(this.stops.get(id), expected));
     const main = await this.checks.after(session
       ? this.mains.resume(id, record.account, binding => binding.session === session && current())
       : this.mains.resumeCold(record.account, () => {
@@ -227,7 +227,7 @@ export class MainRuntime {
         }));
     // 账号校验期间可能改期、取消、删会话，或已经开完另一轮。retry 同步复核全部空闲条件再写 retrying。
     if (!main || main.session !== session || !current()) return;
-    if (!retryActions) return main.retry(true, bound, scheduled);
+    if (!retryActions) return main.retry(true, bound, scheduled, expected);
     // 写 retrying 后 beforeRetrying 必然失效。目录异常先让发送方按未投递回滚，再交给轮询上报。
     let failure: { error: unknown } | undefined;
     const sent = await main.retry(true, () => {
@@ -235,7 +235,7 @@ export class MainRuntime {
       try { if (!registered()) return false; }
       catch (error) { failure = { error }; return false; }
       return bound();
-    });
+    }, scheduled, expected);
     if (failure) throw failure.error;
     return sent;
   }
@@ -288,12 +288,15 @@ export class MainRuntime {
       }),
       track: work => this.track(work),
       stops: {
-        *list() {
-          for (const { sessionId, info } of stops.list()) yield { sessionId, stop: info };
+        *list(now?: number) {
+          const entries = now === undefined ? stops.list() : stops.listDue(now);
+          for (const { sessionId, info } of entries) yield { sessionId, stop: info };
         },
         get: id => this.localRecord(id) ? stops.get(id) : null,
         pin: id => stops.pin(id),
         set: (id, stop, current) => stops.setIfCurrent(id, stop, () => !this.paused(id) && current?.() !== false),
+        setScheduled: (id, stop, current, expected) => stops.setIfCurrent(id, stop,
+          () => !this.paused(id) && current?.() !== false, undefined, expected),
       },
       shuttingDown: () => this.closing || o.shuttingDown(),
       draining: id => o.draining(id), holding: id => o.holding(id),

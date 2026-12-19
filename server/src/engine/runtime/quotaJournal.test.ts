@@ -67,10 +67,10 @@ it('旧库补表不改历史、会话和旧 stop，重开保留原件、单独�
     expect(store.readQuotaState('s')).toStrictEqual({ value: original, quarantine: undefined });
     expect(store.readQuotaState('only')).toStrictEqual({ value: undefined, quarantine: mark });
     expect(store.readQuotaState('bad')).toEqual({ value: '{"truncated":', quarantine: expect.any(String) });
-    expect(store.clearQuotaJournal('bad', '{}')).toBe(false);
-    expect(store.releaseQuotaQuarantine('s', mark)).toBe(false);
-    expect(store.releaseQuotaQuarantine('only', mark)).toBe(true);
-    expect(store.clearQuotaJournal('s', original)).toBe(true);
+    expect(store.clearQuotaJournal('bad', '{}', store.readQuotaRow('bad')!.identity)).toBe(false);
+    expect(store.releaseQuotaQuarantine('s', mark, store.readQuotaRow('s')!.identity)).toBe(false);
+    expect(store.releaseQuotaQuarantine('only', mark, store.readQuotaRow('only')!.identity)).toBe(true);
+    expect(store.clearQuotaJournal('s', original, store.readQuotaRow('s')!.identity)).toBe(true);
   }, file);
   usingStore(store => {
     expect([...store.quotaSessions()]).toEqual(['bad']);
@@ -97,16 +97,18 @@ it('同键重复写读仅一行，清理精确比较全文，旧回调不删新�
     store.writeQuotaJournal(sessionId, original);
     store.writeQuotaJournal(sessionId, original);
     expect(store.readQuotaState(sessionId)?.value).toBe(original);
-    expect(store.clearQuotaJournal(sessionId, original.trim())).toBe(false);
+    expect(store.clearQuotaJournal(sessionId, original.trim(), store.readQuotaRow(sessionId)!.identity)).toBe(false);
   }
   expect([...store.quotaSessions()]).toEqual(['other', 's']);
+  const originalIdentity = store.readQuotaRow('s')!.identity;
   store.writeQuotaJournal('s', next);
-  expect(store.clearQuotaJournal('s', original)).toBe(false);
+  expect(store.clearQuotaJournal('s', original, originalIdentity)).toBe(false);
   expect(store.readQuotaState('s')?.value).toBe(next);
   expect(store.readQuotaState('other')?.value).toBe(original);
+  const nextIdentity = store.readQuotaRow('s')!.identity;
   store.writeQuotaJournal('other', next);
-  expect(store.clearQuotaJournal('s', next)).toBe(true);
-  expect(store.clearQuotaJournal('s', next)).toBe(false);
+  expect(store.clearQuotaJournal('s', next, nextIdentity)).toBe(true);
+  expect(store.clearQuotaJournal('s', next, nextIdentity)).toBe(false);
   expect(store.readQuotaState('s')).toBeUndefined();
   expect(store.readQuotaState('other')?.value).toBe(next);
   expect([...store.quotaSessions()]).toEqual(['other']);
@@ -120,20 +122,22 @@ it('清原件不能解隔离，重新隔离或隔离中再写使旧修复确认�
   store.quarantineQuotaSession('s');
   const second = store.readQuotaState('s')!.quarantine!;
   expect(second).not.toBe(first);
-  expect(store.releaseQuotaQuarantine('s', first)).toBe(false);
+  expect(store.releaseQuotaQuarantine('s', first, store.readQuotaRow('s')!.identity)).toBe(false);
   store.writeQuotaJournal('s', original);
   store.writeQuotaJournal('s', next);
   const latest = store.readQuotaState('s')!.quarantine!;
+  const latestIdentity = store.readQuotaRow('s')!.identity;
   expect(latest).toBeTruthy();
   expect(latest).not.toBe(second);
-  expect(store.releaseQuotaQuarantine('s', latest)).toBe(false);
-  expect(store.clearQuotaJournal('s', original)).toBe(false);
+  expect(store.releaseQuotaQuarantine('s', latest, latestIdentity)).toBe(false);
+  expect(store.clearQuotaJournal('s', original, latestIdentity)).toBe(false);
   expect(store.readQuotaState('s')).toEqual({ value: next, quarantine: latest });
-  expect(store.clearQuotaJournal('s', next)).toBe(true);
+  expect(store.clearQuotaJournal('s', next, latestIdentity)).toBe(true);
   expect(store.readQuotaState('s')).toStrictEqual({ value: undefined, quarantine: latest });
-  expect(store.releaseQuotaQuarantine('s', second)).toBe(false);
-  expect(store.releaseQuotaQuarantine('s', latest)).toBe(true);
-  expect(store.releaseQuotaQuarantine('s', latest)).toBe(false);
+  const clearedIdentity = store.readQuotaRow('s')!.identity;
+  expect(store.releaseQuotaQuarantine('s', second, clearedIdentity)).toBe(false);
+  expect(store.releaseQuotaQuarantine('s', latest, clearedIdentity)).toBe(true);
+  expect(store.releaseQuotaQuarantine('s', latest, clearedIdentity)).toBe(false);
   expect([...store.quotaSessions()]).toEqual([]);
 }));
 
@@ -150,10 +154,11 @@ function checkQuarantineRotation(change: (store: Store) => void, expected: strin
     expect(current).toEqual({ value: expected, quarantine: expect.any(String) });
     expect(current.quarantine).not.toBe(before.quarantine);
     // 先清掉当前原件，旧确认只能因标记过期被拒绝。
-    expect(store.clearQuotaJournal('s', expected)).toBe(true);
-    expect(store.releaseQuotaQuarantine('s', before.quarantine!)).toBe(false);
+    expect(store.clearQuotaJournal('s', expected, store.readQuotaRow('s')!.identity)).toBe(true);
+    const clearedIdentity = store.readQuotaRow('s')!.identity;
+    expect(store.releaseQuotaQuarantine('s', before.quarantine!, clearedIdentity)).toBe(false);
     expect(store.readQuotaState('s')).toStrictEqual({ value: undefined, quarantine: current.quarantine });
-    expect(store.releaseQuotaQuarantine('s', current.quarantine!)).toBe(true);
+    expect(store.releaseQuotaQuarantine('s', current.quarantine!, clearedIdentity)).toBe(true);
     expect(store.readQuotaState('s')).toBeUndefined();
   }, temporaryFile());
 }
@@ -180,7 +185,7 @@ it('两个隔离会话原件相同也只清指定会话，单独隔离随删除�
     store.quarantineQuotaSession(sessionId);
   }
   const neighbor = store.readQuotaState('other');
-  expect(store.clearQuotaJournal('s', original)).toBe(true);
+  expect(store.clearQuotaJournal('s', original, store.readQuotaRow('s')!.identity)).toBe(true);
   expect(store.readQuotaState('other')).toEqual(neighbor);
   expect(store.readQuotaState('s')?.quarantine).toBeTruthy();
   store.remove('s');
@@ -195,12 +200,13 @@ it('同库另一连接只见已提交状态，旧读者不能清掉新原件', (
     writer.writeQuotaJournal('s', original);
     usingStore(reader => {
       const old = reader.readQuotaState('s')!;
+      const oldIdentity = reader.readQuotaRow('s')!.identity;
       writer.transaction(() => {
         writer.writeQuotaJournal('s', next);
         writer.quarantineQuotaSession('s');
         expect(reader.readQuotaState('s')).toEqual(old);
       });
-      expect(reader.clearQuotaJournal('s', old.value!)).toBe(false);
+      expect(reader.clearQuotaJournal('s', old.value!, oldIdentity)).toBe(false);
       const committed = reader.readQuotaState('s')!;
       expect(committed).toEqual({ value: next, quarantine: expect.any(String) });
       expect(() => writer.transaction(() => {
@@ -222,12 +228,13 @@ it('损坏的空串仍是原件，非文本存储报错且仍可扫描、隔离�
   store.save(record);
   store.writeQuotaJournal('s', '');
   expect(store.readQuotaState('s')?.value).toBe('');
-  expect(store.clearQuotaJournal('s', '{}')).toBe(false);
+  expect(store.clearQuotaJournal('s', '{}', store.readQuotaRow('s')!.identity)).toBe(false);
   raw(store).exec("UPDATE quota_journals SET data=x'7B7D' WHERE s='s'");
   expect(() => store.readQuotaState('s')).toThrow(/存储类型无效/);
-  store.quarantineQuotaSession('s');
+  const quarantined = store.quarantineQuotaSession('s');
+  if (!quarantined) throw new Error('隔离未写入');
   expect([...store.quotaSessions()]).toEqual(['s']);
-  expect(store.clearQuotaJournal('s', '{}')).toBe(false);
+  expect(store.clearQuotaJournal('s', '{}', quarantined)).toBe(false);
   expect(raw(store).prepare('SELECT quarantine FROM quota_journals').get()?.quarantine).toBeTruthy();
   raw(store).exec("UPDATE quota_journals SET data=NULL, quarantine=x'00' WHERE s='s'");
   expect(() => store.readQuotaState('s')).toThrow(/存储类型无效/);
@@ -271,9 +278,10 @@ it('内层失败仅撤销内层写入，外层失败回滚已完成的清理、�
     store.quarantineQuotaSession('s');
   });
   const before = store.readQuotaState('s')!;
+  const beforeIdentity = store.readQuotaRow('s')!.identity;
   expect(() => store.transaction(() => {
-    expect(store.clearQuotaJournal('s', original)).toBe(true);
-    expect(store.releaseQuotaQuarantine('s', before.quarantine!)).toBe(true);
+    expect(store.clearQuotaJournal('s', original, beforeIdentity)).toBe(true);
+    expect(store.releaseQuotaQuarantine('s', before.quarantine!, store.readQuotaRow('s')!.identity)).toBe(true);
     store.remove('s');
     expect(store.readQuotaState('s')).toBeUndefined();
     throw new Error('outer');
@@ -290,6 +298,7 @@ it('remove 在最后一步中断时整笔回滚，删除再建不继承旧状态
     store.quarantineQuotaSession(sessionId);
   }
   const before = store.readQuotaState('s')!;
+  const beforeIdentity = store.readQuotaRow('s')!.identity;
   const neighbor = store.readQuotaState('other');
   raw(store).exec(`CREATE TRIGGER fail_remove BEFORE DELETE ON sessions
     WHEN OLD.id='s' AND NOT EXISTS (SELECT 1 FROM quota_journals WHERE s=OLD.id)
@@ -307,9 +316,9 @@ it('remove 在最后一步中断时整笔回滚，删除再建不继承旧状态
   store.save(record);
   expect(store.readQuotaState('s')).toBeUndefined();
   store.quarantineQuotaSession('s');
-  expect(store.releaseQuotaQuarantine('s', before.quarantine!)).toBe(false);
+  expect(store.releaseQuotaQuarantine('s', before.quarantine!, beforeIdentity)).toBe(false);
   store.writeQuotaJournal('s', next);
-  expect(store.clearQuotaJournal('s', original)).toBe(false);
+  expect(store.clearQuotaJournal('s', original, beforeIdentity)).toBe(false);
   expect(store.readQuotaState('s')?.value).toBe(next);
   expect(store.readQuotaState('other')).toEqual(neighbor);
 }));
