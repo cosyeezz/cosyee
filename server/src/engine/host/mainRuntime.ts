@@ -178,7 +178,7 @@ export class MainRuntime {
       unavailable: (stop: StopInfo) => {
         const status = engineStatus(retryActions.directory(), type);
         if (status === 'registered') return;
-        if (status === 'unavailable') return Promise.resolve();
+        if (rescheduled || status === 'unavailable') return Promise.resolve();
         // d2 在检查 cwd 之前复核 unknown。空目录保证不能越过 d1 的查找发消息。
         return actions.executeRetry(id, stop, '', current);
       },
@@ -202,7 +202,7 @@ export class MainRuntime {
   }
 
   private async executeRetry(id: string, expected: StopInfo, cwd: string, initial?: () => boolean,
-    beforeRetrying?: () => boolean) {
+    beforeRetrying?: () => boolean, scheduled?: () => boolean) {
     if (!initial || this.closing || beforeRetrying?.() === false) return;
     const { registry, retryActions } = this.options;
     let session = registry.peekLocal(id);
@@ -212,7 +212,7 @@ export class MainRuntime {
     const registered = () => !retryActions || engineStatus(retryActions.directory(), record.account.type) === 'registered';
     // d2 的 watch 已包含同一个 initial 和完整停止记录。未接入时仍由 d1 直接复核。
     const current = () => !this.paused(id) && registered() && (beforeRetrying
-      ? beforeRetrying() : bound() && isDeepStrictEqual(this.stops.get(id), expected));
+      ? beforeRetrying() : bound() && scheduled?.() !== false && isDeepStrictEqual(this.stops.get(id), expected));
     const main = await this.checks.after(session
       ? this.mains.resume(id, record.account, binding => binding.session === session && current())
       : this.mains.resumeCold(record.account, () => {
@@ -227,7 +227,7 @@ export class MainRuntime {
         }));
     // 账号校验期间可能改期、取消、删会话，或已经开完另一轮。retry 同步复核全部空闲条件再写 retrying。
     if (!main || main.session !== session || !current()) return;
-    if (!retryActions) return main.retry(true, bound);
+    if (!retryActions) return main.retry(true, bound, scheduled);
     // 写 retrying 后 beforeRetrying 必然失效。目录异常先让发送方按未投递回滚，再交给轮询上报。
     let failure: { error: unknown } | undefined;
     const sent = await main.retry(true, () => {
@@ -292,7 +292,8 @@ export class MainRuntime {
           for (const { sessionId, info } of stops.list()) yield { sessionId, stop: info };
         },
         get: id => this.localRecord(id) ? stops.get(id) : null,
-        set: (id, stop) => stops.set(id, stop),
+        pin: id => stops.pin(id),
+        set: (id, stop, current) => stops.setIfCurrent(id, stop, () => !this.paused(id) && current?.() !== false),
       },
       shuttingDown: () => this.closing || o.shuttingDown(),
       draining: id => o.draining(id), holding: id => o.holding(id),
@@ -300,7 +301,9 @@ export class MainRuntime {
       cwdOf: id => o.cwdOf?.(id) ?? mains.peek(id)?.binding.info.cwd,
       findCwd: id => this.findCwd(id),
       captureRetry: id => this.capturePoll(id),
-      executeRetry: actions?.executeRetry ?? ((id, expected, cwd, bound) => this.executeRetry(id, expected, cwd, bound)),
+      // d2 同步接手同一行的凭证和监听。未装配时由 d1 持有到写 retrying 前。
+      executeRetry: actions?.executeRetry ?? ((id, expected, cwd, bound, scheduled) =>
+        this.executeRetry(id, expected, cwd, bound, undefined, scheduled)),
       onReset: reset ?? { compact: skip, handoff: skip, switch: skip },
     });
     try {

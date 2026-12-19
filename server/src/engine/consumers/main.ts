@@ -92,6 +92,7 @@ export class MainSession {
   private stopped: StopInfo | null;
   private readonly offStop?: () => void;
   private retryId?: string;
+  private retryStop?: StopInfo;
   private resetting = false;
 
   constructor(readonly binding: Binding, private readonly options: MainOptions = {}) {
@@ -125,13 +126,21 @@ export class MainSession {
       if (event.kind === 'snapshot' || event.kind === 'request' || event.kind === 'request.closed') {
         this.cards.sync(this.mirror.requests);
       } else if (event.kind === 'turn.start') {
-        if (!this.retryId || !event.data.messageIds.includes(this.retryId)) this.trackStop(null);
+        if (!this.retryId || !event.data.messageIds.includes(this.retryId)) {
+          this.retryStop = undefined;
+          this.trackStop(null);
+        }
       } else if (event.kind === 'turn.end') {
-        this.retryId = undefined;
-        if (event.data.outcome === 'error') {
-          const error = event.data.error ?? fault('INTERNAL', '引擎执行失败').error;
-          this.trackStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts));
-        } else this.trackStop(null);
+        // retrying 的同步通知交给观察者独立副本。同值重写也会换对象，旧回合不消费新记录。
+        const written = this.retryStop;
+        this.retryId = this.retryStop = undefined;
+        if (!written || this.stop === written) {
+          if (event.data.outcome === 'error') {
+            const error = event.data.error ?? fault('INTERNAL', '引擎执行失败').error;
+            this.trackStop(stopInfo(error, this.binding.info, this.stop, this.options.suggestAccount, event.ts),
+              written && (() => this.stop === written));
+          } else this.trackStop(null);
+        }
         const focus = this.options.decisions?.takeCompactRequest(this.id);
         if (event.data.outcome !== 'ok') {
           this.options.decisions?.resetCycle?.(this.id);
@@ -204,10 +213,11 @@ export class MainSession {
     this.publish({ t: 'stop', sessionId: this.id, info });
   }
 
-  private setStop(info: StopInfo | null) {
+  private setStop(info: StopInfo | null, current?: () => boolean) {
     if (this.stopped === info) return;
     const { stops, saveStop } = this.options;
     if (stops) {
+      if (info && current) return stops.setIfCurrent(this.id, info, current);
       if (info) stops.set(this.id, info);
       else stops.clear(this.id);
       return; // onChange 在写成功后统一刷新镜像并广播
@@ -217,8 +227,8 @@ export class MainSession {
   }
 
   // 事件没有等待写入结果的调用方。报告失败并继续观察后续回合。
-  private trackStop(info: StopInfo | null) {
-    try { this.setStop(info); }
+  private trackStop(info: StopInfo | null, current?: () => boolean) {
+    try { this.setStop(info, current); }
     catch (error) {
       if (this.options.onError) this.options.onError(error);
       else console.error('保存会话停止状态失败', error);
@@ -243,7 +253,7 @@ export class MainSession {
   }
 
   /** 接到已有调度器的到期轮询。换号或交接只能由用户已选择的 onReset 触发。 */
-  async retry(dueOnly = false, bound?: () => boolean) {
+  async retry(dueOnly = false, bound?: () => boolean, scheduled?: () => boolean) {
     const stop = this.stop;
     if (!stop || this.resetting || this.retryId || this.controller.signal.aborted
       || this.options.canRetry?.(this.id) === false) return false;
@@ -253,11 +263,12 @@ export class MainSession {
     if (!isSessionIdleForRetry(this.id, this.retryIdle())) return false;
     if (this.stop !== stop) return false; // 宿主判忙回调可能同步取消或改期。
     // 只有恢复动作本身失败才改写 stopped，落盘异常直接交给调用方。
-    const execute = async <T>(action: () => Promise<T>, owns = () => true) => {
+    const execute = async <T>(action: () => Promise<T>, owns?: () => boolean) => {
       try { return await action(); }
       catch (e) {
-        this.retryId = undefined;
-        if (owns()) this.setStop({ ...stop, state: 'stopped', reason: e instanceof EngineFault ? e.message : '恢复执行失败' });
+        this.retryId = this.retryStop = undefined;
+        if (!owns || owns()) this.setStop({ ...stop, state: 'stopped',
+          reason: e instanceof EngineFault ? e.message : '恢复执行失败' }, owns);
         throw e;
       }
     };
@@ -290,12 +301,16 @@ export class MainSession {
       const ready = () => !this.controller.signal.aborted && this.options.canRetry?.(this.id) !== false
         && isSessionIdleForRetry(this.id, this.retryIdle()) && owns();
       try {
-        this.setStop(retrying);
+        // 首次落盘只认本轮 waiting。成功后立即交给 changes 和镜像，不能再问旧凭证。
+        const before = delivery && (() => this.options.canRetry?.(this.id) !== false
+          && !this.controller.signal.aborted && this.stop === stop && scheduled?.() !== false);
+        if (this.setStop(retrying, before) === false) return false;
         this.retryId = messageId;
+        this.retryStop = delivery ? this.stop ?? undefined : undefined;
         if (!delivery) await execute(() => this.send(message));
         else if (!await execute(() => delivery.send(message, ready), owns)) {
-          this.retryId = undefined;
-          if (owns()) this.setStop(stop);
+          this.retryId = this.retryStop = undefined;
+          if (owns()) this.setStop(stop, owns);
           return false;
         }
         return true;

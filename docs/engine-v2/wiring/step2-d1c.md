@@ -126,6 +126,8 @@ consumers/main.ts          d50b2229098aef1d5dfd00569c9bd35e045d13f00fa5e5ae6663c
 
 撤掉变异后按上面的 npm 命令复跑 host 的 mainRuntime、mainRuntime.retryRace、mainRuntime.retrySendFailure，consumers 的 main、retryPoller、recovery、core、delegate、automation-oneshot 及 runtime 的 session、session.resumeQueue、remote、gate。13 文件 342 项通过，其中并发文件 66 项。与前两次结果重叠。
 
+补记（13 文件计数）。上面的 342 项保留为当时的开发测试记录。对干净提交 `5a9f01f3` 的两份独立验收 JSON 均为 **338/338**。其中 consumers 的 automation-oneshot、core、delegate、main、recovery、retryPoller 依次为 17、13、21、17、28、33，host 的 mainRuntime.retryRace、mainRuntime.retrySendFailure、mainRuntime 为 66、2、38，runtime 的 gate、remote、session.resumeQueue、session 为 8、42、24、29，合计 129 + 106 + 103。342 无法归入这份干净提交，是否叠加了共享树改动尚未核实。后续 RI5 增加 4 项不能证明这次差额的来源。
+
 5 个有改动的模块重验原有 56 项变异，新增 12 项。沿用 runtime/session.ts 未变的 36 项，合计 104 项不同的内存变异，均核对预期业务失败、反向恢复及复跑后磁盘 SHA256。新增覆盖提前创建、同 id 删除失效、句柄与库行变化、机器和会话匹配、监听释放、账号复核与回到实例检查、目录冲突、已有实例复用。代表性变异为提前创建 `596a6a977202`、忽略删除 `4c1e80b14da0`、漏释放监听 `a88e182636b1` 和取消后仍取得句柄 `a711a8b06000`。
 
 本轮复跑后源码 SHA256 如下。

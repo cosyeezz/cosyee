@@ -35,6 +35,7 @@ export function importLegacyStops(records: unknown): Record<string, StopInfo> {
 /** 每个本机库构造一次。直接读库，避免 remove 或回滚后另有一份失效缓存。 */
 export class StopStore {
   private readonly now: () => number;
+  private readonly pinned = new Map<string, { readers: number }>();
   private readonly listeners = new Map<string | undefined, Set<StopChangeListener>>();
 
   constructor(private readonly store: Store, options: StopStoreOptions = {}) {
@@ -69,15 +70,39 @@ export class StopStore {
     return entries;
   }
 
+  /** 只在有读者期间保留。成功写入先摘掉旧凭证，同值重写和删后重建都不能复用。 */
+  pin(id: string) {
+    const row = this.pinned.get(id) ?? { readers: 0 };
+    this.pinned.set(id, row);
+    row.readers++;
+    let released = false;
+    const current = () => !released && this.pinned.get(id) === row;
+    return {
+      current,
+      release: () => {
+        if (current() && --row.readers === 0) this.pinned.delete(id);
+        released = true;
+      },
+    };
+  }
+
   set(id: string, info: StopInfo, interruptedTurnId?: string) {
+    this.setIfCurrent(id, info, undefined, interruptedTurnId);
+  }
+
+  /** 时钟由宿主注入，可能重入。最后一次检查放在取时间之后、同步写库之前。 */
+  setIfCurrent(id: string, info: StopInfo, current?: () => boolean, interruptedTurnId?: string) {
     const next = cloneStop(info);
     if (!next) throw new TypeError('停止记录无效');
-    if (interruptedTurnId === undefined) this.store.writeStop(id, next, this.now());
+    const at = this.now();
+    if (current?.() === false) return false;
+    if (interruptedTurnId === undefined) this.store.writeStop(id, next, at);
     else this.store.transaction(() => {
-      this.store.writeStop(id, next, this.now());
+      this.store.writeStop(id, next, at);
       this.store.finishInflight(id, interruptedTurnId);
     });
     this.notify(id, next);
+    return true;
   }
 
   clear(id: string) {
@@ -97,6 +122,7 @@ export class StopStore {
   }
 
   private notify(id: string, info: StopInfo | null) {
+    this.pinned.delete(id);
     for (const key of [id, undefined]) {
       for (const fn of this.listeners.get(key) ?? []) {
         try { fn(id, info && copyFields(info)); } catch { /* 回调异常不影响存储 */ }

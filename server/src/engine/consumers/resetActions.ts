@@ -131,7 +131,7 @@ function unavailable(error: unknown) {
 interface Watch {
   current(): boolean;
   guard(target: string): ResetGuard;
-  replace(next: StopInfo): void;
+  replace(next: StopInfo): boolean;
   release(): void;
 }
 
@@ -187,7 +187,8 @@ export class ResetActions {
       const live = o.binding(id);
       return live?.instance === instance && live.turnId === turnId && live.cwd === cwd
         && live.account.type === account.type && live.account.machine === account.machine
-        && live.account.accountId === accountId && isDeepStrictEqual(o.stops.get(id), expected);
+        && live.account.accountId === accountId && isDeepStrictEqual(o.stops.get(id), expected)
+        && !released && !changes; // 上面的宿主回调也可能同步重排或取消。
     };
     const current = () => matches(account.accountId);
     return {
@@ -201,9 +202,13 @@ export class ResetActions {
         },
       }),
       replace(next: StopInfo) {
-        expected = next;
-        o.stops.set(id, next);
-        changes--; // 只消费自己的通知，监听器重入产生的写入仍使旧操作失效。
+        const written = o.stops.setIfCurrent(id, next, () => {
+          if (!current()) return false;
+          expected = next;
+          return true;
+        });
+        if (written) changes--; // 只消费自己的通知，监听器重入产生的写入仍使旧操作失效。
+        return written;
       },
       release() {
         if (!released) off();
@@ -272,13 +277,20 @@ export class ResetActions {
   }
 
   private async dispatch(id: string, expected: StopInfo, action: Action | 'retry', retry?: RetryInput) {
-    if (!due(expected, this.now())) return;
-    const planned = expected.kind === 'rate_limit' ? expected.onReset ?? 'retry' : 'retry';
-    if (planned !== action) return;
-    await this.run(id, expected, action, retry);
+    // 轮询同步交接后，从读时钟起就保护排期。run 在首次让出执行前已由 watch 接手。
+    const entry = this.options.stops.pin(id);
+    let work: Promise<Result>;
+    try {
+      if (!due(expected, this.now())) return;
+      const planned = expected.kind === 'rate_limit' ? expected.onReset ?? 'retry' : 'retry';
+      if (planned !== action) return;
+      work = this.run(id, expected, action, retry, undefined, entry.current);
+    } finally { entry.release(); }
+    await work;
   }
 
-  private async run(id: string, expected: StopInfo, action: Action | 'retry', retry?: RetryInput, manual?: { target: CompactTarget }): Promise<Result> {
+  private async run(id: string, expected: StopInfo, action: Action | 'retry', retry?: RetryInput,
+      manual?: { target: CompactTarget }, scheduled?: () => boolean): Promise<Result> {
     const o = this.options;
     if (this.running.has(id) || this.validating.has(id) || this.paused(id)
       || o.isQuotaCompactActive(id) || !o.idle(id)) return failure(busy);
@@ -292,6 +304,7 @@ export class ResetActions {
     if (!binding) return failure('会话不存在');
     // 普通重试按本轮绑定重新校验，限额卡片记录的是始发账号。特殊动作和手动借号仍须匹配始发账号。
     if (action !== 'retry' && info.account && info.account !== binding.account.accountId) return failure(changed);
+    if (scheduled?.() === false) return failure(changed);
     const watch = this.watch(id, info, binding, retry?.initial);
     this.running.set(id, watch);
     try {
@@ -300,10 +313,8 @@ export class ResetActions {
       const status = o.engineStatus(binding.account.type);
       if (status === 'unknown') {
         const reason = '会话引擎不可用：' + binding.account.type;
-        if (watch.current()) {
-          watch.replace({ kind: 'interrupted', reason, attempts: 0, state: 'stopped', at: this.now() });
-          if (watch.current()) o.markUnread(id);
-        }
+        if (watch.replace({ kind: 'interrupted', reason, attempts: 0, state: 'stopped', at: this.now() })
+          && watch.current()) o.markUnread(id);
         return failure(reason);
       }
       if (status !== 'registered') return failure('会话引擎不可用');
@@ -333,8 +344,8 @@ export class ResetActions {
     }
     // 已进入压缩生命周期后，失败、切回和续跑均由压缩方落盘。这里只补首次写入前的失败。
     if (!result.ok && !result.error) result = failure('压缩失败');
-    if (!result.ok && result.error !== busy && result.error !== changed && watch.current()) {
-      this.options.stops.set(id, { ...info, error: result.error, at: this.now() });
+    if (!result.ok && result.error !== busy && result.error !== changed) {
+      watch.replace({ ...info, error: result.error, at: this.now() });
     }
     return result;
   }
@@ -353,7 +364,7 @@ export class ResetActions {
   }
 
   private failAction(id: string, info: StopInfo, watch: Watch, reason: string) {
-    if (watch.current()) this.options.stops.set(id, stopped(info, reason, this.now()));
+    watch.replace(stopped(info, reason, this.now()));
     return failure(reason);
   }
 
@@ -381,15 +392,13 @@ export class ResetActions {
       if (!valid.ok) return fail(valid.error);
     }
     // 两组都通过后才撤掉原请求的排期，自动交接不写记忆。
-    if (!watch.current()) return failure(changed);
-    watch.replace(cancelled(info));
-    if (!watch.current()) return failure(changed);
+    if (!watch.replace(cancelled(info)) || !watch.current()) return failure(changed);
     let result: Result;
     try {
       result = await o.handoffSession(id, request, { record: false, cwd }, watch.guard(request.organize.account));
     } catch (error) {
       if (unavailable(error)) {
-        if (watch.current()) o.stops.set(id, info);
+        watch.replace(info);
         return failure(error);
       }
       result = failure(error);
@@ -420,11 +429,8 @@ export class ResetActions {
     catch (error) { return onError(error); }
     if (!result.ok) return fail(result.error);
     // 发送方负责推进 retrying。只在原 waiting 仍未动过时防止下轮重复切换。
-    if (watch.current()) {
-      const reason = '切换账号失败：会话当前无法立即执行';
-      o.stops.set(id, stopped(info, reason, this.now()));
-      return failure(reason);
-    }
+    const reason = '切换账号失败：会话当前无法立即执行';
+    if (watch.replace(stopped(info, reason, this.now()))) return failure(reason);
     return result;
   }
 }

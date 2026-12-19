@@ -5,6 +5,7 @@ import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
 
 const JOB_ID = 'engine.retryPoll';
 type Reset = Exclude<StopResetAction, 'retry'>;
+type Schedule = { current(): boolean; release(): void };
 type RetryCapture = {
   current(): boolean;
   release?(): void;
@@ -19,7 +20,8 @@ export interface RetryPollerOptions {
   stops: {
     list(): Iterable<{ sessionId: string; stop: StopInfo }>;
     get(sessionId: string): StopInfo | null | undefined;
-    set(sessionId: string, stop: StopInfo): void;
+    set(sessionId: string, stop: StopInfo, current?: () => boolean): void;
+    pin?(sessionId: string): Schedule;
   };
   shuttingDown(): boolean;
   /** 不传 id 时查询宿主全局状态。 */
@@ -31,7 +33,8 @@ export interface RetryPollerOptions {
   /** 普通重试在首个异步查询之前固定本机绑定。 */
   captureRetry?(sessionId: string): RetryCapture;
   /** 由发送方一次性写 retrying、累加 attempts，且负责发送失败后的状态。 */
-  executeRetry(sessionId: string, expected: StopInfo, cwd: string, current?: () => boolean): Promise<unknown>;
+  executeRetry(sessionId: string, expected: StopInfo, cwd: string, current?: () => boolean,
+    scheduled?: () => boolean): Promise<unknown>;
   onReset: Record<Reset, (sessionId: string, expected: StopInfo) => Promise<unknown>>;
   onError?(sessionId: string, error: unknown): void | Promise<void>;
   /** 宿主关停等整次分派退出，包括解除冷会话监听。 */
@@ -52,6 +55,7 @@ export class RetryPoller {
   private readonly registered: boolean;
   private disposed = false;
   private polling = false;
+  private readonly pending = new Map<string, { stop: StopInfo; schedule?: Schedule }>();
 
   constructor(private readonly options: RetryPollerOptions) {
     this.now = options.now ?? Date.now;
@@ -68,7 +72,13 @@ export class RetryPoller {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseSchedules();
     if (this.registered) this.options.scheduler.unregister(JOB_ID);
+  }
+
+  private releaseSchedules() {
+    for (const entry of this.pending.values()) entry.schedule?.release();
+    this.pending.clear();
   }
 
   private paused() {
@@ -86,28 +96,34 @@ export class RetryPoller {
     this.polling = true;
     try {
       const now = this.now();
-      const seen = new Set<string>();
-      for (const { sessionId: id, stop } of this.options.stops.list()) {
+      // 在首个会话回调前固定整轮到期项。前一项的同步通知也可能重排后一项。
+      const { stops } = this.options;
+      for (const { sessionId: id, stop } of stops.list()) {
+        if (!due(stop, now) || this.pending.has(id) || this.retrying.has(id)) continue;
+        this.pending.set(id, { stop: structuredClone(stop), schedule: stops.pin?.(id) });
+      }
+      for (const [id, { stop, schedule }] of this.pending) {
         if (this.paused()) return;
-        if (!due(stop, now) || seen.has(id) || this.retrying.has(id)) continue;
-        seen.add(id);
         const action = stop.kind === 'rate_limit' ? stop.onReset : undefined;
-        const dispatched = this.dispatch(id, structuredClone(stop), action);
+        const dispatched = this.dispatch(id, stop, action, schedule?.current);
         const work = this.options.track?.(dispatched) ?? dispatched;
         // 借号压缩可能跨越多轮轮询，单独保留该会话的占用。
         if (action !== 'compact') await work;
+        schedule?.release();
+        this.pending.delete(id);
       }
     } finally {
+      this.releaseSchedules();
       this.polling = false;
     }
   }
 
-  private async dispatch(id: string, expected: StopInfo, action?: StopResetAction) {
+  private async dispatch(id: string, expected: StopInfo, action?: StopResetAction, scheduled?: () => boolean) {
     const o = this.options;
     let capture: RetryCapture | undefined;
     this.retrying.add(id);
     try {
-      if (!this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)) return;
+      if (!this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected) || scheduled?.() === false) return;
       if (action && action !== 'retry') {
         await o.onReset[action](id, expected);
         return;
@@ -119,23 +135,27 @@ export class RetryPoller {
       if (blocked) return await blocked;
       let cwd = o.cwdOf?.(id) ?? expected.cwd;
       if (!cwd && o.findCwd) {
+        if (scheduled?.() === false) return;
         try { cwd = await o.findCwd(id) ?? undefined; } catch { /* 与旧管理器一样按缺失处理 */ }
       }
       if (!cwd && capture?.unavailable) {
         // 查目录期间注册快照也可能变化。同步读取之后仍要复核排期和绑定。
-        if (this.paused()) return;
+        if (this.paused() || scheduled?.() === false) return;
         const unavailable = capture.unavailable(expected);
         if (unavailable) return await unavailable;
       }
       // 查目录期间可能已经取消、重新排期或启动了新回合，包括同为 waiting 的新记录。
       if (this.paused() || !this.idle(id) || !isDeepStrictEqual(o.stops.get(id), expected)
-        || current?.() === false) return;
+        || current?.() === false || scheduled?.() === false) return;
       if (!cwd) {
         const { kind, reason, attempts } = expected;
-        o.stops.set(id, { kind, reason, attempts, state: 'gave_up', at: this.now() });
+        const next: StopInfo = { kind, reason, attempts, state: 'gave_up', at: this.now() };
+        if (scheduled) o.stops.set(id, next, scheduled);
+        else o.stops.set(id, next);
         return;
       }
-      if (current) await o.executeRetry(id, expected, cwd, current);
+      if (scheduled) await o.executeRetry(id, expected, cwd, current, scheduled);
+      else if (current) await o.executeRetry(id, expected, cwd, current);
       else await o.executeRetry(id, expected, cwd);
     } catch (error) {
       try {
