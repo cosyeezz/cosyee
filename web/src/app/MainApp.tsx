@@ -4003,6 +4003,7 @@ export function MainApp() {
             cwd={selCwd}
             branch={branch}
             session={current}
+            engine={engine}
             waiting={sel && view?.id === sel.id ? view.waiting : null}
             onRename={onRename}
             terminalOpen={termPrefs.open}

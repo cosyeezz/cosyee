@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { DeletedSession, SessionDetail, SessionSummary } from '@cosyee/shared';
+import type { DelegateBackendId, DeletedSession, SessionDetail, SessionSummary } from '@cosyee/shared';
 import { SessionHeader } from '../header/SessionHeader';
 import { COLD_DELAY_MS, LEAVE_GRACE_MS, WARM_DELAY_MS } from './SessionCard';
 import { Sidebar, type SidebarProps } from './Sidebar';
@@ -42,6 +42,17 @@ const pressEsc = () => act(() => { document.dispatchEvent(new KeyboardEvent('key
 const flushPromises = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
 const card = () => document.querySelector<HTMLElement>('.cz-scard[role="tooltip"]');
+const engineFact = () => [...card()!.querySelectorAll('dt')].find((dt) => dt.textContent === '引擎')?.nextElementSibling?.textContent;
+
+function expectPortrait(parent: Element, engine: string, size: number) {
+  const img = parent.querySelector<HTMLImageElement>('img.ui-session-portrait')!;
+  expect(img.getAttribute('src')).toContain(`portraits/${engine}/idle.svg`);
+  expect([img.width, img.height]).toEqual([size, size]);
+  expect(img.getAttribute('alt')).toBe('');
+  expect(img.getAttribute('aria-hidden')).toBe('true');
+  expect(parent.querySelector('.ui-session-avatar, .corner, [aria-label*="空闲"]')).toBeNull();
+  return img;
+}
 
 const makeDetail = (over: Partial<SessionDetail> = {}): SessionDetail => ({
   createdAt: Date.now() - 4 * 3_600_000,
@@ -159,6 +170,42 @@ describe('SessionCard 侧栏悬浮卡片', () => {
     expect(c.textContent).toContain('feat/card');
     expect(c.textContent).toContain('42.5k');
     expect(c.textContent).toContain('6 条消息 · 15 次工具调用');
+  });
+
+  it('置顶行按配置回退，详情人物保持常态，真实状态、计划、置顶和正文保留', async () => {
+    const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
+    const s = makeSession('p', '配置中的引擎', {
+      config: { engine: 'codex', model: 'x', effort: 'high' }, dot: 'running',
+      plan: { status: 'handoff', at: 1 }, pinned: 'manual',
+    });
+    const render = (session: SessionSummary) => (
+      <SessionDetailContext.Provider value={loader}>
+        <Sidebar {...sidebarProps({ pinned: [session] })} />
+      </SessionDetailContext.Provider>
+    );
+    mount(render(s));
+    const btn = rowBtn(s.title);
+    expect(btn.querySelector('.ui-session-avatar')?.getAttribute('aria-label')).toBe('Codex，执行中');
+    enter(btn);
+    await act(async () => { await vi.advanceTimersByTimeAsync(COLD_DELAY_MS + 10); });
+    const c = card()!;
+    const portrait = expectPortrait(c, 'codex', 36);
+    expect(c.querySelector('.cz-scard__head')!.firstElementChild).toBe(portrait);
+    expect(engineFact()).toBe('Codex');
+    expect(c.querySelector('.cz-scard__dot--running')).not.toBeNull();
+    expect(c.textContent).toContain('执行中');
+    expect(c.textContent).toContain('计划：已转新会话执行');
+    expect(c.textContent).toContain('已置顶');
+    expect(c.textContent).toContain('助手最近一条回复内容');
+
+    act(() => root!.render(render({ ...s, dot: 'retry' })));
+    await flushPromises();
+    expect(expectPortrait(c, 'codex', 36)).toBe(portrait);
+    expect(c.querySelector('.cz-scard__dot--retry')).not.toBeNull();
+    expect(c.textContent).toContain('出错，等待自动重试');
+    act(() => root!.render(render({ ...s, dot: 'retry', engine: 'pi' })));
+    expect(expectPortrait(c, 'pi', 36)).toBe(portrait);
+    expect(engineFact()).toBe('Pi');
   });
 
   it('快速扫过列表（未满 400ms 离开）不发请求、不出卡片', () => {
@@ -505,6 +552,9 @@ describe('SessionCard 侧栏悬浮卡片', () => {
     await flushPromises();
     const c = card()!;
     expect(c.textContent).toContain('已删除');
+    expect(c.querySelector('.ui-session-portrait, .ui-session-avatar')).toBeNull();
+    expect(c.querySelector('.cz-scard__dot--deleted')).not.toBeNull();
+    expect(engineFact()).toBeUndefined();
     expect(c.textContent).toContain('删除时间');
     expect(c.textContent).toContain('axiom');
     expect(c.textContent).toContain('最近消息');
@@ -539,7 +589,9 @@ describe('SessionCard 侧栏悬浮卡片', () => {
 describe('SessionCard 会话头部', () => {
   it('传入 session 时悬停出卡片并带「点击标题改名」提示；点击进入改名编辑立即关闭', async () => {
     const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
-    const s = makeSession('h1', '头部会话', { pinned: 'manual' });
+    const s = makeSession('h1', '头部会话', {
+      pinned: 'manual', dot: 'waiting', config: { engine: 'agy', model: 'x', effort: 'high' },
+    });
     mount(
       <SessionDetailContext.Provider value={loader}>
         <SessionHeader title={s.title} cwd={s.cwd} branch="main" session={s} onRename={vi.fn()} />
@@ -547,29 +599,106 @@ describe('SessionCard 会话头部', () => {
     );
     const titleBtn = document.querySelector<HTMLButtonElement>('.cz-header__title')!;
     expect(titleBtn.getAttribute('title')).toBeNull();
+    const row = document.querySelector('.cz-header__title-row')!;
+    const portrait = expectPortrait(row, 'agy', 24);
+    expect(portrait.nextElementSibling).toBe(titleBtn);
 
     enter(titleBtn);
     act(() => { vi.advanceTimersByTime(COLD_DELAY_MS + 10); });
     await flushPromises();
     expect(card()!.textContent).toContain('头部会话');
+    expectPortrait(card()!, 'agy', 36);
+    expect(engineFact()).toBe('Agy');
+    expect(card()!.querySelector('.cz-scard__dot--waiting')).not.toBeNull();
+    expect(card()!.textContent).toContain('等待后台');
     expect(card()!.textContent).toContain('已置顶');
     expect(card()!.textContent).toContain('点击标题改名');
 
     // 点击进入改名编辑 -> 卡片关闭
     click(titleBtn);
-    expect(document.querySelector('.cz-header__input')).not.toBeNull();
+    const input = row.querySelector('.cz-header__input')!;
+    expect(input).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(expectPortrait(row, 'agy', 24)).toBe(portrait);
+    expect(portrait.nextElementSibling).toBe(input);
     expect(card()).toBeNull();
+  });
+
+  it('标题和浮卡在悬停延迟及打开后同步引擎，切换状态不改人物', async () => {
+    const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
+    const s = makeSession('live', '切换引擎', {
+      engine: 'codex', config: { engine: 'pi', model: 'x', effort: 'high' }, dot: 'running',
+    });
+    const render = (engine?: DelegateBackendId, session = s) => (
+      <SessionDetailContext.Provider value={loader}>
+        <SessionHeader title={s.title} cwd={s.cwd} branch="main" session={session} engine={engine} onRename={vi.fn()} />
+      </SessionDetailContext.Provider>
+    );
+    const row = mount(render()).querySelector('.cz-header__title-row')!;
+    const portrait = expectPortrait(row, 'codex', 24);
+    enter(row.querySelector('.cz-header__title')!);
+    act(() => { vi.advanceTimersByTime(COLD_DELAY_MS - 10); });
+    act(() => root!.render(render('kirocli')));
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(expectPortrait(row, 'kirocli', 24)).toBe(portrait);
+    const c = card()!;
+    const cardPortrait = expectPortrait(c, 'kirocli', 36);
+    expect(engineFact()).toBe('Kiro');
+    for (const [engine, label] of [['codebuddy', 'CodeBuddy'], ['dsh', 'DSH']] as const) {
+      act(() => root!.render(render(engine)));
+      expect(expectPortrait(row, engine, 24)).toBe(portrait);
+      expect(expectPortrait(c, engine, 36)).toBe(cardPortrait);
+      expect(engineFact()).toBe(label);
+    }
+    expect(loader).toHaveBeenCalledTimes(1);
+    act(() => root!.render(render('dsh', { ...s, dot: 'error' })));
+    await flushPromises();
+    expect(expectPortrait(row, 'dsh', 24)).toBe(portrait);
+    expect(expectPortrait(c, 'dsh', 36)).toBe(cardPortrait);
+    expect(c.querySelector('.cz-scard__dot--error')).not.toBeNull();
+    act(() => root!.render(render('toString' as DelegateBackendId)));
+    await flushPromises();
+    expectPortrait(row, 'claude', 24);
+    expectPortrait(c, 'claude', 36);
+    expect(engineFact()).toBeUndefined();
+  });
+
+  it('悬停期间切到草稿取消原会话的请求，编辑时切换草稿引擎保留输入焦点', () => {
+    const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
+    const s = makeSession('previous', '上一个会话', { engine: 'agy' });
+    const render = (session: SessionSummary | null, engine?: DelegateBackendId) => (
+      <SessionDetailContext.Provider value={loader}>
+        <SessionHeader title={session?.title ?? null} cwd={s.cwd} branch="main" session={session} engine={engine} onRename={vi.fn()} />
+      </SessionDetailContext.Provider>
+    );
+    const row = mount(render(s)).querySelector('.cz-header__title-row')!;
+    const portrait = expectPortrait(row, 'agy', 24);
+    enter(row.querySelector('.cz-header__title')!);
+    act(() => { vi.advanceTimersByTime(COLD_DELAY_MS - 10); });
+    act(() => root!.render(render(null, 'pi')));
+    act(() => { vi.advanceTimersByTime(20); });
+    expect(card()).toBeNull();
+    expect(loader).not.toHaveBeenCalled();
+    expect(expectPortrait(row, 'pi', 24)).toBe(portrait);
+
+    click(row.querySelector('.cz-header__title')!);
+    const input = row.querySelector('.cz-header__input')!;
+    act(() => root!.render(render(null, 'codex')));
+    expect(expectPortrait(row, 'codex', 24)).toBe(portrait);
+    expect(portrait.nextElementSibling).toBe(input);
+    expect(document.activeElement).toBe(input);
   });
 
   it('没有 session（新会话）时保留原 title="点击改名"，悬停不出卡片', () => {
     const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
     mount(
       <SessionDetailContext.Provider value={loader}>
-        <SessionHeader title={null} cwd="F:\\Cosyee" branch="main" session={null} onRename={vi.fn()} />
+        <SessionHeader title={null} cwd="F:\\Cosyee" branch="main" session={null} engine="pi" onRename={vi.fn()} />
       </SessionDetailContext.Provider>,
     );
     const titleBtn = document.querySelector<HTMLButtonElement>('.cz-header__title')!;
     expect(titleBtn.getAttribute('title')).toBe('点击改名');
+    expectPortrait(document.querySelector('.cz-header__title-row')!, 'pi', 24);
     enter(titleBtn);
     act(() => { vi.advanceTimersByTime(1000); });
     expect(card()).toBeNull();

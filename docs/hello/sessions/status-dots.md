@@ -6,6 +6,9 @@ paths:
   - web/src/ui/sidebar/SessionRow.tsx
   - web/src/ui/sidebar/PinnedRail.tsx
   - web/src/ui/sidebar/SessionCard.tsx
+  - web/src/ui/sidebar/SessionCard.css
+  - web/src/ui/header/SessionHeader.tsx
+  - web/src/ui/header/SessionHeader.css
   - web/src/ui/kit/SessionAvatar.tsx
   - web/src/ui/kit/SessionAvatar.css
   - web/src/ui/kit/portraits/
@@ -18,16 +21,19 @@ paths:
 - error / retry 来自停止记录 `StopStore`（state.json 的 stops）。waiting、retrying、compacting 显示 retry，运行中优先显示 running。gave_up、stopped 显示 error。
   - `DotState` 内部 `stopMarks` 镜像 stops：构造时从 state.json 载入，运行时由 manager 订阅 `stops.onChange` 调 `dots.setStop`，变化后发 `sessions.changed`。
   - 查看会话（viewed / subscribe）只清 unread，不清 error / retry；停止记录被清除（用户发消息、回退、删除、重试成功）后才消失。
-- 前端主会话头像：侧栏行、置顶、搜索与收起置顶栏复用同一枚方形卡通头像，根节点是 `<span class="ui-avatar ui-session-avatar">`（`web/src/ui/kit/SessionAvatar.tsx`，四套手写 SVG 原稿在 `web/src/ui/kit/portraits/`，按项目图标资产以 URL 引用）。多个直接子 SVG 同格（CSS grid）叠放，第一层永远是 `<svg class="portrait" width={size} height={size}>`，每层 SVG 都显式提供相同的 `width`/`height`；常规 28px、收起栏根加 `is-compact` 时为 22px。根节点 `role="img"`，带 `data-engine="claude|agy|pi|codex"` 与 `data-state="idle|attention|waiting|running|error|retry|unread"`；可访问名格式为「引擎名，状态文案」，收起栏行按钮的可访问名同时保留行名称。引擎取有效值 `s.engine ?? s.config?.engine ?? 'claude'`（web/src/app/useSessionAccount.tsx:61-63），头像组件对缺失或未知引擎值回退 Claude；dot 为 null 时 `data-state="idle"`。旧状态点 `.cz-sidebar__dot--*` / `.cz-prail__dot--*` 与标题后的非 Claude 类型胶囊 `.cz-sidebar__engine` 已移除，跨机 / 互动 / 计划 / 常驻后台标记、时间与行菜单保持不变。
-- 悬停详情卡（`SessionCard.tsx`）保持原样：仍用 `cz-scard__dot--*` + 状态文字及「引擎」事实行展示引擎与状态；会话流计划点仍为 `cz-flow__plan-dot--*`。颜色 token `--dot-error`（= --danger）、`--dot-retry`（= --warn）。
+- 前端主会话头像：侧栏行、置顶、搜索与收起置顶栏复用同一枚动漫头像，根节点是 `<span class="ui-avatar ui-session-avatar">`（`web/src/ui/kit/SessionAvatar.tsx`，七个引擎 × 七种状态的立绘在 `web/src/ui/kit/portraits/<引擎>/<状态>.svg`，共用角标在 `web/src/ui/kit/portraits/mark/`，按项目资产以 URL 引用并用 `<img>` 加载，不内联 SVG）。首个子元素是 `<img class="portrait" width={size} height={size}>`，非空闲态另叠一个 `<span class="corner">`（内含 `<img class="signal">`，running 时再加两个 `<img class="beat">`）；常规 28px、收起栏根加 `is-compact` 时为 22px。根节点 `role="img"`，带 `data-engine="claude|agy|pi|codex|kirocli|codebuddy|dsh"` 与 `data-state="idle|attention|waiting|running|error|retry|unread"`；可访问名格式为「引擎名，状态文案」，收起栏行按钮的可访问名同时保留行名称。引擎取有效值 `s.engine ?? s.config?.engine ?? 'claude'`（web/src/app/useSessionAccount.tsx:65-67），头像组件对缺失或未知引擎值回退 Claude；dot 为 null 时 `data-state="idle"`。旧状态点 `.cz-sidebar__dot--*` / `.cz-prail__dot--*` 与标题后的非 Claude 类型胶囊 `.cz-sidebar__engine` 已移除，跨机 / 互动 / 计划 / 常驻后台标记、时间与行菜单保持不变。
+- 聊天标题和会话悬停详情卡用 [SessionPortrait](../ui/tool-icons.md)，始终取对应引擎的 `idle.svg`。人物只标识引擎，不带角标、动效或空闲播报。标题左侧 24px，窄屏 22px，改名时保留。详情卡标题与状态行左侧 36px，真实状态仍由 `cz-scard__dot--*` 和文字表达，非 Claude 会话另显示「引擎」事实。已删除卡与账号卡不加人物。
+- `SessionRow` 行内头像和卡片共用有效引擎。`MainApp` 把当前引擎传给 `SessionHeader`。草稿用 `draftEngine`，已有会话依次取会话引擎、摘要配置、该会话的缓存配置，最后回退 Claude。单独使用标题组件且没传引擎时，依次取 `session.engine`、`session.config?.engine` 和 Claude。标题和浮卡共用该值，悬停计时中和打开后都跟随更新。切到草稿会取消待弹的卡片，草稿改引擎时保留改名输入焦点。
+- 等待后台时，侧栏头像显示紫底白沙漏，浮卡保留等待点和状态文字，标题行显示等待明细。窄屏不超过 599px 时，带返回、等待或账号切换提示的标题独占一行，分支和目录紧随其下。改名时保留布局。窄屏允许等待明细随标题一起收窄，桌面优先省略长标题。桌面显示等待时，标题行宽度不超过 640px 就用紧凑账号按钮，切换时保留「切换中」。不足 512px 时返回只留箭头，长标题至少留一字和省略号，短标题按内容占宽，等待明细可收窄，保留状态点和「等待后台」。完整等待明细保留在提示中。
+- 会话流计划点仍为 `cz-flow__plan-dot--*`。颜色 token `--dot-error`（= --danger）、`--dot-retry`（= --warn）。
 - 状态点非 null 时会话自动置顶（manager `wireStatusPins`），所以出错未处理的会话会一直留在置顶区。
 
 - 状态点清除后，`Pins` 按最早的置顶到期时间排程，触发后清理已满 15 分钟的条目并更新侧栏。
 
 ## 踩坑
 
-- 新增 dot 取值时 `PinnedRail.tsx` 的 `STATUS` 是穷举 Record，漏写会类型报错；`SessionAvatar.tsx` 的 `labels` / `marks` 与 `SessionAvatar.css` 也要补对应表情、角标和动效，否则状态不可辨。
-- 头像动效只在 `prefers-reduced-motion: no-preference` 下播放，按会话 id 哈希错开相位；`[data-motion="reduce"]` 下全部停掉。每个状态在静止时也靠轮廓、表情和角标区分，空闲行只有一次轻微回落，不持续播放。CSS 动画作用在各 SVG 根层上，不驱动内部 SVG 子元素逐帧布局；根 span 用 grid 叠放多层 SVG，且每层都显式写 `width`/`height`，避免逐帧重排和尺寸缺失造成的布局跳动。
+- 新增 dot 取值时 `PinnedRail.tsx` 的 `STATUS` 是穷举 Record，漏写会类型报错；`SessionAvatar.tsx` 的 `labels`、状态到立绘/角标文件的映射（`portraits/<引擎>/<状态>.svg`、`portraits/mark/<状态>.svg` 与 running 的两张 beat 角标）和 `SessionAvatar.css` 的状态选择器、动效也要补齐，否则状态不可辨；漏文件会在取图时直接报错。
+- 头像动效只在 `prefers-reduced-motion: no-preference` 下播放，按会话 id 哈希错开相位；`[data-motion="reduce"]` 下全部停掉。动画只作用在 `<img>` 的 `transform` 上（`.portrait` / `.signal` / `.beat`），不驱动 SVG 内部元素逐帧布局——SVG 内部做动画会让 Chromium 每帧重排；根 span 用 grid 叠放立绘与角标，立绘显式写 `width`/`height`，角标容器 `.corner` 保持 `grid-template: 100% / 100%` 的正方形外框（旋转时角标不会偏移），空闲不动，其余状态在静止时也靠表情和角标轮廓区分。仅 28px 的 running、unread、error 角标取消 `translate` 并相对定位右移 2px，running 下移 2px，unread 下移 1px 以免弹跳峰值贴到 34px 行下沿，error 上移 1px，其他状态和 22px 角标保留百分比偏移。
 
 ## 关键变更
 

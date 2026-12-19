@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { SessionSummary } from '@cosyee/shared';
 import { PinnedRail } from './PinnedRail';
 import { SessionRow, type SessionRowProps } from './SessionRow';
+import { SessionAvatar, SessionPortrait } from '../kit/SessionAvatar';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -21,6 +22,12 @@ const ENGINES = [
   ['agy', 'Agy'],
   ['pi', 'Pi'],
   ['codex', 'Codex'],
+] as const;
+const ALL_ENGINES = [
+  ...ENGINES,
+  ['kirocli', 'Kiro'],
+  ['codebuddy', 'CodeBuddy'],
+  ['dsh', 'DSH'],
 ] as const;
 const STATES = [
   ['idle', '空闲'],
@@ -52,6 +59,32 @@ const rowProps = (session: SessionSummary, over: Partial<SessionRowProps> = {}):
   session, active: false, now: session.lastActiveAt, onSelect: () => {}, onTogglePin: () => {}, onDelete: () => {}, ...over,
 });
 
+describe('SessionPortrait 常态立绘', () => {
+  it('七个引擎只取 idle，缺省、未知和原型名回退 Claude，不提供状态或交互语义', () => {
+    const el = mount(
+      <div>
+        {ALL_ENGINES.map(([engine]) => <SessionPortrait key={engine} engine={engine} size={36} />)}
+        <SessionPortrait size={36} />
+        <SessionPortrait engine={'unknown' as SessionSummary['engine']} size={36} />
+        <SessionPortrait engine={'toString' as SessionSummary['engine']} size={36} />
+      </div>,
+    );
+    const images = [...el.querySelectorAll<HTMLImageElement>('img.ui-session-portrait')];
+    expect(images).toHaveLength(ALL_ENGINES.length + 3);
+    images.forEach((img, i) => {
+      const engine = ALL_ENGINES[i]?.[0] ?? 'claude';
+      expect(img.dataset.engine).toBe(engine);
+      expect(img.getAttribute('src')).toContain(`portraits/${engine}/idle.svg`);
+      expect([img.width, img.height]).toEqual([36, 36]);
+      expect(img.getAttribute('alt')).toBe('');
+      expect(img.getAttribute('aria-hidden')).toBe('true');
+      expect(img.draggable).toBe(false);
+      expect(img.tabIndex).toBe(-1);
+    });
+    expect(el.querySelector('.ui-session-avatar, .corner, [data-state], [aria-label], [role], [title], [style]')).toBeNull();
+  });
+});
+
 describe('会话行与置顶栏头像', () => {
   it('SessionRow 覆盖四种引擎 × 七种状态：头像可访问名含引擎与状态，无旧状态点或类型胶囊', () => {
     const rows = ENGINES.flatMap(([engine, engineLabel]) =>
@@ -75,11 +108,21 @@ describe('会话行与置顶栏头像', () => {
       expect(avatar!.getAttribute('role')).toBe('img');
       expect(avatar!.getAttribute('data-engine')).toBe(engine);
       expect(avatar!.getAttribute('data-state')).toBe(state);
-      const layers = [...avatar!.children].filter((el) => el.tagName.toLowerCase() === 'svg');
-      expect(layers.length).toBeGreaterThan(0);
-      expect(layers[0]!.classList.contains('portrait')).toBe(true);
-      expect(layers.some((svg) => svg.classList.contains('portrait'))).toBe(true);
-      expect(layers.every((svg) => svg.getAttribute('width') === '28' && svg.getAttribute('height') === '28')).toBe(true);
+      const portrait = avatar!.firstElementChild as HTMLImageElement | null;
+      expect(portrait?.tagName.toLowerCase(), `${engine}/${state}`).toBe('img');
+      expect(portrait!.classList.contains('portrait')).toBe(true);
+      expect(portrait!.getAttribute('src')).toContain(`portraits/${engine}/${state}`);
+      expect(portrait!.getAttribute('width')).toBe('28');
+      expect(portrait!.getAttribute('height')).toBe('28');
+      if (state === 'idle') {
+        expect(avatar!.querySelector('.corner')).toBeNull();
+      } else {
+        expect(avatar!.querySelectorAll('.corner')).toHaveLength(1);
+        const signal = avatar!.querySelectorAll<HTMLImageElement>('.corner .signal');
+        expect(signal, `${engine}/${state}`).toHaveLength(1);
+        expect(signal[0]!.getAttribute('src')).toContain(`portraits/mark/${state}`);
+        expect(avatar!.querySelectorAll('.corner .beat')).toHaveLength(state === 'running' ? 2 : 0);
+      }
       const label = avatar!.getAttribute('aria-label') ?? '';
       expect(label).toContain(engineLabel);
       expect(label).toContain(stateLabel);
@@ -156,11 +199,23 @@ describe('会话行与置顶栏头像', () => {
     expect(avatars.map((a) => a.getAttribute('data-state'))).toEqual(['running', 'waiting', 'idle']);
     expect(avatars.every((a) => a.classList.contains('is-compact'))).toBe(true);
     avatars.forEach((avatar) => {
-      const layers = [...avatar.children].filter((el) => el.tagName.toLowerCase() === 'svg');
-      expect(layers.length).toBeGreaterThan(0);
-      expect(layers[0]!.classList.contains('portrait')).toBe(true);
-      expect(layers.some((svg) => svg.classList.contains('portrait'))).toBe(true);
-      expect(layers.every((svg) => svg.getAttribute('width') === '22' && svg.getAttribute('height') === '22')).toBe(true);
+      const portrait = avatar.firstElementChild as HTMLImageElement | null;
+      const engine = avatar.getAttribute('data-engine');
+      const state = avatar.getAttribute('data-state');
+      expect(portrait?.tagName.toLowerCase()).toBe('img');
+      expect(portrait!.classList.contains('portrait')).toBe(true);
+      expect(portrait!.getAttribute('src')).toContain(`portraits/${engine}/${state}`);
+      expect(portrait!.getAttribute('width')).toBe('22');
+      expect(portrait!.getAttribute('height')).toBe('22');
+      if (state === 'idle') {
+        expect(avatar.querySelector('.corner')).toBeNull();
+      } else {
+        expect(avatar.querySelectorAll('.corner')).toHaveLength(1);
+        const signal = avatar.querySelectorAll<HTMLImageElement>('.corner .signal');
+        expect(signal).toHaveLength(1);
+        expect(signal[0]!.getAttribute('src')).toContain(`portraits/mark/${state}`);
+        expect(avatar.querySelectorAll('.corner .beat')).toHaveLength(state === 'running' ? 2 : 0);
+      }
     });
     expect(btns[0]!.getAttribute('aria-label')).toContain('修登录');
     expect(btns[0]!.getAttribute('aria-label')).toContain('Pi');
@@ -240,5 +295,60 @@ describe('会话行与置顶栏头像', () => {
     expect(btnLabel).not.toContain('undefined');
     expect(btnTitle).toContain('Claude');
     expect(btnTitle).not.toContain('undefined');
+  });
+
+  it('七个引擎 × 七种状态的立绘与八张角标文件都能取到非空地址，未知引擎回退 Claude', () => {
+    const el = mount(
+      <div>
+        {ALL_ENGINES.flatMap(([engine]) =>
+          STATES.map(([state]) => (
+            <SessionAvatar key={`${engine}-${state}`} engine={engine} dot={state === 'idle' ? null : state} seed={`${engine}-${state}`} />
+          )),
+        )}
+        <SessionAvatar engine={'unknown' as SessionSummary['engine']} dot={null} />
+      </div>,
+    );
+    const avatars = [...el.querySelectorAll<HTMLSpanElement>('.ui-session-avatar')];
+    expect(avatars).toHaveLength(ALL_ENGINES.length * STATES.length + 1);
+    const markSrcs = new Set<string>();
+    avatars.slice(0, ALL_ENGINES.length * STATES.length).forEach((avatar, i) => {
+      const [engine, engineLabel] = ALL_ENGINES[Math.floor(i / STATES.length)]!;
+      const [state, stateLabel] = STATES[i % STATES.length]!;
+      expect(avatar.getAttribute('data-engine')).toBe(engine);
+      expect(avatar.getAttribute('data-state')).toBe(state);
+      expect(avatar.getAttribute('aria-label')).toContain(engineLabel);
+      expect(avatar.getAttribute('aria-label')).toContain(stateLabel);
+      const portrait = avatar.querySelector<HTMLImageElement>('img.portrait')!;
+      expect(portrait, `${engine}/${state}`).not.toBeNull();
+      const portraitSrc = portrait.getAttribute('src') ?? '';
+      expect(portraitSrc, `${engine}/${state}`).not.toBe('');
+      expect(portraitSrc).toContain(`portraits/${engine}/${state}.svg`);
+      if (state === 'idle') {
+        expect(avatar.querySelector('.corner')).toBeNull();
+      } else {
+        expect(avatar.querySelectorAll('.corner')).toHaveLength(1);
+        const signal = avatar.querySelector<HTMLImageElement>('.corner .signal')!;
+        const signalSrc = signal?.getAttribute('src') ?? '';
+        expect(signalSrc, `mark/${state}`).not.toBe('');
+        expect(signalSrc).toContain(`portraits/mark/${state}.svg`);
+        markSrcs.add(signalSrc);
+        if (state === 'running') {
+          const beats = [...avatar.querySelectorAll<HTMLImageElement>('.corner .beat')];
+          expect(beats).toHaveLength(2);
+          for (const beat of beats) {
+            const beatSrc = beat.getAttribute('src') ?? '';
+            expect(beatSrc).not.toBe('');
+            expect(beatSrc).toMatch(/portraits\/mark\/running-(mid|sides)\.svg/);
+            markSrcs.add(beatSrc);
+          }
+        }
+      }
+    });
+    expect(markSrcs.size).toBe(8);
+    const fallback = avatars[avatars.length - 1]!;
+    expect(fallback.getAttribute('data-engine')).toBe('claude');
+    expect(fallback.getAttribute('aria-label')).toContain('Claude');
+    const fallbackPortrait = fallback.querySelector<HTMLImageElement>('img.portrait')!;
+    expect(fallbackPortrait.getAttribute('src')).toContain('portraits/claude/idle.svg');
   });
 });

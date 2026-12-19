@@ -82,8 +82,8 @@ export const SessionRow = memo(function SessionRow({
     plan: s.plan,
     persistent: s.persistent,
     workspaceLabel,
-    engine: s.engine,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, s.engine]);
+    engine,
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, engine]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 

@@ -81,6 +81,16 @@
   flex-direction: column;
   gap: 6px;
 }
+.cz-scard__head--session {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--sp-2);
+}
+.cz-scard__head--session > .ui-session-portrait {
+  grid-row: 1 / 3;
+  align-self: start;
+  margin-top: var(--sp-1);
+}
 .cz-scard__title {
   font-size: var(--fs-md);
   font-weight: 600;
@@ -100,7 +110,15 @@
   font-size: var(--fs-xs);
   line-height: 1.4;
 }
-.cz-scard__status {
+.cz-scard__head--session .cz-scard__status-row { align-items: flex-start; }
+.cz-scard__head--session .cz-scard__status {
+  min-width: 0;
+  flex-wrap: wrap;
+  row-gap: var(--sp-1);
+  overflow-wrap: anywhere;
+}
+.cz-scard__status,
+.cz-scard__state {
   display: inline-flex;
   align-items: center;
   gap: 6px;
