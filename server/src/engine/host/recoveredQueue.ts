@@ -112,7 +112,11 @@ export class RecoveredQueue {
       if (session.current.status !== 'idle' && session.current.status !== 'exited') return;
       // 首条确认后运行时会自动推进。整队须可交付，热驱动只允许本次启动和同账号原条目的重试。
       for (const item of queue) {
-        if (item.heldReason !== undefined || (item.state !== undefined && item.state !== 'pending')) return;
+        // 暂存原因保留到开轮确认，是否仍在压缩或重启由宿主复核。
+        const { state, heldReason } = item;
+        if (state !== undefined && state !== 'pending' && state !== 'held') return;
+        if (heldReason !== undefined && heldReason !== 'compact' && heldReason !== 'restart') return;
+        if (state === 'held' && heldReason === undefined) return;
         const origin = this.origins.get(item);
         if (origin ? origin !== record.account : session.live || lastTurn) return;
       }

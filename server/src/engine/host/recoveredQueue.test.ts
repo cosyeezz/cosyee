@@ -55,7 +55,12 @@ async function shutdown(database: string, items: EngineQueueItem[], stop: StopIn
     const session = await f.registry.session('s');
     f.script([{ kind: 'gate', id: 'interrupted' }]);
     await session.send({ messageId: 'prior', content: [{ type: 'text', text: '未完成' }] });
-    for (const item of items) expect((await session.send(item)).state).toBe('queued');
+    if (items.some(item => item.heldReason !== undefined)) {
+      // 暂存原因属于持久队列，直接写入完整条目，避免经 send 丢失元数据。
+      for (const item of items) f.registry.store.enqueue('s', item);
+    } else {
+      for (const item of items) expect((await session.send(item)).state).toBe('queued');
+    }
     if (stop) f.registry.store.writeStop('s', stop, now);
   } finally {
     await f.dispose();
@@ -191,8 +196,10 @@ it('文件库重启，waiting 无输入仍由 poller 到期重试一次', async 
   expect([...h.store.inflight()]).toEqual([]);
 });
 
-it('文件库重启，无 waiting 的中断轮交给 Recovery，错峰和校验期间订阅都不抢投', async () => {
-  const h = await setup({ restart: true, stop: null });
+it.each(['普通', '暂存'])('文件库重启，无 waiting 的中断轮交给 Recovery，%s队列错峰和校验期间订阅都不抢投', async kind => {
+  const items: EngineQueueItem[] = kind === '普通' ? old : [{ ...old[0], state: 'held', heldReason: 'restart' }, old[1]];
+  const h = await setup({ restart: true, stop: null, items });
+  if (kind === '暂存') expect(h.store.pending('s')).toEqual(items);
   const gate = latch();
   await h.subscribe();
   await drain();
@@ -314,16 +321,67 @@ it.each(['drain', 'hold', 'drain:s', 'hold:s', 'shutdown', 'background:s', 'dele
   },
 );
 
-it.each(['held', 'compact', 'restart', 'started'] as const)('队尾 %s 阻止整队启动，保留两个原输入', async state => {
-  const tail: Partial<EngineQueueItem> = state === 'held' || state === 'started'
-    ? { state } : { state: 'pending', heldReason: state };
-  const items = [old[0], { ...old[1], ...tail }];
+it.each([
+  { state: 'held' },
+  { state: 'started' },
+  { state: 'started', heldReason: 'compact' },
+  { state: 'unknown', heldReason: 'restart' },
+  { state: 'pending', heldReason: 'unknown' },
+] as const)('队尾 %j 阻止整队启动，保留两个原输入', async tail => {
+  const items = [old[0], { ...old[1], ...tail } as EngineQueueItem];
   const h = await setup({ items });
   await h.subscribe();
   await drain();
   expect(h.canResume).not.toHaveBeenCalled();
   expect(h.store.pending('s')).toEqual(items);
   expect(h.f.requests).toEqual([]);
+});
+
+it.each(['compact', 'restart'] as const)('队尾 pending 带 %s 原因时按原顺序逐条接管', async heldReason => {
+  const items: EngineQueueItem[] = [old[0], { ...old[1], state: 'pending', heldReason }];
+  const h = await setup({ items, stop: null });
+  expect(h.store.pending('s')).toEqual(items);
+  await h.subscribe();
+  await h.settle();
+  delivered(h);
+});
+
+it.each(['队首', '队尾'])('文件库重启，held 在%s，拒绝准入不改写，重订阅逐条只投一次', async position => {
+  const items: EngineQueueItem[] = position === '队首'
+    ? [{ ...old[0], state: 'held', heldReason: 'compact' }, { ...old[1], heldReason: 'restart' }]
+    : [{ ...old[0], heldReason: 'compact' }, { ...old[1], state: 'held', heldReason: 'restart' }];
+  const h = await setup({ restart: true, items });
+  expect([...h.store.inflight()]).toEqual([]);
+  expect(h.store.pending('s')).toEqual(items);
+  h.canResume.mockReturnValueOnce(false);
+  await h.subscribe();
+  await h.settle();
+  expect(h.canResume).toHaveBeenCalledOnce();
+  expect(h.f.requests).toEqual([]);
+  expect(h.store.pending('s')).toEqual(items);
+  expect(h.mains.peek('s')?.session.state().queue).toEqual(items);
+  expect(h.stops.get('s')).toEqual(waiting);
+  await Promise.all([h.subscribe(), h.subscribe(page().client)]);
+  await h.settle();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  await h.subscribe();
+  await h.settle();
+  delivered(h);
+  expect(h.canResume).toHaveBeenCalledTimes(2);
+  expect(h.onError).not.toHaveBeenCalled();
+});
+
+it('额度压缩期间不接管暂存队首，保留两个原输入', async () => {
+  const items: EngineQueueItem[] = [{ ...old[0], state: 'held', heldReason: 'compact' }, old[1]];
+  const h = await setup({ items });
+  h.busy.add('quota:s');
+  await h.subscribe();
+  await h.settle();
+  expect(h.canResume).not.toHaveBeenCalled();
+  expect(h.f.requests).toEqual([]);
+  expect(h.store.pending('s')).toEqual(items);
+  expect(h.stops.get('s')).toEqual(waiting);
 });
 
 it.each(['retrying', 'compacting', 'quotaCompact', 'error'] as const)('停止记录 %s 禁止接管', async key => {

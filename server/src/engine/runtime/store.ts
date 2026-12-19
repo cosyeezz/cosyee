@@ -209,6 +209,11 @@ export class Store {
   enqueue(s: string, item: EngineQueueItem) {
     this.sql('INSERT INTO inputs VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
   }
+  updatePending(s: string, expected: EngineQueueItem, next: EngineQueueItem): boolean {
+    if (expected.messageId !== next.messageId) return false;
+    return this.sql('UPDATE inputs SET item=? WHERE s=? AND id=? AND item=?')
+      .run(JSON.stringify(next), s, expected.messageId, JSON.stringify(expected)).changes === 1;
+  }
   acknowledge(s: string, id: string) {
     this.sql('UPDATE inputs SET item=NULL WHERE s=? AND id=?').run(s, id);
   }
