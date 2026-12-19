@@ -7,6 +7,7 @@ type Holder = Parameters<AccountGate['enter']>[1];
 export class RuntimeGate implements AccountGate {
   private readonly active = new Map<string, Set<Holder>>();
   private readonly barriers = new Map<string, Promise<void>>();
+  private readonly waiters = new WeakMap<Promise<void>, Set<() => void>>();
   private readonly drained = new Set<(account: AccountRef) => Promise<void>>();
 
   // 常驻驱动最后释放，避免和正在关闭的会话、探测进程争用同一条链路。
@@ -15,9 +16,32 @@ export class RuntimeGate implements AccountGate {
     return () => { this.drained.delete(fn); };
   }
 
-  async enter(account: AccountRef, holder: Holder) {
+  async enter(account: AccountRef, holder: Holder, signal?: AbortSignal) {
     const key = accountKey(account);
-    while (this.barriers.has(key)) await this.barriers.get(key);
+    for (;;) {
+      if (signal?.aborted) throw fault('CANCELLED', '账号操作已取消');
+      const barrier = this.barriers.get(key);
+      if (!barrier) break;
+      if (!signal) {
+        await barrier;
+        continue;
+      }
+      let waiters = this.waiters.get(barrier);
+      if (!waiters) {
+        waiters = new Set();
+        this.waiters.set(barrier, waiters);
+      }
+      let wake!: () => void;
+      const ready = new Promise<void>((resolve) => { wake = () => resolve(); });
+      waiters.add(wake);
+      try {
+        signal.addEventListener('abort', wake, { once: true });
+        await ready;
+      } finally {
+        waiters.delete(wake);
+        signal.removeEventListener('abort', wake);
+      }
+    }
     const group = this.active.get(key) ?? new Set<Holder>();
     const entry = { ...holder, stop: () => holder.stop() };
     group.add(entry);
@@ -55,6 +79,13 @@ export class RuntimeGate implements AccountGate {
     } finally {
       if (this.barriers.get(key) === done) this.barriers.delete(key);
       release();
+      // 在独占结束时统一唤醒，避免长时间排空时累积已取消等待者的 Promise 回调。
+      const waiters = this.waiters.get(done);
+      if (waiters) {
+        this.waiters.delete(done);
+        for (const wake of waiters) wake();
+        waiters.clear();
+      }
     }
   }
 }
@@ -62,7 +93,7 @@ export class RuntimeGate implements AccountGate {
 export function bindGate(gate: AccountGate, release: (account: AccountRef) => Promise<void>) {
   if (gate instanceof RuntimeGate) return { gate, off: gate.afterDrain(release) };
   const wrapper: AccountGate = {
-    enter: (ref, holder) => gate.enter(ref, holder),
+    enter: (ref, holder, signal) => gate.enter(ref, holder, signal),
     holders: (ref) => gate.holders(ref),
     exclusive: (ref, reason, fn) => gate.exclusive(ref, reason, async () => {
       await release(ref);

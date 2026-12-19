@@ -4,7 +4,8 @@ import type { DriverProcess } from '../contract.js';
 export interface Scope {
   signal?: AbortSignal;
   children?: Set<DriverProcess>;
-  clean?: (fn: () => Promise<void>) => void;
+  holdFailedStops?: boolean;
+  clean?: (fn: () => Promise<void>, child?: DriverProcess) => void;
 }
 
 export const starts = new AsyncLocalStorage<Scope | undefined>();

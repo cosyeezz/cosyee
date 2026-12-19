@@ -575,10 +575,11 @@ export interface KiroEndpoints {
 
 /** 切换出口、重新登录、删除账号之前先清空所有占用者，保证登录态只有一处在写 */
 export interface AccountGate {
-  /** 任何用到账号登录态或出口的活动开始前登记，结束时释放；排空期间新的登记排队等待 */
+  /** 任何用到账号登录态或出口的活动开始前登记，结束时释放；排空期间可取消等待 */
   enter(
     account: AccountRef,
     holder: { label: string; sessionId?: string; stop(): Promise<void> },
+    signal?: AbortSignal,
   ): Promise<() => void>;
   holders(account: AccountRef): { label: string; sessionId?: string }[];
   /** 停掉全部占用者并等它们退出，再执行 fn，完成后放行 */

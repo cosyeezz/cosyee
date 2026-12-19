@@ -20,12 +20,12 @@ export function trackStartSpawn(spawn: Spawn): Spawn {
     const child = spawn(command, args, { ...options, signal });
     const children = scope.children ??= new Set();
     children.add(child);
-    const remove = () => children.delete(child);
-    void child.exited.then(remove, remove);
+    const remove = () => { children.delete(child); };
+    void child.exited.then(remove, scope.holdFailedStops ? () => {} : remove);
     if (signal.aborted) {
       // 底层 spawn 也可能同步触发取消，此时上面的进程尚未登记。
       remove();
-      clean(() => child.stop());
+      clean(() => child.stop(), child);
       throw fault('CANCELLED', '已取消启动');
     }
     return child;
@@ -39,6 +39,8 @@ interface StartOptions {
   /** 同步交接句柄，避免 await 返回后再检查代次留下空窗。 */
   commit?: (session: DriverSession) => void;
   onCleanupError?: (error: unknown) => void;
+  /** 持有账号的启动在停止失败后另等真实退出。 */
+  holdFailedStops?: boolean;
 }
 
 /** 一次启动一个实例。取消立即结束等待，迟到的结果由本实例收尾。 */
@@ -49,9 +51,25 @@ export class StartAttempt {
   private committed = false;
   private fail?: (error: unknown) => void;
   private cleaning?: Promise<void>;
+  private failedExits?: Promise<boolean>;
+  private pendingCleanups = 0;
+  private unconfirmedStops = 0;
+
+  /** 只供排空重试判断能否等归还；退出通知拒绝不算确认。 */
+  get failedStopsExited() {
+    return !!this.failedExits && this.pendingCleanups === 0 && this.unconfirmedStops === 0;
+  }
 
   /** 仅观察已发起的清理，不等待 driver.start 返回。 */
   get cleanup() { return this.cleaning ?? Promise.resolve(); }
+
+  /** 账号归还另等 stop 失败的子进程，不阻塞启动失败的回报，也不等迟到的启动。 */
+  async cleanupExited() {
+    // abort 或底层 spawn 可同步重入退出，先让当前调用栈登记完清理。
+    await Promise.resolve();
+    if (this.cleaning) await this.cleaning;
+    return this.failedExits ?? true;
+  }
 
   cancel(reason = fault('CANCELLED', '引擎启动已取消')) {
     if (this.committed || this.signal.aborted) return;
@@ -63,12 +81,25 @@ export class StartAttempt {
     if (this.started) return Promise.reject(fault('CONFLICT', '启动保护已使用'));
     this.started = true;
     const { signal, timeoutMs = START_TIMEOUT_MS, isCurrent, commit, onCleanupError } = options;
-    const scope: Scope = { signal: this.signal };
-    const clean = (fn: () => Promise<void>) => {
+    const scope: Scope = { signal: this.signal, holdFailedStops: options.holdFailedStops };
+    const clean: NonNullable<Scope['clean']> = (fn, child) => {
+      this.pendingCleanups++;
       const task = (async () => {
         try { await starts.run(scope, fn); }
         catch (e) {
+          if (child && scope.holdFailedStops) {
+            this.unconfirmedStops++;
+            const exited = child.exited.then(() => {
+              this.unconfirmedStops--;
+              return true;
+            }, () => false);
+            this.failedExits = this.failedExits
+              ? Promise.all([this.failedExits, exited]).then(([previous, current]) => previous && current)
+              : exited;
+          }
           try { await onCleanupError?.(e); } catch { /* 清理错误不能覆盖启动错误 */ }
+        } finally {
+          this.pendingCleanups--;
         }
       })();
       this.cleaning = this.cleaning ? Promise.all([this.cleaning, task]).then(() => {}) : task;
@@ -87,7 +118,7 @@ export class StartAttempt {
         if (!this.fail) return;
         detach();
         this.controller.abort(error);
-        for (const child of scope.children ?? []) clean(() => child.stop());
+        for (const child of scope.children ?? []) clean(() => child.stop(), child);
         scope.children?.clear();
         reject(error);
       };

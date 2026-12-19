@@ -13,6 +13,7 @@ import { accountKey, asFault } from './common.js';
 import { connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
 import { forwardFetch, forwardSpawn } from './forward.js';
 import { RuntimeGate } from './gate.js';
+import { trackStartSpawn } from './startAttempt.js';
 
 export interface PlacementOptions {
   bindings: EgressBindings;
@@ -135,11 +136,11 @@ export class RuntimePlacement implements Placement {
       this.check(ref, target);
       const driver = await adapter.createDriver({
         platform: process.platform, machine: ref.machine, workDir, host: this.services(ref),
-        spawn: (command, args, o) => {
+        spawn: trackStartSpawn((command, args, o) => {
           this.check(ref, target);
           if (!this.options.spawn) throw fault('UNSUPPORTED', '未提供进程启动器');
           return this.options.spawn(command, args, o);
-        },
+        }),
         fetch: (input, init) => {
           this.check(ref, target);
           return (this.options.fetch ?? globalThis.fetch)(input, init);

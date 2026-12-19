@@ -13,7 +13,7 @@ async function reserve(gate: ForwardGate, ref: AccountRef, label: string, input?
   const leave = await gate.enter(ref, { label, async stop() {
     controller.abort();
     await (await ready)?.();
-  } });
+  } }, signal);
   const done = () => { resolve(); leave(); };
   if (signal.aborted) {
     done();

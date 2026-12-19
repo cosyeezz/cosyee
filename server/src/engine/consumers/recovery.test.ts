@@ -104,6 +104,7 @@ it.each(['dispose', 'close'])('%s 打断的回合下次启动会续跑，手动�
   } finally { await old.dispose(); old.release('hold'); }
   const { recovery, resume, f } = setup(database);
   recovery.start();
+  await advance(0);
   await advance();
   expect(resume.mock.calls).toEqual([['active']]);
   expect(f.requests).toHaveLength(1);
@@ -317,6 +318,7 @@ it.each(['dispose', 'close', '活跃库副本'])('冷启动后新消息取代旧
   const requests = store.get('s')?.requests;
   const resume = vi.spyOn(await f.registry.session('s'), 'resumeInterrupted');
   recovery.start();
+  await advance(0);
   await advance();
   expect(resume.mock.calls.map(([id]) => id)).toEqual([turnId]);
   expect(requests).toEqual([]);

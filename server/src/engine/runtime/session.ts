@@ -11,6 +11,7 @@ import { CompactionWatchdog } from './compactionWatchdog.js';
 import { HeldQueue } from './heldQueue.js';
 import { configure, invoke } from './operations.js';
 import { SessionEvents } from './events.js';
+import { StartAttempt } from './startAttempt.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
 
@@ -42,6 +43,13 @@ interface Delivery {
   replacements?: EngineEventMap['request'][];
 }
 
+interface Startup {
+  attempt: StartAttempt;
+  startingRecovery?: boolean;
+  cleanupError?: ReturnType<typeof asFault>;
+  releasing?: Promise<void>;
+}
+
 export class Session implements EngineSession {
   readonly sessionId: string;
   readonly machine: string;
@@ -55,7 +63,10 @@ export class Session implements EngineSession {
   private invalid = false;
   private chain = Promise.resolve();
   private generation = 0;
-  private leave?: () => void;
+  private startup?: Startup;
+  private pendingStops = 0;
+  private queuedWhileClosing = false;
+  private leave?: (starting: boolean) => void;
   private readonly temporaryIds = new Set<string>();
   private readonly knownTurns = new Set<string>();
   private readonly steering = new Set<string>();
@@ -132,12 +143,38 @@ export class Session implements EngineSession {
 
   // 只串行化控制命令，驱动回报直接折叠，不等当前命令完成。
   private serial<T>(fn: () => Promise<T>, shutdown = false): Promise<T> {
+    const closing = this.pendingStops > 0;
     const operation = this.chain.then(async () => {
       if (!shutdown) this.check();
+      // 关闭回调重入排队时，轮到它执行可能已经没有待处理的关闭了。
+      this.queuedWhileClosing = closing;
       try { return await fn(); } catch (e) { throw asFault(e); }
+      finally { this.queuedWhileClosing = false; }
     });
     this.chain = operation.then(() => {}, () => {});
     return operation;
+  }
+
+  private async checkCleanup(startup: Startup) {
+    // 旧代只观察自己的回收或首个错误，不能排在等待本次账号排空的新命令后面。
+    if (!startup.cleanupError) await (startup.releasing ?? startup.attempt.cleanup);
+    if (startup.cleanupError) throw startup.cleanupError;
+  }
+
+  private serialStop(fn: () => Promise<void>, mode: 'close' | 'shutdown' | 'drain' = 'close') {
+    // abort 监听器也可能重入。先挡住排在关闭前的启动，最后一次关闭完成后再放行。
+    this.pendingStops++;
+    const starting = this.live ? undefined : this.startup;
+    // 已进入 driver.start 的恢复交付由原串行命令结算，账号排空仍可撤销。
+    if (starting && (!starting.startingRecovery || mode === 'drain')) starting.attempt.cancel();
+    return this.serial(async () => {
+      if (starting) await this.checkCleanup(starting);
+      await fn();
+    }, mode !== 'close').finally(() => { this.pendingStops--; });
+  }
+
+  private checkStart() {
+    if (this.pendingStops || this.queuedWhileClosing) throw fault('CANCELLED', '引擎启动已取消');
   }
 
   describe(): EngineSessionInfo {
@@ -610,6 +647,8 @@ export class Session implements EngineSession {
   private releaseDriver() {
     this.queueRecovery = undefined;
     this.generation++;
+    const startup = this.live ? undefined : this.startup;
+    if (!startup) this.startup = undefined;
     if (this.replacements) {
       // 尚未有匹配回执。清掉离场代的候选，只保留原故障遗留且仍在的旧卡。
       const ids = new Set([...this.replacements.keys()].map(r => r.requestId));
@@ -618,8 +657,10 @@ export class Session implements EngineSession {
     }
     this.live = undefined;
     this.tools.clear();
-    this.leave!();
+    const leave = this.leave!;
     this.leave = undefined;
+    leave(!!startup);
+    startup?.attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
   }
 
   private receive(event: DriverEvent, fromDriver = true) {
@@ -741,7 +782,12 @@ export class Session implements EngineSession {
     }
   }
 
-  async start() {
+  start() { return this.startFor('normal'); }
+
+  private startFor(purpose: 'normal'): Promise<DriverSession>;
+  private startFor(purpose: 'retry' | 'recovery'): Promise<DriverSession | undefined>;
+  private async startFor(purpose: 'normal' | 'retry' | 'recovery'): Promise<DriverSession | undefined> {
+    this.checkStart();
     if (!this.live) {
       this.finishExit();
       this.requireExitSaved();
@@ -766,53 +812,120 @@ export class Session implements EngineSession {
       }
       this.failedStart = undefined;
     }
+    this.checkStart();
     const r = this.record;
     const placement = this.registry.placement;
     if (this.live) {
       placement.check(r.account, this.target);
       return this.live;
     }
+    if (this.startup) throw fault('CONFLICT', '引擎正在启动');
     const generation = ++this.generation;
-    let released!: () => void;
+    const attempt = new StartAttempt();
+    const startup: Startup = { attempt };
+    this.startup = startup;
+    const isCurrent = () => this.generation === generation && this.startup === startup;
+    const check = () => {
+      if (!isCurrent()) throw fault('ENGINE_UNAVAILABLE', '引擎启动时退出');
+      attempt.signal.throwIfAborted();
+    };
+    let settle!: () => void;
+    let released: Promise<boolean> | undefined;
     let draining = false;
-    const exited = new Promise<void>((resolve) => { released = resolve; });
-    const leave = await this.registry.gate.enter(r.account, {
-      label: '引擎会话', sessionId: this.sessionId, stop: () => Promise.race([exited,
-        this.serial(async () => {
-          if (generation !== this.generation) return;
-          draining = true;
-          await this.stop();
-        }, true)]),
-    });
-    this.leave = () => { leave(); if (!draining) released(); };
-    this.stream.publish('status', { status: 'starting' });
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    const onCleanupError = (error: unknown) => {
+      startup.cleanupError ??= asFault(error);
+      settle();
+      try { this.registry.options.log?.('warn', '引擎启动清理失败'); } catch { /* 保留原清理错误。 */ }
+    };
     try {
-      await this.engine.account(r.account);
-      const { driver, account, paths } = await placement.driver(r.account);
-      this.target = placement.check(r.account);
-      this.paths = paths;
-      const request = { ...this.engine.request(r), paths };
-      const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
-      await placement.mount(r.account, mounts, r.cwd);
-      const cwd = paths?.toGuest(r.cwd) ?? r.cwd;
-      r.paths = paths ? [{ guest: cwd, host: r.cwd }, ...mounts.map(({ host, guest }) => ({ host, guest }))] : undefined;
-      this.tools = new Set(resources.cosyeeTools.map((t) => t.name));
-      placement.check(r.account, this.target);
-      const live = await driver.start({
-        sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
-        kind: r.kind, resources, systemPrompt, native: r.native,
-        unattended: !!r.unattended, ephemeral: !!r.ephemeral,
-      }, (event) => { if (generation === this.generation) this.receive(event); });
-      if (generation !== this.generation) throw fault('ENGINE_UNAVAILABLE', '引擎启动时退出');
-      this.live = live;
-      if (live.native) r.native = live.native;
-      this.store.save(r);
+      const leave = await this.registry.gate.enter(r.account, {
+        label: '引擎会话', sessionId: this.sessionId, stop: async () => {
+          if (!isCurrent()) {
+            // 已报错的旧代只有在清理和退出均已确认后，重试才等本代实际归还。
+            if (startup.cleanupError && attempt.failedStopsExited && released && await released) return;
+            return this.checkCleanup(startup);
+          }
+          const stopped = this.serialStop(async () => {
+            if (!isCurrent()) return;
+            draining = true;
+            await this.stop();
+          }, 'drain');
+          await Promise.race([settled, stopped]);
+          await this.checkCleanup(startup);
+        },
+      }, attempt.signal);
+      if (!isCurrent() || attempt.signal.aborted) {
+        leave();
+        settle();
+        throw fault('CANCELLED', '引擎启动已取消');
+      }
+      this.leave = starting => {
+        if (!starting) {
+          leave();
+          if (!draining) settle();
+          return;
+        }
+        // 先隔离旧代，保留这次 enter 的归还函数。失败可先通知关闭方，不能代替真实退出。
+        startup.releasing = settled;
+        released = attempt.cleanupExited().then(exited => {
+          if (!exited) return false;
+          leave();
+          if (this.startup === startup) this.startup = undefined;
+          settle();
+          return true;
+        });
+        void released.catch(onCleanupError);
+      };
+      this.stream.publish('status', { status: 'starting' });
+      const live = await attempt.run(async (emit) => {
+        await this.engine.account(r.account);
+        check();
+        const { driver, account, paths } = await placement.driver(r.account);
+        check();
+        this.target = placement.check(r.account);
+        this.paths = paths;
+        const request = { ...this.engine.request(r), paths };
+        check();
+        const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
+        check();
+        await placement.mount(r.account, mounts, r.cwd);
+        check();
+        const cwd = paths?.toGuest(r.cwd) ?? r.cwd;
+        r.paths = paths ? [{ guest: cwd, host: r.cwd }, ...mounts.map(({ host, guest }) => ({ host, guest }))] : undefined;
+        this.tools = new Set(resources.cosyeeTools.map((t) => t.name));
+        placement.check(r.account, this.target);
+        check();
+        startup.startingRecovery = purpose === 'recovery';
+        return driver.start({
+          sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
+          kind: r.kind, resources, systemPrompt, native: r.native,
+          unattended: !!r.unattended, ephemeral: !!r.ephemeral,
+        }, emit);
+      }, event => this.receive(event), {
+        isCurrent,
+        holdFailedStops: true,
+        commit: session => {
+          if (session.native) r.native = session.native;
+          this.store.save(r);
+          check();
+          this.live = session;
+        },
+        onCleanupError,
+      });
+      check();
       if (!this.current.turn) this.stream.publish('status', { status: 'idle' });
       this.changed();
+      // 提交后通知可能同步触发退出。只有投递前还会重核准入的调用方能按未投递处理。
+      if (purpose !== 'normal' && !isCurrent()) return;
+      check();
       return live;
     } catch (e) {
-      this.exit({ reason: 'crashed', error: asFault(e).error });
+      if (isCurrent() && !this.live && this.leave) this.exit({ reason: 'crashed', error: asFault(e).error });
       throw e;
+    } finally {
+      startup.startingRecovery = false;
+      if (isCurrent() && !this.live) this.startup = undefined;
     }
   }
 
@@ -891,8 +1004,8 @@ export class Session implements EngineSession {
     const generation = this.generation;
     return this.serial(async () => {
       if (this.failedStart || this.generation !== generation || !ready()) return;
-      const live = await this.start();
-      if (this.live !== live || !ready()) return;
+      const live = await this.startFor('retry');
+      if (!live || this.live !== live || !ready()) return;
       // 同启动续接一样，收到匹配的开轮回执才登记系统消息。空批次不吸收普通队列。
       return this.prompt({ ...input, mode: 'queue', at: Date.now() }, false, { live, batch: [] });
     });
@@ -924,8 +1037,8 @@ export class Session implements EngineSession {
       // 启动中的自主回合结束也会安排 pump。队列未改变前，只能由有效订阅或显式 warm 放行。
       this.queueHeld = true;
       this.queueRecovery = undefined;
-      const live = await this.start();
-      if (!ready(live) || this.current.queue[0] !== item) return;
+      const live = await this.startFor('recovery');
+      if (!live || !ready(live) || this.current.queue[0] !== item) return;
       const { record, generation } = this;
       const continuation = { queue: this.current.queue, live, generation, record,
         account: accountKey(record.account), cwd: record.cwd };
@@ -939,8 +1052,8 @@ export class Session implements EngineSession {
     return this.serial(async () => {
       if (!ready()) return;
       this.queueHeld = true;
-      const live = await this.start();
-      if (!ready(live)) return;
+      const live = await this.startFor('recovery');
+      if (!live || !ready(live)) return;
       await this.prompt({ messageId: randomUUID(), source: 'system', mode: 'queue', at: Date.now(),
         content: [{ type: 'text', text }] }, false, { live, batch: this.current.queue });
     });
@@ -1180,15 +1293,15 @@ export class Session implements EngineSession {
     } finally { this.stopping = this.hostClosing = false; }
   }
 
-  shutdown() { return this.serial(() => this.stop(undefined, true), true); }
+  shutdown() { return this.serialStop(() => this.stop(undefined, true), 'shutdown'); }
   close(o?: { drain?: boolean }) {
-    return this.serial(async () => {
+    return this.serialStop(async () => {
       await this.stop(o, true);
       if (!this.persistent) this.registry.forget(this);
     });
   }
   remove() {
-    return this.serial(async () => {
+    return this.serialStop(async () => {
       await this.stop();
       const { native, cwd } = this.record;
       if (native) await this.engine.adapter.nativeHistory?.remove(native, cwd);

@@ -1,8 +1,10 @@
 import { ChildProcess } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { fault, type DriverProcess } from '../contract.js';
 import { fixture } from './fake-adapter.js';
-import { RuntimeGate, withAccount } from './gate.js';
+import { forwardFetch } from './forward.js';
+import { bindGate, RuntimeGate, withAccount } from './gate.js';
 
 const a = { type: 'scripted', machine: 'local', accountId: 'a' };
 const b = { ...a, accountId: 'b' };
@@ -108,6 +110,134 @@ describe('账号闸门', () => {
       await session.warm();
       expect(session.live).toBeDefined();
     } finally { await f.dispose(); }
+  });
+
+  it('已取消的登记不占用账号，也不停止或释放已有占用者', async () => {
+    const gate = new RuntimeGate();
+    const stop = vi.fn(async () => {});
+    const leave = await gate.enter(a, { label: '已有', stop });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(gate.enter(a, { label: '取消', stop }, controller.signal)).rejects.toMatchObject({
+      code: 'CANCELLED', message: '账号操作已取消',
+    });
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+    expect(gate.holders(a)).toMatchObject([{ label: '已有' }]);
+    expect(stop).not.toHaveBeenCalled();
+    leave();
+    expect(gate.holders(a)).toEqual([]);
+  });
+
+  it('同一独占期间连续取消 256 次不累积回调、等待者或监听', async () => {
+    const gate = new RuntimeGate();
+    const release = latch();
+    const exclusive = gate.exclusive(a, '排空', async () => {
+      await release.wait;
+      throw fault('CONFLICT', '排空失败');
+    });
+    const barrier = [...gate['barriers'].values()][0]!;
+    const then = vi.spyOn(barrier, 'then');
+    const waiters = gate['waiters'];
+    const stop = vi.fn(async () => {});
+    const other = new AbortController();
+    let next!: Promise<() => void>;
+    try {
+      for (let i = 0; i < 256; i++) {
+        const controller = new AbortController();
+        const pending = gate.enter(a, { label: '取消', stop }, controller.signal);
+        expect(waiters.get(barrier)?.size).toBe(1);
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(1);
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ code: 'CANCELLED' });
+        expect(waiters.get(barrier)?.size).toBe(0);
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      }
+      next = gate.enter(a, { label: '继续', stop }, other.signal);
+      expect(waiters.get(barrier)?.size).toBe(1);
+      expect(then.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(gate.holders(a)).toEqual([]);
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      then.mockRestore();
+      release.done();
+      await expect(exclusive).rejects.toMatchObject({ code: 'CONFLICT' });
+    }
+    const leave = await next;
+    expect(waiters.has(barrier)).toBe(false);
+    expect(getEventListeners(other.signal, 'abort')).toHaveLength(0);
+    expect(gate.holders(a)).toMatchObject([{ label: '继续' }]);
+    leave();
+    expect(gate.holders(a)).toEqual([]);
+  });
+
+  it('独占未结束时取消立即返回，另一等待者正常登记，两边都清理监听', async () => {
+    const gate = new RuntimeGate();
+    const started = latch();
+    const release = latch();
+    const finished = vi.fn();
+    const exclusive = gate.exclusive(a, '排空', async () => {
+      started.done();
+      await release.wait;
+    }).finally(finished);
+    await started.wait;
+    const stop = vi.fn(async () => {});
+    const cancelled = new AbortController();
+    const other = new AbortController();
+    const pending = gate.enter(a, { label: '取消', stop }, cancelled.signal);
+    const next = gate.enter(a, { label: '继续', stop }, other.signal);
+    try {
+      expect(getEventListeners(cancelled.signal, 'abort')).toHaveLength(1);
+      expect(getEventListeners(other.signal, 'abort')).toHaveLength(1);
+      cancelled.abort();
+      const tick = new Promise<void>((resolve) => { setImmediate(() => resolve()); });
+      await expect(Promise.race([pending, tick])).rejects.toMatchObject({
+        code: 'CANCELLED', message: '账号操作已取消',
+      });
+      expect(getEventListeners(cancelled.signal, 'abort')).toHaveLength(0);
+      expect(getEventListeners(other.signal, 'abort')).toHaveLength(1);
+      expect(finished).not.toHaveBeenCalled();
+      expect(gate.holders(a)).toEqual([]);
+    } finally {
+      release.done();
+      await exclusive;
+    }
+    const leave = await next;
+    expect(getEventListeners(other.signal, 'abort')).toHaveLength(0);
+    expect(gate.holders(a)).toMatchObject([{ label: '继续' }]);
+    expect(stop).not.toHaveBeenCalled();
+    leave();
+    expect(gate.holders(a)).toEqual([]);
+  });
+
+  it('forwardFetch 经 bindGate 向外部闸门透传请求使用的同一信号', async () => {
+    const gate = new RuntimeGate();
+    const enter = vi.fn(gate.enter.bind(gate));
+    const bound = bindGate({
+      enter,
+      holders: (ref) => gate.holders(ref),
+      exclusive: (ref, reason, fn) => gate.exclusive(ref, reason, fn),
+    }, async () => {});
+    const controller = new AbortController();
+    const start = vi.fn(async (_signal: AbortSignal) => new Response(null));
+    try {
+      await forwardFetch(bound.gate, a, controller.signal, start);
+      const signal = start.mock.calls[0]?.[0];
+      expect(signal).toBeDefined();
+      expect(enter.mock.calls[0]?.[2]).toBe(signal);
+      controller.abort();
+      expect(signal?.aborted).toBe(true);
+      expect(gate.holders(a)).toEqual([]);
+    } finally { bound.off(); }
+  });
+
+  it('外部闸门在取消后才返回释放函数时只释放一次，不启动请求', async () => {
+    const controller = new AbortController();
+    const leave = vi.fn();
+    const gate = { async enter() { controller.abort(); return leave; } };
+    const start = vi.fn(async () => new Response(null));
+    await expect(forwardFetch(gate, a, controller.signal, start)).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(leave).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('全部占用者并行停止，排空失败禁止写入，新登记按账号隔离且等待所有独占操作', async () => {
