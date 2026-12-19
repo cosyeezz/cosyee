@@ -1,7 +1,27 @@
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type {
   AccountRef, AskQuestion, EgressInfo, EngineErrorCode, EngineMessage, EngineType,
 } from '@cosyee/shared';
 import type { EngineRegistry } from '../contract.js';
+
+/** 只回收本次取得的临时目录，拒绝目录被替换为链接后越界清理。 */
+export async function createConformanceDir() {
+  const parent = await realpath(tmpdir());
+  const prefix = 'cosyee-conformance-';
+  const cwd = await mkdtemp(path.join(parent, prefix));
+  return {
+    cwd,
+    async cleanup() {
+      const target = await realpath(cwd);
+      if (target !== cwd || path.dirname(target) !== parent || !path.basename(target).startsWith(prefix)) {
+        throw new Error('一致性测试临时目录越界');
+      }
+      await rm(target, { recursive: true, force: true, maxRetries: 3 });
+    },
+  };
+}
 
 /** 只传数据，假 CLI 在另一进程时也能使用同一份剧本。末尾省略 end 等同正常完成。 */
 export type ScriptStep =

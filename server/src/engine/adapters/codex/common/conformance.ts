@@ -2,13 +2,12 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import type { DriverContext } from '../../../contract.js';
-import type { ConformanceFixture, ModelRequest, ScriptStep } from '../../../conformance/fixture.js';
+import { createConformanceDir, type ConformanceFixture, type ModelRequest, type ScriptStep } from '../../../conformance/fixture.js';
 import { createHostTestRegistry } from '../../../runtime/testing.js';
 import { createAgyAdapter } from '../../agy/index.js';
 import { createCodexAdapter } from '../index.js';
@@ -25,9 +24,9 @@ function barrier() {
 const external = 'http://example.invalid/mcp';
 const serverTools = [{ name: 'project_lookup' }];
 
-export async function scripted(type: Family) {
+/** 由调用方管理目录和注册中心，允许两套 RPC 在同一宿主并存。 */
+export async function scriptedCli(type: Family, cwd: string) {
   const codex = type === 'codex';
-  const cwd = await mkdtemp(path.join(tmpdir(), 'engine-c-rpc-'));
   const home = path.join(cwd, 'account');
   await mkdir(path.join(home, 'log'), { recursive: true });
   await writeFile(path.join(home, codex ? 'auth.json' : 'antigravity-oauth-token'), '{}');
@@ -36,7 +35,7 @@ export async function scripted(type: Family) {
     list: () => ({ list: ['a', 'disabled'].map(id => ({ id, label: id, active: id === 'a', disabled: id !== 'a', loggedIn: true })) }),
     accountFor: (id: string) => id === 'a' ? { dir: home } : null,
   };
-  const adapter = (codex ? createCodexAdapter : createAgyAdapter)({ machine: 'local', accounts, cli: { command: 'fake' } });
+  const adapter = (codex ? createCodexAdapter : createAgyAdapter)({ machine: 'local', accounts, cli: { command: 'fake-' + type } });
   const scripts: ScriptStep[][] = [];
   const gates = new Map<string, ReturnType<typeof barrier>>();
   const gate = (id: string) => {
@@ -258,8 +257,21 @@ export async function scripted(type: Family) {
       const hold = holds.get(sid);
       if (hold) { hold.entered.release(); await hold.resume.wait; }
       stop();
+      await exited;
     } };
   };
+  return {
+    adapter, home, spawn, scripts, requests, wire, processes, gate, holds,
+    assertStopped() { if (processes.size || errors) throw Error('假 CLI 发生错误或未退出'); },
+    inherit(stuck: boolean) { inherited = true; sticky = stuck; },
+    resumeUsage(u: Json) { baseline = u; },
+  };
+}
+
+export async function scripted(type: Family) {
+  const { cwd, cleanup } = await createConformanceDir();
+  const cli = await scriptedCli(type, cwd);
+  const { adapter, spawn, scripts, requests, wire, processes, gate, holds, inherit, resumeUsage } = cli;
   const fixtureTools = type === 'agy'
     ? [...tools, { name: 'FixtureAgent', category: 'agent' as const, inputSchema: { type: 'object' }, description: 'fixture' }]
     : tools;
@@ -289,13 +301,10 @@ export async function scripted(type: Family) {
     registerEngine() { unregister = registry.register(adapter); },
     async dispose() {
       for (const hold of holds.values()) hold.resume.release();
-      await registry.dispose();
-      await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
-      if (processes.size || errors) throw Error('假 CLI 发生错误或未退出');
+      try { await registry.dispose(); }
+      finally { await cleanup(); }
+      cli.assertStopped();
     },
   };
-  return Object.assign(fixture, { wire, processes, requests, adapter,
-    inherit(stuck: boolean) { inherited = true; sticky = stuck; },
-    resumeUsage(u: Json) { baseline = u; },
-  });
+  return Object.assign(fixture, { wire, processes, requests, adapter, inherit, resumeUsage });
 }
