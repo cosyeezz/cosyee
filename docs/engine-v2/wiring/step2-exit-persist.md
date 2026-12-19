@@ -24,7 +24,17 @@
 
 父版红测（交接记录，2026-12-19T14:09:26.484Z–2026-12-19T14:09:28.565Z）：7 项，4 失败、3 通过，环境错误 0、未捕获错误 0。SQLite 触发器 `reject stale` 拒绝首次标旧，`reject end` 拒绝写入回合结束时间（测试 13-23）。三项故障案中退出抛错，旧代仍持有账号占用；显式启动案在上报退出时即失败，未到 `warm()`，不能据此判断启动重试结果。两项无故障对照和 `failedStart` 案通过。
 
-候选首轮 `exitPersist-green-01` 通过 133/134，失败项暴露旧卡引用被替换的问题。`replacements` 以旧卡对象为键，复制已标旧的卡会使原键失效。`session.ts:487-496` 修正为沿用已有 `stale` 对象，按引用差异筛出本次新标旧的待答。边界测试 `exitBoundary-01` 通过 12/12。
+候选首轮 `exitPersist-green-01` 通过 133/134，失败项暴露旧卡引用被替换的问题。`replacements` 以旧卡对象为键，复制已标旧的卡会使原键失效。`session.ts:487-496` 修正为沿用已有 `stale` 对象，按引用差异筛出本次新标旧的待答。`exitBoundary-01` 是两文件合跑的标签：`exitBoundary` 5 项、`exitPersist` 7 项，合计通过 12/12，不是边界文件单独跑了 12 项。
+
+`exitBoundary-01.log:4-5` 可核对两文件的 5 + 7，`exitBoundary-01-vitest.json:1` 可核对总数 12。日志能确认测试根目录、两文件、文本报告和 JSON 输出路径，不能还原完整 argv、工作目录、环境变量、Node 路径、worker 数或是否禁用缓存。
+
+按 `run-targeted.mjs:7-25,36-46` 的规则复现（不是历史命令回放）：`cosyRoot` 为隔离副本内 `base/server` 的绝对路径，`cosyBoundary`、`cosyPersist` 为该副本下对应两份测试的绝对路径（文件清单见 `exit-ep04.jsonl:1`），`cosyLogs` 为独立的现有日志目录。使用本地 Vitest：
+
+```sh
+vitest run --root "$cosyRoot" --no-cache "$cosyBoundary" "$cosyPersist" \
+  --maxWorkers=4 --minWorkers=1 --reporter=default --reporter=json \
+  --outputFile.json="$cosyLogs/exitBoundary-01-vitest.json"
+```
 
 修复后复测（交接记录，2026-12-19 UTC 14:24:53.547–14:27:53.590）：定向 139/139 通过。引擎全量 106 文件、191 套件，2,393 过、7 项预期跳过、0 败。tsc 与动态清单检查 `check-engine-run` 均退出 0。
 
@@ -56,14 +66,40 @@
 
 去掉 `session.ts:487` 的 `!pending.staleSaved` 后，回合结束拒写时，重试 `close()` 会再次独立提交相同的 `stale` 快照，事件和最终状态却不变。`session.exitPersist.test.ts:99-108,126,133` 新增 SQLite 触发器，统计已标旧快照的重复写入。正常随 `store.end` 同事务执行的写入和计数会一起回滚，独立提交则留下计数。每次拒写后断言计数为 0，恢复前撤掉触发器。
 
-`ep04`（15:05:18–15:08:29）实跑 15 项，变异前和恢复后各通过 12/12。`caught` 9 项（含 `stale-again` 命中测试第 126 行），`review` 6 项，`invalid` 和 `survived` 均为 0。脚本退出码保留为 **1**。人工复核确认以下 6 项均检出业务失败，合计 15/15。
+`ep04`（交接记录 15:05:18–15:08:29）实跑 15 项。`exit-ep04.jsonl:3,66` 记录变异前和恢复后均通过 12/12（5 + 7）。脚本自动捕获 `caught` 9 项，另 6 项列入 `review`，人工核准后合计检出 15/15；`invalid` 和 `survived` 均为 0。交接记录的脚本退出码仍为 **1**，日志未记退出码，不能把人工核准写成脚本全绿。
 
-- `pending`、`start-finish`、`stop-finish` 抛出 `EngineFault`。
-- `start-require`、`stop-require` 应拒绝却成功，触发 Promise 断言。
-- `failed-tail` 重复释放，第二次调用报 `this.leave is not a function`。
+下表变异行号指 `session.ts`；断言行号默认指 `exitPersist`，`B` 指 `exitBoundary`。只列判定依据，不把伴随失败另计为命中。
+
+| 变异 | 位置与动作 | 检出依据 | 判定 |
+| --- | --- | --- | --- |
+| `throw` | 218 事务删除 `defer` 条件 | 110 `reject end` 触发“不应抛出”断言失败 | 自动 |
+| `end` | 388 删除 `!committed` 时的提前返回 | 120、128 回合变为 `null` | 自动 |
+| `release` | 466 删除 `releaseDriver()` | 62 占用未清（共 11 败） | 自动 |
+| `false-success` | 476 `false` 改为 `true` | 124 待答快照不符；`exitBoundary` 实得 5、期望 3 | 自动 |
+| `stale-again` | 487 删除 `!pending.staleSaved` | 126 重复写入 1 次，期望 0 次 | 自动 |
+| `stale-continue` | 491 删除保存失败时的返回 | 124 待答快照不符 | 自动 |
+| `error` | 498 改用 `ENGINE_UNAVAILABLE` | 139、169 状态或错误不符 | 自动 |
+| `early-closed` | 499 删除仍有回合时的提前返回 | 120、128 回合变为 `null` | 自动 |
+| `pending` | 505 不清空 `pendingExit` | 11 败，`EngineFault` | 人工 |
+| `start-finish` | 649 启动时删除 `finishExit()` | 1 败，`EngineFault` | 人工 |
+| `start-require` | 650 启动时删除 `requireExitSaved()` | 164 Promise 应拒绝却成功 | 人工 |
+| `stop-finish` | 1022 关闭时删除 `else finishExit()` | 5 败，`EngineFault` | 人工 |
+| `stop-require` | 1024 关闭时删除 `requireExitSaved()` | 130、125、151 Promise 应拒绝却成功 | 人工 |
+| `failed-tail` | 463 退出时删除 `return` | 180 重复释放，`TypeError: this.leave is not a function` | 人工 |
+| `no-turn-continue` | 501 无回合时删除保存失败后的返回 | B85 实得 5、期望 3 | 自动 |
+
+逐项 `actualSha` 与 `plan.diskSha` 一致。`exit-ep04.jsonl:1,8,12,…,64,65,68` 中原件、15 次恢复、恢复后检查及最终记录的 `session.ts` SHA-256 均为 `067F7D7846A4EB72857401C90480CA44C74290BF0EBABBAA4AE59D3051CCA86E`。未记录逐项恢复时刻。
 
 ## 补测后的最终门禁（2026-12-19 UTC）
 
 `ex04` 因服务重启中断，仅运行 28 套件、1,139 项，未生成报告，不计入结论。按补跑回执，`ex05-engine`（15:15:09.655–15:16:24.075）覆盖 106 文件、191 套件，2,393 过、7 项既有跳过、0 败。清单校验（15:16:47.897–15:16:48.452）与 `ex05-tsc`（15:16:52.677–15:17:22.109）均退出 0。
+
+## 独立复验（2026-12-19 UTC 15:42:27–15:42:55）
+
+**仅隔离轻测合格。** `80cfcb51` 与其唯一父版 `0247efd1` 使用相同两份测试。候选 `exitPersist` 7/7、`exitBoundary` 5/5，合计 12/12；父版分别为 3 过 4 败、0 过 5 败。另跑的 `failedStartExit` 两版各 54/54，不计入 12 项。
+
+独验未复跑变异、引擎全量、tsc 或计时。`time01` 仅为历史自测，合并未触发门禁不等于没有回退；`normalInterrupt` 正序超阈值，顺序差异仍待复核。`pendingExit` 只在本实例内存中保留，不保证重建后恢复。
+
+**独验前的自测交接原文**（其中“待外部独立复验”的进度以上述隔离轻测结果为准）：
 
 本包自测通过，仍待外部独立复验。`time01` 未重测，沿用上文结果和顺序差异说明。未测真实 CLI、真实账号、生产负载或拒写重试性能，不能据此判定全链路通过。
