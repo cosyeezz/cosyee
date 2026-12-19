@@ -140,11 +140,10 @@ export class Session implements EngineSession {
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
   invalidate() { this.invalid = true; this.compaction.reset(); this.stream.finish(); }
 
-  private rememberRequests(ending?: RecordData, hostClosing = this.hostClosing) {
+  private rememberRequests(ending?: RecordData, hostClosing = this.hostClosing, requests = this.current.requests) {
     // close 仍按契约关闭本实例的请求。宿主关闭时保留磁盘上的待答快照，冷启动时标 stale。
     if (hostClosing && this.current.turn && this.record.requests?.length) return false;
     const record = ending ?? this.record;
-    const requests = this.current.requests;
     record.requests = ending && requests.length ? requests.filter(r => r.stale) : requests;
     const saved = this.store.save(record) === true;
     if (ending && this.persistent && !saved) throw fault('INTERNAL', '回合结束时会话未保存');
@@ -207,8 +206,18 @@ export class Session implements EngineSession {
     this.flushNotifications();
   }
 
-  private transaction(work: () => void) {
-    this.publishPersisted(() => this.store.transaction(work));
+  private transaction(work: () => void, deferFailure = false) {
+    let committed = false;
+    try {
+      this.publishPersisted(() => {
+        this.store.transaction(work);
+        committed = true;
+      });
+    } catch (error) {
+      // 提交后派发通知的异常不是写库失败，不能重试事务。
+      if (!deferFailure || committed) throw error;
+    }
+    return committed;
   }
 
   private queue(items: EngineQueueItem[]) {
@@ -363,25 +372,27 @@ export class Session implements EngineSession {
     }).catch(() => this.registry.options.log?.('warn', '未能中断保存失败的回合'));
   }
 
-  private end(data: EngineEventMap['turn.end'], ts = Date.now()) {
+  private end(data: EngineEventMap['turn.end'], ts = Date.now(), exitHostClosing?: boolean) {
     this.saveUnsavedSteers();
     const turn = this.current.turn;
     if (!turn) return;
     // 先保存收尾后的快照，提交成功再改内存和重放窗口。
     const next = { ...this.record, lastActiveAt: ts };
     // drain 等到自然结束时，不保留请求或中断标记。
-    const hostClosing = this.hostClosing && data.outcome !== 'ok';
-    this.transaction(() => {
+    const hostClosing = (exitHostClosing ?? this.hostClosing) && data.outcome !== 'ok';
+    const committed = this.transaction(() => {
       const saved = this.rememberRequests(next, hostClosing);
       if (this.persistent) this.store.end(this.sessionId, turn, data, ts,
         hostClosing && data.outcome === 'interrupted', saved);
-    });
-    this.hostClosing = hostClosing;
+    }, exitHostClosing !== undefined && this.persistent);
+    if (!committed) return; // 已退出：保留当前回合，等显式启动或关闭时补存。
+    if (exitHostClosing === undefined) this.hostClosing = hostClosing;
     this.steering.clear();
     this.record.lastActiveAt = ts;
     this.record.requests = next.requests;
     this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled', false);
     this.stream.publish('turn.end', data, ts);
+    if (exitHostClosing !== undefined) return; // 退出统一在 closed 后通知，不再泵送。
     this.changed();
     if (!this.stopping) this.schedule();
   }
@@ -415,6 +426,12 @@ export class Session implements EngineSession {
     return true;
   }
 
+  private pendingExit?: {
+    data: Extract<DriverEvent, { kind: 'exit' }>['data'];
+    hostClosing: boolean;
+    staleSaved: boolean;
+  };
+
   private exit(data: Extract<DriverEvent, { kind: 'exit' }>['data']) {
     this.compaction.reset();
     if (!this.leave) return;
@@ -445,17 +462,53 @@ export class Session implements EngineSession {
       this.changed();
       return;
     }
-    if (error) {
-      this.publishPersisted(() => {
-        for (const request of this.current.requests) this.stream.publish('request', { ...request, stale: true });
-      }, () => this.rememberRequests());
-    }
-    this.end(error ? { outcome: 'error', error } : { outcome: 'interrupted' });
-    if (!error && this.current.requests.length) this.closeRequests('closed');
-    if (this.current.background.length) this.stream.publish('background', { tasks: [] });
+    this.pendingExit = { data: { ...data, error }, hostClosing: this.hostClosing, staleSaved: false };
     this.releaseDriver();
-    this.stream.publish('closed', { ...data, error, resumable: this.persistent });
+    this.finishExit();
+  }
+
+  private saveExitRequests(hostClosing: boolean, requests = this.current.requests) {
+    const next = { ...this.record };
+    try {
+      this.rememberRequests(next, hostClosing, requests);
+    } catch (error) {
+      if (!this.persistent) throw error;
+      return false;
+    }
+    this.record.requests = next.requests;
+    return true;
+  }
+
+  private finishExit() {
+    const pending = this.pendingExit;
+    if (!pending) return;
+    const { data, hostClosing } = pending;
+    const { error } = data;
+    if (error && !pending.staleSaved) {
+      // replacements 以旧卡对象为键，已 stale 的请求不能换引用或重复发布。
+      const previous = this.current.requests;
+      const requests = previous.map(r => r.stale ? r : { ...r, stale: true as const });
+      if (!this.saveExitRequests(hostClosing, requests)) return;
+      pending.staleSaved = true;
+      const changed = requests.filter((r, i) => r !== previous[i]);
+      this.publishPersisted(() => {
+        for (const request of changed) this.stream.publish('request', request);
+      });
+    }
+    this.end(error ? { outcome: 'error', error } : { outcome: 'interrupted' }, Date.now(), hostClosing);
+    if (this.current.turn) return;
+    if (!error && this.current.requests.some(r => !r.stale)) {
+      if (!this.saveExitRequests(hostClosing)) return;
+      this.closeRequests('closed', false);
+    }
+    if (this.current.background.length) this.stream.publish('background', { tasks: [] });
+    this.pendingExit = undefined;
+    this.stream.publish('closed', { ...data, resumable: this.persistent });
     this.changed();
+  }
+
+  private requireExitSaved() {
+    if (this.pendingExit) throw fault('INTERNAL', '无法保存引擎退出状态，请修复存储后再继续');
   }
 
   private releaseDriver() {
@@ -592,6 +645,10 @@ export class Session implements EngineSession {
   }
 
   async start() {
+    if (!this.live) {
+      this.finishExit();
+      this.requireExitSaved();
+    }
     this.saveUnsavedSteers();
     if (this.failedStart) {
       this.confirmFailedStart();
@@ -962,7 +1019,9 @@ export class Session implements EngineSession {
     try {
       if (this.failedStart && !this.live) this.saveFailedRequests();
       if (this.live) await this.live.close(o);
+      else this.finishExit();
       this.exit({ reason: 'closed' });
+      this.requireExitSaved();
       this.saveUnsavedSteers();
       this.confirmFailedStart();
       this.restart = false;
