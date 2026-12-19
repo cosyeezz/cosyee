@@ -23,9 +23,12 @@ function nativeUserId(entry: unknown) {
   return e.type === 'user' && typeof e.uuid === 'string' ? e.uuid : undefined;
 }
 
+const REQUEST_SAVE_ERROR = '待答状态保存失败，请修复存储后再继续。';
+
 interface Delivery {
   turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean; batch?: EngineQueueItem[];
   replyTo?: string;
+  replacements?: EngineEventMap['request'][];
 }
 
 export class Session implements EngineSession {
@@ -47,7 +50,13 @@ export class Session implements EngineSession {
   private readonly steering = new Set<string>();
   private queueHeld = false;
   private pending?: Delivery;
-  private failedStart?: { turnId: string; active: boolean; unconfirmed: Set<string>; system?: EngineQueueItem };
+  // 仅跟踪故障实例留下的原卡对象。下一代复用编号时，不能在受理前覆盖它。
+  private replacements?: Map<EngineEventMap['request'], { request: EngineEventMap['request']; turnId?: string } | undefined>;
+  private failedStart?: {
+    turnId: string; active: boolean; unconfirmed: Set<string>; system?: EngineQueueItem;
+    closed: Map<string, { reason: string; ts?: number }>;
+    reused: Set<string>; cancelled: Set<string>;
+  };
   private stopping = false;
   private hostClosing = false;
   private readonly compaction: CompactionWatchdog;
@@ -242,6 +251,11 @@ export class Session implements EngineSession {
         && (!requests.length || requests.some(r => r.stale))) {
       // 显式 close 后复用同一句柄时，旧快照只留在磁盘上。不能提前改动流、重放或 record。
       const next = { ...this.record, requests: requests.filter(r => !r.stale) };
+      const replacements = this.replacements && requests.flatMap(r => {
+        const candidate = this.replacements?.get(r);
+        return candidate && (!candidate.turnId || candidate.turnId === turn.turnId) ? [candidate.request] : [];
+      });
+      if (replacements) next.requests.push(...replacements);
       const closed = requests.filter(r => r.stale).map(({ requestId }) => ({
         requestId, reason: requestId === pending.replyTo ? 'answered' : 'cancelled',
       }));
@@ -251,7 +265,7 @@ export class Session implements EngineSession {
           this.store.transaction(() => {
             this.store.start(this.sessionId, turn, anchor);
             started = true;
-            this.store.save(next);
+            if (this.store.save(next) !== true) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
             if (pending.batch) this.store.enqueue(this.sessionId, pending.item);
             this.saveDelivery(next, turn.turnId, pending.item, pending.queued ? 'later' : 'start');
             for (const item of pending.batch ?? []) this.saveDelivery(next, turn.turnId, item, 'later');
@@ -261,9 +275,14 @@ export class Session implements EngineSession {
           this.failStart(pending);
           return;
         }
+        this.replacements = undefined;
         this.record.requests = next.requests;
         for (const close of closed) this.stream.publish('request.closed', close, ts);
         this.publishStart(turn, ts, pending, true);
+        if (replacements?.length) {
+          pending.replacements = replacements;
+          for (const request of replacements) this.stream.publish('request', request, ts);
+        }
       });
     } else {
       this.transaction(() => {
@@ -302,7 +321,11 @@ export class Session implements EngineSession {
     const { turnId, item, batch } = delivery;
     const unconfirmed = new Set([item.messageId, ...(batch ?? []).map(q => q.messageId)]);
     const tail = this.current.queue.filter(q => !unconfirmed.has(q.messageId));
-    const failed = { turnId, active: true, unconfirmed, system: batch ? item : undefined };
+    const failed = {
+      turnId, active: true, unconfirmed, system: batch ? item : undefined,
+      closed: new Map<string, { reason: string; ts?: number }>(),
+      reused: new Set<string>(), cancelled: new Set<string>(),
+    };
     this.failedStart = failed;
     this.confirmFailedStart();
     if (tail.length !== this.current.queue.length) this.queue(tail);
@@ -339,6 +362,35 @@ export class Session implements EngineSession {
     if (!this.stopping) this.schedule();
   }
 
+  // 故障轮没有自己的可见请求。只收口此前真实待答，退出后其余待答转为新消息续答。
+  // 保存失败时保留原快照和已经确认的结果，下一次显式操作先补存，不能再次转交驱动。
+  private saveFailedRequests() {
+    const failed = this.failedStart;
+    if (!failed || (this.live && !failed.closed.size)) return true;
+    const stale: EngineEventMap['request'][] = [];
+    const requests = this.current.requests.filter(r => !failed.closed.has(r.requestId)).map(r => {
+      if (this.live || r.stale) return r;
+      const next = { ...r, stale: true };
+      stale.push(next);
+      return next;
+    });
+    if (!stale.length && !failed.closed.size) return true;
+    try {
+      if (this.store.save({ ...this.record, requests }) !== true) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
+    } catch {
+      this.stream.publish('status', { status: this.live ? 'idle' : 'exited',
+        error: fault('INTERNAL', REQUEST_SAVE_ERROR).error });
+      return false;
+    }
+    this.record.requests = requests;
+    this.publishPersisted(() => {
+      for (const [requestId, { reason, ts }] of failed.closed) this.stream.publish('request.closed', { requestId, reason }, ts);
+      failed.closed.clear();
+      for (const request of stale) this.stream.publish('request', request);
+    });
+    return true;
+  }
+
   private exit(data: Extract<DriverEvent, { kind: 'exit' }>['data']) {
     this.compaction.reset();
     if (!this.leave) return;
@@ -354,10 +406,12 @@ export class Session implements EngineSession {
       if (!queued && !batch) this.queue([item, ...this.current.queue]);
     }
     if (this.failedStart) {
-      // 该轮没有提交。保留原请求和 inflight，不触发 closed 引起的撤卡。
-      if (this.current.background.length) this.stream.publish('background', { tasks: [] });
+      // 先隔离旧代回调，再通知观察者。保留原 inflight，不用 closed 撤掉旧计划。
       this.releaseDriver();
-      this.stream.publish('status', { status: 'exited', error: this.current.error });
+      this.publishPersisted(() => {
+        if (this.current.background.length) this.stream.publish('background', { tasks: [] });
+        if (this.saveFailedRequests()) this.stream.publish('status', { status: 'exited', error: this.current.error });
+      });
       this.changed();
       return;
     }
@@ -376,6 +430,12 @@ export class Session implements EngineSession {
 
   private releaseDriver() {
     this.generation++;
+    if (this.replacements) {
+      // 尚未有匹配回执。清掉离场代的候选，只保留原故障遗留且仍在的旧卡。
+      const ids = new Set([...this.replacements.keys()].map(r => r.requestId));
+      const held = this.current.requests.filter(r => r.stale && ids.has(r.requestId));
+      this.replacements = held.length ? new Map(held.map(r => [r, undefined] as const)) : undefined;
+    }
     this.live = undefined;
     this.tools.clear();
     this.leave!();
@@ -384,10 +444,27 @@ export class Session implements EngineSession {
 
   private receive(event: DriverEvent, fromDriver = true) {
     if (fromDriver && this.failedStart && event.kind !== 'exit') {
-      // 无轮号的帧也不能回落到上一轮。只允许故障前已有的后台任务收尾。
-      if (event.kind === 'turn.end') this.failedStart.active = false;
+      const failed = this.failedStart;
+      if (event.kind === 'turn.end') failed.active = false;
+      if (event.kind === 'request' || event.kind === 'request.closed') {
+        const id = event.data.requestId;
+        if (!this.current.requests.some(r => r.requestId === id && !r.stale)) return;
+        // 孤儿轮复用了编号，后续同号关闭不能证明属于原请求。结束后迟到的 cancelled
+        // 也可能来自本轮清场，须等真实答复、驱动确认失效或实例退出。
+        if (event.kind === 'request') failed.reused.add(id);
+        else if (!failed.reused.has(id) && !failed.closed.has(id)) {
+          if (!failed.active && event.data.reason === 'cancelled') failed.cancelled.add(id);
+          else {
+            failed.closed.set(id, { reason: event.data.reason, ts: event.ts });
+            this.saveFailedRequests();
+          }
+        }
+      }
       if (event.kind === 'background' && this.current.background.length) {
-        const tasks = event.data.tasks.filter(t => this.current.background.some(old => old.taskId === t.taskId));
+        const tasks = event.data.tasks.flatMap(t => {
+          const old = this.current.background.find(task => task.taskId === t.taskId);
+          return old ? [old.state === 'running' ? t : old] : [];
+        });
         this.stream.publish('background', { tasks }, event.ts);
       }
       return;
@@ -440,9 +517,24 @@ export class Session implements EngineSession {
         this.stream.publish('usage', data, ts, target);
         return;
       }
-      case 'request.closed':
-        if (!this.current.requests.some((r) => r.requestId === event.data.requestId)) return;
+      case 'request':
+        if (this.replacements && !this.current.turn) {
+          const prior = this.current.requests.find(r => r.requestId === event.data.requestId);
+          if (prior && this.replacements.has(prior)) {
+            this.replacements.set(prior, { request: event.data, turnId: this.pending?.turnId });
+            return;
+          }
+        }
         break;
+      case 'request.closed': {
+        const prior = this.current.requests.find(r => r.requestId === event.data.requestId);
+        if (!prior) return;
+        if (fromDriver && prior.stale) {
+          if (this.replacements?.has(prior)) this.replacements.set(prior, undefined);
+          return;
+        }
+        break;
+      }
     }
     if (event.kind === 'request' || event.kind === 'request.closed') {
       this.publishPersisted(() => {
@@ -457,12 +549,19 @@ export class Session implements EngineSession {
     if (this.failedStart) {
       this.confirmFailedStart();
       if (this.failedStart.unconfirmed.size) throw fault('INTERNAL', '无法保存交付凭据，请修复存储后再继续');
+      const { reused } = this.failedStart;
+      if (!this.saveFailedRequests()) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
+      if (this.current.requests.some(r => !r.stale && !reused.has(r.requestId))
+          || this.current.background.some(t => t.state === 'running')) {
+        throw fault('CONFLICT', '请先处理待答请求或等待后台任务结束');
+      }
       if (this.live) {
-        if (this.current.requests.some(r => !r.stale) || this.current.background.some(t => t.state === 'running')) {
-          throw fault('CONFLICT', '请先处理待答请求或等待后台任务结束');
-        }
         // 旧驱动还可能回报无轮号的帧，先等它真正退出再交给新一代。
         await this.stop();
+        if (!this.saveFailedRequests()) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
+      }
+      if (this.current.requests.length) {
+        this.replacements = new Map(this.current.requests.filter(r => r.stale).map(r => [r, undefined] as const));
       }
       this.failedStart = undefined;
     }
@@ -547,7 +646,10 @@ export class Session implements EngineSession {
       }
       if (unconfirmed()) throw e;
       // 已有 turn.start 是明确的交付证明，不能因迟到的失败而重发。
-      if (this.current.turn?.turnId === turnId) this.end({ outcome: 'error', error: asFault(e).error });
+      // 已交付且新实例仍持有同号待答，迟到的拒绝不能代替它的关闭或结束回执。
+      if (this.current.turn?.turnId === turnId && !delivery.replacements?.some(r => this.current.requests.includes(r))) {
+        this.end({ outcome: 'error', error: asFault(e).error });
+      }
     }
     return { state: 'started', turnId };
   }
@@ -713,10 +815,16 @@ export class Session implements EngineSession {
   }
 
   reply(requestId: string, reply: EngineReply) {
+    // 排入串行链时绑定旧卡，不能让在前的新投递把同编号答复交给另一实例。
+    const owner = this.failedStart;
+    const previous = this.current.requests.find(r => r.requestId === requestId);
     return this.serial(async () => {
+      if (previous && (owner || previous.stale)
+          && (owner !== this.failedStart || !this.current.requests.includes(previous))) return { ok: false, reason: 'stale' };
+      if (this.failedStart && !this.saveFailedRequests()) return { ok: false, reason: 'invalid' };
       const r = this.current.requests.find((r) => r.requestId === requestId);
       if (!r) return { ok: false, reason: 'stale' };
-      if (r.stale) {
+      if (r.stale || this.failedStart?.reused.has(requestId)) {
         const text = reply.kind === 'answer' ? JSON.stringify(reply.answers) : reply.kind === 'revise'
           ? reply.feedback : reply.kind === 'approve' ? '批准计划' : reply.message ?? '跳过问题';
         const result = await this.submit({
@@ -729,7 +837,21 @@ export class Session implements EngineSession {
         if (result.state === 'started' || !this.current.requests.includes(r)) return { ok: true };
       } else {
         const result = await this.live?.reply(requestId, reply);
+        const failed = this.failedStart;
+        if (failed && result) {
+          // reply 有时只返回结果，有时先同步发出 request.closed。
+          const gone = result.reason === 'stale' && this.live && !failed.reused.has(requestId);
+          if ((result.ok || gone) && !failed.closed.has(requestId)
+              && this.current.requests.some(item => item.requestId === requestId)) {
+            const reason = result.ok ? 'answered' : failed.cancelled.has(requestId) ? 'cancelled' : 'closed';
+            failed.closed.set(requestId, { reason });
+            this.saveFailedRequests();
+          }
+          return result;
+        }
         if (!result?.ok) return result ?? { ok: false, reason: 'stale' };
+        // 真实关闭后驱动可能立即复用编号，不能再给新卡补发 answered。
+        if (!this.current.requests.includes(r)) return result;
       }
       this.receive({ kind: 'request.closed', data: { requestId, reason: 'answered' } }, false);
       return { ok: true };
@@ -792,6 +914,7 @@ export class Session implements EngineSession {
     this.stopping = true;
     this.hostClosing = hostClosing && this.persistent;
     try {
+      if (this.failedStart && !this.live) this.saveFailedRequests();
       if (this.live) await this.live.close(o);
       this.exit({ reason: 'closed' });
       this.confirmFailedStart();
