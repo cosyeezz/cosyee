@@ -3,7 +3,7 @@ import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type 
 import { fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { Scheduler } from '../../../scheduler/index.js';
-import { launch, type ClaudeCli } from './cli.js';
+import { launch, warn, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
 import { inventory, policy, sdkRequest, userFrame, type Json, type Policy } from './resources.js';
 
@@ -43,6 +43,8 @@ export class ClaudeSession implements DriverSession {
   private stopping = false;
   private waiting?: EngineTurnEnd;
   private exited = false;
+  private terminal?: Extract<DriverEvent, { kind: 'exit' }>['data'];
+  private replacing?: ClaudeCli;
   private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
   private planMode = false;
@@ -55,13 +57,20 @@ export class ClaudeSession implements DriverSession {
     this.current = policy(spec);
   }
 
+  get launched() { return !!this.cli; }
+
   async open(compact = false) {
     const cli = await launch(this.ctx, { ...this.spec, native: this.native ?? undefined }, compact,
-      msg => this.frame(msg), () => this.exit(false));
+      msg => this.frame(msg), proc => {
+        if (proc === this.cli && proc !== this.replacing) this.exit();
+      }, proc => {
+        if (proc === this.cli) this.end(this.stopping);
+      });
     this.cli = cli;
     this.initTools = undefined;
     this.boot = this.current.defs;
     try {
+      if (cli.setupError) throw cli.setupError;
       const init = await cli.request('initialize', {
         sdkMcpServers: this.current.defs.length ? ['cosyee'] : [],
         hooks: {
@@ -79,7 +88,7 @@ export class ClaudeSession implements DriverSession {
       void cli.request('set_max_thinking_tokens', { thinking_display: 'summarized' }).catch(() => {});
       if (!compact) this.armIdle();
     } catch (error) {
-      await cli.stop();
+      await cli.stop().catch(() => cli.report('Claude 启动清理失败'));
       throw error;
     }
     return this;
@@ -191,10 +200,10 @@ export class ClaudeSession implements DriverSession {
     this.cancel('interrupted');
     // 压缩进程可能尚未启动，不能向旧进程发送中断再继续写入 /compact。
     if (this.compacting?.trigger === 'manual') {
-      void this.abort();
+      this.interruptStop();
       return;
     }
-    this.timeout(() => { void this.abort(); }, 5000);
+    this.timeout(() => this.interruptStop(), 5000);
     void this.cli.request('interrupt', {}, 5000).catch(() => {});
   }
 
@@ -564,7 +573,7 @@ export class ClaudeSession implements DriverSession {
       if (!this.closing) {
         this.rotating = this.replace(false).then(() => {
           if (!this.stopping) this.finish(end);
-        }).catch(() => this.exit(false));
+        }).catch(() => this.rotationFailed());
         return;
       }
     }
@@ -591,6 +600,7 @@ export class ClaudeSession implements DriverSession {
     if (dropped && !this.exited) this.emit({ kind: 'background', data: { tasks: [...this.tasks.values()] } });
     this.emit({ kind: 'turn.end', data: end });
     this.draining?.();
+    this.draining = undefined;
     this.armIdle();
   }
 
@@ -609,13 +619,24 @@ export class ClaudeSession implements DriverSession {
     this.compacting = undefined;
   }
 
+  private async rotationFailed() {
+    const cli = this.cli;
+    cli.report('Claude 压缩进程切换失败');
+    this.end(this.stopping);
+    // 写入 /compact 也可能失败。已发起的停止复用同一次结果。
+    await cli.stop().catch(() => {});
+    if (cli.closed) this.exit();
+  }
+
   private async replace(compact: boolean) {
-    await this.cli.stop();
+    this.replacing = this.cli;
+    try { await this.cli.stop(); }
+    finally { this.replacing = undefined; }
     if (!this.stopping && !this.exited && (compact || !this.closing)) await this.open(compact);
   }
 
   async compact({ focus, operationId }: DriverCompactOptions) {
-    if (this.exited || this.closing) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+    if (this.exited || this.closing || this.stopping) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
     if (!this.native) throw fault('SESSION_NOT_FOUND', '尚无可压缩的会话');
     if (this.turn || this.compacting || this.tasks.size) throw fault('CONFLICT', '当前会话仍有任务运行');
     this.begin(crypto.randomUUID(), []);
@@ -625,10 +646,7 @@ export class ClaudeSession implements DriverSession {
       if (this.stopping || this.exited) return;
       const text = '/compact' + (focus ? ' ' + focus : '');
       this.cli.write({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: [{ type: 'text', text }] } });
-    }).catch(async () => {
-      await this.cli.stop();
-      this.exit(false);
-    });
+    }).catch(() => this.rotationFailed());
   }
 
   async rewind(to: { anchor?: string; dropTurns: number }) {
@@ -654,7 +672,12 @@ export class ClaudeSession implements DriverSession {
   private clearIdle() {
     const cancel = this.idle;
     this.idle = undefined;
-    cancel?.();
+    if (!cancel) return;
+    const failed = () => warn(this.ctx, 'Claude 空闲回收注销失败');
+    try {
+      const result: unknown = cancel();
+      if (result) void Promise.resolve(result).catch(failed);
+    } catch { failed(); }
   }
 
   private armIdle(): void {
@@ -669,14 +692,19 @@ export class ClaudeSession implements DriverSession {
       this.clearIdle();
       if (this.exited || this.closing || this.stopping || this.turn) return;
       try {
-        if (this.tasks.size || this.cards.size || this.calls.size || this.compacting || hasBackground?.(sessionId)) {
+        if (this.tasks.size || this.cards.size || this.calls.size || this.compacting) return this.armIdle();
+        const busy: unknown = hasBackground?.(sessionId);
+        if (busy) {
+          // 宿主约定同步返回。意外的异步结果同样按未确认处理。
+          if (typeof busy !== 'boolean') void Promise.resolve(busy).catch(() =>
+            warn(this.ctx, '无法确认 Claude 后台任务状态，延后回收'));
           return this.armIdle();
         }
       } catch {
-        this.ctx.log('warn', '无法确认 Claude 后台任务状态，延后回收');
+        warn(this.ctx, '无法确认 Claude 后台任务状态，延后回收');
         return this.armIdle();
       }
-      return this.close();
+      return this.close().catch(() => this.cli.report('Claude 空闲回收失败'));
     };
     if (scheduler) {
       const id = scheduler.upsertKeyed({
@@ -686,33 +714,53 @@ export class ClaudeSession implements DriverSession {
       cancel = () => scheduler.unregister(id);
     } else {
       // 独立 engine-host 没有启动宿主的调度器。
-      const timer = setTimeout(() => {
-        void run()?.catch(() => this.ctx.log('warn', 'Claude 空闲回收失败'));
-      }, delayMs);
+      const timer = setTimeout(run, delayMs);
       timer.unref();
       cancel = () => clearTimeout(timer);
     }
     this.idle = cancel;
   }
 
-  private exit(closed: boolean) {
-    if (this.exited) return;
-    this.exited = true;
-    clearTimeout(this.timer);
-    this.clearIdle();
-    this.subagentTools.clear();
-    this.cancel('closed');
-    const error = closed ? undefined : fault('ENGINE_UNAVAILABLE', 'Claude 进程意外退出', { retryable: true }).error;
-    if (this.tasks.size) this.emit({ kind: 'background', data: { tasks: [] } });
+  // 连接不可用时先结算回合。只有当前写入者真正退出后才能发 exit 释放账号闸门。
+  private end(closed: boolean) {
+    if (!this.terminal) {
+      this.stopping = true;
+      const message = this.exited ? 'Claude 进程意外退出' : 'Claude 进程连接已断开';
+      const error = closed ? undefined : fault('ENGINE_UNAVAILABLE', message, { retryable: true }).error;
+      this.terminal = { reason: closed ? 'closed' : 'crashed', error };
+      clearTimeout(this.timer);
+      this.clearIdle();
+      this.subagentTools.clear();
+      this.cancel('closed');
+    }
+    if (this.exited && this.tasks.size) {
+      this.tasks.clear();
+      this.emit({ kind: 'background', data: { tasks: [] } });
+    }
     if (this.turn) this.finish(closed || this.turn.interrupted
       ? { outcome: 'interrupted', text: this.turn.text }
-      : { outcome: 'error', text: this.turn.text, error });
-    this.emit({ kind: 'exit', data: { reason: closed ? 'closed' : 'crashed', error } });
+      : { outcome: 'error', text: this.turn.text, error: this.terminal.error });
+    return this.terminal;
+  }
+
+  private exit() {
+    if (this.exited) return;
+    this.exited = true;
+    this.emit({ kind: 'exit', data: this.end(this.stopping) });
+  }
+
+  async closeAfterFailure() {
+    await this.close().catch(() => this.cli.report('Claude 会话清理失败'));
   }
 
   close(o?: { drain?: boolean }): Promise<void> {
+    if (this.closing) return this.closing;
+    const drain = !!o?.drain;
+    if (!drain) this.stopping = true;
+    // 先发布关闭回执，再撤卡、摘调度和调用外部停止，允许监听器重入。
+    this.closing = Promise.resolve().then(() => this.shutdown(drain));
     this.clearIdle();
-    return this.closing ??= this.shutdown(!!o?.drain);
+    return this.closing;
   }
 
   private async shutdown(drain: boolean) {
@@ -720,12 +768,20 @@ export class ClaudeSession implements DriverSession {
     await this.abort();
   }
 
+  private interruptStop() {
+    void this.abort().catch(() => this.cli.report('Claude 中断停止失败'));
+  }
+
   private async abort() {
     this.stopping = true;
     if (this.turn) this.turn.interrupted = true;
     this.cancel('closed');
-    await this.rotating;
-    await this.cli.stop();
-    this.exit(true);
+    try {
+      await this.rotating;
+      await this.cli.stop();
+    } finally {
+      this.end(true);
+      if (this.cli.closed) this.exit();
+    }
   }
 }
