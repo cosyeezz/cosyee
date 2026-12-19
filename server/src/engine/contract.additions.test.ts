@@ -292,6 +292,40 @@ describe('RegistryOptions.onEvent', () => {
       seen.push(event);
       if (event.kind !== 'message' || event.data !== 'trigger') return;
       session.stream.publish('message', 'queued-Q');
+      try {
+        session['publishPersisted'](() => {
+          session.stream.publish('message', 'inner');
+          throw new Error('写入失败');
+        });
+      } catch (error) {
+        errors.push((error as Error).message);
+      }
+    }, async (s) => {
+      session = s;
+      session.stream.publish('message', 'trigger');
+      expect(errors).toEqual(['写入失败']);
+      session.stream.publish('message', 'after');
+      expect(seen.map((event) => [event.seq, event.kind, event.data])).toEqual([
+        [1, 'message', 'trigger'],
+        [2, 'message', 'queued-Q'],
+        [4, 'message', 'after'],
+      ]);
+      const replayed = await eventsFromStart(session, session.stream.seq);
+      expect(replayed.map((event) => [event.seq, event.kind])).toEqual([
+        [1, 'message'], [2, 'message'], [3, 'message'], [4, 'message'],
+      ]);
+      expect(replayed[2]!.data).toBe('inner');
+    });
+  });
+
+  it('派发中开轮写库失败不留下任何事件，已入队的通知仍送达', async () => {
+    const seen: EngineEvent[] = [];
+    const errors: string[] = [];
+    let session!: Session;
+    await withEventSession((event) => {
+      seen.push(event);
+      if (event.kind !== 'message' || event.data !== 'trigger') return;
+      session.stream.publish('message', 'queued-Q');
       const { store } = session;
       const original = store.transaction.bind(store);
       const spy = vi.spyOn(store, 'transaction').mockImplementationOnce((work) => original(() => {
@@ -317,11 +351,11 @@ describe('RegistryOptions.onEvent', () => {
       expect(seen.map((event) => [event.seq, event.kind, event.data])).toEqual([
         [1, 'message', 'trigger'],
         [2, 'message', 'queued-Q'],
-        [4, 'message', 'after'],
+        [3, 'message', 'after'],
       ]);
       const replayed = await eventsFromStart(session, session.stream.seq);
       expect(replayed.map((event) => [event.seq, event.kind])).toEqual([
-        [1, 'message'], [2, 'message'], [3, 'turn.start'], [4, 'message'],
+        [1, 'message'], [2, 'message'], [3, 'message'],
       ]);
     });
   });
@@ -388,12 +422,20 @@ describe('RegistryOptions.onEvent', () => {
     });
   });
 
-  it('steer.consumed 事务回滚时 queue 与 message 通知均不发出', async () => {
+  it('steer.consumed 落库失败时同批显示消息与提示，待投记录保留待补存', async () => {
     const seen: EngineEvent[] = [];
-    const f = fixture(true, { onEvent: (_, event) => seen.push(event) });
+    let live: Session | undefined;
+    let ahead: number | undefined;
+    const f = fixture(true, { onEvent: (_, event) => {
+      seen.push(event);
+      if (event.kind === 'queue' && event.data.items.length === 0) {
+        ahead = live!.stream.seq - event.seq;
+      }
+    } });
     try {
       f.script([{ kind: 'gate', id: 'hold' }]);
       const session = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
+      live = session as unknown as Session;
       try {
         await session.send({ messageId: 'first', content: [{ type: 'text', text: '先' }] });
         await vi.waitFor(() => expect(session.state().turn).toBeTruthy());
@@ -414,9 +456,14 @@ describe('RegistryOptions.onEvent', () => {
         }
         expect(result).toMatchObject({ state: 'steered' });
         expect(store.pending(session.sessionId).map((item) => item.messageId)).toEqual(['steer-1']);
-        expect(seen.map((event) => event.kind)).toEqual(['queue']);
+        expect(seen.map((event) => event.kind)).toEqual(['queue', 'queue', 'message', 'notice']);
         expect(seen[0]!.kind === 'queue' && seen[0]!.data.items.map((item) => item.messageId))
           .toEqual(['steer-1']);
+        expect(seen[1]!.kind === 'queue' && seen[1]!.data.items).toEqual([]);
+        expect(seen[3]!.kind === 'notice' && seen[3]!.data).toEqual({
+          level: 'warn', code: 'INTERNAL', message: '插话已发送，但保存失败，稍后将补存。',
+        });
+        expect(ahead).toBe(2);
       } finally {
         await session.close();
         f.release('hold');

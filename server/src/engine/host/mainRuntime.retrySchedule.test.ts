@@ -840,7 +840,7 @@ it.each(['未装配目录', '权威目录'])('热点 SQL 对照 %s，同一在�
   }
   expect(h.prompts).toEqual(['a', 'a', 'a', 'a']);
   expect(h.onError).not.toHaveBeenCalled();
-  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 31 : 28));
+  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 30 : 27));
   console.info('hot SQL', mode, samples);
 });
 
