@@ -716,3 +716,34 @@ it('冷绑定只受同机同 id 删除影响，账号复核后才创建一次句
   expect(h.mains.peek('s')?.session).toBe(h.registry.peekLocal('s'));
   expect(h.onError).not.toHaveBeenCalled();
 });
+
+it('批量到期首次让出期间已关闭暖驱动，本轮不重启，次轮只重试一次', async () => {
+  const h = await setup();
+  await h.session.warm();
+  // 其余到期排期没有本机会话，只触发分片，不参与投递。
+  for (let i = 0; i < 63; i++) h.stops.set('missing-' + i, waiting);
+  const due = vi.spyOn(h.stops, 'pollDue');
+  h.accounts.mockClear();
+  const work = h.poll();
+  await h.session.close();
+  expect(due).toHaveReturnedWith(expect.objectContaining({ batches: expect.anything() }));
+  expect(h.accounts).not.toHaveBeenCalled();
+  await work;
+  expect(h.starts).toEqual(['a']);
+  expect(h.prompts).toEqual([]);
+  expect(h.f.requests).toHaveLength(0);
+  expect(h.stops.get('s')).toEqual(waiting);
+
+  await h.poll();
+  expect(h.starts).toEqual(['a', 'a']);
+  expect(h.prompts).toEqual(['a']);
+  expect(h.f.requests).toHaveLength(1);
+  expect(h.f.lastRequest()?.messages).toMatchObject([{ source: 'system' }]);
+  expect(h.stops.get('s')).toBeNull();
+  await h.poll();
+  expect(h.starts).toEqual(['a', 'a']);
+  expect(h.prompts).toEqual(['a']);
+  expect(h.f.requests).toHaveLength(1);
+  expect(h.stops.get('s')).toBeNull();
+  expect(h.onError).not.toHaveBeenCalled();
+});

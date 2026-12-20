@@ -732,3 +732,130 @@ it('临时会话的直发、插话和系统发送以及持久会话未受理暂�
     clean();
   } finally { reserve.mockRestore(); f.release('hold'); db.close(); await f.dispose(); }
 });
+
+function expectTimeoutNotice(h: Host) {
+  const hints = h.events.flatMap(event => {
+    if (event.kind !== 'notice') return [];
+    const { message } = event.data as { message: string };
+    return /无法确认|重发|放弃/.test(message) ? [message] : [];
+  });
+  expect(hints).toHaveLength(1);
+  for (const word of ['无法确认', '后续消息', '关闭会话', '重发', '放弃']) expect(hints[0]).toContain(word);
+}
+
+it('持久直发进入 prompt 后超时，原句柄显示未决队首但不能处置，后续消息不越过', async () => {
+  const h = await open(database(), []);
+  const first = msg('first', '保留直发原文');
+  const second = msg('second', '后续原文');
+  try {
+    h.hooks.prompt = async () => { throw fault('TIMEOUT', '等待投递回执超时'); };
+    await expect(h.s.send(first)).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(h.prompts).toMatchObject([{ messages: [first] }]);
+    expect(h.reservations).toMatchObject([[first]]);
+    const attempt = h.prompts[0]!.turnId;
+    const live = h.s.live;
+    expect(live).toBeTruthy();
+    const check = (rest: ReturnType<typeof msg>[]) => {
+      expect(h.s.live).toBe(live);
+      expect(h.s.state().queue).toMatchObject([{ ...first, state: 'started' }, ...rest]);
+      expect(h.s.store.pending('s')).toMatchObject([first, ...rest]);
+      expect(h.s.store.receipts.blocked('s')).toMatchObject([{ attempt, item: first }]);
+      expect(reserved(h)).toEqual([{ id: 'first', attempt, kind: 'prompt', position: 0, total: 1 }]);
+      expect(h.s.store.seen('s', 'first')).toBe(true);
+      expect(h.prompts).toHaveLength(1);
+      expectNoStart(h);
+      expectTimeoutNotice(h);
+    };
+    check([]);
+    expect(await h.s.resolveUnknown('first', 'resend')).toBe(false);
+    expect(await h.s.resolveUnknown('first', 'discard')).toBe(false);
+    expect(await h.s.send(second)).toEqual({ state: 'queued' });
+    await h.s.resumeQueue(() => true);
+    await nextTurn();
+    check([second]);
+  } finally { await h.dispose(); }
+});
+
+it('正常开轮结束后队首 prompt 超时，原位标未决且仅提示一次；续接整批同样冻结', async () => {
+  const h = await open(database(), []);
+  const second = msg('second', '同文'), third = msg('third', '同文');
+  try {
+    const { live, turn } = await startForSteer(h);
+    for (const item of [second, third]) expect(await h.s.send(item)).toEqual({ state: 'queued' });
+    const before = structuredClone(h.s.state().queue);
+    expect(before).toMatchObject([second, third]);
+    h.hooks.prompt = async () => { throw fault('TIMEOUT', '等待队首回执超时'); };
+    h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    await nextTurn();
+    expect(h.prompts).toMatchObject([{ messages: [msg('base')] }, { messages: [second] }]);
+    expect(h.reservations).toMatchObject([[msg('base')], [second]]);
+    expect(h.s.store.hasInflight('s', turn)).toBe(false);
+    expect(h.events.filter(e => e.kind === 'turn.end')).toMatchObject([{ data: { outcome: 'ok' } }]);
+    await h.s.resumeQueue(() => true);
+    await nextTurn();
+    expect(h.s.live).toBe(live);
+    expect(h.prompts).toHaveLength(2);
+    expect(h.events.filter(e => e.kind === 'turn.start')).toMatchObject([{ data: { turnId: turn } }]);
+    expect(h.s.state().queue).toEqual([{ ...before[0]!, state: 'started' }, before[1]]);
+    expect(h.s.store.pending('s')).toEqual(before);
+    expect(h.s.store.receipts.blocked('s')).toMatchObject([{ attempt: h.prompts[1]!.turnId, item: second }]);
+    expectTimeoutNotice(h);
+  } finally { await h.dispose(); }
+
+  const batch = await open(database(), tail());
+  try {
+    interruptBatch(batch);
+    batch.hooks.prompt = async () => { throw fault('TIMEOUT', '等待整批回执超时'); };
+    await expect(batch.s.resumeInterrupted('old', '续接', () => true)).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(batch.prompts).toHaveLength(1);
+    const request = batch.prompts[0]!;
+    const head = msg(request.messages[0]!.messageId, '续接');
+    const group = [head, second, third];
+    expect(request.messages).toMatchObject(group);
+    expect(batch.reservations).toMatchObject([group]);
+    const extra = msg('outside', '批外');
+    expect(await batch.s.send(extra)).toEqual({ state: 'queued' });
+    await batch.s.resumeQueue(() => true);
+    await nextTurn();
+    expect(batch.s.live).toBeTruthy();
+    expect(batch.prompts).toHaveLength(1);
+    expect(batch.s.state().queue).toMatchObject([...group.map(item => ({ ...item, state: 'started' })), extra]);
+    expect(batch.s.store.pending('s')).toMatchObject([...tail(), extra]);
+    expect(batch.s.store.hasInflight('s', 'old')).toBe(true);
+    expect(reserved(batch)).toEqual(group.map(({ messageId: id }, position) =>
+      ({ id, attempt: request.turnId, kind: 'prompt', position, total: 3 })));
+    expect(batch.events.filter(e => e.kind === 'turn.start')).toEqual([]);
+    expectTimeoutNotice(batch);
+  } finally { await batch.dispose(); }
+});
+
+it('同轮错误消息 ID 的 start 不确认，prompt 超时后迟到的正确 start 仅确认一次并撤掉未决项', async () => {
+  const h = await open(database(), []);
+  const first = msg('first', '原始消息');
+  try {
+    h.hooks.prompt = async request => {
+      h.emit(startEvent({ ...request, messages: [{ ...request.messages[0]!, messageId: 'wrong' }] }));
+      throw fault('TIMEOUT', '等待正确回执超时');
+    };
+    await expect(h.s.send(first)).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(h.prompts).toMatchObject([{ messages: [first] }]);
+    const request = h.prompts[0]!;
+    const attempt = request.turnId;
+    expectNoStart(h);
+    expect(h.s.state().queue).toMatchObject([{ ...first, state: 'started' }]);
+    expect(h.s.store.pending('s')).toMatchObject([first]);
+    expect(h.s.store.seen('s', 'first')).toBe(true);
+    expect(h.s.store.seen('s', 'wrong')).toBe(false);
+    expect(h.s.store.receipts.blocked('s')).toMatchObject([{ attempt, item: first }]);
+    expect(reserved(h)).toEqual([{ id: 'first', attempt, kind: 'prompt', position: 0, total: 1 }]);
+    h.emit(startEvent(request));
+    expect(h.s.state().turn?.turnId).toBe(attempt);
+    expect(h.s.state().queue).toEqual([]);
+    expect(h.db.prepare("SELECT id,attempt,state FROM delivery_receipts WHERE s='s'").all())
+      .toEqual([{ id: 'first', attempt, state: 'confirmed' }]);
+    expect(h.s.store.seen('s', 'wrong')).toBe(false);
+    h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    expect(await h.s.send(first)).toEqual({ state: 'duplicate' });
+    await expectDelivered(h, [first]);
+  } finally { await h.dispose(); }
+});

@@ -848,7 +848,9 @@ it.each(['未装配目录', '权威目录'])('热点 SQL 对照 %s，同一在�
 
     once('SELECT s,attempt FROM delivery_receipts INDEXED BY ');
     const sessionRead = 'SELECT data FROM sessions WHERE id=?';
-    expect(queries.filter(query => query === sessionRead)).toHaveLength(4);
+    const bindingRead = "SELECT json_extract(a.data, '$.account.machine', '$.account.type', '$.account.accountId', '$.cwd') AS fields FROM sessions a WHERE a.id=?";
+    expect(queries.filter(query => query === sessionRead)).toHaveLength(3);
+    expect(queries.filter(query => query === bindingRead)).toHaveLength(1);
     expect(matching('SELECT 1 FROM delivery_receipts ')).toHaveLength(4);
     expect(matching('PRAGMA ')).toEqual([
       'PRAGMA synchronous=FULL', 'PRAGMA synchronous', 'PRAGMA synchronous=NORMAL', 'PRAGMA synchronous',
@@ -856,7 +858,7 @@ it.each(['未装配目录', '权威目录'])('热点 SQL 对照 %s，同一在�
     once('SELECT 1 FROM stops st JOIN journal_identity ');
     const attempt = once('INSERT INTO delivery_attempts(');
     const binding = queries.indexOf(attempt) + 1;
-    expect(queries[binding]).toBe(sessionRead);
+    expect(queries[binding]).toBe(bindingRead);
     expect(queries[binding + 1]).toBe(once('INSERT INTO delivery_bindings('));
     once('INSERT INTO delivery_origins(');
     const head = once('INSERT INTO delivery_receipts(');

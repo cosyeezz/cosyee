@@ -1478,7 +1478,7 @@ export class Session implements EngineSession {
 
   private async prompt(item: EngineQueueItem, queued: boolean,
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
-      replyTo?: string): Promise<SendResult> {
+      replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
     this.checkWritable();
     const batch = recovery?.batch;
@@ -1541,6 +1541,12 @@ export class Session implements EngineSession {
             this.pending = undefined;
           }
         }
+        if (claim && this.pending === delivery && unconfirmed()) {
+          this.holdDelivery(delivery);
+          this.stream.publish('notice', { level: 'warn', code: asFault(e).code,
+            message: '无法确认消息是否已送达，后续消息已暂停发送。请等待回执，或关闭会话后选择整组重发或放弃。' });
+          onUnconfirmed?.();
+        }
         throw e;
       }
       if (unconfirmed()) throw e;
@@ -1555,14 +1561,15 @@ export class Session implements EngineSession {
 
   private schedule() {
     if (!this.activeQueue.length && !this.restart) return;
-    void this.serial(() => this.pump()).catch((e) => {
-      if (!this.invalid && !this.engine.closing) {
+    let warned = false;
+    void this.serial(() => this.pump(true, () => { warned = true; })).catch((e) => {
+      if (!warned && !this.invalid && !this.engine.closing) {
         this.stream.publish('notice', { level: 'warn', message: asFault(e).message, code: asFault(e).code });
       }
     });
   }
 
-  private async pump(allowRecovery = true) {
+  private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
     if (this.failedStart || this.busy || this.unknown.size || !this.live) return;
     if (this.restart) {
       await this.stop();
@@ -1577,8 +1584,8 @@ export class Session implements EngineSession {
       const live = await this.start();
       if (live !== recovery.live || !this.currentRecovery(recovery) || this.busy || this.queueHeld
           || this.activeQueue[0] !== item || (!this.deliverable(item) && !this.recoverableHeld(item))) return;
-      await this.prompt(item, true, { live, continuation: recovery });
-    } else if (this.deliverable(item)) await this.prompt(item, true);
+      await this.prompt(item, true, { live, continuation: recovery }, undefined, onUnconfirmed);
+    } else if (this.deliverable(item)) await this.prompt(item, true, undefined, undefined, onUnconfirmed);
   }
 
   // 第二个参数仅供本机到期重试使用，不进入 EngineSession 或 Link。
@@ -1998,6 +2005,7 @@ export class Session implements EngineSession {
 
   shutdown() { return this.serialStop(() => this.stop(undefined, true), 'shutdown'); }
   close(o?: { drain?: boolean }) {
+    this.registry.noteSessionClose(this);
     return this.serialStop(async () => {
       await this.stop(o, true);
       if (!this.persistent) this.registry.forget(this);

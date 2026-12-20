@@ -53,6 +53,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   private readonly peers = new Map<string, RemoteRegistry>();
   private readonly handles = new Map<string, Session>();
   private readonly listeners = new Set<(change: RegistryChange) => void>();
+  private readonly closeListeners = new Set<(id: string) => void>();
   private readonly unwatch: (() => void)[];
   private disposed?: Promise<void>;
 
@@ -230,6 +231,17 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     return this.handles.get(session.sessionId) === session;
   }
 
+  noteSessionClose(session: Session) {
+    if (!this.isCurrent(session)) return;
+    for (const notify of this.closeListeners) notify(session.sessionId);
+  }
+
+  watchSessionClose(notify: (id: string) => void) {
+    this.check();
+    this.closeListeners.add(notify);
+    return () => { this.closeListeners.delete(notify); };
+  }
+
   /** 查询冷会话期间只看已存在的句柄，不能把一次查询变成常驻会话。 */
   peekLocal(id: string) {
     this.check();
@@ -329,6 +341,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
       for (const off of this.unwatch) off();
       await Promise.all([...this.engines.values()].map((e) => e.unregister()));
       this.listeners.clear();
+      this.closeListeners.clear();
       this.store.close();
     }).catch((e) => { throw asFault(e); });
   }

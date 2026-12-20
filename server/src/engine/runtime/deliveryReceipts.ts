@@ -45,13 +45,17 @@ function valid(value: string) {
   return typeof value === 'string' && value.length > 0;
 }
 
+const bindingFields = "json_extract(a.data, '$.account.machine', '$.account.type', '$.account.accountId', '$.cwd') AS fields";
+const readBinding = `SELECT ${bindingFields} FROM sessions a WHERE a.id=?`;
+
 // 与 Session 的 [accountKey(account), cwd] 一致，只从持久会话取值，不信任消息字段。
-function sessionBinding(data: unknown): string | undefined {
-  if (typeof data !== 'string') return;
-  const record = JSON.parse(data);
-  const account = record?.account;
-  if (!account || !valid(account.machine) || !valid(account.type) || !valid(account.accountId) || !valid(record.cwd)) return;
-  return JSON.stringify([JSON.stringify([account.machine, account.type, account.accountId]), record.cwd]);
+function sessionBinding(fields: unknown): string | undefined {
+  if (typeof fields !== 'string') return;
+  const values: unknown = JSON.parse(fields);
+  if (!Array.isArray(values) || values.length !== 4) return;
+  const [machine, type, accountId, cwd] = values;
+  if (!valid(machine) || !valid(type) || !valid(accountId) || !valid(cwd)) return;
+  return JSON.stringify([JSON.stringify([machine, type, accountId]), cwd]);
 }
 
 export function bindingDigest(binding: string) {
@@ -245,7 +249,7 @@ export class DeliveryReceipts {
       }
       let digest: string | null = null;
       if (binding !== undefined) {
-        const current = sessionBinding(this.sql('SELECT data FROM sessions WHERE id=?').get(sessionId)?.data);
+        const current = sessionBinding(this.sql(readBinding).get(sessionId)?.fields);
         if (!valid(binding) || current !== binding) throw stale;
         digest = bindingDigest(current);
         changed(this.sql('INSERT INTO delivery_bindings(s,attempt,digest) VALUES(?,?,?)')
@@ -388,14 +392,14 @@ export class DeliveryReceipts {
   }
 
   private checkBinding(s: string, attempt: string, binding?: string): boolean {
-    const row = this.sql(`SELECT b.digest, a.data FROM delivery_receipts r INDEXED BY delivery_reserved
+    const row = this.sql(`SELECT b.digest, a.id AS sessionId, ${bindingFields} FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_bindings b ON b.s=r.s AND b.attempt=r.attempt
       LEFT JOIN sessions a ON a.id=r.s
       WHERE r.s=? AND r.attempt=? AND r.position=0 AND r.state='reserved'`).get(s, attempt);
     if (!row) return false;
     // 仅无会话的底层直调可处理无绑定凭证；不得用后来保存的账号补授旧预留。
-    if (row.data === null) return binding === undefined && row.digest === null;
-    const current = sessionBinding(row.data);
+    if (row.sessionId === null) return binding === undefined && row.digest === null;
+    const current = sessionBinding(row.fields);
     return current !== undefined && (binding === undefined || binding === current) && row.digest === bindingDigest(current);
   }
 

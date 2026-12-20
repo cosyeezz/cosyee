@@ -59,6 +59,7 @@ export class MainRuntime {
   /** 仅在本次冷重试期间，凭查目录前的原函数交接到实际句柄。 */
   private readonly cold = new WeakMap<() => boolean, (next: () => boolean) => void>();
   private readonly unwatch: () => void;
+  private pollClosed?: Set<string>;
   private readonly running = new Set<Promise<unknown>>();
   private poller?: RetryPoller;
   private started?: Promise<void>;
@@ -76,11 +77,13 @@ export class MainRuntime {
         retryIdle: session => this.activity(session.sessionId, session),
       };
     }, this.stops);
-    this.unwatch = registry.watch(change => {
+    const offChanges = registry.watch(change => {
       if (change.kind !== 'session.removed') return;
       void this.mains.release(change.sessionId, change.machine);
       if (change.machine === registry.machine) this.recovery.removed(change.sessionId);
     });
+    const offClose = registry.watchSessionClose(id => this.pollClosed?.add(id));
+    this.unwatch = () => { offChanges(); offClose(); this.pollClosed = undefined; };
     if (retryActions) this.actions = new ResetActions({
       ...retryActions, stops: this.stops, now, markUnread,
       switchSessionAccount: this.switchPort(retryActions),
@@ -156,6 +159,7 @@ export class MainRuntime {
 
   private capturePoll(id: string) {
     const { registry, retryActions } = this.options;
+    const closed = this.pollClosed;
     const session = registry.peekLocal(id);
     // 冷记录没有进程或在途回合。只在本次查询期间监听删除，防止同 id 重建又释放后
     // 数据完全相同。若别处已取得句柄，下一轮从实际句柄重新检查。
@@ -167,12 +171,14 @@ export class MainRuntime {
     let bound = session ? this.captureRetry(id)
       : () => !!record && !removed && !registry.peekLocal(id) && isDeepStrictEqual(this.localRecord(id), record);
     const { actions } = this;
-    if (!retryActions || !actions || !record) return { current: bound, release };
     // 查目录期间即使重写成同一份 waiting，也是新的排期。retrying 之后由 MainSession 接管。
     let rescheduled = false;
-    const off = this.stops.onChange((_, stop) => { if (stop?.state === 'waiting') rescheduled = true; }, id);
-    const current = () => !rescheduled && bound();
+    const current = () => !closed?.has(id) && !rescheduled && bound();
     if (!session) this.cold.set(current, next => { bound = next; });
+    if (!retryActions || !actions || !record) return {
+      current, release: () => { this.cold.delete(current); release?.(); },
+    };
+    const off = this.stops.onChange((_, stop) => { if (stop?.state === 'waiting') rescheduled = true; }, id);
     const { type } = record.account;
     return {
       current,
@@ -412,7 +418,9 @@ export class MainRuntime {
       }),
       track: work => this.track(work),
       stops: {
-        list(now?: number) {
+        list: (now?: number) => {
+          // tick 已拦截重入。首次让出前开始记录关闭，尚未 pin 的后续分片也受保护。
+          this.pollClosed = new Set<string>();
           function* mapStops<T>(rows: Iterable<{ sessionId: string; info: T }>) {
             for (const { sessionId, info } of rows) yield { sessionId, stop: info };
           }
@@ -424,7 +432,11 @@ export class MainRuntime {
           })() };
         },
         get: id => this.localRecord(id) ? stops.get(id) : null,
-        pin: id => stops.pin(id),
+        pin: id => {
+          const closed = this.pollClosed;
+          const pin = stops.pin(id);
+          return { current: () => !closed?.has(id) && pin.current(), release: pin.release };
+        },
         set: (id, stop, current) => stops.setIfCurrent(id, stop, () => !this.paused(id) && current?.() !== false),
         setScheduled: (id, stop, current, expected) => stops.setIfCurrent(id, stop,
           () => !this.paused(id) && current?.() !== false, undefined, expected),
