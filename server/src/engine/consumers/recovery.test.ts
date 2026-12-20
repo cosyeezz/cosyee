@@ -423,7 +423,8 @@ it('工具执行中停机补核实提示，结束工具后恢复通用提示', a
   } finally { await old.dispose(); old.release('hold'); }
   const { recovery, f } = setup(database);
   recovery.start();
-  await advance();
+  await advance(0);
+  await advance(1_000);
   expect(f.requests.map((r) => r.messages[0].content[0])).toEqual([
     { type: 'text', text: '服务已重启，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。' },
     { type: 'text', text: '服务已重启，从中断处继续。' },
