@@ -139,9 +139,12 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
       const { row, anchor, dropTurns, prefill } = s.store.point(s.sessionId, p.messageId);
       if (cap === 'rewind') {
         supported(live.rewind);
-        r.native = await live.rewind({ anchor, dropTurns });
-        s.store.branch(s.sessionId, row);
-        s.store.save(r);
+        const native = await live.rewind({ anchor, dropTurns });
+        s.saveConfiguration(r, saved => {
+          s.store.branch(s.sessionId, row);
+          saved.native = native;
+        });
+        r.native = native;
         return { prefill };
       }
       supported(live.fork);

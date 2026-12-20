@@ -43,6 +43,7 @@ paths:
 - [显示未确认投递并保留迟到回执，关闭会话跳过本轮重试，预留仅取绑定字段](../../engine-v2/wiring/step2-receipt-retry-closure.md)（待验）。原 lastActive 性能断言保留。开发定向 la-adj01 共31文件800/800，含四个新增用例与未改的 lastActive 全文件，0 败 0 跳；server tsc 退出码 0，错误 0。联合全量与主验待核。
 - [用 Claude 协议替身验证投递恢复、启动取消与真实退出](../../engine-v2/wiring/step2-claude-delivery-chain.md)（待独验）。覆盖忙时撤回、冷队列超时恢复、订阅关停接管与取消启动后迟退。cchain-adj04 定向 4/4，0 败 0 跳；server tsc 退出 0。未接真实 CLI 或账号。
 - [同轮消息 ID 不匹配后明确拒收，投递仍保持未决](../../engine-v2/wiring/step2-mismatched-rejection.md)（待独验）。错误 ID 不确认投递，也不开轮。后续明确拒收不撤销预留，重开后不自动重投或越过队首。仅新增回归测试。mm01-adj01 定向 6 文件 130/130，0 败 0 跳；server tsc 退出 0。
+- [回退时防止旧会话覆盖新绑定](../../engine-v2/wiring/step2-rewind-bound-write.md)（待独验）。双连接两例：等待驱动期间换号则拒写且不裁历史，仅更新非绑定字段则保留更新并完成回退。rw01-adj01 定向 12 文件 203/203，0 败 0 跳；server tsc 退出 0。
 - 已消费插话（候选待验）：保存失败仍出队并显示一次，提示「插话已发送，但保存失败，稍后将补存。」`unsavedSteers` 仅存于内存，回合结束、下次启动和关闭时尝试补存。若持续失败，会话重建后未确认的输入仍可能重复投递。
 - 退出补存（`runtime/session.ts`）：普通退出先隔离旧驱动、归还占用，再分阶段保存和发布。已 `stale` 的待答保留原引用，不重复发布。拒写时 `pendingExit` 在本实例保留原错误、`hostClosing` 和保存进度，不提前发 `closed`，仅显式启动或关闭时重试，不跨重建。`live.close()` 拒绝本身不代表已退出。
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。

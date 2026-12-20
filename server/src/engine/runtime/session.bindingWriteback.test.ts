@@ -130,3 +130,94 @@ it.each(['rememberRequests', 'saveFailedRequests', 'native', 'commit', 'send'])(
     }
   },
 );
+
+it.each(['换号', '仅更新非绑定字段'])(
+  'rewind.apply 等待驱动期间另一连接%s', async change => {
+    const database = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
+    const f = fixture(true, { database });
+    let peer: InstanceType<typeof DatabaseSync> | undefined;
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const resume = new Promise<void>(resolve => { release = resolve; });
+    let pending: Promise<unknown> | undefined;
+    try {
+      const { registry } = f;
+      const { store } = registry;
+      const account = { type: f.type, machine: registry.machine, accountId: 'a' };
+      expect(store.save({ sessionId: 's', kind: 'chat', account, cwd: f.cwd, model: 'one',
+        revision: 0, createdAt: 1, lastActiveAt: 1 })).toBe(true);
+      const s = await registry.session('s');
+      const db = peer = new DatabaseSync(database);
+      const row = () => db.prepare("SELECT * FROM sessions WHERE id='s'").get()!;
+      const read = () => JSON.parse(String(row().data)) as typeof s.record;
+      const history = () => ({
+        turns: db.prepare("SELECT * FROM turns WHERE s='s' ORDER BY rowid").all(),
+        frames: db.prepare("SELECT * FROM frames WHERE s='s' ORDER BY n").all(),
+        usages: db.prepare("SELECT * FROM usages WHERE s='s' ORDER BY rowid").all(),
+      });
+      const { driver } = await registry.placement.driver(account);
+      const start = driver.start.bind(driver);
+      const rewound = { kind: 'fake', id: 'rewound' };
+      driver.start = async (spec, callback) => {
+        const live = await start(spec, callback);
+        live.rewind = async () => {
+          enter();
+          await resume;
+          return rewound;
+        };
+        return live;
+      };
+      for (const messageId of ['one', 'two']) {
+        await s.send({ messageId, content: [{ type: 'text', text: messageId }] });
+        await nextTurn();
+      }
+      const before = history();
+      const ids = before.turns.map(turn => turn.id);
+      expect(ids).toHaveLength(2);
+      expect(before.frames.map(frame => frame.t)).toEqual(ids);
+      expect(before.usages.map(usage => usage.t)).toEqual(ids);
+      const original = read();
+      expect(original.account).toEqual(account);
+      expect(original.native).toBeTruthy();
+      expect(original.native).not.toEqual(rewound);
+      expect(s.record.native).toEqual(original.native);
+
+      pending = s.invoke('rewind', 'apply', { messageId: 'two' });
+      await Promise.race([entered, pending.then(() => { throw new Error('未等待驱动回退'); })]);
+      expect(history()).toEqual(before);
+      const switched = change === '换号';
+      const lastActiveAt = original.lastActiveAt + 1000;
+      const update = switched
+        ? db.prepare("UPDATE sessions SET data=json_set(data,'$.account.accountId','b') WHERE id='s'").run()
+        : db.prepare("UPDATE sessions SET data=json_set(data,'$.lastActiveAt',?,'$.title','peer') WHERE id='s'").run(lastActiveAt);
+      expect(update.changes).toBe(1);
+      const latest = row();
+      const saved = read();
+      expect(saved).toEqual(switched ? { ...original, account: { ...account, accountId: 'b' } }
+        : { ...original, lastActiveAt, title: 'peer' });
+      expect(store.get('s')).toEqual(saved);
+      expect(s.record.account).toEqual(account);
+      release();
+      if (switched) {
+        await expect(pending).rejects.toMatchObject({
+          code: 'SESSION_CLOSED', message: expect.stringMatching(/绑定.*(变|改|切换)|换号/),
+        });
+        expect(row()).toEqual(latest);
+        expect(s.record.native).toEqual(original.native);
+        expect(history()).toEqual(before);
+      } else {
+        await expect(pending).resolves.toEqual({ prefill: [{ type: 'text', text: 'two' }] });
+        expect(read()).toEqual({ ...saved, native: rewound });
+        expect(s.record.native).toEqual(rewound);
+        expect(history()).toEqual({
+          turns: before.turns.slice(0, 1), frames: before.frames.slice(0, 1), usages: before.usages.slice(0, 1),
+        });
+      }
+    } finally {
+      release();
+      await pending?.catch(() => {});
+      try { await f.dispose(); } finally { peer?.close(); }
+    }
+  },
+);
