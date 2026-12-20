@@ -5,6 +5,9 @@ paths:
   - web/src/ui/flow/toolIcon.ts
   - web/src/ui/icons/Icon.tsx
   - web/src/ui/icons/BrandIcon.tsx
+  - web/src/ui/icons/ServiceIcon.tsx
+  - web/src/ui/icons/serviceNames.ts
+  - web/src/ui/icons/brand/
   - web/src/ui/icons/ServerActionIcon.tsx
   - web/src/ui/flow/StatusIcons.tsx
   - web/src/ui/kit/SessionAvatar.tsx
@@ -18,6 +21,9 @@ paths:
 ---
 
 ## 概要
+
+- 隐私区的账号、动态码、内置浏览器和邮件共用 `ServiceIcon`。站点按 `serviceNames.ts` 中的主机和子域名匹配，动态码可按签发方识别，邮箱只取邮箱域名。保留自定义显示名。未知站点用通用图标，不从账号、网址路径或发件人昵称猜站点，不请求外部图标。图标只用于展示，登录绑定仍由服务端判断。
+- 增加服务时同步更新服务名和别名、图标及匹配测试。优先复用 BrandIcon 或本地 SVG，单色图标跟随文字颜色，在深浅主题分别检查列表和详情。
 
 - 绘制或复查角色头像时使用项目级 [draw-character-avatar](../../../.agents/skills/draw-character-avatar/SKILL.md)。[离线复查页](../../../.agents/skills/draw-character-avatar/review.html) 支持镜像、灰度、亮暗小图和八项自评。示例只用于选型，正式头像由 `SessionAvatar` 和 `SessionPortrait` 共用同一套素材。更新技能时同步 `.agents/skills` 和 `.claude/skills` 两份内容。
 

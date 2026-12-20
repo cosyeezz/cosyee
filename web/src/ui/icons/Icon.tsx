@@ -43,6 +43,7 @@ export type IconName =
   | 'pop-out' | 'dock-in' | 'star' | 'star-on'
   // 顶栏：打开 GitHub 项目主页
   | 'github'
+  | 'briefcase' | 'person' | 'graduation' | 'browser-window' | 'funnel' | 'login' | 'activity-list'
   // 账号弹层：管理账号
   | 'users'
   // 两步验证（2FA）与隐私
@@ -756,6 +757,13 @@ const SIMPLE: Record<string, JSX.Element> = {
 };
 
 const SIMPLE_24: Partial<Record<IconName, ReactNode>> = {
+  briefcase: <g strokeWidth="1.75"><rect x="2.5" y="6.5" width="19" height="14.5" rx="3" /><path d="M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6M3 12q9 4 18 0m-9 1v3" /></g>,
+  person: <g strokeWidth="1.7"><circle cx="12" cy="7.5" r="4" /><path d="M4.5 21a7.5 7.5 0 0 1 15 0" /></g>,
+  graduation: <path strokeWidth="1.65" d="m1.5 9 10.5-5 10.5 5L12 14 1.5 9Zm4 2v6c4 3.5 9 3.5 13 0v-6m4-2v8" />,
+  'browser-window': <g strokeWidth="1.7"><rect x="2.5" y="4" width="19" height="16" rx="2.5" /><path d="M3 9h18m-15-2.5h.1m3 0h.1" /></g>,
+  funnel: <path strokeWidth="1.7" d="M2.5 4h19L14 13v7.5l-4-2V13Z" />,
+  login: <path strokeWidth="1.7" d="M14 3h5a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-5M2.5 12H15m-5-5 5 5-5 5" />,
+  'activity-list': <path strokeWidth="1.75" d="M9 5h12M9 12h12M9 19h12M3 5h.5M3 12h.5M3 19h.5" />,
   'folder-lock': (
     <>
       <rect width="8" height="5" x="14" y="17" rx="1" />
