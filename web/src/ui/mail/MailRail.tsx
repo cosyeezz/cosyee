@@ -1,4 +1,6 @@
 import type { MailCategoryFilter } from '@cosyee/shared';
+import { ServiceIcon } from '../icons/ServiceIcon';
+import { mailboxHost } from '../icons/serviceNames';
 import { Icon, type IconName } from '../icons/Icon';
 import { IconButton } from '../kit';
 import type { MailData } from './useMailData';
@@ -35,7 +37,7 @@ export function MailRail({ data }: { data: MailData }) {
             <div key={c.id} className="cz-mail-nav-row">
               <button className={item(category === c.id)} aria-pressed={category === c.id}
                 onClick={() => { navigate('inbox'); pickCategory(c.id); }}>
-                <i className={`vh-rail__cat vh-rail__cat--${c.id === 'subscription' ? 'sub' : c.id}`} />
+                <Icon name={c.icon} size={15} />
                 <span className="vh-ellip">{c.name}</span><em>{list.counts[c.id] ?? 0}</em>
               </button>
               {c.cleanable && (
@@ -67,7 +69,7 @@ export function MailRail({ data }: { data: MailData }) {
           {accountRows.map(a => (
             <button key={a.id} className={item(acctFilter === a.id)} title={a.name}
               onClick={() => { navigate('inbox'); pickAcct(a.id); }}>
-              <i className="vh-acct-dot" style={{ background: a.color }} />
+              <ServiceIcon host={mailboxHost(data.acctById.get(a.id)?.email)} fallback="mail" size={16} />
               <span className="vh-ellip">{a.name}</span>
               {a.warn && <span className="ui-status-dot ui-status-dot--warn" aria-label={data.acctById.get(a.id)?.needsReauth ? '需要重新登录' : '连接异常'} />}
               <em>{a.unread}</em>

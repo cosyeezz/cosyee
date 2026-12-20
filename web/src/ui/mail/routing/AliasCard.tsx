@@ -19,6 +19,7 @@ import {
   type StatusDotTone,
 } from '../../kit';
 import type { MailData } from '../useMailData';
+import { ForwardMark } from './RoutingGlyphs';
 import { domainHealth } from './useMailRouting';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -137,23 +138,22 @@ export function AliasCard({ domain, alias, data, busy, onUpdate, onDelete }: Ali
   const disabled = !!busy || saving || deleting;
 
   return (
-    <article className={`cz-alias-card${alias.enabled ? '' : ' is-disabled'}`} aria-label={`别名 ${alias.address}`}>
-      <div className="cz-alias-card__main">
-        <div className="cz-alias-card__title">{alias.tag || alias.prefix}</div>
-        <div className="cz-alias-card__sub">
-          <span className="cz-alias-card__state">
-            <StatusDot tone={dotTone} />
-            {alias.enabled ? '启用' : '停用'}
-            {!health.ok && <span className="cz-alias-card__warn">域名异常</span>}
-          </span>
-          <span className="cz-alias-card__addr">{alias.address}</span>
-          <span className="cz-alias-card__to">转发至 {toText || '未设置'}</span>
-          {alias.tag && <span className="cz-alias-card__tag">{alias.tag}</span>}
-        </div>
-        {editErr && !editing && <div className="cz-mail-err" role="alert">{editErr}</div>}
+    <article className={`ui-card cz-alias-card cz-alias${alias.enabled ? '' : ' is-disabled'}`} aria-label={`别名 ${alias.address}`}>
+      <div className="cz-alias__head cz-alias-card__main">
+        <div className="cz-alias__title cz-alias-card__title">{alias.tag || alias.prefix}</div>
+        <span className="cz-alias__state cz-alias-card__state">
+          <StatusDot tone={dotTone} />
+          {alias.enabled ? '启用' : '停用'}
+          {!health.ok && <span className="cz-alias__warn cz-alias-card__warn">域名异常</span>}
+        </span>
       </div>
+      <div className="cz-alias__route cz-alias-card__sub">
+        <span className="cz-alias__addr cz-alias-card__addr">{alias.address}</span>
+        <span className="cz-alias__to cz-alias-card__to"><ForwardMark size={14} />转发至 {toText || '未设置'}</span>
+      </div>
+      {editErr && !editing && <div className="cz-mail-err" role="alert">{editErr}</div>}
 
-      <div className="cz-alias-card__ops">
+      <div className="cz-alias__ops cz-alias-card__ops">
         <CopyAction value={alias.address} label="账号" what="别名地址" disabled={disabled} />
         <CopyAction value={toText} label="转发至" what="转发邮箱" disabled={disabled} />
         <Button

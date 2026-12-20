@@ -19,6 +19,8 @@ import { formatTotpCode } from '../../core/twofa/totp';
 import { Fold, useFoldOpen } from '../context/Fold';
 import '../context/styles/section-fold.css';
 import { Icon } from '../icons/Icon';
+import { ServiceIcon } from '../icons/ServiceIcon';
+import { mailboxHost } from '../icons/serviceNames';
 import {
   Badge,
   Button,
@@ -44,6 +46,7 @@ import { BrowserProfilePicker, useBrowserProfiles } from '../browser/useBrowserP
 import type { VaultGate } from '../vault/hub/useVaultGate';
 import { useAccountOtp, type TwoFaCodeFetcher } from './useAccountOtp';
 import { MailRoutingSection } from './routing/MailRoutingSection';
+import { MailMark } from './routing/RoutingGlyphs';
 import type { MailData } from './useMailData';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -717,7 +720,10 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
         className={`cz-mail-acct-row${editing === a.id ? ' is-editing' : ''}`}
         style={{ '--acct': a.color } as React.CSSProperties}
       >
-        <span className="cz-mail-acct__dot" aria-hidden="true" />
+        <span className="cz-mail-acct__mark" aria-hidden="true">
+          <ServiceIcon host={mailboxHost(a.email)} fallback="mail" size={18} />
+          <i className="cz-mail-acct__color" />
+        </span>
         <div className="cz-mail-acct-row__info">
           <div className="cz-mail-acct-row__name">
             <span className="cz-mail-acct-row__label">{a.label || a.email}</span>
@@ -789,30 +795,44 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
         </div>
       )}
 
-      {groups.length > 0 && (
-        <div className="cz-mail-groups" aria-label="已添加的邮箱">
-          {groups.map((g) => (
-            <AccountGroupFold key={g.id} group={g}>
-              {g.accounts.map(renderRow)}
-            </AccountGroupFold>
-          ))}
-        </div>
-      )}
+      <section className="ui-surface cz-mail-accts__section" aria-labelledby="cz-mail-accts-title">
+        <header className="cz-mail-panel-head">
+          <span className="cz-mail-panel-head__mark" aria-hidden="true"><MailMark size={20} /></span>
+          <div className="cz-mail-panel-head__main">
+            <div className="cz-mail-panel-head__title-row">
+              <h2 id="cz-mail-accts-title" className="cz-mail-panel-head__title">邮箱账户</h2>
+              {accounts.length > 0 && <Badge variant="neutral">{accounts.length} 个账户</Badge>}
+            </div>
+            <p className="cz-mail-panel-head__desc">通过 IMAP 或微软账号收取邮件，可按服务商折叠管理。</p>
+          </div>
+          {editing === null && (
+            <div className="cz-mail-panel-head__ops">
+              <Button variant="neutral" onClick={startAdd}><Icon name="plus" size={14} />添加邮箱</Button>
+            </div>
+          )}
+        </header>
 
-      {editing === null ? (
-        <div className="cz-mail-accts__add">
-          <Button variant="neutral" onClick={startAdd}><Icon name="plus" size={14} />添加邮箱</Button>
+        {groups.length > 0 && (
+          <div className="cz-mail-groups" aria-label="已添加的邮箱">
+            {groups.map((g) => (
+              <AccountGroupFold key={g.id} group={g}>
+                {g.accounts.map(renderRow)}
+              </AccountGroupFold>
+            ))}
+          </div>
+        )}
+
+        {editing === null ? (
           <p className="cz-mail-accts__hint">{SECURITY_HINT}</p>
-        </div>
-      ) : (
-        <form
-          className="cz-mail-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (isOAuth && !editing) void startOAuth();
-            else void run('save');
-          }}
-        >
+        ) : (
+          <form
+            className="cz-mail-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (isOAuth && !editing) void startOAuth();
+              else void run('save');
+            }}
+          >
           <div className="cz-mail-form__title">{editing ? '编辑邮箱' : '添加邮箱'}</div>
           {accounts.length === 0 && (
             <p className="cz-mail-accts__hint">{SECURITY_HINT}</p>
@@ -1148,8 +1168,9 @@ export function MailAccounts({ client, withUnlock, accounts, presets, startAddin
               </>
             )}
           </div>
-        </form>
-      )}
+          </form>
+        )}
+      </section>
 
       {revealTarget && (
         <Dialog
