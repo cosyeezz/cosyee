@@ -2,7 +2,7 @@ import { copyText } from '../../core/browser';
 import { formatTotpCode } from '../../core/twofa/totp';
 import { buildGroupMap, formatGroupPath, normalizeTagColor } from '../../core/twofa/tree';
 import type { TwoFaTag } from '../../core/twofa/types';
-import { MemoTile } from '../vault/memo/MemoRow';
+import { ServiceIcon } from '../icons/ServiceIcon';
 import { Icon } from '../icons/Icon';
 import { Button } from '../kit';
 import { CountdownRing } from './CountdownRing';
@@ -58,7 +58,7 @@ export function TwoFactorDetail({ state }: { state: TwoFactorState }) {
   return (
     <div className="vh-dscroll">
       <header className="vh-dhead cz-2fa-detail-head">
-        <MemoTile large title={entry.issuer || entry.account} />
+        <ServiceIcon tile issuer={entry.issuer} fallback="twofa" size={32} />
         <div className="vh-dhead__text">
           <h2>{entry.issuer || entry.account}</h2>
           <p>{entry.algorithm} · {entry.digits} 位 · 每 {entry.period} 秒刷新</p>

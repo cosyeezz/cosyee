@@ -143,7 +143,7 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
     <div className="cz-group-line">
       <Button size="sm" disabled={editing || group.busy} onClick={() => edit({
         id: crypto.randomUUID(), alias: '', account: '', password: '', otp: '', url: '', profile: '', fields: [],
-      })}>＋ 新增条目</Button>
+      })}><Icon name="plus" size={15} />新增条目</Button>
     </div>
     {group.error && <span role="alert">{group.error}</span>}
     {editing && <fieldset ref={form} disabled={group.busy}>
@@ -201,13 +201,21 @@ export function AccountGroup({ item, toast, used, options, keepLoginItems = [] }
               {row.alias || '账号' + (index + 1)}</button>
               {rowStatus(row)}
             </div>
-            <div className="cz-group-line">
-              <Button size="sm" disabled={editing} onClick={() => void copy(row,row.account,'账号')}>账号</Button>
-              <Button size="sm" disabled={editing} onClick={() => void copy(row,'','密码','password')}>密码</Button>
-              <Button size="sm" disabled={editing} onClick={() => void copy(row,'','动态码','otp')}>动态码</Button>
-              <Button size="sm" disabled={editing} title={(row.url || group.url || '设置网站') + ' · ' + (recordFor(row)?.profile ? browser.profileLabel(recordFor(row)!.profile) : '未绑定')} onClick={() => open(row)}>访问页面</Button>
+            <div className="cz-group-actions" role="group" aria-label={(row.alias || row.account || '账号') + ' 快捷操作'}>
+              <IconButton disabled={editing} aria-label="复制账号" onClick={() => void copy(row,row.account,'账号')}>
+                <Icon name="copy" size={16} />
+              </IconButton>
+              <IconButton disabled={editing} aria-label="复制密码" onClick={() => void copy(row,'','密码','password')}>
+                <Icon name="key" size={16} />
+              </IconButton>
+              <IconButton disabled={editing} aria-label="复制动态码" onClick={() => void copy(row,'','动态码','otp')}>
+                <Icon name="twofa" size={16} />
+              </IconButton>
+              <IconButton disabled={editing} aria-label="访问页面" title={'访问页面 · ' + (row.url || group.url || '设置网站') + ' · ' + (recordFor(row)?.profile ? browser.profileLabel(recordFor(row)!.profile) : '未绑定')} onClick={() => open(row)}>
+                <Icon name="open-external" size={16} />
+              </IconButton>
               <DropdownMenu>
-                <DropdownMenuTrigger asChild><IconButton size="sm" disabled={editing} aria-label="条目操作"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
+                <DropdownMenuTrigger asChild><IconButton disabled={editing} aria-label="条目操作"><Icon name="more" size={16} /></IconButton></DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem onSelect={() => open(row,true)}>授权到 AI 账号</DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => edit(row)}>编辑条目</DropdownMenuItem>

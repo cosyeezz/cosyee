@@ -1,5 +1,6 @@
 import { formatTotpCode } from '../../core/twofa/totp';
-import { issuerColorKey, issuerInitial, normalizeTagColor, type EntryViewItem, type GroupViewItem } from '../../core/twofa/tree';
+import { ServiceIcon } from '../icons/ServiceIcon';
+import { normalizeTagColor, type EntryViewItem, type GroupViewItem } from '../../core/twofa/tree';
 import type { TwoFaTag, TwoFaGroup } from '../../core/twofa/types';
 import { Icon } from '../icons/Icon';
 import { CountdownRing } from './CountdownRing';
@@ -69,8 +70,6 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
     const isGhost = !!drag && drag.kind === 'entry' && drag.id === entry.id;
     const rawCode = codes[entry.id] ?? '------';
     const displayCode = formatTotpCode(rawCode);
-    const avColor = issuerColorKey(entry.issuer || entry.account);
-    const initial = issuerInitial(entry.issuer, entry.account);
     const entryTags = entry.tags.map((id) => tagMap.get(id)).filter((t): t is TwoFaTag => !!t);
     const linkedMails = mailByOtpId.get(entry.id) ?? [];
     const dragProps = section ? { 'data-drag-id': entry.id, ...rowHandlers('entry', entry.id, section) } : {};
@@ -94,9 +93,7 @@ export function TwoFactorList({ state }: { state: TwoFactorState }) {
         onContextMenu={(e) => openEntryContext(entry, e)}
         {...dragProps}
       >
-        <span className={`cz-2fa-av is-c-${avColor}`} aria-hidden="true">
-          {initial}
-        </span>
+        <ServiceIcon tile issuer={entry.issuer} fallback="twofa" size={19} />
 
         <div className="cz-2fa-row__info">
           <div className="cz-2fa-row__top">

@@ -1,6 +1,16 @@
-.vh-memo-row { height: 52px; }
+.vh-memo-row {
+  min-height: var(--vh-row-h); padding: var(--sp-2); gap: var(--sp-1);
+}
+.vh-memo-row .vh-row__main { gap: var(--sp-1); }
+.vh-memo-row .vh-row__title { white-space: normal; overflow-wrap: anywhere; }
+.vh-memo-row .vh-row__title .vh-ellip { line-height: 1.45; }
+.vh-memo-select:focus-visible { outline: 2px solid var(--accent); border-radius: var(--r-sm); }
+.vh-memo-list .ui-input-wrap { min-height: var(--ctl-xl); }
+.vh-memo-list .vh-list__foot { justify-content: space-between; }
+.vh-memo-list .vh-row__end:empty { display: none; }
+.vh-memo-list .vh-row__end { flex-wrap: wrap; max-width: 40%; justify-content: flex-end; }
 .vh-memo-select {
-  flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 10px;
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--sp-3);
   background: transparent; border: 0; padding: 0; text-align: left; font: inherit; cursor: pointer;
 }
 .vh-memo-select::after { content: ''; position: absolute; inset: 0; }

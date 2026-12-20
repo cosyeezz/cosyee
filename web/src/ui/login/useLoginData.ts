@@ -8,6 +8,7 @@ import { filterLogins, groupKey, mergeGroups, type Filter } from './loginFormat'
 type Context = Pick<HubTabContext, 'target' | 'consumeTarget'> & {
   gate: Pick<HubTabContext['gate'], 'locked' | 'generation'>;
 };
+type RefreshWrite = { pending?: boolean; error?: string };
 
 export function useLoginData(client: LoginClient, { gate: { locked, generation }, target, consumeTarget }: Context) {
   const [items, setItems] = useState<KeepLoginItem[] | null>(null);
@@ -22,6 +23,8 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   const [now, setNow] = useState(Date.now);
   const active = useRef(false);
   const request = useRef(0);
+  const writing = useRef(new Set<string>());
+  const [refreshWrites, setRefreshWrites] = useState(new Map<string, RefreshWrite>());
   const handled = useRef<number>();
 
   const browser = useBrowserProfiles(!locked);
@@ -47,6 +50,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     setItems(null);
     setErr('');
     setSiteGroups([]);
+    setRefreshWrites(new Map());
     setSelId(undefined);
     setQuery('');
     setFilter('all');
@@ -56,6 +60,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     const off = client.subscribe?.(load);
     return () => {
       active.current = false;
+      writing.current = new Set();
       groupWrite.current = { pending: false };
       request.current++;
       off?.();
@@ -69,6 +74,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
   }, [locked]);
 
   const locate = useCallback((item: KeepLoginItem) => {
+    setItems(prev => prev && !prev.some(i => i.id === item.id) ? [...prev, item] : prev);
     setQuery('');
     setFilter('all');
     setSelId(item.id);
@@ -120,6 +126,35 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
     }
   }, [client, siteGroups]);
 
+  const updateItem = useCallback((saved: KeepLoginItem) => {
+    if (!active.current) return;
+    setItems(prev => prev?.map(i => i.id === saved.id ? saved : i) ?? null);
+  }, []);
+
+  // 切换视角会卸载开关。按记录保留待写入的值和失败提示，重新解锁后丢弃旧请求。
+  const setRefresh = async (id: string, enabled: boolean) => {
+    const requests = writing.current;
+    if (!active.current || requests.has(id)) return;
+    requests.add(id);
+    setRefreshWrites(prev => new Map(prev).set(id, { pending: enabled }));
+    let error = '';
+    try {
+      const saved = await client.upsert({ id, paused: !enabled });
+      if (requests === writing.current) updateItem(saved);
+    } catch (e) { error = errText(e); }
+    finally {
+      requests.delete(id);
+      if (requests === writing.current) {
+        setRefreshWrites(prev => {
+          const next = new Map(prev);
+          if (error) next.set(id, { error });
+          else next.delete(id);
+          return next;
+        });
+        load();
+      }
+    }
+  };
   const { matches: visible, counts } = useMemo(() => filterLogins(items ?? [], now, query, filter, browser.profileLabel), [items, now, query, filter, browser.profileLabel]);
   const rows = useMemo(() => mergeGroups(visible), [visible]);
   const rowOf = useCallback((item: KeepLoginItem): KeepLoginItem[] => {
@@ -130,7 +165,7 @@ export function useLoginData(client: LoginClient, { gate: { locked, generation }
 
   return {
     client, query, setQuery, filter, setFilter, counts, items, visible, err, load, stamp, profiles, rows, siteGroups, saveGroups, rowOf, selected, setSelId, locate, revision, now,
-    reloadProfiles: browser.reload,
+    updateItem, setRefresh, refreshWrites, reloadProfiles: browser.reload, renameProfile: browser.renameProfile, profilesLoaded: browser.loaded,
     browserProfiles: browser.profiles, profileLabel: browser.profileLabel, createProfile,
   };
 }

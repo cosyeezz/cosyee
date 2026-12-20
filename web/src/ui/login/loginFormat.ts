@@ -1,5 +1,6 @@
 import type { KeepLoginGroup, KeepLoginItem } from '@cosyee/shared';
 import type { StatusDotTone } from '../kit';
+import { serviceTitle } from '../icons/serviceNames';
 
 export const filters = { all: '全部', ok: '已登录', bad: '需处理', pending: '待确认', unbound: '未绑定', paused: '暂停', cooling: '冷却' };
 export type Filter = keyof typeof filters;
@@ -15,7 +16,7 @@ export function filterLogins(items: KeepLoginItem[], now: number, query: string,
   const counts = { all: 0, bad: 0, pending: 0, ok: 0, unbound: 0, paused: 0, cooling: 0 };
   const q = query.trim().toLowerCase();
   const matches = [...new Map(items.map(i => [i.id, i])).values()].filter(i => {
-    if (q && ![i.siteId, i.name, i.account, i.profile, i.profile && label(i.profile)].some(v => v?.toLowerCase().includes(q))) return false;
+    if (q && ![i.siteId, i.name, serviceTitle(i.siteId), i.account, i.profile, i.profile && label(i.profile)].some(v => v?.toLowerCase().includes(q))) return false;
     const group = i.conflict ? 'bad' : !i.logicalId ? 'unbound' : !i.profile ? 'bad' :
       i.status === 'in' ? 'ok' : i.status === 'out' || i.status === 'mismatch' ? 'bad' : 'pending';
     const cooling = (i.cooldownUntil ?? 0) > now;

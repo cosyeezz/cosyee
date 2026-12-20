@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { KeepLoginItem, KeepLoginRuleValidation, KeepLoginRuleVersion, KeepLoginStatus } from '@cosyee/shared';
 import { Button, Dialog, IconButton, Select, TextField } from '../kit';
+import { Icon } from '../icons/Icon';
 import { defaultClient, errText, type LoginClient } from './loginClient';
 import { labels } from './loginFormat';
 
@@ -17,13 +18,13 @@ export function RuleButton({ item, client = defaultClient, load }: {
   const title = item.ruleSource === 'generic' ? '新增专用判断逻辑' : '优化判断逻辑';
   return <>
     <IconButton size="sm" variant="ghost" title={title} aria-label={title + ' · ' + item.account}
-      onClick={() => setOpen(true)}>AI</IconButton>
+      onClick={() => setOpen(true)}><Icon name="shield" size={15} /></IconButton>
     {open && <RuleDialog key={item.id} {...{ item, client, title, load }} close={() => setOpen(false)} />}
   </>;
 }
 
-function RuleDialog({ item, client, title, close, load }: {
-  item: KeepLoginItem; client: LoginClient; title: string; close: () => void; load?: () => void;
+export function RuleDialog({ item, client, title, close, load, profile }: {
+  item: KeepLoginItem; client: LoginClient; title: string; close: () => void; load?: () => void; profile?: string;
 }) {
   const [expected, setExpected] = useState<KeepLoginStatus>('unknown');
   const [marker, setMarker] = useState('');
@@ -64,7 +65,7 @@ function RuleDialog({ item, client, title, close, load }: {
       <Button size="sm" variant="primary" loading={busy} disabled={item.ruleForked || !marker.trim()} onClick={() => void submit()}>验证建议</Button>
     </>}>
     <div className="cz-login-form">
-      <strong>{item.siteId} · {item.profile || '未绑定'}</strong>
+      <strong>{item.siteId} · {profile || item.profile || '未绑定'}</strong>
       <span>{sourceLabel[item.ruleSource]} · {item.ruleVersion}</span>
       <span>当前判定为{labels[item.status]}，{item.reason}</span>
       <label className="ui-field">你认为正确的结果

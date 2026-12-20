@@ -4,7 +4,8 @@ import { otpPreview } from './vault-hub-live-otp';
 import { mailPreview } from './vault-hub-live-mail';
 import { useEffect, useState } from 'react';
 import type { VaultAutoLock } from '@cosyee/shared';
-import { makeClient } from './login-panel';
+import { focusProfiles, makeClient } from './login-panel';
+import { LoginTab } from '../ui/login/LoginTab';
 import { VaultHub } from '../ui/vault/hub/VaultHub';
 import { TABS } from '../ui/vault/hub/types';
 import { setVaultUnlockToken } from '../core/vault/unlockToken';
@@ -13,12 +14,16 @@ const query = new URLSearchParams(location.search);
 const tab = TABS.find(t => t.value === query.get('tab'))?.value ?? 'account';
 
 export function useVaultPreview() {
-  const renderTab = useMemo(() => memoPreview(mailPreview(otpPreview())), []);
+  const renderTab = useMemo(() => {
+    const render = memoPreview(mailPreview(otpPreview()));
+    return ((tab, ctx) => tab === 'sessions' ? <LoginTab ctx={ctx} onOpenUrl={() => true} /> : render(tab, ctx)) as typeof render;
+  }, []);
   const [open, setOpen] = useState(false);
   useEffect(() => {
     const original = window.fetch;
-    const sessions = makeClient('list');
-    const profiles = [
+    const focus = query.get('scene') === 'focus';
+    const sessions = makeClient(focus ? 'focus' : 'list');
+    const profiles = focus ? focusProfiles.map(p => ({ ...p })) : [
       ...Array.from({ length: 6 }, (_, n) => ({ id: 'profile' + n, name: '测试身份 ' + (n + 1), running: false })),
       { id: 'default', name: '默认', running: true },
       { id: 'Work', name: '工作', running: true },
@@ -34,6 +39,25 @@ export function useVaultPreview() {
     window.fetch = async (input, init) => {
       const path = String(input);
       if (path === '/api/browser') return Response.json({ profiles });
+      if (path === '/api/browser/profiles') {
+        const { name } = JSON.parse(String(init?.body));
+        const profile = { id: crypto.randomUUID(), name, running: false };
+        profiles.push(profile);
+        return Response.json(profile);
+      }
+      if (path === '/api/browser/tab') {
+        const body = JSON.parse(String(init?.body));
+        const profile = profiles.find(p => p.id === body.profile);
+        if (profile) profile.running = true;
+        return Response.json({ targetId: 'preview' });
+      }
+      const manage = path.match(/^\/api\/browser\/profiles\/([^/]+)\/(stop|delete)$/);
+      if (manage) {
+        const i = profiles.findIndex(p => p.id === manage[1]);
+        if (i >= 0 && manage[2] === 'stop') profiles[i]!.running = false;
+        if (i >= 0 && manage[2] === 'delete') profiles.splice(i, 1);
+        return Response.json({ ok: true });
+      }
       if (path === '/api/browser/profile-tabs') return Response.json({
         profiles: profiles.map(p => ({ ...p, tabs: !p.running ? [] : [
           { targetId: 'video', title: '视频首页', url: 'https://www.bilibili.com/', owner: { kind: 'user' } },
@@ -88,7 +112,8 @@ export function useVaultPreview() {
         if (route === '/migration') return Response.json({ report: { total: 2, imported: 1, skipped: 0, merged: 0,
           pending: [{ sourceId: 'demo', siteId: 'example.com', reason: '无法唯一关联' }] } });
         if (route === '/action') return Response.json(await sessions.action(body.id, body.action, body.input));
-        if (route === '/groups') return Response.json({ groups: await sessions.groups() });
+        if (route === '/groups') return Response.json({ groups: init?.method === 'PUT'
+          ? await sessions.saveGroups(body.groups) : await sessions.groups() });
         return new Response(null, { status: 404 });
       }
       if (path === '/api/mail/accounts') return Response.json([]);

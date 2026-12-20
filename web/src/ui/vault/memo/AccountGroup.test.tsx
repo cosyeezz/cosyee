@@ -46,16 +46,16 @@ it('按别名显示、复制真实内容，并按条目选择网址与身份', a
     expect(el.textContent).toContain('a@example.org');
     expect(el.textContent).toContain('b@example.org');
     const click = async (name: string, index = 0) => {
-      const target = Array.from(el.querySelectorAll('button')).filter(b => b.textContent === name)[index];
+      const target = Array.from(el.querySelectorAll('button')).filter(b => (b.getAttribute('aria-label') || b.textContent) === name)[index];
       await act(async () => target!.click());
     };
-    await click('账号');
+    await click('复制账号');
     expect(el.textContent).not.toContain('备用邮箱');
     await click('主账号');
     expect(el.textContent).toContain('https://example.org');
     expect(el.textContent).toContain('p1');
     expect(el.textContent).not.toContain('hidden-c');
-    for (const name of ['密码','备用邮箱','动态码','访问页面']) await click(name);
+    for (const name of ['复制密码','备用邮箱','复制动态码','访问页面']) await click(name);
     await click('主账号');
     expect(el.textContent).not.toContain('备用邮箱');
     await click('访问页面',1);
@@ -63,7 +63,7 @@ it('按别名显示、复制真实内容，并按条目选择网址与身份', a
     expect(m.password).toHaveBeenCalledWith(m.rows[0]);
     expect(m.otp).toHaveBeenCalledWith(m.rows[0]);
     expect(m.open.mock.calls).toEqual([['https://example.org/', 'p1'], ['https://other.example.org/', 'p2']]);
-    await click('＋ 新增条目');
+    await click('新增条目');
     const toggle = async (label: string) => {
       await act(async () => el.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
     };
@@ -75,7 +75,7 @@ it('按别名显示、复制真实内容，并按条目选择网址与身份', a
     await toggle('隐藏密码');
     expect(types()).toEqual(['password', 'text']);
     await click('取消');
-    await click('＋ 新增条目');
+    await click('新增条目');
     expect(types()).toEqual(['password', 'password']);
   } finally {
     await act(async () => root.unmount());
@@ -102,7 +102,7 @@ it('按条目网址、账号、身份区分登录态，不借用分组下其他�
     expect(labels()[0]).not.toContain('过期');
     m.open.mockClear();
     await render([]);
-    await act(async () => Array.from(el.querySelectorAll('button')).find(b => b.textContent === '访问页面')!.click());
+    await act(async () => el.querySelector<HTMLButtonElement>('[aria-label="访问页面"]')!.click());
     expect(m.open).not.toHaveBeenCalled();
   } finally { await act(async () => root.unmount()); }
 });
