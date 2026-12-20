@@ -1,4 +1,4 @@
-import type { CollabPeer } from '@cosyee/shared';
+import type { CollabPeer, HandoffChoice } from '@cosyee/shared';
 import { SESSION_MSG_HANDOFF_NOTE, buildSessionMsgFooter, parseSessionMsgFooter } from '@cosyee/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { DELEGATE_TOOL_NAMES, DELEGATE_TOOLS } from '../delegate/mcp.js';
@@ -36,7 +36,7 @@ function makeManager(
   const state = { failNext: 0 };
   const known = new Set(existing);
   // 待交接记录：key = 发送方会话；取走即消费
-  const pending = new Map<string, { account: string; model: string; effort?: 'high' }>();
+  const pending = new Map<string, HandoffChoice>();
   const taken: string[] = [];
   return {
     delivered,
@@ -318,10 +318,32 @@ describe('交接：session_send 消费待交接记录', () => {
   it.each(['agy', 'codex', 'pi', 'claude', 'invalid'])('本机交接只保留合法引擎 %s', async engine => {
     const { messenger, mailbox, manager } = setup();
     const target = { ...HANDOFF, engine };
-    manager.pending.set(FROM, target);
+    manager.pending.set(FROM, target as HandoffChoice);
     await messenger.send(FROM, { message: '交接说明' });
     await mailbox.drainDispatch();
     expect(manager.delivered[0].handoff).toEqual(engine === 'invalid' ? HANDOFF : target);
+  });
+
+  it.each([
+    ['pi', 'minimal', true], ['pi', 'custom-1', true], ['pi', 'bad value', false],
+    ['codex', 'persistent', true], ['codex', 'default', true], ['codex', 'custom-1', false],
+    ['claude', 'max', true], ['claude', 'minimal', false], ['agy', 'xhigh', true], ['agy', 'custom-1', false],
+  ] as const)('本机交接信箱按 %s 规则解析 %s', async (engine, effort, keep) => {
+    const { messenger, db, mailbox, manager } = setup();
+    try {
+      const base = { account: 'acc-b', model: 'model', engine };
+      const target = { ...base, effort };
+      manager.pending.set(FROM, target);
+      const sent = await messenger.send(FROM, { message: '交接说明' });
+      if (!sent.ok) throw new Error('发送失败');
+      expect(JSON.parse(db.getMailIn(sent.msgId)!.payload).handoff).toEqual(target);
+      await mailbox.drainDispatch();
+      expect(manager.delivered[0].handoff).toStrictEqual(keep ? target : base);
+      expect(manager.delivered[0].handoffFrom).toBe(FROM);
+    } finally {
+      mailbox.stop();
+      db.close();
+    }
   });
 
   it('本机新建（不带 session_id 也不带 machine）：消费并把 handoff 带进 payload 与投递，说明行换成交接文案', async () => {
@@ -355,23 +377,24 @@ describe('交接：session_send 消费待交接记录', () => {
     db.close();
   });
 
-  it('带 session_id 或 machine 的调用不消费', async () => {
+  const PI_HANDOFF = { ...HANDOFF, engine: 'pi', effort: 'custom-1' } as const;
+  it.each([HANDOFF, PI_HANDOFF])('带 session_id 或 machine 的调用不消费 $effort', async target => {
     const peers = new Map([['mac-b', peer('mac-b')]]);
-    const { messenger, db, mailbox, manager } = setup({ peers });
-    manager.pending.set(FROM, HANDOFF);
+    const { messenger, db, mailbox, manager } = setup({ peers, fetch: async () => new Response('{}') });
+    manager.pending.set(FROM, target);
     const toExisting = await messenger.send(FROM, { message: 'x', session_id: TO });
     expect(toExisting.ok).toBe(true);
     const remote = await messenger.send(FROM, { message: 'y', machine: 'mac-b' });
     expect(remote.ok).toBe(true);
     expect(manager.taken).toEqual([]);
-    expect(manager.pending.get(FROM)).toEqual(HANDOFF);
+    expect(manager.pending.get(FROM)).toEqual(target);
     await mailbox.drainDispatch();
     expect(manager.delivered.every((d) => d.handoff === undefined && d.handoffFrom === undefined && d.sendFrom === undefined)).toBe(true);
     mailbox.stop();
     db.close();
   });
 
-  it('跨机来源的 payload 里带 handoff 会被忽略（不能指定本机新会话的账号 / 模型）', async () => {
+  it.each([HANDOFF, PI_HANDOFF])('跨机来源的 payload 里带 handoff 会被忽略（不能指定本机新会话的账号 / 模型 / $effort）', async target => {
     const { mailbox, db, manager } = setup({ self: 'mac-b', peers: new Map([['win-a', peer('win-a')]]) });
     const id = 'ffffffff-0000-4000-8000-0000000000a1';
     mailbox.receive({
@@ -380,7 +403,7 @@ describe('交接：session_send 消费待交接记录', () => {
       type: 'session.msg',
       taskId: id,
       turn: 1,
-      payload: { msgId: id, fromSession: FROM, fromMachine: 'win-a', fromTitle: '远端', toSession: TO, create: true, cwd: '/work/x', handoff: HANDOFF, text: '你好', mode: 'steer' },
+      payload: { msgId: id, fromSession: FROM, fromMachine: 'win-a', fromTitle: '远端', toSession: TO, create: true, cwd: '/work/x', handoff: target, text: '你好', mode: 'steer' },
       createdAt: 1,
     });
     await mailbox.drainDispatch();

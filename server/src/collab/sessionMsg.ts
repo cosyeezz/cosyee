@@ -3,7 +3,7 @@
 // 接收方分发 session.msg：先写 local_turn，再经 Manager 投递，投递成功才标已处理；永久失败给发送方会话插入失败通知。
 import { isEngineId } from '../engine/sessionEngines.js';
 import { randomUUID } from 'node:crypto';
-import { appendSessionMsgFooter, CODEX_EFFORTS, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
+import { appendSessionMsgFooter, CODEX_EFFORTS, isSafeEffortValue, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
 import type { CollabDb, MailInRow, MailOutRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
@@ -157,8 +157,12 @@ function parseHandoff(v: unknown): HandoffChoice | null {
   if (!account || !model) return null;
   const out: HandoffChoice = { account, model };
   if (isEngineId(v.engine)) out.engine = v.engine;
-  const allowed = (out.engine ?? 'claude') === 'codex' ? CODEX_MAIN_EFFORTS : EFFORTS;
-  if (typeof v.effort === 'string' && allowed.includes(v.effort)) out.effort = v.effort as Effort;
+  if (out.engine === 'pi') {
+    if (isSafeEffortValue(v.effort)) out.effort = v.effort;
+  } else {
+    const allowed = out.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORTS;
+    if (typeof v.effort === 'string' && allowed.includes(v.effort)) out.effort = v.effort as Effort;
+  }
   return out;
 }
 
