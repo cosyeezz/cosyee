@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, DelegateJobInfo, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import { api, socket } from '../core/api';
 import { rowAccountText } from '../ui/sidebar/SessionRowMenu';
+import { useSessionStream } from './useSessionStream';
 import { useEngineAccountLists, useEngineData } from './useEngineData';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
 
@@ -382,6 +384,58 @@ describe('交接前请求子代理收尾', () => {
   const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
     .find(b => b.textContent === '交给新会话')!;
 
+  async function openStream(status: 'starting' | 'running') {
+    const on = vi.spyOn(socket, 'on');
+    const onReconnect = vi.spyOn(socket, 'onReconnect');
+    vi.spyOn(api, 'history').mockResolvedValue({ entries: [] });
+    vi.spyOn(api, 'browserCards').mockResolvedValue({ cards: [] });
+    vi.spyOn(api, 'context').mockResolvedValue(null);
+    function Stream() {
+      const { view } = useSessionStream(session.id, session.cwd, false);
+      return <Harness {...base} view={view} running={view?.status === 'running' || view?.status === 'starting'} />;
+    }
+    root = createRoot(document.createElement('div'));
+    await act(async () => root!.render(<Stream />));
+    const emit = on.mock.calls[0]![0];
+    act(() => emit({ t: 'status', sessionId: session.id, status }));
+    await open();
+    return { emit, reconnect: onReconnect.mock.calls[0]![0] };
+  }
+
+  it('主轮启动时委派快照未到，先由服务端校验；收到空快照后才要求停止', async () => {
+    const { emit } = await openStream('starting');
+    expect(hint()).toContain('如有子代理在工作');
+    expect(submit().disabled).toBe(false);
+    act(() => emit({ t: 'delegates', sessionId: session.id, jobs: [] }));
+    expect(hint()).toContain('会话正在执行');
+    expect(submit().disabled).toBe(true);
+  });
+
+  it.each([
+    [{ delegates: 2, awaited: 0, queued: 1 }, '排队消息'],
+    [{ delegates: 2, awaited: 1, queued: 0 }, '其他后台任务'],
+  ] as const)('重连后只按新订阅的等待明细阻止交接：%j', async (waiting, reason) => {
+    const { emit, reconnect } = await openStream('running');
+    const sessionId = session.id;
+    act(() => {
+      emit({ t: 'waiting', sessionId, waiting });
+      emit({ t: 'delegates', sessionId, jobs: jobs('running', 'resuming') });
+    });
+    expect(hint()).toContain(reason);
+    expect(submit().disabled).toBe(true);
+    await act(async () => reconnect());
+    act(() => {
+      emit({ t: 'status', sessionId, status: 'running' });
+      emit({ t: 'queue', sessionId, items: [] });
+      emit({ t: 'delegates', sessionId, jobs: jobs('resuming', 'done') });
+    });
+    expect(hint()).toContain('将请 1 个子代理先收尾');
+    expect(submit().disabled).toBe(false);
+    act(() => emit({ t: 'waiting', sessionId, waiting }));
+    expect(hint()).toContain(reason);
+    expect(submit().disabled).toBe(true);
+  });
+
   it.each([true, false])('Codex waiting 为空时按 running / resuming 快照交接，主轮执行中=%s', async (running) => {
     render({ ...base, running, view });
     await open();
@@ -399,8 +453,14 @@ describe('交接前请求子代理收尾', () => {
 
   it('只等委派时允许提交，快照到达后优先于旧等待数；无委派的忙碌会话恢复禁用', async () => {
     const waiting = { delegates: 1, awaited: 0, queued: 0 };
-    render({ ...base, view: { ...view, waiting, delegatesKnown: false, delegates: [] } });
+    const stale = { ...view, delegatesKnown: false };
+    render({ ...base, view: stale });
     await open();
+    expect(hint()).toContain('如有子代理在工作');
+    expect(submit().disabled).toBe(false);
+    render({ ...base, running: false, view: stale });
+    expect(hint()).toBeUndefined();
+    render({ ...base, view: { ...stale, waiting } });
     expect(hint()).toContain('将请 1 个子代理先收尾');
     expect(submit().disabled).toBe(false);
     render({ ...base, view: { ...view, waiting, delegates: jobs('done', 'paused') } });

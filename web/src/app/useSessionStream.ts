@@ -550,6 +550,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       validationBuf = [];
       loaded = false;
       pending = []; // 断线前排队的 status / replay 已过时，服务端会随重新订阅再发一遍
+      // 重新订阅时没有等待就不发 waiting。旧委派仅供展示，等新快照再计数或重放。
+      cur.waiting = null;
+      cur.delegatesKnown = false;
+      commit();
       loadHistory(quiet);
     });
 

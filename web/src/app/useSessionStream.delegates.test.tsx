@@ -7,6 +7,7 @@ import { DELEGATE_BG_MARKER, type DelegateJobInfo, type ServerMsg } from '@cosye
 
 const h = vi.hoisted(() => ({
   history: vi.fn(),
+  reconnect: vi.fn((_fn: () => void) => () => {}),
   listeners: new Set<(m: ServerMsg) => void>(),
 }));
 vi.mock('../core/api', () => ({
@@ -17,7 +18,7 @@ vi.mock('../core/api', () => ({
       return () => h.listeners.delete(fn);
     },
     send: vi.fn(),
-    onReconnect: () => () => {},
+    onReconnect: h.reconnect,
   },
 }));
 
@@ -65,6 +66,7 @@ function emit(m: ServerMsg) {
 beforeEach(() => {
   clearHistoryCache();
   h.history.mockReset();
+  h.reconnect.mockClear();
   last = null;
 });
 afterEach(() => {
@@ -89,6 +91,23 @@ describe('useSessionStream 委派快照', () => {
     h.history.mockResolvedValueOnce({ version: 'v1', entries: bgEntries });
     await show(SID);
     expect(last!.delegatesKnown).toBe(false);
+    expect(run().status).toBe('running');
+    emit(msg([]));
+    expect(last!.delegatesKnown).toBe(true);
+    expect(run().status).toBe('error');
+  });
+
+  it('重连立即清旧等待，保留旧任务供展示，但不把旧快照重放到补拉的历史上', async () => {
+    h.history.mockResolvedValueOnce({ entries: [] }).mockResolvedValueOnce({ entries: bgEntries });
+    await show(SID);
+    const oldJobs = [job({ toolUseId: 'old' })];
+    emit(msg(oldJobs));
+    emit({ t: 'waiting', sessionId: SID, waiting: { delegates: 1, awaited: 0, queued: 1 } });
+    act(() => h.reconnect.mock.calls[0]![0]());
+    expect(last!.waiting).toBeNull();
+    expect(last!.delegatesKnown).toBe(false);
+    expect(last!.delegates).toBe(oldJobs);
+    await act(async () => { await Promise.resolve(); });
     expect(run().status).toBe('running');
     emit(msg([]));
     expect(last!.delegatesKnown).toBe(true);

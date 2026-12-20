@@ -545,11 +545,12 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
       // 侧栏其它会话没有订阅明细，状态点不能区分主轮和委派，由服务端校验。
       const source = isCurrent ? live : null;
       const waiting = source?.waiting;
-      // Codex 主轮执行时 waiting 可能为空。已拿到全量快照后只算仍在工作的委派。
-      const active = source?.delegates?.reduce((n, job) =>
-        n + Number(job.state === 'running' || job.state === 'resuming'), 0) ?? 0;
-      const delegatesRunning = !isCurrent && (s.running || s.dot === 'running' || s.dot === 'waiting') ? null
-        : source?.delegatesKnown ? active : Math.max(active, waiting?.delegates ?? 0);
+      const busy = isCurrent ? (!view || !!live) && running : s.running || s.dot === 'running' || s.dot === 'waiting';
+      // Codex 主轮执行时 waiting 可能为空。新快照到达前只信本次订阅的正数，忙碌时未知不等于零。
+      const delegatesRunning = source?.delegatesKnown
+        ? source.delegates?.reduce((n, job) => n + Number(job.state === 'running' || job.state === 'resuming'), 0) ?? 0
+        : waiting && waiting.delegates > 0 ? waiting.delegates
+        : busy ? null : 0;
       // Agy 的 awaited 里也包含同一批委派。
       const otherTasks = waiting && waiting.awaited > (handoffEngine === 'agy' ? waiting.delegates : 0);
       const phase = source?.compression?.phase;
@@ -578,7 +579,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
           memory={native ? byAccount(handoffEngine, handoffAccounts ?? null, engineConfigs) : accountConfigs}
           defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? config ?? engineEmptyDefaults(handoffEngine) : defaults ?? FALLBACK_DEFAULTS}
           onNeedModels={(a) => needModels(handoffEngine, a)}
-          running={isCurrent && (!view || !!live) && running}
+          running={isCurrent && busy}
           delegatesRunning={delegatesRunning}
           blocker={blocker}
           onRefreshQuota={handoffEngine === engine ? refreshQuota : () => refreshEngine(handoffEngine)}

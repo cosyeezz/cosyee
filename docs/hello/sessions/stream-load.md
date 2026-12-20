@@ -25,12 +25,12 @@ paths:
 - Mermaid 代码块由调用方防抖、处理过期结果和失败时的源码回退。`mermaidDiagram.ts` 的 `renderDiagram(text, dark)` 按需加载 Mermaid，串行初始化主题并渲染，避免并发串色。strict 模式下禁用 HTML 标签布局，中文嵌套分组和 `<br/>` 换行使用 SVG 文本。渲染前拒绝配置覆盖、交互和外部资源，结束时清理测量容器。用 viewBox 宽高替换百分比尺寸，透明 SVG data URL 供预览和大图共用。
 - 骨架：`MainApp` 以 `view.loading` 驱动 `useFlowSkeleton`，phase 只由 loading 推导；`FlowSkeleton.tsx`。
 - 预取：`selectSession` 点击即 `api.prefetchHistory(id, cwd, since?)`，有缓存时带缓存 version；按 cwd+id 多槽（最多 8，15s TTL 到期 abort），since/turns/limit 一致才单次消费，点当前会话不预取（`api.ts`）。
-- WS：`Socket.connect` 只在 onclose 后指数退避重连，`onReconnect` 触发 `loadHistory(quiet)` 后台补拉；服务端 `HEARTBEAT_MS=30_000` 每 30s ping，上轮无 pong 即 terminate（`server.ts`）。
+- WS：`Socket.connect` 只在 onclose 后指数退避重连，`onReconnect` 触发 `loadHistory(quiet)` 后台补拉。重连时清除上次连接的 `waiting`，将委派快照标为未同步。旧委派列表仅供显示，不用旧数据判断能否交接。服务端 `HEARTBEAT_MS=30_000` 每 30s ping，上轮无 pong 即 terminate（`server.ts`）。
 - 客户端 `req` 是 fetch，支持可选 signal，只有预取有超时；没有应用层心跳。
 
 ### 交给新会话
 
-- `useSessionAccount` 只读与原会话 ID 一致的实时状态。收到 `delegates` 全量快照后只数 `running` 和 `resuming`，快照未到时可用 `waiting.delegates`。Codex 在主轮执行中可能没有 `waiting`，Agy 的 `awaited` 要扣除重复的委派数。有活跃委派时，主轮忙、只等委派或空闲都能请求收尾。压缩中、切换账号、有其他后台任务、排队消息或交接进行中时提示具体原因。仅保存设置不受这些状态限制。
+- `useSessionAccount` 只读与原会话 ID 一致的实时状态。本次连接的 `delegates` 全量快照到达前，只采信本次连接中大于零的 `waiting.delegates`。若无正数，主轮忙时显示通用提示并由服务端校验，空闲时不显示收尾提示。快照到达后以快照为准，只数 `running` 和 `resuming`。Codex 在主轮执行中可能没有 `waiting`，Agy 的 `awaited` 要扣除重复的委派数。有活跃委派时，主轮忙、只等委派或空闲都能请求收尾。压缩中、切换账号、有其他后台任务、排队消息或交接进行中时提示具体原因。仅保存设置不受这些状态限制。
 - 侧栏其他会话的状态点无法区分主轮和委派，只提示可能请求收尾，不推断人数或禁用提交，由服务端校验。提交返回 `wrapping` 时提示去原会话看进度或取消，不自动切换。账号、模型和交接流程见 [交接设置](../accounts/handoff.md)。
 - `useSessionStream` 按 `sessionId` 接收 `handoff` 快照，订阅和重连都补发，`info: null` 清空，历史重放不覆盖进度。`HandoffNotice` 在原会话显示剩余委派数，`wrapping` 且 `remaining=0` 时只等主轮结束。按 `deadlineAt`（毫秒）倒计时，最多等 2 分钟。取消只在等待时可用，已发的收尾消息无法撤回。取消失败可重试，超时和取消结果以服务端推送为准。整理时不可取消，交接失败显示原因，成功后可点击打开新会话。
 - 预览可用 `?dev=shell&handoff=delegates`、`idle-delegates`、`other`、`background`、`compressing`。提示条用 `?dev=flow&handoff=all&stop=none&prompt=none&queue=0`，其中 `handoff=main` 单独查看只等主轮。两页都可追加 `&handoffFail=1`，分别模拟首次提交或取消失败，第二次操作成功。
