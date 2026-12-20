@@ -4,7 +4,7 @@
 - 交给新会话、子代理收尾与取消、交接暂存、额度到点动作 → handoff.md
 - MCP 同步 → mcp-sync.md
 - 账户菜单与授权 → account-menu.md
-- 额度看板、续期 → quota-panel.md
+- 额度看板、同时运行上限、续期 → quota-panel.md
 - 账号停用 → disable.md
 - 模型映射 → model-map.md
 - API 账号 → api-accounts.md

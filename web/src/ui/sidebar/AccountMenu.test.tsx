@@ -2026,11 +2026,78 @@ describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测',
   });
 });
 
-describe('管理账号：行「⋯」菜单开着时点别处', () => {
-  // modal 菜单开着时 body 为 pointer-events:none，真实浏览器里点哪里目标都是 <html>
+describe('管理账号：行「⋯」菜单', () => {
+  // modal 菜单开着时 body 为 pointer-events:none，真实浏览器里点菜单外的目标是 <html>
   const downOn = (el: Element) => act(() => {
     el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
     el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+  });
+
+  it('鼠标点「同时运行上限」只保存一次，重开勾选新值，也能恢复默认', async () => {
+    let maxRuns: number | undefined;
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({ id: 'a1', name: 'Bob', maxRuns })]) }),
+      'POST /api/account-max-runs': (body) => {
+        maxRuns = (body as { maxRuns: number | null }).maxRuns ?? undefined;
+        return { body: { ok: true } };
+      },
+    };
+    await openManager();
+    const row = () => cardOf('Claude 订阅', 'Bob')!;
+    const saves = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/account-max-runs').map((c) => c.body);
+    const select = async (label: string) => {
+      const option = menuItem(label)!;
+      // 按下与点击分开 act，才能复现 mousedown 误关子菜单、click 落空。
+      downOn(option);
+      act(() => {
+        option.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, button: 0 }));
+        option.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      });
+      click(option);
+      await flush();
+      expect(menuItems()).toHaveLength(0);
+      expect(manager()).not.toBeNull();
+    };
+
+    await rowAct(row(), '同时运行上限');
+    expect(menuItem('12（默认）')?.getAttribute('aria-checked')).toBe('true');
+    await select('4');
+    const saved = { family: 'claude', id: 'a1', maxRuns: 4 };
+    expect(saves()).toEqual([saved]);
+    expect(row().querySelector('.cz-am-sub')?.textContent).toContain('并发 4');
+
+    await rowAct(row(), '同时运行上限');
+    expect(menuItem('4')?.getAttribute('aria-checked')).toBe('true');
+    expect(menuItem('12（默认）')?.getAttribute('aria-checked')).toBe('false');
+    await select('12（默认）');
+    expect(saves()).toEqual([saved, { ...saved, maxRuns: null }]);
+    expect(row().textContent).not.toContain('并发');
+
+    await rowAct(row(), '同时运行上限');
+    expect(menuItem('12（默认）')?.getAttribute('aria-checked')).toBe('true');
+    downOn(document.documentElement);
+    await flush();
+    expect(menuItems()).toHaveLength(0);
+    expect(manager()).not.toBeNull();
+    expect(saves()).toHaveLength(2);
+  });
+
+  it('键盘右箭头打开「同时运行上限」，回车选中后只关菜单', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'POST /api/account-max-runs': () => ({ body: { ok: true } }),
+    };
+    await openManager();
+    await openRowMenu(cardOf('Claude 订阅', 'cosyeey')!);
+    press(menuItem('同时运行上限')!, 'ArrowRight');
+    await flush();
+    press(menuItem('1')!, 'Enter');
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/account-max-runs')).toEqual([
+      { method: 'POST', url: '/api/account-max-runs', body: { family: 'claude', id: 'default', maxRuns: 1 } },
+    ]);
+    expect(menuItems()).toHaveLength(0);
+    expect(manager()).not.toBeNull();
   });
 
   it('点击只关菜单，管理面板保持打开；菜单关掉后再点面板外才关面板', async () => {
