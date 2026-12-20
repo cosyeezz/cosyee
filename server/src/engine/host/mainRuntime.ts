@@ -412,9 +412,16 @@ export class MainRuntime {
       }),
       track: work => this.track(work),
       stops: {
-        *list(now?: number) {
-          const entries = now === undefined ? stops.list() : stops.listDue(now);
-          for (const { sessionId, info } of entries) yield { sessionId, stop: info };
+        list(now?: number) {
+          function* mapStops<T>(rows: Iterable<{ sessionId: string; info: T }>) {
+            for (const { sessionId, info } of rows) yield { sessionId, stop: info };
+          }
+          const entries = now === undefined ? stops.list() : stops.pollDue(now);
+          if (!('batches' in entries)) return mapStops(entries);
+          const { batches } = entries;
+          return { batches: (function* () {
+            for (const batch of batches) yield mapStops(batch);
+          })() };
         },
         get: id => this.localRecord(id) ? stops.get(id) : null,
         pin: id => stops.pin(id),

@@ -244,15 +244,38 @@ export class Store {
       yield { sessionId, data };
     }
   }
-  // 只在同一读快照内清洗和筛选。整轮身份取齐后才交给轮询器，不能逐项重读。
-  readDueStops(now: number, select: (data: unknown, now: number) => import('@cosyee/shared').StopInfo | null) {
+  // 普通轮在同一读快照内筛选并取齐身份；大批只带走原始行，不能逐项重读。
+  readDueStops(now: number, select: (data: unknown, now: number) => import('@cosyee/shared').StopInfo | null, large = false) {
     const read = () => {
+      const batchSize = 64;
       const entries: { sessionId: string; info: import('@cosyee/shared').StopInfo }[] = [];
       for (const { sessionId, data } of this.stops()) {
         const info = select(data, now);
         if (info) entries.push({ sessionId, info });
+        if (large && entries.length === batchSize) break;
       }
       const byId = new Map<string, OperationIdentity>();
+      if (large && entries.length === batchSize) {
+        // 先结束 stops() 的迭代，再从同一快照的首行取齐；探测到的前缀不重复投递。
+        entries.length = 0;
+        const rows = this.sql(`SELECT s.session_id,s.data,j.token FROM stops s
+          LEFT JOIN journal_identity j ON j.kind='stop' AND j.session_id=s.session_id`).all();
+        function* batches() {
+          for (let start = 0; start < rows.length; start += batchSize) {
+            const selected: typeof entries = [];
+            const identities = new Map<string, OperationIdentity>();
+            for (const row of rows.slice(start, start + batchSize)) {
+              const info = select(JSON.parse(String(row.data)), now);
+              if (!info) continue;
+              const sessionId = String(row.session_id);
+              selected.push({ sessionId, info });
+              identities.set(sessionId, identity('stop', sessionId, row.token, true));
+            }
+            yield { entries: selected, byId: identities };
+          }
+        }
+        return { entries, byId, batches: batches() };
+      }
       if (entries.length) {
         const ids = entries.map(entry => entry.sessionId);
         const rows = this.sql("SELECT session_id,token FROM journal_identity WHERE kind='stop' AND session_id IN (SELECT value FROM json_each(?))")

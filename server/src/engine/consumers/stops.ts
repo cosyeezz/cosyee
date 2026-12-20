@@ -35,6 +35,8 @@ function dueStop(data: unknown, now: number) {
   return info && due(info, now) ? info : null;
 }
 
+type DueBatch = { entries: StopEntry[]; byId: ReadonlyMap<string, OperationIdentity> };
+
 export function importLegacyStops(records: unknown): Record<string, StopInfo> {
   const result: Record<string, StopInfo> = Object.create(null);
   if (records && typeof records === 'object' && !Array.isArray(records)) {
@@ -191,19 +193,40 @@ export class StopStore {
   }
 
   listDue(now: number): StopEntry[] {
-    const { entries, byId } = this.store.readDueStops(now, dueStop);
-    if (!entries.length || !this.store.receipts) {
-      for (const { sessionId, info } of entries) {
-        identities.set(info, byId.get(sessionId) ?? { kind: 'stop', sessionId, token: null });
+    return this.visibleDue(this.store.readDueStops(now, dueStop));
+  }
+
+  pollDue(now: number): StopEntry[] | { batches: Iterable<StopEntry[]> } {
+    const result = this.store.readDueStops(now, dueStop, true);
+    if (!result.batches) return this.visibleDue(result);
+    const pending = this.store.receipts?.pendingSessions() ?? [];
+    return { batches: this.visibleBatches(result.batches, pending) };
+  }
+
+  private *visibleBatches(batches: Iterable<DueBatch>, pending: readonly { sessionId: string }[]) {
+    // pending 行已随本轮取齐。构建索引也要分片，空片让轮询器有机会暂停。
+    const blocked = new Set<string>();
+    let count = 0;
+    for (const row of pending) {
+      blocked.add(row.sessionId);
+      if (++count === 64) {
+        count = 0;
+        yield [];
       }
-      return entries;
     }
-    const pending = new Set(this.store.receipts.pendingSessions().map(row => row.sessionId));
-    return entries.filter(({ sessionId, info }) => {
-      if (pending.has(sessionId)) return false;
+    for (const batch of batches) yield this.visibleDue(batch, blocked);
+  }
+
+  private visibleDue({ entries, byId }: DueBatch, pending?: ReadonlySet<string>): StopEntry[] {
+    if (!entries.length) return entries;
+    const blocked = pending ?? (this.store.receipts
+      ? new Set(this.store.receipts.pendingSessions().map(row => row.sessionId))
+      : undefined);
+    const visible = blocked?.size ? entries.filter(({ sessionId }) => !blocked.has(sessionId)) : entries;
+    for (const { sessionId, info } of visible) {
       identities.set(info, byId.get(sessionId) ?? { kind: 'stop', sessionId, token: null });
-      return true;
-    });
+    }
+    return visible;
   }
 
   /** 只在有读者期间保留。成功写入先摘掉旧凭证，同值重写和删后重建都不能复用。 */

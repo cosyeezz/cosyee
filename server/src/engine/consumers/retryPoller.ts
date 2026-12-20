@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import type { StopInfo, StopResetAction } from '@cosyee/shared';
 import type { Scheduler } from '../../scheduler/index.js';
 import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
@@ -5,6 +6,7 @@ import { copyScheduledStop, due, sameScheduledStop } from './stops.js';
 
 const JOB_ID = 'engine.retryPoll';
 type Reset = Exclude<StopResetAction, 'retry'>;
+type Entry = { sessionId: string; stop: StopInfo };
 type Schedule = { current(): boolean; release(): void };
 type RetryCapture = {
   current(): boolean;
@@ -18,7 +20,7 @@ export interface RetryPollerOptions {
   retryPollMs?: number;
   now?: () => number;
   stops: {
-    list(now?: number): Iterable<{ sessionId: string; stop: StopInfo }>;
+    list(now?: number): Iterable<Entry> | { batches: Iterable<Iterable<Entry>> };
     get(sessionId: string): StopInfo | null | undefined;
     set(sessionId: string, stop: StopInfo, current?: () => boolean): void;
     setScheduled?(sessionId: string, next: StopInfo, current: (() => boolean) | undefined, expected: StopInfo): void;
@@ -85,26 +87,50 @@ export class RetryPoller {
     return !o.draining(id) && !o.holding(id) && isSessionIdleForRetry(id, o.idle(id));
   }
 
+  private async nextSlice() {
+    await setImmediate();
+    return performance.now() + 4;
+  }
+
   async tick() {
     if (this.polling || this.paused()) return;
     this.polling = true;
     try {
       const now = this.now();
-      // 在首个会话回调前固定整轮到期项。前一项的同步通知也可能重排后一项。
       const { stops } = this.options;
-      for (const { sessionId: id, stop } of stops.list(now)) {
-        if (!due(stop, now) || this.pending.has(id) || this.retrying.has(id)) continue;
-        this.pending.set(id, { stop: copyScheduledStop(stop), schedule: stops.pin?.(id) });
-      }
-      for (const [id, { stop, schedule }] of this.pending) {
-        if (this.paused()) return;
-        const action = stop.kind === 'rate_limit' ? stop.onReset : undefined;
-        const dispatched = this.dispatch(id, stop, action, schedule?.current);
-        const work = this.options.track?.(dispatched) ?? dispatched;
-        // 借号压缩可能跨越多轮轮询，单独保留该会话的占用。
-        if (action !== 'compact') await work;
-        schedule?.release();
-        this.pending.delete(id);
+      // 整轮排期身份在首次让出前固定。此时仍在压缩的会话即使中途完成也留到下轮。
+      const entries = stops.list(now);
+      const large = 'batches' in entries;
+      const batches = large ? entries.batches : [entries];
+      const busy = large ? new Set(this.retrying) : undefined;
+      let deadline = large ? await this.nextSlice() : 0;
+      if (large && this.paused()) return;
+      for (const batch of batches) {
+        for (const { sessionId: id, stop } of batch) {
+          if (large && performance.now() >= deadline) deadline = await this.nextSlice();
+          if (large && this.paused()) return;
+          if (!due(stop, now) || this.pending.has(id) || this.retrying.has(id) || busy?.has(id)) continue;
+          this.pending.set(id, { stop: copyScheduledStop(stop), schedule: stops.pin?.(id) });
+          if (large && this.paused()) return;
+        }
+        for (const [id, { stop, schedule }] of this.pending) {
+          if (large && performance.now() >= deadline) deadline = await this.nextSlice();
+          if (this.paused()) return;
+          const action = stop.kind === 'rate_limit' ? stop.onReset : undefined;
+          const dispatched = this.dispatch(id, stop, action, schedule?.current);
+          const work = this.options.track?.(dispatched) ?? dispatched;
+          // 借号压缩可能跨越多轮轮询，单独保留该会话的占用。
+          if (action !== 'compact') await work;
+          if (large && this.paused()) return;
+          schedule?.release();
+          this.pending.delete(id);
+        }
+        // 每片最多 64 条原始行；即使整片被过滤也让出事件循环。
+        if (large) {
+          if (this.paused()) return;
+          deadline = await this.nextSlice();
+          if (this.paused()) return;
+        }
       }
     } finally {
       this.releaseSchedules();
