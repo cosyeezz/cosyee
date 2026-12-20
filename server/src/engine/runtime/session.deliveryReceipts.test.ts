@@ -859,3 +859,51 @@ it('同轮错误消息 ID 的 start 不确认，prompt 超时后迟到的正确 
     await expectDelivered(h, [first]);
   } finally { await h.dispose(); }
 });
+
+it('同轮错误消息 ID 的 start 后明确拒收仍保留预留，重开后不重投也不越过队首', async () => {
+  const file = database();
+  const first = msg('first', '原始消息');
+  const second = msg('second', '后续消息');
+  const rejected = fault('INVALID_ARGUMENT', '明确拒收');
+  const check = (host: Host, attempt: string, tailItems: typeof first[]) => {
+    expectNoStart(host);
+    expect(host.s.state().turn).toBeFalsy();
+    expect(host.s.state().queue).toMatchObject([{ ...first, state: 'started' }, ...tailItems]);
+    expect(host.s.store.pending('s')).toMatchObject([first, ...tailItems]);
+    expect(host.s.store.seen('s', 'first')).toBe(true);
+    expect(host.s.store.seen('s', 'wrong')).toBe(false);
+    expect(host.s.store.receipts.blocked('s')).toMatchObject([{ attempt, item: first }]);
+    expect(reserved(host)).toEqual([{ id: 'first', attempt, kind: 'prompt', position: 0, total: 1 }]);
+    expect(host.db.prepare("SELECT id FROM delivery_receipts WHERE s='s' AND state='confirmed'").all()).toEqual([]);
+  };
+  const h = await open(file, []);
+  let attempt: string;
+  try {
+    h.hooks.prompt = async request => {
+      h.emit(startEvent({ ...request, messages: [{ ...request.messages[0]!, messageId: 'wrong' }] }));
+      throw rejected;
+    };
+    await expect(h.s.send(first)).rejects.toBe(rejected);
+    expect(h.prompts).toMatchObject([{ messages: [first] }]);
+    attempt = h.prompts[0]!.turnId;
+    expect(attempt).toBeTruthy();
+    expect(h.reservations).toMatchObject([[first]]);
+    check(h, attempt, []);
+    expectTimeoutNotice(h);
+    expect(await h.s.send(second)).toEqual({ state: 'queued' });
+    await nextTurn();
+    expect(h.prompts).toHaveLength(1);
+    check(h, attempt, [second]);
+  } finally { await h.dispose(); }
+
+  const reopened = await open(file);
+  try {
+    check(reopened, attempt, [second]);
+    expect(reopened.prompts).toEqual([]);
+    await reopened.s.resumeQueue(() => true);
+    await reopened.s.warm();
+    await nextTurn();
+    expect(reopened.prompts).toEqual([]);
+    check(reopened, attempt, [second]);
+  } finally { await reopened.dispose(); }
+});
