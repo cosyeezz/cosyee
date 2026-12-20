@@ -11,6 +11,7 @@ import { VaultService } from '../vault/service.js';
 import { FakeVaultGitHub } from '../vault/testHelpers.js';
 import { isParamKeySensitive } from '../vault/types.js';
 import { HttpError, StateStore, Workspaces } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import {
   MailService,
   MailStore,
@@ -21,6 +22,7 @@ import {
   type MailAccountStore,
 } from './index.js';
 
+const stores = new TestStores();
 const tmpDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -38,6 +40,7 @@ afterEach(async () => {
       // ignore
     }
   }
+  await stores.close();
   while (tmpDirs.length > 0) {
     fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
   }
@@ -409,7 +412,7 @@ describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏
 
     const sessionToken = 'session-tok-mail-cred';
     const agentToken = 'agent-tok-mail-cred';
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     let port = 0;
 
     const handler = createHandler({

@@ -1,7 +1,7 @@
 // 翻译引擎管理器：按全局翻译设置保持一个待命的翻译运行器（claude / pi 是预启动的单次进程，用完换新的），
 // 请求到来时直接占用待命运行器；占用中再来请求就另起临时运行器，互不串流。
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
-import { DEFAULT_AUXILIARY_TRANSLATE_CONFIG, copyAuxiliaryTranslateConfig, type AuxiliaryTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type SubagentRoute, type TranslateLang, type TranslateEngineStatus, type TranslateState } from '@cosyee/shared';
+import { DEFAULT_AUXILIARY_TRANSLATE_CONFIG, copyAuxiliaryTranslateConfig, type AccountFamily, type AccountKey, type AuxiliaryTranslateConfig, type CachePoint, type DelegateEffort, type Effort, type LedgerAccountKind, type LedgerBackend, type SubagentRoute, type TranslateLang, type TranslateEngineStatus, type TranslateState } from '@cosyee/shared';
 import { groupLabel, routeChain } from '../delegate/routes.js';
 import { scheduler } from '../scheduler/index.js';
 
@@ -42,6 +42,10 @@ export interface TranslateRunner {
   modelLabel?: string;
   /** 运行器用的账号 id（已知时；额度用尽换号按它排除） */
   readonly accountId?: string;
+  readonly accountFamily?: AccountFamily;
+  readonly accountGeneration?: number;
+  /** 仅按原账号键同步核代次；一旦失效，该进程不能再接新任务。 */
+  accountCurrent?(): boolean;
   /** 预热完成（进程已起好、可以收请求）；失败 reject 原因 */
   readonly ready: Promise<void>;
   /** 运行器意外结束（不是 dispose 引起）时 resolve 原因 */
@@ -61,6 +65,64 @@ export interface TranslateCreateOptions {
 }
 
 export class NoTranslateAccountError extends Error {}
+export class StaleTranslateAccountError extends NoTranslateAccountError {
+  constructor() { super('翻译账号已失效，请重新选择'); }
+}
+
+/** 仅在新选号时跳过已不可用的候选。选定后不跟随默认账号或同 id 的新代次。 */
+export function pickTranslateAccount(ids: readonly string[], exclude: readonly string[] | undefined, deps: {
+  executionGeneration?(id: string): number | undefined;
+}) {
+  if (!deps.executionGeneration) {
+    const accountId = pickAccount(ids, exclude);
+    return accountId ? { accountId, accountGeneration: undefined, accountCurrent: () => true } : undefined;
+  }
+  let unavailable = false;
+  for (const accountId of ids) {
+    if (!accountId || exclude?.includes(accountId)) continue;
+    let accountGeneration: number | undefined;
+    try { accountGeneration = deps.executionGeneration(accountId); } catch { throw new StaleTranslateAccountError(); }
+    if (accountGeneration === undefined) {
+      unavailable = true;
+      continue;
+    }
+    if (!Number.isSafeInteger(accountGeneration) || accountGeneration <= 0) throw new StaleTranslateAccountError();
+    let current = true;
+    const accountCurrent = (): boolean => {
+      if (!current) return false;
+      try { current = deps.executionGeneration?.(accountId) === accountGeneration; } catch { current = false; }
+      return current;
+    };
+    return { accountId, accountGeneration, accountCurrent };
+  }
+  if (unavailable) throw new StaleTranslateAccountError();
+  return undefined;
+}
+
+export function checkTranslatePrompt(signal: AbortSignal, accountCurrent: () => boolean): void {
+  if (signal.aborted) throw new Error('已取消');
+  if (!accountCurrent()) throw new StaleTranslateAccountError();
+  if (signal.aborted) throw new Error('已取消');
+}
+
+/** 取消不依赖 CLI 的就绪回复，也不向尚未投递的进程发送 abort。 */
+export async function waitTranslateReady(ready: Promise<void>, signal: AbortSignal, accountCurrent: () => boolean): Promise<void> {
+  checkTranslatePrompt(signal, accountCurrent);
+  const onAbort = () => rejectAbort(new Error('已取消'));
+  let rejectAbort!: (error: Error) => void;
+  const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    await Promise.race([ready, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+  checkTranslatePrompt(signal, accountCurrent);
+}
+
+export function accountCurrent(runner: TranslateRunner): boolean {
+  try { return !runner.accountCurrent || runner.accountCurrent(); } catch { return false; }
+}
 
 export interface TranslateRunnerFactory {
   /** 按路线选账号并立即开始预热；没有候选账号时抛 NoTranslateAccountError */
@@ -192,6 +254,22 @@ export class TranslateEngine {
     this.modelLabel = undefined;
   }
 
+  /** 变更通知可能迟到：只检查命中的空闲槽，不重选、不预热。 */
+  dropIdle(key: AccountKey): void {
+    const s = this.standby;
+    if (!s || s.taken || s.runner.accountFamily !== key.family || s.runner.accountId !== key.id) return;
+    if (!accountCurrent(s.runner)) this.discardStandby(s);
+  }
+
+  private discardStandby(slot: Slot): void {
+    if (this.standby !== slot) return;
+    this.standby = null;
+    this.modelLabel = undefined;
+    this.failures = 0;
+    this.setStatus('off');
+    slot.runner.dispose();
+  }
+
   private setStatus(status: TranslateEngineStatus, error?: string): void {
     if (this.status === status && this.error === error) return;
     this.status = status;
@@ -225,9 +303,14 @@ export class TranslateEngine {
     try {
       runner = this.o.factory.create(first, first.effort ? { effort: first.effort } : undefined);
     } catch (e) {
-      this.onStandbyFailed(gen, e instanceof Error ? e.message : String(e));
+      if (e instanceof StaleTranslateAccountError) this.setStatus('off');
+      else this.onStandbyFailed(gen, e instanceof Error ? e.message : String(e));
       return;
     }
+    this.installStandby(runner, gen);
+  }
+
+  private installStandby(runner: TranslateRunner, gen: number): Slot {
     const slot: Slot = { runner, taken: false };
     this.standby = slot;
     this.modelLabel = runner.modelLabel ?? this.modelLabel;
@@ -236,6 +319,7 @@ export class TranslateEngine {
     runner.ready.then(
       () => {
         if (gen !== this.gen || this.standby !== slot) return;
+        if (!slot.taken && !accountCurrent(runner)) return this.discardStandby(slot);
         this.failures = 0;
         this.modelLabel = runner.modelLabel ?? this.modelLabel;
         this.log(`[translate] 待命进程就绪 ${this.now() - t0}ms`);
@@ -244,6 +328,10 @@ export class TranslateEngine {
       },
       (e) => {
         if (gen !== this.gen || this.standby !== slot) return;
+        if (!accountCurrent(runner)) {
+          if (!slot.taken) this.discardStandby(slot);
+          return;
+        }
         this.standby = null;
         runner.dispose();
         this.onStandbyFailed(gen, e instanceof Error ? e.message : String(e));
@@ -251,10 +339,12 @@ export class TranslateEngine {
     );
     runner.exited.then((reason) => {
       if (gen !== this.gen || this.standby !== slot || slot.taken) return;
+      if (!accountCurrent(runner)) return this.discardStandby(slot);
       this.standby = null;
       runner.dispose();
       this.onStandbyFailed(gen, reason);
     });
+    return slot;
   }
 
   private onStandbyFailed(gen: number, reason: string): void {
@@ -284,19 +374,32 @@ export class TranslateEngine {
   /** 占用运行器：首候选且待命的没被占用且账号没被排除就用它，否则另起临时运行器（create 抛错原样抛出） */
   private acquire(step: TextRouteStep, useStandby: boolean, exclude: readonly string[]): Lease {
     const s = useStandby ? this.standby : null;
-    if (s && !s.taken && !(s.runner.accountId && exclude.includes(s.runner.accountId))) {
-      if (s.runner.oneShot) {
-        s.taken = true;
-        this.setStatus('busy');
-      }
-      return { runner: s.runner, slot: s };
+    if (s && !s.taken) {
+      if (!accountCurrent(s.runner)) this.discardStandby(s);
+      else if (!(s.runner.accountId && exclude.includes(s.runner.accountId))) return this.take(s);
     }
     const opts: TranslateCreateOptions = {};
     if (exclude.length) opts.exclude = exclude;
     if (step.effort) opts.effort = step.effort;
     const runner = this.o.factory.create(step, Object.keys(opts).length ? opts : undefined);
+    if (!accountCurrent(runner)) {
+      runner.dispose();
+      throw new StaleTranslateAccountError();
+    }
+    // 失效回收后直到真的有请求才恢复待命；只创建这次要用的进程。
+    if (useStandby && this.config.warm && !this.standby && this.status === 'off' && !this.restartPending) {
+      return this.take(this.installStandby(runner, this.gen));
+    }
     this.temps.add(runner);
     return { runner, slot: null };
+  }
+
+  private take(slot: Slot): Lease {
+    if (slot.runner.oneShot || slot.runner.accountCurrent) {
+      slot.taken = true;
+      this.setStatus('busy');
+    }
+    return { runner: slot.runner, slot };
   }
 
   /** 归还运行器；drop = 账号额度用尽，常驻的待命运行器也丢掉，按新的候选顺序重建 */
@@ -305,15 +408,18 @@ export class TranslateEngine {
     if (!slot) {
       this.temps.delete(runner);
       runner.dispose();
-    } else if (runner.oneShot) {
+    } else if (this.standby !== slot) {
+      if (slot.taken) runner.dispose();
+    } else if (!accountCurrent(runner)) {
+      this.discardStandby(slot);
+    } else if (runner.oneShot || drop) {
       // 用完即换：单次进程不复用，保证下一次是全新上下文
-      runner.dispose();
-      if (this.standby === slot) this.standby = null;
-      if (gen === this.gen) this.ensureStandby();
-    } else if (drop && this.standby === slot) {
       this.standby = null;
       runner.dispose();
       if (gen === this.gen) this.ensureStandby();
+    } else if (slot.taken) {
+      slot.taken = false;
+      this.setStatus('ready');
     }
   }
 
@@ -387,7 +493,7 @@ export class TranslateEngine {
         } catch (e) {
           const acc = errorAccount(e) ?? runner.accountId;
           let exhausted = false;
-          if (acc && this.o.quota && !req.signal.aborted) {
+          if (acc && this.o.quota && !req.signal.aborted && !(e instanceof StaleTranslateAccountError) && accountCurrent(runner)) {
             try {
               exhausted = this.o.quota.noteFailure(step.backend, acc, step.model, e instanceof Error ? e.message : String(e)) != null;
             } catch { /* 记忆出错不影响翻译 */ }
@@ -419,7 +525,7 @@ export class TranslateEngine {
           continue;
         }
         const acc = runner.accountId;
-        if (acc && this.o.quota) {
+        if (acc && this.o.quota && accountCurrent(runner)) {
           try {
             this.o.quota.noteSuccess(step.backend, acc, step.model);
           } catch { /* ignore */ }

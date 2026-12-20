@@ -26,6 +26,7 @@ import type { CodeBuddyModel } from '../delegate/codebuddyAcp.js';
 import type { PiModelInfo } from '../delegate/piBackend.js';
 import { scheduler } from '../scheduler/index.js';
 import { lstat } from './fs.js';
+import { writeFileAtomic } from './subagent-space.js';
 
 export const TEST_PROMPT = 'Hi! Please reply with just "OK".';
 export const TEST_TIMEOUT_MS = 60_000;
@@ -81,15 +82,14 @@ export function readResetProbeEnabled(dir: string): boolean {
 export function writeResetProbeEnabled(dir: string, enabled: boolean): void {
   const file = path.join(dir, RESET_PROBE_FILE);
   try {
-    const st = lstat(file);
-    if (st && st.isSymbolicLink()) return;
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st && (!st.isFile() || st.isSymbolicLink())) throw new Error();
     if (!enabled) {
       fs.rmSync(file, { force: true });
       return;
     }
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ enabled: true }, null, 2) + '\n', { mode: 0o600 });
-  } catch { /* ignore */ }
+    writeFileAtomic(file, JSON.stringify({ enabled: true }, null, 2) + '\n', 0o600);
+  } catch { throw new Error('无法保存重置探测开关'); }
 }
 
 // ───────────── 窗口固定判定与通用调度器 ─────────────
@@ -144,13 +144,17 @@ export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = Acc
   extractWindow?: (res: TResult, now: number) => ProbeWindowSnapshot | null;
   defaultWindow?: ResetProbeWindow;
   backend?: 'claude' | 'codex' | 'agy';
-  onChanged?: () => void;
+  onChanged?: (id: string, generation?: number) => void;
+  /** 已接入账号库时，undefined 表示该账号不可参与调度。 */
+  generationOf?: (id: string) => number | undefined;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
 }
 
 interface AccountProbeEntry {
+  readonly id: string;
+  readonly generation?: number;
   enabled: boolean;
   state: ResetProbeState;
   window: ResetProbeWindow;
@@ -192,10 +196,17 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     return snap?.hasBucket ? snap.window : this.defaultWindow;
   }
 
-  private getOrCreate(id: string): AccountProbeEntry {
+  private getOrCreate(id: string): AccountProbeEntry | undefined {
+    if (this.disposed) return;
+    const generation = this.deps.generationOf?.(id);
     let e = this.entries.get(id);
+    if (e && e.generation !== generation) {
+      this.remove(id);
+      e = undefined;
+    }
+    if (this.deps.generationOf && generation === undefined) return;
     if (!e) {
-      e = { enabled: false, state: 'idle', window: this.resolveCachedWindow(id), runId: 0 };
+      e = { id, generation, enabled: false, state: 'idle', window: this.resolveCachedWindow(id), runId: 0 };
       this.entries.set(id, e);
     }
     return e;
@@ -206,8 +217,16 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.cancelScheduled = undefined;
   }
 
+  private isCurrent(e: AccountProbeEntry): boolean {
+    return !this.disposed && this.entries.get(e.id) === e && this.deps.generationOf?.(e.id) === e.generation;
+  }
+
+  private changed(e: AccountProbeEntry): void {
+    if (this.isCurrent(e)) this.deps.onChanged?.(e.id, e.generation);
+  }
+
   private isRunAlive(e: AccountProbeEntry, runId: number, manual: boolean): boolean {
-    if (this.disposed || e.runId !== runId) return false;
+    if (e.runId !== runId || !this.isCurrent(e)) return false;
     return manual || e.enabled;
   }
 
@@ -225,8 +244,8 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     if (this.deps.setTimer || this.deps.clearTimer) {
       this.cancelTimer(e);
       const handle = (this.deps.setTimer ?? defaultSetTimer)(() => {
-        e.cancelScheduled = undefined;
         if (!this.isRunAlive(e, runId, manual)) return;
+        e.cancelScheduled = undefined;
         if (delay > MAX_TIMER_MS) {
           this.scheduleAt(id, e, runId, targetAt, fn, manual);
         } else {
@@ -260,11 +279,11 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   }
 
   /** 读取账号的重置探测状态；未开启时也返回 idle 与当前解析出的目标窗口 */
-  statusOf(id: string): ResetProbeStatus {
+  statusOf(id: string, persistedEnabled = false): ResetProbeStatus {
     const e = this.entries.get(id);
-    if (!e) {
+    if (!e || !this.isCurrent(e)) {
       return {
-        enabled: false,
+        enabled: persistedEnabled,
         state: 'idle',
         window: this.resolveCachedWindow(id),
       };
@@ -284,13 +303,13 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
 
   /** 开关某账号的重置探测（重启恢复时也调 setEnabled(id, true)） */
   setEnabled(id: string, enabled: boolean): void {
-    if (this.disposed) return;
     const e = this.getOrCreate(id);
+    if (!e) return;
     // 手动探测正在 sending/checking 时，开关变化不打断本轮检测；结束后按最新的 e.enabled 决定去向
     if (e.manualActive && (e.state === 'sending' || e.state === 'checking')) {
       e.enabled = enabled;
       if (enabled) e.warning = undefined;
-      this.deps.onChanged?.();
+      this.changed(e);
       return;
     }
     this.cancelTimer(e);
@@ -303,19 +322,19 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.nextAt = undefined;
     if (!enabled) {
       e.state = 'idle';
-      this.deps.onChanged?.();
+      this.changed(e);
       return;
     }
     e.window = this.resolveCachedWindow(id);
     e.state = 'waiting';
-    this.deps.onChanged?.();
+    this.changed(e);
     void this.evaluate(id, e, runId);
   }
 
   /** 手动立即执行一轮完整的重置探测（不依赖开关状态）；已在 sending/checking 时直接返回当前状态 */
   runNow(id: string): ResetProbeStatus {
     const e = this.getOrCreate(id);
-    if (this.disposed || e.state === 'sending' || e.state === 'checking') {
+    if (!e || e.state === 'sending' || e.state === 'checking') {
       return this.statusOf(id);
     }
     this.cancelTimer(e);
@@ -327,15 +346,15 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.nextAt = undefined;
     e.checks = undefined;
     e.warning = undefined;
-    this.deps.onChanged?.();
+    this.changed(e);
     void this.sendAndCheck(id, e, runId, true);
     return this.statusOf(id);
   }
 
   /** 手动执行测试后同步结果；若该账号开启了重置探测且处于告警状态则自动恢复 */
   noteManualTest(id: string, res: TResult): void {
-    if (this.disposed) return;
     const e = this.getOrCreate(id);
+    if (!e) return;
     const now = this.now();
     const snap = this.deps.extractWindow?.(res, now) ?? null;
     if (snap?.hasBucket) e.window = snap.window;
@@ -354,7 +373,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       }
       e.warning = res.error || '测试请求失败';
     }
-    this.deps.onChanged?.();
+    this.changed(e);
   }
 
   /** 移除账号时清理定时器与状态 */
@@ -376,7 +395,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   }
 
   private async evaluate(id: string, e: AccountProbeEntry, runId: number): Promise<void> {
-    if (this.disposed || !e.enabled || e.runId !== runId) return;
+    if (!this.isRunAlive(e, runId, false)) return;
 
     let snap = this.deps.getCachedWindow?.(id) ?? null;
     if (!snap) {
@@ -386,7 +405,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         snap = null;
       }
     }
-    if (this.disposed || !e.enabled || e.runId !== runId) return;
+    if (!this.isRunAlive(e, runId, false)) return;
 
     const now = this.now();
     if (snap?.hasBucket) e.window = snap.window;
@@ -401,7 +420,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       e.nextAt = target;
       e.checks = undefined;
       e.warning = undefined;
-      this.deps.onChanged?.();
+      this.changed(e);
       this.scheduleAt(id, e, runId, target, () => this.evaluate(id, e, runId));
       return;
     }
@@ -414,7 +433,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.nextAt = target;
         e.checks = undefined;
         e.warning = undefined;
-        this.deps.onChanged?.();
+        this.changed(e);
         this.scheduleAt(id, e, runId, target, () => this.sendAndCheck(id, e, runId));
         return;
       }
@@ -440,7 +459,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.nextAt = target;
         e.checks = undefined;
         e.warning = undefined;
-        this.deps.onChanged?.();
+        this.changed(e);
         this.scheduleAt(id, e, runId, target, () => this.evaluate(id, e, runId));
         return;
       }
@@ -449,9 +468,10 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       e.nextAt = undefined;
       e.checks = undefined;
       e.warning = undefined;
-      this.deps.onChanged?.();
+      this.changed(e);
     }
 
+    if (!this.isRunAlive(e, runId, manual)) return;
     let res: TResult;
     try {
       res = await this.deps.testAccount(id);
@@ -481,7 +501,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
       }
       e.nextAt = undefined;
       e.checks = undefined;
-      this.deps.onChanged?.();
+      this.changed(e);
       return;
     }
 
@@ -506,7 +526,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.checks = 0;
     e.nextAt = nextCheckAt;
     e.warning = undefined;
-    this.deps.onChanged?.();
+    this.changed(e);
     this.scheduleAt(id, e, runId, nextCheckAt, () => this.runCheck(id, e, runId, 1, baseline, manual), manual);
   }
 
@@ -542,7 +562,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
           e.nextAt = undefined;
           e.checks = undefined;
           e.warning = undefined;
-          this.deps.onChanged?.();
+          this.changed(e);
           return;
         }
         // 已固定：长窗口用尽则等其 resetsAt，否则按新 resetsAt + 10s 排下一轮
@@ -551,7 +571,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
           e.nextAt = snap.blocked.resetsAt;
           e.checks = undefined;
           e.warning = undefined;
-          this.deps.onChanged?.();
+          this.changed(e);
           this.scheduleAt(id, e, runId, snap.blocked.resetsAt, () => this.evaluate(id, e, runId));
           return;
         }
@@ -560,7 +580,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.nextAt = target;
         e.checks = undefined;
         e.warning = undefined;
-        this.deps.onChanged?.();
+        this.changed(e);
         this.scheduleAt(id, e, runId, target, () => this.sendAndCheck(id, e, runId));
         return;
       }
@@ -586,7 +606,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
         e.nextAt = undefined;
         e.warning = undefined;
       }
-      this.deps.onChanged?.();
+      this.changed(e);
       return;
     }
 
@@ -595,7 +615,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.checks = checkNum;
     e.nextAt = nextCheckAt;
     e.warning = undefined;
-    this.deps.onChanged?.();
+    this.changed(e);
     this.scheduleAt(
       id,
       e,

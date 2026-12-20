@@ -6,12 +6,13 @@ import type { AgyQuota, CachePoint, UsageInfo } from '@cosyee/shared';
 import { CodexAccounts } from '../../accounts/codex.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from '../../delegate/backend.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
-import type { StateStore } from '../../workspaces.js';
+import { StateStore } from '../../workspaces.js';
 import { FIVE_HOURS_MS, type LedgerRequest, type LedgerSink, type LedgerSnapshot, WEEK_MS, setLedgerSink } from '../sink.js';
 import { recordAgyQuotaSnapshot } from './agy.js';
 import { CODEBUDDY_QUOTA_WINDOW_MS, recordCodeBuddyQuotaSnapshot } from './codebuddy.js';
 import { ClaudeSessionCollector } from './claudeSession.js';
-import { recordClaudeRateLimitEvent, recordClaudeUsageSnapshot } from './claudeSnapshots.js';
+import { recordClaudeRateLimitEvent, recordClaudeUsageSnapshot, setClaudeRateLimitListener } from './claudeSnapshots.js';
+import { delegateQuota } from '../../delegate/quota.js';
 import { clearActivityForTest } from './common.js';
 import { KiroBalanceCollector, recordKiroBalanceSnapshot } from './kiro.js';
 import { wrapClaudeUsageFetch } from './probes.js';
@@ -334,6 +335,29 @@ describe('ClaudeSessionCollector 主会话与原生子代理采集', () => {
 });
 
 describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
+  it('Claude 代次不符或判定异常只跳过实时更新，历史与未注入时完全一致', () => {
+    const event = { type: 'rate_limit_event', rate_limit_info: {
+      status: 'rejected', unifiedWindows: { five_hour: { utilization: 0.7 }, seven_day: { utilization: 0.3 } },
+    } };
+    const listener = vi.fn();
+    const quota = vi.spyOn(delegateQuota, 'noteClaudeRateLimitEvent').mockReturnValue(null);
+    setClaudeRateLimitListener(listener);
+    try {
+      const at = 1_700_000_000_000;
+      recordClaudeRateLimitEvent(event, 'default', 'subscription', at);
+      recordClaudeRateLimitEvent(event, 'default', 'subscription', at, () => false);
+      recordClaudeRateLimitEvent(event, 'default', 'subscription', at, () => { throw new Error('unavailable'); });
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(quota).toHaveBeenCalledTimes(1);
+      expect(sink.snapshots).toHaveLength(6);
+      expect(sink.snapshots.slice(2, 4)).toEqual(sink.snapshots.slice(0, 2));
+      expect(sink.snapshots.slice(4)).toEqual(sink.snapshots.slice(0, 2));
+    } finally {
+      setClaudeRateLimitListener(null);
+      quota.mockRestore();
+    }
+  });
+
   it('Claude rate_limit_event 正确换算 5h / 7d / scoped 与秒→毫秒、小数→百分比', () => {
     const at = 1_700_000_000_000;
     recordClaudeRateLimitEvent(
@@ -402,17 +426,26 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
     expect(sink.snapshots).toHaveLength(3);
   });
 
-  it('Codex noteRateLimits 正确写入 primary(300m) / secondary(10080m) 快照', () => {
-    const fakeStore = {
-      state: { codexAccounts: { active: null, list: [] } },
-      save: vi.fn(),
-    } as unknown as StateStore;
-
+  it('Codex noteRateLimits 正确写入 primary(300m) / secondary(10080m) 快照', ({ onTestFinished }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ledger-'));
+    const store = new StateStore(path.join(dir, 'state.json'));
     const accounts = new CodexAccounts({
-      store: fakeStore,
+      store,
+      baseHome: () => dir,
       now: () => 1_700_000_000_000,
       resolveCodex: () => null,
     });
+    onTestFinished(async () => {
+      accounts.dispose();
+      try { await store.idle(); } finally {
+        store.closeAccounts();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    const key = { family: 'codex', id: 'default' } as const;
+    store.accountDb.write([{ op: 'invalidate', key }]);
+    const generation = store.accountDb.get(key)!.generation;
+    const write = vi.spyOn(store.accountDb, 'write');
 
     accounts.noteRateLimits('default', {
       rateLimits: {
@@ -421,7 +454,9 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
         primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1_700_018_000 },
         secondary: { usedPercent: 60, windowDurationMins: 10080, resetsAt: 1_700_600_000 },
       },
-    });
+    }, generation);
+    expect(write).toHaveBeenCalledWith([expect.objectContaining({ op: 'observe', key, generation })]);
+    expect(store.accountDb.get(key)?.observation?.quota.checkedAt).toBe(1_700_000_000_000);
 
     expect(sink.snapshots).toEqual([
       {
@@ -449,7 +484,6 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
         source: 'event',
       },
     ]);
-    accounts.dispose();
   });
 
   it('agy 额度写入 group×bucket 快照', () => {

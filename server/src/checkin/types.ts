@@ -64,6 +64,8 @@ export interface CheckinAccountSource {
 /** 签到服务依赖（支持测试注入时间、随机源、fetch、sleep） */
 export interface CheckinServiceDeps {
   listAccounts: () => CheckinAccountSource[];
+  /** 当前可用账号的代次；返回 undefined 时不读写余额。未注入时保持独立模式。 */
+  balanceGeneration?(id: string): number | undefined;
   /** 持久化文件路径，默认 ~/.cosyee/checkin.json */
   file?: string;
   fetch?: typeof fetch;

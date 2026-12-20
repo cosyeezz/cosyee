@@ -2,11 +2,11 @@
 // 口径：剩余 = 100 - 已用。有百分比窗口的账号每个窗口一条（Claude / Codex：5h + 7d；Antigravity 只看 Gemini 组的 5h + 7d；
 // Kiro 本月、CodeBuddy 积分各一条），row.left 取各条里剩余最少的，用来排序。
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
-import type { AccountEntry, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
+import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  agyWindows, claudeWindows, codebuddyWindows, codexWindows, creditBriefWindow, dshBalanceLow, formatMoney, kiroWindow, remainingOf, tightestWindow,
+  agyWindows, claudeWindows, codebuddyWindows, codexWindows, creditBriefWindow, dshBalanceLow, formatMoney, kiroWindows, remainingOf, tightestWindow,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
@@ -23,6 +23,10 @@ export interface BoardLine {
 }
 
 export interface BoardRow {
+  target?: AccountKey;
+  fetchedAt?: number | null;
+  source?: AccountRow;
+  at?: number;
   /** 悬浮详情卡的 key（c: / g: / x: / b: / d: + 账号 id） */
   key: string;
   name: string;
@@ -31,6 +35,8 @@ export interface BoardRow {
   left: number | null;
   /** 查询失败 / 没有额度信息 */
   fail?: boolean;
+  /** 已采样但没有可计算的额度窗口，不是失败或读取中。 */
+  noWindow?: boolean;
   /** 大数字位置换成金额（DeepSeek） */
   money?: string;
   /** 金额告急（DeepSeek 余额不足） */
@@ -65,7 +71,7 @@ export const DSH_LOW_AMOUNT = 5;
 /** 窗口 → 行的额度部分；没有窗口算读取失败 */
 function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines'> {
   if (!ws.length) return { left: null, fail: true };
-  const lines = ws.map((w): BoardLine => ({ key: w.key, label: shortWin(w.label), left: remainingOf(w), reset: fmtCountdown(w.resetsAt, now) || undefined }));
+  const lines = ws.map((w): BoardLine => ({ key: w.key, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
   return { left: Math.min(...lines.map((l) => l.left)), lines };
 }
 
@@ -90,7 +96,50 @@ const shown = (a: { showInQuota?: boolean; disabled?: boolean }) => a.showInQuot
 /** 看板不写「额度用完」：红色 0% 已经说明 */
 const issueOf = (s: string | null) => (s === '额度用完' ? null : s);
 
+export function windowReset(w: QuotaWindow, now: number) {
+  return w.resetsAt != null && w.resetsAt <= now ? '待确认' : fmtCountdown(w.resetsAt, now) || undefined;
+}
+
+export function loginIssue(row: AccountRow, now: number) {
+  const login = row.login;
+  if (login.status === 'unknown') return '登录状态未知';
+  if (login.status === 'loggedOut') return '需要登录';
+  if (login.status === 'invalid' || (login.expiresAt != null && login.expiresAt <= now)) return '登录已失效';
+  return null;
+}
+
+export function quotaIssue(q: AccountRow['quota'] | Extract<AccountRow, { family: 'codebuddy' }>['credits']) {
+  switch (q.status) {
+    case 'expired': return '样本已过期';
+    case 'failed': return q.value ? '刷新失败' : '查询失败';
+    case 'resetPending': return '重置待确认';
+    case 'unknown': return '额度未知';
+    case 'unavailable': return '不可查询';
+    default: return null;
+  }
+}
+
+/** 仅索引展示数据；拿到旧样本不代表刷新成功，状态和时间始终读同一源行。 */
+export function snapshotDisplay(rows?: readonly AccountRow[]) {
+  const sources = new Map<string, AccountRow>();
+  const quotas: Record<string, QuotaState> = Object.create(null);
+  const kiroBalances: Record<string, KiroBalanceState> = Object.create(null);
+  for (const row of rows ?? []) {
+    sources.set(`${row.family}:${row.id}`, row);
+    if (row.family !== 'claude') continue;
+    const value = row.quota.value;
+    if (value?.kind === 'kiro') kiroBalances[row.id] = { status: 'ok', info: value.info };
+    else if (row.kiro) {
+      if (row.quota.status === 'failed') kiroBalances[row.id] = { status: 'fail' };
+    }
+    else quotas[row.id] = value?.kind === 'claude' ? { status: 'ok', info: value.info }
+      : { status: row.quota.status === 'failed' ? 'fail' : 'none' };
+  }
+  return { sources, quotas, kiroBalances };
+}
+
 export interface BoardInput {
+  sources?: ReadonlyMap<string, AccountRow>;
   claude: readonly AccountEntry[];
   quotas: Record<string, QuotaState>;
   kiroBalances: Record<string, KiroBalanceState>;
@@ -104,8 +153,8 @@ export interface BoardInput {
 /** 这个账号有没有额度数据可以进看板（管理账号里眼睛按钮据此置灰） */
 export function hasQuotaData(kind: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi', a?: { authMode?: string | null; baseUrl?: string | null }): boolean {
   if (kind === 'api' || kind === 'pi') return false;
-  if (kind === 'codex') return a?.authMode !== 'apiKey';
-  if (kind === 'dsh') return !a?.baseUrl;
+  if (kind === 'codex') return a?.authMode === 'chatgpt';
+  if (kind === 'dsh') return !a?.baseUrl && (a?.authMode === 'account' || a?.authMode === 'apiKey');
   return true;
 }
 
@@ -136,7 +185,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!a.loggedIn) return { ...base, left: null, fail: true, issue: '需要登录' };
       if (!b || b.status === 'loading') return { ...base, left: null };
       if (b.status !== 'ok') return { ...base, left: null, fail: true };
-      return { ...base, ...fromWindows([kiroWindow(b.info)], now) };
+      const windows = kiroWindows(b.info);
+      return windows.length ? { ...base, ...fromWindows(windows, now) } : { ...base, left: null, noWindow: true };
     });
   if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '剩余', rows: kiroRows.sort(byLeft) });
 
@@ -159,11 +209,11 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
   const cbRows = (i.codebuddy ?? []).filter(shown).map((a): BoardRow => {
     const base = { key: `b:${a.id}`, name: codebuddyTitle(a), plan: a.plan };
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
-    const w = creditBriefWindow(a.credits) ?? tightestWindow(codebuddyWindows(a.quota ?? [], now));
+    const w = creditBriefWindow(a.credits) ?? tightestWindow(codebuddyWindows(a.quota ?? [], -Infinity));
     if (!w) return a.credits || a.quota ? { ...base, left: null, fail: true } : { ...base, left: null };
     // 积分总进度没有重置时间：取各积分类别里最早的重置时间
-    const resets = (a.credits?.groups ?? []).map((g) => g.resetsAt ?? null).filter((t): t is number => t != null && t > now);
-    const withReset = w.resetsAt == null && resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
+    const resets = w.key === 'cr:total' ? (a.credits?.groups ?? []).map(g => g.resetsAt).filter((t): t is number => t != null) : [];
+    const withReset = resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
     return { ...base, ...fromWindows([withReset], now) };
   });
   if (cbRows.length) groups.push({ kind: 'codebuddy', title: 'CodeBuddy', unit: '剩余', rows: cbRows.sort(byLeft) });
@@ -180,15 +230,33 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
   });
   if (dshRows.length) groups.push({ kind: 'dsh', title: 'DeepSeek', unit: '余额', rows: dshRows });
 
+  for (const group of groups) {
+    const family = group.kind === 'kiro' ? 'claude' : group.kind;
+    for (const row of group.rows) {
+      const source = i.sources?.get(`${family}:${row.key.slice(2)}`);
+      if (!source) continue;
+      row.source = source;
+      row.at = now;
+      row.target = { family: source.family, id: source.id };
+      const q = source.family === 'codebuddy' && !row.lines?.[0]?.key.startsWith('cb:')
+        ? source.credits : source.quota;
+      // 登录检查与额度采样独立。未呈现数值的行不参与面板更新时间。
+      row.fetchedAt = row.left == null ? null : q.fetchedAt;
+      const problem = loginIssue(source, now);
+      const issue = quotaIssue(q);
+      row.issue = problem && row.fetchedAt != null ? `${problem} · 上次有效值`
+        : problem ?? (issue === '查询失败' ? null : issue ?? row.issue);
+      if (!q.value || problem) row.fail = true;
+    }
+  }
   return groups;
 }
 
-/** 「N 分钟前更新」用的时间：各家额度里最早的那次拉取；没有任何时间时为 null */
-export function boardUpdatedAt(i: Pick<BoardInput, 'agy' | 'codebuddy' | 'dsh'> & { fetchedAt: number | null }): number | null {
-  const ts: number[] = [];
-  if (i.fetchedAt) ts.push(i.fetchedAt);
-  for (const a of i.agy ?? []) if (a.quota?.at && shown(a)) ts.push(a.quota.at);
-  for (const a of i.codebuddy ?? []) if (a.credits?.at && shown(a)) ts.push(a.credits.at);
-  for (const a of i.dsh ?? []) if (a.quota?.fetchedAt && shown(a)) ts.push(a.quota.fetchedAt);
-  return ts.length ? Math.min(...ts) : null;
+/** 看板只统计实际展示的样本；不使用 checkedAt、组件挂载或刷新按钮的时间。 */
+export function boardUpdatedAt(groups: readonly BoardGroup[]): number | null {
+  let oldest: number | null = null;
+  for (const g of groups) for (const row of g.rows) {
+    if (row.fetchedAt != null && (oldest == null || row.fetchedAt < oldest)) oldest = row.fetchedAt;
+  }
+  return oldest;
 }

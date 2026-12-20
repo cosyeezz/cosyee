@@ -6,6 +6,7 @@ import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { ToolProfiles } from './toolProfiles.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 // CodeBuddy 网关不支持服务端 WebSearch（只回一段伪装的 web_search 文本）：主会话要把它停用，
 // 普通 Anthropic 账号和委派后端不受影响。
@@ -13,6 +14,7 @@ import { StateStore } from './workspaces.js';
 const SID = '44444444-4444-4444-8444-444444444444';
 
 describe('Manager.toolFlagSettings：CodeBuddy 网关主会话停用 WebSearch', () => {
+  const stores = new TestStores();
   let dir: string;
   let accountDir: string | null;
 
@@ -20,10 +22,13 @@ describe('Manager.toolFlagSettings：CodeBuddy 网关主会话停用 WebSearch',
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-toolflags-'));
     accountDir = null;
   });
-  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+  afterEach(async () => {
+    await stores.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 
   function make() {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const m = new Manager({
       dots,

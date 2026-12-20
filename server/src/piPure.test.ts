@@ -673,6 +673,63 @@ describe('pi-status：自定义模型能力（reasoning levels）', () => {
     expect(fs.readdirSync(dir).filter((n) => n.endsWith('.bak'))).toEqual([PI_MODELS_BACKUP_FILE]);
   });
 
+  it('同址换凭据后，旧请求不得写入模型和能力快照', async () => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [{ id: 'm1' }]);
+    const before = fs.readFileSync(path.join(dir, 'models.json'), 'utf8');
+    let finish!: (r: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(r => { finish = r; })));
+    const old = ensurePiCustomCapabilities(dir);
+    writePiCredential(dir, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'mock-next' });
+    finish(jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['high'] }] }));
+    await old;
+    expect(fs.existsSync(path.join(dir, PI_CAPABILITIES_FILE))).toBe(false);
+    expect(fs.existsSync(path.join(dir, PI_MODELS_BACKUP_FILE))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).toBe(before);
+  });
+
+  it('同址换凭据后，新请求独立去重，旧响应不覆盖新模型、能力或 checkedAt', async () => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [{ id: 'm1' }]);
+    let finish!: (r: Response) => void;
+    const fetchMock = vi.fn(async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['low'] }] }))
+      .mockImplementationOnce(() => new Promise<Response>(r => { finish = r; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const old = ensurePiCustomCapabilities(dir);
+    writePiCredential(dir, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'mock-next' });
+    const fresh = Promise.all([ensurePiCustomCapabilities(dir), ensurePiCustomCapabilities(dir, true)]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await fresh;
+    const files = () => ['models.json', PI_CAPABILITIES_FILE].map(n => fs.readFileSync(path.join(dir, n), 'utf8'));
+    const saved = files();
+    expect(readPiCapabilities(dir).m1?.levels).toEqual(['low']);
+    expect(saved.some(text => text.includes('mock-next') || text.includes('sk-secret'))).toBe(false);
+    finish(jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['high'] }] }));
+    await old;
+    expect(files()).toEqual(saved);
+    await ensurePiCustomCapabilities(dir);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])('同址换凭据不复用失败缓存，失效响应也不记失败（在途=%s）', async pending => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [{ id: 'm1' }]);
+    let fail!: () => void;
+    const fetchMock = vi.fn(async () => jsonResponse({ models: [] }))
+      .mockImplementationOnce(() => new Promise<Response>((_, reject) => { fail = () => reject(new Error('mock')); }));
+    vi.stubGlobal('fetch', fetchMock);
+    const old = ensurePiCustomCapabilities(dir);
+    if (!pending) { fail(); await old; }
+    writePiCredential(dir, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'mock-next' });
+    if (pending) { fail(); await old; }
+    await ensurePiCustomCapabilities(dir);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    writePiCredential(dir, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'sk-secret' });
+    await ensurePiCustomCapabilities(dir);
+    expect(fetchMock).toHaveBeenCalledTimes(pending ? 3 : 2);
+    expect(fs.existsSync(path.join(dir, PI_CAPABILITIES_FILE))).toBe(false);
+  });
+
   it('ensurePiCustomCapabilities：TTL、refresh 强刷、并发合并', async () => {
     const dir = path.join(tmp, 'acc');
     writeCustomAccount(dir, [{ id: 'm1' }]);

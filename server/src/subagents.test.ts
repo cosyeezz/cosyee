@@ -5,7 +5,9 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { DEFAULT_SUBAGENTS, type DelegateEffort, type SubagentConfig, type SubagentState } from '@cosyee/shared';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DELEGATE_TOOL_NAMES } from './delegate/mcp.js';
@@ -15,17 +17,19 @@ import { DotState } from './state.js';
 import { Sessions } from './sessions.js';
 import { StateStore, Workspaces, migrateSubagents, parseSubagents, sanitizeSubagents } from './workspaces.js';
 
+const stores = new TestStores();
 const temps: string[] = [];
 function mkTmp(prefix = 'cosyee-subagents-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   temps.push(dir);
+  stubFixtureHome(dir);
   return dir;
 }
 
-afterEach(() => {
-  while (temps.length) {
-    const dir = temps.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  try { await stores.close(); } finally {
+    vi.unstubAllEnvs();
+    while (temps.length) fs.rmSync(temps.pop()!, { recursive: true, force: true });
   }
 });
 
@@ -56,7 +60,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     expect(store.state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
     // 其它用户数据完整保留
     expect(store.state.workspaces).toEqual([{ path: dir, name: 'ws' }]);
@@ -72,7 +76,9 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(saved.agentModels).toBeUndefined();
     expect(saved.nativeAgents).toBeUndefined();
 
-    const reloaded = new StateStore(file);
+    await stores.close();
+    const reloaded = stores.track(new StateStore(file));
+    await reloaded.load();
     expect(reloaded.state.subagents).toEqual(store.state.subagents);
   });
 
@@ -101,7 +107,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     expect(store.state.subagentPresets).toBe(2);
     const p0 = store.state.toolProfiles.p0!.subagents;
     // 已有的键保持原样，缺少的键补齐；旧 native 字段被丢弃
@@ -118,9 +124,9 @@ describe('StateStore 老配置迁移与健壮性', () => {
     delete p0.delegate.agents!.verify;
     store.state.subagents = structuredClone(p0);
     store.save();
-    await store.idle();
+    await stores.close();
 
-    const reloaded = new StateStore(file);
+    const reloaded = stores.track(new StateStore(file));
     expect(reloaded.state.subagentPresets).toBe(2);
     expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.verify).toBeUndefined();
     expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.implement).toEqual({
@@ -134,7 +140,8 @@ describe('StateStore 老配置迁移与健壮性', () => {
   it('预设迁移 v1 -> v2：仅补齐缺失的 ui-review，保留自定义路线与已删旧预设，版本号升为 2', async () => {
     const dir = mkTmp();
     // 新建空状态默认版本 2 且包含 ui-review
-    const fresh = new StateStore(path.join(dir, 'fresh.json'));
+    const fresh = stores.track(new StateStore(path.join(dir, 'fresh.json')));
+    await fresh.load();
     expect(fresh.state.subagentPresets).toBe(2);
     expect(fresh.state.subagents.delegate.agents?.['ui-review']).toEqual({
       backend: 'claude',
@@ -144,7 +151,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     });
 
     // 老状态 presets=1：p0 有自定义 research 且删掉了 verify/Plan；p1 已手配 ui-review 与旧的自定义键
-    const file = path.join(dir, 'v1.json');
+    const file = path.join(mkTmp(), 'v1.json');
     const customResearch = { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } as const;
     const customUiReview = { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'medium' } as const;
     fs.writeFileSync(
@@ -181,7 +188,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     expect(store.state.subagentPresets).toBe(2);
     const p0 = store.state.toolProfiles.p0!.subagents;
     // p0：补上 ui-review，research 不变，已删的 verify / implement / Plan 不补回
@@ -201,9 +208,9 @@ describe('StateStore 老配置迁移与健壮性', () => {
     delete p0.delegate.agents!['ui-review'];
     store.state.subagents = structuredClone(p0);
     store.save();
-    await store.idle();
+    await stores.close();
 
-    const reloaded = new StateStore(file);
+    const reloaded = stores.track(new StateStore(file));
     expect(reloaded.state.subagentPresets).toBe(2);
     expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.['ui-review']).toBeUndefined();
     expect(reloaded.state.toolProfiles.p1!.subagents.delegate.agents?.['ui-review']).toEqual(customUiReview);
@@ -220,7 +227,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
         subagents: delegateCfg('claude'),
       }),
     );
-    const s1 = new StateStore(legacyFile);
+    const s1 = stores.track(new StateStore(legacyFile));
     expect(s1.state.currentProfile).toBe('p0');
     expect(s1.state.legacyProfile).toBeNull();
     expect(s1.state.sessionProfiles).toEqual({});
@@ -231,7 +238,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     });
 
     // 已有 toolProfiles：清理非法项与悬空引用，并把 currentProfile 镜像回旧平铺字段
-    const v2File = path.join(dir, 'v2.json');
+    const v2File = path.join(mkTmp(), 'v2.json');
     const sid = '11111111-1111-4111-8111-111111111111';
     fs.writeFileSync(
       v2File,
@@ -246,7 +253,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
         sessionProfiles: { [sid]: 'p0', ghost: 'missing' },
       }),
     );
-    const s2 = new StateStore(v2File);
+    const s2 = stores.track(new StateStore(v2File));
     expect(s2.state.currentProfile).toBe('p1');
     expect(s2.state.legacyProfile).toBe('p0');
     expect(s2.state.sessionProfiles).toEqual({ [sid]: 'p0' });
@@ -267,11 +274,11 @@ describe('StateStore 老配置迁移与健壮性', () => {
         disabledTools: ['Bash', 'WebFetch', 'NotebookEdit', 'mcp__cosyee__delegate'],
       }),
     );
-    const s1 = new StateStore(legacyFile);
+    const s1 = stores.track(new StateStore(legacyFile));
     expect(s1.state.disabledTools).toEqual(['NotebookEdit']);
     expect(s1.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
 
-    const v2File = path.join(dir, 'locked-profiles.json');
+    const v2File = path.join(mkTmp(), 'locked-profiles.json');
     fs.writeFileSync(
       v2File,
       JSON.stringify({
@@ -283,17 +290,15 @@ describe('StateStore 老配置迁移与健壮性', () => {
         currentProfile: 'p1',
       }),
     );
-    const s2 = new StateStore(v2File);
+    const s2 = stores.track(new StateStore(v2File));
     expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
     expect(s2.state.toolProfiles.p1?.disabledTools).toEqual(['LSP', 'TodoWrite']);
     expect(s2.state.disabledTools).toEqual(['LSP', 'TodoWrite']);
   });
 
-  it('只有旧 nativeAgents：有 agy 账号时迁移出 agy 默认路线，无账号时为空委派配置（不再有 native 模式）', () => {
+  it('只有旧 nativeAgents：有 agy 账号时迁移出 agy 默认路线，无账号时为空委派配置（不再有 native 模式）', async () => {
     const dir = mkTmp();
     const f1 = path.join(dir, 's1.json');
-    const f2 = path.join(dir, 's2.json');
-    const f3 = path.join(dir, 's3.json');
     fs.writeFileSync(
       f1,
       JSON.stringify({
@@ -301,13 +306,18 @@ describe('StateStore 老配置迁移与健壮性', () => {
         agyAccounts: { list: [{ id: 'agy1', label: 'A', dir: path.join(dir, 'agy1'), createdAt: 1 }], active: 'agy1' },
       }),
     );
-    fs.writeFileSync(f2, JSON.stringify({ nativeAgents: true }));
-    fs.writeFileSync(f3, JSON.stringify({ nativeAgents: false }));
+    const s1 = stores.track(new StateStore(f1));
+    expect(s1.state.subagents).toEqual(delegateCfg('agy'));
+    await stores.close();
+    expect(stores.track(new StateStore(f1)).state.delegateDefaultAccounts.agy).toBe('agy1');
 
-    expect(new StateStore(f1).state.subagents).toEqual(delegateCfg('agy'));
-    expect(new StateStore(f1).state.delegateDefaultAccounts.agy).toBe('agy1');
-    expect(new StateStore(f2).state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
-    expect(new StateStore(f3).state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
+    for (const nativeAgents of [true, false]) {
+      const file = path.join(mkTmp(), 'state.json');
+      fs.writeFileSync(file, JSON.stringify({ nativeAgents }));
+      const store = stores.track(new StateStore(file));
+      await store.load();
+      expect(store.state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
+    }
   });
 
   it('agentModels 与 nativeAgents 同时存在时，只迁移旧 agy 路线，旧原生模型设置丢弃', () => {
@@ -348,21 +358,31 @@ describe('StateStore 老配置迁移与健壮性', () => {
     });
 
     // 损坏 JSON / 顶层数组 / 顶层原始值
-    const dir = mkTmp();
     for (const [name, content] of [
       ['corrupt.json', '{bad json!!!'],
       ['array.json', '[{"subagents": {"mode": "delegate"}}]'],
       ['null.json', 'null'],
       ['string.json', '"hello"'],
     ]) {
+      const dir = mkTmp();
       const f = path.join(dir, name);
       fs.writeFileSync(f, content);
-      const store = new StateStore(f);
+      const before = new Map(fs.readdirSync(dir).map(n => [n, fs.readFileSync(path.join(dir, n))] as const));
+      const store = stores.track(new StateStore(f));
       expect(store.state.subagents).toEqual(DEFAULT_SUBAGENTS);
+      expect(() => store.accountDb).toThrow('账号库未成功加载或已关闭');
+      // 默认视图仅是拒绝加载后的回退：原件不变，除损坏 JSON 的恢复副本外不得留下迁移文件。
+      for (const [n, bytes] of before) expect(fs.readFileSync(path.join(dir, n))).toEqual(bytes);
+      for (const n of fs.readdirSync(dir)) {
+        if (before.has(n)) continue;
+        expect(name).toBe('corrupt.json');
+        expect(n).toMatch(/^corrupt\.json\.corrupt-\d+$/);
+        expect(fs.readFileSync(path.join(dir, n))).toEqual(before.get(name));
+      }
     }
   });
 
-  it('已有 subagents 时不覆盖新配置，即使旧字段仍残留在文件中', () => {
+  it('已有 subagents 时不覆盖新配置，即使旧字段仍残留在文件中', async () => {
     const dir = mkTmp();
     const file = path.join(dir, 'state.json');
     const current: SubagentConfig = {
@@ -385,10 +405,11 @@ describe('StateStore 老配置迁移与健壮性', () => {
       }),
     );
 
-    const s1 = new StateStore(file);
+    const s1 = stores.track(new StateStore(file));
     expect(s1.state.subagents).toEqual(current);
     // 未修改重启也幂等
-    const s2 = new StateStore(file);
+    await stores.close();
+    const s2 = stores.track(new StateStore(file));
     expect(s2.state.subagents).toEqual(current);
   });
 
@@ -428,7 +449,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
   it('StateStore 并发快速多次 save 不会损坏 state.json 且最终落盘为最新状态', async () => {
     const dir = mkTmp();
     const file = path.join(dir, 'state.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const cfgs: SubagentConfig[] = [
       delegateCfg('claude'),
       delegateCfg('agy'),
@@ -464,9 +485,10 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
 
   it('默认路线后端不可用时状态报告路线原因，后端恢复可用后路线变可用；没有 effective/fallbackReason', async () => {
     const dir = mkTmp();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
     let claudeAvail = false;
     let agyAvail = false;
 
@@ -534,7 +556,7 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
 describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', () => {
   it('并发快速切换子代理类型时，manager.setSubagents 串行执行，不会出现乱序或重叠', async () => {
     const dir = mkTmp();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const workspaces = new Workspaces(store);
     let inFlight = 0;
     let maxInFlight = 0;

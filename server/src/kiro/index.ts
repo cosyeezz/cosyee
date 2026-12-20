@@ -1,35 +1,52 @@
 // Kiro 服务总入口：组合 KiroEngine、KiroProxyManager（内置 kiro.rs 单实例）、KiroAccountAdmin、KiroLogin，对接 HTTP 路由与 server.ts 生命周期。
 // kiro.rs 装好且没被手动停止时随 cosyee 启动，退出时一起停。
 import path from 'node:path';
-import type { AccountKiroInfo, AccountLogin, ApiModelListing, ComponentService, KiroBalance, KiroCredentialState, KiroServiceStatus, KiroStatus } from '@cosyee/shared';
+import type { AccountKiroInfo, AccountLogin, ApiModelListing, ApiModelMap, ComponentService, KiroBalance, KiroCredentialState, KiroLoginStatus, KiroServiceStatus, KiroStatus } from '@cosyee/shared';
 import { isLegacyKiro, readApiConfig } from '../accounts/api-config.js';
+import { OBSERVATION_TTL_MS } from '../accounts/account-observation.js';
 import { RunningError } from '../accounts/index.js';
 import { cosyeeHome } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import { KiroEngine, type KiroEngineOptions } from './engine.js';
 import { KiroLogin, type KiroAccountHooks, type KiroLoginOptions, type StartKiroLoginOpts } from './login.js';
-import { KiroProxyManager, type KiroProxyOptions } from './proxy.js';
+import { KIRO_PROXY_FAILED, KiroProxyManager, type KiroProxyOptions } from './proxy.js';
 import { KIRO_ENGINE_MISSING } from './sanitize.js';
 import { KiroAccountAdmin, type KiroAccountAdminOptions } from './service-admin.js';
 import { KiroTailnetKey } from './tailnet.js';
 import { delegateQuota } from '../delegate/quota.js';
 
+type RuntimeTarget = { id: string; generation: number };
+type BalanceSlot = {
+  generation: number | undefined;
+  sample: { value: KiroBalance; fetchedAt: number; epoch: number } | null;
+  failed: boolean;
+};
+type ConfigObservation = { dir: string; generation: number; legacy: boolean | undefined; at: number };
+type ConfirmedCredential = Exclude<KiroCredentialState, 'unknown'>;
+type CredentialObservation = {
+  dir: string; generation: number; epoch: number; at: number; credential: ConfirmedCredential;
+  reason?: 'QuotaExceeded' | 'TooManyFailures';
+};
+
 export interface KiroServiceAccounts extends KiroAccountHooks {
   /** 全部 Kiro 账号的 { id, dir, label } 列表 */
   listKiroAccounts(): Array<{ id: string; dir: string; label: string }>;
-  /** 账号的模型映射被后台刷新后调用（让该账号的会话重置） */
+  /** 写入时原子复核账号、代次及未手工定制；仅实际变更返回 true。 */
+  applyAutoModelMap?(accountId: string, models: ApiModelMap, generation?: number): boolean | Promise<boolean>;
   modelsChanged?(accountId: string): void;
   /** 账号显示用的信息（邮箱）变了后调用（刷新列表） */
-  infoChanged?(accountId: string): void;
+  infoChanged?(accountId: string, generation?: number): void;
+  /** 不带目标表示代理运行态变化，只失效内存中的 Kiro 行。 */
+  runtimeChanged?(targets?: ReadonlyArray<RuntimeTarget>): void;
 }
 
 export interface KiroServiceOptions {
   accounts: KiroServiceAccounts;
   engine?: Omit<KiroEngineOptions, 'hasKiroAccounts' | 'onUpgraded'>;
   proxy?: Omit<KiroProxyOptions, 'engine' | 'dataDir' | 'listKiroAccounts'>;
-  admin?: Omit<KiroAccountAdminOptions, 'onModelsChanged' | 'onInfoChanged'>;
-  login?: Omit<KiroLoginOptions, 'engine' | 'admin' | 'accounts'>;
-  /** 凭据状态缓存多久后重新读（ms），默认 30 秒 */
+  admin?: Omit<KiroAccountAdminOptions, 'onModelsChanged' | 'onInfoChanged' | 'generation' | 'isCurrent'>;
+  login?: Omit<KiroLoginOptions, 'engine' | 'admin' | 'accounts' | 'onReloginCommitted'>;
+  /** 凭据状态有效期（ms），默认 30 秒；读取不会触发刷新。 */
   credentialsTtlMs?: number;
 }
 
@@ -41,21 +58,35 @@ export class KiroService {
   /** tailnet 内其它设备访问用的客户端 Key */
   readonly tailnetKey: KiroTailnetKey;
   private readonly accounts: KiroServiceAccounts;
-  /** 各账号凭据状态（来自 GET /api/admin/credentials），key = 账号 id */
-  private creds = new Map<string, { credential: KiroCredentialState; reason: string | null }>();
-  /** 各账号最近一次成功查询到的余额（内存缓存，供 /api/kiro/balance?cached=1 首帧返回） */
-  private readonly balances = new Map<string, KiroBalance>();
-  private credsAt = 0;
+  /** 原址观察和服务凭据各自计时；任一刷新都不能给另一份结果续期。 */
+  private readonly configs = new Map<string, ConfigObservation>();
+  private readonly creds = new Map<string, CredentialObservation>();
+  /** 只有最近一批确认的行仍可能新鲜；失败或过期只撤下当前值，不改写历史时间。 */
+  private readonly fresh = new Map<string, number>();
+  private freshUntil = 0;
+  /** 原址 TTL 固定，复核时移到队尾；只需查看队首和当前凭据批次。 */
+  private readonly configDeadlines = new Map<string, number>();
+  private expiry: ReturnType<typeof setTimeout> | undefined;
+  private expiryAt = Infinity;
+  private epoch = 0;
+  private disposed = false;
+  private readonly unsubscribeProxy: () => void;
+  /** 最近成功样本保留原时间；只有最新发起的查询有权更新该账号的当前状态。 */
+  private readonly balances = new Map<string, BalanceSlot>();
+  private readonly balanceNow: () => number;
   private credsLoading: Promise<void> | null = null;
+  private readonly loadingTargets = new Map<string, { dir: string; generation: number }>();
   private readonly credsTtlMs: number;
 
   constructor(opts: KiroServiceOptions) {
     this.accounts = opts.accounts;
-    this.credsTtlMs = opts.credentialsTtlMs ?? 30_000;
+    this.balanceNow = opts.proxy?.now ?? (() => Date.now());
+    this.credsTtlMs = Math.min(opts.credentialsTtlMs ?? 30_000, OBSERVATION_TTL_MS);
     this.engine = new KiroEngine({
       ...opts.engine,
       hasKiroAccounts: () => this.accounts.listKiroAccounts().length > 0,
       onUpgraded: () => {
+        if (this.disposed) return;
         // 没有执行中的 Kiro 会话就用新引擎重启服务；首次装好（还没在跑）就直接启动
         if (this.proxy.isRunning()) void this.proxy.restartIdle(() => this.busySessionCount() > 0).catch(() => undefined);
         else this.autoStart();
@@ -69,16 +100,22 @@ export class KiroService {
       listKiroAccounts: () => this.accounts.listKiroAccounts(),
     });
     this.tailnetKey = new KiroTailnetKey(this.proxy, () => path.join(rootDir(), 'service'));
+    const accounts = this.accounts;
     this.admin = new KiroAccountAdmin(this.proxy, {
       ...opts.admin,
-      onModelsChanged: (id) => this.accounts.modelsChanged?.(id),
-      onInfoChanged: (id) => this.accounts.infoChanged?.(id),
+      generation: accounts.generation?.bind(accounts),
+      isCurrent: (id, dir) => !this.isLoggingIn(id) && accounts.existingKiroDir(id) === dir,
+      applyAutoModelMap: accounts.applyAutoModelMap?.bind(accounts) ?? opts.admin?.applyAutoModelMap,
+      onModelsChanged: (id) => accounts.modelsChanged?.(id),
+      onInfoChanged: (id, generation) => accounts.infoChanged?.(id, generation),
     });
     this.login = new KiroLogin({
-      ...opts.login,
-      engine: this.engine,
-      admin: this.admin,
-      accounts: this.accounts,
+      ...opts.login, engine: this.engine, admin: this.admin, accounts,
+      onReloginCommitted: id => this.forgetRuntime(id),
+    });
+    this.unsubscribeProxy = this.proxy.subscribeState(() => {
+      this.invalidateCredentials();
+      this.accounts.runtimeChanged?.();
     });
     // Kiro 委派被 kiro.rs 拒绝（原因说不准）时重读一次凭据状态：额度用完的话 noteKiroCredential 会记下来
     delegateQuota.setKiroRefresher(this.refreshCredsForQuota);
@@ -112,10 +149,10 @@ export class KiroService {
   /** 组件列表里 kiro.rs 一行的服务状态 */
   componentService(): ComponentService {
     const list = this.accounts.listKiroAccounts();
-    const svc = this.proxy.serviceState();
+    const { proxy } = this.proxy.serviceState();
     return {
-      state: svc.proxy,
-      error: svc.error,
+      state: proxy,
+      error: proxy === 'failed' ? KIRO_PROXY_FAILED : null,
       enabled: this.engine.isEnabled(),
       outdated: this.proxy.isOutdated(),
       port: this.proxy.port(),
@@ -127,58 +164,218 @@ export class KiroService {
     return list.filter((a) => this.accountState(a.id, a.dir).credential === 'ok').length;
   }
 
-  /** 账号在列表里显示的服务与凭据状态；缓存过期时后台重读，变了再通知刷新列表 */
-  accountState(accountId: string, dir: string): Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason'> {
-    const svc = this.proxy.serviceState();
-    const base = { proxy: svc.proxy, error: svc.error };
-    if (svc.proxy !== 'ready') return { ...base, credential: 'unknown' };
-    if (Date.now() - this.credsAt > this.credsTtlMs) void this.loadCredentials();
-    const api = readApiConfig(dir);
-    if (!api?.kiro || isLegacyKiro(api.kiro)) return { ...base, credential: 'missing' };
-    const c = this.creds.get(accountId);
-    if (!c) {
-      // 新加的账号还没读到：补读一次
-      void this.loadCredentials();
-      return { ...base, credential: 'unknown' };
-    }
-    return { ...base, credential: c.credential, ...(c.reason ? { credentialReason: c.reason } : {}) };
+  private cancelExpiry(): void {
+    if (this.expiry) clearTimeout(this.expiry);
+    this.expiry = undefined;
+    this.expiryAt = Infinity;
   }
 
-  /** 从 kiro.rs 读全部凭据，按账号的 credentialId（或分组）对上账号；有变化就通知刷新 */
+  /** 两类到期合用一个本地通知。回调只消费内存中的到期项，不查库或刷新。 */
+  private scheduleExpiry(): void {
+    if (this.disposed) return;
+    const at = Math.min(this.fresh.size ? this.freshUntil : Infinity, this.configDeadlines.values().next().value ?? Infinity);
+    if (at === this.expiryAt) return;
+    this.cancelExpiry();
+    if (at === Infinity) return;
+    const timer = setTimeout(() => {
+      if (this.expiry !== timer) return;
+      this.expiry = undefined;
+      this.expiryAt = Infinity;
+      const now = Date.now();
+      const targets: RuntimeTarget[] = [];
+      for (const [id, deadline] of this.configDeadlines) {
+        if (deadline > now) break;
+        this.configDeadlines.delete(id);
+        const cfg = this.configs.get(id);
+        if (!cfg) continue;
+        this.configs.delete(id);
+        this.fresh.delete(id);
+        targets.push({ id, generation: cfg.generation });
+      }
+      if (now >= this.freshUntil) {
+        for (const [id, generation] of this.fresh) targets.push({ id, generation });
+        this.fresh.clear();
+      }
+      this.scheduleExpiry();
+      if (targets.length) this.accounts.runtimeChanged?.(targets);
+    }, Math.max(0, at - Date.now()));
+    this.expiryAt = at;
+    this.expiry = timer;
+    timer.unref?.();
+  }
+
+  private forgetRuntime(id: string): void {
+    this.balances.delete(id);
+    this.forgetObservation(id);
+    this.scheduleExpiry();
+  }
+
+  private forgetObservation(id: string): void {
+    this.creds.delete(id);
+    this.configs.delete(id);
+    this.configDeadlines.delete(id);
+    this.loadingTargets.delete(id);
+    this.fresh.delete(id);
+  }
+
+  private invalidateCredentials(): void {
+    this.epoch++;
+    this.cancelExpiry();
+    this.fresh.clear();
+    this.creds.clear();
+    this.credsLoading = null;
+    this.loadingTargets.clear();
+    this.scheduleExpiry();
+  }
+
+  private confirmedAt(id: string, dir: string, generation: number, now: number): CredentialObservation | undefined {
+    const c = this.creds.get(id);
+    if (c && c.epoch === this.epoch && c.generation === generation && c.dir === dir
+      && now >= c.at && this.proxy.isRunning() && !this.isLoggingIn(id)) return c;
+    return undefined;
+  }
+
+  private isFresh(id: string, c: CredentialObservation, now: number): boolean {
+    return this.fresh.get(id) === c.generation && now - c.at < this.credsTtlMs;
+  }
+
+  /** 只读本进程内的观察；页面读取绝不触发文件、账号库或 Admin 查询。 */
+  peekAccountState(id: string, generation: number): {
+    proxy: AccountKiroInfo['proxy']; credential: KiroCredentialState; legacy?: boolean;
+    lastCredential?: { state: ConfirmedCredential; at: number };
+  } {
+    const proxy = this.disposed ? 'stopped' : this.proxy.serviceState().proxy;
+    const cfg = this.configs.get(id);
+    const now = Date.now();
+    if (!cfg || cfg.generation !== generation || cfg.legacy === undefined || now < cfg.at || now - cfg.at >= OBSERVATION_TTL_MS) {
+      return { proxy, credential: 'unknown' };
+    }
+    const c = !cfg.legacy && proxy === 'ready' ? this.confirmedAt(id, cfg.dir, generation, now) : undefined;
+    if (!c) return { proxy, credential: 'unknown', legacy: cfg.legacy };
+    return this.isFresh(id, c, now)
+      ? { proxy, credential: c.credential, legacy: false }
+      : { proxy, credential: 'unknown', legacy: false, lastCredential: { state: c.credential, at: c.at } };
+  }
+
+  /** 仅由单目标后台观察播种。失效或更换原址时，连同在途结果一起作废。 */
+  noteAccountConfig(id: string, dir: string, generation: number, legacy: boolean | undefined): void {
+    if (this.disposed || this.isLoggingIn(id) || this.accounts.generation?.(id) !== generation) return;
+    if ((this.configs.get(id)?.generation ?? -1) > generation) return;
+    const changed = this.seedConfig(id, dir, generation, legacy, Date.now());
+    this.scheduleExpiry();
+    if (changed) this.accounts.runtimeChanged?.([{ id, generation }]);
+  }
+
+  private seedConfig(id: string, dir: string, generation: number, legacy: boolean | undefined, at: number): boolean {
+    const old = this.configs.get(id);
+    this.configs.set(id, { generation, dir, legacy, at });
+    this.configDeadlines.delete(id);
+    if (legacy !== undefined) this.configDeadlines.set(id, at + OBSERVATION_TTL_MS);
+    const matches = (v?: { generation: number; dir: string }) => legacy === false && v?.generation === generation && v.dir === dir;
+    if (!matches(this.creds.get(id))) {
+      this.creds.delete(id);
+      this.fresh.delete(id);
+    }
+    if (!matches(this.loadingTargets.get(id))) this.loadingTargets.delete(id);
+    return !old || old.generation !== generation || old.dir !== dir || old.legacy !== legacy
+      || at < old.at || at - old.at >= OBSERVATION_TTL_MS;
+  }
+
+  /** 兼容旧账号列表和委派调用；不再由读取发起刷新。只返回已知的固定原因码。 */
+  accountState(accountId: string, dir: string): Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason'> {
+    const { proxy } = this.proxy.serviceState();
+    const svc = { proxy, error: proxy === 'failed' ? KIRO_PROXY_FAILED : null };
+    const generation = this.accounts.generation?.(accountId);
+    const now = Date.now();
+    const c = svc.proxy === 'ready' && generation !== undefined
+      ? this.confirmedAt(accountId, dir, generation, now) : undefined;
+    if (!c || !this.isFresh(accountId, c, now)) return { ...svc, credential: 'unknown' };
+    return { ...svc, credential: c.credential, ...(c.reason ? { credentialReason: c.reason } : {}) };
+  }
+
+  /** 只接收原代次、原 ID 且仍属于目标分组的凭据。 */
   loadCredentials(): Promise<void> {
+    if (this.disposed || this.proxy.serviceState().proxy !== 'ready' || !this.proxy.isRunning()) return Promise.resolve();
     if (this.credsLoading) return this.credsLoading;
-    this.credsAt = Date.now();
+    const epoch = this.epoch;
+    const targets = this.loadingTargets;
     const p = (async () => {
-      const list = await this.admin.listCredentials();
-      const next = new Map<string, { credential: KiroCredentialState; reason: string | null }>();
-      for (const a of this.accounts.listKiroAccounts()) {
-        const api = readApiConfig(a.dir);
-        if (!api?.kiro || isLegacyKiro(api.kiro)) continue;
-        const credId = api.kiro.credentialId;
-        const c = list.find((x) => x.id === credId) ?? list.find((x) => Array.isArray(x.groups) && x.groups.includes(a.id));
-        if (!c) next.set(a.id, { credential: 'missing', reason: null });
-        else if (c.disabled === true) {
-          const reason = typeof c.disabledReason === 'string' ? c.disabledReason : null;
-          next.set(a.id, { credential: reason === 'QuotaExceeded' ? 'quota' : 'disabled', reason });
-        } else next.set(a.id, { credential: 'ok', reason: null });
+      for (const { id, dir } of this.accounts.listKiroAccounts()) {
+        const generation = this.accounts.generation?.(id);
+        const cfg = this.configs.get(id);
+        if (generation === undefined || this.isLoggingIn(id) || (cfg?.generation === generation
+          && (cfg.dir !== dir || cfg.legacy !== false))) continue;
+        targets.set(id, { dir, generation });
       }
-      const changed = next.size !== this.creds.size
-        || [...next].some(([id, v]) => {
-          const o = this.creds.get(id);
-          return !o || o.credential !== v.credential || o.reason !== v.reason;
-        });
-      this.creds = next;
-      // 委派额度记忆：kiro.rs 因月额度用完禁用了凭据（QuotaExceeded）→ 这个 Kiro 账号的 Claude / Kiro CLI 路线先改走默认
-      for (const [id, v] of next) {
-        try {
-          delegateQuota.noteKiroCredential(id, v.credential);
-        } catch { /* ignore */ }
+      const at = Date.now();
+      // 不可核实的响应仅撤下旧状态，不能把失败当成空列表（missing）或给旧值续期。
+      const rows = await this.admin.listCredentials().catch(() => null);
+      const now = Date.now();
+      if (this.disposed || epoch !== this.epoch || now < at || now - at >= this.credsTtlMs
+        || this.proxy.serviceState().proxy !== 'ready' || !this.proxy.isRunning()) return;
+      const list = rows && new Map(rows.map(c => [c.id, c]));
+      const changed: RuntimeTarget[] = [];
+      // 原列表可能因私有配置缺失而少行；只淘汰缓存，不补扫目录或猜测已删除。
+      for (const [id, old] of this.creds) {
+        if (targets.has(id)) continue;
+        this.forgetObservation(id);
+        if (!this.isLoggingIn(id) && this.accounts.generation?.(id) === old.generation) {
+          changed.push({ id, generation: old.generation });
+        }
       }
-      if (changed) this.accounts.infoChanged?.('');
+      for (const [id, { dir, generation }] of targets) {
+        if (this.isLoggingIn(id) || this.accounts.generation?.(id) !== generation) {
+          this.forgetObservation(id);
+          continue;
+        }
+        const previous = this.confirmedAt(id, dir, generation, now);
+        const old = previous && this.isFresh(id, previous, now) ? previous.credential : 'unknown';
+        const wasFresh = this.fresh.delete(id);
+        let current = false;
+        try { current = this.accounts.existingKiroDir(id) === dir; } catch { /* 原址无法核实 */ }
+        if (!current) {
+          this.forgetObservation(id);
+          if (previous) changed.push({ id, generation });
+          continue;
+        }
+        if (!list) {
+          if (wasFresh && previous) changed.push({ id, generation });
+          continue;
+        }
+        // 复用原有的单次原址读取播种；和凭据变化合并为同一个目标通知。
+        const meta = readApiConfig(dir)?.kiro;
+        const configChanged = this.seedConfig(id, dir, generation, meta && isLegacyKiro(meta), now);
+        if (!meta || isLegacyKiro(meta)) {
+          if (configChanged) changed.push({ id, generation });
+          continue;
+        }
+        const c = list.get(meta.credentialId);
+        const next: CredentialObservation = { dir, generation, at: now, epoch, credential: 'missing' };
+        if (c && Array.isArray(c.groups) && c.groups.includes(id)) {
+          if (c.groups.length !== 1 || typeof c.disabled !== 'boolean') {
+            if (configChanged || wasFresh) changed.push({ id, generation });
+            continue;
+          }
+          if (c.disabled) {
+            next.credential = c.disabledReason === 'QuotaExceeded' ? 'quota' : 'disabled';
+            if (c.disabledReason === 'QuotaExceeded' || c.disabledReason === 'TooManyFailures') next.reason = c.disabledReason;
+          } else next.credential = 'ok';
+        }
+        if (configChanged || old !== next.credential) changed.push({ id, generation });
+        this.creds.set(id, next);
+        this.fresh.set(id, generation);
+        try { delegateQuota.noteKiroCredential(id, next.credential); } catch { /* ignore */ }
+      }
+      this.freshUntil = now + this.credsTtlMs;
+      this.scheduleExpiry();
+      if (changed.length) this.accounts.runtimeChanged?.(changed);
     })()
       .catch(() => undefined)
       .finally(() => {
-        if (this.credsLoading === p) this.credsLoading = null;
+        if (this.credsLoading === p) {
+          this.credsLoading = null;
+          targets.clear();
+        }
       });
     this.credsLoading = p;
     return p;
@@ -190,6 +387,24 @@ export class KiroService {
       imports: this.login.importsStatus(),
       login: this.login.currentLogin(),
     };
+  }
+
+  /** 只供登录弹窗：续接不读盘；其余情况不经服务统计或组件探测。 */
+  loginStatus(): KiroLoginStatus {
+    try {
+      const login = this.login.currentLogin();
+      if (login?.status === 'starting' || login?.status === 'waiting') return { login: { ...login } };
+      const { source, build } = this.engine.status();
+      return {
+        login: null,
+        enabled: this.engine.isEnabled(),
+        imports: this.login.importsStatus(),
+        installed: source !== 'none',
+        job: build.state === 'running' || build.state === 'failed' ? build.state : null,
+      };
+    } catch {
+      throw new HttpError(500, '无法读取 Kiro 登录状态');
+    }
   }
 
   /** 打开总开关并启动服务（等就绪；失败抛错，原因也记在服务状态里） */
@@ -222,6 +437,10 @@ export class KiroService {
     await this.loadCredentials();
   }
 
+  isLoggingIn(accountId: string): boolean {
+    return this.login.isLoggingIn(accountId);
+  }
+
   startLogin(opts: StartKiroLoginOpts): AccountLogin {
     return this.login.startLogin(opts);
   }
@@ -234,15 +453,67 @@ export class KiroService {
     this.login.cancelLogin(loginId);
   }
 
+  private balanceGeneration(id: string): number | undefined | null {
+    if (this.disposed || this.isLoggingIn(id)) return null;
+    // undefined 仅用于没有代次钩子的旧调用方；已接入时查不到有效代次一律拒绝。
+    return this.accounts.generation ? this.accounts.generation(id) ?? null : undefined;
+  }
+
   async balance(accountId: string): Promise<KiroBalance> {
-    const bal = await this.admin.balance(this.accounts.existingKiroDir(accountId), accountId);
-    this.balances.set(accountId, bal);
-    return bal;
+    const generation = this.balanceGeneration(accountId);
+    if (generation === null) throw new HttpError(409, '账号状态已变化');
+    const previous = this.balances.get(accountId);
+    const slot: BalanceSlot = previous && previous.generation === generation
+      ? { ...previous } : { generation, sample: null, failed: false };
+    this.balances.set(accountId, slot);
+    const startedAt = this.balanceNow();
+    const epoch = this.epoch;
+    const ready = this.proxy.serviceState().proxy === 'ready' && this.proxy.isRunning();
+    let value: KiroBalance;
+    try {
+      const dir = this.accounts.existingKiroDir(accountId);
+      value = await this.admin.balance(dir, accountId);
+    } finally {
+      // 槽位按请求替换；过时的成功或失败都不能改变后发请求的结果。
+      slot.failed = true;
+      if (this.balances.get(accountId) !== slot || this.balanceGeneration(accountId) !== generation) {
+        throw new HttpError(409, '账号状态已变化');
+      }
+    }
+    const fetchedAt = this.balanceNow();
+    if ((ready && (this.epoch !== epoch || this.proxy.serviceState().proxy !== 'ready' || !this.proxy.isRunning()))
+      || !Number.isSafeInteger(startedAt) || startedAt <= 0 || !Number.isSafeInteger(fetchedAt)
+      || fetchedAt < startedAt || fetchedAt - startedAt >= OBSERVATION_TTL_MS
+      || (slot.sample && fetchedAt < slot.sample.fetchedAt)) throw new HttpError(409, '账号状态已变化');
+    // 按需启动前无法确认代理轮次，保留原直接查询和历史，不能当作同轮快照。
+    const { subscription, used, limit, resetsAt } = value;
+    slot.sample = { value: { subscription, used, limit, resetsAt }, fetchedAt, epoch };
+    slot.failed = !ready;
+    return value;
   }
 
   /** 读取最近一次成功查询到的余额缓存（不发起远端请求） */
   cachedBalance(accountId: string): KiroBalance | null {
-    return this.balances.get(accountId) ?? null;
+    const slot = this.balances.get(accountId);
+    return slot?.sample && this.balanceGeneration(accountId) === slot.generation ? { ...slot.sample.value } : null;
+  }
+
+  /** 只核对目标代次、代理内存态与原采样时间，不补查余额或续期。 */
+  currentBalance(id: string): { value: KiroBalance; fetchedAt: number } | null {
+    const slot = this.balances.get(id);
+    if (!slot?.sample || slot.failed || this.disposed || slot.generation === undefined
+      || !Number.isSafeInteger(slot.generation) || slot.generation < 1) return null;
+    const { value, fetchedAt, epoch } = slot.sample;
+    const now = this.balanceNow();
+    if (!Number.isSafeInteger(now) || now < fetchedAt || now - fetchedAt >= OBSERVATION_TTL_MS
+      || (value.resetsAt !== null && (!Number.isSafeInteger(value.resetsAt) || value.resetsAt <= now))
+      || epoch !== this.epoch || this.proxy.serviceState().proxy !== 'ready' || !this.proxy.isRunning()) return null;
+    try {
+      if (this.balanceGeneration(id) !== slot.generation) return null;
+    } catch {
+      return null;
+    }
+    return { value: { ...value }, fetchedAt };
   }
 
   /** 内置 kiro.rs 服务的管理页面地址与密钥（按需启动服务并等就绪）；全部账号共用一个管理页面 */
@@ -260,33 +531,48 @@ export class KiroService {
     return this.admin.listModels(this.accounts.existingKiroDir(accountId));
   }
 
-  /** 移除账号时清理服务里的凭据、Key 与分组（服务起不来只记日志，不阻止移除） */
-  removeAccount(accountId: string, dir: string): Promise<void> {
-    this.balances.delete(accountId);
-    return this.admin.removeAccount(accountId, dir);
+  /** 兼容软移除通知：只丢弃内存缓存，绝不操作服务和账号目录。 */
+  async removeAccount(accountId: string, _dir: string): Promise<void> {
+    this.forgetRuntime(accountId);
+  }
+
+  /** 仅由独占墓碑清理调用，目录及最终提交归清理协调器。 */
+  async cleanupRemoved(accountId: string, dir: string, recheck: () => void): Promise<'clean' | 'retry'> {
+    const result = await this.admin.cleanupRemoved(accountId, dir, recheck);
+    if (result === 'clean') await this.removeAccount(accountId, dir);
+    return result;
   }
 
   private busySessionCount(): number {
     return this.accounts.listKiroAccounts().reduce((n, a) => n + this.accounts.running(a.id), 0);
   }
 
-  /** 优雅关闭：中止编译 / 登录、停止全部代理 */
   private readonly refreshCredsForQuota = (): void => {
     if (this.proxy.serviceState().proxy === 'ready') void this.loadCredentials();
   };
 
-  async dispose(): Promise<void> {
+  private disposeRuntime(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unsubscribeProxy();
+    this.invalidateCredentials();
+    this.configs.clear();
+    this.configDeadlines.clear();
+    this.balances.clear();
     delegateQuota.unsetKiroRefresher(this.refreshCredsForQuota);
     this.engine.dispose();
     this.login.dispose();
+  }
+
+  /** 优雅关闭：中止编译 / 登录、停止全部代理 */
+  async dispose(): Promise<void> {
+    this.disposeRuntime();
     await this.proxy.stop();
   }
 
   /** 进程 exit 钩子里的同步强杀 */
   disposeSync(): void {
-    delegateQuota.unsetKiroRefresher(this.refreshCredsForQuota);
-    this.engine.dispose();
-    this.login.dispose();
+    this.disposeRuntime();
     this.proxy.killSync();
   }
 }

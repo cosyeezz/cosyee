@@ -5,6 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StateStore } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import { buildHotwords, doubaoKeyHint, readDoubaoConfig, writeDoubaoApiKey } from './config.js';
 import {
   COMP_GZIP,
@@ -33,6 +34,7 @@ import {
 import { Doubao3Speech, LocalSpeech, Speech, computeTtsCacheId } from './index.js';
 import { encodeWav } from './wav.js';
 
+const stores = new TestStores();
 const tempDirs: string[] = [];
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-speech-test-'));
@@ -40,7 +42,8 @@ function makeTempDir(): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await stores.close();
   while (tempDirs.length) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -325,7 +328,7 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
     const keyFile = path.join(dir, 'doubao.json');
     fs.writeFileSync(keyFile, JSON.stringify({ apiKey: 'initial-secret-abcd', project: 'default', ttsVoice: 'v1' }));
 
-    const store = new StateStore(stateFile);
+    const store = stores.track(new StateStore(stateFile));
     const speech = new Speech({
       keyFile,
       settings: { get: () => store.getSpeechSettings(), set: (p) => store.setSpeechSettings(p) },
@@ -354,7 +357,7 @@ describe('Speech 门面回退、状态、设置与缓存 id', () => {
 
     // 等待异步落盘后重新加载 StateStore 验证持久化
     await store.idle();
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     expect(store2.getSpeechSettings()).toEqual({
       provider: 'doubao',
       edgeEnabled: true,

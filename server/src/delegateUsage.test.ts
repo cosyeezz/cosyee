@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BUILTIN_PRICES, COSYEE_USAGE_SUBTYPE, type CachePoint, type DelegateNotification, ZERO_COST, addCost, cosyeeUsageEvent, isCosyeeUsageEvent, parseDelegateNotification, pushCachePoint, requestCost, uncachedCost } from '@cosyee/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { N, parseTokenUsage } from './delegate/codexProtocol.js';
 import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
@@ -16,6 +16,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { filterHistory, type Json } from './transcript.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 describe('CodexUsageAdapter', () => {
   it('parseTokenUsage 保留 modelContextWindow，缺失或非法时为 null', () => {
@@ -403,12 +404,14 @@ describe('AgyUsageAdapter 新一轮开头重复上报过滤', () => {
 describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
   let tmp: string;
   let prevConfigDir: string | undefined;
+  const stores = new TestStores();
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-du-'));
     prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await stores.close();
     if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -488,11 +491,12 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     // 落盘后用新 DelegateRecorder 实例与 Sessions.subagent 读回
     await recorder.read(SID, TOOL_USE_ID);
     const freshRec = new DelegateRecorder(recDir);
-    const sessions = new Sessions(new DotState(new StateStore(path.join(tmp, 'state.json'))), {
+    const sessions = new Sessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
       delegateEntries: (sid, tid) => freshRec.read(sid, tid),
     });
+    onTestFinished(() => sessions.titles.close());
     const entries = await sessions.subagent(SID, TOOL_USE_ID, cwd);
     const diskUsage = entries.filter(isCosyeeUsageEvent);
     expect(diskUsage).toHaveLength(1);
@@ -606,7 +610,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
       cosyeeUsageEvent('toolu_dlg_agy', { id: 'agy:s1:t1:1', turn: 0, input: 2000, create: 0, read: 7500, rate: (7500 / 9500) * 100, output: 500, model: 'gemini-2.5-pro' }, 1048576),
     ]);
 
-    const sessions = new Sessions(new DotState(new StateStore(path.join(tmp, 'state.json'))), {
+    const sessions = new Sessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
       forkSrcOf: (sid) => (sid === FORK_SID ? SRC_SID : null),
@@ -614,6 +618,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
       delegateUsages: (sid) => recorder.listUsage(sid),
     });
 
+    onTestFinished(() => sessions.titles.close());
     const items = await sessions.subagentCosts(FORK_SID, cwd, BUILTIN_PRICES);
     expect(items).toHaveLength(3);
 

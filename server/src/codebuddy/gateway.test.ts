@@ -5,9 +5,13 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CodeBuddyAccounts, hashUid } from '../accounts/codebuddy.js';
+import { credFileIn } from '../accounts/codebuddy-env.js';
+import { StateStore } from '../workspaces.js';
 import { CodeBuddyGateway, requestKey, type CodeBuddyGatewayDeps, type GatewayAccount } from './gateway.js';
 import type { GatewayCredential } from './credentials.js';
+import * as credentials from './credentials.js';
 import { GatewayKeyStore } from './keys.js';
 import type { NativeStreamEvent } from './native/contracts.js';
 
@@ -330,6 +334,158 @@ describe('失败映射', () => {
     creds.set('da', [{ kind: 'unsupported-domain' }]);
     creds.set('db', [{ kind: 'unsupported-domain' }]);
     expect(((await (await post('/v1/messages', body())).json()) as any).error.message).toContain('国内版');
+  });
+});
+
+describe('主代理来源核对', () => {
+  const headers = { 'x-api-key': MAIN_KEY };
+  const send = () => post('/v1/messages', body(), headers);
+
+  it.each(['missing', 'disabled', 'removed', 'login', 'uid', 'missing-file', 'changed', 'forged', 'legacy', 'legacy-change'])(
+    '真实 SQL 与合成原址凭据 %s', async (scenario) => {
+      const store = new StateStore(path.join(tmp, 'state.json'));
+      await store.load();
+      const db = store.accountDb;
+      const acc = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => null });
+      const key = { family: 'codebuddy' as const, id: 'primary' };
+      const dir = path.join(tmp, key.id);
+      const file = credFileIn(dir);
+      const save = (uid: string) => fs.writeFileSync(file, JSON.stringify({ account: { uid }, auth: { accessToken: 'mock' } }));
+      const original = 'synthetic-original';
+      const other = 'synthetic-different';
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (scenario !== 'missing-file') save(scenario === 'uid' ? other : original);
+        if (scenario !== 'missing') {
+          db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1,
+            ...(!scenario.startsWith('legacy') && { identityHash: hashUid(original)! }) } }]);
+        }
+        if (scenario === 'disabled') db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+        if (scenario === 'removed') db.write([{ op: 'remove', key, at: 2 }]);
+        if (scenario === 'login') vi.spyOn(acc, 'isLoggingIn').mockReturnValue(true);
+        const listAccounts = vi.fn(() => [{ id: key.id, dir }, { id: 'backup', dir: 'db' }]);
+        const catalog = vi.fn(async () => []);
+        const credential = vi.fn(async (): Promise<GatewayCredential> => {
+          if (scenario === 'changed' || scenario === 'legacy-change') save(other);
+          return { kind: 'ok', uid: ['forged', 'legacy-change'].includes(scenario) ? other : original,
+            access: 'tok-da', refresh: 'r', expiresAt: null, domain: 'www.codebuddy.cn' };
+        });
+        build({
+          listAccounts, credential, catalog, resolveMainKey: (k) => k === MAIN_KEY ? key.id : null,
+          verifySource: (id, uid) => acc.verifySource(id, uid),
+        });
+        scripts.set('tok-da', [okText()]);
+        const revision = db.revision;
+        const r = await send();
+        const response = await r.text();
+        const success = scenario === 'legacy';
+        expect(r.status).toBe(success ? 200 : 500);
+        expect(calls).toHaveLength(success ? 1 : 0);
+        expect(catalog).toHaveBeenCalledTimes(success ? 1 : 0);
+        const read = ['legacy', 'changed', 'legacy-change', 'forged'].includes(scenario);
+        expect(credential).toHaveBeenCalledTimes(read ? 1 : 0);
+        expect(listAccounts).toHaveBeenCalledTimes(read ? 1 : 0);
+        expect(db.revision).toBe(revision);
+        for (const value of [original, other, dir, 'tok-da']) expect(response + logs.join('')).not.toContain(value);
+      } finally {
+        acc.dispose();
+        store.closeAccounts();
+      }
+    },
+  );
+
+  it.each(['before', 'during', 'valid'])('真实目录锁和模拟刷新 %s 在请求与写回前复核原来源', async (stage) => {
+    const file = credFileIn(tmp);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const save = (uid: string) => fs.writeFileSync(file, JSON.stringify({
+      account: { uid }, auth: { accessToken: 'old', refreshToken: 'mock', expiresAt: 1 },
+    }));
+    save('original');
+    accounts[0]!.dir = tmp;
+    scripts.set('updated', [okText()]);
+    const refresh = vi.fn(async () => {
+      if (stage === 'during') save('changed');
+      return { accessToken: 'updated', refreshToken: 'next', expiresAt: Date.now() + 3600_000 };
+    });
+    const injected = vi.spyOn(credentials, 'createRefresh').mockReturnValue(refresh);
+    try {
+      build({
+        credential: undefined,
+        verifySource: (id, uid) => {
+          if (id !== 'a') return true;
+          const valid = JSON.parse(fs.readFileSync(file, 'utf8')).account.uid === 'original';
+          if (stage === 'before') save('changed');
+          return valid && (uid === undefined || uid === 'original');
+        },
+      });
+      const r = await send();
+      expect(r.status).toBe(stage === 'valid' ? 200 : 500);
+      expect(refresh).toHaveBeenCalledTimes(stage === 'before' ? 0 : 1);
+      expect(calls).toHaveLength(stage === 'valid' ? 1 : 0);
+      const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(current.account.uid).toBe(stage === 'valid' ? 'original' : 'changed');
+      expect(current.auth.accessToken === 'updated').toBe(stage === 'valid');
+      expect(fs.existsSync(credentials.lockDirFor(tmp))).toBe(false);
+    } finally {
+      injected.mockRestore();
+    }
+  });
+
+  it('来源未列出或核对抛错时禁止备用请求，不回显原错', async () => {
+    const credential = vi.fn(async () => ok('tok-db'));
+    accounts = [accounts[1]!];
+    build({ credential });
+    expect((await send()).status).toBe(500);
+    build({ credential, verifySource: () => { throw new Error('private-detail'); } });
+    const r = await send();
+    expect(r.status).toBe(500);
+    expect(await r.text() + logs.join('')).not.toContain('private-detail');
+    expect(credential).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('主源认证重读得到不同身份，不能重试或切到备用', async () => {
+    scripts.set('tok-da', [failure('auth', 'expired', { status: 401 })]);
+    scripts.set('tok-db', [okText()]);
+    let reads = 0;
+    build({
+      verifySource: (_id, uid) => uid === undefined || uid === 'u',
+      credential: async () => ++reads === 1 ? ok('tok-da')
+        : { kind: 'ok', uid: 'different', access: 'changed', refresh: 'r', expiresAt: null, domain: 'www.codebuddy.cn' },
+    });
+    expect((await send()).status).toBe(500);
+    expect(calls.map((c) => c.access)).toEqual(['tok-da']);
+    expect(reads).toBe(2);
+  });
+
+  it('额度失败后主源变为不可用，禁止借用备用；共享池仍可跳过该源', async () => {
+    scripts.set('tok-da', [quota()]);
+    scripts.set('tok-db', [okText()]);
+    const credential = vi.fn(async (dir: string) => ok('tok-' + dir));
+    build({ verifySource: (id) => id !== 'a' || calls.length === 0, credential });
+    expect((await send()).status).toBe(500);
+    expect(credential).toHaveBeenCalledTimes(1);
+    expect(calls.map((c) => c.access)).toEqual(['tok-da']);
+    expect((await post('/v1/messages', body())).status).toBe(200);
+    expect(calls.map((c) => c.access)).toEqual(['tok-da', 'tok-db']);
+  });
+
+  it('已核实的主源暂时过期仍可回退，备用读取期间绑定改变则终止', async () => {
+    scripts.set('tok-db', [okText()]);
+    let valid = true;
+    let interrupt = false;
+    build({
+      verifySource: (id) => id !== 'a' || valid,
+      credential: async (dir) => {
+        if (dir === 'da') return { kind: 'expired' };
+        if (interrupt) valid = false;
+        return ok('tok-db');
+      },
+    });
+    expect((await send()).status).toBe(200);
+    interrupt = true;
+    expect((await send()).status).toBe(500);
+    expect(calls.map((c) => c.access)).toEqual(['tok-db']);
   });
 });
 

@@ -1,7 +1,7 @@
 import { BOOKMARK_CATEGORY_LIMIT, EFFORTS, type Effort, type TabsArchiveRequest,
   type TabsClassifyBookmarksRequest, type VaultAiRoute as Route } from '@cosyee/shared';
 import { createClaudeOneShot } from '../evolve/triggerEval.js';
-import { NoTranslateAccountError, type TranslateRunner } from '../translate/engine.js';
+import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateRunner } from '../translate/engine.js';
 import type { VaultAiDeps } from '../vault/ai.js';
 
 export function parseCategories(raw: string, input: TabsClassifyBookmarksRequest) {
@@ -99,12 +99,13 @@ export class TabsAi {
         const result = await Promise.race([timeout, runner.run({
           lang: 'zh', text: userPrompt, signal: ac.signal, onDelta: () => {},
         })]);
-        if (accountId) {
-          try { quota?.noteSuccess(route.backend, accountId, route.model); } catch { /* 额度记忆失败不影响结果 */ }
+        if (accountId && quota && accountCurrent(runner)) {
+          try { quota.noteSuccess(route.backend, accountId, route.model); } catch { /* 额度记忆失败不影响结果 */ }
         }
         return result.text;
       } catch (error) {
         if (ac.signal.aborted || !accountId || exclude.includes(accountId)) throw error;
+        if (error instanceof StaleTranslateAccountError || (quota && !accountCurrent(runner))) throw error;
         let exhausted = false;
         try {
           const message = error instanceof Error ? error.message : String(error);

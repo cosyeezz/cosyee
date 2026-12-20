@@ -205,6 +205,8 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private proc?: CodexProc;
   private forkProc?: CodexProc;
   private startup?: Promise<CodexProc>;
+  private readonly retiring = new Set<CodexProc>();
+  private finishingExit = false;
   private store: TranscriptStore;
   private shaper: CcShaper;
   private threadId?: string;
@@ -348,10 +350,11 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   private ensure() {
+    if (this.finishingExit) return Promise.reject(new Error('Codex 已关闭'));
     if (!this.alive) super.start();
     return this.startup ??= this.boot().catch(e => {
       this.proc?.shutdown(e);
-      if (!this.proc) { this.bridge?.dispose(); this.exit(String(e)); }
+      if (!this.proc) { this.bridge?.dispose(); this.finishExit(this.alive ? String(e) : undefined); }
       throw e;
     });
   }
@@ -451,6 +454,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   private async boot() {
     if (proxyPending()) await waitProxyReady();
+    if (!this.alive) throw new Error('Codex 已关闭');
     const env = this.options.extraEnv?.() ?? {};
     this.externalMcpTools = [];
     this.externalMcpServers.clear();
@@ -461,7 +465,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive) throw new Error('Codex 已关闭');
     const proc = this.proc = this.createProc(env, this.bootDisabled);
     let attached = false;
-    proc.onGone(error => {
+    proc.onUnavailable(error => {
       bridge.dispose();
       if (this.proc !== proc) return;
       const events = this.events;
@@ -469,10 +473,12 @@ export class CodexEngine extends EngineCore implements MainEngine {
       if (events) events.push(N.error, { error });
       const stopped = events?.finish(!this.alive);
       if (!this.alive || !attached) {
-        const reason = this.alive ? error.message : undefined;
-        void proc.whenClosed().then(() => this.exit(reason));
+        this.finishExit(this.alive ? error.message : undefined);
         return;
       }
+      // 已绑定的实例可重连，但最终退出时仍须等待旧进程的管道关闭。
+      this.retiring.add(proc);
+      void proc.whenClosed().then(() => this.retiring.delete(proc));
       this.proc = undefined;
       this.startup = undefined;
       if (events) {
@@ -481,6 +487,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       }
     });
     await proc.ready;
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
     const developerInstructions = this.renderPrompt(this.bootDisabled);
     const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
@@ -492,12 +499,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
         'shell_environment_policy.set.COSYEE_BROWSER_CALLER': sessionCallerOf(this.sessionId),
       },
     });
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     if (!thread?.id || (this.threadId && thread.id !== this.threadId)) throw new Error('Codex 线程 ID 不匹配');
     this.threadId = thread.id;
     this.legacy = thread.historyMode === 'legacy';
     proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
       sink: (method, params) => this.receive(method, params as Json) });
     await Promise.all([this.discoverExternalMcpTools(proc, thread.id), this.readToolModes()]);
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     this.setBootTools(this.computeBootTools(this.currentModel));
     this.captureBootSnapshot();
     attached = true;
@@ -830,19 +839,28 @@ export class CodexEngine extends EngineCore implements MainEngine {
     });
   }
 
-  override shutdown() {
-    super.shutdown();
-    this.forkProc?.shutdown(new Error('Codex 已关闭'));
-    if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'));
-    else this.exit();
+  private finishExit(reason?: string) {
+    if (this.finishingExit) return;
+    this.finishingExit = true;
+    const pending: Promise<unknown>[] = [];
+    if (this.startup) pending.push(this.startup);
+    for (const proc of [this.proc, this.forkProc, ...this.retiring]) {
+      if (proc) pending.push(proc.whenClosed());
+    }
+    if (pending.length) void Promise.allSettled(pending).then(() => this.exit(reason));
+    else this.exit(reason);
   }
+
+  private stopProcesses(sync: boolean) {
+    super.shutdown();
+    const error = new Error('Codex 已关闭');
+    this.forkProc?.shutdown(error, { sync });
+    this.proc?.shutdown(error, { sync });
+    this.finishExit();
+  }
+  override shutdown() { this.stopProcesses(false); }
   kill() { this.shutdown(); }
-  killSync() {
-    super.shutdown();
-    this.forkProc?.shutdown(new Error('Codex 已关闭'), { sync: true });
-    if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'), { sync: true });
-    else this.exit();
-  }
+  killSync() { this.stopProcesses(true); }
 }
 
 export function createCodexEngine(init: RunnerInit, extra: CodexExtra) {

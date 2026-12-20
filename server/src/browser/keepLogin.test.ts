@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BrowserDisplay, KeepLoginGroup, KeepLoginRuleSpec } from '@cosyee/shared';
 import { createHandler, type HttpDeps } from '../http.js';
 import { StateStore, Workspaces } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import type { InternalJob } from '../scheduler/types.js';
 import { ensureRestoreOnStartup } from './chrome.js';
 import {
@@ -30,6 +31,7 @@ import {
 import { settledPage, wasWaiting } from './keepLoginPage.js';
 import type { BackgroundTab } from './cdpTab.js';
 
+const stores = new TestStores();
 const tmpDirs: string[] = [];
 
 function mkTmp(): string {
@@ -38,9 +40,10 @@ function mkTmp(): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  await stores.close();
   for (const d of tmpDirs.splice(0)) {
     fs.rmSync(d, { recursive: true, force: true });
   }
@@ -728,7 +731,7 @@ describe('KeepLoginService 核心验收场景', () => {
     const snapshotReq = vi.fn(async (input: unknown) => ({ ok: true, echo: input }));
 
     const dir = mkTmp();
-    const stateStore = new StateStore(path.join(dir, 'state.json'));
+    const stateStore = stores.track(new StateStore(path.join(dir, 'state.json')));
     const workspaces = new Workspaces(stateStore);
     let port = 0;
     const handler = createHandler({

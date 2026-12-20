@@ -1,8 +1,8 @@
 // Antigravity CLI（agy）多账号管理：只管在 Cosyee 里登录的账号，不接管本机 agy 自己的登录。
 // 每个账号一个独立数据目录（~/.cosyee/agy-accounts/<id>），通过 --gemini-dir <root> --app-data-dir <id>
 // 与 AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 隔离，令牌存在该目录的 antigravity-oauth-token 文件里。
-// 登录态以令牌文件是否存在为准；邮箱优先读令牌文件的 id_token_email，探测结果可作补充，不落盘。
-// 套餐与额度仅放内存缓存：有存活委派进程时直接读它的 language server，没有时后台起一次性 agy acp 探测并清理空会话。
+// 登录态以令牌文件是否存在为准；邮箱优先读令牌文件，探测结果经白名单合并到账号库。
+// 有存活委派进程时直接读它的 language server，没有时后台起一次性 agy acp 探测并清理空会话。
 // 列表与日志绝不下发 / 记录令牌、授权码；判重只存邮箱的 sha256 哈希。
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../claude/bin.js';
 import { resolveAgy } from '../delegate/agy.js';
@@ -18,10 +19,14 @@ import { parseAvailable } from '../delegate/models.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
+import type { AccountChange } from './database.js';
+import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { AGY_DELEGATE_AGENT_NAME, agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDelegateAgent } from './agy-env.js';
-import { AGY_TEST_PROMPT, AgyResetProbeScheduler, pickAgyTestModel } from './agy-reset-probe.js';
+import { AGY_TEST_PROMPT, agyQuotaToSnapshot, pickAgyTestModel } from './agy-reset-probe.js';
+import { ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
-import { hashEmail, lstat, mkdirPrivate, replaceAuthFiles as replaceAuthFilesIn, retrySilently, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
+import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
 import { stripAnsi } from './index.js';
 import { removeLink } from './links.js';
 import { recordAgyQuotaSnapshot } from '../ledger/collect/agy.js';
@@ -38,7 +43,6 @@ const PROBE_FAIL_TTL_MS = 60_000;
 const QUOTA_REFRESH_MS = 90_000;
 /** 从 language server 读邮箱 / 额度最多等这么久，超时保留旧缓存 */
 const STATUS_TIMEOUT_MS = 5_000;
-const PROBE_CLEANUP_FALLBACK_MS = 1500;
 /** 委派进程刚就绪时 language server 端口可能稍后才写进日志，做短延迟重试 */
 const DEFAULT_LIVE_RETRY_DELAYS_MS = [500, 1500] as const;
 const ORPHAN_MAX_AGE_MS = 60 * 60_000;
@@ -64,6 +68,8 @@ export interface AgyAccountsDeps {
   store: StateStore;
   /** 某账号正在执行的委派任务数 */
   running?: (accountId: string) => number;
+  /** 主会话或常驻池仍在占用，移除和重登前检查。 */
+  occupied?: (id: string) => boolean;
   /** 某账号当前存活的 agy acp 委派进程 pid（有则优先直接读其 language server，不再另起探测进程） */
   livePids?: (accountId: string) => number[];
   /** 移除账号前停止该账号的空闲进程；仍有执行中任务返回 false */
@@ -96,6 +102,9 @@ export interface AgyAccountsDeps {
 }
 
 interface StatusCache {
+  generation: number;
+  /** 仅来自任务原址，不使用服务返回的邮箱认定本地身份。 */
+  identityHash: string | null;
   plan: string | null;
   email: string | null;
   quota: AgyQuota | null;
@@ -115,6 +124,8 @@ interface LoginJob {
   loginDir: string;
   /** 给已有账号重新登录时是它的 id；添加新账号时为 null */
   target: string | null;
+  original: { generation: number; dir: string } | null;
+  use?: AccountUseLease;
   label: string;
   output: string;
   /** 已提取的身份哈希（仅内存，绝不进错误文案） */
@@ -124,7 +135,7 @@ interface LoginJob {
   timer: ReturnType<typeof setTimeout> | null;
   cancelTimer: ReturnType<typeof setTimeout> | null;
   finishing: boolean;
-  cancelled: boolean;
+  abortReason: string | null;
 }
 
 /** 从 agy acp --login 的输出里找 Google OAuth 登录页地址 */
@@ -147,30 +158,33 @@ export function extractIdentityHash(raw: string): string | null {
   return hashEmail(m[1]);
 }
 
-/** 清洗进程退出前的末行，避免泄露邮箱、URL、授权码或令牌 */
-function sanitizeErrorTail(raw: string): string {
-  const lines = stripAnsi(raw)
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const last = lines[lines.length - 1] ?? '';
-  if (!last) return '';
-  const cleaned = last
-    .replace(/https?:\/\/\S+/gi, '[url]')
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]')
-    .replace(/\b(?:4\/[0-9A-Za-z_-]{10,}|ya29\.[0-9A-Za-z._-]{10,}|1\/\/[0-9A-Za-z._-]{10,})\b/g, '[redacted]')
-    .replace(/[\x00-\x1f\x7f]/g, '')
-    .trim();
-  return cleaned.slice(0, 160);
+/** 令牌文件必须是非空普通文件，不跟进链接，也不以短期令牌有效期判定注销。 */
+function hasTokenFile(dir: string): boolean {
+  const st = lstat(path.join(dir, TOKEN_FILE));
+  return !!st?.isFile() && st.size > 0;
 }
 
-/** 是否存在令牌文件（只检查存在性） */
-function hasTokenFile(dir: string): boolean {
-  try {
-    return fs.existsSync(path.join(dir, TOKEN_FILE));
-  } catch {
-    return false;
-  }
+/** 仅解析本地 OAuth 登录证据，不把邮箱、文件存在或短令牌的过期时间当作授权结论。 */
+function localLoginSample(dir: string, at: number): ObservationSample | undefined {
+  const file = path.join(dir, TOKEN_FILE);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return { at, login: { status: 'loggedOut' } };
+  if (!stat.isFile() || !stat.size || stat.size > TOKEN_FILE_MAX) return;
+  const data: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const token = 'token' in data ? data.token : data;
+  const present = (value: unknown) => typeof value === 'string' && !!value.trim();
+  const signedOut = ('logged_out' in data && data.logged_out === true)
+    || ('logged_in' in data && data.logged_in === false);
+  const credential = token && typeof token === 'object'
+    && (('refresh_token' in token && present(token.refresh_token)) || ('access_token' in token && present(token.access_token)));
+  if (signedOut && !credential) return { at, login: { status: 'loggedOut' } };
+  if (signedOut || !credential) return;
+  const email = 'id_token_email' in data && typeof data.id_token_email === 'string' ? data.id_token_email.trim() : '';
+  return {
+    at, login: { status: 'loggedIn' },
+    ...(email.length <= 320 && EMAIL_RE.test(email) ? { email } : {}),
+  };
 }
 
 function readResetProbeEnabled(dir: string): boolean {
@@ -316,26 +330,20 @@ async function safeCleanupProbeSession(accountDir: string, sid: string): Promise
   }
 }
 
-/** 只把新登录的令牌与认证状态文件原子替换进原目录（不碰 conversations/、brain/ 等），失败回滚 */
-async function replaceAuthFiles(tempDir: string, targetDir: string): Promise<void> {
-  await replaceAuthFilesIn(tempDir, targetDir, [TOKEN_FILE, AUTH_STATE_FILE], TOKEN_FILE);
-}
-
 export class AgyAccounts {
   private login: LoginJob | null = null;
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
-  /** 每个账号的缓存代数：重新登录 / 移除时递增，早于它启动的刷新返回时丢弃 */
-  private readonly gen = new Map<string, number>();
-  private readonly probing = new Map<string, Promise<void>>();
+  private readonly probing = new Map<string, { generation: number; promise: Promise<boolean> }>();
   private readonly testing = new Map<string, Promise<AgyTestResult>>();
-  private readonly activeProbes = new Set<ChildProcess>();
+  private readonly drainingTests = new Set<string>();
   /** 正在运行或挂起的探测清理任务（用于 dispose 与删目录前避让，不阻塞结果返回） */
   private readonly pendingCleanups = new Set<Promise<void>>();
   private readonly dirCleanups = new Map<string, Set<Promise<void>>>();
-  private readonly pendingProbeCleanups = new Set<() => void>();
+  private readonly probeCancels = new Set<() => void>();
   private readonly liveRetryCancels = new Set<() => void>();
-  private readonly resetProbe: AgyResetProbeScheduler;
+  private readonly probeOwners = new Map<string, { generation: number; current: () => boolean }>();
+  private readonly resetProbe: ResetProbeScheduler<AgyTestResult>;
   private disposed = false;
   private readonly now: () => number;
   private readonly resolveFn: () => string | null;
@@ -351,11 +359,18 @@ export class AgyAccounts {
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.liveRetryDelaysMs = deps.liveRetryDelaysMs ?? DEFAULT_LIVE_RETRY_DELAYS_MS;
-    this.resetProbe = new AgyResetProbeScheduler({
+    this.resetProbe = new ResetProbeScheduler<AgyTestResult>({
       testAccount: (id) => this.runTestAccount(id, false),
-      readQuota: (id) => this.refreshQuotaNow(id),
-      getCachedQuota: (id) => this.cache.get(id)?.quota ?? null,
-      onChanged: () => this.deps.onChanged?.(),
+      readWindow: async id => agyQuotaToSnapshot(await this.refreshQuotaNow(id), this.now()),
+      getCachedWindow: id => {
+        const hit = this.cache.get(id);
+        return hit && this.available(id, hit.generation) ? agyQuotaToSnapshot(hit.quota, this.now()) : null;
+      },
+      extractWindow: (res, at) => agyQuotaToSnapshot(res.quota, at),
+      backend: 'agy',
+      defaultWindow: '5h',
+      generationOf: id => this.probeGeneration(id),
+      onChanged: (id, generation) => this.observeResetProbe(id, generation),
       now: this.now,
       setTimer: deps.setTimer,
       clearTimer: deps.clearTimer,
@@ -367,7 +382,7 @@ export class AgyAccounts {
   }
 
   private find(id: string): StoredAccount | undefined {
-    return this.s.list.find((a) => a.id === id);
+    return id === 'default' ? undefined : this.s.list.find((a) => a.id === id);
   }
 
   installed(): boolean {
@@ -378,7 +393,7 @@ export class AgyAccounts {
   activeId(): string | null {
     const id = this.s.active;
     if (id && this.find(id)) return id;
-    return this.s.list[0]?.id ?? null;
+    return this.s.list.find(a => a.id !== 'default' && !this.deps.store.isAccountDisabled('agy', a.id))?.id ?? null;
   }
 
   has(id: string): boolean {
@@ -416,23 +431,24 @@ export class AgyAccounts {
     return !!a?.dir && hasTokenFile(a.dir);
   }
 
-  /** 把记下的当前账号对齐到 activeId()（旧数据里 active 为 null 表示默认账号，现在改成第一个添加的账号） */
-  private syncActive(): boolean {
-    const id = this.activeId();
-    if (this.s.active === id) return false;
-    this.s.active = id;
-    return true;
-  }
-
-  /** 启动时调用：对齐当前账号，清理遗留临时目录，并恢复已开启的重置探测计划 */
+  /** 启动时对齐当前账号，清理遗留临时目录，并恢复已开启的重置探测计划 */
   init(): void {
-    if (this.syncActive()) this.deps.store.save();
+    const id = this.activeId();
+    if (this.s.active !== id) this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
     this.cleanupOrphanDirs();
-    if (this.installed()) {
-      for (const a of this.s.list) {
-        if (hasTokenFile(a.dir) && readResetProbeEnabled(a.dir)) {
-          this.resetProbe.setEnabled(a.id, true);
-        }
+    const installed = this.installed();
+    for (const { id } of this.s.list) {
+      const row = this.available(id);
+      if (!row || row.hiddenIdentity) continue;
+      const dir = row.dir;
+      if (!dir || !lstat(dir)?.isDirectory()) continue;
+      const enabled = this.probeSwitch(dir) ?? false;
+      if (enabled && installed && hasTokenFile(dir) && this.captureAccount(id)()) {
+        this.setResetProbe(id, true);
+      } else if (enabled || row.observation?.resetProbe) {
+        const change = this.probeChange(id, row.generation, row.observation,
+          this.resetProbe.statusOf(id, enabled), this.now());
+        if (change) this.deps.store.accountDb.write([change]);
       }
     }
   }
@@ -443,25 +459,12 @@ export class AgyAccounts {
    * （另一份 state.json、手动挪动、测试只换了 stateFile 却读到真实根目录），删了就是把用户登出。
    */
   private cleanupOrphanDirs(): void {
-    const root = agyAccountsRoot();
-    let names: string[];
-    try {
-      names = fs.readdirSync(root);
-    } catch {
-      return;
-    }
-    const cutoff = this.now() - ORPHAN_MAX_AGE_MS;
-    for (const name of names) {
-      if (!ACCOUNT_ID_RE.test(name)) continue;
-      const full = path.join(root, name);
-      if (this.s.list.some((a) => a.id === name || pathKey(a.dir) === pathKey(full))) continue;
-      if (this.login && pathKey(this.login.loginDir) === pathKey(full)) continue;
-      const st = lstat(full);
-      if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
-      if (st.mtimeMs >= cutoff) continue;
-      if (hasTokenFile(full)) continue;
-      void safeRemoveAccountDir(full, root).catch(() => {});
-    }
+    cleanupEmptyAccountDirs(agyAccountsRoot(), this.now() - ORPHAN_MAX_AGE_MS, ACCOUNT_ID_RE, (name, full) => {
+      const db = this.deps.store.accountDb;
+      if (db.hasReservedId({ family: 'agy', id: name }) || db.hasReservedDir(full)) return false;
+      if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      return !hasTokenFile(full);
+    });
   }
 
   /** 串行执行修改类操作 */
@@ -479,7 +482,7 @@ export class AgyAccounts {
   /** 把账号按身份哈希分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 最早添加；未知身份不去重 */
   private partition(opts: { probe?: boolean; refresh?: boolean } = {}): { kept: AgyAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId();
-    const rows = this.s.list.map((a, idx) => {
+    const rows = this.s.list.filter(a => a.id !== 'default').map((a, idx) => {
       const loggedIn = hasTokenFile(a.dir);
       const c = this.cache.get(a.id);
       if (opts.probe && loggedIn) {
@@ -559,35 +562,205 @@ export class AgyAccounts {
     return this.now() - c.at >= ttl;
   }
 
-  private bumpGen(id: string): void {
-    this.gen.set(id, (this.gen.get(id) ?? 0) + 1);
+  isLoggingIn(id: string): boolean {
+    return this.login?.target === id && this.busy();
   }
 
-  /** 将一次读取结果合并进内存缓存；读不到的字段保留旧缓存；变化时通知 onChanged */
+  private available(id: string, generation?: number, manual = false) {
+    if (this.disposed || id === 'default' || this.isLoggingIn(id) || !ACCOUNT_ID_RE.test(id)) return;
+    const row = this.deps.store.accountDb.get({ family: 'agy', id });
+    if (!row || row.removedAt !== null || (!manual && row.disabled) || !row.dir) return;
+    if (generation === undefined || row.generation === generation) return row;
+  }
+
+  /** 任务边界直接读原址，同大小、同修改时间的凭据替换也必须识别。 */
+  private taskEmail(dir: string): string | null | undefined {
+    try {
+      if (!fs.lstatSync(dir).isDirectory()) return;
+      const file = path.join(dir, TOKEN_FILE);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) return null;
+      if (!stat.isFile() || !stat.size || stat.size > TOKEN_FILE_MAX) return;
+      const data: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+      if (('logged_out' in data && data.logged_out === true) || ('logged_in' in data && data.logged_in === false)) return;
+      if (!('id_token_email' in data) || data.id_token_email == null) return null;
+      if (typeof data.id_token_email !== 'string') return;
+      const email = data.id_token_email.trim();
+      if (!email) return null;
+      if (email.length <= 320 && EMAIL_RE.test(email)) return email;
+    } catch { return; }
+  }
+
+  private taskIdentity(id: string, manual: boolean) {
+    try {
+      const row = this.available(id, undefined, manual);
+      if (!row?.dir || row.hiddenIdentity || row.observation?.login.status === 'loggedOut') return;
+      const email = this.taskEmail(row.dir);
+      if (email === undefined) return;
+      const local = hashEmail(email);
+      const registered = row.identityHash;
+      if (registered && registered !== local) return;
+      const hit = this.cache.get(id);
+      if (hit?.generation === row.generation && hit.identityHash && hit.identityHash !== local) return;
+      const observed = hashEmail(row.observation?.email);
+      if (local && observed && observed !== local) return;
+      return { generation: row.generation, dir: row.dir, registered, local };
+    } catch { return; }
+  }
+
+  captureAccount(id: string): () => boolean {
+    return this.captureTask(id, false);
+  }
+
+  private captureTask(id: string, manual: boolean): () => boolean {
+    const start = this.taskIdentity(id, manual);
+    if (!start) return () => false;
+    // 一旦失去原身份的证据，只有新任务可以重新捕获，旧进程的回调不能复活。
+    let valid = true;
+    return () => {
+      if (!valid) return false;
+      const now = this.taskIdentity(id, manual);
+      valid = !!now && now.generation === start.generation && now.dir === start.dir
+        && now.registered === start.registered && now.local === start.local;
+      return valid;
+    };
+  }
+
+  async observeLocalLogin(id: string, generation: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.disposed) return;
+    const db = this.deps.store.accountDb;
+    const key = { family: 'agy', id } as const;
+    const at = this.now();
+    const current = () => {
+      if (this.disposed || signal.aborted) return;
+      const row = this.available(id, generation);
+      if (!row || row.family !== key.family || row.id !== id || row.hiddenIdentity
+        || (row.observation?.login.checkedAt ?? -1) >= at) return;
+      try { assertAccountAvailable(db, key); } catch { return; }
+      return row;
+    };
+    const dir = current()?.dir;
+    if (!dir) return;
+    const use = acquireAccountUse(db, key, 'collection');
+    if (!use) return;
+    try {
+      let parent: fs.Stats;
+      try {
+        parent = await fs.promises.lstat(dir);
+      } catch {
+        // 整个目录不可访问时无法区分挂载故障和用户退出。
+        return;
+      }
+      if (!parent.isDirectory() || current()?.dir !== dir) return;
+      let value: ObservationSample | undefined;
+      try { value = localLoginSample(dir, at); } catch { return; }
+      const revision = db.revision;
+      const row = current();
+      if (!value || !row || row.dir !== dir) return;
+      const identityHash = hashEmail(value.email);
+      const old = row.observation;
+      // 无邮箱的有效令牌只能为未登记身份的空行提供登录证据，不能重新启用旧身份的额度。
+      if (value.login?.status === 'loggedIn' && !identityHash && (row.identityHash || old)) return;
+      const changes: AccountChange[] = [];
+      if (identityHash && identityHash !== row.identityHash) {
+        if (this.runningCount(id) > 0 || accountUseCount(db, key, 'operation') > 0) return;
+        if (Math.max(old?.quota.checkedAt ?? -1, old?.lastTest?.at ?? -1, old?.resetProbeAt ?? -1,
+          ...Object.values(old?.profileAt ?? {})) >= at) return;
+        changes.push({ op: 'patch', key, patch: { identityHash } });
+        generation++;
+      }
+      changes.push({ op: 'observe', key, generation, value });
+      if (value.login?.status === 'loggedIn') {
+        // 只读原开关。换代后不能继承旧任务，展示状态不启动调度。
+        const enabled = this.probeSwitch(dir) ?? false;
+        const changed = generation !== row.generation;
+        const status = changed ? { enabled, state: 'idle' as const, window: '5h' as const }
+          : this.resetProbe.statusOf(id, enabled);
+        const change = this.probeChange(id, generation, changed ? undefined : old, status, at);
+        if (change) changes.push(change);
+      }
+      db.write(changes, revision);
+      if (generation !== row.generation) {
+        this.cache.delete(id);
+        emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
+      }
+    } finally {
+      use.release();
+    }
+  }
+
+  supportsSnapshotRefresh(id: string): boolean {
+    const row = this.available(id);
+    return !!row?.dir && hasTokenFile(row.dir) && this.installed();
+  }
+
+  async refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    const row = this.available(id, generation);
+    if (!row?.dir || !hasTokenFile(row.dir) || !this.installed()) return false;
+    const ok = await this.refresh(id, row.dir, generation, signal);
+    return !signal.aborted && ok;
+  }
+
+  /** 用发起时的代次和时间拦截迟到结果；实际采集时间保留在 quota.at。 */
   private applyStatus(
     id: string,
     dir: string,
     g: number,
+    started: number,
+    current: () => boolean,
     res: { ok: boolean; plan?: string | null; email?: string | null; quota?: AgyQuota | null },
-  ): void {
-    if (this.disposed || (this.gen.get(id) ?? 0) !== g) return;
-    const acc = this.find(id);
-    if (!acc) return;
-    const prev = this.cache.get(id);
+    source: 'probe' | 'test' | 'snapshot' = 'probe',
+  ): boolean {
+    if (!current()) return false;
+    const row = this.available(id, g, source === 'test');
+    if (!row || row.dir !== dir || (row.observation?.quota.checkedAt ?? -1) >= started) return false;
+    if (res.quota && (row.observation?.quota.fetchedAt ?? -1) >= res.quota.at) return false;
+    const tokenEmail = this.taskEmail(dir);
+    if (tokenEmail === undefined) return false;
+    const hash = hashEmail(tokenEmail);
+    const hit = this.cache.get(id);
+    const prev = hit?.generation === g && hit.identityHash === hash ? hit : undefined;
     const prevPlan = prev?.plan ?? null;
-    const tokenEmail = readTokenEmail(dir);
+    const prior = hashEmail(row.observation?.email ?? prev?.email);
+    if (!tokenEmail && prior && res.email && hashEmail(res.email) !== prior) return false;
     const prevEmail = tokenEmail ?? prev?.email ?? null;
     const prevQuotaGroups = prev?.quota?.groups ?? null;
     const now = this.now();
+    if (!row.disabled) {
+      const key = { family: 'agy', id } as const;
+      const value: ObservationSample = {
+        at: now, quota: res.quota ?? undefined, quotaFailed: !res.quota,
+        email: tokenEmail ?? res.email ?? undefined, plan: res.plan ?? undefined,
+      };
+      if (res.ok) value.login = { status: 'loggedIn' };
+      const changes: AccountChange[] = [];
+      if (hash && res.ok && source === 'probe' && !row.identityHash && !row.observation) {
+        changes.push({ op: 'patch', key, patch: { identityHash: hash } });
+        g++;
+      }
+      changes.push({ op: 'observe', key, generation: g, value });
+      if (!current()) return false;
+      this.deps.store.accountDb.write(changes);
+      // 仅这次首个可信样本可自行换代。后续副作用仍需核对新代次和原身份。
+      if (g !== row.generation) {
+        if (this.available(id, g)?.identityHash !== hash) return false;
+        current = this.captureAccount(id);
+      }
+    }
+    if (!current()) return false;
     const next: StatusCache = res.ok
       ? {
+          generation: g, identityHash: hash,
           plan: res.plan !== undefined ? (res.plan ?? prevPlan) : prevPlan,
-          email: res.email ?? prev?.email ?? null,
+          email: tokenEmail ?? res.email ?? prev?.email ?? null,
           quota: res.quota ?? prev?.quota ?? null,
           at: now,
           ok: true,
         }
       : {
+          generation: g, identityHash: hash,
           plan: prevPlan,
           email: prev?.email ?? null,
           quota: prev?.quota ?? null,
@@ -596,66 +769,78 @@ export class AgyAccounts {
         };
     this.cache.set(id, next);
     // 账本：拿到新额度就记一个快照（旁路，不影响缓存与通知）
-    if (res.ok && res.quota) recordAgyQuotaSnapshot(id, res.quota, 'probe');
+    if (res.ok && res.quota && current()) recordAgyQuotaSnapshot(id, res.quota, 'probe');
     // 委派额度记忆：某组模型额度已用满、还没到重置时间，类型自己走这个账号这组模型的路线先改走默认
-    if (res.ok && res.quota) {
+    if (res.ok && res.quota && current()) {
       try {
         delegateQuota.noteAgyQuota(id, res.quota);
       } catch { /* ignore */ }
     }
 
-    let identityChanged = false;
-    if (res.ok && next.email && !acc.identityHash) {
-      const h = hashEmail(next.email);
-      if (h) {
-        acc.identityHash = h;
-        this.deps.store.save();
-        identityChanged = true;
-      }
-    }
     const nextEmail = tokenEmail ?? next.email ?? null;
-    const changed = identityChanged
-      || prevPlan !== next.plan
+    const changed = prevPlan !== next.plan
       || prevEmail !== nextEmail
       || JSON.stringify(prevQuotaGroups) !== JSON.stringify(next.quota?.groups ?? null);
     if (changed) this.deps.onChanged?.();
+    return res.ok && !!res.quota;
   }
 
   /** 依次尝试从该账号存活委派进程的 language server 读状态；读不到返回 null */
-  private async readLiveStatus(dir: string, pids: readonly number[]): Promise<AgyStatus | null> {
-    if (!pids.length) return null;
-    const logDir = path.join(dir, 'log');
-    for (const pid of pids) {
-      const st = await this.readStatus(logDir, pid);
-      if (st && (st.quota || st.email)) return st;
-    }
-    return null;
+  private async readLiveStatus(
+    id: string, generation: number, dir: string, pids: readonly number[], valid: () => boolean, signal?: AbortSignal,
+    retry?: () => readonly number[] | null,
+  ): Promise<AgyStatus | null> {
+    if (!pids.length && !retry) return null;
+    const use = acquireAccountUse(this.deps.store.accountDb, { family: 'agy', id }, 'collection');
+    if (!use) return null;
+    const read = async () => {
+      const logDir = path.join(dir, 'log');
+      const current = () => !signal?.aborted && valid() && this.available(id, generation)?.dir === dir;
+      for (let attempt = 0; ; attempt++) {
+        for (const pid of pids) {
+          if (!current()) return null;
+          const st = await this.readStatus(logDir, pid);
+          if (!current()) return null;
+          if (st && (st.quota || st.email)) return st;
+        }
+        const delay = this.liveRetryDelaysMs[attempt];
+        if (!retry || delay === undefined || !await this.waitRetry(delay) || !current()) return null;
+        const next = retry();
+        if (!next) return null;
+        pids = next;
+      }
+    };
+    return read().finally(() => use.release());
   }
 
   /** 触发后台刷新（同账号并发去重）：有存活委派进程时直接读其 language server，否则起一次性探测进程 */
-  triggerRefresh(id: string, dir: string): Promise<void> {
-    if (this.disposed || !this.installed()) return Promise.resolve();
+  async triggerRefresh(id: string, dir: string): Promise<void> {
+    const row = this.available(id);
+    if (row?.dir !== dir || !hasTokenFile(dir) || !this.installed()) return;
+    await this.refresh(id, dir, row.generation);
+  }
+
+  private refresh(id: string, dir: string, g: number, signal?: AbortSignal): Promise<boolean> {
     const existing = this.probing.get(id);
-    if (existing) return existing;
-    const g = this.gen.get(id) ?? 0;
+    if (existing?.generation === g) return existing.promise;
+    const at = this.now();
+    const current = this.captureAccount(id);
+    const source = signal ? 'snapshot' : 'probe';
     const p = (async () => {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
-        const st = await this.readLiveStatus(dir, pids);
-        if (st) this.applyStatus(id, dir, g, { ok: true, email: st.email, quota: st.quota });
-        else this.applyStatus(id, dir, g, { ok: false });
-        return;
+        const st = await this.readLiveStatus(id, g, dir, pids, current, signal);
+        return !signal?.aborted && this.applyStatus(id, dir, g, at, current,
+          { ok: !!st, email: st?.email, quota: st?.quota }, source);
       }
-      const res = await this.probeDir(dir);
-      if (res.kind === 'ok') {
-        this.applyStatus(id, dir, g, { ok: true, plan: res.plan, email: res.email ?? null, quota: res.quota ?? null });
-      } else {
-        this.applyStatus(id, dir, g, { ok: false });
-      }
-    })().finally(() => {
-      if (this.probing.get(id) === p) this.probing.delete(id);
+      const res = await this.runProbe(dir, signal, { id, generation: g, current });
+      return !signal?.aborted && this.applyStatus(id, dir, g, at, current, res.kind === 'ok'
+        ? { ok: true, plan: res.plan, email: res.email, quota: res.quota }
+        : { ok: false }, source);
+    })().catch(() => false).finally(() => {
+      if (this.probing.get(id)?.promise === p) this.probing.delete(id);
     });
-    this.probing.set(id, p);
+    this.probing.set(id, { generation: g, promise: p });
     return p;
   }
 
@@ -663,32 +848,28 @@ export class AgyAccounts {
    * 仅从存活委派进程刷新额度（不另起探测进程，跳过 90s TTL）：
    * 供 AcpPool 在进程就绪（retry=true，等待日志写出端口）或一轮委派结束时调用。
    */
-  refreshFromLiveProc(id: string, pid?: number, opts: { retry?: boolean } = {}): Promise<void> {
-    if (this.disposed || !this.installed()) return Promise.resolve();
-    const acc = this.find(id);
-    if (!acc || !hasTokenFile(acc.dir)) return Promise.resolve();
+  async refreshFromLiveProc(id: string, pid?: number, opts: { retry?: boolean } = {}): Promise<void> {
+    const acc = this.available(id);
+    if (!acc?.dir || !hasTokenFile(acc.dir) || !this.installed()) return;
     const existing = this.probing.get(id);
-    if (existing) return existing;
+    if (existing?.generation === acc.generation) { await existing.promise; return; }
     const dir = acc.dir;
-    const g = this.gen.get(id) ?? 0;
+    const g = acc.generation;
+    const at = this.now();
+    const current = this.captureAccount(id);
     const getPids = (): readonly number[] => (pid !== undefined ? [pid] : (this.deps.livePids?.(id) ?? []));
     const p = (async () => {
-      let st = await this.readLiveStatus(dir, getPids());
-      if (!st && opts.retry) {
-        for (const ms of this.liveRetryDelaysMs) {
-          const alive = await this.waitRetry(ms);
-          if (!alive || this.disposed || (this.gen.get(id) ?? 0) !== g || !this.find(id)) return;
-          if (pid !== undefined && this.deps.livePids && !this.deps.livePids(id).includes(pid)) return;
-          st = await this.readLiveStatus(dir, getPids());
-          if (st) break;
-        }
-      }
-      if (st) this.applyStatus(id, dir, g, { ok: true, email: st.email, quota: st.quota });
-    })().finally(() => {
-      if (this.probing.get(id) === p) this.probing.delete(id);
+      const retry = () => {
+        if (pid !== undefined && this.deps.livePids && !this.deps.livePids(id).includes(pid)) return null;
+        return getPids();
+      };
+      const st = await this.readLiveStatus(id, g, dir, getPids(), current, undefined, opts.retry ? retry : undefined);
+      return !!st && this.applyStatus(id, dir, g, at, current, { ok: true, email: st.email, quota: st.quota });
+    })().catch(() => false).finally(() => {
+      if (this.probing.get(id)?.promise === p) this.probing.delete(id);
     });
-    this.probing.set(id, p);
-    return p;
+    this.probing.set(id, { generation: g, promise: p });
+    await p;
   }
 
   private waitRetry(ms: number): Promise<boolean> {
@@ -727,6 +908,45 @@ export class AgyAccounts {
     return p;
   }
 
+  /** kill 只发出退出请求。即使还没拿到会话 ID，也要等进程、状态读取和会话清理全部结束。 */
+  private trackProbe(
+    dir: string, proc: ChildProcess, use: AccountUseLease | null, cancel: () => void, testId?: string,
+  ) {
+    let closed = false;
+    const probe = {
+      sid: null as string | null,
+      reading: null as Promise<void> | null,
+      stop: () => {
+        this.probeCancels.delete(cancel);
+        if (!closed) killProc(proc);
+      },
+    };
+    this.probeCancels.add(cancel);
+    if (testId) this.drainingTests.add(testId);
+    const exited = new Promise<void>((resolve) => {
+      const done = () => {
+        closed = true;
+        proc.off('exit', done);
+        proc.off('close', done);
+        resolve();
+      };
+      proc.once('exit', done);
+      proc.once('close', done);
+    });
+    void this.trackCleanup(dir, async () => {
+      try {
+        await exited;
+        cancel();
+        await probe.reading;
+        if (probe.sid && isSessionUuid(probe.sid)) await safeCleanupProbeSession(dir, probe.sid);
+      } finally {
+        if (testId) this.drainingTests.delete(testId);
+        use?.release();
+      }
+    });
+    return probe;
+  }
+
   /** 等待某账号目录上正在执行的探测会话清理完成，避免与目录删除冲突 */
   private async waitDirCleanups(dir: string): Promise<void> {
     const set = this.dirCleanups.get(pathKey(dir));
@@ -745,69 +965,48 @@ export class AgyAccounts {
    * 一次性起 agy acp 做 initialize + session/new，读出套餐、邮箱与额度后立刻结束进程，
    * 并清理本次探测留下的 conversations/<sid>.db* 与 brain/<sid>。
    */
-  async probeDir(dir: string): Promise<ProbeResult> {
+  async probeDir(
+    dir: string, signal?: AbortSignal, target?: { id: string; generation: number },
+  ): Promise<ProbeResult> {
+    if (this.disposed || signal?.aborted) return { kind: 'error' };
+    if (!target && this.busy() && this.login?.loginDir === dir) return this.runProbe(dir, signal, { login: this.login });
+    const id = target?.id ?? path.basename(dir);
+    const current = this.captureAccount(id);
+    if (!current()) return { kind: 'error' };
+    const generation = target?.generation ?? this.available(id)?.generation;
+    if (generation === undefined) return { kind: 'error' };
+    return this.runProbe(dir, signal, { id, generation, current });
+  }
+
+  /** 进程和外层写回共用发起时的校验，短暂读失败也不能被当作一次有效刷新。 */
+  private async runProbe(
+    dir: string, signal: AbortSignal | undefined,
+    target: { id: string; generation: number; current: () => boolean } | { login: LoginJob },
+  ): Promise<ProbeResult> {
     const agyPath = this.resolveFn();
-    if (!agyPath) return Promise.resolve({ kind: 'error' });
-    const cwd = os.tmpdir();
-    const args = ['acp', ...agyAccountArgs(dir)];
-    const logDir = path.join(dir, 'log');
+    if (!agyPath || this.disposed || signal?.aborted) return { kind: 'error' };
+    const current = () => 'id' in target
+      ? target.current() && this.available(target.id, target.generation)?.dir === dir
+      : this.login === target.login && this.busy() && !target.login.finishing;
+    if (!current()) return { kind: 'error' };
     if (proxyPending()) await waitProxyReady();
-    const env = agyAccountEnv(dir);
+    if (this.disposed || signal?.aborted || !current()) return { kind: 'error' };
+    const cwd = os.tmpdir();
+    const logDir = path.join(dir, 'log');
+    const use = 'id' in target ? acquireAccountUse(this.deps.store.accountDb, { family: 'agy', id: target.id }, 'collection') : null;
+    if ('id' in target && !use) return { kind: 'error' };
     let proc: ChildProcess;
     try {
-      proc = (this.deps.spawnProbe ?? defaultSpawnProbe)(agyPath, args, env, cwd);
+      const args = ['acp', ...agyAccountArgs(dir)];
+      proc = (this.deps.spawnProbe ?? defaultSpawnProbe)(agyPath, args, agyAccountEnv(dir), cwd);
     } catch {
-      return Promise.resolve({ kind: 'error' });
+      use?.release();
+      return { kind: 'error' };
     }
-    this.activeProbes.add(proc);
 
     return new Promise<ProbeResult>((resolve) => {
       let settled = false;
-      let closed = false;
-      let cleanupStarted = false;
-      let probedSid: string | null = null;
-      let cleanupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       const splitter = new LineSplitter();
-
-      const runCleanup = () => {
-        if (cleanupStarted) return;
-        cleanupStarted = true;
-        if (cleanupFallbackTimer) {
-          clearTimeout(cleanupFallbackTimer);
-          cleanupFallbackTimer = null;
-        }
-        this.pendingProbeCleanups.delete(forceCleanup);
-        if (probedSid && isSessionUuid(probedSid)) {
-          const sid = probedSid;
-          void this.trackCleanup(dir, () => safeCleanupProbeSession(dir, sid));
-        }
-      };
-
-      const scheduleCleanupAfterExit = () => {
-        if (!(probedSid && isSessionUuid(probedSid))) {
-          this.pendingProbeCleanups.delete(forceCleanup);
-          return;
-        }
-        if (closed || proc.exitCode !== null || proc.signalCode !== null) {
-          runCleanup();
-          return;
-        }
-        proc.once('close', () => runCleanup());
-        cleanupFallbackTimer = setTimeout(() => runCleanup(), PROBE_CLEANUP_FALLBACK_MS);
-        cleanupFallbackTimer.unref?.();
-      };
-
-      const forceCleanup = () => {
-        this.activeProbes.delete(proc);
-        killProc(proc);
-        scheduleCleanupAfterExit();
-      };
-      this.pendingProbeCleanups.add(forceCleanup);
-
-      proc.once('close', () => {
-        closed = true;
-        this.activeProbes.delete(proc);
-      });
 
       const writeMsg = (msg: Json) => {
         try {
@@ -818,14 +1017,16 @@ export class AgyAccounts {
       const finish = (r: ProbeResult) => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener('abort', abort);
         clearTimeout(timer);
-        this.activeProbes.delete(proc);
-        killProc(proc);
-        scheduleCleanupAfterExit();
+        probe.stop();
         resolve(r);
       };
 
-      const timer = setTimeout(() => finish({ kind: 'error' }), this.probeTimeoutMs);
+      const abort = () => finish({ kind: 'error' });
+      const probe = this.trackProbe(dir, proc, use, abort);
+      const timer = setTimeout(abort, this.probeTimeoutMs);
+      signal?.addEventListener('abort', abort, { once: true });
       timer.unref?.();
 
       proc.stdin?.on('error', () => {});
@@ -834,6 +1035,8 @@ export class AgyAccounts {
       });
       proc.stdout?.on('data', (d: Buffer | string) => {
         for (const line of splitter.push(d)) {
+          if (settled || probe.reading) return;
+          if (!current()) return abort();
           let m: Json;
           try {
             m = JSON.parse(line);
@@ -847,11 +1050,12 @@ export class AgyAccounts {
           } else if (m.id === 2) {
             if (m.error) return finish({ kind: 'error' });
             const sid = typeof m.result?.sessionId === 'string' && m.result.sessionId ? m.result.sessionId : undefined;
-            if (sid) probedSid = sid;
+            if (sid) probe.sid = sid;
             const tier = m.result?._meta?.antigravity?.tier;
             const plan = typeof tier?.name === 'string' && tier.name.trim() ? tier.name.trim() : null;
             // 进程还活着：顺带从 language server 读邮箱与额度，再结束
-            void this.readStatus(logDir, proc.pid).then((st) => {
+            probe.reading = this.readStatus(logDir, proc.pid).then((st) => {
+              if (settled || !current()) return abort();
               finish({
                 kind: 'ok',
                 plan,
@@ -859,13 +1063,14 @@ export class AgyAccounts {
                 ...(st?.email ? { email: st.email } : {}),
                 ...(st?.quota ? { quota: st.quota } : {}),
               });
-            });
+            }).catch(abort);
             return;
           }
         }
       });
       proc.on('error', () => finish({ kind: 'error' }));
-      proc.on('close', () => finish({ kind: 'error' }));
+      proc.on('close', abort);
+      if (signal?.aborted || this.disposed) return abort();
 
       writeMsg({
         jsonrpc: '2.0',
@@ -891,21 +1096,26 @@ export class AgyAccounts {
   /** 立即读取某账号最新额度（不走 TTL，优先存活委派进程，否则起一次性 probeDir），同时更新缓存 */
   private async refreshQuotaNow(id: string): Promise<AgyQuota | null> {
     if (this.disposed || !this.installed()) return null;
-    const acc = this.find(id);
-    if (!acc || !hasTokenFile(acc.dir)) return null;
-    const g = this.gen.get(id) ?? 0;
+    const acc = this.available(id);
+    if (!acc?.dir || !hasTokenFile(acc.dir)) return null;
+    const g = acc.generation;
+    const at = this.now();
+    const current = this.captureAccount(id);
+    if (!current()) return null;
     const pids = this.deps.livePids?.(id) ?? [];
     if (pids.length > 0) {
-      const st = await this.readLiveStatus(acc.dir, pids);
+      const st = await this.readLiveStatus(id, g, acc.dir, pids, current);
       if (st) {
-        this.applyStatus(id, acc.dir, g, { ok: true, email: st.email, quota: st.quota });
-        return st.quota ?? null;
+        if (!current()) return null;
+        return this.applyStatus(id, acc.dir, g, at, current, { ok: true, email: st.email, quota: st.quota })
+          ? st.quota ?? null : null;
       }
     }
-    const res = await this.probeDir(acc.dir);
-    if (res.kind === 'ok') {
-      this.applyStatus(id, acc.dir, g, { ok: true, plan: res.plan, email: res.email ?? null, quota: res.quota ?? null });
-      return res.quota ?? null;
+    if (!current()) return null;
+    const res = await this.runProbe(acc.dir, undefined, { id, generation: g, current });
+    if (res.kind === 'ok' && current()) {
+      return this.applyStatus(id, acc.dir, g, at, current, { ok: true, plan: res.plan, email: res.email, quota: res.quota })
+        ? res.quota ?? null : null;
     }
     return null;
   }
@@ -920,21 +1130,33 @@ export class AgyAccounts {
   }
 
   private runTestAccount(id: string, manual: boolean): Promise<AgyTestResult> {
-    const acc = this.find(id);
-    if (!acc) return Promise.reject(new HttpError(404, '账号不存在'));
+    if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
+    const row = this.available(id, undefined, manual);
+    if (!row?.dir) return Promise.reject(new HttpError(404, '账号不存在'));
+    const dir = row.dir;
     const agyPath = this.resolveFn();
     if (!agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
-    if (!hasTokenFile(acc.dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+    if (!hasTokenFile(dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
     const existing = this.testing.get(id);
     if (existing) return existing;
 
-    const dir = acc.dir;
-    const ref: AgyAccountRef = { id: acc.id, dir: acc.dir, label: acc.label };
-    const g = this.gen.get(id) ?? 0;
-    const p = this.execTestAccount(agyPath, id, dir, ref, g)
+    const ref: AgyAccountRef = { id, dir, label: row.label };
+    const key = { family: 'agy', id } as const;
+    if (this.drainingTests.has(id)) return Promise.reject(new HttpError(409, '该账号暂不可用'));
+    const g = row.generation;
+    const current = this.captureTask(id, manual);
+    const p = this.execTestAccount(agyPath, id, dir, ref, g, manual, current)
       .then((res) => {
-        if (manual && !this.disposed) this.resetProbe.noteManualTest(id, res);
+        if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效', quota: null };
+        if (this.available(id, g, true)) {
+          if (manual) this.resetProbe.noteManualTest(id, res);
+          const at = this.now();
+          const lastTest = { at, ok: res.ok, model: res.model, ms: res.ms };
+          this.deps.store.accountDb.write([{
+            op: 'observe', key, generation: g, value: { at, lastTest },
+          }]);
+        }
         return res;
       })
       .finally(() => {
@@ -950,80 +1172,42 @@ export class AgyAccounts {
     dir: string,
     ref: AgyAccountRef,
     gen: number,
+    manual: boolean,
+    current: () => boolean,
   ): Promise<AgyTestResult> {
     const startMs = this.now();
     const cwd = os.tmpdir();
-    ensureAgyDelegateAgent(agyGeminiDir(dir));
-    const args = ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(dir)];
     const logDir = path.join(dir, 'log');
     if (proxyPending()) await waitProxyReady();
-    const env = agyAccountEnv(dir);
+    if (!current()) throw new HttpError(409, '该账号暂不可用');
+    const row = this.available(id, gen, manual);
+    if (!row || row.dir !== dir) throw new HttpError(409, '该账号暂不可用');
+    const db = this.deps.store.accountDb;
+    const key = { family: 'agy', id } as const;
+    const use = manual && row.disabled ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
+    if (!use) throw new HttpError(409, '该账号暂不可用');
     let proc: ChildProcess;
     try {
-      proc = (this.deps.spawnProbe ?? defaultSpawnProbe)(agyPath, args, env, cwd);
-    } catch (e) {
-      return Promise.resolve({
-        ok: false,
-        model: '',
-        ms: Math.max(0, this.now() - startMs),
-        error: `无法启动 agy：${e instanceof Error ? e.message : String(e)}`,
-        quota: this.cache.get(id)?.quota ?? null,
-      });
+      if (this.available(id, gen, manual)?.dir !== dir) throw new HttpError(409, '该账号暂不可用');
+      ensureAgyDelegateAgent(agyGeminiDir(dir));
+      const args = ['acp', '--dangerously-skip-permissions', '--agent', AGY_DELEGATE_AGENT_NAME, ...agyAccountArgs(dir)];
+      proc = (this.deps.spawnProbe ?? defaultSpawnProbe)(agyPath, args, agyAccountEnv(dir), cwd);
+    } catch {
+      use.release();
+      return {
+        ok: false, model: '', ms: Math.max(0, this.now() - startMs),
+        error: '无法启动 agy', quota: this.cache.get(id)?.quota ?? null,
+      };
     }
-    this.activeProbes.add(proc);
 
     return new Promise<AgyTestResult>((resolve) => {
       let settled = false;
-      let closed = false;
-      let cleanupStarted = false;
-      let probedSid: string | null = null;
       let plan: string | null = null;
       let currentModelId: string | null = null;
       let chosenModel = '';
       let actualModel = '';
       let replyText = '';
-      let cleanupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       const splitter = new LineSplitter();
-
-      const runCleanup = () => {
-        if (cleanupStarted) return;
-        cleanupStarted = true;
-        if (cleanupFallbackTimer) {
-          clearTimeout(cleanupFallbackTimer);
-          cleanupFallbackTimer = null;
-        }
-        this.pendingProbeCleanups.delete(forceCleanup);
-        if (probedSid && isSessionUuid(probedSid)) {
-          const sid = probedSid;
-          void this.trackCleanup(dir, () => safeCleanupProbeSession(dir, sid));
-        }
-      };
-
-      const scheduleCleanupAfterExit = () => {
-        if (!(probedSid && isSessionUuid(probedSid))) {
-          this.pendingProbeCleanups.delete(forceCleanup);
-          return;
-        }
-        if (closed || proc.exitCode !== null || proc.signalCode !== null) {
-          runCleanup();
-          return;
-        }
-        proc.once('close', () => runCleanup());
-        cleanupFallbackTimer = setTimeout(() => runCleanup(), PROBE_CLEANUP_FALLBACK_MS);
-        cleanupFallbackTimer.unref?.();
-      };
-
-      const forceCleanup = () => {
-        this.activeProbes.delete(proc);
-        killProc(proc);
-        scheduleCleanupAfterExit();
-      };
-      this.pendingProbeCleanups.add(forceCleanup);
-
-      proc.once('close', () => {
-        closed = true;
-        this.activeProbes.delete(proc);
-      });
 
       const writeMsg = (msg: Json) => {
         try {
@@ -1035,9 +1219,7 @@ export class AgyAccounts {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.activeProbes.delete(proc);
-        killProc(proc);
-        scheduleCleanupAfterExit();
+        probe.stop();
         resolve(r);
       };
 
@@ -1051,12 +1233,13 @@ export class AgyAccounts {
         });
       };
 
+      const probe = this.trackProbe(dir, proc, use, () => failImmediate('测试已取消'), id);
       const sendPrompt = () => {
         writeMsg({
           jsonrpc: '2.0',
           id: 4,
           method: 'session/prompt',
-          params: { sessionId: probedSid, prompt: [{ type: 'text', text: AGY_TEST_PROMPT }] },
+          params: { sessionId: probe.sid, prompt: [{ type: 'text', text: AGY_TEST_PROMPT }] },
         });
       };
 
@@ -1072,7 +1255,7 @@ export class AgyAccounts {
       });
 
       const handleLine = (line: string) => {
-        if (settled) return;
+        if (settled || probe.reading) return;
         let m: Json;
         try {
           m = JSON.parse(line);
@@ -1083,7 +1266,7 @@ export class AgyAccounts {
 
         // 通知：收集回复文字
         if (m.method === 'session/update') {
-          if (probedSid && m.params?.sessionId === probedSid) {
+          if (probe.sid && m.params?.sessionId === probe.sid) {
             const u = m.params?.update;
             if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
               replyText += u.content.text;
@@ -1091,6 +1274,7 @@ export class AgyAccounts {
           }
           return;
         }
+        if (!current()) return failImmediate('测试已失效');
         // agent -> client 请求：测试流程不执行工具，直接回方法未实现避免挂起
         if (typeof m.method === 'string' && m.id !== undefined && m.id !== null) {
           writeMsg({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `Method not found: ${m.method}` } });
@@ -1105,7 +1289,7 @@ export class AgyAccounts {
           if (m.error) return failImmediate(formatRpcError('建立会话失败', m.error));
           const sid = typeof m.result?.sessionId === 'string' && m.result.sessionId ? m.result.sessionId : null;
           if (!sid) return failImmediate('建立会话失败：未返回 sessionId');
-          probedSid = sid;
+          probe.sid = sid;
           const tier = m.result?._meta?.antigravity?.tier;
           plan = typeof tier?.name === 'string' && tier.name.trim() ? tier.name.trim() : null;
           const available = parseAvailable(m.result?.models);
@@ -1145,14 +1329,16 @@ export class AgyAccounts {
           const ok = !error;
           const ms = Math.max(0, this.now() - startMs);
           // 进程还活着：回读最新额度并更新 list 缓存，再结束进程
-          void this.readStatus(logDir, proc.pid).then((st) => {
+          probe.reading = this.readStatus(logDir, proc.pid).then((st) => {
+            if (settled) return;
+            if (!current()) return failImmediate('测试已失效');
             if (st || plan) {
-              this.applyStatus(id, dir, gen, {
+              this.applyStatus(id, dir, gen, startMs, current, {
                 ok: true,
                 plan,
                 email: st?.email ?? null,
                 quota: st?.quota ?? null,
-              });
+              }, 'test');
             }
             const quota = st?.quota ?? this.cache.get(id)?.quota ?? null;
             finish({
@@ -1163,7 +1349,7 @@ export class AgyAccounts {
               ...(error ? { error } : {}),
               quota,
             });
-          });
+          }).catch(() => failImmediate('读取测试结果失败'));
         }
       };
 
@@ -1189,22 +1375,105 @@ export class AgyAccounts {
     });
   }
 
-  /** 开关某账号的 5h 窗口重置探测，持久化到账号目录并立即重算调度计划 */
-  setResetProbe(id: string, enabled: boolean): AgyAccountList {
-    const a = this.find(id);
-    if (!a) throw new HttpError(404, '账号不存在');
-    if (enabled && !hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
-    writeResetProbeEnabled(a.dir, enabled);
-    this.resetProbe.setEnabled(id, enabled);
-    return this.list({ probe: false });
+  /** 只允许账号目录自己的普通开关文件，异常时不恢复或修改计划。 */
+  private probeSwitch(dir: string): boolean | undefined {
+    try {
+      const file = fs.lstatSync(path.join(dir, RESET_PROBE_FILE), { throwIfNoEntry: false });
+      if (!file) return false;
+      if (file.isFile() && file.nlink === 1) return readResetProbeEnabled(dir);
+    } catch { return; }
   }
 
-  /** 手动立即执行一轮重置探测（不依赖开关，立即返回更新后的 resetProbe 状态） */
+  private probeGeneration(id: string): number | undefined {
+    try {
+      const row = this.available(id);
+      if (!row || row.hiddenIdentity) return;
+      assertAccountAvailable(this.deps.store.accountDb, { family: 'agy', id });
+      const owner = this.probeOwners.get(id);
+      if (owner?.generation === row.generation && !owner.current()) return;
+      return row.generation;
+    } catch { return; } // 关库后的定时器不能再发起任务。
+  }
+
+  /** 重置状态独立计时，只比较实际可入库的白名单字段。 */
+  private probeChange(id: string, generation: number, old: AccountObservation | undefined,
+    status: AgyResetProbeStatus, now: number): AccountChange | undefined {
+    const at = Math.max(now, (old?.resetProbeAt ?? -1) + 1);
+    const resetProbe = mergeObservation('agy', undefined, { at, resetProbe: status }).resetProbe;
+    if (!resetProbe || isDeepStrictEqual(old?.resetProbe, resetProbe)) return;
+    return { op: 'observe', key: { family: 'agy', id }, generation, value: { at, resetProbe } };
+  }
+
+  private observeResetProbe(id: string, generation?: number): void {
+    if (generation === undefined || this.disposed) return;
+    const status = this.resetProbe.statusOf(id);
+    if (this.probeGeneration(id) !== generation) return;
+    const row = this.available(id, generation);
+    if (!row || row.hiddenIdentity) return;
+    const change = this.probeChange(id, generation, row.observation, status, this.now());
+    if (status.state === 'idle' && !status.enabled) this.probeOwners.delete(id);
+    if (!change || !this.deps.store.accountDb.write([change])) return;
+    this.deps.onChanged?.();
+  }
+
+  private probeTarget(id: string, start: boolean): { dir: string; generation: number } {
+    const row = this.available(id);
+    if (!row || row.hiddenIdentity) {
+      if (!this.disposed && !this.deps.store.accountDb.get({ family: 'agy', id })) throw new HttpError(404, '账号不存在');
+      throw new HttpError(409, '该账号暂不可用');
+    }
+    const dir = row.dir;
+    assertAccountAvailable(this.deps.store.accountDb, { family: 'agy', id });
+    if (!dir || !lstat(dir)?.isDirectory()) throw new HttpError(404, '账号不存在');
+    if (start && !hasTokenFile(dir)) throw new HttpError(400, '该账号还没有登录');
+    const owner = this.probeOwners.get(id);
+    if (owner && (owner.generation !== row.generation || !owner.current())) {
+      this.resetProbe.remove(id);
+      this.probeOwners.delete(id);
+    }
+    if (start && !this.probeOwners.has(id)) {
+      const current = this.captureAccount(id);
+      if (!current()) throw new HttpError(409, '该账号暂不可用');
+      this.probeOwners.set(id, { generation: row.generation, current });
+    }
+    return { dir, generation: row.generation };
+  }
+
+  /** 增量请求不读取列表。旧调用方读取或序列化回执时才生成一次。 */
+  private listReceipt(): AgyAccountList {
+    let value: AgyAccountList | undefined;
+    const read = () => value ??= this.list({ probe: false });
+    return {
+      get installed() { return read().installed; },
+      get list() { return read().list; },
+      get login() { return read().login; },
+      get duplicates() { return read().duplicates; },
+    };
+  }
+
+  setResetProbe(id: string, enabled: boolean): AgyAccountList {
+    const { dir, generation } = this.probeTarget(id, enabled);
+    const status = this.resetProbe.statusOf(id);
+    try {
+      const saved = this.probeSwitch(dir);
+      if (saved === undefined) throw new Error();
+      if (saved !== enabled) {
+        writeResetProbeEnabled(dir, enabled);
+        if (this.probeSwitch(dir) !== enabled) throw new Error();
+      }
+    } catch { throw new HttpError(500, '无法保存重置探测开关'); }
+    if (this.probeGeneration(id) !== generation) throw new HttpError(409, '该账号暂不可用');
+    if (status.enabled !== enabled || (enabled && status.state === 'idle')) {
+      this.resetProbe.setEnabled(id, enabled);
+    } else {
+      this.observeResetProbe(id, generation);
+    }
+    return this.listReceipt();
+  }
+
   runResetProbe(id: string): AgyResetProbeStatus {
-    const a = this.find(id);
-    if (!a) throw new HttpError(404, '账号不存在');
+    this.probeTarget(id, true);
     if (!this.resolveFn()) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
-    if (!hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
     return this.resetProbe.runNow(id);
   }
 
@@ -1217,8 +1486,7 @@ export class AgyAccounts {
       if (this.deps.store.isAccountDisabled('agy', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       if (!hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
       if (id === this.activeId() && this.s.active === id) return;
-      this.s.active = id;
-      this.deps.store.save();
+      this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
       this.deps.onChanged?.();
     });
   }
@@ -1226,8 +1494,7 @@ export class AgyAccounts {
   setLabel(id: string, label: unknown): void {
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
-    a.label = cleanLabel(label);
-    this.deps.store.save();
+    this.deps.store.accountDb.write([{ op: 'patch', key: { family: 'agy', id }, patch: { label: cleanLabel(label) } }]);
     this.deps.onChanged?.();
   }
 
@@ -1236,33 +1503,33 @@ export class AgyAccounts {
     return this.deps.running?.(id) ?? 0;
   }
 
-  /** 实际移除单个账号（需在 serial 内调用；不落盘、不发通知）。移除当前账号后改用剩下最早添加的 */
-  private async removeOne(id: string, force = false): Promise<void> {
-    const a = this.find(id);
-    if (!a) throw new HttpError(404, '账号不存在');
-    if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
-    const running = this.deps.running?.(id) ?? 0;
-    if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !(force ? this.deps.stopAccount(id, true) : this.deps.stopAccount(id))) {
-      throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
-    }
-    await this.waitDirCleanups(a.dir);
-    await safeRemoveAccountDir(a.dir, agyAccountsRoot());
-    this.s.list = this.s.list.filter((x) => x.id !== id);
-    this.deps.store.clearDelegateDefaultAccount('agy', id);
-    this.deps.store.clearAccountDisabled('agy', id);
-    this.deps.store.clearAccountMaxRuns('agy', id);
-    this.bumpGen(id);
-    this.cache.delete(id);
-    this.resetProbe.remove(id);
-    this.syncActive();
+  private inUse(id: string, job?: LoginJob): boolean {
+    return this.testing.has(id) || this.drainingTests.has(id) || this.runningCount(id) > 0 || !!this.deps.occupied?.(id)
+      || accountUseCount(this.deps.store.accountDb, { family: 'agy', id }, 'operation') > (job?.use ? 1 : 0);
   }
 
-  /** 移除账号：正在登录 409；有执行中任务时默认 409，force:true 则先中断再移除 */
-  remove(id: string, opts?: { force?: boolean }): Promise<void> {
+  /** 移除当前账号时，优先回落到最早添加且可用的账号。 */
+  private removeOne(id: string): void {
+    if (!this.find(id)) throw new HttpError(404, '账号不存在');
+    if (this.isLoggingIn(id)) throw new HttpError(409, '该账号正在登录');
+    if (this.inUse(id) || this.deps.stopAccount?.(id) === false) {
+      throw new HttpError(409, '该账号还有任务正在执行，请等它们结束后再移除');
+    }
+    const changes: AccountChange[] = [{ op: 'remove', key: { family: 'agy', id }, at: this.now() }];
+    if (this.activeId() === id) {
+      const next = this.s.list.find(a => a.id !== id && a.id !== 'default'
+        && !this.deps.store.isAccountDisabled('agy', a.id) && hasTokenFile(a.dir));
+      changes.push({ op: 'active', family: 'agy', id: next?.id ?? null });
+    }
+    this.deps.store.accountDb.write(changes);
+    this.probing.delete(id);
+    this.cache.delete(id);
+    this.resetProbe.remove(id);
+  }
+
+  remove(id: string, _opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
-      await this.removeOne(id, opts?.force === true);
-      this.deps.store.save();
+      this.removeOne(id);
       this.deps.onChanged?.();
     });
   }
@@ -1279,14 +1546,13 @@ export class AgyAccounts {
       let skipped = 0;
       for (const id of hiddenIds) {
         try {
-          await this.removeOne(id);
+          this.removeOne(id);
           removed++;
         } catch {
           skipped++;
         }
       }
       if (removed > 0) {
-        this.deps.store.save();
         this.deps.onChanged?.();
       }
       return { removed, skipped };
@@ -1300,14 +1566,36 @@ export class AgyAccounts {
     return st === 'starting' || st === 'waiting';
   }
 
+  currentLogin(): AccountLogin | null {
+    return this.login && this.busy() ? { ...this.login.state } : null;
+  }
+
   getLogin(loginId: string): AccountLogin {
     if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
     return { ...this.login.state };
   }
 
+  private reloginTarget(id: string, job?: LoginJob) {
+    if (!ACCOUNT_ID_RE.test(id) || id === 'default') throw new HttpError(404, '账号不存在');
+    const row = this.deps.store.accountDb.get({ family: 'agy', id });
+    const dir = row?.dir;
+    if (!row || row.removedAt !== null || !dir) throw new HttpError(404, '账号不存在');
+    if (row.disabled) throw new HttpError(409, '该账号已停用');
+    if (this.inUse(id, job) || this.probing.has(id) || this.dirCleanups.has(pathKey(dir))
+      || accountUseCount(this.deps.store.accountDb, { family: 'agy', id }, 'collection') > 0) {
+      throw new HttpError(409, '该账号有任务正在执行，请稍后再登录');
+    }
+    if (job && (this.login !== job || this.disposed || job.abortReason || job.target !== id
+      || job.original?.generation !== row.generation || job.original.dir !== dir)) {
+      throw new HttpError(409, '登录已失效');
+    }
+    return { dir, generation: row.generation, identityHash: row.identityHash };
+  }
+
   private allocAccountDir(root: string): string {
     let id = newId();
-    while (this.find(id) || fs.existsSync(path.join(root, id))) id = newId();
+    const db = this.deps.store.accountDb;
+    while (db.hasReservedId({ family: 'agy', id }) || db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
     const dir = path.join(root, id);
     mkdirPrivate(dir);
     return dir;
@@ -1317,14 +1605,15 @@ export class AgyAccounts {
   startLogin(opts: { label?: unknown; accountId?: unknown }): AccountLogin {
     const agyPath = this.resolveFn();
     if (!agyPath) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
+    if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
 
     let target: string | null = null;
     if (opts.accountId !== undefined && opts.accountId !== null) {
       if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
-      if (!this.find(opts.accountId)) throw new HttpError(404, '账号不存在');
       target = opts.accountId;
     }
+    const original = target !== null ? this.reloginTarget(target) : null;
     // 重新登录也先登录到临时目录，成功后再只替换令牌文件，失败不破坏原登录与会话记录
     const loginDir = this.allocAccountDir(agyAccountsRoot());
 
@@ -1334,6 +1623,7 @@ export class AgyAccounts {
       proc: null,
       loginDir,
       target,
+      original,
       label: cleanLabel(opts.label),
       output: '',
       identityHash: null,
@@ -1341,22 +1631,30 @@ export class AgyAccounts {
       timer: null,
       cancelTimer: null,
       finishing: false,
-      cancelled: false,
+      abortReason: null,
     };
 
     const args = ['acp', '--login', ...agyAccountArgs(loginDir)];
     const env = agyLoginEnv(loginDir);
     let proc: ChildProcess;
     try {
+      if (target !== null) {
+        const use = acquireAccountUse(this.deps.store.accountDb, { family: 'agy', id: target });
+        if (!use) throw new HttpError(409, '该账号暂不可用');
+        job.use = use;
+      }
       proc = (this.deps.spawnLogin ?? defaultSpawnLogin)(agyPath, args, env);
     } catch (e) {
+      job.use?.release();
       void this.discardDir(loginDir);
-      throw new HttpError(500, `无法启动 agy：${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(500, '无法启动 agy 登录进程');
     }
     job.proc = proc;
     this.login = job;
 
     const onData = (d: Buffer | string) => {
+      if (job.finishing) return;
       const chunk = d.toString('utf8');
       if (job.output.length < OUTPUT_MAX) job.output += chunk;
       const cleanAll = stripAnsi(job.output);
@@ -1404,8 +1702,8 @@ export class AgyAccounts {
   cancelLogin(loginId: string): void {
     const job = this.login;
     if (!job || job.state.loginId !== loginId) return;
-    if (this.busy()) {
-      job.cancelled = true;
+    if (this.busy() && !job.abortReason) {
+      job.abortReason = '已取消';
       const proc = job.proc;
       if (proc && proc.exitCode === null && proc.signalCode === null) {
         try {
@@ -1425,12 +1723,16 @@ export class AgyAccounts {
     const st = job.state;
     const isTerminal = (): boolean => job.state.status === 'done' || job.state.status === 'failed';
     if (isTerminal()) return;
-    if (job.finishing && error === null) return;
-    job.finishing = true;
-    if (job.timer) {
-      clearTimeout(job.timer);
-      job.timer = null;
+    // 换入期间只记录中断原因，原任务完成提交或回滚前不能放行下一次登录。
+    if (job.finishing) {
+      if (error !== null) job.abortReason ??= error;
+      return;
     }
+    job.finishing = true;
+    const stopTimer = () => {
+      if (job.timer) clearTimeout(job.timer);
+      job.timer = null;
+    };
     if (job.cancelTimer && (job.proc?.exitCode !== null || job.proc?.signalCode !== null)) {
       clearTimeout(job.cancelTimer);
       job.cancelTimer = null;
@@ -1453,19 +1755,21 @@ export class AgyAccounts {
 
     const fail = (msg: string) => {
       if (isTerminal()) return;
+      stopTimer();
+      job.use?.release();
       st.status = 'failed';
       st.error = msg;
       cleanupTemp();
     };
 
-    if (job.cancelled || error !== null || code !== 0) {
-      if (error !== null) return fail(error);
+    const failure = job.abortReason ?? error;
+    if (failure !== null) return fail(failure);
+    if (code !== 0) {
       const cleanOut = stripAnsi(job.output);
       if (/invalid_grant|Malformed auth code|token exchange failed/i.test(cleanOut)) {
         return fail('授权码无效或已过期，请重新登录');
       }
-      const tail = sanitizeErrorTail(job.output);
-      return fail(tail || '登录进程异常退出');
+      return fail('登录进程异常退出');
     }
     if (this.disposed) return fail('服务已关闭');
 
@@ -1474,30 +1778,45 @@ export class AgyAccounts {
       return fail(/login cancelled/i.test(stripAnsi(job.output)) ? '没有填写授权码，登录已取消' : '登录没有完成');
     }
 
-    // 重复账号判重（基于邮箱 sha256 哈希，不存 / 不暴露邮箱）；优先取登录输出，缺失时用令牌文件里的邮箱
-    const hash = job.identityHash ?? hashEmail(readTokenEmail(job.loginDir));
+    const email = readTokenEmail(job.loginDir);
+    const hash = hashEmail(email) ?? job.identityHash;
+    const loginSample = (at: number): ObservationSample => ({
+      at, login: { status: 'loggedIn', lastLoginAt: at }, email,
+    });
     if (hash && this.s.list.some((a) => a.id !== job.target && this.identityHashOf(a) === hash)) {
       return fail('这个账号已经添加过了');
     }
 
     if (job.target) {
-      const a = this.find(job.target);
-      if (!a) return fail('账号不存在');
-      // 替换令牌前先停该账号空闲进程 / 排空忙进程 / 清模型缓存
-      this.deps.resetAccount?.(a.id);
+      const id = job.target;
+      const key = { family: 'agy', id } as const;
       try {
-        await replaceAuthFiles(job.loginDir, a.dir);
-      } catch {
-        return fail('更新登录凭据失败，原登录未受影响');
+        const { dir } = this.reloginTarget(id, job);
+        this.deps.resetAccount?.(id);
+        // 部分版本只写令牌；此时同批撤下旧的认证状态，不能沿用另一身份的状态文件。
+        const hasState = fs.lstatSync(path.join(job.loginDir, AUTH_STATE_FILE), { throwIfNoEntry: false });
+        const names = hasState ? [TOKEN_FILE, AUTH_STATE_FILE] : [TOKEN_FILE];
+        this.reloginTarget(id, job);
+        await replaceAuthFiles(job.loginDir, dir, names, names, () => {
+          this.reloginTarget(id, job);
+          this.deps.resetAccount?.(id);
+          const sample = loginSample(this.now());
+          const db = this.deps.store.accountDb;
+          const revision = db.revision;
+          const row = this.reloginTarget(id, job);
+          db.write([
+            (row.identityHash ?? null) !== hash ? { op: 'patch', key, patch: { identityHash: hash } } : { op: 'invalidate', key },
+            { op: 'observe', key, generation: row.generation + 1, value: sample },
+          ], revision);
+          stopTimer();
+        }, hasState ? [] : [AUTH_STATE_FILE]);
+      } catch (e) {
+        return fail(e instanceof AuthFileRollbackError ? e.message : job.abortReason ?? '更新登录凭据失败');
       }
-      // 替换成功后再重置一次，防止替换期间新起的进程拿着旧令牌
-      this.deps.resetAccount?.(a.id);
-      await this.discardDir(job.loginDir);
-      if (job.cancelled || this.disposed || isTerminal()) return;
-      if (hash) a.identityHash = hash;
-      this.deps.store.save();
-      this.bumpGen(a.id);
-      this.cache.delete(a.id);
+      this.cache.delete(id);
+      emailCache.delete(pathKey(path.join(job.original!.dir, TOKEN_FILE)));
+      void this.discardDir(job.loginDir);
+      job.use?.release();
       st.status = 'done';
       st.error = null;
       this.deps.onChanged?.();
@@ -1505,22 +1824,25 @@ export class AgyAccounts {
     }
 
     // 添加新账号
+    const db = this.deps.store.accountDb;
     const dir = job.loginDir;
     const id = path.basename(dir);
-    if (this.s.list.some((x) => x.id === id || pathKey(x.dir) === pathKey(dir))) {
+    if (db.hasReservedId({ family: 'agy', id }) || db.hasReservedDir(dir)) {
       return fail('账号目录冲突，请重试');
     }
     // 没填备注名就留空：菜单里显示登录的邮箱
-    this.s.list.push({
-      id,
-      label: job.label,
-      dir,
-      createdAt: this.now(),
-      ...(hash ? { identityHash: hash } : {}),
-    });
-    // 第一个账号自动成为当前账号
-    this.syncActive();
-    this.deps.store.save();
+    const at = this.now();
+    const changes: AccountChange[] = [
+      { op: 'add', family: 'agy', account: { id, label: job.label, dir, createdAt: at, ...(hash ? { identityHash: hash } : {}) } },
+      { op: 'observe', key: { family: 'agy', id }, generation: 1, value: loginSample(at) },
+    ];
+    if (!this.s.active) changes.push({ op: 'active', family: 'agy', id: this.activeId() ?? id });
+    try {
+      db.write(changes);
+    } catch {
+      return fail('保存登录状态失败');
+    }
+    stopTimer();
     st.accountId = id;
     st.status = 'done';
     st.error = null;
@@ -1529,9 +1851,10 @@ export class AgyAccounts {
 
   /** 丢弃未登记的新账号 / 临时目录（只删 agyAccountsRoot 下、未登记的直接子目录） */
   private async discardDir(dir: string): Promise<void> {
-    if (this.s.list.some((a) => pathKey(a.dir) === pathKey(dir))) return;
+    emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
     await this.waitDirCleanups(dir);
     try {
+      if (this.deps.store.accountDb.hasReservedDir(dir)) return;
       await safeRemoveAccountDir(dir, agyAccountsRoot());
     } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
   }
@@ -1540,10 +1863,11 @@ export class AgyAccounts {
   dispose(): void {
     this.disposed = true;
     this.resetProbe.dispose();
+    this.probeOwners.clear();
     for (const cancel of [...this.liveRetryCancels]) cancel();
     this.liveRetryCancels.clear();
     if (this.login && this.busy()) {
-      this.login.cancelled = true;
+      this.login.abortReason = '服务已关闭';
       if (this.login.cancelTimer) {
         clearTimeout(this.login.cancelTimer);
         this.login.cancelTimer = null;
@@ -1551,9 +1875,7 @@ export class AgyAccounts {
       void this.finishLogin(this.login, null, '服务已关闭');
       if (this.login.proc) killProc(this.login.proc);
     }
-    for (const fn of [...this.pendingProbeCleanups]) fn();
-    this.pendingProbeCleanups.clear();
-    for (const p of [...this.activeProbes]) killProc(p);
-    this.activeProbes.clear();
+    for (const fn of [...this.probeCancels]) fn();
+    this.probeCancels.clear();
   }
 }

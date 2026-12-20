@@ -5,6 +5,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UsageInfo } from '@cosyee/shared';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { AccountProvider } from './account.js';
 import { Accounts } from './accounts/index.js';
 import { writeApiConfig } from './accounts/api-config.js';
@@ -20,15 +22,20 @@ import { DotState } from './state.js';
 import { UsageProvider } from './usage.js';
 import { StateStore } from './workspaces.js';
 
+const stores = new TestStores();
 let tmp: string;
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-perf-'));
+  stubFixtureHome(tmp);
   clearAgentsCache();
   clearGitBranchCache();
   clearBinLookupCache();
 });
-afterEach(() => {
-  fs.rmSync(tmp, { recursive: true, force: true });
+afterEach(async () => {
+  try { await stores.close(); } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 describe('UsageProvider stale-while-revalidate', () => {
@@ -309,15 +316,20 @@ describe('PiCli 异步版本探测与 path+mtime+size 缓存', () => {
 
 describe('Accounts.listAsync 与 list 一致', () => {
   it('异步并发读账号配置，结果与同步 list() 完全一致', async () => {
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    const file = path.join(tmp, 'state.json');
     const accDir = path.join(tmp, 'acc-api');
     fs.mkdirSync(accDir, { recursive: true });
     writeApiConfig(accDir, { baseUrl: 'https://api.example.com', apiKey: 'sk-test-1234', authType: 'apiKey' });
-    store.state.accounts = {
+    fs.writeFileSync(file, JSON.stringify({ accounts: {
       active: null,
       list: [{ id: 'api1', label: 'My API', dir: accDir, createdAt: 1 }],
       sessions: {},
-    };
+    } }));
+    const store = stores.track(new StateStore(file));
+    expect(store.accountDb.get({ family: 'claude', id: 'api1' })).toMatchObject({
+      dir: accDir, label: 'My API',
+      api: { kind: 'api', origin: 'https://api.example.com', authType: 'apiKey' },
+    });
     const accounts = new Accounts({
       store,
       running: () => 0,
@@ -349,7 +361,7 @@ describe('Sessions 摘要缓存落盘持久化', () => {
       );
 
       const cacheFile = path.join(tmp, 'session-scans.json');
-      const store = new StateStore(path.join(tmp, 'state.json'));
+      const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
       const dots = new DotState(store);
 
       const s1 = new Sessions(dots, null, cacheFile);

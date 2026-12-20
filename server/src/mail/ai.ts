@@ -8,7 +8,7 @@ import { createClaudeOneShot, runWithConcurrency } from '../evolve/triggerEval.j
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { assetDir, readSkillAsset } from '../skillAssets.js';
 import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import { NoTranslateAccountError, type TranslateQuotaHooks, type TranslateRun, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
+import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateQuotaHooks, type TranslateRun, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
 import { fallbackKind } from '../translate/service.js';
 import { extractLocalCodes, htmlToPlainText } from './localCodes.js';
 import type { CachedMessageRow, MailCache } from './cache.js';
@@ -518,12 +518,18 @@ export class MailAi {
         throw exclude.length && error instanceof NoTranslateAccountError ? lastError : error;
       }
       const accountId = runner.accountId;
-      let result: string;
       try {
         if (exclude.length && (!accountId || exclude.includes(accountId))) throw lastError;
-        result = await this.runAttempt(runner, userPrompt, signal, timeoutMs, effort);
+        const result = await this.runAttempt(runner, userPrompt, signal, timeoutMs, effort);
+        if (accountId && this.quota && accountCurrent(runner)) {
+          try {
+            this.quota.noteSuccess(route.backend, accountId, route.model);
+          } catch { /* 额度记忆失败不影响整理结果 */ }
+        }
+        return result;
       } catch (error) {
         if (signal.aborted || error instanceof MailAiTimeout || !accountId || exclude.includes(accountId)) throw error;
+        if (error instanceof StaleTranslateAccountError || (this.quota && !accountCurrent(runner))) throw error;
         const message = error instanceof Error ? error.message : String(error);
         let exhausted = false;
         try {
@@ -536,12 +542,6 @@ export class MailAi {
       } finally {
         runner.dispose();
       }
-      if (accountId) {
-        try {
-          this.quota?.noteSuccess(route.backend, accountId, route.model);
-        } catch { /* 额度记忆失败不影响整理结果 */ }
-      }
-      return result;
     }
   }
 

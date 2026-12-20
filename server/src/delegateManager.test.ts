@@ -8,20 +8,16 @@ import type { DelegateJobs } from './delegate/jobs.js';
 import { DelegateRecorder } from './delegate/record.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
+
+const stores = new TestStores();
+const makeDots = () => new DotState(stores.track(new StateStore(path.join(dir, 'state.json'))));
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dm-')); });
-afterEach(() => {
-  // 续跑类用例的落盘写入是异步的，可能在清理后才落完，导致 ENOTEMPTY；重试几次。
-  for (let i = 0; i < 20; i++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (e) {
-      if (i === 19) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
+afterEach(async () => {
+  await stores.close();
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
 });
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -57,7 +53,7 @@ describe('Manager 的委派任务表', () => {
   });
 
   it('后台委派运行中保持绿点，全部结束后通知侧栏并按订阅状态置 unread / null', () => {
-    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots = makeDots();
     const m = new Manager({ dots } as never) as any;
     const broadcast: ServerMsg[] = [];
     m.addClient({ send: (msg: ServerMsg) => broadcast.push(msg) });
@@ -118,7 +114,7 @@ describe('Manager 的委派任务表', () => {
   });
 
   it('进程退出清掉 Claude 后台任务但不影响仍在运行的 delegate 绿点', () => {
-    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots = makeDots();
     const m = new Manager({ dots } as never) as any;
     const broadcast: ServerMsg[] = [];
     m.addClient({ send: (msg: ServerMsg) => broadcast.push(msg) });
@@ -142,7 +138,7 @@ describe('Manager 的委派任务表', () => {
 
   it('notifyDelegate：inject 抛错时保留 pending 并落盘，下次用户 send 时补发成功才移出', async () => {
     const rec = new DelegateRecorder(dir);
-    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots = makeDots();
     const m = new Manager({ dots, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
 
@@ -214,6 +210,7 @@ describe('Manager 的委派任务表', () => {
     const injected: string[] = [];
     m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, inject: (t: string) => injected.push(t) });
     await m.notifyDelegate(SID, n);
+    await jobs.flushPersist();
     expect(injected).toHaveLength(1);
     expect(jobs.pendingNotifications()).toHaveLength(0);
   });
@@ -226,7 +223,7 @@ describe('Manager 的委派任务表', () => {
       pendingNotifications: [],
     });
 
-    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots = makeDots();
     const m = new Manager({ dots, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     let createdRunners = 0;
@@ -260,7 +257,7 @@ describe('Manager 的委派任务表', () => {
 
   it('notifyDelegate：续跑完成（fromRestart: true）在主会话未运行时自动拉起 runner 并投递通知', async () => {
     const rec = new DelegateRecorder(dir);
-    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots = makeDots();
     const m = new Manager({ dots, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     let createdRunners = 0;
@@ -288,6 +285,7 @@ describe('Manager 的委派任务表', () => {
     (jobs as any).pending.push({ n, fromRestart: true });
 
     await m.notifyDelegate(SID, n, { fromRestart: true });
+    await jobs.flushPersist();
     expect(createdRunners).toBe(1);
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(n.conversationId);
@@ -296,7 +294,7 @@ describe('Manager 的委派任务表', () => {
 
   it('forgetSession：静默停掉任务、丢弃任务表与待送达通知，并删除 <recordDir>/<sessionId>/', async () => {
     const rec = new DelegateRecorder(dir);
-    const dots = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots = makeDots();
     const m = new Manager({ dots, delegateRecord: rec } as never) as any;
     let aborted = false;
     const backend = {

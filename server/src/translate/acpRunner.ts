@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import { scheduler } from '../scheduler/index.js';
 import path from 'node:path';
-import { isDelegateEffort, type CachePoint, type DelegateEffort } from '@cosyee/shared';
+import { familyForBackend, isDelegateEffort, type CachePoint, type DelegateEffort } from '@cosyee/shared';
 import { agyAccountArgs, agyGeminiDir } from '../accounts/agy-env.js';
 import { dshAccountArgs } from '../accounts/dsh-env.js';
 import { type AcpAccountRef, type AcpFlavor, AcpPool, type AcpPoolBaseOptions } from '../delegate/acpPool.js';
@@ -14,7 +14,7 @@ import { dshAcpFlavor } from '../delegate/dshAcp.js';
 import { writeDshTextOnlyPatch } from '../delegate/dshPatch.js';
 import { KIROCLI_AGENT_ID, kirocliAcpFlavor } from '../delegate/kirocliAcp.js';
 import type { Json } from '../transcript.js';
-import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, StaleTranslateAccountError, pickTranslateAccount, waitTranslateReady, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export type AcpTranslateBackend = 'agy' | 'codebuddy' | 'dsh' | 'kirocli';
@@ -116,6 +116,8 @@ export interface AcpTranslateDeps {
   bin(backend: AcpTranslateBackend): string | null;
   candidates(route: TextRouteStep): string[];
   accountFor(backend: AcpTranslateBackend, id: string): AcpAccountRef | null;
+  captureAccount?(backend: AcpTranslateBackend, id: string): () => boolean;
+  executionGeneration?(backend: AcpTranslateBackend, id: string): number | undefined;
   cwd(): string;
   purpose?: TextPurpose;
   /** 测试注入 */
@@ -127,17 +129,24 @@ let runnerSequence = 0;
 
 export class AcpTranslatePools {
   private readonly pools = new Map<AcpTranslateBackend, AcpPool>();
-  private held: { backend: AcpTranslateBackend; accountId: string } | null = null;
-  /** backend + 账号 → 活着的运行器数：降到 0 时结束该账号的空闲进程（不常驻时用完即关） */
+  private held: { backend: AcpTranslateBackend; accountId: string; liveKey: string } | null = null;
+  /** 按后端、账号和执行代次计数，最后一个引用释放时回收空闲进程。 */
   private readonly live = new Map<string, number>();
 
   constructor(private readonly deps: AcpTranslateDeps) {}
 
+  private generationFor(backend: AcpTranslateBackend) {
+    return this.deps.executionGeneration?.bind(this.deps, backend) ?? this.deps.poolOptions?.executionGeneration;
+  }
+
   pool(backend: AcpTranslateBackend): AcpPool {
     let p = this.pools.get(backend);
     if (!p) {
+      const captureAccount = this.deps.captureAccount?.bind(this.deps);
       p = new AcpPool({
         ...this.deps.poolOptions,
+        executionGeneration: this.generationFor(backend),
+        ...(captureAccount ? { captureAccount: (id: string) => captureAccount(backend, id) } : {}),
         flavor: translateFlavor(backend, this.deps.purpose),
         heldAccountIds: () => (this.held?.backend === backend ? [this.held.accountId] : []),
       });
@@ -146,21 +155,30 @@ export class AcpTranslatePools {
     return p;
   }
 
+  retire(backend: AcpTranslateBackend): void {
+    this.pools.get(backend)?.retireAll();
+  }
+
   create(route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
     const backend = route.backend as AcpTranslateBackend;
     const bin = this.deps.bin(backend);
     if (!bin) throw new Error(`没有安装 ${translateFlavor(backend).label} CLI`);
-    const id = pickAccount(this.deps.candidates(route), opts?.exclude);
-    const account = id ? this.deps.accountFor(backend, id) : null;
-    if (!account) throw new NoTranslateAccountError(`没有可用的 ${translateFlavor(backend).label} 账号（未登录或已停用）`);
+    const selected = pickTranslateAccount(this.deps.candidates(route), opts?.exclude, { executionGeneration: this.generationFor(backend) });
+    const target = selected && this.deps.accountFor(backend, selected.accountId);
+    if (!selected || !target || target.id !== selected.accountId) throw new NoTranslateAccountError(`没有可用的 ${translateFlavor(backend).label} 账号（未登录或已停用）`);
+    const { accountGeneration } = selected;
+    if (!selected.accountCurrent() || (accountGeneration !== undefined && target.generation !== undefined &&
+        target.generation !== accountGeneration)) throw new StaleTranslateAccountError();
+    const account = accountGeneration === undefined ? target : { ...target, generation: accountGeneration };
     const cwd = this.deps.cwd();
     fs.mkdirSync(cwd, { recursive: true });
     const pool = this.pool(backend);
-    this.held = { backend, accountId: account.id };
-    const liveKey = `${backend}:${account.id}`;
+    const liveKey = `${backend}:${accountGeneration ?? ''}:${account.id}`;
+    this.held = { backend, accountId: account.id, liveKey };
     this.live.set(liveKey, (this.live.get(liveKey) ?? 0) + 1);
     const release = pool.hold(bin, cwd);
     let disposed = false;
+    const accountCurrent = () => !disposed && selected.accountCurrent();
     // 预热：起进程、建一个临时会话读模型列表（之后 configureSession 设模型 / 强度直接用缓存）
     const ready = pool.models({ binPath: bin, cwd, account }).then(() => undefined);
     ready.catch(() => {});
@@ -173,21 +191,16 @@ export class AcpTranslatePools {
       lane: 'process',
       cost: 'medium',
       schedule: { kind: 'interval', everyMs: 60_000 },
-      run: () => { if (!disposed) pool.prewarm(bin, cwd, account); },
+      run: () => { if (accountCurrent()) pool.prewarm(bin, cwd, account); },
     }, `${account.id}:${++runnerSequence}`);
     const routeFallback = route.effort && route.effort !== 'persistent' ? route.effort : null;
     const effort = backend === 'kirocli' ? null
       : (isDelegateEffort(opts?.effort) && opts.effort !== 'persistent' ? opts.effort : routeFallback ?? LOWEST_EFFORT[backend]);
 
     const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
-      if (r.signal.aborted) throw new Error('已取消');
       // 等预热探测结束再跑：探测会话还开着时同进程再开会话（CodeBuddy 一进程只支持一个 prompt）会吞掉结果、永不返回。
       // 换号后新建的待命会被立刻拿来重试，正好撞上这个窗口。探测失败不拦，照常跑
-      await new Promise<void>((resolve, reject) => {
-        const onAbort = () => reject(new Error('已取消'));
-        r.signal.addEventListener('abort', onAbort, { once: true });
-        ready.then(resolve, resolve).finally(() => r.signal.removeEventListener('abort', onAbort));
-      });
+      await waitTranslateReady(ready.catch(() => {}), r.signal, accountCurrent);
       let sid: string | undefined;
       let text = '';
       let model: string | undefined;
@@ -218,9 +231,12 @@ export class AcpTranslatePools {
           r.onDelta(res.response);
         }
         return { text, ...(model ? { model } : {}) };
+      } catch (e) {
+        if (!r.signal.aborted && !selected.accountCurrent()) throw new StaleTranslateAccountError();
+        throw e;
       } finally {
         // 每次翻译都是全新会话：用完关闭，不留上下文
-        if (sid) pool.forgetSession(account.id, sid);
+        if (sid && selected.accountCurrent()) pool.forgetSession(account.id, sid);
       }
     };
     const dispose = (): void => {
@@ -234,11 +250,13 @@ export class AcpTranslatePools {
         return;
       }
       this.live.delete(liveKey);
-      if (this.held?.backend === backend && this.held.accountId === account.id) this.held = null;
-      pool.stopAccount(account.id);
+      if (this.held?.liveKey === liveKey) this.held = null;
+      if (selected.accountCurrent()) pool.stopAccount(account.id);
+      else if (accountGeneration !== undefined) pool.retireStaleGeneration(account.id, accountGeneration);
     };
     // 池自己处理进程崩溃（下次 run 重建），不向引擎报告退出
-    return { oneShot: false, accountId: account.id, ready, exited: new Promise<string>(() => {}), run, dispose };
+    return { oneShot: false, accountId: account.id, accountFamily: familyForBackend(backend) ?? undefined,
+      accountGeneration, accountCurrent, ready, exited: new Promise<string>(() => {}), run, dispose };
   }
 
   dispose(): void {

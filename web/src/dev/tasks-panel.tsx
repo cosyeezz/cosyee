@@ -3,6 +3,7 @@
 // 假 client 同步返回数据（截图会冻结计时器），操作只改内存里的列表。
 import { useLayoutEffect, useMemo, useState } from 'react';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
+import type { ModelSources } from '../ui/context/ModelRoutePicker';
 import TasksPanel, { type TasksClient } from '../ui/tasks/TasksPanel';
 import type { TaskSessionOption } from '../ui/tasks/types';
 
@@ -196,6 +197,23 @@ function makeClient(scene: Scene): TasksClient {
   };
 }
 
+const MODEL_SOURCES: ModelSources = {
+  accounts: [
+    { backend: 'claude', group: 'claude', id: 'demo', label: '预览 Claude' },
+    { backend: 'codex', group: 'codex', id: 'codex-1', label: '预览 Codex' },
+  ],
+  defaultAccounts: { claude: 'demo', codex: 'codex-1' },
+  claudeModels: { demo: { list: [{ value: 'sonnet', displayName: 'Sonnet' }], map: null } },
+  delegateModels: {
+    'codex:codex-1': {
+      list: { models: [{ value: 'gpt-5.5', displayName: 'GPT-5.5', efforts: ['low', 'high'] }], current: null, at: NOW },
+      error: null, loading: false,
+    },
+  },
+  onLoadClaude: () => {},
+  onLoadDelegate: () => {},
+};
+
 export default function TasksPanelDevPage() {
   const params = new URLSearchParams(location.search);
   const [scene, setScene] = useState<Scene>(() => (SCENES.includes(params.get('scene') as Scene) ? (params.get('scene') as Scene) : 'list'));
@@ -224,7 +242,7 @@ export default function TasksPanelDevPage() {
         <button key={s} type="button" aria-pressed={scene === s} onClick={() => setScene(s)}>{s}</button>
       ))}
       <button type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '浅色' : '深色'}</button>
-      <TasksPanel key={scene} open onClose={() => undefined} sessions={SESSIONS} currentSessionId="s-oracle" client={client} initialTab={tab} />
+      <TasksPanel key={scene} open onClose={() => undefined} sessions={SESSIONS} currentSessionId="s-oracle" client={client} modelSources={MODEL_SOURCES} initialTab={tab} />
     </div>
   );
 }

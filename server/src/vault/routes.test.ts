@@ -9,11 +9,13 @@ import { generateTotp } from '../twofa/totp.js';
 import { MailService } from '../mail/service.js';
 import { createHandler, type HttpDeps } from '../http.js';
 import { sanitizeVaultSettings, StateStore, Workspaces } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import { MemoryVaultKeystore } from './keystore.js';
 import { mergeItem } from './merge.js';
 import { VaultService } from './service.js';
 import { FakeVaultGitHub } from './testHelpers.js';
 
+const stores = new TestStores();
 const tmpDirs: string[] = [];
 function makeTmpDir(): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-vault-routes-'));
@@ -30,6 +32,7 @@ afterEach(async () => {
       // ignore
     }
   }
+  await stores.close();
   while (tmpDirs.length > 0) {
     fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
   }
@@ -39,7 +42,7 @@ async function startServer(noToken = false) {
   const dir = makeTmpDir();
   const gh = new FakeVaultGitHub();
   const keystore = new MemoryVaultKeystore();
-  const store = new StateStore(path.join(dir, 'state.json'));
+  const store = stores.track(new StateStore(path.join(dir, 'state.json')));
   const onLockChange = vi.fn();
   let now = Date.now();
   const vault = new VaultService({
@@ -352,7 +355,7 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
 
   it('设置保存并重新加载后保留路由，清空路由恢复自动选择', async () => {
     const file = path.join(makeTmpDir(), 'settings.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const route = { backend: 'claude', group: 'claude', model: null, effort: null } as const;
     const settings = store.setVaultSettings({ ai: { organize: { route } } });
     settings.ai.organize.route = null;
@@ -360,7 +363,7 @@ describe('vault/routes (真实 HTTP 鉴权与接口)', () => {
     store.setVaultSettings({ ai: { organize: { enabled: false } } });
     store.setVaultSettings({ ai: { organize: { imageRoute } } });
     await store.idle();
-    const loaded = new StateStore(file);
+    const loaded = stores.track(new StateStore(file));
     expect(loaded.getVaultSettings().ai.organize).toEqual({ enabled: false, route, imageRoute });
     expect(loaded.setVaultSettings({ ai: { organize: { imageRoute: route } } }).ai.organize.imageRoute).toBeNull();
     expect(loaded.setVaultSettings({ ai: { organize: { route: null } } }).ai.organize.route).toBeNull();

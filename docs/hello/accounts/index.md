@@ -10,3 +10,4 @@
 - API 账号 → api-accounts.md
 - CodeBuddy 积分、价格表 → ledger.md
 - 重置探测 → agy-reset-probe.md
+- SQLite、快照增量、委派与清理 → account-snapshot.md

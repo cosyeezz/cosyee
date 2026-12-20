@@ -15,6 +15,8 @@ import {
   ensureCodeBuddySettings,
 } from './accounts/codebuddy-env.js';
 import { cleanAuthUrl, CodeBuddyAccounts, hashUid, planName, readCredFile } from './accounts/codebuddy.js';
+import { accountUseCount, createAccountPurge } from './accounts/account-purge.js';
+import * as quotaIO from './accounts/codebuddy-quota.js';
 import { Manager } from './claude/manager.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
@@ -23,6 +25,7 @@ import {
   isCodeBuddyCompactMarker,
   nearestEffort,
   parseCodeBuddyModels,
+  setCodeBuddyQuotaSink,
   toDelegateModels,
   withSystemPrompt,
 } from './delegate/codebuddyAcp.js';
@@ -36,12 +39,14 @@ import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
 
 let tmp: string;
+const cleanups: (() => void)[] = [];
 const savedRoot = process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR;
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codebuddy-'));
   process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR = path.join(tmp, 'accs');
 });
 afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
   if (savedRoot === undefined) delete process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR;
   else process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR = savedRoot;
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -460,8 +465,9 @@ const userInfoAcp = (envs: NodeJS.ProcessEnv[]) => (_bin: string, env: NodeJS.Pr
   });
 };
 
-function setup(over: Partial<ConstructorParameters<typeof CodeBuddyAccounts>[0]> = {}) {
+async function setup(over: Partial<ConstructorParameters<typeof CodeBuddyAccounts>[0]> = {}) {
   const store = new StateStore(path.join(tmp, 'state.json'));
+  await store.load();
   const local = path.join(tmp, 'localhome', 'auth', CODEBUDDY_CRED_FILE);
   const envs: NodeJS.ProcessEnv[] = [];
   let running = 0;
@@ -475,6 +481,7 @@ function setup(over: Partial<ConstructorParameters<typeof CodeBuddyAccounts>[0]>
     onChanged: changed,
     ...over,
   });
+  cleanups.push(() => store.closeAccounts(), () => acc.dispose());
   return { store, acc, local, envs, changed, setRunning: (n: number) => { running = n; } };
 }
 
@@ -487,14 +494,14 @@ const until = async (fn: () => boolean, ms = 3000) => {
 };
 
 describe('CodeBuddyAccounts', () => {
-  it('没装 CLI：列表为空，不能登录', () => {
-    const { acc } = setup({ resolveCodeBuddy: () => null });
+  it('没装 CLI：列表为空，不能登录', async () => {
+    const { acc } = await setup({ resolveCodeBuddy: () => null });
     expect(acc.list()).toMatchObject({ installed: false, list: [], login: null });
     expect(() => acc.startLogin({ method: 'importLocal' })).toThrow(/没有安装/);
   });
 
   it('复制本机登录：立即完成、复制凭据不改本机文件、判重、探测在隔离 home 里起进程且不泄露令牌', async () => {
-    const { acc, local, store, envs } = setup();
+    const { acc, local, store, envs } = await setup();
     expect(acc.list().localImport).toEqual({ available: false, nickname: null, added: false });
     await expect(acc.startLogin({ method: 'importLocal' })).rejects.toMatchObject({ status: 400 });
 
@@ -515,7 +522,7 @@ describe('CodeBuddyAccounts', () => {
     expect(list.localImport.added).toBe(true);
     expect(list.list[0]).toMatchObject({ id, label: '工作', nickname: '小明', plan: '个人版', loggedIn: true, active: true, source: 'importLocal', quota: [] });
     expect(JSON.stringify(list)).not.toContain(SECRET);
-    expect(acc.activeAccount()).toEqual({ id, dir: a.dir, label: '工作' });
+    expect(acc.activeAccount()).toEqual({ id, dir: a.dir, label: '工作', generation: 1 });
 
     await until(() => envs.length > 0);
     const env = envs[0]!;
@@ -531,7 +538,7 @@ describe('CodeBuddyAccounts', () => {
   });
 
   it('登出标记：未登录；重新复制登录后清掉标记', async () => {
-    const { acc, local, store } = setup();
+    const { acc, local, store } = await setup();
     writeCred(local);
     const { accountId: id } = await acc.startLogin({ method: 'importLocal' });
     const dir = store.state.codebuddyAccounts.list[0]!.dir;
@@ -546,7 +553,7 @@ describe('CodeBuddyAccounts', () => {
   it('网页登录：在空目录里 authenticate，链接经 _codebuddy.ai/authUrl 给出，完成后加入列表', async () => {
     const envs: NodeJS.ProcessEnv[] = [];
     let finish: (() => void) | null = null;
-    const { acc, store } = setup({
+    const { acc, store } = await setup({
       spawnAcp: (_bin, env) => {
         envs.push(env);
         const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME)!;
@@ -566,21 +573,132 @@ describe('CodeBuddyAccounts', () => {
         });
       },
     });
+    expect(acc.currentLogin()).toBeNull();
     const l = acc.startLogin({ method: 'browser', label: 'B' }) as any;
+    expect(acc.currentLogin()?.loginId).toBe(l.loginId);
     expect(l.status).toBe('starting');
     await until(() => acc.getLogin(l.loginId).status === 'waiting');
+    const current = acc.currentLogin()!;
+    expect(current.url).toBe('https://www.codebuddy.ai/login?state=abc');
+    current.url = null;
     expect(acc.getLogin(l.loginId).url).toBe('https://www.codebuddy.ai/login?state=abc');
+    expect(envs).toHaveLength(1);
     expect(() => acc.startLogin({ method: 'browser' })).toThrow(/已有一个登录/);
     finish!();
     await until(() => acc.getLogin(l.loginId).status === 'done');
+    expect(acc.currentLogin()).toBeNull();
     const got = acc.getLogin(l.loginId);
     expect(store.state.codebuddyAccounts.list).toHaveLength(1);
     expect(store.state.codebuddyAccounts.list[0]).toMatchObject({ id: got.accountId, label: 'B', source: 'browser' });
     expect(acc.list().list[0]).toMatchObject({ nickname: '小红', loggedIn: true });
   });
 
+  it.each(['browser', 'importLocal'])('迟到重登 %s 在停用再启用后不能改写原文件或 SQL', async (method) => {
+    let finish: (() => void) | undefined;
+    const { acc, local, store, setRunning } = await setup({
+      spawnAcp: (_bin, env) => fakeAcp((m, send) => {
+        if (m.method === 'initialize') return { authMethods: [{ id: 'internal' }] };
+        if (m.method !== 'authenticate') return {};
+        finish = () => {
+          writeCred(credFileIn(env.USERPROFILE ?? env.HOME!), { uid: 'changed' });
+          send({ jsonrpc: '2.0', id: m.id, result: {} });
+        };
+        return 'none';
+      }),
+    });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const db = store.accountDb;
+    const key = { family: 'codebuddy' as const, id };
+    const file = credFileIn(db.get(key)!.dir!);
+    const original = fs.readFileSync(file);
+    writeCred(local, { uid: 'changed' });
+    const retry = { method, accountId: id };
+    expect(db.get(key)?.generation).toBe(1);
+    let revision = 0;
+    const cycle = () => {
+      db.write([{ op: 'active', family: key.family, id: null }, { op: 'patch', key, patch: { disabled: true } }]);
+      expect(db.get(key)?.generation).toBe(2);
+      db.write([{ op: 'patch', key, patch: { disabled: false } }]);
+      expect(db.get(key)?.generation).toBe(3);
+      revision = db.revision;
+    };
+    const realRename = fs.promises.rename;
+    const rename = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await realRename(from, to);
+      if (method === 'importLocal' && to === file && !revision) {
+        expect(fs.readFileSync(file)).not.toEqual(original);
+        cycle();
+      }
+    });
+    try {
+      if (method === 'browser') {
+        const job = await acc.startLogin(retry);
+        await until(() => !!finish);
+        cycle();
+        finish!();
+        await until(() => !acc.currentLogin());
+        expect(acc.getLogin(job.loginId).status).toBe('failed');
+        expect(rename).not.toHaveBeenCalled();
+      } else {
+        await expect(acc.startLogin(retry)).rejects.toMatchObject({ status: 409 });
+      }
+    } finally {
+      rename.mockRestore();
+    }
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)).toMatchObject({ generation: 3, disabled: false, identityHash: hashUid('uid-1') });
+    expect(fs.readFileSync(file)).toEqual(original);
+    setRunning(1);
+    expect(() => acc.startLogin(retry)).toThrow(/任务/);
+    setRunning(0);
+    expect(await acc.startLogin({ accountId: id, method: 'importLocal' })).toMatchObject({ status: 'done', accountId: id });
+    expect(db.get(key)).toMatchObject({ generation: 4, identityHash: hashUid('changed') });
+    db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+    expect(() => acc.startLogin(retry)).toThrow(/状态已变化/);
+  });
+
+  it('切换为本机导入时 SQL 提交失败会恢复旧凭据与登出标记，重试同身份只换一次代次', async () => {
+    const { acc, store, local } = await setup();
+    const dir = path.join(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!, 'browseraccount');
+    const key = { family: 'codebuddy' as const, id: 'browseraccount' };
+    const file = credFileIn(dir);
+    writeCred(file, { nickname: 'before' });
+    writeCred(local, { nickname: 'after' });
+    const before = fs.readFileSync(file);
+    const marker = file + '.logged-out';
+    fs.writeFileSync(marker, 'restore');
+    const entries = () => fs.readdirSync(path.dirname(file)).sort();
+    const original = entries();
+    store.accountDb.write([{ op: 'add', family: key.family, account: {
+      id: key.id, label: '', dir, createdAt: Date.now(), identityHash: hashUid('uid-1')!, source: 'browser',
+    } }, { op: 'add', family: 'claude', account: { id: 'rollbackmain', label: '', createdAt: 1, dir: path.join(tmp, 'rollbackmain') },
+      api: { kind: 'codebuddy', codebuddyAccountId: key.id, tag: 'custom' } }]);
+    const login = { accountId: key.id, method: 'importLocal' };
+    let replaced = false;
+    const write = vi.spyOn(store.accountDb, 'write').mockImplementationOnce(() => {
+      replaced = fs.readFileSync(file).equals(fs.readFileSync(local)) && !fs.existsSync(marker);
+      throw new Error(SECRET);
+    });
+    try {
+      await expect(acc.startLogin(login)).rejects.toMatchObject({ status: 500, message: '复制本机登录失败' });
+    } finally {
+      write.mockRestore();
+    }
+    expect(replaced).toBe(true);
+    expect(fs.readFileSync(file)).toEqual(before);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('restore');
+    expect(entries()).toEqual(original);
+    expect(store.accountDb.get(key)).toMatchObject({ generation: 1, source: 'browser' });
+    expect((await acc.startLogin(login)).status).toBe('done');
+    expect(store.accountDb.get(key)).toMatchObject({ generation: 2, source: 'importLocal' });
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(entries()).toEqual(original.filter((name) => name !== path.basename(marker)));
+    expect(acc.currentLogin()).toBeNull();
+  });
+
   it('网页登录取消：删掉登录目录，不加账号', async () => {
-    const { acc, store } = setup({
+    const { acc, store } = await setup({
       spawnAcp: () => fakeAcp((m, send) => {
         if (m.method === 'initialize') return { authMethods: [{ id: 'internal' }] };
         if (m.method === 'authenticate') {
@@ -602,7 +720,7 @@ describe('CodeBuddyAccounts', () => {
   it('额度观测持久化：落盘只含观测、重启读回并丢弃过期项、同模型较新者覆盖', async () => {
     const quotaFile = path.join(tmp, 'codebuddy-quota.json');
     let now = 1_000_000;
-    const { acc, local, store } = setup({ quotaFile, now: () => now });
+    const { acc, local, store } = await setup({ quotaFile, now: () => now });
     writeCred(local);
     const { accountId: a1 } = await acc.startLogin({ method: 'importLocal' });
     acc.noteQuota(a1!, { model: 'm-live', percent: 40, resetAt: 5_000_000 });
@@ -617,16 +735,58 @@ describe('CodeBuddyAccounts', () => {
     // 重启：m-soon 在 now=2_500_000 时已过期，不读回、也不输出
     now = 2_500_000;
     const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'C:\\codebuddy.js', localCredFile: () => local, quotaFile, now: () => now });
-    expect(again.list().list.find((x) => x.id === a1)?.quota?.map((q) => q.model)).toEqual(['m-live']);
+    cleanups.push(() => again.dispose());
+    expect(again.list({ probe: false }).list.find((x) => x.id === a1)?.quota?.map((q) => q.model)).toEqual(['m-live']);
     // 运行中过期也不再输出
     now = 6_000_000;
-    expect(again.list().list.find((x) => x.id === a1)?.quota).toEqual([]);
+    expect(again.list({ probe: false }).list.find((x) => x.id === a1)?.quota).toEqual([]);
+  });
+
+  it('重开只恢复当前 SQL 额度，旧文件不重新采样，积分使用原采样时间', async () => {
+    let now = Date.now();
+    const quotaFile = path.join(tmp, 'quota-reopen.json');
+    const { acc, store, local } = await setup({ quotaFile, now: () => now });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const db = store.accountDb;
+    now++;
+    acc.noteQuota(id, { model: 'current', percent: 33, resetAt: null }, 1);
+    const original = db.get(key)!.observation!.quota;
+    const at = ++now;
+    const creditsOf = vi.fn(() => ({ at, credits: 12, groups: [] }));
+    const reopen = () => {
+      fs.writeFileSync(quotaFile, JSON.stringify({ [id]: [{ model: 'old', percent: 99, resetAt: null, at: at - 100 }] }));
+      const manager = new CodeBuddyAccounts({
+        store, quotaFile, now: () => now, creditsOf, localCredFile: () => local,
+        resolveCodeBuddy: () => 'mock', spawnAcp: userInfoAcp([]),
+      });
+      cleanups.push(() => manager.dispose());
+      return manager;
+    };
+    now += 100;
+    const first = reopen();
+    const signal = new AbortController().signal;
+    expect(first.list({ probe: false }).list[0]?.quota).toEqual(original.value);
+    expect(creditsOf).not.toHaveBeenCalled();
+    expect(await first.refreshSnapshot(id, 1, signal)).toBe(true);
+    expect(db.get(key)?.observation?.quota).toEqual(original);
+    expect(db.get(key)?.observation?.credits).toMatchObject({ checkedAt: at, fetchedAt: at, value: { credits: 12 } });
+    expect(first.list({ probe: false }).list[0]?.credits?.at).toBe(at);
+    expect(creditsOf).toHaveBeenCalledTimes(1);
+    now++;
+    await acc.startLogin({ method: 'importLocal', accountId: id });
+    now++;
+    const second = reopen();
+    expect(second.list({ probe: false }).list[0]?.quota).toEqual([]);
+    expect(await second.refreshSnapshot(id, 2, signal)).toBe(true);
+    expect(db.get(key)?.observation).toMatchObject({ quota: { value: null, checkedAt: null }, credits: { value: null } });
   });
 
   it('transcript 回填：每个模型取最新非空 quota，跳过 null / 过期项，并入后持久化并推 onChanged', async () => {
     const quotaFile = path.join(tmp, 'codebuddy-quota.json');
     const now = Date.now();
-    const { acc, local, store, changed } = setup({ quotaFile });
+    const { acc, local, store, changed } = await setup({ quotaFile });
     writeCred(local);
     const { accountId: a1 } = await acc.startLogin({ method: 'importLocal' });
     const dir = store.state.codebuddyAccounts.list.find((x) => x.id === a1)!.dir;
@@ -661,8 +821,8 @@ describe('CodeBuddyAccounts', () => {
     expect(Object.keys(JSON.parse(fs.readFileSync(quotaFile, 'utf8')))).toEqual([a1]);
   });
 
-  it('额度观测、切换、改名、执行中不能移除、移除删目录', async () => {
-    const { acc, local, store, changed, setRunning } = setup();
+  it('额度观测、切换、改名、执行中不能移除、移除保留目录和凭据', async () => {
+    const { acc, local, store, changed, setRunning } = await setup();
     writeCred(local);
     const { accountId: a1 } = await acc.startLogin({ method: 'importLocal' });
     // 第二个账号：直接写一个不同 uid 的凭据
@@ -686,30 +846,566 @@ describe('CodeBuddyAccounts', () => {
 
     setRunning(1);
     await expect(acc.remove(a1!)).rejects.toMatchObject({ status: 409 });
+    await expect(acc.remove(a1!, { force: true })).rejects.toMatchObject({ status: 409 });
     setRunning(0);
     const dir1 = store.state.codebuddyAccounts.list.find((x) => x.id === a1)!.dir;
     await acc.remove(a1!);
-    expect(fs.existsSync(dir1)).toBe(false);
+    expect(fs.existsSync(credFileIn(dir1))).toBe(true);
+    expect(store.accountDb.get({ family: 'codebuddy', id: a1! })?.removedAt).toEqual(expect.any(Number));
     expect(store.state.codebuddyAccounts.list.map((x) => x.id)).toEqual([a2]);
   });
 
-  it('同一身份重复的账号被隐藏，dedupe 删掉', async () => {
-    const { acc, local, store } = setup();
+  it('同一身份重复的账号被隐藏，dedupe 软移除', async () => {
+    const { acc, local, store } = await setup();
     writeCred(local);
     await acc.startLogin({ method: 'importLocal' });
     // 模拟旧数据里的重复条目
     const dup = path.join(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!, 'dup0000001');
     writeCred(credFileIn(dup));
-    store.state.codebuddyAccounts.list.push({ id: 'dup0000001', label: '', dir: dup, createdAt: Date.now() + 1000 });
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+      id: 'dup0000001', label: '', dir: dup, createdAt: Date.now() + 1000,
+    } }]);
     expect(acc.list().duplicates).toBe(1);
     expect(acc.list().list).toHaveLength(1);
     expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });
-    expect(fs.existsSync(dup)).toBe(false);
+    expect(fs.existsSync(credFileIn(dup))).toBe(true);
+    expect(store.accountDb.get({ family: 'codebuddy', id: 'dup0000001' })?.removedAt).toEqual(expect.any(Number));
+  });
+
+  it('探测取消先返回，kill 后至真实 close 保持采集占用，只允许软移除', async () => {
+    const child = fakeAcp(() => 'none');
+    const kill = vi.spyOn(child, 'kill').mockReturnValue(true);
+    const { acc, store, local } = await setup({ spawnAcp: () => child });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const db = store.accountDb;
+    const key = { family: 'codebuddy' as const, id };
+    const controller = new AbortController();
+    const result = acc.refreshSnapshot(id, 1, controller.signal);
+    controller.abort();
+    try {
+      expect(await result).toBe(false);
+      expect(kill).toHaveBeenCalled();
+      expect(accountUseCount(db, key, 'collection')).toBe(1);
+      await acc.remove(id);
+      const purge = createAccountPurge(db, { inspect: () => { throw new Error('不应开始清理'); } });
+      await expect(purge({ ...key, confirm: 'purge' })).rejects.toThrow(/占用/);
+    } finally {
+      child.emit('close', 0);
+      kill.mockRestore();
+    }
+    await until(() => accountUseCount(db, key) === 0);
+  });
+
+  it('延迟 transcript 和积分读取分别挡住彻底清理，移除后旧结果不写回', async () => {
+    let finishCredits!: (value: boolean) => void;
+    let finishScan!: () => void;
+    const refreshCredits = vi.fn(() => new Promise<boolean>((resolve) => { finishCredits = resolve; }));
+    const { acc, store, local, changed } = await setup({ refreshCredits });
+    const db = store.accountDb;
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const scan = vi.spyOn(quotaIO, 'scanTranscriptQuota').mockImplementation((_dir, at) =>
+      new Promise((resolve) => { finishScan = () => resolve([{ model: 'model', percent: 10, at, resetAt: null }]); }));
+    try {
+      acc.list({ probe: false });
+      expect(scan).not.toHaveBeenCalled();
+      expect(refreshCredits).not.toHaveBeenCalled();
+      expect(accountUseCount(db, key)).toBe(0);
+      acc.list();
+      await until(() => accountUseCount(db, key, 'collection') === 2);
+      expect(scan).toHaveBeenCalledTimes(1);
+      expect(refreshCredits).toHaveBeenCalledTimes(1);
+      await acc.remove(id);
+      const purge = createAccountPurge(db, { inspect: () => { throw new Error('不应开始清理'); } });
+      const revision = db.revision;
+      changed.mockClear();
+      await expect(purge({ ...key, confirm: 'purge' })).rejects.toThrow(/占用/);
+      finishScan();
+      await until(() => accountUseCount(db, key) === 1);
+      await expect(purge({ ...key, confirm: 'purge' })).rejects.toThrow(/占用/);
+      finishCredits(true);
+      await until(() => accountUseCount(db, key) === 0);
+      expect(db.revision).toBe(revision);
+      expect(changed).not.toHaveBeenCalled();
+    } finally {
+      finishScan?.();
+      finishCredits?.(false);
+      scan.mockRestore();
+    }
+  });
+
+  it('同大小同时间外部换人，在途本地观察、额度回填和后台积分都不能落地', async () => {
+    let now = Date.now();
+    let finishCredits!: () => void;
+    let finishScan!: () => void;
+    const creditsOf = vi.fn(() => ({ credits: 19, groups: [], at: now }));
+    const refreshCredits = vi.fn(() => new Promise<boolean>(resolve => { finishCredits = () => resolve(true); }));
+    const { acc, store, local, changed } = await setup({ now: () => now, creditsOf, refreshCredits });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const db = store.accountDb;
+    const key = { family: 'codebuddy' as const, id };
+    const file = credFileIn(db.get(key)!.dir!);
+    const time = new Date(Math.floor(now / 1000) * 1000);
+    fs.utimesSync(file, time, time);
+    const original = fs.statSync(file);
+    const scan = vi.spyOn(quotaIO, 'scanTranscriptQuota').mockImplementation((_dir, at) =>
+      new Promise(resolve => { finishScan = () => resolve([{ model: 'old', percent: 42, at, resetAt: null }]); }));
+    const revision = db.revision;
+    now++;
+    changed.mockClear();
+    try {
+      const observation = acc.observeLocalLogin(id, 1, new AbortController().signal);
+      acc.list();
+      expect(scan).toHaveBeenCalledTimes(1);
+      expect(refreshCredits).toHaveBeenCalledTimes(1);
+      writeCred(file, { uid: 'uid-2' });
+      fs.utimesSync(file, time, time);
+      expect(fs.statSync(file)).toMatchObject({ size: original.size, mtimeMs: original.mtimeMs });
+      finishCredits();
+      finishScan();
+      await observation;
+      await until(() => accountUseCount(db, key) === 0);
+      expect(acc.verifySource(id)).toBe(false);
+      expect(acc.list().list[0]).toMatchObject({ loggedIn: false, nickname: null, quota: [] });
+      expect(refreshCredits).toHaveBeenCalledTimes(1);
+      expect(creditsOf).not.toHaveBeenCalled();
+      expect(db.revision).toBe(revision);
+      expect(changed).not.toHaveBeenCalled();
+    } finally {
+      finishCredits?.();
+      finishScan?.();
+      scan.mockRestore();
+    }
+  });
+
+  it('只读列表、写操作不触发探测、积分刷新或 transcript 回填，单账号刷新不登录', async () => {
+    let now = Date.now();
+    const refreshCredits = vi.fn(async () => true);
+    const { acc, store, local, envs } = await setup({ refreshCredits, now: () => now });
+    const scan = vi.spyOn(acc, 'backfillQuota');
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    acc.setLabel(id, 'new');
+    expect(acc.list({ probe: false, refresh: true }).list[0].label).toBe('new');
+    expect(envs).toHaveLength(0);
+    expect(scan).not.toHaveBeenCalled();
+    expect(refreshCredits).not.toHaveBeenCalled();
+    now++;
+    acc.noteQuota(id, { model: 'flash', percent: 32, resetAt: null });
+    expect(store.accountDb.get(key)?.observation?.quota.value).toMatchObject([{ model: 'flash', percent: 32 }]);
+    const signal = new AbortController().signal;
+    expect(await acc.refreshSnapshot(id, 0, signal)).toBe(false);
+    expect(await acc.refreshSnapshot(id, 1, signal)).toBe(true);
+    expect(envs).toHaveLength(1);
+    expect(store.accountDb.get(key)?.observation?.login.checkedAt).toBe(now);
+    expect(JSON.stringify(store.accountDb.get(key))).not.toContain(SECRET);
+    expect(refreshCredits).not.toHaveBeenCalled();
+  });
+
+  it('撤销探测会关闭进程；旧代次不能覆盖重登结果', async () => {
+    let child!: ChildProcess;
+    let reply!: () => void;
+    const { acc, store, local } = await setup({
+      spawnAcp: () => (child = fakeAcp((m, send) => {
+        if (m.method === 'initialize') return {};
+        if (m.method === '_codebuddy.ai/getUserInfo') {
+          reply = () => send({ jsonrpc: '2.0', id: m.id, result: { userInfo: { userNickname: 'old' } } });
+          return 'none';
+        }
+        throw new Error('不应调用其他 ACP 方法');
+      })),
+    });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const controller = new AbortController();
+    const cancelled = acc.refreshSnapshot(id, 1, controller.signal);
+    controller.abort();
+    expect(await cancelled).toBe(false);
+    expect(child.kill).toHaveBeenCalled();
+    const pending = acc.refreshSnapshot(id, 1, new AbortController().signal);
+    await until(() => !!reply);
+    writeCred(local, { uid: 'second', nickname: 'fresh' });
+    await acc.startLogin({ method: 'importLocal', accountId: id });
+    reply();
+    expect(await pending).toBe(false);
+    expect(store.accountDb.get(key)).toMatchObject({ generation: 2, observation: { nickname: 'fresh' } });
+  });
+
+  it.each(['browser', 'importLocal'])('已引用源 %s 原凭据过期仍可同 UID 重登，主账号墓碑继续保护', async (method) => {
+    let uid = 'uid-1';
+    const { acc, local, store } = await setup({
+      spawnAcp: (_bin, env) => fakeAcp((m) => {
+        if (m.method === 'initialize') return { authMethods: [{ id: 'internal' }] };
+        if (m.method === 'authenticate') writeCred(credFileIn(env.USERPROFILE ?? env.HOME!), { uid, nickname: 'updated' });
+        return {};
+      }),
+    });
+    const db = store.accountDb;
+    const id = 'sharedsource';
+    const dir = path.join(tmp, id);
+    const key = { family: 'codebuddy' as const, id };
+    const main = { family: 'claude' as const, id: 'linkedmain' };
+    const file = credFileIn(dir);
+    writeCred(file, { refreshExp: 1 });
+    const original = fs.readFileSync(file);
+    const api = { kind: 'codebuddy' as const, codebuddyAccountId: id, tag: 'custom' as const };
+    db.write([
+      { op: 'add', family: key.family, account: { id, dir, label: '', createdAt: 1,
+        ...(method === 'browser' && { identityHash: hashUid(uid)! }) } },
+      { op: 'add', family: main.family, account: { id: main.id, label: '', dir: path.join(tmp, main.id), createdAt: 2 }, api },
+    ]);
+    const retry = async () => {
+      writeCred(local, { uid, nickname: 'updated' });
+      const job = await acc.startLogin({ method, accountId: id });
+      await until(() => !acc.currentLogin() && !accountUseCount(db, key));
+      return acc.getLogin(job.loginId);
+    };
+    const mismatch = async () => {
+      uid = 'different';
+      const before = db.revision;
+      const bytes = fs.readFileSync(file);
+      if (method === 'browser') {
+        expect(await retry()).toMatchObject({ status: 'failed', error: '该账号已被主账号引用，请使用原身份重新登录' });
+      } else {
+        await expect(retry()).rejects.toMatchObject({ status: 409, message: expect.stringContaining('原身份') });
+      }
+      expect(db.revision).toBe(before);
+      expect(fs.readFileSync(file)).toEqual(bytes);
+      expect(accountUseCount(db, key)).toBe(0);
+      uid = 'uid-1';
+    };
+    expect(readCredFile(file).loggedIn).toBe(false);
+    await mismatch();
+    for (const generation of [2, 3]) {
+      const prior = db.get(main);
+      expect(await retry()).toMatchObject({ status: 'done', accountId: id });
+      expect(db.get(key)).toMatchObject({ id, dir, generation, identityHash: hashUid(uid), source: method });
+      expect(db.get(main)).toEqual(prior);
+      expect(fs.readFileSync(file)).not.toEqual(original);
+      expect(readCredFile(file).loggedIn).toBe(true);
+      if (generation === 2) {
+        db.write([{ op: 'remove', key: main, at: Date.now() }]);
+        await mismatch();
+      }
+    }
+  });
+
+  it.each(['free', 'bound', 'tombstone'])('本地 UID 更换 %s 隔离旧额度，已引用源始终保留原身份', async (kind) => {
+    let now = Date.now();
+    const quotaFile = path.join(tmp, 'quota.json');
+    const creditsOf = vi.fn(() => ({ at: now - 1, credits: 12, groups: [] }));
+    const { acc, local, store, envs } = await setup({ quotaFile, now: () => now, creditsOf });
+    const db = store.accountDb;
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const file = credFileIn(db.get(key)!.dir!);
+    const main = { family: 'claude' as const, id: 'boundmain' };
+    if (kind !== 'free') {
+      db.write([{ op: 'add', family: main.family,
+        account: { id: main.id, label: '', createdAt: now, dir: path.join(tmp, main.id) },
+        api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } }]);
+      if (kind === 'tombstone') db.write([{ op: 'remove', key: main, at: now }]);
+    }
+    const originalMain = db.get(main);
+    const q = { model: 'model', percent: 18, resetAt: null };
+    const observe = (generation: number) => acc.observeLocalLogin(id, generation, new AbortController().signal);
+    now++;
+    acc.noteQuota(id, q, 1);
+    db.write([{ op: 'observe', key, generation: 1, value: { at: now, credits: { at: now, credits: 12, groups: [] } } }]);
+    const original = db.get(key)!;
+    expect(original.observation?.credits?.value?.credits).toBe(12);
+    expect(original.observation?.quota.value).toMatchObject([q]);
+    now++;
+    await observe(1);
+    expect(db.get(key)).toEqual(original);
+    writeCred(file, { uid: 'another', refreshExp: now - 1 });
+    await observe(1);
+    expect(db.get(key)).toEqual(original);
+    writeCred(file, { uid: 'another' });
+    const bytes = fs.readFileSync(file);
+    expect(acc.verifySource(id)).toBe(false);
+    const conflicted = acc.list({ probe: false }).list[0]!;
+    expect(conflicted).toMatchObject({ loggedIn: false, nickname: null, plan: null, quota: [] });
+    expect(conflicted.credits).toBeUndefined();
+    expect(creditsOf).not.toHaveBeenCalled();
+    expect(await acc.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);
+    expect(db.get(key)).toEqual(original);
+    const late = observe(1);
+    db.write([{ op: 'observe', key, generation: 1, value: { at: now + 1, nickname: 'later' } }]);
+    await late;
+    expect(db.get(key)).toMatchObject({ generation: 1, observation: { nickname: 'later' } });
+    now += 2;
+    await observe(1);
+    expect(db.get(key)).toMatchObject({
+      generation: 2, identityHash: hashUid(kind === 'free' ? 'another' : 'uid-1'),
+      observation: { login: { status: kind === 'free' ? 'loggedIn' : 'invalid', lastLoginAt: null },
+        quota: { value: null }, credits: { value: null } },
+    });
+    expect(acc.verifySource(id, 'another')).toBe(kind === 'free');
+    expect(acc.list({ probe: false }).list[0]!.quota).toEqual([]);
+    expect(acc.list({ probe: false }).list[0]!.credits).toBeUndefined();
+    expect(creditsOf).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(quotaFile, 'utf8'))).toEqual({});
+    const revision = db.revision;
+    now++;
+    await observe(2);
+    await observe(1);
+    acc.noteQuota(id, q, 1);
+    const scan = vi.spyOn(quotaIO, 'scanTranscriptQuota').mockResolvedValue([{ ...q, at: now - 20 }]);
+    try {
+      if (kind !== 'free') acc.noteQuota(id, q, 2);
+      expect(await acc.backfillQuota(id)).toBe(false);
+      expect(scan).toHaveBeenCalledTimes(kind === 'free' ? 1 : 0);
+    } finally {
+      scan.mockRestore();
+    }
+    expect(db.revision).toBe(revision);
+    expect(db.get(main)).toEqual(originalMain);
+    expect(fs.readFileSync(file)).toEqual(bytes);
+    expect(envs).toHaveLength(0);
+  });
+
+  it('v1 已核实的本地 UID 不随外部覆盖改绑，重开无证据时不展示历史额度或积分', async () => {
+    let now = Date.now();
+    const { acc, store, local, envs } = await setup({ now: () => now });
+    const db = store.accountDb;
+    const key = { family: 'codebuddy' as const, id: 'legacycb' };
+    const dir = path.join(tmp, key.id);
+    const file = credFileIn(dir);
+    writeCred(file);
+    db.write([
+      { op: 'add', family: key.family, account: { id: key.id, dir, createdAt: now, label: '' } },
+      { op: 'observe', key, generation: 1, value: { at: now, quota: [{ model: 'old', percent: 18, resetAt: null, at: now }],
+        credits: { at: now, credits: 12, groups: [] } } },
+    ]);
+    expect(acc.verifySource(key.id)).toBe(true);
+    const revision = db.revision;
+    const signal = new AbortController().signal;
+    now++;
+    writeCred(file, { uid: 'second' });
+    await acc.observeLocalLogin(key.id, 1, signal);
+    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+    expect(acc.verifySource(key.id)).toBe(false);
+    expect(envs).toHaveLength(0);
+    expect(db.revision).toBe(revision);
+    const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'mock', localCredFile: () => local, now: () => now });
+    cleanups.push(() => again.dispose());
+    const entry = again.list({ probe: false }).list[0]!;
+    expect(entry.quota).toEqual([]);
+    expect(entry.credits).toBeUndefined();
+    expect(db.revision).toBe(revision);
+    writeCred(file);
+    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
+    expect(db.get(key)).toMatchObject({ identityHash: hashUid('uid-1'), generation: 2,
+      observation: { quota: { value: null }, credits: { value: null } } });
+  });
+
+  it('探测返回另一 UID 或等待中换入另一 UID，不能写 SQL、缓存或通知', async () => {
+    const creditsOf = vi.fn(() => null);
+    const { acc, store, local, changed } = await setup({ creditsOf });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const db = store.accountDb;
+    const file = credFileIn(db.get(key)!.dir!);
+    const revision = db.revision;
+    const signal = new AbortController().signal;
+    const result = { kind: 'ok' as const, loggedIn: true, nickname: 'other', enterprise: 'other', uidHash: hashUid('other') };
+    const probe = vi.spyOn(acc, 'probeDir').mockResolvedValueOnce(result);
+    changed.mockClear();
+    expect(await acc.refreshSnapshot(id, 1, signal)).toBe(false);
+    probe.mockResolvedValueOnce({ ...result, uidHash: null });
+    expect(await acc.refreshSnapshot(id, 1, signal)).toBe(false);
+    probe.mockResolvedValueOnce({ ...result, uidHash: hashUid('uid-1') });
+    const pending = acc.refreshSnapshot(id, 1, signal);
+    writeCred(file, { uid: 'other' });
+    expect(await pending).toBe(false);
+    expect(db.revision).toBe(revision);
+    expect(creditsOf).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    expect(acc.list({ probe: false }).list[0]).toMatchObject({ loggedIn: false, nickname: null, plan: null });
+    probe.mockRestore();
+  });
+
+  it('主动刷新区分暂时不可读和确证缺失，不启动探测或拼入余额', async () => {
+    let now = Date.now();
+    const creditsOf = vi.fn(() => null);
+    const { store, acc, envs, local } = await setup({ now: () => now, creditsOf });
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const db = store.accountDb;
+    const row = db.get(key)!;
+    const file = credFileIn(row.dir!);
+    const refresh = () => acc.refreshSnapshot(id, 1, new AbortController().signal);
+    now++;
+    fs.writeFileSync(file, '{');
+    expect(await refresh()).toBe(false);
+    expect(db.get(key)).toEqual(row);
+    fs.unlinkSync(file);
+    expect(await refresh()).toBe(true);
+    expect(db.get(key)?.observation?.login).toMatchObject({ status: 'loggedOut', checkedAt: now });
+    expect(creditsOf).not.toHaveBeenCalled();
+    expect(envs).toHaveLength(0);
+  });
+
+  it('原身份验证与登录有效性独立，过期仍可核对，错误 UID 或显式登出拒绝', async () => {
+    const { acc, local, store } = await setup();
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const file = credFileIn(store.accountDb.get({ family: 'codebuddy', id })!.dir!);
+    writeCred(file, { refreshExp: 1 });
+    expect(acc.verifySource(id)).toBe(true);
+    expect(acc.verifySource(id, 'uid-1')).toBe(true);
+    expect(acc.verifySource(id, 'unknown')).toBe(false);
+    fs.writeFileSync(file + '.logged-out', '');
+    expect(acc.verifySource(id)).toBe(false);
+  });
+
+  it('换入后新建的主账号引用仍能阻止改绑，回滚文件并归还重登占用', async () => {
+    const { acc, local, store } = await setup();
+    const db = store.accountDb;
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    const file = credFileIn(db.get(key)!.dir!);
+    const original = fs.readFileSync(file);
+    writeCred(local, { uid: 'changed' });
+    const rename = fs.promises.rename;
+    let revision = 0;
+    const swap = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (to !== file || revision) return;
+      expect(fs.readFileSync(file)).not.toEqual(original);
+      expect(accountUseCount(db, key, 'operation')).toBe(1);
+      db.write([{ op: 'add', family: 'claude',
+        account: { id: 'newmain', label: '', createdAt: 1, dir: path.join(tmp, 'newmain') },
+        api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } }]);
+      revision = db.revision;
+    });
+    try {
+      await expect(acc.startLogin({ method: 'importLocal', accountId: id })).rejects.toMatchObject({ status: 409 });
+    } finally {
+      swap.mockRestore();
+    }
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)).toMatchObject({ generation: 1, identityHash: hashUid('uid-1') });
+    expect(db.hasCodeBuddyReference(id)).toBe(true);
+    expect(fs.readFileSync(file)).toEqual(original);
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it('引用源缺少可核对的旧 UID 时拒绝替换，不能从新凭据反推', async () => {
+    const { acc, local, store } = await setup();
+    const db = store.accountDb;
+    const id = 'unknownuid';
+    const dir = path.join(tmp, id);
+    const account = { id, label: '', dir, createdAt: 1 };
+    db.write([
+      { op: 'add', family: 'codebuddy', account },
+      { op: 'add', family: 'claude', account: { ...account, id: 'boundmain', dir: path.join(tmp, 'boundmain') },
+        api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
+    ]);
+    writeCred(local);
+    const revision = db.revision;
+    await expect(acc.startLogin({ method: 'importLocal', accountId: id })).rejects.toMatchObject({ status: 409 });
+    expect(db.revision).toBe(revision);
+    expect(fs.existsSync(credFileIn(dir))).toBe(false);
+  });
+
+  it('真实用量适配器带进程原代次，重登、停用再启用后的迟到帧不污染 SQL、文件、列表或通知', async () => {
+    let now = Date.now();
+    const quotaFile = path.join(tmp, 'quota.json');
+    const { acc, store, changed, local } = await setup({ quotaFile, now: () => ++now });
+    const db = store.accountDb;
+    writeCred(local);
+    const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const key = { family: 'codebuddy' as const, id };
+    writeCred(local, { uid: 'other' });
+    const other = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+    const adapter = (accountId: string) => codebuddyAcpFlavor.createUsageAdapter!({
+      sessionId: 'usage', account: acc.accountFor(accountId)!, model: null,
+    });
+    const frame = (percent: number) => ({
+      sessionUpdate: 'usage_update', used: 12, size: 100, _meta: {
+        'codebuddy.ai/messageId': 'msg' + percent,
+        usage: { prompt_tokens: 12, completion_tokens: 3, quota: { model: 'hy4-flash', percent } },
+      },
+    });
+    const old = adapter(id);
+    const independent = adapter(other);
+    const stale = (ad: ReturnType<typeof adapter>) => {
+      const revision = db.revision;
+      const bytes = fs.readFileSync(quotaFile);
+      const list = () => acc.list({ probe: false }).list.map((a) => a.quota);
+      const before = list();
+      changed.mockClear();
+      expect(ad.push(frame(91))).toHaveLength(1);
+      expect(db.revision).toBe(revision);
+      expect(list()).toEqual(before);
+      expect(fs.readFileSync(quotaFile)).toEqual(bytes);
+      expect(changed).not.toHaveBeenCalled();
+    };
+    setCodeBuddyQuotaSink((accountId, q, generation) => acc.noteQuota(accountId, q, generation));
+    try {
+      old.push(frame(20));
+      expect(db.get(key)?.observation?.quota.value).toMatchObject([{ percent: 20 }]);
+      writeCred(local);
+      await acc.startLogin({ method: 'importLocal', accountId: id });
+      expect(db.get(key)?.generation).toBe(2);
+      stale(old);
+      const second = adapter(id);
+      second.push(frame(25));
+      expect(db.get(key)?.observation?.quota.value).toMatchObject([{ percent: 25 }]);
+      await acc.switchTo(other);
+      db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+      expect(acc.accountFor(id)).toBeNull();
+      stale(second);
+      db.write([{ op: 'patch', key, patch: { disabled: false } }]);
+      expect(acc.accountFor(id)?.generation).toBe(4);
+      stale(second);
+      independent.push(frame(40));
+      expect(db.get({ ...key, id: other })?.observation?.quota.value).toMatchObject([{ percent: 40 }]);
+    } finally {
+      setCodeBuddyQuotaSink(null);
+    }
+  });
+
+  it('主账号引用的源拒绝移除和去重，主账号软移除后继续保护', async () => {
+    const stopAccount = vi.fn(() => true);
+    const { acc, store, local } = await setup({ stopAccount });
+    writeCred(local);
+    await acc.startLogin({ method: 'importLocal' });
+    const id = 'dupsource';
+    const dir = path.join(tmp, id);
+    writeCred(credFileIn(dir));
+    const before = fs.readFileSync(credFileIn(dir), 'utf8');
+    const account = { id, dir, label: '', createdAt: Date.now() + 1000 };
+    const main = { family: 'claude' as const, id: 'mainaccount' };
+    store.accountDb.write([
+      { op: 'add', family: 'codebuddy', account },
+      { op: 'add', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
+        api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
+    ]);
+    await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
+    expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
+    store.accountDb.write([{ op: 'remove', key: main, at: Date.now() }]);
+    await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
+    expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
+    expect(store.accountDb.get({ family: 'codebuddy', id })?.removedAt).toBeNull();
+    expect(stopAccount).not.toHaveBeenCalled();
+    expect(fs.readFileSync(credFileIn(dir), 'utf8')).toBe(before);
   });
 
   it('探测说凭据失效：显示未登录，凭据文件变了以后作废这个结论', async () => {
     let valid = true;
-    const { acc, local, store } = setup({
+    const { acc, local, store } = await setup({
       spawnAcp: () => fakeAcp((m) => {
         if (m.method === 'initialize') return {};
         if (m.method === '_codebuddy.ai/getUserInfo') return valid ? { userInfo: { userId: 'uid-1', userNickname: '小明' } } : {};
@@ -732,7 +1428,7 @@ describe('CodeBuddyAccounts', () => {
 
 describe('HTTP /api/codebuddy-accounts*', () => {
   it('列表、复制登录、切换、改名、移除；不返回令牌', async () => {
-    const { acc, local, store } = setup();
+    const { acc, local, store } = await setup();
     writeCred(local);
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);

@@ -20,6 +20,7 @@ import {
 import { DelegateJobs } from './delegate/jobs.js';
 import { startServer } from './server.js';
 import { sanitizePromptCountdown, StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 type Json = Record<string, any>;
 
@@ -451,14 +452,16 @@ describe('promptCountdown 设置', () => {
     expect(sanitizePromptCountdown({ intentSeconds: 12.5, planSeconds: -1 })).toEqual(DEFAULT_PROMPT_COUNTDOWN);
 
     const dir = makeTempDir();
+    const stores = new TestStores();
     try {
-      const store = new StateStore(path.join(dir, 'state.json'));
+      const store = stores.track(new StateStore(path.join(dir, 'state.json')));
       expect(store.getPromptCountdown()).toEqual({ intentSeconds: 60, planSeconds: 180 });
       expect(store.setPromptCountdown({ intentSeconds: 30 })).toEqual({ intentSeconds: 30, planSeconds: 180 });
       await store.idle();
-      const reloaded = new StateStore(path.join(dir, 'state.json'));
+      const reloaded = stores.track(new StateStore(path.join(dir, 'state.json')));
       expect(reloaded.getPromptCountdown()).toEqual({ intentSeconds: 30, planSeconds: 180 });
     } finally {
+      await stores.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

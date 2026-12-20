@@ -15,7 +15,11 @@ import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv, ensureAgyDele
 import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
 import type { AgyQuota } from '@cosyee/shared';
 import { createHandler } from './http.js';
-import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { accountUseCount, acquireAccountUse, createAccountPurge } from './accounts/account-purge.js';
+import * as accountFiles from './accounts/fs.js';
+import * as agyLedger from './ledger/collect/agy.js';
+import { delegateQuota } from './delegate/quota.js';
+import { HttpError, sanitize, StateStore, Workspaces } from './workspaces.js';
 
 let tmp: string;
 let agyRoot: string;
@@ -35,6 +39,7 @@ afterEach(async () => {
     h.accounts.dispose();
     await h.accounts.waitCleanups().catch(() => {});
     await h.store.idle().catch(() => {});
+    h.store.closeAccounts();
   }
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
@@ -85,6 +90,7 @@ async function until(cond: () => boolean, ms = 2000) {
 function makeHarness(opts: {
   agyPath?: string | null;
   running?: Record<string, number>;
+  occupied?: (id: string) => boolean;
   livePids?: (id: string) => number[];
   stopAccount?: (id: string) => boolean;
   loginTimeoutMs?: number;
@@ -103,6 +109,7 @@ function makeHarness(opts: {
   const accounts = new AgyAccounts({
     store,
     running: (id) => opts.running?.[id] ?? 0,
+    occupied: opts.occupied,
     livePids: opts.livePids,
     stopAccount,
     resetAccount,
@@ -173,7 +180,7 @@ async function completeLogin(
   return { login: h.accounts.getLogin(login.loginId), dir, spawned };
 }
 
-/** 直接往 state 里放一个账号（模拟历史数据），返回目录 */
+/** 通过账号库登记历史账号，兼容视图由 StateStore 同步。 */
 function addStored(
   h: ReturnType<typeof makeHarness>,
   id: string,
@@ -183,8 +190,33 @@ function addStored(
   const dir = path.join(agyRoot, id);
   fs.mkdirSync(dir, { recursive: true });
   if (o.token !== null) fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), o.token ?? tokenJson(null));
-  h.store.state.agyAccounts.list.push({ id, label: id, dir, createdAt, ...(o.identityHash ? { identityHash: o.identityHash } : {}) });
+  h.store.accountDb.write([{ op: 'add', family: 'agy', account: {
+    id, label: id, dir, createdAt, ...(o.identityHash ? { identityHash: o.identityHash } : {}),
+  } }]);
   return dir;
+}
+
+/** 在操作前记录凭据，操作后核验墓碑、占用和原始字节，不把凭据输出到断言。 */
+function captureRemoval(h: ReturnType<typeof makeHarness>, id: string, dir: string) {
+  const key = { family: 'agy', id } as const;
+  const db = h.store.accountDb;
+  const row = db.get(key)!;
+  expect(row.removedAt).toBeNull();
+  const files = ['antigravity-oauth-token', 'acp-auth-state.json'].map(name => path.join(dir, name));
+  const originals = files.map(file => fs.existsSync(file) ? fs.readFileSync(file) : null);
+  expect(originals[0] !== null).toBe(true);
+  return () => {
+    expect(h.accounts.has(id)).toBe(false);
+    expect(db.get(key)).toMatchObject({ ...key, dir, removedAt: expect.any(Number), generation: row.generation + 1 });
+    expect(db.hasReservedId(key)).toBe(true);
+    expect(db.hasReservedDir(dir)).toBe(true);
+    expect(fs.lstatSync(dir).isDirectory()).toBe(true);
+    files.forEach((file, i) => {
+      const original = originals[i];
+      if (original) expect(fs.readFileSync(file).equals(original)).toBe(true);
+      else expect(fs.existsSync(file)).toBe(false);
+    });
+  };
 }
 
 const hashOf = (email: string) => extractIdentityHash(`Successfully authenticated as ${email}`)!;
@@ -500,7 +532,11 @@ describe('AgyAccounts 登录、判重与重新登录', () => {
     await until(() => !fs.existsSync(failDup.dir!));
 
     // 2) 重新登录成新邮箱 -> 成功，令牌更新、conversations 保留、哈希更新、调用 resetAccount、临时目录删除
+    const key = { family: 'agy', id } as const;
+    const generation = h.store.accountDb.get(key)!.generation;
     const ok = await completeLogin(h, { accountId: id, email: 'c@example.com', tokenContent: 'new-token' });
+    expect(ok.login.accountId).toBe(id);
+    expect(h.store.accountDb.get(key)?.generation).toBe(generation + 1);
     expect(ok.login.status).toBe('done');
     expect(h.resetAccount).toHaveBeenCalledWith(id);
     expect(fs.readFileSync(path.join(accDir, 'antigravity-oauth-token'), 'utf8')).toBe('new-token');
@@ -508,6 +544,185 @@ describe('AgyAccounts 登录、判重与重新登录', () => {
     expect(h.store.state.agyAccounts.list.find((x) => x.id === id)!.identityHash).toBe(hashOf('c@example.com'));
     await until(() => !fs.existsSync(ok.dir!));
     h.accounts.dispose();
+  });
+
+  it.each(['第二文件失败', 'SQL 失败', '回滚失败', '停用再启用', '移除', '运行中', '常驻池占用', '取消', '超时', '进程报错'])(
+    '重登双文件换入期间%s，保护原代次和凭据', async (mode) => {
+      const running: Record<string, number> = {};
+      let occupied = false;
+      const h = makeHarness({ running, occupied: () => occupied, loginTimeoutMs: mode === '超时' ? 200 : undefined });
+      const first = await completeLogin(h, { email: 'before@example.com', tokenContent: 'first' });
+      const id = first.login.accountId!;
+      const dir = first.dir!;
+      const db = h.store.accountDb;
+      const key = { family: 'agy', id } as const;
+      db.write([{ op: 'active', family: 'agy', id: null }]);
+      const token = 'antigravity-oauth-token';
+      const state = 'acp-auth-state.json';
+      fs.writeFileSync(path.join(dir, state), 'original');
+      const job = h.accounts.startLogin({ accountId: id });
+      const { proc, args } = h.loginSpawns.at(-1)!;
+      const temp = dirFromArgs(args)!;
+      fs.writeFileSync(path.join(temp, token), tokenJson('after@example.com'));
+      fs.writeFileSync(path.join(temp, state), 'replacement');
+      const rename = fs.promises.rename;
+      const restored: string[] = [];
+      let changed = false;
+      let locked = false;
+      let rejected = false;
+      let revision = db.revision;
+      const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (src, dest) => {
+        const name = path.basename(String(src));
+        if (name === 'new-' + state && mode === '第二文件失败') throw new Error('private-failure');
+        if (name.startsWith('old-')) {
+          restored.push(name.slice(4));
+          if (mode === '回滚失败' && name === 'old-' + token) throw new Error('private-failure');
+        }
+        await rename(src, dest);
+        if (name !== 'new-' + token) return;
+        changed = true;
+        if (mode === '停用再启用') {
+          h.store.setAccountDisabled('agy', id, true);
+          h.store.setAccountDisabled('agy', id, false);
+        } else if (mode === '移除') {
+          db.write([{ op: 'remove', key, at: 100 }]);
+        } else if (mode === '运行中') {
+          running[id] = 1;
+        } else if (mode === '常驻池占用') {
+          occupied = true;
+        } else if (mode === '取消') {
+          h.accounts.cancelLogin(job.loginId);
+        } else if (mode === '超时') {
+          await tick(250);
+        } else if (mode === '进程报错') {
+          proc.emit('error', new Error('private-failure'));
+        }
+        locked = h.accounts.isLoggingIn(id);
+        try {
+          h.accounts.startLogin({});
+        } catch (e) {
+          rejected = e instanceof HttpError && e.status === 409;
+        }
+        revision = db.revision;
+      });
+      const write = vi.spyOn(db, 'write');
+      if (mode === 'SQL 失败' || mode === '回滚失败') {
+        write.mockImplementationOnce(() => { throw new Error('private-failure'); });
+      }
+      try {
+        proc.exit(0);
+        await until(() => h.accounts.getLogin(job.loginId).status === 'failed');
+        expect(changed).toBe(true);
+        expect(locked).toBe(true);
+        expect(rejected).toBe(true);
+        expect(accountUseCount(db, key)).toBe(0);
+        if (mode === '运行中' || mode === '常驻池占用') expect(h.resetAccount).toHaveBeenCalledTimes(1);
+        expect(restored).toEqual(mode === '第二文件失败' ? [token] : [state, token]);
+        expect(fs.readFileSync(path.join(dir, state), 'utf8')).toBe('original');
+        expect(db.revision).toBe(revision);
+        const error = h.accounts.getLogin(job.loginId).error;
+        expect(error).not.toMatch(/private-failure|[\\/]|@|token|loginId|keyHint/);
+        const backups = fs.readdirSync(dir).filter(name => name.startsWith('.login-'));
+        if (mode === '回滚失败') {
+          expect(error).toContain('无法确认原凭据已完整恢复');
+          expect(backups).toHaveLength(1);
+          expect(fs.readFileSync(path.join(dir, backups[0]!, 'old-' + token), 'utf8')).toBe('first');
+        } else {
+          expect(backups).toEqual([]);
+          expect(fs.readFileSync(path.join(dir, token), 'utf8')).toBe('first');
+        }
+        if (mode === '超时') expect(error).toBe('登录超时');
+        if (mode === '取消') expect(error).toBe('已取消');
+        if (mode === 'SQL 失败' || mode === '回滚失败') expect(write).toHaveBeenCalledTimes(1);
+        proc.stdout.write('https://accounts.google.com/o/oauth2/auth?late=1\n');
+        proc.emit('close', 0);
+        expect(h.accounts.currentLogin()).toBeNull();
+        expect(db.revision).toBe(revision);
+      } finally {
+        spy.mockRestore();
+        write.mockRestore();
+      }
+    },
+  );
+
+  it('重登开始时拒绝运行和停用，停用再启用后旧任务不能开始换入', async () => {
+    const running: Record<string, number> = {};
+    const h = makeHarness({ running });
+    const first = await completeLogin(h, { email: 'before@example.com' });
+    const id = first.login.accountId!;
+    const db = h.store.accountDb;
+    db.write([{ op: 'active', family: 'agy', id: null }]);
+    const start = () => h.accounts.startLogin({ accountId: id });
+    running[id] = 1;
+    expect(start).toThrow(expect.objectContaining({ status: 409 }));
+    running[id] = 0;
+    h.store.setAccountDisabled('agy', id, true);
+    expect(start).toThrow(expect.objectContaining({ status: 409 }));
+    expect(h.loginSpawns).toHaveLength(1);
+    h.store.setAccountDisabled('agy', id, false);
+    const job = start();
+    const { proc, args } = h.loginSpawns.at(-1)!;
+    fs.writeFileSync(path.join(dirFromArgs(args)!, 'antigravity-oauth-token'), tokenJson('after@example.com'));
+    h.store.setAccountDisabled('agy', id, true);
+    h.store.setAccountDisabled('agy', id, false);
+    const revision = db.revision;
+    proc.exit(0);
+    expect(h.accounts.getLogin(job.loginId).status).toBe('failed');
+    expect(h.resetAccount).not.toHaveBeenCalled();
+    expect(db.revision).toBe(revision);
+    expect(readTokenEmail(first.dir!)).toBe('before@example.com');
+  });
+
+  it('仅换入令牌后 SQL 失败，旧认证状态与令牌一起恢复', async () => {
+    const h = makeHarness();
+    const first = await completeLogin(h, { email: 'before@example.com' });
+    const id = first.login.accountId!;
+    const state = path.join(first.dir!, 'acp-auth-state.json');
+    const original = fs.readFileSync(state);
+    const token = path.join(first.dir!, 'antigravity-oauth-token');
+    const originalToken = fs.readFileSync(token);
+    const job = h.accounts.startLogin({ accountId: id });
+    const { proc, args } = h.loginSpawns.at(-1)!;
+    fs.writeFileSync(path.join(dirFromArgs(args)!, 'antigravity-oauth-token'), tokenJson('after@example.com'));
+    const db = h.store.accountDb;
+    const revision = db.revision;
+    let cleared = false;
+    const write = vi.spyOn(db, 'write').mockImplementationOnce(() => {
+      cleared = !fs.existsSync(state);
+      throw new Error('private-failure');
+    });
+    try {
+      proc.exit(0);
+      await until(() => h.accounts.getLogin(job.loginId).status === 'failed');
+      expect(cleared).toBe(true);
+      expect(h.accounts.getLogin(job.loginId).error).toBe('更新登录凭据失败');
+      expect(db.revision).toBe(revision);
+      expect(fs.readFileSync(state).equals(original)).toBe(true);
+      expect(fs.readFileSync(token).equals(originalToken)).toBe(true);
+      expect(readTokenEmail(first.dir!)).toBe('before@example.com');
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('重登未产生认证状态文件时撤下旧状态，取消旧任务的迟到输出不影响新任务', async () => {
+    const h = makeHarness();
+    const first = await completeLogin(h, { email: 'before@example.com' });
+    const id = first.login.accountId!;
+    const old = h.accounts.startLogin({ accountId: id });
+    const late = h.loginSpawns.at(-1)!;
+    h.accounts.cancelLogin(old.loginId);
+    const next = h.accounts.startLogin({ accountId: id });
+    const current = h.loginSpawns.at(-1)!;
+    fs.writeFileSync(path.join(dirFromArgs(late.args)!, 'antigravity-oauth-token'), tokenJson('late@example.com'));
+    late.proc.exit(0);
+    expect(h.accounts.currentLogin()).toEqual(next);
+    fs.writeFileSync(path.join(dirFromArgs(current.args)!, 'antigravity-oauth-token'), tokenJson('after@example.com'));
+    current.proc.exit(0);
+    await until(() => h.accounts.getLogin(next.loginId).status === 'done');
+    expect(readTokenEmail(first.dir!)).toBe('after@example.com');
+    expect(fs.existsSync(path.join(first.dir!, 'acp-auth-state.json'))).toBe(false);
+    expect(h.store.accountDb.get({ family: 'agy', id })?.generation).toBe(2);
   });
 
   it('已有账号重新登录：replaceAuthFiles 成功前后各调用一次 resetAccount', async () => {
@@ -523,16 +738,18 @@ describe('AgyAccounts 登录、判重与重新登录', () => {
     h.accounts.dispose();
   });
 
-  it('错误文案不自带「登录失败：」前缀，无可用末行时给出简短中文原因', async () => {
+  it('错误文案不自带「登录失败：」前缀，有无 CLI 末行均返回固定中文原因且不回显私密信息', async () => {
     const h = makeHarness();
 
     const l1 = h.accounts.startLogin({});
     const s1 = h.loginSpawns[0]!;
+    s1.proc.stderr.write('https://example.invalid/private loginId=private keyHint=private token=private\n');
     s1.proc.stdout.write('some unexpected cli error\n');
     s1.proc.exit(1);
     await until(() => h.accounts.getLogin(l1.loginId).status === 'failed');
     const err1 = h.accounts.getLogin(l1.loginId).error!;
-    expect(err1).toBe('some unexpected cli error');
+    expect(err1).toBe('登录进程异常退出');
+    expect(err1).not.toMatch(/some unexpected cli error|example\.invalid|private|loginId|keyHint|token/);
     expect(err1).not.toMatch(/^登录失败/);
 
     const l2 = h.accounts.startLogin({});
@@ -540,6 +757,7 @@ describe('AgyAccounts 登录、判重与重新登录', () => {
     s2.proc.exit(1);
     await until(() => h.accounts.getLogin(l2.loginId).status === 'failed');
     const err2 = h.accounts.getLogin(l2.loginId).error!;
+    expect(err2).toBe('登录进程异常退出');
     expect(err2).not.toMatch(/^登录失败/);
     expect(err2.length).toBeGreaterThan(0);
     h.accounts.dispose();
@@ -567,15 +785,19 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
     const h = makeHarness();
     addStored(h, 'aaaa1111', 1);
     addStored(h, 'bbbb2222', 2);
-    h.store.state.agyAccounts.active = 'bbbb2222';
-    h.store.state.delegateDefaultAccounts.agy = 'aaaa1111';
+    h.store.accountDb.write([
+      { op: 'active', family: 'agy', id: 'bbbb2222' },
+      { op: 'delegate', group: 'agy', id: 'aaaa1111' },
+    ]);
+    expect(h.store.state.delegateDefaultAccounts.agy).toBe('aaaa1111');
     h.store.setAccountDisabled('agy', 'aaaa1111', true);
 
     const l = h.accounts.list({ probe: false }).list;
     const a = l.find((x) => x.id === 'aaaa1111')!;
     expect(a.disabled).toBe(true);
     expect(a.delegateDefault).toBeUndefined();
-    // 配置的默认已停用：回落到第一个未停用的账号
+    // 停用清除委派默认指针，显示回落到第一个未停用的账号。
+    expect(h.store.state.delegateDefaultAccounts.agy).toBeUndefined();
     expect(l.find((x) => x.id === 'bbbb2222')!.delegateDefault).toBe(true);
     expect(l.find((x) => x.id === 'bbbb2222')!.disabled).toBeUndefined();
 
@@ -588,17 +810,25 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
     h.accounts.dispose();
   });
 
-  it('init()：没有记录当前账号时取第一个；记录的当前账号已不存在时同样回落', async () => {
+  it('init()：当前账号为空或已移除时取第一个可用账号，拒绝写入不存在的 ID', () => {
     const h = makeHarness();
     addStored(h, 'aaaa1111', 1);
     addStored(h, 'bbbb2222', 2);
-    h.store.state.agyAccounts.active = null;
+    const db = h.store.accountDb;
+    db.write([{ op: 'active', family: 'agy', id: null }]);
     h.accounts.init();
     expect(h.store.state.agyAccounts.active).toBe('aaaa1111');
     expect(h.accounts.activeId()).toBe('aaaa1111');
 
-    h.store.state.agyAccounts.active = 'gone0000';
+    expect(() => db.write([{ op: 'active', family: 'agy', id: 'gone0000' }])).toThrow();
+    expect(h.store.state.agyAccounts.active).toBe('aaaa1111');
+    db.write([{ op: 'active', family: 'agy', id: 'bbbb2222' }]);
+    expect(h.accounts.activeId()).toBe('bbbb2222');
+    db.write([{ op: 'remove', key: { family: 'agy', id: 'bbbb2222' }, at: 100 }]);
+    expect(h.store.state.agyAccounts.active).toBeNull();
     expect(h.accounts.activeId()).toBe('aaaa1111');
+    h.accounts.init();
+    expect(h.store.state.agyAccounts.active).toBe('aaaa1111');
     h.accounts.dispose();
   });
 
@@ -636,11 +866,14 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
     expect(fs.existsSync(path.join(tokened, 'antigravity-oauth-token'))).toBe(true);
     expect(fs.existsSync(nonIdDir)).toBe(true);
     expect(fs.existsSync(registered)).toBe(true);
+    expect(h.store.accountDb.get({ family: 'agy', id: 'dddd4444' })?.removedAt).toBeNull();
+    expect(h.store.state.agyAccounts.active).toBe('dddd4444');
+    expect(fs.lstatSync(linkDir).isSymbolicLink()).toBe(true);
     expect(fs.existsSync(path.join(outside, 'keep.txt'))).toBe(true);
     h.accounts.dispose();
   });
 
-  it('移除：登录中 / 执行中 409；当前账号可以移除并自动换到下一个；junction/symlink 安全删除', async () => {
+  it('移除：登录中 / 执行中 409；当前账号移除后切到下一个，保留凭据和 junction/symlink', async () => {
     const running: Record<string, number> = {};
     const h = makeHarness({ running });
     const r = await completeLogin(h, { email: 'rem@example.com' });
@@ -659,27 +892,33 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
 
     // 正在重新登录 409
     const relogin = h.accounts.startLogin({ accountId: id });
+    expect(accountUseCount(h.store.accountDb, { family: 'agy', id }, 'operation')).toBe(1);
     await expect(h.accounts.remove(id)).rejects.toMatchObject({ status: 409 });
     h.accounts.cancelLogin(relogin.loginId);
     h.loginSpawns[h.loginSpawns.length - 1]!.proc.exit(1);
 
-    // 在账号目录内放一个指向外部目录的 junction/symlink，确保删除账号时绝不删除外部目标内容
+    expect(accountUseCount(h.store.accountDb, { family: 'agy', id })).toBe(0);
+    // 普通移除不动账号内的链接，也绝不跟进链接触碰目标内容。
     const external = path.join(tmp, 'external-precious');
     fs.mkdirSync(external, { recursive: true });
     fs.writeFileSync(path.join(external, 'secret.txt'), 'do-not-delete');
     fs.symlinkSync(external, path.join(accDir, 'linked-dir'), process.platform === 'win32' ? 'junction' : 'dir');
 
+    const checkFirst = captureRemoval(h, id, accDir);
+    const checkSecond = captureRemoval(h, id2, r2.dir!);
     h.changed.mockClear();
     await h.accounts.remove(id);
     expect(h.stopAccount).toHaveBeenCalledWith(id);
     expect(h.changed).toHaveBeenCalledTimes(1);
-    expect(fs.existsSync(accDir)).toBe(false);
+    checkFirst();
+    expect(fs.lstatSync(path.join(accDir, 'linked-dir')).isSymbolicLink()).toBe(true);
     expect(fs.readFileSync(path.join(external, 'secret.txt'), 'utf8')).toBe('do-not-delete');
     expect(h.accounts.activeId()).toBe(id2);
     expect(h.store.state.agyAccounts.active).toBe(id2);
 
     // 移除最后一个：列表为空、没有当前账号
     await h.accounts.remove(id2);
+    checkSecond();
     expect(h.accounts.list().list).toEqual([]);
     expect(h.accounts.activeId()).toBeNull();
     expect(h.store.state.agyAccounts.active).toBeNull();
@@ -688,35 +927,80 @@ describe('AgyAccounts 切换、移除与启动整理', () => {
 });
 
 describe('StateStore sanitize 兼容旧 state.json', () => {
-  it('旧 state.json 无 agyAccounts 正常加载；过滤非法 id、相对路径、重复目录、无效 active 与非法哈希', () => {
+  it('旧 state.json 无 agyAccounts 正常加载', async () => {
     const file = path.join(tmp, 'old-state.json');
     fs.writeFileSync(file, JSON.stringify({ workspaces: [], current: null }));
-    const s1 = new StateStore(file);
-    expect(s1.state.agyAccounts).toEqual({ list: [], active: null });
+    const store = new StateStore(file);
+    try {
+      await store.load();
+      expect(store.state.agyAccounts).toEqual({ list: [], active: null });
+    } finally {
+      store.closeAccounts();
+    }
+  });
 
+  it('清洗过滤非法 id、相对路径、重复目录、无效 active 与非法哈希，严格迁移拒绝丢失原数据', async () => {
     const dir1 = path.join(agyRoot, 'aaaa1111');
     const dir2 = path.join(agyRoot, 'bbbb2222');
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        agyAccounts: {
-          active: 'nonexistent',
-          list: [
-            { id: 'bad/id', label: 'x', dir: dir1, createdAt: 1 },
-            { id: 'aaaa1111', label: 'A', dir: 'relative/path', createdAt: 1 },
-            { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64) },
-            { id: 'cccc3333', label: 'dup-dir', dir: dir1, createdAt: 20 },
-            { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30, identityHash: 'not-a-hash' },
-          ],
-        },
-      }),
-    );
-    const s2 = new StateStore(file);
-    expect(s2.state.agyAccounts.active).toBeNull();
-    expect(s2.state.agyAccounts.list).toEqual([
+    const raw = {
+      agyAccounts: {
+        active: 'nonexistent',
+        list: [
+          { id: 'bad/id', label: 'x', dir: dir1, createdAt: 1 },
+          { id: 'aaaa1111', label: 'A', dir: 'relative/path', createdAt: 1 },
+          { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64) },
+          { id: 'cccc3333', label: 'dup-dir', dir: dir1, createdAt: 20 },
+          { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30, identityHash: 'not-a-hash' },
+        ],
+      },
+    };
+    const file = path.join(tmp, 'old-state.json');
+    const original = JSON.stringify(raw);
+    fs.writeFileSync(file, original);
+    const cleaned = sanitize(raw).agyAccounts;
+    expect(cleaned.active).toBeNull();
+    expect(cleaned.list).toEqual([
       { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64) },
       { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30 },
     ]);
+    const store = new StateStore(file);
+    try {
+      await expect(store.load()).rejects.toThrow();
+      expect(fs.readFileSync(file, 'utf8') === original).toBe(true);
+    } finally {
+      store.closeAccounts();
+    }
+  });
+
+  it('合法旧状态迁移后独立重开，账号、切换和墓碑从 SQLite 恢复', async () => {
+    const file = path.join(tmp, 'state.json');
+    const first = { id: 'aaaa1111', label: 'A', dir: path.join(agyRoot, 'aaaa1111'), createdAt: 10, identityHash: 'a'.repeat(64) };
+    const second = { id: 'bbbb2222', label: 'B', dir: path.join(agyRoot, 'bbbb2222'), createdAt: 30 };
+    fs.writeFileSync(file, JSON.stringify({ agyAccounts: { active: first.id, list: [first, second] } }));
+    const store = new StateStore(file);
+    const key = { family: 'agy', id: first.id } as const;
+    try {
+      await store.load();
+      expect(store.state.agyAccounts).toEqual({ active: first.id, list: [first, second] });
+      store.accountDb.write([
+        { op: 'active', family: 'agy', id: second.id },
+        { op: 'remove', key, at: 50 },
+      ]);
+      await store.idle();
+    } finally {
+      store.closeAccounts();
+    }
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).not.toHaveProperty('agyAccounts');
+    const reopened = new StateStore(file);
+    try {
+      await reopened.load();
+      expect(reopened.state.agyAccounts).toEqual({ active: second.id, list: [second] });
+      expect(reopened.accountDb.get(key)).toMatchObject({ ...first, removedAt: 50, generation: 2 });
+      expect(reopened.accountDb.hasReservedId(key)).toBe(true);
+      expect(reopened.accountDb.hasReservedDir(first.dir)).toBe(true);
+    } finally {
+      reopened.closeAccounts();
+    }
   });
 });
 
@@ -810,7 +1094,9 @@ describe('HTTP /api/agy-accounts 路由', () => {
       expect((await req('POST', '/api/agy-accounts/switch', {})).status).toBe(400);
 
       // 当前账号也能移除
+      const checkRemoval = captureRemoval(h, accId, accDir);
       expect((await req('POST', '/api/agy-accounts/remove', { id: accId })).status).toBe(200);
+      checkRemoval();
       expect((await req('GET', '/api/agy-accounts')).json.list).toEqual([]);
 
       // 取消登录路由
@@ -829,6 +1115,7 @@ describe('HTTP /api/agy-accounts 路由', () => {
     const dupHash = hashOf('same@example.com');
     const dirKeep = addStored(h, 'keep0001', 100, { identityHash: dupHash });
     const dirDup = addStored(h, 'dup00001', 200, { identityHash: dupHash });
+    const checkDup = captureRemoval(h, 'dup00001', dirDup);
     const s = startHttp(h, 'test-token-agy-dedupe');
     await s.ready;
     try {
@@ -844,7 +1131,8 @@ describe('HTTP /api/agy-accounts 路由', () => {
       expect(l1.status).toBe(200);
       expect(l1.json.duplicates).toBeUndefined();
       expect(fs.existsSync(dirKeep)).toBe(true);
-      expect(fs.existsSync(dirDup)).toBe(false);
+      expect(h.store.accountDb.get({ family: 'agy', id: 'keep0001' })?.removedAt).toBeNull();
+      checkDup();
     } finally {
       h.accounts.dispose();
       await s.close();
@@ -878,7 +1166,7 @@ describe('历史重复条目', () => {
     h.accounts.dispose();
   });
 
-  it('dedupe()：删掉可删重复项，跳过登录中 / 有执行中委派任务的，绝不碰保留项', async () => {
+  it('dedupe()：软移除可清理的重复项，跳过登录中 / 有执行中委派任务的，绝不碰保留项', async () => {
     const running: Record<string, number> = {};
     const h = makeHarness({ running });
     expect(h.accounts.list().duplicates).toBeUndefined();
@@ -889,6 +1177,9 @@ describe('历史重复条目', () => {
     const dirRm = addStored(h, 'rm000001', 300, { identityHash: dupHash });
     const dirBusy = addStored(h, 'busy0001', 400, { identityHash: dupHash });
     const dirLogin = addStored(h, 'login001', 500, { identityHash: dupHash });
+    const checkRm = captureRemoval(h, 'rm000001', dirRm);
+    const checkBusy = captureRemoval(h, 'busy0001', dirBusy);
+    const checkLogin = captureRemoval(h, 'login001', dirLogin);
     h.accounts.init();
     running['busy0001'] = 1;
     const loginJob = h.accounts.startLogin({ accountId: 'login001' });
@@ -901,7 +1192,10 @@ describe('历史重复条目', () => {
     const r1 = await h.accounts.dedupe();
     expect(r1).toEqual({ removed: 1, skipped: 2 });
     expect(h.changed).toHaveBeenCalledTimes(1);
-    expect(fs.existsSync(dirRm)).toBe(false);
+    checkRm();
+    for (const id of ['keep0001', 'busy0001', 'login001']) {
+      expect(h.store.accountDb.get({ family: 'agy', id })?.removedAt).toBeNull();
+    }
     expect(fs.existsSync(dirKeep)).toBe(true);
     expect(fs.existsSync(dirBusy)).toBe(true);
     expect(fs.existsSync(dirLogin)).toBe(true);
@@ -912,6 +1206,9 @@ describe('历史重复条目', () => {
     await tick();
     const r2 = await h.accounts.dedupe();
     expect(r2).toEqual({ removed: 2, skipped: 0 });
+    checkBusy();
+    checkLogin();
+    expect(h.store.accountDb.get({ family: 'agy', id: 'keep0001' })?.removedAt).toBeNull();
     expect(h.accounts.list().duplicates).toBeUndefined();
     expect(h.accounts.list().list.map((x) => x.id)).toEqual(['keep0001']);
     expect(fs.existsSync(dirKeep)).toBe(true);
@@ -998,6 +1295,366 @@ function makeAutoProbeProc(opts: {
 }
 
 describe('AgyAccounts 额度与账号信息刷新', () => {
+  it('仅在已登记原址读取一次本地 OAuth 证据，短令牌过期仍可登录，不采集额度', async () => {
+    let now = 1_900_000_000_000;
+    const probeStatus = vi.fn();
+    const h = makeHarness({ now: () => now, agyPath: null, probeStatus });
+    const db = h.store.accountDb;
+    const key = { family: 'agy', id: 'local001' } as const;
+    const raw = tokenJson('local@example.com');
+    const dir = addStored(h, key.id, 1, { token: raw, identityHash: hashOf('LOCAL@example.com') });
+    const file = path.join(dir, 'antigravity-oauth-token');
+    const observe = () => h.accounts.observeLocalLogin(key.id, 1, new AbortController().signal);
+    const list = vi.spyOn(h.accounts, 'list');
+    const scan = vi.spyOn(fs, 'readdirSync');
+    const all = vi.spyOn(db, 'snapshot');
+    const read = vi.spyOn(fs, 'readFileSync');
+    try {
+      await observe();
+      expect(read.mock.calls.filter(([f]) => f === file)).toHaveLength(1);
+      expect(list).not.toHaveBeenCalled();
+      expect(scan).not.toHaveBeenCalled();
+      expect(all).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      scan.mockRestore();
+      all.mockRestore();
+      list.mockRestore();
+    }
+    const first = db.get(key)!;
+    expect(first.generation).toBe(1);
+    expect(first.observation).toMatchObject({
+      login: { status: 'loggedIn', lastLoginAt: null }, email: 'local@example.com',
+      quota: { status: 'unknown', checkedAt: null, value: null },
+    });
+    expect(JSON.stringify(first.observation)).not.toMatch(/secret|token|expiry|oauth/i);
+    expect(fs.readFileSync(file, 'utf8') === raw).toBe(true);
+    now++;
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: now, login: { status: 'loggedIn', lastLoginAt: 100 }, quota: sampleQuota(43, now),
+    } }]);
+    const quota = db.get(key)?.observation?.quota;
+    expect(quota?.status).toBe('ok');
+    now++;
+    await observe();
+    expect(db.get(key)?.observation?.login.lastLoginAt).toBe(100);
+    expect(db.get(key)?.generation).toBe(1);
+    expect(db.get(key)?.observation?.quota).toEqual(quota);
+    const revision = db.revision;
+    for (const invalid of ['{', tokenJson(null), '{"id_token_email":"other@example.com"}']) {
+      fs.writeFileSync(file, invalid);
+      now++;
+      await observe();
+      expect(db.revision).toBe(revision);
+    }
+    fs.unlinkSync(file);
+    now++;
+    await observe();
+    expect(db.get(key)?.observation?.login).toMatchObject({ status: 'loggedOut', lastLoginAt: 100 });
+    expect(db.get(key)?.observation?.quota).toEqual(quota);
+    expect(accountUseCount(db, key)).toBe(0);
+    expect(probeStatus).not.toHaveBeenCalled();
+    expect(h.probeSpawns).toHaveLength(0);
+    expect(h.loginSpawns).toHaveLength(0);
+  });
+
+  it.each(['无登记身份', '更换身份', '退出后换号'])('本地观察%s后只换一代，旧额度与迟到请求不进入新身份', async mode => {
+    let now = 1_900_000_000_000;
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    let wait = false;
+    const h = makeHarness({
+      now: () => now, livePids: () => [11],
+      probeStatus: async () => {
+        if (wait) await gate;
+        return { email: 'first@example.com', quota: sampleQuota(wait ? 85 : 43, now) };
+      },
+    });
+    const db = h.store.accountDb;
+    const key = { family: 'agy', id: 'local005' } as const;
+    const signal = new AbortController().signal;
+    const dir = addStored(h, key.id, 1, {
+      token: tokenJson('first@example.com'),
+      ...(mode === '无登记身份' ? {} : { identityHash: hashOf('first@example.com') }),
+    });
+    const file = path.join(dir, 'antigravity-oauth-token');
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: now++, login: { status: 'loggedIn', lastLoginAt: 100 }, plan: 'old',
+    } }]);
+    expect(await h.accounts.refreshSnapshot(key.id, 1, signal)).toBe(true);
+    expect(db.get(key)?.observation?.quota.status).toBe('ok');
+    if (mode === '退出后换号') {
+      fs.writeFileSync(file, '{"logged_out":true}');
+      now++;
+      await h.accounts.observeLocalLogin(key.id, 1, signal);
+      expect(db.get(key)).toMatchObject({ generation: 1, observation: {
+        login: { status: 'loggedOut', lastLoginAt: 100 }, quota: { status: 'ok' },
+      } });
+    }
+    wait = true;
+    now++;
+    const pending = h.accounts.refreshSnapshot(key.id, 1, signal);
+    const revision = db.revision;
+    try {
+      expect(accountUseCount(db, key, 'collection')).toBe(1);
+      fs.writeFileSync(file, tokenJson('second@example.com'));
+      now++;
+      await h.accounts.observeLocalLogin(key.id, 1, signal);
+      expect(db.revision).toBe(revision + 1);
+      expect(db.get(key)?.identityHash === hashOf('second@example.com')).toBe(true);
+      expect(db.get(key)).toMatchObject({ generation: 2, observation: {
+        email: 'second@example.com', login: { status: 'loggedIn', lastLoginAt: null },
+        quota: { status: 'unknown', value: null, checkedAt: null },
+      } });
+      expect(h.accounts.list({ probe: false }).list[0]).toMatchObject({ email: 'second@example.com', plan: null, quota: null });
+    } finally {
+      resume();
+      await pending;
+    }
+    expect(await pending).toBe(false);
+    expect(accountUseCount(db, key)).toBe(0);
+    expect(db.revision).toBe(revision + 1);
+    now++;
+    await h.accounts.observeLocalLogin(key.id, 2, signal);
+    expect(db.get(key)?.generation).toBe(2);
+    expect(JSON.stringify(db.get(key)?.observation)).not.toMatch(/first|old|secret|token|[a-f0-9]{64}/);
+  });
+
+  it('本地凭据损坏、缺证据或读取失败时保持未知与旧观测，明确退出才登记退出', async () => {
+    let now = 100;
+    const h = makeHarness({ now: () => now });
+    const key = { family: 'agy', id: 'local002' } as const;
+    const db = h.store.accountDb;
+    const file = path.join(addStored(h, key.id, 1), 'antigravity-oauth-token');
+    const observe = () => h.accounts.observeLocalLogin(key.id, 1, new AbortController().signal);
+    for (const raw of ['', '{', '{}', '{"id_token_email":"only@example.com"}', '{"token":{"access_token":" "}}']) {
+      fs.writeFileSync(file, raw);
+      await observe();
+      expect(db.get(key)?.observation).toBeUndefined();
+    }
+    fs.writeFileSync(file, '{"token":{"refresh_token":"synthetic"}}');
+    await observe();
+    expect(db.get(key)?.observation?.login.status).toBe('loggedIn');
+    now++;
+    const revision = db.revision;
+    const read = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => { throw new Error('private'); });
+    try { await observe(); } finally { read.mockRestore(); }
+    fs.writeFileSync(file, '{');
+    await observe();
+    expect(db.revision).toBe(revision);
+    fs.writeFileSync(file, '{"logged_out":true}');
+    await observe();
+    expect(db.get(key)?.observation?.login.status).toBe('loggedOut');
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it.each(['取消', '停用', '停用再启用', '移除', '重登', '较新观测'])('本地观察期间%s，拒绝迟到写入并释放占用', async mode => {
+    let clock = 100;
+    const h = makeHarness({ now: () => clock });
+    const key = { family: 'agy', id: 'local003' } as const;
+    addStored(h, key.id, 1);
+    const db = h.store.accountDb;
+    const ac = new AbortController();
+    const pending = h.accounts.observeLocalLogin(key.id, 1, ac.signal);
+    expect(accountUseCount(db, key, 'collection')).toBe(1);
+    if (mode === '取消') ac.abort();
+    if (mode.startsWith('停用')) h.store.setAccountDisabled('agy', key.id, true);
+    if (mode === '停用再启用') h.store.setAccountDisabled('agy', key.id, false);
+    if (mode === '移除') db.write([{ op: 'remove', key, at: 100 }]);
+    if (mode === '较新观测') db.write([{ op: 'observe', key, generation: 1, value: {
+      at: 110, login: { status: 'loggedOut' },
+    } }]);
+    if (mode === '重登') expect(() => h.accounts.startLogin({ accountId: key.id })).toThrow(/正在执行/);
+    const revision = db.revision;
+    await pending;
+    expect(accountUseCount(db, key)).toBe(0);
+    if (mode === '重登') {
+      clock++;
+      const job = h.accounts.startLogin({ accountId: key.id });
+      const before = db.revision;
+      await h.accounts.observeLocalLogin(key.id, 1, ac.signal);
+      expect(db.revision).toBe(before);
+      h.accounts.cancelLogin(job.loginId);
+      h.loginSpawns[0]!.proc.exit(1);
+    } else {
+      await h.accounts.observeLocalLogin(key.id, 1, ac.signal);
+      await h.accounts.observeLocalLogin('default', 1, ac.signal);
+      await h.accounts.observeLocalLogin('missing1', 1, ac.signal);
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.observation?.login.status).toBe(mode === '较新观测' ? 'loggedOut' : undefined);
+    }
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it('停用账号只允许手动诊断，启动失败后释放操作占用', async () => {
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('private'); });
+    const h = makeHarness({ spawnProbe });
+    const key = { family: 'agy', id: 'local004' } as const;
+    addStored(h, key.id, 1);
+    h.store.setAccountDisabled('agy', key.id, true);
+    const db = h.store.accountDb;
+    const signal = new AbortController().signal;
+    const generation = db.get(key)!.generation;
+    await h.accounts.observeLocalLogin(key.id, generation, signal);
+    expect(await h.accounts.refreshSnapshot(key.id, generation, signal)).toBe(false);
+    expect(db.get(key)?.observation).toBeUndefined();
+    expect(spawnProbe).not.toHaveBeenCalled();
+    expect(await h.accounts.testAccount(key.id)).toMatchObject({ ok: false, error: '无法启动 agy' });
+    expect(spawnProbe).toHaveBeenCalledTimes(1);
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it('操作占用和常驻池都阻止强制移除、去重及重登，其他族同名占用不阻止', async () => {
+    const key = { family: 'agy', id: 'busy0002' } as const;
+    let occupied = true;
+    const h = makeHarness({ occupied: id => occupied && id === key.id });
+    const db = h.store.accountDb;
+    const identityHash = hashOf('same@example.com');
+    addStored(h, 'keep0001', 1, { identityHash });
+    addStored(h, key.id, 2, { identityHash });
+    db.write([{ op: 'add', family: 'codex', account: {
+      id: key.id, label: '', dir: path.join(tmp, 'other', key.id), createdAt: 1,
+    } }]);
+    const other = acquireAccountUse(db, { family: 'codex', id: key.id });
+    expect(other).toBeTruthy();
+    const checkBusy = async () => {
+      await expect(h.accounts.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
+      expect(() => h.accounts.startLogin({ accountId: key.id })).toThrow(/正在执行/);
+      expect(await h.accounts.dedupe()).toEqual({ removed: 0, skipped: 1 });
+      expect(h.stopAccount).not.toHaveBeenCalled();
+      expect(db.get(key)?.removedAt).toBeNull();
+    };
+    try {
+      await checkBusy();
+      occupied = false;
+      const use = acquireAccountUse(db, key);
+      expect(use).toBeTruthy();
+      try { await checkBusy(); } finally { use?.release(); }
+      expect(await h.accounts.dedupe()).toEqual({ removed: 1, skipped: 0 });
+      expect(db.get(key)?.removedAt).toBeTypeOf('number');
+    } finally {
+      other?.release();
+    }
+  });
+
+  it('探测结果先返回，进程退出和异步清理都结束后才能彻底清理，迟到事件不重建目录', async () => {
+    const key = { family: 'agy', id: 'abcd0012' } as const;
+    const sessionId = '11111111-2222-4333-8444-555555555555';
+    const proc = makeAutoProbeProc({ sessionId });
+    proc.kill = vi.fn(() => true);
+    const spawnProbe = vi.fn(() => proc as unknown as ChildProcess);
+    const probeStatus = vi.fn(async () => ({ email: null, quota: sampleQuota(55, Date.now()) }));
+    const h = makeHarness({ spawnProbe, probeStatus });
+    const dir = addStored(h, key.id, 1);
+    const file = path.join(dir, 'conversations', sessionId + '.db');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, 'test');
+    const db = h.store.accountDb;
+    const purge = createAccountPurge(db, { inspect: () => ({
+      running: false, loggingIn: false, shared: false, sourceBound: false, ownsDirectory: true,
+      root: agyRoot, protectedDirs: [], external: 'none',
+    }) });
+    const request = { ...key, confirm: 'purge' };
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const cleanup = vi.spyOn(accountFiles, 'retrySilently').mockImplementationOnce(async fn => {
+      await gate;
+      fn();
+    });
+    try {
+      expect(await h.accounts.refreshSnapshot(key.id, 1, new AbortController().signal)).toBe(true);
+      expect(proc.kill).toHaveBeenCalledTimes(1);
+      expect(accountUseCount(db, key, 'collection')).toBe(1);
+      expect(accountUseCount(db, key, 'operation')).toBe(0);
+      expect(() => h.accounts.startLogin({ accountId: key.id })).toThrow(/正在执行/);
+      await h.accounts.remove(key.id);
+      await expect(purge(request)).rejects.toThrow(/占用/);
+      expect(cleanup).not.toHaveBeenCalled();
+      proc.exit(0);
+      await until(() => cleanup.mock.calls.length === 1);
+      expect(fs.existsSync(file)).toBe(true);
+      await expect(purge(request)).rejects.toThrow(/占用/);
+      resume();
+      await h.accounts.waitCleanups();
+      expect(fs.existsSync(file)).toBe(false);
+      expect(accountUseCount(db, key)).toBe(0);
+      await purge(request);
+      expect(db.hasReservedId(key)).toBe(true);
+      expect(acquireAccountUse(db, key, 'collection')).toBeNull();
+      const revision = db.revision;
+      proc.stdout.write('{"id":2,"result":{}}\n');
+      expect(await h.accounts.probeDir(dir)).toEqual({ kind: 'error' });
+      expect(await h.accounts.refreshSnapshot(key.id, 1, new AbortController().signal)).toBe(false);
+      expect(spawnProbe).toHaveBeenCalledTimes(1);
+      expect(probeStatus).toHaveBeenCalledTimes(1);
+      expect(db.revision).toBe(revision);
+      expect(fs.existsSync(dir)).toBe(false);
+    } finally {
+      proc.exit(1);
+      resume();
+      await h.accounts.waitCleanups();
+      cleanup.mockRestore();
+    }
+  });
+
+  it.each([true, false])('取消探测仍等真实退出和未完成的状态读取，尚无会话 ID %s', async hang => {
+    const key = { family: 'agy', id: 'abcd0013' } as const;
+    const proc = makeAutoProbeProc({ hang });
+    proc.kill = vi.fn(() => true);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const probeStatus = vi.fn(async () => {
+      await gate;
+      return { email: null, quota: sampleQuota(55, Date.now()) };
+    });
+    const h = makeHarness({ spawnProbe: () => proc as unknown as ChildProcess, probeStatus });
+    addStored(h, key.id, 1);
+    const db = h.store.accountDb;
+    const ac = new AbortController();
+    try {
+      const p = h.accounts.refreshSnapshot(key.id, 1, ac.signal);
+      if (!hang) await until(() => probeStatus.mock.calls.length > 0);
+      ac.abort();
+      expect(await p).toBe(false);
+      expect(accountUseCount(db, key, 'collection')).toBe(1);
+      await h.accounts.remove(key.id);
+      const revision = db.revision;
+      proc.stdout.write('{"id":1,"result":{}}\n{"id":2,"result":{}}\n');
+      proc.exit(1);
+      await tick();
+      expect(accountUseCount(db, key)).toBe(hang ? 0 : 1);
+      resume();
+      await h.accounts.waitCleanups();
+      expect(accountUseCount(db, key)).toBe(0);
+      expect(probeStatus).toHaveBeenCalledTimes(hang ? 0 : 1);
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.observation).toBeUndefined();
+    } finally {
+      resume();
+      proc.exit(1);
+    }
+  });
+
+  it('存活进程读取跨停启时不再读取下一个进程，旧代次不写入', async () => {
+    const key = { family: 'agy', id: 'abcd0014' } as const;
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const probeStatus = vi.fn(async () => { await gate; return null; });
+    const h = makeHarness({ livePids: () => [11, 12], probeStatus });
+    addStored(h, key.id, 1);
+    const db = h.store.accountDb;
+    const p = h.accounts.refreshSnapshot(key.id, 1, new AbortController().signal);
+    expect(accountUseCount(db, key, 'collection')).toBe(1);
+    h.store.setAccountDisabled('agy', key.id, true);
+    h.store.setAccountDisabled('agy', key.id, false);
+    const revision = db.revision;
+    resume();
+    expect(await p).toBe(false);
+    expect(probeStatus).toHaveBeenCalledTimes(1);
+    expect(accountUseCount(db, key)).toBe(0);
+    expect(db.revision).toBe(revision);
+  });
+
   it('有存活委派进程时：list 优先直接读其 language server（不起探测进程），更新额度并触发 onChanged；90 秒内不重复刷新，超时后再刷', async () => {
     let clock = 1_000_000;
     let pct = 20;
@@ -1125,7 +1782,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     hNoAgy.accounts.dispose();
   });
 
-  it('读取失败保留旧缓存不报错；移除账号清缓存；dispose 终止进行中的探测进程', async () => {
+  it('读取失败保留旧缓存不报错；移除账号清缓存且 ID 不可复用', async () => {
     let clock = 3_000_000;
     let shouldFail = false;
     const probeStatus = vi.fn(async () => {
@@ -1137,7 +1794,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
       livePids: (id) => (id === 'acc00004' ? [8888] : []),
       probeStatus,
     });
-    addStored(h, 'acc00004', 1);
+    const dir = addStored(h, 'acc00004', 1);
 
     h.accounts.list();
     await until(() => h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent === 35);
@@ -1152,26 +1809,169 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(35);
     expect(h.changed).not.toHaveBeenCalled();
 
-    // 移除账号清空缓存（重新加回同 id 时不再有旧额度）
+    // 墓碑禁止复用 ID。直接核实旧缓存已清，换一个 ID 添加也不能继承旧额度。
+    const checkRemoval = captureRemoval(h, 'acc00004', dir);
+    expect(h.accounts['cache'].has('acc00004')).toBe(true);
     await h.accounts.remove('acc00004');
-    addStored(h, 'acc00004', 2);
+    checkRemoval();
+    expect(h.accounts['cache'].has('acc00004')).toBe(false);
+    expect(() => h.store.accountDb.write([{ op: 'add', family: 'agy', account: {
+      id: 'acc00004', label: '', dir: path.join(agyRoot, 'another1'), createdAt: 2,
+    } }])).toThrow();
+    addStored(h, 'acc00008', 2);
     expect(h.accounts.list().list[0]!.quota).toBeNull();
     h.accounts.dispose();
+  });
 
-    // dispose 杀掉挂起的探测进程
-    let hangingProc: FakeLoginProc | null = null;
-    const h2 = makeHarness({
-      livePids: () => [],
-      spawnProbe: () => {
-        hangingProc = makeAutoProbeProc({ hang: true });
-        return hangingProc as unknown as ChildProcess;
-      },
+  it('dispose 终止进行中的探测进程', async () => {
+    const hangingProc = makeAutoProbeProc({ hang: true });
+    const spawnProbe = vi.fn(() => hangingProc as unknown as ChildProcess);
+    const h = makeHarness({ livePids: () => [], spawnProbe });
+    addStored(h, 'acc00005', 1);
+    h.accounts.list();
+    await until(() => spawnProbe.mock.calls.length > 0);
+    expect(spawnProbe).toHaveBeenCalledTimes(1);
+    expect(hangingProc.killed).toBe(false);
+    h.accounts.dispose();
+    expect(hangingProc.killed).toBe(true);
+  });
+
+  it.each(['snapshot', 'live', 'probe', 'directory'])('Agy %s 采集中原址换号且代次未变，拒绝旧数据及全部副作用', async mode => {
+    let now = 100;
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const probeStatus = vi.fn(async () => {
+      await gate;
+      return { email: 'first@example.com', quota: sampleQuota(47, now) };
     });
-    addStored(h2, 'acc00005', 1);
-    h2.accounts.list();
-    await until(() => hangingProc !== null);
-    h2.accounts.dispose();
-    expect(hangingProc!.killed).toBe(true);
+    const h = makeHarness({
+      now: () => now, livePids: () => mode === 'probe' ? [] : [11],
+      spawnProbe: () => makeAutoProbeProc() as unknown as ChildProcess, probeStatus,
+    });
+    const key = { family: 'agy', id: 'guard001' } as const;
+    const db = h.store.accountDb;
+    const dir = addStored(h, key.id, 1, { token: tokenJson('first@example.com'), identityHash: hashOf('first@example.com') });
+    const file = path.join(dir, 'antigravity-oauth-token');
+    const fixed = new Date(1_700_000_000_000);
+    fs.utimesSync(file, fixed, fixed);
+    expect(readTokenEmail(dir)).toBe('first@example.com');
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: now, login: { status: 'loggedIn' }, email: 'first@example.com', quota: sampleQuota(10, now),
+    } }]);
+    const before = db.get(key);
+    const revision = db.revision;
+    const current = h.accounts.captureAccount(key.id);
+    const record = vi.spyOn(agyLedger, 'recordAgyQuotaSnapshot');
+    const note = vi.spyOn(delegateQuota, 'noteAgyQuota');
+    now++;
+    const pending = mode === 'directory' ? h.accounts.probeDir(dir)
+      : mode === 'live' ? h.accounts.refreshFromLiveProc(key.id, 11)
+      : h.accounts.refreshSnapshot(key.id, 1, new AbortController().signal);
+    try {
+      await until(() => probeStatus.mock.calls.length === 1);
+      expect(current()).toBe(true);
+      // 大小、修改时间均不变，不能从邮箱缓存判定还是同一人。
+      fs.writeFileSync(file, tokenJson('other@example.com'));
+      fs.utimesSync(file, fixed, fixed);
+      expect(current()).toBe(false);
+      expect(h.accounts.captureAccount(key.id)()).toBe(false);
+      resume();
+      const result = await pending;
+      if (mode === 'directory') expect(result).toEqual({ kind: 'error' });
+      else if (mode !== 'live') expect(result).toBe(false);
+      await h.accounts.waitCleanups();
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)).toEqual(before);
+      expect(h.accounts.list({ probe: false }).list[0]?.quota).toBeNull();
+      expect(h.changed).not.toHaveBeenCalled();
+      expect(accountUseCount(db, key)).toBe(0);
+      expect(record).not.toHaveBeenCalled();
+      expect(note).not.toHaveBeenCalled();
+    } finally {
+      resume();
+      await pending;
+      record.mockRestore();
+      note.mockRestore();
+    }
+  });
+
+  it('一次性探测回读时凭据仅失败一次，外层也不能更新时间或写入失败观测', async () => {
+    const key = { family: 'agy', id: 'guard004' } as const;
+    const probeStatus = vi.fn(async () => {
+      read.mockImplementationOnce(() => { throw new Error('synthetic read error'); });
+      return { email: null, quota: sampleQuota(55, Date.now()) };
+    });
+    const h = makeHarness({ spawnProbe: () => makeAutoProbeProc() as unknown as ChildProcess, probeStatus });
+    addStored(h, key.id, 1, { token: tokenJson('first@example.com') });
+    const db = h.store.accountDb;
+    const revision = db.revision;
+    const read = vi.spyOn(fs, 'readFileSync');
+    try {
+      expect(await h.accounts.refreshSnapshot(key.id, 1, new AbortController().signal)).toBe(false);
+      expect(probeStatus).toHaveBeenCalledTimes(1);
+      expect(h.accounts.captureAccount(key.id)()).toBe(true);
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.observation).toBeUndefined();
+      expect(h.changed).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      await h.accounts.waitCleanups();
+    }
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it.each(['已知', '未知'])('Agy 首次采集的本地身份%s，完成时才出现的另一邮箱不能接收样本', async mode => {
+    const key = { family: 'agy', id: 'guard003' } as const;
+    const probeStatus = vi.fn(async () => ({ email: null, quota: sampleQuota(51, Date.now()) }));
+    const h = makeHarness({ livePids: () => [11], probeStatus });
+    const dir = addStored(h, key.id, 1, { token: tokenJson(mode === '已知' ? 'first@example.com' : null) });
+    const db = h.store.accountDb;
+    const revision = db.revision;
+    const current = h.accounts.captureAccount(key.id);
+    expect(current()).toBe(true);
+    const pending = h.accounts.refreshFromLiveProc(key.id, 11);
+    expect(probeStatus).toHaveBeenCalledTimes(1);
+    fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), tokenJson('other@example.com'));
+    await pending;
+    expect(current()).toBe(false);
+    expect(h.accounts.captureAccount(key.id)()).toBe(true);
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)?.observation).toBeUndefined();
+    expect(h.accounts.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect(h.changed).not.toHaveBeenCalled();
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it.each(['关库', '关停'])('Agy 任务只接受原身份与原代次，兼容无邮箱，短期读失败、停用、%s均失效', mode => {
+    const h = makeHarness();
+    const key = { family: 'agy', id: 'guard002' } as const;
+    const dir = addStored(h, key.id, 1);
+    const file = path.join(dir, 'antigravity-oauth-token');
+    const unknown = h.accounts.captureAccount(key.id);
+    expect(unknown()).toBe(true);
+    fs.writeFileSync(file, tokenJson('first@example.com'));
+    expect(unknown()).toBe(false);
+    const first = h.accounts.captureAccount(key.id);
+    fs.writeFileSync(file, tokenJson('FIRST@example.com', 'rotated'));
+    expect(first()).toBe(true);
+    fs.writeFileSync(file, '{');
+    expect(first()).toBe(false);
+    const broken = h.accounts.captureAccount(key.id);
+    fs.writeFileSync(file, tokenJson('first@example.com'));
+    expect(broken()).toBe(false);
+    expect(first()).toBe(false);
+    const valid = h.accounts.captureAccount(key.id);
+    expect(valid()).toBe(true);
+    h.store.setAccountDisabled(key.family, key.id, true);
+    expect(h.accounts.captureAccount(key.id)()).toBe(false);
+    h.store.setAccountDisabled(key.family, key.id, false);
+    expect(valid()).toBe(false);
+    const after = h.accounts.captureAccount(key.id);
+    expect(after()).toBe(true);
+    if (mode === '关库') h.store.closeAccounts();
+    else h.accounts.dispose();
+    expect(after()).toBe(false);
+    expect(h.accounts.captureAccount(key.id)()).toBe(false);
   });
 
   it('refreshFromLiveProc：进程刚就绪端口未写出时短延迟重试成功，委派结束时无视 90s TTL 立即刷新', async () => {

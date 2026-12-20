@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type SubagentConfig } from '@cosyee/shared';
+import { accountUseCount } from './accounts/account-purge.js';
 import { findClaude } from './claude/bin.js';
 import { Manager } from './claude/manager.js';
 import { Runner } from './claude/runner.js';
@@ -535,6 +536,8 @@ process.stdin.on('end', () => {
         body: JSON.stringify({ id: accId }),
       });
       expect(setSubResp.status).toBe(200);
+      const routeAccountId = srv.store.state.delegateDefaultAccounts.api;
+      expect(routeAccountId).toBe(accId);
 
       // 主代理无任何会话，直接用 server 内部的 claudeBackend 启动一个委派进程
       const claudeBackend = (srv.manager as any).delegateBackends.claude as ClaudeBackend;
@@ -542,6 +545,7 @@ process.stdin.on('end', () => {
       let started = false;
       const runP = claudeBackend.run({
         cwd: srvDir,
+        routeAccountId,
         prompt: 'wait',
         signal: ac.signal,
         onSession: () => { started = true; },
@@ -549,6 +553,8 @@ process.stdin.on('end', () => {
       for (let i = 0; i < 100 && !started; i++) await new Promise((r) => setTimeout(r, 20));
       expect(started).toBe(true);
       expect(claudeBackend.runningCount(accId)).toBe(1);
+      const operationCount = () => accountUseCount(srv.store.accountDb, { family: 'claude', id: accId }, 'operation');
+      expect(operationCount()).toBeGreaterThan(0);
 
       // 运行中尝试删除账号 -> 必须返回 409 拒绝
       const delBusy = await fetch(`${base}/api/accounts/remove`, {
@@ -566,10 +572,11 @@ process.stdin.on('end', () => {
       });
       expect(editBusy.status).toBe(409);
 
-      // 停止委派子进程后，runningCount 归零，允许删除账号
+      // 取消先结束逻辑运行，子进程 close 后才释放账号占用。
       ac.abort();
       await expect(runP).rejects.toThrow('已取消');
       expect(claudeBackend.runningCount(accId)).toBe(0);
+      await vi.waitFor(() => expect(operationCount()).toBe(0));
 
       const delOk = await fetch(`${base}/api/accounts/remove`, {
         method: 'POST',

@@ -5,7 +5,6 @@
 // - 上游 401 时重读凭据（CLI 可能刚刷新过）再试一次
 // - token 只在内存里用，日志和错误文案都不带
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { sanitizeKiroError } from '../kiro/sanitize.js';
 import {
   AnthropicMessageCollector,
   AnthropicRequestError,
@@ -16,7 +15,7 @@ import {
   toNative,
   type FailureInfo,
 } from './anthropic.js';
-import { ensureFresh, type GatewayCredential } from './credentials.js';
+import { createRefresh, ensureFresh, type GatewayCredential } from './credentials.js';
 import type { GatewayKeyStore } from './keys.js';
 import { fetchCodeBuddyCatalog } from './native/codebuddy/catalog.js';
 import { createCodeBuddyClient } from './native/codebuddy/client.js';
@@ -42,6 +41,8 @@ export interface CodeBuddyGatewayDeps {
   listAccounts(): GatewayAccount[];
   /** true 已登录、false 已退出、null 不确定（照常尝试） */
   loggedIn(id: string): boolean | null;
+  /** 核对来源绑定，独立于令牌是否过期。uid 仅用于核对刚取得的凭据。 */
+  verifySource?(id: string, uid?: string): boolean;
   /** 主代理账号的内部 key → 绑定的 CodeBuddy 账号 id；不认识返回 null */
   resolveMainKey(key: string): string | null;
   shareKey: GatewayKeyStore;
@@ -128,8 +129,18 @@ export class CodeBuddyGateway {
     (this.deps.log ?? ((l: string) => console.warn(l)))(`[codebuddy-gateway] ${line}`);
   }
 
-  private credential(dir: string, signal: AbortSignal): Promise<GatewayCredential> {
-    return this.deps.credential ? this.deps.credential(dir, signal) : ensureFresh(dir, signal);
+  private credential(dir: string, signal: AbortSignal, valid: () => boolean): Promise<GatewayCredential> {
+    if (this.deps.credential) return this.deps.credential(dir, signal);
+    if (!this.deps.verifySource) return ensureFresh(dir, signal);
+    // ensureFresh 等目录锁后会重读文件。刷新请求发出前、写回前都要确认仍是原来源。
+    return ensureFresh(dir, signal, {
+      refresh: async (access, refresh, abort) => {
+        if (!valid()) throw new Error('CodeBuddy 账号已变化');
+        const next = await createRefresh()(access, refresh, abort);
+        if (!valid()) throw new Error('CodeBuddy 账号已变化');
+        return next;
+      },
+    });
   }
 
   /** 当前可用的模型目录（没刷新到网络目录时用内置目录） */
@@ -167,9 +178,21 @@ export class CodeBuddyGateway {
     return true;
   }
 
+  private verified(id: string, uid?: string): boolean {
+    if (!this.deps.verifySource) return true;
+    try {
+      return this.deps.verifySource(id, uid) === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** 尝试顺序：绑定账号优先，然后其它已登录账号；额度用尽的排到最后 */
   candidates(caller: Caller): GatewayAccount[] {
-    const all = this.deps.listAccounts().filter((a) => this.deps.loggedIn(a.id) !== false);
+    if (caller.kind === 'main' && !this.verified(caller.accountId)) return [];
+    const listed = this.deps.listAccounts();
+    if (caller.kind === 'main' && !listed.some((a) => a.id === caller.accountId)) return [];
+    const all = listed.filter((a) => this.deps.loggedIn(a.id) !== false);
     const bound = caller.kind === 'main' ? all.filter((a) => a.id === caller.accountId) : [];
     const rest = all.filter((a) => !bound.includes(a));
     const ordered = [...bound, ...rest];
@@ -219,8 +242,8 @@ export class CodeBuddyGateway {
         return;
       }
       if (e instanceof AnthropicRequestError) return sendError(res, e.status, e.status === 413 ? 'request_too_large' : 'invalid_request_error', e.message);
-      this.log(`请求失败：${sanitizeKiroError(e)}`);
-      return sendError(res, 500, 'api_error', `CodeBuddy 网关内部错误：${sanitizeKiroError(e)}`);
+      this.log('请求失败');
+      return sendError(res, 500, 'api_error', 'CodeBuddy 网关请求失败，请检查账号状态后重试');
     }
   }
 
@@ -255,9 +278,29 @@ export class CodeBuddyGateway {
 
     try {
       const accounts = this.candidates(caller);
+      const bound = caller.kind === 'main' ? caller.accountId : null;
+      const rejectSource = () => sendError(res, 500, 'api_error', 'CodeBuddy 绑定账号不可用，请检查账号或重新登录');
+      if (bound && !accounts.length) return rejectSource();
+      // 取凭据可能等待刷新。第一次、认证重试和备用账号都要在等待前后核对主绑定。
+      const check = (id: string, cred?: GatewayCredential) => {
+        const uid = cred?.kind === 'ok' ? cred.uid : undefined;
+        if (bound && id !== bound && !this.verified(bound)) return 'reject';
+        if ((cred?.kind !== 'ok' || uid?.trim()) && this.verified(id, uid)) return 'ok';
+        return id === bound ? 'reject' : 'skip';
+      };
       let last: FailureInfo | null = null;
       for (const account of accounts) {
-        let cred = await this.credential(account.dir, abort.signal);
+        // 排首位的绑定账号在 candidates 同步入口已核对。
+        if (account.id !== bound || account !== accounts[0]) {
+          const before = check(account.id);
+          if (before === 'reject') return rejectSource();
+          if (before === 'skip') continue;
+        }
+        const read = () => this.credential(account.dir, abort.signal, () => check(account.id) === 'ok');
+        let cred = await read();
+        const after = check(account.id, cred);
+        if (after === 'reject') return rejectSource();
+        if (after === 'skip') continue;
         if (cred.kind !== 'ok') {
           last = {
             message:
@@ -291,7 +334,13 @@ export class CodeBuddyGateway {
           }
           if (f.category === 'auth' && authRetry === 0) {
             // CLI 可能刚刷新过：重读一次，token 变了就同一账号再试
-            const again = await this.credential(account.dir, abort.signal);
+            const retry = check(account.id);
+            if (retry === 'reject') return rejectSource();
+            if (retry === 'skip') break;
+            const again = await read();
+            const verified = check(account.id, again);
+            if (verified === 'reject') return rejectSource();
+            if (verified === 'skip') break;
             if (again.kind === 'ok' && again.access !== cred.access) {
               cred = again;
               continue;
@@ -301,7 +350,7 @@ export class CodeBuddyGateway {
         }
         if (last?.category === 'quota') {
           this.markExhausted(account.id);
-          this.log(`账号 ${account.label ?? account.id} 额度用尽，换下一个`);
+          this.log('账号额度用尽，换下一个');
           continue;
         }
         if (last?.category === 'auth') continue;

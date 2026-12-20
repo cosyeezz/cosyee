@@ -41,7 +41,10 @@ afterEach(async () => {
   for (const acc of accounts.splice(0)) {
     try { acc.dispose(); } catch { /* ignore */ }
   }
-  await Promise.all(stores.splice(0).map((s) => s.idle()));
+  for (const store of stores.splice(0)) {
+    await store.idle();
+    store.closeAccounts();
+  }
   for (let i = 0; i < 5; i++) {
     try {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -85,6 +88,22 @@ async function waitLogin(acc: PiAccounts): Promise<AccountLogin> {
 }
 
 describe('PiAccounts：自定义接口能力与模型范围', () => {
+  it('重登数据库提交失败时同时恢复凭据、模型和能力目录，不改变账号代次', async () => {
+    const { acc, store } = setup({ fetchModels: async () => [{ id: 'm1', levels: ['low', 'high'], defaultEffort: 'high' }] });
+    acc.startLogin({ method: 'custom', baseUrl: 'https://gw.example.com/v1', apiKey: 'mock-old' });
+    expect((await waitLogin(acc)).status).toBe('done');
+    const { id, dir } = store.state.piAccounts.list[0]!;
+    const files = () => ['auth.json', 'models.json', PI_CAPABILITIES_FILE].map(name => fs.readFileSync(path.join(dir, name)));
+    const before = files();
+    const write = vi.spyOn(store.accountDb, 'write').mockImplementationOnce(() => { throw new Error('mock commit'); });
+    acc.startLogin({ method: 'custom', accountId: id, apiKey: 'mock-new', models: 'changed' });
+    expect(await waitLogin(acc)).toMatchObject({ status: 'failed', error: '更新登录凭据失败' });
+    expect(write).toHaveBeenCalledOnce();
+    expect(files()).toEqual(before);
+    expect(acc.accountFor(id)).toMatchObject({ id, dir, generation: 1 });
+    expect(readPiCapabilities(dir).m1?.defaultEffort).toBe('high');
+  });
+
   it('新账号：默认走同源 /models?client_version=1，写入能力且不把 ultra 冒充原生', async () => {
     const capabilityBody = {
       models: [
@@ -122,8 +141,9 @@ describe('PiAccounts：自定义接口能力与模型范围', () => {
     }
 
     const stored = store.state.piAccounts.list[0]!;
-    expect(stored).toMatchObject({ provider: PI_CUSTOM_PROVIDER, baseUrl: 'https://gw.example.com/v1', authType: 'custom' });
+    expect(stored).toMatchObject({ provider: PI_CUSTOM_PROVIDER, baseUrl: 'https://gw.example.com', authType: 'custom' });
     const raw = JSON.parse(fs.readFileSync(path.join(stored.dir, 'models.json'), 'utf8'));
+    expect(raw.providers[PI_CUSTOM_PROVIDER].baseUrl).toBe('https://gw.example.com/v1');
     const models = raw.providers[PI_CUSTOM_PROVIDER].models;
     expect(models.map((m: any) => m.id)).toEqual(['m1', 'm2']);
     expect(models[0]).toMatchObject({ id: 'm1', reasoning: true });
@@ -206,7 +226,8 @@ describe('PiAccounts：自定义接口能力与模型范围', () => {
     acc.startLogin({ method: 'custom', accountId: first.id, apiKey: 'sk-new' });
     expect((await waitLogin(acc)).status).toBe('done');
     expect(store.state.piAccounts.list).toHaveLength(1);
-    expect(store.state.piAccounts.list[0]!.baseUrl).toBe('https://gw.example.com/v1');
+    expect(store.state.piAccounts.list[0]!.baseUrl).toBe('https://gw.example.com');
+    expect(JSON.parse(fs.readFileSync(path.join(first.dir, 'models.json'), 'utf8')).providers[PI_CUSTOM_PROVIDER].baseUrl).toBe('https://gw.example.com/v1');
     let models = JSON.parse(fs.readFileSync(modelsPath, 'utf8')).providers[PI_CUSTOM_PROVIDER].models;
     expect(models.map((m: any) => m.id)).toEqual(['m1', 'm2', 'm3']);
     expect(models[0]).toMatchObject({ id: 'm1', customKeep: 'k1', reasoning: true });

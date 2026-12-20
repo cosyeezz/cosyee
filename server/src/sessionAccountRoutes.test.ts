@@ -7,16 +7,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import {
   BUILTIN_PRICES,
+  type KiroBalance,
   type ServerMsg,
   type SessionConfig,
   type UsageInfo,
 } from '@cosyee/shared';
+import { AccountService } from './accounts/account-service.js';
+import { Scheduler } from './scheduler/engine.js';
+import { setActiveConfigDir } from './paths.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { writeApiConfig } from './accounts/api-config.js';
 import { AccountSwitchLog } from './accounts/switchLog.js';
 import { Manager, type AccountSwitchEvent, type Client } from './claude/manager.js';
 import type { RunnerStopInfo } from './claude/runner.js';
-import { createHandler, type HttpDeps } from './http.js';
+import { createHandler, type HttpDeps, type KiroBalanceSource } from './http.js';
 import { buildAccountUsageSegments, createLedger } from './ledger/service.js';
 import type { LedgerRequest } from './ledger/sink.js';
 import { Pins } from './pins.js';
@@ -27,21 +31,72 @@ import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { Trash } from './trash.js';
 import { UsageProvider } from './usage.js';
-import { StateStore, Workspaces } from './workspaces.js';
+import { HttpError, StateStore, Workspaces } from './workspaces.js';
 
 const temps: string[] = [];
-const savedEnvs: Array<Record<string, string | undefined>> = [];
+const stores: StateStore[] = [];
+const sessionStores: Sessions[] = [];
+const disposables: (Pins | Accounts)[] = [];
+let snapshots: AccountService | undefined;
+let scheduler: Scheduler | undefined;
 
-function mkTmp(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  temps.push(dir);
-  return dir;
+function makeSnapshots(store: StateStore) {
+  scheduler = new Scheduler(); // 只用提交订阅与真实索引，不启动采集或调度。
+  const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
+  const state = { installed: true, duplicates: 0, login: null };
+  snapshots = new AccountService({
+    db: store.accountDb, scheduler,
+    sources: {
+      claude: { isLoggingIn: () => false, observeStatus: async () => false },
+      agy: source, codex: source, pi: source, dsh: source, codebuddy: source,
+    },
+    families: () => ({ claude: state, agy: state, codex: state, pi: state, dsh: state,
+      codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } }),
+    running: () => 0, occupied: () => false, broadcast: () => {},
+    usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'retry',
+  });
+  return snapshots;
 }
 
-function saveEnv(keys: string[]): void {
-  const snap: Record<string, string | undefined> = {};
-  for (const k of keys) snap[k] = process.env[k];
-  savedEnvs.push(snap);
+async function openStore(tmp: string) {
+  const store = new StateStore(path.join(tmp, 'state.json'));
+  stores.push(store);
+  await store.load();
+  return store;
+}
+
+async function fixture(prefix: string) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  temps.push(tmp);
+  const claudeDir = path.join(tmp, 'claude');
+  for (const key of [
+    'HOME', 'USERPROFILE', 'COSYEE_HOME', 'CODEX_HOME', 'DSH_HOME', 'PI_CODING_AGENT_DIR',
+    'APPDATA', 'LOCALAPPDATA', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'AGY_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME',
+    'CODEBUDDY_HOME', 'CODEBUDDY_CONFIG_DIR', 'KIRO_HOME', 'KIRO_CLI_HOME', 'PI_HOME',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+    'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_AGY_ACCOUNTS_DIR', 'COSYEE_CODEX_ACCOUNTS_DIR',
+    'COSYEE_CODEBUDDY_ACCOUNTS_DIR', 'COSYEE_DSH_ACCOUNTS_DIR', 'COSYEE_PI_ACCOUNTS_DIR', 'COSYEE_KIROCLI_DIR',
+  ]) vi.stubEnv(key, path.join(tmp, key));
+  vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', path.join(tmp, 'accounts'));
+  // 先完成新装，再写模拟凭据；非空账号根目录不能当作新装。
+  const store = await openStore(tmp);
+  const dots = new DotState(store);
+  const sessions = new Sessions(dots);
+  sessionStores.push(sessions);
+  return { tmp, claudeDir, store, dots, sessions };
+}
+
+function makePins(store: StateStore) {
+  const pins = new Pins(store);
+  disposables.push(pins);
+  return pins;
+}
+
+function makeAccounts(store: StateStore) {
+  const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+  disposables.push(accounts);
+  return accounts;
 }
 
 function writeCreds(dir: string, token = 'tok'): void {
@@ -97,27 +152,25 @@ async function startTestHttp(deps: HttpDeps): Promise<{ base: string; close: () 
   };
 }
 
-afterEach(() => {
-  while (savedEnvs.length) {
-    const snap = savedEnvs.pop()!;
-    for (const [k, v] of Object.entries(snap)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
+afterEach(async () => {
+  snapshots?.stop();
+  snapshots = undefined;
+  await scheduler?.shutdown();
+  scheduler = undefined;
+  setActiveConfigDir(null);
+  vi.restoreAllMocks();
+  for (const item of disposables.splice(0)) item.dispose();
+  for (const sessions of sessionStores.splice(0)) sessions.titles.close();
+  for (const store of stores.splice(0)) {
+    try { await store.idle(); } finally { store.closeAccounts(); }
   }
-  while (temps.length) {
-    const d = temps.pop()!;
-    try {
-      fs.rmSync(d, { recursive: true, force: true });
-    } catch { /* ignore */ }
-  }
+  vi.unstubAllEnvs();
+  for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 
 describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota / by-account', () => {
   it('覆盖 400 / 404 / 200（同账号） / 202（异步切号） / 409（并发冲突）与取消、强停，旧模式 / unpin / force-switch 路由已删', async () => {
-    const tmp = mkTmp('cosyee-acc-http-');
-    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
-    const claudeDir = path.join(tmp, 'claude');
+    const { tmp, claudeDir, store, dots, sessions } = await fixture('cosyee-acc-http-');
     const accA = path.join(tmp, 'accounts', 'acca');
     const accNoLogin = path.join(tmp, 'accounts', 'nologin1');
     const cwd = path.join(tmp, 'proj');
@@ -125,32 +178,23 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     fs.mkdirSync(accNoLogin, { recursive: true });
     writeCreds(claudeDir, 'tok-default');
     writeCreds(accA, 'tok-a');
-    process.env.CLAUDE_CONFIG_DIR = claudeDir;
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
 
     const sid = '11111111-1111-4111-8111-111111111111';
     writeSessionJsonl(claudeDir, cwd, sid);
 
-    const stateFile = path.join(tmp, 'state.json');
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        accounts: {
-          list: [
-            { id: 'acca', label: 'A', dir: accA, createdAt: 1 },
-            { id: 'nologin1', label: 'NoLogin', dir: accNoLogin, createdAt: 2 },
-          ],
-          active: null,
-          sessions: {},
-        },
-      }),
-    );
-
-    const store = new StateStore(stateFile);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    store.accountDb.write([
+      { op: 'add', family: 'claude', account: { id: 'acca', label: 'A', dir: accA, createdAt: 1 } },
+      { op: 'add', family: 'claude', account: { id: 'nologin1', label: 'NoLogin', dir: accNoLogin, createdAt: 2 } },
+      { op: 'add', family: 'codex', account: { id: 'acca', label: 'Codex A', dir: path.join(tmp, 'codex', 'acca'), createdAt: 3 } },
+    ]);
+    for (const id of [DEFAULT_ID, 'acca', 'nologin1']) {
+      const key = { family: 'claude' as const, id };
+      store.accountDb.write([{ op: 'observe', key, generation: store.accountDb.get(key)!.generation,
+        value: { at: Date.now(), login: { status: id === 'nologin1' ? 'loggedOut' : 'loggedIn' } } }]);
+    }
+    const accountSnapshots = makeSnapshots(store);
     const workspaces = new Workspaces(store);
-    const pins = new Pins(store);
+    const pins = makePins(store);
     const trash = new Trash(store, dots, pins);
     const previews = new Previews();
     const switchLog = new AccountSwitchLog(tmp);
@@ -188,12 +232,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     });
     vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
 
-    accounts = new Accounts({
-      store,
-      running: () => 0,
-      stop: async () => {},
-      onChanged: () => {},
-    });
+    accounts = makeAccounts(store);
 
     const { base, close } = await startTestHttp({
       port: () => 0,
@@ -202,6 +241,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       workspaces,
       sessions,
       manager,
+      accountSnapshots,
       account: { get: async () => null },
       accounts,
       usage: { get: async () => null },
@@ -301,7 +341,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       expect(accounts.boundAccount(sid)).toBe('acca');
 
       // GET /api/account-usage：返回 running / boundSessions / isDefault / nextDefault / delegateDefault
-      store.setDelegateDefaultAccount('claude', DEFAULT_ID);
+      store.accountDb.write([{ op: 'delegate', group: 'claude', id: DEFAULT_ID }]);
       const usageRes = await fetch(`${base}/api/account-usage?family=claude&id=${DEFAULT_ID}`);
       expect(usageRes.status).toBe(200);
       expect(await usageRes.json()).toEqual({
@@ -318,6 +358,26 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
         isDefault: false,
         delegateDefault: [],
       });
+      // 软删除账号不应抹掉显式绑定，回收站只影响计数，恢复后重新计入。
+      const usageOf = async (family: string) => {
+        const response = await fetch(`${base}/api/account-usage?family=${family}&id=acca`);
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(accountSnapshots.ledgerName({ family: 'claude', id: 'acca' })).toBe('A');
+      expect(accountSnapshots.ledgerName({ family: 'codex', id: 'acca' })).toBe('Codex A');
+      expect((await usageOf('codex')).boundSessions).toBe(0);
+      await accounts.remove('acca');
+      expect(store.accountDb.get({ family: 'claude', id: 'acca' })?.removedAt).toBeGreaterThan(0);
+      expect(accountSnapshots.ledgerName({ family: 'claude', id: 'acca' })).toBe('A');
+      expect(accountSnapshots.ledgerName({ family: 'codex', id: 'acca' })).toBe('Codex A');
+      expect(await usageOf('claude')).toEqual(accaUsage);
+      expect(trash.softDelete(sid, cwd, 'test')).toEqual([sid]);
+      expect(accounts.boundAccount(sid)).toBe('acca');
+      expect((await usageOf('claude')).boundSessions).toBe(0);
+      trash.restore(sid);
+      expect(accounts.boundAccount(sid)).toBe('acca');
+      expect(await usageOf('claude')).toEqual(accaUsage);
       // 非法 family / 缺参数 400
       expect((await fetch(`${base}/api/account-usage?family=bad&id=acca`)).status).toBe(400);
       expect((await fetch(`${base}/api/account-usage?family=claude`)).status).toBe(400);
@@ -327,30 +387,17 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
   });
 
   it('wait: true 等切换完成再返回 200，失败按错误码返回', async () => {
-    const tmp = mkTmp('cosyee-acc-wait-');
-    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
-    const claudeDir = path.join(tmp, 'claude');
+    const { tmp, claudeDir, store, dots, sessions } = await fixture('cosyee-acc-wait-');
     const accA = path.join(tmp, 'accounts', 'acca');
     const cwd = path.join(tmp, 'proj');
     fs.mkdirSync(cwd, { recursive: true });
     writeCreds(claudeDir, 'tok-default');
     writeCreds(accA, 'tok-a');
-    process.env.CLAUDE_CONFIG_DIR = claudeDir;
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
     const sid = '11111111-1111-4111-8111-111111111111';
     writeSessionJsonl(claudeDir, cwd, sid);
-    const stateFile = path.join(tmp, 'state.json');
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        accounts: { list: [{ id: 'acca', label: 'A', dir: accA, createdAt: 1 }], active: null, sessions: {} },
-      }),
-    );
-    const store = new StateStore(stateFile);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const pins = new Pins(store);
-    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'acca', label: 'A', dir: accA, createdAt: 1 } }]);
+    const pins = makePins(store);
+    const accounts = makeAccounts(store);
     const manager = new Manager({
       dots,
       sessions,
@@ -414,9 +461,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
   });
 
   it('GET /api/accounts/quota：汇总各账号额度、命中缓存且 API/未登录账号为 null', async () => {
-    const tmp = mkTmp('cosyee-quota-http-');
-    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
-    const claudeDir = path.join(tmp, 'claude');
+    const { tmp, claudeDir, store, dots, sessions } = await fixture('cosyee-quota-http-');
     const accSub = path.join(tmp, 'accounts', 'sub1');
     const accApi = path.join(tmp, 'accounts', 'api1');
     const accOff = path.join(tmp, 'accounts', 'off1');
@@ -425,34 +470,18 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     fs.mkdirSync(accApi, { recursive: true });
     writeApiConfig(accApi, { baseUrl: 'https://api.example.com', apiKey: 'sk-test', authType: 'apiKey' });
     fs.mkdirSync(accOff, { recursive: true });
-    process.env.CLAUDE_CONFIG_DIR = claudeDir;
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
-
-    const stateFile = path.join(tmp, 'state.json');
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        accounts: {
-          list: [
-            { id: 'sub1', label: 'Sub', dir: accSub, createdAt: 1 },
-            { id: 'api1', label: 'Api', dir: accApi, createdAt: 2 },
-            { id: 'off1', label: 'Off', dir: accOff, createdAt: 3 },
-          ],
-          active: null,
-          sessions: {},
-        },
-      }),
-    );
-
-    const store = new StateStore(stateFile);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    store.accountDb.write([
+      { op: 'add', family: 'claude', account: { id: 'sub1', label: 'Sub', dir: accSub, createdAt: 1 } },
+      { op: 'add', family: 'claude', account: { id: 'api1', label: 'Api', dir: accApi, createdAt: 2 },
+        api: { kind: 'api', authType: 'apiKey', origin: 'https://api.example.com' } },
+      { op: 'add', family: 'claude', account: { id: 'off1', label: 'Off', dir: accOff, createdAt: 3 } },
+    ]);
     const workspaces = new Workspaces(store);
-    const pins = new Pins(store);
+    const pins = makePins(store);
     const trash = new Trash(store, dots, pins);
     const previews = new Previews();
     const manager = new Manager({ dots, sessions, pins });
-    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    const accounts = makeAccounts(store);
 
     const fetchCount: Record<string, number> = {};
     const providers = new Map<string, UsageProvider>();
@@ -510,13 +539,9 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
   });
 
   it('GET /api/sessions/:id/usage/by-account：按 ledger 与 switchLog 连续分段并计算 tokens 与 cost', async () => {
-    const tmp = mkTmp('cosyee-byacc-http-');
-    const stateFile = path.join(tmp, 'state.json');
-    const store = new StateStore(stateFile);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const { tmp, store, dots, sessions } = await fixture('cosyee-byacc-http-');
     const workspaces = new Workspaces(store);
-    const pins = new Pins(store);
+    const pins = makePins(store);
     const trash = new Trash(store, dots, pins);
     const previews = new Previews();
     const switchLog = new AccountSwitchLog(tmp);
@@ -631,15 +656,12 @@ describe('GET /api/accounts/quota：Kiro / CodeBuddy / 订阅 / API 各类账号
   async function startQuota(opts: {
     list: StubAcc[];
     apiIds?: string[];
-    kiro?: { cachedBalance: (id: string) => unknown; balance: (id: string) => Promise<unknown> };
+    kiro?: KiroBalanceSource;
     codebuddyList?: (o: { refresh?: boolean }) => { list: unknown[] };
     usageGet?: (refresh: boolean, session: string | null, accountId: string | null) => Promise<UsageInfo | null>;
   }) {
-    const tmp = mkTmp('cosyee-quota-kinds-');
-    const store = new StateStore(path.join(tmp, 'state.json'));
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const pins = new Pins(store);
+    const { store, dots, sessions } = await fixture('cosyee-quota-kinds-');
+    const pins = makePins(store);
     const manager = new Manager({ dots, sessions, pins });
     const accounts = {
       list: () => ({ list: opts.list }),
@@ -700,6 +722,115 @@ describe('GET /api/accounts/quota：Kiro / CodeBuddy / 订阅 / API 各类账号
       expect(q2['k-cached']?.limits[0]).toMatchObject({ percent: 100 });
       // refresh 时 balance 失败回落缓存（k-err 无缓存仍为 null）
       expect(q2['k-err']).toBeNull();
+    } finally {
+      await close();
+    }
+  });
+
+  it('Kiro：额度沿用当前记录的采集时间，缓存未命中或强刷后再核实，失败不回读历史', async () => {
+    const id = 'kiro-current';
+    const old = { subscription: 'Pro', used: 12, limit: 100, resetsAt: FUTURE };
+    const fresh = { ...old, used: 40 };
+    const fetchedAt = Date.now() - 120_000;
+    const cachedBalance = vi.fn(() => old);
+    let current: { value: typeof old; fetchedAt: number } | null = { value: old, fetchedAt };
+    const currentBalance = vi.fn((_id: string) => current);
+    const balance = vi.fn(async (_id: string) => {
+      current = { value: fresh, fetchedAt: fetchedAt + 1000 };
+      return fresh;
+    });
+    const { base, close } = await startQuota({
+      list: [{ id, loggedIn: true, kiro: {} }, { id: 'other', loggedIn: false, kiro: {} }],
+      kiro: { currentBalance, cachedBalance, balance },
+    });
+    try {
+      expect((await getQuota(base))[id]).toMatchObject({ at: fetchedAt, limits: [{ percent: 12 }] });
+      expect(balance).not.toHaveBeenCalled();
+      current = null;
+      expect((await getQuota(base))[id]).toMatchObject({ at: fetchedAt + 1000, limits: [{ percent: 40 }] });
+      expect(balance.mock.calls).toEqual([[id]]);
+      balance.mockRejectedValueOnce(new HttpError(502, 'synthetic-upstream'));
+      expect((await getQuota(base, true))[id]).toBeNull();
+      balance.mockImplementationOnce(async () => {
+        current = null; // 请求完成前代理已停，查询返回值不能代替当前记录。
+        return fresh;
+      });
+      expect((await getQuota(base, true))[id]).toBeNull();
+      expect(balance.mock.calls).toEqual([[id], [id], [id]]);
+      expect(currentBalance.mock.calls).toEqual([[id], [id], [id], [id]]);
+      expect(cachedBalance).not.toHaveBeenCalled();
+    } finally {
+      await close();
+    }
+  });
+
+  it('Kiro：cached=1 仅返回同代同轮有效余额，停机、失败、超时和已重置都返回 null', async () => {
+    const id = 'kiro-current';
+    const value: KiroBalance = { subscription: 'Pro', used: 10, limit: 100, resetsAt: null };
+    const cachedBalance = vi.fn(() => value);
+    const balance = vi.fn(async (_id: string) => value);
+    const now = Date.now();
+    const state = { ready: true, generation: 1, epoch: 1, failed: false };
+    const currentBalance = vi.fn((target: string) => target === id && state.ready && state.generation === 1
+      && state.epoch === 1 && !state.failed ? { value: { ...value, internal: 'synthetic' }, fetchedAt: now } : null);
+    const { base, close } = await startQuota({ list: [], kiro: { currentBalance, cachedBalance, balance } });
+    const url = base + '/api/kiro/balance?account=' + id;
+    const cached = async () => {
+      const response = await fetch(url + '&cached=1');
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    try {
+      expect(await cached()).toEqual(value);
+      for (const change of [{ ready: false }, { generation: 2 }, { epoch: 2 }, { failed: true }]) {
+        const previous = { ...state };
+        Object.assign(state, change);
+        expect(await cached()).toBeNull();
+        Object.assign(state, previous);
+      }
+      for (const fetchedAt of [now - 900_000, now + 60_000, 0]) {
+        currentBalance.mockReturnValueOnce({ value: { ...value, internal: 'synthetic' }, fetchedAt });
+        expect(await cached()).toBeNull();
+      }
+      currentBalance.mockReturnValueOnce({ value: { ...value, internal: 'synthetic', resetsAt: now }, fetchedAt: now });
+      expect(await cached()).toBeNull();
+      expect(balance).not.toHaveBeenCalled();
+      expect(cachedBalance).not.toHaveBeenCalled();
+      expect(await (await fetch(url)).json()).toEqual(value);
+      state.ready = false;
+      expect((await fetch(url)).status).toBe(503);
+      expect(balance.mock.calls).toEqual([[id], [id]]);
+      expect(currentBalance.mock.calls.every(([target]) => target === id)).toBe(true);
+      expect(cachedBalance).not.toHaveBeenCalled();
+    } finally {
+      await close();
+    }
+  });
+
+  it('Kiro：余额接口保留失效与重新登录提示，代理及上游异常仅保留状态码', async () => {
+    const id = 'kiro-errors';
+    const cachedBalance = vi.fn(() => null);
+    const currentBalance = vi.fn(() => null);
+    const balance = vi.fn<KiroBalanceSource['balance']>();
+    const { base, close } = await startQuota({ list: [], kiro: { currentBalance, cachedBalance, balance } });
+    const url = base + '/api/kiro/balance?account=' + id;
+    const marker = 'synthetic-private-detail';
+    try {
+      for (const message of ['这是旧版的 Kiro 账号，请重新登录', '服务里没有该账号对应的凭据，请重新登录', '登录已失效，请重新登录']) {
+        balance.mockRejectedValueOnce(new HttpError(409, message));
+        const response = await fetch(url);
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({ error: message });
+      }
+      for (const status of [409, 500, 502, 504]) {
+        const message = '登录已失效，请重新登录' + marker;
+        balance.mockRejectedValueOnce(status === 500 ? new Error(message) : new HttpError(status, message));
+        const response = await fetch(url);
+        expect(response.status).toBe(status);
+        expect(await response.json()).toEqual({ error: 'Kiro 额度查询失败' });
+      }
+      expect(currentBalance).not.toHaveBeenCalled();
+      expect(cachedBalance).not.toHaveBeenCalled();
     } finally {
       await close();
     }
@@ -790,30 +921,19 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
   const sid = '11111111-1111-4111-8111-111111111111';
 
   async function setup() {
-    const tmp = mkTmp('cosyee-acc-run-');
-    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
-    const claudeDir = path.join(tmp, 'claude');
+    const { tmp, claudeDir, store, dots, sessions } = await fixture('cosyee-acc-run-');
     const accA = path.join(tmp, 'accounts', 'acca');
     const cwd = path.join(tmp, 'proj');
     fs.mkdirSync(cwd, { recursive: true });
     writeCreds(claudeDir, 'tok-default');
     writeCreds(accA, 'tok-a');
-    process.env.CLAUDE_CONFIG_DIR = claudeDir;
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
     writeSessionJsonl(claudeDir, cwd, sid);
-    const stateFile = path.join(tmp, 'state.json');
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({ accounts: { list: [{ id: 'acca', label: 'A', dir: accA, createdAt: 1 }], active: null, sessions: {} } }),
-    );
-    const store = new StateStore(stateFile);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const pins = new Pins(store);
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'acca', label: 'A', dir: accA, createdAt: 1 } }]);
+    const pins = makePins(store);
     const stops = new StopStore(store);
     const cfgMap = new Map<string, SessionConfig>([[sid, { model: 'sonnet', effort: 'medium' }]]);
     const configs = { get: (id: string) => cfgMap.get(id) ?? null, set: (id: string, c: SessionConfig) => void cfgMap.set(id, { ...c }) };
-    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    const accounts = makeAccounts(store);
     const manager = new Manager({
       dots,
       sessions,
@@ -986,35 +1106,18 @@ describe('buildAccountUsageSegments 边界行为', () => {
 
 describe('accountOf 会话绑定与 accountSwitching', () => {
   it('未绑定回落默认账号、绑定后返回绑定账号 id，并填实时 accountSwitching', async () => {
-    const tmp = mkTmp('cosyee-accof-');
-    saveEnv(['CLAUDE_CONFIG_DIR', 'COSYEE_HOME']);
-    const claudeDir = path.join(tmp, 'claude');
+    const { tmp, claudeDir, store, sessions } = await fixture('cosyee-accof-');
     const accA = path.join(tmp, 'accounts', 'acca');
     const cwd = path.join(tmp, 'proj');
     fs.mkdirSync(cwd, { recursive: true });
     writeCreds(claudeDir, 'tok-def');
     writeCreds(accA, 'tok-a');
-    process.env.CLAUDE_CONFIG_DIR = claudeDir;
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
 
     const sid = '44444444-4444-4444-8444-444444444444';
     writeSessionJsonl(claudeDir, cwd, sid);
 
-    const stateFile = path.join(tmp, 'state.json');
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        accounts: {
-          list: [{ id: 'acca', label: '工作', dir: accA, createdAt: 1 }],
-          active: null,
-          sessions: {},
-        },
-      }),
-    );
-    const store = new StateStore(stateFile);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'acca', label: '工作', dir: accA, createdAt: 1 } }]);
+    const accounts = makeAccounts(store);
     let pendingSwitch: { to: string; since: number } | null = null;
 
     sessions.setFlags({
@@ -1088,11 +1191,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
   });
 
   it('Manager onRunnerStopped 在 rate_limit 时记录 account 与 suggest，且 StopStore 落盘恢复后保留', async () => {
-    const tmp = mkTmp('cosyee-stop-suggest-');
-    const stateFile = path.join(tmp, 'state.json');
-    const store1 = new StateStore(stateFile);
-    const dots = new DotState(store1);
-    const sessions = new Sessions(dots);
+    const { tmp, store: store1, dots, sessions } = await fixture('cosyee-stop-suggest-');
     const stops1 = new StopStore(store1, { now: () => 10_000 });
     const suggestSpy = vi.fn((exclude: string) => (exclude === 'acc1' ? { account: 'acc2', remainPct: 82 } : null));
 
@@ -1121,7 +1220,8 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
 
     // 重新从磁盘加载 StateStore，account 与 suggest 不丢失
     await store1.idle();
-    const store2 = new StateStore(stateFile);
+    store1.closeAccounts();
+    const store2 = await openStore(tmp);
     const stops2 = new StopStore(store2, { now: () => 10_000 });
     expect(stops2.get(sid)?.account).toBe('acc1');
     expect(stops2.get(sid)?.suggest).toEqual({ account: 'acc2', remainPct: 82 });
@@ -1129,11 +1229,8 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
 });
 
 describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出', () => {
-  it('account-switch 事件只推给该会话的订阅者，不再有全局 "*" 广播', () => {
-    const tmp = mkTmp('cosyee-ws-acc-');
-    const store = new StateStore(path.join(tmp, 'state.json'));
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+  it('account-switch 事件只推给该会话的订阅者，不再有全局 "*" 广播', async () => {
+    const { dots, sessions } = await fixture('cosyee-ws-acc-');
     const onSwitch = vi.fn();
     const manager = new Manager({ dots, sessions, onAccountSwitch: onSwitch });
 
@@ -1176,10 +1273,7 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
   });
 
   it('sendToRunner 遇到空闲进程账号不符时，先 shutdown 并等待旧进程真正退出再 createRunner', async () => {
-    const tmp = mkTmp('cosyee-send-wait-');
-    const store = new StateStore(path.join(tmp, 'state.json'));
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const { tmp, dots, sessions } = await fixture('cosyee-send-wait-');
     let resolvedAccount = 'default';
     const manager = new Manager({
       dots,

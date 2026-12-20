@@ -2,7 +2,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { WebSocket } from 'ws';
 import { encodeCwd } from './paths.js';
 import { type RunningServer, startServer } from './server.js';
@@ -18,8 +20,7 @@ const original = { model: 'sonnet', effort: 'medium' } as const;
 
 let tmp: string;
 let wsDir: string;
-let prevClaude: string | undefined;
-let prevHome: string | undefined;
+const stores = new TestStores();
 let srv: RunningServer;
 let stateFile: string;
 
@@ -34,12 +35,18 @@ function putSession(id: string, body: string): void {
   fs.writeFileSync(path.join(dir, `${id}.jsonl`), body);
 }
 
-beforeAll(async () => {
+function setupHome() {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cfg-'));
-  prevClaude = process.env.CLAUDE_CONFIG_DIR;
-  prevHome = process.env.COSYEE_HOME;
-  process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
-  process.env.COSYEE_HOME = path.join(tmp, 'home');
+  stubFixtureHome(tmp);
+}
+
+function cleanupHome() {
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+async function setupServer() {
+  setupHome();
   wsDir = path.join(tmp, 'ws');
   fs.mkdirSync(wsDir, { recursive: true });
   // A：旧会话，没有配置记录；主线程最后一条 assistant 是 sonnet，子代理（sidechain）与 synthetic 不算
@@ -47,24 +54,14 @@ beforeAll(async () => {
   putSession(B, user('hello b') + asst('claude-opus-5-5'));
   stateFile = path.join(tmp, 'state.json');
   putSession(retired, user('old conversation'));
-  fs.mkdirSync(process.env.COSYEE_HOME, { recursive: true });
-  fs.writeFileSync(path.join(process.env.COSYEE_HOME, 'session-engines.json'), JSON.stringify({
+  fs.writeFileSync(path.join(tmp, 'session-engines.json'), JSON.stringify({
     [retired]: { engine: 'retired', accountId: 'old', nativeId: 'native' },
     [pi]: { engine: 'pi', accountId: 'pi-account' },
   }));
   fs.writeFileSync(stateFile, JSON.stringify({ sessionConfigs: { [retired]: original, [pi]: original } }));
   srv = await startServer({ port: 0, webDist: null, stateFile });
   srv.workspaces.add(wsDir);
-});
-
-afterAll(async () => {
-  await srv.stop();
-  if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-  else process.env.CLAUDE_CONFIG_DIR = prevClaude;
-  if (prevHome === undefined) delete process.env.COSYEE_HOME;
-  else process.env.COSYEE_HOME = prevHome;
-  fs.rmSync(tmp, { recursive: true, force: true });
-});
+}
 
 const list = async (): Promise<Array<{ id: string; config?: unknown; lastModel?: string }>> =>
   (await fetch(`http://127.0.0.1:${srv.port}/api/sessions?cwd=${encodeURIComponent(wsDir)}`)).json() as never;
@@ -81,6 +78,12 @@ describe('transcript 扫描：最后一条主线程 assistant 的模型', () => 
 });
 
 describe('会话配置持久化与下发', () => {
+  beforeAll(setupServer);
+  afterEach(() => stores.close());
+  afterAll(async () => {
+    try { await srv?.stop(); } finally { cleanupHome(); }
+  });
+
   it('未知引擎会话可列出，配置写入保留历史值，去重区分引擎', async () => {
     const row = (await list()).find(r => r.id === retired);
     expect(row).toMatchObject({ account: 'old', config: original });
@@ -117,7 +120,8 @@ describe('会话配置持久化与下发', () => {
     expect(rows.find((r) => r.id === A)!.lastModel).toBeUndefined();
     expect(rows.find((r) => r.id === B)).toMatchObject({ config: { model: 'haiku', effort: 'low' } });
     await srv.store.idle();
-    const reloaded = new StateStore(stateFile);
+    const reloaded = stores.track(new StateStore(stateFile));
+    expect(reloaded.accountDb.migrationId).toBe(srv.store.accountDb.migrationId);
     expect(reloaded.state.sessionConfigs[A]).toEqual({ model: 'opus', effort: 'xhigh', ultracode: true });
     expect(reloaded.state.sessionConfigs[B]).toEqual({ model: 'haiku', effort: 'low' });
   });
@@ -137,6 +141,11 @@ describe('会话配置持久化与下发', () => {
 });
 
 describe('state.json 清洗', () => {
+  beforeEach(setupHome);
+  afterEach(async () => {
+    try { await stores.close(); } finally { cleanupHome(); }
+  });
+
   it.each(['sonnet', 'provider/model'])('未知引擎配置旁路持久化，保存其它会话后仍保留并可显式删除（%s）', async (model) => {
     const f = path.join(tmp, `unknown-engine-${model.replace('/', '-')}.json`);
     const config = { engine: 'future', model, effort: 'medium', ultracode: true, permissionMode: 'plan' };
@@ -144,13 +153,13 @@ describe('state.json 清洗', () => {
       [A]: { ...config, nativeId: 'must-not-enter-config' },
       [B]: { model: 'sonnet', effort: 'medium' },
     } }));
-    const store = new StateStore(f);
+    const store = stores.track(new StateStore(f));
     expect(store.state.sessionConfigs[B]).toEqual({ model: 'sonnet', effort: 'medium' });
     expect(store.state.sessionConfigs[A]).toBeUndefined();
     store.state.sessionConfigs[B] = { model: 'sonnet', effort: 'low' };
     store.save();
-    await store.idle();
-    const reloaded = new StateStore(f);
+    await stores.close();
+    const reloaded = stores.track(new StateStore(f));
     expect(reloaded.state.sessionConfigs[A]).toBeUndefined();
     expect(reloaded.state.sessionConfigs[B]).toEqual({ model: 'sonnet', effort: 'low' });
     expect(JSON.parse(fs.readFileSync(f, 'utf8')).sessionConfigs[A]).toEqual(config);
@@ -170,7 +179,7 @@ describe('state.json 清洗', () => {
       disabledTools: ['NotebookEdit', 'WebFetch', 'mcp__a__b', 'mcp__bad', 'bad name', 'NotebookEdit', 3, 'mcp__cosyee__delegate', 'mcp__cosyee__custom'],
       knownTools: ['Bash', 'mcp__a__b', 'mcp__bad', 'Read', 'Bash', null, 'mcp__cosyee__delegate'],
     }));
-    const s = new StateStore(f).state;
+    const s = stores.track(new StateStore(f)).state;
     expect(Object.keys(s.sessionConfigs)).toEqual([A]);
     // 合法的外部 mcp__<server>__<tool> 与 mcp__cosyee__* 均保留，非法 mcp__bad 丢弃，锁定工具从 disabledTools 中剔除
     expect(s.disabledTools).toEqual(['NotebookEdit', 'mcp__a__b', 'mcp__cosyee__custom']);
@@ -194,7 +203,7 @@ describe('state.json 清洗', () => {
         [futureSid]: { engine: 'future', model: 'x', effort: 'default' },
       },
     }));
-    const s = new StateStore(f).state;
+    const s = stores.track(new StateStore(f)).state;
     expect(s.defaults).toEqual({ model: 'gpt-5', effort: 'default' });
     expect(s.engineConfigs).toEqual({ 'codex:default': { engine: 'codex', model: 'gpt-5', effort: 'persistent' } });
     expect(s.sessionConfigs[A]).toEqual({ engine: 'codex', model: 'gpt-5', effort: 'default' });

@@ -8,6 +8,8 @@ import path from 'node:path';
 import { isLockedTool, isSafeEffortValue, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
+import type { AccountDatabase, AccountFields } from './accounts/database.js';
+import { installFields, openAccountState, stateForDisk, subscribeAccounts, type AccountStateOptions } from './accounts/account-state.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
@@ -872,7 +874,7 @@ function entries(v: unknown): [string, Record<string, unknown>][] {
 
 const num = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
 
-function sanitize(raw: unknown): PersistedState {
+export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   const s = emptyState();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return s;
   const o = raw as Record<string, unknown>;
@@ -1046,6 +1048,7 @@ function sanitize(raw: unknown): PersistedState {
   s.idleCompact = sanitizeIdleCompact(o.idleCompact);
   // 先读 accounts.list，供下面迁移旧路线（backend='claude' + accountId）判定账号实际类型（claude / api / kiro）
   const acc = o.accounts as Record<string, unknown> | undefined;
+  if (fields) installFields(s, fields);
   if (acc && typeof acc === 'object') {
     if (Array.isArray(acc.list)) {
       for (const a of acc.list as Record<string, unknown>[]) {
@@ -1057,6 +1060,7 @@ function sanitize(raw: unknown): PersistedState {
           label: typeof a.label === 'string' ? a.label.slice(0, 40) : '',
           dir: a.dir,
           createdAt: num(a.createdAt, 0),
+          ...(typeof a.identityHash === 'string' && IDENTITY_HASH_RE.test(a.identityHash) ? { identityHash: a.identityHash } : {}),
         });
       }
     }
@@ -1082,8 +1086,10 @@ function sanitize(raw: unknown): PersistedState {
       for (const [sid, account] of onces) if (!(sid in s.accounts.sessions)) s.accounts.sessions[sid] = account;
     }
   }
-  s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
-  s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
+  if (!fields) {
+    s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
+    s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
+  }
   const quotaPanel = sanitizeQuotaPanelAccounts(o.quotaPanelAccounts);
   if (quotaPanel) s.quotaPanelAccounts = quotaPanel;
   const accountMaxRuns = sanitizeAccountMaxRuns(o.accountMaxRuns);
@@ -1103,7 +1109,7 @@ function sanitize(raw: unknown): PersistedState {
     migrate: true,
     claudeGroup: claudeGroupOf,
     onLegacyAccount: (group, accountId) => {
-      if (!s.delegateDefaultAccounts[group]) s.delegateDefaultAccounts[group] = accountId;
+      if (!fields && !s.delegateDefaultAccounts[group]) s.delegateDefaultAccounts[group] = accountId;
     },
   };
   let rawProfiles: Partial<ToolProfileState> | undefined;
@@ -1147,7 +1153,7 @@ function sanitize(raw: unknown): PersistedState {
       sessionProfiles,
     };
   }
-  s.subagents = migrateSubagents(o, routeMigrateOpts);
+  s.subagents = migrateSubagents(fields ? { ...o, agyAccounts: fields.agyAccounts } : o, routeMigrateOpts);
   // 旧的 accounts.subagent.claude 兜底字段：迁移时若对应类型还没有默认账号就用它，之后不再读取
   if (acc && isPlainObj(acc.subagent)) {
     const cid = acc.subagent.claude;
@@ -1418,37 +1424,67 @@ export class StateStore {
   private loadFailed = false;
   lastSaveError: Error | null = null;
 
-  constructor(private readonly file: string = path.join(cosyeeHome(), 'state.json')) {
-    this.data = this.load();
+  private db?: AccountDatabase;
+  private migrationId?: string;
+  private unsubscribeAccounts?: () => void;
+
+  constructor(private readonly file: string = path.join(cosyeeHome(), 'state.json'), options: AccountStateOptions = {}) {
+    this.data = this.readState(options);
   }
 
-  private load(): PersistedState {
-    let raw: string;
+  /** 现有启动路径依赖同步构造。等待加载只确认结果，失败或关闭后不重新打开。 */
+  async load(): Promise<void> {
+    void this.accountDb;
+  }
+
+  get accountDb(): AccountDatabase {
+    if (!this.db) throw new Error('账号库未成功加载或已关闭');
+    return this.db;
+  }
+
+  closeAccounts(): void {
+    this.unsubscribeAccounts?.();
+    this.unsubscribeAccounts = undefined;
+    const db = this.db;
+    this.db = undefined;
+    db?.close();
+  }
+
+  private readState(options: AccountStateOptions): PersistedState {
+    let raw: Buffer | undefined;
     try {
       for (let attempt = 0; ; attempt++) {
         try {
-          raw = fs.readFileSync(this.file, 'utf8');
+          raw = fs.readFileSync(this.file);
           break;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT') return emptyState();
+          if (code === 'ENOENT' && !fs.lstatSync(this.file, { throwIfNoEntry: false })) break;
           if (attempt >= 3 || (code !== 'EBUSY' && code !== 'EPERM')) throw error;
           // 构造期间必须同步完成加载，限制等待总时长。
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * 2 ** attempt);
         }
       }
-      let parsed: unknown;
+      let parsed: unknown = {};
       try {
-        parsed = JSON.parse(raw);
+        if (raw) parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
       } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
         fs.copyFileSync(this.file, this.file + '.corrupt-' + Date.now(), fs.constants.COPYFILE_EXCL);
-        return emptyState();
+        throw error;
       }
-      return sanitize(parsed);
-    } catch (error) {
+      const { state, db, snapshot } = openAccountState(this.file, raw, parsed, sanitize, options);
+      this.db = db;
+      this.migrationId = db.migrationId;
+      this.unsubscribeAccounts = subscribeAccounts(db, state, snapshot, () => {
+        this.loadFailed = true;
+        this.closeAccounts();
+        console.error('账号状态同步失败，已停写');
+      });
+      return state;
+    } catch {
       this.loadFailed = true;
-      console.error('状态加载失败，已禁止覆盖原文件', error);
+      this.closeAccounts();
+      console.error('状态或账号库加载失败，已禁止覆盖原文件');
       return emptyState();
     }
   }
@@ -1603,6 +1639,16 @@ export class StateStore {
     }
     if (added > 0) this.save();
     return added;
+  }
+
+  /** 按需统计回收站外的显式绑定，保留已移除账号的历史关联。 */
+  boundSessionCount(accountId: string): number {
+    const { accounts: { sessions }, deleted } = this.data;
+    let count = 0;
+    for (const sid in sessions) {
+      if (Object.hasOwn(sessions, sid) && sessions[sid] === accountId && !deleted[sid]) count++;
+    }
+    return count;
   }
 
   /** 检查 state.json 里是否存在以该会话 id 为键的残留记录（不含回收站 deleted） */
@@ -1810,20 +1856,14 @@ export class StateStore {
 
   /** 设置或清除某账号类型的默认委派账号并落盘 */
   setDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string | null): Partial<Record<DelegateAccountGroup, string>> {
-    if (!accountId) {
-      delete this.data.delegateDefaultAccounts[group];
-    } else {
-      this.data.delegateDefaultAccounts[group] = accountId;
-    }
-    this.save();
+    this.accountDb.write([{ op: 'delegate', group, id: accountId || null }]);
     return { ...this.data.delegateDefaultAccounts };
   }
 
-  /** 账号被删除时，若它是该类型的默认委派账号则清掉（不自动落盘，随移除操作一起 save） */
+  /** 仅清除匹配的默认委派账号。SQL remove 已在同一事务中清理。 */
   clearDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string): boolean {
     if (this.data.delegateDefaultAccounts[group] !== accountId) return false;
-    delete this.data.delegateDefaultAccounts[group];
-    return true;
+    return !!this.accountDb.write([{ op: 'delegate', group, id: null }]);
   }
 
   /**
@@ -1891,14 +1931,7 @@ export class StateStore {
 
   /** 停用 / 启用账号并落盘；返回是否有变化 */
   setAccountDisabled(family: AccountFamily, id: string, on: boolean): boolean {
-    const cur = this.data.disabledAccounts[family] ?? [];
-    const has = cur.includes(id);
-    if (on === has) return false;
-    const next = on ? [...cur, id] : cur.filter((x) => x !== id);
-    if (next.length) this.data.disabledAccounts[family] = next;
-    else delete this.data.disabledAccounts[family];
-    this.save();
-    return true;
+    return !!this.accountDb.write([{ op: 'patch', key: { family, id }, patch: { disabled: on } }]);
   }
 
   /** 账号是否在额度面板显示（名单未设置 = 全部显示） */
@@ -1909,24 +1942,12 @@ export class StateStore {
 
   /** 设置账号在额度面板的显示并落盘；名单未设置时先用 allKeys（当前全部账号）初始化；返回是否有变化 */
   setShownInQuota(family: AccountFamily, id: string, shown: boolean, allKeys: string[]): boolean {
-    const key = `${family}:${id}`;
-    const init = this.data.quotaPanelAccounts === undefined;
-    const cur = this.data.quotaPanelAccounts ?? [...new Set(allKeys)];
-    const has = cur.includes(key);
-    if (shown === has && !init) return false;
-    this.data.quotaPanelAccounts = shown ? (has ? cur : [...cur, key]) : cur.filter((x) => x !== key);
-    this.save();
-    return true;
+    return !!this.accountDb.write([{ op: 'shown', key: { family, id }, shown, allKeys }]);
   }
 
-  /** 账号被删除时清掉它的停用记录（不自动落盘，随移除操作一起 save） */
+  /** 清掉账号的停用记录。 */
   clearAccountDisabled(family: AccountFamily, id: string): boolean {
-    const cur = this.data.disabledAccounts[family];
-    if (!cur?.includes(id)) return false;
-    const next = cur.filter((x) => x !== id);
-    if (next.length) this.data.disabledAccounts[family] = next;
-    else delete this.data.disabledAccounts[family];
-    return true;
+    return this.isAccountDisabled(family, id) && this.setAccountDisabled(family, id, false);
   }
 
   /** 读取账号的委派同时运行上限（未设置返回默认值 DEFAULT_DELEGATE_MAX_RUNS） */
@@ -1941,28 +1962,14 @@ export class StateStore {
 
   /** 设置账号的委派同时运行上限并落盘（null 或 DEFAULT_DELEGATE_MAX_RUNS 删键恢复默认）；返回是否有变化 */
   setAccountMaxRuns(family: AccountFamily, id: string, maxRuns: number | null): boolean {
-    const key = `${family}:${id}`;
     const next = maxRuns === null || maxRuns === DEFAULT_DELEGATE_MAX_RUNS ? undefined : maxRuns;
     if (next !== undefined && (!Number.isInteger(next) || next < 1 || next > DELEGATE_MAX_RUNS_LIMIT)) return false;
-    const cur = this.data.accountMaxRuns?.[key];
-    if (cur === next) return false;
-    if (next !== undefined) {
-      (this.data.accountMaxRuns ??= {})[key] = next;
-    } else if (this.data.accountMaxRuns) {
-      delete this.data.accountMaxRuns[key];
-      if (!Object.keys(this.data.accountMaxRuns).length) delete this.data.accountMaxRuns;
-    }
-    this.save();
-    return true;
+    return !!this.accountDb.write([{ op: 'patch', key: { family, id }, patch: { maxRuns } }]);
   }
 
-  /** 账号被删除时清掉它的并发上限记录（不自动落盘，随移除操作一起 save） */
+  /** 清掉账号的并发上限记录。 */
   clearAccountMaxRuns(family: AccountFamily, id: string): boolean {
-    const key = `${family}:${id}`;
-    if (!this.data.accountMaxRuns || !(key in this.data.accountMaxRuns)) return false;
-    delete this.data.accountMaxRuns[key];
-    if (!Object.keys(this.data.accountMaxRuns).length) delete this.data.accountMaxRuns;
-    return true;
+    return this.getAccountMaxRunsOverride(family, id) !== undefined && this.setAccountMaxRuns(family, id, null);
   }
 
   /** 读取被隐藏的本机默认账号身份（未隐藏返回 null） */
@@ -1970,18 +1977,10 @@ export class StateStore {
     return this.data.hiddenLocalAccounts?.[family] ?? null;
   }
 
-  /** 设置或清除本机默认账号的隐藏标记（不自动落盘，由调用方按需 save） */
+  /** 设置或清除本机默认账号的隐藏标记。 */
   setHiddenLocalAccount(family: 'claude' | 'codex', identity: string | null): boolean {
-    const cur = this.data.hiddenLocalAccounts?.[family] ?? null;
     const next = identity?.trim().slice(0, 256) || null;
-    if (cur === next) return false;
-    if (next) {
-      (this.data.hiddenLocalAccounts ??= {})[family] = next;
-    } else if (this.data.hiddenLocalAccounts) {
-      delete this.data.hiddenLocalAccounts[family];
-      if (!Object.keys(this.data.hiddenLocalAccounts).length) delete this.data.hiddenLocalAccounts;
-    }
-    return true;
+    return !!this.accountDb.write([{ op: 'hideLocal', family, identity: next }]);
   }
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */
@@ -2027,7 +2026,8 @@ export class StateStore {
       if (!(sid in output.sessionConfigs)) output.sessionConfigs[sid] = config as SessionConfig;
     }
     delete output.unknownSessionConfigs;
-    const json = JSON.stringify(output, null, 2);
+    if (!this.migrationId) throw new Error('缺少账号迁移标志，禁止覆盖原文件');
+    const json = JSON.stringify(stateForDisk(output, this.migrationId, this.data.accounts.sessions), null, 2);
     const dir = path.dirname(this.file);
     await fs.promises.mkdir(dir, { recursive: true });
     const tmp = `${this.file}.${process.pid}.${Date.now()}.${++this.tmpSeq}.tmp`;

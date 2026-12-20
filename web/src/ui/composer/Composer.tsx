@@ -110,6 +110,8 @@ export interface ComposerProps {
   lock?: string;
   /** 读取订阅额度；不传则不显示额度 */
   loadUsage?: (refresh: boolean | 'turn') => Promise<UsageInfo | null>;
+  usageTarget?: object;
+  usageSnapshot?: UsageInfo | null;
   /** false 时模型菜单隐藏 Ultracode 开关 */
   ultracodeAvailable?: boolean;
   /** 配了模型映射的 API 账号：模型菜单改用映射项 */
@@ -1405,7 +1407,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         {props.footLeft && <div className="cz-composer__foot-left">{props.footLeft}</div>}
         <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} onRefreshModels={props.onRefreshModels} />
         <ModeMenu mode={config.permissionMode ?? 'auto'} onChange={(m) => onConfigChange({ ...config, permissionMode: m })} disabled={disabled} />
-        {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} />}
+        {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} usageTarget={props.usageTarget}
+          usageSnapshot={props.usageSnapshot} />}
       </div>
       {preview && (
         <ChipPreview

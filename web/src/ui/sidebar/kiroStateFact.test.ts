@@ -13,6 +13,29 @@ describe('kiroStateFact：Kiro 账号详情卡的「状态」', () => {
     expect(kiroStateFact(k({ credential: 'disabled', credentialReason: 'TooManyFailures' }), undefined).value).toBe('已被 kiro.rs 停用：TooManyFailures');
   });
 
+  it('未确认时不从余额、CLI 或其他账号推断当前结果，也不沿用上次渲染的历史', () => {
+    const balance = { status: 'ok' as const, info: { subscription: 'Pro', used: 1, limit: 100, resetsAt: null } };
+    const at = new Date(2024, 1, 3, 9, 7).getTime();
+    const unknown = k({ credential: 'unknown', kirocli: true });
+    for (const [state, result] of [['ok', '可用'], ['quota', '额度已用完'], ['disabled', '已被 kiro.rs 停用'], ['missing', '找不到凭据']] as const) {
+      expect(kiroStateFact({ ...unknown, lastCredential: { state, at } }, balance)).toEqual({
+        label: '状态', value: `未确认 · 上次确认：${result}（2024/02/03 09:07）`,
+      });
+      expect(kiroStateFact(unknown, balance)).toEqual({ label: '状态', value: '未确认' });
+    }
+    for (const invalid of [NaN, Infinity, -1, 0, at + 0.5, Date.now() + 86_400_000]) {
+      expect(kiroStateFact({ ...unknown, lastCredential: { state: 'ok', at: invalid } }, undefined).value).toBe('未确认');
+    }
+  });
+
+  it('代理未就绪或已有当前凭据状态时不显示上次确认', () => {
+    const lastCredential = { state: 'ok' as const, at: new Date(2024, 1, 3, 9, 7).getTime() };
+    for (const [proxy, value] of [['stopped', 'kiro.rs 未运行'], ['starting', 'kiro.rs 启动中'], ['failed', 'kiro.rs 启动失败']] as const) {
+      expect(kiroStateFact(k({ proxy, credential: 'unknown', lastCredential }), undefined).value).toBe(value);
+    }
+    expect(kiroStateFact(k({ credential: 'missing', lastCredential }), undefined).value).toBe('服务里找不到凭据，请重新登录');
+  });
+
   it('额度用完时带上重置日期（来自 balance）', () => {
     const resetsAt = new Date(2026, 11, 1, 8, 0).getTime();
     const balance = { status: 'ok' as const, info: { subscription: 'Kiro Pro', used: 500, limit: 500, resetsAt } };

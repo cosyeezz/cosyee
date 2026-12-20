@@ -1,46 +1,100 @@
 // 账号停用：存储清洗与读写、effectiveDefaultAccount 跳过停用、Claude 账号 list / validateTarget / switchTo / resolve 闸门、
 // POST /api/account-disabled 与 /api/delegate-default-account 拒绝停用账号、委派候选池（/api/subagents）不含停用账号。
 // 全部用临时目录与假 claude 路径，不碰真实的 ~/.claude。
-import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateAccountGroup } from '@cosyee/shared';
+import { CodexAccounts } from './accounts/codex.js';
+import { AccountService } from './accounts/account-service.js';
+import { Scheduler } from './scheduler/engine.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { setActiveConfigDir } from './paths.js';
+import { Mailbox } from './collab/mailbox.js';
+import { CollabPeers } from './collab/peers.js';
+import { ComponentUpdater } from './components/updater.js';
+import { CodexCli } from './delegate/codexCli.js';
+import { KiroCli } from './delegate/kirocliCli.js';
+import * as proxyRuntime from './proxy/runtime.js';
+import { ProxyService } from './proxy/service.js';
 import { startServer } from './server.js';
-import { effectiveDefaultAccount, sanitizeDisabledAccounts, StateStore, Workspaces } from './workspaces.js';
+import { TransferService } from './tailnet/transfer.js';
+import { NetworkService } from './tailnet/watch.js';
+import { VaultService } from './vault/index.js';
+import { effectiveDefaultAccount, sanitize, sanitizeDisabledAccounts, StateStore, Workspaces } from './workspaces.js';
 
 let tmp: string;
 let base: string;
 let root: string;
-const saved: Record<string, string | undefined> = {};
+const stores: StateStore[] = [];
+let instance: Accounts | undefined;
+let codex: CodexAccounts | undefined;
+let snapshots: AccountService | undefined;
+let scheduler: Scheduler | undefined;
+
+function makeSnapshots(store: StateStore) {
+  scheduler = new Scheduler(); // 不启动调度器或采集任务，只订阅本地 SQL 提交。
+  const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
+  const state = { installed: true, duplicates: 0, login: null };
+  snapshots = new AccountService({
+    db: store.accountDb, scheduler,
+    sources: {
+      claude: { isLoggingIn: () => false, observeStatus: async () => false },
+      agy: source, codex: source, pi: source, dsh: source, codebuddy: source,
+    },
+    families: () => ({ claude: state, agy: state, codex: state, pi: state, dsh: state,
+      codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } }),
+    running: () => 0, occupied: () => false, broadcast: () => {},
+    usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'retry',
+  });
+  return snapshots;
+}
+
+async function openStore() {
+  const store = new StateStore(path.join(tmp, 'state.json'));
+  stores.push(store);
+  await store.load();
+  return store;
+}
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-acc-disabled-'));
   base = path.join(tmp, 'claude');
   root = path.join(tmp, 'accounts');
   fs.mkdirSync(base, { recursive: true });
-  for (const k of ['CLAUDE_CONFIG_DIR', 'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_HOME']) saved[k] = process.env[k];
-  process.env.CLAUDE_CONFIG_DIR = base;
-  process.env.COSYEE_ACCOUNTS_DIR = root;
-  process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = path.join(tmp, 'subagents');
-  process.env.COSYEE_HOME = path.join(tmp, 'home');
+  for (const key of [
+    'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'COSYEE_HOME', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
+    'CODEX_HOME', 'DSH_HOME', 'AGY_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME', 'CODEBUDDY_HOME', 'CODEBUDDY_CONFIG_DIR',
+    'KIRO_HOME', 'KIRO_CLI_HOME', 'AWS_CONFIG_FILE', 'AWS_SHARED_CREDENTIALS_FILE', 'PI_HOME', 'PI_CODING_AGENT_DIR',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+    'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_AGY_ACCOUNTS_DIR', 'COSYEE_CODEX_ACCOUNTS_DIR',
+    'COSYEE_CODEBUDDY_ACCOUNTS_DIR', 'COSYEE_DSH_ACCOUNTS_DIR', 'COSYEE_PI_ACCOUNTS_DIR', 'COSYEE_KIROCLI_DIR',
+  ]) vi.stubEnv(key, path.join(tmp, key));
+  vi.stubEnv('CLAUDE_CONFIG_DIR', base);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', root);
   setActiveConfigDir(null);
 });
 
-afterEach(() => {
-  setActiveConfigDir(null);
-  for (const [k, v] of Object.entries(saved)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
+afterEach(async () => {
+  snapshots?.stop();
+  snapshots = undefined;
+  await scheduler?.shutdown();
+  scheduler = undefined;
+  codex?.dispose();
+  codex = undefined;
+  instance?.dispose();
+  instance = undefined;
+  for (const store of stores.splice(0)) {
+    try { await store.idle(); } finally { store.closeAccounts(); }
   }
-  // 账号落盘是异步的，删目录遇 ENOTEMPTY 重试
-  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  setActiveConfigDir(null);
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 
 const writeJson = (f: string, j: unknown) => {
@@ -54,14 +108,24 @@ function loginFiles(dir: string, uuid: string, name: string) {
 }
 
 /** 默认账号 + 两个已登录的 Claude 订阅账号（w1 / w2） */
-function makeAccounts() {
+async function seedAccounts() {
+  const store = await openStore();
   loginFiles(base, 'u-default', 'Main');
-  const store = new StateStore(path.join(tmp, 'state.json'));
   for (const [id, n] of [['work0001', 1], ['work0002', 2]] as const) {
     const dir = path.join(root, id);
     loginFiles(dir, `u-${id}`, `W${n}`);
-    store.state.accounts.list.push({ id, label: '', dir, createdAt: n });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label: '', dir, createdAt: n } }]);
   }
+  for (const id of [DEFAULT_ID, 'work0001', 'work0002']) {
+    const key = { family: 'claude' as const, id };
+    store.accountDb.write([{ op: 'observe', key, generation: store.accountDb.get(key)!.generation,
+      value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
+  }
+  return store;
+}
+
+async function makeAccounts() {
+  const store = await seedAccounts();
   const accounts = new Accounts({
     store,
     running: () => 0,
@@ -72,14 +136,14 @@ function makeAccounts() {
       throw new Error('不应登录');
     },
   });
+  instance = accounts;
   accounts.init();
   return { store, accounts };
 }
 
 describe('存储：disabledAccounts 清洗与读写', () => {
-  it('sanitize 只留合法族与合法 id 并去重；setAccountDisabled 落盘，clearAccountDisabled 不落盘', async () => {
-    const file = path.join(tmp, 'state.json');
-    writeJson(file, {
+  it('sanitize 只留合法族与合法 id 并去重；setAccountDisabled 落盘，clearAccountDisabled 幂等', async () => {
+    const legacy = sanitize({
       disabledAccounts: {
         claude: ['default', 'abcd1234', 'abcd1234', 'BAD!', 3],
         agy: 'abcd1234',
@@ -88,24 +152,33 @@ describe('存储：disabledAccounts 清洗与读写', () => {
         pi: ['pppp1111'],
       },
     });
-    const store = new StateStore(file);
-    expect(store.state.disabledAccounts).toEqual({ claude: ['default', 'abcd1234'], pi: ['pppp1111'] });
+    expect(legacy.disabledAccounts).toEqual({ claude: ['default', 'abcd1234'], pi: ['pppp1111'] });
     expect(sanitizeDisabledAccounts(null)).toEqual({});
-    expect(new StateStore(path.join(tmp, 'none.json')).state.disabledAccounts).toEqual({});
+    const store = await openStore();
+    expect(store.accountDb.legacyFields().disabledAccounts).toEqual({});
+    store.accountDb.write([
+      { op: 'add', family: 'claude', account: { id: 'abcd1234', label: '', dir: path.join(root, 'abcd1234'), createdAt: 1 } },
+      { op: 'add', family: 'agy', account: { id: 'gggg1111', label: '', dir: path.join(tmp, 'gggg1111'), createdAt: 2 } },
+      { op: 'add', family: 'pi', account: { id: 'pppp1111', label: '', dir: path.join(tmp, 'pppp1111'), createdAt: 3, provider: 'test', authType: 'oauth' } },
+      { op: 'patch', key: { family: 'claude', id: DEFAULT_ID }, patch: { disabled: true } },
+      { op: 'patch', key: { family: 'claude', id: 'abcd1234' }, patch: { disabled: true } },
+      { op: 'patch', key: { family: 'pi', id: 'pppp1111' }, patch: { disabled: true } },
+    ]);
 
     expect(store.isAccountDisabled('claude', 'abcd1234')).toBe(true);
     expect(store.isAccountDisabled('agy', 'abcd1234')).toBe(false);
     expect(store.setAccountDisabled('agy', 'gggg1111', true)).toBe(true);
     expect(store.setAccountDisabled('agy', 'gggg1111', true)).toBe(false);
     expect(store.setAccountDisabled('pi', 'pppp1111', false)).toBe(true);
-    expect(store.state.disabledAccounts.pi).toBeUndefined();
+    expect(store.accountDb.legacyFields().disabledAccounts.pi).toBeUndefined();
     await store.idle();
-    const reloaded = new StateStore(file);
-    expect(reloaded.state.disabledAccounts).toEqual({ claude: ['default', 'abcd1234'], agy: ['gggg1111'] });
+    store.closeAccounts();
+    const reloaded = await openStore();
+    expect(reloaded.accountDb.legacyFields().disabledAccounts).toEqual({ claude: ['default', 'abcd1234'].sort(), agy: ['gggg1111'] });
 
     expect(reloaded.clearAccountDisabled('agy', 'gggg1111')).toBe(true);
     expect(reloaded.clearAccountDisabled('agy', 'gggg1111')).toBe(false);
-    expect(reloaded.state.disabledAccounts.agy).toBeUndefined();
+    expect(reloaded.accountDb.legacyFields().disabledAccounts.agy).toBeUndefined();
   });
 
   it('effectiveDefaultAccount：配置的默认停用了不认，回退跳过停用账号，全停用返回 null', () => {
@@ -122,10 +195,14 @@ describe('存储：disabledAccounts 清洗与读写', () => {
 });
 
 describe('Claude 账号：停用闸门', () => {
-  it('list 带 disabled 且不当委派默认；validateTarget / setDefaultAccount / setSubagentClaude 拒绝；会话绑定停用账号回落 active；移除清停用记录', async () => {
-    const { store, accounts } = makeAccounts();
-    store.state.delegateDefaultAccounts.claude = 'work0001';
-    store.setAccountDisabled('claude', 'work0001', true);
+  it('list 带 disabled 且不当委派默认；validateTarget / setDefaultAccount / setSubagentClaude 拒绝；失效绑定拒绝执行，未绑定会话跟随 active；移除清停用记录', async () => {
+    const { store, accounts } = await makeAccounts();
+    accounts.bind('s-bound', 'work0001');
+    expect(accounts.resolve('s-bound').id).toBe('work0001');
+    store.accountDb.write([
+      { op: 'delegate', group: 'claude', id: 'work0001' },
+      { op: 'patch', key: { family: 'claude', id: 'work0001' }, patch: { disabled: true } },
+    ]);
 
     const l = accounts.list().list;
     expect(l.map((a) => a.id)).toEqual([DEFAULT_ID, 'work0001', 'work0002']);
@@ -140,13 +217,17 @@ describe('Claude 账号：停用闸门', () => {
     expect(accounts.activeId()).toBe(DEFAULT_ID);
     expect(() => accounts.setSubagentClaude('work0001')).toThrow('账号已停用');
 
-    // 绑定到停用账号：resolve 忽略绑定，回落 active
-    accounts.bind('s-bound', 'work0001');
+    // 只有未绑定会话可跟随 active；停用不能悄悄把已有绑定切到其他身份。
+    expect(() => accounts.bind('s-bound', 'work0001')).toThrow('会话账号不可用，请重新选择账号');
+    expect(() => accounts.resolve('s-bound')).toThrow('会话账号不可用，请重新选择账号');
+    expect(accounts.sessionAccountState('s-bound')).toEqual({ id: 'work0001', missing: true });
+    expect(accounts.resolve('s-free').id).toBe(DEFAULT_ID);
     accounts.bind('s-ok', 'work0002');
-    expect(accounts.resolve('s-bound').id).toBe(DEFAULT_ID);
     expect(accounts.resolve('s-ok').id).toBe('work0002');
 
     await accounts.remove('work0001');
+    expect(accounts.boundAccount('s-bound')).toBe('work0001');
+    expect(() => accounts.resolve('s-bound')).toThrow('会话账号不可用，请重新选择账号');
     expect(store.isAccountDisabled('claude', 'work0001')).toBe(false);
   });
 });
@@ -169,6 +250,7 @@ describe('HTTP /api/account-disabled', () => {
       trash: {} as HttpDeps['trash'],
       pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
       authToken: token,
+      accountSnapshots: makeSnapshots(deps.store),
       ...deps,
     });
     const srv = http.createServer((req, res) => void handler(req, res));
@@ -186,14 +268,19 @@ describe('HTTP /api/account-disabled', () => {
   }
 
   it('校验参数、404、当前账号 409；停用清掉委派默认并广播；委派默认 / setDefaultAccount 拒绝停用账号；可再启用', async () => {
-    const { store, accounts } = makeAccounts();
-    store.state.delegateDefaultAccounts.claude = 'work0001';
-    const agyList = [{ id: 'agy00001', label: 'A1', plan: null, loggedIn: true, active: true, isDefault: false, running: 0 }];
+    const { store, accounts } = await makeAccounts();
+    store.accountDb.write([
+      { op: 'delegate', group: 'claude', id: 'work0001' },
+      { op: 'add', family: 'agy', account: { id: 'agy00001', label: 'A1', dir: path.join(tmp, 'agy00001'), createdAt: 1 } },
+      { op: 'active', family: 'agy', id: 'agy00001' },
+    ]);
+    const key = { family: 'agy' as const, id: 'agy00001' };
+    store.accountDb.write([{ op: 'observe', key, generation: store.accountDb.get(key)!.generation,
+      value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
     const broadcasts: DelegateAccountGroup[] = [];
     const { req, close } = await serve({
       store,
       accounts,
-      agyAccounts: { list: () => ({ installed: true, list: agyList, login: null }) } as unknown as HttpDeps['agyAccounts'],
       onDelegateDefaultChanged: (g) => broadcasts.push(g),
     });
     const post = (body: unknown) => req('POST', '/api/account-disabled', body);
@@ -207,14 +294,17 @@ describe('HTTP /api/account-disabled', () => {
       const cur = await post({ family: 'claude', id: DEFAULT_ID, disabled: true });
       expect(cur.status).toBe(409);
       expect(cur.json.error).toBe('这是当前账号，先切换到其他账号再停用');
-      expect((await post({ family: 'agy', id: 'agy00001', disabled: true })).status).toBe(409);
-      expect(store.state.disabledAccounts).toEqual({});
+      const agy = await post({ family: 'agy', id: 'agy00001', disabled: true });
+      expect(agy.status).toBe(409);
+      expect(agy.json.error).toBe(cur.json.error);
+      expect(store.accountDb.legacyFields().disabledAccounts).toEqual({});
+      expect(store.accountDb.snapshot().delegateDefaults.claude).toBe('work0001');
 
       const ok = await post({ family: 'claude', id: 'work0001', disabled: true });
       expect(ok.status).toBe(200);
       expect(ok.json).toEqual({ ok: true });
       expect(store.isAccountDisabled('claude', 'work0001')).toBe(true);
-      expect(store.state.delegateDefaultAccounts.claude).toBeUndefined();
+      expect(store.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
       expect(broadcasts).toEqual(['claude']);
 
       const l = await req('GET', '/api/accounts');
@@ -225,7 +315,7 @@ describe('HTTP /api/account-disabled', () => {
       const def = await req('POST', '/api/delegate-default-account', { group: 'claude', accountId: 'work0001' });
       expect(def.status).toBe(400);
       expect(def.json.error).toBe('账号已停用');
-      expect(store.state.delegateDefaultAccounts.claude).toBeUndefined();
+      expect(store.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
 
       expect(() => accounts.setDefaultAccount('work0001')).toThrow('该账号已停用');
       expect(accounts.activeId()).toBe(DEFAULT_ID);
@@ -239,23 +329,26 @@ describe('HTTP /api/account-disabled', () => {
     }
   });
 
-  it('GET /api/account-usage：非 Claude 族按列表的 active / delegateDefault 报当前账号与委派默认（含生效回落）', async () => {
-    const { store } = makeAccounts();
-    const codexList = [
-      { id: 'cdx00001', label: '', loggedIn: true, active: true, isDefault: false, running: 0, delegateDefault: true },
-      { id: 'cdx00002', label: '', loggedIn: false, active: false, isDefault: false, running: 0 },
-      { id: 'cdx00003', label: '', loggedIn: true, active: false, isDefault: false, running: 0 },
-    ];
-    const { req, close } = await serve({
-      store,
-      codexAccounts: { list: () => ({ installed: true, list: codexList, login: null }), runningCount: () => 2 } as unknown as HttpDeps['codexAccounts'],
-    });
+  it('GET /api/account-usage：Codex 从快照取当前账号和委派默认，下一候选跳过未登录账号', async () => {
+    const { store } = await makeAccounts();
+    const db = store.accountDb;
+    for (const id of ['cdx00001', 'cdx00002', 'cdx00003']) {
+      const key = { family: 'codex' as const, id };
+      db.write([{ op: 'add', family: 'codex', account: { id, label: '', dir: path.join(tmp, 'codex', id), createdAt: 1 } }]);
+      db.write([{ op: 'observe', key, generation: db.get(key)!.generation,
+        value: { at: Date.now(), login: { status: id === 'cdx00002' ? 'loggedOut' : 'loggedIn' } } }]);
+    }
+    db.write([{ op: 'active', family: 'codex', id: 'cdx00001' }, { op: 'delegate', group: 'codex', id: 'cdx00001' }]);
+    codex = new CodexAccounts({ store, running: () => 2, resolveCodex: () => null });
+    const { req, close } = await serve({ store, codexAccounts: codex });
     try {
-      // 委派默认没有显式存（生效回落到它），也要报出来；移除后的当前账号跳过未登录的
+      // 显式默认和清除后的生效回落都指向第一个已登录账号。
       const me = await req('GET', '/api/account-usage?family=codex&id=cdx00001');
       expect(me.json).toEqual({ running: 2, boundSessions: 0, isDefault: true, nextDefault: 'cdx00003', delegateDefault: ['codex'] });
       const other = await req('GET', '/api/account-usage?family=codex&id=cdx00003');
       expect(other.json).toEqual({ running: 2, boundSessions: 0, isDefault: false, delegateDefault: [] });
+      db.write([{ op: 'delegate', group: 'codex', id: null }]);
+      expect((await req('GET', '/api/account-usage?family=codex&id=cdx00001')).json).toEqual(me.json);
     } finally {
       await close();
     }
@@ -264,18 +357,30 @@ describe('HTTP /api/account-disabled', () => {
 
 describe('委派候选池不含停用账号', () => {
   it('GET /api/subagents 的 accounts 里没有停用的 Claude 账号', async () => {
-    loginFiles(base, 'u-default', 'Main');
-    const accountsList = (['work0001', 'work0002'] as const).map((id, i) => {
-      const dir = path.join(root, id);
-      loginFiles(dir, `u-${id}`, `W${i + 1}`);
-      return { id, label: '', dir, createdAt: i + 1 };
+    const store = await seedAccounts();
+    store.accountDb.write([{ op: 'patch', key: { family: 'claude', id: 'work0001' }, patch: { disabled: true } }]);
+    await store.idle();
+    store.closeAccounts();
+
+    // 保留真实候选池与 HTTP 组装，不启动网关、自动任务、跨机同步或 CLI 版本探测。
+    vi.stubEnv('PATH', tmp);
+    vi.spyOn(Accounts.prototype, 'observeStatus').mockResolvedValue(false);
+    vi.spyOn(CodexAccounts.prototype, 'observeLocalLogin').mockResolvedValue(undefined);
+    vi.spyOn(ProxyService.prototype, 'start').mockResolvedValue(undefined);
+    vi.spyOn(ProxyService.prototype, 'stop').mockResolvedValue(undefined);
+    vi.spyOn(proxyRuntime, 'waitProxyReady').mockReturnValue(new Promise<void>(() => {}));
+    vi.spyOn(VaultService.prototype, 'start').mockResolvedValue(undefined);
+    vi.spyOn(NetworkService.prototype, 'start').mockImplementation(() => {});
+    vi.spyOn(TransferService.prototype, 'start').mockImplementation(() => {});
+    vi.spyOn(CollabPeers.prototype, 'start').mockImplementation(() => {});
+    vi.spyOn(Mailbox.prototype, 'start').mockImplementation(() => {});
+    vi.spyOn(CodexCli.prototype, 'prefetchVersion').mockImplementation(() => {});
+    vi.spyOn(KiroCli.prototype, 'prefetchVersion').mockImplementation(() => {});
+    vi.spyOn(ComponentUpdater.prototype, 'list').mockResolvedValue({ list: [] });
+    const srv = await startServer({
+      host: '127.0.0.1', port: 0, webDist: null, stateFile: path.join(tmp, 'state.json'),
+      claudePath: path.join(tmp, 'no-such-claude'), cliModels: false, fetchCliModels: async () => null,
     });
-    const stateFile = path.join(tmp, 'state.json');
-    writeJson(stateFile, {
-      accounts: { list: accountsList, active: null, sessions: {} },
-      disabledAccounts: { claude: ['work0001'] },
-    });
-    const srv = await startServer({ port: 0, webDist: null, stateFile, claudePath: path.join(tmp, 'no-such-claude') });
     try {
       const r = await fetch(`http://127.0.0.1:${srv.port}/api/subagents`);
       expect(r.status).toBe(200);

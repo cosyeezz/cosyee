@@ -29,6 +29,8 @@ import {
 } from './accounts/subagent-space.js';
 import { setActiveConfigDir, subagentAccountDir } from './paths.js';
 import { StateStore } from './workspaces.js';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 let tmp: string;
 let base: string;
@@ -36,15 +38,8 @@ let root: string;
 let subRoot: string;
 let agyRoot: string;
 let cosyeeDir: string;
-const saved: Record<string, string | undefined> = {};
-
-const ENV_KEYS = [
-  'CLAUDE_CONFIG_DIR',
-  'COSYEE_ACCOUNTS_DIR',
-  'COSYEE_SUBAGENT_ACCOUNTS_DIR',
-  'COSYEE_AGY_ACCOUNTS_DIR',
-  'COSYEE_HOME',
-];
+const stores = new TestStores();
+const instances: (Accounts | AgyAccounts)[] = [];
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-subrobust-'));
@@ -54,21 +49,19 @@ beforeEach(() => {
   agyRoot = path.join(tmp, 'agy-accounts');
   cosyeeDir = path.join(tmp, 'cosyee');
   fs.mkdirSync(base, { recursive: true });
-  for (const k of ENV_KEYS) saved[k] = process.env[k];
-  process.env.CLAUDE_CONFIG_DIR = base;
-  process.env.COSYEE_ACCOUNTS_DIR = root;
-  process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = subRoot;
-  process.env.COSYEE_AGY_ACCOUNTS_DIR = agyRoot;
-  process.env.COSYEE_HOME = cosyeeDir;
+  stubFixtureHome(tmp);
+  vi.stubEnv('CLAUDE_SECURESTORAGE_CONFIG_DIR', undefined);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', root);
+  vi.stubEnv('COSYEE_SUBAGENT_ACCOUNTS_DIR', subRoot);
+  vi.stubEnv('COSYEE_AGY_ACCOUNTS_DIR', agyRoot);
+  vi.stubEnv('COSYEE_HOME', cosyeeDir);
   setActiveConfigDir(null);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const instance of instances.splice(0)) instance.dispose();
   setActiveConfigDir(null);
-  for (const [k, v] of Object.entries(saved)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
-  }
+  try { await stores.close(); } finally { vi.unstubAllEnvs(); }
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -111,7 +104,7 @@ class FakeProc extends EventEmitter {
   stderr = new PassThrough();
   exitCode: number | null = null;
   signalCode: string | null = null;
-  pid = 23456;
+  pid = 0; // 假进程不能触发 Windows 的 taskkill。
   exit(code: number) {
     this.exitCode = code;
     this.emit('close', code, null);
@@ -123,7 +116,7 @@ class FakeProc extends EventEmitter {
 }
 
 function makeAccounts(store?: StateStore) {
-  const st = store ?? new StateStore(path.join(tmp, 'state.json'));
+  const st = store ?? stores.track(new StateStore(path.join(tmp, 'state.json')));
   const events: string[] = [];
   let proc: FakeProc | null = null;
   let env: NodeJS.ProcessEnv | null = null;
@@ -145,6 +138,7 @@ function makeAccounts(store?: StateStore) {
     },
     subagentSpace: { platform: 'linux' },
   });
+  instances.push(accounts);
   accounts.init();
   return { store: st, accounts, events, proc: () => proc!, env: () => env! };
 }
@@ -433,7 +427,7 @@ describe('3. 账号选择、主目录丢失与 Claude / Antigravity 互不干扰
   it('Claude 主账号、Claude 子代理账号、Antigravity 账号各自独立，互不干扰', async () => {
     writeCreds(base, { accessToken: 'def', refreshToken: 'def-r', expiresAt: 1000 });
     writeClaudeJson(base, { accountUuid: 'u-def', displayName: 'Def', emailAddress: 'def@x.test' });
-    const store = new StateStore(path.join(tmp, 'shared-state.json'));
+    const store = stores.track(new StateStore(path.join(tmp, 'shared-state.json')));
     const a = makeAccounts(store);
     const work = addClaudeAccount(a, 'u-work', 'Work', 2000);
 
@@ -441,8 +435,9 @@ describe('3. 账号选择、主目录丢失与 Claude / Antigravity 互不干扰
     const agyDir = path.join(agyRoot, 'agy001');
     fs.mkdirSync(agyDir, { recursive: true });
     fs.writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), 'tok');
-    store.state.agyAccounts.list.push({ id: 'agy001', label: 'Agy工作', dir: agyDir, createdAt: 100 });
+    store.accountDb.write([{ op: 'add', family: 'agy', account: { id: 'agy001', label: 'Agy工作', dir: agyDir, createdAt: 100 } }]);
     const agy = new AgyAccounts({ store, resolveAgy: () => 'agy' });
+    instances.push(agy);
     agy.init();
 
     // 分别设置：Claude 主账号 = default，Claude 子代理 = work，Agy = agy001

@@ -26,6 +26,17 @@ export function handoffDefaults(args: {
   const { from, engine, pref, session, memory, defaults, models } = args;
   if (pref) return { organize: { ...pref.organize }, target: { ...pref.target } };
   const src = models?.[from] ?? NO_MODEL_SOURCE;
+  if (engine === 'pi' && !Array.isArray(src.list)) {
+    // 目录未读时全局默认不代表原账号可用；只复用该会话或原账号的真实选择。
+    const choice = (config?: Partial<SessionConfig> | null): HandoffChoice => ({
+      account: from, model: config?.model ?? '', ...(config?.effort ? { effort: config.effort } : {}),
+    });
+    const saved = memory?.[from];
+    return {
+      organize: choice(session?.model ? session : saved),
+      target: choice(saved?.model ? saved : session),
+    };
+  }
   const own = defaultModelConfig(from, memory, defaults, src, engine);
   let model = session?.model || own.model;
   let effort = session?.model ? session.effort ?? own.effort : own.effort;

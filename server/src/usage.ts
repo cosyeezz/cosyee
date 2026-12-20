@@ -1,7 +1,6 @@
 import { parseCodexRateLimits } from './accounts/codex-status.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { agyAccountEnv } from './accounts/agy-env.js';
 import { parseQuota } from './accounts/agy-status.js';
 import { resolveAgy } from './delegate/agy.js';
@@ -78,21 +77,13 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
 }
 
 /** dir：账号的配置目录（null = 默认账号，不传 = 当前账号） */
-export function fetchUsage(dir?: string | null): Promise<UsageInfo | null> {
+export function fetchUsage(dir?: string | null, signal?: AbortSignal): Promise<UsageInfo | null> {
+  if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'];
     const proxy = proxyEnvValues(getProxyRuntime());
     if (proxy) args.push('--settings', JSON.stringify({ env: proxy }));
     const spec = spawnSpec(resolveClaude(), args);
-    let done = false;
-    const finish = (v: UsageInfo | null) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { proc.stdin?.end(); } catch { /* ignore */ }
-      setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } }, 2000).unref();
-      resolve(v);
-    };
     let proc: ReturnType<typeof spawn>;
     try {
       proc = spawn(spec.command, spec.args, {
@@ -106,10 +97,32 @@ export function fetchUsage(dir?: string | null): Promise<UsageInfo | null> {
       resolve(null);
       return;
     }
+    // 收到响应或发出终止信号都不代表 CLI 已退出。持有方只能在 close 后释放账号目录。
+    let result: UsageInfo | null | undefined;
+    let force: NodeJS.Timeout | undefined;
+    const kill = () => { try { proc.kill('SIGKILL'); } catch { /* 仍等实际退出 */ } };
+    const finish = (value: UsageInfo | null) => {
+      if (result !== undefined) return;
+      result = value;
+      clearTimeout(timer);
+      force = setTimeout(kill, 2000).unref();
+      try { proc.stdin?.end(); } catch { /* 已退出 */ }
+    };
+    const abort = () => { finish(null); kill(); };
+    const timer = setTimeout(abort, TIMEOUT);
+    proc.once('close', () => {
+      clearTimeout(timer);
+      clearTimeout(force);
+      signal?.removeEventListener('abort', abort);
+      resolve(signal?.aborted ? null : result ?? null);
+    });
+    proc.on('error', () => finish(null));
     watchProxyChild(proc);
-    const timer = setTimeout(() => finish(null), TIMEOUT);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) return abort();
     const splitter = new LineSplitter();
     proc.stdout!.on('data', (d: Buffer) => {
+      if (result !== undefined) return;
       for (const line of splitter.push(d)) {
         let m: Json;
         try { m = JSON.parse(line); } catch { continue; }
@@ -118,33 +131,58 @@ export function fetchUsage(dir?: string | null): Promise<UsageInfo | null> {
       }
     });
     proc.stdin!.on('error', () => { /* 进程已退出 */ });
-    proc.on('error', () => finish(null));
-    proc.on('close', () => finish(null));
-    proc.stdin!.write(JSON.stringify({ type: 'control_request', request_id: 'usage', request: { subtype: 'get_usage' } }) + '\n');
+    try {
+      proc.stdin!.write(JSON.stringify({ type: 'control_request', request_id: 'usage', request: { subtype: 'get_usage' } }) + '\n');
+    } catch { abort(); }
   });
 }
 
 export class UsageProvider {
+  /** at 用于计算缓存期限和失败退避，只有 value.at 表示有效样本的采集时间。 */
   private cached: { at: number; ttl: number; value: UsageInfo | null } | null = null;
   private pending: Promise<UsageInfo | null> | null = null;
   /** 最近一次真正的 get_usage 成功时间（事件合并不会更新它） */
   private fetchedAt = 0;
   /** 切换账号时递增：旧账号还在路上的结果直接丢弃，不进缓存 */
   private gen = 0;
+  /** 本实例固定对应一个账号，缓存只归属上次核实的账号代次。 */
+  private generation?: number;
 
   constructor(
-    private readonly fetcher: () => Promise<UsageInfo | null> = fetchUsage,
+    private readonly fetcher: (() => Promise<UsageInfo | null>) | {
+      fetchWithInvalidation(invalidate: () => void): Promise<UsageInfo | null>;
+    } = fetchUsage,
     private readonly now: () => number = Date.now,
+    private readonly generationOf?: () => number | undefined,
   ) {}
+
+  private checkedGeneration(): number | undefined {
+    if (!this.generationOf) return this.gen;
+    let current: number | undefined;
+    try { current = this.generationOf(); } catch { /* 无法核实身份 */ }
+    if (current === undefined || !Number.isSafeInteger(current) || current < 1) {
+      // 暂时失去证据时隐藏原值。即使同代身份恢复，跨过失效期的请求也不能再提交。
+      if (this.pending) {
+        this.gen++;
+        this.pending = null;
+      }
+      return;
+    }
+    if (this.generation !== undefined && current !== this.generation) this.reset();
+    this.generation = current;
+    return current;
+  }
 
   /** 读取当前内存缓存（不触发远端拉取）；无缓存返回 null */
   peek(): UsageInfo | null {
+    if (this.checkedGeneration() === undefined) return null;
     return this.cached?.value ?? null;
   }
 
   /** 切换账号后调用：清掉缓存与在途请求 */
   reset(): void {
     this.gen++;
+    this.generation = undefined;
     this.cached = null;
     this.pending = null;
     this.fetchedAt = 0;
@@ -152,6 +190,9 @@ export class UsageProvider {
 
   /** 将 CLI 推送的 rate_limit_event 合并到内存缓存（覆盖 session / weekly，保留 weekly.shares 与 scoped）；不改 fetchedAt / pending */
   mergeEvent(ev: unknown, at = this.now()): void {
+    if (this.checkedGeneration() === undefined) return;
+    const prev = this.cached?.value;
+    if (!Number.isFinite(at) || (prev && at <= prev.at)) return;
     if (!isObj(ev) || ev.type !== 'rate_limit_event') return;
     const info = ev.rate_limit_info;
     if (!isObj(info)) return;
@@ -191,7 +232,6 @@ export class UsageProvider {
 
     if (!incoming.length) return;
 
-    const prev = this.cached?.value;
     let limits: UsageLimit[];
     if (prev) {
       limits = [...prev.limits];
@@ -215,10 +255,12 @@ export class UsageProvider {
 
   /** 轮末补全按模型每周额度：距上次真正的 get_usage 不足 minGapMs 时直接返回缓存 */
   afterTurn(minGapMs = 180_000): Promise<UsageInfo | null> {
+    const generation = this.checkedGeneration();
+    if (generation === undefined) return Promise.resolve(null);
     if (this.fetchedAt > 0 && this.now() - this.fetchedAt < minGapMs) {
       return Promise.resolve(this.cached?.value ?? null);
     }
-    return this.startFetch();
+    return this.startFetch(generation);
   }
 
   /** 等待后台刷新完成（测试用） */
@@ -226,37 +268,58 @@ export class UsageProvider {
     if (this.pending) await this.pending.catch(() => {});
   }
 
-  private startFetch(): Promise<UsageInfo | null> {
+  /** 调用方同步核实一次，等待结束后再核实，失效结果不能当作普通失败续期。 */
+  private startFetch(generation: number): Promise<UsageInfo | null> {
     if (this.pending) return this.pending;
     const gen = this.gen;
-    const p: Promise<UsageInfo | null> = this.fetcher()
-      .catch(() => null)
-      .then((value) => {
-        if (gen !== this.gen) return null;
-        const now = this.now();
-        if (value) this.fetchedAt = now;
-        // 失败时保留上一次的成功结果
-        const keep = value ?? this.cached?.value ?? null;
-        this.cached = { at: now, ttl: value ? TTL_OK : TTL_FAIL, value: keep };
-        return keep;
-      })
-      .finally(() => {
-        if (this.pending === p) this.pending = null;
-      });
-    this.pending = p;
+    const valueAtStart = this.cached?.value ?? null;
+    let settled = false;
+    const invalidate = () => {
+      if (!settled && this.gen === gen) this.reset();
+    };
+    let request: Promise<UsageInfo | null>;
+    try {
+      request = typeof this.fetcher === 'function'
+        ? this.fetcher()
+        : this.fetcher.fetchWithInvalidation(invalidate);
+    } catch {
+      settled = true;
+      request = Promise.resolve(null);
+    }
+    const finish = (value: UsageInfo | null) => {
+      settled = true;
+      if (gen !== this.gen || this.checkedGeneration() !== generation) return null;
+      const now = this.now();
+      // mergeEvent 会替换值对象。同刻样本只可覆盖发起请求时已有的值，不能覆盖等待中收到的事件。
+      const previous = this.cached?.value ?? null;
+      const accepted = value && Number.isFinite(value.at) && (!previous || value.at > previous.at
+        || (value.at === previous.at && previous === valueAtStart));
+      if (accepted) this.fetchedAt = now;
+      const keep = accepted ? value : previous;
+      this.cached = { at: now, ttl: value ? TTL_OK : TTL_FAIL, value: keep };
+      return keep;
+    };
+    const p = request.then(finish, () => finish(null)).finally(() => {
+      if (this.pending === p) this.pending = null;
+    });
+    // 来源可能在发起请求时同步报告失效，不能重新挂回已作废的请求。
+    if (this.gen === gen) this.pending = p;
     return p;
   }
 
   async get(refresh = false): Promise<UsageInfo | null> {
-    if (refresh) return this.startFetch();
+    const generation = this.checkedGeneration();
+    if (generation === undefined) return null;
+    if (refresh) return this.startFetch(generation);
     const c = this.cached;
     if (c) {
       if (this.now() - c.at < c.ttl) return c.value;
       // 非手动强制刷新且有缓存：stale-while-revalidate，先返回缓存，后台异步刷新
-      void this.startFetch();
-      return c.value;
+      const gen = this.gen;
+      void this.startFetch(generation);
+      return this.gen === gen ? c.value : null;
     }
-    return this.startFetch();
+    return this.startFetch(generation);
   }
 }
 
@@ -277,7 +340,8 @@ export function parseAgyUsage(raw: Json, at = Date.now()): UsageInfo | null {
 }
 
 // usage 子命令不接受 ACP 的 --gemini-dir / --app-data-dir，隔离 HOME，只复制令牌。
-export async function fetchAgyUsage(dir: string | null): Promise<UsageInfo | null> {
+export async function fetchAgyUsage(dir: string | null, signal?: AbortSignal): Promise<UsageInfo | null> {
+  if (signal?.aborted) return null;
   const exe = resolveAgy();
   if (!exe || !dir) return null;
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'cosyee-agy-usage-'));
@@ -288,11 +352,23 @@ export async function fetchAgyUsage(dir: string | null): Promise<UsageInfo | nul
     if (!(await fs.lstat(source)).isFile()) return null;
     await fs.mkdir(account, { recursive: true });
     await fs.copyFile(source, path.join(account, token));
-    const { stdout } = await promisify(execFile)(exe, ['usage', '--json'], {
-      cwd: home, timeout: TIMEOUT, windowsHide: true,
-      env: { ...agyAccountEnv(dir), HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home },
+    if (signal?.aborted) return null;
+    // execFile 的 error 回调可能早于 close；发出取消后仍须等进程退出才能清理临时凭据。
+    const stdout = await new Promise<string | null>(resolve => {
+      let output: string | null = null;
+      const child = execFile(exe, ['usage', '--json'], {
+        cwd: home, timeout: TIMEOUT, killSignal: 'SIGKILL', windowsHide: true,
+        env: { ...agyAccountEnv(dir), HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home },
+      }, (error, text) => { if (!error) output = text; });
+      const cancel = () => { try { child.kill('SIGKILL'); } catch { /* 仍等 close */ } };
+      child.once('close', () => {
+        signal?.removeEventListener('abort', cancel);
+        resolve(signal?.aborted ? null : output);
+      });
+      signal?.addEventListener('abort', cancel, { once: true });
+      if (signal?.aborted) cancel();
     });
-    return parseAgyUsage(JSON.parse(stdout));
+    return stdout ? parseAgyUsage(JSON.parse(stdout)) : null;
   } catch {
     return null;
   } finally {

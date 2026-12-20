@@ -556,7 +556,7 @@ describe('TwoFa HTTP routes, SQLite CRUD, sync engine, and agent auth', () => {
     const authSrv = await startServer({
       port: 0,
       webDist: null,
-      stateFile: path.join(tmp, 'state-auth.json'),
+      stateFile: path.join(tmp, 'agent-auth', 'state.json'),
       authToken: 'desktop-main-token',
       twoFaFetch: gh.fetch,
       twoFaGetToken: async () => SECRET_GH_TOKEN,

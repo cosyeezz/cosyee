@@ -114,7 +114,7 @@ export function isCodeBuddyCompactMarker(u: Json): boolean {
   return ct === undefined || ct === 'user-command';
 }
 
-type QuotaSink = (accountId: string, q: CodeBuddyQuota) => void;
+type QuotaSink = (accountId: string, q: CodeBuddyQuota, generation?: number) => void;
 let quotaSink: QuotaSink | null = null;
 
 /** 账号管理注册：委派用量帧里观测到的额度百分比 */
@@ -262,7 +262,7 @@ export const codebuddyAcpFlavor: AcpFlavor = {
     new CodeBuddyUsageAdapter({
       sessionId,
       model,
-      onQuota: (q) => quotaSink?.(account.id, q),
+      onQuota: (q) => quotaSink?.(account.id, q, account.generation),
     }),
 
   async compactSession(ctx: AcpCompactContext): Promise<BackendCompactResult> {

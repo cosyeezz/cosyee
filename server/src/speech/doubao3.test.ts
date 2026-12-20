@@ -6,6 +6,7 @@ import { DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOIC
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { StateStore, sanitizeSpeechSettings } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import { writeDoubaoApiKey } from './config.js';
 import { DOUBAO_TTS_CODE_OK, DoubaoError, DoubaoSpeech } from './doubao.js';
 import {
@@ -38,6 +39,7 @@ import {
 } from './usage.js';
 import { encodeWav } from './wav.js';
 
+const stores = new TestStores();
 const tempDirs: string[] = [];
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tts3-test-'));
@@ -45,7 +47,8 @@ function makeTempDir(): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await stores.close();
   while (tempDirs.length) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -647,7 +650,7 @@ describe('旧版 SpeechSettings 兼容迁移与新字段校验', () => {
       }),
     );
 
-    const store = new StateStore(stateFile);
+    const store = stores.track(new StateStore(stateFile));
     expect(store.getSpeechSettings()).toEqual({
       provider: 'doubao',
       edgeEnabled: true,

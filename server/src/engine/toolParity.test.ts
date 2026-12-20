@@ -11,6 +11,8 @@ import { Sessions } from '../sessions.js';
 import { DotState } from '../state.js';
 import { ToolProfiles } from '../toolProfiles.js';
 import { StateStore } from '../workspaces.js';
+import { stubFixtureHome } from '../../test-setup/fixture-home.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import type { AgyEngine } from './agy/index.js';
 import type { CodexEngine } from './codex/index.js';
 import { engineToolLoad } from './kit/catalog.js';
@@ -66,6 +68,8 @@ const CONFIGS: Record<NonClaudeEngine, SessionConfig> = {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const stores = new TestStores();
+let sessions: Sessions;
 let root: string;
 let assetsDir: string;
 let engines: SessionEngines;
@@ -182,22 +186,22 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tool-parity-'));
   assetsDir = path.join(root, 'assets');
   fs.mkdirSync(path.join(assetsDir, 'hello'), { recursive: true });
-  vi.stubEnv('COSYEE_HOME', root);
-  vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
+  stubFixtureHome(root);
   setUserAssetsRoot(assetsDir);
 
   engines = new SessionEngines();
-  const dots = new DotState(new StateStore(path.join(root, 'state.json')));
+  const dots = new DotState(stores.track(new StateStore(path.join(root, 'state.json'))));
   profiles = new ToolProfiles(ToolProfiles.migrate({}), () => {});
   turnEvents = new EventEmitter();
   shutdownCounts = new Map();
   createdRunners = new Map();
 
+  sessions = new Sessions(dots);
   manager = new Manager({
     browserCardDir: root,
     engines,
     dots,
-    sessions: new Sessions(dots),
+    sessions,
     toolProfiles: profiles,
     engineAccount: (_engine: string, account = 'acc') => {
       const dir = path.join(root, account);
@@ -249,7 +253,8 @@ afterEach(async () => {
     }
   } finally {
     setUserAssetsRoot(null);
-    vi.unstubAllEnvs();
+    sessions?.titles.close();
+    try { await stores.close(); } finally { vi.unstubAllEnvs(); }
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

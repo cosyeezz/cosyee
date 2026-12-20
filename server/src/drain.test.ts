@@ -12,6 +12,9 @@ import { DrainController, type DrainDelegates, type DrainState } from './drain.j
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
+
+const stores = new TestStores();
 
 type Json = Record<string, any>;
 
@@ -42,7 +45,7 @@ function makeFakeHarness(
     findCwd?: (id: string) => Promise<string | null>;
   },
 ) {
-  const store = new StateStore(path.join(dir, 'state.json'));
+  const store = stores.track(new StateStore(path.join(dir, 'state.json')));
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
   const stops = opts?.withStops ? new StopStore(store, opts.now ? { now: opts.now } : undefined) : undefined;
@@ -123,9 +126,10 @@ describe('DrainController 与主会话排空', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-drain-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -626,9 +630,10 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-session-drain-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -953,9 +958,10 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-resume-session-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -1128,9 +1134,10 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-acct-switch-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

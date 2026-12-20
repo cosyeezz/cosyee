@@ -68,6 +68,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private sid?: string;
   private connected = false;
   private startup?: Promise<void>;
+  private connecting = false;
+  private exitReason?: string;
+  private finished = false;
   private chain = Promise.resolve();
   private sent?: Partial<SessionConfig>;
   private defaults: Partial<SessionConfig> = {};
@@ -195,12 +198,19 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private ensureStarted() {
-    this.startup ??= this.connect().catch(e => this.fail(e));
+    if (!this.startup && !this.closing) {
+      this.connecting = true;
+      this.startup = this.connect().catch(e => this.fail(e)).finally(() => {
+        this.connecting = false;
+        if (this.closing) this.finishExit();
+      });
+    }
     return this.startup;
   }
 
   private async connect() {
     if (proxyPending()) await waitProxyReady();
+    if (this.closing) return;
     const dir = this.extra.accountDir;
     const env = this.opts.extraEnv?.() ?? {};
     const api = new URL(this.extra.apiUrl ?? env.COSYEE_API_URL);
@@ -210,6 +220,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.bootAppend = this.mcp.append;
     this.bootModel = this.config.model;
     const bridgeTools = await this.mcp.tools();
+    if (this.closing) return;
     this.setBootTools([...new Set([...staticEngineTools('agy'), ...bridgeTools])]);
     this.captureBootSnapshot();
     this.local = new MainHooks(this.mcp.token, () => this.reminders(), (n, i) => this.gate(n, i),
@@ -233,6 +244,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
         }
       }, (method, p) => this.incoming(method, p), reason => this.disconnected(reason));
     const info = await proc.call('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: true } } });
+    if (this.closing || proc.closed) return;
     const version = info.agentInfo?.version;
     if (version && version !== '1.5.30') this.opts.hooks.onStatus(this.status, 'agy ' + version + ' 尚未验证，已验证版本为 1.5.30');
     const result = await proc.call(this.sid ? 'session/load' : 'session/new', {
@@ -240,6 +252,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
       mcpServers: [{ name: 'cosyee', type: 'http', url: api.origin + '/mcp/engine/' + this.mcp.token, headers: [] }],
       _meta: { antigravity: { systemPrompt: { append: this.mcp.append } } },
     });
+    if (this.closing || proc.closed) return;
     if (!this.sid) {
       if (typeof result.sessionId !== 'string' || !result.sessionId) throw Error('session/new 没有返回 sessionId');
       this.sid = result.sessionId;
@@ -497,9 +510,12 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private finishExit(reason?: string) {
+    this.closing = true;
+    this.exitReason ??= reason;
+    if (this.finished || this.connecting || (this.proc && !this.proc.closed)) return;
+    this.finished = true;
     this.unregister?.();
     this.unregister = undefined;
-    this.closing = true;
     clearTimeout(this.current?.retryTimer);
     clearTimeout(this.cancelTimer);
     this.stopBackgroundPoll();
@@ -508,13 +524,15 @@ export class AgyEngine extends EngineCore implements MainEngine {
     for (const note of this.queuedNotes) this.addPendingNote(note);
     this.queuedNotes = [];
     if (!this.opts.delegateJobs) this.jobs.abortAll();
-    this.exit(reason);
+    this.exit(this.exitReason);
   }
 
   private fail(e: unknown) {
     if (this.closing) return;
-    this.proc?.stop();
-    this.finishExit(String(e));
+    this.closing = true;
+    this.exitReason = String(e);
+    if (this.proc && !this.proc.closed) this.proc.stop();
+    else this.finishExit();
   }
 
   override shutdown(graceMs = 1000) {

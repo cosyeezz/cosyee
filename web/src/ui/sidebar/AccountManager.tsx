@@ -3,7 +3,7 @@
 // 组标题上有「N 个 · M 个在额度面板」、说明（ⓘ）和添加按钮；Kiro 组标题下是 kiro.rs / Kiro CLI 引擎状态。窄于 720px 时左导航变成顶部横向标签。
 // 状态和接口调用都在 AccountMenu 里，这里只负责展示和回调；kiro.rs 引擎状态自己读。
 import './AccountManager.css';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useTransition, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { DEFAULT_DELEGATE_MAX_RUNS, KIROCLI_NOT_INSTALLED } from '@cosyee/shared';
 import type { AccountDedupeResult, AccountEntry, AccountLastTest, AccountTestResult, AccountUsage, ApiModelMap, AccountFamily, AccountList, AgyAccountEntry, AgyAccountList, AgyTestResult, CodeBuddyAccountEntry, CodeBuddyAccountList, CodexAccountEntry, CodexAccountList, ComponentStatus, DelegateAccountGroup, DshAccountEntry, DshAccountList, PiAccountEntry, PiAccountList, ResetProbeStatus } from '@cosyee/shared';
@@ -15,16 +15,16 @@ import { Button } from '../kit/Button';
 import type { LedgerTarget } from '../ledger/LedgerPanel';
 import { UsageOverview } from '../ledger/UsageOverview';
 import { useMorph } from '../motion/morph';
-import { fmtCountdown, loginExpiry, subscriptionEstimate } from '../usage/format';
+import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import {
   AccountQuota, agyWindows, AgyQuotaView, claudeWindows, codebuddyWindows, CodeBuddyQuotaView, CodexQuotaView, codexWindows, creditBriefWindow, dshBalanceLow, DshQuotaView,
-  formatMoney, kiroWindow, KiroQuotaView, remainingOf, tightestWindow, type KiroBalanceState, type QuotaState, type QuotaWindow,
+  formatMoney, kiroWindows, KiroQuotaView, remainingOf, tightestWindow, type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { AccountRow, type RemoveUsageState, type RowAct, type RowBadge, type RowMenuItem, type RowModel, type RowSummary } from './AccountManagerRow';
 import { hasQuotaData } from './quotaBoardData';
 import {
   agyTitle, apiHost, apiMapNote, claudeKind, claudeUsable,
-  codebuddyTitle, codexPlan, codexTitle, dshTitle, DuplicateNote, entryTitle, piPlan, piTitle, kiroIssue, msg, planChip, type ClaudeKind,
+  codebuddyTitle, codexPlan, codexTitle, dshTitle, DuplicateNote, entryTitle, piPlan, piTitle, kiroIssue, planChip, type ClaudeKind,
 } from './accountParts';
 import { useDismiss } from './useDismiss';
 import { useFocusTrap } from './useFocusTrap';
@@ -50,7 +50,28 @@ function apiTagGroups<T extends { tag?: string | null }>(rows: T[]): { tag: stri
 
 export type AddDialogKind = 'login' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
 
-export interface AccountManagerProps {
+import { memo, useMemo } from 'react';
+import type { AccountDisplayGroup, AccountDisplayGroupRequest, AccountKey, AccountRow as SourceRow, AccountSnapshot, RemovedAccount } from '@cosyee/shared';
+import { changeDisplayGroup, purgeAccount } from '../../core/accounts';
+import { Dialog } from '../kit/Dialog';
+import { TextField } from '../kit/TextField';
+import { QuotaLines } from './AccountQuota';
+import { formatAbsoluteTime } from './formatTime';
+import { loginIssue, quotaIssue, windowReset } from './quotaBoardData';
+import type { RemovalCheck } from './AccountManagerRow';
+
+export interface AccountManagerProps extends Omit<ManagerActions, 'version'> {
+  /** 账本的独立嵌入只传展示列表；不从版本号读数据，也不开放无快照的管理操作。 */
+  version?: number;
+  snapshot?: AccountSnapshot | null;
+  sources?: ReadonlyMap<string, SourceRow>;
+  pending?: ReadonlySet<string>;
+  refreshFailures?: ReadonlySet<string>;
+  onRefresh?: (key: AccountKey) => Promise<void>;
+  onLeaveSection?: () => void;
+}
+
+interface ManagerActions {
   data: AccountList | null;
   agyData: AgyAccountList | null;
   codexData?: CodexAccountList | null;
@@ -156,15 +177,10 @@ const SECTIONS: { kind: ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi
   { kind: 'pi', title: 'Pi', tip: '委派任务用的 Pi Agent 账号：每个账号是一个模型提供方的订阅或 API Key；新的委派使用选中的账号', add: '添加 Pi 账号', dialog: 'pi', empty: '还没有 Pi 账号' },
 ];
 
-const REMOVE_NOTE: Record<ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi', string> = {
-  claude: '只删除该账号的登录信息；skill、设置和会话历史是共享的，不受影响',
-  api: '会删除该账号保存的 API Key；skill、设置和会话历史是共享的，不受影响',
-  kiro: '会删除该账号保存的 Kiro 凭据；skill、设置和会话历史是共享的，不受影响',
-  agy: '会删除该账号的登录信息和它的委派会话记录',
-  codex: '会删除该账号的登录信息和它的委派会话记录',
-  codebuddy: '会删除该账号在 Cosyee 里的登录副本和它的数据目录；本机 CodeBuddy 自己的登录不受影响',
-  dsh: '会让该账号的登录令牌失效，并删除它保存的凭据和委派会话记录；本机 dsh 自己的登录不受影响',
-  pi: '会删除该账号保存的凭据（订阅令牌或 API Key）和它的委派会话记录',
+const SOFT_REMOVE = '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在「已移除」中单独确认。';
+const REMOVE_NOTE = {
+  claude: SOFT_REMOVE, api: SOFT_REMOVE, kiro: SOFT_REMOVE, agy: SOFT_REMOVE,
+  codex: SOFT_REMOVE, codebuddy: SOFT_REMOVE, dsh: SOFT_REMOVE, pi: SOFT_REMOVE,
 };
 
 const LOCAL_REMOVE_NOTE = '只从 Cosyee 中移除，不会删除或修改本机登录凭据';
@@ -181,6 +197,216 @@ const DELEGATE_GROUP_LABEL: Record<string, string> = {
   pi: 'Pi',
 };
 
+function loginBlocksRemoval(snapshot: AccountSnapshot, { family, id }: AccountKey) {
+  const login = snapshot.families[family]?.login;
+  if (login === null || login?.status === 'done' || login?.status === 'failed') return false;
+  return !login || !['waiting', 'starting'].includes(login.status) || !login.accountId?.trim() || login.accountId === id;
+}
+
+const RUNNING_BLOCK = '请先手动停止任务，等待全部停止后再移除';
+
+function removalBlock(snapshot: AccountSnapshot | null, row?: SourceRow) {
+  if (!row || !snapshot || !row.id?.trim() || typeof row.isDefault !== 'boolean'
+    || !['loggedIn', 'loggedOut', 'invalid'].includes(row.login.status)) return '无法确认账号状态';
+  if (row.isDefault || row.id === 'default') return '本机默认账号受保护';
+  if (loginBlocksRemoval(snapshot, row)) return '请先结束登录';
+  if (row.running !== undefined && (!Number.isSafeInteger(row.running) || row.running < 0)) return '无法确认账号状态';
+  if (row.running) return RUNNING_BLOCK;
+}
+
+function SampleTime({ label, sample, historical }: {
+  label: string; sample: Parameters<typeof quotaIssue>[0]; historical: boolean;
+}) {
+  const issue = quotaIssue(sample);
+  return <span className={issue && sample.status !== 'unavailable' ? 'is-danger' : undefined}>
+    {label}{issue && ` · ${issue}`}
+    {sample.fetchedAt != null && ` · ${issue || historical ? '上次有效值' : '采样'} ${formatAbsoluteTime(sample.fetchedAt)}`}
+    {sample.checkedAt != null && sample.checkedAt !== sample.fetchedAt && ` · 检查 ${formatAbsoluteTime(sample.checkedAt)}`}
+  </span>;
+}
+
+interface ManagedRowProps {
+  source: SourceRow;
+  related?: SourceRow;
+  build: () => RowModel;
+  now: number;
+  open: boolean;
+  onToggle: () => void;
+  usage?: RemovalCheck;
+  cancel: () => void;
+  groups: ReadonlyMap<string, AccountDisplayGroup>;
+  assign: (key: AccountKey, groupId: string | null) => Promise<void>;
+  groupBusy: boolean;
+  pending: boolean;
+  refreshFailed?: boolean;
+  refresh: AccountManagerProps['onRefresh'];
+  inputs: unknown[];
+}
+
+// build 只捕获这一行用到的模型字段、操作和状态。快照其他行变化不重建已展开的详情和菜单。
+const ManagedRow = memo(function ManagedRow({ source, related, build, now, open, onToggle, usage, cancel, groups, assign, groupBusy, pending, refreshFailed, refresh }: ManagedRowProps) {
+  // 独立嵌入没有看板的共享失败集合，仍须处理拒绝并显示行级错误。
+  const [localFailure, setLocalFailure] = useState(false);
+  const failed = refreshFailed ?? localFailure;
+  const model = build();
+  const { family, id, login, displayGroupId } = source;
+  const issue = loginIssue(source, now);
+  const quotaRow = related?.family === 'codebuddy' ? related : source;
+  const unknownAuth = (family === 'codex' || family === 'dsh') && source.authMode == null;
+  const noQuota = (family === 'codex' || family === 'dsh') && !model.hasQuota;
+  const loginOnly = !model.hasQuota || (source.quota.status === 'unavailable' && family !== 'codebuddy');
+  const sample = quotaRow.quota;
+  const credits = quotaRow.family === 'codebuddy' ? quotaRow.credits : null;
+  const value = quotaRow.family === 'claude' ? quotaRow.quota.value : null;
+  const windows = value ? (value.kind === 'kiro' ? kiroWindows(value.info) : claudeWindows(value.info))
+    : quotaRow.family === 'codex' && !noQuota && quotaRow.quota.value ? codexWindows(quotaRow.quota.value)
+    : quotaRow.family === 'agy' && quotaRow.quota.value ? agyWindows(quotaRow.quota.value)
+    : [];
+  const past = quotaRow.family === 'codebuddy'
+    ? !!quotaRow.quota.value?.some(w => w.resetAt != null && w.resetAt <= now)
+    : windows.some(w => w.resetsAt != null && w.resetsAt <= now);
+  const creditsPast = !!credits?.value?.groups?.some(g => g.resetsAt != null && g.resetsAt <= now);
+  const stale = (sample.value && quotaIssue(sample)) || (credits?.value && quotaIssue(credits)) || (past || creditsPast ? '重置待确认' : null);
+  const group = displayGroupId == null ? undefined : groups.get(displayGroupId);
+  if (source.family === 'claude' && source.kiro && (sample.status === 'unknown' || sample.status === 'unavailable')) model.summary = { kind: 'none' };
+  if (issue) {
+    model.problem = { text: issue, action: model.problem?.action };
+    model.badges = model.badges.filter(b => b.tone !== 'delegate');
+    model.menu = model.menu.filter(it => it === 'sep' || !['switch', 'main', 'test', 'reset-probe'].includes(it.key) && !it.key.startsWith('delegate:'));
+  }
+  if (unknownAuth) {
+    model.menu = model.menu.filter(it => it === 'sep' || !['test', 'reset-probe'].includes(it.key));
+    model.summary = { kind: 'none' };
+    model.detail = null;
+  }
+  if (login.status === 'unknown' && !sample.value && family === 'dsh') model.detail = null;
+  if (group) model.sub = [group.name, model.sub].filter(Boolean).join(' · ');
+  if (!noQuota && stale) model.flag = { text: `${stale} · 上次有效值`, tone: 'danger' };
+  if (source.family === 'claude' && source.codebuddy) model.remove.note = SOFT_REMOVE;
+  // 显示组与类型标签分开；不将组名或整份源行传给写接口。
+  if (groups.size) model.menu.unshift({
+    key: 'display-group', label: '展示分组', hint: group?.name, disabled: groupBusy,
+    // 只为打开的菜单构造选项，避免账号数 × 组数的常驻开销。
+    get sub() {
+      return [{ groupId: null, name: '未分组' }, ...groups.values()].map(g => ({
+        key: `group:${g.groupId ?? ''}`, label: g.name, checked: g.groupId === displayGroupId,
+        onSelect: () => { if (g.groupId !== displayGroupId) void assign({ family, id }, g.groupId); },
+      }));
+    },
+  });
+  const progress = loginOnly ? '正在刷新登录状态…' : '刷新中…';
+  const failure = loginOnly ? '登录状态刷新失败，请重试。' : '刷新失败，请重试。';
+  if (refresh) model.menu.unshift({ key: 'refresh', label: pending ? progress : loginOnly ? '刷新登录状态' : '刷新账号', icon: 'refresh', disabled: pending,
+    onSelect: async () => {
+      try { await refresh({ family, id }); setLocalFailure(false); }
+      catch { setLocalFailure(true); }
+    } });
+  if (!open) {
+    if (pending) model.badges.push({ text: progress });
+    if (failed) model.badges.push({ text: failure, tone: 'danger' });
+  }
+  model.detail = <>
+    <div className="cz-am-detail__meta cz-am-sample">
+      <span>上次登录 {login.lastLoginAt == null ? '未知' : formatAbsoluteTime(login.lastLoginAt)}</span>
+      {login.checkedAt != null && <span>登录检查 {formatAbsoluteTime(login.checkedAt)}</span>}
+      {login.expiresAt != null && <span>登录到期 {formatAbsoluteTime(login.expiresAt)}</span>}
+      {unknownAuth && <span>认证方式未知</span>}
+      {noQuota ? <span>额度 · 不可查询</span>
+        : <SampleTime label={credits ? '观测' : '额度'} sample={sample} historical={!!issue || past} />}
+      {credits && <SampleTime label="积分" sample={credits} historical={!!issue || creditsPast} />}
+      {pending && <span role="status">{progress}</span>}
+      {failed && <span role="alert" className="is-danger">{failure}</span>}
+    </div>
+    {model.detail}
+    {quotaRow.family === 'codebuddy' && (related || login.status === 'invalid' || login.status === 'loggedOut') && (sample.value || credits?.value) &&
+      <CodeBuddyQuotaView quota={quotaRow.quota.value ?? undefined} credits={quotaRow.credits.value ?? undefined} now={now} />}
+    {family === 'dsh' && !noQuota && source.quota.value && (login.status === 'invalid' || login.status === 'loggedOut') &&
+      <DshQuotaView a={{ ...source, loggedIn: false, running: source.running ?? 0, baseUrl: source.origin, quota: source.quota.value }} now={now} />}
+    {(family === 'agy' || (family === 'codex' && source.authMode === 'chatgpt')) && windows.length > 0 && (login.status === 'invalid' || login.status === 'loggedOut') && <QuotaLines windows={windows} now={now} />}
+  </>;
+  return <AccountRow model={model} open={open} onToggle={onToggle} removing={!!usage} removeUsage={usage} onCancelRemove={cancel} />;
+}, (a, b) => a.source === b.source && a.related === b.related && a.now === b.now && a.open === b.open
+  && a.usage === b.usage && a.groups === b.groups && a.groupBusy === b.groupBusy && a.pending === b.pending
+  && a.refreshFailed === b.refreshFailed && a.inputs.length === b.inputs.length && a.inputs.every((value, i) => value === b.inputs[i]));
+
+function DisplayGroups({ family, groups, close }: { family: AccountFamily; groups: AccountDisplayGroup[]; close: () => void }) {
+  const [editing, setEditing] = useState<AccountDisplayGroup | null>(null);
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const save = async (body: AccountDisplayGroupRequest) => {
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      await changeDisplayGroup(body);
+      setEditing(null);
+      setName('');
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const value = name.trim();
+  const valid = !!value && !busy && (!editing || groups.includes(editing)) && !groups.some(g => g.name === value);
+  return <Dialog title="展示分组" dismiss="form" size="sm" busy={busy} onClose={close}>
+    <p className="ui-dialog__note">仅用于同族账号展示。在账号的更多操作中分组，不影响模型映射、默认账号或委派。删除组不会删除账号。</p>
+    <form className="cz-am-tool" onSubmit={e => {
+      e.preventDefault();
+      if (valid) void save(editing ? { op: 'rename', family, groupId: editing.groupId, name: value } : { op: 'create', family, name: value });
+    }}>
+      <TextField data-autofocus aria-label="展示组名称" placeholder="展示组名称" value={name} disabled={busy} onChange={e => setName(e.target.value)} />
+      <Button type="submit" size="sm" disabled={!valid}>{editing ? '保存' : '新建'}</Button>
+      {editing && <Button size="sm" disabled={busy} onClick={() => { setEditing(null); setName(''); }}>取消</Button>}
+    </form>
+    {failed && <p role="alert">展示组更新失败，请重试。</p>}
+    {groups.map(g => <div className="cz-am-tool" key={g.groupId}>
+      <span>{g.name}</span>
+      <Button size="sm" disabled={busy} onClick={() => { setEditing(g); setName(g.name); }}>改名</Button>
+      <Button size="sm" variant="danger" disabled={busy} onClick={() => save({ op: 'delete', family, groupId: g.groupId })}>删除组</Button>
+    </div>)}
+  </Dialog>;
+}
+
+function RemovedList({ snapshot, close }: { snapshot: AccountSnapshot; close: () => void }) {
+  const [target, setTarget] = useState<RemovedAccount | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  // 只认仍在当前快照中的同一条墓碑，不能通过同名、同 id 或不同族的记录续接确认。
+  const live = useMemo(() => new Set(snapshot.rows.map(a => `${a.family}:${a.id}`)), [snapshot.rows]);
+  const allowed = (row: RemovedAccount) => row.id !== 'default' && !live.has(`${row.family}:${row.id}`)
+    && (row !== target || snapshot.removed.includes(row)) && !loginBlocksRemoval(snapshot, row);
+  const purge = async () => {
+    if (busy || !target || !allowed(target)) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      await purgeAccount({ family: target.family, id: target.id });
+      setTarget(null);
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (target) return <Dialog key="confirm" alert title={`彻底清理「${target.label || '未命名账号'}」？`} dismiss="form" size="sm"
+    busy={busy} onClose={() => setTarget(null)} footer={({ close }) => <>
+      <Button data-autofocus disabled={busy} onClick={close}>取消</Button>
+      <Button variant="danger" className="is-solid" disabled={busy || !allowed(target)} onClick={purge}>{busy ? '清理中…' : '确认彻底清理'}</Button>
+    </>}>
+    <p className="ui-dialog__text">{DELEGATE_GROUP_LABEL[target.family]} · {formatAbsoluteTime(target.removedAt)} 移除。将清理该账号专属的本地数据和凭据，此操作不可撤销。</p>
+    {!allowed(target) ? <p role="alert">记录已变化，请返回重新选择。</p> : failed && <p role="alert">无法安全清理，请确认账号已停止使用后重试。</p>}
+  </Dialog>;
+  return <Dialog key="list" title="已移除" dismiss="outside" size="sm" onClose={close}>
+    {!snapshot.removed.length && <p className="ui-dialog__note">没有已移除的账号</p>}
+    {snapshot.removed.map(r => <div className="cz-am-tool" key={`${r.family}:${r.id}`}>
+      <span>{r.label || '未命名账号'} · {DELEGATE_GROUP_LABEL[r.family]} · {formatAbsoluteTime(r.removedAt)}</span>
+      <Button size="sm" variant="danger" disabled={!allowed(r)} onClick={() => { setFailed(false); setTarget(r); }}>彻底清理</Button>
+    </div>)}
+  </Dialog>;
+}
+
 /** 把账号占用查询结果转成移除确认里的提示条 */
 export function formatAccountUsageLines(
   usage: AccountUsage,
@@ -190,8 +416,8 @@ export function formatAccountUsageLines(
   const lines: string[] = [];
   if (usage.running > 0) {
     lines.push(family === 'claude'
-      ? `${usage.running} 个会话或委派正在执行，移除会中断它们`
-      : `${usage.running} 个委派正在执行，移除会中断它们`);
+      ? `${usage.running} 个会话或委派正在执行`
+      : `${usage.running} 个委派正在执行`);
   }
   if (usage.boundSessions > 0) {
     lines.push(`${usage.boundSessions} 个会话绑定了它，打开这些会话时会让你重新选账号`);
@@ -209,10 +435,11 @@ export function formatAccountUsageLines(
   return lines;
 }
 
-/** 卡片里改备注名：Enter 保存，Esc 取消（通过 useDismiss 分层，不关外层面板） */
-function RenameField({ initial, onSave, onCancel, ariaLabel = '修改备注名', saveLabel = '保存备注名', placeholder = '输入备注名', maxLength = 40, listId }: {
+/** 行内备注 / 类型：框内 Esc 和显式结束才归焦，外点仍由 useDismiss 分层处理。 */
+function RenameField({ initial, onSave, onSaved, onCancel, ariaLabel = '修改备注名', saveLabel = '保存备注名', placeholder = '输入备注名', maxLength = 40, listId }: {
   initial: string;
   onSave: (v: string) => Promise<boolean>;
+  onSaved?: (value: string, restoreFocus: boolean) => void;
   onCancel: () => void;
   ariaLabel?: string;
   saveLabel?: string;
@@ -225,19 +452,67 @@ function RenameField({ initial, onSave, onCancel, ariaLabel = '修改备注名',
   const [busy, setBusy] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const restoreAfterBusy = useRef(false);
   useDismiss(true, boxRef, onCancel);
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
   }, []);
+  useLayoutEffect(() => {
+    if (busy || !restoreAfterBusy.current) return;
+    restoreAfterBusy.current = false;
+    if (document.activeElement === document.body && !boxRef.current?.closest('[inert]')) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [busy]);
+  const savingTag = busy && !!onSaved;
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!savingTag || !restoreAfterBusy.current || !box) return;
+    const panel = box.closest('.cz-acct-mgr');
+    if (!panel) return;
+    // disabled 可能使焦点落到 BODY；若用户已转到别处，即使随后失焦也不再归焦。
+    const moved = (event: Event) => {
+      if (event.target instanceof Node && !box.contains(event.target)) restoreAfterBusy.current = false;
+    };
+    panel.addEventListener('focusin', moved);
+    return () => panel.removeEventListener('focusin', moved);
+  }, [savingTag]);
+  const finish = (saved?: string) => {
+    const box = boxRef.current;
+    if (!box?.isConnected) return;
+    const active = document.activeElement;
+    const restore = box.contains(active) || (restoreAfterBusy.current && active === document.body);
+    // 类型保存后，触发器可能随分组一起替换。交给面板在结束编辑的提交中归焦。
+    if (saved !== undefined && onSaved) return onSaved(saved, restore && restoreAfterBusy.current && !box.closest('[inert]'));
+    if (restore) {
+      const more = box.closest('[data-row]')?.querySelector<HTMLButtonElement>('.cz-am-more');
+      if (more?.isConnected && more.tabIndex >= 0 && !more.matches(':disabled') && !more.closest('[inert]')) {
+        more.focus({ preventScroll: true });
+      }
+    }
+    onCancel();
+  };
   const save = async () => {
-    if (busy) return;
+    const box = boxRef.current;
+    if (busy || !box?.isConnected) return;
+    restoreAfterBusy.current = box.contains(document.activeElement);
     setBusy(true);
-    const ok = await onSave(draft.trim());
-    if (!ok) setBusy(false);
+    const value = draft.trim();
+    const ok = await onSave(value);
+    // 外点、切族或重开后，旧请求只能更新数据，不能结束新的编辑器。
+    if (boxRef.current !== box || !box.isConnected) return;
+    if (ok) finish(value);
+    else setBusy(false);
   };
   return (
-    <div ref={boxRef} className="cz-acct-card__edit">
+    <div ref={boxRef} className="cz-acct-card__edit" onKeyDown={e => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+      e.preventDefault();
+      finish();
+    }}>
       <input
         ref={inputRef}
         className="cz-acct-card__input"
@@ -250,13 +525,14 @@ function RenameField({ initial, onSave, onCancel, ariaLabel = '修改备注名',
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             e.preventDefault();
             void save();
           }
         }}
       />
       <button type="button" className="cz-acct-mgr__btn" aria-label={saveLabel} disabled={busy} onClick={() => void save()}>保存</button>
-      <button type="button" className="cz-acct-mgr__btn" aria-label="取消修改" disabled={busy} onClick={onCancel}>取消</button>
+      <button type="button" className="cz-acct-mgr__btn" aria-label="取消修改" disabled={busy} onClick={() => finish()}>取消</button>
     </div>
   );
 }
@@ -274,19 +550,35 @@ const SERVICE_TEXT: Record<NonNullable<ComponentStatus['service']>['state'], str
  * Kiro 分组底下组件的一行状态：kiro.rs 是版本 · 服务状态 · 可用账号数；Kiro CLI 是版本 · 能否用作子代理。
  * 没装时给「安装」按钮，安装中每秒读一次状态。更新、启停在桌面客户端的组件页
  */
-function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { version: number; id?: 'kiro' | 'kirocli'; label?: string; idle?: string }) {
-  const [comp, setComp] = useState<ComponentStatus | null>(null);
+function KiroEngines() {
+  const [items, setItems] = useState<ComponentStatus[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const inspect = async () => {
+    setLoading(true);
+    try {
+      setItems((await api.kiroComponents()).list);
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  };
+  return items ? <>
+    <KiroEngineNote initial={items.find(c => c.id === 'kiro')} />
+    <KiroEngineNote initial={items.find(c => c.id === 'kirocli')} id="kirocli" label="Kiro CLI" idle="已登录的 Kiro 账号可直接用作子代理" />
+  </> : <Button size="sm" variant="ghost" disabled={loading} onClick={inspect}>
+    {loading ? '正在读取…' : failed ? '读取失败，重试' : '查看 kiro.rs / Kiro CLI 状态'}
+  </Button>;
+}
+
+function KiroEngineNote({ initial, id = 'kiro', label = 'kiro.rs', idle }: { initial?: ComponentStatus; id?: 'kiro' | 'kirocli'; label?: string; idle?: string }) {
+  const [comp, setComp] = useState<ComponentStatus | null>(initial ?? null);
   const [installing, setInstalling] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
-  const load = () => api.components().then((l) => l.list.find((c) => c.id === id) ?? null);
-
-  useEffect(() => {
-    let alive = true;
-    load().then((c) => alive && setComp(c), () => {});
-    return () => { alive = false; };
-  }, [version]);
+  const load = () => api.kiroComponents().then((l) => l.list.find((c) => c.id === id) ?? null);
 
   const running = comp?.job?.state === 'running';
   useEffect(() => {
@@ -313,8 +605,8 @@ function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { ver
     setErr(null);
     try {
       setComp(await api.updateComponent(id));
-    } catch (e) {
-      setErr(msg(e));
+    } catch {
+      setErr('安装失败，请稍后重试。');
     } finally {
       setInstalling(false);
     }
@@ -350,14 +642,14 @@ function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { ver
           )
         ) : (
           parts.length > 0 && (
-            <span className={`cz-kiro-eng__step${short ? ' is-warn' : ''}${quiet ? ' is-quiet' : ''}`} role="status" title={svc?.error ?? undefined}>
+            <span className={`cz-kiro-eng__step${short ? ' is-warn' : ''}${quiet ? ' is-quiet' : ''}`} role="status">
               {parts.join(' · ')}
             </span>
           )
         )}
       </div>
-      {svc?.state === 'failed' && svc.error && <div className="cz-kiro-eng__err" role="alert">{svc.error}</div>}
-      {comp.job?.state === 'failed' && comp.job.error && <div className="cz-kiro-eng__err" role="alert">{comp.job.error}</div>}
+      {svc?.state === 'failed' && svc.error && <div className="cz-kiro-eng__err" role="alert">服务启动失败，请检查组件状态。</div>}
+      {comp.job?.state === 'failed' && comp.job.error && <div className="cz-kiro-eng__err" role="alert">组件安装失败，请稍后重试。</div>}
       {err && <div className="cz-kiro-eng__err" role="alert">{err}</div>}
     </div>
   );
@@ -365,6 +657,7 @@ function KiroEngineNote({ version, id = 'kiro', label = 'kiro.rs', idle }: { ver
 
 
 type SectionKind = ClaudeKind | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
+type TagEdit = { id: string; section: ClaudeKind; initial: string | null; grouped: boolean; token: number };
 
 /** 暂时没装对应 CLI 时分组里的说明 */
 const NOT_INSTALLED: Partial<Record<SectionKind, string>> = {
@@ -382,21 +675,58 @@ export function AccountManager(p: AccountManagerProps) {
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
   // 总用量面板：'all' = 从标题栏打开；账号 = 从账号行「⋯ → 用量」打开并预选该账号
   const [ledgerTarget, setLedgerTarget] = useState<LedgerTarget | 'all' | null>(null);
-  const modalCovered = covered || ledgerTarget !== null;
+  const [tools, setTools] = useState<AccountFamily | 'removed' | null>(null);
+  const [groupBusy, setGroupBusy] = useState<string | null>(null);
+  const [groupError, setGroupError] = useState(false);
+  const modalCovered = covered || ledgerTarget !== null || tools !== null;
   useFocusTrap(panelRef, !modalCovered);
-  const close = () => requestClose(p.onClose);
+  const close = () => {
+    tagToken.current++;
+    tagFocus.current = null;
+    if (switching) cancelSwitch();
+    p.onLeaveSection?.();
+    requestClose(p.onClose);
+  };
   useDismiss(!modalCovered, panelRef, close);
-  /** 正在改备注名 / 类型的行：c:<id> / t:<id> / g:<id> … */
-  const [editing, setEditing] = useState<string | null>(null);
+  /** 备注沿用行 key；类型编辑只固定 Claude 存储族当前行的展示分组，不冻结行数据。 */
+  const [editing, setEditing] = useState<string | TagEdit | null>(null);
+  const tagEdit = typeof editing === 'object' ? editing : null;
+  const tagToken = useRef(0);
+  const tagFocus = useRef<{ edit: TagEdit; expected: string } | null>(null);
   const [mainBusy, setMainBusy] = useState<string | null>(null);
   /** 左侧选中的服务商 */
   const [sel, setSel] = useState<SectionKind>('claude');
+  const [target, setTarget] = useState<SectionKind>(sel);
+  const [isPending, startTransition] = useTransition();
+  const switching = isPending && target !== sel;
+  const cancelSwitch = () => {
+    // 覆盖队列中尚未提交的切换（包括同一批点击），也保留仍挂载的编辑框。
+    setTarget(sel);
+    setSel(sel);
+    if (editing) setEditing(editing);
+  };
   /** 行默认展开，这里记手动收起的行；正在确认移除的行同一时间只有一行 */
   const [closedRows, setClosedRows] = useState<ReadonlySet<string>>(() => new Set());
-  const [removing, setRemoving] = useState<{ key: string; family: AccountFamily; id: string; loading: boolean; usage: AccountUsage | null } | null>(null);
+  const [removing, setRemoving] = useState<{ key: string; source: SourceRow; loading: boolean; usage: AccountUsage | null } | null>(null);
   const removeSeqRef = useRef(0);
 
   const list = data?.list ?? [];
+  const linked = useMemo(() => new Set(data?.list.flatMap(a => a.codebuddy ? [a.codebuddy.accountId] : [])), [data?.list]);
+  const { snapshot = null, sources } = p;
+  const family = sel === 'api' || sel === 'kiro' ? 'claude' : sel;
+  const groups = useMemo(() => snapshot?.displayGroups.filter(g => g.family === family) ?? [], [snapshot?.displayGroups, family]);
+  const groupIndex = useMemo(() => new Map(groups.map(g => [g.groupId, g])), [groups]);
+  const assign = async ({ family, id }: AccountKey, groupId: string | null) => {
+    setGroupBusy(`${family}:${id}`);
+    setGroupError(false);
+    try {
+      await changeDisplayGroup({ op: 'set', family, id, groupId });
+    } catch {
+      setGroupError(true);
+    } finally {
+      setGroupBusy(null);
+    }
+  };
 
   const labelOfAccount = (family: AccountFamily, id: string): string => {
     switch (family) {
@@ -427,9 +757,11 @@ export function AccountManager(p: AccountManagerProps) {
     }
   };
 
-  const startRemove = (key: string, family: AccountFamily, id: string) => {
+  const startRemove = (key: string, source: SourceRow) => {
+    p.onLeaveSection?.();
+    const { family, id } = source;
     const seq = ++removeSeqRef.current;
-    setRemoving({ key, family, id, loading: true, usage: null });
+    setRemoving({ key, source, loading: true, usage: null });
     const fetcher = p.loadAccountUsage ?? api.accountUsage;
     void fetcher(family, id).then(
       (usage) => {
@@ -448,15 +780,24 @@ export function AccountManager(p: AccountManagerProps) {
     setRemoving(null);
   };
 
-  const removeUsageOf = (key: string): RemoveUsageState | undefined => {
+  const removeUsageOf = (key: string, blocked?: string): RemovalCheck | undefined => {
     if (!removing || removing.key !== key) return undefined;
-    if (removing.loading) return { loading: true, lines: [], hasRunning: false };
-    if (!removing.usage) return { loading: false, lines: [], hasRunning: false };
-    return {
-      loading: false,
-      lines: formatAccountUsageLines(removing.usage, removing.family, (id) => labelOfAccount(removing.family, id)),
-      hasRunning: removing.usage.running > 0,
+    const { usage: result, loading, source } = removing;
+    const { family, id } = source;
+    // 复核只覆盖点击时那一行的旧运行计数；新行和登录保护不能被迟到的空闲结果覆盖。
+    if (sources?.get(`${family}:${id}`) !== source) blocked ??= '账号状态已变化，请取消后重新检查占用。';
+    else if (blocked === RUNNING_BLOCK && source.running) blocked = undefined;
+    const usage = result && Number.isSafeInteger(result.running) && result.running >= 0
+      && Number.isSafeInteger(result.boundSessions) && result.boundSessions >= 0
+      && typeof result.isDefault === 'boolean'
+      && (!result.isDefault || result.nextDefault === null || (typeof result.nextDefault === 'string' && !!result.nextDefault.trim()))
+      && Array.isArray(result.delegateDefault) && result.delegateDefault.every(g => typeof g === 'string' && Object.hasOwn(DELEGATE_GROUP_LABEL, g))
+      ? result : null;
+    const check: RemoveUsageState = {
+      loading, hasRunning: !!usage && usage.running > 0,
+      lines: usage ? formatAccountUsageLines(usage, family, id => labelOfAccount(family, id)) : [],
     };
+    return { ...check, blocked: blocked ?? (!loading && !usage ? '无法确认占用，请取消后重试。' : undefined) };
   };
 
   const delegateAct = (group: DelegateAccountGroup, accountId: string, label: string): RowAct | null => {
@@ -516,31 +857,35 @@ export function AccountManager(p: AccountManagerProps) {
     label: '用量',
     icon: 'chart',
     title: `查看「${title}」用量`,
-    onSelect: () => setLedgerTarget(target),
+    onSelect: () => { p.onLeaveSection?.(); setLedgerTarget(target); },
   });
 
-  const removeAct = (key: string, family: AccountFamily, id: string): RowAct => ({
-    key: 'remove',
-    label: '移除',
-    icon: 'trash',
-    danger: true,
-    onSelect: () => startRemove(key, family, id),
-  });
+  const removeActs = (key: string, family: AccountFamily, id: string): RowAct[] => {
+    const source = sources?.get(`${family}:${id}`);
+    const blocked = removalBlock(snapshot, source);
+    const acts: RowAct[] = [];
+    if (source && blocked === RUNNING_BLOCK) acts.push({
+      key: 'recheck-usage', label: '重新检查占用', icon: 'refresh', hint: '移除前检查',
+      onSelect: () => startRemove(key, source),
+    });
+    acts.push({
+      key: 'remove', label: '移除', icon: 'trash', danger: true,
+      disabled: !!blocked, hint: blocked, title: blocked,
+      onSelect: blocked || !source ? undefined : () => startRemove(key, source),
+    });
+    return acts;
+  };
 
   const renameField = (initial: string, onSave: (v: string) => Promise<boolean>) => (
     <RenameField
       initial={initial}
       onCancel={() => setEditing(null)}
-      onSave={async (v) => {
-        const ok = await onSave(v);
-        if (ok) setEditing(null);
-        return ok;
-      }}
+      onSave={onSave}
     />
   );
 
   const fromWin = (w: QuotaWindow | null): RowSummary =>
-    w ? { kind: 'pct', left: remainingOf(w), reset: fmtCountdown(w.resetsAt, now) || undefined } : { kind: 'fail' };
+    w ? { kind: 'pct', left: remainingOf(w), reset: windowReset(w, now) } : { kind: 'fail' };
 
   const eyeOf = (family: AccountFamily, id: string, a: { showInQuota?: boolean }, kind: Parameters<typeof hasQuotaData>[0], entry?: Parameters<typeof hasQuotaData>[1]) => ({
     hasQuota: hasQuotaData(kind, entry),
@@ -559,6 +904,22 @@ export function AccountManager(p: AccountManagerProps) {
     return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
   };
 
+  // 只用同轮探测的白名单观测。发送失败同步写入两个时间，未固定则在成功发送后完成三次检查。
+  const probeAlert = (rp: ResetProbeStatus): RowBadge => {
+    const { lastTest: test, lastRun: run } = rp;
+    if (run?.ok === false && test && Number.isFinite(test.at) && Number.isFinite(run.at)) {
+      // 手动重试失败只更新 lastTest，上一轮的 checks 和窗口可能仍然保留。
+      if (test.ok === false && (test.at > run.at || (test.at === run.at && (rp.checks === undefined || rp.checks === 0)))) {
+        return { text: '探测失败', tone: 'danger', title: '探测失败：测试请求未成功' };
+      }
+      if (test.ok === true && test.at < run.at && rp.checks === 3 && run.window === rp.window) {
+        const label = run.window === 'weekly' ? '周窗口' : '5h 窗口';
+        return { text: '探测告警', tone: 'danger', title: `${label}未固定：连续 3 次检测重置时间未固定` };
+      }
+    }
+    return { text: '探测告警', tone: 'danger', title: '探测告警' };
+  };
+
   const renderProbeBar = (opts: {
     show: boolean;
     rp?: ResetProbeStatus;
@@ -570,7 +931,7 @@ export function AccountManager(p: AccountManagerProps) {
     const rp = opts.rp;
     const rpWinLabel = rp?.window === 'weekly' ? '周窗口' : '5h 窗口';
     const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
-    const lastTest = rp?.lastTest ?? opts.lastTest ?? (opts.localRes ? { ok: opts.localRes.ok, ms: opts.localRes.ms, model: opts.localRes.model, error: opts.localRes.error } : undefined);
+    const lastTest = rp?.lastTest ?? opts.lastTest ?? opts.localRes;
     const lastRun = rp?.lastRun;
     const lrWinLabel = lastRun?.window === 'weekly' ? '周窗口' : '5h 窗口';
     if (!opts.isTesting && !isProbing && !lastTest && !lastRun && !rp?.enabled) return null;
@@ -583,9 +944,9 @@ export function AccountManager(p: AccountManagerProps) {
             </span>
           ) : rp?.state === 'checking' ? (
             <>
-              {rp.lastTest?.ok && (
+              {rp.lastTest?.ok && (!lastRun || rp.lastTest.at > lastRun.at) && (
                 <span className="cz-am-probe-ok">
-                  连通 · {(rp.lastTest.ms / 1000).toFixed(1)}s{rp.lastTest.model ? ` · ${rp.lastTest.model}` : ''}
+                  连通 · {(rp.lastTest.ms / 1000).toFixed(1)}s{rp.lastTest.model ? ` · ${rp.lastTest.model}` : ''} · {formatAbsoluteTime(rp.lastTest.at)}
                 </span>
               )}
               <span className="cz-am-probe-loading" role="status">
@@ -600,31 +961,28 @@ export function AccountManager(p: AccountManagerProps) {
                 </span>
               ) : null}
               {rp?.enabled && rp.state === 'warn' ? (
-                <span className="is-danger" role="alert">{rp.warning || `${rpWinLabel}未固定：连续 3 次检测重置时间未固定`}</span>
+                <span className="is-danger" role="alert">{probeAlert(rp).title}</span>
               ) : lastRun ? (
                 lastRun.ok ? (
                   <span className="cz-am-probe-ok">
-                    {lrWinLabel}已固定{lastRun.resetsAt ? ` · 重置 ${formatProbeTime(lastRun.resetsAt, now)}` : ''}
+                    {lrWinLabel}已固定{lastRun.resetsAt ? ` · 重置 ${formatProbeTime(lastRun.resetsAt, now)}` : ''} · 探测于 {formatAbsoluteTime(lastRun.at)}
                   </span>
                 ) : (
-                  <span className="is-danger" role="status">
-                    {lastRun.error
-                      ? (lastRun.error.includes('未固定') ? lastRun.error : `探测失败：${lastRun.error}`)
-                      : '探测失败'}
-                  </span>
+                  <span className="is-danger" role="status">探测失败</span>
                 )
               ) : null}
               {rp?.enabled && rp.state === 'waiting' && rp.nextAt && (
                 <span>下次探测 {formatProbeTime(rp.nextAt, now)}（{rpWinLabel}）</span>
               )}
-              {!opts.isTesting && lastTest ? (
+              {!opts.isTesting && lastTest && rp?.state !== 'warn' && (!lastRun || lastRun.ok) ? (
                 lastTest.ok ? (
                   <span className="cz-am-probe-ok">
                     连通 · {(lastTest.ms / 1000).toFixed(1)}s{lastTest.model ? ` · ${lastTest.model}` : ''}
+                    {'at' in lastTest && typeof lastTest.at === 'number' && ` · ${formatAbsoluteTime(lastTest.at)}`}
                   </span>
-                ) : (!lastRun || lastRun.ok) && !(rp?.enabled && rp.state === 'warn') ? (
-                  <span className="is-danger" role="status">失败：{lastTest.error || '测试失败'}</span>
-                ) : null
+                ) : (
+                  <span className="is-danger" role="status">测试失败</span>
+                )
               ) : null}
             </>
           )}
@@ -655,7 +1013,7 @@ export function AccountManager(p: AccountManagerProps) {
     const badges: RowBadge[] = [];
     if (usable && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (kind === 'kiro' && usable && a.kiro?.kirocliDelegateDefault) badges.push({ text: 'Kiro CLI 默认', tone: 'delegate' });
-    if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
+    if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push(probeAlert(rp));
     const issue = kiroIssue(a);
     if (issue) badges.push({ text: issue, tone: 'danger' });
     // 只有已登录、本机装了 kiro-cli、但这个账号用不了时才提示（凭据本身的问题已经由 kiroIssue 显示）
@@ -678,16 +1036,15 @@ export function AccountManager(p: AccountManagerProps) {
     const hasMeta = !!(subEst || (exp && exp.tone !== 'danger') || metaApiNote || proxyFailed || cliIssue);
     const q = quotas[a.id] ?? { status: 'loading' as const };
     const kb = kiroBalances[a.id] ?? { status: 'loading' as const };
+    const monthly = kind === 'kiro' && kb.status === 'ok' ? kiroWindows(kb.info)[0] : null;
     const summary: RowSummary = !usable ? { kind: 'none' }
       : kind === 'claude'
         ? (q.status === 'loading' ? { kind: 'loading' } : q.status === 'ok' ? fromWin(tightestWindow(claudeWindows(q.info))) : q.status === 'fail' ? { kind: 'fail' } : { kind: 'none' })
         : kind === 'kiro'
-          ? (kb.status === 'loading' ? { kind: 'loading' } : kb.status === 'ok' ? fromWin(kiroWindow(kb.info)) : { kind: 'fail' })
+          ? (kb.status === 'loading' ? { kind: 'loading' } : kb.status === 'fail' ? { kind: 'fail' } : monthly ? fromWin(monthly) : { kind: 'none' })
           : { kind: 'none' };
-    const quota = !usable ? null
-      : kind === 'claude' ? <AccountQuota state={q} now={now} />
-        : kind === 'kiro' ? <KiroQuotaView state={kb} now={now} />
-          : null;
+    const quota = kind === 'claude' && (q.status === 'ok' || q.status === 'fail') ? <AccountQuota state={q} now={now} />
+      : kind === 'kiro' && (kb.status === 'ok' || sources?.get(`claude:${a.id}`)?.quota.status === 'failed') ? <KiroQuotaView state={kb} now={now} /> : null;
     const probeMeta = renderProbeBar({
       show: usable,
       rp,
@@ -699,7 +1056,7 @@ export function AccountManager(p: AccountManagerProps) {
     const runProbe = supportsProbe && p.onRunResetProbe ? () => p.onRunResetProbe?.('claude', a.id) : undefined;
     const onTest = runProbe ?? (p.onTestAccount ? () => p.onTestAccount?.('claude', a.id) : undefined);
     const key = `c:${a.id}`;
-    const tagKey = `t:${a.id}`;
+    const edit = tagEdit?.section === kind && tagEdit.id === a.id ? tagEdit : null;
     const tag = a.apiTag ?? null;
     // Kiro / CodeBuddy 主账号的地址与 Key 由 Cosyee 托管，只能改备注与类型；普通 API 在编辑对话框里一起改
     const managed = !!a.kiro || !!a.codebuddy;
@@ -726,15 +1083,17 @@ export function AccountManager(p: AccountManagerProps) {
       a.api && !a.codebuddy ? { key: 'edit', label: '编辑', icon: 'pencil', onSelect: () => p.onEditApi(a) } : null,
       kind === 'kiro' && usable ? { key: 'relogin', label: '重新登录', icon: 'refresh', onSelect: () => p.onRelogin(a) } : null,
       a.modelMap && usable && p.onEditModelMap ? { key: 'modelmap', label: '模型映射', icon: 'transfer', onSelect: () => p.onEditModelMap?.(a) } : null,
-      !a.isDefault && (!a.api || a.codebuddy) ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
-      managed && p.onSetApiTag ? { key: 'tag', label: '类型', icon: 'tag', onSelect: () => setEditing(tagKey) } : null,
+      !a.isDefault && (!a.api || a.codebuddy) ? { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) } : null,
+      managed && p.onSetApiTag ? { key: 'tag', label: '类型', icon: 'tag', opensInlineEditor: true,
+        onSelect: () => setEditing({ id: a.id, section: kind, initial: tag, token: ++tagToken.current,
+          grouped: !!panelRef.current?.querySelector('.cz-am-list > .cz-am-grp') }) } : null,
       'sep',
       maxRunsAct('claude', a),
       usageAct({ backend: 'claude', account: a.id, accountName: title, brand: kind, plan }, title),
       kind === 'claude' ? { key: 'renew', label: '续期', icon: 'refresh', title: '重新授权以延长登录有效期', onSelect: () => p.onRelogin(a) } : null,
       disableAct('claude', a),
       'sep',
-      removeAct(key, 'claude', a.id),
+      ...removeActs(key, 'claude', a.id),
     ];
     return {
       key,
@@ -759,22 +1118,27 @@ export function AccountManager(p: AccountManagerProps) {
       remove: {
         confirmText: `移除账号「${title}」？`,
         note: a.isDefault ? LOCAL_REMOVE_NOTE : a.codebuddy ? '会删除这个主代理账号；CodeBuddy 账号本身不受影响，skill、设置和会话历史是共享的' : REMOVE_NOTE[kind],
-        onConfirm: (force) => p.onRemove(a, force),
+        onConfirm: () => p.onRemove(a),
       },
       tag,
-      editing: editing === tagKey ? (
+      editing: edit ? (
         <RenameField
-          initial={tag ?? ''}
+          key={edit.token}
+          initial={edit.initial ?? ''}
           ariaLabel="修改类型"
           saveLabel="保存类型"
           placeholder="类型，如 wb、kiro；留空 = 无类型"
           maxLength={16}
           listId="cz-api-tags"
-          onCancel={() => setEditing(null)}
-          onSave={async (v) => {
-            const ok = (await p.onSetApiTag?.(a, v)) ?? false;
-            if (ok) setEditing(null);
-            return ok;
+          onCancel={() => {
+            tagFocus.current = null;
+            setEditing(current => current === edit ? null : current);
+          }}
+          onSave={(v) => p.onSetApiTag?.(a, v) ?? Promise.resolve(false)}
+          onSaved={(value, restore) => {
+            if (edit.token !== tagToken.current) return;
+            tagFocus.current = restore ? { edit, expected: value.toLowerCase() } : null;
+            setEditing(current => current === edit ? null : current);
           }}
         />
       ) : editing === key ? renameField(a.label, (v) => p.onRename(a, v)) : undefined,
@@ -803,7 +1167,7 @@ export function AccountManager(p: AccountManagerProps) {
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (!off && rp?.enabled && rp.state === 'warn') {
-      badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
+      badges.push(probeAlert(rp));
     }
     const probeMeta = renderProbeBar({
       show: !off,
@@ -832,13 +1196,13 @@ export function AccountManager(p: AccountManagerProps) {
         title: '在 Gemini 额度窗口重置后自动发一次轻量请求固定新窗口',
         onSelect: () => onToggleProbe(!rp?.enabled),
       } : null,
-      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) },
       'sep',
       maxRunsAct('agy', a),
       usageAct({ backend: 'agy', account: a.id, accountName: title, brand: 'agy', plan: a.plan }, title),
       disableAct('agy', a),
       'sep',
-      removeAct(key, 'agy', a.id),
+      ...removeActs(key, 'agy', a.id),
     ];
     return {
       key,
@@ -853,7 +1217,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('agy', a.id, a, 'agy'),
       detail: probeMeta || (hasQ && a.quota) ? <>{probeMeta}{hasQ && a.quota ? <AgyQuotaView quota={a.quota} now={now} showUpdated /> : null}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.agy, onConfirm: (force) => p.onRemoveAgy(a, force) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.agy, onConfirm: () => p.onRemoveAgy(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameAgy(a, v)) : undefined,
     };
   };
@@ -870,16 +1234,16 @@ export function AccountManager(p: AccountManagerProps) {
     ].filter(Boolean).join(' · ');
     const apiKeyMode = !off && a.authMode === 'apiKey';
     const usable = !off && a.loggedIn === true;
-    const supportsProbe = usable && !apiKeyMode;
+    const supportsProbe = usable && a.authMode === 'chatgpt';
     const rp = supportsProbe ? a.resetProbe : undefined;
     const isProbing = rp?.state === 'sending' || rp?.state === 'checking';
     const isTesting = !!p.accountTesting?.[`codex:${a.id}`];
     const localRes = p.accountTestResults?.[`codex:${a.id}`];
-    const ws = !off && a.authMode !== 'apiKey' && a.quota ? codexWindows(a.quota) : [];
+    const ws = !off && a.authMode === 'chatgpt' && a.quota ? codexWindows(a.quota) : [];
     const key = `x:${a.id}`;
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
-    if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push({ text: '探测告警', tone: 'danger', title: rp.warning });
+    if (supportsProbe && rp?.enabled && rp.state === 'warn') badges.push(probeAlert(rp));
     const probeMeta = renderProbeBar({
       show: usable,
       rp,
@@ -911,13 +1275,13 @@ export function AccountManager(p: AccountManagerProps) {
         title: '在额度窗口重置后自动发一次轻量请求固定新窗口',
         onSelect: () => p.onToggleResetProbe?.('codex', a.id, !rp?.enabled),
       } : null,
-      !a.isDefault ? { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) } : null,
+      !a.isDefault ? { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) } : null,
       'sep',
       maxRunsAct('codex', a),
       usageAct({ backend: 'codex', account: a.id, accountName: title, brand: 'codex', plan }, title),
       disableAct('codex', a),
       'sep',
-      removeAct(key, 'codex', a.id),
+      ...removeActs(key, 'codex', a.id),
     ];
     return {
       key,
@@ -933,7 +1297,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('codex', a.id, a, 'codex', a),
       detail: probeMeta || (apiKeyMode && sub) || (ws.length > 0 && a.quota) ? <>{probeMeta}{apiKeyMode && sub && <div className="cz-am-detail__meta"><span>按量计费（API Key）</span></div>}{ws.length > 0 && a.quota ? <CodexQuotaView quota={a.quota} now={now} /> : null}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: a.isDefault ? LOCAL_REMOVE_NOTE : REMOVE_NOTE.codex, onConfirm: (force) => p.onRemoveCodex?.(a, force) },
+      remove: { confirmText: `移除账号「${title}」？`, note: a.isDefault ? LOCAL_REMOVE_NOTE : REMOVE_NOTE.codex, onConfirm: () => p.onRemoveCodex?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodex?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -952,8 +1316,8 @@ export function AccountManager(p: AccountManagerProps) {
       a.maxRuns !== undefined ? `并发 ${a.maxRuns}` : null,
     ].filter(Boolean).join(' · ');
     const key = `b:${a.id}`;
-    const asMain = !!p.data?.list.some((c) => c.codebuddy?.accountId === a.id);
-    const w = creditBriefWindow(a.credits) ?? tightestWindow(codebuddyWindows(a.quota ?? [], now));
+    const asMain = linked.has(a.id);
+    const w = creditBriefWindow(a.credits) ?? tightestWindow(codebuddyWindows(a.quota ?? [], -Infinity));
     const badges: RowBadge[] = [];
     if (!off && a.delegateDefault) badges.push({ text: '委派默认', tone: 'delegate' });
     if (asMain) badges.push({ text: '主代理', tone: 'delegate' });
@@ -987,13 +1351,13 @@ export function AccountManager(p: AccountManagerProps) {
           void p.onUseCodeBuddyMain!(a).finally(() => setMainBusy(null));
         },
       } : null,
-      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) },
       'sep',
       maxRunsAct('codebuddy', a),
       usageAct({ backend: 'codebuddy', account: a.id, accountName: title, brand: 'codebuddy', plan: a.plan }, title),
       disableAct('codebuddy', a),
       'sep',
-      removeAct(key, 'codebuddy', a.id),
+      ...removeActs(key, 'codebuddy', a.id),
     ];
     return {
       key,
@@ -1008,7 +1372,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('codebuddy', a.id, a, 'codebuddy'),
       detail: off ? null : <>{probeMeta}<CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} /></>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codebuddy, onConfirm: (force) => p.onRemoveCodeBuddy?.(a, force) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.codebuddy, onConfirm: () => p.onRemoveCodeBuddy?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameCodeBuddy?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -1051,13 +1415,13 @@ export function AccountManager(p: AccountManagerProps) {
         title: '发送一次轻量请求测试连通性',
         onSelect: () => p.onTestAccount?.('dsh', a.id),
       } : null,
-      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) },
       'sep',
       maxRunsAct('dsh', a),
       usageAct({ backend: 'dsh', account: a.id, accountName: title, brand: 'dsh', plan: a.plan }, title),
       disableAct('dsh', a),
       'sep',
-      removeAct(key, 'dsh', a.id),
+      ...removeActs(key, 'dsh', a.id),
     ];
     return {
       key,
@@ -1076,7 +1440,7 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('dsh', a.id, a, 'dsh', a),
       detail: off ? null : <>{probeMeta}<DshQuotaView a={a} now={now} /></>,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.dsh, onConfirm: (force) => p.onRemoveDsh?.(a, force) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.dsh, onConfirm: () => p.onRemoveDsh?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenameDsh?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
@@ -1116,13 +1480,13 @@ export function AccountManager(p: AccountManagerProps) {
         onSelect: () => p.onTestAccount?.('pi', a.id),
       } : null,
       !off ? { key: 'relogin', label: a.authType === 'oauth' ? '重新登录' : '更换 Key', icon: a.authType === 'oauth' ? 'refresh' : 'key', onSelect: () => p.onReloginPi?.(a) } : null,
-      { key: 'rename', label: '改名', icon: 'pencil', onSelect: () => setEditing(key) },
+      { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) },
       'sep',
       maxRunsAct('pi', a),
       usageAct({ backend: 'pi', account: a.id, accountName: title, brand: 'pi', plan }, title),
       disableAct('pi', a),
       'sep',
-      removeAct(key, 'pi', a.id),
+      ...removeActs(key, 'pi', a.id),
     ];
     return {
       key,
@@ -1138,59 +1502,134 @@ export function AccountManager(p: AccountManagerProps) {
       ...eyeOf('pi', a.id, a, 'pi'),
       detail: off ? null : probeMeta || sub ? <>{probeMeta}{sub && <div className="cz-am-detail__meta"><span>{note}</span></div>}</> : null,
       menu: acts.filter((x): x is RowMenuItem => x !== null),
-      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.pi, onConfirm: (force) => p.onRemovePi?.(a, force) },
+      remove: { confirmText: `移除账号「${title}」？`, note: REMOVE_NOTE.pi, onConfirm: () => p.onRemovePi?.(a) },
       editing: editing === key ? renameField(a.label, (v) => p.onRenamePi?.(a, v) ?? Promise.resolve(false)) : undefined,
     };
   };
 
-  /** 每个服务商：账号行、是否已装 / 已读到数据、重复账号提示 */
-  const viewOf = (s: (typeof SECTIONS)[number]): { ready: boolean; installed: boolean; rows: RowModel[]; dup: ReactNode } => {
-    switch (s.kind) {
-      case 'agy':
-        return { ready: agyData !== null, installed: !!agyData?.installed, rows: (agyData?.list ?? []).map(agyRow), dup: agyData?.installed ? <DuplicateNote count={agyData.duplicates ?? 0} onClean={p.onDedupeAgy} /> : null };
-      case 'codex':
-        return { ready: codexData !== null, installed: !!codexData?.installed, rows: (codexData?.list ?? []).map(codexRow), dup: codexData?.installed && p.onDedupeCodex ? <DuplicateNote count={codexData.duplicates ?? 0} onClean={p.onDedupeCodex} /> : null };
-      case 'codebuddy':
-        return { ready: codebuddyData !== null, installed: !!codebuddyData?.installed, rows: (codebuddyData?.list ?? []).map(codebuddyRow), dup: codebuddyData?.installed && p.onDedupeCodeBuddy ? <DuplicateNote count={codebuddyData.duplicates ?? 0} onClean={p.onDedupeCodeBuddy} /> : null };
-      case 'dsh':
-        return { ready: dshData !== null, installed: !!dshData?.installed, rows: (dshData?.list ?? []).map(dshRow), dup: dshData?.installed && p.onDedupeDsh ? <DuplicateNote count={dshData.duplicates ?? 0} onClean={p.onDedupeDsh} /> : null };
-      case 'pi':
-        return { ready: piData !== null, installed: !!piData?.installed, rows: (piData?.list ?? []).map(piRow), dup: piData?.installed && p.onDedupePi ? <DuplicateNote count={piData.duplicates ?? 0} onClean={p.onDedupePi} /> : null };
-      default: {
-        if (data === null) return { ready: false, installed: true, rows: [], dup: null };
-        const rows = list.filter((a) => claudeKind(a) === s.kind).map(claudeRow);
-        return { ready: true, installed: true, rows, dup: <DuplicateNote count={dupCount(data, s.kind)} onClean={p.onDedupe} /> };
-      }
+  // 导航只统计快照行；只为当前分类、确有变更的行构建菜单和详情。
+  const viewOf = ({ kind }: (typeof SECTIONS)[number]) => {
+    const describe = <T extends { id: string; apiTag?: string | null }>(
+      family: AccountFamily, prefix: string, entries: T[], build: (a: T) => RowModel,
+      clean?: () => Promise<AccountDedupeResult>,
+    ) => {
+      const state = snapshot?.families[family];
+      const installed = family === 'claude' || (state?.installed ?? !!entries.length);
+      const rows = entries.map(entry => {
+        const source = sources?.get(`${family}:${entry.id}`);
+        const problem = source && loginIssue(source, now);
+        const hasQuota = hasQuotaData(kind, source?.family === 'dsh' ? { authMode: source.authMode, baseUrl: source.origin } : source?.family === 'codex' ? source : undefined);
+        // WS 可早于本人 HTTP 回执。包括首个标签新增、最后一个清空，都不能提前换掉编辑器父节点。
+        const tag = tagEdit?.section === kind && tagEdit.id === entry.id ? tagEdit.initial : entry.apiTag;
+        return { key: `${prefix}:${entry.id}`, source, tag, problem, hasQuota,
+          shown: source?.showInQuota, disabled: source?.disabled, build: () => build(entry) };
+      });
+      const count = family === 'claude' && data ? dupCount(data, kind as ClaudeKind) : state?.duplicates ?? 0;
+      const dup = installed && clean && count > 0 ? <DuplicateNote count={count} onClean={async () => {
+        try { return await clean(); } catch { throw new Error('暂时无法清理重复账号'); }
+      }} /> : null;
+      return { ready: !!state || !!entries.length, installed, rows, dup };
+    };
+    switch (kind) {
+      case 'agy': return describe(kind, 'g', agyData?.list ?? [], agyRow, p.onDedupeAgy);
+      case 'codex': return describe(kind, 'x', codexData?.list ?? [], codexRow, p.onDedupeCodex);
+      case 'codebuddy': return describe(kind, 'b', codebuddyData?.list ?? [], codebuddyRow, p.onDedupeCodeBuddy);
+      case 'dsh': return describe(kind, 'd', dshData?.list ?? [], dshRow, p.onDedupeDsh);
+      case 'pi': return describe(kind, 'p', piData?.list ?? [], piRow, p.onDedupePi);
+      default: return describe('claude', 'c', list.filter(a => claudeKind(a) === kind), claudeRow, p.onDedupe);
     }
   };
 
+  const rowCallbacks = Object.entries(p).filter(([k]) => k.startsWith('on') && k !== 'onClose').map(([, v]) => v);
   const views = SECTIONS.map((s) => ({ s, v: viewOf(s) }));
   const avail = views.filter((x) => x.v.ready);
   const cur = avail.find((x) => x.s.kind === sel) ?? avail[0];
 
-  const renderRows = (rows: RowModel[]) => rows.map((m) => (
-    <AccountRow
-      key={m.key}
-      model={m}
-      open={!closedRows.has(m.key)}
-      onToggle={() => setClosedRows((s) => {
-        const next = new Set(s);
-        if (!next.delete(m.key)) next.add(m.key);
-        return next;
-      })}
-      removing={removing?.key === m.key}
-      removeUsage={removeUsageOf(m.key)}
-      onCancelRemove={cancelRemove}
-    />
-  ));
+  useLayoutEffect(() => {
+    const request = tagFocus.current;
+    const edit = tagEdit ?? request?.edit;
+    if (!edit) return;
+    const source = sources?.get(`claude:${edit.id}`);
+    const visible = snapshot && cur?.s.kind === edit.section && source?.family === 'claude' && source.id === edit.id
+      && (edit.section === 'kiro' ? !!source.kiro && !source.api : edit.section === 'api' && !!source.api && !!source.codebuddy);
+    if (tagEdit && visible && (!request || request.edit === tagEdit)) return;
+    // 仅消费本次关闭编辑器的提交。目标移除或身份清空也废弃编辑，不能等后续增量补焦。
+    tagFocus.current = null;
+    if (tagEdit && !visible) setEditing(current => current === tagEdit ? null : current);
+    if (!request || editing || !visible || edit.token !== tagToken.current || switching || modalCovered || removing
+      || source.disabled || (source.apiTag ?? '') !== request.expected || document.activeElement !== document.body
+      || !/^[a-zA-Z0-9_-]+$/.test(edit.id)) return;
+    const more = panelRef.current?.querySelector<HTMLButtonElement>(`[data-row="c:${edit.id}"] .cz-am-more`);
+    if (more?.isConnected && more.tabIndex >= 0 && !more.matches(':disabled, [aria-disabled="true"]')
+      && !more.closest('[inert], [hidden], [aria-hidden="true"]')) more.focus({ preventScroll: true });
+  });
+
+  const selectSection = (kind: SectionKind, tab: HTMLButtonElement) => {
+    // 行菜单挂在 body，不受面板 inert 约束。先按原有规则关闭顶层，再允许切换。
+    if (modalCovered || panelRef.current?.querySelector('.cz-am-more[aria-expanded="true"]')) return;
+    if (removing) {
+      if (cur?.v.rows.some(row => row.key === removing.key)) return;
+      // 外部增量移走了确认卡所在行，不让已卸载的弹窗继续锁住导航。
+      cancelRemove();
+    }
+    tab.focus({ preventScroll: true });
+    if (kind === sel) return cancelSwitch();
+    tagFocus.current = null;
+    setTarget(kind);
+    p.onLeaveSection?.();
+    startTransition(() => {
+      setSel(kind);
+      if (editing) setEditing(null);
+    });
+  };
+  const blockOldAction = (event: SyntheticEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const renderRows = (rows: ReturnType<typeof viewOf>['rows']) => rows.map(({ source, key, build }) => {
+    const toggle = () => setClosedRows(s => {
+      const next = new Set(s);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+    if (!source || !snapshot) {
+      const model = build();
+      model.menu = model.menu.filter(it => it !== 'sep' && it.key === 'usage');
+      model.onToggleQuota = undefined;
+      return <AccountRow key={key} model={model} open={!closedRows.has(key)} onToggle={toggle} removing={false} onCancelRemove={cancelRemove} />;
+    }
+    const id = source.id;
+    const token = `${source.family}:${id}`;
+    const checking = removing?.key === key;
+    const blocked = removalBlock(snapshot, source);
+    const related = source.family === 'claude' && source.codebuddy ? sources?.get(`codebuddy:${source.codebuddy.accountId}`) : undefined;
+    return <ManagedRow key={key} source={source} related={related} now={now} build={build}
+      open={!closedRows.has(key)} onToggle={toggle}
+      groups={groupIndex} assign={assign} groupBusy={!!groupBusy} pending={!!p.pending?.has(token)}
+      refreshFailed={p.refreshFailures?.has(token)} refresh={p.onRefresh}
+      usage={checking ? removeUsageOf(key, blocked) : undefined} cancel={cancelRemove}
+      inputs={[blocked, editing === key, source.family === 'claude' && tagEdit?.id === id ? tagEdit : null,
+        source.family === 'codebuddy' && linked.has(id), mainBusy, p.accountTesting?.[token], p.accountTestResults?.[token],
+        p.agyTesting?.[id], p.agyTestResults?.[id], p.disabledBusy, p.delegateDefaultBusy, p.maxRunsBusy,
+        agySwitching, codexSwitching, codebuddySwitching, dshSwitching, piSwitching, p.loadAccountUsage,
+        ...rowCallbacks]} />;
+  });
 
   const renderMain = ({ s, v }: { s: (typeof SECTIONS)[number]; v: ReturnType<typeof viewOf> }) => {
     // 停用的账号看板不显示，不计入「在额度面板」
     const onBoard = v.rows.filter((r) => r.hasQuota && r.shown && !r.disabled).length;
     // API 与 Kiro 账号都有类型标签：按标签分小组，组头可编辑组模型映射
     const tagged = s.kind === 'api' || s.kind === 'kiro';
+    // 其他行增删最后一个标签也会切换父节点。仅编辑期间保持原分支，其他行仍使用各自的真实标签。
+    const grouped = tagged && data && (tagEdit?.section === s.kind ? tagEdit.grouped : v.rows.some(r => r.tag));
     return (
-      <section key={s.kind} id={`cz-am-panel-${s.kind}`} className="cz-am-main" role="tabpanel" aria-label={s.title}>
+      <section key={s.kind} id={`cz-am-panel-${s.kind}`} className="cz-am-main" role="tabpanel" aria-label={s.title}
+        aria-busy={switching || undefined}
+        {...(switching ? { inert: '' } : {})}
+        onPointerDownCapture={switching ? blockOldAction : undefined}
+        onClickCapture={switching ? blockOldAction : undefined}
+        onKeyDownCapture={switching ? e => { if (e.key !== 'Escape' && e.key !== 'Tab') blockOldAction(e); } : undefined}>
         <div className="cz-am-main__head">
           <h3 className="cz-am-main__title"><BrandIcon kind={s.kind} size={16} />{s.title}</h3>
           {v.installed && (
@@ -1201,6 +1640,7 @@ export function AccountManager(p: AccountManagerProps) {
           )}
           {v.installed && (
             <div className="cz-am-head-acts">
+              {snapshot && <Button size="sm" variant="ghost" onClick={() => { p.onLeaveSection?.(); setTools(family); }}>展示分组</Button>}
               <Button size="sm" onClick={() => p.onAdd(s.dialog)}>
                 <Icon name="plus" size={13} />{s.add}
               </Button>
@@ -1210,13 +1650,12 @@ export function AccountManager(p: AccountManagerProps) {
         {!v.installed && <div className="cz-am-empty">{NOT_INSTALLED[s.kind]}</div>}
         {s.kind === 'kiro' && (
           <div className="cz-am-engines">
-            <KiroEngineNote version={p.version} />
-            <KiroEngineNote version={p.version} id="kirocli" label="Kiro CLI" idle="已登录的 Kiro 账号可直接用作子代理" />
+            <KiroEngines />
           </div>
         )}
         {v.installed && v.rows.length === 0 && <div className="cz-am-empty">{s.empty}</div>}
         {v.installed && v.rows.length > 0 && (
-          tagged && data && v.rows.some((r) => r.tag)
+          grouped
             ? (
               <div className="cz-am-list" role="list">
                 {apiTagGroups(v.rows).map((g) => (
@@ -1251,15 +1690,27 @@ export function AccountManager(p: AccountManagerProps) {
     <>
       {createPortal(
         <div ref={scrimRef} className="ui-dialog__scrim cz-modal-scrim">
-          <div ref={panelRef} className="cz-acct-mgr cz-am cz-modal" role="dialog" aria-modal="true" aria-label="管理账号">
+          <div ref={panelRef} className="cz-acct-mgr cz-am cz-modal" role="dialog" aria-modal="true" aria-label="管理账号"
+            onKeyDown={switching && !modalCovered ? e => {
+              // 公共 trap 按可见矩形找末项，仍会选到 inert 的旧行。切换中只在标题和导航之间循环。
+              if (e.key !== 'Tab') return;
+              const first = e.currentTarget.querySelector<HTMLButtonElement>('.cz-acct-mgr__head button:not(:disabled)');
+              const last = e.currentTarget.querySelector<HTMLButtonElement>('.cz-am-nav__item:last-child');
+              if (first && last && e.target === (e.shiftKey ? first : last)) {
+                e.preventDefault();
+                e.stopPropagation();
+                (e.shiftKey ? last : first).focus();
+              }
+            } : undefined}>
             <div className="cz-acct-mgr__head">
               <h2 className="cz-acct-mgr__title">管理账号</h2>
+              {!!snapshot?.removed.length && <Button size="sm" variant="ghost" onClick={() => { p.onLeaveSection?.(); setTools('removed'); }}>已移除</Button>}
               <button
                 type="button"
                 className="cz-acct-mgr__btn cz-acct-mgr__btn--ico cz-acct-mgr__usage"
                 aria-label="查看全部账号的总用量"
                 title="全部后端、账号的请求次数、token 与花费"
-                onClick={() => setLedgerTarget('all')}
+                onClick={() => { p.onLeaveSection?.(); setLedgerTarget('all'); }}
               >
                 <Icon name="chart" size={11} />
                 总用量
@@ -1269,7 +1720,10 @@ export function AccountManager(p: AccountManagerProps) {
               </button>
             </div>
             {p.notice}
+            {groupError && <div role="alert" className="cz-sidebar__acct-note cz-sidebar__acct-note--error">展示组设置失败，请重试。</div>}
             {data === null && !p.error && <div className="cz-am-empty">正在读取…</div>}
+            {tools === 'removed' && snapshot && <RemovedList snapshot={snapshot} close={() => setTools(null)} />}
+            {tools && tools !== 'removed' && <DisplayGroups family={tools} groups={groups} close={() => setTools(null)} />}
             <div className="cz-am-body">
               <nav className="cz-am-nav" role="tablist" aria-label="服务商" aria-orientation="vertical">
                 {avail.map(({ s, v }) => {
@@ -1279,10 +1733,12 @@ export function AccountManager(p: AccountManagerProps) {
                       key={s.kind}
                       type="button"
                       role="tab"
-                      className={`cz-am-nav__item${cur?.s.kind === s.kind ? ' is-on' : ''}`}
+                      className={`cz-am-nav__item${cur?.s.kind === s.kind ? ' is-on' : ''}${switching && target === s.kind ? ' is-pending' : ''}`}
                       aria-selected={cur?.s.kind === s.kind}
                       aria-controls={`cz-am-panel-${s.kind}`}
-                      onClick={() => setSel(s.kind)}
+                      // 不让改名框的外点监听在按下时先销毁草稿；切换提交后才按原规则退出编辑。
+                      onMouseDown={editing ? e => e.stopPropagation() : undefined}
+                      onClick={e => selectSection(s.kind, e.currentTarget)}
                     >
                       <BrandIcon kind={s.kind} size={14} />
                       <span className="cz-am-nav__name">{s.title}</span>

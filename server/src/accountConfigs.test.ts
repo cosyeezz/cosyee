@@ -5,22 +5,37 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler, type HttpDeps } from './http.js';
 import { StateStore, Workspaces } from './workspaces.js';
 
 let tmp: string;
+const stores: StateStore[] = [];
+
+async function openStore(file: string) {
+  const store = new StateStore(file, { file: `${file}.sqlite` });
+  stores.push(store);
+  await store.load();
+  return store;
+}
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-acc-configs-'));
+  for (const key of ['HOME', 'USERPROFILE', 'COSYEE_HOME', 'CLAUDE_CONFIG_DIR', 'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR']) {
+    vi.stubEnv(key, path.join(tmp, key));
+  }
 });
 
-afterEach(() => {
-  fs.rmSync(tmp, { recursive: true, force: true });
+afterEach(async () => {
+  for (const store of stores.splice(0)) {
+    try { await store.idle(); } finally { store.closeAccounts(); }
+  }
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 
 describe('存储：accountConfigs / lastDraftAccount 清洗', () => {
-  it('只留合法账号 id、合法模型与强度；lastDraftAccount 不合法时丢弃', () => {
+  it('只留合法账号 id、合法模型与强度；lastDraftAccount 不合法时丢弃', async () => {
     const file = path.join(tmp, 'state.json');
     fs.writeFileSync(file, JSON.stringify({
       accountConfigs: {
@@ -32,22 +47,23 @@ describe('存储：accountConfigs / lastDraftAccount 清洗', () => {
       },
       lastDraftAccount: 'abcd1234',
     }));
-    const store = new StateStore(file);
+    const store = await openStore(file);
     expect(store.state.accountConfigs).toEqual({
       default: { model: 'opus', effort: 'high' },
       abcd1234: { model: 'deepseek-v3.2', effort: 'low' },
     });
     expect(store.state.lastDraftAccount).toBe('abcd1234');
 
-    fs.writeFileSync(file, JSON.stringify({ accountConfigs: [1], lastDraftAccount: '../x' }));
-    const bad = new StateStore(file);
+    const badFile = path.join(tmp, 'bad.json');
+    fs.writeFileSync(badFile, JSON.stringify({ accountConfigs: [1], lastDraftAccount: '../x' }));
+    const bad = await openStore(badFile);
     expect(bad.state.accountConfigs).toEqual({});
     expect(bad.state.lastDraftAccount).toBeUndefined();
     expect(bad.state.lastDraftAccounts).toBeUndefined();
     expect(bad.state.lastDraftEngine).toBeUndefined();
   });
 
-  it('清洗 lastDraftEngine 与 lastDraftAccounts，并兼容同步 lastDraftAccount', () => {
+  it('清洗 lastDraftEngine 与 lastDraftAccounts，并兼容同步 lastDraftAccount', async () => {
     const file = path.join(tmp, 'state.json');
     fs.writeFileSync(file, JSON.stringify({
       lastDraftEngine: 'agy',
@@ -59,7 +75,7 @@ describe('存储：accountConfigs / lastDraftAccount 清洗', () => {
         unknown: 'efgh5678',
       },
     }));
-    const store = new StateStore(file);
+    const store = await openStore(file);
     expect(store.state.lastDraftEngine).toBe('agy');
     expect(store.state.lastDraftAccount).toBe('abcd1234');
     expect(store.state.lastDraftAccounts).toEqual({
@@ -69,8 +85,9 @@ describe('存储：accountConfigs / lastDraftAccount 清洗', () => {
     });
 
     // 旧文件只有 lastDraftAccount：加载时自动补齐 lastDraftAccounts.claude
-    fs.writeFileSync(file, JSON.stringify({ lastDraftAccount: 'efgh5678', lastDraftEngine: 'invalid' }));
-    const legacy = new StateStore(file);
+    const legacyFile = path.join(tmp, 'legacy.json');
+    fs.writeFileSync(legacyFile, JSON.stringify({ lastDraftAccount: 'efgh5678', lastDraftEngine: 'invalid' }));
+    const legacy = await openStore(legacyFile);
     expect(legacy.state.lastDraftEngine).toBeUndefined();
     expect(legacy.state.lastDraftAccount).toBe('efgh5678');
     expect(legacy.state.lastDraftAccounts).toEqual({ claude: 'efgh5678' });
@@ -113,7 +130,7 @@ describe('HTTP：按账号记忆', () => {
 
   it('defaults 带 account 时写入该账号记忆并经 bootstrap 下发；不合法 account 400；draft-account 成功才记 lastDraftAccount', async () => {
     const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = await openStore(file);
     let fail = false;
     const calls: (string | null)[] = [];
     const { req, close } = await serve(store, async (_id, _cwd, account) => {
@@ -153,7 +170,8 @@ describe('HTTP：按账号记忆', () => {
       expect(calls).toEqual(['abcd1234', 'efgh5678', null]);
 
       await store.idle();
-      const reloaded = new StateStore(file);
+      store.closeAccounts();
+      const reloaded = await openStore(file);
       expect(reloaded.state.accountConfigs.abcd1234).toEqual({ model: 'deepseek-v3.2', effort: 'low' });
       expect(reloaded.state.lastDraftAccount).toBeUndefined();
     } finally {
@@ -163,7 +181,7 @@ describe('HTTP：按账号记忆', () => {
 
   it('POST /api/draft-prefs 记住主代理类型与各类型账号，分别记忆并经 bootstrap 下发', async () => {
     const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = await openStore(file);
     const { req, close } = await serve(store, async () => null);
     try {
       let b = await req('GET', '/api/bootstrap');
@@ -192,7 +210,8 @@ describe('HTTP：按账号记忆', () => {
       // 清掉 agy 账号不影响 claude / codex
       expect((await req('POST', '/api/draft-prefs', { account: { engine: 'agy', id: null } })).status).toBe(200);
       await store.idle();
-      const reloaded = new StateStore(file);
+      store.closeAccounts();
+      const reloaded = await openStore(file);
       expect(reloaded.state.lastDraftEngine).toBe('agy');
       expect(reloaded.state.lastDraftAccount).toBe('abcd1234');
       expect(reloaded.state.lastDraftAccounts).toEqual({

@@ -14,6 +14,7 @@ import { Runner } from './claude/runner.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const SID1 = '11111111-1111-4111-8111-111111111111';
 const SID2 = '22222222-2222-4222-8222-222222222222';
@@ -352,6 +353,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
   let logFile = '';
   let claudePath = '';
   const managers: Manager[] = [];
+  const stores = new TestStores();
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-qmgr-'));
@@ -367,11 +369,12 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
       await m.shutdown(1000);
     }
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('CompactFlow held 并入同一队列且按 id 去重，压缩结束放行后清理磁盘条目', async () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const qs = new QueueStore(dir);
     let now = 10_000;
@@ -457,7 +460,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
   });
 
   it('Manager.setHoldForRestart(true) 暂存新消息为 held(restart) 不写 stdin，订阅快照可见且支持撤回', async () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const qs = new QueueStore(dir);
     const manager = new Manager({
@@ -512,7 +515,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
   it('重启恢复（有 inflight 需续接）：丢弃 started，pending/held 按原顺序与续接文案合成一轮发出并删除文件', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
-    const store1 = new StateStore(stateFile);
+    const store1 = stores.track(new StateStore(stateFile));
     store1.state.sessionConfigs[SID1] = CFG;
     store1.save();
     await store1.idle();
@@ -534,7 +537,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
       sent.push({ id: args[0], cwd: args[1], text: args[2], config: args[3], opts: args[4] });
     });
 
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
     const qs2 = new QueueStore(dir);
     const m2 = new Manager({
@@ -592,7 +595,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
 
   it('重启恢复（无 inflight 不需续接）：启动不拉起进程，订阅时先发快照再按顺序投递', async () => {
     const stateFile = path.join(dir, 'state.json');
-    const store1 = new StateStore(stateFile);
+    const store1 = stores.track(new StateStore(stateFile));
     store1.state.sessionConfigs[SID2] = CFG;
     store1.save();
     await store1.idle();
@@ -608,7 +611,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
     ]);
 
     // 模拟重启（无 inflight）
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
     const qs2 = new QueueStore(dir);
     const m2 = new Manager({
@@ -647,7 +650,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
   });
 
   it('forgetSession 时删除对应会话的队列文件', () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const qs = new QueueStore(dir);
     qs.upsert(SID1, { id: randomUUID(), text: '待删消息', mode: 'next', createdAt: 100, state: 'pending' });
@@ -685,7 +688,7 @@ describe('Manager CompactFlow 并入、排空、重启恢复、订阅快照与 f
   });
 
   it('Manager.startPeerTurn 发出 source=peer 且空闲进程 peerPrompt 不匹配时自动重建', async () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const peerMap = new Map<string, { machine: string; sessionId: string; title: string }>();
     const manager = new Manager({

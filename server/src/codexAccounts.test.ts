@@ -8,9 +8,14 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodexAccounts, findCodexDeviceAuth } from './accounts/codex.js';
+import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
+import * as purge from './accounts/account-purge.js';
+import * as codexStatus from './accounts/codex-status.js';
 import { computeCodexIdentityHash, mergeCodexQuota, parseCodexRateLimits, readAuthJsonMeta } from './accounts/codex-status.js';
 import { Manager } from './claude/manager.js';
 import type { DelegateBackend } from './delegate/backend.js';
+import * as codexServer from './delegate/codexAppServer.js';
+import * as codexLedger from './ledger/collect/codex.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
@@ -78,10 +83,12 @@ function makeFakeProc() {
 }
 
 let tmp: string;
+let store: StateStore;
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-acc-'));
 });
 afterEach(() => {
+  store?.closeAccounts();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -183,9 +190,10 @@ Welcome to Codex [v0.144.6]
 
 describe('CodexAccounts 管理、缓存与三种登录', () => {
   function setup(opts: Partial<ConstructorParameters<typeof CodexAccounts>[0]> = {}) {
-    const store = new StateStore(path.join(tmp, 'state.json'));
     const baseHome = path.join(tmp, 'default-codex');
     const root = path.join(tmp, 'codex-accounts');
+    const home = 'baseHome' in opts ? opts.baseHome?.() ?? path.join(root, 'default') : baseHome;
+    store = new StateStore(path.join(tmp, 'state.json'), { defaultDirs: { codex: home } });
     fs.mkdirSync(baseHome, { recursive: true });
     fs.mkdirSync(root, { recursive: true });
     let clock = 1_700_000_000_000;
@@ -216,7 +224,10 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     fs.mkdirSync(orphanAuthed, { recursive: true });
     fs.writeFileSync(path.join(orphanAuthed, 'auth.json'), '{}');
     fs.utimesSync(orphanAuthed, oldTime, oldTime);
-    store.state.codexAccounts.active = 'missing1';
+    store.accountDb.write([
+      { op: 'add', family: 'codex', account: { id: 'missing1', dir: path.join(root, 'missing1'), createdAt: 1, label: '' } },
+      { op: 'active', family: 'codex', id: 'missing1' },
+    ]);
     acc.init();
     await new Promise((r) => setTimeout(r, 30));
     expect(store.state.codexAccounts.active).toBeNull();
@@ -364,16 +375,152 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const existingDir = path.join(root, 'aaaa1111');
     writeChatgptAuth(existingDir, 'old@example.com', 'ws-1', 'plus');
     fs.writeFileSync(path.join(existingDir, 'sessions.txt'), 'keep-me');
-    store.state.codexAccounts.list.push({ id: 'aaaa1111', label: '旧号', dir: existingDir, createdAt: 1 });
+    const key = { family: 'codex', id: 'aaaa1111' } as const;
+    store.accountDb.write([{ op: 'add', family: 'codex', account: {
+      id: key.id, label: '旧号', dir: existingDir, createdAt: 1,
+      identityHash: computeCodexIdentityHash(readAuthJsonMeta(existingDir)!)!,
+    } }]);
+    const generation = store.accountDb.get(key)!.generation;
 
     const st = acc.startLogin({ method: 'deviceAuth', accountId: 'aaaa1111' });
+    expect(acc.isLoggingIn(key.id)).toBe(true);
+    expect(purge.accountUseCount(store.accountDb, key, 'operation')).toBe(1);
+    await expect(acc.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
     writeChatgptAuth(lastHome, 'old@example.com', 'ws-1', 'pro');
     procRef.close(0);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(acc.getLogin(st.loginId).status).toBe('done');
+    await vi.waitFor(() => expect(acc.getLogin(st.loginId).status).toBe('done'));
+    expect(acc.isLoggingIn(key.id)).toBe(false);
+    expect(purge.accountUseCount(store.accountDb, key)).toBe(0);
+    expect(store.accountDb.get(key)).toMatchObject({ generation: generation + 1, observation: { planType: 'pro' } });
     expect(resetAccount).toHaveBeenCalledTimes(2);
     expect(fs.readFileSync(path.join(existingDir, 'sessions.txt'), 'utf8')).toBe('keep-me');
     expect(readAuthJsonMeta(existingDir)?.planType).toBe('pro');
+  });
+
+  it.each(['停用再启用', '移除', '运行中', '常驻池占用', '取消', '进程报错', 'SQL 失败', '提交前换代', '回滚失败'])('重登换入后%s，回滚凭据且迟到事件不能提交', async (mode) => {
+    const proc = makeFakeProc();
+    let temp = '';
+    let running = 0;
+    let switched = false;
+    const key = { family: 'codex', id: 'relogin1' } as const;
+    const resetAccount = vi.fn();
+    const { acc, root, store } = setup({
+      running: () => running, occupied: () => mode === '常驻池占用' && switched, resetAccount,
+      spawnLogin: (_exe, _args, env) => { temp = env.CODEX_HOME!; return proc.proc; },
+    });
+    const db = store.accountDb;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'before@example.com', 'first');
+    const file = path.join(dir, 'auth.json');
+    const original = fs.readFileSync(file);
+    db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    const job = acc.startLogin({ method: 'deviceAuth', accountId: key.id });
+    writeChatgptAuth(temp, 'after@example.com', 'second');
+    let revision = db.revision;
+    let locked = false;
+    const rename = fs.promises.rename;
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (src, dest) => {
+      if (mode === '回滚失败' && path.basename(String(src)) === 'old-auth.json') throw new Error('private-failure');
+      await rename(src, dest);
+      if (dest !== file || switched) return;
+      switched = true;
+      if (mode === '停用再启用') {
+        store.setAccountDisabled('codex', key.id, true);
+        store.setAccountDisabled('codex', key.id, false);
+      } else if (mode === '移除') {
+        db.write([{ op: 'remove', key, at: 100 }]);
+      } else if (mode === '运行中') {
+        running = 1;
+      } else if (mode === '取消') {
+        acc.cancelLogin(job.loginId);
+      } else if (mode === '进程报错') {
+        proc.proc.emit('error', new Error('private-failure'));
+      }
+      locked = acc.isLoggingIn(key.id);
+      revision = db.revision;
+    });
+    const commit = db.write.bind(db);
+    const write = vi.spyOn(db, 'write');
+    if (mode === 'SQL 失败' || mode === '回滚失败') {
+      // 在实际事务末尾触发约束错误，前面的身份及观测写入也必须回滚。
+      write.mockImplementationOnce((changes, expected) => commit([
+        ...changes, { op: 'invalidate', key: { family: 'codex', id: 'missing1' } },
+      ], expected));
+    } else if (mode === '提交前换代') {
+      write.mockImplementationOnce((changes, expected) => {
+        commit([{ op: 'invalidate', key }]);
+        revision = db.revision;
+        return commit(changes, expected);
+      });
+    }
+    try {
+      proc.close(0);
+      await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('failed'));
+      proc.proc.emit('close', 0);
+      expect(switched).toBe(true);
+      expect(locked).toBe(true);
+      expect(purge.accountUseCount(db, key)).toBe(0);
+      if (mode === '运行中' || mode === '常驻池占用') expect(resetAccount).toHaveBeenCalledTimes(1);
+      if (['SQL 失败', '提交前换代', '回滚失败'].includes(mode)) {
+        expect(write).toHaveBeenCalledTimes(1);
+        expect(db.get(key)?.generation).toBe(mode === '提交前换代' ? 2 : 1);
+      }
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.observation).toBeUndefined();
+      const backups = fs.readdirSync(dir).filter(name => name.startsWith('.login-'));
+      const error = acc.getLogin(job.loginId).error;
+      if (mode === '回滚失败') {
+        expect(error).toBe('更新登录失败，无法确认原凭据已完整恢复，请检查账号目录');
+        expect(backups).toHaveLength(1);
+        expect(fs.readFileSync(path.join(dir, backups[0]!, 'old-auth.json')).equals(original)).toBe(true);
+      } else {
+        expect(backups).toEqual([]);
+        expect(fs.readFileSync(file).equals(original)).toBe(true);
+        expect(error).toBe(mode === '取消' ? '已取消'
+          : mode === '进程报错' ? '启动登录进程失败' : '更新登录凭据失败');
+      }
+      expect(acc.currentLogin()).toBeNull();
+    } finally {
+      write.mockRestore();
+      spy.mockRestore();
+      acc.dispose();
+    }
+  });
+
+  it('重登开始时拒绝运行和停用，代次已变时换入前拒绝', async () => {
+    const proc = makeFakeProc();
+    let temp = '';
+    let running = 1;
+    const spawnLogin = vi.fn((_exe: string, _args: string[], env: NodeJS.ProcessEnv) => {
+      temp = env.CODEX_HOME!;
+      return proc.proc;
+    });
+    const { acc, root, store } = setup({ running: () => running, spawnLogin });
+    const key = { family: 'codex', id: 'relogin2' } as const;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'before@example.com', 'first');
+    store.accountDb.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    const start = () => acc.startLogin({ method: 'deviceAuth', accountId: key.id });
+    expect(start).toThrow(expect.objectContaining({ status: 409 }));
+    running = 0;
+    store.setAccountDisabled('codex', key.id, true);
+    expect(start).toThrow(expect.objectContaining({ status: 409 }));
+    expect(spawnLogin).not.toHaveBeenCalled();
+    store.setAccountDisabled('codex', key.id, false);
+    const job = start();
+    writeChatgptAuth(temp, 'after@example.com', 'second');
+    store.setAccountDisabled('codex', key.id, true);
+    store.setAccountDisabled('codex', key.id, false);
+    const rename = vi.spyOn(fs.promises, 'rename');
+    try {
+      proc.close(0);
+      expect(acc.getLogin(job.loginId).status).toBe('failed');
+      expect(rename).not.toHaveBeenCalled();
+      expect(readAuthJsonMeta(dir)?.email).toBe('before@example.com');
+    } finally {
+      rename.mockRestore();
+      acc.dispose();
+    }
   });
 
   it('探测缓存 TTL（成功 30min、失败 60s、额度 90s）与 noteRateLimits', async () => {
@@ -410,7 +557,10 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(accountCalls).toBe(1);
     expect(limitCalls).toBe(2);
 
-    // 推送更新额度
+    // 同刻首个观测保留，下一次较新的推送同时更新数据库和缓存。
+    acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 60 } } });
+    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(12);
+    advance(1);
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 55, windowDurationMins: 300, resetsAt: 1760000000 } } });
     expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(55);
 
@@ -480,14 +630,1116 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(lastHome).not.toBe(defaultHome);
     writeChatgptAuth(lastHome, 'main@example.com', 'ws-main');
     procRef.close(0);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(acc.getLogin(st.loginId).status).toBe('done');
+    await vi.waitFor(() => expect(acc.getLogin(st.loginId).status).toBe('done'));
     expect(readAuthJsonMeta(defaultHome)?.email).toBe('main@example.com');
     expect(fs.existsSync(path.join(defaultHome, 'config.toml'))).toBe(true);
     expect(acc.loggedIn('default')).toBe(true);
   });
 
-  it('remove：运行中不带 force 409，带 force 先停再移；默认账号可移除（隐藏不碰 auth.json）且换号重现；dedupe 清理隐藏重复项', async () => {
+  it.each(['同号', '换号', '隐藏后换号', 'API Key', '无效凭据'])('默认重登 %s：身份和登录同批提交，补种不再换代', async mode => {
+    const proc = makeFakeProc();
+    let home = '';
+    const { acc, store, baseHome, advance } = setup({
+      spawnLogin: (_exe, _args, env) => { home = env.CODEX_HOME!; return proc.proc; },
+    });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    const signal = new AbortController().signal;
+    writeChatgptAuth(baseHome, 'first@example.com', 'ws-first');
+    await acc.observeLocalLogin(key.id, 1, signal);
+    if (mode === '隐藏后换号') await acc.remove(key.id);
+    const before = db.get(key)!;
+    const revision = db.revision;
+    const at = advance(10);
+    const job = mode === 'API Key'
+      ? acc.startLogin({ method: 'apiKey', accountId: key.id, apiKey: 'synthetic-private-key' })
+      : acc.startLogin({ method: 'deviceAuth', accountId: key.id });
+    await expect(acc.switchTo(key.id)).rejects.toThrow('正在登录');
+    if (mode === '无效凭据') fs.writeFileSync(path.join(home, 'auth.json'), '{');
+    else if (mode === 'API Key') writeApiKeyAuth(home, 'synthetic-private-key');
+    else if (mode === '同号') writeChatgptAuth(home, 'first@example.com', 'ws-first', 'pro');
+    else writeChatgptAuth(home, 'second@example.com', 'ws-second', 'pro');
+    proc.close(0);
+    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe(mode === '无效凭据' ? 'failed' : 'done'));
+    if (mode === '无效凭据') {
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)).toEqual(before);
+      expect(computeCodexIdentityHash(readAuthJsonMeta(baseHome)!) === before.identityHash).toBe(true);
+      acc.dispose();
+      return;
+    }
+    expect(db.revision).toBe(revision + 1);
+    const saved = db.get(key)!;
+    expect(saved.generation).toBe(before.generation + 1);
+    expect(saved.hiddenIdentity).toBeUndefined();
+    expect(saved.identityHash === computeCodexIdentityHash(readAuthJsonMeta(baseHome)!)).toBe(true);
+    expect(saved.identityHash === before.identityHash).toBe(mode === '同号');
+    expect(saved.observation?.login.lastLoginAt).toBe(at);
+    const checkedAt = advance(10);
+    await acc.observeLocalLogin(key.id, saved.generation, signal);
+    expect(db.get(key)).toMatchObject({
+      generation: saved.generation,
+      observation: { planType: mode === 'API Key' ? null : 'pro', login: { status: 'loggedIn', checkedAt, lastLoginAt: at } },
+    });
+    expect(JSON.stringify(db.get(key)?.observation)).not.toMatch(/ws-first|ws-second|synthetic|secret-|loginId|keyHint|[a-f0-9]{64}/);
+    acc.dispose();
+  });
+
+  it.each(['首次登记', '可见换号', '隐藏换号'])('显式切回默认账号 %s：校验原址身份，切换与观测只换一代', async mode => {
+    const { acc, store, root, baseHome, advance } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    const signal = new AbortController().signal;
+    const limits = { rateLimits: { limitId: 'codex', primary: { usedPercent: 45 } } };
+    if (mode !== '首次登记') {
+      writeChatgptAuth(baseHome, 'old@example.com', 'ws-old');
+      await acc.observeLocalLogin(key.id, 1, signal);
+      advance(10);
+      acc.noteRateLimits(key.id, limits, db.get(key)!.generation);
+      expect(db.get(key)?.observation?.quota.status).toBe('ok');
+      if (mode === '隐藏换号') await acc.remove(key.id);
+    }
+    db.write([
+      { op: 'add', family: 'codex', account: { id: 'other123', dir: path.join(root, 'other123'), label: '', createdAt: 1 } },
+      { op: 'active', family: 'codex', id: 'other123' },
+    ]);
+    const before = db.get(key)!;
+    const revision = db.revision;
+    if (mode === '隐藏换号') await expect(acc.switchTo(key.id)).rejects.toThrow('账号不存在');
+    for (const invalid of ['{', '{"auth_mode":"chatgpt"}']) {
+      fs.writeFileSync(path.join(baseHome, 'auth.json'), invalid);
+      await expect(acc.switchTo(key.id)).rejects.toThrow('还没有登录');
+    }
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)).toEqual(before);
+    writeChatgptAuth(baseHome, 'new@example.com', 'ws-new');
+    advance(10);
+    await acc.switchTo(key.id);
+    expect(db.revision).toBe(revision + 1);
+    const saved = db.get(key)!;
+    expect(saved.hiddenIdentity).toBeUndefined();
+    expect(saved.identityHash === computeCodexIdentityHash(readAuthJsonMeta(baseHome)!)).toBe(true);
+    expect(saved.generation).toBe(before.generation + 1);
+    const row = new AccountSnapshotIndex(db.snapshot()).snapshot().rows.find(r => r.family === key.family && r.id === key.id);
+    expect(row).toMatchObject({
+      active: true, email: 'new@example.com', login: { status: 'loggedIn', lastLoginAt: null }, quota: { value: null },
+    });
+    expect(JSON.stringify(row)).not.toMatch(/ws-new|secret-|loginId|keyHint|[a-f0-9]{64}/);
+    const checkedAt = advance(10);
+    acc.noteRateLimits(key.id, limits, before.generation);
+    await acc.observeLocalLogin(key.id, before.generation, signal);
+    await acc.switchTo(key.id);
+    expect(db.revision).toBe(revision + 1);
+    await acc.observeLocalLogin(key.id, saved.generation, signal);
+    expect(db.get(key)).toMatchObject({
+      generation: saved.generation, observation: { login: { checkedAt, lastLoginAt: null }, quota: { value: null } },
+    });
+    acc.dispose();
+  });
+
+  it('本地登录观测让迁移后无观测的 API Key 默认账号进入快照，不探测、不扫描、不带出凭据', async () => {
+    const resolveCodex = vi.fn(() => null);
+    const readAccount = vi.fn();
+    const readRateLimits = vi.fn();
+    const spawnLogin = vi.fn();
+    const runTest = vi.fn();
+    const { acc, baseHome, store, advance } = setup({ resolveCodex, readAccount, readRateLimits, spawnLogin, runTest });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    const signal = new AbortController().signal;
+    const visible = () => new AccountSnapshotIndex(db.snapshot()).snapshot().rows.find(
+      row => row.family === key.family && row.id === key.id,
+    );
+    expect(db.get(key)?.observation).toBeUndefined();
+    expect(visible()).toBeUndefined();
+    writeApiKeyAuth(baseHome, 'synthetic-private-value');
+    const list = vi.spyOn(acc, 'list');
+    const scan = vi.spyOn(fs, 'readdirSync');
+    const snapshot = vi.spyOn(db, 'snapshot');
+    try {
+      await acc.observeLocalLogin(key.id, 1, signal);
+      expect(acc.supportsSnapshotRefresh(key.id)).toBe(false);
+      expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+      for (const spy of [list, scan, snapshot, resolveCodex, readAccount, readRateLimits, spawnLogin, runTest]) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    } finally {
+      snapshot.mockRestore();
+      scan.mockRestore();
+      list.mockRestore();
+    }
+    const row = visible();
+    expect(db.get(key)?.observation?.quota).toEqual({ status: 'unknown', checkedAt: null, fetchedAt: null, value: null });
+    expect(row).toMatchObject({
+      authMode: 'apiKey', login: { status: 'loggedIn', lastLoginAt: null },
+      quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+    });
+    expect(db.get(key)?.generation).toBe(2);
+    expect(db.get(key)?.identityHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify([row, db.get(key)?.observation])).not.toMatch(/synthetic|private|auth\.json|apiKeyHash|keyHint|loginId|[a-f0-9]{64}/i);
+    advance(1);
+    fs.unlinkSync(path.join(baseHome, 'auth.json'));
+    await acc.observeLocalLogin(key.id, 2, signal);
+    expect(db.get(key)?.generation).toBe(3);
+    expect(db.get(key)?.identityHash).toBeUndefined();
+    expect(db.get(key)?.observation?.login.status).toBe('loggedOut');
+    expect(visible()).toBeUndefined();
+    acc.dispose();
+  });
+
+  it.each(['ChatGPT', 'API Key', '退出'])('本机已有额度后切换为%s，只换一代且旧事件不污染新身份', async mode => {
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => { await gate; return limits(90); });
+    const { acc, store, baseHome, advance } = setup({ readRateLimits });
+    const key = { family: 'codex', id: 'default' } as const;
+    const db = store.accountDb;
+    const signal = new AbortController().signal;
+    const observe = () => acc.observeLocalLogin(key.id, db.get(key)!.generation, signal);
+    writeChatgptAuth(baseHome, 'previous@example.com', 'ws-a', 'plus');
+    await observe();
+    const first = db.get(key)!;
+    advance(10);
+    acc.noteRateLimits(key.id, limits(32), first.generation);
+    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(32);
+    advance(10);
+    db.write([{ op: 'observe', key, generation: first.generation, value: {
+      at: 1_700_000_000_020, login: { status: 'loggedIn', lastLoginAt: 300, expiresAt: 500 }, name: 'previous',
+    } }]);
+    advance(10);
+    const pending = acc.refreshSnapshot(key.id, first.generation, signal);
+    expect(readRateLimits).toHaveBeenCalledTimes(1);
+    try {
+      if (mode === '退出') fs.unlinkSync(path.join(baseHome, 'auth.json'));
+      else if (mode === 'API Key') writeApiKeyAuth(baseHome, 'private-new');
+      else writeChatgptAuth(baseHome, 'next@example.com', 'ws-b', 'pro');
+      advance(10);
+      const revision = db.revision;
+      await observe();
+      expect(db.revision).toBe(revision + 1);
+      const next = db.get(key)!;
+      expect(next.generation).toBe(first.generation + 1);
+      expect(next.identityHash !== first.identityHash).toBe(true);
+      expect(next.observation?.login).toMatchObject({
+        status: mode === '退出' ? 'loggedOut' : 'loggedIn', lastLoginAt: null, expiresAt: null,
+      });
+      expect(next.observation?.quota).toMatchObject({ status: 'unknown', value: null, checkedAt: null, fetchedAt: null });
+      expect(next.observation?.name).toBeUndefined();
+      expect(JSON.stringify(next.observation)).not.toMatch(/previous|private-new|ws-a|ws-b|[a-f0-9]{64}/);
+      if (mode === 'ChatGPT') expect(next.observation).toMatchObject({ email: 'next@example.com', planType: 'pro' });
+      if (mode === 'API Key') expect(next.observation).toMatchObject({ authMode: 'apiKey', email: null, planType: null });
+      expect(acc.supportsSnapshotRefresh(key.id)).toBe(mode === 'ChatGPT');
+      resume();
+      expect(await pending).toBe(false);
+      advance(10);
+      acc.noteRateLimits(key.id, limits(77), first.generation);
+      expect(db.revision).toBe(revision + 1);
+      const entry = acc.list({ probe: false }).list[0];
+      if (mode === '退出') expect(entry).toBeUndefined();
+      else expect(entry?.quota).toBeNull();
+      await observe();
+      expect(db.get(key)?.generation).toBe(next.generation);
+    } finally {
+      resume();
+      await pending;
+      acc.dispose();
+    }
+  });
+
+  it('本机相同身份复查保留有效额度和真实登录时间，旧时间推送不写数据库与缓存', async () => {
+    const { acc, baseHome, store, advance } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'same@example.com', 'workspace');
+    const signal = new AbortController().signal;
+    await acc.observeLocalLogin(key.id, 1, signal);
+    const gen = db.get(key)!.generation;
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    advance(10);
+    acc.noteRateLimits(key.id, limits(14), gen);
+    const saved = db.get(key)!.observation!.quota;
+    expect(saved.status).toBe('ok');
+    db.write([{ op: 'observe', key, generation: gen, value: {
+      at: 1_700_000_000_020, login: { status: 'loggedIn', lastLoginAt: 100, expiresAt: 101 },
+    } }]);
+    advance(20);
+    await acc.observeLocalLogin(key.id, gen, signal);
+    expect(db.get(key)).toMatchObject({
+      generation: gen, observation: { quota: saved, login: { status: 'loggedIn', lastLoginAt: 100, expiresAt: 101 } },
+    });
+    const revision = db.revision;
+    acc.noteRateLimits(key.id, limits(44), gen, 1_700_000_000_025);
+    expect(db.revision).toBe(revision);
+    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(14);
+    acc.dispose();
+  });
+
+  it('本机旧观测无可比身份时不沿用额度，运行期间及读取错误不作废', async () => {
+    let running = 1;
+    const { acc, store, baseHome } = setup({ running: () => running });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    const observe = () => acc.observeLocalLogin(key.id, 1, new AbortController().signal);
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: 100, login: { status: 'loggedIn', lastLoginAt: 80 }, authMode: 'chatgpt',
+      quota: parseCodexRateLimits({ rateLimits: { limitId: 'codex', primary: { usedPercent: 23 } } }, 100),
+    } }]);
+    expect(db.get(key)?.observation?.quota.status).toBe('ok');
+    writeApiKeyAuth(baseHome, 'synthetic');
+    const revision = db.revision;
+    await observe();
+    running = 0;
+    const read = vi.spyOn(codexStatus, 'readAuthJsonMeta').mockImplementationOnce(() => { throw new Error('private'); });
+    try { await observe(); } finally { read.mockRestore(); }
+    expect(db.revision).toBe(revision);
+    await observe();
+    expect(db.revision).toBe(revision + 1);
+    expect(db.get(key)).toMatchObject({ generation: 2, observation: {
+      authMode: 'apiKey', login: { lastLoginAt: null }, quota: { value: null, checkedAt: null },
+    } });
+    acc.dispose();
+  });
+
+  it('本机 API Key 换为另一把时原子登记新身份，同一把重复观察代次不变', async () => {
+    const { acc, store, baseHome, advance } = setup();
+    const key = { family: 'codex', id: 'default' } as const;
+    const db = store.accountDb;
+    const observe = () => acc.observeLocalLogin(key.id, db.get(key)!.generation, new AbortController().signal);
+    writeApiKeyAuth(baseHome, 'synthetic-first');
+    await observe();
+    const first = db.get(key)!;
+    advance(1);
+    writeApiKeyAuth(baseHome, 'synthetic-second');
+    await observe();
+    const second = db.get(key)!;
+    expect(second.identityHash !== first.identityHash).toBe(true);
+    expect(second.identityHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(second.generation).toBe(first.generation + 1);
+    advance(1);
+    await observe();
+    expect(db.get(key)?.generation).toBe(second.generation);
+    expect(acc.supportsSnapshotRefresh(key.id)).toBe(false);
+    acc.dispose();
+  });
+
+  it.each([true, false])('非本机短令牌过期，只有已确认同身份才继承时间和额度（匹配 %s）', async matched => {
+    const readAccount = vi.fn();
+    const readRateLimits = vi.fn();
+    const spawnLogin = vi.fn();
+    const { acc, store, root, advance } = setup({ readAccount, readRateLimits, spawnLogin });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'local123' } as const;
+    const dir = path.join(root, 'original');
+    const other = { family: 'agy', id: key.id } as const;
+    const signal = new AbortController().signal;
+    const identityHash = computeCodexIdentityHash({ email: 'test@example.com', accountId: 'workspace-private' })!;
+    const quota = parseCodexRateLimits({ rateLimits: { limitId: 'codex', primary: { usedPercent: 32 } } }, 100);
+    db.write([
+      { op: 'add', family: 'agy', account: { id: key.id, dir: path.join(tmp, 'other'), label: '', createdAt: 1 } },
+      { op: 'add', family: 'codex', account: { id: key.id, dir, label: '原名', createdAt: 1,
+        ...(matched ? { identityHash } : {}) } },
+      { op: 'observe', key, generation: 1, value: {
+        at: 100, login: { status: 'loggedOut', lastLoginAt: 60, expiresAt: 90 }, quota, planType: 'plus',
+      } },
+    ]);
+    const before = db.get(key)!;
+    expect(before.observation?.quota.status).toBe('ok');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'history'), 'keep');
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt', tokens: { id_token: fakeJwt({ exp: 1, email: 'test@example.com' }), account_id: 'workspace-private' },
+    }));
+    await acc.observeLocalLogin(key.id, 1, signal);
+    const gen = matched ? 1 : 2;
+    expect(db.get(key)?.identityHash === identityHash).toBe(true);
+    expect(db.get(key)).toMatchObject({
+      generation: gen, label: '原名', observation: {
+        authMode: 'chatgpt', email: 'test@example.com',
+        login: { status: 'loggedIn', lastLoginAt: matched ? 60 : null, expiresAt: matched ? 90 : null },
+      },
+    });
+    if (matched) {
+      expect(db.get(key)?.observation?.planType).toBe('plus');
+      expect(db.get(key)?.observation?.quota).toEqual(before.observation?.quota);
+    } else {
+      expect(db.get(key)?.observation?.planType).toBeUndefined();
+      expect(db.get(key)?.observation?.quota.value).toBeNull();
+    }
+    expect(JSON.stringify(db.get(key)?.observation)).not.toMatch(/workspace-private|id_token|auth\.json/);
+    expect(acc.supportsSnapshotRefresh(key.id)).toBe(true);
+    const limits = { rateLimits: { limitId: 'codex', primary: { usedPercent: 41 } } };
+    advance(1);
+    acc.noteRateLimits(key.id, limits, gen);
+    const visible = () => new AccountSnapshotIndex(db.snapshot(), { now: () => advance(0) })
+      .snapshot().rows.find(r => r.family === key.family && r.id === key.id);
+    expect(visible()?.quota).toMatchObject({ status: 'ok', value: { groups: [{ primary: { usedPercent: 41 } }] } });
+    const revision = db.revision;
+    for (const raw of ['{', '{"auth_mode":"apikey"}', '{"auth_mode":"chatgpt","tokens":{"id_token":"bad"}}']) {
+      fs.writeFileSync(path.join(dir, 'auth.json'), raw);
+      advance(1);
+      await acc.observeLocalLogin(key.id, gen, signal);
+      expect(db.revision).toBe(revision);
+    }
+    advance(1);
+    writeApiKeyAuth(dir, 'private-key');
+    await acc.observeLocalLogin(key.id, gen, signal);
+    expect(db.get(key)?.generation).toBe(gen + 1);
+    expect(db.get(key)?.observation).toMatchObject({ authMode: 'apiKey', email: null, planType: null });
+    expect(acc.supportsSnapshotRefresh(key.id)).toBe(false);
+    expect(db.get(key)?.observation?.quota).toEqual({ status: 'unknown', checkedAt: null, fetchedAt: null, value: null });
+    expect(visible()).toMatchObject({
+      authMode: 'apiKey', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+    });
+    advance(1);
+    writeChatgptAuth(dir, 'another@example.com', 'ws-next');
+    await acc.observeLocalLogin(key.id, gen + 1, signal);
+    expect(db.get(key)?.generation).toBe(gen + 2);
+    acc.noteRateLimits(key.id, limits, gen);
+    expect(visible()).toMatchObject({ email: 'another@example.com', quota: { status: 'unknown', value: null } });
+    expect(acc.list({ probe: false }).list.find(r => r.id === key.id)?.quota).toBeNull();
+    advance(1);
+    acc.noteRateLimits(key.id, limits, gen + 2);
+    expect(visible()?.quota.status).toBe('ok');
+    fs.unlinkSync(path.join(dir, 'auth.json'));
+    advance(1);
+    await acc.observeLocalLogin(key.id, gen + 2, signal);
+    expect(db.get(key)).toMatchObject({ generation: gen + 3, observation: {
+      login: { status: 'loggedOut', lastLoginAt: null }, quota: { value: null },
+    } });
+    expect(visible()?.quota.status).toBe('unavailable');
+    advance(1);
+    await acc.observeLocalLogin(key.id, gen + 3, signal);
+    expect(db.get(key)?.generation).toBe(gen + 3);
+    expect(db.get(other)?.observation).toBeUndefined();
+    expect(fs.readFileSync(path.join(dir, 'history'), 'utf8')).toBe('keep');
+    for (const spy of [readAccount, readRateLimits, spawnLogin]) expect(spy).not.toHaveBeenCalled();
+    acc.dispose();
+  });
+
+  it.each(['空行', '旧观测', '先到推送'])('非本机无登记身份的首次探测：%s', async mode => {
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => limits(19));
+    const { acc, store, root, advance } = setup({ readRateLimits });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'legacy01' } as const;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'current@example.com', 'ws-now');
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    const note = () => db.write([{ op: 'observe', key, generation: 1, value: {
+      at: advance(1), login: { status: 'loggedIn', lastLoginAt: 100 }, email: 'old@example.com',
+      quota: parseCodexRateLimits(limits(78), advance(0)),
+    } }]);
+    if (mode === '旧观测') note();
+    advance(1);
+    const pending = acc.refreshSnapshot(key.id, 1, new AbortController().signal);
+    if (mode === '先到推送') note();
+    expect(await pending).toBe(mode === '空行');
+    expect(readRateLimits).toHaveBeenCalledTimes(mode === '旧观测' ? 0 : 1);
+    expect(purge.accountUseCount(db, key)).toBe(0);
+    const saved = db.get(key)!;
+    if (mode === '先到推送') {
+      expect(saved.generation).toBe(1);
+      expect(saved.observation?.quota.value).toMatchObject({ groups: [{ primary: { usedPercent: 78 } }] });
+    } else {
+      expect(saved.identityHash === computeCodexIdentityHash(readAuthJsonMeta(dir)!)).toBe(true);
+      expect(saved.generation).toBe(2);
+      expect(saved.observation?.email).toBe('current@example.com');
+      expect(saved.observation?.login.lastLoginAt).toBeNull();
+      if (mode === '空行') expect(saved.observation?.quota.value).toMatchObject({ groups: [{ primary: { usedPercent: 19 } }] });
+      else expect(saved.observation?.quota.value).toBeNull();
+    }
+    acc.dispose();
+  });
+
+  it.each(['换号', '本地观察先提交', '读取失败', '取消', '原账号'])('非本机探测提交前复核凭据与代次：%s', async mode => {
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => { await gate; return limits(81); });
+    const { acc, store, root, advance } = setup({ readRateLimits });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'probe001' } as const;
+    const dir = path.join(root, key.id);
+    const ac = new AbortController();
+    writeChatgptAuth(dir, 'first@example.com', 'ws-first');
+    const identityHash = computeCodexIdentityHash(readAuthJsonMeta(dir)!)!;
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1, identityHash } }]);
+    acc.noteRateLimits(key.id, limits(21), 1);
+    const before = db.get(key)!;
+    expect(before.observation?.quota.status).toBe('ok');
+    advance(10);
+    const pending = acc.refreshSnapshot(key.id, 1, ac.signal);
+    try {
+      expect(readRateLimits).toHaveBeenCalledTimes(1);
+      if (mode === '取消') ac.abort();
+      if (mode === '读取失败') fs.writeFileSync(path.join(dir, 'auth.json'), '{');
+      if (mode === '换号' || mode === '本地观察先提交') writeChatgptAuth(dir, 'second@example.com', 'ws-second');
+      if (mode === '本地观察先提交') {
+        advance(1);
+        await acc.observeLocalLogin(key.id, 1, ac.signal);
+      }
+      const revision = db.revision;
+      resume();
+      expect(await pending).toBe(mode === '原账号');
+      if (mode === '原账号') {
+        expect(db.get(key)).toMatchObject({ generation: 1, observation: { quota: {
+          value: { groups: [{ primary: { usedPercent: 81 } }] },
+        } } });
+      } else {
+        expect(db.revision).toBe(revision);
+        if (mode !== '本地观察先提交') expect(db.get(key)).toEqual(before);
+        if (mode === '换号') {
+          advance(1);
+          expect(await acc.refreshSnapshot(key.id, 1, ac.signal)).toBe(false);
+          expect(readRateLimits).toHaveBeenCalledTimes(1);
+        }
+        if (mode === '换号' || mode === '本地观察先提交') {
+          expect(db.get(key)).toMatchObject({ generation: 2, observation: { email: 'second@example.com', quota: { value: null } } });
+          expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+        }
+      }
+    } finally {
+      resume();
+      await pending;
+      acc.dispose();
+    }
+  });
+
+  it('本地登录观测遇到损坏、空凭据、非普通文件或读取异常时不改旧值', async () => {
+    const { acc, store, baseHome } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    const observe = () => acc.observeLocalLogin(key.id, 1, new AbortController().signal);
+    db.write([{ op: 'observe', key, generation: 1, value: { at: 1, login: { status: 'loggedIn' }, authMode: 'apiKey' } }]);
+    const revision = db.revision;
+    const file = path.join(baseHome, 'auth.json');
+    for (const content of ['{', '{}', '{"auth_mode":"apikey"}', '{"auth_mode":"chatgpt"}']) {
+      fs.writeFileSync(file, content);
+      await observe();
+    }
+    fs.unlinkSync(file);
+    fs.mkdirSync(file);
+    await observe();
+    const stat = vi.spyOn(fs.promises, 'lstat').mockRejectedValueOnce(Object.assign(new Error('private'), { code: 'EACCES' }));
+    try {
+      await observe();
+      expect(stat).toHaveBeenCalledTimes(1);
+    } finally {
+      stat.mockRestore();
+    }
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)?.observation?.login.status).toBe('loggedIn');
+    acc.dispose();
+  });
+
+  it('本地登录观测保持同身份与无法确认的隐藏状态，确认换号后解除隐藏和新代次登录只提交一次', async () => {
+    const { acc, store, baseHome } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    const signal = new AbortController().signal;
+    writeApiKeyAuth(baseHome, 'private-original');
+    await acc.remove(key.id);
+    const hidden = db.get(key)!;
+    const revision = db.revision;
+    const observe = () => acc.observeLocalLogin(key.id, hidden.generation, signal);
+    await observe();
+    fs.writeFileSync(path.join(baseHome, 'auth.json'), '{');
+    expect(acc.isDefaultVisible()).toBe(false);
+    await observe();
+    fs.unlinkSync(path.join(baseHome, 'auth.json'));
+    await observe();
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)?.hiddenIdentity).toBeTruthy();
+    writeChatgptAuth(baseHome, 'different@example.com', 'workspace');
+    await observe();
+    expect(db.revision).toBe(revision + 1);
+    expect(db.get(key)?.hiddenIdentity).toBeUndefined();
+    expect(db.get(key)?.identityHash === computeCodexIdentityHash(readAuthJsonMeta(baseHome)!)).toBe(true);
+    expect(db.get(key)).toMatchObject({
+      generation: hidden.generation + 1,
+      observation: { login: { status: 'loggedIn', lastLoginAt: null }, authMode: 'chatgpt' },
+    });
+    expect(new AccountSnapshotIndex(db.snapshot()).snapshot().rows.some(r => r.family === key.family && r.id === key.id)).toBe(true);
+    acc.dispose();
+  });
+
+  it('本地登录观测进入和提交时都拒绝清理占用，不能提前解除隐藏', async () => {
+    const { acc, baseHome, store } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'default' } as const;
+    writeApiKeyAuth(baseHome, 'private-before');
+    await acc.remove(key.id);
+    writeApiKeyAuth(baseHome, 'private-after');
+    const hidden = db.get(key)!;
+    const revision = db.revision;
+    const observe = () => acc.observeLocalLogin(key.id, hidden.generation, new AbortController().signal);
+    const read = codexStatus.readAuthJsonMeta;
+    const guard = vi.spyOn(purge, 'assertAccountAvailable');
+    const block = () => { throw new Error('正在清理'); };
+    const metadata = vi.spyOn(codexStatus, 'readAuthJsonMeta').mockImplementationOnce(dir => {
+      const meta = read(dir);
+      guard.mockImplementation(block);
+      return meta;
+    });
+    try {
+      guard.mockImplementationOnce(block);
+      await observe();
+      expect(metadata).not.toHaveBeenCalled();
+      await observe();
+      expect(metadata).toHaveBeenCalledTimes(1);
+      expect(guard).toHaveBeenLastCalledWith(db, key);
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.hiddenIdentity === hidden.hiddenIdentity).toBe(true);
+      expect(db.get(key)?.observation).toBeUndefined();
+    } finally {
+      metadata.mockRestore();
+      guard.mockRestore();
+    }
+    acc.dispose();
+  });
+
+  it.each(['取消', '停用', '停用再启用', '移除', '更新观测', '重登', '关闭'])(
+    '本地登录观测期间%s，不写迟到结果', async (mode) => {
+      const proc = makeFakeProc();
+      const { acc, root, store } = setup({ spawnLogin: () => proc.proc });
+      const key = { family: 'codex', id: 'local456' } as const;
+      const dir = path.join(root, key.id);
+      writeApiKeyAuth(dir, 'private-key');
+      const db = store.accountDb;
+      db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+      const ac = new AbortController();
+      const pending = acc.observeLocalLogin(key.id, 1, ac.signal);
+      if (mode === '取消') ac.abort();
+      if (mode === '停用' || mode === '停用再启用') store.setAccountDisabled('codex', key.id, true);
+      if (mode === '停用再启用') store.setAccountDisabled('codex', key.id, false);
+      if (mode === '移除') db.write([{ op: 'remove', key, at: 90 }]);
+      if (mode === '更新观测') db.write([{ op: 'observe', key, generation: 1, value: {
+        at: 1_700_000_000_001, login: { status: 'loggedOut' }, authMode: 'chatgpt',
+      } }]);
+      if (mode === '重登') acc.startLogin({ method: 'deviceAuth', accountId: key.id });
+      if (mode === '关闭') acc.dispose();
+      const revision = db.revision;
+      await pending;
+      const stat = vi.spyOn(fs.promises, 'lstat');
+      try {
+        await acc.observeLocalLogin(key.id, 1, ac.signal);
+        await acc.observeLocalLogin('missing1', 1, ac.signal);
+        if (mode === '移除' || mode === '停用') {
+          await acc.observeLocalLogin(key.id, db.get(key)!.generation, ac.signal);
+        }
+        expect(stat).not.toHaveBeenCalled();
+      } finally {
+        stat.mockRestore();
+      }
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.observation?.login.status).toBe(mode === '更新观测' ? 'loggedOut' : undefined);
+      if (mode === '停用再启用') {
+        await acc.observeLocalLogin(key.id, db.get(key)!.generation, ac.signal);
+        expect(db.get(key)?.observation?.login.status).toBe('loggedIn');
+      }
+      acc.dispose();
+      proc.close(1);
+    },
+  );
+
+  it.each([false, true])('非本机凭据变化后拒绝旧窗口混入新身份，有缓存 %s', cached => {
+    const { acc, root, store, advance } = setup();
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'push0001' } as const;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'first@example.com', 'ws-first');
+    const identityHash = computeCodexIdentityHash(readAuthJsonMeta(dir)!)!;
+    const at = advance(0);
+    const initial = { rateLimits: { limitId: 'codex', primary: { usedPercent: 25 }, secondary: { usedPercent: 37 } } };
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1, identityHash } }]);
+    if (cached) acc.noteRateLimits(key.id, initial, 1);
+    else db.write([{ op: 'observe', key, generation: 1, value: {
+      at, login: { status: 'loggedIn' }, quota: parseCodexRateLimits(initial, at),
+    } }]);
+    const before = db.get(key)!;
+    expect(before.observation?.quota.status).toBe('ok');
+    const revision = db.revision;
+    const current = acc.captureAccount(key.id);
+    expect(current()).toBe(true);
+    const record = vi.spyOn(codexLedger, 'recordCodexRateLimits');
+    const update = { rateLimits: { limitId: 'codex', primary: { usedPercent: 65 } } };
+    try {
+      writeChatgptAuth(dir, 'second@example.com', 'ws-next');
+      expect(current()).toBe(false);
+      expect(acc.captureAccount(key.id)()).toBe(false);
+      for (const change of [
+        () => writeChatgptAuth(dir, 'second@example.com', 'ws-next'),
+        () => writeApiKeyAuth(dir, 'synthetic'),
+        () => fs.writeFileSync(path.join(dir, 'auth.json'), '{'),
+        () => fs.unlinkSync(path.join(dir, 'auth.json')),
+      ]) {
+        change();
+        advance(10);
+        acc.noteRateLimits(key.id, update, 1);
+        expect(db.revision).toBe(revision);
+        expect(db.get(key)).toEqual(before);
+        expect(record).not.toHaveBeenCalled();
+      }
+      writeChatgptAuth(dir, 'first@example.com', 'ws-first', 'pro');
+      const same = acc.captureAccount(key.id);
+      expect(same()).toBe(true);
+      const entry = acc.list({ probe: false }).list.find(r => r.id === key.id);
+      if (cached) expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
+      else expect(entry?.quota).toBeNull();
+      advance(10);
+      acc.noteRateLimits(key.id, update, 1);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(db.get(key)?.observation?.quota.value).toMatchObject({
+        groups: [{ primary: { usedPercent: 65 }, secondary: { usedPercent: 37 } }],
+      });
+      db.write([{ op: 'invalidate', key }]);
+      expect(same()).toBe(false);
+      acc.noteRateLimits(key.id, initial, 1);
+      expect(record).toHaveBeenCalledTimes(1);
+    } finally {
+      record.mockRestore();
+      acc.dispose();
+    }
+  });
+
+  it('未登记身份的旧行收到首次推送后，同邮箱换工作区不能继承原窗口', () => {
+    const { acc, store, root, advance } = setup();
+    const key = { family: 'codex', id: 'push0002' } as const;
+    const dir = path.join(root, key.id);
+    const db = store.accountDb;
+    writeChatgptAuth(dir, 'same@example.com', 'first');
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    const current = acc.captureAccount(key.id);
+    acc.noteRateLimits(key.id, { rateLimits: { limitId: 'codex', secondary: { usedPercent: 30 } } });
+    expect(current()).toBe(true);
+    const before = db.get(key);
+    expect(before?.observation?.quota.status).toBe('ok');
+    const revision = db.revision;
+    advance(1);
+    writeChatgptAuth(dir, 'same@example.com', 'second');
+    expect(current()).toBe(false);
+    acc.noteRateLimits(key.id, { rateLimits: { limitId: 'codex', primary: { usedPercent: 45 } } });
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)).toEqual(before);
+    acc.dispose();
+  });
+
+  it.each(['关库', '关停'])('Codex 任务凭据复核只读目标，未知身份不能接手新登录，读异常和%s均安全失效', mode => {
+    const { acc, store, baseHome } = setup();
+    const id = 'default';
+    const unknown = acc.captureAccount(id);
+    expect(unknown()).toBe(true);
+    writeChatgptAuth(baseHome, 'one@example.com', 'one');
+    expect(unknown()).toBe(false);
+    const first = acc.captureAccount(id);
+    writeChatgptAuth(baseHome, 'ONE@example.com', 'one', 'pro');
+    expect(first()).toBe(true);
+    const read = vi.spyOn(codexStatus, 'readAuthJsonMeta').mockImplementationOnce(() => { throw new Error('private'); });
+    try { expect(first()).toBe(false); } finally { read.mockRestore(); }
+    expect(first()).toBe(false);
+    const valid = acc.captureAccount(id);
+    expect(valid()).toBe(true);
+    if (mode === '关库') store.closeAccounts();
+    else acc.dispose();
+    expect(valid()).toBe(false);
+    expect(acc.captureAccount(id)()).toBe(false);
+    acc.dispose();
+    expect(valid()).toBe(false);
+  });
+
+  it('Codex 重置回执按需生成一次，状态同刻单调，跨族同名和实测时间不受影响', async () => {
+    let check: (() => void) | undefined;
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 2 }));
+    const { acc, store, root, advance } = setup({
+      runTest, setTimer: fn => { check = fn; }, clearTimer: () => { check = undefined; },
+    });
+    const db = store.accountDb;
+    const key = { family: 'codex', id: 'probe101' } as const;
+    const other = { family: 'agy', id: key.id } as const;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'one@example.com', 'first');
+    db.write([key, other].map(k => ({ op: 'add', family: k.family, account: {
+      id: k.id, label: '', dir: k === key ? dir : path.join(tmp, 'other'), createdAt: 1,
+    } })));
+    const list = vi.spyOn(acc, 'list');
+    const snapshot = vi.spyOn(db, 'snapshot');
+    const at = advance(0);
+    try {
+      const receipt = acc.setResetProbe(key.id, false);
+      const revision = db.revision;
+      acc.setResetProbe(key.id, false);
+      expect(db.revision).toBe(revision);
+      expect(acc.runResetProbe(key.id).state).toBe('sending');
+      const sending = db.get(key)!.observation!;
+      expect(sending.resetProbe?.state).toBe('sending');
+      const sent = db.revision;
+      expect(acc.runResetProbe(key.id).state).toBe('sending');
+      expect(db.revision).toBe(sent);
+      await vi.waitFor(() => expect(check).toBeTypeOf('function'));
+      const checking = db.get(key)!.observation!;
+      expect(checking.resetProbe).toMatchObject({ state: 'checking', checks: 0, lastTest: { at } });
+      expect(checking.resetProbeAt).toBe(sending.resetProbeAt! + 1);
+      expect(checking.lastTest?.at).toBe(at);
+      expect(checking.login.checkedAt).toBeNull();
+      expect(checking.quota.checkedAt).toBeNull();
+      expect(db.get(other)?.observation).toBeUndefined();
+      expect(runTest).toHaveBeenCalledTimes(1);
+      expect(list).not.toHaveBeenCalled();
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(JSON.parse(JSON.stringify(receipt)).list[0].id).toBe(key.id);
+      expect(receipt.installed).toBe(true);
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(list).toHaveBeenCalledWith({ probe: false });
+    } finally { acc.dispose(); }
+  });
+
+  it('Codex 重复开启只评估一次，关闭后迟到的评估不能重新发起计划', async () => {
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const readRateLimits = vi.fn(async () => { await gate; return null; });
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
+    const setTimer = vi.fn();
+    const { acc, store, baseHome } = setup({ readRateLimits, runTest, setTimer });
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'one@example.com', 'first');
+    const db = store.accountDb;
+    try {
+      acc.setResetProbe(key.id, true);
+      const revision = db.revision;
+      acc.setResetProbe(key.id, true);
+      expect(db.revision).toBe(revision);
+      expect(readRateLimits).toHaveBeenCalledTimes(1);
+      expect(db.get(key)?.observation?.resetProbe).toMatchObject({ enabled: true, state: 'waiting' });
+      acc.setResetProbe(key.id, false);
+      const stopped = db.get(key)!.observation!;
+      expect(stopped.resetProbe).toMatchObject({ enabled: false, state: 'idle' });
+      resume();
+      await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
+      expect(db.get(key)?.observation).toEqual(stopped);
+      expect(setTimer).not.toHaveBeenCalled();
+      expect(runTest).not.toHaveBeenCalled();
+    } finally { resume(); acc.dispose(); }
+  });
+
+  it('Codex 开关保存失败时不启动计划或发布假状态', () => {
+    const readRateLimits = vi.fn(async () => null);
+    const { acc, store, baseHome } = setup({ readRateLimits });
+    writeChatgptAuth(baseHome, 'one@example.com', 'first');
+    fs.mkdirSync(path.join(baseHome, 'cosyee-reset-probe.json'));
+    const revision = store.accountDb.revision;
+    try {
+      expect(() => acc.setResetProbe('default', true)).toThrow(/^无法保存重置探测开关$/);
+      expect(store.accountDb.revision).toBe(revision);
+      expect(readRateLimits).not.toHaveBeenCalled();
+    } finally { acc.dispose(); }
+  });
+
+  it.each([false, true])('Codex 重启只读播种清除遗留发送状态，保留磁盘开关 %s，不执行调度', async enabled => {
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
+    const readRateLimits = vi.fn(async () => null);
+    const setTimer = vi.fn();
+    const { acc, store, baseHome, advance } = setup({ runTest, readRateLimits, setTimer });
+    const key = { family: 'codex', id: 'default' } as const;
+    const db = store.accountDb;
+    writeChatgptAuth(baseHome, 'one@example.com', 'first');
+    const identityHash = computeCodexIdentityHash(readAuthJsonMeta(baseHome)!)!;
+    const at = advance(0);
+    db.write([{ op: 'patch', key, patch: { identityHash } }, { op: 'observe', key, generation: 2,
+      value: { at, resetProbe: { enabled: !enabled, state: 'sending', window: '5h', nextAt: at + 10 } } }]);
+    if (enabled) fs.writeFileSync(path.join(baseHome, 'cosyee-reset-probe.json'), '{"enabled":true}');
+    await acc.observeLocalLogin(key.id, 2, new AbortController().signal);
+    const saved = db.get(key)!.observation!;
+    expect(saved.resetProbe).toEqual({ enabled, state: 'idle', window: '5h' });
+    expect(saved.resetProbeAt).toBe(at + 1);
+    expect(saved.login.checkedAt).toBe(at);
+    advance(10);
+    await acc.observeLocalLogin(key.id, 2, new AbortController().signal);
+    expect(db.get(key)?.observation?.resetProbeAt).toBe(at + 1);
+    expect(setTimer).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
+    expect(readRateLimits).not.toHaveBeenCalled();
+    acc.dispose();
+  });
+
+  it.each(['停启', '关停'])('Codex 发送中%s，旧任务不可回写或再排检查', async mode => {
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const runTest = vi.fn(async () => { await gate; return { ok: true, model: 'test', ms: 1 }; });
+    const setTimer = vi.fn();
+    const { acc, root, store } = setup({ runTest, setTimer });
+    const key = { family: 'codex', id: 'probe102' } as const;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'one@example.com', 'first');
+    const db = store.accountDb;
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+    try {
+      acc.runResetProbe(key.id);
+      expect(db.get(key)?.observation?.resetProbe?.state).toBe('sending');
+      if (mode === '停启') store.setAccountDisabled('codex', key.id, true);
+      else acc.dispose();
+      expect(() => acc.runResetProbe(key.id)).toThrow();
+      expect(() => acc.setResetProbe(key.id, true)).toThrow();
+      if (mode === '停启') store.setAccountDisabled('codex', key.id, false);
+      const revision = db.revision;
+      resume();
+      await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
+      expect(db.revision).toBe(revision);
+      expect(runTest).toHaveBeenCalledTimes(1);
+      expect(setTimer).not.toHaveBeenCalled();
+    } finally { resume(); acc.dispose(); }
+  });
+
+  it('Codex 重置检测回读额度时本地换号，不提交迟到窗口', async () => {
+    let check: (() => void) | undefined;
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const readRateLimits = vi.fn(async () => {
+      await gate;
+      return { rateLimits: { limitId: 'codex', primary: { usedPercent: 73 } } };
+    });
+    const { acc, store, baseHome, advance } = setup({
+      readRateLimits, runTest: async () => ({ ok: true, model: 'test', ms: 1 }),
+      setTimer: fn => { check = fn; }, clearTimer: () => { check = undefined; },
+    });
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'first@example.com', 'first');
+    const db = store.accountDb;
+    try {
+      acc.runResetProbe(key.id);
+      await vi.waitFor(() => expect(check).toBeTypeOf('function'));
+      advance(60_000);
+      check!();
+      expect(readRateLimits).toHaveBeenCalledTimes(1);
+      expect(purge.accountUseCount(db, key, 'collection')).toBe(1);
+      const revision = db.revision;
+      writeChatgptAuth(baseHome, 'other@example.com', 'other');
+      resume();
+      await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
+      expect(db.revision).toBe(revision);
+      expect(db.get(key)?.observation?.quota.value).toBeNull();
+      expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+    } finally {
+      resume();
+      acc.dispose();
+    }
+  });
+
+  it('Codex 手工诊断在原代次换人后不写测试结果、额度或缓存', async () => {
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const runTest = vi.fn(async () => {
+      await gate;
+      return { ok: true, model: 'test', ms: 1, quota: parseCodexRateLimits({
+        rateLimits: { limitId: 'codex', primary: { usedPercent: 40 } },
+      }, 100) };
+    });
+    const { acc, store, baseHome } = setup({ runTest });
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'first@example.com', 'old');
+    const db = store.accountDb;
+    const revision = db.revision;
+    const pending = acc.testAccount(key.id);
+    writeChatgptAuth(baseHome, 'second@example.com', 'new');
+    resume();
+    expect(await pending).toMatchObject({ ok: false, error: '测试已失效' });
+    expect(runTest).toHaveBeenCalledTimes(1);
+    expect(db.revision).toBe(revision);
+    expect(db.get(key)?.observation).toBeUndefined();
+    expect(acc.list({ probe: false }).list[0]?.lastTest).toBeUndefined();
+    expect(purge.accountUseCount(db, key)).toBe(0);
+    acc.dispose();
+  });
+
+  it('单账号刷新合并并发，推送优先于迟到结果，失败保留旧值，停用和取消隔离', async () => {
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async (): Promise<unknown> => limits(10));
+    const { acc, store, root, baseHome, advance } = setup({ readRateLimits });
+    const key = { family: 'codex', id: 'default' } as const;
+    const apiDir = path.join(root, 'api001');
+    writeApiKeyAuth(apiDir, 'sk-test');
+    writeChatgptAuth(baseHome, 'unit@example.com', 'ws');
+    const db = store.accountDb;
+    db.write([{ op: 'add', family: 'codex', account: { id: 'api001', dir: apiDir, label: '', createdAt: 1 } }]);
+    const list = vi.spyOn(acc, 'list');
+    const ac = new AbortController();
+    const refresh = (generation = 1) => acc.refreshSnapshot(key.id, generation, ac.signal);
+    expect(acc.supportsSnapshotRefresh('api001')).toBe(false);
+    expect(await acc.refreshSnapshot('api001', 1, ac.signal)).toBe(false);
+    acc.setLabel('api001', '备用');
+    expect(readRateLimits).not.toHaveBeenCalled();
+    expect(await Promise.all([refresh(), refresh()])).toEqual([true, true]);
+    expect(readRateLimits).toHaveBeenCalledTimes(1);
+    expect(db.get(key)?.observation?.quota.status).toBe('ok');
+    advance(10);
+    const pending = refresh();
+    advance(10);
+    acc.noteRateLimits(key.id, limits(70));
+    expect(await pending).toBe(false);
+    advance(10);
+    readRateLimits.mockRejectedValueOnce(new Error('https://example.invalid/private?token=secret'));
+    expect(await refresh()).toBe(false);
+    const before = db.get(key)?.observation;
+    expect(before?.quota).toMatchObject({ status: 'failed', value: { groups: [{ primary: { usedPercent: 70 } }] } });
+    expect(JSON.stringify(before)).not.toMatch(/secret|private|access_token|auth\.json/);
+    advance(10);
+    const late = refresh();
+    db.write([{ op: 'patch', key, patch: { disabled: true } }]);
+    expect(await late).toBe(false);
+    expect(acc.supportsSnapshotRefresh(key.id)).toBe(false);
+    db.write([{ op: 'patch', key, patch: { disabled: false } }]);
+    expect(await refresh()).toBe(false);
+    const cancelled = refresh(db.get(key)!.generation);
+    ac.abort();
+    expect(await cancelled).toBe(false);
+    expect(db.get(key)?.observation).toEqual(before);
+    expect(list).not.toHaveBeenCalled();
+    acc.dispose();
+  });
+
+  it('跨连接操作占用与常驻池都阻止移除、去重和重登，其他族同名不受影响', async () => {
+    const key = { family: 'codex', id: 'abcd1001' } as const;
+    let occupied = true;
+    const stopAccount = vi.fn(() => true);
+    const spawnLogin = vi.fn(() => makeFakeProc().proc);
+    const { acc, store, root, baseHome } = setup({ occupied: id => occupied && id === key.id, stopAccount, spawnLogin });
+    const db = store.accountDb;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(baseHome, 'same@example.com', 'same');
+    writeChatgptAuth(dir, 'same@example.com', 'same');
+    db.write([
+      { op: 'add', family: 'codex', account: { id: key.id, label: '', dir, createdAt: 1 } },
+      { op: 'add', family: 'agy', account: { id: key.id, label: '', dir: path.join(tmp, 'other', key.id), createdAt: 1 } },
+    ]);
+    const peer = new StateStore(path.join(tmp, 'state.json'), { defaultDirs: { codex: baseHome } });
+    const other = purge.acquireAccountUse(peer.accountDb, { family: 'agy', id: key.id });
+    const check = async () => {
+      await expect(acc.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
+      expect(() => acc.startLogin({ method: 'deviceAuth', accountId: key.id })).toThrow(/正在执行/);
+      expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
+      expect(db.get(key)?.removedAt).toBeNull();
+      expect(stopAccount).not.toHaveBeenCalled();
+      expect(spawnLogin).not.toHaveBeenCalled();
+    };
+    try {
+      expect(other).toBeTruthy();
+      await check();
+      occupied = false;
+      const use = purge.acquireAccountUse(peer.accountDb, key);
+      try {
+        expect(purge.accountUseCount(db, key, 'operation')).toBe(1);
+        await check();
+      } finally { use?.release(); }
+      expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });
+      expect(db.get(key)?.removedAt).toBeTypeOf('number');
+      expect(db.get({ family: 'agy', id: key.id })?.removedAt).toBeNull();
+    } finally {
+      other?.release();
+      peer.closeAccounts();
+      acc.dispose();
+    }
+  });
+
+  it.each([false, true])('连通性测试延迟清理期间跨经理保护，停用状态 %s', async disabled => {
+    const key = { family: 'codex', id: 'abcd1003' } as const;
+    const { acc, root, store } = setup();
+    const db = store.accountDb;
+    const dir = path.join(root, key.id);
+    writeApiKeyAuth(dir, 'synthetic');
+    db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    if (disabled) store.setAccountDisabled('codex', key.id, true);
+    const peer = new CodexAccounts({ store, resolveCodex: () => null, baseHome: () => path.join(tmp, 'default-codex') });
+    const thread = '11111111-2222-4333-8444-555555555555';
+    const file = path.join(dir, 'sessions', 'rollout-' + thread + '.jsonl');
+    fs.mkdirSync(path.dirname(file));
+    const run = vi.fn(async ({ onSession }: { onSession: (id: string) => void }) => {
+      onSession(thread);
+      fs.writeFileSync(file, '{}');
+      return { response: 'OK' };
+    });
+    const pool = vi.spyOn(codexServer, 'CodexPool').mockImplementation(() => ({
+      models: async () => null, run, forgetSession: vi.fn(), dispose: vi.fn(),
+    } as unknown as codexServer.CodexPool));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const test = acc.testAccount(key.id);
+      expect(purge.accountUseCount(db, key, 'operation')).toBe(1);
+      expect((await test).ok).toBe(true);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(file)).toBe(false);
+      if (disabled) {
+        expect(purge.accountUseCount(db, key, 'operation')).toBe(1);
+        expect(purge.accountUseCount(db, key, 'collection')).toBe(0);
+        expect(purge.acquireAccountUse(db, key, 'collection')).toBeNull();
+        await expect(peer.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
+      } else {
+        expect(purge.accountUseCount(db, key, 'operation')).toBe(0);
+        expect(purge.accountUseCount(db, key, 'collection')).toBe(1);
+        await acc.remove(key.id);
+      }
+      fs.writeFileSync(file, '{}');
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(purge.accountUseCount(db, key)).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(purge.accountUseCount(db, key)).toBe(0);
+      expect(fs.existsSync(file)).toBe(!disabled);
+      if (disabled) await peer.remove(key.id);
+      expect(db.get(key)?.removedAt).toBeTypeOf('number');
+    } finally {
+      peer.dispose();
+      await vi.advanceTimersByTimeAsync(10000);
+      vi.useRealTimers();
+      pool.mockRestore();
+      acc.dispose();
+    }
+  });
+
+  it('采集合并仅占用一次，取消可软移除，底层读取返回后才可清理且不写旧代次', async () => {
+    const key = { family: 'codex', id: 'abcd1002' } as const;
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const readRateLimits = vi.fn(async () => {
+      await gate;
+      return { rateLimits: { limitId: 'codex', primary: { usedPercent: 15 } } };
+    });
+    const { acc, store, root } = setup({ readRateLimits });
+    const db = store.accountDb;
+    const dir = path.join(root, key.id);
+    writeChatgptAuth(dir, 'unit@example.com', 'test');
+    db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    const cleanup = purge.createAccountPurge(db, { inspect: () => ({
+      running: false, loggingIn: false, shared: false, sourceBound: false, ownsDirectory: true,
+      root, protectedDirs: [], external: 'none',
+    }) });
+    const request = { ...key, confirm: 'purge' };
+    const ac = new AbortController();
+    const refresh = () => acc.refreshSnapshot(key.id, 1, ac.signal);
+    const pending = Promise.all([refresh(), refresh()]);
+    try {
+      expect(readRateLimits).toHaveBeenCalledTimes(1);
+      expect(purge.accountUseCount(db, key, 'collection')).toBe(1);
+      ac.abort();
+      await acc.remove(key.id);
+      const revision = db.revision;
+      await expect(cleanup(request)).rejects.toThrow(/占用/);
+      expect(fs.existsSync(dir)).toBe(true);
+      resume();
+      expect(await pending).toEqual([false, false]);
+      expect(purge.accountUseCount(db, key)).toBe(0);
+      expect(db.revision).toBe(revision);
+      await cleanup(request);
+      expect(db.hasReservedId(key)).toBe(true);
+      expect(await acc.refreshSnapshot(key.id, 1, new AbortController().signal)).toBe(false);
+      expect(readRateLimits).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(dir)).toBe(false);
+    } finally {
+      resume();
+      await pending;
+      acc.dispose();
+    }
+  });
+
+  it('remove：运行中 force 也返回 409，默认账号隐藏且换号重现，dedupe 只软移除重复项', async () => {
     let busy = 1;
     const stopped: Array<[string, boolean | undefined]> = [];
     const { acc, store, baseHome, root } = setup({
@@ -503,20 +1755,26 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const dir2 = path.join(root, 'bbbb2222');
     writeChatgptAuth(dir1, 'dup@example.com', 'ws-dup', 'plus');
     writeChatgptAuth(dir2, 'other@example.com', 'ws-other', 'plus');
-    store.state.codexAccounts.list.push(
-      { id: 'aaaa1111', label: '重复', dir: dir1, createdAt: 1 },
-      { id: 'bbbb2222', label: '独立', dir: dir2, createdAt: 2 },
-    );
+    const key = { family: 'codex', id: 'aaaa1111' } as const;
+    store.accountDb.write([
+      { op: 'add', family: 'codex', account: { id: key.id, label: '重复', dir: dir1, createdAt: 1 } },
+      { op: 'add', family: 'codex', account: { id: 'bbbb2222', label: '独立', dir: dir2, createdAt: 2 } },
+      { op: 'delegate', group: 'codex', id: key.id },
+    ]);
 
     await expect(acc.remove('aaaa1111')).rejects.toMatchObject({ status: 409 });
 
     // aaaa1111 与 default 身份相同被去重隐藏，但正在执行中被 dedupe 跳过
     expect(acc.list().duplicates).toBe(1);
     expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
-    // force: true 先停掉执行中任务再移除
-    await acc.remove('aaaa1111', { force: true });
-    expect(stopped).toContainEqual(['aaaa1111', true]);
-    expect(fs.existsSync(dir1)).toBe(false);
+    await expect(acc.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
+    expect(stopped).toEqual([]);
+    busy = 0;
+    expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });
+    expect(stopped).toEqual([[key.id, undefined]]);
+    expect(store.accountDb.get(key)?.removedAt).toBeTypeOf('number');
+    expect(store.state.delegateDefaultAccounts.codex).toBeUndefined();
+    expect(fs.existsSync(path.join(dir1, 'auth.json'))).toBe(true);
     expect(acc.list().duplicates).toBeUndefined();
 
     // 移除 default：不删除本机 auth.json，记入 hiddenLocalAccounts，active 回落到 bbbb2222
@@ -537,7 +1795,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 
 describe('HTTP 路由与 Manager codex 路线选择', () => {
   it('/api/codex-accounts* 与 /api/delegate/models?backend=codex 路由及 Manager routeStatus', async () => {
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    store = new StateStore(path.join(tmp, 'state.json'));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
     const sessions = new Sessions(dots);

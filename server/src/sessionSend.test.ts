@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { Manager } from './claude/manager.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
@@ -16,11 +18,18 @@ describe('Manager.deliverSessionMessage', () => {
   let manager: Manager;
   let sent: Array<{ id: string; cwd: string; text: string; opts: Record<string, unknown> }>;
   const peerSet = vi.fn(() => true);
+  const stores = new TestStores();
+
+  function newStore(name: string): StateStore {
+    const store = stores.track(new StateStore(path.join(dir, name, 'state.json')));
+    void store.accountDb;
+    return store;
+  }
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sessionsend-'));
-    const store = new StateStore(path.join(dir, 'state.json'));
-    const dots = new DotState(store);
+    stubFixtureHome(dir);
+    const dots = new DotState(newStore('base'));
     const sessions = new Sessions(dots);
     vi.spyOn(sessions, 'findCwd').mockImplementation(async (id: string) => (id === TO ? dir : null));
     manager = new Manager({
@@ -38,9 +47,12 @@ describe('Manager.deliverSessionMessage', () => {
     );
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-    fs.rmSync(dir, { recursive: true, force: true });
+  afterEach(async () => {
+    try { await stores.close(); } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('steer → next、queue → later，source 为 peer，isNew 为 false', async () => {
@@ -79,8 +91,7 @@ describe('Manager.deliverSessionMessage', () => {
   it('createCwd 存在 → 按新会话发送，通知外层新会话', async () => {
     const created: Array<[string, string]> = [];
     const setSendOrigin = vi.fn();
-    const store2 = new StateStore(path.join(dir, 'state2.json'));
-    const dots2 = new DotState(store2);
+    const dots2 = new DotState(newStore('create'));
     manager = new Manager({
       dots: dots2,
       sessions: new Sessions(dots2),
@@ -125,7 +136,7 @@ describe('Manager.deliverSessionMessage', () => {
   });
 
   it('源会话已登记为 Skill 阶段会话时，send 新建继承登记并切阶段指针，且在 onSessionCreated 之前生效', async () => {
-    const store2 = new StateStore(path.join(dir, 'state-stage-send.json'));
+    const store2 = newStore('stage-send');
     const mark = { target: 'skill:cosyee:ui-design', stage: 'struct' as const };
     store2.setSkillOptSession(TO, mark);
     const dots2 = new DotState(store2);

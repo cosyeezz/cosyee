@@ -19,6 +19,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { HistoryFilter, sliceHistoryPage } from './transcript.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const CWD = '/tmp/activity-test-proj';
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -264,6 +265,7 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
 describe('SessionActivity 计算与缓存', () => {
   let tmp: string;
   let prevEnv: string | undefined;
+  const stores = new TestStores();
   let store: StateStore;
   let dots: DotState;
 
@@ -271,13 +273,14 @@ describe('SessionActivity 计算与缓存', () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-activity-'));
     prevEnv = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = tmp;
-    store = new StateStore(path.join(tmp, 'state.json'));
+    store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     dots = new DotState(store);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (prevEnv === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevEnv;
+    await stores.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 

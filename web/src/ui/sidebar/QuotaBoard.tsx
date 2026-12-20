@@ -2,7 +2,7 @@
 // 第一行：名字 + 套餐（没有不显示）……右端异常标签；下面每个窗口一条「5h ━━━ 4h56m 35%」（Claude / Codex 两条，Antigravity 只看 Gemini）——
 // 侧栏弹层只有 ~300px 宽，名字独占第一行；读取中 / 失败 / 金额（DeepSeek）仍是「细条 + 右侧大号数字」。
 // 悬停仍弹出账号详情卡。数据整理在 quotaBoardData.ts。
-import type { CSSProperties, PointerEvent, ReactNode } from 'react';
+import { memo, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { IconButton } from '../kit/IconButton';
@@ -33,7 +33,7 @@ function Bar({ row }: { row: BoardRow }) {
 
 function Big({ row }: { row: BoardRow }) {
   if (row.money) return <span className="cz-qb-pct is-money" data-tone={row.low ? 'danger' : 'ok'}>{row.money}</span>;
-  if (row.fail) return <span className="cz-qb-pct is-fail" title="额度读取失败">—</span>;
+  if (row.fail) return <span className="cz-qb-pct is-fail" title={row.issue ?? '额度读取失败'}>—</span>;
   if (row.left === null) return <span className="cz-qb-pct is-loading"><span className="cz-qb-skel" /></span>;
   return (
     <span className="cz-qb-pct" data-tone={remainTone(row.left)} title={`剩余 ${row.left}%`}>
@@ -59,11 +59,11 @@ function Line({ row, line }: { row: BoardRow; line: BoardLine }) {
   );
 }
 
-function Row({ row, card }: { row: BoardRow; card: CardBind }) {
+const Row = memo(function Row({ row, binding }: { row: BoardRow; binding: ReturnType<CardBind> }) {
   const issue = row.issue ?? (row.fail && row.left === null ? '查询失败' : null);
   const lines = row.lines?.length ? row.lines : null;
   return (
-    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} {...card(row.key)}>
+    <div className={`cz-qb-row${row.active ? ' is-active' : ''}${lines ? ' has-lines' : ''}`} tabIndex={0} onPointerMove={spot} data-account={row.key} title={row.fetchedAt != null ? `采样于 ${formatAbsoluteTime(row.fetchedAt)}` : undefined} {...binding}>
       <div className="cz-qb-row__main">
         <div className="cz-qb-row__top">
           <span className="cz-qb-name" title={row.name}>{row.name}</span>
@@ -75,14 +75,15 @@ function Row({ row, card }: { row: BoardRow; card: CardBind }) {
           lines.map((l) => <Line key={l.key} row={row} line={l} />)
         ) : (
           <div className="cz-qb-row__meter">
-            <Bar row={row} />
+            {row.noWindow ? <span className="cz-qb-issue is-muted">暂无额度信息</span> : <Bar row={row} />}
           </div>
         )}
       </div>
-      {!lines && <Big row={row} />}
+      {!lines && !row.noWindow && <Big row={row} />}
     </div>
   );
-}
+}, (prev, next) => !!prev.row.source && prev.row.source === next.row.source && prev.row.at === next.row.at
+  && prev.row.issue === next.row.issue && prev.binding['aria-describedby'] === next.binding['aria-describedby']);
 
 export function QuotaBoard({
   groups, loading, updatedAt, now, refreshing, onRefresh, card, empty, notice, footer,
@@ -108,7 +109,7 @@ export function QuotaBoard({
         <span className="cz-qb-head__time" title={updatedAt ? `更新于 ${formatAbsoluteTime(updatedAt)}` : undefined}>
           {ago ? (ago === '刚刚' ? '刚刚更新' : `${ago}更新`) : ''}
         </span>
-        <IconButton size="sm" className={`cz-qb-refresh${refreshing ? ' is-spinning' : ''}`} aria-label="刷新额度" title="刷新额度" onClick={onRefresh}>
+        <IconButton size="sm" className={`cz-qb-refresh${refreshing ? ' is-spinning' : ''}`} aria-label="刷新额度" title="刷新面板中的账号" disabled={loading || refreshing} onClick={onRefresh}>
           <Icon name="refresh" size={14} />
         </IconButton>
       </header>
@@ -125,7 +126,7 @@ export function QuotaBoard({
                 <span>{g.title}</span>
                 <span className="cz-qb-grp__unit">{g.unit}</span>
               </div>
-              {g.rows.map((r) => <Row key={r.key} row={r} card={card} />)}
+              {g.rows.map((r) => <Row key={r.key} row={r} binding={card(r.key)} />)}
             </section>
           ))}
         </div>

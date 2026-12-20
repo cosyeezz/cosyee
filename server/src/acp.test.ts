@@ -29,6 +29,8 @@ import {
 } from './delegate/acpPool.js';
 import { agyAcpFlavor, agyModelNotReady, agyModelNotReadyPrefix, agyQuotaError, agyUpstreamError } from './delegate/agyAcp.js';
 import { BackendError } from './delegate/backend.js';
+import { AcpTranslatePools } from './translate/acpRunner.js';
+import type { TranslateRun } from './translate/engine.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor } from './delegate/codebuddyAcp.js';
 import { KIRO_COMPACT_METHOD, KiroCliBackend, kirocliAcpFlavor } from './delegate/kirocliAcp.js';
 
@@ -55,7 +57,7 @@ interface FakeChild extends EventEmitter {
 function harness(opts: AcpPoolOptions = {}, handler: Handler = () => undefined) {
   const children: FakeChild[] = [];
   let sessionCounter = 0;
-  const kill = vi.fn();
+  const kill = vi.fn((pid: number) => { children.find(c => c.pid === pid)?.emit('close', 0); });
   const spawn = vi.fn(() => {
     const c = new EventEmitter() as FakeChild;
     c.stdout = new PassThrough();
@@ -120,6 +122,151 @@ async function until(cond: () => boolean, ms = 2000) {
   }
 }
 const tick = () => new Promise((r) => setTimeout(r, 10));
+
+describe('ACP 执行代次', () => {
+  it.each([undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, 'throw'])('注入返回 %s 时不启动、不读模型', async value => {
+    const { pool, spawn } = h({ executionGeneration: () => {
+      if (typeof value === 'string') throw new Error('private');
+      return value;
+    } });
+    const options = { binPath: 'agy', cwd: process.cwd() };
+    pool.prewarm('agy', options.cwd);
+    await expect(pool.run(runOpts())).rejects.toThrow('账号已失效');
+    await expect(pool.models(options)).rejects.toThrow('账号已失效');
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('显式旧代在启动前拒绝，同代可正常复用', async () => {
+    const { pool, spawn } = h({ executionGeneration: () => 2 });
+    const account = { id: 'default', dir: null, generation: 1 };
+    await expect(pool.run(runOpts({ account }))).rejects.toThrow('失效');
+    expect(spawn).not.toHaveBeenCalled();
+    account.generation++;
+    await pool.run(runOpts({ account }));
+    await pool.run(runOpts({ account }));
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+
+  it('队首失效或取消不阻塞随后合法请求，同代目录冲突不能复用', async () => {
+    let generation: number | undefined = 1;
+    let delay = true;
+    const { pool, all, children, spawn } = h({
+      executionGeneration: () => generation, maxPromptsPerProc: 1, maxProcsPerCwd: 1,
+    }, (m) => {
+      if (m.method === 'session/prompt' && delay) {
+        return 'none';
+      }
+    });
+    const active = pool.run(runOpts());
+    await until(() => all('session/prompt').length === 1);
+    const stale = expect(pool.run(runOpts())).rejects.toThrow('账号已失效');
+    const cancel = new AbortController();
+    const cancelled = expect(pool.run(runOpts({ signal: cancel.signal }))).rejects.toThrow('取消');
+    cancel.abort();
+    await cancelled;
+    generation = undefined;
+    await expect(pool.run(runOpts())).rejects.toThrow('账号已失效');
+    generation = 2;
+    const current = pool.run(runOpts());
+    await until(() => all('session/prompt').length === 2);
+    const next = pool.run(runOpts());
+    expect(pool.runningCount()).toBe(4);
+    delay = false;
+    const fresh = children[1]!;
+    fresh.reply(fresh.prompts[0]!.id, { stopReason: 'end_turn' });
+    await Promise.all([stale, current, next]);
+    const child = children[0]!;
+    child.reply(child.prompts[0]!.id, { stopReason: 'end_turn' });
+    await active;
+    const other = { id: 'default', generation, dir: os.tmpdir() };
+    await expect(pool.run(runOpts({ account: other }))).rejects.toThrow('账号已失效');
+    expect(all('session/prompt')).toHaveLength(3);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(pool.runningCount()).toBe(0);
+  });
+
+  it.each([true, false])('旧 waiter 不能随重登跨代，新请求先到=%s', async early => {
+    let generation = 1;
+    const { pool, children, all, spawn, kill } = h({
+      executionGeneration: () => generation, maxPromptsPerProc: 1, maxProcsPerCwd: 1,
+    }, (m, c) => {
+      if (m.method === 'session/prompt' && generation === 1) {
+        expect(c.prompts).toHaveLength(1);
+        return 'none';
+      }
+    });
+    kill.mockImplementation(() => {});
+    const first = pool.run(runOpts());
+    await until(() => all('session/prompt').length === 1);
+    const waiting = expect(pool.run(runOpts())).rejects.toThrow('账号已失效');
+    expect(pool.runningCount()).toBe(2);
+    generation++;
+    if (early) await pool.run(runOpts());
+    expect(kill).not.toHaveBeenCalled();
+    const child = children[0]!;
+    child.reply(child.prompts[0]!.id, { stopReason: 'end_turn' });
+    expect((await first).stopReason).toBe('end_turn');
+    await waiting;
+    expect(spawn).toHaveBeenCalledTimes(early ? 2 : 1);
+    expect(pool.stats().processes).toBe(early ? 2 : 1);
+    child.emit('close', 0);
+    if (!early) await pool.run(runOpts());
+    expect(all('session/prompt')).toHaveLength(2);
+    expect(pool.stats().processes).toBe(1);
+    expect(pool.runningCount()).toBe(0);
+    children[1]!.emit('close', 0);
+  });
+
+  it.each(['session/new', 'session/load', 'onSession'])('%s 等待或回调中失效，不发送正文', async phase => {
+    let generation: number | undefined = 1;
+    const { pool, all, children } = h({ executionGeneration: () => generation },
+      m => m.method === phase ? 'none' : undefined);
+    const pending = pool.run(runOpts({
+      sessionId: phase === 'session/load' ? 'saved' : undefined,
+      onSession: () => { if (phase === 'onSession') generation = undefined; },
+    }));
+    if (phase !== 'onSession') {
+      await until(() => !!all(phase).length);
+      generation = 2;
+      children[0]!.reply(all(phase)[0]!.id, { sessionId: 'saved' });
+    }
+    await expect(pending).rejects.toThrow('失效');
+    expect(all('session/prompt')).toHaveLength(0);
+    expect(pool.runningCount()).toBe(0);
+  });
+
+  it('崩溃后重试仍使用原代次，不新建另一代进程', async () => {
+    let generation = 1;
+    const { pool, spawn, all, children } = h({ executionGeneration: () => generation },
+      m => m.method === 'session/prompt' ? 'none' : undefined);
+    const pending = pool.run(runOpts());
+    await until(() => !!all('session/prompt').length);
+    generation++;
+    children[0]!.emit('close', 1);
+    await expect(pending).rejects.toThrow('失效');
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+
+  it('等待模型时换代不允许继续发送', async () => {
+    let generation = 1;
+    const { pool, all, children } = h({ executionGeneration: () => generation },
+      m => m.method === 'session/new' ? 'none' : undefined);
+    const pending = pool.models({ binPath: 'agy', cwd: process.cwd() });
+    await until(() => !!all('session/new').length);
+    generation++;
+    children[0]!.reply(all('session/new')[0]!.id, { sessionId: 's' });
+    await expect(pending).rejects.toThrow('失效');
+    expect(all('session/prompt')).toHaveLength(0);
+    expect(pool.runningCount()).toBe(0);
+  });
+
+  it('只有进程身份校验时也复核发送窗口', async () => {
+    let valid = true;
+    const { pool, all } = h({ captureAccount: () => () => valid });
+    await expect(pool.run(runOpts({ onSession: () => { valid = false; } }))).rejects.toThrow('失效');
+    expect(all('session/prompt')).toHaveLength(0);
+  });
+});
 
 describe('AcpPool 基本流程', () => {
   it('同步的 MCP：stdio 恒传，http / sse 只传 initialize 声明支持的；session/load 同样带上', async () => {
@@ -1010,6 +1157,103 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     expect(pool.stats().processes).toBe(0);
   });
 
+  it.each(['resetAccount', 'stopAccount', 'stopAll', 'dispose'] as const)('%s 后直到 close 都占用原账号，livePids 不含已停进程', async action => {
+    const { pool, children, kill } = h();
+    kill.mockImplementation(() => {});
+    const account = { id: 'one', dir: null };
+    await pool.run(runOpts({ account }));
+    const child = children[0]!;
+    expect(pool.refreshablePids('one')).toEqual([child.pid]);
+    if (action === 'resetAccount' || action === 'stopAccount') pool[action]('one');
+    else pool[action]();
+    expect(pool.livePids('one')).toEqual([]);
+    expect(pool.refreshablePids('one')).toEqual([]);
+    expect(pool.hasAccountProcess('one')).toBe(true);
+    expect(pool.hasAccountProcess('two')).toBe(false);
+    expect(pool.stats().processes).toBe(1);
+    expect(kill).toHaveBeenCalledOnce();
+    child.emit('exit', 0);
+    expect(pool.hasAccountProcess('one')).toBe(true);
+    child.emit('close', 0);
+    child.emit('close', 0);
+    expect(pool.hasAccountProcess('one')).toBe(false);
+    expect(pool.stats().processes).toBe(0);
+  });
+
+  it.each([true, false])('忙进程强停=%s，排空和终止请求不会提前清掉占用', async force => {
+    const { pool, children, kill } = h({}, m => m.method === 'session/prompt' ? 'none' : undefined);
+    kill.mockImplementation(() => {});
+    const task = pool.run(runOpts());
+    await until(() => !!children[0]?.prompts.length);
+    const child = children[0]!;
+    if (force) {
+      pool.stopAll(true);
+      await expect(task).rejects.toThrow();
+    } else {
+      pool.resetAccount('default');
+      expect(kill).not.toHaveBeenCalled();
+      expect(pool.runningCount('default')).toBe(1);
+      expect(pool.refreshablePids('default')).toEqual([]);
+      child.reply(child.prompts[0]!.id, { stopReason: 'end_turn' });
+      await task;
+    }
+    expect(kill).toHaveBeenCalledOnce();
+    expect(pool.hasAccountProcess('default')).toBe(true);
+    expect(pool.stats().processes).toBe(1);
+    child.emit('close', 0);
+    expect(pool.hasAccountProcess('default')).toBe(false);
+    expect(pool.stats().processes).toBe(0);
+  });
+
+  it.each(['error', 'exit'])('未就绪时 %s 不放占用，exit 后不再终止旧 PID', async event => {
+    const { pool, children, kill } = h({}, m => m.method === 'initialize' ? 'none' : undefined);
+    kill.mockImplementation(() => {});
+    pool.prewarm('agy', process.cwd());
+    const child = children[0]!;
+    expect(pool.hasAccountProcess('default')).toBe(true);
+    expect(pool.livePids('default')).toEqual([]);
+    child.emit(event, event === 'error' ? Error('fake') : 1);
+    expect(kill).toHaveBeenCalledTimes(event === 'error' ? 1 : 0);
+    pool.dispose();
+    expect(kill).toHaveBeenCalledTimes(event === 'error' ? 1 : 0);
+    expect(pool.stats().processes).toBe(1);
+    expect(pool.hasAccountProcess('default')).toBe(true);
+    child.emit('close', 1);
+    await tick();
+    expect(pool.stats().processes).toBe(0);
+    expect(pool.hasAccountProcess('default')).toBe(false);
+  });
+
+  it('排队者在前一个进程未 close 时就可用新进程，迟到 reset 不排空新任务', async () => {
+    let generation = 1;
+    const { pool, kill, children } = h({
+      maxPromptsPerProc: 1, maxProcsPerCwd: 1,
+      captureAccount: () => {
+        const at = generation;
+        return () => generation === at;
+      },
+    }, m => m.method === 'session/prompt' ? 'none' : undefined);
+    kill.mockImplementation(() => {});
+    const first = pool.run(runOpts());
+    await until(() => !!children[0]?.prompts.length);
+    const second = pool.run(runOpts());
+    generation++;
+    pool.resetAccount('default');
+    children[0]!.reply(children[0]!.prompts[0]!.id, { stopReason: 'end_turn' });
+    await first;
+    await until(() => !!children[1]?.prompts.length);
+    expect(pool.stats().processes).toBe(2);
+    children[0]!.emit('close', 0);
+    pool.resetAccount('default');
+    expect(pool.refreshablePids('default')).toEqual([1001]);
+    children[1]!.reply(children[1]!.prompts[0]!.id, { stopReason: 'end_turn' });
+    await second;
+    expect(kill).toHaveBeenCalledOnce();
+    expect(pool.stats().processes).toBe(1);
+    children[1]!.emit('close', 0);
+    expect(pool.hasAccountProcess('default')).toBe(false);
+  });
+
   it('runningCount / stopAccount / resetAccount 与切换不影响执行中任务', async () => {
     const accB = { id: 'acc22222', dir: 'X:/agy-root/acc22222', label: '工作' };
     const { pool, kill, children } = h({}, (m) => (m.method === 'session/prompt' ? 'none' : undefined));
@@ -1138,6 +1382,367 @@ describe('多账号分桶、模型缓存、hold、移除与默认模型回退', 
     expect(kill).toHaveBeenCalledWith(children[0].pid);
     expect(pool.stats().processes).toBe(0);
     expect(pool.runningCount()).toBe(0);
+  });
+
+  it('同 id 换代后旧任务正常完成，回调和刷新只认当前代，其他账号继续复用', async () => {
+    const a = { id: 'a', dir: null }, b = { id: 'b', dir: null };
+    let generation = 1;
+    const captureAccount = vi.fn((id: string) => {
+      const at = generation;
+      return () => id === 'b' || generation === at;
+    });
+    const onRunFinished = vi.fn();
+    const { pool, children, kill, spawn } = h({ captureAccount, onRunFinished, maxProcsPerCwd: 1 },
+      (m, c) => m.method === 'session/prompt' && c.pid === 1000 ? 'none' : undefined);
+    const old = pool.run(runOpts({ account: a }));
+    await until(() => !!children[0]?.prompts.length);
+    await pool.run(runOpts({ account: b }));
+    generation++;
+    expect(pool.refreshablePids('a')).toEqual([]);
+    expect(pool.livePids('a')).toEqual([1000]);
+    expect(pool.refreshablePids('b')).toEqual([1001]);
+    await pool.run(runOpts({ account: b }));
+    await pool.run(runOpts({ account: a }));
+    expect(kill).not.toHaveBeenCalled();
+    expect(pool.refreshablePids('a')).toEqual([1002]);
+    expect(captureAccount).toHaveBeenCalledTimes(3);
+    expect(spawn).toHaveBeenCalledTimes(3);
+    const child = children[0]!;
+    child.reply(child.prompts[0]!.id, { stopReason: 'end_turn' });
+    await expect(old).resolves.toMatchObject({ accountId: 'a' });
+    expect(kill).toHaveBeenCalledWith(1000);
+    expect(onRunFinished.mock.calls).toEqual([['b'], ['b'], ['a']]);
+    expect(pool.livePids('a')).toEqual([1002]);
+  });
+
+  it('初始化期间校验异常拒绝迟到就绪，持续不可用不重复启动', async () => {
+    let broken = false;
+    const onProcReady = vi.fn();
+    const { pool, children, spawn } = h({ onProcReady, captureAccount: () => () => {
+      if (broken) throw Error('fake');
+      return true;
+    } }, m => m.method === 'initialize' ? 'none' : undefined);
+    pool.prewarm('agy', process.cwd());
+    broken = true;
+    children[0]!.reply(children[0]!.msgs[0]!.id, {});
+    await tick();
+    expect(onProcReady).not.toHaveBeenCalled();
+    await expect(pool.run(runOpts())).rejects.toThrow('账号已失效');
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(pool.stats().processes).toBe(0);
+  });
+
+  const modelReply = { result: { sessionId: 's', models: {
+    currentModelId: 'model-high', availableModels: [{ modelId: 'model-high', name: 'Model (High)' }],
+  } } };
+
+  it('公开模型只读现有同代项，既不捕获身份、检查登录，也不拉起进程', async () => {
+    let active = true;
+    const current = vi.fn(() => active);
+    const captureAccount = vi.fn(() => current);
+    const modelGeneration = vi.fn(() => 7);
+    const { pool, spawn } = h({ captureAccount, modelGeneration },
+      m => m.method === 'session/new' ? modelReply : undefined);
+    expect(pool.peekCachedModels('default', 7)).toBeNull();
+    expect(spawn).not.toHaveBeenCalled();
+    const result = await pool.models({ binPath: 'agy', cwd: process.cwd() });
+    expect(modelGeneration).toHaveBeenCalledOnce();
+    expect(modelGeneration).toHaveBeenCalledWith('default');
+    expect(modelGeneration.mock.invocationCallOrder[0]).toBeLessThan(spawn.mock.invocationCallOrder[0]);
+    for (const fn of [current, captureAccount, modelGeneration]) fn.mockClear();
+    expect(pool.peekCachedModels('default', 7)).toBe(result);
+    expect(pool.peekCachedModels('default', 8)).toBeNull();
+    expect(pool.peekCachedModels('other', 7)).toBeNull();
+    for (const fn of [current, captureAccount, modelGeneration]) expect(fn).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledOnce();
+    active = false;
+    expect(pool.refreshablePids('default')).toEqual([]);
+    expect(current).toHaveBeenCalled();
+    expect(pool.peekCachedModels('default', 7)).toBeNull();
+    active = true;
+    expect(pool.cachedModels('agy', 'default')).toBeNull();
+  });
+
+  it.each([false, true])('dispose(sync=%s) 清掉模型并拒绝再启动，真实 close 前仍占用账号', async sync => {
+    const kill = vi.fn();
+    const captureAccount = vi.fn(() => () => true);
+    const modelGeneration = vi.fn(() => 7);
+    const { pool, spawn, children } = h({ kill, captureAccount, modelGeneration },
+      m => m.method === 'session/new' ? modelReply : undefined);
+    const query = { binPath: 'agy', cwd: process.cwd() };
+    const models = await pool.models(query);
+    expect(pool.peekCachedModels('default', 7)).toBe(models);
+    expect(pool.cachedModels('agy', 'default')).toBe(models);
+    pool.dispose(sync);
+    pool.dispose(!sync);
+    expect(pool.peekCachedModels('default', 7)).toBeNull();
+    expect(pool.cachedModels('agy', 'default')).toBeNull();
+    expect(pool.cachedRawModels('agy', 'default')).toBeUndefined();
+    pool.resetAccount('default');
+    pool.retireAll();
+    pool.prewarm('agy', query.cwd);
+    await expect(pool.models(query)).rejects.toThrow('已关闭');
+    await expect(pool.run(runOpts())).rejects.toThrow('已关闭');
+    for (const fn of [spawn, kill, captureAccount, modelGeneration]) expect(fn).toHaveBeenCalledOnce();
+    expect(pool.hasAccountProcess('default')).toBe(true);
+    expect(pool.stats().processes).toBe(1);
+    children[0]!.emit('close', 0);
+    expect(pool.hasAccountProcess('default')).toBe(false);
+    expect(pool.stats().processes).toBe(0);
+    pool.prewarm('agy', query.cwd);
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+
+  it('忙任务模型回复和排队者在 dispose 后不能回填或启动新进程', async () => {
+    const kill = vi.fn();
+    const { pool, children, spawn } = h({
+      kill, modelGeneration: () => 3, maxPromptsPerProc: 1, maxProcsPerCwd: 1,
+    }, m => m.method === 'session/new' ? 'none' : undefined);
+    const busy = pool.run(runOpts());
+    await until(() => children[0]?.methods().includes('session/new'));
+    const queued = pool.run(runOpts());
+    const child = children[0]!;
+    const done = Promise.allSettled([busy, queued]);
+    // RPC 已答复，但消费结果的微任务还未执行。
+    child.reply(child.msgs.find(m => m.method === 'session/new')!.id, modelReply.result);
+    pool.dispose();
+    expect(await done).toMatchObject([{ status: 'rejected' }, { status: 'rejected', reason: Error('已关闭') }]);
+    expect(pool.peekCachedModels('default', 3)).toBeNull();
+    expect(pool.cachedModels('agy', 'default')).toBeNull();
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(kill).toHaveBeenCalledOnce();
+    expect(pool.hasAccountProcess('default')).toBe(true);
+    child.emit('close', 0);
+    expect(pool.stats().processes).toBe(0);
+  });
+
+  it('initialize 时同步关停，已创建的子进程仍登记到 close', async () => {
+    const kill = vi.fn();
+    const { pool, children } = h({ kill, modelGeneration: () => 4 }, m => {
+      if (m.method === 'initialize') pool.dispose();
+      return undefined;
+    });
+    await expect(pool.models({ binPath: 'agy', cwd: process.cwd() })).rejects.toThrow('已关闭');
+    expect(kill).toHaveBeenCalledOnce();
+    expect(pool.hasAccountProcess('default')).toBe(true);
+    children[0]!.emit('close', 0);
+    expect(pool.hasAccountProcess('default')).toBe(false);
+    expect(pool.peekCachedModels('default', 4)).toBeNull();
+  });
+
+  it('在途模型响应不能按到达时的代次重新归属，组件换代后不能回填', async () => {
+    let generation = 1;
+    const { pool, children } = h({ modelGeneration: () => generation },
+      m => m.method === 'session/new' ? 'none' : undefined);
+    const query = { binPath: 'agy', cwd: process.cwd() };
+    const pending = pool.models(query);
+    await until(() => children[0]?.methods().includes('session/new'));
+    generation++;
+    const c = children[0]!;
+    c.reply(c.msgs.find(m => m.method === 'session/new')!.id, modelReply.result);
+    expect(await pending).toBe(pool.peekCachedModels('default', 1));
+    expect(pool.peekCachedModels('default', 2)).toBeNull();
+    const old = pool.run(runOpts({ prompt: 'pending' }));
+    await until(() => c.methods().filter(m => m === 'session/new').length === 2);
+    pool.retireAll();
+    c.reply(c.msgs.filter(m => m.method === 'session/new')[1]!.id, modelReply.result);
+    await old;
+    expect(pool.cachedModels('agy', 'default')).toBeNull();
+    expect(pool.peekCachedModels('default', 1)).toBeNull();
+  });
+
+  it('同路径另一工作区已写入新代次后，旧任务迟到的模型不覆盖它', async () => {
+    let generation = 1;
+    const { pool, children } = h({ modelGeneration: () => generation }, m => {
+      if (m.method === 'session/new') return generation === 1 ? 'none' : modelReply;
+    });
+    const old = pool.run(runOpts());
+    await until(() => children[0]?.methods().includes('session/new'));
+    generation++;
+    const fresh = await pool.models({ binPath: 'agy', cwd: process.cwd() + '-other' });
+    const c = children[0]!;
+    c.reply(c.msgs.find(m => m.method === 'session/new')!.id, modelReply.result);
+    await old;
+    expect(pool.peekCachedModels('default', 1)).toBeNull();
+    expect(pool.peekCachedModels('default', 2)).toBe(fresh);
+  });
+
+  it.each([true, false])('文本待命换代后旧对象不能投递，按代次独立退场，旧对象先释放=%s', async oldFirst => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-standby-'));
+    const { spawn, kill, children, all } = h({}, m => m.method === 'session/new' ? modelReply : undefined);
+    let generation = 1;
+    const text = new AcpTranslatePools({
+      bin: () => 'agy', candidates: () => ['same'], accountFor: (_, id) => ({ id, dir }),
+      executionGeneration: (backend, id) => backend === 'agy' && id === 'same' ? generation : undefined,
+      cwd: () => dir, poolOptions: { spawn, kill },
+    });
+    const create = () => text.create({ backend: 'agy', group: 'agy', model: null, effort: null });
+    const input: TranslateRun = { text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn() };
+    const old = create();
+    try {
+      await old.ready;
+      expect(old).toMatchObject({ accountFamily: 'agy', accountId: 'same', accountGeneration: 1 });
+      generation++;
+      await expect(old.run(input)).rejects.toThrow('账号已失效');
+      expect(all('session/prompt')).toHaveLength(0);
+      const fresh = create();
+      try {
+        await fresh.ready;
+        expect(children).toHaveLength(2);
+        if (oldFirst) old.dispose();
+        expect(kill).not.toHaveBeenCalledWith(children[1]!.pid);
+        await fresh.run(input);
+        expect(children[1]!.prompts).toHaveLength(1);
+        fresh.dispose();
+        expect(kill).toHaveBeenCalledWith(children[1]!.pid);
+        old.dispose();
+        await expect(old.run(input)).rejects.toThrow('账号已失效');
+        expect(spawn).toHaveBeenCalledTimes(2);
+      } finally { fresh.dispose(); }
+    } finally {
+      old.dispose();
+      text.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('文本运行器等待预热时失效，不能继续发 prompt 或换号重启', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-warm-'));
+    const { spawn, kill, children, all } = h({}, m => m.method === 'session/new' ? 'none' : undefined);
+    let generation: number | undefined = 1;
+    const text = new AcpTranslatePools({
+      bin: () => 'agy', candidates: () => ['a', 'b'], accountFor: (_, id) => ({ id, dir }),
+      executionGeneration: (_, id) => id === 'a' ? generation : 2,
+      cwd: () => dir, poolOptions: { spawn, kill },
+    });
+    const runner = text.create({ backend: 'agy', group: 'agy', model: null, effort: null });
+    try {
+      const pending = runner.run({ text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn() });
+      await until(() => all('session/new').length === 1);
+      generation = undefined;
+      children[0]!.reply(all('session/new')[0]!.id, modelReply.result);
+      await expect(pending).rejects.toThrow('账号已失效');
+      expect(all('session/prompt')).toHaveLength(0);
+      expect(spawn).toHaveBeenCalledOnce();
+    } finally {
+      runner.dispose();
+      text.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['translate', '重登'], ['mail', '重登'], ['title', '重登'], ['translate', '后端退场'], ['translate', '执行代次变更'],
+  ] as const)('%s 文本池在发起时捕获账号，%s 后旧代结束只报历史用量', async (purpose, change) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-text-'));
+    const { spawn, kill, children } = h({}, m => {
+      if (m.method === 'session/new') return modelReply;
+      if (m.method === 'session/prompt') return 'none';
+    });
+    let generation = 1;
+    const captureAccount = vi.fn(() => {
+      const original = generation;
+      return () => original === generation;
+    });
+    const onUsage = vi.fn();
+    const onRunFinished = vi.fn();
+    const textPools = new AcpTranslatePools({
+      purpose, bin: () => 'agy', candidates: () => ['a1'], accountFor: (_, id) => ({ id, dir }),
+      cwd: () => dir, captureAccount, poolOptions: { spawn, kill, onRunFinished },
+      ...(change === '执行代次变更' ? { executionGeneration: () => generation } : {}),
+    });
+    const runner = textPools.create({ backend: 'agy', group: 'agy', model: null, effort: 'high' });
+    try {
+      await runner.ready;
+      const result = runner.run({ text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: () => {}, onUsage });
+      await until(() => children[0]?.prompts.length === 1);
+      expect(captureAccount).toHaveBeenCalledOnce();
+      expect(captureAccount).toHaveBeenCalledWith('agy', 'a1');
+      if (change === '后端退场') {
+        textPools.retire('agy');
+        expect(kill).not.toHaveBeenCalled();
+        expect(textPools.pool('agy').cachedModels('agy', 'a1')).toBeNull();
+      } else {
+        generation++;
+      }
+      const child = children[0]!;
+      child.update('s', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } });
+      child.reply(child.prompts[0]!.id, { stopReason: 'end_turn', usage: { inputTokens: 11, outputTokens: 3 } });
+      expect((await result).text).toBe('done');
+      expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({ input: 11, output: 3 }), { backend: 'agy', account: 'a1' });
+      expect(onRunFinished).not.toHaveBeenCalled();
+      expect(textPools.pool('agy').cachedModels('agy', 'a1')).toBeNull();
+      if (change === '后端退场') {
+        expect(kill).toHaveBeenCalledWith(child.pid);
+        await textPools.pool('agy').models({ binPath: 'agy', cwd: dir, account: { id: 'a1', dir } });
+        expect(spawn).toHaveBeenCalledTimes(2);
+        expect(textPools.pool('agy').cachedModels('agy', 'a1')).not.toBeNull();
+      }
+    } finally {
+      runner.dispose();
+      textPools.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('同号多路径不猜测，重置、移除、停池或组件换代均清除对应缓存', async () => {
+    const { pool } = h({ modelGeneration: () => 3 }, m => m.method === 'session/new' ? modelReply : undefined);
+    const load = (id: string, binPath: string) =>
+      pool.models({ binPath, cwd: process.cwd(), account: { id, dir: null } });
+    await load('a', 'one');
+    expect(pool.peekCachedModels('a', 3)).not.toBeNull();
+    const pending = load('a', 'two');
+    expect(pool.peekCachedModels('a', 3)).toBeNull();
+    await pending;
+    const b = await load('b', 'one');
+    expect(pool.peekCachedModels('a', 3)).toBeNull();
+    expect(pool.cachedModels('one', 'a')).not.toBeNull();
+    expect(pool.cachedModels('two', 'a')).not.toBeNull();
+    pool.resetAccount('a');
+    expect(pool.peekCachedModels('a', 3)).toBeNull();
+    expect(pool.peekCachedModels('b', 3)).toBe(b);
+    const fresh = await load('a', 'two');
+    expect(pool.peekCachedModels('a', 3)).toBe(fresh);
+    expect(pool.stopAccount('a')).toBe(true);
+    expect(pool.peekCachedModels('a', 3)).toBeNull();
+    pool.retireAll();
+    expect(pool.peekCachedModels('b', 3)).toBeNull();
+    await load('a', 'one');
+    pool.stopAll();
+    expect(pool.peekCachedModels('a', 3)).toBeNull();
+  });
+
+  it('代次未知或读取异常仅禁用展示，原运行缓存仍按原规则可用', async () => {
+    for (const modelGeneration of [undefined, () => undefined, () => { throw new Error('unavailable'); }]) {
+      const { pool } = h({ modelGeneration }, m => m.method === 'session/new' ? modelReply : undefined);
+      const list = await pool.models({ binPath: 'agy', cwd: process.cwd() });
+      expect(pool.peekCachedModels('default', 1)).toBeNull();
+      expect(pool.cachedModels('agy', 'default')).toBe(list);
+    }
+  });
+
+  it('换代清除模型及原始缓存，旧进程不能回填', async () => {
+    let generation = 1;
+    const { pool, spawn } = h({ modelGeneration: () => generation, captureAccount: () => {
+      const at = generation;
+      return () => at === generation;
+    } }, m => m.method === 'session/new' ? { result: { sessionId: 's', models: {
+      currentModelId: 'model-high', availableModels: [{ modelId: 'model-high', name: 'Model (High)' }],
+    } } } : undefined);
+    const query = { agyPath: 'agy', cwd: process.cwd() };
+    await pool.models(query);
+    expect(pool.cachedModels('agy', 'default')).not.toBeNull();
+    expect(pool.cachedRawModels('agy', 'default')).toBeDefined();
+    expect(pool.peekCachedModels('default', 1)).not.toBeNull();
+    generation++;
+    expect(pool.peekCachedModels('default', 2)).toBeNull();
+    expect(pool.cachedRawModels('agy', 'default')).toBeUndefined();
+    expect(pool.cachedModels('agy', 'default')).toBeNull();
+    expect(pool.peekCachedModels('default', 1)).toBeNull();
+    await pool.models(query);
+    expect(pool.peekCachedModels('default', 2)).not.toBeNull();
+    expect(pool.peekCachedModels('default', 1)).toBeNull();
+    expect(spawn).toHaveBeenCalledTimes(2);
   });
 
   it('livePids / onProcReady / onRunFinished：进程就绪与委派结束正确回调并列出存活 pid', async () => {
@@ -1640,6 +2245,26 @@ describe('AcpBackend.compact（宿主按需压缩）', () => {
       ...(compactSession ? { compactSession } : {}),
     };
   }
+
+  it.each(['session/load', 'request', 'spawnSpecFor'])('压缩在 %s 前失效，禁止请求和临时启动', async phase => {
+    let generation = 1;
+    const compact = vi.fn(async (ctx: AcpCompactContext) => {
+      generation++;
+      if (phase === 'request') await ctx.request('custom/compact', {});
+      else ctx.spawnSpecFor();
+      return { ok: true };
+    });
+    const { pool, all } = h({ flavor: baseFlavor(compact), executionGeneration: () => generation }, m => {
+      if (phase === 'session/load' && m.method === phase) generation++;
+      return undefined;
+    });
+    const result = await pool.compact({ binPath: 'fake', cwd: process.cwd(), sessionId: 's', accountId: 'default',
+      signal: new AbortController().signal });
+    expect(result).toMatchObject({ ok: false, detail: expect.stringContaining('失效') });
+    expect(compact).toHaveBeenCalledTimes(phase === 'session/load' ? 0 : 1);
+    expect(all('custom/compact')).toHaveLength(0);
+    expect(pool.runningCount()).toBe(0);
+  });
 
   it('flavor 未实现 compactSession 时，AcpBackend.compact 为 undefined', () => {
     const flavor = baseFlavor();

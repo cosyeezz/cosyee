@@ -3,12 +3,14 @@
 import type { CachePoint, SubagentRoute } from '@cosyee/shared';
 import { routeChain } from '../delegate/routes.js';
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
-import type {
-  TextRouteStep,
-  TranslateQuotaHooks,
-  TranslateRunner,
-  TranslateRunnerFactory,
-  TranslateUsageMeta,
+import {
+  accountCurrent,
+  StaleTranslateAccountError,
+  type TextRouteStep,
+  type TranslateQuotaHooks,
+  type TranslateRunner,
+  type TranslateRunnerFactory,
+  type TranslateUsageMeta,
 } from './engine.js';
 
 export interface AuxiliaryTextUsageInfo {
@@ -79,6 +81,7 @@ export async function runAuxiliaryText(deps: AuxiliaryTextDeps, req: AuxiliaryTe
       const timer = req.timeoutMs && req.timeoutMs > 0 ? setTimeout(() => ac.abort(), req.timeoutMs) : null;
       let rawText = '';
       let model: string | undefined;
+      let accountId: string | undefined;
       try {
         const res = await runner.run({
           lang: 'zh',
@@ -98,14 +101,17 @@ export async function runAuxiliaryText(deps: AuxiliaryTextDeps, req: AuxiliaryTe
         });
         rawText = res.text;
         model = res.model;
+        accountId = runner.accountId;
+        if (accountId && deps.quota && accountCurrent(runner)) {
+          try {
+            deps.quota.noteSuccess(step.backend, accountId, step.model);
+          } catch { /* ignore */ }
+        }
       } catch (e) {
-        runner.dispose();
-        if (timer) clearTimeout(timer);
-        req.signal?.removeEventListener('abort', onParentAbort);
         if (req.signal?.aborted) throw e;
         const acc = errorAccount(e) ?? runner.accountId;
         let exhausted = false;
-        if (acc && deps.quota) {
+        if (acc && deps.quota && !(e instanceof StaleTranslateAccountError) && accountCurrent(runner)) {
           try {
             exhausted = deps.quota.noteFailure(step.backend, acc, step.model, e instanceof Error ? e.message : String(e)) != null;
           } catch { /* ignore */ }
@@ -122,19 +128,13 @@ export async function runAuxiliaryText(deps: AuxiliaryTextDeps, req: AuxiliaryTe
         runner.dispose();
       }
 
-      const acc = runner.accountId;
-      if (acc && deps.quota) {
-        try {
-          deps.quota.noteSuccess(step.backend, acc, step.model);
-        } catch { /* ignore */ }
-      }
       const cleaned = req.validate ? req.validate(rawText) : rawText.trim();
       if (cleaned !== null && cleaned !== '') {
         return {
           text: cleaned,
           ...(model ? { model } : {}),
           step,
-          ...(acc ? { accountId: acc } : {}),
+          ...(accountId ? { accountId } : {}),
         };
       }
       lastError = new Error('辅助模型返回内容无效或为空');

@@ -2,13 +2,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type RunningServer, startServer } from './server.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import type { RunningServer } from './server.js';
 
 let tmp: string;
 let srv: RunningServer;
 let counter: string;
-const saved: Record<string, string | undefined> = {};
 
 const FAKE = String.raw`
 const fs = require('fs');
@@ -32,37 +32,98 @@ process.stdin.on('data', (d) => {
 
 beforeAll(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-usage-'));
-  for (const k of ['CLAUDE_CONFIG_DIR', 'COSYEE_HOME', 'COSYEE_CLAUDE', 'FAKE_COUNTER']) saved[k] = process.env[k];
-  process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
-  process.env.COSYEE_HOME = path.join(tmp, 'home');
-  fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  for (const key of Object.keys(process.env)) {
+    if (/^(COSYEE|CLAUDE|ANTHROPIC|CODEX|OPENAI|AGY|GEMINI|GOOGLE|AWS|KIRO|CODEBUDDY|PI|DSH|XDG)_|^(HTTPS?|ALL)_PROXY$/i.test(key)) {
+      vi.stubEnv(key, undefined);
+    }
+  }
+  stubFixtureHome(tmp);
+  // fetchUsage 以 os.homedir() 为假 CLI 的 cwd，目录也必须存在。
+  for (const key of ['HOME', 'USERPROFILE', 'TMP', 'TEMP', 'TMPDIR', 'PATH', 'ANTIGRAVITY_HOME', 'KIROCLI_HOME', 'WORKBUDDY_HOME']) {
+    const dir = path.join(tmp, key);
+    fs.mkdirSync(dir);
+    vi.stubEnv(key, dir);
+  }
+  const claude = process.env.CLAUDE_CONFIG_DIR!;
+  const accounts = path.join(tmp, 'accounts');
+  vi.stubEnv('CLAUDE_SECURESTORAGE_CONFIG_DIR', claude);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', accounts);
+  vi.stubEnv('COSYEE_NO_PRICING_FETCH', '1');
+  vi.stubEnv('COSYEE_NO_UPSTREAM_FETCH', '1');
   counter = path.join(tmp, 'counter.txt');
-  process.env.FAKE_COUNTER = counter;
+  vi.stubEnv('FAKE_COUNTER', counter);
   const js = path.join(tmp, 'fake.cjs');
   fs.writeFileSync(js, FAKE);
   if (process.platform === 'win32') {
     const cmd = path.join(tmp, 'fake.cmd');
     fs.writeFileSync(cmd, `@"${process.execPath}" "${js}"\r\n`);
-    process.env.COSYEE_CLAUDE = cmd;
+    vi.stubEnv('COSYEE_CLAUDE', cmd);
   } else {
     const sh = path.join(tmp, 'fake.sh');
     fs.writeFileSync(sh, `#!/bin/sh\nexec "${process.execPath}" "${js}"\n`, { mode: 0o755 });
-    process.env.COSYEE_CLAUDE = sh;
+    vi.stubEnv('COSYEE_CLAUDE', sh);
   }
-  const work = path.join(tmp, 'accounts', 'work1');
-  fs.mkdirSync(work, { recursive: true });
+  const work = path.join(accounts, 'work1');
+  const loggedOut = path.join(accounts, 'loggedout');
+  fs.mkdirSync(loggedOut, { recursive: true });
+  // 旧状态只登记账号，登录观测与身份由启动采集从各自目录读取。
+  for (const [dir, id] of [[claude, 'default'], [work, 'work1']] as const) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({
+      claudeAiOauth: { accessToken: `synthetic-access-${id}`, refreshToken: `synthetic-refresh-${id}`, subscriptionType: 'pro' },
+    }));
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({
+      oauthAccount: { accountUuid: `synthetic-${id}`, displayName: id, emailAddress: `${id}@example.invalid` },
+    }));
+  }
   const stateFile = path.join(tmp, 'state.json');
-  fs.writeFileSync(stateFile, JSON.stringify({ accounts: { list: [{ id: 'work1', label: '工作', dir: work, createdAt: 1 }], active: null, mode: 'switch', sessions: {} } }));
-  srv = await startServer({ port: 0, webDist: null, stateFile });
+  fs.writeFileSync(stateFile, JSON.stringify({ accounts: {
+    list: [
+      { id: 'work1', label: '工作', dir: work, createdAt: 1 },
+      { id: 'loggedout', label: '未登录', dir: loggedOut, createdAt: 2 },
+    ],
+    active: null, mode: 'switch', sessions: {},
+  } }));
+
+  // 隔离后再导入服务；保留本地登录播种，不启动代理、后台定时任务或其他 CLI。
+  const { startServer } = await import('./server.js');
+  const { accountUseCount } = await import('./accounts/account-purge.js');
+  const { ProxyService } = await import('./proxy/service.js');
+  vi.spyOn(ProxyService.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(ProxyService.prototype, 'stop').mockResolvedValue(undefined);
+  vi.spyOn(await import('./proxy/runtime.js'), 'waitProxyReady').mockReturnValue(new Promise<void>(() => {}));
+  vi.spyOn((await import('./vault/index.js')).VaultService.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn((await import('./tailnet/watch.js')).NetworkService.prototype, 'start').mockImplementation(() => {});
+  vi.spyOn((await import('./tailnet/transfer.js')).TransferService.prototype, 'start').mockImplementation(() => {});
+  vi.spyOn((await import('./collab/peers.js')).CollabPeers.prototype, 'start').mockImplementation(() => {});
+  vi.spyOn((await import('./collab/mailbox.js')).Mailbox.prototype, 'start').mockImplementation(() => {});
+  vi.spyOn((await import('./delegate/codexCli.js')).CodexCli.prototype, 'prefetchVersion').mockImplementation(() => {});
+  vi.spyOn((await import('./delegate/kirocliCli.js')).KiroCli.prototype, 'prefetchVersion').mockImplementation(() => {});
+  vi.spyOn((await import('./components/updater.js')).ComponentUpdater.prototype, 'list').mockResolvedValue({ list: [] });
+  const { KiroEngine, KiroService } = await import('./kiro/index.js');
+  vi.spyOn(KiroEngine.prototype, 'maybeAutoInstall').mockImplementation(() => {});
+  vi.spyOn(KiroService.prototype, 'init').mockImplementation(() => {});
+  vi.spyOn(await import('./evolve/userAssets.js'), 'syncUserAssets').mockReturnValue({ copied: [], updated: [], pending: [], removed: [] });
+  vi.spyOn(await import('./evolve/skill.js'), 'watchSkillAssets').mockReturnValue(() => {});
+  srv = await startServer({ host: '127.0.0.1', port: 0, webDist: null, stateFile, cliModels: false, fetchCliModels: async () => null });
+  const db = srv.store.accountDb;
+  await vi.waitFor(() => {
+    for (const id of ['default', 'work1', 'loggedout']) {
+      const key = { family: 'claude', id } as const;
+      expect(db.get(key)?.observation?.login.status).toBe(id === 'loggedout' ? 'loggedOut' : 'loggedIn');
+      expect(accountUseCount(db, key, 'collection')).toBe(0);
+    }
+  });
 });
 
 afterAll(async () => {
-  await srv.stop();
-  for (const [k, v] of Object.entries(saved)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
+  try {
+    await srv?.stop();
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
   }
-  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 const get = (q: string) => fetch(`http://127.0.0.1:${srv.port}/api/usage${q}`);
@@ -72,6 +133,14 @@ describe('GET /api/usage?account=', () => {
   it('未知账号 404', async () => {
     const r = await get('?account=nope1234');
     expect(r.status).toBe(404);
+  });
+
+  it('已登记但未登录的账号返回 null，不调用额度 CLI', async () => {
+    const before = runs();
+    const r = await get('?account=loggedout');
+    expect(r.status).toBe(200);
+    expect(await r.json()).toBeNull();
+    expect(runs()).toEqual(before);
   });
 
   it('各账号分别取额度并各自缓存', async () => {

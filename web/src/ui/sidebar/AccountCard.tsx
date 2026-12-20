@@ -15,7 +15,7 @@ import { leavingProps, usePresence } from '../motion/usePresence';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, DshQuotaView, codexWindows, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
 import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, PlanChip, planChip } from './accountParts';
-import { formatFullTime } from './formatTime';
+import { formatAbsoluteTime, formatFullTime } from './formatTime';
 import {
   COLD_DELAY_MS, computePosition, ensureModalityListeners, isKeyboardFocus, LEAVE_GRACE_MS, WARM_DELAY_MS, WARM_WINDOW_MS,
   type CardPos,
@@ -264,6 +264,21 @@ function modelMapLabel(m: NonNullable<AccountEntry['modelMap']>): string {
   return m.custom ? '模型映射（自定义）' : m.autoUpdates ? '模型映射（自动）' : '模型映射（默认）';
 }
 
+/** 标题只说当前状态；历史结果、重置时间和 CLI 能力分别留在明细里。 */
+function kiroStatus(k: NonNullable<AccountEntry['kiro']>): string {
+  if (k.proxy === 'failed') return '代理启动失败';
+  if (k.proxy === 'stopped') return '代理未运行';
+  if (k.proxy === 'starting') return '代理启动中';
+  if (k.proxy !== 'ready') return '未确认';
+  switch (k.credential) {
+    case 'ok': return '可用';
+    case 'quota': return '额度已用完';
+    case 'disabled': return '凭据已停用';
+    case 'missing': return '凭据缺失';
+    default: return '未确认';
+  }
+}
+
 /** Kiro 账号「状态」一行：服务没在跑时说服务，在跑时说凭据 */
 export function kiroStateFact(k: NonNullable<AccountEntry['kiro']>, balance: KiroBalanceState | undefined): Fact {
   if (k.proxy === 'failed') return { label: '状态', value: k.error ? `kiro.rs 启动失败：${k.error}` : 'kiro.rs 启动失败', tone: 'danger' };
@@ -279,7 +294,17 @@ export function kiroStateFact(k: NonNullable<AccountEntry['kiro']>, balance: Kir
     }
     case 'disabled': return { label: '状态', value: `已被 kiro.rs 停用${k.credentialReason ? `：${k.credentialReason}` : ''}`, tone: 'danger' };
     case 'missing': return { label: '状态', value: '服务里找不到凭据，请重新登录', tone: 'danger' };
-    default: return { label: '状态', value: '读取中…' };
+    case 'unknown': {
+      // 只展示本帧明确附带的上次确认，不从余额或 CLI 可用性推断凭据状态。
+      const last = k.lastCredential;
+      if (k.proxy === 'ready' && last && Number.isSafeInteger(last.at) && last.at > 0 && last.at <= Date.now()) {
+        const result = last.state === 'ok' ? '可用' : last.state === 'quota' ? '额度已用完'
+          : last.state === 'disabled' ? '已被 kiro.rs 停用' : last.state === 'missing' ? '找不到凭据' : null;
+        if (result) return { label: '状态', value: `未确认 · 上次确认：${result}（${formatAbsoluteTime(last.at)}）` };
+      }
+      return { label: '状态', value: '未确认' };
+    }
+    default: return { label: '状态', value: '未确认' };
   }
 }
 const KIRO_METHOD = {
@@ -317,7 +342,12 @@ export function ClaudeCardBody({
       if (mf) facts.push({ ...mf, label: modelMapLabel(a.modelMap) });
     } else facts.push(mf ?? { label: '模型映射', value: '未配置' });
   }
+  let status = a.active ? '新会话使用' : '可用';
   if (a.kiro) {
+    if (a.kiro.proxy !== 'ready' || a.kiro.credential !== 'ok') {
+      status = kiroStatus(a.kiro);
+      if (a.active) facts.push({ label: '默认关联', value: '新会话默认账号' });
+    }
     if (a.kiro.email && a.kiro.email !== title) facts.push({ label: '邮箱', value: a.kiro.email });
     const sub = balance?.status === 'ok' ? balance.info.subscription : null;
     if (sub) facts.push({ label: '订阅', value: sub });
@@ -335,9 +365,9 @@ export function ClaudeCardBody({
       title={title}
       plan={kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
       active={a.active}
-      status={a.active ? '新会话使用' : '可用'}
+      status={status}
       quota={kind === 'claude' ? <AccountQuota state={quota ?? { status: 'loading' }} now={now} />
-        : kind === 'kiro' ? <KiroQuotaView state={balance ?? { status: 'loading' }} now={now} /> : null}
+        : kind === 'kiro' && balance ? <KiroQuotaView state={balance} now={now} /> : null}
       facts={facts}
     />
   );

@@ -61,7 +61,7 @@ export interface SwitchAccountDialogProps {
   memory?: Record<string, SessionConfig> | undefined;
   /** 全局默认模型配置；不传则不出现模型 / 思考程度 */
   defaults?: SessionConfig | null;
-  /** 选中某账号时调用（让调用方去读该账号的模型列表） */
+  /** 展开模型下拉时读取当前选中账号的模型列表 */
   onNeedModels?: (account: string) => void;
   /** 会话正在执行：会在安全点暂停后再切 */
   running: boolean;
@@ -186,15 +186,15 @@ export function SwitchAccountDialog({
   const recommended = useMemo(() => recommendAccount(targets, from?.id, now), [targets, from, now]);
 
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
-  const needModels = !pickOnly && !!defaults && !!pick;
+  const selectable = !!target && !target.disabled;
+  const needModels = !pickOnly && !!defaults && selectable;
   const src = (pick ? models?.[pick] : undefined) ?? NO_MODEL_SOURCE;
-  const unavailable = needModels && engine !== 'claude' && (!Array.isArray(src.list) || src.list.length === 0);
-  const showModel = needModels && !unavailable;
+  const missing = needModels && engine !== 'claude' && !Array.isArray(src.list);
+  const unavailable = needModels && engine !== 'claude' && src.list?.length === 0;
+  // 目录未知时仍能改绑，只提交账号，不带上一个账号的模型或强度。
+  const showModel = needModels && !unavailable && !missing;
   const modelLoading = !!(pick && models?.[pick]?.loading);
-  useEffect(() => {
-    if (needModels && pick) onNeedModels?.(pick);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [needModels, pick]);
+  const modelBlocked = unavailable || (missing && !onNeedModels);
   const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src, engine) : null;
   const ov = override && override.account === pick ? override : null;
   const model = showModel ? ov?.model ?? base!.model : null;
@@ -218,7 +218,7 @@ export function SwitchAccountDialog({
   const includeEffort = showModel && !!effort && (engine === 'pi' || showEffort);
 
   const confirm = async (run: boolean) => {
-    if (!pick || busy || unavailable) return;
+    if (!pick || !selectable || busy || modelBlocked) return;
     setBusy(true);
     setBusyRun(run);
     setError(null);
@@ -248,11 +248,11 @@ export function SwitchAccountDialog({
       footer={({ close }) => (
         <>
           <Button onClick={close} disabled={busy}>取消</Button>
-          <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!pick || unavailable || unchanged} loading={busy && !busyRun}>
+          <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!selectable || modelBlocked || unchanged} loading={busy && !busyRun}>
             {pickOnly ? '选择' : '仅切换'}
           </Button>
           {stopped && !pickOnly && (
-            <Button variant="primary" onClick={() => void confirm(true)} disabled={!pick || unavailable || busy} loading={busy && busyRun}>立即执行</Button>
+            <Button variant="primary" onClick={() => void confirm(true)} disabled={!selectable || modelBlocked || busy} loading={busy && busyRun}>立即执行</Button>
           )}
         </>
       )}
@@ -296,8 +296,9 @@ export function SwitchAccountDialog({
         </div>
       )}
 
-      {unavailable && <div className="cz-swacct__cfg">{Array.isArray(src.list) ? '该账号暂无可用模型' : '正在加载模型…'}</div>}
-      {showModel && (
+      {unavailable && <div className="cz-swacct__cfg">该账号暂无可用模型</div>}
+      {missing && !onNeedModels && <div className="cz-swacct__cfg">正在加载模型…</div>}
+      {(showModel || (missing && onNeedModels)) && (
         <div className="cz-swacct__cfg">
           <div className="cz-swacct__field">
             <span className="cz-swacct__field-label">模型</span>
@@ -305,8 +306,10 @@ export function SwitchAccountDialog({
               size="sm"
               aria-label="模型"
               value={model ?? ''}
+              placeholder={modelLoading ? '正在加载模型…' : '选择模型'}
               disabled={busy || modelLoading}
-              options={modelOptions.map((o) => ({
+              onOpenChange={(open) => { if (open && pick) onNeedModels?.(pick); }}
+              options={missing ? [{ value: 'loading', label: '正在加载模型…', disabled: true }] : modelOptions.map((o) => ({
                 value: o.id,
                 label: o.label,
                 ...(pi && o.description && o.description !== o.label ? { title: o.description } : {}),

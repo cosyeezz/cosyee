@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import type { CodeBuddyCredits } from '@cosyee/shared';
-import { CodeBuddyQuotaView, creditBriefWindow, creditWindows, remainTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
+import { CodeBuddyQuotaView, creditBriefWindow, creditWindows, KiroQuotaView, kiroWindows, remainTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -77,6 +77,24 @@ describe('CodeBuddy 积分额度', () => {
   it('弹层一行有今日切片时优先显示切片，否则保持总进度', () => {
     expect(creditBriefWindow(timed)).toMatchObject({ label: '今日', percent: 75 });
     expect(creditBriefWindow({ ...timed, groups: timed.groups.slice(0, 2) })).toMatchObject({ label: '积分', percent: 27 });
+  });
+});
+
+describe('Kiro 月度窗口', () => {
+  it('无正上限或用量非法时没有窗口，成功读取不等于有可用百分比', () => {
+    for (const [used, limit] of [[0, 0], [1, 0], [0, -1], [-1, 10], [NaN, 10], [Infinity, 10], [1, Infinity], [1, NaN]]) {
+      const info = { subscription: 'Pro', used, limit, resetsAt: null };
+      expect(kiroWindows(info)).toEqual([]);
+      expect(renderText(<KiroQuotaView state={{ status: 'ok', info }} />)).toBe('暂无额度信息');
+    }
+  });
+
+  it('合法零用量、部分使用和超额保留计数，超额剩余为 0', () => {
+    for (const [used, left] of [[0, 100], [2.5, 75], [10, 0], [12, 0]]) {
+      const info = { subscription: 'Pro', used, limit: 10, resetsAt: null };
+      expect(remainingOf(kiroWindows(info)[0])).toBe(left);
+      expect(renderText(<KiroQuotaView state={{ status: 'ok', info }} />)).toContain(`已用${used} / 10`);
+    }
   });
 });
 

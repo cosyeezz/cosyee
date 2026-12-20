@@ -19,6 +19,7 @@ export type SelectSize = 'sm' | 'md';
 export interface SelectProps<V extends string = string> {
   value: V;
   onValueChange: (value: V) => void;
+  onOpenChange?: (open: boolean) => void;
   options: readonly SelectOption<V>[];
   size?: SelectSize;
   disabled?: boolean;
@@ -37,6 +38,7 @@ export interface SelectProps<V extends string = string> {
 export function Select<V extends string = string>({
   value,
   onValueChange,
+  onOpenChange,
   options,
   size = 'md',
   disabled,
@@ -57,7 +59,15 @@ export function Select<V extends string = string>({
   // 登记成 modal 层后，外层 useDismiss 不会把这次点击当成对话框外的点击。
   useDismiss(open, contentRef, () => setOpen(false), { modal: true });
   return (
-    <RadixSelect.Root value={cur ? value : ''} onValueChange={(v) => onValueChange(v as V)} onOpenChange={setOpen} disabled={disabled}>
+    <RadixSelect.Root
+      value={cur ? value : ''}
+      onValueChange={(v) => onValueChange(v as V)}
+      onOpenChange={(next) => {
+        setOpen(next);
+        onOpenChange?.(next);
+      }}
+      disabled={disabled}
+    >
       <RadixSelect.Trigger id={id} className={trigger} aria-label={ariaLabel} data-value={cur ? value : ''}>
         <span className="ui-select-btn__value">
           {renderValue ? renderValue(cur) : <RadixSelect.Value placeholder={placeholder}>{cur?.label}</RadixSelect.Value>}
