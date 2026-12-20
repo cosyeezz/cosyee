@@ -11,6 +11,7 @@ import type {
 } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Chip, Dialog, IconButton, SegmentedControl, Select, Switch, TextField } from '../kit';
+import type { ModelSources } from '../context/ModelRoutePicker';
 import { AgentRoutePicker } from './AgentRoutePicker';
 import { SessionSelect } from './SessionSelect';
 import {
@@ -76,6 +77,7 @@ export interface TaskFormProps {
   /** 编辑时传原配置；新建传默认配置 */
   initial: ScheduleTaskSpec;
   editing: boolean;
+  modelSources: ModelSources | null;
   sessions: readonly TaskSessionOption[];
   machines?: readonly string[];
   previewCron(expr: string): Promise<number[]>;
@@ -95,7 +97,7 @@ function Field({ label, htmlFor, error, hint, children, wide }: { label: string;
 
 const toggle = <T,>(list: readonly T[], v: T): T[] => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
 
-export function TaskForm({ initial, editing, sessions, machines, previewCron, onSubmit, onClose }: TaskFormProps) {
+export function TaskForm({ initial, editing, modelSources, sessions, machines, previewCron, onSubmit, onClose }: TaskFormProps) {
   const [spec, setSpec] = useState<ScheduleTaskSpec>(initial);
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -220,7 +222,7 @@ export function TaskForm({ initial, editing, sessions, machines, previewCron, on
                 <textarea id="cz-task-prompt" className="ui-textarea" rows={4} value={p.prompt} aria-invalid={!!errors.prompt || undefined} placeholder="检查仓库 CI 是否有失败的流水线，有就总结原因" onChange={(e) => setPayload({ ...p, prompt: e.target.value })} />
               </Field>
               <Field label="运行配置" wide>
-                <AgentRoutePicker value={p} onChange={setPayload} />
+                <AgentRoutePicker value={p} onChange={setPayload} modelSources={modelSources} newTask={!editing} />
               </Field>
               <Field label="会话">
                 <SegmentedControl size="sm" items={[{ value: 'new', label: '每次新开' }, { value: 'reuse', label: '复用一个' }]} value={p.session} onChange={(session) => setPayload({ ...p, session })} aria-label="会话方式" />

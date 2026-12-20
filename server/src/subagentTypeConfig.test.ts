@@ -6,7 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type ServerMsg, type SubagentConfig, type SubagentState } from '@cosyee/shared';
 import { checkClaudeLoggedIn } from './accounts/index.js';
 import { Manager } from './claude/manager.js';
@@ -22,6 +22,9 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import type { Json } from './transcript.js';
 import { parseSubagents, sanitizeSubagents, StateStore, Workspaces } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
+
+const stores = new TestStores();
 
 const temps: string[] = [];
 function mkTmp(prefix = 'cosyee-agent-cfg-'): string {
@@ -30,7 +33,8 @@ function mkTmp(prefix = 'cosyee-agent-cfg-'): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await stores.close();
   while (temps.length) {
     const dir = temps.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -116,7 +120,7 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     const dir = mkTmp();
     const sf = path.join(dir, 'state.json');
     fs.writeFileSync(sf, JSON.stringify({ subagents: base, subagentPresets: 2 }));
-    const store = new StateStore(sf);
+    const store = stores.track(new StateStore(sf));
     expect(store.state.subagents).toEqual(base);
   });
 });
@@ -154,10 +158,11 @@ describe('GET / POST /api/subagents?cwd= 与代理类型列表', () => {
       ].join('\n'),
     );
 
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
     const fakeBackend = (id: 'claude' | 'agy'): DelegateBackend => ({
       id,
       label: id,
@@ -490,10 +495,12 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     expect(runs).toHaveLength(0);
 
     // 单份角色名单
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const sessions = new Sessions(new DotState(store));
+    onTestFinished(() => sessions.titles.close());
     const manager = new Manager({
       dots: new DotState(store),
-      sessions: new Sessions(new DotState(store)),
+      sessions,
       tools: {
         get: () => store.state.disabledTools,
         set: (n) => { store.state.disabledTools = [...n]; },
@@ -515,9 +522,10 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
 describe('多窗口同步（subagents.changed 广播）', () => {
   it('setSubagents、setAgentEnabled、开关 delegate 工具各广播一次；无关工具或无变化不广播', async () => {
     const dir = mkTmp();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
     const manager = new Manager({
       dots,
       sessions,
@@ -675,9 +683,10 @@ describe('登录检测（防抖动）与 routeStatus 原因', () => {
 
   it('ClaudeBackend / AgyBackend availability() 与 Manager.subagentState().routeStatus（无 effective/fallbackReason）', async () => {
     const dir = mkTmp();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
 
     let claudeBin: string | null = 'fake-claude';
     let claudeLoggedIn = false;

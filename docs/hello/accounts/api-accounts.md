@@ -11,13 +11,15 @@ paths:
   - web/src/ui/sidebar/accountParts.tsx
 ---
 ## 概要
-- 普通 API、Kiro、CodeBuddy 主账号在服务端都是「API 接入账号」，同存于 `cosyee-api.json`（`ApiConfig`）。前端按 `claudeKind(a)` 分：有 `a.api` → `api`（普通 API 与 CodeBuddy 主账号），有 `a.kiro` → `kiro`。管理账号面板里 Kiro 是和 Antigravity、CodeBuddy 同级的独立「Kiro」分区（`SECTIONS` 的 `kind: 'kiro'`），kiro.rs / Kiro CLI 引擎状态（`KiroEngineNote`）、「登录 Kiro」入口（`dialog: 'kiro'`）、重复账号计数 `dupCount(data, 'kiro')` 都在这个分区；「API」分区只剩普通 API 与 CodeBuddy 主账号和「添加 API 账号」。悬浮卡片的组名同样区分（`AccountCard` 的 `group`）。
+- 普通 API、Kiro、CodeBuddy 主账号都登记在 Claude 族。[账号库](account-snapshot.md)管类型、认证方式、安全 `origin`、关联标识、标签和映射。完整地址、密钥和托管绑定细节留在指定目录的 `cosyee-api.json`，不进展示快照或迁移备份。前端按 `claudeKind(a)` 分：有 `a.api` → `api`（普通 API 与 CodeBuddy 主账号），有 `a.kiro` → `kiro`。管理账号面板里 Kiro 是和 Antigravity、CodeBuddy 同级的独立「Kiro」分区（`SECTIONS` 的 `kind: 'kiro'`），kiro.rs / Kiro CLI 引擎状态（`KiroEngineNote`）、「登录 Kiro」入口（`dialog: 'kiro'`）、重复账号计数 `dupCount(data, 'kiro')` 都在这个分区；「API」分区只剩普通 API 与 CodeBuddy 主账号和「添加 API 账号」。悬浮卡片的组名同样区分（`AccountCard` 的 `group`）。
 - 添加：Kiro 分区标题右侧「登录 Kiro」（打开 KiroAccountDialog 走 kiro.rs 登录），API 分区「添加 API 账号」（ApiAccountDialog，API Key 表单）。添加时弹窗顶部可切换服务商与接入方式（`AddTargetSeg`，Claude 内再用 `AddKindSeg`，见 account-menu.md）。
+- 运行时 `joinApiConfig` 核对类型、CodeBuddy 源账号和普通 API 的 `origin`，不符不拼接。托管网关允许端口变化。普通 API 查重只按来源索引缩小候选，仍在原目录比完整地址与密钥。旧官方空地址单独查，不等同于显式填写官方域名，不能拿计费分类代替查重。
+- SQLite 登记为订阅的非本机 Claude 账号，若独立目录里出现未登记且能解析为合法配置的 `cosyee-api.json`，登录检查按未登录处理，不能靠残留订阅凭据执行，也不自动改写私有配置。`observeStatus` 只在采集该目标时异步核对。确认冲突后按未登录更新，旧身份和额度失效，近期实测成功也不能兜底。检查或读取暂时失败、解析失败、符号链接等非普通文件都保留原观测，不据此认定已退出。
 - 类型标签 `ApiConfig.tag`（小写字母数字 - _，≤16）：`normalizeApiTag` 校验，`effectiveApiTag(cfg)` 取生效值。没有 tag 字段时按来源推断：kiro 元数据 → `kiro`，codebuddy 元数据 → `wb`，普通 API 无；写成空字符串 = 用户明确清空，不再推断。下发为 `AccountEntry.apiTag`。
 - `Accounts.apiTagOf(id): string | null` 原供主会话同类型自动换号用；自动换号已移除（见 quota.md），目前服务端没有调用方。tag 只用于展示与组映射，不进入委派分组 `DelegateAccountGroup` 与默认委派账号逻辑。
-- 编辑：普通 API 在 ApiAccountDialog 里改备注 + 类型（`saveApi` 的 `tag`，不传 = 沿用，空 = 清空）。Kiro / CodeBuddy 主账号的 baseUrl / apiKey 由 Cosyee 托管不可改（`saveApi` 拒绝），只改备注（`/api/accounts/label`）与类型（`POST /api/accounts/api-tag {account, tag}` → `Accounts.setApiTag`，卡片「类型」按钮），不动凭据所以不要求空闲。
+- `ApiAccountDialog` 新建要求地址和密钥，编辑时地址框留空，保存和取模型时省略地址沿用原值，不把脱敏来源回填为完整路径。填地址就要求重新填密钥。换凭据会换代，同源路径或密钥变化也不能漏。`saveApi` 的 `tag` 不传沿用，空字符串清空。Kiro / CodeBuddy 主账号的 baseUrl / apiKey 由 Cosyee 托管不可改（`saveApi` 拒绝），只改备注（`/api/accounts/label`）与类型（`POST /api/accounts/api-tag {account, tag}` → `Accounts.setApiTag`，卡片「类型」按钮），改标签不动凭据，但若改变生效映射仍须检查运行占用。
 - 「用作主代理」：`addCodeBuddyMain` 创建时 baseUrl = 网关实际端口、apiKey = 内部 cbk_ Key、备注取 CodeBuddy 账号备注 / 昵称、tag = `wb`；已存在则复用，不覆盖用户改过的备注与类型。
-- 分组：相同 tag 的账号一组，API 与 Kiro 分区都按 tag 分小组（无 tag 放「未分组」，组头有「模型映射」），组映射见 model-map.md。
+- 相同 tag 可共享[组映射](model-map.md)，不等同于管理行的同族展示分组。
 ## 踩坑
 - 浏览器不可读取网关共享 Key 的安全边界不动；Kiro 的 apiKey 是 kiro.rs 客户端 Key，CodeBuddy 的是内部 cbk_ Key，手改会断。
-- `modelsCustom` 解析：Kiro / CodeBuddy 按落盘标记，普通 API 有映射即视为单独配置。
+- `modelsCustom` 看库中标记。普通 API 表单保存非空映射即单独配置，清空跟随组。旧文件残留的标签和映射不能覆盖新值。

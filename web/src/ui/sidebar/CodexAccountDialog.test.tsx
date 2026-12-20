@@ -44,8 +44,10 @@ beforeEach(() => {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
-    const r = routes[`${method} ${url}`]?.(body) ?? { status: 404, body: { error: 'not found' } };
-    return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
+    const wrapped = method === 'POST' && url.endsWith('?accountDelta=1');
+    const r = routes[`${method} ${wrapped ? url.split('?')[0] : url}`]?.(body) ?? { status: 404, body: { error: 'not found' } };
+    const result = wrapped && (r.status ?? 200) < 400 ? { value: r.body, revision: 1, delta: null } : r.body;
+    return new Response(JSON.stringify(result), { status: r.status ?? 200 });
   }));
 });
 
@@ -114,7 +116,7 @@ describe('CodexAccountDialog', () => {
 
     expect(calls[0]).toEqual({
       method: 'POST',
-      url: '/api/codex-accounts/login',
+      url: '/api/codex-accounts/login?accountDelta=1',
       body: { method: 'deviceAuth', label: '团队号' },
     });
     expect(dlg().textContent).toContain('ABCD-5678');
@@ -124,7 +126,8 @@ describe('CodexAccountDialog', () => {
     // 第 1 次轮询 500 → 显示瞬时提示并继续轮询
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
-    expect(dlg().textContent).toContain('读取登录进度失败：瞬时网络抖动');
+    expect(dlg().textContent).toContain('读取登录进度失败：账号请求失败（HTTP 500）');
+    expect(dlg().textContent).not.toContain('瞬时网络抖动');
 
     // 第 2 次轮询 done → 清除瞬时提示并回调 onDone
     await act(async () => { vi.advanceTimersByTime(1000); });
@@ -132,6 +135,7 @@ describe('CodexAccountDialog', () => {
     expect(onDone).toHaveBeenCalledWith('codex-2');
     expect(dlg().textContent).toContain('登录成功');
     expect(dlg().textContent).not.toContain('瞬时网络抖动');
+    expect(dlg().textContent).not.toContain('读取登录进度失败');
 
     click(btnBy('用于新的委派任务'));
     await act(async () => { vi.advanceTimersByTime(500); });
@@ -146,7 +150,7 @@ describe('CodexAccountDialog', () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, url, body });
       const r = await new Promise<{ status?: number; body: unknown }>((res) => { resolveReq = res; });
-      return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
+      return new Response(JSON.stringify({ value: r.body, revision: 1, delta: null }), { status: r.status ?? 200 });
     }));
 
     mount(<CodexAccountDialog onClose={vi.fn()} onDone={onDone} onSwitch={vi.fn()} />);
@@ -163,7 +167,7 @@ describe('CodexAccountDialog', () => {
     expect(keyInput.value).toBe('');
     expect(calls[0]).toEqual({
       method: 'POST',
-      url: '/api/codex-accounts/login',
+      url: '/api/codex-accounts/login?accountDelta=1',
       body: { method: 'apiKey', label: '', apiKey: 'sk-test-secret-123' },
     });
 
@@ -188,16 +192,16 @@ describe('CodexAccountDialog', () => {
     // 等待中关闭先询问，不立即取消
     click(btnBy('取消登录'));
     expect(dlg().textContent).toContain('登录还没完成，关闭会中断');
-    expect(calls.some((c) => c.url === '/api/codex-accounts/login/cx-2/cancel')).toBe(false);
+    expect(calls.some((c) => c.url.startsWith('/api/codex-accounts/login/cx-2/cancel'))).toBe(false);
     // 点继续登录：保留在等待页，不取消
     click(btnBy('继续登录'));
     expect(dlg().textContent).not.toContain('登录还没完成，关闭会中断');
-    expect(calls.some((c) => c.url === '/api/codex-accounts/login/cx-2/cancel')).toBe(false);
+    expect(calls.some((c) => c.url.startsWith('/api/codex-accounts/login/cx-2/cancel'))).toBe(false);
     // 再次取消并确认中断登录：才调用 cancel 并关闭
     click(btnBy('取消登录'));
     click(btnBy('中断登录'));
     await act(async () => { vi.advanceTimersByTime(500); });
-    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/codex-accounts/login/cx-2/cancel')).toBe(true);
+    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/codex-accounts/login/cx-2/cancel?accountDelta=1')).toBe(true);
     expect(onClose).toHaveBeenCalled();
 
     // 404 失败态 + 重试
@@ -214,7 +218,8 @@ describe('CodexAccountDialog', () => {
     );
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
-    expect(dlg().textContent).toContain('登录失败：登录已过期');
+    expect(dlg().textContent).toContain('登录失败：账号请求失败（HTTP 404）');
+    expect(dlg().textContent).not.toContain('登录已过期');
 
     click(btnBy('重试'));
     await flush();

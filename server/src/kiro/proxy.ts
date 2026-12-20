@@ -18,6 +18,7 @@ import { KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED, sanitizeKiroError, writeFile
 
 export const KIRO_CONFIG_FILE = 'config.json';
 export const KIRO_CREDS_FILE = 'credentials.json';
+export const KIRO_PROXY_FAILED = 'kiro.rs 服务运行失败';
 
 const TAIL_MAX = 4096;
 const READY_TIMEOUT_MS = 10_000;
@@ -190,7 +191,32 @@ export function adminErrorMessage(r: AdminResponse, fallback: string): string {
 }
 
 export class KiroProxyManager {
-  private entry: ProxyEntry | null = null;
+  private currentEntry: ProxyEntry | null = null;
+  // 换进程和准备配置失败都会替换整个 entry；其余状态边沿在原处发布。
+  private get entry(): ProxyEntry | null { return this.currentEntry; }
+  private set entry(value: ProxyEntry | null) {
+    this.currentEntry = value;
+    this.publishState();
+  }
+
+  private readonly stateListeners = new Set<() => void>();
+  private published: AccountKiroInfo['proxy'] = 'stopped';
+
+  /** 只发布运行态边沿，不暴露进程、端口、密钥或错误内容。 */
+  subscribeState(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => { this.stateListeners.delete(listener); };
+  }
+
+  private publishState(): void {
+    const { proxy } = this.serviceState();
+    if (this.published === proxy) return;
+    this.published = proxy;
+    for (const listener of this.stateListeners) {
+      try { listener(); } catch { /* 展示订阅不能中断代理生命周期 */ }
+    }
+  }
+
   /** 进行中的 start()（并发调用共用） */
   private starting: Promise<void> | null = null;
 
@@ -323,7 +349,7 @@ export class KiroProxyManager {
     const existing = this.entry;
     if (this.alive(existing)) return this.waitReady(existing);
     if (existing && !force && existing.nextAllowedAt > this.now()) {
-      throw new HttpError(502, existing.error ?? 'kiro.rs 服务未运行');
+      throw new HttpError(502, KIRO_PROXY_FAILED);
     }
     let cfg: KiroServiceConfig;
     try {
@@ -332,7 +358,7 @@ export class KiroProxyManager {
       else this.syncBaseUrls(cfg.port);
     } catch (e) {
       this.entry = this.failedEntry(existing, bin, `无法准备 kiro.rs 服务配置：${sanitizeKiroError(e)}`);
-      throw new HttpError(502, this.entry.error!);
+      throw new HttpError(502, KIRO_PROXY_FAILED);
     }
     let entry = this.spawnEntry(bin, cfg, existing);
     try {
@@ -340,7 +366,11 @@ export class KiroProxyManager {
     } catch (err) {
       // 检查端口和真正监听之间被别人占了：换端口重试一次
       if (this.entry !== entry || entry.state !== 'failed' || !isAddrInUse(entry.stderrTail)) throw err;
-      cfg = this.updatePort(cfg, await this.pickFreePort());
+      try {
+        cfg = this.updatePort(cfg, await this.pickFreePort());
+      } catch {
+        throw new HttpError(502, KIRO_PROXY_FAILED);
+      }
       entry = this.spawnEntry(bin, cfg, entry);
       await this.waitReady(entry);
     }
@@ -372,6 +402,7 @@ export class KiroProxyManager {
     } catch (e) {
       entry.state = 'failed';
       entry.error = `无法启动代理进程：${sanitizeKiroError(e)}`;
+      this.publishState();
       return entry;
     }
     entry.proc = proc;
@@ -385,6 +416,7 @@ export class KiroProxyManager {
       entry.state = 'failed';
       entry.error = `无法启动代理进程：${sanitizeKiroError(e)}`;
       entry.proc = null;
+      this.publishState();
     });
     proc.on('close', (code, signal) => this.onClose(entry, code, signal));
     return entry;
@@ -396,6 +428,7 @@ export class KiroProxyManager {
     if (entry.stopping) {
       entry.state = 'stopped';
       entry.error = null;
+      this.publishState();
       return;
     }
     const wasReady = entry.state === 'ready';
@@ -405,6 +438,7 @@ export class KiroProxyManager {
     entry.failures = lived >= STABLE_RESET_MS ? 1 : entry.failures + 1;
     const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, entry.failures - 1));
     entry.nextAllowedAt = this.now() + delay;
+    this.publishState();
     // 运行中崩溃：带退避自动拉起，最多 AUTO_RESTART_MAX 次；刚启动就失败（端口占用等）交给 doStart() 处理
     if (wasReady && entry.failures <= AUTO_RESTART_MAX) {
       const t = setTimeout(() => {
@@ -436,12 +470,13 @@ export class KiroProxyManager {
       if (this.entry !== e) throw new HttpError(502, 'kiro.rs 服务已停止');
       if (e.state === 'ready' && this.alive(e)) return;
       if (e.state === 'failed' || e.state === 'stopped' || !this.alive(e)) {
-        throw new HttpError(502, e.error ?? 'kiro.rs 服务未运行');
+        throw new HttpError(502, e.state === 'failed' ? KIRO_PROXY_FAILED : 'kiro.rs 服务未运行');
       }
       if (await this.probe(e)) {
         if (this.entry === e && this.alive(e)) {
           e.state = 'ready';
           e.error = null;
+          this.publishState();
           return;
         }
         continue;
@@ -462,6 +497,7 @@ export class KiroProxyManager {
     const entry = this.entry;
     if (!entry) return;
     entry.stopping = true;
+    this.publishState();
     const proc = entry.proc;
     if (proc && proc.exitCode === null && proc.signalCode === null) {
       const done = new Promise<void>((resolve) => {
@@ -489,6 +525,7 @@ export class KiroProxyManager {
     const entry = this.entry;
     if (!entry) return;
     entry.stopping = true;
+    this.publishState();
     const proc = entry.proc;
     if (proc && proc.exitCode === null && proc.signalCode === null) {
       if (proc.pid) killTreeSync(proc.pid);
@@ -524,8 +561,8 @@ export class KiroProxyManager {
   /** 服务自身状态 */
   serviceState(): { proxy: AccountKiroInfo['proxy']; error: string | null } {
     const e = this.entry;
-    if (!e) return { proxy: 'stopped', error: null };
-    return { proxy: e.state, error: e.error };
+    if (!e || e.stopping) return { proxy: 'stopped', error: null };
+    return { proxy: e.state, error: e.state === 'failed' ? KIRO_PROXY_FAILED : null };
   }
 
   /** 管理页面地址与管理密钥（只给本机桌面客户端用） */
@@ -551,8 +588,8 @@ export class KiroProxyManager {
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(ADMIN_REQ_TIMEOUT_MS),
       });
-    } catch (err) {
-      throw new HttpError(502, `请求 kiro.rs 服务失败：${sanitizeKiroError(err)}`);
+    } catch {
+      throw new HttpError(502, '请求 kiro.rs 服务失败');
     }
     let json: unknown = null;
     try {

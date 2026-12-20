@@ -111,6 +111,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private readonly backgroundKey = randomUUID();
   private backgroundJob?: string;
   private closing = false;
+  private finished = false;
   private file: string;
   private lastUsed?: number;
 
@@ -213,20 +214,18 @@ export class PiEngine extends EngineCore implements MainEngine {
 
   private ensure() {
     if (!this.alive) super.start();
-    return this.startup ??= this.boot().catch(async e => {
-      if (this.proc) {
-        this.proc.dispose();
-        await this.proc.exited;
-      } else {
-        this.cleanup();
-        this.exit(String(e));
-      }
+    return this.startup ??= this.boot().catch(e => {
+      if (this.proc) this.proc.dispose();
+      else this.finishExit(this.closing ? undefined : String(e));
       throw e;
+    }).finally(() => {
+      if (this.closing && !this.proc) this.finishExit();
     });
   }
 
   private async boot() {
     if (proxyPending()) await waitProxyReady();
+    if (this.closing) throw new Error('Pi 已关闭');
     const dir = path.join(cosyeeHome(), 'pi-sessions');
     const { accountDir, piPath } = this.extra;
     const info = resolvePiInfo({ ...process.env, COSYEE_PI: piPath });
@@ -241,10 +240,7 @@ export class PiEngine extends EngineCore implements MainEngine {
       disabledAgents: [...(this.options.disabledAgents?.() ?? [])],
     };
     const ws = await this.bridge.listen({ bootProfile, canonicalOrder });
-    if (this.closing) {
-      this.bridge.close();
-      return;
-    }
+    if (this.closing) throw new Error('Pi 已关闭');
     ensurePiAgentDir(accountDir);
     fs.mkdirSync(dir, { recursive: true });
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
@@ -268,12 +264,14 @@ export class PiEngine extends EngineCore implements MainEngine {
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(bootActiveNative),
       ...ws,
     };
+    if (this.closing) throw new Error('Pi 已关闭');
     const proc = this.proc = new PiRpcProcess({ ...spec, env, cwd: this.cwd }, { onEvent: ev => this.receive(ev) });
-    void proc.exited.then(() => {
-      this.cleanup();
-      this.exit(this.closing ? undefined : proc.exitMessage());
+    void proc.exited.then(async () => {
+      await this.startup?.catch(() => {});
+      this.finishExit(this.closing ? undefined : proc.exitMessage());
     });
     await this.state();
+    if (this.closing || !proc.alive) throw new Error('Pi 已关闭');
     this.setBootTools(this.bridge.tools.map(canonicalCosyeeToolName));
     this.captureBootSnapshot();
     this.extra.onNativeId(this.file);
@@ -573,14 +571,17 @@ export class PiEngine extends EngineCore implements MainEngine {
     if (this.promptFile) fs.rmSync(this.promptFile, { force: true });
   }
 
+  private finishExit(reason?: string) {
+    if (this.finished) return;
+    this.finished = true;
+    try { this.cleanup(); } finally { this.exit(reason); }
+  }
+
   override shutdown() {
     this.closing = true;
     super.shutdown();
     if (this.proc) this.proc.dispose();
-    else {
-      this.cleanup();
-      this.exit();
-    }
+    else if (!this.startup) this.finishExit();
   }
 
   kill() { this.shutdown(); }

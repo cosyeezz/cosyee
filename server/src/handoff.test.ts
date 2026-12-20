@@ -19,6 +19,7 @@ import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { SessionEngines } from './engine/sessionEngines.js';
 import { StateStore, sanitizeHandoffPrefs } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 type Json = Record<string, any>;
 
@@ -29,13 +30,15 @@ const CFG: SessionConfig = { model: 'sonnet', effort: 'medium' };
 const initFrame = { type: 'system', subtype: 'init', tools: ['Bash', 'Read'] };
 const resultOk = { type: 'result', subtype: 'success' };
 
+const stores = new TestStores();
 let dir = '';
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-handoff-'));
 });
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  await stores.close();
   // 服务关闭后可能还有异步落盘在收尾，删目录遇 ENOTEMPTY 重试
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
@@ -84,7 +87,7 @@ function makeHarness(opts: {
   sessionDefaults?: SessionConfig | null;
   suggestAccount?: (excludeAccount: string) => { account: string; remainPct: number } | null;
 } = {}) {
-  const store = new StateStore(path.join(dir, 'state.json'));
+  const store = stores.track(new StateStore(path.join(dir, 'state.json')));
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
   const stops = new StopStore(store, opts.now ? { now: opts.now } : undefined);
@@ -225,13 +228,13 @@ describe('handoffPrefs 清洗', () => {
         },
       }),
     );
-    const s = new StateStore(file);
+    const s = stores.track(new StateStore(file));
     expect(Object.keys(s.state.handoffPrefs)).toEqual(['default']);
     // onReset 随 stop 记录落盘并恢复
     expect(s.state.stops[SID]?.onReset).toBe('handoff');
     s.setHandoffPref('accb', { organize: { account: 'accb', model: 'opus' }, target: { account: 'default', model: 'sonnet' } });
     await s.idle();
-    const again = new StateStore(file);
+    const again = stores.track(new StateStore(file));
     expect(Object.keys(again.state.handoffPrefs).sort()).toEqual(['accb', 'default']);
   });
 });
@@ -797,6 +800,17 @@ describe('额度压缩与原账号续跑', () => {
   it.each(['无边界', '回合报错', '中断', '取消', '切回失败'])('%s 时恢复 waiting 和原绑定，不续跑也不反复触发', async mode => {
     const h = setup();
     const send = vi.spyOn(Runner.prototype, 'send');
+    const restored = new Promise<Parameters<StopStore['set']>[1]>(resolve => {
+      let compacting = false;
+      const unsubscribe = h.stops.onChange((id, info) => {
+        if (id !== SID || !info) return;
+        if (info.state === 'compacting' && info.quotaCompact?.phase === 'compacting') compacting = true;
+        if (compacting && info.state === 'waiting' && info.quotaCompact === undefined) {
+          unsubscribe();
+          resolve(info);
+        }
+      });
+    });
     h.start();
     const r = await h.running();
     if (mode === '切回失败') h.accounts.valid.delete('default');
@@ -806,8 +820,11 @@ describe('额度压缩与原账号续跑', () => {
       r.handleMessage(mode === '回合报错' ? { type: 'result', is_error: true, result: 'compact failed' }
         : mode === '中断' ? { ...resultOk, terminal_reason: 'interrupted' } : resultOk);
     }
-    await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('waiting'));
+    const signal = await restored;
     const result = h.stops.get(SID);
+    expect(result).toEqual(signal);
+    expect(result?.state).toBe('waiting');
+    if (mode === '取消') expect(result?.error).toBe('压缩已取消');
     expect(result).toMatchObject({ retryAt: 100, resetsAt: 1, error: expect.any(String), onReset: 'compact', onResetCompact: compact });
     expect(result?.quotaCompact).toBeUndefined();
     if (mode === '切回失败') expect(result?.error).toContain('切回原账号失败');
@@ -823,7 +840,7 @@ describe('额度压缩与原账号续跑', () => {
 
   it('重启从磁盘快照切回原账号，清除 inflight，不续跑', async () => {
     const file = path.join(dir, 'state.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const snapshot = {
       phase: 'compacting', target: compact, originalAccount: 'acc-c',
       originalBinding: { kind: 'claude', boundAccount: 'acc-c' }, originalConfig: original,
@@ -990,28 +1007,29 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
 
   it('PUT handoff-prefs/:account：成功保存；账号不存在或选择里账号不存在被拒', async () => {
     const h = makeHarness();
-    // 路由按 store.state.accounts.list 校验账号（harness 的 accounts mock 与它是两份数据）
-    h.store.state.accounts.list.push(
-      { id: 'acc-b', label: 'B', dir: path.join(dir, 'acc-b'), createdAt: 1 },
-      { id: 'acc-c', label: 'C', dir: path.join(dir, 'acc-c'), createdAt: 1 },
-    );
+    // 路由校验的账号库与 harness 的 accounts mock 是两份数据。
+    const pref = { organize: { ...PREF.organize, account: 'accb' }, target: { ...PREF.target, account: 'accc' } };
+    h.store.accountDb.write([
+      { op: 'add', family: 'claude', account: { id: pref.organize.account, label: 'B', dir: path.join(dir, 'accb'), createdAt: 1 } },
+      { op: 'add', family: 'claude', account: { id: pref.target.account, label: 'C', dir: path.join(dir, 'accc'), createdAt: 1 } },
+    ]);
     const srv = await startHttp(h);
     const put = (account: string, body: unknown) =>
       fetch(`${srv.base}/api/handoff-prefs/${account}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     try {
-      const ok = await put('default', PREF);
+      const ok = await put('default', pref);
       expect(ok.status).toBe(200);
       expect(await ok.json()).toEqual({ ok: true });
-      expect(h.store.state.handoffPrefs?.default).toEqual(PREF);
-      expect(await (await fetch(`${srv.base}/api/handoff-prefs`)).json()).toEqual({ default: PREF });
+      expect(h.store.state.handoffPrefs?.default).toEqual(pref);
+      expect(await (await fetch(`${srv.base}/api/handoff-prefs`)).json()).toEqual({ default: pref });
       // 账号不存在
-      const noAcct = await put('nope', PREF);
+      const noAcct = await put('nope', pref);
       expect(noAcct.status).toBe(400);
       expect(((await noAcct.json()) as { error: string }).error).toContain('账号不存在');
       expect(h.store.state.handoffPrefs?.nope).toBeUndefined();
       // 选择里的账号不存在 / 字段缺失
-      expect((await put('default', { ...PREF, target: { account: 'nope', model: 'opus' } })).status).toBe(400);
-      expect((await put('default', { organize: PREF.organize })).status).toBe(400);
+      expect((await put('default', { ...pref, target: { account: 'nope', model: 'opus' } })).status).toBe(400);
+      expect((await put('default', { organize: pref.organize })).status).toBe(400);
     } finally {
       await srv.close();
     }

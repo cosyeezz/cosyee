@@ -8,6 +8,7 @@ export class Acp {
   private pending = new Map<number, (msg: Json) => void>();
   private readonly child;
   closed = false;
+  private ended = false;
 
   constructor(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv,
     private update: (params: Json) => void, private request: (method: string, params: Json) => Promise<Json>,
@@ -20,8 +21,15 @@ export class Acp {
       onClose(message);
     };
     child.stderr.resume();
-    child.stdin.on('error', () => child.kill());
-    child.once('error', e => close(e.message));
+    child.stdin.on('error', () => this.stop());
+    child.once('exit', () => { this.ended = true; });
+    let spawned = child.pid !== undefined;
+    child.once('spawn', () => { spawned = true; });
+    child.on('error', () => {
+      if (!spawned && child.pid === undefined) return close('无法启动 agy ACP');
+      // kill 失败也会发 error。请求立即失败，但目录占用必须等 close。
+      for (const settle of this.pending.values()) settle({ error: { message: 'agy ACP 进程错误' } });
+    });
     child.once('close', code => close('agy ACP 已退出 (' + code + ')'));
     createInterface({ input: child.stdout }).on('line', line => {
       let msg;
@@ -35,7 +43,7 @@ export class Acp {
     });
   }
 
-  get pid() { return this.child.pid; }
+  get pid() { return this.ended || this.closed ? undefined : this.child.pid; }
 
   write(msg: Json) {
     if (!this.closed) this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
@@ -60,10 +68,10 @@ export class Acp {
   }
 
   stop(grace = 0) {
-    if (this.closed) return;
+    if (this.closed || this.ended) return;
     if (!grace) { this.child.kill(); return; }
     this.child.stdin.end();
-    const timer = setTimeout(() => this.child.kill(), grace);
+    const timer = setTimeout(() => this.stop(), grace);
     this.child.once('close', () => clearTimeout(timer));
   }
 }

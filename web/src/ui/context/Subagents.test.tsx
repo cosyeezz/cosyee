@@ -241,6 +241,26 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
     expect('accountId' in emitted.delegate.default!).toBe(false);
   });
 
+  it('展开卡片和切同后端分组不取目录，未知模型与强度保留，备选不受影响', async () => {
+    const main: SubagentRoute = {
+      backend: 'claude', group: 'claude', model: 'custom', effort: 'high',
+      fallbacks: [{ group: 'agy', model: 'neon', effort: 'low' }],
+    };
+    const p = mount({ state: mkState({ config: delegateCfg({ default: main }) }), claudeModels: {}, delegateModels: {} });
+    await act(async () => {});
+    expandCard(0);
+    expandCard(1);
+    open('默认路线账号类型');
+    pick('API');
+    expect(p.onChange).toHaveBeenLastCalledWith(delegateCfg({ default: { ...main, group: 'api' } }));
+    expect(p.onLoadClaudeModels).not.toHaveBeenCalled();
+    expect(p.onLoadDelegateModels).not.toHaveBeenCalled();
+    open('默认路线 备选 1 思考强度');
+    expect(p.onLoadDelegateModels).toHaveBeenCalledTimes(1);
+    expect(p.onLoadDelegateModels).toHaveBeenCalledWith('agy', 'agy-1', false);
+    expect(p.onLoadClaudeModels).not.toHaveBeenCalled();
+  });
+
   it('Claude 委派默认行：选模型与强度（含「跟随主会话」），打开菜单按该类型默认账号拉取模型', () => {
     const p = mount({
       state: mkState({

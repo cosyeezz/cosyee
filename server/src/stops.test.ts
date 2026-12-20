@@ -19,6 +19,7 @@ import {
 } from './stops.js';
 import { Trash } from './trash.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 type Json = Record<string, any>;
 
@@ -27,12 +28,14 @@ const SID2 = '22222222-2222-4222-8222-222222222222';
 const MSG_ID = '33333333-3333-4333-8333-333333333333';
 const cfg = { model: 'sonnet', effort: 'medium' } as const;
 
+const stores = new TestStores();
 let dir: string;
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-stops-'));
 });
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
+  await stores.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -123,7 +126,7 @@ describe('classifyStop', () => {
 describe('StopStore 持久化与重启恢复', () => {
   it('压缩快照逐层复制，读档白名单丢弃非法字段并保留待恢复状态', async () => {
     const file = path.join(dir, 'state.json');
-    const stops = new StopStore(new StateStore(file));
+    const stops = new StopStore(stores.track(new StateStore(file)));
     const target = { account: 'b', model: 'provider/model' };
     const snapshot = {
       phase: 'switching-back', target, originalAccount: 'a',
@@ -141,13 +144,15 @@ describe('StopStore 持久化与重启恢复', () => {
     read.quotaCompact!.target.account = 'other';
     expect(stops.list()[0]?.info).toEqual(info);
     await stops.idle();
-    expect(new StopStore(new StateStore(file)).get(SID)).toEqual(info);
-    fs.writeFileSync(file, JSON.stringify({ stops: {
+    expect(new StopStore(stores.track(new StateStore(file))).get(SID)).toEqual(info);
+    const legacyFile = path.join(dir, 'legacy', 'state.json');
+    fs.mkdirSync(path.dirname(legacyFile));
+    fs.writeFileSync(legacyFile, JSON.stringify({ stops: {
       [SID]: { ...info, state: 'retrying', error: '未完成', quotaCompact: { ...snapshot, extra: 'discard' } },
       [SID2]: { ...info, error: 1, onResetCompact: { account: 'b' }, quotaCompact: { ...snapshot, phase: 'bad' } },
       [MSG_ID]: { ...info, onReset: 'handoff', quotaCompact: { ...snapshot, originalBinding: { kind: 'engine' } } },
     } }));
-    const loaded = new StopStore(new StateStore(file));
+    const loaded = new StopStore(stores.track(new StateStore(legacyFile)));
     expect(loaded.get(SID)).toEqual({ ...info, state: 'retrying', error: '未完成' });
     expect(loaded.get(SID2)).toEqual({ kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1, onReset: 'compact' });
     expect(loaded.get(MSG_ID)?.onResetCompact).toBeUndefined();
@@ -156,7 +161,7 @@ describe('StopStore 持久化与重启恢复', () => {
 
   it('set/get/list/clear 触发 onChange，重启时无原 retryAt/resetsAt 的 retrying 兜底为 now + 1min', async () => {
     const file = path.join(dir, 'state.json');
-    const store1 = new StateStore(file);
+    const store1 = stores.track(new StateStore(file));
     const changes: [string, StopInfo | null][] = [];
     const stops1 = new StopStore(store1, { onChange: (id, info) => changes.push([id, info]) });
 
@@ -169,7 +174,7 @@ describe('StopStore 持久化与重启恢复', () => {
 
     // 模拟服务重启：无原 retryAt / resetsAt → 兜底 now + 60s
     const T_BOOT = 10_000;
-    const store2 = new StateStore(file);
+    const store2 = stores.track(new StateStore(file));
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     expect(stops2.get(SID)).toEqual({
       kind: 'transient',
@@ -196,7 +201,7 @@ describe('StopStore 持久化与重启恢复', () => {
     const pastRetryAt = T_BOOT - 5_000;
     const onlyResetsAt = Math.floor(T_BOOT / 1000) + 1800;
 
-    const store1 = new StateStore(file);
+    const store1 = stores.track(new StateStore(file));
     const stops1 = new StopStore(store1);
     stops1.set(SID, {
       kind: 'rate_limit',
@@ -228,7 +233,7 @@ describe('StopStore 持久化与重启恢复', () => {
     });
     await store1.idle();
 
-    const store2 = new StateStore(file);
+    const store2 = stores.track(new StateStore(file));
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     // 未到期：按原 retryAt 排期（不提前到 now + 60s），且保留 resetsAt / cwd
     expect(stops2.get(SID)).toEqual({
@@ -266,7 +271,7 @@ describe('StopStore 持久化与重启恢复', () => {
   });
 
   it('软删除会话时自动清除停止记录', () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const pins = new Pins(store);
     const stops = new StopStore(store);
@@ -446,7 +451,7 @@ function makeFakeRunner(id: string, cwd: string): FakeRunner {
 
 describe('Manager 错误停止与自动重试', () => {
   function setupManager(opts: { now?: () => number; retryPollMs?: number } = {}) {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: opts.now });
     const sessions = { findCwd: async (id: string) => (id === SID ? dir : null) } as any;
@@ -699,7 +704,7 @@ describe('Manager 错误停止与自动重试', () => {
 
   it('服务重启恢复：执行中会话补记 interrupted 并标未读，inflight 清空', async () => {
     const file = path.join(dir, 'state.json');
-    const store1 = new StateStore(file);
+    const store1 = stores.track(new StateStore(file));
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
@@ -717,7 +722,7 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 用同一目录模拟服务重启（未传 configs 时回退为补记 interrupted）
     const T_BOOT = 1_700_000_050_000;
-    const store2 = new StateStore(file);
+    const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
@@ -740,7 +745,7 @@ describe('Manager 错误停止与自动重试', () => {
 
   it('服务重启恢复：已有 retrying 记录时保持 waiting 不被 interrupted 覆盖，同时标未读', async () => {
     const file = path.join(dir, 'state.json');
-    const store1 = new StateStore(file);
+    const store1 = stores.track(new StateStore(file));
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     stops1.set(SID, { kind: 'transient', reason: '529 overloaded', attempts: 1, state: 'retrying', at: 1000 });
@@ -748,7 +753,7 @@ describe('Manager 错误停止与自动重试', () => {
     await store1.idle();
 
     const T_BOOT = 20_000;
-    const store2 = new StateStore(file);
+    const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
@@ -771,7 +776,7 @@ describe('Manager 错误停止与自动重试', () => {
 
   it('正常结束（idle，非 shuttingDown）清除 inflight，重启后无中断记录', async () => {
     const file = path.join(dir, 'state.json');
-    const store1 = new StateStore(file);
+    const store1 = stores.track(new StateStore(file));
     const dots1 = new DotState(store1);
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
@@ -787,7 +792,7 @@ describe('Manager 错误停止与自动重试', () => {
     (m1 as any).runners.delete(SID);
     await m1.shutdown(100);
 
-    const store2 = new StateStore(file);
+    const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2);
     const m2 = new Manager({ dots: dots2, sessions, stops: stops2, retryPollMs: 60_000 });
@@ -799,7 +804,7 @@ describe('Manager 错误停止与自动重试', () => {
 
   it('shuttingDown 期间或被替换旧 runner 变 idle 不清除 inflight 标记', async () => {
     const file = path.join(dir, 'state.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
     const stops = new StopStore(store);
     const m = new Manager({ dots, sessions: { findCwd: async () => null } as any, stops, retryPollMs: 60_000 });
@@ -829,7 +834,7 @@ describe('Manager 错误停止与自动重试', () => {
 
   it('executeRetry：重启后内存无 cwd 时回退使用 stop.cwd；仍无 cwd 时转 gave_up 并推送前端', async () => {
     const now = 1_700_000_000_000;
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: () => now });
     const sessions = { findCwd: async () => null } as any;
@@ -945,7 +950,7 @@ describe('Manager 错误停止与自动重试', () => {
       }),
       'utf8',
     );
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     expect(store.state.stops[SID]).toEqual({
       kind: 'interrupted',
       reason: '服务重启，这一轮没有执行完',

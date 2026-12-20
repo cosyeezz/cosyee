@@ -160,6 +160,12 @@ describe('REST', () => {
       { id: 'codex', caps: { compact: 'host', controlRequests: ['get_context_usage', 'rename_session'] }, models: [{ id: 'fake-codex' }] },
       { id: 'pi', caps: { rewind: 'fork' } },
     ]);
+    const one = await fetch(base + '/api/engines?engine=codex', { headers: auth });
+    expect(one.status).toBe(200);
+    expect(await one.json()).toMatchObject([{ id: 'codex', models: [{ id: 'fake-codex' }] }]);
+    for (const query of ['engine=', 'engine=bad', 'engine=pi&engine=pi']) {
+      expect((await fetch(base + '/api/engines?' + query, { headers: auth })).status).toBe(400);
+    }
   });
 
   it('subagents：默认值与状态；整体提交；不合法 400；旧接口 404', async () => {
@@ -633,7 +639,7 @@ describe('WebSocket', () => {
         ws.once('message', data => resolve(JSON.parse(data.toString())));
         ws.once('error', reject);
       });
-      expect(first).toEqual({ t: 'proxy.state', readiness: getProxyReadiness() });
+      expect(first).toEqual({ t: 'proxy.state', readiness: getProxyReadiness(), accountRevision: expect.any(Number) });
     } finally {
       ws.close();
     }

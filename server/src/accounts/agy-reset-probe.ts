@@ -179,7 +179,8 @@ export interface ResetProbeSchedulerDeps {
   testAccount: (id: string) => Promise<AgyTestResult>;
   readQuota: (id: string) => Promise<AgyQuota | null>;
   getCachedQuota?: (id: string) => AgyQuota | null;
-  onChanged?: () => void;
+  onChanged?: (id: string, generation?: number) => void;
+  generationOf?: (id: string) => number | undefined;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -199,6 +200,7 @@ export class AgyResetProbeScheduler {
       extractWindow: (res, at) => agyQuotaToSnapshot(res.quota, at),
       backend: 'agy',
       defaultWindow: '5h',
+      generationOf: deps.generationOf,
       onChanged: deps.onChanged,
       now,
       setTimer: deps.setTimer,
@@ -206,8 +208,8 @@ export class AgyResetProbeScheduler {
     });
   }
 
-  statusOf(id: string): AgyResetProbeStatus {
-    return this.inner.statusOf(id);
+  statusOf(id: string, persistedEnabled = false): AgyResetProbeStatus {
+    return this.inner.statusOf(id, persistedEnabled);
   }
 
   setEnabled(id: string, enabled: boolean): void {

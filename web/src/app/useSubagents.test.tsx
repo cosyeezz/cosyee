@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { DEFAULT_SUBAGENTS, type SubagentAccountOption, type SubagentConfig, type SubagentRoute, type SubagentState } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, makeSubagentAccountPatch, type SubagentAccountOption, type SubagentAccountPatch, type SubagentConfig, type SubagentRoute, type SubagentState } from '@cosyee/shared';
 import { api } from '../core/api';
 import { isSubagentState, overlaySubagentState, useSubagents } from './useSubagents';
 
@@ -31,6 +31,11 @@ const mkState = (over: Partial<SubagentState> = {}): SubagentState => ({
   ...over,
 });
 
+const version = (accountOptionsRevision: number) => mkState({ accountOptionsRevision });
+const rename = (baseRevision: number, label: string): SubagentAccountPatch => ({
+  baseRevision, revision: baseRevision + 1, removals: [], upserts: [{ index: 0, account: { ...sampleAccounts[0], label } }],
+});
+
 const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
@@ -51,22 +56,21 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root?.unmount());
   host.remove();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-function mountHook(flash = vi.fn(), initialCwd?: string | null, initialSessionId?: string | null) {
+type Options = Parameters<typeof useSubagents>[3];
+function mountHook(flash = vi.fn(), initialCwd?: string | null, initialSessionId?: string | null, initialOpts?: Options) {
   let current!: ReturnType<typeof useSubagents>;
-  function Harness({ cwd, sessionId }: { cwd?: string | null; sessionId?: string | null }) {
-    current = useSubagents(flash, cwd, sessionId);
+  function Harness({ cwd, sessionId, opts }: { cwd?: string | null; sessionId?: string | null; opts?: Options }) {
+    current = useSubagents(flash, cwd, sessionId, opts);
     return null;
   }
-  act(() => root!.render(<Harness cwd={initialCwd} sessionId={initialSessionId} />));
-  return {
-    get: () => current,
-    flash,
-    setCwd: (nextCwd?: string | null, nextSessionId?: string | null) =>
-      act(() => root!.render(<Harness cwd={nextCwd} sessionId={nextSessionId} />)),
-  };
+  const setCwd = (cwd?: string | null, sessionId?: string | null, opts?: Options) =>
+    act(() => root!.render(<Harness cwd={cwd} sessionId={sessionId} opts={opts} />));
+  setCwd(initialCwd, initialSessionId, initialOpts);
+  return { get: () => current, flash, setCwd };
 }
 
 describe('isSubagentState', () => {
@@ -309,6 +313,252 @@ describe('useSubagents', () => {
       disabledAgents: { native: ['Explore'], delegate: ['Plan'] },
     });
     expect(legacy.disabledAgents).toEqual(['Plan']);
+  });
+
+  it('停用、改名和仅路线变化连续应用，重复及过旧帧不改引用，不额外 GET', async () => {
+    const initial = mkState({
+      config: mkCfg(claudeRoute), disabledAgents: ['Plan'],
+      accountOptionsRevision: 0, defaultAccounts: { claude: 'default' }, routeStatus: { default: { ok: true } },
+      agents: [{ name: 'Plan', description: '计划', source: 'builtin' }], sessionStale: true,
+    });
+    const get = vi.spyOn(api, 'subagents').mockResolvedValue(initial);
+    const h = mountHook();
+    await flush();
+    const before = h.get().subagents!;
+    const first = rename(0, '新名称');
+    act(() => h.get().receiveAccountPatch(first));
+    const renamed = h.get().subagents!;
+    expect(renamed.accounts[0].label).toBe('新名称');
+    expect(renamed.accounts[1]).toBe(initial.accounts[1]);
+    expect(renamed.routeStatus).toBe(initial.routeStatus);
+    const disabled = makeSubagentAccountPatch(renamed, {
+      accounts: [initial.accounts[1]], routeFallbacks: {},
+    }, 1)!;
+    act(() => h.get().receiveAccountPatch(disabled));
+    const after = h.get().subagents!;
+    expect(after.accounts).toHaveLength(1);
+    expect(after.accounts[0]).toBe(initial.accounts[1]);
+    expect(after).not.toHaveProperty('routeStatus');
+    expect(after).not.toHaveProperty('defaultAccounts');
+    const routes = makeSubagentAccountPatch(after, {
+      accounts: after.accounts, defaultAccounts: { agy: 'agy-1' }, routeFallbacks: {},
+    }, 2)!;
+    act(() => h.get().receiveAccountPatch(routes));
+    const last = h.get().subagents!;
+    expect(last.accounts).toBe(after.accounts);
+    expect(last.config).toBe(before.config);
+    expect(last.config).toEqual(initial.config);
+    expect(last.disabledAgents).toBe(before.disabledAgents);
+    expect(last.disabledAgents).toEqual(['Plan']);
+    expect(last.agents).toBe(initial.agents);
+    expect(last.sessionStale).toBe(true);
+    expect(last.defaultAccounts).toEqual({ agy: 'agy-1' });
+    expect(last.accountOptionsRevision).toBe(3);
+    act(() => { h.get().receiveAccountPatch(routes); h.get().receiveAccountPatch(first); });
+    expect(h.get().subagents).toBe(last);
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('首读在途按响应版本跳过已覆盖前缀，再连续追新，不重复 GET', async () => {
+    const initial = deferred<SubagentState>();
+    const get = vi.spyOn(api, 'subagents').mockReturnValue(initial.promise);
+    const h = mountHook();
+    act(() => {
+      h.get().receiveAccountPatch(rename(0, '已过期'));
+      h.get().receiveAccountPatch(rename(1, '第二版'));
+      h.get().receiveAccountPatch(rename(2, '第三版'));
+    });
+    expect(h.get().subagents).toBeNull();
+    initial.resolve(version(1));
+    await flush();
+    expect(h.get().subagents?.accountOptionsRevision).toBe(3);
+    expect(h.get().subagents?.accounts[0].label).toBe('第三版');
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['缺口', '坏帧', '旧服务'])('%s合并修复，修复在途重复帧不循环，后续帧接新基线', async kind => {
+    const repair = deferred<SubagentState>();
+    const get = vi.spyOn(api, 'subagents').mockResolvedValueOnce(kind === '旧服务' ? mkState() : version(1))
+      .mockReturnValueOnce(repair.promise);
+    const h = mountHook();
+    await flush();
+    const patch = rename(kind === '缺口' ? 4 : 1, '不应写入');
+    if (kind === '坏帧') Reflect.set(patch.upserts[0].account, 'config', {});
+    act(() => { h.get().receiveAccountPatch(patch); h.get().receiveAccountPatch(patch); });
+    expect(get).toHaveBeenCalledTimes(2);
+    repair.resolve(version(5));
+    await flush();
+    expect(h.get().subagents?.accounts).toBe(sampleAccounts);
+    act(() => h.get().receiveAccountPatch(rename(5, '恢复后')));
+    expect(h.get().subagents?.accounts[0].label).toBe('恢复后');
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('首读遇缺口，补读只到缺口基线时仍追上触发修复的帧及后续合法帧', async () => {
+    const initial = deferred<SubagentState>();
+    const repair = deferred<SubagentState>();
+    const get = vi.spyOn(api, 'subagents').mockReturnValueOnce(initial.promise).mockReturnValueOnce(repair.promise);
+    const h = mountHook();
+    act(() => h.get().receiveAccountPatch(rename(3, '触发补读')));
+    initial.resolve(version(1));
+    await flush();
+    expect(get).toHaveBeenCalledTimes(2);
+    const bad = rename(4, '坏帧');
+    Reflect.set(bad, 'config', {});
+    act(() => { h.get().receiveAccountPatch(bad); h.get().receiveAccountPatch(rename(4, '连续帧')); });
+    repair.resolve(version(3));
+    await flush();
+    expect(h.get().subagents?.accounts[0].label).toBe('连续帧');
+    expect(h.get().subagents?.accountOptionsRevision).toBe(5);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('首读缓冲溢出只补一次，修复在途新帧不丢', async () => {
+    const initial = deferred<SubagentState>();
+    const repair = deferred<SubagentState>();
+    const get = vi.spyOn(api, 'subagents').mockReturnValueOnce(initial.promise).mockReturnValueOnce(repair.promise);
+    const h = mountHook();
+    act(() => { for (let i = 0; i < 129; i++) h.get().receiveAccountPatch(rename(i, `选项${i}`)); });
+    expect(get).toHaveBeenCalledTimes(1);
+    initial.resolve(version(0));
+    await flush();
+    act(() => h.get().receiveAccountPatch(rename(129, '最后一帧')));
+    repair.resolve(version(129));
+    await flush();
+    expect(h.get().subagents?.accounts[0].label).toBe('最后一帧');
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('乐观保存期间缓存账号帧，旧回执只确认配置；外部工具回执也不能回退选项', async () => {
+    const get = vi.spyOn(api, 'subagents').mockResolvedValue(version(0));
+    const save = deferred<{ ok: true; state: SubagentState }>();
+    vi.spyOn(api, 'saveSubagents').mockReturnValue(save.promise);
+    const h = mountHook();
+    await flush();
+    const config = mkCfg(claudeRoute);
+    act(() => {
+      h.get().changeSubagents(config);
+      h.get().receiveAccountPatch(rename(0, '改名'));
+      h.get().refreshSubagents();
+    });
+    expect(h.get().subagents?.config).toEqual(config);
+    expect(h.get().subagents?.accounts).toBe(sampleAccounts);
+    save.resolve({ ok: true, state: { ...version(0), config } });
+    await flush();
+    const saved = h.get().subagents!;
+    expect(saved.config).toEqual(config);
+    expect(saved.accounts[0].label).toBe('改名');
+    act(() => h.get().applySubagentState(version(0)));
+    expect(h.get().subagents?.config).toEqual(mkCfg());
+    expect(h.get().subagents?.accounts).toBe(saved.accounts);
+    expect(h.get().subagents?.accountOptionsRevision).toBe(1);
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('保存和回滚读取都失败时，撤销配置但保留期间收到的选项', async () => {
+    const get = vi.spyOn(api, 'subagents').mockResolvedValueOnce(version(0)).mockRejectedValueOnce(new Error('mock'));
+    vi.spyOn(api, 'saveSubagents').mockRejectedValue(new Error('mock'));
+    const h = mountHook();
+    await flush();
+    act(() => { h.get().changeSubagents(mkCfg(claudeRoute)); h.get().receiveAccountPatch(rename(0, '已确认')); });
+    await flush();
+    expect(h.get().subagents?.config).toEqual(mkCfg());
+    expect(h.get().subagents?.accounts[0].label).toBe('已确认');
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('切工作区、同目录新授权和卸载隔离在途请求、旧回执、缓存和队列', async () => {
+    const old = deferred<SubagentState>();
+    const get = vi.spyOn(api, 'subagents').mockReturnValueOnce(old.promise).mockResolvedValueOnce(version(7)).mockResolvedValue(version(0));
+    const h = mountHook(vi.fn(), 'a', 's', { identity: 'one' });
+    const first = h.get();
+    act(() => first.receiveAccountPatch(rename(0, '过期')));
+    h.setCwd('b', 's', { identity: 'one' });
+    await flush();
+    const other = h.get();
+    h.setCwd('b', 's', { identity: 'two' });
+    expect(h.get().subagents).toBeNull();
+    old.resolve(version(9));
+    await flush();
+    act(() => {
+      first.receiveAccountPatch(rename(0, '错误'));
+      other.applySubagentState(version(12));
+      other.refreshSubagents();
+    });
+    expect(h.get().subagents?.accountOptionsRevision).toBe(0);
+    expect(h.get().subagents?.accounts).toBe(sampleAccounts);
+    const last = h.get();
+    act(() => root!.unmount());
+    root = null;
+    last.receiveAccountPatch(rename(4, '卸载后'));
+    last.reconnectSubagents();
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it('授权同步失效后，即使 React 还未提交停用，也不补读、不回滚请求', async () => {
+    const authLostRef = { current: false };
+    const get = vi.spyOn(api, 'subagents').mockResolvedValue(version(2));
+    const save = deferred<{ ok: true; state: SubagentState }>();
+    vi.spyOn(api, 'saveSubagents').mockReturnValue(save.promise);
+    const h = mountHook(vi.fn(), 'a', 's', { authLostRef });
+    await flush();
+    act(() => h.get().changeSubagents(mkCfg(claudeRoute)));
+    authLostRef.current = true;
+    save.reject(new Error('mock'));
+    await flush();
+    act(() => { h.get().reconnectSubagents(); h.get().refreshSubagents(); h.get().receiveAccountPatch(rename(5, '旧帧')); });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(h.flash).not.toHaveBeenCalled();
+  });
+
+  it('已授权后停用立即清空，不接受旧请求；同身份再启用不复用旧版本', async () => {
+    const pending = deferred<SubagentState>();
+    const get = vi.spyOn(api, 'subagents').mockResolvedValueOnce(version(8)).mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(version(0));
+    const h = mountHook(vi.fn(), 'a', 's');
+    await flush();
+    const old = h.get();
+    act(() => { old.refreshSubagents(); old.receiveAccountPatch(rename(8, '旧版本')); });
+    h.setCwd('a', 's', { enabled: false });
+    expect(h.get().subagents).toBeNull();
+    pending.resolve(version(9));
+    await flush();
+    act(() => { old.reconnectSubagents(); old.applySubagentState(version(10)); });
+    expect(h.get().subagents).toBeNull();
+    expect(get).toHaveBeenCalledTimes(2);
+    h.setCwd('a', 's');
+    expect(h.get().subagents).toBeNull();
+    await flush();
+    expect(h.get().subagents?.accountOptionsRevision).toBe(0);
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it('停用或等待空闲时不提前读取；重启重建低版本，旧保存和旧提交不污染新连接', async () => {
+    vi.useFakeTimers();
+    const get = vi.spyOn(api, 'subagents').mockResolvedValueOnce(version(8)).mockResolvedValue(version(0));
+    const save = deferred<{ ok: true; state: SubagentState }>();
+    vi.spyOn(api, 'saveSubagents').mockReturnValue(save.promise);
+    const h = mountHook(vi.fn(), 'a', 's', { enabled: false });
+    act(() => { h.get().receiveAccountPatch(rename(0, '不应生效')); h.get().refreshSubagents(); h.get().reconnectSubagents(); });
+    h.setCwd('a', 's', { defer: true });
+    act(() => h.get().receiveAccountPatch(rename(8, '启动')));
+    expect(get).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    const previous = h.get();
+    expect(previous.subagents?.accountOptionsRevision).toBe(9);
+    act(() => {
+      previous.changeSubagents(mkCfg(claudeRoute));
+      previous.receiveAccountPatch(rename(9, '重启前'));
+      previous.reconnectSubagents();
+      h.get().receiveAccountPatch(rename(0, '重启后'));
+    });
+    save.resolve({ ok: true, state: version(10) });
+    await flush();
+    act(() => previous.applySubagentState(version(11)));
+    expect(h.get().subagents?.accountOptionsRevision).toBe(1);
+    expect(h.get().subagents?.accounts[0].label).toBe('重启后');
+    expect(h.get().subagents?.config).toEqual(mkCfg());
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it('routeStatus：老服务端不给时叠加后仍没有该字段；给了只沿用账号 / 模型没改过的路线', () => {

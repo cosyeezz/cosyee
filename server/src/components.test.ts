@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { COMPONENT_IDS } from '@cosyee/shared';
+import { RunningError } from './accounts/index.js';
+import { HttpError } from './workspaces.js';
 import type { AgyCommandRunner } from './delegate/agyCli.js';
 import { type AdapterInfo, type ComponentAdapter, LogBuffer, fetchJsonLimited } from './components/common.js';
 import { CLAUDE_LATEST_URL, createClaudeAdapter } from './components/claude.js';
@@ -457,6 +460,160 @@ describe('路由', () => {
     expect(await call('GET', 'cache-clear', true)).toBeNull();
   });
 
+  it.each(['kiro', 'kirocli'] as const)('%s：所有公开状态遮罩适配器及调度器诊断，内部原值保留', async (id) => {
+    const detail = 'synthetic-response /fake/private/file https://upstream.invalid/mock';
+    const f = fake(id, { checkError: detail, job: { kind: 'install', state: 'failed', error: detail } });
+    const service = { state: 'failed' as const, error: detail, enabled: true, outdated: false, port: null, accounts: { total: 3, usable: 1 } };
+    f.adapter.service = { status: () => service, start: async () => {}, stop: async () => {}, restart: async () => {} };
+    f.adapter.check = async () => { throw new Error(detail); };
+    f.adapter.update = async () => { throw new Error(`update: ${detail}`); };
+    const u = new ComponentUpdater({ adapters: [f.adapter], home: () => tmp });
+    const post = (op: string) => componentRoutes(u, { method: 'POST', pathname: `/api/components/${id}/${op}`, query: q('enabled=0'), fromLocal: true });
+    const get = (query: string) => componentRoutes(u, { method: 'GET', pathname: '/api/components', query: q(query), fromLocal: false });
+    const expected = {
+      id, checkError: '版本检查失败', job: { kind: 'install', state: 'failed', error: '安装或更新失败' },
+      service: { ...service, error: '服务异常' },
+    };
+    const queries = ['', 'scope=kiro', id === 'kiro' ? 'group=runtime' : 'group=agent-cli'];
+    for (const query of queries) {
+      const response = await get(query);
+      expect(response).toMatchObject({ status: 200, body: { list: [expected] } });
+      expect(JSON.stringify(response)).not.toMatch(/synthetic-response|fake\/private|upstream\.invalid/);
+    }
+    expect(u.peekInfo(id)).toMatchObject({ checkError: detail, job: { error: detail } });
+    for (const op of ['check', 'auto', 'start', 'stop', 'restart']) {
+      const response = await post(op);
+      expect(response).toMatchObject({ status: 200, body: expected });
+      expect(JSON.stringify(response)).not.toMatch(/synthetic-response|fake\/private|upstream\.invalid/);
+    }
+    expect(await u.status(id)).toMatchObject({ checkError: detail, job: { error: detail }, service: { error: detail }, autoUpdate: false });
+    const failed = { ...expected, job: { ...expected.job, kind: 'update' } };
+    expect(await post('update')).toMatchObject({ status: 200, body: failed });
+    await u.waitForJobs();
+    for (const query of queries) expect(await get(query)).toMatchObject({ status: 200, body: { list: [failed] } });
+    expect(await u.status(id)).toMatchObject({ job: { error: `update: ${detail}` }, service: { error: detail } });
+  });
+
+  it('Kiro：本机、运行中和忙碌保护不变，拒绝夹带原文的异常，保留状态码、running 与 force', async () => {
+    const f = fake('kiro', { busy: 3 });
+    f.adapter.name = 'kiro.rs';
+    const detail = '有 3 个任务正在使用，等任务结束后再更新\nsynthetic-response C:\\fake\\private';
+    const restart = vi.fn(async (force: boolean) => { if (!force) throw new RunningError(3, detail); });
+    const start = vi.fn(async () => { throw new HttpError(409, detail); });
+    f.adapter.service = {
+      status: () => ({ state: 'ready', error: null, enabled: true, outdated: false, port: 1234, accounts: { total: 1, usable: 1 } }),
+      start, restart, stop: async () => { throw new Error(detail); },
+    };
+    const u = new ComponentUpdater({ adapters: [f.adapter], home: () => tmp });
+    const post = (op: string, query = '', fromLocal = true) => componentRoutes(u, {
+      method: 'POST', pathname: `/api/components/kiro/${op}`, query: q(query), fromLocal,
+    });
+    for (const op of ['check', 'auto', 'update', 'start', 'stop', 'restart']) {
+      expect(await post(op, 'force=1&enabled=1', false)).toEqual({ status: 403, body: { error: '该操作仅允许本机连接' } });
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(restart).not.toHaveBeenCalled();
+    expect(await post('auto')).toEqual({ status: 400, body: { error: 'enabled 必须为 0 或 1' } });
+    expect(await post('update')).toEqual({ status: 409, body: { error: '有 3 个任务正在使用，等任务结束后再更新' } });
+    f.st.busy = 0;
+    f.st.custom = true;
+    expect(await post('update')).toEqual({ status: 409, body: { error: '已用环境变量指定或源码运行，不支持自动更新' } });
+    f.st.custom = false;
+    f.st.installed = false;
+    expect(await post('update')).toEqual({ status: 409, body: { error: 'kiro.rs 未安装' } });
+    expect(f.st.updates + f.st.checks).toBe(0);
+    f.adapter.installable = true;
+    let release!: () => void;
+    f.adapter.update = () => new Promise<void>(resolve => { release = resolve; });
+    try {
+      expect(await post('update')).toMatchObject({ status: 200, body: { installed: false, job: { kind: 'install', state: 'running', error: null } } });
+      expect(await post('update')).toEqual({ status: 409, body: { error: '正在更新中，请稍候' } });
+    } finally {
+      release();
+      await u.waitForJobs();
+    }
+    f.st.installed = true;
+    expect(await post('start')).toEqual({ status: 409, body: { error: '组件操作失败' } });
+    start.mockRejectedValueOnce(new HttpError(409, '还没有安装 kiro.rs 引擎，请先安装'));
+    expect(await post('start')).toEqual({ status: 409, body: { error: '还没有安装 kiro.rs 引擎，请先安装' } });
+    start.mockRejectedValueOnce(new HttpError(502, 'kiro.rs 服务运行失败: synthetic-response'));
+    expect(await post('start')).toEqual({ status: 502, body: { error: '组件操作失败' } });
+    expect(await post('stop')).toEqual({ status: 500, body: { error: '组件操作失败' } });
+    expect(await post('restart')).toEqual({ status: 409, body: { running: 3, error: '有 3 个 Kiro 会话正在执行，重启服务会中断它们' } });
+    expect(await post('restart', 'force=1')).toMatchObject({ status: 200, body: { service: { state: 'ready', error: null } } });
+    expect(restart.mock.calls).toEqual([[false], [true]]);
+    const missing = await componentRoutes(u, { method: 'POST', pathname: '/api/components/kirocli/check', query: q(), fromLocal: true });
+    expect(missing).toEqual({ status: 404, body: { error: '未找到' } });
+  });
+
+  it('Kiro 两种日志只输出步骤与必要数值，保留截断、增量、重置游标；不信任伪造前缀', async () => {
+    const detail = 'synthetic-response /fake/private/file https://upstream.invalid/mock';
+    const k = fake('kiro');
+    const cli = fake('kirocli');
+    const raw = [
+      '[cosyee] 查询最新版本', `[cosyee] ${detail}`, '[cosyee] 已是最新版 v1.2.0，无需下载',
+      '[cosyee] 下载 v1.2.1', '[cosyee] 下载 SHA256SUMS.txt（0.1 MB）', '[cosyee] 下载 kiro-rs-1.2.1-Windows-x64.zip',
+      '[cosyee] 下载完成 2.1 MB', '[cosyee] 校验 SHA256', '[cosyee] SHA256 校验通过', '[cosyee] 解压',
+      `[cosyee] 安装 ${detail}`, '[cosyee] 安装', '[cosyee] 安装完成：v1.2.1', `[cosyee] 安装失败：${detail}`, detail,
+    ];
+    const read = vi.fn((from: number) => ({ lines: raw.slice(Math.max(0, from - 20)), next: 20 + raw.length }));
+    k.adapter.log = read;
+    const cliRaw = [
+      '开始安装 Kiro CLI…', detail, `开始安装 Kiro CLI…${detail}`, '下载中：已下载 1.2 MB，50 KB/s',
+      '下载中：1.0 MB / 2.0 MB（50%），20 KB/s，剩余约 1 分钟', '完成，当前版本：1.2.3',
+      '安装命令已完成，但未找到 kiro-cli 可执行文件', '开始升级 Kiro CLI…', '升级后未找到 kiro-cli 可执行文件',
+      '升级超时，已终止子进程', `升级失败（退出码 7）: ${detail}`, `安装失败: ${detail}`, `升级失败（退出码 123456789012345）: ${detail}`,
+    ];
+    cli.adapter.log = () => ({ lines: cliRaw, next: 99 });
+    const u = new ComponentUpdater({ adapters: [k.adapter, cli.adapter], home: () => tmp });
+    const log = (id: string, from: string) => componentRoutes(u, {
+      method: 'GET', pathname: `/api/components/${id}/log`, query: q(`from=${from}`), fromLocal: false,
+    });
+    expect(await log('kiro', '-1')).toEqual({ status: 400, body: { error: 'from 参数必须为非负整数' } });
+    expect(read).not.toHaveBeenCalled();
+    expect(await log('kiro', '0')).toEqual({ status: 200, body: { lines: [
+      '[cosyee] 查询最新版本', '[cosyee] 已是最新版，无需下载', '[cosyee] 下载', '[cosyee] 下载校验文件', '[cosyee] 下载安装包',
+      '[cosyee] 下载完成', '[cosyee] 校验 SHA256', '[cosyee] SHA256 校验通过', '[cosyee] 解压', '[cosyee] 安装',
+      '[cosyee] 安装完成', '[cosyee] 安装失败',
+    ], next: 35 } });
+    expect(await log('kiro', '33')).toEqual({ status: 200, body: { lines: ['[cosyee] 安装失败'], next: 35 } });
+    expect(await log('kiro', '34')).toEqual({ status: 200, body: { lines: [], next: 35 } });
+    expect(await log('kiro', '99')).toEqual({ status: 200, body: { lines: [], next: 35 } });
+    expect(read.mock.calls).toEqual([[0], [33], [34], [99]]);
+    expect(await log('kirocli', '0')).toEqual({ status: 200, body: { lines: [
+      '开始安装 Kiro CLI…', '下载中', '下载中：50%', '完成', '安装命令已完成，但未找到 kiro-cli 可执行文件',
+      '开始升级 Kiro CLI…', '升级后未找到 kiro-cli 可执行文件', '升级超时，已终止子进程', '升级失败（退出码 7）', '安装失败', '升级失败',
+    ], next: 99 } });
+    expect(u.log('kiro', 0).lines).toContain(`[cosyee] 安装失败：${detail}`);
+    expect(u.log('kirocli', 0).lines).toContain(`升级失败（退出码 7）: ${detail}`);
+    cli.adapter.log = () => { throw new HttpError(502, detail); };
+    expect(await log('kirocli', '0')).toEqual({ status: 502, body: { error: '读取组件日志失败' } });
+    k.adapter.log = () => { throw new Error(detail); };
+    expect(await log('kiro', '0')).toEqual({ status: 500, body: { error: '读取组件日志失败' } });
+  });
+
+  it('非 Kiro 组件仍可读原始诊断、日志及操作错误', async () => {
+    const f = fake('claude', { checkError: 'check-detail', job: { kind: 'update', state: 'failed', error: 'job-detail' } });
+    f.adapter.log = () => ({ lines: ['log-detail'], next: 9 });
+    f.adapter.service = {
+      status: () => ({ state: 'failed', error: 'service-detail', enabled: true, outdated: false, port: null, accounts: { total: 0, usable: 0 } }),
+      start: async () => { throw new HttpError(409, 'start-detail'); }, stop: async () => {},
+      restart: async () => { throw new RunningError(1, 'restart-detail'); },
+    };
+    const u = new ComponentUpdater({ adapters: [f.adapter, fake('kirocli').adapter], home: () => tmp });
+    const call = (method: string, suffix: string) => componentRoutes(u, {
+      method, pathname: `/api/components${suffix}`, query: q('enabled=1'), fromLocal: true,
+    });
+    const expected = { checkError: 'check-detail', job: { error: 'job-detail' }, service: { error: 'service-detail' } };
+    expect(await call('GET', '')).toMatchObject({ status: 200, body: { list: [expected, { id: 'kirocli' }] } });
+    expect(await call('POST', '/claude/auto')).toMatchObject({ status: 200, body: expected });
+    expect(await call('GET', '/claude/log')).toEqual({ status: 200, body: { lines: ['log-detail'], next: 9 } });
+    expect(await call('POST', '/claude/start')).toEqual({ status: 409, body: { error: 'start-detail' } });
+    expect(await call('POST', '/claude/restart')).toEqual({ status: 409, body: { error: 'restart-detail', running: 1 } });
+    f.adapter.service.status = () => { throw new Error('non-kiro-detail'); };
+    await expect(call('GET', '')).rejects.toThrow('non-kiro-detail');
+  });
+
   it('GET 列表、check、log 对非本机也开放（读操作）', async () => {
     const f = fake('claude');
     const u = new ComponentUpdater({ adapters: [f.adapter], home: () => tmp });
@@ -848,6 +1005,105 @@ describe('分组、并行探测、短时缓存与快照概览', () => {
     expect(await componentRoutes(u, { method: 'POST', pathname: '/api/components/summary', query: new URLSearchParams(), fromLocal: true })).toBeNull();
   });
 
+  it('scope=kiro：冷读、热读和过期刷新只探测两项，保留其他组件快照及原无参列表', async () => {
+    const seed = fake('gh', { updateAvailable: true });
+    await new ComponentUpdater({ adapters: [seed.adapter], home: () => tmp }).list();
+    let now = 10_000;
+    const probes: AdapterInfoId[] = [];
+    const fakes = COMPONENT_IDS.map(id => {
+      const f = fake(id);
+      const info = f.adapter.info;
+      f.adapter.info = async () => {
+        probes.push(id);
+        return info();
+      };
+      return f;
+    });
+    const adapters = fakes.map(f => f.adapter);
+    const u = new ComponentUpdater({ adapters, home: () => tmp, now: () => now });
+    const get = (query: string) => componentRoutes(u, {
+      method: 'GET', pathname: '/api/components', query: new URLSearchParams(query), fromLocal: false,
+    });
+    const ids = ['kiro', 'kirocli'];
+    const expected = (version: string) => ({ status: 200, body: { list: ids.map(id => ({ id, version })) } });
+    expect(await get('scope=kiro')).toMatchObject(expected('1.0.0'));
+    expect(await get('scope=kiro')).toMatchObject(expected('1.0.0'));
+    expect(probes).toEqual(ids);
+    expect(u.summary().groups['cli-tool'].updates).toBe(1);
+    for (const f of fakes) f.st.version = '2.0.0';
+    now += LIST_CACHE_TTL_MS;
+    expect(await get('scope=kiro')).toMatchObject(expected('1.0.0'));
+    await u.waitForRefresh();
+    expect(await get('scope=kiro')).toMatchObject(expected('2.0.0'));
+    expect(probes).toEqual([...ids, ...ids]);
+    const persisted = new ComponentUpdater({ adapters, home: () => tmp }).summary();
+    expect(persisted.groups['cli-tool'].updates).toBe(1);
+    expect(persisted.groups.runtime.installed).toBe(1);
+    expect(persisted.groups['agent-cli'].installed).toBe(1);
+    expect(fakes.every(f => f.st.checks === 0 && f.st.updates === 0)).toBe(true);
+
+    expect(COMPONENT_IDS).toHaveLength(18);
+    expect(await get('')).toMatchObject({ status: 200, body: { list: COMPONENT_IDS.map(id => ({ id })) } });
+    expect(probes.slice(4)).toEqual(COMPONENT_IDS.filter(id => !ids.includes(id)));
+  });
+
+  it('scope=kiro：保留忙碌、安装和服务计数，与全量和分组同样只在出站时替换错误详情', async () => {
+    const k = fake('kiro', {
+      busy: 3, checkError: 'mock-check', job: { kind: 'update', state: 'failed', error: 'mock-job' },
+    });
+    const cli = fake('kirocli', { installed: false, version: null, busy: 0 });
+    cli.adapter.installable = true;
+    const service = {
+      state: 'failed' as const, error: 'mock-service', enabled: true, outdated: true, port: null,
+      accounts: { total: 5, usable: 2 },
+    };
+    const status = vi.fn(() => service);
+    k.adapter.service = { status, start: async () => {}, stop: async () => {}, restart: async () => {} };
+    const u = new ComponentUpdater({ adapters: [k.adapter, cli.adapter], home: () => tmp });
+    const get = (query: string) => componentRoutes(u, {
+      method: 'GET', pathname: '/api/components', query: new URLSearchParams(query), fromLocal: true,
+    });
+    const result = await get('scope=kiro');
+    expect(result).toMatchObject({ status: 200, body: { list: [
+      { id: 'kiro', group: 'runtime', installed: true, busy: 3, version: '1.0.0', checkError: '版本检查失败',
+        job: { kind: 'update', state: 'failed', error: '安装或更新失败' }, service: { ...service, error: '服务异常' } },
+      { id: 'kirocli', group: 'agent-cli', installed: false, installable: true, version: null, busy: 0, checkError: null, job: null },
+    ] } });
+    expect(JSON.stringify(result)).not.toContain('mock-');
+    expect(await get('')).toEqual(result);
+    const group = await get('group=runtime');
+    expect(group).toMatchObject({ status: 200, body: { list: [
+      { id: 'kiro', checkError: '版本检查失败', job: { error: '安装或更新失败' }, service: { ...service, error: '服务异常' } },
+    ] } });
+    expect(JSON.stringify(group)).not.toContain('mock-');
+    expect((await u.list('runtime')).list).toMatchObject([
+      { id: 'kiro', checkError: 'mock-check', job: { error: 'mock-job' }, service: { error: 'mock-service' } },
+    ]);
+    for (const query of ['scope=kiro', '', 'group=runtime']) {
+      status.mockImplementationOnce(() => { throw new Error('mock-exception'); });
+      expect(await get(query)).toEqual({ status: 500, body: { error: '读取组件状态失败' } });
+    }
+  });
+
+  it('scope=kiro：缺少组件只返回已注册项，非法或冲突的 scope 不回落到全量', async () => {
+    const other = fake('claude');
+    const cli = fake('kirocli');
+    const probeOther = vi.spyOn(other.adapter, 'info');
+    const probeCli = vi.spyOn(cli.adapter, 'info');
+    const u = new ComponentUpdater({ adapters: [other.adapter, cli.adapter], home: () => tmp });
+    const get = (query: string) => componentRoutes(u, {
+      method: 'GET', pathname: '/api/components', query: new URLSearchParams(query), fromLocal: false,
+    });
+    for (const query of [
+      'scope=', 'scope=kirocli', 'scope=claude', 'scope=kiro,kirocli', 'scope=kiro&scope=kiro',
+      'scope=kiro&scope=other', 'scope=kiro&group=', 'group=agent-cli&scope=kiro',
+    ]) expect((await get(query))?.status).toBe(400);
+    expect(probeCli).not.toHaveBeenCalled();
+    expect(await get('scope=kiro')).toMatchObject({ status: 200, body: { list: [{ id: 'kirocli' }] } });
+    expect(probeCli).toHaveBeenCalledTimes(1);
+    expect(probeOther).not.toHaveBeenCalled();
+  });
+
   it('stale-while-revalidate：缓存过期后立即返回旧值并后台刷新，限并发不超过 refreshConcurrency', async () => {
     let now = 10_000;
     let active = 0;
@@ -910,6 +1166,279 @@ describe('分组、并行探测、短时缓存与快照概览', () => {
     // 刷新完成后读到新版本 2.0.0
     const freshRes = await u.list('agent-cli');
     expect(freshRes.list.every((c) => c.version === '2.0.0')).toBe(true);
+  });
+
+  it('peekJobState：空闲时不回落到适配器任务，也不读取配置、探测服务或触发回调', async () => {
+    const k = fake('kiro', { job: { kind: 'update', state: 'failed', error: 'mock' } });
+    const status = vi.fn(() => ({
+      state: 'stopped' as const, error: null, enabled: false, outdated: false, port: null, accounts: { total: 0, usable: 0 },
+    }));
+    k.adapter.service = { status, start: async () => {}, stop: async () => {}, restart: async () => {} };
+    const info = vi.spyOn(k.adapter, 'info');
+    const home = vi.fn(() => tmp);
+    const onProbed = vi.fn();
+    const onUpdated = vi.fn();
+    const u = new ComponentUpdater({ adapters: [k.adapter], home, onProbed, onUpdated });
+    await u.warmup('runtime');
+    expect(u.peekInfo('kiro')?.job?.state).toBe('failed');
+    for (const spy of [info, status, home, onProbed]) spy.mockClear();
+    expect(u.peekJobState('kiro')).toBeNull();
+    expect(u.peekJobState('kirocli')).toBeNull();
+    for (const spy of [info, status, home, onProbed, onUpdated]) expect(spy).not.toHaveBeenCalled();
+    expect(k.st.checks).toBe(0);
+    expect(k.st.updates).toBe(0);
+  });
+
+  it('peekJobState：按 id 区分同名组件，运行、失败、重试成功后分别返回状态或 null', async () => {
+    const k = fake('kiro', { installed: false });
+    k.adapter.installable = true;
+    const other = fake('kirocli');
+    other.adapter.name = k.adapter.name;
+    let fail!: () => void;
+    const update = vi.spyOn(k.adapter, 'update').mockImplementationOnce(() => new Promise<void>((_, reject) => {
+      fail = () => reject(new Error('mock'));
+    }));
+    const u = new ComponentUpdater({ adapters: [k.adapter, other.adapter], home: () => tmp });
+    expect(u.peekJobState('kiro')).toBeNull();
+    await u.update('kiro');
+    expect(u.peekJobState('kiro')).toBe('running');
+    expect(u.peekJobState('kirocli')).toBeNull();
+    fail();
+    await u.waitForJobs();
+    expect(u.peekJobState('kiro')).toBe('failed');
+    expect(u.peekJobState('kirocli')).toBeNull();
+    await u.update('kiro');
+    await u.waitForJobs();
+    expect(u.peekJobState('kiro')).toBeNull();
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(other.st.updates).toBe(0);
+  });
+
+  it('缓存观察：peek 不探测，预热和并发 list 只通知一次已写入的结果，过期后由后台刷新通知', async () => {
+    let now = 10_000;
+    const c = fake('claude');
+    const probe = vi.spyOn(c.adapter, 'info');
+    const seen: Array<[AdapterInfoId, string | null, string | null | undefined]> = [];
+    const u = new ComponentUpdater({
+      adapters: [c.adapter], home: () => tmp, now: () => now,
+      onProbed(id, info) {
+        seen.push([id, info.version, u.peekInfo(id)?.version]);
+        info.version = 'changed';
+      },
+    });
+    expect(u.peekInfo('claude')).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    const [, cold] = await Promise.all([u.warmup('agent-cli'), u.list('agent-cli')]);
+    expect(cold.list[0].version).toBe('1.0.0');
+    await u.warmup('agent-cli');
+    expect(seen).toEqual([['claude', '1.0.0', '1.0.0']]);
+    expect(c.st.checks).toBe(0);
+
+    now += LIST_CACHE_TTL_MS;
+    c.st.version = '2.0.0';
+    expect(u.peekInfo('claude')?.version).toBe('1.0.0');
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect((await u.list('agent-cli')).list[0].version).toBe('1.0.0');
+    await u.waitForRefresh();
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(seen).toEqual([['claude', '1.0.0', '1.0.0'], ['claude', '2.0.0', '2.0.0']]);
+  });
+
+  it('缓存观察：运行中和探测失败不通知，回调异常和修改嵌套字段不影响缓存或列表', async () => {
+    const part = fake('toolkit', { parts: [{
+      id: 'mock', name: 'mock', kind: 'tool', installed: true, version: '1', latest: null, updateAvailable: false,
+      job: { kind: 'install', state: 'running', error: null },
+    }] });
+    const c = fake('claude', { job: { kind: 'update', state: 'running', error: null } });
+    const p = fake('pi');
+    vi.spyOn(p.adapter, 'info').mockRejectedValueOnce(new Error('probe failed'));
+    const seen: AdapterInfoId[] = [];
+    const u = new ComponentUpdater({
+      adapters: [part.adapter, c.adapter, p.adapter], home: () => tmp,
+      onProbed(id, info) {
+        seen.push(id);
+        if (info.parts) {
+          info.parts[0].version = 'changed';
+          throw new Error('watcher failed');
+        }
+        return Promise.reject(new Error('async watcher failed'));
+      },
+    });
+    await u.warmup();
+    expect(seen).toEqual([]);
+    for (const id of ['claude', 'pi', 'toolkit'] as const) expect(u.peekInfo(id)).toBeNull();
+    part.st.parts![0].job = null;
+    c.st.job = null;
+    const { list } = await u.list();
+    expect(seen.sort()).toEqual(['claude', 'pi', 'toolkit']);
+    expect(list).toHaveLength(3);
+    expect(list.find(item => item.id === 'toolkit')?.parts?.[0].version).toBe('1');
+    u.peekInfo('toolkit')!.parts![0].version = 'changed';
+    expect(u.peekInfo('toolkit')?.parts?.[0].version).toBe('1');
+  });
+
+  it('缓存观察：更新使旧预热失效，onUpdated 后只接受新一代探测结果', async () => {
+    const c = fake('claude', { latest: '2.0.0' });
+    const old = await c.adapter.info();
+    let release!: () => void;
+    vi.spyOn(c.adapter, 'info').mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(old); }));
+    const events: string[] = [];
+    const u = new ComponentUpdater({
+      adapters: [c.adapter], home: () => tmp,
+      onUpdated: id => events.push(`updated:${id}`),
+      onProbed: (id, info) => events.push(`${id}:${info.version}`),
+    });
+    const pending = u.warmup('agent-cli');
+    await u.update('claude');
+    await u.waitForJobs();
+    expect(events).toEqual(['updated:claude']);
+    expect(u.peekInfo('claude')).toBeNull();
+    await u.warmup('agent-cli');
+    release();
+    await pending;
+    expect(events).toEqual(['updated:claude', 'claude:2.0.0']);
+    expect(u.peekInfo('claude')?.version).toBe('2.0.0');
+  });
+
+  it.each(['旧批先完成', '新批先完成'])('缓存观察：重启后独立预热，旧批不回填、不通知、不派发排队项（%s）', async order => {
+    const c = fake('claude');
+    const p = fake('pi');
+    const queued = vi.spyOn(p.adapter, 'info');
+    const base = await c.adapter.info();
+    let releaseOld!: () => void;
+    let releaseNew!: () => void;
+    const probe = vi.spyOn(c.adapter, 'info')
+      .mockImplementationOnce(() => new Promise(resolve => {
+        releaseOld = () => resolve({ ...base, version: 'late-2.0.0', installed: false });
+      }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        releaseNew = () => resolve({ ...base, version: '3.0.0' });
+      }));
+    const onProbed = vi.fn();
+    const u = new ComponentUpdater({
+      adapters: [c.adapter, p.adapter], home: () => tmp, refreshConcurrency: 1, warmupDelayMs: 0, onProbed,
+    });
+    try {
+      u.start();
+      const old = u.warmup('agent-cli');
+      u.stop();
+      u.start();
+      const current = u.warmup('agent-cli');
+      expect(probe).toHaveBeenCalledTimes(2);
+      if (order === '旧批先完成') {
+        releaseOld();
+        await old;
+        expect(queued).not.toHaveBeenCalled();
+        expect(onProbed).not.toHaveBeenCalled();
+        expect(u.peekInfo('claude')).toBeNull();
+        expect(u.summary().at).toBeNull();
+      }
+      releaseNew();
+      await current;
+      if (order === '新批先完成') {
+        releaseOld();
+        await old;
+      }
+      expect(queued).toHaveBeenCalledTimes(1);
+      expect(onProbed).toHaveBeenCalledTimes(2);
+      expect(onProbed).toHaveBeenCalledWith('claude', expect.objectContaining({ version: '3.0.0' }));
+      expect(onProbed).toHaveBeenCalledWith('pi', expect.objectContaining({ version: '1.0.0' }));
+      expect(u.peekInfo('claude')?.version).toBe('3.0.0');
+      expect(u.summary().groups['agent-cli'].installed).toBe(2);
+    } finally {
+      u.stop();
+    }
+  });
+
+  it.each(['warmup', 'list'] as const)('缓存观察：stop 前 %s 已完成的部分保留，迟到项不回填也不落盘', async method => {
+    const c = fake('claude');
+    const p = fake('pi');
+    const base = await c.adapter.info();
+    let release!: () => void;
+    vi.spyOn(c.adapter, 'info').mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve({ ...base, version: 'late-2.0.0' });
+    }));
+    const onProbed = vi.fn();
+    const u = new ComponentUpdater({ adapters: [c.adapter, p.adapter], home: () => tmp, onProbed });
+    const pending = u[method]('agent-cli');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(u.peekInfo('pi')?.version).toBe('1.0.0');
+    u.stop();
+    release();
+    await pending;
+    expect(u.peekInfo('pi')?.version).toBe('1.0.0');
+    expect(u.peekInfo('claude')).toBeNull();
+    expect(onProbed).toHaveBeenCalledTimes(1);
+    expect(onProbed).toHaveBeenCalledWith('pi', expect.objectContaining({ version: '1.0.0' }));
+    expect(u.summary().at).toBeNull();
+    expect(fs.existsSync(path.join(tmp, 'component-snapshot.json'))).toBe(false);
+  });
+
+  it('缓存观察：后台刷新跨停机不占新批槽位，迟到的运行中状态不删除缓存或覆盖快照', async () => {
+    let now = 1;
+    const c = fake('claude');
+    const p = fake('pi');
+    const onProbed = vi.fn();
+    const u = new ComponentUpdater({
+      adapters: [c.adapter, p.adapter], home: () => tmp, now: () => now, warmupDelayMs: 0, onProbed,
+    });
+    try {
+      u.start();
+      await u.warmup('agent-cli');
+      now += LIST_CACHE_TTL_MS;
+      const base = await c.adapter.info();
+      let release!: () => void;
+      const probe = vi.spyOn(c.adapter, 'info').mockImplementationOnce(() => new Promise(resolve => {
+        release = () => resolve({ ...base, job: { kind: 'update', state: 'running', error: null } });
+      }));
+      await u.list('agent-cli');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      // 同批 pi 已完成，旧批即使已有部分结果也不能覆盖新快照。
+      expect(onProbed).toHaveBeenCalledTimes(3);
+      u.stop();
+      expect(u.peekInfo('claude')?.version).toBe('1.0.0');
+      expect(u.summary().at).toBe(1);
+      u.start();
+      c.st.version = '3.0.0';
+      await u.list('agent-cli');
+      expect(probe).toHaveBeenCalledTimes(2);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(u.peekInfo('claude')?.version).toBe('3.0.0');
+      expect(u.summary().at).toBe(now);
+      now++;
+      release();
+      await u.waitForRefresh();
+      expect(u.peekInfo('claude')?.version).toBe('3.0.0');
+      expect(onProbed).toHaveBeenCalledTimes(4);
+      expect(u.summary().at).toBe(now - 1);
+    } finally {
+      u.stop();
+    }
+  });
+
+  it('缓存观察：首次 start 保留手动 list，stop 保留已确认值且显式检查、更新和探测仍可用', async () => {
+    const c = fake('claude');
+    const onProbed = vi.fn();
+    const onUpdated = vi.fn();
+    const u = new ComponentUpdater({ adapters: [c.adapter], home: () => tmp, warmupDelayMs: 0, onProbed, onUpdated });
+    const manual = u.list('agent-cli');
+    u.start();
+    try {
+      expect((await manual).list[0].version).toBe('1.0.0');
+      expect(onProbed).toHaveBeenCalledTimes(1);
+    } finally {
+      u.stop();
+    }
+    expect(u.peekInfo('claude')?.version).toBe('1.0.0');
+    expect(u.summary().groups['agent-cli'].installed).toBe(1);
+    await u.check('claude');
+    expect((await u.list('agent-cli')).list[0].latest).toBe('1.1.0');
+    await u.update('claude');
+    await u.waitForJobs();
+    expect(onUpdated).toHaveBeenCalledWith('claude');
+    await u.warmup('agent-cli');
+    expect(u.peekInfo('claude')?.version).toBe('1.1.0');
+    expect(onProbed).toHaveBeenCalledTimes(1);
   });
 
   it('start：延迟后台预热 agent-cli（不触发 check），stop 取消尚未触发的预热', async () => {

@@ -3,7 +3,7 @@ import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyApiEnv, apiSettingsEnv, readEffectiveApiConfig, stripApiEnv } from '../accounts/api-config.js';
+import { applyApiEnv, apiSettingsEnv, readApiConfig, stripApiEnv, type ApiConfig } from '../accounts/api-config.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
 import { proxyEnvValues, withProxyChildEnv } from '../proxy/env.js';
 import { getProxyRuntime, onProxyRuntimeChange } from '../proxy/runtime.js';
@@ -24,6 +24,23 @@ export function cleanEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
 
 type BeforeClaudeEnvHook = (dir: string) => void;
 let beforeClaudeEnvHook: BeforeClaudeEnvHook | null = null;
+type ClaudeApiResolver = (accountId: string, dir: string | null) => ApiConfig | null;
+let resolveApi: ClaudeApiResolver | null = null;
+
+export function setClaudeApiResolver(resolver: ClaudeApiResolver | null): void {
+  resolveApi = resolver;
+}
+
+// 主账号目录按 id 创建。独立调用只读凭据，宿主解析失败绝不再读文件兜底。
+function apiForDir(dir: string | null | undefined): ApiConfig | null {
+  if (!dir) return null;
+  if (!resolveApi) return readApiConfig(dir);
+  try {
+    return resolveApi(path.basename(dir), dir);
+  } catch {
+    throw new Error('Claude 账号配置不可用');
+  }
+}
 
 /** 启动 claude 构造环境变量前的钩子（供 server.ts 注册 Kiro 代理按需拉起；默认无操作，测试不意外启进程） */
 export function setBeforeClaudeEnv(hook: BeforeClaudeEnvHook | null): void {
@@ -88,10 +105,10 @@ export function claudeEnv(
     env[CRED_STORAGE_ENV] = credDir;
   }
   if (apiDir) {
-    const api0 = readEffectiveApiConfig(apiDir);
-    const hooked = !!(api0?.kiro || api0?.codebuddy);
+    const api0 = apiForDir(apiDir);
+    const hooked = !!beforeClaudeEnvHook && !!(api0?.kiro || api0?.codebuddy);
     if (hooked) beforeClaudeEnvHook?.(apiDir);
-    const api = hooked ? readEffectiveApiConfig(apiDir) : api0;
+    const api = hooked ? apiForDir(apiDir) : api0;
     if (api) applyApiEnv(env, api);
     // 添加的订阅账号：外部环境里的 ANTHROPIC_API_KEY / BASE_URL 会盖过它自己的登录，清掉
     else if (dir) stripApiEnv(env);
@@ -104,7 +121,7 @@ export function claudeEnv(
  * 在 claudeEnv(dir) 之后调用：Kiro 账号那时已完成端口同步。
  */
 export function apiFlagEnv(dir: string | null | undefined, withProxy = true): Record<string, string> | null {
-  const api = readEffectiveApiConfig(dir);
+  const api = apiForDir(dir);
   const proxy = withProxy ? proxyEnvValues(getProxyRuntime()) : null;
   return api || proxy ? { ...(api && apiSettingsEnv(api)), ...proxy } : null;
 }

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES, requestCost, uncachedCost, addCost, ZERO_COST } from '@cosyee/shared';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { cosyeeHome, encodeCwd, encodeCwdCandidates, isSafeId } from './paths.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
@@ -15,14 +17,21 @@ const SID = '356bef19-b6ff-4428-a37c-12134e4e2bfd';
 const CWD = 'F:\\Cosyee\\spike\\fake-ws';
 
 let tmp: string;
-let prevEnv: string | undefined;
 let sessions: Sessions;
 let dots: DotState;
+const stores = new TestStores();
+
+function newDots(name: string): DotState {
+  // 独立状态各有自己的账号库；同名重开沿用原 state.json 的迁移标记。
+  const store = stores.track(new StateStore(path.join(tmp, name, 'state.json')));
+  void store.accountDb;
+  return new DotState(store);
+}
 
 beforeAll(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sess-'));
-  prevEnv = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = tmp;
+  stubFixtureHome(tmp);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', tmp);
   const dir = path.join(tmp, 'projects', encodeCwd(CWD));
   fs.mkdirSync(path.join(dir, SID, 'subagents'), { recursive: true });
   fs.copyFileSync(path.join(FIX, 'transcript-sample.jsonl'), path.join(dir, `${SID}.jsonl`));
@@ -30,7 +39,7 @@ beforeAll(() => {
   fs.copyFileSync(path.join(FIX, 'subagent-transcript.meta.json'), path.join(dir, SID, 'subagents', 'agent-a49bbf4470cede9cd.meta.json'));
   // 一个没有消息的空会话，应被跳过
   fs.writeFileSync(path.join(dir, '99999999-0000-4000-8000-000000000000.jsonl'), '{"type":"mode","mode":"normal"}\n');
-  dots = new DotState(new StateStore(path.join(tmp, 'state.json')));
+  dots = newDots('shared');
   sessions = new Sessions(dots);
 });
 
@@ -141,13 +150,15 @@ it('未找到的会话写入已有目录后立即可见', async () => {
   }
 });
 
-afterAll(() => {
-  if (prevEnv === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-  else process.env.CLAUDE_CONFIG_DIR = prevEnv;
-  fs.rmSync(tmp, { recursive: true, force: true });
+afterAll(async () => {
+  try { await stores.close(); } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 it('合并 engine-projects 与 Claude 会话', async () => {
+  const previousHome = cosyeeHome();
   const home = path.join(tmp, 'home');
   vi.stubEnv('COSYEE_HOME', home);
   try {
@@ -157,7 +168,7 @@ it('合并 engine-projects 与 Claude 会话', async () => {
     fs.writeFileSync(path.join(dir, id + '.jsonl'), fs.readFileSync(path.join(FIX, 'transcript-sample.jsonl'), 'utf8').replaceAll(SID, id));
     expect((await sessions.list(CWD)).map(row => row.id)).toEqual(expect.arrayContaining([SID, id]));
   } finally {
-    vi.unstubAllEnvs();
+    vi.stubEnv('COSYEE_HOME', previousHome);
   }
 });
 
@@ -722,7 +733,7 @@ describe('detail', () => {
   });
 
   it('hiddenOf 标记的阶段会话：从 list() 排除，get() 摘要带 hidden:true 与 skillOpt', async () => {
-    const withHidden = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-hidden.json'))), {
+    const withHidden = new Sessions(newDots('hidden'), {
       isDeleted: () => false,
       pinKind: () => null,
       hiddenOf: (id) => (id === SID ? { target: 'skill:cosyee:browser', stage: 'struct' } : undefined),
@@ -789,7 +800,7 @@ describe('detail', () => {
 
     const cacheFile = path.join(tmp, 'scan-cache-talk.json');
     const sess = new Sessions(
-      new DotState(new StateStore(path.join(tmp, 'st-talk.json'))),
+      newDots('talk'),
       {
         isDeleted: () => false,
         pinKind: () => null,
@@ -817,7 +828,7 @@ describe('detail', () => {
 
     // 落盘缓存后重载应直接命中 talk: true
     await sess.flushScanCache();
-    const reloaded = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-talk2.json'))), null, cacheFile);
+    const reloaded = new Sessions(newDots('talk2'), null, cacheFile);
     expect((await reloaded.get(bigId, CWD))?.talk).toBe(true);
     expect((await reloaded.get(plainId, CWD))?.talk).toBeUndefined();
   });
@@ -859,9 +870,9 @@ describe('detail', () => {
       };
     };
 
-    const sess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-inc.json'))));
+    const sess = new Sessions(newDots('inc'));
     const freshCheck = async () => {
-      const fresh = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-inc-fresh.json'))));
+      const fresh = new Sessions(newDots('inc-fresh'));
       const [got, expected] = await Promise.all([
         sess.historyVersioned(sid, CWD, null, { turns: 'all' }),
         fresh.historyVersioned(sid, CWD, null, { turns: 'all' }),
@@ -923,7 +934,7 @@ describe('detail', () => {
     expect(rTrunc.entries).toHaveLength(2);
 
     // 5) 单会话超过字节上限时照常返回（不缓存、不报错）
-    const tinySess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-tiny.json'))), null, null, {
+    const tinySess = new Sessions(newDots('tiny'), null, null, {
       pagedHistoryCacheMaxBytes: 1,
     });
     const rTiny = await tinySess.historyVersioned(sid, CWD, null, { turns: 'all' });
@@ -966,7 +977,7 @@ describe('detail', () => {
     });
     fs.writeFileSync(file, [lineU0, lineA0].join('\n') + '\n');
 
-    const sess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-race.json'))));
+    const sess = new Sessions(newDots('race'));
 
     // 拦截第一次 open：在 fh.stat() 捕获旧 size 后的首次 read 处暂停，制造「解析进行中文件又追加」窗口
     let signalFirstRead!: () => void;
@@ -1101,7 +1112,7 @@ describe('detail', () => {
         }),
       );
 
-      const sess = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-long.json'))), null, cacheFile);
+      const sess = new Sessions(newDots('long'), null, cacheFile);
 
       // 正常大文件直接命中 v2 缓存，不重新打开 jsonl
       const v2OpenSpy = vi.spyOn(fs.promises, 'open');
@@ -1146,7 +1157,7 @@ describe('detail', () => {
 
       const openSpy = vi.spyOn(fs.promises, 'open');
       try {
-        const reloaded = new Sessions(new DotState(new StateStore(path.join(tmp, 'st-long2.json'))), null, cacheFile);
+        const reloaded = new Sessions(newDots('long2'), null, cacheFile);
         const reloadedRow = await reloaded.get(longId, CWD);
         expect(reloadedRow?.title).toBe('中间自定义标题');
         expect(openSpy).not.toHaveBeenCalled();

@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { SessionActivity, SessionUsage, SubagentCost } from '@cosyee/shared';
-import { api } from '../core/api';
+import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSummary, SessionUsage, SubagentCost, UsageInfo } from '@cosyee/shared';
+import { api, socket } from '../core/api';
+import { accountStore } from '../core/accounts';
+import { hasOpenLayer } from '../ui/sidebar/useDismiss';
+import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
-import { useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
+import { MainApp, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
+
+// 只挂载主会话列，保留真实的 MainApp → Composer → UsageMeter 和账号快照订阅。
+vi.mock('../ui/layout/AppShell', () => ({ AppShell: ({ main }: { main: ReactNode }) => main }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,6 +64,381 @@ afterEach(() => {
   host.remove();
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe('主会话轮末额度', () => {
+  const now = Date.UTC(2026, 10, 16, 10);
+  const at = now - 60_000;
+  const resetsAt = now + 30 * 60_000;
+  const info = (percent: number): UsageInfo => ({ at, limits: [{ kind: 'session', severity: 'normal', percent, resetsAt }] });
+  const common = {
+    id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
+    showInQuota: true, maxRuns: 12, displayGroupId: null,
+    login: { status: 'loggedIn' as const, checkedAt: at, expiresAt: null, lastLoginAt: at },
+  };
+  const empty = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+  const claude = (percent = 32, status: 'ok' | 'failed' | 'expired' | 'resetPending' = 'ok'): Extract<AccountRow, { family: 'claude' }> => ({
+    ...common, family: 'claude', name: '订阅',
+    quota: { status, checkedAt: at, fetchedAt: at, value: { kind: 'claude', info: info(percent) } },
+  });
+  const codex = { ...common, family: 'codex', authMode: 'chatgpt', quota: empty } satisfies AccountRow;
+  const session: SessionSummary = { id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null };
+  const listeners = new Set<(msg: ServerMsg) => void>();
+  const emit = (...messages: ServerMsg[]) => act(async () => {
+    for (const msg of messages) for (const fn of listeners) fn(msg);
+  });
+  const status = (status: 'running' | 'idle') => emit({ t: 'status', sessionId: session.id, status });
+  const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const ring = () => host.querySelector<HTMLButtonElement>('.cz-usage__btn');
+  const update = (row: AccountRow) => {
+    const baseRevision = accountStore.getSnapshot()!.revision;
+    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [row], removals: [] } });
+  };
+  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}) {
+    vi.setSystemTime(now);
+    localStorage.clear();
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
+    vi.stubGlobal('WebSocket', vi.fn(() => { throw new Error('禁止连接'); }));
+    vi.spyOn(socket, 'acquire').mockReturnValue(() => {});
+    vi.spyOn(socket, 'send').mockImplementation(() => {});
+    vi.spyOn(socket, 'on').mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
+    const state = { installed: true, duplicates: 0, login: null };
+    const snapshot: AccountSnapshot = {
+      revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+      families: { claude: state, agy: state, codex: state, dsh: state, pi: state,
+        codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } },
+    };
+    vi.spyOn(api, 'accountSnapshot').mockResolvedValue(snapshot);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' } });
+      if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
+      if (url.startsWith('/api/sessions?')) return Response.json(overrides ? [
+        { ...session, ...overrides }, { ...session, id: 's2', lastActiveAt: at - 1 },
+      ] : []);
+      if (url === '/api/pins' || url === '/api/deleted') return Response.json([]);
+      if (url.includes('/history?')) return Response.json({ entries: [] });
+      if (url.includes('/activity?')) return Response.json(sampleActivity('mock'));
+      if (url.includes('/subagent-costs?')) return Response.json({ items: [] });
+      if (url === '/api/proxy/status') return Response.json({ readiness: { state: 'off', since: 0 } });
+      if (url === '/api/speech/usage') return Response.json({ anyStopped: false });
+      if (url === '/api/collab/info') return Response.json({ workspace: null });
+      if (url === '/api/evolve/skill-opt/sessions') return Response.json({ sessions: [] });
+      return Response.json(null);
+    }));
+    const usage = vi.spyOn(api, 'usage').mockResolvedValue(null);
+    const rendered = vi.spyOn(meter, 'UsageMeter');
+    await act(async () => root!.render(<MainApp />));
+    await flush();
+    expect(rendered).toHaveBeenCalled();
+    expect(usage).not.toHaveBeenCalled();
+    return { usage, props: () => rendered.mock.calls.at(-1)![0] };
+  }
+  afterEach(() => {
+    act(() => root?.unmount());
+    root = null;
+    listeners.clear();
+    localStorage.clear();
+    const connections = WebSocket;
+    vi.unstubAllGlobals();
+    expect(connections).not.toHaveBeenCalled();
+  });
+
+  it('未显式绑定时使用合法默认订阅；轮末不等旧响应，迟到高值不覆盖新快照', async () => {
+    const { usage, props } = await mount([codex, claude()]);
+    const initial = props().usageTarget;
+    await tick(1500);
+    expect(ring()?.title).toContain('32%');
+    await status('running');
+    expect(props().usageTarget).toBe(initial);
+    expect(ring()?.title).toContain('32%');
+    await act(async () => ring()!.click());
+    expect(usage).not.toHaveBeenCalled();
+    const target = props().usageTarget;
+    expect(target).toBeDefined();
+    await update(claude(43));
+    expect(props().usageTarget).toBe(target);
+    let finish!: (result: UsageInfo) => void;
+    usage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await status('idle');
+    expect(usage.mock.calls).toEqual([[false, 's1', 'default', 'turn', 'claude']]);
+    expect(ring()?.title).toContain('43%');
+    await update(claude(51));
+    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [claude(97)], removals: [] } });
+    expect(ring()?.title).toContain('51%');
+    await act(async () => finish({ ...info(99), at: now - 16 * 60_000 }));
+    expect(ring()?.title).toContain('51%');
+    expect(ring()?.getAttribute('aria-expanded')).toBe('true');
+    expect(usage).toHaveBeenCalledTimes(1);
+  });
+
+  it('Codex ChatGPT 无样本也通知，只有新快照能点亮圆环；旧接口取空、拒绝和过期窗口都不影响展示', async () => {
+    const { usage, props } = await mount([claude(), codex], { engine: 'codex', account: 'default' });
+    await status('running');
+    await status('idle');
+    expect(usage.mock.calls).toEqual([[false, 's1', 'default', 'turn', 'codex']]);
+    expect(ring()).toBeNull();
+    const target = props().usageTarget;
+    await update({ ...codex, quota: { status: 'ok', fetchedAt: at, checkedAt: now, value: {
+      fetchedAt: at, groups: [{ limitId: 'codex', primary: { usedPercent: 46, windowMins: 300, resetsAt },
+        secondary: { usedPercent: 101, windowMins: 10080, resetsAt } }],
+    } } });
+    expect(props().usageTarget).toBe(target);
+    await tick(500);
+    expect(ring()?.title).toContain('46%');
+    await act(async () => ring()!.click());
+    expect(usage).toHaveBeenCalledTimes(1);
+    usage.mockRejectedValueOnce(new Error('mock')).mockResolvedValueOnce(null).mockResolvedValueOnce({ at, limits: [] })
+      .mockResolvedValueOnce({ at, limits: [{ ...info(99).limits[0], resetsAt: now }] });
+    for (let i = 2; i <= 5; i++) {
+      await status('running');
+      await status('idle');
+      await status('idle');
+      expect(usage).toHaveBeenCalledTimes(i);
+      expect(usage).toHaveBeenLastCalledWith(false, 's1', 'default', 'turn', 'codex');
+      expect(ring()?.title).toContain('46%');
+      expect(ring()?.getAttribute('aria-expanded')).toBe('true');
+    }
+  });
+
+  it('同一订阅的采集时间、版本和状态变化不换目标；非 ok、过期及到点样本不显示，但轮末仍通知', async () => {
+    const { usage, props } = await mount([claude()]);
+    usage.mockResolvedValue(info(88));
+    await status('running');
+    await tick(1500);
+    await act(async () => ring()!.click());
+    const target = props().usageTarget;
+    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), claude(96, 'resetPending'),
+      { ...claude(), quota: { ...empty, status: 'unknown' } },
+      { ...claude(), quota: { status: 'ok', fetchedAt: now - 16 * 60_000, checkedAt: now, value: { kind: 'claude', info: info(94) } } },
+      { ...claude(), quota: { status: 'ok', fetchedAt: now, checkedAt: now, value: { kind: 'claude', info: {
+        at: now, limits: [{ ...info(93).limits[0], resetsAt: now }],
+      } } } },
+    ];
+    for (const [i, row] of invalid.entries()) {
+      await status('running');
+      await update(row);
+      expect(props().usageTarget).toBe(target);
+      expect(ring()).toBeNull();
+      expect(await props().load(true)).toBeNull();
+      await status('idle');
+      expect(usage).toHaveBeenCalledTimes(i + 1);
+      expect(ring()).toBeNull();
+    }
+    await update(claude(57));
+    await tick(500);
+    expect(ring()?.title).toContain('57%');
+    expect(ring()?.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('Agy 保留原生采集时间、组名和窗口，点击和轮末均只读快照，重置到点不再显示', async () => {
+    const agy: AccountRow = { ...common, family: 'agy', quota: { status: 'ok', fetchedAt: at + 1, checkedAt: now, value: {
+      at, groups: [{ name: '模拟组', buckets: [
+        { window: '5h', percent: 63, severity: 'normal', resetsAt: now + 3000 },
+        { window: 'weekly', percent: 0, severity: 'normal', resetsAt: null },
+        { window: 'invalid', percent: -1, severity: 'normal', resetsAt },
+      ] }],
+    } } };
+    const { usage, props } = await mount([claude(), agy], { engine: 'agy' });
+    await status('running');
+    await tick(1500);
+    await act(async () => ring()!.click());
+    expect(await props().load(true)).toEqual({ at, limits: [
+      { kind: 'scoped', model: '模拟组 · 5h', percent: 63, severity: 'normal', resetsAt: now + 3000 },
+      { kind: 'scoped', model: '模拟组 · 本周', percent: 0, severity: 'normal', resetsAt: null },
+    ] });
+    await status('idle');
+    expect(ring()?.title).toContain('63%');
+    await tick(1500);
+    expect(ring()).toBeNull();
+    expect(usage).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, AccountRow, Partial<SessionSummary>]>([
+    ['停用', { ...claude(), disabled: true }, {}],
+    ['登录未知', { ...claude(), login: { ...common.login, status: 'unknown' } }, {}],
+    ['已退出', { ...claude(), login: { ...common.login, status: 'loggedOut' } }, {}],
+    ['绑定已移除', claude(), { account: 'default', accountMissing: true }],
+    ['绑定不存在', claude(), { account: 'missing' }],
+    ['Claude API Key', { ...claude(), api: { authType: 'apiKey', origin: null } }, {}],
+    ['Claude Auth Token', { ...claude(), api: { authType: 'authToken', origin: null } }, {}],
+    ['Kiro', { ...claude(), kiro: { method: 'apiKey', proxy: 'ready', credential: 'ok' } }, {}],
+    ['CodeBuddy 关联', { ...claude(), codebuddy: { accountId: 'cb', loggedIn: true } }, {}],
+    ['Codex API Key', { ...codex, authMode: 'apiKey' }, { engine: 'codex' }],
+    ['Codex 未知类型', { ...codex, authMode: null }, { engine: 'codex' }],
+    ['Pi', { ...common, family: 'pi', provider: 'mock', providerName: 'mock', authType: 'oauth', quota: empty }, { engine: 'pi' }],
+    ['Dsh 同名', { ...common, family: 'dsh', origin: null, quota: empty }, {}],
+    ['CodeBuddy 同名', { ...common, family: 'codebuddy', quota: empty, credits: empty }, {}],
+  ])('%s 不读旧接口或误借订阅额度', async (_, row, overrides) => {
+    const { usage, props } = await mount([row], overrides);
+    await status('running');
+    expect(props().running).toBe(true);
+    await status('idle');
+    expect(props().running).toBe(false);
+    expect(await props().load(false)).toBeNull();
+    expect(await props().load(true)).toBeNull();
+    expect(usage).not.toHaveBeenCalled();
+    expect(ring()).toBeNull();
+  });
+
+  it('草稿即使有默认订阅和状态消息，也没有可通知的实际会话', async () => {
+    const { usage, props } = await mount([claude()], null);
+    const subscription = vi.mocked(socket.send).mock.calls.map(([msg]) => msg).find(msg => msg.t === 'subscribe');
+    expect(subscription).toBeDefined();
+    const sessionId = subscription!.sessionId;
+    await emit({ t: 'status', sessionId, status: 'running' });
+    expect(props().running).toBe(true);
+    await emit({ t: 'status', sessionId, status: 'idle' });
+    expect(props().running).toBe(false);
+    expect(usage).not.toHaveBeenCalled();
+  });
+
+  it('切账号、切会话或重新登录后旧回调无效，上一会话的 running 不触发新目标', async () => {
+    const other = { ...claude(49), active: false, id: 'other', isDefault: false };
+    const { usage, props } = await mount([claude(), other]);
+    await status('running');
+    const first = props();
+    await emit({ t: 'account-switch', state: 'done', sessionId: 's1', to: 'other' },
+      { t: 'status', sessionId: 's1', status: 'idle' });
+    expect(props().usageTarget).not.toBe(first.usageTarget);
+    expect(await first.load('turn')).toBeNull();
+    expect(usage).not.toHaveBeenCalled();
+    await status('running');
+    await status('idle');
+    expect(usage.mock.calls).toEqual([[false, 's1', 'other', 'turn', 'claude']]);
+    usage.mockClear();
+    await status('running');
+    const second = props();
+    await update({ ...other, login: { ...common.login, lastLoginAt: now } });
+    expect(props().usageTarget).not.toBe(second.usageTarget);
+    expect(await second.load('turn')).toBeNull();
+    const third = props();
+    await emit({ t: 'session.focus', sessionId: 's2', cwd: session.cwd });
+    await flush();
+    expect(props().usageTarget).not.toBe(third.usageTarget);
+    expect(await third.load('turn')).toBeNull();
+    await emit({ t: 'status', sessionId: 's2', status: 'idle' });
+    expect(usage).not.toHaveBeenCalled();
+    await emit({ t: 'status', sessionId: 's2', status: 'starting' });
+    await emit({ t: 'status', sessionId: 's2', status: 'exited' });
+    expect(usage.mock.calls).toEqual([[false, 's2', 'default', 'turn', 'claude']]);
+  });
+
+  it.each(['换号', '换号再切回', '失去登录再重登'])('运行中%s 后才收到 idle，旧轮不通知，只有下一轮通知一次', async scenario => {
+    const other = { ...claude(49), active: false, id: 'other', isDefault: false };
+    const { usage, props } = await mount([claude(), other]);
+    await status('running');
+    const first = props();
+    expect(first.running).toBe(true);
+    if (scenario === '失去登录再重登') {
+      await update({ ...claude(), login: { ...common.login, status: 'unknown' } });
+      expect(props().running).toBe(true);
+      expect(ring()).toBeNull();
+      await update({ ...claude(), login: { ...common.login, lastLoginAt: now } });
+    } else {
+      await emit({ t: 'account-switch', state: 'done', sessionId: 's1', to: 'other' });
+      expect(props().running).toBe(true);
+      if (scenario === '换号再切回') await emit({ t: 'account-switch', state: 'done', sessionId: 's1', to: 'default' });
+    }
+    expect(props().running).toBe(true);
+    expect(props().usageTarget).not.toBe(first.usageTarget);
+    expect(await first.load('turn')).toBeNull();
+    await status('idle');
+    expect(usage).not.toHaveBeenCalled();
+    await status('running');
+    await status('idle');
+    expect(usage.mock.calls).toEqual([[false, 's1', scenario === '换号' ? 'other' : 'default', 'turn', 'claude']]);
+    expect(api.accountSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('打开的 32% 快照原位变为 57%，换到 49% 的账号不继承弹层', async () => {
+    const other = { ...claude(49), active: false, id: 'other', isDefault: false };
+    const { usage, props } = await mount([claude(), other]);
+    await tick(1500);
+    const initial = props().usageTarget;
+    const button = ring()!;
+    expect(button.title).toContain('32%');
+    button.focus();
+    await act(async () => button.click());
+    const dialog = host.querySelector('.cz-usage__panel');
+    expect(dialog).not.toBeNull();
+    expect(hasOpenLayer()).toBe(true);
+    await update(claude(57));
+    expect(props().usageTarget).toBe(initial);
+    expect(ring()).toBe(button);
+    expect(document.activeElement).toBe(button);
+    expect(button.title).toContain('57%');
+    expect(host.querySelector('.cz-usage__panel')).toBe(dialog);
+    expect(hasOpenLayer()).toBe(true);
+    await emit({ t: 'account-switch', state: 'done', sessionId: 's1', to: 'other' });
+    expect(ring()?.title).toContain('49%');
+    expect(ring()?.getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('.cz-usage__panel')).toBeNull();
+    expect(hasOpenLayer()).toBe(false);
+    expect(usage).not.toHaveBeenCalled();
+  });
+
+  it('关闭或打开时快照失效均立即清环，恢复不自动展开，不等待空闲读取', async () => {
+    const { usage, props } = await mount([claude()]);
+    await tick(1500);
+    const target = props().usageTarget;
+    const invalid: AccountRow[] = [claude(96, 'failed'), claude(96, 'expired'), claude(96, 'resetPending'),
+      { ...claude(), quota: { ...empty, status: 'unknown' } },
+      { ...claude(), quota: { status: 'ok', checkedAt: now, fetchedAt: at, value: { kind: 'claude', info: { at, limits: [] } } } },
+    ];
+    for (const row of invalid) {
+      for (const open of [false, true]) {
+        if (open) await act(async () => ring()!.click());
+        expect(hasOpenLayer()).toBe(open);
+        await update(row);
+        expect(props().usageTarget).toBe(target);
+        expect(ring()).toBeNull();
+        expect(hasOpenLayer()).toBe(false);
+        await update(claude(57));
+        expect(ring()?.title).toContain('57%');
+        expect(ring()?.getAttribute('aria-expanded')).toBe('false');
+        expect(hasOpenLayer()).toBe(false);
+      }
+    }
+    expect(usage).not.toHaveBeenCalled();
+    expect(api.accountSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['TTL', '重置'])('打开期间到达%s边界，由原快照时钟立即撤下圆环和层栈', async boundary => {
+    const deadline = now + 3000;
+    const fetchedAt = boundary === 'TTL' ? deadline - 15 * 60_000 : at;
+    const sample = { at: fetchedAt, limits: [{ ...info(32).limits[0], resetsAt: boundary === '重置' ? deadline : resetsAt }] };
+    const { usage, props } = await mount([{ ...claude(), quota: {
+      status: 'ok', fetchedAt, checkedAt: now, value: { kind: 'claude', info: sample },
+    } }]);
+    const target = props().usageTarget;
+    await tick(2999);
+    await act(async () => ring()!.click());
+    expect(ring()?.title).toContain('32%');
+    expect(hasOpenLayer()).toBe(true);
+    await tick(1);
+    expect(props().usageTarget).toBe(target);
+    expect(ring()).toBeNull();
+    expect(hasOpenLayer()).toBe(false);
+    expect(usage).not.toHaveBeenCalled();
+  });
+
+  it('授权失效后立即拒绝旧目标回调并清环，不将裸回执当作快照', async () => {
+    const { usage, props } = await mount([claude()]);
+    await status('running');
+    await tick(1500);
+    expect(ring()?.title).toContain('32%');
+    const first = props();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({}, { status: 403 }));
+    await act(async () => {
+      await expect(api.bootstrap()).rejects.toThrow('授权已失效');
+      expect(await first.load('turn')).toBeNull();
+    });
+    expect(props().usageTarget).not.toBe(first.usageTarget);
+    expect(ring()).toBeNull();
+    await status('idle');
+    expect(usage).not.toHaveBeenCalled();
+  });
 });
 
 describe('useSessionCostsAndUsage: 首次打开与切换会话均只发一次请求', () => {

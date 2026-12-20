@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PendingPrompt, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
 import { ConversationView, type ConversationViewProps } from './ConversationView';
+import { openSelect } from '../kit/selectTestUtils';
 import { defaultSkillLoader, FlowMetaContext, type FlowMeta } from './flowContext';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -65,6 +66,7 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
   it('最后一轮的额度卡显示已保存的压缩模型并透传立即执行目标', async () => {
     const target = { account: 'backup', model: 'sonnet' };
     const onCompactNow = vi.fn();
+    const onNeedCompactModels = vi.fn();
     const stop: StopInfo = {
       kind: 'rate_limit', state: 'waiting', attempts: 0, reason: 'limit', at: Date.now(),
       retryAt: Date.now() + 60_000, onReset: 'compact', onResetCompact: target,
@@ -73,6 +75,8 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
       turns: [makeTurn('t1'), makeTurn('t2', { status: 'error' })], stop, onCompactNow,
       stopHandoff: {
         onOpen: vi.fn(), onRunNow: vi.fn(), onResetAction: vi.fn(),
+        compactAccounts: [{ account: 'backup', label: '备用' }], onNeedCompactModels,
+        compactModelState: { account: 'backup', status: 'ready' },
         compactChoices: [{ target, label: '备用 · Sonnet' }],
       },
     });
@@ -81,6 +85,10 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
     expect(item.querySelector('[aria-label="压缩模型"]')?.textContent).toBe('备用 · Sonnet');
     await act(async () => item.querySelector<HTMLButtonElement>('.cz-flow__stop-btn--primary')!.click());
     expect(onCompactNow).toHaveBeenCalledWith(target);
+    expect(onNeedCompactModels).not.toHaveBeenCalled();
+    expect(item.querySelector('[aria-label="压缩账号"]')?.textContent).toBe('备用');
+    await openSelect(item.querySelector<HTMLElement>('[aria-label="压缩模型"]')!);
+    expect(onNeedCompactModels.mock.calls).toEqual([['backup']]);
   });
 
   it('最后一轮 done + interrupted stop：显示提示条与重试按钮，且该轮按「已中断」展示（不改原对象）', async () => {

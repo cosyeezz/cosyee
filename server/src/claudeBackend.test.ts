@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { delegateQuota } from './delegate/quota.js';
+import { setClaudeRateLimitListener } from './ledger/collect/claudeSnapshots.js';
+import { setLedgerSink } from './ledger/sink.js';
 import { BackendError } from './delegate/backend.js';
 import { resetProxyRuntimeForTest, setProxyRuntime } from './proxy/runtime.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
@@ -10,6 +15,7 @@ import type { ApiConfig } from './accounts/api-config.js';
 import {
   buildClaudeCompactArgs,
   buildClaudeDelegateArgs,
+  cachedMappedDelegateModels,
   CLAUDE_DELEGATE_DISALLOWED_TOOLS,
   ClaudeBackend,
   claudeNativeCompactWindow,
@@ -350,6 +356,22 @@ describe('Claude 委派的模型映射（Kiro / 配了映射的 API 账号）', 
     expect(mappedDelegateModels({ alias: { opus: { id: 'x-opus', label: '我的 Opus' } } }, null)[0]).toMatchObject({ value: 'opus', displayName: '我的 Opus' });
   });
 
+  it('纯映射与运行缓存一致，无安装依赖，Kiro 指定 fallback 时不再推默认别名', () => {
+    expect(cachedMappedDelegateModels(undefined, true)).toBeNull();
+    expect(cachedMappedDelegateModels({}, false)).toBeNull();
+    const models = mappedDelegateModels(KIRO_MAP, null);
+    const mapped = cachedMappedDelegateModels(KIRO_MAP, true);
+    expect(mapped).toEqual({ models, current: { model: 'sonnet', effort: null }, at: 0 });
+    expect(cachedMappedDelegateModels(KIRO_MAP, false)).toEqual({ models, current: null, at: 0 });
+    expect(cachedMappedDelegateModels({ ...KIRO_MAP, fallback: 'other' }, true)).toEqual({ models, current: null, at: 0 });
+    const backend = new ClaudeBackend({
+      claudePath: null,
+      apiConfigFor: () => ({ baseUrl: '', apiKey: '', authType: 'apiKey', models: KIRO_MAP }),
+    });
+    expect(backend.cachedModels('api')).toEqual(cachedMappedDelegateModels(KIRO_MAP, false));
+    expect(backend.available()).toBe(false);
+  });
+
   it('mapSupportsModel / mapDefaultModel', () => {
     expect(mapSupportsModel(KIRO_MAP, 'sonnet')).toBe(true);
     expect(mapSupportsModel(KIRO_MAP, 'claude-haiku-4.5')).toBe(true);
@@ -646,6 +668,9 @@ process.stdin.on('end', () => {
         return id === 'kiro1' ? KIRO_CLI_LIST : null;
       },
     });
+    expect(b.cachedModels('kiro1')).toEqual(cachedMappedDelegateModels(KIRO_MAP, true));
+    expect(b.cachedModels('default')).toBeNull();
+    expect(calls).toEqual([]);
     const k = await b.models({ cwd: tmp, refresh: true });
     expect(calls).toEqual([['kiro1', true]]);
     expect(k.models.map((m) => [m.value, m.displayName])).toEqual([
@@ -673,11 +698,16 @@ process.stdin.on('end', () => {
   describe('Kiro / API 账号', () => {
     let kiroDir: string;
     let apiDir: string;
+    const kiro: ApiConfig = {
+      baseUrl: 'http://127.0.0.1:1', apiKey: 'test-key', authType: 'apiKey',
+      kiro: { method: 'kiroCli', credentialId: 1, keyId: 1 },
+    };
+    const apiConfigFor = (id: string) => id === 'kiro1' ? { ...kiro, models: KIRO_MAP } : null;
     beforeAll(() => {
       kiroDir = fs.mkdtempSync(path.join(tmp, 'kiro-'));
       apiDir = fs.mkdtempSync(path.join(tmp, 'api-'));
       const base = { baseUrl: 'http://127.0.0.1:1', apiKey: 'test-key', authType: 'apiKey' };
-      fs.writeFileSync(path.join(kiroDir, 'cosyee-api.json'), JSON.stringify({ ...base, models: KIRO_MAP, kiro: { method: 'kiroCli', credentialId: 1, keyId: 1 } }));
+      fs.writeFileSync(path.join(kiroDir, 'cosyee-api.json'), JSON.stringify(kiro));
       fs.writeFileSync(path.join(apiDir, 'cosyee-api.json'), JSON.stringify(base));
     });
     const modelArg = (response: string) => {
@@ -691,6 +721,7 @@ process.stdin.on('end', () => {
       const finished: string[] = [];
       const b = new ClaudeBackend({
         claudePath: fakeBin,
+        apiConfigFor,
         prepareAccount: (id) => ({ id, dir: null, mainDir: kiroDir }),
         finishAccount: (id) => { finished.push(id); },
         accountLabel: () => 'me@example',
@@ -713,7 +744,7 @@ process.stdin.on('end', () => {
     });
 
     it('没指定模型 / 跟随主会话的模型账号没有：传账号默认模型；支持的模型原样传；续接不改', async () => {
-      const b = new ClaudeBackend({ claudePath: fakeBin, prepareAccount: (id) => ({ id, dir: null, mainDir: kiroDir }) });
+      const b = new ClaudeBackend({ claudePath: fakeBin, apiConfigFor, prepareAccount: (id) => ({ id, dir: null, mainDir: kiroDir }) });
       const run = async (extra: Record<string, unknown>) =>
         modelArg((await b.run({ cwd: tmp, prompt: 'ENV_AND_ECHO:x', routeAccountId: 'kiro1', signal: new AbortController().signal, ...extra })).response);
       expect(await run({})).toBe('sonnet');
@@ -792,6 +823,62 @@ process.stdin.on('end', () => {
         ANTHROPIC_API_KEY: 'test-key',
       });
       expect(fs.existsSync(api.settingsFile)).toBe(false);
+    });
+
+    it.each(['run', 'compact'] as const)('%s 在启动前捕获代次，迟到事件只写历史', async method => {
+      const listener = vi.fn(), snapshot = vi.fn();
+      const quota = vi.spyOn(delegateQuota, 'noteClaudeRateLimitEvent').mockReturnValue(null);
+      setClaudeRateLimitListener(listener);
+      setLedgerSink({ record: vi.fn(), snapshot });
+      try {
+        for (const mode of ['当前', '重登', '停用', '启动时未知', '启动读取异常', '无注入']) {
+          let generation: number | undefined = mode === '启动时未知' ? undefined : 1;
+          let started = false;
+          const read = vi.fn(() => {
+            if (!started && mode === '启动读取异常') throw new Error('unavailable');
+            return generation;
+          });
+          const backend = new ClaudeBackend({
+            claudePath: fakeBin,
+            prepareAccount: id => ({ id, dir: null, mainDir: null }),
+            apiConfigFor: () => null,
+            claudeGeneration: mode === '无注入' ? undefined : read,
+            spawn: () => {
+              started = true;
+              if (mode === '重登' || mode.startsWith('启动')) generation = 2;
+              if (mode === '停用') generation = undefined;
+              const child = Object.assign(new EventEmitter(), {
+                stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+              });
+              queueMicrotask(() => {
+                const emit = (value: unknown) => child.stdout.write(JSON.stringify(value) + '\n');
+                emit({ type: 'system', subtype: 'init', session_id: 'test' });
+                emit({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', utilization: 0.25 } });
+                if (method === 'compact') emit({ type: 'system', subtype: 'compact_boundary' });
+                emit({ type: 'result', subtype: 'success', result: 'done' });
+                child.emit('close', 0, null);
+              });
+              return child as never;
+            },
+          });
+          const args = { cwd: tmp, sessionId: 'test', accountId: 'chosen', signal: new AbortController().signal };
+          if (method === 'run') expect((await backend.run({ ...args, prompt: 'test' })).response).toBe('done');
+          else expect((await backend.compact(args)).ok).toBe(true);
+          if (mode !== '无注入') expect(read).toHaveBeenCalledWith('chosen');
+          const live = mode === '当前' || mode === '无注入';
+          expect(listener, mode).toHaveBeenCalledTimes(live ? 1 : 0);
+          expect(quota, mode).toHaveBeenCalledTimes(live ? 1 : 0);
+          expect(snapshot, mode).toHaveBeenCalledTimes(1);
+          expect(snapshot).toHaveBeenCalledWith(expect.objectContaining({ account: 'chosen', percent: 25 }));
+          listener.mockClear();
+          quota.mockClear();
+          snapshot.mockClear();
+        }
+      } finally {
+        quota.mockRestore();
+        setClaudeRateLimitListener(null);
+        setLedgerSink(null);
+      }
     });
 
     it('普通 API 账号不做模型预检（没配的别名是直通）', async () => {

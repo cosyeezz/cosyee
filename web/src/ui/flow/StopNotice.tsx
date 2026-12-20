@@ -1,7 +1,7 @@
 // 出错轮下方的停止提示条：显示自动重试倒计时 / 进行态 / 失败或停止原因。
 // 能交接时（传了 onHandoff + onHandoffNow）用下拉选动作 +「立即执行」，额度等待时还可借其它账号压缩。
 // 选整理到新会话执行时多出「设置」（打开交接设置）；额度等待倒计时时下拉前写「到点后」，到点由服务端按所选执行，不弹框。
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CompactTarget, StopInfo, StopResetAction } from '@cosyee/shared';
 import { formatCountdown } from './format';
 import { Select } from '../kit';
@@ -36,7 +36,10 @@ export interface StopNoticeProps {
   onHandoffNow?: () => Promise<void> | void;
   /** 打开切换账号框（传了才在下拉里出现「切换账号执行」） */
   onSwitchNow?: () => void;
+  compactAccounts?: readonly { account: string; label: string }[];
   compactChoices?: readonly CompactChoice[];
+  compactModelState?: { account: string; status: 'loading' | 'failed' | 'ready' };
+  onNeedCompactModels?: (account: string) => void;
   onCompactNow?: (target: CompactTarget) => void;
   /** 额度等待中改「到点后」的动作；不传时不显示下拉。返回的 Promise 失败时下拉退回原值 */
   onResetAction?: (action: ResetAction, compact?: CompactTarget) => Promise<void> | void;
@@ -53,7 +56,7 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactChoices, onCompactNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
+export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
   const needsTick = now === undefined && stop.state === 'waiting' && stop.retryAt != null;
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -111,18 +114,30 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
   }
 
   // 动作和目标一起预选、一起回退。新 stop 广播到达后，直接以服务端记录为准。
-  const [edit, setEdit] = useState<{ stop: StopInfo; action: ResetAction; target?: CompactTarget }>();
+  const [edit, setEdit] = useState<{ stop: StopInfo; action: ResetAction; target?: CompactTarget; account?: string }>();
+  const intent = useRef<{ stop: StopInfo; account: string }>();
   const local = edit?.stop === stop ? edit : undefined;
   const cur = local?.action ?? (resetPick ? stop.onReset ?? 'retry' : 'retry');
   const target = local ? local.target : stop.onResetCompact;
-  const compactOptions = useMemo(() => compactChoices?.map(c => ({ ...c, value: compactValue(c.target) })) ?? [], [compactChoices]);
+  const accountOptions = useMemo(() => compactAccounts?.map(a => ({ value: a.account, label: a.label })) ?? [], [compactAccounts]);
+  const wanted = local?.account ?? target?.account ?? stop.onResetCompact?.account;
+  const account = accountOptions.find(a => a.value === wanted)?.value ?? accountOptions[0]?.value;
+  const status = compactModelState?.account === account ? compactModelState?.status : undefined;
+  const compactOptions = useMemo(() => compactChoices?.filter(c => c.target.account === account)
+    .map(c => ({ ...c, value: compactValue(c.target) })) ?? [], [account, compactChoices]);
+  const placeholder = status === 'loading' ? '正在加载模型…'
+    : status === 'failed' ? '读取失败，展开重试'
+      : compactOptions.length ? '请选择压缩模型'
+        : status === 'ready' || !account ? '该账号暂无可用模型' : '展开加载模型';
   // 已保存的目标可能尚未加载或已失效，不能静默换成另一个账号。
   const selected = target && compactOptions.find(o => o.target.account === target.account && o.target.model === target.model);
+  const pendingCompact = resetPick && cur === 'compact' && !!local && local.action === 'compact' && !local.target;
   const [saving, setSaving] = useState(false);
   const [runBusy, setRunBusy] = useState(false);
   const [error, setError] = useState(stop.error);
   useEffect(() => setError(stop.error), [stop.error, stop.at, stop.state]);
   const changeAction = async (action: ResetAction, target?: CompactTarget) => {
+    intent.current = undefined;
     if (action === 'compact' && !target) {
       setError('请选择可用的压缩模型');
       return;
@@ -137,16 +152,34 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
     try {
       await (target ? onResetAction(action, target) : onResetAction(action));
     } catch {
-      setEdit(undefined);
+      setEdit(prev => prev?.stop === stop ? undefined : prev);
     } finally {
       setSaving(false);
     }
   };
+  const chooseAccount = (id: string) => {
+    setError(undefined);
+    intent.current = { stop, account: id };
+    setEdit({ stop, action: 'compact', account: id });
+    onNeedCompactModels?.(id);
+  };
+  // 只消费一次显式选择意图。挂载、服务端广播或单独展开模型都不会改写到点动作。
+  useEffect(() => {
+    const pending = intent.current;
+    if (!pending) return;
+    if (!resetPick || pending.stop !== stop || pending.account !== account || local?.account !== account) {
+      intent.current = undefined;
+      return;
+    }
+    if (!compactOptions.length || status === 'loading' || status === 'failed') return;
+    const saved = compactOptions.find(c => c.value === (stop.onResetCompact && compactValue(stop.onResetCompact)));
+    void changeAction('compact', (saved ?? compactOptions[0]!).target);
+  });
   const options = [
     { value: 'retry' as const, label: resetPick ? RESET_ACTION_LABELS.retry : '重试' },
     ...(onSwitchNow ? [{ value: 'switch' as const, label: RESET_ACTION_LABELS.switch }] : []),
     { value: 'handoff' as const, label: RESET_ACTION_LABELS.handoff },
-    ...(resetPick && compactOptions.length ? [{ value: 'compact' as const, label: RESET_ACTION_LABELS.compact }] : []),
+    ...(resetPick && accountOptions.length ? [{ value: 'compact' as const, label: RESET_ACTION_LABELS.compact }] : []),
   ];
   const runNow = async () => {
     if (cur === 'compact') {
@@ -195,9 +228,29 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
             placeholder={RESET_ACTION_LABELS[cur]}
             disabled={runBusy || saving}
             options={options}
-            onValueChange={action => void changeAction(action, action === 'compact' ? compactOptions[0]?.target : undefined)}
+            onValueChange={action => action === 'compact' && account ? chooseAccount(account) : void changeAction(action)}
           />
         </span>
+      )}
+      {resetPick && cur === 'compact' && account && (
+        <span className="cz-flow__stop-reset">
+          <span className="cz-flow__stop-reset-label">压缩账号</span>
+          <Select
+            size="sm"
+            className="cz-flow__stop-select"
+            aria-label="压缩账号"
+            value={account}
+            options={accountOptions}
+            disabled={saving}
+            onValueChange={chooseAccount}
+          />
+        </span>
+      )}
+      {pick && cur === 'compact' && pendingCompact && (
+        <span className="cz-flow__stop-sub" role="status">选择模型后生效，当前仍按原设置执行</span>
+      )}
+      {pick && cur === 'compact' && status === 'failed' && (
+        <span className="cz-flow__stop-sub" role="status">读取失败，展开重试</span>
       )}
       {pick && cur === 'compact' && (
         <span className="cz-flow__stop-reset">
@@ -207,9 +260,10 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
             className="cz-flow__stop-select"
             aria-label="压缩模型"
             value={selected?.value ?? ''}
-            placeholder={compactOptions.length ? '请选择压缩模型' : '暂无可用模型'}
-            disabled={saving || !compactOptions.length}
-            options={compactOptions}
+            placeholder={placeholder}
+            disabled={saving || !account || (!compactOptions.length && !onNeedCompactModels)}
+            onOpenChange={open => { if (open && account && status !== 'loading') onNeedCompactModels?.(account); }}
+            options={compactOptions.length ? compactOptions : [{ value: 'status', label: placeholder, disabled: true }]}
             onValueChange={value => void changeAction('compact', compactOptions.find(o => o.value === value)?.target)}
           />
         </span>

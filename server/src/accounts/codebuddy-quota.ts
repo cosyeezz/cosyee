@@ -16,6 +16,14 @@ export const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 
 type Store = Record<string, CodeBuddyQuotaObserved[]>;
 
+/** 文件没有可信身份，不能独立证明归属。重开及换代均以当前 SQL 行的模型观测为准。 */
+export function currentModelQuota(value: unknown, now: number): CodeBuddyQuotaObserved[] {
+  if (!Array.isArray(value)) return [];
+  return value.map(q => q && typeof q === 'object' ? parseObserved(q, now) : null)
+    .filter((q): q is CodeBuddyQuotaObserved => !!q && q.at <= now)
+    .sort((a, b) => b.at - a.at);
+}
+
 /** 读持久化文件；格式不对、过期（resetAt<=now）的丢弃 */
 export function loadQuotaFile(file: string, now: number): Map<string, Map<string, CodeBuddyQuotaObserved>> {
   const out = new Map<string, Map<string, CodeBuddyQuotaObserved>>();

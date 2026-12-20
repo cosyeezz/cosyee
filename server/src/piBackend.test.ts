@@ -10,6 +10,10 @@ import {
   type PiAccountRef, type PiAccountSource,
 } from './delegate/piBackend.js';
 import type { PiInfo } from './delegate/pi.js';
+import { PiAccounts } from './accounts/pi.js';
+import { accountUseCount } from './accounts/account-purge.js';
+import { StateStore } from './workspaces.js';
+import * as proxy from './proxy/runtime.js';
 import { PiRpcProcess } from './delegate/piRpc.js';
 
 type Obj = Record<string, any>;
@@ -28,6 +32,7 @@ function fakePi(handler: (cmd: Obj, send: (o: Obj) => void, proc: any) => void) 
       if (ee.exitCode !== null) return;
       ee.exitCode = code;
       ee.emit('exit', code, null);
+      if (!ee.delayClose) ee.emit('close', code, null);
     };
     const send = (o: Obj) => {
       if (ee.exitCode === null) ee.stdout.write(`${JSON.stringify(o)}\n`);
@@ -192,6 +197,274 @@ describe('思考强度与模型列表', () => {
     expect(rw).not.toContain('--model');
     expect(rw).not.toContain('--thinking');
     expect(rw).not.toContain('--offline');
+  });
+});
+
+describe('PiBackend SQL 执行资格', () => {
+  const sid = '11111111-2222-3333-4444-555555555555';
+  const key = { family: 'pi' as const, id: 'pdisabled' };
+  let store: StateStore;
+  let source: PiAccounts;
+  beforeEach(async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    await store.load();
+    source = new PiAccounts({ store, resolvePi: () => INFO, accountsRoot: () => path.join(tmp, 'pi-accounts') });
+    for (const id of ['pactive', key.id]) {
+      const dir = path.join(tmp, id);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ prov: { type: 'api_key', key: 'mock-' + id } }));
+      store.accountDb.write([{ op: 'add', family: 'pi', account: {
+        id, dir, label: '', provider: 'prov', authType: 'apiKey', createdAt: Date.now(),
+      } }]);
+    }
+    store.accountDb.write([{ op: 'active', family: 'pi', id: 'pactive' }]);
+  });
+  afterEach(() => {
+    source.dispose();
+    vi.restoreAllMocks();
+    store.closeAccounts();
+  });
+
+  function disable(disabled = true) {
+    store.accountDb.write([{ op: 'patch', key, patch: { disabled } }]);
+  }
+
+  it.each(['accountId', 'routeAccountId'])('停用账号 %s 不得启动或回落', async field => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, spawn: f.spawn, kill: f.kill });
+    disable();
+    expect(source.loggedIn(key.id)).toBe(true);
+    await expect(be.run(runOpts({ [field]: key.id }))).rejects.toThrow(/账号/);
+    expect(be.accountAvailability(key.id).ok).toBe(false);
+    await expect(be.models({ cwd: tmp, accountId: key.id })).rejects.toThrow(/账号/);
+    expect((await be.compact({ cwd: tmp, sessionId: sid, accountId: key.id, signal: new AbortController().signal })).ok).toBe(false);
+    expect(f.spawned).toHaveLength(0);
+    expect((await be.run(runOpts())).accountId).toBe('pactive');
+  });
+
+  function waitForProxy(wait: () => Promise<void>) {
+    vi.spyOn(proxy, 'proxyPending').mockReturnValueOnce(true);
+    vi.spyOn(proxy, 'waitProxyReady').mockImplementationOnce(wait);
+  }
+
+  function cycle() {
+    disable();
+    disable(false);
+  }
+
+  const resume = () => runOpts({ sessionId: sid, accountId: key.id });
+  const compact = () => ({ cwd: tmp, sessionId: sid, accountId: key.id, signal: new AbortController().signal });
+  const uses = () => accountUseCount(store.accountDb, key, 'operation');
+
+  it('新会话拒绝冲突选择；续聊坚持原绑定，账号失效或换代均不得改用其他路线', async () => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    await expect(be.run(runOpts({ accountId: key.id, routeAccountId: 'pactive' }))).rejects.toThrow(/冲突/);
+    await expect(be.run(runOpts({ accountId: 'pactive', routeAccountId: '' }))).rejects.toThrow(/冲突/);
+    await expect(be.run(runOpts({ accountId: '', routeAccountId: 'pactive' }))).rejects.toThrow(/移除/);
+    await expect(be.run(runOpts({ sessionId: sid }))).rejects.toThrow(/缺少账号绑定/);
+    await expect(be.run(runOpts({ sessionId: sid, routeAccountId: 'pactive' }))).rejects.toThrow(/缺少账号绑定/);
+    expect(f.spawned).toHaveLength(0);
+    expect((await be.run({ ...resume(), routeAccountId: 'pactive' })).accountId).toBe(key.id);
+    await expect(be.run({ ...resume(), accountId: 'pactive' })).rejects.toThrow(/变化/);
+    disable();
+    await expect(be.run(runOpts({ sessionId: sid, routeAccountId: 'pactive' }))).rejects.toThrow(/账号/);
+    disable(false);
+    await expect(be.run(resume())).rejects.toThrow(/变化/);
+    expect((await be.compact(compact())).ok).toBe(false);
+    expect(f.spawned).toHaveLength(1);
+  });
+
+  it('未绑定只选启用的默认项，指定账号失效不能跳到另一目录', async () => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    const activeKey = { family: 'pi' as const, id: 'pactive' };
+    store.accountDb.write([{ op: 'active', family: 'pi', id: null },
+      { op: 'patch', key: activeKey, patch: { disabled: true } }]);
+    const read = vi.spyOn(fs, 'readFileSync');
+    try {
+      expect((await be.run(runOpts())).accountId).toBe(key.id);
+      expect(read.mock.calls.some(([p]) => String(p).startsWith(path.join(tmp, 'pactive')))).toBe(false);
+    } finally { read.mockRestore(); }
+    store.accountDb.write([{ op: 'patch', key: activeKey, patch: { disabled: false } },
+      { op: 'active', family: 'pi', id: key.id }]);
+    fs.rmSync(path.join(tmp, key.id, 'auth.json'));
+    await expect(be.run(runOpts())).rejects.toThrow();
+    expect(f.spawned).toHaveLength(2);
+  });
+
+  it('同一会话不能抢占正在执行的任务或另起压缩进程', async () => {
+    const turn = scriptedTurn();
+    let finish!: () => void;
+    const f = fakePi((cmd, send) => {
+      if (cmd.type === 'prompt') finish = () => turn(cmd, send);
+      else turn(cmd, send);
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    const pending = be.run(resume());
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    try {
+      expect((await be.compact(compact())).ok).toBe(false);
+      await expect(be.run(resume())).rejects.toThrow(/仍在执行/);
+      expect(f.kill).not.toHaveBeenCalled();
+      expect(f.spawned).toHaveLength(1);
+      expect(uses()).toBe(1);
+    } finally { finish(); }
+    expect((await pending).response).toContain('hello');
+    expect(uses()).toBe(0);
+  });
+
+  it('模型等待期间停用再启用，禁止回退旧模型或启动委派', async () => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    waitForProxy(async () => { cycle(); });
+    await expect(be.run(runOpts({ routeAccountId: key.id }))).rejects.toThrow(/失效/);
+    expect(f.spawned).toHaveLength(0);
+    expect(uses()).toBe(0);
+    expect(be.cachedModels(key.id)).toBeNull();
+  });
+
+  it('模型缓存及在途强刷只属于原代次，迟到结果不能覆盖新缓存', async () => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    const opts = { cwd: tmp, accountId: key.id };
+    const old = await be.models(opts);
+    expect(be.cachedModels(key.id)).toBe(old);
+    let resumeLoad!: () => void;
+    waitForProxy(() => new Promise<void>(r => { resumeLoad = r; }));
+    const pending = be.models({ ...opts, refresh: true });
+    expect(uses()).toBe(1);
+    disable();
+    expect(be.cachedModels(key.id)).toBeNull();
+    disable(false);
+    expect(be.cachedModels(key.id)).toBeNull();
+    const fresh = await be.models(opts);
+    expect(fresh).not.toBe(old);
+    resumeLoad();
+    await expect(pending).rejects.toThrow(/失效/);
+    expect(be.cachedModels(key.id)).toBe(fresh);
+    expect(f.spawned).toHaveLength(2);
+    expect(uses()).toBe(0);
+  });
+
+  it('旧账号缺少登记哈希时，同路径换身份也不能沿用在途模型或缓存', async () => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    const opts = { cwd: tmp, accountId: key.id };
+    await be.models(opts);
+    waitForProxy(async () => {
+      const dir = path.join(tmp, key.id);
+      fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ prov: { type: 'api_key', key: 'mock-replaced' } }));
+    });
+    await expect(be.models({ ...opts, refresh: true })).rejects.toThrow(/失效/);
+    expect(be.cachedModels(key.id)).toBeNull();
+    expect(f.spawned).toHaveLength(1);
+    expect(uses()).toBe(0);
+  });
+
+  it('模型进程回包时换代，拒绝写入缓存，真实 close 前仍占用目录', async () => {
+    const turn = scriptedTurn();
+    const f = fakePi((cmd, send, proc) => {
+      proc.delayClose = true;
+      if (cmd.type === 'get_state') cycle();
+      turn(cmd, send);
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    await expect(be.models({ cwd: tmp, accountId: key.id })).rejects.toThrow(/失效/);
+    expect(be.cachedModels(key.id)).toBeNull();
+    expect(source.running(key.id)).toBe(0);
+    expect(uses()).toBe(1);
+    f.spawned[0]!.proc.emit('close', 1, null);
+    await vi.waitFor(() => expect(uses()).toBe(0));
+  });
+
+  it('续聊等待时原址重登，旧请求不会启动，旧会话也不能沿用新凭据', async () => {
+    const id = 'prelogin';
+    const dir = path.join(tmp, id);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ anthropic: { type: 'api_key', key: 'mock-before' } }));
+    store.accountDb.write([{ op: 'add', family: 'pi', account: {
+      id, dir, label: '', provider: 'anthropic', authType: 'apiKey', createdAt: Date.now(),
+    } }]);
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    const opts = { ...resume(), accountId: id };
+    expect((await be.run(opts)).accountId).toBe(id);
+    expect(source.accountFor(id)?.generation).toBe(1);
+    const pending = be.run(opts);
+    const login = source.startLogin({ method: 'apiKey', accountId: id, apiKey: 'mock-after' });
+    await expect(pending).rejects.toThrow(/失效/);
+    await vi.waitFor(() => expect(source.getLogin(login.loginId).status).toBe('done'));
+    expect(source.accountFor(id)).toMatchObject({ id, dir, generation: 2 });
+    await expect(be.run(opts)).rejects.toThrow(/变化/);
+    expect(f.spawned).toHaveLength(1);
+    expect(accountUseCount(store.accountDb, { family: 'pi', id })).toBe(0);
+  });
+
+  it('续聊与压缩等待后换代，均不启动 RPC', async () => {
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    const run = be.run(resume());
+    cycle();
+    await expect(run).rejects.toThrow(/失效/);
+    const pending = be.compact(compact());
+    cycle();
+    expect((await pending).ok).toBe(false);
+    expect(f.spawned).toHaveLength(0);
+    expect(uses()).toBe(0);
+  });
+
+  it.each(['prompt', 'compact'])('%s 投递前再次检查账号', async command => {
+    const turn = scriptedTurn();
+    const sent: string[] = [];
+    const f = fakePi((cmd, send) => {
+      sent.push(cmd.type);
+      if (command === 'compact' && cmd.type === 'get_state') cycle();
+      turn(cmd, send);
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    if (command === 'prompt') await expect(be.run({ ...resume(), onSession: cycle })).rejects.toThrow(/失效/);
+    else expect((await be.compact(compact())).ok).toBe(false);
+    expect(sent).toEqual(['get_state']);
+    expect(uses()).toBe(0);
+  });
+
+  it.each([false, true])('已投递任务不中断，换代后不回写认证，close 才释放占用（失败=%s）', async fail => {
+    const turn = scriptedTurn(fail ? { promptError: 'HTTP 401 invalid x-api-key' } : {});
+    const authOk = vi.spyOn(source, 'noteAuthOk');
+    const authError = vi.spyOn(source, 'noteAuthError');
+    const f = fakePi((cmd, send, proc) => {
+      if (cmd.type === 'prompt') {
+        proc.delayClose = true;
+        cycle();
+      }
+      turn(cmd, send);
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    if (fail) await expect(be.run(resume())).rejects.toThrow(/未登录/);
+    else expect((await be.run(resume())).response).toContain('hello');
+    expect(authOk).not.toHaveBeenCalled();
+    expect(authError).not.toHaveBeenCalled();
+    expect(f.spawned[0]!.proc.exitCode).toBe(1);
+    expect(source.running(key.id)).toBe(1);
+    expect(uses()).toBe(1);
+    const other = new PiAccounts({ store, resolvePi: () => INFO });
+    try { await expect(other.remove(key.id)).rejects.toMatchObject({ status: 409 }); }
+    finally { other.dispose(); }
+    f.spawned[0]!.proc.emit('close', 1, null);
+    await vi.waitFor(() => expect(uses()).toBe(0));
+    expect(source.running(key.id)).toBe(0);
+  });
+
+  it('启动抛错时续聊、压缩和模型请求都不泄漏占用', async () => {
+    const f = fakePi(scriptedTurn());
+    f.spawn.mockImplementation(() => { throw new Error('mock spawn'); });
+    const be = new PiBackend({ resolve: () => INFO, accounts: source, ...f });
+    await expect(be.run(resume())).rejects.toThrow(/mock spawn/);
+    expect((await be.compact(compact())).ok).toBe(false);
+    await expect(be.models({ cwd: tmp, accountId: key.id })).rejects.toThrow(/mock spawn/);
+    expect(uses()).toBe(0);
+    expect(source.running(key.id)).toBe(0);
   });
 });
 

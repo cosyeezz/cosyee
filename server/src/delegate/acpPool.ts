@@ -19,6 +19,8 @@ import { BROWSER_CALLER_ENV, newProcessCaller, releaseBrowserCallerId } from '..
 
 export interface AcpAccountRef {
   id: string;
+  /** 创建进程时的账号代次，旧进程的事件不能归到重登后的账号。 */
+  generation?: number;
   /** 账号数据目录；null 表示 CLI 自己的默认目录 */
   dir: string | null;
   label?: string;
@@ -346,6 +348,11 @@ export interface AcpModelsOptions {
 }
 
 export interface AcpPoolBaseOptions {
+  captureAccount?(id: string): () => boolean;
+  /** 当前可执行账号的代次。注入后读不到有效代次即拒绝。 */
+  executionGeneration?(id: string): number | undefined;
+  /** 启动进程时记录的账号代次，仅供内存模型投影比对。 */
+  modelGeneration?(id: string): number | undefined;
   spawn?: typeof nodeSpawn;
   kill?: (pid: number) => void;
   now?: () => number;
@@ -414,6 +421,7 @@ interface Lease {
 }
 
 interface Waiter {
+  account: AcpAccountRef;
   sessionId?: string;
   signal: AbortSignal;
   resolve: (lease: Lease) => void;
@@ -438,7 +446,8 @@ interface Ctx {
   requestTimeoutMs: number;
   /** initialize 的超时（冷启动可能很慢） */
   initTimeoutMs: number;
-  /** 进程不再可用时通知池移除 */
+  onUnavailable: () => void;
+  /** 真实关闭后移除，和并发名额分开。 */
   onGone: (p: AcpProc) => void;
   /** 进程 initialize 完成时回调 */
   onReady?: (p: AcpProc) => void;
@@ -502,6 +511,8 @@ class AcpProc {
   /** 进程级浏览器调用方标识（注入进程环境 COSYEE_BROWSER_CALLER；进程退出时释放） */
   readonly browserCaller = newProcessCaller();
   private exited = false;
+  private ended = false;
+  private closed = false;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
   private readonly splitter = new LineSplitter();
@@ -517,6 +528,8 @@ class AcpProc {
     readonly generation: number,
     private readonly ctx: Ctx,
     readonly variant = '',
+    readonly accountCurrent: () => boolean = () => true,
+    readonly accountGeneration?: number,
   ) {
     const { flavor } = ctx;
     this.notLoggedInMsg = flavor.notLoggedInMessage(account);
@@ -556,15 +569,24 @@ class AcpProc {
       this.shutdown(new Error(this.notLoggedInMsg));
     });
     proc.stdin?.on('error', () => { /* 进程已退出的 EPIPE，由 close 处理 */ });
-    proc.on('error', (err) => {
-      this.exited = true;
-      this.shutdown(new Error(`无法启动委派进程: ${err.message}`), { unexpected: true });
+    let spawned = proc.pid !== undefined;
+    proc.once('spawn', () => { spawned = true; });
+    proc.once('exit', () => { this.ended = true; this.draining = true; });
+    proc.on('error', (err: NodeJS.ErrnoException) => {
+      if (this.closed) return;
+      if (!spawned && proc.pid === undefined) this.exited = true;
+      const missing = err.code === 'ENOENT' || err.message === 'ENOENT';
+      const message = missing ? '无法启动委派进程: ENOENT' : this.exited ? '无法启动委派进程' : '委派进程异常';
+      this.shutdown(new Error(message), { unexpected: true });
+      this.finishClose();
     });
-    proc.on('close', (code) => {
+    proc.once('close', (code) => {
+      if (this.closed) return;
       this.exited = true;
       for (const l of this.splitter.flush()) this.onLine(l);
       const tail = redactSecrets(this.stderrTail.trim());
       this.shutdown(new Error(`委派进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`), { unexpected: true });
+      this.finishClose();
     });
     const initParams = flavor.initializeParams?.() ?? {
       protocolVersion: 1,
@@ -591,8 +613,26 @@ class AcpProc {
     this.ready.catch(() => {});
   }
 
+  /** 失效进程不再接单。等选取结束后再关空闲进程，避免同步 close 重入排队。 */
+  checkAccount(): boolean {
+    if (this.accountCurrent()) return true;
+    if (!this.dead && !this.draining) {
+      this.draining = true;
+      queueMicrotask(() => {
+        if (!this.dead && !this.busy && this.slots === 0) this.shutdown(new Error('账号已失效'));
+      });
+    }
+    return false;
+  }
+
   get pid(): number | undefined {
-    return this.proc.pid;
+    return this.ended || this.exited ? undefined : this.proc.pid;
+  }
+
+  private finishClose(): void {
+    if (!this.exited || this.closed) return;
+    this.closed = true;
+    this.ctx.onGone(this);
   }
 
   get busy(): boolean {
@@ -627,6 +667,9 @@ class AcpProc {
   request(method: string, params: Json, timeoutMs = this.ctx.requestTimeoutMs, signal?: AbortSignal): Promise<Json> {
     if (this.dead) return Promise.reject(this.deathError ?? new Error('委派进程已退出'));
     if (signal?.aborted) return Promise.reject(cancelled());
+    if (method !== 'session/close' && method !== 'session/cancel' && !this.checkAccount()) {
+      return Promise.reject(new Error('账号已失效'));
+    }
     const id = this.nextId++;
     return new Promise<Json>((resolve, reject) => {
       const onAbort = () => {
@@ -796,7 +839,7 @@ class AcpProc {
     this.dead = true;
     this.unexpectedExit = !!opts.unexpected;
     this.deathError = err;
-    this.ctx.onGone(this);
+    this.ctx.onUnavailable();
     releaseBrowserCallerId(this.browserCaller); // 进程没了，它开的浏览器标签页和会话一并关掉
     for (const [, p] of this.pending) {
       if (p.timer) clearTimeout(p.timer);
@@ -804,9 +847,9 @@ class AcpProc {
     }
     this.pending.clear();
     this.updateSubs.clear();
-    if (!this.exited && this.proc.pid) {
+    if (this.pid) {
       try {
-        (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.proc.pid);
+        (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.pid);
       } catch { /* ignore */ }
     }
   }
@@ -855,16 +898,28 @@ export class AcpPool {
   private readonly modelsRetryMs: number;
   private readonly maxPromptsPerProc: number;
   private readonly maxProcsPerCwd: number;
+  private readonly captureAccount?: AcpPoolOptions['captureAccount'];
+  private readonly executionGeneration?: AcpPoolOptions['executionGeneration'];
   private readonly onProcReady?: (accountId: string, pid: number) => void;
   private readonly onRunFinished?: (accountId: string) => void;
-  /** (binPath + accountId) → 最近一次会话报告的可用模型（账号级，与工作区无关） */
-  private readonly modelCache = new Map<string, AcpCachedModels>();
+  private readonly modelGeneration?: AcpPoolOptions['modelGeneration'];
+  /** 账号 → binPath → 会话报告的模型。运行和展示使用同一份缓存。 */
+  private readonly modelCache = new Map<string, Map<string, {
+    current: () => boolean;
+    accountGeneration: number | undefined;
+    poolGeneration: number;
+    models?: AcpCachedModels;
+  }>>();
   /** sessionId -> 最近一次发 session/cancel 的时间，用于 flavor.cancelSettleMs */
   private readonly cancelledAt = new Map<string, number>();
   /** 进程代际：CLI 升级后递增，旧代进程不再复用并在当前任务结束后自动回收 */
   private generation = 0;
+  private disposed = false;
 
   constructor(opts: AcpPoolOptions) {
+    this.captureAccount = opts.captureAccount;
+    this.executionGeneration = opts.executionGeneration;
+    this.modelGeneration = opts.modelGeneration;
     this.flavor = opts.flavor;
     this.spawn = opts.spawn ?? nodeSpawn;
     this.kill = opts.kill ?? killTree;
@@ -920,8 +975,8 @@ export class AcpPool {
     return this.flavor.sessionModels ? this.flavor.sessionModels(res) : res.models;
   }
 
-  private modelKeyOf(binPath: string, accountId: string): string {
-    return binPath + '\0' + accountId;
+  private modelKeyOf(binPath: string, accountId: string) {
+    return { binPath, accountId };
   }
 
   private getBucket(key: string, accountId: string, cwdKey: string): CwdPool {
@@ -948,7 +1003,60 @@ export class AcpPool {
     if (!anyProcs) this.stopTimer();
   }
 
+  private matchesTarget(proc: AcpProc, account: AcpAccountRef): boolean {
+    return !this.executionGeneration || (proc.account.id === account.id &&
+      proc.account.generation === account.generation && proc.account.dir === account.dir);
+  }
+
+  /** 首次选择时复制目标，等待和重试只能复核，不能重新认领同名账号。 */
+  private pinAccount(account: AcpAccountRef): AcpAccountRef {
+    if (!this.executionGeneration) return account;
+    let generation: number | undefined;
+    try { generation = this.executionGeneration(account.id); } catch { throw new Error('账号已失效'); }
+    if (!generation || !Number.isSafeInteger(generation) || generation < 1 ||
+        (account.generation !== undefined && generation !== account.generation)) throw new Error('账号已失效');
+    return { ...account, generation };
+  }
+
+  private capture(account: AcpAccountRef, binPath: string): () => boolean {
+    const { id } = account;
+    if (!this.captureAccount && !this.executionGeneration) return () => true;
+    let check: (() => boolean) | undefined;
+    try { check = this.captureAccount?.(id); } catch { throw new Error('账号已失效'); }
+    // 一次失配即永久作废，避免旧进程或缓存随重新登录恢复有效。
+    let valid = true;
+    const current = () => {
+      if (this.disposed) return false;
+      if (valid) {
+        try {
+          valid = (!this.executionGeneration || this.executionGeneration(id) === account.generation) &&
+            (!this.captureAccount || check?.() === true);
+        } catch { valid = false; }
+        // 旧进程迟到的失效检查不能清掉同路径新进程的缓存。
+        if (!valid && this.modelCache.get(id)?.get(binPath)?.current === current) {
+          this.deleteCachedModels(id, binPath);
+        }
+      }
+      return valid && !this.disposed;
+    };
+    if (!current()) throw new Error('账号已失效');
+    return current;
+  }
+
   private spawnProc(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef, variant = ''): AcpProc {
+    let current: () => boolean;
+    let accountGeneration: number | undefined;
+    try {
+      if (this.disposed) throw new Error('已关闭');
+      current = this.capture(account, binPath);
+      try { accountGeneration = this.modelGeneration?.(account.id); }
+      catch { /* 代次未知，不能用于公开视图 */ }
+      if (this.disposed) throw new Error('已关闭');
+      if (this.modelGeneration && !current()) throw new Error('账号已失效');
+    } catch (e) {
+      this.maybeCleanBucket(key);
+      throw e;
+    }
     const p = new AcpProc(key, binPath, cwd, account, this.generation, {
       flavor: this.flavor,
       spawn: this.spawn,
@@ -957,22 +1065,41 @@ export class AcpPool {
       now: this.now,
       requestTimeoutMs: this.requestTimeoutMs,
       initTimeoutMs: this.initTimeoutMs,
+      onUnavailable: () => this.drainWaiters(key, binPath, cwd, variant),
       onGone: (gone) => {
+        const entry = this.modelCache.get(account.id)?.get(binPath);
+        if (entry?.current === current && !entry.models) this.deleteCachedModels(account.id, binPath);
         const idx = bucket.procs.indexOf(gone);
         if (idx >= 0) bucket.procs.splice(idx, 1);
-        this.drainWaiters(key, binPath, cwd, account, variant);
         this.maybeCleanBucket(key);
       },
       onReady: (readyProc) => {
-        if (readyProc.pid) this.onProcReady?.(account.id, readyProc.pid);
+        if (readyProc.pid && readyProc.checkAccount() && ((!this.captureAccount && !this.executionGeneration) || !readyProc.draining)) {
+          this.onProcReady?.(account.id, readyProc.pid);
+        }
       },
-    }, variant);
+    }, variant, current, accountGeneration);
     bucket.procs.push(p);
+    if (this.disposed) {
+      // spawn 回调重入关停时，空桶可能已移除。仍须保留真实占用直到 close。
+      this.buckets.set(key, bucket);
+      const err = new Error('已关闭');
+      p.shutdown(err);
+      throw err;
+    }
+    // 第二条路径还在启动、尚未报告模型时，第一条路径也已不再唯一。
+    if (this.modelGeneration) {
+      const bins = this.modelBins(account.id);
+      const prior = bins.get(binPath);
+      if (!prior?.models || prior.accountGeneration !== accountGeneration) {
+        bins.set(binPath, { current, accountGeneration, poolGeneration: p.generation });
+      }
+    }
     this.startTimer();
     return p;
   }
 
-  private makeLease(proc: AcpProc, key: string, binPath: string, cwd: string, account: AcpAccountRef): Lease {
+  private makeLease(proc: AcpProc, key: string, binPath: string, cwd: string): Lease {
     const variant = proc.variant;
     let released = false;
     return {
@@ -981,10 +1108,10 @@ export class AcpPool {
         if (released) return;
         released = true;
         proc.slots = Math.max(0, proc.slots - 1);
-        if ((proc.draining || proc.generation !== this.generation) && proc.slots === 0 && !proc.dead) {
+        if ((proc.draining || proc.generation !== this.generation || !proc.checkAccount()) && proc.slots === 0 && !proc.dead) {
           proc.shutdown(new Error('委派进程排空完成，已终止'));
         } else {
-          this.drainWaiters(key, binPath, cwd, account, variant);
+          this.drainWaiters(key, binPath, cwd, variant);
         }
       },
     };
@@ -992,6 +1119,12 @@ export class AcpPool {
 
   /** 尝试同步占一个并发槽位；没有空位且已达进程上限返回 null */
   private tryAcquire(key: string, bucket: CwdPool, binPath: string, cwd: string, account: AcpAccountRef, sessionId?: string, variant = ''): Lease | null {
+    this.pinAccount(account);
+    for (const p of bucket.procs) {
+      if (!p.dead && !p.draining && p.checkAccount() && !this.matchesTarget(p, account)) {
+        throw new Error('账号已失效');
+      }
+    }
     const retired = (p: AcpProc) => p.draining || p.generation !== this.generation;
     let owner: AcpProc | undefined;
     if (sessionId) {
@@ -1002,8 +1135,9 @@ export class AcpPool {
         }
         if (!retired(owner) && owner.slots < this.maxPromptsPerProc) {
           owner.slots++;
-          return this.makeLease(owner, key, binPath, cwd, account);
+          return this.makeLease(owner, key, binPath, cwd);
         }
+        if (!owner.accountCurrent()) owner = undefined;
       }
     }
 
@@ -1018,7 +1152,7 @@ export class AcpPool {
         owner.request('session/close', { sessionId }).catch(() => {});
       }
       best.slots++;
-      return this.makeLease(best, key, binPath, cwd, account);
+      return this.makeLease(best, key, binPath, cwd);
     }
 
     const activeProcs = bucket.procs.filter((p) => !p.dead && !retired(p)).length;
@@ -1029,13 +1163,13 @@ export class AcpPool {
         owner.request('session/close', { sessionId }).catch(() => {});
       }
       p.slots++;
-      return this.makeLease(p, key, binPath, cwd, account);
+      return this.makeLease(p, key, binPath, cwd);
     }
 
     return null;
   }
 
-  private drainWaiters(key: string, binPath: string, cwd: string, account: AcpAccountRef, variant = ''): void {
+  private drainWaiters(key: string, binPath: string, cwd: string, variant = ''): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
     if (bucket.waiters.length && proxyPending()) {
@@ -1043,7 +1177,7 @@ export class AcpPool {
       bucket.waitingForProxy = true;
       void waitProxyReady().then(() => {
         bucket.waitingForProxy = false;
-        if (this.buckets.get(key) === bucket) this.drainWaiters(key, binPath, cwd, account, variant);
+        if (this.buckets.get(key) === bucket) this.drainWaiters(key, binPath, cwd, variant);
       }, error => {
         bucket.waitingForProxy = false;
         for (const w of bucket.waiters.splice(0)) {
@@ -1062,7 +1196,7 @@ export class AcpPool {
       }
       let lease: Lease | null;
       try {
-        lease = this.tryAcquire(key, bucket, binPath, cwd, account, w.sessionId, variant);
+        lease = this.tryAcquire(key, bucket, binPath, cwd, w.account, w.sessionId, variant);
       } catch (e) {
         bucket.waiters.shift();
         w.signal.removeEventListener('abort', w.onAbort);
@@ -1093,6 +1227,7 @@ export class AcpPool {
     if (!lease) {
       lease = await new Promise<Lease>((resolve, reject) => {
         const waiter: Waiter = {
+          account,
           sessionId,
           signal,
           resolve,
@@ -1118,6 +1253,7 @@ export class AcpPool {
         lease.release();
         throw cancelled();
       }
+      if (!lease.proc.checkAccount()) throw new Error('账号已失效');
       return lease;
     } catch (e) {
       lease.release();
@@ -1132,9 +1268,13 @@ export class AcpPool {
    * 单进程只跑一个 prompt 的后端（同进程并发会吞结果）不碰正在跑任务的进程
    */
   private async getAnyProc(binPath: string, cwd: string, account: AcpAccountRef): Promise<AcpProc> {
-    if (proxyPending()) await waitProxyReady();
+    if (proxyPending()) {
+      await waitProxyReady();
+      this.pinAccount(account);
+    }
     const key = this.keyOf(binPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
+    for (const proc of bucket.procs) if (!proc.dead && !proc.draining) proc.checkAccount();
     const usable = (x: AcpProc) => !x.dead && !x.draining && x.generation === this.generation;
     let p =
       bucket.procs.find((x) => usable(x) && x.slots === 0 && !x.busy) ??
@@ -1150,23 +1290,25 @@ export class AcpPool {
       }
     }
     await p.ready;
+    if (p.dead || !p.checkAccount() || !this.matchesTarget(p, account)) throw new Error('账号已失效');
     return p;
   }
 
   /** 后台预热该工作区：还没有活进程就起一个，建并关一个临时会话触发后端冷启动，失败静默 */
   prewarm(binPath: string, cwd: string, account: AcpAccountRef = DEFAULT_ACP_ACCOUNT): void {
+    try { account = this.pinAccount(account); } catch { return; }
     if (proxyPending()) {
       void waitProxyReady().then(() => this.prewarm(binPath, cwd, account)).catch(() => {});
       return;
     }
     const key = this.keyOf(binPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(binPath, cwd));
-    if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation)) return;
+    if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation && p.checkAccount())) return;
     try {
       const p = this.spawnProc(key, bucket, binPath, cwd, account);
       void p.ready
         .then(async () => {
-          if (p.dead || p.draining) return;
+          if (p.dead || p.draining || !p.checkAccount()) return;
           const { sid } = await this.newSession(p, binPath, cwd);
           await p.request('session/close', { sessionId: sid });
         })
@@ -1209,22 +1351,50 @@ export class AcpPool {
     this.sweepJob = null;
   }
 
+  private modelBins(accountId: string) {
+    let bins = this.modelCache.get(accountId);
+    if (!bins) this.modelCache.set(accountId, bins = new Map());
+    return bins;
+  }
+
+  private deleteCachedModels(accountId: string, binPath: string): void {
+    const bins = this.modelCache.get(accountId);
+    if (bins?.delete(binPath) && !bins.size) this.modelCache.delete(accountId);
+  }
+
+  private cached({ accountId, binPath }: { accountId: string; binPath: string }): AcpCachedModels | undefined {
+    const entry = this.modelCache.get(accountId)?.get(binPath);
+    if (!entry?.models || entry.poolGeneration !== this.generation || !entry.current()) return undefined;
+    return entry.models;
+  }
+
+  /** 页面不解析 CLI 路径、不调身份校验。调用方须传当前可用账号的代次。 */
+  peekCachedModels(id: string, generation: number): DelegateModelList | null {
+    if (!Number.isSafeInteger(generation) || generation < 1) return null;
+    const bins = this.modelCache.get(id);
+    if (bins?.size !== 1) return null;
+    const entry = bins.values().next().value;
+    if (entry?.accountGeneration !== generation || entry.poolGeneration !== this.generation) return null;
+    return entry.models?.list ?? null;
+  }
+
   /** 读进程内已缓存的模型列表（不起进程不联网） */
   cachedModels(binPath: string, accountId: string): DelegateModelList | null {
-    return this.modelCache.get(this.modelKeyOf(binPath, accountId))?.list ?? null;
+    return this.cached(this.modelKeyOf(binPath, accountId))?.list ?? null;
   }
 
   /** 主会话需要 flavor 解析后未分组的完整模型 id。 */
   cachedRawModels(binPath: string, accountId: string): unknown {
-    return this.modelCache.get(this.modelKeyOf(binPath, accountId))?.raw;
+    return this.cached(this.modelKeyOf(binPath, accountId))?.raw;
   }
 
   /** 读取可用模型；没有缓存（或要求刷新）时在 cwd 的进程上开一个临时会话读取 */
   async models(o: AcpModelsOptions): Promise<DelegateModelList> {
+    if (this.disposed) throw new Error('已关闭');
     const binPath = this.requireBinPath(o);
-    const account = o.account ?? DEFAULT_ACP_ACCOUNT;
+    const account = this.pinAccount(o.account ?? DEFAULT_ACP_ACCOUNT);
     const mKey = this.modelKeyOf(binPath, account.id);
-    const before = this.modelCache.get(mKey);
+    const before = this.cached(mKey);
     if (o.refresh || !before?.currentModelId) {
       for (let i = 0; i < 3; i++) {
         if (o.signal?.aborted) throw cancelled();
@@ -1232,6 +1402,7 @@ export class AcpPool {
         if (o.signal?.aborted) throw cancelled();
         const { sid, res } = await this.newSession(proc, binPath, o.cwd, undefined, undefined, o.signal);
         proc.request('session/close', { sessionId: sid }).catch(() => {});
+        if ((this.captureAccount || this.executionGeneration) && (proc.dead || proc.draining || !proc.checkAccount())) throw new Error('账号已失效');
         const parsed = this.flavor.parseModels(this.modelsOf(res), this.now());
         if (parsed && parsed.list.models.length > 0) break;
         if (o.signal?.aborted) throw cancelled();
@@ -1239,26 +1410,32 @@ export class AcpPool {
         await delay(this.modelsRetryMs).p;
       }
     }
-    const c = this.modelCache.get(mKey);
+    const c = this.cached(mKey);
     if (!c) throw new Error('没有返回模型列表，请稍后重试');
     return c.list;
   }
 
   /** 记下会话报告的模型列表，返回该会话当前的模型。冷启动竞态时列表为空，不记；load 的当前模型是那个会话自己的，不算默认值 */
-  private noteModels(binPath: string, accountId: string, models: Json | undefined, isNew: boolean): string | undefined {
+  private noteModels(binPath: string, proc: AcpProc, models: Json | undefined, isNew: boolean): string | undefined {
     const now = this.now();
     const parsed = this.flavor.parseModels(models, now);
-    if (parsed && parsed.list.models.length > 0) {
-      const mKey = this.modelKeyOf(binPath, accountId);
-      const prev = this.modelCache.get(mKey);
+    // 另一个工作区可能已为同路径登记了新账号代次，旧会话的响应不得覆盖它。
+    const slot = this.modelCache.get(proc.account.id)?.get(binPath);
+    if (parsed && parsed.list.models.length > 0 && proc.generation === this.generation &&
+        !proc.dead && !proc.draining && proc.checkAccount() &&
+        (!slot || slot.accountGeneration === proc.accountGeneration)) {
+      const mKey = this.modelKeyOf(binPath, proc.account.id);
+      const prev = this.cached(mKey);
       const current = isNew ? (parsed.list.current ?? null) : (prev?.list.current ?? null);
       const currentModelId = isNew ? (parsed.currentModelId ?? null) : (prev?.currentModelId ?? null);
-      this.modelCache.set(mKey, {
-        list: { ...parsed.list, current, at: now },
-        currentModelId,
-        raw: parsed.raw,
-        at: now,
-      });
+      const list = { ...parsed.list, current, at: now };
+      // 身份复核也可能触发退场，提交前再确认仍是同一池代次。
+      if (!this.disposed && proc.generation === this.generation) {
+        this.modelBins(mKey.accountId).set(binPath, {
+          current: proc.accountCurrent, accountGeneration: proc.accountGeneration, poolGeneration: proc.generation,
+          models: { list, currentModelId, raw: parsed.raw, at: now },
+        });
+      }
     }
     if (parsed?.currentModelId) return parsed.currentModelId;
     return typeof models?.currentModelId === 'string' && models.currentModelId ? models.currentModelId : undefined;
@@ -1304,12 +1481,13 @@ export class AcpPool {
       isFirstAttempt,
       forceModel,
       sessionResponse,
-      getCachedModels: () => this.modelCache.get(mKey),
+      getCachedModels: () => proc.checkAccount() ? this.cached(mKey) : undefined,
       ensureModels: async () => {
-        if (!this.modelCache.has(mKey)) {
+        if (!proc.checkAccount()) return undefined;
+        if (!this.cached(mKey)) {
           await this.models({ binPath, cwd: o.cwd, account: proc.account, signal: o.signal }).catch(() => {});
         }
-        return this.modelCache.get(mKey);
+        return proc.checkAccount() ? this.cached(mKey) : undefined;
       },
     });
   }
@@ -1317,7 +1495,7 @@ export class AcpPool {
   async run(o: AcpRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw cancelled();
     const binPath = this.requireBinPath(o);
-    const account = o.account ?? DEFAULT_ACP_ACCOUNT;
+    const account = this.pinAccount(o.account ?? DEFAULT_ACP_ACCOUNT);
     const authMsg = this.flavor.notLoggedInMessage(account);
     const variant = this.variantOf(o);
     let lease = await this.acquireSlot(binPath, o.cwd, account, o.signal, o.sessionId, variant);
@@ -1345,6 +1523,7 @@ export class AcpPool {
       if (o.signal.aborted) throw cancelled();
       const opened = await this.openSession(lease.proc, binPath, o);
       sid = opened.sid;
+      if (!lease.proc.checkAccount()) throw new Error('账号已失效');
       let lastSessionRes = opened.res;
       try {
         o.onSession?.(sid, account.id);
@@ -1478,7 +1657,7 @@ export class AcpPool {
       lease.release();
       if (sid) {
         try {
-          this.onRunFinished?.(account.id);
+          if ((!this.captureAccount && !this.executionGeneration) || (!lease.proc.draining && lease.proc.checkAccount())) this.onRunFinished?.(account.id);
         } catch { /* 回调出错不影响委派结果 */ }
       }
     }
@@ -1526,7 +1705,7 @@ export class AcpPool {
     }
     const sid = res.sessionId;
     if (typeof sid !== 'string' || !sid) throw new Error('session/new 没有返回 sessionId');
-    return { sid, res, model: this.noteModels(binPath, proc.account.id, this.modelsOf(res), true) };
+    return { sid, res, model: this.noteModels(binPath, proc, this.modelsOf(res), true) };
   }
 
   private async loadSession(
@@ -1547,7 +1726,7 @@ export class AcpPool {
         ...(extra ?? {}),
       };
       const res = await proc.request(this.flavor.loadSessionMethod ?? 'session/load', params, this.sessionTimeoutMs, o.signal);
-      const model = this.noteModels(binPath, proc.account.id, this.modelsOf(res), false);
+    const model = this.noteModels(binPath, proc, this.modelsOf(res), false);
       if (model) sess.model = model;
       return res;
     } catch (e) {
@@ -1596,7 +1775,7 @@ export class AcpPool {
             sessionId: sid,
             model: proc.sessions.get(sid)?.model ?? null,
             account: proc.account,
-            cachedModels: this.modelCache.get(mKey),
+            cachedModels: proc.checkAccount() ? this.cached(mKey) : undefined,
           })
         : null;
     let gotFirst = false;
@@ -1846,10 +2025,27 @@ export class AcpPool {
   }
 
   private clearModelCache(accountId: string): void {
-    const suffix = '\0' + accountId;
-    for (const k of [...this.modelCache.keys()]) {
-      if (k.endsWith(suffix)) this.modelCache.delete(k);
+    this.modelCache.delete(accountId);
+  }
+
+  /** 启动中及已请求停止、尚未 close 的子进程也占用账号目录。 */
+  hasAccountProcess(accountId: string): boolean {
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId === accountId && bucket.procs.length) return true;
     }
+    return false;
+  }
+
+  /** 只用于刷新额度，不能据此判定账号目录空闲。 */
+  refreshablePids(accountId: string): number[] {
+    const pids: number[] = [];
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== accountId) continue;
+      for (const p of bucket.procs) {
+        if (!p.dead && !p.draining && p.initialized && p.pid && p.checkAccount()) pids.push(p.pid);
+      }
+    }
+    return pids;
   }
 
   /** 某账号当前存活且已完成初始化的常驻进程 pid 列表 */
@@ -1907,6 +2103,7 @@ export class AcpPool {
 
   /** CLI 更新完成后：递增代际、清空模型缓存、立即回收空闲进程，执行中进程标为排空（不再复用，结束后自动退出） */
   retireAll(): void {
+    if (this.disposed) return;
     this.generation++;
     this.modelCache.clear();
     const err = new Error('CLI 已更新，回收旧版委派进程');
@@ -1966,16 +2163,29 @@ export class AcpPool {
     return true;
   }
 
+  /** 旧文本待命对象退场时，只让它原来的进程复核身份并排空。 */
+  retireStaleGeneration(accountId: string, generation: number): void {
+    for (const bucket of this.buckets.values()) {
+      if (bucket.accountId !== accountId) continue;
+      for (const p of bucket.procs) {
+        if (!p.dead && p.account.generation === generation) p.checkAccount();
+      }
+    }
+  }
+
   /** 重新登录后：丢弃该账号空闲进程、忙进程标记 draining、清空模型缓存 */
   resetAccount(accountId: string): void {
+    if (this.disposed) return;
     this.clearModelCache(accountId);
     const err = new Error('账号已重新登录');
     for (const bucket of [...this.buckets.values()]) {
       if (bucket.accountId !== accountId) continue;
       for (const p of [...bucket.procs]) {
         if (p.dead) continue;
-        if (p.busy || p.slots > 0) p.draining = true;
-        else p.shutdown(err);
+        if (p.busy || p.slots > 0) {
+          // 迟到的重登通知不能排空已使用新身份的任务。
+          if ((!this.captureAccount && !this.executionGeneration) || !p.accountCurrent()) p.draining = true;
+        } else p.shutdown(err);
       }
     }
   }
@@ -2001,7 +2211,9 @@ export class AcpPool {
     const compactSession = this.flavor.compactSession;
     if (!compactSession) return { ok: false, detail: `${this.flavor.label} 不支持宿主压缩` };
     if (o.signal.aborted) throw cancelled();
-    const account = o.account ?? DEFAULT_ACP_ACCOUNT;
+    let account: AcpAccountRef;
+    try { account = this.pinAccount(o.account ?? DEFAULT_ACP_ACCOUNT); }
+    catch { return { ok: false, detail: '账号已失效' }; }
 
     // 若会话已在某个存活进程里，沿用它的 variant；若正忙则直接拒绝
     let variant = '';
@@ -2048,6 +2260,7 @@ export class AcpPool {
       }
 
       await this.waitCancelSettle(this.cancelKey(account.id, o.sessionId), o.signal);
+      if (!proc.checkAccount()) return { ok: false, detail: '账号已失效' };
 
       let closed = false;
       let savedLastTokens = proc.sessions.get(o.sessionId)?.lastContextTokens;
@@ -2085,6 +2298,8 @@ export class AcpPool {
           await this.closeSessionOnProc(proc, o.sessionId, o.signal);
         },
         spawnSpecFor: (extraArgs) => {
+          if (o.signal.aborted) throw cancelled();
+          if (!proc.checkAccount()) throw new Error('账号已失效');
           const baseArgs = this.flavor.spawnArgs(account, proc.variant);
           const args = extraArgs?.length ? [...baseArgs, ...extraArgs] : baseArgs;
           const spec = this.flavor.spawnCommand ? this.flavor.spawnCommand(o.binPath, args) : spawnSpec(o.binPath, args);
@@ -2160,6 +2375,10 @@ export class AcpPool {
 
   /** 杀掉所有进程、清定时器 */
   dispose(sync = false): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.generation++;
+    this.modelCache.clear();
     this.stopTimer();
     const err = new Error('已关闭');
     for (const bucket of [...this.buckets.values()]) {
@@ -2169,7 +2388,7 @@ export class AcpPool {
       }
       for (const proc of [...bucket.procs]) proc.shutdown(err, { sync });
     }
-    this.buckets.clear();
+    for (const key of this.buckets.keys()) this.maybeCleanBucket(key);
   }
 
   stats(): { processes: number; sessions: number; busy: number } {
@@ -2249,7 +2468,7 @@ export class AcpBackend implements DelegateBackend {
     if (accountId !== undefined) {
       if (this.accounts) {
         const acc = this.accounts.accountFor(accountId);
-        if (!acc) throw new Error('创建这个委派会话的账号已移除，请新建委派');
+        if (!acc || acc.id !== accountId) throw new Error('创建这个委派会话的账号已移除，请新建委派');
         return acc;
       }
       if (accountId === DEFAULT_ID) return DEFAULT_ACP_ACCOUNT;
@@ -2269,7 +2488,7 @@ export class AcpBackend implements DelegateBackend {
       throw new Error('子代理账号不存在，请在子代理设置里重新选择');
     }
     const acc = this.accounts.accountFor(routeAccountId);
-    if (!acc) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
+    if (!acc || acc.id !== routeAccountId) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
     return acc;
   }
 

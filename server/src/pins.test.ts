@@ -4,16 +4,19 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Pins } from './pins.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
+const stores = new TestStores();
 const tmpDirs: string[] = [];
 
 function makeStore(): StateStore {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pins-test-'));
   tmpDirs.push(dir);
-  return new StateStore(path.join(dir, 'state.json'));
+  return stores.track(new StateStore(path.join(dir, 'state.json')));
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await stores.close();
   for (const dir of tmpDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }

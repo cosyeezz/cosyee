@@ -13,7 +13,7 @@ import {
   type ComponentStatus,
   type ComponentSummary,
 } from '@cosyee/shared';
-import { writeFileAtomic } from '../kiro/sanitize.js';
+import { KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED, writeFileAtomic } from '../kiro/sanitize.js';
 import { cosyeeHome } from '../paths.js';
 import { scheduler } from '../scheduler/index.js';
 import { RunningError } from '../accounts/index.js';
@@ -89,6 +89,8 @@ export interface ComponentUpdaterOptions {
   warmupDelayMs?: number;
   /** list / 后台刷新最大并发数，默认 LIST_REFRESH_CONCURRENCY */
   refreshConcurrency?: number;
+  /** 预热或列表探测的新结果写入内存缓存后，通知观察者（传递独立副本） */
+  onProbed?: (id: ComponentId, info: AdapterInfo) => void;
   /** 组件安装 / 更新成功后的回调 */
   onUpdated?: (id: ComponentId) => void;
 }
@@ -144,11 +146,16 @@ export class ComponentUpdater {
   private schedulerOwner: string | null = null;
   private ticking: Promise<void> | null = null;
   private readonly home: () => string;
+  private readonly onProbed?: (id: ComponentId, info: AdapterInfo) => void;
+  // 首次 start 前也允许手动探测；stop 后显式探测仍可写缓存，但不再通知。
+  private probeEpoch = Symbol();
+  private probeNotify = true;
   private readonly onUpdated?: (id: ComponentId) => void;
 
   constructor(opts: ComponentUpdaterOptions) {
     for (const a of opts.adapters) this.adapters.set(a.id, a);
     this.home = opts.home ?? cosyeeHome;
+    this.onProbed = opts.onProbed;
     this.onUpdated = opts.onUpdated;
     this.settings = new ComponentSettings(this.home);
     this.now = opts.now ?? Date.now;
@@ -262,12 +269,21 @@ export class ComponentUpdater {
     }
   }
 
+  /** 旧批次不再派发、回填或占用新一轮的单飞槽位，保留已确认的缓存。 */
+  private resetProbeEpoch(notify: boolean): void {
+    this.probeEpoch = Symbol();
+    this.probeNotify = notify;
+    this.inflightInfo.clear();
+    this.bgQueued.clear();
+  }
+
   /** 启动后台预热和自动检查，检查间隔从上一轮结束起算 */
   start(): void {
     if (this.schedulerOwner !== null) return;
     const key = String(++nextScheduleId);
     const owner = `components:${key}`;
     this.schedulerOwner = owner;
+    if (!this.probeNotify) this.resetProbeEpoch(true);
     scheduler.upsertKeyed({
       id: 'components.check',
       owner,
@@ -297,6 +313,7 @@ export class ComponentUpdater {
 
   /** 停止排程，已开始的更新继续完成，避免留下半装的程序 */
   stop(): void {
+    this.resetProbeEpoch(false);
     if (this.schedulerOwner !== null) scheduler.disposeOwner(this.schedulerOwner);
     this.schedulerOwner = null;
     for (const a of this.adapters.values()) a.dispose?.();
@@ -351,10 +368,29 @@ export class ComponentUpdater {
     return this.build(a, await a.info());
   }
 
-  private targetsOf(group?: ComponentGroup): ComponentAdapter[] {
+  /** 只读本调度器的安装或更新任务状态，不回落到适配器。 */
+  peekJobState(id: ComponentId): 'running' | 'failed' | null {
+    return this.jobs.get(id)?.state ?? null;
+  }
+
+  /** 只读上次缓存的探测结果（含过期项），不触发探测或刷新。 */
+  peekInfo(id: ComponentId): AdapterInfo | null {
+    const cached = this.infoCache.get(id);
+    return cached ? structuredClone(cached.info) : null;
+  }
+
+  private async notifyProbed(id: ComponentId, info: AdapterInfo): Promise<void> {
+    try {
+      await this.onProbed?.(id, structuredClone(info));
+    } catch { /* 观察者异常不影响探测和缓存 */ }
+  }
+
+  private targetsOf(filter?: ComponentGroup | 'kiro'): ComponentAdapter[] {
     const targets: ComponentAdapter[] = [];
     for (const id of COMPONENT_IDS) {
-      if (group && (id === 'server' || COMPONENT_GROUP[id] !== group)) continue;
+      if (filter === 'kiro') {
+        if (!isKiroComponent(id)) continue;
+      } else if (filter && (id === 'server' || COMPONENT_GROUP[id] !== filter)) continue;
       const a = this.adapters.get(id);
       if (a) targets.push(a);
     }
@@ -362,13 +398,13 @@ export class ComponentUpdater {
   }
 
   /** 单飞探测单个组件并写回 infoCache（正在执行任务时不缓存） */
-  private probeOne(a: ComponentAdapter): Promise<AdapterInfo> {
+  private probeOne(a: ComponentAdapter, epoch: symbol): Promise<AdapterInfo> {
     const existing = this.inflightInfo.get(a.id);
     if (existing) return existing;
     const gen = this.infoGen.get(a.id) ?? 0;
     const p = (async (): Promise<AdapterInfo> => {
       const info = await a.info();
-      if ((this.infoGen.get(a.id) ?? 0) !== gen) return info;
+      if (epoch !== this.probeEpoch || (this.infoGen.get(a.id) ?? 0) !== gen) return info;
       const jobRunning = this.jobs.get(a.id)?.state === 'running';
       const infoRunning =
         jobRunning ||
@@ -376,12 +412,13 @@ export class ComponentUpdater {
         Boolean(info.parts?.some((part) => part.job?.state === 'running'));
       if (!infoRunning) {
         this.infoCache.set(a.id, { at: this.now(), info });
+        if (this.onProbed && this.probeNotify) void this.notifyProbed(a.id, info);
       } else {
         this.infoCache.delete(a.id);
       }
       return info;
     })();
-    this.inflightInfo.set(a.id, p);
+    if (epoch === this.probeEpoch) this.inflightInfo.set(a.id, p);
     const clear = () => {
       if (this.inflightInfo.get(a.id) === p) this.inflightInfo.delete(a.id);
     };
@@ -393,13 +430,15 @@ export class ComponentUpdater {
   private async probeMany(adapters: ComponentAdapter[]): Promise<Map<ComponentId, AdapterInfo>> {
     const results = new Map<ComponentId, AdapterInfo>();
     if (!adapters.length) return results;
+    const epoch = this.probeEpoch;
     const limit = Math.min(this.refreshConcurrency, adapters.length);
     let nextIdx = 0;
     const worker = async (): Promise<void> => {
-      while (nextIdx < adapters.length) {
+      while (epoch === this.probeEpoch && nextIdx < adapters.length) {
         const a = adapters[nextIdx++]!;
         try {
-          const info = await this.probeOne(a);
+          const info = await this.probeOne(a, epoch);
+          if (epoch !== this.probeEpoch) return;
           results.set(a.id, info);
         } catch { /* 单个组件探测出错不影响其它组件 */ }
       }
@@ -414,11 +453,12 @@ export class ComponentUpdater {
   private refreshInBackground(adapters: ComponentAdapter[]): void {
     const pending = adapters.filter((a) => !this.inflightInfo.has(a.id) && !this.bgQueued.has(a.id));
     if (!pending.length) return;
+    const epoch = this.probeEpoch;
     for (const a of pending) this.bgQueued.add(a.id);
     const job = (async () => {
       try {
         const probed = await this.probeMany(pending);
-        if (probed.size > 0) {
+        if (epoch === this.probeEpoch && probed.size > 0) {
           const updated: ComponentStatus[] = [];
           for (const a of pending) {
             const info = probed.get(a.id);
@@ -427,7 +467,9 @@ export class ComponentUpdater {
           if (updated.length > 0) this.saveSnapshot(updated);
         }
       } finally {
-        for (const a of pending) this.bgQueued.delete(a.id);
+        if (epoch === this.probeEpoch) {
+          for (const a of pending) this.bgQueued.delete(a.id);
+        }
       }
     })();
     this.bgRefreshes.add(job);
@@ -444,7 +486,9 @@ export class ComponentUpdater {
       return !cached || now - cached.at >= LIST_CACHE_TTL_MS;
     });
     if (!targets.length) return;
+    const epoch = this.probeEpoch;
     const probed = await this.probeMany(targets);
+    if (epoch !== this.probeEpoch) return;
     const built: ComponentStatus[] = [];
     for (const a of targets) {
       const info = probed.get(a.id);
@@ -458,8 +502,9 @@ export class ComponentUpdater {
     while (this.bgRefreshes.size > 0) await Promise.all([...this.bgRefreshes]);
   }
 
-  async list(group?: ComponentGroup): Promise<ComponentList> {
-    const targets = this.targetsOf(group);
+  async list(filter?: ComponentGroup | 'kiro', onBuildError?: (id: ComponentId) => void): Promise<ComponentList> {
+    const epoch = this.probeEpoch;
+    const targets = this.targetsOf(filter);
     const now = this.now();
     const cachedInfos = new Map<ComponentId, AdapterInfo>();
     const staleTargets: ComponentAdapter[] = [];
@@ -491,10 +536,17 @@ export class ComponentUpdater {
     const list: ComponentStatus[] = [];
     for (const a of targets) {
       const info = coldProbed?.get(a.id) ?? cachedInfos.get(a.id);
-      if (info) list.push(this.build(a, info));
+      if (!info) continue;
+      try {
+        list.push(this.build(a, info));
+      } catch (e) {
+        // 混合列表的调用方需要区分错误来源，内部仍抛原异常。
+        onBuildError?.(a.id);
+        throw e;
+      }
     }
 
-    if (coldTargets.length > 0 && list.length > 0) {
+    if (epoch === this.probeEpoch && coldTargets.length > 0 && list.length > 0) {
       this.saveSnapshot(list);
     }
     return { list };
@@ -781,6 +833,74 @@ async function partRoute(
   return { status: 200, body: await updater.setPartEnabled(id, partId, enabled === '1') };
 }
 
+function isKiroComponent(id: string): id is 'kiro' | 'kirocli' {
+  return id === 'kiro' || id === 'kirocli';
+}
+
+/** 只投影 HTTP 回执；job 和 service 可能直接引用调度器、缓存或服务的诊断对象。 */
+function publicComponentStatus(item: ComponentStatus): ComponentStatus {
+  if (!isKiroComponent(item.id)) return item;
+  return {
+    ...item,
+    checkError: item.checkError === null ? null : '版本检查失败',
+    ...(item.job && item.job.error !== null ? { job: { ...item.job, error: '安装或更新失败' } } : {}),
+    ...(item.service && item.service.error !== null ? { service: { ...item.service, error: '服务异常' } } : {}),
+  };
+}
+
+const KIRO_CONFLICTS = new Set([
+  KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED, 'kiro.rs 未安装', 'Kiro CLI 未安装', 'kiro 未安装', 'kirocli 未安装',
+  '已用环境变量指定或源码运行，不支持自动更新', '已通过 COSYEE_KIROCLI 指定自定义程序，不支持自动安装或升级',
+  '正在更新中，请稍候', '正在安装中，请稍候', '正在升级中，请稍候',
+]);
+
+function kiroRouteError(e: unknown, fallback: string): ComponentRouteResponse {
+  if (!(e instanceof HttpError)) return { status: 500, body: { error: fallback } };
+  const { status, message } = e;
+  const known = (status === 404 && message === '未找到')
+    || (status === 400 && message === '当前平台没有预编译包')
+    || (status === 403 && message === '该操作仅允许本机连接')
+    || (status === 409 && (KIRO_CONFLICTS.has(message) || /^有 [1-9]\d{0,8} 个任务正在使用，等任务结束后再更新$/.test(message)))
+    || (status === 502 && ['kiro.rs 服务运行失败', 'kiro.rs 服务已停止', 'kiro.rs 服务未运行'].includes(message))
+    || (status === 504 && message === '等待 kiro.rs 服务就绪超时');
+  return { status, body: { error: known ? message : fallback } };
+}
+
+const KIRO_STEPS = new Set([
+  '[cosyee] 查询最新版本', '[cosyee] 校验 SHA256', '[cosyee] SHA256 校验通过', '[cosyee] 解压', '[cosyee] 安装',
+]);
+const KIRO_CLI_STEPS = new Set([
+  '开始安装 Kiro CLI…', '开始升级 Kiro CLI…', '完成', '安装命令已完成，但未找到 kiro-cli 可执行文件',
+  '升级后未找到 kiro-cli 可执行文件', '安装超时，已终止子进程', '升级超时，已终止子进程',
+]);
+
+/** 子进程也能写入同一日志。只认固定步骤，动态行重建提示，不回显后缀、路径或响应。 */
+function publicKiroLogLine(id: 'kiro' | 'kirocli', line: string): string | null {
+  if (id === 'kiro') {
+    if (KIRO_STEPS.has(line)) return line;
+    if (/^\[cosyee\] 已是最新版 v\d+(?:\.\d+){1,3}，无需下载$/.test(line)) return '[cosyee] 已是最新版，无需下载';
+    if (/^\[cosyee\] 下载 v\d+(?:\.\d+){1,3}$/.test(line)) return '[cosyee] 下载';
+    if (/^\[cosyee\] 下载 SHA256SUMS\.txt(?:（\d+\.\d MB）)?$/.test(line)) return '[cosyee] 下载校验文件';
+    if (/^\[cosyee\] 下载 kiro-rs-\d+(?:\.\d+){1,3}-(?:Windows-x64\.zip|(?:macOS|Linux|Linux-musl)-(?:x64|arm64)\.tar\.gz)(?:（\d+\.\d MB）)?$/.test(line)) return '[cosyee] 下载安装包';
+    if (/^\[cosyee\] 下载完成 \d+\.\d MB$/.test(line)) return '[cosyee] 下载完成';
+    if (/^\[cosyee\] 安装完成：v\d+(?:\.\d+){1,3}$/.test(line)) return '[cosyee] 安装完成';
+    if (line.startsWith('[cosyee] 安装失败：')) return '[cosyee] 安装失败';
+    return null;
+  }
+  if (KIRO_CLI_STEPS.has(line)) return line;
+  if (/^完成，当前版本：\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(line)) return '完成';
+  if (line.startsWith('下载中：已下载 ')) return '下载中';
+  const progress = /^下载中：\d+(?:\.\d+)? [KMG]B \/ \d+(?:\.\d+)? [KMG]B（(100|[1-9]?\d)%），/.exec(line);
+  if (progress) return `下载中：${progress[1]}%`;
+  const exit = /^(安装|升级)失败（退出码 (-?\d{1,10})）(?:$|: )/.exec(line);
+  if (exit && Number(exit[2]) >= -2147483648 && Number(exit[2]) <= 4294967295) {
+    return `${exit[1]}失败（退出码 ${Number(exit[2])}）`;
+  }
+  if (line.startsWith('安装失败: ') || line.startsWith('安装失败（退出码 ')) return '安装失败';
+  if (line.startsWith('升级失败: ') || line.startsWith('升级失败（退出码 ')) return '升级失败';
+  return null;
+}
+
 /** /api/components* 路由；未命中返回 null（调用方按 404 处理） */
 export async function componentRoutes(
   updater: ComponentUpdater,
@@ -789,12 +909,29 @@ export async function componentRoutes(
   const { method, pathname, query, fromLocal } = req;
   if (pathname === '/api/components') {
     if (method !== 'GET') return null;
+    const scopes = query.getAll('scope');
     const rawGroup = query.get('group');
-    if (rawGroup !== null && rawGroup !== '') {
+    let filter: ComponentGroup | 'kiro' | undefined;
+    if (scopes.length) {
+      if (scopes.length !== 1 || scopes[0] !== 'kiro' || rawGroup !== null) {
+        return { status: 400, body: { error: '组件范围不合法' } };
+      }
+      filter = 'kiro';
+    } else if (rawGroup) {
       if (!isComponentGroup(rawGroup)) return { status: 400, body: { error: '未知分组' } };
-      return { status: 200, body: await updater.list(rawGroup) };
+      filter = rawGroup;
     }
-    return { status: 200, body: await updater.list() };
+    if (filter && filter !== 'kiro' && filter !== COMPONENT_GROUP.kiro && filter !== COMPONENT_GROUP.kirocli) {
+      return { status: 200, body: await updater.list(filter) };
+    }
+    let failedId: ComponentId | undefined;
+    try {
+      const { list } = await updater.list(filter, id => { failedId = id; });
+      return { status: 200, body: { list: list.map(publicComponentStatus) } };
+    } catch (e) {
+      if (failedId && !isKiroComponent(failedId)) throw e;
+      return kiroRouteError(e, '读取组件状态失败');
+    }
   }
   if (pathname === '/api/components/summary') {
     return method === 'GET' ? { status: 200, body: updater.summary() } : null;
@@ -842,23 +979,39 @@ export async function componentRoutes(
         }
         from = Number(raw);
       }
-      return { status: 200, body: updater.log(id, from) };
+      const log = updater.log(id, from);
+      if (!isKiroComponent(id)) return { status: 200, body: log };
+      // next 以原始缓冲区为准，包括截断、过滤掉的行以及新任务重置。
+      const lines: string[] = [];
+      for (const line of log.lines) {
+        const step = publicKiroLogLine(id, line);
+        if (step !== null) lines.push(step);
+      }
+      return { status: 200, body: { lines, next: log.next } };
     }
     if (!fromLocal && !(id === 'android' && op === 'update')) return { status: 403, body: { error: '该操作仅允许本机连接' } };
-    if (op === 'check') return { status: 200, body: await updater.check(id) };
-    if (op === 'update') return { status: 200, body: await updater.update(id) };
-    if (op === 'start' || op === 'stop' || op === 'restart') {
-      try {
-        return { status: 200, body: await updater.serviceOp(id, op, query.get('force') === '1') };
-      } catch (e) {
-        if (e instanceof RunningError) return { status: 409, body: { error: e.message, running: e.running } };
-        throw e;
-      }
+    let item: ComponentStatus;
+    if (op === 'check') item = await updater.check(id);
+    else if (op === 'update') item = await updater.update(id);
+    else if (op === 'start' || op === 'stop' || op === 'restart') {
+      item = await updater.serviceOp(id, op, query.get('force') === '1');
+    } else {
+      const enabled = query.get('enabled');
+      if (enabled !== '0' && enabled !== '1') return { status: 400, body: { error: 'enabled 必须为 0 或 1' } };
+      item = await updater.setAuto(id, enabled === '1');
     }
-    const enabled = query.get('enabled');
-    if (enabled !== '0' && enabled !== '1') return { status: 400, body: { error: 'enabled 必须为 0 或 1' } };
-    return { status: 200, body: await updater.setAuto(id, enabled === '1') };
+    return { status: 200, body: publicComponentStatus(item) };
   } catch (e) {
+    if (e instanceof RunningError && (op === 'start' || op === 'stop' || op === 'restart')) {
+      const running = e.running;
+      if (!isKiroComponent(id)) return { status: 409, body: { error: e.message, running } };
+      if (!Number.isSafeInteger(running) || running < 0) return { status: 409, body: { error: '有任务正在执行' } };
+      const error = id === 'kiro' && op !== 'start'
+        ? `有 ${running} 个 Kiro 会话正在执行，${op === 'stop' ? '停止' : '重启'}服务会中断它们`
+        : `有 ${running} 个任务正在执行`;
+      return { status: 409, body: { error, running } };
+    }
+    if (isKiroComponent(id)) return kiroRouteError(e, op === 'log' ? '读取组件日志失败' : '组件操作失败');
     if (e instanceof HttpError) return { status: e.status, body: { error: e.message } };
     throw e;
   }

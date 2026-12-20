@@ -1,17 +1,19 @@
 // 主界面接线：把 api / socket / reducer 与 C3–C5 的组件连起来。组件本身不直接访问后端。
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { lazyRetry } from '../core/lazyRetry';
 import { freezeShell } from './freezeShell';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
-  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
+  type Account, type AccountRow, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import type { CompactTarget, ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
 import { DraftEnginePicker } from '../ui/composer/DraftEnginePicker';
 import { DraftSetupPicker } from '../ui/composer/DraftSetupPicker';
-import { useEngineAccountLists, useEngineData } from './useEngineData';
-import { api, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData } from './useEngineData';
+import { accountStore, useAppAccountSnapshot } from '../core/accounts';
+import { entryTitle } from '../ui/sidebar/accountParts';
+import { api, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -47,7 +49,6 @@ import { useSessionAccount } from './useSessionAccount';
 import { useDecisionsSync } from './useDecisionsSync';
 import { useDecisions } from '../core/decisions';
 import {
-  draftModelAccount,
   draftPreselect,
   rememberedDraftAccount,
   rememberedDraftAccountForEngine,
@@ -58,6 +59,7 @@ import {
 } from './useDraftModelMemory';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
+import { routeModelSourceKey } from '../ui/context/useRouteModelSources';
 import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
@@ -128,6 +130,7 @@ const DesignSystemPanel = lazyRetry(() => import('../ui/designSystem/DesignSyste
 import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { snapshotUsageForMeter } from '../ui/usage/UsageMeter';
 import { writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
@@ -152,11 +155,8 @@ import { useCssHeight } from '../ui/layout/useCssHeight';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
 import './MainApp.css';
 
-let socketStarted = false;
 function startSocket() {
-  if (socketStarted) return;
-  socketStarted = true;
-  socket.connect();
+  return socket.acquire();
 }
 
 const FALLBACK_CONFIG: SessionConfig = { model: 'sonnet', effort: 'medium' };
@@ -383,8 +383,90 @@ export function useSessionActivitySync(args: {
   }, [boot, selKey, cwd, running, waitHistory, delegatesKey, reconnectEpoch]);
 }
 
+/** 复用主窗口连接；独立使用 useSubagents 的选择器不额外订阅。 */
+export function useSubagentEvents({ refreshSubagents, receiveAccountPatch, reconnectSubagents }: Pick<
+  ReturnType<typeof useSubagents>, 'refreshSubagents' | 'receiveAccountPatch' | 'reconnectSubagents'
+>) {
+  useEffect(() => {
+    const off = socket.on((m) => {
+      if (m.t !== 'subagents.changed') return;
+      if (m.accountPatch === undefined) refreshSubagents();
+      else receiveAccountPatch(m.accountPatch);
+    });
+    const offReconnect = socket.onReconnect(reconnectSubagents);
+    return () => { off(); offReconnect(); };
+  }, [refreshSubagents, receiveAccountPatch, reconnectSubagents]);
+}
+
+/** 仅用户操作发请求。展示字段变化不丢缓存；旧族级失效、换用户或换模型源时隔离在途结果。 */
+export function useDelegateModels(identity: string | undefined, rows: readonly AccountRow[] | undefined, authLostRef: { readonly current: boolean }) {
+  const delegateEpoch = useRef(0);
+  const epoch = delegateEpoch.current;
+  const cache = useMemo(() => new Map<string, {
+    source: string; entry: DelegateModelsEntry; refresh: boolean;
+  }>(), [identity, epoch]);
+  const sources = useMemo(() => {
+    const keys = new Map<string, string>();
+    for (const row of rows ?? []) {
+      if (row.family === 'claude' && !row.kiro) continue;
+      const source = routeModelSourceKey(row);
+      if (source !== undefined) keys.set(`${row.family === 'claude' ? 'kirocli' : row.family}:${row.id}`, source);
+    }
+    return keys;
+  }, [rows]);
+  const live = useRef<typeof cache>();
+  const sourceRef = useRef(sources);
+  const [entries, setDelegateModels] = useState<Record<string, DelegateModelsEntry>>({});
+  useLayoutEffect(() => {
+    live.current = cache;
+    return () => { live.current = undefined; cache.clear(); };
+  }, [cache]);
+  useLayoutEffect(() => {
+    sourceRef.current = sources;
+    for (const [key, value] of cache) if (sources.get(key) !== value.source) cache.delete(key);
+  }, [cache, sources]);
+  const delegateModels = useMemo(() => {
+    let out = entries;
+    for (const [key, entry] of Object.entries(entries)) {
+      const value = cache.get(key);
+      if (value?.entry === entry && sources.get(key) === value.source) continue;
+      if (out === entries) out = { ...entries };
+      delete out[key];
+    }
+    return out;
+  }, [cache, sources, entries]);
+  useLayoutEffect(() => {
+    if (delegateModels !== entries) setDelegateModels(delegateModels);
+  }, [delegateModels, entries]);
+  const loadDelegateModels = useCallback((backend: DelegateBackendId, accountId: string, refresh: boolean) => {
+    const key = `${backend}:${accountId}`;
+    const source = sourceRef.current.get(key);
+    const active = () => !!identity && live.current === cache && !authLostRef.current && delegateEpoch.current === epoch;
+    if (!active() || !source) return;
+    const prev = cache.get(key);
+    if (prev && ((!refresh && prev.entry.list) || (prev.entry.loading && (!refresh || prev.refresh)))) return;
+    const list = prev?.entry.list ?? null;
+    const pending = { source, refresh, entry: { list, error: null, loading: true } };
+    cache.set(key, pending);
+    setDelegateModels(prev => ({ ...prev, [key]: pending.entry }));
+    const finish = (entry: DelegateModelsEntry) => {
+      if (!active() || cache.get(key) !== pending) return;
+      cache.set(key, { source, refresh, entry });
+      setDelegateModels(prev => ({ ...prev, [key]: entry }));
+    };
+    api.delegateModels({ backend, account: accountId, refresh }).then(next => {
+      if (!Array.isArray(next?.models)) throw new Error('模型列表无效');
+      finish({ list: next, error: null, loading: false });
+    }).catch(e => finish({ list, error: errText(e), loading: false }));
+  }, [authLostRef, cache, epoch, identity]);
+  return { delegateModels, loadDelegateModels, delegateEpoch, setDelegateModels };
+}
+
 export function MainApp() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
+  const [authCycle, setAuthCycle] = useState(0);
+  const [authLost, setAuthLost] = useState(false);
+  const authLostRef = useRef(false);
   // 远程连接：服务端桌面上的窗口（系统选择对话框、文件管理器、终端）远程设备看不到。
   // 选择文件 / 文件夹改用网页版选择窗口（在远端浏览服务端的文件）；文件管理器、终端的按钮不显示
   const remote = !!boot?.remote;
@@ -455,9 +537,20 @@ export function MainApp() {
   const [sel, setSel] = useState<{ id: string; cwd: string; fresh: boolean } | null>(null);
   const selRef = useRef(sel);
   selRef.current = sel;
-  const [account, setAccount] = useState<Account | null>(null);
-  /** 账号信息有变化但不整页刷新（并行模式下切换新会话用的账号、改模式、移除账号等）时递增：额度、账号菜单、模式开关重新读取 */
-  const [accountVersion, setAccountVersion] = useState(0);
+  const accountIdentity = boot ? `${boot.homeDir}\u0000${authCycle}\u0000${authLost ? 'denied' : 'ok'}` : undefined;
+  const accountSnapshot = useAppAccountSnapshot(authLost ? undefined : boot?.homeDir, authCycle);
+  useEffect(() => {
+    setAuthRejectedHandler(() => {
+      authLostRef.current = true;
+      wsConnectedRef.current = false;
+      setWsConnected(false);
+      setAuthLost(true);
+      setAuthCycle((n) => n + 1);
+      accountStore.clear();
+      socket.close();
+    });
+    return () => setAuthRejectedHandler(undefined);
+  }, []);
   const [branch, setBranch] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(() => readLayout().left);
   /** 右侧上下文栏收起；新开会话、切换会话都保持当前布局 */
@@ -1208,10 +1301,14 @@ export function MainApp() {
   // 子代理（全局 + 按当前工作区读取项目级代理类型 + 带当前会话 id 判断是否仍用旧设置）：
   // 等首屏启动选会话完成并在空闲后再拉，避免启动前用 cwd=null 多打一次请求且不占首屏关键路径
   const activeSessionId = sel && !isDraft(sel) ? sel.id : null;
-  const { subagents, refreshSubagents, applySubagentState } = useSubagents(flash, selCwd, activeSessionId, {
-    enabled: !!boot && startupDone,
+  const delegation = useSubagents(flash, selCwd, activeSessionId, {
+    enabled: !!boot && !authLost && startupDone,
+    identity: accountIdentity,
+    authLostRef,
     defer: true,
   });
+  useSubagentEvents(delegation);
+  const { subagents, applySubagentState } = delegation;
 
   // ───────────── 启动 ─────────────
 
@@ -1274,11 +1371,14 @@ export function MainApp() {
       });
   }, [flash]);
 
-  // 首屏并发启动：bootstrap / workspaces / account / pins / deleted / WebSocket 同时发起；
+  const startupSeq = useRef(0);
+  // 首屏并发启动：bootstrap / workspaces / pins / deleted / WebSocket 同时发起；
   // 若本地记着上次会话，同时预拉该会话的列表与 history，消除串行等待链
   useEffect(() => {
+    const seq = ++startupSeq.current;
+    let cancelled = false;
+    const releaseSocket = startSocket();
     const last = readLastSession();
-    startSocket();
     if (last && !last.draft) {
       api.prefetchHistory(last.id, last.cwd);
     }
@@ -1288,21 +1388,32 @@ export function MainApp() {
     }
     api.bootstrap()
       .then((b) => {
+        if (cancelled || seq !== startupSeq.current || authLostRef.current) return;
         if (b.httpsUrl) void upgradeToHttps(b.httpsUrl);
         const savedEngine = rememberedDraftEngine(b);
         setDraftEngine(savedEngine);
         setBoot(b);
+        setAuthCycle((n) => n + 1);
         if (!selRef.current) {
           setConfig(savedEngine === 'claude' ? b.defaults : engineDraftConfig(savedEngine));
         }
       })
-      .catch((e) => setFatal(errText(e)));
+      .catch((e) => {
+        if (cancelled || seq !== startupSeq.current || authLostRef.current) return;
+        setFatal(errText(e));
+      });
     api.workspaces()
-      .then(setWsState, (e) => setFatal(errText(e)))
-      .finally(() => setWsLoaded(true));
-    api.account().then(setAccount).catch(() => setAccount(null));
+      .then((w) => { if (!cancelled && seq === startupSeq.current) setWsState(w); }, (e) => {
+        if (!cancelled && seq === startupSeq.current && !authLostRef.current) setFatal(errText(e));
+      })
+      .finally(() => { if (!cancelled && seq === startupSeq.current) setWsLoaded(true); });
     loadPins();
     loadDeleted();
+    return () => {
+      cancelled = true;
+      accountStore.clear();
+      releaseSocket();
+    };
   }, [loadSessions, loadPins, loadDeleted]);
 
   useEffect(() => {
@@ -1423,7 +1534,8 @@ export function MainApp() {
       // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的 sidebar.changed 再从服务端对齐
       if (m.state === 'done' && m.sessionId !== '*' && m.to) {
         const to = m.to;
-        const setAccount = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId && s.account !== to ? { ...s, account: to, accountSwitching: null } : s));
+        const setAccount = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId && (s.account !== to || s.accountMissing || s.accountSwitching)
+          ? { ...s, account: to, accountMissing: false, accountSwitching: null } : s));
         mapSessions(setAccount);
         setPins(setAccount);
       }
@@ -1434,29 +1546,17 @@ export function MainApp() {
       const setCfg = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId ? { ...s, config: { ...m.config } } : s));
       mapSessions(setCfg);
       setPins(setCfg);
-    } else if (m.t === 'account.changed') {
-      // 各会话绑定各自的账号：只重读账号相关的数据（账户栏、额度、会话行上的账号名）
-      api.account().then(setAccount).catch(() => setAccount(null));
-      setAccountVersion((v) => v + 1);
-      refreshSubagents();
-      refreshSidebar();
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
-      // Antigravity / Codex / CodeBuddy / DeepSeek / Pi 账号变化、Kiro CLI 装上 / 升级：让开着的账号菜单重读列表，并清空已缓存的委派模型列表（不整页刷新）
-      setAccountVersion((v) => v + 1);
+      // 旧族级通知只作委派模型失效信号。账号由 accounts.delta 维护，委派路由由 subagents.changed 对齐。
       delegateEpoch.current += 1;
       setDelegateModels({});
-      refreshSubagents();
-    } else if (m.t === 'subagents.changed') {
-      // 多窗口同步：任一窗口改了子代理设置 / 代理类型开关 / 后端可用性变化时刷新子代理和账号菜单
-      refreshSubagents();
-      setAccountVersion((v) => v + 1);
     } else if (m.t === 'translate.state') {
       // 翻译子代理状态（预热中 / 就绪 / 翻译中 / 出错）：转给右侧「翻译」小节
       window.dispatchEvent(new CustomEvent('cosyee:translate-state', { detail: m.state }));
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, refreshSubagents, flash]);
+  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, flash]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -1464,9 +1564,8 @@ export function MainApp() {
     setDrainState(IDLE_DRAIN_STATE);
     ctxAutoTried.current = null;
     refreshSidebar();
-    refreshSubagents();
     setReconnectEpoch((n) => n + 1);
-  }), [refreshSidebar, refreshSubagents]);
+  }), [refreshSidebar]);
 
   // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了；断线后排空横幅由断线提示接管）
   useEffect(() => socket.onConnChange((connected) => {
@@ -1815,6 +1914,7 @@ export function MainApp() {
 
   // startInNewSession 和 onConfigChange 在模型列表之前定义，共用当前模型对应的账号。
   const modelAccountRef = useRef<string | null>(null);
+  const modelListRef = useRef<CliModelList['models'] | null>(null);
   // 新会话底栏选的执行账号：按草稿会话 id 记，换了草稿就不算数
   const [draftAcct, setDraftAcct] = useState<{ id: string; account: string } | null>(null);
   const draftAcctRef = useRef(draftAcct);
@@ -1832,7 +1932,8 @@ export function MainApp() {
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
-  ): string => {
+  ): string | undefined => {
+    if (authLostRef.current) return undefined;
     // 阶段隐藏会话：沿用点开时主界面用的配置（与服务端新建时用的默认一致）；调用方没给就按它的会话配置兜底
     const cfg: SessionConfig = target.config ?? stageConfigRef.current ?? configs.current.get(target.id) ?? (boot?.defaults ?? FALLBACK_CONFIG);
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
@@ -1889,12 +1990,13 @@ export function MainApp() {
    * 带 dir 时在该目录开新会话（「解决 bug」开在源码仓库）。不碰旧会话编辑器，保留旧会话草稿。
    */
   const startInNewSession = useCallback((text: string, dir?: string) => {
+    if (authLostRef.current) return;
     if (!claude && !modelAccountRef.current) {
       flash('请先选择可用的执行账号');
       return;
     }
-    if (!claude && !config.model) {
-      flash('该账号暂无可用模型');
+    if (!claude && (!config.model || (modelListRef.current && !modelListRef.current.some(m => m.value === config.model)))) {
+      flash(!modelListRef.current ? '请先刷新模型列表' : modelListRef.current.length ? '请选择可用模型' : '该账号暂无可用模型');
       return;
     }
     runStartInNewSession({
@@ -2330,51 +2432,52 @@ export function MainApp() {
   // 纪要：首载 / 切会话 / 轮结束 / 重连时读一次，之后跟随 ws { t: 'decisions' } 快照；
   // 与右侧面板共用 core/decisions 的缓存，横条只读
   useDecisionsSync({ boot: !!boot, selKey: activeSessionId, running, reconnectEpoch });
-  // 计费方式：会话用的账号是 API 账号（官方 / 第三方地址）还是订阅账号；首屏推迟到空闲后拉取，后续账号变更立即重读
-  const [accounts, setAccounts] = useState<AccountList | null>(null);
-  useEffect(() => {
-    if (!boot) return;
-    let alive = true;
-    const load = () => {
-      api.accounts()
-        .then((r) => { if (alive) setAccounts(r && Array.isArray(r.list) ? r : null); })
-        .catch(() => { if (alive) setAccounts(null); });
-    };
-    if (accountVersion > 0) {
-      load();
-      return () => { alive = false; };
-    }
-    const cancelIdle = scheduleIdle(load, { delayMs: 150, timeoutMs: 1500 });
-    return () => { alive = false; cancelIdle(); };
-  }, [boot, accountVersion]);
-  /** 会话用的账号：并行模式下是绑定的那个，否则是当前账号 */
-  const sessionAccount = useMemo(() => {
-    const list = accounts?.list ?? [];
-    return (current?.account ? list.find((a) => a.id === current.account) : undefined) ?? list.find((a) => a.active);
-  }, [accounts, current?.account]);
+  // 账号菜单、会话行、计费方式和额度共享同一份只读快照。
+  const engineAccounts = useEngineAccountLists(accountSnapshot);
+  const accounts = engineAccounts.claude ?? null;
+  const account = useMemo<Account | null>(() => {
+    const active = accounts?.list.find(a => a.active);
+    return active?.loggedIn ? { name: entryTitle(active), plan: active.plan } : null;
+  }, [accounts]);
+  const sessionAccounts = engineAccounts[engine] ?? null;
+  const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
+  const boundAccount = draftId ? draftPick : current?.account;
+  const missingAccount = !draftId && current?.accountMissing;
+  const modelSource = useMemo(() => selectedAccount(sessionAccounts, boundAccount, missingAccount),
+    [sessionAccounts, boundAccount, missingAccount]);
   const billing = useMemo<Billing>(() => {
-    const acc = sessionAccount;
+    const acc = modelSource;
     if (!acc?.api) return 'subscription';
     const base = acc.api.baseUrl.trim();
     return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
-  }, [sessionAccount]);
-  // 新会话草稿：模型菜单跟着底栏选的账号走（没选时是全局当前账号）；已开始的会话仍是会话账号
-  const { engineAccounts, refreshByEngine } = useEngineAccountLists(engine, accountVersion, accounts, allSessions, pins);
-  const sessionAccounts = claude ? accounts : engineAccounts[engine] ?? null;
-  const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
-  /** 额度按当前会话 / 新会话草稿所选主代理与账号取；会话、引擎、账号或账号列表变化时换函数，让额度圆环重新读取 */
-  const usageAccount = draftId ? draftPick : (current?.accountMissing ? null : current?.account ?? null);
-  const loadUsage = useCallback(
-    (refresh: boolean | 'turn') =>
-      refresh === 'turn'
-        ? api.usage(false, selId, usageAccount, 'turn', engine)
-        : api.usage(refresh, selId, usageAccount, undefined, engine),
-    [selId, engine, usageAccount, accountVersion],
-  );
-  const modelSource = useMemo(
-    () => draftModelAccount(sessionAccounts?.list, claude ? sessionAccount : sessionAccounts?.list.find((a) => a.active), draftPick),
-    [sessionAccounts, claude, sessionAccount, draftPick],
-  );
+  }, [modelSource]);
+  // 圆环只读目标样本，轮末仍保留由服务端节流的单账号采集。
+  const usageId = modelSource?.id;
+  const usageRow = useMemo(() => accountSnapshot?.rows.find(a => a.family === engine && a.id === usageId),
+    [accountSnapshot?.rows, engine, usageId]);
+  const usageKind = !accountIdentity || authLost || !usageRow || usageRow.disabled || usageRow.login.status !== 'loggedIn' ? null
+    : usageRow.family === 'claude' && !usageRow.api && !usageRow.kiro && !usageRow.codebuddy ? 'claude'
+    : usageRow.family === 'codex' && usageRow.authMode === 'chatgpt' ? 'codex'
+    : usageRow.family === 'agy' ? 'agy' : null;
+  const turnSession = activeSessionId && current?.id === activeSessionId && view?.id === activeSessionId
+    ? activeSessionId : null;
+  // 只传不含身份内容的引用；同一目标的额度更新不能打断正在观察的一轮。
+  const usageTarget = useMemo(() => ({}), [selId, engine, usageId, accountIdentity, usageKind, turnSession, usageRow?.login.lastLoginAt]);
+  const liveUsageTarget = useRef<object>();
+  useLayoutEffect(() => {
+    liveUsageTarget.current = usageTarget;
+    return () => { liveUsageTarget.current = undefined; };
+  }, [usageTarget]);
+  const usageSnapshot = useMemo(() => usageId && usageKind && usageRow
+    ? snapshotUsageForMeter(usageRow, Date.now()) : null, [usageId, usageKind, usageRow]);
+  const loadUsage = useCallback(async (refresh: boolean | 'turn') => {
+    if (!usageId || !usageKind || !usageRow || authLostRef.current || liveUsageTarget.current !== usageTarget) return null;
+    if (refresh === 'turn' && turnSession && (usageKind === 'claude' || usageKind === 'codex')) {
+      // 旧接口只有采集时间，不能区分失败保留值。只通知采集，结果由账号快照下发。
+      void api.usage(false, turnSession, usageId, 'turn', usageKind).catch(() => {});
+    }
+    return snapshotUsageForMeter(usageRow, Date.now());
+  }, [usageId, usageKind, usageTarget, turnSession, usageRow]);
   /** 任一账号生效的模型映射（会话悬浮卡片用）；订阅账号 / 没配映射 = null */
   const accountModelMapOf = useCallback((id: string) => {
     const a = accounts?.list.find((x) => x.id === id);
@@ -2388,37 +2491,31 @@ export function MainApp() {
     return hasModelMapping(m) ? m! : null;
   }, [modelSource]);
   // 模型菜单：会话所用账号实际可用的模型（CLI 报告的）。按账号记住，切会话时不闪回内置表；拉不到 = null（菜单用内置表）
-  const modelAccount = (!claude ? draftPick ?? (draftId ? null : current?.account) : null) ?? modelSource?.id ?? null;
-  const engineData = useEngineData(engine, modelAccount, accountVersion);
+  const modelAccount = modelSource?.id ?? null;
+  // 登录或模型来源变化只使旧列表失效；选中账号、额度或委派变化不触发探测。
+  const modelSourceKey = useCallback((row: AccountRow | undefined) => JSON.stringify([row?.login.status, row?.login.lastLoginAt,
+    row?.family === 'claude' ? [row.api, row.kiro?.models, row.codebuddy?.accountId]
+      : row?.family === 'pi' ? row.provider : null]), []);
+  const modelKey = useMemo(() => modelSourceKey(usageRow), [usageRow, modelSourceKey]);
+  const engineData = useEngineData(engine, modelAccount, modelKey, accountIdentity);
   const rewindEnabled = engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy' && engine !== 'codex';
   const canForkMessage = engine !== 'agy' && (engineData.caps?.fork ?? engine !== 'codex');
   modelAccountRef.current = modelAccount;
-  const modelLists = useRef(new Map<string, CliModelList | null>());
+  const modelLists = useMemo(() => new Map<string, CliModelList & { key: string }>(), [accountIdentity]);
   const [modelListTick, setModelListTick] = useState(0);
-  const storeModels = useCallback((account: string, r: CliModelList | null) => {
-    // 拉取失败不覆盖已有的
-    if (r || !modelLists.current.has(account)) modelLists.current.set(account, r);
+  const storeModels = useCallback((account: string, key: string, r: CliModelList) => {
+    modelLists.set(account, { ...r, key });
     setModelListTick((n) => n + 1);
-  }, []);
-  useEffect(() => {
-    if (!claude || !modelAccount) return;
-    let alive = true;
-    const cancelIdle = scheduleIdle(() => {
-      api.cliModels({ account: modelAccount })
-        .then((r) => { if (alive) storeModels(modelAccount, r); })
-        .catch(() => {});
-    }, { delayMs: 300, timeoutMs: 2000 });
-    return () => { alive = false; cancelIdle(); };
-  }, [claude, modelAccount, accountVersion, storeModels]);
-  const modelList = useMemo(
-    () => claude ? (modelAccount ? modelLists.current.get(modelAccount)?.models ?? null : null) : engineData.models,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [claude, engineData.models, modelAccount, modelListTick],
-  );
-  const refreshModels = useCallback(async () => {
-    if (!claude || !modelAccount) return;
-    storeModels(modelAccount, await api.cliModels({ account: modelAccount, refresh: true }));
-  }, [claude, modelAccount, storeModels]);
+  }, [modelLists]);
+  const modelList = useMemo(() => {
+    if (!claude) return engineData.models ?? null;
+    const cached = modelAccount ? modelLists.get(modelAccount) : undefined;
+    return cached?.key === modelKey ? cached.models : null;
+  }, [claude, engineData.models, modelAccount, modelKey, modelLists, modelListTick]);
+  modelListRef.current = modelList;
+  // 记忆仅展示；仍需按主线规则用已加载的可用列表校验草稿。
+  const rememberedModel = !claude && modelAccount && !modelList && (!sel || draftId)
+    ? boot?.engineConfigs?.[`${engine}:${modelAccount}`] ?? boot?.engineConfigs?.[`${engine}:`] : undefined;
   // 新会话默认按当前主代理类型恢复上次用的账号（已删除 / 停用 / 未登录则安全回退到默认账号）；
   // 每个「草稿:主代理类型」只初始化一次（draftInitRef 防止重复请求），用户清掉后不再填回。
   // Claude 且与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它。
@@ -2484,67 +2581,95 @@ export function MainApp() {
     onConfigChange({ ...config, effort });
   }, [engine, draftId, sel, config, modelList, onConfigChange]);
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
-  const [claudeLoading, setClaudeLoading] = useState<Record<string, boolean>>({});
-  const claudeRequests = useRef(new Map<string, Promise<void>>());
-  const loadClaudeModels = useCallback((accountId: string, refresh = false) => {
-    if (!refresh && modelLists.current.has(accountId)) return;
-    const pending = claudeRequests.current.get(accountId);
-    if (!refresh && pending) return pending;
-    setClaudeLoading((m) => ({ ...m, [accountId]: true }));
+  const [claudeLoadingTick, setClaudeLoadingTick] = useState(0);
+  const claudeRequests = useMemo(() => new Map<string, {
+    key: string; refresh: boolean; request: Promise<boolean>; accepts: Set<() => boolean>;
+  }>(), [modelLists]);
+  const claudeRequestsLive = useRef(claudeRequests);
+  const accountRowsRef = useRef(accountSnapshot?.rows);
+  useLayoutEffect(() => {
+    claudeRequestsLive.current = claudeRequests;
+    return () => { claudeRequests.clear(); accountRowsRef.current = undefined; };
+  }, [claudeRequests]);
+  useLayoutEffect(() => {
+    accountRowsRef.current = accountSnapshot?.rows;
+    if (!modelLists.size && !claudeRequests.size) return;
+    const rows = new Map(accountSnapshot?.rows.filter(row => row.family === 'claude' && !row.disabled && row.login.status === 'loggedIn').map(row => [row.id, row]));
+    for (const [id, item] of modelLists) if (modelSourceKey(rows.get(id)) !== item.key) modelLists.delete(id);
+    for (const [id, item] of claudeRequests) if (modelSourceKey(rows.get(id)) !== item.key) claudeRequests.delete(id);
+  }, [accountSnapshot?.rows, claudeRequests, modelLists, modelSourceKey]);
+  const alwaysAccept = () => true;
+  const requestClaudeModels = useCallback((accountId: string, refresh = false, accept?: () => boolean) => {
+    if (authLostRef.current || claudeRequestsLive.current !== claudeRequests) return Promise.resolve(false);
+    const row = accountRowsRef.current?.find(a => a.family === 'claude' && a.id === accountId);
+    if (row?.family !== 'claude' || row.disabled || row.login.status !== 'loggedIn') return Promise.resolve(false);
+    const key = modelSourceKey(row);
+    if (!refresh && modelLists.get(accountId)?.key === key) return Promise.resolve(true);
+    const pending = claudeRequests.get(accountId);
+    if (pending?.key === key && (!refresh || pending.refresh)) {
+      pending.accepts.add(accept ?? alwaysAccept);
+      return pending.request;
+    }
+    const accepts = new Set<() => boolean>([accept ?? alwaysAccept]);
+    setClaudeLoadingTick(n => n + 1);
     const request = api.cliModels({ account: accountId, refresh })
       .then((r) => {
-        if (claudeRequests.current.get(accountId) === request) storeModels(accountId, r);
+        const active = claudeRequests.get(accountId);
+        const currentRow = accountRowsRef.current?.find(a => a.family === 'claude' && a.id === accountId);
+        if (authLostRef.current || claudeRequestsLive.current !== claudeRequests || active?.request !== request || active.key !== key ||
+            !currentRow || currentRow.disabled || currentRow.login.status !== 'loggedIn' || modelSourceKey(currentRow) !== key ||
+            !hasLiveConsumer(active.accepts) || !Array.isArray(r?.models)) return false;
+        storeModels(accountId, key, r);
+        return true;
       })
-      .catch(() => {})
+      .catch(() => false)
       .finally(() => {
-        if (claudeRequests.current.get(accountId) === request) {
-          claudeRequests.current.delete(accountId);
-          setClaudeLoading((m) => (m[accountId] ? { ...m, [accountId]: false } : m));
+        if (claudeRequestsLive.current === claudeRequests && claudeRequests.get(accountId)?.request === request) {
+          claudeRequests.delete(accountId);
+          setClaudeLoadingTick(n => n + 1);
         }
       });
-    claudeRequests.current.set(accountId, request);
+    claudeRequests.set(accountId, { key, refresh, request, accepts });
     return request;
-  }, [storeModels]);
+  }, [claudeRequests, modelLists, modelSourceKey, storeModels]);
+  const loadClaudeModels = useCallback(async (id: string, refresh = false) => {
+    await requestClaudeModels(id, refresh);
+  }, [requestClaudeModels]);
+  const loadSessionModels = useCallback((id: string, accept?: () => boolean) =>
+    requestClaudeModels(id, false, accept), [requestClaudeModels]);
+  const refreshModels = useCallback(async () => {
+    if (modelAccount) await loadClaudeModels(modelAccount, true);
+  }, [modelAccount, loadClaudeModels]);
+  const openModels = useCallback(() => {
+    if (!modelAccount) return;
+    if (claude) void loadClaudeModels(modelAccount);
+    else void engineData.refresh(false);
+  }, [claude, modelAccount, loadClaudeModels, engineData.refresh]);
   const claudeSubagentModels = useMemo(() => {
     const out: Record<string, ClaudeAccountModels> = {};
+    const rows = new Map(accountSnapshot?.rows.filter(row => row.family === 'claude' && !row.disabled && row.login.status === 'loggedIn').map(row => [row.id, row]));
     for (const acc of accounts?.list ?? []) {
       const m = acc.api?.models ?? acc.kiro?.models;
+      const cached = modelLists.get(acc.id);
+      const pending = claudeRequests.get(acc.id);
+      const key = cached || pending ? modelSourceKey(rows.get(acc.id)) : undefined;
       out[acc.id] = {
-        list: modelLists.current.get(acc.id)?.models ?? null,
+        list: cached && cached.key === key ? cached.models : null,
         map: hasModelMapping(m) ? m! : null,
-        loading: !!claudeLoading[acc.id],
+        loading: !!pending && pending.key === key,
       };
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accounts, modelListTick, claudeLoading]);
-  const delegateEpoch = useRef(0);
-  const delegateSeqs = useRef(new Map<string, number>());
-  const [delegateModels, setDelegateModels] = useState<Record<string, DelegateModelsEntry>>({});
-  const loadDelegateModels = useCallback((backend: DelegateBackendId, accountId: string, refresh: boolean) => {
-    const key = `${backend}:${accountId}`;
-    const epoch = delegateEpoch.current;
-    const seq = (delegateSeqs.current.get(key) ?? 0) + 1;
-    delegateSeqs.current.set(key, seq);
-    setDelegateModels((prev) => ({
-      ...prev,
-      [key]: { list: prev[key]?.list ?? null, error: null, loading: true },
-    }));
-    api.delegateModels({ backend, account: accountId, refresh })
-      .then((list) => {
-        if (delegateEpoch.current === epoch && delegateSeqs.current.get(key) === seq) {
-          setDelegateModels((prev) => ({ ...prev, [key]: { list, error: null, loading: false } }));
-        }
-      })
-      .catch((e) => {
-        if (delegateEpoch.current === epoch && delegateSeqs.current.get(key) === seq) {
-          setDelegateModels((prev) => ({
-            ...prev,
-            [key]: { list: prev[key]?.list ?? null, error: errText(e), loading: false },
-          }));
-        }
-      });
-  }, []);
+  }, [accounts, accountSnapshot?.rows, modelLists, modelSourceKey, modelListTick, claudeLoadingTick, claudeRequests]);
+  const { delegateEpoch, setDelegateModels, delegateModels, loadDelegateModels } = useDelegateModels(accountIdentity, accountSnapshot?.rows, authLostRef);
+  const taskAccounts = subagents?.accounts;
+  const taskDefaults = subagents?.defaultAccounts;
+  const taskModelSources = useMemo(() => taskAccounts ? {
+    accounts: taskAccounts, defaultAccounts: taskDefaults,
+    claudeModels: claudeSubagentModels, delegateModels,
+    onLoadClaude: loadClaudeModels, onLoadDelegate: loadDelegateModels,
+  } : null, [taskAccounts, taskDefaults, claudeSubagentModels, delegateModels, loadClaudeModels, loadDelegateModels]);
   // 点花费图的柱子：滚到会话流里的这一轮，并短暂高亮；若该轮尚未加载（分页模式），先按需向上加载到位
   const scrollAndFlashTurn = useCallback((turnId: string) => {
     const id = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(turnId) : turnId;
@@ -2727,7 +2852,7 @@ export function MainApp() {
     engine,
     accounts: sessionAccounts,
     engineAccounts,
-    refreshByEngine,
+    identity: accountIdentity,
     engineConfigs: boot?.engineConfigs,
     current: activeSessionId ? current : null,
     view,
@@ -2737,7 +2862,7 @@ export function MainApp() {
     contextTokens: liveContext?.usedTokens ?? null,
     findSession,
     models: claudeSubagentModels,
-    loadModels: loadClaudeModels,
+    loadModels: loadSessionModels,
     accountConfigs: boot?.accountConfigs,
     defaults: boot?.defaults ?? null,
     config: activeSessionId ? config : null,
@@ -2747,6 +2872,10 @@ export function MainApp() {
   const proxyLockRef = useRef(proxyLock);
   proxyLockRef.current = proxyLock;
   const beforeSend = useCallback(() => {
+    if (authLostRef.current) {
+      flash('授权已失效，请重新授权');
+      return false;
+    }
     if (!wsConnectedRef.current) {
       flash('连接已断开，消息暂未发送');
       return false;
@@ -2755,20 +2884,23 @@ export function MainApp() {
       flash(proxyLockRef.current);
       return false;
     }
-    if (!claude && (!sel || draftId) && !modelAccount) {
+    if ((!claude || draftPick) && (!sel || draftId) && !modelAccount) {
       flash('请先选择可用的执行账号');
       return false;
     }
     if (!claude && (!sel || draftId) && !modelList?.some((m) => m.value === config.model)) {
-      flash('该账号暂无可用模型');
+      if (!modelList) {
+        void engineData.refresh(false);
+        flash('正在加载模型，请确认模型后再发送');
+      } else flash(modelList.length ? '请选择可用模型' : '该账号暂无可用模型');
       return false;
     }
-    if (activeSessionId && current?.accountMissing) {
+    if (activeSessionId && current && (current.accountMissing || (current.account && sessionAccounts && !modelAccount))) {
       acctUi.openDialog(current, null);
       return false;
     }
     return true;
-  }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, modelAccount, modelList, config.model, flash]);
+  }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -3390,6 +3522,13 @@ export function MainApp() {
 
   // ───────────── 渲染 ─────────────
 
+  if (!boot && authLost) {
+    return (
+      <div className="cz-app__fatal" role="alert">
+        授权已失效，请重新授权
+      </div>
+    );
+  }
   if (fatal) {
     return (
       <div className="cz-app__fatal">
@@ -3534,10 +3673,16 @@ export function MainApp() {
         </Suspense>
       )}
       <DrainBanner state={drainState} hidden={!wsConnected} />
-      {!wsConnected && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
+      {authLost && <div className="cz-app__notice cz-app__notice--warn" role="alert">授权已失效，请重新授权</div>}
+      {!wsConnected && !authLost && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
       <ProxyBanner readiness={proxyReadiness} onOpen={() => openEvolve(null, 'network')} hidden={!wsConnected || !!notice || (drainState.active && drainState.phase !== 'idle')} />
       {!notice?.tone && noticeView}
-      <div className="cz-app__composer" ref={composerWrapRef}>
+      <div className="cz-app__composer" ref={composerWrapRef} onClickCapture={(event) => {
+        // 主线 ModelMenu 用 click 切换展开状态；只在展开前读取，不改菜单或强制刷新。
+        if (event.target instanceof Element && event.target.closest('.cz-composer__foot button.cz-model__trigger[aria-expanded="false"]:enabled')) {
+          openModels();
+        }
+      }}>
         {/* 首次出现待处理请求后再加载并保持挂载：intent / plan 走操作条 PromptBar，question / compact 走弹窗卡 PromptPanel */}
         {promptLoaded && (
           <Suspense fallback={null}>
@@ -3603,9 +3748,12 @@ export function MainApp() {
           previewRawUrl={api.previewRawUrl}
           slashCommands={slashCommands}
           skills={skills}
-          config={claude ? config : { ...config, engine, ultracode: false }}
+          config={claude ? config : { ...config, engine, ultracode: false,
+            ...(rememberedModel && { model: rememberedModel.model, effort: rememberedModel.effort }) }}
           onConfigChange={onConfigChange}
           loadUsage={loadUsage}
+          usageTarget={usageTarget}
+          usageSnapshot={usageSnapshot}
           disabled={!!view?.loading}
           lock={proxyLock}
           ultracodeAvailable={claude ? view?.applied?.ultracodeAvailable : false}
@@ -3974,7 +4122,6 @@ export function MainApp() {
             deleted={deleted}
             currentSessionId={sel?.id ?? null}
             account={account}
-            accountVersion={accountVersion}
             remote={boot?.remote ?? false}
             collabDir={collabDir}
             evolveFocusId={evolveFocusId}
@@ -4242,7 +4389,7 @@ export function MainApp() {
       )}
       {tasksLoaded && (
         <Suspense fallback={null}>
-          <TasksPanel open={tasksOpen} onClose={closeTasks} sessions={taskSessions} onOpenSession={jumpToSession} />
+          <TasksPanel open={tasksOpen} onClose={closeTasks} sessions={taskSessions} onOpenSession={jumpToSession} modelSources={taskModelSources} />
         </Suspense>
       )}
       {chromeExtLoaded && (

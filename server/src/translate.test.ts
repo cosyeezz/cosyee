@@ -3,6 +3,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { scheduler } from './scheduler/index.js';
 import {
   DEFAULT_AUXILIARY_MODELS_CONFIG,
@@ -27,6 +29,7 @@ import { createCodexRunner } from './translate/codexRunner.js';
 import { piTranslateArgs } from './translate/piRunner.js';
 import { sanitizeAuxiliaryConfig, sanitizeAuxiliaryTranslateConfig, StateStore } from './workspaces.js';
 
+const stores = new TestStores();
 const tmpDirs: string[] = [];
 function tmpDir(): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-translate-'));
@@ -36,7 +39,10 @@ function tmpDir(): string {
 afterEach(async () => {
   await scheduler.shutdown();
   vi.useRealTimers();
-  for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  try { await stores.close(); } finally {
+    vi.unstubAllEnvs();
+    for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  }
 });
 
 const CLAUDE: SubagentRoute = { backend: 'claude', group: 'claude', model: 'haiku', effort: null };
@@ -90,21 +96,27 @@ describe('sanitizeAuxiliaryConfig', () => {
 
   it('持久化到 state.json 的 auxiliary 字段，坏数据落回默认', async () => {
     const dir = tmpDir();
+    stubFixtureHome(dir);
     const file = path.join(dir, 'state.json');
-    const s = new StateStore(file);
+    const s = stores.track(new StateStore(file));
+    const migrationId = s.accountDb.migrationId;
     expect(s.getAuxiliaryConfig()).toEqual(DEFAULT_AUXILIARY_MODELS_CONFIG);
     const next: AuxiliaryModelsConfig = {
       translate: { route: CB, warm: false, ...LANGS },
       title: { route: CLAUDE },
     };
     s.setAuxiliaryConfig(next);
-    await s.idle();
+    await stores.close();
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).auxiliary).toEqual(next);
-    expect(new StateStore(file).getAuxiliaryConfig()).toEqual(next);
+    expect(stores.track(new StateStore(file)).getAuxiliaryConfig()).toEqual(next);
+    await stores.close();
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(raw.migrationId).toBe(migrationId);
     raw.auxiliary = { translate: { route: { backend: 'pi', group: 'claude', model: null } } };
     fs.writeFileSync(file, JSON.stringify(raw));
-    expect(new StateStore(file).getAuxiliaryConfig()).toEqual(DEFAULT_AUXILIARY_MODELS_CONFIG);
+    const reloaded = stores.track(new StateStore(file));
+    expect(reloaded.accountDb.migrationId).toBe(migrationId);
+    expect(reloaded.getAuxiliaryConfig()).toEqual(DEFAULT_AUXILIARY_MODELS_CONFIG);
   });
 });
 
@@ -774,7 +786,8 @@ describe('POST /api/translate（NDJSON）', () => {
 describe('HTTP /api/auxiliary/config（删除旧 /api/translate/config）', () => {
   it('GET / POST /api/auxiliary/config 读写校验并联动翻译服务，旧 /api/translate/config 返回 404', async () => {
     const dir = tmpDir();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    stubFixtureHome(dir);
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const applyConfig = vi.fn((c: AuxiliaryTranslateConfig) => ({ config: c, status: c.route && c.warm ? ('ready' as const) : ('off' as const), modelLabel: c.route?.model ?? undefined }));
     const translate = {
       state: () => {

@@ -1,9 +1,8 @@
 // API 账号：不走 claude.ai 登录，而是用 API Key（可自定义 Base URL，用于第三方兼容服务 / 代理）。
-// 配置存在账号目录里的私有文件（不在共享链接里，移除账号时随目录一起删掉）；启动 claude 时注入环境变量。
-// 密钥绝不下发前端，列表里只给 Base URL 与密钥末 4 位。
+// 凭据、来源绑定和完整运行地址留在账号私有文件；类型和映射只由账号数据库提供。
 import fs from 'node:fs';
 import path from 'node:path';
-import { accountsRoot } from '../paths.js';
+import type { AccountApi } from './database.js';
 import { type AccountApiInfo, type ApiAuthType, type ApiModelMap, type ApiModelTarget, type KiroLoginMethod, MODEL_ALIASES, type ModelAlias } from '@cosyee/shared';
 
 export const API_FILE = 'cosyee-api.json';
@@ -109,20 +108,14 @@ function parseApiConfigRaw(raw: string): ApiConfig | null {
   try {
     const j = JSON.parse(raw) as Record<string, unknown>;
     if (!j || typeof j !== 'object' || typeof j.apiKey !== 'string' || !j.apiKey) return null;
-    const models = normalizeModelMap(j.models);
     const kiro = parseKiroMeta(j.kiro);
     const codebuddy = kiro ? null : parseCodeBuddyMeta(j.codebuddy);
-    const tag = j.tag === undefined ? null : normalizeApiTag(j.tag);
     return {
       baseUrl: typeof j.baseUrl === 'string' ? j.baseUrl : '',
       apiKey: j.apiKey,
       authType: j.authType === 'authToken' ? 'authToken' : 'apiKey',
-      ...(models ? { models } : {}),
-      // 有「模型来源」的账号（Kiro / CodeBuddy）按落盘标记；普通 API 的映射本来就是用户在表单里配的，视为单独配置
-      ...(models && ((kiro || codebuddy) ? j.modelsCustom === true : j.modelsCustom !== false) ? { modelsCustom: true } : {}),
       ...(kiro ? { kiro } : {}),
       ...(codebuddy ? { codebuddy } : {}),
-      ...(tag !== null ? { tag } : {}),
     };
   } catch {
     return null;
@@ -139,56 +132,48 @@ export function readApiConfig(dir: string | null | undefined): ApiConfig | null 
   }
 }
 
-/** 组映射文件：放在账号根目录下（同步读取，启动 claude 的环境生成与列表下发共用） */
+/** 仅供旧数据迁移定位文件。 */
 export const API_GROUPS_FILE = 'cosyee-api-groups.json';
 
 /** 同类型（相同 tag）API 账号共享的模型映射；目前只有 models */
 export type ApiGroupMaps = Record<string, { models: ApiModelMap }>;
 
-function apiGroupsFile(): string {
-  return path.join(accountsRoot(), API_GROUPS_FILE);
-}
-
-/** 读组映射；文件不存在 / 损坏 = 没有。tag 不合法的、映射为空的项丢掉 */
-export function readApiGroups(): ApiGroupMaps {
-  try {
-    const j = JSON.parse(fs.readFileSync(apiGroupsFile(), 'utf8')) as Record<string, unknown>;
-    const out: ApiGroupMaps = {};
-    if (!j || typeof j !== 'object' || Array.isArray(j)) return out;
-    for (const [tag, v] of Object.entries(j)) {
-      if (!API_TAG_RE.test(tag) || !v || typeof v !== 'object') continue;
-      const models = normalizeModelMap((v as Record<string, unknown>).models);
-      if (models) out[tag] = { models };
-    }
-    return out;
-  } catch {
-    return {};
+/** 运行配置只从指定账号目录补凭据和动态地址，拒绝来源漂移。 */
+export function joinApiConfig(file: ApiConfig | null, api: AccountApi | undefined): ApiConfig | null {
+  if (!file || !api) return null;
+  const kind = file.kiro ? 'kiro' : file.codebuddy ? 'codebuddy' : 'api';
+  if (api.kind !== kind || api.codebuddyAccountId !== file.codebuddy?.accountId) return null;
+  // 托管网关端口可变，普通 API 的私有地址必须与 SQL 中登记的来源一致。
+  if (kind === 'api') {
+    try {
+      if ((file.baseUrl ? new URL(file.baseUrl).origin : undefined) !== api.origin) return null;
+    } catch { return null; }
   }
-}
-
-export function writeApiGroups(groups: ApiGroupMaps): void {
-  const file = apiGroupsFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(groups, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, file);
+  return {
+    apiKey: file.apiKey, baseUrl: file.baseUrl, authType: api.authType ?? file.authType,
+    ...(file.codebuddy && { codebuddy: file.codebuddy }),
+    ...(file.kiro && { kiro: file.kiro }),
+    ...(api.tag !== undefined ? { tag: api.tag } : {}),
+    ...(api.models ? { models: api.models } : {}),
+    ...(api.modelsCustom && api.models ? { modelsCustom: true } : {}),
+  };
 }
 
 /**
  * 生效的模型映射（env 生成与下发前端共用同一个函数，保证显示与实际调用一致）：
  * 账号单独配置（modelsCustom）> 所在类型的组映射 > 账号自身的默认 / 自动映射。
  */
-export function effectiveModels(cfg: ApiConfig, groups: ApiGroupMaps = readApiGroups()): ApiModelMap | undefined {
+export function effectiveModels(cfg: ApiConfig, groups: ApiGroupMaps = {}): ApiModelMap | undefined {
   if (cfg.modelsCustom && cfg.models) return cfg.models;
   const tag = effectiveApiTag(cfg);
   return (tag ? groups[tag]?.models : undefined) ?? cfg.models;
 }
 
 /** 组映射是否正在覆盖这个账号自身的映射 */
-export function followsGroupModels(cfg: ApiConfig, groups: ApiGroupMaps = readApiGroups()): boolean {
+export function followsGroupModels(cfg: ApiConfig, groups: ApiGroupMaps = {}): boolean {
   if (cfg.modelsCustom && cfg.models) return false;
   const tag = effectiveApiTag(cfg);
-  return !!(tag && groups[tag]);
+  return !!(tag && groups[tag]?.models);
 }
 
 /** 把生效映射套到配置上（只读副本，不能写回账号文件） */
@@ -199,17 +184,20 @@ export function withEffectiveModels(cfg: ApiConfig | null, groups?: ApiGroupMaps
   return models ? { ...rest, models } : rest;
 }
 
-/** 读账号目录的 API 配置并套上组映射：给「用映射」的消费方（启动 claude、委派模型列表、账号列表） */
+/** 仅保留旧调用方的凭据读取，生效映射须由 Accounts.resolveApi 提供。 */
 export function readEffectiveApiConfig(dir: string | null | undefined): ApiConfig | null {
-  return withEffectiveModels(readApiConfig(dir));
+  return readApiConfig(dir);
 }
 
-/** 异步读账号目录里的 API 配置（不阻塞事件循环） */
-export async function readApiConfigAsync(dir: string | null | undefined): Promise<ApiConfig | null> {
+/** 采集时仅 ENOENT 表示确实缺失。暂时无法读取或解析时保留原观测。 */
+export async function readApiConfigAsync(dir: string | null | undefined, strict = false): Promise<ApiConfig | null> {
   if (!dir) return null;
   try {
-    return parseApiConfigRaw(await fs.promises.readFile(path.join(dir, API_FILE), 'utf8'));
-  } catch {
+    const value = parseApiConfigRaw(await fs.promises.readFile(path.join(dir, API_FILE), 'utf8'));
+    if (strict && !value) throw new Error('账号配置不可用');
+    return value;
+  } catch (e) {
+    if (strict && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('账号配置不可用');
     return null;
   }
 }
@@ -219,7 +207,11 @@ export function writeApiConfig(dir: string, cfg: ApiConfig): void {
   const file = path.join(dir, API_FILE);
   const tmp = `${file}.tmp`;
   // 旧格式落盘时还原成 { method, port }，保证迁移前后读写一致
-  const out = cfg.kiro && isLegacyKiro(cfg.kiro) ? { ...cfg, kiro: { method: cfg.kiro.method, port: cfg.kiro.legacyPort } } : cfg;
+  const out = {
+    baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, authType: cfg.authType,
+    kiro: cfg.kiro && isLegacyKiro(cfg.kiro) ? { method: cfg.kiro.method, port: cfg.kiro.legacyPort } : cfg.kiro,
+    codebuddy: cfg.codebuddy,
+  };
   fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmp, file);
 }
@@ -228,16 +220,20 @@ export function writeApiConfig(dir: string, cfg: ApiConfig): void {
 export function apiHost(baseUrl: string): string {
   if (!baseUrl) return OFFICIAL_HOST;
   try {
-    return new URL(baseUrl).host || baseUrl;
+    return new URL(baseUrl).host || 'API';
   } catch {
-    return baseUrl;
+    return 'API';
   }
 }
 
-/** 下发给前端的信息：不含密钥本身 */
+/** 旧列表仅展示 origin。编辑时省略地址，由服务端按账号补全私有路径。 */
 export function apiInfo(cfg: ApiConfig): AccountApiInfo {
+  let baseUrl = '';
+  if (cfg.baseUrl) {
+    try { baseUrl = new URL(cfg.baseUrl).origin; } catch { /* 不回显无效地址 */ }
+  }
   return {
-    baseUrl: cfg.baseUrl,
+    baseUrl,
     authType: cfg.authType,
     keyHint: cfg.apiKey.length > 8 ? cfg.apiKey.slice(-4) : '',
     ...(cfg.models ? { models: cfg.models } : {}),

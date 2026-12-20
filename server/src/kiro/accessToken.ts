@@ -30,6 +30,8 @@ export interface KiroTokenSourceDeps {
   dataDir(): string;
   /** Kiro 账号 id → Cosyee 账号目录（不是 Kiro 账号返回 null） */
   accountDir(accountId: string): string | null;
+  /** 仅当前允许运行的账号有代次；未接入的旧调用方仍按原目录及绑定校验。 */
+  generation?(accountId: string): number | undefined;
   now?: () => number;
   /** 日志（默认 console.warn）；消息不含令牌等敏感值 */
   log?: (msg: string) => void;
@@ -130,58 +132,100 @@ export function readKiroProfileArn(credsFile: string, credentialId: number): str
   return readCredField(credsFile, credentialId, 'profileArn');
 }
 
+type TokenBinding = {
+  dir: string;
+  generation: number | undefined;
+  credentialId: number;
+  keyId: number;
+  method: KiroLoginMethod;
+  cache?: { token: KiroAccessToken; expMs: number };
+  inflight?: Promise<KiroAccessToken>;
+};
+
 export class KiroTokenSource {
   private readonly deps: KiroTokenSourceDeps;
   private readonly now: () => number;
-  private readonly cache = new Map<string, { token: KiroAccessToken; expMs: number }>();
-  private readonly inflight = new Map<string, Promise<KiroAccessToken>>();
+  /** 每个账号只保留当前绑定。解绑后旧请求只持有旧对象，不能清除新版请求。 */
+  private readonly bindings = new Map<string, TokenBinding>();
 
   constructor(deps: KiroTokenSourceDeps) {
     this.deps = deps;
     this.now = deps.now ?? Date.now;
   }
 
-  private meta(accountId: string): { credentialId: number; method: KiroLoginMethod } {
-    const dir = this.deps.accountDir(accountId);
-    const api = dir ? readApiConfig(dir) : null;
-    if (!api?.kiro) throw new Error('不是 Kiro 账号');
-    if (isLegacyKiro(api.kiro)) throw new Error('这个 Kiro 账号是旧版独立端口账号，不能用于 Kiro CLI：请重新登录该账号');
-    return { credentialId: api.kiro.credentialId, method: api.kiro.method };
+  private binding(id: string): TokenBinding {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw new Error('不是 Kiro 账号');
+    let dir: string | null;
+    let generation: number | undefined;
+    try {
+      dir = this.deps.accountDir(id);
+      generation = this.deps.generation?.(id);
+    } catch {
+      this.forget(id);
+      throw new Error('账号状态已变化');
+    }
+    if (!dir || (this.deps.generation && (generation === undefined || !Number.isSafeInteger(generation) || generation < 1))) {
+      this.forget(id);
+      throw new Error('不是 Kiro 账号');
+    }
+    const meta = readApiConfig(dir)?.kiro;
+    if (!meta || isLegacyKiro(meta)) {
+      this.forget(id);
+      throw new Error(meta ? '这个 Kiro 账号是旧版独立端口账号，不能用于 Kiro CLI：请重新登录该账号' : '不是 Kiro 账号');
+    }
+    const { credentialId, keyId, method } = meta;
+    const old = this.bindings.get(id);
+    if (old && old.dir === dir && old.generation === generation && old.credentialId === credentialId
+      && old.keyId === keyId && old.method === method) return old;
+    const current = { dir, generation, credentialId, keyId, method };
+    this.bindings.set(id, current);
+    return current;
+  }
+
+  private recheck(id: string, binding: TokenBinding): void {
+    if (this.bindings.get(id) !== binding || this.binding(id) !== binding) throw new Error('账号状态已变化');
   }
 
   /** 同步：API Key 账号的密钥；其它返回 null */
   apiKey(accountId: string): string | null {
-    let m: { credentialId: number; method: KiroLoginMethod };
     try {
-      m = this.meta(accountId);
+      const binding = this.binding(accountId);
+      if (binding.method !== 'apiKey') return null;
+      const key = readKiroApiKey(kiroCredsPath(this.deps.dataDir()), binding.credentialId);
+      this.recheck(accountId, binding);
+      return key;
     } catch {
       return null;
     }
-    if (m.method !== 'apiKey') return null;
-    return readKiroApiKey(kiroCredsPath(this.deps.dataDir()), m.credentialId);
   }
 
   /** 应答 _kiro/auth/getAccessToken */
   accessToken(accountId: string): Promise<KiroAccessToken> {
-    const hit = this.cache.get(accountId);
-    if (hit && hit.expMs - this.now() > CACHE_MARGIN_MS) return Promise.resolve(hit.token);
-    const running = this.inflight.get(accountId);
-    if (running) return running;
-    const p = this.fetch(accountId).finally(() => {
-      if (this.inflight.get(accountId) === p) this.inflight.delete(accountId);
-    });
-    this.inflight.set(accountId, p);
-    return p;
+    try {
+      const binding = this.binding(accountId);
+      if (binding.method === 'apiKey') throw new Error('API Key 账号不使用访问令牌');
+      const hit = binding.cache;
+      if (hit && hit.expMs - this.now() > CACHE_MARGIN_MS) return Promise.resolve(hit.token);
+      delete binding.cache;
+      if (binding.inflight) return binding.inflight;
+      const pending = this.fetch(accountId, binding);
+      binding.inflight = pending;
+      const clear = () => { delete binding.inflight; };
+      void pending.then(clear, clear);
+      return pending;
+    } catch (e) {
+      return Promise.reject(new Error(`Kiro 账号凭据不可用：${sanitizeKiroError(e)}`));
+    }
   }
 
-  /** 账号删除 / 重新登录后丢掉缓存 */
+  /** 账号删除 / 重新登录后同时作废缓存及仍在等待的结果。 */
   forget(accountId?: string): void {
-    if (accountId === undefined) this.cache.clear();
-    else this.cache.delete(accountId);
+    if (accountId === undefined) this.bindings.clear();
+    else this.bindings.delete(accountId);
   }
 
-  private async exportOne(credentialId: number, method: KiroLoginMethod): Promise<{ token: KiroAccessToken; expMs: number } | null> {
-    const r = await this.deps.request('GET', `/credentials/export?ids=${credentialId}`);
+  private exported(r: AdminResponse, binding: TokenBinding): { token: KiroAccessToken; expMs: number } | null {
+    const { credentialId, method } = binding;
     if (!r.ok) throw new Error(adminErrorMessage(r, `读取 Kiro 凭据失败（HTTP ${r.status}）`));
     const item = pickExportedCredential(r.json, credentialId);
     const got = item ? toAccessToken(item, method) : null;
@@ -198,19 +242,23 @@ export class KiroTokenSource {
     (this.deps.log ?? ((m: string) => console.warn(`[kiro] ${m}`)))(msg);
   }
 
-  private async fetch(accountId: string): Promise<KiroAccessToken> {
+  private async fetch(accountId: string, binding: TokenBinding): Promise<KiroAccessToken> {
     try {
-      const { credentialId, method } = this.meta(accountId);
-      if (method === 'apiKey') throw new Error('API Key 账号不使用访问令牌');
-      let got = await this.exportOne(credentialId, method);
+      const pathname = `/credentials/export?ids=${binding.credentialId}`;
+      const first = await this.deps.request('GET', pathname);
+      this.recheck(accountId, binding);
+      let got = this.exported(first, binding);
       if (!got || got.expMs - this.now() < REFRESH_MARGIN_MS) {
-        const r = await this.deps.request('POST', `/credentials/${credentialId}/refresh`);
+        const r = await this.deps.request('POST', `/credentials/${binding.credentialId}/refresh`);
+        this.recheck(accountId, binding);
         if (!r.ok) throw new Error(adminErrorMessage(r, `刷新 Kiro 令牌失败（HTTP ${r.status}）`));
-        got = await this.exportOne(credentialId, method);
+        const refreshed = await this.deps.request('GET', pathname);
+        this.recheck(accountId, binding);
+        got = this.exported(refreshed, binding);
       }
       if (!got) throw new Error('kiro.rs 里没有这个账号的访问令牌');
       if (got.expMs - this.now() < 180_000) throw new Error('Kiro 访问令牌已过期且刷新失败');
-      this.cache.set(accountId, got);
+      binding.cache = got;
       return got.token;
     } catch (e) {
       throw new Error(`Kiro 账号凭据不可用：${sanitizeKiroError(e)}`);

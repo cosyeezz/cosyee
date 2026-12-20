@@ -13,7 +13,9 @@ import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { getDelegateTuning, setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
+const stores = new TestStores();
 afterEach(() => setDelegateTuning(undefined));
 
 describe('sanitizeDelegateTuning', () => {
@@ -98,17 +100,18 @@ describe('持久化与视图', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-tuning-state-'));
     try {
       const file = path.join(dir, 'state.json');
-      const store = new StateStore(file);
+      const store = stores.track(new StateStore(file));
       expect(store.getDelegateTuning()).toEqual({ extraDenied: {}, allowed: {} });
       store.setDelegateTuning({ extraDenied: { kirocli: ['web_fetch'] }, allowed: {} });
       await store.idle();
-      expect(new StateStore(file).getDelegateTuning().extraDenied.kirocli).toEqual(["web_fetch"]);
+      expect(stores.track(new StateStore(file)).getDelegateTuning().extraDenied.kirocli).toEqual(["web_fetch"]);
       setDelegateTuning(store.getDelegateTuning());
       expect(getDelegateTuning().extraDenied.kirocli).toEqual(['web_fetch']);
       const view = delegateTuningView(store.getDelegateTuning());
       expect(view.backends.kirocli!.effective).toEqual([...KIROCLI_EXCLUDED_TOOLS, 'web_fetch']);
       expect(view.backends.agy!.kind).toBe('allow');
     } finally {
+      await stores.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -119,25 +122,30 @@ describe('探测版本记录（P2）', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-probe-state-'));
     try {
       const file = path.join(dir, 'state.json');
-      const store = new StateStore(file);
+      const store = stores.track(new StateStore(file));
       expect(store.delegateProbeStale({ codex: '0.172.0', agy: null }, 1)).toEqual([]);
       expect(store.delegateProbeStale({ codex: '0.173.0' }, 2)).toEqual([{ backend: 'codex', from: '0.172.0', to: '0.173.0' }]);
       store.recordDelegateProbe('codex', '0.173.0', 3);
       expect(store.delegateProbeStale({ codex: '0.173.0' }, 4)).toEqual([]);
       await store.idle();
-      expect(new StateStore(file).state.delegateProbe).toEqual({ codex: { version: '0.173.0', at: 3 } });
+      expect(stores.track(new StateStore(file)).state.delegateProbe).toEqual({ codex: { version: '0.173.0', at: 3 } });
     } finally {
+      await stores.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
 describe('agent 接口 /api/delegate/agent/*', () => {
-  it('agent 令牌可读写覆盖、记录探测版本；子代理状态带上版本变化', async () => {
+  it('agent 令牌可读写覆盖、记录探测版本；子代理状态带上版本变化', async ({ onTestFinished }) => {
     const { createHandler } = await import('./http.js');
     const http = await import('node:http');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-tuning-http-'));
-    const store = new StateStore(path.join(dir, 'state.json'));
+    onTestFinished(async () => {
+      await stores.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     let codexVersion = '0.172.0';
     let notified = 0;
     const AGENT = 'agent-token';
@@ -177,9 +185,7 @@ describe('agent 接口 /api/delegate/agent/*', () => {
       expect(notified).toBe(1);
       expect((await sub()).probeStale).toBeUndefined();
     } finally {
-      server.close();
-      await store.idle();
-      fs.rmSync(dir, { recursive: true, force: true });
+      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     }
   });
 });

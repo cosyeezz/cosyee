@@ -1,0 +1,164 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { withEffectiveModels, writeApiConfig, type ApiConfig } from '../accounts/api-config.js';
+import type { PersistedJob } from '../delegate/record.js';
+import type { AccountEntry } from '@cosyee/shared';
+import { claudeListOutput } from '../accountProbeOutput.js';
+import { apiFlagEnv, claudeEnv, setBeforeClaudeEnv, setClaudeApiResolver } from './bin.js';
+import { Manager, type ManagerOptions, type SessionAccounts } from './manager.js';
+
+const alias = (id: string) => ({ alias: { sonnet: { id } } });
+const base: ApiConfig = { apiKey: 'fixture-key', authType: 'apiKey', baseUrl: 'https://example.invalid/private', models: alias('own') };
+const job: PersistedJob = {
+  conversationId: 'job', toolUseId: 'tool', description: 'test', agent: 'test', background: true, state: 'running', startedAt: 1,
+};
+let dir: string;
+let manager: Manager | undefined;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-account-'));
+});
+
+afterEach(async () => {
+  setBeforeClaudeEnv(null);
+  setClaudeApiResolver(null);
+  await manager?.shutdown();
+  manager = undefined;
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function session(options: Partial<SessionAccounts>, extra: Partial<ManagerOptions> = {}) {
+  const accounts: SessionAccounts = {
+    resolve: vi.fn(() => ({ id: 'other', dir: null })), prepare: vi.fn(), bind: vi.fn(),
+    ...options,
+  };
+  manager = new Manager({
+    dots: { markUnread: vi.fn(), setBackground: vi.fn() } as unknown as ManagerOptions['dots'],
+    sessions: {} as ManagerOptions['sessions'], deferRecover: true, accounts, ...extra,
+  });
+  return { manager, accounts };
+}
+
+it.each([
+  [undefined, false, 'group'], ['', false, 'own'], [undefined, true, 'custom'],
+] as const)('主进程、子空间、settings 和对齐共用账号映射 tag=%s custom=%s', (tag, custom, expected) => {
+  const id = path.basename(dir);
+  let url = base.baseUrl;
+  const resolveApi = vi.fn((accountId: string, main: string | null) => {
+    if (accountId !== id || main !== dir) return null;
+    return withEffectiveModels({
+      ...base, baseUrl: url, codebuddy: { accountId: 'upstream' }, tag,
+      ...(custom ? { modelsCustom: true, models: alias('custom') } : {}),
+    }, { wb: { models: alias('group') } });
+  });
+  setClaudeApiResolver(resolveApi);
+  setBeforeClaudeEnv(() => { url = 'http://127.0.0.1:1234'; });
+  const env = claudeEnv(path.join(dir, 'child'), dir, dir);
+  expect(env.ANTHROPIC_BASE_URL).toBe(url);
+  expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe(expected);
+  expect(claudeEnv(dir).ANTHROPIC_DEFAULT_SONNET_MODEL).toBe(expected);
+  expect(apiFlagEnv(dir, false)?.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe(expected);
+  const { manager } = session({ resolveApi, validateTarget: () => ({ ok: true, dir }) });
+  expect(manager.modelAvailableOnAccount('sid', id, 'opus')).toBe(false);
+  expect(manager.modelAvailableOnAccount('sid', id, 'sonnet')).toBe(true);
+});
+
+it('解析返回空时不能重新读文件，解析异常不回显地址与凭据', () => {
+  writeApiConfig(dir, base);
+  setClaudeApiResolver(() => null);
+  expect(claudeEnv(dir).ANTHROPIC_API_KEY).toBeUndefined();
+  expect(apiFlagEnv(dir, false)).toBeNull();
+  setClaudeApiResolver(() => { throw new Error(base.baseUrl + base.apiKey); });
+  expect(() => claudeEnv(dir)).toThrow(/^Claude 账号配置不可用$/);
+});
+
+it('显式空标签不推断，桥接不改动解析结果，不在列表泄露配置', () => {
+  const id = path.basename(dir);
+  const api = Object.freeze({ ...base, tag: '', kiro: { method: 'apiKey' as const, credentialId: 1, keyId: 2 } });
+  const row: AccountEntry = {
+    id, name: null, label: 'test', plan: null, isDefault: false, loggedIn: true, active: true,
+    kiro: { method: 'apiKey', proxy: 'ready', error: null, credential: 'ok' }, apiTag: api.tag,
+    ...{ privateConfig: api },
+  };
+  const { list } = claudeListOutput({ list: [row], login: null });
+  expect(list[0]?.apiTag).toBe('');
+  expect(JSON.stringify(list)).not.toContain(base.baseUrl);
+  expect(JSON.stringify(list)).not.toContain(base.apiKey);
+  const resolveApi = vi.fn((): ApiConfig | null => withEffectiveModels(api, { kiro: { models: alias('wrong') } }));
+  const bridge = vi.fn();
+  setClaudeApiResolver(resolveApi);
+  setBeforeClaudeEnv(bridge);
+  expect(claudeEnv(dir).ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('own');
+  expect(bridge).toHaveBeenCalledWith(dir);
+  expect(resolveApi).toHaveBeenCalledWith(id, dir);
+  expect(resolveApi).toHaveBeenCalledTimes(2);
+  expect(api.baseUrl).toBe(base.baseUrl);
+  resolveApi.mockReturnValue(null);
+  expect(claudeEnv(dir).ANTHROPIC_API_KEY).toBeUndefined();
+  const { manager, accounts } = session({
+    boundAccount: () => id, sessionAccountState: () => ({ id, missing: true }), resolveApi,
+  });
+  expect(() => manager['createRunner']('old', dir, false, { model: 'sonnet', effort: 'medium' }, true))
+    .toThrow('会话账号不可用');
+  expect(accounts.prepare).not.toHaveBeenCalled();
+});
+
+it('失效绑定拦截启动、队列和委派恢复，不改绑或清理历史', async () => {
+  const set = vi.fn();
+  const locateSync = vi.fn();
+  const { manager, accounts } = session({
+    sessionAccountState: () => ({ id: 'gone', missing: true }), boundAccount: () => 'gone',
+  }, {
+    stops: { set, get: vi.fn(), onChange: vi.fn() } as unknown as ManagerOptions['stops'],
+    sessions: { locateSync } as unknown as ManagerOptions['sessions'],
+    store: { state: { stops: { old: {} }, autoPinned: {}, deleted: {} } } as unknown as ManagerOptions['store'],
+    delegateBackends: {},
+  });
+  const config = { model: 'sonnet', effort: 'medium' } as const;
+  expect(() => manager['createRunner']('old', dir, false, config, true)).toThrow('会话账号不可用');
+  expect(() => manager['sendToRunner']('old', dir, 'test', config)).toThrow('会话账号不可用');
+  await manager.resumeSession('old', 'deliver-only', 'restart', { cwd: dir });
+  expect(set).toHaveBeenCalledWith('old', expect.objectContaining({ state: 'stopped', reason: expect.stringContaining('账号不可用') }));
+  await expect(manager['buildResumeCtx']('old', { ...job, cwd: dir })).resolves.toBeNull();
+  manager['reconcileGhostSessions']();
+  expect(locateSync).not.toHaveBeenCalled();
+  expect(accounts.resolve).not.toHaveBeenCalled();
+  expect(accounts.prepare).not.toHaveBeenCalled();
+  expect(accounts.bind).not.toHaveBeenCalled();
+});
+
+it('旧解析器回落到其他账号时，准备目录和对齐之前拒绝执行', () => {
+  const { manager, accounts } = session({ boundAccount: () => 'original', resolveApi: vi.fn() });
+  const config = { model: 'sonnet', effort: 'medium' } as const;
+  expect(() => manager['createRunner']('old', dir, false, config, true)).toThrow('会话账号不可用');
+  expect(() => manager['alignedForSend']('old', config)).toThrow('会话账号不可用');
+  expect(accounts.prepare).not.toHaveBeenCalled();
+  expect(accounts.resolveApi).not.toHaveBeenCalled();
+});
+
+it('已发送的会话不能通过新建标记或草稿入口换绑，迟到的旧实例也不能覆盖绑定', async () => {
+  const { manager, accounts } = session({ boundAccount: () => 'original' }, {
+    sessions: { locate: vi.fn(async () => null) } as unknown as ManagerOptions['sessions'],
+  });
+  manager['profiles'].bind('old', manager['profiles'].current().id);
+  const config = { model: 'sonnet', effort: 'medium' } as const;
+  expect(() => manager['newSessionConfig']('old', { account: 'next', config })).toThrow('会话已开始');
+  await expect(manager.setDraftAccount('old', dir, 'next')).rejects.toThrow('会话已开始');
+  manager['bindRunnerAccount']('old', { accountId: 'late' } as Parameters<Manager['bindRunnerAccount']>[1]);
+  expect(accounts.bind).not.toHaveBeenCalled();
+});
+
+it('委派恢复按账号族读取宿主的实时停用状态', () => {
+  const isAccountDisabled = vi.fn(() => true);
+  const { manager } = session({}, {
+    store: { isAccountDisabled } as unknown as ManagerOptions['store'],
+  });
+  const jobs = manager['jobsFor']('old');
+  const backend = { id: 'kirocli', available: () => true, run: vi.fn(), label: 'fake', models: vi.fn() };
+  expect(() => jobs['checkResumeAccount'](backend, 'disabled')).toThrow('已停用');
+  expect(isAccountDisabled).toHaveBeenCalledWith('claude', 'disabled');
+  isAccountDisabled.mockReturnValue(false);
+  expect(() => jobs['checkResumeAccount'](backend, 'disabled')).not.toThrow();
+});

@@ -203,6 +203,34 @@ describe('executeAgent：其它后端走委派后端', () => {
   }
   const codex: Agent = { kind: 'agent', prompt: 'go', cwd: '/w', backend: 'codex', session: 'reuse', sessionId: 'bs1', account: 'route1' };
 
+  it.each(['成功', '异常', '后端不可用'])('新任务指定账号先取得占用，%s 后释放一次', async mode => {
+    const release = vi.fn();
+    const acquire = vi.fn(() => ({ accountId: 'route1', bound: null, release }));
+    const { deps } = backendDeps(async () => {
+      expect(release).not.toHaveBeenCalled();
+      if (mode === '异常') throw new Error('模拟异常');
+      return { response: 'ok', stopReason: 'end_turn', sessionId: 's', accountId: 'route1', toolCalls: 0 };
+    });
+    deps.manager.acquireAgentAccount = acquire;
+    if (mode === '后端不可用') deps.backendFor = vi.fn(() => { throw new Error('模拟不可用'); });
+    const result = await executeAgent({ ...codex, session: 'new' }, runOf({ backendAccount: 'old' }), deps);
+    expect(result.status).toBe(mode === '成功' ? 'ok' : 'fail');
+    expect(acquire).toHaveBeenCalledWith('codex', 'route1');
+    expect(acquire.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(deps.backendFor).mock.invocationCallOrder[0]);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('无指定的新任务由后端选默认，续接缺原绑定时按指定账号保护', async () => {
+    const { deps } = backendDeps(async () => ({ response: 'ok', stopReason: 'end_turn', sessionId: 's', toolCalls: 0 }));
+    const acquire = vi.fn(() => null);
+    deps.manager.acquireAgentAccount = acquire;
+    expect((await executeAgent({ ...codex, session: 'new', account: undefined }, runOf(), deps)).status).toBe('ok');
+    expect(acquire).not.toHaveBeenCalled();
+    expect((await executeAgent(codex, runOf(), deps)).status).toBe('fail');
+    expect(acquire).toHaveBeenCalledWith('codex', 'route1');
+    expect(deps.backendFor).toHaveBeenCalledOnce();
+  });
+
   it('end_turn 判 ok，并透传会话与账号', async () => {
     const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1', accountId: 'acc9' }) as never);
     const result = await executeAgent(codex, runOf({ backendAccount: 'bound' }), deps);

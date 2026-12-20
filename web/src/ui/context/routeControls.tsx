@@ -234,8 +234,10 @@ export function buildRouteControls(o: {
 
   if (route.backend === 'claude') {
     const accData = defaultAccountId ? claudeModels?.[defaultAccountId] : undefined;
-    const accList = accData ? accData.list : fallbackModelList;
-    const accMap = accData ? accData.map : fallbackModelMap;
+    // 已指定目标时不要用主会话另一账号的列表或映射冒充它的目录。
+    const scoped = defaultAccountId && claudeModels;
+    const accList = scoped ? accData?.list : fallbackModelList;
+    const accMap = scoped ? accData?.map : fallbackModelMap;
     const accLoading = !!accData?.loading;
     const mm = menuModels(accList, accMap);
     const levels = route.model ? effortsFor(route.model, accList) : EFFORTS.map((e) => e.id);
@@ -283,7 +285,7 @@ export function buildRouteControls(o: {
       });
     }
     if (route.model && !allKnown.has(route.model)) {
-      modelItems.push({ key: 'cm:gone', label: claudeModelDisplayName(route.model), note: '不在当前模型列表里', checked: true, disabled: true });
+      modelItems.push({ key: 'cm:gone', label: claudeModelDisplayName(route.model), note: accList ? '不在当前模型列表里' : undefined, checked: true, disabled: true });
     }
     if (onLoadClaudeModels && defaultAccountId) {
       modelItems.push(
@@ -366,8 +368,8 @@ export function buildRouteControls(o: {
       onSelect: () => onChangeRoute(cleanRoute({ model: m.value, effort: fitEffortFor(route.effort, m.efforts) })),
     })),
   ];
-  if (route.model && list && !effortsOf(route.model)) {
-    modelItems.push({ key: 'gone', label: route.model, note: '不在当前模型列表里', checked: true, disabled: true });
+  if (route.model && !models.some((m) => m.value === route.model)) {
+    modelItems.push({ key: 'gone', label: route.model, note: list ? '不在当前模型列表里' : undefined, checked: true, disabled: true });
   }
   modelItems.push(...statusEntries);
   if (defaultAccountId) {
@@ -667,11 +669,16 @@ export function RouteCards({
           }
         : {}),
       onSelect: (g) => {
-        const sw = switchRouteGroupMain(asRoute, g, resolveGroupDefaultAccountId(g, accounts, defaultAccounts), claudeModels, delegateModels);
+        const target = resolveGroupDefaultAccountId(g, accounts, defaultAccounts);
+        // 同后端换分组，尚未读取的目录不能证明原模型无效。
+        const sw = asRoute.backend === 'claude' && backendForGroup(g) === 'claude' && target && !claudeModels?.[target]?.list
+          ? asRoute : switchRouteGroupMain(asRoute, g, target, claudeModels, delegateModels);
         patch(i, { group: g, model: sw.model, effort: sw.effort });
       },
     });
-    const summary = formatRouteSummary(asRoute, accounts, defaultAccounts, claudeModels, delegateModels, fallbackModelList, fallbackModelMap);
+    const scoped = defAcc && claudeModels;
+    const summary = formatRouteSummary(asRoute, accounts, defaultAccounts, claudeModels, delegateModels,
+      scoped ? undefined : fallbackModelList, scoped ? undefined : fallbackModelMap);
     const group = groupMeta(step.group);
     return {
       id: step.group,

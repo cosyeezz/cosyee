@@ -11,7 +11,7 @@ import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { kiroModelCheck } from '../delegate/claudeBackend.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { LineSplitter, parseLine } from '../transcript.js';
-import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { checkTranslatePrompt, NoTranslateAccountError, pickTranslateAccount, StaleTranslateAccountError, waitTranslateReady, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 const isWin = process.platform === 'win32';
@@ -22,8 +22,10 @@ export interface ClaudeTranslateDeps {
   candidates(route: TextRouteStep): string[];
   /** 准备账号的配置空间（同委派）；账号不存在返回 null */
   prepare(accountId: string): { id: string; dir: string | null; mainDir: string | null } | null;
+  executionGeneration?(id: string): number | undefined;
   /** 进程用完后回写凭据 */
   finish?(accountId: string): void;
+  apiConfigFor?: (accountId: string) => import('../accounts/api-config.js').ApiConfig | null;
   /** 固定工作目录（空目录，不含 CLAUDE.md / .claude） */
   cwd(): string;
   spawn?: typeof nodeSpawn;
@@ -56,17 +58,35 @@ export function buildClaudeTranslateArgs(o: { model: string | null; effort?: Eff
 export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
   const claudePath = deps.claudePath();
   if (!claudePath) throw new Error('未安装 Claude CLI');
-  const accountId = pickAccount(deps.candidates(route), opts?.exclude);
-  if (!accountId) throw new NoTranslateAccountError('没有可用的 Claude 账号（未登录或已停用）');
+  const selected = pickTranslateAccount(deps.candidates(route), opts?.exclude, deps);
+  if (!selected) throw new NoTranslateAccountError('没有可用的 Claude 账号（未登录或已停用）');
+  const { accountId, accountCurrent } = selected;
   const account = deps.prepare(accountId);
   if (!account) throw new Error('翻译用的 Claude 账号不存在，请重新选择');
-  const apiCfg = readApiConfig(account.mainDir);
+  if (account.id !== accountId || !accountCurrent()) throw new StaleTranslateAccountError();
+  const finish = (): void => {
+    // finish 是子空间凭据回写，不是进程租约释放；旧代不得回写同 id 的新账号。
+    if (!accountCurrent()) return;
+    try {
+      deps.finish?.(accountId);
+    } catch { /* ignore */ }
+  };
+  const failBeforeSpawn = (message: string): never => {
+    finish();
+    throw new Error(message);
+  };
+  let apiCfg: ReturnType<typeof readApiConfig>;
+  try {
+    apiCfg = deps.apiConfigFor ? deps.apiConfigFor(account.id) : readApiConfig(account.mainDir);
+  } catch {
+    return failBeforeSpawn('Claude 账号配置不可用');
+  }
   const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
   let model = route.model;
   const effort = (EFFORTS.find((e) => e.id === (opts?.effort ?? route.effort))?.id ?? null) as DelegateEffort | null;
   if (apiCfg?.kiro) {
     const check = kiroModelCheck(apiCfg.models, { model: route.model, effort });
-    if (check.error) throw new Error(`Kiro 账号没有 ${check.error} 模型`);
+    if (check.error) failBeforeSpawn(`Kiro 账号没有 ${check.error} 模型`);
     if (check.model) model = check.model;
   }
   const sharedCred = account.dir !== account.mainDir ? credStorageDirFor(account.mainDir) : undefined;
@@ -90,18 +110,20 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
     throw e;
   }
   const spec = spawnSpec(claudePath, buildClaudeTranslateArgs({ model, effort, settingsFile, claudePath, systemPrompt: opts?.systemPrompt }));
-  const cwd = deps.cwd();
-  fs.mkdirSync(cwd, { recursive: true });
   const spawnFn = deps.spawn ?? nodeSpawn;
   const kill = deps.kill ?? killTree;
 
   let disposed = false;
   let proc: ReturnType<typeof nodeSpawn>;
   try {
+    const cwd = deps.cwd();
+    fs.mkdirSync(cwd, { recursive: true });
+    if (!accountCurrent()) throw new StaleTranslateAccountError();
     proc = spawnFn(spec.command, spec.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: spec.verbatim });
   } catch (e) {
     removePrivateSettings(settingsFile);
-    throw new Error(`无法启动 Claude：${e instanceof Error ? e.message : String(e)}`);
+    if (e instanceof StaleTranslateAccountError) throw e;
+    return failBeforeSpawn(`无法启动 Claude：${e instanceof Error ? e.message : String(e)}`);
   }
   watchProxyChild(proc);
   if (proc.pid) recordChild(proc.pid, 'claude-delegate', formatSpawnCmd(spec.command, spec.args));
@@ -119,17 +141,9 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
   });
   ready.catch(() => {});
 
-  const cleanup = (): void => {
-    removePrivateSettings(settingsFile);
-    settingsFile = null;
-    try {
-      deps.finish?.(accountId);
-    } catch { /* ignore */ }
-  };
   const die = (reason: string): void => {
     if (exitReason !== null) return;
     exitReason = reason;
-    cleanup();
     rejectReady(new Error(reason));
     onExit?.(reason);
     if (!disposed) resolveExited(reason);
@@ -146,7 +160,9 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
   });
   proc.stdin?.on('error', () => { /* 进程提前退出 */ });
   proc.on('error', (e) => die(`无法启动 Claude：${e.message}`));
-  proc.on('close', (code, sig) => {
+  proc.once('close', (code, sig) => {
+    removePrivateSettings(settingsFile);
+    finish();
     const tail = stderrTail.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' ').slice(0, 300);
     die(`Claude 翻译进程退出（${code ?? sig ?? '?'}）${tail ? `：${tail}` : ''}`);
   });
@@ -156,6 +172,7 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    rejectReady(new Error('翻译进程已关闭'));
     if (exitReason === null) {
       try {
         proc.stdin?.destroy();
@@ -165,7 +182,6 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
           kill(proc.pid);
         } catch { /* ignore */ }
       }
-      cleanup();
     }
   };
 
@@ -173,8 +189,13 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
     if (used) throw new Error('翻译进程只能用一次');
     used = true;
-    if (r.signal.aborted) throw new Error('已取消');
-    await ready;
+    if (disposed) throw new Error('翻译进程已关闭');
+    try {
+      await waitTranslateReady(ready, r.signal, accountCurrent);
+    } catch (e) {
+      dispose();
+      throw e;
+    }
     return new Promise<TranslateRunResult>((resolve, reject) => {
       let text = '';
       let streamed = '';
@@ -226,18 +247,21 @@ export function createClaudeRunner(deps: ClaudeTranslateDeps, route: TextRouteSt
           dispose();
         }
       };
-      const userText = opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text);
-      const payload = { type: 'user', message: { role: 'user', content: [
-        { type: 'text', text: userText },
-        ...(r.images ?? []).map(({ data, mimeType }) => ({ type: 'image', source: { type: 'base64', media_type: mimeType, data } })),
-      ] } };
       try {
-        proc.stdin?.write(`${JSON.stringify(payload)}\n`);
+        const userText = opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text);
+        const payload = { type: 'user', message: { role: 'user', content: [
+          { type: 'text', text: userText },
+          ...(r.images ?? []).map(({ data, mimeType }) => ({ type: 'image', source: { type: 'base64', media_type: mimeType, data } })),
+        ] } };
+        const line = `${JSON.stringify(payload)}\n`;
+        checkTranslatePrompt(r.signal, accountCurrent);
+        if (disposed || exitReason !== null || !proc.stdin) throw new Error(exitReason ?? '翻译进程已关闭');
+        proc.stdin.write(line);
       } catch (e) {
-        done(() => reject(new Error(`写入 Claude 失败：${e instanceof Error ? e.message : String(e)}`)));
+        done(() => reject(e instanceof StaleTranslateAccountError || r.signal.aborted ? e : new Error(`写入 Claude 失败：${e instanceof Error ? e.message : String(e)}`)));
         dispose();
       }
     });
   };
-  return { oneShot: true, accountId, ready, exited, run, dispose };
+  return { oneShot: true, accountFamily: 'claude', ...selected, ready, exited, run, dispose };
 }

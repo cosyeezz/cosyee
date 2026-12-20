@@ -1,8 +1,8 @@
 // 添加 / 重新登录 Kiro 账号：通过本机 kiro.rs 服务（ZyphrZero/kiro.rs 预编译版本）把 Claude Code 接到 Kiro 订阅。
 // 没有引擎时先下载 kiro.rs；已有引擎时选择登录方式（AWS Builder ID / IAM Identity Center / 从 Kiro IDE 或 CLI 导入 / Kiro API Key）。
 // 设备码登录给出验证码与登录页链接并轮询进度；只有用户确认放弃（onDiscard）才会终止登录。
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { AccountLogin, ComponentStatus, KiroLoginMethod, KiroStatus } from '@cosyee/shared';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import type { AccountLogin, KiroLoginMethod, KiroLoginStatus } from '@cosyee/shared';
 import { api, ApiError } from '../../core/api';
 import { Button, Dialog, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, KEEP_LOGIN, LoginLead } from './accountDialogParts';
@@ -14,7 +14,7 @@ import { MethodList, type MethodItem } from './MethodList';
 export interface KiroAccountDialogProps {
   /** 重新登录的账号；不传 = 添加新账号 */
   relogin?: { id: string; title: string; active: boolean };
-  /** 打开时已有进行中的登录（来自 KiroStatus.login）：接着显示它 */
+  /** 指定续接目标；以打开时读到的登录进度为准。 */
   resume?: AccountLogin | null;
   onClose: () => void;
   /** 登录成功（列表需要刷新） */
@@ -34,6 +34,25 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const pending = (l: AccountLogin | null | undefined): boolean =>
   !!l && (l.status === 'starting' || l.status === 'waiting');
 
+type LoginForm = Extract<KiroLoginStatus, { login: null }>;
+
+function validLogin(l: AccountLogin, target: string | null, id?: string): boolean {
+  if (!l || typeof l.loginId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(l.loginId)
+    || (id !== undefined && l.loginId !== id)
+    || (l.status !== 'failed' && l.error !== null)
+    || (l.accountId !== null && (typeof l.accountId !== 'string' || !l.accountId.trim() || l.accountId !== l.accountId.trim()))) return false;
+  if (l.status === 'done') return !!l.accountId && (!target || l.accountId === target);
+  if (l.accountId !== target) return false;
+  if (l.status === 'waiting') {
+    if (typeof l.url !== 'string' || (l.userCode != null && typeof l.userCode !== 'string')) return false;
+    try {
+      const url = new URL(l.url);
+      return url.protocol === 'https:' && !url.username && !url.password;
+    } catch { return false; }
+  }
+  return l.status === 'starting' || (l.status === 'failed' && (l.error === null || typeof l.error === 'string'));
+}
+
 const METHODS: { value: KiroLoginMethod; label: string; desc: string }[] = [
   { value: 'builderId', label: 'AWS Builder ID', desc: '通过设备码在浏览器登录个人 AWS Builder ID' },
   { value: 'idc', label: 'IAM Identity Center', desc: '填写企业 Start URL 与 Region 进行设备码登录' },
@@ -42,18 +61,22 @@ const METHODS: { value: KiroLoginMethod; label: string; desc: string }[] = [
   { value: 'apiKey', label: 'Kiro API Key', desc: '使用 ksk_… 格式的 API Key' },
 ];
 
-export function KiroAccountDialog({
+export function KiroAccountDialog(props: KiroAccountDialogProps) {
+  // 同一弹窗换目标也必须丢弃旧表单（尤其是密钥）和在途回执。
+  const key = JSON.stringify([props.relogin?.id, props.resume?.loginId, props.resume?.accountId]);
+  return <KiroLoginDialog key={key} {...props} />;
+}
+
+function KiroLoginDialog({
   relogin, resume, onClose, onDone, onSwitch, onChangeKind, targetSeg, enter,
 }: KiroAccountDialogProps) {
-  const reloginId = relogin?.id ?? (resume && pending(resume) && resume.accountId ? resume.accountId : null);
-  const reloginTitle = relogin?.title ?? reloginId;
+  const resumeId = pending(resume) ? resume?.loginId : undefined;
+  const [reloginId, setReloginId] = useState(relogin?.id ?? (resumeId ? resume?.accountId : null) ?? null);
+  const reloginTitle = relogin?.title ?? (reloginId ? '已有账号' : null);
 
-  const [status, setStatus] = useState<KiroStatus | null>(null);
-  /** 组件列表里的 kiro.rs（是否已装、安装进度） */
-  const [comp, setComp] = useState<ComponentStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
+  const [status, setStatus] = useState<LoginForm | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
-  const [login, setLogin] = useState<AccountLogin | null>(resume ?? null);
+  const [login, setLogin] = useState<AccountLogin | null>(null);
   const [method, setMethod] = useState<KiroLoginMethod>('builderId');
   const [label, setLabel] = useState('');
   const [startUrl, setStartUrl] = useState('');
@@ -63,77 +86,80 @@ export function KiroAccountDialog({
   const [error, setError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [pollTick, setPollTick] = useState(0);
-  const [buildTick, setBuildTick] = useState(0);
-
   const doneFired = useRef(false);
-
-  const loadStatus = useCallback(() => {
-    setStatusLoading(true);
-    setStatusError(null);
-    // 组件列表读不到不挡登录：只是看不到「未安装」的提示
-    Promise.all([api.kiroStatus(), api.components().catch(() => null)]).then(
-      ([s, c]) => {
-        setStatus(s);
-        setComp(c?.list.find((x) => x.id === 'kiro') ?? null);
-        setStatusLoading(false);
-        if (pending(s.login)) {
-          setLogin((cur) => cur ?? s.login);
-        }
-      },
-      (e) => {
-        setStatusError(msg(e));
-        setStatusLoading(false);
-      },
-    );
+  const stopped = useRef(false);
+  const submitting = useRef(false);
+  useLayoutEffect(() => {
+    stopped.current = false;
+    return () => { stopped.current = true; };
   }, []);
 
+  // 打开 / 缺表单时重试 / 安装轮询共用同一条串行读取路径。续接分支没有表单字段。
   useEffect(() => {
-    loadStatus();
-  }, [loadStatus]);
-
-  // kiro.rs 安装中：轮询组件状态
-  const buildRunning = comp?.job?.state === 'running';
-  useEffect(() => {
-    if (!buildRunning) return;
+    if (login || statusError || (status && status.job !== 'running')) return;
     let alive = true;
-    const t = window.setTimeout(() => {
-      api.components().then(
-        (list) => {
-          if (!alive) return;
-          setPollError(null);
-          const next = list.list.find((x) => x.id === 'kiro') ?? null;
-          setComp(next);
-          if (next?.job?.state === 'running') setBuildTick((n) => n + 1);
-        },
-        (e) => {
-          if (!alive) return;
-          setPollError(msg(e));
-          setBuildTick((n) => n + 1);
-        },
-      );
-    }, POLL_MS);
+    const read = async () => {
+      if (!alive || stopped.current) return;
+      let next: KiroLoginStatus | null = null;
+      try {
+        next = await api.kiroLoginStatus();
+      } catch (e) {
+        if (!alive || stopped.current) return;
+        if (status && !(e instanceof ApiError && e.status === 403)) {
+          setPollError('无法读取下载进度，正在重试。');
+          setPollTick(n => n + 1);
+          return;
+        }
+      }
+      if (!alive || stopped.current) return;
+      setPollError(null);
+      if (next?.login && pending(next.login) && !('service' in next)
+        && validLogin(next.login, reloginId ?? next.login.accountId, resumeId)) {
+        setReloginId(next.login.accountId);
+        setLogin(next.login);
+        setStatus(null);
+      } else if (next?.login === null && typeof next.enabled === 'boolean' && typeof next.installed === 'boolean'
+        && typeof next.imports?.kiroIde === 'boolean' && typeof next.imports?.kiroCli === 'boolean'
+        && (next.job === null || next.job === 'running' || next.job === 'failed')) {
+        setStatus(next);
+      } else {
+        setStatus(null);
+        setStatusError('无法确认当前登录或安装状态，请重试。');
+      }
+    };
+    // StrictMode 首次挂载会重放 effect；等本次挂载确认后再发唯一的请求。
+    const timer = status ? window.setTimeout(read, POLL_MS) : undefined;
+    if (!status) void Promise.resolve().then(read);
     return () => {
       alive = false;
-      window.clearTimeout(t);
+      window.clearTimeout(timer);
     };
-  }, [buildRunning, buildTick]);
+  }, [login, status, statusError, reloginId, resumeId, pollTick]);
 
   // 设备码登录轮询：瞬时网络错误重试，404 进入失败态
   useEffect(() => {
     if (!login || !pending(login)) return;
     let alive = true;
     const t = window.setTimeout(() => {
+      if (stopped.current) return;
       api.kiroLoginStatus(login.loginId).then(
         (next) => {
-          if (!alive) return;
+          if (!alive || stopped.current) return;
           setPollError(null);
+          if (!validLogin(next, login.accountId, login.loginId)) {
+            setStatus(null);
+            setLogin({ ...login, status: 'failed', error: '登录状态已变化，请重试。' });
+            return;
+          }
           setLogin(next);
         },
         (e) => {
-          if (!alive) return;
-          if (e instanceof ApiError && e.status === 404) {
+          if (!alive || stopped.current) return;
+          if ((e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 429)
+            || (e instanceof Error && e.message === '账号缓存已清空')) {
             setPollError(null);
-            setLogin((cur) => (cur ? { ...cur, status: 'failed', error: msg(e) || '登录不存在或已结束' } : cur));
+            if (!(e instanceof ApiError && e.status === 404)) setStatus(null);
+            setLogin({ ...login, status: 'failed', error: msg(e) });
           } else {
             setPollError(msg(e));
             setPollTick((n) => n + 1);
@@ -148,39 +174,49 @@ export function KiroAccountDialog({
   }, [login, pollTick]);
 
   useEffect(() => {
-    if (login?.status === 'done' && !doneFired.current) {
+    if (login?.status === 'done' && !stopped.current && !doneFired.current) {
       doneFired.current = true;
       onDone(login.accountId);
     }
   }, [login, onDone]);
 
   const startBuild = async () => {
+    if (!status || status.installed || status.job === 'running' || stopped.current || submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     setPollError(null);
     try {
-      setComp(await api.updateComponent('kiro'));
+      const comp = await api.updateComponent('kiro');
+      if (stopped.current) return;
+      // 安装回执不提供登录条件；即使立即安装完成也要重新确认。
+      const job = comp?.id === 'kiro' && comp.job?.state;
+      setStatus(job === 'running' || job === 'failed' ? { ...status, job } : null);
     } catch (e) {
-      setError(msg(e));
+      if (!stopped.current) setError(e instanceof ApiError && e.status === 403
+        ? '该操作仅允许本机连接' : '下载失败，请稍后重试。');
     } finally {
-      setBusy(false);
+      submitting.current = false;
+      if (!stopped.current) setBusy(false);
     }
   };
 
+  const formReady = !login && !!status?.installed && status.job !== 'running';
   const methodDisabled = (m: KiroLoginMethod): boolean => {
-    if (!status) return false;
+    if (!status) return true;
     if (m === 'kiroIde') return !status.imports?.kiroIde;
     if (m === 'kiroCli') return !status.imports?.kiroCli;
     return false;
   };
 
-  const canSubmit = !busy
+  const canSubmit = formReady && status.enabled && !busy
     && !methodDisabled(method)
     && (method !== 'idc' || !!startUrl.trim())
     && (method !== 'apiKey' || !!apiKey.trim());
 
   const startLogin = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || stopped.current || submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     setPollError(null);
@@ -197,17 +233,25 @@ export function KiroAccountDialog({
       if (method === 'apiKey') {
         payload.apiKey = apiKey.trim();
       }
+      setApiKey('');
       const l = await api.kiroLogin(payload);
-      if (method === 'apiKey') setApiKey('');
+      if (stopped.current) return;
+      if (!validLogin(l, reloginId)) {
+        setStatus(null);
+        setStatusError('无法确认登录目标，请重试。');
+        return;
+      }
       setLogin(l);
     } catch (e) {
-      setError(msg(e));
+      if (!stopped.current) setError(msg(e));
     } finally {
-      setBusy(false);
+      submitting.current = false;
+      if (!stopped.current) setBusy(false);
     }
   };
 
   const onDiscard = () => {
+    stopped.current = true;
     if (login && pending(login)) void api.kiroLoginCancel(login.loginId).catch(() => {});
   };
 
@@ -215,7 +259,6 @@ export function KiroAccountDialog({
     if (e.key === 'Enter' && canSubmit) void startLogin();
   };
 
-  const formReady = !login && !(statusLoading && !status) && !(statusError && !status) && !(status && comp && !comp.installed);
   const formDirty = label.trim() !== '' || startUrl.trim() !== '' || region !== 'us-east-1' || apiKey !== '';
   const guard = pending(login) ? KEEP_LOGIN : formReady && formDirty ? KEEP_FORM : null;
 
@@ -273,7 +316,7 @@ export function KiroAccountDialog({
         </Button>
       </>
     );
-  } else if (statusLoading && !status) {
+  } else if (!statusError && !status) {
     body = (
       <>
         {!reloginId && targetSeg}
@@ -297,12 +340,12 @@ export function KiroAccountDialog({
     renderFooter = ({ leave }) => (
       <>
         <Button onClick={() => leave()}>关闭</Button>
-        <Button variant="primary" onClick={loadStatus}>重试</Button>
+        <Button variant="primary" onClick={() => setStatusError(null)}>重试</Button>
       </>
     );
-  } else if (status && comp && !comp.installed) {
-    const isBuilding = comp.job?.state === 'running';
-    const failed = comp.job?.state === 'failed';
+  } else if (status && (!status.installed || status.job === 'running')) {
+    const isBuilding = status.job === 'running';
+    const failed = status.job === 'failed';
     const disabled = busy || isBuilding;
     body = (
       <>
@@ -317,7 +360,7 @@ export function KiroAccountDialog({
               正在下载 kiro.rs…
             </p>
           )}
-          {failed && <DialogError>下载失败：{comp.job?.error ?? '未知错误'}</DialogError>}
+          {failed && <DialogError>下载失败，请重试。</DialogError>}
         </div>
       </>
     );
@@ -349,7 +392,7 @@ export function KiroAccountDialog({
         {!reloginId && targetSeg}
         <div className={`cz-adlg__pane${enter === false ? ' cz-adlg__swap' : ''}`}>
           {!reloginId && onChangeKind && <AddKindSeg kind="kiro" onChange={onChangeKind} />}
-          {status && !status.service?.enabled && (
+          {status && !status.enabled && (
             <div className="cz-adlg__warn" role="note">
               kiro.rs 服务已停止，请先到客户端的「组件」里启动。
             </div>

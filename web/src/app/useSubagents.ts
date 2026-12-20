@@ -1,8 +1,8 @@
 // 子代理全局状态管理：读取、乐观更新、竞态保护、异常结构防御与失败回滚。
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
-  isDelegateAccountGroup, normalizeDisabledAgents,
-  type SubagentConfig, type SubagentRoute, type SubagentState,
+  applySubagentAccountPatch, isDelegateAccountGroup, normalizeDisabledAgents,
+  type SubagentAccountPatch, type SubagentConfig, type SubagentRoute, type SubagentState,
 } from '@cosyee/shared';
 import { api } from '../core/api';
 import { scheduleIdle } from '../core/idle';
@@ -80,31 +80,48 @@ export function overlaySubagentState(
   };
 }
 
+const MAX_ACCOUNT_PATCHES = 128;
+
+/** 迟到的配置回执仍可确认配置，不能覆盖更新的账号选项和路线。 */
+function keepNewerOptions(next: SubagentState, current: SubagentState | null): SubagentState {
+  if (current?.accountOptionsRevision === undefined ||
+      (next.accountOptionsRevision !== undefined && next.accountOptionsRevision >= current.accountOptionsRevision)) return next;
+  const { defaultAccounts, routeStatus, ...rest } = next;
+  return {
+    ...rest, accountOptionsRevision: current.accountOptionsRevision, accounts: current.accounts,
+    routeFallbacks: current.routeFallbacks,
+    ...(current.defaultAccounts !== undefined ? { defaultAccounts: current.defaultAccounts } : {}),
+    ...(current.routeStatus !== undefined ? { routeStatus: current.routeStatus } : {}),
+  };
+}
+
 export function useSubagents(
   flash: (msg: string) => void,
   cwd?: string | null,
   sessionId?: string | null,
-  opts?: { enabled?: boolean; defer?: boolean },
+  opts?: { enabled?: boolean; defer?: boolean; identity?: string; authLostRef?: { readonly current: boolean } },
 ) {
   const enabled = opts?.enabled ?? true;
   const defer = opts?.defer ?? false;
   const [subagents, setSubagents] = useState<SubagentState | null>(null);
-  const cacheRef = useRef<Map<string, { state: SubagentState; sig: string }>>(new Map());
-  const cacheKey = `${cwd ?? ''}\0${sessionId ?? ''}`;
-  const cacheKeyRef = useRef(cacheKey);
-  cacheKeyRef.current = cacheKey;
-  const seqRef = useRef(0);
-  /** 本窗口正在进行的保存 / 开关请求数：进行中时忽略外部广播触发的刷新，避免旧值盖掉乐观更新或废掉在途保存 */
-  const pendingSavesRef = useRef(0);
-  const confirmedRef = useRef<SubagentState | null>(null);
-  const aliveRef = useRef(true);
+  // 同一授权期、工作区内才复用会话缓存；每次切换为回调和在途请求分配独立作用域。
+  const cache = useMemo(() => new Map<string, { state: SubagentState; sig?: string }>(), [opts?.identity, cwd, enabled]);
+  const cacheKey = sessionId ?? '';
+  const authLostRef = opts?.authLostRef;
+  const scope = useMemo(() => ({
+    get active() { return this.mounted && !authLostRef?.current; },
+    mounted: false, seq: 0, connection: 0, pendingSaves: 0, waiting: true,
+    confirmed: cache.get(cacheKey)?.state ?? null, patches: new Array<SubagentAccountPatch>(), overflow: false,
+    cancelIdle: undefined as (() => void) | undefined,
+  }), [cache, cacheKey, authLostRef]);
+  const connection = scope.connection;
 
   const storeCache = useCallback((key: string, norm: SubagentState, clearOthers = false): SubagentState => {
-    const cache = cacheRef.current;
     if (clearOthers) cache.clear();
     const sig = JSON.stringify(norm);
     const prev = cache.get(key);
-    if (prev && prev.sig === sig) {
+    if (prev && (prev.sig ?? JSON.stringify(prev.state)) === sig) {
+      prev.sig = sig;
       cache.delete(key);
       cache.set(key, prev);
       return prev.state;
@@ -117,12 +134,18 @@ export function useSubagents(
       cache.delete(oldest);
     }
     return norm;
-  }, []);
+  }, [cache]);
 
-  useEffect(() => {
-    aliveRef.current = true;
-    return () => { aliveRef.current = false; };
-  }, []);
+  useLayoutEffect(() => {
+    scope.mounted = enabled;
+    setSubagents(scope.confirmed);
+    return () => {
+      scope.mounted = false;
+      scope.seq++;
+      scope.cancelIdle?.();
+      scope.patches.length = 0;
+    };
+  }, [scope, enabled]);
 
   const querySubagents = useCallback(
     () => (sessionId ? api.subagents(cwd, sessionId) : api.subagents(cwd)),
@@ -141,96 +164,141 @@ export function useSubagents(
       : { ...rest, config };
   };
 
-  const fetchSubagents = useCallback(() => {
-    const seq = ++seqRef.current;
-    const key = cacheKeyRef.current;
-    querySubagents()
-      .then((s) => {
-        if (!aliveRef.current || seq !== seqRef.current) return;
-        if (isSubagentState(s)) {
-          const stable = storeCache(key, normalizeState(s));
-          confirmedRef.current = stable;
-          setSubagents((prev) => (prev === stable ? prev : stable));
+  // 同步推进确认基线，连续两帧无需等待 React 提交；增量路径不序列化整个配置。
+  const publish = useCallback((state: SubagentState) => {
+    if (state !== scope.confirmed) {
+      cache.clear();
+      cache.set(cacheKey, { state });
+      scope.confirmed = state;
+    }
+    setSubagents(state);
+  }, [cache, cacheKey, scope]);
+
+  /** 先接纳本次读取或保存的权威配置，再按收到的顺序补齐更新的账号帧。 */
+  const settle = useCallback((response: SubagentState | null, saved = false, repair = false) => {
+    scope.waiting = false;
+    if (response) {
+      const state = keepNewerOptions(normalizeState(response), scope.confirmed);
+      scope.confirmed = storeCache(cacheKey, state, saved);
+    }
+    let next = scope.confirmed;
+    let retry = scope.overflow;
+    if (!scope.overflow) {
+      for (const frame of scope.patches) {
+        const applied = next && applySubagentAccountPatch(next, frame);
+        if (applied) next = applied;
+        else if (!repair) {
+          // 保留断点：补读结果可能刚好是该帧的 baseRevision，不能丢掉这帧及后续帧。
+          retry = true;
+          break;
         }
-      })
-      .catch(() => {});
-  }, [querySubagents, storeCache]);
+      }
+    }
+    if (!retry || repair || scope.overflow) scope.patches.length = 0;
+    scope.overflow = false;
+    if (next) publish(next);
+    else setSubagents(null);
+    return retry && !repair;
+  }, [cacheKey, scope, storeCache, publish]);
+
+  const fetchSubagents = useCallback(async (repair = false) => {
+    if (!scope.active) return;
+    scope.cancelIdle?.();
+    const seq = ++scope.seq;
+    scope.waiting = true;
+    // 一批坏帧至多补读一次。补读期间新到的连续帧仍按新基线追上。
+    for (;;) {
+      const result = await querySubagents().catch(() => null);
+      if (!scope.active || seq !== scope.seq) return;
+      if (!settle(isSubagentState(result) ? result : null, false, repair)) return;
+      repair = true;
+      scope.waiting = true;
+    }
+  }, [scope, querySubagents, settle]);
 
   const refreshSubagents = useCallback(() => {
-    if (pendingSavesRef.current > 0) return;
-    fetchSubagents();
-  }, [fetchSubagents]);
+    if (scope.pendingSaves > 0) return;
+    void fetchSubagents();
+  }, [scope, fetchSubagents]);
+
+  const receiveAccountPatch = useCallback((patch: SubagentAccountPatch) => {
+    if (!scope.active) return;
+    if (scope.waiting) {
+      if (scope.patches.length < MAX_ACCOUNT_PATCHES) scope.patches.push(patch);
+      else scope.overflow = true;
+      return;
+    }
+    const next = scope.confirmed && applySubagentAccountPatch(scope.confirmed, patch);
+    if (!next) {
+      scope.patches.push(patch);
+      void fetchSubagents(true);
+    } else if (next !== scope.confirmed) publish(next);
+  }, [scope, fetchSubagents, publish]);
+
+  const reconnectSubagents = useCallback(() => {
+    if (!scope.active) return;
+    scope.cancelIdle?.();
+    scope.seq++;
+    scope.connection++;
+    scope.pendingSaves = 0;
+    scope.waiting = true;
+    scope.overflow = false;
+    scope.patches.length = 0;
+    scope.confirmed = null;
+    cache.clear();
+    setSubagents(null);
+    void fetchSubagents();
+  }, [scope, cache, fetchSubagents]);
 
   /** 由外部提交（如 useToolDraft.commit）拿到最新服务端状态时直接写入，避免额外往返 */
   const applySubagentState = useCallback((s: SubagentState) => {
-    if (!isSubagentState(s)) return;
-    const stable = storeCache(cacheKeyRef.current, normalizeState(s), true);
-    ++seqRef.current;
-    confirmedRef.current = stable;
-    setSubagents((prev) => (prev === stable ? prev : stable));
-  }, [storeCache]);
+    if (!scope.active || connection !== scope.connection || !isSubagentState(s)) return;
+    scope.cancelIdle?.();
+    ++scope.seq;
+    if (settle(s, true)) void fetchSubagents(true);
+  }, [connection, scope, settle, fetchSubagents]);
 
   useEffect(() => {
     if (!enabled) return;
-    const hit = cacheRef.current.get(cacheKey);
-    if (hit) {
-      cacheRef.current.delete(cacheKey);
-      cacheRef.current.set(cacheKey, hit);
-      confirmedRef.current = hit.state;
-      setSubagents((prev) => (prev === hit.state ? prev : hit.state));
-    }
     if (!defer) {
-      fetchSubagents();
+      void fetchSubagents();
       return;
     }
-    return scheduleIdle(fetchSubagents, { delayMs: hit ? 60 : 250, timeoutMs: hit ? 800 : 1800 });
-  }, [fetchSubagents, enabled, defer, cacheKey]);
-
-  const rollback = useCallback((seq: number) => {
-    querySubagents()
-      .then((s) => {
-        if (!aliveRef.current || seq !== seqRef.current) return;
-        if (isSubagentState(s)) {
-          const norm = normalizeState(s);
-          confirmedRef.current = norm;
-          setSubagents(norm);
-        } else if (confirmedRef.current) {
-          setSubagents(confirmedRef.current);
-        }
-      })
-      .catch(() => {
-        if (!aliveRef.current || seq !== seqRef.current) return;
-        if (confirmedRef.current) setSubagents(confirmedRef.current);
-      });
-  }, [querySubagents]);
+    const hit = !!scope.confirmed;
+    scope.cancelIdle = scheduleIdle(fetchSubagents, { delayMs: hit ? 60 : 250, timeoutMs: hit ? 800 : 1800 });
+    return scope.cancelIdle;
+  }, [fetchSubagents, scope, enabled, defer]);
 
   const changeSubagents = useCallback((c: SubagentConfig) => {
-    const seq = ++seqRef.current;
-    pendingSavesRef.current += 1;
+    if (!scope.active || scope.connection !== connection) return;
+    scope.cancelIdle?.();
+    const seq = ++scope.seq;
+    scope.pendingSaves++;
+    scope.waiting = true;
     setSubagents((prev) => (prev ? overlaySubagentState(prev, c) : prev));
     api.saveSubagents(c, cwd)
       .then((r) => {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (!aliveRef.current || seq !== seqRef.current) return;
-        if (isSubagentState(r?.state)) {
-          const stable = storeCache(cacheKeyRef.current, normalizeState(r.state), true);
-          confirmedRef.current = stable;
-          setSubagents((prev) => (prev === stable ? prev : stable));
-        } else {
-          fetchSubagents();
-        }
+        if (!scope.active || scope.connection !== connection) return;
+        scope.pendingSaves--;
+        if (seq !== scope.seq) return;
+        if (!isSubagentState(r?.state)) void fetchSubagents();
+        else if (settle(r.state, true)) void fetchSubagents(true);
       })
       .catch((e) => {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (!aliveRef.current || seq !== seqRef.current) return;
+        if (!scope.active || scope.connection !== connection) return;
+        scope.pendingSaves--;
+        if (seq !== scope.seq) return;
         flash(`保存子代理设置失败：${errText(e)}`);
-        rollback(seq);
+        void fetchSubagents();
       });
-  }, [cwd, flash, fetchSubagents, rollback]);
+  }, [scope, connection, cwd, flash, fetchSubagents, settle]);
 
   const toggleAgent = useCallback((name: string, enabled: boolean): Promise<boolean> => {
-    const seq = ++seqRef.current;
-    pendingSavesRef.current += 1;
+    if (!scope.active || scope.connection !== connection) return Promise.resolve(false);
+    scope.cancelIdle?.();
+    const seq = ++scope.seq;
+    scope.pendingSaves++;
+    scope.waiting = true;
     setSubagents((prev) => {
       if (!prev || !prev.disabledAgents) return prev;
       const cur = normalizeDisabledAgents(prev.disabledAgents);
@@ -239,28 +307,29 @@ export function useSubagents(
     });
     return api.setAgent(name, enabled)
       .then((r) => {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (!aliveRef.current || seq !== seqRef.current) return true;
+        if (!scope.active || scope.connection !== connection) return true;
+        scope.pendingSaves--;
+        if (seq !== scope.seq) return true;
         if (Array.isArray(r?.disabledAgents) || isObj(r?.disabledAgents)) {
           const norm = normalizeDisabledAgents(r.disabledAgents);
-          setSubagents((prev) => {
-            if (!prev) return prev;
-            const next = { ...prev, disabledAgents: norm };
-            if (confirmedRef.current) confirmedRef.current = { ...confirmedRef.current, disabledAgents: norm };
-            return next;
-          });
+          if (scope.confirmed) scope.confirmed = { ...scope.confirmed, disabledAgents: norm };
+          setSubagents((prev) => prev ? { ...prev, disabledAgents: norm } : prev);
         }
-        fetchSubagents();
+        void fetchSubagents();
         return true;
       })
       .catch((e) => {
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (!aliveRef.current || seq !== seqRef.current) return false;
+        if (!scope.active || scope.connection !== connection) return false;
+        scope.pendingSaves--;
+        if (seq !== scope.seq) return false;
         flash(`${enabled ? '开启' : '关闭'}智能体失败：${errText(e)}`);
-        rollback(seq);
+        void fetchSubagents();
         return false;
       });
-  }, [flash, fetchSubagents, rollback]);
+  }, [scope, connection, flash, fetchSubagents]);
 
-  return { subagents, changeSubagents, refreshSubagents, toggleAgent, applySubagentState };
+  return {
+    subagents: !enabled || authLostRef?.current ? null : scope.mounted ? subagents : scope.confirmed,
+    changeSubagents, refreshSubagents, toggleAgent, applySubagentState, receiveAccountPatch, reconnectSubagents,
+  };
 }

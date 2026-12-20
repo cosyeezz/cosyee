@@ -1313,13 +1313,22 @@ export class Runner implements MainEngine {
       windowsHide: true,
       windowsVerbatimArguments: spec.verbatim,
     });
+    this.proc = proc;
+    this.closed = false;
+    // 先接管退出，再做其余登记。已启动的进程也可能因 kill 失败触发 error。
+    let spawned = proc.pid !== undefined;
+    if (!spawned) proc.once('spawn', () => { spawned = true; });
+    proc.on('error', () => {
+      if (this.proc === proc && !spawned && proc.pid === undefined) this.onClose(null, '无法启动 claude');
+    });
+    proc.once('close', (code, signal) => {
+      if (this.proc === proc) this.onClose(code, signal ? `被信号 ${signal} 终止` : undefined);
+    });
     watchProxyChild(proc, () => this.killSync());
     if (proc.pid) recordChild(proc.pid, 'claude-main', formatSpawnCmd(spec.command, spec.args));
-    this.proc = proc;
     this._startProfileId = startProfileId;
     this._profileId = startProfileId;
     this._startPeerPrompt = startPeerPrompt;
-    this.closed = false;
     this.intentional = false;
     // 之后重启一律用 --resume
     this.initArgs.isNew = false;
@@ -1331,8 +1340,6 @@ export class Runner implements MainEngine {
       this.stderrTail = (this.stderrTail + d.toString('utf8')).slice(-STDERR_TAIL_BYTES);
     });
     proc.stdin!.on('error', () => { /* 进程已退出的 EPIPE，由 close 处理 */ });
-    proc.on('error', (err) => this.onClose(null, `无法启动 claude: ${err.message}`));
-    proc.on('close', (code, signal) => this.onClose(code, signal ? `被信号 ${signal} 终止` : undefined));
 
     if (this.probeMode) {
       this._status = 'idle';
@@ -3229,6 +3236,14 @@ export class Runner implements MainEngine {
   private onClose(code: number | null, why?: string): void {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.finishClose(code, why);
+    } finally {
+      this.hooks.onExit();
+    }
+  }
+
+  private finishClose(code: number | null, why?: string): void {
     this.mcp?.abortAll();
     for (const release of this.releaseDelegateHolds) release();
     this.releaseDelegateHolds = [];
@@ -3306,6 +3321,5 @@ export class Runner implements MainEngine {
         this.hooks.onStopped?.({ kind: classified.kind, reason: error });
       }
     }
-    this.hooks.onExit();
   }
 }

@@ -14,6 +14,7 @@ import { Sessions } from '../sessions.js';
 import { DotState } from '../state.js';
 import { Trash } from '../trash.js';
 import { StateStore, Workspaces } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import { setTailscaleCliForTest } from './cli.js';
 import { TransferService, cpTarget, lastError, parseReceiveLine, parseTargets, validTransferName } from './transfer.js';
 
@@ -73,6 +74,7 @@ if (a[0] === 'file' && a[1] === 'cp') {
 `;
 
 describe('TransferService', () => {
+  const stores = new TestStores();
   let tmp: string;
   let svc: TransferService | null = null;
   const msgs: ServerMsg[] = [];
@@ -84,10 +86,11 @@ describe('TransferService', () => {
     process.env.FAKE_TS_OUT = path.join(tmp, 'out');
     setTailscaleCliForTest(cli);
   });
-  afterEach(() => {
+  afterEach(async () => {
     svc?.stop();
     svc = null;
     msgs.length = 0;
+    await stores.close();
   });
   afterAll(() => {
     setTailscaleCliForTest(null);
@@ -154,7 +157,7 @@ describe('TransferService', () => {
   it('HTTP：按路径发送校验文件；上传复用 Taildrop', async () => {
     svc = make();
     svc.clearHistory();
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     const dots = new DotState(store);
     const pins = new Pins(store);
     const sessions = new Sessions(dots);

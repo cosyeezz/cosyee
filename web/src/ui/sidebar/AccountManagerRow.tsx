@@ -2,7 +2,7 @@
 // 行默认展开详情（各窗口额度、到期、主机、备注…），展开时不再显示汇总条和大号剩余，点行收起后才回到汇总；
 // 异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
 // 行的数据由 AccountManager 按服务商整理成 RowModel，这里只负责展示和交互。
-import { useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
 import { Button } from '../kit/Button';
@@ -29,6 +29,8 @@ export interface RowAct {
   label: string;
   icon?: IconName;
   onSelect?: () => void;
+  /** 选中后由行内编辑框接管焦点。 */
+  opensInlineEditor?: boolean;
   disabled?: boolean;
   title?: string;
   /** 菜单项后面的灰色小字（禁用原因等） */
@@ -80,8 +82,8 @@ export interface RowModel {
   /** 展开后的详情：说明行 + 各窗口额度 */
   detail: ReactNode;
   menu: RowMenuItem[];
-  /** 移除：确认问句 / 补充说明 / 执行（有执行中任务时传 force:true） */
-  remove: { confirmText: string; note: string; onConfirm: (force?: boolean) => void };
+  /** 只允许在确认无占用后软移除。 */
+  remove: { confirmText: string; note: string; onConfirm: () => void };
   /** 正在改名 / 改类型：替换名字那一块 */
   editing?: ReactNode;
   /** 类型标签（API 分组用） */
@@ -117,15 +119,31 @@ export interface RemoveUsageState {
   loading: boolean;
   /** 格式化后的占用说明条；空数组表示无占用 */
   lines: string[];
-  /** 是否有正在执行的会话或委派任务（决定按钮文案为「停止并移除」且传 force:true） */
+  /** 正在执行的会话或委派任务必须由用户先手动停止。 */
   hasRunning: boolean;
 }
 
 /** 移除确认：居中卡片，Esc / ✕ / 取消只关本卡片，不关外层「管理账号」面板 */
-function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: RemoveUsageState | null; onCancel: () => void }) {
+export type RemovalCheck = RemoveUsageState & { blocked?: string };
+
+function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: RemovalCheck | null; onCancel: () => void }) {
+  const confirmed = useRef(false);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    // 行菜单退出时会迟一步归焦到「⋯」，不让它抢走确认卡的默认焦点。
+    const keepFocus = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement && event.target.matches('.cz-am-more')
+        && event.target.closest('[data-row]')?.getAttribute('data-row') === model.key) {
+        cancelRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener('focusin', keepFocus);
+    return () => document.removeEventListener('focusin', keepFocus);
+  }, [model.key]);
   const loading = !!usage?.loading;
   const lines = usage?.lines ?? [];
-  const hasRunning = !!usage?.hasRunning;
+  const blocked = !usage ? '无法确认账号占用，请稍后重试。' : usage.blocked
+    ?? (usage.hasRunning ? '请先手动停止任务，等待全部停止后再移除。' : null);
   return (
     <Dialog
       title={model.remove.confirmText}
@@ -135,22 +153,24 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
       onClose={onCancel}
       footer={({ close, leave }) => (
         <>
-          <Button data-autofocus onClick={close}>取消</Button>
+          <Button ref={cancelRef} data-autofocus onClick={close}>取消</Button>
           <Button
             variant="danger"
             className="is-solid"
-            disabled={loading}
+            disabled={loading || !!blocked}
             onClick={() => {
-              model.remove.onConfirm(hasRunning);
+              if (loading || blocked || confirmed.current) return;
+              confirmed.current = true;
+              model.remove.onConfirm();
               leave();
             }}
           >
-            {hasRunning ? '停止并移除' : '移除账号'}
+            移除账号
           </Button>
         </>
       )}
     >
-      {loading && <p className="ui-dialog__note">正在检查占用…</p>}
+      {loading && <p className="ui-dialog__note" role="status">正在检查占用…检查通过后仍需确认移除。</p>}
       {!loading && lines.length > 0 && (
         <ul className="cz-am-confirm__usage">
           {lines.map((line) => (
@@ -158,6 +178,7 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
           ))}
         </ul>
       )}
+      {blocked && <p className="ui-dialog__note" role="alert">{blocked}</p>}
       <p className="ui-dialog__text">{model.remove.note}</p>
     </Dialog>
   );
@@ -171,13 +192,22 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
 function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
   const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  useDismiss(open, contentRef, () => setOpen(false), { modal: true });
+  const [submenu, setSubmenu] = useState<string | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const focusToEditor = useRef(false);
+  const changeOpen = (next: boolean) => {
+    if (next) focusToEditor.current = false;
+    else setSubmenu(null);
+    setOpen(next);
+  };
+  useDismiss(open, contentRef, () => changeOpen(false), { modal: true });
   // 去掉首尾 / 连续的分隔线
-  const list = items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1));
+  const list = open ? items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1)) : [];
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu open={open} onOpenChange={changeOpen}>
       <DropdownMenuTrigger asChild>
         <IconButton
+          ref={triggerRef}
           className={`cz-am-more${open ? ' is-on' : ''}`}
           aria-label={`「${title}」更多操作`}
           title="更多操作"
@@ -186,18 +216,36 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
           <Icon name="more" size={15} />
         </IconButton>
       </DropdownMenuTrigger>
-      <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}>
+      <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}
+        onCloseAutoFocus={e => {
+          // Radix 卸载时会延迟归焦触发器，不要覆盖编辑框或用户随后选择的焦点。
+          if (!focusToEditor.current) return;
+          focusToEditor.current = false;
+          e.preventDefault();
+          // 菜单的焦点陷阱可能拦下首次 focus；只在焦点落空时补到本行，不重选文本。
+          if (document.activeElement === document.body) {
+            triggerRef.current?.closest('.cz-am-row__head')?.querySelector<HTMLInputElement>('.cz-acct-card__input')?.focus();
+          }
+        }}
+        onEscapeKeyDown={e => e.stopImmediatePropagation()}>
         {list.map((it, i) => it === 'sep' ? (
           <DropdownMenuSeparator key={`sep${i}`} />
         ) : it.sub ? (
-          <DropdownMenuSub key={it.key}>
+          <DropdownMenuSub key={it.key} open={submenu === it.key}
+            onOpenChange={next => setSubmenu(prev => next ? it.key : prev === it.key ? null : prev)}>
             <DropdownMenuSubTrigger disabled={it.disabled} title={it.title}>
               {it.icon && <Icon name={it.icon} size={13} />}
               <span className="ui-menu__label">{it.label}</span>
               {it.hint && <span className="cz-am-menu__hint">{it.hint}</span>}
               <Icon name="chevron-right" size={12} />
             </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="cz-am-menu" aria-label={it.label}>
+            <DropdownMenuSubContent className="cz-am-menu" aria-label={it.label} onEscapeKeyDown={e => {
+              // Radix 子菜单默认会关闭整个根菜单；这里仅退回上一级，并阻止同一次 Esc 传到管理面板。
+              e.stopImmediatePropagation();
+              e.preventDefault();
+              contentRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-expanded="true"]')?.focus();
+              setSubmenu(null);
+            }}>
               {it.sub.map((sub) => sub.checked !== undefined ? (
                 <DropdownMenuCheckboxItem
                   key={sub.key}
@@ -241,7 +289,10 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
             className={it.danger ? 'is-danger' : undefined}
             disabled={it.disabled}
             title={it.title}
-            onSelect={() => it.onSelect?.()}
+            onSelect={() => {
+              if (it.opensInlineEditor) focusToEditor.current = true;
+              it.onSelect?.();
+            }}
           >
             {it.icon && <Icon name={it.icon} size={13} />}
             <span className="ui-menu__label">{it.label}</span>
@@ -258,7 +309,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
   open: boolean;
   onToggle: () => void;
   removing: boolean;
-  removeUsage?: RemoveUsageState | null;
+  removeUsage?: RemovalCheck | null;
   onCancelRemove: () => void;
 }) {
   const eyeOn = m.shown && m.hasQuota;
@@ -283,6 +334,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
       className={`cz-am-row${open ? ' is-open' : ''}${m.disabled ? ' is-disabled' : ''}${m.active ? ' is-active' : ''}${m.problem ? ' is-off' : ''}`}
       role="listitem"
       data-row={m.key}
+      data-quota={m.hasQuota ? undefined : 'none'}
     >
       <div className="cz-am-row__head" tabIndex={0} aria-expanded={open} onClick={onHeadClick} onKeyDown={onHeadKey}>
         {m.editing ?? (

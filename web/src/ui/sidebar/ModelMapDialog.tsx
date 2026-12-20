@@ -45,6 +45,7 @@ export function ModelMapDialog({ account, onClose, onDone }: ModelMapDialogProps
   }, [error]);
 
   const fetchModels = async () => {
+    if (fetching) return;
     setFetching(true);
     setFetchHint(null);
     try {
@@ -56,20 +57,16 @@ export function ModelMapDialog({ account, onClose, onDone }: ModelMapDialogProps
       }
       const r = await api.modelMapOptions(account.id);
       setOptions(r.models);
-      setSource(r.source);
-      setFetchHint({ text: `从 ${r.source.label} 拉到 ${r.models.length} 个模型。`, error: false });
-    } catch (e) {
-      setFetchHint({ text: msg(e), error: true });
+      // 自定义来源标签可能包含私有地址，只显示已知的内置来源名。
+      const label = ['kiro.rs', 'CodeBuddy 网关'].includes(r.source.label) ? r.source.label : '账号来源';
+      setSource({ label, autoUpdates: r.source.autoUpdates });
+      setFetchHint({ text: `从 ${label} 拉到 ${r.models.length} 个模型。`, error: false });
+    } catch {
+      setFetchHint({ text: '无法获取模型列表，请稍后重试。', error: true });
     } finally {
       setFetching(false);
     }
   };
-
-  // 打开就拉一次，下拉里直接有可选的模型
-  useEffect(() => {
-    void fetchModels();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   const empty = !models.alias && !models.fallback?.trim() && !models.extra?.length;
   const dirty = JSON.stringify(models) !== initJson;

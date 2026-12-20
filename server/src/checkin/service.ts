@@ -79,6 +79,7 @@ interface PersistedAccount {
   checkedAt?: number;
   /** 当天自动流程失败的日期（北京时间 YYYY-MM-DD）；当天自动流程绝不再碰该账号 */
   autoFailedDate?: string;
+  balanceGeneration?: number;
   balance?: number;
   balanceAt?: number;
   planName?: string;
@@ -189,6 +190,10 @@ function sanitizeActivity(raw: unknown): CheckinActivity | null {
   };
 }
 
+function isBalanceGeneration(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 function sanitizePersistedAccount(raw: unknown): PersistedAccount | null {
   if (!isPlainObj(raw)) return null;
   const out: PersistedAccount = {
@@ -211,6 +216,7 @@ function sanitizePersistedAccount(raw: unknown): PersistedAccount | null {
   if (typeof raw.autoFailedDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.autoFailedDate)) {
     out.autoFailedDate = raw.autoFailedDate;
   }
+  if (isBalanceGeneration(raw.balanceGeneration)) out.balanceGeneration = raw.balanceGeneration;
   const balance = finiteNumber(raw.balance);
   if (balance !== null && balance >= 0) out.balance = balance;
   const balanceAt = finiteNumber(raw.balanceAt);
@@ -335,8 +341,8 @@ export class CheckinService {
   /** 节流记录：每账号最近一次成功/发起状态查询的时刻与北京日期（仅放内存） */
   private readonly lastStatusAt = new Map<string, number>();
   private readonly lastStatusDate = new Map<string, string>();
-  /** 账号列表触发的余额刷新节流（内存）：每账号最近一次发起时刻 */
-  private readonly lastBalanceTry = new Map<string, number>();
+  /** 只节流同一账号、同一代次最近一次发起的余额刷新 */
+  private readonly lastBalanceTry = new Map<string, { at: number; generation: number | undefined }>();
 
   // ── 自动调度状态 ──
   private started = false;
@@ -405,6 +411,24 @@ export class CheckinService {
     return run;
   }
 
+  /** undefined 仅表示未注入的独立模式；已接入但无法确认代次时一律拒绝复用和写入。 */
+  private balanceGeneration(id: string): number | undefined | null {
+    if (!this.deps.balanceGeneration) return undefined;
+    try {
+      const generation = this.deps.balanceGeneration(id);
+      return isBalanceGeneration(generation) ? generation : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private currentBalance(id: string, generation = this.balanceGeneration(id)): PersistedAccount | undefined {
+    const rec = this.data.accounts[id];
+    if (generation === undefined) return rec;
+    if (generation === null || rec?.balanceGeneration !== generation) return undefined;
+    return rec.balance !== undefined && rec.balanceAt !== undefined ? rec : undefined;
+  }
+
   /** 当前账号在给定时刻的展示条目（自动处理北京时间跨日重置与实时凭据状态） */
   private buildEntry(acc: CheckinAccountSource, ts: number): CheckinAccountEntry {
     const today = beijingDateKey(ts);
@@ -448,9 +472,10 @@ export class CheckinService {
     const todayCredit = state === 'checked' && isToday ? (rec?.todayCredit ?? 0) : 0;
     const checkedAt = state === 'checked' && isToday ? rec?.checkedAt : undefined;
 
-    const balanceToday = balanceChange(rec?.balanceDays, today, beijingDateKey(ts - DAY_MS));
+    const current = this.currentBalance(acc.id);
+    const balanceToday = balanceChange(current?.balanceDays, today, beijingDateKey(ts - DAY_MS));
     const balanceYesterday = balanceChange(
-      rec?.balanceDays,
+      current?.balanceDays,
       beijingDateKey(ts - DAY_MS),
       beijingDateKey(ts - 2 * DAY_MS),
     );
@@ -466,16 +491,22 @@ export class CheckinService {
       weekProgress,
       ...(error ? { error } : {}),
       ...(checkedAt !== undefined ? { checkedAt } : {}),
-      ...(rec?.balance !== undefined ? { balance: round2(rec.balance) } : {}),
-      ...(rec?.balance !== undefined && rec.balanceAt !== undefined ? { balanceAt: rec.balanceAt } : {}),
-      ...(rec?.planName ? { planName: rec.planName } : {}),
+      ...(current?.balance !== undefined ? { balance: round2(current.balance) } : {}),
+      ...(current?.balance !== undefined && current.balanceAt !== undefined ? { balanceAt: current.balanceAt } : {}),
+      ...(current?.planName ? { planName: current.planName } : {}),
       ...(balanceToday !== undefined ? { balanceToday } : {}),
       ...(balanceYesterday !== undefined ? { balanceYesterday } : {}),
     };
   }
 
   /** 在账号锁内查询剩余积分并写入缓存；任何失败都只吞掉，不影响账号状态 */
-  private async refreshBalance(id: string, cred: CheckinCredentialOk, signal?: AbortSignal): Promise<void> {
+  private async refreshBalance(
+    id: string,
+    cred: CheckinCredentialOk,
+    expected: number | undefined | null,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (this.disposed || expected === null || this.balanceGeneration(id) !== expected) return false;
     try {
       const reqOpts = { fetch: this.fetchFn, timeoutMs: this.requestTimeoutMs, signal };
       const [r, pk] = await Promise.all([
@@ -483,9 +514,15 @@ export class CheckinService {
         // 包列表失败不影响余额：两个接口各自失败时保留对应旧数据
         fetchWorkbuddyPackages(cred, { ...reqOpts, now: this.now() }).catch(() => null),
       ]);
-      if (this.disposed) return;
       const ts = this.now();
+      if (this.disposed || this.balanceGeneration(id) !== expected) return false;
       const rec = this.ensureRecord(id);
+      // 仅在新余额成功时切换来源，不混入旧代的日期基线或失败一侧的积分包。
+      if (!this.currentBalance(id, expected)) {
+        delete rec.balanceDays;
+        delete rec.packages;
+      }
+      rec.balanceGeneration = expected;
       if (pk && (pk.paid || pk.free)) {
         const old = rec.packages ?? [];
         const merged = [
@@ -507,15 +544,17 @@ export class CheckinService {
       days[key] = cur ? { first: cur.first, last: r.balance } : { first: r.balance, last: r.balance };
       const keep = Object.keys(days).sort().slice(-BALANCE_DAYS_KEEP);
       rec.balanceDays = Object.fromEntries(keep.map((k) => [k, days[k]]));
+      return true;
     } catch (e) {
       const why = e instanceof CheckinApiError ? e.message : '未知错误';
       console.warn(`[checkin] 查询额度失败（${id}）：${why}`);
+      return false;
     }
   }
 
   /** 只读：账号余额快照；从未查到余额返回 null */
   getBalanceSnapshot(id: string): BalanceSnapshot | null {
-    const rec = this.data.accounts[id];
+    const rec = this.currentBalance(id);
     if (!rec || rec.balance === undefined || rec.balanceAt === undefined) return null;
     const ts = this.now();
     const today = balanceChange(rec.balanceDays, beijingDateKey(ts), beijingDateKey(ts - DAY_MS));
@@ -551,20 +590,25 @@ export class CheckinService {
     if (this.disposed) return false;
     const acc = this.findSource(id);
     if (!acc) return false;
+    const expected = this.balanceGeneration(id);
+    if (expected === null) return false;
     const ts = this.now();
-    const last = this.lastBalanceTry.get(id) ?? 0;
-    if (ts >= last && ts - last < BALANCE_REFRESH_MIN_MS) return false;
-    const recAt = this.data.accounts[id]?.balanceAt;
-    if (recAt !== undefined && ts >= recAt && ts - recAt < BALANCE_REFRESH_MIN_MS) return false;
-    this.lastBalanceTry.set(id, ts);
+    const last = this.lastBalanceTry.get(id);
+    if (last && last.generation === expected && ts >= last.at && ts - last.at < BALANCE_REFRESH_MIN_MS) return false;
+    const fresh = (now: number) => {
+      const at = this.currentBalance(id, expected)?.balanceAt;
+      return at !== undefined && now >= at && now - at < BALANCE_REFRESH_MIN_MS;
+    };
+    if (fresh(ts)) return false;
+    this.lastBalanceTry.set(id, { at: ts, generation: expected });
     return this.withAccountLock(id, async () => {
       try {
+        // 排队期间签到可能已刷新同代余额。
+        if (this.disposed || fresh(this.now())) return false;
         const cred = readCheckinCredential(acc.dir, this.now());
         if (cred.kind !== 'ok') return false;
-        const before = this.data.accounts[id]?.balanceAt;
-        await this.refreshBalance(id, cred);
-        const after = this.data.accounts[id]?.balanceAt;
-        if (after === undefined || after === before) return false;
+        if (!(await this.refreshBalance(id, cred, expected))) return false;
+        if (this.disposed || this.balanceGeneration(id) !== expected) return false;
         this.save();
         return true;
       } catch {
@@ -760,6 +804,7 @@ export class CheckinService {
 
   /** 在单账号锁内执行一次状态查询；返回是否真实发出了 HTTP 请求 */
   private refreshAccountLocked(id: string): Promise<boolean> {
+    const expected = this.balanceGeneration(id);
     return this.withAccountLock(id, async () => {
       if (this.disposed) return false;
       const acc = this.findSource(id);
@@ -784,7 +829,7 @@ export class CheckinService {
           signal: this.sleepAbort?.signal,
         });
         this.applyStatusToCache(id, status, this.now(), { preserveTodayFailed: true });
-        await this.refreshBalance(id, cred, this.sleepAbort?.signal);
+        await this.refreshBalance(id, cred, expected, this.sleepAbort?.signal);
       } catch (e) {
         const errTs = this.now();
         this.lastStatusAt.set(id, errTs);
@@ -806,6 +851,7 @@ export class CheckinService {
    */
   async claim(id: string): Promise<CheckinAccountEntry> {
     if (!this.findSource(id)) throw new HttpError(404, '账号不存在');
+    const expected = this.balanceGeneration(id);
 
     return this.withAccountLock(id, async () => {
       const acc = this.findSource(id);
@@ -896,7 +942,7 @@ export class CheckinService {
 
         const doneTs = this.now();
         this.applyClaimToCache(id, status, result, doneTs);
-        await this.refreshBalance(id, cred);
+        await this.refreshBalance(id, cred, expected);
         this.save();
         this.reconcileSchedule();
         this.signingIds.delete(id);
@@ -1111,6 +1157,7 @@ export class CheckinService {
 
   /** 自动签到单个账号：查状态 → 未签则随机等 2–5 秒 → 签到；失败绝不重试 */
   private runAutoAccount(id: string): Promise<boolean> {
+    const expected = this.balanceGeneration(id);
     return this.withAccountLock(id, async () => {
       if (!this.started || this.disposed) return false;
       const acc = this.findSource(id);
@@ -1159,7 +1206,7 @@ export class CheckinService {
         this.applyStatusToCache(id, status, this.now());
 
         if (status.today_checked_in) {
-          await this.refreshBalance(id, cred, this.sleepAbort?.signal);
+          await this.refreshBalance(id, cred, expected, this.sleepAbort?.signal);
           this.save();
           return true;
         }
@@ -1203,7 +1250,7 @@ export class CheckinService {
         }
 
         this.applyClaimToCache(id, status, result, this.now());
-        await this.refreshBalance(id, cred, this.sleepAbort?.signal);
+        await this.refreshBalance(id, cred, expected, this.sleepAbort?.signal);
         this.save();
         return true;
       } finally {

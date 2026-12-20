@@ -7,23 +7,43 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps } from './accounts/index.js';
-import { readApiConfig } from './accounts/api-config.js';
+import { readApiConfig, writeApiConfig } from './accounts/api-config.js';
+import { accountUseCount, acquireAccountUse, purgeAccount } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { ensureLinks, unlinkShared } from './accounts/links.js';
 import { syncMcp } from './accounts/mcp-sync.js';
-import { claudeEnv } from './claude/bin.js';
+import { claudeEnv, setClaudeApiResolver } from './claude/bin.js';
 import { createHandler } from './http.js';
 import { activeConfigDir, projectsDir, setActiveConfigDir } from './paths.js';
 import { StateStore, Workspaces } from './workspaces.js';
 
+vi.mock('node:child_process', async importOriginal => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  const reject = () => { throw new Error('单测禁止启动真实命令'); };
+  const methods = { spawn: reject, exec: reject, execFile: reject, spawnSync: reject, execSync: reject, execFileSync: reject, fork: reject };
+  return { ...original, ...methods, default: { ...original, ...methods } };
+});
+
+const loopbackFetch = globalThis.fetch;
 let tmp: string;
 let base: string;
 let root: string;
 const saved: Record<string, string | undefined> = {};
+const stores: StateStore[] = [];
+const instances: Accounts[] = [];
+
+function openStore(file: string) {
+  // 临时目录还包含模拟的账号文件，显式提供旧状态，避免被当作丢失状态文件的安装。
+  if (!fs.existsSync(file)) writeJson(file, { accounts: { list: [], active: null, sessions: {} } });
+  const store = new StateStore(file, { file: file + '.sqlite' });
+  stores.push(store);
+  return store;
+}
 
 beforeEach(() => {
+  vi.stubGlobal('fetch', async () => { throw new Error('单测禁止外网'); });
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-acc-'));
   base = path.join(tmp, 'claude');
   root = path.join(tmp, 'accounts');
@@ -35,7 +55,15 @@ beforeEach(() => {
   setActiveConfigDir(null);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  setClaudeApiResolver(null);
+  for (const accounts of instances.splice(0)) accounts.dispose();
+  for (const store of stores.splice(0)) {
+    try { await store.idle(); } finally { store.closeAccounts(); }
+  }
   setActiveConfigDir(null);
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
@@ -166,7 +194,7 @@ class FakeProc extends EventEmitter {
 }
 
 function makeAccounts(opts: { running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> } = {}) {
-  const store = new StateStore(path.join(tmp, 'state.json'));
+  const store = openStore(path.join(tmp, 'state.json'));
   const events: string[] = [];
   /** 最近一次部分停止的匹配函数 */
   let stopMatch: ((id: string | null) => boolean) | null = null;
@@ -189,6 +217,10 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
       if (e.reset) events.push(`reset:${e.reset}`);
       if (e.notify) events.push(e.notify);
     },
+    resolveClaude: () => 'fake-claude',
+    fetchUsage: async () => null,
+    fetchCliModels: async () => null,
+    spawnTest: () => { throw new Error('未注入诊断模拟进程'); },
     spawnLogin: (e) => {
       env = e;
       proc = new FakeProc();
@@ -196,8 +228,17 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
     },
     ...opts.extraDeps,
   });
+  instances.push(accounts);
+  setClaudeApiResolver((id, dir) => accounts.resolveApi(id, dir));
   accounts.init();
   return { store, accounts, events, proc: () => proc!, env: () => env!, stopMatch: () => stopMatch };
+}
+
+function seedBuddy(store: StateStore, id = 'buddy001') {
+  store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+    id, label: '', dir: path.join(tmp, id), createdAt: 1, source: 'browser',
+  } }]);
+  return id;
 }
 
 /** 添加一个已登录的账号，返回 id 和目录 */
@@ -210,6 +251,1437 @@ function addAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name: stri
 }
 
 describe('Accounts', () => {
+  it('续接只返回进行中的独立登录状态，写入回执按需读取旧列表', async () => {
+    const a = makeAccounts();
+    const { accounts, store } = a;
+    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
+    const list = vi.spyOn(accounts, 'list');
+    expect(accounts.currentLogin()).toBeNull();
+    const login = accounts.startLogin({});
+    expect(accounts.currentLogin()).toEqual(login);
+    a.proc().stdout.write('https://login.test/oauth/authorize?state=mock\n');
+    const waiting = accounts.currentLogin()!;
+    expect(waiting).toMatchObject({ loginId: login.loginId, status: 'waiting', url: 'https://login.test/oauth/authorize?state=mock' });
+    waiting.status = 'done';
+    expect(accounts.currentLogin()?.status).toBe('waiting');
+    accounts.cancelLogin(login.loginId);
+    expect(accounts.currentLogin()).toBeNull();
+    const { id } = addAccount(a, 'test', 'Test');
+    expect(accounts.currentLogin()).toBeNull();
+    const receipt = accounts.setSubagentClaude(id);
+    accounts.setResetProbe(id, false);
+    expect(await accounts.dedupe()).toEqual({ removed: 0, skipped: 0 });
+    expect(list).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(JSON.parse(JSON.stringify(receipt))).toMatchObject({ list: [{ id }], subagent: { claude: id } });
+    expect(receipt.list).toHaveLength(1);
+    expect(JSON.parse(JSON.stringify(receipt)).list).toHaveLength(1);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('重置探测开关立即提交目标增量，同毫秒自动状态单调且不改实测时间，旧回执按需生成一次', async () => {
+    let now = 1000;
+    const spawnTest = vi.fn(() => { throw new Error('private-error'); });
+    const a = makeAccounts({ extraDeps: {
+      now: () => now, spawnTest, onChanged: () => { throw new Error('private-listener'); },
+    } });
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'first', 'First');
+    const other = addAccount(a, 'other', 'Other');
+    const db = store.accountDb;
+    const key = { family: 'claude' as const, id };
+    const observation = () => db.get(key)!.observation!;
+    const list = vi.spyOn(accounts, 'list');
+    const snapshot = vi.spyOn(db, 'snapshot');
+    const reads = vi.spyOn(fs, 'readFileSync');
+    const commits: string[][] = [];
+    const states: string[] = [];
+    const times: number[] = [];
+    const unsubscribe = db.subscribe(event => {
+      commits.push(event.keys.map(k => k.family + ':' + k.id));
+      const sample = observation();
+      if (sample.resetProbeAt !== undefined && sample.resetProbeAt !== times.at(-1)) {
+        times.push(sample.resetProbeAt);
+        states.push(sample.resetProbe!.state);
+      }
+    });
+    now++;
+    const before = db.revision;
+    const receipt = accounts.setResetProbe(id, true);
+    expect(db.revision).toBe(before + 1);
+    expect(readJson(path.join(dir, 'cosyee-reset-probe.json')).enabled).toBe(true);
+    expect(observation().resetProbe).toMatchObject({ enabled: true, state: 'waiting' });
+    accounts.setResetProbe(id, true);
+    expect(db.revision).toBe(before + 1);
+    await vi.waitFor(() => expect(observation().resetProbe?.state).toBe('warn'));
+    expect(states).toEqual(['waiting', 'sending', 'warn']);
+    expect(times).toEqual([now, now + 1, now + 2]);
+    expect(observation().lastTest?.at).toBe(now);
+    expect(JSON.stringify(observation())).not.toMatch(/private-|warning|error/);
+    await accounts.observeStatus(id, 1, new AbortController().signal);
+    expect(observation().login.checkedAt).toBe(now);
+    expect(observation().resetProbeAt).toBe(now + 2);
+    accounts.setResetProbe(id, false);
+    const disabled = db.revision;
+    expect(observation().resetProbe).toMatchObject({ enabled: false, state: 'idle' });
+    expect(observation().resetProbeAt).toBe(now + 3);
+    accounts.setResetProbe(id, false);
+    expect(db.revision).toBe(disabled);
+    expect(accounts.runResetProbe(id).state).toBe('sending');
+    expect(observation().resetProbe).toMatchObject({ enabled: false, state: 'sending' });
+    await vi.waitFor(() => expect(observation().resetProbe?.state).toBe('idle'));
+    expect(spawnTest).toHaveBeenCalledTimes(2);
+    expect(commits.every(keys => keys.length === 1 && keys[0] === 'claude:' + id)).toBe(true);
+    unsubscribe();
+    expect(list).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(reads.mock.calls.some(([file]) => path.dirname(String(file)) === other.dir)).toBe(false);
+    expect(JSON.parse(JSON.stringify(receipt)).list).toHaveLength(2);
+    expect(receipt.list).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('重置探测写文件失败不更改投影或启动调度，停用、已移除及关闭后拒绝执行', async () => {
+    const fetchUsage = vi.fn(async () => null);
+    const a = makeAccounts({ extraDeps: { fetchUsage } });
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'probe', 'Probe');
+    const file = path.join(dir, 'cosyee-reset-probe.json');
+    fs.mkdirSync(file);
+    const revision = store.accountDb.revision;
+    for (const enabled of [true, false]) {
+      expect(() => accounts.setResetProbe(id, enabled)).toThrow(/^无法保存重置探测开关$/);
+    }
+    expect(store.accountDb.revision).toBe(revision);
+    fs.rmdirSync(file);
+    const reject = () => {
+      expect(() => accounts.setResetProbe(id, true)).toThrow();
+      expect(() => accounts.runResetProbe(id)).toThrow();
+      expect(fs.existsSync(file)).toBe(false);
+    };
+    store.setAccountDisabled('claude', id, true);
+    reject();
+    await accounts.remove(id);
+    reject();
+    accounts.dispose();
+    reject();
+    expect(fetchUsage).not.toHaveBeenCalled();
+  });
+
+  it('重置探测等待窗口期间代次失效，不再发测试或覆盖新代状态', async () => {
+    let finish!: () => void;
+    const fetchUsage = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
+    const spawnTest = vi.fn(() => { throw new Error('意外启动'); });
+    const a = makeAccounts({ extraDeps: { fetchUsage, spawnTest } });
+    const { id } = addAccount(a, 'probe', 'Probe');
+    a.accounts.setResetProbe(id, true);
+    expect(fetchUsage).toHaveBeenCalledTimes(1);
+    a.store.setAccountDisabled('claude', id, true);
+    a.store.setAccountDisabled('claude', id, false);
+    a.accounts.setResetProbe(id, false);
+    const revision = a.store.accountDb.revision;
+    finish();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(spawnTest).not.toHaveBeenCalled();
+    expect(a.store.accountDb.revision).toBe(revision);
+    const key = { family: 'claude' as const, id };
+    expect(a.store.accountDb.get(key)?.observation?.resetProbe).toMatchObject({ enabled: false, state: 'idle' });
+    expect(accountUseCount(a.store.accountDb, key)).toBe(0);
+  });
+
+  it('重启只读观测按原文件显示 idle，明确开启的计划由启动恢复，展示不触发探测', async () => {
+    let now = 1000;
+    const fetchUsage = vi.fn(async () => null);
+    const a = makeAccounts({ extraDeps: { now: () => ++now, fetchUsage } });
+    const { id, dir } = addAccount(a, 'probe', 'Probe');
+    const key = { family: 'claude' as const, id };
+    const db = a.store.accountDb;
+    const file = path.join(dir, 'cosyee-reset-probe.json');
+    writeJson(file, { enabled: true });
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: ++now, resetProbe: { enabled: true, state: 'checking', window: '5h', checks: 2, nextAt: now + 500 },
+    } }]);
+    const observe = () => a.accounts.observeStatus(id, 1, new AbortController().signal);
+    await observe();
+    expect(db.get(key)?.observation?.resetProbe).toEqual({ enabled: true, state: 'idle', window: '5h' });
+    const at = db.get(key)?.observation?.resetProbeAt;
+    await observe();
+    expect(db.get(key)?.observation?.resetProbeAt).toBe(at);
+    expect(fetchUsage).not.toHaveBeenCalled();
+    a.accounts.dispose();
+    const setTimer = vi.fn(() => 1);
+    const b = makeAccounts({ extraDeps: {
+      now: () => ++now, setTimer, clearTimer: () => {},
+      fetchUsage: async () => ({ at: now, limits: [{ kind: 'session', percent: 1, severity: 'normal', resetsAt: now + 100000 }] }),
+    } });
+    await vi.waitFor(() => expect(setTimer).toHaveBeenCalledTimes(1));
+    expect(db.get(key)?.observation?.resetProbe).toMatchObject({ enabled: true, state: 'waiting' });
+    b.accounts.dispose();
+    fs.rmSync(file);
+    const c = makeAccounts({ extraDeps: { now: () => ++now, fetchUsage } });
+    expect(c.store.accountDb.get(key)?.observation?.resetProbe).toEqual({ enabled: false, state: 'idle', window: '5h' });
+    expect(fetchUsage).not.toHaveBeenCalled();
+  });
+
+  it('重启恢复明确开启的本机计划，首次身份采集不会取消新定时器，关库后迟到定时器不执行', async () => {
+    loginFiles(base, 'local', 'Local');
+    writeJson(path.join(base, 'cosyee-reset-probe.json'), { enabled: true });
+    let now = 1000;
+    let fire!: () => void;
+    const setTimer = vi.fn((fn: () => void) => { fire = fn; return 1; });
+    const clearTimer = vi.fn();
+    const spawnTest = vi.fn(() => { throw new Error('意外启动'); });
+    const a = makeAccounts({ extraDeps: {
+      now: () => ++now, setTimer, clearTimer, spawnTest,
+      fetchUsage: async () => ({ at: now, limits: [{ kind: 'session', percent: 1, severity: 'normal', resetsAt: now + 100000 }] }),
+    } });
+    await vi.waitFor(() => expect(setTimer).toHaveBeenCalledTimes(1));
+    const key = { family: 'claude' as const, id: DEFAULT_ID };
+    const row = () => a.store.accountDb.get(key)!;
+    const generation = row().generation;
+    const status = row().observation?.resetProbe;
+    expect(status).toMatchObject({ enabled: true, state: 'waiting' });
+    await a.accounts.observeStatus(DEFAULT_ID, generation, new AbortController().signal);
+    expect(row().generation).toBe(generation);
+    expect(row().observation?.resetProbe).toEqual(status);
+    expect(clearTimer).not.toHaveBeenCalled();
+    expect(setTimer).toHaveBeenCalledTimes(1);
+    a.store.closeAccounts();
+    fire();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(spawnTest).not.toHaveBeenCalled();
+  });
+
+  it('旧官方空地址用 null 查重，显式官方域名独立，省略地址只可用于编辑', async () => {
+    const id = 'legacy01';
+    const dir = path.join(root, id);
+    const apiKey = 'mock-key';
+    writeJson(path.join(dir, 'cosyee-api.json'), { baseUrl: null, apiKey });
+    writeJson(path.join(tmp, 'state.json'), { accounts: { list: [{ id, dir, label: '', createdAt: 1 }], active: null } });
+    const { accounts, store } = makeAccounts();
+    const origin = vi.spyOn(store.accountDb, 'byApiOrigin');
+    await expect(accounts.saveApi({ apiKey })).rejects.toMatchObject({ status: 400 });
+    expect(origin).not.toHaveBeenCalled();
+    await expect(accounts.saveApi({ baseUrl: '', apiKey })).rejects.toMatchObject({ status: 409 });
+    expect(origin).toHaveBeenLastCalledWith(null);
+    const baseUrl = 'https://api.anthropic.com';
+    const explicit = await accounts.saveApi({ baseUrl, apiKey });
+    expect(origin).toHaveBeenLastCalledWith(baseUrl);
+    await expect(accounts.saveApi({ id: explicit, baseUrl: '' })).rejects.toMatchObject({ status: 400 });
+    await expect(accounts.saveApi({ id: explicit, baseUrl: '', apiKey })).rejects.toMatchObject({ status: 409 });
+    expect(origin).toHaveBeenLastCalledWith(null);
+    await accounts.saveApi({ id, apiKey: 'updated' });
+    expect(readApiConfig(dir)?.baseUrl).toBe('');
+    await expect(accounts.saveApi({ baseUrl: '', apiKey: 'updated' })).rejects.toMatchObject({ status: 409 });
+    expect(accounts.resolveApi(explicit, accounts.dirFor(explicit)!)?.baseUrl).toBe(baseUrl);
+  });
+
+  it('API 只读同源普通候选，在原址比对完整路径和密钥，停用仍占用而移除后释放', async () => {
+    const origin = 'https://gateway.test';
+    const baseUrl = origin + '/private-a';
+    const apiKey = 'synthetic';
+    let idle: string | undefined;
+    const a = makeAccounts({ extraDeps: { processes: id => id === idle ? 1 : 0, codebuddyBaseUrl: () => baseUrl } });
+    const { accounts, store, events } = a;
+    const source = seedBuddy(store);
+    const buddy = await accounts.addCodeBuddyMain(source, 'Buddy', apiKey, DEFAULT_CODEBUDDY_MODEL_MAP);
+    const kiro = accounts.allocateKiroDir();
+    writeApiConfig(kiro.dir, { baseUrl, apiKey, authType: 'apiKey', kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    const other = await accounts.saveApi({ baseUrl: 'https://other.test/private-a', apiKey });
+    const unrelated = [accounts.dirFor(other), accounts.dirFor(buddy), kiro.dir];
+    const list = vi.spyOn(accounts, 'list');
+    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
+    const byOrigin = vi.spyOn(store.accountDb, 'byApiOrigin');
+    const reads = vi.spyOn(fs, 'readFileSync');
+    const first = await accounts.saveApi({ baseUrl, apiKey });
+    const second = await accounts.saveApi({ baseUrl: origin + '/private-b', apiKey });
+    const third = await accounts.saveApi({ baseUrl, apiKey: 'different' });
+    idle = second;
+    expect(new Set([first, second, third]).size).toBe(3);
+    store.setAccountDisabled('claude', first, true);
+    await expect(accounts.saveApi({ id: second, baseUrl: baseUrl + '/', apiKey })).rejects.toMatchObject({ status: 409 });
+    expect(events).not.toContain('stop-some');
+    await expect(accounts.saveApi({ baseUrl, apiKey })).rejects.toMatchObject({ status: 409 });
+    await accounts.saveApi({ id: second, baseUrl: origin + '/private-c', apiKey });
+    expect(events).toContain('stop-some');
+    expect(byOrigin.mock.calls).toEqual(Array(6).fill([origin]));
+    expect(reads.mock.calls.some(([f]) => unrelated.includes(path.dirname(String(f))))).toBe(false);
+    expect(list).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    reads.mockRestore();
+    await accounts.remove(first);
+    await expect(accounts.saveApi({ baseUrl, apiKey })).resolves.not.toBe(first);
+  });
+
+  it('等待停止期间另一连接登记同一 API，提交前重新检查候选', async () => {
+    const next = { baseUrl: 'https://example.test/alternate', apiKey: 'second' };
+    const a = makeAccounts({ extraDeps: { processes: () => 1, stop: async () => {
+      await other.accounts.saveApi(next);
+    } } });
+    const id = await a.accounts.saveApi({ baseUrl: 'https://example.test/original', apiKey: 'first' });
+    const other = makeAccounts();
+    const key = { family: 'claude' as const, id };
+    const before = a.store.accountDb.get(key)!;
+    const byOrigin = vi.spyOn(a.store.accountDb, 'byApiOrigin');
+    await expect(a.accounts.saveApi({ id, ...next })).rejects.toMatchObject({ status: 409 });
+    expect(byOrigin).toHaveBeenCalledTimes(2);
+    expect(a.store.accountDb.get(key)).toEqual(before);
+    expect(readApiConfig(before.dir)?.apiKey === 'first').toBe(true);
+  });
+
+  it('旧 API 账号省略地址时沿用文件中的完整路径，模型列表及账号列表不回显路径', async () => {
+    const id = 'legacy01';
+    const dir = path.join(root, id);
+    const baseUrl = 'https://proxy.test/private-path/v1';
+    writeJson(path.join(dir, 'cosyee-api.json'), { baseUrl, apiKey: 'mock-credential', authType: 'authToken' });
+    writeJson(path.join(tmp, 'state.json'), { accounts: { list: [{ id, dir, label: '', createdAt: 1 }], active: null } });
+    const { accounts } = makeAccounts();
+    const request = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
+      data: [{ id: 'test-model' }, { id: baseUrl + '/models' }, { id: 'mock-credential' }],
+    }));
+    vi.stubGlobal('fetch', request);
+    const result = await accounts.modelList({ id });
+    expect(result).toEqual({ url: 'https://proxy.test', models: ['test-model'] });
+    expect(request).toHaveBeenCalledWith(baseUrl + '/models', expect.objectContaining({
+      redirect: 'error', headers: expect.objectContaining({ authorization: 'Bearer mock-credential' }),
+    }));
+    expect(JSON.stringify([accounts.list(), await accounts.listAsync(), result])).not.toMatch(/private-path|mock-credential/);
+    await accounts.saveApi({ id, label: '新备注', apiKey: 'replacement' });
+    expect(readApiConfig(dir)).toMatchObject({ baseUrl, authType: 'authToken', apiKey: 'replacement' });
+    await accounts.modelList({ id, baseUrl: baseUrl + '/', apiKey: '' });
+    expect(request.mock.calls[1]?.[1].headers).toMatchObject({ authorization: 'Bearer replacement' });
+  });
+
+  it('新目标不能沿用旧密钥，省略地址只允许编辑原账号', async () => {
+    const { accounts, store } = makeAccounts();
+    const baseUrl = 'https://proxy.test/private-path';
+    const id = await accounts.saveApi({ baseUrl, apiKey: 'original-key' });
+    const request = vi.fn(async (_url: string, _init: RequestInit) => Response.json(['test-model']));
+    vi.stubGlobal('fetch', request);
+    const revision = store.accountDb.revision;
+    for (const input of [
+      { apiKey: 'provided' }, { baseUrl: null, apiKey: 'provided' },
+      { id, baseUrl: '' }, { id, baseUrl: null }, { id, baseUrl: 'https://proxy.test' },
+      { id, baseUrl: 'https://proxy.test/another', apiKey: ' ' },
+      { id, baseUrl: 'https://elsewhere.test', apiKey: 'bad key' },
+      { id, baseUrl: 'https://elsewhere.test', apiKey: '' },
+    ]) {
+      await expect(accounts.modelList(input)).rejects.toMatchObject({ status: 400 });
+      await expect(accounts.saveApi(input)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(request).not.toHaveBeenCalled();
+    expect(store.accountDb.revision).toBe(revision);
+    expect(readApiConfig(accounts.dirFor(id))).toMatchObject({ baseUrl, apiKey: 'original-key' });
+    await accounts.modelList({ id, baseUrl: 'https://elsewhere.test', apiKey: 'new-key' });
+    expect(request.mock.calls[0]?.[1].headers).toMatchObject({ 'x-api-key': 'new-key' });
+    expect(JSON.stringify(request.mock.calls)).not.toContain('original-key');
+    await accounts.modelList({ baseUrl: '', apiKey: 'provided' });
+    expect(request.mock.calls[1]?.[0]).toBe('https://api.anthropic.com/v1/models');
+  });
+
+  it('拒绝已移除、其它族、订阅和托管账号，模型请求失败不暴露原始错误', async () => {
+    const a = makeAccounts();
+    const { accounts, store } = a;
+    const id = await accounts.saveApi({ baseUrl: 'https://proxy.test/private', apiKey: 'original-key' });
+    const request = vi.fn(async () => { throw new Error('original-key https://proxy.test/private'); });
+    vi.stubGlobal('fetch', request);
+    await expect(accounts.modelList({ id })).rejects.toMatchObject({ status: 502, message: '拉取模型列表失败' });
+    request.mockClear();
+    await accounts.remove(id);
+    const dir = path.join(tmp, 'other');
+    writeApiConfig(dir, { baseUrl: 'https://other.test', apiKey: 'other-key', authType: 'apiKey' });
+    store.accountDb.write([{ op: 'add', family: 'codex', account: { id: 'other01', dir, label: '', createdAt: 1 } }]);
+    const sub = addAccount(a, 'u-sub', 'Sub');
+    const kiro = accounts.allocateKiroDir();
+    writeApiConfig(kiro.dir, {
+      baseUrl: 'http://127.0.0.1:3010/path', apiKey: 'internal-key', authType: 'apiKey',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2 },
+    });
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    for (const target of [id, 'other01', DEFAULT_ID, sub.id, kiro.id]) {
+      await expect(accounts.modelList({ id: target })).rejects.toThrow();
+      await expect(accounts.modelList({ id: target, baseUrl: 'https://other.test', apiKey: 'provided' })).rejects.toThrow();
+      await expect(accounts.saveApi({ id: target, apiKey: 'provided' })).rejects.toThrow();
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('普通 API 文件暂不可读时保留观测，地址漂移或缺失时拒绝回退到残留订阅', async () => {
+    let now = 100;
+    const { accounts, store } = makeAccounts({ extraDeps: { now: () => ++now } });
+    const id = await accounts.saveApi({ baseUrl: 'https://example.test/private', apiKey: 'fake-value' });
+    const key = { family: 'claude' as const, id };
+    const row = () => store.accountDb.get(key)!;
+    const dir = accounts.dirFor(id)!;
+    const file = path.join(dir, 'cosyee-api.json');
+    const observe = () => accounts.observeStatus(id, row().generation, new AbortController().signal);
+    loginFiles(dir, 'stale', 'Stale');
+    accounts.bind('s', id);
+    await observe();
+    const original = row();
+    expect(original.observation?.login.status).toBe('loggedIn');
+    fs.writeFileSync(file, '{');
+    expect(await observe()).toBe(false);
+    expect(row()).toEqual(original);
+    writeApiConfig(dir, { baseUrl: 'https://changed.test', apiKey: 'fake-value', authType: 'apiKey' });
+    const request = vi.fn();
+    vi.stubGlobal('fetch', request);
+    await expect(accounts.modelList({ id })).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+    expect(accounts.resolveApi(id, dir)).toBeNull();
+    expect(() => accounts.resolve('s')).toThrow();
+    fs.rmSync(file);
+    expect(await observe()).toBe(true);
+    expect(row().observation?.login.status).toBe('loggedOut');
+    expect(JSON.stringify(row())).not.toMatch(/Stale|private|fake-value/);
+  });
+
+  it.each(['同步', '异步'])('%s列表拒绝未在 SQL 绑定的 API 文件，不回退到残留订阅', async mode => {
+    loginFiles(base, 'local', 'Local');
+    const a = makeAccounts();
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'stored', 'Stored');
+    const bound = await accounts.saveApi({ baseUrl: 'https://bound.test', apiKey: 'mock-bound' });
+    expect(store.accountDb.get({ family: 'claude', id })?.api).toBeUndefined();
+    accounts.bind('session', id);
+    const list = async () => (mode === '同步' ? accounts.list() : await accounts.listAsync()).list;
+    const file = path.join(dir, 'cosyee-api.json');
+    const boundFile = path.join(accounts.dirFor(bound)!, 'cosyee-api.json');
+    const credentials = path.join(dir, '.credentials.json');
+    const profile = path.join(dir, '.claude.json');
+    const stray = { baseUrl: 'https://unbound.test/private-path', apiKey: 'mock-unbound', authType: 'apiKey' as const };
+    writeApiConfig(base, stray);
+    writeApiConfig(dir, stray);
+    const revision = store.accountDb.revision;
+    const sync = vi.spyOn(fs, 'readFileSync');
+    const asyncRead = vi.spyOn(fs.promises, 'readFile');
+    for (const hasCredentials of [true, false]) {
+      if (!hasCredentials) fs.rmSync(credentials);
+      sync.mockClear();
+      asyncRead.mockClear();
+      const entries = await list();
+      const reads = [...sync.mock.calls, ...asyncRead.mock.calls].map(([file]) => file);
+      const entry = entries.find(e => e.id === id);
+      expect(entry).toMatchObject({ loggedIn: false, plan: null, name: null });
+      expect(reads.filter(f => f === file)).toHaveLength(1);
+      expect(reads.filter(f => f === boundFile)).toHaveLength(1);
+      expect(reads.some(f => f === credentials || f === profile)).toBe(false);
+      expect(entry).not.toHaveProperty('api');
+      expect(entry).not.toHaveProperty('apiTag');
+      expect(JSON.stringify(entries)).not.toMatch(/unbound|private-path/);
+      const local = entries.find(e => e.id === DEFAULT_ID);
+      expect(local).toMatchObject({ loggedIn: true, plan: 'Pro', name: 'Local' });
+      expect(local).not.toHaveProperty('api');
+      expect(entries.find(e => e.id === bound)).toMatchObject({ loggedIn: true, plan: 'API', api: { authType: 'apiKey' } });
+      expect(accounts.validateTarget(id)).toMatchObject({ ok: false, code: 400 });
+      expect(accounts.resolveApi(id, dir)).toBeNull();
+      expect(() => accounts.resolve('session')).toThrow(/不可用/);
+      expect(() => accounts.resolveForFork('session')).toThrow(/不可用/);
+    }
+    fs.rmSync(file);
+    fs.rmSync(profile);
+    expect((await list()).find(e => e.id === id)).toMatchObject({ loggedIn: false, plan: null });
+    loginFiles(dir, 'stored', 'Stored');
+    expect((await list()).find(e => e.id === id)).toMatchObject({ loggedIn: true, plan: 'Pro', name: 'Stored' });
+    expect(accounts.resolve('session').id).toBe(id);
+    // 与运行时相同，只有能解析的 API 配置才会阻止订阅登录。
+    fs.writeFileSync(file, '{');
+    expect((await list()).find(e => e.id === id)?.loggedIn).toBe(true);
+    expect(accounts.resolve('session').id).toBe(id);
+    expect(store.accountDb.revision).toBe(revision);
+  });
+
+  it('拉取模型期间账号被移除时不再用原密钥尝试下一端点', async () => {
+    const { accounts } = makeAccounts();
+    const id = await accounts.saveApi({ baseUrl: 'https://proxy.test/private', apiKey: 'mock-key' });
+    const request = vi.fn(async () => {
+      await accounts.remove(id);
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', request);
+    await expect(accounts.modelList({ id })).rejects.toMatchObject({ status: 409 });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('单账号采集只提交当前代，重登、停用、取消均拦截迟到结果', async () => {
+    let now = 1_000;
+    const a = makeAccounts({ extraDeps: { now: () => ++now } });
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'u-one', 'One');
+    const key = { family: 'claude' as const, id };
+    const row = () => store.accountDb.get(key)!;
+    const generation = row().generation;
+    expect(row().observation?.login.lastLoginAt).toBeTypeOf('number');
+    accounts.setLabel(id, '工作');
+    accounts.setSubagentClaude(id);
+    expect(row()).toMatchObject({ label: '工作', generation });
+    expect(store.accountDb.snapshot().delegateDefaults.claude).toBe(id);
+    writeJson(path.join(dir, '.credentials.json'), {
+      claudeAiOauth: { accessToken: 'private-token', refreshTokenExpiresAt: 123456 },
+    });
+    const controller = new AbortController();
+    const observe = () => accounts.observeStatus(id, generation, controller.signal);
+    expect(await observe()).toBe(true);
+    expect(row().observation).toMatchObject({
+      name: 'One', login: { status: 'loggedIn', expiresAt: 123456 }, resetProbe: { enabled: false },
+    });
+    expect(JSON.stringify(row())).not.toContain('private-token');
+    const revision = store.accountDb.revision;
+    const late = observe();
+    controller.abort();
+    expect(await late).toBe(false);
+    await accounts.listAsync();
+    expect(store.accountDb.revision).toBe(revision);
+    const signal = new AbortController().signal;
+    const prior = accounts.observeStatus(id, generation, signal);
+    const job = accounts.startLogin({ accountId: id });
+    expect(accounts.isLoggingIn(id)).toBe(true);
+    expect(await accounts.observeStatus(id, generation, signal)).toBe(false);
+    await expect(accounts.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
+    loginFiles(dir, 'u-two', 'Two');
+    a.proc().exit(0);
+    expect(accounts.getLogin(job.loginId).status).toBe('done');
+    expect(accounts.isLoggingIn(id)).toBe(false);
+    expect(await prior).toBe(false);
+    expect(row()).toMatchObject({ generation: generation + 1, observation: { name: 'Two' } });
+    const stale = accounts.observeStatus(id, row().generation, signal);
+    store.setAccountDisabled('claude', id, true);
+    store.setAccountDisabled('claude', id, false);
+    expect(await stale).toBe(false);
+    expect(store.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
+  });
+
+  it('订阅采集确认孤立 API 配置时清除旧身份和额度，近期实测不能兜底，移走后恢复', async () => {
+    let at = 1000;
+    const fetchUsage = vi.fn(async () => null);
+    const a = makeAccounts({ extraDeps: { now: () => ++at, fetchUsage } });
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'before-conflict', 'Stored');
+    const db = store.accountDb;
+    const key = { family: 'claude' as const, id };
+    const row = () => db.get(key)!;
+    const observe = (generation = row().generation) => accounts.observeStatus(id, generation, new AbortController().signal);
+    const file = path.join(dir, 'cosyee-api.json');
+    const creds = path.join(dir, '.credentials.json');
+    const profile = path.join(dir, '.claude.json');
+    const stats = vi.spyOn(fs.promises, 'lstat');
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    expect(await observe()).toBe(true);
+    const initialChecks = stats.mock.calls.filter(([f]) => f === file).length;
+    expect(reads.mock.calls.some(([f]) => f === file)).toBe(false);
+    const generation = row().generation;
+    db.write([{ op: 'observe', key, generation, value: {
+      at: ++at, login: { status: 'loggedIn', lastLoginAt: at },
+      quota: { kind: 'claude', info: { at, limits: [{ kind: 'session', severity: 'normal', percent: 41, resetsAt: null }] } },
+      lastTest: { ok: true, model: 'mock', at, ms: 1 },
+    } }]);
+    const before = row();
+    expect(before.api).toBeUndefined();
+    expect(before.identityHash).toBeTruthy();
+    expect(before.observation?.lastTest?.ok).toBe(true);
+    writeApiConfig(dir, { baseUrl: 'https://unbound.test/private-path', apiKey: 'mock-unbound', authType: 'apiKey' });
+    const files = [file, creds, profile];
+    const original = files.map(f => fs.readFileSync(f));
+    const sync = vi.spyOn(fs, 'readFileSync');
+    const revision = db.revision;
+    stats.mockClear();
+    reads.mockClear();
+    db.snapshot();
+    expect(stats).not.toHaveBeenCalled();
+    expect(reads).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    expect(db.revision).toBe(revision);
+    const snapshots = vi.spyOn(db, 'snapshot');
+    const list = vi.spyOn(accounts, 'list');
+    expect(await observe()).toBe(true);
+    expect(db.revision).toBe(revision + 1);
+    const conflict = row();
+    expect(conflict.observation?.login.status).toBe('loggedOut');
+    expect(initialChecks).toBe(1);
+    expect(conflict.generation).toBe(generation + 1);
+    expect(conflict.api).toBeUndefined();
+    expect(conflict.identityHash).toBeUndefined();
+    expect(conflict.observation).toMatchObject({
+      login: { status: 'loggedOut', lastLoginAt: null }, quota: { value: null, fetchedAt: null },
+    });
+    expect(conflict.observation?.lastTest).toBeUndefined();
+    expect(accounts.currentUsageGeneration(id)).toBeUndefined();
+    expect(JSON.stringify(conflict)).not.toMatch(/unbound|private-path/);
+    expect(await observe(generation)).toBe(false);
+    // 再次观察时已无身份可清，近期实测也不能让冲突账号恢复登录。
+    db.write([{ op: 'observe', key, generation: conflict.generation, value: {
+      at: ++at, lastTest: { ok: true, model: 'mock', at, ms: 1 },
+    } }]);
+    expect(row().observation?.lastTest?.ok).toBe(true);
+    expect(await observe()).toBe(true);
+    expect(row().generation).toBe(conflict.generation);
+    expect(row().observation?.login.status).toBe('loggedOut');
+    expect(stats.mock.calls.map(([f]) => f === file)).toEqual([true, true]);
+    expect(reads.mock.calls.map(([f]) => f === file)).toEqual([true, true]);
+    expect(sync.mock.calls.some(([f]) => files.some(path => path === f))).toBe(false);
+    expect(files.every((f, i) => fs.readFileSync(f).equals(original[i]))).toBe(true);
+    fs.rmSync(file);
+    expect(await observe()).toBe(true);
+    expect(row().identityHash).toBe(before.identityHash);
+    expect(row().generation).toBe(conflict.generation + 1);
+    expect(row().observation?.login.status).toBe('loggedIn');
+    expect(row().observation?.quota.value).toBeNull();
+    expect(fetchUsage).not.toHaveBeenCalled();
+    expect(snapshots).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('订阅采集遇到 API 文件检查失败、链接、目录和读取异常时保留观测，不读订阅凭据', async () => {
+    let at = 1000;
+    const a = makeAccounts({ extraDeps: { now: () => ++at } });
+    const { id, dir } = addAccount(a, 'unconfirmed', 'Stored');
+    const file = path.join(dir, 'cosyee-api.json');
+    const db = a.store.accountDb;
+    const row = () => db.get({ family: 'claude', id })!;
+    const before = row();
+    const revision = db.revision;
+    const observe = () => a.accounts.observeStatus(id, before.generation, new AbortController().signal);
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    const stats = vi.spyOn(fs.promises, 'lstat');
+    stats.mockRejectedValueOnce(Object.assign(new Error('模拟检查失败'), { code: 'EACCES' }));
+    expect(await observe()).toBe(false);
+    fs.mkdirSync(file);
+    expect(await observe()).toBe(false);
+    fs.rmdirSync(file);
+    fs.symlinkSync(base, file, 'junction');
+    expect(await observe()).toBe(false);
+    expect(reads).not.toHaveBeenCalled();
+    fs.unlinkSync(file);
+    writeApiConfig(dir, { baseUrl: '', apiKey: 'mock', authType: 'apiKey' });
+    for (const code of ['EIO', 'ENOENT']) {
+      reads.mockRejectedValueOnce(Object.assign(new Error('模拟读取失败'), { code }));
+      expect(await observe()).toBe(false);
+    }
+    fs.writeFileSync(file, '{');
+    expect(await observe()).toBe(false);
+    expect(reads.mock.calls.map(([f]) => f === file)).toEqual([true, true, true]);
+    expect(row()).toEqual(before);
+    expect(db.revision).toBe(revision);
+  });
+
+  it('订阅采集只检查有效的非本机目标，取消或代次变动不回写冲突', async () => {
+    let at = 1000;
+    loginFiles(base, 'local', 'Local');
+    const a = makeAccounts({ extraDeps: { now: () => ++at } });
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'delayed', 'Stored');
+    const api = await accounts.saveApi({ baseUrl: '', apiKey: 'mock-bound' });
+    const db = store.accountDb;
+    const row = (target: string) => db.get({ family: 'claude', id: target })!;
+    const observe = (target: string, generation: number, signal = new AbortController().signal) =>
+      accounts.observeStatus(target, generation, signal);
+    for (const target of [base, dir]) {
+      writeApiConfig(target, { baseUrl: '', apiKey: 'mock-unbound', authType: 'apiKey' });
+    }
+    const stats = vi.spyOn(fs.promises, 'lstat');
+    await observe(DEFAULT_ID, row(DEFAULT_ID).generation);
+    await observe(api, row(api).generation);
+    expect(row(DEFAULT_ID).observation?.login.status).toBe('loggedIn');
+    expect(row(api).observation?.login.status).toBe('loggedIn');
+    const before = row(id);
+    const revision = db.revision;
+    expect(await observe('missing', 1)).toBe(false);
+    expect(await observe(id, before.generation + 1)).toBe(false);
+    expect(stats).not.toHaveBeenCalled();
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    const controller = new AbortController();
+    const cancelled = observe(id, before.generation, controller.signal);
+    controller.abort();
+    expect(await cancelled).toBe(false);
+    expect(db.revision).toBe(revision);
+    const stale = observe(id, before.generation);
+    store.setAccountDisabled('claude', id, true);
+    store.setAccountDisabled('claude', id, false);
+    const current = row(id);
+    expect(await stale).toBe(false);
+    expect(row(id)).toEqual(current);
+    expect(current.identityHash).toBe(before.identityHash);
+    expect(current.observation).toEqual(before.observation);
+    expect(stats.mock.calls.map(([f]) => f === path.join(dir, 'cosyee-api.json'))).toEqual([true, true]);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it('实测成功优先于瞬时凭据缺失，不保存回复和原始错误', async () => {
+    let at = 1_000;
+    const a = makeAccounts({ extraDeps: {
+      now: () => ++at,
+      resolveClaude: () => 'fake-claude',
+      fetchCliModels: async () => null, fetchUsage: async () => null,
+      spawnTest: () => {
+        const proc = new FakeProc();
+        queueMicrotask(() => proc.stdout.write(JSON.stringify({ type: 'result', result: 'private-reply' }) + '\n'));
+        return proc as unknown as ChildProcess;
+      },
+    } });
+    const { id, dir } = addAccount(a, 'verified', 'Verified');
+    const row = () => a.store.accountDb.get({ family: 'claude', id })!;
+    expect((await a.accounts.testAccount(id)).ok).toBe(true);
+    fs.rmSync(path.join(dir, '.credentials.json'));
+    await a.accounts.observeStatus(id, row().generation, new AbortController().signal);
+    expect(row().observation).toMatchObject({ login: { status: 'loggedIn' }, lastTest: { ok: true } });
+    expect(JSON.stringify(row())).not.toContain('private-reply');
+  });
+
+  it('重登途中停用时恢复旧凭据，不能把迟到登录提交给新代次', () => {
+    const a = makeAccounts();
+    const { id, dir } = addAccount(a, 'original', 'Original');
+    const job = a.accounts.startLogin({ accountId: id });
+    loginFiles(dir, 'replacement', 'Replacement');
+    a.store.setAccountDisabled('claude', id, true);
+    const revision = a.store.accountDb.revision;
+    a.proc().exit(0);
+    expect(a.accounts.getLogin(job.loginId).status).toBe('failed');
+    expect(a.store.accountDb.revision).toBe(revision);
+    expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Original');
+  });
+
+  it.each(['非零退出', '子进程错误', '取消', '超时', '关闭', '未登录', '登记失败', '写入截断'])(
+    '重登部分写入后%s，恢复原登录并保留并发配置', reason => {
+      if (reason === '超时') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const a = makeAccounts();
+      const { id, dir } = addAccount(a, 'before', 'Before');
+      const key = { family: 'claude' as const, id };
+      const db = a.store.accountDb;
+      const before = db.get(key);
+      const cred = path.join(dir, '.credentials.json');
+      const meta = path.join(dir, '.claude.json');
+      const job = a.accounts.startLogin({ accountId: id });
+      writeJson(cred, { keep: 2, ...(reason === '未登录' ? {} : { claudeAiOauth: { accessToken: 'replacement' } }) });
+      writeJson(meta, { keep: 3, oauthAccount: { accountUuid: 'replacement' } });
+      if (reason === '写入截断') fs.writeFileSync(cred, '{');
+      if (reason === '登记失败') vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('private-error'); });
+      if (reason === '关闭') a.accounts.dispose();
+      else if (reason === '取消') a.accounts.cancelLogin(job.loginId);
+      else if (reason === '超时') vi.advanceTimersByTime(600_001);
+      else if (reason === '子进程错误') a.proc().emit('error', new Error('private-error'));
+      else a.proc().exit(reason === '非零退出' ? 1 : 0);
+      const result = a.accounts.getLogin(job.loginId);
+      expect(result.status).toBe('failed');
+      expect(result.error).not.toMatch(/private-error|replacement/);
+      expect(readJson(cred).claudeAiOauth.accessToken).toBe('a');
+      if (reason !== '写入截断') expect(readJson(cred).keep).toBe(2);
+      expect(readJson(meta)).toMatchObject({ keep: 3, oauthAccount: { displayName: 'Before' } });
+      expect(db.get(key)).toEqual(before);
+      expect(accountUseCount(db, key)).toBe(0);
+    },
+  );
+
+  it('备份无法读取时不启动，恢复失败明确脱敏且独立恢复另一份文件', () => {
+    const a = makeAccounts();
+    const { id, dir } = addAccount(a, 'first', 'First');
+    const first = a.proc();
+    const meta = path.join(dir, '.claude.json');
+    const cred = path.join(dir, '.credentials.json');
+    fs.writeFileSync(meta, '{');
+    expect(() => a.accounts.startLogin({ accountId: id })).toThrow('无法备份原登录状态');
+    expect(a.proc()).toBe(first);
+    loginFiles(dir, 'first', 'First');
+    const job = a.accounts.startLogin({ accountId: id });
+    fs.rmSync(cred);
+    fs.mkdirSync(cred);
+    writeJson(meta, { oauthAccount: { accountUuid: 'replacement' } });
+    a.proc().exit(1);
+    expect(a.accounts.getLogin(job.loginId).error).toBe('登录失败，恢复原登录状态失败');
+    expect(readJson(meta).oauthAccount.displayName).toBe('First');
+  });
+
+  it('关闭后数据库先释放，进程随后关闭仍恢复登录并释放跨经理占用', async () => {
+    const a = makeAccounts();
+    const { id, dir } = addAccount(a, 'old', 'Old');
+    const b = makeAccounts();
+    const job = a.accounts.startLogin({ accountId: id });
+    a.proc().kill = () => true;
+    a.accounts.dispose();
+    await a.store.idle();
+    a.store.closeAccounts();
+    loginFiles(dir, 'late', 'Late');
+    a.proc().exit(0);
+    expect(a.accounts.getLogin(job.loginId).status).toBe('failed');
+    expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Old');
+    expect(b.accounts.isLoggingIn(id)).toBe(false);
+    expect(accountUseCount(b.store.accountDb, { family: 'claude', id })).toBe(0);
+  });
+
+  it('启动抛错和模拟钥匙串失败都不覆盖旧登录，钥匙串非登录字段保留', () => {
+    loginFiles(base, 'old', 'Old');
+    let data = JSON.stringify({ claudeAiOauth: { accessToken: 'original' }, other: 1 });
+    const read = vi.fn(() => data);
+    const spawnLogin = vi.fn(() => {
+      data = JSON.stringify({ claudeAiOauth: { accessToken: 'replacement' }, other: 2 });
+      loginFiles(base, 'new', 'New');
+      throw new Error('private-error');
+    });
+    const { accounts, store } = makeAccounts({ extraDeps: {
+      spawnLogin, subagentSpace: { platform: 'darwin', keychain: { read, write: (_service, value) => { data = value; } } },
+    } });
+    expect(read).not.toHaveBeenCalled();
+    expect(() => accounts.startLogin({ accountId: DEFAULT_ID })).toThrow(/^无法启动 Claude 登录$/);
+    expect(JSON.parse(data)).toEqual({ claudeAiOauth: { accessToken: 'original' }, other: 2 });
+    expect(readJson(path.join(base, '.claude.json')).oauthAccount.displayName).toBe('Old');
+    read.mockImplementationOnce(() => { throw new Error('private-error'); });
+    expect(() => accounts.startLogin({ accountId: DEFAULT_ID })).toThrow(/^无法备份原登录状态$/);
+    expect(spawnLogin).toHaveBeenCalledTimes(1);
+    expect(accountUseCount(store.accountDb, { family: 'claude', id: DEFAULT_ID })).toBe(0);
+  });
+
+  it('新登录目录被历史绑定保留时拒绝登记，也不删除该目录', () => {
+    const a = makeAccounts();
+    const job = a.accounts.startLogin({});
+    const dir = a.env().CLAUDE_CONFIG_DIR!;
+    const id = path.basename(dir);
+    a.store.state.accounts.sessions.history = id;
+    loginFiles(dir, 'new', 'New');
+    a.proc().exit(0);
+    expect(a.accounts.getLogin(job.loginId).status).toBe('failed');
+    expect(a.store.accountDb.get({ family: 'claude', id })).toBeUndefined();
+    expect(fs.existsSync(dir)).toBe(true);
+  });
+
+  it('原登录字段和文件缺失时，撤销新字段并保留新增非登录设置', () => {
+    const a = makeAccounts();
+    const { id, dir } = addAccount(a, 'first', 'First');
+    const meta = path.join(dir, '.claude.json');
+    const cred = path.join(dir, '.credentials.json');
+    fs.rmSync(cred);
+    writeJson(meta, { setting: 1 });
+    const job = a.accounts.startLogin({ accountId: id });
+    loginFiles(dir, 'other', 'Other');
+    writeJson(meta, { ...readJson(meta), setting: 2 });
+    a.accounts.cancelLogin(job.loginId);
+    expect(fs.existsSync(cred)).toBe(false);
+    expect(readJson(meta)).toEqual({ setting: 2 });
+  });
+
+  it.each(['已取消', '登录超时'])('%s 立即停止续接，延迟关闭期间仍独占并恢复原登录', async reason => {
+    const a = makeAccounts();
+    const { id, dir } = addAccount(a, 'original', 'Original');
+    const key = { family: 'claude' as const, id };
+    const db = a.store.accountDb;
+    const before = db.get(key);
+    if (reason === '登录超时') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { loginId } = a.accounts.startLogin({ accountId: id });
+    const p = a.proc();
+    p.kill = () => true;
+    p.stdout.write('https://login.test/oauth/authorize?state=waiting\n');
+    expect(a.accounts.currentLogin()?.status).toBe('waiting');
+    if (reason === '已取消') a.accounts.cancelLogin(loginId);
+    else vi.advanceTimersByTime(600_001);
+    const failed = { status: 'failed', error: reason, url: null, accountId: id, loginId };
+    expect(a.accounts.getLogin(loginId)).toEqual(failed);
+    expect(a.accounts.currentLogin()).toBeNull();
+    expect(() => a.accounts.submitCode(loginId, 'late')).toThrow();
+    expect(() => a.accounts.startLogin({})).toThrow();
+    expect(() => a.accounts.startLogin({ accountId: id })).toThrow();
+    expect(a.accounts.isLoggingIn(id)).toBe(true);
+    expect(accountUseCount(db, key, 'operation')).toBe(1);
+    await expect(a.accounts.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
+    p.stderr.write('https://login.test/oauth/authorize?state=late\n');
+    p.emit('error', new Error('private-error'));
+    expect(a.accounts.currentLogin()).toBeNull();
+    expect(a.accounts.list().login).toEqual(failed);
+    loginFiles(dir, 'late', 'Late');
+    p.exit(0);
+    expect(a.accounts.getLogin(loginId)).toEqual(failed);
+    expect(a.accounts.isLoggingIn(id)).toBe(false);
+    expect(accountUseCount(db, key, 'operation')).toBe(0);
+    expect(db.get(key)).toEqual(before);
+    expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Original');
+  });
+
+  it('取消后等实际关闭再恢复，跨经理阻止重登，旧回调不污染成功的新代次', async () => {
+    const a = makeAccounts();
+    const { id, dir } = addAccount(a, 'first', 'First');
+    const other = makeAccounts();
+    const job = a.accounts.startLogin({ accountId: id });
+    const p = a.proc();
+    p.kill = () => true;
+    a.accounts.cancelLogin(job.loginId);
+    expect(other.accounts.isLoggingIn(id)).toBe(true);
+    expect(() => other.accounts.startLogin({ accountId: id })).toThrow();
+    await expect(other.accounts.remove(id)).rejects.toMatchObject({ status: 409 });
+    loginFiles(dir, 'late', 'Late');
+    p.exit(0);
+    expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('First');
+    const next = other.accounts.startLogin({ accountId: id });
+    loginFiles(dir, 'second', 'Second');
+    other.proc().exit(0);
+    expect(other.accounts.getLogin(next.loginId).status).toBe('done');
+    p.exit(1);
+    expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Second');
+    expect(a.store.accountDb.get({ family: 'claude', id })?.generation).toBe(2);
+  });
+
+  it('停用账号只允许手动诊断，跨经理占用覆盖网络以及提前返回后的子进程关闭', async () => {
+    const p = new FakeProc();
+    p.kill = () => true;
+    const spawnTest = vi.fn(() => p as unknown as ChildProcess);
+    let finish!: () => void;
+    const fetchUsage = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
+    const a = makeAccounts({ extraDeps: { spawnTest, fetchUsage } });
+    const { id } = addAccount(a, 'diag', 'Diag');
+    const key = { family: 'claude' as const, id };
+    a.store.setAccountDisabled('claude', id, true);
+    const b = makeAccounts();
+    const db = b.store.accountDb;
+    expect(acquireAccountUse(db, key)).toBeNull();
+    const test = a.accounts.testAccount(id);
+    const duplicate = a.accounts.testAccount(id);
+    await vi.waitFor(() => expect(spawnTest).toHaveBeenCalledTimes(1));
+    expect(accountUseCount(db, key, 'operation')).toBe(1);
+    p.stdout.write(JSON.stringify({ type: 'result', result: 'ok' }) + '\n');
+    await vi.waitFor(() => expect(fetchUsage).toHaveBeenCalledTimes(1));
+    await expect(b.accounts.remove(id)).rejects.toMatchObject({ status: 409 });
+    finish();
+    expect((await test).ok).toBe(true);
+    expect((await duplicate).ok).toBe(true);
+    await expect(b.accounts.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
+    p.exit(0);
+    await Promise.resolve();
+    expect(accountUseCount(db, key)).toBe(0);
+    b.store.setAccountDisabled('claude', id, false);
+    const collection = acquireAccountUse(db, key, 'collection')!;
+    try {
+      expect(collection).toBeTruthy();
+      await b.accounts.remove(id);
+      await expect(a.accounts.testAccount(id)).rejects.toThrow();
+    } finally { collection.release(); }
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it.each([
+    { status: 401, code: 'authentication_failed', expected: '上游拒绝请求（HTTP 401 authentication_failed）' },
+    { status: 401, code: 'authentication_failed\nprivate-detail', expected: '上游拒绝请求（HTTP 401）' },
+    { status: 403, code: 'arbitrary_private_code', expected: '上游拒绝请求（HTTP 403）' },
+    { status: 400, code: { message: 'private-detail' }, expected: '上游拒绝请求（HTTP 400）' },
+    { status: [401], code: 'authentication_failed', expected: 'Claude 连通性测试失败' },
+    { status: 401.5, code: 'authentication_failed', expected: 'Claude 连通性测试失败' },
+    { status: 999, code: 'private-detail', expected: 'Claude 连通性测试失败' },
+  ])('Claude 重试诊断仅保留合法 HTTP 状态和已知错误码 %#', async ({ status, code, expected }) => {
+    const p = new FakeProc();
+    const a = makeAccounts({ extraDeps: {
+      spawnTest: () => p as unknown as ChildProcess,
+      fetchCliModels: async () => ({ cli: '1', models: [{ value: 'claude-haiku-4-5', displayName: 'Haiku', description: '' }] }),
+    } });
+    const { id } = addAccount(a, 'diag', 'Diag');
+    const detail = 'private-detail https://example.test/private /private/path';
+    p.stdin.once('data', () => {
+      p.stderr.write(detail);
+      p.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', model: '<synthetic>' }) + '\n');
+      p.stdout.write(JSON.stringify({
+        type: 'system', subtype: 'api_retry', error_status: status, error: code, message: detail, model: detail,
+      }) + '\n');
+      // 无效状态不能触发拒绝分支，后续错误响应也不能冒充安全诊断。
+      if (p.exitCode === null) p.stdout.write(JSON.stringify({
+        type: 'result', is_error: true, result: '上游拒绝请求（HTTP 401 authentication_failed）',
+      }) + '\n');
+    });
+    const result = await a.accounts.testAccount(id);
+    expect(result).toEqual({ ok: false, model: 'claude-haiku-4-5', ms: expect.any(Number), error: expected });
+    const row = a.store.accountDb.get({ family: 'claude', id });
+    expect(JSON.stringify([row?.observation, a.accounts.list()])).not.toMatch(/private-detail|example\.test|arbitrary_private_code/);
+    expect(accountUseCount(a.store.accountDb, { family: 'claude', id })).toBe(0);
+  });
+
+  it.each([429, 503])('Claude 重试诊断等待 HTTP %i，超时只保留状态码', async status => {
+    const p = new FakeProc();
+    const a = makeAccounts({ extraDeps: {
+      spawnTest: () => p as unknown as ChildProcess,
+      testTimeoutMs: 20,
+    } });
+    const { id } = addAccount(a, 'diag', 'Diag');
+    p.stdin.once('data', () => {
+      p.stdout.write(JSON.stringify({
+        type: 'system', subtype: 'api_retry', error_status: status, error: 'private-detail',
+      }) + '\n');
+    });
+    const result = await a.accounts.testAccount(id);
+    expect(result).toMatchObject({ ok: false, error: `上游重试超时（HTTP ${status}）` });
+    expect(accountUseCount(a.store.accountDb, { family: 'claude', id })).toBe(0);
+  });
+
+  it('Claude 重试诊断不把进程错误信息当作上游错误码', async () => {
+    const p = new FakeProc();
+    const a = makeAccounts({ extraDeps: { spawnTest: () => p as unknown as ChildProcess } });
+    const { id } = addAccount(a, 'diag', 'Diag');
+    p.stdin.once('data', () => p.emit('error', new Error('HTTP 401 authentication_failed private-detail')));
+    const result = await a.accounts.testAccount(id);
+    expect(result).toMatchObject({ ok: false, error: 'Claude 连通性测试失败' });
+    expect(accountUseCount(a.store.accountDb, { family: 'claude', id })).toBe(0);
+  });
+
+  it('诊断早期失败释放占用，旧代次测试结束不发布原错或回写新观测', async () => {
+    const p = new FakeProc();
+    const a = makeAccounts({ extraDeps: { spawnTest: () => p as unknown as ChildProcess } });
+    const { id, dir } = addAccount(a, 'diag', 'Diag');
+    const key = { family: 'claude' as const, id };
+    const db = a.store.accountDb;
+    fs.rmSync(path.join(dir, '.credentials.json'));
+    await expect(a.accounts.testAccount(id)).rejects.toThrow();
+    expect(accountUseCount(db, key)).toBe(0);
+    loginFiles(dir, 'diag', 'Diag');
+    const pending = a.accounts.testAccount(id);
+    await vi.waitFor(() => expect(p.written).toBeTruthy());
+    db.write([{ op: 'invalidate', key }]);
+    p.stderr.write('private-error');
+    p.exit(1);
+    expect((await pending).error).toBe('Claude 连通性测试失败');
+    expect(db.get(key)?.observation?.lastTest).toBeUndefined();
+    expect(accountUseCount(db, key)).toBe(0);
+  });
+
+  it('CodeBuddy 来源绑定不能被文件改写，主账号墓碑仍保护来源', async () => {
+    const { store, accounts } = makeAccounts({ extraDeps: {
+      codebuddyBaseUrl: () => 'http://127.0.0.1:1234/codebuddy',
+      codebuddyInfo: () => ({ name: 'Buddy', loggedIn: true }),
+    } });
+    const source = 'buddy001';
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+      id: source, label: '', dir: path.join(tmp, 'buddy'), createdAt: 1, source: 'browser',
+    } }]);
+    const id = await accounts.addCodeBuddyMain(source, '', 'gateway-key', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const dir = accounts.dirFor(id)!;
+    const cfg = readApiConfig(dir)!;
+    writeApiConfig(dir, { ...cfg, codebuddy: { accountId: 'buddy002' } });
+    expect(accounts.resolveApi(id, dir)).toBeNull();
+    expect(accounts.codebuddyMainAccounts()).toEqual([]);
+    expect(accounts.validateTarget(id).ok).toBe(false);
+    writeApiConfig(dir, cfg);
+    await accounts.remove(id);
+    expect(store.accountDb.hasCodeBuddyReference(source)).toBe(true);
+    expect(store.accountDb.get({ family: 'claude', id })?.api?.codebuddyAccountId).toBe(source);
+  });
+
+  it('来源在排队和提交之间失效时拒绝登记，不能借同 ID 的其他族', async () => {
+    const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
+    const { store, accounts } = a;
+    const source = seedBuddy(store);
+    const add = () => accounts.addCodeBuddyMain(source, '', 'fake-key', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const pending = add();
+    store.setAccountDisabled('codebuddy', source, true);
+    await expect(pending).rejects.toThrow();
+    store.setAccountDisabled('codebuddy', source, false);
+    const { id, dir } = accounts.allocateKiroDir();
+    writeApiConfig(dir, { baseUrl: '', apiKey: 'fake-key', authType: 'apiKey', codebuddy: { accountId: source } });
+    store.accountDb.write([{ op: 'remove', key: { family: 'codebuddy', id: source }, at: Date.now() },
+      { op: 'add', family: 'codex', account: { id: source, dir: path.join(tmp, 'other'), label: '', createdAt: 2 } }]);
+    expect(() => accounts.commitNewKiro(id, dir, 'direct')).toThrow();
+    await expect(add()).rejects.toThrow();
+    expect(store.accountDb.hasCodeBuddyReference(source)).toBe(false);
+  });
+
+  it('CodeBuddy 登记前再次验证来源代次，回调期间停用再启用也拒绝', async () => {
+    const a = makeAccounts({ extraDeps: {
+      codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy',
+      codebuddyInfo: id => {
+        a.store.setAccountDisabled('codebuddy', id, true);
+        a.store.setAccountDisabled('codebuddy', id, false);
+        return { name: 'Buddy', loggedIn: true };
+      },
+    } });
+    const id = seedBuddy(a.store);
+    await expect(a.accounts.addCodeBuddyMain(id, '', 'fake-key', DEFAULT_CODEBUDDY_MODEL_MAP)).rejects.toThrow();
+    expect(a.store.accountDb.hasCodeBuddyReference(id)).toBe(false);
+  });
+
+  it('Kiro 配置观测复用唯一的目标读取，区分新版和旧版，SQL 未变时仍可播种', async () => {
+    const noteKiroConfig = vi.fn<NonNullable<AccountsDeps['noteKiroConfig']>>();
+    const kiroState = vi.fn(() => { throw new Error('不应查询服务状态'); });
+    const fetchUsage = vi.fn(async () => null);
+    const resolveClaude = vi.fn(() => null);
+    const { accounts, store } = makeAccounts({ extraDeps: {
+      now: () => 1000, noteKiroConfig, kiroState, fetchUsage, resolveClaude,
+    } });
+    const current = accounts.allocateKiroDir();
+    const legacy = accounts.allocateKiroDir();
+    const cfg = { baseUrl: 'http://127.0.0.1:3001/mock', authType: 'apiKey' as const, apiKey: 'mock' };
+    writeApiConfig(current.dir, { ...cfg, kiro: { method: 'builderId', credentialId: 1, keyId: 2, email: 'demo@x.test' } });
+    writeApiConfig(legacy.dir, { ...cfg, kiro: { method: 'builderId', legacyPort: 3002 } });
+    accounts.commitNewKiro(current.id, current.dir, 'Current', { fallback: 'test-model' });
+    accounts.commitNewKiro(legacy.id, legacy.dir, 'Legacy');
+    const apiId = await accounts.saveApi({ baseUrl: '', apiKey: 'mock' });
+    const db = store.accountDb;
+    const key = { family: 'claude' as const, id: current.id };
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: 900, quota: { kind: 'kiro', info: { subscription: 'test', used: 1, limit: 5, resetsAt: null } },
+    } }]);
+    const before = db.get(key)!;
+    expect(before.observation?.quota.value).toMatchObject({ kind: 'kiro' });
+    expect(before.api).toMatchObject({ kiroEmail: 'demo@x.test', models: { fallback: 'test-model' } });
+    const snapshot = vi.spyOn(db, 'snapshot');
+    const list = vi.spyOn(accounts, 'list');
+    const sync = vi.spyOn(fs, 'readFileSync');
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    const observe = (id: string) => accounts.observeStatus(id, 1, new AbortController().signal);
+    expect(await observe(current.id)).toBe(true);
+    const revision = db.revision;
+    expect(await observe(current.id)).toBe(false);
+    expect(db.revision).toBe(revision);
+    expect(await observe(legacy.id)).toBe(true);
+    const expected = [current, current, legacy];
+    expect(reads).toHaveBeenCalledTimes(expected.length);
+    expect(expected.map(({ dir }, i) => reads.mock.calls[i]?.[0] === path.join(dir, 'cosyee-api.json')))
+      .toEqual([true, true, true]);
+    expect(sync.mock.calls.some(([file]) => path.basename(String(file)) === 'cosyee-api.json')).toBe(false);
+    await observe(apiId);
+    expect(noteKiroConfig.mock.calls.map(([id, dir, generation, old], i) =>
+      [id === expected[i]?.id, dir === expected[i]?.dir, generation, old])).toEqual([
+      [true, true, 1, false], [true, true, 1, false], [true, true, 1, true],
+    ]);
+    expect(db.get(key)?.observation?.login.status).toBe('loggedIn');
+    expect(db.get(key)?.observation?.quota).toEqual(before.observation?.quota);
+    expect(db.get(key)?.api).toEqual(before.api);
+    expect(list).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(kiroState).not.toHaveBeenCalled();
+    expect(fetchUsage).not.toHaveBeenCalled();
+    expect(resolveClaude).not.toHaveBeenCalled();
+  });
+
+  it('Kiro 配置观测仅在确认缺失或来源失效时通知 undefined，临时读错保留原观测', async () => {
+    let at = 1000;
+    const noteKiroConfig = vi.fn<NonNullable<AccountsDeps['noteKiroConfig']>>();
+    const { accounts, store } = makeAccounts({ extraDeps: { now: () => ++at, noteKiroConfig } });
+    const { id, dir } = accounts.allocateKiroDir();
+    const file = path.join(dir, 'cosyee-api.json');
+    const cfg = { baseUrl: '', authType: 'apiKey' as const, apiKey: 'mock' };
+    writeApiConfig(dir, { ...cfg, kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
+    accounts.commitNewKiro(id, dir, 'Kiro');
+    const observe = () => accounts.observeStatus(id, 1, new AbortController().signal);
+    const row = () => store.accountDb.get({ family: 'claude', id })!;
+    noteKiroConfig.mockImplementationOnce(() => { throw new Error('private-listener'); });
+    expect(await observe()).toBe(true);
+    const before = row();
+    noteKiroConfig.mockClear();
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    reads.mockRejectedValueOnce(new Error('private-read'));
+    expect(await observe()).toBe(false);
+    fs.writeFileSync(file, '{');
+    expect(await observe()).toBe(false);
+    expect(noteKiroConfig).not.toHaveBeenCalled();
+    expect(row()).toEqual(before);
+    writeApiConfig(dir, cfg);
+    expect(await observe()).toBe(true);
+    expect(row().observation?.login.status).toBe('loggedOut');
+    fs.rmSync(file);
+    expect(await observe()).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(4);
+    expect(noteKiroConfig.mock.calls.map(([target, root, generation, legacy]) =>
+      [target === id, root === dir, generation, legacy])).toEqual([[true, true, 1, undefined], [true, true, 1, undefined]]);
+    expect(row().api).toEqual(before.api);
+    expect(JSON.stringify(row())).not.toContain('private-');
+  });
+
+  it('Kiro 余额确认的邮箱补全与校正只改目标邮箱，同代保留登录、额度和模型，重复回调不通知', () => {
+    const onChanged = vi.fn();
+    const { accounts, store } = makeAccounts({ extraDeps: { onChanged } });
+    const { id, dir } = accounts.allocateKiroDir();
+    const key = { family: 'claude' as const, id };
+    const db = store.accountDb;
+    const row = () => db.get(key)!;
+    const write = (email?: string) => writeApiConfig(dir, { baseUrl: '', authType: 'apiKey', apiKey: 'mock',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2, email } });
+    write();
+    accounts.commitNewKiro(id, dir, 'Kiro', { fallback: 'test-model' });
+    const initial = row();
+    const { generation } = initial;
+    const at = initial.createdAt + 100;
+    db.write([{ op: 'observe', key, generation, value: {
+      at, login: { status: 'loggedIn', lastLoginAt: at - 1 },
+      quota: { kind: 'kiro', info: { used: 7, limit: 100, subscription: null, resetsAt: null } },
+    } }]);
+    const before = row();
+    expect(before.api?.kiroEmail).toBeUndefined();
+    expect(before.observation).toMatchObject({
+      login: { status: 'loggedIn', lastLoginAt: at - 1 }, quota: { status: 'ok', fetchedAt: at },
+    });
+    const writes = vi.spyOn(db, 'write');
+    const list = vi.spyOn(accounts, 'list');
+    for (const email of ['first@example.test', 'corrected@example.test']) {
+      write(email);
+      const revision = db.revision;
+      onChanged.mockClear();
+      writes.mockClear();
+      accounts.kiroInfoChanged(id, generation);
+      expect(writes).toHaveBeenCalledWith([{ op: 'kiroEmail', key, generation, email }]);
+      expect(row()).toEqual({ ...before, api: { ...before.api, kiroEmail: email } });
+      expect(db.revision).toBe(revision + 1);
+      accounts.kiroInfoChanged(id, generation);
+      expect(writes).toHaveBeenCalledOnce();
+      expect(db.revision).toBe(revision + 1);
+      expect(onChanged.mock.calls).toEqual([[{ notify: 'refresh' }]]);
+    }
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('Kiro 未确认邮箱和失效回调不能修改账号，旧式路径及真实重登仍按身份规则换代', () => {
+    let loggingIn = false;
+    const onChanged = vi.fn();
+    const { accounts, store } = makeAccounts({ extraDeps: { onChanged, kiroLoggingIn: () => loggingIn } });
+    const { id, dir } = accounts.allocateKiroDir();
+    const db = store.accountDb;
+    const key = { family: 'claude' as const, id };
+    const row = () => db.get(key)!;
+    const write = (email: string, credentialId = 1) => writeApiConfig(dir, {
+      baseUrl: '', authType: 'apiKey', apiKey: 'mock',
+      kiro: { method: 'builderId', credentialId, keyId: 2, email },
+    });
+    write('original@example.test');
+    accounts.commitNewKiro(id, dir, 'Kiro');
+    const initial = row();
+    const generation = initial.generation;
+    const revision = db.revision;
+    onChanged.mockClear();
+    for (const email of ['', 'invalid', 'bad address@example.test']) {
+      write(email);
+      accounts.kiroInfoChanged(id, generation);
+    }
+    write('updated@example.test');
+    loggingIn = true;
+    accounts.kiroInfoChanged(id, generation);
+    loggingIn = false;
+    accounts.kiroInfoChanged(undefined, generation);
+    accounts.kiroInfoChanged(id, generation + 1);
+    expect(row()).toEqual(initial);
+    expect(db.revision).toBe(revision);
+    expect(onChanged).not.toHaveBeenCalled();
+
+    // 未传原代次的旧来源没有同一绑定的保证，仍触发普通 API 身份变更。
+    accounts.kiroInfoChanged(id);
+    expect(row().generation).toBe(generation + 1);
+    expect(row().api?.kiroEmail).toBe('updated@example.test');
+    for (const email of ['updated@example.test', 'other@example.test']) {
+      const prior = row().generation;
+      write(email, prior + 1);
+      accounts.commitReloginKiro(id, undefined, undefined, prior);
+      expect(row().generation).toBe(prior + 1);
+      expect(row().api?.kiroEmail).toBe(email);
+      const committed = db.revision;
+      onChanged.mockClear();
+      write('late@example.test', prior + 1);
+      accounts.kiroInfoChanged(id, prior);
+      expect(db.revision).toBe(committed);
+      expect(row().api?.kiroEmail).toBe(email);
+      expect(onChanged).not.toHaveBeenCalled();
+    }
+    store.setAccountDisabled('claude', id, true);
+    const disabled = db.revision;
+    accounts.kiroInfoChanged(id, row().generation);
+    expect(db.revision).toBe(disabled);
+    store.setAccountDisabled('claude', id, false);
+    const enabled = db.revision;
+    accounts.dispose();
+    accounts.kiroInfoChanged(id, row().generation);
+    expect(db.revision).toBe(enabled);
+  });
+
+  it('Kiro 配置观测在读取途中或提交监听器内换代时丢弃旧证据，新代单独播种', async () => {
+    let loggingIn = false;
+    let at = 1000;
+    const noteKiroConfig = vi.fn<NonNullable<AccountsDeps['noteKiroConfig']>>();
+    const { accounts, store } = makeAccounts({ extraDeps: {
+      now: () => ++at, noteKiroConfig, kiroLoggingIn: () => loggingIn,
+    } });
+    const { id, dir } = accounts.allocateKiroDir();
+    writeApiConfig(dir, { baseUrl: '', authType: 'apiKey', apiKey: 'mock',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
+    accounts.commitNewKiro(id, dir, 'Kiro');
+    const key = { family: 'claude' as const, id };
+    const db = store.accountDb;
+    const row = () => db.get(key)!;
+    const observe = (generation: number, signal = new AbortController().signal) => accounts.observeStatus(id, generation, signal);
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    const controller = new AbortController();
+    const aborted = observe(1, controller.signal);
+    controller.abort();
+    expect(await aborted).toBe(false);
+    const duringLogin = observe(1);
+    loggingIn = true;
+    expect(await duringLogin).toBe(false);
+    loggingIn = false;
+    const stale = observe(1);
+    store.setAccountDisabled('claude', id, true);
+    expect(await stale).toBe(false);
+    expect(await observe(row().generation)).toBe(false);
+    store.setAccountDisabled('claude', id, false);
+    expect(await observe(1)).toBe(false);
+    expect(reads).toHaveBeenCalledTimes(3);
+    const generation = row().generation;
+    const unsubscribe = db.subscribe(() => {
+      unsubscribe();
+      db.write([{ op: 'api', key, config: { ...row().api!, kiroEmail: 'observed@x.test' } }]);
+    });
+    expect(await observe(generation)).toBe(true);
+    expect(row().generation).toBe(generation + 1);
+    expect(noteKiroConfig).not.toHaveBeenCalled();
+    expect(await observe(generation + 1)).toBe(true);
+    expect(noteKiroConfig).toHaveBeenCalledTimes(1);
+    expect(noteKiroConfig.mock.calls[0]?.slice(2)).toEqual([generation + 1, false]);
+    expect(reads).toHaveBeenCalledTimes(5);
+    const pending = observe(generation + 1);
+    db.write([{ op: 'remove', key, at: ++at }]);
+    expect(await pending).toBe(false);
+    expect(noteKiroConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('Kiro 查重只读同类目录并保留 Unicode 大小写规则，CodeBuddy 按来源和目录反查', async () => {
+    let gateway = 'http://127.0.0.1:3000/mock';
+    const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => gateway } });
+    const { accounts, store } = a;
+    const db = store.accountDb;
+    const source = seedBuddy(store);
+    addAccount(a, 'sub', 'Sub');
+    const api = await accounts.saveApi({ baseUrl: gateway, apiKey: 'test' });
+    const apiDir = accounts.dirFor(api)!;
+    const buddy = await accounts.addCodeBuddyMain(source, 'Buddy', 'mock', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const dir = accounts.dirFor(buddy)!;
+    const kiro = accounts.allocateKiroDir();
+    writeApiConfig(kiro.dir, { baseUrl: gateway, apiKey: 'mock', authType: 'apiKey',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2, email: 'ÄBC@x.test' } });
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    const byKind = vi.spyOn(db, 'byClaudeKind');
+    const bySource = vi.spyOn(db, 'byCodeBuddyReference');
+    const byDir = vi.spyOn(db, 'byDir');
+    const list = vi.spyOn(accounts, 'list');
+    const snapshot = vi.spyOn(db, 'snapshot');
+    const reads = vi.spyOn(fs, 'readFileSync');
+    const apiDirs = () => reads.mock.calls.map(([file]) => String(file))
+      .filter(file => path.basename(file) === 'cosyee-api.json').map(file => path.dirname(file));
+    expect(accounts.kiroEmailTaken('  äbc@X.TEST ')).toBe(true);
+    expect(accounts.kiroEmailTaken('äbc@x.test', kiro.id)).toBe(false);
+    expect(accounts.listKiroAccounts().map(k => k.id)).toEqual([kiro.id]);
+    expect(byKind.mock.calls).toEqual([['kiro'], ['kiro'], ['kiro']]);
+    expect(apiDirs().map(d => d === kiro.dir)).toEqual([true, true]);
+    reads.mockClear();
+    expect(await accounts.addCodeBuddyMain(source, '', 'unused', DEFAULT_CODEBUDDY_MODEL_MAP)).toBe(buddy);
+    expect(bySource).toHaveBeenCalledWith(source);
+    gateway = 'http://127.0.0.1:3001/changed';
+    accounts.syncCodeBuddyBaseUrl(apiDir);
+    expect(apiDirs()).toEqual([]);
+    accounts.syncCodeBuddyBaseUrl(dir);
+    expect(byDir).toHaveBeenCalledTimes(2);
+    expect(apiDirs().map(d => d === dir)).toEqual([true]);
+    expect(readApiConfig(dir)?.baseUrl === gateway).toBe(true);
+    expect(accounts.codebuddyMainAccounts().map(k => k.id)).toEqual([buddy]);
+    expect(list).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+  });
+
+  it('通知失败不回滚已提交的 Kiro 新增、重登和普通 API 更新，登记失败仍拒绝', async () => {
+    const onChanged = vi.fn(() => { throw new Error('private-notification'); });
+    const { accounts, store } = makeAccounts({ extraDeps: { onChanged } });
+    const db = store.accountDb;
+    const { id, dir } = accounts.allocateKiroDir();
+    const key = { family: 'claude' as const, id };
+    const cfg = {
+      baseUrl: 'http://127.0.0.1:3001/private', authType: 'apiKey' as const, apiKey: 'first-key',
+      kiro: { method: 'builderId' as const, credentialId: 1, keyId: 2 },
+    };
+    writeApiConfig(dir, cfg);
+    accounts.commitNewKiro(id, dir, 'First', { fallback: 'first' });
+    expect(db.get(key)?.api?.models).toEqual({ fallback: 'first' });
+    expect(readApiConfig(dir)).toEqual(cfg);
+    const next = { ...cfg, apiKey: 'second-key', kiro: { ...cfg.kiro, credentialId: 3, keyId: 4 } };
+    writeApiConfig(dir, next);
+    accounts.commitReloginKiro(id, 'Second', { fallback: 'second' }, 1);
+    expect(db.get(key)).toMatchObject({ generation: 2, label: 'Second', api: { models: { fallback: 'second' } } });
+    expect(readApiConfig(dir)).toEqual(next);
+    expect(onChanged).toHaveBeenCalledWith({ reset: id, notify: 'refresh' });
+    const baseUrl = 'https://example.test/private';
+    const apiId = await accounts.saveApi({ baseUrl, apiKey: 'initial' });
+    await expect(accounts.saveApi({ id: apiId, apiKey: 'replacement', tag: 'updated' })).resolves.toBe(apiId);
+    expect(onChanged).toHaveBeenCalledWith({ reset: apiId, notify: 'refresh' });
+    expect(accounts.resolveApi(apiId, accounts.dirFor(apiId)!)).toMatchObject({ baseUrl, apiKey: 'replacement', tag: 'updated' });
+    const before = db.get(key);
+    onChanged.mockClear();
+    vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('synthetic SQL failure'); });
+    expect(() => accounts.commitReloginKiro(id, 'Rejected', undefined, 2)).toThrow();
+    expect(db.get(key)).toEqual(before);
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('重登提交后异步监听器拒绝也不改变成功结果', async () => {
+    const onChanged = vi.fn(async () => { throw new Error('private-notification'); });
+    const a = makeAccounts({ extraDeps: { onChanged } });
+    const { id, dir } = addAccount(a, 'before', 'First');
+    const job = a.accounts.startLogin({ accountId: id });
+    loginFiles(dir, 'after', 'Second');
+    a.proc().exit(0);
+    await Promise.resolve();
+    expect(onChanged).toHaveBeenCalledWith({ reset: id });
+    expect(a.accounts.getLogin(job.loginId)).toMatchObject({ status: 'done', error: null, url: null });
+    expect(a.store.accountDb.get({ family: 'claude', id })).toMatchObject({ generation: 2, observation: { name: 'Second' } });
+    expect(readJson(path.join(dir, '.claude.json')).oauthAccount.displayName).toBe('Second');
+  });
+
+  it('配置投影只存 origin，模型和标签只改 SQL，凭据更新失败还原原文件', async () => {
+    const { accounts, store } = makeAccounts();
+    const baseUrl = 'https://gateway.test/private-path';
+    const id = await accounts.saveApi({ apiKey: 'private-key', baseUrl, models: { fallback: 'one' } });
+    const dir = accounts.dirFor(id)!;
+    const file = path.join(dir, 'cosyee-api.json');
+    const raw = fs.readFileSync(file, 'utf8');
+    const key = { family: 'claude' as const, id };
+    const row = () => store.accountDb.get(key)!;
+    expect(raw).not.toMatch(/models|tag/);
+    const generation = row().generation;
+    accounts.setApiTag(id, 'manual');
+    await accounts.saveApi({ id, models: { fallback: 'two' } });
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+    expect(row()).toMatchObject({ generation, api: { origin: 'https://gateway.test', tag: 'manual', models: { fallback: 'two' } } });
+    expect(JSON.stringify(store.accountDb.snapshot())).not.toMatch(/private-key|private-path/);
+    expect(accounts.resolveApi(id, dir)).toMatchObject({ baseUrl, apiKey: 'private-key' });
+    expect(accounts.resolveApi(id, base)).toBeNull();
+    const legacy = { ...readJson(file), other: 42, tag: 'ignored', models: { fallback: 'legacy' } };
+    writeJson(file, legacy);
+    const bytes = fs.readFileSync(file);
+    const before = row();
+    vi.spyOn(store.accountDb, 'write').mockImplementationOnce(() => { throw new Error('private-error'); });
+    await expect(accounts.saveApi({ id, baseUrl: 'https://changed.test/next', apiKey: 'new-key', tag: 'new',
+      models: { fallback: 'new' } })).rejects.toThrow(/^账号保存失败$/);
+    expect(fs.readFileSync(file).equals(bytes)).toBe(true);
+    expect(row()).toEqual(before);
+    expect(accounts.resolveApi(id, dir)).toMatchObject({ tag: 'manual', models: { fallback: 'two' } });
+    await expect(accounts.saveApi({ id, baseUrl, apiKey: 'changed', label: 'https://invalid.test' })).rejects.toThrow();
+    expect(readApiConfig(dir)?.apiKey).toBe('private-key');
+    await accounts.saveApi({ id, baseUrl, apiKey: 'changed' });
+    expect(row().generation).toBe(generation + 1);
+    await store.idle();
+    expect(readJson(path.join(tmp, 'state.json')).accounts).toEqual({ sessions: {} });
+  });
+
+  it('Kiro 目录、动态地址和来源保留，旧代更新不能覆盖新映射，移除不清理外部资源', async () => {
+    let cleanup = 0;
+    const { accounts, store } = makeAccounts({ extraDeps: { removeKiroAccount: async () => { cleanup++; } } });
+    const { id, dir } = accounts.allocateKiroDir();
+    const cfg = {
+      baseUrl: 'http://127.0.0.1:3010/path', apiKey: 'internal-key', authType: 'apiKey' as const,
+      kiro: { method: 'builderId' as const, credentialId: 123, keyId: 456 },
+    };
+    writeApiConfig(dir, cfg);
+    accounts.commitNewKiro(id, dir, 'Kiro', { fallback: 'old' });
+    const key = { family: 'claude' as const, id };
+    const generation = store.accountDb.get(key)!.generation;
+    expect(accounts.apiTagOf(id)).toBe('kiro');
+    accounts.setApiTag(id, '');
+    writeApiConfig(dir, { ...cfg, baseUrl: 'http://127.0.0.1:3011/new' });
+    accounts.commitReloginKiro(id, '新备注', { fallback: 'new' }, generation);
+    accounts.kiroModelsChanged(id, { fallback: 'late' }, generation);
+    expect(accounts.resolveApi(id, dir)).toMatchObject({ tag: '', models: { fallback: 'new' }, baseUrl: 'http://127.0.0.1:3011/new' });
+    await accounts.remove(id, { force: true });
+    accounts.discardKiroDir(dir);
+    accounts.init();
+    expect(cleanup).toBe(0);
+    expect(store.accountDb.hasReservedId(key)).toBe(true);
+    expect(readApiConfig(dir)?.kiro).toEqual(cfg.kiro);
+    expect(accounts.resolveApi(id, dir)).toBeNull();
+  });
+
   it('登录添加账号、列表不含邮箱、设为默认账号后子进程带 CLAUDE_CONFIG_DIR，会话目录仍是基础目录', async () => {
     loginFiles(base, 'u-default', 'Main');
     const { accounts, events, proc, env, store } = makeAccounts();
@@ -251,7 +1723,8 @@ describe('Accounts', () => {
     expect(activeConfigDir()).toBeNull();
     expect(claudeEnv().CLAUDE_CONFIG_DIR).toBe(base); // 默认账号沿用外部环境
     await accounts.remove(id);
-    expect(fs.existsSync(dir)).toBe(false);
+    expect(fs.existsSync(dir)).toBe(true);
+    expect(accounts.has(id)).toBe(false);
     expect(fs.existsSync(path.join(base, 'projects'))).toBe(true);
     expect(fs.existsSync(path.join(base, 'settings.json'))).toBe(true);
   });
@@ -277,7 +1750,17 @@ describe('Accounts', () => {
     expect('autoSwitch' in l).toBe(false);
   });
 
-  it('会话绑定账号：绑定的会话不随默认账号变；没绑定的跟默认账号；绑定失效回落默认', async () => {
+  it('本地分支仅对未绑定且无可用账号的历史返回空，运行解析仍严格拒绝', () => {
+    const { accounts, store } = makeAccounts();
+    expect(accounts.resolveForFork('history')).toBeNull();
+    expect(accounts.boundAccount('history')).toBeNull();
+    expect(() => accounts.resolve('history')).toThrow(/重新选择/);
+    store.state.accounts.sessions.history = 'missing';
+    expect(() => accounts.resolveForFork('history')).toThrow(/重新选择/);
+    expect(accounts.boundAccount('history')).toBe('missing');
+  });
+
+  it('会话绑定账号：绑定的会话不随默认账号变；没绑定的跟默认账号', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ running: { [DEFAULT_ID]: 1 } });
     const { accounts, events, store } = a;
@@ -289,6 +1772,8 @@ describe('Accounts', () => {
     expect(activeConfigDir()).toBe(work.dir);
     expect(accounts.resolve('s-old')).toEqual({ id: DEFAULT_ID, dir: null });
     expect(accounts.resolve('s-new')).toEqual({ id: work.id, dir: work.dir });
+    expect(accounts.resolveForFork('s-old')).toEqual({ id: DEFAULT_ID, dir: null });
+    expect(accounts.resolveForFork('s-new')).toEqual(work);
     expect(accounts.displayName(work.id)).toBe('工作');
     expect(accounts.displayName(DEFAULT_ID)).toBe('Main');
     expect(accounts.boundAccount('s-old')).toBe(DEFAULT_ID);
@@ -300,7 +1785,7 @@ describe('Accounts', () => {
     expect(store.state.accounts.sessions['s-old']).toBeUndefined();
   });
 
-  it('resolve：绑定账号停用 / 未登录 / 目录没了都回落默认账号，不改绑定', async () => {
+  it('resolve：绑定账号停用 / 未登录 / 目录没了都拒绝运行，不改绑定', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts();
     const { accounts, store } = a;
@@ -311,14 +1796,16 @@ describe('Accounts', () => {
     expect(accounts.resolve('s1')).toEqual({ id: w1.id, dir: w1.dir });
 
     store.setAccountDisabled('claude', w1.id, true);
-    expect(accounts.resolve('s1')).toEqual({ id: w2.id, dir: w2.dir });
+    expect(() => accounts.resolve('s1')).toThrow(/重新选择/);
+    expect(() => accounts.resolveForFork('s1')).toThrow(/重新选择/);
+    expect(accounts.sessionAccountState('s1')).toEqual({ id: w1.id, missing: true });
     store.setAccountDisabled('claude', w1.id, false);
     expect(accounts.resolve('s1').id).toBe(w1.id);
 
     accounts.invalidateLoginCache();
     fs.rmSync(path.join(w1.dir, '.credentials.json'));
     accounts.invalidateLoginCache();
-    expect(accounts.resolve('s1').id).toBe(w2.id);
+    expect(() => accounts.resolve('s1')).toThrow(/重新选择/);
     loginFiles(w1.dir, 'u-w1', 'W1');
     accounts.invalidateLoginCache();
     expect(accounts.resolve('s1').id).toBe(w1.id);
@@ -326,10 +1813,26 @@ describe('Accounts', () => {
 
     fs.rmSync(w1.dir, { recursive: true, force: true });
     accounts.invalidateLoginCache();
-    expect(accounts.resolve('s1').id).toBe(w2.id);
+    expect(() => accounts.resolve('s1')).toThrow(/重新选择/);
   });
 
-  it('有执行中会话的账号不能移除；移除后绑定它的会话改用当前账号', async () => {
+  it('重复选择失效绑定明确失败，保留原绑定直到成功显式改选', async () => {
+    const a = makeAccounts();
+    const first = addAccount(a, 'old', 'Old');
+    const second = addAccount(a, 'next', 'Next');
+    a.accounts.bind('s', first.id);
+    a.store.setAccountDisabled('claude', first.id, true);
+    expect(() => a.accounts.bind('s', first.id)).toThrow(/重新选择/);
+    expect(() => a.accounts.bind('s', 'missing')).toThrow(/重新选择/);
+    expect(a.accounts.sessionAccountState('s')).toEqual({ id: first.id, missing: true });
+    await a.accounts.remove(first.id);
+    expect(() => a.accounts.bind('s', first.id)).toThrow();
+    expect(a.accounts.boundAccount('s')).toBe(first.id);
+    a.accounts.bind('s', second.id);
+    expect(a.accounts.resolve('s')).toEqual(second);
+  });
+
+  it('有执行中会话的账号不能移除；移除后旧绑定不得改用当前账号', async () => {
     loginFiles(base, 'u-default', 'Main');
     const running: Record<string, number> = {};
     const a = makeAccounts({ running });
@@ -343,10 +1846,53 @@ describe('Accounts', () => {
     events.length = 0;
     await accounts.remove(two.id);
     expect(events).toEqual([`reset:${two.id}`, 'refresh']);
-    // 保留会话绑定以供前端提示 accountMissing，同时 resolve 回落当前账号
+    // 保留会话绑定，明确拒绝继续运行
     expect(store.state.accounts.sessions).toEqual({ s1: two.id });
     expect(accounts.sessionAccountState('s1')).toEqual({ id: two.id, missing: true });
-    expect(accounts.resolve('s1')).toEqual({ id: DEFAULT_ID, dir: null });
+    expect(() => accounts.resolve('s1')).toThrow(/重新选择/);
+    expect(() => accounts.resolveForFork('s1')).toThrow(/重新选择/);
+    expect(fs.existsSync(two.dir)).toBe(true);
+    expect(store.accountDb.hasReservedDir(two.dir)).toBe(true);
+    expect(store.accountDb.get({ family: 'claude', id: two.id })?.removedAt).toBeTypeOf('number');
+  });
+
+  it('显式登录只复核原生订阅，旧行缺哈希或哈希过期仍按当前身份判重，同名可共存', async () => {
+    loginFiles(base, 'main', 'Shared');
+    const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:3000/mock' } });
+    const { accounts, store } = a;
+    const db = store.accountDb;
+    const legacy = { id: 'legacy01', dir: path.join(root, 'legacy01'), label: '', createdAt: 1 };
+    loginFiles(legacy.dir, 'legacy', 'Shared');
+    db.write([{ op: 'add', family: 'claude', account: legacy }]);
+    expect(db.get({ family: 'claude', id: legacy.id })?.identityHash).toBeUndefined();
+    const stale = addAccount(a, 'formerly', 'Shared');
+    const priorHash = db.get({ family: 'claude', id: stale.id })?.identityHash;
+    expect(priorHash).toMatch(/^[0-9a-f]{64}$/);
+    loginFiles(stale.dir, 'current', 'Shared');
+    const api = await accounts.saveApi({ baseUrl: '', apiKey: 'mock' });
+    const buddy = await accounts.addCodeBuddyMain(seedBuddy(store), 'Buddy', 'mock', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const kiro = accounts.allocateKiroDir();
+    writeApiConfig(kiro.dir, { baseUrl: '', apiKey: 'mock', authType: 'apiKey',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    const forbidden = [accounts.dirFor(api), accounts.dirFor(buddy), kiro.dir];
+    const byKind = vi.spyOn(db, 'byClaudeKind');
+    const snapshot = vi.spyOn(db, 'snapshot');
+    const list = vi.spyOn(accounts, 'list');
+    const reads = vi.spyOn(fs, 'readFileSync');
+    const fresh = addAccount(a, 'formerly', 'Shared');
+    expect(db.get({ family: 'claude', id: fresh.id })?.identityHash).toBe(priorHash);
+    expect(reads.mock.calls.filter(([file]) => file === path.join(base, '.credentials.json'))).toHaveLength(1);
+    for (const uuid of ['legacy', 'current', 'main']) {
+      const job = accounts.startLogin({});
+      loginFiles(a.env().CLAUDE_CONFIG_DIR!, uuid, 'Other');
+      a.proc().exit(0);
+      expect(accounts.getLogin(job.loginId)).toMatchObject({ status: 'failed', error: '该账号已经添加过了' });
+    }
+    expect(byKind.mock.calls).toEqual(Array(4).fill([null]));
+    expect(reads.mock.calls.some(([file]) => forbidden.includes(path.dirname(String(file))))).toBe(false);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
   });
 
   it('重复添加同一账号失败并清理目录；取消登录也清理目录', async () => {
@@ -389,7 +1935,7 @@ describe('Accounts', () => {
       const list = accounts.list();
       expect(JSON.stringify(list)).not.toContain('sk-secret');
       const e = list.list.find((a) => a.id === id)!;
-      expect(e).toMatchObject({ name: '代理', plan: 'API', loggedIn: true, api: { baseUrl: 'https://proxy.test/api', authType: 'authToken', keyHint: '3456' } });
+      expect(e).toMatchObject({ name: '代理', plan: 'API', loggedIn: true, api: { baseUrl: 'https://proxy.test', authType: 'authToken', keyHint: '3456' } });
       expect(accounts.displayName(id)).toBe('代理');
       expect(() => accounts.startLogin({ accountId: id })).toThrow(/不需要登录/);
 
@@ -399,9 +1945,11 @@ describe('Accounts', () => {
       expect(env.ANTHROPIC_API_KEY).toBeUndefined(); // 外部环境的同名变量被去掉
       expect(env.ANTHROPIC_BASE_URL).toBe('https://proxy.test/api');
 
-      // 修改：密钥留空沿用，Base URL 留空 = 官方地址
+      // 修改：原地址可留空密钥，显式切回官方地址须重新提供密钥。
+      await accounts.saveApi({ id, apiKey: '' });
+      expect(claudeEnv().ANTHROPIC_AUTH_TOKEN).toBe('sk-secret-123456');
       events.length = 0;
-      await accounts.saveApi({ id, baseUrl: '', apiKey: '', authType: 'apiKey' });
+      await accounts.saveApi({ id, baseUrl: '', apiKey: 'sk-secret-123456', authType: 'apiKey' });
       expect(events).toEqual([`reset:${id}`, 'refresh']);
       env = claudeEnv();
       expect(env.ANTHROPIC_API_KEY).toBe('sk-secret-123456');
@@ -426,7 +1974,7 @@ describe('Accounts', () => {
   it('API 账号：有执行中的会话时不能修改', async () => {
     const running: Record<string, number> = {};
     const { accounts } = makeAccounts({ running });
-    const id = await accounts.saveApi({ apiKey: 'sk-1' });
+    const id = await accounts.saveApi({ baseUrl: '', apiKey: 'sk-1' });
     running[id] = 1;
     await expect(accounts.saveApi({ id, apiKey: 'sk-2' })).rejects.toThrow(/正在执行/);
   });
@@ -503,7 +2051,7 @@ describe('Accounts', () => {
       const dir = path.join(root, id);
       fs.mkdirSync(dir, { recursive: true });
       if (uuid) loginFiles(dir, uuid, label);
-      store.state.accounts.list.push({ id, label, dir, createdAt });
+      store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label, dir, createdAt } }]);
       return dir;
     };
     const dirDupDef = mkHist('dupdef01', 100, '重复默认', 'u-default');
@@ -526,7 +2074,8 @@ describe('Accounts', () => {
 
     // 隐藏的重复条目仍允许通过 remove 显式清理
     await accounts.remove('dupdef01');
-    expect(fs.existsSync(dirDupDef)).toBe(false);
+    expect(fs.existsSync(dirDupDef)).toBe(true);
+    expect(accounts.has('dupdef01')).toBe(false);
     expect(fs.existsSync(dirOld)).toBe(true);
   });
 
@@ -567,14 +2116,14 @@ describe('Accounts', () => {
     writeJson(path.join(badDir, '.claude.json'), {
       oauthAccount: { accountUuid: 'u-bad', displayName: 'BadTime', subscriptionCreatedAt: 'not-a-date' },
     });
-    store.state.accounts.list.push({ id: 'bad01', label: '', dir: badDir, createdAt: 100 });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'bad01', label: '', dir: badDir, createdAt: 100 } }]);
 
     // 未登录但 .claude.json 里残留 subscriptionCreatedAt 的账号
     const unauthDir = path.join(root, 'unauth01');
     fs.mkdirSync(unauthDir, { recursive: true });
     writeJson(path.join(unauthDir, '.credentials.json'), { claudeAiOauth: { refreshTokenExpiresAt: expMs } });
     writeJson(path.join(unauthDir, '.claude.json'), { oauthAccount: { displayName: 'LoggedOut', subscriptionCreatedAt: subIso } });
-    store.state.accounts.list.push({ id: 'unauth01', label: '未登录', dir: unauthDir, createdAt: 200 });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'unauth01', label: '未登录', dir: unauthDir, createdAt: 200 } }]);
 
     // API 账号
     const apiId = await accounts.saveApi({ label: '代理', baseUrl: 'https://api.test', apiKey: 'sk-key-1234' });
@@ -599,7 +2148,7 @@ describe('Accounts', () => {
     expect(apiAcc.loginExpiresAt).toBeUndefined();
   });
 
-  it('duplicates 计数与 dedupe()：清理隐藏重复项（含会话解绑）、跳过默认/登录中/有执行中会话，且不碰保留项', async () => {
+  it('duplicates 计数与 dedupe()：移除隐藏重复项但保留绑定和目录，跳过默认、登录中、有执行中会话的账号', async () => {
     loginFiles(base, 'u-default', 'Main');
     const running: Record<string, number> = {};
     const a = makeAccounts({ running });
@@ -614,7 +2163,7 @@ describe('Accounts', () => {
       const dir = path.join(root, id);
       fs.mkdirSync(dir, { recursive: true });
       loginFiles(dir, uuid, label);
-      store.state.accounts.list.push({ id, label, dir, createdAt });
+      store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label, dir, createdAt } }]);
       return dir;
     };
     // 1) 与默认账号重复的 dupdef01（设为当前活跃 -> 此时默认账号 default 被隐藏，dedupe 时默认账号不可删应计入 skipped）
@@ -638,11 +2187,11 @@ describe('Accounts', () => {
     events.length = 0;
     const r1 = await accounts.dedupe();
     expect(r1).toEqual({ removed: 1, skipped: 3 });
-    // 可删重复项目录被删、绑定保留（accountMissing=true）且 resolve 回落当前账号、触发 reset + refresh
-    expect(fs.existsSync(dirRm)).toBe(false);
+    expect(fs.existsSync(dirRm)).toBe(true);
+    expect(store.accountDb.hasReservedDir(dirRm)).toBe(true);
     expect(store.state.accounts.sessions['s-bound']).toBe('rm000001');
     expect(accounts.sessionAccountState('s-bound')).toEqual({ id: 'rm000001', missing: true });
-    expect(accounts.resolve('s-bound').id).toBe('dupdef01');
+    expect(() => accounts.resolve('s-bound')).toThrow(/重新选择/);
     expect(events).toEqual(['reset:rm000001', 'refresh']);
     // 保留显示的条目和被跳过的条目毫发无损
     expect(fs.existsSync(dirDupDef)).toBe(true);
@@ -671,7 +2220,7 @@ describe('Accounts', () => {
     const dirDup = path.join(root, 'httpdup1');
     fs.mkdirSync(dirDup, { recursive: true });
     loginFiles(dirDup, 'u-default', '重复');
-    store.state.accounts.list.push({ id: 'httpdup1', label: '重复', dir: dirDup, createdAt: 100 });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'httpdup1', label: '重复', dir: dirDup, createdAt: 100 } }]);
 
     const token = 'test-token-claude';
     let port = 0;
@@ -696,7 +2245,8 @@ describe('Accounts', () => {
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
     port = (srv.address() as AddressInfo).port;
     const req = async (method: string, urlPath: string, body?: unknown) => {
-      const r = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
+      const r = await loopbackFetch(`http://127.0.0.1:${port}${urlPath}`, {
+        redirect: 'error',
         method,
         headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -715,7 +2265,8 @@ describe('Accounts', () => {
       const l1 = await req('GET', '/api/accounts');
       expect(l1.status).toBe(200);
       expect(l1.json.duplicates).toBeUndefined();
-      expect(fs.existsSync(dirDup)).toBe(false);
+      expect(fs.existsSync(dirDup)).toBe(true);
+      expect(store.accountDb.hasReservedDir(dirDup)).toBe(true);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
@@ -745,7 +2296,14 @@ describe('Accounts', () => {
         },
       },
     });
-    const store = new StateStore(stateFile);
+    // 严格迁移不能静默丢弃非法 pin，原件保留供修复。
+    const raw = readJson(stateFile);
+    const bad = openStore(stateFile);
+    expect(() => bad.accountDb).toThrow();
+    expect(readJson(stateFile)).toEqual(raw);
+    for (const sid of ['bad-missing-acc', 'bad-kind', 'bad/id', 'bad-val']) delete raw.accounts.pins[sid];
+    writeJson(stateFile, raw);
+    const store = openStore(stateFile);
     const expected = { [S(1)]: 'acc1', [S(2)]: 'default', [S(3)]: 'acc1', [S(4)]: 'acc1', [S(5)]: 'default' };
     expect(store.state.accounts.sessions).toEqual(expected);
     const acc = store.state.accounts as unknown as Record<string, unknown>;
@@ -756,7 +2314,7 @@ describe('Accounts', () => {
     // \u5e42\u7b49\uff1a\u628a\u8fc1\u79fb\u540e\u7684\u72b6\u6001\u518d\u8bfb\u4e00\u904d\u7ed3\u679c\u4e0d\u53d8
     const again = path.join(tmp, 'pins-state2.json');
     writeJson(again, { accounts: store.state.accounts });
-    expect(new StateStore(again).state.accounts).toEqual(store.state.accounts);
+    expect(openStore(again).state.accounts).toEqual(store.state.accounts);
   });
 
   it('MCP \u540c\u6b65\uff1a\u9ed8\u8ba4\u8d26\u53f7\u6709\u8fdb\u7a0b\u65f6\u63a8\u8fdf\uff0c\u8fdb\u7a0b\u6570\u5f52\u96f6\u65f6\u8865\u505a\uff1b\u5176\u5b83\u8d26\u53f7\u5f52\u96f6\u65f6\u540c\u6b65\u81ea\u5df1', async () => {
@@ -819,7 +2377,7 @@ describe('Accounts', () => {
     const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
     const { accounts, store } = a;
     const plain = addAccount(a, 'u-plain', 'Plain');
-    const cbId = await accounts.addCodeBuddyMain('cb1', '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     const cbDir = store.state.accounts.list.find((x) => x.id === cbId)!.dir;
     let listed: string[] = ['glm-5.2', 'kimi-k2'];
     accounts.registerModelMapSource({
@@ -835,14 +2393,14 @@ describe('Accounts', () => {
 
     const custom = { alias: { opus: { id: 'kimi-k2' } } };
     await accounts.saveModelMap(cbId, custom);
-    expect(readApiConfig(cbDir)).toMatchObject({ models: custom, modelsCustom: true });
+    expect(accounts.resolveApi(cbId, cbDir)).toMatchObject({ models: custom, modelsCustom: true });
     expect(accounts.list().list.find((x) => x.id === cbId)!.modelMap).toEqual({ custom: true, autoUpdates: false, source: 'codebuddy' });
     await expect(accounts.saveModelMap(cbId, {})).rejects.toMatchObject({ status: 400 });
     await expect(accounts.saveModelMap(plain.id, custom)).rejects.toMatchObject({ status: 400 });
     await expect(accounts.saveModelMap('nope', custom)).rejects.toMatchObject({ status: 404 });
 
     await accounts.saveModelMap(cbId, null);
-    const back = readApiConfig(cbDir)!;
+    const back = accounts.resolveApi(cbId, cbDir)!;
     expect(back.modelsCustom).toBeUndefined();
     expect(back.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
 
@@ -857,7 +2415,8 @@ describe('Accounts', () => {
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
     port = (srv.address() as AddressInfo).port;
     const req = async (method: string, urlPath: string, body?: unknown) => {
-      const r = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
+      const r = await loopbackFetch(`http://127.0.0.1:${port}${urlPath}`, {
+        redirect: 'error',
         method,
         headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -873,9 +2432,9 @@ describe('Accounts', () => {
       expect(ok.json).toEqual({ source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: listed });
       expect((await req('POST', '/api/accounts/model-map', { account: cbId })).status).toBe(400);
       expect((await req('POST', '/api/accounts/model-map', { account: cbId, models: custom })).status).toBe(200);
-      expect(readApiConfig(cbDir)!.modelsCustom).toBe(true);
+      expect(accounts.resolveApi(cbId, cbDir)!.modelsCustom).toBe(true);
       expect((await req('POST', '/api/accounts/model-map', { account: cbId, models: null })).status).toBe(200);
-      expect(readApiConfig(cbDir)!.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
+      expect(accounts.resolveApi(cbId, cbDir)!.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
@@ -886,19 +2445,19 @@ describe('Accounts', () => {
     const { accounts, store } = a;
     const apiId = await accounts.saveApi({ baseUrl: 'https://x.test', apiKey: 'sk-aaaaaaaaaa', label: 'A' });
     const tagged = await accounts.saveApi({ baseUrl: 'https://y.test', apiKey: 'sk-bbbbbbbbbb', tag: ' WB ' });
-    const cbId = await accounts.addCodeBuddyMain('cb1', '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     const cbEntry = store.state.accounts.list.find((x) => x.id === cbId)!;
     // 主账号：备注取 CodeBuddy 账号名，tag = wb
     expect(cbEntry.label).toBe('我的 CB');
-    expect(readApiConfig(cbEntry.dir)!.tag).toBe('wb');
+    expect(readApiConfig(cbEntry.dir)!.tag).toBeUndefined();
     expect(accounts.apiTagOf(apiId)).toBeNull();
     expect(accounts.apiTagOf(tagged)).toBe('wb');
     expect(accounts.apiTagOf(cbId)).toBe('wb');
     expect(accounts.apiTagOf('nope')).toBeNull();
-    // 旧数据（没有 tag 字段）推断
-    const raw = JSON.parse(fs.readFileSync(path.join(cbEntry.dir, 'cosyee-api.json'), 'utf8'));
-    delete raw.tag;
-    fs.writeFileSync(path.join(cbEntry.dir, 'cosyee-api.json'), JSON.stringify(raw));
+    // 没有显式 tag 时按来源推断，磁盘上的过时映射和标签不参与计算。
+    const raw = readJson(path.join(cbEntry.dir, 'cosyee-api.json'));
+    writeJson(path.join(cbEntry.dir, 'cosyee-api.json'), { ...raw, tag: 'legacy', models: { fallback: 'old' } });
+    expect(accounts.resolveApi(cbId, cbEntry.dir)?.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
     expect(accounts.apiTagOf(cbId)).toBe('wb');
     // 只改类型：托管账号也行；空 = 清空且不再推断
     accounts.setApiTag(cbId, 'Team-1');
@@ -910,7 +2469,7 @@ describe('Accounts', () => {
     expect(() => accounts.setApiTag(cbId, 'x'.repeat(17))).toThrow();
     expect(() => accounts.setApiTag('nope', 'a')).toThrow();
     // 重复生成主账号复用原账号，不覆盖用户改过的类型
-    expect(await accounts.addCodeBuddyMain('cb1', '', 'cbk_other', DEFAULT_CODEBUDDY_MODEL_MAP)).toBe(cbId);
+    expect(await accounts.addCodeBuddyMain('buddy001', '', 'cbk_other', DEFAULT_CODEBUDDY_MODEL_MAP)).toBe(cbId);
     expect(accounts.apiTagOf(cbId)).toBeNull();
     // 普通 API 改配置不丢 tag，显式清空生效
     await accounts.saveApi({ id: tagged, baseUrl: 'https://y.test', label: 'B' });
@@ -929,7 +2488,7 @@ describe('Accounts', () => {
     const plainFollow = await accounts.saveApi({ baseUrl: 'https://a.test', apiKey: 'sk-aaaaaaaaaa', tag: 'wb' });
     const plainOwn = await accounts.saveApi({ baseUrl: 'https://b.test', apiKey: 'sk-bbbbbbbbbb', tag: 'wb', models: own });
     const plainOther = await accounts.saveApi({ baseUrl: 'https://c.test', apiKey: 'sk-cccccccccc', tag: 'other' });
-    const cbId = await accounts.addCodeBuddyMain('cb1', '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     accounts.registerModelMapSource({
       id: 'codebuddy', label: 'CodeBuddy 网关', autoUpdates: false, match: (c) => !!c.codebuddy, list: async () => ['m1'],
       restore: (id) => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
@@ -941,7 +2500,7 @@ describe('Accounts', () => {
     expect(modelsOf(plainFollow)).toBeUndefined();
     expect(modelsOf(plainOwn)).toEqual(own);
     expect(modelsOf(cbId)).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
-    expect(readApiConfig(dirOf(plainOwn))!.modelsCustom).toBe(true);
+    expect(accounts.resolveApi(plainOwn, dirOf(plainOwn))!.modelsCustom).toBe(true);
 
     events.length = 0;
     await accounts.saveApiGroupModelMap('wb', grp);
@@ -960,7 +2519,8 @@ describe('Accounts', () => {
     expect(envOf(plainOwn).ANTHROPIC_DEFAULT_SONNET_MODEL).toBeUndefined();
     expect(envOf(plainOther).ANTHROPIC_DEFAULT_OPUS_MODEL).toBeUndefined();
     expect(readApiConfig(dirOf(plainFollow))!.models).toBeUndefined();
-    expect(readApiConfig(dirOf(cbId))!.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
+    expect(readApiConfig(dirOf(cbId))!.models).toBeUndefined();
+    expect(store.accountDb.get({ family: 'claude', id: cbId })!.api!.models).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
 
     // CodeBuddy 主账号单独配置后优先于组映射；恢复默认（清单独配置）后重新跟随组
     await accounts.saveModelMap(cbId, own);
@@ -1016,6 +2576,313 @@ describe('Accounts', () => {
     expect(accounts.subagentClaudeId()).toBe(w1.id);
   });
 
+  it.each(['本机', '独立目录'])('额度代次只读%s的公开身份，同大小同时间换号立即阻断，观测后只认新代', async kind => {
+    let at = 1000;
+    const resolveClaude = vi.fn(() => 'fake-claude');
+    const fetchUsage = vi.fn(async () => null);
+    if (kind === '本机') loginFiles(base, 'acct-one', 'Shared');
+    const a = makeAccounts({ extraDeps: { now: () => ++at, resolveClaude, fetchUsage } });
+    const { accounts, store } = a;
+    const { id, dir } = kind === '本机' ? { id: DEFAULT_ID, dir: base } : addAccount(a, 'acct-one', 'Shared');
+    const db = store.accountDb;
+    const key = { family: 'claude' as const, id };
+    const row = () => db.get(key)!;
+    const current = () => accounts.currentUsageGeneration(id);
+    const observe = () => accounts.observeStatus(id, row().generation, new AbortController().signal);
+    if (kind === '本机') {
+      expect(current()).toBeUndefined();
+      await observe();
+    }
+    const generation = row().generation;
+    db.write([{ op: 'observe', key, generation, value: {
+      at: ++at, quota: { kind: 'claude', info: { at, limits: [{ kind: 'session', severity: 'normal', percent: 41, resetsAt: null }] } },
+    } }]);
+    const before = row();
+    expect(before.observation?.quota.value).toMatchObject({ info: { limits: [{ percent: 41 }] } });
+    const revision = db.revision;
+    const meta = path.join(dir, '.claude.json');
+    const stamp = new Date(1700000000000);
+    const writeIdentity = (accountUuid: string) => {
+      writeJson(meta, { oauthAccount: { accountUuid, emailAddress: 'Shared@x.test' } });
+      fs.utimesSync(meta, stamp, stamp);
+    };
+    setActiveConfigDir(path.join(tmp, 'unrelated'));
+    const writes = vi.spyOn(db, 'write');
+    const list = vi.spyOn(accounts, 'list');
+    const snapshot = vi.spyOn(db, 'snapshot');
+    const reads = vi.spyOn(fs, 'readFileSync');
+    resolveClaude.mockClear();
+    writeIdentity(' ACCT-ONE ');
+    const original = fs.statSync(meta);
+    expect(current()).toBe(generation);
+    writeIdentity(' ACCT-TWO ');
+    const changed = fs.statSync(meta);
+    expect([changed.size, changed.mtimeMs]).toEqual([original.size, original.mtimeMs]);
+    expect(current()).toBeUndefined();
+    expect(reads.mock.calls.length).toBe(2);
+    expect(reads.mock.calls.every(([file]) => file === meta)).toBe(true);
+    writeJson(meta, { oauthAccount: { displayName: 'Shared' } });
+    expect(current()).toBeUndefined();
+    fs.writeFileSync(meta, '{');
+    expect(current()).toBeUndefined();
+    fs.rmSync(meta);
+    expect(current()).toBeUndefined();
+    writeIdentity('acct-one');
+    reads.mockImplementationOnce(() => { throw new Error('模拟暂时不可读'); });
+    expect(current()).toBeUndefined();
+    expect(current()).toBe(generation);
+    expect(reads.mock.calls.every(([file]) => file === meta)).toBe(true);
+    expect(writes).not.toHaveBeenCalled();
+    expect(db.revision).toBe(revision);
+    expect(row()).toEqual(before);
+    expect(list).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(resolveClaude).not.toHaveBeenCalled();
+    expect(fetchUsage).not.toHaveBeenCalled();
+    writeIdentity('acct-two');
+    expect(current()).toBeUndefined();
+    expect(await observe()).toBe(true);
+    expect(current()).toBe(generation + 1);
+    expect(row().observation?.quota.value).toBeNull();
+    writeIdentity('acct-one');
+    expect(current()).toBeUndefined();
+  });
+
+  it('额度代次拒绝未登记、登录中、清理锁、停用、移除和已关闭的账号', async () => {
+    const a = makeAccounts();
+    const { accounts, store } = a;
+    const { id } = addAccount(a, 'tracked', 'Tracked');
+    const current = () => accounts.currentUsageGeneration(id);
+    const db = store.accountDb;
+    const generation = current();
+    expect(generation).toBe(1);
+    expect(accounts.currentUsageGeneration('missing')).toBeUndefined();
+    const login = accounts.startLogin({ accountId: id });
+    expect(current()).toBeUndefined();
+    accounts.cancelLogin(login.loginId);
+    expect(current()).toBe(generation);
+    // 只在持有互斥时检查，拒绝取得清理租约，不执行任何清理。
+    const blocked = vi.fn(() => { expect(current()).toBeUndefined(); return null; });
+    const unexpected = () => { throw new Error('不应进入清理'); };
+    await expect(purgeAccount({ family: 'claude', id, confirm: 'purge' }, {
+      db, tryAcquire: blocked, read: unexpected, inspect: unexpected, completeAndReserveId: unexpected,
+    })).rejects.toThrow('该账号仍被占用');
+    expect(blocked).toHaveBeenCalledOnce();
+    expect(current()).toBe(generation);
+    store.setAccountDisabled('claude', id, true);
+    expect(current()).toBeUndefined();
+    store.setAccountDisabled('claude', id, false);
+    expect(current()).toBe(3);
+    await accounts.remove(id);
+    expect(current()).toBeUndefined();
+    const other = addAccount(a, 'other', 'Other');
+    expect(accounts.currentUsageGeneration(other.id)).toBe(1);
+    accounts.dispose();
+    expect(accounts.currentUsageGeneration(other.id)).toBeUndefined();
+  });
+
+  it('额度代次按 API、Kiro、CodeBuddy 原类型保护，不读取私有文件或采集订阅', async () => {
+    const fetchUsage = vi.fn(async () => null);
+    let loggingIn: string | undefined;
+    const { accounts, store } = makeAccounts({ extraDeps: {
+      codebuddyBaseUrl: () => 'http://127.0.0.1:1/mock', kiroLoggingIn: id => id === loggingIn, fetchUsage,
+    } });
+    const api = await accounts.saveApi({ baseUrl: '', apiKey: 'mock' });
+    const buddy = await accounts.addCodeBuddyMain(seedBuddy(store), 'Buddy', 'mock', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const kiro = accounts.allocateKiroDir();
+    writeApiConfig(kiro.dir, { baseUrl: '', apiKey: 'mock', authType: 'apiKey',
+      kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    const db = store.accountDb;
+    const reads = vi.spyOn(fs, 'readFileSync');
+    const revision = db.revision;
+    for (const id of [api, buddy, kiro.id]) {
+      const row = db.get({ family: 'claude', id })!;
+      expect(accounts.currentUsageGeneration(id)).toBe(row.generation);
+    }
+    loggingIn = kiro.id;
+    expect(accounts.currentUsageGeneration(kiro.id)).toBeUndefined();
+    expect(db.revision).toBe(revision);
+    expect(reads).not.toHaveBeenCalled();
+    expect(fetchUsage).not.toHaveBeenCalled();
+    store.setAccountDisabled('claude', api, true);
+    expect(accounts.currentUsageGeneration(api)).toBeUndefined();
+    await store.idle();
+    store.closeAccounts();
+    expect(accounts.currentUsageGeneration(buddy)).toBeUndefined();
+  });
+
+  it('本机只有邮箱证据时按规范化哈希识别，改显示名和短暂失读不换代', async () => {
+    let now = 10;
+    loginFiles(base, 'unused', 'Seed');
+    const meta = path.join(base, '.claude.json');
+    const write = (email: string, displayName: string) => writeJson(meta, { oauthAccount: { email, displayName } });
+    write('Sample@example.test', 'First');
+    const { accounts, store } = makeAccounts({ extraDeps: { now: () => ++now } });
+    const row = () => store.accountDb.get({ family: 'claude', id: DEFAULT_ID })!;
+    const observe = () => accounts.observeStatus(DEFAULT_ID, row().generation, new AbortController().signal);
+    await observe();
+    const initial = row();
+    expect(initial.identityHash).toMatch(/^[0-9a-f]{64}$/);
+    writeJson(meta, { oauthAccount: { emailAddress: ' SAMPLE@example.test ' } });
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBe(initial.generation);
+    write(' sample@example.test ', 'Renamed');
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBe(initial.generation);
+    await observe();
+    expect(row().generation).toBe(initial.generation);
+    expect(row().observation?.name).toBe('Renamed');
+    const before = row();
+    fs.rmSync(meta);
+    expect(await observe()).toBe(false);
+    expect(row()).toEqual(before);
+    write('other@example.test', 'Renamed');
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBeUndefined();
+    await observe();
+    expect(row().generation).toBe(initial.generation + 1);
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBe(initial.generation + 1);
+    expect(JSON.stringify(row())).not.toContain('@example.test');
+  });
+
+  it('非默认订阅外部换号和重登各只换一代，未知身份保持，旧资料和额度不复用', async () => {
+    let at = 1000;
+    const a = makeAccounts({ extraDeps: { now: () => ++at } });
+    const { accounts, store } = a;
+    const { id, dir } = addAccount(a, 'initial-uuid', 'Shared');
+    const key = { family: 'claude' as const, id };
+    const db = store.accountDb;
+    const row = () => db.get(key)!;
+    const observe = (generation = row().generation) => accounts.observeStatus(id, generation, new AbortController().signal);
+    const initial = row();
+    expect(initial.generation).toBe(1);
+    expect(initial.identityHash).toMatch(/^[a-f0-9]{64}$/);
+    fs.rmSync(path.join(dir, '.credentials.json'));
+    expect(await observe()).toBe(false);
+    expect(row()).toEqual(initial);
+    writeJson(path.join(dir, '.claude.json'), { oauthAccount: { displayName: 'Unknown' } });
+    expect(await observe()).toBe(false);
+    expect(row()).toEqual(initial);
+    loginFiles(dir, 'initial-uuid', 'Shared');
+    db.write([{ op: 'observe', key, generation: 1, value: {
+      at: ++at, nickname: 'old-profile', login: { status: 'loggedIn', lastLoginAt: at },
+      quota: { kind: 'claude', info: { at, limits: [{ kind: 'session', severity: 'normal', percent: 10, resetsAt: null }] } },
+      lastTest: { ok: true, model: 'old-model', at, ms: 1 },
+    } }]);
+    await observe();
+    expect(row().generation).toBe(1);
+    expect(row().observation?.quota.value).toBeTruthy();
+    const same = row();
+    writeJson(path.join(dir, '.claude.json'), { oauthAccount: { displayName: 'Unknown' } });
+    expect(await observe()).toBe(false);
+    expect(row()).toEqual(same);
+    loginFiles(dir, 'external-uuid', 'Shared');
+    const revision = db.revision;
+    expect(await observe()).toBe(true);
+    expect(db.revision).toBe(revision + 1);
+    const changed = row();
+    expect(changed.generation).toBe(2);
+    expect(changed.identityHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(changed.identityHash).not.toBe(initial.identityHash);
+    expect(changed.observation).toMatchObject({ name: 'Shared', login: { status: 'loggedIn', lastLoginAt: null },
+      quota: { value: null, checkedAt: null } });
+    expect(changed.observation?.nickname).toBeUndefined();
+    expect(changed.observation?.lastTest).toBeUndefined();
+    expect(await observe(1)).toBe(false);
+    expect(row()).toEqual(changed);
+    for (const uuid of ['external-uuid', 'initial-uuid']) {
+      const before = row();
+      const login = accounts.startLogin({ accountId: id });
+      loginFiles(dir, uuid, 'Shared');
+      const revision = db.revision;
+      a.proc().exit(0);
+      expect(accounts.getLogin(login.loginId).status).toBe('done');
+      expect(db.revision).toBe(revision + 1);
+      expect(row().generation).toBe(before.generation + 1);
+      expect(row().identityHash).toBe(uuid === 'external-uuid' ? changed.identityHash : initial.identityHash);
+      expect(row().observation?.login.lastLoginAt).toBe(at);
+      expect(JSON.stringify(row())).not.toMatch(/-uuid|@x\.test/);
+    }
+  });
+
+  it('本机换号、退出仅各换一代，隔离旧额度、资料和迟到采集，不推断登录时间', async () => {
+    let at = 1000;
+    loginFiles(base, 'local-one', 'One');
+    const { accounts, store } = makeAccounts({ extraDeps: { now: () => ++at } });
+    const db = store.accountDb;
+    const key = { family: 'claude' as const, id: DEFAULT_ID };
+    const row = () => db.get(key)!;
+    const observe = (generation = row().generation) => accounts.observeStatus(DEFAULT_ID, generation, new AbortController().signal);
+    const initial = row().generation;
+    expect(await observe()).toBe(true);
+    const generation = row().generation;
+    expect(generation).toBe(initial + 1);
+    const firstHash = row().identityHash;
+    expect(firstHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(row())).not.toContain('local-one');
+    db.write([{ op: 'observe', key, generation, value: {
+      at: ++at, login: { status: 'loggedIn', lastLoginAt: at }, nickname: 'old-profile',
+      quota: { kind: 'claude', info: { at, limits: [{ kind: 'session', severity: 'normal', percent: 10, resetsAt: null }] } },
+      lastTest: { ok: true, model: 'old-model', at, ms: 1 },
+    } }]);
+    const cred = path.join(base, '.credentials.json');
+    writeJson(cred, { claudeAiOauth: { accessToken: 'renewing', expiresAt: 1 } });
+    await observe();
+    expect(row().generation).toBe(generation);
+    expect(row().observation?.quota.value).toBeTruthy();
+    expect(row().observation?.login.lastLoginAt).toBeTruthy();
+    const unchanged = row();
+    fs.writeFileSync(cred, '{');
+    expect(await observe()).toBe(false);
+    expect(row()).toEqual(unchanged);
+    loginFiles(base, 'local-two', 'Two');
+    expect(await observe()).toBe(true);
+    expect(row().generation).toBe(generation + 1);
+    expect(row().identityHash).not.toBe(firstHash);
+    expect(row().observation).toMatchObject({ name: 'Two', login: { status: 'loggedIn', lastLoginAt: null },
+      quota: { value: null, checkedAt: null } });
+    expect(row().observation?.nickname).toBeUndefined();
+    expect(row().observation?.lastTest).toBeUndefined();
+    expect(await observe(generation)).toBe(false);
+    fs.rmSync(cred);
+    fs.rmSync(path.join(base, '.claude.json'));
+    await observe();
+    await observe();
+    expect(row().generation).toBe(generation + 2);
+    expect(row().identityHash).toBeUndefined();
+    expect(row().observation?.login.status).toBe('loggedOut');
+  });
+
+  it('隐藏的本机仅凭可信身份变化解除隐藏，原子写入新身份和新代登录', async () => {
+    loginFiles(base, 'local-hidden', 'First');
+    const { accounts, store } = makeAccounts();
+    const row = () => store.accountDb.get({ family: 'claude', id: DEFAULT_ID })!;
+    const observe = () => accounts.observeStatus(DEFAULT_ID, row().generation, new AbortController().signal);
+    await observe();
+    await accounts.remove(DEFAULT_ID);
+    const hidden = row();
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBeUndefined();
+    expect(await observe()).toBe(false);
+    const meta = path.join(base, '.claude.json');
+    fs.writeFileSync(meta, '{');
+    expect(await observe()).toBe(false);
+    writeJson(meta, { oauthAccount: { displayName: 'Label' } });
+    expect(await observe()).toBe(false);
+    expect(accounts.has(DEFAULT_ID)).toBe(false);
+    expect(row()).toEqual(hidden);
+    loginFiles(base, 'local-after', 'After');
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBeUndefined();
+    const rev = store.accountDb.revision;
+    expect(await observe()).toBe(true);
+    expect(store.accountDb.revision).toBe(rev + 1);
+    expect(row().generation).toBe(hidden.generation + 1);
+    expect(accounts.currentUsageGeneration(DEFAULT_ID)).toBe(hidden.generation + 1);
+    expect(row().hiddenIdentity).toBeUndefined();
+    expect(row().identityHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(row().identityHash).not.toBe(hidden.identityHash);
+    expect(row().observation?.name).toBe('After');
+    await observe();
+    expect(row().generation).toBe(hidden.generation + 1);
+  });
+
   it('移除 default：不碰本机凭据，记入 hiddenLocalAccounts；token 刷新不复现，本机换号后自动重现；移除当前账号自动回落', async () => {
     loginFiles(base, 'u-local-1', 'Local1');
     const credPath = path.join(base, '.credentials.json');
@@ -1031,14 +2898,15 @@ describe('Accounts', () => {
     // 本机凭据完好无损
     expect(fs.existsSync(credPath)).toBe(true);
     expect(fs.existsSync(metaPath)).toBe(true);
-    expect(store.getHiddenLocalAccount('claude')).toBe('uuid:u-local-1');
+    expect(store.getHiddenLocalAccount('claude')).toMatch(/^uuidHash:[0-9a-f]{64}$/);
+    expect(store.getHiddenLocalAccount('claude')).not.toContain('u-local-1');
     // 列表中不再出现 default，且 active 自动回落到 w1
     expect(accounts.list().list.map((x) => [x.id, x.active])).toEqual([[w1.id, true]]);
     expect(accounts.activeId()).toBe(w1.id);
     expect(accounts.has(DEFAULT_ID)).toBe(false);
-    // 绑定到 default 的会话标 accountMissing=true，resolve 回落 w1
+    // 绑定到 default 的会话标 accountMissing=true，禁止回落
     expect(accounts.sessionAccountState('s-def')).toEqual({ id: DEFAULT_ID, missing: true });
-    expect(accounts.resolve('s-def').id).toBe(w1.id);
+    expect(() => accounts.resolve('s-def')).toThrow(/重新选择/);
 
     // 同一账号 token 刷新不能导致重新出现
     writeJson(credPath, { claudeAiOauth: { accessToken: 'tok-refreshed-2', refreshToken: 'ref-2', subscriptionType: 'pro' } });
@@ -1050,12 +2918,12 @@ describe('Accounts', () => {
     expect(accounts.has(DEFAULT_ID)).toBe(true);
   });
 
-  it('移除运行中账号：不带 force 409；带 force:true 先停会话与委派再移除，并切换 active', async () => {
+  it('移除运行中账号：旧 force 不能绕过占用保护，空闲后只登记墓碑并切换 active', async () => {
     loginFiles(base, 'u-default', 'Main');
     const running: Record<string, number> = {};
     const stoppedDelegate: string[] = [];
     const stoppedMain: string[] = [];
-    const store = new StateStore(path.join(tmp, 'state-force.json'));
+    const store = openStore(path.join(tmp, 'state-force.json'));
     const accounts = new Accounts({
       store,
       running: (id) => (id ? running[id] ?? 0 : 0),
@@ -1072,18 +2940,22 @@ describe('Accounts', () => {
       },
       onChanged: () => {},
     });
+    instances.push(accounts);
     const dirW1 = path.join(root, 'w1force01');
     fs.mkdirSync(dirW1, { recursive: true });
     loginFiles(dirW1, 'u-w1', 'Work1');
-    store.state.accounts.list.push({ id: 'w1force01', label: 'Work1', dir: dirW1, createdAt: 100 });
+    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'w1force01', label: 'Work1', dir: dirW1, createdAt: 100 } }]);
     accounts.setDefaultAccount('w1force01');
     running['w1force01'] = 2;
 
     await expect(accounts.remove('w1force01')).rejects.toMatchObject({ status: 409 });
-    await accounts.remove('w1force01', { force: true });
-
-    expect(stoppedDelegate).toEqual(['w1force01']);
-    expect(stoppedMain).toEqual(['w1force01']);
+    await expect(accounts.remove('w1force01', { force: true })).rejects.toMatchObject({ status: 409 });
+    expect(stoppedDelegate).toEqual([]);
+    expect(stoppedMain).toEqual([]);
+    expect(accounts.activeId()).toBe('w1force01');
+    running['w1force01'] = 0;
+    await accounts.remove('w1force01');
+    expect(fs.existsSync(dirW1)).toBe(true);
     expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID]);
     expect(accounts.activeId()).toBe(DEFAULT_ID);
   });

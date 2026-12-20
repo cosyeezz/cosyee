@@ -960,7 +960,7 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
   overflow-wrap: anywhere;
 }
 .cz-acctq__pct { text-align: right; white-space: nowrap; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
-.cz-acctq__line.is-warning > .cz-acctq__pct { color: var(--warn); }
+.cz-acctq__line.is-warning > .cz-acctq__pct { color: var(--acct-warn-text, var(--warn)); }
 .cz-acctq__line.is-critical > .cz-acctq__pct { color: var(--danger); }
 .cz-acctq__line.is-normal > .cz-acctq__pct { color: var(--text); }
 /* 百分比前的口径小字「剩余 / 已用」：不跟随告警色 */
@@ -1083,6 +1083,8 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 .cz-qb-head__title { font-size: var(--fs-sm); font-weight: 600; }
 .cz-qb-head__time { flex: 1; min-width: 0; color: var(--text-3); font-size: var(--fs-2xs); font-variant-numeric: tabular-nums; }
 .cz-qb-refresh { color: var(--text-3); }
+.cz-acct-menu .cz-qb-refresh { min-width: var(--ctl-md); min-height: var(--ctl-md); color: var(--text-2); }
+.cz-acct-menu .cz-qb-head { padding-block: 2px 4px; }
 .cz-qb-refresh.is-spinning > svg { animation: cz-qb-spin .9s linear infinite; }
 @keyframes cz-qb-spin { to { transform: rotate(360deg); } }
 
@@ -1115,6 +1117,10 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
   outline: none;
   cursor: default;
 }
+/* 屏外行保留键盘和悬浮目标；初次按内容区预留，实测后复用高度，不重复计算上下内边距。 */
+.cz-acct-menu .cz-qb-row { content-visibility: auto; contain-intrinsic-block-size: auto 34px; }
+.cz-acct-menu .cz-qb-row.has-lines { contain-intrinsic-block-size: auto 42px; }
+.cz-acct-menu .cz-qb-row.has-lines:has(.cz-qb-line + .cz-qb-line) { contain-intrinsic-block-size: auto 63px; }
 /* 悬停聚光：跟着指针的一团柔光 */
 .cz-qb-row::before,
 .cz-qb-foot::before {
@@ -1135,6 +1141,11 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 .cz-qb-row__main { flex: 1 1 auto; min-width: 0; }
 .cz-qb-row__top { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; }
 .cz-qb-name { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.cz-acct-menu .cz-qb-name { flex: 1 1 auto; }
+@media (max-width: 599px) {
+  .cz-acct-menu .cz-qb-row { padding-left: 6px; padding-right: 6px; }
+  .cz-acct-menu .cz-qb-row__top { gap: 2px; }
+}
 .cz-qb-row__meter { display: flex; align-items: center; gap: var(--sp-2); height: 14px; }
 
 /* 套餐：紧随名字的小标签，淡描边，不抢名字 */
@@ -1201,7 +1212,7 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
   color: var(--text);
 }
 .cz-qb-pct small { margin-left: 1px; font-size: var(--fs-2xs); letter-spacing: 0; font-weight: 500; color: var(--text-3); }
-.cz-qb-pct[data-tone="warn"] { color: var(--warn); }
+.cz-qb-pct[data-tone="warn"] { color: var(--acct-warn-text, var(--warn)); }
 .cz-qb-pct[data-tone="danger"] { color: var(--danger); }
 .cz-qb-pct.is-fail { color: var(--text-3); font-weight: 500; }
 .cz-qb-pct.is-money { width: 64px; font-size: var(--fs-lg); letter-spacing: -.01em; }
@@ -1243,8 +1254,9 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 .cz-qb-foot__state { flex: none; display: inline-flex; align-items: center; gap: 6px; font-style: normal; font-size: var(--fs-xs); color: var(--text-3); }
 :root[data-input="keyboard"] .cz-qb-foot:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--border-strong); }
 
-/* 浅色下琥珀色对比度不足，文字往正文色压一点（细条保持原色） */
-:root[data-theme="light"] .cz-qb-pct[data-tone="warn"] { color: color-mix(in srgb, var(--warn) 72%, var(--text)); }
+/* 只加强账号区警告文字在玻璃底和选中行上的对比，细条仍用原色。 */
+:is(.cz-acct-menu, .cz-am, .cz-acard) { --acct-warn-text: color-mix(in srgb, var(--warn) 85%, var(--text)); }
+:root[data-theme="light"] :is(.cz-acct-menu, .cz-am, .cz-acard) { --acct-warn-text: color-mix(in srgb, var(--warn) 60%, var(--text)); }
 /* 红色 0% 已经说明用完，不再重复「已用完」标签（由数据层过滤，这里兜底） */
 .cz-qb-row .cz-qb-issue:is(.is-used-up) { display: none; }
 

@@ -10,6 +10,9 @@ import type { TranslateState } from './translate.ts';
 import type { VaultChangedEvent, VaultLockEvent } from './vault.ts';
 import type { MailDigestEvent, MailNotice } from './mail.ts';
 import type { KeepLoginItem } from './keepLogin.ts';
+import type { AccountDeltaMessage } from './accountSnapshot.ts';
+export * from './accountSnapshot.ts';
+export { makeSubagentAccountPatch, applySubagentAccountPatch } from './subagentAccountPatch.ts';
 
 // ───────────── 基础数据 ─────────────
 
@@ -573,6 +576,8 @@ export interface SubagentState {
   sessionStale?: boolean;
   /** 委派路线可选的账号（只含能用的） */
   accounts: SubagentAccountOption[];
+  /** 当前服务进程的委派账号选项序号，从 0 起；重连后以 GET 重建，不是账号快照或配置版本。 */
+  accountOptionsRevision?: number;
   /** 各账号类型当前生效的默认委派账号 id（显式设置或列表第一个可用账号）；该类型无可用账号时省略 */
   defaultAccounts?: Partial<Record<DelegateAccountGroup, string>>;
   /** 自己的路线不可用、改用默认路线的代理类型 → 原因；没有为空对象 */
@@ -590,6 +595,19 @@ export interface SubagentState {
   disabledAgents?: string[];
   /** 上次探测启动成本之后 CLI 版本变了的委派后端（面板提醒运行探测 skill）；没有时不带 */
   probeStale?: DelegateProbeStale[];
+}
+
+export type SubagentAccountView = Pick<SubagentState,
+  'accounts' | 'defaultAccounts' | 'routeFallbacks' | 'routeStatus'>;
+
+/** 按 (group, id) 定位。先移出删除和更新的行，再按最终下标放入 upserts，其余行保持相对顺序。 */
+export interface SubagentAccountPatch {
+  baseRevision: number;
+  revision: number;
+  upserts: Array<{ index: number; account: SubagentAccountOption }>;
+  removals: Array<Pick<SubagentAccountOption, 'group' | 'id'>>;
+  /** 出现时完整替换路线展示字段，省略的可选字段一并清除。 */
+  routes?: Omit<SubagentAccountView, 'accounts'>;
 }
 
 /** 委派后端 CLI 版本与上次探测时不同 */
@@ -679,6 +697,9 @@ export interface AccountKiroInfo {
   error: string | null;
   /** 该账号凭据在 kiro.rs 里的状态（服务没在跑或还没读到 = unknown） */
   credential: KiroCredentialState;
+  /** 仅 credential 为 unknown 时展示同一账号、代次、代理运行周期和已核实原目录的上次确认值。
+   * at 为原确认时间（毫秒），不据余额、安装或登录推断。代理停止、账号失效、移除或来源不明时省略。 */
+  lastCredential?: { state: Exclude<KiroCredentialState, 'unknown'>; at: number };
   /** credential 为 disabled 时 kiro.rs 给的原因 */
   credentialReason?: string | null;
   /** 模型映射：默认从服务 /v1/models 自动拉取生成；还没拉到 = 没有，菜单用 CLI 内置别名 */
@@ -1377,6 +1398,11 @@ export interface KiroStatus {
   imports: { kiroIde: boolean; kiroCli: boolean };
   login: AccountLogin | null;
 }
+
+/** GET /api/kiro?loginOnly=1：仅供明确打开登录弹窗；有待续接任务时只返回登录进度。 */
+export type KiroLoginStatus =
+  | { login: NonNullable<KiroStatus['login']> }
+  | { login: null; enabled: boolean; imports: KiroStatus['imports']; installed: boolean; job: 'running' | 'failed' | null };
 
 /** 添加 / 重新登录账号的进度 */
 export interface AccountLogin {
@@ -3482,6 +3508,7 @@ export type ServerMsg =
   | { t: 'drain.state'; state: DrainStateView }
   /** 账号变了。reload = true：前端整页刷新（已不再发出，保留兼容）；false：只重取账号列表 / 会话列表 / 额度 */
   | { t: 'account.changed'; reload: boolean }
+  | AccountDeltaMessage
   /** Antigravity 账号列表 / 当前账号 / 登录状态变了：前端重取列表，并丢掉缓存的委派模型列表 */
   | { t: 'agy.changed' }
   | { t: 'codex.changed' }
@@ -3492,8 +3519,8 @@ export type ServerMsg =
   | { t: 'pi.changed' }
   /** Kiro CLI 组件装上 / 卸载 / 升级，或 Kiro 账号的子代理可用性变了 */
   | { t: 'kirocli.changed' }
-  /** 子代理配置或可用性变了（任一窗口改了设置、开关了代理类型、后端装上 / 卸载 / 登录状态变化）：前端重新 GET /api/subagents */
-  | { t: 'subagents.changed' }
+  /** 委派账号选项增量；未带补丁时仍重新 GET /api/subagents 获取配置和可用性。 */
+  | { t: 'subagents.changed'; accountPatch?: SubagentAccountPatch }
   /** 选中翻译的设置或待命进程状态变了（见 TranslateState） */
   | { t: 'translate.state'; state: TranslateState }
   /** 2FA 条目 / 分组 / 标签 / 同步状态变化：前端重新 GET /api/2fa/data */
@@ -3532,8 +3559,9 @@ export type ServerMsg =
   | { t: 'mail.digest'; digest: MailDigestEvent }
   /** 内置浏览器登录态掉线提醒（同一次掉线只推一次） */
   | { t: 'browser.login'; item: KeepLoginItem }
+  /** accountRevision 仅在每次连接的首帧提示账号版本，旧客户端可忽略；普通状态广播不带。 */
+  | { t: 'proxy.state'; readiness: import('./proxy.ts').ProxyReadiness; accountRevision?: number }
   /** 代理泄露监控提醒，count 为本次新增事件数。 */
-  | { t: 'proxy.state'; readiness: import('./proxy.ts').ProxyReadiness }
   | { t: 'proxy.leaks'; count: number }
   /** 内置浏览器登录态保持条目或检查结果变化，前端静默刷新 */
   | { t: 'browser.login.changed' }

@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_AUXILIARY_MODELS_CONFIG, type SubagentRoute, type TranslateEvent } from '@cosyee/shared';
 import { QuotaMemory } from './delegate/quota.js';
 import { pickAccount, TranslateEngine, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunner } from './translate/engine.js';
 import { AcpTranslatePools } from './translate/acpRunner.js';
+import { createCodexRunner } from './translate/codexRunner.js';
 import { TranslateService } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
 
@@ -232,6 +233,84 @@ describe('翻译额度用尽换号（服务）', () => {
 
 // ---- ACP 运行器：预热探测没结束前不发 prompt（换号后新待命被立刻拿来重试时，并发会话会吞掉结果） ----
 describe('ACP 翻译运行器等预热', () => {
+  it.each([undefined, 0, -1, 1.5])('无有效代次 %s 时两种待命对象均不建进程', generation => {
+    const candidates = () => ['same'];
+    const executionGeneration = () => generation;
+    const cwd = vi.fn(() => os.tmpdir());
+    const pools = new AcpTranslatePools({
+      bin: () => 'codebuddy', candidates, cwd, executionGeneration, accountFor: (_, id) => ({ id, dir: null }),
+    });
+    const prewarm = vi.fn();
+    const run = vi.fn();
+    try {
+      expect(() => pools.create(ROUTE)).toThrow('账号已失效');
+      expect(() => createCodexRunner({
+        backend: () => ({ prewarm, run }), candidates, executionGeneration, cwd,
+      }, { backend: 'codex', group: 'codex', model: null, effort: null })).toThrow('账号已失效');
+      expect(cwd).not.toHaveBeenCalled();
+      expect(prewarm).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    } finally { pools.dispose(); }
+  });
+
+  it('dropIdle 只退场指定族和账号的失效待命对象，旧引用不重新预热', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-standby-'));
+    tmpDirs.push(dir);
+    let generation = 5;
+    const release = vi.fn();
+    const run = vi.fn();
+    const prewarm = vi.fn();
+    const made: TranslateRunner[] = [];
+    const engine = new TranslateEngine({
+      factory: { create(route) {
+        const runner = createCodexRunner({
+          backend: () => ({ hold: () => release, prewarm, run }), candidates: () => ['same'],
+          executionGeneration: () => generation, cwd: () => dir,
+        }, route);
+        made.push(runner);
+        return runner;
+      } },
+      log: () => {},
+    });
+    try {
+      engine.applyConfig({ route: { backend: 'codex', group: 'codex', model: null, effort: null }, warm: true, target: 'zh', alt: 'en' });
+      const old = made[0]!;
+      await old.ready;
+      expect(old).toMatchObject({ accountId: 'same', accountFamily: 'codex', accountGeneration: 5 });
+      expect(prewarm).toHaveBeenCalledWith(dir, 'same', 5);
+      engine.dropIdle({ family: 'codex', id: 'same' });
+      generation++;
+      engine.dropIdle({ family: 'agy', id: 'same' });
+      engine.dropIdle({ family: 'codex', id: 'other' });
+      expect(release).not.toHaveBeenCalled();
+      engine.dropIdle({ family: 'codex', id: 'same' });
+      engine.dropIdle({ family: 'codex', id: 'same' });
+      expect(release).toHaveBeenCalledOnce();
+      await expect(old.run({ text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn() })).rejects.toThrow('账号已失效');
+      expect(made).toHaveLength(1);
+      expect(prewarm).toHaveBeenCalledOnce();
+      expect(run).not.toHaveBeenCalled();
+    } finally { engine.dispose(); }
+  });
+
+  it('retire 只通知指定后端，未使用过的后端不建池', () => {
+    const pools = new AcpTranslatePools({
+      bin: () => null, candidates: () => [], accountFor: () => null, cwd: () => os.tmpdir(),
+    });
+    try {
+      const agy = vi.spyOn(pools.pool('agy'), 'retireAll');
+      const dsh = vi.spyOn(pools.pool('dsh'), 'retireAll');
+      const create = vi.spyOn(pools, 'pool');
+      pools.retire('codebuddy');
+      pools.retire('agy');
+      expect(create).not.toHaveBeenCalled();
+      expect(agy).toHaveBeenCalledOnce();
+      expect(dsh).not.toHaveBeenCalled();
+    } finally {
+      pools.dispose();
+    }
+  });
+
   function fakePools(models: () => Promise<unknown>) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tsw-'));
     tmpDirs.push(dir);

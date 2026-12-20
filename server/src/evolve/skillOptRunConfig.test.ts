@@ -9,8 +9,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
 import { buildClaudeTranslateArgs, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { StateStore } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import { createClaudeOneShot } from './triggerEval.js';
 
+const stores = new TestStores();
 const temps: string[] = [];
 function mkTmp(prefix = 'cosyee-skillopt-run-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -18,7 +20,8 @@ function mkTmp(prefix = 'cosyee-skillopt-run-'): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await stores.close();
   while (temps.length) {
     fs.rmSync(temps.pop()!, { recursive: true, force: true });
   }
@@ -104,7 +107,7 @@ describe('HTTP /api/evolve/skill-opt/start 与 /session', () => {
     validateTarget: (id: string) => { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string };
   }) {
     const dir = mkTmp();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const workDir = path.join(dir, 'work');
     fs.mkdirSync(workDir, { recursive: true });
     const deliveredCalls: Record<string, unknown>[] = [];

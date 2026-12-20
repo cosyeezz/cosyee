@@ -22,6 +22,7 @@ import { recordClaudeRateLimitEvent } from './claudeSnapshots.js';
 import { cachePointToRequest, emitLedgerRequest, isObj, posNum, str } from './common.js';
 
 export interface ClaudeSessionCollectorOptions {
+  isCurrentQuota?: () => boolean;
   sessionId: string;
   cwd: string;
   account: string;
@@ -133,7 +134,7 @@ export class ClaudeSessionCollector {
 
       // 1. 额度事件
       if (type === 'rate_limit_event') {
-        recordClaudeRateLimitEvent(raw, this.opts.account, this.opts.accountKind, this.now());
+        recordClaudeRateLimitEvent(raw, this.opts.account, this.opts.accountKind, this.now(), this.opts.isCurrentQuota);
         return;
       }
 

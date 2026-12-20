@@ -23,7 +23,10 @@ import type { CodexAccounts } from './accounts/codex.js';
 import type { PiAccounts } from './accounts/pi.js';
 import type { Accounts } from './accounts/index.js';
 import { codebuddyUsage, dropExpiredWindows, kiroUsage } from './accounts/quotaWindows.js';
-import type { KiroService } from './kiro/index.js';
+import { OBSERVATION_TTL_MS } from './accounts/account-observation.js';
+import type { KiroBalance } from '@cosyee/shared';
+import { KiroService } from './kiro/index.js';
+import { KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED } from './kiro/sanitize.js';
 import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/forward.js';
 import { GATEWAY_PREFIX as CODEBUDDY_GATEWAY_PREFIX, type CodeBuddyGateway } from './codebuddy/gateway.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
@@ -78,6 +81,16 @@ import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, sanitizeAuxiliaryConfig, type StateSto
 import { type ComponentUpdater, componentRoutes } from './components/updater.js';
 import { KeepLoginConflict, type KeepLoginService } from './browser/keepLogin.js';
 import { setAccountMaxRuns } from './accountMaxRunsRoute.js';
+import {
+  familyForGroup, isAccountDeltaChain, isAccountDeltaEnvelope,
+  type AccountFamily, type AccountKey, type AccountLogin, type AccountMutationResult,
+} from '@cosyee/shared';
+import { accountUseCount } from './accounts/account-purge.js';
+import { accountKey, mutateAccount, requireAccount, snapshotRead, type AccountSnapshots } from './accountSnapshotRoute.js';
+import {
+  agyListOutput, agyTestOutput, claudeListOutput, codexListOutput, kiroLoginError, kiroLoginOutput,
+  kiroLoginStatusOutput, kiroStatusOutput, probeOutput, testOutput,
+} from './accountProbeOutput.js';
 import { setQuotaPanelAccount } from './quotaPanelRoute.js';
 import { packAgentRoutes } from './pack/api.js';
 import type { PackManager } from './pack/manager.js';
@@ -113,6 +126,26 @@ import { parseScheduleEnvelope, receiveScheduleEnvelope } from './scheduler/remo
 
 export const BODY_LIMIT = 1024 * 1024;
 
+export interface KiroBalanceSource extends Pick<KiroService, 'balance' | 'cachedBalance'> {
+  currentBalance?(id: string): { value: KiroBalance; fetchedAt: number } | null;
+}
+
+const publicBalanceErrors = new Set([
+  '账号不存在', '默认账号不是 Kiro 账号', '该账号不是 Kiro 账号', '不是 Kiro 账号', '账号状态已变化',
+  '这是旧版的 Kiro 账号，请重新登录', '服务里没有该账号对应的凭据，请重新登录', '登录已失效，请重新登录',
+  KIRO_ENGINE_MISSING, KIRO_SERVICE_STOPPED,
+]);
+
+// 只包住登录来源与投影，不改鉴权、请求校验和增量回执的错误。
+function kiroLoginCall<T>(operation: () => T, fixedError?: string): T {
+  try {
+    return operation();
+  } catch (err) {
+    const status = err instanceof HttpError ? err.status : 500;
+    throw new HttpError(status, fixedError ?? kiroLoginError(err instanceof Error ? err.message : null));
+  }
+}
+
 export interface HttpDeps {
   scheduler?: ScheduleService;
   /** 实际监听端口（listen 之后才知道，所以用函数） */
@@ -131,6 +164,7 @@ export interface HttpDeps {
   account: { get(): Promise<Account | null> };
   /** 多账号；不传则账号相关接口返回 404（旧测试） */
   accounts?: Accounts;
+  accountSnapshots?: AccountSnapshots;
   /** Antigravity（agy）多账号；不传则 agy 账号相关接口返回 404（旧测试） */
   agyAccounts?: AgyAccounts;
   /** Codex 多账号；不传则 codex 账号相关接口返回 404（旧测试） */
@@ -496,12 +530,152 @@ export function createHandler(deps: HttpDeps) {
     }
   };
 
+  function completeDeltas({ revision, delta, deltas }: AccountMutationResult, since: number): AccountMutationResult {
+    // 单帧可跨版本，历史链必须从 since 起逐版连续，不能混用两种回执。
+    if (delta === null && isAccountDeltaChain(deltas, revision, since)) return { revision, delta, deltas };
+    if (deltas === undefined && isAccountDeltaEnvelope(delta) &&
+        delta.baseRevision === since && delta.revision === revision) return { revision, delta };
+    return { revision, delta: null };
+  }
+
+  // 业务成功后才生成回执。投影服务此时可能已停止，不能让客户端重试已提交的写入。
+  function beginAccountMutation(service: AccountSnapshots) {
+    const since = snapshotRead(() => service.revision());
+    if (!Number.isSafeInteger(since) || since < 0) throw new HttpError(503, '账号快照暂不可用');
+    function receipt(): AccountMutationResult {
+      let committed: number | undefined;
+      try {
+        const { revision, delta, deltas } = service.result(since);
+        if (Number.isSafeInteger(revision) && revision >= since) {
+          committed = revision;
+          // 停机时服务仍可能确认提交版本，只有投影仍可用时才发送增量。
+          if (service.revision() === revision) return completeDeltas({ revision, delta, deltas }, since);
+          committed = undefined;
+        }
+      } catch { /* 下方从已提交的库读取版本 */ }
+      try {
+        return { revision: deps.store.accountDb.revision, delta: null };
+      } catch {
+        // 关停也可能已经关闭 SQLite，此时只可使用服务确认过的版本。
+        if (committed !== undefined) return { revision: committed, delta: null };
+        throw new HttpError(503, '账号快照暂不可用');
+      }
+    }
+    return (res: ServerResponse, extra: { value: unknown } | { refreshed?: false }) => {
+      const result = receipt();
+      let body: string;
+      try {
+        body = JSON.stringify({ ...extra, ...result });
+      } catch {
+        // 帧外层合法也可能含无法序列化的嵌套值。写响应头前整批丢弃，保留业务结果。
+        body = JSON.stringify({ ...extra, revision: result.revision, delta: null });
+      }
+      writeJson(res, 200, body);
+    };
+  }
+
+  // 旧客户端保留原响应；整表回执在增量模式只确认成功。
+  function accountReply(res: ServerResponse, method: string, q: URLSearchParams) {
+    if (method !== 'POST' || q.get('accountDelta') !== '1') {
+      return <T>(value: T, listOutput?: (list: T) => T) => sendJson(res, 200, listOutput ? listOutput(value) : value);
+    }
+    const req = res.req as AuthedRequest;
+    if (req.authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+      throw new HttpError(403, '仅允许界面会话访问账号增量');
+    }
+    const service = deps.accountSnapshots;
+    if (!service) throw new HttpError(503, '账号快照暂不可用');
+    const finish = beginAccountMutation(service);
+    return <T>(value: T, listOutput?: (list: T) => T) => {
+      // listReceipt 的 getter 会生成整表，增量回执不能读取它。
+      finish(res, { value: listOutput ? { ok: true } : value });
+    };
+  }
+
+  async function readKiroBalance(kiro: KiroBalanceSource, id: string, mode: 'cached' | 'prefer-cache' | 'refresh') {
+    if (kiro.currentBalance === undefined) {
+      // 生产实例缺少当前余额能力时拒绝读取历史。只有旧兼容依赖走以下分支。
+      if (kiro instanceof KiroService) return null;
+      // 旧依赖没有采集时间。历史值用 0 表示未知，不给它续期。
+      const cached = mode === 'refresh' ? null : kiro.cachedBalance(id);
+      if (cached || mode === 'cached') return cached ? { value: cached, fetchedAt: 0 } : null;
+      return { value: await kiro.balance(id), fetchedAt: Date.now() };
+    }
+    const current = () => {
+      const sample = kiro.currentBalance?.(id);
+      if (!sample) return null;
+      const now = Date.now();
+      const { fetchedAt, value: { resetsAt } } = sample;
+      if (!Number.isSafeInteger(fetchedAt) || fetchedAt <= 0 || fetchedAt > now || now - fetchedAt >= OBSERVATION_TTL_MS) return null;
+      return resetsAt === null || (Number.isSafeInteger(resetsAt) && resetsAt > now) ? sample : null;
+    };
+    if (mode !== 'refresh') {
+      const sample = current();
+      if (sample || mode === 'cached') return sample;
+    }
+    await kiro.balance(id);
+    // 查询期间账号代次或代理轮次可能已变。只认服务再次确认的当前记录及其原时间。
+    return current();
+  }
+
+  function removeId(body: Json) {
+    if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
+    if (body.force !== undefined && body.force !== false) throw new HttpError(400, '不支持强制移除账号');
+    return body.id;
+  }
+
+  // 生效默认值包括未显式指定时的回落。只查投影索引，不能用登录探测或账号列表推算。
+  function accountUsageView(key: AccountKey) {
+    const service = deps.accountSnapshots;
+    if (!service?.accountUsage) throw new HttpError(503, '账号快照暂不可用');
+    return service.accountUsage(key);
+  }
+
+  // 仅「继续登录」使用。登录链接、设备码、交互提示均不进入账号快照或变更帧。
+  function currentAccountLogin(family: AccountFamily): AccountLogin | null {
+    const source = family === 'claude' ? deps.accounts : deps[`${family}Accounts`];
+    if (!source) throw new HttpError(404, '账号不存在');
+    if (!('currentLogin' in source)) throw new HttpError(404, '未找到');
+    try {
+      const login = source.currentLogin();
+      if (!login || (login.status !== 'starting' && login.status !== 'waiting')) return null;
+      const { loginId, status, url, accountId } = login;
+      const result: AccountLogin = { loginId, status, url, accountId, error: null };
+      if (family === 'codex' || family === 'dsh') result.method = login.method;
+      if (family === 'codex' || family === 'pi') result.userCode = login.userCode;
+      if (family === 'pi') {
+        const { prompt } = login;
+        result.provider = login.provider;
+        result.progress = login.progress;
+        result.prompt = prompt && {
+          id: prompt.id, kind: prompt.kind, message: prompt.message, placeholder: prompt.placeholder,
+          options: prompt.options && prompt.options.map(({ id, label, description }) => ({ id, label, description })),
+        };
+      }
+      return result;
+    } catch {
+      throw new HttpError(503, '暂时无法读取登录进度');
+    }
+  }
+
+  function apiAccountInput(body: Json) {
+    const { id, baseUrl, apiKey, authType } = body;
+    if (id != null && (typeof id !== 'string' || !ACCOUNT_ID_RE.test(id) || id === 'default')) {
+      throw new HttpError(400, 'id 不合法');
+    }
+    // 编辑省略时由管理器复用完整原地址。显式空字符串仍表示官方地址。
+    if (typeof baseUrl !== 'string' && !(id != null && baseUrl === undefined)) {
+      throw new HttpError(400, '请提供 Base URL');
+    }
+    return { id, apiKey, authType, ...(baseUrl !== undefined ? { baseUrl } : {}) };
+  }
+
   async function accountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const accounts = deps.accounts;
     if (!accounts) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
     if (method === 'GET' && p === '/api/accounts') {
-      return sendJson(res, 200, accounts.listAsync ? await accounts.listAsync() : accounts.list());
+      return sendJson(res, 200, claudeListOutput(accounts.listAsync ? await accounts.listAsync() : accounts.list()));
     }
     if (method === 'GET' && p === '/api/accounts/quota') {
       // 各账号额度：订阅 = 订阅额度；Kiro = 「本月」；CodeBuddy 主代理账号 = 积分 + 观测额度；普通 API / 未登录 = null；已过重置时间的窗口不返回
@@ -525,15 +699,8 @@ export function createHandler(deps: HttpDeps) {
             if (a.kiro) {
               const kiro = deps.kiro;
               if (!kiro) return [a.id, null];
-              let bal = refresh ? null : kiro.cachedBalance(a.id);
-              if (!bal) {
-                try {
-                  bal = await kiro.balance(a.id);
-                } catch {
-                  bal = refresh ? kiro.cachedBalance(a.id) : null;
-                }
-              }
-              return [a.id, dropExpiredWindows(kiroUsage(bal, now), now)];
+              const sample = await readKiroBalance(kiro, a.id, refresh ? 'refresh' : 'prefer-cache');
+              return [a.id, sample ? dropExpiredWindows(kiroUsage(sample.value, sample.fetchedAt), Date.now()) : null];
             }
             if (a.codebuddy) {
               const e = cbEntry(a.codebuddy.accountId);
@@ -554,12 +721,18 @@ export function createHandler(deps: HttpDeps) {
       if (!id) throw new HttpError(400, '缺少 account');
       return sendJson(res, 200, await accounts.modelMapOptions(id));
     }
+    if (method === 'POST' && p === '/api/accounts/api/models') {
+      const body = await readJson(req);
+      const r = await accounts.modelList(apiAccountInput(body));
+      return sendJson(res, 200, r);
+    }
+    const reply = accountReply(res, method, q);
     if (method === 'POST' && p === '/api/accounts/model-map') {
       const body = await readJson(req);
       if (typeof body.account !== 'string') throw new HttpError(400, '缺少 account');
       if (body.models === undefined) throw new HttpError(400, '缺少 models');
       await accounts.saveModelMap(body.account, body.models);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     // 同类型（相同 tag）API 账号的共享模型映射；POST models = null 清除
     if (method === 'GET' && p === '/api/accounts/group-model-map') {
@@ -569,148 +742,142 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       if (body.models === undefined) throw new HttpError(400, '缺少 models');
       await accounts.saveApiGroupModelMap(body.tag, body.models);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return sendJson(res, 200, accounts.startLogin({ label: body.label, accountId: body.accountId }));
+      return reply(accounts.startLogin({ label: body.label, accountId: body.accountId }));
     }
     if (method === 'GET' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, accounts.getLogin(m[1]!));
     if (method === 'POST' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})\/code$/.exec(p))) {
       const body = await readJson(req);
       accounts.submitCode(m[1]!, body.code);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && (m = /^\/api\/accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       accounts.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/remove') {
       const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await accounts.remove(body.id, { force: body.force === true });
-      return sendJson(res, 200, { ok: true });
+      await accounts.remove(removeId(body));
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/dedupe') {
-      return sendJson(res, 200, await accounts.dedupe());
+      return reply(await accounts.dedupe());
     }
     // 设置 Claude 委派子代理使用的账号（返回最新 AccountList，同时广播 account.changed {reload: false}）
     if (method === 'POST' && p === '/api/accounts/subagent') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, accounts.setSubagentClaude(body.id));
+      return reply(accounts.setSubagentClaude(body.id), claudeListOutput);
     }
     if (method === 'POST' && p === '/api/accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       accounts.setLabel(body.id, body.label);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/api') {
       const body = await readJson(req);
       const id = await accounts.saveApi({
-        id: body.id, label: body.label, baseUrl: body.baseUrl, apiKey: body.apiKey, authType: body.authType, models: body.models, tag: body.tag,
+        ...apiAccountInput(body), label: body.label, models: body.models, tag: body.tag,
       });
-      return sendJson(res, 200, { ok: true, id });
+      return reply({ ok: true, id });
     }
     if (method === 'POST' && p === '/api/accounts/api-tag') {
       const body = await readJson(req);
       if (typeof body.account !== 'string') throw new HttpError(400, '缺少 account');
       accounts.setApiTag(body.account, body.tag);
-      return sendJson(res, 200, { ok: true });
-    }
-    if (method === 'POST' && p === '/api/accounts/api/models') {
-      const body = await readJson(req);
-      const r = await accounts.modelList({ id: body.id, baseUrl: body.baseUrl, apiKey: body.apiKey, authType: body.authType });
-      return sendJson(res, 200, r);
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/accounts/test') {
       const body = await readJson(req);
       const id = typeof body.id === 'string' ? body.id : typeof body.account === 'string' ? body.account : null;
       if (!id) throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, await accounts.testAccount(id));
+      return reply(testOutput(await accounts.testAccount(id)));
     }
     if (method === 'POST' && p === '/api/accounts/reset-probe') {
       const body = await readJson(req);
       const id = typeof body.id === 'string' ? body.id : typeof body.account === 'string' ? body.account : null;
       if (!id) throw new HttpError(400, '缺少 id');
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-      return sendJson(res, 200, accounts.setResetProbe(id, body.enabled));
+      return reply(accounts.setResetProbe(id, body.enabled), claudeListOutput);
     }
     if (method === 'POST' && p === '/api/accounts/reset-probe/run') {
       const body = await readJson(req);
       const id = typeof body.id === 'string' ? body.id : typeof body.account === 'string' ? body.account : null;
       if (!id) throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, accounts.runResetProbe(id));
+      return reply(probeOutput(accounts.runResetProbe(id)));
     }
     throw new HttpError(404, '未找到');
   }
 
-  async function agyAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+  async function agyAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const agy = deps.agyAccounts;
     if (!agy) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
     if (method === 'GET' && p === '/api/agy-accounts') {
       const refresh = new URL(req.url ?? '/', 'http://x').searchParams.get('refresh') === '1';
-      return sendJson(res, 200, agy.list({ refresh }));
+      return sendJson(res, 200, agyListOutput(agy.list({ refresh })));
     }
+    const reply = accountReply(res, method, q);
     if (method === 'POST' && p === '/api/agy-accounts/switch') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       await agy.switchTo(body.id);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/agy-accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return sendJson(res, 200, agy.startLogin({ label: body.label, accountId: body.accountId }));
+      return reply(agy.startLogin({ label: body.label, accountId: body.accountId }));
     }
     if (method === 'GET' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, agy.getLogin(m[1]!));
     if (method === 'POST' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})\/code$/.exec(p))) {
       const body = await readJson(req);
       agy.submitCode(m[1]!, body.code);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && (m = /^\/api\/agy-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       agy.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/agy-accounts/remove') {
       const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await agy.remove(body.id, { force: body.force === true });
-      return sendJson(res, 200, { ok: true });
+      await agy.remove(removeId(body));
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/agy-accounts/dedupe') {
-      return sendJson(res, 200, await agy.dedupe());
+      return reply(await agy.dedupe());
     }
     if (method === 'POST' && p === '/api/agy-accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       agy.setLabel(body.id, body.label);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/agy-accounts/test') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, await agy.testAccount(body.id));
+      return reply(agyTestOutput(await agy.testAccount(body.id)));
     }
     if (method === 'POST' && p === '/api/agy-accounts/reset-probe') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-      return sendJson(res, 200, agy.setResetProbe(body.id, body.enabled));
+      return reply(agy.setResetProbe(body.id, body.enabled), agyListOutput);
     }
     if (method === 'POST' && p === '/api/agy-accounts/reset-probe/run') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, agy.runResetProbe(body.id));
+      return reply(probeOutput(agy.runResetProbe(body.id)));
     }
     throw new HttpError(404, '未找到');
   }
 
-  async function codebuddyAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+  async function codebuddyAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const cb = deps.codebuddyAccounts;
     if (!cb) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
@@ -718,20 +885,21 @@ export function createHandler(deps: HttpDeps) {
       const refresh = new URL(req.url ?? '/', 'http://x').searchParams.get('refresh') === '1';
       return sendJson(res, 200, cb.list({ refresh }));
     }
+    const reply = accountReply(res, method, q);
     if (method === 'POST' && p === '/api/codebuddy-accounts/switch') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       await cb.switchTo(body.id);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/login') {
       const body = await readJson(req);
-      return sendJson(res, 200, await cb.startLogin({ method: body.method, label: body.label, accountId: body.accountId }));
+      return reply(await cb.startLogin({ method: body.method, label: body.label, accountId: body.accountId }));
     }
     if (method === 'GET' && (m = /^\/api\/codebuddy-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, cb.getLogin(m[1]!));
     if (method === 'POST' && (m = /^\/api\/codebuddy-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       cb.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     // 用这个 CodeBuddy 账号生成主代理账号（走本机 /codebuddy 网关），返回主代理账号 id
     if (method === 'POST' && (m = /^\/api\/codebuddy-accounts\/([a-z0-9]{1,32})\/main$/.exec(p))) {
@@ -741,27 +909,26 @@ export function createHandler(deps: HttpDeps) {
       if (!cb.listRaw().some((a) => a.id === id)) throw new HttpError(404, 'CodeBuddy 账号不存在');
       if (cb.loggedIn(id) === false) throw new HttpError(400, '这个 CodeBuddy 账号还没登录');
       const accountId = await accounts.addCodeBuddyMain(id, '', newGatewayKey(), DEFAULT_CODEBUDDY_MODEL_MAP);
-      return sendJson(res, 200, { id: accountId });
+      return reply({ id: accountId });
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/remove') {
       const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await cb.remove(body.id, { force: body.force === true });
-      return sendJson(res, 200, { ok: true });
+      await cb.remove(removeId(body));
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/dedupe') {
-      return sendJson(res, 200, await cb.dedupe());
+      return reply(await cb.dedupe());
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       cb.setLabel(body.id, body.label);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codebuddy-accounts/test') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, await cb.testAccount(body.id));
+      return reply(await cb.testAccount(body.id));
     }
     throw new HttpError(404, '未找到');
   }
@@ -1082,7 +1249,7 @@ export function createHandler(deps: HttpDeps) {
     }
   }
 
-  async function dshAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+  async function dshAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const cb = deps.dshAccounts;
     if (!cb) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
@@ -1090,40 +1257,40 @@ export function createHandler(deps: HttpDeps) {
       const refresh = new URL(req.url ?? '/', 'http://x').searchParams.get('refresh') === '1';
       return sendJson(res, 200, cb.list({ refresh }));
     }
+    const reply = accountReply(res, method, q);
     if (method === 'POST' && p === '/api/dsh-accounts/switch') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       await cb.switchTo(body.id);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/dsh-accounts/login') {
       const body = await readJson(req);
-      return sendJson(res, 200, await cb.startLogin({ method: body.method, label: body.label, accountId: body.accountId, apiKey: body.apiKey, baseUrl: body.baseUrl }));
+      return reply(await cb.startLogin({ method: body.method, label: body.label, accountId: body.accountId, apiKey: body.apiKey, baseUrl: body.baseUrl }));
     }
     if (method === 'GET' && (m = /^\/api\/dsh-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) return sendJson(res, 200, cb.getLogin(m[1]!));
     if (method === 'POST' && (m = /^\/api\/dsh-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       cb.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/dsh-accounts/remove') {
       const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await cb.remove(body.id, { force: body.force === true });
-      return sendJson(res, 200, { ok: true });
+      await cb.remove(removeId(body));
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/dsh-accounts/dedupe') {
-      return sendJson(res, 200, await cb.dedupe());
+      return reply(await cb.dedupe());
     }
     if (method === 'POST' && p === '/api/dsh-accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       cb.setLabel(body.id, body.label);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/dsh-accounts/test') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, await cb.testAccount(body.id));
+      return reply(await cb.testAccount(body.id));
     }
     throw new HttpError(404, '未找到');
   }
@@ -1133,93 +1300,86 @@ export function createHandler(deps: HttpDeps) {
     if (!codex) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
     if (method === 'GET' && p === '/api/codex-accounts') {
-      return sendJson(res, 200, codex.list({ refresh: q.get('refresh') === '1' }));
+      return sendJson(res, 200, codexListOutput(codex.list({ refresh: q.get('refresh') === '1' })));
     }
+    const reply = accountReply(res, method, q);
     if (method === 'POST' && p === '/api/codex-accounts/switch') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       await codex.switchTo(body.id);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codex-accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return sendJson(
-        res,
-        200,
-        codex.startLogin({ method: body.method, label: body.label, accountId: body.accountId, apiKey: body.apiKey }),
-      );
+      return reply(codex.startLogin({ method: body.method, label: body.label, accountId: body.accountId, apiKey: body.apiKey }));
     }
     if (method === 'GET' && (m = /^\/api\/codex-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) {
       return sendJson(res, 200, codex.getLogin(m[1]!));
     }
     if (method === 'POST' && (m = /^\/api\/codex-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       codex.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codex-accounts/remove') {
       const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await codex.remove(body.id, { force: body.force === true });
-      return sendJson(res, 200, { ok: true });
+      await codex.remove(removeId(body));
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codex-accounts/dedupe') {
-      return sendJson(res, 200, await codex.dedupe());
+      return reply(await codex.dedupe());
     }
     if (method === 'POST' && p === '/api/codex-accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       codex.setLabel(body.id, body.label);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/codex-accounts/test') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, await codex.testAccount(body.id));
+      return reply(testOutput(await codex.testAccount(body.id)));
     }
     if (method === 'POST' && p === '/api/codex-accounts/reset-probe') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
-      return sendJson(res, 200, codex.setResetProbe(body.id, body.enabled));
+      return reply(codex.setResetProbe(body.id, body.enabled), codexListOutput);
     }
     if (method === 'POST' && p === '/api/codex-accounts/reset-probe/run') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, codex.runResetProbe(body.id));
+      return reply(probeOutput(codex.runResetProbe(body.id)));
     }
     throw new HttpError(404, '未找到');
   }
 
-  async function piAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string): Promise<void> {
+  async function piAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const pi = deps.piAccounts;
     if (!pi) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
     if (method === 'GET' && p === '/api/pi-accounts') {
       return sendJson(res, 200, pi.list());
     }
+    const reply = accountReply(res, method, q);
     if (method === 'POST' && p === '/api/pi-accounts/switch') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       await pi.switchTo(body.id);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/pi-accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();
-      return sendJson(
-        res,
-        200,
-        pi.startLogin({
-          method: body.method,
-          provider: body.provider,
-          label: body.label,
-          accountId: body.accountId,
-          apiKey: body.apiKey,
-          baseUrl: body.baseUrl,
-          models: body.models,
-        }),
-      );
+      return reply(pi.startLogin({
+        method: body.method,
+        provider: body.provider,
+        label: body.label,
+        accountId: body.accountId,
+        apiKey: body.apiKey,
+        baseUrl: body.baseUrl,
+        models: body.models,
+      }));
     }
     if (method === 'GET' && (m = /^\/api\/pi-accounts\/login\/([a-z0-9]{1,32})$/.exec(p))) {
       return sendJson(res, 200, pi.getLogin(m[1]!));
@@ -1227,31 +1387,30 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && (m = /^\/api\/pi-accounts\/login\/([a-z0-9]{1,32})\/answer$/.exec(p))) {
       const body = await readJson(req);
       pi.answer(m[1]!, body.promptId, body.value);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && (m = /^\/api\/pi-accounts\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
       pi.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/pi-accounts/remove') {
       const body = await readJson(req);
-      if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      await pi.remove(body.id, { force: body.force === true });
-      return sendJson(res, 200, { ok: true });
+      await pi.remove(removeId(body));
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/pi-accounts/dedupe') {
-      return sendJson(res, 200, await pi.dedupe());
+      return reply(await pi.dedupe());
     }
     if (method === 'POST' && p === '/api/pi-accounts/label') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
       pi.setLabel(body.id, body.label);
-      return sendJson(res, 200, { ok: true });
+      return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/pi-accounts/test') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return sendJson(res, 200, await pi.testAccount(body.id));
+      return reply(await pi.testAccount(body.id));
     }
     throw new HttpError(404, '未找到');
   }
@@ -1317,7 +1476,22 @@ export function createHandler(deps: HttpDeps) {
     const kiro = deps.kiro;
     if (!kiro) throw new HttpError(404, '未找到');
     let m: RegExpExecArray | null;
-    if (method === 'GET' && p === '/api/kiro') return sendJson(res, 200, kiro.status());
+    if (method === 'GET' && p === '/api/kiro') {
+      if (q.has('loginOnly')) {
+        if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+          throw new HttpError(403, '仅允许界面会话继续登录');
+        }
+        if (q.size !== 1 || q.get('loginOnly') !== '1') throw new HttpError(400, 'loginOnly 不合法');
+        return sendJson(res, 200, kiroLoginCall(() => {
+          if (typeof kiro.loginStatus !== 'function') throw new HttpError(503, '无法读取 Kiro 登录状态');
+          const status = kiro.loginStatus();
+          // 续接任务不需要安装信息，连内存中的组件任务也不查。
+          const job = status.login === null ? deps.components?.peekJobState('kiro') ?? status.job : null;
+          return kiroLoginStatusOutput(status, job);
+        }, '无法读取 Kiro 登录状态'));
+      }
+      return sendJson(res, 200, kiroLoginCall(() => kiroStatusOutput(kiro.status())));
+    }
     // service/admin 不读请求体（客户端用 Content-Length: 0 的 HTTP/1.0 请求调用）；启停走 /api/components/kiro/*
     if (method === 'POST' && p === '/api/kiro/service/admin') {
       if (!fromLocal(req)) throw new HttpError(403, '只能从本机获取 kiro.rs 管理页面信息');
@@ -1345,27 +1519,42 @@ export function createHandler(deps: HttpDeps) {
     }
     if (method === 'POST' && p === '/api/kiro/login') {
       const body = await readJson(req);
-      return sendJson(res, 200, kiro.startLogin({
-        method: body.method,
-        label: body.label,
-        accountId: body.accountId,
-        startUrl: body.startUrl,
-        region: body.region,
-        apiKey: body.apiKey,
+      const reply = accountReply(res, method, q);
+      const { method: loginMethod, label, accountId, startUrl, region, apiKey } = body;
+      return reply(kiroLoginCall(() => {
+        const login = kiro.startLogin({ method: loginMethod, label, accountId, startUrl, region, apiKey });
+        return kiroLoginOutput(login);
       }));
     }
     if (method === 'GET' && (m = /^\/api\/kiro\/login\/([a-z0-9]{1,32})$/.exec(p))) {
-      return sendJson(res, 200, kiro.getLogin(m[1]!));
+      const id = m[1]!;
+      return sendJson(res, 200, kiroLoginCall(() => kiroLoginOutput(kiro.getLogin(id))));
     }
     if (method === 'POST' && (m = /^\/api\/kiro\/login\/([a-z0-9]{1,32})\/cancel$/.exec(p))) {
-      kiro.cancelLogin(m[1]!);
-      return sendJson(res, 200, { ok: true });
+      const reply = accountReply(res, method, q);
+      const id = m[1]!;
+      kiroLoginCall(() => kiro.cancelLogin(id));
+      return reply({ ok: true });
     }
     if (method === 'GET' && p === '/api/kiro/balance') {
       const id = q.get('account');
       if (!id) throw new HttpError(400, '缺少 account');
-      if (q.get('cached') === '1') return sendJson(res, 200, kiro.cachedBalance(id));
-      return sendJson(res, 200, await kiro.balance(id));
+      const cached = q.get('cached') === '1';
+      let sample;
+      try {
+        sample = await readKiroBalance(kiro, id, cached ? 'cached' : 'refresh');
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof HttpError && publicBalanceErrors.has(err.message)
+          ? err.message : 'Kiro 额度查询失败';
+        throw new HttpError(status, message);
+      }
+      if (!sample) {
+        if (cached) return sendJson(res, 200, null);
+        throw new HttpError(503, 'Kiro 当前额度暂不可用');
+      }
+      const { subscription, used, limit, resetsAt } = sample.value;
+      return sendJson(res, 200, { subscription, used, limit, resetsAt });
     }
     throw new HttpError(404, '未找到');
   }
@@ -3470,7 +3659,12 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (method === 'GET' && p === '/api/engines') {
-      return sendJson(res, 200, await deps.manager.engineList(q.get('account') ?? undefined, q.get('refresh') === '1'));
+      const account = q.get('account') ?? undefined;
+      const refresh = q.get('refresh') === '1';
+      const engines = q.getAll('engine');
+      if (!engines.length) return sendJson(res, 200, await deps.manager.engineList(account, refresh));
+      if (engines.length !== 1 || !isEngineId(engines[0])) throw new HttpError(400, 'engine 不合法');
+      return sendJson(res, 200, await deps.manager.engineList(account, refresh, engines[0]));
     }
     if (method === 'POST' && p === '/api/sessions') {
       const body = await readJson(req);
@@ -3481,7 +3675,7 @@ export function createHandler(deps: HttpDeps) {
       const config = { ...(engine === 'claude' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
       try {
         if (config.engine === 'codex') await deps.manager.validateEngineModels('codex', [{ account: body.account, model: config.model }]);
-        if (config.engine === 'pi') await deps.manager.engineList(body.account);
+        if (config.engine === 'pi') await deps.manager.engineList(body.account, false, 'pi');
         deps.manager.createDraft(sessionId, cwd, config, body.account);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
@@ -3750,13 +3944,39 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/account') return sendJson(res, 200, await deps.account.get());
 
+    if (method === 'GET' && p === '/api/accounts/current-login') {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许界面会话继续登录');
+      }
+      const family = q.get('family');
+      if (q.size !== 1 || !isAccountFamily(family)) throw new HttpError(400, 'family 不合法');
+      return sendJson(res, 200, currentAccountLogin(family));
+    }
+
+    if ((method === 'GET' && p === '/api/accounts/snapshot') ||
+        (method === 'POST' && (p === '/api/accounts/refresh' || p === '/api/accounts/display-group' || p === '/api/accounts/purge'))) {
+      const service = deps.accountSnapshots;
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许界面会话访问账号');
+      }
+      if (!service) {
+        if (method === 'POST') throw new HttpError(503, '账号快照暂不可用');
+        throw new HttpError(404, '未找到');
+      }
+      if (q.size) throw new HttpError(400, '账号请求不支持查询参数');
+      if (method === 'GET') return sendJsonMaybeGzip(req, res, 200, snapshotRead(() => service.snapshot()));
+      const raw = await readRaw(req, 4096, '账号请求体超过 4KB');
+      const finish = beginAccountMutation(service);
+      const refreshed = await mutateAccount(deps, service, p, raw);
+      return finish(res, refreshed === false ? { refreshed } : {});
+    }
     if (p === '/api/accounts' || p.startsWith('/api/accounts/')) return accountRoutes(req, res, method, p, q);
-    if (p === '/api/agy-accounts' || p.startsWith('/api/agy-accounts/')) return agyAccountRoutes(req, res, method, p);
-    if (p === '/api/codebuddy-accounts' || p.startsWith('/api/codebuddy-accounts/')) return codebuddyAccountRoutes(req, res, method, p);
+    if (p === '/api/agy-accounts' || p.startsWith('/api/agy-accounts/')) return agyAccountRoutes(req, res, method, p, q);
+    if (p === '/api/codebuddy-accounts' || p.startsWith('/api/codebuddy-accounts/')) return codebuddyAccountRoutes(req, res, method, p, q);
     if (p === '/api/checkin' || p.startsWith('/api/checkin/')) return checkinRoutes(req, res, method, p, q);
-    if (p === '/api/dsh-accounts' || p.startsWith('/api/dsh-accounts/')) return dshAccountRoutes(req, res, method, p);
+    if (p === '/api/dsh-accounts' || p.startsWith('/api/dsh-accounts/')) return dshAccountRoutes(req, res, method, p, q);
     if (p === '/api/codex-accounts' || p.startsWith('/api/codex-accounts/')) return codexAccountRoutes(req, res, method, p, q);
-    if (p === '/api/pi-accounts' || p.startsWith('/api/pi-accounts/')) return piAccountRoutes(req, res, method, p);
+    if (p === '/api/pi-accounts' || p.startsWith('/api/pi-accounts/')) return piAccountRoutes(req, res, method, p, q);
     if (deps.components && (p === '/api/components' || p.startsWith('/api/components/'))) {
       const body = method === 'POST' && p.endsWith('/settings') ? await readJson(req) : undefined;
       const r = await componentRoutes(deps.components, { method, pathname: p, query: q, fromLocal: fromLocal(req), body });
@@ -4023,112 +4243,63 @@ export function createHandler(deps: HttpDeps) {
       const id = url.searchParams.get('id');
       if (!isAccountFamily(family)) throw new HttpError(400, 'family 不合法');
       if (typeof id !== 'string' || !(id === 'default' || ACCOUNT_ID_RE.test(id))) throw new HttpError(400, 'id 不合法');
-      let running = 0;
-      let boundSessions = 0;
-      let isDefault = false;
-      let nextDefault: string | null | undefined;
-      // 「当前」「委派默认」按各族列表里的 active / delegateDefault 判定，与管理面板的徽标一致（委派默认含未显式设置时的生效回落）
-      type UsageRow = { id: string; active?: boolean; loggedIn?: boolean | null; disabled?: boolean; delegateDefault?: boolean };
-      const delegateDefault: DelegateAccountGroup[] = [];
-      const fromList = (rows: readonly UsageRow[] | undefined, group: DelegateAccountGroup) => {
-        const me = rows?.find((r) => r.id === id);
-        if (!me) return;
-        if (me.active) {
-          isDefault = true;
-          nextDefault = rows!.find((r) => r.id !== id && r.loggedIn !== false && !r.disabled)?.id ?? null;
-        }
-        if (me.delegateDefault) delegateDefault.push(group);
-      };
-      switch (family) {
-        case 'claude': {
-          running = deps.accounts?.runningCount(id) ?? 0;
-          const deleted = deps.store.state.deleted;
-          for (const [sid, acc] of Object.entries(deps.store.state.accounts.sessions)) {
-            if (acc === id && !deleted[sid]) boundSessions++;
-          }
-          if (deps.accounts && deps.accounts.has(id) && deps.accounts.activeId() === id) {
-            isDefault = true;
-            nextDefault = deps.accounts.nextDefaultAfterRemoving(id);
-          }
-          const me = deps.accounts?.list().list.find((e) => e.id === id);
-          if (me?.delegateDefault) delegateDefault.push(me.kiro ? 'kiro' : me.api ? 'api' : 'claude');
-          if (me?.kiro?.kirocliDelegateDefault) delegateDefault.push('kirocli');
-          break;
-        }
-        case 'agy':
-          running = deps.agyAccounts?.runningCount(id) ?? 0;
-          fromList(deps.agyAccounts?.list().list, 'agy');
-          break;
-        case 'codex':
-          running = deps.codexAccounts?.runningCount(id) ?? 0;
-          fromList(deps.codexAccounts?.list().list, 'codex');
-          break;
-        case 'codebuddy':
-          running = deps.codebuddyAccounts?.runningCount(id) ?? 0;
-          fromList(deps.codebuddyAccounts?.list().list, 'codebuddy');
-          break;
-        case 'dsh':
-          running = deps.dshAccounts?.runningCount(id) ?? 0;
-          fromList(deps.dshAccounts?.list().list, 'dsh');
-          break;
-        case 'pi':
-          running = deps.piAccounts?.running(id) ?? 0;
-          fromList(deps.piAccounts?.list().list, 'pi');
-          break;
-      }
-      const usage: AccountUsage = {
-        running,
-        boundSessions,
-        isDefault,
-        ...(isDefault ? { nextDefault: nextDefault ?? null } : {}),
-        delegateDefault,
-      };
+      const key = { family, id };
+      const usage = snapshotRead((): AccountUsage => {
+        const db = deps.store.accountDb;
+        const row = db.get(key);
+        const visible = row && row.removedAt === null && row.hiddenIdentity === undefined;
+        const view = visible ? accountUsageView(key) : undefined;
+        const boundSessions = family === 'claude' ? deps.store.boundSessionCount(id) : 0;
+        const source = family === 'claude' ? deps.accounts : family === 'pi' ? undefined : deps[`${family}Accounts`];
+        const running = family === 'pi' ? deps.piAccounts?.running(id) : source?.runningCount(id);
+        // 同一任务可同时持有租约、计入运行池；普通后台采集不属于运行任务。
+        return {
+          running: Math.max(view?.running ?? 0, running ?? 0, accountUseCount(db, key, 'operation')),
+          boundSessions,
+          isDefault: view?.isDefault ?? false,
+          ...(view?.isDefault ? { nextDefault: view.nextDefault ?? null } : {}),
+          delegateDefault: view?.delegateDefault ?? [],
+        };
+      });
       return sendJson(res, 200, usage);
     }
 
     // 停用 / 启用账号：停用的账号保持登录与刷新，但不出现在可选列表、不能切换、不参与委派
     if (method === 'POST' && p === '/api/account-disabled') {
       const body = await readJson(req);
-      if (!isAccountFamily(body.family)) throw new HttpError(400, 'family 不合法');
-      if (typeof body.id !== 'string' || !(body.id === 'default' || ACCOUNT_ID_RE.test(body.id))) throw new HttpError(400, 'id 不合法');
+      const key = accountKey(body);
       if (typeof body.disabled !== 'boolean') throw new HttpError(400, 'disabled 需为布尔值');
-      const family = body.family;
-      const id = body.id;
-      const disabled = body.disabled;
-      type Row = { id: string; active?: boolean; isDefault?: boolean; api?: unknown; kiro?: unknown };
-      const rows = ((): Row[] | null => {
-        switch (family) {
-          case 'claude': return deps.accounts ? deps.accounts.list().list : null;
-          case 'agy': return deps.agyAccounts ? deps.agyAccounts.list({ probe: false }).list : null;
-          case 'codex': return deps.codexAccounts ? deps.codexAccounts.list({ probe: false }).list : null;
-          case 'codebuddy': return deps.codebuddyAccounts ? deps.codebuddyAccounts.list().list : null;
-          case 'dsh': return deps.dshAccounts ? deps.dshAccounts.list({ probe: false }).list : null;
-          case 'pi': return deps.piAccounts ? deps.piAccounts.list().list : null;
-        }
-      })();
-      const entry = rows?.find((a) => a.id === id);
-      if (!entry) throw new HttpError(404, '账号不存在');
-      if (disabled && entry.active) throw new HttpError(409, '这是当前账号，先切换到其他账号再停用');
-      if (disabled) {
-        const groups: DelegateAccountGroup[] =
-          family === 'claude' ? (entry.kiro ? ['kiro', 'kirocli'] : entry.api ? ['api'] : ['claude']) : [family];
-        for (const g of groups) deps.store.clearDelegateDefaultAccount(g, id);
+      const db = deps.store.accountDb;
+      const row = requireAccount(db, key);
+      const { family } = key;
+      if (body.disabled && !row.disabled) {
+        // activeId() 在未显式指定时可能读取凭据。停用保护只取同一投影的生效值。
+        const view = snapshotRead(() => accountUsageView(key));
+        if (!view) throw new HttpError(409, '无法确认当前账号，请刷新后重试');
+        if (view.isDefault) throw new HttpError(409, '这是当前账号，先切换到其他账号再停用');
       }
-      deps.store.setAccountDisabled(family, id, disabled);
-      deps.store.save();
-      if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(family);
-      else deps.manager.notifySubagents();
-      return sendJson(res, 200, { ok: true });
+      const reply = accountReply(res, method, q);
+      // 停用与清除该账号的所有委派默认值在同一事务完成。
+      db.write([{ op: 'patch', key, patch: { disabled: body.disabled } }]);
+      try {
+        if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(family);
+        else deps.manager.notifySubagents();
+      } catch { /* 停用状态已提交 */ }
+      return reply({ ok: true });
     }
 
     if (method === 'POST' && p === '/api/quota-panel-account') {
-      setQuotaPanelAccount(deps, await readJson(req));
-      return sendJson(res, 200, { ok: true });
+      const body = await readJson(req);
+      const reply = accountReply(res, method, q);
+      setQuotaPanelAccount(deps, body);
+      return reply({ ok: true });
     }
 
     if (method === 'POST' && p === '/api/account-max-runs') {
-      setAccountMaxRuns(deps, await readJson(req));
-      return sendJson(res, 200, { ok: true });
+      const body = await readJson(req);
+      const reply = accountReply(res, method, q);
+      setAccountMaxRuns(deps, body);
+      return reply({ ok: true });
     }
 
     // 设置某账号类型的默认委派账号（落盘并广播 subagents.changed 与对应账号列表变化事件）
@@ -4144,45 +4315,25 @@ export function createHandler(deps: HttpDeps) {
       } else {
         throw new HttpError(400, 'accountId 不合法');
       }
+      const db = deps.store.accountDb;
       if (accountId !== null) {
-        const exists = ((): boolean | null => {
-          switch (group) {
-            case 'claude':
-              if (!deps.accounts) return null;
-              return accountId === 'default' || deps.accounts.list().list.some((a) => a.id === accountId && !a.api && !a.kiro);
-            case 'api':
-              if (!deps.accounts) return null;
-              return deps.accounts.list().list.some((a) => a.id === accountId && !!a.api);
-            case 'kiro':
-            case 'kirocli':
-              if (!deps.accounts) return null;
-              return deps.accounts.list().list.some((a) => a.id === accountId && !!a.kiro);
-            case 'agy':
-              if (!deps.agyAccounts) return null;
-              return deps.agyAccounts.list({ probe: false }).list.some((a) => a.id === accountId);
-            case 'codex':
-              if (!deps.codexAccounts) return null;
-              return accountId === 'default' || deps.codexAccounts.list({ probe: false }).list.some((a) => a.id === accountId);
-            case 'codebuddy':
-              if (!deps.codebuddyAccounts) return null;
-              return deps.codebuddyAccounts.list().list.some((a) => a.id === accountId);
-            case 'dsh':
-              if (!deps.dshAccounts) return null;
-              return deps.dshAccounts.list({ probe: false }).list.some((a) => a.id === accountId);
-            case 'pi':
-              if (!deps.piAccounts) return null;
-              return deps.piAccounts.list().list.some((a) => a.id === accountId);
-          }
-        })();
-        if (exists === false) throw new HttpError(404, '账号不存在或不属于该类型');
+        const family = familyForGroup(group);
+        if (!ACCOUNT_ID_RE.test(accountId)) throw new HttpError(404, '账号不存在或不属于该类型');
+        const row = requireAccount(db, { family, id: accountId });
+        const expected = row.api?.kind === 'kiro' ? 'kiro' : row.api ? 'api' : family;
+        if (expected !== group && !(expected === 'kiro' && group === 'kirocli')) {
+          throw new HttpError(404, '账号不存在或不属于该类型');
+        }
+        if (row.disabled) throw new HttpError(400, '账号已停用');
       }
-      if (accountId !== null && deps.store.isAccountDisabled(group === 'claude' || group === 'api' || group === 'kiro' || group === 'kirocli' ? 'claude' : group, accountId)) {
-        throw new HttpError(400, '账号已停用');
-      }
-      const defaultAccounts = deps.store.setDelegateDefaultAccount(group, accountId);
-      if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(group);
-      else deps.manager.notifySubagents();
-      return sendJson(res, 200, { ok: true, group, accountId, defaultAccounts });
+      const reply = accountReply(res, method, q);
+      db.write([{ op: 'delegate', group, id: accountId }]);
+      const defaultAccounts = deps.store.getDelegateDefaultAccounts();
+      try {
+        if (deps.onDelegateDefaultChanged) deps.onDelegateDefaultChanged(group);
+        else deps.manager.notifySubagents();
+      } catch { /* 委派默认已提交 */ }
+      return reply({ ok: true, group, accountId, defaultAccounts });
     }
 
     // 读取代理定义正文（内置与项目/用户/插件自定义代理；无正文的代理返回 404）
@@ -4907,7 +5058,8 @@ export function createHandler(deps: HttpDeps) {
       throw new HttpError(404, '未找到');
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 500;
-      const message = e instanceof Error ? e.message : String(e);
+      const accountRoute = /^\/api\/(?:(?:agy-|codex-|codebuddy-|dsh-|pi-)?accounts(?:\/|$)|kiro\/login(?:\/|$)|account-(?:usage|disabled|max-runs)$|quota-panel-account$|delegate-default-account$|engines$)/.test(perfPath);
+      const message = accountRoute && !(e instanceof HttpError) ? '账号或引擎操作失败' : e instanceof Error ? e.message : String(e);
       if (!res.headersSent) sendJson(res, status, { error: message, ...(e instanceof VaultLockedError || e instanceof KeepLoginConflict ? { code: e.code } : {}) });
       else res.destroy();
     } finally {

@@ -1,0 +1,17 @@
+import path from 'node:path';
+import { vi } from 'vitest';
+
+/** 仅供显式引用的夹具使用；由夹具在关闭服务和库后还原环境。 */
+export function stubFixtureHome(root: string) {
+  vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
+  vi.stubEnv('COSYEE_HOME', root);
+  for (const name of [
+    'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
+    'CODEX_HOME', 'AGY_HOME', 'AGY_CLI_HOME', 'GEMINI_CLI_HOME', 'GEMINI_HOME', 'CODEBUDDY_HOME',
+    'CODEBUDDY_CONFIG_DIR', 'DSH_HOME', 'KIRO_HOME', 'KIRO_CLI_HOME', 'PI_HOME', 'PI_CODING_AGENT_DIR',
+    'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_AGY_ACCOUNTS_DIR', 'COSYEE_CODEX_ACCOUNTS_DIR',
+    'COSYEE_CODEBUDDY_ACCOUNTS_DIR', 'COSYEE_DSH_ACCOUNTS_DIR', 'COSYEE_PI_ACCOUNTS_DIR', 'COSYEE_KIROCLI_DIR',
+    'KIMI_HOME', 'QWEN_HOME', 'CURSOR_HOME', 'OPENCODE_CONFIG_DIR', 'COPILOT_HOME', 'CONTINUE_GLOBAL_DIR', 'AIDER_HOME',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_DIRS', 'XDG_DATA_DIRS',
+  ]) vi.stubEnv(name, path.join(root, name));
+}

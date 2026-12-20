@@ -8,13 +8,15 @@ import {
   type CachePoint,
   type SessionUsage,
 } from '@cosyee/shared';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DelegateRecorder } from './delegate/record.js';
 import { encodeCwd } from './paths.js';
 import { startServer, type RunningServer } from './server.js';
 import { Sessions, aggregatePoints, readJsonlPoints } from './sessions.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 describe('aggregatePoints', () => {
   it('按模型分组并按总处理量降序；缺省模型记为 unknown；无 estimated / credits 时不设字段', () => {
@@ -110,17 +112,15 @@ describe('aggregatePoints', () => {
 
 describe('readJsonlPoints 与 Sessions.usage', () => {
   let tmp: string;
-  let prevConfigDir: string | undefined;
+  const stores = new TestStores();
 
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-session-usage-'));
-    prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
+    stubFixtureHome(tmp);
   });
 
-  afterEach(() => {
-    if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+  afterEach(async () => {
+    try { await stores.close(); } finally { vi.unstubAllEnvs(); }
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -209,7 +209,8 @@ describe('readJsonlPoints 与 Sessions.usage', () => {
       at: Date.parse(t2),
     });
 
-    const sessions = new Sessions(new DotState(new StateStore(path.join(tmp, 'state.json'))));
+    const sessions = new Sessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))));
+    onTestFinished(() => sessions.titles.close());
     const u = await sessions.usage(sid, cwd);
     expect(u.main.total).toEqual({
       requests: 1 + extraCount,
@@ -302,13 +303,14 @@ describe('readJsonlPoints 与 Sessions.usage', () => {
     expect(delegateUsages.find((r) => r.toolUseId === 'toolu_agy')?.points[0]?.at).toBe(atAgy);
     expect(delegateUsages.find((r) => r.toolUseId === 'toolu_kiro')?.points[0]?.at).toBe(atKiro);
 
-    const sessions = new Sessions(new DotState(new StateStore(path.join(tmp, 'state.json'))), {
+    const sessions = new Sessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
       forkSrcOf: (id) => (id === forkSid ? srcSid : null),
       delegateUsages: (sid) => recorder.listUsage(sid),
     });
 
+    onTestFinished(() => sessions.titles.close());
     const u = await sessions.usage(forkSid, cwd);
     expect(u.main.total).toEqual({ requests: 1, input: 10, create: 0, read: 90, output: 20 });
     expect(u.subs.total).toEqual({
@@ -328,9 +330,6 @@ describe('HTTP GET /api/sessions/:id/usage', () => {
   let tmp: string;
   let srv: RunningServer;
   let base: string;
-  let prevEnv: string | undefined;
-  let prevHome: string | undefined;
-  let prevHost: string | undefined;
   let cwd: string;
   const SID = '44444444-4444-4444-8444-444444444444';
 
@@ -342,12 +341,9 @@ describe('HTTP GET /api/sessions/:id/usage', () => {
     cwd = path.join(tmp, 'ws');
     fs.mkdirSync(cwd, { recursive: true });
 
-    prevEnv = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
-    prevHome = process.env.COSYEE_HOME;
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
-    prevHost = process.env.COSYEE_HOST;
-    delete process.env.COSYEE_HOST;
+    stubFixtureHome(tmp);
+    vi.stubEnv('COSYEE_HOME', path.join(tmp, 'home'));
+    vi.stubEnv('COSYEE_HOST', undefined);
 
     const projDir = path.join(tmp, 'claude', 'projects', encodeCwd(cwd));
     fs.mkdirSync(projDir, { recursive: true });
@@ -372,13 +368,7 @@ describe('HTTP GET /api/sessions/:id/usage', () => {
   });
 
   afterAll(async () => {
-    await srv.stop();
-    if (prevEnv === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = prevEnv;
-    if (prevHome === undefined) delete process.env.COSYEE_HOME;
-    else process.env.COSYEE_HOME = prevHome;
-    if (prevHost === undefined) delete process.env.COSYEE_HOST;
-    else process.env.COSYEE_HOST = prevHost;
+    try { await srv?.stop(); } finally { vi.unstubAllEnvs(); }
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 

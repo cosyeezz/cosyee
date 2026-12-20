@@ -1,123 +1,84 @@
 // 智能体任务的运行配置：账号类型 → 具体账号 → 模型 → 思考等级。
-// 账号类型 / 模型 / 思考等级的下拉照搬邮件整理的写法（routeControls 的 Pick + buildGroupMenuItems + buildRouteControls），
-// 多一步「具体账号」：payload.account 存账号 id（默认取该类型的默认委派账号），backend 由账号类型决定。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// 账号选项和目录都来自主窗口；表单只在展开模型 / 强度菜单时请求相应账号。
+import { useEffect } from 'react';
 import {
   backendForGroup,
+  isDelegateBackendId,
   type DelegateAccountGroup,
   type DelegateBackendId,
   type DelegateEffort,
   type ScheduleTaskPayload,
   type SubagentRoute,
 } from '@cosyee/shared';
-import { useSubagents } from '../../app/useSubagents';
-import { api } from '../../core/api';
 import { BrandIcon } from '../icons/BrandIcon';
-import { Select } from '../kit';
+import { Select, type SelectOption } from '../kit';
+import type { ModelSources } from '../context/ModelRoutePicker';
 import {
   Pick as RoutePick,
   brandOf,
   buildGroupMenuItems,
   buildRouteControls,
-  delegateCacheKey,
   groupMeta,
   normalizeRouteStepEffort,
-  type ClaudeAccountModels,
-  type DelegateModelsEntry,
+  resolveGroupDefaultAccount,
 } from '../context/routeControls';
 
 type AgentPayload = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
 
-const noopFlash = () => {};
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+interface AgentRoutePickerProps {
+  value: AgentPayload;
+  onChange: (next: AgentPayload) => void;
+  modelSources: ModelSources | null;
+  newTask: boolean;
+}
 
-export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onChange: (next: AgentPayload) => void }) {
-  const { subagents } = useSubagents(noopFlash);
-  const accounts = useMemo(() => subagents?.accounts ?? [], [subagents]);
-  const defaultAccounts = subagents?.defaultAccounts;
+export function AgentRoutePicker({ value, onChange, modelSources, newTask }: AgentRoutePickerProps) {
+  const { accounts = [], defaultAccounts, claudeModels, delegateModels, onLoadClaude, onLoadDelegate } = modelSources ?? {};
+  // 同名账号可能属于不同后端。已绑定的账号缺失时，不借用其它账号推断分组或读取目录。
+  const match = accounts.find((a) => a.backend === value.backend && (!value.account || a.id === value.account));
+  const knownBackend = isDelegateBackendId(value.backend) ? value.backend : undefined;
+  const group: DelegateAccountGroup = match?.group ?? knownBackend ?? 'claude';
+  const backend: DelegateBackendId = backendForGroup(group);
+  const target = match && !value.account ? resolveGroupDefaultAccount(group, accounts, defaultAccounts) : match;
+  const missing = !!value.account && !target;
 
-  const group: DelegateAccountGroup = useMemo(() => {
-    const hit = accounts.find((a) => a.id === value.account);
-    if (hit) return hit.group;
-    return (accounts.find((a) => a.backend === value.backend)?.group ?? (value.backend as DelegateAccountGroup)) || 'claude';
-  }, [accounts, value.account, value.backend]);
-
-  // 账号列表到了、还没选具体账号：补上该类型的默认账号
+  // 仅新建时补默认绑定；旧任务若未指定账号，目录按当前默认预览，保存仍由运行时选账号。
   useEffect(() => {
-    if (value.account || !accounts.length) return;
-    const def = defaultAccounts?.[group] ?? accounts.find((a) => a.group === group)?.id;
-    if (def) onChange({ ...value, account: def, backend: backendForGroup(group) });
-  }, [accounts, defaultAccounts, group, value, onChange]);
-
-  const aliveRef = useRef(true);
-  useEffect(() => () => { aliveRef.current = false; }, []);
-
-  const [claudeModels, setClaudeModels] = useState<Record<string, ClaudeAccountModels>>({});
-  const claudeLoaded = useRef(new Set<string>());
-  const loadClaudeModels = useCallback((accountId: string, refresh: boolean) => {
-    if (!refresh && claudeLoaded.current.has(accountId)) return;
-    claudeLoaded.current.add(accountId);
-    setClaudeModels((p) => ({ ...p, [accountId]: { list: p[accountId]?.list ?? null, map: p[accountId]?.map ?? null, loading: true } }));
-    api.cliModels({ account: accountId, refresh })
-      .then((r) => {
-        if (aliveRef.current) setClaudeModels((p) => ({ ...p, [accountId]: { list: r?.models ?? null, map: p[accountId]?.map ?? null, loading: false } }));
-      })
-      .catch(() => {
-        claudeLoaded.current.delete(accountId);
-        if (aliveRef.current) setClaudeModels((p) => ({ ...p, [accountId]: { list: p[accountId]?.list ?? null, map: p[accountId]?.map ?? null, loading: false } }));
-      });
-  }, []);
-
-  const [delegateModels, setDelegateModels] = useState<Record<string, DelegateModelsEntry>>({});
-  const delegateLoaded = useRef(new Set<string>());
-  const loadDelegateModels = useCallback((backend: DelegateBackendId, accountId: string, refresh: boolean) => {
-    const key = delegateCacheKey(backend, accountId);
-    if (!refresh && delegateLoaded.current.has(key)) return;
-    delegateLoaded.current.add(key);
-    setDelegateModels((p) => ({ ...p, [key]: { list: p[key]?.list ?? null, error: null, loading: true } }));
-    api.delegateModels({ backend, account: accountId, refresh })
-      .then((list) => { if (aliveRef.current) setDelegateModels((p) => ({ ...p, [key]: { list, error: null, loading: false } })); })
-      .catch((e) => {
-        delegateLoaded.current.delete(key);
-        if (aliveRef.current) setDelegateModels((p) => ({ ...p, [key]: { list: p[key]?.list ?? null, error: errText(e), loading: false } }));
-      });
-  }, []);
-
-  const backend = backendForGroup(group);
-  useEffect(() => {
-    if (!value.account) return;
-    if (backend === 'claude') loadClaudeModels(value.account, false);
-    else loadDelegateModels(backend, value.account, false);
-  }, [backend, value.account, loadClaudeModels, loadDelegateModels]);
+    if (newTask && !value.account && target) onChange({ ...value, account: target.id });
+  }, [newTask, value, target, onChange]);
 
   const route: SubagentRoute = { backend, group, model: value.model ?? null, effort: (value.effort ?? null) as DelegateEffort | null };
-  // Codex：模型列表刷新 / 换账号后，不再被模型支持的强度回默认
+  // Codex：只按本任务目标账号的实际能力校正，不能拿其它默认账号的目录覆盖绑定值。
   useEffect(() => {
-    if (backend !== 'codex' || !value.effort) return;
-    const effort = normalizeRouteStepEffort(route, accounts, defaultAccounts, delegateModels);
-    if (effort !== (value.effort ?? null)) onChange({ ...value, effort: effort ?? undefined });
+    if (backend !== 'codex' || !target || !value.effort || (newTask && !value.account)) return;
+    const effort = normalizeRouteStepEffort(route, accounts, { codex: target.id }, delegateModels);
+    if (effort !== value.effort) onChange({ ...value, effort: effort ?? undefined });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend, value, accounts, defaultAccounts, delegateModels]);
+  }, [backend, value, accounts, target, delegateModels, newTask, onChange]);
 
   const groupItems = buildGroupMenuItems({
     accounts,
     defaultAccounts,
-    currentRoute: route,
-    onSelect: (g: DelegateAccountGroup) => {
-      if (g === group) return;
-      const acc = defaultAccounts?.[g] ?? accounts.find((a) => a.group === g)?.id;
-      onChange({ ...value, backend: backendForGroup(g), account: acc, model: undefined, effort: undefined, readOnly: backendForGroup(g) === 'claude' ? undefined : value.readOnly });
+    currentRoute: missing || !knownBackend ? null : route,
+    onSelect: (g) => {
+      if (g === group && target) return;
+      const acc = resolveGroupDefaultAccount(g, accounts, defaultAccounts);
+      if (!acc) return;
+      onChange({
+        ...value, backend: acc.backend, account: acc.id, model: undefined, effort: undefined,
+        readOnly: acc.backend === 'claude' ? undefined : value.readOnly,
+      });
     },
   });
 
   const controls = buildRouteControls({
     route,
-    defaultAccountId: value.account,
+    defaultAccountId: target?.id,
     onChangeRoute: (next) => onChange({ ...value, model: next.model ?? undefined, effort: (next.effort ?? undefined) as DelegateEffort | undefined }),
     claudeModels,
-    onLoadClaudeModels: loadClaudeModels,
+    onLoadClaudeModels: onLoadClaude,
     delegateModels,
-    onLoadDelegateModels: loadDelegateModels,
+    onLoadDelegateModels: onLoadDelegate,
   });
 
   const modelItems = controls.modelItems.map((m) =>
@@ -130,11 +91,14 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
     return m;
   });
 
-  const accountOptions = accounts
-    .filter((a) => a.group === group)
+  const accountOptions: SelectOption[] = accounts
+    .filter((a) => a.group === group && a.backend === value.backend)
     .map((a) => ({ value: a.id, label: a.id === defaultAccounts?.[group] ? `${a.label}（默认）` : a.label }));
-
-  if (subagents && !accounts.length) {
+  if (missing && value.account) {
+    const label = `${value.account}（${modelSources ? '不可用' : '暂不可用，待确认'}）`;
+    accountOptions.unshift({ value: value.account, label, disabled: true });
+  }
+  if (modelSources && !accounts.length && newTask && !value.account) {
     return <p className="cz-tasks-form__hint">没有可用的账号。先在账号管理里登录一个账号再来创建智能体任务。</p>;
   }
 
@@ -144,8 +108,8 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
         <span className="cz-tasks-form__label">账号类型</span>
         <RoutePick
           name="账号类型"
-          label={groupMeta(group).label}
-          icon={<BrandIcon kind={brandOf(group)} size={14} />}
+          label={!knownBackend ? `${value.backend}（不可用）` : missing && backend === 'claude' ? 'Claude（类型待确认）' : groupMeta(group).label}
+          icon={knownBackend && <BrandIcon kind={brandOf(group)} size={14} />}
           items={groupItems}
           minWidth={240}
         />
@@ -156,23 +120,36 @@ export function AgentRoutePicker({ value, onChange }: { value: AgentPayload; onC
           size="sm"
           value={value.account ?? ''}
           options={accountOptions}
-          placeholder={subagents ? '无可用账号' : '加载中…'}
+          placeholder={!modelSources ? '加载中…' : target ? '跟随默认账号' : '无可用账号'}
           aria-label="账号"
-          onValueChange={(id) => onChange({ ...value, account: id, model: undefined, effort: undefined })}
+          onValueChange={(id) => {
+            if (id !== value.account && accountOptions.some((a) => a.value === id && !a.disabled)) {
+              onChange({ ...value, account: id, model: undefined, effort: undefined });
+            }
+          }}
         />
       </label>
       <label className="cz-tasks-route__cell">
         <span className="cz-tasks-form__label">模型</span>
-        <RoutePick name="模型" label={value.model ? controls.modelLabel : '账号默认'} items={modelItems} onOpen={controls.onOpenModel} />
+        <RoutePick
+          key={target ? 'available' : 'unavailable'}
+          name="模型"
+          label={value.model ? controls.modelLabel : '账号默认'}
+          items={modelItems}
+          onOpen={controls.onOpenModel}
+          disabled={!target}
+        />
       </label>
-      {controls.showEffort && (
+      {(controls.showEffort || value.effort) && (
         <label className="cz-tasks-route__cell">
           <span className="cz-tasks-form__label">思考等级</span>
           <RoutePick
+            key={target && controls.showEffort ? 'available' : 'unavailable'}
             name="思考等级"
             label={value.effort ? controls.effortText : backend === 'claude' ? '不思考' : backend === 'codex' ? '默认' : '最低'}
             items={effortItems}
             onOpen={controls.onOpenEffort}
+            disabled={!target || !controls.showEffort}
             effort
           />
         </label>

@@ -3,17 +3,18 @@ import fs from 'node:fs';
 import { scheduler } from '../scheduler/index.js';
 import { isDelegateEffort, type CachePoint } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../delegate/backend.js';
-import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { NoTranslateAccountError, StaleTranslateAccountError, checkTranslatePrompt, pickTranslateAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 export interface CodexTranslateBackend {
-  run(o: BackendRunOptions & { developerInstructions?: string; images?: TranslateRun['images'] }): Promise<BackendResult>;
-  prewarm?(cwd: string, accountId?: string): void;
+  run(o: BackendRunOptions & { accountGeneration?: number; developerInstructions?: string; images?: TranslateRun['images'] }): Promise<BackendResult>;
+  prewarm?(cwd: string, accountId?: string, accountGeneration?: number): void;
   hold?(cwd: string): () => void;
   forgetSession?(accountId: string, sessionId: string): void;
 }
 
 export interface CodexTranslateDeps {
+  executionGeneration?(id: string): number | undefined;
   backend(): CodexTranslateBackend | null;
   candidates(route: TextRouteStep): string[];
   cwd(): string;
@@ -24,13 +25,20 @@ let runnerSequence = 0;
 export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
   const backend = deps.backend();
   if (!backend) throw new Error('没有安装 Codex CLI');
-  const accountId = pickAccount(deps.candidates(route), opts?.exclude);
-  if (!accountId) throw new NoTranslateAccountError('没有可用的 Codex 账号（未登录或已停用）');
+  const selected = pickTranslateAccount(deps.candidates(route), opts?.exclude, deps);
+  if (!selected) throw new NoTranslateAccountError('没有可用的 Codex 账号（未登录或已停用）');
+  const { accountId, accountGeneration } = selected;
   const cwd = deps.cwd();
   fs.mkdirSync(cwd, { recursive: true });
   const release = backend.hold?.(cwd) ?? (() => {});
-  backend.prewarm?.(cwd, accountId);
   let disposed = false;
+  const accountCurrent = () => !disposed && selected.accountCurrent();
+  const prewarm = () => {
+    if (!accountCurrent()) return;
+    if (accountGeneration === undefined) backend.prewarm?.(cwd, accountId);
+    else backend.prewarm?.(cwd, accountId, accountGeneration);
+  };
+  prewarm();
   const keep = scheduler.upsertKeyed({
     id: 'session.translate.codex.prewarm',
     owner: `account:${accountId}`,
@@ -39,11 +47,11 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
     lane: 'process',
     cost: 'medium',
     schedule: { kind: 'interval', everyMs: 60_000 },
-    run: () => { if (!disposed) backend.prewarm?.(cwd, accountId); },
+    run: prewarm,
   }, `${accountId}:${++runnerSequence}`);
 
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
-    if (r.signal.aborted) throw new Error('已取消');
+    checkTranslatePrompt(r.signal, accountCurrent);
     let sid: string | undefined;
     let acc: string = accountId;
     let text = '';
@@ -53,6 +61,7 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
         cwd,
         prompt: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
         routeAccountId: accountId,
+        ...(accountGeneration !== undefined && { accountGeneration }),
         images: r.images,
         developerInstructions: opts?.systemPrompt ?? translateSystemPromptHot(),
         defaults: { model: route.model, effort: isDelegateEffort(opts?.effort) ? opts.effort : route.effort ?? 'low' },
@@ -77,8 +86,11 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
         r.onDelta(res.response);
       }
       return { text, ...(model ? { model } : {}) };
+    } catch (e) {
+      if (!r.signal.aborted && !selected.accountCurrent()) throw new StaleTranslateAccountError();
+      throw e;
     } finally {
-      if (sid) backend.forgetSession?.(acc, sid);
+      if (sid && selected.accountCurrent()) backend.forgetSession?.(acc, sid);
     }
   };
   const dispose = (): void => {
@@ -88,5 +100,6 @@ export function createCodexRunner(deps: CodexTranslateDeps, route: TextRouteStep
     release();
   };
   // 预热是后台的（prewarm 不报告完成），这里直接视为就绪
-  return { oneShot: false, accountId, ready: Promise.resolve(), exited: new Promise<string>(() => {}), run, dispose };
+  return { oneShot: false, accountId, accountFamily: 'codex', accountGeneration, accountCurrent,
+    ready: Promise.resolve(), exited: new Promise<string>(() => {}), run, dispose };
 }

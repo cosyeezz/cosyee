@@ -14,8 +14,9 @@ import { encodeCwd } from './paths.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { AcpTranslatePools } from './translate/acpRunner.js';
+import { createCodexRunner } from './translate/codexRunner.js';
 import { createClaudeRunner } from './translate/claudeRunner.js';
-import type { TranslateCreateOptions, TranslateUsageMeta } from './translate/engine.js';
+import type { TranslateCreateOptions, TranslateRun, TranslateUsageMeta } from './translate/engine.js';
 import { createPiRunner } from './translate/piRunner.js';
 import { translateSystemPromptHot, translateUserMessage } from './translate/prompt.js';
 import { TranslateService } from './translate/service.js';
@@ -30,7 +31,8 @@ function tmpDir(): string {
 }
 afterEach(() => {
   setLedgerSink(null);
-  for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  vi.unstubAllEnvs();
+  for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 
 const ROUTE: SubagentRoute = { backend: 'claude', group: 'claude', model: 'haiku', effort: null };
@@ -192,7 +194,77 @@ describe('Pi 文本运行器提示', () => {
 });
 
 // ---- ACP runner：把 onUsage 传给 pool.run ----
+describe('Codex 翻译运行器用量', () => {
+  it.each([true, false])('已发送的结果和历史用量保留，注入代次=%s', async guarded => {
+    const dir = tmpDir();
+    const onUsage = vi.fn();
+    const forgetSession = vi.fn();
+    const prewarm = vi.fn();
+    let generation = 3;
+    const runner = createCodexRunner({
+      backend: () => ({
+        prewarm, forgetSession,
+        async run(o) {
+          expect(o.routeAccountId).toBe('same');
+          expect(o.accountGeneration).toBe(guarded ? 3 : undefined);
+          o.onSession?.('original', 'same');
+          generation++;
+          o.onUsage?.(pt('original'), null);
+          return { response: 'done', sessionId: 'original', stopReason: 'end_turn', toolCalls: 0 };
+        },
+      }),
+      cwd: () => dir, candidates: () => ['same'],
+      ...(guarded ? { executionGeneration: () => generation } : {}),
+    }, { backend: 'codex', group: 'codex', model: null, effort: null });
+    const input: TranslateRun = { text: 'hi', lang: 'zh', signal: new AbortController().signal, onDelta: vi.fn(), onUsage };
+    try {
+      const result = await runner.run(input);
+      expect(result.text).toBe('done');
+      expect(onUsage).toHaveBeenCalledWith(pt('original'), { backend: 'codex', account: 'same' });
+      if (guarded) {
+        expect(prewarm).toHaveBeenCalledWith(dir, 'same', 3);
+        expect(forgetSession).not.toHaveBeenCalled();
+        await expect(runner.run(input)).rejects.toThrow('账号已失效');
+      } else {
+        expect(prewarm).toHaveBeenCalledWith(dir, 'same');
+        expect(forgetSession).toHaveBeenCalledWith('same', 'original');
+      }
+    } finally { runner.dispose(); }
+  });
+});
+
 describe('ACP 翻译运行器用量', () => {
+  it('未安装、账号不匹配不预热，Dsh 捕获失效不启动，也不回退其它账号', async () => {
+    const dir = tmpDir();
+    let installed = false;
+    let matched = false;
+    const spawn = vi.fn((): never => { throw new Error('unexpected spawn'); });
+    const captureAccount = vi.fn(() => () => false);
+    const pools = new AcpTranslatePools({
+      bin: () => installed ? 'fake-dsh' : null, candidates: () => ['a', 'b'],
+      accountFor: (_, id) => ({ id: matched ? id : 'b', dir }),
+      cwd: () => dir, captureAccount, poolOptions: { spawn },
+    });
+    const route: SubagentRoute = { backend: 'dsh', group: 'dsh', model: null, effort: null };
+    try {
+      expect(() => pools.create(route)).toThrow('没有安装');
+      installed = true;
+      expect(() => pools.create(route)).toThrow('没有可用');
+      expect(captureAccount).not.toHaveBeenCalled();
+      matched = true;
+      const runner = pools.create(route);
+      try {
+        await expect(runner.ready).rejects.toThrow('账号已失效');
+        expect(captureAccount.mock.calls).toEqual([['dsh', 'a']]);
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        runner.dispose();
+      }
+    } finally {
+      pools.dispose();
+    }
+  });
+
   it('pool.run 收到 onUsage，上报的点带 backend 与账号；没有 onUsage 时不传', async () => {
     const dir = tmpDir();
     const pools = new AcpTranslatePools({ bin: () => 'agy', candidates: () => ['a1'], accountFor: (_b, id) => ({ id, dir: null }), cwd: () => dir });
@@ -333,13 +405,23 @@ describe('sessions 汇总翻译用量', () => {
 
   it('usage.subs 含翻译 token；subagentCosts 多出 source=translate 一项，按价格表计价；沿 fork 链收集', async () => {
     const tmp = tmpDir();
-    const prev = process.env.CLAUDE_CONFIG_DIR;
-    process.env.CLAUDE_CONFIG_DIR = tmp;
+    for (const key of [
+      'HOME', 'USERPROFILE', 'COSYEE_HOME', 'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR',
+      'APPDATA', 'LOCALAPPDATA', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CODEX_HOME', 'DSH_HOME', 'PI_HOME', 'PI_CODING_AGENT_DIR',
+      'AGY_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME', 'CODEBUDDY_HOME', 'CODEBUDDY_CONFIG_DIR', 'KIRO_HOME', 'KIRO_CLI_HOME',
+      'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+      'COSYEE_AGY_ACCOUNTS_DIR', 'COSYEE_CODEX_ACCOUNTS_DIR', 'COSYEE_CODEBUDDY_ACCOUNTS_DIR',
+      'COSYEE_DSH_ACCOUNTS_DIR', 'COSYEE_PI_ACCOUNTS_DIR', 'COSYEE_KIROCLI_DIR',
+    ]) vi.stubEnv(key, path.join(tmp, key));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', tmp);
+    const store = new StateStore(path.join(tmp, 'state.json'));
+    let sessions: Sessions | undefined;
     try {
       const dir = path.join(tmp, 'projects', encodeCwd(CWD));
       fs.mkdirSync(dir, { recursive: true });
       for (const id of [SID, FORK]) fs.writeFileSync(path.join(dir, `${id}.jsonl`), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } })}\n`);
-      const sessions = new Sessions(new DotState(new StateStore(path.join(tmp, 'state.json'))));
+      await store.load();
+      sessions = new Sessions(new DotState(store));
       const usages: Record<string, CachePoint[]> = {
         [SID]: [pt('t1', { input: 1000, read: 2000, output: 500 })],
         [FORK]: [pt('t2', { input: 10, read: 0, output: 5, model: 'some-unknown-model' })],
@@ -363,8 +445,8 @@ describe('sessions 汇总翻译用量', () => {
       usages[FORK] = [];
       expect((await sessions.subagentCosts(SID, CWD, BUILTIN_PRICES)).some((c) => c.source === 'translate')).toBe(false);
     } finally {
-      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-      else process.env.CLAUDE_CONFIG_DIR = prev;
+      sessions?.titles.close();
+      try { await store.idle(); } finally { store.closeAccounts(); }
     }
   });
 });

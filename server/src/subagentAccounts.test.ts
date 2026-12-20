@@ -28,13 +28,26 @@ import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { createHandler } from './http.js';
 import { setActiveConfigDir, subagentAccountDir } from './paths.js';
 import { StateStore, Workspaces } from './workspaces.js';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 let tmp: string;
 let base: string;
 let root: string;
 let subRoot: string;
 let cosyeeDir: string;
-const saved: Record<string, string | undefined> = {};
+const stores = new TestStores();
+const instances: Accounts[] = [];
+let store: StateStore;
+
+function openStore(file: string) {
+  return stores.track(new StateStore(file, { file: `${file}.sqlite` }));
+}
+
+async function loadAccounts() {
+  store = openStore(path.join(tmp, 'state.json'));
+  await store.load();
+}
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-subacc-'));
@@ -43,23 +56,19 @@ beforeEach(() => {
   subRoot = path.join(tmp, 'subagents');
   cosyeeDir = path.join(tmp, 'cosyee');
   fs.mkdirSync(base, { recursive: true });
-  for (const k of ['CLAUDE_CONFIG_DIR', 'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_HOME']) {
-    saved[k] = process.env[k];
-  }
-  process.env.CLAUDE_CONFIG_DIR = base;
-  process.env.COSYEE_ACCOUNTS_DIR = root;
-  process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = subRoot;
-  process.env.COSYEE_HOME = cosyeeDir;
+  stubFixtureHome(tmp);
+  vi.stubEnv('CLAUDE_SECURESTORAGE_CONFIG_DIR', undefined);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', root);
+  vi.stubEnv('COSYEE_SUBAGENT_ACCOUNTS_DIR', subRoot);
+  vi.stubEnv('COSYEE_HOME', cosyeeDir);
   setActiveConfigDir(null);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const acc of instances.splice(0)) acc.dispose();
   setBeforeClaudeEnv(null);
   setActiveConfigDir(null);
-  for (const [k, v] of Object.entries(saved)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
-  }
+  try { await stores.close(); } finally { vi.unstubAllEnvs(); }
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
@@ -99,7 +108,7 @@ class FakeProc extends EventEmitter {
   stderr = new PassThrough();
   exitCode: number | null = null;
   signalCode: string | null = null;
-  pid = 12345;
+  pid = 0; // 假进程不能让 Windows 的取消路径调用 taskkill。
   exit(code: number) {
     this.exitCode = code;
     this.emit('close', code, null);
@@ -111,7 +120,6 @@ class FakeProc extends EventEmitter {
 }
 
 function makeAccounts(opts: { subagentSpace?: Parameters<typeof prepareSubagentSpace>[2] } = {}) {
-  const store = new StateStore(path.join(tmp, 'state.json'));
   const events: string[] = [];
   let proc: FakeProc | null = null;
   let env: NodeJS.ProcessEnv | null = null;
@@ -133,6 +141,7 @@ function makeAccounts(opts: { subagentSpace?: Parameters<typeof prepareSubagentS
     },
     subagentSpace: opts.subagentSpace,
   });
+  instances.push(accounts);
   accounts.init();
   return { store, accounts, events, proc: () => proc!, env: () => env! };
 }
@@ -151,7 +160,7 @@ function addClaudeAccount(
 }
 
 describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
-  it('老数据没有 subagent 时迁移为当时的 active 账号；active 为 null 时为 default', () => {
+  it('老数据没有 subagent 时保留 active 或 null，不写显式委派默认', async () => {
     const file = path.join(tmp, 'state-migrate.json');
     const dirA = path.join(root, 'acc001');
     writeJson(file, {
@@ -162,7 +171,9 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
         sessions: {},
       },
     });
-    const store1 = new StateStore(file);
+    const store1 = openStore(file);
+    await store1.load();
+    expect(store1.state.accounts.active).toBe('acc001');
     expect(store1.state.delegateDefaultAccounts.claude).toBeUndefined();
 
     const file2 = path.join(tmp, 'state-migrate-default.json');
@@ -174,11 +185,13 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
         sessions: {},
       },
     });
-    const store2 = new StateStore(file2);
+    const store2 = openStore(file2);
+    await store2.load();
+    expect(store2.state.accounts.active).toBeNull();
     expect(store2.state.delegateDefaultAccounts.claude).toBeUndefined();
   });
 
-  it('旧 subagent.claude 指向不存在的账号 id 时忽略；存在时迁移进 delegateDefaultAccounts.claude', () => {
+  it('旧 subagent.claude 指向不存在的账号 id 时忽略；存在时迁移进 delegateDefaultAccounts.claude', async () => {
     const file = path.join(tmp, 'state-sanitize.json');
     const dirA = path.join(root, 'acc001');
     writeJson(file, {
@@ -190,9 +203,14 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
         subagent: { claude: 'ghost99' },
       },
     });
-    expect(new StateStore(file).state.delegateDefaultAccounts.claude).toBeUndefined();
+    const ghost = openStore(file);
+    await ghost.load();
+    expect(ghost.state.accounts.list.map(a => a.id)).toEqual(['acc001']);
+    expect(ghost.state.delegateDefaultAccounts.claude).toBeUndefined();
+    expect(ghost.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
 
-    writeJson(file, {
+    const validFile = path.join(tmp, 'state-valid.json');
+    writeJson(validFile, {
       accounts: {
         list: [{ id: 'acc001', label: 'A', dir: dirA, createdAt: 1 }],
         active: null,
@@ -201,11 +219,23 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
         subagent: { claude: 'acc001' },
       },
     });
-    expect(new StateStore(file).state.delegateDefaultAccounts.claude).toBe('acc001');
+    const valid = openStore(validFile);
+    await valid.load();
+    expect(valid.state.delegateDefaultAccounts.claude).toBe('acc001');
+    expect(valid.accountDb.snapshot().delegateDefaults.claude).toBe('acc001');
+  });
+
+  it('显式委派默认指向孤儿账号仍拒绝迁移', async () => {
+    const file = path.join(tmp, 'orphan.json');
+    writeJson(file, { delegateDefaultAccounts: { claude: 'ghost99' } });
+    const bytes = fs.readFileSync(file);
+    await expect(openStore(file).load()).rejects.toThrow('账号库未成功加载');
+    expect(fs.readFileSync(file)).toEqual(bytes);
   });
 });
 
 describe('POST /api/accounts/subagent', () => {
+  beforeEach(loadAccounts);
   it('成功设置并返回 AccountList + 广播 refresh；未知 id 404；未登录 400', async () => {
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 5000 });
     const a = makeAccounts();
@@ -213,7 +243,7 @@ describe('POST /api/accounts/subagent', () => {
     // 添加一个未登录的账号（手动插入并建空目录）
     const unloggedDir = path.join(root, 'unlog1');
     fs.mkdirSync(unloggedDir, { recursive: true });
-    a.store.state.accounts.list.push({ id: 'unlog1', label: '未登录', dir: unloggedDir, createdAt: Date.now() });
+    a.store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'unlog1', label: '未登录', dir: unloggedDir, createdAt: Date.now() } }]);
 
     let port = 0;
     const handler = createHandler({
@@ -368,6 +398,7 @@ describe('子代理配置空间：共享链接、隔离项、凭据复制与 .cl
 });
 
 describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保护 + 失败记录）', () => {
+  beforeEach(loadAccounts);
   it('时机 ①②③：主→子、子→主、主代理启动前子→主，较新者胜，旧的不覆盖新的', () => {
     writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 1000, refreshToken: 'r1' });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
@@ -446,7 +477,8 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
 });
 
 describe('账号移除清理与主代理模式隔离', () => {
-  it('移除账号时删除其子代理空间、保留基础目录共享内容，并让 subagent.claude 退回 default', async () => {
+  beforeEach(loadAccounts);
+  it('移除账号时保留子代理空间、凭据与基础目录共享内容，并让 subagent.claude 退回 default', async () => {
     fs.mkdirSync(path.join(base, 'skills', 'keep-me'), { recursive: true });
     fs.writeFileSync(path.join(base, 'settings.json'), '{"keep":true}');
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000 });
@@ -457,8 +489,14 @@ describe('账号移除清理与主代理模式隔离', () => {
     const prep = a.accounts.prepareSubagent(work.id)!;
     expect(fs.existsSync(prep.dir)).toBe(true);
 
+    const credentials = [work.dir, prep.dir].map(dir => path.join(dir, '.credentials.json'));
+    const before = credentials.map(file => fs.readFileSync(file));
     await a.accounts.remove(work.id);
-    expect(fs.existsSync(prep.dir)).toBe(false);
+    credentials.forEach((file, i) => expect(fs.readFileSync(file).equals(before[i]!)).toBe(true));
+    const key = { family: 'claude' as const, id: work.id };
+    expect(a.store.accountDb.get(key)).toMatchObject({ dir: work.dir, removedAt: expect.any(Number) });
+    expect(a.store.accountDb.hasReservedId(key)).toBe(true);
+    expect(a.store.accountDb.hasReservedDir(work.dir)).toBe(true);
     expect(a.accounts.list().subagent?.claude).toBe(DEFAULT_ID);
     expect(a.store.state.delegateDefaultAccounts.claude).toBeUndefined();
     // 基础目录的共享项毫发无损
@@ -506,6 +544,7 @@ describe('凭据存储目录（CLAUDE_SECURESTORAGE_CONFIG_DIR）', () => {
 });
 
 describe('ClaudeBackend：新会话 / 续接目录与 API/Kiro 环境来源', () => {
+  beforeEach(loadAccounts);
   function mockSpawnSuccess(onCall: (args: string[], env: NodeJS.ProcessEnv) => void) {
     return ((_cmd: string, args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
       onCall([...args], opts.env ?? {});
@@ -598,7 +637,11 @@ describe('ClaudeBackend：新会话 / 续接目录与 API/Kiro 环境来源', ()
       authType: 'authToken',
       kiro: { method: 'apiKey', credentialId: 1, keyId: 2 },
     });
-    a.accounts.setSubagentClaude(kiroId);
+    a.store.accountDb.write([
+      { op: 'api', key: { family: 'claude', id: kiroId }, config: { kind: 'kiro' } },
+      { op: 'delegate', group: 'kiro', id: kiroId },
+    ]);
+    expect(() => a.accounts.setSubagentClaude(kiroId)).toThrow('请选择 Claude 订阅账号');
 
     const hookDirs: string[] = [];
     setBeforeClaudeEnv((d) => hookDirs.push(d));
@@ -617,6 +660,7 @@ describe('ClaudeBackend：新会话 / 续接目录与 API/Kiro 环境来源', ()
 
     const res = await backend.run({
       cwd: tmp,
+      routeAccountId: a.store.state.delegateDefaultAccounts.kiro,
       prompt: 'hi',
       signal: new AbortController().signal,
     });

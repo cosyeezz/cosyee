@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { UsageInfo } from '@cosyee/shared';
 import { SwitchAccountDialog, defaultModelConfig, lowText, lowestWindow, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
-import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
+import { openSelect, pickSelect, selectValue, stubSelectDom } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -122,12 +122,89 @@ describe('SwitchAccountDialog', () => {
   });
 
   it('pickOnly：只有「选择」，没有模型下拉与「立即执行」', async () => {
-    const p = mount({ pickOnly: true, stopped: true, defaults: { model: 'm1', effort: 'high' }, models: { b: MODELS } });
+    const p = mount({ pickOnly: true, stopped: true, defaults: { model: 'm1', effort: 'high' }, models: { b: MODELS }, onNeedModels: vi.fn() });
     expect(dlg().querySelector('[aria-label="模型"]')).toBeNull();
     expect(btn('立即执行')).toBeUndefined();
     expect(btn('仅切换')).toBeUndefined();
     await click(btn('选择'));
     expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b' }));
+    expect(p.onNeedModels).not.toHaveBeenCalled();
+  });
+
+  it.each(['agy', 'pi', 'codex'] as const)('%s：初开、切号不读目录；未展开可只换号，不带上个账号模型', async (engine) => {
+    const p = mount({ engine, defaults: { model: 'previous', effort: 'high' }, onNeedModels: vi.fn() });
+    await click(radios()[1]!);
+    expect(dlg().querySelector<HTMLButtonElement>('[aria-label="模型"]')!.disabled).toBe(false);
+    expect(btn('仅切换').disabled).toBe(false);
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith({ account: 'c', run: false });
+    expect(p.onNeedModels).not.toHaveBeenCalled();
+  });
+
+  it.each(['agy', 'pi', 'codex'] as const)('%s：仅展开读取目标；列表抵达后下拉仍开着，记忆与手选有效', async (engine) => {
+    const p = mount({
+      engine, models: { c: { list: null, map: null } }, onNeedModels: vi.fn(),
+      defaults: { model: '', effort: 'medium' }, memory: { c: { model: 'm2', effort: 'high' } },
+    });
+    await click(radios()[1]!);
+    expect(p.onNeedModels).not.toHaveBeenCalled();
+    const trigger = dlg().querySelector<HTMLElement>('[aria-label="模型"]')!;
+    expect(await openSelect(trigger)).toEqual(['正在加载模型…']);
+    expect(p.onNeedModels).toHaveBeenCalledTimes(1);
+    expect(p.onNeedModels).toHaveBeenCalledWith('c');
+    act(() => root!.render(<SwitchAccountDialog {...p} models={{ c: MODELS }} />));
+    expect(dlg().querySelector('[aria-label="模型"]')).toBe(trigger);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(selectValue(trigger)).toBe('m2');
+    const opt = document.querySelector<HTMLElement>('[role="option"][data-value="m3"]')!;
+    await act(async () => { opt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(p.onNeedModels).toHaveBeenCalledTimes(1);
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith({ account: 'c', model: 'm3', effort: 'high', run: false });
+  });
+
+  it('Claude 映射不依赖目录；鼠标和键盘展开才通知，思考程度不读模型', async () => {
+    const p = mount({
+      models: { b: { list: null, map: { alias: { opus: { id: 'mapped', label: '映射模型' } } } } },
+      defaults: { model: 'opus', effort: 'medium' }, onNeedModels: vi.fn(),
+    });
+    const trigger = dlg().querySelector<HTMLElement>('[aria-label="模型"]')!;
+    expect(selectValue(trigger)).toBe('opus');
+    await pickSelect(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!, 'high');
+    expect(p.onNeedModels).not.toHaveBeenCalled();
+    expect((await openSelect(trigger)).join(' ')).toContain('映射模型');
+    expect(p.onNeedModels).toHaveBeenCalledTimes(1);
+    expect(p.onNeedModels).toHaveBeenCalledWith('b');
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(p.onNeedModels).toHaveBeenCalledTimes(1);
+    stubSelectDom();
+    await act(async () => {
+      trigger.dispatchEvent(Object.assign(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }), { pointerType: 'mouse' }));
+    });
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(p.onNeedModels).toHaveBeenCalledTimes(2);
+    expect(p.onNeedModels).toHaveBeenLastCalledWith('b');
+  });
+
+  it('Codex 已加载空表仍禁用仅切换和立即执行', () => {
+    mount({ engine: 'codex', stopped: true, defaults: { model: 'm1', effort: 'high' }, models: { b: { list: [], map: null } }, onNeedModels: vi.fn() });
+    expect(dlg().textContent).toContain('该账号暂无可用模型');
+    expect(btn('仅切换').disabled).toBe(true);
+    expect(btn('立即执行').disabled).toBe(true);
+  });
+
+  it('已选账号变为不可用时不提交旧选择，显式选择可用账号才能改绑', async () => {
+    const p = mount({ stopped: true, defaults: { model: 'opus', effort: 'high' }, onNeedModels: vi.fn() });
+    const targets = p.targets.map(t => t.id === 'b' ? { ...t, disabled: true } : t);
+    act(() => root!.render(<SwitchAccountDialog {...p} targets={targets} />));
+    expect(btn('仅切换').disabled).toBe(true);
+    expect(btn('立即执行').disabled).toBe(true);
+    await click(radios()[1]!);
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'c', run: false }));
+    expect(p.onNeedModels).not.toHaveBeenCalled();
   });
 
   it('模型默认值：账号记忆 → 全局默认 → 列表第一项，确认时带上所选模型', async () => {

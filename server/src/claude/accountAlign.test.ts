@@ -101,17 +101,32 @@ describe('Manager.alignConfigToAccount', () => {
 
   function setup(extra: { deferRecover?: boolean; remembered?: Record<string, SessionConfig>; defaults?: SessionConfig | null } = {}) {
     const apiDir = path.join(tmp, 'acc-api');
-    writeApiConfig(apiDir, { baseUrl: 'https://gw.example.com', apiKey: 'sk-x', authType: 'apiKey', models: MAPPED, modelsCustom: true });
+    const credentials = { baseUrl: 'https://gw.example.com', apiKey: 'sk-x', authType: 'apiKey' as const };
+    writeApiConfig(apiDir, credentials);
     const subDir = path.join(tmp, 'acc-sub');
     fs.mkdirSync(subDir, { recursive: true });
     const dirs: Record<string, string | null> = { api1: apiDir, sub1: subDir, default: null };
-    const accounts = {
-      resolve: () => ({ id: 'default', dir: null }),
+    const bindings = new Map<string, string>();
+    const accounts: SessionAccounts = {
+      boundAccount: sid => bindings.get(sid) ?? null,
+      sessionAccountState: sid => {
+        const id = bindings.get(sid) ?? 'default';
+        return { id, missing: !Object.hasOwn(dirs, id) };
+      },
+      resolve: sid => {
+        const { id, missing } = accounts.sessionAccountState!(sid);
+        if (missing) throw new Error('会话账号不可用');
+        return { id, dir: dirs[id]! };
+      },
+      resolveApi: (id, dir) => id === 'api1' && dir === apiDir
+        ? { ...credentials, models: MAPPED, modelsCustom: true } : null,
       prepare: () => {},
-      bind: () => {},
-      validateTarget: (id: string) => (id in dirs ? { ok: true as const, dir: dirs[id]! } : { ok: false as const, code: 404 as const, error: 'x' }),
-    } as unknown as SessionAccounts;
-    const store = new StateStore(path.join(tmp, 'state.json'));
+      bind: (sid, id) => { if (Object.hasOwn(dirs, id)) bindings.set(sid, id); },
+      validateTarget: id => Object.hasOwn(dirs, id) ? { ok: true, dir: dirs[id]! } : { ok: false, code: 404, error: '账号不存在' },
+    };
+    const file = path.join(fs.mkdtempSync(path.join(tmp, 'state-')), 'state.json');
+    fs.writeFileSync(file, '{}');
+    const store = new StateStore(file, { groupsFile: null });
     const cfgMap = new Map<string, SessionConfig>();
     const manager = new Manager({
       deferRecover: extra.deferRecover,
@@ -123,7 +138,8 @@ describe('Manager.alignConfigToAccount', () => {
     });
     const msgs: any[] = [];
     manager.addClient({ send: (m: any) => msgs.push(m) } as any);
-    return { manager, cfgMap, msgs };
+    store.closeAccounts();
+    return { manager, cfgMap, msgs, accounts };
   }
 
   it('deferRecover 延后恢复且只启动一次', () => {
@@ -149,16 +165,19 @@ describe('Manager.alignConfigToAccount', () => {
   });
 
   it('订阅账号型号切到映射账号：记忆优先', () => {
-    const { manager, cfgMap } = setup({ remembered: { api1: { model: 'deepseek-v4', effort: 'low' } }, defaults: { model: 'haiku', effort: 'medium' } });
+    const { manager, cfgMap, accounts } = setup({ remembered: { api1: { model: 'deepseek-v4', effort: 'low' } }, defaults: { model: 'haiku', effort: 'medium' } });
+    accounts.bind('s1', 'api1');
     cfgMap.set('s1', { model: 'opus', effort: 'high' });
     expect(manager.alignConfigToAccount('s1', 'api1')).toEqual({ model: 'deepseek-v4', effort: 'low' });
   });
 
   it('没有记忆时回落到全局默认，再回落到第一个可用模型', () => {
     const a = setup({ defaults: { model: 'haiku', effort: 'medium' } });
+    a.accounts.bind('s1', 'api1');
     a.cfgMap.set('s1', { model: 'opus', effort: 'high' });
     expect(a.manager.alignConfigToAccount('s1', 'api1')).toEqual({ model: 'haiku', effort: 'medium' });
     const b = setup();
+    b.accounts.bind('s1', 'api1');
     b.cfgMap.set('s1', { model: 'opus', effort: 'high' });
     expect(b.manager.alignConfigToAccount('s1', 'api1')).toEqual({ model: 'sonnet', effort: 'high' });
   });
