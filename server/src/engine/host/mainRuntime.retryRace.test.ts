@@ -365,17 +365,36 @@ it.each(['解绑观察者', '绑定目录变更', '启动即退出'])('驱动启
 });
 
 it('prompt 未确认就退出，不留下可被普通队列再次交付的系统消息', async () => {
-  const h = await setup();
+  const markUnread = vi.fn();
+  const h = await setup({ markUnread });
   h.hooks.prompt = async () => {
     h.hooks.emit!({ kind: 'exit', data: { reason: 'crashed' } });
     throw new Error('失联');
   };
   await h.poll();
-  expect(h.prompts).toEqual(['a']);
-  expect(h.session.state().queue).toEqual([]);
-  expect(h.registry.store.pending('s')).toEqual([]);
-  expect(h.stops.get('s')).toMatchObject({ state: 'stopped', attempts: 2, at: waiting.at, retryAt: waiting.retryAt });
-  expect(h.onError).toHaveBeenCalledOnce();
+  const { receipts } = h.registry.store;
+  const blocked = receipts.blocked('s');
+  expect(blocked).toHaveLength(1);
+  const { attempt, item } = blocked[0]!;
+  expect(item.messageId).toBeTruthy();
+  function expectStopped() {
+    const { queue } = h.session.state();
+    expect(h.prompts).toEqual(['a']);
+    expect(queue).toMatchObject([{ source: 'system', state: 'started' }]);
+    expect(queue).toEqual([item]);
+    expect(queue.filter(entry => entry.state !== 'started')).toEqual([]);
+    expect(receipts.systemHead('s', attempt)).toBe(item.messageId);
+    expect(h.registry.store.pending('s')).toEqual([]);
+    const stop = h.stops.get('s');
+    expect(stop).toMatchObject({ state: 'stopped', attempts: 2, at: waiting.at, retryAt: waiting.retryAt });
+    expect(stop?.reason).toContain('未确认');
+    expect(h.onError).toHaveBeenCalledOnce();
+    expect(markUnread.mock.calls).toEqual([['s']]);
+  }
+  expectStopped();
+  await h.poll();
+  expect(receipts.blocked('s')).toEqual(blocked);
+  expectStopped();
 });
 
 it.each(['取消', '改期', '成功'])('实际调用 prompt 后%s，不能撤回已发调用或用迟到的拒绝覆盖新记录', async change => {

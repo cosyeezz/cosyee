@@ -838,11 +838,52 @@ it.each(['未装配目录', '权威目录'])('热点 SQL 对照 %s，同一在�
     await h.poll();
     samples.push(sql.mock.calls.length);
     expect(sql.mock.calls.filter(([query]) => query === batchSql)).toHaveLength(1);
+    const queries = sql.mock.calls.map(([query]) => query.trim().replace(/\s+/g, ' '));
+    const matching = (prefix: string) => queries.filter(query => query.startsWith(prefix));
+    const once = (prefix: string) => {
+      const hits = matching(prefix);
+      expect(hits).toHaveLength(1);
+      return hits[0]!;
+    };
+
+    once('SELECT s,attempt FROM delivery_receipts INDEXED BY ');
+    const sessionRead = 'SELECT data FROM sessions WHERE id=?';
+    expect(queries.filter(query => query === sessionRead)).toHaveLength(4);
+    expect(matching('SELECT 1 FROM delivery_receipts ')).toHaveLength(4);
+    expect(matching('PRAGMA ')).toEqual([
+      'PRAGMA synchronous=FULL', 'PRAGMA synchronous', 'PRAGMA synchronous=NORMAL', 'PRAGMA synchronous',
+    ]);
+    once('SELECT 1 FROM stops st JOIN journal_identity ');
+    const attempt = once('INSERT INTO delivery_attempts(');
+    const binding = queries.indexOf(attempt) + 1;
+    expect(queries[binding]).toBe(sessionRead);
+    expect(queries[binding + 1]).toBe(once('INSERT INTO delivery_bindings('));
+    once('INSERT INTO delivery_origins(');
+    const head = once('INSERT INTO delivery_receipts(');
+    expect(head).toContain("'prompt',0,?,'reserved'");
+    expect(head).not.toContain('FROM inputs');
+    once("UPDATE delivery_receipts SET state='confirmed'");
+    once('UPDATE delivery_origins SET payload=NULL');
+
+    // 两种目录配置的监听者集合不同；写卡和删卡通知都要防同步重入或跨连接改卡。
+    const stopReads = (part: string[]) => part.filter(query =>
+      query.startsWith("SELECT data,(SELECT token FROM journal_identity WHERE kind='stop'")).length;
+    const write = queries.indexOf(once('UPDATE stops SET '));
+    const reserve = queries.indexOf('PRAGMA synchronous=FULL');
+    const clear = queries.indexOf(once('DELETE FROM stops '));
+    expect(stopReads(queries)).toBe(mode === '权威目录' ? 17 : 10);
+    expect([
+      stopReads(queries.slice(0, write)), stopReads(queries.slice(write + 1, reserve)), stopReads(queries.slice(clear + 1)),
+    ]).toEqual(mode === '权威目录' ? [7, 6, 4] : [4, 4, 2]);
     expect(h.stops.get('s')).toBeNull();
   }
   expect(h.prompts).toEqual(['a', 'a', 'a', 'a']);
   expect(h.onError).not.toHaveBeenCalled();
-  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 31 : 28));
+  // 每轮固定 17 次：批查、绑定读、未决检查、同步设置与读回、令牌与预留、开轮确认。
+  const fixed = 1 + 1 + 4 + 4 + 5 + 2;
+  const rechecks = mode === '权威目录' ? 8 : 4;
+  expect(samples.map(total => total - fixed - rechecks)).toEqual(Array(3).fill(mode === '权威目录' ? 31 : 28));
+  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 56 : 49));
   console.info('hot SQL', mode, samples);
 });
 

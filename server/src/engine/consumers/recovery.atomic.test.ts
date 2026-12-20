@@ -3,7 +3,12 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
-import type { EngineMessage } from '@cosyee/shared';
+import type { EngineMessage, EngineQueueItem, StopInfo } from '@cosyee/shared';
+import type { DriverSession } from '../contract.js';
+import type { MainRetryActions } from '../host/engineAvailability.js';
+import { MainRuntime } from '../host/mainRuntime.js';
+import { RecoveredQueue } from '../host/recoveredQueue.js';
+import { Store } from '../runtime/store.js';
 import { fixture } from '../runtime/fake-adapter.js';
 import { MainSessions } from './main.js';
 import { Recovery } from './recovery.js';
@@ -205,5 +210,597 @@ it.each(['new-1', 'reply-B'])('实际受理 %s 后回滚，关库重开保留两
         ]);
       }
     } finally { await recovery.dispose(); await sessions.dispose(); await next.dispose(); next.release('hold'); }
+  }
+});
+
+const now = 4_000_000_000_000;
+const waiting: StopInfo = {
+  kind: 'rate_limit', account: 'a', state: 'waiting', attempts: 2, at: now - 200, retryAt: now - 100, reason: '限流',
+};
+const retrying: StopInfo = { ...waiting, state: 'retrying', attempts: 3, at: now };
+const retryText = '【自动重试】上一次请求因额度用尽中断，请从中断处继续，不要重复已完成的步骤。';
+const journal = JSON.stringify({ reason: '限流' });
+const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+
+function seed(f: ReturnType<typeof fixture>, sessionId = 's') {
+  const account = { type: f.type, machine: f.registry.machine, accountId: 'a' };
+  f.registry.store.save({ sessionId, kind: 'chat', account, cwd: f.cwd, model: 'one',
+    revision: 0, createdAt: 1, lastActiveAt: 1 });
+}
+
+it('未发送的普通 retrying 恢复 waiting，已预留的重试和中断只提示未读且不吞新轮', async () => {
+  const database = file();
+  const f = fixture(true, { database });
+  const db = new DatabaseSync(database);
+  const { store } = f.registry;
+  const head: EngineQueueItem = { ...msg('head'), mode: 'queue', source: 'system', at: now };
+  try {
+    for (const id of ['unsent', 'sent', 'interrupted']) seed(f, id);
+    store.writeStop('unsent', retrying, now);
+    store.writeStop('sent', retrying, now);
+    const token = store.readStopRow('sent')!.identity.token!;
+    expect(store.receipts.reserve('sent', 'retry', [head], 'prompt', { origin: { kind: 'retry', token } }))
+      .toMatchObject({ ids: ['head'] });
+    db.exec("INSERT INTO inflight(s,t) VALUES('interrupted','old')");
+    expect(store.receipts.reserve('interrupted', 'resume', [head], 'prompt',
+      { origin: { kind: 'interrupted', turnId: 'old' } })).toMatchObject({ ids: ['head'] });
+    const peer = new Store(database);
+    try {
+      const stops = new StopStore(peer, { now: () => now });
+      expect(stops.get('unsent')).toEqual({ ...retrying, state: 'waiting' });
+      expect(stops.get('sent')?.state).not.toBe('waiting');
+      expect(peer.receipts.retryState('sent', token)).toBe('reserved');
+      expect(peer.receipts.retryState('sent', null)).toBeUndefined();
+      const markUnread = vi.fn(), schedule = vi.fn(() => () => {});
+      const recovery = new Recovery({ store: peer, stops, markUnread, schedule, now: () => now,
+        canResume: () => true, resume: id => f.registry.session(id) });
+      try {
+        recovery.start();
+        await nextTurn();
+        expect(markUnread.mock.calls.map(([id]) => id).sort()).toEqual(['interrupted', 'sent']);
+        expect(schedule).not.toHaveBeenCalled();
+        expect(stops.listDue(now).map(row => row.sessionId)).toEqual(['unsent']);
+        expect(stops.get('sent')).toMatchObject({ account: 'a', attempts: 3 });
+        expect(stops.get('interrupted')).toMatchObject({ kind: 'interrupted', state: 'stopped',
+          reason: '消息是否已送达尚未确认，请选择重发或放弃。' });
+        expect([...store.inflight()]).toEqual([]);
+        db.exec("INSERT INTO inflight(s,t) VALUES('interrupted','new')");
+        expect(stops.markUnconfirmed('interrupted', 'resume', 'old')).toBe(false);
+        expect(stops.markUnconfirmed('interrupted', 'resume', 'new')).toBe(false);
+        expect(store.hasInflight('interrupted', 'new')).toBe(true);
+        expect(store.receipts.hasPending('interrupted', 'resume', 'old')).toBe(true);
+        expect(f.requests).toEqual([]);
+      } finally { await recovery.dispose(); }
+    } finally { peer.close(); }
+  } finally { db.close(); await f.dispose(); }
+});
+
+// 只暂缓假驱动的开轮回执。重试准入、投递和恢复仍由本机宿主处理。
+async function retryHost(database: string, fresh: boolean, observe?: (f: ReturnType<typeof fixture>) => void,
+    switching?: { stop: StopInfo; actions: MainRetryActions }) {
+  const f = fixture(true, { database });
+  observe?.(f);
+  const { registry } = f;
+  const { store } = registry;
+  const markUnread = vi.fn(), onError = vi.fn();
+  const runtime = new MainRuntime({
+    registry, now: () => now, markUnread, onError, optionsFor: () => ({ onError }),
+    ...(switching && { retryActions: switching.actions }),
+    scheduler: { register: vi.fn(), unregister: vi.fn(), upsertKeyed: vi.fn() },
+    canResume: () => true, schedule: vi.fn(() => () => {}), stopDelivery: vi.fn(),
+    shuttingDown: () => false, draining: () => false, holding: () => false,
+    hasBackground: () => false, hasRunningDelegateJobs: () => false,
+    isQuotaCompactActive: () => false, isHostCompacting: () => false,
+  });
+  try {
+    if (fresh) { seed(f); runtime.stops.set('s', switching?.stop ?? waiting); }
+    await runtime.start();
+    const main = await runtime.mains.resume('s');
+    const session = await registry.session('s');
+    const { driver } = await registry.placement.driver(session.record.account);
+    const start = driver.start.bind(driver);
+    const prompts: Parameters<DriverSession['prompt']>[0][] = [];
+    let deliver!: () => Promise<void>;
+    driver.start = async (spec, emit) => {
+      const live = await start(spec, emit);
+      return { ...live, async prompt(request) {
+        prompts.push(request);
+        deliver = () => live.prompt(request);
+      } };
+    };
+    await nextTurn();
+    return { runtime, main, store, session, prompts, markUnread, onError, requests: f.requests,
+      async confirm() { await deliver(); await nextTurn(); } };
+  } catch (error) { await runtime.dispose(); throw error; }
+}
+
+it('系统重试受理未开轮的副本重启不复投，原库匹配开轮后只结算一次', async () => {
+  const database = file(), snapshot = file();
+  const h = await retryHost(database, true);
+  const db = new DatabaseSync(database);
+  let attempt: string, token: string, messageId: string;
+  try {
+    const before = h.store.readStopRow('s')!.identity.token;
+    expect(await h.main.retry(true)).toBe(true);
+    expect(h.prompts).toHaveLength(1);
+    messageId = h.prompts[0]!.messages[0]!.messageId;
+    const message = { messageId, source: 'system', content: [{ type: 'text', text: retryText }] };
+    expect(h.prompts[0]!.messages).toEqual([message]);
+    token = h.store.readStopRow('s')!.identity.token!;
+    expect(token).not.toBe(before);
+    expect(messageId).not.toBe(token);
+    expect(h.store.receipts.retryState('s', before)).toBeUndefined();
+    expect(h.store.receipts.retryState('s', token)).toBe('reserved');
+    expect(h.store.receipts.blocked('s')).toMatchObject([{ item: message }]);
+    attempt = h.store.receipts.blocked('s')[0]!.attempt;
+    expect([...h.store.inflight()]).toEqual([]);
+    db.prepare('VACUUM INTO ?').run(snapshot);
+    await h.confirm();
+    expect(h.requests).toMatchObject([{ messages: [message] }]);
+    expect(h.store.hasTurn('s', h.prompts[0]!.turnId)).toBe(true);
+    expect(h.store.receipts.retryState('s', token)).toBe('confirmed');
+    expect(h.store.receipts.blocked('s')).toEqual([]);
+    expect(h.store.readStopRow('s')).toBeUndefined();
+    expect(h.onError).not.toHaveBeenCalled();
+  } finally { db.close(); await h.runtime.dispose(); }
+  const cold = await retryHost(snapshot, false);
+  try {
+    expect(cold.markUnread.mock.calls).toEqual([['s']]);
+    expect(cold.store.receipts.retryState('s', token)).toBe('reserved');
+    expect(cold.store.receipts.systemHead('s', attempt)).toBe(messageId);
+    expect(await cold.main.retry(true)).toBe(false);
+    expect(await cold.main.retry()).toBe(false);
+    await cold.session.resumeQueue(() => true);
+    expect(cold.store.receipts.blocked('s')).toMatchObject([{ attempt, item: { messageId,
+      source: 'system', content: [{ type: 'text', text: retryText }] } }]);
+    expect(cold.prompts).toEqual([]);
+    expect(cold.requests).toEqual([]);
+    expect(cold.onError).not.toHaveBeenCalled();
+  } finally { await cold.runtime.dispose(); }
+});
+
+it('额度日志先落库、停卡前重开，同值换代后旧日志和停卡身份都不能代清', async () => {
+  const database = file();
+  const f = fixture(true, { database });
+  try {
+    seed(f);
+    expect(f.registry.store.writeQuotaJournal('s', journal, null)).toBeTruthy();
+    expect(f.registry.store.readStopRow('s')).toBeUndefined();
+  } finally { await f.dispose(); }
+  const store = new Store(database), peer = new Store(database);
+  try {
+    const stops = new StopStore(store, { now: () => now });
+    const old = store.readQuotaRow('s')!;
+    expect(old.value).toBe(journal);
+    expect(stops.get('s')).toBeNull();
+    const current = peer.writeQuotaJournal('s', journal, old.identity);
+    expect(current).toBeTruthy();
+    expect(current).not.toEqual(old.identity);
+    expect(store.clearQuotaJournal('s', journal, old.identity)).toBe(false);
+    expect(store.writeQuotaJournal('s', journal, old.identity)).toBe(false);
+    expect(stops.setIfCurrent('s', waiting, undefined, undefined, null)).toBe(true);
+    const card = store.readStopRow('s')!;
+    expect(store.clearQuotaJournal('s', journal, card.identity)).toBe(false);
+    expect(store.deleteStop('s', old.identity)).toBe(false);
+    expect(peer.readQuotaRow('s')).toEqual({ value: journal, identity: current });
+    expect(peer.readStopRow('s')).toEqual(card);
+    expect(peer.clearQuotaJournal('s', journal, store.readQuotaRow('s')!.identity)).toBe(true);
+    expect(store.readQuotaRow('s')).toBeUndefined();
+    expect(store.readStopRow('s')).toEqual(card);
+    expect(store.receipts.pendingSessions()).toEqual([]);
+  } finally { peer.close(); store.close(); }
+});
+
+it('停卡和日志同值换代后旧重试不得发出；受理开轮后清卡失败也不退回待投', async () => {
+  const database = file();
+  const h = await retryHost(database, true);
+  const peer = new Store(database);
+  const db = new DatabaseSync(database);
+  let token: string, id: string;
+  try {
+    peer.writeQuotaJournal('s', journal);
+    const old = peer.readQuotaRow('s')!;
+    const rewrite = vi.fn(() => {
+      peer.writeQuotaJournal('s', journal, old.identity);
+      return peer.writeStop('s', peer.readStop('s'), now);
+    });
+    const off = h.runtime.stops.onChange(rewrite, 's');
+    try { expect(await h.main.retry(true)).toBe(false); } finally { off(); }
+    expect(rewrite).toHaveBeenCalledOnce();
+    expect(rewrite).toHaveReturnedWith(peer.readStopRow('s')!.identity);
+    expect(peer.readStop('s')).toEqual(retrying);
+    expect(h.prompts).toEqual([]);
+    expect(h.store.clearQuotaJournal('s', journal, old.identity)).toBe(false);
+    const current = peer.readQuotaRow('s')!;
+    expect(current.identity).not.toEqual(old.identity);
+    h.runtime.stops.set('s', waiting);
+    expect(await h.main.retry(true)).toBe(true);
+    expect(h.prompts).toHaveLength(1);
+    id = h.prompts[0]!.messages[0]!.messageId;
+    token = peer.readStopRow('s')!.identity.token!;
+    expect(peer.receipts.retryState('s', token)).toBe('reserved');
+    db.exec("CREATE TRIGGER fail_clear BEFORE DELETE ON stops BEGIN SELECT RAISE(ABORT,'clear failed'); END");
+    await h.confirm();
+    expect(h.onError).toHaveBeenCalled();
+    expect(h.requests).toMatchObject([{ messages: [{ messageId: id, content: [{ text: retryText }] }] }]);
+    expect(peer.receipts.retryState('s', token)).toBe('confirmed');
+    expect(peer.readStop('s')).toEqual(retrying);
+    expect(peer.readQuotaRow('s')).toEqual(current);
+    db.exec('DROP TRIGGER fail_clear');
+  } finally { db.close(); peer.close(); await h.runtime.dispose(); }
+  const cold = await retryHost(database, false);
+  try {
+    expect(cold.store.receipts.retryState('s', token)).toBe('confirmed');
+    expect(cold.store.seen('s', id)).toBe(true);
+    expect(cold.runtime.stops.listDue(now)).toEqual([]);
+    expect(await cold.main.retry(true)).toBe(false);
+    expect(cold.prompts).toEqual([]);
+    expect(cold.requests).toEqual([]);
+  } finally { await cold.runtime.dispose(); }
+});
+
+it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，启动后不得跨身份发送', async () => {
+  for (const change of ['account', 'cwd', 'token', 'unchanged']) {
+    const database = file();
+    const f = fixture(true, { database });
+    const { registry } = f;
+    const { store } = registry;
+    const peer = new Store(database);
+    const stops = new StopStore(store);
+    const mains = new MainSessions(registry, undefined, stops);
+    const onError = vi.fn();
+    const queue = new RecoveredQueue(mains, { registry, canResume: () => true, onError,
+      shuttingDown: () => false, draining: () => false, holding: () => false });
+    try {
+      const item: EngineQueueItem = { ...msg('old-queue'), at: now, mode: 'queue' };
+      try {
+        seed(f);
+        store.enqueue('s', item);
+        stops.set('s', waiting);
+        const old = store.readStopRow('s')!;
+        const main = await mains.resume('s');
+        const record = peer.get('s')!;
+        const { driver } = await registry.placement.driver(record.account);
+        const start = driver.start.bind(driver);
+        let saved: ReturnType<typeof peer.get>;
+        const started = vi.fn(async (...params: Parameters<typeof start>) => {
+          const live = await start(...params);
+          if (change === 'account') peer.save({ ...record, account: { ...record.account, accountId: 'b' } });
+          if (change === 'cwd') peer.save({ ...record, cwd: '/other' });
+          if (change === 'account' || change === 'cwd') saved = peer.get('s');
+          if (change === 'token') peer.writeStop('s', waiting, now, old.identity);
+          return live;
+        });
+        driver.start = started;
+        await queue.onSubscribe(main, new AbortController().signal);
+        await nextTurn();
+        expect(started).toHaveBeenCalledOnce();
+        expect(onError).not.toHaveBeenCalled();
+        if (change === 'unchanged') {
+          expect(f.requests).toMatchObject([{ messages: [msg('old-queue')] }]);
+          expect(peer.pending('s')).toEqual([]);
+        } else {
+          expect(f.requests).toEqual([]);
+          if (change === 'account') expect(saved).toMatchObject({ account: { accountId: 'b' } });
+          if (change === 'cwd') expect(saved).toMatchObject({ cwd: '/other' });
+          if (change === 'account') expect(peer.get('s')!.account.accountId).toBe('b');
+          if (change === 'cwd') expect(peer.get('s')!.cwd).toBe('/other');
+          if (change === 'token') expect(peer.readStopRow('s')!.identity).not.toEqual(old.identity);
+          expect(peer.readStop('s')).toEqual(waiting);
+          expect(f.requests).toEqual([]);
+          expect(peer.pending('s')).toEqual([item]);
+          expect(peer.receipts.blocked('s')).toEqual([]);
+        }
+      } finally {
+        try { await queue.dispose(); } finally { await mains.dispose(); }
+      }
+      if (change !== 'unchanged') {
+        expect(f.requests).toEqual([]);
+        if (change === 'account') expect(peer.get('s')!.account.accountId).toBe('b');
+        if (change === 'cwd') expect(peer.get('s')!.cwd).toBe('/other');
+        expect(peer.readStop('s')).toEqual(waiting);
+        expect(peer.pending('s')).toEqual([item]);
+        expect(peer.receipts.blocked('s')).toEqual([]);
+      }
+    } finally {
+      try { peer.close(); } finally { await f.dispose(); }
+    }
+
+    if (change === 'account') {
+      const cold = fixture(true, { database });
+      const coldStore = cold.registry.store;
+      const coldMains = new MainSessions(cold.registry, undefined, new StopStore(coldStore));
+      const coldQueue = new RecoveredQueue(coldMains, { registry: cold.registry, canResume: () => true, onError,
+        shuttingDown: () => false, draining: () => false, holding: () => false });
+      try {
+        const main = await coldMains.resume('s');
+        const session = await cold.registry.session('s');
+        expect(main.session).toBe(session);
+        const account = { type: cold.type, machine: cold.registry.machine, accountId: 'b' };
+        expect(main.binding.info.account).toEqual(account);
+        expect(session.record.account).toEqual(account);
+        await session.engine.account(account);
+        const item: EngineQueueItem = { ...msg('old-queue'), at: now, mode: 'queue' };
+        expect(main.stop).toEqual(waiting);
+        expect(coldStore.readStop('s')).toEqual(waiting);
+        expect(coldStore.pending('s')).toEqual([item]);
+        expect(coldStore.receipts.blocked('s')).toEqual([]);
+        expect(session.current.queue).toMatchObject([msg('old-queue')]);
+
+        const subscribed = coldQueue.onSubscribe(main, new AbortController().signal);
+        await subscribed;
+        expect(subscribed).toBeDefined();
+        await nextTurn();
+        expect(cold.requests).toHaveLength(0);
+        expect(session.current.queue).toMatchObject([msg('old-queue')]);
+        await session.resumeQueue(() => true);
+        await nextTurn();
+        expect(onError).not.toHaveBeenCalled();
+        expect(cold.requests).toHaveLength(0);
+        expect(session.current.queue).toMatchObject([msg('old-queue')]);
+        const copied = structuredClone(session.current.queue[0]!.content);
+        expect(copied).toEqual([{ type: 'text', text: 'old-queue' }]);
+        expect(coldStore.get('s')!.account).toEqual(account);
+        expect(coldStore.readStop('s')).toEqual(waiting);
+        expect(coldStore.pending('s')).toEqual([item]);
+        expect(coldStore.receipts.blocked('s')).toEqual([]);
+      } finally {
+        try { await coldQueue.dispose(); } finally {
+          try { await coldMains.dispose(); } finally { await cold.dispose(); }
+        }
+      }
+    }
+  }
+});
+
+it('手动重试等待期间换号，旧请求可见失效，原卡可继续重试', async () => {
+  for (const change of ['busy', 'cwd', 'account']) {
+    let f!: ReturnType<typeof fixture>;
+    const accounts: string[] = [];
+    const h = await retryHost(file(), true, source => {
+      f = source;
+      const create = f.adapter.createDriver;
+      f.adapter.createDriver = async ctx => {
+        const driver = await create(ctx);
+        const start = driver.start;
+        driver.start = async (spec, emit) => {
+          const live = await start(spec, emit);
+          if (change === 'cwd') {
+            const session = f.registry.peekLocal('s')!;
+            session.record.cwd = '/other';
+            f.registry.store.save(session.record);
+          }
+          const prompt = live.prompt;
+          live.prompt = async request => {
+            accounts.push(spec.account.accountId);
+            await prompt(request);
+          };
+          return live;
+        };
+        return driver;
+      };
+    });
+    const { main, session, runtime, store } = h;
+    const notices: unknown[] = [], changes: (StopInfo | null)[] = [];
+    const tokens: (string | null)[] = [];
+    const off = runtime.stops.onChange(() => {
+      changes.push(runtime.stops.get('s') ?? null);
+      const row = store.readStopRow('s');
+      if (row) tokens.push(row.identity.token);
+    }, 's');
+    f.registry.options.onEvent = (id, event) => {
+      if (event.kind === 'notice') notices.push({ id, message: event.data.message,
+        stop: main.stop, saved: store.readStop('s'), busy: session.busy });
+    };
+    try {
+      if (change === 'busy') {
+        await main.send(msg('pending'));
+        expect(h.prompts).toHaveLength(1);
+        expect(await main.retry(false)).toBe(false);
+        expect(changes).toEqual([]);
+        expect(notices).toEqual([]);
+        continue;
+      }
+      if (change === 'cwd') {
+        expect(await main.retry(false)).toBe(false);
+        expect(store.get('s')!.cwd).toBe('/other');
+        expect(changes).toEqual([retrying, waiting]);
+        expect(notices).toEqual([]);
+        expect(h.prompts).toEqual([]);
+        expect(h.requests).toEqual([]);
+        continue;
+      }
+
+      const before = store.readStopRow('s')!.identity.token;
+      const b = { ...session.record.account, accountId: 'b' };
+      const list = f.adapter.accounts;
+      let entered!: () => void, release!: () => void;
+      const checking = new Promise<void>(resolve => { entered = resolve; });
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const lookup = vi.spyOn(f.adapter, 'accounts').mockImplementationOnce(async () => {
+        entered();
+        await hold;
+        return list();
+      });
+      // configure 先占住串行入口，手动重试仍按点击时的 a 写入 retrying。
+      const switching = session.configure({ account: b });
+      await checking;
+      const old = main.retry(false);
+      try {
+        expect(store.get('s')!.account.accountId).toBe('a');
+        expect(changes).toEqual([retrying]);
+        expect(tokens).toEqual([expect.any(String)]);
+        expect(tokens[0]).not.toBe(before);
+        expect(notices).toEqual([]);
+      } finally { release(); lookup.mockRestore(); }
+      const [, sent] = await Promise.all([switching, old]);
+      await nextTurn();
+      expect(sent).toBe(false);
+      expect(main.session).toBe(session);
+      expect(f.registry.peekLocal('s')).toBe(session);
+      expect(store.get('s')!.account).toEqual(b);
+      expect(main.binding.info.account).toEqual(b);
+      expect(main.stop).toStrictEqual(waiting);
+      expect(store.readStop('s')).toStrictEqual(waiting);
+      expect(changes).toEqual([retrying, waiting]);
+      expect(tokens[1]).toEqual(expect.any(String));
+      expect(tokens[1]).not.toBe(tokens[0]);
+      expect(store.receipts.retryState('s', tokens[0]!)).toBeUndefined();
+      expect(store.receipts.blocked('s')).toEqual([]);
+      expect(h.prompts).toEqual([]);
+      expect(h.requests).toEqual([]);
+      const expected = [{ id: 's', message: '等待期间换了账号，这次重试没有执行，可重新重试',
+        stop: waiting, saved: waiting, busy: false }];
+      expect(notices).toEqual(expected);
+
+      expect(await main.retry(false)).toBe(true);
+      if (h.prompts.length) await h.confirm();
+      await nextTurn();
+      expect(accounts).toEqual(['b']);
+      expect(h.requests).toHaveLength(1);
+      expect(h.requests[0]!.messages).toEqual([{ messageId: expect.any(String), source: 'system',
+        content: [{ type: 'text', text: '【重试】上一次请求因额度用尽中断，请从中断处继续，不要重复已完成的步骤。' }] }]);
+      expect(tokens[2]).toEqual(expect.any(String));
+      expect(tokens[2]).not.toBe(tokens[1]);
+      expect(store.receipts.retryState('s', tokens[2]!)).toBe('confirmed');
+      expect(store.readStopRow('s')).toBeUndefined();
+      expect(changes).toEqual([retrying, waiting, retrying, null]);
+      expect(notices).toEqual(expected);
+      expect(h.onError).not.toHaveBeenCalled();
+    } finally { off(); await runtime.dispose(); }
+  }
+});
+
+it('到点换号期间手动重试不抢原卡，只有恢复就绪才用新账号继续一次', async () => {
+  for (const restored of [true, false]) {
+    const stop: StopInfo = { ...waiting, onReset: 'switch', suggest: { account: 'b', remainPct: 80 } };
+    let f!: ReturnType<typeof fixture>;
+    const accounts: string[] = [], notices: unknown[] = [];
+    const switches: string[] = [], rebounds: boolean[] = [], originals: (string | null)[] = [];
+    const h = await retryHost(file(), true, source => {
+      f = source;
+      const create = f.adapter.createDriver;
+      f.adapter.createDriver = async ctx => {
+        const driver = await create(ctx);
+        const start = driver.start;
+        driver.start = async (spec, emit) => {
+          const live = await start(spec, emit);
+          const prompt = live.prompt;
+          live.prompt = async request => {
+            accounts.push(spec.account.accountId);
+            await prompt(request);
+          };
+          return live;
+        };
+        return driver;
+      };
+    }, { stop, actions: {
+      directory: () => ({ loaded: true, engines: new Map([[f.type, 'registered' as const]]) }),
+      binding(id) {
+        const session = f.registry.peekLocal(id);
+        if (session) return { instance: session, account: session.record.account, cwd: session.record.cwd };
+      },
+      accounts(from) {
+        const ref = { ...from, accountId: 'b' };
+        return [{ account: { ref, state: 'ready' }, isApi: false,
+          quota: { account: ref, windows: [{ id: 'w', label: '正常', usedPercent: 20 }] } }];
+      },
+      defaultConfig: () => ({ model: 'one', effort: 'low' }), validateChoice: () => ({ ok: true }),
+      validateCompact: () => ({ ok: true, models: 'mapped' }), handoffSession: vi.fn(), compact: vi.fn(),
+      async switchSessionAccount(id, target, config, guard) {
+        const session = await f.registry.session(id);
+        if (!guard.current()) return { ok: false as const, error: '原卡已失效' };
+        switches.push(target);
+        await session.configure({ account: { ...session.record.account, accountId: target },
+          model: config.model, effort: config.effort });
+        originals.push(f.registry.store.readStopRow(id)!.identity.token);
+        const rebound = guard.rebound();
+        rebounds.push(rebound);
+        if (!rebound) return { ok: false as const, error: '换号后绑定已失效' };
+        return { ok: true as const, continuation: { configured: true, restored, hasPrompt: false } };
+      },
+    } });
+    const { runtime, main, session, store } = h;
+    const changes: (StopInfo | null)[] = [], tokens: (string | null)[] = [];
+    const off = runtime.stops.onChange(() => {
+      changes.push(runtime.stops.get('s') ?? null);
+      const row = store.readStopRow('s');
+      if (row) tokens.push(row.identity.token);
+    }, 's');
+    f.registry.options.onEvent = (_, event) => {
+      if (event.kind === 'notice') notices.push(event.data.message);
+    };
+    try {
+      const before = store.readStopRow('s')!.identity.token;
+      expect(before).toEqual(expect.any(String));
+      const b = { ...session.record.account, accountId: 'b' };
+      const dispatch = async () => { await runtime.actions!.onReset.switch('s', stop); };
+      let entered!: () => void, release!: () => void;
+      const checking = new Promise<void>(resolve => { entered = resolve; });
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      const list = f.adapter.accounts;
+      const lookup = vi.spyOn(f.adapter, 'accounts').mockImplementationOnce(async () => {
+        entered();
+        await hold;
+        return list();
+      });
+      const switching = dispatch();
+      let manual: Promise<boolean> | undefined, duplicate: Promise<void> | undefined;
+      try {
+        // 调度提前退出也要结束等待；人工请求在 configure 查号期间同步尝试占卡。
+        await Promise.race([checking, switching]);
+        expect(lookup).toHaveBeenCalledOnce();
+        expect(switches).toEqual(['b']);
+        manual = main.retry(false);
+        expect(changes).toEqual([]);
+        expect(store.readStopRow('s')!.identity.token).toBe(before);
+        expect(main.stop).toStrictEqual(stop);
+        expect(store.get('s')!.account.accountId).toBe('a');
+        expect(h.prompts).toEqual([]);
+        expect(h.requests).toEqual([]);
+        expect(notices).toEqual([]);
+        duplicate = dispatch();
+      } finally {
+        release();
+        lookup.mockRestore();
+        await Promise.all([switching, manual, duplicate]);
+      }
+      expect(await manual).toBe(false);
+      expect(originals).toEqual([before]);
+      expect(rebounds).toEqual([true]);
+      expect(main.session).toBe(session);
+      expect(store.get('s')!.account).toEqual(b);
+      expect(h.prompts.length).toBeLessThanOrEqual(1);
+      if (h.prompts.length) await h.confirm();
+      await nextTurn();
+      await dispatch();
+      await nextTurn();
+      expect(switches).toEqual(['b']);
+      expect(notices).toEqual(restored ? ['已换号并继续'] : []);
+      expect(accounts).toEqual(restored ? ['b'] : []);
+      expect(h.requests).toHaveLength(restored ? 1 : 0);
+      expect(store.receipts.retryState('s', before)).toBeUndefined();
+      expect(store.receipts.blocked('s')).toEqual([]);
+      expect(store.pending('s')).toEqual([]);
+      expect(h.onError).not.toHaveBeenCalled();
+      if (!restored) {
+        expect(h.prompts).toEqual([]);
+        expect(changes).toEqual([expect.objectContaining({ state: 'stopped' })]);
+        expect(store.readStop('s')).toEqual(main.stop);
+        continue;
+      }
+      expect(changes).toEqual([{ ...stop, attempts: 3, state: 'retrying', at: now }, null]);
+      expect(tokens).toEqual([expect.any(String)]);
+      expect(tokens[0]).not.toBe(before);
+      expect(store.receipts.retryState('s', tokens[0]!)).toBe('confirmed');
+      expect(store.readStopRow('s')).toBeUndefined();
+      expect(main.stop).toBeNull();
+      const { messages } = h.requests[0]!;
+      expect(messages).toEqual([{ messageId: expect.any(String), source: 'system',
+        content: [{ type: 'text', text: '【重试】上一次请求因额度用尽中断，请从中断处继续，不要重复已完成的步骤。' }] }]);
+      expect((await session.history({ turns: 'all' })).entries).toMatchObject([
+        { uuid: messages[0]!.messageId, source: 'system' },
+      ]);
+    } finally { off(); await runtime.dispose(); }
   }
 });

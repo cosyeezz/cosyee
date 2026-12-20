@@ -10,7 +10,7 @@ import {
 import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
 import { SessionCards, type CardOptions } from './cards.js';
 import { isSessionIdleForRetry, type RetryIdleInput } from './idle.js';
-import { sameScheduledStop, type StopStore } from './stops.js';
+import { bindRetryMessage, sameScheduledStop, type StopStore } from './stops.js';
 import {
   checkBinding, checkResumeAccount, configure, displayText, openSession, resumeSession, type Binding, type NewSession, type Target,
 } from './session.js';
@@ -49,6 +49,10 @@ export interface MainOptions extends CardOptions {
 /** 本机重试专用，取消或绑定失效时返回 false，真正的发送失败仍抛错。 */
 interface RetryDelivery {
   sameSession(): boolean;
+  sameBinding?(): boolean;
+  defer?(stop: StopInfo): boolean;
+  rolledBack?(stop: StopInfo): void;
+  unconfirmed?(stop: StopInfo): void;
   send(message: EngineMessage, ready: () => boolean): Promise<boolean>;
 }
 
@@ -216,11 +220,12 @@ export class MainSession {
     this.publish({ t: 'stop', sessionId: this.id, info });
   }
 
-  private setStop(info: StopInfo | null, expected = this.stop, current?: () => boolean) {
+  private setStop(info: StopInfo | null, expected = this.stop, current?: () => boolean,
+    guardRetry: boolean | 'cancel' | 'rollback' | 'unconfirmed' = false) {
     if (this.stopped === info && expected === info) return;
     const { stops, saveStop } = this.options;
     if (stops) {
-      if (info) return stops.writeIfCurrent(this.id, info, current, undefined, expected);
+      if (info) return stops.writeIfCurrent(this.id, info, current, undefined, expected, guardRetry);
       if (current?.() !== false) stops.clear(this.id, expected);
       return; // onChange 在写成功后统一刷新镜像并广播
     }
@@ -242,7 +247,8 @@ export class MainSession {
   cancelRetry() {
     const stop = this.stop;
     if (!stop || (stop.state === 'stopped' && stop.retryAt === undefined)) return;
-    this.setStop({ ...stop, state: 'stopped', retryAt: undefined }, stop, () => this.stop === stop);
+    this.setStop({ ...stop, state: 'stopped', retryAt: undefined }, stop, () => this.stop === stop,
+      stop.state === 'retrying' ? 'cancel' : false);
   }
 
   retryIdle(): RetryIdleInput {
@@ -273,19 +279,38 @@ export class MainSession {
     if (!isSessionIdleForRetry(this.id, this.retryIdle())) return false;
     if (this.stop !== cached) return false; // 宿主判忙回调可能同步取消或改期。
     // 只有恢复动作本身失败才改写 stopped，落盘异常直接交给调用方。
-    const execute = async <T>(action: () => Promise<T>, owner: StopInfo, owns?: () => boolean) => {
+    const execute = async <T>(action: () => Promise<T>, owner: StopInfo, owns?: () => boolean,
+      onUnconfirmed?: (next: StopInfo) => void) => {
       try { return await action(); }
       catch (e) {
+        // 已有凭证时不回滚。只允许仍未确认的本轮在写锁内转为停卡。
+        const sending = owner !== stop;
+        if (sending && stops?.retryClaimed(this.id, owner)) {
+          try {
+            if (onUnconfirmed && owns?.()) {
+              const next = this.setStop({ ...stop, state: 'stopped',
+                reason: '系统提示的投递结果未确认，请核对后再处理。' }, owner, owns, 'unconfirmed');
+              if (next) onUnconfirmed(next);
+            }
+          } catch { /* 停卡或通知失败不能掩盖原发送错误。 */ }
+          throw e;
+        }
         this.retryId = this.retryStop = undefined;
         if (!owns || owns()) this.setStop({ ...stop, state: 'stopped',
-          reason: e instanceof EngineFault ? e.message : '恢复执行失败' }, owner, owns);
+          reason: e instanceof EngineFault ? e.message : '恢复执行失败' }, owner, owns, sending);
         throw e;
       }
     };
+    // 自动换号已持有原 waiting 的守卫。手动点击不能先写 retrying 再回滚，写回也是新排期。
+    const manual = !dueOnly && !bound;
+    const clicked = manual ? this.options.retryDelivery?.(this, bound) : undefined;
+    if (clicked?.defer?.(stop)) return false;
+    let afterRollback: (() => void) | undefined;
     this.resetting = true;
     try {
       const reset = stop.kind === 'rate_limit' ? stop.onReset : undefined;
       if (dueOnly && reset && reset !== 'retry') {
+        if (stops?.retryBlocked(this.id, stop)) return false;
         await execute(async () => {
           if (!this.options.onReset) throw fault('UNSUPPORTED', '未接入该恢复操作');
           await this.options.onReset(reset, stop);
@@ -293,7 +318,7 @@ export class MainSession {
         if (this.stop === cached) this.setStop(null, stop);
         return true;
       }
-      const delivery = this.options.retryDelivery?.(this, bound);
+      const delivery = manual ? clicked : this.options.retryDelivery?.(this, bound);
       if (this.options.retryDelivery && !delivery) return false;
       const reason = {
         rate_limit: '因额度用尽', transient: '因网络或服务异常', fatal: '出错', interrupted: '因服务重启',
@@ -309,8 +334,9 @@ export class MainSession {
       try {
         // 首次落盘只认本轮 waiting。成功后立即交给 changes 和写入快照，不能再问旧凭证。
         const before = (delivery || stops) && (() => this.options.canRetry?.(this.id) !== false
-          && !this.controller.signal.aborted && this.stop === cached && scheduled?.() !== false);
-        const written = this.setStop(retrying, stop, before);
+          && !this.controller.signal.aborted && this.stop === cached && scheduled?.() !== false
+          && (dueOnly || !delivery?.defer?.(stop)));
+        const written = this.setStop(retrying, stop, before, true);
         if (!written) return false;
         const mirror = this.stop;
         const owns = () => (!delivery || delivery.sameSession()) && changes === 1
@@ -319,18 +345,32 @@ export class MainSession {
         const ready = () => !this.controller.signal.aborted && this.options.canRetry?.(this.id) !== false
           && isSessionIdleForRetry(this.id, this.retryIdle()) && owns();
         if (!delivery && stops && !owns()) return false;
+        if (stops) bindRetryMessage(this.id, written, message);
         this.retryId = messageId;
         this.retryStop = stops ? { mirror, written } : undefined;
         if (!delivery) await execute(() => this.send(message), written, stops && owns);
-        else if (!await execute(() => delivery.send(message, ready), written, owns)) {
+        else if (!await execute(() => delivery.send(message, ready), written,
+          () => delivery.sameBinding?.() !== false && owns(), next => {
+            if (this.retryStop?.written === written && this.retryId === messageId) {
+              this.retryId = this.retryStop = undefined;
+            }
+            if (delivery.sameBinding?.() !== false && delivery.sameSession() && changes === 2
+              && sameScheduledStop(this.stop, next) && sameScheduledStop(stops?.get(this.id), next)) {
+              delivery.unconfirmed?.(next);
+            }
+          })) {
+          // 启动前忙或换绑也是明确未投。只退回本次写入，不能要求旧绑定仍空闲。
+          if (stops?.retryClaimed(this.id, written)) return false;
           this.retryId = this.retryStop = undefined;
-          if (owns()) this.setStop(stop, written, owns);
+          const restored = owns() && this.setStop(stop, written, owns, 'rollback');
+          if (!dueOnly && restored && delivery.rolledBack) afterRollback = () => delivery.rolledBack?.(restored);
           return false;
         }
         return true;
       } finally { off?.(); }
     } finally {
       this.resetting = false;
+      afterRollback?.();
     }
   }
 

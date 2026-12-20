@@ -445,7 +445,7 @@ it('已受理但未发 turn.start 就退出且首步写库失败，释放占用�
   } finally { await x.dispose(); }
 });
 
-it('普通开轮 SQL 条数保持 8 条', async () => {
+it('普通开轮含一次交付凭证确认，共 9 条 SQL', async () => {
   const x = await open();
   const queries: string[] = [];
   try {
@@ -464,7 +464,11 @@ it('普通开轮 SQL 条数保持 8 条', async () => {
     expect(await x.s.send(msg('one'))).toMatchObject({ state: 'started' });
     expect(queries.filter(q => q.startsWith('SELECT'))).toHaveLength(1);
     expect(queries.filter(q => q.startsWith('INSERT INTO sessions'))).toHaveLength(0);
-    expect(queries).toHaveLength(8);
+    // 只统计 turn.start 同步段：预留在窗口外，确认凭证仍会执行原 UPDATE inputs。
+    const confirmations = queries.filter(q => q.startsWith("UPDATE delivery_receipts SET state='confirmed'"));
+    expect(confirmations).toHaveLength(1);
+    expect(confirmations[0]).toMatch(/\bAND state='reserved'\s+RETURNING\b/);
+    expect(queries).toHaveLength(9);
     expect(x.s.state().requests).toEqual([]);
   } finally { await x.dispose(); }
 });

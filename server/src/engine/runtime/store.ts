@@ -8,6 +8,7 @@ import type {
 } from '@cosyee/shared';
 import { fault, type NativeSessionRef } from '../contract.js';
 import { userFrame } from './common.js';
+import { DeliveryReceipts } from './deliveryReceipts.js';
 
 export interface RecordData extends OpenSession {
   sessionId: string;
@@ -68,6 +69,7 @@ function identityTriggers(kind: OperationIdentity['kind']) {
 }
 
 export class Store {
+  readonly receipts: DeliveryReceipts;
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private depth = 0;
@@ -94,14 +96,18 @@ export class Store {
       CREATE INDEX IF NOT EXISTS turn_usages ON usages(s,t);
     `);
     // 不扩旧表，也不回填：旧行的空身份只能匹配到它第一次被改写或删除为止。
-    this.transaction(() => this.db.exec(`
-      CREATE TABLE IF NOT EXISTS journal_identity(
-        kind TEXT NOT NULL CHECK(kind IN ('stop','quota')), session_id TEXT NOT NULL, token TEXT NOT NULL,
-        PRIMARY KEY(kind,session_id)
-      ) WITHOUT ROWID;
-      ${identityTriggers('stop')}
-      ${identityTriggers('quota')}
-    `));
+    this.receipts = this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS journal_identity(
+          kind TEXT NOT NULL CHECK(kind IN ('stop','quota')), session_id TEXT NOT NULL, token TEXT NOT NULL,
+          PRIMARY KEY(kind,session_id)
+        ) WITHOUT ROWID;
+        ${identityTriggers('stop')}
+        ${identityTriggers('quota')}
+      `);
+      return new DeliveryReceipts(query => this.sql(query), work => this.transaction(work),
+        work => this.reserveTransaction(work));
+    });
     // 老库只在建表时按 ordered_turns 取每个会话的最后一轮。旧的 interrupted 无法区分用户中断。
     if (!this.sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inflight'").get()) {
       this.transaction(() => this.db.exec(`
@@ -114,7 +120,8 @@ export class Store {
     }
   }
 
-  private sql(query: string) {
+  private sql(query: string, fresh = false) {
+    if (fresh) return this.db.prepare(query);
     let statement = this.statements.get(query);
     if (!statement) {
       statement = this.db.prepare(query);
@@ -125,6 +132,29 @@ export class Store {
 
   transaction<T>(work: () => T): T {
     return this.runTransaction(work, 'BEGIN IMMEDIATE');
+  }
+
+  private setSynchronous(mode: 'FULL' | 'NORMAL') {
+    // PRAGMA 可在 prepare 时生效或取值，设置和读回都不能复用上一次的语句。
+    if (this.depth || this.db.isTransaction) throw new Error('不能在事务内切换投递同步级别');
+    this.sql(`PRAGMA synchronous=${mode}`, true).run();
+    const actual = this.sql('PRAGMA synchronous', true).get()?.synchronous;
+    if (actual !== (mode === 'FULL' ? 2 : 1)) throw new Error('投递同步级别未生效');
+  }
+
+  private reserveTransaction<T>(work: () => T): T {
+    if (this.depth || this.db.isTransaction) throw new Error('投递预留必须使用独立根事务');
+    try {
+      this.setSynchronous('FULL');
+      return this.transaction(work);
+    } finally {
+      try {
+        this.setSynchronous('NORMAL');
+      } catch {
+        // 还原或日志失败都不能推翻已提交的预留，也不能覆盖原错。
+        try { console.warn('投递预留后未能恢复 SQLite NORMAL 同步级别'); } catch {}
+      }
+    }
   }
 
   private runTransaction<T>(work: () => T, begin: 'BEGIN IMMEDIATE' | 'BEGIN DEFERRED'): T {
@@ -166,6 +196,7 @@ export class Store {
 
   remove(id: string) {
     this.transaction(() => {
+      this.receipts.remove(id);
       for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
@@ -318,6 +349,9 @@ export class Store {
   hasInflight(s: string, t: string) {
     return !!this.sql('SELECT 1 FROM inflight WHERE s=? AND t=?').get(s, t);
   }
+  hasAnyInflight(s: string): boolean {
+    return !!this.sql('SELECT 1 FROM inflight WHERE s=?').get(s);
+  }
   finishInflight(s: string, t: string) {
     return this.sql('DELETE FROM inflight WHERE s=? AND t=?').run(s, t).changes > 0;
   }
@@ -326,8 +360,13 @@ export class Store {
   }
 
   seen(s: string, id: string) { return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND id=?').get(s, id); }
-  pending(s: string): EngineQueueItem[] {
-    return this.sql('SELECT item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid').all(s)
+  pending(s: string, forDelivery?: boolean): EngineQueueItem[] {
+    const query = forDelivery
+      ? `SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed'
+        ) ORDER BY inputs.rowid`
+      : 'SELECT item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid';
+    return this.sql(query).all(s)
       .map((row) => JSON.parse(String(row.item)));
   }
   enqueue(s: string, item: EngineQueueItem) {

@@ -83,6 +83,7 @@ export class MainRuntime {
     });
     if (retryActions) this.actions = new ResetActions({
       ...retryActions, stops: this.stops, now, markUnread,
+      switchSessionAccount: this.switchPort(retryActions),
       engineStatus: type => engineStatus(retryActions.directory(), type),
       paused: id => this.paused(id),
       idle: id => isSessionIdleForRetry(id, this.idle(id)),
@@ -93,6 +94,7 @@ export class MainRuntime {
     });
     this.recovery = new Recovery({
       store: registry.store, stops: this.stops, now, canResume, markUnread, schedule, staggerMs,
+      isLocal: record => record.kind === 'chat' && record.account.machine === registry.machine,
       onError: options.onError, shutdownGraceMs: options.shutdownGraceMs,
       resume: async id => {
         const main = await this.mains.resume(id, { machine: registry.machine }, ({ session }) => {
@@ -240,16 +242,138 @@ export class MainRuntime {
     return sent;
   }
 
+  private readonly switching = new WeakMap<Session, {
+    stop: StopInfo; bound: () => boolean; matches: () => boolean; overlap: boolean;
+  }>();
+
+  private switchPort(actions: MainRetryActions): MainRetryActions['switchSessionAccount'] {
+    const runtime = this;
+    const original = actions.switchSessionAccount;
+    return function (this: unknown, id, target, config, guard) {
+      const run = (check: typeof guard) => original.call(this, id, target, config, check);
+      const { registry } = runtime.options;
+      const session = registry.peekLocal(id);
+      if (!(session instanceof Session)) return run(guard);
+      const source = session.record;
+      const { account, cwd } = source;
+      const previous = session.current.lastTurn;
+      const stop = runtime.stops.get(id);
+      if (account.machine !== registry.machine || target === account.accountId || stop?.state !== 'waiting'
+        || stop.kind !== 'rate_limit' || stop.onReset !== 'switch') return run(guard);
+
+      let rebound: typeof source | undefined;
+      let valid = true;
+      const matches = () => valid && registry.isCurrent(session) && session.record === (rebound ?? source)
+        && session.current.lastTurn === previous && session.record.cwd === cwd;
+      const registered = () => engineStatus(actions.directory(), account.type) === 'registered';
+      const local = (expected: string) => {
+        const saved = runtime.localRecord(id);
+        return matches() && !!saved && saved.account.accountId === expected && saved.cwd === cwd
+          && saved.account.machine === account.machine && saved.account.type === account.type
+          && isDeepStrictEqual(saved.account, session.record.account);
+      };
+      const current = () => guard.current() && local(rebound ? target : account.accountId);
+      if (!registered() || !current() || runtime.stops.retryBlocked(id, stop)
+        || !sameScheduledStop(runtime.stops.get(id), stop)) return { ok: false, error: '停止记录已变更' };
+
+      // 只在 waiting 阶段问原守卫。写入 retrying 后由原有投递路径校验新令牌。
+      const bound = () => !!rebound && !runtime.paused(id) && registered() && !session.busy && local(target);
+      const scheduled = () => bound() && current() && sameScheduledStop(runtime.stops.get(id), stop);
+      const active = { stop, bound, matches, overlap: false };
+      runtime.switching.set(session, active);
+      return (async () => {
+        try {
+          const result = await run({
+            current() {
+              valid = valid && current();
+              return valid;
+            },
+            rebound() {
+              if (!valid || rebound || !guard.rebound()) return valid = false;
+              rebound = session.record;
+              valid = rebound !== source && local(target);
+              return valid;
+            },
+          });
+          if (!rebound || !scheduled()) return result;
+          const proof = result.ok && 'continuation' in result ? result.continuation : undefined;
+          if (!proof || typeof proof !== 'object' || !('hasPrompt' in proof) || proof.hasPrompt !== false
+            || !('configured' in proof) || proof.configured !== true || !('restored' in proof) || proof.restored !== true) {
+            if (active.overlap && !proof) runtime.retryMissed(session, stop, matches);
+            return result;
+          }
+          const main = await runtime.checks.after(runtime.mains.resume(id, rebound.account,
+            binding => binding.session === session && scheduled()));
+          if (!main || main.session !== session || !scheduled()) return result;
+          // bound 的函数身份仅交给本次接手；走新系统消息分支，绝不递归 onReset。
+          const sent = await main.retry(false, bound, scheduled, stop);
+          if (active.overlap && sent && registry.isCurrent(session) && session.record === rebound) {
+            session.stream.publish('notice', { level: 'info', message: '已换号并继续' });
+          }
+          return result;
+        } finally {
+          runtime.switching.delete(session);
+        }
+      })();
+    };
+  }
+
+  private retryMissed(session: Session, stop: StopInfo, matches: () => boolean) {
+    const id = session.sessionId;
+    const main = this.mains.peek(id);
+    if (main?.session !== session || this.paused(id) || !isSessionIdleForRetry(id, main.retryIdle())
+      || !matches() || !this.options.registry.isCurrent(session) || !sameScheduledStop(main.stop, stop)
+      || this.stops.retryBlocked(id, stop) || !sameScheduledStop(this.stops.get(id), stop)) return;
+    session.stream.publish('notice', { level: 'warn', message: '等待期间换了账号，这次重试没有执行，可重新重试' });
+  }
+
   // 轮询沿用查目录前的快照。用户主动重试则同步固定点击时的绑定，不受原 retryAt 限制。
   private readonly retryDelivery: NonNullable<MainOptions['retryDelivery']> = (main, bound = this.captureRetry(main.id)) => {
     const { session } = main;
     if (!(session instanceof Session) || !bound()) return;
     const sameSession = () => this.options.registry.isCurrent(session);
     if (!sameSession()) return;
+    const { account, cwd } = session.record;
+    const previous = session.current.lastTurn;
+    const owner = this.switching.get(session);
     return {
       sameSession,
+      sameBinding: bound,
+      defer: stop => {
+        const active = this.switching.get(session);
+        if (!active || active.bound === bound || !sameScheduledStop(stop, active.stop)) return false;
+        // configure 已替换 record、宿主尚未调用 rebound 时也不能抢走同一张卡。
+        active.overlap = true;
+        return true;
+      },
+      rolledBack: stop => {
+        if (owner?.bound === bound) {
+          if (owner.overlap) this.retryMissed(session, stop, owner.matches);
+          return;
+        }
+        const record = session.record;
+        if (record.account.accountId === account.accountId || record.cwd !== cwd || session.current.lastTurn !== previous
+          || record.account.machine !== account.machine || record.account.type !== account.type || !sameSession()) return;
+        this.retryMissed(session, stop, () => {
+          const saved = this.localRecord(main.id);
+          return session.record === record && session.current.lastTurn === previous && !!saved
+            && saved.cwd === cwd && isDeepStrictEqual(saved.account, record.account);
+        });
+      },
+      unconfirmed: stop => {
+        try {
+          if (!sameSession()) return;
+          const id = session.sessionId;
+          const record = session.record;
+          if (record.cwd !== cwd || !isDeepStrictEqual(record.account, account)) return;
+          const saved = this.localRecord(id);
+          if (!saved || saved.cwd !== cwd || !isDeepStrictEqual(saved.account, account)
+            || !sameScheduledStop(this.stops.get(id), stop)) return;
+          this.options.markUnread(id);
+        } catch { /* 未读提示失败不能覆盖原始失联错误。 */ }
+      },
       send: async (message, ready) => {
-        try { return !!await session.send(message, () => bound() && ready()); }
+        try { return !!await session.send(message, () => bound() && ready() && (owner?.bound !== bound || owner.matches())); }
         catch (error) {
           if (!sameSession()) return false; // remove 排在 send 前面，旧句柄已被释放。
           throw error;

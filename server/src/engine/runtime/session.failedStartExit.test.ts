@@ -996,7 +996,7 @@ it('集成：旧故障保留的同号卡撤销再出现，匹配前不发布，�
   } finally { await x.dispose(); }
 });
 
-it.each(['普通', '旧计划'])('集成：%s 从匹配回执到返回只写原有开轮 SQL', async mode => {
+it.each(['普通', '旧计划'])('集成：%s 开轮的 SQL 条数包含一次交付凭证确认', async mode => {
   const database = mode === '普通' ? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite') : await coldPlan();
   const f = fixture(true, { database });
   try {
@@ -1017,7 +1017,10 @@ it.each(['普通', '旧计划'])('集成：%s 从匹配回执到返回只写原�
     expect(await s.send(msg('one'))).toMatchObject({ state: 'started' });
     expect(queries.filter(q => q.startsWith('SELECT'))).toHaveLength(1);
     expect(queries.filter(q => q.startsWith('INSERT INTO sessions'))).toHaveLength(mode === '普通' ? 0 : 1);
-    expect(queries).toHaveLength(mode === '普通' ? 8 : 9);
+    const confirmations = queries.filter(q => q.startsWith("UPDATE delivery_receipts SET state='confirmed'"));
+    expect(confirmations).toHaveLength(1);
+    expect(confirmations[0]).toMatch(/\bAND state='reserved'\s+RETURNING\b/);
+    expect(queries).toHaveLength(mode === '普通' ? 9 : 10);
     expect(s.current.requests).toEqual([]);
   } finally { await f.dispose(); f.release('next'); }
 });

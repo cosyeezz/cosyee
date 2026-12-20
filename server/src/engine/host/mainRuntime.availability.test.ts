@@ -404,7 +404,8 @@ it.each(['暂不可用', '注册异常', '取消', '改期'])('启动后 prompt 
 it.each(['原排期', '已改期'])('prompt 已调用后晚到拒绝，%s 只由 d1 决定停止或保留新排期', async change => {
   const h = setup();
   h.seed();
-  const error = fault('ENGINE_UNAVAILABLE', '拒收');
+  // 底层 prompt 调用前账号可明确拒收；引擎失联则无法确认是否已投递。
+  const error = fault(change === '原排期' ? 'ACCOUNT_UNAVAILABLE' : 'ENGINE_UNAVAILABLE', '拒收');
   const next = { ...waiting, retryAt: now + 5 };
   h.hooks.prompt = async () => {
     if (change === '已改期') h.stops.set('s', next);

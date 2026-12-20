@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   REQUIRED_CAPS, type EngineEvent, type EngineMessage, type EngineUsage, type HistoryPage, type HistoryQuery,
@@ -118,7 +119,7 @@ it('排队在关闭及重开后保留，撤回与已交付均保留去重记录�
   } finally { await g.dispose(); }
 }));
 
-it('失联早于交付确认时不合成用户帧，消息落盘等待续投', () => persisted(async (database) => {
+it('失联早于交付确认时不合成用户帧，重开后仅显式重发一次并换用新 ID', () => persisted(async (database) => {
   const f = fixture(true, { database });
   const s = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
   try {
@@ -147,7 +148,20 @@ it('失联早于交付确认时不合成用户帧，消息落盘等待续投', (
     expect(resumed.state().queue).toMatchObject([msg('lost')]);
     await resumed.warm();
     expect(await resumed.send(msg('lost'))).toEqual({ state: 'duplicate' });
+    expect(g.requests).toEqual([]);
+    expect(resumed.state().queue).toMatchObject([msg('lost')]);
+    expect((await resumed.history()).entries).toEqual([]);
+
+    const resend = () => resumed.resolveUnknown('lost', 'resend');
+    expect(await Promise.all([resend(), resend()])).toEqual([true, false]);
+    await nextTurn();
     expect(g.requests).toHaveLength(1);
+    const messages = g.requests[0]!.messages;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.content).toEqual(msg('lost').content);
+    expect(messages[0]!.messageId).toBeTruthy();
+    expect(messages[0]!.messageId).not.toBe('lost');
+    expect(await resend()).toBe(false);
     expect((await resumed.history()).entries).toHaveLength(1);
   } finally { await g.dispose(); }
 }));
