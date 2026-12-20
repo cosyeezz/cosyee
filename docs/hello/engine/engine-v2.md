@@ -41,6 +41,7 @@ paths:
 - [批量到期重试分片让出事件循环](../../engine-v2/wiring/step2-retry-poll-batch.md)（待验）。大批到期按身份快照分片处理；21 文件 492 项和类型检查通过，万条并发停顿待独验。
 - [退出确认后安全重取会话，防止旧连接覆盖新绑定](../../engine-v2/wiring/step2-safe-reacquire.md)（待验）。两条连接并发重取共用一个新句柄，旧句柄拒写，外部换号不回退。sra-adj03 共 31 文件 796 例，795 过、1 败、0 跳过，server tsc 退出 0。安全重取原 30 文件 767 例全过，新增核对 lastActive 的 29 例有 1 例继承投递预留多解析会话 JSON 的回归（第 427 行），下一提交单独修复，未计通过。
 - [显示未确认投递并保留迟到回执，关闭会话跳过本轮重试，预留仅取绑定字段](../../engine-v2/wiring/step2-receipt-retry-closure.md)（待验）。原 lastActive 性能断言保留。开发定向 la-adj01 共31文件800/800，含四个新增用例与未改的 lastActive 全文件，0 败 0 跳；server tsc 退出码 0，错误 0。联合全量与主验待核。
+- [用 Claude 协议替身验证投递恢复、启动取消与真实退出](../../engine-v2/wiring/step2-claude-delivery-chain.md)（待独验）。覆盖忙时撤回、冷队列超时恢复、订阅关停接管与取消启动后迟退。cchain-adj04 定向 4/4，0 败 0 跳；server tsc 退出 0。未接真实 CLI 或账号。
 - 已消费插话（候选待验）：保存失败仍出队并显示一次，提示「插话已发送，但保存失败，稍后将补存。」`unsavedSteers` 仅存于内存，回合结束、下次启动和关闭时尝试补存。若持续失败，会话重建后未确认的输入仍可能重复投递。
 - 退出补存（`runtime/session.ts`）：普通退出先隔离旧驱动、归还占用，再分阶段保存和发布。已 `stale` 的待答保留原引用，不重复发布。拒写时 `pendingExit` 在本实例保留原错误、`hostClosing` 和保存进度，不提前发 `closed`，仅显式启动或关闭时重试，不跨重建。`live.close()` 拒绝本身不代表已退出。
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
