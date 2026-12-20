@@ -68,11 +68,14 @@ describe('内置 cosyee:ui-design', () => {
     expect(w).toContain("exec 'C:/App/app.exe' 'C:/p/ui.mjs' \"$@\"");
   });
 
-  it('小改也按角色分工，不再保留原生流程分支', () => {
+  it('小改可直接做，方向稿可单独委派，深度调研仍必须委派', () => {
     const text = uiDesignSkillMarkdown();
-    expect(text).toMatch(/按下表分工.*几行小改/);
+    expect(text).toMatch(/局部小改和常规验证可以直接做.*深度调研必须委派.*可只委派一步/);
+    expect(text).toContain('几行小改可省略本步骤。');
+    const directions = fs.readFileSync(path.join(assetDir('uiDesign')!, 'references/static-ui.md'), 'utf8');
+    expect(directions).toContain('主代理或受委派的实现角色');
     expect(text).not.toContain('原生模式');
-    expect(text).not.toMatch(/主会话自己完成|小改除外|自己收尾|可自己跑/);
+    expect(text).not.toMatch(/所有代码探索|分工不变|几行小改也一样/);
   });
 
   it('品牌词：SKILL.md、references 与脚本不出现品牌名（允许机器标识）', () => {

@@ -122,6 +122,7 @@ describe('mainPromptPreview', () => {
       expect(segments.some(s => s.id === 'main:report')).toBe(false);
       const guidance = segments.find(s => s.id === 'main:delegate')!.text;
       expect(guidance).toContain(engine === 'agy' ? 'mcp_cosyee_delegate' : 'mcp__cosyee__delegate');
+      expect(guidance).toContain('深度调研必须委派');
       expect(guidance).not.toContain('verify');
       const text = joinPromptSegments(segments);
       if (engine === 'agy') {

@@ -1224,14 +1224,15 @@ describe('delegate（cosyee MCP）', () => {
     expect(full).toContain('【委派】');
     expect(full).toContain('mcp__cosyee__delegate');
     expect(full).toMatch(/research.*verify.*implement.*派 implement 前/);
-    expect(full).toContain('定点核对');
+    expect(full).toContain('简单定位、局部修改、常规验证可以直接做');
     expect(full).not.toMatch(/三轮|自己做|亲自改|查满/);
     expect(full).not.toMatch(/Antigravity|Gemini|\bagy\b|Claude|subagent|sonnet|opus|haiku|effort/i);
     expect(full).not.toMatch(/delegate_(result|stop|status|agents)|result_id|conversation_id|background/);
     expect(buildArgs('sid', true, cfg, {}, { delegate: true }).join(' ').length).toBeLessThan(8191);
 
     const none = delegatePrompt(new Set());
-    expect(none).toContain('缺少必要能力时说明阻塞');
+    expect(none).toContain('深度调研必须委派');
+    expect(none).toContain('说明深度调研受阻，继续可独立完成的其他工作');
     expect(none).not.toMatch(/research|verify|implement/);
   });
   it('关闭 research 后 desiredDelegatePrompt 变化触发 resetPending', async () => {

@@ -914,6 +914,6 @@ process.stdin.on('end', () => {
     // 5. 恢复并删除覆盖 -> 回到内置描述
     disabled = [];
     fs.unlinkSync(mdPath);
-    expect(await delegateAgentDesc()).toContain('- research: Read-only investigation:');
+    expect(await delegateAgentDesc()).toContain('- research: Read-only deep research:');
   });
 });
