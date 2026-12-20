@@ -33,6 +33,7 @@ import {
   formatDelegateNotification,
   clampEffort,
   effortsFor,
+  isSafeEffortValue,
   BUILTIN_SKILLS,
   compareSkills,
   isCosyeeSkill,
@@ -46,7 +47,7 @@ import { VaultCardStore } from '../vault/cards.js';
 import { abortSessionSecretWaiters } from '../vault/mcp.js';
 import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
-import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, ModelEffortMeta, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueItem, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, readEffectiveApiConfig } from '../accounts/api-config.js';
 import { scheduler } from '../scheduler/index.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -100,10 +101,10 @@ import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
 import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { resolvePiInfo } from '../delegate/pi.js';
-import { effortAllowedForEngine, validateEngineConfig } from '../engine/validate.js';
+import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
 import { isEngineId, requireKnownBinding, unavailableEngineReason } from '../engine/sessionEngines.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
-import { claudeCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
+import { claudeCaps, type EngineCaps, type EngineModel, type EngineId, type MainEngine } from '../engine/types.js';
 import type { SessionEngines } from '../engine/sessionEngines.js';
 import { type DrainReason, reportPrompt, Runner, type RunnerStopInfo, type RunnerTimings, type TurnEndInfo, type RunnerInit } from './runner.js';
 import type { PromptSegment } from '@cosyee/shared';
@@ -140,6 +141,41 @@ interface PendingManualCompact {
   config: SessionConfig;
   mode: QueueMode;
   at: number;
+}
+
+type EngineModelInfo = Omit<EngineModel, 'defaultEffort'> & ModelEffortMeta;
+type EngineListEntry = { id: string; name: string; caps: Omit<EngineCaps, 'models'>; models: EngineModelInfo[] };
+
+function canonicalPiEffort(effort: string): string {
+  return effort === 'off' ? 'none' : effort;
+}
+
+/** Pi 模型输出统一把 off 写成 none，保留声明顺序，不补假档位 */
+function normalizePiModels(models: readonly EngineModelInfo[]): EngineModelInfo[] {
+  return models.map((m) => {
+    const out: EngineModelInfo = { ...m };
+    if (Array.isArray(m.efforts)) {
+      const seen = new Set<string>();
+      const efforts: string[] = [];
+      for (const raw of m.efforts) {
+        const value = canonicalPiEffort(raw);
+        if (seen.has(value)) continue;
+        seen.add(value);
+        efforts.push(value);
+      }
+      out.efforts = efforts;
+    }
+    if (typeof m.defaultEffort === 'string') out.defaultEffort = canonicalPiEffort(m.defaultEffort);
+    if (Array.isArray(m.unsupportedEfforts)) {
+      out.unsupportedEfforts = [...new Set(m.unsupportedEfforts.map(canonicalPiEffort))];
+    }
+    if (m.effortDescriptions) {
+      const descriptions: Record<string, string> = {};
+      for (const [key, value] of Object.entries(m.effortDescriptions)) descriptions[canonicalPiEffort(key)] = value;
+      out.effortDescriptions = descriptions;
+    }
+    return out;
+  });
 }
 
 /** 一个 WebSocket 连接的抽象，便于测试。 */
@@ -251,11 +287,13 @@ export interface ManagerOptions {
   engines?: SessionEngines;
   engineAccount?: (engine: 'agy' | 'pi' | 'codex', account?: string) => { id: string; dir: string | null } | null;
   engineLoggedIn?: (engine: 'agy' | 'pi' | 'codex', account: string) => boolean;
-  agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModel[]>;
+  agyModels?: (account?: string, refresh?: boolean) => Promise<EngineModelInfo[]>;
   codexModels?: ManagerOptions['agyModels'];
   /** 同步读取指定 Codex 账号最新缓存模型能力（优先 CodexPool，不触发 RPC）；主会话解析档位复用 */
   codexCachedModels?: (accountId?: string) => EngineModel[] | null;
-  piModels?: (account?: string) => Promise<EngineModel[]>;
+  piModels?: (account?: string, refresh?: boolean) => Promise<EngineModelInfo[]>;
+  /** 非 Claude 引擎的账号 / 全局默认选择（server 接到 state.engineConfigs） */
+  engineDefaults?: (engine: 'agy' | 'pi' | 'codex', account?: string) => SessionConfig | null;
   /** 主会话消息队列持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   queues?: QueueStore;
   /** 主会话待回应请求与待送达提示持久化存储；不传时若 dots.stateDir 可用则自动创建 */
@@ -872,8 +910,9 @@ export class Manager {
   private readonly codexCachedModels: ManagerOptions['codexCachedModels'];
   private readonly modelRequests = new Map<string, number>();
   private readonly piModels: ManagerOptions['piModels'];
+  private readonly engineDefaults: ManagerOptions['engineDefaults'];
   private readonly hostCompact = this.compression.due;
-  private readonly modelLists = new Map<string, EngineModel[]>();
+  private readonly modelLists = new Map<string, EngineModelInfo[]>();
   private readonly engines?: SessionEngines;
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
@@ -1060,6 +1099,7 @@ export class Manager {
     this.codexCachedModels = opts.codexCachedModels;
     this.agyModels = opts.agyModels;
     this.piModels = opts.piModels;
+    this.engineDefaults = opts.engineDefaults;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir) : undefined);
@@ -2435,7 +2475,12 @@ export class Manager {
       if (engine === 'claude') config = this.applyHandoffTarget(p.toId, p.handoff, config);
       else {
         const fallback: Effort = engine === 'codex' ? 'default' : 'medium';
-        const effort: Effort = p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback;
+        const effort: Effort = engine === 'pi'
+          ? pickPiEffort(
+            this.engineModelMeta(engine, p.handoff.account, p.handoff.model),
+            isSafeEffortValue(p.handoff.effort) ? p.handoff.effort : undefined,
+          )
+          : (p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback);
         config = { engine, model: p.handoff.model, effort };
         this.validateSessionConfig(p.toId, config, true, p.handoff.account);
       }
@@ -2490,7 +2535,15 @@ export class Manager {
     c: HandoffChoice,
     id: string,
   ) {
-    return this.validateEngineChoice(engine, c.account, c.model, id);
+    return this.validateEngineChoice(engine, c.account, c.model, id, c.effort);
+  }
+
+  /** 已缓存的 Pi 模型元数据；没有加载模型表时返回 undefined（只做语法校验，不假造档位） */
+  private engineModelMeta(engine: EngineId, accountId: string | undefined, model: string): EngineConfigModel | undefined {
+    if (engine !== 'pi') return undefined;
+    const id = accountId ?? this.engineAccount?.('pi', accountId)?.id;
+    if (!id) return undefined;
+    return findEngineConfigModel(this.modelLists.get('pi:' + id), model);
   }
 
   private validateEngineChoice(
@@ -2498,11 +2551,22 @@ export class Manager {
     target: string,
     model: string | undefined,
     id: string,
+    effort?: Effort,
+    effortModel?: string,
   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
     if (engine !== 'claude') {
       if (!this.engineAccount?.(engine, target)) return { ok: false, error: '账号不存在', code: 404 };
-      const models = this.modelLists.get(engine + ':' + target)?.map(m => m.id);
-      if (model && models?.length && !models.includes(model)) return { ok: false, error: '模型不可用', code: 400 };
+      const models = this.modelLists.get(engine + ':' + target);
+      if (model && models?.length && !models.some(m => m.id === model)) return { ok: false, error: '模型不可用', code: 400 };
+      if (effort !== undefined) {
+        const checkModel = model ?? effortModel;
+        const validationModels = checkModel && models?.some(m => m.id === checkModel) ? models : undefined;
+        try {
+          validateEngineConfig(engine, { model: checkModel ?? 'sonnet', effort }, validationModels);
+        } catch (e) {
+          return { ok: false, error: e instanceof Error ? e.message : String(e), code: 400 };
+        }
+      }
     } else {
       if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
       const check = this.accounts.validateTarget?.(target);
@@ -2525,6 +2589,22 @@ export class Manager {
 
   /** 某账号下的默认模型 / 思考程度：accountConfigs[账号] → defaults → 第一个可用模型（与 alignConfigToAccount 同一套） */
   defaultConfigForAccount(id: string, accountId: string): SessionConfig {
+    const engine = this.engineIdOf(id);
+    if (engine !== 'claude') {
+      const models = this.modelLists.get(engine + ':' + accountId) ?? [];
+      const remembered = this.engineDefaults?.(engine, accountId) ?? null;
+      if (models.length) {
+        const match = remembered ? models.find(m => m.id === remembered.model) : undefined;
+        const model = match ?? models[0]!;
+        const meta = match ? findEngineConfigModel(models, model.id) : model;
+        const effort = engine === 'pi'
+          ? pickPiEffort(meta, remembered && match ? remembered.effort : undefined)
+          : (remembered?.effort ?? 'medium');
+        return { ...(remembered && match ? remembered : {}), engine, model: model.id, effort };
+      }
+      if (remembered) return { ...remembered, engine };
+      return { engine, model: 'sonnet', effort: 'medium' };
+    }
     const acc = this.alignAccountOf(accountId, this.targetDirOf(id, accountId));
     return alignSessionConfig({ model: '', effort: 'medium' }, acc, {
       remembered: this.accountModels?.remembered?.(accountId) ?? null,
@@ -4174,6 +4254,11 @@ export class Manager {
     return this.knownBinding(id)?.engine ?? 'claude';
   }
 
+  /** 会话最近一次配置（configs 或存活引擎内存；没有返回 null） */
+  sessionConfigOf(id: string): SessionConfig | null {
+    return this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
+  }
+
   private bindRunnerAccount(id: string, runner: MainEngine) {
     if (this.engineIdOf(id) === 'claude' && this.accounts && runner.accountId) this.accounts.bind(id, runner.accountId);
   }
@@ -4183,7 +4268,7 @@ export class Manager {
     return b && b.engine !== 'claude' ? this.engineAccount?.(b.engine, b.accountId) : this.accounts?.resolve(id);
   }
 
-  async validateEngineModels(engine: EngineId, choices: { account?: string; model: string }[]) {
+  async validateEngineModels(engine: EngineId, choices: { account?: string; model: string; effort?: Effort }[]) {
     if (engine === 'claude') return;
     for (const id of new Set(choices.map(c => c.account))) {
       const account = this.engineAccount?.(engine, id);
@@ -4191,14 +4276,20 @@ export class Manager {
       await this.engineList(account.id);
       const models = this.modelLists.get(engine + ':' + account.id);
       for (const choice of choices) {
-        if (choice.account === id && !models?.some(m => m.id === choice.model)) {
-          throw new HttpError(400, '该账号不支持模型 ' + choice.model);
+        if (choice.account !== id) continue;
+        if (!models?.some(m => m.id === choice.model)) throw new HttpError(400, '该账号不支持模型 ' + choice.model);
+        if (choice.effort !== undefined) {
+          try {
+            validateEngineConfig(engine, { model: choice.model, effort: choice.effort }, models);
+          } catch (e) {
+            throw new HttpError(400, e instanceof Error ? e.message : String(e));
+          }
         }
       }
     }
   }
 
-  async engineList(account?: string, refresh = false) {
+  async engineList(account?: string, refresh = false): Promise<EngineListEntry[]> {
     const agy = this.engineAccount?.('agy', account);
     const codex = this.engineAccount?.('codex', account);
     const pi = this.engineAccount?.('pi', account);
@@ -4206,7 +4297,14 @@ export class Manager {
     const claudeModels = this.accountModels?.cliModels?.(claudeId);
     return Promise.all([
       { id: 'claude', name: 'Claude', caps: { ...claudeCaps, models: async () =>
-        claudeModels?.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts })) ?? claudeCaps.models() } },
+        claudeModels?.map(m => ({
+          id: m.value,
+          name: m.displayName,
+          ...(m.efforts !== undefined ? { efforts: m.efforts } : {}),
+          ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),
+          ...(m.effortDescriptions !== undefined ? { effortDescriptions: m.effortDescriptions } : {}),
+          ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
+        })) ?? claudeCaps.models() } },
       { id: 'agy', name: 'Agy', caps: { ...agyCaps, models: async () => {
         if (!agy) return agyCaps.models();
         const key = 'agy:' + agy.id;
@@ -4229,9 +4327,20 @@ export class Manager {
       } } },
       { id: 'pi', name: 'Pi', caps: { ...piCapabilities, models: async () => {
         if (!pi) return [];
-        const models = await this.piModels?.(pi.id).catch(() => []) ?? [];
-        this.modelLists.set('pi:' + pi.id, models);
-        return models;
+        const key = 'pi:' + pi.id;
+        const seq = (this.modelRequests.get(key) ?? 0) + 1;
+        this.modelRequests.set(key, seq);
+        let models: EngineModelInfo[] | undefined;
+        try {
+          models = await this.piModels?.(pi.id, refresh);
+        } catch {
+          return this.modelLists.get(key) ?? [];
+        }
+        if (this.engineAccount?.('pi', account)?.id !== pi.id) return [];
+        if (this.modelRequests.get(key) !== seq) return this.modelLists.get(key) ?? [];
+        const next = normalizePiModels(models ?? []);
+        this.modelLists.set(key, next);
+        return next;
       } } },
     ].map(async ({ id, name, caps: { models, ...caps } }) => ({ id, name, caps, models: await models() })));
   }
@@ -4268,7 +4377,7 @@ export class Manager {
         || this.profiles.isBound(id) || this.sessions?.locateSync?.(id))) throw new Error('不能更换已有会话引擎');
     const requestedAccount = draft ? accountId ?? old?.accountId : old?.accountId;
     const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
-    validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id)?.map(m => m.id) : undefined);
+    validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id) : undefined);
     if (draft && engine !== 'claude') {
       if (!this.engines || (requestedAccount && !account) ||
           (old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
@@ -7018,9 +7127,19 @@ export class Manager {
     if (req.organize.engine !== undefined && req.organize.engine !== engine) {
       return { ok: false, error: '整理引擎必须与原会话一致', code: 400 };
     }
+    const targetEngine = req.target.engine ?? engine;
+    for (const [e, accountId] of [[engine, req.organize.account], [targetEngine, req.target.account]] as const) {
+      if (e === 'claude') continue;
+      const account = this.engineAccount?.(e, accountId);
+      if (!account) continue;
+      // 未配置模型源（旧测试 / 简化 Manager）时没有模型表可加载，保持同步进入交接
+      const loadModels = e === 'pi' ? this.piModels : e === 'agy' ? this.agyModels : this.codexModels;
+      if (!loadModels) continue;
+      await this.engineList(account.id).catch(() => {});
+    }
     const organize = this.validateHandoffChoice(engine, req.organize, id);
     if (!organize.ok) return organize;
-    const target = this.validateHandoffChoice(req.target.engine ?? engine, req.target, id);
+    const target = this.validateHandoffChoice(targetEngine, req.target, id);
     if (!target.ok) return target;
     // ── 校验通过，开始改状态 ──
     const fromAccount = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id;
@@ -7439,6 +7558,30 @@ export class Manager {
   ): SessionConfig | null {
     const base = opts.base ?? this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
     if (!base) return null;
+    const engine = this.engineIdOf(id);
+    if (engine !== 'claude') {
+      if (engine !== 'pi') return base;
+      const models = this.modelLists.get('pi:' + accountId) ?? [];
+      // 模型目录为空/未加载时不猜测模型或档位（不假造四档），保持原配置
+      if (!models.length) return base;
+      let model = base.model;
+      let meta = findEngineConfigModel(models, model);
+      let preferredEffort = base.effort;
+      if (!meta) {
+        const remembered = this.engineDefaults?.(engine, accountId) ?? null;
+        const rememberedModel = remembered ? models.find(m => m.id === remembered.model) : undefined;
+        const picked = rememberedModel ?? models[0]!;
+        model = picked.id;
+        meta = findEngineConfigModel(models, model) ?? picked;
+        if (rememberedModel && remembered) preferredEffort = remembered.effort;
+      }
+      const effort = pickPiEffort(meta, preferredEffort);
+      if (model === base.model && effort === base.effort) return base;
+      const next: SessionConfig = { ...base, model, effort };
+      this.configs?.set(id, next);
+      this.broadcast({ t: 'session.config', sessionId: id, config: next, account: accountId });
+      return next;
+    }
     const dir = opts.dir !== undefined ? opts.dir : this.targetDirOf(id, accountId);
     const acc = this.alignAccountOf(accountId, dir);
     const next = alignSessionConfig(base, acc, {
@@ -7462,9 +7605,12 @@ export class Manager {
    */
   applyModelToSession(id: string, accountId: string, model: string, effort?: Effort): SessionConfig | null {
     const base = this.configs?.get(id) ?? this.runners.get(id)?.config ?? null;
+    const engine = this.engineIdOf(id);
     const requested = effort ?? base?.effort ?? 'medium';
-    const nextEffort = this.engineIdOf(id) === 'claude'
+    const nextEffort = engine === 'claude'
       ? clampEffort(requested, effortsFor(model, this.alignAccountOf(accountId, this.targetDirOf(id, accountId)).cliModels))
+      : engine === 'pi'
+        ? pickPiEffort(this.engineModelMeta(engine, accountId, model), requested)
       : requested;
     if (base && base.model === model && base.effort === nextEffort) return base;
     const next: SessionConfig = { ...(base ?? {}), model, effort: nextEffort };
@@ -7475,7 +7621,15 @@ export class Manager {
 
   /** 发送前按「实际会用的账号」对齐配置；旧账号的进程还在跑时（消息直接进它的 stdin）不动 */
   private alignedForSend(id: string, config: SessionConfig): SessionConfig {
-    if (this.engineIdOf(id) !== 'claude') return config;
+    const engine = this.engineIdOf(id);
+    if (engine !== 'claude') {
+      if (engine !== 'pi') return config;
+      const res = this.sessionAccount(id);
+      if (!res) return config;
+      const existing = this.runners.get(id);
+      if (existing && existing.status !== 'idle' && existing.accountId !== res.id) return config;
+      return this.alignConfigToAccount(id, res.id, { base: config, dir: res.dir }) ?? config;
+    }
     if (!this.accounts) return config;
     const res = this.accounts.resolve(id);
     const existing = this.runners.get(id);
@@ -7491,15 +7645,17 @@ export class Manager {
   validateAccountSwitch(
     id: string,
     target: string,
-    opts: { model?: string; run?: boolean } = {},
+    opts: { model?: string; effort?: Effort; run?: boolean } = {},
   ): SwitchAccountResult {
     if (this.activeHandoffs.has(id)) return { ok: false, error: '会话正在交接', code: 409 };
     return this.checkAccountSwitch(id, target, opts);
   }
 
-  private checkAccountSwitch(id: string, target: string, opts: { model?: string; run?: boolean }): SwitchAccountResult {
+  private checkAccountSwitch(id: string, target: string, opts: { model?: string; effort?: Effort; run?: boolean }): SwitchAccountResult {
     if (this.isQuotaCompactActive(id)) return { ok: false, error: '会话正在压缩并切回原账号', code: 409 };
-    const valid = this.validateEngineChoice(this.engineIdOf(id), target, opts.model, id);
+    const engine = this.engineIdOf(id);
+    const current = this.sessionConfigOf(id);
+    const valid = this.validateEngineChoice(engine, target, opts.model, id, opts.effort, current?.model ?? undefined);
     if (!valid.ok) return valid;
     if (opts.run === true) {
       const stop = this.stops?.get(id);
@@ -7555,7 +7711,8 @@ export class Manager {
       if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target)) {
         return { ok: false, error: '账号已停用或未登录', code: 400 };
       }
-      return this.validateEngineChoice(engine, target, opts.model, id);
+      const current = this.sessionConfigOf(id);
+      return this.validateEngineChoice(engine, target, opts.model, id, opts.effort, current?.model ?? undefined);
     };
     const valid = validate();
     if (!valid.ok) return Promise.resolve(valid);

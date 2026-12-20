@@ -182,6 +182,20 @@ const MAX_SESSION_CONFIGS = 2000;
 /** state.json 里计划记录的上限：每会话最多 20 条，总会话最多 2000 个（超出淘汰最旧） */
 const MAX_PLANS_PER_SESSION = 20;
 
+/** Pi 模型档位统一把 off 写成 none；保持声明顺序并去重 */
+function piEffortValue(effort: string): string {
+  return effort === 'off' ? 'none' : effort;
+}
+function normalizePiEfforts(efforts: readonly string[] | undefined): string[] | undefined {
+  if (!Array.isArray(efforts)) return undefined;
+  const out: string[] = [];
+  for (const effort of efforts) {
+    const value = piEffortValue(effort);
+    if (!out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(HERE, '..');
 
@@ -925,6 +939,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     name: m.displayName,
     efforts: m.efforts,
     ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    ...(m.effortDescriptions !== undefined ? { effortDescriptions: m.effortDescriptions } : {}),
+    ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
   }));
   const manager = new Manager({
     deferRecover: true,
@@ -963,12 +979,27 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       const available = acpPool.cachedRawModels(binPath, account.id) as AvailableModel[] | undefined;
       return (available ?? []).map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh'] }));
     },
-    piModels: async id => {
+    piModels: async (id, refresh) => {
       const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
       if (!acc) return [];
-      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id });
-      return list.models.map(m => ({ id: acc.provider + '/' + m.value, name: m.displayName, efforts: m.efforts }));
+      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id, refresh });
+      return list.models.map(m => {
+        const efforts = normalizePiEfforts(m.efforts);
+        const unsupported = normalizePiEfforts(m.unsupportedEfforts);
+        return {
+          id: acc.provider + '/' + m.value,
+          name: m.displayName,
+          ...(efforts !== undefined ? { efforts } : {}),
+          ...(typeof m.defaultEffort === 'string' ? { defaultEffort: piEffortValue(m.defaultEffort) } : {}),
+          ...(m.effortDescriptions !== undefined
+            ? { effortDescriptions: Object.fromEntries(Object.entries(m.effortDescriptions).map(([k, v]) => [piEffortValue(k), v])) }
+            : {}),
+          ...(unsupported !== undefined ? { unsupportedEfforts: unsupported } : {}),
+        };
+      });
     },
+    engineDefaults: (engine, account) =>
+      store.state.engineConfigs?.[engine + ':' + (account ?? '')] ?? store.state.engineConfigs?.[engine + ':'] ?? null,
     evolve,
     translations: translationStore,
     autoTitle: {

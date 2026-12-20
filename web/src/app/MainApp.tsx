@@ -4,7 +4,7 @@ import { lazyRetry } from '../core/lazyRetry';
 import { freezeShell } from './freezeShell';
 import {
   BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
-  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
+  type Account, type AccountList, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type ModelListItem, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
 import type { CompactTarget, ContextSkill, SpeechUsageView, TranslationMap } from '@cosyee/shared';
@@ -1815,6 +1815,7 @@ export function MainApp() {
 
   // startInNewSession 和 onConfigChange 在模型列表之前定义，共用当前模型对应的账号。
   const modelAccountRef = useRef<string | null>(null);
+  const modelListRef = useRef<readonly ModelListItem[] | null | undefined>(null);
   // 新会话底栏选的执行账号：按草稿会话 id 记，换了草稿就不算数
   const [draftAcct, setDraftAcct] = useState<{ id: string; account: string } | null>(null);
   const draftAcctRef = useRef(draftAcct);
@@ -1893,9 +1894,21 @@ export function MainApp() {
       flash('请先选择可用的执行账号');
       return;
     }
-    if (!claude && !config.model) {
-      flash('该账号暂无可用模型');
-      return;
+    if (!claude) {
+      const list = modelListRef.current;
+      if (Array.isArray(list)) {
+        if (!list.length) {
+          flash('该账号暂无可用模型');
+          return;
+        }
+        if (!config.model || !list.some((m) => m.value === config.model)) {
+          flash(config.model ? '所选模型已不可用，请重新选择' : '请选择模型');
+          return;
+        }
+      } else if (!config.model) {
+        flash('正在加载模型，请稍候');
+        return;
+      }
     }
     runStartInNewSession({
       current: selRef.current,
@@ -2410,11 +2423,12 @@ export function MainApp() {
     }, { delayMs: 300, timeoutMs: 2000 });
     return () => { alive = false; cancelIdle(); };
   }, [claude, modelAccount, accountVersion, storeModels]);
-  const modelList = useMemo(
+  const modelList = useMemo<readonly ModelListItem[] | null | undefined>(
     () => claude ? (modelAccount ? modelLists.current.get(modelAccount)?.models ?? null : null) : engineData.models,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [claude, engineData.models, modelAccount, modelListTick],
   );
+  modelListRef.current = modelList;
   const refreshModels = useCallback(async () => {
     if (!claude || !modelAccount) return;
     storeModels(modelAccount, await api.cliModels({ account: modelAccount, refresh: true }));
@@ -2761,9 +2775,19 @@ export function MainApp() {
       flash('请先选择可用的执行账号');
       return false;
     }
-    if (!claude && (!sel || draftId) && !modelList?.some((m) => m.value === config.model)) {
-      flash('该账号暂无可用模型');
-      return false;
+    if (!claude && (!sel || draftId)) {
+      if (!Array.isArray(modelList)) {
+        flash('正在加载模型，请稍候');
+        return false;
+      }
+      if (!modelList.length) {
+        flash('该账号暂无可用模型');
+        return false;
+      }
+      if (!modelList.some((m) => m.value === config.model)) {
+        flash(config.model ? '所选模型已不可用，请重新选择' : '请选择模型');
+        return false;
+      }
     }
     if (activeSessionId && current?.accountMissing) {
       acctUi.openDialog(current, null);

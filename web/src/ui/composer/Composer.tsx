@@ -1,7 +1,7 @@
 // 输入框：大圆角长条，左「+」、中间 contenteditable（文字与标签混排）、右侧麦克风与发送 / 停止，下方模型菜单。
 // 编辑区的内部 DOM 完全由本组件命令式维护（React 不渲染其子节点），内容变化后统一走 afterChange()。
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ApiModelMap, CliModel, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
+import type { ApiModelMap, ModelListItem, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
 import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
@@ -114,8 +114,8 @@ export interface ComposerProps {
   ultracodeAvailable?: boolean;
   /** 配了模型映射的 API 账号：模型菜单改用映射项 */
   modelMap?: ApiModelMap | null;
-  /** CLI 报告的该账号实际可用模型；null = 模型菜单用内置表 */
-  modelList?: readonly CliModel[] | null;
+  /** CLI 报告的该账号实际可用模型；null = 模型菜单用内置表（非 Claude 缺失/未加载为 undefined） */
+  modelList?: readonly ModelListItem[] | null;
   /** 模型菜单里的「刷新模型列表」 */
   onRefreshModels?: () => Promise<unknown>;
   /**

@@ -1,9 +1,9 @@
 - delegate：委派、压缩
 - conventions：措辞
 - tailnet：控制器
-- accounts：换号、额度
+- accounts：换号、额度、模型目录
 - collab：跨机
-- engine：主会话引擎
+- engine：主会话引擎、思考强度
 - sessions：会话头像、状态点
 - plan：计划模式
 - evolve：自我优化

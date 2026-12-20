@@ -10,6 +10,8 @@ export interface SelectOption<V extends string = string> {
   value: V;
   label: string;
   disabled?: boolean;
+  /** 悬停提示（title）；禁用时也允许命中查看，选择仍由 disabled 拦截 */
+  title?: string;
 }
 
 export type SelectSize = 'sm' | 'md';
@@ -65,7 +67,15 @@ export function Select<V extends string = string>({
         <RadixSelect.Content ref={contentRef} position="popper" sideOffset={4} collisionPadding={8} className={content}>
           <RadixSelect.Viewport className="ui-select-menu__viewport">
             {options.map((o) => (
-              <RadixSelect.Item key={o.value} value={o.value} disabled={o.disabled} textValue={o.label} data-value={o.value} className="ui-menu__item ui-select-menu__item">
+              <RadixSelect.Item
+                key={o.value}
+                value={o.value}
+                disabled={o.disabled}
+                textValue={o.label}
+                title={o.title}
+                data-value={o.value}
+                className={`ui-menu__item ui-select-menu__item${o.title ? ' has-tooltip' : ''}`}
+              >
                 {renderOption ? (
                   <span className="ui-select-menu__rich">{renderOption(o)}</span>
                 ) : (

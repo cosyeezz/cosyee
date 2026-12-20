@@ -6,6 +6,8 @@ paths:
   - server/src/workspaces.ts
   - server/src/http.ts
   - server/src/server.ts
+  - server/src/engine/validate.ts
+  - server/src/stops.ts
   - shared/src/protocol.ts
   - server/src/codebuddy/gateway.ts
   - web/src/app/useSessionAccount.tsx
@@ -36,10 +38,10 @@ paths:
 - 新会话首条消息（`Manager.send` 的 isNew → `noteNewSessionStart`）：先 `alignedForSend` 解析账号并对齐模型，再把实际账号设为新会话默认账号，并经 `onNewSessionStart`（server.ts）调 `StateStore.rememberModelChoice(config, account)`（写 `accountConfigs[account]` 与 `defaults` 的 model / effort）和 `setLastDraftAccount(account)`；与 `/api/defaults`、`/api/sessions/:id/draft-account` 共用同两个方法。记录失败只 warn，不影响发送。草稿选号仍走 `setDraftAccount`，先 `validateTarget`，校验不过回 error 不发消息。
 - 旧数据迁移：`workspaces.ts sanitize`（幂等）把旧 `pins` 并入 `sessions`：`kind==='pin'` 覆盖 `sessions[sid]`，`kind==='once'` 只在没有绑定时写入，账号不存在的忽略；之后丢弃 `pins` 与 `mode`。
 - 接口 `POST /api/sessions/:id/account {account, model?, effort?, run?, wait?, force?}`（http.ts）：
-  - 校验：`account` 必填；`run` 须布尔，`model` / `effort` 须字符串并过 `validateConfig`，否则 400。同步校验 `Manager.validateAccountSwitch`（返回 202 前先做）：目标账号 `validateTarget`（停用 / 未登录 400、目录没了 410）；给了 `model` 须在目标账号可用（与 `alignConfigToAccount` 同一判定 `modelAvailableOnAccount` → `modelAvailable`），否则 400「该账号不支持模型 X」；`run:true` 只在会话有 stop 记录（非 `retrying`）且没在执行时允许，否则 400。会话不存在 404。
+  - 校验：`account` 必填；`run` 须布尔，`model` / `effort` 须字符串，否则 400。只给 `effort` 时按会话当前模型校验。Claude 沿用 validateConfig；非 Claude 会先加载目标账号模型表并校验模型，Pi 还按模型声明顺序 / unsupportedEfforts 校验动态 effort（effort 须满足安全字符集，空模型表只查语法，不假造四档），Agy 保持原四档、Codex 保持 CODEX_EFFORTS 与 default；失败在返回 202 前以 400 返回。同步校验 `Manager.validateAccountSwitch`（返回 202 前先做）：目标账号 `validateTarget`（停用 / 未登录 400、目录没了 410）；给了 `model` 须在目标账号可用（与 `alignConfigToAccount` 同一判定 `modelAvailableOnAccount` → `modelAvailable`），否则 400「该账号不支持模型 X」；`run:true` 只在会话有 stop 记录（非 `retrying`）且没在执行时允许，否则 400。会话不存在 404。
   - 返回：已有进行中的切换且目标不同 409，目标相同回 202（`force` 顺带强制）；同账号或 `wait:true` 等完成回 200（失败回对应 code）；否则后台执行回 202 `{pending:true}`。
   - 语义：换完后会话绑定目标账号（`switchSessionAccount` 排空到安全点 → 等 runner 退出 → `bind` → 写 switchLog → `resumeSession`）；会话执行中照旧排空到安全点切换后续跑；空闲且没给 `run` 只改绑定、不执行；`run:true` 才在换完后对 stop 记录里的原消息 `executeRetry`。异常回滚绑定。`DELETE /api/sessions/:id/account` 取消、`POST …/account/force` 强制保留。
-- 模型：给了 `model` → `applyModelToSession` 写 `configs` 并广播 `session.config`（`effort` 经 `clampEffort` 夹取到模型支持档位，没给沿用会话强度，没变不广播）；没给 → `alignConfigToAccount`（纯逻辑 `accountAlign.ts`）：当前模型在目标账号不可用时依次取 `accountConfigs[账号]` → 全局 `defaults` → 第一个可用模型（优先 sonnet）。其余续跑 / 重试 / 重启恢复 / 计划交接经 `sendToRunner` 的 `alignedForSend` 统一对齐。
+- 模型：给了 `model` → `applyModelToSession` 写 `configs` 并广播 `session.config`（Claude 用 `clampEffort` 夹取；Pi 用 `pickPiEffort` 按模型元数据保留可用值 / 尊重 defaultEffort 与声明顺序拟合，空表不猜，模型不支持可选档位时用 none；没给沿用会话强度，没变不广播）；没给 → `alignConfigToAccount`：Claude 走 `accountAlign.ts`（accountConfigs → defaults → 首模型），Pi 在目标模型表非空时保留可用模型否则取该账号 engineConfigs/首个可用模型，并按新模型拟合 effort；模型表为空时保持原配置。其余续跑 / 重试 / 重启恢复 / 计划交接经 `sendToRunner` 的 `alignedForSend` 统一对齐。额度压缩快照（stops.ts / workspaces.ts）与重启恢复保留 Pi 动态 effort，其他引擎仍按原档位规则校验。
 - stop 记录：`retryCancel` 重建 `StopInfo` 时保留 `suggest / account / resetsAt`，换号弹框仍能默认选中建议账号。
 - 已删接口 / 类型：`/api/accounts/switch`、`/api/accounts/mode`、`/api/accounts/auto-switch`、`/api/accounts/force-switch`、`/api/sessions/:id/account/unpin`；shared 的 `AccountMode`、`AccountList.mode / autoSwitch`、`SessionSummary.accountPin`、`accountSwitching.mode`；switchLog 与 by-account 的 switch 不再带 `mode` / `auto`。
 - 侧栏规则：顶层、置顶和嵌套行按各自的 `engine ?? config?.engine ?? 'claude'` 查账号。该引擎未停用账号至少两个，或会话 `accountMissing` 且至少还有一个未停用账号时，显示账号副标题和「切换账号」。正常单账号会话隐藏两者，仍可交接，悬浮卡仍显示账号名。列表未就绪或加载失败时暂不显示行账号和相关菜单。

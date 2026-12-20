@@ -1,26 +1,57 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AccountList, AgyQuota, CliModel, CodexQuota, Effort, SessionSummary } from '@cosyee/shared';
+import { normalizeEffortId, normalizeEffortList, type AccountList, type AgyQuota, type CodexQuota, type Effort, type ModelListItem, type SessionSummary } from '@cosyee/shared';
 import { agyWindows, codexWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import { api, type EngineId, type EngineInfo } from '../core/api';
 import { codexEfforts } from '../core/effort';
 
 const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
 
-export function engineModels(info?: Pick<EngineInfo, 'models'> & { id?: string }, engine?: EngineId): CliModel[] {
-  return (info?.models ?? []).map(({ id, name, efforts, defaultEffort }) => {
+/**
+ * 引擎模型 → 模型菜单条目。
+ * - info 缺失 / models 不是数组 = 还没加载（undefined）；models 为空数组 = 已加载但没有模型（[]）。
+ * - Pi 保留服务端返回顺序与全部可选字段；efforts 缺失/空数组不补固定四档。
+ * - Agy 等非 Pi 引擎维持原有固定四档过滤与缺省兜底；Codex 保留真实档位与 defaultEffort。
+ */
+export function engineModels(
+  info?: Pick<EngineInfo, 'models'> & { id?: string },
+  engine?: EngineId,
+): ModelListItem[] | undefined {
+  if (!info || !Array.isArray(info.models)) return undefined;
+  return info.models.map((m): ModelListItem => {
     if (info?.id === 'codex' || engine === 'codex') {
       // Codex：保留模型实际返回的真实档位（按固定顺序），无能力数据时不补档
       return {
-        value: id,
-        displayName: name,
-        ...(efforts !== undefined ? { efforts: codexEfforts(efforts) } : {}),
-        ...(defaultEffort ? { defaultEffort } : {}),
+        value: m.id,
+        displayName: m.name,
+        ...(m.efforts !== undefined ? { efforts: codexEfforts(m.efforts) } : {}),
+        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
       };
     }
+    if (engine === 'pi' || info?.id === 'pi') {
+      const efforts = normalizeEffortList(m.efforts);
+      const description = m.description || m.note;
+      const out: ModelListItem = { value: m.id, displayName: m.name };
+      if (description) out.description = description;
+      if (efforts !== undefined) out.efforts = efforts;
+      if (typeof m.defaultEffort === 'string' && m.defaultEffort) out.defaultEffort = normalizeEffortId(m.defaultEffort);
+      if (m.effortDescriptions && typeof m.effortDescriptions === 'object') {
+        const descriptions: Record<string, string> = {};
+        for (const [key, value] of Object.entries(m.effortDescriptions)) {
+          const id = normalizeEffortId(key);
+          if (id && typeof value === 'string') descriptions[id] = value;
+        }
+        out.effortDescriptions = descriptions;
+      }
+      if (Array.isArray(m.unsupportedEfforts)) {
+        out.unsupportedEfforts = normalizeEffortList(m.unsupportedEfforts) ?? [];
+      }
+      if (m.isDefault) out.isDefault = true;
+      return out;
+    }
     return {
-      value: id,
-      displayName: name,
-      efforts: efforts?.length ? levels.filter((e) => efforts.includes(e)) : levels,
+      value: m.id,
+      displayName: m.name,
+      efforts: m.efforts?.length ? levels.filter((e) => m.efforts!.includes(e)) : levels,
     };
   });
 }
@@ -109,7 +140,10 @@ export function useEngineData(engine: EngineId, account: string | null, version:
   const refresh = useCallback(() => load(true), [load]);
   const ready = engine !== 'claude' && !!data && data.account === modelAccount;
   const info = ready ? data!.engines.find((e) => e.id === engine) : undefined;
-  const models = useMemo(() => (ready ? engineModels(info, engine) : []), [ready, info, engine]);
+  const models = useMemo(
+    () => (engine === 'claude' ? [] : ready ? engineModels(info, engine) : undefined),
+    [ready, info, engine],
+  );
   // 刷新时保留旧模型列表（loading 单独给出）；切换账号 / 首次加载还没拿到该账号列表时加载中
   const loading = engine !== 'claude' && (pending || !ready);
   return { models, caps: info?.caps, refresh, loading };

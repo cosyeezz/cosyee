@@ -13,8 +13,27 @@ import type { KeepLoginItem } from './keepLogin.ts';
 
 // ───────────── 基础数据 ─────────────
 
-/** 思考强度：Claude 仍只用 low..max；Codex 另支持 none..persistent；'default' 仅主会话 Codex 的「跟随模型默认」占位 */
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'none' | 'minimal' | 'ultra' | 'persistent' | 'default';
+/**
+ * 思考强度：Claude 仍只用 low..max；Codex 另支持 none..persistent；'default' 仅主会话 Codex 的「跟随模型默认」占位。
+ * 保留已知档位的自动补全；Pi 等引擎可按模型返回声明顺序的动态档位
+ */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'none' | 'minimal' | 'ultra' | 'persistent' | 'default' | (string & {});
+
+/** 动态思考强度的语法白名单：非空 ASCII 标识符，校验层仍拒绝不安全/超长值 */
+export const EFFORT_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export function isSafeEffortValue(v: unknown): v is string {
+  return typeof v === 'string' && EFFORT_TOKEN_RE.test(v);
+}
+
+/** 引擎模型可选档位元数据（Pi 等动态模型用；Claude/Agy/Codex 可忽略） */
+export interface ModelEffortMeta {
+  /** 模型默认思考强度；与 efforts 同一命名，Pi 的 off 统一写成 none；不存在 / null = 没有明确默认值 */
+  defaultEffort?: string | null;
+  /** 档位展示说明：effort 值 -> 文案 */
+  effortDescriptions?: Record<string, string>;
+  /** 明确不支持的档位（即使出现在后端默认档位表中也不可用） */
+  unsupportedEfforts?: string[];
+}
 
 /** Codex 模型实际可选的思考强度（不含 default 占位），按界面展示顺序 */
 export const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
@@ -352,14 +371,14 @@ export interface ApiModelListing {
  * CLI 报告的可用模型（initialize 控制请求的 models，按账号拉取）。模型菜单以它为准，拉不到时退回内置表。
  * 订阅账号：别名 + 若干全名；API 账号：只有别名（映射过的别名 displayName 已是映射名）。
  */
-export interface CliModel {
+export interface CliModel extends ModelEffortMeta {
   /** 传给 --model / set_model 的值 */
   value: string;
   /** 实际模型（别名解析后；映射过的别名是映射值，可能带 [1m]） */
   resolvedModel?: string;
   displayName: string;
   description?: string;
-  /** 支持的思考强度；不存在 = 不支持强度 */
+  /** 支持的思考强度（声明顺序，可为动态值）；不存在 = 不支持强度 */
   efforts?: Effort[];
   /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
   defaultEffort?: Effort | null;
@@ -608,7 +627,7 @@ export interface DelegateProbeRecord {
 }
 
 /** 委派后端的一个基础模型；efforts 为空 = 不分思考强度 */
-export interface DelegateModel {
+export interface DelegateModel extends ModelEffortMeta {
   value: string;
   displayName: string;
   efforts: DelegateEffort[];

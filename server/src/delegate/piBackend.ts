@@ -16,7 +16,12 @@ import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type Delegat
 import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
-import { isPiAuthError } from '../accounts/pi-status.js';
+import { ensurePiCustomCapabilities, isPiAuthError, readPiCapabilities } from '../accounts/pi-status.js';
+import {
+  effortToPiLevel, effortsForLevels, normalizePiLevel, normalizePiLevels, parsePiModelList,
+  parsePiThinkingLevels, piLevelToEffort,
+  type ParsePiModelOptions, type PiCapabilityMap, type PiThinkingLevel,
+} from './piLevels.js';
 import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 import { PiEventTranslator, type PiCompactionEnd } from './piEvents.js';
@@ -58,32 +63,8 @@ export function piNotLoggedInMessage(account: PiAccountRef | null): string {
   return `Pi 账号「${account.label || account.provider}」未登录或凭据已失效：请在设置里重新登录该账号`;
 }
 
-/** Pi 的思考强度档（--thinking） */
-export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-export type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
-
-/** Pi 档 ↔ Cosyee 档：off = none，其余同名；Cosyee 的 ultra 落到 max */
-export function piLevelToEffort(l: PiThinkingLevel): DelegateEffort {
-  return l === 'off' ? 'none' : l;
-}
-
-export function effortToPiLevel(e: DelegateEffort): PiThinkingLevel {
-  if (e === 'none') return 'off';
-  if (e === 'ultra' || e === 'persistent') return 'max';
-  return e;
-}
-
-/** 同 Pi 的 getSupportedThinkingLevels：不支持推理只有 off；map 里为 null 的档不支持；xhigh / max 要 map 里明确列出 */
-export function supportedPiLevels(m: { reasoning?: unknown; thinkingLevelMap?: unknown }): PiThinkingLevel[] {
-  if (m.reasoning !== true) return ['off'];
-  const map = isObj(m.thinkingLevelMap) ? m.thinkingLevelMap : {};
-  return PI_THINKING_LEVELS.filter((l) => {
-    const v = map[l];
-    if (v === null) return false;
-    if (l === 'xhigh' || l === 'max') return v !== undefined;
-    return true;
-  });
-}
+export { PI_THINKING_LEVELS, effortToPiLevel, piLevelToEffort, supportedPiLevels } from './piLevels.js';
+export type { PiThinkingLevel } from './piLevels.js';
 
 export interface PiModelInfo {
   id: string;
@@ -91,54 +72,64 @@ export interface PiModelInfo {
   provider: string;
   levels: PiThinkingLevel[];
   contextWindow: number | null;
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
 }
 
 /** get_available_models 的 data → 该提供方的模型 */
-export function parsePiModels(data: unknown, provider: string): PiModelInfo[] {
-  const list = isObj(data) && Array.isArray(data.models) ? data.models : [];
-  const out: PiModelInfo[] = [];
-  const seen = new Set<string>();
-  for (const m of list) {
-    if (!isObj(m) || typeof m.id !== 'string' || !m.id || m.provider !== provider || seen.has(m.id)) continue;
-    seen.add(m.id);
-    out.push({
-      id: m.id,
-      name: typeof m.name === 'string' && m.name ? m.name : m.id,
-      provider,
-      levels: supportedPiLevels(m),
-      contextWindow: typeof m.contextWindow === 'number' && m.contextWindow > 0 ? m.contextWindow : null,
-    });
-  }
-  return out;
+export function parsePiModels(
+  data: unknown,
+  provider: string,
+  capabilitiesOrOptions?: PiCapabilityMap | ParsePiModelOptions,
+  current?: { model: string; levels: readonly string[] } | null,
+): PiModelInfo[] {
+  const opts: ParsePiModelOptions = isObj(capabilitiesOrOptions)
+    && ('capabilities' in capabilitiesOrOptions || 'current' in capabilitiesOrOptions)
+    ? capabilitiesOrOptions as ParsePiModelOptions
+    : { capabilities: capabilitiesOrOptions as PiCapabilityMap | undefined, current };
+  return parsePiModelList(data, provider, opts);
 }
 
 /** 模型的可选强度（只有 off 时视为不支持选择强度） */
 function effortsOf(m: PiModelInfo): DelegateEffort[] {
-  if (m.levels.length <= 1) return [];
-  return m.levels.map(piLevelToEffort);
+  return effortsForLevels(m.levels);
 }
 
 export function toPiModelList(models: PiModelInfo[], current: { model: string; level: string | null } | null, at: number): DelegateModelList {
-  const out: DelegateModel[] = models.map((m) => ({ value: m.id, displayName: m.name, efforts: effortsOf(m) }));
+  const out: DelegateModel[] = models.map((m) => ({
+    value: m.id,
+    displayName: m.name,
+    efforts: effortsOf(m),
+    ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    ...(m.effortDescriptions ? { effortDescriptions: m.effortDescriptions } : {}),
+    ...(m.unsupportedEfforts?.length ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
+  }));
   let cur: DelegateModelList['current'] = null;
   if (current) {
     const m = models.find((x) => x.id === current.model);
-    const lvl = current.level && (PI_THINKING_LEVELS as readonly string[]).includes(current.level) ? (current.level as PiThinkingLevel) : null;
-    cur = { model: current.model, effort: m && lvl && effortsOf(m).length ? piLevelToEffort(lvl) : null };
+    const lvl = current.level ? normalizePiLevel(current.level) : null;
+    const levels = m ? normalizePiLevels(m.levels) : [];
+    const selectable = m ? effortsOf(m).length > 0 : false;
+    cur = { model: current.model, effort: m && lvl && selectable && levels.includes(lvl) ? piLevelToEffort(lvl) : null };
   }
   return { models: out, current: cur, at };
 }
 
 /** 想要的强度落到模型支持的最近一档；模型不支持选择强度返回 null（不传 --thinking） */
+const AUTO_FIT_UNSUPPORTED = new Set(['ultra', 'persistent']);
 export function fitPiLevel(m: PiModelInfo | undefined, want: DelegateEffort | null | undefined): PiThinkingLevel | null {
   if (!want) return null;
   const lvl = effortToPiLevel(want);
-  if (!m) return lvl;
-  if (m.levels.length <= 1) return null;
-  if (m.levels.includes(lvl)) return lvl;
+  if (!lvl) return null;
+  if (!m) return AUTO_FIT_UNSUPPORTED.has(String(want)) ? null : lvl;
+  const levels = normalizePiLevels(m.levels);
+  if (levels.includes(lvl)) return lvl;
+  if (AUTO_FIT_UNSUPPORTED.has(String(want))) return null;
+  if (!levels.some((l) => l !== 'off')) return null;
   const idx = (l: PiThinkingLevel) => DELEGATE_EFFORTS.indexOf(piLevelToEffort(l));
   const target = DELEGATE_EFFORTS.indexOf(want);
-  return m.levels.reduce((best, l) => (Math.abs(idx(l) - target) < Math.abs(idx(best) - target) ? l : best));
+  return levels.reduce((best, l) => (Math.abs(idx(l) - target) < Math.abs(idx(best) - target) ? l : best));
 }
 
 const READ_TOOLS = ['read', 'grep', 'find', 'ls'];
@@ -226,6 +217,8 @@ export class PiBackend implements DelegateBackend {
   private readonly onChanged: (() => void) | undefined;
   private readonly modelCache = new Map<string, { list: DelegateModelList; models: PiModelInfo[]; at: number }>();
   private readonly modelInflight = new Map<string, Promise<{ list: DelegateModelList; models: PiModelInfo[] }>>();
+  private readonly modelRefreshInflight = new Map<string, Promise<{ list: DelegateModelList; models: PiModelInfo[] }>>();
+  private readonly modelSeq = new Map<string, number>();
   private readonly sessions = new Map<string, SessionChoice>();
   /** 会话 id → 还活着的 Pi 进程退出：同一会话不能有两个进程同时写记录 */
   private readonly liveProcs = new Map<string, { exited: Promise<unknown>; proc: PiRpcProcess; at: number }>();
@@ -292,8 +285,24 @@ export class PiBackend implements DelegateBackend {
 
   /** 升级 / 账号变化后：丢掉模型缓存 */
   invalidate(accountId?: string): void {
-    if (accountId === undefined) this.modelCache.clear();
-    else this.modelCache.delete(accountId);
+    if (accountId === undefined) {
+      const keys = new Set([...this.modelCache.keys(), ...this.modelInflight.keys(), ...this.modelRefreshInflight.keys()]);
+      this.modelCache.clear();
+      this.modelInflight.clear();
+      this.modelRefreshInflight.clear();
+      for (const key of keys) this.bumpModelSeq(key);
+    } else {
+      this.modelCache.delete(accountId);
+      this.modelInflight.delete(accountId);
+      this.modelRefreshInflight.delete(accountId);
+      this.bumpModelSeq(accountId);
+    }
+  }
+
+  private bumpModelSeq(key: string): number {
+    const seq = (this.modelSeq.get(key) ?? 0) + 1;
+    this.modelSeq.set(key, seq);
+    return seq;
   }
 
   /** 杀掉所有在跑的 pi 进程（服务退出 / 升级时） */
@@ -377,35 +386,72 @@ export class PiBackend implements DelegateBackend {
     return { proc, live };
   }
 
-  private async loadModels(info: PiInfo, account: PiAccountRef, cwd: string): Promise<{ list: DelegateModelList; models: PiModelInfo[] }> {
+  private async loadModels(info: PiInfo, account: PiAccountRef, cwd: string, refresh?: boolean): Promise<{ list: DelegateModelList; models: PiModelInfo[] }> {
     const key = account.id;
-    const inflight = this.modelInflight.get(key);
-    if (inflight) return inflight;
-    const p = (async () => {
+    if (refresh) {
+      const running = this.modelRefreshInflight.get(key);
+      if (running) return running;
+      // 强刷不复用普通加载；旧普通加载迟到时也不能覆盖强刷结果。
+      this.modelInflight.delete(key);
+    } else {
+      const refreshed = this.modelRefreshInflight.get(key);
+      if (refreshed) return refreshed;
+      const inflight = this.modelInflight.get(key);
+      if (inflight) return inflight;
+    }
+    const seq = this.bumpModelSeq(key);
+    let p!: Promise<{ list: DelegateModelList; models: PiModelInfo[] }>;
+    p = (async () => {
       // 不加 --offline：让 Pi 顺便刷新它的在线模型目录（写进账号目录，之后离线运行也能用上新模型）
+      ensurePiAgentDir(account.dir);
+      if (refresh) await ensurePiCustomCapabilities(account.dir, true);
+      else await ensurePiCustomCapabilities(account.dir);
       if (proxyPending()) await waitProxyReady();
       const proc = this.spawnRpc(info, account, cwd, [
         '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
       ]);
       try {
-        const [models, state] = await Promise.all([proc.request('get_available_models', {}, 30_000), proc.request('get_state', {}, 30_000)]);
+        const [models, state] = await Promise.all([
+          proc.request('get_available_models', {}, 30_000),
+          proc.request('get_state', {}, 30_000),
+        ]);
         if (!models.success) throw new Error(models.error || '读取 Pi 模型列表失败');
-        const parsed = parsePiModels(models.data, account.provider);
+        const rawList = isObj(models.data) && Array.isArray(models.data.models) ? models.data.models : [];
         const st = state.success && isObj(state.data) ? state.data : {};
         const sm = isObj(st.model) ? st.model : null;
-        const curModel = sm && sm.provider === account.provider && typeof sm.id === 'string' ? sm.id : parsed[0]?.id ?? null;
+        const smMatch = sm && sm.provider === account.provider && typeof sm.id === 'string' ? sm.id : null;
+        const first = rawList.find((m) => isObj(m) && typeof m.id === 'string' && !!m.id && m.provider === account.provider);
+        const curModel = smMatch ?? (first && typeof first.id === 'string' ? first.id : null);
+        const capabilities = readPiCapabilities(account.dir);
+        // 当前模型档位在模型/状态返回后再问，旧版 Pi 不认该命令时短暂等待后退回元数据推导。
+        let rpcLevels: PiThinkingLevel[] | null = null;
+        try {
+          const levels = await proc.request('get_available_thinking_levels', {}, 500);
+          if (levels.success) rpcLevels = parsePiThinkingLevels(levels.data);
+        } catch { /* 旧版 Pi / 假进程没有该命令 */ }
+        const parsed = parsePiModels(models.data, account.provider, {
+          capabilities,
+          current: rpcLevels && curModel && (!sm || smMatch === curModel) ? { model: curModel, levels: rpcLevels } : null,
+        });
         const level = typeof st.thinkingLevel === 'string' ? st.thinkingLevel : null;
         if (!parsed.length) throw new Error('该账号的提供方没有可用模型');
         ensurePiCompactionSettings(account.dir, parsed);
         const list = toPiModelList(parsed, curModel ? { model: curModel, level } : null, this.now());
-        this.modelCache.set(key, { list, models: parsed, at: this.now() });
+        if (this.modelSeq.get(key) === seq) {
+          this.modelCache.set(key, { list, models: parsed, at: this.now() });
+        }
         return { list, models: parsed };
       } finally {
         proc.dispose();
-        this.modelInflight.delete(key);
+        if (refresh) {
+          if (this.modelRefreshInflight.get(key) === p) this.modelRefreshInflight.delete(key);
+        } else if (this.modelInflight.get(key) === p) {
+          this.modelInflight.delete(key);
+        }
       }
     })();
-    this.modelInflight.set(key, p);
+    if (refresh) this.modelRefreshInflight.set(key, p);
+    else this.modelInflight.set(key, p);
     return p;
   }
 
@@ -416,7 +462,7 @@ export class PiBackend implements DelegateBackend {
     if (this.accounts.loggedIn(account.id) === false) throw new Error(piNotLoggedInMessage(account));
     const hit = this.modelCache.get(account.id);
     if (hit && !o.refresh && this.now() - hit.at < this.modelTtlMs) return hit.list;
-    return (await this.loadModels(info, account, o.cwd)).list;
+    return (await this.loadModels(info, account, o.cwd, o.refresh)).list;
   }
 
   cachedModels(accountId?: string): DelegateModelList | null {

@@ -1448,6 +1448,83 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
     } finally { await srv.close(); }
   });
 
+  it('Pi 默认配置、交接设置和新会话交接保留动态 effort，并按模型元数据拒绝不支持档位', async () => {
+    const h = makeHarness();
+    const piModels = async () => [{
+      id: 'provider/model', name: 'Model',
+      efforts: ['none', 'low', 'max', 'custom-1'], defaultEffort: 'low',
+    }];
+    Object.assign(h.manager, {
+      engines: new SessionEngines(path.join(dir, 'engines.json')),
+      engineAccount: (engine: string, id?: string) => engine === 'pi' ? { id: id ?? 'default', dir } : null,
+      piModels,
+    });
+    const srv = await startHttp(h);
+    try {
+      expect((await srv.post('/api/defaults', {
+        engine: 'pi', account: 'default', model: 'provider/model', effort: 'custom-1',
+      })).status).toBe(200);
+      expect(h.store.state.engineConfigs?.['pi:default']).toMatchObject({
+        engine: 'pi', model: 'provider/model', effort: 'custom-1',
+      });
+      expect((await srv.post('/api/defaults', {
+        engine: 'pi', account: 'default', model: 'provider/model', effort: 'medium',
+      })).status).toBe(400);
+
+      const choice = { account: 'default', model: 'provider/model', effort: 'custom-1' };
+      const target = { ...choice, engine: 'pi' as const, effort: 'max' };
+      const put = (body: unknown) => fetch(srv.base + '/api/handoff-prefs/default', {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      expect((await put({ engine: 'pi', organize: choice, target })).status).toBe(200);
+      expect(h.store.state.handoffPrefs['pi:default']?.organize.effort).toBe('custom-1');
+      expect(h.store.state.handoffPrefs['pi:default']?.target.effort).toBe('max');
+      expect((await put({ engine: 'pi', organize: choice, target: { ...target, effort: 'medium' } })).status).toBe(400);
+
+      (h.manager as unknown as { engines: SessionEngines }).engines.set(NEW_SID, { engine: 'pi', accountId: 'default' });
+      const send = vi.spyOn(h.manager as any, 'sendInternal').mockImplementation(() => {});
+      const out = await h.manager.deliverSessionMessage({
+        toId: NEW_SID, text: '交接', msgId: MSG, mode: 'next', createCwd: dir,
+        handoff: { account: 'default', model: 'provider/model', effort: 'max', engine: 'pi' },
+      });
+      expect(out).toBe('ok');
+      expect(send.mock.calls[0]?.[3]).toEqual({ engine: 'pi', model: 'provider/model', effort: 'max' });
+      send.mockRestore();
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('Pi 换号 HTTP 按目标账号模型校验动态 effort 并写回配置', async () => {
+    const h = makeHarness();
+    const engines = new SessionEngines(path.join(dir, 'engines.json'));
+    const piModels = async () => [{
+      id: 'provider/model', name: 'Model',
+      efforts: ['none', 'max', 'custom-1'], defaultEffort: 'custom-1',
+    }];
+    Object.assign(h.manager, {
+      engines,
+      engineAccount: (engine: string, id?: string) => engine === 'pi' ? { id: id ?? 'default', dir } : null,
+      piModels,
+    });
+    engines.set(SID, { engine: 'pi', accountId: 'default' });
+    h.configs.set(SID, { engine: 'pi', model: 'provider/model', effort: 'none' });
+    const srv = await startHttp(h);
+    const post = (body: unknown) => fetch(`${srv.base}/api/sessions/${SID}/account`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      expect((await post({ account: 'default', effort: 'medium', wait: true })).status).toBe(400);
+      expect(h.configs.get(SID)?.effort).toBe('none');
+      expect((await post({ account: 'default', model: 'provider/model', effort: 'custom-1', wait: true })).status).toBe(200);
+      expect(h.configs.get(SID)).toMatchObject({ model: 'provider/model', effort: 'custom-1' });
+      expect((await post({ account: 'default', effort: 'max', wait: true })).status).toBe(200);
+      expect(h.configs.get(SID)?.effort).toBe('max');
+    } finally {
+      await srv.close();
+    }
+  });
+
   it('PUT handoff-prefs/:account：成功保存；账号不存在或选择里账号不存在被拒', async () => {
     const h = makeHarness();
     // 路由按 store.state.accounts.list 校验账号（harness 的 accounts mock 与它是两份数据）

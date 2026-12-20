@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { SessionConfig } from '@cosyee/shared';
 import { handoffDefaults, handoffSummaryText, resetHandoffChoices } from './handoffDefaults';
 
 const MODELS = {
@@ -32,6 +33,27 @@ describe('handoffDefaults', () => {
     const d = handoffDefaults({ ...base, pref });
     expect(d).toEqual(pref);
     expect(d.organize).not.toBe(pref.organize);
+  });
+  it('Pi 动态模型：无记忆时按模型 defaultEffort 取默认档，记忆里的动态值保留', () => {
+    const models = {
+      a: {
+        list: [
+          { value: 'p/a', displayName: 'A', efforts: ['high', 'none'], defaultEffort: 'none' },
+          { value: 'p/b', displayName: 'B', efforts: ['custom', 'low'], defaultEffort: 'custom' },
+        ] as never,
+        map: null,
+      },
+    };
+    expect(handoffDefaults({
+      from: 'a', memory: {}, defaults: { model: '', effort: 'medium' }, models, engine: 'pi',
+    }).target).toEqual({ account: 'a', model: 'p/a', effort: 'none' });
+    expect(handoffDefaults({
+      from: 'a', memory: { a: { model: 'p/b', effort: 'custom' as SessionConfig['effort'] } }, defaults: { model: '', effort: 'medium' }, models, engine: 'pi',
+    }).target).toEqual({ account: 'a', model: 'p/b', effort: 'custom' });
+    expect(handoffDefaults({
+      from: 'a', memory: {}, defaults: { model: '', effort: 'medium' }, models, engine: 'pi',
+      session: { model: 'removed', effort: 'high' },
+    }).organize).toEqual({ account: 'a', model: 'p/a', effort: 'none' });
   });
 });
 

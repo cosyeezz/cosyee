@@ -154,6 +154,43 @@ describe('StopStore 持久化与重启恢复', () => {
     expect(loaded.get(MSG_ID)?.quotaCompact).toBeUndefined();
   });
 
+  it('额度压缩快照保留 Pi 动态 effort（none/minimal/自定义），保留 Codex 扩展档位并丢弃非法值', async () => {
+    const file = path.join(dir, 'pi-quota.json');
+    const stopWith = (engine: 'pi' | 'codex' | 'agy', effort: string): StopInfo => ({
+      kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1,
+      quotaCompact: {
+        phase: 'switching-back',
+        target: { account: 'b', model: 'provider/compact' },
+        originalAccount: 'a',
+        originalBinding: { kind: 'engine', binding: { engine, nativeId: 'native' } },
+        originalConfig: { engine, model: 'provider/original', effort: effort as never, permissionMode: 'plan' },
+      },
+    });
+    for (const effort of ['none', 'minimal', 'max', 'custom-1']) {
+      const stops = new StopStore(new StateStore(file));
+      const info = stopWith('pi', effort);
+      stops.set(SID, info);
+      expect(stops.get(SID)?.quotaCompact?.originalConfig.effort, effort).toBe(effort);
+      await stops.idle();
+      expect(new StopStore(new StateStore(file)).get(SID)?.quotaCompact?.originalConfig.effort, effort).toBe(effort);
+    }
+    for (const [engine, effort, kept] of [
+      ['pi', 'bad value', false],
+      ['codex', 'none', true],
+      ['codex', 'persistent', true],
+      ['codex', 'default', true],
+      ['codex', 'max', true],
+      ['codex', 'bad value', false],
+      ['agy', 'max', true],
+      ['agy', 'none', false],
+    ] as const) {
+      const stops = new StopStore(new StateStore(file));
+      stops.set(SID, stopWith(engine, effort));
+      expect(Boolean(stops.get(SID)?.quotaCompact), `${engine}:${effort}`).toBe(kept);
+      await stops.idle();
+    }
+  });
+
   it('set/get/list/clear 触发 onChange，重启时无原 retryAt/resetsAt 的 retrying 兜底为 now + 1min', async () => {
     const file = path.join(dir, 'state.json');
     const store1 = new StateStore(file);

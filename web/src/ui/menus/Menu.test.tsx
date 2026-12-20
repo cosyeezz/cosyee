@@ -117,3 +117,31 @@ describe('Menu 行尾复制按钮', () => {
     expect(document.querySelector('.cz-menu__copy')).toBeNull();
   });
 });
+
+describe('Menu 悬停提示', () => {
+  it('tooltip 只作为行 title，不渲染可见备注小字', () => {
+    render([{ key: 'a', label: '高', tooltip: '高强度：更深入分析' }]);
+    const el = row('高');
+    expect(el.getAttribute('title')).toBe('高强度：更深入分析');
+    expect(el.querySelector('.cz-menu__note')).toBeNull();
+  });
+
+  it('禁用行仍可通过 title 悬停查看原因，且点击不触发选择', () => {
+    const onPick = vi.fn();
+    render([{
+      key: 'a', label: '极致', note: '暂不可用',
+      tooltip: '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+      disabled: true, onSelect: onPick,
+    }]);
+    const el = document.querySelector<HTMLElement>('.cz-menu__row')!;
+    expect(el.classList.contains('is-disabled')).toBe(true);
+    expect(el.getAttribute('aria-disabled')).toBe('true');
+    expect(el.querySelector('.cz-menu__note')?.textContent).toBe('暂不可用');
+    expect(el.textContent).not.toContain('Maximum');
+    expect(el.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    );
+    act(() => el.click());
+    expect(onPick).not.toHaveBeenCalled();
+  });
+});

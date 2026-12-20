@@ -10,9 +10,19 @@ import {
   type PiAccountRef, type PiAccountSource,
 } from './delegate/piBackend.js';
 import type { PiInfo } from './delegate/pi.js';
+import { parsePiThinkingLevels } from './delegate/piLevels.js';
 import { PiRpcProcess } from './delegate/piRpc.js';
 
 type Obj = Record<string, any>;
+
+const statusMock = vi.hoisted(() => ({
+  caps: {} as Record<string, { levels: string[]; defaultEffort?: string; effortDescriptions?: Record<string, string> }>,
+  ensure: vi.fn(async (_dir: string, _refresh?: boolean) => {}),
+}));
+vi.mock('./accounts/pi-status.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('./accounts/pi-status.js')>();
+  return { ...orig, ensurePiCustomCapabilities: statusMock.ensure, readPiCapabilities: () => statusMock.caps };
+});
 
 /** 假的 `pi --mode rpc`：stdin 收到一行命令就交给 handler，handler 用 send 回 JSON 行 */
 function fakePi(handler: (cmd: Obj, send: (o: Obj) => void, proc: any) => void) {
@@ -30,8 +40,10 @@ function fakePi(handler: (cmd: Obj, send: (o: Obj) => void, proc: any) => void) 
       ee.emit('exit', code, null);
     };
     const send = (o: Obj) => {
+      if (o && o.id !== undefined) answered.add(o.id);
       if (ee.exitCode === null) ee.stdout.write(`${JSON.stringify(o)}\n`);
     };
+    const answered = new Set<unknown>();
     let buf = '';
     ee.stdin.setEncoding('utf8');
     ee.stdin.on('data', (d: string) => {
@@ -40,7 +52,14 @@ function fakePi(handler: (cmd: Obj, send: (o: Obj) => void, proc: any) => void) 
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i);
         buf = buf.slice(i + 1);
-        if (line.trim()) handler(JSON.parse(line), send, ee);
+        if (!line.trim()) continue;
+        const cmd = JSON.parse(line) as Obj;
+        handler(cmd, send, ee);
+        if (cmd.type === 'get_available_thinking_levels') {
+          queueMicrotask(() => {
+            if (!answered.has(cmd.id)) send(ok(cmd, { levels: ['off', 'minimal', 'low', 'medium', 'high'] }));
+          });
+        }
       }
     });
     spawned.push({ args, env: opts.env, cwd: opts.cwd, proc: ee });
@@ -67,6 +86,7 @@ const ok = (cmd: Obj, data?: unknown) => ({ type: 'response', id: cmd.id, comman
 function scriptedTurn(opts: { text?: string; stopReason?: string; errorMessage?: string; promptError?: string; hang?: boolean } = {}) {
   return (cmd: Obj, send: (o: Obj) => void) => {
     if (cmd.type === 'get_available_models') send(ok(cmd, MODELS));
+    else if (cmd.type === 'get_available_thinking_levels') send(ok(cmd, { levels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] }));
     else if (cmd.type === 'get_state') send(ok(cmd, { model: { id: 'm-think', provider: 'prov', contextWindow: 200_000 }, thinkingLevel: 'medium' }));
     else if (cmd.type === 'prompt') {
       if (opts.promptError) {
@@ -144,6 +164,8 @@ function runOpts(o: Partial<BackendRunOptions> = {}): BackendRunOptions & { upda
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-pi-be-'));
   acct = { id: 'p1', dir: path.join(tmp, 'acct'), provider: 'prov', label: '测试' };
+  statusMock.caps = {};
+  statusMock.ensure.mockClear();
 });
 afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -154,7 +176,8 @@ describe('思考强度与模型列表', () => {
     expect(piLevelToEffort('off')).toBe('none');
     expect(piLevelToEffort('high')).toBe('high');
     expect(effortToPiLevel('none')).toBe('off');
-    expect(effortToPiLevel('ultra')).toBe('max');
+    expect(effortToPiLevel('ultra')).toBe('ultra');
+    expect(effortToPiLevel('persistent' as any)).toBe('persistent');
     expect(supportedPiLevels({ reasoning: false })).toEqual(['off']);
     expect(supportedPiLevels({ reasoning: true })).toEqual(['off', 'minimal', 'low', 'medium', 'high']);
     expect(supportedPiLevels({ reasoning: true, thinkingLevelMap: { xhigh: 'x', minimal: null } })).toEqual(['off', 'low', 'medium', 'high', 'xhigh']);
@@ -177,7 +200,122 @@ describe('思考强度与模型列表', () => {
     expect(fitPiLevel(think, 'max')).toBe('xhigh');
     expect(fitPiLevel(plain, 'high')).toBeNull();
     expect(fitPiLevel(undefined, 'low')).toBe('low');
+    expect(fitPiLevel(undefined, 'ultra')).toBeNull();
     expect(fitPiLevel(think, null)).toBeNull();
+  });
+
+  it('自定义能力按声明顺序取交集，扩展档位进入 unsupportedEfforts，默认档与描述经校验透传', () => {
+    const caps = {
+      'm-think': {
+        levels: ['high', 'off', 'ultra', 'persistent'],
+        defaultEffort: 'off',
+        effortDescriptions: { off: '关闭', high: '高强度' },
+      },
+    };
+    const ms = parsePiModels(MODELS, 'prov', caps);
+    const list = toPiModelList(ms, { model: 'm-think', level: 'high' }, 1);
+    expect(list.models[0]).toMatchObject({
+      value: 'm-think',
+      efforts: ['high', 'none'],
+      unsupportedEfforts: ['ultra', 'persistent'],
+      defaultEffort: 'none',
+      effortDescriptions: { none: '关闭', high: '高强度' },
+    });
+    expect(list.current).toEqual({ model: 'm-think', effort: 'high' });
+    // 默认档不在交集内时不冒充支持
+    const bad = parsePiModels(MODELS, 'prov', { 'm-think': { levels: ['low', 'high'], defaultEffort: 'max' } })[0]!;
+    expect(bad.defaultEffort).toBeUndefined();
+    const plainCaps = parsePiModels(MODELS, 'prov', { 'm-plain': { levels: ['high'], defaultEffort: 'high' } })
+      .find((m) => m.id === 'm-plain')!;
+    expect(plainCaps.defaultEffort).toBeUndefined();
+    expect(toPiModelList([plainCaps], null, 1).models[0]!.efforts).toEqual([]);
+  });
+
+  it('当前模型 RPC 空级别不回填默认档；单个非 off 支持档不丢；非推理仅 off', () => {
+    const empty = parsePiModels(MODELS, 'prov', undefined, { model: 'm-think', levels: [] })[0]!;
+    expect(empty.levels).toEqual([]);
+    expect(toPiModelList([empty], { model: 'm-think', level: 'medium' }, 1)).toMatchObject({
+      models: [{ value: 'm-think', efforts: [] }], current: { model: 'm-think', effort: null },
+    });
+    const single = parsePiModels({ models: [{ id: 's', provider: 'prov', reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: null, medium: null } }] }, 'prov')[0]!;
+    expect(single.levels).toEqual(['high']);
+    expect(toPiModelList([single], null, 1).models[0]!.efforts).toEqual(['high']);
+    expect(fitPiLevel(single, 'high')).toBe('high');
+    const nonReasoning = parsePiModels(MODELS, 'prov', undefined, { model: 'm-think', levels: ['off'] })[0]!;
+    expect(nonReasoning.levels).toEqual(['off']);
+    expect(toPiModelList([nonReasoning], { model: 'm-think', level: 'off' }, 1).models[0]!.efforts).toEqual([]);
+  });
+
+  it('动态新原生档位不受固定常量白名单限制；非当前模型优先使用 thinkingLevelMap 动态键', () => {
+    expect(effortToPiLevel('turbo' as any)).toBe('turbo');
+    expect(parsePiThinkingLevels({ levels: ['off', 'low', 'turbo'] })).toEqual(['off', 'low', 'turbo']);
+    const current = parsePiModels(MODELS, 'prov', undefined, { model: 'm-think', levels: ['off', 'low', 'turbo'] })[0]!;
+    expect(current.levels).toEqual(['off', 'low', 'turbo']);
+    expect(toPiModelList([current], { model: 'm-think', level: 'turbo' }, 1)).toMatchObject({
+      models: [{ value: 'm-think', efforts: ['none', 'low', 'turbo'] }],
+      current: { model: 'm-think', effort: 'turbo' },
+    });
+    const metadata = parsePiModels({ models: [{
+      id: 'future', provider: 'prov', reasoning: true,
+      thinkingLevelMap: { off: 'off', minimal: null, low: 'low', medium: null, high: 'high', turbo: 'turbo' },
+    }] }, 'prov')[0]!;
+    expect(metadata.levels).toEqual(['off', 'low', 'high', 'turbo']);
+    expect(toPiModelList([metadata], null, 1).models[0]!.efforts).toEqual(['none', 'low', 'high', 'turbo']);
+    expect(fitPiLevel(metadata, 'turbo' as any)).toBe('turbo');
+  });
+
+  it('PiBackend.models 读取动态档位与自定义能力，refresh 刷新能力缓存', async () => {
+    statusMock.caps = {
+      'm-think': { levels: ['off', 'medium', 'high', 'ultra'], defaultEffort: 'high', effortDescriptions: { high: '高' } },
+    };
+    const f = fakePi(scriptedTurn());
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const list = await be.models({ cwd: tmp });
+    expect(statusMock.ensure).toHaveBeenCalledWith(acct.dir);
+    expect(list.models.find((m) => m.value === 'm-think')).toMatchObject({
+      efforts: ['none', 'medium', 'high'],
+      defaultEffort: 'high',
+      effortDescriptions: { high: '高' },
+      unsupportedEfforts: ['ultra'],
+    });
+    expect(list.models.find((m) => m.value === 'm-plain')!.efforts).toEqual([]);
+    expect(list.current).toEqual({ model: 'm-think', effort: 'medium' });
+
+    statusMock.ensure.mockClear();
+    statusMock.caps = { 'm-think': { levels: ['off', 'high'] } };
+    const refreshed = await be.models({ cwd: tmp, refresh: true });
+    expect(statusMock.ensure).toHaveBeenCalledWith(acct.dir, true);
+    expect(refreshed.models.find((m) => m.value === 'm-think')!.efforts).toEqual(['none', 'high']);
+    expect(refreshed.current).toEqual({ model: 'm-think', effort: null });
+  });
+
+  it('OAuth 账号同样从当前模型 RPC 与能力声明合并档位', async () => {
+    const oauth = { ...acct, id: 'oauth1', provider: 'openai-codex' };
+    statusMock.caps = {
+      'codex-model': { levels: ['low', 'max', 'ultra'], defaultEffort: 'max' },
+    };
+    const models = { models: [
+      { id: 'codex-model', provider: 'openai-codex', reasoning: true, thinkingLevelMap: { max: 'max' } },
+    ] };
+    const f = fakePi((cmd, send) => {
+      if (cmd.type === 'get_available_models') send(ok(cmd, models));
+      else if (cmd.type === 'get_state') send(ok(cmd, {
+        model: { id: 'codex-model', provider: 'openai-codex' }, thinkingLevel: 'low',
+      }));
+      else if (cmd.type === 'get_available_thinking_levels') send(ok(cmd, { levels: ['off', 'low', 'medium', 'high', 'max'] }));
+    });
+    const src = accounts({
+      active: () => oauth,
+      accountFor: (id) => (id === oauth.id ? oauth : null),
+      loggedIn: (id) => (id === oauth.id ? true : null),
+    });
+    const be = new PiBackend({ resolve: () => INFO, accounts: src, spawn: f.spawn, kill: f.kill });
+    const list = await be.models({ cwd: tmp });
+    expect(list.models[0]).toMatchObject({
+      value: 'codex-model', efforts: ['low', 'max'], defaultEffort: 'max', unsupportedEfforts: ['ultra'],
+    });
+    expect(list.current).toEqual({ model: 'codex-model', effort: 'low' });
   });
 
   it('piRunArgs：工具一律全给（不按只读拦截），禁用扩展 / 技能 / MCP，续聊用同一会话 id', () => {
@@ -414,6 +552,99 @@ describe('PiBackend 委派', () => {
     const empty = fakePi((cmd, send) => send(ok(cmd, cmd.type === 'get_available_models' ? { models: [] } : {})));
     const be2 = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: empty.spawn, kill: empty.kill });
     await expect(be2.models({ cwd: tmp })).rejects.toThrow('没有可用模型');
+  });
+
+  it('普通加载未结束时强刷不复用普通结果；并发强刷合并，旧结果不覆盖新缓存', async () => {
+    const pending: { pid: number; cmd: Obj; send: (o: Obj) => void }[] = [];
+    const f = fakePi((cmd, send, proc) => {
+      if (cmd.type === 'get_available_models' || cmd.type === 'get_state') pending.push({ pid: proc.pid, cmd, send });
+    });
+    const waitFor = async (fn: () => boolean) => {
+      for (let i = 0; i < 2000; i++) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      throw new Error('等待超时');
+    };
+    const respond = async (pid: number, modelId: string) => {
+      await waitFor(() => ['get_available_models', 'get_state'].every(
+        (type) => pending.some((p) => p.pid === pid && p.cmd.type === type),
+      ));
+      for (const type of ['get_available_models', 'get_state']) {
+        const p = pending.find((x) => x.pid === pid && x.cmd.type === type)!;
+        if (type === 'get_available_models') {
+          p.send(ok(p.cmd, { models: [{ id: modelId, name: modelId, provider: 'prov', reasoning: true }] }));
+        } else {
+          p.send(ok(p.cmd, { model: { id: modelId, provider: 'prov', contextWindow: 1000 }, thinkingLevel: 'medium' }));
+        }
+      }
+    };
+
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const normalP = be.models({ cwd: tmp });
+    await waitFor(() => f.spawned.length === 1);
+    const oldPid = f.spawned[0]!.proc.pid;
+
+    const refreshP = be.models({ cwd: tmp, refresh: true });
+    const refreshP2 = be.models({ cwd: tmp, refresh: true });
+    await waitFor(() => f.spawned.length === 2);
+    expect(f.spawned).toHaveLength(2);
+    expect(statusMock.ensure.mock.calls.filter((c) => c[1] === true)).toHaveLength(1);
+    const newPid = f.spawned[1]!.proc.pid;
+
+    await respond(newPid, 'm-new');
+    const refreshed = await refreshP;
+    expect(refreshed.models.map((m) => m.value)).toEqual(['m-new']);
+    expect((await refreshP2).models.map((m) => m.value)).toEqual(['m-new']);
+    expect(be.cachedModels()!.models.map((m) => m.value)).toEqual(['m-new']);
+
+    await respond(oldPid, 'm-old');
+    expect((await normalP).models.map((m) => m.value)).toEqual(['m-old']);
+    expect(be.cachedModels()!.models.map((m) => m.value)).toEqual(['m-new']);
+    expect((await be.models({ cwd: tmp })).models.map((m) => m.value)).toEqual(['m-new']);
+    expect(f.spawned).toHaveLength(2);
+  });
+
+  it('invalidate 后迟到的模型结果不回填缓存', async () => {
+    const pending: { pid: number; cmd: Obj; send: (o: Obj) => void }[] = [];
+    const f = fakePi((cmd, send, proc) => {
+      if (cmd.type === 'get_available_models' || cmd.type === 'get_state') pending.push({ pid: proc.pid, cmd, send });
+    });
+    const waitFor = async (fn: () => boolean) => {
+      for (let i = 0; i < 2000; i++) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      throw new Error('等待超时');
+    };
+    const respond = async (pid: number, modelId: string) => {
+      await waitFor(() => ['get_available_models', 'get_state'].every(
+        (type) => pending.some((p) => p.pid === pid && p.cmd.type === type),
+      ));
+      for (const type of ['get_available_models', 'get_state']) {
+        const p = pending.find((x) => x.pid === pid && x.cmd.type === type)!;
+        if (type === 'get_available_models') {
+          p.send(ok(p.cmd, { models: [{ id: modelId, name: modelId, provider: 'prov', reasoning: true }] }));
+        } else {
+          p.send(ok(p.cmd, { model: { id: modelId, provider: 'prov', contextWindow: 1000 }, thinkingLevel: 'medium' }));
+        }
+      }
+    };
+
+    const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
+    const staleP = be.models({ cwd: tmp });
+    await waitFor(() => f.spawned.length === 1);
+    const stalePid = f.spawned[0]!.proc.pid;
+    be.invalidate();
+    const freshP = be.models({ cwd: tmp });
+    await waitFor(() => f.spawned.length === 2);
+    const freshPid = f.spawned[1]!.proc.pid;
+
+    await respond(freshPid, 'm-fresh');
+    expect((await freshP).models.map((m) => m.value)).toEqual(['m-fresh']);
+    await respond(stalePid, 'm-stale');
+    await staleP;
+    expect(be.cachedModels()!.models.map((m) => m.value)).toEqual(['m-fresh']);
   });
 });
 

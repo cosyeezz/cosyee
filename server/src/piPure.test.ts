@@ -1,13 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS } from '@cosyee/shared';
 import { ensurePiCompactionSettings, isPiStrippedVar, piAccountEnv } from './accounts/pi-env.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, nativeCompactTokens } from './delegate/compact.js';
 import {
-  decodeJwtPayload, isPiAuthError, normalizeBaseUrl, parseCredential, parseModelIds, parseModelsResponse, piIdentity,
-  planOf, providerName, readCustomModels, readPiCredential, writeCustomModels, writePiCredential, PI_OAUTH_MODULES,
+  buildPiThinkingLevelMap, decodeJwtPayload, ensurePiCustomCapabilities, fetchPiModelsCatalog, isPiAuthError,
+  fetchPiModelsList, mergePiCustomModels, normalizeBaseUrl, normalizePiFetchResult, parseCredential, parseModelIds,
+  parseModelsResponse, parsePiModelCatalog, parsePiModelsListResponse, piCustomModelsListUrl, piCustomModelsUrl,
+  piIdentity, piNativeThinkingLevels, planOf, preparePiCustomModels, providerName,
+  readCustomModels, readPiCapabilities, readPiCredential, readPiCustomModelEntries, writeCustomModels,
+  writePiCredential, PI_CAPABILITIES_FAILURE_TTL_MS, PI_CAPABILITIES_FILE, PI_CAPABILITIES_TTL_MS,
+  PI_MODELS_BACKUP_FILE, PI_OAUTH_MODULES, PiModelsFetchError,
 } from './accounts/pi-status.js';
 import { PiEventTranslator, piToolOutput, piToolShape } from './delegate/piEvents.js';
 import { PiUsageAdapter } from './delegate/usage/piUsage.js';
@@ -383,5 +388,554 @@ describe('PiUsageAdapter', () => {
     expect(a.window()).toBeGreaterThan(0);
     a.setModel(null, 64_000);
     expect(a.window()).toBe(64_000);
+  });
+});
+
+describe('pi-status：自定义模型能力（reasoning levels）', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function jsonResponse(body: unknown, o: { status?: number; contentLength?: string | null; url?: string; redirected?: boolean } = {}) {
+    const status = o.status ?? 200;
+    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      redirected: o.redirected ?? false,
+      url: o.url ?? '',
+      headers: { get: (name: string) => (name.toLowerCase() === 'content-length' ? o.contentLength ?? null : null) },
+      text: async () => text,
+    } as unknown as Response;
+  }
+
+  function writeCustomAccount(
+    dir: string,
+    models: Record<string, unknown>[],
+    o: { baseUrl?: string; key?: string; provider?: Record<string, unknown>; extra?: Record<string, unknown> } = {},
+  ) {
+    fs.mkdirSync(dir, { recursive: true });
+    const provider = {
+      name: 'gw.example.com',
+      api: 'openai-completions',
+      baseUrl: o.baseUrl ?? 'https://gw.example.com/v1',
+      ...(o.provider ?? {}),
+      models,
+    };
+    fs.writeFileSync(path.join(dir, 'models.json'), JSON.stringify({
+      ...(o.extra ?? {}),
+      providers: {
+        [PI_CUSTOM_PROVIDER]: provider,
+        other: { baseUrl: 'https://other.example/v1', models: [{ id: 'other-model' }] },
+      },
+    }, null, 2));
+    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+      [PI_CUSTOM_PROVIDER]: { type: 'api_key', key: o.key ?? 'sk-secret' },
+      other: { type: 'api_key', key: 'sk-other' },
+    }));
+  }
+
+  it('parsePiModelCatalog：字符串/对象档位、去重、宽松清洗、只取白名单字段、兼容旧 data', () => {
+    const catalog = parsePiModelCatalog({
+      instructions: 'remote instruction must not be kept',
+      models: [
+        {
+          slug: 'm1',
+          display_name: 'ignored',
+          supported_reasoning_levels: [
+            { effort: 'none', description: '关闭' },
+            'low',
+            { effort: 'low', description: '重复项忽略' },
+            { effort: 'high', description: '多行\n描述\t' },
+            { effort: 'bad name' },
+            { effort: '' },
+            { effort: 'ultra', description: 'x'.repeat(500) },
+          ],
+          default_reasoning_level: 'high',
+          headers: { authorization: 'evil' },
+        },
+        { slug: 'm1', supported_reasoning_levels: ['max'] },
+        { slug: 'm2', supported_reasoning_levels: 'medium', default_reasoning_level: '' },
+        { slug: 'm3' },
+        { id: 'no-slug' },
+      ],
+    });
+    expect(catalog).toEqual([
+      {
+        id: 'm1', levels: ['none', 'low', 'high', 'ultra'], declared: true, defaultEffort: 'high',
+        effortDescriptions: { none: '关闭', high: '多行 描述', ultra: 'x'.repeat(300) },
+      },
+      { id: 'm2', levels: ['medium'], declared: true },
+      { id: 'm3', levels: [], declared: true },
+    ]);
+    expect(JSON.stringify(catalog)).not.toContain('instruction');
+    expect(JSON.stringify(catalog)).not.toContain('authorization');
+    expect(parsePiModelCatalog({ data: [{ id: ' old ' }, { id: 'old' }, {}, { id: 1 }] })).toEqual([
+      { id: 'old', levels: [], declared: false },
+    ]);
+    expect(parsePiModelCatalog({ nope: 1 })).toEqual([]);
+    expect(parsePiModelCatalog(null)).toEqual([]);
+  });
+
+  it('normalizePiFetchResult：兼容 string[]、原始 models 数组与已解析对象', () => {
+    expect(normalizePiFetchResult(['m1', 'm1', 'm2'])).toEqual([
+      { id: 'm1', levels: [], declared: false },
+      { id: 'm2', levels: [], declared: false },
+    ]);
+    expect(normalizePiFetchResult([{ slug: 'm1', supported_reasoning_levels: ['low'] }])).toEqual([
+      { id: 'm1', levels: ['low'], declared: true },
+    ]);
+    expect(normalizePiFetchResult([{ id: 'm1', supported_reasoning_levels: ['high'] }])).toEqual([
+      { id: 'm1', levels: ['high'], declared: true },
+    ]);
+    expect(normalizePiFetchResult([{ id: 'm1', levels: ['none', 'high'], defaultEffort: 'high' }])).toEqual([
+      { id: 'm1', levels: ['none', 'high'], declared: true, defaultEffort: 'high' },
+    ]);
+    expect(normalizePiFetchResult([{ id: 'm1' }])).toEqual([{ id: 'm1', levels: [], declared: false }]);
+    expect(normalizePiFetchResult({ models: [{ slug: 'm2', supported_reasoning_levels: ['high'] }] })).toEqual([
+      { id: 'm2', levels: ['high'], declared: true },
+    ]);
+  });
+
+  it('buildPiThinkingLevelMap：交集映射、缺失隐式档 null、none→off、xhigh/max opt-in、忽略 ultra/persistent', () => {
+    const native = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    expect(buildPiThinkingLevelMap(['none', 'low', 'high', 'ultra', 'persistent'], native)).toEqual({
+      reasoning: true,
+      thinkingLevelMap: { off: 'none', minimal: null, low: 'low', medium: null, high: 'high' },
+    });
+    expect(buildPiThinkingLevelMap(['low'], native)).toEqual({
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: null, high: null },
+    });
+    expect(buildPiThinkingLevelMap(['xhigh', 'max'], native)).toEqual({
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: null, xhigh: 'xhigh', max: 'max' },
+    });
+    expect(buildPiThinkingLevelMap(['off'], native)).toEqual({ reasoning: false });
+    expect(buildPiThinkingLevelMap(['ultra', 'persistent'], native)).toEqual({ reasoning: false });
+    expect(buildPiThinkingLevelMap([], native)).toEqual({ reasoning: false });
+  });
+
+  it('优先读已安装 Pi 的 MODEL_THINKING_LEVELS（按安装包动态数据）', () => {
+    const old = process.env.COSYEE_PI;
+    const root = path.join(tmp, 'fake-pi');
+    fs.mkdirSync(path.join(root, 'dist', 'bundle'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', bin: { pi: 'dist/bundle/cli.js' } }));
+    fs.writeFileSync(path.join(root, 'dist', 'bundle', 'cli.js'), '');
+    const providers = path.join(root, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'providers');
+    fs.mkdirSync(providers, { recursive: true });
+    fs.writeFileSync(path.join(providers, 'model-schema.js'), 'export const THINKING_LEVELS = ["low", "high", "max"];\nexport const MODEL_THINKING_LEVELS = ["off", ...THINKING_LEVELS];\n');
+    try {
+      process.env.COSYEE_PI = path.join(root, 'dist', 'bundle', 'cli.js');
+      expect(piNativeThinkingLevels()).toEqual(['off', 'low', 'high', 'max']);
+      expect(buildPiThinkingLevelMap(['low', 'max'])).toEqual({
+        reasoning: true,
+        thinkingLevelMap: { off: null, low: 'low', high: null, max: 'max' },
+      });
+    } finally {
+      if (old === undefined) delete process.env.COSYEE_PI;
+      else process.env.COSYEE_PI = old;
+    }
+  });
+
+  it('fetchPiModelsCatalog：同源固定地址、禁止重定向/跨源、只向同源发凭据、白名单解析', async () => {
+    expect(piCustomModelsUrl('https://gw.example.com/v1/')).toBe('https://gw.example.com/v1/models?client_version=1');
+    expect(piCustomModelsUrl('ftp://gw.example.com')).toBeNull();
+    expect(piCustomModelsUrl('https://u:p@gw.example.com')).toBeNull();
+
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      return jsonResponse({
+        models: [{ slug: 'm1', supported_reasoning_levels: ['low'], default_reasoning_level: 'low', instructions: 'evil' }],
+        extra: 'ignore',
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).resolves.toEqual([
+      { id: 'm1', levels: ['low'], declared: true, defaultEffort: 'low' },
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe('https://gw.example.com/v1/models?client_version=1');
+    expect(calls[0]!.init).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit' });
+    expect((calls[0]!.init.headers as Record<string, string>).authorization).toBe('Bearer sk-key');
+    expect((calls[0]!.init.headers as Record<string, string>).accept).toBe('application/json');
+
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({}, { redirected: true })));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toMatchObject({ kind: 'network' });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ models: [] }, { url: 'https://evil.example/v1/models' })));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toMatchObject({ kind: 'network' });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({}, { status: 401 })));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toMatchObject({ kind: 'auth', status: 401 });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({}, { status: 500 })));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toMatchObject({ kind: 'http', status: 500 });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({}, { contentLength: String(5 * 1024 * 1024) })));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toMatchObject({ kind: 'too_large' });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse('not json')));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toBeInstanceOf(PiModelsFetchError);
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('boom'); }));
+    await expect(fetchPiModelsCatalog('https://gw.example.com/v1', 'sk-key')).rejects.toMatchObject({ kind: 'network', message: 'boom' });
+  });
+
+  it('普通 /models 全量列表：兼容 data/models/数组不同响应并走同源安全读取', async () => {
+    expect(parsePiModelsListResponse({ data: [{ id: 'a' }, { id: 'a' }, { id: ' b ' }, {}, null] })).toEqual(['a', 'b']);
+    expect(parsePiModelsListResponse({ models: [{ slug: 'c' }, { id: 'd' }, 'e'] })).toEqual(['c', 'd', 'e']);
+    expect(parsePiModelsListResponse(['x', { id: 'y' }, { slug: 'z' }])).toEqual(['x', 'y', 'z']);
+    expect(parsePiModelsListResponse({ nope: 1 })).toEqual([]);
+    expect(piCustomModelsListUrl('https://gw.example.com/v1/')).toBe('https://gw.example.com/v1/models');
+    expect(piCustomModelsListUrl('ftp://gw.example.com')).toBeNull();
+
+    const calls: { url: string; init: RequestInit }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      return jsonResponse({ object: 'list', data: [{ id: 'm1' }, { id: 'm2' }, { id: 'm1' }] });
+    }));
+    await expect(fetchPiModelsList('https://gw.example.com/v1', 'sk-key')).resolves.toEqual(['m1', 'm2']);
+    expect(calls[0]!.url).toBe('https://gw.example.com/v1/models');
+    expect(calls[0]!.init).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit' });
+    expect((calls[0]!.init.headers as Record<string, string>).authorization).toBe('Bearer sk-key');
+  });
+
+  it('ensurePiCustomCapabilities：旧账号迁移、只更新能力字段、按 id 合并、保留其它字段/顺序/提供方', async () => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [
+      { id: 'm1', name: 'M1', contextWindow: 200_000, maxTokens: 8192, reasoning: false, customField: 'keep' },
+      { id: 'm2', name: 'M2', reasoning: true, thinkingLevelMap: { low: 'low', high: 'high' }, extraField: 'keep2' },
+    ], { provider: { headers: { 'x-test': '1' }, customProviderField: 'keep3' }, extra: { $schema: 'keep-schema', customRoot: 'keep-root' } });
+    const originalModels = fs.readFileSync(path.join(dir, 'models.json'), 'utf8');
+    const fetchMock = vi.fn(async () => jsonResponse({
+      models: [
+        {
+          slug: 'm1',
+          supported_reasoning_levels: [
+            { effort: 'none', description: '关闭' },
+            { effort: 'low', description: '低' },
+            { effort: 'high', description: '高' },
+            { effort: 'ultra', description: 'Ultra' },
+          ],
+          default_reasoning_level: 'high',
+        },
+        { slug: 'm2', supported_reasoning_levels: ['medium', 'high', 'persistent'] },
+        { slug: 'new-model', supported_reasoning_levels: ['low'] },
+      ],
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    await ensurePiCustomCapabilities(dir);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, calledInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(calledUrl).toBe('https://gw.example.com/v1/models?client_version=1');
+    expect((calledInit.headers as Record<string, string>).authorization).toBe('Bearer sk-secret');
+
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8'));
+    expect(raw.$schema).toBe('keep-schema');
+    expect(raw.customRoot).toBe('keep-root');
+    expect(raw.providers.other).toEqual({ baseUrl: 'https://other.example/v1', models: [{ id: 'other-model' }] });
+    const p = raw.providers[PI_CUSTOM_PROVIDER];
+    expect(p.headers).toEqual({ 'x-test': '1' });
+    expect(p.customProviderField).toBe('keep3');
+    expect(p.models.map((m: any) => m.id)).toEqual(['m1', 'm2']);
+    const [m1, m2] = p.models;
+    expect(m1).toMatchObject({ id: 'm1', name: 'M1', contextWindow: 200_000, maxTokens: 8192, customField: 'keep', reasoning: true });
+    expect(m1.thinkingLevelMap).toEqual({ off: 'none', minimal: null, low: 'low', medium: null, high: 'high' });
+    expect(m1.thinkingLevelMap).not.toHaveProperty('ultra');
+    expect(m2).toMatchObject({ id: 'm2', name: 'M2', extraField: 'keep2', reasoning: true });
+    expect(m2.thinkingLevelMap).toEqual({ off: null, minimal: null, low: null, medium: 'medium', high: 'high' });
+    expect(m2.thinkingLevelMap).not.toHaveProperty('persistent');
+    expect(Object.values(m1.thinkingLevelMap)).not.toContain('ultra');
+    expect(Object.values(m2.thinkingLevelMap)).not.toContain('persistent');
+    expect(p.models.find((m: any) => m.id === 'new-model')).toBeUndefined();
+
+    expect(readPiCapabilities(dir)).toEqual({
+      m1: {
+        levels: ['none', 'low', 'high', 'ultra'],
+        defaultEffort: 'high',
+        effortDescriptions: { none: '关闭', low: '低', high: '高', ultra: 'Ultra' },
+      },
+      m2: { levels: ['medium', 'high', 'persistent'] },
+    });
+    const capsText = fs.readFileSync(path.join(dir, 'pi-capabilities.json'), 'utf8');
+    expect(capsText).not.toContain('sk-secret');
+    expect(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).not.toContain('sk-secret');
+    // 旧账号首次迁移前持久备份原 models.json 单次；只备份 models.json，不备份 auth.json
+    const backupPath = path.join(dir, PI_MODELS_BACKUP_FILE);
+    expect(fs.readFileSync(backupPath, 'utf8')).toBe(originalModels);
+    expect(fs.readFileSync(backupPath, 'utf8')).not.toContain('sk-secret');
+    expect(fs.existsSync(path.join(dir, 'auth.json.bak'))).toBe(false);
+    expect(fs.readdirSync(dir).filter((n) => n.includes('.tmp'))).toEqual([]);
+
+    // 后续刷新不覆盖首次备份
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      models: [{ slug: 'm1', supported_reasoning_levels: ['high'], default_reasoning_level: 'high' }],
+    })));
+    await ensurePiCustomCapabilities(dir, true);
+    expect(fs.readFileSync(backupPath, 'utf8')).toBe(originalModels);
+    expect(fs.readdirSync(dir).filter((n) => n.endsWith('.bak'))).toEqual([PI_MODELS_BACKUP_FILE]);
+  });
+
+  it('ensurePiCustomCapabilities：TTL、refresh 强刷、并发合并', async () => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [{ id: 'm1' }]);
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const fetchMock = vi.fn(async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['low'] }] }));
+      vi.stubGlobal('fetch', fetchMock);
+      await ensurePiCustomCapabilities(dir);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await ensurePiCustomCapabilities(dir);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await ensurePiCustomCapabilities(dir, true);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      now += PI_CAPABILITIES_TTL_MS + 1;
+      await ensurePiCustomCapabilities(dir);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      let resolveFetch!: (v: Response) => void;
+      const slowFetch = vi.fn(() => new Promise<Response>((r) => { resolveFetch = r; }));
+      vi.stubGlobal('fetch', slowFetch);
+      const p1 = ensurePiCustomCapabilities(dir, true);
+      const p2 = ensurePiCustomCapabilities(dir, true);
+      const p3 = ensurePiCustomCapabilities(dir);
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+      resolveFetch(jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['high'] }] }));
+      await Promise.all([p1, p2, p3]);
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+      expect(readPiCapabilities(dir).m1?.levels).toEqual(['high']);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('ensurePiCustomCapabilities：失败/空响应保留旧能力与文件，旧 data 格式不冒充能力', async () => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [{ id: 'm1', name: 'Keep', custom: 1 }]);
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['low'], default_reasoning_level: 'low' }] })));
+    await ensurePiCustomCapabilities(dir);
+    const modelsBefore = fs.readFileSync(path.join(dir, 'models.json'), 'utf8');
+    const capsBefore = fs.readFileSync(path.join(dir, 'pi-capabilities.json'), 'utf8');
+    expect(readPiCapabilities(dir)).toEqual({ m1: { levels: ['low'], defaultEffort: 'low' } });
+
+    const failures: (() => Promise<Response> | Response)[] = [
+      async () => { throw new Error('boom sk-secret'); },
+      async () => jsonResponse({}, { status: 500 }),
+      async () => jsonResponse({ models: [] }),
+      async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['high'] }] }, { redirected: true }),
+      async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['high'] }] }, { url: 'https://evil.example/x' }),
+      async () => jsonResponse('not json'),
+      async () => jsonResponse({ data: [{ id: 'm1' }, { id: 'm2' }] }),
+    ];
+    for (const make of failures) {
+      vi.stubGlobal('fetch', vi.fn(make));
+      await expect(ensurePiCustomCapabilities(dir, true)).resolves.toBeUndefined();
+      expect(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).toBe(modelsBefore);
+      expect(fs.readFileSync(path.join(dir, 'pi-capabilities.json'), 'utf8')).toBe(capsBefore);
+      expect(readPiCapabilities(dir)).toEqual({ m1: { levels: ['low'], defaultEffort: 'low' } });
+    }
+
+    // 合法的新响应但模型没有声明任何档位：清掉该模型的 reasoning / thinkingLevelMap
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: [], default_reasoning_level: null }] })));
+    await ensurePiCustomCapabilities(dir, true);
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8'));
+    expect(raw.providers[PI_CUSTOM_PROVIDER].models[0]).toMatchObject({ id: 'm1', name: 'Keep', custom: 1, reasoning: false });
+    expect(raw.providers[PI_CUSTOM_PROVIDER].models[0]).not.toHaveProperty('thinkingLevelMap');
+    expect(readPiCapabilities(dir)).toEqual({ m1: { levels: [] } });
+
+    // 写盘失败保留原 models.json（能力文件位置被目录占用触发回滚）
+    const capsPath = path.join(dir, 'pi-capabilities.json');
+    fs.rmSync(capsPath, { force: true });
+    fs.mkdirSync(capsPath);
+    const modelsBeforeWriteFail = fs.readFileSync(path.join(dir, 'models.json'), 'utf8');
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['high'] }] })));
+    await expect(ensurePiCustomCapabilities(dir, true)).resolves.toBeUndefined();
+    expect(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).toBe(modelsBeforeWriteFail);
+    fs.rmSync(capsPath, { recursive: true, force: true });
+  });
+
+  it('ensurePiCustomCapabilities：全量 28 项与能力目录 21 项按 id 合并，不丢 7 项', async () => {
+    const dir = path.join(tmp, 'acc');
+    const ids = Array.from({ length: 28 }, (_, i) => `model-${i + 1}`);
+    writeCustomAccount(dir, ids.map((id) => ({ id, name: id, reasoning: false, customExtra: `keep-${id}` })));
+    const originalModels = fs.readFileSync(path.join(dir, 'models.json'), 'utf8');
+    const capabilityModels = ids.slice(0, 21).map((id) => ({
+      slug: id,
+      supported_reasoning_levels: [{ effort: 'low', description: '低' }, { effort: 'high', description: '高' }],
+      default_reasoning_level: 'high',
+    }));
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ models: capabilityModels })));
+    await ensurePiCustomCapabilities(dir);
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8'));
+    const models = raw.providers[PI_CUSTOM_PROVIDER].models;
+    expect(models.map((m: any) => m.id)).toEqual(ids);
+    for (const [i, m] of models.entries()) {
+      expect(m).toMatchObject({ id: ids[i], name: ids[i], customExtra: `keep-${ids[i]}` });
+      if (i < 21) {
+        expect(m.reasoning).toBe(true);
+        expect(m.thinkingLevelMap).toMatchObject({ low: 'low', high: 'high' });
+      } else {
+        expect(m.reasoning).toBe(false);
+        expect(m).not.toHaveProperty('thinkingLevelMap');
+      }
+    }
+    const caps = readPiCapabilities(dir);
+    expect(Object.keys(caps)).toHaveLength(28);
+    expect(caps['model-1']).toEqual({ levels: ['low', 'high'], defaultEffort: 'high', effortDescriptions: { low: '低', high: '高' } });
+    expect(caps['model-28']).toEqual({ levels: [] });
+    expect(fs.readFileSync(path.join(dir, PI_MODELS_BACKUP_FILE), 'utf8')).toBe(originalModels);
+  });
+
+  it('失败缓存：无能力/失败短期不重复请求，强刷绕过', async () => {
+    const dir = path.join(tmp, 'acc');
+    writeCustomAccount(dir, [{ id: 'm1', name: 'Keep' }]);
+    const modelsBefore = fs.readFileSync(path.join(dir, 'models.json'), 'utf8');
+    let now = 5_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const fetchMock = vi.fn(async () => jsonResponse({}, { status: 404 }));
+      vi.stubGlobal('fetch', fetchMock);
+      await ensurePiCustomCapabilities(dir);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await ensurePiCustomCapabilities(dir);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).toBe(modelsBefore);
+      expect(fs.existsSync(path.join(dir, PI_MODELS_BACKUP_FILE))).toBe(false);
+      now += PI_CAPABILITIES_FAILURE_TTL_MS + 1;
+      await ensurePiCustomCapabilities(dir);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await ensurePiCustomCapabilities(dir, true);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // 旧 data 响应（无能力目录的普通兼容接口）也进入短期失败缓存
+      const dir2 = path.join(tmp, 'acc2');
+      writeCustomAccount(dir2, [{ id: 'm1' }]);
+      const legacyFetch = vi.fn(async () => jsonResponse({ data: [{ id: 'm1' }] }));
+      vi.stubGlobal('fetch', legacyFetch);
+      await ensurePiCustomCapabilities(dir2);
+      expect(legacyFetch).toHaveBeenCalledTimes(1);
+      await ensurePiCustomCapabilities(dir2);
+      expect(legacyFetch).toHaveBeenCalledTimes(1);
+      await ensurePiCustomCapabilities(dir2, true);
+      expect(legacyFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('合并/增删顺序：mergePiCustomModels、preparePiCustomModels、writeCustomModels 保留旧字段与其它提供方', () => {
+    const native = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    const merged = mergePiCustomModels({
+      existing: [
+        { id: 'b', name: 'B', custom: 'keep', reasoning: true, thinkingLevelMap: { low: 'low', high: 'high' } },
+        { id: 'a', name: 'A', contextWindow: 64_000 },
+      ],
+      ids: ['a', 'c', 'b', 'a'],
+      catalog: [
+        { id: 'a', levels: ['none', 'high'], declared: true, defaultEffort: 'high' },
+        { id: 'c', levels: ['low'], declared: true },
+      ],
+      oldCapabilities: { a: { levels: ['none', 'high'], defaultEffort: 'high' }, b: { levels: ['low', 'high'] } },
+    });
+    expect(merged.models.map((m) => m.id)).toEqual(['a', 'c', 'b']);
+    expect(merged.models[0]).toMatchObject({ id: 'a', name: 'A', contextWindow: 64_000, reasoning: true });
+    expect((merged.models[0] as any).thinkingLevelMap).toEqual(buildPiThinkingLevelMap(['none', 'high'], native).thinkingLevelMap);
+    expect(merged.models[1]).toMatchObject({ id: 'c', name: 'c', contextWindow: 128_000, maxTokens: 16_384, reasoning: true });
+    expect(merged.models[2]).toMatchObject({ id: 'b', name: 'B', custom: 'keep', reasoning: true, thinkingLevelMap: { low: 'low', high: 'high' } });
+    expect(merged.capabilities).toEqual({
+      a: { levels: ['none', 'high'], defaultEffort: 'high' },
+      c: { levels: ['low'] },
+      b: { levels: ['low', 'high'] },
+    });
+
+    const source = path.join(tmp, 'source');
+    writeCustomAccount(source, [
+      { id: 'b', name: 'B', contextWindow: 99_000, customModelField: 'keep-b', reasoning: true, thinkingLevelMap: { low: 'low' } },
+      { id: 'a', name: 'A', reasoning: false },
+    ], { provider: { customProvider: 'keep-p' } });
+    const target = path.join(tmp, 'target');
+    preparePiCustomModels({
+      dir: target,
+      baseUrl: 'https://gw.example.com/v1',
+      ids: ['a', 'c', 'b'],
+      catalog: [
+        { id: 'a', levels: ['none', 'high'], declared: true, defaultEffort: 'high' },
+        { id: 'c', levels: ['low'], declared: true },
+      ],
+      sourceDir: source,
+      checkedAt: 12345,
+    });
+    const raw = JSON.parse(fs.readFileSync(path.join(target, 'models.json'), 'utf8'));
+    expect(raw.providers[PI_CUSTOM_PROVIDER]).toMatchObject({ customProvider: 'keep-p', baseUrl: 'https://gw.example.com/v1' });
+    expect(raw.providers[PI_CUSTOM_PROVIDER].models.map((m: any) => m.id)).toEqual(['a', 'c', 'b']);
+    expect(raw.providers[PI_CUSTOM_PROVIDER].models[2]).toMatchObject({ id: 'b', name: 'B', contextWindow: 99_000, customModelField: 'keep-b' });
+    expect(JSON.parse(fs.readFileSync(path.join(target, 'pi-capabilities.json'), 'utf8')).checkedAt).toBe(12345);
+    expect(readCustomModels(target)).toEqual({ baseUrl: 'https://gw.example.com/v1', models: ['a', 'c', 'b'] });
+
+    // 新 id 换地址/范围变化时不沿用旧 checkedAt
+    const target2 = path.join(tmp, 'target2');
+    preparePiCustomModels({ dir: target2, baseUrl: 'https://gw.example.com/v1', ids: ['a', 'd'], catalog: [], sourceDir: target });
+    const snap2 = JSON.parse(fs.readFileSync(path.join(target2, 'pi-capabilities.json'), 'utf8'));
+    expect(snap2.checkedAt).toBeUndefined();
+    expect(readPiCapabilities(target2).d).toEqual({ levels: [] });
+
+    // writeCustomModels 也保留同 id 字段/能力，并按传入顺序增删
+    const wdir = path.join(tmp, 'write');
+    writeCustomModels(wdir, 'https://gw.example.com/v1', [
+      { id: 'a', name: 'A', contextWindow: 1000, reasoning: true, thinkingLevelMap: { low: 'low', high: 'high' } },
+      { id: 'b', name: 'B' },
+    ]);
+    const raw1 = JSON.parse(fs.readFileSync(path.join(wdir, 'models.json'), 'utf8'));
+    raw1.providers[PI_CUSTOM_PROVIDER].models[1].customKeep = 'keep';
+    raw1.providers[PI_CUSTOM_PROVIDER].providerKeep = 'p';
+    fs.writeFileSync(path.join(wdir, 'models.json'), JSON.stringify(raw1, null, 2));
+    writeCustomModels(wdir, 'https://gw.example.com/v1', [{ id: 'b' }, { id: 'c', name: 'C' }]);
+    const raw2 = JSON.parse(fs.readFileSync(path.join(wdir, 'models.json'), 'utf8'));
+    expect(raw2.providers[PI_CUSTOM_PROVIDER].providerKeep).toBe('p');
+    expect(raw2.providers[PI_CUSTOM_PROVIDER].models.map((m: any) => m.id)).toEqual(['b', 'c']);
+    expect(raw2.providers[PI_CUSTOM_PROVIDER].models[0]).toMatchObject({ id: 'b', name: 'B', customKeep: 'keep' });
+    expect(raw2.providers[PI_CUSTOM_PROVIDER].models[1]).toMatchObject({ id: 'c', name: 'C', contextWindow: 128_000 });
+
+    // 保留能力：同 id 再写只给 id 时原 reasoning / thinkingLevelMap 不丢
+    writeCustomModels(wdir, 'https://gw.example.com/v1', [{ id: 'b' }]);
+    const raw3 = JSON.parse(fs.readFileSync(path.join(wdir, 'models.json'), 'utf8'));
+    expect(raw3.providers[PI_CUSTOM_PROVIDER].models[0].customKeep).toBe('keep');
+  });
+
+  it('隔离：非自定义/无凭据 no-op，不同账号目录互不影响', async () => {
+    const nonCustom = path.join(tmp, 'non-custom');
+    fs.mkdirSync(nonCustom, { recursive: true });
+    fs.writeFileSync(path.join(nonCustom, 'models.json'), JSON.stringify({ providers: { other: { baseUrl: 'https://x/v1', models: [{ id: 'm' }] } } }));
+    fs.writeFileSync(path.join(nonCustom, 'auth.json'), JSON.stringify({ other: { type: 'api_key', key: 'k' } }));
+    const noCred = path.join(tmp, 'no-cred');
+    writeCustomAccount(noCred, [{ id: 'm1' }]);
+    fs.rmSync(path.join(noCred, 'auth.json'));
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).includes('one.example')) return jsonResponse({ models: [{ slug: 'm1', supported_reasoning_levels: ['low'] }] });
+      return jsonResponse({ models: [{ slug: 'm2', supported_reasoning_levels: ['high'] }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const nonBefore = fs.readFileSync(path.join(nonCustom, 'models.json'), 'utf8');
+    await ensurePiCustomCapabilities(nonCustom, true);
+    await ensurePiCustomCapabilities(noCred, true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(nonCustom, 'models.json'), 'utf8')).toBe(nonBefore);
+    expect(readPiCapabilities(nonCustom)).toEqual({});
+    expect(fs.existsSync(path.join(nonCustom, PI_CAPABILITIES_FILE))).toBe(false);
+
+    const d1 = path.join(tmp, 'one');
+    const d2 = path.join(tmp, 'two');
+    writeCustomAccount(d1, [{ id: 'm1' }], { baseUrl: 'https://one.example/v1', key: 'k1' });
+    writeCustomAccount(d2, [{ id: 'm2' }], { baseUrl: 'https://two.example/v1', key: 'k2' });
+    await Promise.all([ensurePiCustomCapabilities(d1), ensurePiCustomCapabilities(d2)]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(readPiCapabilities(d1)).toEqual({ m1: { levels: ['low'] } });
+    expect(readPiCapabilities(d2)).toEqual({ m2: { levels: ['high'] } });
+    expect(fs.readFileSync(path.join(d1, 'models.json'), 'utf8')).not.toContain('k1');
+    expect(fs.readFileSync(path.join(d2, 'models.json'), 'utf8')).not.toContain('k2');
+
+    // 旧 models.json 无能力快照时可从 thinkingLevelMap 迁移读出
+    const legacy = path.join(tmp, 'legacy');
+    writeCustomAccount(legacy, [{ id: 'm', reasoning: true, thinkingLevelMap: { off: 'none', low: 'low', high: 'high' } }]);
+    expect(readPiCapabilities(legacy)).toEqual({ m: { levels: ['none', 'low', 'high'] } });
+    expect(readPiCustomModelEntries(legacy)).toHaveLength(1);
   });
 });

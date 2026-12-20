@@ -3,17 +3,19 @@
 // 「新会话用」可切换引擎类型（Claude / Agy / Pi / Codex），账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
 // 有活跃委派时可先请求收尾；其它阻塞原因和提交错误显示在框内。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig } from '@cosyee/shared';
+import type { Effort, HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import type { EngineId } from '../../core/api';
+import { modelAvailable } from '../../app/useDraftModelMemory';
 import { DraftEnginePicker, ENGINE_ITEMS } from '../composer/DraftEnginePicker';
 import { defaultModelConfig, lowText, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
 import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
 import { handoffDefaults } from './handoffDefaults';
-import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
-import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
+import {
+  NO_MODEL_SOURCE, clampEffortFor, effortOptionList, effortSelectHint, effortSelectLabel, modelOptionList,
+} from './modelPick';
 import './HandoffDialog.css';
 
 export interface HandoffAccountOption {
@@ -103,10 +105,9 @@ export function resolveGroup(
 ): HandoffChoice {
   const src = models?.[g.account] ?? NO_MODEL_SOURCE;
   const base = defaultModelConfig(g.account, memory, defaults, src, engine);
-  const model = g.model ?? base.model;
-  const effort = engine === 'codex'
-    ? fitCodexEffort(g.effort ?? base.effort, codexModelEfforts(model, src.list))
-    : clampEffort(g.effort ?? base.effort, effortsFor(model, src.list));
+  let model = g.model ?? base.model;
+  if (g.model && engine === 'pi' && modelAvailable(g.model, src, engine) === false) model = base.model;
+  const effort = clampEffortFor((g.effort ?? base.effort) as Effort, model, src, engine);
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
 
@@ -157,8 +158,12 @@ export function HandoffGroup({
     onNeedModels?.(value.account);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value.account]);
-  const modelOptions = useMemo(() => modelOptionList(src, eff.model), [src, eff.model]);
+  const modelOptions = useMemo(() => modelOptionList(src, eff.model, engine), [src, eff.model, engine]);
   const effortOptions = effortOptionList(eff.model, src, engine);
+  const foreign = engine === 'pi';
+  const pi = foreign;
+  const modelsMissing = foreign && !Array.isArray(src.list);
+  const modelsEmpty = foreign && Array.isArray(src.list) && src.list.length === 0;
   const avail = acc ? accountAvail(acc, now) : null;
   const remain = avail?.remain ?? null;
   const low = remain !== null && remain < LOW_PCT;
@@ -197,30 +202,55 @@ export function HandoffGroup({
         />
       </div>
       <div className="cz-handoff__cfg">
-        <div className="cz-handoff__field">
-          <span className="cz-handoff__label">模型</span>
-          <Select
-            size="sm"
-            aria-label={`${prefix}模型`}
-            value={eff.model}
-            disabled={disabled || loading}
-            options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
-            onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor(eff.effort ?? (engine === 'codex' ? 'default' : 'medium'), model, src, engine) })}
-          />
-        </div>
-        {effortOptions.length > 0 && (
+        {modelsMissing || modelsEmpty ? (
+          <p className="cz-handoff__note" role="status">{modelsMissing ? '正在加载模型…' : '该账号暂无可用模型'}</p>
+        ) : (<>
           <div className="cz-handoff__field">
-            <span className="cz-handoff__label">思考程度</span>
+            <span className="cz-handoff__label">模型</span>
             <Select
               size="sm"
-              aria-label={`${prefix}思考程度`}
-              value={eff.effort ?? ''}
+              aria-label={`${prefix}模型`}
+              value={eff.model}
               disabled={disabled || loading}
-              options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
-              onValueChange={(v) => onChange({ account: value.account, model: eff.model, effort: v as Effort })}
+              options={modelOptions.map((o) => ({
+                value: o.id,
+                label: o.label,
+                ...(pi && o.description && o.description !== o.label ? { title: o.description } : {}),
+              }))}
+              onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor((eff.effort ?? (engine === 'codex' ? 'default' : 'medium')) as Effort, model, src, engine) })}
+              renderOption={(o) => {
+                const desc = modelOptions.find((x) => x.id === o.value)?.description;
+                if (pi) return <span>{o.label}</span>;
+                return desc ? <span>{o.label} · {desc}</span> : <span>{o.label}</span>;
+              }}
             />
           </div>
-        )}
+          {effortOptions.length > 0 && (
+            <div className="cz-handoff__field">
+              <span className="cz-handoff__label">思考程度</span>
+              <Select
+                size="sm"
+                aria-label={`${prefix}思考程度`}
+                value={eff.effort ?? ''}
+                disabled={disabled || loading}
+                options={effortOptions.map((e) => ({
+                  value: e.id,
+                  label: pi
+                    ? effortSelectLabel(e)
+                    : e.disabled
+                      ? `${e.label}（${e.reason ?? '暂不支持'}）`
+                      : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
+                  ...(pi ? { title: effortSelectHint(e) } : {}),
+                  disabled: e.disabled,
+                }))}
+                onValueChange={(v) => onChange({ account: value.account, model: eff.model, effort: v as Effort })}
+                renderOption={pi ? (o) => {
+                  return <span>{o.label}</span>;
+                } : undefined}
+              />
+            </div>
+          )}
+        </>)}
       </div>
       {low && (
         <p className="cz-handoff__warn" role="alert">
@@ -300,12 +330,19 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   };
 
   const tgtUsable = !!tgtAccounts?.some((a) => !a.disabled);
+  const modelBlocked = (engineId: EngineId, sourceModels: HandoffDialogProps['models'], account: string | undefined): boolean => {
+    if (engineId !== 'pi' || !account) return false;
+    const src = sourceModels?.[account];
+    return !src || !Array.isArray(src.list) || src.list.length === 0;
+  };
   const notice: { tone: 'muted' | 'warn'; text: string } | null = !tgtAccounts
     ? { tone: 'muted', text: '正在读取账号…' }
     : !tgtUsable
       ? { tone: 'warn', text: `没有可用的 ${engineLabel(targetEngine)} 账号，先在账号管理里登录或启用一个。` }
       : null;
-  const blocked = !!reason || !!notice || !state.target.account;
+  const blocked = !!reason || !!notice || !state.target.account
+    || modelBlocked(sourceEngine, models, state.organize.account)
+    || modelBlocked(targetEngine, tgt.models, state.target.account);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

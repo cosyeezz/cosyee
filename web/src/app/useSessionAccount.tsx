@@ -1,7 +1,7 @@
 // 会话绑定账号的前端接线：会话行「切换账号」与标题栏账号按钮打开的确认框、对话末尾的等待提示条、
 // 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { handoffPrefKey, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
+import { fitEffortForModel, handoffPrefKey, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo, type UsageInfo } from '@cosyee/shared';
 import { engineModels, useEngineAccounts, type EngineAccountList, type EngineAccountLists } from './useEngineData';
 import { api, type EngineId } from '../core/api';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
@@ -300,7 +300,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     const pending = requests.current.get(key);
     if (pending) return pending;
     const request = api.engines(account).then(items => {
-      const list = engineModels(items.find(x => x.id === e), e);
+      const list = engineModels(items.find(x => x.id === e), e) ?? [];
       setSources(prev => ({ ...prev, [key]: { list, map: null } }));
     }).catch(() => {}).finally(() => requests.current.delete(key));
     requests.current.set(key, request);
@@ -437,7 +437,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     if (!foreign || !pick) return;
     let alive = true;
     api.engines(pick).then((items) => {
-      if (alive) setSource({ engine: dialogEngine, account: pick, models: { list: engineModels(items.find((e) => e.id === dialogEngine), dialogEngine), map: null } });
+      if (alive) setSource({ engine: dialogEngine, account: pick, models: { list: engineModels(items.find((e) => e.id === dialogEngine), dialogEngine) ?? [], map: null } });
     }).catch(() => {
       if (alive) setSource({ engine: dialogEngine, account: pick, models: { list: [], map: null } });
     });
@@ -456,6 +456,13 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
     // 会话有停止记录（额度 / 出错停下）且当前没在执行：允许「立即执行」
     const stopped = !sRunning && (isCurrent ? actionable : s.dot === 'error' || s.dot === 'retry');
+    const firstModel = pickedSource?.list?.[0];
+    const fallbackConfig: SessionConfig = dialogEngine === 'codex'
+      ? { ...engineEmptyDefaults(dialogEngine), model: firstModel?.value ?? '' }
+      : {
+          model: firstModel?.value ?? '',
+          effort: ((firstModel ? fitEffortForModel(undefined, firstModel, undefined, dialogEngine === 'pi' ? 'none' : undefined) : undefined) ?? 'medium') as SessionConfig['effort'],
+        };
     dialogNode = (
       <SwitchAccountDialog
         from={from ? { id: from, label: fromLabel(s, from, dialogAccounts) } : null}
@@ -475,7 +482,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
         engine={dialogEngine}
         models={foreign ? pick ? { [pick]: pickedSource } : undefined : models}
         memory={foreign ? undefined : accountConfigs}
-        defaults={foreign ? pref ?? { ...engineEmptyDefaults(dialogEngine), model: pickedSource?.list?.[0]?.value ?? '' } : defaults}
+        defaults={foreign ? pref ?? fallbackConfig : defaults}
         onNeedModels={foreign ? setPick : loadModels}
         contextTokens={ctx}
         recacheUsd={ctx ? recacheCost(pricing, isCurrent ? model : s.lastModel, ctx) : null}

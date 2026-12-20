@@ -37,16 +37,24 @@ import { lstat, mkdirPrivate, replaceAuthFiles, safeRemoveAccountDir } from './f
 import { ensurePiAgentDir, piAccountEnv } from './pi-env.js';
 import {
   authFile,
+  fetchPiModelsCatalog,
+  fetchPiModelsList,
   normalizeBaseUrl,
+  normalizePiFetchResult,
   parseModelIds,
-  parseModelsResponse,
+  PI_CAPABILITIES_FILE,
+  PiModelsFetchError,
+  preparePiCustomModels,
   piIdentity,
   planOf,
   PI_OAUTH_MODULES,
   providerName,
+  readCustomModels,
+  readPiCustomRange,
   readPiCredential,
-  writeCustomModels,
   writePiCredential,
+  type PiCatalogModel,
+  type PiCustomRange,
 } from './pi-status.js';
 import {
   TEST_PROMPT,
@@ -78,8 +86,8 @@ export interface PiAccountsDeps {
   resolvePi?: () => PiInfo | null;
   accountsRoot?: () => string;
   spawnHelper?: (args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
-  /** 自定义接口：GET {baseUrl}/models 拿模型 id */
-  fetchModels?: (baseUrl: string, apiKey: string) => Promise<string[]>;
+  /** 自定义接口：普通 /models 全量列表（测试可注入 string[] 或能力对象） */
+  fetchModels?: (baseUrl: string, apiKey: string) => Promise<unknown>;
   now?: () => number;
   loginTimeoutMs?: number;
   baseEnv?: NodeJS.ProcessEnv;
@@ -130,22 +138,15 @@ function defaultSpawnHelper(args: string[], env: NodeJS.ProcessEnv): ChildProces
   return spawn(process.execPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 }
 
-async function defaultFetchModels(baseUrl: string, apiKey: string): Promise<string[]> {
-  const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(), MODELS_FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(`${baseUrl}/models`, { headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' }, signal: ac.signal, redirect: 'error' });
-    if (res.status === 401 || res.status === 403) throw new HttpError(400, `接口拒绝了这个 Key（HTTP ${res.status}）`);
-    if (!res.ok) throw new HttpError(400, `读取模型列表失败（HTTP ${res.status}），请手动填写模型`);
-    const text = await res.text();
-    if (text.length > 4 * 1024 * 1024) throw new HttpError(400, '模型列表太大，请手动填写模型');
-    return parseModelsResponse(JSON.parse(text));
-  } catch (e) {
-    if (e instanceof HttpError) throw e;
-    throw new HttpError(400, `连接接口失败（${e instanceof Error ? e.message : String(e)}），请检查地址，或手动填写模型`);
-  } finally {
-    clearTimeout(t);
+function fetchHttpError(e: unknown): HttpError {
+  if (e instanceof HttpError) return e;
+  if (e instanceof PiModelsFetchError) {
+    if (e.kind === 'auth') return new HttpError(400, `接口拒绝了这个 Key（HTTP ${e.status}）`);
+    if (e.kind === 'http') return new HttpError(400, `读取模型列表失败（HTTP ${e.status}），请手动填写模型`);
+    if (e.kind === 'too_large') return new HttpError(400, '模型列表太大，请手动填写模型');
+    if (e.kind === 'invalid') return new HttpError(400, `读取模型列表失败（${e.message}），请手动填写模型`);
   }
+  return new HttpError(400, `连接接口失败（${e instanceof Error ? e.message : String(e)}），请检查地址，或手动填写模型`);
 }
 
 /** API Key 的基本校验：去空白、长度、不能有控制字符 */
@@ -532,8 +533,12 @@ export class PiAccounts implements PiAccountSource {
     let models: string[] = [];
     if (method === 'apiKey' || method === 'custom') apiKey = cleanKey(opts.apiKey);
     if (method === 'custom') {
-      if (typeof opts.baseUrl !== 'string') throw new HttpError(400, '请填写接口地址');
-      baseUrl = normalizeBaseUrl(opts.baseUrl);
+      // 重登时未重新填地址可沿用原账号的接口地址（模型范围与能力同样保留）
+      const rawBaseUrl = typeof opts.baseUrl === 'string' && opts.baseUrl.trim()
+        ? opts.baseUrl
+        : target?.baseUrl ?? '';
+      if (!rawBaseUrl) throw new HttpError(400, '请填写接口地址');
+      baseUrl = normalizeBaseUrl(rawBaseUrl);
       if (!baseUrl) throw new HttpError(400, '接口地址必须是 http(s):// 开头的网址');
       models = parseModelIds(typeof opts.models === 'string' || Array.isArray(opts.models) ? (opts.models as string | string[]) : '');
     }
@@ -594,9 +599,83 @@ export class PiAccounts implements PiAccountSource {
       void (async () => {
         try {
           if (method === 'custom') {
-            if (!models.length) models = await (this.deps.fetchModels ?? defaultFetchModels)(baseUrl!, apiKey!);
-            if (!models.length) throw new HttpError(400, '接口没有返回模型，请手动填写模型');
-            writeCustomModels(loginDir, baseUrl!, models.map((id) => ({ id })));
+            const targetAccount = job.target ? this.find(job.target) : null;
+            const existingIds = targetAccount ? readCustomModels(targetAccount.dir)?.models ?? [] : [];
+            const existingRange = targetAccount ? readPiCustomRange(targetAccount.dir) : null;
+            const explicitIds = models;
+            const injected = this.deps.fetchModels;
+            let ids: string[] = [];
+            let catalog: PiCatalogModel[] = [];
+            let range: PiCustomRange | undefined;
+            const hasDeclared = (list: PiCatalogModel[]) => list.some((m) => m.declared !== false);
+            const pullInjected = async (): Promise<PiCatalogModel[]> => normalizePiFetchResult(await injected!(baseUrl!, apiKey!));
+            const pullCatalog = async (): Promise<PiCatalogModel[]> => {
+              try { return await fetchPiModelsCatalog(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS); } catch { return []; }
+            };
+            if (explicitIds.length) {
+              // 指定模型范围：不扩展列表；只尝试能力目录，失败不挡登录（注入的旧 fetchModels 仍按原约定不调用）
+              range = 'specified';
+              ids = explicitIds;
+              if (!injected) catalog = await pullCatalog();
+            } else if (targetAccount && existingIds.length && existingRange !== 'auto') {
+              // 旧账号（无范围记录）或指定范围：保留原模型范围，只尝试刷新能力
+              range = existingRange ?? undefined;
+              ids = existingIds;
+              if (injected) {
+                try { catalog = await pullInjected(); } catch { catalog = []; }
+              } else {
+                catalog = await pullCatalog();
+              }
+            } else if (targetAccount && existingIds.length && existingRange === 'auto') {
+              // 普通自动列表重登：普通 /models 取全量，另取能力目录合并；失败回退保留原范围
+              range = 'auto';
+              if (injected) {
+                try {
+                  const norm = await pullInjected();
+                  ids = norm.map((m) => m.id);
+                  catalog = norm;
+                } catch {
+                  ids = existingIds;
+                  catalog = [];
+                }
+                if (!ids.length) ids = existingIds;
+              } else {
+                const [listRes, capRes] = await Promise.allSettled([
+                  fetchPiModelsList(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS),
+                  fetchPiModelsCatalog(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS),
+                ]);
+                ids = listRes.status === 'fulfilled' && listRes.value.length ? listRes.value : existingIds;
+                if (capRes.status === 'fulfilled') catalog = capRes.value;
+              }
+            } else {
+              // 新账号（或无既有模型）的普通自动列表：普通 /models 取全量 + 能力目录按 id 合并
+              range = 'auto';
+              if (injected) {
+                const norm = await pullInjected();
+                ids = norm.map((m) => m.id);
+                catalog = norm;
+              } else {
+                const [listRes, capRes] = await Promise.allSettled([
+                  fetchPiModelsList(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS),
+                  fetchPiModelsCatalog(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS),
+                ]);
+                if (listRes.status === 'rejected') throw fetchHttpError(listRes.reason);
+                ids = listRes.value;
+                if (capRes.status === 'fulfilled') catalog = capRes.value;
+              }
+              if (!ids.length) throw new HttpError(400, '接口没有返回模型，请手动填写模型');
+            }
+            if (!ids.length) throw new HttpError(400, '接口没有返回模型，请手动填写模型');
+            const fetchedCap = hasDeclared(catalog);
+            preparePiCustomModels({
+              dir: loginDir,
+              baseUrl: baseUrl!,
+              ids,
+              catalog,
+              sourceDir: targetAccount?.dir ?? null,
+              ...(range ? { range } : {}),
+              ...(fetchedCap ? { checkedAt: Date.now() } : {}),
+            });
           }
           writePiCredential(loginDir, provider, { type: 'api_key', key: apiKey! });
           await this.finishLogin(job, null);
@@ -781,7 +860,12 @@ export class PiAccounts implements PiAccountSource {
       if (!stored) return fail('账号不存在');
       this.deps.resetAccount?.(stored.id);
       try {
-        await replaceAuthFiles(job.loginDir, stored.dir, ['auth.json', 'models.json'], 'auth.json');
+        await replaceAuthFiles(
+          job.loginDir,
+          stored.dir,
+          job.method === 'custom' ? ['auth.json', 'models.json', PI_CAPABILITIES_FILE] : ['auth.json', 'models.json'],
+          'auth.json',
+        );
       } catch {
         return fail('更新登录凭据失败，原登录未受影响');
       }

@@ -97,10 +97,10 @@ it('Agy 模型按账号加载，手动刷新才带 refresh 参数', async () => 
   }
   root = createRoot(document.createElement('div'));
   await act(async () => root!.render(<Probe account="a1" />));
-  expect(data.models[0]?.value).toBe('old-low');
+  expect(data.models?.[0]?.value).toBe('old-low');
   await act(async () => root!.render(<Probe account="a2" />));
   await act(async () => data.refresh());
-  expect(data.models[0]?.value).toBe('new-high');
+  expect(data.models?.[0]?.value).toBe('new-high');
   expect(fetcher.mock.calls.map(([url]) => url.slice(url.indexOf('/api/')))).toEqual([
     '/api/engines?account=a1', '/api/engines?account=a2', '/api/engines?account=a2&refresh=1',
   ]);

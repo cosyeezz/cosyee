@@ -550,3 +550,79 @@ describe('StateStore persistence', () => {
     expect(store).toMatchObject({ dirty: false, lastSaveError: null });
   });
 });
+
+describe('Pi 动态思考强度状态清洗与恢复', () => {
+  it('保留 Pi 动态 effort（含 none/minimal/自定义安全值）与额度快照，保留 Codex 扩展档位并丢弃非法值', async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-effort-')), 'state.json');
+    const sid = '11111111-1111-4111-8111-111111111111';
+    const sid2 = '22222222-2222-4222-8222-222222222222';
+    try {
+      fs.writeFileSync(file, JSON.stringify({
+        engineConfigs: {
+          'pi:acc1': { engine: 'pi', model: 'provider/model', effort: 'custom-1' },
+          'pi:': { engine: 'pi', model: 'provider/model', effort: 'none' },
+          'pi:acc2': { engine: 'pi', model: 'provider/model', effort: 'bad value' },
+          'codex:acc1': { engine: 'codex', model: 'm', effort: 'none' },
+          'codex:acc2': { engine: 'codex', model: 'm', effort: 'persistent' },
+          'codex:acc3': { engine: 'codex', model: 'm', effort: 'bogus' },
+          'agy:acc1': { engine: 'agy', model: 'm', effort: 'none' },
+        },
+        sessionConfigs: {
+          [sid]: { engine: 'pi', model: 'provider/model', effort: 'minimal', permissionMode: 'plan' },
+          [sid2]: { engine: 'pi', model: 'provider/model', effort: 'bad value' },
+          '33333333-3333-4333-8333-333333333333': { engine: 'codex', model: 'm', effort: 'none' },
+          '44444444-4444-4444-8444-444444444444': { engine: 'agy', model: 'm', effort: 'none' },
+        },
+        handoffPrefs: {
+          'pi:default': {
+            organize: { account: 'default', model: 'provider/model', effort: 'custom-2' },
+            target: { account: 'default', model: 'provider/model', effort: 'none' },
+          },
+          'codex:default': {
+            organize: { account: 'default', model: 'provider/model', effort: 'persistent' },
+            target: { account: 'default', model: 'provider/model', effort: 'none' },
+          },
+          default: {
+            organize: { account: 'default', model: 'opus', effort: 'max' },
+            target: { account: 'default', model: 'sonnet', effort: 'none' },
+          },
+        },
+        stops: {
+          [sid]: {
+            kind: 'rate_limit', reason: 'limit', attempts: 0, state: 'compacting', at: 1,
+            quotaCompact: {
+              phase: 'compacting', target: { account: 'b', model: 'provider/compact' }, originalAccount: 'a',
+              originalBinding: { kind: 'engine', binding: { engine: 'pi', nativeId: 'native' } },
+              originalConfig: { engine: 'pi', model: 'provider/model', effort: 'custom-3' },
+            },
+          },
+        },
+      }));
+      const store = new StateStore(file);
+      expect(store.state.engineConfigs?.['pi:acc1']).toMatchObject({ effort: 'custom-1' });
+      expect(store.state.engineConfigs?.['pi:']).toMatchObject({ effort: 'none' });
+      expect(store.state.engineConfigs?.['pi:acc2']).toBeUndefined();
+      expect(store.state.engineConfigs?.['codex:acc1']).toMatchObject({ effort: 'none' });
+      expect(store.state.engineConfigs?.['codex:acc2']).toMatchObject({ effort: 'persistent' });
+      expect(store.state.engineConfigs?.['codex:acc3']).toBeUndefined();
+      expect(store.state.engineConfigs?.['agy:acc1']).toBeUndefined();
+      expect(store.state.sessionConfigs[sid]).toMatchObject({ engine: 'pi', effort: 'minimal', permissionMode: 'plan' });
+      expect(store.state.sessionConfigs[sid2]).toBeUndefined();
+      expect(store.state.sessionConfigs['33333333-3333-4333-8333-333333333333']).toMatchObject({ engine: 'codex', effort: 'none' });
+      expect(store.state.sessionConfigs['44444444-4444-4444-8444-444444444444']).toBeUndefined();
+      expect(store.state.handoffPrefs['pi:default']?.organize.effort).toBe('custom-2');
+      expect(store.state.handoffPrefs['pi:default']?.target.effort).toBe('none');
+      expect(store.state.handoffPrefs['codex:default']?.organize.effort).toBe('persistent');
+      expect(store.state.handoffPrefs['codex:default']?.target.effort).toBe('none');
+      expect(store.state.handoffPrefs.default?.organize.effort).toBe('max');
+      expect(store.state.handoffPrefs.default?.target.effort).toBeUndefined();
+      expect(store.state.stops[sid]?.quotaCompact?.originalConfig.effort).toBe('custom-3');
+      await store.idle();
+      const reloaded = new StateStore(file);
+      expect(reloaded.state.sessionConfigs[sid]?.effort).toBe('minimal');
+      expect(reloaded.state.stops[sid]?.quotaCompact?.originalConfig.effort).toBe('custom-3');
+    } finally {
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    }
+  });
+});

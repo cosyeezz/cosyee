@@ -54,6 +54,23 @@ const MODELS = {
   map: null,
 };
 
+const PI_MODELS = {
+  list: [
+    {
+      value: 'p/a', displayName: 'A', description: '模型 A',
+      efforts: ['high', 'none'], defaultEffort: 'none',
+      effortDescriptions: {
+        none: '关闭', high: '高强度',
+        ultra: 'Maximum reasoning with automatic task delegation',
+        persistent: 'Keep working on long-running tasks',
+      },
+      unsupportedEfforts: ['ultra', 'persistent'],
+    },
+    { value: 'p/b', displayName: 'B', efforts: ['low'] },
+  ] as never,
+  map: null,
+};
+
 describe('remainPct', () => {
   it('窗口数组忽略已重置窗口，按用量最高的窗口计算剩余', () => {
     const win = { key: 'week', label: '本周', percent: 72.4, severity: 'normal' as const, resetsAt: null };
@@ -282,5 +299,72 @@ describe('SwitchAccountDialog', () => {
     expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!)).toBe('default');
     await click(btn('仅切换'));
     expect(p3.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b', model: 'astra', effort: 'default' }));
+  });
+
+  it('Pi 动态模型：默认档、记忆保留、顺序/描述与未支持禁用；空表与缺失区分', async () => {
+    const targets = [{ id: 'b', label: '团队 Pro', quota: q(80) }];
+    const p = mount({ engine: 'pi', targets, models: { b: PI_MODELS }, defaults: { model: 'gone', effort: 'medium' } });
+    expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="模型"]')!)).toBe('p/a');
+    expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!)).toBe('none');
+    const modelTrigger = dlg().querySelector<HTMLElement>('[aria-label="模型"]')!;
+    const modelTexts = await openSelect(modelTrigger);
+    expect(modelTexts).toEqual(['A', 'B']);
+    const modelOption = document.querySelector<HTMLElement>('[role="option"][data-value="p/a"]')!;
+    expect(modelOption.getAttribute('title')).toBe('模型 A');
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    const effortTrigger = dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!;
+    expect(await openSelect(effortTrigger)).toEqual([
+      '高', '关闭', '极致（暂不可用）', '持续（暂不可用）',
+    ]);
+    const highOption = document.querySelector<HTMLElement>('[role="option"][data-value="high"]')!;
+    expect(highOption.getAttribute('title')).toBe('高强度');
+    const noneOption = document.querySelector<HTMLElement>('[role="option"][data-value="none"]')!;
+    expect(noneOption.getAttribute('title')).toBeNull();
+    const disabled = document.querySelector<HTMLElement>('[role="option"][data-value="ultra"]');
+    expect(disabled?.getAttribute('aria-disabled')).toBe('true');
+    expect(disabled?.textContent).toBe('极致（暂不可用）');
+    expect(disabled?.textContent).not.toContain('Maximum');
+    expect(disabled?.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    );
+    expect(disabled?.classList.contains('has-tooltip')).toBe(true);
+    const disabledPersistent = document.querySelector<HTMLElement>('[role="option"][data-value="persistent"]');
+    expect(disabledPersistent?.getAttribute('aria-disabled')).toBe('true');
+    expect(disabledPersistent?.textContent).toBe('持续（暂不可用）');
+    expect(disabledPersistent?.textContent).not.toContain('Keep working');
+    expect(disabledPersistent?.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nKeep working on long-running tasks',
+    );
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    await click(btn('仅切换'));
+    expect(p.onConfirm).toHaveBeenCalledWith(expect.objectContaining({ account: 'b', model: 'p/a', effort: 'none', run: false }));
+
+    act(() => root!.unmount());
+    host!.remove();
+    root = host = null;
+    mount({
+      engine: 'pi', targets, models: { b: PI_MODELS },
+      memory: { b: { model: 'p/b', effort: 'low' } }, defaults: { model: 'p/a', effort: 'medium' },
+    });
+    expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="模型"]')!)).toBe('p/b');
+    expect(selectValue(dlg().querySelector<HTMLElement>('[aria-label="思考程度"]')!)).toBe('low');
+
+    act(() => root!.unmount());
+    host!.remove();
+    root = host = null;
+    mount({ engine: 'pi', targets, models: { b: { list: [], map: null } }, defaults: { model: 'x', effort: 'medium' } });
+    expect(dlg().textContent).toContain('该账号暂无可用模型');
+    expect(dlg().querySelector('[aria-label="模型"]')).toBeNull();
+    act(() => root!.unmount());
+    host!.remove();
+    root = host = null;
+    mount({ engine: 'pi', targets, models: { b: { list: undefined, map: null } }, defaults: { model: 'x', effort: 'medium' } });
+    expect(dlg().textContent).toContain('正在加载模型…');
+    expect(dlg().querySelector('[aria-label="模型"]')).toBeNull();
+
+    const src = { list: PI_MODELS.list, map: null };
+    expect(defaultModelConfig('b', undefined, { model: 'gone', effort: 'medium' }, src, 'pi')).toMatchObject({ model: 'p/a', effort: 'none' });
+    expect(defaultModelConfig('b', { b: { model: 'p/b', effort: 'low' } }, { model: 'p/a', effort: 'medium' }, src, 'pi'))
+      .toMatchObject({ model: 'p/b', effort: 'low' });
   });
 });

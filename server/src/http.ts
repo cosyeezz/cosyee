@@ -3590,8 +3590,17 @@ export function createHandler(deps: HttpDeps) {
         try {
           // 按会话绑定的引擎校验（无绑定 = claude，行为同原 validateConfig）
           const engine = deps.manager.engineIdOf(id);
-          if (body.model && engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: body.model }]);
-          validateEngineConfig(engine, { model: body.model ?? 'sonnet', effort: body.effort ?? 'medium' });
+          const current = deps.manager.sessionConfigOf(id);
+          const model = body.model ?? current?.model ?? 'sonnet';
+          const effort = body.effort ?? current?.effort ?? 'medium';
+          if (engine !== 'claude') {
+            await deps.manager.validateEngineModels(engine, [{
+              account: body.account,
+              model,
+              ...(typeof body.effort === 'string' ? { effort: body.effort as Effort } : {}),
+            }]);
+          }
+          validateEngineConfig(engine, { model, effort: effort as Effort });
         } catch (e) {
           throw new HttpError(400, e instanceof Error ? e.message : String(e));
         }
@@ -3906,7 +3915,7 @@ export function createHandler(deps: HttpDeps) {
       try {
         if (!isEngineId(engine)) throw new Error('engine 不合法');
         validateEngineConfig(engine, c);
-        if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model }]);
+        if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model, effort: c.effort as Effort }]);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }

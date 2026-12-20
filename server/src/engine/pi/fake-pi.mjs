@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 
@@ -19,27 +20,114 @@ for (const name of nativeBuiltins) {
 let activeTools = (process.env.FAKE_PI_RESTORED_ACTIVE
   ? JSON.parse(process.env.FAKE_PI_RESTORED_ACTIVE)
   : ['read', 'bash', 'edit', 'write']).filter(name => tools.has(name));
-const { default: extension } = await import(pathToFileURL(arg('-e')));
+const extensionPaths = [];
+for (let i = 0; i < process.argv.length; i++) {
+  if (process.argv[i] === '-e' && process.argv[i + 1]) extensionPaths.push(process.argv[i + 1]);
+}
 let sessionFile = arg('--session');
 const load = () => fs.existsSync(sessionFile) ? JSON.parse(fs.readFileSync(sessionFile, 'utf8')) : [];
 const save = () => fs.writeFileSync(sessionFile, JSON.stringify(messages));
 let messages = load();
-const model = process.env.FAKE_PI_NO_WINDOW === '1'
-  ? { provider: 'test', id: 'unknown-model' }
-  : { provider: 'test', id: 'one', contextWindow: 10000 };
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const noWindow = process.env.FAKE_PI_NO_WINDOW === '1';
+const baseModels = [
+  { provider: 'test', id: 'one', name: 'one', reasoning: true, contextWindow: 10000, input: ['text', 'image'] },
+  { provider: 'test', id: 'two', name: 'two', reasoning: true, contextWindow: 20000, input: ['text', 'image'],
+    thinkingLevelMap: { xhigh: 'xhigh' } },
+  { provider: 'test', id: 'plain', name: 'plain', reasoning: false, contextWindow: 32000, input: ['text'] },
+];
+const modelSpecs = (process.env.FAKE_PI_MODELS ? JSON.parse(process.env.FAKE_PI_MODELS) : baseModels).map(m =>
+  noWindow ? (({ contextWindow, ...rest }) => rest)(m) : m);
+const readCustomModels = () => {
+  const dir = process.env.PI_CODING_AGENT_DIR;
+  if (!dir) return { models: [], error: null };
+  const file = path.join(dir, 'models.json');
+  if (!fs.existsSync(file)) return { models: [], error: null };
+  try {
+    const root = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const provider = root?.providers?.['cosyee-custom'];
+    if (!provider || typeof provider !== 'object') return { models: [], error: null };
+    const models = (Array.isArray(provider.models) ? provider.models : [])
+      .filter(m => m && typeof m.id === 'string' && m.id)
+      .map(m => ({
+        ...m, provider: 'cosyee-custom', name: m.name || m.id, reasoning: m.reasoning === true,
+        contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : 128000,
+        input: Array.isArray(m.input) ? m.input : ['text'],
+      }));
+    return { models, error: null };
+  } catch (e) {
+    return { models: [], error: e instanceof Error ? e.message : String(e) };
+  }
+};
+let customModels = readCustomModels().models;
+const candidateModels = () => [...modelSpecs, ...customModels];
+const availableModels = () => noWindow ? [model] : candidateModels();
+const modelLevels = m => {
+  if (m?.reasoning !== true) return ['off'];
+  const map = m.thinkingLevelMap && typeof m.thinkingLevelMap === 'object' ? m.thinkingLevelMap : null;
+  if (!map) return ['off', 'minimal', 'low', 'medium', 'high'];
+  const out = [];
+  for (const level of ['off', 'minimal', 'low', 'medium', 'high']) {
+    if (map[level] !== null && !out.includes(level)) out.push(level);
+  }
+  for (const [rawKey, value] of Object.entries(map)) {
+    if (value === null || value === undefined) continue;
+    const key = String(rawKey).trim().toLowerCase();
+    const level = key === 'none' ? 'off' : key;
+    if (level && !out.includes(level)) out.push(level);
+  }
+  return out;
+};
+const clampLevel = (m, want) => {
+  const levels = modelLevels(m);
+  const level = want === 'none' ? 'off' : want;
+  if (levels.includes(level)) return level;
+  const from = THINKING_LEVELS.indexOf(level);
+  if (from < 0) return levels[0];
+  return levels.reduce((best, item) =>
+    Math.abs(THINKING_LEVELS.indexOf(item) - from) < Math.abs(THINKING_LEVELS.indexOf(best) - from) ? item : best);
+};
+let model = noWindow
+  ? { provider: 'test', id: 'unknown-model', reasoning: true }
+  : candidateModels().find(m => m.id === arg('--model') && (!arg('--provider') || m.provider === arg('--provider')))
+    ?? modelSpecs[0];
+let thinkingLevel = clampLevel(model, arg('--thinking') ?? 'low');
 log({ sessionFile, prompt: fs.readFileSync(arg('--append-system-prompt'), 'utf8'),
   session: process.env.COSYEE_SESSION_ID, caller: process.env.COSYEE_BROWSER_CALLER,
   excludeTools,
   canonicalTools: process.env.COSYEE_PI_CANONICAL_TOOLS ? JSON.parse(process.env.COSYEE_PI_CANONICAL_TOOLS) : null,
   bootActiveNative: process.env.COSYEE_PI_BOOT_ACTIVE_NATIVE ? JSON.parse(process.env.COSYEE_PI_BOOT_ACTIVE_NATIVE) : null });
-extension({
+const commands = new Map();
+const piStub = {
   on(name, fn) { hooks[name] = fn; },
   registerTool(tool) { tools.set(tool.name, tool); },
+  registerCommand(name, options) { commands.set(name, options); },
   getAllTools() { return [...tools.values()]; },
   getActiveTools() { return [...activeTools]; },
   setActiveTools(names) { activeTools = names.filter(n => tools.has(n)); },
   sendMessage(msg, options) { log({ msg, options }); },
-});
+};
+for (const extPath of extensionPaths) {
+  if (process.env.FAKE_PI_NO_RELOAD_COMMAND === '1' && extPath.includes('cosyee-reload')) continue;
+  const { default: extension } = await import(pathToFileURL(extPath));
+  extension(piStub);
+}
+const fakeModelRegistry = {
+  async refresh() {
+    const loaded = readCustomModels();
+    if (loaded.error) throw new Error(loaded.error);
+    customModels = loaded.models;
+    if (model && model.provider === 'cosyee-custom') {
+      const next = customModels.find(m => m.id === model.id);
+      if (next) {
+        model = next;
+        thinkingLevel = clampLevel(model, thinkingLevel);
+      }
+    }
+    return { aborted: false, errors: new Map() };
+  },
+  getError() { return null; },
+};
 const lines = createInterface({ input: process.stdin });
 lines.on('line', line => void handle(JSON.parse(line)));
 const start = hooks.session_start();
@@ -53,9 +141,37 @@ async function handle(cmd) {
   await start;
   log(cmd);
   const reply = data => send({ type: 'response', success: true, id: cmd.id, data });
+  if (cmd.type === 'prompt' && typeof cmd.message === 'string' && cmd.message.startsWith('/')) {
+    const name = cmd.message.slice(1).split(/\s+/)[0];
+    const command = commands.get(name);
+    if (command && typeof command.handler === 'function') {
+      await command.handler(cmd.message.slice(1 + name.length).trim(), { modelRegistry: fakeModelRegistry });
+      return reply({ disposition: 'handled' });
+    }
+  }
   switch (cmd.type) {
-    case 'get_state': return reply({ sessionFile, model, thinkingLevel: 'low' });
-    case 'get_available_models': return reply({ models: [model] });
+    case 'get_state': return reply({ sessionFile, model, thinkingLevel });
+    case 'get_available_models': return reply({ models: availableModels() });
+    case 'get_commands': return reply({
+      commands: [...commands].map(([name, options]) => ({
+        name, description: options?.description ?? '', source: 'extension',
+      })),
+    });
+    case 'get_available_thinking_levels': return reply({ levels: modelLevels(model) });
+    case 'set_model': {
+      const found = candidateModels().find(m => m.provider === cmd.provider && m.id === cmd.modelId);
+      if (!found) {
+        send({ type: 'response', success: false, id: cmd.id, command: 'set_model',
+          error: `Model not found: ${cmd.provider}/${cmd.modelId}` });
+        return;
+      }
+      model = found;
+      thinkingLevel = clampLevel(model, thinkingLevel);
+      return reply(model);
+    }
+    case 'set_thinking_level':
+      if (process.env.FAKE_PI_IGNORE_LEVEL !== '1') thinkingLevel = clampLevel(model, cmd.level);
+      return reply({});
     case 'get_session_stats': return reply(fs.existsSync('stats.json') ? JSON.parse(fs.readFileSync('stats.json', 'utf8')) : {});
     case 'get_fork_messages': return reply({ messages });
     case 'clone':

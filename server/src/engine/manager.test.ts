@@ -29,6 +29,14 @@ let engines: SessionEngines;
 let manager: Manager;
 const codexModels = vi.fn<(account?: string, refresh?: boolean) => Promise<EngineModel[]>>();
 const agyModels = vi.fn<() => Promise<{ id: string; name: string }[]>>();
+const piModels = vi.fn<(account?: string, refresh?: boolean) => Promise<{
+  id: string;
+  name: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
+}[]>>();
 const config = { model: 'gemini-4-neon-low', effort: 'high' } as const;
 
 beforeEach(() => {
@@ -39,12 +47,13 @@ beforeEach(() => {
   const dots = new DotState(new StateStore(path.join(root, 'state.json')));
   agyModels.mockReset().mockResolvedValue([]);
   codexModels.mockReset().mockResolvedValue([]);
+  piModels.mockReset().mockResolvedValue([{ id: 'provider/model', name: 'Model' }]);
   manager = new Manager({
     browserCardDir: root,
     agyModels, codexModels,
     engines, dots, sessions: new Sessions(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
-    piModels: async () => [{ id: 'provider/model', name: 'Model' }],
+    piModels,
     configs: { get: () => config, set: vi.fn() },
   } as never);
 });
@@ -179,6 +188,113 @@ it('Pi 按账号模型表校验，拒绝表外模型', async () => {
   expect(engines.has(id)).toBe(false);
   manager.createDraft(id, root, { ...config, engine: 'pi', model: 'provider/model' }, 'a');
   expect(engines.get(id)).toEqual({ engine: 'pi', accountId: 'a' });
+});
+
+it('Pi 模型列表透传 refresh 与档位元数据，off→none、保留顺序、空目录/不支持不补四档', async () => {
+  piModels.mockResolvedValueOnce([
+    {
+      id: 'model-a', name: 'A', efforts: ['off', 'low', 'xhigh', 'custom'],
+      defaultEffort: 'off', unsupportedEfforts: ['max'], effortDescriptions: { off: '关', low: '低' },
+    },
+    { id: 'model-b', name: 'B', efforts: [] },
+  ]);
+  const list = async (account?: string, refresh = false) =>
+    (await manager.engineList(account, refresh)).find(e => e.id === 'pi')!.models;
+  expect(await list('a', true)).toEqual([
+    {
+      id: 'model-a', name: 'A', efforts: ['none', 'low', 'xhigh', 'custom'],
+      defaultEffort: 'none', unsupportedEfforts: ['max'], effortDescriptions: { none: '关', low: '低' },
+    },
+    { id: 'model-b', name: 'B', efforts: [] },
+  ]);
+  expect(piModels).toHaveBeenLastCalledWith('a', true);
+  piModels.mockResolvedValueOnce([]);
+  expect(await list('a', false)).toEqual([]);
+  expect(piModels).toHaveBeenLastCalledWith('a', false);
+  // 刷新失败保留旧缓存；空目录成功时保存空表，不回退四档
+  piModels.mockRejectedValueOnce(new Error('offline'));
+  expect(await list('a', true)).toEqual([]);
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none'] }]);
+  await list('a');
+  piModels.mockRejectedValueOnce(new Error('offline'));
+  expect(await list('a', true)).toEqual([{ id: 'provider/model', name: 'Model', efforts: ['none'] }]);
+});
+
+it('Pi validateEngineModels 按目标账号模型校验 effort', async () => {
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'custom'] }]);
+  await expect(manager.validateEngineModels('pi', [
+    { account: 'a', model: 'provider/model', effort: 'none' },
+    { account: 'a', model: 'provider/model', effort: 'custom' as never },
+  ])).resolves.toBeUndefined();
+  await expect(manager.validateEngineModels('pi', [
+    { account: 'a', model: 'provider/model', effort: 'medium' },
+  ])).rejects.toThrow('effort');
+  await expect(manager.validateEngineModels('pi', [
+    { account: 'a', model: 'other', effort: 'none' },
+  ])).rejects.toThrow('该账号不支持模型');
+});
+
+it('Pi 换号校验按目标账号模型元数据校验动态 effort', async () => {
+  engines.set(id, { engine: 'pi', accountId: 'a' });
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'custom'] }]);
+  await manager.engineList('a');
+  expect(manager.validateAccountSwitch(id, 'a', { model: 'provider/model', effort: 'custom' as never })).toEqual({ ok: true });
+  expect(manager.validateAccountSwitch(id, 'a', { model: 'provider/model', effort: 'medium' })).toMatchObject({ ok: false, code: 400 });
+  const fresh = new Manager({
+    engines: new SessionEngines(), dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels,
+    configs: { get: () => ({ engine: 'pi', model: 'any/model', effort: 'custom' }), set: vi.fn() },
+  } as never);
+  fresh['engines']!.set(id, { engine: 'pi', accountId: 'a' });
+  expect(fresh.validateAccountSwitch(id, 'a', { effort: 'custom' as never })).toEqual({ ok: true });
+  expect(fresh.validateAccountSwitch(id, 'a', { effort: 'bad value' as never })).toMatchObject({ ok: false, code: 400, error: 'effort 不合法' });
+});
+
+it('Pi 会话配置按模型动态档位校验，空模型表时只查语法不假造四档', async () => {
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'custom'] }]);
+  await manager.engineList('a');
+  expect(() => manager.createDraft(id, root, { engine: 'pi', model: 'provider/model', effort: 'custom' as never }, 'a')).not.toThrow();
+  expect(() => manager.createDraft('22222222-2222-4222-8222-222222222220', root, { engine: 'pi', model: 'provider/model', effort: 'medium' }, 'a')).toThrow('effort');
+  expect(() => manager.createDraft('22222222-2222-4222-8222-222222222221', root, { engine: 'pi', model: 'provider/model', effort: 'bad value' as never }, 'a')).toThrow('effort');
+  // 模型表为空：允许语法安全的动态值，但拒绝不安全值
+  const empty = new Manager({
+    engines, dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels: async () => [],
+  } as never);
+  await empty.engineList('a');
+  expect(() => empty.createDraft('22222222-2222-4222-8222-222222222222', root, { engine: 'pi', model: 'any-model', effort: 'custom-1' as never }, 'a')).not.toThrow();
+  expect(() => empty.createDraft('22222222-2222-4222-8222-222222222223', root, { engine: 'pi', model: 'any-model', effort: 'bad value' as never }, 'a')).toThrow('effort');
+});
+
+it('Pi applyModelToSession / alignConfigToAccount 保留并拟合动态强度，空目录不改配置', async () => {
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'max'], defaultEffort: 'high' }]);
+  const m = new Manager({
+    engines, dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels, configs: { get: () => null, set: vi.fn() },
+  } as never);
+  await m.engineList('a');
+  const sid = '22222222-2222-4222-8222-222222222224';
+  engines.set(sid, { engine: 'pi', accountId: 'a' });
+  const cfgMap = new Map<string, SessionConfig>([[sid, { engine: 'pi', model: 'provider/model', effort: 'max' }]]);
+  Object.assign(m, { configs: { get: (k: string) => cfgMap.get(k) ?? null, set: (k: string, c: SessionConfig) => void cfgMap.set(k, { ...c }) } });
+  expect(m.applyModelToSession(sid, 'a', 'provider/model')).toMatchObject({ effort: 'max' });
+  expect(m.applyModelToSession(sid, 'a', 'provider/model', 'medium')).toMatchObject({ effort: 'high' });
+  expect(m.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'provider/model', effort: 'high' });
+  // 当前模型不在目标账号列表：按账号默认/首个可用模型对齐；空目录保持原样
+  cfgMap.set(sid, { engine: 'pi', model: 'old/model', effort: 'none' });
+  expect(m.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'provider/model', effort: 'none' });
+  const empty = new Manager({
+    engines, dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels: async () => [],
+    configs: { get: (k: string) => cfgMap.get(k) ?? null, set: (k: string, c: SessionConfig) => void cfgMap.set(k, { ...c }) },
+  } as never);
+  await empty.engineList('a');
+  cfgMap.set(sid, { engine: 'pi', model: 'old/model', effort: 'custom' as never });
+  expect(empty.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'old/model', effort: 'custom' });
 });
 
 it.each(['agy', 'pi'] as const)('%s 分支复制同根历史并绑定新原生会话', async engine => {

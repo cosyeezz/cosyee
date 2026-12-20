@@ -259,11 +259,24 @@ export interface EngineCapsInfo {
   images: boolean;
 }
 
+/** /api/engines 返回的单个模型；efforts 可带动态档位（Pi 等引擎） */
+export interface EngineModelInfo {
+  id: string;
+  name: string;
+  description?: string;
+  note?: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
+  isDefault?: boolean;
+}
+
 export interface EngineInfo {
   id: EngineId;
   name: string;
   caps: EngineCapsInfo;
-  models: { id: string; name: string; efforts?: Effort[]; defaultEffort?: Effort | null }[];
+  models: EngineModelInfo[];
 }
 
 export const api = {

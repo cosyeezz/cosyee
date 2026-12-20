@@ -403,6 +403,9 @@
 }
 .ui-select-menu__viewport { display: flex; flex-direction: column; gap: 2px; }
 .ui-select-menu__item { min-height: var(--ui-menu-itemHeight, var(--ctl-md)); }
+/* 带悬停提示的禁用项允许命中以显示原因（Radix disabled 仍拦截点击与键盘选择）；不影响其他菜单 */
+.ui-select-menu .ui-select-menu__item.has-tooltip[data-disabled] { pointer-events: auto; }
+.ui-select-menu .ui-select-menu__item.has-tooltip[data-disabled]:hover { background: transparent; }
 .ui-select-menu__rich { display: block; flex: 1; min-width: 0; padding: var(--sp-1) 0; }
 @media (pointer: coarse) { .ui-select-menu__item { min-height: 44px; } }
 

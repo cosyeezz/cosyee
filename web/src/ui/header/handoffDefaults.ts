@@ -1,6 +1,8 @@
 // 「整理后交给新会话」两组选择的默认值（交接框与停止提示条小字共用）。
 // 服务端到点自动交接按同一规则取值（manager.ts 的 resetHandoffRequest）。
 import type { HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
+import { fitEffortForModel } from '@cosyee/shared';
+import { modelAvailable } from '../../app/useDraftModelMemory';
 import { defaultModelConfig } from './SwitchAccountDialog';
 import { NO_MODEL_SOURCE } from './modelPick';
 import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
@@ -25,9 +27,23 @@ export function handoffDefaults(args: {
   if (pref) return { organize: { ...pref.organize }, target: { ...pref.target } };
   const src = models?.[from] ?? NO_MODEL_SOURCE;
   const own = defaultModelConfig(from, memory, defaults, src, engine);
-  const model = session?.model || own.model;
-  const rawEffort = session?.model ? session.effort ?? own.effort : own.effort;
-  const effort = engine === 'codex' ? fitCodexEffort(rawEffort, codexModelEfforts(model, src.list)) : rawEffort;
+  let model = session?.model || own.model;
+  let effort = session?.model ? session.effort ?? own.effort : own.effort;
+  if (engine === 'codex') {
+    effort = fitCodexEffort(effort as SessionConfig['effort'], codexModelEfforts(model, src.list));
+  }
+  if (engine === 'pi' && session?.model) {
+    if (modelAvailable(session.model, src, engine) === false) {
+      model = own.model;
+      effort = own.effort;
+    } else if (Array.isArray(src.list)) {
+      const matched = src.list.find((m) => m.value === model);
+      if (matched) {
+        const fit = fitEffortForModel(effort, matched, undefined, 'none');
+        if (fit) effort = fit as SessionConfig['effort'];
+      }
+    }
+  }
   return {
     organize: { account: from, model, ...(effort ? { effort } : {}) },
     target: { account: from, model: own.model, ...(own.effort ? { effort: own.effort } : {}) },

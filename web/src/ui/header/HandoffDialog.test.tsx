@@ -24,6 +24,23 @@ const MODELS = {
   map: null,
 };
 
+const PI_MODELS = {
+  list: [
+    {
+      value: 'p/a', displayName: 'A', description: '模型 A 的说明',
+      efforts: ['high', 'none'], defaultEffort: 'none',
+      effortDescriptions: {
+        none: '关闭', high: '高强度',
+        ultra: 'Maximum reasoning with automatic task delegation',
+        persistent: 'Keep working on long-running tasks',
+      },
+      unsupportedEfforts: ['ultra', 'persistent'],
+    },
+    { value: 'p/b', displayName: 'B', efforts: ['low'] },
+  ] as never,
+  map: null,
+};
+
 function mount(p: Partial<HandoffDialogProps> = {}) {
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -204,6 +221,100 @@ describe('HandoffDialog', () => {
       organize: { account: 'a', model: 'astra', effort: 'persistent' },
       target: { account: 'a', model: 'mini', effort: 'default' },
     });
+  });
+
+  it('Pi 动态模型：默认档、顺序/描述与未支持禁用；空表与缺失提示且禁止交接', async () => {
+    const p = mount({
+      sourceEngine: 'pi', models: { a: PI_MODELS, b: PI_MODELS },
+      memory: {}, defaults: { model: '', effort: 'medium' }, session: null, pref: null,
+    });
+    expect(sel('整理用模型').value).toBe('p/a');
+    expect(sel('整理用思考程度').value).toBe('none');
+    expect(await openSelect(trig('整理用模型'))).toEqual(['A', 'B']);
+    const modelOption = document.querySelector<HTMLElement>('[role="option"][data-value="p/a"]')!;
+    expect(modelOption.getAttribute('title')).toBe('模型 A 的说明');
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    expect(await openSelect(trig('整理用思考程度'))).toEqual([
+      '高', '关闭', '极致（暂不可用）', '持续（暂不可用）',
+    ]);
+    const highOption = document.querySelector<HTMLElement>('[role="option"][data-value="high"]')!;
+    expect(highOption.getAttribute('title')).toBe('高强度');
+    const noneOption = document.querySelector<HTMLElement>('[role="option"][data-value="none"]')!;
+    expect(noneOption.getAttribute('title')).toBeNull();
+    const disabled = document.querySelector<HTMLElement>('[role="option"][data-value="ultra"]');
+    expect(disabled?.getAttribute('aria-disabled')).toBe('true');
+    expect(disabled?.textContent).toBe('极致（暂不可用）');
+    expect(disabled?.textContent).not.toContain('Maximum');
+    expect(disabled?.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    );
+    expect(disabled?.classList.contains('has-tooltip')).toBe(true);
+    const disabledPersistent = document.querySelector<HTMLElement>('[role="option"][data-value="persistent"]');
+    expect(disabledPersistent?.getAttribute('aria-disabled')).toBe('true');
+    expect(disabledPersistent?.textContent).toBe('持续（暂不可用）');
+    expect(disabledPersistent?.textContent).not.toContain('Keep working');
+    expect(disabledPersistent?.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nKeep working on long-running tasks',
+    );
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    await click(btn('交给新会话'));
+    expect(p.onConfirm).toHaveBeenCalledWith({
+      organize: expect.objectContaining({ account: 'a', model: 'p/a', effort: 'none' }),
+      target: expect.objectContaining({ account: 'a', model: 'p/a', effort: 'none' }),
+    });
+
+    act(() => root!.unmount());
+    host!.remove();
+    root = host = null;
+    mount({
+      sourceEngine: 'pi', models: { a: { list: [], map: null } },
+      memory: {}, defaults: { model: '', effort: 'medium' }, session: null, pref: null,
+    });
+    expect(dlg().textContent).toContain('该账号暂无可用模型');
+    expect(btn('交给新会话').disabled).toBe(true);
+    act(() => root!.unmount());
+    host!.remove();
+    root = host = null;
+    mount({
+      sourceEngine: 'pi', models: { a: { list: undefined, map: null } },
+      memory: {}, defaults: { model: '', effort: 'medium' }, session: null, pref: null,
+    });
+    expect(dlg().textContent).toContain('正在加载模型…');
+    expect(btn('交给新会话').disabled).toBe(true);
+  });
+
+  it('Pi 目标引擎按动态模型取默认档；记忆里已移除的模型回落到可用默认', async () => {
+    const p = mount({
+      targets: { pi: {
+        accounts: [{ id: 'a', label: 'Pi 账号', quota: null }],
+        models: { a: PI_MODELS }, memory: {}, defaults: { model: '', effort: 'medium' },
+      } },
+    });
+    await click(btn('Pi'));
+    expect(sel('新会话用模型').value).toBe('p/a');
+    expect(sel('新会话用思考程度').value).toBe('none');
+    await click(btn('交给新会话'));
+    expect(p.onConfirm).toHaveBeenCalledWith({
+      organize: expect.objectContaining({ account: 'a', model: 'm3', effort: 'high' }),
+      target: expect.objectContaining({ engine: 'pi', account: 'a', model: 'p/a', effort: 'none' }),
+    });
+
+    act(() => root!.unmount());
+    host!.remove();
+    root = host = null;
+    mount({
+      sourceEngine: 'pi', models: { a: PI_MODELS, b: PI_MODELS },
+      memory: { a: { model: 'removed', effort: 'high' } },
+      defaults: { model: '', effort: 'medium' }, session: null,
+      pref: {
+        organize: { account: 'a', model: 'removed', effort: 'high' },
+        target: { account: 'a', model: 'p/b', effort: 'low' },
+      },
+    });
+    expect(sel('整理用模型').value).toBe('p/a');
+    expect(sel('整理用思考程度').value).toBe('high');
+    expect(sel('新会话用模型').value).toBe('p/b');
+    expect(sel('新会话用思考程度').value).toBe('low');
   });
 
   it('提交失败：错误显示在框内，保留选择并可重试', async () => {
