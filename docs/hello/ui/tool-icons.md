@@ -1,5 +1,7 @@
 ---
 paths:
+  - .agents/skills/draw-character-avatar/
+  - .claude/skills/draw-character-avatar/
   - web/src/ui/flow/toolIcon.ts
   - web/src/ui/icons/Icon.tsx
   - web/src/ui/icons/BrandIcon.tsx
@@ -16,6 +18,8 @@ paths:
 ---
 
 ## 概要
+
+- 绘制或复查角色头像时使用项目级 [draw-character-avatar](../../../.agents/skills/draw-character-avatar/SKILL.md)。[离线复查页](../../../.agents/skills/draw-character-avatar/review.html) 支持镜像、灰度、亮暗小图和八项自评。示例只用于选型，正式头像由 `SessionAvatar` 和 `SessionPortrait` 共用同一套素材。更新技能时同步 `.agents/skills` 和 `.claude/skills` 两份内容。
 
 - 选图标：`toolIconName(name, isError)` 纯函数，会话流 `Steps.tsx:188` 调用、`ToolPage.tsx:183` 复用。优先级：`isError` → `tool-fail`；`isCosyeeTool`（`mcp__cosyee__` 前缀）→ `tool-agent`；其余 `mcp__` → `tool-mcp`；再查 `BY_NAME`，命中返回对应 `IconName`，否则兜底 `tool-generic`。查表用 `hasOwnProperty`，避免 `toString` 等原型名误命中。
 - `Icon` 查找顺序（`Icon.tsx:790-815`）：设计稿 `hasDesign(name)` 命中 `@icons/icons.js`（仓库根 `icons/icons.js`）→ `DesignIcon`（设计稿 SVG，按 `(name, size, running)` 用 `useMemo` 缓存；`chevron` 的 `open` 单独切 `is-open` 保留旋转过渡；样式 `@icons/icons.css`）→ `SIMPLE_24[name]`（24×24 画布、描边 2，目前仅 `folder-lock`）→ `SIMPLE[name]`（16×16 画布、描边 1.4）→ 占位 `icon-placeholder`（圆角方框 + 名字前两字符）。
