@@ -52,7 +52,7 @@ import { CodexBackend, CodexPool, type CodexAccountSource } from './delegate/cod
 import { CodexCli } from './delegate/codexCli.js';
 import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
-import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
+import { accountCandidates, setDefaultRouteDeps, type RouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
 import { KeepLoginService } from './browser/keepLogin.js';
@@ -289,9 +289,22 @@ const HEARTBEAT_MS = 30_000;
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
-  const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const store = new StateStore(opts.stateFile);
-  await store.load();
+  let rollback: () => void | Promise<void> = () => store.closeAccounts();
+  try {
+    await store.load();
+    return await assembleServer(opts, bindHost, store, cleanup => { rollback = cleanup; });
+  } catch (error) {
+    try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
+    throw error;
+  }
+}
+
+async function assembleServer(
+  opts: StartOptions, bindHost: string, store: StateStore,
+  onStartupFailure: (cleanup: () => void | Promise<void>) => void,
+): Promise<RunningServer> {
+  const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const accountDb = store.accountDb;
   // 先建立代理或阻断外网，再初始化可能出网的服务。
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
@@ -336,6 +349,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const accountsOpen = () => {
     try { return !closingAccounts && store.accountDb === accountDb; } catch { return false; }
   };
+  let listening = false;
+  const routesReady = () => listening && accountsOpen();
   const useAccount = (key: AccountKey) => accountsOpen() ? acquireAccountUse(accountDb, key) : null;
   let cancelUsage: ((id: string) => void) | undefined;
   const claudeGeneration = (id: string) => {
@@ -405,11 +420,12 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const codebuddyKeys = new GatewayKeyStore();
   // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号
   const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'kirocli'): string[] => {
+    if (!routesReady()) return [];
     const cfg = store.state.subagents;
     const ids: string[] = [];
     for (const r of [cfg.delegate.default, ...Object.values(cfg.delegate.agents ?? {})]) {
       if (r?.backend === backend) {
-        const first = accountCandidates(r.group, { model: r.model })[0];
+        const first = accountCandidates(r.group, { model: r.model, deps: routeDeps })[0];
         if (first && !ids.includes(first)) ids.push(first);
       }
     }
@@ -583,7 +599,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   let notifyKirocliChanged: () => void = () => {};
   const kirocliAccounts = new KirocliAccountSource({
     runtimeTarget: kiroTarget,
-    listKiroAccounts: () => accounts?.listKiroAccounts() ?? [],
+    listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts() ?? [] : [],
     credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
   });
   const kiroTokens = new KiroTokenSource({
@@ -659,15 +675,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     claudeGeneration,
     claudePath: opts.claudePath,
     spawn: spawnSubagent,
-    subagentAccountId: () => accounts?.subagentClaudeId() ?? DEFAULT_ID,
-    isLoggedIn: () => accounts?.subagentClaudeLoggedIn() ?? true,
-    isAccountLoggedIn: (id) => (accounts ? accounts.claudeLoggedIn(id) : id === DEFAULT_ID ? true : null),
-    prepareAccount: (id) => accounts?.prepareSubagent(id) ?? null,
-    finishAccount: (id) => accounts?.syncSubagentBack(id),
+    subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
+    isLoggedIn: () => routesReady() && !!accounts?.subagentClaudeLoggedIn(),
+    isAccountLoggedIn: (id) => routesReady() && accounts ? accounts.claudeLoggedIn(id) : null,
+    prepareAccount: (id) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
+    finishAccount: (id) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
     // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
     apiConfigFor: resolveApi,
     cliModelList: (id, refresh) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
-    accountLabel: (id) => accounts?.displayName(id) ?? null,
+    accountLabel: (id) => routesReady() && accounts ? accounts.displayName(id) : null,
   });
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
@@ -929,9 +945,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       ? environment[id].unavailableReason : '账号状态暂不可用',
   });
   const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
+    if (!routesReady() || !accounts) return [];
     const out: SubagentAccountOption[] = [];
     if (group === 'claude' || group === 'api' || group === 'kiro') {
-      for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+      for (const a of accounts.list().list) {
         if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
         const e = a as { api?: unknown; kiro?: unknown };
         const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
@@ -977,7 +994,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return out;
     }
     if (group === 'kirocli' && kirocliCli.installed()) {
-      for (const a of accounts?.listKiroAccounts() ?? []) {
+      for (const a of accounts.listKiroAccounts()) {
         if (store.isAccountDisabled('claude', a.id) || kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
       }
@@ -985,8 +1002,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return out;
   };
   const delegateAccounts = (): SubagentAccountOption[] => {
+    if (!routesReady() || !accounts) return [];
     const out: SubagentAccountOption[] = [];
-    for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+    for (const a of accounts.list().list) {
       if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
       const e = a as { api?: unknown; kiro?: unknown };
       out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
@@ -996,22 +1014,24 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
     return out;
   };
-  setDefaultRouteDeps({
-    backendFor: (id) => (id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null),
+  // 本实例持有的回调不能在交接期间借用另一个宿主的进程默认路线。
+  const routeDeps: RouteDeps = {
+    backendFor: (id) => !routesReady() ? null : id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null,
     accountsForGroup: (group) => delegateAccountsForGroup(group).map((a) => a.id),
-    defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
-  });
+    defaultAccountForGroup: (group) => routesReady() ? store.state.delegateDefaultAccounts[group] ?? null : null,
+  };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
-  const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) => accountCandidates(r.group, { model: r.model });
+  const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) =>
+    accountCandidates(r.group, { model: r.model, deps: routeDeps });
   const claudeOneShotDeps = {
     executionGeneration: (id: string) => executionGeneration('claude', id),
     spawn: spawnSubagent,
     claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
     candidates: translateCandidates,
-    prepare: (id: string) => accounts?.prepareSubagent(id) ?? null,
+    prepare: (id: string) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
     apiConfigFor: resolveApi,
-    finish: (id: string) => accounts?.syncSubagentBack(id),
+    finish: (id: string) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
     cwd: translateCwd,
   };
   conflictScan = createClaudeOneShot(claudeOneShotDeps, 'sonnet', 120_000);
@@ -1234,7 +1254,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       }
       return (source.row.family === 'agy' ? acpPool : codebuddyPool).peekCachedModels(id, source.generation);
     },
-    delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
+    delegateDefaultAccounts: () => routesReady() ? store.state.delegateDefaultAccounts : {},
     accountMaxRuns: (family, id) => store.getAccountMaxRuns(family, id),
     promptCountdown: () => store.getPromptCountdown(),
     timings: opts.timings,
@@ -1458,7 +1478,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     onSessionCreated,
     suggestAccount: (exclude) => {
-      if (!accounts) return null;
+      if (!routesReady() || !accounts) return null;
       const list = accounts.list().list;
       return suggestAccountFromQuota(
         exclude,
@@ -1760,7 +1780,33 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       if (e.notify === 'reload' || e.notify === 'refresh' || e.reset) notifySubagentAccounts();
     },
   });
-  setClaudeApiResolver(resolveApi);
+  // 装配未完成时不能调用完整 stop（后面的资源尚未初始化）。先接管账号引用，监听前再移交给 stop。
+  let stopSnapshots: (() => void) | undefined;
+  let unregisterHook: (() => void) | undefined;
+  let unregisterApi: (() => void) | undefined;
+  let unregisterRoutes: (() => void) | undefined;
+  const detachAccounts = () => {
+    closingAccounts = true;
+    try { stopSnapshots?.(); } finally { unregisterRoutes?.(); }
+  };
+  // 排空期间保留拒绝访问的解析器，避免在途调用退回独立模式读取凭据文件。
+  const closeAccounts = () => {
+    unregisterHook?.();
+    unregisterApi?.();
+    store.closeAccounts();
+  };
+  onStartupFailure(() => {
+    try {
+      detachAccounts();
+      unsubQuota();
+      accounts?.dispose();
+      kiro?.disposeSync();
+    } finally {
+      closeAccounts();
+    }
+  });
+  unregisterRoutes = setDefaultRouteDeps(routeDeps);
+  unregisterApi = setClaudeApiResolver(resolveApi);
   accounts.init();
   kiro = new KiroService({
     accounts: {
@@ -1808,7 +1854,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       await kiro!.refreshModels(id);
     },
   });
-  setBeforeClaudeEnv((dir) => {
+  unregisterHook = setBeforeClaudeEnv((dir) => {
     try {
       const c = resolveApi(path.basename(dir), dir);
       if (c?.kiro) kiro?.proxy.kick();
@@ -1937,7 +1983,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   manager.attachVault(vault);
   const vaultAi = new VaultAi({
     service: vault, getConfig: kind => vault.getSettings().ai[kind],
-    imageRoute: () => accountCandidates('pi', { model: null }).length
+    imageRoute: () => accountCandidates('pi', { model: null, deps: routeDeps }).length
       ? { route: { backend: 'pi', group: 'pi', model: null, effort: null } }
       : { route: null, reason: '没有可用的 Pi 账号（未安装或未登录）' },
     claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
@@ -2090,7 +2136,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onUnavailable: () => {
       // StateStore 的订阅先运行；若同步失败已关库，本轮通知就取消采集，离开提交栈再关宿主。
       closingAccounts = true;
-      setImmediate(() => { void stop().catch(() => console.error('[accounts] 账号库失效，服务关闭异常')); });
+      if (listening) setImmediate(() => { void stop().catch(() => console.error('[accounts] 账号库失效，服务关闭异常')); });
     },
     families: () => {
       const state = (family: keyof typeof sources) => {
@@ -2130,6 +2176,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     cleanupKiro: (id, dir, recheck) => kiro!.cleanupRemoved(id, dir, recheck),
   });
+  stopSnapshots = () => accountSnapshots.stop();
   snapshotClaudeDir = accountSnapshots.activeClaudeDir.bind(accountSnapshots);
   snapshotActiveId = accountSnapshots.activeId.bind(accountSnapshots);
   publicModelSource = accountSnapshots.subagentModelSource.bind(accountSnapshots);
@@ -2723,6 +2770,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   scheduler.observe({ id: 'ws.heartbeat', title: 'WebSocket 心跳', group: 'infra',
     intervalMs: heartbeatMs, note: '未收编：协议心跳，强实时' });
 
+  onStartupFailure(stop);
+  if (!accountsOpen()) throw new Error('账号库不可用');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(wantPort, listenAddress(bindHost), () => {
@@ -2730,7 +2779,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       resolve();
     });
   });
+  if (!accountsOpen()) throw new Error('账号库不可用');
   actualPort = (server.address() as AddressInfo).port;
+  listening = true;
   try {
     const homeDir = cosyeeHome();
     fs.mkdirSync(homeDir, { recursive: true });
@@ -2776,8 +2827,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
-      closingAccounts = true;
-      accountSnapshots.stop();
+      detachAccounts();
       for (const provider of usages.values()) provider.reset();
       setClaudeRateLimitListener(null);
       setCodeBuddyQuotaSink(null);
@@ -2848,7 +2898,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       for (const ws of speechWss.clients) ws.terminate();
       speechWss.close();
       await terminals.dispose();
-      setBeforeClaudeEnv(null);
       process.off('exit', onExitKiro);
       await kiro?.dispose();
       process.off('exit', onExitPool);
@@ -2887,10 +2936,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       sessions.titles.close();
       await store.idle();
       if (proxyFailure) throw proxyFailure.error;
-    })().finally(() => {
-      setClaudeApiResolver(null);
-      store.closeAccounts();
-    });
+    })().finally(closeAccounts);
     return stopping;
   }
 

@@ -294,7 +294,9 @@ describe('REST', () => {
     expect(rLive.status).toBe(200);
   });
   it('subagents 端到端：老 state.json 自动迁移 + 并发快速切换保持磁盘与内存一致', async () => {
-    const sf = path.join(tmp, 'state-subagents-e2e.json');
+    // accounts.sqlite 与 state.json 同目录，独立服务不能只换状态文件名。
+    const sf = path.join(tmp, 'subagents-e2e', 'state.json');
+    fs.mkdirSync(path.dirname(sf));
     const agyDir = path.join(tmp, 'agy-e2e');
     fs.writeFileSync(
       sf,
@@ -672,11 +674,11 @@ describe('桌面版 token（StartOptions.authToken）', () => {
   let s2: RunningServer;
   let b2: string;
   beforeAll(async () => {
-    s2 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'state2.json'), authToken: TOKEN, version: '9.9.9' });
+    s2 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'desktop-token', 'state.json'), authToken: TOKEN, version: '9.9.9' });
     b2 = `http://127.0.0.1:${s2.port}`;
   });
   afterAll(async () => {
-    await s2.stop();
+    await s2?.stop();
   });
   const h = { 'x-cosyee-token': TOKEN };
 
@@ -736,10 +738,10 @@ describe('浏览器登录（cookie）与 0.0.0.0 监听', () => {
     .flat()
     .find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
   beforeAll(async () => {
-    s3 = await startServer({ port: 0, host: '0.0.0.0', webDist: web, stateFile: path.join(tmp, 'state3.json'), authToken: TOKEN, version: '1.0.0' });
+    s3 = await startServer({ port: 0, host: '0.0.0.0', webDist: web, stateFile: path.join(tmp, 'browser-cookie', 'state.json'), authToken: TOKEN, version: '1.0.0' });
   });
   afterAll(async () => {
-    await s3.stop();
+    await s3?.stop();
   });
   const ck = () => `cosyee_token_${s3.port}=${TOKEN}`;
 
@@ -807,7 +809,7 @@ describe('POST /api/shutdown（客户端停止本地服务）', () => {
   });
   it('本机请求触发 onShutdown；GET 不触发', async () => {
     let called = 0;
-    const s5 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'state5.json'), onShutdown: () => called++ });
+    const s5 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'shutdown', 'state.json'), onShutdown: () => called++ });
     try {
       const b5 = `http://127.0.0.1:${s5.port}`;
       expect((await fetch(`${b5}/api/shutdown`)).status).toBe(404);
@@ -872,7 +874,7 @@ describe('POST /api/skills/reveal', () => {
     const s = await startServer({
       port: 0,
       webDist: null,
-      stateFile: path.join(tmp, 'state-skill-reveal.json'),
+      stateFile: path.join(tmp, 'skill-reveal', 'state.json'),
       spawner: (cmd, args, opts) => {
         calls.push(opts ? { cmd, args, opts } : { cmd, args });
       },

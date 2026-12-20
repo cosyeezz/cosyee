@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withEffectiveModels, writeApiConfig, type ApiConfig } from '../accounts/api-config.js';
 import type { PersistedJob } from '../delegate/record.js';
+import { accountCandidates, modelForAccount, setDefaultRouteDeps, type RouteDeps } from '../delegate/routes.js';
 import type { AccountEntry } from '@cosyee/shared';
 import { claudeListOutput } from '../accountProbeOutput.js';
 import { apiFlagEnv, claudeEnv, setBeforeClaudeEnv, setClaudeApiResolver } from './bin.js';
@@ -22,6 +23,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  setDefaultRouteDeps(null);
   setBeforeClaudeEnv(null);
   setClaudeApiResolver(null);
   await manager?.shutdown();
@@ -72,6 +74,84 @@ it('解析返回空时不能重新读文件，解析异常不回显地址与凭�
   expect(apiFlagEnv(dir, false)).toBeNull();
   setClaudeApiResolver(() => { throw new Error(base.baseUrl + base.apiKey); });
   expect(() => claudeEnv(dir)).toThrow(/^Claude 账号配置不可用$/);
+});
+
+function routes(id: string): RouteDeps {
+  return {
+    backendFor: () => ({
+      id: 'claude', label: 'Claude', available: () => true,
+      models: async () => ({ models: [], current: null, at: 0 }),
+      run: async () => { throw new Error('不应运行'); },
+    }),
+    accountsForGroup: () => [id], quota: () => null,
+    cachedModels: () => ({ models: [{ value: id, displayName: id, efforts: [] }], current: null, at: 0 }),
+  };
+}
+
+it.each([true, false])('宿主按注册撤销路线、解析器与环境钩子，先停旧实例=%s', oldFirst => {
+  const install = (id: string) => {
+    const hook = vi.fn();
+    const offRoute = setDefaultRouteDeps(routes(id));
+    const offApi = setClaudeApiResolver(() => ({ ...base, models: alias(id), codebuddy: { accountId: id } }));
+    const offHook = setBeforeClaudeEnv(hook);
+    return { hook, stop: () => { offRoute(); offApi(); offHook(); } };
+  };
+  const old = install('old');
+  const current = install('current');
+  const route = { backend: 'claude', group: 'claude', model: 'current', effort: null } as const;
+  expect(accountCandidates('claude')).toEqual(['current']);
+  expect(accountCandidates('claude', { deps: routes('explicit') })).toEqual(['explicit']);
+  expect(modelForAccount(route, 'current')).toBe('current');
+  expect(modelForAccount(route, 'current', routes('explicit'))).toBeNull();
+  const [first, last] = oldFirst ? [old, current] : [current, old];
+  first.stop();
+  first.stop();
+  const remaining = oldFirst ? 'current' : 'old';
+  expect(accountCandidates('claude')).toEqual([remaining]);
+  expect(modelForAccount(route, remaining)).toBe(oldFirst ? 'current' : null);
+  expect(claudeEnv(dir).ANTHROPIC_DEFAULT_SONNET_MODEL).toBe(remaining);
+  expect(last.hook).toHaveBeenCalledOnce();
+  expect(first.hook).not.toHaveBeenCalled();
+  last.stop();
+  last.stop();
+  expect(accountCandidates('claude')).toEqual([]);
+  expect(modelForAccount(route, remaining)).toBe('current');
+  expect(apiFlagEnv(dir, false)).toBeNull();
+});
+
+it('同一对象重复注册各自独立，清空后的旧注销不能影响新注册或复活旧项', () => {
+  const deps = routes('shared');
+  const resolve = () => base;
+  const offRoute = setDefaultRouteDeps(deps);
+  const offApi = setClaudeApiResolver(resolve);
+  const offOtherRoute = setDefaultRouteDeps(deps);
+  const offOtherApi = setClaudeApiResolver(resolve);
+  offRoute(); offRoute(); offApi(); offApi();
+  expect(accountCandidates('claude')).toEqual(['shared']);
+  expect(apiFlagEnv(dir, false)?.ANTHROPIC_API_KEY).toBe(base.apiKey);
+  setDefaultRouteDeps(null); setClaudeApiResolver(null);
+  const offNewRoute = setDefaultRouteDeps(deps);
+  const offNewApi = setClaudeApiResolver(resolve);
+  offOtherRoute(); offOtherApi();
+  expect(accountCandidates('claude')).toEqual(['shared']);
+  expect(apiFlagEnv(dir, false)?.ANTHROPIC_API_KEY).toBe(base.apiKey);
+  offNewRoute(); offNewApi();
+  expect(accountCandidates('claude')).toEqual([]);
+  expect(apiFlagEnv(dir, false)).toBeNull();
+});
+
+it('当前宿主拒绝或返回空时不回退到之前的解析器', () => {
+  const prior = vi.fn(() => base);
+  const off = setClaudeApiResolver(prior);
+  const empty = setClaudeApiResolver(() => null);
+  const reject = setClaudeApiResolver(() => { throw new Error('private'); });
+  expect(() => apiFlagEnv(dir, false)).toThrow(/^Claude 账号配置不可用$/);
+  reject();
+  expect(apiFlagEnv(dir, false)).toBeNull();
+  expect(prior).not.toHaveBeenCalled();
+  empty();
+  expect(apiFlagEnv(dir, false)?.ANTHROPIC_API_KEY).toBe(base.apiKey);
+  off();
 });
 
 it('显式空标签不推断，桥接不改动解析结果，不在列表泄露配置', () => {

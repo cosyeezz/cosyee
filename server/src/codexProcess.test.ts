@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { CodexPool } from './delegate/codexAppServer.js';
 
 // 真子进程集成：fake-codex.cjs 讲 app-server 协议，由 .cmd / .sh 包装，覆盖 spawnSpec、按行读取（含 UTF-8 被拆成两段）、interrupt、退出处理。
@@ -102,6 +102,8 @@ describe('Codex app-server 真子进程', () => {
     await run(pool, '说话');
     expect(pool.stats().processes).toBe(1);
     pool.dispose(true);
-    expect(pool.stats().processes).toBe(0);
+    // 同步发出终止请求，子进程 close 后才释放占用。
+    expect(pool.stats().processes).toBe(1);
+    await vi.waitFor(() => expect(pool.stats().processes).toBe(0), { timeout: 5000 });
   }, 30_000);
 });

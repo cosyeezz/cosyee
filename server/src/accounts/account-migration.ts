@@ -308,13 +308,28 @@ export function prepareLegacy(legacy: AccountLegacy): AccountRollback {
   const unregistered = (id: string) => id !== 'default' &&
     ACCOUNT_FAMILIES.every(family => !fields[listField[family]].list.some(a => a.id === id));
   const subagent = optional(raw.subagent).claude;
+  // 旧 /api/accounts/subagent 把主族各类型都写入 claude。仅首次导入按已登记账号的 API 元数据归组。
+  const legacyClaude = explicit.claude;
+  if (legacyClaude && legacyClaude !== 'default' && ids.has(legacyClaude)) {
+    const group = claudeGroup(legacyClaude);
+    if (group !== 'claude') {
+      const prior = fields.delegateDefaultAccounts[group];
+      if (prior !== undefined && prior !== legacyClaude) {
+        // 不裁决两个显式默认；只有可追溯且同组的旧兜底或路线推导值才让位。
+        check(!Object.hasOwn(explicit, group) && claudeGroup(prior) === group &&
+          (prior === subagent || fromLegacyRoute('claude', prior)));
+      }
+      fields.delegateDefaultAccounts[group] = legacyClaude;
+      delete fields.delegateDefaultAccounts.claude;
+    }
+  }
   if (subagent !== undefined) {
     const id = accountId(subagent);
     // 旧兜底只认已登记 Claude；仅在别族出现不是已失效的旧 ID。
     if (ids.has(id)) fields.delegateDefaultAccounts[claudeGroup(id)] ??= id;
     else check(unregistered(id));
   }
-  // 只对缺失的推导值核验旧路线来源，不把任意 sanitize 差异当成可丢弃的默认。
+  // 核验旧路线来源，不把任意 sanitize 差异当成可丢弃的默认。
   function fromLegacyRoute(group: string, id: string): boolean {
     const matches = (value: unknown) => {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return false;

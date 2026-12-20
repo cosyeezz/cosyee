@@ -5,7 +5,9 @@
 ## 首次切换和故障判断
 
 1. 停止账号变更、登录回调、探测刷新、目录清理和其他写进程，等在途操作及 `StateStore.idle()` 成功结束。切换前在本机受限位置单独封存最新 `state.json` 原件，读取并解析同一份状态，保留原始对象和现有 `sanitize` 结果。精简状态会替换原文件；原件不属于白名单首次备份，不得把旧路线、会话或私有配置追加到首次备份中。读失败、JSON 损坏、来源不明均应停止；不得把异常降级成新安装的空状态。
-2. 首次切换由 `openAccountState` 内部用 `new AccountDatabase({ file: D, legacy: { raw, sanitized, groupsFile, defaultDirs } })` 打开，不要提前单独建库。没有独立切换标志却已存在库、首次备份、旁标或数据库日志文件时停止，不自动续切。`groupsFile` 是旧 `cosyee-api-groups.json` 绝对路径，只有确认无旧映射才传 `null`；`defaultDirs` 只传已核实的目录。只按已登记 Claude 目录读 `cosyee-api.json`，不枚举目录。首次落盘前先检查 `node:sqlite` 并试开内存库，这一步失败不会新建首次备份或空库，不能据此忽略已有迁移记录。先排他写入 `D.legacy-v1.json`（`migrationId`、白名单账号字段、API 展示元数据及映射、组映射），再在事务内导入、回读校验，写入 `user_version=1`、`metadata.migration` 和首次备份原始字节的 SHA-256 `metadata.backup_digest`。提交后另写 `D.migrated`（`version: 1`、`migration`）。首次备份不跟随后续修改更新，不可重新格式化或用当前导出替换。
+2. 首次切换由 `openAccountState` 内部用 `new AccountDatabase({ file: D, legacy: { raw, sanitized, groupsFile, defaultDirs } })` 打开，不要提前单独建库。每份独立的 `state.json` 使用独立状态目录，仅改文件名仍会共用默认库路径。没有独立切换标志却已存在库、首次备份、旁标或数据库日志文件时停止，不自动续切。
+   - 仅当状态文件确实不存在时，`checkNewInstall` 才判断能否按新装初始化。状态目录不得留有状态或账号库的备份、临时文件、`accounts.json`、`cosyee-api.json`、`cosyee-api-groups.json` 等证据，单独指定的旧组文件也须不存在。配置的专用账号根及状态目录下已知的旧账号根须不存在或为空，只查有无首项，不读凭据。调度、恢复文件和预建的空账号根不妨碍新装。账号根非空、路径类型错误或无权检查时拒绝初始化。归属不明就停写核实，勿清空目录重试。
+   - `groupsFile` 是旧 `cosyee-api-groups.json` 绝对路径，只有确认无旧映射才传 `null`；`defaultDirs` 只传已核实的目录。只按已登记 Claude 目录读 `cosyee-api.json`，不枚举目录。首次落盘前先检查 `node:sqlite` 并试开内存库，这一步失败不会新建首次备份或空库，不能据此忽略已有迁移记录。先排他写入 `D.legacy-v1.json`（`migrationId`、白名单账号字段、API 展示元数据及映射、组映射），再在事务内导入、回读校验，写入 `user_version=1`、`metadata.migration` 和首次备份原始字节的 SHA-256 `metadata.backup_digest`。提交后另写 `D.migrated`（`version: 1`、`migration`）。首次备份不跟随后续修改更新，不可重新格式化或用当前导出替换。
 3. 比对账号数、顺序、各族相同 ID 和 `default`、原目录、active、委派默认、禁用、额度面板和映射。保留 `sanitize` 已从旧 pins 得到的 `accounts.sessions`，不要用 `legacyFields().accounts` 整体覆盖它。导入成功并核对原文件未变后才发布精简状态。顶层 `migrationId` 绑定数据库，`accounts.sessions` 保留在 `state.json`，已入库的列表、指针等不再双写。发布失败保持停写。后续以 `{ file: D, requireMigrated: true, expectedMigrationId }` 打开，期望值取自最新 `state.json` 的 `migrationId`，不能从现场旁标反推。状态缺失、标志缺失或仍混有旧列表时，不得认领已有库。
 4. 重开时核对旁标、库内迁移 ID 与独立记录一致。首次备份须为可读普通文件，原始字节摘要须与库内记录一致。先确认 WAL 模式及连接已开启外键，再在同一事务中检查 `user_version=1`、`quick_check(1)`、`foreign_key_check`、元数据和摘要、正 revision、必需表及本机默认行数。只有这些检查通过且显式传入来自独立状态的 `expectedMigrationId` 并匹配，才为早期 v1 自动补建缺失的查询索引。`account_codebuddy_ref` 查 Claude 主代理对 CodeBuddy 的引用（含墓碑），`account_api_origin` 查有来源的普通 API，`account_api_official` 查旧空地址的普通 API，`account_claude_kind` 查订阅和 Kiro。后三个只查未移除行。已有索引不重建，不升库版本、不强制重迁、不改变业务 revision、代次或首次备份。缺索引却没有独立绑定时拒绝打开。故障取证先封存，勿用维护连接试开唯一原件。文件缺失、摘要或 ID 不符、检查失败时停用账号功能，保持停写并暂停清理，不自动重导、不删标志、不用旧账号列表兜底。仅有首次备份或空库可能是导入中断；有库无旁标也可能是已提交后写标志失败。先封存现场并核对库内迁移 ID、版本、完整性及最后一次成功切换记录。优先在隔离位置恢复同一迁移的有效库、配套旁标和原始首次备份；不可手填标志、改摘要、覆盖现库或仅凭账号数为零判断未迁移。已删空是合法状态。
 
@@ -13,6 +15,8 @@
 
 ## 默认账号和删除边界
 
+- 仅首次导入时，`prepareLegacy` 依据已登记 Claude 账号目录中的 API 元数据校正旧顶层 `delegateDefaultAccounts.claude`。确认是普通 API 或 CodeBuddy 主代理就移到 `api`，Kiro 移到 `kiro`，不改 `kirocli`。目标组同值合并，显式默认优先于可追溯到同组旧路线或 `accounts.subagent.claude` 的推导值。
+- 若归组后同一组有两个不同的显式默认，导入在写首次备份和建库前拒绝，保留原件，不自动二选一。保持停写并封存最新状态。仅在确认尚未切库且没有迁移遗留时，先在旧版核实两条指针的账号、类型和预期默认，由维护者确认并消除冲突后再停写、排空、重新封存并升级。不能确认就停止，不用首次备份覆盖最新状态。
 - 首次导入保留旧委派路线的 `group`。仅旧路线推导出的无登记引用、旧 `accounts.subagent.claude` 里已无登记的兜底值可不设默认；不补建账号、不改指列表首项。显式默认失联、跨族错指、类型或 ID 校验不符仍应停写排查。核对时以封存原件区分旧推导值与显式默认，不从旧值补写已失效的指针。
 
 - `default` 行不加入旧版账号列表。Claude、Codex 的本机默认须核对隐藏身份、停用状态、active 与委派默认；不要把空指针统一改成显式 `default`。`agy:default` 仅为兼容占位，不据此创建或显示本机账号，不重置旧面板和默认设置；Agy 当前账号无效时按实际列表取首项，空列表为 `null`。

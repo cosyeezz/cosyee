@@ -239,6 +239,76 @@ describe('AccountDatabase migration', () => {
       expect(fs.existsSync(file)).toBe(false);
       expect(fs.existsSync(`${file}.legacy-v1.json`)).toBe(false);
     });
+  it.each([
+    { kind: 'api', group: 'api', extra: {} },
+    { kind: 'codebuddy', group: 'api', extra: { codebuddy: { accountId: 'code' } } },
+    { kind: 'kiro', group: 'kiro', extra: { kiro: { method: 'builderId', keyId: 1, credentialId: 2 } } },
+  ])('moves the legacy explicit Claude default for $kind only during import', ({ kind, group, extra }) => {
+    const item = account(key.id);
+    put(path.join(item.dir, 'cosyee-api.json'), { apiKey: secret, ...extra });
+    const raw = {
+      accounts: { list: [item] }, codexAccounts: { list: [account(key.id, 'other')] },
+      delegateDefaultAccounts: { claude: key.id, codex: key.id },
+    };
+    const sanitized = sanitize(raw);
+    const before = structuredClone({ raw, sanitized });
+    const db = open({ file, legacy: { raw, sanitized, groupsFile: null } });
+    const expected = { [group]: key.id, codex: key.id };
+    expect({ raw, sanitized }).toEqual(before);
+    expect(db.get(key)?.api?.kind).toBe(kind);
+    expect(db.snapshot().delegateDefaults).toEqual(expected);
+    expect(() => db.write([{ op: 'delegate', group: 'claude', id: key.id }])).toThrow(/^账号事务失败，未提交$/);
+    expect(db.revision).toBe(1);
+    const rollback = db.exportRollback();
+    expect(rollback.fields.delegateDefaultAccounts).toEqual(expected);
+    expect(JSON.parse(fs.readFileSync(`${file}.legacy-v1.json`, 'utf8'))).toEqual(rollback);
+    const current = { migrationId: db.migrationId, accounts: { sessions: { newer: key.id } } };
+    const forged = structuredClone(rollback);
+    forged.fields.delegateDefaultAccounts = raw.delegateDefaultAccounts;
+    expect(() => db.prepareRollback(current, forged)).toThrow(/^账号回退校验失败$/);
+    expect(db.prepareRollback(current, rollback).state).toMatchObject({ ...current, delegateDefaultAccounts: expected });
+    db.close();
+    for (const name of fs.readdirSync(path.dirname(file))) {
+      expect(fs.readFileSync(path.join(path.dirname(file), name)).includes(Buffer.from(secret))).toBe(false);
+    }
+  });
+  it.each(['fallback', 'route', 'profile', 'same'])('prioritizes a legacy explicit Claude default over %s', source => {
+    const list = [account('api1'), account('api2'), account('api3')];
+    for (const a of list) put(path.join(a.dir, 'cosyee-api.json'), { apiKey: secret });
+    const subagents = { delegate: { default: { backend: 'claude', accountId: 'api2' } } };
+    const raw = {
+      accounts: { list, subagent: { claude: 'api3' } },
+      delegateDefaultAccounts: { claude: 'api1', ...(source === 'same' ? { api: 'api1' } : {}) },
+      ...(source === 'route' ? { subagents } : {}),
+      ...(source === 'profile' ? { currentProfile: 'home', toolProfiles: { home: { subagents } } } : {}),
+    };
+    const sanitized = sanitize(raw);
+    expect(sanitized.delegateDefaultAccounts.api).toBe(source === 'same' ? 'api1' : source === 'fallback' ? 'api3' : 'api2');
+    const db = open({ file, legacy: { raw, sanitized, groupsFile: null } });
+    expect(db.legacyFields().delegateDefaultAccounts).toEqual({ api: 'api1' });
+  });
+  it.each(['conflict', 'other-family', 'missing', 'invalid', 'unproven', 'wrong-type', 'malformed', 'changed'])(
+    'rejects %s for a legacy explicit Claude default before creating migration evidence', fault => {
+      const first = account('api1'), second = account('api2');
+      put(path.join(first.dir, 'cosyee-api.json'), fault === 'malformed' ? {} : { apiKey: secret });
+      put(path.join(second.dir, 'cosyee-api.json'), { apiKey: secret });
+      const raw = {
+        accounts: { list: fault === 'other-family' ? [second] : [first, second] },
+        codexAccounts: { list: [account(first.id, 'other')] },
+        delegateDefaultAccounts: {
+          claude: fault === 'missing' ? 'gone' : fault === 'invalid' ? '!' : first.id,
+          ...(fault === 'conflict' ? { api: second.id } : {}),
+          ...(fault === 'wrong-type' ? { kiro: second.id } : {}),
+        },
+      };
+      const sanitized = sanitize(raw);
+      if (fault === 'unproven') sanitized.delegateDefaultAccounts.api = second.id;
+      if (fault === 'changed') sanitized.delegateDefaultAccounts.claude = second.id;
+      const before = structuredClone({ raw, sanitized });
+      expect(() => open({ file, legacy: { raw, sanitized, groupsFile: null } })).toThrow(/^账号库打开或迁移失败/);
+      expect({ raw, sanitized }).toEqual(before);
+      expect(fs.existsSync(path.dirname(file))).toBe(false);
+    });
   it('rejects Kiro defaults pointing at local Claude but retains both routes to a registered Kiro account', () => {
     const legacy = sample();
     const raw = legacy.raw as { delegateDefaultAccounts: Record<string, string> };

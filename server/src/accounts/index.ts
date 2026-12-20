@@ -1160,15 +1160,20 @@ export class Accounts {
     }
   }
 
-  /** 设置 Claude 委派子代理使用的默认账号（旧接口兼容；只影响新的委派，与主代理当前账号无关） */
-  setSubagentClaude(id: string): AccountList {
-    const dir = this.dirOf(id);
-    if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '账号已停用');
-    if (dir && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
-    if (!localInfo(dir).loggedIn) throw new HttpError(400, '该账号还没有登录');
-    if (this.isApi(id)) throw new HttpError(400, '请选择 Claude 订阅账号');
-    this.db.write([{ op: 'delegate', group: 'claude', id }]);
-    this.subagentClaudeError = null;
+  /** 默认只选 Claude 订阅。旧 HTTP 入口兼容主族其他类型，但只能写入账号实际所属组。 */
+  setSubagentClaude(id: string, source?: 'legacy-http'): AccountList {
+    const row = this.record(id);
+    if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
+    if (row.disabled) throw new HttpError(400, '账号已停用');
+    if (!this.availableTarget(id)) {
+      if (id === DEFAULT_ID) throw new HttpError(404, '账号不存在');
+      if (!row.dir || !fs.existsSync(row.dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
+      throw new HttpError(400, '该账号还没有登录');
+    }
+    if (row.api && source !== 'legacy-http') throw new HttpError(400, '请选择 Claude 订阅账号');
+    const group = row.api?.kind === 'kiro' ? 'kiro' : row.api ? 'api' : 'claude';
+    this.db.write([{ op: 'delegate', group, id }]);
+    if (group === 'claude') this.subagentClaudeError = null;
     this.notifyChange({ notify: 'refresh' });
     return this.listReceipt();
   }

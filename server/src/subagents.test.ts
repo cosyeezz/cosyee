@@ -5,7 +5,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { DEFAULT_SUBAGENTS, type DelegateEffort, type SubagentConfig, type SubagentState } from '@cosyee/shared';
@@ -364,10 +364,21 @@ describe('StateStore 老配置迁移与健壮性', () => {
       ['null.json', 'null'],
       ['string.json', '"hello"'],
     ]) {
-      const f = path.join(mkTmp(), name);
+      const dir = mkTmp();
+      const f = path.join(dir, name);
       fs.writeFileSync(f, content);
+      const before = new Map(fs.readdirSync(dir).map(n => [n, fs.readFileSync(path.join(dir, n))] as const));
       const store = stores.track(new StateStore(f));
       expect(store.state.subagents).toEqual(DEFAULT_SUBAGENTS);
+      expect(() => store.accountDb).toThrow('账号库未成功加载或已关闭');
+      // 默认视图仅是拒绝加载后的回退：原件不变，除损坏 JSON 的恢复副本外不得留下迁移文件。
+      for (const [n, bytes] of before) expect(fs.readFileSync(path.join(dir, n))).toEqual(bytes);
+      for (const n of fs.readdirSync(dir)) {
+        if (before.has(n)) continue;
+        expect(name).toBe('corrupt.json');
+        expect(n).toMatch(/^corrupt\.json\.corrupt-\d+$/);
+        expect(fs.readFileSync(path.join(dir, n))).toEqual(before.get(name));
+      }
     }
   });
 
@@ -477,6 +488,7 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
     let claudeAvail = false;
     let agyAvail = false;
 

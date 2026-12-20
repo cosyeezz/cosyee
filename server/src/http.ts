@@ -767,11 +767,12 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/accounts/dedupe') {
       return reply(await accounts.dedupe());
     }
-    // 设置 Claude 委派子代理使用的账号（返回最新 AccountList，同时广播 account.changed {reload: false}）
+    // 旧客户端只传 id，按已登记账号类型选组；显式选组走 /api/delegate-default-account。
     if (method === 'POST' && p === '/api/accounts/subagent') {
       const body = await readJson(req);
       if (typeof body.id !== 'string') throw new HttpError(400, '缺少 id');
-      return reply(accounts.setSubagentClaude(body.id), claudeListOutput);
+      if (Object.hasOwn(body, 'group') || q.has('group')) throw new HttpError(400, '此接口不接受 group');
+      return reply(accounts.setSubagentClaude(body.id, 'legacy-http'), claudeListOutput);
     }
     if (method === 'POST' && p === '/api/accounts/label') {
       const body = await readJson(req);

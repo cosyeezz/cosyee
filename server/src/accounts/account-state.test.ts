@@ -170,6 +170,55 @@ describe('StateStore 账号切库', () => {
     expect(fs.readFileSync(database + '.legacy-v1.json', 'utf8')).not.toContain('mock-only');
   });
 
+  it.each([
+    { kind: 'api', group: 'api', extra: {} },
+    { kind: 'codebuddy', group: 'api', extra: { codebuddy: { accountId: 'code' } } },
+    { kind: 'kiro', group: 'kiro', extra: { kiro: { method: 'builderId', keyId: 1, credentialId: 2 } } },
+  ] as const)('旧顶层显式 Claude 默认按 $kind 归组，重开保留，清除后不复活', async ({ group, extra }) => {
+    const item = account('acc1');
+    fs.mkdirSync(item.dir);
+    const config = path.join(item.dir, API_FILE);
+    const bytes = Buffer.from(JSON.stringify({ apiKey: 'mock-only', ...extra }));
+    fs.writeFileSync(config, bytes);
+    put({ accounts: { list: [item], sessions: { old: item.id } }, delegateDefaultAccounts: { claude: item.id } });
+    const store = open();
+    await store.load();
+    const expected = { [group]: item.id };
+    expect(store.getDelegateDefaultAccounts()).toEqual(expected);
+    const migrationId = store.accountDb.migrationId;
+    expect(disk()).toEqual({ migrationId, accounts: { sessions: { old: item.id } } });
+    const backup = fs.readFileSync(database + '.legacy-v1.json');
+    expect(JSON.parse(backup.toString())).toEqual(store.accountDb.exportRollback());
+    expect(backup.toString()).not.toContain('mock-only');
+    store.state.accounts.sessions.newer = item.id;
+    store.save();
+    await store.idle();
+    store.closeAccounts();
+    const next = open();
+    expect(next.accountDb.migrationId).toBe(migrationId);
+    expect(next.getDelegateDefaultAccounts()).toEqual(expected);
+    const { state } = next.accountDb.prepareRollback(disk());
+    expect(state).toMatchObject({ delegateDefaultAccounts: expected, accounts: { sessions: { old: item.id, newer: item.id } } });
+    next.accountDb.write([{ op: 'delegate', group, id: null }]);
+    expect(next.getDelegateDefaultAccounts()).toEqual({});
+    next.closeAccounts();
+    expect(open().getDelegateDefaultAccounts()).toEqual({});
+    expect(fs.readFileSync(config)).toEqual(bytes);
+    expect(fs.readFileSync(database + '.legacy-v1.json')).toEqual(backup);
+  });
+
+  it.each(['api', 'kiro'])('旧顶层显式 Claude 与 %s 默认冲突时保留原始字节，不留迁移证据', async group => {
+    const list = [account('acc1'), account('acc2')];
+    for (const item of list) {
+      fs.mkdirSync(item.dir);
+      fs.writeFileSync(path.join(item.dir, API_FILE), JSON.stringify({ apiKey: 'mock-only',
+        ...(group === 'kiro' ? { kiro: { method: 'builderId', keyId: 1, credentialId: 2 } } : {}) }));
+    }
+    put({ accounts: { list }, delegateDefaultAccounts: { claude: 'acc1', [group]: 'acc2' } });
+    await blocked();
+    expect(fs.readdirSync(dir).sort()).toEqual(['acc1', 'acc2', 'state.json']);
+  });
+
   it('空目录初始化，独立文件注入不串库，关闭幂等且不能隐式重开', async () => {
     const store = open();
     const id = store.accountDb.migrationId;

@@ -33,8 +33,10 @@ paths:
 
 ### 展示和委派
 
-- `POST /api/accounts/display-group` 只改同族展示分组，不影响 [API 类型映射](model-map.md)或路由。委派按 `claude / api / kiro / kirocli / agy / codex / codebuddy / dsh / pi` 九组独立选默认。公开候选从可见行投影，排除停用、已退出和失效。Claude、Pi 和本机默认必须确认登录，其它族部分未知状态兼容旧 `null`。Kiro CLI 另看安装和本代原址核验。已核为非旧版且登录可选时，代理未就绪或凭据未知仍可能保留候选，不算确认可用。凭据明确缺失或停用则排除。
-- 公共候选及路线用独立的 `accountOptionsRevision`，不套用账号库 `revision`。`subagents.changed.accountPatch` 按组和账号增删、定位，必要时带路线。配置回执不能倒盖较新的候选。旧通知无补丁仍读完整委派状态，补丁断链或不合法时补读，重连丢旧基线再取全量，不拿旧连接序号拦新结果。公开投影只用已有模型信息，不代替真实委派选路和执行校验。启动未完成或停机时不回退到读取凭据的运行候选。
+- `POST /api/accounts/display-group` 只改同族展示分组，不影响 [API 类型映射](model-map.md)或路由。委派按 `claude / api / kiro / kirocli / agy / codex / codebuddy / dsh / pi` 九组独立选默认。
+- 旧 `POST /api/accounts/subagent` 传 `id`，按可用目标的登记类型只写一组。订阅写 `claude`，普通 API 和 CodeBuddy 主代理写 `api`，Kiro 写 `kiro`，不改独立的 `kirocli`。未选增量时成功返回 200 和旧 `AccountList`，这三组的生效默认行标 `delegateDefault`，Kiro CLI 另看 `kiro.kirocliDelegateDefault`。`subagent.claude` 只表示订阅组的兼容默认值，不是本次设置的回显。无可用订阅时可能回落到其它可用账号。`accountDelta=1` 不改变选组规则。旧入口不接受 `group`，显式选组走 `POST /api/delegate-default-account`，目标类型不符仍拒绝。
+- 公开候选从可见行投影，排除停用、已退出和失效。Claude、Pi 和本机默认必须确认登录，其它族部分未知状态兼容旧 `null`。Kiro CLI 另看安装和本代原址核验。已核为非旧版且登录可选时，代理未就绪或凭据未知仍可能保留候选，不算确认可用。凭据明确缺失或停用则排除。
+- 公共候选及路线用独立的 `accountOptionsRevision`，不套用账号库 `revision`。`subagents.changed.accountPatch` 按组和账号增删、定位，必要时带路线。配置回执不能倒盖较新的候选。旧通知无补丁仍读完整委派状态，补丁断链或不合法时补读，重连丢旧基线再取全量，不拿旧连接序号拦新结果。公开投影只用已有模型信息，不代替真实委派选路和执行校验。启动未完成或停机时不回退到读取凭据的运行候选。停机期间本实例不再提供委派账号候选，并解除快照订阅，避免回调访问已关闭的账号库。默认委派路由和 Claude 账号解析按实例注销，旧实例退出不清除接班实例的注册。
 - 子代理设置和协作的本机 agent 名单共用当前生效的 Claude 账号目录。服务就绪后由进程内的 `activeClaudeDir()` 解析，本机默认或没有有效账号目录时回到本机基目录。公开候选、快照和增量帧都不带目录。发布候选补丁不扫描个人 agent 定义，显式查看或保存配置、读取正文等操作才按需读目标文件。
 
 ## 踩坑

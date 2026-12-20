@@ -50,11 +50,20 @@ export interface RouteDeps {
   cachedModels?(backend: DelegateBackendId, accountId: string): DelegateModelList | null;
 }
 
-let defaultRouteDeps: RouteDeps | null = null;
+const defaultRoutes: { deps: RouteDeps }[] = [];
 
-/** 注册进程级默认路线依赖（server.ts 启动时注册；未显式传 deps 时 accountCandidates / modelForAccount 使用） */
-export function setDefaultRouteDeps(deps: RouteDeps | null): void {
-  defaultRouteDeps = deps;
+/** 未显式传 deps 时使用最近仍有效的注册。按注册而非对象身份撤销，null 清空所有旧注册。 */
+export function setDefaultRouteDeps(deps: RouteDeps | null): () => void {
+  if (!deps) {
+    defaultRoutes.length = 0;
+    return () => {};
+  }
+  const entry = { deps };
+  defaultRoutes.push(entry);
+  return () => {
+    const index = defaultRoutes.indexOf(entry);
+    if (index >= 0) defaultRoutes.splice(index, 1);
+  };
 }
 
 function checkQuota(ref: QuotaRouteRef, deps: RouteDeps): QuotaBlock | null {
@@ -82,7 +91,7 @@ export interface AccountCandidatesOptions {
  * - quota.ts 记录为额度用完（对给定 pool 或整账号）的账号挪到末尾（不剔除），组内保持原顺序。
  */
 export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCandidatesOptions): string[] {
-  const deps = opts?.deps ?? defaultRouteDeps;
+  const deps = opts?.deps ?? defaultRoutes.at(-1)?.deps;
   if (!deps) return [];
   const backendId = backendForGroup(group);
   const backend = deps.backendFor(backendId);
@@ -142,7 +151,7 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
  */
 export function modelForAccount(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
   if (!route.model) return null;
-  const d = deps ?? defaultRouteDeps;
+  const d = deps ?? defaultRoutes.at(-1)?.deps;
   if (!d) return route.model;
   const list = d.cachedModels
     ? d.cachedModels(route.backend, accountId)
