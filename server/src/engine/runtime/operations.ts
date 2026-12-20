@@ -12,18 +12,11 @@ async function switchAccount(s: Session, ref: AccountRef) {
   if (previous.native) supported(adapter.migrate);
   await s.registry.placement.prepare(account);
   await s.stop();
-  try {
-    const native = previous.native ? await migrateWithGate(s.registry.gate, previous.account, account, () =>
-      adapter.migrate!({ native: previous.native!, from: previous.account.accountId,
-        to: account.accountId, cwd: previous.cwd })) : undefined;
-    s.record = { ...previous, account, native };
-    await s.start();
-    s.egress(s.registry.placement.egress(account));
-  } catch (e) {
-    s.record = previous;
-    s.store.save(previous);
-    throw e;
-  }
+  const native = previous.native ? await migrateWithGate(s.registry.gate, previous.account, account, () =>
+    adapter.migrate!({ native: previous.native!, from: previous.account.accountId,
+      to: account.accountId, cwd: previous.cwd })) : undefined;
+  await s.startSwitch(previous, { ...previous, account, native });
+  s.egress(s.registry.placement.egress(account));
 }
 
 export async function configure(s: Session, patch: ConfigureSession): Promise<ConfigureResult> {
@@ -33,7 +26,10 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     try {
       await switchAccount(s, patch.account);
       fields.account = { effective: 'now', actual: patch.account.accountId };
-    } catch (e) { failed('account', e); }
+    } catch (e) {
+      failed('account', e);
+      if (s.recoveryInvalidated) return { revision: s.record.revision, fields };
+    }
   }
   const r = s.record;
   const changes: DriverPatch = {};
@@ -93,8 +89,17 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     r.title = patch.title;
     fields.title = { effective: 'now' };
   }
-  const revision = ++r.revision;
-  s.store.save(r);
+  s.saveConfiguration(r, saved => {
+    if (fields.model && !fields.model.error) saved.model = r.model;
+    if (fields.effort && !fields.effort.error) saved.effort = r.effort;
+    if (fields.systemPrompt && !fields.systemPrompt.error) saved.systemPrompt = r.systemPrompt;
+    for (const key of keys) {
+      if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
+    }
+    if (fields.title) saved.title = r.title;
+    r.revision = ++saved.revision;
+  });
+  const revision = r.revision;
   if (s.restart && !s.busy) {
     await s.stop();
     await s.start();

@@ -33,6 +33,8 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
   onProcessesIdle?: (account: AccountRef) => void;
 }
 
+const recoveryHint = '请在旧进程退出后重新打开会话继续。';
+
 function matches(info: EngineSessionInfo, f: SessionFilter) {
   return (f.type === undefined || f.type === info.account.type)
     && (f.accountId === undefined || f.accountId === info.account.accountId)
@@ -211,7 +213,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     const record: RecordData = structuredClone({ ...o, sessionId, kind: o.kind ?? 'chat',
       createdAt: Date.now(), lastActiveAt: Date.now(), revision: 0, ...extra });
     this.store.save(record);
-    const s = new Session(engine, record);
+    const s = new Session(engine, record, recoveryHint);
     this.handles.set(sessionId, s);
     s.changed();
     return s;
@@ -237,11 +239,20 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   /** 只取已登记的本机会话。同步固定句柄，不接管原生会话、不启动驱动。 */
   localSession(id: string) {
     const existing = this.peekLocal(id);
-    if (existing) return existing;
+    if (existing && !existing.canReacquire) return existing;
     const record = this.store.get(id);
+    if (existing && (!record || record.sessionId !== id || record.ephemeral || record.account.machine !== this.machine
+        || record.createdAt !== existing.record.createdAt || record.kind !== existing.record.kind)) {
+      throw fault('SESSION_CLOSED', '原会话已不存在或已变更，无法重新打开。');
+    }
     if (record) {
-      const s = new Session(this.local(record.account.type), record);
+      const s = new Session(this.local(record.account.type), record, recoveryHint);
+      // 构造期间可能同步重入，只有仍持有原句柄且已归还占用时才能接管。
+      if (existing && (!this.isCurrent(existing) || !existing.canReacquire)) {
+        throw fault('SESSION_CLOSED', '会话状态已变更，请稍后重新打开会话。');
+      }
       this.handles.set(id, s);
+      existing?.invalidate();
       return s;
     }
   }

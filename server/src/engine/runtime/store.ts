@@ -68,6 +68,32 @@ function identityTriggers(kind: OperationIdentity['kind']) {
     BEGIN ${remove}; END;`;
 }
 
+type SavePart = 'start' | 'nativeStart' | 'switch' | 'requests' | 'end';
+
+const sameBinding = `id=? AND json_extract(data,'$.sessionId')=?
+  AND json_extract(data,'$.createdAt')=? AND json_extract(data,'$.kind')=?
+  AND coalesce(json_type(data,'$.ephemeral'),'false')='false'
+  AND json_extract(data,'$.cwd')=? AND json_extract(data,'$.account.machine')=?
+  AND json_extract(data,'$.account.type')=? AND json_extract(data,'$.account.accountId')=?`;
+
+const saveEnd = `INSERT INTO sessions (id,data,version)
+  SELECT id,json_patch(data,?),version FROM sessions WHERE ${sameBinding}
+  ON CONFLICT(id) DO UPDATE SET data=excluded.data`.replace(/\s+/g, ' ');
+
+function bindingValues(expected: RecordData) {
+  const { sessionId, createdAt, kind, cwd, account } = expected;
+  return [sessionId, sessionId, createdAt, kind, cwd, account.machine, account.type, account.accountId];
+}
+
+function saveFields(part: Exclude<SavePart, 'end'>) {
+  switch (part) {
+    case 'start': return ['paths'] as const;
+    case 'nativeStart': return ['paths', 'native'] as const;
+    case 'switch': return ['paths', 'native', 'account'] as const;
+    case 'requests': return ['requests'] as const;
+  }
+}
+
 export class Store {
   readonly receipts: DeliveryReceipts;
   private readonly db: DatabaseSync;
@@ -178,8 +204,34 @@ export class Store {
 
   close() { this.db.close(); }
 
-  save(record: RecordData): true | void {
+  save(record: RecordData, expected?: RecordData, part?: SavePart): true | void {
     if (record.ephemeral) return;
+    if (expected !== undefined) {
+      if (expected.ephemeral || record.sessionId !== expected.sessionId || !part) return;
+      if (part === 'end') {
+        const patch = JSON.stringify({ requests: record.requests ?? [], lastActiveAt: record.lastActiveAt });
+        if (this.sql(saveEnd).run(patch, ...bindingValues(expected)).changes > 0) return true;
+        return;
+      }
+      // 在同一条写语句里核对绑定，只替换本次负责的顶层字段，不用旧快照覆盖其他更新。
+      let data = 'data';
+      const values: string[] = [];
+      for (const field of saveFields(part)) {
+        const value = record[field];
+        if (value === undefined) {
+          data = `json_remove(${data},'$.${field}')`;
+        } else {
+          data = `json_set(${data},'$.${field}',json(?))`;
+          values.push(JSON.stringify(value));
+        }
+      }
+      const result = this.sql(`INSERT INTO sessions(id,data,version)
+        SELECT id,${data},version FROM sessions WHERE ${sameBinding}
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data`)
+        .run(...values, ...bindingValues(expected));
+      if (result.changes > 0) return true;
+      return;
+    }
     const result = this.sql('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
       .run(record.sessionId, JSON.stringify(record), randomUUID());
     if (result.changes > 0) return true;
@@ -395,6 +447,11 @@ export class Store {
   enqueue(s: string, item: EngineQueueItem) {
     this.sql('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
   }
+  enqueueBound(s: string, item: EngineQueueItem, expected: RecordData): boolean {
+    if (expected.ephemeral || s !== expected.sessionId) return false;
+    return this.sql(`INSERT INTO inputs(s,id,item) SELECT id,?,? FROM sessions WHERE ${sameBinding}`)
+      .run(item.messageId, JSON.stringify(item), ...bindingValues(expected)).changes > 0;
+  }
   updatePending(s: string, expected: EngineQueueItem, next: EngineQueueItem): boolean {
     if (expected.messageId !== next.messageId) return false;
     return this.sql('UPDATE inputs SET item=? WHERE s=? AND id=? AND item=?')
@@ -418,7 +475,7 @@ export class Store {
     });
   }
   end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number,
-      hostInterrupted = false, activitySaved = false) {
+      hostInterrupted = false, activitySaved = false, expected?: RecordData) {
     this.transaction(() => {
       const ended = this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
         .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
@@ -428,6 +485,9 @@ export class Store {
       }
       // 只有本轮在同一事务中已保存时间才能略过 JSON 改写。保留待答时仍需单独补时间。
       const updated = activitySaved ? this.bump(s)
+        : expected ? !expected.ephemeral && s === expected.sessionId
+          && this.sql(`UPDATE sessions SET version=?, data=json_set(data,'$.lastActiveAt',json(?)) WHERE ${sameBinding}`)
+            .run(randomUUID(), JSON.stringify(endedAt), ...bindingValues(expected)).changes > 0
         : this.sql("UPDATE sessions SET version=?, data=json_set(data,'$.lastActiveAt',json(?)) WHERE id=?")
           .run(randomUUID(), JSON.stringify(endedAt), s).changes > 0;
       if (!updated) throw fault('INTERNAL', '会话结束状态未写入');

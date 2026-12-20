@@ -91,6 +91,7 @@ export class Session implements EngineSession {
   private recoveryCheck?: () => boolean;
   private staleRecovery?: string;
   private recoveryConflictCommitted = false;
+  private writeConflict = false;
   private pendingStops = 0;
   private queuedWhileClosing = false;
   private leave?: (starting: boolean) => void;
@@ -214,7 +215,7 @@ export class Session implements EngineSession {
     return this.recoveryInvalidated && this.recoveryConflictCommitted && !this.recoveryCheck
       && !this.invalid && !this.engine.closing && !this.hostClosing && !this.stopping && !this.pendingStops
       && !this.queuedWhileClosing && !this.startup && !this.live && !this.leave && !this.pendingExit
-      && !this.busy && !this.failedStart && !this.steering.size && !this.persistDepth;
+      && (!this.busy || (this.writeConflict && !this.pending)) && !this.failedStart && !this.steering.size && !this.persistDepth;
   }
 
   private checkWritable() {
@@ -250,14 +251,86 @@ export class Session implements EngineSession {
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
   invalidate() { this.invalid = true; this.compaction.reset(); this.stream.finish(); }
 
+  // 核对和局部写回共用写锁。只有暂扣标记也已提交，才允许退出后的新句柄接管。
+  private writeBound(work: (saved: RecordData) => void, deferFailure = false, expected = this.record,
+      owner = expected, reject = false) {
+    this.checkWritable();
+    if (!this.persistent) {
+      work(expected);
+      return true;
+    }
+    const committed = this.transaction(() => {
+      const saved = this.store.get(this.sessionId);
+      if (!reject && saved && this.registry.isCurrent(this) && owner === this.record && !saved.ephemeral
+          && saved.sessionId === this.sessionId && saved.createdAt === expected.createdAt && saved.kind === expected.kind
+          && saved.cwd === expected.cwd && isDeepStrictEqual(saved.account, expected.account)) {
+        work(saved);
+        return;
+      }
+      this.staleRecovery = '会话绑定已变更，旧会话已停止写入。' + this.recoveryHint;
+      this.writeConflict = true;
+      if (saved && saved.createdAt === expected.createdAt && saved.kind === expected.kind) {
+        this.store.receipts.retainUnsent(this.sessionId, this.activeQueue,
+          JSON.stringify([accountKey(expected.account), expected.cwd]));
+      }
+    }, deferFailure);
+    if (this.writeConflict) {
+      this.recoveryConflictCommitted = committed;
+      if (!this.leave) this.releaseConflictedDelivery();
+      const live = this.live;
+      if (live && !this.stopping) {
+        // 不从同步驱动回调重入 close；返回或失败都不能代替真实 exit。
+        void Promise.resolve().then(() => {
+          if (this.live === live && !this.stopping) return live.close();
+        }).catch(() => this.registry.options.log?.('warn', '旧会话关闭失败'));
+      }
+      this.checkWritable();
+    }
+    return committed;
+  }
+
+  // 未入库的消息既不加入内存队列，也不能进入预留。即使随后切回原号也不重投。
+  private enqueueBound(item: EngineQueueItem) {
+    this.checkWritable();
+    if (!this.store.enqueueBound(this.sessionId, item, this.record)) {
+      this.writeBound(() => {}, false, this.record, this.record, true);
+    }
+  }
+
+  saveConfiguration(record: RecordData, apply: (saved: RecordData) => void) {
+    this.writeBound(saved => {
+      apply(saved);
+      if (this.store.save(saved) !== true && this.persistent) throw fault('INTERNAL', '配置保存失败');
+    }, false, record);
+  }
+
+  private releaseConflictedDelivery() {
+    // 只释放进程内占用，原输入、未决凭证和回合均留在库中，不合成回执或结束事件。
+    const pending = this.pending;
+    const claim = pending?.claim ?? this.failedStart?.claim;
+    if (claim) activeAttempts.delete(claim.attempt);
+    this.pending = undefined;
+    this.failedStart = undefined;
+    this.pendingExit = undefined;
+    if (pending) this.holdDelivery(pending);
+  }
+
   private rememberRequests(ending?: RecordData, hostClosing = this.hostClosing, requests = this.current.requests) {
-    // close 仍按契约关闭本实例的请求。宿主关闭时保留磁盘上的待答快照，冷启动时标 stale。
-    if (hostClosing && this.current.turn && this.record.requests?.length) return false;
-    const record = ending ?? this.record;
-    record.requests = ending && requests.length ? requests.filter(r => r.stale) : requests;
-    const saved = this.store.save(record) === true;
-    if (ending && this.persistent && !saved) throw fault('INTERNAL', '回合结束时会话未保存');
-    return saved;
+    // 宿主关闭时保留磁盘上的待答快照，冷启动时标 stale。
+    if (hostClosing && this.current.turn && this.record.requests?.length) return;
+    if (ending) {
+      ending.requests = requests.length ? requests.filter(r => r.stale) : requests;
+      if (!this.persistent) return;
+      this.checkWritable();
+      const current = this.registry.isCurrent(this);
+      if (!current || this.store.save(ending, this.record, 'requests') !== true) {
+        this.writeBound(() => {}, false, this.record, this.record, !current);
+        throw fault('INTERNAL', '回合结束时会话未保存');
+      }
+      return;
+    }
+    this.writeBound(row => { this.store.save({ ...row, requests }); });
+    this.record.requests = requests;
   }
 
   private closeRequests(reason: string, persist = true) {
@@ -645,6 +718,7 @@ export class Session implements EngineSession {
     this.publishPersisted(() => {
       let started = false;
       if (this.persistent) {
+        let missed = false;
         try {
           this.store.transaction(() => {
             // start 将替换 inflight；先在同一写事务内核实原回合和领取者。
@@ -655,7 +729,10 @@ export class Session implements EngineSession {
             }
             this.store.start(this.sessionId, turn, anchor);
             started = true;
-            if (next && this.store.save(next) !== true) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
+            if (next && this.store.save(next, this.record, 'requests') !== true) {
+              missed = true;
+              throw fault('INTERNAL', REQUEST_SAVE_ERROR);
+            }
             if (delivery) {
               // 续接提示在开轮提交时才登记，崩溃或拒收不会给原队列留下第二份提示。
               if (delivery.batch) this.store.enqueue(this.sessionId, delivery.item);
@@ -668,6 +745,8 @@ export class Session implements EngineSession {
             }
           });
         } catch (error) {
+          // 开轮已回滚；另起写事务区分 IGNORE 和换绑，不能把暂扣标记一起回滚。
+          if (missed) this.writeBound(() => {});
           if (!started || !delivery) throw error; // 首步失败仍允许驱动重报同一回执。
           this.failStart(delivery);
           return;
@@ -779,12 +858,33 @@ export class Session implements EngineSession {
     const next = { ...this.record, lastActiveAt: ts };
     // drain 等到自然结束时，不保留请求或中断标记。
     const hostClosing = (exitHostClosing ?? this.hostClosing) && data.outcome !== 'ok';
-    const committed = this.transaction(() => {
-      const saved = this.rememberRequests(next, hostClosing);
-      if (this.persistent) this.store.end(this.sessionId, turn, data, ts,
-        hostClosing && data.outcome === 'interrupted', saved);
-    }, exitHostClosing !== undefined && this.persistent);
-    if (!committed) return; // 已退出：保留当前回合，等显式启动或关闭时补存。
+    this.checkWritable();
+    const keep = hostClosing && !!this.record.requests?.length;
+    if (!keep) next.requests = this.current.requests.filter(r => r.stale);
+    if (this.persistent) {
+      const current = this.registry.isCurrent(this);
+      let verify = !current;
+      try {
+        this.transaction(() => {
+          if (!current) throw fault('SESSION_CLOSED', '会话已释放');
+          const saved = !keep && this.store.save(next, this.record, 'end') === true;
+          if (!keep && !saved) {
+            verify = true;
+            throw fault('INTERNAL', '回合结束时会话未保存');
+          }
+          // 保留待答时由 end 的补时间 UPDATE 核对绑定，失败后才需要复查。
+          verify = keep;
+          this.store.end(this.sessionId, turn, data, ts,
+            hostClosing && data.outcome === 'interrupted', saved, this.record);
+          verify = false;
+        });
+      } catch (error) {
+        // 外层已回滚，暂扣标记必须独立提交。普通存储故障仍按原退出路径补存。
+        if (verify) this.writeBound(() => {}, false, this.record, this.record, !current);
+        if (exitHostClosing !== undefined) return;
+        throw error;
+      }
+    }
     if (exitHostClosing === undefined) this.hostClosing = hostClosing;
     this.finishSteers();
     this.record.lastActiveAt = ts;
@@ -810,8 +910,11 @@ export class Session implements EngineSession {
     });
     if (!stale.length && !failed.closed.size) return true;
     try {
-      if (this.store.save({ ...this.record, requests }) !== true) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
-    } catch {
+      this.writeBound(row => {
+        if (this.store.save({ ...row, requests }) !== true) throw fault('INTERNAL', REQUEST_SAVE_ERROR);
+      });
+    } catch (error) {
+      if (this.writeConflict) throw error;
       this.stream.publish('status', { status: this.live ? 'idle' : 'exited',
         error: fault('INTERNAL', REQUEST_SAVE_ERROR).error });
       return false;
@@ -836,6 +939,7 @@ export class Session implements EngineSession {
     if (!this.leave) return;
     if (this.staleRecovery || (this.recoveryCheck && !this.live && !this.current.turn && !this.current.requests.length)) {
       // 未接管的驱动只归还占用，不能拿本地待答快照覆盖新记录。
+      if (this.writeConflict) this.releaseConflictedDelivery();
       this.releaseDriver();
       this.stream.publish('closed', { ...data, resumable: true });
       return;
@@ -855,6 +959,13 @@ export class Session implements EngineSession {
         this.startTurn({ turnId, messageIds, startedAt: Date.now(), startedBy: 'message' }, Date.now());
       } catch {
         // 首步写库失败也要走 failedStart 收口，释放账号占用。
+        if (this.writeConflict) {
+          this.releaseConflictedDelivery();
+          this.releaseDriver();
+          this.stream.publish('closed', { ...data, resumable: true });
+          this.checkWritable();
+          return;
+        }
         if (this.pending === delivery) this.failStart(delivery);
       }
     } else if (this.pending) {
@@ -884,7 +995,7 @@ export class Session implements EngineSession {
     try {
       this.rememberRequests(next, hostClosing, requests);
     } catch (error) {
-      if (!this.persistent) throw error;
+      if (!this.persistent || this.writeConflict) throw error;
       return false;
     }
     this.record.requests = next.requests;
@@ -947,6 +1058,7 @@ export class Session implements EngineSession {
   }
 
   private receive(event: DriverEvent, fromDriver = true) {
+    if (this.writeConflict && event.kind !== 'exit') return;
     if (fromDriver && this.failedStart && event.kind !== 'exit') {
       const failed = this.failedStart;
       if (event.kind === 'turn.end') failed.active = false;
@@ -977,8 +1089,8 @@ export class Session implements EngineSession {
     const id = this.sessionId;
     switch (event.kind) {
       case 'native':
+        this.writeBound(row => { this.store.save({ ...row, native: event.data }); });
         this.record.native = event.data;
-        this.store.save(this.record);
         return;
       case 'exit': return this.exit(event.data);
       case 'turn.start': return this.startTurn(event.data, ts);
@@ -1129,9 +1241,22 @@ export class Session implements EngineSession {
 
   start() { return this.startFor('normal'); }
 
-  private startFor(purpose: 'normal'): Promise<DriverSession>;
+  async startSwitch(previous: RecordData, next: RecordData) {
+    const change = { previous, committed: false };
+    this.record = next;
+    try {
+      await this.startFor('normal', true, change);
+    } catch (error) {
+      // 提交前只改过内存；提交后新驱动可能仍在运行，不能把旧账号写回。
+      if (!change.committed && this.record === next) this.record = previous;
+      throw error;
+    }
+  }
+
+  private startFor(purpose: 'normal', retain?: boolean, change?: { previous: RecordData; committed: boolean }): Promise<DriverSession>;
   private startFor(purpose: 'retry' | 'recovery', retain?: boolean): Promise<DriverSession | undefined>;
-  private async startFor(purpose: 'normal' | 'retry' | 'recovery', retain = true): Promise<DriverSession | undefined> {
+  private async startFor(purpose: 'normal' | 'retry' | 'recovery', retain = true,
+      change?: { previous: RecordData; committed: boolean }): Promise<DriverSession | undefined> {
     this.checkStart();
     if (!this.live) {
       this.finishExit();
@@ -1166,6 +1291,12 @@ export class Session implements EngineSession {
     }
     if (this.startup) throw fault('CONFLICT', '引擎正在启动');
     const guard = purpose === 'recovery' && this.persistent ? this.guardRecovery(r, retain) : undefined;
+    const source = change?.previous ?? r;
+    const expected = { ...source, account: { ...source.account } };
+    const target = { ...r.account };
+    let retryConflict: unknown;
+    // 换号前的回调不能落在旧账号上。只在接管后按序折叠，启动失败则丢弃。
+    let buffered: DriverEvent[] | undefined = change ? [] : undefined;
     this.recoveryCheck = guard;
     const generation = ++this.generation;
     const attempt = new StartAttempt();
@@ -1249,7 +1380,19 @@ export class Session implements EngineSession {
           kind: r.kind, resources, systemPrompt, native: r.native,
           unattended: !!r.unattended, ephemeral: !!r.ephemeral,
         }, emit);
-      }, guard ? event => this.receiveRecovery(event) : event => this.receive(event), {
+      }, guard ? event => this.receiveRecovery(event) : event => {
+        if (!buffered) return this.receive(event);
+        if (!change?.committed) {
+          if (event.kind === 'exit') return attempt.cancel(fault('ENGINE_UNAVAILABLE', '引擎启动时退出'));
+          if (buffered.length >= 256) return attempt.cancel(fault('INTERNAL', '启动事件过多'));
+        }
+        // 接管后到排空结束，exit 和同步重入也只能排在已有事件之后。
+        try { buffered.push(structuredClone(event)); }
+        catch {
+          if (!change?.committed) return attempt.cancel(fault('INTERNAL', '启动事件无法复制'));
+          buffered.push(event);
+        }
+      }, {
         isCurrent,
         holdFailedStops: true,
         commit: session => {
@@ -1260,14 +1403,46 @@ export class Session implements EngineSession {
               if (this.store.save(r) !== true) throw fault('INTERNAL', '恢复会话保存失败');
             });
           } else {
+            this.checkWritable();
+            const current = this.registry.isCurrent(this) && this.record === r && r.cwd === expected.cwd
+              && r.createdAt === expected.createdAt && r.kind === expected.kind && r.sessionId === expected.sessionId
+              && isDeepStrictEqual(r.account, target);
+            const next = session.native ? { ...r, native: session.native } : r;
+            const part = change ? 'switch' : session.native ? 'nativeStart' : 'start';
+            if (this.persistent && (!current || this.store.save(next, expected, part) !== true)) {
+              try {
+                this.writeBound(() => {}, false, expected, r, !current);
+              } catch (error) {
+                if (purpose === 'retry' && this.writeConflict && this.recoveryConflictCommitted
+                    && error instanceof EngineFault && error.code === 'SESSION_CLOSED') retryConflict = error;
+                throw error;
+              }
+              throw fault('INTERNAL', '启动会话保存失败');
+            }
+            if (change) change.committed = true;
             if (session.native) r.native = session.native;
-            this.store.save(r);
           }
           check();
           this.live = session;
         },
         onCleanupError,
       });
+      if (buffered) {
+        // 已接管，不能因单条回调失败跳过真实退出，也不能让 StartAttempt 再清理一次。
+        let failure: { error: unknown } | undefined;
+        try {
+          while (buffered.length && isCurrent()) {
+            const events: DriverEvent[] = buffered;
+            buffered = [];
+            for (const event of events) {
+              if (!isCurrent()) break;
+              try { this.receive(event); }
+              catch (error) { failure ??= { error }; }
+            }
+          }
+        } finally { buffered = undefined; }
+        if (failure) throw failure.error;
+      }
       if (this.staleRecovery) return;
       check();
       if (!this.current.turn) this.stream.publish('status', { status: 'idle' });
@@ -1277,7 +1452,14 @@ export class Session implements EngineSession {
       check();
       return live;
     } catch (e) {
-      if (isCurrent() && !this.live && this.leave) this.exit({ reason: 'crashed', error: asFault(e).error });
+      if (isCurrent() && !this.live && this.leave) {
+        if (change && !change.committed) {
+          // 未接管的新驱动不能替旧账号收尾。仍由 cleanupExited 确认真正归还。
+          this.releaseDriver();
+          this.stream.publish('closed', { reason: 'crashed', error: asFault(e).error, resumable: this.persistent });
+        } else this.exit({ reason: 'crashed', error: asFault(e).error });
+      }
+      if (retryConflict !== undefined && e === retryConflict) return;
       throw e;
     } finally {
       startup.startingRecovery = false;
@@ -1298,6 +1480,7 @@ export class Session implements EngineSession {
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
       replyTo?: string): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
+    this.checkWritable();
     const batch = recovery?.batch;
     const turnId = randomUUID();
     const origin = recovery?.origin;
@@ -1321,7 +1504,7 @@ export class Session implements EngineSession {
         if (this.recoverableHeld(item)) recoveryHead = item;
         else if (!this.deliverable(item)) throw fault('CONFLICT', '消息暂扣中');
       }
-      if (direct) store.enqueue(sessionId, item);
+      if (direct) this.enqueueBound(item);
       let claim: DeliveryClaim | false = false;
       try {
         claim = store.receipts.reserve(sessionId, turnId, batch ? [item, ...batch] : [item], 'prompt', { origin, binding, recoveryHead });
@@ -1339,9 +1522,11 @@ export class Session implements EngineSession {
     const unconfirmed = () => !delivery.accepted;
     try {
       await live.prompt({ turnId, messages });
+      this.checkWritable();
       if (this.pending === delivery) delivery.accepted = true;
       else if (unconfirmed()) throw fault('TRANSPORT_LOST', '消息尚未确认交付');
     } catch (e) {
+      this.checkWritable();
       if (this.pending === delivery) {
         const { claim } = delivery;
         if (!claim) this.pending = undefined;
@@ -1505,6 +1690,7 @@ export class Session implements EngineSession {
     const revision = this.heldRevision;
     // 冷开未决时只把后项原序入队，不为排队启动新一代驱动。
     const live = this.unknown.size && !this.failedStart ? this.live : await this.start();
+    this.checkWritable();
     // 仅在等待期间新增过暂扣时复查历史，普通提交仍只查一次 seen。
     if (this.compactHeld.hasProvisional(id) || (revision !== this.heldRevision
         && (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id)))) return { state: 'duplicate' };
@@ -1529,7 +1715,7 @@ export class Session implements EngineSession {
       }
     }
     const steerTurn = item.mode === 'steer' ? this.current.turn : undefined;
-    if (this.persistent) this.store.enqueue(this.sessionId, item);
+    if (this.persistent) this.enqueueBound(item);
     this.queue([...this.current.queue, item], false);
     // 暂扣后的消息不能借立即发送或插话越过。
     if (behindHeld) {
@@ -1538,6 +1724,7 @@ export class Session implements EngineSession {
     }
     if (item.mode === 'now') return this.urgent(item);
     if (item.mode === 'steer' && this.current.turn && live) {
+      this.checkWritable();
       supported(live.steer);
       const turnId = this.current.turn.turnId;
       const message = this.message(item);
@@ -1798,7 +1985,10 @@ export class Session implements EngineSession {
       if (this.failedStart && !this.live) this.saveFailedRequests();
       if (this.live) await this.live.close(o);
       else this.finishExit();
+      this.checkWritable();
+      if (this.live && this.persistent) this.writeBound(() => {});
       this.exit({ reason: 'closed' });
+      this.checkWritable();
       this.requireExitSaved();
       this.saveUnsavedSteers();
       this.confirmFailedStart();

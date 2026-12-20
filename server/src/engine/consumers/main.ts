@@ -425,21 +425,34 @@ export class MainSessions {
     return JSON.stringify([machine, id]);
   }
 
+  private invalidated(session: EngineSession) {
+    return session.machine === this.registry.machine && 'recoveryInvalidated' in session
+      && session.recoveryInvalidated === true;
+  }
+
   /** 轮询只读已有观察者，避免为尚未到期或仍忙的冷会话开订阅。 */
   peek(id: string, machine?: string) {
-    return this.active.get(this.key(id, machine));
+    const main = this.active.get(this.key(id, machine));
+    return main && !this.invalidated(main.session) ? main : undefined;
   }
 
   /** 页面 PATCH 可能只成功一部分，以会话的实际绑定为准，不为冷会话创建观察者。 */
   updated(info: EngineSessionInfo) {
-    const main = this.active.get(this.key(info.sessionId, info.account.machine));
-    if (main) main.binding.info = info;
+    const main = this.peek(info.sessionId, info.account.machine);
+    // 本机旧实例迟到的 PATCH 结果不能覆盖新绑定；同一实例内的换号仍以实际元数据为准。
+    if (main && (info.account.machine !== this.registry.machine || info.epoch === main.binding.info.epoch)) {
+      main.binding.info = info;
+    }
   }
 
   private attach(binding: Binding) {
     const key = this.key(binding.info.sessionId, binding.session.machine);
     const current = this.active.get(key);
-    if (current) {
+    // 等待账号校验或 info() 时，原绑定可能已经失效，不能把旧请求转交给新账号。
+    if (this.invalidated(binding.session)) {
+      throw fault('SESSION_CLOSED', '会话绑定已失效，请重新打开会话。若旧进程尚未确认退出，请稍后再试。');
+    }
+    if (current && !this.invalidated(current.session)) {
       // registry.session 可能返回同 id 的新句柄（如远端包装）；关闭它反而会停掉同一底层会话，
       // 因此复用当前句柄，只刷新会话元数据。
       current.binding.info = binding.info;
@@ -449,6 +462,8 @@ export class MainSessions {
     const local = binding.session.machine === this.registry.machine && binding.info.kind === 'chat';
     const main = new MainSession(binding, local && this.stops ? { ...options, stops: this.stops } : options);
     this.active.set(key, main);
+    // 先同步发布新实例，再只撤下旧实例的订阅，不按 key 异步删除。
+    if (current) void current.detach().catch((error) => options.onError?.(error));
     return main.start();
   }
 
