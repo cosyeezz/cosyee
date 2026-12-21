@@ -942,7 +942,9 @@ it('清计划在交给 StopStore 之前就移除旧压缩目标，不能依赖�
     if (action === 'cancel') actions.retryCancel('s');
     else expect(await actions.setStopOnReset('s', action)).toEqual(ok);
     expect(write).toHaveBeenCalledTimes(1);
-    expect(write.mock.calls[0]).toStrictEqual(['s', stops.get('s'), undefined, undefined, previous]);
+    expect(write.mock.calls[0]).toStrictEqual(['s', stops.get('s'), expect.any(Function), undefined, previous]);
+    // 本次写入已结束，旧校验函数不能继续授权。
+    expect(write.mock.calls[0][2]?.()).toBe(false);
     expect(write.mock.results[0].type).toBe('return');
     expect(write.mock.results[0].value).toBe(true);
     expect(write.mock.calls[0][1]).not.toHaveProperty('onResetCompact');
