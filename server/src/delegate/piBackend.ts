@@ -16,7 +16,12 @@ import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type Delegat
 import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
-import { isPiAuthError } from '../accounts/pi-status.js';
+import { ensurePiCustomCapabilities, isPiAuthError, readPiCapabilities } from '../accounts/pi-status.js';
+import {
+  effortToPiLevel, effortsForLevels, normalizePiLevel, normalizePiLevels, parsePiModelList,
+  parsePiThinkingLevels, piLevelToEffort,
+  type ParsePiModelOptions, type PiCapabilityMap, type PiThinkingLevel,
+} from './piLevels.js';
 import { BackendError, stripInheritedIdentity, taskIdentityEnv, type BackendCompactOptions, type BackendCompactResult, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { PI_NOT_LOGGED_IN, piSpawnSpec, resolvePiInfo, type PiInfo } from './pi.js';
 import { PiEventTranslator, type PiCompactionEnd } from './piEvents.js';
@@ -29,6 +34,7 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 
 export interface PiAccountRef {
   id: string;
+  generation?: number;
   /** PI_CODING_AGENT_DIR */
   dir: string;
   /** auth.json 里的提供方 id；运行时只用这个提供方的模型 */
@@ -47,8 +53,9 @@ export interface PiAccountSource {
   noteAuthError?(id: string, message: string): void;
   /** 运行成功（拿到过模型回复）：清除认证失败标记 */
   noteAuthOk?(id: string): void;
-  /** 账号执行中的任务数 +1，返回 -1 的释放函数 */
-  track?(id: string): () => void;
+  /** 持有到进程真实关闭。模型查询只占用目录，不计入执行任务数。 */
+  track?(id: string, generation?: number, purpose?: 'run' | 'models'): () => void;
+  captureAccount?(id: string): () => boolean;
 }
 
 const NO_ACCOUNTS: PiAccountSource = { active: () => null, accountFor: () => null, loggedIn: () => null };
@@ -58,32 +65,8 @@ export function piNotLoggedInMessage(account: PiAccountRef | null): string {
   return `Pi 账号「${account.label || account.provider}」未登录或凭据已失效：请在设置里重新登录该账号`;
 }
 
-/** Pi 的思考强度档（--thinking） */
-export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-export type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
-
-/** Pi 档 ↔ Cosyee 档：off = none，其余同名；Cosyee 的 ultra 落到 max */
-export function piLevelToEffort(l: PiThinkingLevel): DelegateEffort {
-  return l === 'off' ? 'none' : l;
-}
-
-export function effortToPiLevel(e: DelegateEffort): PiThinkingLevel {
-  if (e === 'none') return 'off';
-  if (e === 'ultra') return 'max';
-  return e;
-}
-
-/** 同 Pi 的 getSupportedThinkingLevels：不支持推理只有 off；map 里为 null 的档不支持；xhigh / max 要 map 里明确列出 */
-export function supportedPiLevels(m: { reasoning?: unknown; thinkingLevelMap?: unknown }): PiThinkingLevel[] {
-  if (m.reasoning !== true) return ['off'];
-  const map = isObj(m.thinkingLevelMap) ? m.thinkingLevelMap : {};
-  return PI_THINKING_LEVELS.filter((l) => {
-    const v = map[l];
-    if (v === null) return false;
-    if (l === 'xhigh' || l === 'max') return v !== undefined;
-    return true;
-  });
-}
+export { PI_THINKING_LEVELS, effortToPiLevel, piLevelToEffort, supportedPiLevels } from './piLevels.js';
+export type { PiThinkingLevel } from './piLevels.js';
 
 export interface PiModelInfo {
   id: string;
@@ -91,54 +74,64 @@ export interface PiModelInfo {
   provider: string;
   levels: PiThinkingLevel[];
   contextWindow: number | null;
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
 }
 
 /** get_available_models 的 data → 该提供方的模型 */
-export function parsePiModels(data: unknown, provider: string): PiModelInfo[] {
-  const list = isObj(data) && Array.isArray(data.models) ? data.models : [];
-  const out: PiModelInfo[] = [];
-  const seen = new Set<string>();
-  for (const m of list) {
-    if (!isObj(m) || typeof m.id !== 'string' || !m.id || m.provider !== provider || seen.has(m.id)) continue;
-    seen.add(m.id);
-    out.push({
-      id: m.id,
-      name: typeof m.name === 'string' && m.name ? m.name : m.id,
-      provider,
-      levels: supportedPiLevels(m),
-      contextWindow: typeof m.contextWindow === 'number' && m.contextWindow > 0 ? m.contextWindow : null,
-    });
-  }
-  return out;
+export function parsePiModels(
+  data: unknown,
+  provider: string,
+  capabilitiesOrOptions?: PiCapabilityMap | ParsePiModelOptions,
+  current?: { model: string; levels: readonly string[] } | null,
+): PiModelInfo[] {
+  const opts: ParsePiModelOptions = isObj(capabilitiesOrOptions)
+    && ('capabilities' in capabilitiesOrOptions || 'current' in capabilitiesOrOptions)
+    ? capabilitiesOrOptions as ParsePiModelOptions
+    : { capabilities: capabilitiesOrOptions as PiCapabilityMap | undefined, current };
+  return parsePiModelList(data, provider, opts);
 }
 
 /** 模型的可选强度（只有 off 时视为不支持选择强度） */
 function effortsOf(m: PiModelInfo): DelegateEffort[] {
-  if (m.levels.length <= 1) return [];
-  return m.levels.map(piLevelToEffort);
+  return effortsForLevels(m.levels);
 }
 
 export function toPiModelList(models: PiModelInfo[], current: { model: string; level: string | null } | null, at: number): DelegateModelList {
-  const out: DelegateModel[] = models.map((m) => ({ value: m.id, displayName: m.name, efforts: effortsOf(m) }));
+  const out: DelegateModel[] = models.map((m) => ({
+    value: m.id,
+    displayName: m.name,
+    efforts: effortsOf(m),
+    ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    ...(m.effortDescriptions ? { effortDescriptions: m.effortDescriptions } : {}),
+    ...(m.unsupportedEfforts?.length ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
+  }));
   let cur: DelegateModelList['current'] = null;
   if (current) {
     const m = models.find((x) => x.id === current.model);
-    const lvl = current.level && (PI_THINKING_LEVELS as readonly string[]).includes(current.level) ? (current.level as PiThinkingLevel) : null;
-    cur = { model: current.model, effort: m && lvl && effortsOf(m).length ? piLevelToEffort(lvl) : null };
+    const lvl = current.level ? normalizePiLevel(current.level) : null;
+    const levels = m ? normalizePiLevels(m.levels) : [];
+    const selectable = m ? effortsOf(m).length > 0 : false;
+    cur = { model: current.model, effort: m && lvl && selectable && levels.includes(lvl) ? piLevelToEffort(lvl) : null };
   }
   return { models: out, current: cur, at };
 }
 
 /** 想要的强度落到模型支持的最近一档；模型不支持选择强度返回 null（不传 --thinking） */
+const AUTO_FIT_UNSUPPORTED = new Set(['ultra', 'persistent']);
 export function fitPiLevel(m: PiModelInfo | undefined, want: DelegateEffort | null | undefined): PiThinkingLevel | null {
   if (!want) return null;
   const lvl = effortToPiLevel(want);
-  if (!m) return lvl;
-  if (m.levels.length <= 1) return null;
-  if (m.levels.includes(lvl)) return lvl;
+  if (!lvl) return null;
+  if (!m) return AUTO_FIT_UNSUPPORTED.has(String(want)) ? null : lvl;
+  const levels = normalizePiLevels(m.levels);
+  if (levels.includes(lvl)) return lvl;
+  if (AUTO_FIT_UNSUPPORTED.has(String(want))) return null;
+  if (!levels.some((l) => l !== 'off')) return null;
   const idx = (l: PiThinkingLevel) => DELEGATE_EFFORTS.indexOf(piLevelToEffort(l));
   const target = DELEGATE_EFFORTS.indexOf(want);
-  return m.levels.reduce((best, l) => (Math.abs(idx(l) - target) < Math.abs(idx(best) - target) ? l : best));
+  return levels.reduce((best, l) => (Math.abs(idx(l) - target) < Math.abs(idx(best) - target) ? l : best));
 }
 
 const READ_TOOLS = ['read', 'grep', 'find', 'ls'];
@@ -186,8 +179,22 @@ function writePromptFile(dir: string, sessionId: string, systemPrompt: string | 
 
 /** 会话的模型与强度：续聊时沿用（Pi 的会话文件也记了，这里再显式传一次，防止被账号默认模型盖掉） */
 interface SessionChoice {
+  account: PiExecution;
   model: string | null;
   level: PiThinkingLevel | null;
+}
+
+interface LiveSession {
+  proc: PiRpcProcess;
+  closing: boolean;
+}
+
+interface PiExecution extends PiAccountRef {
+  current(): boolean;
+}
+
+function sameAccount(a: PiAccountRef, b: PiAccountRef | null): boolean {
+  return !!b && a.id === b.id && a.dir === b.dir && a.provider === b.provider && a.generation === b.generation;
 }
 
 export interface PiBackendOptions {
@@ -224,11 +231,16 @@ export class PiBackend implements DelegateBackend {
   private readonly compactTimeoutMs: number;
   private readonly modelTtlMs: number;
   private readonly onChanged: (() => void) | undefined;
-  private readonly modelCache = new Map<string, { list: DelegateModelList; models: PiModelInfo[]; at: number }>();
-  private readonly modelInflight = new Map<string, Promise<{ list: DelegateModelList; models: PiModelInfo[] }>>();
+  private readonly modelCache = new Map<string, { account: PiExecution; list: DelegateModelList; models: PiModelInfo[]; at: number }>();
+  private readonly modelInflight = new Map<string, {
+    account: PiExecution;
+    ticket: symbol;
+    refresh: boolean;
+    promise: Promise<{ list: DelegateModelList; models: PiModelInfo[] }>;
+  }>();
   private readonly sessions = new Map<string, SessionChoice>();
   /** 会话 id → 还活着的 Pi 进程退出：同一会话不能有两个进程同时写记录 */
-  private readonly liveProcs = new Map<string, { exited: Promise<unknown>; proc: PiRpcProcess; at: number }>();
+  private readonly liveProcs = new Map<string, LiveSession>();
   private readonly live = new Set<PiRpcProcess>();
 
   constructor(o: PiBackendOptions = {}) {
@@ -259,7 +271,7 @@ export class PiBackend implements DelegateBackend {
   accountAvailability(accountId: string): SubagentAvailability {
     if (!this.info()) return { ok: false, reason: '未安装 Pi' };
     const acc = this.accounts.accountFor(accountId);
-    if (!acc) return { ok: false, reason: 'Pi 账号已移除' };
+    if (!acc || acc.id !== accountId) return { ok: false, reason: 'Pi 账号已移除' };
     if (this.accounts.loggedIn(acc.id) === false) return { ok: false, reason: 'Pi 账号未登录' };
     return { ok: true };
   }
@@ -279,15 +291,43 @@ export class PiBackend implements DelegateBackend {
     }
   }
 
-  private routeAccount(routeAccountId?: string): PiAccountRef {
+  private capture(ref: PiAccountRef): PiExecution {
+    const saved = { ...ref };
+    const check = this.accounts.captureAccount?.(saved.id);
+    const current = () => {
+      try {
+        return check ? check() : sameAccount(saved, this.accounts.accountFor(saved.id));
+      } catch { return false; }
+    };
+    if (check && !sameAccount(saved, this.accounts.accountFor(saved.id))) throw new Error('Pi 账号已失效');
+    return { ...saved, current };
+  }
+
+  private requireCurrent(account: PiExecution): void {
+    if (!account.current()) throw new Error('Pi 账号已失效，请重新选择');
+    if (this.accounts.loggedIn(account.id) !== true) throw new Error(piNotLoggedInMessage(account));
+  }
+
+  private noteAuthFailure(account: PiExecution, message: string): void {
+    if (!account.current()) return;
+    this.accounts.noteAuthError?.(account.id, message);
+    this.onChanged?.();
+  }
+
+  private cached(account: PiExecution) {
+    const hit = this.modelCache.get(account.id);
+    return hit && sameAccount(hit.account, account) && hit.account.current() ? hit : undefined;
+  }
+
+  private routeAccount(routeAccountId?: string): PiExecution {
     if (routeAccountId !== undefined) {
       const acc = this.accounts.accountFor(routeAccountId);
-      if (!acc) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
-      return acc;
+      if (!acc || acc.id !== routeAccountId) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
+      return this.capture(acc);
     }
     const acc = this.accounts.active();
     if (!acc) throw new Error(PI_NOT_LOGGED_IN);
-    return acc;
+    return this.capture(acc);
   }
 
   /** 升级 / 账号变化后：丢掉模型缓存 */
@@ -299,14 +339,25 @@ export class PiBackend implements DelegateBackend {
   /** 杀掉所有在跑的 pi 进程（服务退出 / 升级时） */
   dispose(): void {
     for (const p of this.live) p.dispose();
-    this.live.clear();
   }
 
   get processes(): number {
     return this.live.size;
   }
 
-  private spawnRpc(info: PiInfo, account: PiAccountRef, cwd: string, args: string[], onEvent?: (ev: Obj) => void, extraEnv?: Record<string, string>): PiRpcProcess {
+  // dispose 只发出结束请求。真正 close（或启动失败）前，其他连接也不能移除目录。
+  private finishProc(proc: PiRpcProcess | undefined, release?: () => void): void {
+    try { proc?.dispose(); }
+    finally {
+      if (release) {
+        if (proc?.alive) void proc.exited.then(release);
+        else release();
+      }
+    }
+  }
+
+  private spawnRpc(info: PiInfo, account: PiExecution, cwd: string, args: string[], onEvent?: (ev: Obj) => void, extraEnv?: Record<string, string>): PiRpcProcess {
+    this.requireCurrent(account);
     ensurePiAgentDir(account.dir);
     const spec = piSpawnSpec(info, args);
     const proc = new PiRpcProcess(
@@ -323,9 +374,10 @@ export class PiBackend implements DelegateBackend {
   private async waitPrevProc(sessionId: string): Promise<string | null> {
     const prevProc = this.liveProcs.get(sessionId);
     if (!prevProc) return null;
+    if (!prevProc.closing) return '这个会话仍在执行，请稍后再试';
     const waitExit = async (ms: number): Promise<void> => {
       let t: NodeJS.Timeout | null = null;
-      await Promise.race([prevProc.exited, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
+      await Promise.race([prevProc.proc.exited, new Promise<void>((r) => (t = setTimeout(r, ms)))]);
       if (t) clearTimeout(t);
     };
     await waitExit(10_000);
@@ -335,11 +387,7 @@ export class PiBackend implements DelegateBackend {
       await waitExit(3_000);
     }
     if (this.liveProcs.get(sessionId) === prevProc) {
-      // 杀了几分钟都不退：不再拦着（不然这个会话永远续不上），按已退出处理
-      if (this.now() - prevProc.at < 5 * 60_000) {
-        return '这个会话上一轮的 Pi 进程还没退出，请稍后再用 conversation_id 继续';
-      }
-      this.liveProcs.delete(sessionId);
+      return '这个会话上一轮的 Pi 进程还没退出，请稍后再用 conversation_id 继续';
     }
     return null;
   }
@@ -347,7 +395,7 @@ export class PiBackend implements DelegateBackend {
   /** 启动绑定到指定会话的 RPC 进程（run 与 compact 共用，避免参数漂移） */
   private startSessionProc(o: {
     info: PiInfo;
-    account: PiAccountRef;
+    account: PiExecution;
     cwd: string;
     sessionId: string;
     model: string | null;
@@ -355,7 +403,7 @@ export class PiBackend implements DelegateBackend {
     promptFile: string | null;
     onEvent: (ev: Obj) => void;
     extraEnv?: Record<string, string>;
-  }): { proc: PiRpcProcess; live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number } } {
+  }): LiveSession {
     const args = piRunArgs({
       dir: o.account.dir,
       sessionId: o.sessionId,
@@ -366,75 +414,114 @@ export class PiBackend implements DelegateBackend {
       offline: true,
     });
     // pi 启动时读 settings.json：起进程前按缓存的模型列表补写压缩设置（过期的缓存也用，不为此多起进程）
-    const known = this.modelCache.get(o.account.id)?.models;
+    const known = this.cached(o.account)?.models;
     if (known) ensurePiCompactionSettings(o.account.dir, known);
     const proc = this.spawnRpc(o.info, o.account, o.cwd, args, o.onEvent, o.extraEnv);
-    const live = { exited: proc.exited, proc, at: this.now() };
+    const live = { proc, closing: false };
     this.liveProcs.set(o.sessionId, live);
-    void live.exited.then(() => {
+    void proc.exited.then(() => {
       if (this.liveProcs.get(o.sessionId) === live) this.liveProcs.delete(o.sessionId);
     });
-    return { proc, live };
+    return live;
   }
 
-  private async loadModels(info: PiInfo, account: PiAccountRef, cwd: string): Promise<{ list: DelegateModelList; models: PiModelInfo[] }> {
+  private async loadModels(info: PiInfo, account: PiExecution, cwd: string, refresh?: boolean): Promise<{ list: DelegateModelList; models: PiModelInfo[] }> {
     const key = account.id;
     const inflight = this.modelInflight.get(key);
-    if (inflight) return inflight;
+    // 普通加载可与普通请求合并，但强刷不能复用普通加载的结果；同账号并发强刷共享同一个强刷任务。
+    this.requireCurrent(account);
+    if (inflight && sameAccount(inflight.account, account) && inflight.account.current()
+        && (!refresh || inflight.refresh)) return inflight.promise;
+    const ticket = Symbol();
+    const release = this.accounts.track?.(key, account.generation, 'models');
     const p = (async () => {
-      // 不加 --offline：让 Pi 顺便刷新它的在线模型目录（写进账号目录，之后离线运行也能用上新模型）
-      if (proxyPending()) await waitProxyReady();
-      const proc = this.spawnRpc(info, account, cwd, [
-        '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
-      ]);
+      let proc: PiRpcProcess | undefined;
       try {
-        const [models, state] = await Promise.all([proc.request('get_available_models', {}, 30_000), proc.request('get_state', {}, 30_000)]);
+        this.requireCurrent(account);
+        // 不加 --offline：让 Pi 顺便刷新它的在线模型目录（写进账号目录，之后离线运行也能用上新模型）
+        ensurePiAgentDir(account.dir);
+        if (refresh) await ensurePiCustomCapabilities(account.dir, true);
+        else await ensurePiCustomCapabilities(account.dir);
+        if (proxyPending()) {
+          this.requireCurrent(account);
+          await waitProxyReady();
+        }
+        proc = this.spawnRpc(info, account, cwd, [
+          '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
+        ]);
+        this.requireCurrent(account);
+        const [models, state] = await Promise.all([
+          proc.request('get_available_models', {}, 30_000),
+          proc.request('get_state', {}, 30_000),
+        ]);
+        this.requireCurrent(account);
         if (!models.success) throw new Error(models.error || '读取 Pi 模型列表失败');
-        const parsed = parsePiModels(models.data, account.provider);
+        const rawList = isObj(models.data) && Array.isArray(models.data.models) ? models.data.models : [];
         const st = state.success && isObj(state.data) ? state.data : {};
         const sm = isObj(st.model) ? st.model : null;
-        const curModel = sm && sm.provider === account.provider && typeof sm.id === 'string' ? sm.id : parsed[0]?.id ?? null;
+        const smMatch = sm && sm.provider === account.provider && typeof sm.id === 'string' ? sm.id : null;
+        const first = rawList.find((m) => isObj(m) && typeof m.id === 'string' && !!m.id && m.provider === account.provider);
+        const curModel = smMatch ?? (first && typeof first.id === 'string' ? first.id : null);
+        const capabilities = readPiCapabilities(account.dir);
+        // 当前模型档位在模型/状态返回后再问，旧版 Pi 不认该命令时短暂等待后退回元数据推导。
+        let rpcLevels: PiThinkingLevel[] | null = null;
+        try {
+          const levels = await proc.request('get_available_thinking_levels', {}, 500);
+          if (levels.success) rpcLevels = parsePiThinkingLevels(levels.data);
+        } catch { /* 旧版 Pi / 假进程没有该命令 */ }
+        this.requireCurrent(account);
+        const parsed = parsePiModels(models.data, account.provider, {
+          capabilities,
+          current: rpcLevels && curModel && (!sm || smMatch === curModel) ? { model: curModel, levels: rpcLevels } : null,
+        });
         const level = typeof st.thinkingLevel === 'string' ? st.thinkingLevel : null;
         if (!parsed.length) throw new Error('该账号的提供方没有可用模型');
         ensurePiCompactionSettings(account.dir, parsed);
         const list = toPiModelList(parsed, curModel ? { model: curModel, level } : null, this.now());
-        this.modelCache.set(key, { list, models: parsed, at: this.now() });
+        // 只有当前最新的加载（未被强刷/后续加载取代）才能写回缓存，旧结果不得覆盖新结果。
+        if (this.modelInflight.get(key)?.ticket === ticket) this.modelCache.set(key, { account, list, models: parsed, at: this.now() });
         return { list, models: parsed };
       } finally {
-        proc.dispose();
-        this.modelInflight.delete(key);
+        this.finishProc(proc, release);
       }
     })();
-    this.modelInflight.set(key, p);
-    return p;
+    this.modelInflight.set(key, { account, ticket, refresh: !!refresh, promise: p });
+    try { return await p; }
+    finally { if (this.modelInflight.get(key)?.promise === p) this.modelInflight.delete(key); }
   }
 
   async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
     const info = this.info();
     if (!info) throw new Error('没有安装 Pi');
     const account = this.routeAccount(o.accountId);
-    if (this.accounts.loggedIn(account.id) === false) throw new Error(piNotLoggedInMessage(account));
-    const hit = this.modelCache.get(account.id);
+    this.requireCurrent(account);
+    const hit = this.cached(account);
     if (hit && !o.refresh && this.now() - hit.at < this.modelTtlMs) return hit.list;
-    return (await this.loadModels(info, account, o.cwd)).list;
+    const result = await this.loadModels(info, account, o.cwd, o.refresh);
+    this.requireCurrent(account);
+    return result.list;
   }
 
   cachedModels(accountId?: string): DelegateModelList | null {
+    if (!this.modelCache.size || (accountId !== undefined && !this.modelCache.has(accountId))) return null;
     try {
       const account = this.routeAccount(accountId);
-      return this.modelCache.get(account.id)?.list ?? null;
+      this.requireCurrent(account);
+      return this.cached(account)?.list ?? null;
     } catch {
       return null;
     }
   }
 
-  private async ensureCachedModels(info: PiInfo, account: PiAccountRef, cwd: string): Promise<PiModelInfo[] | null> {
-    const hit = this.modelCache.get(account.id);
+  private async ensureCachedModels(info: PiInfo, account: PiExecution, cwd: string): Promise<PiModelInfo[] | null> {
+    this.requireCurrent(account);
+    const hit = this.cached(account);
     if (hit && this.now() - hit.at < this.modelTtlMs) return hit.models;
     try {
       return (await this.loadModels(info, account, cwd)).models;
     } catch {
-      return hit?.models ?? null;
+      this.requireCurrent(account);
+      return this.cached(account)?.models ?? null;
     }
   }
 
@@ -442,11 +529,17 @@ export class PiBackend implements DelegateBackend {
     const info = this.info();
     if (!info) throw new Error('没有安装 Pi');
     const resume = o.sessionId !== undefined;
-    let account: PiAccountRef;
-    if (o.accountId !== undefined) {
-      const acc = this.accounts.accountFor(o.accountId);
-      if (!acc) throw new Error('创建这个委派会话的账号已移除，请新建委派');
-      account = acc;
+    const bound = o.sessionId === undefined ? undefined : this.sessions.get(o.sessionId);
+    // 续聊服从原会话绑定，路线只决定新会话。显式账号失效不能改用路线或默认账号。
+    const id = o.accountId !== undefined ? o.accountId : bound?.account.id;
+    let account: PiExecution;
+    if (id !== undefined) {
+      if (bound && bound.account.id !== id) throw new Error('Pi 会话账号已变化，请新建委派');
+      const acc = this.accounts.accountFor(id);
+      if (!acc || acc.id !== id) throw new Error('创建这个委派会话的账号已移除，请新建委派');
+      if (!resume && o.routeAccountId !== undefined && o.routeAccountId !== id) throw new Error('Pi 账号选择冲突');
+      if (bound && (!sameAccount(bound.account, acc) || !bound.account.current())) throw new Error('Pi 会话账号已变化，请新建委派');
+      account = this.capture(acc);
     } else {
       account = this.routeAccount(o.routeAccountId);
     }
@@ -459,36 +552,27 @@ export class PiBackend implements DelegateBackend {
     if (busy) throw new BackendError(busy, sessionId, account.id);
     if (o.signal.aborted) throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
 
-    let choice = this.sessions.get(sessionId);
+    this.requireCurrent(account);
+    let choice = bound;
     if (!choice) {
       let model: string | null = null;
       let level: PiThinkingLevel | null = null;
       if (!resume) {
         const models = await this.ensureCachedModels(info, account, o.cwd);
+        this.requireCurrent(account);
+        if (o.signal.aborted) throw new BackendError('已取消', undefined, account.id);
         const requested = o.defaults?.model ?? null;
         const found = requested && models ? models.find((m) => m.id === requested) : undefined;
         // 配置的模型不在这个账号的提供方下时，用提供方默认模型（不传 --model）
         if (requested && (!models || found)) model = requested;
         // 没配 / 配的不在这个提供方：用账号当前模型（Pi 设置里的），再不行用提供方第一个模型，保证模型属于这个账号的提供方
-        const fallback = models && !found ? (models.find((m) => m.id === this.modelCache.get(account.id)?.list.current?.model) ?? models[0]) : undefined;
+        const currentModel = models && !found ? this.cached(account)?.list.current?.model : undefined;
+        const fallback = models && !found ? (models.find((m) => m.id === currentModel) ?? models[0]) : undefined;
         if (!model && fallback) model = fallback.id;
         const target = found ?? fallback;
         level = fitPiLevel(target, o.defaults?.effort ?? o.effort ?? null);
       }
-      choice = { model, level };
-      this.sessions.set(sessionId, choice);
-    }
-
-    let promptFile: string | null = null;
-    try {
-      ensurePiAgentDir(account.dir);
-      // 续聊带了最新系统提示词时重写提示文件，使全局注入变更等立即生效；未传系统提示词时沿用已有文件
-      promptFile =
-        resume && o.systemPrompt === undefined && fs.existsSync(promptFileOf(account.dir, sessionId))
-          ? promptFileOf(account.dir, sessionId)
-          : writePromptFile(account.dir, sessionId, o.systemPrompt);
-    } catch {
-      promptFile = null;
+      choice = { account, model, level };
     }
 
     const translator = new PiEventTranslator();
@@ -522,16 +606,28 @@ export class PiBackend implements DelegateBackend {
       if (translator.settled) settle?.();
     };
 
-    const release = this.accounts.track?.(account.id) ?? (() => {});
-    if (o.signal.aborted) {
-      release();
-      throw new BackendError('已取消', resume ? sessionId : undefined, account.id);
-    }
+    let release: (() => void) | undefined;
     let proc: PiRpcProcess;
-    let live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number };
+    let live: LiveSession;
     try {
       if (proxyPending()) await waitProxyReady();
-      ({ proc, live } = this.startSessionProc({
+      this.requireCurrent(account);
+      release = this.accounts.track?.(account.id, account.generation, 'run');
+      if (o.signal.aborted) throw new Error('已取消');
+      this.requireCurrent(account);
+      if (this.liveProcs.has(sessionId)) throw new Error('这个会话仍在执行，请稍后再试');
+      let promptFile: string | null = null;
+      try {
+        ensurePiAgentDir(account.dir);
+        // 续聊带了最新系统提示词时重写提示文件，使全局注入变更等立即生效；未传系统提示词时沿用已有文件
+        promptFile =
+          resume && o.systemPrompt === undefined && fs.existsSync(promptFileOf(account.dir, sessionId))
+            ? promptFileOf(account.dir, sessionId)
+            : writePromptFile(account.dir, sessionId, o.systemPrompt);
+      } catch {
+        promptFile = null;
+      }
+      live = this.startSessionProc({
         info,
         account,
         cwd: o.cwd,
@@ -541,9 +637,10 @@ export class PiBackend implements DelegateBackend {
         promptFile,
         onEvent,
         extraEnv: { ...taskIdentityEnv(o), ...browserCallerEnv(o.taskId) },
-      }));
+      });
+      proc = live.proc;
     } catch (e) {
-      release();
+      release?.();
       throw new BackendError(`无法启动 Pi：${e instanceof Error ? e.message : String(e)}`, resume ? sessionId : undefined, account.id);
     }
     if (proc.pid) {
@@ -585,7 +682,9 @@ export class PiBackend implements DelegateBackend {
     aborters.add(forceStop);
     o.signal.addEventListener('abort', onEarlyAbort, { once: true });
     try {
+      this.requireCurrent(account);
       const st = await Promise.race([proc.request('get_state', {}, 30_000), earlyAbort]);
+      this.requireCurrent(account);
       o.signal.removeEventListener('abort', onEarlyAbort);
       if (st.success && isObj(st.data)) {
         const sm = isObj(st.data.model) ? st.data.model : null;
@@ -599,6 +698,8 @@ export class PiBackend implements DelegateBackend {
           } catch { /* ignore */ }
         }
       }
+      this.requireCurrent(account);
+      this.sessions.set(sessionId, choice);
       reported = true;
       try {
         o.onSession?.(sessionId, account.id);
@@ -606,12 +707,12 @@ export class PiBackend implements DelegateBackend {
       if (o.signal.aborted) throw new BackendError('已取消', sessionId, account.id);
       o.signal.addEventListener('abort', onAbort, { once: true });
 
+      this.requireCurrent(account);
       const res = await proc.request('prompt', { message: o.prompt }, 60_000);
       if (!res.success) {
         const msg = res.error || 'Pi 拒绝了请求';
         if (isPiAuthError(msg)) {
-          this.accounts.noteAuthError?.(account.id, msg);
-          this.onChanged?.();
+          this.noteAuthFailure(account, msg);
           throw new BackendError(piNotLoggedInMessage(account), sessionId, account.id);
         }
         throw new BackendError(`Pi：${msg}`, sessionId, account.id);
@@ -654,8 +755,7 @@ export class PiBackend implements DelegateBackend {
         const seen = translator.response().trim();
         const replyIsError = translator.toolCalls === 0 && (!seen || seen === msg.trim());
         if (isPiAuthError(msg)) {
-          this.accounts.noteAuthError?.(account.id, msg);
-          this.onChanged?.();
+          this.noteAuthFailure(account, msg);
           throw new BackendError(`${piNotLoggedInMessage(account)}（${msg.slice(0, 200)}）`, sessionId, account.id, { replyIsError });
         }
         throw new BackendError(`Pi：${msg.slice(0, 500)}`, sessionId, account.id, { replyIsError });
@@ -664,13 +764,12 @@ export class PiBackend implements DelegateBackend {
         // 一条助手消息都没有、只有重试报错：是请求一直失败，不是空回答
         const msg = translator.lastRetryError;
         if (isPiAuthError(msg)) {
-          this.accounts.noteAuthError?.(account.id, msg);
-          this.onChanged?.();
+          this.noteAuthFailure(account, msg);
           throw new BackendError(`${piNotLoggedInMessage(account)}（${msg.slice(0, 200)}）`, sessionId, account.id, { replyIsError: true });
         }
         throw new BackendError(`Pi：${msg.slice(0, 500)}`, sessionId, account.id, { replyIsError: true });
       }
-      if (last) this.accounts.noteAuthOk?.(account.id);
+      if (last && account.current()) this.accounts.noteAuthOk?.(account.id);
       return {
         stopReason: last?.stopReason === 'length' ? 'max_tokens' : 'end_turn',
         response: translator.response(),
@@ -686,8 +785,7 @@ export class PiBackend implements DelegateBackend {
       throw new BackendError(e instanceof Error ? e.message : String(e), sid, account.id);
     } finally {
       finished = true;
-      // 从这一刻（要杀它了）开始算「迟迟不退」的时间
-      live.at = this.now();
+      live.closing = true;
       o.signal.removeEventListener('abort', onEarlyAbort);
       o.signal.removeEventListener('abort', onAbort);
       const set = this.activeAborters.get(account.id);
@@ -696,9 +794,8 @@ export class PiBackend implements DelegateBackend {
         if (set.size === 0) this.activeAborters.delete(account.id);
       }
       if (abortTimer) clearTimeout(abortTimer);
-      if (idleJob) scheduler.unregister(idleJob);
-      proc.dispose();
-      release();
+      try { if (idleJob) scheduler.unregister(idleJob); }
+      finally { this.finishProc(proc, release); }
     }
   }
 
@@ -706,8 +803,16 @@ export class PiBackend implements DelegateBackend {
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
     const info = this.info();
     if (!info) return { ok: false, detail: '没有安装 Pi' };
-    const account = this.accounts.accountFor(o.accountId);
-    if (!account) return { ok: false, detail: '创建这个委派会话的账号已移除' };
+    const choice = this.sessions.get(o.sessionId);
+    if (choice && choice.account.id !== o.accountId) return { ok: false, detail: 'Pi 会话账号已变化，请新建委派' };
+    const ref = this.accounts.accountFor(o.accountId);
+    if (!ref || ref.id !== o.accountId) return { ok: false, detail: '创建这个委派会话的账号已移除' };
+    if (choice && (!sameAccount(choice.account, ref) || !choice.account.current())) {
+      return { ok: false, detail: 'Pi 会话账号已变化，请新建委派' };
+    }
+    let account: PiExecution;
+    try { account = this.capture(ref); }
+    catch { return { ok: false, detail: 'Pi 账号已失效' }; }
     if (!SESSION_ID.test(o.sessionId)) return { ok: false, detail: '委派会话 id 无效' };
     if (this.accounts.loggedIn(account.id) === false) return { ok: false, detail: piNotLoggedInMessage(account) };
     if (o.signal.aborted) return { ok: false, detail: '已取消' };
@@ -716,9 +821,7 @@ export class PiBackend implements DelegateBackend {
     if (busy) return { ok: false, detail: busy };
     if (o.signal.aborted) return { ok: false, detail: '已取消' };
 
-    const choice = this.sessions.get(o.sessionId);
-    const pf = promptFileOf(account.dir, o.sessionId);
-    const promptFile = fs.existsSync(pf) ? pf : null;
+    if (!account.current()) return { ok: false, detail: 'Pi 账号已失效' };
 
     const translator = new PiEventTranslator();
     const usage = new PiUsageAdapter({ sessionId: o.sessionId, model: choice?.model });
@@ -758,16 +861,19 @@ export class PiBackend implements DelegateBackend {
       }
     };
 
-    const release = this.accounts.track?.(account.id) ?? (() => {});
-    if (o.signal.aborted) {
-      release();
-      return { ok: false, detail: '已取消' };
-    }
+    let release: (() => void) | undefined;
     let proc: PiRpcProcess;
-    let live: { exited: Promise<unknown>; proc: PiRpcProcess; at: number };
+    let live: LiveSession;
     try {
       if (proxyPending()) await waitProxyReady();
-      ({ proc, live } = this.startSessionProc({
+      this.requireCurrent(account);
+      release = this.accounts.track?.(account.id, account.generation, 'run');
+      if (o.signal.aborted) throw new Error('已取消');
+      this.requireCurrent(account);
+      if (this.liveProcs.has(o.sessionId)) throw new Error('这个会话仍在执行，请稍后再试');
+      const pf = promptFileOf(account.dir, o.sessionId);
+      const promptFile = fs.existsSync(pf) ? pf : null;
+      live = this.startSessionProc({
         info,
         account,
         cwd: o.cwd,
@@ -776,9 +882,10 @@ export class PiBackend implements DelegateBackend {
         level: choice?.level ?? null,
         promptFile,
         onEvent,
-      }));
+      });
+      proc = live.proc;
     } catch (e) {
-      release();
+      release?.();
       return { ok: false, detail: `无法启动 Pi：${e instanceof Error ? e.message : String(e)}` };
     }
 
@@ -808,6 +915,7 @@ export class PiBackend implements DelegateBackend {
       : new Promise<never>(() => {});
 
     try {
+      this.requireCurrent(account);
       // 先取一次会话状态，拿到模型与上下文窗口供用量上报使用
       const st = await Promise.race([
         proc.request('get_state', {}, 30_000).catch(() => null),
@@ -825,6 +933,7 @@ export class PiBackend implements DelegateBackend {
       }
 
       const compactParams: Obj = o.instructions ? { customInstructions: o.instructions } : {};
+      this.requireCurrent(account);
       const compactFail = proc.request('compact', compactParams, 0).then(
         (res) => {
           if (!res.success) return { t: 'rpc_error' as const, error: res.error || 'Pi 拒绝了压缩请求' };
@@ -858,8 +967,7 @@ export class PiBackend implements DelegateBackend {
       }
       if (which.t === 'rpc_error') {
         if (isPiAuthError(which.error)) {
-          this.accounts.noteAuthError?.(account.id, which.error);
-          this.onChanged?.();
+          this.noteAuthFailure(account, which.error);
         }
         return { ok: false, detail: which.error };
       }
@@ -869,8 +977,7 @@ export class PiBackend implements DelegateBackend {
       }
       if (end.errorMessage) {
         if (isPiAuthError(end.errorMessage)) {
-          this.accounts.noteAuthError?.(account.id, end.errorMessage);
-          this.onChanged?.();
+          this.noteAuthFailure(account, end.errorMessage);
         }
         return { ok: false, detail: end.errorMessage };
       }
@@ -884,11 +991,10 @@ export class PiBackend implements DelegateBackend {
       return { ok: false, detail: e instanceof Error ? e.message : String(e) };
     } finally {
       finished = true;
-      live.at = this.now();
+      live.closing = true;
       o.signal.removeEventListener('abort', onAbort);
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      proc.dispose();
-      release();
+      this.finishProc(proc, release);
     }
   }
 }

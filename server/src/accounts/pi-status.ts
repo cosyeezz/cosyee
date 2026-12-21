@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS, type PiLoginMethod } from '@cosyee/shared';
+import { piAiProvidersDir, resolvePiInfo } from '../delegate/pi.js';
+import { pathKey } from '../paths.js';
 
 export type PiCredential =
   | { type: 'oauth'; access: string | null; refresh: string | null; expires: number | null; accountId: string | null; email: string | null }
@@ -140,6 +142,7 @@ export interface PiCustomModel {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
+  thinkingLevelMap?: Record<string, string | null>;
 }
 
 /** 规范化自定义接口地址：去掉首尾空白与结尾的 /；必须是 http(s)；不合法返回 null */
@@ -178,24 +181,50 @@ export function parseModelsResponse(body: unknown): string[] {
 /**
  * 自定义 OpenAI 兼容接口写进 models.json（Pi 的自定义提供方）。Key 不放这里，放 auth.json（api_key）。
  * 没有上下文窗口信息时按 128k 记，输出上限 16k；价格未知记 0（账本按价格表算）。
+ * 按 id 合并已有模型条目：同 id 未给出的字段（以及其它 Pi 字段）保留，列表顺序按传入顺序。
  */
 export function writeCustomModels(dir: string, baseUrl: string, models: readonly PiCustomModel[]): void {
   const file = modelsFile(dir);
   const cur = readObject(file) ?? {};
   const providers = (cur.providers && typeof cur.providers === 'object' && !Array.isArray(cur.providers) ? cur.providers : {}) as Record<string, unknown>;
-  providers[PI_CUSTOM_PROVIDER] = {
-    name: hostOf(baseUrl) ?? 'Custom',
-    api: 'openai-completions',
-    baseUrl,
-    models: models.map((m) => ({
-      id: m.id,
-      name: m.name ?? m.id,
+  const prev = providers[PI_CUSTOM_PROVIDER] && typeof providers[PI_CUSTOM_PROVIDER] === 'object' && !Array.isArray(providers[PI_CUSTOM_PROVIDER])
+    ? (providers[PI_CUSTOM_PROVIDER] as Record<string, unknown>)
+    : null;
+  const prevModels = prev && Array.isArray(prev.models) ? prev.models : [];
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const m of prevModels) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const id = cleanModelId((m as Record<string, unknown>).id);
+    if (id && !byId.has(id)) byId.set(id, m as Record<string, unknown>);
+  }
+  const nextModels = models.map((m) => {
+    const id = cleanModelId(m.id) ?? m.id;
+    const old = byId.get(id);
+    const entry: Record<string, unknown> = old ? { ...old } : {
+      id,
+      name: m.name ?? id,
       contextWindow: m.contextWindow ?? 128_000,
       maxTokens: m.maxTokens ?? 16_384,
       reasoning: m.reasoning ?? false,
       input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    })),
+    };
+    if (m.name !== undefined) entry.name = m.name;
+    if (m.contextWindow !== undefined) entry.contextWindow = m.contextWindow;
+    if (m.maxTokens !== undefined) entry.maxTokens = m.maxTokens;
+    if (m.reasoning !== undefined) {
+      entry.reasoning = m.reasoning;
+      if (!m.reasoning && m.thinkingLevelMap === undefined) delete entry.thinkingLevelMap;
+    }
+    if (m.thinkingLevelMap !== undefined) entry.thinkingLevelMap = m.thinkingLevelMap;
+    return entry;
+  });
+  providers[PI_CUSTOM_PROVIDER] = {
+    ...(prev ?? {}),
+    name: prev && typeof prev.name === 'string' && prev.name ? prev.name : hostOf(baseUrl) ?? 'Custom',
+    api: prev && typeof prev.api === 'string' && prev.api ? prev.api : 'openai-completions',
+    baseUrl,
+    models: nextModels,
   };
   cur.providers = providers;
   writePrivateJson(file, cur);
@@ -211,6 +240,878 @@ export function readCustomModels(dir: string): { baseUrl: string; models: string
   if (!baseUrl) return null;
   const models = Array.isArray(o.models) ? parseModelIds(o.models.map((m) => (m && typeof m === 'object' ? String((m as Record<string, unknown>).id ?? '') : ''))) : [];
   return { baseUrl, models };
+}
+
+// ───────────── 自定义接口模型能力（reasoning levels） ─────────────
+// 上游 /models?client_version=1 的响应与 Pi 原生 thinkingLevelMap 的交集映射。
+// 能力声明（含描述、默认档）另存账号目录 pi-capabilities.json；models.json 只更新 reasoning / thinkingLevelMap。
+export interface PiCapabilities {
+  levels: string[];
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+}
+
+/** 自定义接口模型范围的来源：普通自动读全量 / 指定列表 */
+export type PiCustomRange = 'auto' | 'specified';
+
+export interface PiCatalogModel extends PiCapabilities {
+  id: string;
+  /** false = 旧 /models 的 data[].id 列表，没有能力声明；合并时保留旧能力 */
+  declared?: boolean;
+}
+
+export const PI_CAPABILITIES_FILE = 'pi-capabilities.json';
+export const PI_MODELS_BACKUP_FILE = 'models.json.bak';
+export const PI_CAPABILITIES_TTL_MS = 15 * 60_000;
+export const PI_CAPABILITIES_FAILURE_TTL_MS = 60_000;
+const CAPABILITY_MAX_MODELS = 50;
+const CAPABILITY_MAX_LEVELS = 64;
+const CAPABILITY_LEVEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CAPABILITY_DESC_MAX = 300;
+const PI_FETCH_BODY_MAX = 4 * 1024 * 1024;
+const PI_FETCH_TIMEOUT_MS = 15_000;
+const NATIVE_LEVELS_FALLBACK = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+// Pi 的 getSupportedThinkingLevels：xhigh / max 是 opt-in，缺失时省略即隐藏；其余隐式档缺失必须写 null
+const OPT_IN_THINKING_LEVELS = new Set(['xhigh', 'max']);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function cleanModelId(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (!s || s.length > 200 || /[\x00-\x1f\x7f]/.test(s)) return null;
+  return s;
+}
+
+function cleanEffort(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return CAPABILITY_LEVEL_RE.test(s) ? s : null;
+}
+
+function cleanDescription(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim();
+  return s ? s.slice(0, CAPABILITY_DESC_MAX) : null;
+}
+
+function parseReasoningLevels(raw: unknown): { levels: string[]; descriptions: Record<string, string> } {
+  const levels: string[] = [];
+  const descriptions: Record<string, string> = {};
+  const seen = new Set<string>();
+  const list = typeof raw === 'string' ? [raw] : raw;
+  if (!Array.isArray(list)) return { levels, descriptions };
+  for (const item of list) {
+    if (levels.length >= CAPABILITY_MAX_LEVELS) break;
+    let effort: string | null = null;
+    let desc: string | null = null;
+    if (typeof item === 'string') effort = cleanEffort(item);
+    else if (isRecord(item)) {
+      effort = cleanEffort(item.effort);
+      desc = cleanDescription(item.description);
+    }
+    if (!effort) continue;
+    const key = effort.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    levels.push(effort);
+    if (desc) descriptions[effort] = desc;
+  }
+  return { levels, descriptions };
+}
+
+function parseCapabilityRecord(raw: unknown): PiCapabilities | null {
+  if (!isRecord(raw)) return null;
+  const levels: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw.levels)) {
+    for (const item of raw.levels) {
+      if (levels.length >= CAPABILITY_MAX_LEVELS) break;
+      const effort = cleanEffort(item);
+      if (!effort) continue;
+      const key = effort.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      levels.push(effort);
+    }
+  }
+  const out: PiCapabilities = { levels };
+  const def = cleanEffort(raw.defaultEffort);
+  if (def) out.defaultEffort = def;
+  if (isRecord(raw.effortDescriptions)) {
+    const descs: Record<string, string> = {};
+    let n = 0;
+    for (const [k, v] of Object.entries(raw.effortDescriptions)) {
+      if (n >= CAPABILITY_MAX_LEVELS) break;
+      const effort = cleanEffort(k);
+      const desc = cleanDescription(v);
+      if (!effort || !desc || effort in descs) continue;
+      descs[effort] = desc;
+      n++;
+    }
+    if (n) out.effortDescriptions = descs;
+  }
+  return out;
+}
+
+function cloneCapability(cap: PiCapabilities): PiCapabilities {
+  const out: PiCapabilities = { levels: [...cap.levels] };
+  if (cap.defaultEffort) out.defaultEffort = cap.defaultEffort;
+  if (cap.effortDescriptions && Object.keys(cap.effortDescriptions).length) out.effortDescriptions = { ...cap.effortDescriptions };
+  return out;
+}
+
+function capabilityFromCatalog(m: PiCatalogModel): PiCapabilities {
+  return cloneCapability({
+    levels: m.levels,
+    ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    ...(m.effortDescriptions ? { effortDescriptions: m.effortDescriptions } : {}),
+  });
+}
+
+/** 解析 /models?client_version=1 的 {models:[{slug,supported_reasoning_levels,default_reasoning_level}]}；兼容旧 {data:[{id}]} */
+export function parsePiModelCatalog(body: unknown): PiCatalogModel[] {
+  if (!isRecord(body)) return [];
+  if (Array.isArray(body.models)) {
+    const out: PiCatalogModel[] = [];
+    const seen = new Set<string>();
+    for (const item of body.models) {
+      if (out.length >= CAPABILITY_MAX_MODELS) break;
+      if (!isRecord(item)) continue;
+      const id = cleanModelId(item.slug);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const { levels, descriptions } = parseReasoningLevels(item.supported_reasoning_levels);
+      const cap: PiCatalogModel = { id, levels, declared: true };
+      const def = cleanEffort(item.default_reasoning_level);
+      if (def) cap.defaultEffort = def;
+      if (Object.keys(descriptions).length) cap.effortDescriptions = descriptions;
+      out.push(cap);
+    }
+    return out;
+  }
+  if (Array.isArray(body.data)) {
+    const ids = parseModelIds(body.data.map((m) => (isRecord(m) && typeof m.id === 'string' ? m.id : '')));
+    return ids.map((id) => ({ id, levels: [], declared: false }));
+  }
+  return [];
+}
+
+/** 解析普通 /models 的全量模型 id（{data:[{id}]}、{models:[{id|slug}]} 或数组） */
+export function parsePiModelsListResponse(body: unknown): string[] {
+  const list = Array.isArray(body)
+    ? body
+    : isRecord(body)
+      ? Array.isArray(body.data)
+        ? body.data
+        : Array.isArray(body.models)
+          ? body.models
+          : []
+      : [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (out.length >= CAPABILITY_MAX_MODELS) break;
+    let raw: unknown = item;
+    if (isRecord(item)) raw = item.id ?? item.slug;
+    const id = cleanModelId(raw);
+    if (!id || out.includes(id)) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+/** 归一测试注入的 fetchModels 返回值：string[]（旧）、原始 models 数组、或已解析的 PiCatalogModel[] */
+export function normalizePiFetchResult(raw: unknown): PiCatalogModel[] {
+  if (Array.isArray(raw)) {
+    if (!raw.length) return [];
+    if (raw.every((x) => typeof x === 'string')) {
+      return parseModelIds(raw).map((id) => ({ id, levels: [], declared: false }));
+    }
+    const looksRaw = raw.some((x) => isRecord(x) && (typeof x.slug === 'string' || 'supported_reasoning_levels' in x || 'default_reasoning_level' in x));
+    if (looksRaw) {
+      return parsePiModelCatalog({
+        models: raw.map((x) => (isRecord(x) && typeof x.slug !== 'string' && typeof x.id === 'string' ? { ...x, slug: x.id } : x)),
+      });
+    }
+    const out: PiCatalogModel[] = [];
+    const seen = new Set<string>();
+    for (const item of raw) {
+      if (out.length >= CAPABILITY_MAX_MODELS) break;
+      if (!isRecord(item)) continue;
+      const id = cleanModelId(item.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const hasCap = Array.isArray(item.levels) || typeof item.defaultEffort === 'string' || isRecord(item.effortDescriptions);
+      const cap = parseCapabilityRecord(item) ?? { levels: [] };
+      out.push({ id, ...cap, declared: hasCap ? item.declared !== false : false });
+    }
+    return out;
+  }
+  if (isRecord(raw)) return parsePiModelCatalog(raw);
+  return [];
+}
+
+const nativeLevelsCache = new Map<string, string[]>();
+
+function parseJsArrayDecl(text: string, name: string, arrays: Map<string, string[]>): string[] | null {
+  const m = new RegExp(`\\b${name}\\s*=\\s*\\[([^\\]]*)\\]`).exec(text);
+  if (!m) return null;
+  const out: string[] = [];
+  for (const token of m[1]!.split(',')) {
+    const t = token.trim();
+    if (!t) continue;
+    const q = /^(['"])((?:\\.|(?!\1).)*)\1$/.exec(t);
+    if (q) {
+      out.push(q[2]!);
+      continue;
+    }
+    const sp = /^\.\.\.\s*([A-Za-z_$][\w$]*)$/.exec(t);
+    if (sp && arrays.has(sp[1]!)) {
+      out.push(...arrays.get(sp[1]!)!);
+      continue;
+    }
+    return null;
+  }
+  const cleaned: string[] = [];
+  for (const l of out) {
+    const level = cleanEffort(l)?.toLowerCase();
+    if (level && !cleaned.includes(level)) cleaned.push(level);
+  }
+  return cleaned.length ? cleaned : null;
+}
+
+function parseModelSchemaJs(text: string): string[] | null {
+  const arrays = new Map<string, string[]>();
+  const thinking = parseJsArrayDecl(text, 'THINKING_LEVELS', arrays);
+  if (thinking) arrays.set('THINKING_LEVELS', thinking);
+  const model = parseJsArrayDecl(text, 'MODEL_THINKING_LEVELS', arrays);
+  if (model && model.includes('off')) return model;
+  return thinking ? ['off', ...thinking.filter((l) => l !== 'off')] : null;
+}
+
+function parseModelsJs(text: string): string[] | null {
+  const levels = parseJsArrayDecl(text, 'EXTENDED_THINKING_LEVELS', new Map());
+  return levels && levels.includes('off') ? levels : null;
+}
+
+function parseModelsSchemaJson(text: string): string[] | null {
+  try {
+    const obj = JSON.parse(text) as unknown;
+    const defs = isRecord(obj) && isRecord(obj.$defs) ? obj.$defs : null;
+    const map = defs && isRecord(defs.ThinkingLevelMap) ? defs.ThinkingLevelMap : null;
+    const props = map && isRecord(map.properties) ? map.properties : null;
+    if (!props) return null;
+    const levels = Object.keys(props).map((k) => cleanEffort(k)?.toLowerCase()).filter((x): x is string => !!x);
+    return levels.includes('off') ? levels : null;
+  } catch {
+    return null;
+  }
+}
+
+function readParsedLevels(file: string, parse: (text: string) => string[] | null): string[] | null {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > 2 * 1024 * 1024) return null;
+    const key = `${file}|${st.mtimeMs}|${st.size}`;
+    const hit = nativeLevelsCache.get(key);
+    if (hit) return hit;
+    const levels = parse(fs.readFileSync(file, 'utf8'));
+    if (levels && levels.length) {
+      if (nativeLevelsCache.size >= 16) nativeLevelsCache.clear();
+      nativeLevelsCache.set(key, levels);
+      return levels;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+/** 已安装 Pi 原生 schema 的思考档位；优先读 pi-ai 的 MODEL_THINKING_LEVELS，再退化到等效数据 */
+export function piNativeThinkingLevels(): string[] {
+  try {
+    const info = resolvePiInfo();
+    const roots = info?.pkgRoot ? [info.pkgRoot] : [];
+    const files: { file: string; parse: (text: string) => string[] | null }[] = [];
+    for (const root of roots) {
+      const providers = info ? piAiProvidersDir(info) : null;
+      if (providers) {
+        files.push({ file: path.join(providers, 'model-schema.js'), parse: parseModelSchemaJs });
+        files.push({ file: path.join(providers, '..', 'models.js'), parse: parseModelsJs });
+      }
+      files.push({ file: path.join(root, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'providers', 'model-schema.js'), parse: parseModelSchemaJs });
+      files.push({ file: path.join(root, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'models.js'), parse: parseModelsJs });
+      files.push({ file: path.join(root, '..', 'pi-ai', 'dist', 'providers', 'model-schema.js'), parse: parseModelSchemaJs });
+      files.push({ file: path.join(root, '..', 'pi-ai', 'dist', 'models.js'), parse: parseModelsJs });
+      files.push({ file: path.join(root, 'schemas', 'models.schema.json'), parse: parseModelsSchemaJson });
+    }
+    for (const f of files) {
+      const levels = readParsedLevels(f.file, f.parse);
+      if (levels) return levels;
+    }
+  } catch { /* ignore */ }
+  return [...NATIVE_LEVELS_FALLBACK];
+}
+
+/** 上游声明 ∩ Pi 原生档位；none/off → off，未知档（ultra/persistent）不写入原生 map */
+export function buildPiThinkingLevelMap(
+  levels: readonly string[],
+  nativeLevels: readonly string[] = piNativeThinkingLevels(),
+): { reasoning: boolean; thinkingLevelMap?: Record<string, string | null> } {
+  const declared = new Map<string, string>();
+  for (const raw of levels) {
+    const effort = cleanEffort(raw);
+    if (!effort) continue;
+    const key = effort.toLowerCase();
+    if (!declared.has(key)) declared.set(key, effort);
+  }
+  const anyThinking = nativeLevels.some((level) => {
+    const k = level.toLowerCase();
+    return k !== 'off' && declared.has(k);
+  });
+  if (!anyThinking) return { reasoning: false };
+  const map: Record<string, string | null> = {};
+  for (const level of nativeLevels) {
+    const key = level.toLowerCase();
+    if (key === 'off') {
+      map[level] = declared.get('none') ?? declared.get('off') ?? null;
+      continue;
+    }
+    const value = declared.get(key);
+    if (value !== undefined) map[level] = value;
+    else if (!OPT_IN_THINKING_LEVELS.has(key)) map[level] = null;
+  }
+  return { reasoning: true, thinkingLevelMap: map };
+}
+
+interface CustomAccountView {
+  provider: Record<string, unknown>;
+  baseUrl: string;
+  models: unknown[];
+  modelIds: string[];
+}
+
+function readCustomAccountView(dir: string): CustomAccountView | null {
+  const root = readObject(modelsFile(dir));
+  if (!root || !isRecord(root.providers)) return null;
+  const provider = root.providers[PI_CUSTOM_PROVIDER];
+  if (!isRecord(provider)) return null;
+  const baseUrl = normalizeBaseUrl(typeof provider.baseUrl === 'string' ? provider.baseUrl : '');
+  if (!baseUrl) return null;
+  const models = Array.isArray(provider.models) ? provider.models : [];
+  const modelIds: string[] = [];
+  for (const m of models) {
+    if (!isRecord(m)) continue;
+    const id = cleanModelId(m.id);
+    if (id && !modelIds.includes(id)) modelIds.push(id);
+  }
+  return { provider, baseUrl, models, modelIds };
+}
+
+/** 读自定义提供方 models 数组的原始条目副本（保留 Pi 字段）；非自定义账号返回空 */
+export function readPiCustomModelEntries(dir: string): Record<string, unknown>[] {
+  const view = readCustomAccountView(dir);
+  if (!view) return [];
+  return view.models.filter(isRecord).map((m) => ({ ...m }));
+}
+
+interface CapabilitiesSnapshot {
+  baseUrl?: string;
+  checkedAt?: number;
+  range?: PiCustomRange;
+  models: Record<string, PiCapabilities>;
+}
+
+function readCapabilitiesSnapshot(dir: string): CapabilitiesSnapshot | null {
+  const raw = readObject(path.join(dir, PI_CAPABILITIES_FILE));
+  if (!raw) return null;
+  const models: Record<string, PiCapabilities> = {};
+  if (isRecord(raw.models)) {
+    for (const [rawId, rawCap] of Object.entries(raw.models)) {
+      const id = cleanModelId(rawId);
+      const cap = parseCapabilityRecord(rawCap);
+      if (id && cap) models[id] = cap;
+    }
+  }
+  const baseUrl = typeof raw.baseUrl === 'string' ? normalizeBaseUrl(raw.baseUrl) ?? undefined : undefined;
+  const checkedAt = typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt) ? raw.checkedAt : undefined;
+  const range = raw.range === 'auto' || raw.range === 'specified' ? raw.range : undefined;
+  return {
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(checkedAt !== undefined ? { checkedAt } : {}),
+    ...(range ? { range } : {}),
+    models,
+  };
+}
+
+/** 读能力快照里记录的模型范围来源；没有记录返回 null */
+export function readPiCustomRange(dir: string): PiCustomRange | null {
+  try {
+    return readCapabilitiesSnapshot(dir)?.range ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 旧账号首次迁移前持久备份原 models.json（单次、不覆盖）；只复制 models.json，不碰凭据文件。
+ * 已经迁移过（有 pi-capabilities.json）或没有 models.json 时不碰；备份失败抛错，让调用方中止迁移。
+ */
+function backupLegacyModelsIfNeeded(dir: string): void {
+  if (fs.existsSync(path.join(dir, PI_CAPABILITIES_FILE))) return;
+  const file = modelsFile(dir);
+  if (!fs.existsSync(file)) return;
+  const backup = path.join(dir, PI_MODELS_BACKUP_FILE);
+  if (fs.existsSync(backup)) return;
+  const tmp = `${backup}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.copyFileSync(file, tmp);
+    try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
+    if (fs.existsSync(backup)) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      return;
+    }
+    fs.renameSync(tmp, backup);
+  } catch (e) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+function deriveCapabilitiesFromModel(entry: Record<string, unknown>, nativeLevels: readonly string[] = piNativeThinkingLevels()): PiCapabilities {
+  if (entry.reasoning !== true) return { levels: [] };
+  const map = entry.thinkingLevelMap;
+  const levels: string[] = [];
+  if (isRecord(map)) {
+    for (const level of nativeLevels) {
+      const v = map[level];
+      if (typeof v !== 'string' || !v) continue;
+      levels.push(level.toLowerCase() === 'off' ? 'none' : level);
+    }
+  } else {
+    for (const level of nativeLevels) {
+      const k = level.toLowerCase();
+      if (OPT_IN_THINKING_LEVELS.has(k)) continue;
+      levels.push(k === 'off' ? 'none' : level);
+    }
+  }
+  return { levels };
+}
+
+function applyCapabilitiesToModel(entry: Record<string, unknown>, cap: PiCapabilities, nativeLevels: readonly string[] = piNativeThinkingLevels()): Record<string, unknown> {
+  const mapped = buildPiThinkingLevelMap(cap.levels, nativeLevels);
+  const next: Record<string, unknown> = { ...entry, reasoning: mapped.reasoning };
+  if (mapped.reasoning) next.thinkingLevelMap = mapped.thinkingLevelMap;
+  else delete next.thinkingLevelMap;
+  return next;
+}
+
+/**
+ * 读账号目录里自定义接口模型的能力声明（按裸 id，含上游声明的全部档位/默认档/描述）。
+ * 没有 pi-capabilities.json 时从 models.json 的 reasoning / thinkingLevelMap 迁移推导。
+ */
+export function readPiCapabilities(dir: string): Record<string, PiCapabilities> {
+  try {
+    const view = readCustomAccountView(dir);
+    if (!view) return {};
+    const snapshot = readCapabilitiesSnapshot(dir);
+    const out: Record<string, PiCapabilities> = {};
+    const nativeLevels = view.modelIds.length ? piNativeThinkingLevels() : [];
+    for (const id of view.modelIds) {
+      const saved = snapshot?.models[id];
+      if (saved) {
+        out[id] = cloneCapability(saved);
+        continue;
+      }
+      const entry = view.models.find((m) => isRecord(m) && cleanModelId(m.id) === id);
+      out[id] = deriveCapabilitiesFromModel(isRecord(entry) ? entry : {}, nativeLevels);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** 按 id 合并模型列表与能力（重登保留普通/指定范围，已有字段保留） */
+export function mergePiCustomModels(o: {
+  existing?: readonly unknown[];
+  ids: readonly string[];
+  catalog?: readonly PiCatalogModel[];
+  oldCapabilities?: Record<string, PiCapabilities>;
+}): { models: Record<string, unknown>[]; capabilities: Record<string, PiCapabilities> } {
+  const existingById = new Map<string, Record<string, unknown>>();
+  for (const m of o.existing ?? []) {
+    if (!isRecord(m)) continue;
+    const id = cleanModelId(m.id);
+    if (id && !existingById.has(id)) existingById.set(id, m);
+  }
+  const catalogById = new Map<string, PiCatalogModel>();
+  for (const m of o.catalog ?? []) {
+    if (m.declared === false || catalogById.has(m.id)) continue;
+    catalogById.set(m.id, m);
+  }
+  const models: Record<string, unknown>[] = [];
+  const capabilities: Record<string, PiCapabilities> = {};
+  const seen = new Set<string>();
+  const nativeLevels = piNativeThinkingLevels();
+  for (const rawId of o.ids) {
+    const id = cleanModelId(rawId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const old = existingById.get(id);
+    let entry: Record<string, unknown> = old ? { ...old, id } : {
+      id,
+      name: id,
+      contextWindow: 128_000,
+      maxTokens: 16_384,
+      reasoning: false,
+      input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const cat = catalogById.get(id);
+    if (cat) {
+      const cap = capabilityFromCatalog(cat);
+      entry = applyCapabilitiesToModel(entry, cap, nativeLevels);
+      capabilities[id] = cap;
+    } else {
+      const oldCap = o.oldCapabilities?.[id];
+      capabilities[id] = oldCap ? cloneCapability(oldCap) : deriveCapabilitiesFromModel(entry, nativeLevels);
+    }
+    models.push(entry);
+  }
+  return { models, capabilities };
+}
+
+/**
+ * 原子备份写多个 JSON：先在内存/同目录临时文件写好，备份现有文件后原子替换；任一步失败回滚并保留旧文件。
+ * 备份文件成功后清理，不留在账号目录里。
+ */
+function writeJsonFilesAtomic(files: readonly { file: string; value: unknown }[]): void {
+  const stamp = crypto.randomBytes(5).toString('hex');
+  const pending: { file: string; tmp: string; bak: string; had: boolean; installed: boolean }[] = [];
+  try {
+    for (const f of files) {
+      fs.mkdirSync(path.dirname(f.file), { recursive: true, mode: 0o700 });
+      const tmp = `${f.file}.${process.pid}.${stamp}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(f.value, null, 2), { mode: 0o600 });
+      pending.push({ file: f.file, tmp, bak: `${f.file}.${stamp}.bak`, had: false, installed: false });
+    }
+    for (const p of pending) {
+      if (fs.existsSync(p.file)) {
+        fs.copyFileSync(p.file, p.bak);
+        try { fs.chmodSync(p.bak, 0o600); } catch { /* ignore */ }
+        p.had = true;
+      }
+    }
+    for (const p of pending) {
+      fs.renameSync(p.tmp, p.file);
+      p.installed = true;
+    }
+  } catch (e) {
+    for (const p of [...pending].reverse()) {
+      try {
+        if (p.installed) {
+          if (p.had) fs.copyFileSync(p.bak, p.file);
+          else fs.unlinkSync(p.file);
+        }
+      } catch { /* ignore */ }
+      try { if (fs.existsSync(p.tmp)) fs.unlinkSync(p.tmp); } catch { /* ignore */ }
+    }
+    for (const p of pending) { try { if (p.had) fs.unlinkSync(p.bak); } catch { /* ignore */ } }
+    throw e;
+  }
+  for (const p of pending) {
+    try { if (p.had) fs.unlinkSync(p.bak); } catch { /* ignore */ }
+    try { if (fs.existsSync(p.tmp)) fs.unlinkSync(p.tmp); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 自定义账号登录/重登准备 models.json 与能力快照：ids 决定范围与顺序；同 id 的既有模型字段/旧能力保留；
+ * 上游新声明的能力按 id 合并。sourceDir 为重登时的原账号目录。
+ */
+export function preparePiCustomModels(o: {
+  dir: string;
+  baseUrl: string;
+  ids: readonly string[];
+  catalog?: readonly PiCatalogModel[];
+  sourceDir?: string | null;
+  /** 普通全量自动列表 / 用户指定范围；未传沿用旧快照 */
+  range?: PiCustomRange;
+  /** 本次成功拉取上游能力的时刻；未传沿用 sourceDir 且地址未变时的旧时间，否则不留时间 */
+  checkedAt?: number;
+}): void {
+  const baseUrl = normalizeBaseUrl(o.baseUrl);
+  if (!baseUrl) throw new Error('invalid baseUrl');
+  if (o.sourceDir) backupLegacyModelsIfNeeded(o.sourceDir);
+  const sourceView = o.sourceDir ? readCustomAccountView(o.sourceDir) : null;
+  const sourceCaps = o.sourceDir ? readPiCapabilities(o.sourceDir) : undefined;
+  const sourceSnapshot = o.sourceDir ? readCapabilitiesSnapshot(o.sourceDir) : null;
+  const merged = mergePiCustomModels({ existing: sourceView?.models, ids: o.ids, catalog: o.catalog, oldCapabilities: sourceCaps });
+  const current = readObject(modelsFile(o.dir)) ?? {};
+  const providers = isRecord(current.providers) ? { ...current.providers } : {};
+  const sourceProvider = sourceView?.provider ?? (isRecord(providers[PI_CUSTOM_PROVIDER]) ? providers[PI_CUSTOM_PROVIDER] as Record<string, unknown> : {});
+  providers[PI_CUSTOM_PROVIDER] = {
+    ...sourceProvider,
+    name: typeof sourceProvider.name === 'string' && sourceProvider.name ? sourceProvider.name : hostOf(baseUrl) ?? 'Custom',
+    api: typeof sourceProvider.api === 'string' && sourceProvider.api ? sourceProvider.api : 'openai-completions',
+    baseUrl,
+    models: merged.models,
+  };
+  const coveredBySource = !!sourceSnapshot
+    && sourceSnapshot.baseUrl === baseUrl
+    && o.ids.every((rawId) => {
+      const id = cleanModelId(rawId);
+      return !!id && id in sourceSnapshot.models;
+    });
+  const checkedAt = o.checkedAt ?? (coveredBySource ? sourceSnapshot.checkedAt : undefined);
+  const range = o.range ?? sourceSnapshot?.range;
+  const snapshot = {
+    version: 1,
+    baseUrl,
+    ...(checkedAt !== undefined ? { checkedAt } : {}),
+    ...(range ? { range } : {}),
+    models: merged.capabilities,
+  };
+  writeJsonFilesAtomic([
+    { file: modelsFile(o.dir), value: { ...current, providers } },
+    { file: path.join(o.dir, PI_CAPABILITIES_FILE), value: snapshot },
+  ]);
+}
+
+export class PiModelsFetchError extends Error {
+  constructor(
+    readonly kind: 'auth' | 'http' | 'too_large' | 'invalid' | 'network',
+    readonly status?: number,
+    message?: string,
+  ) {
+    super(message ?? kind);
+    this.name = 'PiModelsFetchError';
+  }
+}
+
+function piCustomModelsEndpoint(baseUrl: string, query: string): string | null {
+  const normalized = normalizeBaseUrl(baseUrl);
+  if (!normalized) return null;
+  try {
+    const base = new URL(normalized);
+    const endpoint = new URL(normalized);
+    endpoint.pathname = `${base.pathname.replace(/\/+$/, '')}/models`;
+    endpoint.search = query;
+    endpoint.hash = '';
+    return endpoint.origin === base.origin ? endpoint.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 普通全量模型列表地址：与 baseUrl 同源、保留其路径前缀 */
+export function piCustomModelsListUrl(baseUrl: string): string | null {
+  return piCustomModelsEndpoint(baseUrl, '');
+}
+
+/** 自定义接口能力目录地址：与 baseUrl 同源、保留其路径前缀，固定 client_version=1 */
+export function piCustomModelsUrl(baseUrl: string): string | null {
+  return piCustomModelsEndpoint(baseUrl, 'client_version=1');
+}
+
+async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number): Promise<unknown> {
+  if (!endpoint) throw new PiModelsFetchError('invalid', undefined, '接口地址不合法');
+  const baseOrigin = new URL(normalizeBaseUrl(baseUrl)!).origin;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+      credentials: 'omit',
+      redirect: 'error',
+      signal: ac.signal,
+    });
+    if ((res as { redirected?: boolean }).redirected === true) throw new PiModelsFetchError('network', undefined, '接口返回了重定向');
+    if (typeof res.url === 'string' && res.url) {
+      let responseOrigin: string | null = null;
+      try {
+        const u = new URL(res.url);
+        responseOrigin = u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+      } catch { responseOrigin = null; }
+      if (responseOrigin !== baseOrigin) throw new PiModelsFetchError('network', undefined, '接口响应来自其它来源');
+    }
+    if (res.status === 401 || res.status === 403) throw new PiModelsFetchError('auth', res.status);
+    if (!res.ok) throw new PiModelsFetchError('http', res.status);
+    const len = Number(res.headers?.get?.('content-length') ?? '');
+    if (Number.isFinite(len) && len > PI_FETCH_BODY_MAX) throw new PiModelsFetchError('too_large');
+    const text = await res.text();
+    if (text.length > PI_FETCH_BODY_MAX) throw new PiModelsFetchError('too_large');
+    try { return JSON.parse(text) as unknown; } catch { throw new PiModelsFetchError('invalid', undefined, '响应不是合法 JSON'); }
+  } catch (e) {
+    if (e instanceof PiModelsFetchError) throw e;
+    throw new PiModelsFetchError('network', undefined, e instanceof Error ? e.message : String(e));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 安全读取普通 /models 全量模型列表：
+ * 不跟随重定向、只向同源发 Key、限制超时/大小；兼容 {data:[{id}]} / {models:[...]}。
+ */
+export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS): Promise<string[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs);
+  return parsePiModelsListResponse(body);
+}
+
+/**
+ * 安全读取自定义接口同源 /models?client_version=1：
+ * 不跟随重定向、只向同源发 Key、限制超时/大小；响应只按白名单字段解析，不把其它远端字段带进配置。
+ */
+export async function fetchPiModelsCatalog(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS): Promise<PiCatalogModel[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsUrl(baseUrl), apiKey, timeoutMs);
+  return parsePiModelCatalog(body);
+}
+
+function customAccountAuth(dir: string): { baseUrl: string; apiKey: string; view: CustomAccountView } | null {
+  const view = readCustomAccountView(dir);
+  if (!view || !view.modelIds.length) return null;
+  const cred = readPiCredential(dir, PI_CUSTOM_PROVIDER);
+  if (!cred || cred.type !== 'api_key') return null;
+  return { baseUrl: view.baseUrl, apiKey: cred.key, view };
+}
+
+function capabilitiesFresh(dir: string, acc: { baseUrl: string; view: CustomAccountView }, now: number): boolean {
+  const snapshot = readCapabilitiesSnapshot(dir);
+  if (!snapshot || snapshot.baseUrl !== acc.baseUrl) return false;
+  if (snapshot.checkedAt === undefined || now < snapshot.checkedAt || now - snapshot.checkedAt >= PI_CAPABILITIES_TTL_MS) return false;
+  for (const id of acc.view.modelIds) if (!(id in snapshot.models)) return false;
+  return true;
+}
+
+const ensureInflight = new Map<string, Promise<void>>();
+const ensureFailures = new Map<string, { at: number; baseUrl: string }>();
+
+function noteEnsureFailure(dir: string, baseUrl: string): void {
+  const key = pathKey(path.resolve(dir));
+  if (ensureFailures.size >= 500) ensureFailures.clear();
+  ensureFailures.set(key, { at: Date.now(), baseUrl });
+}
+
+/**
+ * 旧自定义账号首次使用 / 强制刷新能力：读现有账号目录里的 models.json 与 auth.json，拉同源
+ * /models?client_version=1，按 id 只更新模型的 reasoning / thinkingLevelMap 与能力快照。
+ * - 非自定义账号、无凭据/模型、上游为空/格式旧、网络或写盘失败：保留旧数据，不抛错；
+ * - 同一目录并发合并；成功结果按 TTL 跳过（refresh=true 绕过 TTL）；
+ * - 写盘前重读 models.json，只改能力字段，双文件原子替换并带备份回滚。
+ */
+export async function ensurePiCustomCapabilities(dir: string, refresh = false): Promise<void> {
+  try {
+    const resolved = path.resolve(dir);
+    const key = pathKey(resolved);
+    const acc = customAccountAuth(resolved);
+    if (!acc) return;
+    if (!refresh) {
+      const now = Date.now();
+      const failed = ensureFailures.get(key);
+      if (failed && failed.baseUrl === acc.baseUrl && now >= failed.at && now - failed.at < PI_CAPABILITIES_FAILURE_TTL_MS) return;
+      if (capabilitiesFresh(resolved, acc, now)) return;
+    }
+    const running = ensureInflight.get(key);
+    if (running) return running;
+    const task = (async () => {
+      try {
+        await runEnsurePiCustomCapabilities(resolved);
+      } catch {
+        noteEnsureFailure(resolved, acc.baseUrl);
+      }
+    })().finally(() => {
+      if (ensureInflight.get(key) === task) ensureInflight.delete(key);
+    });
+    ensureInflight.set(key, task);
+    return task;
+  } catch { /* ignore */ }
+}
+
+async function runEnsurePiCustomCapabilities(dir: string): Promise<void> {
+  const acc = customAccountAuth(dir);
+  if (!acc) return;
+  const key = pathKey(path.resolve(dir));
+  let catalog: PiCatalogModel[];
+  try {
+    catalog = await fetchPiModelsCatalog(acc.baseUrl, acc.apiKey);
+  } catch {
+    noteEnsureFailure(dir, acc.baseUrl);
+    return;
+  }
+  const declared = catalog.filter((m) => m.declared !== false);
+  if (!declared.length) {
+    // 普通兼容接口没有能力目录（或返回旧格式）：短期缓存失败，避免每次调用都重试等待
+    noteEnsureFailure(dir, acc.baseUrl);
+    return;
+  }
+  const catalogById = new Map<string, PiCatalogModel>();
+  for (const m of declared) if (!catalogById.has(m.id)) catalogById.set(m.id, m);
+
+  // 拉取期间可能被登录/手工编辑改动：写前重读，只合入仍然同地址的自定义提供方能力字段
+  const freshView = readCustomAccountView(dir);
+  if (!freshView || freshView.baseUrl !== acc.baseUrl) return;
+  const freshCred = readPiCredential(dir, PI_CUSTOM_PROVIDER);
+  if (!freshCred || freshCred.type !== 'api_key') return;
+  const snapshot = readCapabilitiesSnapshot(dir);
+  const oldCaps = snapshot?.models ?? {};
+  const nativeLevels = piNativeThinkingLevels();
+  let matched = 0;
+  const nextModels = freshView.models.map((raw) => {
+    if (!isRecord(raw)) return raw;
+    const id = cleanModelId(raw.id);
+    if (!id) return raw;
+    const cat = catalogById.get(id);
+    if (!cat) return raw;
+    matched++;
+    return applyCapabilitiesToModel(raw, capabilityFromCatalog(cat), nativeLevels);
+  });
+  if (!matched) {
+    noteEnsureFailure(dir, acc.baseUrl);
+    return;
+  }
+
+  const nextCaps: Record<string, PiCapabilities> = {};
+  const seen = new Set<string>();
+  for (const raw of freshView.models) {
+    if (!isRecord(raw)) continue;
+    const id = cleanModelId(raw.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const cat = catalogById.get(id);
+    if (cat) nextCaps[id] = capabilityFromCatalog(cat);
+    else if (oldCaps[id]) nextCaps[id] = cloneCapability(oldCaps[id]);
+    else nextCaps[id] = deriveCapabilitiesFromModel(raw, nativeLevels);
+  }
+
+  const root = readObject(modelsFile(dir));
+  if (!root) return;
+  if (!snapshot) backupLegacyModelsIfNeeded(dir);
+  const providers = isRecord(root.providers) ? { ...root.providers } : {};
+  const nextRoot = {
+    ...root,
+    providers: {
+      ...providers,
+      [PI_CUSTOM_PROVIDER]: { ...freshView.provider, models: nextModels },
+    },
+  };
+  const writes: { file: string; value: unknown }[] = [];
+  if (JSON.stringify(nextRoot) !== JSON.stringify(root)) writes.push({ file: modelsFile(dir), value: nextRoot });
+  writes.push({
+    file: path.join(dir, PI_CAPABILITIES_FILE),
+    value: {
+      version: 1,
+      baseUrl: acc.baseUrl,
+      checkedAt: Date.now(),
+      ...(snapshot?.range ? { range: snapshot.range } : {}),
+      models: nextCaps,
+    },
+  });
+  writeJsonFilesAtomic(writes);
+  ensureFailures.delete(key);
 }
 
 export function hostOf(url: string): string | null {

@@ -154,7 +154,8 @@ describe('思考强度与模型列表', () => {
     expect(piLevelToEffort('off')).toBe('none');
     expect(piLevelToEffort('high')).toBe('high');
     expect(effortToPiLevel('none')).toBe('off');
-    expect(effortToPiLevel('ultra')).toBe('max');
+    expect(effortToPiLevel('ultra')).toBe('ultra');
+    expect(effortToPiLevel('persistent' as any)).toBe('persistent');
     expect(supportedPiLevels({ reasoning: false })).toEqual(['off']);
     expect(supportedPiLevels({ reasoning: true })).toEqual(['off', 'minimal', 'low', 'medium', 'high']);
     expect(supportedPiLevels({ reasoning: true, thinkingLevelMap: { xhigh: 'x', minimal: null } })).toEqual(['off', 'low', 'medium', 'high', 'xhigh']);
