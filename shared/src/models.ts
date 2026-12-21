@@ -152,6 +152,200 @@ export function modelLabelFor(id: string | undefined, map: ApiModelMap | undefin
 export const ALIAS_ORDER = ['opus', 'sonnet', 'fable', 'haiku'] as const;
 
 const ALL_EFFORTS: Effort[] = EFFORTS.map((e) => e.id);
+/** 动态档位的强弱顺序（与 Pi 的档位表一致，含 none/minimal/ultra）；仅用于非精确值回落 */
+const DYNAMIC_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+
+/** 兼容 CliModel（Claude CLI）与 /api/engines 动态模型（引擎模型可能带默认标记） */
+export type ModelListItem = CliModel & {
+  isDefault?: boolean;
+};
+
+export interface ModelEffortOption {
+  id: string;
+  label: string;
+  badge?: string;
+  info?: boolean;
+  /** effortDescriptions 里的说明文字（仅悬停提示，也用作未支持项的原因） */
+  description?: string;
+  disabled?: boolean;
+  reason?: string;
+}
+
+export const PI_EFFORT_UNSUPPORTED = '当前 pi 不支持该档位';
+
+/** 强度悬停提示：禁用项同时给中文原因与原始详细描述，可用项只给详细描述 */
+export function modelEffortTooltip(option: ModelEffortOption): string | undefined {
+  const description = option.description?.trim();
+  if (option.disabled) {
+    return description && description !== PI_EFFORT_UNSUPPORTED
+      ? `${PI_EFFORT_UNSUPPORTED} · ${description}`
+      : PI_EFFORT_UNSUPPORTED;
+  }
+  return description || undefined;
+}
+
+/** Pi 的 off 统一用 none；其它档位保留原名 */
+export function normalizeEffortId(id: string): string {
+  const v = typeof id === 'string' ? id.trim() : '';
+  return v.toLowerCase() === 'off' ? 'none' : v;
+}
+
+/** Pi 档位的简短中文名；其他已知档位沿用既有名称，未知值原样返回 */
+const PI_EFFORT_LABELS: Record<string, string> = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中等',
+  high: '高',
+  xhigh: '超高',
+  max: '最大',
+  ultra: '极致',
+  persistent: '持续',
+  default: '默认',
+};
+
+export function piEffortLabel(id: string): string {
+  const normalized = normalizeEffortId(id);
+  return PI_EFFORT_LABELS[normalized] ?? normalized;
+}
+
+/** 归一化并去重，保留服务端顺序；非数组返回 undefined（缺失） */
+export function normalizeEffortList(list: readonly string[] | null | undefined): string[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue;
+    const id = normalizeEffortId(raw);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function effortDescriptionLookup(meta: ModelListItem | null | undefined, id: string): string | undefined {
+  const map = meta?.effortDescriptions;
+  if (!map) return undefined;
+  for (const key of id === 'none' ? ['none', 'off'] : [id]) {
+    const v = map[key];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+export function effortDescriptionFor(model: ModelListItem | null | undefined, id: string): string | undefined {
+  return effortDescriptionLookup(model, normalizeEffortId(id));
+}
+
+/** 模型的可用/未支持档位（都已 off→none 归一；未支持项不算可用） */
+export function modelEffortLists(model: ModelListItem | null | undefined): { supported: string[]; unsupported: string[] } | undefined {
+  if (!model) return undefined;
+  const supportedRaw = normalizeEffortList(model.efforts) ?? [];
+  const unsupportedRaw = normalizeEffortList(model.unsupportedEfforts) ?? [];
+  const blocked = new Set(unsupportedRaw);
+  return {
+    supported: supportedRaw.filter((id) => !blocked.has(id)),
+    unsupported: unsupportedRaw,
+  };
+}
+
+/** 强度选项：先按返回顺序列可用项，再列服务端明确返回的未支持项（disabled + 原因） */
+export function modelEffortOptions(model: ModelListItem | null | undefined): ModelEffortOption[] {
+  const lists = modelEffortLists(model);
+  if (!lists) return [];
+  const option = (id: string, unsupported: boolean): ModelEffortOption => {
+    const builtin = EFFORTS.find((e) => e.id === id);
+    const description = effortDescriptionFor(model, id);
+    const out: ModelEffortOption = { id, label: piEffortLabel(id) };
+    if (builtin?.badge) out.badge = builtin.badge;
+    if (builtin?.info) out.info = builtin.info;
+    if (description) out.description = description;
+    if (unsupported) {
+      out.disabled = true;
+      out.reason = PI_EFFORT_UNSUPPORTED;
+    }
+    return out;
+  };
+  const raw = normalizeEffortList(model?.efforts) ?? [];
+  const blocked = new Set(lists.unsupported);
+  const entries: { id: string; unsupported: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const id of raw) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    entries.push({ id, unsupported: blocked.has(id) });
+  }
+  for (const id of lists.unsupported) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    entries.push({ id, unsupported: true });
+  }
+  return entries.map(({ id, unsupported }) => option(id, unsupported));
+}
+
+/** 模型声明的默认强度（仅当它在可用档位里时有效） */
+export function validDefaultEffort(model: ModelListItem | null | undefined): string | undefined {
+  if (!model || typeof model.defaultEffort !== 'string') return undefined;
+  const def = normalizeEffortId(model.defaultEffort);
+  if (!def) return undefined;
+  const unsupported = new Set(normalizeEffortList(model.unsupportedEfforts) ?? []);
+  if (unsupported.has(def)) return undefined;
+  if (!Array.isArray(model.efforts)) return def;
+  const lists = modelEffortLists(model);
+  return def && lists?.supported.includes(def) ? def : undefined;
+}
+
+/**
+ * 动态模型的强度适配：当前值仍可用（任意字符串）则原样保留；
+ * 否则优先模型 defaultEffort；再按内置档位顺序找最近档；都不行取返回的第一个可用档。
+ * 模型没有可用档位时保留当前值（与旧行为一致，不伪造档位）。
+ */
+export function fitEffortForModel(
+  current: string | null | undefined,
+  model: ModelListItem | null | undefined,
+  fallback?: string | null,
+  emptyEffort?: string,
+): string | undefined {
+  const cur = typeof current === 'string' && current.trim() ? normalizeEffortId(current) : undefined;
+  const fb = typeof fallback === 'string' && fallback.trim() ? normalizeEffortId(fallback) : undefined;
+  if (model && Array.isArray(model.efforts)) {
+    const declared = normalizeEffortList(model.efforts) ?? [];
+    if (!declared.length && emptyEffort) return normalizeEffortId(emptyEffort);
+  }
+  if (model && !Array.isArray(model.efforts)) {
+    const unsupported = new Set(normalizeEffortList(model.unsupportedEfforts) ?? []);
+    if (cur && !unsupported.has(cur)) return cur;
+    const def = validDefaultEffort(model);
+    if (def) return def;
+    if (fb && !unsupported.has(fb)) return fb;
+    if (!unsupported.has('medium')) return 'medium';
+    if (!unsupported.has('none')) return 'none';
+    return 'none';
+  }
+  const lists = modelEffortLists(model);
+  if (!model || !lists) return cur ?? fb;
+  const { supported } = lists;
+  if (!supported.length) return cur ?? fb;
+  if (cur && supported.includes(cur)) return cur;
+  const def = validDefaultEffort(model);
+  if (def) return def;
+  const nearest = (want: string | undefined): string | undefined => {
+    if (!want) return undefined;
+    const i = DYNAMIC_EFFORT_ORDER.indexOf(want as (typeof DYNAMIC_EFFORT_ORDER)[number]);
+    if (i < 0) return undefined;
+    for (let j = i - 1; j >= 0; j--) if (supported.includes(DYNAMIC_EFFORT_ORDER[j]!)) return DYNAMIC_EFFORT_ORDER[j]!;
+    for (let j = i + 1; j < DYNAMIC_EFFORT_ORDER.length; j++) if (supported.includes(DYNAMIC_EFFORT_ORDER[j]!)) return DYNAMIC_EFFORT_ORDER[j]!;
+    return undefined;
+  };
+  if (cur) return nearest(cur) ?? supported[0]!;
+  if (fb) {
+    if (supported.includes(fb)) return fb;
+    const near = nearest(fb);
+    if (near) return near;
+  }
+  return supported.includes('medium') ? 'medium' : nearest('medium') ?? supported[0]!;
+}
 
 /** 内置表里同 id 的备注（如 Fable 的「包含至 November 16」）；CLI 的 description 是英文营销文案，不用 */
 function builtinNote(id: string): string | undefined {
@@ -163,7 +357,7 @@ function builtinNote(id: string): string | undefined {
  * CLI 条目的显示名。第三方 Base URL 下别名的 displayName 只有「Opus」，版本写在 description 开头
  * （「Opus 5.5 · Best for … · $4/$20 per Mtok」），这时取 description 的第一段。
  */
-export function cliModelLabel(m: CliModel): string {
+export function cliModelLabel(m: ModelListItem): string {
   const head = m.description?.split(' · ')[0]?.trim();
   if (head && head.length <= 40 && head !== m.displayName && head.toLowerCase().startsWith(m.displayName.toLowerCase() + ' ')) return head;
   return m.displayName;
@@ -176,7 +370,7 @@ const isDated = (long: string, short: string) => long.startsWith(short + '-') &&
  * 会话里的模型 id 对应列表里哪一项：value 精确 → 带 / 不带日期后缀 → resolvedModel → canonicalModel 归一。
  * 用于勾选与显示名（会话记录里是 claude-haiku-4-5-20251001，旧设置里可能是 claude-haiku-4-5）。
  */
-export function findModel(id: string | undefined | null, list: readonly CliModel[] | null | undefined): CliModel | undefined {
+export function findModel(id: string | undefined | null, list: readonly ModelListItem[] | null | undefined): ModelListItem | undefined {
   if (!id || !list?.length) return undefined;
   const exact = list.find((m) => m.value === id);
   if (exact) return exact;
@@ -189,20 +383,22 @@ export function findModel(id: string | undefined | null, list: readonly CliModel
 }
 
 /** 某个模型支持的思考强度：null = 不支持强度；列表没拉到 / 不在列表里（自定义条目）= 全部 5 档 */
-export function effortsFor(id: string | undefined | null, list: readonly CliModel[] | null | undefined): Effort[] | null {
+export function effortsFor(id: string | undefined | null, list: readonly CliModel[] | null | undefined): Effort[] | null;
+export function effortsFor(id: string | undefined | null, list: readonly ModelListItem[] | null | undefined): string[] | null;
+export function effortsFor(id: string | undefined | null, list: readonly ModelListItem[] | null | undefined): string[] | null {
   if (!list?.length) return ALL_EFFORTS;
   const m = findModel(id, list);
   if (!m) return ALL_EFFORTS;
-  return m.efforts?.length ? m.efforts : null;
+  return m.efforts?.length ? [...m.efforts] : null;
 }
 
 /** 强度不在支持范围内时落到最接近的档位：先往低找，找不到再往高；不支持强度时原样保留（切回来还能用） */
-export function clampEffort(effort: Effort, levels: readonly Effort[] | null): Effort {
+export function clampEffort(effort: Effort, levels: readonly string[] | null): Effort {
   if (!levels?.length || levels.includes(effort)) return effort;
   const i = ALL_EFFORTS.indexOf(effort);
   for (let j = i - 1; j >= 0; j--) if (levels.includes(ALL_EFFORTS[j]!)) return ALL_EFFORTS[j]!;
   for (let j = i + 1; j < ALL_EFFORTS.length; j++) if (levels.includes(ALL_EFFORTS[j]!)) return ALL_EFFORTS[j]!;
-  return levels[0]!;
+  return levels[0] as Effort;
 }
 
 export interface MenuModels {
@@ -221,7 +417,7 @@ export interface MenuModels {
  *   「自定义模型」= 映射里的全部模型（别名 + 自定义条目，见 mappedMenuModels）；
  *   CLI 的其余条目不列（第三方网关不认 Claude 全名）。
  */
-export function menuModels(list: readonly CliModel[] | null | undefined, map: ApiModelMap | null | undefined): MenuModels {
+export function menuModels(list: readonly ModelListItem[] | null | undefined, map: ApiModelMap | null | undefined): MenuModels {
   const mapped = hasModelMapping(map);
   if (!list?.length) {
     return mapped
@@ -253,7 +449,7 @@ export function menuModels(list: readonly CliModel[] | null | undefined, map: Ap
 }
 
 /** 菜单 / 触发按钮上某个 id 的显示名：映射里写的显示名 → 映射的自定义条目 → CLI 列表 → 内置表 */
-export function menuModelLabel(id: string | undefined, list: readonly CliModel[] | null | undefined, map: ApiModelMap | null | undefined): string {
+export function menuModelLabel(id: string | undefined, list: readonly ModelListItem[] | null | undefined, map: ApiModelMap | null | undefined): string {
   if (!id) return '';
   if (map && hasModelMapping(map)) {
     const alias = MODEL_ALIASES.find((a) => a === id);

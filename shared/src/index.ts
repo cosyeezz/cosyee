@@ -1,4 +1,5 @@
 export * from './protocol.ts';
+export * from './subagentAccountPatch.ts';
 export * from './sessionOrigins.ts';
 export * from './view.ts';
 export * from './models.ts';

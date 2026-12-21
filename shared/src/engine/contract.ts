@@ -160,6 +160,10 @@ export interface EngineModel {
   /** 可选思考强度；空数组表示不支持 */
   efforts: string[];
   defaultEffort?: string;
+  /** 档位展示说明：effort 值 -> 文案 */
+  effortDescriptions?: Record<string, string>;
+  /** 明确不支持的档位 */
+  unsupportedEfforts?: string[];
   contextWindow?: number | null;
   images?: boolean;
   isDefault?: boolean;

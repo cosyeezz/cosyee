@@ -3,6 +3,9 @@ paths:
   - web/src/ui/header/SwitchAccountDialog.tsx
   - web/src/app/MainApp.tsx
   - web/src/app/useEngineData.ts
+  - web/src/ui/menus/modelMenuItems.ts
+  - web/src/ui/header/modelPick.ts
+  - shared/src/models.ts
   - web/src/app/useSessionAccount.tsx
   - web/src/ui/composer/DraftEnginePicker.tsx
   - web/src/ui/composer/DraftSetupPicker.tsx
@@ -15,7 +18,7 @@ paths:
 - 新会话底栏：工作空间路径已在顶栏标题下方展示，底栏不再重复显示工作空间名称——桌面并排 DraftEnginePicker + WorkspaceMenu（仅保留文件夹图标与展开箭头）+ DraftAccountPicker；窄屏（NARROW_QUERY）合成 DraftSetupPicker 一个按钮（收起态仅显示引擎名与箭头），点开分工作空间/主代理/账号三段，复用 WorkspaceMenuBody、DraftAccountDialog、ENGINE_ITEMS（仓库根目录 web/src/ui/composer/DraftSetupPicker.tsx）。右侧权限模式按钮 ModeMenu 采用 18px 图标与额度圆环 UsageMeter（18px SVG 内 15px 环）对齐，窄屏下隐藏「自动 / 计划」文字仅保留 28×24 图标按钮（仓库根目录 web/src/ui/menus/ModeMenu.tsx、ModeMenu.css）；额度圆环通过 loadUsage 传入当前引擎与所选账号实时联动（MainApp.tsx:2346）。
 - DraftEnginePicker / DraftSetupPicker 共用 changeDraftEngine 与 pickDraftAccount，记住上次选择的主代理类型与各类型独立账号（`lastDraftEngine` / `lastDraftAccounts` 存服务端 `state.json`，经 `/api/bootstrap` 下发、`POST /api/draft-prefs` 保存，Claude 账号仍走 `POST /api/sessions/:id/draft-account` 并与 `lastDraftAccount` 同步）。刷新、重新打开新建会话或切换主代理类型时按 `rememberedDraftEngine` / `rememberedDraftAccountForEngine` + `draftPreselect` 恢复，账号已删除 / 停用 / 未登录时安全回退默认账号（useDraftModelMemory.ts、MainApp.tsx）。已有会话先读摘要 engine，再查会话配置、本地配置，最后回退 claude。
 - useEngineAccounts 分别拉 Agy、Pi 账号并转换为统一列表。modelAccount 综合草稿选择、当前会话账号和默认来源（useEngineData.ts:15、MainApp.tsx:2387）。发送前检查非 Claude 草稿的账号和模型，发送时携带账号（MainApp.tsx:2711、MainApp.tsx:1938）。
-- useEngineData 对非 Claude 取引擎列表，按 id 选 caps 和模型。切换账号或版本后使旧请求失效，只展示与当前账号相符的表。手动刷新才传 force（useEngineData.ts:36、MainApp.tsx:3502）。
+- useEngineData 对非 Claude 取引擎列表，按 id 选 caps 和模型。切换账号或版本后使旧请求失效，只展示与当前账号相符的表。手动刷新才传 force（useEngineData.ts、MainApp.tsx）。Pi 模型保留服务端顺序与全部字段（efforts、defaultEffort、effortDescriptions、unsupportedEfforts、description/isDefault），off→none，档位 ID default 显示「默认」，未识别的档位名原样展示；Pi 的 efforts 缺失/空数组不补固定四档，Agy/Codex 保持原固定四档过滤与缺省兜底。模型菜单 / 思考强度下拉按服务端顺序列出可用档位，defaultEffort 标「默认」，unsupportedEfforts 显示为禁用项并带原因（effortDescriptions 或「当前引擎暂不支持此档位」）；缺列表显示加载中、空列表显示暂无模型、当前模型被移除显示已不可用。换号 / 交接框的档位适配用 fitEffortForModel（保留可用值、尊重 defaultEffort、否则就近取档），Pi 空档位用 none。
 - rewindEnabled 优先读 caps.rewind，未加载时 Agy 关闭。逐消息分支还要求引擎不是 Agy 且 caps.fork 未明确关闭。对应入口分别传开关和回调（MainApp.tsx:2389、MainApp.tsx:3358、MainApp.tsx:3477）。Ultracode 单独按 Claude 判断（MainApp.tsx:3495）。
 - 换号框以目标会话确定引擎，按候选账号重新请求模型并从 engineConfigs 恢复偏好（useSessionAccount.tsx:307、useSessionAccount.tsx:331）。需要选择模型时，空表禁用确认（仓库根目录 web/src/ui/header/SwitchAccountDialog.tsx:182）。见[换号和校验](../accounts/engine.md)。
 
