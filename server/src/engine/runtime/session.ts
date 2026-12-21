@@ -117,7 +117,22 @@ export class Session implements EngineSession {
   });
   private queueHeld = false;
   private queueRecovery?: QueueRecovery;
-  private pending?: Delivery;
+  private pendingDelivery?: Delivery;
+  private get pending() { return this.pendingDelivery; }
+  private set pending(next: Delivery | undefined) {
+    this.pendingDelivery = next;
+    const control = this.prompting;
+    if (control && control.delivery !== next) {
+      control.wake();
+      if (control.settled) this.prompting = undefined;
+    }
+  }
+  // One control window per prompt. It never owns delivery receipts or a terminal outcome.
+  private prompting?: {
+    delivery: Delivery; live: DriverSession; ready: Promise<void>; wake: () => void;
+    interrupt?: Promise<boolean>;
+    settled?: boolean;
+  };
   private readonly unknown = new Map<string, { attempt: string; item: EngineQueueItem }>();
   // 仅跟踪故障实例留下的原卡对象。下一代复用编号时，不能在受理前覆盖它。
   private replacements?: Map<EngineEventMap['request'], { request: EngineEventMap['request']; turnId?: string } | undefined>;
@@ -1521,7 +1536,25 @@ export class Session implements EngineSession {
     this.pending = delivery;
     const unconfirmed = () => !delivery.accepted;
     try {
-      await live.prompt({ turnId, messages });
+      let wake!: () => void;
+      const ready = new Promise<void>(resolve => { wake = resolve; });
+      const control: NonNullable<Session['prompting']> = { delivery, live, ready, wake };
+      this.prompting = control;
+      let received = false;
+      try {
+        await live.prompt({ turnId, messages });
+        received = true;
+      } finally {
+        if (received && this.pending === delivery) {
+          // Receipt may precede turn.start. Keep the target, but release the serial lane.
+          control.settled = true;
+        } else {
+          control.wake();
+          // No subsequent prompt can overtake a dispatched driver interrupt.
+          if (control.interrupt) await control.interrupt.catch(() => false);
+          if (this.prompting === control) this.prompting = undefined;
+        }
+      }
       this.checkWritable();
       if (this.pending === delivery) delivery.accepted = true;
       else if (unconfirmed()) throw fault('TRANSPORT_LOST', '消息尚未确认交付');
@@ -1796,6 +1829,17 @@ export class Session implements EngineSession {
   }
 
   unqueue(id: string) {
+    const control = this.prompting;
+    if (control && (control.delivery.item.messageId === id
+        || control.delivery.batch?.some(item => item.messageId === id))) {
+      // This attempt has entered the driver. Wait for its start or settlement, never
+      // remove a protected item. The caller checks the message on the published turn.
+      return control.ready.then(() => {
+        this.check();
+        this.checkWritable();
+        return false;
+      });
+    }
     return this.serial(async () => {
       if (this.submitting(id) || this.unknown.has(id) || this.unsent?.has(id)) return false;
       const { queue } = this.current;
@@ -1875,10 +1919,26 @@ export class Session implements EngineSession {
     });
   }
 
-  interrupt(o?: { turnId?: string }) {
+  interrupt(o?: { turnId?: string }): Promise<boolean> {
+    const control = this.prompting;
+    if (control) {
+      const target = control.delivery.turnId;
+      if (o?.turnId !== undefined && o.turnId !== target) return Promise.resolve(false);
+      // Install the promise before dispatch so concurrent and reentrant stops share it.
+      return control.interrupt ??= control.ready.then(async () => {
+        this.check();
+        this.checkWritable();
+        if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
+        if (control.settled) return this.interrupt({ turnId: target });
+        if (this.prompting !== control) return false;
+        try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
+        return true;
+      });
+    }
+    const requested = o?.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
     return this.serial(async () => {
       const id = this.current.turn?.turnId ?? this.pending?.turnId;
-      if (!id || !this.live || (o?.turnId && id !== o.turnId)) return false;
+      if (!id || !this.live || id !== requested) return false;
       await this.live.interrupt();
       return true;
     });
