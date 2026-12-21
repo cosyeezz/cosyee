@@ -1,13 +1,13 @@
-- 会话侧栏换号、临时绑定恢复 → session-switch.md
-- 引擎账号、模型目录与 Codex / Pi 动态强度 → engine.md
-- 额度接口、压缩后继续执行、重启恢复 → quota.md
-- 交给新会话、子代理收尾与取消、交接暂存、额度到点动作 → handoff.md
-- MCP 同步 → mcp-sync.md
-- 账户菜单与授权 → account-menu.md
-- 额度看板、同时运行上限、续期 → quota-panel.md
-- 账号停用 → disable.md
-- 模型映射 → model-map.md
-- API 账号 → api-accounts.md
-- CodeBuddy 积分、价格表 → ledger.md
-- 重置探测 → agy-reset-probe.md
-- SQLite、快照增量、委派与清理 → account-snapshot.md
+- 换号绑定 → session-switch.md
+- 引擎/强度 → engine.md
+- 额度压缩 → quota.md
+- 交接/安全点/到点 → handoff.md
+- MCP → mcp-sync.md
+- 授权 → account-menu.md
+- 看板/并发 → quota-panel.md
+- 停用 → disable.md
+- 模型 → model-map.md
+- API → api-accounts.md
+- 积分 → ledger.md
+- 重置 → agy-reset-probe.md
+- SQLite/快照 → account-snapshot.md

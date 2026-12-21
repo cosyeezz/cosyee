@@ -377,8 +377,8 @@ export function cliPermissionMode(m?: PermissionMode): 'plan' | 'bypassPermissio
 /** 服务优雅关闭时给挂起的待回应请求写回的 deny 文案（不含产品品牌名） */
 export const SHUTDOWN_PROMPT_DENY_MESSAGE = '服务重启，请求已暂停，等待用户在重启后确认。';
 
-/** 排空停止原因：服务计划重启 / 单会话切换执行账号 */
-export type DrainReason = 'account' | 'restart';
+/** 在工具边界停止当前轮的原因。 */
+export type DrainReason = 'account' | 'restart' | 'handoff';
 
 /** 服务排空时给模型看的停止/拒绝理由（不含产品品牌名） */
 export const DRAIN_STOP_REASON = '服务即将重启，本轮在此暂停，重启后会自动续接。';
@@ -387,6 +387,7 @@ export const DRAIN_STOP_REASON = '服务即将重启，本轮在此暂停，重�
 export const DRAIN_STOP_REASONS: Record<DrainReason, string> = {
   restart: DRAIN_STOP_REASON,
   account: '执行账号即将切换，请在此处停下，切换完成后会自动继续。',
+  handoff: '用户已发起交接，当前工作到此暂停，接下来整理交接说明。',
 };
 
 export { REPLY_PROMPT, WORK_PROMPT };
@@ -802,8 +803,21 @@ export class Runner implements MainEngine {
       // 切换账号且还在等后台任务结果：继续等任务跑完，不提前收尾
       if (this.limbo && !(reason === 'account' && this.awaitedTaskCount() > 0)) {
         this.finishTurn();
-      }
+      } else if (reason === 'handoff') this.stopAtHandoffBoundary();
     }
+  }
+
+  /** 同一批消息里可能紧接着启动另一个工具。复核所有并行调用，未完成时只撤销待回应的卡片。 */
+  private stopAtHandoffBoundary(): void {
+    if (this._drainReason !== 'handoff' || this._status !== 'running') return;
+    queueMicrotask(() => {
+      if (this._drainReason !== 'handoff' || this._status !== 'running' || this.interrupting) return;
+      if (this.prompts.length) {
+        this.cancelOpenPrompts();
+        this.syncPhase();
+      }
+      if (!this.activeToolUses.size) this.interrupt();
+    });
   }
 
   /** 清除内存队列中因排空暂存的 held(restart) 条目（排空取消、准备放行投递前调用） */
@@ -2166,10 +2180,11 @@ export class Runner implements MainEngine {
     let response: Json = {};
     try {
       if (this._draining) {
-        this._drainStoppedInTurn = true;
+        const stop = this._drainReason !== 'handoff' || ![...this.activeToolUses].some(id => id !== input.tool_use_id);
+        if (stop) this._drainStoppedInTurn = true;
         const stopReason = DRAIN_STOP_REASONS[this._drainReason];
         response = {
-          continue: false,
+          ...(stop ? { continue: false } : {}),
           stopReason,
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
@@ -2236,7 +2251,8 @@ export class Runner implements MainEngine {
             },
           };
         }
-        if (this._draining) {
+        if (this._draining && (this._drainReason !== 'handoff' ||
+            ![...this.activeToolUses].some(id => id !== toolUseId))) {
           this._drainStoppedInTurn = true;
           response = {
             ...response,
@@ -2525,6 +2541,14 @@ export class Runner implements MainEngine {
 
   // ───────────── 中断 ─────────────
 
+  private cancelOpenPrompts(): void {
+    this.cancelAllIntents();
+    for (const p of this.prompts) {
+      if (p.kind !== 'intent') this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
+    }
+    this.clearPrompts();
+  }
+
   interrupt(): void {
     if (!this.alive || (this._status !== 'running' && this._status !== 'starting')) return;
     this.interrupting = true;
@@ -2538,11 +2562,7 @@ export class Runner implements MainEngine {
     else this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
-    this.cancelAllIntents();
-    for (const p of this.prompts) {
-      if (p.kind !== 'intent') this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
-    }
-    this.clearPrompts();
+    this.cancelOpenPrompts();
     const seq = this.turnSeq;
     this.control
       .request('interrupt')
@@ -2551,6 +2571,8 @@ export class Runner implements MainEngine {
         if (this.turnSeq === seq && this.limbo) this.finishTurn();
       })
       .catch(() => {});
+    // 交接只请求停止生成，等真实的 result / 进程退出，不启用强杀计时器。
+    if (this._drainReason === 'handoff') return;
     if (this.killTimer) clearTimeout(this.killTimer);
     this.killTimer = setTimeout(() => {
       this.killTimer = null;
@@ -3173,6 +3195,7 @@ export class Runner implements MainEngine {
     this._phase = phase;
     this._phaseToolUseId = tid;
     this.hooks.onPhase?.(phase, tid);
+    if (phase !== 'tool-running') this.stopAtHandoffBoundary();
   }
 
   private syncPhase(): void {
@@ -3196,6 +3219,7 @@ export class Runner implements MainEngine {
     if (this._status === s && !error) return;
     this._status = s;
     this.hooks.onStatus(s, error);
+    if (s === 'running') this.stopAtHandoffBoundary();
   }
 
   // ───────────── 空闲回收 ─────────────

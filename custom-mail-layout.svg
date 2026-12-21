@@ -1,0 +1,793 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="940" viewBox="0 0 1440 940" xml:lang="zh-CN">
+<title>邮件 · 自定义域名邮箱</title>
+<desc>在浏览器中直接打开此文件即可体验分组和邮箱管理，按问号查看帮助。数据仅为示例。</desc>
+<style><![CDATA[
+svg{--bg:#191b1b;--side:#1f2121;--fg:#f3f4f1;--sub:#cdd1ce;--mute:#abb1ae;--dim:#999f9c;--line:#333737;--rule:#2c3030;--hover:#ffffff0a;--selected:#263d39;--accent:#8acdbc;--main:#8acdbc;--on:#112b25;--ok:#83c9a3;--bad:#f5a095;--layer:#222525;--pop:#272a2a;--border:#414645;--ill:#70978e;--field:#1c1f1f;--sky:#212c2a;--edge:#33413e;color-scheme:dark;background:var(--bg);font:14px "Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums;display:block;user-select:none;-webkit-user-select:none;touch-action:manipulation}
+svg.light{--bg:#fff;--side:#f6f7f6;--fg:#202524;--sub:#404946;--mute:#5c6663;--dim:#646f6b;--line:#e1e5e3;--rule:#e9ecea;--hover:#20302a0b;--selected:#dfefea;--accent:#156753;--main:#196955;--on:white;--ok:#25724b;--bad:#ac342e;--layer:#f5f7f6;--pop:white;--border:#d2d9d6;--ill:#6d9288;--field:white;--sky:#f0f5f3;--edge:#dbe7e2;color-scheme:light}
+text{dominant-baseline:central}text,use,.decor{pointer-events:none}
+.h{cursor:pointer;outline:none}.h>.back{fill:transparent;transition:fill .16s}.h:hover>.back,.row:hover>.glint{fill:var(--hover)}.h:focus-visible>.back,.h.aim>.back{stroke:var(--accent);stroke-width:2;fill:var(--hover)}.h:active>.back{fill:#76898220}
+.h.button,.h.small{transform-box:fill-box;transform-origin:center;transition:transform .16s}.h.button:active,.h.small:active{transform:scale(.95)}
+.h.button:hover{filter:brightness(1.07)}.h.small:hover use{color:var(--accent)}
+.drag{cursor:grab;touch-action:none}.grip{opacity:.45}.row:hover .grip{opacity:1}.pop{animation:appear .16s ease-out}.spin{transform-box:fill-box;transform-origin:center;animation:turn .8s linear infinite}@keyframes turn{to{transform:rotate(360deg)}}@keyframes appear{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+input,textarea,select,button{box-sizing:border-box;font:inherit;color:var(--fg);outline:none}input,textarea{user-select:text;-webkit-user-select:text}input::placeholder,textarea::placeholder{color:var(--dim)}#find{height:34px;width:100%;background:transparent;border:0;font-size:13px;padding:0 2px;display:block}.sbox:has(input:focus) rect:first-child{stroke:var(--accent)}
+form{box-sizing:border-box;pointer-events:auto;max-height:100%;width:100%;overflow:auto;font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;background:var(--pop);color:var(--fg);padding:26px;border-radius:18px;border:1px solid var(--border);box-shadow:0 15px 44px #0003}
+form h2{font-size:20px;font-weight:620;margin:0 0 12px;overflow-wrap:anywhere}form label{display:block;margin:16px 0 7px;color:var(--sub);font-size:13px}form p{margin:10px 0 14px;line-height:1.75;color:var(--mute);overflow-wrap:anywhere}form input,form select,form textarea{width:100%;min-width:0;height:40px;background:var(--field);border-radius:9px;border:1px solid var(--border);padding:0 10px}form textarea{height:114px;padding:10px}form input:focus,form select:focus,form textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button{height:38px;background:var(--layer);border:1px solid var(--border);border-radius:9px;padding:0 15px;cursor:pointer}button:hover{filter:brightness(1.12)}form footer{display:flex;justify-content:flex-end;gap:10px}form .flex{display:flex;align-items:center;gap:10px;color:var(--sub)}form .ok{background:var(--main);border:0;color:var(--on);font-weight:600}form .warn{background:#ab3a32;border:0;color:white}form .body{user-select:text;-webkit-user-select:text;overflow-wrap:anywhere;line-height:1.85;margin:18px 0 22px;white-space:pre-line}form #error{font-size:13px;color:var(--bad);min-height:24px;margin:6px 0}form .pair{display:flex;gap:12px;justify-content:space-between;padding:9px 0;border-bottom:1px solid var(--line);color:var(--sub)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+]]></style>
+<defs>
+<path id="i-desc" d="M12 3v18m-7-7 7 7 7-7" fill="none" stroke="currentColor" stroke-width="1.72" stroke-linejoin="round" stroke-linecap="round"/>
+<path id="i-inbox" d="M2 13l3-8q.4-1 2-1h10q1.6 0 2 1l3 8v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 13h6l2 3h4l2-3h6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-star" d="m12 2 3.06 6.31 6.94 1-5 4.9 1.15 6.79L12 17.8 5.85 21 7 14.21l-5-4.9 6.94-1Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="var(--star,none)"/>
+<path id="i-shield" d="M12 2 4 5v6q0 6 8 11 8-5 8-11V5ZM8.5 11.7l2.4 2.4 4.8-5" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-bill" d="M5 3h14v18l-3.5-2-3.5 2-3.5-2L5 21ZM9 8h6m-6 5h4" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-rss" d="M4 4a16 16 0 0 1 16 16M4 10a10 10 0 0 1 10 10M7 18.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-filter" d="M3 4h18v2l-7 8v5l-4 2v-7L3 6Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-trash" d="M3 6h18m-16 0 1.2 13q.1 2 2 2h7.6q1.9 0 2-2L19 6M9 6V3h6v3m-5 4v7m4-7v7" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-right" d="m9 6 6 6-6 6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-down" d="m6 9 6 6 6-6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-left" d="m15 6-6 6 6 6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-plus" d="M5 12h14M12 5v14" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-globe" d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM2 12h20M12 2Q3 12 12 22 21 12 12 2Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-panel" d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM9 4v16" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-sync" d="M20.5 4v6h-6M20 10a8.5 8.5 0 1 0-.7 6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-sun" d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-moon" d="M20.9 13.5A9 9 0 0 1 10.5 3.1a8 8 0 0 0 10.4 10.4Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-copy" d="M10 8h9q2 0 2 2v9q0 2-2 2h-9q-2 0-2-2v-9q0-2 2-2ZM15 5q0-2-2-2H5q-2 0-2 2v8q0 2 2 2" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-pen" d="m4 15 11.5-11.5q1.6-1.6 3.3 0l1.7 1.7q1.6 1.7 0 3.3L9 20l-6 1ZM14 5l5 5" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-search" d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-sliders" d="M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Zm7 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-folder" d="M3 6q0-2 2-2h5l2 2.6h7q2 0 2 2V18q0 2-2 2H5q-2 0-2-2Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-move" d="M20.5 10V8.3q0-2-2-2h-6L10 4H5a2 2 0 0 0-2 2v12q0 2 2 2h7M11 15h11m-4-4 4 4-4 4" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-more" d="M5 12h.01M12 12h.01M19 12h.01" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.5" fill="none"/>
+<path id="i-check" d="m4 12 5 5L20 6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-x" d="m6 6 12 12M6 18 18 6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-sort" d="M7 20V4m-4 4 4-4 4 4M17 4v16m-4-4 4 4 4-4" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-pause" d="M8 5v14m8-14v14" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-play" d="M7 4l12 8-12 8Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-undo" d="m8 4-5 5 5 5M3 9h12a6 6 0 0 1 0 12h-3" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-mail" d="M5 5h14q3 0 3 3v9q0 2-3 2H5q-3 0-3-2V8q0-3 3-3ZM3 7l9 6 9-6" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-accounts" d="M11 14H4q-2 0-2-2V5q0-2 2-2h13q2 0 2 2v3M3 5l7.5 5L18 5M20 14a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm-9 7q6-8 12 0" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-gmail" d="M3 20V5l9 7 9-7v15h-4v-8l-5 4-5-4v8Z" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-win" d="M3 5l18-3v20L3 19ZM3 12h18m-10-8v16" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-at" d="M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0ZM16.5 7.5v6c0 4.5 5.5 3.5 5.5-1.5a10 10 0 1 0-4.5 8.3" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-up" d="M12 21V3M5 10l7-7 7 7" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-arrow" d="M3 12h18m-7-7 7 7-7 7" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-read" d="M2.5 9 12 2l9.5 7v10q0 2-2 2h-15q-2 0-2-2ZM3 10l9 5 9-5" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-help" d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM9 9a3 3 0 1 1 4 2.83q-1 .34-1 2.17M12 17h.01" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.72" fill="none"/>
+<path id="i-grip" d="M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="3" fill="none"/>
+<filter id="shade" x="-.5" y="-.5" width="2" height="2"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#07100d" flood-opacity=".2"/></filter>
+<g id="logo">
+<rect x="1" y="4" width="32" height="24" rx="5.5" fill="var(--main)"/>
+<path d="M2 8l12 9a5 5 0 0 0 6 0l12-9" stroke="var(--side)" stroke-width="2.4" stroke-linejoin="round" fill="none"/>
+<path d="M2.5 26 12 17m10 0 9.5 9" stroke="var(--side)" stroke-width="1.65" fill="none"/>
+</g>
+<path id="postmark" d="M-42 0A42 42 0 0 1 42 0"/>
+<g id="art" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+<g transform="translate(320 83) rotate(-11)" opacity=".74">
+<circle r="59" stroke-width="1.65"/>
+<circle r="55.5" stroke-width=".85"/>
+<circle r="36" stroke-width="1.15"/>
+<text font-family="Segoe UI,Arial,sans-serif" font-weight="620" fill="currentColor" font-size="10.8" stroke="none" letter-spacing="2.55" text-anchor="middle"><textPath href="#postmark" startOffset="50%">LUMEN.STUDIO</textPath></text>
+<g stroke-width="1.85"><rect x="-20" y="-13.5" width="40" height="27" rx="3.5"/>
+<path d="M-19-11-2 2q2 1.5 4 0l17-13M-19 12-6-.5M19 12 6-.5"/></g>
+<g fill="currentColor" stroke="none"><circle cx="-46" cy="0" r="2.3"/><circle cx="46" cy="0" r="2.3"/></g>
+<path d="M-44 12A45.6 45.6 0 0 0 44 12" stroke-width="1.3"/>
+<path d="M-36 22A42 42 0 0 0 36 22" stroke-width=".85"/>
+</g>
+<g transform="translate(0 10) rotate(-2 320 83)" stroke-width="1.6" opacity=".53">
+<g transform="translate(0 51)"><path d="M44 0q18-10 36 0" opacity=".13"/><path d="M80 0q18 10 36 0" opacity=".28"/><path d="M116 0q18-10 36 0" opacity=".45"/><path d="M152 0q18 10 36 0" opacity=".65"/><path d="M188 0q18-10 36 0t32 1" opacity=".85"/><path d="M385 1q15 9 31-1t36 0" opacity=".82"/></g>
+<g transform="translate(0 61)"><path d="M44 0q18-10 36 0" opacity=".13"/><path d="M80 0q18 10 36 0" opacity=".28"/><path d="M116 0q18-10 36 0" opacity=".45"/><path d="M152 0q18 10 36 0" opacity=".65"/><path d="M188 0q18-10 36 0t32 1" opacity=".85"/><path d="M385 1q15 9 31-1t36 0" opacity=".82"/></g>
+<g transform="translate(0 71)"><path d="M44 0q18-10 36 0" opacity=".13"/><path d="M80 0q18 10 36 0" opacity=".28"/><path d="M116 0q18-10 36 0" opacity=".45"/><path d="M152 0q18 10 36 0" opacity=".65"/><path d="M188 0q18-10 36 0t32 1" opacity=".85"/><path d="M385 1q15 9 31-1t36 0" opacity=".82"/></g>
+<g transform="translate(0 81)"><path d="M44 0q18-10 36 0" opacity=".13"/><path d="M80 0q18 10 36 0" opacity=".28"/><path d="M116 0q18-10 36 0" opacity=".45"/><path d="M152 0q18 10 36 0" opacity=".65"/><path d="M188 0q18-10 36 0t32 1" opacity=".85"/><path d="M385 1q15 9 31-1t36 0" opacity=".82"/></g>
+<g transform="translate(0 91)"><path d="M44 0q18-10 36 0" opacity=".13"/><path d="M80 0q18 10 36 0" opacity=".28"/><path d="M116 0q18-10 36 0" opacity=".45"/><path d="M152 0q18 10 36 0" opacity=".65"/><path d="M188 0q18-10 36 0t32 1" opacity=".85"/><path d="M385 1q15 9 31-1t36 0" opacity=".82"/></g>
+</g></g>
+</defs>
+<g id="screen">
+<rect x="0" y="0" width="1440" height="940" rx="0" fill="var(--bg)" stroke="none" /><rect x="0" y="0" width="244" height="940" rx="0" fill="var(--side)" stroke="none" /><rect x="243" y="0" width="1" height="940" rx="0" fill="var(--line)" stroke="none" /><use href="#logo" x="25" y="26"/><text x="71" y="42" font-size="21" fill="var(--fg)" font-weight="650" text-anchor="start" >邮件</text><g class="h small" data-do="panel" tabindex="0" role="button" aria-label="收起导航" ><title>收起导航</title><rect x="195" y="25" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(203 33) scale(0.75)" color="var(--mute)"><use href="#i-panel" class=""/></g>
+</g>
+<text x="28" y="76" font-size="12" fill="var(--mute)" font-weight="560" text-anchor="start" >管理</text><g class="h " data-do="nav:domain" tabindex="0" role="button" aria-label="自定义邮箱" ><title>自定义邮箱</title><rect x="14" y="89.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><rect x="14" y="89.5" width="216" height="39" rx="10" fill="var(--selected)" stroke="none" /><g transform="translate(26.75 99.75) scale(0.7708333333333334)" color="var(--accent)"><use href="#i-globe" class=""/></g>
+<text x="58" y="109" font-size="14" fill="var(--accent)" font-weight="600" text-anchor="start" >自定义邮箱</text></g>
+<g class="h " data-do="nav:accounts" tabindex="0" role="button" aria-label="邮箱账户" ><title>邮箱账户</title><rect x="14" y="130.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 140.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-accounts" class=""/></g>
+<text x="58" y="150" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >邮箱账户</text><text x="214" y="150" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >4</text></g>
+<text x="28" y="211" font-size="12" fill="var(--mute)" font-weight="560" text-anchor="start" >分类</text><g class="h " data-do="cat:0" tabindex="0" role="button" aria-label="收件箱" ><title>收件箱</title><rect x="14" y="222.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 232.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-inbox" class=""/></g>
+<text x="58" y="242" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >收件箱</text><text x="214" y="242" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >4</text></g>
+<g class="h " data-do="cat:1" tabindex="0" role="button" aria-label="重要邮件" ><title>重要邮件</title><rect x="14" y="263.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 273.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-star" class=""/></g>
+<text x="58" y="283" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >重要邮件</text><text x="214" y="283" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >1</text></g>
+<g class="h " data-do="cat:2" tabindex="0" role="button" aria-label="验证码" ><title>验证码</title><rect x="14" y="304.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 314.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-shield" class=""/></g>
+<text x="58" y="324" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >验证码</text><text x="214" y="324" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >1</text></g>
+<g class="h " data-do="cat:3" tabindex="0" role="button" aria-label="账单" ><title>账单</title><rect x="14" y="345.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 355.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-bill" class=""/></g>
+<text x="58" y="365" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >账单</text><text x="214" y="365" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >1</text></g>
+<g class="h " data-do="cat:4" tabindex="0" role="button" aria-label="订阅" ><title>订阅</title><rect x="14" y="386.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 396.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-rss" class=""/></g>
+<text x="58" y="406" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >订阅</text><text x="214" y="406" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >1</text></g>
+<g class="h " data-do="cat:5" tabindex="0" role="button" aria-label="已过滤" ><title>已过滤</title><rect x="14" y="427.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 437.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-filter" class=""/></g>
+<text x="58" y="447" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >已过滤</text></g>
+<g class="h " data-do="cat:6" tabindex="0" role="button" aria-label="已删除" ><title>已删除</title><rect x="14" y="468.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 478.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-trash" class=""/></g>
+<text x="58" y="488" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >已删除</text></g>
+<text x="28" y="548" font-size="12" fill="var(--mute)" font-weight="550" text-anchor="start" >按账户查看</text><g class="h small" data-do="addacct" tabindex="0" role="button" aria-label="添加示例账户" ><title>添加示例账户</title><rect x="197" y="534" width="28" height="28" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(203 540) scale(0.6666666666666666)" color="var(--mute)"><use href="#i-plus" class=""/></g>
+</g>
+<g class="h " data-do="brand:0" tabindex="0" role="button" aria-label="Gmail" ><title>Gmail</title><rect x="14" y="560.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 570.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-gmail" class=""/></g>
+<text x="58" y="580" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >Gmail</text><text x="190" y="580" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >2</text><g transform="translate(205.5 572.5) scale(0.625)" color="var(--mute)"><use href="#i-right" class=""/></g>
+</g>
+<g class="h " data-do="brand:1" tabindex="0" role="button" aria-label="Outlook" ><title>Outlook</title><rect x="14" y="601.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 611.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-win" class=""/></g>
+<text x="58" y="621" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >Outlook</text><text x="190" y="621" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >1</text><g transform="translate(205.5 613.5) scale(0.625)" color="var(--mute)"><use href="#i-right" class=""/></g>
+</g>
+<g class="h " data-do="brand:2" tabindex="0" role="button" aria-label="163 邮箱" ><title>163 邮箱</title><rect x="14" y="642.5" width="216" height="39" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(26.75 652.75) scale(0.7708333333333334)" color="var(--mute)"><use href="#i-at" class=""/></g>
+<text x="58" y="662" font-size="14" fill="var(--sub)" font-weight="450" text-anchor="start" >163 邮箱</text><text x="190" y="662" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="end" >1</text><g transform="translate(205.5 654.5) scale(0.625)" color="var(--mute)"><use href="#i-right" class=""/></g>
+</g>
+<rect x="24" y="882" width="196" height="1" rx="0" fill="var(--line)" stroke="none" /><text x="28" y="911" font-size="12" fill="var(--dim)" font-weight="400" text-anchor="start" >示例数据</text><g class="h " data-do="reset" tabindex="0" role="button" aria-label="重置示例数据" ><title>重置示例数据</title><rect x="150" y="893" width="76" height="36" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(163.5 903.5) scale(0.625)" color="var(--mute)"><use href="#i-sync" class=""/></g>
+<text x="189" y="911" font-size="13" fill="var(--mute)" font-weight="400" text-anchor="start" >重置</text></g>
+<text x="286" y="43" font-size="22" fill="var(--fg)" font-weight="635" text-anchor="start" >自定义域名邮箱</text><g class="h small" data-do="theme" tabindex="0" role="button" aria-label="切换浅色" ><title>切换浅色</title><rect x="1366" y="26" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1373.5 33.5) scale(0.7916666666666666)" color="var(--sub)"><use href="#i-sun" class=""/></g>
+</g>
+<g class="h small" data-do="help" tabindex="0" role="button" aria-label="帮助与快捷键" ><title>帮助与快捷键</title><rect x="1326" y="26" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1333.5 33.5) scale(0.7916666666666666)" color="var(--sub)"><use href="#i-help" class=""/></g>
+</g>
+<rect x="1313" y="34" width="1" height="18" rx="0" fill="var(--border)" stroke="none" /><g class="h " data-do="sync" tabindex="0" role="button" aria-label="刷新示例视图" ><title>刷新示例视图</title><rect x="1219" y="25" width="84" height="36" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1228.5 34.5) scale(0.7083333333333334)" color="var(--sub)"><use href="#i-sync" class=""/></g>
+<text x="1254" y="43" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >刷新</text></g>
+<clipPath id="heroClip"><rect x="286" y="88" width="1112" height="164" rx="18"/></clipPath><rect x="286" y="88" width="1112" height="164" rx="18" fill="var(--sky)" stroke="var(--edge)" /><g clip-path="url(#heroClip)"><g transform="translate(952 88) scale(1)" color="var(--ill)" opacity="1"><use href="#art"/></g>
+</g>
+<g class="h " data-do="host" tabindex="0" role="button" aria-label="复制域名" ><title>复制域名</title><rect x="311" y="129" width="204.77999999999997" height="40" rx="8" fill="transparent" stroke="none" class="back"/><text x="316" y="149" font-size="31" fill="var(--fg)" font-weight="640" text-anchor="start" letter-spacing="-.6">lumen.studio</text></g>
+<g class="h small" data-do="host" tabindex="0" role="button" aria-label="复制域名" ><title>复制域名</title><rect x="514.78" y="136" width="28" height="28" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(520.78 142) scale(0.6666666666666666)" color="var(--sub)"><use href="#i-copy" class=""/></g>
+</g>
+<rect x="566.78" y="137" width="76" height="24" rx="12" fill="var(--ok)" stroke="none" opacity=".1"/><circle cx="580.78" cy="149" r="3.3" fill="var(--ok)"/><text x="591.78" y="149" font-size="12.5" fill="var(--ok)" font-weight="550" text-anchor="start" >已生效</text><text x="316" y="196" font-size="14" fill="var(--mute)" font-weight="400" text-anchor="start" >转发至</text><g class="h " data-do="target" tabindex="0" role="button" aria-label="复制 alex.lin@outlook.com" ><title>复制 alex.lin@outlook.com</title><rect x="376" y="180" width="167.20000000000002" height="32" rx="8" fill="transparent" stroke="none" class="back"/><text x="380" y="196" font-size="15" fill="var(--sub)" font-weight="510" text-anchor="start" >alex.lin@outlook.com</text></g>
+<g class="h small" data-do="forward" tabindex="0" role="button" aria-label="更改转发地址" ><title>更改转发地址</title><rect x="545.2" y="180" width="32" height="32" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(553.2 188) scale(0.6666666666666666)" color="var(--accent)"><use href="#i-pen" class=""/></g>
+</g>
+<text x="286" y="297" font-size="18" fill="var(--fg)" font-weight="610" text-anchor="start" >邮箱地址</text><text x="370" y="297" font-size="15" fill="var(--mute)" font-weight="500" text-anchor="start" >7</text><g class="h button" data-do="new" tabindex="0" role="button" aria-label="新建邮箱" ><title>新建邮箱</title><rect x="1284" y="278" width="114" height="38" rx="8" fill="transparent" stroke="none" class="back"/><rect x="1284" y="278" width="114" height="38" rx="10" fill="var(--main)" stroke="none" /><g transform="translate(1299.94 288.5) scale(0.7083333333333334)" color="var(--on)"><use href="#i-plus" class=""/></g>
+<text x="1352" y="297" font-size="14" fill="var(--on)" font-weight="630" text-anchor="middle" >新建邮箱</text></g>
+<g class="h button" data-do="filters" tabindex="0" role="button" aria-label="筛选" ><title>筛选</title><rect x="1234" y="278" width="38" height="38" rx="8" fill="transparent" stroke="none" class="back"/><rect x="1234" y="278" width="38" height="38" rx="10" fill="var(--layer)" stroke="var(--border)" /><g transform="translate(1244 288) scale(0.75)" color="var(--sub)"><use href="#i-sliders" class=""/></g>
+</g>
+<g class="sbox"><rect x="970" y="278" width="254" height="38" rx="10" fill="var(--field)" stroke="var(--border)" /><g transform="translate(979.5 288.5) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-search" class=""/></g>
+<text x="1004" y="297" font-size="13" fill="var(--dim)" font-weight="400" text-anchor="start" >搜索地址或备注</text><rect x="1195" y="287" width="19" height="20" rx="5" fill="var(--layer)" stroke="var(--line)" /><text x="1204.5" y="297" font-size="12" fill="var(--mute)" font-weight="400" text-anchor="middle" >/</text></g>
+<g class="h " data-do="group:0" tabindex="0" role="button" aria-label="全部" ><title>全部</title><rect x="277" y="331" width="52.56" height="37" rx="8" fill="transparent" stroke="none" class="back"/><text x="303.28" y="349" font-size="14" fill="var(--accent)" font-weight="600" text-anchor="middle" >全部</text><rect x="286" y="368" width="34.56" height="2.5" rx="1.2" fill="var(--accent)" stroke="none" /></g>
+<g class="h " data-do="group:1" tabindex="0" role="button" aria-label="工作" ><title>工作</title><rect x="340.56" y="331" width="52.56" height="37" rx="8" fill="transparent" stroke="none" class="back"/><text x="366.84000000000003" y="349" font-size="14" fill="var(--mute)" font-weight="450" text-anchor="middle" >工作</text></g>
+<g class="h " data-do="group:2" tabindex="0" role="button" aria-label="个人" ><title>个人</title><rect x="404.12" y="331" width="52.56" height="37" rx="8" fill="transparent" stroke="none" class="back"/><text x="430.4" y="349" font-size="14" fill="var(--mute)" font-weight="450" text-anchor="middle" >个人</text></g>
+<g class="h " data-do="group:3" tabindex="0" role="button" aria-label="订阅" ><title>订阅</title><rect x="467.68" y="331" width="52.56" height="37" rx="8" fill="transparent" stroke="none" class="back"/><text x="493.96000000000004" y="349" font-size="14" fill="var(--mute)" font-weight="450" text-anchor="middle" >订阅</text></g>
+<g class="h small" data-do="addgroup" tabindex="0" role="button" aria-label="新建分组" ><title>新建分组</title><rect x="531.24" y="334" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(537.74 340.5) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-plus" class=""/></g>
+</g>
+<rect x="286" y="382" width="1112" height="44" rx="9" fill="var(--layer)" stroke="none" /><g class="h small" data-do="all" tabindex="0" role="button" aria-label="选择本页" aria-pressed="false"><title>选择本页</title><rect x="290" y="387" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="396.5" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="h " data-do="sort" tabindex="0" role="button" aria-label="切换排序" ><title>切换排序</title><rect x="333" y="388" width="102" height="32" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="404" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="start" >邮箱地址</text><g transform="translate(400 397) scale(0.5833333333333334)" color="var(--dim)"><use href="#i-sort" class=""/></g>
+</g>
+<text x="740" y="404" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="start" >备注</text><text x="1192" y="404" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="start" >转发状态</text><text x="1054" y="404" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="start" >分组</text><text x="1359" y="404" font-size="13" fill="var(--mute)" font-weight="500" text-anchor="middle" >操作</text><g class="row" data-row="1"><rect x="286" y="426" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="426" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="490" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:1" tabindex="0" role="button" aria-label="hello@lumen.studio · 对外联系 · 工作 · 编辑" data-drag="1"><title>hello@lumen.studio · 对外联系 · 工作 · 编辑</title><rect x="335" y="429" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="458.5" font-size="15" fill="var(--fg)" font-weight="600">hello<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="458.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >对外联系</text><g transform="translate(1054.5 451) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="458.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >工作</text></g>
+<g class="h small" data-do="copy:1" tabindex="0" role="button" aria-label="复制 hello@lumen.studio" ><title>复制 hello@lumen.studio</title><rect x="484.15" y="443.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(491.65 451) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:1" tabindex="0" role="button" aria-label="暂停转发" ><title>暂停转发</title><rect x="1187" y="442.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="458.5" r="3.5" fill="var(--ok)"/><text x="1210" y="458.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >转发中</text></g>
+<g class="h small" data-do="sel:1" tabindex="0" role="button" aria-label="选择 hello@lumen.studio" aria-pressed="false"><title>选择 hello@lumen.studio</title><rect x="290" y="441.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="451" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="1"><rect x="269" y="441.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 451) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:1" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="441.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 450) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:1" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="441.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 449.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<g class="row" data-row="2"><rect x="286" y="491" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="491" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="555" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:2" tabindex="0" role="button" aria-label="design@lumen.studio · 项目协作 · 工作 · 编辑" data-drag="2"><title>design@lumen.studio · 项目协作 · 工作 · 编辑</title><rect x="335" y="494" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="523.5" font-size="15" fill="var(--fg)" font-weight="600">design<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="523.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >项目协作</text><g transform="translate(1054.5 516) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="523.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >工作</text></g>
+<g class="h small" data-do="copy:2" tabindex="0" role="button" aria-label="复制 design@lumen.studio" ><title>复制 design@lumen.studio</title><rect x="496.75" y="508.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(504.25 516) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:2" tabindex="0" role="button" aria-label="暂停转发" ><title>暂停转发</title><rect x="1187" y="507.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="523.5" r="3.5" fill="var(--ok)"/><text x="1210" y="523.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >转发中</text></g>
+<g class="h small" data-do="sel:2" tabindex="0" role="button" aria-label="选择 design@lumen.studio" aria-pressed="false"><title>选择 design@lumen.studio</title><rect x="290" y="506.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="516" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="2"><rect x="269" y="506.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 516) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:2" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="506.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 515) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:2" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="506.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 514.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<g class="row" data-row="3"><rect x="286" y="556" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="556" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="620" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:3" tabindex="0" role="button" aria-label="me@lumen.studio · 个人收件 · 个人 · 编辑" data-drag="3"><title>me@lumen.studio · 个人收件 · 个人 · 编辑</title><rect x="335" y="559" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="588.5" font-size="15" fill="var(--fg)" font-weight="600">me<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="588.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >个人收件</text><g transform="translate(1054.5 581) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="588.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >个人</text></g>
+<g class="h small" data-do="copy:3" tabindex="0" role="button" aria-label="复制 me@lumen.studio" ><title>复制 me@lumen.studio</title><rect x="471.85" y="573.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(479.35 581) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:3" tabindex="0" role="button" aria-label="暂停转发" ><title>暂停转发</title><rect x="1187" y="572.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="588.5" r="3.5" fill="var(--ok)"/><text x="1210" y="588.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >转发中</text></g>
+<g class="h small" data-do="sel:3" tabindex="0" role="button" aria-label="选择 me@lumen.studio" aria-pressed="false"><title>选择 me@lumen.studio</title><rect x="290" y="571.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="581" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="3"><rect x="269" y="571.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 581) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:3" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="571.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 580) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:3" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="571.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 579.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<g class="row" data-row="4"><rect x="286" y="621" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="621" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="685" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:4" tabindex="0" role="button" aria-label="invoices@lumen.studio · 账单与发票 · 工作 · 编辑" data-drag="4"><title>invoices@lumen.studio · 账单与发票 · 工作 · 编辑</title><rect x="335" y="624" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="653.5" font-size="15" fill="var(--fg)" font-weight="600">invoices<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="653.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >账单与发票</text><g transform="translate(1054.5 646) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="653.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >工作</text></g>
+<g class="h small" data-do="copy:4" tabindex="0" role="button" aria-label="复制 invoices@lumen.studio" ><title>复制 invoices@lumen.studio</title><rect x="509.80000000000007" y="638.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(517.3000000000001 646) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:4" tabindex="0" role="button" aria-label="暂停转发" ><title>暂停转发</title><rect x="1187" y="637.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="653.5" r="3.5" fill="var(--ok)"/><text x="1210" y="653.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >转发中</text></g>
+<g class="h small" data-do="sel:4" tabindex="0" role="button" aria-label="选择 invoices@lumen.studio" aria-pressed="false"><title>选择 invoices@lumen.studio</title><rect x="290" y="636.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="646" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="4"><rect x="269" y="636.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 646) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:4" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="636.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 645) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:4" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="636.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 644.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<g class="row" data-row="5"><rect x="286" y="686" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="686" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="750" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:5" tabindex="0" role="button" aria-label="weekly@lumen.studio · 每周简报 · 订阅 · 编辑" data-drag="5"><title>weekly@lumen.studio · 每周简报 · 订阅 · 编辑</title><rect x="335" y="689" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="718.5" font-size="15" fill="var(--fg)" font-weight="600">weekly<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="718.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >每周简报</text><g transform="translate(1054.5 711) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="718.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >订阅</text></g>
+<g class="h small" data-do="copy:5" tabindex="0" role="button" aria-label="复制 weekly@lumen.studio" ><title>复制 weekly@lumen.studio</title><rect x="502" y="703.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(509.5 711) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:5" tabindex="0" role="button" aria-label="暂停转发" ><title>暂停转发</title><rect x="1187" y="702.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="718.5" r="3.5" fill="var(--ok)"/><text x="1210" y="718.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >转发中</text></g>
+<g class="h small" data-do="sel:5" tabindex="0" role="button" aria-label="选择 weekly@lumen.studio" aria-pressed="false"><title>选择 weekly@lumen.studio</title><rect x="290" y="701.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="711" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="5"><rect x="269" y="701.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 711) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:5" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="701.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 710) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:5" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="701.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 709.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<g class="row" data-row="6"><rect x="286" y="751" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="751" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="815" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:6" tabindex="0" role="button" aria-label="shopping@lumen.studio · 购物通知 · 个人 · 编辑" data-drag="6"><title>shopping@lumen.studio · 购物通知 · 个人 · 编辑</title><rect x="335" y="754" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="783.5" font-size="15" fill="var(--fg)" font-weight="600">shopping<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="783.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >购物通知</text><g transform="translate(1054.5 776) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="783.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >个人</text></g>
+<g class="h small" data-do="copy:6" tabindex="0" role="button" aria-label="复制 shopping@lumen.studio" ><title>复制 shopping@lumen.studio</title><rect x="513.85" y="768.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(521.35 776) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:6" tabindex="0" role="button" aria-label="启用转发" ><title>启用转发</title><rect x="1187" y="767.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="783.5" r="3.5" fill="var(--dim)"/><text x="1210" y="783.5" font-size="13" fill="var(--mute)" font-weight="400" text-anchor="start" >已暂停</text></g>
+<g class="h small" data-do="sel:6" tabindex="0" role="button" aria-label="选择 shopping@lumen.studio" aria-pressed="false"><title>选择 shopping@lumen.studio</title><rect x="290" y="766.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="776" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="6"><rect x="269" y="766.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 776) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:6" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="766.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 775) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:6" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="766.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 774.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<g class="row" data-row="7"><rect x="286" y="816" width="1112" height="65" rx="8" fill="transparent" stroke="none" /><rect x="286" y="816" width="1112" height="65" rx="8" fill="transparent" stroke="none" class="glint"/><rect x="286" y="880" width="1112" height="1" rx="0" fill="var(--rule)" stroke="none" /><g class="h drag" data-do="edit:7" tabindex="0" role="button" aria-label="beta@lumen.studio · 产品内测 · 订阅 · 编辑" data-drag="7"><title>beta@lumen.studio · 产品内测 · 订阅 · 编辑</title><rect x="335" y="819" width="849" height="59" rx="8" fill="transparent" stroke="none" class="back"/><text x="339" y="848.5" font-size="15" fill="var(--fg)" font-weight="600">beta<tspan font-weight="400" fill="var(--sub)">@lumen.studio</tspan></text><text x="740" y="848.5" font-size="14" fill="var(--sub)" font-weight="400" text-anchor="start" >产品内测</text><g transform="translate(1054.5 841) scale(0.625)" color="var(--dim)"><use href="#i-folder" class=""/></g>
+<text x="1077" y="848.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >订阅</text></g>
+<g class="h small" data-do="copy:7" tabindex="0" role="button" aria-label="复制 beta@lumen.studio" ><title>复制 beta@lumen.studio</title><rect x="483.7" y="833.5" width="30" height="30" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(491.2 841) scale(0.625)" color="var(--mute)"><use href="#i-copy" class=""/></g>
+</g>
+<g class="h " data-do="toggle:7" tabindex="0" role="button" aria-label="暂停转发" ><title>暂停转发</title><rect x="1187" y="832.5" width="80" height="32" rx="8" fill="transparent" stroke="none" class="back"/><circle cx="1197" cy="848.5" r="3.5" fill="var(--ok)"/><text x="1210" y="848.5" font-size="13" fill="var(--sub)" font-weight="400" text-anchor="start" >转发中</text></g>
+<g class="h small" data-do="sel:7" tabindex="0" role="button" aria-label="选择 beta@lumen.studio" aria-pressed="false"><title>选择 beta@lumen.studio</title><rect x="290" y="831.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><rect x="299.5" y="841" width="15" height="15" rx="4" fill="none" stroke="var(--dim)" /></g>
+<g class="grip drag" data-drag="7"><rect x="269" y="831.5" width="21" height="34" rx="0" fill="transparent" stroke="none" /><g transform="translate(272.5 841) scale(0.625)" color="var(--dim)"><use href="#i-grip" class=""/></g>
+</g>
+<g class="h small" data-do="move:7" tabindex="0" role="button" aria-label="移动到分组" ><title>移动到分组</title><rect x="1322" y="831.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1330.5 840) scale(0.7083333333333334)" color="var(--mute)"><use href="#i-move" class=""/></g>
+</g>
+<g class="h small" data-do="more:7" tabindex="0" role="button" aria-label="更多操作" ><title>更多操作</title><rect x="1361" y="831.5" width="34" height="34" rx="8" fill="transparent" stroke="none" class="back"/><g transform="translate(1369 839.5) scale(0.75)" color="var(--sub)"><use href="#i-more" class=""/></g>
+</g>
+</g>
+<text x="1394" y="912" font-size="12" fill="var(--mute)" font-weight="400" text-anchor="end" >6 个转发中 · 1 个已暂停</text><g transform="translate(287.5 904.5) scale(0.625)" color="var(--dim)"><use href="#i-move" class=""/></g>
+<text x="314" y="912" font-size="12" fill="var(--dim)" font-weight="400" text-anchor="start" >拖动地址可排序，拖到分组名上可移组</text>
+</g>
+<g id="overlay"/><g id="toast" aria-live="polite"/><g id="ghost" pointer-events="none"/>
+<script><![CDATA[
+function drawMail(live){
+'use strict'
+const host='lumen.studio', html='http://www.w3.org/1999/xhtml', NS='http://www.w3.org/2000/svg'
+const categories=['收件箱','重要邮件','验证码','账单','订阅','已过滤','已删除'],symbols=['inbox','star','shield','bill','rss','filter','trash'],brands=['Gmail','Outlook','163 邮箱','其他邮箱'],logos=['gmail','win','at','mail']
+const fresh=()=>({
+  target:'alex.lin@outlook.com',groups:['工作','个人','订阅'],next:300,
+  aliases:[['hello','对外联系',1],['design','项目协作',1],['me','个人收件',2],['invoices','账单与发票',1],['weekly','每周简报',3],['shopping','购物通知',2,1],['beta','产品内测',3]].map(([name,note,g,off],i)=>({id:i+1,name,note,g,off:!!off})),
+  accounts:['alex.studio@gmail.com','studio.team@gmail.com','alex.lin@outlook.com','archive@163.com'].map((name,i)=>({id:101+i,name,note:''})),
+  messages:[
+    ['林晓','春季设计评审 · 周五 14:00','我整理了新版首页的设计稿，周五下午一起过一下，重点看导航和搜索体验。','xiao@example.com','09:48',0,0,1,1],
+    ['Studio ID','登录验证码为 628 103','验证码 628103，十分钟以内有效。如果你没有登录，请忽略这封邮件。','verify@example.org','09:20',2,2,1,0,'628103'],
+    ['Cloud Desk','本月工作区账单已出','工作区本月的账单已生成，可在账户中心查看明细。','billing@example.com','昨天',1,3,1],
+    ['Type Notes','本周精选 · 字体与阅读','本周聊聊中文字体的字面、字重和正文排版。','letters@example.net','昨天',3,4,1],
+    ['陈一','品牌手册最终版','配色、图标和尺寸已确认。下周的对外材料都使用这版手册。','chen@example.com','周一',1,0,0,1],
+    ['Daily Picks','今日精选推荐','本期编辑推荐已归档。','news@example.org','周一',2,5,0],
+    ['Studio Calendar','会议时间变更','会议已改到周三上午。','calendar@example.com','周日',0,0,0]
+  ].map(([name,note,body,sender,time,a,c,u,s,code],i)=>({id:201+i,name,note,body,sender,time,a:101+a,c,u:!!u,s:!!s,code}))
+})
+let D=fresh(),view='domain',category=0,account=0,group=0,expanded=-1,filter=0,sort=0,query='',page=0,sel=[],light=false,drawer=false,fold=false,busy=false,searching=false
+let W=1440,H=940,narrow,compact,small,nav,L,R,A,B,M,Y,height,size,rows,shown,pages
+const domain=()=>view==='domain',mail=()=>view==='mail',data=()=>domain()?D.aliases:mail()?D.messages:D.accounts
+const get=n=>data().find(m=>m.id===Number(n)),chosen=n=>n?[get(n)].filter(Boolean):sel.map(get).filter(Boolean)
+const addr=m=>domain()?m.name+'@'+host:mail()?m.sender:m.name
+const provider=m=>({'gmail.com':0,'outlook.com':1,'hotmail.com':1,'163.com':2}[m.name.split('@').pop()]??3)
+const inCat=(m,k)=>k===0?m.c<5:k===1?m.s&&m.c<6:m.c===k
+const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&apos;')
+const co=c=>c[0]==='#'||['none','transparent','currentColor'].includes(c)?c:`var(--${c})`
+const len=(s,z=14)=>Array.from(String(s)).reduce((n,ch)=>n+z*(/[^\x00-\xff]/.test(ch)?1.02:/[ilIj.,'| !]/.test(ch)?.3:/[mwMOAW@]/.test(ch)?.92:/[A-Z0-9]/.test(ch)?.65:.57),0)
+function cut(s,m,z=14){if(len(s,z)<=m)return s;const chars=Array.from(s);while(chars.length&&len(chars.join('')+'…',z)>m)chars.pop();return chars.join('')+'…'}
+const box=(x,y,w,h,c='none',rx=0,st='none',extra='')=>`<rect x="${x}" y="${y}" width="${Math.max(0,w)}" height="${h}" rx="${rx}" fill="${co(c)}" stroke="${co(st)}" ${extra}/>`
+const text=(x,y,s,z=14,c='fg',b=400,a='start',extra='')=>`<text x="${x}" y="${y}" font-size="${z}" fill="${co(c)}" font-weight="${b}" text-anchor="${a}" ${extra}>${esc(s)}</text>`
+const dot=(x,y,r,c)=>`<circle cx="${x}" cy="${y}" r="${r}" fill="${co(c)}"/>`
+const icon=(ic,x,y,z=18,c='mute',cls='')=>`<g transform="translate(${x-z/2} ${y-z/2}) scale(${z/24})" color="${co(c)}"><use href="#i-${ic}" class="${cls}"/></g>`
+const hit=(action,x,y,w,h,content,title,cls='',extra='')=>`<g class="h ${cls}" data-do="${action}" tabindex="0" role="button" aria-label="${esc(title)}" ${extra}><title>${esc(title)}</title>${box(x,y,w,h,'transparent',8,'none','class="back"')}${content}</g>`
+const ib=(a,x,y,ic,label,c='mute',z=18,w=34)=>hit(a,x-w/2,y-w/2,w,w,icon(ic,x,y,z,c,ic==='sync'&&a==='sync'&&busy?'spin':''),label,'small')
+function button(a,x,y,w,s,ic,primary=false,h=38){
+ const c=primary?'on':'sub'
+ return hit(a,x,y-h/2,w,h,box(x,y-h/2,w,h,primary?'main':'layer',10,primary?'none':'border')+(ic?icon(ic,x+(w-len(s))/2-4,y,17,c):'')+text(x+w/2+(ic?11:0),y,s,14,c,primary?630:500,'middle'),s,'button')
+}
+const check=(a,x,y,k,title)=>hit(a,x-17,y-17,34,34,box(x-7.5,y-7.5,15,15,k?'main':'none',4,k?'main':'dim')+(k===2?box(x-4,y-1,8,2,'on',1):k?icon('check',x,y,13,'on'):''),title,'small',`aria-pressed="${!!k}"`)
+const foreign=(x,y,w,h,s)=>`<foreignObject x="${x}" y="${y}" width="${w}" height="${h}"><div xmlns="${html}" style="height:100%">${s}</div></foreignObject>`
+function collect(){
+ const q=query.trim().toLowerCase()
+ rows=data().filter(m=>(domain()?(!group||m.g===group)&&(!filter||m.off===(filter===2)):mail()?inCat(m,category)&&(!account||account===m.a)&&(!filter||m.u===(filter===1)):true)&&[m.name,addr(m),m.note,m.body,domain()?D.groups[m.g-1]:''].join(' ').toLowerCase().includes(q))
+ if(sort)rows.sort((a,b)=>sort*a.name.localeCompare(b.name,'zh-CN'))
+ pages=Math.max(1,Math.ceil(rows.length/size));page=Math.min(pages-1,Math.max(0,page))
+ shown=rows.slice(page*size,(page+1)*size);sel=sel.filter(id=>rows.some(m=>m.id===id))
+}
+function sidebar(){
+ let n=nav,u=compact?35:41,y=compact?92:109
+ let b=box(0,0,n,H,'side')+box(n-1,0,1,H,'line')+`<use href="#logo" x="25" y="${compact?19:26}"/>`+text(71,compact?35:42,'邮件',21,'fg',650)+ib('panel',n-32,compact?35:42,'panel',drawer?'关闭导航':'收起导航')
+ function link(a,title,ic,active,count='',arrow=false){
+   const s=hit(a,14,y-u/2+1,n-28,u-2,(active?box(14,y-u/2+1,n-28,u-2,'selected',10):'')+icon(ic,36,y,18.5,active?'accent':'mute')+text(58,y,title,14,active?'accent':'sub',active?600:450)+(count?text(n-(arrow?54:30),y,count,13,'mute',500,'end'):'')+(arrow?icon(arrow,n-31,y,15,'mute'):''),title)
+   y+=u;return s
+ }
+ b+=text(28,y-33,'管理',12,'mute',560)
+ b+=link('nav:domain','自定义邮箱','globe',domain())+link('nav:accounts','邮箱账户','accounts',view==='accounts',D.accounts.length)
+ y+=compact?39:51;b+=text(28,y-31,'分类',12,'mute',560)
+ categories.forEach((label,k)=>b+=link('cat:'+k,label,symbols[k],mail()&&!account&&category===k,D.messages.filter(m=>m.u&&inCat(m,k)).length))
+ y+=compact?11:19
+ if(y+58<H-58){
+ b+=text(28,y,'按账户查看',12,'mute',550)+ib('addacct',n-33,y,'plus','添加示例账户','mute',16,28)
+ y+=32
+ brands.forEach((brand,k)=>{
+ const list=D.accounts.filter(a=>provider(a)===k)
+ if(!list.length||y+u/2>H-60)return
+ b+=link('brand:'+k,brand,logos[k],false,list.length,expanded===k?'down':'right')
+ if(expanded===k)for(const a of list){
+   if(y+16>H-62)break
+   b+=hit('acct:'+a.id,22,y-16,n-40,32,dot(37,y,2.4,'dim')+text(52,y,cut(a.note||a.name,n-76,12.5),12.5,account===a.id?'accent':'mute'),a.name);y+=32
+ }
+ })
+ }
+ return b+box(24,H-58,n-48,1,'line')+text(28,H-29,'示例数据',12,'dim')+hit('reset',n-94,H-47,76,36,icon('sync',n-73,H-29,15)+text(n-55,H-29,'重置',13,'mute'),'重置示例数据')
+}
+function header(){
+ let x=L,y=compact?35:43,s=domain()?'自定义域名邮箱':mail()?account?D.accounts.find(m=>m.id===account)?.name:categories[category]:'邮箱账户',b=''
+ if(narrow||fold){b+=ib('panel',x+12,y,'panel','展开导航','sub',20);x+=40}
+ const z=small?18:22
+ b+=text(x,y,cut(s||'收件箱',R-x-(small?108:220),z),z,'fg',635)
+ b+=ib('theme',R-15,y,light?'moon':'sun',light?'切换深色':'切换浅色','sub',19)+ib('help',R-55,y,'help','帮助与快捷键','sub',19)
+ b+=small?ib('sync',R-93,y,'sync','刷新'):box(R-85,y-9,1,18,'border')+hit('sync',R-179,y-18,84,36,icon('sync',R-161,y,17,'sub',busy?'spin':'')+text(R-144,y,busy?'刷新中':'刷新',13,'sub'),'刷新示例视图')
+ return b
+}
+function hero(y,h){
+ const x=L+(small?18:30),cy=y+h/2,dy=cy-(small?17:21),ty=cy+(small?20:26),s=h/164,z=small?22:31,w=len(host,z),badge=x+w+(small?35:53)
+ let b=`<clipPath id="heroClip"><rect x="${L}" y="${y}" width="${A}" height="${h}" rx="18"/></clipPath>`+box(L,y,A,h,'sky',18,'edge')
+ if(A>560)b+=`<g clip-path="url(#heroClip)"><g transform="translate(${R-446*s} ${y}) scale(${s})" color="var(--ill)" opacity="${A<710?.54:1}"><use href="#art"/></g></g>`
+ b+=hit('host',x-5,dy-20,w+7,40,text(x,dy,host,z,'fg',640,'start','letter-spacing="-.6"'),'复制域名')+ib('host',x+w+15,dy+1,'copy','复制域名','sub',16,28)
+ b+=box(badge,dy-12,76,24,'ok',12,'none','opacity=".1"')+dot(badge+14,dy,3.3,'ok')+text(badge+25,dy,'已生效',12.5,'ok',550)
+ const tx=x+(small?52:64),fz=small?13:15,ad=cut(D.target,Math.min(A-(small?116:152),A>=735?A-430:300),fz),tw=len(ad,fz)
+ b+=text(x,ty,'转发至',small?13:14,'mute')+hit('target',tx-4,ty-16,tw+10,32,text(tx,ty,ad,fz,'sub',510),'复制 '+D.target)+ib('forward',tx+tw+24,ty,'pen','更改转发地址','accent',16,32)
+ return b
+}
+
+function toolbar(y){
+ const title=domain()?'邮箱地址':mail()?'邮件列表':'已连接账户',z=small?16:18,short=small&&(searching||query)
+ let b=short?'':text(L,y,title,z,'fg',610)+text(L+title.length*z+12,y,rows.length,15,'mute',500),end=R
+ if(!mail()&&!short){
+   const w=small?100:114
+   b+=button(domain()?'new':'addacct',end-w,y,w,domain()?'新建邮箱':'添加账户','plus',true);end-=w+(small?6:12)
+ }
+ if(view!=='accounts'){
+   end-=38;b+=hit('filters',end,y-19,38,38,box(end,y-19,38,38,filter?'selected':'layer',10,filter?'accent':'border')+icon('sliders',end+19,y,18,filter?'accent':'sub')+(filter?dot(end+31,y-12,3,'accent'):''),'筛选','button');end-=small?4:10
+ }
+ if(small&&!short)return b+ib('search',end-17,y,'search','搜索')
+ let w=small?end-L:A>915?254:A>795?212:180,x=end-w,placeholder=domain()?'搜索地址或备注':mail()?'搜索邮件':'搜索账户'
+ b+=`<g class="sbox">`+box(x,y-19,w,38,'field',10,query?'accent':'border')+icon('search',x+18,y,17)
+ b+=live?foreign(x+32,y-17,w-65,34,`<input id="find" type="text" autocomplete="off" aria-label="搜索" placeholder="${placeholder}" value="${esc(query)}"/>`):text(x+34,y,placeholder,13,'dim')
+ return b+(query||searching?ib('clear',end-17,y,'x','清空搜索','mute',16,29):box(end-29,y-10,19,20,'layer',5,'line')+text(end-19.5,y,'/',12,'mute',400,'middle'))+'</g>'
+}
+function tabs(y){
+ const names=['全部',...D.groups]
+ let b='',x=L
+ if(names.reduce((n,s)=>n+len(s)+35,0)+75>A){
+   b=button('groups',L,y,146,names[group]+'  ▾','folder',false,34);x=R-74
+ }else names.forEach((s,k)=>{
+   const w=len(s)+6,on=k===group
+   b+=hit('group:'+k,x-9,y-18,w+18,37,text(x+w/2,y,s,14,on?'accent':'mute',on?600:450,'middle')+(on?box(x,y+19,w,2.5,'accent',1.2):''),s)
+   x+=w+29
+ })
+ b+=ib('addgroup',x+6,y,'plus','新建分组','mute',17,30)
+ if(group)b+=ib('groupmenu',x+41,y,'more','管理当前分组','mute',18,30)
+ return b
+}
+function tableHead(){
+ const y=Y-22,n=shown.filter(m=>sel.includes(m.id)).length
+ let b=box(L,Y-44,A,44,sel.length?'selected':'layer',9)+check('all',L+21,y,n?n===shown.length?1:2:0,'选择本页')
+ if(sel.length){
+   b+=text(L+47,y,'已选 '+sel.length+' 项',13,'accent',550)
+   let x=R-5
+   function cmd(a,ic,s,w=72){
+     const c=a==='delete'?'bad':'accent'
+     if(small){b+=ib(a,x-18,y,ic,s,c,17);x-=37}
+     else{b+=hit(a,x-w,y-17,w,34,icon(ic,x-w+16,y,16,c)+text(x-w+31,y,s,13,c,500),s);x-=w+4}
+   }
+   cmd('none','x','取消');cmd('delete',mail()&&category===6?'undo':'trash',mail()&&category===6?'还原':'删除')
+   if(domain()){const on=chosen().every(m=>m.off);cmd('toggle',on?'play':'pause',on?'启用':'暂停')}
+   if(mail())cmd('read','read',chosen().every(m=>!m.u)?'标为未读':'标为已读',98)
+   if(view!=='accounts')cmd('move','move','移动')
+   cmd('copy','copy','复制')
+   return b
+ }
+ const title=domain()?'邮箱地址':mail()?'发件人':'邮箱账户'
+ b+=hit('sort',B-6,y-16,102,32,text(B,y,title,13,'mute',500)+icon(sort===1?'up':sort===-1?'desc':'sort',B+title.length*13+16,y,14,sort?'accent':'dim'),'切换排序')
+ if(!small){
+   if(domain()){b+=text(M,y,'备注',13,'mute',500)+text(R-206,y,'转发状态',13,'mute',500);if(A>865)b+=text(R-344,y,'分组',13,'mute',500)}
+   else if(mail())b+=text(M,y,'主题',13,'mute',500)+text(R-194,y,'时间',13,'mute',500)
+   else b+=text(M,y,'服务商',13,'mute',500)+text(R-206,y,'连接状态',13,'mute',500)
+ }
+ return b+text(R-39,y,'操作',13,'mute',500,'middle')
+}
+function item(m,j){
+ const id=m.id,y=Y+(j+.5)*height,top=y-height/2,last=R-20,addrText=addr(m),stop=R-(small?79:206),z=small?13:15,limit=(small?stop:M-12)-B
+ let out=`<g class="row" data-row="${id}">`+box(L,top,A,height,sel.includes(id)?'selected':'transparent',8)+box(L,top,A,height,'transparent',8,'none','class="glint"')+box(L,top+height-1,A,1,'rule')
+ let content=''
+ if(domain()){
+   const title=cut(addrText,limit-38,z),w=len(title,z),note=m.note||'—',g=D.groups[m.g-1]||'未分组',status=m.off?'已暂停':'转发中',yy=y-(small?11:0)
+   content+=title===addrText?`<text x="${B}" y="${yy}" font-size="${z}" fill="var(--fg)" font-weight="600">${esc(m.name)}<tspan font-weight="400" fill="var(--sub)">@${host}</tspan></text>`:text(B,yy,title,z,'fg',550)
+   if(!small){
+     const col=A>865?R-344:stop
+     content+=text(M,y,cut(note,col-M-13),14,'sub')
+     if(A>865)content+=icon('folder',col+8,y,15,'dim')+text(col+23,y,cut(g,97,13),13,'sub')
+   }else content+=text(B,y+12,cut(note+' · '+g,limit-56,11.5),11.5,'mute')+text(stop-5,y+12,status,11.5,m.off?'dim':'ok',500,'end')
+   out+=hit('edit:'+id,B-4,top+3,stop-B-4,height-6,content,addrText+' · '+note+' · '+g+' · 编辑','drag',`data-drag="${id}"`)
+   out+=ib('copy:'+id,B+w+16,yy,'copy','复制 '+addrText,'mute',15,30)
+   if(!small)out+=hit('toggle:'+id,stop-5,y-16,80,32,dot(stop+5,y,3.5,m.off?'dim':'ok')+text(stop+18,y,status,13,m.off?'mute':'sub'),(m.off?'启用':'暂停')+'转发')
+ }else if(mail()){
+   const x=B+(small?0:30)
+   content+=text(x,y-(small?11:0),cut(m.name,(small?stop:M)-x-10),14,m.u?'fg':'sub',m.u?630:440)
+   if(m.u)content+=dot(L+3,y,3,'accent')
+   content+=text(small?B:M,small?y+12:y,cut(m.note,small?limit:R-209-M,small?12:14),small?12:14,m.u?'fg':'mute',m.u?550:400)
+   if(!small)content+=text(R-194,y,m.time,13,'mute')
+   out+=hit('open:'+id,B-4,top+3,(small?stop:R-116)-B,height-6,content,m.name+' · '+m.note,'drag',`data-drag="${id}"`)
+   if(!small)out+=`<g style="--star:${m.s?'var(--accent)':'none'}">`+ib('star:'+id,B+7,y,'star',m.s?'取消重要':'标为重要',m.s?'accent':'mute',17,28)+'</g>'+ib('copy:'+id,R-98,y,'copy',m.code?'复制验证码':'复制发件地址','mute',16)
+ }else{
+   content+=icon(logos[provider(m)],B+10,y,18)+text(B+30,y-(m.note?9:0),cut(addrText,limit-34),14,'fg',530)+(m.note?text(B+30,y+12,cut(m.note,limit-34,12),12,'mute'):'')
+   if(!small)content+=text(M,y,brands[provider(m)],14,'sub')+dot(stop+4,y,3.5,'ok')+text(stop+18,y,'已连接',13,'sub')
+   out+=hit('acct:'+id,B-5,top+3,stop-B,height-6,content,addrText+' · 查看收件箱')+ib('copy:'+id,last-40,y,'copy','复制 '+addrText,'mute',16)
+ }
+ out+=check('sel:'+id,L+21,y,sel.includes(id)?1:0,'选择 '+addrText)
+ if(view!=='accounts'){
+   if(!small)out+=`<g class="grip drag" data-drag="${id}">${box(L-17,y-17,21,34,'transparent')}${icon('grip',L-6,y,15,'dim')}</g>`
+   out+=ib('move:'+id,last-39,y,'move',domain()?'移动到分组':'移动到分类','mute',17)
+ }
+ return out+ib('more:'+id,last,y,'more','更多操作','sub',18)+'</g>'
+}
+function scene(){
+ nav=W>1290?244:216;narrow=W<990
+ const side=narrow||fold?0:nav
+ small=W-side<790;compact=H<840||small
+ const gap=small?16:W>1220?42:28
+ A=Math.min(W-side-2*gap,1250);L=(W+side-A)/2;R=L+A;B=L+(small?41:53)
+ M=B+Math.max(mail()?152:250,Math.floor((A-100)*(mail()?.28:domain()?.397:.47)))
+ M=Math.min(M,R-(domain()?A>865?480:334:mail()?365:346))
+ let y=compact?70:88,b=''
+ if(domain()){
+   const h=compact?(H<700?108:126):164
+   b+=hero(y,h);y+=h+(compact?35:45)
+ }else y+=23
+ Y=y+(domain()?(compact?111:129):76)
+ const room=H-Y-56
+ height=small?66:Math.min(72,Math.max(compact?53:57,Math.floor(room/7)))
+ size=Math.max(1,Math.floor(room/height));collect()
+ b+=toolbar(y)+(domain()?tabs(y+(compact?39:52)):'')+tableHead()+shown.map(item).join('')
+ if(!shown.length){
+   let mid=L+A/2,cy=(H+Y-58)/2
+   b+=icon('inbox',mid,cy-42,36)+text(mid,cy,query||filter?'没有找到匹配项':domain()?'这个分组还没有邮箱':mail()?'暂无邮件':'暂无账户',15,'sub',520,'middle')+button(query||filter?'clearall':mail()?'cat:0':domain()?'new':'addacct',mid-60,cy+47,120,query||filter?'清除筛选':mail()?'回到收件箱':domain()?'新建邮箱':'添加账户','',false,34)
+ }
+ const fy=H-28
+ if(pages>1)b+=text(R-76,fy,`${page+1} / ${pages}`,13,'sub',500,'middle')+ib('prev',R-123,fy,'left','上一页',page?'sub':'dim')+ib('next',R-29,fy,'right','下一页',page<pages-1?'sub':'dim')
+ else b+=text(R-4,fy,domain()?`${rows.filter(m=>!m.off).length} 个转发中 · ${rows.filter(m=>m.off).length} 个已暂停`:`共 ${rows.length} 项`,12,'mute',400,'end')
+ if(!small)b+=domain()?icon('move',L+9,fy,15,'dim')+text(L+28,fy,sort?'拖动地址可切换为手动排序':'拖动地址可排序，拖到分组名上可移组',12,'dim'):text(L,fy,mail()?'示例邮件仅供体验，移动和删除均可撤销':'示例账户仅供体验，无需输入密码',12,'mute')
+ return box(0,0,W,H,'bg')+(side?sidebar():'')+header()+b+(drawer&&!side?hit('panel',0,0,W,H,box(0,0,W,H,'#0c110f88'),'关闭导航')+sidebar():'')
+}
+if(!live)return scene()
+
+const svg=document.documentElement,$=id=>document.getElementById(id),canvas=$('screen'),overlay=$('overlay'),toast=$('toast'),ghost=$('ghost')
+let stack=[],popup='',previous='',timer,anchor=0,drag=null,ignore=0,typing=false
+function resize(){
+ const scale=Math.min(1,innerWidth/360,innerHeight/644)
+ W=Math.round(innerWidth/scale);H=Math.round(innerHeight/scale)
+ svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('width','100%');svg.setAttribute('height','100%')
+ if(W>=990)drawer=false
+}
+const active=()=>document.activeElement?.closest?.('[data-do]')?.dataset.do
+function focus(key){if(key)Array.from(canvas.querySelectorAll('[data-do]')).find(n=>n.dataset.do===key)?.focus({preventScroll:true})}
+function paint(){
+ const a=active(),f=$('find'),typingHere=f&&document.activeElement===f,start=f?.selectionStart,end=f?.selectionEnd
+ svg.classList.toggle('light',light);canvas.innerHTML=scene()
+ if(popup)return
+ if(typingHere&&$('find')){$('find').focus();$('find').setSelectionRange(start,end)}
+ else focus(a)
+}
+function closePop(back=true){
+ popup='';overlay.replaceChildren();canvas.removeAttribute('aria-hidden')
+ if(back)focus(previous)
+ previous=''
+}
+function prepare(kind){
+ if(!popup)previous=active()
+ popup=kind;canvas.setAttribute('aria-hidden','true');toast.replaceChildren()
+}
+function say(msg,undoable=false,warning=false){
+ clearTimeout(timer)
+ const w=Math.min(W-18,len(msg)+(undoable?132:76)),x=(W-w)/2,y=H-90
+ toast.innerHTML=`<g class="pop">${box(x,y,w,48,'pop',13,'border','filter="url(#shade)"')}${icon(warning?'help':'check',x+23,y+24,17,warning?'mute':'ok')}${text(x+40,y+24,cut(msg,w-(undoable?108:49)),14,'fg',510)}${undoable?hit('undo',x+w-67,y+7,60,34,text(x+w-37,y+24,'撤销',14,'accent',600,'middle'),'撤销'):''}</g>`
+ timer=setTimeout(()=>toast.replaceChildren(),undoable?5000:2400)
+}
+function change(fn,msg){
+ stack.push(JSON.stringify({D,view,category,account,group,query,filter,page,sort}));if(stack.length>40)stack.shift()
+ fn();sel=[];closePop(false);paint();say(msg,true)
+}
+function undo(){
+ if(!stack.length)return say('暂无可撤销的操作',false,true)
+ ;({D,view,category,account,group,query,filter,page,sort}=JSON.parse(stack.pop()))
+ sel=[];drawer=false;searching=!!query;paint();say('已撤销上一步操作')
+}
+function pt(x,y){const p=svg.createSVGPoint();p.x=x;p.y=y;return p.matrixTransform(svg.getScreenCTM().inverse())}
+function menu(el,items,title='',w=205){
+ prepare('menu')
+ const rc=el?.isConnected?el.getBoundingClientRect():null,pos=rc?pt(rc.right,rc.bottom):{x:W/2+w/2,y:H/2-items.length*19}
+ const h=items.length*38+14+(title?31:0),x=Math.max(12,Math.min(W-w-12,pos.x-w)),y=Math.max(10,Math.min(H-h-10,pos.y+h+8<H?pos.y+5:rc?pt(rc.right,rc.top).y-h-5:pos.y))
+ let b=box(x,y,w,h,'pop',13,'border','filter="url(#shade)"')
+ if(title)b+=text(x+18,y+21,title,12,'mute',540)
+ items.forEach(([a,ic,s,type],j)=>{
+   const yy=y+26+j*38+(title?31:0),c=type==='danger'?'bad':type?'accent':'sub'
+   b+=hit(a,x+6,yy-18,w-12,36,icon(ic,x+25,yy,16,c)+text(x+44,yy,cut(s,w-74),14,c,490)+(type===true?icon('check',x+w-23,yy,15,'accent'):''),s)
+ })
+ overlay.innerHTML=`<rect width="100%" height="100%" fill="transparent" data-do="close"/><g role="menu" class="pop">${b}</g>`
+ overlay.querySelector('[tabindex]')?.focus()
+}
+function form(title,content,ok,fn,opt={}){
+ prepare('form')
+ const w=Math.min(W-24,opt.w||448),h=H-32
+ overlay.innerHTML=box(0,0,W,H,'#0b100faa',0,'none',opt.dismiss?'data-do="close"':'')+foreign((W-w)/2,16,w,h,`<div style="height:100%;display:flex;align-items:center;pointer-events:none"><form class="pop" id="dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}" novalidate="novalidate"><h2>${esc(title)}</h2>${content}<div id="error" aria-live="polite"></div><footer>${opt.single?'':`<button type="button" data-do="close">${opt.cancel||'取消'}</button>`}<button type="submit" class="${opt.danger?'warn':'ok'}">${ok}</button></footer></form></div>`)
+ const f=$('dialog')
+ f.onsubmit=ev=>{
+   ev.preventDefault();const o=Object.fromEntries(new FormData(f).entries())
+   for(const k in o)o[k]=o[k].trim()
+   const err=fn(o);if(typeof err==='string'&&$('error'))$('error').textContent=err
+ }
+ f.oninput=()=>{$('error').textContent=''}
+ f.querySelector('input,textarea,select,button[type=submit]')?.focus()
+}
+const input=(k,label,value='',ph='',max=60)=>`<label for="${k}">${esc(label)}</label><input id="${k}" name="${k}" autocomplete="off" maxlength="${max}" value="${esc(value)}" placeholder="${esc(ph)}"/>`
+const choose=(k,label,arr,n)=>`<label for="${k}">${esc(label)}</label><select name="${k}" id="${k}">${arr.map((s,i)=>`<option value="${i}" ${n===i?'selected="selected"':''}>${esc(s)}</option>`).join('')}</select>`
+const valid=s=>/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(s)&&!s.includes('..')&&!s.toLowerCase().endsWith('@'+host)
+const pair=(a,b)=>`<div class="pair"><span>${a}</span><span>${b}</span></div>`
+function editor(m){
+ const edit=!!m
+ form(edit?'编辑邮箱':'新建邮箱',(edit?`<p>${esc(addr(m))}</p>`:`<label for="prefix">邮箱地址</label><div class="flex"><input name="prefix" id="prefix" placeholder="例如 hello" maxlength="32" autocomplete="off"/><span>@${host}</span></div>`)+input('note','备注',m?.note,'这个地址用来做什么？',30)+choose('group','分组',['未分组',...D.groups],m?.g??group)+`<p>默认转发至 ${esc(D.target)}</p>`,edit?'保存修改':'创建邮箱',o=>{
+   const n=o.prefix?.toLowerCase()
+   if(!edit&&(!/^[a-z0-9][a-z0-9._+-]{0,31}$/.test(n)||n.includes('..')||n.endsWith('.')))return '请以字母或数字开头，并检查前缀中的符号。'
+   if(!edit&&D.aliases.some(a=>a.name===n))return '这个邮箱地址已存在，请换一个前缀。'
+   change(()=>{
+     if(edit)Object.assign(m,{note:o.note,g:+o.group})
+     else D.aliases.unshift({id:D.next++,name:n,g:+o.group,off:false,note:o.note})
+     if(!edit||group&&group!==+o.group){if(group)group=+o.group;page=filter=sort=0;query='';searching=false}
+   },edit?'已更新邮箱信息':'已创建 '+n+'@'+host)
+ })
+}
+function forward(){
+ form('更改转发地址',`<p>此域名下所有启用的邮箱将共用一个转发地址。</p>`+choose('to','选择收件账户',['输入其他地址',...D.accounts.map(a=>a.name)],1+D.accounts.findIndex(a=>a.name===D.target))+input('address','转发至',D.target,'name@example.com',95),'保存转发',o=>{
+   if(!valid(o.address))return '请填写其他域名下的有效邮箱地址。'
+   change(()=>D.target=o.address.toLowerCase(),'已更新转发地址')
+ })
+ $('to').onchange=()=>{$('address').value=D.accounts[+$('to').value-1]?.name||'';$('address').focus()}
+ $('address').oninput=()=>{$('to').value=String(1+D.accounts.findIndex(m=>m.name===$('address').value))}
+}
+function acctEditor(m){
+ form(m?'编辑账户备注':'添加邮箱账户',`<p>${m?esc(m.name):'仅添加示例地址，不会发起登录或收取真实邮件。'}</p>`+(m?'':input('email','邮箱地址','','name@example.com',80))+input('note','备注',m?.note,'选填',28),m?'保存备注':'添加账户',o=>{
+   if(!m&&!valid(o.email))return '请输入有效的外部邮箱地址。'
+   if(!m&&D.accounts.some(a=>a.name===o.email.toLowerCase()))return '此账户已经添加。'
+   change(()=>{if(m)m.note=o.note;else{D.accounts.unshift({id:D.next++,name:o.email.toLowerCase(),note:o.note});go('accounts')}},m?'已保存账户备注':'已添加示例账户')
+ })
+}
+function groupEditor(edit=false,arr=[]){
+ if(!edit&&D.groups.length>=8)return say('示例最多可创建 8 个分组',false,true)
+ form(edit?'重命名分组':'新建分组',input('name','分组名称',edit?D.groups[group-1]:'','最多 6 个字',6),edit?'保存名称':arr.length?'创建并移动':'创建分组',o=>{
+   if(!o.name||['全部','未分组',...D.groups].includes(o.name))return '请填写尚未使用的分组名称。'
+   change(()=>{
+     if(edit)D.groups[group-1]=o.name
+     else{D.groups.push(o.name);if(arr.length)arr.forEach(m=>m.g=D.groups.length);else{group=D.groups.length;page=filter=0;query='';searching=false}}
+   },edit?'已更新分组名称':arr.length?'已移动到「'+o.name+'」':'已创建分组')
+ })
+}
+function move(arr,k){
+ if(!arr.length)return
+ if(domain()&&arr.every(m=>m.g===k))return say('邮箱已在该分组',false,true)
+ const name=domain()?D.groups[k-1]||'未分组':categories[k]
+ change(()=>arr.forEach(m=>{
+   if(domain())m.g=k
+   else if(k===1){m.s=true;if(m.c>=5)m.c=0}
+   else{m.c=k;if(category===1)m.s=false}
+ }),'已移动到「'+name+'」')
+}
+function remove(arr){
+ if(!arr.length)return
+ if(mail())return move(arr,category===6?0:6)
+ const d=domain(),title=d?'删除邮箱':'移除账户'
+ form(title,`<p>${arr.length===1?esc(addr(arr[0])):'已选择 '+arr.length+' 项'}</p><p>${d?'删除后，这些地址将停止转发。':'移除后将同时移除对应的示例邮件，现有转发地址保持不变。'}可撤销此操作。</p>`,title,()=>change(()=>{
+   if(d)D.aliases=D.aliases.filter(m=>!arr.includes(m))
+   else{D.accounts=D.accounts.filter(m=>!arr.includes(m));D.messages=D.messages.filter(m=>!arr.some(a=>a.id===m.a))}
+ },d?'已删除所选邮箱':'已移除所选账户'),{danger:true})
+}
+function readMessage(m){
+ m.u=false;paint()
+ form(m.note,`<p>${esc(m.name)} · ${esc(m.time)}<br/>${esc(m.sender)}</p><div class="body">${esc(m.body)}</div>`+(m.code?`<button type="button" data-do="copy:${m.id}">复制验证码 ${m.code}</button>`:'')+`<div style="margin-top:17px" class="flex"><button type="button" data-do="sender:${m.id}">复制地址</button><button type="button" data-do="star:${m.id}">${m.s?'取消重要':'标为重要'}</button></div>`,'移动邮件',()=>{closePop();act('move:'+m.id)}, {cancel:'关闭',w:490,dismiss:true})
+}
+async function copy(value){
+ if(!value)return
+ let ok=false
+ try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(value);ok=true}}catch{}
+ if(!ok){
+   const area=document.createElementNS(NS,'foreignObject');area.setAttribute('width','15');area.setAttribute('height','15');area.setAttribute('opacity','0')
+   const ta=document.createElementNS(html,'textarea');ta.value=value;area.appendChild(ta);svg.appendChild(area);ta.focus();ta.select()
+   try{ok=document.execCommand('copy')}catch{}
+   area.remove()
+ }
+ if(ok){say(value.includes('\n')?'已复制 '+value.split('\n').length+' 项':'已复制 '+value);return}
+ form('手动复制','<p>浏览器未允许写入剪贴板，请按 Ctrl + C 或长按复制。</p><textarea id="manual" readonly="readonly">'+esc(value)+'</textarea>','完成',()=>closePop(),{single:true});$('manual').select()
+}
+function go(next,n=0,id=0){
+ view=next;group=filter=page=sort=0;category=n;account=id;sel=[];query='';searching=false;drawer=false
+}
+
+function act(a,el,shift=false){
+ if(!a)return
+ if(a==='close')return closePop()
+ if(popup==='menu')closePop(false)
+ const [op,ref,par]=a.split(':'),key=Number(ref)||0,m=get(key),arr=chosen(key),code=String(key||'')
+ switch(op){
+ case 'panel':if(narrow)drawer=!drawer;else fold=!fold;break
+ case 'theme':light=!light;break
+ case 'help':return form('快速操作','<p>所有修改保留在当前页面。重新打开 SVG 会恢复示例数据。</p>'+pair('搜索','/')+pair('全选筛选结果','Ctrl + A')+pair('复制选中地址','Ctrl + C')+pair('移动选中项','M')+pair('撤销更改','Ctrl + Z')+pair('连续选择','Shift + 单击复选框')+pair('关闭弹窗或取消选择','Esc')+'<p>上下拖动地址可排序，拖到分组名可移组。拖动邮件到左侧分类即可移动。也可用行尾移动按钮。</p>','知道了',()=>closePop(),{single:true,dismiss:true})
+ case 'reset':return form('重置示例数据','<p>所有地址、分组和邮件将恢复到初始状态。</p>','重置示例',()=>change(()=>{D=fresh();expanded=-1;go('domain')},'已恢复示例数据'))
+ case 'sync':
+   if(busy)return
+   busy=true;setTimeout(()=>{busy=false;paint();if(!popup)say('示例视图已刷新')},760);break
+ case 'undo':return undo()
+ case 'cat':go('mail',key);break
+ case 'acct':go('mail',0,key);break
+ case 'nav':go(ref);break
+ case 'brand':{
+   const list=D.accounts.filter(a=>provider(a)===key)
+   if(expanded!==key&&(H<875||D.accounts.length>6))return menu(el,[...list.slice(0,10).map(a=>['acct:'+a.id,'mail',a.note||a.name]),['nav:accounts','accounts','查看所有账户']],brands[key],Math.min(275,W-26))
+   expanded=expanded===key?-1:key;break
+ }
+ case 'host':return copy(host)
+ case 'target':return copy(D.target)
+ case 'forward':return forward()
+ case 'addacct':return acctEditor()
+ case 'editacct':return acctEditor(m)
+ case 'new':return editor()
+ case 'edit':return editor(m)
+ case 'group':group=key;sel=[];page=0;break
+ case 'groups':return menu(el,['全部',...D.groups].map((s,k)=>['group:'+k,'folder',s,k===group]),'切换分组')
+ case 'addgroup':return groupEditor()
+ case 'groupmenu':return menu(el,[['rename','pen','重命名分组'],['ungroup','trash','删除分组','danger']])
+ case 'rename':return groupEditor(true)
+ case 'ungroup':return form('删除分组',`<p>「${esc(D.groups[group-1])}」内的邮箱将移至未分组，转发不受影响。</p>`,'删除分组',()=>change(()=>{D.groups.splice(group-1,1);D.aliases.forEach(m=>{if(m.g===group)m.g=0;else if(m.g>group)m.g--});group=page=0},'已删除分组'),{danger:true})
+ case 'filters':return menu(el,(mail()?['全部邮件','未读','已读']:['全部状态','转发中','已暂停']).map((s,k)=>['filter:'+k,mail()?['mail','mail','read'][k]:['sliders','play','pause'][k],s,k===filter]))
+ case 'filter':filter=key;page=0;sel=[];break
+ case 'search':searching=true;paint();$('find')?.focus();return
+ case 'clearall':filter=0
+ case 'clear':query='';searching=false;page=0;sel=[];break
+ case 'sel':
+   if(shift&&anchor&&rows.some(a=>a.id===anchor)){
+     const x=rows.indexOf(get(anchor)),y=rows.indexOf(m);sel=[...new Set([...sel,...rows.slice(Math.min(x,y),Math.max(x,y)+1).map(j=>j.id)])]
+   }else if(sel.includes(key))sel=sel.filter(j=>j!==key);else sel.push(key)
+   anchor=key;break
+ case 'all':{
+   const keys=shown.map(m=>m.id)
+   sel=keys.every(id=>sel.includes(id))?sel.filter(id=>!keys.includes(id)):[...new Set([...sel,...keys])];break
+ }
+ case 'none':sel=[];break
+ case 'sort':sort=sort===0?1:sort===1?-1:0;page=0;break
+ case 'prev':page--;break
+ case 'next':page++;break
+ case 'copy':return copy(m?.code||arr.map(addr).join('\n'))
+ case 'sender':return copy(m.sender)
+ case 'move':
+   if(!arr.length)return
+   return menu(el,domain()?[...['未分组',...D.groups].map((s,k)=>['put:'+code+':'+k,'folder',s,arr.every(m=>m.g===k)]),['addmove:'+code,'plus','新建分组并移动']]:categories.map((s,k)=>['put:'+code+':'+k,symbols[k],s,arr.every(m=>inCat(m,k))]),'移动到'+(domain()?'分组':'分类'))
+ case 'addmove':return groupEditor(false,arr)
+ case 'put':return move(arr,Number(par))
+ case 'toggle':{
+   const off=arr.some(m=>!m.off);return change(()=>arr.forEach(m=>m.off=off),off?'已暂停转发':'已启用转发')
+ }
+ case 'read':{
+   const unread=arr.every(m=>!m.u);return change(()=>arr.forEach(m=>m.u=unread),unread?'已标为未读':'已标为已读')
+ }
+ case 'star':return change(()=>{m.s=!m.s;if(m.s&&m.c>=5)m.c=0},m.s?'已取消重要标记':'已标为重要')
+ case 'open':return readMessage(m)
+ case 'delete':return remove(arr)
+ case 'more':return menu(el,[...(domain()?[['edit:'+key,'pen','编辑备注与分组'],['copy:'+key,'copy','复制邮箱地址'],['move:'+key,'move','移动到分组'],['toggle:'+key,m.off?'play':'pause',m.off?'启用转发':'暂停转发'],['raise:'+key,'up','移到最前']]:mail()?[['open:'+key,'read','查看邮件'],['sender:'+key,'copy','复制发件地址'],['star:'+key,'star',m.s?'取消重要':'标为重要'],['read:'+key,'mail',m.u?'标为已读':'标为未读'],['move:'+key,'move','移动到分类']]:[['acct:'+key,'inbox','查看收件箱'],['editacct:'+key,'pen','编辑账户备注'],['copy:'+key,'copy','复制账户地址']]),['delete:'+key,category===6?'undo':'trash',domain()?'删除邮箱':mail()?category===6?'还原邮件':'移至已删除':'移除账户',category===6?'':'danger']])
+ case 'raise':return change(()=>{D.aliases=[m,...D.aliases.filter(j=>j!==m)];page=sort=0},'已移到最前')
+ default:return
+ }
+ paint()
+}
+const nearest=(e,s)=>e.target?.closest?.(s)
+svg.addEventListener('click',ev=>{
+ if(performance.now()<ignore){ev.preventDefault();return}
+ const h=nearest(ev,'[data-do]');if(!h)return
+ ev.preventDefault();act(h.dataset.do,h,ev.shiftKey)
+})
+function search(input){if(!input?.isConnected||typing)return;query=input.value;sel=[];page=0;searching=true;paint()}
+svg.addEventListener('compositionstart',()=>typing=true)
+svg.addEventListener('compositionend',ev=>{typing=false;if(ev.target.id==='find')search(ev.target)})
+svg.addEventListener('input',ev=>{if(ev.target.id==='find'&&!ev.isComposing)search(ev.target)})
+document.addEventListener('keydown',ev=>{
+ if(ev.isComposing)return
+ const ctrl=ev.ctrlKey||ev.metaKey,k=ev.key,lower=k.toLowerCase(),a=nearest(ev,'[data-do]'),field=['input','textarea','select'].includes(ev.target.localName)
+ if(k==='Escape'){
+   ev.preventDefault()
+   if(drag){finish();return}
+   if(popup)return closePop()
+   if(drawer)return act('panel')
+   if(field){ev.target.blur();if(searching||query)act('clear');return}
+   if(sel.length)return act('none')
+   if(query||searching)return act('clear')
+   return
+ }
+ if(popup){
+   const items=Array.from(overlay.querySelectorAll('input,textarea,select,button,[tabindex]'))
+   if(k==='Tab'||popup==='menu'&&(k==='ArrowDown'||k==='ArrowUp')){
+     ev.preventDefault();const j=items.indexOf(document.activeElement)
+     items[(j+(ev.shiftKey||k==='ArrowUp'?-1:1)+items.length)%items.length]?.focus();return
+   }
+ }
+ if(field||ev.target.localName==='button')return
+ if(a&&(k==='Enter'||k===' ')){ev.preventDefault();act(a.dataset.do,a,ev.shiftKey);return}
+ if(popup)return
+ if(ctrl&&lower==='z'){ev.preventDefault();return undo()}
+ if(ctrl&&lower==='a'){ev.preventDefault();sel=rows.map(m=>m.id);paint();return}
+ if(ctrl&&lower==='c'&&sel.length){ev.preventDefault();return act('copy')}
+ if(!ctrl&&lower==='m'&&sel.length&&view!=='accounts'){ev.preventDefault();return act('move',canvas.querySelector('[data-do="move"]'))}
+ if(k==='Delete'&&sel.length){ev.preventDefault();return act('delete')}
+ if(k==='/'&&!ctrl){ev.preventDefault();return act('search')}
+ if(k==='?'){ev.preventDefault();return act('help')}
+ if(k==='PageDown'||k==='PageUp'){ev.preventDefault();return act(k==='PageDown'?'next':'prev')}
+ if(['ArrowUp','ArrowDown','ArrowRight','ArrowLeft'].includes(k)&&a){
+   const id=a.dataset.do,rid=a.closest('[data-row]'),dir=k==='ArrowUp'||k==='ArrowLeft'?-1:1
+   if(id.startsWith('group:')){ev.preventDefault();const z='group:'+Math.max(0,Math.min(D.groups.length,Number(id.split(':')[1])+dir));act(z);focus(z)}
+   else if(rid){
+     ev.preventDefault();const allRows=Array.from(canvas.querySelectorAll('[data-row]')),list=Array.from(rid.querySelectorAll('[tabindex]')),j=list.indexOf(a)
+     const target=k==='ArrowUp'||k==='ArrowDown'?allRows[allRows.indexOf(rid)+dir]?.querySelectorAll('[tabindex]')[j]:list[j+dir]
+     target?.focus()
+   }
+ }
+})
+svg.addEventListener('pointerdown',ev=>{
+ if(ev.button!==0||popup)return
+ const src=nearest(ev,'[data-drag]');if(!src)return
+ const m=get(src.dataset.drag);if(!m)return
+ const p=pt(ev.clientX,ev.clientY);drag={arr:sel.includes(m.id)?chosen():[m],m,x:p.x,y:p.y,pid:ev.pointerId}
+})
+function unmark(){canvas.querySelectorAll('.aim').forEach(n=>n.classList.remove('aim'))}
+function finish(){
+ if(drag&&svg.hasPointerCapture(drag.pid))svg.releasePointerCapture(drag.pid)
+ ghost.replaceChildren();unmark();drag=null;svg.style.cursor=''
+}
+svg.addEventListener('pointermove',ev=>{
+ if(!drag||ev.pointerId!==drag.pid)return
+ let p=pt(ev.clientX,ev.clientY)
+ if(!drag.active&&Math.hypot(p.x-drag.x,p.y-drag.y)<6)return
+ if(!drag.active){drag.active=true;svg.setPointerCapture(ev.pointerId);svg.style.cursor='grabbing'}
+ ev.preventDefault();unmark()
+ const spot=document.elementFromPoint(ev.clientX,ev.clientY),button=spot?.closest('[data-do]'),target=button?.dataset.do||'',dest=spot?.closest('[data-row]')
+ let b=''
+ drag.to=null;drag.place=null
+ if(target.startsWith(domain()?'group:':'cat:')&&target!=='group:0'){
+   drag.to=Number(target.split(':')[1]);button.classList.add('aim')
+ }else if(domain()&&dest){
+   const id=+dest.dataset.row,idx=shown.indexOf(get(id)),after=p.y>Y+(idx+.5)*height,ty=Y+height*(idx+(after?1:0))
+   if(!drag.arr.includes(get(id))){drag.place={id,after};b=box(L,ty-1,A,2,'accent',1)+dot(L,ty,3,'accent')}
+ }
+ const label=drag.arr.length>1?`移动 ${drag.arr.length} 项`:domain()?addr(drag.m):drag.m.note,w=Math.min(270,len(label,13)+56),x=Math.max(5,Math.min(W-w-8,p.x+13)),y=Math.min(H-47,p.y+15)
+ ghost.innerHTML=b+box(x,y,w,37,'pop',10,'border','filter="url(#shade)"')+icon('move',x+19,y+19,16,'accent')+text(x+37,y+19,cut(label,w-44,13),13,'fg',550)
+})
+svg.addEventListener('pointerup',ev=>{
+ if(!drag)return
+ const {active,arr,to,place}=drag;finish()
+ if(!active)return
+ ev.preventDefault();ignore=performance.now()+120
+ if(to!=null)return move(arr,to)
+ if(place){
+   change(()=>{
+     const ordered=rows.filter(m=>arr.includes(m)),remaining=(sort?[...D.aliases].sort((a,b)=>sort*a.name.localeCompare(b.name,'zh-CN')):D.aliases).filter(m=>!arr.includes(m))
+     remaining.splice(remaining.indexOf(get(place.id))+(place.after?1:0),0,...ordered);D.aliases=remaining;sort=0
+   },'已更新地址顺序')
+ }else say(mail()?'请拖到左侧分类或使用移动按钮':'请拖到分组名或其他地址行',false,true)
+})
+svg.addEventListener('pointercancel',finish)
+window.addEventListener('blur',finish)
+let wheel=0
+svg.addEventListener('wheel',ev=>{if(!popup&&!ev.ctrlKey&&!drawer&&pages>1&&Math.abs(ev.deltaY)>12&&performance.now()>wheel){wheel=performance.now()+360;act(ev.deltaY>0?'next':'prev')}},{passive:true})
+window.addEventListener('resize',()=>{
+ finish();if(popup==='menu')closePop()
+ resize();paint()
+ if(popup==='form'){const f=overlay.querySelector('foreignObject'),w=Math.min(448,W-24);f.setAttribute('x',(W-w)/2);f.setAttribute('width',w);f.setAttribute('height',H-32)}
+})
+resize();paint()
+}
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",()=>drawMail(true),{once:true});else drawMail(true);
+]]></script>
+</svg>

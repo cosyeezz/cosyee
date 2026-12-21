@@ -30,9 +30,9 @@ paths:
 
 ### 交给新会话
 
-- `useSessionAccount` 只读与原会话 ID 一致的实时状态。本次连接的 `delegates` 全量快照到达前，只采信本次连接中大于零的 `waiting.delegates`。若无正数，主轮忙时显示通用提示并由服务端校验，空闲时不显示收尾提示。快照到达后以快照为准，只数 `running` 和 `resuming`。Codex 在主轮执行中可能没有 `waiting`，Agy 的 `awaited` 要扣除重复的委派数。有活跃委派时，主轮忙、只等委派或空闲都能请求收尾。压缩中、切换账号、有其他后台任务、排队消息或交接进行中时提示具体原因。仅保存设置不受这些状态限制。
-- 侧栏其他会话的状态点无法区分主轮和委派，只提示可能请求收尾，不推断人数或禁用提交，由服务端校验。提交返回 `wrapping` 时提示去原会话看进度或取消，不自动切换。账号、模型和交接流程见 [交接设置](../accounts/handoff.md)。
-- `useSessionStream` 按 `sessionId` 接收 `handoff` 快照，订阅和重连都补发，`info: null` 清空，历史重放不覆盖进度。`HandoffNotice` 在原会话显示剩余委派数，`wrapping` 且 `remaining=0` 时只等主轮结束。按 `deadlineAt`（毫秒）倒计时，最多等 2 分钟。取消只在等待时可用，已发的收尾消息无法撤回。取消失败可重试，超时和取消结果以服务端推送为准。整理时不可取消，交接失败显示原因，成功后可点击打开新会话。
+- `useSessionAccount` 只读与原会话 ID 一致的实时状态。以交接进度的 `remaining` 为准，发起前看本次连接的 `delegates` 全量快照，尚未收到时仅用本次连接中大于零的 `waiting.delegates`。状态仅用于提示，主轮执行中、排队、后台工作、压缩、切号、待确认或已有交接均可提交。
+- 侧栏其他会话的状态点不能区分主轮和委派，只显示通用提示。提交返回 `wrapping` 时引导去原会话查看进度或取消，即使返回值是 0 也表示仍在等待。账号、模型和流程见[交接设置](../accounts/handoff.md)。
+- `useSessionStream` 按 `sessionId` 接收 `handoff` 快照。订阅和重连补发，`info: null` 清空，历史重放不覆盖进度。`HandoffNotice` 在原会话显示剩余子代理数，`wrapping` 且 `remaining=0` 时显示「等待主会话到达安全点」。等待没有倒计时，期间可以取消，取消失败可重试。整理时不可取消，失败显示原因，成功后可打开新会话。
 - 预览可用 `?dev=shell&handoff=delegates`、`idle-delegates`、`other`、`background`、`compressing`。提示条用 `?dev=flow&handoff=all&stop=none&prompt=none&queue=0`，其中 `handoff=main` 单独查看只等主轮。两页都可追加 `&handoffFail=1`，分别模拟首次提交或取消失败，第二次操作成功。
 
 ## 踩坑

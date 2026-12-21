@@ -145,7 +145,7 @@ it('交接快照不等历史，重连补发覆盖断线前的进度，切换会�
     .mockResolvedValueOnce({ entries: oneTurnEntries });
   await show(SID);
   expect(last?.handoff).toBeNull();
-  const info = { state: 'wrapping', total: 3, remaining: 2, deadlineAt: Date.now() + 120_000 } as const;
+  const info = { state: 'wrapping', total: 3, remaining: 2 } as const;
   emit({ t: 'handoff', sessionId: SID, info });
   expect(last?.handoff).toEqual(info);
   triggerReconnect();
@@ -161,8 +161,8 @@ it('交接快照不等历史，重连补发覆盖断线前的进度，切换会�
   expect(last?.handoff).toBeNull();
   emit({ t: 'handoff', sessionId: SID, info: { state: 'done', newSessionId: 'next' } });
   expect(last?.handoff).toBeNull();
-  emit({ t: 'handoff', sessionId: SID2, info: { state: 'failed', error: '收尾超时' } });
-  expect(last?.handoff?.error).toBe('收尾超时');
+  emit({ t: 'handoff', sessionId: SID2, info: { state: 'failed', error: '整理账号不可用' } });
+  expect(last?.handoff?.error).toBe('整理账号不可用');
 });
 
 it('定位旧消息只补一次历史', async () => {

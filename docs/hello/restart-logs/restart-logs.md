@@ -19,6 +19,8 @@ paths:
 
 ## 踩坑
 
+- 编译切换时，旧服务开始清理就会让 `/api/running` 返回 503，端口可能仍在监听。部分客户端这时已拉起新版，导致 `EADDRINUSE`。独立包入口在打开状态库前调用 `waitForPreviousServer`，仅在有效的 `restart.json` 和同端口的 `agent-api.json` 同时存在时检查旧 PID，等其退出，最多等原服务的 10 秒退出保护窗口。启动检查保留重启记录供 `prepareStartup` 判定结果。排查时对照旧进程退出时间与客户端的启动时间。此窗口只用于服务重启，与会话交接无关。
+
 - 以前每次启动 `File::create` 直接覆盖 `server.log`，服务中途退出后再被重启，崩溃原因随之消失；现在要查上一次的输出看 `logs/server-*.log`。
 - 任务日志 `LOG` 只在内存且 `begin_job` 会清空，页面刷新或下一个任务开始后看不到上一次任务的过程；落盘后看 `client-jobs-*.log`。
 

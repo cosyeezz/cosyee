@@ -114,8 +114,10 @@ export interface SessionMsgManager {
   sessionExists(id: string): Promise<boolean>;
   /** 本机会话的工作目录（内存或磁盘记录；找不到返回 null） */
   cwdOfSession(id: string): Promise<string | null>;
-  /** 取走发送方会话的待交接记录（未过期才返回）；没有实现时按没有处理 */
+  /** 一次性取走发送方本轮整理的目标设置。 */
   takePendingHandoff?(sessionId: string): HandoffChoice | null;
+  /** 返回 true 表示本机交接设置已失效，结束这次投递并解除原会话的委派冻结。 */
+  rejectHandoffDelivery?(fromId: string, msgId: string, toId: string, error: unknown): boolean;
 }
 
 export interface SessionMsgPeers {
@@ -315,6 +317,10 @@ export class SessionMessenger {
           : {}),
       });
     } catch (e) {
+      if (handoff && this.manager.rejectHandoffDelivery?.(fromSession, msgId, toSession, e)) {
+        await this.reportFailure(mail, { msgId, toSession, reason: errMsg(e), fromSession });
+        throw e;
+      }
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);
       return 'retry';
     }

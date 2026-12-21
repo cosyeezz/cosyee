@@ -50,6 +50,54 @@ export interface RestartRecord {
   fromBuild: string;
 }
 
+function parseRestartRecord(raw: string): RestartRecord | null {
+  try {
+    const value = JSON.parse(raw);
+    if (typeof value?.id !== 'string' || !Number.isFinite(value.startedAt) ||
+        typeof value.fromBuild !== 'string' || !value.fromBuild) return null;
+    return {
+      id: value.id,
+      ...(typeof value.initiator === 'string' && value.initiator ? { initiator: value.initiator } : {}),
+      ...(typeof value.cwd === 'string' && value.cwd ? { cwd: value.cwd } : {}),
+      startedAt: value.startedAt,
+      fromBuild: value.fromBuild,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 老客户端把关闭时的 503 当作进程已退出，此时旧服务仍可能持有端口和状态库。
+ * 只在编译切换时等待同一端口的旧实例。记录仍留给 prepareStartup 判定成功或回退。
+ */
+export async function waitForPreviousServer(stateDir: string, port: number, shutdownGraceMs: number): Promise<void> {
+  let pid: number;
+  try {
+    const record = parseRestartRecord(fs.readFileSync(path.join(stateDir, RESTART_FILE_NAME), 'utf8'));
+    if (!record) return;
+    const age = Date.now() - record.startedAt;
+    if (age < 0 || age > RESTART_TTL_MS) return;
+    const previous = JSON.parse(fs.readFileSync(path.join(stateDir, 'agent-api.json'), 'utf8'));
+    if (previous?.url !== `http://127.0.0.1:${port}`) return;
+    pid = previous.pid;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return;
+  } catch {
+    return;
+  }
+
+  // 不延长原服务自身的退出保护窗口。启动前还没有监听器，等待用的 timer 必须保持引用。
+  const deadline = performance.now() + shutdownGraceMs;
+  while (performance.now() < deadline) {
+    try {
+      process.kill(pid, 0); // 只检查进程是否存在，不发送终止信号
+    } catch {
+      return;
+    }
+    await new Promise<void>(resolve => setTimeout(resolve, 100));
+  }
+}
+
 export interface RebuildDrain {
   readonly active: boolean;
   begin(reason: string, opts?: DrainBeginOptions): Promise<DrainReport>;
@@ -581,31 +629,9 @@ export class RebuildOrchestrator {
     } catch {
       return null;
     }
-    try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        typeof parsed.id !== 'string' ||
-        typeof parsed.startedAt !== 'number' ||
-        !Number.isFinite(parsed.startedAt) ||
-        typeof parsed.fromBuild !== 'string' ||
-        !parsed.fromBuild
-      ) {
-        this.removeRestartRecord();
-        return null;
-      }
-      return {
-        id: parsed.id,
-        ...(typeof parsed.initiator === 'string' && parsed.initiator ? { initiator: parsed.initiator } : {}),
-        ...(typeof parsed.cwd === 'string' && parsed.cwd ? { cwd: parsed.cwd } : {}),
-        startedAt: parsed.startedAt,
-        fromBuild: parsed.fromBuild,
-      };
-    } catch {
-      this.removeRestartRecord();
-      return null;
-    }
+    const record = parseRestartRecord(raw);
+    if (!record) this.removeRestartRecord();
+    return record;
   }
 
   private removeRestartRecord(): void {

@@ -3882,7 +3882,7 @@ export function createHandler(deps: HttpDeps) {
       const engine = deps.manager.engineIdOf(id);
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
-      await validateHandoffModels(deps.manager, engine, organize, target);
+      // Manager 先冻结委派，再加载并校验对应账号的模型表。
       const r = await deps.manager.startHandoff(id, { organize, target });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.notifySidebar();

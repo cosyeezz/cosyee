@@ -18,6 +18,7 @@ import {
   type DelegateCompactPhase,
   type DelegateJobInfo,
   type DelegateJobState,
+  isUnfinishedDelegate,
   type DelegateNotification,
   type DelegateRunRoute,
   type DelegateSendMode,
@@ -473,7 +474,6 @@ const RESTART_RESUME_PROMPT = '服务重启打断了执行，请检查当前进�
 const FG_RESTART_PAUSE_TEXT = '委派因服务重启暂停，重启后会在后台续跑，完成后通知。';
 const DRAINING_REJECT_TEXT = '服务即将重启，重启后再试。';
 const WRAPPING_REJECT_TEXT = '主会话正在交接，请勿新建、续跑或追加委派。';
-const WRAP_UP_TEXT = '主会话即将交给新会话。请尽快收尾，不要开启新步骤或再跑长命令，停在不会破坏文件的安全位置，立即回复已完成和未完成的工作、改动文件、验证结果和下一步。不要为了完成任务继续工作。';
 const continuationPrompt = (reason: string) =>
   `上次执行因${reason}中断，请先检查当前进度，再从中断处继续完成原任务。`;
 
@@ -837,8 +837,6 @@ interface StaleInfo {
 
 /** 一次运行（一代）：start 到 endGen / stopJob 之间。续跑会开新的一代，旧的一代的残余回调靠它识别并忽略 */
 interface Gen {
-  /** 同一代已收到收尾要求时，取消后重试交接也不重复打断。 */
-  wrapUpSent?: boolean;
   /** 本次新委派指定的账号。自动恢复时保留，主动续聊分配新 Gen 时清除。 */
   requestedAccountId?: string;
   done: Promise<Outcome>;
@@ -966,7 +964,7 @@ interface Job {
   /** 当前这一轮 prompt 的累计文字（被取消的 prompt 不会返回文字，所以自己攒） */
   turnText: string;
   cur: AbortController | null;
-  steered: WeakMap<AbortController, 'user' | 'handoff'>;
+  steered: WeakSet<AbortController>;
   gen: Gen;
   loopP: Promise<void>;
   browserRelease?: Promise<void>;
@@ -1192,11 +1190,9 @@ export class DelegateJobs {
     return !!this.wrapTargets;
   }
 
-  /** 锁住本会话的新委派。未拿到名额、正在恢复的任务在真正下发时带上收尾要求。 */
+  /** 交接只冻结新增、续跑和追加。保留已有任务及队列，等它们自然结束。 */
   beginWrapUp(): void {
-    if (this.wrapping) throw new Error(WRAPPING_REJECT_TEXT);
-    this.wrapTargets = new Set(this.jobs.filter(j => isActiveState(j.state)));
-    for (const job of this.wrapTargets) this.tryWrapUp(job);
+    this.wrapTargets ??= new Set(this.jobs.filter(j => isUnfinishedDelegate(j.state)));
   }
 
   endWrapUp(): void {
@@ -1204,7 +1200,7 @@ export class DelegateJobs {
     this.wrapAcknowledged.clear();
   }
 
-  /** 按结果去重，优先留本次收尾的输出和文件，全文仍由 delegate_result 读取。 */
+  /** 汇总待投通知与本次等待的前台委派结果，全文仍由 delegate_result 读取。 */
   handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {
     const notifications = this.pending.slice(-MAX_JOBS).map(p => p.n);
     const entries = new Map<string, DelegateNotification>();
@@ -1215,7 +1211,7 @@ export class DelegateJobs {
     }
     // 前台委派由工具直接返回，没有后台通知。
     for (const job of this.wrapTargets ?? []) {
-      if (job.background || isActiveState(job.state)) continue;
+      if (job.background || isUnfinishedDelegate(job.state)) continue;
       entries.set(job.conversationId, {
         conversationId: job.conversationId, toolUseId: job.toolUseId, description: job.description,
         status: job.state === 'done' ? 'done' : job.state === 'stopped' ? 'stopped' : 'error',
@@ -1243,22 +1239,6 @@ export class DelegateJobs {
       ].join('\n').replace(/^/gm, '  '));
     }
     return { text: sections.join('\n\n'), notifications };
-  }
-
-  /** 与普通 steer 不同，工具未结束时绝不启用超时打断。等同批工具事件都处理完再复核。 */
-  private tryWrapUp(job: Job): void {
-    const targets = this.wrapTargets;
-    const { cur: ctl, gen } = job;
-    if (!targets?.has(job) || gen.wrapUpSent || !ctl || job.inProgressTools.size) return;
-    queueMicrotask(() => {
-      if (this.wrapTargets !== targets || this.draining || !this.live(job, gen) || gen.wrapUpSent ||
-          job.cur !== ctl || ctl.signal.aborted || job.inProgressTools.size || job.pendingSteer ||
-          job.pendingCompact || job.compacting || job.retryAbort || !this.idMap.get(job.conversationId)?.sessionId) return;
-      // 远端 abort 会发 task.cancel，不能用它中断另一台机器的工具。
-      if (gen.backendId === 'remote') return;
-      // 不向用户队列塞占位。后端若已正常结束，就不该再开一轮。
-      this.fireSteer(job, 'handoff');
-    });
   }
 
   /** 尚未成功送达主会话的通知列表快照 */
@@ -1780,7 +1760,7 @@ export class DelegateJobs {
         ctx: null,
         turnText: '',
         cur: null,
-        steered: new WeakMap(),
+        steered: new WeakSet(),
         gen: { ...newGen(), requestedAccountId: pj.requestedAccountId },
         loopP: Promise.resolve(),
         maxTimer: null,
@@ -2219,13 +2199,21 @@ export class DelegateJobs {
       return toolText(lines.join('\n'));
     }
 
-    // 前台：调用被取消（CLI 取消 / 进程关闭）时同步停掉任务，不发通知；若是服务关闭中断则返回暂停说明
-    const onAbort = () => void this.stopJob(job, 'signal');
+    // 主轮到达安全点时 CLI 可能关闭前台调用。保留这一轮，让结果走后台通知，
+    // 这样即使随后取消交接，原会话也收得到结果。
+    const onAbort = () => {
+      if (job.gen !== gen || !isActiveState(job.state)) return;
+      if (!this.closing && this.wrapTargets?.has(job)) {
+        job.background = true;
+        this.schedulePersist(true);
+        this.changed();
+      } else this.stopJob(job, 'signal');
+    };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       const r = await this.waitGen(gen, signal);
       if (this.closing || (r !== 'abort' && r.state === 'paused')) return toolText(FG_RESTART_PAUSE_TEXT);
-      if (r === 'abort') return toolError('已取消');
+      if (r === 'abort') return job.background ? toolText('交接期间前台调用已结束，原委派仍在后台执行。') : toolError('已取消');
       return this.format(r);
     } finally {
       signal.removeEventListener('abort', onAbort);
@@ -2466,7 +2454,7 @@ export class DelegateJobs {
       ctx,
       turnText: '',
       cur: null,
-      steered: new WeakMap(),
+      steered: new WeakSet(),
       gen,
       loopP: Promise.resolve(),
       maxTimer: null,
@@ -3021,7 +3009,7 @@ export class DelegateJobs {
     return { text: STEER_PREFIX + items.map((i) => i.text).join('\n\n'), parts: items };
   }
 
-  private fireSteer(job: Job, reason: 'user' | 'handoff' = 'user'): void {
+  private fireSteer(job: Job): void {
     if (job.steerTimer) {
       clearTimeout(job.steerTimer);
       job.steerTimer = null;
@@ -3033,7 +3021,7 @@ export class DelegateJobs {
       return;
     }
     if (isActiveState(job.state) && job.cur && !job.cur.signal.aborted) {
-      job.steered.set(job.cur, reason);
+      job.steered.add(job.cur);
       job.cur.abort();
     }
   }
@@ -3357,21 +3345,12 @@ export class DelegateJobs {
 
   private async loop(job: Job, gen: Gen): Promise<void> {
     let firstInRun = true;
-    let resumeInterrupted = false;
     turn: while (this.live(job, gen)) {
-      if (!firstInRun && this.draining && (resumeInterrupted || job.queue.length > 0)) {
+      if (!firstInRun && this.draining && job.queue.length > 0) {
         this.pauseJob(job, gen, 'paused');
         return;
       }
-      // 远端只走原有追加通道。直到实际下发前都可以撤销这条尚未发送的收尾消息。
-      const remoteWrap = !firstInRun && gen.backendId === 'remote' && !gen.wrapUpSent &&
-        this.wrapTargets?.has(job) && !job.queue.length;
-      // 仅确认被交接插话中断才续一轮。真正下发时若已取消，恢复原任务一次。
-      const interrupted = resumeInterrupted;
-      resumeInterrupted = false;
-      const item = interrupted || remoteWrap
-        ? { text: interrupted ? continuationPrompt('准备交接') : WRAP_UP_TEXT, parts: [], compact: undefined }
-        : this.nextItem(job);
+      const item = this.nextItem(job);
       if (!item) break;
       const prompt = item.text;
       const compactPhase = item.compact;
@@ -3776,7 +3755,6 @@ export class DelegateJobs {
               this.markRunning(job, gen);
               emitRoute();
               this.recordBackendSession(job, backendSessionId, accountId ?? gen.requestedAccountId, activeBackendId, activeGroup);
-              this.tryWrapUp(job);
             },
             onUpdate: (u: Json) => {
               if (!this.live(job, gen)) return;
@@ -3814,8 +3792,6 @@ export class DelegateJobs {
                       this.fireCompactInterrupt(job);
                     } else if (job.pendingSteer && job.inProgressTools.size === 0) {
                       this.fireSteer(job);
-                    } else if (this.wrapTargets) {
-                      this.tryWrapUp(job);
                     }
                   } else {
                     job.inProgressTools.add(callId);
@@ -3945,7 +3921,6 @@ export class DelegateJobs {
             },
           };
           if (!this.live(job, gen)) return;
-          if (remoteWrap && !gen.wrapUpSent && !this.wrapTargets?.has(job)) continue turn;
           if (this.o.useAccount && runner.id !== 'remote') {
             try {
               attemptUse = this.checkUse(job, runner.id, tried.accountId);
@@ -3968,15 +3943,6 @@ export class DelegateJobs {
               }
               onSession?.(sid, account);
             };
-          }
-          if (this.wrapTargets?.has(job) && !gen.wrapUpSent && !isAttach && compactPhase !== 'handoff') {
-            gen.wrapUpSent = true;
-            const steer = interrupted;
-            opts.prompt = steer || remoteWrap ? WRAP_UP_TEXT : `${opts.prompt}\n\n${WRAP_UP_TEXT}`;
-            // 若后端在开始执行前失败，沿用原提示重试时仍应携带同一条要求。
-            backendPrompt = attemptPrompt = opts.prompt;
-            if (toolUseId) emit([{ type: 'user', parent_tool_use_id: toolUseId, steer,
-              message: { role: 'user', content: [{ type: 'text', text: WRAP_UP_TEXT }] } }]);
           }
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
           if (captured && this.live(job, gen) && (changed || runner.id !== captured.backend ||
@@ -4037,7 +4003,6 @@ export class DelegateJobs {
           }
           // steer 打断后后端按取消 / 其它原因收尾（没抛错）：同样当作被打断，接着发新消息
           if (job.steered.has(ctl) && r.stopReason !== 'end_turn') {
-            resumeInterrupted = job.steered.get(ctl) === 'handoff';
             warnIfZeroUsage();
             if (reply.trim()) {
               job.responses.push(`${reply}\n\n(interrupted by a new message)`);
@@ -4131,7 +4096,6 @@ export class DelegateJobs {
           }
           // steer 打断（不管后端报的是「已取消」还是别的）：保留打断前已产出的文字，再进入下一轮
           if (job.steered.has(ctl)) {
-            resumeInterrupted = job.steered.get(ctl) === 'handoff';
             if (job.turnText.trim()) {
               job.responses.push(`${job.turnText}\n\n(interrupted by a new message)`);
               job.lastResponse = job.responses.join('\n\n---\n\n');

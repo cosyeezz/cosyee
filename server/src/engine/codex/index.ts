@@ -766,7 +766,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.proc || !this.threadId) return;
     const proc = this.proc;
     clearTimeout(this.interruptTimer);
-    this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
+    if (!this.drainingForHandoff) this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
     await proc.request('turn/interrupt', { threadId: this.threadId, turnId });
   }
 

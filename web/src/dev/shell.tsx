@@ -771,10 +771,9 @@ export default function ShellDev() {
           session={{ model: 'claude-opus-4-8', effort: 'high' }}
           memory={{ c: { model: 'claude-sonnet-4-6', effort: 'high' } }}
           defaults={{ model: 'claude-opus-4-8', effort: 'medium' }}
-          running={devHandoffQ === 'running' || devHandoffQ === 'delegates' || devHandoffQ === 'background'}
+          running={devHandoffQ === 'running' || devHandoffQ === 'delegates' || devHandoffQ === 'background' || devHandoffQ === 'compressing'}
           delegatesRunning={devHandoffQ === 'other' ? null
             : devHandoffQ === 'delegates' || devHandoffQ === 'idle-delegates' || devHandoffQ === 'background' ? 3 : 0}
-          blocker={devHandoffQ === 'background' || devHandoffQ === 'compressing' ? devHandoffQ : undefined}
           mode={devHandoffQ === 'settings' ? 'settings' : 'run'}
           sourceEngine="claude"
           targets={devHandoffQ === 'claude-only' ? undefined : {

@@ -373,7 +373,7 @@ describe('CosyeeMcp', () => {
 });
 
 /** 可手动放行的假 run：支持延迟触发 onSession */
-function fakeRun(opts: { autoSession?: boolean; delayedAbort?: boolean } = {}) {
+function fakeRun(opts: { autoSession?: boolean } = {}) {
   interface Call {
     o: BackendRunOptions;
     sessionId: string;
@@ -390,7 +390,7 @@ function fakeRun(opts: { autoSession?: boolean; delayedAbort?: boolean } = {}) {
         const sessionId = o.sessionId ?? `backend-sess-${++fresh}`;
         const emitSession = () => o.onSession?.(sessionId);
         if (opts.autoSession !== false) emitSession();
-        if (!opts.delayedAbort) o.signal.addEventListener('abort', () => reject(new Error('已取消')));
+        o.signal.addEventListener('abort', () => reject(new Error('已取消')));
         calls.push({
           o,
           sessionId,
@@ -1510,7 +1510,7 @@ describe('DelegateJobs', () => {
     expect(s3.finished).toEqual([]);
   });
 
-  it('交接催收尾不走 30 秒强停，同批新工具结束后只发一次，保留已排队的追加', async () => {
+  it('交接不打断正在运行的委派，不插话，保留已排队的追加并汇总两轮结果', async () => {
     const s = setup();
     await s.bg();
     await until(() => s.calls.length === 1);
@@ -1523,7 +1523,7 @@ describe('DelegateJobs', () => {
     vi.useFakeTimers();
     try {
       s.jobs.beginWrapUp();
-      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
       expect(first.o.signal.aborted).toBe(false);
       tool('one', 'completed');
       tool('two', 'in_progress');
@@ -1534,25 +1534,24 @@ describe('DelegateJobs', () => {
       tool('two', 'completed');
       await vi.advanceTimersByTimeAsync(1);
     } finally { vi.useRealTimers(); }
+    expect(first.o.signal.aborted).toBe(false);
+    expect(s.calls).toHaveLength(1);
+    first.finish('原任务结论');
     await until(() => s.calls.length === 2);
-    expect(first.o.signal.aborted).toBe(true);
-    expect(s.calls[1]!.o.prompt).toMatch(/尽快收尾.*安全位置.*未完成.*验证/);
-    expect(s.jobs.list()[0]?.pending).toBe(1);
-    s.calls[1]!.finish('收尾结论');
-    await until(() => s.calls.length === 3);
-    expect(s.calls[2]!.o.prompt).toBe('追加原文');
-    s.calls[2]!.finish('追加结论');
+    expect(s.calls[1]!.o.prompt).toBe('追加原文');
+    s.calls[1]!.finish('追加结论');
     await until(() => s.finished.length === 1);
-    expect(userTexts(s.evs).filter(e => e.t.includes('尽快收尾'))).toHaveLength(1);
+    expect(s.calls).toHaveLength(2);
+    expect(userTexts(s.evs).map(e => e.t)).toEqual(['追加原文']);
     const digest = s.jobs.handoffDigest()!;
-    expect(digest.text.match(/收尾结论/g)).toHaveLength(1);
+    expect(digest.text.match(/原任务结论/g)).toHaveLength(1);
     expect(digest.text).toContain('追加结论');
     s.jobs.ackNotification(digest.notifications);
     expect(s.jobs.pendingNotifications()).toEqual([]);
     s.jobs.endWrapUp();
   });
 
-  it('交接等后端会话建立后才插话；锁挡住新委派和追加，已发指令取消重试也不会重复', async () => {
+  it('等待后端建立连接时也冻结新委派、追加和续跑，取消重试不打断也不重开任务', async () => {
     const s = setup({}, { autoSession: false });
     await s.bg();
     await until(() => s.calls.length === 1);
@@ -1564,60 +1563,43 @@ describe('DelegateJobs', () => {
     expect(s.jobs.list()).toHaveLength(1);
     expect(s.calls[0]!.o.signal.aborted).toBe(false);
     s.calls[0]!.emitSession();
-    await until(() => s.calls.length === 2);
-    expect(s.calls[1]!.o.prompt).toContain('尽快收尾');
+    await tick();
     s.jobs.endWrapUp();
     s.jobs.beginWrapUp();
-    s.calls[1]!.emitSession();
     await tick();
-    expect(s.calls[1]!.o.signal.aborted).toBe(false);
-    s.calls[1]!.finish('已交回');
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    s.calls[0]!.finish('已交回');
     await until(() => s.finished.length === 1);
     s.jobs.endWrapUp();
     s.jobs.beginWrapUp();
     await tick();
     expect(s.jobs.list()[0]!.state).toBe('done');
-    expect(s.calls).toHaveLength(2);
+    expect(s.calls).toHaveLength(1);
+    expect(text(await s.tool('delegate_send', { conversation_id: cid, message: '续跑' }))).toContain('正在交接');
+    expect(text(await s.tool('delegate', { conversation_id: cid, prompt: '重新委派' }))).toContain('正在交接');
     s.jobs.endWrapUp();
   });
 
-  it.each(['取消', '立即重试', '自然结束'])('交接插话已请求中断，后端延迟返回时%s，不串旧请求或移走用户排队消息', async action => {
-    const s = setup({}, { delayedAbort: true });
+  it.each([false, true])('交接取消后保留已排队消息且仅执行一次，立即重试=%s', async retry => {
+    const s = setup();
     await s.bg();
     await until(() => s.calls.length === 1);
     expect(s.jobs.sendByToolUse('toolu_1', '原始排队消息', 'queue')).toBe(true);
     s.jobs.beginWrapUp();
-    await Promise.resolve();
-    const first = s.calls[0]!;
-    expect(first.o.signal.aborted).toBe(true);
+    await tick();
     s.jobs.endWrapUp();
+    if (retry) s.jobs.beginWrapUp();
+    const first = s.calls[0]!;
+    expect(first.o.signal.aborted).toBe(false);
     expect(s.jobs.list()[0]?.pending).toBe(1);
-    if (action === '立即重试') s.jobs.beginWrapUp();
-    if (action === '自然结束') first.finish('原任务已完成');
-    else if (action === '立即重试') first.fail(new Error('已取消'));
-    else first.finish('', 'cancelled');
-    let count = 1;
-    if (action !== '自然结束') {
-      count++;
-      await until(() => s.calls.length === count);
-      const next = s.calls[1]!;
-      expect(next.o.sessionId).toBe(first.sessionId);
-      if (action === '立即重试') {
-        expect(next.o.prompt).toContain('尽快收尾');
-        expect(next.o.prompt).not.toContain('继续完成原任务');
-      } else {
-        expect(next.o.prompt).toContain('继续完成原任务');
-        expect(next.o.prompt).not.toContain('尽快收尾');
-      }
-      next.finish('已恢复或收尾');
-    }
-    count++;
-    await until(() => s.calls.length === count);
-    expect(s.calls.at(-1)!.o.prompt).toBe('原始排队消息');
-    s.calls.at(-1)!.finish('排队已处理');
+    first.finish('原任务已完成');
+    await until(() => s.calls.length === 2);
+    expect(s.calls[1]!.o.sessionId).toBe(first.sessionId);
+    expect(s.calls[1]!.o.prompt).toBe('原始排队消息');
+    s.calls[1]!.finish('排队已处理');
     await until(() => s.finished.length === 1);
-    expect(s.calls).toHaveLength(count);
-    expect(userTexts(s.evs).filter(e => e.t.includes('尽快收尾'))).toHaveLength(action === '立即重试' ? 1 : 0);
+    expect(s.calls).toHaveLength(2);
+    expect(userTexts(s.evs).map(e => e.t)).toEqual(['原始排队消息']);
     s.jobs.endWrapUp();
   });
 
@@ -1634,8 +1616,7 @@ describe('DelegateJobs', () => {
     await s.bg('new');
     await until(() => s.calls.length === 2);
     s.jobs.beginWrapUp();
-    await until(() => s.calls.length === 3);
-    s.calls[2]!.finish('本次交回的结果');
+    s.calls[1]!.finish('本次交回的结果');
     await until(() => s.finished.length === 2);
     s.jobs.ackNotification(s.finished[1]!);
     const digest = s.jobs.handoffDigest()!;
@@ -1660,7 +1641,7 @@ describe('DelegateJobs', () => {
     s.jobs.endWrapUp();
   });
 
-  it('取消未发催促后不重开已完成者，普通追加照旧', async () => {
+  it('取消交接后普通追加照旧', async () => {
     const s = setup();
     await s.bg();
     await until(() => s.calls.length === 1);
@@ -1677,7 +1658,7 @@ describe('DelegateJobs', () => {
     expect(s.jobs.handoffDigest()!.text).not.toContain('尽快收尾');
   });
 
-  it.each([true, false])('恢复中的委派在首个真实提示中带上收尾要求，提前取消=%s', async cancelled => {
+  it.each([true, false])('交接不改变恢复中的委派原有提示，提前取消=%s', async cancelled => {
     const s = setup({
       persist: {
         save: async () => {},
@@ -1696,7 +1677,7 @@ describe('DelegateJobs', () => {
     if (cancelled) s.jobs.endWrapUp();
     await until(() => s.calls.length === 1);
     expect(s.calls[0]!.o.prompt).toContain('原任务');
-    expect(s.calls[0]!.o.prompt.includes('尽快收尾')).toBe(!cancelled);
+    expect(s.calls[0]!.o.prompt).not.toContain('尽快收尾');
     expect(s.calls[0]!.o.signal.aborted).toBe(false);
     s.calls[0]!.finish('已就绪');
     await until(() => s.finished.length === 1);
@@ -1704,13 +1685,37 @@ describe('DelegateJobs', () => {
     s.jobs.endWrapUp();
   });
 
-  it('前台委派不生成完成通知，仍将安全收尾结果汇入摘要', async () => {
+  it.each([true, false])('交接中主轮关闭前台调用，子代理继续原轮，结果只送达一次，随后取消交接=%s', async cancel => {
+    const s = setup();
+    const controller = new AbortController();
+    const fg = s.tool('delegate', { agent: 'general-purpose', description: '还在执行', prompt: '执行', run_in_background: false },
+      'toolu_fg', controller.signal);
+    await until(() => s.calls.length === 1);
+    s.jobs.beginWrapUp();
+    controller.abort();
+    expect(text(await fg)).toContain('后台执行');
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    expect(s.jobs.list()[0]).toMatchObject({ background: true, state: 'running' });
+    if (cancel) s.jobs.endWrapUp();
+    s.calls[0]!.finish('保留下来的前台结论');
+    await until(() => s.finished.length === 1);
+    expect(s.calls).toHaveLength(1);
+    expect(s.jobs.pendingNotifications()).toHaveLength(1);
+    if (!cancel) {
+      expect(s.jobs.handoffDigest()?.text.split('保留下来的前台结论')).toHaveLength(2);
+      s.jobs.endWrapUp();
+    }
+  });
+
+  it('前台委派自然结束后不生成通知，结果汇入摘要', async () => {
     const s = setup();
     const result = s.tool('delegate', { agent: 'general-purpose', description: '前台任务', prompt: '执行', run_in_background: false });
     await until(() => s.calls.length === 1);
     s.jobs.beginWrapUp();
-    await until(() => s.calls.length === 2);
-    s.calls[1]!.finish('前台验证完毕');
+    await tick();
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    s.calls[0]!.finish('前台验证完毕');
     expect(text(await result)).toContain('前台验证完毕');
     expect(s.finished).toEqual([]);
     expect(s.jobs.handoffDigest()?.text).toContain('前台验证完毕');

@@ -397,7 +397,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     turn.cancelled = true;
     if (turn.retryTimer) return this.clearRetry(turn);
     if (this.connected) this.proc!.write({ method: 'session/cancel', params: { sessionId: this.sid } });
-    this.cancelTimer = setTimeout(() => this.kill(), this.opts.timings?.interruptKillMs ?? 5000);
+    if (!this.drainingForHandoff) this.cancelTimer = setTimeout(() => this.kill(), this.opts.timings?.interruptKillMs ?? 5000);
     this.finishIfQuiet(turn);
   }
 

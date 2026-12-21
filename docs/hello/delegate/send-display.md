@@ -18,13 +18,13 @@ delegate_send 追加的消息（steer 插话 / queue 排队 / 已结束续接）
 - 首条 prompt 不进记录：前端从主会话 `mcp__cosyee__delegate` 的 tool_use input 取（`core.ts` `addSubagent` → `run.turn.userText`），记录回放时首轮 userText 保留页面值。
 - 前端多轮：`SubagentRun.prevTurns` + `run.turn`（末轮）。live：委派子代理的 scoped 纯文本 user 事件把当前轮收尾进 `prevTurns` 并 `makeTurn(...,{steer})` 开新轮；history：子代理记录首条 user 文本开首轮，之后按 `steer` 开新轮，`buildSubagentHistory` 返回 `turn + prevTurns`（id `sub-<id>` / `sub-<id>-<i>`）。`withRecord`/`recordFuller` 按轮数合并；`MainApp` 调 `subagentHistoryFromHistory` 必须传 `running`，否则末轮被收尾成 done。浮层 `turns=[...prevTurns, turn]`，插话样式沿用 `mergeSteer`。
 
-- **交给新会话时催收尾**　`DelegateJobs.beginWrapUp` 按任务对象记录仍在运行或恢复的委派，阻止新建、续跑和追加。已建立后端会话的本地任务等所有工具结束，在微任务中复核后用现有插话通道发一次收尾要求。启动或恢复中的任务在首次实际下发提示时附带要求。已有队列顺序不动，已结束任务不续跑。真实下发才发 user 事件。已发的消息无法撤回。
-- **取消与重试**　收尾插话不向用户队列塞占位。若后端返回 end_turn，任务已正常结束，无需恢复。只有后端确认被交接插话打断，才在原委派会话续一轮。下发前复核当前请求，已取消就恢复原任务一次，已重新发起就仅送新请求的收尾要求。原有追加仍按原顺序执行。
+- **交接时停止委派**　`DelegateJobs.beginWrapUp` 记录活跃委派，阻止新建、续跑和追加。原有本地、跨机、前台、后台和已排队的任务按原顺序自然执行。交接不向子代理插话、不发停止请求、不额外开轮。主会话暂停时若 CLI 关闭前台调用，原委派转后台继续同一轮。后续取消交接也能收到这项结果。
+- **等待与取消**　`Manager` 依据真实委派列表变化和主轮安全点继续交接，无交接超时。整理期间也保持冻结，结束或取消由 `endWrapUp` 解除。等待期间取消不改变已经在跑的子代理。
 - **结果汇总**　`handoffDigest` 合并待投通知、本次交接期间已签收但仍未读的结果，以及本轮前台委派输出。按结果编号去重，保留状态和改动文件，正文过长可用 `delegate_result` 读取全文。只有历史未读的空闲会话沿用原交接说明。确认新建后只签收仍待投的通知，取消和失败按原通道补投。
 
 ## 踩坑
 
-- 普通 steer 在工具长时间未结束时会超时打断。交接不能用这个计时器，也不能排空或强停工作中的工具。跨机 abort 会触发 task.cancel，远端只用原追加通道。
+- 普通 steer 有自己的等待与中断规则。交接不触发 steer 或远端 task.cancel，等待期间也不发收尾消息。
 
 - 追加消息不显示 → 三条路径只写 `job.queue` 不发事件、前端单轮 → 本次改为下发时发 user 事件 + 前端多轮。
 - 事件不能在 `append` 入队时发：queue 消息会显示在上一轮输出之前。

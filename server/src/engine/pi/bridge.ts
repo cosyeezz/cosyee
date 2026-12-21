@@ -157,7 +157,8 @@ export class PiBridge {
       }
       const reason = engine.stopForDrain();
       if (reason) {
-        engine.interrupt();
+        // 交接由 EngineCore 在全部并行工具返回后停止。
+        if (!engine.drainingForHandoff) engine.interrupt();
         return reason;
       }
       if (/^(?:subagent|invoke_subagent|define_subagent)$/i.test(tool.name)) return 'Use mcp__cosyee__delegate.';

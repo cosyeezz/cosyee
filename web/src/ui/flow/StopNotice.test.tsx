@@ -431,10 +431,10 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
   });
 
   it('立即整理失败：错误显示在提示条里', async () => {
-    const onHandoffNow = vi.fn(() => Promise.reject(new Error('会话正在执行，停下后再交接')));
+    const onHandoffNow = vi.fn(() => Promise.reject(new Error('整理账号不可用')));
     await mount({ stop: { ...waiting, onReset: 'handoff' }, onRetryNow: vi.fn(), onHandoff: vi.fn(), onHandoffNow, onResetAction: vi.fn(), now });
     await click(btn('立即执行'));
-    expect(host!.querySelector('[role="alert"]')?.textContent).toBe('会话正在执行，停下后再交接');
+    expect(host!.querySelector('[role="alert"]')?.textContent).toBe('整理账号不可用');
   });
 
   it('已停止 / 多次失败：同一套下拉（重试 / 整理到新会话执行），没有「到点后」和取消', async () => {

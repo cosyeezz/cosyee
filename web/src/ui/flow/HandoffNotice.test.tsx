@@ -25,20 +25,20 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('收尾进度更新为只等主轮，倒计时停在零，等服务端推送超时原因', () => {
+it('子代理完成后只等安全点，无倒计时或本地超时，失败原因由服务端推送', () => {
   vi.useFakeTimers();
-  const info = { state: 'wrapping', total: 3, remaining: 2, deadlineAt: Date.now() + 2000 } as const;
+  const info = { state: 'wrapping', total: 3, remaining: 2 } as const;
   const { host, render } = mount(info);
-  expect(host.textContent).toContain('还剩 2 个子代理待收尾 · 2 秒');
-  act(() => vi.advanceTimersByTime(1000));
-  render({ ...info, remaining: 0 });
-  expect(host.textContent).toContain('正在等待主会话结束本轮 · 1 秒');
-  expect(host.textContent).not.toContain('0 个子代理');
-  act(() => vi.advanceTimersByTime(3000));
-  expect(host.textContent).toContain('· 0 秒');
+  expect(host.textContent).toContain('等待 2 个子代理完成');
+  expect(host.querySelector('[role="timer"]')).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
-  render({ state: 'failed', error: '超过 2 分钟，主会话仍在执行' });
-  expect(host.textContent).toContain('交接失败 · 超过 2 分钟，主会话仍在执行');
+  render({ ...info, remaining: 0 });
+  act(() => vi.advanceTimersByTime(600_000));
+  expect(host.textContent).toContain('等待主会话到达安全点');
+  expect(host.textContent).not.toContain('0 个子代理');
+  expect(host.querySelector('button')?.disabled).toBe(false);
+  render({ state: 'failed', error: '整理账号不可用' });
+  expect(host.textContent).toContain('交接失败 · 整理账号不可用');
   act(() => host.querySelector('button')!.click());
   expect(host.textContent).toBe('');
 });
@@ -52,7 +52,7 @@ it('双击仅取消一次，取消失败可重试，成功后等待推送且不�
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('网络中断');
   expect(button.disabled).toBe(false);
   await act(async () => button.click());
-  expect(host.textContent).toContain('已不在收尾阶段');
+  expect(host.textContent).toContain('已不在等待阶段');
   await act(async () => button.click());
   expect(host.querySelector('[role="alert"]')).toBeNull();
   expect(button.disabled).toBe(true);
@@ -60,15 +60,15 @@ it('双击仅取消一次，取消失败可重试，成功后等待推送且不�
   expect(onCancel).toHaveBeenCalledTimes(3);
   vi.useFakeTimers();
   render({ state: 'cancelled' });
-  expect(host.textContent).toContain('已取消交接，已发出的收尾消息无法撤回');
+  expect(host.textContent).toBe('已取消交接');
   act(() => vi.advanceTimersByTime(3000));
   expect(host.textContent).toBe('');
 });
 
-it('整理阶段停止倒计时且不能取消，完成后由用户打开新会话或关闭提示', () => {
+it('整理阶段不能取消，完成后由用户打开新会话或关闭提示', () => {
   vi.useFakeTimers();
-  const { host, render, onOpen } = mount({ state: 'wrapping', deadlineAt: Date.now() + 120_000 });
-  expect(vi.getTimerCount()).toBe(1);
+  const { host, render, onOpen } = mount({ state: 'wrapping' });
+  expect(host.textContent).toContain('等待主会话和子代理就绪');
   render({ state: 'preparing' });
   expect(vi.getTimerCount()).toBe(0);
   expect(host.textContent).toBe('正在整理交接说明…');

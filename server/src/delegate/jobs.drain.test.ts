@@ -991,6 +991,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       ids: rec,
       persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
       onChange: (list) => snapshots.push(list),
+      onFinish: vi.fn(),
       run: (o) => {
         runCount++;
         if (runCount === 1) {
@@ -1015,6 +1016,9 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     await drainP;
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
 
+    // 在排空期间触发交接，要记住暂停的任务，不能提前将其作为完成结果。
+    jobs.beginWrapUp();
+    expect(jobs.handoffDigest()).toBeNull();
     // cancelDrain 立即置 resuming 并落盘推送
     jobs.cancelDrain();
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('resuming');
@@ -1028,6 +1032,8 @@ describe('DelegateJobs.drain / cancelDrain', () => {
 
     finishSecond({ stopReason: 'end_turn', response: '已恢复完成', sessionId: 'bk-cd-1', toolCalls: 0 });
     await waitUntil(() => jobs.list().find((j) => j.conversationId === cid)?.state === 'done');
+    expect(jobs.handoffDigest()?.text).toContain('已恢复完成');
+    jobs.endWrapUp();
     await jobs.flushPersist();
   });
 

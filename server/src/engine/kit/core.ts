@@ -303,8 +303,25 @@ export class EngineCore {
       // 切换账号且还在等后台任务结果：继续等任务跑完，不提前收尾
       if (this.limbo && !(reason === 'account' && this.awaited > 0)) {
         this.finishTurn();
-      }
+      } else if (reason === 'handoff') this.stopAtHandoffBoundary();
     }
+  }
+
+  get drainingForHandoff(): boolean {
+    return this._drainReason === 'handoff';
+  }
+
+  /** 工具结束和下一项开始可能在同一批事件中。等事件处理完，确认没有并行工具再停生成。 */
+  private stopAtHandoffBoundary(): void {
+    if (!this.drainingForHandoff || this._status !== 'running') return;
+    queueMicrotask(() => {
+      if (!this.drainingForHandoff || this._status !== 'running' || this.interrupted) return;
+      if (this.prompts.length) {
+        this.cancelCards(false);
+        this.syncPhase();
+      }
+      if (!this.activeToolUses.size) this.interrupt();
+    });
   }
 
   /** 在工具边界实际拦停时调用。 */
@@ -973,6 +990,7 @@ export class EngineCore {
     this._phase = phase;
     this._phaseToolUseId = tid;
     this.hooks.onPhase?.(phase, tid);
+    if (phase !== 'tool-running') this.stopAtHandoffBoundary();
   }
 
   private syncPhase(): void {
@@ -996,5 +1014,6 @@ export class EngineCore {
     if (this._status === s && !error) return;
     this._status = s;
     this.hooks.onStatus(s, error);
+    if (s === 'running') this.stopAtHandoffBoundary();
   }
 }

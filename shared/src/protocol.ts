@@ -3052,13 +3052,11 @@ export interface HandoffPref {
 }
 export type HandoffPrefs = Record<string, HandoffPref>;
 
-/** 手动交接进度。wrapping 时 remaining 为 0 表示仅等主轮安全结束。 */
+/** 交接进度。wrapping 时 remaining 为 0 表示只等主会话到达安全点。 */
 export interface HandoffProgress {
   state: 'wrapping' | 'preparing' | 'failed' | 'cancelled' | 'done';
   total?: number;
   remaining?: number;
-  /** 收尾截止时间（毫秒时间戳） */
-  deadlineAt?: number;
   error?: string;
   newSessionId?: string;
 }
@@ -3141,6 +3139,11 @@ export interface DrainStateView {
 
 export type DelegateJobState = 'running' | 'resuming' | 'paused' | 'done' | 'error' | 'stopped';
 export type DelegateSendMode = 'steer' | 'queue';
+
+/** 暂停的委派仍会在排空取消或重启恢复后继续，交接也需要等它。 */
+export function isUnfinishedDelegate(state: DelegateJobState): boolean {
+  return state === 'running' || state === 'resuming' || state === 'paused';
+}
 
 /** 一个委派任务（按委派 conversation_id 计；toolUseId 是界面上对应的那次 delegate 调用） */
 export interface DelegateJobInfo {

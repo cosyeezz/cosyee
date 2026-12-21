@@ -1,7 +1,7 @@
 // 会话绑定账号的前端接线：会话行「切换账号」与标题栏账号按钮打开的确认框、对话末尾的等待提示条、
 // 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { handoffPrefKey, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo } from '@cosyee/shared';
+import { handoffPrefKey, isUnfinishedDelegate, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo } from '@cosyee/shared';
 import { engineModels, type EngineAccountList, type EngineAccountLists } from './useEngineData';
 import { accountStore } from '../core/accounts';
 import { api, type EngineId } from '../core/api';
@@ -16,7 +16,7 @@ import { ENGINE_ITEMS } from '../ui/composer/DraftEnginePicker';
 import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
 import { modelOptionList, NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
-import { HandoffNotice } from '../ui/flow/HandoffNotice';
+import { HandoffNotice, handoffWaitText } from '../ui/flow/HandoffNotice';
 import type { StopHandoff } from '../ui/flow/ConversationView';
 import type { StopNoticeProps } from '../ui/flow/StopNotice';
 import { AccountTrail } from '../ui/context/AccountTrail';
@@ -255,7 +255,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   const liveId = live?.id;
   const handoffNotice = useMemo(() => liveId && progress ? (
     <HandoffNotice
-      key={`${liveId}:${progress.state}:${progress.deadlineAt ?? progress.newSessionId ?? progress.error ?? ''}`}
+      key={`${liveId}:${progress.state}:${progress.newSessionId ?? progress.error ?? ''}`}
       info={progress}
       onCancel={() => api.cancelHandoff(liveId)}
       onOpen={selectSession && (id => selectSession(id, current?.cwd))}
@@ -623,25 +623,16 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
     const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
     if (from) {
-      // 侧栏其它会话没有订阅明细，状态点不能区分主轮和委派，由服务端校验。
+      // 侧栏其它会话没有订阅明细，不借用当前会话的委派人数。
       const source = isCurrent ? live : null;
       const waiting = source?.waiting;
       const busy = isCurrent ? (!view || !!live) && running : s.running || s.dot === 'running' || s.dot === 'waiting';
       // Codex 主轮执行时 waiting 可能为空。新快照到达前只信本次订阅的正数，忙碌时未知不等于零。
-      const delegatesRunning = source?.delegatesKnown
-        ? source.delegates?.reduce((n, job) => n + Number(job.state === 'running' || job.state === 'resuming'), 0) ?? 0
+      const delegatesRunning = source?.handoff?.state === 'wrapping' ? source.handoff.remaining ?? null
+        : source?.handoff?.state === 'preparing' ? 0
+        : source?.delegatesKnown ? source.delegates?.reduce((n, job) => n + Number(isUnfinishedDelegate(job.state)), 0) ?? 0
         : waiting && waiting.delegates > 0 ? waiting.delegates
         : busy ? null : 0;
-      // Agy 的 awaited 里也包含同一批委派。
-      const otherTasks = waiting && waiting.awaited > (handoffEngine === 'agy' ? waiting.delegates : 0);
-      const phase = source?.compression?.phase;
-      const blocker = !isCurrent ? undefined
-        : transferring ? 'handoff'
-        : compacting || (phase && phase !== 'done' && phase !== 'failed') ? 'compressing'
-        : pendingTo || sw?.state === 'waiting' ? 'switching'
-        : otherTasks ? 'background'
-        : waiting?.queued || source?.queue?.length ? 'queued'
-        : undefined;
       const close = () => setHandoff(null);
       const native = handoffEngine !== 'claude';
       const settings = handoff.mode === 'settings';
@@ -664,9 +655,8 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
           memory={memory}
           defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? engineEmptyDefaults(handoffEngine) : defaults ?? FALLBACK_DEFAULTS}
           onNeedModels={(a) => requestHandoffModels(handoffEngine, a)}
-          running={isCurrent && busy}
+          running={isCurrent && source?.handoff?.state !== 'preparing' && (busy || source?.handoff?.state === 'wrapping')}
           delegatesRunning={delegatesRunning}
-          blocker={blocker}
           onConfirm={async (r) => {
             const e = r.target.engine ?? handoffEngine;
             const pool = lists[e];
@@ -679,7 +669,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
             if (settings) await api.saveHandoffPref(from, r, handoffEngine);
             else {
               const { wrapping } = await api.handoffSession(s.id, r);
-              if (!isCurrent && wrapping) flash?.(`已请 ${wrapping} 个子代理收尾，可在原会话查看进度或取消交接`);
+              if (!isCurrent) flash?.(wrapping == null ? '正在整理交接说明…' : `${handoffWaitText(wrapping)}，可在原会话查看进度或取消交接`);
             }
             void loadPrefs();
           }}

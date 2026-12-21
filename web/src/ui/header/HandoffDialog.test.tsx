@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { HANDOFF_RUNNING_HINT, HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
+import { HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
 import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -267,18 +267,18 @@ describe('HandoffDialog', () => {
     expect(sel('新会话用账号').value).toBe('a');
   });
 
-  it('执行中：主按钮置灰并提示', () => {
-    mount({ running: true });
-    expect(btn('交给新会话').disabled).toBe(true);
-    expect(dlg().textContent).toContain(HANDOFF_RUNNING_HINT);
+  it('执行中也能发起交接，提示自动等待安全点', async () => {
+    const { onConfirm } = mount({ running: true });
+    expect(dlg().textContent).toContain('主会话到达安全点后自动整理');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledOnce();
   });
 
-  it.each([true, false])('有委派时提示收尾和时限，双击仅提交一次（主轮执行中=%s）', (running) => {
+  it.each([true, false])('有委派时提示自然完成，双击仅提交一次（主轮执行中=%s）', (running) => {
     const onConfirm = vi.fn(() => new Promise<void>(() => {}));
     mount({ running, delegatesRunning: 3, onConfirm });
-    expect(dlg().textContent).toContain('将请 3 个子代理先收尾，最多等待 2 分钟');
-    expect(dlg().textContent).toContain('收尾消息无法撤回');
-    expect(dlg().textContent).not.toContain(HANDOFF_RUNNING_HINT);
+    expect(dlg().textContent).toContain('等待 3 个子代理完成');
+    expect(dlg().textContent).not.toMatch(/收尾|分钟/);
     const submit = btn('交给新会话');
     expect(submit.disabled).toBe(false);
     act(() => { submit.click(); submit.click(); });
@@ -286,8 +286,8 @@ describe('HandoffDialog', () => {
     expect(submit.disabled).toBe(true);
   });
 
-  it('仅保存设置不受收尾、执行或其他后台工作影响', async () => {
-    const { onConfirm } = mount({ mode: 'settings', running: true, delegatesRunning: 2, blocker: 'background' });
+  it('仅保存设置不显示等待提示', async () => {
+    const { onConfirm } = mount({ mode: 'settings', running: true, delegatesRunning: 2 });
     expect(dlg().querySelector('.cz-handoff__running')).toBeNull();
     expect(btn('保存').disabled).toBe(false);
     await click(btn('保存'));
@@ -472,11 +472,11 @@ describe('HandoffDialog', () => {
 
   it('提交失败：错误显示在框内，保留选择并可重试', async () => {
     const onClose = vi.fn();
-    const onConfirm = vi.fn().mockRejectedValueOnce(new Error(HANDOFF_RUNNING_HINT)).mockResolvedValueOnce(undefined);
+    const onConfirm = vi.fn().mockRejectedValueOnce(new Error('网络中断')).mockResolvedValueOnce(undefined);
     mount({ onConfirm, onClose });
     await pickSelect(trig('新会话用账号'), 'b');
     await click(btn('交给新会话'));
-    expect(dlg().textContent).toContain(HANDOFF_RUNNING_HINT);
+    expect(dlg().textContent).toContain('网络中断');
     expect(onClose).not.toHaveBeenCalled();
     expect(btn('交给新会话').disabled).toBe(false);
     expect(sel('新会话用账号').value).toBe('b');

@@ -61,7 +61,7 @@ describe('DelegateJobs remote routing', () => {
     setRemoteAgentsProvider(null);
   });
 
-  it.each([false, true])('交接不触发跨机 task.cancel，正常追加前取消=%s', async cancelled => {
+  it.each([false, true])('交接不触发跨机 task.cancel，也不追加新一轮，提前取消=%s', async cancelled => {
     setRemoteAgentsProvider(() => [makeRemoteAgent('mac-mini')]);
     const calls: BackendRunOptions[] = [];
     let finish!: () => void;
@@ -85,11 +85,8 @@ describe('DelegateJobs remote routing', () => {
     if (cancelled) jobs.endWrapUp();
     finish();
     await waitUntil(() => jobs.list()[0]?.state === 'done');
-    expect(calls).toHaveLength(cancelled ? 1 : 2);
-    if (!cancelled) {
-      expect(calls[1]!.sessionId).toBe('remote-sess');
-      expect(calls[1]!.prompt).toContain('尽快收尾');
-    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.prompt).not.toContain('尽快收尾');
     jobs.endWrapUp();
   });
 

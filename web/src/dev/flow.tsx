@@ -421,10 +421,10 @@ export default function FlowDev() {
   const [handoff, setHandoff] = useState(() => new URLSearchParams(location.search).get('handoff'));
   const [failCancel, setFailCancel] = useState(() => new URLSearchParams(location.search).get('handoffFail') === '1');
   const previews = useMemo<Record<string, HandoffProgress>>(() => ({
-    wrapping: { state: 'wrapping', total: 3, remaining: 2, deadlineAt: Date.now() + 120_000 },
-    main: { state: 'wrapping', total: 3, remaining: 0, deadlineAt: Date.now() + 35_000 },
+    wrapping: { state: 'wrapping', total: 3, remaining: 2 },
+    main: { state: 'wrapping', total: 3, remaining: 0 },
     preparing: { state: 'preparing' },
-    failed: { state: 'failed', error: '等待超过 2 分钟，原会话和子代理仍可继续工作' },
+    failed: { state: 'failed', error: '整理账号不可用' },
     done: { state: 'done', newSessionId: 'next' },
     cancelled: { state: 'cancelled' },
   }), []);
