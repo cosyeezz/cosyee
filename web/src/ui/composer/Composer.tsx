@@ -1,7 +1,7 @@
 // 输入框：大圆角长条，左「+」、中间 contenteditable（文字与标签混排）、右侧麦克风与发送 / 停止，下方模型菜单。
 // 编辑区的内部 DOM 完全由本组件命令式维护（React 不渲染其子节点），内容变化后统一走 afterChange()。
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ApiModelMap, CliModel, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
+import type { ApiModelMap, ModelListItem, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
 import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
@@ -110,12 +110,18 @@ export interface ComposerProps {
   lock?: string;
   /** 读取订阅额度；不传则不显示额度 */
   loadUsage?: (refresh: boolean | 'turn') => Promise<UsageInfo | null>;
+  usageTarget?: object;
+  usageSnapshot?: UsageInfo | null;
   /** false 时模型菜单隐藏 Ultracode 开关 */
   ultracodeAvailable?: boolean;
   /** 配了模型映射的 API 账号：模型菜单改用映射项 */
   modelMap?: ApiModelMap | null;
-  /** CLI 报告的该账号实际可用模型；null = 模型菜单用内置表 */
-  modelList?: readonly CliModel[] | null;
+  /** CLI 报告的该账号实际可用模型；null = 模型菜单用内置表（非 Claude 缺失/未加载为 undefined） */
+  modelList?: readonly ModelListItem[] | null;
+  /** 读取失败时仍可使用同账号上次成功的列表 */
+  modelListError?: boolean;
+  /** 展开模型菜单时按需读取模型 */
+  onOpenModels?: () => void;
   /** 模型菜单里的「刷新模型列表」 */
   onRefreshModels?: () => Promise<unknown>;
   /**
@@ -1400,9 +1406,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {hint && <div className="cz-composer__hint" role="status">{hint}</div>}
       <div className="cz-composer__foot">
         {props.footLeft && <div className="cz-composer__foot-left">{props.footLeft}</div>}
-        <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} onRefreshModels={props.onRefreshModels} />
+        <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} modelListError={props.modelListError} onOpenModels={props.onOpenModels} onRefreshModels={props.onRefreshModels} />
         <ModeMenu mode={config.permissionMode ?? 'auto'} onChange={(m) => onConfigChange({ ...config, permissionMode: m })} disabled={disabled} />
-        {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} />}
+        {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} usageTarget={props.usageTarget}
+          usageSnapshot={props.usageSnapshot} />}
       </div>
       {preview && (
         <ChipPreview

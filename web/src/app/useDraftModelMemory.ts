@@ -10,12 +10,13 @@ import {
   clampEffort,
   effortsFor,
   findModel,
+  fitEffortForModel,
   hasModelMapping,
   menuModels,
   type AccountEntry,
   type ApiModelMap,
   type Bootstrap,
-  type CliModel,
+  type ModelListItem,
   type SessionConfig,
 } from '@cosyee/shared';
 
@@ -64,7 +65,7 @@ export function withRememberedDraftAccount<T extends Pick<Bootstrap, 'lastDraftA
 }
 
 export interface ModelSource {
-  list: readonly CliModel[] | null;
+  list: readonly ModelListItem[] | null | undefined;
   map: ApiModelMap | null;
 }
 
@@ -100,27 +101,71 @@ export function draftModelAccount(
 
 /**
  * 当前模型在不在该账号的可选模型里；null = 判断不了（没拉到 CLI 列表也没有映射，菜单用的是内置表），此时不动配置。
+ * 空数组表示已加载但没有模型，按「不可用」处理；缺失/未加载才返回 null。
  */
-export function modelAvailable(model: string, src: ModelSource): boolean | null {
-  if (!src.list?.length && !hasModelMapping(src.map)) return null;
-  const { primary, more } = menuModels(src.list, src.map);
-  const cur = findModel(model, src.list)?.value ?? model;
+export function modelAvailable(model: string, src: ModelSource, engine?: DraftEngineId): boolean | null {
+  const dynamic = engine === 'pi';
+  const list = src.list;
+  if (!Array.isArray(list) || !list.length) {
+    if (!hasModelMapping(src.map)) {
+      return Array.isArray(list) ? false : null;
+    }
+    const { primary, more } = menuModels(list, src.map);
+    const cur = dynamic ? model : (findModel(model, list)?.value ?? model);
+    return [...primary, ...more].some((m) => m.id === cur || m.id === model);
+  }
+  if (dynamic) {
+    if (hasModelMapping(src.map)) {
+      const { primary, more } = menuModels(list, src.map);
+      return [...primary, ...more].some((m) => m.id === model);
+    }
+    return list.some((m) => m.value === model);
+  }
+  const { primary, more } = menuModels(list, src.map);
+  const cur = findModel(model, list)?.value ?? model;
   return [...primary, ...more].some((m) => m.id === cur || m.id === model);
+}
+
+function firstModelFor(src: ModelSource, engine?: DraftEngineId): { id: string; item?: ModelListItem } | undefined {
+  const dynamic = engine === 'pi';
+  const list = src.list;
+  if (Array.isArray(list) && !list.length && !hasModelMapping(src.map)) return undefined;
+  if (dynamic) {
+    if (!Array.isArray(list) || !list.length) return undefined;
+    return { id: list[0]!.value, item: list[0]! };
+  }
+  const { primary, more } = menuModels(list, src.map);
+  const first = primary[0] ?? more[0];
+  if (!first) return undefined;
+  const item = Array.isArray(list) ? findModel(first.id, list) : undefined;
+  return { id: first.id, item };
+}
+
+function fitEffortForConfig(effort: SessionConfig['effort'], model: string, src: ModelSource, engine?: DraftEngineId): SessionConfig['effort'] {
+  if (engine !== 'pi') return clampEffort(effort, effortsFor(model, src.list));
+  if (!Array.isArray(src.list)) return effort;
+  const item = src.list.find((m) => m.value === model);
+  if (!item) return effort;
+  return (fitEffortForModel(effort, item, undefined, 'none') ?? effort) as SessionConfig['effort'];
 }
 
 /**
  * 当前模型不在可选模型里：先换成全局 defaults 的模型与强度（该账号可用时），再不行换成可选列表的第一项；
  * 强度按新模型收敛。当前模型可用或判断不了时原样返回同一个对象
  */
-export function fitConfigToModels(config: SessionConfig, src: ModelSource, fallback?: SessionConfig | null): SessionConfig {
-  if (modelAvailable(config.model, src) !== false) return config;
-  if (fallback && fallback.model !== config.model && modelAvailable(fallback.model, src)) {
-    return { ...config, model: fallback.model, effort: clampEffort(fallback.effort, effortsFor(fallback.model, src.list)) };
+export function fitConfigToModels(
+  config: SessionConfig,
+  src: ModelSource,
+  fallback?: SessionConfig | null,
+  engine?: DraftEngineId,
+): SessionConfig {
+  if (modelAvailable(config.model, src, engine) !== false) return config;
+  if (fallback && fallback.model !== config.model && modelAvailable(fallback.model, src, engine)) {
+    return { ...config, model: fallback.model, effort: fitEffortForConfig(fallback.effort, fallback.model, src, engine) };
   }
-  const { primary, more } = menuModels(src.list, src.map);
-  const first = primary[0] ?? more[0];
+  const first = firstModelFor(src, engine);
   if (!first || first.id === config.model) return config;
-  return { ...config, model: first.id, effort: clampEffort(config.effort, effortsFor(first.id, src.list)) };
+  return { ...config, model: first.id, effort: fitEffortForConfig(config.effort, first.id, src, engine) };
 }
 
 /** 切到某账号时的配置：有记忆选回记忆的模型与强度（权限模式、Ultracode 等保持），再按可选模型兜底（同 fitConfigToModels） */
@@ -129,11 +174,15 @@ export function configForAccount(
   memory: SessionConfig | undefined,
   src: ModelSource,
   fallback?: SessionConfig | null,
+  engine?: DraftEngineId,
 ): SessionConfig {
   const base = memory && (memory.model !== config.model || memory.effort !== config.effort)
     ? { ...config, model: memory.model, effort: memory.effort }
     : config;
-  return fitConfigToModels(base, src, fallback);
+  const fit = fitConfigToModels(base, src, fallback, engine);
+  if (engine !== 'pi') return fit;
+  const effort = fitEffortForConfig(fit.effort, fit.model, src, engine);
+  return effort === fit.effort ? fit : { ...fit, effort };
 }
 
 export interface DraftModelMemoryArgs {
@@ -144,7 +193,7 @@ export interface DraftModelMemoryArgs {
   account: string | null;
   /** 按账号记住的配置；bootstrap 还没回来时为 undefined（先不处理，免得回来后不再选回） */
   memory: Record<string, SessionConfig> | undefined;
-  list: readonly CliModel[] | null;
+  list: readonly ModelListItem[] | null | undefined;
   map: ApiModelMap | null;
   /** 新建会话（沿用同一个草稿 id）时递增，强制重新选回记忆 */
   epoch: number;
@@ -155,9 +204,12 @@ export interface DraftModelMemoryArgs {
 
 export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
   const applied = useRef<string | null>(null);
+  // 切号等待新列表时配置会先清空（防提交旧账号模型）；记住切换前仍有效的选择，列表到达且该账号无记忆时恢复
+  const pending = useRef<{ engine: DraftEngineId; model: string; effort: string } | null>(null);
   useEffect(() => {
     if (!draftId) {
       applied.current = null;
+      pending.current = null;
       return;
     }
     if (!memory) return;
@@ -166,22 +218,53 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
       const first = list?.[0];
       if (!first) {
         // Pi 切账号等待新列表时不能继续提交上个账号的模型。
-        setConfig((c) => c.model || c.engine !== engine
-          ? { engine, model: '', effort: 'medium', permissionMode: c.permissionMode }
-          : c);
+        setConfig((c) => {
+          if (engine === 'pi' && c.model && c.engine === engine) {
+            pending.current = { engine, model: c.model, effort: c.effort };
+          }
+          return c.model || c.engine !== engine
+            ? { engine, model: '', effort: 'medium', permissionMode: c.permissionMode }
+            : c;
+        });
         applied.current = null;
         return;
       }
       const reset = applied.current !== key;
       applied.current = key;
       const remembered = memory[engine + ':' + (account ?? '')] ?? memory[engine + ':'];
+      const pendingPref = engine === 'pi' && reset ? pending.current : null;
+      if (reset) pending.current = null;
       setConfig((c) => {
-        const pref = reset || c.engine !== engine ? remembered : c;
-        const match = list.find((m) => m.value === pref?.model);
+        const pref = reset || c.engine !== engine ? (remembered?.model ? remembered : c) : c;
+        if (engine !== 'pi') {
+          const match = list.find((m) => m.value === pref?.model);
+          const model = match ?? first;
+          const effort = clampEffort(match && pref ? pref.effort : 'medium', model.efforts ?? null);
+          if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
+          return { engine, model: model.value, effort, permissionMode: c.permissionMode };
+        }
+        let match = pref?.model ? list.find((m) => m.value === pref.model) : undefined;
+        let preferredEffort: string | undefined = pref?.effort;
+        if (!match && pendingPref && !remembered?.model) {
+          const pm = list.find((m) => m.value === pendingPref.model);
+          if (pm) {
+            match = pm;
+            preferredEffort = pendingPref.effort;
+          }
+        }
+        if (!match && fallback) {
+          const fb = list.find((m) => m.value === fallback.model);
+          if (fb) {
+            match = fb;
+            preferredEffort = fallback.effort;
+          }
+        }
         const model = match ?? first;
-        const effort = clampEffort(match && pref ? pref.effort : 'medium', model.efforts ?? null);
+        const effort = preferredEffort
+          ? (fitEffortForModel(preferredEffort, model, undefined, 'none') ?? preferredEffort)
+          : (fitEffortForModel(undefined, model, undefined, 'none') ?? 'medium');
         if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
-        return { engine, model: model.value, effort, permissionMode: c.permissionMode };
+        return { engine, model: model.value, effort: effort as SessionConfig['effort'], permissionMode: c.permissionMode };
       });
       return;
     }
@@ -189,10 +272,10 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
     const src: ModelSource = { list, map };
     if (applied.current !== key) {
       applied.current = key;
-      setConfig((c) => configForAccount(c, memory[account], src, fallback));
+      setConfig((c) => configForAccount(c, memory[account], src, fallback, engine));
     } else {
       // 同一账号：可选模型列表后到时再兜底一次（不覆盖用户刚选的合法模型）
-      setConfig((c) => fitConfigToModels(c, src, fallback));
+      setConfig((c) => fitConfigToModels(c, src, fallback, engine));
     }
   }, [engine, draftId, account, memory, list, map, epoch, fallback, setConfig]);
 }

@@ -3,10 +3,11 @@
 // 「新会话用」可切换引擎类型（Claude / Agy / Pi / Codex），账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
 // 会话正在执行时不能交接（主按钮灰掉并提示），目标类型没有可用账号时也不能交接，错误显示在框内。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { clampEffort, effortsFor, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig } from '@cosyee/shared';
+import { modelEffortTooltip, type Effort, type HandoffChoice, type HandoffPref, type SessionConfig } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import type { EngineId } from '../../core/api';
+import { modelAvailable } from '../../app/useDraftModelMemory';
 import { DraftEnginePicker, ENGINE_ITEMS } from '../composer/DraftEnginePicker';
 import { defaultModelConfig, lowText, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
 import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail';
@@ -56,7 +57,7 @@ export interface HandoffDialogProps {
   models?: Record<string, AccountModelSource | undefined>;
   memory?: Record<string, SessionConfig> | undefined;
   defaults: SessionConfig;
-  /** 选中某账号时调用（让调用方去读该账号的模型列表） */
+  /** 展开模型下拉时读取对应组当前账号的模型列表 */
   onNeedModels?: (account: string) => void;
   /** 会话正在执行：不能交接（settings 模式不受限） */
   running: boolean;
@@ -87,11 +88,13 @@ export function resolveGroup(
   models: HandoffDialogProps['models'],
   memory: HandoffDialogProps['memory'],
   defaults: SessionConfig,
+  engine?: SessionConfig['engine'],
 ): HandoffChoice {
   const src = models?.[g.account] ?? NO_MODEL_SOURCE;
-  const base = defaultModelConfig(g.account, memory, defaults, src);
-  const model = g.model ?? base.model;
-  const effort = clampEffort(g.effort ?? base.effort, effortsFor(model, src.list));
+  const base = defaultModelConfig(g.account, memory, defaults, src, engine);
+  let model = g.model ?? base.model;
+  if (g.model && engine === 'pi' && modelAvailable(g.model, src, engine) === false) model = base.model;
+  const effort = clampEffortFor((g.effort ?? base.effort) as Effort, model, src, engine);
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
 
@@ -112,6 +115,7 @@ export function HandoffGroup({
   now,
   onChange,
   onNeedModels,
+  engine,
 }: {
   id: string;
   title?: string;
@@ -131,17 +135,23 @@ export function HandoffGroup({
   now: number;
   onChange: (g: GroupState) => void;
   onNeedModels?: (account: string) => void;
+  engine?: SessionConfig['engine'];
 }) {
   const acc = accounts.find((a) => a.id === value.account) ?? null;
   const src = models?.[value.account] ?? NO_MODEL_SOURCE;
   const loading = !!models?.[value.account]?.loading;
-  const eff = resolveGroup(value, models, memory, defaults);
+  const eff = resolveGroup(value, models, memory, defaults, engine);
+  // 交接初值可能只有空串和占位强度，清掉这对占位值，让晚到的目录决定默认模型和默认档。
   useEffect(() => {
-    onNeedModels?.(value.account);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value.account]);
-  const modelOptions = useMemo(() => modelOptionList(src, eff.model), [src, eff.model]);
-  const effortOptions = effortOptionList(eff.model, src);
+    if (value.model === '') onChange({ account: value.account });
+  }, [value, onChange]);
+  const dynamic = !!engine && engine !== 'claude';
+  const missing = dynamic && !Array.isArray(src.list);
+  const modelOptions = useMemo(() => missing ? [] : modelOptionList(src, eff.model, engine), [missing, src, eff.model, engine]);
+  const effortOptions = missing ? [] : effortOptionList(eff.model, src, engine);
+  const foreign = engine === 'pi';
+  const modelsMissing = missing && !onNeedModels && !eff.model;
+  const modelsEmpty = dynamic && src.list?.length === 0;
   const avail = acc ? accountAvail(acc, now) : null;
   const remain = avail?.remain ?? null;
   const low = remain !== null && remain < LOW_PCT;
@@ -180,30 +190,59 @@ export function HandoffGroup({
         />
       </div>
       <div className="cz-handoff__cfg">
-        <div className="cz-handoff__field">
-          <span className="cz-handoff__label">模型</span>
-          <Select
-            size="sm"
-            aria-label={`${prefix}模型`}
-            value={eff.model}
-            disabled={disabled || loading}
-            options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
-            onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor(eff.effort ?? 'medium', model, src) })}
-          />
-        </div>
-        {effortOptions.length > 0 && (
+        {modelsMissing || modelsEmpty ? (
+          <p className="cz-handoff__note" role="status">{modelsMissing ? '正在加载模型…' : '该账号暂无可用模型'}</p>
+        ) : (<>
           <div className="cz-handoff__field">
-            <span className="cz-handoff__label">思考程度</span>
+            <span className="cz-handoff__label">模型</span>
             <Select
               size="sm"
-              aria-label={`${prefix}思考程度`}
-              value={eff.effort ?? ''}
-              disabled={disabled || loading}
-              options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
-              onValueChange={(v) => onChange({ account: value.account, model: eff.model, effort: v as Effort })}
+              aria-label={`${prefix}模型`}
+              value={missing ? '' : eff.model}
+              placeholder={eff.model || (loading ? '正在加载模型…' : '选择模型')}
+              disabled={disabled || loading || (missing && !onNeedModels)}
+              onOpenChange={(open) => { if (open && value.account) onNeedModels?.(value.account); }}
+              options={missing ? [{ value: 'loading', label: '正在加载模型…', disabled: true }] : modelOptions.map((o) => ({
+                value: o.id,
+                label: o.label,
+                ...(foreign && o.description ? { title: o.description } : {}),
+              }))}
+              onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor((eff.effort ?? 'medium') as Effort, model, src, engine) })}
+              renderOption={foreign ? undefined : (o) => {
+                const desc = modelOptions.find((x) => x.id === o.value)?.description;
+                return desc ? <span>{o.label} · {desc}</span> : <span>{o.label}</span>;
+              }}
             />
+            {missing && !eff.model && !loading && onNeedModels && (
+              <p className="cz-handoff__note" role="status">请展开模型列表并选择模型。</p>
+            )}
           </div>
-        )}
+          {effortOptions.length > 0 && (
+            <div className="cz-handoff__field">
+              <span className="cz-handoff__label">思考程度</span>
+              <Select
+                size="sm"
+                aria-label={`${prefix}思考程度`}
+                value={eff.effort ?? ''}
+                disabled={disabled || loading}
+                options={effortOptions.map((e) => {
+                  const tip = foreign ? modelEffortTooltip(e) : undefined;
+                  return {
+                    value: e.id,
+                    label: foreign
+                      ? e.label
+                      : e.disabled
+                        ? `${e.label}（${e.reason ?? '暂不支持'}）`
+                        : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
+                    disabled: e.disabled,
+                    ...(tip ? { title: tip } : {}),
+                  };
+                })}
+                onValueChange={(v) => onChange({ account: value.account, model: eff.model, effort: v as Effort })}
+              />
+            </div>
+          )}
+        </>)}
       </div>
       {low && (
         <p className="cz-handoff__warn" role="alert">
@@ -223,7 +262,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   const dialogRef = useRef<DialogHandle>(null);
 
   // 「新会话用」的引擎类型：记忆里有就用记忆的（没给其它类型的数据时只能是原类型）
-  const [init] = useState(() => handoffDefaults({ from: from.id, pref, session, memory, defaults, models }));
+  const [init] = useState(() => handoffDefaults({ from: from.id, pref, session, memory, defaults, models, engine: sourceEngine }));
   const [targetEngine, setTargetEngine] = useState<EngineId>(() => (targets ? init.target.engine ?? sourceEngine : sourceEngine));
   const same = targetEngine === sourceEngine;
   const own: HandoffTargetSource = { accounts, models, memory, defaults, onNeedModels, onRefreshQuota };
@@ -279,12 +318,20 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   };
 
   const tgtUsable = !!tgtAccounts?.some((a) => !a.disabled);
+  // 目录未知不等于空表；交接接口仍要求两组都有实际模型名。
+  const modelBlocked = (engineId: EngineId, source: HandoffTargetSource, group: GroupState): boolean => {
+    const list = source.models?.[group.account]?.list;
+    if (engineId !== 'claude' && list?.length === 0) return true;
+    return !group.model && !resolveGroup(group, source.models, source.memory, source.defaults, engineId).model;
+  };
   const notice: { tone: 'muted' | 'warn'; text: string } | null = !tgtAccounts
     ? { tone: 'muted', text: '正在读取账号…' }
     : !tgtUsable
       ? { tone: 'warn', text: `没有可用的 ${engineLabel(targetEngine)} 账号，先在账号管理里登录或启用一个。` }
       : null;
-  const blocked = !!notice || !state.target.account;
+  const blocked = !!notice || !state.target.account
+    || modelBlocked(sourceEngine, own, state.organize)
+    || modelBlocked(targetEngine, tgt, state.target);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -293,9 +340,9 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
     setBusy(true);
     setError(null);
     try {
-      const target = resolveGroup(state.target, tgt.models, tgt.memory, tgt.defaults);
+      const target = resolveGroup(state.target, tgt.models, tgt.memory, tgt.defaults, targetEngine);
       await onConfirm({
-        organize: resolveGroup(state.organize, models, memory, defaults),
+        organize: resolveGroup(state.organize, models, memory, defaults, sourceEngine),
         target: targets ? { ...target, engine: targetEngine } : target,
       });
       dialogRef.current?.leave();
@@ -347,6 +394,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         now={now}
         onChange={(g) => setState((s) => ({ ...s, organize: g }))}
         onNeedModels={onNeedModels}
+        engine={sourceEngine}
       />
       <Group
         key={targetEngine}
@@ -373,6 +421,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         now={now}
         onChange={(g) => setState((s) => ({ ...s, target: g }))}
         onNeedModels={state.target.account ? tgt.onNeedModels : undefined}
+        engine={targetEngine}
       />
 
       {running && (

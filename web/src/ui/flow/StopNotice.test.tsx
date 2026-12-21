@@ -198,17 +198,21 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
   const resetTrig = () => host!.querySelector<HTMLElement>('[aria-label="额度重置到点后"]');
   const nextTrig = () => host!.querySelector<HTMLElement>('[aria-label="接下来怎么做"]');
   const modelTrig = () => host!.querySelector<HTMLElement>('[aria-label="压缩模型"]');
+  const accountTrig = () => host!.querySelector<HTMLElement>('[aria-label="压缩账号"]');
   const btn = (text: string) => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')].find((b) => b.textContent === text)!;
   const texts = () => [...host!.querySelectorAll<HTMLButtonElement>('.cz-flow__stop-btn')].map((b) => b.textContent);
 
   const first = { account: 'a:b', model: 'c' };
   const second = { account: 'a', model: 'b:c' };
+  const other = { account: first.account, model: 'opus' };
+  const compactAccounts = [{ account: first.account, label: '工作' }, { account: second.account, label: '个人' }];
   const compactChoices = [
     { target: first, label: '工作 · Sonnet' },
+    { target: other, label: '工作 · Opus' },
     { target: second, label: '个人 · Opus' },
   ];
   const compactProps = () => ({
-    stop: waiting, now, compactChoices, onCompactNow: vi.fn(), onResetAction: vi.fn(),
+    stop: waiting, now, compactAccounts, compactChoices, onNeedCompactModels: vi.fn(), onCompactNow: vi.fn(), onResetAction: vi.fn(),
     onHandoff: vi.fn(), onHandoffNow: vi.fn(), onRetryNow: vi.fn(), onRetryCancel: vi.fn(),
   });
 
@@ -216,13 +220,21 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     const props = compactProps();
     await mount(props);
     expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '整理到新会话执行', '压缩后继续执行']);
+    expect(props.onNeedCompactModels).not.toHaveBeenCalled();
     await pickSelect(resetTrig()!, 'compact');
+    expect(props.onNeedCompactModels.mock.calls).toEqual([[first.account]]);
     expect(props.onResetAction).toHaveBeenCalledWith('compact', first);
     expect(modelTrig()!.textContent).toBe('工作 · Sonnet');
-    expect(await openSelect(modelTrig()!)).toEqual(['工作 · Sonnet', '个人 · Opus']);
+    const firstValue = selectValue(modelTrig()!);
+    expect(await openSelect(modelTrig()!)).toEqual(['工作 · Sonnet', '工作 · Opus']);
+    expect(props.onNeedCompactModels).toHaveBeenCalledTimes(2);
     const values = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(selectValue);
     expect(values[0]).not.toBe(values[1]);
     await pickSelect(modelTrig()!, values[1]!);
+    expect(props.onResetAction).toHaveBeenLastCalledWith('compact', other);
+    await pickSelect(accountTrig()!, second.account);
+    expect(props.onNeedCompactModels.mock.calls).toEqual([[first.account], [first.account], [second.account]]);
+    expect(selectValue(modelTrig()!)).not.toBe(firstValue);
     expect(props.onResetAction).toHaveBeenLastCalledWith('compact', second);
     expect(texts()).toEqual(['立即执行', '取消']);
     await click(btn('立即执行'));
@@ -242,8 +254,8 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     props.onResetAction.mockRejectedValue(new Error('400'));
     await mount({ ...props, stop });
     expect(modelTrig()!.textContent).toBe('个人 · Opus');
-    await openSelect(modelTrig()!);
-    await pickSelect(modelTrig()!, selectValue(document.querySelector<HTMLElement>('[role="option"]')!));
+    expect(props.onNeedCompactModels).not.toHaveBeenCalled();
+    await pickSelect(accountTrig()!, first.account);
     expect(props.onResetAction).toHaveBeenCalledWith('compact', first);
     expect(modelTrig()!.textContent).toBe('个人 · Opus');
     await pickSelect(resetTrig()!, 'handoff');
@@ -251,11 +263,90 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(modelTrig()!.textContent).toBe('个人 · Opus');
     await act(async () => root!.render(<StopNotice {...props} stop={{ ...stop, onResetCompact: first }} />));
     expect(modelTrig()!.textContent).toBe('工作 · Sonnet');
+    await openSelect(modelTrig()!);
+    await pickSelect(modelTrig()!, selectValue(document.querySelectorAll<HTMLElement>('[role="option"]')[1]!));
+    expect(props.onResetAction).toHaveBeenLastCalledWith('compact', other);
+    expect(modelTrig()!.textContent).toBe('工作 · Sonnet');
+  });
+
+  it('初始没有模型也可选压缩，换号清目标，旧结果不回写，当前列表到达只保存一次', async () => {
+    const props = compactProps();
+    await mount({ ...props, compactChoices: [] });
+    expect(props.onNeedCompactModels).not.toHaveBeenCalled();
+    await pickSelect(resetTrig()!, 'compact');
+    expect(props.onNeedCompactModels.mock.calls).toEqual([[first.account]]);
+    expect(props.onResetAction).not.toHaveBeenCalled();
+    await pickSelect(accountTrig()!, second.account);
+    expect(props.onNeedCompactModels.mock.calls).toEqual([[first.account], [second.account]]);
+    await act(async () => root!.render(<StopNotice {...props} compactChoices={[compactChoices[0]!]} compactModelState={{ account: second.account, status: 'loading' }} />));
+    expect(modelTrig()!.textContent).toBe('正在加载模型…');
+    await click(btn('立即执行'));
+    expect(props.onCompactNow).not.toHaveBeenCalled();
+    expect(props.onResetAction).not.toHaveBeenCalled();
+    await act(async () => root!.render(<StopNotice {...props} compactModelState={{ account: second.account, status: 'ready' }} />));
+    expect(modelTrig()!.textContent).toBe('个人 · Opus');
+    expect(props.onResetAction.mock.calls).toEqual([['compact', second]]);
+    await act(async () => root!.render(<StopNotice {...props} compactChoices={[...compactChoices]} />));
+    expect(props.onResetAction).toHaveBeenCalledTimes(1);
+    await act(async () => root!.render(<StopNotice {...props} compactChoices={[compactChoices[2]!]} />));
+    await pickSelect(accountTrig()!, first.account);
+    expect(selectValue(modelTrig()!)).toBe('');
+    await click(btn('立即执行'));
+    expect(props.onCompactNow).not.toHaveBeenCalled();
+    await pickSelect(resetTrig()!, 'retry');
+    await act(async () => root!.render(<StopNotice {...props} />));
+    expect(props.onResetAction.mock.calls).toEqual([['compact', second], ['retry']]);
+  });
+
+  it('已保存 A 后选 B 尚未取得合法模型时不发送空目标也不改成 retry，取得合法模型才保存；旧选项存在时失败可见且可重试', async () => {
+    const props = compactProps();
+    const saved = { ...waiting, onReset: 'compact' as const, onResetCompact: first };
+    await mount({ ...props, stop: saved, compactChoices: [compactChoices[0]!] });
+    await pickSelect(accountTrig()!, second.account);
+    expect(props.onResetAction).not.toHaveBeenCalled();
+    expect(host!.textContent).toContain('选择模型后生效，当前仍按原设置执行');
+    await click(btn('立即执行'));
+    expect(props.onCompactNow).not.toHaveBeenCalled();
+    expect(props.onResetAction).not.toHaveBeenCalled();
+
+    const secondChoice = compactChoices[2]!;
+    await act(async () => root!.render(
+      <StopNotice {...props} stop={saved} compactChoices={[compactChoices[0]!, secondChoice]}
+        compactModelState={{ account: second.account, status: 'failed' }} />,
+    ));
+    expect(host!.textContent).toContain('读取失败，展开重试');
+    const beforeRetry = props.onNeedCompactModels.mock.calls.length;
+    await openSelect(modelTrig()!);
+    expect(props.onNeedCompactModels.mock.calls.length).toBe(beforeRetry + 1);
+    expect(props.onNeedCompactModels).toHaveBeenLastCalledWith(second.account);
+    expect(props.onResetAction).not.toHaveBeenCalled();
+
+    await act(async () => root!.render(
+      <StopNotice {...props} stop={saved} compactChoices={[compactChoices[0]!, secondChoice]}
+        compactModelState={{ account: second.account, status: 'ready' }} />,
+    ));
+    expect(props.onResetAction).toHaveBeenCalledTimes(1);
+    expect(props.onResetAction).toHaveBeenCalledWith('compact', second);
+  });
+
+  it('失败可展开重试，成功空表不保存、不执行', async () => {
+    const props = compactProps();
+    await mount({ ...props, compactChoices: [] });
+    await pickSelect(resetTrig()!, 'compact');
+    const account = first.account;
+    await act(async () => root!.render(<StopNotice {...props} compactChoices={[]} compactModelState={{ account, status: 'failed' }} />));
+    expect(modelTrig()!.textContent).toContain('读取失败');
+    await openSelect(modelTrig()!);
+    expect(props.onNeedCompactModels.mock.calls).toEqual([[account], [account]]);
+    await act(async () => root!.render(<StopNotice {...props} compactChoices={[]} compactModelState={{ account, status: 'ready' }} />));
+    expect(modelTrig()!.textContent).toBe('该账号暂无可用模型');
+    expect(props.onResetAction).not.toHaveBeenCalled();
+    expect(props.onCompactNow).not.toHaveBeenCalled();
   });
 
   it('已保存的压缩目标失效时不自动换号，立即执行只在卡片内提示', async () => {
     const props = compactProps();
-    await mount({ ...props, compactChoices: [compactChoices[0]!], stop: { ...waiting, onReset: 'compact', onResetCompact: second } });
+    await mount({ ...props, compactAccounts: [compactAccounts[0]!], compactChoices: [compactChoices[0]!], stop: { ...waiting, onReset: 'compact', onResetCompact: second } });
     expect(selectValue(modelTrig()!)).toBe('');
     await click(btn('立即执行'));
     expect(host!.querySelector('[role="alert"]')?.textContent).toContain('请选择可用的压缩模型');
@@ -265,7 +356,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
 
   it('无目标或已取消等待时不提供压缩动作', async () => {
     const props = compactProps();
-    await mount({ ...props, compactChoices: [] });
+    await mount({ ...props, compactAccounts: [], compactChoices: [] });
     expect(await openSelect(resetTrig()!)).not.toContain('压缩后继续执行');
     await pickSelect(resetTrig()!, 'handoff');
     await act(async () => root!.render(<StopNotice {...props} stop={stopped} />));

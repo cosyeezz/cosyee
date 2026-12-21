@@ -1,4 +1,3 @@
-import { useEffect } from 'react';
 import {
   backendForGroup,
   type ApiModelMap,
@@ -22,7 +21,7 @@ import {
 
 export type ModelRoute = Pick<SubagentRoute, 'backend' | 'group' | 'model' | 'effort'>;
 
-type ModelSources = ReturnType<typeof useRouteModelSources>;
+export type ModelSources = ReturnType<typeof useRouteModelSources>;
 
 interface BaseRoutePickerProps extends Pick<ModelSources, 'accounts'>, Partial<Omit<ModelSources, 'accounts'>> {
   prefix: string;
@@ -68,20 +67,6 @@ export function ModelRoutePicker({
   fallbackModelMap,
   onChange,
 }: RoutePickerProps) {
-  const fallbacks = allowFallbacks && route && 'fallbacks' in route ? route.fallbacks : undefined;
-  const groupsKey = route ? [route.group, ...(fallbacks ?? []).map((f) => f.group)].join(',') : '';
-
-  useEffect(() => {
-    if (!groupsKey) return;
-    for (const g of groupsKey.split(',') as DelegateAccountGroup[]) {
-      const accId = resolveGroupDefaultAccountId(g, accounts, defaultAccounts);
-      if (!accId) continue;
-      const b = backendForGroup(g);
-      if (b === 'claude') onLoadClaudeModels?.(accId, false);
-      else onLoadDelegateModels?.(b, accId, false);
-    }
-  }, [groupsKey, accounts, defaultAccounts, onLoadClaudeModels, onLoadDelegateModels]);
-
   const emit = (next: SubagentRoute | null) => {
     if (allowFallbacks) {
       (onChange as (v: SubagentRoute | null) => void)(next);

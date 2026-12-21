@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountEntry, AccountList, AccountLogin, ComponentList, ComponentStatus, KiroBalance, KiroStatus } from '@cosyee/shared';
+import type { AccountEntry, AccountList, AccountLogin, ComponentList, ComponentStatus, KiroBalance, KiroLoginStatus } from '@cosyee/shared';
 import { AccountMenu, accountPage } from './AccountMenu';
 import { AddKindSeg, type AddKind } from './ApiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
@@ -10,6 +10,7 @@ import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTes
 
 /** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
 const routeKey = (key: string) => {
+  if (key.startsWith('GET /api/kiro?') || key.startsWith('GET /api/components?')) return key;
   const [path, qs] = key.split('?');
   if (!qs) return key;
   const p = new URLSearchParams(qs);
@@ -48,14 +49,12 @@ interface Call { method: string; url: string; body: unknown }
 let calls: Call[];
 let routes: Record<string, (body: unknown) => { status?: number; body: unknown }>;
 
-const kiroStatusOf = (over?: {
-  service?: Partial<KiroStatus['service']>;
-  imports?: Partial<KiroStatus['imports']>;
-  login?: AccountLogin | null;
-}): KiroStatus => ({
-  service: { enabled: true, accounts: 0, running: 0, failed: 0, busySessions: 0, outdated: 0, usable: 0, ...(over?.service ?? {}) },
-  imports: { kiroIde: true, kiroCli: true, ...(over?.imports ?? {}) },
-  login: over?.login ?? null,
+const loginOnly = 'GET /api/kiro?loginOnly=1';
+const scopeKiro = 'GET /api/components?scope=kiro';
+const install = 'POST /api/components/kiro/update';
+const requests = () => calls.map(c => `${c.method} ${c.url}`);
+const kiroForm = (over?: Partial<Extract<KiroLoginStatus, { login: null }>>): KiroLoginStatus => ({
+  enabled: true, installed: true, job: null, imports: { kiroIde: true, kiroCli: true }, login: null, ...over,
 });
 
 /** /api/components 里的 kiro.rs 一项；默认已安装、服务在跑 */
@@ -65,7 +64,9 @@ const kiroComp = (over?: Partial<ComponentStatus>): ComponentStatus => ({
   service: { state: 'ready', error: null, enabled: true, outdated: false, port: 21395, accounts: { total: 0, usable: 0 } },
   ...over,
 });
-const compsOf = (c: ComponentStatus): { body: ComponentList } => ({ body: { list: [c] } });
+const compsOf = (c: ComponentStatus): { body: ComponentList } => ({ body: { list: [c,
+  kiroComp({ id: 'kirocli', name: 'Kiro CLI', service: undefined, version: '1.2.3' }),
+] } });
 const notInstalled = (job: ComponentStatus['job'] = null) => kiroComp({ installed: false, version: null, job, service: undefined });
 
 const acctEntry = (over: Partial<AccountEntry>): AccountEntry => ({
@@ -81,9 +82,12 @@ beforeEach(() => {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
-    const fallback = url === '/api/components' ? compsOf(kiroComp()) : { status: 404, body: { error: 'not found' } };
-    const r = (routes[`${method} ${url}`] ?? routes[routeKey(`${method} ${url}`)])?.(body) ?? fallback;
-    return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
+    const fallback = { status: 404, body: { error: 'not found' } };
+    const wrapped = method === 'POST' && url.endsWith('?accountDelta=1');
+    const key = `${method} ${wrapped ? url.split('?')[0] : url}`;
+    const r = (routes[key] ?? routes[routeKey(key)])?.(body) ?? fallback;
+    const result = wrapped && (r.status ?? 200) < 400 ? { value: r.body, revision: 1, delta: null } : r.body;
+    return new Response(JSON.stringify(result), { status: r.status ?? 200 });
   }));
 });
 
@@ -127,11 +131,191 @@ describe('AddKindSeg 键盘循环', () => {
 
 describe('KiroAccountDialog', () => {
   const noop = () => {};
+  const starting: AccountLogin = { loginId: 'start1', status: 'starting', accountId: null, url: null, error: null };
+  const progress = 'GET /api/kiro/login/start1';
+  const advance = async (ms = 1000) => {
+    await act(async () => { vi.advanceTimersByTime(ms); });
+    await flush();
+  };
+  function holdResponse(path: string) {
+    const original = fetch;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const response = original(url, init);
+      if (url === path) await gate;
+      return response;
+    });
+    return async () => { await act(async () => { release(); }); await flush(); };
+  }
+
+  it('安装中只轮询登录状态，遇到 starting 立即交给同一登录进度，完成只通知一次', async () => {
+    vi.useFakeTimers();
+    try {
+      const onDone = vi.fn();
+      routes[loginOnly] = () => ({ body: kiroForm({ installed: false, job: 'running' }) });
+      mount(<KiroAccountDialog onClose={noop} onDone={onDone} />);
+      await flush();
+      expect(dlgBtn('正在下载…')?.disabled).toBe(true);
+      expect(dlgBtn('获取设备码')).toBeUndefined();
+      routes[loginOnly] = () => ({ body: { login: starting } });
+      await advance();
+      expect(document.body.textContent).toContain('正在启动登录');
+      expect(dlgBtn('正在下载…')).toBeUndefined();
+      expect(requests()).toEqual([loginOnly, loginOnly]);
+      routes[progress] = () => ({ body: { ...starting, status: 'done', accountId: 'k3' } });
+      const release = holdResponse('/api/kiro/login/start1');
+      await advance();
+      await advance(3000);
+      expect(requests()).toEqual([loginOnly, loginOnly, progress]);
+      await release();
+      expect(dlgBtn('完成')).toBeDefined();
+      act(() => root!.render(<KiroAccountDialog onClose={noop} onDone={id => onDone(id)} />));
+      click(dlgBtn('完成')!);
+      await advance(3000);
+      expect(onDone.mock.calls).toEqual([['k3']]);
+      expect(requests()).toEqual([loginOnly, loginOnly, progress]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('安装和设备码的瞬时失败只重试各自接口，404 结束轮询，不透出原错', async () => {
+    vi.useFakeTimers();
+    try {
+      const failure = { error: '不应展示的服务错误' };
+      routes[loginOnly] = () => ({ body: kiroForm({ installed: false, job: 'running' }) });
+      mount(<KiroAccountDialog onClose={noop} onDone={noop} />);
+      await flush();
+      routes[loginOnly] = () => ({ status: 500, body: failure });
+      await advance();
+      expect(document.body.textContent).toContain('读取进度失败');
+      expect(document.body.textContent).not.toContain(failure.error);
+      expect(dlgBtn('获取设备码')).toBeUndefined();
+      routes[loginOnly] = () => ({ body: { login: starting } });
+      await advance();
+      expect(document.body.textContent).not.toContain('读取进度失败');
+      routes[progress] = () => ({ status: 500, body: failure });
+      await advance();
+      expect(document.body.textContent).toContain('读取进度失败：账号请求失败（HTTP 500）');
+      routes[progress] = () => ({ status: 404, body: failure });
+      await advance();
+      expect(document.body.textContent).toContain('登录失败：账号请求失败（HTTP 404）');
+      expect(document.body.textContent).not.toContain(failure.error);
+      await advance(3000);
+      expect(requests()).toEqual([loginOnly, loginOnly, loginOnly, progress, progress]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('进度回执迟于确认中断时丢弃，既不完成也不重读', async () => {
+    vi.useFakeTimers();
+    try {
+      const onDone = vi.fn();
+      routes[loginOnly] = () => ({ body: { login: starting } });
+      routes[progress] = () => ({ body: { ...starting, status: 'done', accountId: 'k3' } });
+      routes['POST /api/kiro/login/start1/cancel'] = () => ({ body: { ok: true } });
+      const release = holdResponse('/api/kiro/login/start1');
+      mount(<KiroAccountDialog resume={starting} onClose={noop} onDone={onDone} />);
+      await flush();
+      await advance();
+      click(dlgBtn('取消登录')!);
+      click(dlgBtn('中断登录')!);
+      await release();
+      await advance(3000);
+      expect(onDone).not.toHaveBeenCalled();
+      expect(requests()).toEqual([loginOnly, progress, 'POST /api/kiro/login/start1/cancel?accountDelta=1']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('状态未就绪、旧全量结构或缺少字段均不放行，只有明确重试才重取', async () => {
+    const onDone = vi.fn();
+    const release = holdResponse('/api/kiro?loginOnly=1');
+    routes[loginOnly] = () => ({ body: { service: { enabled: true }, login: null, imports: {} } });
+    mount(<KiroAccountDialog onClose={noop} onDone={onDone} />);
+    await flush();
+    expect(document.body.textContent).toContain('正在检查');
+    expect(dlgBtn('获取设备码')).toBeUndefined();
+    await release();
+    const invalid = [null, { service: {}, login: starting }, { ...kiroForm(), imports: {} }, { ...kiroForm(), job: 'unknown' },
+      { login: { ...starting, status: 'waiting', url: 'javascript:void(0)' } },
+      { login: { ...starting, status: 'done', accountId: 'k3' } }];
+    for (const body of invalid) {
+      expect(dlgBtn('获取设备码')).toBeUndefined();
+      expect(dlgBtn('下载 kiro.rs')).toBeUndefined();
+      routes[loginOnly] = () => ({ body });
+      click(dlgBtn('重试')!);
+      await flush();
+      expect(document.body.textContent).toContain('读取 Kiro 状态失败');
+    }
+    routes[loginOnly] = () => ({ body: kiroForm() });
+    click(dlgBtn('重试')!);
+    await flush();
+    expect(dlgBtn('获取设备码')?.disabled).toBe(false);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(requests()).toEqual(Array(invalid.length + 2).fill(loginOnly));
+  });
+
+  it('重登不接管另一个账号，登录目标或进度 id 变化不触发完成', async () => {
+    vi.useFakeTimers();
+    try {
+      const onDone = vi.fn();
+      const current = { ...starting, accountId: 'k1' };
+      routes[loginOnly] = () => ({ body: { login: { ...current, accountId: 'k2' } } });
+      mount(<KiroAccountDialog relogin={{ id: 'k1', title: '工作', active: true }} onClose={noop} onDone={onDone} />);
+      await flush();
+      await advance(3000);
+      expect(dlgBtn('取消登录')).toBeUndefined();
+      expect(requests()).toEqual([loginOnly]);
+      routes[loginOnly] = () => ({ body: { login: current } });
+      for (const changed of [{ accountId: 'k2' }, { loginId: 'start2' }]) {
+        click(dlgBtn('重试')!);
+        await flush();
+        routes[progress] = () => ({ body: { ...current, ...changed, status: 'done' } });
+        await advance();
+        expect(document.body.textContent).toContain('登录状态已变化');
+        expect(onDone).not.toHaveBeenCalled();
+      }
+      expect(requests()).toEqual([loginOnly, loginOnly, progress, loginOnly, progress]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('换重登目标丢弃在途提交和密钥，已有表单的失败重试不查状态，导入不带密钥', async () => {
+    const onDone = vi.fn();
+    const dialog = (id: string) => <KiroAccountDialog relogin={{ id, title: '个人', active: false }} onClose={noop} onDone={onDone} />;
+    const post = 'POST /api/kiro/login?accountDelta=1';
+    routes[loginOnly] = () => ({ body: kiroForm() });
+    routes['POST /api/kiro/login'] = () => ({ body: { ...starting, status: 'done', accountId: 'k1' } });
+    const release = holdResponse('/api/kiro/login?accountDelta=1');
+    mount(dialog('k1'));
+    await flush();
+    const password = () => document.querySelector<HTMLInputElement>('input[type="password"]')!;
+    click(radioByText('Kiro API Key')!);
+    type(password(), 'ksk_synthetic');
+    const submit = dlgBtn('保存修改')!;
+    act(() => { submit.click(); submit.click(); });
+    expect(requests()).toEqual([loginOnly, post]);
+    act(() => root!.render(dialog('k2')));
+    await flush();
+    await release();
+    expect(onDone).not.toHaveBeenCalled();
+    click(radioByText('Kiro API Key')!);
+    expect(password().value).toBe('');
+    type(password(), 'ksk_second');
+    routes['POST /api/kiro/login'] = () => ({ body: { ...starting, accountId: 'k2', status: 'failed', error: '登录超时' } });
+    click(dlgBtn('保存修改')!);
+    await flush();
+    click(dlgBtn('重试')!);
+    await flush();
+    expect(password().value).toBe('');
+    click(radioByText('从 Kiro CLI 导入')!);
+    click(dlgBtn('导入账号')!);
+    await flush();
+    expect(calls.at(-1)?.body).toEqual({ method: 'kiroCli', accountId: 'k2' });
+    expect(requests()).toEqual([loginOnly, post, loginOnly, post, post]);
+    expect(onDone).not.toHaveBeenCalled();
+  });
 
   it('无引擎：显示下载说明与「下载 kiro.rs」按钮，不再提示编译工具', async () => {
     routes = {
-      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
-      'GET /api/components': () => compsOf(notInstalled()),
+      [loginOnly]: () => ({ body: kiroForm({ installed: false }) }),
     };
     mount(<KiroAccountDialog onClose={noop} onDone={noop} onSwitch={noop} />);
     await flush();
@@ -142,26 +326,26 @@ describe('KiroAccountDialog', () => {
     expect(dlg.textContent).not.toContain('缺少编译工具');
     expect(dlg.querySelector('a')).toBeNull();
     expect(dlgBtn('下载 kiro.rs')?.disabled).toBe(false);
+    expect(requests()).toEqual([loginOnly]);
   });
 
-  it('无引擎：点击下载触发组件安装、403 原样显示错误；安装中轮询直到失败可重试、成功后进入登录表单', async () => {
+  it('无引擎：403 仅显示安全提示；通过登录状态轮询直到失败可重试、成功后进入登录表单', async () => {
     vi.useFakeTimers();
     let step = 0;
     routes = {
-      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
-      'GET /api/components': () => {
-        if (step === 0) return compsOf(notInstalled());
+      [loginOnly]: () => {
+        if (step === 0) return { body: kiroForm({ installed: false }) };
         if (step === 1) {
           step = 2;
-          return compsOf(notInstalled({ kind: 'install', state: 'running', error: null }));
+          return { body: kiroForm({ installed: false, job: 'running' }) };
         }
-        if (step === 2) return compsOf(notInstalled({ kind: 'install', state: 'failed', error: 'SHA256 校验失败' }));
-        return compsOf(kiroComp());
+        if (step === 2) return { body: kiroForm({ installed: false, job: 'failed' }) };
+        return { body: kiroForm() };
       },
       'POST /api/components/kiro/update': () => {
         if (step === 0) {
           step = 1;
-          return { status: 403, body: { error: '该操作仅允许本机连接' } };
+          return { status: 403, body: { error: '不应展示的安装错误' } };
         }
         if (step !== 1) step = 3;
         return { body: notInstalled({ kind: 'install', state: 'running', error: null }) };
@@ -171,10 +355,11 @@ describe('KiroAccountDialog', () => {
       mount(<KiroAccountDialog onClose={noop} onDone={noop} onSwitch={noop} />);
       await flush();
 
-      // 第一次 build 403 → 原样显示错误
+      // 第一次 build 403 → 根据状态码显示原有提示，不读取原错
       click(dlgBtn('下载 kiro.rs')!);
       await flush();
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain('该操作仅允许本机连接');
+      expect(document.body.textContent).not.toContain('不应展示的安装错误');
 
       // 第二次 → running → 轮询 → failed
       click(dlgBtn('下载 kiro.rs')!);
@@ -188,7 +373,7 @@ describe('KiroAccountDialog', () => {
 
       await act(async () => { vi.advanceTimersByTime(1000); });
       await flush();
-      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('SHA256 校验失败');
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('下载失败，请重试。');
       expect(dlgBtn('重试下载')?.disabled).toBe(false);
 
       // 重试下载 → 完成后进入登录表单
@@ -197,6 +382,8 @@ describe('KiroAccountDialog', () => {
       await act(async () => { vi.advanceTimersByTime(1000); });
       await flush();
       expect(document.querySelector('[role="radiogroup"][aria-label="Kiro 登录方式"]')).not.toBeNull();
+      await act(async () => { vi.advanceTimersByTime(3000); });
+      expect(requests()).toEqual([loginOnly, install, install, loginOnly, loginOnly, install, loginOnly]);
     } finally {
       vi.useRealTimers();
     }
@@ -204,7 +391,7 @@ describe('KiroAccountDialog', () => {
 
   it('各登录方式提交体：Builder ID / IAM Identity Center / 导入警告与禁用 / Kiro API Key', async () => {
     routes = {
-      'GET /api/kiro': () => ({ body: kiroStatusOf({ imports: { kiroIde: true, kiroCli: false } }) }),
+      [loginOnly]: () => ({ body: kiroForm({ imports: { kiroIde: true, kiroCli: false } }) }),
       'POST /api/kiro/login': (b) => {
         const m = (b as { method: string }).method;
         if (m === 'apiKey') return { body: { loginId: 'L-key', status: 'done', url: null, accountId: 'kiro-1', error: null } };
@@ -243,7 +430,7 @@ describe('KiroAccountDialog', () => {
     type(idcInputs[2], 'eu-central-1');
     click(dlgBtn('获取设备码')!);
     await flush();
-    expect(calls.find((c) => c.url === '/api/kiro/login')?.body).toEqual({
+    expect(calls.find((c) => c.url === '/api/kiro/login?accountDelta=1')?.body).toEqual({
       method: 'idc',
       label: '企业号',
       startUrl: 'https://d-12345.awsapps.com/start',
@@ -255,7 +442,8 @@ describe('KiroAccountDialog', () => {
     click(dlgBtn('取消登录')!);
     click(dlgBtn('中断登录')!);
     await flush();
-    expect(calls.some((c) => c.url === '/api/kiro/login/L-1/cancel')).toBe(true);
+    expect(calls.some((c) => c.url === '/api/kiro/login/L-1/cancel?accountDelta=1')).toBe(true);
+    expect(requests()).toEqual([loginOnly, 'POST /api/kiro/login?accountDelta=1', 'GET /api/browser', 'POST /api/kiro/login/L-1/cancel?accountDelta=1']);
 
     // 重新挂载测 API Key：password 输入框、提交后 done、完成与切换
     act(() => root?.unmount());
@@ -270,7 +458,7 @@ describe('KiroAccountDialog', () => {
     type(keyInput, 'ksk_test_secret_123');
     click(dlgBtn('添加账号')!);
     await flush();
-    expect(calls.find((c) => c.url === '/api/kiro/login')?.body).toEqual({
+    expect(calls.find((c) => c.url === '/api/kiro/login?accountDelta=1')?.body).toEqual({
       method: 'apiKey',
       label: '',
       apiKey: 'ksk_test_secret_123',
@@ -278,20 +466,22 @@ describe('KiroAccountDialog', () => {
     expect(onDone).toHaveBeenCalledWith('kiro-1');
     click(dlgBtn('切换到该账号')!);
     expect(onSwitch).toHaveBeenCalledWith('kiro-1');
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(requests()).toEqual([loginOnly, 'POST /api/kiro/login?accountDelta=1']);
   });
 
-  it('设备码轮询到失败可重试；relogin 传 accountId；从 KiroStatus.login 自动恢复', async () => {
+  it('设备码轮询到失败可重试；relogin 传 accountId；从 loginOnly 自动恢复', async () => {
     vi.useFakeTimers();
     let pollState: AccountLogin = {
       loginId: 'L-dev',
       status: 'waiting',
       userCode: 'ABCD-1234',
       url: 'https://view.awsapps.com/start/#/device',
-      accountId: null,
+      accountId: 'k1',
       error: null,
     };
     routes = {
-      'GET /api/kiro': () => ({ body: kiroStatusOf({ login: pollState }) }),
+      [loginOnly]: () => ({ body: pollState.status === 'failed' ? kiroForm() : { login: pollState } }),
       'GET /api/kiro/login/L-dev': () => ({ body: pollState }),
       'POST /api/kiro/login': () => ({
         body: { loginId: 'L-re', status: 'done', url: null, accountId: 'k1', error: null },
@@ -300,7 +490,7 @@ describe('KiroAccountDialog', () => {
     try {
       mount(<KiroAccountDialog relogin={{ id: 'k1', title: 'Kiro 个人', active: false }} onClose={noop} onDone={noop} onSwitch={noop} />);
       await flush();
-      // 自动恢复 KiroStatus.login
+      expect(requests()).toEqual([loginOnly, 'GET /api/browser']);
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain('ABCD-1234');
 
       pollState = { ...pollState, status: 'failed', error: '用户拒绝授权' };
@@ -308,23 +498,38 @@ describe('KiroAccountDialog', () => {
       await flush();
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain('用户拒绝授权');
 
-      // 点重试回到表单，提交带 accountId（不带 label）
+      expect(requests()).toEqual([loginOnly, 'GET /api/browser', 'GET /api/kiro/login/L-dev']);
+      // 点重试才获取缺失的表单，提交带 accountId（不带 label）
       click(dlgBtn('重试')!);
       await flush();
       click(dlgBtn('获取设备码')!);
       await flush();
-      expect(calls.find((c) => c.url === '/api/kiro/login')?.body).toEqual({
+      expect(calls.find((c) => c.url === '/api/kiro/login?accountDelta=1')?.body).toEqual({
         method: 'builderId',
         accountId: 'k1',
       });
+      expect(requests()).toEqual([loginOnly, 'GET /api/browser', 'GET /api/kiro/login/L-dev', loginOnly, 'POST /api/kiro/login?accountDelta=1']);
     } finally {
       vi.useRealTimers();
     }
   });
 });
 
+import { menuFetch } from './accountMenuFixture';
+
 describe('AccountMenu Kiro 集成', () => {
+  const inspectEngines = async () => {
+    const section = managerSection('Kiro')!;
+    await flush();
+    expect(requests()).toEqual(['GET /api/vault/status', 'GET /api/accounts/snapshot']);
+    click(btnIn(section, '查看 kiro.rs / Kiro CLI 状态')!);
+    await flush();
+    expect(requests().slice(2)).toEqual([scopeKiro]);
+    expect(section.querySelectorAll('.cz-kiro-eng')).toHaveLength(2);
+    expect(section.textContent).toContain('Kiro CLI 1.2.3');
+  };
   const openManager = async () => {
+    vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
     mount(<AccountMenu account={{ name: 'cosyeey', plan: 'Pro' }} />);
     click(document.querySelector('[aria-label="账户菜单"]')!);
     await flush();
@@ -362,8 +567,8 @@ describe('AccountMenu Kiro 集成', () => {
         body: { subscription: 'Kiro Pro', used: 120, limit: 500, resetsAt: base + 2 * 3_600_000 } satisfies KiroBalance,
       }),
       'GET /api/kiro/balance?account=k2': () => ({ status: 500, body: { error: 'boom' } }),
-      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
-      'GET /api/components': () => compsOf(kiroComp({
+      [loginOnly]: () => ({ body: kiroForm() }),
+      [scopeKiro]: () => compsOf(kiroComp({
         version: '0.9.9',
         service: { state: 'ready', error: null, enabled: true, outdated: false, port: 21395, accounts: { total: 2, usable: 1 } },
       })),
@@ -371,15 +576,8 @@ describe('AccountMenu Kiro 集成', () => {
     try {
       await openManager();
 
-      // 只对 Claude 订阅账号请求 /api/usage，不对 Kiro 账号请求
-      expect(calls.filter((c) => c.url.startsWith('/api/usage')).map((c) => c.url)).toEqual(['/api/usage?cached=1&account=default', '/api/usage?refresh=1&account=default']);
-      // 每个 Kiro 账号先读已保存的余额，再查一次
-      expect(calls.filter((c) => c.url.startsWith('/api/kiro/balance')).map((c) => c.url).sort()).toEqual([
-        '/api/kiro/balance?account=k1',
-        '/api/kiro/balance?account=k1&cached=1',
-        '/api/kiro/balance?account=k2',
-        '/api/kiro/balance?account=k2&cached=1',
-      ]);
+      // Claude 用量和 Kiro 余额来自唯一的共享快照。
+      expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
 
       // 弹层：Kiro 行没有套餐标签，一条「本月」进度条，右侧大数字是剩余百分比（500 里用了 120 → 76%）
       const pick = pickOf('Kiro 主号')!;
@@ -411,6 +609,7 @@ describe('AccountMenu Kiro 集成', () => {
       expect(bad.textContent).toContain('额度读取失败');
 
       // kiro.rs 一行（API 组标题下）：版本、运行中、可用账号数（不足时标黄），没有检查更新 / 更新按钮
+      await inspectEngines();
       const eng = managerSection('Kiro')!.querySelector('.cz-am-engines .cz-kiro-eng')!;
       expect(eng.textContent).toContain('kiro.rs');
       expect(eng.textContent).toContain('运行中 · 1/2 账号可用');
@@ -420,6 +619,8 @@ describe('AccountMenu Kiro 集成', () => {
       // 菜单里的「重新登录」打开 KiroAccountDialog，叠在面板上
       await rowAct(cardOf('Kiro 主号')!, '重新登录');
       expect(topDlg()?.textContent).toContain('重新登录 Kiro：Kiro 主号');
+      expect(topDlg()?.textContent).toContain('AWS Builder ID');
+      expect(requests().slice(2)).toEqual([scopeKiro, loginOnly]);
       expect(manager()).not.toBeNull();
     } finally {
       vi.useRealTimers();
@@ -436,7 +637,6 @@ describe('AccountMenu Kiro 集成', () => {
     });
     routes = {
       'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc()], login: null } satisfies AccountList }),
-      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
       'GET /api/accounts/model-map?account=k1': () => ({ body: { source: { label: 'kiro.rs', autoUpdates: true }, models: ['claude-opus-5-5', 'claude-sonnet-5-5'] } }),
       'POST /api/accounts/model-map': (b) => {
         custom = (b as { models: unknown }).models !== null;
@@ -451,6 +651,11 @@ describe('AccountMenu Kiro 集成', () => {
     const dlg = topDlg()!;
     expect(dlg.getAttribute('aria-label')).toBe('模型映射：Kiro 主号');
     expect(dlg.textContent).toContain('当前是自动映射');
+    expect(calls.some(c => c.url.includes('model-map'))).toBe(false);
+    expect([...dlg.querySelectorAll('input')].some(input => input.value === 'claude-opus-5-5')).toBe(true);
+    click(btnIn(dlg, '获取模型列表')!);
+    await flush();
+    expect(calls.filter(c => c.url === '/api/accounts/model-map?account=k1')).toHaveLength(1);
     expect(dlg.textContent).toContain('从 kiro.rs 拉到 2 个模型');
     expect(btnIn(dlg, '恢复自动')).toBeUndefined();
     click(btnIn(dlg, '保存修改')!);
@@ -476,7 +681,6 @@ describe('AccountMenu Kiro 集成', () => {
     });
     routes = {
       'GET /api/accounts': () => ({ body: { list: [acctEntry({}), cbAcc()], login: null } satisfies AccountList }),
-      'GET /api/kiro': () => ({ body: kiroStatusOf() }),
       'GET /api/accounts/model-map?account=cb1': () => ({ body: { source: { label: 'CodeBuddy 网关', autoUpdates: false }, models: ['glm-5.2', 'kimi-k2'] } }),
       'POST /api/accounts/model-map': (b) => {
         custom = (b as { models: unknown }).models !== null;
@@ -494,6 +698,10 @@ describe('AccountMenu Kiro 集成', () => {
     const dlg = topDlg()!;
     expect(dlg.getAttribute('aria-label')).toBe('模型映射：CB 主号');
     expect(dlg.textContent).toContain('当前是默认映射');
+    expect(calls.some(c => c.url.includes('model-map'))).toBe(false);
+    click(btnIn(dlg, '获取模型列表')!);
+    await flush();
+    expect(calls.filter(c => c.url === '/api/accounts/model-map?account=cb1')).toHaveLength(1);
     expect(dlg.textContent).toContain('从 CodeBuddy 网关 拉到 2 个模型');
     expect(btnIn(dlg, '恢复默认')).toBeUndefined();
     click(btnIn(dlg, '保存修改')!);
@@ -520,15 +728,14 @@ describe('AccountMenu Kiro 集成', () => {
       'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
       'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
       'GET /api/kiro/balance?account=k1': () => ({ status: 500, body: { error: 'stopped' } }),
-      'GET /api/kiro': () => ({ body: kiroStatusOf({ service: { enabled: false, outdated: 1 } }) }),
-      'GET /api/components': () => compsOf(comp),
+      [loginOnly]: () => ({ body: kiroForm({ enabled: false }) }),
+      [scopeKiro]: () => compsOf(comp),
     };
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
 
-    managerSection('Kiro'); // 切到 Kiro 服务商，kiro.rs 状态随后读回
-    await flush();
+    await inspectEngines();
     const eng = managerSection('Kiro')!.querySelector('.cz-kiro-eng')!;
     expect(eng.textContent).toContain('已手动停止');
     expect(eng.textContent).toContain('重启后用新版');
@@ -537,6 +744,29 @@ describe('AccountMenu Kiro 集成', () => {
     // 打开 Kiro 对话框：提示到客户端的「组件」启动
     await rowAct(cardOf('Kiro 主号')!, '重新登录');
     expect(topDlg()?.textContent).toContain('「组件」');
+    expect(btnIn(topDlg(), '获取设备码')?.disabled).toBe(true);
+    expect(requests().slice(2)).toEqual([scopeKiro, loginOnly]);
+  });
+
+  it('管理面板：检查拿到全组件列表时拒绝展示和安装，仅点击重试后重新读取限定范围', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: { list: [acctEntry({})], login: null } }),
+      [scopeKiro]: () => ({ body: { list: [notInstalled(), kiroComp({ id: 'server' })] } }),
+    };
+    await openManager();
+    click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
+    await flush();
+    const section = managerSection('Kiro')!;
+    click(btnIn(section, '查看 kiro.rs / Kiro CLI 状态')!);
+    await flush();
+    expect(section.querySelector('.cz-kiro-eng')).toBeNull();
+    expect(btnIn(section, '安装')).toBeUndefined();
+    expect(requests().slice(2)).toEqual([scopeKiro]);
+    routes[scopeKiro] = () => compsOf(kiroComp());
+    click(btnIn(section, '读取失败，重试')!);
+    await flush();
+    expect(section.querySelectorAll('.cz-kiro-eng')).toHaveLength(2);
+    expect(requests().slice(2)).toEqual([scopeKiro, scopeKiro]);
   });
 
   it('管理面板：kiro.rs 没装时只显示「安装」，点了走组件安装接口', async () => {
@@ -548,19 +778,29 @@ describe('AccountMenu Kiro 集成', () => {
       'GET /api/accounts': () => ({ body: { list: [acctEntry({}), kiroAcc], login: null } satisfies AccountList }),
       'GET /api/usage?account=default': () => ({ body: { at: 1, limits: [] } }),
       'GET /api/kiro/balance?account=k1': () => ({ status: 500, body: { error: 'stopped' } }),
-      'GET /api/components': () => compsOf(notInstalled()),
-      'POST /api/components/kiro/update': () => ({ body: notInstalled({ kind: 'install', state: 'running', error: null }) }),
+      [scopeKiro]: () => compsOf(notInstalled()),
+      [install]: () => ({ body: notInstalled({ kind: 'install', state: 'running', error: null }) }),
     };
     await openManager();
     click(btnIn(document.querySelector('.cz-acct-menu'), '管理账号')!);
     await flush();
-    managerSection('Kiro');
-    await flush();
+    await inspectEngines();
     const eng = managerSection('Kiro')!.querySelector('.cz-kiro-eng')!;
     expect(eng.textContent).toContain('未安装');
-    click(btnIn(eng, '安装')!);
-    await flush();
-    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/components/kiro/update')).toBe(true);
-    expect(eng.textContent).toContain('正在安装');
+    vi.useFakeTimers();
+    try {
+      click(btnIn(eng, '安装')!);
+      await flush();
+      expect(calls.some((c) => c.method === 'POST' && c.url === '/api/components/kiro/update')).toBe(true);
+      expect(eng.textContent).toContain('正在安装');
+      routes[scopeKiro] = () => compsOf(kiroComp());
+      await act(async () => { vi.advanceTimersByTime(1000); });
+      await flush();
+      expect(eng.textContent).toContain('运行中');
+      await act(async () => { vi.advanceTimersByTime(3000); });
+      expect(requests().slice(2)).toEqual([scopeKiro, install, scopeKiro]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

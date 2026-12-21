@@ -5,6 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { AccountLogin, CodexAccountEntry } from '@cosyee/shared';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
 import { AccountMenu } from './AccountMenu';
+import { accountStore } from '../../core/accounts';
+import { fixtureDelta, menuFetch } from './accountMenuFixture';
 import {
   ACCOUNT_AUTH_CHANNEL,
   ACCOUNT_AUTH_EVENT,
@@ -42,15 +44,6 @@ const flush = async (n = 8) => {
 const click = (el: Element) => act(() => {
   el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 });
-
-const routeKey = (key: string) => {
-  const [path, qs] = key.split('?');
-  if (!qs) return key;
-  const p = new URLSearchParams(qs);
-  for (const k of ['refresh', 'cached', 'turn']) p.delete(k);
-  const rest = p.toString();
-  return rest ? `${path}?${rest}` : path;
-};
 
 /** 内存 BroadcastChannel：同通道名的实例之间互通，不回传给自己 */
 class MockBroadcastChannel {
@@ -112,17 +105,16 @@ const codexEntry = (over: Partial<CodexAccountEntry> = {}): CodexAccountEntry =>
 });
 
 function stubApi(routes: Record<string, unknown | (() => unknown)>) {
-  const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === 'string' ? input : input.toString();
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const key = `${method} ${url}`;
-    const entry = key in routes ? routes[key] : routes[routeKey(key)];
-    if (entry === undefined) throw new Error(`unexpected fetch: ${key}`);
-    const body = typeof entry === 'function' ? (entry as () => unknown)() : entry;
-    return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body } as Response;
-  });
+  const entries = Object.fromEntries(Object.keys(routes).map(key => [key, () => {
+    const entry = routes[key];
+    return { body: typeof entry === 'function' ? entry() : entry };
+  }]));
+  const fn = vi.fn(menuFetch(() => entries, []));
   vi.stubGlobal('fetch', fn);
-  return fn;
+  return {
+    push: () => act(() => accountStore.apply(fixtureDelta(entries))),
+    urls: () => fn.mock.calls.map(([url]) => url),
+  };
 }
 
 function baseRoutes(extra: Record<string, unknown | (() => unknown)> = {}) {
@@ -279,9 +271,12 @@ describe('AccountMenu 授权身份上下文接线', () => {
       accountId: 'cx-new',
     };
 
-    stubApi(baseRoutes({
+    let current = waiting;
+    const mock = stubApi(baseRoutes({
       'GET /api/codex-accounts': () => ({ installed: true, active: codexList[0]?.id ?? null, list: codexList, login: null }),
-      'POST /api/codex-accounts/login': () => waiting,
+      'POST /api/codex-accounts/login': () => current,
+      'GET /api/codex-accounts/login/l-codex-relogin': () => current,
+      'POST /api/codex-accounts/login/l-codex-relogin/cancel': { ok: true },
       'GET /api/codex-accounts/login/l-codex-1': () => {
         pollCount++;
         if (pollCount >= 1) {
@@ -329,6 +324,7 @@ describe('AccountMenu 授权身份上下文接线', () => {
       await act(async () => { vi.advanceTimersByTime(1100); });
       await flush();
       expect(getAccountAuthProfile('codex', 'cx-new')).toBe('work');
+      mock.push();
 
       // 关闭完成对话框（Dialog.leave 退场动画依赖定时器）
       click(findButton('完成')!);
@@ -337,6 +333,7 @@ describe('AccountMenu 授权身份上下文接线', () => {
 
       // 6. 账号登录失效后，打开管理账号 -> 对 cx-new 点「重新登录」-> 预选 work
       codexList[0] = { ...codexList[0]!, loggedIn: false };
+      mock.push();
       click(host!.querySelector('button[aria-label="账户菜单"]')!);
       await flush();
       click(findButton('管理账号')!);
@@ -361,12 +358,7 @@ describe('AccountMenu 授权身份上下文接线', () => {
         accountId: 'cx-new',
         error: null,
       };
-      stubApi(baseRoutes({
-        'GET /api/codex-accounts': { installed: true, active: 'cx-new', list: codexList, login: null },
-        'POST /api/codex-accounts/login': reloginWaiting,
-        'GET /api/codex-accounts/login/l-codex-relogin': reloginWaiting,
-        'POST /api/codex-accounts/login/l-codex-relogin/cancel': { ok: true },
-      }));
+      current = reloginWaiting;
 
       click(findButton('打开浏览器登录')!);
       await flush();
@@ -374,6 +366,9 @@ describe('AccountMenu 授权身份上下文接线', () => {
       click(findButton('一键授权')!);
       await flush();
       expect(openedLinks).toEqual([{ url: reloginWaiting.url, profile: 'work' }]);
+      expect(mock.urls().filter(url => url === '/api/accounts/snapshot')).toHaveLength(1);
+      expect(mock.urls().filter(url => url === '/api/codex-accounts/login?accountDelta=1')).toHaveLength(2);
+      expect(mock.urls()).not.toContain('/api/codex-accounts');
     } finally {
       window.removeEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
     }
@@ -468,9 +463,8 @@ describe('AccountMenu 授权身份上下文接线', () => {
   });
 
   it('startAccountAuth 支持路由到全部 7 个官方授权入口', async () => {
-    stubApi(baseRoutes({
-      'GET /api/kiro/status': { installed: true, running: false, imports: { kiroIde: false, kiroCli: false }, login: null },
-      'GET /api/components': { list: [{ id: 'kiro', installed: true, job: null }] },
+    const mock = stubApi(baseRoutes({
+      'GET /api/kiro?loginOnly=1': { enabled: true, installed: true, job: null, imports: { kiroIde: false, kiroCli: false }, login: null },
     }));
     mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} />);
     await flush();
@@ -485,9 +479,16 @@ describe('AccountMenu 授权身份上下文接线', () => {
       ['dsh', '添加 DeepSeek 账号'],
     ];
     for (const [kind, expectedTitle] of cases) {
+      const before = mock.urls().length;
       act(() => startAccountAuth('work', kind));
       await flush();
       expect(document.querySelector('.ui-dialog__title')?.textContent).toBe(expectedTitle);
+      if (kind === 'kiro') {
+        expect(document.querySelector('[aria-label="Kiro 登录方式"]')).not.toBeNull();
+        expect(mock.urls().slice(before)).toEqual(['/api/kiro?loginOnly=1']);
+      } else {
+        expect(mock.urls().slice(before).filter(url => /^\/api\/(kiro|components)/.test(url))).toEqual([]);
+      }
     }
   });
 

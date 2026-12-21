@@ -2,9 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountList, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import type { AccountList, AccountRow, AccountSnapshot, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import { accountStore, useAccountSnapshot } from '../core/accounts';
+import { accountAvail, recommendAccount } from '../ui/header/accountAvail';
 import { rowAccountText } from '../ui/sidebar/SessionRowMenu';
-import { useEngineAccountLists, useEngineData } from './useEngineData';
+import { openSelect, pickSelect } from '../ui/kit/selectTestUtils';
+import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData } from './useEngineData';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -38,8 +41,27 @@ const sampleSession = (over: Partial<SessionSummary>): SessionSummary => ({
   ...over,
 });
 
-function Harness(props: UseSessionAccountArgs) {
-  const res = useSessionAccount(props);
+const common = (id: string, label = id) => ({
+  id, label, plan: null, active: false, isDefault: false, disabled: false, delegateDefault: false,
+  showInQuota: true, maxRuns: 12, displayGroupId: null,
+  login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
+});
+const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+function snapshot(rows: AccountRow[]): AccountSnapshot {
+  const state = { installed: true, duplicates: 0, login: null };
+  return {
+    revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+    families: {
+      claude: state, agy: state, codex: state, dsh: state, pi: state,
+      codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } },
+    },
+  };
+}
+
+type HarnessProps = UseSessionAccountArgs & { fromSnapshot?: boolean };
+function Harness({ fromSnapshot = false, ...props }: HarnessProps) {
+  const engineAccounts = useEngineAccountLists(useAccountSnapshot(fromSnapshot));
+  const res = useSessionAccount(fromSnapshot ? { ...props, engineAccounts, accounts: engineAccounts[props.engine ?? 'claude'] ?? null } : props);
   latestApi = res;
   return (
     <div>
@@ -50,7 +72,7 @@ function Harness(props: UseSessionAccountArgs) {
   );
 }
 
-function render(props: UseSessionAccountArgs) {
+function render(props: HarnessProps) {
   if (!host) {
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -75,6 +97,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root?.unmount());
+  accountStore.clear();
   host?.remove();
   root = host = null;
   document.body.innerHTML = '';
@@ -82,51 +105,175 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('Agy 模型按账号加载，手动刷新才带 refresh 参数', async () => {
+// 本层验证传给模型选择控件的展开回调；控件自身的鼠标、键盘交互由 UI 测试覆盖。
+function openModelMenu(account: string, handoff = false) {
+  const node = handoff ? latestApi!.handoffDialog : latestApi!.dialog;
+  const { onNeedModels } = (node as { props: { onNeedModels: (account: string) => void } }).props;
+  act(() => { onNeedModels(account); });
+}
+
+it('Agy 未展开不查，展开按账号去重，手动刷新才带 refresh 参数', async () => {
   const fetcher = vi.fn(async (url: string) => Response.json([{ id: 'agy', models: [
     { id: url.includes('refresh=1') ? 'new-high' : 'old-low', name: 'Model' },
   ] }]));
   vi.stubGlobal('fetch', fetcher);
   let data!: ReturnType<typeof useEngineData>;
   function Probe({ account }: { account: string }) {
-    data = useEngineData('agy', account, 0);
+    data = useEngineData('agy', account, '');
     return null;
   }
   root = createRoot(document.createElement('div'));
   await act(async () => root!.render(<Probe account="a1" />));
-  expect(data.models[0]?.value).toBe('old-low');
+  expect(fetcher).not.toHaveBeenCalled();
+  await act(async () => { await Promise.all([data.refresh(false), data.refresh(false)]); });
+  await act(async () => data.refresh(false));
+  expect(data.models?.[0]?.value).toBe('old-low');
   await act(async () => root!.render(<Probe account="a2" />));
+  expect(data.models).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await act(async () => data.refresh(false));
   await act(async () => data.refresh());
-  expect(data.models[0]?.value).toBe('new-high');
+  expect(data.models?.[0]?.value).toBe('new-high');
+  await act(async () => root!.render(<Probe account="a1" />));
+  await act(async () => data.refresh(false));
+  expect(data.models?.[0]?.value).toBe('old-low');
   expect(fetcher.mock.calls.map(([url]) => url.slice(url.indexOf('/api/')))).toEqual([
-    '/api/engines?account=a1', '/api/engines?account=a2', '/api/engines?account=a2&refresh=1',
+    '/api/engines?account=a1&engine=agy', '/api/engines?account=a2&engine=agy', '/api/engines?account=a2&engine=agy&refresh=1',
   ]);
+});
+
+it('同 ID 换引擎或登录版本不沿用旧模型和能力，迟到列表不回写，无目标禁止刷新', async () => {
+  let data!: ReturnType<typeof useEngineData>;
+  let done!: (response: Response) => void;
+  const old = new Promise<Response>(resolve => { done = resolve; });
+  const fetcher = vi.fn().mockReturnValueOnce(old).mockResolvedValueOnce(Response.json([
+    { id: 'agy', models: [{ id: 'wrong' }] },
+    { id: 'pi', caps: { fork: true }, models: [{ id: 'new', name: 'New' }] },
+  ]));
+  vi.stubGlobal('fetch', fetcher);
+  function Probe({ engine, version, account }: { engine: 'pi' | 'agy'; version: string; account: string | null }) {
+    data = useEngineData(engine, account, version);
+    return null;
+  }
+  root = createRoot(document.createElement('div'));
+  await act(async () => root!.render(<Probe engine="agy" version="1" account="same" />));
+  let first!: Promise<void>;
+  act(() => { first = data.refresh(false); });
+  expect(data.loading).toBe(true);
+  await act(async () => root!.render(<Probe engine="pi" version="1" account="same" />));
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  await act(async () => data.refresh(false));
+  await act(async () => {
+    done(Response.json([{ id: 'agy', models: [{ id: 'old' }] }]));
+    await first;
+  });
+  expect(data.models?.[0]?.value).toBe('new');
+  expect(data.caps?.fork).toBe(true);
+  await act(async () => root!.render(<Probe engine="pi" version="2" account="same" />));
+  expect(data.models).toBeUndefined();
+  expect(data.caps).toBeUndefined();
+  await act(async () => root!.render(<Probe engine="pi" version="2" account={null} />));
+  await data.refresh();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('授权周期变化清空模型缓存，旧周期的迟到响应不回写', async () => {
+  let data!: ReturnType<typeof useEngineData>;
+  let done!: (response: Response) => void;
+  const old = new Promise<Response>(resolve => { done = resolve; });
+  const fetcher = vi.fn().mockReturnValueOnce(old).mockResolvedValueOnce(Response.json([
+    { id: 'agy', models: [{ id: 'new', name: 'New' }] },
+  ]));
+  vi.stubGlobal('fetch', fetcher);
+  function Probe({ identity }: { identity: string }) {
+    data = useEngineData('agy', 'a', 'v', identity);
+    return null;
+  }
+  root = createRoot(document.createElement('div'));
+  await act(async () => root!.render(<Probe identity="home:1" />));
+  let first!: Promise<void>;
+  act(() => { first = data.refresh(); });
+  await act(async () => root!.render(<Probe identity="home:2" />));
+  expect(data.models).toBeUndefined();
+  await act(async () => {
+    done(Response.json([{ id: 'agy', models: [{ id: 'old', name: 'Old' }] }]));
+    await first;
+  });
+  expect(data.models).toBeUndefined();
+  await act(async () => data.refresh());
+  expect(data.models?.[0]?.value).toBe('new');
+});
+
+it.each(['agy', 'codex', 'pi'] as const)('%s 区分未加载、失败、空表，刷新失败保留缓存，切号后迟到的失败不污染当前状态', async engine => {
+  let data!: ReturnType<typeof useEngineData>;
+  function Probe({ id }: { id: string }) {
+    data = useEngineData(engine, id, 'v');
+    return null;
+  }
+  let reject!: () => void;
+  const fetcher = vi.fn().mockRejectedValueOnce(new Error('mock'))
+    .mockResolvedValueOnce(Response.json([{ id: engine, models: [] }]))
+    .mockResolvedValueOnce(Response.json([{ id: engine, models: [{ id: 'm', name: 'Model' }] }]))
+    .mockRejectedValueOnce(new Error('mock'))
+    .mockImplementationOnce(() => new Promise<Response>((_, fail) => { reject = () => fail(new Error('late')); }))
+    .mockResolvedValueOnce(Response.json([{ id: 'claude', models: [] }]));
+  vi.stubGlobal('fetch', fetcher);
+  root = createRoot(document.createElement('div'));
+  await act(async () => root!.render(<Probe id="a" />));
+  expect(data).toMatchObject({ models: undefined, error: false, loading: false });
+  await act(async () => data.refresh(false));
+  expect(data).toMatchObject({ models: undefined, error: true, loading: false });
+  await act(async () => data.refresh(false));
+  expect(data).toMatchObject({ models: [], error: false, loading: false });
+  await act(async () => data.refresh());
+  const cached = data.models;
+  expect(cached?.[0]?.value).toBe('m');
+  await act(async () => data.refresh());
+  expect(data.error).toBe(true);
+  expect(data.models).toBe(cached);
+  await act(async () => root!.render(<Probe id="b" />));
+  expect(data.error).toBe(false);
+  let pending!: Promise<void>;
+  act(() => { pending = data.refresh(false); });
+  expect(data.loading).toBe(true);
+  await act(async () => root!.render(<Probe id="c" />));
+  await act(async () => { reject(); await pending; });
+  expect(data).toMatchObject({ models: undefined, error: false, loading: false });
+  await act(async () => data.refresh(false));
+  expect(data.error).toBe(true);
 });
 
 it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表不显示 Claude 选项', async () => {
   const session = sampleSession({ engine: 'pi', account: 'p1' });
   const fetcher = vi.fn(async (url: string) => {
-    if (url.includes('pi-accounts')) return Response.json({ list: [
-      { id: 'p1', label: 'Pi 一号', loggedIn: true, active: true },
-      { id: 'p2', label: 'Pi 二号', loggedIn: true },
-    ] });
+    if (url === '/api/accounts/snapshot') return Response.json(snapshot([
+      { ...common('c'), family: 'claude', name: 'Claude 一号', quota: unavailable },
+      { ...common('p1', 'Pi 一号'), family: 'pi', provider: 'p', providerName: 'P', authType: 'oauth', active: true, quota: unavailable },
+      { ...common('p2', 'Pi 二号'), family: 'pi', provider: 'p', providerName: 'P', authType: 'oauth', quota: unavailable },
+    ]));
     if (url.includes('engines')) return Response.json([{ id: 'pi', models: [] }]);
     return Response.json({});
   });
   vi.stubGlobal('fetch', fetcher);
   const loadModels = vi.fn();
   render({
-    accounts: sampleAccounts([{ id: 'c', name: 'Claude 一号' }]),
+    fromSnapshot: true, accounts: null,
     current: null, view: null, running: false, pricing: emptyPricing,
     findSession: () => session, loadModels,
   });
+  await flush();
   act(() => latestApi!.openDialog(session, null));
   await flush();
   const dlg = document.querySelector('[role="dialog"]')!;
   expect(dlg.textContent).toContain('Pi 二号');
   expect(dlg.textContent).not.toContain('Claude 一号');
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/accounts/snapshot']);
+  expect(dlg.querySelector('[aria-label="模型"]')).not.toBeNull();
+  openModelMenu('p1');
+  openModelMenu('p1');
+  await flush();
   expect(dlg.textContent).toContain('该账号暂无可用模型');
-  expect(fetcher.mock.calls.some(([url]) => url.includes('/api/engines?account=p1'))).toBe(true);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/accounts/snapshot', '/api/engines?account=p1&engine=pi']);
   expect(loadModels).not.toHaveBeenCalled();
 });
 
@@ -152,7 +299,7 @@ describe('额度卡压缩模型', () => {
     expect(latestApi!.notice).not.toBeNull();
   });
 
-  it('额度卡消失时停止加载排队中的账号，已返回的结果不再展示', async () => {
+  it('额度等待不预取，同一目标只读一次，卡片消失后迟到的结果不写入缓存', async () => {
     const accounts = sampleAccounts(['main', 'a', 'b', 'c', 'd'].map(id => ({ id, name: id })));
     const pending: Array<() => void> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -163,11 +310,104 @@ describe('额度卡压缩模型', () => {
     const args = { ...props, accounts, engine: 'pi' as const, current: sampleSession({ engine: 'pi', account: 'main' }) };
     render(args);
     await flush();
-    expect(pending).toHaveLength(3);
+    expect(pending).toHaveLength(0);
+    const load = latestApi!.stopHandoff!.onNeedCompactModels!;
+    act(() => { load('main'); load('a'); load('a'); });
+    expect(pending).toHaveLength(1);
+    expect(latestApi!.stopHandoff!.compactModelState).toMatchObject({ account: 'a', status: 'loading' });
     render({ ...args, view: { id: 's1', accountSwitch: null, stop: { ...stop, state: 'stopped' } } });
     await act(async () => pending.forEach(resolve => resolve()));
-    expect(pending).toHaveLength(3);
+    expect(pending).toHaveLength(1);
     expect(choices()).toEqual([]);
+    render(args);
+    expect(choices()).toEqual([]);
+    expect(latestApi!.stopHandoff!.compactModelState).toBeUndefined();
+  });
+
+  it('切换压缩账号后忽略旧响应，失败重试按记忆优先，切换不清其它账号的缓存', async () => {
+    const accounts = sampleAccounts(['main', 'a', 'b'].map(id => ({ id, name: id })));
+    let finish!: () => void;
+    let attempts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!url.includes('/api/engines')) return Response.json({});
+      if (url.includes('account=a')) await new Promise<void>(resolve => { finish = resolve; });
+      else if (++attempts === 1) throw new Error('mock');
+      return Response.json([{ id: 'codex', models: [{ id: 'x', name: 'X' }, { id: 'y', name: 'Y' }] }]);
+    }));
+    render({ ...props, accounts, engine: 'codex', current: sampleSession({ account: 'main', engine: 'codex' }),
+      engineConfigs: { 'codex:b': { model: 'y', effort: 'medium' } } });
+    const load = (id: string) => latestApi!.stopHandoff!.onNeedCompactModels!(id);
+    act(() => { load('a'); load('b'); });
+    await flush();
+    expect(latestApi!.stopHandoff!.compactModelState).toMatchObject({ account: 'b', status: 'failed' });
+    await act(async () => { finish(); });
+    expect(choices()).toEqual([]);
+    await act(async () => { load('b'); });
+    expect(choices()?.map(c => c.target)).toEqual([{ account: 'b', model: 'y' }, { account: 'b', model: 'x' }]);
+    act(() => { load('a'); load('b'); });
+    await act(async () => { finish(); });
+    expect(attempts).toBe(2);
+    expect(choices()?.map(c => c.target.account)).toEqual(['b', 'b']);
+  });
+
+  it('Claude 目标加载失败允许重试，切换身份或引擎后旧回执不能写回', async () => {
+    const guards: Array<() => boolean> = [];
+    const resolve: Array<(ok: boolean) => void> = [];
+    const loadModels = vi.fn((_id: string, accept?: () => boolean) => {
+      guards.push(accept!);
+      return new Promise<boolean>(done => resolve.push(done));
+    });
+    const args = { ...props, loadModels };
+    render(args);
+    const load = () => { latestApi!.stopHandoff!.onNeedCompactModels!('other'); };
+    act(load);
+    expect(guards[0]!()).toBe(true);
+    await act(async () => resolve[0]!(false));
+    expect(latestApi!.stopHandoff!.compactModelState?.status).toBe('failed');
+    act(load);
+    render({ ...args, accounts: null });
+    render(args);
+    expect(guards[1]!()).toBe(false);
+    await act(async () => resolve[1]!(true));
+    expect(latestApi!.stopHandoff!.compactModelState).toBeUndefined();
+    act(load);
+    render({ ...args, engine: 'pi', current: sampleSession({ engine: 'pi', account: 'main' }) });
+    expect(guards[2]!()).toBe(false);
+    await act(async () => resolve[2]!(true));
+    expect(latestApi!.stopHandoff!.compactModelState).toBeUndefined();
+    expect(choices()).toEqual([]);
+  });
+
+  it('同一在途模型请求的消费者守卫：任一失效或抛错不影响仍有效者', () => {
+    const live = () => true;
+    expect(hasLiveConsumer([() => false, live])).toBe(true);
+    expect(hasLiveConsumer([() => { throw new Error('gone'); }, live])).toBe(true);
+    expect(hasLiveConsumer([() => false, () => { throw new Error('gone'); }])).toBe(false);
+  });
+
+  it('授权周期变化清旧弹窗与交接状态，迟到的旧 prefs 不能回写新周期', async () => {
+    let resolvePrefs!: (r: Response) => void;
+    const pendingPrefs = new Promise<Response>(done => { resolvePrefs = done; });
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      if (url.includes('/api/handoff-prefs')) return pendingPrefs;
+      if (url.includes('by-account')) return Promise.resolve(Response.json({ segments: [] }));
+      return Promise.resolve(Response.json({}));
+    }));
+    const accounts = sampleAccounts([{ id: 'main', name: '当前' }, { id: 'other', name: '备用' }]);
+    const current = sampleSession({ account: 'main' });
+    const args = { ...props, accounts, current, identity: 'home:1' };
+    render(args);
+    await flush();
+    act(() => latestApi!.openDialog(current, 'other'));
+    expect(latestApi!.dialog).not.toBeNull();
+    act(() => latestApi!.onHandoff!());
+    expect(latestApi!.handoffDialog).toBeNull();
+    render({ ...args, identity: 'home:2' });
+    expect(latestApi!.dialog).toBeNull();
+    expect(latestApi!.handoffDialog).toBeNull();
+    await act(async () => { resolvePrefs(Response.json({ claude: {} })); });
+    await flush();
+    expect(latestApi!.handoffDialog).toBeNull();
   });
 
   it('Claude 按当前会话账号排除，复用模型列表与映射名，并按动作保存或清除目标', async () => {
@@ -178,8 +418,13 @@ describe('额度卡压缩模型', () => {
     };
     render(args);
     await flush();
-    expect(loadModels).toHaveBeenCalledWith('main');
-    expect(loadModels).not.toHaveBeenCalledWith('other');
+    expect(loadModels).not.toHaveBeenCalled();
+    act(() => latestApi!.stopHandoff!.onOpen());
+    await flush();
+    expect(loadModels).not.toHaveBeenCalled();
+    openModelMenu('main', true);
+    expect(loadModels.mock.calls).toEqual([['main', expect.any(Function)]]);
+    expect(loadModels.mock.calls[0]![1]()).toBe(true);
     expect(choices()).toEqual([]);
     render({ ...args, models: {
       other: { list: [{ value: 'opus', displayName: 'Opus' }], map: null },
@@ -201,7 +446,7 @@ describe('额度卡压缩模型', () => {
     ]);
   });
 
-  it('Claude 仅补读已登录的其它账号，未登录、过期、停用或只剩当前账号时无选项', async () => {
+  it('Claude 只展示已有的其它账号模型，未登录、过期、停用或只剩当前账号时无选项', async () => {
     const accounts = sampleAccounts([
       { id: 'main', name: '当前' }, { id: 'other', name: '备用' }, { id: 'off', name: '停用' },
       { id: 'out', name: '未登录' }, { id: 'expired', name: '已过期' },
@@ -214,14 +459,13 @@ describe('额度卡压缩模型', () => {
     const models = Object.fromEntries(accounts.list.map(a => [a.id, src]));
     render({ ...props, accounts, current: sampleSession({}), models, loadModels });
     await flush();
-    // 当前账号仍为交接说明读一次，压缩候选只读备用账号。
-    expect(loadModels.mock.calls).toEqual([['main'], ['other']]);
+    expect(loadModels).not.toHaveBeenCalled();
     expect(choices()).toEqual([{ target: { account: 'other', model: 'sonnet' }, label: '备用 · Sonnet 5' }]);
     render({ ...props, accounts: { ...accounts, list: accounts.list.filter(a => a.id !== 'other') }, models, loadModels });
     expect(choices()).toEqual([]);
   });
 
-  it.each(['agy', 'codex', 'pi'] as const)('%s 仅在额度等待时按账号加载，使用同引擎展示名，空表不冒出 Claude 模型', async engine => {
+  it.each(['agy', 'codex', 'pi'] as const)('%s 额度等待不探测，手动展开按目标加载，空表不冒出 Claude 模型', async engine => {
     const fetcher = vi.fn(async (url: string) => {
       if (!url.includes('/api/engines')) return Response.json({});
       return Response.json([
@@ -240,8 +484,24 @@ describe('额度卡压缩模型', () => {
     expect(urls()).toEqual([]);
     render(args);
     await flush();
-    expect(urls()).toEqual(['/api/engines?account=other', '/api/engines?account=empty']);
+    expect(urls()).toEqual([]);
+    expect(choices()).toEqual([]);
+    expect(latestApi!.stopHandoff!.compactAccounts).toEqual([{ account: 'other', label: '备用' }, { account: 'empty', label: '空表' }]);
+    act(() => latestApi!.openDialog(args.current, 'other'));
+    await flush();
+    expect(urls()).toEqual([]);
+    openModelMenu('other');
+    await flush();
+    openModelMenu('other');
+    expect(urls()).toEqual([`/api/engines?account=other&engine=${engine}`]);
+    openModelMenu('empty');
+    await flush();
+    expect(urls()).toEqual([`/api/engines?account=other&engine=${engine}`, `/api/engines?account=empty&engine=${engine}`]);
     expect(args.loadModels).not.toHaveBeenCalled();
+    await act(async () => { latestApi!.stopHandoff!.onNeedCompactModels!('empty'); });
+    expect(latestApi!.stopHandoff!.compactModelState).toMatchObject({ account: 'empty', status: 'ready' });
+    await act(async () => { latestApi!.stopHandoff!.onNeedCompactModels!('other'); });
+    expect(urls()).toHaveLength(2);
     expect(choices()).toEqual([{ target: { account: 'other', model: 'vendor/m' }, label: '备用 · 引擎模型' }]);
     render({ ...args, view: { id: 's1', accountSwitch: null, stop: { ...stop, onReset: 'switch' } } });
     await flush();
@@ -363,18 +623,22 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
 describe('侧栏按会话引擎解析账号', () => {
   const agy = sampleSession({ id: 'agy', engine: 'agy', account: 'shared' });
   const pool = sampleAccounts([{ id: 'shared', name: 'Agy Main' }, { id: 'other', name: 'Agy Backup' }]);
-  function setup(target: AccountList | null, single = false) {
+  function setup(target: AccountList | null, single = false, engineConfigs?: UseSessionAccountArgs['engineConfigs']) {
     const accounts = sampleAccounts([{ id: 'shared', name: 'Claude Main' }, ...(single ? [] : [{ id: 'gone', name: 'Claude Backup' }])]);
     render({
-      accounts, engineAccounts: { claude: accounts, agy: target },
+      accounts, engineConfigs, engineAccounts: { claude: accounts, agy: target },
       current: sampleSession({ account: 'shared' }), view: null, running: false,
       pricing: emptyPricing, findSession: () => undefined,
     });
     return latestApi!.rowAccountOf(agy);
   }
 
-  it('Claude 会话交给 Agy 时请求带目标引擎和账号', async () => {
-    setup(sampleAccounts([{ id: 'other', name: 'Agy Backup' }]));
+  it.each(['展开', '默认', '空表'])('Claude 会话交给 Agy：%s，按目标引擎和账号提交或提示', async mode => {
+    const fetcher = vi.fn(async (url: string, _init?: RequestInit) => Response.json(url.includes('/api/engines')
+      ? [{ id: 'agy', models: mode === '空表' ? [] : [{ id: 'm', name: 'Model' }, { id: 'alt', name: 'Alt' }] }] : {}));
+    vi.stubGlobal('fetch', fetcher);
+    setup(sampleAccounts([{ id: 'other', name: 'Agy Backup' }]), false,
+      mode === '默认' ? { 'agy:': { model: 'm', effort: 'medium' } } : undefined);
     const session = sampleSession({ engine: 'claude', account: 'shared' });
     act(() => latestApi!.rowAccountOf(session)!.onHandoff!(session));
     await flush();
@@ -384,9 +648,29 @@ describe('侧栏按会话引擎解析账号', () => {
       await act(async () => button.click());
     };
     await click('Agy');
+    const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === '交给新会话')!;
+    const urls = () => fetcher.mock.calls.map(([url]) => url).filter(url => url.includes('/api/engines'));
+    expect(urls()).toEqual([]);
+    if (mode !== '默认') {
+      expect(submit().disabled).toBe(true);
+      const trigger = document.querySelector<HTMLElement>('[aria-label="新会话用模型"]')!;
+      await openSelect(trigger);
+      await flush();
+      expect(urls()).toEqual(['/api/engines?account=other&engine=agy']);
+      if (mode === '空表') {
+        expect(document.body.textContent).toContain('该账号暂无可用模型');
+        expect(submit().disabled).toBe(true);
+        await click('交给新会话');
+        expect(fetcher.mock.calls.some(([url]) => url.endsWith('/sessions/s1/handoff'))).toBe(false);
+        return;
+      }
+      await pickSelect(trigger, 'alt');
+    }
+    expect(submit().disabled).toBe(false);
     await click('交给新会话');
+    if (mode === '默认') expect(urls()).toEqual([]);
     const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
-    expect(JSON.parse(String(request?.[1]?.body)).target).toMatchObject({ engine: 'agy', account: 'other' });
+    expect(JSON.parse(String(request?.[1]?.body)).target).toMatchObject({ engine: 'agy', account: 'other', model: mode === '默认' ? 'm' : 'alt' });
   });
 
   it.each([false, true])('Claude 单账号=%s 时 Agy 多账号可换号且同 ID 不串名', async (single) => {
@@ -427,6 +711,64 @@ describe('侧栏按会话引擎解析账号', () => {
   });
 });
 
+describe('绑定失效与显式重绑', () => {
+  const pool = sampleAccounts([{ id: 'new', name: '新账号' }, { id: 'old', name: '旧账号' }]);
+  pool.list[1].disabled = true;
+
+  it('绑定缺失、停用或标记 missing 不回退到 active，也不在无目标时查引擎', async () => {
+    expect(selectedAccount(pool)?.id).toBe('new');
+    expect(selectedAccount(pool, 'old')).toBeUndefined();
+    expect(selectedAccount(pool, 'absent')).toBeUndefined();
+    expect(selectedAccount(pool, 'new', true)).toBeUndefined();
+    function Probe() {
+      useEngineData('agy', null, '');
+      return null;
+    }
+    root = createRoot(document.createElement('div'));
+    await act(async () => root!.render(<Probe />));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['agy', 'codex', 'pi'] as const)('%s 原绑定停用后只剩一个账号，明确确认后才改绑', async engine => {
+    const current = sampleSession({ engine, account: 'old' });
+    const fetcher = vi.fn(async (url: string, _init: RequestInit) => {
+      if (url === `/api/engines?account=new&engine=${engine}`) return Response.json([{ id: engine, models: [{ id: 'm', name: 'M' }] }]);
+      if (url === '/api/sessions/s1/account') return Response.json({ ok: true });
+      return Response.json({ segments: [] });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    render({ accounts: pool, engine, current, view: null, running: false, pricing: emptyPricing, findSession: () => current });
+    await flush();
+    expect(latestApi!.rowAccountOf(current)?.onSwitch).toBeDefined();
+    expect(latestApi!.headerMark?.label).toBe('旧账号');
+    const writes = () => fetcher.mock.calls.filter(([, init]) => init.method === 'POST');
+    expect(writes()).toHaveLength(0);
+    const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '仅切换')!;
+    expect(button.disabled).toBe(false);
+    const reads = () => fetcher.mock.calls.filter(([url]) => url.startsWith('/api/engines'));
+    expect(reads()).toHaveLength(0);
+    openModelMenu('new');
+    await flush();
+    expect(reads()).toHaveLength(1);
+    expect(button.disabled).toBe(false);
+    await act(async () => button.click());
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0][0]).toBe('/api/sessions/s1/account');
+    expect(JSON.parse(String(writes()[0][1].body))).toMatchObject({ account: 'new', model: 'm' });
+  });
+
+  it('同 id 按族区分；未知不是退出，也不作为可执行候选', async () => {
+    const row = common('same');
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(snapshot([
+      { ...row, family: 'claude', name: 'Claude', quota: unavailable },
+      { ...row, family: 'pi', login: { ...row.login, status: 'unknown' }, provider: 'p', providerName: 'P', authType: 'oauth', quota: unavailable },
+    ]))));
+    render({ fromSnapshot: true, engine: 'pi', accounts: null, current: null, view: null, running: false, pricing: emptyPricing, findSession: () => undefined });
+    await flush();
+    expect(latestApi!.draftAccounts!.targets[0]).toMatchObject({ id: 'same', disabled: true, note: '登录状态未知' });
+  });
+});
+
 describe('选择执行账号额度', () => {
   const accounts = sampleAccounts([{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }]);
   const props = { accounts, current: null, view: null, running: false, pricing: emptyPricing, findSession: () => undefined };
@@ -445,37 +787,81 @@ describe('选择执行账号额度', () => {
     expect(latestApi!.draftAccounts!.targets[0].quota).toBeNull();
   });
 
-  it('Claude 草稿打开前额度待加载，打开后按账号读取 UsageInfo', async () => {
+  it('Kiro 只有有效的 ok 月度窗口参与选号：零用量可推荐，超额用尽，非法或失效样本未知', () => {
+    function kiro(id: string, used: number, limit: number, status: 'ok' | 'failed' | 'expired' | 'resetPending' = 'ok'): AccountRow {
+      const info = { subscription: null, used, limit, resetsAt: 100 };
+      return { ...common(id), family: 'claude', name: id,
+        quota: { status, value: { kind: 'kiro', info }, fetchedAt: 1, checkedAt: 1 } };
+    }
+    // 直接传快照，避免 JSON 序列化把 NaN / Infinity 转成 null。
+    const data = snapshot([
+      kiro('negative', -1, 10), kiro('nan', NaN, 10), kiro('infinite', Infinity, 10),
+      kiro('zero-limit', 0, 0), kiro('negative-limit', 0, -1), kiro('nan-limit', 1, NaN), kiro('infinite-limit', 1, Infinity),
+      kiro('failed', 0, 10, 'failed'), kiro('expired', 0, 10, 'expired'), kiro('pending', 0, 10, 'resetPending'),
+      { ...common('missing'), family: 'claude', name: 'missing', quota: unavailable },
+      kiro('over', 12, 10), kiro('zero', 0, 10),
+    ]);
+    function Probe() {
+      const engineAccounts = useEngineAccountLists(data);
+      latestApi = useSessionAccount({ ...props, engineAccounts, accounts: engineAccounts.claude ?? null });
+      return null;
+    }
+    root = createRoot(document.createElement('div'));
+    act(() => root!.render(<Probe />));
+    const targets = latestApi!.draftAccounts!.targets;
+    expect(targets).toHaveLength(data.rows.length);
+    for (const target of targets) {
+      if (target.id === 'zero') {
+        expect(accountAvail(target, 99)).toMatchObject({ state: 'ok', remain: 100 });
+        expect(accountAvail(target, 100).state).toBe('unknown');
+      } else if (target.id === 'over') {
+        expect(accountAvail(target, 99)).toMatchObject({ state: 'out', remain: 0, until: 100 });
+      } else {
+        expect(target.quota, target.id).toBeNull();
+        expect(accountAvail(target, 99).state).toBe('unknown');
+      }
+    }
+    expect(recommendAccount(targets, null, 99)).toBe('zero');
+    expect(recommendAccount(targets, 'zero', 99)).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('Claude 草稿随快照按账号读取 UsageInfo，打开不强刷，过期样本不参与选择', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(2);
     const info = { at: 1, limits: [] };
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ a: info })));
-    render(props);
-    expect(latestApi!.draftAccounts!.targets[0].quota).toBeUndefined();
+    const sample = { value: { kind: 'claude' as const, info }, fetchedAt: 1, checkedAt: 1 };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(snapshot([
+      { ...common('a'), family: 'claude', name: 'A', quota: { ...sample, status: 'ok' } },
+      { ...common('b'), family: 'claude', name: 'B', quota: { ...sample, status: 'expired' } },
+    ]))));
+    render({ ...props, fromSnapshot: true });
+    expect(latestApi!.draftAccountsLoading).toBe(true);
+    expect(latestApi!.draftAccounts).toBeUndefined();
+    await flush();
     act(() => latestApi!.draftAccounts!.onOpen());
     await flush();
     expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([info, null]);
+    clock.mockReturnValue(1 + 15 * 60_000);
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([null, null]);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(['/api/accounts/snapshot']);
   });
 });
 
-it('当前引擎与侧栏共用请求，置顶账号加载失败不影响其他引擎，版本变化时刷新', async () => {
-  const fetcher = vi.fn(async (url: string) => {
-    if (url.includes('agy-accounts')) return Response.json({ list: [{ id: 'a', email: 'Agy', active: true }] });
-    return new Response(null, { status: 500 });
-  });
+it('当前引擎与侧栏共用快照，置顶引擎无账号不影响其他引擎，增量就地刷新', async () => {
+  const agy = { ...common('a', ''), family: 'agy' as const, email: 'Agy', active: true, quota: unavailable };
+  const fetcher = vi.fn(async () => Response.json(snapshot([agy])));
   vi.stubGlobal('fetch', fetcher);
-  function Lists({ version }: { version: number }) {
-    const { engineAccounts } = useEngineAccountLists('agy', version, null,
-      [sampleSession({ engine: 'agy' })],
-      [sampleSession({ config: { engine: 'pi', model: '', effort: 'medium' } })]);
-    return <span>{engineAccounts.agy?.list[0].name}/{String(engineAccounts.pi)}</span>;
+  function Lists() {
+    const lists = useEngineAccountLists(useAccountSnapshot());
+    return <span>{lists.agy?.list[0]?.name}/{String(lists.pi?.list[0] ?? null)}</span>;
   }
   host = document.createElement('div');
   root = createRoot(host);
-  for (const version of [1, 2]) {
-    act(() => root!.render(<Lists version={version} />));
-    await flush();
-    expect(host.textContent).toBe('Agy/null');
-    expect(fetcher).toHaveBeenCalledTimes(version * 2);
-    expect(fetcher.mock.calls.filter(([url]) => url.includes('agy-accounts'))).toHaveLength(version);
-    expect(fetcher.mock.calls.filter(([url]) => url.includes('pi-accounts'))).toHaveLength(version);
-  }
+  act(() => root!.render(<><Lists /><Lists /></>));
+  await flush();
+  expect(host.textContent).toBe('Agy/nullAgy/null');
+  act(() => accountStore.apply({ baseRevision: 1, revision: 2, upserts: [{ ...agy, label: '新名' }], removals: [] }));
+  expect(host.textContent).toBe('新名/null新名/null');
+  expect(fetcher).toHaveBeenCalledTimes(1);
 });

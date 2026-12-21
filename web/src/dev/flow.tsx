@@ -675,20 +675,24 @@ export default function FlowDev() {
             setStopInfo((prev) => (prev ? { ...prev, state: 'stopped', retryAt: undefined } : null));
             setRecoveryLog('已取消自动重试');
           }}
+          onCompactNow={target => setRecoveryLog(`立即压缩：${target.account} · ${target.model}`)}
           stopHandoff={{
+            compactAccounts: [{ account: 'backup', label: '个人 Pro' }],
+            compactChoices: [{ target: { account: 'backup', model: 'sonnet' }, label: '个人 Pro · Sonnet 4.6' }],
+            onNeedCompactModels: () => setRecoveryLog('读取个人 Pro 的压缩模型'),
             onOpen: () => setRecoveryLog('打开交给新会话框'),
             onRunNow: () => {
               setRecoveryLog('立即整理到新会话执行');
               return Promise.resolve();
             },
             onSwitchNow: () => setRecoveryLog('打开切换账号框'),
-            onResetAction: (action) => {
+            onResetAction: (action, compact) => {
               setStopInfo((prev) => {
                 if (!prev) return prev;
-                const { onReset: _old, ...rest } = prev;
-                return action === 'retry' ? rest : { ...rest, onReset: action };
+                const { onReset: _old, onResetCompact: _target, ...rest } = prev;
+                return action === 'retry' ? rest : { ...rest, onReset: action, onResetCompact: compact };
               });
-              setRecoveryLog(`到点后：${action === 'handoff' ? '原账号开新会话继续' : action === 'switch' ? '切换账号执行' : '自动重试'}`);
+              setRecoveryLog(`到点后：${action === 'compact' ? '压缩后继续执行' : action === 'handoff' ? '原账号开新会话继续' : action === 'switch' ? '切换账号执行' : '自动重试'}`);
             },
             summary: '整理 团队 Pro·Opus 4.8 → 新会话 团队 Pro·Sonnet 4.6',
             switchSummary: '切换 个人 Pro·Sonnet 4.6',

@@ -20,14 +20,14 @@ import { ScrollNav } from './ScrollNav';
 import { SelectionToolbar, type SelectionSource } from './SelectionToolbar';
 import { AnswerTranslations } from './translate/AnswerTranslations';
 import type { TranslationActions, TranslationItem } from './translate/useTranslations';
-import { StopNotice, type CompactChoice, type ResetAction } from './StopNotice';
+import { StopNotice, type StopNoticeProps, type ResetAction } from './StopNotice';
 import { TurnView } from './TurnView';
 import { UserMessage } from './UserMessage';
 import { useStickToBottom } from './useStickToBottom';
 import './flow.css';
 
 /** 停止提示条上与账号相关的操作（由 useSessionAccount 提供） */
-export interface StopHandoff {
+export interface StopHandoff extends Pick<StopNoticeProps, 'compactAccounts' | 'compactChoices' | 'compactModelState' | 'onNeedCompactModels'> {
   /** 打开交接设置（停止提示条「设置」） */
   onOpen: () => void;
   /** 按交接设置立即整理到新会话执行；失败时 reject */
@@ -36,7 +36,6 @@ export interface StopHandoff {
   onSwitchNow?: () => void;
   /** 额度等待中改「到点后」的动作 */
   onResetAction: (action: ResetAction, compact?: CompactTarget) => Promise<void> | void;
-  compactChoices?: readonly CompactChoice[];
   /** 选「整理到新会话执行」时的说明小字 */
   summary?: string | null;
   /** 选「切换账号执行」时的说明小字 */
@@ -241,7 +240,10 @@ const TurnItem = memo(function TurnItem({
           onRetryNow={onRetryNow}
           onRetryCancel={onRetryCancel}
           onCompactNow={onCompactNow}
+          compactAccounts={stopHandoff?.compactAccounts}
           compactChoices={stopHandoff?.compactChoices}
+          compactModelState={stopHandoff?.compactModelState}
+          onNeedCompactModels={stopHandoff?.onNeedCompactModels}
           onHandoff={stopHandoff?.onOpen}
           onHandoffNow={stopHandoff?.onRunNow}
           onSwitchNow={stopHandoff?.onSwitchNow}

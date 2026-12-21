@@ -10,6 +10,8 @@ export interface SelectOption<V extends string = string> {
   value: V;
   label: string;
   disabled?: boolean;
+  /** 悬停提示（例如选项的详细描述） */
+  title?: string;
 }
 
 export type SelectSize = 'sm' | 'md';
@@ -17,6 +19,7 @@ export type SelectSize = 'sm' | 'md';
 export interface SelectProps<V extends string = string> {
   value: V;
   onValueChange: (value: V) => void;
+  onOpenChange?: (open: boolean) => void;
   options: readonly SelectOption<V>[];
   size?: SelectSize;
   disabled?: boolean;
@@ -35,6 +38,7 @@ export interface SelectProps<V extends string = string> {
 export function Select<V extends string = string>({
   value,
   onValueChange,
+  onOpenChange,
   options,
   size = 'md',
   disabled,
@@ -55,8 +59,16 @@ export function Select<V extends string = string>({
   // 登记成 modal 层后，外层 useDismiss 不会把这次点击当成对话框外的点击。
   useDismiss(open, contentRef, () => setOpen(false), { modal: true });
   return (
-    <RadixSelect.Root value={cur ? value : ''} onValueChange={(v) => onValueChange(v as V)} onOpenChange={setOpen} disabled={disabled}>
-      <RadixSelect.Trigger id={id} className={trigger} aria-label={ariaLabel} data-value={cur ? value : ''}>
+    <RadixSelect.Root
+      value={cur ? value : ''}
+      onValueChange={(v) => onValueChange(v as V)}
+      onOpenChange={(next) => {
+        setOpen(next);
+        onOpenChange?.(next);
+      }}
+      disabled={disabled}
+    >
+      <RadixSelect.Trigger id={id} className={trigger} aria-label={ariaLabel} data-value={cur ? value : ''} title={cur?.title}>
         <span className="ui-select-btn__value">
           {renderValue ? renderValue(cur) : <RadixSelect.Value placeholder={placeholder}>{cur?.label}</RadixSelect.Value>}
         </span>
@@ -65,7 +77,7 @@ export function Select<V extends string = string>({
         <RadixSelect.Content ref={contentRef} position="popper" sideOffset={4} collisionPadding={8} className={content}>
           <RadixSelect.Viewport className="ui-select-menu__viewport">
             {options.map((o) => (
-              <RadixSelect.Item key={o.value} value={o.value} disabled={o.disabled} textValue={o.label} data-value={o.value} className="ui-menu__item ui-select-menu__item">
+              <RadixSelect.Item key={o.value} value={o.value} disabled={o.disabled} textValue={o.label} data-value={o.value} title={o.title} className="ui-menu__item ui-select-menu__item">
                 {renderOption ? (
                   <span className="ui-select-menu__rich">{renderOption(o)}</span>
                 ) : (

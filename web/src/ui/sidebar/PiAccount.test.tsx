@@ -83,8 +83,11 @@ function stubFetch() {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
-    const r = (routes[`${method} ${url}`] ?? routes[routeKey(`${method} ${url}`)])?.(body) ?? { status: 404, body: { error: 'not found' } };
-    return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
+    const wrapped = method === 'POST' && url.endsWith('?accountDelta=1');
+    const key = `${method} ${wrapped ? url.split('?')[0] : url}`;
+    const r = (routes[key] ?? routes[routeKey(key)])?.(body) ?? { status: 404, body: { error: 'not found' } };
+    const result = wrapped && (r.status ?? 200) < 400 ? { value: r.body, revision: 1, delta: null } : r.body;
+    return new Response(JSON.stringify(result), { status: r.status ?? 200 });
   }));
 }
 
@@ -169,7 +172,7 @@ describe('PiAccountDialog', () => {
     type(dlg().querySelector<HTMLInputElement>('input[placeholder*="工作"]')!, '团队');
     click(btnBy('开始登录'));
     await flush();
-    expect(calls[0]).toEqual({ method: 'POST', url: '/api/pi-accounts/login', body: { method: 'oauth', provider: 'openai-codex', label: '团队' } });
+    expect(calls[0]).toEqual({ method: 'POST', url: '/api/pi-accounts/login?accountDelta=1', body: { method: 'oauth', provider: 'openai-codex', label: '团队' } });
     expect(dlg().textContent).toContain('正在启动登录');
 
     await act(async () => { vi.advanceTimersByTime(1000); });
@@ -177,15 +180,17 @@ describe('PiAccountDialog', () => {
     expect(dlg().textContent).toContain('选择登录方式');
     click(btnBy('设备码适合远程'));
     await flush();
-    expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/pi-accounts/login/pl-1/answer', body: { promptId: 'q1', value: 'device' } });
+    expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/pi-accounts/login/pl-1/answer?accountDelta=1', body: { promptId: 'q1', value: 'device' } });
 
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
-    expect(dlg().textContent).toContain('读取登录进度失败：网络抖动');
+    expect(dlg().textContent).toContain('读取登录进度失败：账号请求失败（HTTP 500）');
+    expect(dlg().textContent).not.toContain('网络抖动');
 
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
     expect(dlg().textContent).not.toContain('网络抖动');
+    expect(dlg().textContent).not.toContain('读取登录进度失败');
     expect(dlg().querySelector<HTMLAnchorElement>('a[href="https://auth.openai.com/oauth"]')?.textContent).toBe('用系统浏览器打开');
     const code = dlg().querySelector<HTMLInputElement>('input[placeholder*="授权码"]')!;
     expect(btnBy('提交').disabled).toBe(true);
@@ -193,7 +198,7 @@ describe('PiAccountDialog', () => {
     click(btnBy('提交'));
     expect(code.value).toBe('');
     await flush();
-    expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/pi-accounts/login/pl-1/answer', body: { promptId: 'q2', value: 'auth-code-123' } });
+    expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/pi-accounts/login/pl-1/answer?accountDelta=1', body: { promptId: 'q2', value: 'auth-code-123' } });
 
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
@@ -232,7 +237,8 @@ describe('PiAccountDialog', () => {
     click(btnBy('添加账号'));
     await flush();
     expect(calls[0]!.body).toEqual({ method: 'custom', provider: 'cosyee-custom', label: '', apiKey: 'sk-c', baseUrl: 'ftp://x', models: 'm1, m2' });
-    expect(dlg().textContent).toContain('接口地址必须是 http(s):// 开头的网址');
+    expect(dlg().textContent).toContain('账号请求失败（HTTP 400）');
+    expect(dlg().textContent).not.toContain('接口地址必须是 http(s):// 开头的网址');
   });
 
   it('重新登录：固定提供方与方式，不显示备注名；取消调用 cancel；轮询 404 进入失败态并可重试', async () => {
@@ -252,7 +258,7 @@ describe('PiAccountDialog', () => {
     click(btnBy('取消登录'));
     click(btnBy('中断登录'));
     await act(async () => { vi.advanceTimersByTime(500); });
-    expect(calls.some((c) => c.url === '/api/pi-accounts/login/pl-1/cancel')).toBe(true);
+    expect(calls.some((c) => c.url === '/api/pi-accounts/login/pl-1/cancel?accountDelta=1')).toBe(true);
     expect(onClose).toHaveBeenCalled();
 
     act(() => root!.unmount());
@@ -261,16 +267,20 @@ describe('PiAccountDialog', () => {
     expect(dlg().textContent).toContain('在浏览器完成 Anthropic 授权');
     await act(async () => { vi.advanceTimersByTime(1000); });
     await flush();
-    expect(dlg().textContent).toContain('登录失败：登录已结束或不存在');
+    expect(dlg().textContent).toContain('登录失败：账号请求失败（HTTP 404）');
+    expect(dlg().textContent).not.toContain('登录已结束或不存在');
     click(btnBy('重试'));
     await flush();
     expect(dlg().querySelector('.cz-pi-provs, .cz-pi-fixed')).toBeTruthy();
   });
 });
 
+import { menuFetch } from './accountMenuFixture';
+
 describe('AccountMenu & AccountManager · Pi 分组', () => {
   beforeEach(() => {
     localStorage.clear();
+    vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
     const accounts: AccountList = {
       list: [{ id: 'default', label: '', name: 'cosyeey', plan: 'Pro', loggedIn: true, active: true, isDefault: true }],
       login: null,
@@ -309,6 +319,8 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     const sec = managerSection('Pi')!;
     expect(sec).toBeTruthy();
     expect(sec.textContent).toContain('过期的');
+    expect(sec.textContent).toContain('不可查询');
+    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
 
     const work = managerRowOf('Pi', 'DeepSeek 工作')!;
     // 没有额度数据：行尾「在额度面板显示」眼睛不可点
@@ -322,6 +334,7 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     const re = document.querySelector<HTMLElement>('[role="dialog"][aria-label="重新登录 Pi：过期的"]')!;
     expect(re).toBeTruthy();
     expect(re.querySelector('.cz-pi-fixed')?.textContent).toBe('Anthropic');
+    expect(calls.filter(c => c.url === '/api/accounts/current-login?family=pi')).toHaveLength(1);
     click([...re.querySelectorAll('button')].find((b) => b.textContent === '取消')!);
     await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
 

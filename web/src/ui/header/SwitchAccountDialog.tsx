@@ -2,9 +2,9 @@
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { clampEffort, effortsFor, type Effort, type SessionConfig } from '@cosyee/shared';
+import { clampEffort, effortsFor, findModel, fitEffortForModel, modelEffortTooltip, type Effort, type SessionConfig } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
-import { NO_MODEL_SOURCE, effortOptionList, modelOptionList } from './modelPick';
+import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
 import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
@@ -58,7 +58,7 @@ export interface SwitchAccountDialogProps {
   memory?: Record<string, SessionConfig> | undefined;
   /** 全局默认模型配置；不传则不出现模型 / 思考程度 */
   defaults?: SessionConfig | null;
-  /** 选中某账号时调用（让调用方去读该账号的模型列表） */
+  /** 展开模型下拉时读取当前选中账号的模型列表 */
   onNeedModels?: (account: string) => void;
   /** 会话正在执行：会在安全点暂停后再切 */
   running: boolean;
@@ -105,8 +105,25 @@ export function defaultModelConfig(
   memory: Record<string, SessionConfig> | undefined,
   defaults: SessionConfig,
   src: ModelSource,
+  engine?: SessionConfig['engine'],
 ): SessionConfig {
-  const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults);
+  const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults, engine);
+  const pi = engine === 'pi';
+  const model = Array.isArray(src.list)
+    ? (pi ? src.list.find((m) => m.value === fit.model) : findModel(fit.model, src.list))
+    : undefined;
+  if (pi && model) {
+    // 没记忆且全局默认模型不在这份列表里：落到第一项时用新模型的 defaultEffort（而不是占位的 medium/旧模型强度）
+    const useModelDefault = !memory?.[account] && fit.model !== defaults.model;
+    const effort = fitEffortForModel(
+      useModelDefault ? undefined : fit.effort,
+      model,
+      undefined,
+      'none',
+    ) ?? fit.effort;
+    return { ...fit, effort: effort as Effort };
+  }
+  if (pi) return fit;
   return { ...fit, effort: clampEffort(fit.effort, effortsFor(fit.model, src.list)) };
 }
 
@@ -171,31 +188,31 @@ export function SwitchAccountDialog({
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
   const needModels = !pickOnly && !!defaults && !!pick;
   const src = (pick ? models?.[pick] : undefined) ?? NO_MODEL_SOURCE;
-  const unavailable = needModels && engine !== 'claude' && !src.list?.length;
-  const showModel = needModels && !unavailable;
+  const missing = needModels && engine !== 'claude' && !Array.isArray(src.list);
+  const unavailable = needModels && engine !== 'claude' && src.list?.length === 0;
+  // 目录还没读到时只提交账号，不能把上一个账号的默认模型带过去。
+  const showModel = needModels && !unavailable && !missing;
   const modelLoading = !!(pick && models?.[pick]?.loading);
-  useEffect(() => {
-    if (needModels && pick) onNeedModels?.(pick);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [needModels, pick]);
-  const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src) : null;
+  const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src, engine) : null;
   const ov = override && override.account === pick ? override : null;
   const model = showModel ? ov?.model ?? base!.model : null;
-  const levels = model ? effortsFor(model, src.list) : null;
-  const effort = model ? clampEffort(ov?.effort ?? base!.effort, levels) : null;
-  const modelOptions = useMemo(() => (showModel ? modelOptionList(src, model) : []), [showModel, src, model]);
+  const effortOptions = model ? effortOptionList(model, src, engine) : [];
+  const legacyLevels = model && engine !== 'pi' ? effortsFor(model, src.list) : null;
+  const showEffort = !!model && effortOptions.length > 0 && (engine === 'pi' || !!legacyLevels);
+  const effort = model ? clampEffortFor((ov?.effort ?? base!.effort) as Effort, model, src, engine) : null;
+  const modelOptions = useMemo(() => (showModel ? modelOptionList(src, model, engine) : []), [showModel, src, model, engine]);
   // 选的是会话当前账号：没改模型 / 思考程度就等于什么都没变，「仅切换」不可点
   const sameAccount = !pickOnly && !!target?.current;
   const unchanged = sameAccount && (!ov || ((ov.model ?? base?.model) === base?.model && (ov.effort ?? base?.effort) === base?.effort));
-  const effortOptions = model && levels ? effortOptionList(model, src) : [];
   const pickModel = (id: string) => {
     if (!pick) return;
-    setOverride({ account: pick, model: id, effort: clampEffort(effort ?? base!.effort, effortsFor(id, src.list)) });
+    setOverride({ account: pick, model: id, effort: clampEffortFor((effort ?? base!.effort) as Effort, id, src, engine) });
   };
   const pickEffort = (e: Effort) => {
     if (!pick) return;
     setOverride({ account: pick, model: model ?? undefined, effort: e });
   };
+  const includeEffort = showModel && !!effort && (engine === 'pi' || showEffort);
 
   const confirm = async (run: boolean) => {
     if (!pick || busy || unavailable) return;
@@ -206,7 +223,7 @@ export function SwitchAccountDialog({
       await onConfirm({
         account: pick,
         ...(showModel && model ? { model } : {}),
-        ...(showModel && effort && levels ? { effort } : {}),
+        ...(includeEffort ? { effort } : {}),
         run,
       });
       dialogRef.current?.leave();
@@ -276,8 +293,9 @@ export function SwitchAccountDialog({
         </div>
       )}
 
-      {unavailable && <div className="cz-swacct__cfg">{src.list ? '该账号暂无可用模型' : '正在加载模型…'}</div>}
-      {showModel && (
+      {unavailable && <div className="cz-swacct__cfg">该账号暂无可用模型</div>}
+      {missing && !onNeedModels && <div className="cz-swacct__cfg">正在加载模型…</div>}
+      {(showModel || (missing && onNeedModels)) && (
         <div className="cz-swacct__cfg">
           <div className="cz-swacct__field">
             <span className="cz-swacct__field-label">模型</span>
@@ -285,12 +303,22 @@ export function SwitchAccountDialog({
               size="sm"
               aria-label="模型"
               value={model ?? ''}
+              placeholder={modelLoading ? '正在加载模型…' : '选择模型'}
               disabled={busy || modelLoading}
-              options={modelOptions.map((o) => ({ value: o.id, label: o.label }))}
+              onOpenChange={(open) => { if (open && pick) onNeedModels?.(pick); }}
+              options={missing ? [{ value: 'loading', label: '正在加载模型…', disabled: true }] : modelOptions.map((o) => ({
+                value: o.id,
+                label: o.label,
+                ...(engine === 'pi' && o.description ? { title: o.description } : {}),
+              }))}
               onValueChange={pickModel}
+              renderOption={engine === 'pi' ? undefined : (o) => {
+                const desc = modelOptions.find((x) => x.id === o.value)?.description;
+                return desc ? <span>{o.label} · {desc}</span> : <span>{o.label}</span>;
+              }}
             />
           </div>
-          {levels && (
+          {showEffort && (
             <div className="cz-swacct__field">
               <span className="cz-swacct__field-label">思考程度</span>
               <Select
@@ -298,7 +326,19 @@ export function SwitchAccountDialog({
                 aria-label="思考程度"
                 value={effort ?? ''}
                 disabled={busy || modelLoading}
-                options={effortOptions.map((e) => ({ value: e.id, label: e.label }))}
+                options={effortOptions.map((e) => {
+                  const tip = engine === 'pi' ? modelEffortTooltip(e) : undefined;
+                  return {
+                    value: e.id,
+                    label: engine === 'pi'
+                      ? e.label
+                      : e.disabled
+                        ? `${e.label}（${e.reason ?? '暂不支持'}）`
+                        : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
+                    disabled: e.disabled,
+                    ...(tip ? { title: tip } : {}),
+                  };
+                })}
                 onValueChange={(v) => pickEffort(v as Effort)}
               />
             </div>

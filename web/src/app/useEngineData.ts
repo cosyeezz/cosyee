@@ -1,24 +1,82 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AccountList, AgyQuota, CliModel, CodexQuota, Effort, SessionSummary } from '@cosyee/shared';
-import { agyWindows, codexWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type AgyQuota, type CodexQuota, type Effort, type ModelListItem } from '@cosyee/shared';
+import { agyWindows, codebuddyWindows, codexWindows, creditBriefWindow, kiroWindows } from '../ui/sidebar/AccountQuota';
+import type { AvailQuota } from '../ui/header/accountAvail';
+import { accountLists } from '../core/accountView';
 import { api, type EngineId, type EngineInfo } from '../core/api';
 
 const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
 
-export function engineModels(info?: Pick<EngineInfo, 'models'>): CliModel[] {
-  return (info?.models ?? []).map(({ id, name, efforts }) => ({
-    value: id,
-    displayName: name,
-    efforts: efforts?.length ? levels.filter((e) => efforts.includes(e)) : levels,
-  }));
+/** 共享在途请求的消费者守卫：任一仍在等的有效消费者可让结果写入缓存。 */
+export function hasLiveConsumer(accepts: Iterable<() => boolean>): boolean {
+  for (const accept of accepts) {
+    try {
+      if (accept()) return true;
+    } catch { /* 失效的调用方不影响其它有效消费者 */ }
+  }
+  return false;
 }
 
-/** 非 Claude 引擎的账号列表：另带各账号的额度窗口（Agy / Codex 有；Pi 没有额度信息为 null） */
-export type EngineAccountList = AccountList & { quotas?: Record<string, QuotaWindow[] | null> };
+/**
+ * 引擎模型 → 模型菜单条目。
+ * - info 缺失 / models 不是数组 = 还没加载（undefined）；models 为空数组 = 已加载但没有模型（[]）。
+ * - Pi（以及直接调用未指定引擎时）保留服务端返回顺序与全部可选字段；efforts 缺失/空数组不补固定四档。
+ * - Agy / Codex 等非 Pi 引擎维持原有固定四档过滤与缺省兜底，行为不变。
+ */
+export function engineModels(
+  info?: Pick<EngineInfo, 'models'>,
+  engine?: EngineId,
+): ModelListItem[] | undefined {
+  if (!info || !Array.isArray(info.models)) return undefined;
+  return info.models.map((m): ModelListItem => {
+    if (engine && engine !== 'pi') {
+      return {
+        value: m.id,
+        displayName: m.name,
+        efforts: m.efforts?.length ? levels.filter((e) => m.efforts!.includes(e)) : levels,
+      };
+    }
+    const efforts = normalizeEffortList(m.efforts);
+    const description = m.description || m.note;
+    const out: ModelListItem = { value: m.id, displayName: m.name };
+    if (description) out.description = description;
+    if (efforts !== undefined) out.efforts = efforts as Effort[];
+    if (typeof m.defaultEffort === 'string' && m.defaultEffort) out.defaultEffort = normalizeEffortId(m.defaultEffort);
+    if (m.effortDescriptions && typeof m.effortDescriptions === 'object') {
+      const descriptions: Record<string, string> = {};
+      for (const [key, value] of Object.entries(m.effortDescriptions)) {
+        const id = normalizeEffortId(key);
+        if (id && typeof value === 'string') descriptions[id] = value;
+      }
+      out.effortDescriptions = descriptions;
+    }
+    if (Array.isArray(m.unsupportedEfforts)) {
+      out.unsupportedEfforts = normalizeEffortList(m.unsupportedEfforts) ?? [];
+    }
+    if (m.isDefault) out.isDefault = true;
+    return out;
+  });
+}
 
-async function loadEngineAccounts(engine: Exclude<EngineId, 'claude'>): Promise<EngineAccountList> {
-  const { list } = await (engine === 'agy' ? api.agyAccounts() : engine === 'codex' ? api.codexAccounts() : api.piAccounts());
-  const quotas: Record<string, QuotaWindow[] | null> = {};
+/** 会话选择只用 ok 样本，失效的旧值留给管理页标注展示。 */
+export type EngineAccountList = AccountList & {
+  quotas?: Record<string, AvailQuota | null>;
+  unknownLogin?: ReadonlySet<string>;
+};
+type Lists = ReturnType<typeof accountLists>;
+type NativeEngine = Exclude<EngineId, 'claude'>;
+
+/** 只有从未指定账号时才取 active。失效的绑定必须由用户显式改绑。 */
+export function selectedAccount(data: EngineAccountList | null, id?: string | null, missing = false) {
+  if (missing) return undefined;
+  const entry = data?.list.find(a => id == null ? a.active : a.id === id);
+  return entry && !entry.disabled && entry.loggedIn ? entry : undefined;
+}
+
+function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data?: Lists[NativeEngine]): EngineAccountList | null {
+  if (!data || !snapshot) return null;
+  const { list } = data;
+  const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
   for (const a of list) {
     const q = 'quota' in a ? a.quota : null;
     quotas[a.id] = !q ? null : engine === 'agy' ? agyWindows(q as AgyQuota) : codexWindows(q as CodexQuota);
@@ -30,62 +88,93 @@ async function loadEngineAccounts(engine: Exclude<EngineId, 'claude'>): Promise<
     })),
     login: null,
     quotas,
+    unknownLogin: new Set(snapshot.rows.filter(row => row.family === engine && row.login.status === 'unknown').map(row => row.id)),
   };
 }
 
-export function useEngineAccounts(engine: EngineId | null, version = 0) {
-  const [data, setData] = useState<{ engine: EngineId; accounts: EngineAccountList }>();
-  const [tick, setTick] = useState(0);
-  const refresh = useCallback(() => setTick((n) => n + 1), []);
-  useEffect(() => {
-    if (!engine || engine === 'claude') return;
-    let alive = true;
-    loadEngineAccounts(engine).then((accounts) => {
-      if (alive) setData({ engine, accounts });
-    }).catch(() => { if (alive) setData(undefined); });
-    return () => { alive = false; };
-  }, [engine, version, tick]);
-  return { accounts: data?.engine === engine ? data.accounts : null, refresh };
+function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList {
+  const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
+  const linked = new Map(lists.codebuddy.list.map(a => [a.id, a]));
+  const unknownLogin = new Set<string>();
+  for (const row of snapshot.rows) {
+    if (row.family !== 'claude') continue;
+    if (row.login.status === 'unknown') unknownLogin.add(row.id);
+    if (row.login.status !== 'loggedIn') continue;
+    if (row.codebuddy) {
+      const cb = linked.get(row.codebuddy.accountId);
+      const brief = creditBriefWindow(cb?.credits);
+      const windows = codebuddyWindows(cb?.quota ?? []);
+      if (brief) windows.unshift(brief);
+      quotas[row.id] = windows.length ? windows : null;
+    } else if (row.quota.status === 'ok') {
+      const value = row.quota.value;
+      if (value.kind === 'claude') quotas[row.id] = value.info;
+      else {
+        const windows = kiroWindows(value.info);
+        quotas[row.id] = windows.length ? windows : null;
+      }
+    }
+  }
+  return { ...lists.claude, quotas, unknownLogin };
 }
 
 export type EngineAccountLists = Partial<Record<EngineId, EngineAccountList | null>>;
 
-export function useEngineAccountLists(engine: EngineId, version: number, claude: AccountList | null, sessions: SessionSummary[], pins: SessionSummary[]) {
-  const needed = useMemo(() => {
-    const ids = new Set<EngineId>([engine]);
-    for (const rows of [sessions, pins]) {
-      for (const s of rows) ids.add(s.engine ?? s.config?.engine ?? 'claude');
-    }
-    return ids;
-  }, [engine, sessions, pins]);
-  const agy = useEngineAccounts(needed.has('agy') ? 'agy' : null, version);
-  const codex = useEngineAccounts(needed.has('codex') ? 'codex' : null, version);
-  const pi = useEngineAccounts(needed.has('pi') ? 'pi' : null, version);
-  const engineAccounts = useMemo<EngineAccountLists>(() => ({
-    claude, agy: agy.accounts, codex: codex.accounts, pi: pi.accounts,
-  }), [claude, agy.accounts, codex.accounts, pi.accounts]);
-  const refreshByEngine = useMemo(() => ({
-    agy: agy.refresh, codex: codex.refresh, pi: pi.refresh,
-  }), [agy.refresh, codex.refresh, pi.refresh]);
-  return { engineAccounts, refreshByEngine };
+export function useEngineAccountLists(snapshot: AccountSnapshot | null): EngineAccountLists {
+  const lists = snapshot ? accountLists(snapshot) : null;
+  // accountLists 按族保留引用；Claude 额外依赖关联 CodeBuddy 行的积分和观测窗口。
+  const claude = useMemo(() => snapshot && lists ? claudeList(snapshot, lists) : null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lists?.claude, lists?.codebuddy]);
+  const agy = useMemo(() => engineList('agy', snapshot, lists?.agy), [lists?.agy]);
+  const codex = useMemo(() => engineList('codex', snapshot, lists?.codex), [lists?.codex]);
+  const pi = useMemo(() => engineList('pi', snapshot, lists?.pi), [lists?.pi]);
+  return useMemo(() => ({ claude, agy, codex, pi }), [claude, agy, codex, pi]);
 }
 
-export function useEngineData(engine: EngineId, account: string | null, version: number) {
-  const [data, setData] = useState<{ account?: string; engines: EngineInfo[] }>();
-  const seq = useRef(0);
-  const modelAccount = account ?? undefined;
-  const load = useCallback(async (force: boolean) => {
-    const request = ++seq.current;
-    const engines = await api.engines(modelAccount, force);
-    if (seq.current === request) setData({ account: modelAccount, engines });
-  }, [modelAccount]);
-  useEffect(() => {
-    if (engine === 'claude') return;
-    void load(false).catch(() => {});
-    return () => { seq.current++; };
-  }, [engine, load, version]);
-  const refresh = useCallback(() => load(true), [load]);
-  const info = data?.engines.find((e) => e.id === engine);
-  const models = useMemo(() => engineModels(data?.account === modelAccount ? info : undefined), [data, modelAccount, info]);
-  return { models, caps: info?.caps, refresh };
+/** 选中账号只切换视图。打开菜单传 false，只有明确刷新才要求引擎重新探测。 */
+export function useEngineData(engine: EngineId, account: string | null, modelKey: string, identity?: unknown) {
+  const target = `${engine}:${account ?? ''}`;
+  const [lists, setLists] = useState(() => new Map<string, { modelKey: string; info: EngineInfo }>());
+  const pending = useRef<{ target: string; modelKey: string; force: boolean; request: Promise<void> }>();
+  const identityRef = useRef(identity);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'failed'>('idle');
+  useLayoutEffect(() => {
+    const identityChanged = identityRef.current !== identity;
+    identityRef.current = identity;
+    setStatus('idle');
+    if (!account || identityChanged) setLists(prev => prev.size ? new Map() : prev);
+    return () => { pending.current = undefined; };
+  }, [account, target, modelKey, identity]);
+  const cached = lists.get(target);
+  const info = cached?.modelKey === modelKey ? cached.info : undefined;
+  const refresh = useCallback(async (force = true) => {
+    if (!account || engine === 'claude' || (!force && info)) return;
+    const prev = pending.current;
+    if (prev?.target === target && prev.modelKey === modelKey && (!force || prev.force)) return prev.request;
+    setStatus('loading');
+    const request = api.engineModels(engine, account, force).then(next => {
+      if (pending.current?.request !== request) return;
+      if (!next || !Array.isArray(next.models)) {
+        setStatus('failed');
+        return;
+      }
+      setStatus('idle');
+      setLists(current => {
+        const updated = new Map(current);
+        updated.delete(target);
+        updated.set(target, { modelKey, info: next });
+        if (updated.size > 16) updated.delete(updated.keys().next().value!);
+        return updated;
+      });
+    }).catch(() => {
+      if (pending.current?.request === request) setStatus('failed');
+    }).finally(() => {
+      if (pending.current?.request === request) pending.current = undefined;
+    });
+    pending.current = { target, modelKey, force, request };
+    return request;
+  }, [account, engine, target, modelKey, info]);
+  const models = useMemo(() => engineModels(info, engine), [info, engine]);
+  return { models, caps: info?.caps, refresh, loading: status === 'loading', error: status === 'failed' };
 }

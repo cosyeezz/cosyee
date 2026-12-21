@@ -146,6 +146,34 @@ describe('纯函数', () => {
       .toEqual({ model: 'deepseek-v3.2', effort: 'low', permissionMode: 'plan', ultracode: true });
     expect(configForAccount(cfg, undefined, { list: subList, map: null })).toBe(cfg);
   });
+
+  it('动态 Pi：模型可用性区分空表与未加载，回落取 model.defaultEffort，空 efforts 用 none', () => {
+    const piList: CliModel[] = [
+      { value: 'p/a', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' },
+      { value: 'p/b', displayName: 'B', efforts: [] },
+    ];
+    expect(modelAvailable('p/a', { list: [], map: null }, 'pi')).toBe(false);
+    expect(modelAvailable('p/a', { list: undefined, map: null }, 'pi')).toBeNull();
+    expect(modelAvailable('p/gone', { list: piList, map: null }, 'pi')).toBe(false);
+    expect(modelAvailable('p/a', { list: piList, map: null }, 'pi')).toBe(true);
+
+    const gone: SessionConfig = { model: 'p/gone', effort: 'medium' };
+    expect(fitConfigToModels(gone, { list: piList, map: null }, null, 'pi')).toEqual({ model: 'p/a', effort: 'high' });
+    expect(fitConfigToModels(gone, { list: [], map: null }, null, 'pi')).toBe(gone);
+    expect(fitConfigToModels(gone, { list: piList, map: null }, { model: 'p/a', effort: 'medium' }, 'pi'))
+      .toEqual({ model: 'p/a', effort: 'high' });
+    expect(fitConfigToModels(gone, { list: piList, map: null }, { model: 'p/a', effort: 'low' }, 'pi'))
+      .toEqual({ model: 'p/a', effort: 'low' });
+    expect(fitConfigToModels(gone, { list: [piList[1]!], map: null }, null, 'pi'))
+      .toEqual({ model: 'p/b', effort: 'none' });
+    expect(configForAccount(
+      { model: 'x', effort: 'low' },
+      { model: 'p/a', effort: 'high' },
+      { list: piList, map: null },
+      null,
+      'pi',
+    )).toEqual({ model: 'p/a', effort: 'high' });
+  });
 });
 
 describe('useDraftModelMemory', () => {
@@ -229,5 +257,99 @@ describe('useDraftModelMemory', () => {
     expect(h.config().model).toBe('sonnet');
     h.rerender({ ...base, account: 'cb000001', map: cbMap, list: null, epoch: 1 });
     expect(h.config()).toEqual({ model: 'deepseek-v3.2', effort: 'low' });
+  });
+
+  it('Pi 动态列表：缺失/空清空等待，恢复记忆与默认档；刷新保留有效值、移除回落', () => {
+    const a: CliModel = { value: 'pa', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' };
+    const b: CliModel = { value: 'pb', displayName: 'B', efforts: ['none', 'high'], defaultEffort: 'none' };
+    const basePi: Props = { ...base, engine: 'pi', account: 'default', memory: {}, list: undefined, fallback: null };
+    const h = mount({ model: 'old', effort: 'medium' }, basePi);
+    expect(h.config()).toMatchObject({ engine: 'pi', model: '', effort: 'medium' });
+    h.rerender({ ...basePi, list: [a, b] });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pa', effort: 'high' });
+
+    // 同 key 刷新（乱序）保留已选有效模型与强度
+    h.set({ engine: 'pi', model: 'pb', effort: 'none' });
+    h.rerender({ ...basePi, list: [b, a] });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'none' });
+
+    // 强度被移除：落回模型 defaultEffort
+    const bChanged: CliModel = { value: 'pb', displayName: 'B', efforts: ['high'], defaultEffort: 'high' };
+    h.rerender({ ...basePi, list: [bChanged, a] });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'high' });
+
+    // 模型被移除：优先全局 defaults 里仍可用的模型，强度按新模型拟合
+    h.rerender({ ...basePi, list: [a], fallback: { model: 'pa', effort: 'low' } });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pa', effort: 'low' });
+
+    // 新建会话 / 恢复：记忆里的动态强度值原样保留；空列表后恢复
+    const bCustom: CliModel = { value: 'pb', displayName: 'B', efforts: ['high', 'custom'], defaultEffort: 'high' };
+    h.rerender({
+      ...basePi, list: [a, bCustom], epoch: 1,
+      memory: { 'pi:default': { model: 'pb', effort: 'custom' } },
+    });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'custom' });
+    h.rerender({ ...basePi, list: [], epoch: 1, memory: { 'pi:default': { model: 'pb', effort: 'custom' } } });
+    expect(h.config().model).toBe('');
+    h.rerender({ ...basePi, list: [a, bCustom], epoch: 1, memory: { 'pi:default': { model: 'pb', effort: 'custom' } } });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'custom' });
+  });
+
+  it('Pi 重开 / 换号无记忆时保留仍有效的模型与强度，无效才回落；有记忆则选回记忆', () => {
+    const a: CliModel = { value: 'pa', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' };
+    const b: CliModel = { value: 'pb', displayName: 'B', efforts: ['high', 'low'], defaultEffort: 'low' };
+    const h = mount(
+      { engine: 'pi', model: 'pb', effort: 'high' },
+      { ...base, engine: 'pi', account: 'default', memory: {}, list: [a, b], map: null },
+    );
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'high' });
+    h.rerender({ ...base, engine: 'pi', account: 'other', memory: {}, list: [b, a], map: null });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'high' });
+    h.rerender({ ...base, engine: 'pi', account: 'empty', memory: {}, list: [a], map: null });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pa', effort: 'high' });
+    h.rerender({
+      ...base, engine: 'pi', account: 'saved', list: [b, a], map: null,
+      memory: { 'pi:saved': { model: 'pb', effort: 'low' } },
+    });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'low' });
+    // 切号等待模型列表的空档先清空，列表到达且无记忆时恢复仍有效的旧选择
+    h.rerender({ ...base, engine: 'pi', account: 'reopen', list: undefined, map: null, memory: {} });
+    expect(h.config().model).toBe('');
+    h.rerender({ ...base, engine: 'pi', account: 'reopen', list: [b, a], map: null, memory: {} });
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'low' });
+  });
+
+  it('Pi 无可用档位（efforts=[]）时强度用 none；移除强度保留仍支持的旧值，否则落回新模型默认/最近档', () => {
+    const plain: CliModel = { value: 'plain', displayName: 'Plain', efforts: [] };
+    const h = mount(
+      { model: 'old', effort: 'medium' },
+      { ...base, engine: 'pi', account: 'default', memory: { 'pi:default': { model: 'plain', effort: 'medium' } }, list: [plain], fallback: null },
+    );
+    expect(h.config()).toMatchObject({ engine: 'pi', model: 'plain', effort: 'none' });
+
+    const a: CliModel = { value: 'a', displayName: 'A', efforts: ['high', 'low'], defaultEffort: 'low' };
+    const b: CliModel = { value: 'b', displayName: 'B', efforts: ['high'], defaultEffort: 'high' };
+    const h2 = mount({ model: 'b', effort: 'high' }, { ...base, engine: 'pi', account: 'default', memory: {}, list: [b], map: null });
+    expect(h2.config()).toMatchObject({ engine: 'pi', model: 'b', effort: 'high' });
+    h2.rerender({ ...base, engine: 'pi', account: 'default', memory: {}, list: [a], map: null });
+    expect(h2.config()).toMatchObject({ engine: 'pi', model: 'a', effort: 'high' });
+    h2.set({ engine: 'pi', model: 'a', effort: 'low' });
+    h2.rerender({
+      ...base, engine: 'pi', account: 'default', memory: {},
+      list: [{ ...a, efforts: ['high'], defaultEffort: 'low' }], map: null,
+    });
+    expect(h2.config()).toMatchObject({ engine: 'pi', model: 'a', effort: 'high' });
+  });
+
+  it('非 Pi（Agy）刷新行为保持旧逻辑', () => {
+    const a: CliModel = { value: 'a', displayName: 'A', efforts: ['low'] };
+    const b: CliModel = { value: 'b', displayName: 'B', efforts: ['high'] };
+    const h = mount(
+      { model: 'b', effort: 'high' },
+      { ...base, engine: 'agy', account: 'default', memory: {}, list: [b], map: null },
+    );
+    expect(h.config()).toMatchObject({ engine: 'agy', model: 'b', effort: 'high' });
+    h.rerender({ ...base, engine: 'agy', account: 'default', memory: {}, list: [a], map: null });
+    expect(h.config()).toMatchObject({ engine: 'agy', model: 'a', effort: 'low' });
   });
 });

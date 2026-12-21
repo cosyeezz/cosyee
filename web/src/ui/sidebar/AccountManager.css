@@ -39,6 +39,11 @@
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .cz-am-nav__item:hover { background: var(--bg-hover); color: var(--text); }
+.cz-am-nav__item:is(:active, .is-pending)::after {
+  content: ''; position: absolute; inset-inline: var(--sp-2); bottom: 2px; height: 2px;
+  background: var(--text); border-radius: var(--r-xs); pointer-events: none;
+}
+.cz-am-main[aria-busy="true"] { pointer-events: none; }
 .cz-am-nav__item.is-on { background: var(--am-on); color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--am-edge), var(--mat-hi); }
 .cz-am-nav__name { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-am-nav__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--danger); }
@@ -49,13 +54,20 @@
 .cz-am-main__head { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 6px 10px 10px; }
 .cz-am-main__title { display: inline-flex; align-items: center; gap: 7px; margin: 0; font-size: var(--fs-md); font-weight: 600; white-space: nowrap; }
 .cz-am-main__count { min-width: 0; color: var(--text-3); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.cz-am-tip { flex: none; display: inline-grid; color: var(--text-3); cursor: help; border-radius: var(--r-xs); }
+.cz-am-tip { flex: none; display: inline-grid; place-items: center; width: var(--ctl-sm); height: var(--ctl-sm); color: var(--text-3); cursor: help; border-radius: var(--r-xs); }
 .cz-am-tip:hover { color: var(--text-2); }
 .cz-am-empty { padding: 6px 10px; color: var(--text-3); font-size: var(--fs-xs); }
 .cz-am-main > .cz-acct-mgr__note { flex: none; margin: 6px 6px 0 10px; }
 .cz-am-engines { flex: none; display: flex; flex-direction: column; gap: 2px; margin: 0 6px 8px 10px; }
 .cz-am-engines > .cz-acct-mgr__note { margin-top: 0; }
 .cz-am-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 2px; padding-bottom: 8px; }
+
+/* 展示组 / 已移除账号的独立对话框 */
+.cz-am-tool { display: flex; align-items: center; gap: var(--sp-2); margin-block: var(--sp-2); }
+.cz-am-tool > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.cz-am-tool > button { flex: none; }
+.cz-am-engines > button { align-self: flex-start; }
+.cz-am-menu .cz-am-menu__hint { max-width: 15em; overflow: hidden; text-overflow: ellipsis; }
 
 /* API 类型分组 */
 .cz-am-grp { display: flex; flex-direction: column; gap: 2px; }
@@ -67,6 +79,14 @@
 
 /* ───── 按钮（组件库 Button / IconButton，这里只补状态） ───── */
 .cz-am-head-acts { flex: none; margin-left: auto; display: flex; align-items: center; gap: 6px; }
+/* 玻璃面板上的操作文字用不透明底色，避免和下层内容混色。 */
+.cz-am-head-acts > .ui-btn, .cz-am-problem > .cz-am-fix {
+  color: var(--text);
+  background: color-mix(in srgb, var(--bg-menu) 96%, var(--text));
+}
+.cz-am-head-acts > .ui-btn--ghost { background: var(--bg-menu); }
+.cz-am-head-acts > .ui-btn:hover, .cz-am-problem > .cz-am-fix:hover { background: var(--bg-hover); }
+.cz-am .cz-acct-mgr__btn { min-height: var(--ctl-sm); }
 :is(.cz-am-eye, .cz-am-more) { flex: none; color: var(--text-3); }
 .cz-am-more.is-on { background: var(--bg-hover); color: var(--text); }
 .cz-am-eye.is-on { color: var(--text); }
@@ -75,6 +95,15 @@
 
 /* ───── 账号行：两行 + 右侧大号剩余 + 眼睛 / ⋯ ───── */
 .cz-am-row { position: relative; flex: none; border-radius: var(--r-md); transition: background-color var(--dur-fast) var(--ease); }
+/* Codex 长列表保留全部可聚焦节点，屏外跳过布局；首次按整行（含内边距）预留，测量后复用实际高度。 */
+#cz-am-panel-codex .cz-am-row {
+  box-sizing: border-box;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 49px;
+}
+#cz-am-panel-codex .cz-am-row.is-open { contain-intrinsic-block-size: auto 119px; }
+#cz-am-panel-codex .cz-am-row.is-open[data-quota="none"] { contain-intrinsic-block-size: auto 96px; }
+#cz-am-panel-codex .cz-am-row.is-open.is-off { contain-intrinsic-block-size: auto 82px; }
 .cz-am-row:hover { background: color-mix(in srgb, var(--bg-hover) 55%, transparent); }
 .cz-am-row.is-open { background: color-mix(in srgb, var(--bg-hover) 45%, transparent); }
 .cz-am-row.is-active { background: color-mix(in srgb, var(--accent) 7%, transparent); }
@@ -121,12 +150,11 @@
 /* 大号剩余百分比 / 金额 */
 .cz-am-pct { flex: none; width: 52px; text-align: right; font-size: var(--fs-xl); font-weight: 600; letter-spacing: -.02em; line-height: 1; font-variant-numeric: tabular-nums; color: var(--text); }
 .cz-am-pct small { margin-left: 1px; font-size: var(--fs-2xs); letter-spacing: 0; font-weight: 500; color: var(--text-3); }
-.cz-am-pct[data-tone="warn"] { color: var(--warn); }
+.cz-am-pct[data-tone="warn"] { color: var(--acct-warn-text, var(--warn)); }
 .cz-am-pct[data-tone="danger"] { color: var(--danger); }
 .cz-am-pct.is-fail { color: var(--text-3); font-weight: 500; }
 .cz-am-pct.is-money { width: auto; min-width: 52px; font-size: var(--fs-lg); letter-spacing: -.01em; }
 .cz-am-skel { display: inline-block; width: 34px; height: 14px; border-radius: var(--r-pill); background: var(--qb-track); }
-:root[data-theme="light"] .cz-am-pct[data-tone="warn"] { color: color-mix(in srgb, var(--warn) 72%, var(--text)); }
 
 .cz-am-actions { flex: none; display: flex; align-items: center; gap: 2px; }
 
@@ -167,6 +195,17 @@
   .cz-am-main { flex: 1; min-height: 0; padding: 0; border-left: 0; border-top: 1px solid var(--border); }
   .cz-am-main__head { padding: 8px 4px 8px 8px; }
   .cz-am-main__count { display: none; }
+  .cz-am-main__head { flex-wrap: wrap; gap: var(--sp-1); }
+  .cz-am-head-acts { flex-wrap: wrap; max-width: 100%; }
+  .cz-am-row__top { flex-wrap: wrap; }
+  .cz-am-row__top > .ui-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .cz-am-row__line2 > .cz-am-bar + .cz-am-sub { flex-basis: calc(45% + var(--sp-2)); }
+  .cz-am-row__line2 .cz-am-sub:has(.cz-am-flag) { flex-basis: auto; flex-wrap: wrap; white-space: normal; overflow-wrap: anywhere; }
+  .cz-am-problem { flex-wrap: wrap; }
+  .cz-am-row__head { gap: 2px; padding: 6px 4px; }
+  .cz-am-head-acts > button, .cz-am-tool > button, .cz-am-actions > button,
+  .cz-am .cz-acct-mgr__btn, .cz-am .cz-acct-mgr__x { min-height: var(--ctl-md); }
+  .cz-am .cz-acct-mgr__x { min-width: var(--ctl-md); }
 }
 
 :root[data-motion="reduce"] .cz-am-bar.is-loading,

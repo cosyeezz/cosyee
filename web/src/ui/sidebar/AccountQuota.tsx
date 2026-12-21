@@ -39,7 +39,8 @@ const WINDOW_SHORT: Record<string, string> = { '5h': '5h', weekly: '本周' };
 
 /** Claude 订阅的各条限制 */
 export function claudeWindows(info: UsageInfo): QuotaWindow[] {
-  return (info.limits ?? []).map((l, i) => ({
+  if (!Array.isArray(info.limits)) return [];
+  return info.limits.map((l, i) => ({
     key: `${l.kind}:${l.model ?? ''}:${i}`,
     label: l.kind === 'session' ? '5h' : limitShortTitle(l),
     percent: l.percent,
@@ -209,9 +210,15 @@ export function codexWindows(q: CodexQuota): QuotaWindow[] {
 
 const fmtNum = (n: number) => (Number.isInteger(n) ? String(n) : String(Number(n.toFixed(1))));
 
-/** Kiro 的月度额度 */
+/** 成功读取余额不代表有可计算的月度窗口，尤其是 limit = 0。 */
+export function kiroWindows(info: KiroBalance): QuotaWindow[] {
+  return Number.isFinite(info.used) && info.used >= 0 && Number.isFinite(info.limit) && info.limit > 0
+    ? [kiroWindow(info)] : [];
+}
+
+/** 将已确认有窗口的 Kiro 月度额度转换为单条进度。 */
 export function kiroWindow(info: KiroBalance): QuotaWindow {
-  const percent = info.limit > 0 ? Math.min(100, Math.round((info.used / info.limit) * 100)) : 0;
+  const percent = Math.min(100, Math.round((info.used / info.limit) * 100));
   return {
     key: 'kiro',
     label: '本月',
@@ -249,9 +256,15 @@ export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
   return best;
 }
 
+// 到点不代表额度已恢复。逐窗口判断，其他窗口仍展示原本的倒计时。
+function windowTime(w: QuotaWindow, now = Date.now()) {
+  if (w.resetsAt != null && w.resetsAt <= now) return '重置待确认';
+  return w.resetText ?? resetShort(w.resetsAt, now);
+}
+
 /** 读屏用的完整说明：「Claude · GPT 5h 剩余 37% · 1小时30分后重置」 */
 export function windowTip(w: QuotaWindow, now?: number): string {
-  const r = resetShort(w.resetsAt, now);
+  const r = windowTime(w, now);
   return `${w.group ? `${w.group} ` : ''}${w.label} ${w.tip ?? (w.value ? `已用 ${w.value}` : `剩余 ${remainingOf(w)}%`)}${r ? ` · ${r}` : ''}`;
 }
 
@@ -274,7 +287,7 @@ function Bar({ percent, label, text }: { percent: number; label: string; text?: 
 
 /** 一条窗口：进度条和数字都按剩余显示（和额度看板同一口径），数字前写明「剩余」；Kiro 这类给了用量值的写「已用 x / y」 */
 function Line({ w, now }: { w: QuotaWindow; now?: number }) {
-  const reset = w.resetText ?? resetShort(w.resetsAt, now);
+  const reset = windowTime(w, now);
   const left = remainingOf(w);
   return (
     <span className={`cz-acctq__line is-${w.severity}${w.value ? ' is-value' : ''}`}>
@@ -352,7 +365,7 @@ export function CodexQuotaView({ quota, now }: { quota: CodexQuota; now?: number
  * - 底部一行「剩余 x 积分 ≈ ¥y · x 分钟前更新」；两者都没有时显示「暂无积分信息」。
  */
 export function CodeBuddyQuotaView({ quota, credits, now }: { quota: readonly CodeBuddyQuotaObserved[] | undefined; credits?: CodeBuddyCredits; now?: number }) {
-  const ws = [...creditWindows(credits, now), ...codebuddyWindows(quota ?? [], now)];
+  const ws = [...creditWindows(credits, now), ...codebuddyWindows(quota ?? [], -Infinity)];
   if (!ws.length && !credits) return <span className="cz-acctq__hint">暂无积分信息</span>;
   const observedAt = Math.max(0, ...(quota ?? []).map((x) => x.at));
   const at = credits?.at || observedAt;
@@ -434,5 +447,6 @@ export function DshQuotaView({ a, now }: { a: DshAccountEntry; now?: number }) {
 export function KiroQuotaView({ state, now }: { state: KiroBalanceState; now?: number }) {
   if (state.status === 'loading') return <LinesSkeleton />;
   if (state.status !== 'ok') return <span className="cz-acctq__hint">额度读取失败</span>;
-  return <QuotaLines windows={[kiroWindow(state.info)]} now={now} />;
+  const windows = kiroWindows(state.info);
+  return windows.length ? <QuotaLines windows={windows} now={now} /> : <span className="cz-acctq__hint">暂无额度信息</span>;
 }

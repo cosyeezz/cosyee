@@ -1,26 +1,110 @@
 // 账号下的模型 / 思考程度下拉的共用逻辑：切换执行账号框与「交给新会话」框都按账号取可选模型。
 // 默认值取该账号最后一次用的配置 → 全局默认 → 第一项（见 SwitchAccountDialog 的 defaultModelConfig）。
-import { EFFORTS, clampEffort, effortsFor, menuModelLabel, menuModels, type Effort } from '@cosyee/shared';
+import {
+  EFFORTS,
+  clampEffort,
+  effortsFor,
+  findModel,
+  fitEffortForModel,
+  hasModelMapping,
+  menuModelLabel,
+  menuModels,
+  modelEffortOptions,
+  normalizeEffortId,
+  normalizeEffortList,
+  type Effort,
+  type ModelEffortOption,
+  type SessionConfig,
+} from '@cosyee/shared';
 import type { ModelSource } from '../../app/useDraftModelMemory';
 
 /** 还没读到模型列表（或没有该账号的来源）时按内置模型表 */
 export const NO_MODEL_SOURCE: ModelSource = { list: null, map: null };
 
-/** 模型下拉的选项：该账号可选模型（主要 + 更多）；当前选中的不在其中时补在最前面 */
-export function modelOptionList(src: ModelSource, model: string | null): { id: string; label: string }[] {
-  const mm = menuModels(src.list, src.map);
-  const all = [...mm.primary, ...mm.more].map((o) => ({ id: o.id, label: o.label }));
-  return model && !all.some((o) => o.id === model) ? [{ id: model, label: menuModelLabel(model, src.list, src.map) }, ...all] : all;
+export interface ModelSelectOption {
+  id: string;
+  label: string;
+  description?: string;
+  disabled?: boolean;
 }
 
-/** 思考程度下拉的选项：所选模型支持的档位 */
-export function effortOptionList(model: string, src: ModelSource) {
+export type EffortSelectOption = ModelEffortOption;
+
+type Engine = SessionConfig['engine'];
+const piEngine = (engine?: Engine) => engine === 'pi';
+
+/**
+ * 模型下拉的选项：该账号可选模型（主要 + 更多）；当前选中的不在其中时补在最前面。
+ * 非 Claude 不回退内置 Claude 模型表；已加载空表就是没有选项；列表缺失/未加载时返回空（由调用方显示加载态）。
+ */
+export function modelOptionList(src: ModelSource, model: string | null, engine?: Engine): ModelSelectOption[] {
+  if (piEngine(engine)) {
+    if (!Array.isArray(src.list)) return [];
+    const all = src.list.map((m) => {
+      const out: ModelSelectOption = { id: m.value, label: m.displayName || m.value };
+      if (m.description) out.description = m.description;
+      return out;
+    });
+    if (model && !all.some((o) => o.id === model)) {
+      if (!all.length) return all;
+      const label = `${menuModelLabel(model, src.list, src.map) || model}（不可用）`;
+      return [{ id: model, label }, ...all];
+    }
+    return all;
+  }
+  if (Array.isArray(src.list) && src.list.length === 0 && !hasModelMapping(src.map)) return [];
+  const mm = menuModels(src.list, src.map);
+  const all: ModelSelectOption[] = [...mm.primary, ...mm.more].map((o) => ({ id: o.id, label: o.label, ...(o.note ? { description: o.note } : {}) }));
+  if (model && !all.some((o) => o.id === model)) {
+    return [{ id: model, label: menuModelLabel(model, src.list, src.map) }, ...all];
+  }
+  return all;
+}
+
+function claudeEffortOptions(model: string, src: ModelSource): EffortSelectOption[] {
   const levels = effortsFor(model, src.list);
   const all = levels ?? EFFORTS.map((e) => e.id);
-  return EFFORTS.filter((e) => all.includes(e.id));
+  const matched = Array.isArray(src.list) ? findModel(model, src.list) : undefined;
+  const options: EffortSelectOption[] = EFFORTS.filter((e) => all.includes(e.id)).map((e) => {
+    const desc = matched?.effortDescriptions?.[e.id]?.trim();
+    const out: EffortSelectOption = { id: e.id, label: desc || e.label };
+    if (e.badge) out.badge = e.badge;
+    if (e.info) out.info = e.info;
+    if (desc) out.description = desc;
+    return out;
+  });
+  const known = new Set(options.map((o) => o.id));
+  for (const id of normalizeEffortList(matched?.unsupportedEfforts) ?? []) {
+    if (known.has(id)) continue;
+    known.add(id);
+    const builtin = EFFORTS.find((e) => e.id === id);
+    const desc = matched?.effortDescriptions?.[id]?.trim();
+    options.push({
+      id,
+      label: desc || builtin?.label || id,
+      description: desc,
+      disabled: true,
+      reason: desc ?? '当前引擎暂不支持此档位',
+    });
+  }
+  return options;
 }
 
-/** 换模型后思考程度收敛到新模型支持的档位 */
-export function clampEffortFor(effort: Effort, model: string, src: ModelSource): Effort {
+/** 思考程度下拉的选项：所选模型支持的档位（非 Claude 按服务端返回顺序与描述，含禁用未支持项） */
+export function effortOptionList(model: string, src: ModelSource, engine?: Engine): EffortSelectOption[] {
+  if (piEngine(engine)) {
+    if (!Array.isArray(src.list)) return [];
+    const m = src.list.find((x) => x.value === model);
+    return m ? modelEffortOptions(m) : [];
+  }
+  return claudeEffortOptions(model, src);
+}
+
+/** 换模型后思考程度收敛到新模型支持的档位（非 Claude 只使用模型元数据，不伪造支持） */
+export function clampEffortFor(effort: Effort, model: string, src: ModelSource, engine?: Engine): Effort {
+  if (piEngine(engine)) {
+    const m = src.list?.find((x) => x.value === model);
+    return (m ? fitEffortForModel(effort, m, undefined, 'none') : normalizeEffortId(effort)) as Effort;
+  }
   return clampEffort(effort, effortsFor(model, src.list));
 }

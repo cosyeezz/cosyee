@@ -134,6 +134,8 @@ describe('Codex accountParts & AccountQuota', () => {
   });
 });
 
+import { menuFetch } from './accountMenuFixture';
+
 describe('AccountMenu & AccountManager · Codex 分组', () => {
   let calls: { method: string; url: string; body: unknown }[];
   let routes: Record<string, (body: unknown) => { status?: number; body: unknown }>;
@@ -165,13 +167,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
       'POST /api/codex-accounts/switch': () => ({ body: { ok: true } }),
       'POST /api/codex-accounts/dedupe': () => ({ body: { removed: 1, skipped: 0 } }),
     };
-    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-      const method = init?.method ?? 'GET';
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ method, url, body });
-      const r = (routes[`${method} ${url}`] ?? routes[routeKey(`${method} ${url}`)])?.(body) ?? { status: 404, body: { error: 'not found' } };
-      return new Response(JSON.stringify(r.body), { status: r.status ?? 200 });
-    }));
+    vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
   });
 
   it('弹层只读展示 Codex 分组（没登录的标「需要登录」）；管理面板支持切换、去重与打开登录弹窗', async () => {
@@ -195,6 +191,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     expect(sec).toBeTruthy();
     expect(sec.textContent).toContain('工作 Codex');
     expect(sec.textContent).toContain('已登出');
+    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
 
     // 切换工作 Codex
     await rowAct(managerRowOf('Codex', '工作 Codex')!, '切换');
@@ -206,5 +203,6 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     const dlg = document.querySelector<HTMLElement>('[role="dialog"][aria-label="添加 Codex 账号"]')!;
     expect(dlg).toBeTruthy();
     expect(dlg.querySelector('[data-method="deviceAuth"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(calls.filter(c => c.url === '/api/accounts/current-login?family=codex')).toHaveLength(1);
   });
 });

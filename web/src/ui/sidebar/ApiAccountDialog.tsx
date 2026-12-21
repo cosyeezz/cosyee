@@ -48,7 +48,7 @@ export interface ApiAccountDialogProps {
   enter?: boolean;
 }
 
-const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+// 不把上游地址、凭据或原始错误带进通用提示。
 
 export { useScrollEdges };
 
@@ -59,7 +59,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
   const init = useMemo(() => ({
     label: edit?.label ?? '',
     tag: edit?.tag ?? '',
-    baseUrl: edit?.api.baseUrl ?? '',
+    baseUrl: '',
     authType: (edit?.api.authType ?? 'apiKey') as ApiAuthType,
     modelsJson: JSON.stringify(edit?.api.models ?? {}),
   }), [edit]);
@@ -91,22 +91,30 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
     || authType !== init.authType
     || JSON.stringify(models) !== init.modelsJson;
 
-  const canSave = !busy && (!!edit || !!apiKey.trim());
+  // 已存密钥不能被发往新地址；编辑时两个字段都留空才沿用原配置。
+  const address = baseUrl.trim();
+  const needsKey = !edit || !!address;
+  const canSave = !busy && (!!edit || !!address) && (!needsKey || !!apiKey.trim());
 
   const fetchModels = async () => {
+    if (fetching) return;
+    if ((!edit && !address) || (needsKey && !apiKey.trim())) {
+      setFetchHint({ text: !address ? '请填写 Base URL。' : '请为新地址填写 API Key。', error: true });
+      return;
+    }
     setFetching(true);
     setFetchHint(null);
     try {
       const r = await api.apiModelList({
         id: edit?.id,
-        baseUrl: baseUrl.trim(),
+        ...(address ? { baseUrl: address } : {}),
         apiKey: apiKey.trim() || undefined,
         authType,
       });
       setModelOptions(r.models);
-      setFetchHint({ text: `从 ${r.url} 拉到 ${r.models.length} 个模型。`, error: false });
-    } catch (e) {
-      setFetchHint({ text: msg(e), error: true });
+      setFetchHint({ text: `拉到 ${r.models.length} 个模型。`, error: false });
+    } catch {
+      setFetchHint({ text: '无法获取模型，请检查地址和密钥。', error: true });
     } finally {
       setFetching(false);
     }
@@ -120,7 +128,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
       const r = await api.saveApiAccount({
         id: edit?.id,
         label: label.trim(),
-        baseUrl: baseUrl.trim(),
+        ...(address ? { baseUrl: address } : {}),
         apiKey: apiKey.trim() || undefined,
         authType,
         // 映射表是这个对话框里的唯一来源：一项都没填就显式清掉原来的映射
@@ -130,8 +138,8 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
       onDone(r.id);
       if (edit) dialogRef.current?.leave();
       else setAdded(r.id);
-    } catch (e) {
-      setError(msg(e));
+    } catch {
+      setError('保存失败，请检查地址和密钥后重试。');
     } finally {
       setBusy(false);
     }
@@ -180,7 +188,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
                 onKeyDown={onEnter}
               />
             </Field>
-            <Field label="Base URL（留空 = 官方地址）">
+            <Field label={edit ? 'Base URL（留空不修改）' : 'Base URL（必填）'}>
               <TextField
                 value={baseUrl}
                 maxLength={500}
@@ -197,7 +205,7 @@ export function ApiAccountDialog({ edit, tagOptions, onClose, onDone, onSwitch, 
                 type="password"
                 value={apiKey}
                 maxLength={1000}
-                placeholder={edit ? `留空则不修改${edit.api.keyHint ? `（当前 …${edit.api.keyHint}）` : ''}` : 'sk-ant-…'}
+                placeholder={edit ? (address ? '更换地址需重新填写密钥' : '留空则不修改') : 'sk-ant-…'}
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(e) => setApiKey(e.target.value)}

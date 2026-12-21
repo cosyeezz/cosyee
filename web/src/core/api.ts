@@ -1,6 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroLoginStatus, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AccountDisplayGroupRequest, AccountMutationResult, AccountPurgeRequest, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
   TailnetAuthKey, TailnetAuthKeyInput, TailnetCredInfo, TailnetCredInput, TailnetDeviceList, TailnetOpResult, TailnetOverview, TailnetPruneResult, TransferRecord, TransferState, TransferTarget, AndroidRenameRequest, AndroidMirror, AndroidRemoteAvds, AndroidRemoteList, AndroidState, RemoteAction, RemoteCheck, RemoteCredentialInput, RemoteHostSessions, RemoteOutgoing, RemoteResult,
@@ -118,6 +119,38 @@ export function checkVaultLock(error: ApiError, sent: string) {
   }
 }
 
+// 账号缓存向传输层注册回执处理器，避免 api 反向依赖 React / accounts。换用户后旧请求不能交给新处理器。
+type AccountReplyHandler = (result: AccountMutationResult | null) => void;
+let accountReply: AccountReplyHandler | undefined;
+export function setAccountReplyHandler(handler: AccountReplyHandler) {
+  accountReply = handler;
+}
+
+// 仅 /api/bootstrap 与 /api/accounts/snapshot 的 403 是授权/来源拒绝。
+// 请求出发时的代次与回包时的代次相同才算当前失败；旧请求迟到不能清掉新身份的缓存。
+type AuthRejectedHandler = () => void;
+let authRejectedHandler: AuthRejectedHandler | undefined;
+let authEpoch = 0;
+let authBlocked = false;
+export function setAuthRejectedHandler(handler: AuthRejectedHandler | undefined) {
+  authRejectedHandler = handler;
+}
+export function advanceAuthEpoch() {
+  authEpoch++;
+}
+const authEndpoint = (url: string) => url === '/api/bootstrap' || url === '/api/accounts/snapshot';
+const accountFeatureRequest = (url: string) =>
+  /^\/api\/(?:account(?:[/?]|$)|account-usage\?|handoff-prefs(?:\?|$)|delegate\/models(?:\?|$)|kiro\/login\/|(?:models|engines)(?:\?|$)|(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$))/.test(url);
+
+// 编辑可省略地址，由服务端复用原值；显式空串表示官方地址，不能用快照的 origin 补全。
+type ApiEndpoint = { authType: ApiAuthType; apiKey?: string } & (
+  | { id: string | undefined; baseUrl?: string }
+  | { id?: string; baseUrl: string }
+);
+
+// 只给旧管理写路由加参数；新协议、登录进度 GET、模型发现和会话运行接口保持原样。
+const legacyAccountWrite = /^\/api\/(?:accounts\/(?!api\/models$|refresh$|display-group$|purge$).+|(?:agy|codex|codebuddy|dsh|pi)-accounts\/.+|kiro\/login(?:\/[^/]+\/cancel)?|account-disabled|quota-panel-account|account-max-runs|delegate-default-account)$/;
+
 async function req<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   url: string,
@@ -130,21 +163,73 @@ async function req<T>(
   if (token && /^\/api\/(?:2fa|vault|mail|browser\/(?:keep-login|profile-tabs))(?:[/?]|$)/.test(url)) {
     headers['x-cosyee-vault-unlock'] = token;
   }
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    ...(signal ? { signal } : {}),
-  });
+  const wrapped = method === 'POST' && legacyAccountWrite.test(url);
+  const accountRequest = wrapped || /^\/api\/(?:(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$)|account-usage\?|kiro\/login\/|(?:models|engines)(?:\?|$))/.test(url);
+  const scoped = accountRequest || url === '/api/handoff-prefs' || /^\/api\/delegate\/models(?:\?|$)/.test(url);
+  const reply = accountReply;
+  const authEpochAtRequest = authEpoch;
+  if (authBlocked && accountFeatureRequest(url)) throw new ApiError('授权已失效，请重新授权', 403, {});
+  if (url === '/api/accounts/api' || url === '/api/accounts/api/models') {
+    const input = body as ApiEndpoint;
+    if (!input.id && typeof input.baseUrl !== 'string') throw new Error('请提供 Base URL');
+  }
+  if (wrapped && url.endsWith('/remove') && (body as { force?: boolean })?.force) {
+    throw new Error('不支持强制移除账号');
+  }
+  let res: Response;
+  try {
+    res = await fetch(wrapped ? `${url}?accountDelta=1` : url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (error) {
+    if (scoped && reply !== accountReply) throw new Error('账号缓存已清空');
+    if (accountRequest) throw new TypeError('账号请求失败，请稍后重试');
+    throw error;
+  }
   if (res.ok && responseType === 'blob') return await res.blob() as T;
   const raw = await res.json().catch(() => ({}));
+  if (scoped && reply !== accountReply) throw new Error('账号缓存已清空');
   if (!res.ok) {
+    if (res.status === 403 && authEndpoint(url)) {
+      if (authEpochAtRequest === authEpoch) {
+        if (authRejectedHandler) authBlocked = true;
+        authEpoch++;
+        authRejectedHandler?.();
+      }
+      throw new ApiError('授权已失效，请重新授权', 403, {});
+    }
     const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    if (accountRequest) {
+      // 兼容旧服务：错误可能带授权参数、上游响应或本机路径，只保留处理冲突和隐私锁所需字段。
+      const safe: Record<string, unknown> = {};
+      if (Number.isSafeInteger(data.running)) safe.running = data.running;
+      if (data.code === 'vault_locked') safe.code = data.code;
+      const failure = new ApiError(`账号请求失败（HTTP ${res.status}）`, res.status, safe);
+      checkVaultLock(failure, token);
+      throw failure;
+    }
     const error = data.error;
     const message = error && typeof error === 'object' && 'message' in error ? error.message : error;
     const failure = new ApiError(typeof message === 'string' ? message : `HTTP ${res.status}`, res.status, data);
     checkVaultLock(failure, token);
     throw failure;
+  }
+  if (url === '/api/bootstrap' && authEpochAtRequest === authEpoch) {
+    authBlocked = false;
+    authEpoch++;
+  }
+  if (wrapped) {
+    if (raw && typeof raw === 'object' && 'value' in raw && 'revision' in raw && 'delta' in raw) {
+      reply?.({ revision: raw.revision, delta: raw.delta, deltas: raw.deltas });
+      if (reply !== accountReply) throw new Error('账号缓存已清空');
+      return raw.value as T;
+    }
+    // 旧服务未提供版本，无法确认本地是否落后。只补已启用的快照，不重新取各族列表。
+    reply?.(null);
+    if (url.endsWith('/reset-probe')) return { ok: true } as T;
   }
   return raw as T;
 }
@@ -259,11 +344,24 @@ export interface EngineCapsInfo {
   images: boolean;
 }
 
+/** /api/engines 返回的单个模型；efforts 可带动态档位（Pi 等引擎） */
+export interface EngineModelInfo {
+  id: string;
+  name: string;
+  description?: string;
+  note?: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
+  isDefault?: boolean;
+}
+
 export interface EngineInfo {
   id: EngineId;
   name: string;
   caps: EngineCapsInfo;
-  models: { id: string; name: string; efforts?: SessionConfig['effort'][] }[];
+  models: EngineModelInfo[];
 }
 
 export const api = {
@@ -512,6 +610,13 @@ export const api = {
   ledgerSummary: (range: LedgerSummaryRange) => req<LedgerSummary>('GET', `/api/ledger/summary?${q({ range })}`),
   /** 订阅用量账本：单个窗口的明细（按 模型 × 层级 × agent 汇总 + 额度快照序列） */
   ledgerWindowDetail: (id: string) => req<LedgerWindowDetail>('GET', `/api/ledger/windows/${encodeURIComponent(id)}`),
+  /** 模型选择、换号与交接只请求目标引擎，不能从其它族的同名账号取列表。 */
+  engineModels: async (engine: EngineId, account: string, refresh = false) => {
+    if (!account || engine === 'claude') return undefined;
+    const params = q({ account, engine, ...(refresh ? { refresh: '1' } : {}) });
+    const items = await req<EngineInfo[]>('GET', `/api/engines?${params}`);
+    return items.find(item => item.id === engine);
+  },
   /** 账号实际可用的模型（CLI initialize 报告的）；拉不到为 null。不传 account / session = 当前账号 */
   cliModels: (o: { session?: string | null; account?: string | null; refresh?: boolean } = {}) => {
     const p: Record<string, string> = {};
@@ -563,17 +668,24 @@ export const api = {
   saveDefaults: (c: SessionConfig, account?: string | null) =>
     req<{ ok: true }>('POST', '/api/defaults', { engine: c.engine, model: c.model, effort: c.effort, ...(account ? { account } : {}) }),
   account: () => req<Account | null>('GET', '/api/account'),
+  accountSnapshot: () => req<AccountSnapshot>('GET', '/api/accounts/snapshot'),
+  refreshAccount: (key: AccountRefreshRequest) => req<AccountMutationResult>('POST', '/api/accounts/refresh', key),
+  changeDisplayGroup: (body: AccountDisplayGroupRequest) => req<AccountMutationResult>('POST', '/api/accounts/display-group', body),
+  purgeAccount: (body: AccountPurgeRequest) => req<AccountMutationResult>('POST', '/api/accounts/purge', body),
   /** 多账号：列表、切换（有执行中的会话时抛 ApiError，status 409，data.running = 数量）、添加 / 重新登录、移除 */
   accounts: () => req<AccountList>('GET', '/api/accounts'),
   /** 各账号剩余额度汇总（复用服务端按账号缓存；API 账号为 null）；refresh = 强制刷新 */
   accountsQuota: (o: { refresh?: boolean } = {}) =>
     req<Record<string, UsageInfo | null>>('GET', `/api/accounts/quota${o.refresh ? '?refresh=1' : ''}`),
+  /** 仅用户主动继续登录时读取，不缓存授权详情。 */
+  currentAccountLogin: (family: AccountFamily) =>
+    req<AccountLogin | null>('GET', `/api/accounts/current-login?family=${encodeURIComponent(family)}`),
   startAccountLogin: (o: { label?: string; accountId?: string }) => req<AccountLogin>('POST', '/api/accounts/login', o),
   accountLogin: (loginId: string) => req<AccountLogin>('GET', `/api/accounts/login/${encodeURIComponent(loginId)}`),
   submitAccountCode: (loginId: string, code: string) =>
     req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/code`, { code }),
   cancelAccountLogin: (loginId: string) => req<{ ok: true }>('POST', `/api/accounts/login/${encodeURIComponent(loginId)}/cancel`, {}),
-  /** 移除账号：有执行中会话且未传 force 时抛 ApiError 409；传 force:true 则先中断再移除 */
+  /** 移除账号：运行中的占用由服务端拒绝，不主动强制中断。 */
   removeAccount: (id: string, force?: boolean) =>
     reqDetailed<{ ok: true }>('POST', '/api/accounts/remove', force ? { id, force: true } : { id }),
   /** 删掉列表里被隐藏的重复账号（同一个账号添加了多次）；默认 / 当前 / 忙碌的条目跳过 */
@@ -598,19 +710,32 @@ export const api = {
   setAccountMaxRuns: (family: AccountFamily, id: string, maxRuns: number | null) =>
     req<{ ok: true }>('POST', '/api/account-max-runs', { family, id, maxRuns }),
   setAccountLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/accounts/label', { id, label }),
-  /** 添加（不带 id）或修改 API 账号；baseUrl 空 = 官方地址，修改时 apiKey 留空 = 不变，models 不传 = 不改映射 */
-  saveApiAccount: (o: { id?: string; label?: string; baseUrl: string; apiKey?: string; authType: ApiAuthType; models?: ApiModelMap | null; tag?: string }) =>
+  /** 添加必传地址；修改时省略 baseUrl、留空 apiKey 或省略 models 均保留对应原值。 */
+  saveApiAccount: (o: ApiEndpoint & { label?: string; models?: ApiModelMap | null; tag?: string }) =>
     req<{ ok: true; id: string }>('POST', '/api/accounts/api', o),
   /** 只改 API 接入账号（含 Kiro / CodeBuddy 主账号）的类型标签；空 = 清空 */
   setApiTag: (account: string, tag: string) => req<{ ok: true }>('POST', '/api/accounts/api-tag', { account, tag }),
   /** 拉取服务商的模型列表（服务端代发）；apiKey 留空 = 用该账号已存的密钥 */
-  apiModelList: (o: { id?: string; baseUrl: string; apiKey?: string; authType: ApiAuthType }) =>
+  apiModelList: (o: ApiEndpoint) =>
     req<ApiModelListing>('POST', '/api/accounts/api/models', o),
   /** Kiro 账号（本机 kiro.rs 代理）：引擎状态 / 检查更新 / 编译安装 / 登录 / 额度 */
   kiroStatus: () => req<KiroStatus>('GET', '/api/kiro'),
   kiroLogin: (o: { method: KiroLoginMethod; label?: string; accountId?: string; startUrl?: string; region?: string; apiKey?: string }) =>
     reqDetailed<AccountLogin>('POST', '/api/kiro/login', o),
-  kiroLoginStatus: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/kiro/login/${encodeURIComponent(loginId)}`),
+  /** 无参只读弹窗所需状态；已有登录仍按原 id 查询进度。 */
+  kiroLoginStatus: async <T extends [] | [loginId: string]>(...args: T) => {
+    const url = args.length === 0 ? '/api/kiro?loginOnly=1' : `/api/kiro/login/${encodeURIComponent(args[0])}`;
+    const reply = accountReply;
+    if (authBlocked) throw new ApiError('授权已失效，请重新授权', 403, {});
+    try {
+      const result = await reqDetailed<T extends [] ? KiroLoginStatus : AccountLogin>('GET', url);
+      if (reply !== accountReply) throw new Error('账号缓存已清空');
+      return result;
+    } catch (e) {
+      if (args.length) throw e;
+      throw new Error('无法读取 Kiro 登录状态');
+    }
+  },
   kiroLoginCancel: (loginId: string) => req<{ ok: true }>('POST', `/api/kiro/login/${encodeURIComponent(loginId)}/cancel`, {}),
   /** Kiro 余额；cached = 只读服务端已保存的值，没有时为 null */
   kiroBalance: (account: string, cached = false) =>
@@ -624,7 +749,7 @@ export const api = {
   /** 设置 / 清除（models = null）分组映射 */
   saveGroupModelMap: (tag: string, models: ApiModelMap | null) => req<{ ok: true }>('POST', '/api/accounts/group-model-map', { tag, models }),
   testAccount: (id: string) => req<AccountTestResult>('POST', '/api/accounts/test', { id }),
-  setAccountResetProbe: (id: string, enabled: boolean) => req<AccountList>('POST', '/api/accounts/reset-probe', { id, enabled }),
+  setAccountResetProbe: (id: string, enabled: boolean) => req<{ ok: true }>('POST', '/api/accounts/reset-probe', { id, enabled }),
   runAccountResetProbe: (id: string) => req<ResetProbeStatus>('POST', '/api/accounts/reset-probe/run', { id }),
   /** Antigravity（agy）多账号：列表、切换、登录、授权码、取消、移除、改备注名 */
   agyAccounts: (refresh = false) => req<AgyAccountList>('GET', '/api/agy-accounts' + (refresh ? '?refresh=1' : '')),
@@ -639,7 +764,7 @@ export const api = {
   dedupeAgyAccounts: () => req<AccountDedupeResult>('POST', '/api/agy-accounts/dedupe', {}),
   setAgyLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/agy-accounts/label', { id, label }),
   testAgyAccount: (id: string) => req<AgyTestResult>('POST', '/api/agy-accounts/test', { id }),
-  setAgyResetProbe: (id: string, enabled: boolean) => req<AgyAccountList>('POST', '/api/agy-accounts/reset-probe', { id, enabled }),
+  setAgyResetProbe: (id: string, enabled: boolean) => req<{ ok: true }>('POST', '/api/agy-accounts/reset-probe', { id, enabled }),
   runAgyResetProbe: (id: string) => req<AgyResetProbeStatus>('POST', '/api/agy-accounts/reset-probe/run', { id }),
   /** CodeBuddy Code 多账号：列表、切换、登录（网页登录 / 复制本机登录）、取消、移除、去重、改备注名 */
   codebuddyAccounts: (refresh = false) =>
@@ -682,7 +807,7 @@ export const api = {
   dedupeCodexAccounts: () => req<AccountDedupeResult>('POST', '/api/codex-accounts/dedupe', {}),
   setCodexLabel: (id: string, label: string) => req<{ ok: true }>('POST', '/api/codex-accounts/label', { id, label }),
   testCodexAccount: (id: string) => req<AccountTestResult>('POST', '/api/codex-accounts/test', { id }),
-  setCodexResetProbe: (id: string, enabled: boolean) => req<CodexAccountList>('POST', '/api/codex-accounts/reset-probe', { id, enabled }),
+  setCodexResetProbe: (id: string, enabled: boolean) => req<{ ok: true }>('POST', '/api/codex-accounts/reset-probe', { id, enabled }),
   runCodexResetProbe: (id: string) => req<ResetProbeStatus>('POST', '/api/codex-accounts/reset-probe/run', { id }),
   /** Pi 多账号：列表、切换、登录（订阅 OAuth / API Key / 自定义 OpenAI 兼容接口）、回答登录提问、取消、移除、去重、改备注名 */
   piAccounts: () => req<PiAccountList>('GET', '/api/pi-accounts'),
@@ -831,6 +956,16 @@ export const api = {
   },
   /** 本机组件：列表 / 安装或更新（内置浏览器面板里装 agent-browser 用；POST 仅本机连接，非本机 403） */
   components: () => req<ComponentList>('GET', '/api/components'),
+  kiroComponents: async () => {
+    const reply = accountReply;
+    if (authBlocked) throw new ApiError('授权已失效，请重新授权', 403, {});
+    const result = await req<ComponentList>('GET', '/api/components?scope=kiro').catch(() => null);
+    if (reply !== accountReply || !Array.isArray(result?.list) || !result.list.length || result.list.length > 2
+      || result.list.some(c => (c?.id !== 'kiro' && c?.id !== 'kirocli') || typeof c.installed !== 'boolean')) {
+      throw new Error('无法读取 Kiro 组件状态');
+    }
+    return result;
+  },
   updateComponent: (id: ComponentId) => reqDetailed<ComponentStatus>('POST', `/api/components/${id}/update`),
   /** 安装 / 更新管理包的某个部件（后台进行，进度看 componentLog） */
   installComponentPart: (id: ComponentId, part: string) =>
@@ -1388,11 +1523,50 @@ export class Socket {
   private opened = false;
   private connListeners = new Set<(connected: boolean) => void>();
 
+  private timer?: ReturnType<typeof setTimeout>;
+  private roots = 0;
+  private shared = false;
+
+  // 独立窗口沿用 connect 的整页生命周期；主界面仅释放自己的连接租约。
   connect() {
+    this.shared = true;
+    this.open();
+  }
+
+  acquire() {
+    this.roots++;
+    this.open();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--this.roots || this.shared) return;
+      this.close();
+    };
+  }
+
+  close() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    const ws = this.ws;
+    this.ws = null;
+    this.opened = false;
+    this.retry = 0;
+    this.queue.length = 0;
+    ws?.close();
+  }
+
+  private open() {
+    if (this.ws) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     this.ws = ws;
     ws.onopen = () => {
+      if (this.ws !== ws) return;
+      clearTimeout(this.timer);
+      this.timer = undefined;
       this.retry = 0;
       for (const s of this.subs) ws.send(JSON.stringify({ t: 'subscribe', sessionId: s } satisfies ClientMsg));
       for (const m of this.queue.splice(0)) ws.send(JSON.stringify(m));
@@ -1402,15 +1576,21 @@ export class Socket {
       for (const l of this.connListeners) l(true);
     };
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       let m: ServerMsg;
       try { m = JSON.parse(String(ev.data)); } catch { return; }
-      for (const l of this.listeners) l(m);
+      for (const l of this.listeners) {
+        if (this.ws !== ws) return;
+        l(m);
+      }
     };
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.ws = null;
-      for (const l of this.connListeners) l(false);
+      if (this.timer !== undefined) return;
       const delay = Math.min(5000, 300 * 2 ** this.retry++);
-      setTimeout(() => this.connect(), delay);
+      this.timer = setTimeout(() => this.open(), delay);
+      for (const l of this.connListeners) l(false);
     };
   }
 

@@ -15,6 +15,7 @@ import { inertLeaving, useAlwaysPresence } from '../twofa/motion';
 import { useMediaQuery } from '../layout/useMediaQuery';
 import { SystemJobs } from './SystemJobs';
 import { TaskForm } from './TaskForm';
+import type { ModelSources } from '../context/ModelRoutePicker';
 import { TaskRuns } from './TaskRuns';
 import { KIND_META, defaultSpec, describeCron, describeTrigger, formatUntil, formatWhen, taskStatus } from './taskFormat';
 import type { TaskSessionOption } from './types';
@@ -64,6 +65,7 @@ export interface TasksPanelProps {
   open: boolean;
   onClose: () => void;
   sessions: TaskSessionOption[];
+  modelSources: ModelSources | null;
   onOpenSession?: (sessionId: string) => void;
   /** 新建任务时默认的「原会话」（通知发回、提醒目标） */
   currentSessionId?: string;
@@ -135,7 +137,7 @@ function summaryRows(task: ScheduleTask, sessions: TaskSessionOption[]): { k: st
   return rows;
 }
 
-export default function TasksPanel({ open, onClose, sessions, onOpenSession, currentSessionId, client = defaultClient, initialTab = 'mine' }: TasksPanelProps) {
+export default function TasksPanel({ open, onClose, sessions, modelSources, onOpenSession, currentSessionId, client = defaultClient, initialTab = 'mine' }: TasksPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const { mounted, leaving } = useAlwaysPresence(open, panelRef, 140);
   const narrow = useMediaQuery('(max-width: 600px)');
@@ -409,6 +411,7 @@ export default function TasksPanel({ open, onClose, sessions, onOpenSession, cur
         <TaskForm
           initial={form.spec}
           editing={!!form.id}
+          modelSources={modelSources}
           sessions={sessions}
           machines={machines}
           previewCron={previewCron}
