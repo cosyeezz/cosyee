@@ -207,7 +207,7 @@ export abstract class Session implements DriverSession {
   }
   reply(id: string, value: EngineReply) { return this.bridge.reply(id, value); }
 
-  close(o?: { drain?: boolean }) { return this.closeWith('closed', undefined, o?.drain); }
+  close(o?: { drain?: boolean }): Promise<void> { return this.closeWith('closed', undefined, o?.drain); }
   private closeWith(reason: 'closed' | 'crashed', error?: EngineError, drain = false) {
     return this.closing ??= (async () => {
       this.closed = true;
