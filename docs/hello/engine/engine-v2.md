@@ -50,6 +50,8 @@ paths:
 
 ## 踩坑
 
+- 常规客体通过 engine-host/drivers.ts 装配 Pi。驱动同时交付工具扩展和模型重载扩展，动态档位与委派共用 piLevels。仅本机空资源的临时模型探测可携带进程内标记，标记不授予账号权限。验证时须核常规构建输入，单独双驱动包不能证明提交树已对齐。
+
 - 客体停止请求与进程退出须分开记录。子进程退出后，继承管道仍可能阻塞输出排空。engine-host/process.ts 在退出事件中处理进程组，禁止延迟回调用旧 PID 发信号。强停超时保留退出观察，不推断已退出。回归见 server/src/vm/processLifecycle.test.ts（5243783e），未覆盖引擎接收前撤回。
 - 关闭的 Skill 不能只从 `skills` 移除：部分驱动有默认开启项，必须通过 `disabledSkills` 显式写入 `off`，否则压缩/恢复后又会生效。
 - `disabledSkills` 的 `name` 必须沿用解析器给出的 `EngineSkillInfo.name`（管理包条目可能等于 id），不能自行拆前缀。

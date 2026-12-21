@@ -1,5 +1,6 @@
+import { piModelProbe } from './probe.js';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { EngineCompaction, EngineError, EngineModel } from '@cosyee/shared';
 import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
@@ -8,17 +9,34 @@ import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
 import { cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
-import { createDriver, environment, nearest, number, Session, type Emit, type Turn } from '../acp/session.js';
+import { createDriver, environment, number, Session, type Emit, type Turn } from '../acp/session.js';
+import {
+  effortToPiLevel, effortsForLevels, mergePiCapabilities, normalizePiLevel, parsePiModelList,
+  parsePiThinkingLevels, piLevelToEffort, piModelsRevision, piReloadModelsExtensionSource,
+  PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
+  type PiCapabilityMap,
+} from '../../../delegate/piLevels.js';
 import { extension } from './extension.js';
 import { native, piToolShape } from './tools.js';
 
-function parseModels(models: Json[], provider?: string): EngineModel[] {
-  return models.filter(m => m.id && m.provider && (!provider || provider === m.provider)).map(m => {
-    const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].filter(level =>
-      m.reasoning && m.thinkingLevelMap?.[level] !== null && (!['xhigh', 'max'].includes(level) || m.thinkingLevelMap?.[level]));
-    return { id: m.provider + '/' + m.id, label: m.name || m.id, contextWindow: number(m.contextWindow),
-      efforts: levels.length > 1 ? levels.map(k => k === 'off' ? 'none' : k) : [], images: m.input?.includes('image') };
-  });
+const rawModels = new WeakMap<object, Json[]>();
+const modelRevisions = new WeakMap<object, string>();
+
+function parseModels(models: Json[], provider?: string, capabilities?: PiCapabilityMap,
+  current?: { model: string; levels: readonly string[] } | null): EngineModel[] {
+  return parsePiModelList({ models }, provider, {
+    ...(capabilities ? { capabilities } : {}),
+    ...(current ? { current } : {}),
+  }).map(m => ({
+    id: m.provider + '/' + m.id,
+    label: m.name,
+    contextWindow: number(m.contextWindow),
+    efforts: effortsForLevels(m.levels),
+    ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    ...(m.effortDescriptions ? { effortDescriptions: m.effortDescriptions } : {}),
+    ...(m.unsupportedEfforts?.length ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
+    images: m.images,
+  }));
 }
 
 async function images(messages: DriverMessage[], cwd: string) {
@@ -85,10 +103,17 @@ class PiSession extends Session {
       .catch(e => { if (e.code !== 'ENOENT') throw e; return ''; });
     this.file = path.join(sessions, this.native && !uuid ? safeName(this.native.id) : safeName(s.sessionId) + '.jsonl');
     const ext = path.join(this.dir, 'cosyee-pi.mjs');
+    const reloadExt = path.join(this.dir, 'cosyee-reload-models.mjs');
+    const reloadMarker = path.join(this.dir, 'reload-marker.json');
     const prompt = path.join(this.dir, 'prompt.md');
-    await Promise.all([writeFile(ext, extension), writeFile(prompt, systemText(s), { mode: 0o600 }), this.bridge.listen()]);
+    await Promise.all([
+      writeFile(ext, extension),
+      writeFile(reloadExt, piReloadModelsExtensionSource),
+      writeFile(prompt, systemText(s), { mode: 0o600 }),
+      this.bridge.listen(),
+    ]);
     const args = ['--mode', 'rpc', '--session-dir', sessions, ...uuid ? ['--session-id', uuid] : ['--session', this.file],
-      '--no-extensions', '--no-skills', '--no-themes', '--no-prompt-templates', '--no-approve', '-e', ext,
+      '--no-extensions', '--no-skills', '--no-themes', '--no-prompt-templates', '--no-approve', '-e', ext, '-e', reloadExt,
       '--append-system-prompt', prompt];
     const mcp = await this.bridge.mcp(this.dir, true);
     if (!mcp.length) args.push('--no-mcp');
@@ -139,8 +164,18 @@ class PiSession extends Session {
       };
     };
     Object.assign(env, { COSYEE_SESSION_ID: s.sessionId, COSYEE_PI_PIPE: this.bridge.pipe,
+      COSYEE_PI_RELOAD_MARKER: reloadMarker,
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(active) });
+    modelRevisions.set(this, piModelsRevision(s.account.home));
+    if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
+    if (s.kind === 'oneshot' && s.ephemeral && s.unattended && s.cwd === this.ctx.workDir &&
+        s.systemPrompt === '' && s.resources.tools.only?.length === 0 && !s.resources.mcp.length &&
+        !s.resources.cosyeeTools.length && !s.resources.skills.length) {
+      Object.defineProperty(env, piModelProbe, { value: {
+        accountId: s.account.accountId, cwd: this.ctx.workDir, sessionId: s.sessionId,
+      } });
+    }
     const rpc = this.rpc = spawnRpc(this.ctx, this.cli, args, s.cwd, env, true);
     rpc.event = e => this.receive(e);
     const state = await rpc.request('get_state');
@@ -148,7 +183,15 @@ class PiSession extends Session {
     if (this.seen.tools.some(t => t.visible && !this.permitted(t.name))) throw fault('UNSUPPORTED', 'Pi 仍暴露已禁用工具');
     this.file = state.sessionFile || this.file;
     this.native = uuid ? { kind: 'uuid', id: uuid } : this.fileRef(this.file);
-    this.models = parseModels((await rpc.request('get_available_models')).models ?? [], this.provider);
+    const modelsData = await rpc.request('get_available_models');
+    const levelsData = await rpc.request('get_available_thinking_levels').catch(() => null);
+    const raw = Array.isArray(modelsData.models) ? modelsData.models : [];
+    rawModels.set(this, raw);
+    const currentId = state.model && typeof state.model.id === 'string'
+      && (!this.provider || state.model.provider === this.provider) ? state.model.id : null;
+    const currentLevels = levelsData ? parsePiThinkingLevels(levelsData) : null;
+    this.models = parseModels(raw, this.provider, readPiCapabilitiesFromDir(s.account.home),
+      currentId && currentLevels ? { model: currentId, levels: currentLevels } : null);
     const current = state.model && state.model.provider + '/' + state.model.id;
     this.model = current ?? '';
     const model = s.model || (this.provider && state.model?.provider !== this.provider ? this.models[0]?.id : undefined);
@@ -163,27 +206,149 @@ class PiSession extends Session {
     return { kind: 'file', id: safeName(path.basename(file)) };
   }
 
+  /** 空闲时发现 models.json 变化：通过注入扩展要求运行中的 Pi 重载模型，不中断在途回合 */
+  private async syncModelConfig(): Promise<'none' | 'reloaded' | 'pending'> {
+    const dir = this.spec.account.home;
+    const revision = piModelsRevision(dir);
+    const previous = modelRevisions.get(this);
+    if (previous === undefined) {
+      modelRevisions.set(this, revision);
+      return 'none';
+    }
+    if (previous === revision) return 'none';
+    if (this.turn || this.compacting) return 'pending';
+    const reopen = 'Pi 模型配置已更新，但当前会话无法安全重载模型，请重新打开会话';
+    const marker = path.join(this.dir, 'reload-marker.json');
+    try {
+      await rm(marker, { force: true });
+      const commandsData = await this.rpc.request('get_commands');
+      const commands = Array.isArray(commandsData.commands) ? commandsData.commands as Json[] : [];
+      if (!commands.some(c => c && c.name === PI_RELOAD_MODELS_COMMAND)) throw fault('UNSUPPORTED', reopen);
+      const result = await this.rpc.request('prompt', { message: '/' + PI_RELOAD_MODELS_COMMAND });
+      if (!result || result.disposition !== 'handled') throw fault('UNSUPPORTED', reopen);
+      let markerResult: Json | null = null;
+      try { markerResult = JSON.parse(await readFile(marker, 'utf8')) as Json; } catch { /* handled below */ }
+      if (!markerResult || markerResult.ok !== true) {
+        const detail = typeof markerResult?.error === 'string' && markerResult.error ? '：' + markerResult.error : '';
+        throw fault('UNSUPPORTED', 'Pi 模型配置已更新，但当前会话未能安全重载模型' + detail + '，请重新打开会话');
+      }
+      modelRevisions.set(this, piModelsRevision(dir));
+      const modelsData = await this.rpc.request('get_available_models');
+      rawModels.set(this, Array.isArray(modelsData.models) ? modelsData.models : []);
+      return 'reloaded';
+    } catch (e) {
+      if (e instanceof Error && e.message.includes('请重新打开会话')) throw e;
+      const detail = e instanceof Error && e.message ? '（' + e.message + '）' : '';
+      throw fault('UNSUPPORTED', reopen + detail);
+    }
+  }
+
   async apply(patch: DriverPatch) {
+    const reload = await this.syncModelConfig();
+    const failUnsupported = (message: string): never => {
+      if (reload === 'pending') {
+        throw fault('UNSUPPORTED', 'Pi 模型配置已更新，当前回合仍在进行，无法安全重载模型；请等待本轮结束后重试，或重新打开会话');
+      }
+      throw fault('UNSUPPORTED', message);
+    };
+    if (reload === 'reloaded') {
+      this.models = parseModels(rawModels.get(this) ?? [], this.provider,
+        readPiCapabilitiesFromDir(this.spec.account.home));
+    }
     let selected = this.model;
+    let syncModel = reload === 'reloaded';
     if (patch.model) {
       const model = this.models.find(m => m.id === patch.model || m.id === this.provider + '/' + patch.model);
       if (!model) throw fault('MODEL_UNAVAILABLE', '指定的 Pi 模型不可用');
       selected = model.id;
-      const i = model.id.indexOf('/');
-      await this.rpc.request('set_model', { provider: model.id.slice(0, i), modelId: model.id.slice(i + 1) });
+      syncModel = true;
     }
-    if (patch.effort !== undefined) {
-      const m = this.models.find(m => m.id === selected);
-      if (patch.effort && !m?.efforts.length) throw fault('UNSUPPORTED', '模型没有可选思考强度');
-      if (m?.efforts.length) {
-        const level = nearest(m.efforts, patch.effort ?? m.defaultEffort ?? 'medium');
-        await this.rpc.request('set_thinking_level', { level: level === 'none' ? 'off' : level });
+    if (syncModel) {
+      const i = selected.indexOf('/');
+      if (i <= 0 || i === selected.length - 1) throw fault('MODEL_UNAVAILABLE', '指定的 Pi 模型不可用');
+      try {
+        await this.rpc.request('set_model', { provider: selected.slice(0, i), modelId: selected.slice(i + 1) });
+      } catch (e) {
+        if (reload === 'reloaded') {
+          const detail = e instanceof Error && e.message ? '（' + e.message + '）' : '';
+          throw fault('UNSUPPORTED', 'Pi 模型配置已更新，当前会话无法重新同步模型，请重新打开会话' + detail);
+        }
+        throw e;
       }
     }
+    const caps = readPiCapabilitiesFromDir(this.spec.account.home);
+    let rpcLevels: string[] | null = null;
+    try {
+      rpcLevels = parsePiThinkingLevels(await this.rpc.request('get_available_thinking_levels'));
+    } catch { /* 旧版 Pi / 命令不可用时从元数据动态推导 */ }
+    const raw = rawModels.get(this) ?? [];
+    const rawCurrent = raw.find((m) => m && m.provider + '/' + m.id === selected) ?? null;
+    const bare = rawCurrent && typeof rawCurrent.id === 'string'
+      ? rawCurrent.id : selected.slice(selected.indexOf('/') + 1);
+    const merged = mergePiCapabilities(rpcLevels ?? supportedPiLevels(rawCurrent), caps[bare]);
+    if (raw.length) {
+      this.models = parseModels(raw, this.provider, caps,
+        rpcLevels !== null ? { model: bare, levels: rpcLevels } : null);
+    } else {
+      const i = this.models.findIndex(m => m.id === selected);
+      if (i >= 0) this.models[i] = {
+        ...this.models[i]!, efforts: effortsForLevels(merged.levels),
+        ...(merged.defaultEffort ? { defaultEffort: merged.defaultEffort } : {}),
+        ...(merged.effortDescriptions ? { effortDescriptions: merged.effortDescriptions } : {}),
+        ...(merged.unsupportedEfforts?.length ? { unsupportedEfforts: merged.unsupportedEfforts } : {}),
+      };
+    }
+    const m = this.models.find(m => m.id === selected);
+    let targetLevel: string | null = null;
+    if (patch.effort !== undefined) {
+      if (patch.effort) {
+        const level = normalizePiLevel(patch.effort);
+        const effort = level ? piLevelToEffort(level) : null;
+        if (effort === 'none') {
+          if (!merged.levels.includes('off')) failUnsupported('当前模型不支持该思考强度');
+          targetLevel = 'off';
+        } else if (m?.efforts.length) {
+          if (!effort || !m.efforts.includes(effort)) failUnsupported('当前模型不支持该思考强度');
+          const piLevel = effortToPiLevel(effort as string);
+          if (!piLevel || !merged.levels.includes(piLevel)) failUnsupported('当前模型不支持该思考强度');
+          targetLevel = piLevel;
+        } else {
+          failUnsupported('模型没有可选思考强度');
+        }
+      } else if (m?.efforts.length) {
+        const wanted = m.defaultEffort && m.efforts.includes(m.defaultEffort) ? m.defaultEffort : m.efforts[0]!;
+        const level = effortToPiLevel(wanted);
+        if (!level || !merged.levels.includes(level)) failUnsupported('当前模型不支持该思考强度');
+        targetLevel = level;
+      }
+    } else if (patch.model || reload === 'reloaded') {
+      // 模型变化后保留仍有效的强度；无效时取有效默认/首档
+      const currentLevel = typeof this.effort === 'string' && this.effort ? normalizePiLevel(this.effort) : null;
+      const currentEffort = currentLevel ? piLevelToEffort(currentLevel) : null;
+      let wanted: string | undefined;
+      if (currentEffort && m?.efforts.includes(currentEffort)) {
+        wanted = currentEffort;
+      } else if (m?.efforts.length) {
+        wanted = m.defaultEffort && m.efforts.includes(m.defaultEffort) ? m.defaultEffort : m.efforts[0]!;
+      }
+      if (wanted) {
+        const level = effortToPiLevel(wanted);
+        if (!level || !merged.levels.includes(level)) failUnsupported('当前模型不支持该思考强度');
+        targetLevel = level;
+      } else if (merged.levels.includes('off')) {
+        targetLevel = 'off';
+      }
+    }
+    if (targetLevel !== null) await this.rpc.request('set_thinking_level', { level: targetLevel });
     const state = await this.rpc.request('get_state');
-    if (state.model) this.model = state.model.provider + '/' + state.model.id;
-    if (patch.model && this.model !== selected) throw fault('MODEL_UNAVAILABLE', 'Pi 没有采用指定模型');
-    this.effort = state.thinkingLevel === 'off' ? 'none' : state.thinkingLevel;
+    const actualModel = state.model && typeof state.model.provider === 'string' && typeof state.model.id === 'string'
+      ? state.model.provider + '/' + state.model.id : this.model;
+    if (syncModel && actualModel !== selected) throw fault('MODEL_UNAVAILABLE', 'Pi 没有采用指定模型');
+    if (actualModel) this.model = actualModel;
+    const actualLevel = typeof state.thinkingLevel === 'string' ? normalizePiLevel(state.thinkingLevel) : null;
+    if (targetLevel !== null && actualLevel !== targetLevel) throw fault('UNSUPPORTED', 'Pi 没有采用指定思考档位');
+    if (actualLevel) this.effort = piLevelToEffort(actualLevel);
+    else if (typeof state.thinkingLevel === 'string') this.effort = state.thinkingLevel === 'off' ? 'none' : state.thinkingLevel;
     this.emit({ kind: 'settings', data: { model: this.model, effort: this.effort } });
   }
 
