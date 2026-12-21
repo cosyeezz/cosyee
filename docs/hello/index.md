@@ -20,3 +20,4 @@
 - proxy：代理、分流规则集、阻断、直连列表、泄露监控、泄露提醒、建立中直连、Node、委派直连、域名分流、已处理事件、CLI 回收、就绪闸门、网关自愈、自动任务延后、proxy.state、内核冷启动等待、CodeBuddy native、Edge 语音、Google 探测、重编译、浏览器语言
 - scheduler：定时任务
 - tabs：Chrome 扩展、标签归档、书签整理
+- phase3：隔离候选、同构会话、消息对账、工具与提示词
