@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>合成首正文 · 可见帧估算</title>
+  <link rel="stylesheet" href="health.css">
+  <script src="frame.js" defer></script>
+</head>
+<body>
+  <section>
+    <div class="row"><button class="primary" id="run">运行 5 轮对照</button><button id="send">合成发送</button><span id="state" role="status">等待开始</span></div>
+    <h2 id="text">等待首个非空正文</h2>
+    <p>仅测本地合成点击 → 首个非空顶层正文 → 下一次绘制机会后的帧回调。可见时间是估算，不是屏幕呈现时间。</p>
+    <div id="results"></div>
+  </section>
+</body>
+</html>

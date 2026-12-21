@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>系统健康 · 隔离预览</title>
+  <link rel="stylesheet" href="health.css">
+  <script defer src="health.js"></script>
+  <script defer src="dashboard.js"></script>
+</head>
+<body>
+  <header><strong>系统健康</strong><select id="mobile" aria-label="分区"></select><span class="fill"></span>
+    <select id="scenario" aria-label="合成场景"></select><button id="theme">切换明暗</button>
+  </header>
+  <nav aria-label="健康中心"></nav>
+  <main>
+    <div id="scope" class="row"></div>
+    <div class="row meta"><span id="stamp"></span><button id="refresh">暂停刷新</button><button id="pending" hidden>查看新快照</button>
+      <label>导入脱敏 JSON<input type="file" accept=".json" id="file"></label>
+    </div>
+    <div id="content"></div>
+  </main>
+  <dialog aria-labelledby="title"><div class="row"><h2 class="fill" id="title"></h2><button id="back">返回</button></div><div id="body"></div></dialog>
+  <noscript>请启用 JavaScript 查看本地快照。</noscript>
+</body>
+</html>
