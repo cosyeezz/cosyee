@@ -467,3 +467,25 @@ function domRect(top: number, height = 0): DOMRect {
     toJSON: () => ({}),
   } as DOMRect;
 }
+
+it('按工具编号更新停止证据，不把宿主停止当作引擎中断', () => {
+  const runs = [mkItem('one', { delegate: true }), mkItem('two', { delegate: true })];
+  const job = { conversationId: 'c', description: 'test', background: false,
+    state: 'stopped' as const, startedAt: 1, pending: 0, tail: '' };
+  for (const [stopEvidence, label] of [
+    ['pending', '已请求停止'], ['completed', '停止时引擎已完成'], ['interrupted', '引擎已中断'],
+    ['withdrawn', '已撤回'], ['failed', '引擎执行失败'], ['unknown', '停止结果未确认'],
+  ] as const) {
+    render(
+      <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill: defaultSkillLoader, delegates: [
+        { ...job, toolUseId: 'two', conversationId: 'd' }, { ...job, toolUseId: 'one', stopEvidence },
+      ] }}>
+        <SubagentList runs={runs} />
+      </FlowMetaContext.Provider>,
+    );
+    const [one, two] = rows();
+    expect(one.textContent).toContain(label);
+    expect(two.textContent).not.toContain(label);
+    expect(two.textContent).toContain('宿主已停止等待');
+  }
+});

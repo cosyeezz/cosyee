@@ -91,7 +91,10 @@ const SubagentRow = memo(function SubagentRow({
 }) {
   const state = resolveDelegateState(run, job);
   const unfinished = isDelegateUnfinished(state);
-  const stateBadge = DELEGATE_BADGE_STATE[state];
+  const stateBadge = state === 'stopped' && job?.stopEvidence
+    ? { pending: '已请求停止', withdrawn: '已撤回', interrupted: '引擎已中断', completed: '停止时引擎已完成',
+        failed: '引擎执行失败', unknown: '停止结果未确认' }[job.stopEvidence]
+    : state === 'stopped' && job?.state === 'stopped' ? '宿主已停止等待' : DELEGATE_BADGE_STATE[state];
   const source = inferRunSource(run, cfg);
   const brand = sourceBrand(source);
   // 委派还没收到路线事件、也没有模型或用量信息时，不先画 Claude 品牌图标/后端名，用中性图标占位
