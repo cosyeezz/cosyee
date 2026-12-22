@@ -29,6 +29,7 @@ export class DelegateStore {
       CREATE TABLE IF NOT EXISTS grants(target TEXT, source TEXT, id TEXT, kind TEXT, PRIMARY KEY(target,kind,id));
       CREATE INDEX IF NOT EXISTS grant_source ON grants(source,kind,id);
       CREATE TABLE IF NOT EXISTS history(owner TEXT, id TEXT, data TEXT, PRIMARY KEY(owner,id));
+      CREATE TABLE IF NOT EXISTS dirs(owner TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS versions(owner TEXT PRIMARY KEY, stamp INTEGER NOT NULL);`);
   }
 
@@ -54,15 +55,21 @@ export class DelegateStore {
   loaded(owner: string): boolean { return !!this.sql('SELECT 1 FROM sessions WHERE owner=?').get(owner); }
   sessions(): string[] { return this.sql('SELECT owner FROM sessions').all().map(r => String(r.owner)); }
 
+  // 结果和委派会话留到过期清理：分支会话和交接目标还要读。
   deleteSession(owner: string): void {
     this.transaction(() => {
       this.sql('INSERT OR IGNORE INTO tombstones VALUES(?)').run(owner);
-      for (const table of ['sessions', 'jobs', 'notices', 'results', 'conversations', 'history', 'versions']) {
+      for (const table of ['sessions', 'jobs', 'notices', 'history', 'versions']) {
         this.sql(`DELETE FROM ${table} WHERE owner=?`).run(owner);
       }
-      this.sql('DELETE FROM grants WHERE target=? OR source=?').run(owner, owner);
+      this.sql('DELETE FROM grants WHERE target=?').run(owner);
     });
   }
+
+  /** 记下由新版本新建的过程目录，只有这些能随会话删除 */
+  addDir(owner: string): void { this.sql('INSERT OR IGNORE INTO dirs VALUES(?)').run(owner); }
+  ownsDir(owner: string): boolean { return !!this.sql('SELECT 1 FROM dirs WHERE owner=?').get(owner); }
+  dropDir(owner: string): void { this.sql('DELETE FROM dirs WHERE owner=?').run(owner); }
 
   cleanup(cutoff: number): void {
     this.transaction(() => {

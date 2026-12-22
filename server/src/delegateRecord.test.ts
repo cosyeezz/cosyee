@@ -154,37 +154,39 @@ describe('DelegateRecorder', () => {
   it('会话 id 映射保留 toolUseId，旧记录没有该字段', async () => {
     const id = `dlg_${'c'.repeat(24)}`;
     const base = { backend: 'agy', agent: 'Explore', cwd: '/work', createdAt: 1 };
-    await new DelegateRecorder(dir).saveId(id, { ...base, toolUseId: 'toolu_orig' });
-    expect((await new DelegateRecorder(dir).readId(id))?.toolUseId).toBe('toolu_orig');
+    await new DelegateRecorder(dir).saveId(id, { ...base, toolUseId: 'toolu_orig' }, SID);
+    expect((await new DelegateRecorder(dir).readId(id, [SID]))?.toolUseId).toBe('toolu_orig');
     const old = `dlg_${'d'.repeat(24)}`;
-    await new DelegateRecorder(dir).saveId(old, base);
-    expect((await new DelegateRecorder(dir).readId(old))?.toolUseId).toBeUndefined();
+    await new DelegateRecorder(dir).saveId(old, base, SID);
+    expect((await new DelegateRecorder(dir).readId(old, [SID]))?.toolUseId).toBeUndefined();
   });
 
   it('结果存取：重启后仍可读；不合法的 id 不碰磁盘', async () => {
+    const save = (id: string, text: string) => new DelegateRecorder(dir).saveJobs(SID, { jobs: [], pendingNotifications: [] },
+      { results: [{ id, conversationId: 'dlg_x', text }] });
     const id = `res_${'a'.repeat(32)}`;
-    await new DelegateRecorder(dir).saveResult(id, '结果');
-    expect(await new DelegateRecorder(dir).readResult(id)).toBe('结果');
-    expect(await new DelegateRecorder(dir).readResult('../x')).toBeNull();
-    await new DelegateRecorder(dir).saveResult('../x', 'y');
+    await save(id, '结果');
+    expect(await new DelegateRecorder(dir).readResult(id, [SID])).toBe('结果');
+    expect(await new DelegateRecorder(dir).readResult('../x', [SID])).toBeNull();
+    await save('../x', 'y');
     expect(fs.readdirSync(dir)).toEqual(dbFiles);
   });
 
   it('会话 id 映射存取：重启后仍可读；accountId 白名单校验；不合法的 id 不碰磁盘', async () => {
     const id = `dlg_${'b'.repeat(24)}`;
     const rec = { backend: 'agy', sessionId: 'sess-1', accountId: 'acc12345', agent: 'Explore', cwd: '/work', createdAt: 123 };
-    await new DelegateRecorder(dir).saveId(id, rec);
-    expect(await new DelegateRecorder(dir).readId(id)).toEqual(rec);
+    await new DelegateRecorder(dir).saveId(id, rec, SID);
+    expect(await new DelegateRecorder(dir).readId(id, [SID])).toEqual(rec);
     // 非法 accountId 被白名单过滤
     const idBad = `dlg_${'e'.repeat(24)}`;
-    await new DelegateRecorder(dir).saveId(idBad, { ...rec, accountId: '../evil' });
-    expect((await new DelegateRecorder(dir).readId(idBad))?.accountId).toBeUndefined();
+    await new DelegateRecorder(dir).saveId(idBad, { ...rec, accountId: '../evil' }, SID);
+    expect((await new DelegateRecorder(dir).readId(idBad, [SID]))?.accountId).toBeUndefined();
     // default 允许
     const idDef = `dlg_${'f'.repeat(24)}`;
-    await new DelegateRecorder(dir).saveId(idDef, { ...rec, accountId: 'default' });
-    expect((await new DelegateRecorder(dir).readId(idDef))?.accountId).toBe('default');
-    expect(await new DelegateRecorder(dir).readId('../x')).toBeNull();
-    await new DelegateRecorder(dir).saveId('../x', rec);
+    await new DelegateRecorder(dir).saveId(idDef, { ...rec, accountId: 'default' }, SID);
+    expect((await new DelegateRecorder(dir).readId(idDef, [SID]))?.accountId).toBe('default');
+    expect(await new DelegateRecorder(dir).readId('../x', [SID])).toBeNull();
+    await new DelegateRecorder(dir).saveId('../x', rec, SID);
     expect(fs.readdirSync(dir)).toEqual(dbFiles);
   });
 

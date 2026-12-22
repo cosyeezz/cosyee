@@ -593,7 +593,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     const recorder = new DelegateRecorder(recDir);
     // 源会话里的 codex 委派（有 jobs.json + ids 映射；同 id 两条事件后到覆盖）
     const convCodex = 'dlg_aaaaaaaaaaaaaaaaaaaaaaaa';
-    await recorder.saveId(convCodex, { backend: 'codex', agent: 'code-reviewer', cwd, createdAt: 1 });
+    await recorder.saveId(convCodex, { backend: 'codex', agent: 'code-reviewer', cwd, createdAt: 1 }, SRC_SID);
     await recorder.saveJobs(SRC_SID, {
       jobs: [{ conversationId: convCodex, toolUseId: 'toolu_dlg_codex', description: 'review', agent: 'code-reviewer', background: true, state: 'done', startedAt: 1 }],
       pendingNotifications: [],
