@@ -443,7 +443,8 @@ describe('RegistryOptions.onEvent', () => {
         seen.length = 0;
         const { store } = session;
         const original = store.transaction.bind(store);
-        const spy = vi.spyOn(store, 'transaction').mockImplementationOnce((work) => original(() => {
+        // 第一笔是驱动调用前的投递预留，照常提交；只让其后的 steer.consumed 落库失败
+        const spy = vi.spyOn(store, 'transaction').mockImplementationOnce(original).mockImplementationOnce((work) => original(() => {
           work();
           throw new Error('写入失败');
         }));
