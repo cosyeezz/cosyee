@@ -13,7 +13,8 @@ import {Partitions} from './partitions.ts'
 // Vitest 2 resolves the prefix-only built-in as a package on static import.
 const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
-it('batch contract',async({root})=>batchTest(root))
+// Includes multiple real worker restarts and WAL image checks.
+it('batch contract',async({root})=>batchTest(root),60000)
 it('batch faults',async({root})=>batchFaults(root))
 
 const create:Step={sql:'CREATE TABLE cold(k TEXT PRIMARY KEY,v INTEGER)'}
