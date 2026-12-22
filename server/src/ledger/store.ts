@@ -200,6 +200,15 @@ function nonNegInt(n: number): number {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
+/** 观测出错只告警，不影响已提交的账目。 */
+function endSpan(end: ReturnType<typeof beginSpan>, status?: string): void {
+  try {
+    end?.(status);
+  } catch (error) {
+    console.warn('[ledger] 观测回调失败，已忽略', error);
+  }
+}
+
 export class LedgerStore implements LedgerSink {
   private readonly schedulerKey = String(++nextStoreId);
   private readonly schedulerOwner = `ledger:${this.schedulerKey}`;
@@ -378,17 +387,17 @@ export class LedgerStore implements LedgerSink {
         db.exec('COMMIT');
         inTx = false;
         this._writeSeq++;
-        persisted?.();
       } catch (e) {
-        persisted?.('error');
         if (inTx) {
           try {
             db.exec('ROLLBACK');
           } catch { /* 忽略回滚失败 */ }
         }
+        endSpan(persisted, 'error');
         this.disable('批量写入失败', e);
         return;
       }
+      endSpan(persisted);
       // 只在提交成功后读取最终行，镜像异常不能停用旧账本。
       if (this.onCommitted) {
         const seen = new Set<string>();

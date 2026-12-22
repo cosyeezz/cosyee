@@ -6,6 +6,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LedgerRequest, LedgerSnapshot } from './sink.js';
 import { LedgerStore, RETENTION_MS } from './store.js';
 
+const span = vi.hoisted(() => ({ end: undefined as ((status?: string) => void) | undefined }));
+vi.mock('../observability/host.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../observability/host.js')>(),
+  beginSpan: () => span.end,
+}));
+
 function makeReq(overrides: Partial<LedgerRequest> = {}): LedgerRequest {
   return {
     backend: 'claude',
@@ -253,6 +259,24 @@ describe('LedgerStore', () => {
       expect(s2.querySnapshots().map((s) => s.percent)).toEqual([20]);
     } finally {
       s2.close();
+    }
+  });
+
+  it('观测回调抛错只告警：已提交的账目保留，账本继续可用', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const s = new LedgerStore({ path: ':memory:', now: () => 1_700_000_000_000 });
+    span.end = () => { throw new Error('sink'); };
+    try {
+      for (const id of ['a', 'b']) {
+        s.record(makeReq({ id }));
+        s.flush();
+      }
+      expect(s.enabled()).toBe(true);
+      expect(s.queryRequests().map((r) => r.id).sort()).toEqual(['a', 'b']);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      span.end = undefined;
+      s.close();
     }
   });
 
