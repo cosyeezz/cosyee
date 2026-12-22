@@ -19,36 +19,28 @@ function checkProgress(reads: number, writes: number, persisted: number) {
 const roles = ['sessions', 'usage', 'global'] as const
 
 it('mixed reads and writes',async({db:storage})=>{
- const config={keys:32}
-    const stores = roles.map(role => storage.store(role))
-    for (const [i, store] of stores.entries()) {
-      const ddl = await store.write([{ sql: 'CREATE TABLE bench_data(k INTEGER PRIMARY KEY, n INTEGER NOT NULL, body TEXT NOT NULL)' }], { id: `bench:${i}:ddl` })
-      assert.equal(ddl.status, 'committed')
-      for (let k = 0; k < config.keys; k += 32) {
-        const values = Array.from({ length: 32 }, (_, j) => `(${k + j},0,?)`)
-        const seed = await store.write([{
-          sql: `INSERT INTO bench_data VALUES ${values.join(',')}`,
-          params: Array(32).fill('x'.repeat(256)), expect: 32,
-        }], { id: `bench:${i}:seed:${k}`, durability: 'normal' })
-        assert.equal(seed.status, 'committed')
-      }
-    }
-
- for(const [i,store] of stores.entries()){
+ for(const role of roles){
+  const store=storage.store(role)
+  const ddl=await store.write([{sql:'CREATE TABLE counters(k INTEGER PRIMARY KEY,n INTEGER NOT NULL,body TEXT NOT NULL)'}],{id:'ddl'})
+  assert.equal(ddl.status,'committed')
+  const values=Array.from({length:32},(_,k)=>`(${k},0,?)`)
+  const seed=await store.write([{
+   sql:`INSERT INTO counters VALUES ${values.join(',')}`,params:Array(32).fill('x'.repeat(256)),expect:32
+  }],{id:'seed',durability:'normal'})
+  assert.equal(seed.status,'committed')
   let reads=0,writes=0
   for(let round=0;round<10;round++){
-        const write = round % 5 < 2
-        const key = (round * 7919) % config.keys
-        const options = { priority: Math.floor(round / 5) % 5, sessionId: `s${key % 64}` }
-        const result = write
-          ? await stores[i].write([{ sql: 'UPDATE bench_data SET n=n+1 WHERE k=?', params: [key], expect: 1 }],
-              { ...options, id: `bench:${i}:update:${round}`, durability: round % 5 === 0 ? 'full' : 'normal' })
-          : await stores[i].read([{ sql: 'SELECT k,n,body FROM bench_data WHERE k=?', params: [key] }], options)
-          assert.ok(result.status === 'committed' || result.status === 'duplicate', `unexpected status: ${result.status}`)
-          if (!write) checkSample(result.rows, key)
-   if(write)writes++;else reads++
+   const write=round%5<2,key=(round*7919)%32
+   const options={priority:Math.floor(round/5),sessionId:`s${key}`}
+   const result=write
+    ?await store.write([{sql:'UPDATE counters SET n=n+1 WHERE k=?',params:[key],expect:1}],
+      {...options,id:`update:${round}`,durability:round%5===0?'full':'normal'})
+    :await store.read([{sql:'SELECT k,n,body FROM counters WHERE k=?',params:[key]}],options)
+   assert.ok(result.status==='committed'||result.status==='duplicate',`unexpected status: ${result.status}`)
+   if(write)writes++
+   else{checkSample(result.rows,key);reads++}
   }
-  const verify=await store.read([{sql:'SELECT SUM(n) AS total FROM bench_data'}])
+  const verify=await store.read([{sql:'SELECT SUM(n) AS total FROM counters'}])
   assert.equal(verify.status,'committed')
   checkProgress(reads,writes,verify.rows[0][0].total)
  }

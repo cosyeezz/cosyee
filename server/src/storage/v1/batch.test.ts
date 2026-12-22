@@ -3,12 +3,15 @@ import {it} from './storage.fixture.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import {DatabaseSync} from 'node:sqlite'
+import {createRequire} from 'node:module'
 import {Storage,type Step,type Store} from './core.ts'
 import type {BatchItem,BatchStore} from './batch.ts'
 import {mockStore} from './mock.ts'
 import {Metrics} from './metrics.ts'
 import {Partitions} from './partitions.ts'
+
+// Vitest 2 resolves the prefix-only built-in as a package on static import.
+const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
 it('batch contract',async({root})=>batchTest(root))
 it('batch faults',async({root})=>batchFaults(root))

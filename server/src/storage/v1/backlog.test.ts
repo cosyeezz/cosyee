@@ -2,7 +2,6 @@ import {it} from './storage.fixture.ts'
 import assert from 'node:assert/strict'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { Storage } from './core.ts'
 import { TaskQueue } from './tasks.ts'
 
 const messages = 128
