@@ -54,6 +54,13 @@ export function createObservability(options:Options) {
     }
   }
   const timer=enabled && options.auto ? setInterval(tick,storage?250:5000).unref():undefined
+  // 工作线程一次只处理一个查询；界面会同时查概览和告警，这里排队，避免后到的报 busy。
+  let turn:Promise<unknown>=Promise.resolve()
+  function snapshot(query:Parameters<typeof pipe.snapshot>[0]){
+    const next=turn.then(()=>pipe.snapshot(query))
+    turn=next.catch(()=>{})
+    return next
+  }
   function authorize(ctx:Principal,action?:Action) {
     const grant=options.resolve(ctx.subject)
     const purpose=action?.op==='ack' || action?.op==='mute' || action?.op==='export' || action?.op==='diagnose' || action?.op==='expand'?action.op:'query'
@@ -67,7 +74,7 @@ export function createObservability(options:Options) {
   async function action(principal:Principal,action:Action) {
     if('selection' in action && (action.selection?.length??0)>128)throw Error('invalid selection')
     const grant=authorize(principal,action)
-    const page=await pipe.snapshot({analysis:{principal,grant,action}})
+    const page=await snapshot({analysis:{principal,grant,action}})
     authorize(principal,action)
     if(page.denied)throw Error('denied')
     if(page.result===undefined) {
@@ -78,7 +85,7 @@ export function createObservability(options:Options) {
   }
   async function overview(ctx:Principal,cursor=0){
     authorize(ctx)
-    const page=await pipe.snapshot({cursor})
+    const page=await snapshot({cursor})
     authorize(ctx)
     const now=Date.now()
     return {health:health.read(now), rows:healthRows(page.series,now),next:page.nextCursor,

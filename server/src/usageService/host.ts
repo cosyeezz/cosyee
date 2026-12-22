@@ -75,7 +75,8 @@ export async function openUsageHost(o: { dir: string; price?: () => PriceTable; 
         if (closing) return { code: 503 };
         try {
           const data = op === 'detail' ? await port.detail(q, id, signal)
-            : op === 'export' ? await port.exportPage(q, signal) : await port.query(q, signal);
+            : op === 'export' ? await port.exportPage(q, signal) : await port.query(q, signal).then(async page => page.archiveBacklog === null ? page
+                : { ...page, archiveBacklog: await copy!.pending() });
           return { code: 200, data };
         } catch (error) {
           return { code: error instanceof Denied ? 400 : 503 };

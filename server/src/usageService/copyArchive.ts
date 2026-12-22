@@ -47,6 +47,13 @@ export function createCopyArchive(o:{hot:DataStore;partitions:Partitions;interva
  let started=false,stopped=false,delay=interval,backlog=false
  // 核对不过的明细本次运行内不再取，否则会一直占住队首；重启后重新核对。
  const bad=new Set<string>()
+ // 已复制的明细仍留在热库，不能按热库行数算待归档。
+ async function pending(){
+  await ensureSchema(hot,registry,4)
+  const [{n}]=await read(hot,`SELECT count(*) n FROM detail d WHERE d.t<=?
+   AND NOT EXISTS(SELECT 1 FROM usage_copy c WHERE c.k=d.k AND c.v=d.v AND c.h=d.h)`,now()-day)
+  return Number(n)
+ }
  async function round(){
   const at=now()
   stats.lastAt=at
@@ -90,6 +97,7 @@ export function createCopyArchive(o:{hot:DataStore;partitions:Partitions;interva
  return {
   async start(){if(started)return;started=true;stopped=false;await run()},
   run,
+  pending,
   async stop(){started=false;stopped=true;clearTimeout(timer);await running},
   stats:()=>({...stats})
  }

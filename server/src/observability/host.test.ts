@@ -88,6 +88,9 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
     const list = async () => (await (await action({ op: 'list' })).json()).rows;
     const incidents = await list();
     expect(incidents).toMatchObject([{ rule: 'disk' }]);
+    // 健康页每次同时查概览和告警。
+    const both = await Promise.all(Array.from({ length: 4 }, () => [request('overview', {}), action({ op: 'list' })]).flat());
+    expect(both.map(r => r.status)).toEqual(Array(8).fill(200));
     const [{ id }] = incidents;
     expect((await action({ op: 'ack', id })).status).toBe(200);
     expect((await action({ op: 'mute', id, period: 'hour' })).status).toBe(200);
