@@ -1,0 +1,59 @@
+.us-view {
+  container-type: inline-size;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  padding: var(--sp-4);
+}
+.us-view :is(h2, h3, p) { margin: var(--sp-2) 0; }
+.us-view h2 { font-size: var(--fs-lg); margin-right: auto; }
+.us-view h3 { font-size: var(--fs-md); margin-top: var(--sp-5); }
+.us-view p, .us-grid { color: var(--text-2); font-size: var(--fs-xs); }
+.us-view .us-risk { border-left: 3px solid var(--dot-attention); padding-left: var(--sp-2); color: var(--text); }
+.us-view summary { cursor: pointer; padding-block: var(--sp-2); }
+.us-actions, .us-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); padding-block: var(--sp-2); }
+/* The kit's light-theme base rule (0,3,0) overrides selected chips (0,2,0) even without hover. */
+.us-actions.us-choices > button.ui-chip.is-selected[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  padding-inline: var(--sp-2);
+}
+.us-choices > .ui-chip[aria-pressed="true"]::before {
+  content: "";
+  flex: none;
+  width: var(--sp-1);
+  height: var(--sp-2);
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.us-line { justify-content: space-between; }
+.us-line > :first-child { margin-right: auto; }
+.us-line > :not(:first-child) { text-align: right; }
+.us-record { border-bottom: 1px solid var(--border); }
+.us-grid, .us-columns { display: grid; gap: var(--sp-4); margin-block: var(--sp-3); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.us-grid strong { display: block; color: var(--text); font-size: var(--fs-lg); }
+.us-grid .ui-input { width: 100%; min-width: 0; box-sizing: border-box; display: block; }
+.us-columns { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2) var(--sp-6); }
+.us-line .ui-meter { flex-basis: 100%; }
+.us-trend { display: grid; align-items: center; grid-template-columns: 5ch minmax(0, 1fr) 12ch; gap: var(--sp-3); padding-block: var(--sp-1); }
+.us-trend > :last-child { text-align: right; }
+.us-trend .ui-meter + .ui-meter { margin-top: var(--sp-1); }
+.us-preview { max-width: 1024px; margin: auto; background: var(--bg); color: var(--text); font: var(--fs-sm) system-ui; }
+.us-preview > .us-actions { padding: var(--sp-4); background: var(--bg-sidebar); }
+.us-preview aside { max-width: 390px; margin-left: auto; background: var(--bg-sidebar); }
+@container (min-width: 600px) {
+  .us-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .us-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .us-grid strong { font-size: var(--fs-xl); }
+}
+@container (max-width: 280px) {
+  .us-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse) {
+  :is(.us-view, .us-preview) :is(.ui-chip, .ui-btn, .ui-input, summary) { min-height: var(--ctl-xl); }
+}
