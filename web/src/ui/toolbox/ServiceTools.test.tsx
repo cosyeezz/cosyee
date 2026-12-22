@@ -41,9 +41,11 @@ function Surface({ account }: { account?: string }) {
 }
 const cells = () => [...document.querySelectorAll<HTMLElement>('[data-toolbox-cell]')].map(el => el.dataset.toolboxCell);
 const click = async (text: string) => {
-  const el = [...document.querySelectorAll<HTMLElement>('button, summary, [role="menuitem"]')].find(b => b.textContent === text);
+  const scope = document.querySelector('.cz-service-scrim') ?? document;
+  const el = [...scope.querySelectorAll<HTMLElement>('button, summary, [role="menuitem"]')].find(b => b.textContent === text);
   expect(el, text).toBeDefined();
-  await act(async () => { el!.click(); await vi.dynamicImportSettled(); });
+  await act(async () => el!.click());
+  await act(async () => { await vi.dynamicImportSettled(); });
 };
 
 it.each([false, 'offline'])('开关 %s 时无新按钮或工具占位', async enabled => {
