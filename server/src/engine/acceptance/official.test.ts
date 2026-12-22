@@ -39,15 +39,14 @@ function isolate() {
 function track() {
   const roots = new Set<number>();
   const extensions: string[][] = [];
-  // 本机 Pi 按白名单重建环境，会丢掉测试的回环代理与临时用户目录。仅补隔离变量，不改命令、账号或协议。
+  // 产品会去掉 PI_*，这里只补回离线开关；代理与用户目录必须由产品自己传给 Pi。
   type Launch = { args: string[]; envPairs: string[] };
   const proto = ChildProcess.prototype as ChildProcess & { spawn(options: Launch): number };
   const spawn = proto.spawn;
   const guard = vi.spyOn(proto, 'spawn').mockImplementation(function (this: ChildProcess, opts: Launch) {
     if (opts.envPairs?.some(v => v.startsWith('COSYEE_PI_PIPE='))) {
-      for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY', 'PI_OFFLINE']) {
-        if (!opts.envPairs.some(v => v.startsWith(key + '='))) opts.envPairs.push(key + '=' + process.env[key]);
-      }
+      for (const key of ['USERPROFILE', 'APPDATA', 'HTTPS_PROXY', 'NODE_USE_ENV_PROXY']) expect(opts.envPairs).toContain(key + '=' + process.env[key]);
+      opts.envPairs.push('PI_OFFLINE=1');
       extensions.push(opts.args.filter(v => v.endsWith('.mjs')).map(v => path.basename(v)));
     }
     const result = spawn.call(this, opts);

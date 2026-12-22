@@ -1,5 +1,6 @@
 import { piModelProbe, type PiProbe } from '../adapters/pi/probe.js';
 import { isAbsolute } from 'node:path';
+import { piAccountEnv } from '../../accounts/pi-env.js';
 import { fault, type DriverSpawnOptions } from '../contract.js';
 export type PiLaunch = (accountId: string) => { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
 
@@ -19,14 +20,13 @@ export function piEnvironment(resolve: PiLaunch | undefined, owner: PiOwner | un
       args[prefix.length] !== '--mode' || args[prefix.length + 1] !== 'rpc') {
     throw fault('ACCOUNT_UNAVAILABLE', 'Pi 启动归属不符');
   }
-  const result: NodeJS.ProcessEnv = { PI_CODING_AGENT_DIR: site.dir, PI_SKIP_VERSION_CHECK: '1',
-    PI_TELEMETRY: '0', COSYEE_SESSION_ID: id, COSYEE_PI_PIPE: env.COSYEE_PI_PIPE };
+  // 与旧引擎同一套环境：保留代理与用户目录，去掉各家密钥和内部变量。
+  const result = piAccountEnv(site.dir);
+  for (const key of Object.keys(result)) if (/^(COSYEE_PI_|CODEX_HOME$)/i.test(key)) delete result[key];
+  Object.assign(result, { COSYEE_SESSION_ID: id, COSYEE_PI_PIPE: env.COSYEE_PI_PIPE });
   if (site.provider) result.COSYEE_PI_PROVIDER = site.provider;
   for (const key of ['COSYEE_PI_RELOAD_MARKER', 'COSYEE_PI_CANONICAL_TOOLS', 'COSYEE_PI_BOOT_ACTIVE_NATIVE']) {
     if (env[key] !== undefined) result[key] = env[key];
-  }
-  for (const key of ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'LANG']) {
-    if (process.env[key] !== undefined) result[key] = process.env[key];
   }
   return result;
 }

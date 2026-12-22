@@ -1,5 +1,5 @@
 import { piModelProbe } from '../adapters/pi/probe.js';
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { piEnvironment } from './piLaunch.js';
 
 const command = process.execPath;
@@ -14,6 +14,16 @@ it('resolves Pi from live ownership without forwarding unrelated credentials', (
   expect(result).toMatchObject(env);
   expect(result).not.toHaveProperty('OPENAI_API_KEY');
   expect(result).not.toHaveProperty('CODEX_HOME');
+});
+
+afterEach(() => vi.unstubAllEnvs());
+it('保留代理与用户目录，不带入服务端的密钥和内部变量', () => {
+  const kept = { HTTPS_PROXY: 'http://127.0.0.1:1', NODE_USE_ENV_PROXY: '1', USERPROFILE: cwd, APPDATA: cwd };
+  const dropped = { ANTHROPIC_API_KEY: 'fake', COSYEE_AGENT_TOKEN: 'fake', CODEX_HOME: cwd, COSYEE_PI_PROVIDER: 'old' };
+  for (const [key, value] of Object.entries({ ...kept, ...dropped })) vi.stubEnv(key, value);
+  const result = piEnvironment(site, owner, command, args, { cwd, env });
+  expect(result).toMatchObject({ ...kept, ...env });
+  for (const key of Object.keys(dropped)) expect(result).not.toHaveProperty(key);
 });
 
 it.each([{ COSYEE_SESSION_ID: 'old' }, { PI_CODING_AGENT_DIR: cwd + '-other' },
