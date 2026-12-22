@@ -228,7 +228,14 @@ async function handle(cmd) {
       send({ type: 'message_end', message: { role: 'assistant', usage: { input: 8, output: 4 } } });
       send({ type: 'tool_execution_start', toolName: 'read', toolCallId: 'read1', args: { path: 'file' } });
       send({ type: 'tool_execution_update', toolCallId: 'read1', partialResult: 'partial' });
-      send({ type: 'tool_execution_end', toolCallId: 'read1', result: { content: [{ type: 'text', text: 'file' }] } });
+      let content = [{ type: 'text', text: 'file' }];
+      if (cmd.message === 'large-result') {
+        content = [{ type: 'text', text: 'x'.repeat(1800) }, { type: 'image', data: 'AA==', mimeType: 'image/png' }];
+        const patch = await hooks.tool_result({ toolName: 'read', toolCallId: 'read1', isError: false, content });
+        content = patch?.content ?? content;
+        log({ modelContent: content });
+      }
+      send({ type: 'tool_execution_end', toolCallId: 'read1', result: { content } });
       return finish();
     case 'test_gate':
       return reply((await hooks.tool_call({ toolName: cmd.toolName, input: cmd.input ?? {} })) ?? {});

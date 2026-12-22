@@ -497,3 +497,26 @@ async function setCapabilities(caps: Record<string, {
     version: 1, baseUrl: 'https://example.test/v1', models: caps,
   }));
 }
+
+it.each(['正常', '无回查工具', '宿主异常'])('Pi 大结果：%s，模型按需换文字，界面始终显示原文和图片', async mode => {
+  const spec = await f.spec();
+  if (mode !== '无回查工具') spec.resources.cosyeeTools.push({ name: 'tool_result_search', category: 'other', description: '回查', inputSchema: {} });
+  const toolResult = vi.fn<NonNullable<typeof f.ctx.host.toolResult>>(async () => {
+    if (mode === '宿主异常') throw new Error('offline');
+    return { content: [{ type: 'text', text: '摘要' }] };
+  });
+  f.ctx.host.toolResult = toolResult;
+  const s = await driver.start(spec, emit);
+  await s.prompt(turn('large-result'));
+  await ended();
+  const original = { type: 'text', text: 'x'.repeat(1800) };
+  const image = { type: 'image', data: 'AA==', mimeType: 'image/png' };
+  expect(toolResult).toHaveBeenCalledTimes(mode === '无回查工具' ? 0 : 1);
+  expect((await trace()).find(row => row.modelContent)?.modelContent).toEqual([
+    mode === '正常' ? { type: 'text', text: '摘要' } : original, image,
+  ]);
+  const frames = f.events.filter(e => e.kind === 'message').map(e => e.data);
+  expect(frames).toContainEqual(expect.objectContaining({ type: 'user', message: expect.objectContaining({ content: [
+    expect.objectContaining({ type: 'tool_result', tool_use_id: 'read1', content: [original, image] }),
+  ] }) }));
+});
