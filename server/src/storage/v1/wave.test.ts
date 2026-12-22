@@ -18,21 +18,21 @@ async function waveTest(root:string){
   // Observe real dispatches and SQLite commits without enabling product diagnostics.
   const file=join(root,'commits')
   writeFileSync(file,'')
-  const hooks:{__batchCount?:(event:string,value:any,serial:number,full:boolean)=>void}={}
+  let observe:((event:string,value:any,serial:number,full:boolean)=>void)|undefined
   const store=s as any,writer=store.lanes[0]
   const gather=store.gather.bind(store),request=writer.request.bind(writer)
   store.gather=(reads:unknown[])=>{
-   hooks.__batchCount?.('gather',reads.length,0,false)
+   observe?.('gather',reads.length,0,false)
    return gather(reads)
   }
   writer.request=async(data:any)=>{
    if(data.kind!=='write')return request(data)
    const members=data.batch??[data]
-   if(data.batch?.some((m:any)=>m.durability!==data.durability))hooks.__batchCount?.('joined',data.id,0,false)
-   hooks.__batchCount?.('seal',members.map((m:any)=>m.id),0,false)
+   if(data.batch?.some((m:any)=>m.durability!==data.durability))observe?.('joined',data.id,0,false)
+   observe?.('seal',members.map((m:any)=>m.id),0,false)
    const result=await request(data)
    const commits=readFileSync(file,'utf8')
-   hooks.__batchCount?.('returned',result.status,commits.length,commits.endsWith('F'))
+   observe?.('returned',result.status,commits.length,commits.endsWith('F'))
    return result
   }
   for(const enabled of [false,true]){
@@ -52,7 +52,7 @@ async function waveTest(root:string){
    const batches:string[][]=[],confirmed=new Set<string>()
    let active=false,dependent=0,gathers=0,early=0
    const order:number[]=[]
-   hooks.__batchCount=(event:string,value:any,serial:number,full:boolean)=>{
+   observe=(event,value,serial,full)=>{
     if(event==='gather'){gathers++;release()}
     if(event==='seal'){active=true;batches.push(value);release()}
     if(event==='returned'){
@@ -72,7 +72,7 @@ async function waveTest(root:string){
    })
    await arrived
    await Promise.all([last,...Array.from({length:9},(_,i)=>submit(prefix+':'+i))])
-   delete hooks.__batchCount
+   observe=undefined
    lanes.forEach((l:any,i:number)=>{l.request=originals[i]})
    assert.deepEqual(batches.map(b=>b.length),enabled?[10]:[9,1])
    assert.equal(confirmed.size,10);assert.equal(early,0);assert.equal(gathers,+enabled)
@@ -88,7 +88,7 @@ async function waveTest(root:string){
    const order:number[]=[],full:boolean[]=[],seals:string[][]=[]
    let joined=0,admit!:()=>void
    activity.yieldFor=()=>new Promise<void>(done=>{admit=done})
-   hooks.__batchCount=(event:string,v:any,n:number,f:boolean)=>{
+   observe=(event,v,n,f)=>{
     if(event==='seal')seals.push(v)
     if(event==='joined')joined++
     if(event==='returned'){order.push(n);full.push(f)}
@@ -101,7 +101,7 @@ async function waveTest(root:string){
    const front=Array.from({length:mode==='fallback'?0:mode==='capacity'?64:2},(_,i)=>add(mode+':front:'+i))
    admit()
    const results=await Promise.all([...front,bg])
-   delete hooks.__batchCount
+   observe=undefined
    activity.yieldFor=originalYield
    assert(results.slice(0,-1).every(r=>r.status==='committed'))
    const failed=mode==='conflict',combined=failed||mode==='joined'
@@ -129,7 +129,7 @@ async function waveTest(root:string){
   await waiting
   let barrier!:Promise<Result>
   const seals:string[][]=[]
-  hooks.__batchCount=(event:string,ids:any)=>{
+  observe=(event,ids)=>{
    if(event==='gather')queueMicrotask(()=>{barrier=add('cut',0,false)})
    if(event==='seal')seals.push(ids)
   }
@@ -141,12 +141,12 @@ async function waveTest(root:string){
   assert.deepEqual(seals,[['early'],['cut'],['late']])
   readLanes.forEach((l:any,i:number)=>{l.request=send[i]})
   const seen:string[][]=[]
-  hooks.__batchCount=(e:string,value:any)=>{if(e==='seal')seen.push(value)}
+  observe=(e,value)=>{if(e==='seal')seen.push(value)}
   const results=await Promise.all([add('before'),add('barrier',0,false),add('after'),add('maintenance',4,false)])
   assert(results.every((r:Result)=>r.status==='committed'))
   assert.equal(seen.length,4)
   assert(seen.findIndex(b=>b.includes('before'))<seen.findIndex(b=>b.includes('after')))
-  delete hooks.__batchCount
+  observe=undefined
   assert.notEqual((await s.read([{sql:'SELECT * FROM absent_wave'}],{priority:0,batchable:true})).status,'committed')
   assert.equal((await s.read([{sql:'SELECT COUNT(*) AS n FROM wave'}])).rows[0][0].n,24+6+64+4+3)
   const pending=add('closing')

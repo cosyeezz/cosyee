@@ -56,16 +56,13 @@ class Activity {
   for(;;){
    const delay=Math.min(end,this.until)-performance.now()
    if(delay<=0)return
-   const trace=(globalThis as any).__stepTrace
-   const due=trace?performance.now()+delay:0
    await new Promise<void>(resolve=>setTimeout(resolve,delay))
-   trace?.timers.push([due,performance.now()])
   }
  }
 }
 export class Store implements BatchStore{
  private lanes:Lane[]=[]
- private batches=new Map<string,{items:any[],result:Promise<any>,arrivals?:number[]}>()
+ private batches=new Map<string,{items:any[],result:Promise<any>}>()
  private waveReads=new Set<Promise<Result>>()
  private endGather?:()=>void
  // A single fixed snapshot, never the next wave. No SQLite transaction is open here.
@@ -143,9 +140,6 @@ export class Store implements BatchStore{
   const key=batch?JSON.stringify([options.durability,options.priority,options.timeoutMs,compact]):''
   const timed=kind==='writeBatch'||kind==='write'&&(options as WriteOptions).timing===true
   const item={timing:timed,steps:input,id,deadline,cancel:batch?sharedZero:undefined,durability:options.durability}
-  const trace=process.env.TEST_CANDIDATE_SNAPSHOT&&(globalThis as any).__stepTrace
-  const probe=options.priority===0&&process.env.TEST_CANDIDATE_SNAPSHOT&&(globalThis as any).__storageProbe
-  const count=process.env.TEST_CANDIDATE_SNAPSHOT&&(globalThis as any).__batchCount
   // Independent small maintenance writes may opt into a stronger outer COMMIT.
   // Keep the original member durability for the idempotence digest.
   const tail=kind==='write'&&(options as WriteOptions).joinFullTail===true&&!options.batchable&&
@@ -154,7 +148,6 @@ export class Store implements BatchStore{
    !/\b(RETURNING|ROLLBACK)\b/i.test(input[0].sql)
   const wave=options.priority===0&&options.batchable===true&&!options.signal&&options.timeoutMs===undefined&&options.durability!=='normal'
   if(lane===this.lanes[0]){
-   count?.('enqueue',id,kind)
    if(!tail&&(!batch||!this.batches.has(key))){
     // An intervening incompatible writer is a seal boundary, even while queued.
     this.endGather?.()
@@ -172,17 +165,14 @@ export class Store implements BatchStore{
    const existing=this.batches.get(key)
    if(existing&&existing.items.length<capacity){
     const index=existing.items.push(item)-1
-    existing.arrivals?.push(start)
     if(index+1===capacity)this.endGather?.()
     return existing.result.then(r=>own(r,index))
    }
   }
   const items=[item]
-  const arrivals=batch&&(probe||trace)?[start]:undefined
   const dispatch=()=>lane.queue.run<Result>(async()=>{
    if(wave&&compact&&!this.closing&&items.length<capacity&&this.waveReads.size&&
       this.waveReads.size<=capacity-items.length&&this.batches.get(key)?.items===items&&lane.queue.depth===1){
-    count?.('gather',items.length,this.waveReads.size)
     await this.gather([...this.waveReads])
    }
    const flag=new Int32Array(options.signal?new SharedArrayBuffer(4):sharedZero)
@@ -195,28 +185,10 @@ export class Store implements BatchStore{
     const run=performance.now()
     this.metrics.tryEmit('queueWait',run-start,ids)
     if(batch&&this.batches.get(key)?.items===items)this.batches.delete(key)
-    if(count&&lane===this.lanes[0])count('seal',items.map(x=>x.id),kind)
-    const result=await lane.request({kind,probe:!!probe||!!trace,detail:!!trace,countCommit:!!count||!!trace,steps:data?.items?undefined:input,items:members,ids:data?.ids,timing:batch?items.some(x=>x.timing):timed,id,cancel:flag.buffer,deadline,durability,batch:batch?items:undefined})
+    const result=await lane.request({kind,steps:data?.items?undefined:input,items:members,ids:data?.ids,timing:batch?items.some(x=>x.timing):timed,id,cancel:flag.buffer,deadline,durability,batch:batch?items:undefined})
     if(result.barrierMs!==undefined)this.metrics.tryEmit('barrierMs',result.barrierMs)
     delete result.barrierMs
     if(result.timing)result.timing.at=run
-    if(count&&lane===this.lanes[0]){
-     count('returned',result.status,result.commitOrder,result.fullCommit)
-    }
-    if(trace&&result.probe){
-     const reply=performance.now()
-     const [entered,done,commit,commitStart,locked,cpStart,cpEnd,origin]=result.probe
-     const [scheduled,wake]=trace.wakes.get(lane.queue)
-     trace.events.push({kind,commitOrder:result.commitOrder,fullCommit:result.fullCommit,joinedTail:batch&&items.length>arrivals!.length,session:this===trace.sessions,writer:lane===this.lanes[0],start,scheduled,wake,run,entered,locked,commitStart,commit,cpStart,cpEnd,done,reply,origin,
-      members:batch?items.slice(0,arrivals!.length).map((x,i)=>[Number(x.id!.split(':').pop()),arrivals![i]]):undefined})
-     if(!probe)delete result.probe
-    }
-    if(count||trace){delete result.commitOrder;delete result.fullCommit}
-    if(probe&&result.probe){
-     const [entered,done,commit,commitStart]=result.probe
-     probe(kind,run-start,entered-run+performance.now()-done,commit,arrivals,run,done-entered,commitStart)
-     delete result.probe
-    }
     const written=kind==='write'||kind==='writeBatch'
     this.metrics.tryEmit(written?'write':kind==='lookupBatch'?'read':kind,performance.now()-run,ids)
     if(written)this.metrics.tryEmit('transaction',performance.now()-run,ids)
@@ -237,7 +209,6 @@ export class Store implements BatchStore{
      const index=front.items.push({...item,cancel:sharedZero})-1
      this.batches.delete(fullKey)
      this.endGather?.()
-     count?.('joined',id,index)
      return front.result.then((r:any)=>own(r,index)) as Promise<Result>
     }
     this.endGather?.()
@@ -267,7 +238,7 @@ export class Store implements BatchStore{
    if(batch&&this.batches.get(key)?.items===items)this.batches.delete(key)
   })
   if(batch){
-   this.batches.set(key,{items,result:op,arrivals})
+   this.batches.set(key,{items,result:op})
    return op.then((r:any)=>own(r,0))
   }
   return op
@@ -309,22 +280,17 @@ export class Store implements BatchStore{
  async backup(path:string){
   if(this.closing||!this.ready)throw Error('closed')
   const task=(async()=>{
-   const trace=process.env.TEST_CANDIDATE_SNAPSHOT&&(globalThis as any).__backupProbe
-   const start=performance.now()
    this.backupLane??=(async()=>{
     const lane=new Lane(this.file,true)
     if(!(await lane.request()).ready)throw Error('backup unavailable')
     return lane
    })()
    const lane=await this.backupLane
-   const ready=performance.now()
    return lane.queue.run<Result>(async()=>{
-    const run=performance.now(),gap=run-this.backupFinished
+    const gap=performance.now()-this.backupFinished
     // Only repeats within the same busy period inherit the I/O budget.
     if(gap<250&&this.backupCooldown>0)await this.activity.yieldFor(this.backupCooldown)
-    const send=performance.now()
-    const result=await lane.request({kind:'backup',path,deadline:Date.now()+30000,trace:!!trace})
-    if(trace)trace({start,init:ready-start,queue:run-ready,gap,cooldown:send-run,roundTrip:performance.now()-send,...result.timing,status:result.status})
+    const result=await lane.request({kind:'backup',path,deadline:Date.now()+30000})
     if(result.status==='committed'){
      const size=(await stat(path)).size
      this.backupFinished=performance.now()

@@ -204,10 +204,7 @@ export class Scheduler {
     if (this.#busy || !this.#count) return
     this.#busy = true
     // Yield even for immediately resolved work. A P4 job represents one slice.
-    const trace=(globalThis as any).__stepTrace
-    const scheduled=trace?performance.now():0
     setImmediate(async () => {
-      if(trace)trace.wakes.set(this,[scheduled,performance.now()])
       if (!this.#count) {
         this.#busy = false
         return

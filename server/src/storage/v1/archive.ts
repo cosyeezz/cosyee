@@ -153,10 +153,6 @@ export class ArchivePump {
   const id=identity(ref)
   const plan=await this.adapter.plan(ref)
   const fence:Step={sql:`DELETE FROM storage_archive WHERE id=? AND claim=? AND expires>${now}`,params:[id,claim],expect:1}
-  const phase=(name:ArchivePhase)=>{
-   if(process.env.TEST_CANDIDATE_SNAPSHOT)(globalThis as any).__archivePhase?.(name)
-   if(name!=='cleaned'&&signal?.aborted)throw Error('cancelled')
-  }
   if(signal?.aborted)throw Error('cancelled')
   if('expired' in plan){
    // Business must already have an irreversible same-version expiry marker. Confirm it
@@ -199,16 +195,16 @@ export class ArchivePump {
    if(prior.status!=='committed'&&prior.status!=='unknown')throw Error('cold unavailable')
    // The same ID and canonical plan are required even after a positive lookup.
    await checked(cold,op,plan.write)
-   phase('copied')
+   if(signal?.aborted)throw Error('cancelled')
    const state=await inspectTarget(cold,ref,verify,checkBody)
    if(state.status==='unknown')throw Error('cold unavailable')
    if(state.status!=='verified')throw Error('cold verification mismatch')
-   phase('verified')
+   if(signal?.aborted)throw Error('cancelled')
    const proof=hash(...binding)
    await checked(this.source,`archive:proof:${claim}`,[
     {sql:`INSERT INTO storage_archive_proof VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE part=excluded.part AND digest=excluded.digest AND proof=excluded.proof`,params:[id,ref.partition,ref.digest,proof],expect:1},
     {sql:`UPDATE storage_archive SET proof=? WHERE id=? AND claim=? AND expires>${now} AND (proof IS NULL OR proof=?)`,params:[proof,id,claim,proof],expect:1}])
-   phase('proved')
+   if(signal?.aborted)throw Error('cancelled')
    const final=await inspectTarget(cold,ref,verify,checkBody)
    if(final.status!=='verified')throw Error('cold verification changed')
    const current=await this.partitions.instance(ref.partition,cold)
@@ -218,7 +214,6 @@ export class ArchivePump {
     AND EXISTS(SELECT 1 FROM storage_archive_proof WHERE id=? AND part=? AND digest=? AND proof=?)
     AND EXISTS(SELECT 1 FROM storage_archive_binding WHERE id=? AND part=? AND token=? AND generation=? AND op=? AND digest=?)`,
     params:[id,claim,proof,ref.key,ref.revision,ref.digest,ref.partition,id,ref.partition,ref.digest,proof,...binding]}])
-   phase('cleaned')
   },()=>{throw Error('archive expired')})
  }
 }

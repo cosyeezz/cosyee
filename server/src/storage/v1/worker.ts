@@ -106,11 +106,9 @@ async function publishBackup(path:string,deadline:number){
  closeSync(openSync(tmp,'wx',0o600))
  let moved=false
  try{
-  const start=performance.now()
   await backup(db,tmp,{rate:512,progress:()=>{
    if(Date.now()>deadline)throw Error('timeout')
   }})
-  const copied=performance.now()
   if(Date.now()>deadline)throw Error('timeout')
   const {dev,ino}=lstatSync(tmp,{bigint:true})
   const previous=lstatSync(path,{bigint:true,throwIfNoEntry:false})
@@ -121,13 +119,11 @@ async function publishBackup(path:string,deadline:number){
    moved=true
   }else linkSync(tmp,path)
   lastPublished={path,dev,ino}
-  return {copyStart:start,copy:copied-start,publish:performance.now()-copied}
  }finally{if(!moved)unlinkSync(tmp)}
 }
 let commits=0
 port.on('message',async m=>{
  const entered=performance.now();let commit=0,commitStart=0
- let locked=0,cpStart=0,cpEnd=0
  let begun=false,committing=false
  const full=!reader&&m.durability!=='normal'
  let out:any,failed:number|undefined,stored=false
@@ -140,14 +136,11 @@ port.on('message',async m=>{
    db.exec('BEGIN')
    try{
     db.exec('SELECT count(*) FROM sqlite_master')
-    const timing=await publishBackup(m.path,m.deadline)
-    if(m.trace)out={timing}
+    await publishBackup(m.path,m.deadline)
    }finally{db.exec('ROLLBACK')}
   }
   else if(m.kind==='checkpoint'){
-   if(m.detail)cpStart=performance.now()
    db.exec('PRAGMA wal_checkpoint(PASSIVE)')
-   if(m.detail)cpEnd=performance.now()
   }
   else if(m.kind==='reclaim'){
    const free=()=>Number(prepare('PRAGMA freelist_count').get()?.freelist_count)
@@ -167,7 +160,6 @@ port.on('message',async m=>{
   }else{
    if(full)db.exec('PRAGMA synchronous=FULL')
    db.exec(reader?'BEGIN':'BEGIN IMMEDIATE');begun=true
-   if(m.detail)locked=performance.now()
    if(m.kind==='writeBatch'){
     const budget={bytes:0},items:any[]=[]
     for(const [i,{id,steps}] of m.items.entries()){
@@ -198,11 +190,8 @@ port.on('message',async m=>{
    }else out=perform(m)
    committing=true;commitStart=performance.now();db.exec('COMMIT');commit=performance.now()-commitStart;begun=false
    if(m.timing)stored=full&&(out.items??out.batch??[out]).some((r:any)=>r.status==='committed')
-   if(!reader&&m.countCommit&&process.env.TEST_CANDIDATE_SNAPSHOT){out.commitOrder=commits+1;out.fullCommit=full}
    if(!reader&&++commits%256===0){
-    if(m.detail)cpStart=performance.now()
     db.exec('PRAGMA wal_checkpoint(PASSIVE)')
-    if(m.detail)cpEnd=performance.now()
    }
   }
  }catch(e:any){
@@ -213,5 +202,5 @@ port.on('message',async m=>{
   if(full&&(m.kind==='write'||m.kind==='writeBatch'))db.exec('PRAGMA synchronous=NORMAL')
  }
  if(m.timing)out={...out,timing:{execMs:(commitStart||performance.now())-entered,commitMs:commit,fullCommits:+stored}}
- port.postMessage({...(m.probe?{probe:m.detail?[entered,performance.now(),commit,commitStart,locked,cpStart,cpEnd,performance.timeOrigin]:[entered,performance.now(),commit,commitStart]}:{}),rows:[],...out,status:out?.status??'committed'})
+ port.postMessage({rows:[],...out,status:out?.status??'committed'})
 })
