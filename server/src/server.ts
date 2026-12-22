@@ -964,14 +964,15 @@ async function assembleServer(
   };
   rerenderSkills = () => { browserPlugin(); };
   syncUserSkillBlocks();
+  // Prepare generated local files alongside startup asset synchronization.
+  // This does not open a session, start a CLI or fetch browser documentation.
+  // Runs before the watcher starts, otherwise its own file activity triggers a second render.
+  try { withStartupAssets(() => mainPlugins.prepare()); }
+  catch (error) { console.warn('准备主会话内置技能失败，将在使用时重试', error); }
   const stopSkillWatcher = watchSkillAssets({ repoRoot: sourceRepo, userRoot: userAssetsDir }, () => {
     rerenderSkills();
     checkGlobalInjection();
   });
-  // Prepare generated local files alongside startup asset synchronization.
-  // This does not open a session, start a CLI or fetch browser documentation.
-  try { withStartupAssets(() => mainPlugins.prepare()); }
-  catch (error) { console.warn('准备主会话内置技能失败，将在使用时重试', error); }
   setDelegatePluginDir(browserPlugin);
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
