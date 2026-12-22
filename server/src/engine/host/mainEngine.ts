@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   applyEngineEvent, createEngineSessionState, type ConfigureSession, type EngineError, type EngineEvent,
-  type EngineMessage, type EngineQueueItem, type PromptReply, type QueueItem,
+  type EngineMessage, type EngineQueueItem, type EngineUsage, type PromptReply, type QueueItem,
   type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
@@ -27,6 +27,7 @@ export interface V2MainOptions {
   control?(subtype: string, extra: Json, timeoutMs?: number): Promise<Json>;
   nativeId(sessionId: string): string | undefined;
   onDelivery?(messageId: string): void;
+  onMainUsage?(usage: EngineUsage, effort?: string): void;
   onSendFailed?(messageId: string, error: unknown): void;
   onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
   onCompaction?(progress: NonNullable<ReturnType<EngineSession['state']>['compaction']>): void;
@@ -165,6 +166,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         if (event.data.truncated) report('回放', fault('CONFLICT', '回合过长，请刷新历史'));
         break;
       case 'message': frame(event.data); return;
+      case 'usage':
+        if (engine !== 'claude') {
+          try { options.onMainUsage?.(event.data, state.settings.effort ?? undefined); }
+          catch { /* 账号查询或记账失败不能中断会话。 */ }
+        }
+        return;
       case 'turn.start': turn = []; break;
       case 'turn.end': {
         const events = turn;

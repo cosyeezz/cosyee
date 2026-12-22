@@ -4922,6 +4922,25 @@ export class Manager {
     const id = init.sessionId;
     return this.dual!.create({
       engine, init, accountId, nativeId, onNativeId,
+      // Claude 走帧采集，委派走 Jobs。只用已绑定账号，不回退到默认账号类型。
+      onMainUsage: engine === 'claude' ? undefined : (u, effort) => {
+        const input = u.input ?? 0, read = u.cacheRead ?? 0, create = u.cacheWrite ?? 0;
+        const total = input + read + create;
+        if (!accountId || !u.requestId || total <= 0 || u.model === '<synthetic>') return;
+        const accountKind = (engine === 'pi' ? this.piAccountKind : this.codexAccountKind)?.(accountId);
+        if (!accountKind) return;
+        // 驱动已按 thread/turn 或 session/response 定位请求；修正和重放必须复用同一账本主键。
+        const child = u.scope === 'subagent';
+        const model = engine === 'pi' ? u.model?.replace(/^[^/]+\//, '') : u.model;
+        emitLedgerRequest(cachePointToRequest({
+          id: u.requestId, turn: 0, model, input, read, create, rate: read * 100 / total,
+          output: u.output ?? undefined, create1h: u.cacheWrite1h ?? undefined, estimated: u.estimated,
+        }, {
+          backend: engine, id: u.requestId, at: u.at, account: accountId, accountKind, session: id,
+          layer: child ? 'native' : 'main', agent: null, toolUseId: child ? u.toolUseId ?? null : null,
+          effort: effort ?? null, reasoning: u.reasoning ?? undefined,
+        }));
+      },
       deny: () => this.denyForSession(id, this.profileOf(id), engine),
       onSendFailed: (messageId, error) => {
         this.foreground.end(id);

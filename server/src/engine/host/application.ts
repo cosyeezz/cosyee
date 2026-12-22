@@ -12,6 +12,7 @@ export type ApplicationContext = LocalDualContext & {
   onDelivery(messageId: string): void;
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
+  onMainUsage?: V2MainOptions['onMainUsage'];
   onCompaction?: V2MainOptions['onCompaction'];
 };
 
@@ -88,7 +89,7 @@ export class DualApplication {
     let session: EngineSession | undefined;
     const branches = new Map<string, string>();
     const runner: V2MainEngine = createV2MainEngine({
-      init, engine, accountId, onContext,
+      init, engine, accountId, onContext, onMainUsage: context.onMainUsage,
       onDelivery: messageId => {
         this.queues?.release(id, runner, messageId);
         onDelivery(messageId);
