@@ -60,8 +60,13 @@ describe('虚拟机浏览器入口', () => {
     await agent('open', { url });
     expect(sim.actions).toContainEqual({ type: 'new', context: 'session:session1' });
     await expect(agent('screenshot', { targetId: 'tab-1' })).rejects.toThrow(/没有可操作/);
+    await agent('new');
+    await user('switch', { targetId: 'tab-2' });
     await expect(agent('screenshot')).resolves.toHaveProperty('data');
+    expect(sim.actions.at(-1)).toMatchObject({ type: 'frame', targetId: 'tab-3' });
+    await agent('close');
     await agent('give', { targetId: 'tab-2', to: 'delegate1' });
+    await expect(agent('give', { caller: 'delegate1', targetId: 'tab-2', to: 'user' })).rejects.toThrow(/子代理/);
     unregisterBrowserCaller(caller);
     entry.release('delegate1');
     await expect(user('list')).resolves.toMatchObject({ tabs: [{ owner: { kind: 'user' } }, { owner: { kind: 'user' } }] });

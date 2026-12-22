@@ -6,6 +6,7 @@ import { HttpError } from '../../workspaces.js';
 import { browserCallerInfo, resolveTransferTarget } from '../caller.js';
 import { BrowserFacade, mapBrowserError } from '../facade.js';
 import { DEFAULT_PROFILE, normalizeUrl, type BrowserManager } from '../manager.js';
+import { checkTabPermission } from '../permissions.js';
 import { VmBrowserManager } from './manager.js';
 import type { BrowserSession } from './session.js';
 
@@ -49,7 +50,7 @@ type Watcher = Awaited<ReturnType<BrowserFacade['watch']>>;
 export class VmBrowserEntry {
   readonly facade?: BrowserFacade;
   private readonly manager?: VmBrowserManager;
-  private readonly viewing = new Map<string, string>();
+  private readonly viewing = new Map<string, Map<string, string>>();
   private readonly streams = new Set<{ id: string; refresh(): void; fail(): void }>();
 
   constructor(private readonly local: BrowserManager, services?: VmBrowserServices) {
@@ -60,7 +61,7 @@ export class VmBrowserEntry {
       network: { ensure: network.ensure.bind(network), state: network.state.bind(network), onState: network.onState.bind(network),
         attachBrowser: network.attachBrowser.bind(network) },
       sandbox: { open: sandbox.open.bind(sandbox), openBrowser: sandbox.openBrowser.bind(sandbox) },
-      profiles: () => local.status().profiles.map(p => ({ profileId: p.id, label: p.name })),
+      profiles: () => local.allTabs().map(p => ({ profileId: p.id, label: p.name })),
       authorize: actor => {
         try {
           const current = lookup(actor.caller);
@@ -84,6 +85,7 @@ export class VmBrowserEntry {
   }
 
   release(caller: string): void {
+    for (const selection of this.viewing.values()) selection.delete(caller);
     for (const kind of ['session', 'delegate'] as const) this.facade?.release({ caller, kind, label: '' });
   }
 
@@ -99,14 +101,17 @@ export class VmBrowserEntry {
     return opened.session;
   }
 
-  private select(id: string, target: string): void {
-    this.viewing.set(id, target);
+  private select(id: string, actor: BrowserTabOwner, target: string): void {
+    const selection = this.viewing.get(id) ?? new Map<string, string>();
+    selection.set(actor.caller, target);
+    this.viewing.set(id, selection);
+    if (actor.kind !== 'user') return;
     for (const stream of this.streams) if (stream.id === id) stream.refresh();
   }
 
   private target(id: string, s: BrowserSession, actor: BrowserTabOwner): string | undefined {
     const tabs = s.list(actor).tabs;
-    return tabs.find(t => t.targetId === this.viewing.get(id))?.targetId ?? tabs[0]?.targetId;
+    return tabs.find(t => t.targetId === this.viewing.get(id)?.get(actor.caller))?.targetId ?? tabs[0]?.targetId;
   }
 
   async request(method: string, path: string, body: Body, agent: boolean): Promise<unknown> {
@@ -121,7 +126,7 @@ export class VmBrowserEntry {
       if (method === 'GET' && path === '/api/browser/profile-tabs') {
         return { profiles: this.local.allTabs().map(p => {
           const s = this.manager?.current(p.id);
-          return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)).tabs ?? [] };
+          return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)?.get(user.caller)).tabs ?? [] };
         }) };
       }
       if (method !== 'POST') throw unsupported();
@@ -148,7 +153,7 @@ export class VmBrowserEntry {
       if (!target || !s.list(actor).tabs.some(t => t.targetId === target)) throw new HttpError(404, '没有可操作的标签页，请先打开网址');
       switch (action) {
         case 'open': case 'new': case 'switch':
-          this.select(id, target);
+          this.select(id, actor, target);
           if (url) await s.operate(actor, target, { type: 'navigate', url });
           return { targetId: target, url, title: '' };
         case 'close': await s.operate(actor, target, { type: 'close' }); break;
@@ -163,9 +168,14 @@ export class VmBrowserEntry {
           await s.control(actor, target, body.owner); break;
         case 'give': {
           const to = lookup(resolveTransferTarget(String(body.to ?? ''), actor.caller));
-          const from = s.list(actor).tabs.find(t => t.targetId === target)!.owner.caller;
           // 移交接收方可能从未打开过面板，也必须登记，以便委派结束时归还。
           if (await this.open(id, to) !== s) throw noExit();
+          const tab = s.list(actor).tabs.find(t => t.targetId === target);
+          if (!tab) throw new HttpError(404, '标签页已关闭或移交');
+          const from = tab.owner.caller;
+          const permission = checkTabPermission({ action: 'give', targetId: target, paused: tab.paused, viaAgent: agent,
+            actor: browserCallerInfo(actor.caller)!, target: browserCallerInfo(to.caller)!, tabOwner: tab.owner });
+          if (!permission.allowed) throw new HttpError(403, permission.reason);
           await s.give(actor, target, to);
           return { ok: true, targetId: target, from, to: to.caller, changed: from !== to.caller, bound: false };
         }

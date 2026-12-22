@@ -940,7 +940,7 @@ async function assembleServer(
       setProjectSectionWrapper(null);
     }
     return pluginDir;
-  }, () => { void browserInstall.ensureSkills(); });
+  }, () => { if (!vmMode) void browserInstall.ensureSkills(); });
   // Explicit refreshes and other engines retain their existing render path.
   const browserPlugin = () => mainPlugins.directory(true);
   let lastGlobalMain = readGlobalInjection('main');

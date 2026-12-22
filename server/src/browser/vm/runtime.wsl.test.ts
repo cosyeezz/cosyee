@@ -7,6 +7,9 @@ import { bundleHost } from '../../../../engine-host/bundle.ts';
 import { createLink, webSocketOverDuplex } from '../../engine/transport/index.ts';
 import { createSandboxHost } from '../../vm/sandbox.ts';
 import { VmBrowserManager } from './manager.js';
+import { VmBrowserEntry } from './entry.js';
+import { registerBrowserCaller, unregisterBrowserCaller } from '../caller.js';
+import type { BrowserManager } from '../manager.js';
 import { FakeEgress, FakeNetwork, sessionActor, userActor } from './fakes.js';
 import { browserSite } from './network.js';
 import { createVmHost, ensureBrowserRuntime, nodeDigest, ubuntuDigest } from '../../vm/vm.ts';
@@ -91,4 +94,21 @@ server=HTTPServer(('127.0.0.1',18789), Handler); print('ready'); server.serve_fo
     expect(await reopened.create(one)).toBeTruthy();
     console.log('崩溃通知、旧请求拒绝、重新打开通过');
   } finally { await manager.dispose(); }
+
+  const local = { allTabs: () => [{ id: 'test', name: 'test', running: false, tabs: [] }] } as unknown as BrowserManager;
+  const entry = new VmBrowserEntry(local, { vm, network, sandbox: host, browserEgress: egress });
+  registerBrowserCaller(one);
+  try {
+    const agent = (action: string) => entry.request('POST', '/api/browser/agent/vm',
+      { profile: 'test', caller: one.caller, action, url: 'http://127.0.0.1:18789/' }, true);
+    await agent('open');
+    await expect(agent('screenshot')).resolves.toMatchObject({ data: expect.stringMatching(/^\/9j\//) });
+    await agent('close');
+    const body = { profile: 'test', url: 'http://127.0.0.1:18789/' };
+    await expect(entry.request('POST', '/api/browser/open', body, false)).resolves.toMatchObject({ url: body.url });
+    console.log('用户和代理经生产门面打开、截图与关闭通过');
+  } finally {
+    unregisterBrowserCaller(one.caller);
+    await entry.close();
+  }
 }, 1_500_000);
