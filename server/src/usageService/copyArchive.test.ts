@@ -114,9 +114,28 @@ it('不覆盖较新冷版本，正文损坏不登记',async()=>{
   expect(await copier.run()).toBe(0)
   expect(await cold('m202603')).toEqual([row(r.k,r.t,2)])
   await commit(s,[{sql:`UPDATE detail SET v=1,h=?,body='bad'`,params:[r.h]}])
+  copier=createCopyArchive({hot,partitions:pool,now:()=>now})
   expect(await copier.run()).toBe(0)
   expect(await registry()).toEqual([])
  },true)
+})
+
+it('坏明细只跳过自己，不挡后面的归档',async()=>{
+ const rows=Array.from({length:18},(_,i)=>row(`b${String(i).padStart(2,'0')}`,now-day)),ok=row('ok',now-day)
+ await seed(...rows,ok)
+ await commit(hot,[{sql:`UPDATE detail SET body='bad' WHERE k<>'ok'`}])
+ expect(await copier.run()).toBe(0)
+ expect(await copier.run()).toBe(1)
+ expect(await copier.run()).toBe(0)
+ expect(await cold('m202603')).toEqual([ok])
+ expect((await registry()).map(r=>r.k)).toEqual(['ok'])
+ expect(copier.stats()).toEqual({copied:1,failed:18,lastAt:now})
+})
+
+it('有积压时很快续下一轮，不等整个周期',async()=>{
+ await seed(row('feb',now-day-1),row('mar',now-day))
+ await copier.start()
+ await vi.waitFor(()=>expect(copier.stats().copied).toBe(2),{timeout:5000,interval:50})
 })
 
 it('95 天明细都保留，查询仅看 90 天，汇总、热明细和位置均不变',async()=>{

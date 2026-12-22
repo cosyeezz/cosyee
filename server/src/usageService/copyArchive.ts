@@ -32,10 +32,10 @@ async function copy(cold:BatchStore,month:string,rows:Row[]){
  }
  const actual:Row[]=await read(cold,'SELECT * FROM detail WHERE k IN (SELECT value FROM json_each(?))',JSON.stringify(rows.map(r=>r.k)))
  const byKey=new Map(actual.map(r=>[r.k,r]))
- for(const {k,t,v,h} of rows){
+ return rows.filter(({k,t,v,h})=>{
   const r=byKey.get(k)
-  if(!r||r.t!==t||r.v!==v||r.h!==h||digest(r.body)!==h)throw Error('copy verification failed')
- }
+  return r&&r.t===t&&r.v===v&&r.h===h&&digest(r.body)===h
+ })
 }
 
 export function createCopyArchive(o:{hot:DataStore;partitions:Partitions;intervalMs?:number;batch?:number;now?:()=>number}){
@@ -44,7 +44,9 @@ export function createCopyArchive(o:{hot:DataStore;partitions:Partitions;interva
  const interval=Math.min(2_147_483_647,Math.max(1,o.intervalMs||60_000))
  const stats={copied:0,failed:0,lastAt:null as number|null}
  let running:Promise<number>|undefined,timer:ReturnType<typeof setTimeout>|undefined
- let started=false,stopped=false,delay=interval
+ let started=false,stopped=false,delay=interval,backlog=false
+ // 核对不过的明细本次运行内不再取，否则会一直占住队首；重启后重新核对。
+ const bad=new Set<string>()
  async function round(){
   const at=now()
   stats.lastAt=at
@@ -52,18 +54,24 @@ export function createCopyArchive(o:{hot:DataStore;partitions:Partitions;interva
   const due:Row[]=await read(hot,`SELECT d.* FROM detail d WHERE d.t<=?
    AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.k=d.k)
    AND NOT EXISTS(SELECT 1 FROM usage_copy c WHERE c.k=d.k AND c.v=d.v AND c.h=d.h)
-   ORDER BY d.t,d.k LIMIT ?`,at-day,limit)
+   AND d.k||':'||d.v||':'||d.h NOT IN (SELECT value FROM json_each(?))
+   ORDER BY d.t,d.k LIMIT ?`,at-day,JSON.stringify([...bad]),limit)
+  backlog=due.length>0
   if(!due.length)return 0
   const month=monthOf(due[0].t),rows=due.filter(r=>monthOf(r.t)===month)
-  await partitions.use(month,async cold=>{
-   await copy(cold,month,rows)
+  const intact=rows.filter(r=>digest(r.body)===r.h)
+  let good:Row[]=[]
+  if(intact.length)await partitions.use(month,async cold=>{
+   good=await copy(cold,month,intact)
+   if(!good.length)return
    // 冷写期间热明细可能已修订。登记时在同一热事务重新核对版本和 pending。
-   await commit(hot,rows.map(({k,t,v,h})=>({sql:`INSERT INTO usage_copy SELECT k,v,h,?,? FROM detail
+   await commit(hot,good.map(({k,t,v,h})=>({sql:`INSERT INTO usage_copy SELECT k,v,h,?,? FROM detail
     WHERE k=? AND t=? AND v=? AND h=? AND NOT EXISTS(SELECT 1 FROM pending WHERE k=?)
     ON CONFLICT(k) DO UPDATE SET v=excluded.v,h=excluded.h,month=excluded.month,at=excluded.at WHERE usage_copy.v<excluded.v`,
     params:[month,at,k,t,v,h,k],expect:1})),undefined,4)
   },true)
-  return rows.length
+  for(const r of rows)if(!good.includes(r)){bad.add(`${r.k}:${r.v}:${r.h}`);stats.failed++}
+  return good.length
  }
  function schedule(){
   if(!started||stopped)return
@@ -74,7 +82,7 @@ export function createCopyArchive(o:{hot:DataStore;partitions:Partitions;interva
   if(running)return running
   if(stopped)return Promise.resolve(0)
   clearTimeout(timer)
-  running=round().then(n=>{stats.copied+=n;delay=interval;return n},()=>{
+  running=round().then(n=>{stats.copied+=n;delay=backlog?Math.min(interval,1000):interval;return n},()=>{
    stats.failed++;delay=Math.min(delay*2,interval*16,2_147_483_647);return 0
   }).finally(()=>{running=undefined;schedule()})
   return running
