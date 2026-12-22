@@ -9,7 +9,7 @@ export class ApplicationQueue {
   // its input. During that gap cancellation must go through the same owner.
   private readonly transfers = new Map<string, Map<string, object>>();
 
-  constructor(private readonly store: Store) {}
+  constructor(readonly store: Store) {}
 
   blocked(id: string) {
     return this.store.receipts.hasPending(id);
@@ -50,7 +50,7 @@ export class ApplicationQueue {
   }
 
   hasQueue(id: string) {
-    return this.transfers.has(id) || this.blocked(id) || this.store.pending(id, true).length > 0;
+    return this.transfers.has(id) || this.blocked(id) || this.store.pending(id, true).length > 0 || this.store.hasStaged(id);
   }
 
   interrupted(id: string): string | undefined {

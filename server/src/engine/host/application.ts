@@ -108,6 +108,7 @@ export class DualApplication {
     const branches = new Map<string, string>();
     const runner: V2MainEngine = createV2MainEngine({
       init, engine, accountId, onContext, onMainUsage: context.onMainUsage,
+      stage: (messageId, send) => local.store.stage(id, messageId, send),
       onDelivery: messageId => {
         this.queues?.release(id, runner, messageId);
         onDelivery(messageId);

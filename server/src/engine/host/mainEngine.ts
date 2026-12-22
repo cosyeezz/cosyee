@@ -19,7 +19,15 @@ function signal() {
   const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
+export interface StagedSend {
+  cwd: string;
+  engine: V2MainOptions['engine'];
+  accountId: string;
+  isNew: boolean;
+  args: Parameters<MainEngine['send']>;
+}
 export interface V2MainOptions {
+  stage?(id: string, send: StagedSend): boolean;
   engine: 'claude' | 'codex' | 'pi';
   init: RunnerInit;
   accountId: string;
@@ -41,6 +49,7 @@ export interface V2MainEngine extends MainEngine {
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
   resumeQueue(allowed: () => boolean): Promise<void>;
+  resumeStaged(send: StagedSend): void;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean): Promise<void>;
   /** 额度换号前的压缩。压完停住，内容随切换后的第一条消息带回 */
   startQuotaCompact(): Promise<void>;
@@ -498,6 +507,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (!holding && !draining && s instanceof Session) await s.start();
     if (!closing && status === 'starting') change(s.state().status === 'exited' ? 'idle' : s.state().status);
   }
+  // 返回即已落库；驱动接管输入时同事务移除暂存。
+  function persistSend(id: string, args: StagedSend['args']) {
+    return options.stage?.(id, { cwd, engine, accountId, isNew: !!init.isNew, args }) ?? true;
+  }
+  let restoring = false;
   const main: V2MainEngine = {
     engine, accountId, sessionId, cwd, pid: undefined,
     caps: { ...claudeCaps, controlRequests: options.control ? claudeCaps.controlRequests : ['get_context_usage', 'get_settings', 'rename_session'] },
@@ -527,7 +541,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       });
     },
     shutdown, kill: shutdown, killSync: shutdown, whenClosed: () => closed.promise,
+    resumeStaged(send) {
+      if (send.accountId !== accountId || send.cwd !== cwd || send.engine !== engine) throw fault('CONFLICT', '待发消息绑定已变更');
+      restoring = true;
+      try { main.send(...send.args); } finally { restoring = false; }
+    },
     send(text, next, id = randomUUID(), mode = 'next', origin, source) {
+      if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
+      if (!restoring && !/^\/compact(?:\s|$)/.test(text) && !persistSend(id, [text, next, id, mode, origin, source])) return;
       config = { ...next };
       const token = cancelled;
       void run('发送', async s => {

@@ -1,5 +1,6 @@
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { EngineFault } from '../engine/contract.js';
+import type { StagedSend } from '../engine/host/mainEngine.js';
 import { isV2, type DualApplication } from '../engine/host/application.js';
 import { isDeepStrictEqual } from 'node:util';
 import { ApplicationPriority } from '../engine/host/applicationPriority.js';
@@ -7680,10 +7681,10 @@ export class Manager {
       !this.stops?.get(id)?.error;
   }
 
-  private recoveryRunner(id: string, cwd: string, config: SessionConfig) {
+  private recoveryRunner(id: string, cwd: string, config: SessionConfig, isNew = false) {
     const existing = this.runners.get(id);
     if (existing) this.checkRunnerAccount(id, existing);
-    const runner = existing ?? this.createEngine(id, cwd, false, config, false);
+    const runner = existing ?? this.createEngine(id, cwd, isNew, config, false);
     if (!isV2(runner)) throw new Error('会话引擎已变更');
     if (!existing) this.runners.set(id, runner);
     return runner;
@@ -7779,7 +7780,19 @@ export class Manager {
    */
   private recoverInterrupted(): void {
     if (!this.dots?.takeInflight) return;
-    const entries = this.dots.takeInflight((rec) => rec.phase !== 'waiting-user');
+    const store = this.dual?.queue.store;
+    const entries = this.dots.takeInflight((rec) => rec.phase !== 'waiting-user')
+      .filter(({ id }) => !store?.get(id));
+    const pending = new Set(store?.pendingSessions());
+    for (const item of store?.intents<StagedSend>('send') ?? []) pending.add(item.session);
+    for (const item of store?.inflight() ?? []) {
+      const id = item.sessionId;
+      const row = store?.get(id);
+      if (!row || row.kind !== 'chat' || row.ephemeral || !this.dualFor(id)) continue;
+      pending.delete(id);
+      if (row.requests?.length || this.store?.state.deleted[id]) continue;
+      entries.push({ id, cwd: row.cwd, at: row.lastActiveAt, phase: item.tool ? 'tool-running' : 'generating' });
+    }
     // 保留 waiting-user 记录不自动续接，但先登记其 cwd，供重启后 stale prompt 回应或 planHandoff 使用
     if (this.dots.allInflight) {
       for (const [id, rec] of Object.entries(this.dots.allInflight())) {
@@ -7804,7 +7817,31 @@ export class Manager {
         this.fallbackRestartInterrupted(id);
         continue;
       }
-      this.deferResume(id, delayIndex++, () => this.resumeSession(id, phase, 'restart', { cwd }));
+      this.deferResume(id, delayIndex++, async () => {
+        if (store?.get(id) && !store.hasAnyInflight(id)) return;
+        await this.resumeSession(id, phase, 'restart', { cwd });
+        this.restoreStaged(id);
+      });
+    }
+    for (const id of pending) {
+      const row = store?.get(id);
+      if (!this.dualFor(id) || (!row && !store?.hasStaged(id)) || (row && (row.kind !== 'chat' || row.ephemeral || row.requests?.length))) continue;
+      if (row) this.cwdOf.set(id, row.cwd);
+      this.deferResume(id, delayIndex++, async () => {
+        if (this.store?.state.deleted[id] || this.stops?.get(id) || this.hasLiveRunner(id)) return;
+        if (row) await this.deliverRecoveredQueue(id);
+        this.restoreStaged(id);
+      });
+    }
+  }
+
+  private restoreStaged(id: string) {
+    const dual = this.dualFor(id);
+    if (!dual || dual.queue.blocked(id) || this.isQuotaCompactActive(id) || this.shuttingDown) return;
+    for (const { data } of dual.queue.store.intents<StagedSend>('send', id)) {
+      const runner = this.recoveryRunner(id, data.cwd, data.args[1], data.isNew);
+      if (!this.canRecover(id, runner)) return;
+      runner.resumeStaged(data);
     }
   }
 
