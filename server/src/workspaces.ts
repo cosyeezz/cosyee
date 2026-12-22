@@ -156,7 +156,7 @@ export interface PersistedState {
   /** 邮件模块设置（后台同步间隔、远程图片、AI 整理、微软 OAuth 自定义应用） */
   mail?: MailSettings;
   vault?: VaultSettings;
-  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>>;
+  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>> & { placement?: import('@cosyee/shared').EnginePlacement };
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
@@ -1199,6 +1199,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
     for (const key of ['engineV2', 'usageV2', 'observability'] as const) {
       if (typeof o.features[key] === 'boolean') s.features[key] = o.features[key];
     }
+    if (o.features.placement === 'direct' || o.features.placement === 'wsl2') s.features.placement = o.features.placement;
   }
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);

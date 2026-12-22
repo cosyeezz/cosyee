@@ -19,6 +19,7 @@ function client(server: RunningServer) {
   });
 }
 const off = { saved: false, active: false, locked: false };
+const engine = (saved: string, active: string | null) => ({ placement: { saved, active } });
 const update = { id: 'engineV2', enabled: true };
 
 it('界面开关默认关闭，保存后重启才生效，旧引擎目录沿用旧参数', async () => {
@@ -26,8 +27,9 @@ it('界面开关默认关闭，保存后重启才生效，旧引擎目录沿用�
   const server = await startServer(opts);
   try {
     const api = client(server);
-    expect(await (await api('features')).json()).toEqual({ features: { engineV2: off, usageV2: off, observability: off } });
-    for (const body of [{ ...update, enabled: 1 }, { ...update, id: 'constructor' }, { ...update, active: true }]) {
+    expect(await (await api('features')).json()).toEqual({ features: { engineV2: { ...off, ...engine('direct', null) }, usageV2: off, observability: off } });
+    for (const body of [{ ...update, enabled: 1 }, { ...update, id: 'constructor' }, { ...update, active: true },
+      { ...update, placement: 'vm' }, { id: 'usageV2', enabled: true, placement: 'wsl2' }]) {
       expect((await api('features', 'PUT', body)).status).toBe(400);
     }
     for (const agent of [server.agentToken, 'invalid']) {
@@ -69,10 +71,43 @@ it('环境和启动参数固定开关，非法引擎模式不降级', async () =
   try {
     const api = client(server);
     expect(await (await api('features')).json()).toEqual({ features: {
-      engineV2: { ...off, active: true, locked: true }, usageV2: { ...off, saved: true, locked: true }, observability: { ...off, locked: true },
+      engineV2: { ...off, active: true, locked: true, ...engine('direct', 'direct') }, usageV2: { ...off, saved: true, locked: true }, observability: { ...off, locked: true },
     } });
     for (const id of ['engineV2', 'usageV2', 'observability']) expect((await api('features', 'PUT', { id, enabled: false })).status).toBe(409);
   } finally { await server.stop(); }
+});
+
+it('保存虚拟机模式，重启后按固定版本启用且不启动虚拟机；只改开关时保留运行位置', async () => {
+  const opts = setup();
+  const { VM_SETTING, ...placement } = await import('./engine/host/processPlacement.js');
+  expect(placement.parsePlacement(VM_SETTING).mode).toBe('wsl2');
+  const server = await startServer(opts);
+  try {
+    const api = client(server);
+    expect(await (await api('features', 'PUT', { ...update, placement: 'wsl2' })).json())
+      .toMatchObject({ features: { engineV2: { ...off, saved: true, ...engine('wsl2', null) } } });
+    expect(await (await api('features', 'PUT', { ...update, enabled: false })).json())
+      .toMatchObject({ features: { engineV2: { ...off, ...engine('wsl2', null) } } });
+    await api('features', 'PUT', update);
+  } finally { await server.stop(); }
+  const next = await startServer(opts);
+  try {
+    const api = client(next);
+    expect(await (await api('features')).json())
+      .toMatchObject({ features: { engineV2: { ...off, saved: true, active: true, ...engine('wsl2', 'wsl2') } } });
+    expect(await (await api('features', 'PUT', { ...update, placement: 'direct' })).json())
+      .toMatchObject({ features: { engineV2: { active: true, ...engine('direct', 'wsl2') } } });
+  } finally { await next.stop(); }
+});
+
+it('已保存的虚拟机模式初始化失败时拒绝启动，不改用本机网络', async () => {
+  const opts = setup();
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'wsl2' } }));
+  const placement = await import('./engine/host/processPlacement.js');
+  const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValue(Error('failed'));
+  await expect(startServer(opts)).rejects.toThrow('failed');
+  expect(open).toHaveBeenCalledOnce();
+  expect(open).toHaveBeenCalledWith(expect.anything(), placement.VM_SETTING, expect.anything());
 });
 
 it.each(['placement', 'registry'])('已保存的 direct 初始化失败只降级本次启动，仍可通过界面关掉：%s', async stage => {

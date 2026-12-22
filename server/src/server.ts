@@ -331,14 +331,17 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
   let owned: import('./engine/host/processPlacement.js').ProcessPlacement | undefined;
   const store = new StateStore(opts.stateFile);
   const features = bootFeatures(store, opts);
-  if (fallback) features.engineV2.active = false;
-  const savedDirect = features.engineV2.active && !features.engineV2.locked;
+  if (fallback) {
+    features.engineV2.active = false;
+    features.engineV2.placement.active = null;
+  }
+  const saved = features.engineV2.active && !features.engineV2.locked ? features.engineV2.placement.active : null;
   let topology: import('./egress/topology.js').TopologyService | undefined;
   const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'> = { accounts: async () => [],
     browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} } };
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
   try {
-    const { openProcessPlacement, openProcessTopology } = await import('./engine/host/processPlacement.js');
+    const { openProcessPlacement, openProcessTopology, VM_SETTING } = await import('./engine/host/processPlacement.js');
     const home = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
     // 账号与浏览器服务稍后才创建；它们的变动由接线处调用 topology.changed()。
     const accounts = () => sources.accounts();
@@ -346,8 +349,8 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
       list: () => sources.browsers.list(), byProfiles: ids => sources.browsers.byProfiles(ids),
       stop: id => sources.browsers.stop(id), onChange: () => () => {},
     };
-    if (setting !== undefined || savedDirect) {
-      owned = await openProcessPlacement(home, setting ?? 'direct', { accounts, browsers, push: msg => sources.push?.(msg) });
+    if (setting !== undefined || saved) {
+      owned = await openProcessPlacement(home, setting ?? (saved === 'wsl2' ? VM_SETTING : 'direct'), { accounts, browsers, push: msg => sources.push?.(msg) });
       topology = owned.topology;
     } else {
       // 未启用时只供查看：不推送，避免账号变化触发虚拟机查询；配置损坏也不影响启动。
@@ -363,8 +366,9 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
     try { await rollback(); } catch { cleaned = false; console.error('[accounts] 启动失败后清理异常'); }
     if (owned) await owned.close();
     else await topology?.close();
+    // 虚拟机模式不降级：旧引擎走本机网络，会绕过账号绑定的出口。
     // 只重试执行环境打开失败或注册中心装配失败，不重复启动端口冲突等无关错误。
-    if (savedDirect && cleaned && (!owned || !features.engineV2.active)) {
+    if (saved === 'direct' && cleaned && (!owned || !features.engineV2.active)) {
       console.warn('[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试');
       return startConfigured(opts, bindHost, undefined, true);
     }

@@ -21,6 +21,9 @@ export interface ProcessPlacement {
   close(): Promise<void>;
 }
 
+/** 界面保存虚拟机模式时安装的 CLI 版本，升级前须在虚拟机里重新验证 */
+export const VM_SETTING = 'wsl2:0.179.0:1.11.0';
+
 export function parsePlacement(value: string) {
   if (value === 'direct') return { mode: 'direct' } as const;
   const pair = /^wsl2:(\d+\.\d+\.\d+):(\d+\.\d+\.\d+)$/.exec(value);
