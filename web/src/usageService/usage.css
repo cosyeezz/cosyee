@@ -43,9 +43,6 @@
 .us-trend { display: grid; align-items: center; grid-template-columns: 5ch minmax(0, 1fr) 12ch; gap: var(--sp-3); padding-block: var(--sp-1); }
 .us-trend > :last-child { text-align: right; }
 .us-trend .ui-meter + .ui-meter { margin-top: var(--sp-1); }
-.us-preview { max-width: 1024px; margin: auto; background: var(--bg); color: var(--text); font: var(--fs-sm) system-ui; }
-.us-preview > .us-actions { padding: var(--sp-4); background: var(--bg-sidebar); }
-.us-preview aside { max-width: 390px; margin-left: auto; background: var(--bg-sidebar); }
 @container (min-width: 600px) {
   .us-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .us-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -55,5 +52,5 @@
   .us-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (pointer: coarse) {
-  :is(.us-view, .us-preview) :is(.ui-chip, .ui-btn, .ui-input, summary) { min-height: var(--ctl-xl); }
+  .us-view :is(.ui-chip, .ui-btn, .ui-input, summary) { min-height: var(--ctl-xl); }
 }

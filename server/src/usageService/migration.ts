@@ -1,4 +1,4 @@
-// Offline fixture only. No host imports, path discovery or live writer registration.
+// Not connected to the host; require offline writer exclusion and verified recovery before enabling migration.
 import type {DatabaseSync} from 'node:sqlite'
 import {setTimeout as wait} from 'node:timers/promises'
 import {canonical,type UsageEvent} from './v1.ts'

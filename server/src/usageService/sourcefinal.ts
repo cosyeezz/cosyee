@@ -1,9 +1,8 @@
+// Not connected to Ledger; require durable source binding and fencing of all writers before activation.
 import {createHash} from 'node:crypto'
 import type {DataStore,Result,Step} from '../storage/v1/index.ts'
 import {keys as sourceKeys,sourceCommandText,sourceProof,type SourceCommand} from './sourceproof.ts'
 
-// Isolated formal source-finality candidate. It is not imported by Ledger or any
-// production entry. Only fresh synthetic stores and explicit test doubles are used.
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex')
 const token=(x:unknown)=>typeof x==='string'&&x.trim().length>0&&x.length<=256
 const now=`CAST(unixepoch('subsec')*1000 AS INTEGER)`

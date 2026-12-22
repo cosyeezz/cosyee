@@ -6,15 +6,15 @@ paths:
 ---
 ## 概要
 
-独立用量服务，尚未接宿主。Collector 按实际发送归一计价；UsageSink 持久受理，Ledger 落热明细和待汇总，按实际执行身份在独立汇总库撤旧补新。Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 view.ts 的 createUsagePort 读取账本，目前只提供合成预览。
+用量服务默认关闭。开启后，宿主将旧账本已提交的请求行通过 legacySink.ts 镜像到 Ledger，按实际执行身份在独立汇总库撤旧补新。Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 httpPort 调用宿主的用量接口。
 
-维护默认关闭。冷批仅模拟；源终局协议 sourcefinal.ts 仅验证单条命令绑定、正负决定互斥与重开对账，未接 Ledger。migration.ts 只用于合成离线演练。接口、限制和守卫测试见 [用量服务说明](../../usage/README.md)。
+维护默认关闭。冷批仅模拟；源终局协议 sourcefinal.ts 仅验证单条命令绑定、正负决定互斥与重开对账，未接 Ledger。migration.ts 只用于合成离线演练。接口、限制和测试见 [用量服务说明](../../usage/README.md)。
 
 ## 踩坑
 
 - 受理事务写暂存行和摘要，消费者核验后同事务落账并删除暂存。启动完成前拒绝受理；受理围栏依赖队列一次 FULL 写两条 INSERT，改变写入形状或操作身份前须验证重放兼容性。
 - 受理批次按条数和字节预算拆分，最多百笔共享 FULL 写；冲突回滚后按原顺序拆小重试。等待不代表持久化。
 - 宿主权限变动必须更换 revision 使旧游标失效。查询最后一次读后还会复验明细或汇总桶的实际授权、监控权限及导出权。汇总复验暂存各授权桶键，内存随基数增长。
-- 仅实际与配置模型名允许尾缀 `[1m]`。实际发送生成独立内部请求 ID，投递重试复用；跨账号多条授权命中、未采集、过期、拒绝均不得猜测关联。
+- 仅实际与配置模型名允许尾缀 `[1m]`。镜像按后端和旧账本请求 ID 标识请求；跨账号多条授权命中、未采集、过期、拒绝均不得猜测关联。
 - 过期后的高版本修正只登记 `expired-correction` 待核，不复活明细、不自动改长期总额。committed 表示持久受理，非修正已生效。
 - 不要把观测当计量源。可信宿主只转交 `{snapshot:()=>queries.snapshot()}`，不把整个 Queries 暴露给观测。实例阶段积压是 queuePending + dead + summaryPending，archiveBacklog 单列。restricted/unavailable 无数值，不补零；complete 不能证明上游无漏报。

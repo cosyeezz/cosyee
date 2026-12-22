@@ -1,7 +1,8 @@
+// Not connected to Ledger; require trusted original reservations and durable receipt lookup before activation.
 import {createHash} from 'node:crypto'
 import type {DataStore,Step} from '../storage/v1/index.ts'
 
-// Isolated R2 receipt codec. The trusted host supplies the original reservation,
+// The trusted host supplies the original reservation,
 // never a command reconstructed from a lookup response or current cold row.
 export const keys=['partition','token','owner','generation','device','inode','watermark','scope','operationId','key','revision','digest','policyRevision','policyId','attemptId'] as const
 type Field=typeof keys[number]
