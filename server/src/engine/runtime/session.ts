@@ -1830,8 +1830,9 @@ export class Session implements EngineSession {
 
   unqueue(id: string) {
     const control = this.prompting;
-    if (control && (control.delivery.item.messageId === id
-        || control.delivery.batch?.some(item => item.messageId === id))) {
+    // Queue heads and replay batches are protected by submitting(). Their removal
+    // must return false without waiting for a turn that might never start.
+    if (control && !control.delivery.queued && control.delivery.item.messageId === id) {
       // This attempt has entered the driver. Wait for its start or settlement, never
       // remove a protected item. The caller checks the message on the published turn.
       return control.ready.then(() => {
