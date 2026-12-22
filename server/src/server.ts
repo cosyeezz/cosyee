@@ -1169,6 +1169,7 @@ async function assembleServer(
   }));
   let stopDelegateWatch: (() => void) | undefined;
   const placement = owned ?? opts.enginePlacement;
+  const codexListeners = new Set<() => void>();
   const localPi = placement?.piGuest
     ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
     : undefined;
@@ -1176,6 +1177,7 @@ async function assembleServer(
   const dual = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     return { accounts, codexAccounts, phase3: opts.phase3, routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+      watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
       codexGuest: placement?.codexGuest, database: path.join(sessionHome, 'engine-v2.sqlite') };
   }, () => mainPlugins.directory()) : undefined;
@@ -1645,6 +1647,7 @@ async function assembleServer(
     });
   };
   notifyCodexChanged = () => {
+    for (const cb of codexListeners) cb();
     manager.notifyCodex();
     notifySubagentAccounts();
   };

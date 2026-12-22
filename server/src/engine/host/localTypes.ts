@@ -17,6 +17,7 @@ export interface LocalDualContext {
 export interface LocalDualOptions {
   accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;
   codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;
+  watchCodexAccounts?(cb: () => void): () => void;
   phase3?: AppToolOptions['phase3'];
   createAppTools: typeof createAppTools;
   database?: string;

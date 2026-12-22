@@ -105,6 +105,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     },
   }), o));
   registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
+    watchAccounts: o.watchCodexAccounts,
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {
       const c = claims.get(id);

@@ -61,8 +61,6 @@ export function acceptance(parent: Engine, child: Engine) {
       await api('workspaces/open', { path: cwd });
       account = await login(parent);
       worker = parent === child ? account : await login(child);
-      // 在已有账号的启动环境下验收；运行中新增 Codex 账号的可用性另行复现。
-      if (child === 'codex') { await stop(); await start(); }
       await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
     }, 25000);
     afterEach(async () => {
@@ -118,7 +116,12 @@ export function acceptance(parent: Engine, child: Engine) {
       const added = await login(child);
       await dispatch('added', true, sid, account, added);
       expect(path.basename(seen('request', 'child-added')[0].home)).toBe(added);
-    }, 12000);
+      const removed = await login(child);
+      await api('codex-accounts/remove', { id: removed });
+      await terminal(send('dispatch-removed', false, sid, account, ' owner=' + removed), 'dispatch-removed');
+      expect(seen('tool', 'dispatch-removed')).toMatchObject([{ error: true }]);
+      expect(seen('request', 'child-removed')).toEqual([]);
+    }, 24000);
     it('首发与委派回传', async () => {
       await terminal(send('hello-one', true), 'hello-one', 'answer-one');
       await dispatch('first');
@@ -166,7 +169,6 @@ export function acceptance(parent: Engine, child: Engine) {
     it('双会话隔离', async () => {
       const peer = randomUUID(), other = await login(parent);
       const second = parent === child ? other : await login(child);
-      await stop(); await start();
       const pair = await Promise.allSettled([dispatch('left', true, sid, account, worker), dispatch('right', true, peer, other, second)]);
       const [a, b] = pair.map(result => {
         if (result.status === 'rejected') throw result.reason;
