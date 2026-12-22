@@ -12,7 +12,8 @@ import type { VmHost } from '../../engine/contract.js';
 const ubuntu = 'bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e';
 const node = 'e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17';
 const chrome = '41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84';
-const base = 'F:/Cosyee-engine-vm';
+// 存放发行版镜像和虚拟磁盘的目录。
+const base = process.env.COSYEE_ENGINE_VM_DIR ?? '';
 const prefix = 'cosyee-engine-test-browser-';
 
 function checked(file: string, hash: string): Buffer {
@@ -306,7 +307,7 @@ try {
 }
 `;
 
-it.skipIf(process.platform !== 'win32' || process.env.COSYEE_BROWSER_WSL_TEST !== '1')(
+it.skipIf(process.platform !== 'win32' || process.env.COSYEE_BROWSER_WSL_TEST !== '1' || base === '')(
   'WSL2 | 有界面 Chrome、页签和完整窗口 JPEG、XTEST 键鼠语义、TUN 关闭阻断与复用测试发行版', async () => {
     const bundle = await build({
       stdin: { contents: probe, resolveDir: import.meta.dirname }, platform: 'node', format: 'esm',

@@ -21,10 +21,11 @@ import type { IsolatedProject, ReadCommand } from './readonly.ts';
 import { bundleHost } from '../../../engine-host/bundle.ts';
 import { createVmHost, nodeDigest, ubuntuDigest, wslConf } from './vm.ts';
 
-const enabled = process.env.COSYEE_ENGINE_WSL === '1';
 const perfEnabled = process.env.COSYEE_ENGINE_WSL_PERF === '1';
-const DISTRO = process.env.COSYEE_ENGINE_WSL_DISTRO ?? 'cosyee-engine-test-h-1797550625707';
-const VM_ROOT = 'F:/Cosyee-engine-vm';
+const DISTRO = process.env.COSYEE_ENGINE_WSL_DISTRO ?? '';
+// 存放发行版镜像和虚拟磁盘的目录。
+const VM_ROOT = process.env.COSYEE_ENGINE_VM_DIR ?? '';
+const enabled = process.env.COSYEE_ENGINE_WSL === '1' && DISTRO !== '' && VM_ROOT !== '';
 const DISK = `${VM_ROOT}/${DISTRO}`;
 const ROOTFS = `${VM_ROOT}/${ubuntuDigest}/asset`;
 const NODE = `${VM_ROOT}/${nodeDigest}/asset`;

@@ -9,7 +9,8 @@ import { expect, test } from 'vitest';
 import type { VmHost } from '../engine/contract.js';
 import { GATEWAY, gatewayConfig, vmGateways } from './gateway.js';
 
-const vmRoot = 'F:/Cosyee-engine-vm';
+// 存放发行版镜像和虚拟磁盘的目录。
+const vmRoot = process.env.COSYEE_ENGINE_VM_DIR ?? '';
 const spike = fileURLToPath(new URL('../../../spike/engine-vm/', import.meta.url));
 const image = 'bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e';
 const kernel = '798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f';
@@ -60,7 +61,7 @@ def gateway(key, addr):
   });
 }
 
-test.runIf(process.platform === 'win32' && process.env.COSYEE_TEST_NET_WSL === '1')(
+test.runIf(process.platform === 'win32' && process.env.COSYEE_TEST_NET_WSL === '1' && vmRoot !== '')(
   'WSL2 隔离实验，A/B 停节点、停网关、热恢复、切换与外部 X 对照', async () => {
     const name = 'cosyee-engine-test-net-' + randomUUID();
     const disk = path.join(vmRoot, name);

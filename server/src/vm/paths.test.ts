@@ -3,12 +3,12 @@ import { drvfs } from './paths.ts';
 
 describe('drvfs 路径映射', () => {
   it('把本地盘的绝对路径映射到 /mnt/<drive> 并往返一致', () => {
-    expect(drvfs.toGuest('F:\\Cosyee-engine\\docs')).toBe('/mnt/f/Cosyee-engine/docs');
+    expect(drvfs.toGuest('F:\\work\\docs')).toBe('/mnt/f/work/docs');
     expect(drvfs.toGuest('c:/Users/example/file.txt')).toBe('/mnt/c/Users/example/file.txt');
     expect(drvfs.toGuest('D:/a/b/')).toBe('/mnt/d/a/b');
-    expect(drvfs.toHost('/mnt/f/Cosyee-engine/docs')).toBe('F:\\Cosyee-engine\\docs');
+    expect(drvfs.toHost('/mnt/f/work/docs')).toBe('F:\\work\\docs');
     expect(drvfs.toHost('/mnt/c/a/b c/文件.txt')).toBe('C:\\a\\b c\\文件.txt');
-    expect(drvfs.toHost(drvfs.toGuest('F:\\Cosyee-engine\\a b'))).toBe('F:\\Cosyee-engine\\a b');
+    expect(drvfs.toHost(drvfs.toGuest('F:\\work\\a b'))).toBe('F:\\work\\a b');
   });
 
   it('拒绝相对路径、UNC、非本地盘和非法片段', () => {

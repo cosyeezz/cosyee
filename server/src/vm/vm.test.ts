@@ -3,9 +3,9 @@ import { createVmHost, wslConf } from './vm.ts';
 
 const base = {
   name: 'cosyee-engine-test-h-unit-none',
-  disk: 'F:/Cosyee-engine-vm/does-not-exist',
-  rootfs: 'F:/Cosyee-engine-vm/rootfs.tar.gz',
-  node: 'F:/Cosyee-engine-vm/node.tar.xz',
+  disk: 'D:/vm/does-not-exist',
+  rootfs: 'D:/vm/rootfs.tar.gz',
+  node: 'D:/vm/node.tar.xz',
 };
 
 describe('专用虚拟机宿主安全边界', () => {
