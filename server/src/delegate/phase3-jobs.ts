@@ -53,8 +53,8 @@ export class Phase3Jobs {
       db.exec(schema);
       // Roll back schema creation too if legacy turns lack message ownership.
       check(!db.prepare(`SELECT 1 FROM turn_refs r, json_each(r.messages) m
-        WHERE NOT EXISTS (SELECT 1 FROM turn_messages t
-          WHERE t.message_id=m.value AND t.attempt=r.attempt AND t.turn=r.turn) LIMIT 1`).get(),
+        LEFT JOIN turn_messages t ON t.message_id=m.value AND t.attempt=r.attempt AND t.turn=r.turn
+        WHERE t.message_id IS NULL LIMIT 1`).get(),
         'missing turn message ownership');
     });
   }
@@ -266,6 +266,15 @@ export class Phase3Jobs {
   }
 
   read(actor: string, id: string, offset = 0) {
+    return this.page(actor,id,offset,true);
+  }
+
+  /** Recovery source. Reading never acknowledges even the last page. */
+  peek(actor: string, id: string, offset = 0) {
+    return this.page(actor,id,offset,false);
+  }
+
+  private page(actor:string, id:string, offset:number, acknowledge:boolean) {
     const notice = this.delivery(actor, id, true);
     check(Number.isSafeInteger(offset) && offset >= 0 && offset <= Number.MAX_SAFE_INTEGER / 2, 'invalid offset');
     const page = this.db.prepare('SELECT file_ref,units FROM results WHERE id=?').get(id)!;
@@ -287,7 +296,7 @@ export class Phase3Jobs {
     check(!offset || !/^[\uDC00-\uDFFF]/.test(text), 'split surrogate');
     if (offset + text.length < size && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
     const next = offset + text.length < size ? offset + text.length : null;
-    if (next === null && notice.unread && this.lookup(actor)?.kind === 'main') {
+    if (acknowledge && next === null && notice.unread && this.lookup(actor)?.kind === 'main') {
       this.db.prepare('UPDATE deliveries SET unread=0 WHERE result=? AND recipient=?').run(id, actor);
     }
     return { text, next };

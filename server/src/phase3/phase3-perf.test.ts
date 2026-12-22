@@ -57,3 +57,24 @@ it('compares isolated operations with their underlying primitives',async()=>{
     }));
   } finally {prompt.close();store.close();db.close();}
 },30000);
+
+it('measures the ownership check on reopening a synthetic job schema', async () => {
+  const db=new DatabaseSync(':memory:');
+  const open=()=>new Phase3Jobs(db,id=>id==='S'?{kind:'main'}:{kind:'delegate',parent:'S'});
+  try {
+    const jobs=open();
+    const key={taskId:'T',attemptId:'A'};
+    jobs.start('S',{...key,child:'D',requirement:'test'});
+    for(let i=0;i<1000;i++) jobs.turn(key,'r'+i,[]);
+    const base=()=>db.prepare('SELECT count(*) FROM turn_refs').get();
+    await pair('count-vs-open-1000-empty',base,open);
+    db.prepare('INSERT INTO turn_refs VALUES(?,?,?)').run('A','legacy','["missing"]');
+    await pair('count-vs-reject-last',base,()=>{
+      try { open(); } catch(e) {
+        if (String(e).includes('missing turn message ownership')) return;
+        throw e;
+      }
+      throw Error('unexpected acceptance');
+    });
+  } finally { db.close(); }
+},30000);

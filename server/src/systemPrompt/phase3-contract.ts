@@ -21,6 +21,11 @@ export type PromptRequest = Context & (
 );
 /** 每次由可信夹具重新授权；null 拒绝。桥接仅注入离线替身，不能读取磁盘技能。 */
 export interface PromptDeps {
+  /** Trusted host validates session ownership and safe boundaries. Strict mode disables body snapshots. */
+  host?: {
+    permit(request: PromptRequest, boundary: Boundary | null): boolean;
+    release(session: string): boolean;
+  };
   authorize: (request: PromptRequest) => null | { tools: readonly ToolText[]; skills?: readonly string[];
     /** 仅来源类别，不收路径或原文。授权代次变化使旧静态配置失效。 */
     sources?: readonly ExternalSource[]; revision?: string;

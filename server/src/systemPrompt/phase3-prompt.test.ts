@@ -211,3 +211,41 @@ it('fails closed even with an active prefix', () => {
   expect(() => service.assemble(req)).toThrow();
   expect(() => service.preview(req)).toThrow();
 });
+
+it('requires a trusted boundary after restart or release and suppresses host snapshots', () => {
+  let allowed = false;
+  const open = () => new PromptService({
+    syntheticSnapshots:true, authorize:()=>({tools:[]}),
+    host:{ permit:(_,b)=>b !== 'handoff', release:()=>allowed },
+  });
+  service = open();
+  expect(() => service.assemble(req,'fake' as never)).toThrow(/Invalid boundary/);
+  const first = service.assemble(req,'rebuild');
+  expect(service.snapshot(req.session,first.seq!)).toBeNull();
+  expect(() => service.release(req.session)).toThrow(/denied/);
+  expect(service.assemble(req).prefix).toBe(first.prefix);
+  service.close();
+  service = open();
+  service.preview(req);
+  expect(() => service.assemble(req)).toThrow(/Missing binding/);
+  expect(() => service.assemble(req,'handoff')).toThrow(/denied/);
+  service.assemble(req,'rebuild');
+  allowed = true;
+  service.release(req.session);
+  expect(() => service.assemble(req)).toThrow(/Missing binding/);
+});
+
+it('invalidates a bound prefix when either trusted authorization callback throws', () => {
+  let fault = '';
+  service = new PromptService({
+    host:{permit:()=>{ if (fault === 'host') throw Error('offline'); return true; },release:()=>true},
+    authorize:()=>{ if (fault === 'grant') throw Error('offline'); return {tools:[]}; },
+  });
+  for (const key of ['host','grant']) {
+    service.assemble(req,'rebuild');
+    fault = key;
+    expect(() => service.preview(req)).toThrow(/offline/);
+    fault = '';
+    expect(() => service.assemble(req)).toThrow(/Revoked/);
+  }
+});

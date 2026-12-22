@@ -56,7 +56,7 @@ export class PromptService {
   private readonly capture: boolean;
   private readonly defaults = new Map<Category,number>();
   constructor(private readonly deps: PromptDeps) {
-    this.capture = deps.syntheticSnapshots === true;
+    this.capture = !deps.host && deps.syntheticSnapshots === true;
     this.db.exec(`
       CREATE TABLE versions(version INTEGER PRIMARY KEY, category TEXT, mode TEXT, text TEXT NOT NULL, UNIQUE(category,mode,text));
       CREATE TABLE templates(scope TEXT, id TEXT, category TEXT, version INTEGER REFERENCES versions, PRIMARY KEY(scope,id,category));
@@ -103,7 +103,10 @@ export class PromptService {
       throw error;
     }
   }
-  release(session: string) { this.active.delete(session); }
+  release(session: string) {
+    if (this.deps.host && this.deps.host.release(session) !== true) throw Error('Release denied');
+    this.active.delete(session);
+  }
 
   private intern(category: Category, {mode,text = ''}: Change) {
     const row = this.db.prepare(`INSERT INTO versions(category,mode,text) VALUES(?,?,?)
@@ -151,18 +154,29 @@ export class PromptService {
   }
 
   preview(r: PromptRequest) { return this.render(r,null); }
-  assemble(r: PromptRequest, boundary: Boundary = 'continue') { return this.render(r,boundary); }
+  assemble(r: PromptRequest, boundary: Boundary = 'continue') {
+    if (boundary === null) throw Error('Invalid boundary');
+    return this.render(r,boundary);
+  }
 
   private render(r: PromptRequest, boundary: Boundary | null) {
-    const grant = this.deps.authorize(r);
-    if (!grant) {
+    if (boundary !== null && !['continue','compact','handoff','rebuild'].includes(boundary))
+      throw Error('Invalid boundary');
+    const host = this.deps.host;
+    let grant: ReturnType<PromptDeps['authorize']>;
+    try {
+      grant = host && host.permit(r,boundary) !== true ? null : this.deps.authorize(r);
+      if (!grant) throw Error('Access denied');
+    } catch (error) {
       if (this.active.has(r.session)) this.active.set(r.session,null);
-      throw Error('Access denied');
+      throw error;
     }
     const isolated = r.use === 'decision' || r.use === 'auxiliary';
     if (r.use && !dynamic.includes(r.use) && !(named.test(r.use) && r.use.startsWith('custom:'))) throw Error('Invalid use');
     const binding = JSON.stringify([r.role,r.engine,r.model,r.project]);
     const active = !isolated && boundary === 'continue' ? this.active.get(r.session) : undefined;
+    if (host && !isolated && boundary === 'continue' && active === undefined)
+      throw Error('Missing binding requires safe boundary');
     if (active === null) throw Error('Revoked prefix requires safe boundary');
     if (active && binding !== active.binding) throw Error('Binding change requires safe boundary');
     const previous = active?.revision === grant.revision ? active : undefined;

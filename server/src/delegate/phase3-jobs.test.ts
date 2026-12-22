@@ -259,3 +259,12 @@ it('legacy import never treats a saved preview as full; fallback only for intact
   await jobs.restore('S1', t2, { ...old, job: { ...old.job, toolUseId:'U2' }, truncated: false, notification: { ...old.notification, toolUseId:'U2', resultId: 'R2', result: 'inline' } });
   expect(jobs.read('S1', 'R2').text).toBe('inline');
 });
+
+it('keeps the last page unread for recovery even if the import is abandoned', () => {
+  jobs.start('S1', first);
+  jobs.finish(first, {state:'done',resultId:'R',text:'full'});
+  expect(jobs.peek('S1','R')).toEqual({text:'full',next:null});
+  expect(jobs.notice('S1','R').unread).toBe(true);
+  expect(jobs.read('S1','R').text).toBe('full');
+  expect(jobs.notice('S1','R').unread).toBe(false);
+});

@@ -75,3 +75,23 @@ it('reclaims only the last reference and refuses lossy downgrade', () => {
     db.migrate(2, 1);
   } finally { db.close(); }
 });
+
+import { fixtureWriter } from './index.js';
+it('fences stale writers and rolls back loss of ownership during a write', () => {
+  const a = new Storage('global'), b = a.connect();
+  try {
+    const x = fixtureWriter(a), y = fixtureWriter(b);
+    expect(x.acquire()).toBe(true);
+    expect(y.acquire()).toBe(false);
+    let ran = false;
+    expect(() => x.write(async () => { ran = true; })).toThrow(/synchronous/);
+    expect(ran).toBe(false);
+    expect(() => y.write(() => b.put('p','bad',0))).toThrow(/writer/);
+    expect(() => x.write(() => { a.put('p','lost',0); x.release(); })).toThrow(/writer/);
+    expect(x.release()).toBe(true);
+    expect(y.acquire()).toBe(true);
+    expect(x.release()).toBe(false);
+    expect(() => x.write(() => a.put('p','bad',0))).toThrow(/writer/);
+    expect(y.write(() => b.put('p','ok',0))).toBe(1);
+  } finally { b.close(); a.close(); }
+});

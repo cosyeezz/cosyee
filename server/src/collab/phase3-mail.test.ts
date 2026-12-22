@@ -79,3 +79,25 @@ it('ordinary replies use SessionMessenger once; delegate notices wait for compac
   expect(route('delegate', 'compacting', 'queue', false)).toMatchObject({ schedule: 'defer', legacy: 'later' });
   expect(route('delegate', 'idle', 'queue', false)).toMatchObject({ schedule: 'start', runtime: 'queue' });
 });
+
+import { deliveryJournal } from './phase3-mail.js';
+import { Storage } from '../storage/index.js';
+it('holds incomplete delivery across reopen and records source and envelope conflicts', () => {
+  const a = new Storage('instance');
+  expect(() => a.transaction(() => deliveryJournal(a).claim('m','A','p'))).toThrow(/standalone/);
+  expect(deliveryJournal(a).claim('m','A','p')).toBe('first');
+  a.close();
+  const b = a.connect();
+  try {
+    const reopened = deliveryJournal(b);
+    expect(reopened.claim('m','A','p')).toBe('review');
+    expect(reopened.claim('m','B','p')).toBe('conflict');
+    expect(() => reopened.complete('m','B','p')).toThrow(/unmatched/);
+    expect(() => b.transaction(() => reopened.complete('m','A','p'))).toThrow(/standalone/);
+    expect(reopened.claim('m','A','p')).toBe('review');
+    reopened.complete('m','A','p');
+    expect(reopened.claim('m','A','p')).toBe('duplicate');
+    expect(reopened.claim('m','A','q')).toBe('conflict');
+    expect(b.sql('SELECT * FROM delivery_conflicts').all()).toHaveLength(2);
+  } finally { b.close(); }
+});

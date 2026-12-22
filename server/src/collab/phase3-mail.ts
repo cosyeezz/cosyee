@@ -82,3 +82,42 @@ export function reconcile(e: DeliveryEvidence) {
   if (pendingOut) return result('mailbox');
   return received || downstream ? result('observe') : result('review', 'no evidence');
 }
+
+import { createHash } from 'node:crypto';
+import type { Storage } from '../storage/index.js';
+
+// Synthetic evidence only. The existing handler is the sole consumer.
+// Caller must pass the authenticated source and canonical immutable envelope.
+export function deliveryJournal(store: Storage) {
+  store.sql(`CREATE TABLE IF NOT EXISTS delivery_proofs(
+    id TEXT PRIMARY KEY, digest TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0)`).run();
+  store.sql(`CREATE TABLE IF NOT EXISTS delivery_conflicts(
+    id TEXT, digest TEXT, PRIMARY KEY(id,digest))`).run();
+  const digest = (source:string, envelope:string) =>
+    createHash('sha256').update(JSON.stringify([source,envelope])).digest('hex');
+  return {
+    claim(id:string, source:string, envelope:string) {
+      if (!id || !source || !envelope) throw Error('invalid delivery');
+      const hash = digest(source,envelope);
+      return store.committed(() => {
+        const row = store.sql('SELECT digest,complete FROM delivery_proofs WHERE id=?').get(id);
+        if (!row) {
+          store.sql('INSERT INTO delivery_proofs(id,digest) VALUES(?,?)').run(id,hash);
+          return 'first';
+        }
+        if (row.digest !== hash) {
+          store.sql('INSERT OR IGNORE INTO delivery_conflicts VALUES(?,?)').run(id,hash);
+          return 'conflict';
+        }
+        return row.complete ? 'duplicate' : 'review';
+      });
+    },
+    complete(id:string, source:string, envelope:string) {
+      store.committed(() => {
+        const r = store.sql('UPDATE delivery_proofs SET complete=1 WHERE id=? AND digest=?')
+          .run(id,digest(source,envelope));
+        if (!r.changes) throw Error('unmatched delivery');
+      });
+    },
+  };
+}

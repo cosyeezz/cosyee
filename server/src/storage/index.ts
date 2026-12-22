@@ -33,6 +33,11 @@ export class Storage implements FixtureStore {
   close() { this.db.close(); }
   sql(query: string) { return this.db.prepare(query); }
 
+  committed<T>(work: () => T): T {
+    if (this.depth) throw Error('requires standalone transaction');
+    return this.transaction(work);
+  }
+
   transaction<T>(work: () => T): T {
     const nested = this.depth > 0, point = `fixture_${this.depth}`;
     this.db.exec(nested ? `SAVEPOINT ${point}` : 'BEGIN IMMEDIATE');
@@ -136,4 +141,33 @@ export class Storage implements FixtureStore {
       return new Storage(this.scope, handle);
     };
   }
+}
+
+// Fixture writer election is explicit. No clock expiry or automatic takeover.
+// Use a dedicated connection. SQLite serializes election and the complete write.
+export function fixtureWriter(store: Storage) {
+  const owner = randomUUID();
+  store.sql('CREATE TABLE IF NOT EXISTS fixture_writer(slot INTEGER PRIMARY KEY, owner TEXT)').run();
+  return {
+    acquire() {
+      return !!store.sql('INSERT OR IGNORE INTO fixture_writer VALUES(1,?)').run(owner).changes;
+    },
+    write<T>(work: () => T) {
+      if (Object.prototype.toString.call(work) === '[object AsyncFunction]')
+        throw Error('synchronous writer required');
+      return store.committed(() => {
+        const check = () => {
+          if (store.sql('SELECT owner FROM fixture_writer WHERE slot=1').get()?.owner !== owner)
+            throw Error('not the writer');
+        };
+        check();
+        const result = work();
+        check();
+        return result;
+      });
+    },
+    release() {
+      return !!store.sql('DELETE FROM fixture_writer WHERE slot=1 AND owner=?').run(owner).changes;
+    },
+  };
 }

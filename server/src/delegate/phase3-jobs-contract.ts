@@ -32,5 +32,6 @@ export interface LegacyResult {
   delivered: boolean;
   unread: boolean;
   truncated: boolean;
+  /** Pure lookup only. Sources that acknowledge on read must not be registered. */
   readResult(id: string): Promise<string | null>;
 }
