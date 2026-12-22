@@ -55,6 +55,7 @@ function terminate(child: ChildProcess): Promise<void> {
 /** 每个浏览器沙箱内只创建一个，Link 必须由受信宿主独占，不能注册到引擎驱动的链路。 */
 export class BrowserGuest {
   private readonly children = new Set<ChildProcess>();
+  private readonly contexts = new Map<string, { id: Promise<string>; pending: number; tabs: Set<string> }>();
   private readonly pages = new Map<string, Page>();
   private readonly sessions = new Map<string, Promise<string>>();
   private readonly waiters = new Map<string, {
@@ -158,6 +159,9 @@ export class BrowserGuest {
         if (type !== 'page') return;
         const page = { targetId, openerId };
         this.pages.set(targetId, page);
+        for (const ctx of this.contexts.values()) {
+          if (openerId && ctx.tabs.has(openerId)) ctx.tabs.add(targetId);
+        }
         const waiter = this.waiters.get(targetId);
         if (waiter) {
           this.waiters.delete(targetId);
@@ -167,10 +171,20 @@ export class BrowserGuest {
         this.link?.emit('browser.page', page);
       } else if (method === 'Target.targetDestroyed' && this.pages.delete(params.targetId)) {
         this.sessions.delete(params.targetId);
+        for (const [key, ctx] of this.contexts) {
+          if (ctx.tabs.delete(params.targetId)) this.dropEmptyContext(key);
+        }
         this.link?.emit('browser.gone', params.targetId);
       }
     }, this.failed);
     await this.cdp.call('Target.setDiscoverTargets', { discover: true });
+  }
+
+  private dropEmptyContext(key: string): void {
+    const ctx = this.contexts.get(key);
+    if (!ctx || ctx.pending || ctx.tabs.size) return;
+    this.contexts.delete(key);
+    void ctx.id.then(browserContextId => this.cdp?.call('Target.disposeBrowserContext', { browserContextId })).catch(() => {});
   }
 
   private session(targetId: string): Promise<string> {
@@ -210,9 +224,24 @@ export class BrowserGuest {
       return;
     }
     if (a.type === 'new') {
-      const { targetId } = await cdp.call<Page>('Target.createTarget', { url: 'about:blank', background: true });
-      await this.waitPage(targetId);
-      return targetId;
+      // 页签归属只能隔离操作权限，Cookie 和站点存储还需独立的浏览器上下文。
+      const key = a.context;
+      let ctx = key ? this.contexts.get(key) : undefined;
+      if (key && !ctx) {
+        const id = cdp.call<{ browserContextId: string }>('Target.createBrowserContext', { disposeOnDetach: true })
+          .then(r => { if (!r.browserContextId) throw new Error('隔离上下文创建失败'); return r.browserContextId; });
+        this.contexts.set(key, ctx = { id, pending: 0, tabs: new Set() });
+      }
+      if (ctx) ctx.pending++;
+      try {
+        const { targetId } = await cdp.call<Page>('Target.createTarget', { url: 'about:blank', background: true,
+          ...(ctx ? { browserContextId: await ctx.id } : {}) });
+        await this.waitPage(targetId);
+        ctx?.tabs.add(targetId);
+        return targetId;
+      } finally {
+        if (ctx && key) { ctx.pending--; this.dropEmptyContext(key); }
+      }
     }
     const { targetId } = a;
     if (!this.pages.has(targetId)) throw new Error('页签已关闭');
@@ -326,6 +355,7 @@ export class BrowserGuest {
       this.desktop?.close();
       this.sessions.clear();
       this.pages.clear();
+      this.contexts.clear();
     });
   }
 }

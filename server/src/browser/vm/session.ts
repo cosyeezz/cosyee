@@ -124,7 +124,8 @@ export class BrowserSession {
     if (this.windows || this.pendingCreates >= 8) denied();
     this.pendingCreates++;
     try {
-      const id = await this.call<string>({ type: 'new' });
+      const id = await this.call<string>(actor.kind === 'user' ? { type: 'new' } :
+        { type: 'new', context: `${actor.kind}:${actor.caller}` });
       this.allow(actor, 'new');
       const tab = this.tabs.get(id);
       if (!tab || this.windows || tab.owner !== user) denied();
@@ -164,7 +165,7 @@ export class BrowserSession {
       if (t.origin && same(t.origin, actor)) t.origin = undefined;
       if (!same(t.owner, actor)) continue;
       // 归还保留当前暂停状态，完整窗口关闭时也不替新主人恢复操作。
-      t.owner = t.origin ?? user;
+      t.owner = t.origin && this.authorize(t.origin, this.profileId, 'view') ? t.origin : user;
       t.origin = undefined;
       t.windowPaused = undefined;
     }
@@ -215,6 +216,13 @@ export class BrowserSession {
       t.windowPaused = undefined;
       if (t.paused) t.paused = false;
     }
+  }
+
+  async screenshot(actor: BrowserTabOwner, id: string): Promise<Picture> {
+    this.tab(actor, id, 'view');
+    const result = await this.picture(id, false);
+    this.tab(actor, id, 'view');
+    return result;
   }
 
   private picture(id: string, window: boolean): Promise<Picture> {

@@ -17,7 +17,7 @@ export type Input =
       clickCount?: number; deltaX?: number; deltaY?: number; modifiers?: number };
 
 export type Action =
-  | { type: 'new' }
+  | { type: 'new'; context?: string }
   | { type: 'close' | 'activate'; targetId: string }
   | { type: 'navigate'; targetId: string; url: string }
   | { type: 'frame'; targetId: string; window: boolean }

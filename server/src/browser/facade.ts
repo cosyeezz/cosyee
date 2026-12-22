@@ -45,6 +45,8 @@ export interface BrowserFacadeOptions {
   local: LocalBrowserBackend;
   vm: VmBrowserBackend;
   egress: BrowserEgress;
+  /** 虚拟机模式下未绑定出口的身份也不能启动本机浏览器。 */
+  requireVm?: boolean;
 }
 
 export type OpenedBrowserSession =
@@ -410,6 +412,9 @@ export class BrowserFacade implements BrowserProfileLookup {
     profileId: string, actor: BrowserTabOwner, vmOnly: boolean,
   ): Promise<OpenedBrowserSession> {
     if (this.disposed) throw fault('SESSION_CLOSED', '浏览器门面已关闭');
+    if (typeof actor?.caller !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(actor.caller)) {
+      throw fault('INVALID_ARGUMENT', '浏览器调用方标识无效');
+    }
     const key = actorKey(actor);
     const state = this.openingActors.get(key) ?? { generation: 0, pending: 0 };
     const generation = state.generation;
@@ -418,6 +423,7 @@ export class BrowserFacade implements BrowserProfileLookup {
       const namespaceId = await this.currentBinding(profileId);
       if (this.disposed) throw fault('SESSION_CLOSED', '浏览器门面已关闭');
       if (namespaceId === null) {
+        if (this.options.requireVm) throw fault('EGRESS_BLOCKED', '请先给浏览器身份绑定网络出口');
         if (vmOnly) throw fault('UNSUPPORTED', '本机浏览器身份不使用隔离浏览器观察');
         // 本机 caller 仍由 BrowserManager 管理。
         return { backend: 'local', profileId, namespaceId, session: this.local.session(profileId) };
