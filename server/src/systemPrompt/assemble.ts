@@ -64,6 +64,7 @@ export interface MainPromptOptions extends SkillScope {
   engine?: EngineId;
   planMode: boolean;
   intentTools: boolean;
+  notesPrompt?: string;
   delegate: { enabled: ReadonlySet<string>; template: string } | null;
   /** readGlobalInjection('main') 结果 */
   global: string;
@@ -109,7 +110,8 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
   if (opts.planMode && opts.intentTools) workLines.push(WORK_PROMPT.planWithIntent);
   if (opts.planMode && !opts.intentTools) workLines.push(WORK_PROMPT.planNoIntent);
   if (opts.planMode) workLines.push(WORK_PROMPT.planFormat);
-  if (opts.intentTools) workLines.push(WORK_PROMPT.decision);
+  if (opts.notesPrompt) workLines.push(opts.notesPrompt);
+  else if (opts.notesPrompt === undefined && opts.intentTools) workLines.push(WORK_PROMPT.decision);
   segs.push({
     id: 'main:work',
     title: '工作方式',

@@ -1,2 +1,2 @@
 - 跨机协作信箱、可靠投递、关键任务重投、去重、A/B 执行与重启恢复、跨机会话置顶豁免、协同工作空间、本机委派目标（selfPeer、派生 id #local） → mailbox.md
-- 会话间消息 session_send、本机或跨机新建、send 来源、工作目录与 createdBy、session.msg 投递、交接失效解锁、失败通知、来源气泡、侧栏跨机与互动标记（collab-pc、talk）、会话 id 识别、往来面板 → session-send.md
+- 会话间消息 session_send、本机或跨机新建、send 来源、工作目录与 createdBy、session.msg 投递、跨机交接纪要包、交接失效解锁、失败通知、来源气泡、侧栏跨机与互动标记（collab-pc、talk）、会话 id 识别、往来面板 → session-send.md

@@ -4,6 +4,7 @@ import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { listAgents } from '../../delegate/agents.js';
 import { CONFIRM_INTENT_TOOL, DELEGATE_TOOLS, delegateTool, NATIVE_SUBAGENT_TOOLS,
   RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mcp.js';
+import { notesPrompt, RECORD_NOTE_TOOL } from '../../notes/index.js';
 import { guidanceTemplate } from '../../delegate/texts.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome } from '../../paths.js';
@@ -50,8 +51,8 @@ export function definitions(c: AppToolContext, r: ResourceRequest): CosyeeToolSp
     ...(init.capabilities ? [searchTool] : []),
     ...(init.delegateJobs ? [delegateTool(listAgents(agentScope(init))), ...DELEGATE_TOOLS.slice(1)] : []),
     ...(init.sessionSend ? [SESSION_SEND_TOOL] : []),
-    ...(init.decisionStore ? [RECORD_DECISION_TOOL] : []),
-    ...(init.compression || init.advisor ? [REQUEST_COMPACTION_TOOL] : []),
+    ...(init.decisions ? [RECORD_NOTE_TOOL] : init.decisionStore ? [RECORD_DECISION_TOOL] : []),
+    ...(c.requestCompaction || init.compression || init.advisor ? [REQUEST_COMPACTION_TOOL] : []),
     ...(c.intent ? [CONFIRM_INTENT_TOOL] : []),
     ...(init.vaultDeps ? vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false }).map(t => t.def) : []),
   ];
@@ -91,6 +92,8 @@ export function appResources(c: AppToolContext, r: ResourceRequest): LocalResour
     prompt: () => r.ephemeral ? '' : [joinPromptSegments(assembleMainPrompt({
       engine, planMode: (r.permissionMode ?? (c.config?.() ?? init.config).permissionMode) === 'plan',
       intentTools: allowed('confirm_intent') && allowed('record_decision'),
+      notesPrompt: allowed('record_decision') && init.decisions && init.decisionStore
+        ? notesPrompt(init.decisionStore.notes.prepare(init.sessionId, init.cwd).dir) : undefined,
       delegate: allowed('delegate') ? { enabled: enabledDelegateCoreAgents(init.disabledAgents?.()), template: guidanceTemplate() } : null,
       global: readGlobalInjection('main'), caveman: init.cavemanLevel?.() ?? null,
       peer: init.peerPrompt?.() ?? '', report: reportPrompt(init.evolve?.enabled ?? true),

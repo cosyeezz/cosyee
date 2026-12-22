@@ -3388,6 +3388,11 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, next);
     }
 
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/notes\/([1-9]\d{0,8})$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');
+      return sendJson(res, 200, { text: deps.manager.noteDetail(id, m[2]!) });
+    }
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/decisions$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafeId(id)) throw new HttpError(400, 'sessionId 不合法');

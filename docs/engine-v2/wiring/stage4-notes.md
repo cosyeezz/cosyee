@@ -10,22 +10,22 @@
 - 整理提醒随 `record_decision` 的结果返回，不需要在轮末另外检查。
 - `<数据目录>/decisions/` 下的旧文件只在永久删除会话时删，其余时候不改，main 版本能照常读。
 
-## 需要主开发接线
+## 应用接线（engine-next-wire）
 
 | 位置 | 改法 | 怎么验 |
 |---|---|---|
-| `claude/manager.ts` 1186，`new DecisionStore(stateDir)` | 传第二参 `{ cwdOf: (id) => 会话 cwd }`，不知道时返回 `undefined`。冷会话也要能查到 | 新会话记录后出现 `<项目>/.cosyee/notes/<id>/notes.md` |
+| `claude/manager.ts`，`new DecisionStore(stateDir)` | 传 `{ cwdOf }`，查会话、执行器、原生绑定、未结束和停止记录，未知返回 `undefined`。冷读优先看 `notes-index` | 新会话记录后出现 `<项目>/.cosyee/notes/<id>/notes.md` |
 | 新链路主会话的系统提示 | 会话启动时 `const { dir } = store.notes.prepare(id, cwd)`，把 `notesPrompt(dir)` 放进系统提示，替换 `WORK_PROMPT.decision`。子代理不放 | 主会话提示里有实际目录，子代理没有 |
 | 新链路工具定义（`engine/host/appResources.ts` 53） | `record_decision` 改用 `RECORD_NOTE_TOOL`，去掉 `all` | 工具清单里只有 `text` |
-| `engine/host/appTools.ts` 102-114、344-352 | 两个工具改为转给 `createDecisionHost`，不再各写一份 | 返回“已记录，继续” |
-| 统一压缩流程 | 构造 `createDecisionHost` 时传 `notesPrompts: true`：压缩前用定稿短句，压缩后带回 `notes.md` 原文。接力重点和【后台任务】由压缩流程拼在后面。`consumers/compactFlow.ts` 89 的 `beforeSuffix` 可随之删除，`compactFlow.test.ts` 的清单常量改为 `PRECOMPACT_PROMPT` | 编辑过格式的 `notes.md` 压缩后逐字带回 |
+| `engine/host/appTools.ts`、`engine/pi/bridge.ts` | Manager 创建一个 `DecisionHost`，通过 `RunnerInit.decisions` 给 dual。两工具转给它；未传时保留旧入口 | 返回“已记录，继续” |
+| 压缩工具及清单 | `notesPrompts: true`。模型首次调用 `request_compaction` 就登记压缩并拿到整理提示，再次调用只更新接力重点；压缩后的带回由 `engine/consumers/compaction.ts` 负责 | `appTools.test.ts`、`compaction.test.ts`、`mainCompaction.test.ts`；真实引擎未测 |
 | 分支（`claude/manager.ts` 7102-7150 及新链路 fork） | 新会话建好后 `store.notes.copyTo(原 id, 新 id, 新 cwd)`。目标已有内容时返回 `false`，可重复调用 | 新会话有全部条目和详情，之后互不影响 |
-| 本机交接（8550 及新会话创建处） | 同上复制；指令用 `buildHandoffInstruction(items, held, digest, { notesCopied: true })`；新会话首轮用 `HANDOFF_NOTES_COPIED_NOTE` 代替 `HANDOFF_DECISIONS_NOTE`。复制失败就不要传 `notesCopied`，退回旧写法 | 说明不含纪要全文，新会话面板有纪要 |
-| 跨机交接 | 发送方 `exportBundle(id)` 得到 `{ path, data(base64) }[]`，随交接消息传；接收方 `importBundle(id, files, cwd)`，路径不合法会抛出且不写任何文件 | 对端内容一致 |
+| 本机交接（8550 及新会话创建处） | 同上复制；指令用 `buildHandoffInstruction(items, held, digest, { notesCopied: true })`；新会话首轮用 `HANDOFF_NOTES_COPIED_NOTE` 代替 `HANDOFF_DECISIONS_NOTE`。无条目按旧指令。目标 id 到投递时才确定，届时复制以含整理轮补记；迟发失败退旧首轮提示并补正文 | 说明不含纪要全文，新会话面板有纪要 |
+| 跨机交接 | 发送方 `exportBundle(id)` 得到 `{ path, data(base64) }[]`，随可选 `session.msg.notesBundle` 传，旧端读正文，不传账号设置；接收方 `importBundle(id, files, cwd)`，路径不合法会抛出且不写任何文件 | 对端内容一致 |
 | 编号详情接口 | `http.ts` 3391-3400 旁加 `GET /api/sessions/:id/notes/:n`，返回 `{ text: store.notes.detail(id, n) }`，`null` 表示没有 | 点 `#3` 显示 `3.md` |
 | 前端取数 | `web/src/core/api.ts` 加上面的接口；`SessionDock` 给 `DecisionList` 传 `loadDetail={(n) => …}`，用 `useCallback` 保持引用稳定。不传时编号按普通文字显示 | 同上 |
-| 模型直接编辑后的面板刷新 | 轮结束时已有 `refreshDecisions`，确认新链路也会触发 | 编辑文件后面板更新 |
-| 删除 | `decisionStore.delete(id)` 只在永久删除时调用，且要在会话 cwd 信息清掉之前 | 软删除后恢复，纪要还在 |
+| 模型直接编辑后的面板刷新 | Manager 的 `onTurnEnd` 对当前 V2 实例调用 `refreshDecisions`，有订阅时才读并广播 | 编辑文件后面板更新 |
+| 删除 | Trash 把冷会话 cwd 交给清理守卫，`forgetSession` 在丢弃 cwd 前调用 `decisionStore.delete(id)`，跳过幽灵清理 | 软删除后恢复，纪要还在 |
 
 ## 已知限制
 
@@ -33,7 +33,7 @@
 - 路径中的 `.cosyee` 或 `notes` 是链接时，退回数据目录。
 - `git clean -xdf` 会清掉项目里的纪要。有旧纪要的会重新带入，之后新增的找不回来。
 - 模型编辑 `notes.md` 与追加恰好同时发生时，编辑工具可能覆盖刚追加的行。只有主会话能写，风险低，没有加锁。
-- `docs/hello/plan/intent-and-decisions.md` 等知识页还写着旧位置和上限，接线完成后一起更新。
+- 位置、整理阈值和旧归档兼容见 [会话纪要](../../hello/plan/intent-and-decisions.md)。
 
 ## 未测
 

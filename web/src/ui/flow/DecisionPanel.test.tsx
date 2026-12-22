@@ -70,6 +70,20 @@ const details = () => [...host!.querySelectorAll<HTMLElement>('.cz-decision__det
 const click = async (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
 
 describe('SessionDock 纪要面板', () => {
+  it('点行尾编号才读取当前会话的详情，重渲染不重复请求', async () => {
+    const spy = vi.spyOn(api, 'noteDetail').mockResolvedValue({ text: '编号详情' });
+    const props = { sessionKey: 's1', items: [d('主条目 #3')] };
+    await renderDock(props);
+    await click(headBtn()!);
+    expect(spy).not.toHaveBeenCalled();
+    await click(host!.querySelector<HTMLButtonElement>('.cz-decision__ref')!);
+    expect(spy).toHaveBeenCalledWith('s1', '3');
+    expect(host!.querySelector('.cz-decision__note')?.textContent).toContain('编号详情');
+    await renderDock(props);
+    expect(spy).toHaveBeenCalledOnce();
+    spy.mockRestore();
+  });
+
   it('没有纪要且没有其它活动时整块不渲染', async () => {
     await renderDock({ sessionKey: 's1', items: [] });
     expect(host!.innerHTML).toBe('');

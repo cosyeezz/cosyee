@@ -1,6 +1,7 @@
 // 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能、MCP 与纪要。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
-import { memo, useDeferredValue, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { api } from '../../core/api';
+import { memo, useCallback, useDeferredValue, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
 import { useDecisionArchived, useDecisions } from '../../core/decisions';
@@ -84,6 +85,7 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   const decisions = useDecisions(sessionKey);
   const decisionItems = decisions ?? [];
   const decisionArchived = useDecisionArchived(sessionKey);
+  const loadDetail = useCallback(async (n: string) => sessionKey ? (await api.noteDetail(sessionKey, n)).text : null, [sessionKey]);
   const { busy: decisionBusy } = useMemo(() => decisionActivity(deferredTurns), [deferredTurns]);
   const local = useMemo(() => collectActivity(deferredTurns, mcpServers), [deferredTurns, mcpServers]);
   const activity = useMemo(
@@ -181,7 +183,7 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
           live={false}
         >
           {decisionItems.length > 0
-            ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} sessionId={sessionKey} archived={decisionArchived} />
+            ? <DecisionList items={decisionItems} onCorrect={onCorrectDecision} sessionId={sessionKey} archived={decisionArchived} loadDetail={loadDetail} />
             : null}
         </DockPanel>
       )}

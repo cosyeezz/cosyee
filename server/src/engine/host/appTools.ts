@@ -28,6 +28,7 @@ export interface AppToolContext {
   config?(): SessionConfig;
   deny?(): readonly string[];
   intent?(text: string, toolUseId: string | undefined, signal: AbortSignal): ReturnType<SessionCards['intent']>;
+  requestCompaction?(focus: string): void;
 }
 
 const oldAgentNames = new Set(['delegate','delegate_send','delegate_stop','delegate_result','delegate_agents','session_send']);
@@ -99,6 +100,7 @@ async function intent(c: AppToolContext, call: CosyeeToolCall, signal: AbortSign
   } finally { signal.removeEventListener('abort', abort); }
 }
 
+// 未接入 Manager 的旧宿主仍使用原来的 text / all 契约。
 function decision(init: RunnerInit, args: CosyeeToolCall['args']) {
   const store = init.decisionStore;
   if (!store) throw fault('UNSUPPORTED', '纪要存储不可用');
@@ -155,6 +157,7 @@ export function createAppTools(options: AppToolOptions = {}) {
     return () => {
       if (sessions.get(id) !== entry) return;
       sessions.delete(id);
+      init.decisions?.resetCycle(id);
       entry.tools?.close();
       entry.stop.abort();
     };
@@ -341,8 +344,15 @@ export function createAppTools(options: AppToolOptions = {}) {
       case 'confirm_intent':
         if (c.intent && typeof args.understanding === 'string' && args.understanding.trim()) op?.waiting();
         return intent(c, call, signal, op);
-      case 'record_decision': return decision(init, args);
+      case 'record_decision':
+        return init.decisions?.record_decision(call) ?? decision(init, args);
       case 'request_compaction': {
+        if (init.decisions && c.requestCompaction) {
+          const result = init.decisions.request_compaction(call);
+          // 首次调用就登记：模型整理完忘了再调一次也会压缩，再调时只更新接力重点。
+          c.requestCompaction(init.decisions.takeCompactRequest(sessionId) ?? '');
+          return result;
+        }
         const focus = typeof args.focus === 'string' ? cleanCompactFocus(args.focus) : '';
         if (init.compression) return text(init.compression.request(focus));
         if (!init.advisor) break;

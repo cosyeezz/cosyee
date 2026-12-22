@@ -2,6 +2,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { createDecisionHost } from './decisions.js';
+import { notesPrompt, PRECOMPACT_PROMPT } from '../../notes/index.js';
 import { DecisionStore } from '../../claude/decisionStore.js';
 import { VaultCardStore } from '../../vault/cards.js';
 import { resolveSecretRequest } from '../../vault/mcp.js';
@@ -95,6 +97,28 @@ it('checks live restrictions before delivery and propagates failures without ret
   await expect(call('session_send')).rejects.toThrow('fixture failure');
   expect(send).toHaveBeenCalledOnce();
   expect(send).toHaveBeenCalledWith('synthetic', {});
+});
+
+it('主会话使用实际纪要目录、只追加，首次请求就登记压缩，再次请求更新接力重点', async () => {
+  const { c, r, resources, call } = fixture();
+  const store = c.init.decisionStore!;
+  const onChange = vi.fn(), request = vi.fn();
+  c.init.decisions = createDecisionHost({ store, notesPrompts: true, onChange });
+  c.requestCompaction = request;
+  const resolved = await resources.resolve(r);
+  const dir = join(r.cwd, '.cosyee', 'notes', 'synthetic');
+  expect(resolved.systemPrompt).toContain(notesPrompt(dir).replace('record_decision', 'mcp__cosyee__record_decision'));
+  expect(resolved.systemPrompt).not.toContain('record_decision(all');
+  const tool = resolved.resources.cosyeeTools.find(t => t.name === 'record_decision')!;
+  expect(Object.keys(tool.inputSchema.properties as object)).toEqual(['text']);
+  expect(await call('record_decision', { text: '主会话' })).toMatchObject({ content: [{ text: '已记录，继续' }] });
+  expect((await call('record_decision', { all: '改写' })).isError).toBe(true);
+  expect(onChange).toHaveBeenCalledOnce();
+  expect(await call('request_compaction')).toMatchObject({ content: [{ text: expect.stringContaining(PRECOMPACT_PROMPT) }] });
+  expect(request.mock.calls).toEqual([['']]);
+  await call('request_compaction', { focus: '  下一步  ' });
+  expect(request.mock.calls).toEqual([[''], ['下一步']]);
+  expect((await resources.resolve({ ...r, ephemeral: true })).systemPrompt).not.toContain('notes.md');
 });
 
 it('keeps decisions and compaction on the main thread and delegates read-only in plan mode', async () => {

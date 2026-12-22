@@ -1301,6 +1301,7 @@ export const api = {
   /** 会话纪要（record_decision 记的） */
   decisions: (sessionId: string) => req<{ items: Decision[] }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/decisions`),
   /** 会话纪要归档（整理前旧版本） */
+  noteDetail: (sessionId: string, n: string) => req<{ text: string | null }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/notes/${encodeURIComponent(n)}`),
   decisionArchive: (sessionId: string) => req<{ archivedCount: number; versions: DecisionArchiveVersion[] }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/decisions/archive`),
   evolveApply: (input: EvolveApplyInput) => req<{ ok: true; change: EvolveChange; warnings?: string[] }>('POST', '/api/evolve/apply', input),
   /** Prompt 页预览：与运行时同一组拼装函数产出的最终提示词（主会话 / 子代理 / 用户偏好） */

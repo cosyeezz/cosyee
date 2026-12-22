@@ -82,6 +82,9 @@ export class DualApplication {
 
   get queue() { return this.queues ??= new ApplicationQueue(this.local.store); }
 
+  /** 只查已打开的库，不为此启动引擎服务 */
+  cwdOf(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id)?.cwd; }
+
   hasOwner(id: string) { return this.owners.has(id) || this.retiring.has(id); }
 
   create(context: ApplicationContext): V2MainEngine {
@@ -130,6 +133,7 @@ export class DualApplication {
           intent: runner.intent,
           compactChoice: runner.compactChoice,
           compactContext: runner.compactContext,
+          requestCompaction: runner.requestCompaction,
           config: () => runner.config,
         };
         const opened = await local.open(registration);

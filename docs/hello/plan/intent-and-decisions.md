@@ -1,6 +1,12 @@
 ---
 paths:
   - server/src/claude/decisionStore.ts
+  - server/src/notes/*.ts
+  - server/src/engine/host/decisions.ts
+  - server/src/engine/host/appResources.ts
+  - server/src/engine/host/appTools.ts
+  - server/src/engine/pi/bridge.ts
+  - web/src/core/api.ts
   - server/src/claude/runner.ts
   - server/src/claude/manager.ts
   - server/src/delegate/mcp.ts
@@ -34,8 +40,9 @@ paths:
 - **当前卡重新计时（`prompt.retime`）**：`ClientMsg` `{ t: 'prompt.retime', sessionId, id, seconds }` → `manager` 转 `retimePrompt(id, seconds)`（`runner.ts` 与 `engine/kit/core.ts` 同语义）：仅待处理 intent / 非 stale plan，seconds 为 0 或 10–1800 整数；清手动暂停、保留卡内 hold，按新秒数从头计时，0 即停表。到期回调抽成 `intentExpire` / `planExpire`，因为原本 0 秒的卡没有 countdown entry，retime 时要能重建 onExpire。
 - **意图确认（`confirm_intent`）**：runner extra 工具调用后生成 `PendingPrompt`（`kind: 'intent'`，仅内存不落 `PromptStore`）并挂起等待；支持 `PromptReply`（`intentConfirm` / `intentCorrect`）、`ClientMsg` `{ t: 'prompt.hold', sessionId, id, hold, manual? }` 暂停/恢复倒计时（`holdPrompt` 将停表原因拆为 `cardHeld` 与 `paused` 两路，任一为真即停表，非 `manual` 的 `hold=false` 不清除手动暂停；停表时 `PendingPrompt` 带 `paused` / `remainingMs` 以跨刷新/多端保持）、到点自动 `timeout`、中断/退出/shutdown 自动 `cancelled`。`corrected` 不再自动向 `DecisionStore` 记原话。
 - **纪要解析**：只记决定性信息，一行一条。`parseDecisionsMarkdown` 按最浅缩进分条，子项用分号连接，普通续行用空格连接。独立标题并入下一条，末尾标题丢弃。没有列表时每个非空行一条。
-- **纪要（`record_decision` / `DecisionStore`）**：落盘于 `<stateDir>/decisions/<sessionId>.md`（每条一行 `- 文本`，原子写，单条 ≤1000 字，每会话上限 200 条；旧 `.json` 只读兼容，过滤被 `replaces` 指到的条目，首次写入写 `.md` 并删 `.json`）；类型精简为 `Decision { text, at }`，归档版本类型 `DecisionArchiveVersion { version, at, from, to, items }`。工具参数 `text`（批量追加，一行一条，复用 `parseDecisionsMarkdown`，整批校验不过不写）/ `all`（整份替换）互斥，返回 `已记录 N 条。接着写回复，不必提及记录。` / `已整理为 N 条。`；防误删拒绝时 `replaceAll` 返回 `{ ok: false, error }`，cc 的 `Runner.handleRecordDecision` 与 `EngineCore.recordDecision` 调用方按工具错误（`isError: true`）回给模型，不广播。REST 保留 `GET /api/sessions/:id/decisions`（变更广播 `{ t: 'decisions', sessionId, items, archived? }`），新增 `GET /api/sessions/:id/decisions/archive` 返回 `{ archivedCount, versions }`（`Manager.decisionArchiveOf`）。`renderDecisions(items, archivePath?)` 将列表重注入压缩后上下文（标题【纪要】），传了归档路径且归档文件存在时末尾追加「整理前的完整纪要已归档在 <绝对路径>，确认缺信息时可读取。」；调用点有 cc `onCompactHook` / `buildCompactNote`、`agy`/`codex`/`pi` 压缩后的 pending note 与 `pi` 的压缩指令。交接时原会话将仍有效的内容整理进说明第 5 项，原纪要保留（不复制归档），新会话纪要从空白开始，首轮通过 `HANDOFF_DECISIONS_NOTE` 提醒只记新决定；压缩前清单（`compactChecklist.ts`）与交接指令（`buildHandoffInstruction`）均会附上当前纪要供模型整理。
-- **纪要归档与防误删**：`DecisionStore.replaceAll` 在旧纪要非空且新列表内容（按顺序的文本）变化时，先把旧列表整份追加到 `<stateDir>/decisions/<sessionId>.archive.md`：一节标题 `## 第 N 版 · <ISO 时间> · <旧条数> → <新条数>`（N 取已有最大版号 + 1），下面是旧纪要全文每行 `- 文本`，版本间空行分隔，原子写。整份替换的拦截：旧非空时新列表为空拒绝；旧 ≥ 8 条且 `新条数 × 4 < 旧条数`（严格少于 1/4，8→2、44→11 允许，8→1、44→10 拒绝）拒绝；拒绝不改原纪要、不归档，错误文案带「删得过多，未替换」和保留提示（请保留用户要求、决定、id、实测结论后重新整理）。追加（`text`）、内容未变、被拒绝的替换都不归档。`archivedCount` = 各归档版本里出现过、但不在当前纪要中的不重复文本条数。`delete(sessionId)` 同时删归档文件；交接新会话不复制归档。
+- **位置与迁移**：`DecisionStore.notes`（`NotesStore`）把正文 `notes.md` 和详情 `<编号>.md` 放在 `<项目>/.cosyee/notes/<sessionId>/`。Git 工作树取主仓库；未知、网络路径、项目不可写或目录链接退到 `<stateDir>/notes/<sessionId>/`。`notes-index/<sessionId>.json` 记实际位置和上次提醒字数，重启后冷读不依赖进程。旧 `<stateDir>/decisions/` 的 `.md`、`.json` 只读带入，不再写归档。软删除、恢复和清理幽灵会话不删纪要；永久删除时在丢弃 cwd 前清理目录、索引、旧文件及归档。
+- **追加与整理**：新链路主会话用 `notesPrompt(dir)` 和 `RECORD_NOTE_TOOL`，子代理不放。Manager 持有 `DecisionHost`。`record_decision(text)` 只追加，返回「已记录，继续」；传 `all` 报错并指向实际文件。按非空白字数超过 2,000 提醒，以后每增 500 再提醒。整理直接编辑文件，行尾 `#3` 对应 `3.md`。不限制条数、字数，也不拦截清空或大幅缩短。旧 Runner 仍支持 `text` / `all`。分支和本机交接复制整个纪要目录，不共享后续修改；跨机见 [会话间消息](../collab/session-send.md)。
+- **读与刷新**：`GET /api/sessions/:id/decisions` 返回列表，`/decisions/archive` 只读旧归档；`archivedCount` 是归档有而当前没有的去重文本数。`/notes/:n` 只收 1–9 位、无前导零的正整数，返回 `{ text }`，缺文件为 `null`。追加后广播 `{ t: 'decisions', sessionId, items, archived }`；新链路轮末给订阅者刷新，涵盖直接编辑。`SessionDock` 按会话稳定传入 `loadDetail`，点编号才取详情。
 - **计划卡倒计时与 EnterPlanMode 直接进入**：`onCanUseTool` 处理 `ExitPlanMode` 且 `planSeconds > 0` 时附带 `seconds / deadline / held`，到点自动走 `runner.reply(id, { kind: 'approve' })` 并触发 `onPlanAutoApproved`（向 `PlanRecord` / `PlanBrief` 写入 `auto: true` 区分超时自动批准与手动批准）+ `onMode('auto')`；进入计划模式不再确认，`onCanUseTool` 处理 `EnterPlanMode` 时直接 `allow` 并 `enterPlanMode()`。
 - **主提示词与工具登记**：`buildArgs` 中 `intentTools` 默认跟随 `Boolean(opts.delegate)`（runner 与 `manager.appPromptParts` 为 `true`）；`confirm_intent` / `record_decision` 已登记到 `OVERRIDABLE_TOOLS`、`COSYEE_DEFS` 与 `evolve/apply.ts` 的 `ownToolBaseDefs`。
 - **前端**：

@@ -34,13 +34,14 @@ paths:
 - 前端：`origin: 'idle-check'` 的轮 `note = 'idle-check'`（`web/src/core/reducer/core.ts`，历史回放按 `IDLE_CHECK_PREFIX` 识别），`ConversationView` 渲染成分隔线「缓存即将过期，已请模型判断是否预先压缩」，不进用户消息导航（MainApp 过滤 `!t.note`）。
 
 - **统一压缩前清单（`compactChecklist.ts` / `runner.ts` / `manager.ts`）**：
-  - `precompactChecklist(items)` 生成【压缩前清单】（先整理纪要再用 `record_decision(all=…)` 写回，再调 `request_compaction` 写 focus；整理规则：保留用户的要求和选择、否决的方案及理由、拿到的 id、实测结论、仍未解决的问题；删除进度类（某步完成、某任务在跑）、已结束任务的中间状态、被后来决定取代的旧条目（合并为最新一条）；一条只讲一件事，脱离对话也能看懂；提示旧版本会自动归档，有改动就写回、没有就跳过），`cleanCompactFocus` 在拼 `/compact <focus>` 前把 `\s+` 折成单空格。
+  - 新链路 `DecisionHost` 使用 `PRECOMPACT_PROMPT`，首次 `request_compaction` 让压缩端口登记清单，再次调用才提交 focus。宿主手动清单同步登记状态，`compactContext(after)` 从 `notes.md` 取原文。旧 Runner 的流程如下。
+  - `precompactChecklist(items)` 生成【压缩前清单】（先整理纪要再用 `record_decision(all=…)` 写回，再调 `request_compaction` 写 focus；整理规则：保留用户的要求和选择、否决的方案及理由、拿到的 id、实测结论、仍未解决的问题；删除进度类（某步完成、某任务在跑）、已结束任务的中间状态、被后来决定取代的旧条目（合并为最新一条）；一条只讲一件事，脱离对话也能看懂；有改动就写回、没有就跳过），`cleanCompactFocus` 在拼 `/compact <focus>` 前把 `\s+` 折成单空格。
   - `Runner` 按压缩周期（上次 `compact_boundary` 之后）用 `checklistIssued` 保证清单最多下发一次（`compact_boundary` 和中断重置）：首次调 `request_compaction` 返回清单 +「完成后以一行状态结束本轮」，再调返回短文案且以最后一次 focus 为准。
   - `PreCompact(auto)` hook（`PRECOMPACT_HOOK_ID`，仅主会话注册）：首次到达自动压缩线时返回 `{ decision: 'block', reason: 'host will compact after checklist' }`，清单 pending note 每周期只追加一次；若 CLI 重试时用量没有前进则立即放行，避免 hook 无限重试；到放行线后也放行 `{}`。`compact_boundary` 清标记并移除未送达的这条 note。
   - 压缩状态进入 `compact` 后由宿主启动 5 分钟看门狗；超时只中断当前回合，保留流水线到统一收尾，暂存消息按失败路径继续投递，避免永久停在「压缩中」。
   - 手动 `/compact [focus]`：空闲时走 `CompactFlow` 两段（`stage: 'check' → 'compact'`，`origin: 'manual'`），清单轮结束后把用户 focus 拼在模型 focus 后；运行中先入 `pendingManualCompacts`，当前轮结束后出队再走两段。清单轮失败或被中断时不卡住，释放并投递暂存的 `held` 消息。
   - `idleCheckText` 去掉自带整理说明，统一交给清单；看门狗回合仍走 `origin: 'idle'`（不续接）。
-  - 压缩后注入纪要（cc `buildCompactNote`、agy/codex/pi 压缩后 pending note、pi `instructions`）把 `DecisionStore.archivePath(sessionId)` 传给 `renderDecisions`，归档文件存在时末尾附「整理前的完整纪要已归档在 <绝对路径>，确认缺信息时可读取。」；归档文件格式与防误删规则见 plan/intent-and-decisions。
+  - 压缩后注入纪要（cc `buildCompactNote`、agy/codex/pi 压缩后 pending note、pi `instructions`）把 `DecisionStore.archivePath(sessionId)` 传给 `renderDecisions`，归档文件存在时末尾附「整理前的完整纪要已归档在 <绝对路径>，确认缺信息时可读取。」；旧归档只读，不再写入，见 plan/intent-and-decisions。
 - **发送前压缩卡（`compactCost.ts` / `manager.ts` / `PromptPanel.tsx`）**：
   - 卡片的直接压缩和[额度压缩](../accounts/quota.md)共用 `startDirectCompact`，从 `stage: 'compact'` 开始。额度压缩由 `quotaCompacts` 单独处理回合结束，跳过普通压缩的自动续接和队列投递。
   - 额度借号压缩和发送前「直接压缩」都经 `startDirectCompact` 跳过清单轮，那一次不会整理 / 归档纪要，下次正常压缩再整理。

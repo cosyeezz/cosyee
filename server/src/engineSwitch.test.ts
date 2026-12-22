@@ -36,7 +36,10 @@ process.stdin.on('data', d => {
   while ((i = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
     let m; try { m = JSON.parse(line); } catch { continue; }
-    if (m.type === 'user') process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }) + '\n');
+    if (m.type === 'user') {
+      if (process.env.FAKE_NOTE) fs.writeFileSync(process.env.FAKE_NOTE, '- 手动修改 #3');
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }) + '\n');
+    }
     if (m.type !== 'control_request') continue;
     const sub = m.request.subtype;
     if (sub === 'apply_flag_settings') log('apply', m.request.settings);
@@ -127,14 +130,25 @@ describe('COSYEE_ENGINE_V2=direct', () => {
     // 新引擎不为草稿预启动进程，要真发一条消息。
     const ws = new WebSocket(`ws://127.0.0.1:${srv!.port}/ws`);
     await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    const file = path.join(cwd, '.cosyee', 'notes', SID, 'notes.md');
+    vi.stubEnv('FAKE_NOTE', file);
+    const updates: unknown[] = [];
+    ws.on('message', data => {
+      const msg = JSON.parse(String(data));
+      if (msg.t === 'decisions' && msg.sessionId === SID) updates.push(msg.items);
+    });
+    ws.send(JSON.stringify({ t: 'subscribe', sessionId: SID }));
     ws.send(JSON.stringify({ t: 'send', sessionId: SID, cwd, text: '你好', config: { model: 'haiku', effort: 'low' }, isNew: true }));
     const argv = await vi.waitFor(() => { expect(seen('settings')).not.toEqual([]); return seen('args').at(-1) as string[]; }, 10_000);
-    ws.close();
+    try {
+      await vi.waitFor(() => expect(updates).toContainEqual([expect.objectContaining({ text: '手动修改 #3' })]), 5000);
+    } finally { ws.close(); }
     expect(isV2((srv!.manager as any).runners.get(SID))).toBe(true);
     expect(denied()).toEqual(expect.arrayContaining(['NotebookEdit', ...NATIVE_SUBAGENT_TOOLS]));
     // 系统提示词是多行的，经 claude.cmd 转发时只压平换行，后面的参数不能丢。
     const prompt = argv[argv.indexOf('--append-system-prompt') + 1]!;
     expect(prompt.length).toBeGreaterThan(200);
+    expect(prompt).toContain(file.replace(/\\/g, '/'));
     expect(prompt.includes('\n')).toBe(process.platform !== 'win32');
     expect(argv).toContain('--session-id');
 

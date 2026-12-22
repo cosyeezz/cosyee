@@ -15,6 +15,8 @@ export interface LocalDualContext {
   onNativeId(id: string): void;
   /** 引擎自己压缩后，钩子来取要带回的内容 */
   compactContext?(): string | null;
+  /** 模型请求压缩，本轮结束后执行 */
+  requestCompaction?(focus: string): void;
 }
 export interface LocalDualOptions {
   accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;

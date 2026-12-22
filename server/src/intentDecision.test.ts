@@ -827,6 +827,13 @@ describe('HTTP REST 与 WS prompt.reply / prompt.hold', () => {
       const arch0 = await (await fetch(`${base}/api/sessions/${SID}/decisions/archive`)).json();
       expect(arch0).toEqual({ archivedCount: 0, versions: [] });
       const store = (srv.manager as any).decisionStore as DecisionStore;
+      const detail = `${base}/api/sessions/${SID}/notes`;
+      const { dir } = store.notes.prepare(SID, tmp);
+      fs.writeFileSync(path.join(dir, '3.md'), '# 详情\n原文');
+      expect(await (await fetch(`${detail}/3`)).json()).toEqual({ text: '# 详情\n原文' });
+      expect(await (await fetch(`${detail}/4`)).json()).toEqual({ text: null });
+      for (const n of ['0', '-1', '01', '1.2', '3.md', '1%2F3']) expect((await fetch(`${detail}/${n}`)).status).toBe(404);
+      expect((await fetch(`${detail}/3`, { headers: { Origin: 'https://invalid.example' } })).status).toBe(403);
       fs.mkdirSync(path.dirname(store.archivePath(SID)), { recursive: true });
       fs.writeFileSync(store.archivePath(SID), '## 第 1 版 · 1970-01-01T00:00:02.000Z · 3 → 2\n- 旧 1\n- 旧 2\n- 旧 3\n');
       expect(store.append(SID, '- 旧 1\n- 旧 2', 1000).ok).toBe(true);
