@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { contextWindowOf, type EngineModel } from '@cosyee/shared';
 import { N, SR } from '../../../delegate/codexProtocol.js';
-import { fault, type DriverAccount, type DriverContext, type DriverInventory, type DriverMessage,
+import { fault, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
@@ -13,6 +13,9 @@ import { CodexPool, limits, models, textConfig } from './pool.js';
 export interface CodexOptions { cli?: Cli; limits?: Limits; idleMs?: number }
 type Lease = Awaited<ReturnType<CodexPool['acquire']>>;
 
+// 按窗口比例取，小窗口模型的压缩线不会超过窗口。
+const compactLimit = (win: number) => Math.floor(win * 0.9);
+
 function configFor(spec: DriverStart, url: string) {
   const config: Json = {
     'shell_environment_policy.set.COSYEE_SESSION_ID': spec.sessionId,
@@ -21,7 +24,7 @@ function configFor(spec: DriverStart, url: string) {
   if (spec.kind === 'delegate') config['shell_environment_policy.set.COSYEE_TASK_ID'] = spec.sessionId;
   const win = contextWindowOf(spec.model ?? '');
   if (win) {
-    config.model_auto_compact_token_limit = Math.max(190000, Math.floor(win * 0.9));
+    config.model_auto_compact_token_limit = compactLimit(win);
     config.model_auto_compact_token_limit_scope = 'total';
   }
   const policy = spec.resources.tools;
@@ -93,6 +96,7 @@ class CodexSession extends Session {
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private pool: CodexPool, private catalog: EngineModel[],
     limits: Limits | undefined, private cleanup: () => void) {
     super('codex', ctx, spec, emit, limits);
+    if (spec.model) { const win = contextWindowOf(spec.model); if (win) this.compactAt = compactLimit(win); }
   }
 
   async open(signal: AbortSignal, claim: (id: string) => void) {
@@ -274,9 +278,10 @@ class CodexSession extends Session {
     void this.rpc.call('turn/interrupt', { threadId: this.id, turnId: this.turnId }, 5000).catch(() => {});
   }
 
-  async compact({ focus }: { focus?: string }) {
+  async compact({ focus, operationId }: DriverCompactOptions) {
     if (this.spec.ephemeral) throw fault('UNSUPPORTED', '文本会话不支持压缩');
     this.checkIdle();
+    this.operation = operationId === undefined ? {} : { operationId };
     this.reset();
     const current = this.turn;
     const run = async () => {

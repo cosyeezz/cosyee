@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ConfigField, ConfigFieldResult, EngineContextUsage, EngineError, EngineReply, EngineUsage } from '@cosyee/shared';
-import { fault, toEngineError, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
+import { fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type EngineFault, type NativeSessionRef } from '../../../contract.js';
 import { CcShaper, type EngineEvent } from './frames.js';
 import { Bridge, codexNativeHidden, effectivePolicy, nativeTools, validate, type Emit, type Family } from './resources.js';
@@ -41,11 +41,16 @@ export abstract class Session implements DriverSession, Listener {
     this.frames = new CcShaper({ source: type, model: this.model, sessionId: spec.sessionId, cwd: spec.cwd });
   }
 
+  /** 当前手动压缩的操作编号，原样带回给运行时 */
+  protected operation: Pick<DriverCompactOptions, 'operationId'> = {};
+  /** 引擎自身的自动压缩线 */
+  protected compactAt?: number;
+
   abstract prompt(t: Prompt): Promise<void>;
   abstract steer(m: DriverMessage): Promise<void>;
   abstract update(method: string, params: Json): void;
   abstract request(method: string, p: Json): Promise<Json>;
-  abstract compact(o: { focus?: string }): Promise<void>;
+  abstract compact(o: DriverCompactOptions): Promise<void>;
   protected abstract cancel(): void;
   protected abstract release(force: boolean): Promise<void>;
 
@@ -121,7 +126,7 @@ export abstract class Session implements DriverSession, Listener {
     if (this.compacting) {
       this.before = this.contextValue?.usedTokens;
       this.start();
-      this.emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual', beforeTokens: this.before } });
+      this.emit({ kind: 'compaction', ...this.operation, data: { phase: 'running', trigger: 'manual', beforeTokens: this.before } });
       this.frame({ type: 'compactStart', trigger: 'manual' });
     }
     this.watch('first');
@@ -159,7 +164,7 @@ export abstract class Session implements DriverSession, Listener {
 
   protected contextUpdate(used: number | null, size: number | null) {
     this.contextValue = { usedTokens: used, windowTokens: size, percent: used != null && size ? used * 100 / size : null,
-      estimated: false, asOf: Date.now() };
+      estimated: false, asOf: Date.now(), ...(this.compactAt !== undefined && { compactAt: this.compactAt }) };
     this.emit({ kind: 'context', data: this.contextValue });
   }
 
@@ -168,7 +173,7 @@ export abstract class Session implements DriverSession, Listener {
         ((this.cancelled || this.failed?.code === 'TIMEOUT') && phase !== 'cancel')) return;
     if (this.compacting && phase === 'first') phase = 'compact';
     clearTimeout(this.timer);
-    const delay = this.limits[phase] ?? { first: 120000, idle: 600000, tool: 1800000, cancel: 5000, compact: 300000 }[phase];
+    const delay = this.limits[phase] ?? { first: 120000, idle: 600000, tool: 1800000, cancel: 5000, compact: 600000 }[phase];
     this.timer = setTimeout(() => {
       this.failed ??= fault('TIMEOUT', '引擎响应超时', { retryable: true }).error;
       if (phase === 'cancel') {
@@ -199,7 +204,7 @@ export abstract class Session implements DriverSession, Listener {
     const outcome = this.cancelled ? 'interrupted' : failure ? 'error' : 'ok';
     if (this.compacting) {
       if (outcome === 'ok') this.frame({ type: 'compactEnd' });
-      this.emit({ kind: 'compaction', data: { phase: outcome === 'ok' ? 'done' : 'failed', trigger: 'manual',
+      this.emit({ kind: 'compaction', ...this.operation, data: { phase: outcome === 'ok' ? 'done' : 'failed', trigger: 'manual',
         beforeTokens: this.before, afterTokens: this.contextValue?.usedTokens, error: failure } });
     }
     this.frame({ type: 'turnEnd', stopReason: this.cancelled ? 'aborted' : failure ? 'error' : 'stop', error: this.cancelled ? undefined : failure?.message });

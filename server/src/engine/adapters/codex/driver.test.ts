@@ -66,7 +66,7 @@ it.each(['ok', 'inject-fail', 'failed', 'declined', 'turn-error', 'error', 'time
   const f = await fixture('codex', { compact: 600, cancel: 40 });
   await writeFile(path.join(f.spec.cwd, 'compact-mode'), mode);
   const s = await f.start();
-  await s.compact!({ focus: '保留进度' });
+  await s.compact!({ focus: '保留进度', operationId: 'op-1' });
   if (mode === 'delayed-interrupt') {
     await expect.poll(async () => (await f.wire()).some(l => l.method === 'thread/compact/start'), { interval: 5 }).toBe(true);
     await s.interrupt();
@@ -77,7 +77,20 @@ it.each(['ok', 'inject-fail', 'failed', 'declined', 'turn-error', 'error', 'time
   expect(wire.some(l => l.method === 'thread/compact/start')).toBe(mode !== 'inject-fail');
   if (mode === 'delayed-interrupt') expect(wire.filter(l => l.method === 'turn/interrupt')).toHaveLength(1);
   expect(JSON.stringify(f.events).includes('compact_boundary')).toBe(mode === 'ok');
+  const compactions = f.events.filter(e => e.kind === 'compaction');
+  expect(compactions.length).toBeGreaterThan(0);
+  expect(compactions.every(e => e.operationId === 'op-1')).toBe(true);
   expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(1);
+});
+
+it.each([['gpt-4o', 128_000], ['gpt-4.1', 1_047_576]])('%s 的自动压缩线取窗口九成，不超过窗口', async (model, window) => {
+  const f = await fixture('codex');
+  const s = await f.start({ model });
+  const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;
+  expect(config.model_auto_compact_token_limit).toBe(Math.floor(window * 0.9));
+  await s.prompt(prompt('hi'));
+  await f.wait('turn.end');
+  expect(await s.context!()).toMatchObject({ compactAt: Math.floor(window * 0.9) });
 });
 
 it('热停用立即拒绝调用，重建后真实 tools/list 不再列出', async () => {

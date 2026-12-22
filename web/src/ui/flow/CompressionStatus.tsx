@@ -2,11 +2,11 @@ import type { CompressionProgress } from '@cosyee/shared';
 
 const triggers = {
   manual: '手动压缩', threshold: '达到压缩阈值', idle: '闲置预压缩',
-  presend: '发送前压缩', request: '模型请求压缩', native: '引擎自动压缩',
+  presend: '发送前压缩', request: '模型请求压缩', native: '引擎自动压缩', quota: '换号前压缩',
 };
 const phases = {
   waiting: '等待当前回合结束', check: '正在整理纪要', compact: '正在生成摘要',
-  restore: '正在恢复上下文', done: '压缩完成', failed: '压缩未完成',
+  restore: '正在恢复上下文', inject: '正在带回纪要', done: '压缩完成', failed: '压缩未完成',
 };
 
 export function CompressionStatus({ progress, waiting = 0 }: { progress: CompressionProgress; waiting?: number }) {

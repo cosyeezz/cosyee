@@ -874,9 +874,10 @@ export class Session implements EngineSession {
     // 先保存收尾后的快照，提交成功再改内存和重放窗口。
     const next = { ...this.record, lastActiveAt: ts };
     const ctx = this.current.context;
-    if (ctx && (this.engine.type === 'codex' || this.engine.type === 'pi')) {
-      const { usedTokens, windowTokens, percent, estimated, asOf } = ctx;
-      next.lastContext = { usedTokens, windowTokens, percent, estimated, asOf };
+    if (ctx) {
+      // 明细只服务于当前面板，不随会话保存。
+      const { detail: _, ...brief } = ctx;
+      next.lastContext = brief;
     }
     // drain 等到自然结束时，不保留请求或中断标记。
     const hostClosing = (exitHostClosing ?? this.hostClosing) && data.outcome !== 'ok';
@@ -2040,7 +2041,8 @@ export class Session implements EngineSession {
     return this.store.detail(this.sessionId, id);
   }
 
-  async context() { this.check(); return this.live?.context ? this.live.context() : this.current.context; }
+  /** 引擎重启后还没有新的上报时，用上次保存的占用 */
+  async context() { this.check(); return await this.live?.context?.() ?? this.current.context; }
   configure(patch: ConfigureSession) { return this.serial(() => configure(this, patch)); }
   refresh() {
     void this.configure({ resources: {} }).catch(() => {

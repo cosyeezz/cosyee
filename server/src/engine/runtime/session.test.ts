@@ -728,16 +728,16 @@ describe('压缩看门狗', () => {
     return (await eventsOf(s)).flatMap(event => event.kind === 'compaction' ? [event.data] : []);
   }
 
-  it('压缩 running 后未满 5 分钟不触发，满 5 分钟只触发一次并中断当前回合', () => persisted(async (database) => {
+  it('压缩 running 后未满 10 分钟不触发，满 10 分钟只触发一次并中断当前回合', () => persisted(async (database) => {
     const { f, s, emit } = await recordingFixture(database);
     try {
       f.script([{ kind: 'gate', id: 'hold' }]);
       await s.send(msg('one'));
       const turnId = s.state().turn!.turnId;
       emit(compaction('running'));
-      vi.advanceTimersByTime(2 * 60_000);
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS / 2);
       emit(compaction('running'));
-      vi.advanceTimersByTime(2 * 60_000 + 59_000);
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS / 2 - 1_000);
       await flush();
       expect(s.state().compaction?.phase).toBe('running');
       expect(s.state().turn?.turnId).toBe(turnId);

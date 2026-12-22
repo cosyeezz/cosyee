@@ -187,7 +187,7 @@ describe('GenericDelegateBackend compact', () => {
 
   it('instructions 为空时不带 focus；compaction failed 返回 ok:false 与 detail', async () => {
     const ctx = setup((payload, emit) => {
-      expect(payload).toEqual({});
+      expect(payload).toEqual({ operationId: expect.any(String) });
       emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual', beforeTokens: 900 } });
       emit({ kind: 'compaction', data: {
         phase: 'failed', trigger: 'manual', beforeTokens: 900, afterTokens: null,

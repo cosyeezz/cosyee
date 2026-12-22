@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession } from '@cosyee/shared';
 import { fault, type DriverPatch } from '../contract.js';
 import { accountKey, asFault, mergePolicy, resolveResources, supported } from './common.js';
@@ -126,7 +127,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
       return { ok: await live.stopBackground(p.taskId) };
     case 'compact.start':
       supported(live.compact);
-      await live.compact({ focus: p.focus });
+      await live.compact({ focus: p.focus, operationId: randomUUID() });
       return {};
     case 'plan.set':
       supported(live.plan);

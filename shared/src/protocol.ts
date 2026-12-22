@@ -3864,8 +3864,10 @@ export interface DesignCheckResult {
 }
 
 export interface CompressionProgress {
-  origin: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native';
-  phase: 'waiting' | 'check' | 'compact' | 'restore' | 'done' | 'failed';
+  origin: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native' | 'quota';
+  phase: 'waiting' | 'check' | 'compact' | 'restore' | 'inject' | 'done' | 'failed';
+  /** 第几次尝试压缩，从 1 起 */
+  attempt?: number;
   startedAt: number;
   before?: number;
   after?: number;

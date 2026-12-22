@@ -2,7 +2,7 @@ import type { EngineCompaction } from '@cosyee/shared';
 import { fault } from '../contract.js';
 
 /** 压缩进入 running 后最多等待这段时间，超时发布 failed 并中断仍在进行的回合。 */
-export const COMPACT_TIMEOUT_MS = 5 * 60_000;
+export const COMPACT_TIMEOUT_MS = 10 * 60_000;
 
 export interface CompactionWatchdogHandlers {
   publish(data: EngineCompaction): void;
