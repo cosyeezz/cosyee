@@ -611,7 +611,7 @@ describe('/api/files/* 接口', () => {
     const srv2 = await startServer({
       port: 0,
       webDist: null,
-      stateFile: path.join(tmp, 'state-nohandler.json'),
+      stateFile: path.join(tmp, 'nohandler', 'state.json'), // 账号库与 state 同目录，两个服务不能共用
       spawner: (cmd, args, opts) => calls.push({ cmd, args, opts }),
       assocProbe: () => false,
     });
