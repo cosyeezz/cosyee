@@ -690,7 +690,13 @@ const COMPACT_TIMEOUT_MS = 5 * 60_000;
 export const CLOSE_WAIT_MS = 30_000;
 
 export class GenericDelegateBackend implements DelegateBackend {
+  private generation = 0;
   private descriptor: EngineDescriptor;
+
+  private requireAvailable(generation = this.generation) {
+    if (!this.available() || generation !== this.generation) throw new BackendError('委派引擎已注销或账号已变更');
+    return generation;
+  }
   private readonly accounts = new Map<string, EngineAccountInfo>();
   private readonly modelCache = new Map<string, DelegateModelList>();
   private readonly busy = new Map<string, string | undefined>(); // sessionId → 已知的 accountId
@@ -719,6 +725,8 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   update(descriptor: EngineDescriptor, accounts?: readonly EngineAccountInfo[]) {
+    this.generation++;
+    this.modelCache.clear();
     this.descriptor = descriptor;
     if (!accounts) return;
     this.accounts.clear();
@@ -726,6 +734,7 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   markGone() {
+    this.generation++;
     this.descriptor = {
       ...this.descriptor,
       available: false,
@@ -760,13 +769,16 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
+    const generation = this.requireAvailable();
     const targetId = o.accountId ?? this.defaultAccountId();
     try {
       const engine = await this.registry.get(this.id);
+      this.requireAvailable(generation);
       const account = o.accountId
         ? { machine: this.registry.machine, type: this.id, accountId: o.accountId }
         : undefined;
       const raw = await engine.models({ ...(account ? { account } : {}), fresh: o.refresh === true });
+      this.requireAvailable(generation);
       const models: DelegateModel[] = raw.map((model: EngineModel) => ({
         value: model.id,
         displayName: model.label || model.id,
@@ -834,6 +846,8 @@ export class GenericDelegateBackend implements DelegateBackend {
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
     if (o.signal.aborted) throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
+    if (!this.available()) return { ok: false, detail: '委派引擎已注销' };
+    const generation = this.generation;
     const support = this.compactSupport();
     if (!support.ok) return { ok: false, detail: support.reason };
     if (this.busy.has(o.sessionId)) return { ok: false, detail: '会话正在执行中，无法压缩' };
@@ -860,6 +874,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (wait === 'timeout') return { ok: false, detail: '等待会话关闭超时，无法压缩' };
       }
       try {
+        this.requireAvailable(generation);
         binding = await resumeSession(this.registry, o.sessionId, {
           type: this.id,
           ...(o.accountId ? { accountId: o.accountId } : {}),
@@ -870,6 +885,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         }
         return { ok: false, detail: errorMessageOf(error) };
       }
+      this.requireAvailable(generation);
       const { session, info } = binding;
       const sid = info.sessionId;
       const aid = info.account.accountId;
@@ -1023,6 +1039,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw new BackendError('已取消');
+    const generation = this.requireAvailable();
     // 续接在首次 await 前占用，冲突方不能进 finally 关闭正在运行的会话。
     if (o.sessionId && this.busy.has(o.sessionId)) {
       throw toBackendError({ code: 'CONFLICT', message: '该 conversation_id 正在执行中', retryable: false },
@@ -1046,12 +1063,14 @@ export class GenericDelegateBackend implements DelegateBackend {
               this.id, { sessionId: o.sessionId, accountId: this.busy.get(o.sessionId) ?? o.accountId });
           }
         }
+        this.requireAvailable(generation);
         const binding = await resumeSession(this.registry, o.sessionId, {
           type: this.id,
           ...(o.accountId ? { accountId: o.accountId } : {}),
         }, 'delegate');
         session = binding.session;
         info = binding.info;
+        this.requireAvailable(generation);
         if (info.cwd !== o.cwd) {
           throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
         }
@@ -1085,6 +1104,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
       const sid = info.sessionId;
       const aid = info.account.accountId;
+      this.requireAvailable(generation);
       activeId = sid;
       this.busy.set(sid, aid);
       if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
@@ -1146,6 +1166,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         }
       };
 
+      this.requireAvailable(generation);
       this.active.set(sid, session);
       const turnPromise = (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
@@ -1154,6 +1175,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           mode: 'queue',
         }, {
           signal: o.signal,
+          onStopEvidence: o.onStopEvidence,
           onEvent: (event) => {
             if (!stopped) handleEvent(event);
           },
@@ -1233,12 +1255,14 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   async steer(sessionId: string, text: string): Promise<SendResult> {
+    this.requireAvailable();
     const session = this.active.get(sessionId);
     if (!session) throw new BackendError('会话未在运行', sessionId);
     return sendDelegateMessage(session, text, 'steer');
   }
 
   async queue(sessionId: string, text: string): Promise<SendResult> {
+    this.requireAvailable();
     const session = this.active.get(sessionId);
     if (!session) throw new BackendError('会话未在运行', sessionId);
     return sendDelegateMessage(session, text, 'queue');

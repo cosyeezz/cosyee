@@ -2,7 +2,9 @@ import type { EngineEvent, EngineMessage, EngineTurn, EngineTurnEnd, EventCursor
 import { fault, type EngineSession } from '../contract.js';
 import type { Binding } from './session.js';
 
+type StopEvidence = NonNullable<import('@cosyee/shared').DelegateJobInfo['stopEvidence']>;
 export interface TurnOptions {
+  onStopEvidence?: (value: StopEvidence) => void;
   signal?: AbortSignal;
   onEvent?: (event: EngineEvent) => void;
 }
@@ -10,11 +12,52 @@ export interface TurnOptions {
 export type TurnResult = EngineTurnEnd & { turnId: string };
 
 /** 不能用无条件 interrupt，出队和中断之间可能已经轮到下一条。 */
-export async function cancelMessage(session: EngineSession, messageId: string) {
-  if (await session.unqueue(messageId)) return true;
+async function requestStop(session: EngineSession, id: string) {
+  if (await session.unqueue(id)) return 'withdrawn';
   const { turn } = session.state();
-  if (!turn?.messageIds.includes(messageId)) return false;
+  if (!turn?.messageIds.includes(id)) return false;
   return session.interrupt({ turnId: turn.turnId });
+}
+
+export async function cancelMessage(session: EngineSession, messageId: string) {
+  return Boolean(await requestStop(session, messageId));
+}
+
+async function stopTracked(session: EngineSession, id: string, track: boolean): Promise<StopEvidence> {
+  const action = await requestStop(session, id);
+  if (action === 'withdrawn') return action;
+  const result = stoppedOutcome(session, id);
+  if (!track || !action || result !== 'unknown') return result;
+  // 控制应答可能先于终态。用新快照补订阅间隙，只等原消息，不重发控制。
+  let target: string | undefined;
+  for await (const event of session.events(undefined, { signal: AbortSignal.timeout(1500) })) {
+    if (event.kind === 'closed') break;
+    if (event.kind === 'snapshot') {
+      const { lastTurn, turn } = event.data.state;
+      if (matches(lastTurn, id)) return outcomeEvidence(lastTurn!.outcome);
+      if (!turn?.messageIds.includes(id)) break;
+      target = turn.turnId;
+    }
+    if (event.kind === 'turn.end' && target && event.turnId === target) {
+      return outcomeEvidence(event.data.outcome);
+    }
+  }
+  return 'unknown';
+}
+
+function stoppedOutcome(session: EngineSession, id: string): StopEvidence {
+  const last = session.state().lastTurn;
+  if (!last?.messageIds.includes(id)) return 'unknown';
+  return outcomeEvidence(last.outcome);
+}
+
+function outcomeEvidence(outcome: EngineTurnEnd['outcome']): StopEvidence {
+  switch (outcome) {
+    case 'interrupted': return 'interrupted';
+    case 'ok': return 'completed';
+    case 'error': return 'failed';
+    default: return 'unknown';
+  }
 }
 
 function matches(turn: EngineTurn | null, id: string) {
@@ -23,15 +66,22 @@ function matches(turn: EngineTurn | null, id: string) {
 
 /** 先记发送前的水位，短回合可能在 send 返回前已经结束。只认消息所属回合的 turn.end。 */
 export async function runTurn(
-  { session, info }: Binding, message: EngineMessage, { signal, onEvent }: TurnOptions = {},
+  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence }: TurnOptions = {},
 ): Promise<TurnResult> {
   signal?.throwIfAborted();
   const id = message.messageId;
-  const sent = await session.send(message);
-  const after: EventCursor | undefined = sent.state === 'duplicate'
-    ? undefined : { epoch: info.epoch, seq: info.lastSeq };
-  let turnId = sent.turnId;
+  let pending: Promise<StopEvidence> | undefined;
+  const abort = () => {
+    if (pending) return;
+    pending = stopTracked(session, id, !!onStopEvidence).catch(() => 'unknown' as const);
+    onStopEvidence?.('pending');
+  };
+  signal?.addEventListener('abort', abort, { once: true });
   try {
+    const sent = await session.send(message);
+    const after: EventCursor | undefined = sent.state === 'duplicate'
+      ? undefined : { epoch: info.epoch, seq: info.lastSeq };
+    let turnId = sent.turnId;
     signal?.throwIfAborted();
     for await (const e of session.events(after, { signal })) {
       signal?.throwIfAborted();
@@ -60,10 +110,17 @@ export async function runTurn(
     throw fault('TRANSPORT_LOST', '回合结束前事件流断开', { retryable: true });
   } catch (error) {
     if (signal?.aborted) {
-      await cancelMessage(session, id).catch(() => {});
+      abort();
+      let observed = await pending!;
+      if (observed === 'unknown') {
+        try { observed = stoppedOutcome(session, id); } catch { /* released */ }
+      }
+      onStopEvidence?.(observed);
       signal.throwIfAborted();
     }
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
   }
 }
 

@@ -7,6 +7,8 @@ paths:
   - server/src/engine/pi/ext/cosyee-pi.mjs
   - server/src/capabilities/
   - server/src/decisionEngine/
+  - server/src/engine/host/bindLocalDelegates.ts
+  - server/src/engine/host/applicationQueue.ts
   - server/src/engine/host/appTools.ts
   - server/src/engine/host/appToolsDelegate.ts
   - server/src/engine/host/appResources.ts
@@ -62,6 +64,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- bindLocalDelegates 按账号代次更新 Codex 与 Pi，注销后旧句柄失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。应用启动和任务展示仍需单独接线。
 
 - 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。旧 resources/index.ts 独立保留原资源行为。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。
 

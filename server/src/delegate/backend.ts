@@ -17,6 +17,7 @@ export interface BackendDefaults {
 }
 
 export interface BackendRunOptions {
+  onStopEvidence?(value: NonNullable<import('@cosyee/shared').DelegateJobInfo['stopEvidence']>): void;
   cwd: string;
   /** true = cwd 由调用方显式指定（跨机后端据此把目录带过去；不传 = 用默认目录） */
   cwdExplicit?: boolean;

@@ -3158,6 +3158,8 @@ export type DelegateSendMode = 'steer' | 'queue';
 
 /** 一个委派任务（按委派 conversation_id 计；toolUseId 是界面上对应的那次 delegate 调用） */
 export interface DelegateJobInfo {
+  /** stopped 只表示宿主不再等待。此字段单列对应引擎消息的实测结果。 */
+  stopEvidence?: 'pending' | 'withdrawn' | 'interrupted' | 'completed' | 'failed' | 'unknown';
   toolUseId: string;
   conversationId: string;
   description: string;
