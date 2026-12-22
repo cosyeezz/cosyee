@@ -297,3 +297,17 @@ describe('EngineCore', () => {
     expect(core.runningTools).toEqual([]);
   });
 });
+
+it('交接检查能读取活动轮队列与后台计数，不改变原等待状态', () => {
+  const { core, hooks, deliver } = setup();
+  core.send('later', config, 'b', 'later');
+  core.setBackground(2, 1);
+  const before = core.queueItems();
+  expect(core.waitingDetail()).toBeNull();
+  expect(core.waitingDetail(true)).toEqual({ delegates: 2, awaited: 1, queued: 1 });
+  expect(core.waitingDetail(false)).toBeNull();
+  expect(core.queueItems()).toEqual(before);
+  expect(hooks.onWaiting).not.toHaveBeenCalled();
+  expect(deliver).toHaveBeenCalledTimes(1);
+  core.exit();
+});

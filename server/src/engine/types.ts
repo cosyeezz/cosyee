@@ -136,13 +136,17 @@ export interface MainEngine {
   readonly bootTools?: string[];
   readonly toolExposure?: import('./kit/catalog.js').EngineExposure;
   readonly runningTools?: string[];
+  readonly toolState?: import('@cosyee/shared').EngineToolSnapshot;
   readonly gateAlert?: string;
   liveApply(baseDeny: string[], profileId: string): Promise<void>;
   runningSubagent(baseDeny?: readonly string[]): SubagentMode;
 
   // 观察
   snapshot(): { status: RunStatus; events: unknown[] };
-  waitingDetail(): WaitingDetail | null;
+  /** 交接准入可显式读取活动轮的队列和后台计数，普通状态查询保持原语义。 */
+  waitingDetail(includeActive?: boolean): WaitingDetail | null;
+  /** 委派通知被交接暂留时，重新核对等待状态。 */
+  settleWaiting?(): void;
 
   // 能力可选（由 caps 声明，Manager 先查再调）
   request(subtype: string, extra?: Json, timeoutMs?: number): Promise<Json>;

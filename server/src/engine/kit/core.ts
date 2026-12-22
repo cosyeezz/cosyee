@@ -895,8 +895,8 @@ export class EngineCore {
     if (this.limbo) this.resume();
   }
 
-  waitingDetail(): WaitingDetail | null {
-    if (!this.limbo) return null;
+  waitingDetail(includeActive = false): WaitingDetail | null {
+    if (!this.limbo && !includeActive) return null;
     const queued = this.queue.filter(q => !q.held).length + this.injected.size;
     return { delegates: this.delegates, awaited: this.awaited, queued };
   }
