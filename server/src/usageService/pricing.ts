@@ -49,7 +49,7 @@ export function createPricer(history: readonly PriceVersion[]): (event: UsageEve
     if (!model) return missing('missing-model-price')
     const ordinary=m.ordinary?.value, read=m.read?.value, output=m.output?.value
     let write=m.write?.value
-    if (write == null && event.source==='codex') { write=0; warnings.push('write-unknown-assumed-none') }
+    if (write == null && (event.source==='codex' || x.engine==='codex')) { write=0; warnings.push('write-unknown-assumed-none') }
     if (!count(ordinary) || !count(read) || !count(write) || !count(output)) return missing('incomplete-usage')
     const prompt=ordinary+read+write
     if (!count(prompt) || (m.input?.value != null && m.input.value !== prompt)) return missing('inconsistent-input')

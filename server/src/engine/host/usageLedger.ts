@@ -4,7 +4,7 @@ import type {
 } from '@cosyee/shared';
 import { cachePointToRequest } from '../../ledger/collect/common.js';
 import { isLedgerBackend, resolveDelegateRequestId } from '../../ledger/collect/delegate.js';
-import type { LedgerRequest } from '../../ledger/sink.js';
+import type { LedgerRequest, UnknownAmount } from '../../ledger/sink.js';
 import type { RegistryOptions, RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 
@@ -32,6 +32,13 @@ export interface UsageMetadata {
 export type UsageIssue = 'invalid-session' | 'unknown-backend' | 'invalid-usage' | 'missing-turn'
   | 'index-error' | 'unverified-key' | 'missing-account' | 'key-conflict' | 'expired-key' | 'metadata-error' | 'record-error';
 
+/** 旧账本没有的内容。 */
+export interface RecordExtras extends Pick<LedgerRequest, 'final' | 'usd'> {
+  amounts?: UsageAmount[];
+  /** 引擎没有报的量，都报了则不填 */
+  unknown?: UnknownAmount[];
+}
+
 export interface UsageLedgerOptions {
   registry(): RuntimeRegistry;
   /** 每个本机账本独占一个索引句柄，dispose 一起关闭。 */
@@ -41,9 +48,13 @@ export interface UsageLedgerOptions {
   /** 只查已验证的本机账号元数据。未命中不能回退到活动账号或默认计费类型。 */
   accountKind(ref: Readonly<AccountRef>): LedgerAccountKind | null | undefined;
   metadata?(source: Readonly<UsageSource>): UsageMetadata | undefined;
+  /** 返回 true 的会话由别处记账，这里整个忽略，同一请求不会记两次。 */
+  skip?(session: { type: string; kind: 'chat' | 'automation' }): boolean;
   /** 核对已落盘和待写入项。fresh 还须有本次新发起的证据。empty 仅用于全新独占的 sink。 */
   isUnused: 'empty' | ((backend: LedgerBackend, id: string, source: Readonly<UsageSource>) => boolean | 'fresh' | undefined);
-  record(request: LedgerRequest, source: UsageSource & { amounts?: UsageAmount[] }): void | false;
+  record(request: LedgerRequest, source: UsageSource & RecordExtras): void | false;
+  /** 索引与 record 写在同一个库时提供。record 失败会连同归属一起撤销，之后还能重报。 */
+  atomic?<T>(run: () => T): T;
   onIssue(issue: UsageIssue, cursor: Pick<EngineEvent, 'sessionId' | 'epoch' | 'seq'>): void;
 }
 
@@ -110,6 +121,17 @@ type Stored = Owner | { aliasOf: string } | null;
 
 function validKind(kind: unknown): kind is LedgerAccountKind {
   return kind === 'subscription' || kind === 'api' || kind === 'kiro';
+}
+
+function extras(u: EngineUsage): RecordExtras {
+  const unknown = ([['input', u.input], ['write', u.cacheWrite], ['read', u.cacheRead], ['output', u.output],
+    ['reasoning', u.reasoning]] as const).flatMap(([name, value]) => value == null ? [name] : []);
+  // 引擎自己标了估算的美元不能当实际花费。
+  const usd = u.amounts?.find(a => a.unit === 'usd' && !a.estimated)?.value;
+  return {
+    amounts: u.amounts?.map(({ unit, value, estimated }) => estimated === undefined ? { unit, value } : { unit, value, estimated }),
+    ...(u.final !== undefined && { final: u.final }), ...(usd !== undefined && { usd }), ...(unknown.length && { unknown }),
+  };
 }
 
 /** 只接 RegistryOptions.onEvent。每个本机注册中心、账本各装配一次，不订阅重放流。 */
@@ -324,7 +346,8 @@ export function createUsageLedger(options: UsageLedgerOptions) {
         }
       }
       const request = cachePointToRequest({
-        id: owner.id, turn: 0, model: owner.model, input, create, read, rate: total ? read * 100 / total : 0,
+        // Pi 的模型名带供应商前缀，价格表里没有。
+        id: owner.id, turn: 0, model: backend === 'pi' ? owner.model?.replace(/^[^/]+\//, '') : owner.model, input, create, read, rate: total ? read * 100 / total : 0,
         output: u.output ?? undefined, create1h: u.cacheWrite1h ?? undefined, credits,
         estimated: u.estimated || undefined, allocated: (u.estimated && meta?.allocated === true) || undefined,
         fast: owner.fast || undefined, usGeo: owner.usGeo || undefined,
@@ -335,12 +358,23 @@ export function createUsageLedger(options: UsageLedgerOptions) {
         reasoning: u.reasoning ?? undefined,
       });
       owner.recorded = true;
-      if (!save(owner, alias, fresh) || disposed) return;
-      try {
-        const accepted = options.record(request, { ...source, amounts: u.amounts?.map(({ unit, value, estimated }) =>
-          estimated === undefined ? { unit, value } : { unit, value, estimated }) });
-        if (accepted === false) issue(event, 'record-error');
-      } catch { issue(event, 'record-error'); }
+      const deliver = () => {
+        if (!save(owner, alias, fresh) || disposed) return true;
+        try { return options.record(request, { ...source, ...extras(u) }) !== false; }
+        catch { return false; }
+      };
+      if (!options.atomic) {
+        if (!deliver()) issue(event, 'record-error');
+        return;
+      }
+      const refused = new Error();
+      try { options.atomic(() => { if (!deliver()) throw refused; }); }
+      catch (error) {
+        requests.delete(key);
+        if (alias) requests.delete(backend + ':' + alias);
+        if (error !== refused) throw error;
+        issue(event, 'record-error');
+      }
     } finally {
       pending.delete(key);
       if (reserved) pending.delete(reserved);
@@ -357,7 +391,7 @@ export function createUsageLedger(options: UsageLedgerOptions) {
           || session.stream.epoch !== event.epoch || !Number.isSafeInteger(event.seq)
           || event.seq < 1 || event.seq > session.stream.seq) return issue(event, 'invalid-session');
       const { kind, ephemeral, account } = session.record;
-      if (ephemeral || (kind !== 'chat' && kind !== 'automation')) return;
+      if (ephemeral || (kind !== 'chat' && kind !== 'automation') || options.skip?.({ type: account.type, kind })) return;
       let cursor = cursors.get(session);
       if (!cursor) cursors.set(session, cursor = { seq: 0, closed: 0 });
       if (event.seq <= cursor.seq) return;
@@ -393,6 +427,11 @@ export function createUsageLedger(options: UsageLedgerOptions) {
         if (failed) return issue(event, 'index-error');
         try { usage(event, cursor, account.type, kind === 'automation'); }
         catch {
+          // 索引与 record 同库同事务时，失败必已整体撤销，后面的请求照常处理。
+          if (options.atomic) {
+            requests.clear();
+            return issue(event, 'index-error');
+          }
           // 无法证明先前的占用是否成功，须由宿主核验并重建消费者。
           failed = true;
           try { options.index.requireProof(); } catch { /* 故障库不可写时，由宿主恢复后补设 */ }

@@ -19,6 +19,7 @@ function sample(next:()=>number):UsageEvent{
  if(chance(.5))e.execution.session=id()
  if(chance(.3))e.execution.model=pick(['claude-x[1m]','gpt 5','m/x:1','模型'])
  if(chance(.2))e.execution.task=id()
+ if(chance(.2))e.execution.agent=pick(['审查 员','code-reviewer','sk-x','换\n行','',1,'a (b) [c]'])
  if(e.identity==='provider')e.provider={namespace:id(),key:id()}
  for(const k of ['input','output','read'])if(chance(.5))
   e.measures[k]=chance(.1)?{value:null,quality:'unknown'}:{value:num(),quality:pick(['reported','derived']),...(chance(.2)?{rule:id()}:{})}

@@ -6,6 +6,8 @@
 // 「绝对不能影响正常请求」：采集端调用前后也不要 await、不要改变原有控制流。
 import type { LedgerAccountKind, LedgerBackend, LedgerLayer, LedgerWindowKind } from '@cosyee/shared';
 
+export type UnknownAmount = 'input' | 'write' | 'read' | 'output' | 'reasoning';
+
 /** 一次模型请求。主键 = backend + id；同主键再次写入为 upsert：token 字段取较大值，其余非空字段覆盖。 */
 export interface LedgerRequest {
   backend: LedgerBackend;
@@ -39,6 +41,12 @@ export interface LedgerRequest {
   allocated?: boolean;
   /** 后端直接报的计费额（Kiro CLI：本轮 credits；不报 token） */
   credits?: number;
+  /** 该请求的最终用量：后到的最终值可以下修之前的值。只有新账本使用 */
+  final?: boolean;
+  /** 引擎自报的美元花费。只有新账本使用 */
+  usd?: number;
+  /** 引擎没有报的量，对应字段记 0 但不代表真的是 0。只有新账本使用 */
+  unknown?: readonly UnknownAmount[];
 }
 
 /** 一次额度快照。 */

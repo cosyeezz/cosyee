@@ -136,9 +136,11 @@ function receipt(d:Source):Detail {
  for(const [i,t] of (e.timings??[]).entries())for(const [name,value] of Object.entries(t.ms)){
   if(name!=='token'||t.at==='provider')timing.push([`${i+1} ${t.at}/${t.scope}/${name}`,value])
  }
+ // 账本来源的事件不在 raw 里重复 measures 已有的实报数。
+ const same=e.source==='ledger'
  const measures:Detail['measures']=fields.map(name=>{
   const v=e.measures[name]
-  return {name,rawKey:name,raw:e.raw[name]??null,value:v?.value??null,unit:name==='credits'?'credits':'token',basis:basis[v?.quality??'unknown'],rule:v&&v.value!==null?v.rule??'—':'未知'}
+  return {name,rawKey:name,raw:e.raw[name]??(same&&v?.quality==='reported'?v.value:null),value:v?.value??null,unit:name==='credits'?'credits':'token',basis:basis[v?.quality??'unknown'],rule:v&&v.value!==null?v.rule??'—':'未知'}
  })
  for(const [rawKey,raw] of Object.entries(e.raw))if(!fields.some(k=>k===rawKey))measures.push({name:`原报 ${rawKey}`,rawKey,raw,value:null,unit:'原报单位未标注',basis:'未知',rule:'无字段映射'})
  return {...row(d),identity:[['来源',e.source],['事件',e.eventId],['请求',e.requestId],['逻辑调用',e.logicalId],['尝试',String(e.attempt)],['配置模型',x.configuredModel??'未知'],['轮次',x.turn??'未知']],

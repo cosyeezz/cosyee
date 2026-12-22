@@ -1,10 +1,10 @@
 import {parentPort, workerData} from 'node:worker_threads'
 import {DatabaseSync,backup} from 'node:sqlite'
 import {serialize,deserialize} from 'node:v8'
-import {lstatSync,renameSync,unlinkSync,linkSync,openSync,closeSync,fsyncSync} from 'node:fs'
-import {randomUUID,createHash} from 'node:crypto'
+import {lstatSync,renameSync,unlinkSync,linkSync,openSync,closeSync,fsyncSync,fstatSync,writeSync} from 'node:fs'
+import {randomUUID,createHash,hash} from 'node:crypto'
 import type {Step} from './core.ts'
-const {file,reader}=workerData
+const {file,reader,reserve=0}=workerData
 if(process.env.TEST_CANDIDATE_SNAPSHOT && (globalThis as any).storageGuard!==process.env.TEMP)throw Error('missing guard')
 const port=parentPort!
 const lock=reader?null:new DatabaseSync(file+'.owner')
@@ -23,6 +23,8 @@ const db=new DatabaseSync(file,{readOnly:reader})
 db.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=50; PRAGMA temp_store=MEMORY')
 if(reader) db.exec('PRAGMA query_only=ON')
 else db.exec('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE IF NOT EXISTS _storage_ops(id TEXT PRIMARY KEY,digest TEXT NOT NULL,result BLOB NOT NULL)')
+// Digests of long texts can be computed here instead of on the caller's thread.
+if(!reader)db.function('sha256_hex',{deterministic:true},(text:any)=>hash('sha256',text as string,'hex'))
 // This cache is local to one connection. Never retain unbounded generated SQL.
 const prepared=new Map<string,ReturnType<DatabaseSync['prepare']>>()
 function prepare(sql:string){
@@ -36,6 +38,19 @@ function prepare(sql:string){
  return stmt
 }
 port.postMessage({ready:true,barrierMs})
+// A growing WAL makes every FULL commit also flush file metadata. Append zeros once so commits overwrite
+// allocated space instead. Recovery stops at the first zero frame. Only this thread writes the WAL, and
+// only bytes past the current end are touched. Any failure just leaves the WAL growing as before.
+function reserveWal(bytes:number){
+ let fd:number
+ try{fd=openSync(file+'-wal','r+')}catch{return}
+ try{
+  const zeros=Buffer.alloc(1<<20)
+  for(let at=fstatSync(fd).size;at<bytes;)at+=writeSync(fd,zeros,0,Math.min(zeros.length,bytes-at),at)
+  fsyncSync(fd)
+ }catch{}finally{closeSync(fd)}
+}
+if(!reader&&reserve>0)reserveWal(reserve)
 function execute(steps:Step[],deadline:number,cancel:Int32Array,depth=0,budget={bytes:0}):any[][]{
  if(depth>8)throw Error('limit')
  const rows:any[][]=[]

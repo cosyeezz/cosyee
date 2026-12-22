@@ -5,7 +5,7 @@ export type Value=Readonly<{value:number;quality:Exclude<Quality,'unknown'>;rule
 export type Measures=Readonly<Partial<Record<Field,Value>>>
 export type Timing=Readonly<{at:'provider'|'driver'|'host'|'ui';scope:'request'|'tool'|'turn';ms:Readonly<Partial<Record<'queued'|'prepared'|'sent'|'response'|'thinking'|'token'|'text'|'last'|'end'|'received'|'maxGap',number>>>}>
 export type Money=Readonly<{amount:string;currency:string}>
-export type Execution=Readonly<{machine:string;node:string;engine:string;account:string;accountType:string;purpose:string;session?:string;parent?:string;task?:string;turn?:string;operation?:string;tool?:string;relatedSession?:string;configuredModel?:string;model?:string;effort?:string;tier?:string;region?:string}>
+export type Execution=Readonly<{machine:string;node:string;engine:string;account:string;accountType:string;purpose:string;session?:string;parent?:string;task?:string;turn?:string;operation?:string;tool?:string;agent?:string;relatedSession?:string;configuredModel?:string;model?:string;effort?:string;tier?:string;region?:string}>
 export type UsageEvent=Readonly<{
  v:1;eventId:string;requestId:string;logicalId:string;attempt:number;revision:number;occurredAt:number;source:string;
  identity:'provider'|'local';provider?:Readonly<{namespace:string;key:string}>;grain:'request'|'turn'|'reconciliation';

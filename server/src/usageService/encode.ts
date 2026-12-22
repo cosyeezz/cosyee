@@ -1,10 +1,10 @@
-import {modelName} from './model.ts'
+import {labelText,modelName} from './model.ts'
 import {fields,type UsageEvent} from './v1.ts'
 // 一次遍历完成校验和规范化文本。只收普通数据；拿不准的一律返回 null，由 ledger 的通用路径判定。
 const id=/^(?![sS][kK]-|[bB][eE][aA][rR][eE][rR])[\w.:/@+-]{1,160}$/,rawName=/^[a-zA-Z][\w.]{0,63}$/,max=Number.MAX_SAFE_INTEGER
 const sortedOf=(s:string)=>s.split(' ').sort()
 const top=new Set(sortedOf('v eventId requestId logicalId attempt revision occurredAt source identity provider grain execution status errorCode raw measures normalizer timings actual'))
-const executionKeys=sortedOf('machine node engine account accountType purpose session parent task turn operation tool relatedSession configuredModel model effort tier region')
+const executionKeys=sortedOf('machine node engine account accountType purpose session parent task turn operation tool agent relatedSession configuredModel model effort tier region')
 const executionSet=new Set(executionKeys),need=new Set(['machine','node','engine','account','accountType','purpose'])
 const measureKeys=[...fields].sort(),measureSet=new Set<string>(fields)
 const qualities=new Set(['reported','derived','allocated','estimated']),grains=new Set(['request','turn','reconciliation']),states=new Set(['sent','success','failed','cancelled','unknown'])
@@ -46,7 +46,7 @@ export function encode(e:UsageEvent):Encoded|null{
  if(!plain(e)||e.v!==1)return null
  for(const k in e)if(!top.has(k))return null
  const {eventId,requestId,logicalId,source,normalizer,errorCode,attempt,revision,occurredAt,execution:x,raw,measures,provider,identity}=e
- if(!isId(eventId)||!isId(requestId)||!isId(logicalId)||!isId(source)||!isId(normalizer)||errorCode!==undefined&&!isId(errorCode))return null
+ if(!isId(eventId)||!isId(requestId)||logicalId!==requestId&&!isId(logicalId)||!isId(source)||!isId(normalizer)||errorCode!==undefined&&!isId(errorCode))return null
  if(!isInt(attempt)||!isInt(revision)||!isInt(occurredAt)||occurredAt>8640000000000000||!grains.has(e.grain)||!states.has(e.status))return null
  if(!plain(x)||!plain(raw)||!plain(measures))return null
  let ex='',me='',ra=''
@@ -55,6 +55,7 @@ export function encode(e:UsageEvent):Encoded|null{
   const v=(x as any)[k]
   if(v===undefined){if(need.has(k))return null;continue}
   if(k==='model'||k==='configuredModel'){const s=modelText(v);if(s===undefined)return null;ex+=`,"${k}":${s}`}
+  else if(k==='agent'){if(!labelText(v))return null;ex+=`,"agent":${JSON.stringify(v)}`}
   else{if(!isId(v))return null;ex+=`,"${k}":"${v}"`}
  }
  for(const k in measures)if(!measureSet.has(k))return null

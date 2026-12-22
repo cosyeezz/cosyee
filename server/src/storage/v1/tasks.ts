@@ -30,8 +30,11 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS tq_event(business TEXT, id TEXT, value INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(business,id))`
 ].map(sql => ({ sql }))
 
+// The compiler target predates String.prototype.isWellFormed; Node 20 and later have it.
+const formed = (s: string) => (s as string & { isWellFormed(): boolean }).isWellFormed()
+
 function key(s: string) {
-  if (!s || s.length > 256 || /[\uD800-\uDFFF]/u.test(s) || s.includes('\0')) throw Error('invalid task key')
+  if (!s || s.length > 256 || !formed(s) || s.includes('\0')) throw Error('invalid task key')
   return s
 }
 // Stored as BLOB to avoid SQLite numeric affinity and preserve embedded NUL characters.
@@ -43,7 +46,7 @@ const due = `SELECT p.id,p.value,p.attempts,r.digest FROM tq_pending p JOIN tq_r
   WHERE p.business=? AND p.due<=${now} AND r.state='pending' ORDER BY p.due,p.id LIMIT ?`
 function message(business: string, id: string, value: number | string) {
   if (typeof value === 'string') {
-    if (value.length > 65536 || Buffer.byteLength(value) > 65536 || /[\uD800-\uDFFF]/u.test(value)) throw Error('invalid task payload')
+    if (value.length > 65536 || value.length > 21845 && Buffer.byteLength(value) > 65536 || !formed(value)) throw Error('invalid task payload')
   } else if (!Number.isSafeInteger(value)) throw Error('invalid task value')
   return hash(key(business), key(id), value)
 }
