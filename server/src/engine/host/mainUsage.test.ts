@@ -3,6 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { EngineUsage } from '@cosyee/shared';
+import { ClaudeSessionCollector } from '../../ledger/collect/claudeSession.js';
+import { Sessions } from '../../sessions.js';
+import { DotState } from '../../state.js';
+import { StateStore } from '../../workspaces.js';
+import type { EngineSession } from '../contract.js';
+import { SessionEvents } from '../runtime/events.js';
+import { createV2MainEngine } from './mainEngine.js';
 import * as bin from '../../claude/bin.js';
 import { Manager } from '../../claude/manager.js';
 import type { RunnerInit } from '../../claude/runner.js';
@@ -40,8 +48,9 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
     const dual = new DualApplication(() => ({ database: join(dir, 'runtime.sqlite'), accounts: {},
       codexAccounts: { list: () => ({ list: [{ ...account, label: 'test', loggedIn: true, active: true }] }), accountFor: () => account },
       piAdapter, piLaunch: () => ({ ...cli, dir }) } as unknown as LocalDualOptions));
-    const manager = new Manager({ dual, piV2: true, deferRecover: true, retryPollMs: 0,
-      codexAccountKind: () => 'subscription', piAccountKind: () => 'api' } as ConstructorParameters<typeof Manager>[0]);
+    const dots = new DotState(new StateStore(join(dir, 'state.json')));
+    const manager = new Manager({ dual, piV2: true, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
+      codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     const end = vi.fn(), status = vi.fn();
     const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
       onSettings() {}, onTurnEnd: end } } as unknown as RunnerInit;
@@ -58,7 +67,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         expect(record).not.toHaveBeenCalled();
       }
       const session = dual.local.registry.peekLocal(sessionId)!;
-      const usage = (await session.history()).turns![0].usage![0];
+      const [usage] = ((await session.history()).turns![0] as unknown as { usage: EngineUsage[] }).usage;
       expect(usage.requestId).toMatch(engine === 'pi' ? new RegExp(`^pi:${sessionId}:`) : /^codex:thread-test:turn-1:240$/);
       const expected = { backend: engine, id: usage.requestId, account: 'worker', session: sessionId, at: usage.at,
         layer: 'main', agent: null, toolUseId: null, effort: 'low', create5m: 0, create1h: 0,
@@ -68,6 +77,11 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       session.stream.publish('usage', usage, usage.at, usage.turnId);
       await expect.poll(() => record.mock.calls.length).toBe(isNew ? 2 : 1);
       expect(store.queryRequests()).toMatchObject([expected]);
+      if (!isNew) {
+        session.stream.publish('usage', { ...usage, scope: 'subagent', toolUseId: 'child', requestId: usage.requestId + ':child' });
+        await expect.poll(() => record.mock.calls.length).toBe(2);
+        expect(record.mock.calls[1][0]).toMatchObject({ layer: 'native', toolUseId: 'child', session: sessionId });
+      }
     } finally {
       runner.shutdown();
       await manager.shutdown();
@@ -76,3 +90,30 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
     }
   }
 }, 20000);
+
+it('Claude 同时发布帧和 usage 时仅帧采集器记账', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'cosyee-claude-usage-'));
+  vi.stubEnv('COSYEE_HOME', cwd);
+  const record = vi.spyOn(ledger, 'record').mockImplementation(() => {});
+  const collector = new ClaudeSessionCollector({ sessionId, cwd, account: 'worker', accountKind: 'api' });
+  const stream = new SessionEvents(sessionId, {}, {});
+  const onMainUsage = vi.fn();
+  const runner = createV2MainEngine({ engine: 'claude', accountId: 'worker', onMainUsage, nativeId: () => undefined,
+    init: { cwd, sessionId, config: {}, hooks: { onStatus() {}, onSettings() {}, onExit() {},
+      onEvent: (frame: unknown) => collector.onEvent(frame) } } as unknown as RunnerInit,
+    open: async () => ({ sessionId, state: () => stream.state, close() {},
+      info: () => ({ cwd, kind: 'chat', account: { type: 'claude', accountId: 'worker' }, lastSeq: stream.seq }),
+      events: (_: unknown, o: { signal: AbortSignal }) => stream.events(undefined, o.signal),
+    } as unknown as EngineSession),
+  });
+  try {
+    runner.start();
+    await expect.poll(() => runner.status).toBe('idle');
+    stream.publish('usage', { requestId: 'msg_a', at: Date.now(), scope: 'main', input: 8, output: 4, cacheWrite: null, cacheRead: null });
+    stream.publish('message', { type: 'assistant', message: { id: 'msg_a', model: 'sonnet', role: 'assistant', content: [],
+      usage: { input_tokens: 8, output_tokens: 4 } } });
+    await expect.poll(() => record.mock.calls.length).toBe(1);
+    expect(record.mock.calls[0][0]).toMatchObject({ backend: 'claude', id: 'msg_a', layer: 'main' });
+    expect(onMainUsage).not.toHaveBeenCalled();
+  } finally { runner.shutdown(); await runner.whenClosed(); }
+});

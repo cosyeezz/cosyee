@@ -4934,7 +4934,7 @@ export class Manager {
         const model = engine === 'pi' ? u.model?.replace(/^[^/]+\//, '') : u.model;
         emitLedgerRequest(cachePointToRequest({
           id: u.requestId, turn: 0, model, input, read, create, rate: read * 100 / total,
-          output: u.output ?? undefined, create1h: u.cacheWrite1h ?? undefined, estimated: u.estimated,
+          output: u.output ?? undefined, create1h: u.cacheWrite1h ?? undefined, estimated: u.estimated || undefined,
         }, {
           backend: engine, id: u.requestId, at: u.at, account: accountId, accountKind, session: id,
           layer: child ? 'native' : 'main', agent: null, toolUseId: child ? u.toolUseId ?? null : null,
