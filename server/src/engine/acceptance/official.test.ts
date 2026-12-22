@@ -56,7 +56,7 @@ function track() {
     child.once('spawn', () => { if (child.pid) roots.add(child.pid);
       if (child.spawnargs.join(' ').includes('cosyee-pi.mjs')) {
         child.stderr?.on('data', b => console.log('pi stderr', String(b).slice(0, 500)));
-        child.stdout?.once('data', b => console.log('pi start', String(b).slice(0, 300)));
+        child.stdout?.on('data', b => console.log('pi response', String(b).match(/"command":"\w+","success":\w+/g)));
         child.on('exit', code => console.log('pi exit', code));
       }
     });
@@ -144,7 +144,7 @@ for (const parent of engines) for (const child of engines) {
           return fn();
         }, 20000);
         ws({ t: 'send', cwd, id: randomUUID(), text: 'ACCEPT:' + tag, isNew, account: isNew ? account : undefined,
-          config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: 'low', permissionMode: 'auto' } });
+          config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: parent === 'pi' ? null : 'low', permissionMode: 'auto' } });
         expected.push(`${parent}:${tag}`);
         if (tag === 'dispatch') expected.push(`${child}:child`, `${parent}:dispatch:result`);
         if (tag === 'hold-main') {
