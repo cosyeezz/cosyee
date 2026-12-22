@@ -68,6 +68,8 @@ paths:
 
 ## 踩坑
 
+- CompactFlow 是独立压缩消费者，尚未接入生产。应用模式下 Pi 与 Codex 不继承 Claude 用户或项目 MCP，Claude 项目文件按账号批准项读取；旧配置兼容路径另测。
+
 - windowsProcess 和 windowsJob 提供 Windows 进程托管工厂，原生绑定需专项开启验证。quotaMigration 是内部配额迁移函数，接线前核对 Session 串行约束，不会自行迁移数据。
 
 - legacyHistory 提供旧历史读取，windowsCli 和 windowsCommand 校验 Windows 直连命令。usageLedger 仅供隔离接线，开轮回滚不发布 turn.start，缺轮的用量不入账。启用前需确定唯一计量方。
