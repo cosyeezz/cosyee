@@ -6087,10 +6087,7 @@ export class Manager {
   /** 草稿或无需启动 CLI 时，基于最近非空缓存 initTools 或静态目录组装上下文。 */
   private buildStaticEngineContext(id: string, cwd: string, engine: EngineId): ContextUsage {
     const model = this.configs?.get(id)?.model ?? '';
-    const previous = this.dual?.local.store.get(id);
-    const ctx = previous?.kind === 'chat' && previous.account.type === engine ? previous.lastContext : undefined;
-    const cached = this.engineContext.get(id) ?? (ctx && ctx.usedTokens !== null && ctx.windowTokens
-      ? { used: ctx.usedTokens, window: ctx.windowTokens } : undefined);
+    const cached = this.engineContext.get(id);
     const cachedRaw = cached ? {
       totalTokens: cached.used,
       maxTokens: cached.window,
