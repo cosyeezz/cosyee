@@ -36,7 +36,7 @@ function Surface({ account }: { account?: string }) {
     <UsageOverview inline onClose={() => {}} initial={{ backend: 'claude', account: 'selected' }} />
     <ToolboxMenu inline open onClose={() => {}} layout={layout} onLayoutChange={setLayout}
       onSelectTool={id => { if (id === 'usage' || id === 'health') tools.toggle(id); }} />
-    {tools.panel && <ServiceDialog id={tools.panel.id} account={tools.panel.account || account} session="S1" close={tools.close} />}
+    {tools.panel && <ServiceDialog id={tools.panel.id} account={tools.panel.account || account} session={tools.panel.account ? undefined : 'S1'} close={tools.close} />}
   </OpenUsage.Provider>;
 }
 const cells = () => [...document.querySelectorAll<HTMLElement>('[data-toolbox-cell]')].map(el => el.dataset.toolboxCell);
@@ -86,7 +86,9 @@ it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻�
   expect(cells().slice(0, 2)).toEqual(['tasks', 'files']);
   expect(cells().slice(-2)).toEqual(['usage', 'health']);
   await click(entry);
-  expect(requests[0]?.filter).toMatchObject({ account: entry === '用量' ? 'current' : 'selected', session: 'S1', machine: 'local' });
+  // 从总用量选中的账号不沿用当前会话，否则别的账号会被会话条件筛空。
+  expect(requests[0]?.filter.account).toBe(entry === '用量' ? 'current' : 'selected');
+  expect(requests[0]?.filter.session).toBe(entry === '用量' ? 'S1' : undefined);
   await click('筛选范围');
   await click('30 天');
   await click('应用筛选');

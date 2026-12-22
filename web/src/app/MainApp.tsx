@@ -4379,7 +4379,7 @@ export function MainApp() {
           <ServerMenu anchor={serverAnchor} onClose={closeServers} onRemoteSetup={openTailnetRemote} />
         </Suspense>
       )}
-      {servicePanel && <ServiceDialog id={servicePanel.id} session={activeSessionId}
+      {servicePanel && <ServiceDialog id={servicePanel.id} session={servicePanel.account ? undefined : activeSessionId}
         account={servicePanel.account || (activeSessionId ? current?.account : undefined)} close={closeService} />}
       {!clientToolbox && (
         <ToolboxMenu
