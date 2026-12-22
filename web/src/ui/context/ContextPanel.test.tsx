@@ -59,8 +59,8 @@ describe('ContextPanel Skills', () => {
   it.each([
     ['on', null, '上下文占用未知'],
     ['on', 0, '占 0 token'],
-    ['off', null, '不占上下文'],
-    ['user-invocable-only', null, '不占上下文'],
+    ['off', null, '上下文占用未知'],
+    ['user-invocable-only', null, '上下文占用未知'],
   ] as const)('技能 %s 的 token 为 %s 时显示 %s', (mode, tokens, expected) => {
     vi.useFakeTimers();
     try {
@@ -70,6 +70,44 @@ describe('ContextPanel Skills', () => {
       act(() => el.querySelector<HTMLButtonElement>('.cz-ctx__skill')!.focus());
       act(() => { vi.advanceTimersByTime(400); });
       expect(document.querySelector('.cz-ctx__tip-tok')?.textContent).toBe(expected);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Skills 按本范围策略展示四态，原生开关与已观测 Token 分开统计', () => {
+    vi.useFakeTimers();
+    try {
+      const skills: ContextUsage['skills'] = [
+        { name: 'keep', mode: 'on', skillPolicy: { global: 'on', mode: 'resident' }, tokens: null, source: null },
+        { name: 'cosyee:offices', mode: 'user-invocable-only', skillPolicy: { global: 'on', mode: 'deferred' }, tokens: null, source: null },
+        { name: 'ask', mode: 'user-invocable-only', skillPolicy: { global: 'on', mode: 'manual' }, tokens: 7, source: null },
+        { name: 'stop', mode: 'on', skillPolicy: { global: 'off', mode: 'disabled', override: 'resident' }, tokens: 13, source: null },
+        { name: 'native', mode: 'on', tokens: null, source: null },
+      ];
+      const el = mount2({ usage: { ...mockContextUsage, skills }, onJumpSkill: vi.fn() });
+      expect(el.textContent).toContain('1 常驻 · 1 按需 · 1 仅手动 · 1 禁用 · 1 开');
+      openFold(el, 'Skills');
+      const hero = el.querySelector('.cz-ctx__shero')!;
+      expect(hero.textContent).toContain('5个 Skill · 1 个常驻');
+      expect(hero.textContent).toContain('已观测 20');
+      expect(hero.textContent).toContain('3 项未知');
+      expect(hero.outerHTML).not.toMatch(/模型可见|模型能看到|每次请求/);
+      expect(hero.querySelector('.cz-ctx__smeter')?.getAttribute('aria-label')).toBe('常驻 1 个，按需 1 个，仅手动 1 个，禁用 1 个，开 1 个');
+      for (const [name, label, evidence] of [
+        ['keep', '常驻', '上下文占用未知'], ['offices', '按需', '上下文占用未知'],
+        ['ask', '仅手动', '已观测 7 token'], ['stop', '禁用', '已观测 13 token'], ['native', '开', '上下文占用未知'],
+      ] as const) {
+        const chip = rowOf(el, name) as HTMLButtonElement;
+        expect(chip.getAttribute('aria-label')).toContain(`当前「${label}」`);
+        if (name === 'offices') expect(chip.classList.contains('is-manual')).toBe(false);
+        if (name === 'stop') expect(chip.classList.contains('is-off')).toBe(true);
+        act(() => chip.focus());
+        act(() => { vi.advanceTimersByTime(400); });
+        expect(document.querySelector('.cz-ctx__tip-mode')?.textContent).toBe(label);
+        expect(document.querySelector('.cz-ctx__tip-tok')?.textContent).toBe(evidence);
+        expect(document.querySelector('.cz-ctx__tip-why')?.textContent ?? '').not.toContain('不占上下文');
+      }
     } finally {
       vi.useRealTimers();
     }
@@ -725,6 +763,74 @@ describe('ContextPanel 用量与花费', () => {
 });
 
 describe('ContextPanel 工具', () => {
+  it('保留全局开关，明确旧会话仍允许或已经停用的差异', () => {
+    const id = 'mcp__cosyee__record_decision';
+    const usage: ContextUsage = {
+      ...mockContextUsage, tools: ['LSP', 'CronCreate', id], toolTokensKnown: false,
+      disabledTools: ['CronCreate', id], bootTools: ['CronCreate', id], runningTools: [id], profileStale: true,
+      deferred: [], toolTokens: [], mcpTools: [], mcpServers: [], toolLoad: {},
+      toolCatalog: {
+        LSP: { sessionDisabled: true },
+        CronCreate: { sessionDisabled: false },
+        [id]: { sessionDisabled: false, runtime: { mode: 'resident', registered: null, enabled: true, visible: null } },
+      },
+    };
+    const toggle = vi.fn();
+    const el = render(<ContextPanel usage={usage} loading={false} showClaudeControls={false}
+      onRefresh={() => undefined} onCompact={() => undefined} onToolToggle={toggle} />);
+    openFold(el, '工具');
+    const chip = (name: string) => el.querySelector<HTMLButtonElement>('[data-tool="' + name + '"]')!;
+    expect(chip(id).getAttribute('aria-label')).toContain('全局已停用，本会话仍允许，调用执行中');
+    expect(chip(id).getAttribute('aria-pressed')).toBe('false');
+    expect(chip('CronCreate').getAttribute('aria-label')).toContain('全局已停用，本会话配置仍启用');
+    expect(chip('LSP').getAttribute('aria-label')).toContain('全局已启用，本会话已停用');
+    expect(chip('LSP').getAttribute('aria-pressed')).toBe('true');
+    click(chip(id));
+    expect(toggle).toHaveBeenCalledWith(id, true);
+  });
+  it('上下文里有其他工具的用量时，仍显示本会话新增和受限的宿主工具', () => {
+    const id = 'mcp__cosyee__vault_save';
+    const usage: ContextUsage = {
+      ...mockContextUsage, tools: ['Read', id], toolTokensKnown: true,
+      toolTokens: [{ name: 'Read', tokens: 10 }], deferred: [], mcpTools: [], mcpServers: [], disabledTools: [],
+      toolCatalog: { [id]: { runtime: { mode: 'disabled', enabled: false, registered: null, visible: null, blockedByPlan: true } } },
+    };
+    const el = render(<ContextPanel usage={usage} tools={['Read']} loading={false}
+      onRefresh={() => undefined} onCompact={() => undefined} />);
+    openFold(el, '工具');
+    expect(el.querySelector('[data-tool="' + id + '"]')?.getAttribute('aria-label')).toContain('计划模式禁止写入');
+  });
+  it('分别呈现当前会话许可、驱动可见性和配置开关，缺回执不误报已加载', () => {
+    const prefix = 'mcp__cosyee__';
+    const a = prefix + 'session_send', b = prefix + 'vault_get', c = prefix + 'vault_search';
+    const d = prefix + 'record_decision', e = prefix + 'confirm_intent';
+    const usage: ContextUsage = {
+      ...mockContextUsage, tools: [a, b, c, d, e], disabledTools: [d], bootTools: [a, b, d], liveDisabled: [d],
+      toolTokensKnown: false, toolTokens: [], deferred: [], mcpTools: [], mcpServers: [],
+      toolLoad: { [b]: { load: 'deferred' } },
+      toolCatalog: {
+        [a]: { runtime: { mode: 'disabled', enabled: false, registered: true, visible: false, blockedByPlan: true } },
+        [b]: { runtime: { mode: 'deferred', enabled: true, registered: true, visible: false } },
+        [c]: { runtime: { mode: 'disabled', enabled: false, registered: false, visible: false, withheld: true } },
+        [d]: { runtime: { mode: 'disabled', enabled: false, registered: true, visible: false } },
+        [e]: { runtime: { mode: 'resident', enabled: true, registered: null, visible: null } },
+      },
+    };
+    const toggle = vi.fn();
+    const el = render(<ContextPanel usage={usage} loading={false} showClaudeControls={false}
+      onRefresh={() => undefined} onCompact={() => undefined} onToolToggle={toggle} />);
+    openFold(el, '工具');
+    const chip = (n: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${n}"]`)!;
+    expect(chip(a).getAttribute('aria-label')).toContain('计划模式禁止写入');
+    expect(chip(a).getAttribute('aria-pressed')).toBe('true');
+    expect(chip(b).getAttribute('aria-label')).toContain('已注册，按需激活');
+    expect(chip(c).getAttribute('aria-label')).toContain('未注册，缺少按需加载能力');
+    expect(chip(d).getAttribute('aria-label')).toContain('已停用');
+    expect(chip(d).getAttribute('aria-label')).not.toContain('释放');
+    expect(chip(e).getAttribute('aria-label')).toContain('可见性未知');
+    click(chip(a));
+    expect(toggle).toHaveBeenCalledWith(a, false);
+  });
   const INIT = ['Bash', 'Glob', 'WebFetch', 'mcp__github__search', 'Read'];
   const mountTools = (extra: Partial<React.ComponentProps<typeof ContextPanel>> = {}) =>
     render(

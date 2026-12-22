@@ -13,7 +13,8 @@ import { DraftSetupPicker } from '../ui/composer/DraftSetupPicker';
 import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData } from './useEngineData';
 import { accountStore, useAppAccountSnapshot } from '../core/accounts';
 import { entryTitle } from '../ui/sidebar/accountParts';
-import { api, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { sharedSkillSelection } from '../ui/capabilities/sharedSkillSelection';
+import { api, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -104,6 +105,7 @@ import type { TaskSessionOption } from '../ui/tasks/types';
 
 const ServerMenu = lazyRetry(() => import('../ui/servers/ServerMenu'), 'servers-menu');
 const ContextPanel = lazyRetry(() => import('../ui/context/ContextPanel').then((m) => ({ default: m.ContextPanel })), 'context-panel');
+const CapabilityCenter = lazyRetry(() => import('../ui/capabilities/CapabilityCenter').then(m => ({ default:m.CapabilityCenter })), 'capability-center');
 const ChartRail = lazyRetry(() => import('../ui/context/ChartRail').then((m) => ({ default: m.ChartRail })), 'chart-rail');
 const SessionDock = lazyRetry(() => import('../ui/flow/SessionDock').then((m) => ({ default: m.SessionDock })), 'session-dock');
 const VideoJobs = lazyRetry(() => import('../ui/video/VideoJobs').then((m) => ({ default: m.VideoJobs })), 'video-jobs');
@@ -2443,6 +2445,12 @@ export function MainApp() {
   const draftPick = draftId && draftAcct?.id === draftId ? draftAcct.account : null;
   const boundAccount = draftId ? draftPick : current?.account;
   const missingAccount = !draftId && current?.accountMissing;
+  const capabilityScope = !authLost && selId && !draftId && selCwd && !missingAccount && !isRemoteHost()
+    && (claude || engine === 'codex' || engine === 'pi')
+    ? JSON.stringify([selId,selCwd,engine,boundAccount,authCycle]) : null;
+  const [managing, setManaging] = useState<string|null>(null);
+  const openCapabilities = useCallback(()=>setManaging(capabilityScope),[capabilityScope]);
+  useEffect(()=>{setManaging(null)},[capabilityScope]);
   const modelSource = useMemo(() => selectedAccount(sessionAccounts, boundAccount, missingAccount),
     [sessionAccounts, boundAccount, missingAccount]);
   const billing = useMemo<Billing>(() => {
@@ -2781,7 +2789,14 @@ export function MainApp() {
     refreshContext({ background: true });
   }, [sel, current, view, refreshContext]);
 
-  // skill 状态：乐观更新，后端随后推送新的 context 覆盖；失败时重新采集纠正
+  // 仅使用当前本机会话返回的文档版本；有范围策略的行等待后端回传实际状态。
+  const skillViewId = view?.id;
+  const contextSkills = view?.context?.skills;
+  const skillSelection = useCallback((modes: Record<string, SkillMode>) =>
+    sharedSkillSelection(selId, skillViewId, contextSkills, modes, remote || isRemoteHost()),
+  [selId, skillViewId, contextSkills, remote]);
+
+  // 无范围策略时沿用乐观更新，失败时重新采集纠正
   const setSkillMode = useCallback((name: string, mode: SkillMode) => {
     const id = sel?.id;
     if (id) {
@@ -2789,17 +2804,17 @@ export function MainApp() {
         if (v.id !== id || !v.context) return;
         v.context = {
           ...v.context,
-          skills: v.context.skills.map((s) => (s.name === name ? { ...s, mode, tokens: mode === 'on' ? s.tokens : null } : s)),
+          skills: v.context.skills.map((s) => (s.name === name && !s.skillPolicy ? { ...s, mode, tokens: mode === 'on' ? s.tokens : null } : s)),
         };
       });
     }
-    api.setSkillMode(name, mode).catch((e) => {
+    api.setSkillMode(name, mode, mode === 'on' ? skillSelection({ [name]: mode }) : undefined).catch((e) => {
       flash(`设置 skill 失败：${errText(e)}`);
       refreshContext({ background: true });
     });
-  }, [sel, patch, flash, refreshContext]);
+  }, [sel, patch, flash, refreshContext, skillSelection]);
 
-  // 批量设置 skill（勾选批量操作 / 撤销）：同样乐观更新
+  // 批量设置 skill（勾选批量操作 / 撤销）
   const setSkillModes = useCallback((modes: Record<string, SkillMode>) => {
     const id = sel?.id;
     if (id) {
@@ -2808,17 +2823,18 @@ export function MainApp() {
         v.context = {
           ...v.context,
           skills: v.context.skills.map((s) => {
+            if (s.skillPolicy || !Object.hasOwn(modes, s.name)) return s;
             const mode = modes[s.name];
             return mode ? { ...s, mode, tokens: mode === 'on' ? s.tokens : null } : s;
           }),
         };
       });
     }
-    api.setSkillModes(modes).catch((e) => {
+    api.setSkillModes(modes, skillSelection(modes)).catch((e) => {
       flash(`批量设置 skill 失败：${errText(e)}`);
       refreshContext({ background: true });
     });
-  }, [sel, patch, flash, refreshContext]);
+  }, [sel, patch, flash, refreshContext, skillSelection]);
 
   // 移除 skill：先让列表里的它消失；失败则提示并重新采集
   const removeSkill = useCallback((name: string) => {
@@ -2831,7 +2847,7 @@ export function MainApp() {
       });
     }
     api.removeSkill(name, isDraft(sel) ? null : sel.id, sel.cwd)
-      .then(() => flash(`已移除 skill「${name}」，已备份到 ~/.cosyee/removed-skills；新会话生效`))
+      .then(({ backup }) => flash(`已移除技能「${name}」。备份保存在 ${backup}。已加载的内容可能保留到会话重开。`))
       .catch((e) => {
         flash(`移除 skill 失败：${errText(e)}`);
         refreshContext({ background: true });
@@ -4183,6 +4199,7 @@ export function MainApp() {
         context={ctxLoaded ? (
           <Suspense fallback={<ContextSkeleton />}>
             <ContextPanel
+              onCapabilities={capabilityScope ? openCapabilities : undefined}
               showClaudeControls={claude}
               hidden={!ctxVisible}
               sessionId={sel?.id ?? null}
@@ -4224,6 +4241,17 @@ export function MainApp() {
       />
       )}
       {acctUi.dialog}
+      {managing && managing === capabilityScope && selId && selCwd && (
+        <Suspense fallback={null}>
+          <CapabilityCenter key={managing} engine={engine} session={selId} workspace={selCwd}
+            onClose={()=>setManaging(null)} onChange={()=>{
+              // Read the current snapshot only. Managing a catalog must not wake an idle CLI.
+              void api.context(selId).then(u=>{
+                if (u) patch(v=>{if (v.id === selId) v.context = u});
+              }).catch(()=>{ /* The visible manager reports its own refresh errors. */ });
+            }}/>
+        </Suspense>
+      )}
       {acctUi.handoffDialog}
       {webPick && (
         <Suspense fallback={null}>

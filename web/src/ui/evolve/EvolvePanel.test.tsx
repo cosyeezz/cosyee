@@ -679,6 +679,31 @@ describe('EvolvePanel', () => {
     { name: 'foo', source: 'userSettings', mode: 'user-invocable-only' as const, tokens: 1200, onDisk: true, removable: true },
   ];
 
+  it('「Skill」页：本范围因冲突禁用时，批量关和撤销仍使用全局值', async () => {
+    skillsFetch();
+    const onSkillModes = vi.fn();
+    const scoped = {
+      ...ctxSkills[2]!, mode: 'off' as const,
+      skillPolicy: { global: 'on', mode: 'disabled', override: 'deferred', block: 'collision', manualDefault: true } as const,
+    };
+    mount(<EvolvePanel summary={summary} {...props()} initialTab="skills" contextSkills={[scoped]} onSkillModes={onSkillModes} />);
+    await flush();
+    const foo = [...document.querySelectorAll<HTMLButtonElement>('.so-row')].find((b) => b.textContent!.includes('foo'))!;
+    act(() => { foo.click(); });
+    expect(document.querySelector('.so-main')!.textContent).toContain('全局：开');
+    expect(document.querySelector('.so-main')!.textContent).toContain('本范围：禁用 · 同名冲突 · 覆盖设置：按需');
+    expect(document.querySelector('.so-main')!.textContent).not.toContain('共享技能默认仅手动');
+    const select = [...document.querySelectorAll<HTMLButtonElement>('.so-list__head .so-textbtn')].find((b) => b.textContent === '选择')!;
+    act(() => { select.click(); });
+    act(() => { foo.click(); });
+    const off = [...document.querySelectorAll<HTMLButtonElement>('.so-batch__btn')].find((b) => b.textContent?.includes('关'))!;
+    act(() => { off.click(); });
+    expect(onSkillModes).toHaveBeenCalledWith({ foo: 'off' });
+    act(() => { select.click(); });
+    act(() => { document.querySelector<HTMLButtonElement>('.so-undo-bar button')!.click(); });
+    expect(onSkillModes).toHaveBeenLastCalledWith({ foo: 'on' });
+  });
+
   it('「Skill」页：来源分组、批量模式与撤销、插件 skill 不显示阶段条', async () => {
     skillsFetch();
     const onSkillModes = vi.fn();

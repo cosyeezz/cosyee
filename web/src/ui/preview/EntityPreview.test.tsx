@@ -168,8 +168,44 @@ describe('EntityPreview - Skill 页', () => {
     const { el } = await mount({ target: { kind: 'skill', name: 'simplify' } });
     expect(el.textContent).toContain('CLI 自带技能');
     expect(el.textContent).toContain('CLI 自带 skill，内容在程序内，无法查看或编辑');
-    expect(el.textContent).toContain('不占上下文');
+    expect(el.querySelector('[role="radio"][aria-checked="true"]')?.textContent).toBe('手动');
+    expect(el.textContent).not.toContain('不占上下文');
     expect(el.querySelector('.cz-mde')).toBeNull();
+  });
+
+  it('按需覆盖不选中旧投影的手动，三态按钮只改全局', async () => {
+    apiMocks.getSkillDetail.mockResolvedValue({
+      ...BASE_SKILL, mode: 'user-invocable-only',
+      skillPolicy: { global: 'on', mode: 'deferred', override: 'deferred' },
+    });
+    const onSkillMode = vi.fn();
+    const { el } = await mount({ onSkillMode });
+    expect(el.querySelector('[aria-label="全局技能状态"] [aria-checked="true"]')?.textContent).toBe('开');
+    expect(el.textContent).toContain('本范围：按需 · 覆盖设置：按需');
+    expect(el.innerHTML).not.toContain('不占上下文');
+    act(() => { el.querySelectorAll<HTMLButtonElement>('[role="radio"]')[1]!.click(); });
+    expect(onSkillMode).toHaveBeenCalledWith('my-skill', 'user-invocable-only');
+  });
+
+  it('共享技能默认仅手动，全局仍选中开', async () => {
+    apiMocks.getSkillDetail.mockResolvedValue({
+      ...BASE_SKILL, mode: 'user-invocable-only',
+      skillPolicy: { global: 'on', mode: 'manual', manualDefault: true },
+    });
+    const { el } = await mount();
+    expect(el.querySelector('[aria-label="全局技能状态"] [aria-checked="true"]')?.textContent).toBe('开');
+    expect(el.textContent).toContain('共享技能默认仅手动 · 可在能力管理中调整本范围');
+  });
+
+  it('全局禁用时区分实际策略与已保存的覆盖', async () => {
+    apiMocks.getSkillDetail.mockResolvedValue({
+      ...BASE_SKILL, mode: 'off',
+      skillPolicy: { global: 'off', mode: 'disabled', override: 'resident', block: 'global' },
+    });
+    const { el } = await mount();
+    expect(el.textContent).toContain('本范围：禁用 · 全局禁用 · 覆盖设置：常驻');
+    expect(el.textContent).toContain('能力管理');
+    expect(el.innerHTML).not.toContain('模型能看到');
   });
 
   it('保存成功后更新 hash、清除 dirty 并展示保存提示', async () => {

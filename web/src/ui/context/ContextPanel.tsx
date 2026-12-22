@@ -1,4 +1,4 @@
-// 右侧上下文面板：已用占比 / 分段条 / 分类明细 / deferred / Skills（三态）/ MCP（按服务器开关）/ 子代理 / 压缩。
+// 右侧上下文面板：已用占比 / 分段条 / 分类明细 / deferred / Skills（范围策略或旧版开关）/ MCP（按服务器开关）/ 子代理 / 压缩。
 // 约定：ContextUsage.percent 与 categories[].percent 均按 0–100 解释（22.6 表示 22.6%）。
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
@@ -8,6 +8,7 @@ import {
   type SessionUsage, type SkillMode, type SubagentCost, type ToolCatalogEntry, type ToolLoadClass, type ToolLoadEntry, type ToolProfileApply, type ToolStats as ToolStatsData, type ToolTokenEntry, type Turn,
 } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
+import { Button } from '../kit/Button';
 import { viewportBounds } from '../layout/viewport';
 import { useWake } from '../motion/useWake';
 import { useHeld } from '../motion/useHeld';
@@ -35,6 +36,7 @@ import { groupSkillsBySource } from './skillGrouping';
 import './ContextPanel.css';
 
 export interface ContextPanelProps {
+  onCapabilities?: () => void;
   showClaudeControls?: boolean;
   usage: ContextUsage | null;
   /** 「账号轨迹」小节（这个会话先后由哪些账号执行）；放在用量与花费后面，没有切换过不传 */
@@ -125,12 +127,18 @@ export interface ToolDraftProps {
   onApplySession?: () => void;
 }
 
-const SKILL_MODES: { mode: SkillMode; label: string; hint: string; icon: IconName }[] = [
-  { mode: 'on', label: '开', hint: '模型能看到，会按需自动调用', icon: 'skill-on' },
-  { mode: 'user-invocable-only', label: '手动', hint: '模型看不到，只能输入 /名字 手动调用（不占上下文）', icon: 'skill-manual' },
-  { mode: 'off', label: '关', hint: '模型和 / 菜单都看不到', icon: 'skill-off' },
-];
-const MODE_INFO = Object.fromEntries(SKILL_MODES.map((m) => [m.mode, m])) as Record<SkillMode, (typeof SKILL_MODES)[number]>;
+type SkillDisplayMode = NonNullable<ContextSkill['skillPolicy']>['mode'] | SkillMode;
+// 范围策略和旧版开关分别计数；颜色沿用现有三档，不代表 CLI 可见性。
+const MODE_INFO = {
+  resident: { label: '常驻', icon: 'skill-on', tone: 'on', w: 0 },
+  deferred: { label: '按需', icon: 'tool-skill', tone: 'on', w: 1 },
+  manual: { label: '仅手动', icon: 'skill-manual', tone: 'user-invocable-only', w: 1 },
+  disabled: { label: '禁用', icon: 'skill-off', tone: 'off', w: 2 },
+  on: { label: '开', icon: 'skill-on', tone: 'on', w: 0 },
+  'user-invocable-only': { label: '手动', icon: 'skill-manual', tone: 'user-invocable-only', w: 1 },
+  off: { label: '关', icon: 'skill-off', tone: 'off', w: 2 },
+} satisfies Record<SkillDisplayMode, { label: string; icon: IconName; tone: SkillMode; w: FoldPart['w'] }>;
+const skillDisplayMode = (skill: ContextSkill) => skill.skillPolicy?.mode ?? skill.mode;
 
 const MCP_STATUS: Record<string, string> = {
   disabled: '已停用',
@@ -173,6 +181,7 @@ function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean 
 }
 
 export const ContextPanel = memo(function ContextPanel({
+  onCapabilities,
   showClaudeControls = true, usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
   compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId,
 }: ContextPanelProps) {
@@ -240,6 +249,7 @@ export const ContextPanel = memo(function ContextPanel({
   );
   const skills = useMemo(() => [...(usage?.skills ?? [])].sort(compareSkills), [usage?.skills]);
   const skillGroups = useMemo(() => groupSkillsBySource(skills), [skills]);
+  const skillStats = useMemo(() => summarizeSkills(skills), [skills]);
   // Skills 头部：本会话 / 所有会话累计的加载次数
   const skillSession = useMemo(
     () => skills.reduce((n, s) => {
@@ -272,6 +282,9 @@ export const ContextPanel = memo(function ContextPanel({
     </button>
   );
 
+  const capabilityButton = onCapabilities && (
+    <Button variant="ghost" size="sm" onClick={onCapabilities} disabled={stale} aria-haspopup="dialog">能力管理</Button>
+  );
   if (!usage) {
     return (
       <div className="cz-ctx">
@@ -285,6 +298,7 @@ export const ContextPanel = memo(function ContextPanel({
           <button type="button" className="cz-ctx__btn" onClick={onRefresh} disabled={loading}>
             {loading ? '刷新中…' : '刷新'}
           </button>
+          {capabilityButton}
         </div>
       </div>
     );
@@ -295,7 +309,8 @@ export const ContextPanel = memo(function ContextPanel({
   // 本会话收到过 init 就用它；非 Claude 引擎服务端 usage.tools 已按真实原生名 + 桥目录对齐，优先取 usage.tools 避免混入旧折叠别名
   const toolsManaged = usage.toolsManaged !== false;
   const tokensKnown = usage.toolTokensKnown !== false;
-  const activeInitTools = !tokensKnown
+  const hasToolState = Object.values(usage.toolCatalog ?? {}).some(t => t.runtime || t.sessionDisabled !== undefined);
+  const activeInitTools = !tokensKnown || hasToolState
     ? (usage.tools?.length ? usage.tools : tools)
     : toolsManaged ? (tools?.length ? tools : usage.tools) : (usage.tools ?? tools);
   const toolList = toolRows(activeInitTools, usage.disabledTools, toolsManaged);
@@ -401,15 +416,18 @@ export const ContextPanel = memo(function ContextPanel({
 
         {/* 本会话：Skills / 工具 / MCP */}
         <div className="cz-ctx__fgroup cz-ctx__fgroup--session" role="group" aria-label="本会话">
-          <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
+          <div className="cz-ctx__session-label">
+            <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
+            {capabilityButton}
+          </div>
           {/* 可展开：Skills（只展示；按来源分组，组内 开 → 手动 → 关；点芯片或标题栏魔棒跳到自我优化 · Skill 页） */}
           <Fold
             title="Skills"
             icon="tool-skill"
             count={skills.length}
             empty="无"
-            extra={skillsOpen ? undefined : skillSummary(skills)}
-            meter={skillMeter(skills)}
+            extra={skillsOpen ? undefined : skillStats.summary}
+            meter={skillStats.parts}
             action={onJumpSkill ? (
               <button
                 type="button"
@@ -426,7 +444,7 @@ export const ContextPanel = memo(function ContextPanel({
             className="cz-ctx__section--skills"
           >
             <SkillStats
-              skills={skills}
+              stats={skillStats}
               session={skillSession}
               all={skillAll}
               sessions={toolStats?.sessions ?? 0}
@@ -1025,53 +1043,40 @@ function IdleCompactRow({
   );
 }
 
-/** Skills 占比细条：开（实色）/ 手动（半透明）/ 关（轨道色） */
-function skillMeter(skills: readonly ContextSkill[]): FoldPart[] {
-  const n = (m: SkillMode) => skills.filter((s) => s.mode === m).length;
-  return [{ n: n('on'), w: 0 }, { n: n('user-invocable-only'), w: 1 }, { n: n('off'), w: 2 }];
+function summarizeSkills(skills: readonly ContextSkill[]) {
+  const counts = new Map<SkillDisplayMode, number>();
+  let tok = 0;
+  let unknown = 0;
+  for (const skill of skills) {
+    const mode = skillDisplayMode(skill);
+    counts.set(mode, (counts.get(mode) ?? 0) + 1);
+    if (skill.tokens == null) unknown++;
+    else tok += skill.tokens;
+  }
+  const parts = (Object.keys(MODE_INFO) as SkillDisplayMode[])
+    .filter((mode) => counts.has(mode))
+    .map((mode) => ({ mode, n: counts.get(mode)!, ...MODE_INFO[mode] }));
+  const summary = parts.filter(({ mode }) => mode !== 'off').map(({ n, label }) => `${n} ${label}`).join(' · ');
+  const meterLabel = parts.map(({ n, label }) => `${label} ${n} 个`).join('，');
+  const headline = parts[0] && parts[0].mode !== 'off' ? `${parts[0].n} 个${parts[0].label}` : '全部关闭';
+  return { total: skills.length, parts, summary: summary || '全部关闭', meterLabel, headline, tok, unknown };
 }
 
-function skillSummary(skills: readonly ContextSkill[]): string {
-  const n = (m: SkillMode) => skills.filter((s) => s.mode === m).length;
-  const parts: string[] = [];
-  const on = n('on');
-  const manual = n('user-invocable-only');
-  if (on > 0) parts.push(`${on} 开`);
-  if (manual > 0) parts.push(`${manual} 手动`);
-  return parts.length > 0 ? parts.join(' · ') : '全部关闭';
-}
-
-/**
- * Skills 区头部：大号总数 +「个 Skill · N 个模型可见」；
- * 下面一条 开 / 手动 / 关 的个数占比条，条下一行淡色摘要（清单占用 · 本会话 · 累计）。
- */
 function SkillStats({
-  skills, session, all, sessions,
+  stats, session, all, sessions,
 }: {
-  skills: readonly ContextSkill[];
+  stats: ReturnType<typeof summarizeSkills>;
   session: number;
   /** 所有会话累计；取不到为 null */
   all: number | null;
   sessions: number;
 }) {
-  const n = (m: SkillMode) => skills.filter((s) => s.mode === m).length;
-  const on = n('on');
-  const manual = n('user-invocable-only');
-  const off = n('off');
-  const total = skills.length;
-  let tok = 0;
-  let hasTok = false;
-  for (const s of skills) {
-    if (s.mode === 'on' && s.tokens !== null) {
-      tok += s.tokens;
-      hasTok = true;
-    }
-  }
+  const { total, parts, headline, meterLabel, tok, unknown } = stats;
   const groups: ReactNode[][] = [[], []];
-  if (hasTok) {
+  if (total > 0) {
     groups[0].push(
-      <span key="t" title="模型能看到的 skill 名字与描述合计，每次请求都随系统提示词发送">
-        清单 <b>{formatTokens(tok)}</b>
+      <span key="t" title="Skill 清单中已观测的 Token 合计，未知项不计入。观测值可能来自策略变更前。">
+        {unknown === total ? '上下文占用未知' : <>已观测 <b>{formatTokens(tok)}</b> token{unknown > 0 && ` · ${unknown} 项未知`}</>}
       </span>,
     );
   }
@@ -1092,18 +1097,19 @@ function SkillStats({
       <div className="cz-ctx__thero-top">
         <span className="cz-ctx__thero-num">{total}</span>
         <span className="cz-ctx__thero-sub">
-          个 Skill{on < total && <> · <em>{on} 个模型可见</em></>}
+          个 Skill{total > 0 && <> · <em>{headline}</em></>}
         </span>
       </div>
       {total > 0 && (
         <div
           className="cz-ctx__tmeter cz-ctx__smeter"
           role="img"
-          aria-label={`开 ${on} 个，手动 ${manual} 个，关 ${off} 个`}
+          aria-label={meterLabel}
+          title={meterLabel}
         >
-          {on > 0 && <span className="cz-ctx__tmeter-seg" style={{ flexGrow: on }} />}
-          {manual > 0 && <span className="cz-ctx__tmeter-seg is-lazy" style={{ flexGrow: manual }} />}
-          {off > 0 && <span className="cz-ctx__tmeter-seg is-off" style={{ flexGrow: off }} />}
+          {parts.map(({ mode, n, w }) => (
+            <span key={mode} className={`cz-ctx__tmeter-seg${w === 1 ? ' is-lazy' : w === 2 ? ' is-off' : ''}`} style={{ flexGrow: n }} />
+          ))}
         </div>
       )}
       <p className="cz-ctx__tool-stats">
@@ -1153,22 +1159,22 @@ function SkillChip({
 }) {
   // 只显示去掉前缀的短名（cosyee:browser → browser）；来源由所在分组的组名表明
   const label = skillLabel(skill.name);
-  const cur = MODE_INFO[skill.mode];
+  const cur = MODE_INFO[skillDisplayMode(skill)];
   const tip = useSkillTip<HTMLButtonElement>(skill, label, calls, total);
   const press = useLongPress((el) => {
     tip.hide();
     onOpen?.(skill.name, el);
   }, !!onOpen);
-  const modeClass = skill.mode === 'on' ? 'is-on' : skill.mode === 'off' ? 'is-off' : 'is-on is-manual';
+  const modeClass = cur.tone === 'on' ? 'is-on' : cur.tone === 'off' ? 'is-off' : 'is-on is-manual';
 
   const name = (
     <span className="cz-ctx__tchip-name cz-ctx__row-label">
       {label}
     </span>
   );
-  const dot = skill.mode !== 'off' && <span className="cz-ctx__tchip-dot" aria-hidden="true" />;
+  const dot = cur.tone !== 'off' && <span className="cz-ctx__tchip-dot" aria-hidden="true" />;
   const fresh = skill.isNew && (
-    <span className="cz-ctx__schip-new" title="新出现的 skill，默认手动；设置一次后不再标记">
+    <span className="cz-ctx__schip-new" title="新出现的 skill；设置一次后不再标记">
       新
     </span>
   );
@@ -1390,7 +1396,7 @@ function useSkillTip<T extends HTMLElement>(skill: ContextSkill, label: string, 
   ].filter(Boolean);
   const info = skillInfo(skill.name);
   const rec = info ? MODE_INFO[info.mode] : null;
-  const cur = MODE_INFO[skill.mode];
+  const cur = MODE_INFO[skillDisplayMode(skill)];
   const fullMeta = [label !== skill.name && skill.name, skill.source].filter(Boolean).join(' · ');
   return useRowTip<T>(() => (
     <>
@@ -1401,13 +1407,13 @@ function useSkillTip<T extends HTMLElement>(skill: ContextSkill, label: string, 
       <div className='cz-ctx__tip-purpose'>{info?.purpose ?? '暂无中文说明（未收录的 skill）。'}</div>
       <div className='cz-ctx__tip-row'>
         <span className='cz-ctx__tip-k'>当前</span>
-        <span className={`cz-ctx__tip-mode is-${skill.mode}`}>
+        <span className={`cz-ctx__tip-mode is-${cur.tone}`}>
           <Icon name={cur.icon} size={13} />
           {cur.label}
         </span>
         <span className='cz-ctx__tip-tok'>
-          {skill.tokens !== null ? `占 ${formatTokens(skill.tokens)} token`
-            : skill.mode === 'on' ? '上下文占用未知' : '不占上下文'}
+          {skill.tokens == null ? '上下文占用未知'
+            : `${skill.skillPolicy || skill.mode !== 'on' ? '已观测 ' : '占 '}${formatTokens(skill.tokens)} token`}
         </span>
       </div>
       {info && rec && (
@@ -1417,7 +1423,9 @@ function useSkillTip<T extends HTMLElement>(skill: ContextSkill, label: string, 
             <Icon name={rec.icon} size={13} />
             {rec.label}
           </span>
-          <span className='cz-ctx__tip-why'>{info.reason}</span>
+          <span className='cz-ctx__tip-why'>
+            {info.reason.includes('不占上下文') ? '建议不代表实际上下文占用。' : info.reason}
+          </span>
         </div>
       )}
       <div className='cz-ctx__tip-row'>
@@ -1701,6 +1709,21 @@ function toolSourceLabel(name: string, source?: string): string | null {
   return null;
 }
 
+function toolRuntimeLabel(runtime: ToolCatalogEntry['runtime'], enabled: boolean, deferred: boolean, loaded: boolean, sessionDisabled?: boolean) {
+  if (!enabled && runtime?.enabled) return '全局已停用，本会话仍允许';
+  if (sessionDisabled === true && enabled) return '全局已启用，本会话已停用';
+  if (sessionDisabled === false && !enabled && !runtime) return '全局已停用，本会话配置仍启用';
+  if (!runtime) return null;
+  if (!enabled) return runtime.visible ? '已停用，定义仍可见' : '已停用';
+  if (runtime.withheld) return '未注册，缺少按需加载能力';
+  if (runtime.blockedByPlan) return '计划模式禁止写入';
+  if (!runtime.enabled) return '当前会话已拦截';
+  if (runtime.registered === false) return '尚未注册';
+  if (runtime.registered && runtime.visible === false) return deferred ? '已注册，按需激活' : '已注册，未激活';
+  if (runtime.visible === null && !loaded) return '已允许，可见性未知';
+  return null;
+}
+
 function ToolItem({
   tool, calls, total, tokens, tokensKnown = true, loadEntry, catalogEntry, liveBlocked = false, bootLoaded, running = false, def, auxTools, pending, onToggle, onOpen,
 }: {
@@ -1734,13 +1757,20 @@ function ToolItem({
   const hasAux = tool.name === DELEGATE_TOOL && !!auxTools && auxTools.length > 0;
   const hostBlocked = catalogEntry?.lockedReason === 'host_blocked' || isHostBlockedTool(tool.name);
   const fixedBuiltin = !hostBlocked && (catalogEntry?.lockedReason === 'fixed_builtin' || isFixedBuiltinTool(tool.name));
-  const isInactive = !hostBlocked && (tokens?.inactive === true || (!tool.enabled && (liveBlocked || bootLoaded === true)));
-  const isReleased = !hostBlocked && !tool.enabled && !isInactive && bootLoaded === false;
-  const isAwaitBoot = !hostBlocked && tool.enabled && bootLoaded === false;
-  const isRegisteredIdle = !hostBlocked && tool.enabled && !isAwaitBoot && catalogEntry?.active === false;
+  const runtime = !pending && !hostBlocked ? catalogEntry?.runtime : undefined;
+  const sessionDisabled = !pending && !hostBlocked ? catalogEntry?.sessionDisabled : undefined;
+  const profileDiffers = sessionDisabled !== undefined || (!tool.enabled && runtime?.enabled === true);
+  const inferState = !hostBlocked && !runtime && !profileDiffers;
+  const isInactive = inferState && (tokens?.inactive === true || (!tool.enabled && (liveBlocked || bootLoaded === true)));
+  const isReleased = inferState && !tool.enabled && !isInactive && bootLoaded === false;
+  const isAwaitBoot = inferState && tool.enabled && bootLoaded === false;
+  const isRegisteredIdle = inferState && tool.enabled && !isAwaitBoot && catalogEntry?.active === false;
   const tok = tool.enabled || isInactive ? (tokens?.tokens ?? def?.tokens ?? null) : null;
   const isDeferred = loadEntry ? loadEntry.load === 'deferred' : !!tokens?.deferred;
-  const isLoaded = tool.enabled && isDeferred && (loadEntry?.loaded === true || tokens?.loaded === true);
+  const isLoaded = tool.enabled && isDeferred && runtime?.enabled !== false && runtime?.visible !== false &&
+    (loadEntry?.loaded === true || (!runtime && tokens?.loaded === true));
+  const restricted = tool.enabled && (runtime?.enabled === false || sessionDisabled === true);
+  const current = toolRuntimeLabel(runtime, tool.enabled, isDeferred, isLoaded, sessionDisabled);
   const isEstimated = tokens?.estimated === true;
   // 锁定的必需工具 / CLI 固定内置 / 宿主接管：不能切换（万一必需工具在旧配置里是停用状态，仍允许点击重新启用）
   const locked = hostBlocked || ((catalogEntry?.lockedReason === 'essential' || fixedBuiltin || isLockedTool(tool.name)) && tool.enabled);
@@ -1750,14 +1780,16 @@ function ToolItem({
     tok === null
       ? (!tokensKnown && (tool.enabled || isInactive) && !isAwaitBoot ? '占用未知' : null)
       : isDeferred
-        ? isEstimated
-          ? `懒加载，定义约 ${tok.toLocaleString()} token（未加载时只占名字）`
-          : `懒加载，定义 ${formatTokens(tok)} token（未加载时只占名字）`
+        ? runtime
+          ? `按需工具，定义${isEstimated ? '约' : ''} ${formatTokens(tok)} token`
+          : isEstimated
+            ? `懒加载，定义约 ${tok.toLocaleString()} token（未加载时只占名字）`
+            : `懒加载，定义 ${formatTokens(tok)} token（未加载时只占名字）`
         : isEstimated
           ? `约 ${tok.toLocaleString()} token（按定义长度从 CLI 合计中分摊的估算）`
           : `占 ${formatTokens(tok)} token`;
   const lockLabel = hostBlocked ? '宿主已接管' : fixedBuiltin ? 'CLI 固定内置' : '已锁定';
-  const baseState = hostBlocked
+  const baseState = current ?? (hostBlocked
     ? '宿主已接管（禁用）'
     : tool.enabled
       ? isAwaitBoot
@@ -1767,7 +1799,7 @@ function ToolItem({
         ? '已停用，压缩后释放'
         : isReleased
           ? '已停用，定义已释放'
-          : '已停用';
+          : '已停用');
   const stateWithRun = running ? `${baseState}，调用执行中` : baseState;
   const state = pending ? `${stateWithRun}，修改未生效` : stateWithRun;
   const hint = [canToggle && `点击${tool.enabled ? '停用' : '启用'}`, onOpen && '右键或长按查看详情与调用记录'].filter(Boolean).join('，');
@@ -1781,8 +1813,8 @@ function ToolItem({
       <div className='cz-ctx__tip-purpose'>{catalogEntry?.description ?? info?.purpose ?? def?.description ?? genericToolPurpose(tool.name, catalogEntry?.source)}</div>
       <div className='cz-ctx__tip-row'>
         <span className='cz-ctx__tip-k'>当前</span>
-        <span className={`cz-ctx__tip-mode is-${!hostBlocked && tool.enabled ? 'on' : 'off'}`}>
-          {hostBlocked ? '禁用' : tool.enabled ? (isAwaitBoot ? '待启用' : isRegisteredIdle ? '已注册' : '可调用') : '已停用'}
+        <span className={`cz-ctx__tip-mode is-${!hostBlocked && !restricted && tool.enabled ? 'on' : 'off'}`}>
+          {current ?? (hostBlocked ? '禁用' : tool.enabled ? (isAwaitBoot ? '待启用' : isRegisteredIdle ? '已注册' : '可调用') : '已停用')}
         </span>
         {locked && <span className='cz-ctx__tool-tag is-locked'>{lockLabel}</span>}
         {isInactive && <span className='cz-ctx__tool-tag is-inactive'>已停用，压缩后释放</span>}
@@ -1810,12 +1842,12 @@ function ToolItem({
         <span className='cz-ctx__tip-k'>调用</span>
         <span className='cz-ctx__tip-why'>
           {here === 0 ? '本会话还没有调用过' : `本会话 ${here} 次${calls.sub > 0 ? `（其中子智能体 ${calls.sub} 次）` : ''}`}
-          {running && <>（当前有调用正在执行{!tool.enabled ? '，新调用已拦截' : ''}）</>}
+          {running && <>（当前有调用正在执行{runtime?.enabled === false || (!tool.enabled && !profileDiffers) ? '，新调用已拦截' : ''}）</>}
           {total !== null && <><br />{total === 0 ? '所有会话里都没有调用过' : `所有会话累计 ${total} 次`}</>}
         </span>
       </div>
       <div className='cz-ctx__tip-row'>
-        <span className='cz-ctx__tip-k'>{hostBlocked ? '说明' : '停用'}</span>
+        <span className='cz-ctx__tip-k'>{hostBlocked || profileDiffers ? '说明' : '停用'}</span>
         <span className='cz-ctx__tip-why'>
           {hostBlocked
             ? '与 Cosyee 委派或计划体系冲突，已由宿主永久拦截接管。'
@@ -1823,7 +1855,9 @@ function ToolItem({
               ? 'CLI 固定内置工具，无法从模型请求中卸载，已锁定开关。'
               : locked
                 ? '必需工具，已锁定：少了它模型就干不了活，不能停用。'
-                : info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，压缩重建后释放定义。')}
+                : profileDiffers ? '开关显示全局设置。本会话沿用之前的配置，应用到本会话后才会同步。'
+                  : runtime ? '停用后会拦截新调用。已经发送的定义可能保留在历史中。'
+                  : info?.core ? '核心工具，停用后模型多数任务都做不了，不建议停用。' : (info?.note ?? '停用后当前会话立即拦截调用，压缩重建后释放定义。')}
         </span>
       </div>
       {hint && <div className='cz-ctx__tip-hint'>{hint}</div>}
@@ -1835,7 +1869,7 @@ function ToolItem({
       <button
         ref={tip.ref}
         type="button"
-        className={`cz-ctx__tchip cz-spot${chipOn ? ' is-on' : ' is-off'}${isLoaded || running ? ' is-loaded' : ''}${isInactive || isAwaitBoot ? ' is-inactive' : ''}${running ? ' is-running' : ''}${locked ? ' is-locked' : ''}${pending ? ' is-pending' : ''}`}
+        className={`cz-ctx__tchip cz-spot${chipOn ? ' is-on' : ' is-off'}${isLoaded || running ? ' is-loaded' : ''}${isInactive || isAwaitBoot || restricted ? ' is-inactive' : ''}${running ? ' is-running' : ''}${locked ? ' is-locked' : ''}${pending ? ' is-pending' : ''}`}
         data-tool={tool.name}
         aria-pressed={chipOn}
         aria-label={`${label}，${state}`}
@@ -2019,7 +2053,7 @@ function categoryInfo(name: string): string {
   }
   if (k.includes('system prompt')) return 'Claude Code 的基础系统提示词：行为规范、环境信息（目录、平台、git 状态等）。';
   if (k.includes('memory')) return '记忆文件：CLAUDE.md 与自动记忆（MEMORY.md）等，随系统提示词加载。';
-  if (k.includes('skill')) return '已开启的 skill 清单：每个 skill 一行「名字: 描述」，模型据此决定何时调用。';
+  if (k.includes('skill')) return 'Skill 清单中名字与描述的 Token 统计，不代表当前策略或可见性。';
   if (k.includes('agent')) return '自定义智能体清单：每个一行「名字: 描述」，列在 Agent 工具里供模型派发。';
   if (k.includes('slash') || k.includes('command')) return '模型可以调用的斜杠命令清单。';
   if (k.includes('message')) return '对话内容：你的消息、模型回复、工具调用与结果、附件等。会话越长占用越多，压缩会话可以减少。';

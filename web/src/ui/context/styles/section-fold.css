@@ -5,6 +5,8 @@
 .cz-ctx__sub { margin: 0; color: var(--text); font-size: var(--fs-sm); font-weight: 600; line-height: 1.35; }
 /* 折叠小节按「本会话 / 全局设置」分组：组内不画分隔线，组标签与工具区「常驻 / 懒加载」同款小号字距标签 */
 .cz-ctx__fgroup { display: flex; flex-direction: column; min-width: 0; }
+.cz-ctx__session-label { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); }
+.cz-ctx__session-label .cz-ctx__fgroup-label { align-self: baseline; }
 .cz-ctx__fgroup-label {
   align-self: flex-start;
   margin: 0 0 2px;

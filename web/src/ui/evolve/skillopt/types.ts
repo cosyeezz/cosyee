@@ -49,6 +49,19 @@ export const MODE_TEXT: Record<UiMode, string> = {
   off: '关',
 };
 
+const POLICY_MODE = { resident: '常驻', deferred: '按需', manual: '手动', disabled: '禁用' };
+const POLICY_BLOCK = { global: '全局禁用', collision: '同名冲突', policy: '策略阻止' };
+
+export function skillPolicyText(policy: NonNullable<ContextSkill['skillPolicy']>): string {
+  return [
+    `本范围：${POLICY_MODE[policy.mode]}`,
+    policy.block && POLICY_BLOCK[policy.block],
+    policy.override && `覆盖设置：${POLICY_MODE[policy.override]}`,
+    !policy.block && policy.manualDefault && policy.global === 'on' && '共享技能默认仅手动',
+    '可在能力管理中调整本范围',
+  ].filter(Boolean).join(' · ');
+}
+
 export function toUiMode(m: SkillMode): UiMode {
   return m === 'user-invocable-only' ? 'manual' : m;
 }
@@ -71,7 +84,7 @@ export interface MergedSkill {
   kind?: 'builtin' | 'user';
   isPlugin: boolean;
   isProject: boolean;
-  /** 当前模式；没有会话上下文时为 null */
+  /** 全局模式，供列表色点、三态开关和批量撤销使用；没有会话上下文时为 null */
   mode: SkillMode | null;
   /** SKILL.md token 估算：优先 row.tokens，其次 ctx.tokens */
   tokens: number | null;
@@ -135,7 +148,7 @@ export function mergeSkills(
       kind: row?.kind ?? (grp.key === 'builtin' ? 'builtin' : grp.key === 'own' ? 'user' : undefined),
       isPlugin: grp.isPlugin,
       isProject,
-      mode: ctx.mode,
+      mode: ctx.skillPolicy?.global ?? ctx.mode,
       tokens: row?.tokens ?? ctx.tokens ?? null,
       removable: !!ctx.removable,
       onDisk: !!ctx.onDisk,

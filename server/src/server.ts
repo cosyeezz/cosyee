@@ -1,5 +1,11 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
+import { bindLocalDelegates } from './engine/host/bindLocalDelegates.js';
+import { piPlacement } from './engine/host/piPlacement.js';
+import type { LocalDualOptions } from './engine/host/localTypes.js';
+import type { DelegateBackend } from './delegate/backend.js';
+import { DualApplication } from './engine/host/application.js';
+import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
@@ -101,6 +107,8 @@ import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
 import { SessionActivityService } from './activity.js';
 import { createHandler, fromLocal, hostAllowed } from './http.js';
+import { CapabilityService } from './capabilities/service.js';
+import { KeywordRoutes } from './capabilities/generator.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
 import { scheduler } from './scheduler/index.js';
@@ -155,7 +163,7 @@ import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
 import { UsageProvider, fetchUsage, fetchAgyUsage, parseCodexUsage } from './usage.js';
-import { CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, type FetchedModels } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
@@ -163,7 +171,7 @@ import { TwoFaService } from './twofa/index.js';
 import { ensureTwoFaPlugin } from './twofa/skill.js';
 import { ensureShipPlugin } from './ship/skill.js';
 import { findSourceRepo, setProjectSectionWrapper, setSourceRepo } from './skillAssets.js';
-import { ASSET_DIRS, setUserAssetsRoot, syncUserAssets } from './evolve/userAssets.js';
+import { setUserAssetsRoot, syncStartupAssets } from './evolve/userAssets.js';
 import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn } from './evolve/triggerEval.js';
@@ -206,6 +214,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(HERE, '..');
 
 export interface StartOptions {
+  /** Process-local trusted authority only. No HTTP or persisted session override. */
+  phase3?: LocalDualOptions['phase3'];
+  /** Trusted process configuration only. Never accept adapters or routing over HTTP. */
+  enginePlacement?: Required<Pick<LocalDualOptions, 'routing' | 'codexGuest'>> & (
+    { piAdapter: NonNullable<LocalDualOptions['piAdapter']>; piGuest?: never } & Pick<LocalDualOptions, 'piLaunch'>
+    | { piGuest: () => Promise<import('./engine/contract.js').GuestInstall>; piAdapter?: never; piLaunch?: never });
   /** 默认读 COSYEE_PORT，再默认 7878；传 0 则随机端口（测试用） */
   port?: number;
   /** 指定 claude 可执行文件（默认自动查找） */
@@ -303,13 +317,21 @@ const HEARTBEAT_MS = 30_000;
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
+  const setting = process.env.COSYEE_ENGINE_V2;
+  if (setting !== undefined && opts.enginePlacement) throw new Error('不能同时配置两套引擎执行环境');
+  let owned: import('./engine/host/processPlacement.js').ProcessPlacement | undefined;
   const store = new StateStore(opts.stateFile);
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
   try {
+    if (setting !== undefined) {
+      const { openProcessPlacement } = await import('./engine/host/processPlacement.js');
+      owned = await openProcessPlacement(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), setting);
+    }
     await store.load();
-    return await assembleServer(opts, bindHost, store, cleanup => { rollback = cleanup; });
+    return await assembleServer(opts, bindHost, store, cleanup => { rollback = cleanup; }, owned);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
+    await owned?.close();
     throw error;
   }
 }
@@ -317,6 +339,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 async function assembleServer(
   opts: StartOptions, bindHost: string, store: StateStore,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
+  owned?: import('./engine/host/processPlacement.js').ProcessPlacement,
 ): Promise<RunningServer> {
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const accountDb = store.accountDb;
@@ -354,7 +377,7 @@ async function assembleServer(
   });
   const stops = new StopStore(store);
   const replies = new Replies(store);
-  const trash = new Trash(store, dots, pins, undefined, stops);
+  const trash = new Trash(store, dots, pins, undefined, stops, ids => manager.preparePurge(ids));
   const toolStats = new ToolStatsStore(undefined, undefined, 5_000);
   const compactStats = new CompactStatsStore();
   // 多账号：manager / sessions 与 accounts 互相需要，同样用闭包延后取
@@ -770,13 +793,7 @@ async function assembleServer(
   setUserAssetsRoot(userAssetsDir);
   setWorkspaceSource(() => workspaces.list().list);
   // 启动时整体同步一次，出厂更新待合并的状态马上能在面板里看到
-  for (const d of ASSET_DIRS) {
-    try {
-      syncUserAssets(d);
-    } catch (e) {
-      console.warn(`[assets] 同步 ${d} 失败:`, e);
-    }
-  }
+  const withStartupAssets = syncStartupAssets((d, e) => console.warn(`[assets] 同步 ${d} 失败:`, e));
   let rerenderSkills: () => void = () => {};
   let conflictScan: OneShotModelFn;
   let oneShotModel: OneShotModelFn = () => Promise.reject(new Error('一次性模型调用器尚未初始化'));
@@ -839,15 +856,15 @@ async function assembleServer(
   });
   // 每个 skill 单独兜底：源码模式下模型改坏某个 assets（如留下未替换的占位符）时，只记日志、保留上次渲染的文件，
   // 不能让整个插件目录生成失败，否则每次启动会话都会报错
-  const renderSafely = (skill: string, fn: () => void): void => {
-    try {
-      fn();
-    } catch (e) {
-      console.error(`生成内置 skill ${skill} 失败，沿用上次的文件`, e);
-    }
-  };
-  const browserPlugin = () => {
-    void browserInstall.ensureSkills();
+  const mainPlugins = new ApplicationPlugins(() => browserInstall.binPath(), incomplete => {
+    const renderSafely = (skill: string, fn: () => void): void => {
+      try {
+        fn();
+      } catch (e) {
+        incomplete();
+        console.error(`生成内置 skill ${skill} 失败，沿用上次的文件`, e);
+      }
+    };
     const pluginDir = path.join(dataHome(), 'claude-plugin');
     const helloWrapper = helloWrapperPath(pluginDir);
     const helloWrapperPosix = process.platform === 'win32' ? helloWrapper.replace(/\\/g, '/') : helloWrapper;
@@ -887,7 +904,9 @@ async function assembleServer(
       setProjectSectionWrapper(null);
     }
     return pluginDir;
-  };
+  }, () => { void browserInstall.ensureSkills(); });
+  // Explicit refreshes and other engines retain their existing render path.
+  const browserPlugin = () => mainPlugins.directory(true);
   let lastGlobalMain = readGlobalInjection('main');
   const checkGlobalInjection = () => {
     const next = readGlobalInjection('main');
@@ -901,6 +920,10 @@ async function assembleServer(
     rerenderSkills();
     checkGlobalInjection();
   });
+  // Prepare generated local files alongside startup asset synchronization.
+  // This does not open a session, start a CLI or fetch browser documentation.
+  try { withStartupAssets(() => mainPlugins.prepare()); }
+  catch (error) { console.warn('准备主会话内置技能失败，将在使用时重试', error); }
   setDelegatePluginDir(browserPlugin);
   let actualPort = wantPort;
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
@@ -948,7 +971,7 @@ async function assembleServer(
       }));
     return [...remotes, selfAgent];
   });
-  const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend, remote: remoteBackend };
+  const delegateBackends: Record<DelegateBackendId | "remote", DelegateBackend> = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend, remote: remoteBackend };
   // 展示与实际运行分开。启动未完成或停机时不回退到读取凭据的运行候选。
   let publicAccounts: (() => SubagentAccountOption[]) | undefined;
   let publicModelSource: AccountService['subagentModelSource'] | undefined;
@@ -1069,13 +1092,15 @@ async function assembleServer(
     textCodexPool.dispose(true);
   };
   process.once('exit', onExitTranslatePools);
-  const makeTextFactory = (acpPools: AcpTranslatePools) => {
+  const makeTextFactory = (acpPools: AcpTranslatePools, pin?: string) => {
+    const candidates = pin === undefined ? translateCandidates : (route: Parameters<typeof translateCandidates>[0]) =>
+      translateCandidates(route).filter(id => id === pin);
     const createAcpRunner = (...args: Parameters<AcpTranslatePools['create']>) => acpPools.create(...args);
     return routeFactory({
-      claude: (route, o) => createClaudeRunner(claudeOneShotDeps, route, o),
+      claude: (route, o) => createClaudeRunner(pin === undefined ? claudeOneShotDeps : {...claudeOneShotDeps, candidates}, route, o),
       pi: (route, o) => {
         const runner = createPiRunner({
-          info: () => resolvePiInfo(), candidates: translateCandidates, cwd: translateCwd,
+          info: () => resolvePiInfo(), candidates, cwd: translateCwd,
           accountFor: id => piAccounts?.accountFor(id) ?? null,
           executionGeneration: id => executionGeneration('pi', id),
         }, route, o);
@@ -1139,7 +1164,46 @@ async function assembleServer(
     ...(m.effortDescriptions !== undefined ? { effortDescriptions: m.effortDescriptions } : {}),
     ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
   }));
+  let stopDelegateWatch: (() => void) | undefined;
+  const placement = owned ?? opts.enginePlacement;
+  const localPi = placement?.piGuest
+    ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
+    : undefined;
+  // 未配置执行环境时不创建新引擎宿主：Claude、Codex、Pi 都走原执行器。
+  const dual = placement ? new DualApplication(() => {
+    if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
+    return { accounts, codexAccounts, phase3: opts.phase3, routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+      piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
+      codexGuest: placement?.codexGuest, database: path.join(sessionHome, 'engine-v2.sqlite') };
+  }, () => mainPlugins.directory()) : undefined;
+  const keywordRoutes = new KeywordRoutes({
+    auxiliary: () => store.getAuxiliaryConfig().title.route,
+    accounts: () => subagentStateAccounts().accounts,
+    generation: executionGeneration,
+    factory: account => makeTextFactory(acpTitle, account),
+    onUsage: (scope, target, point, meta) => {
+      if (!point.id) return;
+      const {backend, account} = target;
+      emitLedgerRequest(cachePointToRequest(point, {
+        backend, account, id:'capability-keywords:' + scope.session + ':' + point.id,
+        at:point.at ?? Date.now(), session:scope.session, layer:'internal', agent:'capability-keywords',
+        accountKind:meta.accountKind ?? textAccountKind(backend, account) ?? fallbackKind(backend),
+        toolUseId:null, effort:null,
+      }));
+    },
+  });
+  const capabilities = new CapabilityService({
+    state: path.join(sessionHome, 'capabilities'),
+    vault: () => vault,
+    generation: (engine, id) => engine === 'pi' || engine === 'codex' || engine === 'claude'
+      ? executionGeneration(engine, id) : undefined,
+    routes: scope => keywordRoutes.forScope(scope),
+    succeeded: (scope, model) => keywordRoutes.succeeded(scope, model),
+  });
   const manager = new Manager({
+    capabilities,
+    dual,
+    piV2: !!dual,
     deferRecover: true,
     useAccount,
     claudeGeneration,
@@ -1591,6 +1655,7 @@ async function assembleServer(
     notifySubagentAccounts();
   };
   notifyPiChanged = () => {
+    localPi?.changed();
     manager.notifyPi();
     notifySubagentAccounts();
   };
@@ -1605,6 +1670,7 @@ async function assembleServer(
   const accountInfos = new Map<string, AccountProvider>();
   const usages = new Map<string, UsageProvider>();
   const modelLists = new Map<string, CliModelsProvider>();
+  const modelProbes = new CliModelProbes();
   const modelsDisk = new CliModelsDisk(opts.cliModels === false ? null : path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'cli-models.json'));
   const resetProviders = ({ family, id }: AccountKey) => {
     const key = family === 'claude' ? id : `${family}:${id}`;
@@ -1724,6 +1790,7 @@ async function assembleServer(
   // 模型菜单：账号实际可用的模型。与额度不同，API 账号也要（别名重映射会体现在里面）
   const cliModels = {
     get: async (refresh: boolean, session?: string | null, accountId?: string | null) => {
+      if (closingAccounts) return null;
       let a: { id: string; dir: string | null };
       if (accountId) {
         const dir = accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
@@ -1734,7 +1801,8 @@ async function assembleServer(
       }
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
       if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
-      const fetcher = opts.fetchCliModels ?? fetchCliModels;
+      if (closingAccounts) return null;
+      const fetcher = opts.fetchCliModels ?? ((dir: string | null) => fetchCliModels(dir, modelProbes));
       return providerFor(modelLists, (d) => new CliModelsProvider({ id: a.id, fetcher: () => fetcher(d), disk: modelsDisk }), a.id, a.dir).get(refresh);
     },
   };
@@ -1993,6 +2061,7 @@ async function assembleServer(
   });
   const vault = new VaultService({
     onLockChange: event => {
+      if (event.state === 'locked') capabilities.decisions.cancel();
       broadcastGlobal(event);
       if (event.state === 'unlocked') {
         keepLogin.onVaultUnlocked();
@@ -2330,7 +2399,8 @@ async function assembleServer(
     void migrateLegacyKeepLogin();
   });
   let pendingVaultSync = false;
-  vault.onChange(kind => {
+  vault.onChange((kind, ids) => {
+    if (kind === 'item' && ids.some(id => id === '__restore__' || id === '__restore_abort__')) capabilities.decisions.cancel();
     if (kind !== 'item' || pendingVaultSync) return;
     pendingVaultSync = true;
     queueMicrotask(() => {
@@ -2391,6 +2461,7 @@ async function assembleServer(
         syncCli?.(id, true);
       }
       if (id === 'gh') {
+        mainPlugins.invalidate();
         // 2FA skill 里写着 gh 的实际路径：装好后立即刷新（之后每次启动会话进程也会刷新）
         try {
           const pluginDir = path.join(dataHome(), 'claude-plugin');
@@ -2732,17 +2803,19 @@ async function assembleServer(
         });
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws));
+      const trustedUserInput = fromLocal(req) && !!origin && !req.headers['x-cosyee-agent-token'];
+      wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, trustedUserInput));
     } catch {
       reject(400, 'Bad Request');
     }
   });
 
   const alive = new WeakMap<WebSocket, boolean>();
-  function onConnection(ws: WebSocket): void {
+  function onConnection(ws: WebSocket, trustedUserInput: boolean): void {
     alive.set(ws, true);
     ws.on('pong', () => alive.set(ws, true));
     const client = {
+      trustedUserInput,
       send(msg: ServerMsg): void {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
       },
@@ -2802,6 +2875,13 @@ async function assembleServer(
     intervalMs: heartbeatMs, note: '未收编：协议心跳，强实时' });
 
   onStartupFailure(stop);
+  if (placement && dual) {
+    const direct = owned && !owned.routing.sandbox && !owned.codexGuest;
+    if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
+      throw new Error('引擎执行环境不完整');
+    }
+    stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends);
+  }
   if (!accountsOpen()) throw new Error('账号库不可用');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -2860,6 +2940,8 @@ async function assembleServer(
     stopping ??= (async () => {
       detachAccounts();
       for (const provider of usages.values()) provider.reset();
+      for (const provider of modelLists.values()) provider.stop();
+      const probesClosed = modelProbes.stop();
       setClaudeRateLimitListener(null);
       setCodeBuddyQuotaSink(null);
       setLedgerSink(null);
@@ -2871,8 +2953,17 @@ async function assembleServer(
       perfMonitor?.stop();
       clearInterval(heartbeat);
       stopSkillWatcher?.();
+      mainPlugins.invalidate();
       // 先优雅停主会话与委派（abortAll 置 closing 并 silent abort，保留磁盘上的 running 状态），再销毁各进程池
-      await manager.shutdown(5000);
+      const engineFailures: unknown[] = [];
+      try { await manager.shutdown(5000); }
+      catch (error) { engineFailures.push(error); }
+      stopDelegateWatch?.();
+      try { await dual?.dispose(); }
+      catch (error) { engineFailures.push(error); }
+      try { await owned?.close(); }
+      catch (error) { engineFailures.push(error); }
+      capabilities.close();
       vaultSnapshots.stop();
       vault.dispose();
       twoFa.dispose();
@@ -2934,7 +3025,7 @@ async function assembleServer(
       process.off('exit', onExitPool);
       acpPool.dispose();
       process.off('exit', onExitCodexPool);
-      codexPool.dispose();
+      const codexClosed = codexPool.close();
       process.off('exit', onExitCodeBuddyPool);
       codebuddyPool.dispose();
       process.off('exit', onExitDshPool);
@@ -2946,8 +3037,18 @@ async function assembleServer(
       acpTranslate.dispose();
       acpMail.dispose();
       acpTitle.dispose();
-      textCodexPool.dispose();
-      removeOwnJournal();
+      let closeTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.all([probesClosed, codexClosed, textCodexPool.close()]),
+          new Promise<never>((_, reject) => {
+            closeTimer = setTimeout(() => reject(new Error('模型查询或 Codex 后台进程仍未退出')), 5000);
+          }),
+        ]);
+      } catch (error) { engineFailures.push(error); }
+      finally { clearTimeout(closeTimer); }
+      // Keep the process journal for startup reconciliation on failed close.
+      if (!engineFailures.length) removeOwnJournal();
       pricing.stop?.();
       try {
         ledger?.close();
@@ -2966,6 +3067,10 @@ async function assembleServer(
       await sessions.flushScanCache();
       sessions.titles.close();
       await store.idle();
+      if (engineFailures.length) {
+        if (proxyFailure) engineFailures.push(proxyFailure.error);
+        throw new AggregateError(engineFailures, '会话服务未完成关闭，已保留进程登记');
+      }
       if (proxyFailure) throw proxyFailure.error;
     })().finally(closeAccounts);
     return stopping;

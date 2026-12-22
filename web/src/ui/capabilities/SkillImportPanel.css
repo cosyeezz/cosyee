@@ -1,0 +1,63 @@
+.skill-import {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.skill-import__entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-1);
+  border-top: 1px solid var(--border);
+  padding-top: var(--sp-3);
+  font-size: var(--fs-xs);
+}
+
+.skill-import__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-3);
+}
+
+.skill-import__line > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.skill-import__state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--text);
+}
+
+.skill-import strong {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.skill-import .ui-checkbox,
+.skill-import .ui-radio {
+  position: relative;
+  min-height: var(--ctl-md);
+}
+
+.skill-import__diff {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--sp-2);
+  padding-inline-start: var(--sp-3);
+  border-inline-start: 1px solid var(--border-strong);
+}
+
+.skill-import [role="alert"] {
+  color: var(--danger);
+}

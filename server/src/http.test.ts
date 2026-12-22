@@ -826,13 +826,29 @@ describe('POST /api/shutdown（客户端停止本地服务）', () => {
   });
 });
 
+async function registerSkillWorkspace(server: string, cwd: string) {
+  const response = await fetch(`${server}/api/workspaces/current`, {
+    method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ path: cwd }),
+  });
+  expect(response.status).toBe(200);
+}
+
+function skillFileFixture(root: string, name: string, content: string) {
+  const dir = path.join(root, 'skills', name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), content);
+  return dir;
+}
+
 describe('GET /api/skills/content', () => {
   it('按会话和调用读取原文，缺失时才回退到内置技能', async () => {
     const session = '12345678-1234-4321-8234-123456789abc';
+    const cwd = path.join(tmp, 'skill-history-workspace');
+    fs.mkdirSync(cwd);
     const dir = path.join(tmp, 'claude', 'projects', 'skill-history-test');
     fs.mkdirSync(dir, { recursive: true });
     const entries = [
-      { type: 'user', uuid: 'u', parentUuid: null, message: { role: 'user', content: '查项目' } },
+      { type: 'user', uuid: 'u', parentUuid: null, cwd, sessionId: session, message: { role: 'user', content: '查项目' } },
       { type: 'assistant', uuid: 'a', parentUuid: 'u', message: { role: 'assistant', content: [
         { type: 'tool_use', id: 'sk', name: 'Skill', input: { skill: 'cosyee:hello' } },
       ] } },
@@ -841,7 +857,7 @@ describe('GET /api/skills/content', () => {
       { type: 'user', uuid: 'u2', parentUuid: 'r', message: { role: 'user', content: '下一轮' } },
     ];
     fs.writeFileSync(path.join(dir, session + '.jsonl'), entries.map(e => JSON.stringify(e)).join('\n') + '\n');
-    const query = new URLSearchParams({ name: 'cosyee:hello', cwd: path.join(tmp, 'ws1'), session });
+    const query = new URLSearchParams({ name: 'cosyee:hello', cwd, session });
     const read = (id: string) => fetch(`${base}/api/skills/content?${query}&historyId=${id}`, { headers: auth });
     expect(await (await read('sk')).json()).toMatchObject({ dir: '/old', body: '# 当时的正文', fromHistory: true });
     const disk = await read('missing');
@@ -849,27 +865,48 @@ describe('GET /api/skills/content', () => {
     const data = await disk.json() as { body: string; fromHistory?: boolean };
     expect(data.body).toContain('项目知识库');
     expect(data.fromHistory).toBeUndefined();
+    query.set('cwd', tmp);
+    expect((await read('sk')).status).toBe(409);
   });
 
   it('读用户级 SKILL.md（去 frontmatter）；找不到 404；名字不合法 400', async () => {
-    const dir = path.join(tmp, 'claude', 'skills', 'http-skill');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\ndescription: 测试\n---\n# 正文\n');
-    const r = await fetch(`${base}/api/skills/content?name=http-skill`, { headers: auth });
-    expect(r.status).toBe(200);
-    expect(await r.json()).toEqual({ name: 'http-skill', description: '测试', body: '# 正文\n', dir });
-    expect((await fetch(`${base}/api/skills/content?name=nope`, { headers: auth })).status).toBe(404);
-    expect((await fetch(`${base}/api/skills/content?name=${encodeURIComponent('a b')}`, { headers: auth })).status).toBe(400);
-    expect((await fetch(`${base}/api/skills/content`, { headers: auth })).status).toBe(400);
+    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(tmp);
+    try {
+      const cwd = path.join(tmp, 'skill-content-workspace');
+      const dir = skillFileFixture(path.join(tmp, '.agents'), 'http-skill', '---\ndescription: 测试\n---\n# 正文\n');
+      const local = skillFileFixture(path.join(cwd, '.agents'), 'http-local', '# 项目正文\n');
+      const native = skillFileFixture(path.join(tmp, 'claude'), 'http-native', '原生用户');
+      const legacy = skillFileFixture(path.join(cwd, '.claude'), 'http-legacy', '原生项目');
+      const r = await fetch(`${base}/api/skills/content?name=http-skill`, { headers: auth });
+      expect(r.status).toBe(200);
+      expect(await r.json()).toEqual({ name: 'http-skill', description: '测试', body: '# 正文\n', dir });
+      expect((await fetch(`${base}/api/skills/content?name=nope`, { headers: auth })).status).toBe(404);
+      expect((await fetch(`${base}/api/skills/content?name=${encodeURIComponent('a b')}`, { headers: auth })).status).toBe(400);
+      expect((await fetch(`${base}/api/skills/content`, { headers: auth })).status).toBe(400);
+      const read = (name: string) => fetch(`${base}/api/skills/content?${new URLSearchParams({ name, cwd })}`, { headers: auth });
+      expect((await read('http-local')).status).toBe(400);
+      await registerSkillWorkspace(base, cwd);
+      const project = await read('http-local');
+      expect(project.status).toBe(200);
+      expect(await project.json()).toEqual({ name: 'http-local', body: '# 项目正文\n', dir: local });
+      expect((await read('http-native')).status).toBe(404);
+      expect((await read('http-legacy')).status).toBe(404);
+      expect(fs.readFileSync(path.join(native, 'SKILL.md'), 'utf8')).toBe('原生用户');
+      expect(fs.readFileSync(path.join(legacy, 'SKILL.md'), 'utf8')).toBe('原生项目');
+    } finally {
+      homedir.mockRestore();
+    }
   });
 });
 
 describe('POST /api/skills/reveal', () => {
   it('选中磁盘上 skill 的 SKILL.md；未知 404、非法名 400、远程头 403 且均不 spawn', async () => {
-    const dir = path.join(tmp, 'claude', 'skills', 'reveal-skill');
-    fs.mkdirSync(dir, { recursive: true });
+    const cwd = path.join(tmp, 'skill-reveal-workspace');
+    const dir = skillFileFixture(path.join(tmp, '.agents'), 'reveal-skill', '# reveal\n');
     const skillFile = path.join(dir, 'SKILL.md');
-    fs.writeFileSync(skillFile, '# reveal\n');
+    const local = skillFileFixture(path.join(cwd, '.agents'), 'reveal-local', '# local\n');
+    const native = skillFileFixture(path.join(tmp, 'claude'), 'reveal-native', '原生用户');
+    const legacy = skillFileFixture(path.join(cwd, '.claude'), 'reveal-legacy', '原生项目');
     const calls: Command[] = [];
     const s = await startServer({
       port: 0,
@@ -879,6 +916,7 @@ describe('POST /api/skills/reveal', () => {
         calls.push(opts ? { cmd, args, opts } : { cmd, args });
       },
     });
+    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(tmp);
     try {
       const url = `http://127.0.0.1:${s.port}/api/skills/reveal`;
       const post = (body: unknown, extraHeaders: Record<string, string> = {}) =>
@@ -890,6 +928,18 @@ describe('POST /api/skills/reveal', () => {
       expect(calls).toEqual([revealFileCommand(skillFile)]);
 
       calls.length = 0;
+      expect((await post({ name: 'reveal-local', cwd })).status).toBe(400);
+      expect(calls).toEqual([]);
+      await registerSkillWorkspace(`http://127.0.0.1:${s.port}`, cwd);
+      const project = await post({ name: 'reveal-local', cwd });
+      expect(project.status).toBe(200);
+      expect(await project.json()).toEqual({ ok: true });
+      expect(calls).toEqual([revealFileCommand(path.join(local, 'SKILL.md'))]);
+      calls.length = 0;
+      expect((await post({ name: 'reveal-native', cwd })).status).toBe(404);
+      expect((await post({ name: 'reveal-legacy', cwd })).status).toBe(404);
+      expect(fs.readFileSync(path.join(native, 'SKILL.md'), 'utf8')).toBe('原生用户');
+      expect(fs.readFileSync(path.join(legacy, 'SKILL.md'), 'utf8')).toBe('原生项目');
       expect((await post({ name: 'nope' })).status).toBe(404);
       expect((await post({ name: 'a b' })).status).toBe(400);
       expect((await post({})).status).toBe(400);
@@ -897,6 +947,7 @@ describe('POST /api/skills/reveal', () => {
       expect((await post({ name: 'reveal-skill' }, { 'tailscale-user-login': 'u@example.com' })).status).toBe(403);
       expect(calls).toEqual([]);
     } finally {
+      homedir.mockRestore();
       await s.stop();
     }
   });

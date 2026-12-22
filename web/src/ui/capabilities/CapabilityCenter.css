@@ -1,0 +1,76 @@
+.cap-center {
+  container-type: inline-size;
+  font-size: var(--fs-sm);
+}
+.cap-center .ui-dialog__body { min-height: min(54dvh, 32rem); }
+.cap-center :where(.cap-body, .cap-history, .cap-editor, .cap-description, .cap-permission, .cap-hit) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.cap-center p { margin: 0; }
+.cap-center :where(input, button, .ui-select, .ui-input) { max-width: 100%; }
+.cap-center .ui-select { min-width: 0; }
+.cap-center .cap-query > .ui-select { width: auto; flex: 0 1 9rem; }
+.cap-center .cap-filters > .ui-select { width: auto; flex: 1 1 7rem; }
+.cap-center .cap-query > .cap-muted { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cap-row, .cap-receipt { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.cap-stack { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.cap-grow { flex: 1 1 12rem; min-width: 0; }
+.cap-row .ui-input.cap-grow { width: auto; min-width: min(100%, 10rem); }
+.cap-nav { justify-content: space-between; margin-bottom: var(--sp-1); }
+.cap-nav .ui-seg { flex-wrap: wrap; height: auto; max-width: 100%; }
+.cap-center .cap-muted { color: var(--text-3); font-size: var(--fs-xs); }
+.cap-center .cap-warn { color: var(--warn); font-size: var(--fs-xs); }
+.cap-center details summary { cursor: pointer; }
+.cap-center details p { padding-block-start: var(--sp-1); }
+.cap-center details summary:focus-visible { outline: 2px solid var(--accent); outline-offset: var(--sp-1); }
+.cap-center .cap-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(5rem, 0.65fr) repeat(3, minmax(4rem, .5fr));
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-2);
+}
+.cap-center .cap-head { font-size: var(--fs-xs); color: var(--text-3); padding-block: var(--sp-1); }
+.cap-record + .cap-record { border-top: 1px solid var(--border); }
+.cap-record[data-selected=true] { background: var(--bg-active); border-radius: var(--r-sm); }
+.cap-center .cap-name { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.cap-name .ui-btn { padding-inline: var(--sp-1); margin-inline-start: calc(-1 * var(--sp-1)); justify-content: flex-start; min-width: 0; }
+.cap-name .ui-btn bdi { overflow: hidden; text-overflow: ellipsis; }
+.cap-receipt { gap: var(--sp-1); font-size: var(--fs-xs); }
+.cap-compact { display: none; }
+.cap-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  background: var(--bg-input);
+  border-radius: var(--r-md);
+  padding: var(--sp-3);
+}
+.cap-editor .cap-field { display: flex; flex-direction: column; gap: var(--sp-1); }
+.cap-center .cap-description { color: var(--text-2); white-space: pre-line; max-height: 9em; overflow: auto; }
+.cap-section { gap: var(--sp-5); }
+.cap-permission p { padding-inline-start: var(--sp-5); font-size: var(--fs-xs); }
+.cap-permission .ui-checkbox { white-space: normal; }
+.cap-center .cap-budget { width: 6rem; min-width: 0; font-variant-numeric: tabular-nums; }
+.cap-history { list-style: none; margin: 0; padding: 0; font-variant-numeric: tabular-nums; }
+.cap-history li { padding: var(--sp-2) 0; }
+.cap-history li + li { border-top: 1px solid var(--border); }
+.cap-history summary { display: flex; gap: var(--sp-2); align-items: center; }
+.cap-history summary::-webkit-details-marker { display: none; }
+.cap-history summary::before { content: '›'; color:var(--text-3); }
+.cap-history details[open] summary::before { transform: rotate(90deg); }
+.cap-history summary .cap-row { width: 100%; min-width: 0; }
+.cap-time { min-width: 5rem; text-align: end; color: var(--text-2); }
+.cap-trail { padding: var(--sp-2) 0 0 var(--sp-4); color: var(--text-2); }
+@container (max-width: 35rem) {
+  .cap-center .cap-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cap-center .cap-name { grid-column: 1 / 3; }
+  .cap-center .cap-head { display: none; }
+  .cap-center .cap-compact { display: inline; }
+  .cap-row .cap-grow { flex-basis: 100%; }
+  .cap-receipt { gap: var(--sp-1); }
+  .cap-center .cap-editor { padding: var(--sp-2); }
+  .cap-nav .ui-seg { flex: 1 1 100%; }
+}

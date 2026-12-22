@@ -8,6 +8,7 @@ import { MdEditor } from '../mdEditor/MdEditor';
 import { GooeyIndicator } from '../motion/GooeyIndicator';
 import { formatTokens } from '../context/formatTokens';
 import { skillInfo } from '../context/skillCatalog';
+import { skillPolicyText } from '../evolve/skillopt/types';
 import { CallsCard } from './CallsCard';
 import { isBuiltinAppSkill, SKILL_MODES_META, skillSourceLabel } from './helpers';
 
@@ -127,7 +128,10 @@ export function SkillPage({
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
 
-  const activeMode: SkillMode = localMode ?? detail?.mode ?? contextSkill?.mode ?? 'on';
+  const policy = localMode && contextSkill?.skillPolicy?.global === localMode
+    ? contextSkill.skillPolicy
+    : detail?.skillPolicy ?? contextSkill?.skillPolicy;
+  const activeMode: SkillMode = localMode ?? policy?.global ?? detail?.mode ?? contextSkill?.mode ?? 'on';
   const builtin = isBuiltinAppSkill(name);
   const cliBuiltin = !!detail && !detail.writable && detail.raw === '' && !detail.dir && !detail.path;
   const sourceLabel = skillSourceLabel(name, detail?.source ?? contextSkill?.source, cliBuiltin);
@@ -171,7 +175,7 @@ export function SkillPage({
               }
             : prev,
         );
-        showToast('已保存，新会话生效；手动 skill 下次 /名字 调用即生效');
+        showToast(policy ? '已保存，使用方式以能力管理中的策略为准' : '已保存，新会话生效；手动 skill 下次 /名字 调用即生效');
       } catch (e: unknown) {
         const err = e as (ApiError & { hash?: string }) | (Error & { status?: number; hash?: string; data?: Record<string, unknown> });
         const status = err?.status;
@@ -193,7 +197,7 @@ export function SkillPage({
         setSaving(false);
       }
     },
-    [detail, saving, name, session, cwd, draft, showToast],
+    [detail, saving, name, session, cwd, draft, showToast, policy],
   );
 
   const handleSave = useCallback(() => {
@@ -265,17 +269,12 @@ export function SkillPage({
     contextSkill?.description?.trim() ||
     '暂无描述';
 
-  const tokenText =
-    activeMode !== 'on'
-      ? '不占上下文'
-      : tokens !== null
-        ? `${formatTokens(tokens)} token`
-        : '—';
+  const tokenText = tokens !== null ? `约 ${formatTokens(tokens)} token` : '—';
 
   const footerParts = [
     detail?.path ?? null,
     detail?.hash ? `#${detail.hash}` : null,
-    activeMode !== 'on' ? '不占上下文' : tokens !== null ? `${tokens.toLocaleString()} token` : null,
+    tokens !== null ? `约 ${tokens.toLocaleString()} token` : null,
   ].filter(Boolean);
 
   return (
@@ -317,7 +316,7 @@ export function SkillPage({
         <div
           className="cz-ep__seg"
           role="radiogroup"
-          aria-label="技能状态"
+          aria-label={policy ? '全局技能状态' : '技能状态'}
           onKeyDown={handleSegKeyDown}
         >
           <GooeyIndicator activeKey={activeMode} selector=".cz-ep__seg-btn.is-on" />
@@ -331,7 +330,7 @@ export function SkillPage({
                 aria-checked={on}
                 tabIndex={on ? 0 : -1}
                 disabled={!onSkillMode}
-                title={m.hint}
+                title={`全局设为「${m.label}」`}
                 className={`cz-ep__seg-btn${on ? ' is-on' : ''}`}
                 onClick={() => handleSelectMode(m.mode)}
               >
@@ -377,6 +376,14 @@ export function SkillPage({
           <Icon name="refresh" size={14} />
         </button>
       </div>
+
+      {policy && (
+        <div className="cz-ep__banner" role="status">
+          <span className="cz-ep__banner-text">
+            上方仅改全局 · {activeMode !== policy.global && '上次读取：'}{skillPolicyText(policy)}
+          </span>
+        </div>
+      )}
 
       {dirtyBanner}
 
@@ -527,7 +534,7 @@ export function SkillPage({
               <section className="cz-ep__card cz-ep__overview" aria-label="概览">
                 <div className="cz-ep__card-head">
                   <h3 className="cz-ep__card-title">概览</h3>
-                  <span className={`cz-ep__tok-pill${activeMode !== 'on' ? ' is-muted' : ''}`}>
+                  <span className="cz-ep__tok-pill">
                     {tokenText}
                   </span>
                 </div>

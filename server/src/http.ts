@@ -75,6 +75,7 @@ import { extStatus, installExt, openFolder, type TabsExtLocation } from './tabs/
 import { handleVaultAiRoute } from './vault/aiRoutes.js';
 import { resolveSecretRequest } from './vault/mcp.js';
 import { assertVaultSessionOnly, assertVaultUnlocked, VaultLockedError, handleVaultRoute, type AuthedRequest, type VaultService } from './vault/index.js';
+import { capabilityRoute } from './capabilities/http.js';
 import { VideoFailure, type FrameMode, type InspectOptions, type VideoApi, type ZoomRequest } from './video/api.js';
 import type { PlatformGate } from './video/gate.js';
 import { ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE, sanitizeAuxiliaryConfig, type StateStore, type Workspaces } from './workspaces.js';
@@ -3254,6 +3255,17 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if (p.startsWith('/api/capabilities/') || p === '/api/decision-engine' || p.startsWith('/api/decision-engine/')) {
+      const value = await capabilityRoute(req, res, {
+        resource:p, method, manager:deps.manager, vault:deps.vault, local:fromLocal(req),
+        workspace:sessionCwd, body:()=>readJson(req,1024*1024),
+      });
+      return sendJson(res,200,value);
+    }
+    if ((p === '/api/skills' || p.startsWith('/api/skills/')) && req.headers['x-cosyee-agent-token'] !== undefined) {
+      throw new HttpError(403,'技能管理仅限界面会话');
+    }
+
     if (deps.tabsExt && (p === '/api/tabs/extension' || p.startsWith('/api/tabs/extension/'))) {
       // 不受保险箱是否启用影响；安装与打开文件夹都落在服务器桌面上，只允许本机
       const loc = deps.tabsExt;
@@ -3559,7 +3571,7 @@ export function createHandler(deps: HttpDeps) {
     };
     const clearGhostSession = (id: string, notify: boolean): void => {
       if (deps.manager.forgetSession) {
-        deps.manager.forgetSession(id, { notify });
+        deps.manager.forgetSession(id, { notify, ghost: true });
       } else {
         deps.store.clearSessionState(id);
         deps.pins.clear(id);
@@ -4152,6 +4164,16 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'POST' && p === '/api/skills') {
       const body = await readJson(req);
+      const selection = body.selection;
+      if (selection !== undefined) {
+        onlyLocal(req);
+        assertVaultSessionOnly(req as AuthedRequest);
+        if (!selection || typeof selection.session !== 'string' || !isSafeId(selection.session)
+          || !selection.targets || typeof selection.targets !== 'object' || Array.isArray(selection.targets)) {
+          throw new HttpError(400, '共享技能选择不合法');
+        }
+        res.setHeader('cache-control','no-store');
+      }
       // 批量：{ modes: { 名字: mode } }；单个：{ name, mode }
       if (body.modes !== undefined) {
         const m = body.modes;
@@ -4164,12 +4186,12 @@ export function createHandler(deps: HttpDeps) {
           if (!SKILL_MODES.includes(v as SkillMode)) throw new HttpError(400, 'mode 不合法');
           out[k] = v as SkillMode;
         }
-        await deps.manager.setSkillModes(out);
+        await deps.manager.setSkillModes(out, selection);
         return sendJson(res, 200, { ok: true });
       }
       if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
       if (!SKILL_MODES.includes(body.mode as SkillMode)) throw new HttpError(400, 'mode 不合法');
-      await deps.manager.setSkillMode(body.name, body.mode as SkillMode);
+      await deps.manager.setSkillMode(body.name, body.mode as SkillMode, selection);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -4449,8 +4471,8 @@ export function createHandler(deps: HttpDeps) {
       const name = q.get('name') ?? '';
       if (!SKILL_NAME_RE.test(name)) throw new HttpError(400, 'skill 名不合法');
       const rawCwd = q.get('cwd');
-      const cwd = rawCwd && rawCwd.trim() ? normalizeDir(rawCwd) : null;
       const session = q.get('session');
+      const cwd = await skillProject(session,rawCwd);
       const historyId = q.get('historyId');
       if (historyId && cwd && isSafeId(session)) {
         const original = await sessionActivity.skillContent(session, cwd, name, historyId);
@@ -4468,7 +4490,7 @@ export function createHandler(deps: HttpDeps) {
       const rawSession = q.get('session');
       const session = rawSession && isSafeId(rawSession) ? rawSession : null;
       const rawCwd = q.get('cwd');
-      const cwd = rawCwd && rawCwd.trim() ? normalizeDir(rawCwd) : null;
+      const cwd = await skillProject(session,rawCwd);
       return sendJson(res, 200, await deps.manager.readSkillDetail(session, name, cwd));
     }
 
@@ -4477,7 +4499,7 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
       const session = typeof body.session === 'string' && isSafeId(body.session) ? body.session : null;
-      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? normalizeDir(body.cwd) : null;
+      const cwd = await skillProject(session,body.cwd);
       const reset = body.reset === true;
       if (!reset) {
         if (typeof body.raw !== 'string') throw new HttpError(400, '缺少 raw');
@@ -4499,13 +4521,12 @@ export function createHandler(deps: HttpDeps) {
       }
     }
 
-    // 移除用户级 / 项目级 skill（目录移到 ~/.cosyee/removed-skills 备份，不直接删除）
+    // 显式移出同一范围的共享目录，返回实际备份位置，原生目录保持只读。
     if (method === 'POST' && p === '/api/skills/remove') {
       const body = await readJson(req);
       if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
       const session = typeof body.session === 'string' && isSafeId(body.session) ? body.session : null;
-      // cwd 只用来定位 <cwd>/.claude/skills 的扫描范围，真正移动的目录来自扫描结果
-      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? normalizeDir(body.cwd) : null;
+      const cwd = await skillProject(session,body.cwd);
       const r = await deps.manager.removeSkill(session, body.name, cwd);
       return sendJson(res, 200, { ok: true, backup: r.backup });
     }
@@ -4516,7 +4537,7 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       if (typeof body.name !== 'string' || !SKILL_NAME_RE.test(body.name)) throw new HttpError(400, 'skill 名不合法');
       const session = typeof body.session === 'string' && isSafeId(body.session) ? body.session : null;
-      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? normalizeDir(body.cwd) : null;
+      const cwd = await skillProject(session,body.cwd);
       const dir = deps.manager.skillDir(session, body.name, cwd);
       if (!dir) throw new HttpError(404, '磁盘上找不到这个 skill 的文件');
       if (!revealPath(path.join(dir, 'SKILL.md'), deps.spawner ?? defaultSpawner)) throw new HttpError(404, '文件不存在');
@@ -4762,6 +4783,21 @@ export function createHandler(deps: HttpDeps) {
    * 文件接口用的会话工作目录：只信服务端知道的（运行中的会话 → 会话记录头部里的 cwd）；
    * 都没有时（新会话还没产生记录）才接受客户端给的 cwd，且它必须是已打开的工作空间。
    */
+  async function skillProject(session: unknown, raw: unknown) {
+    const supplied = typeof raw === 'string' && raw.trim() ? normalizeDir(raw) : null;
+    if (!deps.manager.capabilities) return supplied;
+    if (!session) {
+      if (supplied) draftCwd(true, supplied);
+      return supplied;
+    }
+    if (!isSafeId(session)) throw new HttpError(400,'会话不存在');
+    const known = deps.manager.knownCwd(session) ?? await deps.sessions.findCwd(session);
+    if (!known && !supplied) return null;
+    const real = known ? normalizeDir(known) : await sessionCwd(session,supplied);
+    if (supplied && pathKey(real) !== pathKey(supplied)) throw new HttpError(409,'技能目录与会话不匹配');
+    return real;
+  }
+
   async function sessionCwd(session: unknown, hint: unknown): Promise<string> {
     if (typeof session !== 'string' || !isSafe(session)) throw new HttpError(400, '会话 id 不合法');
     const known = deps.manager.knownCwd(session) ?? (await deps.sessions.findCwd(session));

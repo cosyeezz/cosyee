@@ -1,5 +1,7 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
+  CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
+  DecisionEndpoint, DecisionRegistryView, SharedSkillSelection, SkillScanRow, SkillSyncSelection, SkillSyncResult,
   AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, Effort, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroLoginStatus, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   AccountDisplayGroupRequest, AccountMutationResult, AccountPurgeRequest, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
@@ -160,7 +162,11 @@ async function req<T>(
 ): Promise<T> {
   const token = vaultUnlockToken();
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (token && /^\/api\/(?:2fa|vault|mail|browser\/(?:keep-login|profile-tabs))(?:[/?]|$)/.test(url)) {
+  const management = /^\/api\/(?:capabilities|decision-engine)(?:\/|$)/.test(url);
+  if (management && (isRemoteHost() || authBlocked)) throw new ApiError('仅限本机已登录的界面',403,{});
+  const sensitive = method === 'POST' && (url === '/api/capabilities/preferences'
+    || url === '/api/decision-engine/configure' || url === '/api/decision-engine/test');
+  if (token && (sensitive || /^\/api\/(?:2fa|vault|mail|browser\/(?:keep-login|profile-tabs))(?:[/?]|$)/.test(url))) {
     headers['x-cosyee-vault-unlock'] = token;
   }
   const wrapped = method === 'POST' && legacyAccountWrite.test(url);
@@ -181,6 +187,7 @@ async function req<T>(
     res = await fetch(wrapped ? `${url}?accountDelta=1` : url, {
       method,
       headers,
+      ...(management && { redirect:'error' as const, cache:'no-store' as const }),
       body: body === undefined ? undefined : JSON.stringify(body),
       ...(signal ? { signal } : {}),
     });
@@ -363,6 +370,29 @@ export interface EngineInfo {
   caps: EngineCapsInfo;
   models: EngineModelInfo[];
 }
+
+export function capabilityClient(session: string, workspace: string) {
+  const post = <T>(action: string, signal: AbortSignal, data?: object) =>
+    req<T>('POST','/api/capabilities/'+action,{...data,session,workspace},signal);
+  return {
+    view: (signal: AbortSignal) => post<CapabilityOverview>('view',signal),
+    events: (signal: AbortSignal) => post<CapabilityActivity[]>('events',signal),
+    scan: (signal: AbortSignal) => post<SkillScanRow[]>('scan',signal),
+    sync: (selections: SkillSyncSelection[],signal: AbortSignal) => post<SkillSyncResult[]>('sync',signal,{selections}),
+    edit: (value: CapabilityEdit,signal: AbortSignal) => post<CapabilityOverview>('update',signal,value),
+    settings: (value: CapabilitySettingsInput,signal: AbortSignal) => post<CapabilityOverview>('preferences',signal,value),
+    find: (value: CapabilityQuery,signal: AbortSignal) => post<CapabilityMatches>('search',signal,value),
+    services: {
+      read: (signal: AbortSignal) => req<DecisionRegistryView>('GET','/api/decision-engine',undefined,signal),
+      save: (data: {revision:string; endpoints:(DecisionEndpoint & {secret?:string})[];
+        defaults:DecisionRegistryView['defaults']}, signal:AbortSignal) =>
+        req<DecisionRegistryView>('POST','/api/decision-engine/configure',data,signal),
+      test: (data:{id:string;revision:string},signal: AbortSignal) =>
+        req<{connected:boolean;registry:DecisionRegistryView}>('POST','/api/decision-engine/test',data,signal),
+    },
+  };
+}
+export type CapabilityClient = ReturnType<typeof capabilityClient>;
 
 export const api = {
   engines: (account?: string, refresh = false, engine?: EngineId) => {
@@ -1140,7 +1170,8 @@ export const api = {
   refreshContext: (id: string, cwd?: string, draft = false) =>
     req<ContextUsage | null>('POST', `/api/context/${id}/refresh`, { ...(cwd ? { cwd } : {}), ...(draft ? { draft: true } : {}) }),
   /** 设置 skill 状态（全局，立即下发给运行中的会话） */
-  setSkillMode: (name: string, mode: SkillMode) => req<{ ok: true }>('POST', '/api/skills', { name, mode }),
+  setSkillMode: (name: string, mode: SkillMode, selection?: SharedSkillSelection) =>
+    req<{ ok: true }>('POST', '/api/skills', { name, mode, ...(selection && !isRemoteHost() && { selection }) }),
   removeSkill: (name: string, session: string | null, cwd: string | null) =>
     req<{ ok: true; backup: string }>('POST', '/api/skills/remove', { name, session, cwd }),
   /** 在服务端文件管理器中选中该 skill 的 SKILL.md（仅服务端本机） */
@@ -1173,7 +1204,8 @@ export const api = {
       throw e;
     }
   },
-  setSkillModes: (modes: Record<string, SkillMode>) => req<{ ok: true }>('POST', '/api/skills', { modes }),
+  setSkillModes: (modes: Record<string, SkillMode>, selection?: SharedSkillSelection) =>
+    req<{ ok: true }>('POST', '/api/skills', { modes, ...(selection && !isRemoteHost() && { selection }) }),
   /** 启用 / 停用一个内置工具（全局保存）；返回当前的已停用名单 */
   setTool: (name: string, enabled: boolean) => req<{ ok: true; disabledTools: string[] }>('POST', '/api/tools', { name, enabled }),
   /** 自动压缩窗口（全局，token 数；null = 不覆盖）；运行中的会话立即生效，服务端随后推送新的上下文 */

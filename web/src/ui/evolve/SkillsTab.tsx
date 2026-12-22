@@ -38,7 +38,9 @@ import {
   fromUiMode,
   matchSkillId,
   mergeSkills,
+  MODE_TEXT,
   Num,
+  skillPolicyText,
   spot,
   STAGE_LIST,
   tokOf,
@@ -409,14 +411,14 @@ export function SkillsTab({
     if (Object.keys(changes).length === 0) return;
     setUndoModes(prev);
     onSkillModes(changes);
-    onNotice(`已将 ${Object.keys(changes).length} 个 skill 设为「${mode === 'on' ? '开' : mode === 'off' ? '关' : '手动'}」`);
+    onNotice(`已将 ${Object.keys(changes).length} 个 skill 的全局模式设为「${MODE_TEXT[toUiMode(mode)]}」`);
   }, [skills, onSkillModes, onNotice]);
 
   const handleUndoModes = useCallback(() => {
     if (!undoModes || !onSkillModes) return;
     onSkillModes(undoModes);
     setUndoModes(null);
-    onNotice('已撤销批量模式修改');
+    onNotice('已撤销全局模式的批量修改');
   }, [undoModes, onSkillModes, onNotice]);
 
   const handleBatchRemove = useCallback((names: string[]) => {
@@ -593,7 +595,7 @@ export function SkillsTab({
               {modeVal && onSkillMode && (
                 <SegmentedControl
                   size="sm"
-                  aria-label="模式"
+                  aria-label={sk.ctx?.skillPolicy ? '全局模式' : '模式'}
                   items={[
                     { value: 'on', label: '开' },
                     { value: 'manual', label: '手动' },
@@ -649,6 +651,12 @@ export function SkillsTab({
                 )}
               </span>
             </header>
+
+            {sk.ctx?.skillPolicy && modeVal && (
+              <div className="so-holdout__note">
+                全局：{MODE_TEXT[modeVal]}（色点、开关和批量操作） · {skillPolicyText(sk.ctx.skillPolicy)}
+              </div>
+            )}
 
             {sk.isPlugin || sk.isProject || !optTarget ? (
               <div className="so-res">
