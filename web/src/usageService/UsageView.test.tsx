@@ -84,6 +84,26 @@ it('合成端口的范围、排名、撤权、取消、未知值和吞吐', asyn
   assert.equal(JSON.parse(await demo.exportPage(unknown, signal)).rows[0].output, null);
 });
 
+it('覆盖与请求状态中文化，条形图具名，明细按筛选天数且最多九十天', async () => {
+  const demo = synthetic();
+  const signal = new AbortController().signal;
+  const q: Query = { filter: { ...demoAccount, days: 7 }, page: 1 };
+  const page = await demo.query(q, signal);
+  const receipt = await demo.detail(q, page.rows[0].id, signal);
+  root.render(<UsageView entry={demoAccount} port={{ ...demo,
+    query: async () => ({ ...page, utcDays: true, coverage: 'complete',
+      rows: page.rows.map((row, i) => ({ ...row, status: i ? 'future' : 'success' })) }),
+    detail: async () => ({ ...receipt, status: 'cancelled' }),
+  }} />);
+  await wait('覆盖状态 完整');
+  assert(container.querySelector('[role="img"][aria-label*="本期请求数"]'));
+  await click('请求明细'); await wait('近 7 天可查');
+  assert.match(text(), / · 成功/); assert.match(text(), / · future/);
+  await click('详情'); await wait(' · 已取消');
+  await click('返回列表'); await click('180 天'); await click('应用筛选');
+  await wait('近 90 天可查');
+});
+
 it('账号分页、单笔依据和本页下载', async () => {
   root.render(<UsageView port={synthetic()} entry={demoAccount} />);
   await wait('模型排名');

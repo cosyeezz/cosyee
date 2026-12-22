@@ -6,7 +6,7 @@ paths:
 ---
 ## 概要
 
-用量服务默认关闭。开启后，宿主将旧账本已提交的请求行通过 legacySink.ts 镜像到 Ledger，按实际执行身份在独立汇总库撤旧补新。Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 httpPort 调用宿主的用量接口。
+用量服务默认关闭。开启后，宿主将旧账本已提交的请求行通过 legacySink.ts 镜像到 Ledger，按实际执行身份在独立汇总库撤旧补新。Queries 按调用重新授权，汇总只累计 request，turn 与 reconciliation 仅对账。UsageView 账号与会话共用，通过 httpPort 调用宿主的用量接口。入口在工具箱（`web/src/ui/toolbox/ServiceTools.tsx`）：status 的 failure 为「初始化失败」时停用面板，其他失败保留数据并提示可能不完整。开关见[前端](frontend.md)。
 
 维护默认关闭。冷批仅模拟；源终局协议 sourcefinal.ts 仅验证单条命令绑定、正负决定互斥与重开对账，未接 Ledger。migration.ts 只用于合成离线演练。接口、限制和测试见 [用量服务说明](../../usage/README.md)。
 

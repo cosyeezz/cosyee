@@ -86,7 +86,6 @@ export function ActivityView({initial,load}:{initial:CapabilityActivity[];load:C
           setError(false);
         } catch {
           if (!c.signal.aborted) setError(true);
-          return;
         } finally {loading=false}
       }
       if (!c.signal.aborted && !document.hidden) timer=window.setTimeout(()=>void poll(),3000);

@@ -173,6 +173,7 @@ export function DecisionServices({ read, save, test, onDirty }: Props) {
 
   if (saved.storageError) return <div role="alert" className="decision-services__row">
     决策服务配置无法读取。已保留原文件，暂停外发和配置写入。能力发现仍可使用本地检索。
+    <Button loading={busy === 'read'} onClick={() => run('read')}>重新读取</Button>
   </div>;
 
   const locked = !!busy || stale || paused;

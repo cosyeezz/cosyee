@@ -30,6 +30,9 @@ function failure(error:unknown) {
   switch(status){
     case 401: case 403: return '请在本机已登录的界面操作。';
     case 404: return '当前目录或会话已不可用。';
+    case 405: return '当前服务版本不支持该操作。';
+    case 502: return '上游服务或目标机器无响应。';
+    case 503: return '服务暂不可用，请稍后重试。';
     case 409: return '目录、账号或会话已更改，请刷新再操作。';
     case 400: return '未能应用更改，请检查当前权限和设置。';
     default: return '操作结果未确认，请刷新核对。';
@@ -40,7 +43,14 @@ export function CapabilityCenter({session,workspace,engine,onClose,onChange}:Pro
   const [tab,setTab]=useState<Tab>('list');
   const [pending,setPending]=useState<Tab>();
   const [dirty,setDirty]=useState(false);
-  const [busy,setBusy]=useState(false);
+  const [reading,setReading]=useState(false);
+  const [writing,setWriting]=useState(false);
+  const busy=reading||writing;
+  async function write<T,>(request:()=>Promise<T>) {
+    setWriting(true);
+    try { return await request() }
+    finally { setWriting(false) }
+  }
   const [view,setView]=useState<CapabilityOverview>();
   const [notice,setNotice]=useState('');
   const [error,setError]=useState('');
@@ -54,6 +64,7 @@ export function CapabilityCenter({session,workspace,engine,onClose,onChange}:Pro
   const run=useCallback(async (request:CapabilityClient['view'],done?:string)=>{
     if (live.current) return false;
     const c=live.current=new AbortController();
+    const setBusy=done ? setWriting : setReading;
     setBusy(true);
     setNotice('');
     setError('');
@@ -88,7 +99,7 @@ export function CapabilityCenter({session,workspace,engine,onClose,onChange}:Pro
   }
   const saveDecision:CapabilityClient['services']['save']=async(value,signal)=>{
     try {
-      const result=await client.services.save(value,signal);
+      const result=await write(()=>client.services.save(value,signal));
       if (!signal.aborted) void run(client.view);
       return result;
     } catch(e) { if (!signal.aborted) handleLock(e); throw e }
@@ -100,7 +111,7 @@ export function CapabilityCenter({session,workspace,engine,onClose,onChange}:Pro
   // Every action is scoped to this mounted session. Reads and tests never submit a configuration.
   return <>
     <Dialog title={'能力管理 · '+engine} label="能力管理" size="xl" dismiss="form" className="cap-center"
-      onClose={onClose} guard={dirty ? {text:'放弃未保存的更改？',keep:'继续编辑',discard:'放弃更改'}:null}>
+      busy={writing} onClose={onClose} guard={dirty ? {text:'放弃未保存的更改？',keep:'继续编辑',discard:'放弃更改'}:null}>
       <div className="cap-stack cap-body">
         <div className="cap-row cap-nav">
           <SegmentedControl size="sm" aria-label="能力管理视图" items={tabs} value={tab}
@@ -117,7 +128,7 @@ export function CapabilityCenter({session,workspace,engine,onClose,onChange}:Pro
         {notice && <div role="status">{notice}</div>}
         {tab==='services' && <DecisionServices {...client.services} save={saveDecision} test={testDecision} onDirty={setDirty}/>}
         {tab==='import' && <SkillImportPanel scan={client.scan} sync={async(rows,signal)=>{
-          const results=await client.sync(rows,signal);
+          const results=await write(()=>client.sync(rows,signal));
           if (!signal.aborted && results.some(r=>r.outcome==='installed'||r.outcome==='updated')) {
             onChange();
             void run(client.view);

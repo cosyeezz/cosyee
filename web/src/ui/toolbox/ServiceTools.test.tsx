@@ -108,6 +108,46 @@ it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻�
   expect(document.querySelector('.cz-service-scrim')).toBeNull();
 });
 
+it('用量服务运行中出错时仍可查数据，不泄漏诊断', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ enabled: true, failure: 'private/path' })));
+  await act(async () => root.render(<Surface />));
+  await click('用量');
+  expect(document.body.textContent).toContain('数据可能不完整');
+  expect(document.body.textContent).toContain('没有可用账号');
+  expect(document.body.textContent).not.toContain('初始化失败');
+  expect(document.body.textContent).not.toContain('private/path');
+});
+
+it('用量开启但初始化失败时保留入口和旧用量提示', async () => {
+  const fetch = vi.fn(async () => Response.json({ enabled: true, failure: '初始化失败' }));
+  vi.stubGlobal('fetch', fetch);
+  await act(async () => root.render(<Surface account="current" />));
+  await click('用量');
+  expect(document.body.textContent).toContain('以旧用量为准');
+  expect(document.body.textContent).toContain('用量服务初始化失败');
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each([0, 503, 404, 403])('开关失败 %i 仅网络错误与服务端错误三十秒后重试，离线清理', async status => {
+  vi.useFakeTimers();
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) => {
+    if (!status) throw Error('offline');
+    return new Response(null, { status });
+  });
+  vi.stubGlobal('fetch', fetch);
+  function Probe({ ready }: { ready: boolean }) { useServiceTools(ready); return null; }
+  await act(async () => root.render(<Probe ready />));
+  await vi.advanceTimersByTimeAsync(29999);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1);
+  const count = status === 0 || status >= 500 ? 4 : 2;
+  expect(fetch).toHaveBeenCalledTimes(count);
+  await act(async () => root.render(<Probe ready={false} />));
+  expect(fetch.mock.calls.every(([, init]) => init.signal?.aborted)).toBe(true);
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(fetch).toHaveBeenCalledTimes(count);
+});
+
 it('仅开启用量且无账号时不发查询', async () => {
   const fetch = vi.fn(async (url: string) => Response.json({ enabled: url.includes('usage-v2') }));
   vi.stubGlobal('fetch', fetch);
@@ -116,6 +156,28 @@ it('仅开启用量且无账号时不发查询', async () => {
   await click('用量');
   expect(document.body.textContent).toContain('没有可用账号');
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('健康请求十秒超时后重试，告警级别中文化，刷新清除操作错误', async () => {
+  vi.useFakeTimers();
+  let hang = true;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (hang) return new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(Error())));
+    if (url.endsWith('/overview')) return Response.json({ health: { status: 'healthy', rows: [] }, rows: [], stats: {} });
+    if (JSON.parse(String(init.body)).action.op !== 'list') return new Response(null, { status: 503 });
+    return Response.json({ rows: ['attention', 'warning', 'severe', 'urgent', 'future'].map(level => ({ id: level, at: 1, rule: 'disk', level })) });
+  });
+  await act(async () => root.render(<HealthPanel />));
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  expect(host.textContent).toContain('健康数据加载失败');
+  expect(host.textContent).toContain('告警加载失败');
+  hang = false;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  for (const label of ['关注', '警告', '严重', '紧急', 'future']) expect(host.textContent).toContain(`磁盘空间 · ${label}`);
+  await act(async () => host.querySelector('button')!.click());
+  expect(host.textContent).toContain('操作失败');
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(host.textContent).not.toContain('操作失败');
 });
 
 it('健康概览失败后轮询恢复，可确认和静音，隐藏、卸载停止', async () => {

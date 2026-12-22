@@ -53,7 +53,7 @@ const categories = new Map([
   ['ask', '提问'], ['plan', '计划'], ['shell', '执行命令'], ['edit', '编辑'], ['read', '读取'],
   ['web', '联网'], ['agent', '智能体'], ['task', '任务'], ['other', '其他'],
 ]);
-const toolSources = { builtin: '内置', mcp: 'MCP', cosyee: 'Cosyee' };
+const toolSources = { builtin: '内置', mcp: 'MCP', cosyee: '应用内置' };
 
 function toggle(list: string[] = [], id: string, include: boolean) {
   return include ? [...new Set([...list, id])] : list.filter((item) => item !== id);

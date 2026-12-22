@@ -709,11 +709,15 @@ export function NetworkTopology({ active }: { active: boolean }) {
     : undefined;
   const engines = view ? engineTypes(view) : [];
 
+  const animated = useRef(new WeakMap<SVGPathElement, { d: string; mini: boolean; count: number }>());
   useEffect(() => {
     const g = graphRef.current;
     if (!g) return;
-    g.querySelectorAll('.flow').forEach(el => el.remove());
-    if (!view || !motion || !layout) return;
+    if (!motion || !layout) {
+      g.querySelectorAll('.flow').forEach(el => el.remove());
+      return;
+    }
+    g.querySelectorAll('g.inactive .flow').forEach(el => el.remove());
     const root = g.querySelector<SVGSVGElement>('svg.lineboard');
     if (!root) return;
     const now = typeof (root as SVGSVGElement & { getCurrentTime?: () => number }).getCurrentTime === 'function'
@@ -721,7 +725,11 @@ export function NetworkTopology({ active }: { active: boolean }) {
       : 0;
     g.querySelectorAll<SVGPathElement>('g.active .track').forEach((path, index) => {
       const d = path.getAttribute('d');
-      if (!d) return;
+      const edge = path.parentElement;
+      if (!edge || !d) return;
+      const previous = animated.current.get(path);
+      if (previous?.d === d && previous.mini === layout.mini && edge.childElementCount === previous.count + 1) return;
+      edge.querySelectorAll('.flow').forEach(el => el.remove());
       let len = 0;
       try {
         len = typeof (path as SVGPathElement & { getTotalLength?: () => number }).getTotalLength === 'function'
@@ -737,8 +745,9 @@ export function NetworkTopology({ active }: { active: boolean }) {
         const start = now - ((.21 + index * .371 + i / count) % 1) * seconds;
         const time = `begin="${start.toFixed(4)}s" dur="${seconds.toFixed(4)}s" repeatCount="indefinite"`;
         const snippet = `<g class="flow" opacity="0"><animateMotion rotate="auto" path="${d}" ${time}/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.14;0.88;1" ${time}/><g transform="scale(${scale})"><circle r="7.5" fill="var(--color)" opacity=".19"/><circle r="4.1" fill="var(--color)"/><rect x="-15" y="-.9" width="14" height="1.8" rx=".9" fill="url(#${trailId})"/><circle r="2.55" fill="white"/></g></g>`;
-        (path.parentNode as Element | null)?.insertAdjacentHTML('beforeend', snippet);
+        edge.insertAdjacentHTML('beforeend', snippet);
       }
+      animated.current.set(path, { d, mini: layout.mini, count });
     });
   });
 

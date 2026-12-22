@@ -14,6 +14,9 @@ const amounts = (values: Totals['amounts']) => values?.map(v => {
   const digits = v.nano.padStart(10, '0');
   return `${v.kind === 'actual' ? '实报' : '估算'} ${v.currency} ${digits.slice(0, -9)}.${digits.slice(-9)} · ${v.count} 笔`;
 }).join(' / ');
+const coverageNames = new Map(Object.entries({ complete: '完整', lagging: '滞后', partial: '部分覆盖', restricted: '受限', unavailable: '不可用', unknown: '未知' }));
+const statusNames = new Map(Object.entries({ sent: '已发送', success: '成功', failed: '失败', cancelled: '已取消', unknown: '未知' }));
+const statusName = (value: string) => statusNames.get(value) ?? value;
 const message = (e: unknown) => e instanceof Denied ? '无权查看此范围，请核对机器、账号和执行会话。' : '用量暂不可用，请重试。';
 const initial = (entry: Entry): Query => ({ filter: { ...entry, days: 7 }, page: 1 });
 
@@ -26,14 +29,14 @@ function Stats({ t }: { t: Totals }) {
   </div>;
 }
 
-function Bar({ value, max, muted }: { value: number; max: number; muted?: boolean }) {
-  return <MeterBar ariaLabel={number(value)} segments={[{ key: 'amount', pct: max ? value * 100 / max : 0,
+function Bar({ label, value, max, muted }: { label: string; value: number; max: number; muted?: boolean }) {
+  return <MeterBar ariaLabel={`${label}：${number(value)}`} segments={[{ key: 'amount', pct: max ? value * 100 / max : 0,
     color: muted ? 'var(--text-3)' : 'var(--accent)' }]} />;
 }
 function Ranking({ title, groups, total }: { title: string; groups: Group[]; total: number }) {
   return <section><h3>{title}</h3>{[...groups].sort((a, b) => b.totals.requests - a.totals.requests).map(({ name, totals }) =>
     <div className="us-line" key={name}><span>{name}</span><span>{number(totals.requests)} 笔 · {percent(totals.requests, total)}</span>
-      <b>{money(totals.estimate)}</b><Bar value={totals.requests} max={total} /></div>)}</section>;
+      <b>{money(totals.estimate)}</b><Bar label={`${title} ${name} 请求数`} value={totals.requests} max={total} /></div>)}</section>;
 }
 function Overview({ data }: { data: Page }) {
   const { trend, totals, previous } = data;
@@ -45,11 +48,11 @@ function Overview({ data }: { data: Page }) {
     <div className="us-columns"><section><h3>请求趋势 · UTC</h3>
       {incomplete ? <p>覆盖不完整，暂不比较各时段。</p> : <p>上行本期 {number(totals.requests)} 笔 · 下行前期 {number(previous.requests)} 笔，估算 {money(previous.estimate)}。按等长时段起点标注。</p>}
       {!incomplete && trend.map(b => <div className="us-trend" key={b.label}><span>{b.label}</span><div>
-        <Bar value={b.current.requests} max={max} /><Bar value={b.previous.requests} max={max} muted /></div>
+        <Bar label={`${b.label} 本期请求数`} value={b.current.requests} max={max} /><Bar label={`${b.label} 前期请求数`} value={b.previous.requests} max={max} muted /></div>
         <span>{number(b.current.requests)} / {number(b.previous.requests)}</span></div>)}
     </section><section><h3>输入构成 · token</h3>
       {Object.entries({ 普通: totals.ordinary !== undefined ? totals.ordinary : totals.input === null || totals.read === null || totals.write === null ? null : totals.input - totals.read - totals.write, 缓存读: totals.read, 缓存写: totals.write }).map(([name, value]) =>
-        <div className="us-line" key={name}>{name}<span>{number(value)}</span><b>{percent(value, totals.input)}</b>{value !== null && totals.input !== null && totals.input > 0 && <Bar value={value} max={totals.input} />}</div>)}
+        <div className="us-line" key={name}>{name}<span>{number(value)}</span><b>{percent(value, totals.input)}</b>{value !== null && totals.input !== null && totals.input > 0 && <Bar label={`${name}输入 token`} value={value} max={totals.input} />}</div>)}
     </section><Ranking title="模型排名 · 按请求数" groups={data.models} total={totals.requests} />
       <Ranking title="用途构成" groups={data.purposes} total={totals.requests} />
       <Ranking title="账号排名 · 按请求数" groups={data.accounts} total={totals.requests} />
@@ -84,7 +87,7 @@ function observedWindow(d: Detail) {
 function Receipt({ d }: { d: Detail }) {
   const span = observedWindow(d);
   const valid = span && Number.isFinite(span.ms) && span.ms > 0 && span.from && span.to;
-  return <article><h3>{d.id} · {d.status}</h3>
+  return <article><h3>{d.id} · {statusName(d.status)}</h3>
     <p>{d.machine} / {d.account} / {d.session ?? '无独立会话'} / {d.task} · {d.model} · {stamp(d.time)} UTC</p>
     {d.warnings.length > 0 && <p className="us-risk">{d.warnings.join(' · ')}</p>}
     {d.identity.map(([k, v]) => <div className="us-line" key={k}>{k}<b>{v}</b></div>)}
@@ -128,11 +131,11 @@ function Records({ data, query, port, load }: { data: Page; query: Query; port: 
     } catch (e) { if (!controller.signal.aborted) setNotice(message(e)); }
   }
   if (detail) return <><Button onClick={() => setDetail(undefined)}>返回列表</Button><Receipt d={detail} /></>;
-  return <><div className="us-actions"><b>{pages === null ? `近 90 天 · 本页 ${data.rows.length} 笔` : `近 90 天可查 ${number(data.detailCount)} 笔`}</b>
+  return <><div className="us-actions"><b>近 {Math.min(query.filter.days, 90)} 天{pages === null ? ` · 本页 ${data.rows.length} 笔` : `可查 ${number(data.detailCount)} 笔`}</b>
     <Button disabled={!data.rows.length} onClick={() => request()}>导出本页脱敏 JSON</Button></div>
     <p role="status">{notice}</p>
     {data.rows.map(r => <div key={r.id} className="us-line us-record">
-      <span>{stamp(r.time)} UTC · {r.engine} / {r.model} · {r.purpose}<br />{r.account} / {r.session ?? '无独立会话'} / {r.task} · {r.status}</span>
+      <span>{stamp(r.time)} UTC · {r.engine} / {r.model} · {r.purpose}<br />{r.account} / {r.session ?? '无独立会话'} / {r.task} · {statusName(r.status)}</span>
       <span>{amounts(r.amounts) || money(r.estimate)} · {number(r.durationMs)} ms<br />{r.warnings.join(' · ')}</span>
       <Button aria-label={`详情 ${r.id}`} onClick={() => request(r.id)}>详情</Button></div>)}
     {(pages === null || pages > 0) && <div className="us-actions"><Button disabled={query.page <= 1} onClick={() => load({ ...scoped, page: query.page - 1 })}>上一页</Button>
@@ -187,7 +190,7 @@ function Panel({ port, entry, compact }: Props) {
         <Button onClick={() => apply(initial(entry).filter)}>恢复入口</Button><Button type="submit" variant="primary">应用筛选</Button></div>
     </form></details>}
     {!current ? <p role="status">{slow === query ? '查询时间超过目标，可刷新重试。' : '正在查询…'}</p> : current.error ? <p role="alert">{current.error}</p> : data && <>
-      {data.utcDays && <p>按 UTC 日历日（含今日） · 覆盖状态 {data.coverage} · {data.notices?.join(' ')}</p>}
+      {data.utcDays && <p>按 UTC 日历日（含今日） · 覆盖状态 {coverageNames.get(data.coverage ?? '') ?? data.coverage} · {data.notices?.join(' ')}</p>}
       <p className={data.delayMs !== null && data.delayMs > (filter.session ? 1000 : 3000) || data.backlog || data.archiveBacklog ? 'us-risk' : ''}>
         更新 {stamp(data.updated)} UTC · 延迟 {number(data.delayMs)} ms · 待处理 {number(data.backlog)} · 待归档 {number(data.archiveBacklog)}
         {data.delayMs !== null && data.delayMs > (filter.session ? 1000 : 3000) && ' · 统计滞后'}</p>

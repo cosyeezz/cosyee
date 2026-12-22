@@ -8,7 +8,7 @@ import { sharedSkillSelection } from './sharedSkillSelection';
 import { setVaultUnlockToken } from '../../core/vault/unlockToken';
 import { pickSelect } from '../kit/selectTestUtils';
 import { CapabilityCenter } from './CapabilityCenter';
-import { ActivityList } from './ActivityView';
+import { ActivityList, ActivityView } from './ActivityView';
 
 (globalThis as {IS_REACT_ACT_ENVIRONMENT?:boolean}).IS_REACT_ACT_ENVIRONMENT=true;
 const one:CapabilityItem={
@@ -241,6 +241,49 @@ describe('管理界面与原传输层',()=>{
       .toEqual([undefined,'test-only','test-only',undefined]);
     expect(fetch.mock.calls.map(x=>x[1].redirect)).toEqual(['error','error','error','error']);
     expect(JSON.parse(String(fetch.mock.calls[2][1].body))).toStrictEqual({id:'f',revision:'rr'});
+  });
+  it('记录失败三秒后重试并清错，隐藏后停止',async()=>{
+    vi.useFakeTimers();
+    const hidden=vi.spyOn(document,'hidden','get').mockReturnValue(false);
+    try {
+      const load=vi.fn().mockRejectedValueOnce(Error()).mockResolvedValue([]);
+      await mount(<ActivityView initial={[]} load={load}/>);
+      expect(host?.textContent).toContain('记录刷新失败');
+      await act(async()=>{await vi.advanceTimersByTimeAsync(3000)});
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(host?.textContent).not.toContain('记录刷新失败');
+      hidden.mockReturnValue(true);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {hidden.mockRestore();vi.useRealTimers()}
+  });
+  it.each([[502,'目标机器无响应'],[503,'服务暂不可用'],[405,'当前服务版本不支持']] as const)('目录错误 %i 给出对应提示',async(status,text)=>{
+    await open(()=>response({},status));
+    expect(document.body.textContent).toContain(text);
+  });
+  it('读取期间可以关闭，写入期间锁定关闭',async()=>{
+    const fetch=vi.fn().mockReturnValue(new Promise(()=>{}));
+    vi.stubGlobal('fetch',fetch);
+    let resolve!:(r:Response)=>void;
+    fetch.mockReturnValueOnce(new Promise<Response>(done=>{resolve=done}));
+    await mount(<CapabilityCenter session="s" workspace="/empty" engine="pi" onClose={vi.fn()} onChange={vi.fn()}/>);
+    expect(find('关闭').hasAttribute('disabled')).toBe(false);
+    await act(async()=>resolve(response(view)));
+    await click('contracts');
+    await pickSelect(find('加载策略 contracts'),'deferred');
+    expect(find('关闭').hasAttribute('disabled')).toBe(true);
+  });
+  it('回执具名，窄屏显示策略，类别翻译保留筛选值和未知值',async()=>{
+    await open(()=>response({...view,items:[{...one,category:'shell'},{...another,category:'future'}]}));
+    expect(document.querySelector('.cap-receipt[role="img"]')?.getAttribute('aria-label')).toMatch(/^已注册 /);
+    expect(details()[0].querySelector('.cap-compact')?.textContent?.trim()).toBe('策略');
+    await click('筛选');
+    await pickSelect(find('筛选类别'),'shell');
+    expect(find('筛选类别').textContent).toContain('终端');
+    await click('contracts');
+    expect(document.querySelector('.cap-editor')?.textContent).toContain('终端');
+    await pickSelect(find('筛选类别'),'future');
+    expect(find('筛选类别').textContent).toContain('future');
   });
   it('后台页面主动打开记录仍会取一次最新数据，隐藏期间不续订',async()=>{
     const hidden=vi.spyOn(document,'hidden','get').mockReturnValue(true);

@@ -8,7 +8,7 @@ import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import type { EngineId } from '../../core/api';
 import { modelAvailable } from '../../app/useDraftModelMemory';
-import { DraftEnginePicker, ENGINE_ITEMS } from '../composer/DraftEnginePicker';
+import { DraftEnginePicker, ENGINE_ITEMS, type EngineCatalog } from '../composer/DraftEnginePicker';
 import { defaultModelConfig, lowText, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
 import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
@@ -49,6 +49,8 @@ export interface HandoffDialogProps {
   sourceEngine?: EngineId;
   /** 「新会话用」其它引擎类型的数据；给了才显示类型切换（原类型用 accounts / models / memory / defaults） */
   targets?: Partial<Record<EngineId, HandoffTargetSource>>;
+  /** 引擎目录：标出不可用的引擎及原因；不传则全部可选 */
+  engines?: EngineCatalog;
   /** 会话当前所用账号（默认值与记忆都以它为准） */
   from: { id: string; label: string };
   accounts: HandoffAccountOption[];
@@ -260,7 +262,7 @@ export function HandoffGroup({
 }
 const Group = HandoffGroup;
 
-export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running, delegatesRunning = 0, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets }: HandoffDialogProps) {
+export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running, delegatesRunning = 0, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets, engines }: HandoffDialogProps) {
   const settings = mode === 'settings';
   const wrapHint = delegatesRunning === null ? '主会话到达安全点且子代理全部完成后，自动整理。'
     : delegatesRunning > 0 ? `等待 ${delegatesRunning} 个子代理完成，主会话到达安全点后自动整理。`
@@ -414,7 +416,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
           <div className="cz-handoff__field">
             <span className="cz-handoff__label">类型</span>
             <div className="cz-handoff__engine">
-              <DraftEnginePicker value={targetEngine} onChange={switchEngine} />
+              <DraftEnginePicker value={targetEngine} onChange={switchEngine} engines={engines} />
             </div>
           </div>
         )}

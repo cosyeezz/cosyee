@@ -36,7 +36,7 @@ function stubFetch(handler: Handler) {
   const fn = vi.fn(async (input: string, init?: RequestInit) => {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     const r = await handler(String(input), body);
-    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.body };
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => JSON.stringify(r.body) };
   });
   vi.stubGlobal('fetch', fn);
   return fn;
@@ -101,6 +101,18 @@ afterEach(() => {
 });
 
 describe('TopologyModel 连接与推送', () => {
+  it.each([
+    ['{"error":"暂不可用"}', '暂不可用'],
+    ['{"error":{"code":"INVALID","message":"参数错误"}}', '参数错误'],
+    ['<html>private</html>', '网络拓扑请求失败'],
+  ])('读取拓扑错误，不回显非 JSON：%s', async (body, expected) => {
+    vi.stubGlobal('fetch', async () => new Response(body, { status: 502 }));
+    const model = new TopologyModel();
+    const stop = model.connect();
+    await settle();
+    expect(model.snapshot().error).toBe(expected);
+    stop();
+  });
   it('连接拉取视图，只接受同机器不降版的推送，重连重新拉取，断开清理监听和请求', async () => {
     const v1 = makeView();
     let latest: TopologyView = v1;

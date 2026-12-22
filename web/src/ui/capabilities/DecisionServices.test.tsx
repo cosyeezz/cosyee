@@ -42,9 +42,17 @@ const click = async (name: string) => act(async () => button(name).click());
 it('disables edits and tests when the registry has been isolated', async () => {
   const props = await mount({read:vi.fn<Props['read']>().mockResolvedValue({...registry,storageError:true,endpoints:[]})});
   expect(host.querySelector('[role=alert]')?.textContent).toContain('保留原文件');
-  expect(host.querySelector('button')).toBeNull();
+  expect([...host.querySelectorAll('button')].map(b => b.textContent)).toEqual(['重新读取']);
+  expect(host.querySelector('input, select, [role=combobox], [role=switch]')).toBeNull();
   expect(props.save).not.toHaveBeenCalled();
   expect(props.test).not.toHaveBeenCalled();
+});
+it('存储错误时可重新读取并恢复配置', async () => {
+  const read = vi.fn<Props['read']>().mockResolvedValueOnce({ ...registry, storageError: true }).mockResolvedValue(registry);
+  await mount({ read });
+  await click('重新读取');
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(host.textContent).not.toContain('配置无法读取');
 });
 const select = (name: string) => host.querySelector<HTMLElement>(`[aria-label="${name}"]`)!;
 const pick = (name: string, value: string) => pickSelect(select(name), value);

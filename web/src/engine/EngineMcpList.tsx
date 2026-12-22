@@ -1,0 +1,42 @@
+import { useCallback } from 'react';
+import type { EngineMcpInfo, EngineScopeQuery, EngineType } from '@cosyee/shared';
+import { Row, Stack, StatusDot, Text } from '../ui/kit';
+import { engineApi } from './client';
+import { LoadFailure } from './LoadFailure';
+import { useEngineQuery } from './queries';
+import './engine.css';
+
+const states: Record<EngineMcpInfo['state'], [string, 'ok' | 'warn' | 'danger' | 'muted']> = {
+  connected: ['已连接', 'ok'], connecting: ['连接中', 'warn'], failed: ['连接失败', 'danger'],
+  disabled: ['已停用', 'muted'], 'needs-auth': ['需登录', 'warn'], unknown: ['状态未知', 'muted'],
+};
+
+/** 只读：服务器的开关仍由原 MCP 小节管理。 */
+export function EngineMcpList({ type, scope }: { type: EngineType; scope: EngineScopeQuery }) {
+  const { machine, accountId, sessionId, cwd } = scope;
+  const load = useCallback((signal: AbortSignal) =>
+    engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd]);
+  const { data, error, missing, reload } = useEngineQuery(load);
+  if (missing) return null;
+  if (error) return <LoadFailure message={error} retry={reload} />;
+  // 应用自带的服务器不在这里列，与原 MCP 小节一致
+  const servers = data?.filter((server) => server.source !== 'cosyee');
+  if (!servers?.length) return null;
+  return (
+    <Stack gap="2" aria-label="MCP 服务器" role="group" className="engine-wrap">
+      <Text variant="caption" tone="muted">MCP 服务器</Text>
+      {servers.map((server) => {
+        const [label, tone] = states[server.state] ?? states.unknown;
+        return (
+          <div key={`${server.source}:${server.name}`}>
+            <Row gap="2" align="center">
+              <StatusDot tone={tone} />
+              <Text variant="caption">{server.name} · {label} · {server.toolIds.length} 个工具</Text>
+            </Row>
+            {server.error && <Text variant="caption" tone="muted">{server.error}</Text>}
+          </div>
+        );
+      })}
+    </Stack>
+  );
+}

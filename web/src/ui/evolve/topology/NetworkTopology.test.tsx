@@ -146,7 +146,7 @@ async function mount(
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     calls.push({ url, method: init?.method ?? 'GET', body });
     const r = await (handler ? handler(url, body, state) : defaultHandler(url, body));
-    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.body };
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => JSON.stringify(r.body) };
   });
   vi.stubGlobal('fetch', fetchFn);
   host = document.createElement('div');
@@ -245,6 +245,22 @@ function pointerEvent(type: string, el: EventTarget, x: number, y: number) {
 }
 
 describe('NetworkTopology 主视图', () => {
+  it('普通重绘保留连线动画，节点丢失时补建', async () => {
+    const length = vi.fn(() => 120);
+    Object.defineProperty(SVGElement.prototype, 'getTotalLength', { configurable: true, value: length });
+    try {
+      const { rerender } = await mount();
+      const flow = q('.flow');
+      const calls = length.mock.calls.length;
+      await rerender(true);
+      expect(q('.flow')).toBe(flow);
+      expect(length).toHaveBeenCalledTimes(calls);
+      flow.remove();
+      await rerender(true);
+      expect(length).toHaveBeenCalledTimes(calls + 1);
+      expect(q('.flow')).not.toBe(flow);
+    } finally { Reflect.deleteProperty(SVGElement.prototype, 'getTotalLength'); }
+  });
   it('首次激活前不请求，激活后分组渲染，切走保活并接收推送', async () => {
     const view = makeView();
     const { calls, rerender } = await mount(false, view);

@@ -6,7 +6,7 @@ import { Stack, Text } from '../ui/kit';
 import { engineApi } from './client';
 import { fieldStatus, useEngineSave } from './configuration';
 import { canUse } from './EngineDisplay';
-import { LoadFailure } from './EnginePickers';
+import { LoadFailure } from './LoadFailure';
 import { useEngineQuery } from './queries';
 import { ReadOnlyWarning, SkillPanel, ToolPanel } from './ResourceLists';
 
@@ -74,7 +74,6 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
   if (!showTools && !showSkills) return null;
   return (
     <Stack gap="4" className="engine-wrap">
-      <Text variant="caption" tone="muted">{sessionId ? '仅此会话' : '引擎默认设置'}</Text>
       {feedback}
       {defaults.error && <LoadFailure message={defaults.error} retry={defaults.reload} />}
       {tools.error && <LoadFailure message={tools.error} retry={tools.reload} />}

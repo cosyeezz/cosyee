@@ -28,7 +28,7 @@ describe('Engine HTTP', () => {
     const query = '?machine=remote+%26+1';
     const scoped = query + '&sessionId=s%2F2%3F&cwd=%2Fa+b';
     expect(http.mock.calls.map(([url]) => url)).toEqual([
-      '/api/engines', prefix + '/accounts' + query, prefix + '/models' + query + '&accountId=a+%23&fresh=false',
+      '/api/engines?v=2', prefix + '/accounts' + query, prefix + '/models' + query + '&accountId=a+%23&fresh=false',
       prefix + '/quota?fresh=true', prefix + '/tools' + scoped, prefix + '/skills' + scoped, prefix + '/mcp' + scoped,
       prefix + '/policy' + query, '/api/engine/sessions/s%2F2%3F', '/api/engine/sessions/s%2F2%3F/context' + query,
     ]);

@@ -12,9 +12,10 @@ export class EngineHttpError extends Error {
 }
 
 type Query = EngineAccountQuery | EngineScopeQuery;
+type Params = Query & { v?: 2 };
 
 async function request<T>(
-  path: string, query: Query, signal?: AbortSignal,
+  path: string, query: Params, signal?: AbortSignal,
   method = 'GET', body?: EngineApiBodies[keyof EngineApiBodies],
 ): Promise<T> {
   const params = new URLSearchParams();
@@ -41,8 +42,9 @@ type Machine = Pick<Query, 'machine'>;
 
 /** 只请求本机，machine 交给服务端转发。 */
 export const engineApi = {
+  /** 不带 v=2 时服务端返回旧格式的引擎列表 */
   engines: (q: Machine = {}, signal?: AbortSignal) =>
-    request<Result['engines']>(routes.engines, q, signal),
+    request<Result['engines']>(routes.engines, { ...q, v: 2 }, signal),
   accounts: (type: EngineType, q: Machine = {}, signal?: AbortSignal) =>
     request<Result['accounts']>(routes.accounts(type), q, signal),
   models: (type: EngineType, q: EngineAccountQuery = {}, signal?: AbortSignal) =>

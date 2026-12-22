@@ -1570,3 +1570,34 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     expect(onCommit).toHaveBeenCalledWith('session');
   });
 });
+
+describe('ContextPanel 新引擎与新功能', () => {
+  const props = { loading: false, onRefresh: () => undefined, onCompact: () => undefined };
+  const titles = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
+
+  it('没有上下文数据时也能看到新功能开关', () => {
+    const el = render(<ContextPanel {...props} usage={null} featureSection={<i>开关</i>} />);
+    expect(el.querySelector('[aria-label="全局设置"]')?.textContent).toContain('开关');
+  });
+
+  it('引擎内容放在本会话，开关放在全局设置末尾', () => {
+    const el = render(<ContextPanel {...props} usage={mockContextUsage} featureSection={<i>开关</i>} enginePanel={<i>出口</i>} />);
+    expect(el.querySelector('[aria-label="本会话"]')?.textContent).toContain('出口');
+    expect(el.querySelector('.cz-ctx__prefs')?.lastElementChild?.textContent).toBe('开关');
+  });
+
+  it('仅在引擎不支持旧工具管理时替换只读列表，没有工具也能展开', () => {
+    const resourcePanel = <i>策略</i>;
+    const managed = render(<ContextPanel {...props} usage={mockContextUsage} resourcePanel={resourcePanel} />);
+    openFold(managed, '工具');
+    expect(managed.textContent).not.toContain('策略');
+    act(() => root!.unmount());
+    managed.remove();
+    const usage: ContextUsage = { ...mockContextUsage, toolsManaged: false, tools: [], disabledTools: [] };
+    const el = render(<ContextPanel {...props} usage={usage} tools={[]} resourcePanel={resourcePanel} />);
+    expect(titles(el)).toContain('工具与 Skill');
+    expect(el.textContent).not.toContain('策略');
+    openFold(el, '工具与 Skill');
+    expect(el.textContent).toContain('策略');
+  });
+});

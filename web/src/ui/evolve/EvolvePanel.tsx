@@ -20,6 +20,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { TOPOLOGY_ROUTES } from '@cosyee/shared';
 import type { ContextSkill, EvolveChange, EvolveFileInfo, EvolveIssue, EvolveSummary, EvolveTarget, EvolveTargetSummary, IssueLayer, IssueStatus, SkillMode } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { Icon } from '../icons/Icon';
@@ -156,7 +157,21 @@ export function EvolvePanel({
   const [issueStatus, setIssueStatus] = useState<ListStatus>('open'); // focusTarget 打开时落在「问题 / 待处理」
   const [runTab, setRunTab] = useState<RunTab>('metrics');
   const [netTab, setNetTab] = useState<NetTab>('proxy');
-  const topologyActive = top === 'network' && netTab === 'topology';
+  const [hasTopology, setHasTopology] = useState(false);
+  useEffect(() => {
+    if (top !== 'network') {
+      setHasTopology(false);
+      setNetTab(tab => tab === 'topology' ? NET_TAB[0] : tab);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    fetch(TOPOLOGY_ROUTES.view, { method: 'GET', signal, cache: 'no-store' })
+      .then(response => response.status !== 404, () => true)
+      .then(available => { if (!signal.aborted) setHasTopology(available); });
+    return () => controller.abort();
+  }, [top]);
+  const topologyActive = top === 'network' && hasTopology && netTab === 'topology';
   const tab: SubTab = top === 'issues' ? issueStatus : top === 'run' ? runTab : top;
   const [sel, setSel] = useState<string | null>(focusTarget ?? null);
   const lastFocusNonce = useRef(focusNonce);
@@ -509,7 +524,7 @@ export function EvolvePanel({
               aria-label="网络子页"
               value={netTab}
               onChange={setNetTab}
-              items={NET_TAB.map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))}
+              items={NET_TAB.filter(t => t !== 'topology' || hasTopology).map((t) => ({ value: t, label: NET_TAB_LABEL[t] }))}
             />
           </div>
         )}

@@ -47,6 +47,13 @@ import { displayTitle, excludeHidden, excludePinned, samePath } from '../ui/side
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
+import { useFeatures } from '../core/features';
+import { FeatureSection } from '../ui/features/FeatureSection';
+import { COSYEE_MCP_SERVER } from '../ui/context/tools';
+import { canUse } from '../engine/EngineDisplay';
+import { EngineResources, EngineSessionPanel } from '../engine/EngineSessionPanel';
+import { useEngineCatalog, useEngineSession } from '../engine/queries';
+import { settingChanges, useSessionConfigure } from '../engine/useSessionConfigure';
 import { useDecisionsSync } from './useDecisionsSync';
 import { useDecisions } from '../core/decisions';
 import {
@@ -1628,6 +1635,20 @@ export function MainApp() {
   const engine = !sel || draftId ? draftEngine
     : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? 'claude';
   const claude = engine === 'claude';
+  // 新引擎：未启用时下面的查询都不发请求，相关界面保持原样
+  const featureControl = useFeatures(!!boot);
+  const engineOn = featureControl.features?.engineV2.active === true;
+  const engineCatalog = useEngineCatalog(engineOn).data;
+  const engineSession = useEngineSession(engineOn ? activeSessionId ?? undefined : undefined);
+  const engineView = engineSession.data;
+  // 回合结束后重读会话：出口、能力可能在运行中变化，新会话也要等首条消息后才有记录
+  const reloadEngineSession = engineSession.reload;
+  const engineRun = useRef({ id: activeSessionId, running });
+  useEffect(() => {
+    const last = engineRun.current;
+    engineRun.current = { id: activeSessionId, running };
+    if (engineOn && last.id === activeSessionId && last.running && !running) reloadEngineSession();
+  }, [engineOn, activeSessionId, running, reloadEngineSession]);
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
   const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
   const selId = sel?.id ?? null;
@@ -2215,32 +2236,66 @@ export function MainApp() {
     if (callState.phase === 'off' && callState.error) flash(callState.error);
   }, [callState, flash]);
 
+  const configRef = useRef(config);
+  configRef.current = config;
+  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
+  const engineConfigure = useSessionConfigure({
+    isCurrent: (id) => selIdRef.current === id,
+    fallback: sendConfig,
+    restore: (id, setting) => {
+      const known = configs.current.get(id);
+      if (known) configs.current.set(id, { ...known, ...setting });
+      if (selIdRef.current === id) setConfig((c) => ({ ...c, ...setting }));
+    },
+    notify: (message, failed) => flash(message, failed ? 'danger' : undefined),
+  });
   const onConfigChange = useCallback((next: SessionConfig) => {
     const c = { ...next, engine };
+    const prev = configRef.current;
+    configRef.current = c;
     setConfig(c);
     // 全局记忆：下次启动 / 新会话沿用
     // 权限模式只属于当前会话：不进全局默认，新会话永远从自动模式开始
-    const { permissionMode: _pm, ...persistent } = c;
     // 同时记为模型菜单所用账号的最后一次配置（新会话切到该账号时选回）
     const acct = modelAccountRef.current;
-    api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
-    if (!claude) {
-      const key = engine + ':' + (acct ?? '');
-      setBoot((b) => b && { ...b, engineConfigs: { ...b.engineConfigs, [key]: persistent } });
-      // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
-      if (draftId) return;
-    } else setBoot((b) => (b
-      ? {
-          ...b,
-          defaults: persistent,
-          ...(acct ? { accountConfigs: { ...b.accountConfigs, [acct]: { model: c.model, effort: c.effort } } } : {}),
-        }
-      : b));
+    const remember = ({ permissionMode: _pm, ...persistent }: SessionConfig) => {
+      api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
+      if (!claude) {
+        const key = engine + ':' + (acct ?? '');
+        setBoot((b) => b && { ...b, engineConfigs: { ...b.engineConfigs, [key]: persistent } });
+      } else setBoot((b) => (b
+        ? {
+            ...b,
+            defaults: persistent,
+            ...(acct ? { accountConfigs: { ...b.accountConfigs, [acct]: { model: persistent.model, effort: persistent.effort } } } : {}),
+          }
+        : b));
+    };
+    // 新引擎的会话只改模型 / 强度时走配置接口，不再经 socket 重复下发；引擎接受后才记为默认
+    const changed = engineView && activeSessionId ? settingChanges(prev, c) : [];
+    if (activeSessionId && changed.length) {
+      configs.current.set(activeSessionId, c);
+      engineConfigure.configure(activeSessionId, prev, c, changed, () => remember(c));
+      return;
+    }
+    // 还有未完成的提交：排在其后，用届时确认的模型与强度下发
+    if (activeSessionId && engineConfigure.defer(activeSessionId, prev, c, (setting) => {
+      // 以这次的配置为准，不取最新值：后面排队的改动由它们自己下发
+      const queued = { ...c, ...setting };
+      sendConfig(activeSessionId, queued);
+      remember(queued);
+    })) {
+      configs.current.set(activeSessionId, c);
+      return;
+    }
+    remember(c);
+    // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
+    if (!claude && draftId) return;
     if (!sel) return;
     configs.current.set(sel.id, c);
     // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
-    socket.send({ t: 'config', sessionId: sel.id, config: c });
-  }, [sel, view, engine, claude, draftId]);
+    sendConfig(sel.id, c);
+  }, [sel, view, engine, claude, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
 
   promptReplyConfigRef.current = { config, onConfigChange };
 
@@ -2514,8 +2569,8 @@ export function MainApp() {
       : row?.family === 'pi' ? row.provider : null]), []);
   const modelKey = useMemo(() => modelSourceKey(usageRow), [usageRow, modelSourceKey]);
   const engineData = useEngineData(engine, modelAccount, modelKey, accountIdentity);
-  const rewindEnabled = engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy' && engine !== 'codex';
-  const canForkMessage = engine !== 'agy' && (engineData.caps?.fork ?? engine !== 'codex');
+  const rewindEnabled = engineView ? canUse(engineView.capabilities, 'rewind') : engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy' && engine !== 'codex';
+  const canForkMessage = engineView ? canUse(engineView.capabilities, 'fork') : engine !== 'agy' && (engineData.caps?.fork ?? engine !== 'codex');
   modelAccountRef.current = modelAccount;
   const modelLists = useMemo(() => new Map<string, CliModelList & { key: string }>(), [accountIdentity]);
   const [modelListTick, setModelListTick] = useState(0);
@@ -2586,6 +2641,7 @@ export function MainApp() {
     setConfig,
   });
   // 已有 Codex 会话：模型能力明确且当前强度不被支持时回默认，并同步会话配置 / 记忆
+  const fittedRef = useRef('');
   useEffect(() => {
     if (engine !== 'codex' || draftId || !sel) return;
     if (config.engine && config.engine !== 'codex') return;
@@ -2594,8 +2650,14 @@ export function MainApp() {
     if (raw === undefined) return;
     const effort = fitCodexEffort(config.effort, raw);
     if (effort === config.effort) return;
+    if (engineView) {
+      // 配置接口失败会退回原值：同一组合只自动修正一次，避免反复提交
+      const key = [sel.id, config.model, config.effort].join('\n');
+      if (fittedRef.current === key) return;
+      fittedRef.current = key;
+    }
     onConfigChange({ ...config, effort });
-  }, [engine, draftId, sel, config, modelList, onConfigChange]);
+  }, [engine, draftId, sel, config, modelList, onConfigChange, engineView]);
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
   const [claudeLoadingTick, setClaudeLoadingTick] = useState(0);
   const claudeRequests = useMemo(() => new Map<string, {
@@ -2876,6 +2938,7 @@ export function MainApp() {
     engine,
     accounts: sessionAccounts,
     engineAccounts,
+    engines: engineCatalog,
     identity: accountIdentity,
     engineConfigs: boot?.engineConfigs,
     current: activeSessionId ? current : null,
@@ -2968,6 +3031,31 @@ export function MainApp() {
   const overlayUsage = useMemo(
     () => toolDraft.overlayContext(liveContext),
     [toolDraft.overlayContext, liveContext],
+  );
+  // 上下文面板里的新功能开关与新引擎内容；用 useMemo 保持引用，面板才能跳过无关重渲染
+  const { features, error: featureError, busy: featureBusy, save: saveFeature, reload: reloadFeatures } = featureControl;
+  const featureSection = useMemo(
+    () => (features || featureError) && (
+      <FeatureSection features={features} error={featureError} busy={featureBusy} save={saveFeature} reload={reloadFeatures} />
+    ) || undefined,
+    [features, featureError, featureBusy, saveFeature, reloadFeatures],
+  );
+  const { error: engineError, missing: engineMissing, loading: engineLoading } = engineSession;
+  // 旧快照已列出 MCP 时不重复列
+  const showEngineMcp = !!overlayUsage && !overlayUsage.mcpServers?.some((s) => s.name !== COSYEE_MCP_SERVER);
+  const enginePanel = useMemo(
+    () => (engineOn && activeSessionId ? (
+      <EngineSessionPanel key={activeSessionId} showMcp={showEngineMcp}
+        session={{ data: engineView, error: engineError, missing: engineMissing, reload: reloadEngineSession }} />
+    ) : undefined),
+    [engineOn, activeSessionId, showEngineMcp, engineView, engineError, engineMissing, reloadEngineSession],
+  );
+  const engineDefaults = engineCatalog?.find((item) => item.type === engine)?.capabilities ?? engineView?.capabilities;
+  const resourcePanel = useMemo(
+    () => (engineOn && engineDefaults && (engineView || !engineLoading) ? (
+      <EngineResources key={sel?.id} type={engine} capabilities={engineDefaults} view={engineView} onSaved={reloadEngineSession} />
+    ) : undefined),
+    [engineOn, engineDefaults, engineView, engineLoading, sel?.id, engine, reloadEngineSession],
   );
   const onCommitToolDraft = useCallback((apply: 'new' | 'live' | 'session') => {
     void toolDraft.commit(apply).catch(() => {});
@@ -3800,6 +3888,7 @@ export function MainApp() {
               <DraftSetupPicker
                 engine={draftEngine}
                 onEngineChange={changeDraftEngine}
+                engines={engineCatalog}
                 workspace={{
                   workspaces: wsState.list,
                   currentWorkspace: selCwd,
@@ -3818,7 +3907,7 @@ export function MainApp() {
               />
             ) : (
             <>
-              <DraftEnginePicker value={draftEngine} onChange={changeDraftEngine} />
+              <DraftEnginePicker value={draftEngine} onChange={changeDraftEngine} engines={engineCatalog} />
               <WorkspaceMenu
                 workspaces={wsState.list}
                 currentWorkspace={selCwd}
@@ -4252,6 +4341,9 @@ export function MainApp() {
               subagents={ctxSubagents}
               toolDraft={ctxToolDraft}
               evolve={ctxEvolve}
+              featureSection={featureSection}
+              enginePanel={enginePanel}
+              resourcePanel={resourcePanel}
             />
           </Suspense>
         ) : null}

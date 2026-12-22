@@ -4,9 +4,10 @@
 // / blocked（网关起不来，已阻断全部外网）
 // / kernel（内置内核：两条订阅、节点延迟）/ kernel-new（还没有订阅，点「内置内核」先展开导入框）。
 // 分流规则：&rules=ok（默认，三集已下载）/ empty（从未下载）/ updating（下载中）/ err（上次更新失败）。
+// 网络拓扑：&net=topology&topo=ok（默认）/ empty（没有 Namespace 与节点）/ loading / err。只读展示，操作一律回失败。
 // 泄露监控：&leak=on（默认，有直连事件与上次自检结果）/ none（无事件、无自检）/ err（辅助进程起不来）。
 import { useState } from 'react';
-import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus } from '@cosyee/shared';
+import type { NetworkStatus, ProxyKernelView, ProxyMonitorView, ProxyNodeView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, TopologyView } from '@cosyee/shared';
 import { NetworkTopology } from '../ui/evolve/topology/NetworkTopology';
 import { NetworkTab } from '../ui/evolve/NetworkTab';
 import { ProxySection } from '../ui/evolve/ProxySection';
@@ -158,10 +159,43 @@ const rulesView = (): ProxyRulesView => ({
   ...(rulesCase === 'ok' || rulesCase === 'err' ? { via: '网关' } : {}),
 });
 
+const topologyCase = new URLSearchParams(location.search).get('topo') ?? 'ok';
+const topologyExit = { ip: '203.0.113.24', country: 'JP', city: '东京', org: 'Example Net', checkedAt: Date.now() - 90_000 };
+const topologyView: TopologyView = {
+  machine: 'local', version: 3,
+  vm: { kind: 'wsl2', state: 'running', version: '1.0.0', diskBytes: 2.1e9, memoryBytes: 6.4e8 },
+  namespaces: [
+    { id: 'work', name: '工作', nodeId: 'tokyo', state: 'ok', exit: topologyExit },
+    { id: 'research', name: '海外资料检索与长期归档', nodeId: 'us', state: 'blocked', reason: '节点连接超时' },
+    { id: 'spare', name: '备用', nodeId: null, state: 'idle' },
+  ],
+  nodes: [
+    { id: 'tokyo', name: '东京 01', protocol: 'vless', address: 'tokyo.example.net:443', source: 'subscription', subscriptionId: 'sub', region: 'JP', state: 'ok', latencyMs: 86, exit: topologyExit, checkedAt: Date.now() - 90_000 },
+    { id: 'us', name: '洛杉矶 03 · 家庭宽带', protocol: 'trojan', address: 'us.example.net:443', source: 'subscription', subscriptionId: 'sub', region: 'US', state: 'failed', latencyMs: null, checkedAt: Date.now() - 30_000, error: '连接超时' },
+    { id: 'own', name: '自建', protocol: 'socks5', address: 'own.example.net:1080', source: 'manual', state: 'unknown' },
+  ],
+  subscriptions: [{ id: 'sub', name: '示例订阅', nodeCount: 2, updatedAt: Date.now() - 3_600_000, usedBytes: 4.2e10, totalBytes: 2e11 }],
+  members: [
+    { member: { kind: 'account', type: 'claude', accountId: 'demo-a' }, label: '演示账号 A', groupLabel: 'Claude', icon: 'claude', namespaceId: 'work', active: 2 },
+    { member: { kind: 'account', type: 'codex', accountId: 'demo-b' }, label: '演示账号 B', groupLabel: 'Codex', icon: 'codex', namespaceId: 'research', active: 0 },
+    { member: { kind: 'account', type: 'pi', accountId: 'demo-c' }, label: '演示账号 C', groupLabel: 'Pi', icon: 'pi', namespaceId: null, active: 0 },
+    { member: { kind: 'browser', profileId: 'default' }, label: '默认浏览器', groupLabel: '内置浏览器', namespaceId: null, active: 1 },
+  ],
+  importable: { nodes: 0, subscriptions: 0 },
+};
+if (topologyCase === 'empty') Object.assign(topologyView, { namespaces: [], nodes: [], subscriptions: [], members: topologyView.members.map((m) => ({ ...m, namespaceId: null })) });
+
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input instanceof Request ? input.url : input);
   const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
+  if (url.includes('/api/engine/topology') || url.includes('/api/engine/vm')) {
+    if (topologyCase === 'loading') return new Promise<Response>(() => {});
+    if (topologyCase === 'err' || init?.method === 'POST') {
+      return Response.json({ error: { code: 'INTERNAL', message: topologyCase === 'err' ? '服务暂不可用' : '预览页不执行操作', retryable: true } }, { status: 503 });
+    }
+    return json(topologyView);
+  }
   if (url.includes('/api/proxy/settings')) {
     if (init?.method === 'POST') {
       const prev = proxySettings;

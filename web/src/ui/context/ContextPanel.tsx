@@ -104,6 +104,12 @@ export interface ContextPanelProps {
     onOpen?: () => void;
     onToggle?: (enabled: boolean) => void | Promise<void>;
   };
+  /** 「新功能」小节，放在全局设置末尾；没有上下文数据时也显示 */
+  featureSection?: ReactNode;
+  /** 本会话的出口与能力（新引擎） */
+  enginePanel?: ReactNode;
+  /** 引擎不支持旧工具管理时，用它替换「工具」小节的只读列表 */
+  resourcePanel?: ReactNode;
   /** 面板处于收起隐藏态：保持 DOM 供收起/展开动画，但跳过重渲染与重计算；展开时立即更新到最新数据 */
   hidden?: boolean;
 }
@@ -183,7 +189,7 @@ function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean 
 export const ContextPanel = memo(function ContextPanel({
   onCapabilities,
   showClaudeControls = true, usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, enginePanel, resourcePanel,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -300,6 +306,12 @@ export const ContextPanel = memo(function ContextPanel({
           </button>
           {capabilityButton}
         </div>
+        {featureSection && (
+          <div className="cz-ctx__fgroup cz-ctx__fgroup--global cz-ctx__fgroup--alone" role="group" aria-label="全局设置">
+            <p className="cz-ctx__fgroup-label" aria-hidden="true">全局设置</p>
+            <div className="cz-ctx__prefs">{featureSection}</div>
+          </div>
+        )}
       </div>
     );
   }
@@ -308,6 +320,7 @@ export const ContextPanel = memo(function ContextPanel({
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
   // 本会话收到过 init 就用它；非 Claude 引擎服务端 usage.tools 已按真实原生名 + 桥目录对齐，优先取 usage.tools 避免混入旧折叠别名
   const toolsManaged = usage.toolsManaged !== false;
+  const resources = toolsManaged ? undefined : resourcePanel;
   const tokensKnown = usage.toolTokensKnown !== false;
   const hasToolState = Object.values(usage.toolCatalog ?? {}).some(t => t.runtime || t.sessionDisabled !== undefined);
   const activeInitTools = !tokensKnown || hasToolState
@@ -420,6 +433,7 @@ export const ContextPanel = memo(function ContextPanel({
             <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
             {capabilityButton}
           </div>
+          {enginePanel}
           {/* 可展开：Skills（只展示；按来源分组，组内 开 → 手动 → 关；点芯片或标题栏魔棒跳到自我优化 · Skill 页） */}
           <Fold
             title="Skills"
@@ -469,9 +483,9 @@ export const ContextPanel = memo(function ContextPanel({
 
           {/* 可展开：内置工具（头部大数字 + 占比条；按常驻 / 懒加载 / 无标签分组的芯片流；停用名单全局保存） */}
           <Fold
-            title="工具"
+            title={resources ? '工具与 Skill' : '工具'}
             icon="tool-bash"
-            count={toolList.length}
+            count={resources ? toolList.length || undefined : toolList.length}
             empty={toolsManaged ? undefined : "该引擎不支持工具管理"}
             extra={pendingTools.size > 0 ? `${pendingTools.size} 项未生效` : !toolsOpen && offCount > 0 ? `${offCount} 已停用` : undefined}
             tone={pendingTools.size > 0 ? 'warn' : undefined}
@@ -480,7 +494,8 @@ export const ContextPanel = memo(function ContextPanel({
             onToggle={() => folds.toggle('tools')}
             className="cz-ctx__section--tools"
           >
-            {!toolsManaged && (
+            {resources}
+            {!toolsManaged && !resources && (
               <>
                 <div className="cz-ctx__thero-top">
                   <span className="cz-ctx__thero-num">{toolList.length}</span>
@@ -597,6 +612,7 @@ export const ContextPanel = memo(function ContextPanel({
               onOpen={evolve?.onOpen}
               onToggle={evolve?.onToggle}
             />
+            {featureSection}
           </div>
         </div>
 

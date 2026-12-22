@@ -70,6 +70,8 @@
   padding: var(--sp-5);
 }
 .cz-ctx__empty-text { color: var(--text-3); }
+/* 空态下的全局设置：内容多时自己滚动，不挤掉上面的刷新按钮 */
+.cz-ctx__fgroup--alone { flex: none; max-height: 60%; overflow: hidden auto; padding: var(--sp-4); }
 
 /* 闲置预压缩：阈值芯片 + 开关 */
 .cz-ctx__idle { display: flex; flex-direction: column; gap: 2px; }

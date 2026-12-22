@@ -9,12 +9,14 @@ import { samePath } from '../sidebar/sidebarUtil';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useHeldValue } from '../menus/useHeldValue';
 import { DraftAccountDialog, type DraftAccountMenu } from './DraftAccountPicker';
-import { ENGINE_ITEMS } from './DraftEnginePicker';
+import { ENGINE_ITEMS, engineItems, unavailableEngines, type EngineCatalog } from './DraftEnginePicker';
 import './DraftSetupPicker.css';
 
 export interface DraftSetupPickerProps {
   engine: EngineId;
   onEngineChange: (engine: EngineId) => void;
+  /** 引擎目录：标出不可用的引擎及原因；不传则全部可选 */
+  engines?: EngineCatalog;
   workspace: WorkspaceMenuProps;
   /** 没有可选账号时不传，面板里不出现「账号」段 */
   account?: { menu: DraftAccountMenu; value: string | null; onChange: (account: string | null) => void };
@@ -22,7 +24,7 @@ export interface DraftSetupPickerProps {
   accountLoading?: boolean;
 }
 
-export function DraftSetupPicker({ engine, onEngineChange, workspace, account, accountLoading = false }: DraftSetupPickerProps) {
+export function DraftSetupPicker({ engine, onEngineChange, engines, workspace, account, accountLoading = false }: DraftSetupPickerProps) {
   const [open, setOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -68,10 +70,13 @@ export function DraftSetupPicker({ engine, onEngineChange, workspace, account, a
             size="sm"
             aria-label="会话引擎"
             className="cz-draft-setup__seg"
-            items={ENGINE_ITEMS}
+            items={engineItems(engines)}
             value={engine}
             onChange={onEngineChange}
           />
+          {unavailableEngines(engines).map((item) => (
+            <p key={item.value} className="cz-draft-setup__reason">{item.label}：{item.reason}</p>
+          ))}
           {(account || accountLoading) && (
             <>
               <div className="cz-sidebar__menu-sep" />

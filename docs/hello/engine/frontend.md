@@ -11,6 +11,10 @@ paths:
   - web/src/app/useSessionAccount.tsx
   - web/src/ui/composer/DraftEnginePicker.tsx
   - web/src/ui/composer/DraftSetupPicker.tsx
+  - web/src/core/features.ts
+  - web/src/ui/features/FeatureSection.tsx
+  - web/src/engine/
+  - web/src/dev/features.tsx
 ---
 
 ## 概要
@@ -25,7 +29,20 @@ paths:
 - 换号框以目标会话确定引擎，初开和切号不预取模型，展开下拉才查所选账号，从 engineConfigs 恢复偏好。`useSessionAccount` 的 `needModels` 缓存成功的空表，不缓存失败。非 Claude 需要模型时，目录未知且有加载回调可只换账号；无回调或已确认空表则禁止提交（`SwitchAccountDialog` 的 `modelBlocked`、`confirm`）。Codex 空默认 `'default'`，按模型实际档位收敛（`engineEmptyDefaults`）。见[换号和校验](../accounts/engine.md)。
 - Codex 新草稿 effort 默认 `'default'`；草稿/换号/交接框按模型实际档位收敛，未知或加载中保持、不支持回默认、支持保留（`useDraftModelMemory`、`fitCodexEffort`）；已有会话不支持强度时回默认并同步配置（MainApp.tsx）。主会话菜单只列实际档位 + 默认项（备注真实默认），persistent 最后提示「适合长时间任务」，无推荐（modelMenuItems.ts）。
 
+### 功能开关与新引擎接入
+
+以下路径相对 web/src。
+
+- `core/features.ts` 读写 `/api/features` 的 engineV2、usageV2、observability。`saved` 是已保存设置，`active` 是当前进程实际状态，`locked` 由环境变量固定。404 或格式不对时整节隐藏。开关在上下文面板「全局设置」的「新功能」（`ui/features/FeatureSection.tsx`），改后只提示手动重启。
+- 新引擎总闸是 `features.engineV2.active`。关闭时不发 `/api/engines*`、`/api/engine/sessions*` 请求，相关 prop 全为 undefined。
+- `engine/queries.ts` 的 `useEngineCatalog` 给两个草稿选择器、交接框和账号 hook 提供可用性与原因。请求须带 `v=2`，不带时服务端返回旧格式；旧服务端不认这个参数，也会返回旧格式，按没有目录处理。目录外的引擎保持可选，当前选中不可用时只说明原因，不改选。
+- 已有会话读取 `EngineSessionView`：`EngineSessionPanel` 显示出口与能力，`EngineResources` 仅在引擎不支持旧工具管理时替换只读工具列表。会话 404 时隐藏并走旧通道。
+- 改模型、强度等走 `engine/useSessionConfigure.ts` 的 PATCH，不与 socket 双发。请求按序提交，404 退回旧通道。提交失败才把界面退回已确认的值，全部成功时不回写，避免盖掉服务端推送。期间改的其他配置排在其后走旧通道，只带已确认的模型、强度和这次自己的改动。
+- 预览：`?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>`。
+
 ## 踩坑
+
+- Codex 强度自动修正在提交失败后反复提交 → 退回旧值又触发修正 → 同一会话、模型、强度组合只试一次（MainApp.tsx 的 `fittedRef`）。
 
 - 手机端合并选择器切换引擎时面板跳动、模型名闪「选择模型」→ 新引擎账号列表（useSessionAccount draftAccounts 依赖 list）和草稿模型（changeDraftEngine 先清空、useDraftModelMemory 再补）都要隔一两帧才到 → 账号段按 draftAccountsLoading 占位，账号行与 ModelMenu 触发按钮用 web/src/ui/menus/useHeldValue.ts 短暂沿用旧显示。
 - 快速换号后显示旧模型 → 异步返回顺序与选择顺序不同 → 11ddcdb5 按账号隔离请求；现在 `useEngineData` 只接收 `pending.current` 仍指向的请求结果。

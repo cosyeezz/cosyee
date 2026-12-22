@@ -5,6 +5,10 @@ import { TextField } from '../kit/TextField';
 import { Select } from '../kit/Select';
 import { StatusDot } from '../kit/StatusDot';
 
+const categoryNames = new Map(Object.entries({
+  ask:'提问', plan:'规划', shell:'终端', edit:'编辑', read:'读取', web:'网页', agent:'代理', task:'任务', other:'其它',
+}));
+const categoryName = (value:string) => categoryNames.get(value) ?? value;
 const kinds = { tool:'工具', skill:'技能' };
 const sources = { host:'宿主', builtin:'内置', shared:'共享目录', native:'CLI 原生', mcp:'外部 MCP' };
 const ranges = { global:'全局', project:'本项目', builtin:'内置', session:'本会话' };
@@ -36,7 +40,7 @@ function availableMode(item:CapabilityItem) {
 }
 function Receipt({value, label}:{value:boolean|null;label:string}) {
   const answer = value == null ? '未知' : value ? '是' : '否';
-  return <span className="cap-receipt" aria-label={label+' '+answer}>
+  return <span className="cap-receipt" role="img" aria-label={label+' '+answer}>
     <StatusDot tone={value ? 'ok' : 'muted'} /><span className="cap-compact">{label} </span>{answer}
   </span>;
 }
@@ -71,7 +75,7 @@ function Editor({item,revision,busy,save,close,onDirty}:{
     </div>
     {!!item.description && <p className="cap-description">{item.description}</p>}
     <div className="cap-row cap-muted">
-      <span>{kinds[kind]} · {item.category} · {sources[item.origin]}{provider && ' / '+provider} · {ranges[item.range]}</span>
+      <span>{kinds[kind]} · {categoryName(item.category)} · {sources[item.origin]}{provider && ' / '+provider} · {ranges[item.range]}</span>
       <span>{routes[facts.route]} · {external?'权限由驱动管理':permission[item.permission]+'权限'}</span>
       <span>版本 {item.version.slice(0,10)}</span>
     </div>
@@ -120,7 +124,7 @@ export function CapabilityDirectory({view,save,busy,onDirty,dirty}:{
   const [selected,setSelected] = useState('');
   const [filters,setFilters] = useState<Partial<Record<Filter,string>>>({});
   const [page,setPage] = useState(0);
-  const categories = useMemo(()=>Object.fromEntries(view.items.map(i=>[i.category,i.category])),[view.items]);
+  const categories = useMemo(()=>Object.fromEntries(view.items.map(i=>[i.category,categoryName(i.category)])),[view.items]);
   const results = useMemo(()=>{
     const q = query.trim().toLocaleLowerCase();
     const match = (field: Filter, value:string) => !filters[field] || filters[field]===value;
@@ -178,7 +182,7 @@ export function CapabilityDirectory({view,save,busy,onDirty,dirty}:{
                 }}><bdi>{name}</bdi></Button>
               <span className="cap-muted">{kinds[item.kind]} · {sources[item.origin]}{item.provider && item.origin==='mcp'?' / '+item.provider:''} · {ranges[item.range]}</span>
             </div>
-            <span>{filteredModes[availableMode(item)]}</span>
+            <span><span className="cap-compact">策略 </span>{filteredModes[availableMode(item)]}</span>
             <Receipt label="已注册" value={f.registered}/><Receipt label="可见" value={f.visible}/>
             <Receipt label="可调用" value={f.callable}/>
           </div>;

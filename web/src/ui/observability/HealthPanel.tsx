@@ -10,6 +10,7 @@ type Overview = {
   stats: { dropped: number; lost: number; sourceLoss: number; deliveryLoss: number };
 };
 type Incident = { id: string; rule: string; level: string; at: number; acknowledged: boolean; silentUntil?: number; recoveredAt?: number };
+const levels = new Map(Object.entries({ attention: '关注', warning: '警告', severe: '严重', urgent: '紧急' }));
 const names: Record<string, string> = {
   healthy: '正常', critical: '异常', partial: '部分可用', unavailable: '不可用', expired: '过期', unknown: '未知',
   switch: '会话切换', text: '首段正文', gap: '输出间隔', queue: '排队', ack: '请求受理', cancel: '取消',
@@ -18,11 +19,20 @@ const names: Record<string, string> = {
 const format = (value?: number, unit = '', scale = 1) => value == null ? '—' : `${+(value * scale).toFixed(2)}${unit}`;
 
 async function post<T>(path: 'overview' | 'action', body: object, signal: AbortSignal): Promise<T> {
-  const response = await fetch(`/api/observability/${path}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
-  });
-  if (!response.ok) throw new Error(String(response.status));
-  return response.json();
+  const request = new AbortController();
+  const abort = () => request.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = window.setTimeout(abort, 10000);
+  try {
+    const response = await fetch(`/api/observability/${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: request.signal,
+    });
+    if (!response.ok) throw new Error(String(response.status));
+    return await response.json();
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 function Metrics({ data: { health, rows, resources, stats } }: { data: Overview }) {
@@ -73,7 +83,7 @@ export default function HealthPanel() {
           if (!signal.aborted) { setData(result); setFailed(false); }
         }, () => { if (!signal.aborted) setFailed(true); }),
         post<{ rows: Incident[] }>('action', { action: { op: 'list' } }, signal).then(result => {
-          if (!signal.aborted) { setAlerts(result.rows); setListFailed(false); }
+          if (!signal.aborted) { setAlerts(result.rows); setListFailed(false); setActionFailed(false); }
         }, () => { if (!signal.aborted) setListFailed(true); }),
       ]);
       if (!signal.aborted) timer = window.setTimeout(poll, 5000);
@@ -109,7 +119,7 @@ export default function HealthPanel() {
         const muted = (row.silentUntil ?? 0) > Date.now();
         const label = names[row.rule] ?? row.rule;
         return <div className="cz-health-row" key={row.id}>
-          <strong>{label} · {row.level}</strong><span>{new Date(row.at).toLocaleString()}</span>
+          <strong>{label} · {levels.get(row.level) ?? row.level}</strong><span>{new Date(row.at).toLocaleString()}</span>
           {row.recoveredAt != null ? <span>已恢复</span> : <>
             <Button size="sm" aria-label={`确认告警 ${row.id}`} disabled={busy || row.acknowledged} onClick={() => respond(row.id, 'ack')}>{row.acknowledged ? '已确认' : '确认'}</Button>
             <Button size="sm" aria-label={`静音一小时 ${row.id}`} disabled={busy || muted} onClick={() => respond(row.id, 'mute')}>{muted ? '已静音' : '静音一小时'}</Button>

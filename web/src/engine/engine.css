@@ -1,12 +1,5 @@
-.engine-wrap,
-.engine-option {
+.engine-wrap {
   overflow-wrap: anywhere;
-}
-
-.engine-option {
-  display: grid;
-  gap: var(--sp-1);
-  white-space: normal;
 }
 
 .engine-identity {
@@ -25,14 +18,6 @@
   text-overflow: ellipsis;
 }
 
-.engine-models > .ui-select {
-  flex: 1 1 8rem;
-}
-
-.engine-models > .ui-select:first-child {
-  flex-grow: 2;
-}
-
 .engine-entry > :first-child {
   flex: 1 1 9rem;
   min-width: 0;
@@ -46,4 +31,8 @@
 
 .engine-wrap .ui-badge {
   font-variant-numeric: tabular-nums;
+}
+
+.engine-session {
+  padding: var(--sp-1) 0 var(--sp-2);
 }

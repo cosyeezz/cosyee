@@ -12,7 +12,7 @@ import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
 import { SwitchAccountDialog, defaultModelConfig, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
 import { HandoffDialog, type HandoffAccountOption, type HandoffTargetSource } from '../ui/header/HandoffDialog';
-import { ENGINE_ITEMS } from '../ui/composer/DraftEnginePicker';
+import { ENGINE_ITEMS, type EngineCatalog } from '../ui/composer/DraftEnginePicker';
 import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
 import { modelOptionList, NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
@@ -44,6 +44,8 @@ const engineEmptyDefaults = (e: EngineId): SessionConfig => ({ model: '', effort
 export interface UseSessionAccountArgs {
   engine?: EngineId;
   engineAccounts?: EngineAccountLists;
+  /** 引擎目录，传给交接框标出不可用的引擎 */
+  engines?: EngineCatalog;
   claudeAccounts?: AccountList | null;
   engineConfigs?: Record<string, SessionConfig>;
   accounts: EngineAccountList | null;
@@ -94,7 +96,7 @@ const byAccount = <T,>(e: EngineId, data: EngineAccountList | null, values?: Rec
   return value ? [[a.id, value]] : [];
 }));
 
-export function useSessionAccount({ engine = 'claude', accounts, engineAccounts, claudeAccounts, identity, engineConfigs, current, view, selectSession, flash, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
+export function useSessionAccount({ engine = 'claude', accounts, engineAccounts, engines, claudeAccounts, identity, engineConfigs, current, view, selectSession, flash, running, pricing, model, contextTokens, findSession, models, loadModels, accountConfigs, defaults, config }: UseSessionAccountArgs) {
   const list = accounts?.list;
   const activeId = list?.find((a) => a.active)?.id ?? null;
   const lists = useMemo<EngineAccountLists>(() => ({
@@ -648,6 +650,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
           from={{ id: from, label: fromLabel(s, from, handoffAccounts) }}
           sourceEngine={handoffEngine}
           targets={targets}
+          engines={engines}
           accounts={handoffOptions(handoffEngine, handoffAccounts ?? null, from) ?? []}
           pref={handoff.pref[handoffPrefKey(handoffEngine, from)] ?? null}
           session={isCurrent ? config ?? null : null}

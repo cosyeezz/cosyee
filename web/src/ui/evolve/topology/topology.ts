@@ -34,10 +34,14 @@ async function request<T>(path: string, signal: AbortSignal, body?: unknown): Pr
     headers: { 'content-type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
-  const data = await response.json();
+  const text = await response.text();
+  let data;
+  try { data = JSON.parse(text); }
+  catch { throw new RequestError('网络拓扑请求失败'); }
   if (!response.ok) {
     const conflict = (response.status === 409 || data?.error?.code === 'CONFLICT') && data?.view;
-    throw new RequestError(data?.error?.message || '网络拓扑请求失败', conflict ? data : undefined);
+    const reason = typeof data?.error === 'string' ? data.error : data?.error?.message;
+    throw new RequestError(typeof reason === 'string' && reason ? reason : '网络拓扑请求失败', conflict ? data : undefined);
   }
   return data;
 }
