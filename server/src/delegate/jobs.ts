@@ -67,6 +67,7 @@ import { AcpProgress, delegateToolId } from './progress.js';
 import { accountLimiterKey, delegateLimiter, remoteLimiterKey, type AcquiredSlot, type ReleaseSlot, type WorkspaceLimiter } from './limiter.js';
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, extractTranscriptSummary, type PersistedJob, type PersistedJobs } from './record.js';
+import type { DelegateCommit } from './store.js';
 import { isErrorReply } from './replyCheck.js';
 import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
 import type { MentionedSkill } from '../skillMention.js';
@@ -192,14 +193,13 @@ export interface DelegateJobsOptions {
   warnTokens?: number;
   /** 单次运行时长（不含排队等名额）超过它时提醒，默认 10 分钟 */
   warnAfterMs?: number;
-  /** 任务结果的落盘（服务重启后仍能凭 result_id 取）；不传只存内存 */
-  /** saveResult 返回 false 表示没写成（jobs.json 里的待送达通知就保留全文） */
-  results?: { saveResult(id: string, text: string): Promise<void | boolean>; readResult(id: string): Promise<string | null> };
+  /** 内存里没有的结果从这里读（只读得到本会话和分支来源的）；结果由 persist.save 写入 */
+  results?: { readResult(id: string): Promise<string | null> };
   /** conversation_id -> 后端会话映射的落盘（服务重启后仍能续聊）；不传只存内存 */
   ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
-  /** 会话任务表与未送达通知的落盘（服务重启恢复）；upsertIndex 写不淘汰的会话级索引 */
+  /** 会话任务表与未送达通知的落盘（服务重启恢复），commit 与快照同一事务；upsertIndex 写不淘汰的会话级索引 */
   persist?: {
-    save(data: PersistedJobs): Promise<void>;
+    save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
     upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
@@ -1052,8 +1052,11 @@ export class DelegateJobs {
   private pending: PendingNotification[] = [];
   /** 已送达但模型还没用 delegate_result 读过的通知（随 jobs.json 持久化，供压缩后提醒） */
   private readonly unread = new Map<string, DelegateNotification>();
-  /** 已确认写进 o.results 的结果：jobs.json 里对应的通知正文只存开头 */
+  /** 全文已随快照落盘的结果：快照里对应的通知正文只存开头 */
   private readonly savedResults = new Set<string>();
+  /** 等下一次快照一起写的结果和交接授权 */
+  private commit: { results: NonNullable<DelegateCommit['results']>; handoff?: DelegateCommit['handoff'] } = { results: [] };
+  private saveFailed = false;
   /** forget() 之后：晚到的后端回调不再发事件 / 写磁盘（免得把删掉的会话目录又建出来） */
   private disposed = false;
   /** 服务正在关闭：此后任何 gen 以错误 / 退出 / 取消收尾都按 silent abort 处理，保留内存与磁盘上的 running 状态 */
@@ -1256,9 +1259,10 @@ export class DelegateJobs {
     return this.pending.some(p => p.n === n);
   }
 
-  /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘 */
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[]): void {
-    const list = Array.isArray(notification) ? notification : [notification];
+  /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
+    const list: readonly DelegateNotification[] = Array.isArray(notification) ? notification : [notification];
+    if (target && list.length) this.commit.handoff = { target, notices: [...list] };
     let changed = false;
     for (const n of list) {
       const idx = this.pending.findIndex((p) => p.n === n || (n.resultId && p.n.resultId === n.resultId));
@@ -1271,7 +1275,7 @@ export class DelegateJobs {
         while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
       }
     }
-    if (changed) this.schedulePersist(true);
+    if (changed || this.commit.handoff) this.schedulePersist(true);
   }
 
   /**
@@ -1586,7 +1590,7 @@ export class DelegateJobs {
     const description = wasFg
       ? `${pj.description ? `${pj.description} ` : ''}(原前台委派，因服务重启中断，tool_use_id: ${pj.toolUseId})`
       : pj.description;
-    const resultId = this.storeResult(resultText);
+    const resultId = this.storeResult(resultText, pj.conversationId);
     this.pending.push({
       fromRestart: true,
       n: {
@@ -1911,16 +1915,31 @@ export class DelegateJobs {
   }
 
   private writePersist(): void {
-    if (!this.o.persist) return;
-    const tasks: Promise<void>[] = [this.o.persist.save(this.snapshotPersisted()).catch(() => {})];
-    if (this.o.persist.upsertIndex) {
+    const { persist } = this.o;
+    if (!persist) return;
+    const commit = this.commit;
+    this.commit = { results: [] };
+    for (const r of commit.results) this.savedResults.add(r.id);
+    while (this.savedResults.size > MAX_JOBS * 4) this.savedResults.delete(this.savedResults.values().next().value!);
+    const save = (async () => persist.save(this.snapshotPersisted(), commit))().then(() => { this.saveFailed = false; }, (e) => {
+      // 没写成的留给下一次快照，通知正文也改回全文
+      for (const r of commit.results) this.savedResults.delete(r.id);
+      this.commit = {
+        results: [...commit.results, ...this.commit.results].slice(-MAX_JOBS),
+        handoff: this.commit.handoff ?? commit.handoff,
+      };
+      if (!this.saveFailed) console.warn('[delegate] 任务落盘失败，下次变更时重试:', e instanceof Error ? e.message : e);
+      this.saveFailed = true;
+    });
+    const tasks: Promise<void>[] = [save];
+    if (persist.upsertIndex) {
       const entries = this.indexSnapshot();
       if (entries.length > 0) {
         const serialized = JSON.stringify(entries);
         if (serialized !== this.lastIndexJson) {
           this.lastIndexJson = serialized;
           tasks.push(
-            this.o.persist.upsertIndex(entries).catch(() => {
+            persist.upsertIndex(entries).catch(() => {
               if (this.lastIndexJson === serialized) this.lastIndexJson = null;
             }),
           );
@@ -2303,7 +2322,8 @@ export class DelegateJobs {
     this.stopJob(job, 'model');
     const foot = handbackFooter(job.conversationId, stats, files);
     const stored = `${full || '(no output)'}${foot ? `\n${foot}` : ''}`;
-    const resultId = this.storeResult(stored);
+    const resultId = this.storeResult(stored, job.conversationId);
+    this.schedulePersist(true);
     return toolText(
       `Stopped delegate ${job.conversationId}.` +
         `\nresult_id: ${resultId}` +
@@ -2345,7 +2365,7 @@ export class DelegateJobs {
   private saveIdRecord(id: string, rec: DelegateIdRecord): void {
     if (this.disposed) return;
     this.cacheId(id, rec);
-    void this.o.ids?.saveId(id, rec);
+    this.o.ids?.saveId(id, rec).catch((e) => console.warn('[delegate] 委派会话落盘失败:', e instanceof Error ? e.message : e));
   }
 
   /** 放进内存缓存；超过上限丢掉最早放进去的（运行中的任务的不丢，丢掉的之后从磁盘重读） */
@@ -2385,8 +2405,10 @@ export class DelegateJobs {
   private async resolveIdRecord(id: string): Promise<DelegateIdRecord | null> {
     const cached = this.idMap.get(id);
     if (cached) return cached;
-    if (DLG_RE.test(id)) {
-      const disk = (await this.o.ids?.readId(id)) ?? null;
+    if (!isValidConvId(id)) return null;
+    if (this.o.ids) {
+      // 旧的裸 UUID 也要能查到归属，否则别的会话凭编号就能续聊
+      const disk = await this.o.ids.readId(id);
       if (disk) {
         // 等磁盘期间可能已经写进了更新的记录
         const fresh = this.idMap.get(id);
@@ -4843,22 +4865,12 @@ export class DelegateJobs {
 
   // ───────────── 等待 / 通知辅助 ─────────────
 
-  private storeResult(text: string): string {
+  /** 结果先进内存，由调用方随后的快照一起落盘 */
+  private storeResult(text: string, conversationId: string): string {
     const resultId = `res_${randomUUID().replace(/-/g, '')}`;
     this.results.set(resultId, text);
     if (this.results.size > MAX_JOBS) this.results.delete(this.results.keys().next().value!);
-    const saving = this.o.results?.saveResult(resultId, text);
-    if (saving) {
-      void saving
-        .then((ok) => {
-          if (ok === false) return;
-          this.savedResults.add(resultId);
-          while (this.savedResults.size > MAX_JOBS * 4) this.savedResults.delete(this.savedResults.values().next().value!);
-          // 待送达通知里有它：重写 jobs.json，正文改存开头
-          if (text.length > PERSIST_RESULT_MAX && this.pending.some((p) => p.n.resultId === resultId)) this.schedulePersist(false);
-        })
-        .catch(() => {});
-    }
+    if (this.o.persist) this.commit.results = [...this.commit.results, { id: resultId, conversationId, text }];
     return resultId;
   }
 
@@ -4871,7 +4883,7 @@ export class DelegateJobs {
     const description = job.wasForeground
       ? `${job.description ? `${job.description} ` : ''}(原前台委派，因服务重启转为后台续跑，tool_use_id: ${job.toolUseId})`
       : job.description;
-    const resultId = this.storeResult(fullResult);
+    const resultId = this.storeResult(fullResult, job.conversationId);
     const n: DelegateNotification = {
       conversationId: job.conversationId,
       toolUseId: job.toolUseId,

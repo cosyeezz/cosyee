@@ -10,6 +10,7 @@ import {
   EngineFault, type AccountGate, type BrowserProfileLookup, type EngineSessionLookup, type NamespaceNetwork,
   type VmHost,
 } from '../engine/contract.js';
+import { RuntimeGate } from '../engine/runtime/gate.js';
 import type { Gateway, GatewayDriver } from './gateway.js';
 import { KiroPool, kiroDirectory, type KiroDriver, type KiroLaunch } from './kiro.js';
 import type { ProxySpec } from './nodes.js';
@@ -195,6 +196,7 @@ describe('TopologyService', () => {
     legacy?: TopologyOptions['legacy'];
     fetch?: typeof fetch;
     push?: TopologyOptions['push'];
+    gate?: AccountGate;
     beforeOpen?: (home: string) => Promise<void>;
   }
 
@@ -213,7 +215,7 @@ describe('TopologyService', () => {
       accounts: async () => accounts,
       sessions: sessionFake.api,
       browsers: browserFake.browsers,
-      gate: gateFake.gate,
+      gate: options.gate ?? gateFake.gate,
       vm: vmFake.vm,
       subscriptionFetch: options.fetch ?? (async () => { throw new Error('不应联网'); }) as unknown as typeof fetch,
       gateways: gatewayFake.driver,
@@ -506,6 +508,50 @@ describe('TopologyService', () => {
     expect(service.bindings.namespaceOf(refOf('kiro-cli', 'a2'))).toBe('ns2');
     offAccount();
     offBrowsers();
+  });
+
+  it('解绑出口等占用会话真正退出后才生效，期间新会话排队，排空失败则绑定不变', async () => {
+    const gate = new RuntimeGate();
+    const { service } = await setup({ accounts: [account('claude', 'a1')], gate });
+    await applyChanges(service, 0, baselineV0);
+    const ref = refOf('claude', 'a1');
+    const member = { kind: 'account', type: 'claude', accountId: 'a1' } as const;
+    await applyChanges(service, 1, [{ op: 'bind', member, namespaceId: 'ns1' }]);
+    const unbind: TopologyChange[] = [{ op: 'bind', member, namespaceId: null }];
+
+    // 停不下来：绑定和版本都保持原样，门闩放开。
+    const leaveBroken = await gate.enter(ref, { label: '卡住的会话', async stop() { throw new Error('stop failed'); } });
+    const failed = await service.preview({ version: 2, changes: unbind });
+    await expect(service.apply({ version: 2, changes: unbind, token: failed.token })).rejects.toThrow();
+    expect(service.bindings.namespaceOf(ref)).toBe('ns1');
+    expect((await service.view()).version).toBe(2);
+    leaveBroken();
+
+    let exit!: () => void;
+    const exited = new Promise<void>(resolve => { exit = resolve; });
+    const stop = vi.fn(() => exited);
+    const leave = await gate.enter(ref, { label: '运行中的会话', sessionId: 's1', stop });
+    const impact = await service.preview({ version: 2, changes: unbind });
+    let applied = false;
+    const applying = service.apply({ version: 2, changes: unbind, token: impact.token }).then(view => { applied = true; return view; });
+    await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+    let seen: string | null | undefined;
+    const entering = gate.enter(ref, { label: '新会话', async stop() {} }).then(done => {
+      seen = service.bindings.namespaceOf(ref);
+      return done;
+    });
+    for (let i = 0; i < 5; i++) await flush();
+    expect(applied).toBe(false);
+    expect(seen).toBeUndefined();
+    expect(service.bindings.namespaceOf(ref)).toBe('ns1');
+
+    exit();
+    leave();
+    expect((await applying).version).toBe(3);
+    const done = await entering;
+    // 排队的会话进来时看到的已经是新绑定，不会用旧出口开工
+    expect(seen).toBeNull();
+    done();
   });
 
   it('Kiro 账号在 Namespace 间迁移：旧实例先停止再移动凭据并清理源目录', async () => {

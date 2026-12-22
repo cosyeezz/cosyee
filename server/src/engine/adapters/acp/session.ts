@@ -9,7 +9,11 @@ import {
   type DriverSession, type DriverStart, type EngineDriver, type NativeSessionRef, type ResolvedResources,
 } from '../../contract.js';
 import { ToolBridge } from './resources.js';
-import { cliError, type Cli, type Family, type Json, type Rpc } from './rpc.js';
+import { bounded, cliError, type Cli, type Family, type Json, type Rpc } from './rpc.js';
+
+export const ACP_PROMPT_MS = 3_600_000;
+// 只有显式排空的等待方沿用 ACP prompt 上限。普通关闭仍走原中断流程。
+const DRAIN_MS = ACP_PROMPT_MS;
 
 export type Turn = Parameters<DriverSession['prompt']>[0];
 export type Emit = (e: DriverEvent) => void;
@@ -42,7 +46,17 @@ export abstract class Session implements DriverSession {
   protected text = '';
   protected resources: ResolvedResources;
   private chunk?: { type: string; text: string; id: string };
+  private opening?: Promise<void>;
   private closing?: Promise<void>;
+  private draining?: { resume: () => void; result: Promise<void> };
+  private terminal?: Extract<DriverEvent, { kind: 'exit' }>['data'];
+  private stopped = false;
+  private waiting?: { error: unknown };
+  private removed = false;
+  private returned = false;
+  private exitSent = false;
+  private reported?: WeakSet<object>;
+  readonly emit: Emit;
   private idle?: () => void;
   protected settled?: Promise<void>;
   private timer?: NodeJS.Timeout;
@@ -51,16 +65,53 @@ export abstract class Session implements DriverSession {
   onClose?: () => void;
   models: EngineModel[] = [];
 
-  constructor(readonly ctx: DriverContext, readonly cli: Cli, readonly spec: DriverStart, readonly emit: Emit, readonly dir: string,
+  constructor(readonly ctx: DriverContext, readonly cli: Cli, readonly spec: DriverStart, emit: Emit, readonly dir: string,
     readonly engineType: Family) {
     this.native = spec.native ?? null;
     this.resources = spec.resources;
     this.model = spec.model ?? '';
     this.effort = spec.effort;
-    this.bridge = new ToolBridge(ctx, spec, emit, dir, engineType);
+    this.emit = event => {
+      try {
+        const result: unknown = emit(event);
+        if (result && typeof result === 'object') void Promise.resolve(result).catch(e => this.report(e, true));
+      } catch (e) { this.report(e, true); }
+    };
+    this.bridge = new ToolBridge(ctx, spec, this.emit, dir, engineType);
   }
 
-  abstract boot(): Promise<void>;
+  report(e: unknown, observer = false) {
+    if (e && typeof e === 'object') {
+      this.reported ??= new WeakSet();
+      if (this.reported.has(e)) return;
+      this.reported.add(e);
+    }
+    try {
+      void Promise.resolve(this.ctx.log('error', observer ? 'CLI 事件监听失败' : 'CLI 收尾失败')).catch(() => {});
+    } catch { /* 日志不可影响调用方和后台收尾 */ }
+  }
+
+  blocks(spec: DriverStart) {
+    if (!this.closed || this.exitSent || spec.account.accountId !== this.spec.account.accountId) return false;
+    if (spec.sessionId === this.spec.sessionId) return true;
+    const next = spec.native?.id ?? (this.engineType === 'pi' ? spec.sessionId + '.jsonl' : undefined);
+    const previous = this.native?.id ?? (this.engineType === 'pi' ? this.spec.sessionId + '.jsonl' : undefined);
+    if (!next || !previous) return false;
+    return this.engineType === 'pi' && this.ctx.platform === 'win32'
+      ? next.toLowerCase() === previous.toLowerCase() : next === previous;
+  }
+
+  async open(compact?: EngineContextUsage) {
+    if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
+    this.opening = this.boot(compact);
+    try {
+      await this.opening;
+      if (this.closed) throw fault('SESSION_CLOSED', '会话已关闭');
+      this.rpc.check();
+    } finally { this.opening = undefined; }
+  }
+
+  abstract boot(compact?: EngineContextUsage): Promise<void>;
   abstract prompt(turn: Turn): Promise<void>;
   abstract interrupt(): Promise<void>;
   abstract inventory(): Promise<DriverInventory>;
@@ -172,9 +223,8 @@ export abstract class Session implements DriverSession {
   }
 
   protected crash(error: EngineError) {
+    if (!this.closed) void this.closeWith('crashed', error).catch(e => this.report(e));
     this.finish('error', error);
-    if (this.closed) return;
-    void this.closeWith('crashed', error).catch(() => this.ctx.log('error', 'CLI 未能正常退出'));
   }
 
   async configure(patch: DriverPatch) {
@@ -208,24 +258,110 @@ export abstract class Session implements DriverSession {
   reply(id: string, value: EngineReply) { return this.bridge.reply(id, value); }
 
   close(o?: { drain?: boolean }): Promise<void> { return this.closeWith('closed', undefined, o?.drain); }
+
   private closeWith(reason: 'closed' | 'crashed', error?: EngineError, drain = false) {
-    return this.closing ??= (async () => {
-      this.closed = true;
-      if (this.turn && drain) await this.settled;
+    if (this.closing) return this.closing;
+    this.closed = true;
+    this.terminal ??= { reason, error };
+    if (drain && this.turn && this.settled) {
+      if (this.draining) return this.draining.result;
+      let resume!: () => void;
+      const gate = Promise.race([this.settled, new Promise<void>(resolve => { resume = resolve; })]);
+      // 到期只结束本次等待。回合自然结束或普通 close 到来时仍由同一条链收尾。
+      const finish = gate.then(() => { this.draining = undefined; return this.close(); });
+      const result = bounded(gate, DRAIN_MS).then(() => finish, e => {
+        void finish.catch(error => this.report(error));
+        throw e;
+      });
+      this.draining = { resume, result };
+      return result;
+    }
+    this.draining?.resume();
+    // 先登记再调用 interrupt/stop。同步回调也可能重入 release。
+    return this.closing = Promise.resolve().then(() => this.closeOnce()).finally(() => { this.closing = undefined; });
+  }
+
+  // 只订阅一次原承诺。声明失败或超时不能当作退出，迟到的确认也不能重发 stop。
+  private defer(until: Promise<unknown>, error: unknown, proceed?: () => boolean): never {
+    this.waiting = { error };
+    const resume = () => {
+      this.waiting = undefined;
+      if (!proceed || proceed()) void this.close().catch(e => this.report(e));
+    };
+    void until.then(() => {
+      if (this.closing) void this.closing.then(resume, resume);
+      else resume();
+    }, () => {});
+    throw error;
+  }
+
+  private async closeOnce() {
+    if (this.waiting) throw this.waiting.error;
+    let failure: { error: unknown } | undefined;
+    if (!this.stopped) {
+      // 启动前半段可能还在写配置或开管道，已经进入 RPC 的握手则由 stop 唤醒。
+      if (this.opening && (!this.rpc || this.rpc.confirmed)) {
+        const ready = this.opening.catch(() => {});
+        try { await bounded(ready); } catch (e) { this.defer(ready, e); }
+      }
       if (this.turn) {
         await this.interrupt().catch(() => {});
         this.interrupted = true;
         this.finish('cancelled');
       }
       try { await this.shutdown(); }
-      finally {
-        clearTimeout(this.timer);
-        await this.bridge.close();
-        await rm(this.dir, { recursive: true, force: true });
+      catch (error) { failure = { error }; }
+      this.stopped = true;
+      clearTimeout(this.timer);
+      if (this.rpc && !this.rpc.confirmed) {
+        this.defer(this.rpc.process.exited, failure?.error ?? fault('TIMEOUT', '未确认 CLI 进程退出'));
       }
-      this.onClose?.();
-      this.emit({ kind: 'exit', data: { reason, error } });
-    })();
+    }
+
+    // 超时只让等待方返回。桥迟拒仍以实际释放为准，删除或归还迟拒只能显式重试。
+    const late: Promise<void>[] = [];
+    let needsRetry = false;
+    const cleanup = async (step: 'bridge' | 'rm' | 'onClose', run: () => Promise<void>) => {
+      let settled = false;
+      const work = Promise.resolve().then(run).finally(() => { settled = true; });
+      try { await bounded(work); }
+      catch (error) {
+        failure ??= { error };
+        if (!settled) late.push(work.catch(e => {
+          if (step !== 'bridge') needsRetry = true;
+          this.report(e);
+        }));
+      }
+    };
+    if (!this.bridge.released) {
+      await cleanup('bridge', () => this.bridge.close());
+      const pending = this.bridge.pending;
+      if (pending) {
+        this.defer(Promise.all([pending, ...late]), failure?.error ?? fault('TIMEOUT', '等待工具进程退出超时'));
+      }
+    }
+    if (!this.removed) {
+      await cleanup('rm', async () => {
+        await rm(this.dir, { recursive: true, force: true });
+        this.removed = true;
+      });
+    }
+    // exit 是进程事实。清理失败仍留在原账号集合，下一次只重试尚未完成的项。
+    if (!this.returned && this.removed && this.bridge.released && !late.length) {
+      await cleanup('onClose', async () => {
+        await this.onClose?.();
+        this.returned = true;
+      });
+    }
+    if (!this.exitSent) {
+      this.exitSent = true;
+      if (this.rpc) this.emit({ kind: 'exit', data: this.terminal! });
+    }
+    if (failure && late.length) {
+      this.defer(Promise.all(late), failure.error,
+        () => !needsRetry && !this.returned && this.removed && this.bridge.released && (!this.rpc || this.rpc.confirmed));
+    }
+    if (failure) throw failure.error;
   }
 }
 
@@ -246,19 +382,20 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
     const bin = await available();
     await mkdir(ctx.workDir, { recursive: true, mode: 0o700 });
     const dir = await mkdtemp(path.join(ctx.workDir, type + '-'));
-    if (disposed) {
+    if (disposed || [...sessions].some(s => s.blocks(spec))) {
       await rm(dir, { recursive: true, force: true });
-      throw fault('ENGINE_UNAVAILABLE', '驱动已释放');
+      if (disposed) throw fault('ENGINE_UNAVAILABLE', '驱动已释放');
+      throw fault('CONFLICT', '原会话仍在关闭');
     }
     const s = make(bin, spec, emit, dir);
     sessions.add(s);
     s.onClose = () => sessions.delete(s);
     try {
-      await s.boot();
-      if (s.native && !spec.ephemeral) emit({ kind: 'native', data: s.native });
+      await s.open();
+      if (s.native && !spec.ephemeral) s.emit({ kind: 'native', data: s.native });
       return s;
     } catch (e) {
-      await s.close();
+      await s.close().catch(error => s.report(error));
       throw cliError(e);
     }
   }
@@ -284,7 +421,14 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
       // 只握手，不发 prompt。清单取扩展或 MCP 的实际返回值。
       const s = await start({ sessionId: randomUUID(), account, cwd: cwd || ctx.workDir, kind: 'chat', ephemeral: true,
         unattended: false, systemPrompt: '', resources }, () => {});
-      try { return await s.inventory(); } finally { await s.close(); }
+      let inventory: DriverInventory;
+      try { inventory = await s.inventory(); }
+      catch (e) {
+        await s.close().catch(error => s.report(error));
+        throw e;
+      }
+      await s.close();
+      return inventory;
     },
     start,
     async release(id) { await Promise.all([...sessions].filter(s => s.spec.account.accountId === id).map(s => s.close())); },

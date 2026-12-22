@@ -14,7 +14,7 @@ import type { GitRunner } from './context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { PiBackend } from './piBackend.js';
-import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './record.js';
+import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './recordFixture.js';
 
 type Json = Record<string, any>;
 
@@ -65,7 +65,8 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     tmps.push(d);
     return d;
   };
-  afterEach(() => {
+  afterEach(async () => {
+    await DelegateRecorder.closeAll();
     for (const fn of cleanups.splice(0)) fn();
     for (const d of tmps.splice(0)) fs.rmSync(d, { recursive: true, force: true });
   });
@@ -356,8 +357,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs1 = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       run: (o) => {
         firstOpts = o;
         o.onSession?.('backend-sid-1', 'default');
@@ -386,8 +386,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs2 = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       resolveResumeCtx: () => makeCtx(),
       onFinish: (n) => notifications.push(n),
       run: async (o) => {
@@ -785,7 +784,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-resume-1';
     const cid = 'dlg_111111111111111111111111';
-    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-s1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 });
+    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-s1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {
@@ -812,8 +811,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       onChange: (list) => snapshots.push(list),
       resolveResumeCtx: async () => {
         await ctxGate;
@@ -853,7 +851,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-resume-queue';
     const cid = 'dlg_222222222222222222222222';
-    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-q1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 });
+    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-q1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {
@@ -881,8 +879,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs = new DelegateJobs({
       git: noGit,
       limiter,
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       resolveResumeCtx: () => makeCtx(),
       run: (o) => {
         runOpts = o;
@@ -917,7 +914,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-resume-restart';
     const cid = 'dlg_333333333333333333333333';
-    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-r2', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 });
+    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-r2', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {
@@ -944,8 +941,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs1 = new DelegateJobs({
       git: noGit,
       limiter: limiter1,
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       resolveResumeCtx: () => makeCtx(),
       run: () => new Promise<BackendResult>(() => {}),
     });
@@ -960,8 +956,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs2 = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       resolveResumeCtx: () => makeCtx(),
       onFinish: (n) => notifications.push(n),
       run: async (o) => {
@@ -988,8 +983,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       onChange: (list) => snapshots.push(list),
       onFinish: vi.fn(),
       run: (o) => {
@@ -1048,9 +1042,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs1 = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      results: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
       onFinish: (n) => finished.push(n),
       run: async () => ({ stopReason: 'end_turn', response: longOutput, sessionId: 'bk-u1', toolCalls: 0 }),
     });
@@ -1075,9 +1067,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs2 = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      results: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
     });
     const noteBefore = jobs2.compactNote();
     expect(noteBefore).toContain(notif.resultId!);
@@ -1101,9 +1091,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const jobs3 = new DelegateJobs({
       git: noGit,
       limiter: new WorkspaceLimiter(),
-      ids: rec,
-      results: rec,
-      persist: { save: (d) => rec.saveJobs(sid, d), load: () => rec.readJobs(sid) },
+      ...rec.ports(sid),
     });
     expect(jobs3.compactNote()).toBeNull();
   });

@@ -11,7 +11,7 @@ import { classifyFailure, parseRateLimitReset } from './delegate/failure.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './delegate/jobs.js';
 import type { MigrateOptions, MigrateResult } from './delegate/migrate/index.js';
 import { QuotaMemory } from './delegate/quota.js';
-import { DelegateRecorder, type DelegateIdRecord } from './delegate/record.js';
+import { DelegateRecorder, type DelegateIdRecord } from './delegate/recordFixture.js';
 import type { RouteDeps } from './delegate/routes.js';
 import { Manager } from './claude/manager.js';
 
@@ -21,7 +21,8 @@ function mkTmp(prefix = 'cosyee-resilience-'): string {
   temps.push(dir);
   return dir;
 }
-afterEach(() => {
+afterEach(async () => {
+  await DelegateRecorder.closeAll();
   while (temps.length) fs.rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
@@ -453,7 +454,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
       agent: 'general-purpose',
       cwd,
       createdAt: 100,
-    });
+    }, sid);
     await rec.saveId(noSessCid, {
       backend: 'claude',
       group: 'claude',
@@ -461,7 +462,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
       agent: 'general-purpose',
       cwd,
       createdAt: 100,
-    });
+    }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {

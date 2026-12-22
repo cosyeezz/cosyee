@@ -20,6 +20,7 @@ import { WorkspaceLimiter } from './delegate/limiter.js';
 import { CosyeeMcp, DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
 import type { DelegateIdRecord } from './delegate/record.js';
+import type { DelegateCommit } from './delegate/store.js';
 
 type Json = Record<string, any>;
 
@@ -1553,8 +1554,9 @@ describe('DelegateJobs', () => {
 
   it('delegate_stop / stopByToolUse / delegate_result 分段与落盘', async () => {
     const disk = new Map<string, string>();
-    const results = { saveResult: async (id: string, t: string) => void disk.set(id, t), readResult: async (id: string) => disk.get(id) ?? null };
-    const s = setup({ results });
+    const results = { readResult: async (id: string) => disk.get(id) ?? null };
+    const persist = { save: async (_: unknown, c: DelegateCommit) => c.results?.forEach(r => disk.set(r.id, r.text)), load: () => null };
+    const s = setup({ results, persist });
     await s.bg();
     const dlgId = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
@@ -1986,13 +1988,15 @@ describe('DelegateJobs', () => {
 
   it('jobs 持久化与重启恢复：running 变 error 并生成中断待送达通知；已完成任务保留在 list 中', async () => {
     let saved: any = null;
+    const resultsMap = new Map<string, string>();
     const persist = {
-      save: async (d: any) => { saved = structuredClone(d); },
+      save: async (d: any, c: DelegateCommit) => {
+        saved = structuredClone(d);
+        c.results?.forEach(r => resultsMap.set(r.id, r.text));
+      },
       load: () => (saved ? structuredClone(saved) : null),
     };
-    const resultsMap = new Map<string, string>();
     const results = {
-      saveResult: async (id: string, t: string) => void resultsMap.set(id, t),
       readResult: async (id: string) => resultsMap.get(id) ?? null,
     };
 

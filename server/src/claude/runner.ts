@@ -1552,7 +1552,7 @@ export class Runner implements MainEngine {
    * 空闲且进程在：只写入，CLI 随后开轮时由「idle 收到轮内容」那条路径开轮；运行中：priority next 并入当前轮，
    * 记入 injected（result 到时算“还有待执行的消息”）；没有进程：像 send 一样拉起进程开轮。
    */
-  inject(text: string, config: SessionConfig): void {
+  inject(text: string, config: SessionConfig, _messageId?: string): void {
     validateConfig(config);
     if (this.proc && !this.alive) throw new Error('claude 进程正在关闭，请稍后重试');
     this.clearIdle();

@@ -425,7 +425,7 @@ export class EngineCore {
     this.deliver(text, { id: uuid, config, steer: false, injected: false, origin, source });
   }
 
-  inject(text: string, config: SessionConfig): void {
+  inject(text: string, config: SessionConfig, _messageId?: string): void {
     validateEngineConfig(this.init.engine, config);
     const id = randomUUID();
     if (this.status === 'idle') {

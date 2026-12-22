@@ -31,13 +31,18 @@ env:
   ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
 
 jobs:
-  publish:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.p.outputs.build }}
+      publish: ${{ steps.p.outputs.publish }}
+      version: ${{ steps.p.outputs.version }}
+      tag: ${{ steps.p.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }   # 要所有标签和历史来比对改动
       - uses: actions/setup-node@v4
-        with: { node-version: '24', cache: npm }
+        with: { node-version: '24' }
       - id: p
         name: 发版计划
         env:
@@ -52,22 +57,49 @@ jobs:
           fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           { echo '## 发版计划'; echo '```'; cat plan.txt; echo "publish=$publish"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - if: steps.p.outputs.build == 'true'
-        run: npm ci
-      - if: steps.p.outputs.build == 'true'
-        run: npm test -w server
+
+  # 安全管道组件只能用 MSVC 编译，先在 Windows 上构建，再交给打包任务
+  secure-pipe:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: node server/scripts/build-acp-pipe.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secure-pipe
+          path: server/src/engine/adapters/acp/secure-pipe.node
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [plan, secure-pipe]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24', cache: npm }
+      - uses: actions/download-artifact@v4
+        with:
+          name: secure-pipe
+          path: server/src/engine/adapters/acp
+      - run: npm ci
+      - run: npm test -w server
       - name: 打包
-        if: steps.p.outputs.build == 'true'
         env:
-          COSYEE_VERSION: ${{ steps.p.outputs.version }}
+          COSYEE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           npm run pack:server
           cat server/dist/cosyee-server/package.json
       - name: 推送 server-dist 分支
-        if: steps.p.outputs.build == 'true' && steps.p.outputs.publish == 'true'
+        if: needs.plan.outputs.publish == 'true'
         working-directory: server/dist/cosyee-server
         env:
-          TAG: ${{ steps.p.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           git init -q -b server-dist
           git config user.name 'github-actions[bot]'
@@ -76,9 +108,9 @@ jobs:
           git commit -q -m "server-dist: $TAG (${GITHUB_SHA::7})"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" server-dist
       - name: 打标签
-        if: steps.p.outputs.build == 'true' && steps.p.outputs.publish == 'true'
+        if: needs.plan.outputs.publish == 'true'
         env:
-          TAG: ${{ steps.p.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

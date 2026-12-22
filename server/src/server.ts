@@ -412,7 +412,9 @@ async function assembleServer(
   const sessions = new Sessions(dots, null, path.join(sessionHome, 'session-scans.json'), {
     titleFile: path.join(sessionHome, 'session-titles.sqlite'),
   });
-  const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
+  const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'), undefined, {
+    forkSrcOf: id => store.state.forks[id]?.src ?? null,
+  });
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
   // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间；跨机会话跳过自动置顶
@@ -3105,6 +3107,7 @@ async function assembleServer(
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }
+      await delegateRecord.close();
       toolResults?.close();
       try { await vmBrowser?.close(); }
       catch (error) { engineFailures.push(error); }

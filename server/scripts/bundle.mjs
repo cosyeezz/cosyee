@@ -58,9 +58,11 @@ await build({
 await packageWindowsNative(out);
 await buildHost(path.join(out, 'engine-host'));
 if (fs.existsSync(securePipe)) fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
-else if (process.platform === 'win32') {
-  // 只有新引擎用到它，缺了会在创建管道时拒绝，不会退回默认权限；旧行为不受影响，所以不拦打包
-  console.warn('缺少 secure-pipe.node：包里的新引擎无法启动外部 MCP 转接和 Windows Job（先在 MSVC 开发者环境运行 server/scripts/build-acp-pipe.cmd <Node SDK 目录>）');
+else {
+  // 缺了它，Windows 上带工具的会话会直接启动失败。发版包跨平台通用，流水线里一律不放行；本地没有 MSVC 时只提醒
+  const missing = '缺少 secure-pipe.node：包里的新引擎在 Windows 上无法启动自带工具、外部 MCP 转接和 Windows Job（先在 Windows 上运行 node server/scripts/build-acp-pipe.mjs）';
+  if (process.env.CI) throw new Error(missing);
+  console.warn(missing);
 }
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
