@@ -215,7 +215,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         if (config.effort && !model.efforts.includes(config.effort)) throw fault('UNSUPPORTED', '思考强度不可用');
       }
       if (before?.native && nativeId(id) !== before.native.id) throw fault('SESSION_NOT_FOUND', '原生记录尚未落盘或已丢失');
-      const legacy = requested ?? (engine === 'pi' && !init.isNew ? id + '.jsonl' : undefined) ?? (engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
+      const legacy = requested ?? (engine === 'pi' && !init.isNew ? id + '.jsonl'
+        : engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
       let adopted;
       if (!before && legacy) {
         const key = engine === 'claude' ? legacy : id;
@@ -226,7 +227,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
           if (!adopted && engine === 'pi') {
             // 旧绑定保留原路径；只有本机注册表和驱动使用账号内的文件名。
             const root = path.join(cosyeeHome(), 'pi-sessions');
-            const native = await importPiFile(root, init.account!.dir!, path.join(root, legacy), {
+            if (init.account?.id !== accountId || !init.account.dir || init.account.dir !== piHomes.get(accountId)) throw conflict();
+            const native = await importPiFile(root, init.account.dir, path.join(root, legacy), {
               cwd, accountId, id: c.nativeId && /^[\w-]+$/.test(c.nativeId) && c.nativeId !== id ? c.nativeId : undefined,
             });
             adopted = { native, accountId, cwd, kind: 'chat' };
@@ -247,7 +249,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });
         if (!session) throw conflict();
         checkRecord(c, session.record);
-        const owner = { session, context: c, unregister, reported: requested ?? (engine === 'pi' && !init.isNew ? session.record.native?.id : undefined) };
+        const owner = { session, context: c, unregister, reported: engine === 'pi' ? legacy : requested };
         report(owner);
         owners.set(id, owner);
         return session;

@@ -89,6 +89,10 @@ export async function importPiFile(root: string, home: string, file: string, exp
   const tmp = dst + '.' + randomUUID();
   try {
     await copyFile(file, tmp);
+    const current = await check(file);
+    if (!current || current.ino !== source.ino || current.mtimeMs !== source.mtimeMs ||
+        current.size !== source.size || (await lstat(tmp)).size !== source.size)
+      throw fault('CONFLICT', '复制期间旧 Pi 会话已变更');
     await verifyPiSource(tmp, expected);
     // 完整副本独占发布。上次发布后若登记失败，只接受内容完全一致的副本。
     try { await link(tmp, dst); }

@@ -4807,11 +4807,14 @@ export class Manager {
       } else {
         const pi = resolvePiInfo();
         if (!pi || !account.dir) throw new EngineUnavailableError('Pi 不可用');
+        const native = binding?.nativeId;
+        const legacyRoot = path.join(cosyeeHome(), 'pi-sessions');
+        const sessionFile = !native || /^[\w-]{1,128}$/.test(native) ? path.join(legacyRoot, id + '.jsonl')
+          : /^[\w-][\w.-]*\.jsonl$/.test(native) ? path.join(legacyRoot, native) : native;
         runner = build(init => createPiEngine(init, {
           onContext: contextReporter(init),
           piPath: pi.cliJs ?? pi.rawPath, accountDir: account.dir!, onNativeId, onUsage,
-          sessionFile: binding?.nativeId && !/^[\w-]{1,128}$/.test(binding.nativeId)
-            ? binding.nativeId : path.join(cosyeeHome(), 'pi-sessions', id + '.jsonl'),
+          sessionFile,
           summaryInstructions: () => '保留当前目标、用户约束、改过的文件、验证结果、未解决的问题与在跑的委派。',
         }));
       }
