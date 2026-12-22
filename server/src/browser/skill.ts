@@ -20,6 +20,7 @@ export const PLUGIN_NAME = 'cosyee';
 export const SKILL_NAME = 'browser';
 
 export interface BrowserPluginOptions {
+  vmMode?: boolean;
   /** 插件目录，如 <数据目录>/claude-plugin */
   pluginDir: string;
   /** 浏览器数据目录（profile、身份列表、UA），如 <数据目录>/browser */
@@ -177,6 +178,7 @@ export const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 const posixPath = (p: string, platform: NodeJS.Platform): string => (platform === 'win32' ? p.replace(/\\/g, '/') : p);
 
 export interface WrapperPaths {
+  vmMode?: boolean;
   /** 实际运行的 agent-browser（没装为 null：脚本提示去面板里安装） */
   bin: string | null;
   dataDir: string;
@@ -404,6 +406,10 @@ _ab --exec "$@"
 
 /** 包装脚本。启动参数必须和 BrowserSession.launchArgs 一致，否则 agent-browser 会重启浏览器、面板断开 */
 export function wrapperScript(p: WrapperPaths): string {
+  if (p.vmMode) {
+    const node = p.envelope?.nodeBin ?? 'node';
+    return `#!/bin/sh\n${p.envelope?.isElectron ? 'export ELECTRON_RUN_AS_NODE=1\n' : ''}exec ${shq(node)} "$0.mjs" "$@"\n`;
+  }
   const apiFileLine = agentApiFileExportLine(p.agentApiFile);
   const abHome = p.agentHome ?? posixPath(os.homedir(), process.platform);
   return `#!/bin/sh
@@ -744,6 +750,7 @@ export function ensureBrowserPlugin(o: BrowserPluginOptions): string {
   const agentHome = posixPath(o.agentHome ?? os.homedir(), platform);
   const envelopeScript = path.join(o.pluginDir, 'bin', 'cosyee-browser-envelope.mjs');
   const paths: WrapperPaths = {
+    ...(o.vmMode && { vmMode: true }),
     bin: bin ? posixPath(bin, platform) : null,
     dataDir: posixPath(o.dataDir, platform),
     skillsDir: posixPath(o.install.skillsDir(), platform),

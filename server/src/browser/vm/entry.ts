@@ -1,0 +1,223 @@
+import type { BrowserTabOwner } from '@cosyee/shared';
+import type WebSocket from 'ws';
+import { EngineFault, type BrowserEgress, type NamespaceNetwork, type SandboxHost, type VmHost } from '../../engine/contract.js';
+import { scheduler } from '../../scheduler/index.js';
+import { HttpError } from '../../workspaces.js';
+import { browserCallerInfo, resolveTransferTarget } from '../caller.js';
+import { BrowserFacade, mapBrowserError } from '../facade.js';
+import { DEFAULT_PROFILE, normalizeUrl, type BrowserManager } from '../manager.js';
+import { VmBrowserManager } from './manager.js';
+import type { BrowserSession } from './session.js';
+
+export interface VmBrowserServices {
+  vm: VmHost;
+  network: NamespaceNetwork;
+  sandbox: SandboxHost;
+  browserEgress: BrowserEgress;
+}
+
+const user: BrowserTabOwner = { kind: 'user', caller: 'main', label: '用户' };
+const unsupported = () => new HttpError(422, '虚拟机浏览器暂不支持此操作。可使用打开网址、切换或关闭标签页、鼠标、键盘、输入文字和截图。');
+const noExit = () => new HttpError(403, '虚拟机浏览器没有可用出口，请先绑定账号网络并检查连接。');
+
+function lookup(caller: unknown): BrowserTabOwner {
+  if (typeof caller !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(caller)) throw new HttpError(400, '浏览器调用方标识无效');
+  const info = browserCallerInfo(caller);
+  if (!info) throw new HttpError(403, '浏览器调用方未登记或已失效');
+  const { kind, label, sessionId } = info;
+  return { caller, kind, label, sessionId };
+}
+
+function asHttp(error: unknown): HttpError {
+  if (error instanceof HttpError) return error;
+  if (error instanceof EngineFault) {
+    if (error.code === 'EGRESS_BLOCKED') return noExit();
+    if (error.code === 'UNSUPPORTED') return unsupported();
+    // 安装错误只转发本地固定文案，不透出命令输出或客体异常。
+    if (/^(Chrome 安装源(配置失败|公钥指纹不匹配)|浏览器运行环境(准备失败|安装失败|安装后校验失败|版本标记写入失败)|无法识别虚拟机发行版)$/.test(error.message)) {
+      return new HttpError(503, `${error.message}，请检查虚拟机网络和磁盘空间后重试。`);
+    }
+  }
+  const mapped = mapBrowserError(error);
+  return new HttpError(mapped.status, mapped.message);
+}
+
+type Body = Record<string, unknown>;
+type Watcher = Awaited<ReturnType<BrowserFacade['watch']>>;
+
+/** 仅在虚拟机模式构造。未注入拓扑时允许服务启动，但不能调用本机浏览器。 */
+export class VmBrowserEntry {
+  readonly facade?: BrowserFacade;
+  private readonly manager?: VmBrowserManager;
+  private readonly viewing = new Map<string, string>();
+  private readonly streams = new Set<{ id: string; refresh(): void; fail(): void }>();
+
+  constructor(private readonly local: BrowserManager, services?: VmBrowserServices) {
+    if (!services) return;
+    const { vm, network, sandbox, browserEgress: egress } = services;
+    if (!network.attachBrowser || !sandbox.openBrowser || !egress) return;
+    const manager = this.manager = new VmBrowserManager({ vm, egress,
+      network: { ensure: network.ensure.bind(network), state: network.state.bind(network), onState: network.onState.bind(network),
+        attachBrowser: network.attachBrowser.bind(network) },
+      sandbox: { open: sandbox.open.bind(sandbox), openBrowser: sandbox.openBrowser.bind(sandbox) },
+      profiles: () => local.status().profiles.map(p => ({ profileId: p.id, label: p.name })),
+      authorize: actor => {
+        try {
+          const current = lookup(actor.caller);
+          return current.kind === actor.kind && current.sessionId === actor.sessionId;
+        } catch { return false; }
+      },
+      scheduleIdle(id, close) {
+        const job = `browser.idle:${id}`;
+        scheduler.upsertKeyed({ id: 'browser.idle', owner: `browser:${id}`, group: 'browser', title: '关闭空闲浏览器',
+          lane: 'process', cost: 'medium', schedule: { kind: 'once', at: Date.now() + 3600000 },
+          run: async () => { scheduler.unregister(job); await close(); } }, id);
+        return () => scheduler.unregister(job);
+      },
+      onFailure: id => { for (const stream of this.streams) if (stream.id === id) stream.fail(); },
+    });
+    this.facade = new BrowserFacade({ local, vm: manager, egress, requireVm: true });
+    this.facade.onChange(() => {
+      for (const id of this.viewing.keys()) if (!manager.current(id)) this.viewing.delete(id);
+      for (const stream of this.streams) stream.refresh();
+    });
+  }
+
+  release(caller: string): void {
+    for (const kind of ['session', 'delegate'] as const) this.facade?.release({ caller, kind, label: '' });
+  }
+
+  async close(): Promise<void> {
+    this.facade?.dispose();
+    await this.manager?.dispose();
+  }
+
+  private async open(id: string, actor: BrowserTabOwner): Promise<BrowserSession> {
+    if (!this.facade) throw noExit();
+    const opened = await this.facade.open(id, actor);
+    if (opened.backend !== 'vm') throw noExit();
+    return opened.session;
+  }
+
+  private select(id: string, target: string): void {
+    this.viewing.set(id, target);
+    for (const stream of this.streams) if (stream.id === id) stream.refresh();
+  }
+
+  private target(id: string, s: BrowserSession, actor: BrowserTabOwner): string | undefined {
+    const tabs = s.list(actor).tabs;
+    return tabs.find(t => t.targetId === this.viewing.get(id))?.targetId ?? tabs[0]?.targetId;
+  }
+
+  async request(method: string, path: string, body: Body, agent: boolean): Promise<unknown> {
+    try {
+      if (method === 'GET' && path === '/api/browser') {
+        const status = this.local.status();
+        return { ...status, installed: true, headless: true, profiles: status.profiles.map(p => {
+          const running = !!this.manager?.current(p.id);
+          return { ...p, running, display: running ? 'hidden' : 'closed' };
+        }) };
+      }
+      if (method === 'GET' && path === '/api/browser/profile-tabs') {
+        return { profiles: this.local.allTabs().map(p => {
+          const s = this.manager?.current(p.id);
+          return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)).tabs ?? [] };
+        }) };
+      }
+      if (method !== 'POST') throw unsupported();
+      const stop = /^\/api\/browser\/profiles\/([^/]+)\/stop$/.exec(path);
+      if (stop) {
+        await this.facade?.stop(decodeURIComponent(stop[1]));
+        return { ok: true };
+      }
+      const isAgent = path === '/api/browser/agent/vm';
+      if (agent !== isAgent) throw new HttpError(403, '请使用对应的浏览器入口');
+      if (!isAgent && !['/api/browser/tab', '/api/browser/open', '/api/browser/control'].includes(path)) throw unsupported();
+      const actor = agent ? lookup(body.caller) : user;
+      if (agent && actor.kind === 'user') throw new HttpError(403, '代理不能以用户身份操作浏览器');
+      const id = String(body.profile ?? DEFAULT_PROFILE);
+      const action = isAgent || path === '/api/browser/tab' ? body.action : path.slice('/api/browser/'.length);
+      if (!['open', 'new', 'switch', 'close', 'control', 'give', 'input', 'screenshot', 'list'].includes(String(action))) throw unsupported();
+      const url = action === 'open' || (action === 'new' && body.url) ? normalizeUrl(typeof body.url === 'string' ? body.url : '') : undefined;
+      const s = await this.open(id, actor);
+      let target = typeof body.targetId === 'string' && body.targetId || this.target(id, s, actor);
+      if (action === 'list') return s.list(actor, target);
+      if (action === 'new' || (action === 'open' && !target)) target = await s.create(actor);
+      if (!target || !s.list(actor).tabs.some(t => t.targetId === target)) throw new HttpError(404, '没有可操作的标签页，请先打开网址');
+      switch (action) {
+        case 'open': case 'new': case 'switch':
+          this.select(id, target);
+          if (url) await s.operate(actor, target, { type: 'navigate', url });
+          return { targetId: target, url, title: '' };
+        case 'close': await s.operate(actor, target, { type: 'close' }); break;
+        case 'input': {
+          const input = body.input as Parameters<BrowserSession['operate']>[2];
+          if (!input || !['input_mouse', 'input_keyboard', 'input_text'].includes(input.type)) throw unsupported();
+          await s.operate(actor, target, input); break;
+        }
+        case 'screenshot': return s.screenshot(actor, target);
+        case 'control':
+          if (body.owner !== 'ai' && body.owner !== 'user') throw new HttpError(400, '操作权无效');
+          await s.control(actor, target, body.owner); break;
+        case 'give': {
+          const to = lookup(resolveTransferTarget(String(body.to ?? ''), actor.caller));
+          await s.give(actor, target, to);
+          return { targetId: target, to };
+        }
+        default: throw unsupported();
+      }
+      return { ok: true };
+    } catch (error) { throw asHttp(error); }
+  }
+
+  async attach(ws: WebSocket, id: string, view: 'state' | 'full'): Promise<void> {
+    let watcher: Watcher | undefined;
+    let visible = false, closed = false, generation = 0;
+    let watching: string | undefined;
+    const send = (msg: unknown) => { if (!closed && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
+    const error = (message: string) => send({ type: 'cosyee_error', message });
+    const close = () => {
+      closed = true;
+      generation++;
+      this.streams.delete(stream);
+      watcher?.close();
+    };
+    const stream = { id, fail: () => {
+      error('虚拟机浏览器已退出或网络已断开，请重新打开。');
+      close(); ws.close();
+    }, refresh: () => {
+      if (closed) return;
+      const s = this.manager?.current(id);
+      let next: string | undefined;
+      try { next = s && this.target(id, s, user); } catch { return; }
+      if (next === watching) return;
+      watching = next;
+      const version = ++generation;
+      watcher?.close(); watcher = undefined;
+      if (!next) { send({ type: 'cosyee_tabs', tabs: [], viewing: null }); return; }
+      void this.facade!.watch(id, user, next, msg => { if (generation === version) send(msg); }).then(async w => {
+        if (generation !== version) { w.close(); return; }
+        watcher = w;
+        if (visible) await w.receive({ type: 'cast_visible', visible });
+      }).catch(e => { if (generation === version) error(asHttp(e).message); });
+    } };
+    ws.once('close', close); ws.once('error', close);
+    ws.on('message', async data => {
+      if (closed || view === 'state') return;
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'cast_visible') visible = msg.visible === true;
+        else if (!['ack', 'input_mouse', 'input_keyboard', 'input_text'].includes(msg.type)) throw unsupported();
+        await watcher?.receive(msg);
+      } catch (e) { error(asHttp(e).message); }
+    });
+    try {
+      if (view === 'full') {
+        if (!this.manager?.current(id)) send({ type: 'cosyee_state', display: 'closed', progress: '正在准备虚拟机浏览器，首次安装可能需要几分钟。' });
+        const s = await this.open(id, user);
+        if (!closed && !s.count) await s.create(user);
+      }
+      if (!closed) { this.streams.add(stream); stream.refresh(); }
+    } catch (e) { error(asHttp(e).message); close(); ws.close(); }
+  }
+}

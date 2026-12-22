@@ -107,6 +107,12 @@ export class VmBrowserManager implements BrowserProfileLookup {
     ];
   }
 
+  /** 只查看已运行的身份，不因状态查询而启动浏览器。 */
+  current(id: string): BrowserSession | undefined {
+    const instance = this.running.get(id);
+    return instance?.session && this.ready(id, instance) ? instance.session : undefined;
+  }
+
   async list() {
     return this.options.profiles().map(({ profileId, label }) => ({
       profileId, label, tabs: this.running.get(profileId)?.session?.count ?? 0,

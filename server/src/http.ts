@@ -187,6 +187,7 @@ export interface HttpDeps {
   components?: ComponentUpdater;
   /** 内置浏览器（agent-browser）；不传则 /api/browser 接口返回 404（旧测试） */
   browser?: BrowserManager;
+  vmBrowser?: import('./browser/vm/entry.js').VmBrowserEntry;
   /** 内置浏览器登录态保持与自动续期；不传则 /api/browser/keep-login 接口返回 404 */
   keepLogin?: KeepLoginService;
   /** Kiro 账号与 kiro.rs 引擎 / 代理；不传则 /api/kiro 接口返回 404（旧测试） */
@@ -1756,6 +1757,14 @@ export function createHandler(deps: HttpDeps) {
       if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 10000 || y > 10000) throw new HttpError(400, '坐标不合法');
       return { x, y };
     };
+    // 身份名称、创建和移交目标沿用原目录，其余操作必须经虚拟机入口（包括不支持的功能）。
+    if (deps.vmBrowser && !(method === 'POST' && (p === '/api/browser/profiles' || /^\/api\/browser\/profiles\/[^/]+\/rename$/.test(p))) &&
+        !(method === 'GET' && p === '/api/browser/targets')) {
+      if (p === '/api/browser/profile-tabs') assertVaultUnlocked(req, deps.vault);
+      const agent = (req as IncomingMessage & { authKind?: string }).authKind === 'agent';
+      const body = method === 'POST' && p !== '/api/browser/file' ? await readJson(req, BODY_LIMIT, true) : {};
+      return sendJson(res, 200, await deps.vmBrowser.request(method, p, body, agent));
+    }
     if (method === 'GET' && p === '/api/browser') return sendJson(res, 200, browser.status());
     if (method === 'GET' && p === '/api/browser/profile-tabs') {
       assertVaultUnlocked(req, deps.vault);

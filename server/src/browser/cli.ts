@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 ${agentApiCliHelperSource(paths.agentApiFile)}
-const { bin, dataDir, skillsDir, agentHome, envelope } = ${JSON.stringify(paths)};
+const { bin, dataDir, skillsDir, agentHome, envelope, vmMode } = ${JSON.stringify(paths)};
 const focus = ${JSON.stringify({ fill, type })};
 const env = process.env;
 const argv = process.argv.slice(2);
@@ -68,7 +68,7 @@ async function api(route, query, body) {
     method: body ? 'POST' : 'GET',
     headers: { 'x-cosyee-agent-token': token, ...(body && { 'content-type': 'application/json' }) },
     body: body && JSON.stringify(body),
-    signal: AbortSignal.timeout(hint ? 400 : 60000),
+    signal: AbortSignal.timeout(hint ? 400 : route === 'vm' ? 1500000 : 60000),
   });
   let response, text;
   try {
@@ -89,6 +89,10 @@ async function api(route, query, body) {
     if (hint) return;
     if (route === 'cdp') fail('连接本机服务失败，拿不到内置浏览器的调试地址。', 5);
     fail(e.message, 7);
+  }
+  if (route === 'vm') {
+    if (!response.ok) fail(text, 22);
+    return JSON.parse(text);
   }
   if (route === 'handoff') {
     if (response.status === 409) fail(text, 7);
@@ -258,9 +262,34 @@ function input(args, ab) {
   return 0;
 }
 
+async function vmCommand(profile, [cmd, sub, arg, extra]) {
+  if (!caller || caller !== env.COSYEE_BROWSER_CALLER) fail('虚拟机浏览器需要有效的会话标识');
+  const send = (action, fields) => api('vm', null, { profile, caller, action, ...fields });
+  let result;
+  if (cmd === 'open' && sub) result = await send('open', { url: sub });
+  else if (cmd === 'tabs' && sub === 'list') result = await send('list');
+  else if (cmd === 'tabs' && sub === 'give') result = await send('give', { targetId: arg, to: extra });
+  else if (cmd === 'tab' && sub === 'new') result = await send('new', { url: arg });
+  else if (cmd === 'tab' && sub === 'close') result = await send('close', { targetId: arg });
+  else if (cmd === 'tab' && sub) result = await send('switch', { targetId: sub });
+  else if (cmd === 'click' && sub && arg) {
+    for (const eventType of ['mousePressed', 'mouseReleased']) {
+      result = await send('input', { targetId: result?.targetId, input: { type: 'input_mouse', button: 'left', eventType,
+        clickCount: 1, x: Number(sub), y: Number(arg) } });
+    }
+  } else if (cmd === 'keyboard' && sub === 'inserttext' && arg) {
+    result = await send('input', { input: { type: 'input_text', text: arg } });
+  } else if (cmd === 'screenshot' && sub) {
+    const frame = await send('screenshot');
+    fs.writeFileSync(sub, Buffer.from(frame.data, 'base64'), { flag: 'wx' });
+    result = { path: sub };
+  } else fail('虚拟机浏览器仅支持 open <网址>、tabs list、tabs give <页签> <目标>、tab new [网址]、tab <页签>、tab close [页签]、click <x> <y>、keyboard inserttext <文字>、screenshot <新文件.jpg>');
+  console.log(JSON.stringify(result));
+}
+
 async function main() {
   try {
-    fs.accessSync(bin, fs.constants.X_OK);
+    if (!vmMode) fs.accessSync(bin, fs.constants.X_OK);
   } catch {
     fail('内置浏览器还没有安装：请用户在浏览器面板（Mac ⇧⌘P / Windows Ctrl+Shift+P）里点「安装」。', 3);
   }
@@ -275,6 +304,7 @@ async function main() {
   } else if (args[0]?.startsWith('--profile=')) profile = args.shift().slice(10);
   const [cmd, sub, platform, ...rest] = args;
   withEnvelope(cmd);
+  if (vmMode && cmd !== 'profiles') return vmCommand(profile, args);
   const profiles = path.join(dataDir, 'profiles.json');
   const home = agentHome || os.homedir();
   const execute = (params, opts) => run(bin, params, { env: { ...env, HOME: home, USERPROFILE: home }, ...opts });

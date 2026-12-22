@@ -67,6 +67,7 @@ import { createLoginStore } from './vault/loginStore.js';
 import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
+import { VmBrowserEntry, type VmBrowserServices } from './browser/vm/entry.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
@@ -314,6 +315,7 @@ function findWebDist(): string | null {
 export interface StartOptions {
   /** 仅测试时缩短 WebSocket 心跳间隔 */
   heartbeatMs?: number;
+  vmBrowser?: VmBrowserServices;
 }
 
 const HEARTBEAT_MS = 30_000;
@@ -869,6 +871,7 @@ async function assembleServer(
   transfer.start();
   // 只有纳入成长（growth/config.json）且开关开启的 skill 才有页脚，内容按其上报点声明渲染
   const evolveFooterFor = (fullSkill: string): string | undefined => evolve.growthFooter(`skill:${fullSkill}`);
+  const vmMode = !!opts.vmBrowser || process.env.COSYEE_ENGINE_V2?.startsWith('wsl2:') === true;
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
   const officesRoot = () => path.join(dataHome(), 'offices');
   const toolkitRoot = () => path.join(dataHome(), 'toolkit');
@@ -907,6 +910,7 @@ async function assembleServer(
           pluginDir,
           dataDir: path.join(dataHome(), 'browser'),
           install: browserInstall,
+          vmMode,
           evolveFooter: evolveFooterFor('cosyee:browser'),
         }),
       );
@@ -2385,6 +2389,7 @@ async function assembleServer(
 
   // COSYEE_BROWSER_NAMESPACE：只给测试用（另起一个服务时用另一套 agent-browser 后台进程，不碰正在用的浏览器）
   const browser = new BrowserManager({
+    profilesOnly: vmMode,
     onLoginTabs: (profile, tabs) => keepLogin.observeTabs(profile, tabs),
     cards: manager.browserCards,
     currentTurnUserId: id => manager.currentTurnUserId(id),
@@ -2400,9 +2405,10 @@ async function assembleServer(
       keepLogin.removeProfile(profileId);
     },
   });
+  const vmBrowser = vmMode ? new VmBrowserEntry(browser, opts.vmBrowser) : undefined;
   proxy.monitor.chromePids = () => browser.status().profiles.filter(p => p.running)
     .map(p => browser.session(p.id).chrome.processPid()).filter((pid): pid is number => !!pid);
-  setBrowserCallerReleaser((caller) => browser.releaseCaller(caller));
+  setBrowserCallerReleaser(caller => vmBrowser ? vmBrowser.release(caller) : browser.releaseCaller(caller));
   setBrowserSessionLookup({
     titleOf: (id) => sessions.cachedTitle(id),
     sessionIds: () => sessions.cachedIds(),
@@ -2508,7 +2514,8 @@ async function assembleServer(
   const ctx7Login = createCtx7PartLogin({
     toolkit: toolkitPackManager,
     root: toolkitRoot,
-    openUrl: (url) => browser.session().newTab(url),
+    openUrl: (url) => vmBrowser ? vmBrowser.request('POST', '/api/browser/tab', { action: 'new', url }, false)
+      .then(result => (result as { targetId: string }).targetId) : browser.session().newTab(url),
   });
 
   // 本机组件版本与自动更新。服务端自己：源码运行（没有打包注入的版本）或桌面版（带访问令牌）只显示不更新
@@ -2711,6 +2718,7 @@ async function assembleServer(
     piAccounts,
     components,
     browser,
+    vmBrowser,
     keepLogin,
     kiro,
     codebuddyGateway: () => codebuddyGateway,
@@ -2821,7 +2829,7 @@ async function assembleServer(
       socket.destroy();
     };
     try {
-      if (browser.handleRelayUpgrade(req, socket, head)) return;
+      if (!vmBrowser && browser.handleRelayUpgrade(req, socket, head)) return;
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       if (opts.authToken && !requestAuthorized(req.headers, actualPort, opts.authToken)) return reject(403, 'Forbidden');
       if (
@@ -2866,7 +2874,8 @@ async function assembleServer(
         browserWss.handleUpgrade(req, socket, head, (ws) => {
           alive.set(ws, true);
           ws.on('pong', () => alive.set(ws, true));
-          void browser.attach(ws, url.searchParams.get('profile'), view, sessionId);
+          if (vmBrowser) void vmBrowser.attach(ws, url.searchParams.get('profile') || 'default', view);
+          else void browser.attach(ws, url.searchParams.get('profile'), view, sessionId);
         });
         return;
       }
@@ -3021,7 +3030,7 @@ async function assembleServer(
     pricing.start?.();
     components.start();
     vaultSnapshots.start();
-    keepLogin.start();
+    if (!vmBrowser) keepLogin.start();
     void migrateLegacyKeepLogin();
     for (const profile of browser.allTabs()) keepLogin.observeTabs(profile.id, profile.tabs);
     if (opts.prefetchSpeech) {
@@ -3065,6 +3074,8 @@ async function assembleServer(
       if (stopUsage) await stopUsage();
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
+      catch (error) { engineFailures.push(error); }
+      try { await vmBrowser?.close(); }
       catch (error) { engineFailures.push(error); }
       capabilities.close();
       vaultSnapshots.stop();
