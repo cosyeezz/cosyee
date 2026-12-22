@@ -186,6 +186,47 @@ describe('Manager 的委派任务表', () => {
     expect(rec.readJobs(SID)?.pendingNotifications).toEqual([]);
   });
 
+  it('notifyDelegate：引擎受理后才确认；等待期间不重复投同一条，拒绝时保留，会话删除后不再写任务表', async () => {
+    const rec = new DelegateRecorder(dir);
+    const m = new Manager({ delegateRecord: rec } as never) as any;
+    m.cwdOf.set(SID, dir);
+    const calls: { id?: string; resolve(): void; reject(e: Error): void }[] = [];
+    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, accountId: null,
+      inject: (_t: string, _c: unknown, id?: string) => new Promise<void>((resolve, reject) => calls.push({ id, resolve, reject })) });
+    const jobs = m.jobsFor(SID) as DelegateJobs;
+    const add = (c: string) => {
+      const n = { conversationId: `dlg_${c.repeat(24)}`, toolUseId: `toolu_${c}`, status: 'done' as const, description: 'task', resultId: `res_${c.repeat(32)}`, result: 'ok' };
+      (jobs as any).pending.push({ n, fromRestart: false });
+      return n;
+    };
+
+    const a = add('a');
+    const first = m.notifyDelegate(SID, a);
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0]!.id).toBe(a.resultId);
+    await m.notifyDelegate(SID, a);
+    expect(calls).toHaveLength(1);
+    expect(jobs.pendingNotifications()).toHaveLength(1);
+    calls[0]!.reject(new Error('引擎拒绝'));
+    await first;
+    expect(jobs.pendingNotifications()).toHaveLength(1);
+
+    const again = m.notifyDelegate(SID, a);
+    await expect.poll(() => calls.length).toBe(2);
+    expect(calls[1]!.id).toBe(a.resultId);
+    calls[1]!.resolve();
+    await again;
+    expect(jobs.pendingNotifications()).toHaveLength(0);
+
+    const b = add('b');
+    const last = m.notifyDelegate(SID, b);
+    await expect.poll(() => calls.length).toBe(3);
+    m.delegateJobs.delete(SID);
+    calls[2]!.resolve();
+    await last;
+    expect(jobs.pendingNotifications()).toHaveLength(1);
+  });
+
   it('notifyDelegate：缺 cwd 时通过 sessions.findCwd 补查，仍找不到时保留 pending 不丢弃', async () => {
     const rec = new DelegateRecorder(dir);
     let foundCwd: string | null = null;

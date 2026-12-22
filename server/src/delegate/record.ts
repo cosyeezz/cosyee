@@ -637,7 +637,10 @@ export class DelegateRecorder {
 
   /** 任务快照连同本次的结果、交接授权在一个事务里写入 */
   async saveJobs(sessionId: string, data: PersistedJobs, commit?: DelegateCommit): Promise<void> {
-    if (isSafeId(sessionId)) this.store.transaction(() => this.store.save(sessionId, data, commit));
+    if (!isSafeId(sessionId)) return;
+    // 写过之后就不再导入旧任务，所以先把旧归属导进来
+    if (!this.store.loaded(sessionId)) this.readJobs(sessionId);
+    this.store.transaction(() => this.store.save(sessionId, data, commit));
   }
 
   private async readIndexFile(file: string): Promise<DelegateIndexEntry[] | null> {
