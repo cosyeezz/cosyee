@@ -2,12 +2,13 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import type { DriverProcess } from '../contract.js';
 import { createWindowsSpawn } from './windowsProcess.js';
@@ -368,18 +369,26 @@ if (role === 'fast') {
   });
 
   it('宿主直接退出后 Job 最后一个句柄关闭，连同 detached 孙进程一起回收', async () => {
-    const { buildSync }: typeof import('esbuild') = createRequire(import.meta.url)('esbuild');
+    const { build }: typeof import('esbuild') = createRequire(import.meta.url)('esbuild');
     const loader = new URL('./windowsNative.ts', import.meta.url);
-    const bundled = buildSync({
+    const bundled = (await build({
       stdin: {
         contents: `export { createWindowsSpawn } from './windowsProcess.ts';
                    export { loadWindowsNative } from './windowsNative.ts';`,
         resolveDir: path.dirname(fileURLToPath(loader)),
       },
-      // node -e 没有源码文件地址，保留 W1 自身的 URL，让宿主独立定位并校验同一份原生文件。
-      define: { 'import.meta.url': JSON.stringify(loader.href) },
+      // node -e 没有源码文件地址，按模块各自的 URL 替换，让每个原生组件从自己的目录加载并校验。
+      plugins: [{
+        name: 'module-url',
+        setup(build) {
+          build.onLoad({ filter: /\.ts$/ }, async ({ path: file }) => ({
+            contents: (await readFile(file, 'utf8')).replaceAll('import.meta.url', JSON.stringify(pathToFileURL(file).href)),
+            loader: 'ts',
+          }));
+        },
+      }],
       platform: 'node', format: 'cjs', bundle: true, write: false, minify: true,
-    }).outputFiles[0].text;
+    })).outputFiles[0].text;
     const code = bundled + '\n' + String.raw`
 const [file, token] = process.argv.slice(1);
 if (token !== process.env.W2_TAG) process.exit(94);
@@ -387,7 +396,13 @@ const proc = module.exports.createWindowsSpawn(module.exports.loadWindowsNative(
 proc.child.stdout.pipe(process.stdout);
 setTimeout(() => process.exit(95), 12000);
 `;
-    const host = spawn(process.execPath, ['-e', code, script, tag], {
+    const argv = ['-e', code, script, tag];
+    // libuv 默认参数转义：引号前和末尾的反斜杠加倍；Windows 上限含终止符。
+    const command = [process.execPath, ...argv].map(arg => /[ \t"]/.test(arg)
+      ? `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&')}"` : arg).join(' ');
+    console.log('Windows Job node -e UTF-16 units including NUL:', command.length + 1);
+    expect(command.length + 1).toBeLessThanOrEqual(32767);
+    const host = spawn(process.execPath, argv, {
       cwd, env, windowsHide: true, stdio: 'pipe',
     });
     const exit = once(host, 'exit');

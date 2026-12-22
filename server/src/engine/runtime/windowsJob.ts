@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createChildPipe } from '../adapters/acp/privateListener.js';
 import { Socket } from 'node:net';
 import { fault } from '../contract.js';
 import type { WindowsCommand } from './windowsCommand.js';
@@ -50,7 +51,7 @@ export function windowsApi(native: unknown) {
     update: lib.func('int UpdateProcThreadAttribute(void *, int, size_t, void *, size_t, void *, void *)'),
     dispose: lib.func('void DeleteProcThreadAttributeList(void *)'),
     create: lib.func('int CreateProcessW(str16, void *, void *, void *, int, uint32, void *, str16, void *, void *)'),
-    pipe: lib.func('intptr_t CreateNamedPipeW(str16, uint32, int, int, int, int, int, void *)'),
+    pipe: createChildPipe,
     client: lib.func('int GetNamedPipeClientProcessId(intptr_t, void *)'),
     flags: lib.func('int GetHandleInformation(intptr_t, void *)'),
     member: lib.func('int IsProcessInJob(intptr_t, intptr_t, void *)'),
@@ -85,12 +86,8 @@ function check(ok: unknown, operation: string): asserts ok {
 
 function pipe(api: Api, ends: number[], streams: Socket[]) {
   const name = '\\\\.\\pipe\\cosyee-' + randomUUID();
-  const security = Buffer.alloc(24);
-  security.writeUInt32LE(security.length);
-  security.writeInt32LE(1, 16); // SECURITY_ATTRIBUTES.bInheritHandle
-  // 双工、首实例、拒绝远程、最多一个连接。子进程拿同步端，宿主端走 libuv 的重叠 I/O。
-  const handle = api.pipe(name, 0x80003, 8, 1, 65536, 65536, 0, security);
-  check(handle !== -1, 'CreateNamedPipeW');
+  // Only the child end is inheritable. Native creation verifies the user-only DACL.
+  const handle = api.pipe(name);
   ends.push(handle);
   const socket = new Socket();
   streams.push(socket);

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createServer, type Socket } from 'node:net';
+import type { Socket } from 'node:net';
+import { PrivateListener } from './privateListener.js';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import type { McpServerSpec } from '@cosyee/shared';
@@ -39,7 +40,7 @@ function lines(filter: (msg: Json) => boolean) {
 export class StdioRelay {
   private socket?: Socket;
   private proc?: DriverProcess;
-  private server = createServer((client) => this.accept(client));
+  private server = new PrivateListener((client) => this.accept(client));
   private readonly pipe: string;
   private tools: DriverInventory['tools'] = [];
   private state: DriverInventory['mcp'][number]['state'] = 'unknown';
@@ -53,10 +54,7 @@ export class StdioRelay {
   }
 
   async listen(file: string): Promise<McpServerSpec> {
-    await new Promise<void>((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(this.pipe, resolve);
-    });
+    await this.server.listen(this.pipe);
     return { name: this.spec.name, transport: 'stdio', command: process.execPath, args: [file, this.pipe] };
   }
 
