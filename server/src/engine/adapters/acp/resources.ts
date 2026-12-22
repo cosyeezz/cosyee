@@ -79,6 +79,8 @@ export class ToolBridge {
   planning = false;
   seen?: (tools: string[], active: string[]) => void;
   gate?: (name: string, input: Json) => boolean;
+  /** 工具结果交给模型前换成截短版；null 表示用原结果 */
+  shape?: (output: Json, signal: AbortSignal) => Promise<string | null>;
 
   constructor(private ctx: DriverContext, private s: DriverStart, private emit: Emit, dir: string, private engine: string) {
     this.current = s.resources;
@@ -88,7 +90,7 @@ export class ToolBridge {
     this.service = createCosyeeMcp({ callTool: (call, o) => this.invoke(call, o!.signal!) }, s.sessionId, this.tools);
   }
 
-  private permitted(name: string) {
+  permitted(name: string) {
     const t = this.current.cosyeeTools.find(t => t.name === name);
     if (!t) return false;
     return policyAllowed(this.engine, this.policy, 'mcp__cosyee__' + name, t.category);
@@ -190,6 +192,7 @@ export class ToolBridge {
     switch (method) {
       case 'ready': this.seen?.(params.tools, params.activeTools ?? params.tools); return reply({});
       case 'activeTools': this.seen?.(params.names, params.names); return reply({});
+      case 'toolResult': return reply(await this.shape?.(params, AbortSignal.any([signal, this.turn.signal])) ?? null);
       case 'gate': return reply(this.gate?.(params.toolName, params.input) ? null : '工具已禁用');
     }
     const response = await this.service.handle(m, { turnId: this.turnId,

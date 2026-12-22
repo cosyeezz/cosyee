@@ -2,8 +2,9 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { codexAccountEnv } from '../../accounts/codex-env.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
-import { resolveCodexInfo } from '../../delegate/codex.js';
+import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
@@ -56,7 +57,8 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
   return { ...adapter, async createDriver(ctx) {
     const command = type === 'claude' ? resolveClaude() : resolveCodexInfo()?.execPath;
     if (!command) throw fault('ENGINE_UNAVAILABLE', '找不到本机引擎');
-    const driver = await adapter.createDriver({ ...ctx, cli: { command } });
+    const version = type === 'codex' ? await readCodexVersion(command, codexAccountEnv(null)) : undefined;
+    const driver = await adapter.createDriver({ ...ctx, cli: { command, ...(version && { version }) } });
     if (o.models) driver.models = a => o.models!(type, a.accountId);
     return driver;
   } };

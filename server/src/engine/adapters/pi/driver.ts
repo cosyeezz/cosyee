@@ -16,6 +16,7 @@ import {
   PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
   type PiCapabilityMap,
 } from '../../../delegate/piLevels.js';
+import { shorten } from '../../shared/toolOutput.js';
 import { extension } from './extension.js';
 import { native, piToolShape } from './tools.js';
 
@@ -71,6 +72,8 @@ class PiSession extends Session {
   private file = '';
   private seen?: DriverInventory;
   private streamed = new Set<number>();
+  /** 已换成截短版的工具结果原文，界面仍显示它 */
+  private originals = new Map<string, string>();
   private error?: EngineError;
   private stopReason = 'stop';
   private trigger?: 'manual' | 'auto';
@@ -143,6 +146,17 @@ class PiSession extends Session {
       if (native[name] === 'edit') return false;
       if (native[name] === 'shell') return /^(ls|pwd|git status|git diff)(\s+[\w./-]+)*$/.test(input?.command);
       return !this.resources.cosyeeTools.some(t => t.name === name && ['edit', 'shell'].includes(t.category));
+    };
+    this.bridge.shape = async ({ toolName, toolCallId, isError, text }, signal) => {
+      if (!this.bridge.permitted('tool_result_search') || typeof text !== 'string') return null;
+      const own = this.bridge.tools.some(t => t.name === toolName);
+      const short = await shorten(this.ctx.host, { sessionId: s.sessionId, turnId: this.bridge.turnId, toolUseId: toolCallId,
+        toolName: own ? 'mcp__cosyee__' + toolName : String(toolName), isError: !!isError, text }, signal);
+      if (short) {
+        this.originals.set(toolCallId, text);
+        if (this.originals.size > 64) this.originals.delete(this.originals.keys().next().value!);
+      }
+      return short;
     };
     this.bridge.seen = (names, enabled) => {
       const tools = names.map(name => {
@@ -517,7 +531,7 @@ class PiSession extends Session {
     if (!u) return;
     const values = { input: number(u.input), output: number(u.output), cacheRead: number(u.cacheRead), cacheWrite: number(u.cacheWrite) };
     this.point('pi:' + this.spec.sessionId + ':' + (mid || (this.turn?.turnId ?? randomUUID()) + ':' + ++this.seq),
-      { ...values, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
+      { ...values, final: true, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
     if (!this.compacting && values.input != null) this.contextUsage(Object.values(values).reduce<number>((a, b) => a + (b ?? 0), 0),
       this.window(), Object.values(values).includes(null));
   }
@@ -562,7 +576,14 @@ class PiSession extends Session {
       case 'tool_execution_update':
         this.frame({ type: 'tool_progress', tool_use_id: e.toolCallId, tool_name: e.toolName, partial_result: e.partialResult });
         break;
-      case 'tool_execution_end': this.result(e.toolCallId, e.result?.content ?? e.result, !!e.isError); break;
+      case 'tool_execution_end': {
+        const original = this.originals.get(e.toolCallId);
+        this.originals.delete(e.toolCallId);
+        const content = e.result?.content ?? e.result;
+        this.result(e.toolCallId, original === undefined ? content : [{ type: 'text', text: original },
+          ...(Array.isArray(content) ? content.filter((c: Json) => c?.type !== 'text') : [])], !!e.isError);
+        break;
+      }
       case 'compaction_start': {
         const pending = this.compactResult;
         const manual = e.reason === 'manual' || (e.reason == null && pending && pending.operationId === undefined);

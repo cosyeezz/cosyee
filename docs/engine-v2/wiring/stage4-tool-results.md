@@ -76,4 +76,15 @@ const toolResults = new ToolResults({
 - 已接：建服务与关闭（`server.ts`）、转发链路四处、工具定义与登记、参数定义、处理器、`appTools` 执行、永久删除、三个 HTTP 路由。未配置执行环境时不建服务，接口回 404。
 - 上级会话由 `DualApplication.record(id)` 查引擎库的 `parent`，不为此启动引擎服务。
 - Cosyee 自带工具按 `kind.ts` 一律不截短，所以自有工具出口不另设调用点；外部 MCP 由各引擎的钩子处理。
-- 待接：Claude、Codex、Pi 的调用点。
+- 已接调用点：Claude、Codex、Pi。共用 `engine/shared/toolOutput.ts` 的 `shorten`，最多等 3 秒，出错、超时、取消都用原结果；本会话没有回查工具 `tool_result_search` 时不截短。运行中的界面一律显示原文。
+- 待接：Agy、CodeBuddy、DSH、Kiro 的调用点。
+
+| 引擎 | 在哪里换 | 不处理的 |
+|---|---|---|
+| Claude | PostToolUse 钩子返回同形状的 `updatedToolOutput` | 失败的命令（官方只允许追加提示）、图片、引擎已存全文的结果、未确认形状的工具 |
+| Codex | `mcp_tool` 类型的 PostToolUse 钩子，走现有 cosyee 通道；只信任自己这一条，用户和项目自带的钩子照旧不运行 | 0.179.0 以下或版本未知、含图片的 MCP 结果、有管理员下发的钩子时、引擎托管的网页搜索 |
+| Pi | 扩展的 `tool_result` 事件 | 超过 300 万字符的结果 |
+
+Codex 用真实 0.179.0 程序、假模型服务和空登录目录跑通了主会话和委派；Claude、Pi 只用假程序测过。
+
+重新打开会话后，引擎自己的历史里存的是截短版，界面从引擎历史重建时看到的也是截短版（按代码推断，未实测）。

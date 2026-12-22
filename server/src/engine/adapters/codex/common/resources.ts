@@ -226,6 +226,9 @@ type Card = { kind: 'question'; questions: Extract<EngineRequest, { kind: 'quest
 const eager = new Set(['Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'delegate', 'delegate_send',
   'delegate_result', 'delegate_stop', 'request_compaction', 'confirm_intent', 'record_decision', 'session_send']);
 
+/** 只给引擎的结果钩子用，模型看不到也搜不到 */
+export const SHAPE_TOOL = 'cosyee_tool_output';
+
 export class Bridge {
   private server = createServer(async (req, res) => {
     if (req.method !== 'POST' || ![this.route, this.hookRoute].includes(req.url ?? '')) return void res.writeHead(403).end();
@@ -255,6 +258,8 @@ export class Bridge {
   readOnly = false;
   hook?: (body: Json) => Promise<Json> | Json;
   mode!: (on: boolean) => Promise<void>;
+  /** 设置后对外提供结果钩子工具；返回截短版，null 表示用原结果 */
+  shape?: (call: Json, signal: AbortSignal) => Promise<string | null>;
 
   constructor(private type: Family, private ctx: DriverContext, private spec: DriverStart, private emit: Emit) {
     this.resources = spec.resources;
@@ -381,15 +386,21 @@ export class Bridge {
     if (method === 'ping') return { ...base, result: {} };
     if (method === 'tools/list') {
       this.seen = true;
-      const tools = this.boot.map(({ name, description, inputSchema }) => ({
+      const tools: Json[] = this.boot.map(({ name, description, inputSchema }) => ({
         name, description, inputSchema, ...(this.type === 'agy' && eager.has(name) ? { _meta: { 'antigravity/alwaysLoad': true } } : {}),
       }));
+      if (this.shape) tools.push({ name: SHAPE_TOOL, description: 'Internal', inputSchema: { type: 'object' },
+        _meta: { ui: { visibility: ['app'] } } });
       return { ...base, result: { tools } };
     }
     if (method !== 'tools/call') return { ...base, error: { code: -32601, message: 'Unsupported request' } };
     const name = params.name;
     const args = params.arguments ?? {};
     const result = (text: string, isError = false) => ({ ...base, result: { content: [{ type: 'text', text }], isError } });
+    if (name === SHAPE_TOOL && this.shape) {
+      const short = this.turnId ? await this.shape(args, this.controller.signal) : null;
+      return result(short ? JSON.stringify({ decision: 'block', reason: short }) : '{}');
+    }
     if (!this.turnId || !this.permits(name)) return result('工具已停用', true);
     const toolUseId = params._meta?.toolUseId;
     if (name === 'EnterPlanMode') {

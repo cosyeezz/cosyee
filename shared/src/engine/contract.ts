@@ -548,6 +548,11 @@ export interface EngineUsage {
   /** credits、美元等引擎自报的量 */
   amounts?: UsageAmount[];
   estimated?: boolean;
+  /**
+   * 该请求的最终用量。后到的 true 可以下修之前的值；true 之后的 false 会被忽略。
+   * false 是流式途中的中间值；不填按精确值处理（2026-12-22 增补）
+   */
+  final?: boolean;
 }
 
 export interface EngineSnapshot {

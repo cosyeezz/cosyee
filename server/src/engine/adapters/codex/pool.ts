@@ -2,6 +2,7 @@ import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { MIN_CODEX_VERSION, parseModelPage, versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverContext } from '../../contract.js';
 import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope.js';
+import { SHAPE_TOOL } from './common/resources.js';
 import { cancelled, checkCancelled, childEnv, locate, Rpc, Slots, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 
 const disabled = ['hooks', 'computer_use', 'multi_agent', 'goals', 'sleep_tool', 'plugins', 'apps', 'tool_suggest',
@@ -10,6 +11,11 @@ export const textConfig = {
   'features.shell_tool': false, 'features.view_image': false, web_search: 'disabled',
   'features.multi_agent_v2.disable_native_tools': true,
 };
+/** mcp_tool 钩子从这一版起实测可用；更低或版本未知时不启用，工具结果保持原样 */
+const HOOKS_MIN = '0.179.0';
+// 引用不存在的字段会让整个钩子失败，只取这三项。
+const shapeHook = 'hooks.PostToolUse=[{matcher=".*",hooks=[{type="mcp_tool",server="cosyee",tool="' + SHAPE_TOOL +
+  '",timeout=5,input={name="${tool_name}",output="${tool_response}",id="${tool_use_id}"}}]}]';
 const NATIVE_TOOLS_KEY = 'features.multi_agent_v2.disable_native_tools';
 const NATIVE_TOOLS_MIN = '0.163.0';
 
@@ -71,20 +77,24 @@ type Group = { account: string; slots: Slots; workers: Worker[] };
 export class CodexPool {
   private groups = new Map<string, Group>();
   private all = new Map<Rpc, string>();
+  /** 启动时带了结果钩子的进程；钩子要由线程配置放行才会运行 */
+  readonly hooked = new WeakSet<Rpc>();
   readonly rates = new Map<string, { at: number; windows: QuotaWindow[] }>();
   constructor(private ctx: DriverContext, private cli?: Cli, private idleMs?: number) {}
 
   async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
-    worker?: Worker): Promise<Rpc> {
+    worker?: Worker, shaping = false): Promise<Rpc> {
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
-    const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=false'),
+    const hooks = shaping && !!cli.version && !versionLess(cli.version, HOOKS_MIN);
+    const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=' + (hooks && k === 'features.hooks')),
       ...nativeSubagentConfig(cli.version), 'skills.include_instructions=false',
       'skills.bundled.enabled=false', 'tools.experimental_request_user_input.enabled=false'];
     // 原生工具开关已按版本写入，不重复传；旧版的文本模式由握手后的版本检查拒绝。
     if (textOnly) {
       config.push(...Object.entries(textConfig).filter(([k]) => k !== NATIVE_TOOLS_KEY).map(([k, v]) => k + '=' + JSON.stringify(v)));
     }
+    if (hooks) config.push(shapeHook);
     if (hidden.length) config.push('mcp_servers={ ' + hidden.map(n => JSON.stringify(n) + '={ enabled=false }').join(', ') + ' }');
     const rpc = new Rpc(this.ctx, cli, [...config.flatMap(v => ['-c', v]), 'app-server', '--listen', 'stdio://'],
       cwd, { ...childEnv(account), CODEX_HOME: account.home }, false, owned => {
@@ -93,6 +103,7 @@ export class CodexPool {
         void owned.proc.exited.then(() => this.all.delete(owned),
           () => { /* 退出观察失败不是退出，继续保留给显式释放。 */ });
       });
+    if (hooks) this.hooked.add(rpc);
     rpc.onGlobal = (method, p) => {
       if (rpc.closed || method !== 'account/rateLimits/updated') return;
       const windows = limits(p);
@@ -132,14 +143,14 @@ export class CodexPool {
     this.prune(key, group);
   }
 
-  private create(key: string, group: Group, account: DriverAccount, cwd: string, textOnly: boolean) {
+  private create(key: string, group: Group, account: DriverAccount, cwd: string, purpose: string) {
     const worker: Worker = { refs: 0, controller: new AbortController(), waiters: new Set() };
     group.workers.push(worker);
     // 进程、握手和退出回调都归池。首租户可能早于其他等待者离开。
     worker.starting = withoutStartAttempt(async () => {
       const { signal } = worker.controller;
       try {
-        const rpc = await this.open(account, cwd, textOnly, [], signal, worker);
+        const rpc = await this.open(account, cwd, purpose === 'text', [], signal, worker, purpose === 'delegate');
         if (signal.aborted) return await rpc.cleanup('启动撤回');
         worker.rpc = rpc;
         const retire = () => {
@@ -168,7 +179,7 @@ export class CodexPool {
     signal = currentStartSignal()) {
     checkCancelled(signal);
     if (purpose === 'chat') {
-      const rpc = await this.open(account, cwd, false, [], signal);
+      const rpc = await this.open(account, cwd, false, [], signal, undefined, true);
       if (signal?.aborted) { await rpc.stop(); throw cancelled(signal); }
       return { rpc, release: async () => rpc.stop() };
     }
@@ -184,7 +195,7 @@ export class CodexPool {
       throw cancelled(signal);
     }
     const worker = group.workers.find(w => !w.retired && !w.rpc?.closed && w.refs < 4)
-      ?? this.create(key, group, account, cwd, purpose === 'text');
+      ?? this.create(key, group, account, cwd, purpose);
     clearTimeout(worker.timer);
     worker.refs++;
     const giveBack = async (force: boolean) => {
