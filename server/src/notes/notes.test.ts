@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { countNoteChars, nextTidy, notesPrompt } from './prompts.js';
+import { countNoteChars, nextTidy, notesPrompt, renderNotes } from './prompts.js';
 import { NotesStore } from './store.js';
 
 const A = 'aaaaaaaa-1111-4111-8111-111111111111';
@@ -294,6 +294,19 @@ describe('整理提醒与提示语', () => {
     expect(store.takeTidyReminder(A)).toBeNull();
     expect(reopen().takeTidyReminder(A)).toBeNull();
     expect(store.takeTidyReminder(B)).toBeNull();
+  });
+
+  it('提醒状态写不进去时照常提醒，不报错', () => {
+    store.append(A, '字'.repeat(2500));
+    const record = path.join(state, 'notes-index', `${A}.json`);
+    fs.rmSync(record);
+    write(path.join(record, 'x'), '');
+    expect(store.takeTidyReminder(A)).toBe(2501);
+  });
+
+  it('压缩后带回的纪要不改首尾空白，空纪要不带', () => {
+    expect(renderNotes('\n  - 决定一\n\n')).toBe('【纪要】\n\n  - 决定一\n\n');
+    expect(renderNotes(' \n')).toBe('');
   });
 
   it('常驻规则填入实际目录', () => {

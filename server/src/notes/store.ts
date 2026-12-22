@@ -137,7 +137,12 @@ export class NotesStore {
     if (!record) return null;
     const count = countNoteChars(this.raw(sessionId));
     const next = nextTidy(count, record.remindedAt);
-    if (next.base !== record.remindedAt) this.saveRecord(sessionId, { ...record, remindedAt: next.base });
+    if (next.base !== record.remindedAt) {
+      // 内容已经记下，提醒状态写不进去最多多提醒一次，不能让记录报错
+      try {
+        this.saveRecord(sessionId, { ...record, remindedAt: next.base });
+      } catch { /* 下次再写 */ }
+    }
     return next.remind ? count : null;
   }
 

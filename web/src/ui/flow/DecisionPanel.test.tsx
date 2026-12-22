@@ -234,6 +234,16 @@ describe('纪要编号详情', () => {
     for (const text of ['修复 #3 的问题', '没有编号', 'a#3', '#标签']) {
       expect(splitDetailIds(text)).toEqual({ body: text, ids: [] });
     }
+    expect(splitDetailIds('a#3 #4、#5#4')).toEqual({ body: 'a#3', ids: ['4', '5'] });
+    expect(splitDetailIds('#1234567890')).toEqual({ body: '#1234567890', ids: [] });
+  });
+
+  it('编号很多的长行也很快', () => {
+    const text = `x${' #1'.repeat(100_000)} 尾`;
+    const started = performance.now();
+    expect(splitDetailIds(text).ids).toEqual([]);
+    expect(splitDetailIds(text.slice(0, -2)).body).toBe('x');
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   const renderList = async (items: Decision[], loadDetail?: LoadNoteDetail) => {
