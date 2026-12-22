@@ -15,6 +15,9 @@ paths:
   - server/src/egress/subscription.ts
   - server/src/browser/vm/network.ts
   - engine-host/
+  - server/src/engine/host/processPlacement.ts
+  - server/src/engine/host/virtualPlacement.ts
+  - server/src/vm/runtimeBridge.ts
   - server/src/vm/engineHost.ts
   - docs/engine-v2/contract-notes.md
 ---
@@ -49,6 +52,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- 进程放置由受信启动方打开，持有拓扑锁直到关闭。direct 遇账号绑定拒绝，wsl2 要求固定的 Codex 与 Pi 版本、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定。此模块本身不启用服务，宿主直连也仍受系统代理影响。
 
 - 停止委派时，直接投递的消息按原轮次等开轮或投递结束。已受理但未开轮的队首和恢复批次仍受保护，不能撤回，也不必等待开轮。驱动等待接收期间允许中断已发布的原轮次，真实队列撤回仍串行。停止请求不代表中断成功，终态以驱动事件为准。迟到的停止不得作用于下一轮。见 server/src/engine/runtime/promptControl.test.ts。
 
