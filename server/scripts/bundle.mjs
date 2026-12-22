@@ -1,6 +1,7 @@
 // 打独立服务端包（不依赖 Electron，需要本机装 Node.js 24+ 和已登录的 claude CLI）：
 //   server/dist/cosyee-server/
 //     server.mjs    后端单文件 bundle（入口 src/index.ts，ws 等依赖都打进去）
+//     storage-worker.mjs  存储 v1 工作线程（与后端同目录）
 //     windows-native/  仅 Windows x64 宿主使用的 koffi 和许可
 //     win.ps1       Windows 选择窗口脚本（picker/win.ts 在 bundle 同目录找它）
 //     web/          前端静态文件（需先 npm run build -w web）
@@ -33,8 +34,12 @@ const version = process.env.COSYEE_VERSION || JSON.parse(fs.readFileSync(path.jo
 
 fs.rmSync(out, { recursive: true, force: true });
 await build({
-  entryPoints: [path.join(serverRoot, 'src/index.ts')],
-  outfile: path.join(out, 'server.mjs'),
+  entryPoints: {
+    server: path.join(serverRoot, 'src/index.ts'),
+    'storage-worker': path.join(serverRoot, 'src/storage/v1/worker.ts'),
+  },
+  outdir: out,
+  outExtension: { '.js': '.mjs' },
   bundle: true,
   platform: 'node',
   format: 'esm',

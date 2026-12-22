@@ -25,7 +25,8 @@ class Lane {
  dead=false
  waiting?: (value:any)=>void
  constructor(file:string,reader:boolean){
-  this.worker=new Worker(new URL('./worker.ts',import.meta.url),{workerData:{file,reader}})
+  const entry=import.meta.url.endsWith('.mjs')?'./storage-worker.mjs':'./worker.ts'
+  this.worker=new Worker(new URL(entry,import.meta.url),{workerData:{file,reader}})
   this.worker.on('message',r=>this.waiting?.(r))
   const stop=()=>{this.dead=true;this.waiting?.(failed('unknown'))}
   this.worker.on('error',stop).on('exit',stop)
