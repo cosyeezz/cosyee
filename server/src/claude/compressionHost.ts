@@ -1,6 +1,5 @@
 import type { CompressionProgress, CosyeeUserEvent, Decision, QueueMode, SessionConfig } from '@cosyee/shared';
-import { observe } from '../observability/host.js';
-import { noop } from '../../../shared/src/observability/v1/index.ts';
+import { beginSpan } from '../observability/host.js';
 import { CompactAdvisor, firstThreshold } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import type { TurnEndInfo } from './runner.js';
@@ -50,6 +49,7 @@ export class CompressionHost {
   readonly due = new Set<string>();
   private readonly issued = new Set<string>();
   private readonly states = new Map<string, CompressionProgress>();
+  private durations?: WeakMap<CompressionProgress, (status: string) => void>;
   private readonly compactTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly timedOut = new Set<string>();
 
@@ -111,7 +111,7 @@ export class CompressionHost {
         advisor.observeCompact();
         this.issued.delete(id);
         const state = this.states.get(id);
-        if (!state || state.phase === 'done' || state.phase === 'failed') this.show(id, 'native', 'compact');
+        if (!state || state.phase === 'done' || state.phase === 'failed') this.show(id, 'native', 'compact', false);
         this.update(id, { phase: this.flows.has(id) ? 'restore' : 'done', after });
       },
     };
@@ -173,8 +173,12 @@ export class CompressionHost {
 
   snapshot(id: string) { return this.states.get(id); }
 
-  show(id: string, origin: CompressionProgress['origin'], phase: CompressionProgress['phase']) {
-    this.states.set(id, { origin, phase, startedAt: this.io.now(), before: this.advisors.get(id)?.used || undefined });
+  show(id: string, origin: CompressionProgress['origin'], phase: CompressionProgress['phase'], timed = true) {
+    const state = { origin, phase, startedAt: this.io.now(), before: this.advisors.get(id)?.used || undefined };
+    this.states.set(id, state);
+    // 只有边界没有起点的原生压缩不计时。计时器不随快照发给客户端。
+    const end = timed && beginSpan('context.compress');
+    if (end) (this.durations ??= new WeakMap()).set(state, end);
     if (phase === 'compact') this.armCompactTimer(id);
     this.io.publish(id);
   }
@@ -182,10 +186,11 @@ export class CompressionHost {
   private update(id: string, changes: Partial<CompressionProgress>) {
     const state = this.states.get(id);
     if (!state) return;
-    if (observe !== noop && (changes.phase === 'done' || changes.phase === 'failed') && state.phase !== 'done' && state.phase !== 'failed') {
-      observe.tryRecord({ kind: 'span', name: 'context.compress', at: Date.now(), durationMs: Math.max(0, this.io.now() - state.startedAt), status: changes.phase === 'done' ? 'ok' : 'error' });
-    }
-    this.states.set(id, { ...state, ...changes });
+    const next = { ...state, ...changes };
+    this.states.set(id, next);
+    const end = this.durations?.get(state);
+    if (next.phase === 'done' || next.phase === 'failed') end?.(next.phase === 'done' ? 'ok' : 'error');
+    else if (end) this.durations?.set(next, end);
     this.io.publish(id);
   }
 

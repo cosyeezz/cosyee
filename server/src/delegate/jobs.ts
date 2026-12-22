@@ -2839,6 +2839,7 @@ export class DelegateJobs {
     queued?.();
     const held: HeldSlot = acquired;
     this.heldSlots.set(job, held);
+    let executed: ReturnType<typeof beginSpan>;
     try {
       held.activate?.();
       delete held.activate;
@@ -2884,8 +2885,8 @@ export class DelegateJobs {
         if (silent && this.live(job, gen)) this.reportLongRun(job, gen, 'silent');
       }, this.silentJobMs);
       job.silentTimer.unref?.();
-      const executed = beginSpan('delegate.execute');
-      try { await this.loop(job, gen); } finally { executed?.(job.state === 'error' ? 'error' : 'ok'); }
+      executed = beginSpan('delegate.execute');
+      await this.loop(job, gen);
     } catch (e) {
       if (this.closing) {
         this.stopJob(job, 'abort', true);
@@ -2893,6 +2894,7 @@ export class DelegateJobs {
         this.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
       }
     } finally {
+      executed?.(job.state === 'error' ? 'error' : job.state === 'stopped' ? 'cancelled' : 'ok');
       // stopJob 可以提前归还并发名额，目录占用只能在这一代后端实际退场后归还。
       held.target?.use.release();
       held.use?.release();

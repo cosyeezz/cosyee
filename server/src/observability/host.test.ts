@@ -35,11 +35,11 @@ afterEach(() => {
   expect(state.workers.every(w => w.threadId === -1)).toBe(true);
 });
 
-async function start(observability?: boolean) {
+async function start(observability?: boolean, port = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-observability-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
-  const server = await startServer({ port: 0, observability, stateFile: path.join(dir, 'state.json') });
+  const server = await startServer({ port, observability, stateFile: path.join(dir, 'state.json') });
   const request = (op: string, body?: unknown, agent = false) => fetch(`http://127.0.0.1:${server.port}/api/observability/${op}`, {
     method: body === undefined ? 'GET' : 'POST', body: JSON.stringify(body),
     headers: agent ? { 'x-cosyee-agent-token': server.agentToken } : {},
@@ -104,6 +104,12 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
     expect((await action({ op: 'list' })).status).toBe(503);
     expect((await request('status')).status).toBe(200);
   } finally { await server.stop(); }
+});
+
+it('监听失败回滚时关闭已装配的观测实例', async () => {
+  const before = state.workers.length;
+  await expect(start(true, -1)).rejects.toMatchObject({ code: 'ERR_SOCKET_BAD_PORT' });
+  expect(state.workers).toHaveLength(before + 1);
 });
 
 it('初始化失败不阻断应用启动和关闭', async () => {
