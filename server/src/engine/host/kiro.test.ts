@@ -259,6 +259,50 @@ it('账号列表复用旧账号源，投影状态、loginId 与 kiroId（不用 
   expect(await h.host.defaultAccount()).toBe('b');
 });
 
+it('展示方法明确拒绝时不回退执行引用；未提供方法的旧账号源仍按引用展示', async () => {
+  const h = makeHarness();
+  h.accountSource.displayHome = vi.fn(() => null);
+  expect(await h.host.accounts()).toEqual([]);
+  expect(h.accountSource.displayHome).toHaveBeenCalledTimes(h.list.length);
+  expect(h.accountSource.accountFor).not.toHaveBeenCalled();
+  expect(h.accountSource.check).not.toHaveBeenCalled();
+  delete h.accountSource.displayHome;
+  expect((await h.host.accounts()).map(a => a.id)).toEqual(['a', 'b', 'nocred', 'disabled']);
+});
+
+it('有运行目标回调时仍展示缺凭据和停用行，但不能执行或当默认账号', async () => {
+  const h = makeHarness();
+  const root = path.join(base, 'cli');
+  const rows = h.list.filter(row => row.id !== 'legacy');
+  for (const row of rows) await writeAccountConfig(row.dir, { method: 'builderId', credentialId: 7, keyId: 1 });
+  const listKiroAccounts = vi.fn(() => rows);
+  const accountSource = new KirocliAccountSource({
+    listKiroAccounts, root: () => root,
+    runtimeTarget: id => id === 'a' ? undefined : { dir: path.join(base, id), generation: 2 },
+    credentialState: id => id === 'disabled' ? 'disabled' : id === 'nocred' ? 'missing' : id === 'b' ? 'unknown' : 'ok',
+  });
+  const accountFor = vi.spyOn(accountSource, 'accountFor');
+  const host = createKiroHost({ listKiroAccounts, accountSource, pool: { resolve: h.resolve }, tokens: h.tokens, service: h.service });
+  const accounts = await host.accounts();
+  expect(accounts.map(a => [a.id, a.label, a.state, a.isDefault, a.home])).toEqual([
+    ['a', 'A', 'auth-required', false, path.join(root, 'a')],
+    ['b', 'B', 'unknown', true, path.join(root, 'b')],
+    ['nocred', 'NoCred', 'auth-required', false, path.join(root, 'nocred')],
+    ['disabled', 'Disabled', 'disabled', false, path.join(root, 'disabled')],
+  ]);
+  expect(listKiroAccounts).toHaveBeenCalledTimes(2); // activeAccount 与列表各一次，不逐行枚举
+  expect(accountFor).not.toHaveBeenCalled();
+  expect(await host.defaultAccount()).toBeNull();
+  for (const accountId of ['a', 'nocred', 'disabled']) {
+    await expect(host.instances.forAccount({ ...refA, accountId })).rejects.toMatchObject({
+      code: accountId === 'a' ? 'ACCOUNT_NOT_FOUND' : 'ACCOUNT_UNAVAILABLE',
+    });
+  }
+  expect(h.resolve).not.toHaveBeenCalled();
+  await host.instances.forAccount({ ...refA, accountId: 'b' });
+  expect(h.resolve).toHaveBeenCalledOnce();
+});
+
 it('直接接真实 KirocliAccountSource 时，账号列表、登录态与账号配置里的 credentialId 一致', async () => {
   const dirs = {
     a: path.join(base, 'accounts', 'a'),

@@ -22,7 +22,8 @@ export interface KiroBalanceSource {
 }
 
 /** 旧 KirocliAccountSource 的公开调用面。 */
-export type KiroAccountSource = Pick<KirocliAccountSource, 'check' | 'accountFor' | 'activeAccount'>;
+export type KiroAccountSource = Pick<KirocliAccountSource, 'check' | 'accountFor' | 'activeAccount'>
+  & Partial<Pick<KirocliAccountSource, 'displayHome'>>;
 
 export interface KiroHostOptions {
   /** 账号列表（旧账号服务 listKiroAccounts）；用于列表投影与校验凭据归属。 */
@@ -143,8 +144,9 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
     const activeId = o.accountSource.activeAccount()?.id ?? null;
     const out: Account[] = [];
     for (const a of o.listKiroAccounts()) {
-      const ref = o.accountSource.accountFor(a.id);
-      if (!ref || !ref.dir) continue;
+      const home = o.accountSource.displayHome
+        ? o.accountSource.displayHome(a) : o.accountSource.accountFor(a.id)?.dir;
+      if (!home) continue;
       const check = o.accountSource.check(a.id);
       const state: EngineAccountInfo['state'] = check.usable === true ? 'ready'
         : check.usable === null ? 'unknown'
@@ -152,7 +154,7 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
       out.push({
         id: a.id,
         label: a.label,
-        home: ref.dir,
+        home,
         state,
         isDefault: activeId === a.id,
         groupLabel: 'Kiro CLI',
