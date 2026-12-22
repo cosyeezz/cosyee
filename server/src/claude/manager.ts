@@ -1252,6 +1252,7 @@ export class Manager {
   startRecovery(): void {
     if (this.recoveryStarted || this.shuttingDown) return;
     this.recoveryStarted = true;
+    this.recoverOperations();
     this.recoverQuotaCompacts();
     for (const active of this.activeHandoffs.values()) active.wake?.();
     if (this.stops) this.startRetryPoller();
@@ -7778,6 +7779,39 @@ export class Manager {
    *   若该会话同时有重启前残留的 pending/held 排队消息，将续接说明与这些消息原文合成一轮发出，发出后从文件删除；
    *   条件不满足（cwd 不存在 / 拿不到配置 / 发送异常）时回退为补记「服务重启中断」stop 并标未读。
    */
+  private recoverOperations() {
+    const store = this.dual?.queue.store;
+    if (!store) return;
+    for (const { session: id, data } of store.intents<{ from: string; target: string; model?: string; effort?: Effort }>('switch')) {
+      const row = store.get(id);
+      if (!row || !this.dualFor(id)) continue;
+      const { type, accountId } = row.account;
+      if (accountId !== data.from && accountId !== data.target) continue;
+      try {
+        if (type === 'claude') this.accounts!.bind(id, accountId);
+        else if (type === 'codex' || type === 'pi') this.engines!.set(id, { ...this.knownBinding(id), engine: type, accountId });
+        else continue;
+        const config = this.configs?.get(id);
+        if (config && accountId === data.target && data.model) {
+          this.configs?.set(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
+        }
+        this.finishSwitchIntent(id, accountId);
+      } catch { this.dots.markUnread(id); }
+    }
+  }
+
+  private finishSwitchIntent(id: string, account: string) {
+    const store = this.dualFor(id)?.queue.store;
+    if (!store) return;
+    // Claude 绑定由 StateStore 异步写入。等待期间可能已有下一次切换。
+    const intent = store.intents('switch', id)[0];
+    if (!intent) return;
+    void Promise.resolve(this.store?.idle()).then(() => {
+      if (this.shuttingDown || store.get(id)?.account.accountId !== account) return;
+      if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
+    }).catch(() => this.dots.markUnread(id));
+  }
+
   private recoverInterrupted(): void {
     if (!this.dots?.takeInflight) return;
     const store = this.dual?.queue.store;
@@ -8864,7 +8898,8 @@ export class Manager {
     try {
       // 中断和进程错误可能先于 turnEnd 到达。即使反向换号的同步校验失败，也必须先停临时进程。
       await this.awaitRunnerExit(id);
-      const current = originalBinding.kind === 'engine' ? this.engines?.get(id).accountId : this.accounts?.boundAccount?.(id);
+      const current = this.dualFor(id)?.queue.store.get(id)?.account.accountId ??
+        (originalBinding.kind === 'engine' ? this.engines?.get(id).accountId : this.accounts?.boundAccount?.(id));
       if (current === target.account) {
         const result = await this.performAccountSwitch(id, originalAccount, {
           run: false, model: originalConfig.model, effort: originalConfig.effort,
@@ -9278,6 +9313,8 @@ export class Manager {
           ...(initialPhase ? { phase: initialPhase } : {}),
         });
 
+        const journal = this.dualFor(id)?.queue.store;
+        if (journal?.get(id)) journal.intent(id, 'switch', 'drain', { from, target, model: opts.model, effort: opts.effort, quota });
         drainStarted = true;
         const outcome = await this.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
 
@@ -9321,6 +9358,7 @@ export class Manager {
         const dual = this.dualFor(id);
         if (dual?.local.store.get(id)) {
           if (rebindOnly) throw new Error(ACCOUNT_UNAVAILABLE);
+          journal!.intent(id, 'switch', 'migrate', { from, target, model: opts.model, effort: opts.effort, quota });
           await dual.switchAccount(id, from, target);
           runtimeMoved = true;
           checkUse();
@@ -9379,6 +9417,10 @@ export class Manager {
         drainStarted = false;
 
         applyConfig();
+        if (runtimeMoved) {
+          await this.store?.idle();
+          journal!.finishIntent(id, 'switch');
+        }
 
         const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
         if (!quota) await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
@@ -9400,6 +9442,7 @@ export class Manager {
         if (runtimeMoved) {
           try {
             await this.awaitRunnerExit(id);
+            this.dual!.queue.store.intent(id, 'switch', 'rollback', { from: target, target: from, model: previous?.model, effort: previous?.effort });
             await this.dual!.switchAccount(id, target, from);
           } catch {
             // Do not resume against a binding that may have changed underneath us.
@@ -9450,6 +9493,7 @@ export class Manager {
       } finally {
         sourceUse?.release();
         targetUse?.release();
+        if (drainStarted && !bindWritten && !runtimeMoved) this.finishSwitchIntent(id, from);
         if (this.activeAccountSwitches.get(id) === entry) {
           this.activeAccountSwitches.delete(id);
           this.activeHandoffs.get(id)?.wake?.();
