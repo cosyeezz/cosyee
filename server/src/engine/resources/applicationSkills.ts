@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { beginSpan } from '../../observability/host.js';
 import { readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -134,6 +135,8 @@ export function seedSkills(disk: DiskSkill[], settings: SkillSettings) {
 }
 
 export async function readBody(dir: string) {
+  const loaded = beginSpan('skill.load');
   const text = await readText(path.join(dir, 'SKILL.md'), maxBytes);
+  loaded?.(text === undefined ? 'missing' : 'ok');
   return text === undefined ? undefined : split(text).body;
 }

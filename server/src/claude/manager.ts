@@ -12,6 +12,7 @@ import { skillDescription as effectiveDescription } from '../evolve/structure.js
 import type { VisibleSkills } from '../evolve/triggerEval.js';
 // 会话进程管理 + WebSocket 订阅分发。一个会话一个 Runner；订阅者按会话分组。
 import { randomUUID } from 'node:crypto';
+import { beginSpan, turnObserver } from '../observability/host.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -2325,6 +2326,7 @@ export class Manager {
   }
 
   private async subscribe(client: Client, id: string, omitImages = false): Promise<void> {
+    const switched = beginSpan('session.switch');
     let set = this.subs.get(id);
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
@@ -2373,6 +2375,7 @@ export class Manager {
     const ctx = this.contextCache.get(id);
     if (ctx) this.safeSend(client, { t: 'context', sessionId: id, usage: ctx });
 
+    switched?.();
     // V2 subscriptions are observational. Only an explicit send or recovery
     // may start a CLI or move a saved message into the delivery journal.
     const dual = this.dualFor(id);
@@ -4704,10 +4707,12 @@ export class Manager {
   }
 
   createDraft(id: string, cwd: string, config: SessionConfig, account?: string) {
+    const created = beginSpan('session.create');
     this.validateSessionConfig(id, config, true, account);
     this.configs?.set(id, config);
     this.cwdOf.set(id, cwd);
     this.drafts.add(id);
+    created?.();
   }
 
   validateSessionConfig(id: string, config: SessionConfig, draft = false, accountId?: string) {
@@ -5111,6 +5116,7 @@ export class Manager {
       ? () => !!this.sessions.locateSync(id, cwd, account?.dir)
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
+    const turn = turnObserver();
     const compression = this.compression.connect(id, (): 'host' | 'native' => runner.caps?.compact ?? 'native');
     const holder: { owner?: MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
@@ -5166,6 +5172,7 @@ export class Manager {
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
+          turn?.event(e);
           this.foreground.observe(id, e);
           ledgerCollector.onEvent(e);
           const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string; compact_metadata?: { post_tokens?: number } } | null;
@@ -5218,6 +5225,7 @@ export class Manager {
           if (type === 'assistant' || type === 'user') this.scheduleLiveContext(runner);
         },
         onStatus: (status, error) => {
+          if (status === 'running') turn?.start();
           const running = status === 'running' || status === 'starting';
           const other = this.runners.get(id);
           const replaced = !!other && other !== runner;
@@ -5311,6 +5319,7 @@ export class Manager {
           this.emit(id, { t: 'settings', sessionId: id, applied });
         },
         onTurnEnd: (info) => {
+          turn?.end(info);
           // Some engines also issue onTurnOk after an interruption. Only a positively
           // completed turn of this live owner can nominate a keyword generation model.
           if (info?.ok && !info.interrupted && capabilities && this.runners.get(id) === runner &&
@@ -5331,6 +5340,7 @@ export class Manager {
           this.noteQuotaTurnOk(id, runner.accountId, runner);
         },
         onExit: () => {
+          turn?.end();
           capabilities?.close();
           if (this.runners.get(id) === runner) this.foreground.end(id);
           this.releaseRunnerUse(runner);

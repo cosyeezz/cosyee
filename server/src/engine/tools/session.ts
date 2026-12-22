@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { beginSpan } from '../../observability/host.js';
 import {
   canonicalCosyeeToolName, isHostBlockedTool, isLockedTool,
   type EngineToolActivity, type EngineToolMode, type EngineToolPermission,
@@ -269,6 +270,7 @@ export class EngineTools {
     const display: EngineToolActivity = { callId, toolUseId, toolId: id, name: d.name, source: d.source,
       server: d.server, started: true, phase: 'running' };
     this.active.set(callId, { display, revoked, subagent });
+    const executed = beginSpan('tool.execute');
     let phase: EngineToolActivity['phase'] = 'error';
     try {
       if (signal.aborted) throw cancelled();
@@ -297,6 +299,7 @@ export class EngineTools {
       }
       throw error;
     } finally {
+      executed?.(phase === 'success' ? 'ok' : phase);
       this.active.delete(callId);
       this.publish({ ...display, phase });
     }

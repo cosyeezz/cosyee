@@ -106,6 +106,7 @@ import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
 import { SessionActivityService } from './activity.js';
+import { beginSpan, openObservability, type ObservabilityHost } from './observability/host.js';
 import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { CapabilityService } from './capabilities/service.js';
 import { KeywordRoutes } from './capabilities/generator.js';
@@ -244,6 +245,7 @@ export interface StartOptions {
   spawner?: Spawner;
   /** Windows「用默认应用打开」前查扩展名有没有默认程序（测试替换，默认走 `cmd /c assoc`） */
   assocProbe?: AssocProbe;
+  observability?: boolean;
   /** 本机发来 POST /api/shutdown 时调用（见 http.ts）；不传则没有这个接口 */
   onShutdown?: () => void;
   /** 价格表来源（测试替换）；默认定期从官方页面更新，缓存放在 state.json 同目录的 pricing.json */
@@ -2567,7 +2569,9 @@ async function assembleServer(
     delegateRecord,
     liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
   });
+  let observability: ObservabilityHost | undefined;
   const handler = createHandler({
+    get observability() { return observability; },
     scheduler: scheduleService,
     sessionActivity,
     browserCards: manager.browserCards,
@@ -2702,12 +2706,17 @@ async function assembleServer(
     maxPayload: 1024 * 1024,
     perMessageDeflate: { threshold: 1024, concurrencyLimit: 10, zlibDeflateOptions: { level: 3, memLevel: 7 } },
   });
+  function push(ws: WebSocket, raw: string) {
+    const sent = beginSpan('push.queue');
+    if (sent) ws.send(raw, error => sent(error ? 'error' : 'ok'));
+    else ws.send(raw);
+  }
   broadcastGlobal = (msg) => {
     const raw = JSON.stringify(msg);
     for (const ws of wss.clients) {
       if (ws.readyState === WebSocket.OPEN) {
         try {
-          ws.send(raw);
+          push(ws, raw);
         } catch { /* 连接已断 */ }
       }
     }
@@ -2817,10 +2826,10 @@ async function assembleServer(
     const client = {
       trustedUserInput,
       send(msg: ServerMsg): void {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+        if (ws.readyState === WebSocket.OPEN) push(ws, JSON.stringify(msg));
       },
       sendRaw(raw: string): void {
-        if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+        if (ws.readyState === WebSocket.OPEN) push(ws, raw);
       },
       bufferedAmount(): number {
         return ws.bufferedAmount;
@@ -2875,6 +2884,10 @@ async function assembleServer(
     intervalMs: heartbeatMs, note: '未收编：协议心跳，强实时' });
 
   onStartupFailure(stop);
+  if (opts.observability ?? ['1', 'true', 'on'].includes(process.env.COSYEE_OBSERVABILITY?.trim().toLowerCase() ?? '')) {
+    try { observability = await openObservability(); }
+    catch { console.warn('[observability] 本地观测初始化失败'); }
+  }
   if (placement && dual) {
     const direct = owned && !owned.routing.sandbox && !owned.codexGuest;
     if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
@@ -3072,10 +3085,17 @@ async function assembleServer(
         throw new AggregateError(engineFailures, '会话服务未完成关闭，已保留进程登记');
       }
       if (proxyFailure) throw proxyFailure.error;
-    })().finally(closeAccounts);
+    })().finally(async () => {
+      if (observability) {
+        observability.sink.tryRecord({ kind: 'event', name: 'runtime.stop', at: Date.now(), status: 'stopped' });
+        try { await observability.close(); }
+        catch { console.warn('[observability] 本地观测关闭失败'); }
+      }
+    }).finally(closeAccounts);
     return stopping;
   }
 
+  observability?.sink.tryRecord({ kind: 'event', name: 'runtime.start', at: Date.now(), status: 'started' });
   return { port: actualPort, agentToken, manager, sessions, workspaces, store, pins, trash, stops, evolve, stop };
 }
 

@@ -2,6 +2,7 @@
 // 比 runner / CLI 进程活得久（CLI 重启后后台任务照常运行，结束时仍能通知）。
 // 任务按自有 conversationId（dlg_...，兼容旧会话 id）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
 import { spawnSync } from 'node:child_process';
+import { beginSpan } from '../observability/host.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2632,6 +2633,7 @@ export class DelegateJobs {
    * 一次运行的外壳：等上一代收尾（有上限）→ 等工作区名额 → 计时 → 跑 loop；loop 意外抛错时按出错结束，名额总会归还
    */
   private async runGen(job: Job, gen: Gen, prev: Promise<void>): Promise<void> {
+    const queued = beginSpan('delegate.queue');
     // 上一代的 prompt 可能还在收尾（被停止后等后端返回）：等它退出再发新 prompt，免得会话还在忙；
     // 后端一直不理会取消时不能把续跑也卡死
     let waitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2834,6 +2836,7 @@ export class DelegateJobs {
       break;
     }
     job.queuedForSlot = false;
+    queued?.();
     const held: HeldSlot = acquired;
     this.heldSlots.set(job, held);
     try {
@@ -2881,7 +2884,8 @@ export class DelegateJobs {
         if (silent && this.live(job, gen)) this.reportLongRun(job, gen, 'silent');
       }, this.silentJobMs);
       job.silentTimer.unref?.();
-      await this.loop(job, gen);
+      const executed = beginSpan('delegate.execute');
+      try { await this.loop(job, gen); } finally { executed?.(job.state === 'error' ? 'error' : 'ok'); }
     } catch (e) {
       if (this.closing) {
         this.stopJob(job, 'abort', true);

@@ -5,6 +5,7 @@
 // - 任何异常（建库失败、写库失败、查询失败）只在内部吞掉，自动停用账本并只打一次警告日志；
 // - 保留 180 天数据，启动时和每天定时清理一次。
 import fs from 'node:fs';
+import { beginSpan } from '../observability/host.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
@@ -292,6 +293,7 @@ export class LedgerStore implements LedgerSink {
     const deadline = budgetMs !== undefined ? Date.now() + budgetMs : Infinity;
     while (this.queue.length > 0 && this.enabled()) {
       const batch = this.queue.splice(0, this.batchSize);
+      const persisted = beginSpan('usage.persist');
       let inTx = false;
       try {
         db.exec('BEGIN IMMEDIATE');
@@ -344,7 +346,9 @@ export class LedgerStore implements LedgerSink {
         db.exec('COMMIT');
         inTx = false;
         this._writeSeq++;
+        persisted?.();
       } catch (e) {
+        persisted?.('error');
         if (inTx) {
           try {
             db.exec('ROLLBACK');

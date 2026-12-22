@@ -1,4 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
+import { validAction, type ObservabilityHost } from './observability/host.js';
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
@@ -148,6 +149,7 @@ function kiroLoginCall<T>(operation: () => T, fixedError?: string): T {
 }
 
 export interface HttpDeps {
+  observability?: ObservabilityHost;
   scheduler?: ScheduleService;
   /** 实际监听端口（listen 之后才知道，所以用函数） */
   port: () => number;
@@ -367,7 +369,7 @@ export function hostAllowed(host: string | undefined, port: number, bindHost: st
   return hostAllowedFor(host, port, bindHost);
 }
 
-async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<Json> {
+async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT, strictObject = false): Promise<Json> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
@@ -379,6 +381,7 @@ async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT): Promi
   if (size === 0) return {};
   try {
     const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (strictObject && (!v || typeof v !== 'object' || Array.isArray(v))) throw Error();
     return v && typeof v === 'object' ? (v as Json) : {};
   } catch {
     throw new HttpError(400, '请求体不是合法 JSON');
@@ -3255,6 +3258,25 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if (p.startsWith('/api/observability/')) {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '观测仅限界面会话');
+      }
+      const host = deps.observability;
+      if (method === 'GET' && p === '/api/observability/status') return sendJson(res, 200, { enabled: !!host });
+      const overview = p === '/api/observability/overview';
+      if (!host || method !== 'POST' || (!overview && p !== '/api/observability/action')) throw new HttpError(404, '未找到');
+      const body = await readJson(req, 16384, true);
+      if (overview ? Object.keys(body).some(k => k !== 'cursor') ||
+        (body.cursor !== undefined && (!Number.isSafeInteger(body.cursor) || body.cursor < 0)) :
+        Object.keys(body).length !== 1 || !validAction(body.action)) throw new HttpError(400, '观测参数无效');
+      try {
+        return sendJson(res, 200, await (overview ? host.overview(body.cursor) : host.action(body.action)));
+      } catch (error) {
+        if (error instanceof Error && error.message === 'denied') throw new HttpError(403, '无权访问');
+        throw new HttpError(503, '观测暂不可用');
+      }
+    }
     if (p.startsWith('/api/capabilities/') || p === '/api/decision-engine' || p.startsWith('/api/decision-engine/')) {
       const value = await capabilityRoute(req, res, {
         resource:p, method, manager:deps.manager, vault:deps.vault, local:fromLocal(req),

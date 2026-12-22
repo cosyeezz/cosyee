@@ -1,0 +1,130 @@
+import { once } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import type { Worker } from 'node:worker_threads';
+import { WebSocket } from 'ws';
+import { afterEach, expect, it, vi } from 'vitest';
+import { noop } from '../../../shared/src/observability/v1/index.ts';
+import { startServer } from '../server.js';
+import { beginSpan, observe, openObservability, turnObserver } from './host.js';
+
+const state = vi.hoisted(() => ({ loaded: false, fail: false, workers: [] as Worker[] }));
+vi.mock('./service.ts', async importOriginal => {
+  state.loaded = true;
+  const service = await importOriginal<typeof import('./service.ts')>();
+  return { createObservability: (options: Parameters<typeof service.createObservability>[0]) => {
+    if (state.fail) throw Error('unavailable');
+    return service.createObservability(options);
+  } };
+});
+vi.mock('node:worker_threads', async importOriginal => {
+  const threads = await importOriginal<typeof import('node:worker_threads')>();
+  return { ...threads, Worker: class extends threads.Worker {
+    constructor(...options: ConstructorParameters<typeof threads.Worker>) {
+      super(...options);
+      if (String(options[0]).includes('/observability/')) state.workers.push(this);
+    }
+  } };
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  state.fail = false;
+  expect(observe).toBe(noop);
+  expect(state.workers.every(w => w.threadId === -1)).toBe(true);
+});
+
+async function start(observability?: boolean) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-observability-'));
+  vi.stubEnv('COSYEE_HOME', dir);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
+  const server = await startServer({ port: 0, observability, stateFile: path.join(dir, 'state.json') });
+  const request = (op: string, body?: unknown, agent = false) => fetch(`http://127.0.0.1:${server.port}/api/observability/${op}`, {
+    method: body === undefined ? 'GET' : 'POST', body: JSON.stringify(body),
+    headers: agent ? { 'x-cosyee-agent-token': server.agentToken } : {},
+  });
+  return { ...server, request };
+}
+
+it('显式关闭优先，不加载服务、不创建线程', async () => {
+  vi.stubEnv('COSYEE_OBSERVABILITY', '1');
+  const server = await start(false);
+  try {
+    expect(await (await server.request('status')).json()).toEqual({ enabled: false });
+    for (const op of ['overview', 'action']) expect((await server.request(op, {})).status).toBe(404);
+    expect(beginSpan('session.switch')).toBeUndefined();
+    expect(state.loaded).toBe(false);
+    expect(state.workers).toHaveLength(0);
+  } finally { await server.stop(); }
+});
+
+it('开启后订阅产生切换指标，事件不携带会话号；仅界面可查和处理告警', async () => {
+  vi.stubEnv('COSYEE_OBSERVABILITY', ' On ');
+  const server = await start();
+  const { request } = server;
+  try {
+    expect(await (await request('status')).json()).toEqual({ enabled: true });
+    for (const op of ['status', 'overview', 'action']) {
+      expect((await request(op, op === 'status' ? undefined : {}, true)).status).toBe(403);
+    }
+    const sessionId = '11111111-2222-4333-8444-555555555555';
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+    try {
+      await once(ws, 'message');
+      ws.send(JSON.stringify({ t: 'subscribe', sessionId }));
+      await once(ws, 'message');
+      await vi.waitFor(async () => {
+        const page = await (await request('overview', {})).json();
+        expect(page.rows).toContainEqual(expect.objectContaining({ metric: 'switch', n: 1 }));
+        expect(JSON.stringify(page)).not.toContain(sessionId);
+      }, { timeout: 5000 });
+    } finally { ws.close(); }
+    expect(observe.tryRecord({ kind: 'span', name: 'delegate.queue', durationMs: 9, at: Date.now(), ids: { sessionId } })).toBe(false);
+    expect(observe.tryRecord({ kind: 'metric', name: 'resource.diskFreePercent', value: 1, at: Date.now() })).toBe(true);
+    const action = (action: unknown) => request('action', { action });
+    const list = async () => (await (await action({ op: 'list' })).json()).rows;
+    const [{ id }] = await list();
+    expect((await action({ op: 'ack', id })).status).toBe(200);
+    expect((await action({ op: 'mute', id, period: 'hour' })).status).toBe(200);
+    expect((await list())[0]).toMatchObject({ acknowledged: true, silentUntil: expect.any(Number) });
+    for (const bad of [null, {}, { op: 'x' }, { op: 'list', cursor: 0 }, { op: 'ack', id: '' }, { op: 'mute', id },
+      { op: 'mute', id, period: 'day' }, { op: 'ack', id, subject: 'other' }, { op: 'export', id, selection: [-1] },
+      { op: 'diagnose', id, confirmed: false }, { op: 'preview', id, selection: Array(129).fill(0) }]) {
+      expect((await action(bad)).status).toBe(400);
+    }
+    for (const bad of [null, [], { cursor: -1 }, { cursor: 0.5 }, { account: 'x' }]) expect((await request('overview', bad)).status).toBe(400);
+    expect((await action({ op: 'ack', id: 'D999' })).status).toBe(403);
+    expect(state.workers).toHaveLength(1);
+    await state.workers[0].terminate();
+    expect((await action({ op: 'list' })).status).toBe(503);
+    expect((await request('status')).status).toBe(200);
+  } finally { await server.stop(); }
+});
+
+it('初始化失败不阻断应用启动和关闭', async () => {
+  state.fail = true;
+  const server = await start(true);
+  try { expect(await (await server.request('status')).json()).toEqual({ enabled: false }); }
+  finally { await server.stop(); }
+});
+
+it('首个输出每轮只记一次，结束区分成功、中断和异常；正常关闭退出工作线程', async () => {
+  const host = await openObservability();
+  try {
+    const recorded = vi.spyOn(host.sink, 'tryRecord');
+    const turn = turnObserver()!;
+    for (const info of [{ ok: true, interrupted: false }, { ok: false, interrupted: true }, undefined]) {
+      turn.start();
+      turn.event({ type: 'stream_event', event: { type: 'content_block_delta' } });
+      turn.event({ type: 'assistant', text: 'private' });
+      turn.end(info);
+      turn.end();
+    }
+    const records = recorded.mock.calls.map(([r]) => r);
+    expect(records.filter(r => r.name === 'experience.firstOutput')).toHaveLength(3);
+    expect(records.filter(r => r.name === 'runtime.terminated').map(r => r.status)).toEqual(['ok', 'cancelled', 'error']);
+    expect(JSON.stringify(records)).not.toContain('private');
+    expect((await host.overview()).stats.confirmed).toBe(9);
+  } finally { await host.close(); }
+});

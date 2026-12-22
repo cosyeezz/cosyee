@@ -1,4 +1,6 @@
 import type { CompressionProgress, CosyeeUserEvent, Decision, QueueMode, SessionConfig } from '@cosyee/shared';
+import { observe } from '../observability/host.js';
+import { noop } from '../../../shared/src/observability/v1/index.ts';
 import { CompactAdvisor, firstThreshold } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import type { TurnEndInfo } from './runner.js';
@@ -180,6 +182,9 @@ export class CompressionHost {
   private update(id: string, changes: Partial<CompressionProgress>) {
     const state = this.states.get(id);
     if (!state) return;
+    if (observe !== noop && (changes.phase === 'done' || changes.phase === 'failed') && state.phase !== 'done' && state.phase !== 'failed') {
+      observe.tryRecord({ kind: 'span', name: 'context.compress', at: Date.now(), durationMs: Math.max(0, this.io.now() - state.startedAt), status: changes.phase === 'done' ? 'ok' : 'error' });
+    }
     this.states.set(id, { ...state, ...changes });
     this.io.publish(id);
   }
