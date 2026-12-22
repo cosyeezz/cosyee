@@ -16,7 +16,7 @@ export type PipelineOptions=StorageOptions & {
   onNotice?:()=>void
   onBatch?:(records:readonly Observation[],sequence:number)=>void
 }
-type Page=Awaited<ReturnType<Retention['snapshot']>> & {result?:unknown;denied?:boolean}
+type Page=Awaited<ReturnType<Retention['snapshot']>> & {result?:unknown;denied?:boolean;invalid?:boolean}
 type Entry={record:Observation;size:number;urgent:boolean}
 const bounded=(value:number|undefined,max:number)=>Number.isFinite(value)?Math.max(1,Math.min(max,Math.floor(value!))):max
 const empty=():Page=>({series:[],records:[],windows:[],nextCursor:null})

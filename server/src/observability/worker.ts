@@ -6,6 +6,7 @@ import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 
 const port=parentPort!
 import { createAnalysis } from './analysis.ts'
+import { InvalidRequest } from './query.ts'
 import type { AnalysisOptions, AnalysisRequest } from './analysis.ts'
 const options:StorageOptions & {analysis?:AnalysisOptions}=workerData
 const analysis=options.analysis && createAnalysis(options.analysis)
@@ -28,7 +29,7 @@ async function handle(message:Request,received?:number){
         if(!analysis)throw Error('disabled')
         const result=analysis.request(message.query.analysis)
         port.postMessage({page:{result},stats:{...store.stats,futureRejected:analysis?.futureRejected??0}})
-      } catch { port.postMessage({page:{denied:true},stats:{...store.stats,futureRejected:analysis?.futureRejected??0}}) }
+      } catch(error) { port.postMessage({page:error instanceof InvalidRequest?{invalid:true}:{denied:true},stats:{...store.stats,futureRejected:analysis?.futureRejected??0}}) }
       return
     }
     const page=await store.snapshot(message.query)

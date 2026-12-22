@@ -3276,6 +3276,7 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, await (overview ? host.overview(body.cursor) : host.action(body.action)));
       } catch (error) {
         if (error instanceof Error && error.message === 'denied') throw new HttpError(403, '无权访问');
+        if (error instanceof Error && error.message === 'invalid request') throw new HttpError(400, '观测参数无效');
         throw new HttpError(503, '观测暂不可用');
       }
     }

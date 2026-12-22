@@ -101,7 +101,11 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
       expect((await action(bad)).status).toBe(400);
     }
     for (const bad of [null, [], { cursor: -1 }, { cursor: 0.5 }, { account: 'x' }]) expect((await request('overview', bad)).status).toBe(400);
-    expect((await action({ op: 'ack', id: 'D999' })).status).toBe(403);
+    // 格式正确但与当前告警对不上：编号不存在、游标过期、证据序号越界。
+    for (const stale of [{ op: 'ack', id: 'D999' }, { op: 'mute', id: 'D999', period: 'hour' }, { op: 'preview', id: 'D999' },
+      { op: 'list', cursor: 'D999' }, { op: 'export', id, selection: [127] }]) {
+      expect((await action(stale)).status).toBe(400);
+    }
     expect(state.workers).toHaveLength(1);
     await state.workers[0].terminate();
     expect((await action({ op: 'list' })).status).toBe(503);

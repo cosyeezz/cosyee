@@ -5,6 +5,8 @@ import { retention } from './evidence.ts'
 export type Principal = Scope & { subject: string }
 type Purpose = 'ack' | 'mute' | 'query' | 'expand' | 'export' | 'diagnose'
 export type Grant = Principal & { expiresAt: number; revoked: boolean; purposes: readonly Purpose[] }
+// 请求参数与当前告警对不上，区别于无权访问。
+export class InvalidRequest extends Error {}
 function summary(row: Alert, now: number) {
   const { id, rule, level, at, updated, value, baseline, samples, acknowledged, silentUntil, persistent, recoveredAt, previous } = row
   return { id, rule, level, at, updated, value, baseline, samples, acknowledged, silentUntil, persistent,
@@ -25,7 +27,7 @@ export function createQuery(source: ReturnType<typeof createDiagnostics>, resolv
     const now = authorize(ctx,'query')
     const rows = source.snapshot().alerts.reverse()
     const offset = cursor === undefined ? 0 : rows.findIndex(x => x.id === cursor) + 1
-    if (cursor !== undefined && !offset) throw Error('stale cursor')
+    if (cursor !== undefined && !offset) throw new InvalidRequest('stale cursor')
     const page = rows.slice(offset,offset+50).map(row => summary(row,now))
     return { rows:page, next:rows.length > offset+50 ? page.at(-1)?.id : undefined }
   }
@@ -35,12 +37,12 @@ export function createQuery(source: ReturnType<typeof createDiagnostics>, resolv
   function project(ctx: Principal, id: string, purpose: Purpose, selection: readonly number[] = []) {
     const now = authorize(ctx,purpose)
     const row = source.snapshot().alerts.find(x => x.id === id)
-    if (!row) throw Error('unavailable')
-    if (!Array.isArray(selection) || selection.length > 128) throw Error('invalid selection')
+    if (!row) throw new InvalidRequest('unavailable')
+    if (!Array.isArray(selection) || selection.length > 128) throw new InvalidRequest('invalid selection')
     if (selection.length) authorize(ctx,'expand')
     const capture = source.readEvidence(id,now)
     const evidence = Array.from(new Set(selection)).map(index => {
-      if (!Number.isInteger(index) || index < 0 || index >= capture.rows.length) throw Error('invalid selection')
+      if (!Number.isInteger(index) || index < 0 || index >= capture.rows.length) throw new InvalidRequest('invalid selection')
       return { index, ...capture.rows[index]! }
     })
     return { summary:summary(row,now), evidence, collecting:capture.collecting, truncated:capture.truncated,
@@ -60,10 +62,10 @@ export function createQuery(source: ReturnType<typeof createDiagnostics>, resolv
   }
   function respond(ctx:Principal,id:string,op:'ack'|'mute',period?:'hour'|'today'){
     const now=authorize(ctx,op)
-    if(!source.snapshot().alerts.some(a=>a.id===id && a.recoveredAt===undefined))throw Error('unknown incident')
+    if(!source.snapshot().alerts.some(a=>a.id===id && a.recoveredAt===undefined))throw new InvalidRequest('unknown incident')
     if(op==='ack')source.ack(id)
     else if(period==='hour'||period==='today')source.mute(id,now,period)
-    else throw Error('invalid mute period')
+    else throw new InvalidRequest('invalid mute period')
     return {id,op}
   }
   return { list, respond, expand, preview:(ctx: Principal,id:string,selection?:number[]) => project(ctx,id,'query',selection),

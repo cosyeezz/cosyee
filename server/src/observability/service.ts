@@ -77,6 +77,7 @@ export function createObservability(options:Options) {
     const page=await snapshot({analysis:{principal,grant,action}})
     authorize(principal,action)
     if(page.denied)throw Error('denied')
+    if(page.invalid)throw Error('invalid request')
     if(page.result===undefined) {
       if(action.op==='list' && !pipe.stats().accepted)return {rows:[]}
       throw Error('unavailable')
