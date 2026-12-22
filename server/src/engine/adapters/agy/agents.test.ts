@@ -40,12 +40,12 @@ describe('Agy 自定义 Agent 白名单', () => {
 
   it('Agent 文件显式写 tools 与 excludeDefaultComponents: false，不含 MCP meta 工具', () => {
     const agent = agyAgentForSpec(spec());
-    expect(agent.name).toMatch(/^cosyee-[0-9a-f]{16}$/);
+    expect(agent.name).toMatch(/^policy-[0-9a-f]{16}$/);
     expect(agent.content).toContain('name: ' + agent.name);
     expect(agent.content).toContain('tools: [ask_question, edit_file, manage_task, read_file, run_command, schedule, search_web, update_steps, write_file]');
     expect(agent.content).toContain('excludeDefaultComponents: false');
     expect(agent.content).not.toContain('excludeDefaultComponents: true');
-    for (const { name, content } of [agent, agySummaryAgent()]) expect(content.replaceAll(name, '')).not.toMatch(/cosyee/i);
+    for (const { content } of [agent, agySummaryAgent()]) expect(content).not.toMatch(/cosyee/i);
     for (const meta of AGY_MCP_META_TOOLS) expect(agent.tools).not.toContain(meta);
     for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow']) {
       expect(agent.tools).not.toContain(blocked);

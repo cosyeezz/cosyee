@@ -23,7 +23,7 @@ it('按策略生成并启动自定义 Agent 白名单，桥按策略裁剪，hoo
   const s = await f.start({ resources: { ...base, tools: { disableCategories: ['edit'] } } });
   const wire = await f.wire();
   const { name, content, argv } = await agentOf(f);
-  expect(name).toMatch(/^cosyee-[0-9a-f]{16}$/);
+  expect(name).toMatch(/^policy-[0-9a-f]{16}$/);
   expect(content).toContain('excludeDefaultComponents: false');
   expect(content).toContain('tools: [ask_question, edit_file, manage_task, read_file, run_command, schedule, search_web, update_steps, write_file]');
   expect(argv).toContain('--log-file');
@@ -106,7 +106,7 @@ it('手动压缩走宿主摘要并换新原生会话，摘要回注下一轮', a
   expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok', compacted: true });
   expect(s.native!.id).not.toBe(oldId);
   expect(s.native!.extra).toMatchObject({
-    agent: expect.stringMatching(/^cosyee-/), pendingSummary: '压缩摘要内容',
+    agent: expect.stringMatching(/^policy-/), pendingSummary: '压缩摘要内容',
   });
   expect(await s.context!()).toMatchObject({ usedTokens: null, windowTokens: null });
   const compaction = f.events.filter(e => e.kind === 'compaction')

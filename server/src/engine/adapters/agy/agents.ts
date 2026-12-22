@@ -87,9 +87,9 @@ function agentContent(name: string, tools: readonly string[], body = AGENT_BODY)
 /** 由工具白名单确定性生成 agent 名与文件内容；同名必然同内容。 */
 export function agyAgentForTools(tools: readonly string[], kind: 'policy' | 'summary' = 'policy'): AgyAgent {
   const sorted = [...new Set(tools)].sort();
-  // 名称保持 agy --agent 允许的 [A-Za-z0-9._-] 与可读前缀。
+  // 名称会进入 agy 的代理列表并可能发给模型，只用中性前缀；字符限于 --agent 允许的 [A-Za-z0-9._-]。
   const hash = createHash('sha256').update(JSON.stringify({ v: VERSION, kind, tools: sorted })).digest('hex').slice(0, 16);
-  const name = 'cosyee-' + hash;
+  const name = kind + '-' + hash;
   return { name, tools: sorted, content: agentContent(name, sorted, kind === 'summary' ? SUMMARY_BODY : AGENT_BODY) };
 }
 

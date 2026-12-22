@@ -79,7 +79,7 @@ export class AcpPeer {
 
   agent(cwd: string, tools: string[]) {
     const name = this.arg('--agent');
-    expect(name).toEqual(expect.stringMatching(/^cosyee-[0-9a-f]{16}$/));
+    expect(name).toEqual(expect.stringMatching(/^(?:policy|summary)-[0-9a-f]{16}$/));
     const content = readFileSync(path.join(cwd, 'config', 'agents', name + '.md'), 'utf8');
     expect(content.split('\n')).toEqual(expect.arrayContaining([
       'name: ' + name, 'tools: [' + tools.join(', ') + ']', 'excludeDefaultComponents: false',

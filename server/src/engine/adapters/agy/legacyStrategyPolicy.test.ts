@@ -76,7 +76,7 @@ it('模型探测、委派、旧会话回放、临时摘要、新建与续接都�
     expect(path.dirname(file)).toBe(path.join(f.spec.account.home, 'log'));
     expect(path.basename(file)).toMatch(/^cosyee-acp-[0-9a-f-]+\.log$/);
     logs.add(file);
-    if (i > 0) expect(p.arg('--agent')).toEqual(expect.stringMatching(/^cosyee-[0-9a-f]{16}$/));
+    if (i > 0) expect(p.arg('--agent')).toEqual(expect.stringMatching(/^(?:policy|summary)-[0-9a-f]{16}$/));
   }
   expect(logs.size).toBe(f.peers.length);
 });
