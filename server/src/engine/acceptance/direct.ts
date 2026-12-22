@@ -1,0 +1,162 @@
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import WebSocket from 'ws';
+import { startServer, type RunningServer } from '../../server.js';
+import type { Json } from '../../transcript.js';
+import { install, type Engine } from './cli.js';
+
+export function acceptance(parent: Engine, child: Engine) {
+  describe(`direct ${parent} → ${child}`, () => {
+    let root: string, cwd: string, server: RunningServer | undefined, socket: WebSocket | undefined;
+    let frames: Json[], account: string, sid: string;
+    function rows(): Json[] {
+      return fs.readdirSync(root).filter(f => /^\d+\.jsonl$/.test(f)).flatMap(f =>
+        fs.readFileSync(path.join(root, f), 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)));
+    }
+    const seen = (kind: string, tag: string) => rows().filter(r => r.kind === kind && r.tag === 'ACCEPT:' + tag);
+    async function api(url: string, body?: unknown) {
+      const response = await fetch(`http://127.0.0.1:${server!.port}/api/${url}`, body === undefined ? {} : {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await response.json() as Json;
+      expect(response.ok, url + ': ' + JSON.stringify(data)).toBe(true);
+      return data;
+    }
+    async function login(engine: Engine) {
+      const url = engine + '-accounts/login';
+      let state = await api(url, { method: 'apiKey', provider: 'openai', apiKey: 'synthetic-' + randomUUID() });
+      await vi.waitFor(async () => {
+        if (!['done', 'failed'].includes(state.status)) state = await api(url + '/' + state.loginId);
+        expect(['done','failed']).toContain(state.status);
+      }, 5000);
+      expect(state.status, JSON.stringify(state)).toBe('done');
+      return state.accountId as string;
+    }
+    async function start() {
+      server = await startServer({ port: 0, webDist: null, stateFile: path.join(root, 'state.json') });
+      socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+      socket.on('message', data => frames.push(JSON.parse(String(data))));
+      await once(socket, 'open');
+    }
+    async function stop() {
+      socket?.close(); socket = undefined;
+      await server?.stop(); server = undefined;
+    }
+    beforeEach(async () => {
+      frames = []; sid = randomUUID();
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-direct-'));
+      cwd = path.join(root, 'ws'); fs.mkdirSync(cwd);
+      vi.stubEnv('COSYEE_HOME', path.join(root, 'home'));
+      vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
+      vi.stubEnv('COSYEE_CLAUDE', path.join(root, 'absent'));
+      vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
+      vi.stubEnv('COSYEE_CODEX', install(root, 'codex'));
+      vi.stubEnv('COSYEE_PI', install(root, 'pi'));
+      await start();
+      await api('workspaces/open', { path: cwd });
+      account = await login(parent);
+      if (parent !== child) await login(child);
+      await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
+    }, 15000);
+    afterEach(async () => {
+      try {
+        await stop();
+        await vi.waitFor(() => {
+          for (const { pid } of rows().filter(r => r.kind === 'start')) {
+            try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') continue; throw e; }
+            throw Error('合成 CLI 未退出：' + pid);
+          }
+        }, 3000);
+      } finally { vi.unstubAllEnvs(); }
+    }, 12000);
+    const ws = (data: Json) => socket!.send(JSON.stringify(data));
+    function send(tag: string, isNew = false, sessionId = sid, owner = account, extra = '') {
+      const from = frames.length;
+      ws({ t: 'send', sessionId, cwd, id: randomUUID(), text: 'ACCEPT:' + tag + extra, isNew, account: isNew ? owner : undefined,
+        config: { engine: parent, model: parent === 'pi' ? 'openai/gpt-5' : 'gpt-5', effort: 'low', permissionMode: 'auto' } });
+      return () => frames.slice(from).filter(f => f.sessionId === sessionId || f.t === 'error' && !f.sessionId);
+    }
+    async function wait(check: () => boolean, label: string) {
+      try { await vi.waitUntil(check, { timeout: 6000, interval: 50 }); }
+      catch {
+        const events = frames.filter(f => ['status','error','stop','delegates'].includes(f.t)).slice(-8);
+        throw Error(label + ' ' + JSON.stringify(events).slice(-1800) + ' ' + JSON.stringify(rows().map(r =>
+          [r.kind, r.tag, r.error, r.body?.slice(0, 180)])).slice(-900));
+      }
+    }
+    async function terminal(events: () => Json[], tag: string, answer?: string) {
+      await wait(() => events().some(f => f.t === 'status' && f.status === 'idle') &&
+        (!answer || events().some(f => f.t === 'event' && JSON.stringify(f.e).includes(answer))), tag);
+      expect(seen('request', tag)).toMatchObject([{ engine: parent }]);
+      expect(events().filter(f => f.t === 'error' || f.t === 'status' && f.error)).toEqual([]);
+    }
+    async function dispatch(token: string, fresh = false, session = sid, owner = account) {
+      const tag = 'dispatch-' + token;
+      const events = send(tag, fresh, session, owner);
+      await terminal(events, tag, 'answer-' + token);
+      expect(seen('request', 'child-' + token)).toMatchObject([{ engine: child }]);
+      expect(seen('tool', tag)).toMatchObject([{ engine: parent, error: false, body: expect.stringContaining('answer-' + token) }]);
+      const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'done' && j.description === token);
+      expect(job).toMatchObject({ conversationId: expect.any(String), tail: expect.stringContaining('answer-' + token) });
+      return job;
+    }
+    it('首发与委派回传', async () => {
+      await terminal(send('hello-one', true), 'hello-one', 'answer-one');
+      await dispatch('first');
+    }, 18000);
+    it('重启再派且旧结果不复投', async () => {
+      await dispatch('before', true);
+      await stop(); await start();
+      await dispatch('after');
+      expect(seen('request', 'dispatch-after')[0].threadId).toBe(seen('request', 'dispatch-before')[0].threadId);
+      expect(seen('tool', 'dispatch-before')).toHaveLength(1);
+      expect(seen('request', 'child-before')).toHaveLength(1);
+      expect(rows().filter(r => r.kind === 'request' && r.text.includes('answer-before'))).toEqual([]);
+    }, 22000);
+    it('取消主轮和委派后续发', async () => {
+      const events = send('busy-stop', true);
+      await wait(() => seen('request', 'hold-stop').length === 1, '子代理未运行');
+      const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'running');
+      expect(job).toBeDefined();
+      ws({ t: 'delegate.stop', sessionId: sid, toolUseId: job.toolUseId });
+      ws({ t: 'interrupt', sessionId: sid });
+      await wait(() => events().some(f => f.jobs?.some((j: Json) => j.toolUseId === job.toolUseId && j.state === 'stopped')) &&
+        seen('cancel', 'busy-stop').length === 1 && seen('cancel', 'hold-stop').length === 1, '未取消');
+      await terminal(events, 'busy-stop');
+      await terminal(send('hello-resend'), 'hello-resend', 'answer-resend');
+    }, 27000);
+    it('回执前退出不复投', async () => {
+      const events = send('crash-once', true);
+      await wait(() => seen('request', 'crash-once').length > 0 && events().some(f => f.t === 'error' ||
+        f.t === 'stop' && f.info || f.t === 'status' && f.error), '未报告失败或未知');
+      await stop(); await start();
+      ws({ t: 'subscribe', sessionId: sid, cwd });
+      await wait(() => frames.some(f => f.t === 'replay' && f.sessionId === sid), '未恢复');
+      await stop();
+      expect(seen('request', 'crash-once')).toHaveLength(1);
+      expect(events().filter(f => f.e?.type === 'result' && f.e.subtype === 'success')).toEqual([]);
+    }, 22000);
+    it('双会话隔离', async () => {
+      const peer = randomUUID(), other = await login(parent);
+      const [a, b] = await Promise.all([dispatch('left', true), dispatch('right', true, peer, other)]);
+      expect(a.conversationId).not.toBe(b.conversationId);
+      for (const [token, foreign, owner, session, job] of [['left','right',account,sid,b], ['right','left',other,peer,a]] as const) {
+        const request = seen('request', 'dispatch-' + token)[0];
+        expect(path.basename(request.home ?? request.agent)).toBe(owner);
+        for (const r of [request, seen('request','child-' + token)[0]]) {
+          expect(r.leaked).toBe(false);
+          expect(r.engine === 'pi' ? r.home : r.agent).toBeUndefined();
+          expect(r.text).not.toContain(foreign);
+        }
+        expect(seen('tool', 'dispatch-' + token)[0].body).not.toContain(job.conversationId);
+        expect(JSON.stringify(frames.filter(f => f.sessionId === session))).not.toContain('answer-' + foreign);
+        const tag = 'inspect-' + token;
+        await terminal(send(tag, false, session, owner, ' target=' + job.conversationId), tag, 'Unknown conversation_id');
+        expect(seen('tool', tag)).toMatchObject([{ error: true, name: 'delegate_stop' }]);
+      }
+    }, 26000);
+  });
+}
