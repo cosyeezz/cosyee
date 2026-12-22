@@ -1,4 +1,5 @@
-import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -8,7 +9,8 @@ import { createAppTools } from './appTools.js';
 import { createLocalDualRuntime, type LocalDualOptions } from './assemble.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { openSession } from '../consumers/session.js';
-import type { EngineAdapter } from '../contract.js';
+import { runTurn } from '../consumers/turn.js';
+import { fault, type EngineAdapter } from '../contract.js';
 import { bindLocalDelegates } from './bindLocalDelegates.js';
 import { GenericDelegateBackend } from './delegateBackend.js';
 import type { DelegateBackend } from '../../delegate/backend.js';
@@ -185,14 +187,15 @@ it.each(['absolute','number','filename','implicit'])('认领旧 Pi 会话并保�
   vi.stubEnv('COSYEE_HOME',cwd);
   const file = join(cwd,'pi-sessions','chat.jsonl');
   const target = join(dir,'sessions','chat.jsonl');
-  const piAdapter = createPiAdapter({ machine:'local', install:async () => { throw Error('no VM'); },
+  const cli = { command:process.execPath, args:[fileURLToPath(new URL('../pi/fake-pi.mjs',import.meta.url))] };
+  const piAdapter = createPiAdapter({ machine:'local', locate:async () => cli, install:async () => { throw Error('no VM'); },
     accounts:async () => [{id:'worker',home:dir,label:'worker',state:'ready'}] });
-  const runtime = createLocalDualRuntime({...options,routing:undefined,piAdapter});
+  const runtime = createLocalDualRuntime({...options,routing:undefined,piAdapter,piLaunch:() => ({...cli,dir})});
   const nativeId = mode === 'absolute' ? file : mode === 'number' ? 'original' : mode === 'filename' ? 'chat.jsonl' : undefined;
   const context = {engine:'pi',accountId:'worker',nativeId,onNativeId:vi.fn(),
-    init:{sessionId:'chat',account:{id:'worker',dir},cwd,isNew:false,config:{model:'offline'}}} as unknown as Parameters<typeof runtime.open>[0];
+    init:{sessionId:'chat',account:{id:'worker',dir},cwd,isNew:false,config:{model:'test/one'}}} as unknown as Parameters<typeof runtime.open>[0];
   const header = {type:'session',id:'original',cwd};
-  const original = JSON.stringify(header) + '\n{"type":"message","id":"old"}\n';
+  const original = JSON.stringify(header) + '\n{"type":"message","message":{"entryId":"0","text":"old"}}\n';
   try {
     await expect(runtime.open(context)).rejects.toMatchObject({code:'SESSION_NOT_FOUND'});
     for (const mismatch of [{cwd:dir},{accountId:'other'}]) {
@@ -203,17 +206,20 @@ it.each(['absolute','number','filename','implicit'])('认领旧 Pi 会话并保�
     }
     writeFileSync(file,original);
     await expect(runtime.open({...context,accountId:'other'})).rejects.toThrow();
-    const add = vi.spyOn(runtime.registry,'add').mockImplementationOnce(() => { throw Error('registration failed'); });
+    const add = vi.spyOn(runtime.registry,'add').mockImplementationOnce(() => { throw fault('CONFLICT','registration failed'); });
     await expect(runtime.open(context)).rejects.toThrow('registration failed');
     expect(readFileSync(target,'utf8')).toBe(original);
     const session = await runtime.open(context);
     expect(await runtime.open(context)).toBe(session);
     expect(add).toHaveBeenCalledTimes(2);
     expect(runtime.nativeId('chat')).toBe('chat.jsonl');
+    const turn = await runTurn({session,info:await session.info()}, {
+      messageId:'resume', mode:'queue', content:[{type:'text',text:'next'}],
+    });
+    expect(turn).toMatchObject({outcome:'ok'});
     await runtime.release('chat',session);
-    appendFileSync(target,'{"type":"message","id":"next"}\n');
     await runtime.open(context);
-    expect(readFileSync(target,'utf8')).toContain('next');
+    expect(JSON.parse(readFileSync(target,'utf8'))).toMatchObject([{text:'old'},{text:expect.stringContaining('next')}]);
     expect(readFileSync(file,'utf8')).toBe(original);
     expect(context.onNativeId).not.toHaveBeenCalled();
     expect(readdirSync(join(dir,'sessions'))).toEqual(['chat.jsonl']);

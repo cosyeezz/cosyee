@@ -25,7 +25,16 @@ for (let i = 0; i < process.argv.length; i++) {
   if (process.argv[i] === '-e' && process.argv[i + 1]) extensionPaths.push(process.argv[i + 1]);
 }
 let sessionFile = arg('--session');
-const load = () => fs.existsSync(sessionFile) ? JSON.parse(fs.readFileSync(sessionFile, 'utf8')) : [];
+const load = () => {
+  if (!fs.existsSync(sessionFile)) return [];
+  const raw = fs.readFileSync(sessionFile, 'utf8');
+  if (raw.startsWith('{')) {
+    const [header, ...rows] = raw.trimEnd().split('\n').map(line => JSON.parse(line));
+    if (header.type !== 'session') throw Error('invalid session');
+    return rows.map(row => row.message);
+  }
+  return JSON.parse(raw);
+};
 const save = () => fs.writeFileSync(sessionFile, JSON.stringify(messages));
 let messages = load();
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
