@@ -76,8 +76,10 @@ it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻�
     return Response.json(page);
   }));
   const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
-  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = () => 'blob:test';
+    static revokeObjectURL = vi.fn();
+  });
   await act(async () => root.render(<Surface account="current" />));
   expect(cells().slice(0, 2)).toEqual(['tasks', 'files']);
   expect(cells().slice(-2)).toEqual(['usage', 'health']);
@@ -92,7 +94,11 @@ it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻�
   expect(requests.at(-1)).toMatchObject({ page: 2, snapshot: page.snapshot });
   await click('详情');
   await click('返回列表');
-  await click('导出本页脱敏 JSON');
+  vi.useFakeTimers();
+  const exportButton = [...document.querySelectorAll('button')].find(b => b.textContent === '导出本页脱敏 JSON');
+  await act(async () => exportButton!.click());
+  await vi.advanceTimersByTimeAsync(1000);
+  vi.useRealTimers();
   expect(download).toHaveBeenCalledTimes(1);
   act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
   expect(document.querySelector('.cz-service-scrim')).toBeNull();

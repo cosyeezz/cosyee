@@ -1,6 +1,7 @@
 import { createContext, lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import type { OptionalTool } from '../../core/toolbox/prefs';
 import { Dialog } from '../kit/Dialog';
+import { ErrorBoundary } from '../kit/ErrorBoundary';
 import './ServiceTools.css';
 
 const Usage = lazy(async () => {
@@ -42,6 +43,7 @@ export function ServiceDialog({ id, account, session, close }: {
 }) {
   return <Dialog title={id === 'usage' ? '新用量明细' : '系统健康'} size="xl" dismiss="outside"
     scrimClassName="cz-service-scrim" onClose={close}>
+    <ErrorBoundary resetKey={id} fallback={() => <p role="alert">面板加载失败，请刷新后重试。</p>}>
     <Suspense fallback={<p role="status">正在加载…</p>}>
       {id === 'health' ? <Health /> : <>
         <p className="cz-service-note">镜像数据，金额按新估价计算，以旧用量为准</p>
@@ -49,5 +51,6 @@ export function ServiceDialog({ id, account, session, close }: {
           <p role="status">没有可用账号，请先在总用量中选择账号，或打开已绑定账号的会话。</p>}
       </>}
     </Suspense>
+    </ErrorBoundary>
   </Dialog>;
 }

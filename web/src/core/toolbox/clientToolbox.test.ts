@@ -11,7 +11,7 @@ import {
   type ClientToolboxSyncOptions,
 } from './clientToolbox';
 import { TOOLBOX_TOOL_IDS, defaultToolboxLayout, type ToolboxToolId } from './prefs';
-import { TOOL_DEFS, TOOL_DEF_BY_ID } from './registry';
+import { OPTIONAL_TOOLS, TOOL_DEFS, TOOL_DEF_BY_ID } from './registry';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -22,11 +22,13 @@ function emptyActive(): Record<ToolboxToolId, boolean> {
 }
 
 describe('工具箱注册表（registry）', () => {
-  it('包含全部 12 个工具，与 TOOLBOX_TOOL_IDS 一一对应', () => {
+  it('12 个常驻工具与 TOOLBOX_TOOL_IDS 一一对应，两个可选工具仅按开关注册', () => {
     expect(TOOL_DEFS).toHaveLength(12);
     expect(TOOL_DEFS.map((t) => t.id)).toEqual([...TOOLBOX_TOOL_IDS]);
-    expect(TOOL_DEF_BY_ID.size).toBe(12);
-    for (const t of TOOL_DEFS) {
+    expect(OPTIONAL_TOOLS.map(t => t.id)).toEqual(['usage', 'health']);
+    expect(TOOL_DEF_BY_ID.size).toBe(14);
+    expect(buildClientToolDescs(vi.fn(), ['health']).map(t => t.id)).toEqual([...TOOLBOX_TOOL_IDS, 'health']);
+    for (const t of [...TOOL_DEFS, ...OPTIONAL_TOOLS]) {
       expect(t.name.length).toBeGreaterThan(0);
       expect(t.iconName.length).toBeGreaterThan(0);
       expect(TOOL_DEF_BY_ID.get(t.id)).toBe(t);
