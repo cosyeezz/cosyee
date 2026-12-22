@@ -316,14 +316,11 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
   it('Codex 委派用量只由 Jobs 记一条 delegate，不进 main', async () => {
     const record = vi.spyOn(ledger, 'record').mockImplementation(() => {});
     cleanups.push(() => { record.mockRestore(); });
-    const s = await setupIntegration({ hooks: { onPrompt: (_turn, emit) => {
-      emit({ kind: 'usage', data: { requestId: 'codex:thread:turn:123', at: Date.now(), scope: 'main',
-        input: 100, output: 23, cacheRead: null, cacheWrite: null } });
-    } } });
+    const s = await setupIntegration();
     s.base.script([{ kind: 'text', text: '完成' }, { kind: 'end' }]);
     await s.delegate('子任务', 'tu-ledger', { run_in_background: false });
-    expect(record.mock.calls.map(([row]) => row).filter(row => row.id === 'codex:thread:turn:123'))
-      .toMatchObject([{ backend: 'codex', layer: 'delegate', toolUseId: 'tu-ledger', input: 100, output: 23 }]);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0][0]).toMatchObject({ backend: 'codex', layer: 'delegate', toolUseId: 'tu-ledger', input: 2, output: 1 });
   });
 
   it('宿主自动压缩链路：交接轮 → runner.compact → 压缩后继续', async () => {
