@@ -12,7 +12,7 @@ import { install, type Engine } from './cli.js';
 export function acceptance(parent: Engine, child: Engine) {
   describe(`direct ${parent} → ${child}`, () => {
     let root: string, cwd: string, server: RunningServer | undefined, socket: WebSocket | undefined;
-    let frames: Json[], account: string, sid: string;
+    let frames: Json[], account: string, worker: string, sid: string;
     function rows(): Json[] {
       return fs.readdirSync(root).filter(f => /^\d+\.jsonl$/.test(f)).flatMap(f =>
         fs.readFileSync(path.join(root, f), 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)));
@@ -53,12 +53,14 @@ export function acceptance(parent: Engine, child: Engine) {
       vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
       vi.stubEnv('COSYEE_CLAUDE', path.join(root, 'absent'));
       vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
+      vi.stubEnv('PI_CODING_AGENT_DIR', path.join(root, 'unrelated-pi'));
+      vi.stubEnv('OPENAI_API_KEY', 'synthetic-unrelated');
       vi.stubEnv('COSYEE_CODEX', install(root, 'codex'));
       vi.stubEnv('COSYEE_PI', install(root, 'pi'));
       await start();
       await api('workspaces/open', { path: cwd });
       account = await login(parent);
-      if (parent !== child) await login(child);
+      worker = parent === child ? account : await login(child);
       // 在已有账号的启动环境下验收；运行中新增 Codex 账号的可用性另行复现。
       if (child === 'codex') { await stop(); await start(); }
       await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
@@ -100,9 +102,9 @@ export function acceptance(parent: Engine, child: Engine) {
       expect(seen('request', tag)).toMatchObject([{ engine: parent }]);
       expect(events().filter(f => f.t === 'error' || f.t === 'status' && f.error)).toEqual([]);
     }
-    async function dispatch(token: string, fresh = false, session = sid, owner = account) {
+    async function dispatch(token: string, fresh = false, session = sid, owner = account, selected?: string) {
       const tag = 'dispatch-' + token;
-      const events = send(tag, fresh, session, owner);
+      const events = send(tag, fresh, session, owner, selected ? ' owner=' + selected : '');
       await terminal(events, tag, 'answer-' + token);
       expect(seen('request', 'child-' + token)).toMatchObject([{ engine: child }]);
       expect(seen('tool', tag)).toMatchObject([{ engine: parent, error: false, body: expect.stringContaining('answer-' + token) }]);
@@ -110,6 +112,11 @@ export function acceptance(parent: Engine, child: Engine) {
       expect(job).toMatchObject({ conversationId: expect.any(String), tail: expect.stringContaining('answer-' + token) });
       return job;
     }
+    if (parent === 'codex' && child === 'codex') it('运行中新登录的 Codex 账号可直接委派', async () => {
+      const added = await login(child);
+      await dispatch('added', true, sid, account, added);
+      expect(path.basename(seen('request', 'child-added')[0].home)).toBe(added);
+    }, 12000);
     it('首发与委派回传', async () => {
       await terminal(send('hello-one', true), 'hello-one', 'answer-one');
       await dispatch('first');
@@ -155,22 +162,41 @@ export function acceptance(parent: Engine, child: Engine) {
     }, 22000);
     it('双会话隔离', async () => {
       const peer = randomUUID(), other = await login(parent);
-      const [a, b] = await Promise.all([dispatch('left', true), dispatch('right', true, peer, other)]);
+      const second = parent === child ? other : await login(child);
+      await stop(); await start();
+      const [a, b] = await Promise.all([dispatch('left', true, sid, account, worker), dispatch('right', true, peer, other, second)]);
       expect(a.conversationId).not.toBe(b.conversationId);
       for (const [token, foreign, owner, session, job] of [['left','right',account,sid,b], ['right','left',other,peer,a]] as const) {
         const request = seen('request', 'dispatch-' + token)[0];
         expect(path.basename(request.home ?? request.agent)).toBe(owner);
-        for (const r of [request, seen('request','child-' + token)[0]]) {
-          expect(r.leaked).toBe(false);
-          expect(r.engine === 'pi' ? r.home : r.agent).toBeUndefined();
+        const delegated = seen('request', 'child-' + token)[0];
+        expect(path.basename(delegated.home ?? delegated.agent)).toBe(token === 'left' ? worker : second);
+        for (const r of [request, delegated]) {
+          expect.soft(r.leaked).toBe(false);
+          expect.soft(r.engine === 'pi' ? r.home : r.agent, r.tag).toBeUndefined();
           expect(r.text).not.toContain(foreign);
         }
         expect(seen('tool', 'dispatch-' + token)[0].body).not.toContain(job.conversationId);
         expect(JSON.stringify(frames.filter(f => f.sessionId === session))).not.toContain('answer-' + foreign);
-        const tag = 'inspect-' + token;
-        await terminal(send(tag, false, session, owner, ' target=' + job.conversationId), tag, 'Unknown conversation_id');
-        expect(seen('tool', tag)).toMatchObject([{ error: true, name: 'delegate_stop' }]);
+        expect(JSON.stringify(frames.filter(f => f.sessionId === session))).not.toContain(job.conversationId);
       }
-    }, 26000);
+      // 用正在执行的委派和真实 result_id 做反向检查，不能用无效编号代替越权请求。
+      const started = send('background-live');
+      await terminal(started, 'background-live', 'conversation_id');
+      await wait(() => seen('request', 'hold-live').length === 1, '后台委派未运行');
+      const live = started().flatMap(f => f.jobs ?? []).find(j => j.description === 'live');
+      const operate = async (tag: string, session: string, target: string, expected: string, error: boolean) => {
+        await terminal(send(tag, false, session, account, ' target=' + target), tag, expected);
+        const result = seen('tool', tag);
+        expect(result).toMatchObject([{ error, body: expect.stringContaining(expected) }]);
+        return result[0].body as string;
+      };
+      await operate('inspect-peer', peer, live.conversationId, 'Unknown conversation_id', true);
+      const stopped = await operate('inspect-own', sid, live.conversationId, 'result_id:', false);
+      const resultId = stopped.match(/result_id: ([\w-]+)/)?.[1];
+      expect(resultId).toBeTruthy();
+      await operate('read-peer', peer, resultId!, 'Unknown result_id', true);
+      await operate('read-own', sid, resultId!, live.conversationId, false);
+    }, 35000);
   });
 }

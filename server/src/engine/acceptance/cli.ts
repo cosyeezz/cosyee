@@ -95,6 +95,11 @@ async function receive(m) {
   log('request', { tag, text, threadId, home: env.CODEX_HOME, agent: env.PI_CODING_AGENT_DIR,
     leaked: !!(env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY), id: pi ? m.id : p.clientUserMessageId });
   if (tag.startsWith('ACCEPT:crash-')) process.exit(11);
+  if (pi && argv.includes('--session')) {
+    const file = argv[argv.indexOf('--session') + 1];
+    if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ type: 'session', id: threadId, cwd: process.cwd() }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ type: 'message', message: { role: 'user', content: text } }) + '\n');
+  }
   const turnId = randomUUID();
   Object.assign(s, { tag, turn: turnId, abort: new AbortController() });
   reply({ turn: { id: turnId } });
@@ -102,12 +107,13 @@ async function receive(m) {
   const token = tag.split('-').at(-1);
   if (tag.includes('hold-')) return;
   let answer = 'answer-' + token;
-  if (/^ACCEPT:(dispatch|busy|inspect)-/.test(tag)) {
-    const inspect = tag.includes('inspect-');
-    const cid = text.match(/target=(\w[\w-]*)/)?.[1];
-    const name = inspect ? 'delegate_stop' : 'delegate';
-    const args = inspect ? { conversation_id: cid } : { agent: 'general-purpose', description: token,
-      prompt: 'ACCEPT:' + (tag.includes('busy-') ? 'hold-' : 'child-') + token, run_in_background: false };
+  if (/^ACCEPT:(dispatch|busy|inspect|read|background)-/.test(tag)) {
+    const target = text.match(/target=([\w-]+)/)?.[1];
+    const background = tag.includes('background-');
+    const name = tag.includes('inspect-') ? 'delegate_stop' : tag.includes('read-') ? 'delegate_result' : 'delegate';
+    const args = name === 'delegate_stop' ? { conversation_id: target } : name === 'delegate_result' ? { result_id: target } :
+      { agent: 'general-purpose', description: token, account_id: text.match(/owner=([\w-]+)/)?.[1],
+        prompt: 'ACCEPT:' + (background || tag.includes('busy-') ? 'hold-' : 'child-') + token, run_in_background: background };
     const result = await invoke(s, name, args, 'call_' + token);
     const body = result.content.map(c => c.text).join('\n');
     log('tool', { tag, body, name, error: !!result.isError, threadId });
