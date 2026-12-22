@@ -135,7 +135,7 @@ it('切换运行位置随新引擎一起保存，普通开关不带位置', asyn
   expect(chosen()).toEqual(['虚拟机']);
   expect(document.activeElement).toBe(place('虚拟机'));
   expect(group()!.hasAttribute('aria-disabled')).toBe(false);
-  for (const text of ['重启后改用虚拟机', '只有 Codex 与 Pi', '服务会拒绝启动', '请在方便时手动重启服务']) expect(host.textContent).toContain(text);
+  for (const text of ['重启后改用虚拟机', '只有 Codex 与 Pi', '服务会拒绝启动', '设置环境变量 COSYEE_ENGINE_V2=off 启动，再在这里改为本机', '请在方便时手动重启服务']) expect(host.textContent).toContain(text);
 
   answer(placed('wsl2', 'direct', state(false, true)));
   await click(0);
