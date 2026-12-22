@@ -114,10 +114,10 @@ export class MainSession {
   get state() { return this.mirror; }
   get stop() { return this.stopped; }
 
-  start() {
+  start(onEnd?: () => void) {
     if (!this.tracking) this.tracking = this.track().catch((error) => {
       if (!this.controller.signal.aborted) this.options.onError?.(error);
-    });
+    }).finally(onEnd);
     return this;
   }
 
@@ -411,12 +411,30 @@ export class MainSession {
   }
 }
 
+// 本机注册中心已有同步校验，不为观察者加载运行时，也不要求远端包装提供相同的对象身份。
+interface MainRegistry extends EngineRegistry {
+  isCurrent?(session: EngineSession): boolean;
+}
+
+interface MainHandle extends EngineSession {
+  readonly recoveryInvalidated?: boolean;
+  check?(): void;
+  readonly record?: { account: AccountRef };
+  readonly stream?: { epoch: string; seq: number };
+  describe?(): EngineSessionInfo;
+}
+
+// 在首次读取 info 前固定本机绑定或订阅远端变更，结果核验和发布之间不再让出执行权。
+type ReadBinding = (begin: (session: MainHandle) => void) => Promise<Binding>;
+
 /** 每个运行会话共享一个观察者；关闭页面只取消页面订阅，运行实例回收时调用 release。 */
 export class MainSessions {
-  private readonly active = new Map<string, MainSession>();
+  private readonly active = new Map<string, { main: MainSession; accountId: string }>();
+  private readonly remoteChecks = new Set<() => void>();
+  private disposed?: Promise<void>;
 
   constructor(
-    readonly registry: EngineRegistry,
+    readonly registry: MainRegistry,
     private readonly options: (info: EngineSessionInfo) => MainOptions = () => ({}),
     private readonly stops?: StopStore,
   ) {}
@@ -425,64 +443,156 @@ export class MainSessions {
     return JSON.stringify([machine, id]);
   }
 
-  private invalidated(session: EngineSession) {
-    return session.machine === this.registry.machine && 'recoveryInvalidated' in session
-      && session.recoveryInvalidated === true;
+  private local(session: MainHandle) {
+    if (session.machine !== this.registry.machine) return;
+    // 旧进程可能仍占注册槽，恢复已判失效的句柄不得继续复用。
+    if (session.recoveryInvalidated) throw fault('SESSION_CLOSED', '会话绑定已失效，请重新打开会话。');
+    if (!this.registry.isCurrent) return;
+    if (!this.registry.isCurrent(session)) throw fault('SESSION_CLOSED', '会话已释放');
+    session.check?.(); // 注销开始到句柄从注册中心移除之间，isCurrent 仍为 true。
+    return session;
+  }
+
+  private check(binding?: Binding) {
+    if (this.disposed) throw fault('SESSION_CLOSED', '主会话观察已关闭');
+    if (!binding) return;
+    const local = this.local(binding.session);
+    if (local?.record) checkBinding(binding.info, local.record.account);
+    if (local?.stream && local.describe) {
+      if (local.stream.epoch !== binding.info.epoch) throw fault('SESSION_CLOSED', '会话已释放');
+      if (local.stream.seq !== binding.info.lastSeq) binding.info = local.describe();
+    }
   }
 
   /** 轮询只读已有观察者，避免为尚未到期或仍忙的冷会话开订阅。 */
   peek(id: string, machine?: string) {
-    const main = this.active.get(this.key(id, machine));
-    return main && !this.invalidated(main.session) ? main : undefined;
+    const entry = this.active.get(this.key(id, machine));
+    if (!entry) return;
+    const { main } = entry;
+    try {
+      const local = this.local(main.session);
+      // 仅跟随句柄实际换号。updated 报告的绑定差异须留给冷队列投前复核。
+      if (local?.record && local.describe && local.record.account.accountId !== entry.accountId) {
+        main.binding.info = local.describe();
+        entry.accountId = local.record.account.accountId;
+      }
+      return main;
+    } catch (error) {
+      if (!(error instanceof EngineFault) || error.code !== 'SESSION_CLOSED') throw error;
+      void this.release(id, machine);
+    }
+  }
+
+  private refresh(binding: Binding, info: EngineSessionInfo) {
+    if (binding.info.epoch !== info.epoch) return false;
+    if (binding.info.lastSeq <= info.lastSeq) binding.info = info;
+    return true;
   }
 
   /** 页面 PATCH 可能只成功一部分，以会话的实际绑定为准，不为冷会话创建观察者。 */
   updated(info: EngineSessionInfo) {
     const main = this.peek(info.sessionId, info.account.machine);
-    // 本机旧实例迟到的 PATCH 结果不能覆盖新绑定；同一实例内的换号仍以实际元数据为准。
-    if (main && (info.account.machine !== this.registry.machine || info.epoch === main.binding.info.epoch)) {
-      main.binding.info = info;
-    }
+    if (main) this.refresh(main.binding, info);
   }
 
   private attach(binding: Binding) {
-    const key = this.key(binding.info.sessionId, binding.session.machine);
-    const current = this.active.get(key);
-    // 等待账号校验或 info() 时，原绑定可能已经失效，不能把旧请求转交给新账号。
-    if (this.invalidated(binding.session)) {
-      throw fault('SESSION_CLOSED', '会话绑定已失效，请重新打开会话。若旧进程尚未确认退出，请稍后再试。');
-    }
-    if (current && !this.invalidated(current.session)) {
+    this.check(binding);
+    const { sessionId, machine } = binding.session;
+    const current = this.peek(sessionId, machine);
+    if (current) {
       // registry.session 可能返回同 id 的新句柄（如远端包装）；关闭它反而会停掉同一底层会话，
       // 因此复用当前句柄，只刷新会话元数据。
-      current.binding.info = binding.info;
+      if (!this.refresh(current.binding, binding.info)) throw fault('SESSION_CLOSED', '会话已释放');
       return current;
     }
     const options = this.options(binding.info);
+    this.check();
     const local = binding.session.machine === this.registry.machine && binding.info.kind === 'chat';
     const main = new MainSession(binding, local && this.stops ? { ...options, stops: this.stops } : options);
-    this.active.set(key, main);
-    // 先同步发布新实例，再只撤下旧实例的订阅，不按 key 异步删除。
-    if (current) void current.detach().catch((error) => options.onError?.(error));
-    return main.start();
+    // 宿主的 options、loadStop 等同步回调也可能关停或注销引擎。
+    try { this.check(binding); }
+    catch (error) {
+      void main.detach();
+      throw error;
+    }
+    const key = this.key(sessionId, machine);
+    this.active.set(key, { main, accountId: binding.info.account.accountId });
+    return main.start(() => {
+      // 旧流可能在新观察者挂接后才结束，只清理它自己的订阅。
+      if (this.active.get(key)?.main === main) void this.release(sessionId, machine);
+    });
   }
 
   async open(options: NewSession) {
-    return this.attach(await openSession(this.registry, options, 'chat'));
+    this.check();
+    return this.attachAfter(begin => openSession(this.registry, options, 'chat', begin));
+  }
+
+  // 远端每次取得的都是新包装，只在读描述与查账号期间监听同机的删除和绑定变更。
+  private watchRemote({ sessionId, machine }: EngineSession) {
+    const state: { removed?: boolean; engines?: boolean; switched?: boolean; info?: EngineSessionInfo } = {};
+    const off = this.registry.watch(change => {
+      if (change.machine !== machine) return;
+      if (change.kind === 'engines') state.engines = true;
+      if (change.kind === 'session.removed' && change.sessionId === sessionId) state.removed = true;
+      if (change.kind === 'session' && change.info.sessionId === sessionId) {
+        if (state.info && state.info.account.accountId !== change.info.account.accountId) state.switched = true;
+        state.info = change.info;
+      }
+    });
+    this.remoteChecks.add(off);
+    return { state, off };
   }
 
   async resume(id: string, target?: Partial<Target>): Promise<MainSession>;
   async resume(id: string, target: Partial<Target>, current: (binding: Binding) => boolean): Promise<MainSession | undefined>;
   async resume(id: string, target: Partial<Target> = {}, current?: (binding: Binding) => boolean) {
-    const binding = await resumeSession(this.registry, id, target);
-    // 等账号校验时会话可能已被删除，不能在 session.removed 之后又挂上旧观察者。
-    if (current && !current(binding)) return;
-    return this.attach(binding);
+    this.check();
+    const session = await this.registry.session(id, target.machine);
+    return this.attachAfter(begin => {
+      begin(session);
+      return resumeSession(this.registry, session, target);
+    }, current);
+  }
+
+  private async attachAfter(read: ReadBinding): Promise<MainSession>;
+  private async attachAfter(read: ReadBinding, current?: (binding: Binding) => boolean): Promise<MainSession | undefined>;
+  private async attachAfter(read: ReadBinding, current?: (binding: Binding) => boolean) {
+    let remote: ReturnType<MainSessions['watchRemote']> | undefined;
+    let record: MainHandle['record'];
+    const begin = (session: MainHandle) => {
+      this.check();
+      if (session.machine !== this.registry.machine) remote = this.watchRemote(session);
+      else record = session.record;
+    };
+    try {
+      const binding = await read(begin);
+      const session: MainHandle = binding.session;
+      // 注销不发 removed。只有远端引擎清单变化时，才请对端复核原包装的代次。
+      if (remote?.state.engines && !remote.state.removed) {
+        this.check();
+        await session.info();
+      }
+      if (current && !current(binding)) return;
+      if (remote?.state.removed) throw fault('SESSION_CLOSED', '会话已释放');
+      // 即使换回原账号，之前校验的绑定也已失效。
+      if (remote ? remote.state.switched : session.record !== record) throw fault('CONFLICT', '会话绑定已变更');
+      const latest = remote?.state.info;
+      if (latest) {
+        checkBinding(latest, binding.info.account);
+        if (!this.refresh(binding, latest)) throw fault('SESSION_CLOSED', '会话已释放');
+      }
+      return this.attach(binding);
+    } finally {
+      if (remote && this.remoteChecks.delete(remote.off)) remote.off();
+    }
   }
 
   /** 本机冷重试通过账号校验后，同步复核排期并取得句柄，避免为已取消的请求创建观察者。 */
   async resumeCold(account: AccountRef, acquire: () => Binding | undefined) {
+    this.check();
     await checkResumeAccount(this.registry, account);
+    this.check();
     const binding = acquire();
     if (!binding) return;
     checkBinding(binding.info, account);
@@ -490,10 +600,14 @@ export class MainSessions {
   }
 
   async observe(id: string, machine?: string) {
+    this.check();
     const current = this.peek(id, machine);
     if (current) return current;
     const session = await this.registry.session(id, machine);
-    return this.attach({ session, info: await session.info() });
+    return this.attachAfter(async begin => {
+      begin(session);
+      return { session, info: await session.info() };
+    });
   }
 
   async deliver(id: string, message: EngineMessage, create?: NewSession, machine?: string) {
@@ -504,19 +618,32 @@ export class MainSessions {
       if (!create || !(error instanceof EngineFault) || error.code !== 'SESSION_NOT_FOUND') throw error;
       main = await this.open({ ...create, sessionId: id, machine: machine ?? create.machine });
     }
+    this.check(main.binding);
+    if (this.peek(id, main.session.machine) !== main) throw fault('SESSION_CLOSED', '会话观察已释放');
     if (create) checkBinding(main.binding.info, create);
     return main.send(message);
   }
 
   async release(id: string, machine?: string) {
     const key = this.key(id, machine);
-    const main = this.active.get(key);
+    const main = this.active.get(key)?.main;
     this.active.delete(key);
     await main?.detach();
   }
 
-  async dispose() {
-    const handles = [...this.active.values()];
+  dispose() {
+    if (this.disposed) return this.disposed;
+    // abort 会同步通知远端退订，调用方可能在 close 返回之前重入。
+    let finish!: (closed: Promise<void>) => void;
+    this.disposed = new Promise<void>(resolve => { finish = resolve; });
+    finish(this.close());
+    return this.disposed;
+  }
+
+  private async close() {
+    for (const off of this.remoteChecks) off();
+    this.remoteChecks.clear();
+    const handles = Array.from(this.active.values(), entry => entry.main);
     this.active.clear();
     await Promise.all(handles.map((main) => main.detach()));
   }

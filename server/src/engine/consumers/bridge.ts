@@ -29,7 +29,7 @@ export interface BridgeOptions {
   /** 新建会话时未指定引擎类型才使用的默认类型；不按引擎名写任何业务分支。 */
   defaultType?: string;
   machine?: string;
-  /** 仅本机页面的显式订阅。观察者已挂接，替换或撤销订阅时 signal 失效。 */
+  /** 仅本机页面的显式订阅，初始快照或补发及 watch 交付完成后触发一次。 */
   onSubscribe?(main: MainSession, signal: AbortSignal): void;
   onDelegate?: (msg: DelegateMsg, client: BridgeClient, sessions: MainSessions) => void | Promise<void>;
 }
@@ -43,7 +43,8 @@ interface Subscription {
   pending: boolean;
   stopped: boolean;
   initializing: boolean;
-  deferred: ServerMsg[];
+  deferred: DeferredWatch;
+  notify?: boolean;
   requests: EngineRequest[];
   unwatch?: () => void;
   controller?: AbortController;
@@ -54,6 +55,94 @@ interface Subscription {
 
 interface ClientState {
   subs: Map<string, Subscription>;
+}
+
+// 历史压力样本的 4096 次轻量刷新可原样通过。每订阅的 watch 预算取共享事件窗的 1/4。
+const WATCH_COUNT = 4096;
+const WATCH_BYTES = 4 * 1024 * 1024;
+const watchStates = new Set<ServerMsg['t']>([
+  'stop', 'prompts', 'delegates', 'browser_cards', 'vault_cards', 'decisions', 'mode',
+]);
+type WatchFrame = { t: ServerMsg['t']; json: string; bytes: number; generation: number };
+
+/** 只给初始化中的 MainSession.watch 排队。按到达顺序投递，按完整状态类型索引可替换项。 */
+class DeferredWatch {
+  private readonly frames = new Set<WatchFrame>();
+  private readonly states = new Map<ServerMsg['t'], Set<WatchFrame>>();
+  private bytes = 0;
+  private generation = 0;
+
+  get length() { return this.frames.size; }
+
+  private remove(frame: WatchFrame) {
+    this.frames.delete(frame);
+    this.states.get(frame.t)?.delete(frame);
+    this.bytes -= frame.bytes;
+  }
+
+  push(msg: ServerMsg, previous?: WatchFrame): WatchFrame | { reason: string; extra?: ServerMsg } {
+    // 固定入队时的线格式和 UTF-8 大小，避免共享对象后续变化或压缩时重复序列化。
+    let json: string;
+    try { json = JSON.stringify(msg); } catch { return { reason: '帧无法序列化' }; }
+    if (!json) return { reason: '帧无效' };
+    // 多端同步收到同一广播时共用不可变字符串。按实际内容比较，可变对象即使被复用也不会串帧。
+    let bytes: number;
+    if (previous && previous.json === json) {
+      json = previous.json;
+      bytes = previous.bytes;
+    } else bytes = Buffer.byteLength(json);
+    if (bytes > WATCH_BYTES) return { reason: '单帧超限' };
+    if (this.length >= WATCH_COUNT || this.bytes + bytes > WATCH_BYTES) {
+      // 只走七类状态和实际删除的项。即使队头堆满瞬态帧，也不会反复扫描它们。
+      for (const [kind, group] of this.states) {
+        const keep = kind === msg.t ? 0 : 1;
+        for (const old of group) {
+          if (group.size <= keep) break;
+          this.remove(old);
+        }
+      }
+      if (this.length >= WATCH_COUNT || this.bytes + bytes > WATCH_BYTES) {
+        return { reason: '缓冲超限', extra: watchStates.has(msg.t) ? undefined : msg };
+      }
+    }
+    const frame = { t: msg.t, json, bytes, generation: this.generation };
+    this.frames.add(frame);
+    this.bytes += bytes;
+    if (watchStates.has(msg.t)) {
+      let group = this.states.get(msg.t);
+      if (!group) this.states.set(msg.t, group = new Set());
+      group.add(frame);
+    }
+    return frame;
+  }
+
+  /** 只覆盖读快照之前的积压，组装和发送期间重入的 watch 均属下一批。 */
+  beginSnapshot() { this.generation++; }
+
+  cover(msg: ServerMsg) {
+    const group = this.states.get(msg.t);
+    if (!group?.size) return;
+    const current = JSON.stringify(msg);
+    for (const frame of group) {
+      if (frame.generation === this.generation) break;
+      // 相同内容保留旧协议的无游标通知。
+      if (frame.json !== current) this.remove(frame);
+    }
+  }
+
+  *drain(transientOnly = false): Generator<ServerMsg> {
+    // 先归还容量再交给客户端。迭代期间同步重入的刷新排到所有已入队帧之后。
+    for (const frame of this.frames) {
+      this.remove(frame);
+      if (!transientOnly || !watchStates.has(frame.t)) yield JSON.parse(frame.json);
+    }
+  }
+
+  clear() {
+    this.frames.clear();
+    this.states.clear();
+    this.bytes = 0;
+  }
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -138,6 +227,7 @@ function emptyFrames(sessionId: string): ServerMsg[] {
  */
 export class EngineSocketBridge {
   private readonly clients = new Map<BridgeClient, ClientState>();
+  private lastWatch?: WatchFrame;
 
   constructor(readonly sessions: MainSessions, private readonly options: BridgeOptions = {}) {}
 
@@ -210,7 +300,7 @@ export class EngineSocketBridge {
   private makeSub(client: BridgeClient, sessionId: string, machine: string): Subscription {
     return {
       client, sessionId, machine, key: this.keyOf(machine, sessionId),
-      pending: false, stopped: false, initializing: false, deferred: [], requests: [],
+      pending: false, stopped: false, initializing: false, deferred: new DeferredWatch(), requests: [],
     };
   }
 
@@ -220,8 +310,11 @@ export class EngineSocketBridge {
     sub.unwatch?.();
     sub.unwatch = undefined;
     sub.controller?.abort();
-    sub.deferred.length = 0;
+    sub.initializing = false;
+    this.lastWatch = undefined;
+    sub.deferred.clear();
     sub.requests = [];
+    sub.lastPrompts = undefined;
   }
 
   private removeSub(sub: Subscription) {
@@ -247,24 +340,44 @@ export class EngineSocketBridge {
   private onWatch(sub: Subscription, msg: ServerMsg) {
     if (sub.stopped) return;
     if (sub.initializing) {
-      sub.deferred.push(msg);
+      const result = sub.deferred.push(msg, this.lastWatch);
+      if ('reason' in result) this.failInit(sub, result.reason, result.extra);
+      else this.lastWatch = result;
       return;
     }
     this.deliver(sub, msg);
+  }
+
+  private failInit(sub: Subscription, reason: string, extra?: ServerMsg) {
+    // 全量重连不能恢复瞬态消息。先停止收取，限内的瞬态帧按序送完，再明确告知本订阅失效。
+    sub.unwatch?.();
+    sub.unwatch = undefined;
+    sub.controller?.abort();
+    for (const msg of sub.deferred.drain(true)) this.deliver(sub, msg);
+    if (extra) this.deliver(sub, extra);
+    if (sub.stopped) return;
+    this.removeSub(sub);
+    this.safeSend(sub.client, { t: 'error', sessionId: sub.sessionId,
+      message: `订阅初始化${reason}，请重连后省略游标重新订阅，获取全量快照` });
   }
 
   private attachMain(sub: Subscription, main: MainSession, after?: EventCursor) {
     sub.main = main;
     sub.pending = false;
     sub.initializing = true;
-    sub.deferred = [];
-    sub.requests = this.currentRequests(main);
-    // 新连接/重连不新建计时器；watch 读取的就是 MainSession/SessionCards 的唯一状态。
-    sub.unwatch = main.watch((msg) => this.onWatch(sub, msg));
     const controller = new AbortController();
     sub.controller = controller;
+    try {
+      sub.requests = this.currentRequests(main);
+      // 新连接/重连不新建计时器；watch 读取的就是 MainSession/SessionCards 的唯一状态。
+      const unwatch = main.watch((msg) => this.onWatch(sub, msg));
+      if (sub.stopped) { unwatch(); return; }
+      sub.unwatch = unwatch;
+    } catch (error) {
+      this.removeSub(sub);
+      throw error;
+    }
     sub.task = this.pump(sub, main, after, controller);
-    return controller.signal;
   }
 
   /** 订阅自身维护请求列表，不依赖 MainSession.track 迭代到同一事件的时序。 */
@@ -291,9 +404,14 @@ export class EngineSocketBridge {
 
   private releaseDeferred(sub: Subscription) {
     if (!sub.initializing) return;
+    for (const msg of sub.deferred.drain()) this.deliver(sub, msg);
+    this.lastWatch = undefined;
     sub.initializing = false;
-    const deferred = sub.deferred.splice(0);
-    for (const msg of deferred) this.deliver(sub, msg);
+    if (sub.notify && !sub.stopped) {
+      sub.notify = false;
+      try { this.options.onSubscribe?.(sub.main!, sub.controller!.signal); }
+      catch (error) { this.safeSend(sub.client, { t: 'error', message: errorText(error) }); }
+    }
   }
 
   private snapshotFrames(
@@ -302,7 +420,10 @@ export class EngineSocketBridge {
     const sessionId = main.id;
     const state = event.data.state;
     const frames: ServerMsg[] = [];
-    const add = (msg: ServerMsg) => frames.push(marked(msg, event));
+    const add = (msg: ServerMsg) => {
+      sub.deferred.cover(msg);
+      frames.push(marked(msg, event));
+    };
     const error = state.error?.message;
     add({ t: 'status', sessionId, status: state.status, ...(error ? { error } : {}) });
     sub.lastStatus = statusKey(state.status, state.error);
@@ -334,29 +455,36 @@ export class EngineSocketBridge {
   private async pump(
     sub: Subscription, main: MainSession, after: EventCursor | undefined, controller: AbortController,
   ) {
-    let snapshot = false;
     let replayTo: EventCursor | undefined;
     try {
       if (after) {
+        let info;
         try {
-          const info = await main.session.info();
-          if (!sub.stopped && !controller.signal.aborted && after.epoch === info.epoch) {
-            if (after.seq === info.lastSeq) {
-              // 游标正好在当前水位时不会产出 snapshot/重放；立即放行 watch 帧，避免永久卡在 deferred。
-              this.releaseDeferred(sub);
-            } else if (after.seq < info.lastSeq) {
-              // 订阅时水位：补发到该事件之后才放行期间缓存的 watch 帧，避免夹在重放帧中间。
-              replayTo = { epoch: info.epoch, seq: info.lastSeq };
-            }
-          }
+          info = await main.session.info();
         } catch {
-          /* 拿不到水位时按首个事件或 snapshot 解除缓冲，保证订阅不会永久挂起。 */
+          if (sub.stopped) return;
+          // 重取一次仍失败就按 events 契约索取完整快照。当前游标可能永远等不到下一帧。
+          try { info = await main.session.info(); } catch { /* 下方统一回退快照。 */ }
+        }
+        if (sub.stopped) return;
+        if (info && after.epoch === info.epoch && after.seq <= info.lastSeq) {
+          replayTo = { epoch: info.epoch, seq: info.lastSeq };
+        } else {
+          // 超前游标在真正开流前可能恰被追平，明确请求快照，避免等到下一次发布。
+          after = undefined;
         }
       }
-      for await (const event of main.session.events(after, { signal: controller.signal })) {
+      const events = main.session.events(after, { signal: controller.signal });
+      if (replayTo && after?.seq === replayTo.seq) {
+        this.releaseDeferred(sub);
+        replayTo = undefined;
+      }
+      for await (const event of events) {
         if (sub.stopped || controller.signal.aborted) break;
         if (event.kind === 'snapshot') {
-          snapshot = true;
+          // 慢端可能多次超窗。每组快照都要隔离发送回调同步触发的 watch。
+          sub.initializing = true;
+          sub.deferred.beginSnapshot();
           replayTo = undefined;
           sub.requests = [...event.data.state.requests];
           for (const msg of this.snapshotFrames(sub, event, main)) this.deliver(sub, msg);
@@ -365,20 +493,16 @@ export class EngineSocketBridge {
         }
         this.trackRequest(sub, event);
         for (const msg of this.eventFrames(sub, event)) this.deliver(sub, msg);
-        if (sub.initializing && (!replayTo
-          || (event.epoch === replayTo.epoch && event.seq >= replayTo.seq))) {
+        if (replayTo && event.epoch === replayTo.epoch && event.seq >= replayTo.seq) {
           this.releaseDeferred(sub);
           replayTo = undefined;
         }
-        if (!snapshot) { /* 有效游标重放，不补完整快照，保持旧前端状态不变。 */ }
       }
     } catch {
       /* 订阅迭代结束/失效由连接重订阅处理；不向浏览器透出内部异常。 */
     } finally {
-      if (!sub.stopped) {
-        sub.initializing = false;
-        this.removeSub(sub);
-      }
+      if (!sub.stopped && sub.deferred.length) this.failInit(sub, '中断');
+      else this.removeSub(sub);
     }
   }
 
@@ -541,8 +665,11 @@ export class EngineSocketBridge {
       throw error;
     }
     if (sub.stopped || state.subs.get(key) !== sub) return;
-    const signal = this.attachMain(sub, main, after);
-    if (!signal.aborted && machine === this.sessions.registry.machine) this.options.onSubscribe?.(main, signal);
+    sub.notify = !!this.options.onSubscribe && machine === this.sessions.registry.machine;
+    this.attachMain(sub, main, after);
+    // 让本轮就绪的本机快照先进入宿主的异步检查，保留 await handle() 随即关闭时的排空顺序。
+    // 慢订阅不阻塞 handle，是否接管只由 pump 实际交付的水位决定。
+    if (sub.notify) await Promise.resolve();
   }
 
   private async handleSend(client: BridgeClient, raw: Record<string, unknown>) {

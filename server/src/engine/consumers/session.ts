@@ -29,6 +29,7 @@ export function checkBinding(info: EngineSessionInfo, target: Partial<Target>) {
 
 export async function openSession(
   registry: EngineRegistry, options: NewSession, kind: 'chat' | 'delegate' | 'automation' | 'oneshot',
+  beforeInfo?: (session: EngineSession) => void,
 ): Promise<Binding> {
   const { type, machine, accountId, ...spec } = options;
   const engine = await registry.get(type, machine);
@@ -36,6 +37,7 @@ export async function openSession(
     ...spec, account: accountRef({ type, machine, accountId }, engine.machine), kind,
     unattended: kind !== 'chat', ephemeral: kind === 'oneshot',
   });
+  beforeInfo?.(session);
   try {
     const info = await session.info();
     checkBinding(info, options);
@@ -48,9 +50,9 @@ export async function openSession(
 
 /** 只用于准备投递。冷读历史、看卡片不依赖账号仍在线。 */
 export async function resumeSession(
-  registry: EngineRegistry, id: string, target: Partial<Target>, kind?: 'delegate' | 'automation',
+  registry: EngineRegistry, source: string | EngineSession, target: Partial<Target>, kind?: 'delegate' | 'automation',
 ): Promise<Binding> {
-  const session = await registry.session(id, target.machine);
+  const session = typeof source === 'string' ? await registry.session(source, target.machine) : source;
   const info = await session.info();
   checkBinding(info, target);
   // configure 不能把交互式会话变成无人值守，不能把定时任务误送给普通会话。
