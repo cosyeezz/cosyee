@@ -29,6 +29,7 @@ if (!mainOnly) {
       server: path.join(repo, 'server/src/desktop-entry.ts'),
       'storage-worker': path.join(repo, 'server/src/storage/v1/worker.ts'),
       'observability-worker': path.join(repo, 'server/src/observability/worker.ts'),
+      'tool-results-worker': path.join(repo, 'server/src/toolResults/search.worker.ts'),
     },
     outdir: path.join(dist, 'server'),
     outExtension: { '.js': '.mjs' },

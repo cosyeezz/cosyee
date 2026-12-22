@@ -22,6 +22,7 @@ import { Chevron, Fold, FoldGroupContext, Reveal, useFoldGroupState, type FoldPa
 import { CountBadge, GhostButton, MeterBar, SettingRow, Switch } from '../panel';
 import { EvolveSection } from '../evolve/EvolveSection';
 import { SpeechSection } from '../speech/SpeechSection';
+import { ToolResultsRow } from './ToolResultsRow';
 import { toolInfo } from './toolCatalog';
 import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, isFixedBuiltinTool, isHostBlockedTool, isLockedTool } from '@cosyee/shared';
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
@@ -605,6 +606,9 @@ export const ContextPanel = memo(function ContextPanel({
 
             {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
             <SpeechSection />
+
+            {/* 工具返回太长时截短（全局，不随会话变） */}
+            <ToolResultsRow />
 
             {/* 可展开：内置能力自我优化（全局，不随会话变） */}
             <EvolveSection

@@ -97,7 +97,7 @@ it.each([false, true])('空展开或截断空现场不误报，实时列表优�
   expect(host.textContent).not.toMatch(/无权|失败/);
   await act(async () => get('确认告警 a').click());
   await act(async () => get('静音一小时 a').click());
-  const actions = fetch.mock.calls.map(([, init]) => JSON.parse(String(init.body)).action);
+  const actions = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body ?? '{}')).action);
   expect(actions).toContainEqual({ op: 'ack', id: 'a' });
   expect(actions).toContainEqual({ op: 'mute', id: 'a', period: 'hour' });
   expect(actions.some(a => a?.op === 'preview')).toBe(hasIndex);
