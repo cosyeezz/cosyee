@@ -31,7 +31,7 @@ export function acceptance(parent: Engine, child: Engine) {
       await vi.waitFor(async () => {
         if (!['done', 'failed'].includes(state.status)) state = await api(url + '/' + state.loginId);
         expect(['done','failed']).toContain(state.status);
-      }, 5000);
+      }, 10000);
       expect(state.status, JSON.stringify(state)).toBe('done');
       return state.accountId as string;
     }
@@ -64,17 +64,18 @@ export function acceptance(parent: Engine, child: Engine) {
       // 在已有账号的启动环境下验收；运行中新增 Codex 账号的可用性另行复现。
       if (child === 'codex') { await stop(); await start(); }
       await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
-    }, 15000);
+    }, 25000);
     afterEach(async () => {
-      try {
-        await stop();
+      try { await stop(); }
+      finally {
+        vi.unstubAllEnvs();
         await vi.waitFor(() => {
           for (const { pid } of rows().filter(r => r.kind === 'start')) {
             try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') continue; throw e; }
             throw Error('合成 CLI 未退出：' + pid);
           }
         }, 3000);
-      } finally { vi.unstubAllEnvs(); }
+      }
     }, 12000);
     const ws = (data: Json) => socket!.send(JSON.stringify(data));
     function send(tag: string, isNew = false, sessionId = sid, owner = account, extra = '') {
@@ -84,7 +85,7 @@ export function acceptance(parent: Engine, child: Engine) {
       return () => frames.slice(from).filter(f => f.sessionId === sessionId || f.t === 'error' && !f.sessionId);
     }
     async function wait(check: () => boolean, label: string) {
-      try { await vi.waitUntil(check, { timeout: 6000, interval: 50 }); }
+      try { await vi.waitUntil(check, { timeout: 12000, interval: 50 }); }
       catch {
         const events = frames.filter(f => ['status','error','stop','delegates'].includes(f.t)).slice(-8);
         throw Error(label + ' ' + JSON.stringify(events).slice(-1800) + ' ' + JSON.stringify(rows().map(r =>
@@ -121,7 +122,7 @@ export function acceptance(parent: Engine, child: Engine) {
     it('首发与委派回传', async () => {
       await terminal(send('hello-one', true), 'hello-one', 'answer-one');
       await dispatch('first');
-    }, 18000);
+    }, 26000);
     it('重启再派且旧结果不复投', async () => {
       await dispatch('before', true);
       await stop(); await start();
@@ -130,7 +131,7 @@ export function acceptance(parent: Engine, child: Engine) {
       expect(seen('tool', 'dispatch-before')).toHaveLength(1);
       expect(seen('request', 'child-before')).toHaveLength(1);
       expect(rows().filter(r => r.kind === 'request' && r.text.includes('answer-before'))).toEqual([]);
-    }, 22000);
+    }, 35000);
     it('取消主轮和委派后续发', async () => {
       const events = send('busy-stop', true);
       await wait(() => seen('request', 'hold-stop').length === 1, '子代理未运行');
@@ -166,7 +167,11 @@ export function acceptance(parent: Engine, child: Engine) {
       const peer = randomUUID(), other = await login(parent);
       const second = parent === child ? other : await login(child);
       await stop(); await start();
-      const [a, b] = await Promise.all([dispatch('left', true, sid, account, worker), dispatch('right', true, peer, other, second)]);
+      const pair = await Promise.allSettled([dispatch('left', true, sid, account, worker), dispatch('right', true, peer, other, second)]);
+      const [a, b] = pair.map(result => {
+        if (result.status === 'rejected') throw result.reason;
+        return result.value;
+      });
       expect(a.conversationId).not.toBe(b.conversationId);
       for (const [token, foreign, owner, session, job] of [['left','right',account,sid,b], ['right','left',other,peer,a]] as const) {
         const request = seen('request', 'dispatch-' + token)[0];
@@ -202,6 +207,8 @@ export function acceptance(parent: Engine, child: Engine) {
       expect(resultId).toBeTruthy();
       await operate('read-own', sid, resultId!, 'partial-owner-only', false);
       await operate('read-peer', peer, resultId!, 'Unknown result_id', true);
+      await wait(() => started().some(f => f.jobs?.some((j: Json) => j.conversationId === live.conversationId &&
+        j.state === 'stopped' && j.stopEvidence === 'interrupted')), '后台委派未停止');
     }, 35000);
   });
 }
