@@ -134,7 +134,8 @@ it('文件 SQLite 1024 个等待会话、128 个到期，同一轮询和发送�
       const elapsed = performance.now() - start;
       expect(errors).toEqual([]);
       expect(db.writes).toBe(128);
-      expect(db.reads).toBe(128 * (guarded ? 5 : 1));
+      // 轮询、分派取身份、过了时钟与宿主回调后的入口复核、取配置后、发送前、收尾写库前，各读一次。
+      expect(db.reads).toBe(128 * (guarded ? 6 : 1));
       return elapsed;
     });
   } finally {

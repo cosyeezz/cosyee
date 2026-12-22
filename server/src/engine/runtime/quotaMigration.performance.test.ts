@@ -9,7 +9,7 @@ import { migrateQuota, QuotaMigrationError } from './quotaMigration.js';
 
 const database = () => join(process.env.COSYEE_HOME!, 'cosyee-quota-perf-' + randomUUID() + '.sqlite');
 
-it('普通冷配置仍然一次保存，不查绑定、不占闸、不迁历史', async () => {
+it('普通冷配置仍然一次保存，只在写锁内核对一次绑定，不占闸、不迁历史', async () => {
   const f = fixture(true, { database: database() });
   try {
     const s = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
@@ -20,7 +20,9 @@ it('普通冷配置仍然一次保存，不查绑定、不占闸、不迁历史'
     const migrate = vi.spyOn(f.adapter, 'migrate');
     await s.configure({ title: '普通配置', effort: null });
     expect(save).toHaveBeenCalledTimes(1);
-    for (const action of [get, enter, accounts, migrate]) expect(action).not.toHaveBeenCalled();
+    // 写锁内核对一次当前绑定，防止账号已在别处更换的旧会话覆盖新记录。
+    expect(get).toHaveBeenCalledTimes(1);
+    for (const action of [enter, accounts, migrate]) expect(action).not.toHaveBeenCalled();
     vi.restoreAllMocks();
 
     if (process.env.COSYEE_QUOTA_PERF) {
