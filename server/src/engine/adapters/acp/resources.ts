@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, stat, writeFile } from 'node:fs/promises';
-import { createServer, type Socket } from 'node:net';
+import type { Socket } from 'node:net';
 import path from 'node:path';
 import type { EngineReply, McpServerSpec, ReplyResult } from '@cosyee/shared';
 import {
@@ -10,6 +10,7 @@ import {
 import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
 import { effectivePolicy, policyAllowed } from './policy.js';
+import { PrivateListener } from './privateListener.js';
 import { privatePipe, StdioRelay } from './stdio.js';
 import { bounded, type Json } from './rpc.js';
 
@@ -63,7 +64,7 @@ const answer = (text: string, isError = false): CosyeeToolResult => ({ content: 
 /** 同一位置上的 Pi 扩展和 ACP stdio MCP 只连私有管道，不开放 TCP 或向 CLI 传宿主凭据。 */
 export class ToolBridge {
   private readonly clients = new Set<Socket>();
-  private readonly server = createServer(socket => this.accept(socket));
+  private readonly server = new PrivateListener(socket => this.accept(socket));
   private readonly waiting = new Map<string, Waiting>();
   private readonly service: ReturnType<typeof createCosyeeMcp>;
   private readonly relays: StdioRelay[] = [];
@@ -147,11 +148,7 @@ export class ToolBridge {
   };
 
   async listen() {
-    if (this.server.listening) return;
-    await new Promise<void>((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(this.pipe, resolve);
-    });
+    if (!this.server.listening) await this.server.listen(this.pipe);
   }
 
   async mcp(dir: string, pi = false): Promise<McpServerSpec[]> {
