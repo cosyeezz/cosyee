@@ -1,7 +1,9 @@
 import type { PiAccounts } from '../../accounts/pi.js';
 import { resolvePiInfo } from '../../delegate/pi.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
+import { hasPiHistory } from '../adapters/acp/migrate.js';
 import type { GuestInstall } from '../contract.js';
+import { legacyDelegate } from './delegateBackend.js';
 
 function locate() {
   const info = resolvePiInfo();
@@ -32,6 +34,13 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
   }
   const piAdapter = createPiAdapter({
     machine, install, locate: async () => locate(),
+    // 旧委派用 --session-id 落在账号自己的 sessions 下，按同一编号续接即可。
+    async legacy(id) {
+      const row = legacyDelegate('pi', id);
+      const home = row && current(row.accountId)?.dir;
+      if (!home || !await hasPiHistory(home, id)) return null;
+      return { kind: row.kind, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id } };
+    },
     watchAccounts(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
     async accounts() {
       const accounts = source();

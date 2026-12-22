@@ -10,6 +10,8 @@ import { migrateSession as kirocli } from './kirocli.js';
 import { migrateSession as pi } from './pi.js';
 
 export interface MigrateOptions {
+  taskId?: string;
+  parentSessionId?: string;
   sessionId: string;
   cwd: string;
   fromAccountId: string;

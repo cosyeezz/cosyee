@@ -9,7 +9,7 @@ import {
   type SessionUsage,
 } from '@cosyee/shared';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { DelegateRecorder } from './delegate/record.js';
+import { DelegateRecorder } from './delegate/recordFixture.js';
 import { encodeCwd } from './paths.js';
 import { startServer, type RunningServer } from './server.js';
 import { Sessions, aggregatePoints, readJsonlPoints } from './sessions.js';
@@ -120,6 +120,7 @@ describe('readJsonlPoints 与 Sessions.usage', () => {
   });
 
   afterEach(async () => {
+    await DelegateRecorder.closeAll();
     try { await stores.close(); } finally { vi.unstubAllEnvs(); }
     fs.rmSync(tmp, { recursive: true, force: true });
   });

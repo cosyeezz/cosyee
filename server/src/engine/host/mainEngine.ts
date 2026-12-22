@@ -507,11 +507,56 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (!holding && !draining && s instanceof Session) await s.start();
     if (!closing && status === 'starting') change(s.state().status === 'exited' ? 'idle' : s.state().status);
   }
-  // 返回即已落库；驱动接管输入时同事务移除暂存。
-  function persistSend(id: string, args: StagedSend['args']) {
-    return options.stage?.(id, { cwd, engine, accountId, isNew: !!init.isNew, args }) ?? true;
+  function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source]: Parameters<MainEngine['send']>): Promise<void> {
+    config = { ...next };
+    const token = cancelled;
+    return run('发送', async s => {
+      if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
+      const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
+      if (compact) {
+        if (!suspended()) await apply(s, next);
+        compaction.start('manual', compact[1]);
+        return;
+      }
+      const prefix = notes;
+      const expanded = source === 'system' ? text : [...prefix, init.expandText?.(text) ?? text].join('\n');
+      const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
+      if (engine === 'codex' && source !== 'system') {
+        for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
+      }
+      let input: EngineMessage = { messageId: id, mode: mode === 'next' ? 'steer' : 'queue', source,
+        content, meta: { origin, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
+      const sent = () => {
+        if (source === 'system' || !prefix.length) return;
+        notes = notes.filter(n => !prefix.includes(n));
+        for (const n of prefix) promptStore?.removeNote(sessionId, n);
+      };
+      if (compaction.active) {
+        const target = local(s);
+        // 重投的系统通知可能早已送达，再暂存会执行两次
+        if (source !== 'system' || !target.accepted(id)) target.compactHeld.hold(input);
+        sent();
+        return;
+      }
+      if (holding || draining) {
+        if (!(s instanceof Session) || state.queue.some(q => q.heldReason === 'compact')) throw fault('CONFLICT', '排空中，未发送');
+        s.compactHeld.hold(input);
+        s.compactHeld.release('restart');
+        return;
+      }
+      await apply(s, next);
+      if (closing || draining || holding || cancelled !== token) throw fault('CANCELLED', '发送已中断');
+      const record = compaction.injecting;
+      const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
+      if (extra) input = carry(input, record, extra, text);
+      const result = await s.send(input);
+      if (result.state !== 'duplicate') sent();
+    }).catch(error => {
+      if (carrier === id) carrier = undefined;
+      options.onSendFailed?.(id, error);
+      throw error;
+    });
   }
-  let restoring = false;
   const main: V2MainEngine = {
     engine, accountId, sessionId, cwd, pid: undefined,
     caps: { ...claudeCaps, controlRequests: options.control ? claudeCaps.controlRequests : ['get_context_usage', 'get_settings', 'rename_session'] },
@@ -541,61 +586,19 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       });
     },
     shutdown, kill: shutdown, killSync: shutdown, whenClosed: () => closed.promise,
+    // 返回即已落库，驱动接管输入时同事务移除暂存。压缩指令不是消息，不存。
+    send(...[text, next, id = randomUUID(), ...rest]) {
+      if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
+      const args: StagedSend['args'] = [text, next, id, ...rest];
+      if (!/^\/compact(?:\s|$)/.test(text) && options.stage?.(id, { cwd, engine, accountId, isNew: !!init.isNew, args }) === false) return;
+      void submit(...args).catch(() => {});
+    },
     resumeStaged(send) {
       if (send.accountId !== accountId || send.cwd !== cwd || send.engine !== engine) throw fault('CONFLICT', '待发消息绑定已变更');
-      restoring = true;
-      try { main.send(...send.args); } finally { restoring = false; }
+      void submit(...send.args).catch(() => {});
     },
-    send(text, next, id = randomUUID(), mode = 'next', origin, source) {
-      if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
-      if (!restoring && !/^\/compact(?:\s|$)/.test(text) && !persistSend(id, [text, next, id, mode, origin, source])) return;
-      config = { ...next };
-      const token = cancelled;
-      void run('发送', async s => {
-        if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
-        const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
-        if (compact) {
-          if (!suspended()) await apply(s, next);
-          compaction.start('manual', compact[1]);
-          return;
-        }
-        const prefix = notes;
-        const expanded = source === 'system' ? text : [...prefix, init.expandText?.(text) ?? text].join('\n');
-        const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
-        if (engine === 'codex' && source !== 'system') {
-          for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
-        }
-        let input: EngineMessage = { messageId: id, mode: mode === 'next' ? 'steer' : 'queue', source,
-          content, meta: { origin, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
-        const sent = () => {
-          if (source === 'system' || !prefix.length) return;
-          notes = notes.filter(n => !prefix.includes(n));
-          for (const n of prefix) promptStore?.removeNote(sessionId, n);
-        };
-        if (compaction.active) {
-          local(s).compactHeld.hold(input);
-          sent();
-          return;
-        }
-        if (holding || draining) {
-          if (!(s instanceof Session) || state.queue.some(q => q.heldReason === 'compact')) throw fault('CONFLICT', '排空中，未发送');
-          s.compactHeld.hold(input);
-          s.compactHeld.release('restart');
-          return;
-        }
-        await apply(s, next);
-        if (closing || draining || holding || cancelled !== token) throw fault('CANCELLED', '发送已中断');
-        const record = compaction.injecting;
-        const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
-        if (extra) input = carry(input, record, extra, text);
-        const result = await s.send(input);
-        if (result.state !== 'duplicate') sent();
-      }).catch(error => {
-        if (carrier === id) carrier = undefined;
-        options.onSendFailed?.(id, error);
-      });
-    },
-    inject(text, cfg) { main.send(text, cfg, undefined, 'next', undefined, 'system'); },
+    // 调用方自己留着通知，受理后才删，不必再暂存一份。
+    inject: (text, cfg, messageId) => submit(text, cfg, messageId, 'next', undefined, 'system'),
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {
       cancelled++;

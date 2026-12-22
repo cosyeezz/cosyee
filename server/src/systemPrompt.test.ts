@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DelegateRecorder } from './delegate/record.js';
+import { DelegateRecorder } from './delegate/recordFixture.js';
 import { assembleMainPrompt, joinPromptSegments } from './systemPrompt/assemble.js';
 import { delegatePromptEvent, delegateSystemPromptView } from './systemPrompt/delegate.js';
 import { mainSystemPromptView, scanShapes } from './systemPrompt/main.js';
@@ -10,7 +10,10 @@ import { splitSystemPrompt } from './systemPrompt/segments.js';
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sp-')); });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+afterEach(async () => {
+  await DelegateRecorder.closeAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 const GLOBAL = '【用户偏好】\n- 回复用中文';
 const APP_SEGS = assembleMainPrompt({

@@ -1729,6 +1729,12 @@ export class Session implements EngineSession {
     });
   }
 
+  /** 消息已入队或已投递，同号再发不会重复执行 */
+  accepted(id: string): boolean {
+    return this.activeQueue.some(item => item.messageId === id)
+      || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id));
+  }
+
   private async submit(input: EngineMessage, replyTo?: string, token?: string): Promise<SendResult> {
     const id = input.messageId;
     if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {

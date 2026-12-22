@@ -2,7 +2,7 @@ import { createReadStream } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, copyFile, cp, link, lstat, mkdir, open, opendir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { fault, type NativeSessionRef } from '../../contract.js';
+import { EngineFault, fault, type NativeSessionRef } from '../../contract.js';
 import type { Family } from './rpc.js';
 
 export function safeName(id: string) {
@@ -128,6 +128,15 @@ async function locate(root: string, type: Family, id: string) {
   if (await check(root)) await visit(root, 0);
   if (!latest) throw fault('SESSION_NOT_FOUND', '找不到源账号的原生历史');
   return latest.rel;
+}
+
+/** 续接前确认历史存在：Pi 遇到不存在的编号会静默新建空会话。 */
+export async function hasPiHistory(home: string, id: string) {
+  try { return !!await locate(await child(home, 'sessions'), 'pi', safeName(id)); }
+  catch (e) {
+    if (e instanceof EngineFault && e.error.code === 'SESSION_NOT_FOUND') return false;
+    throw e;
+  }
 }
 
 export async function migrateHistory(type: Family, from: string, to: string, native: NativeSessionRef) {

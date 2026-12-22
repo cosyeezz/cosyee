@@ -4,8 +4,10 @@
 // 池化后端才需要的可选方法（prewarm / hold / forgetSession / processFor）在通用引擎上没有对应概念，直接省略，
 // 调用方按可选方法处理；onPid 也没有可报告的子进程 PID。
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
-  DELEGATE_EFFORTS,
+  DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, tunedDenyList,
   type CachePoint,
   type ConfigureSession,
   type DelegateEffort,
@@ -26,6 +28,15 @@ import {
   type SendResult,
   type SubagentAvailability,
 } from '@cosyee/shared';
+import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS, type ClaudeBackendOptions, cachedMappedDelegateModels,
+  mappedDelegateModels, mapDefaultModel, kiroModelCheck, resolveClaudeDelegateParams, isAuthRetry, extractCompactUsage } from '../../delegate/claudeBackend.js';
+import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
+import { safePush } from '../../delegate/usage/index.js';
+import { NATIVE_SUBAGENT_TOOLS } from '../../delegate/mcp.js';
+import { getDelegateTuning } from '../../delegate/tuning.js';
+import { redactSecrets } from '../../delegate/jsonRpc.js';
+import { captureClaudeGeneration, recordClaudeRateLimitEvent } from '../../ledger/collect/claudeSnapshots.js';
 import { scheduler } from '../../scheduler/index.js';
 import type { Json } from '../../transcript.js';
 import {
@@ -55,7 +66,19 @@ export interface DelegateBackendDirectory {
   dispose(): void;
 }
 
+type LegacyBinding = { backend: string; sessionId?: string; accountId?: string; cwd: string };
+const adopting = new AsyncLocalStorage<LegacyBinding>();
+export function legacyDelegate(type: string, id: string) {
+  const row = adopting.getStore();
+  if (row?.backend === type && row.sessionId === id) return { kind: 'delegate' as const,
+    accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id };
+}
+
 export interface DelegateBackendsOptions {
+  claude?: Pick<ClaudeBackendOptions, 'apiConfigFor' | 'cliModelList' | 'accountLabel' | 'claudeGeneration' | 'subagentAccountId'> & {
+    useAccount(id: string): { release(): void } | null;
+  };
+  readId?(taskId: string, caller: string): Promise<LegacyBinding | null>;
   /** 等待同一会话在途 close 完成的上限；默认与 DelegateJobs.prevRunWaitMs 一致。 */
   closeWaitMs?: number;
 }
@@ -694,7 +717,7 @@ function runWatchdog(type: string, session: EngineSession, sid: string, expire: 
   const id = `delegate.engine.watchdog:${randomUUID()}`;
   const tools = new Set<string>();
   const pi = type === 'pi';
-  let progress = false;
+  let progress = type === 'claude';
   let paused = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let delay = 0;
@@ -720,6 +743,7 @@ function runWatchdog(type: string, session: EngineSession, sid: string, expire: 
     note: '首包、输出与工具停滞超时，停服排空时继续生效' });
   arm();
   return {
+    activity() { if (!paused) arm(); },
     update(u: Json) {
       if (u.sessionUpdate === 'compact_boundary') return;
       progress = true;
@@ -768,7 +792,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     private readonly registry: EngineRegistry,
     descriptor: EngineDescriptor,
     accounts: readonly EngineAccountInfo[] = [],
-    options: DelegateBackendsOptions = {},
+    private readonly options: DelegateBackendsOptions = {},
   ) {
     this.descriptor = descriptor;
     this.closeWaitMs = options.closeWaitMs ?? CLOSE_WAIT_MS;
@@ -823,6 +847,7 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   private defaultAccountId(): string | undefined {
+    if (this.id === 'claude' && this.options.claude?.subagentAccountId) return this.options.claude.subagentAccountId();
     const list = [...this.accounts.values()];
     return (list.find((a) => a.isDefault) ?? list.find((a) => a.state === 'ready') ?? list[0])?.ref.accountId;
   }
@@ -830,6 +855,18 @@ export class GenericDelegateBackend implements DelegateBackend {
   async models(o: { cwd: string; refresh?: boolean; accountId?: string }): Promise<DelegateModelList> {
     const generation = this.requireAvailable();
     const targetId = o.accountId ?? this.defaultAccountId();
+    const hooks = this.options.claude;
+    if (this.id === 'claude' && hooks && targetId) {
+      const cli = await hooks.cliModelList?.(targetId, !!o.refresh).catch(() => null);
+      this.requireAvailable(generation);
+      const cfg = hooks.apiConfigFor?.(targetId);
+      if (cfg?.models && hasModelMapping(cfg.models)) {
+        const def = cfg.kiro && !cfg.models.fallback ? mapDefaultModel(cfg.models) : null;
+        return { models: mappedDelegateModels(cfg.models, cli), current: def ? { model: def, effort: null } : null, at: Date.now() };
+      }
+      const efforts = EFFORTS.map(e => e.id).filter((e): e is DelegateEffort => e !== 'default');
+      return { models: PRIMARY_MODELS.map(m => ({ value: m.id, displayName: m.label, efforts: [...efforts] })), current: null, at: Date.now() };
+    }
     try {
       const engine = await this.registry.get(this.id);
       this.requireAvailable(generation);
@@ -855,8 +892,58 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   cachedModels(accountId?: string): DelegateModelList | null {
     const key = accountId ?? this.defaultAccountId() ?? '';
+    if (this.id === 'claude' && this.options.claude) {
+      try {
+        const cfg = this.options.claude.apiConfigFor?.(key);
+        return cachedMappedDelegateModels(cfg?.models, !!cfg?.kiro);
+      } catch { return null; }
+    }
     const cached = this.modelCache.get(key);
     return cached ? structuredClone(cached) : null;
+  }
+
+  private async resume(o: { sessionId: string; accountId?: string; cwd: string; taskId?: string; parentSessionId?: string }) {
+    const load = () => resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
+    try { return await load(); } catch (error) {
+      if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND' || !o.taskId || !o.parentSessionId) throw error;
+      const row = await this.options.readId?.(o.taskId, o.parentSessionId);
+      if (!row || row.backend !== this.id || row.sessionId !== o.sessionId || row.cwd !== o.cwd ||
+          (o.accountId && (row.accountId ?? 'default') !== o.accountId)) throw error;
+      return adopting.run(row, load);
+    }
+  }
+
+  migrate(o: MigrateOptions): Promise<MigrateResult> {
+    // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
+    return this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o)) : this.migrateSession(o);
+  }
+
+  private async migrateSession(o: MigrateOptions): Promise<MigrateResult> {
+    const { sessionId, fromAccountId, toAccountId } = o;
+    if (this.busy.has(sessionId)) return { ok: false, reason: '委派会话正在执行' };
+    this.busy.set(sessionId, fromAccountId);
+    let session: EngineSession | undefined;
+    try {
+      const generation = this.requireAvailable();
+      await this.closing.get(sessionId);
+      this.requireAvailable(generation);
+      const binding = await this.resume(o);
+      const { info } = binding;
+      if (info.cwd !== o.cwd || ![fromAccountId, toAccountId].includes(info.account.accountId)) {
+        return { ok: false, reason: '委派会话绑定已变化' };
+      }
+      session = binding.session;
+      this.requireAvailable(generation);
+      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      if (scope) scope.model = info.model;
+      if (info.account.accountId !== toAccountId) await configure(session, { account: { ...info.account, accountId: toAccountId } });
+      return { ok: true, sessionId };
+    } catch (error) {
+      return { ok: false, reason: errorMessageOf(error) };
+    } finally {
+      await session?.close().catch(() => {});
+      this.busy.delete(sessionId);
+    }
   }
 
   private compactSupport(): { ok: boolean; reason?: string } {
@@ -904,6 +991,14 @@ export class GenericDelegateBackend implements DelegateBackend {
    * 超时 / 失败返回 ok:false，不抛错；用户取消时抛 BackendError('已取消')。
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
+    if (this.id !== 'claude') return this.compactSession(o);
+    const scope = this.claudeScope(o, o.accountId);
+    const result = await delegateLaunch.run(scope, () => this.compactSession(o));
+    if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
+    return result;
+  }
+
+  private async compactSession(o: BackendCompactOptions): Promise<BackendCompactResult> {
     if (o.signal.aborted) throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
     if (!this.available()) return { ok: false, detail: '委派引擎已注销' };
     const generation = this.generation;
@@ -934,10 +1029,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       try {
         this.requireAvailable(generation);
-        binding = await resumeSession(this.registry, o.sessionId, {
-          type: this.id,
-          ...(o.accountId ? { accountId: o.accountId } : {}),
-        }, 'delegate');
+        binding = await this.resume(o);
       } catch (error) {
         if (o.signal.aborted || stopped) {
           throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
@@ -960,7 +1052,9 @@ export class GenericDelegateBackend implements DelegateBackend {
       timer = setTimeout(() => {
         timedOut = true;
         ac.abort();
-      }, COMPACT_TIMEOUT_MS);
+      }, this.id === 'claude' ? 600_000 : COMPACT_TIMEOUT_MS);
+      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      if (scope) scope.activity = () => { if (!timedOut) timer?.refresh(); };
       timer.unref?.();
       const invP = session.invoke('compact', 'start', {
         ...(o.instructions?.trim() ? { focus: o.instructions.trim() } : {}),
@@ -983,7 +1077,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           }
           case 'usage': {
             const point = cachePointFromUsage(event.data);
-            if (point) o.onUsage?.(point, contextWindow);
+            if (point && !scope?.rawUsage) o.onUsage?.(point, contextWindow);
             return null;
           }
           case 'context':
@@ -1088,6 +1182,15 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   private resourcesFor(o: BackendRunOptions): ResourcePolicy | undefined {
+    if (this.id === 'claude') {
+      const raw = (o.tools ?? []).map(t => t.trim()).filter(Boolean);
+      const only = raw.length && !raw.includes('*') ? [...new Set(raw.filter(t => !t.startsWith('mcp__'))
+        .map(t => t.replace(/\(.*$/, '').trim()).filter(Boolean))] : undefined;
+      const disable = [...new Set([...NATIVE_SUBAGENT_TOOLS,
+        ...tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', getDelegateTuning()),
+        ...(o.disallowedTools ?? []).map(t => t.trim()).filter(Boolean)])];
+      return { tools: { only, disable, unattended: true } };
+    }
     return restrictedResources(
       syncedMcpPolicy(o.mcpServers),
       o.readOnly || o.agentReadOnly,
@@ -1096,7 +1199,96 @@ export class GenericDelegateBackend implements DelegateBackend {
     );
   }
 
+  private readonly workers = new Map<DelegateLaunch, Set<() => void>>();
+  runningCount(id?: string) {
+    let count = 0;
+    for (const [scope, stops] of this.workers) if (!id || scope.accountId === id) count += stops.size;
+    return count;
+  }
+  stopAccount(id: string) {
+    for (const [scope, stops] of this.workers) if (scope.accountId === id) for (const stop of stops) stop();
+  }
+  retireAll() { /* 委派进程不入池，活动任务不因配置刷新被打断。 */ }
+
+  private claudeScope(o: BackendRunOptions | BackendCompactOptions | MigrateOptions, accountId: string): DelegateLaunch {
+    const hooks = this.options.claude;
+    const usage = new ClaudeUsageAdapter();
+    // 启动前记下账号代次，启动途中重新登录时，旧进程的限流事件不算到新登录上。
+    const current = captureClaudeGeneration(accountId, hooks?.claudeGeneration);
+    const scope: DelegateLaunch = { accountId, parentSessionId: o.parentSessionId, taskId: o.taskId, sessionId: o.sessionId };
+    if (hooks) {
+      scope.acquire = () => hooks.useAccount(accountId);
+      scope.models = async () => {
+        const list = await this.models({ accountId, cwd: o.cwd });
+        // 命令行接受的写法多于菜单（完整名、[1m]、第三方名），所选模型和强度由它自己校验。
+        const id = scope.model ?? '';
+        return [{ id, label: id, efforts: EFFORTS.map(e => e.id).filter(e => e !== 'default'), isDefault: true },
+          ...list.models.filter(m => m.value !== id).map(m => ({ id: m.value, label: m.displayName, efforts: m.efforts ?? [] }))];
+      };
+    }
+    scope.started = (proc, spec) => {
+      const stops = this.workers.get(scope) ?? new Set<() => void>();
+      const stop = () => { void proc.stop().catch(() => {}); };
+      stops.add(stop);
+      this.workers.set(scope, stops);
+      scope.rawUsage = true;
+      let tail = '';
+      const output = () => scope.activity?.();
+      const stderr = (chunk: Buffer) => { tail = (tail + chunk.toString()).slice(-4096); };
+      proc.child.stderr?.on('data', stderr);
+      proc.child.stdout?.on('data', output);
+      void proc.exited.then(({ code, signal }) => {
+        proc.child.stderr?.off('data', stderr);
+        proc.child.stdout?.off('data', output);
+        stops.delete(stop);
+        if (!stops.size) this.workers.delete(scope);
+        scope.diagnostic = `（退出码 ${code ?? signal ?? '未知'}）` + (tail ? `：${redactSecrets(tail.trim())}` : '');
+      }, () => {});
+      try { if ('prompt' in o && proc.pid) o.onPid?.(proc.pid); } catch { /* 记录不影响执行 */ }
+      const cfg = hooks?.apiConfigFor?.(accountId);
+      return msg => {
+        if (msg.type === 'rate_limit_event') recordClaudeRateLimitEvent(msg, accountId, cfg?.kiro ? 'kiro' : cfg ? 'api' : 'subscription', Date.now(), current);
+        if (cfg && isAuthRetry(msg)) {
+          const name = hooks?.accountLabel?.(accountId) || accountId;
+          const model = spec.model ? `模型 ${spec.model}` : '所选模型';
+          scope.error = cfg.kiro ? `Kiro 账号 ${name} 的请求被 kiro.rs 拒绝（${Number(msg.error_status)}）：登录已失效、额度已用完，或该账号用不了${model}`
+            : `API 账号 ${name} 认证失败（${Number(msg.error_status)}）：API Key 无效 / 已过期，或该 Key 用不了${model}`;
+          stop();
+        }
+        if (!('signal' in o) || !o.onUsage || o.signal.aborted) return;
+        try {
+          if ('prompt' in o) for (const pt of safePush(usage, msg)) o.onUsage(pt, usage.window());
+          else if (msg.type === 'result') for (const { point, window } of extractCompactUsage(msg, spec.model)) o.onUsage(point, window);
+        } catch { /* 展示失败不打断进程 */ }
+      };
+    };
+    return scope;
+  }
+
   async run(o: BackendRunOptions): Promise<BackendResult> {
+    if (this.id !== 'claude') return this.runSession(o);
+    if (o.signal.aborted) throw new BackendError('已取消');
+    const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
+    const scope = this.claudeScope(o, id);
+    const hooks = this.options.claude;
+    const cfg = hooks?.apiConfigFor?.(id);
+    if (!o.sessionId && cfg?.kiro) {
+      const check = kiroModelCheck(cfg.models, o.defaults);
+      const avail = check.available.length ? `（可用：${check.available.join('、')}）` : '';
+      if (check.error) throw new BackendError(`Kiro 账号 ${hooks?.accountLabel?.(id) || id} 没有 ${check.error} 模型${avail}`, undefined, id, { replyIsError: true });
+      if (check.model) o = { ...o, defaults: { effort: null, ...o.defaults, model: check.model } };
+    }
+    const { model, effort } = resolveClaudeDelegateParams(o);
+    scope.model = (o.sessionId ? o.resume?.model : model) ?? undefined;
+    try {
+      return await delegateLaunch.run(scope, () => this.runSession(o.sessionId ? o : { ...o, routeAccountId: id, defaults: { model, effort } }));
+    } catch (e) {
+      if (!(e instanceof BackendError) || o.signal.aborted || (!scope.error && !scope.diagnostic)) throw e;
+      throw new BackendError((scope.error ?? e.message) + (scope.diagnostic ?? ''), e.sessionId, id, { replyIsError: e.replyIsError });
+    }
+  }
+
+  private async runSession(o: BackendRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw new BackendError('已取消');
     const generation = this.requireAvailable();
     // 续接在首次 await 前占用，冲突方不能进 finally 关闭正在运行的会话。
@@ -1126,16 +1318,15 @@ export class GenericDelegateBackend implements DelegateBackend {
           }
         }
         this.requireAvailable(generation);
-        const binding = await resumeSession(this.registry, o.sessionId, {
-          type: this.id,
-          ...(o.accountId ? { accountId: o.accountId } : {}),
-        }, 'delegate');
+        const binding = await this.resume({ ...o, sessionId: o.sessionId });
         session = binding.session;
         info = binding.info;
         this.requireAvailable(generation);
         if (info.cwd !== o.cwd) {
           throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
         }
+        const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+        if (scope) scope.model ??= info.model;
         const resources = this.resourcesFor(o);
         const patch: ConfigureSession = {};
         if (resources) patch.resources = resources;
@@ -1167,6 +1358,8 @@ export class GenericDelegateBackend implements DelegateBackend {
       const sid = info.sessionId;
       const aid = info.account.accountId;
       this.requireAvailable(generation);
+      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      if (scope) { scope.sessionId = sid; scope.activity = () => watchdog?.activity(); }
       activeId = sid;
       this.busy.set(sid, aid);
       if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
@@ -1194,7 +1387,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           }
           case 'usage': {
             const point = cachePointFromUsage(event.data);
-            if (!point) break;
+            if (!point || scope?.rawUsage) break;
             const reasoning = event.data.reasoning;
             o.onUsage?.(point, contextWindow, typeof reasoning === 'number' ? { reasoning } : undefined);
             break;
