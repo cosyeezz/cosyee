@@ -92,7 +92,7 @@ async function receive(m) {
   }
   const text = pi ? m.message : p.input.map(b => b.text).join('\n');
   const tag = text.match(/ACCEPT:[\w-]+/)?.[0] || 'other';
-  log('request', { tag, text, threadId, home: env.CODEX_HOME, agent: env.PI_CODING_AGENT_DIR,
+  log('request', { tag, text: text.slice(-2048), threadId, home: env.CODEX_HOME, agent: env.PI_CODING_AGENT_DIR,
     leaked: !!(env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY), id: pi ? m.id : p.clientUserMessageId });
   if (tag.startsWith('ACCEPT:crash-')) process.exit(11);
   if (pi && argv.includes('--session')) {
@@ -105,6 +105,11 @@ async function receive(m) {
   reply({ turn: { id: turnId } });
   if (pi) write({ type: 'agent_start' }); else notify('turn/started', { turn: { id: turnId } });
   const token = tag.split('-').at(-1);
+  if (tag === 'ACCEPT:hold-live') {
+    const delta = 'partial-owner-only';
+    if (pi) write({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } });
+    else notify('item/agentMessage/delta', { turnId, itemId: turnId, delta });
+  }
   if (tag.includes('hold-')) return;
   let answer = 'answer-' + token;
   if (/^ACCEPT:(dispatch|busy|inspect|read|background)-/.test(tag)) {

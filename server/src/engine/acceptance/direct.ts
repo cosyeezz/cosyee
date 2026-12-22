@@ -96,9 +96,10 @@ export function acceptance(parent: Engine, child: Engine) {
       await wait(() => {
         const messages = events();
         const running = messages.findIndex(f => f.t === 'status' && f.status === 'running');
-        return running >= 0 && messages.slice(running).some(f => f.t === 'status' && f.status === 'idle') &&
-          (!answer || messages.some(f => f.t === 'event' && JSON.stringify(f.e).includes(answer)));
+        return running >= 0 && messages.slice(running).some(f => f.t === 'status' && f.status === 'idle');
       }, tag);
+      if (answer) expect(events().some(f => f.t === 'event' && JSON.stringify(f.e).includes(answer)),
+        tag + ': ' + JSON.stringify(seen('tool', tag).map(r => r.body))).toBe(true);
       expect(seen('request', tag)).toMatchObject([{ engine: parent }]);
       expect(events().filter(f => f.t === 'error' || f.t === 'status' && f.error)).toEqual([]);
     }
@@ -133,6 +134,7 @@ export function acceptance(parent: Engine, child: Engine) {
     it('取消主轮和委派后续发', async () => {
       const events = send('busy-stop', true);
       await wait(() => seen('request', 'hold-stop').length === 1, '子代理未运行');
+      await wait(() => events().some(f => f.jobs?.some((j: Json) => j.state === 'running')), '界面未收到委派');
       const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'running');
       expect(job).toBeDefined();
       ws({ t: 'delegate.stop', sessionId: sid, toolUseId: job.toolUseId });
@@ -149,15 +151,15 @@ export function acceptance(parent: Engine, child: Engine) {
     }, 27000);
     it('回执前退出不复投', async () => {
       const events = send('crash-once', true);
-      await wait(() => seen('request', 'crash-once').length > 0 && events().some(f => f.t === 'error' ||
-        f.t === 'stop' && f.info || f.t === 'status' && f.error), '未报告失败或未知');
+      await wait(() => seen('request', 'crash-once').length > 0 && events().some(f => f.t === 'stop' && f.info?.reason) &&
+        events().some(f => f.t === 'status' && f.status === 'exited'), '未报告失败或未知');
       await stop(); await start();
       const from = frames.length;
       ws({ t: 'subscribe', sessionId: sid, cwd });
       // 冷订阅无运行实例时不发 replay，持久化的 stop 随状态快照发回。
       await wait(() => frames.slice(from).some(f => f.t === 'stop' && f.sessionId === sid && f.info?.reason), '未恢复失败状态');
       await stop();
-      expect(seen('request', 'crash-once')).toHaveLength(1);
+      expect(seen('request', 'crash-once')).toMatchObject([{ engine: parent }]);
       expect(events().filter(f => f.e?.type === 'result' && f.e.subtype === 'success')).toEqual([]);
     }, 22000);
     it('双会话隔离', async () => {
@@ -183,20 +185,23 @@ export function acceptance(parent: Engine, child: Engine) {
       // 用正在执行的委派和真实 result_id 做反向检查，不能用无效编号代替越权请求。
       const started = send('background-live');
       await terminal(started, 'background-live', 'conversation_id');
-      await wait(() => seen('request', 'hold-live').length === 1, '后台委派未运行');
+      await wait(() => seen('request', 'hold-live').length === 1 && started().some(f =>
+        f.jobs?.some((j: Json) => j.description === 'live' && j.tail.includes('partial-owner-only'))), '后台委派未输出');
       const live = started().flatMap(f => f.jobs ?? []).find(j => j.description === 'live');
       const operate = async (tag: string, session: string, target: string, expected: string, error: boolean) => {
-        await terminal(send(tag, false, session, account, ' target=' + target), tag, expected);
+        const events = send(tag, false, session, account, ' target=' + target);
+        await terminal(events, tag);
         const result = seen('tool', tag);
-        expect(result).toMatchObject([{ error, body: expect.stringContaining(expected) }]);
+        expect.soft(result).toMatchObject([{ error, body: expect.stringContaining(expected) }]);
+        if (error) expect.soft(JSON.stringify(events())).not.toContain('partial-owner-only');
         return result[0].body as string;
       };
       await operate('inspect-peer', peer, live.conversationId, 'Unknown conversation_id', true);
       const stopped = await operate('inspect-own', sid, live.conversationId, 'result_id:', false);
       const resultId = stopped.match(/result_id: ([\w-]+)/)?.[1];
       expect(resultId).toBeTruthy();
+      await operate('read-own', sid, resultId!, 'partial-owner-only', false);
       await operate('read-peer', peer, resultId!, 'Unknown result_id', true);
-      await operate('read-own', sid, resultId!, live.conversationId, false);
     }, 35000);
   });
 }
