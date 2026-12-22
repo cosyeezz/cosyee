@@ -186,12 +186,14 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
 
 /**
  * 「⋯」菜单：收纳该账号全部操作。菜单挂在 body 上，自己登记成一层 useDismiss，点菜单项 / Esc / 菜单外都只关菜单。
- * 菜单是 modal 的，开着时 body 为 pointer-events:none，任何点击的目标都是 <html>；登记成 modal 层，
+ * 菜单是 modal 的，开着时 body 为 pointer-events:none，点菜单外的目标是 <html>；登记成 modal 层，
  * 外层面板才不会把这类点击当成面板外点击而一起关掉。
  */
 function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
   const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
+  // 子菜单有独立的 Portal，漏登记会在 mousedown 时关掉菜单，选项收不到 click。
+  const subContentRef = useRef<HTMLDivElement>(null);
   const [submenu, setSubmenu] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const focusToEditor = useRef(false);
@@ -200,7 +202,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
     else setSubmenu(null);
     setOpen(next);
   };
-  useDismiss(open, contentRef, () => changeOpen(false), { modal: true });
+  useDismiss(open, [contentRef, subContentRef], () => changeOpen(false), { modal: true });
   // 去掉首尾 / 连续的分隔线
   const list = open ? items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1)) : [];
   return (
@@ -239,7 +241,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
               {it.hint && <span className="cz-am-menu__hint">{it.hint}</span>}
               <Icon name="chevron-right" size={12} />
             </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="cz-am-menu" aria-label={it.label} onEscapeKeyDown={e => {
+            <DropdownMenuSubContent ref={subContentRef} className="cz-am-menu" aria-label={it.label} onEscapeKeyDown={e => {
               // Radix 子菜单默认会关闭整个根菜单；这里仅退回上一级，并阻止同一次 Esc 传到管理面板。
               e.stopImmediatePropagation();
               e.preventDefault();

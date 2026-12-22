@@ -8,17 +8,8 @@ import { CodexCardBody } from './AccountCard';
 import { CodexQuotaView, codexWindowLabel, codexWindows } from './AccountQuota';
 import { AddTargetSeg } from './AddTargetSeg';
 import { codexPlan, codexSubtitle, codexTitle, planChip } from './accountParts';
-import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
-
-/** 路由表不区分 refresh=1 / cached=1 / turn=1：找不到精确匹配时去掉这几个参数再找 */
-const routeKey = (key: string) => {
-  const [path, qs] = key.split('?');
-  if (!qs) return key;
-  const p = new URLSearchParams(qs);
-  for (const k of ['refresh', 'cached', 'turn']) p.delete(k);
-  const rest = p.toString();
-  return rest ? `${path}?${rest}` : path;
-};
+import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+import { menuFetch } from './accountMenuFixture';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -134,8 +125,6 @@ describe('Codex accountParts & AccountQuota', () => {
   });
 });
 
-import { menuFetch } from './accountMenuFixture';
-
 describe('AccountMenu & AccountManager · Codex 分组', () => {
   let calls: { method: string; url: string; body: unknown }[];
   let routes: Record<string, (body: unknown) => { status?: number; body: unknown }>;
@@ -164,7 +153,10 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
       'GET /api/agy-accounts': () => ({ body: agy }),
       'GET /api/codex-accounts': () => ({ body: codex }),
       'GET /api/usage?account=default': () => ({ body: null }),
-      'POST /api/codex-accounts/switch': () => ({ body: { ok: true } }),
+      'POST /api/codex-accounts/switch': body => {
+        for (const a of codex.list) a.active = a.id === (body as { id: string }).id;
+        return { body: { ok: true } };
+      },
       'POST /api/codex-accounts/dedupe': () => ({ body: { removed: 1, skipped: 0 } }),
     };
     vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
@@ -196,6 +188,8 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     // 切换工作 Codex
     await rowAct(managerRowOf('Codex', '工作 Codex')!, '切换');
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/codex-accounts/switch' && (c.body as { id: string }).id === 'cx-2')).toBe(true);
+    expect(await menuLabelsOf(managerRowOf('Codex', '工作 Codex')!)).not.toContain('切换');
+    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot', '/api/codex-accounts/switch']);
 
     // 点「登录 Codex」打开 CodexAccountDialog，且 remote=true 默认设备码
     click([...sec.querySelectorAll('button')].find((b) => b.textContent?.includes('登录 Codex'))!);

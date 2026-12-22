@@ -1,0 +1,123 @@
+.ui-session-portrait {
+  display: block;
+  flex: none;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* 头像动效只动 <img> 的 transform，不动 SVG 内部：SVG 内部做动画会让 Chromium 每帧重排。 */
+.ui-session-avatar {
+  --s: 28px;
+  display: inline-grid;
+  grid-template: var(--s) / var(--s);
+  flex: none;
+  width: var(--s);
+  height: var(--s);
+  user-select: none;
+  vertical-align: middle;
+}
+.ui-session-avatar.is-compact { --s: 22px; }
+.ui-session-avatar > * { grid-area: 1 / 1; }
+.ui-session-avatar img {
+  display: block;
+  pointer-events: none;
+}
+.ui-session-avatar .portrait {
+  width: var(--s);
+  height: var(--s);
+  transform-origin: 50% 88%;
+}
+.ui-session-avatar .corner {
+  display: grid;
+  grid-template: 100% / 100%;
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  place-self: end;
+  translate: 8% 6%;
+  pointer-events: none;
+}
+.ui-session-avatar:is([data-state="attention"], [data-state="error"]) .corner {
+  place-self: start end;
+  translate: 8% -5%;
+}
+/* 仅常规尺寸这三种角标实测用整像素定位更清晰，统一取整会影响旋转角标。 */
+.ui-session-avatar:not(.is-compact):is([data-state="running"], [data-state="unread"], [data-state="error"]) .corner {
+  translate: none;
+  left: 2px;
+  top: 2px;
+}
+/* 未读角标上移 1px，避免弹跳峰值贴到 34px 行的下沿。 */
+.ui-session-avatar:not(.is-compact)[data-state="unread"] .corner { top: 1px; }
+.ui-session-avatar:not(.is-compact)[data-state="error"] .corner { top: -1px; }
+.ui-session-avatar .corner > img {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+}
+
+@keyframes session-beat {
+  0%, 100% { transform: scaleY(.55); }
+  50% { transform: scaleY(1.2); }
+}
+@keyframes session-sand {
+  0%, 70% { transform: rotate(0); }
+  88%, 100% { transform: rotate(180deg); }
+}
+@keyframes session-ask {
+  0%, 62%, 100% { transform: rotate(0); }
+  74%, 88% { transform: rotate(7deg); }
+}
+@keyframes session-call {
+  0%, 62%, 100% { transform: scale(1); }
+  72% { transform: scale(1.14); }
+  82% { transform: scale(1); }
+}
+@keyframes session-shake {
+  0%, 100% { transform: translateX(0); }
+  22% { transform: translateX(-5%); }
+  50% { transform: translateX(4%); }
+  76% { transform: translateX(-2%); }
+}
+@keyframes session-again {
+  0%, 55% { transform: rotate(0); }
+  92%, 100% { transform: rotate(360deg); }
+}
+@keyframes session-pop {
+  0% { transform: scale(.3); }
+  55% { transform: scale(1.18); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-session-avatar[data-state="running"] .beat {
+    transform-origin: 79.7% 81.6%;
+    animation: session-beat 1.3s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="running"] .beat.sides { --offset: -.65s; }
+  .ui-session-avatar[data-state="waiting"] .signal {
+    transform-origin: 80.6% 80.2%;
+    animation: session-sand 4.6s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="attention"] .portrait {
+    animation: session-ask 4.8s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="attention"] .signal {
+    transform-origin: 78% 22%;
+    animation: session-call 4.8s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="error"] .portrait { animation: session-shake .42s ease-out; }
+  .ui-session-avatar[data-state="retry"] .signal {
+    transform-origin: 79% 79%;
+    animation: session-again 3.6s ease-in-out infinite;
+  }
+  .ui-session-avatar[data-state="unread"] .signal {
+    transform-origin: 79.8% 81.9%;
+    animation: session-pop .5s ease-out;
+  }
+  .ui-session-avatar:is([data-state="running"], [data-state="waiting"], [data-state="attention"], [data-state="retry"]) :is(.beat, .signal, .portrait) {
+    animation-delay: calc(var(--phase, 0s) + var(--offset, 0s));
+  }
+}
+[data-motion="reduce"] .ui-session-avatar :is(.portrait, .signal, .beat) { animation: none !important; }

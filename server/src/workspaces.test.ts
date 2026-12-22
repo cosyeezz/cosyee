@@ -9,12 +9,23 @@ import { defaultCollabWorkspace } from './paths.js';
 import { Pins } from './pins.js';
 import { Trash } from './trash.js';
 
+const stores: StateStore[] = [];
+function openStore(file: string, database?: string) {
+  const store = new StateStore(file, { file: database });
+  stores.push(store);
+  return store;
+}
+function closeStores() {
+  for (const store of stores.splice(0)) store.closeAccounts();
+}
+
 describe('video 设置校验与持久化', () => {
   let tmp: string;
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-ws-'));
   });
   afterEach(() => {
+    closeStores();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -48,23 +59,24 @@ describe('video 设置校验与持久化', () => {
 
   it('StateStore.getVideoSettings / setVideoSettings 持久化并在重启后还原', async () => {
     const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = openStore(file);
     expect(store.getVideoSettings()).toEqual(DEFAULT_VIDEO_SETTINGS);
 
     const updated = store.setVideoSettings({ maxMinutes: 90, dailyLimit: 12 });
     expect(updated).toEqual({ maxMinutes: 90, dailyLimit: 12 });
     await store.idle();
 
-    const reloaded = new StateStore(file);
+    const reloaded = openStore(file);
     expect(reloaded.getVideoSettings()).toEqual(updated);
 
     // 磁盘里含非法值时加载自动回落默认
-    fs.writeFileSync(file, JSON.stringify({ video: { proxy: 'bad://x', maxMinutes: 999, dailyLimit: 0 } }));
-    const cleaned = new StateStore(file);
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), video: { proxy: 'bad://x', maxMinutes: 999, dailyLimit: 0 } }));
+    const cleaned = openStore(file);
+    await cleaned.load();
     expect(cleaned.getVideoSettings()).toEqual(DEFAULT_VIDEO_SETTINGS);
   });
 
-  it('toolProfiles.disabledAgents 迁移：旧版数组复制到两种模式，对象形式按模式清洗，平铺镜像取当前模式', () => {
+  it('toolProfiles.disabledAgents 迁移：旧版数组保留单份，对象形式只取 delegate，平铺镜像用当前 profile', () => {
     const file = path.join(tmp, 'state-agents.json');
 
     // 1. 旧版 toolProfiles.disabledAgents 为 string[]
@@ -81,17 +93,15 @@ describe('video 设置校验与持久化', () => {
         },
       }),
     );
-    const s1 = new StateStore(file);
-    expect(s1.state.toolProfiles.p1.disabledAgents).toEqual({
-      native: ['Explore', 'Plan'],
-      delegate: ['Explore', 'Plan'],
-    });
+    const s1 = openStore(file);
+    expect(s1.state.toolProfiles.p1.disabledAgents).toEqual(['Explore', 'Plan']);
     expect(s1.state.disabledAgents).toEqual(['Explore', 'Plan']);
 
-    // 2. 新版对象形式：分别清洗，平铺镜像取所选模式（delegate）
+    // 2. 旧版对象形式：只取 delegate 名单，native 名单忽略
     fs.writeFileSync(
       file,
       JSON.stringify({
+        ...JSON.parse(fs.readFileSync(file, 'utf8')),
         currentProfile: 'p2',
         toolProfiles: {
           p2: {
@@ -102,11 +112,8 @@ describe('video 设置校验与持久化', () => {
         },
       }),
     );
-    const s2 = new StateStore(file);
-    expect(s2.state.toolProfiles.p2.disabledAgents).toEqual({
-      native: ['Explore'],
-      delegate: ['Plan'],
-    });
+    const s2 = openStore(file);
+    expect(s2.state.toolProfiles.p2.disabledAgents).toEqual(['Plan']);
     expect(s2.state.disabledAgents).toEqual(['Plan']);
   });
 
@@ -118,12 +125,12 @@ describe('video 设置校验与持久化', () => {
         evolveSkills: ['cosyee:browser', 'cosyee:skill-evolve', 'cosyee:evolve'],
       }),
     );
-    const s = new StateStore(file);
+    const s = openStore(file);
     expect(s.state.evolveEnabled).toBe(true);
 
     const file2 = path.join(tmp, 'state-evolve-off.json');
     fs.writeFileSync(file2, JSON.stringify({ evolveEnabled: false, evolveSkills: ['cosyee:browser'] }));
-    const s2 = new StateStore(file2);
+    const s2 = openStore(file2, path.join(tmp, 'second.sqlite'));
     expect(s2.state.evolveEnabled).toBe(false);
   });
 
@@ -134,7 +141,7 @@ describe('video 设置校验与持久化', () => {
       sendOrigins: { ...sendOrigins, '../bad': { sessionId: 'source' }, self: { sessionId: 'self' }, error: { sessionId: 1 } },
       handoffOrigins: { 'new-2000': { sessionId: 'handoff' } },
     }));
-    const store = new StateStore(file);
+    const store = openStore(file);
     expect(Object.keys(store.state.sendOrigins)).toHaveLength(2000);
     expect(store.sessionOriginOf('new-0')).toBeUndefined();
     expect(store.sessionOriginOf('new-1')).toEqual({ sessionId: 'source', kind: 'send' });
@@ -188,7 +195,7 @@ describe('video 设置校验与持久化', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = openStore(file);
     // 超过 20 条保留末尾 20 条（many 25 条 + h1 + h2 = 27 条合法，保留最后 20 条）
     expect(store.state.plans[sid]).toHaveLength(20);
     expect(store.state.plans[sid][0]?.promptId).toBe('p8');
@@ -240,7 +247,7 @@ describe('video 设置校验与持久化', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = openStore(file);
     expect(store.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '源会话' });
     expect(store.getSessionPeer(sidBad)).toBeUndefined();
     expect(store.getSessionPeer(sidType)).toBeUndefined();
@@ -272,7 +279,7 @@ describe('video 设置校验与持久化', () => {
     store.setCollabSettings({ workspace: wsDir });
     await store.idle();
 
-    const reloaded = new StateStore(file);
+    const reloaded = openStore(file);
     expect(reloaded.getSessionPeer(sidOk)).toEqual({ machine: 'mac-mini', sessionId: 'src-1', title: '新标题' });
     expect(reloaded.getCollabSettings()).toEqual({ workspace: wsDir });
 
@@ -285,6 +292,7 @@ describe('video 设置校验与持久化', () => {
     await trash.purge(sidOk, async () => null);
     expect(reloaded.getSessionPeer(sidOk)).toBeUndefined();
     pins.dispose();
+    await reloaded.idle();
   });
 
   it('sessionCreatedBy 校验清洗、持久化、内容不变不写盘、永久删除时清理', async () => {
@@ -302,7 +310,7 @@ describe('video 设置校验与持久化', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = openStore(file);
     expect(store.getSessionCreatedBy(sidOk)).toBe('mac-mini');
     expect(store.getSessionCreatedBy(sidEmpty)).toBeUndefined();
     expect(store.state.sessionCreatedBy?.['../bad']).toBeUndefined();
@@ -314,7 +322,7 @@ describe('video 设置校验与持久化', () => {
     expect(saveSpy).toHaveBeenCalledTimes(1);
     await store.idle();
 
-    const reloaded = new StateStore(file);
+    const reloaded = openStore(file);
     expect(reloaded.getSessionCreatedBy(sidOk)).toBe('linux-box');
 
     const dots = new DotState(reloaded);
@@ -325,6 +333,7 @@ describe('video 设置校验与持久化', () => {
     await trash.purge(sidOk, async () => null);
     expect(reloaded.getSessionCreatedBy(sidOk)).toBeUndefined();
     pins.dispose();
+    await reloaded.idle();
   });
 });
 
@@ -369,7 +378,7 @@ describe('账号级委派并发上限清洗与存储', () => {
   it('StateStore 读写与清理 accountMaxRuns，设回默认值 12 或 null 删键', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-maxruns-'));
     try {
-      const store = new StateStore(path.join(dir, 'state.json'));
+      const store = openStore(path.join(dir, 'state.json'));
       expect(store.getAccountMaxRuns('claude', 'default')).toBe(DEFAULT_DELEGATE_MAX_RUNS);
       expect(store.getAccountMaxRunsOverride('claude', 'default')).toBeUndefined();
 
@@ -384,11 +393,13 @@ describe('账号级委派并发上限清洗与存储', () => {
       expect(store.state.accountMaxRuns).toBeUndefined();
 
       // 写入后 clearAccountMaxRuns 清理
-      store.setAccountMaxRuns('codex', 'c1', 2);
-      expect(store.clearAccountMaxRuns('codex', 'c1')).toBe(true);
+      store.accountDb.write([{ op: 'add', family: 'codex', account: { id: 'cod1', dir: path.join(dir, 'cod1'), label: '', createdAt: 1 } }]);
+      expect(store.setAccountMaxRuns('codex', 'cod1', 2)).toBe(true);
+      expect(store.clearAccountMaxRuns('codex', 'cod1')).toBe(true);
       expect(store.state.accountMaxRuns).toBeUndefined();
-      expect(store.clearAccountMaxRuns('codex', 'c1')).toBe(false);
+      expect(store.clearAccountMaxRuns('codex', 'cod1')).toBe(false);
     } finally {
+      closeStores();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -410,17 +421,32 @@ describe('账号级委派并发上限清洗与存储', () => {
     });
     expect('hiddenAgents' in c2).toBe(false);
 
+    // 有效新格式保留隐藏名单（去重去空）
     const parsed = parseSubagents({
-      mode: 'native',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: null },
       hiddenAgents: ['verify', 'verify', ''],
     });
-    expect(parsed?.hiddenAgents).toEqual(['verify']);
+    expect(parsed).toEqual({ delegate: { default: null }, hiddenAgents: ['verify'] });
+    // 旧 mode='delegate' 请求兼容，忽略 native 字段并保留隐藏名单
+    expect(
+      parseSubagents({
+        mode: 'delegate',
+        native: { model: 'sonnet', effort: 'medium' },
+        delegate: { default: null },
+        hiddenAgents: ['verify', ''],
+      }),
+    ).toEqual({ delegate: { default: null }, hiddenAgents: ['verify'] });
+    // 旧 mode='native' 全量表单被拒绝，不能用它重置隐藏名单
     expect(
       parseSubagents({
         mode: 'native',
         native: { model: 'sonnet', effort: 'medium' },
+        delegate: { default: null },
+        hiddenAgents: ['verify', 'verify', ''],
+      }),
+    ).toBeNull();
+    expect(
+      parseSubagents({
         delegate: { default: null },
         hiddenAgents: 'not-an-array',
       }),
@@ -448,7 +474,7 @@ describe('账号级委派并发上限清洗与存储', () => {
         }),
       );
 
-      const store = new StateStore(file);
+      const store = openStore(file);
       expect(store.inheritStageOrigins()).toBe(3);
       expect(store.getSkillOptSession(b)).toEqual(mark);
       expect(store.getSkillOptSession(c)).toEqual(mark);
@@ -458,12 +484,13 @@ describe('账号级委派并发上限清洗与存储', () => {
       expect(store.inheritStageOrigins()).toBe(0);
       await store.idle();
 
-      const reloaded = new StateStore(file);
+      const reloaded = openStore(file);
       expect(reloaded.getSkillOptSession(b)).toEqual(mark);
       expect(reloaded.getSkillOptSession(c)).toEqual(mark);
       expect(reloaded.getSkillOptSession(d)).toEqual(mark);
       expect(reloaded.getSkillOptSession(e)).toBeUndefined();
     } finally {
+      closeStores();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -477,17 +504,67 @@ describe('StateStore persistence', () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+    closeStores();
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  });
+
+  it('boundSessionCount 只统计显式绑定，换绑和解绑立即生效', () => {
+    const store = openStore(file);
+    const sessions = store.state.accounts.sessions;
+    store.state.unread.unbound = true;
+    expect(store.boundSessionCount('default')).toBe(0);
+    sessions.first = 'acc1';
+    sessions.second = 'acc1';
+    sessions.third = 'default';
+    expect(store.boundSessionCount('acc1')).toBe(2);
+    expect(store.boundSessionCount('default')).toBe(1);
+    expect(store.boundSessionCount('acc2')).toBe(0);
+
+    sessions.second = 'acc2';
+    delete sessions.third;
+    expect(store.boundSessionCount('acc1')).toBe(1);
+    expect(store.boundSessionCount('acc2')).toBe(1);
+    expect(store.boundSessionCount('default')).toBe(0);
+  });
+
+  it('boundSessionCount 保留已移除账号的历史绑定，随软删除、恢复、清理及重开更新', async () => {
+    const store = openStore(file);
+    const key = { family: 'claude', id: 'acc1' } as const;
+    const account = { id: key.id, dir: path.join(store.dir, key.id), label: '', createdAt: 1 };
+    store.accountDb.write([{ op: 'add', family: key.family, account }]);
+    store.state.accounts.sessions.first = key.id;
+    store.state.accounts.sessions.second = key.id;
+    store.accountDb.write([{ op: 'remove', key, at: 2 }]);
+    expect(store.boundSessionCount(key.id)).toBe(2);
+
+    const pins = new Pins(store);
+    const trash = new Trash(store, new DotState(store), pins);
+    try {
+      trash.softDelete('first', store.dir, '会话一');
+      expect(store.state.accounts.sessions.first).toBe(key.id);
+      expect(store.boundSessionCount(key.id)).toBe(1);
+      trash.restore('first');
+      expect(store.boundSessionCount(key.id)).toBe(2);
+      expect(store.clearSessionState('second')).toBe(true);
+      expect(store.boundSessionCount(key.id)).toBe(1);
+    } finally {
+      pins.dispose();
+      await store.idle();
+    }
+    store.closeAccounts();
+    const reloaded = openStore(file);
+    expect(reloaded.state.accounts.sessions).toEqual({ first: key.id });
+    expect(reloaded.boundSessionCount(key.id)).toBe(1);
   });
 
   it('F01 retries EBUSY', () => {
     vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => { throw Object.assign(new Error(), { code: 'EBUSY' }); });
-    expect(new StateStore(file).state.current).toBe('before');
+    expect(openStore(file).state.current).toBe('before');
   });
 
   it('F01 blocks overwrite after persistent EPERM', async () => {
     const read = vi.spyOn(fs, 'readFileSync').mockImplementation(() => { throw Object.assign(new Error(), { code: 'EPERM' }); });
-    const store = new StateStore(file);
+    const store = openStore(file);
     read.mockRestore();
     store.save();
     await store.idle().catch(() => {});
@@ -496,16 +573,18 @@ describe('StateStore persistence', () => {
 
   it('F01 preserves corrupt JSON', async () => {
     fs.writeFileSync(file, '{broken');
-    const store = new StateStore(file);
+    const store = openStore(file);
     store.save();
-    await store.idle();
+    await expect(store.idle()).rejects.toThrow('禁止覆盖');
+    expect(fs.readFileSync(file, 'utf8')).toBe('{broken');
+    expect(() => store.accountDb).toThrow();
     const backup = fs.readdirSync(store.dir).find(n => n.startsWith('state.json.corrupt-'));
     expect(backup).toBeDefined();
     expect(fs.readFileSync(path.join(store.dir, backup!), 'utf8')).toBe('{broken');
   });
 
   it('F02 retries ENOSPC with latest revision', async () => {
-    const store = new StateStore(file);
+    const store = openStore(file);
     vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async () => {
       store.state.current = 'after';
       throw new Error('ENOSPC');
@@ -516,7 +595,7 @@ describe('StateStore persistence', () => {
   });
 
   it('F02 saves changes queued during a write', async () => {
-    const store = new StateStore(file);
+    const store = openStore(file);
     const write = fs.promises.writeFile;
     vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async (...args) => {
       store.state.current = 'queued';
@@ -529,7 +608,7 @@ describe('StateStore persistence', () => {
   });
 
   it('F02 reports exhausted retries and recovers', async () => {
-    const store = new StateStore(file);
+    const store = openStore(file);
     const write = vi.spyOn(fs.promises, 'writeFile').mockRejectedValue(new Error('ENOSPC'));
     store.save();
     await expect(store.idle()).rejects.toThrow('ENOSPC');
@@ -539,5 +618,83 @@ describe('StateStore persistence', () => {
     store.save();
     await store.idle();
     expect(store).toMatchObject({ dirty: false, lastSaveError: null });
+  });
+});
+
+describe('Pi 动态思考强度状态清洗与恢复', () => {
+  it('保留 Pi 动态 effort（含 none/minimal/自定义安全值）与额度快照，保留 Codex 扩展档位并丢弃非法值', async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-effort-')), 'state.json');
+    const sid = '11111111-1111-4111-8111-111111111111';
+    const sid2 = '22222222-2222-4222-8222-222222222222';
+    try {
+      fs.writeFileSync(file, JSON.stringify({
+        engineConfigs: {
+          'pi:acc1': { engine: 'pi', model: 'provider/model', effort: 'custom-1' },
+          'pi:': { engine: 'pi', model: 'provider/model', effort: 'none' },
+          'pi:acc2': { engine: 'pi', model: 'provider/model', effort: 'bad value' },
+          'codex:acc1': { engine: 'codex', model: 'm', effort: 'none' },
+          'codex:acc2': { engine: 'codex', model: 'm', effort: 'persistent' },
+          'codex:acc3': { engine: 'codex', model: 'm', effort: 'bogus' },
+          'agy:acc1': { engine: 'agy', model: 'm', effort: 'none' },
+        },
+        sessionConfigs: {
+          [sid]: { engine: 'pi', model: 'provider/model', effort: 'minimal', permissionMode: 'plan' },
+          [sid2]: { engine: 'pi', model: 'provider/model', effort: 'bad value' },
+          '33333333-3333-4333-8333-333333333333': { engine: 'codex', model: 'm', effort: 'none' },
+          '44444444-4444-4444-8444-444444444444': { engine: 'agy', model: 'm', effort: 'none' },
+        },
+        handoffPrefs: {
+          'pi:default': {
+            organize: { account: 'default', model: 'provider/model', effort: 'custom-2' },
+            target: { account: 'default', model: 'provider/model', effort: 'none' },
+          },
+          'codex:default': {
+            organize: { account: 'default', model: 'provider/model', effort: 'persistent' },
+            target: { account: 'default', model: 'provider/model', effort: 'none' },
+          },
+          default: {
+            organize: { account: 'default', model: 'opus', effort: 'max' },
+            target: { account: 'default', model: 'sonnet', effort: 'none' },
+          },
+        },
+        stops: {
+          [sid]: {
+            kind: 'rate_limit', reason: 'limit', attempts: 0, state: 'compacting', at: 1,
+            quotaCompact: {
+              phase: 'compacting', target: { account: 'b', model: 'provider/compact' }, originalAccount: 'a',
+              originalBinding: { kind: 'engine', binding: { engine: 'pi', nativeId: 'native' } },
+              originalConfig: { engine: 'pi', model: 'provider/model', effort: 'custom-3' },
+            },
+          },
+        },
+      }));
+      const store = openStore(file);
+      expect(store.state.engineConfigs?.['pi:acc1']).toMatchObject({ effort: 'custom-1' });
+      expect(store.state.engineConfigs?.['pi:']).toMatchObject({ effort: 'none' });
+      expect(store.state.engineConfigs?.['pi:acc2']).toBeUndefined();
+      expect(store.state.engineConfigs?.['codex:acc1']).toMatchObject({ effort: 'none' });
+      expect(store.state.engineConfigs?.['codex:acc2']).toMatchObject({ effort: 'persistent' });
+      expect(store.state.engineConfigs?.['codex:acc3']).toBeUndefined();
+      expect(store.state.engineConfigs?.['agy:acc1']).toBeUndefined();
+      expect(store.state.sessionConfigs[sid]).toMatchObject({ engine: 'pi', effort: 'minimal', permissionMode: 'plan' });
+      expect(store.state.sessionConfigs[sid2]).toBeUndefined();
+      expect(store.state.sessionConfigs['33333333-3333-4333-8333-333333333333']).toMatchObject({ engine: 'codex', effort: 'none' });
+      expect(store.state.sessionConfigs['44444444-4444-4444-8444-444444444444']).toBeUndefined();
+      expect(store.state.handoffPrefs['pi:default']?.organize.effort).toBe('custom-2');
+      expect(store.state.handoffPrefs['pi:default']?.target.effort).toBe('none');
+      expect(store.state.handoffPrefs['codex:default']?.organize.effort).toBe('persistent');
+      expect(store.state.handoffPrefs['codex:default']?.target.effort).toBe('none');
+      expect(store.state.handoffPrefs.default?.organize.effort).toBe('max');
+      expect(store.state.handoffPrefs.default?.target.effort).toBeUndefined();
+      expect(store.state.stops[sid]?.quotaCompact?.originalConfig.effort).toBe('custom-3');
+      await store.idle();
+      closeStores();
+      const reloaded = openStore(file);
+      expect(reloaded.state.sessionConfigs[sid]?.effort).toBe('minimal');
+      expect(reloaded.state.stops[sid]?.quotaCompact?.originalConfig.effort).toBe('custom-3');
+    } finally {
+      closeStores();
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    }
   });
 });

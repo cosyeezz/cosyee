@@ -5,6 +5,7 @@ import { fitEffortForModel } from '@cosyee/shared';
 import { modelAvailable } from '../../app/useDraftModelMemory';
 import { defaultModelConfig } from './SwitchAccountDialog';
 import { NO_MODEL_SOURCE } from './modelPick';
+import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
 import type { ModelSource } from '../../app/useDraftModelMemory';
 
 /**
@@ -13,21 +14,36 @@ import type { ModelSource } from '../../app/useDraftModelMemory';
  */
 export function handoffDefaults(args: {
   from: string;
+  /** 原会话引擎（Codex 的默认强度与其它引擎不同） */
+  engine?: SessionConfig['engine'];
   pref?: HandoffPref | null;
   /** 会话当前的模型 / 思考程度；缺失时退回原账号的默认模型 */
   session?: Partial<SessionConfig> | null;
   memory: Record<string, SessionConfig> | undefined;
   defaults: SessionConfig;
   models?: Record<string, ModelSource | undefined>;
-  engine?: NonNullable<HandoffChoice['engine']>;
 }): { organize: HandoffChoice; target: HandoffChoice } {
-  const { from, pref, session, memory, defaults, models, engine } = args;
+  const { from, engine, pref, session, memory, defaults, models } = args;
   if (pref) return { organize: { ...pref.organize }, target: { ...pref.target } };
-  const own = defaultModelConfig(from, memory, defaults, models?.[from] ?? NO_MODEL_SOURCE, engine);
+  const src = models?.[from] ?? NO_MODEL_SOURCE;
+  if (engine === 'pi' && !Array.isArray(src.list)) {
+    // 目录未读时全局默认不代表原账号可用；只复用该会话或原账号的真实选择。
+    const choice = (config?: Partial<SessionConfig> | null): HandoffChoice => ({
+      account: from, model: config?.model ?? '', ...(config?.effort ? { effort: config.effort } : {}),
+    });
+    const saved = memory?.[from];
+    return {
+      organize: choice(session?.model ? session : saved),
+      target: choice(saved?.model ? saved : session),
+    };
+  }
+  const own = defaultModelConfig(from, memory, defaults, src, engine);
   let model = session?.model || own.model;
   let effort = session?.model ? session.effort ?? own.effort : own.effort;
+  if (engine === 'codex') {
+    effort = fitCodexEffort(effort as SessionConfig['effort'], codexModelEfforts(model, src.list));
+  }
   if (engine === 'pi' && session?.model) {
-    const src = models?.[from] ?? NO_MODEL_SOURCE;
     if (modelAvailable(session.model, src, engine) === false) {
       model = own.model;
       effort = own.effort;

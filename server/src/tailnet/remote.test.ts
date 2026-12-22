@@ -14,6 +14,7 @@ import { Sessions } from '../sessions.js';
 import { DotState } from '../state.js';
 import { Trash } from '../trash.js';
 import { StateStore, Workspaces } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import {
   RemoteDesktop,
   RemoteError,
@@ -83,11 +84,13 @@ function fakeSystem(platform: NodeJS.Platform, o: { files?: string[]; ports?: nu
 const MSTSC = 'C:\\Windows\\System32\\mstsc.exe';
 const WIN_APP_BIN = `${WINDOWS_APP}/Contents/MacOS/Windows App`;
 
+const stores = new TestStores();
 let dir: string;
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-remote-'));
 });
-afterEach(() => {
+afterEach(async () => {
+  await stores.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -670,7 +673,7 @@ describe('HTTP 路由', () => {
   it('远程页面只能检测与下载 .rdp；本机页面能拉起', async () => {
     const target = node({ id: 'nW', os: 'windows', name: 'office-win', ip: '100.64.0.9' });
     const { sys, launches } = fakeSystem('win32', { files: [MSTSC], ports: [3389], run: () => ({ code: 0, stdout: '{"exists":true,"user":"d"}', stderr: '' }) });
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const pins = new Pins(store);
     const sessions = new Sessions(dots);

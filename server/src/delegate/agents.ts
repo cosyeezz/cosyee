@@ -81,7 +81,7 @@ export const BUILTIN_AGENTS: DelegateAgent[] = [
   {
     name: 'research',
     description:
-      'Read-only investigation: first step for all code exploration, including small UI changes. For each finding give the exact repository-relative path, start and end lines, relationships and unknowns.',
+      'Read-only deep research: traces cross-module call chains and cross-checks multiple leads. For each finding give the exact repository-relative path, start and end lines, relationships and unknowns.',
     get prompt() {
       return agentPromptText('research');
     },

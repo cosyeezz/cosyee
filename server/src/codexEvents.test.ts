@@ -250,8 +250,8 @@ describe('parseCodexModels', () => {
     const p2 = page([{ id: 'b', model: 'b', displayName: 'B', hidden: false, isDefault: true, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'xhigh' }, { reasoningEffort: 'none' }] }]);
     const r = parseCodexModels([p1, p2], 7);
     expect(r.models).toEqual([
-      { value: 'a', displayName: 'A', efforts: ['minimal', 'low', 'high', 'ultra'] },
-      { value: 'b', displayName: 'B', efforts: ['none', 'medium', 'xhigh'] },
+      { value: 'a', displayName: 'A', efforts: ['minimal', 'low', 'high', 'ultra'], defaultEffort: 'low' },
+      { value: 'b', displayName: 'B', efforts: ['none', 'medium', 'xhigh'], defaultEffort: 'medium' },
     ]);
     expect(r.current).toEqual({ model: 'b', effort: 'medium' });
     expect(r.at).toBe(7);

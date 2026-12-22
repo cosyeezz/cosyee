@@ -1,17 +1,17 @@
 - delegate：委派、压缩
 - conventions：措辞
 - tailnet：控制器
-- accounts：换号、额度
+- accounts：换号、额度、模型目录
 - collab：跨机
-- engine：主会话引擎
-- sessions：状态点
+- engine：主会话引擎、思考强度
+- sessions：会话头像、状态点
 - plan：计划模式
 - evolve：自我优化
 - social：社交
 - hub：管家
 - restart-logs：重启
 - browser：浏览器、逐账号登录态、人工登录、判断规则
-- ui：设计、主题
+- ui：设计、主题、图标
 - speech：朗读
 - android：模拟器、投屏
 - mail：邮箱
@@ -20,3 +20,4 @@
 - proxy：代理、分流规则集、阻断、直连列表、泄露监控、泄露提醒、建立中直连、Node、委派直连、域名分流、已处理事件、CLI 回收、就绪闸门、网关自愈、自动任务延后、proxy.state、内核冷启动等待、CodeBuddy native、Edge 语音、Google 探测、重编译、浏览器语言
 - scheduler：定时任务
 - tabs：Chrome 扩展、标签归档、书签整理
+- phase3：隔离候选、同构会话、消息对账、工具与提示词

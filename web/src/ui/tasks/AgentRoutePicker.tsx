@@ -4,6 +4,9 @@ import { useEffect } from 'react';
 import {
   backendForGroup,
   isDelegateBackendId,
+  type DelegateAccountGroup,
+  type DelegateBackendId,
+  type DelegateEffort,
   type ScheduleTaskPayload,
   type SubagentRoute,
 } from '@cosyee/shared';
@@ -15,8 +18,8 @@ import {
   brandOf,
   buildGroupMenuItems,
   buildRouteControls,
-  effortLabel,
   groupMeta,
+  normalizeRouteStepEffort,
   resolveGroupDefaultAccount,
 } from '../context/routeControls';
 
@@ -34,8 +37,8 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
   // 同名账号可能属于不同后端。已绑定的账号缺失时，不借用其它账号推断分组或读取目录。
   const match = accounts.find((a) => a.backend === value.backend && (!value.account || a.id === value.account));
   const knownBackend = isDelegateBackendId(value.backend) ? value.backend : undefined;
-  const group = match?.group ?? knownBackend ?? 'claude';
-  const backend = backendForGroup(group);
+  const group: DelegateAccountGroup = match?.group ?? knownBackend ?? 'claude';
+  const backend: DelegateBackendId = backendForGroup(group);
   const target = match && !value.account ? resolveGroupDefaultAccount(group, accounts, defaultAccounts) : match;
   const missing = !!value.account && !target;
 
@@ -44,7 +47,15 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
     if (newTask && !value.account && target) onChange({ ...value, account: target.id });
   }, [newTask, value, target, onChange]);
 
-  const route: SubagentRoute = { backend, group, model: value.model ?? null, effort: value.effort ?? null };
+  const route: SubagentRoute = { backend, group, model: value.model ?? null, effort: (value.effort ?? null) as DelegateEffort | null };
+  // Codex：只按本任务目标账号的实际能力校正，不能拿其它默认账号的目录覆盖绑定值。
+  useEffect(() => {
+    if (backend !== 'codex' || !target || !value.effort || (newTask && !value.account)) return;
+    const effort = normalizeRouteStepEffort(route, accounts, { codex: target.id }, delegateModels);
+    if (effort !== value.effort) onChange({ ...value, effort: effort ?? undefined });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backend, value, accounts, target, delegateModels, newTask, onChange]);
+
   const groupItems = buildGroupMenuItems({
     accounts,
     defaultAccounts,
@@ -63,7 +74,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
   const controls = buildRouteControls({
     route,
     defaultAccountId: target?.id,
-    onChangeRoute: (next) => onChange({ ...value, model: next.model ?? undefined, effort: next.effort ?? undefined }),
+    onChangeRoute: (next) => onChange({ ...value, model: next.model ?? undefined, effort: (next.effort ?? undefined) as DelegateEffort | undefined }),
     claudeModels,
     onLoadClaudeModels: onLoadClaude,
     delegateModels,
@@ -76,7 +87,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
   const effortItems = controls.effortItems.map((m) => {
     if (!('key' in m)) return m;
     if (m.key === 'ce:follow') return { ...m, label: '不思考', note: '关闭思考，最快、省额度' };
-    if (m.key === 'default') return { ...m, label: '最低', note: '用该类型最低的思考强度' };
+    if (m.key === 'default' && backend !== 'codex') return { ...m, label: '最低', note: '用该类型最低的思考强度' };
     return m;
   });
 
@@ -85,7 +96,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
     .map((a) => ({ value: a.id, label: a.id === defaultAccounts?.[group] ? `${a.label}（默认）` : a.label }));
   if (missing && value.account) {
     const label = `${value.account}（${modelSources ? '不可用' : '暂不可用，待确认'}）`;
-    accountOptions.unshift({ value: value.account, label, title: label, disabled: true });
+    accountOptions.unshift({ value: value.account, label, disabled: true });
   }
   if (modelSources && !accounts.length && newTask && !value.account) {
     return <p className="cz-tasks-form__hint">没有可用的账号。先在账号管理里登录一个账号再来创建智能体任务。</p>;
@@ -135,7 +146,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
           <RoutePick
             key={target && controls.showEffort ? 'available' : 'unavailable'}
             name="思考等级"
-            label={value.effort ? effortLabel(value.effort) : backend === 'claude' ? '不思考' : '最低'}
+            label={value.effort ? controls.effortText : backend === 'claude' ? '不思考' : backend === 'codex' ? '默认' : '最低'}
             items={effortItems}
             onOpen={controls.onOpenEffort}
             disabled={!target || !controls.showEffort}

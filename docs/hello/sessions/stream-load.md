@@ -1,6 +1,9 @@
 ---
 paths:
   - web/src/app/useSessionStream.ts
+  - web/src/app/useSessionAccount.tsx
+  - web/src/ui/header/HandoffDialog.tsx
+  - web/src/ui/flow/HandoffNotice.tsx
   - web/src/core/api.ts
   - web/src/app/MainApp.tsx
   - web/src/ui/flow/FlowSkeleton.tsx
@@ -22,8 +25,15 @@ paths:
 - Mermaid 代码块由调用方防抖、处理过期结果和失败时的源码回退。`mermaidDiagram.ts` 的 `renderDiagram(text, dark)` 按需加载 Mermaid，串行初始化主题并渲染，避免并发串色。strict 模式下禁用 HTML 标签布局，中文嵌套分组和 `<br/>` 换行使用 SVG 文本。渲染前拒绝配置覆盖、交互和外部资源，结束时清理测量容器。用 viewBox 宽高替换百分比尺寸，透明 SVG data URL 供预览和大图共用。
 - 骨架：`MainApp` 以 `view.loading` 驱动 `useFlowSkeleton`，phase 只由 loading 推导；`FlowSkeleton.tsx`。
 - 预取：`selectSession` 点击即 `api.prefetchHistory(id, cwd, since?)`，有缓存时带缓存 version；按 cwd+id 多槽（最多 8，15s TTL 到期 abort），since/turns/limit 一致才单次消费，点当前会话不预取（`api.ts`）。
-- WS：`Socket.connect` 只在 onclose 后指数退避重连，`onReconnect` 触发 `loadHistory(quiet)` 后台补拉；服务端 `HEARTBEAT_MS=30_000` 每 30s ping，上轮无 pong 即 terminate（`server.ts`）。
+- WS：`Socket.connect` 只在 onclose 后指数退避重连，`onReconnect` 触发 `loadHistory(quiet)` 后台补拉。重连时清除上次连接的 `waiting`，将委派快照标为未同步。旧委派列表仅供显示，不用旧数据判断能否交接。服务端 `HEARTBEAT_MS=30_000` 每 30s ping，上轮无 pong 即 terminate（`server.ts`）。
 - 客户端 `req` 是 fetch，支持可选 signal，只有预取有超时；没有应用层心跳。
+
+### 交给新会话
+
+- `useSessionAccount` 只读与原会话 ID 一致的实时状态。以交接进度的 `remaining` 为准，发起前看本次连接的 `delegates` 全量快照，尚未收到时仅用本次连接中大于零的 `waiting.delegates`。状态仅用于提示，主轮执行中、排队、后台工作、压缩、切号、待确认或已有交接均可提交。
+- 侧栏其他会话的状态点不能区分主轮和委派，只显示通用提示。提交返回 `wrapping` 时引导去原会话查看进度或取消，即使返回值是 0 也表示仍在等待。账号、模型和流程见[交接设置](../accounts/handoff.md)。
+- `useSessionStream` 按 `sessionId` 接收 `handoff` 快照。订阅和重连补发，`info: null` 清空，历史重放不覆盖进度。`HandoffNotice` 在原会话显示剩余子代理数，`wrapping` 且 `remaining=0` 时显示「等待主会话到达安全点」。等待没有倒计时，期间可以取消，取消失败可重试。整理时不可取消，失败显示原因，成功后可打开新会话。
+- 预览可用 `?dev=shell&handoff=delegates`、`idle-delegates`、`other`、`background`、`compressing`。提示条用 `?dev=flow&handoff=all&stop=none&prompt=none&queue=0`，其中 `handoff=main` 单独查看只等主轮。两页都可追加 `&handoffFail=1`，分别模拟首次提交或取消失败，第二次操作成功。
 
 ## 踩坑
 

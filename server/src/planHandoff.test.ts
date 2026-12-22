@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt, type ServerMsg } from '@cosyee/shared';
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
@@ -9,6 +9,7 @@ import { Sessions } from './sessions.js';
 import { stripAdded } from './transcript.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 
@@ -36,13 +37,18 @@ describe('计划交接文本', () => {
   });
 });
 
+const stores = new TestStores();
+
 describe('Manager.planHandoff', () => {
   let dir: string;
   beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-handoff-')); });
-  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+  afterEach(async () => {
+    await stores.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 
   function setup(prompts: PendingPrompt[], locate: () => Promise<{ file: string } | null> = async () => ({ file: path.join(dir, 's.jsonl') })) {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const bound: [string, string][] = [];
     const m = new Manager({
       dots: new DotState(store),
@@ -97,7 +103,7 @@ describe('Manager.planHandoff', () => {
   });
 
   function setupWithAccount(validate: (acc: string) => any) {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const bound: [string, string][] = [];
     const planMem = createPlanStore();
     const m = new Manager({
@@ -141,7 +147,7 @@ describe('Manager.planHandoff', () => {
   });
 
   it('未启用多账号时指定账号报 400', async () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const m = new Manager({
       dots: new DotState(store),
       sessions: { findCwd: async () => dir, locate: async () => null } as any,
@@ -189,12 +195,13 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-plan-mgr-'));
     now = 10_000;
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   function setupFull(initialPrompts: PendingPrompt[] = []) {
-    const stateStore = new StateStore(path.join(dir, 'state.json'));
+    const stateStore = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(stateStore);
     const pins = new Pins(stateStore, { now: () => now, hasStatus: (id) => dots.dot(id) !== null });
     const planMem = createPlanStore();
@@ -338,7 +345,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
   });
 
   it('planHandoff / fork：源会话为 Skill 阶段会话时继承登记且不 autoPin，planHandoff 切指针而 fork 不切', async () => {
-    const stateStore = new StateStore(path.join(dir, 'state-stage.json'));
+    const stateStore = stores.track(new StateStore(path.join(dir, 'state-stage.json')));
     const mark = { target: 'skill:cosyee:ui-design', stage: 'struct' as const };
     stateStore.setSkillOptSession(SID, mark);
     const dots = new DotState(stateStore);
@@ -406,7 +413,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
   });
 
   it('Sessions.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
-    const stateStore = new StateStore(path.join(dir, 'state-sess.json'));
+    const stateStore = stores.track(new StateStore(path.join(dir, 'state-sess.json')));
     const dots = new DotState(stateStore);
     const sessions = new Sessions(dots, {
       isDeleted: () => false,
@@ -423,6 +430,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       persistentOf: (id) => (id === SID ? 2 : 0),
     });
 
+    onTestFinished(() => sessions.titles.close());
     const withPlan = sessions.placeholder(SID, dir)!;
     expect(withPlan.plan).toEqual({ status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 });
     expect(withPlan.planHandoffs).toEqual([{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }]);
@@ -466,7 +474,8 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       at: 12_000,
     });
 
-    const stateFile = path.join(dir, 'state-auto.json');
+    const stateFile = path.join(dir, 'legacy', 'state-auto.json');
+    fs.mkdirSync(path.dirname(stateFile));
     fs.writeFileSync(
       stateFile,
       JSON.stringify({
@@ -475,7 +484,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
         },
       }),
     );
-    const st = new StateStore(stateFile);
+    const st = stores.track(new StateStore(stateFile));
     expect(st.state.plans[SID]).toEqual([
       { promptId: 'req_auto', toolUseId: 'tu_auto', status: 'approved', auto: true, at: 12_000 },
     ]);

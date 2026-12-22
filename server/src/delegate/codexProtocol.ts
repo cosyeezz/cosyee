@@ -6,9 +6,10 @@
  * 最低支持的 codex-cli 版本。
  * 依据：app-server v2 的 thread/start（developerInstructions / sandbox / approvalPolicy）、turn/start（sandboxPolicy / effort）、
  * thread/unsubscribe、model/list（isDefault / supportedReasoningEfforts）、account/rateLimits/read 在 0.144 导出的协议里齐全；
- * 更早的版本没有逐项核对过，不保证兼容。
+ * 0.145.0 起才支持 agents.enabled=false（0.144.x 会把它解析成角色表项，且仍暴露原生子代理工具），
+ * 为保证能关闭原生子代理，最低版本提升到 0.145.0；更早版本在创建会话前提示升级。
  */
-export const MIN_CODEX_VERSION = '0.144.0';
+export const MIN_CODEX_VERSION = '0.145.0';
 
 export type JsonObj = Record<string, any>;
 

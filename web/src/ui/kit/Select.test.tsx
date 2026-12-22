@@ -100,4 +100,43 @@ describe('kit/Select 在对话框里', () => {
     expect(options()).toHaveLength(0);
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('选项 title 挂在整行，禁用项仍禁用但带 has-tooltip，点击不选中', async () => {
+    const onPick = vi.fn();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(
+      <Select
+        value="high"
+        onValueChange={onPick}
+        aria-label="档位"
+        options={[
+          { value: 'high', label: '高', title: '高强度' },
+          {
+            value: 'ultra', label: '极致（暂不可用）',
+            title: '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+            disabled: true,
+          },
+        ]}
+      />,
+    ));
+    await openSelect(trigger());
+    expect(optionOf('high').getAttribute('title')).toBe('高强度');
+    const disabled = optionOf('ultra');
+    expect(disabled.getAttribute('aria-disabled')).toBe('true');
+    expect(disabled.textContent).not.toContain('Maximum');
+    expect(disabled.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    );
+    expect(disabled.classList.contains('has-tooltip')).toBe(true);
+    expect(disabled.classList.contains('is-disabled')).toBe(false);
+    await press(disabled);
+    await act(async () => {
+      disabled.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, button: 0 }));
+      disabled.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    });
+    expect(onPick).not.toHaveBeenCalled();
+    expect(selectValue(trigger())).toBe('high');
+  });
 });

@@ -61,7 +61,6 @@ const mkState = (over: Partial<SubagentState> = {}): SubagentState => {
   const config = over.config ?? DEFAULT_SUBAGENTS;
   return {
     config,
-    effective: over.effective ?? config.mode,
     accounts: over.accounts ?? sampleAccounts,
     routeFallbacks: over.routeFallbacks ?? {},
     ...over,
@@ -89,8 +88,6 @@ function mount(p: Partial<Props> = {}, expand = true) {
   return props;
 }
 
-const radios = () => [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
-const radioBy = (name: string) => radios().find((b) => b.textContent?.includes(name))!;
 const open = (name: string) => act(() => document.querySelector<HTMLElement>(`[aria-label^="${name}："]`)!.click());
 const expandCard = (index = 0, scope: ParentNode = host) => {
   const btn = scope.querySelectorAll<HTMLButtonElement>('.ui-sortable__summary')[index]!;
@@ -111,42 +108,40 @@ const openAgent = async (name: string) => {
   });
 };
 
-describe('子代理 · 原生与委派切换', () => {
-  it('在 MCP 下方、视频上方，默认折叠，标题栏带「原生 / 委派」切换', () => {
+describe('子代理 · 折叠入口', () => {
+  it('在「全局设置」托盘内、MCP 下方，默认折叠；只保留图标、标题和展开箭头，无模式切换', () => {
     mount({}, false);
-    // 「全局设置」组：组标签 → 子代理 → 辅助模型 → 语音 → 自我优化；上一组「本会话」以 MCP 结尾
+    // 「全局设置」组：组标签 → 托盘 → 子代理 → 辅助模型 → 语音 → 自我优化；上一组「本会话」以 MCP 结尾
     const group = host.querySelector('.cz-ctx__body')!.lastElementChild!;
     expect(group.getAttribute('aria-label')).toBe('全局设置');
+    expect(group.classList.contains('cz-ctx__fgroup--global')).toBe(true);
     const kids = [...group.children];
     expect(kids[0].textContent).toBe('全局设置');
     expect(kids[0].getAttribute('title')).toBe('对所有会话生效；派发子代理时点名的模型优先');
-    expect(kids.slice(1).map((k) => k.querySelector('.cz-ctx__fold-title')?.textContent)).toEqual(['子代理', '辅助模型', '语音', '自我优化']);
+    const prefs = kids[1]!;
+    expect(prefs.classList.contains('cz-ctx__prefs')).toBe(true);
+    expect([...prefs.children].map((k) => k.querySelector('.cz-ctx__fold-title')?.textContent)).toEqual(['子代理', '辅助模型', '语音', '自我优化']);
     expect(group.previousElementSibling!.lastElementChild!.textContent).toContain('MCP');
     expect(fold().getAttribute('aria-expanded')).toBe('false');
-    expect(fold().textContent).toBe('子代理Sonnet 5.5');
-
-    // 模式切换渲染在 Fold 标题动作槽内，折叠态即可操作
-    const modeGroup = host.querySelector('[role="radiogroup"][aria-label="子代理模式"]');
-    expect(modeGroup).not.toBeNull();
-    expect(radios().map((r) => r.textContent)).toEqual(['原生', '委派']);
-    expect(radios()[0]?.getAttribute('aria-checked')).toBe('true');
-    expect(radios()[0]?.getAttribute('data-state')).toBe('on');
-    expect(radios()[0]?.querySelector('.cz-sub__mode-opt')?.getAttribute('title')).toContain('Agent 工具');
-    expect(radios()[1]?.querySelector('.cz-sub__mode-opt')?.getAttribute('title')).toContain('委派工具');
+    expect(fold().textContent).toBe('子代理');
+    expect(fold().querySelector('.cz-ctx__fold-extra')).toBeNull();
+    expect(host.querySelector('[role="radiogroup"][aria-label="子代理模式"]')).toBeNull();
+    expect(host.querySelector('.ui-seg.cz-sub__mode')).toBeNull();
+    expect(fold().querySelector('.cz-ctx__chev')).not.toBeNull();
 
     act(() => fold().click());
     expect(fold().getAttribute('aria-expanded')).toBe('true');
-    expect(host.querySelector('.cz-sub__desc')).toBeNull();
-    expect(host.querySelector('.cz-sub__foot-note')).toBeNull();
-    expect(host.querySelector('.cz-sub__acct')?.textContent).toBe('账号：跟随主会话账号');
+    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+    expect(host.textContent).toContain('默认路线');
+    expect(host.querySelector('[aria-label^="默认路线账号类型："]')).not.toBeNull();
   });
 
-  it('切到委派且 default 为 null 时，自动选 state.accounts 第一个可用账号的类型作为默认路线', () => {
+  it('默认路线为 null 时，展开面板并选择账号类型即可提交默认路线', () => {
     const p = mount();
-    act(() => radioBy('委派').click());
+    open('默认路线账号类型');
+    pick('Claude 订阅');
     expect(p.onChange).toHaveBeenLastCalledWith({
       ...DEFAULT_SUBAGENTS,
-      mode: 'delegate',
       delegate: {
         ...DEFAULT_SUBAGENTS.delegate,
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
@@ -154,77 +149,55 @@ describe('子代理 · 原生与委派切换', () => {
     });
   });
 
-  it('没有可用委派账号时，切到委派仍提交 mode: delegate 且保持原生生效并给出提示', () => {
+  it('没有可用委派账号且未选路线时说明原因，不回退原生、不显示模式切换', () => {
     const p = mount({
       state: mkState({
         accounts: [],
       }),
     });
-    act(() => radioBy('委派').click());
-    expect(p.onChange).toHaveBeenLastCalledWith({
-      ...DEFAULT_SUBAGENTS,
-      mode: 'delegate',
-    });
-
-    // 渲染回落态：effective === 'native'，展示提示且工具状态按原生显示
-    act(() => root!.render(
-      <ContextPanel
-        usage={mockContextUsage}
-        loading={false}
-        onRefresh={() => undefined}
-        onCompact={() => undefined}
-        subagents={{
-          ...p,
-          state: mkState({
-            config: withCfg({ mode: 'delegate' }),
-            effective: 'native',
-            accounts: [],
-            fallbackReason: '还没有选择委派账号',
-          }),
-        }}
-      />,
-    ));
-    const banner = host.querySelector('.cz-sub__banner')!;
-    expect(banner.textContent).toContain('已退回原生');
-    expect(banner.textContent).toContain('还没有选择委派账号');
-    expect(host.textContent).toContain('当前没有可用的委派账号');
+    expect(host.textContent).toContain('当前没有可用的子代理账号');
+    expect(host.textContent).toContain('无法派发子代理');
+    expect(host.textContent).not.toContain('原生模式');
+    expect(host.querySelector('.cz-sub__banner')).toBeNull();
+    expect(p.onChange).not.toHaveBeenCalled();
   });
 
-  it('委派整体回落原生时显示 fallbackReason；切回原生保存 mode: native', () => {
+  it('默认路线不可用时显示原因与警示，但不出现「原生」回退入口或文案', () => {
     const p = mount({
       state: mkState({
         config: withCfg({
-          mode: 'delegate',
           delegate: { default: { backend: 'agy', group: 'agy', model: 'neon', effort: 'high' } },
         }),
-        effective: 'native',
-        fallbackReason: '委派工具已在工具面板停用',
+        routeStatus: { default: { ok: false, reason: 'Antigravity 账号未登录' } },
       }),
     }, false);
-    expect(fold().textContent).toBe('子代理已退回原生 · Sonnet 5.5');
+    expect(fold().textContent).toBe('子代理');
     act(() => fold().click());
-    expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('委派工具已在工具面板停用');
-
-    act(() => radioBy('原生').click());
-    expect(p.onChange).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'native' }));
+    expect(host.querySelector('.cz-sub__banner')?.textContent).toContain('Antigravity 账号未登录');
+    expect(host.textContent).not.toContain('已退回原生');
+    expect(host.querySelector('[role="radiogroup"][aria-label="子代理模式"]')).toBeNull();
+    expect(p.onChange).not.toHaveBeenCalled();
   });
 
-  it('原生：选别名与思考强度', () => {
-    const p = mount();
-    open('原生子代理模型');
-    expect(labels()).toEqual(['Opus 5.5', 'Sonnet 5.5', 'Fable 5.2', 'Haiku 5.5']);
-    pick('Opus 5.5');
-    expect(p.onChange).toHaveBeenLastCalledWith({ ...DEFAULT_SUBAGENTS, native: { ...DEFAULT_SUBAGENTS.native, model: 'opus', effort: 'medium' } });
-    open('原生子代理思考强度');
-    pick('最高');
-    expect(p.onChange).toHaveBeenLastCalledWith({ ...DEFAULT_SUBAGENTS, native: { ...DEFAULT_SUBAGENTS.native, model: 'sonnet', effort: 'max' } });
+  it('老服务端没有 routeStatus 时，默认路线的账号类型没有可用账号也给出原因', () => {
+    mount({
+      state: mkState({
+        config: withCfg({
+          delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
+        }),
+        accounts: [],
+      }),
+    });
+    const banner = host.querySelector('.cz-sub__banner[role="alert"]')!;
+    expect(banner.textContent).toContain('默认路线不可用');
+    expect(banner.textContent).toContain('默认路线没有可用的账号');
+    expect(host.querySelector('.cz-sub__route-head .cz-sub__tag.is-down')?.getAttribute('title')).toBe('默认路线没有可用的账号');
   });
 });
 
 describe('子代理 · 委派默认路线与账号类型选择', () => {
   const delegateCfg = (over?: Partial<SubagentConfig['delegate']>): SubagentConfig => ({
     ...DEFAULT_SUBAGENTS,
-    mode: 'delegate',
     delegate: {
       default: { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
       ...over,
@@ -248,7 +221,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
     expect(host.querySelector('.cz-sub__tools')).toBeNull();
 
     expandCard(0);
-    open('默认委派账号类型');
+    open('默认路线账号类型');
     expect(labels()).toEqual(['Claude 订阅', 'API', 'Kiro', 'Antigravity', 'Codex', 'CodeBuddy', 'DeepSeek', 'Pi', 'Kiro CLI']);
     const claudeRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'Claude 订阅')!;
     expect(claudeRow.textContent).toContain('2 个账号 · 默认 备用号');
@@ -277,7 +250,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
     await act(async () => {});
     expandCard(0);
     expandCard(1);
-    open('默认委派账号类型');
+    open('默认路线账号类型');
     pick('API');
     expect(p.onChange).toHaveBeenLastCalledWith(delegateCfg({ default: { ...main, group: 'api' } }));
     expect(p.onLoadClaudeModels).not.toHaveBeenCalled();
@@ -296,7 +269,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
       }),
     });
     expandCard(0);
-    open('默认委派模型');
+    open('默认路线模型');
     expect(p.onLoadClaudeModels).toHaveBeenCalledWith('api-1', false);
     expect(labels()).toContain('跟随主会话');
     expect(labels()).toContain('Opus 5.5');
@@ -305,7 +278,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
       delegateCfg({ default: { backend: 'claude', group: 'api', model: 'opus', effort: null } }),
     );
 
-    open('默认委派思考强度');
+    open('默认路线思考强度');
     expect(labels()[0]).toBe('跟随主会话');
     pick('高');
     expect(p.onChange).toHaveBeenLastCalledWith(
@@ -321,8 +294,8 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
       }),
     });
     expandCard(0);
-    expect(host.querySelector('[aria-label^="默认委派思考强度："]')).not.toBeNull();
-    open('默认委派模型');
+    expect(host.querySelector('[aria-label^="默认路线思考强度："]')).not.toBeNull();
+    open('默认路线模型');
     expect(labels()).toEqual(['默认', 'Gemini Neon', 'Orchestrator', '刷新模型列表']);
     expect(rows()[0]!.textContent).toContain('跟随后端默认：Gemini Neon');
     pick('Orchestrator');
@@ -346,7 +319,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
         }}
       />,
     ));
-    expect(host.querySelector('[aria-label^="默认委派思考强度："]')).toBeNull();
+    expect(host.querySelector('[aria-label^="默认路线思考强度："]')).toBeNull();
 
     // 未缓存时打开菜单才拉取，失败显示原因，点击刷新不关菜单
     act(() => root!.unmount());
@@ -360,7 +333,7 @@ describe('子代理 · 委派默认路线与账号类型选择', () => {
     });
     expect(p2.onLoadDelegateModels).not.toHaveBeenCalled();
     expandCard(0);
-    open('默认委派模型');
+    open('默认路线模型');
     expect(p2.onLoadDelegateModels).toHaveBeenLastCalledWith('agy', 'agy-1', false);
     expect(menuTexts().join(' ')).toContain('未安装 agy');
     pick('刷新模型列表');
@@ -406,7 +379,6 @@ describe('子代理 · 路线可用性标注', () => {
   });
   const cfg: SubagentConfig = {
     ...DEFAULT_SUBAGENTS,
-    mode: 'delegate',
     delegate: {
       default: { backend: 'claude', group: 'claude', model: null, effort: null },
       agents: {
@@ -432,7 +404,6 @@ describe('子代理 · 路线可用性标注', () => {
     };
     const verifyCfg: SubagentConfig = {
       ...DEFAULT_SUBAGENTS,
-      mode: 'delegate',
       delegate: {
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: { verify: route },
@@ -449,7 +420,7 @@ describe('子代理 · 路线可用性标注', () => {
         config: verifyCfg,
         accounts: verifyAccounts,
         agents: [...sampleTypes, { name: 'verify', description: '运行检查并汇报结果', source: 'builtin', readOnly: true }],
-        disabledAgents: { native: [], delegate: [] },
+        disabledAgents: [],
         routeStatus: {
           default: { ok: true },
           'agent:verify': {
@@ -487,7 +458,7 @@ describe('子代理 · 路线可用性标注', () => {
     });
   });
 
-  it('默认路线不可用（仍是委派生效）时顶部醒目警示、默认路线旁标原因、收起标题可见；恢复后撤掉', () => {
+  it('默认路线不可用时顶部醒目警示、默认路线旁标原因；恢复后撤掉', () => {
     const p = mount({
       state: mkState({
         config: cfg,
@@ -504,7 +475,7 @@ describe('子代理 · 路线可用性标注', () => {
     expect(downTag.textContent).toBe('不可用');
     expect(downTag.getAttribute('title')).toBe('Opus 每周额度已用完，约 4h 后重置');
     expect(host.querySelector('.cz-sub__route-down')).toBeNull();
-    expect(fold().textContent).toContain('默认路线不可用 · Claude 订阅');
+    expect(fold().textContent).toBe('子代理');
 
     rerender(p, mkState({ config: cfg, agents: sampleTypes, routeStatus: { default: { ok: true } } }));
     expect(host.querySelector('.cz-sub__banner')).toBeNull();
@@ -512,15 +483,13 @@ describe('子代理 · 路线可用性标注', () => {
     expect(host.querySelector('.cz-sub__route-head')!.textContent).toBe('默认路线');
   });
 
-  it('CLI 自上次探测后升级：委派模式提示重新探测，原生模式不提示', () => {
+  it('CLI 自上次探测后升级：提示重新探测', () => {
     const probeStale = [{ backend: 'codex' as const, from: '0.172.0', to: '0.173.0' }, { backend: 'agy' as const, from: '1.2', to: '1.3' }];
     const p = mount({ state: mkState({ config: cfg, agents: sampleTypes, probeStale }) });
     const notice = host.querySelector('.cz-sub__notice[role="status"]')!;
     expect(notice.textContent).toContain('CLI 已更新 · Codex 0.172.0 → 0.173.0、Antigravity 1.2 → 1.3');
     expect(notice.getAttribute('title')).toContain('/cosyee:delegate-probe');
     expect(notice.querySelector('.cz-sub__notice-act.is-probe')).toBeNull(); // 没给回调不显示按钮
-    rerender(p, mkState({ config: { ...cfg, mode: 'native' }, agents: sampleTypes, probeStale }));
-    expect(host.querySelector('.cz-sub__notice')).toBeNull();
   });
 
   it('CLI 已更新提示的按钮：把探测命令连同升级的后端交给新会话', () => {
@@ -587,20 +556,6 @@ describe('子代理 · 路线可用性标注', () => {
     expect(dismissBtn.disabled).toBe(false);
   });
 
-  it('退回原生时只有一条警示，同时带默认路线原因与另外的退回原因；原生模式不提示', () => {
-    const routeStatus = { default: { ok: false, reason: 'Claude 账号未登录' } };
-    const p = mount({
-      state: mkState({ config: cfg, effective: 'native', fallbackReason: '委派工具已在工具面板停用', routeStatus }),
-    });
-    expect(host.querySelectorAll('.cz-sub__banner')).toHaveLength(1);
-    const text = host.querySelector('.cz-sub__banner')!.textContent;
-    expect(text).toContain('默认路线不可用 · Claude 账号未登录');
-    expect(text).toContain('已退回原生：委派工具已在工具面板停用');
-
-    rerender(p, mkState({ routeStatus }));
-    expect(host.querySelector('.cz-sub__banner')).toBeNull();
-  });
-
   it('单独路线标出不可用原因与「不支持 MCP」；默认路线也不可用时不说已用默认路线', async () => {
     const routeStatus = {
       default: { ok: true },
@@ -662,31 +617,32 @@ describe('子代理 · 路线可用性标注', () => {
 });
 
 describe('子代理 · 代理类型列表与单独路线', () => {
-  it('原生模式合并会话类型并排除 fork；委派模式不合并会话额外类型；详情浮窗支持按模式启用/停用开关', async () => {
+  it('state.agents 优先、不合并会话额外类型、排除 fork；老服务端无 state.agents 时用会话类型兜底；详情开关回调单参数', async () => {
     const onToggleAgent = vi.fn();
     const p = mount({
-      state: mkState({ agents: sampleTypes, disabledAgents: { native: ['sec-scan'], delegate: ['Plan'] } }),
+      state: mkState({ agents: sampleTypes, disabledAgents: ['Plan'] }),
       sessionAgents: ['Explore', 'statusline-setup', 'fork'],
       onToggleAgent,
     });
-    expect(chipNames()).toEqual(['Explore', 'Plan', 'code-reviewer', 'statusline-setup', 'sec-scan']);
-    expect(chip('sec-scan').classList.contains('is-off')).toBe(true);
-    expect(chip('Plan').classList.contains('is-off')).toBe(false);
+    // state.agents 优先：不合并 statusline-setup，排除 fork；按 disabledAgents 显示状态并排序
+    expect(chipNames()).toEqual(['Explore', 'code-reviewer', 'sec-scan', 'Plan']);
+    expect(chip('Plan').classList.contains('is-off')).toBe(true);
+    expect(chip('sec-scan').classList.contains('is-off')).toBe(false);
 
-    // 点 chip 打开详情浮窗，显示只读标签并可切换开关（传入当前模式 native）
+    // 点 chip 打开详情浮窗，显示只读标签并可切换开关
     await openAgent('Explore');
     expect(dialog()!.getAttribute('aria-label')).toBe('代理类型：Explore');
     expect(dialog()!.textContent).toContain('只读');
     const sw = dialog()!.querySelector<HTMLButtonElement>('[role="switch"]')!;
     expect(sw.getAttribute('aria-label')).toBe('关闭代理类型 Explore');
     act(() => sw.click());
-    expect(onToggleAgent).toHaveBeenCalledWith('native', 'Explore', false);
+    expect(onToggleAgent).toHaveBeenCalledWith('Explore', false);
 
     // code-reviewer 显示「项目」来源标签
     await openAgent('code-reviewer');
     expect(dialog()!.textContent).toContain('项目');
 
-    // 切到委派模式：只列 state.agents，不合并 statusline-setup；按 delegate 名单显示关闭状态
+    // 老服务端没给 state.agents：用会话类型兜底，排除 fork
     act(() => root!.render(
       <ContextPanel
         usage={mockContextUsage}
@@ -696,22 +652,13 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         subagents={{
           ...p,
           state: mkState({
-            config: withCfg({
-              mode: 'delegate',
-              delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
-            }),
-            agents: sampleTypes,
-            disabledAgents: { native: ['sec-scan'], delegate: ['Plan'] },
+            accounts: [],
+            disabledAgents: [],
           }),
         }}
       />,
     ));
-    expect(chipNames()).toEqual(['Explore', 'code-reviewer', 'sec-scan', 'Plan']);
-    expect(chip('sec-scan').classList.contains('is-off')).toBe(false);
-    expect(chip('Plan').classList.contains('is-off')).toBe(true);
-    await openAgent('Explore');
-    act(() => dialog()!.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-    expect(onToggleAgent).toHaveBeenLastCalledWith('delegate', 'Explore', false);
+    expect(chipNames()).toEqual(['Explore', 'statusline-setup']);
   });
 
   it('代理类型按已启用在前、已关闭在后稳定排序；展开期间拨动开关不重排，下次重新展开后再重排', async () => {
@@ -719,8 +666,8 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       ...sampleTypes,
       { name: 'perf-check', description: '性能检查', source: 'userSettings' },
     ];
-    let disabledNative = ['Explore', 'code-reviewer'];
-    const renderWith = (onToggleAgent: (mode: 'native' | 'delegate', name: string, enabled: boolean) => void) =>
+    let disabled = ['Explore', 'code-reviewer'];
+    const renderWith = (onToggleAgent: (name: string, enabled: boolean) => void) =>
       act(() => root!.render(
         <ContextPanel
           usage={mockContextUsage}
@@ -728,19 +675,18 @@ describe('子代理 · 代理类型列表与单独路线', () => {
           onRefresh={() => undefined}
           onCompact={() => undefined}
           subagents={{
-            state: mkState({ agents: types, disabledAgents: { native: disabledNative, delegate: [] } }),
+            state: mkState({ agents: types, disabledAgents: disabled }),
             onChange: vi.fn(),
             onToggleAgent,
           }}
         />,
       ));
-    const onToggleAgent = vi.fn((mode: 'native' | 'delegate', name: string, enabled: boolean) => {
-      if (mode !== 'native') return;
-      disabledNative = enabled ? disabledNative.filter((n) => n !== name) : [...disabledNative, name];
+    const onToggleAgent = vi.fn((name: string, enabled: boolean) => {
+      disabled = enabled ? disabled.filter((n) => n !== name) : [...disabled, name];
       renderWith(onToggleAgent);
     });
     mount({
-      state: mkState({ agents: types, disabledAgents: { native: disabledNative, delegate: [] } }),
+      state: mkState({ agents: types, disabledAgents: disabled }),
       onToggleAgent,
     });
 
@@ -768,7 +714,6 @@ describe('子代理 · 代理类型列表与单独路线', () => {
   it('委派类型详情：选择独立账号类型与模型；选「跟随默认」删掉该类型覆盖；显示 routeFallbacks 回落标注', async () => {
     const cfg: SubagentConfig = {
       ...DEFAULT_SUBAGENTS,
-      mode: 'delegate',
       delegate: {
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: {
@@ -781,7 +726,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       state: mkState({
         config: cfg,
         agents: sampleTypes,
-        disabledAgents: { native: [], delegate: [] },
+        disabledAgents: [],
         routeFallbacks: { Plan: 'Codex 账号未登录' },
       }),
     });
@@ -816,50 +761,6 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       model: null,
       effort: null,
     });
-  });
-
-  it('原生类型详情：单独覆盖模型/强度，两项都回到「跟随默认」时删掉覆盖及空 agents 字段', async () => {
-    const p = mount({
-      state: mkState({
-        config: withCfg({
-          native: {
-            model: 'sonnet',
-            effort: 'medium',
-            agents: { Explore: { model: 'haiku', effort: 'low' } },
-          },
-        }),
-        agents: sampleTypes,
-        disabledAgents: { native: [], delegate: [] },
-      }),
-    });
-    expect(chip('Explore').classList.contains('is-custom')).toBe(true);
-    expect(chip('Explore').getAttribute('aria-description')).toContain('单独配置：Haiku 5.5 · 低');
-    await openAgent('Explore');
-    open('Explore 模型');
-    pick('跟随默认');
-    expect(p.onChange).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: null, effort: 'low' } } },
-      }),
-    );
-
-    const midCfg = withCfg({
-      native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: null, effort: 'low' } } },
-    });
-    act(() => root!.render(
-      <ContextPanel
-        usage={mockContextUsage}
-        loading={false}
-        onRefresh={() => undefined}
-        onCompact={() => undefined}
-        subagents={{ ...p, state: mkState({ config: midCfg, agents: sampleTypes, disabledAgents: { native: [], delegate: [] } }) }}
-      />,
-    ));
-    open('Explore 思考强度');
-    pick('跟随默认');
-    const lastCall = (p.onChange as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as SubagentConfig;
-    expect(lastCall.native).toEqual({ model: 'sonnet', effort: 'medium' });
-    expect('agents' in lastCall.native).toBe(false);
   });
 
   it('点击 chip 打开详情浮窗并按 cwd 拉取与渲染提示词（含加载中、正文、空正文、错误态及关闭交互）', async () => {
@@ -959,13 +860,16 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     mount({
       state: mkState({
         config: withCfg({
-          native: { model: 'sonnet', effort: 'medium', agents: { 'code-reviewer': { model: 'opus', effort: null } } },
+          delegate: {
+            default: { backend: 'claude', group: 'claude', model: null, effort: null },
+            agents: { 'code-reviewer': { backend: 'claude', group: 'claude', model: 'opus', effort: null } },
+          },
         }),
         agents: sampleTypes,
-        disabledAgents: { native: ['sec-scan'], delegate: [] },
+        disabledAgents: ['sec-scan'],
       }),
     });
-    expect(chip('code-reviewer').getAttribute('aria-description')).toBe('审查 PR 变更；单独配置：Opus 5.5');
+    expect(chip('code-reviewer').getAttribute('aria-description')).toBe('审查 PR 变更；单独配置：Claude 订阅 · Opus 5.5');
     expect(chip('sec-scan').getAttribute('aria-description')).toBe('安全扫描插件；已关闭');
 
     act(() => {
@@ -978,6 +882,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
     expect(tip).not.toBeNull();
     expect(tip.textContent).toContain('审查 PR 变更');
     expect(tip.textContent).toContain('Opus 5.5');
+    expect(tip.textContent).toContain('路线');
     expect(tip.textContent).toContain('点击查看配置与提示词');
 
     act(() => {
@@ -989,7 +894,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
   it('委派路线支持 Codex 后端：使用 codex 品牌图标、按 backend=codex 拉取模型并支持 DelegateEffort', () => {
     const codexList: DelegateModelList = {
       models: [
-        { value: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', efforts: ['none', 'minimal', 'low', 'medium', 'high', 'ultra'] },
+        { value: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], defaultEffort: 'low' },
       ],
       current: { model: 'gpt-5.3-codex', effort: 'medium' },
       at: 0,
@@ -1003,7 +908,6 @@ describe('子代理 · 代理类型列表与单独路线', () => {
         accounts,
         defaultAccounts: { codex: 'default' },
         config: withCfg({
-          mode: 'delegate',
           delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5.3-codex', effort: 'medium' } },
         }),
       }),
@@ -1012,8 +916,13 @@ describe('子代理 · 代理类型列表与单独路线', () => {
 
     expect(host.querySelector('[data-brand="codex"]')).toBeTruthy();
     expandCard(0);
-    open('默认委派思考强度');
-    expect(labels()).toEqual(['默认', '关闭', '极低', '低', '中等', '高', '极高']);
+    open('默认路线思考强度');
+    expect(labels()).toEqual(['默认', '关闭', '极低', '低', '中等', '高', '超高', '最高', '极高', '持续']);
+    const defaultRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === '默认')!;
+    expect(defaultRow.querySelector('.cz-menu__note')?.textContent).toBe('模型默认：低');
+    const persistentRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === '持续')!;
+    expect(persistentRow.querySelector('.cz-menu__note')?.textContent).toBe('适合长时间任务');
+    expect(rows().some((r) => r.querySelector('.cz-menu__badge'))).toBe(false);
     pick('极低');
     expect(p.onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -1021,7 +930,7 @@ describe('子代理 · 代理类型列表与单独路线', () => {
       }),
     );
 
-    open('默认委派模型');
+    open('默认路线模型');
     pick('刷新模型列表');
     expect(p.onLoadDelegateModels).toHaveBeenCalledWith('codex', 'default', true);
   });
@@ -1064,12 +973,9 @@ describe('resolveAgentTypes', () => {
     { name: 'custom-agent', description: 'c', source: 'projectSettings' },
   ];
 
-  it('原生模式隐藏内置 research / verify / implement / ui-review，委派模式全部显示', () => {
-    const nativeNames = resolveAgentTypes(allBuiltins, ['Explore', 'Plan', 'general-purpose'], 'native').map((a) => a.name);
-    expect(nativeNames).toEqual(['Explore', 'Plan', 'general-purpose', 'custom-agent']);
-
-    const delegateNames = resolveAgentTypes(allBuiltins, undefined, 'delegate').map((a) => a.name);
-    expect(delegateNames).toEqual([
+  it('state.agents 优先（含内置 research/verify/implement/ui-review，排除 fork）；缺失时用会话类型兜底', () => {
+    const stateNames = resolveAgentTypes(allBuiltins, ['Explore', 'Plan', 'general-purpose']).map((a) => a.name);
+    expect(stateNames).toEqual([
       'Explore',
       'Plan',
       'general-purpose',
@@ -1079,6 +985,10 @@ describe('resolveAgentTypes', () => {
       'ui-review',
       'custom-agent',
     ]);
+
+    const fallback = resolveAgentTypes(undefined, ['Explore', 'fork', 'statusline-setup']);
+    expect(fallback.map((a) => a.name)).toEqual(['Explore', 'statusline-setup']);
+    expect(fallback[1]!.description).toContain('状态栏');
   });
 });
 
@@ -1090,7 +1000,6 @@ describe('子代理 · 路线备选账号类型', () => {
   ];
   const cfgWith = (def: NonNullable<SubagentConfig['delegate']['default']>, agents?: NonNullable<SubagentConfig['delegate']['agents']>): SubagentConfig => ({
     ...DEFAULT_SUBAGENTS,
-    mode: 'delegate',
     delegate: { default: def, ...(agents ? { agents } : {}) },
   });
   const base = { backend: 'claude', group: 'claude', model: null, effort: null } as const;
@@ -1112,7 +1021,7 @@ describe('子代理 · 路线备选账号类型', () => {
 
     // 主类型下拉里 API（已在备选里）置灰
     expandCard(0);
-    open('默认委派账号类型');
+    open('默认路线账号类型');
     const apiRow = rows().find((r) => r.querySelector('.cz-menu__label')!.textContent === 'API')!;
     expect(apiRow.getAttribute('aria-disabled')).toBe('true');
     pick('Claude 订阅');
@@ -1141,7 +1050,7 @@ describe('子代理 · 路线备选账号类型', () => {
     expect(lastCfg(p).delegate.default?.fallbacks).toEqual([{ group: 'agy', model: 'neon', effort: null }]);
 
     expandCard(0);
-    open('默认委派模型');
+    open('默认路线模型');
     pick('Opus 5.5');
     expect(lastCfg(p).delegate.default).toMatchObject({ model: 'opus', fallbacks: [{ group: 'agy', model: null, effort: null }] });
   });
@@ -1155,7 +1064,7 @@ describe('子代理 · 路线备选账号类型', () => {
     const cfg = cfgWith(base, {
       Explore: { backend: 'agy', group: 'agy', model: 'neon', effort: 'low', fallbacks: [{ group: 'claude', model: 'opus', effort: null }] },
     });
-    const p = mount({ state: mkState({ config: cfg, accounts: accts, agents: sampleTypes, disabledAgents: { native: [], delegate: [] } }) });
+    const p = mount({ state: mkState({ config: cfg, accounts: accts, agents: sampleTypes, disabledAgents: [] }) });
     expect(chip('Explore').getAttribute('aria-description')).toContain('Antigravity · Gemini Neon · 低 → Claude 订阅 · Opus 5.5');
 
     // 跟随默认的 Plan 打开详情后没有备选区

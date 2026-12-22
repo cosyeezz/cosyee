@@ -7,7 +7,7 @@
 // - importLocal：把本机 CodeBuddy 的凭据文件复制进账号目录（只读本机文件，不改动它）。复制后两边共用同一个登录会话。
 // 登录态：凭据文件在、没有 .logged-out 标记、有 accessToken 且 refresh 未过期（不起进程）；
 // 昵称 / 账号类型从凭据文件读（只取 account.uid / nickname / type，绝不读出令牌、手机号），
-// 后台再用 _codebuddy.ai/getUserInfo（不调用模型）确认登录有效、补企业名，结果只放内存。
+// 后台再用 _codebuddy.ai/getUserInfo（不调用模型）确认登录有效、补企业名，仅持久化白名单观测。
 // 判重：只存 account.uid 的 sha256 哈希。
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
@@ -46,8 +46,10 @@ import {
   ensureCodeBuddySettings,
   localCredFile,
 } from './codebuddy-env.js';
-import { loadQuotaFile, saveQuotaFile, scanTranscriptQuota } from './codebuddy-quota.js';
-import { lstat, mkdirPrivate, replaceAuthFiles, retrySilently, safeRemoveAccountDir } from './fs.js';
+import { currentModelQuota, loadQuotaFile, saveQuotaFile, scanTranscriptQuota } from './codebuddy-quota.js';
+import type { AccountRecord } from './database.js';
+import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs, safeRemoveAccountDir } from './fs.js';
 import {
   TEST_PROMPT,
   TEST_REPLY_MAX,
@@ -69,11 +71,13 @@ const ORPHAN_MAX_AGE_MS = 60 * 60_000;
 /** 凭据文件只读这么大 */
 const CRED_FILE_MAX = 256 * 1024;
 const NICK_MAX = 60;
+const REFERENCED_IDENTITY_ERROR = '该账号已被主账号引用，请使用原身份重新登录';
 /** 每账号回填 transcript 额度的最小间隔 */
 const QUOTA_SCAN_TTL_MS = 5 * 60_000;
 
 export interface CodeBuddyAccountRef {
   id: string;
+  generation?: number;
   dir: string | null;
   label?: string;
 }
@@ -102,45 +106,23 @@ function cleanText(v: unknown, max: number): string | null {
   return s || null;
 }
 
-interface CredParsed {
-  info: CodeBuddyCredInfo;
-  /** refresh 令牌过期时间（毫秒）；随时间变化，不能把结论缓存 */
-  refreshExp: number | null;
-}
-
-const credCache = new Map<string, { key: string; parsed: CredParsed }>();
-
-/** 解析凭据文件；now 用于判断 refresh 过期。不跟进链接，绝不记录文件内容 */
+/** UID 必须来自当前文件。原地覆盖可能保留大小、时间和文件号，不能靠 stat 命中旧身份。 */
 export function readCredFile(file: string, now = Date.now()): CodeBuddyCredInfo {
   const st = lstat(file);
-  if (!st || !st.isFile() || st.size > CRED_FILE_MAX) return NONE;
-  const loggedOut = !!lstat(path.join(path.dirname(file), `${CODEBUDDY_CRED_FILE}.logged-out`));
-  const ck = `${st.mtimeMs}:${st.size}:${loggedOut ? 1 : 0}`;
-  const hit = credCache.get(pathKey(file));
-  let parsed: CredParsed;
-  if (hit && hit.key === ck) {
-    parsed = hit.parsed;
-  } else {
-    parsed = { info: NONE, refreshExp: null };
-    try {
-      const j = JSON.parse(fs.readFileSync(file, 'utf8')) as Json;
-      const acc = j?.account && typeof j.account === 'object' ? j.account : {};
-      const auth = j?.auth && typeof j.auth === 'object' ? j.auth : {};
-      const hasToken = typeof auth.accessToken === 'string' && auth.accessToken.length > 0;
-      parsed = {
-        info: {
-          loggedIn: hasToken && !loggedOut,
-          uidHash: hashUid(acc.uid),
-          nickname: cleanText(acc.nickname, NICK_MAX),
-          type: cleanText(acc.type, 30),
-        },
-        refreshExp: typeof auth.refreshExpiresAt === 'number' && auth.refreshExpiresAt > 0 ? auth.refreshExpiresAt : null,
-      };
-    } catch { /* 格式不认识就当没登录 */ }
-    credCache.set(pathKey(file), { key: ck, parsed });
-  }
-  if (parsed.info.loggedIn && parsed.refreshExp !== null && parsed.refreshExp <= now) return { ...parsed.info, loggedIn: false };
-  return parsed.info;
+  if (!st?.isFile() || st.size > CRED_FILE_MAX) return NONE;
+  try {
+    const loggedOut = !!fs.lstatSync(path.join(path.dirname(file), `${CODEBUDDY_CRED_FILE}.logged-out`), { throwIfNoEntry: false });
+    const j = JSON.parse(fs.readFileSync(file, 'utf8')) as Json;
+    const acc = j?.account && typeof j.account === 'object' ? j.account : {};
+    const auth = j?.auth && typeof j.auth === 'object' ? j.auth : {};
+    const expired = typeof auth.refreshExpiresAt === 'number' && auth.refreshExpiresAt > 0 && auth.refreshExpiresAt <= now;
+    return {
+      loggedIn: typeof auth.accessToken === 'string' && auth.accessToken.length > 0 && !loggedOut && !expired,
+      uidHash: hashUid(acc.uid),
+      nickname: cleanText(acc.nickname, NICK_MAX),
+      type: cleanText(acc.type, 30),
+    };
+  } catch { return NONE; }
 }
 
 /** 账号目录（假 home）里的凭据 */
@@ -158,6 +140,7 @@ export function planName(type: string | null, enterprise?: string | null): strin
 }
 
 interface StatusCache {
+  generation: number;
   /** getUserInfo 返回的企业名 */
   enterprise: string | null;
   nickname: string | null;
@@ -173,12 +156,21 @@ export type CodeBuddyProbeResult =
   | { kind: 'ok'; loggedIn: boolean; nickname: string | null; enterprise: string | null; uidHash: string | null }
   | { kind: 'error' };
 
+interface LoginTarget {
+  use?: AccountUseLease;
+  originalUidHash?: string | null;
+  id: string;
+  dir: string;
+  generation: number;
+  identityHash?: string;
+}
+
 interface LoginJob {
   state: AccountLogin;
   method: CodeBuddyLoginMethod;
   proc: ChildProcess | null;
   loginDir: string;
-  target: string | null;
+  target: LoginTarget | null;
   label: string;
   timer: ReturnType<typeof setTimeout> | null;
   finishing: boolean;
@@ -187,6 +179,7 @@ interface LoginJob {
 
 export interface CodeBuddyAccountsDeps {
   store: StateStore;
+  occupied?: (id: string) => boolean;
   running?: (accountId: string) => number;
   stopAccount?: (accountId: string, force?: boolean) => boolean;
   resetAccount?: (accountId: string) => void;
@@ -336,10 +329,10 @@ export function cleanAuthUrl(v: unknown): string | null {
 
 export class CodeBuddyAccounts {
   private login: LoginJob | null = null;
+  private pendingLogin?: LoginTarget | null;
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
-  private readonly gen = new Map<string, number>();
-  private readonly probing = new Map<string, Promise<void>>();
+  private readonly probing = new Map<string, { generation: number; credKey: string; result: Promise<boolean> }>();
   private readonly testing = new Map<string, Promise<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly activeProbes = new Set<ChildProcess>();
@@ -364,6 +357,14 @@ export class CodeBuddyAccounts {
     if (deps.quotaFile) this.quota = loadQuotaFile(deps.quotaFile, this.now());
   }
 
+  private get db() {
+    return this.deps.store.accountDb;
+  }
+
+  isLoggingIn(id: string): boolean {
+    return this.pendingLogin?.id === id || (this.login?.target?.id === id && this.busy());
+  }
+
   private get s() {
     return this.deps.store.state.codebuddyAccounts;
   }
@@ -378,8 +379,8 @@ export class CodeBuddyAccounts {
 
   activeId(): string | null {
     const id = this.s.active;
-    if (id && this.find(id)) return id;
-    return this.s.list[0]?.id ?? null;
+    if (id && this.find(id) && !this.deps.store.isAccountDisabled('codebuddy', id)) return id;
+    return this.s.list.find((a) => !this.deps.store.isAccountDisabled('codebuddy', a.id))?.id ?? null;
   }
 
   has(id: string): boolean {
@@ -387,9 +388,14 @@ export class CodeBuddyAccounts {
   }
 
   accountFor(id: string): CodeBuddyAccountRef | null {
-    const a = this.find(id);
-    if (!a) return null;
-    return { id: a.id, dir: a.dir, label: a.label || this.cred(a).nickname || undefined };
+    if (!ACCOUNT_ID_RE.test(id)) return null;
+    const row = this.db.get({ family: 'codebuddy', id });
+    if (!row?.dir || row.disabled || row.removedAt !== null || row.hiddenIdentity) return null;
+    const cred = readAccountCred(row.dir, this.now());
+    const expected = this.expectedIdentity(row);
+    if (!cred.uidHash || (expected && expected !== cred.uidHash) || this.isLoggingIn(id)) return null;
+    if (!row.identityHash) this.legacySources.set(id, { generation: row.generation, hash: cred.uidHash });
+    return { id, generation: row.generation, dir: row.dir, label: row.label || cred.nickname || undefined };
   }
 
   activeAccount(): CodeBuddyAccountRef | null {
@@ -403,15 +409,143 @@ export class CodeBuddyAccounts {
 
   private credKey(dir: string): string {
     const st = lstat(credFileIn(dir));
-    return st ? `${st.mtimeMs}:${st.size}` : '';
+    return st ? `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}` : '';
   }
 
   /** 登录态：凭据有效，且探测没说失效（探测结论只对探测时的那份凭据有效） */
   private isLoggedIn(a: StoredAccount): boolean {
-    if (!this.cred(a).loggedIn) return false;
+    const row = this.db.get({ family: 'codebuddy', id: a.id });
+    const cred = this.cred(a);
+    if (!row || !cred.loggedIn) return false;
+    const expected = this.expectedIdentity(row);
+    if (expected && expected !== cred.uidHash) return false;
     const c = this.cache.get(a.id);
-    if (c && c.valid === false && c.credKey === this.credKey(a.dir)) return false;
+    if (c?.generation === row.generation && c.valid === false && c.credKey === this.credKey(a.dir)) return false;
     return true;
+  }
+
+  // v1 缺少持久化哈希时，在同一代次内固定第一次核实的来源，不保留原始 UID。
+  private readonly legacySources = new Map<string, { generation: number; hash: string }>();
+
+  private expectedIdentity(row: AccountRecord): string | undefined {
+    const prior = this.legacySources.get(row.id);
+    return row.identityHash ?? (prior?.generation === row.generation ? prior.hash : undefined);
+  }
+
+  private matchesIdentity(row: AccountRecord, cred = row.dir ? readAccountCred(row.dir, this.now()) : NONE): boolean {
+    if (!row.dir || row.disabled || row.hiddenIdentity || row.removedAt !== null || this.isLoggingIn(row.id)
+        || !cred.uidHash || !cred.loggedIn) return false;
+    const expected = this.expectedIdentity(row);
+    if (expected) return expected === cred.uidHash;
+    // v1 的首次可靠证据只用于本进程核对，不能证明历史额度归属。
+    this.legacySources.set(row.id, { generation: row.generation, hash: cred.uidHash });
+    return true;
+  }
+
+  verifySource(id: string, uid?: string): boolean {
+    if (this.disposed || id === 'default' || !ACCOUNT_ID_RE.test(id) || this.isLoggingIn(id)) return false;
+    const key = { family: 'codebuddy' as const, id };
+    try {
+      assertAccountAvailable(this.db, key);
+      const row = this.db.get(key);
+      if (!row?.dir || row.removedAt !== null || row.disabled || row.hiddenIdentity) return false;
+      // refresh 过期时仍可核对 UID。是否重试认证由网关决定。
+      const file = credFileIn(row.dir);
+      if (fs.lstatSync(file + '.logged-out', { throwIfNoEntry: false })) return false;
+      const hash = readCredFile(file, this.now()).uidHash;
+      if (!hash || (uid !== undefined && hashUid(uid) !== hash)) return false;
+      if (row.identityHash) return row.identityHash === hash;
+      const prior = this.legacySources.get(id);
+      if (prior?.generation === row.generation) return prior.hash === hash;
+      this.legacySources.set(id, { generation: row.generation, hash });
+      return true;
+    } catch { return false; }
+  }
+
+  /** 用本地 UID 核对已有身份，读取失败不能当作退出。 */
+  public async observeLocalLogin(id: string, generation: number, signal: AbortSignal): Promise<void> {
+    if (id === 'default' || !ACCOUNT_ID_RE.test(id)) return;
+    const key = { family: 'codebuddy' as const, id };
+    const at = this.now();
+    const current = () => {
+      if (this.disposed || signal.aborted || this.isLoggingIn(id)) return;
+      const row = this.db.get(key);
+      if (row?.generation === generation && row.removedAt === null && !row.disabled && !row.hiddenIdentity
+          && (row.observation?.login.checkedAt ?? -1) < at) return row;
+    };
+    const initial = current();
+    const dir = initial?.dir;
+    if (!initial || !dir) return;
+    const use = acquireAccountUse(this.db, key, 'collection');
+    if (!use) return;
+    try {
+      const home = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (home && !home.isDirectory()) return;
+      let status: 'loggedIn' | 'loggedOut' | 'invalid' = 'loggedOut';
+      let hash: string | null = null;
+      let parent = dir;
+      for (const part of credDirRel().split(path.sep)) {
+        parent = path.join(parent, part);
+        const st = fs.lstatSync(parent, { throwIfNoEntry: false });
+        if (!st) break;
+        if (!st.isDirectory()) return;
+      }
+      const file = credFileIn(dir);
+      const initialKey = this.credKey(dir);
+      const marker = fs.lstatSync(file + '.logged-out', { throwIfNoEntry: false });
+      if (marker && !marker.isFile()) return;
+      const st = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (st && !marker) {
+        if (!st.isFile()) return;
+        const cred = readCredFile(file, at);
+        if (!cred.loggedIn) return;
+        hash = cred.uidHash;
+        status = 'loggedIn';
+      }
+      const latestHome = await fs.promises.lstat(dir).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT') throw err;
+        return null;
+      });
+      if ((latestHome && !latestHome.isDirectory()) || home?.ino !== latestHome?.ino) return;
+      const revision = this.db.revision;
+      const row = current();
+      if (row?.dir !== dir) return;
+      if (initialKey !== this.credKey(dir) || row.identityHash !== initial.identityHash
+          || !!marker !== !!fs.lstatSync(file + '.logged-out', { throwIfNoEntry: false })) return;
+      if (status === 'loggedIn') {
+        const latest = readCredFile(file, this.now());
+        if (!latest.loggedIn || latest.uidHash !== hash) return;
+      }
+      const old = row.observation;
+      const expected = this.expectedIdentity(row);
+      if (hash && !row.identityHash && expected && expected !== hash && !this.db.hasCodeBuddyReference(id)) return;
+      if (!hash || hash === row.identityHash) {
+        const cache = this.cache.get(id);
+        if (status === 'loggedIn' && cache?.generation === generation && cache.valid === false && cache.credKey === this.credKey(dir)) return;
+        if (old?.login.checkedAt != null || (!hash && status === 'loggedIn' && (old || expected))) return;
+        this.db.write([{ op: 'observe', key, generation, value: { at, login: { status } } }], revision);
+        return;
+      }
+      if (this.inUse(id) || Math.max(old?.quota.checkedAt ?? -1, old?.credits?.checkedAt ?? -1,
+          old?.lastTest?.at ?? -1, ...Object.values(old?.profileAt ?? {})) >= at) return;
+      const blocked = expected && expected !== hash && this.db.hasCodeBuddyReference(id);
+      if (blocked) {
+        // 主账号仍绑定原身份。仅作废旧观测，绝不把外部换入的 UID 登记为这个源。
+        if (old?.login.status === 'invalid' && !old.quota.value && !old.credits?.value) return;
+        status = 'invalid';
+      }
+      this.db.write([
+        blocked ? { op: 'invalidate', key } : { op: 'patch', key, patch: { identityHash: hash } },
+        { op: 'observe', key, generation: generation + 1, value: { at, login: { status } } },
+      ], revision);
+      if (blocked && !row.identityHash) this.legacySources.set(id, { generation: generation + 1, hash: expected });
+      else this.legacySources.delete(id);
+      this.cache.delete(id);
+      this.lastTests.delete(id);
+      this.quotaScanAt.delete(id);
+      if (this.quota.delete(id)) this.persistQuota();
+    } catch { /* 本地状态无法确认，保留原观测。 */ }
+    finally { use.release(); }
   }
 
   loggedIn(id: string): boolean | null {
@@ -427,39 +561,19 @@ export class CodeBuddyAccounts {
     return !!a && this.isLoggedIn(a);
   }
 
-  private syncActive(): boolean {
-    const id = this.activeId();
-    if (this.s.active === id) return false;
-    this.s.active = id;
-    return true;
-  }
-
   init(): void {
-    if (this.syncActive()) this.deps.store.save();
+    const id = this.activeId();
+    if (id !== this.s.active) this.db.write([{ op: 'active', family: 'codebuddy', id }]);
     this.cleanupOrphanDirs();
   }
 
   private cleanupOrphanDirs(): void {
-    const root = codebuddyAccountsRoot();
-    let names: string[];
-    try {
-      names = fs.readdirSync(root);
-    } catch {
-      return;
-    }
-    const cutoff = this.now() - ORPHAN_MAX_AGE_MS;
-    for (const name of names) {
-      if (!ACCOUNT_ID_RE.test(name)) continue;
-      const full = path.join(root, name);
-      if (this.s.list.some((a) => a.id === name || pathKey(a.dir) === pathKey(full))) continue;
-      if (this.login && pathKey(this.login.loginDir) === pathKey(full)) continue;
-      const st = lstat(full);
-      if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
-      if (st.mtimeMs >= cutoff) continue;
-      // 有凭据文件的不删：残留只会是没登录成功的临时目录，有凭据说明是某份 state 里的真实账号
-      if (lstat(credFileIn(full))) continue;
-      void safeRemoveAccountDir(full, root).catch(() => {});
-    }
+    cleanupEmptyAccountDirs(codebuddyAccountsRoot(), this.now() - ORPHAN_MAX_AGE_MS, ACCOUNT_ID_RE, (name, full) => {
+      const db = this.db;
+      if (db.hasReservedId({ family: 'codebuddy', id: name }) || db.hasReservedDir(full)) return false;
+      if (this.login && pathKey(this.login.loginDir) === pathKey(full)) return false;
+      return !lstat(credFileIn(full));
+    });
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -481,11 +595,21 @@ export class CodeBuddyAccounts {
     }
   }
 
-  private quotaOf(id: string): CodeBuddyQuotaObserved[] {
-    const m = this.quota.get(id);
-    if (!m) return [];
-    const now = this.now();
-    return [...m.values()].filter((q) => q.resetAt === null || q.resetAt > now).sort((a, b) => b.at - a.at);
+  private quotaOf(row: AccountRecord): CodeBuddyQuotaObserved[] {
+    return row.identityHash ? currentModelQuota(row.observation?.quota.value, this.now()) : [];
+  }
+
+  // 文件只是兼容输出。只持久化 SQL 已接纳的本代样本，旧文件不参与合并。
+  private syncQuota(row: AccountRecord): boolean {
+    const current = this.db.get({ family: 'codebuddy', id: row.id });
+    if (!current || current.generation !== row.generation || !this.matchesIdentity(current)) return false;
+    const before = this.quotaOf(row);
+    const after = this.quotaOf(current);
+    if (!after.length) return false;
+    this.quota.set(row.id, new Map(after.map(q => [q.model, q])));
+    const changed = after.some(q => !before.some(p => p.model === q.model && p.percent === q.percent && p.resetAt === q.resetAt));
+    if (changed) this.persistQuota();
+    return changed;
   }
 
   private persistQuota(): void {
@@ -493,16 +617,16 @@ export class CodeBuddyAccounts {
   }
 
   /** 委派用量帧里观测到额度百分比（AcpPool 用量适配器经 setCodeBuddyQuotaSink 调进来） */
-  noteQuota(id: string, q: CodeBuddyQuota): void {
-    if (this.disposed || !this.find(id)) return;
-    let m = this.quota.get(id);
-    if (!m) this.quota.set(id, (m = new Map()));
-    const prev = m.get(q.model);
-    m.set(q.model, { model: q.model, percent: q.percent, resetAt: q.resetAt, at: this.now() });
-    if (!prev || prev.percent !== q.percent || prev.resetAt !== q.resetAt) {
-      this.persistQuota();
-      this.deps.onChanged?.();
-    }
+  noteQuota(id: string, q: CodeBuddyQuota, generation?: number): void {
+    if (this.disposed || !ACCOUNT_ID_RE.test(id)) return;
+    const key = { family: 'codebuddy' as const, id };
+    const row = this.db.get(key);
+    if (!row?.identityHash || row.disabled || row.removedAt !== null || row.hiddenIdentity || this.isLoggingIn(id)
+        || (generation !== undefined && generation !== row.generation) || !this.matchesIdentity(row)) return;
+    const at = this.now();
+    const item = { model: q.model, percent: q.percent, resetAt: q.resetAt, at };
+    this.db.write([{ op: 'observe', key, generation: row.generation, value: { at, quota: [item] } }]);
+    if (this.syncQuota(row)) this.deps.onChanged?.();
   }
 
   /** 后台从 CLI transcript 回填各模型最新额度（每账号节流，不阻塞 list）；返回是否有新数据并入 */
@@ -512,62 +636,94 @@ export class CodeBuddyAccounts {
     const t = this.now();
     const last = this.quotaScanAt.get(id);
     if (last !== undefined && t - last < QUOTA_SCAN_TTL_MS) return false;
+    const key = { family: 'codebuddy' as const, id };
+    const row = this.db.get(key);
+    if (!row?.identityHash || row.dir !== a.dir || !this.matchesIdentity(row)) return false;
+    const use = acquireAccountUse(this.db, key, 'collection');
+    if (!use) return false;
     this.quotaScanAt.set(id, t);
     this.quotaScanning.add(id);
     try {
-      const found = await scanTranscriptQuota(a.dir, this.now());
-      if (this.disposed || !this.find(id)) return false;
-      let m = this.quota.get(id);
-      let changed = false;
-      for (const q of found) {
-        const prev = m?.get(q.model);
-        if (prev && prev.at >= q.at) continue;
-        if (!m) this.quota.set(id, (m = new Map()));
-        m.set(q.model, q);
-        if (!prev || prev.percent !== q.percent || prev.resetAt !== q.resetAt) changed = true;
-      }
-      if (changed) this.persistQuota();
-      return changed;
+      // transcript 不带 UID。换代后，不能重新导入这次身份核对之前的额度。
+      const since = row.generation > 1 ? row.observation?.login.checkedAt : 0;
+      if (since == null) return false;
+      const found = (await scanTranscriptQuota(a.dir, t)).filter(q => q.at >= since && q.at <= t);
+      if (this.disposed || !found.length || this.isLoggingIn(id)) return false;
+      const current = this.db.get(key);
+      if (!current || current.disabled || current.removedAt !== null || current.generation !== row.generation
+          || current.dir !== row.dir || current.identityHash !== row.identityHash || !this.matchesIdentity(current)) return false;
+      this.db.write([{ op: 'observe', key, generation: row.generation, value: { at: t, quota: found } }]);
+      return this.syncQuota(row);
     } catch {
       return false;
     } finally {
       this.quotaScanning.delete(id);
+      use.release();
     }
+  }
+
+  /** 积分保留独立采样时间。未核实的旧源不能借一次登录探测刷新历史余额。 */
+  private sampledCredits(row: AccountRecord, started: number): CodeBuddyCredits | undefined {
+    if (!row.identityHash) return;
+    const sample = this.deps.creditsOf?.(row.id);
+    if (!sample || sample.at > this.now() || sample.at <= (row.observation?.credits?.checkedAt ?? -1)
+        || (row.generation > 1 && sample.at < (row.observation?.login.checkedAt ?? started))) return;
+    return sample;
   }
 
   /** 列表请求时后台刷新积分余额（服务端节流，不阻塞响应；刷新到新值就推一次变更） */
   private refreshCreditsInBackground(id: string): void {
     const fn = this.deps.refreshCredits;
-    if (!fn || this.disposed) return;
-    void fn(id).then(
-      (changed) => {
-        if (changed && !this.disposed) this.deps.onChanged?.();
-      },
-      () => {},
-    );
+    if (!fn || this.disposed || this.isLoggingIn(id)) return;
+    const key = { family: 'codebuddy' as const, id };
+    const row = this.db.get(key);
+    if (!row?.identityHash || !this.matchesIdentity(row)) return;
+    const started = this.now();
+    const use = acquireAccountUse(this.db, key, 'collection');
+    if (!use) return;
+    void (async () => {
+      const changed = await fn(id);
+      if (this.disposed || this.isLoggingIn(id)) return;
+      const current = this.db.get(key);
+      if (!current || current.disabled || current.removedAt !== null || current.generation !== row.generation
+          || (current.observation?.credits?.checkedAt ?? -1) > started || !this.matchesIdentity(current)) return;
+      const credits = this.sampledCredits(current, started);
+      if (!credits) return;
+      const latest = this.db.get(key);
+      if (latest?.generation !== row.generation || latest.dir !== row.dir || latest.identityHash !== row.identityHash
+          || !this.matchesIdentity(latest)) return;
+      this.db.write([{ op: 'observe', key, generation: row.generation, value: { at: credits.at, credits } }]);
+      if (changed) this.deps.onChanged?.();
+    })().catch(() => {}).finally(() => use.release());
   }
 
   private partition(opts: { probe?: boolean } = {}): { kept: CodeBuddyAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId();
     const rows = this.s.list.map((a, idx) => {
-      const cred = this.cred(a);
-      const c = this.cache.get(a.id);
+      const row = this.db.get({ family: 'codebuddy', id: a.id });
+      const local = this.cred(a);
+      const trusted = row && row.dir === a.dir && this.matchesIdentity(row, local);
+      const cred = trusted ? local : NONE;
+      const cached = this.cache.get(a.id);
+      const c = trusted && cached?.generation === row.generation && cached.credKey === this.credKey(a.dir) ? cached : undefined;
       if (opts.probe && cred.loggedIn && this.shouldProbe(c, a.dir)) void this.triggerRefresh(a.id);
       return {
         idx,
         createdAt: a.createdAt,
-        hash: this.identityHashOf(a),
+        hash: (row && this.expectedIdentity(row)) ?? cred.uidHash,
         entry: {
           id: a.id,
           label: a.label,
           plan: planName(cred.type, c?.enterprise ?? null),
-          loggedIn: this.isLoggedIn(a),
+          loggedIn: cred.loggedIn && c?.valid !== false,
           active: a.id === active,
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
           nickname: cred.nickname ?? c?.nickname ?? null,
           source: a.source ?? null,
-          quota: this.quotaOf(a.id),
+          quota: trusted ? this.quotaOf(row) : [],
+          ...(trusted && row.identityHash && row.observation?.credits?.value
+            ? { credits: row.observation.credits.value } : {}),
         } satisfies CodeBuddyAccountEntry,
       };
     });
@@ -589,7 +745,7 @@ export class CodeBuddyAccounts {
     return { kept: kept.map((r) => r.entry), hiddenIds };
   }
 
-  list(opts: { refresh?: boolean } = {}): CodeBuddyAccountList {
+  list(opts: { refresh?: boolean; probe?: boolean } = {}): CodeBuddyAccountList {
     const local = this.localInfo();
     const localImport = {
       available: local.loggedIn,
@@ -597,23 +753,20 @@ export class CodeBuddyAccounts {
       added: !!local.uidHash && this.s.list.some((a) => this.identityHashOf(a) === local.uidHash),
     };
     if (!this.installed()) return { installed: false, list: [], login: null, localImport };
-    if (opts.refresh) {
+    if (opts.refresh && opts.probe !== false) {
       for (const a of this.s.list) {
         const c = this.cache.get(a.id);
         if (c && this.now() - c.at >= PROBE_FAIL_TTL_MS) this.cache.set(a.id, { ...c, at: 0 });
       }
     }
-    const { kept, hiddenIds } = this.partition({ probe: true });
+    const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false });
     for (const e of kept) {
-      if (e.loggedIn) this.refreshCreditsInBackground(e.id);
-      void this.backfillQuota(e.id).then(
-        (changed) => {
+      if (opts.probe !== false && e.loggedIn) {
+        this.refreshCreditsInBackground(e.id);
+        void this.backfillQuota(e.id).then((changed) => {
           if (changed && !this.disposed) this.deps.onChanged?.();
-        },
-        () => {},
-      );
-      const cr = this.deps.creditsOf?.(e.id);
-      if (cr) e.credits = cr;
+        });
+      }
     }
     for (const e of kept) if (this.deps.store.isAccountDisabled('codebuddy', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('codebuddy', e.id);
@@ -654,48 +807,95 @@ export class CodeBuddyAccounts {
     return this.now() - c.at >= ttl;
   }
 
-  private bumpGen(id: string): void {
-    this.gen.set(id, (this.gen.get(id) ?? 0) + 1);
+  supportsSnapshotRefresh(id: string): boolean {
+    return !this.disposed && !!this.find(id) && this.installed() && !this.deps.store.isAccountDisabled('codebuddy', id);
   }
 
-  /** 后台确认登录有效（同账号并发去重） */
-  triggerRefresh(id: string): Promise<void> {
-    if (this.disposed || !this.installed()) return Promise.resolve();
-    const a = this.find(id);
-    if (!a) return Promise.resolve();
+  async triggerRefresh(id: string): Promise<void> {
+    if (this.disposed || !ACCOUNT_ID_RE.test(id)) return;
+    const row = this.db.get({ family: 'codebuddy', id });
+    if (row && row.removedAt === null && !row.disabled) await this.refreshSnapshot(id, row.generation, new AbortController().signal);
+  }
+
+  async refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || !this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return false;
+    const key = { family: 'codebuddy' as const, id };
+    const row = this.db.get(key);
+    if (!row?.dir || row.generation !== generation) return false;
+    const dir = row.dir;
+    const credKey = this.credKey(dir);
+    const cred = readAccountCred(dir, this.now());
+    if (!this.matchesIdentity(row, cred)) {
+      if (row.disabled || row.hiddenIdentity || row.removedAt !== null || cred.loggedIn
+          || (cred.uidHash && this.expectedIdentity(row) && cred.uidHash !== this.expectedIdentity(row))) return false;
+      // 文件确实缺失或有明确登出标记时，只更新登录状态。过期、解析失败和读异常均保留原值。
+      try {
+        const file = credFileIn(dir);
+        const marker = fs.lstatSync(file + '.logged-out', { throwIfNoEntry: false });
+        if (marker ? !marker.isFile() : fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+        assertAccountAvailable(this.db, key);
+        const at = this.now();
+        if ((row.observation?.login.checkedAt ?? -1) > at) return false;
+        this.db.write([{ op: 'observe', key, generation, value: { at, login: { status: 'loggedOut' } } }]);
+        return true;
+      } catch { return false; }
+    }
     const existing = this.probing.get(id);
-    if (existing) return existing;
-    const g = this.gen.get(id) ?? 0;
-    const dir = a.dir;
-    const key = this.credKey(dir);
-    const p = (async () => {
-      const res = await this.probeDir(dir);
-      if (this.disposed || (this.gen.get(id) ?? 0) !== g) return;
-      const acc = this.find(id);
-      if (!acc) return;
-      const prev = this.cache.get(id);
+    if (existing?.generation === generation) return existing.credKey === credKey ? existing.result : false;
+    const at = this.now();
+    const use = acquireAccountUse(this.db, key, 'collection');
+    if (!use) return false;
+    let closed: Promise<void> | undefined;
+    const result = (async () => {
+      const res = await this.probeDir(dir, signal, (done) => { closed = done; });
+      if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
+      const revision = this.db.revision;
+      const current = this.db.get(key);
+      if (!current || current.generation !== generation || current.dir !== dir || current.identityHash !== row.identityHash
+        || !this.matchesIdentity(current) || (res.kind === 'ok' && res.loggedIn && res.uidHash !== cred.uidHash)
+        || (current.observation?.login.checkedAt ?? -1) > at) return false;
+      const register = !row.identityHash && res.kind === 'ok' && res.loggedIn && !!res.uidHash;
+      const nextGeneration = register ? generation + 1 : generation;
+      if (res.kind === 'ok') {
+        if (!row.identityHash && (!register || this.inUse(id)
+            || Math.max(current.observation?.quota.checkedAt ?? -1, current.observation?.credits?.checkedAt ?? -1,
+              current.observation?.lastTest?.at ?? -1, ...Object.values(current.observation?.profileAt ?? {})) >= at)) return false;
+        const credits = res.loggedIn ? this.sampledCredits(current, at) : undefined;
+        if (signal.aborted || this.disposed || !this.matchesIdentity(current) || credKey !== this.credKey(dir)) return false;
+        this.db.write([
+          ...(register ? [{ op: 'patch' as const, key, patch: { identityHash: cred.uidHash } }] : []),
+          { op: 'observe', key, generation: nextGeneration, value: {
+            at, login: { status: res.loggedIn ? 'loggedIn' : 'invalid' },
+            nickname: res.nickname ?? cred.nickname ?? undefined,
+            plan: planName(cred.type, res.enterprise) ?? undefined,
+          } },
+          ...(credits ? [{ op: 'observe' as const, key, generation, value: { at: credits.at, credits } }] : []),
+        ], revision);
+      }
+      const cached = this.cache.get(id);
+      const prev = cached?.generation === nextGeneration && cached.credKey === credKey ? cached : undefined;
       const next: StatusCache =
         res.kind === 'ok'
-          ? { enterprise: res.enterprise, nickname: res.nickname, valid: res.loggedIn, at: this.now(), ok: true, credKey: key }
-          : { enterprise: prev?.enterprise ?? null, nickname: prev?.nickname ?? null, valid: prev?.valid ?? null, at: this.now(), ok: false, credKey: key };
+          ? { generation: nextGeneration, enterprise: res.enterprise, nickname: res.nickname, valid: res.loggedIn, at: this.now(), ok: true, credKey }
+          : { generation: nextGeneration, enterprise: prev?.enterprise ?? null, nickname: prev?.nickname ?? null, valid: prev?.valid ?? null, at: this.now(), ok: false, credKey };
       this.cache.set(id, next);
-      let changed = !prev || prev.valid !== next.valid || prev.enterprise !== next.enterprise || prev.nickname !== next.nickname;
-      if (res.kind === 'ok' && res.uidHash && !acc.identityHash) {
-        acc.identityHash = res.uidHash;
-        this.deps.store.save();
-        changed = true;
-      }
+      const changed = !prev || prev.valid !== next.valid || prev.enterprise !== next.enterprise || prev.nickname !== next.nickname;
       if (changed) this.deps.onChanged?.();
-    })().finally(() => {
-      if (this.probing.get(id) === p) this.probing.delete(id);
+      return res.kind === 'ok';
+    })().catch(() => false).finally(() => {
+      if (this.probing.get(id)?.result === result) this.probing.delete(id);
+      // 超时/取消可以先返回，进程关闭前目录仍被占用。
+      if (closed) void closed.then(() => use.release());
+      else use.release();
     });
-    this.probing.set(id, p);
-    return p;
+    this.probing.set(id, { generation, credKey, result });
+    return result;
   }
 
   /** 起一次性 codebuddy --acp：initialize → _codebuddy.ai/getUserInfo（不调用模型、不建会话），读完就结束进程 */
-  async probeDir(dir: string): Promise<CodeBuddyProbeResult> {
-    if (proxyPending()) await waitProxyReady();
+  async probeDir(dir: string, signal?: AbortSignal, onSpawn?: (closed: Promise<void>) => void): Promise<CodeBuddyProbeResult> {
+    if (proxyPending()) await waitProxyReady({ signal });
+    if (signal?.aborted || this.disposed) return { kind: 'error' };
     const bin = this.resolveFn();
     if (!bin) return Promise.resolve({ kind: 'error' });
     ensureCodeBuddySettings(dir);
@@ -706,8 +906,15 @@ export class CodeBuddyAccounts {
       return Promise.resolve({ kind: 'error' });
     }
     this.activeProbes.add(proc);
+    const closed = new Promise<void>((resolve) => proc.once('close', () => {
+      this.activeProbes.delete(proc);
+      resolve();
+    }));
+    onSpawn?.(closed);
     const rpc = new MiniRpc(proc);
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => rpc.close(new Error('cancelled'));
+    signal?.addEventListener('abort', abort, { once: true });
     const work = (async (): Promise<CodeBuddyProbeResult> => {
       await rpc.request('initialize', INIT_PARAMS);
       const r = await rpc.request('_codebuddy.ai/getUserInfo', {});
@@ -729,8 +936,8 @@ export class CodeBuddyAccounts {
     });
     return Promise.race([work.catch((): CodeBuddyProbeResult => ({ kind: 'error' })), timeout]).finally(() => {
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       rpc.close(new Error('done'));
-      this.activeProbes.delete(proc);
       killProc(proc);
     });
   }
@@ -743,8 +950,7 @@ export class CodeBuddyAccounts {
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!this.cred(a).loggedIn) throw new HttpError(400, '该账号还没有登录');
       if (id === this.activeId() && this.s.active === id) return;
-      this.s.active = id;
-      this.deps.store.save();
+      this.db.write([{ op: 'active', family: 'codebuddy', id }]);
       this.deps.onChanged?.();
     });
   }
@@ -752,8 +958,7 @@ export class CodeBuddyAccounts {
   setLabel(id: string, label: unknown): void {
     const a = this.find(id);
     if (!a) throw new HttpError(404, '账号不存在');
-    a.label = cleanLabel(label);
-    this.deps.store.save();
+    this.db.write([{ op: 'patch', key: { family: 'codebuddy', id }, patch: { label: cleanLabel(label) } }]);
     this.deps.onChanged?.();
   }
 
@@ -762,32 +967,41 @@ export class CodeBuddyAccounts {
     return this.deps.running?.(id) ?? 0;
   }
 
-  private async removeOne(id: string, force = false): Promise<void> {
-    const a = this.find(id);
-    if (!a) throw new HttpError(404, '账号不存在');
-    if (this.login && this.login.target === id && this.busy()) throw new HttpError(409, '该账号正在登录');
-    const running = this.deps.running?.(id) ?? 0;
-    if (running > 0 && !force) throw new HttpError(409, `该账号有 ${running} 个委派任务正在执行，请等它们结束后再移除`);
-    if (this.deps.stopAccount && !(force ? this.deps.stopAccount(id, true) : this.deps.stopAccount(id))) {
-      throw new HttpError(409, '该账号还有委派任务正在执行，请等它们结束后再移除');
-    }
-    await this.probing.get(id)?.catch(() => {});
-    await safeRemoveAccountDir(a.dir, codebuddyAccountsRoot());
-    this.s.list = this.s.list.filter((x) => x.id !== id);
-    this.deps.store.clearDelegateDefaultAccount('codebuddy', id);
-    this.deps.store.clearAccountDisabled('codebuddy', id);
-    this.deps.store.clearAccountMaxRuns('codebuddy', id);
-    this.bumpGen(id);
+  private inUse(id: string, target?: LoginTarget): boolean {
+    return this.testing.has(id) || this.runningCount(id) > 0 || !!this.deps.occupied?.(id)
+      || accountUseCount(this.db, { family: 'codebuddy', id }, 'operation') > (target?.use ? 1 : 0);
+  }
+
+  private removeOne(id: string): void {
+    if (id === 'default') throw new HttpError(409, '不能移除本机账号');
+    if (!this.find(id)) throw new HttpError(404, '账号不存在');
+    if (this.isLoggingIn(id)) throw new HttpError(409, '该账号正在登录');
+    if (this.inUse(id)) throw new HttpError(409, '该账号有任务正在执行，请等它们结束后再移除');
+    if (this.db.hasCodeBuddyReference(id)) throw new HttpError(409, '该账号仍被主账号引用，无法移除');
+    if (this.deps.stopAccount && !this.deps.stopAccount(id)) throw new HttpError(409, '该账号还有委派任务正在执行');
+    const family = 'codebuddy' as const;
+    const next = this.s.active === id
+      ? this.s.list.find((a) => a.id !== id && !this.deps.store.isAccountDisabled(family, a.id) && this.isLoggedIn(a))
+      : undefined;
+    const at = this.now();
+    if (this.isLoggingIn(id) || this.inUse(id)) throw new HttpError(409, '该账号正在使用');
+    if (this.db.hasCodeBuddyReference(id)) throw new HttpError(409, '该账号仍被主账号引用，无法移除');
+    this.db.write([
+      { op: 'remove', key: { family, id }, at },
+      ...(next ? [{ op: 'active' as const, family, id: next.id }] : []),
+    ]);
     this.cache.delete(id);
+    this.probing.delete(id);
     this.quota.delete(id);
+    this.quotaScanAt.delete(id);
     this.lastTests.delete(id);
-    this.syncActive();
   }
 
   remove(id: string, opts?: { force?: boolean }): Promise<void> {
+    if (opts?.force) return Promise.reject(new HttpError(409, '不支持强制移除账号'));
+    if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     return this.serial(async () => {
-      await this.removeOne(id, opts?.force === true);
-      this.deps.store.save();
+      this.removeOne(id);
       this.deps.onChanged?.();
     });
   }
@@ -800,14 +1014,13 @@ export class CodeBuddyAccounts {
       let skipped = 0;
       for (const id of hiddenIds) {
         try {
-          await this.removeOne(id);
+          this.removeOne(id);
           removed++;
         } catch {
           skipped++;
         }
       }
       if (removed > 0) {
-        this.deps.store.save();
         this.deps.onChanged?.();
       }
       return { removed, skipped };
@@ -821,6 +1034,10 @@ export class CodeBuddyAccounts {
     return st === 'starting' || st === 'waiting';
   }
 
+  currentLogin(): AccountLogin | null {
+    return this.login && this.busy() ? structuredClone(this.login.state) : null;
+  }
+
   getLogin(loginId: string): AccountLogin {
     if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
     return { ...this.login.state };
@@ -829,17 +1046,42 @@ export class CodeBuddyAccounts {
   private allocDir(): string {
     const root = codebuddyAccountsRoot();
     let id = newId();
-    while (this.find(id) || fs.existsSync(path.join(root, id))) id = newId();
+    while (this.db.hasReservedId({ family: 'codebuddy', id }) || this.db.hasReservedDir(path.join(root, id)) || fs.existsSync(path.join(root, id))) id = newId();
     const dir = path.join(root, id);
     mkdirPrivate(dir);
     return dir;
   }
 
-  private parseTarget(accountId: unknown): string | null {
+  private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
+    if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
+    const key = { family: 'codebuddy' as const, id };
+    try { assertAccountAvailable(this.db, key); }
+    catch { throw new HttpError(409, '该账号正在清理'); }
+    if (this.inUse(id, expected)) throw new HttpError(409, '该账号有任务正在执行');
+    const row = this.db.get(key);
+    if (!row?.dir || row.removedAt !== null || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
+    if (this.disposed || row.disabled || row.family !== key.family || row.id !== id ||
+        (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir)) ||
+        (job && (this.login !== job || job.cancelled || job.target !== expected)) ||
+        (expected && !job && this.pendingLogin !== expected)) {
+      throw new HttpError(409, '账号状态已变化，请重新登录');
+    }
+    if (expected) return expected;
+    return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash };
+  }
+
+  private parseTarget(accountId: unknown): LoginTarget | null {
     if (accountId === undefined || accountId === null) return null;
     if (typeof accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
-    if (!this.find(accountId)) throw new HttpError(404, '账号不存在');
-    return accountId;
+    const target = this.loginTarget(accountId);
+    // 旧库可能未登记哈希，凭据过期也保留 UID。换入后绝不能从新文件反推旧身份。
+    const prior = this.legacySources.get(accountId);
+    target.originalUidHash = target.identityHash ?? (prior?.generation === target.generation
+      ? prior.hash : readAccountCred(target.dir, this.now()).uidHash);
+    const use = acquireAccountUse(this.db, { family: 'codebuddy', id: accountId });
+    if (!use) throw new HttpError(409, '该账号暂不可用');
+    target.use = use;
+    return target;
   }
 
   /** 添加账号（不传 accountId）或给已有账号重新登录 */
@@ -850,51 +1092,116 @@ export class CodeBuddyAccounts {
     }
     const bin = this.resolveFn();
     if (!bin) throw new HttpError(503, '没有安装 CodeBuddy Code（npm i -g @tencent-ai/codebuddy-code）');
-    if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
+    if (this.pendingLogin !== undefined || this.busy()) throw new HttpError(409, '已有一个登录正在进行');
+    const label = cleanLabel(opts.label);
     const target = this.parseTarget(opts.accountId);
-    if (method === 'importLocal') return this.importLocal(target, cleanLabel(opts.label));
-    if (proxyPending()) return waitProxyReady().then(() => this.startLogin(opts));
-    return this.startBrowserLogin(bin, target, cleanLabel(opts.label));
+    if (method === 'importLocal') {
+      this.pendingLogin = target;
+      return this.importLocal(target, label).finally(() => {
+        this.pendingLogin = undefined;
+        target?.use?.release();
+      });
+    }
+    if (proxyPending()) {
+      this.pendingLogin = target;
+      return waitProxyReady().then(() => {
+        if (this.disposed) throw new HttpError(503, '服务已关闭');
+        if (target) this.loginTarget(target.id, target);
+        return this.startBrowserLogin(bin, target, label);
+      }).catch((e) => {
+        target?.use?.release();
+        throw e;
+      }).finally(() => { this.pendingLogin = undefined; });
+    }
+    try {
+      return this.startBrowserLogin(bin, target, label);
+    } catch (e) {
+      target?.use?.release();
+      throw e;
+    }
+  }
+
+  private commitLogin(dir: string, label: string, source: CodeBuddyLoginMethod, info: CodeBuddyCredInfo, target: LoginTarget | null): void {
+    const family = 'codebuddy' as const;
+    const id = target?.id ?? path.basename(dir);
+    const key = { family, id };
+    const at = this.now();
+    const value = {
+      at, login: { status: 'loggedIn' as const, lastLoginAt: at },
+      nickname: info.nickname, plan: planName(info.type, null),
+    };
+    if (target) {
+      const generation = target.generation + 1;
+      this.db.write([
+        { op: 'patch', key, patch: { identityHash: info.uidHash, source } },
+        ...((target.identityHash ?? null) === info.uidHash ? [{ op: 'invalidate' as const, key }] : []),
+        { op: 'observe', key, generation, value },
+      ]);
+    } else {
+      const account = { id, label, dir, source, createdAt: at, ...(info.uidHash && { identityHash: info.uidHash }) };
+      this.db.write([
+        { op: 'add', family, account },
+        { op: 'observe', key, generation: 1, value },
+        ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
+      ]);
+    }
+  }
+
+  private async replaceLogin(a: LoginTarget, from: string, source: CodeBuddyLoginMethod, info: CodeBuddyCredInfo, job?: LoginJob): Promise<void> {
+    const check = () => {
+      this.loginTarget(a.id, a, job);
+      if (this.db.hasCodeBuddyReference(a.id) && (!a.originalUidHash || a.originalUidHash !== info.uidHash)) {
+        throw new HttpError(409, REFERENCED_IDENTITY_ERROR);
+      }
+      if (info.uidHash && this.db.byIdentity('codebuddy', info.uidHash).some((other) => other.id !== a.id)) {
+        throw new HttpError(409, '这个账号已经添加过了');
+      }
+    };
+    check();
+    if (this.deps.resetAccount) {
+      this.deps.resetAccount(a.id);
+      check();
+    }
+    await replaceAuthFiles(from, path.join(a.dir, credDirRel()), [CODEBUDDY_CRED_FILE], CODEBUDDY_CRED_FILE, () => {
+      this.deps.resetAccount?.(a.id);
+      check();
+      const installed = readAccountCred(a.dir, this.now());
+      if (!installed.loggedIn || installed.uidHash !== info.uidHash) throw new HttpError(409, '登录凭据已变化，请重新登录');
+      this.commitLogin(a.dir, '', source, installed, a);
+    }, CODEBUDDY_LOGGED_OUT_MARKERS);
+    this.probing.delete(a.id);
+    this.cache.delete(a.id);
+    this.lastTests.delete(a.id);
+    this.quotaScanAt.delete(a.id);
+    if (this.quota.delete(a.id)) this.persistQuota();
   }
 
   /** 复制本机登录：立即完成（成功 / 失败都直接返回终态） */
-  private importLocal(target: string | null, label: string): Promise<AccountLogin> {
+  private importLocal(target: LoginTarget | null, label: string): Promise<AccountLogin> {
     return this.serial(async () => {
+      if (target) this.loginTarget(target.id, target);
       const src = this.localFile();
       const info = readCredFile(src, this.now());
       if (!info.loggedIn) throw new HttpError(400, '本机 CodeBuddy 没有登录，或者登录已失效');
-      if (info.uidHash && this.s.list.some((a) => a.id !== target && this.identityHashOf(a) === info.uidHash)) {
+      if (info.uidHash && this.db.byIdentity('codebuddy', info.uidHash).some((a) => a.id !== target?.id)) {
         throw new HttpError(409, '这个账号已经添加过了');
       }
       const st = lstat(src);
       if (!st || st.isSymbolicLink() || !st.isFile()) throw new HttpError(400, '本机 CodeBuddy 的凭据文件不可读');
-      const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: target, error: null };
+      const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: target?.id ?? null, error: null };
 
       if (target) {
-        const a = this.find(target);
-        if (!a) throw new HttpError(404, '账号不存在');
         const tmp = this.allocDir();
         try {
           fs.copyFileSync(src, path.join(tmp, CODEBUDDY_CRED_FILE));
-          this.deps.resetAccount?.(a.id);
-          const credDir = path.join(a.dir, credDirRel());
-          mkdirPrivate(credDir);
-          await replaceAuthFiles(tmp, credDir, [CODEBUDDY_CRED_FILE], CODEBUDDY_CRED_FILE);
-          await this.clearLogoutMarkers(credDir);
-          this.deps.resetAccount?.(a.id);
+          await this.replaceLogin(target, tmp, 'importLocal', info);
         } catch (e) {
-          if (e instanceof HttpError) throw e;
-          throw new HttpError(500, '复制本机登录失败，原登录未受影响');
+          if (e instanceof HttpError && e.status === 409) throw e;
+          throw new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '复制本机登录失败');
         } finally {
           await this.discardDir(tmp);
         }
-        if (info.uidHash) a.identityHash = info.uidHash;
-        a.source = 'importLocal';
-        this.deps.store.save();
-        this.bumpGen(a.id);
-        this.cache.delete(a.id);
         this.deps.onChanged?.();
-        void this.triggerRefresh(a.id);
         this.login = { state, method: 'importLocal', proc: null, loginDir: '', target, label, timer: null, finishing: false, cancelled: false };
         return { ...state };
       }
@@ -913,45 +1220,32 @@ export class CodeBuddyAccounts {
         throw new HttpError(500, '复制本机登录失败');
       }
       const id = path.basename(dir);
-      this.s.list.push({
-        id,
-        label,
-        dir,
-        createdAt: this.now(),
-        source: 'importLocal',
-        ...(info.uidHash ? { identityHash: info.uidHash } : {}),
-      });
-      this.syncActive();
-      this.deps.store.save();
+      try {
+        this.commitLogin(dir, label, 'importLocal', info, null);
+      } catch {
+        await this.discardDir(dir);
+        throw new HttpError(500, '保存账号信息失败');
+      }
       state.accountId = id;
       this.login = { state, method: 'importLocal', proc: null, loginDir: dir, target: null, label, timer: null, finishing: false, cancelled: false };
       this.deps.onChanged?.();
-      void this.triggerRefresh(id);
       return { ...state };
     });
   }
 
-  private async clearLogoutMarkers(credDir: string): Promise<void> {
-    for (const m of CODEBUDDY_LOGGED_OUT_MARKERS) {
-      const f = path.join(credDir, m);
-      const st = lstat(f);
-      if (st && !st.isDirectory()) await retrySilently(() => fs.unlinkSync(f));
-    }
-  }
-
   /** 网页登录：在全新的空目录里起 codebuddy --acp 调 authenticate，拿到登录链接后等用户在浏览器里完成 */
-  private startBrowserLogin(bin: string, target: string | null, label: string): AccountLogin {
+  private startBrowserLogin(bin: string, target: LoginTarget | null, label: string): AccountLogin {
     // 重新登录也先登录到新的空目录（authenticate 对已登录的目录会先登出），成功后只替换凭据文件
     const loginDir = this.allocDir();
     ensureCodeBuddySettings(loginDir);
-    const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target, error: null };
+    const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target?.id ?? null, error: null };
     const job: LoginJob = { state, method: 'browser', proc: null, loginDir, target, label, timer: null, finishing: false, cancelled: false };
     let proc: ChildProcess;
     try {
       proc = (this.deps.spawnAcp ?? defaultSpawnAcp)(bin, codebuddyAccountEnv(loginDir), os.tmpdir());
-    } catch (e) {
+    } catch {
       void this.discardDir(loginDir);
-      throw new HttpError(500, `无法启动 codebuddy：${e instanceof Error ? e.message : String(e)}`);
+      throw new HttpError(500, '无法启动 CodeBuddy');
     }
     job.proc = proc;
     this.login = job;
@@ -979,7 +1273,7 @@ export class CodeBuddyAccounts {
         await this.finishLogin(job, rpc, null);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        await this.finishLogin(job, rpc, /timeout|超时/i.test(msg) ? '登录超时' : `登录失败：${msg.replace(/https?:\/\/\S+/g, '[url]').slice(0, 160)}`);
+        await this.finishLogin(job, rpc, /timeout|超时/i.test(msg) ? '登录超时' : '登录失败');
       }
     })();
     return { ...state };
@@ -997,6 +1291,15 @@ export class CodeBuddyAccounts {
     const terminal = () => st.status === 'done' || st.status === 'failed';
     if (terminal() || job.finishing) return;
     job.finishing = true;
+    try {
+      await this.completeLogin(job, rpc, error);
+    } finally {
+      job.target?.use?.release();
+    }
+  }
+
+  private async completeLogin(job: LoginJob, rpc: MiniRpc | null, error: string | null): Promise<void> {
+    const st = job.state;
     if (job.timer) {
       clearTimeout(job.timer);
       job.timer = null;
@@ -1020,28 +1323,20 @@ export class CodeBuddyAccounts {
     const info = readAccountCred(job.loginDir, this.now());
     if (!info.loggedIn) return fail('登录没有完成');
     const hash = info.uidHash;
-    if (hash && this.s.list.some((a) => a.id !== job.target && this.identityHashOf(a) === hash)) {
+    if (hash && this.db.byIdentity('codebuddy', hash).some((a) => a.id !== job.target?.id)) {
       return fail('这个账号已经添加过了');
     }
     if (job.target) {
-      const a = this.find(job.target);
-      if (!a) return fail('账号不存在');
-      this.deps.resetAccount?.(a.id);
       try {
-        const credDir = path.join(a.dir, credDirRel());
-        mkdirPrivate(credDir);
-        await replaceAuthFiles(path.join(job.loginDir, credDirRel()), credDir, [CODEBUDDY_CRED_FILE], CODEBUDDY_CRED_FILE);
-        await this.clearLogoutMarkers(credDir);
-      } catch {
-        return fail('更新登录凭据失败，原登录未受影响');
+        await this.replaceLogin(job.target, path.join(job.loginDir, credDirRel()), 'browser', info, job);
+      } catch (e) {
+        if (e instanceof AuthFileRollbackError) return fail(e.message);
+        if (e instanceof HttpError && e.status === 409 && e.message === REFERENCED_IDENTITY_ERROR) {
+          return fail(REFERENCED_IDENTITY_ERROR);
+        }
+        return fail('更新登录凭据失败');
       }
-      this.deps.resetAccount?.(a.id);
       await this.discardDir(job.loginDir);
-      if (hash) a.identityHash = hash;
-      a.source = 'browser';
-      this.deps.store.save();
-      this.bumpGen(a.id);
-      this.cache.delete(a.id);
       st.status = 'done';
       st.error = null;
       this.deps.onChanged?.();
@@ -1049,17 +1344,11 @@ export class CodeBuddyAccounts {
     }
     const dir = job.loginDir;
     const id = path.basename(dir);
-    if (this.s.list.some((x) => x.id === id || pathKey(x.dir) === pathKey(dir))) return fail('账号目录冲突，请重试');
-    this.s.list.push({
-      id,
-      label: job.label,
-      dir,
-      createdAt: this.now(),
-      source: 'browser',
-      ...(hash ? { identityHash: hash } : {}),
-    });
-    this.syncActive();
-    this.deps.store.save();
+    try {
+      this.commitLogin(dir, job.label, 'browser', info, null);
+    } catch {
+      return fail('保存账号信息失败');
+    }
     st.accountId = id;
     st.status = 'done';
     st.error = null;
@@ -1068,8 +1357,8 @@ export class CodeBuddyAccounts {
 
   private async discardDir(dir: string): Promise<void> {
     if (!dir) return;
-    if (this.s.list.some((a) => pathKey(a.dir) === pathKey(dir))) return;
     try {
+      if (this.db.hasReservedDir(dir)) return;
       await safeRemoveAccountDir(dir, codebuddyAccountsRoot());
     } catch { /* 留着也无害，下次启动超过 1 小时会被清理 */ }
   }
@@ -1080,28 +1369,46 @@ export class CodeBuddyAccounts {
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const binPath = this.resolveFn();
     if (!binPath) return Promise.reject(new HttpError(503, '没有安装 CodeBuddy Code'));
-    if (!this.isLoggedIn(a)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
-
     const existing = this.testing.get(id);
     if (existing) return existing;
 
-    const ref: CodeBuddyAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cred(a).nickname || undefined };
-    const p = this.execTestAccount(binPath, ref)
+    const key = { family: 'codebuddy' as const, id };
+    const row = this.db.get(key);
+    if (this.disposed || !row || row.dir !== a.dir || this.isLoggingIn(id)) {
+      return Promise.reject(new HttpError(409, '该账号暂不可用'));
+    }
+    const { generation } = row;
+    const use = acquireAccountDiagnosticUse(this.db, key);
+    if (!use || use.generation !== generation) {
+      use?.release();
+      return Promise.reject(new HttpError(409, '该账号暂不可用'));
+    }
+    const pending: Promise<void>[] = [];
+    const p = (async () => {
+      if (!this.isLoggedIn(a)) throw new HttpError(400, '该账号还没有登录');
+      const ref: CodeBuddyAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cred(a).nickname || undefined, generation };
+      return this.execTestAccount(binPath, ref, pending);
+    })()
       .then((res) => {
-        if (!this.disposed) {
-          this.lastTests.set(id, toLastTest(res, this.now()));
+        if (!this.disposed && this.db.get(key)?.generation === generation) {
+          const lastTest = toLastTest(res, this.now());
+          this.db.write([{ op: 'observe', key, generation, value: { at: lastTest.at, lastTest } }]);
+          this.lastTests.set(id, lastTest);
           this.deps.onChanged?.();
         }
         return res;
       })
       .finally(() => {
         if (this.testing.get(id) === p) this.testing.delete(id);
+        // 测试结果可以先返回，所有子进程关闭、会话补清结束后才归还目录。
+        if (pending.length) void Promise.allSettled(pending).then(() => use.release());
+        else use.release();
       });
     this.testing.set(id, p);
     return p;
   }
 
-  private async execTestAccount(binPath: string, ref: CodeBuddyAccountRef): Promise<AccountTestResult> {
+  private async execTestAccount(binPath: string, ref: CodeBuddyAccountRef, pending: Promise<void>[]): Promise<AccountTestResult> {
     const startMs = this.now();
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
@@ -1113,14 +1420,14 @@ export class CodeBuddyAccounts {
         if (res.sessionId && ref.dir) cleanupCodeBuddySessionFile(ref.dir, res.sessionId);
         const { sessionId: _s, ...out } = res;
         return out;
-      } catch (e) {
+      } catch {
         return {
           ok: false,
           model: '',
           ms: Math.max(0, this.now() - startMs),
           error: ac.signal.aborted
             ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
-            : e instanceof Error ? e.message : String(e),
+            : '账号连通性测试失败',
         };
       } finally {
         clearTimeout(timer);
@@ -1139,7 +1446,16 @@ export class CodeBuddyAccounts {
         return codebuddyAcpFlavor.parseModels(models, at);
       },
     };
-    const pool = new AcpPool({ flavor: testFlavor });
+    const pool = new AcpPool({
+      flavor: testFlavor,
+      spawn: new Proxy(spawn, {
+        apply(start, _receiver, args: Parameters<typeof spawn>) {
+          const child = start(...args);
+          pending.push(new Promise<void>((done) => child.once('close', () => done())));
+          return child;
+        },
+      }),
+    });
     // 一次性工作目录：测完连同它在 .codebuddy/projects 下的会话目录一起删
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cbtest-'));
     let sid: string | undefined;
@@ -1175,14 +1491,14 @@ export class CodeBuddyAccounts {
         ms: Math.max(0, this.now() - startMs),
         ...(reply ? { reply } : {}),
       };
-    } catch (e) {
+    } catch {
       return {
         ok: false,
         model: actualModel || chosenModel,
         ms: Math.max(0, this.now() - startMs),
         error: ac.signal.aborted
           ? `测试超时（${Math.round(this.testTimeoutMs / 1000)}s）`
-          : e instanceof Error ? e.message : String(e),
+          : '账号连通性测试失败',
       };
     } finally {
       clearTimeout(timer);
@@ -1190,7 +1506,17 @@ export class CodeBuddyAccounts {
       pool.dispose(true);
       if (ref.dir) {
         const dir = ref.dir, s = sid, base = path.basename(cwd);
-        cleanupSessionSoon(() => (s ? cleanupCodeBuddySessionFile(dir, s) : 0) + cleanupCodeBuddyProjectDir(dir, base));
+        pending.push(new Promise<void>((done) => {
+          const delays = [1000, 3000, 10000];
+          let remaining = delays.length + 1;
+          cleanupSessionSoon(() => {
+            try {
+              return (s ? cleanupCodeBuddySessionFile(dir, s) : 0) + cleanupCodeBuddyProjectDir(dir, base);
+            } finally {
+              if (--remaining === 0) done();
+            }
+          }, delays);
+        }));
       }
       cleanupSessionSoon(() => { fs.rmSync(cwd, { recursive: true, force: true }); return 0; });
     }

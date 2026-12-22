@@ -188,10 +188,8 @@ describe('SubagentList', () => {
     );
   });
 
-  it('原生缺 model 时仍读取 FlowMetaContext.subagentConfig；委派无 route/model/用量时不读设置，改显示中性占位图标且不显示后端名', () => {
+  it('历史原生调用缺 model 时不再读设置；委派无 route/model/用量时不读设置，改显示中性占位图标且不显示后端名', () => {
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'haiku', effort: 'low' },
       delegate: {
         default: { backend: 'dsh', group: 'dsh', model: 'deepseek-reasoner', effort: null },
         agents: {
@@ -213,7 +211,7 @@ describe('SubagentList', () => {
 
     const [rNative, rDef, rTyped] = rows();
     expect(rNative.querySelector('[data-brand]')?.getAttribute('data-brand')).toBe('claude');
-    expect(rNative.querySelector('.cz-flow__agent-model')?.textContent).toBe('Haiku 5.5');
+    expect(rNative.querySelector('.cz-flow__agent-model')).toBeNull();
     expect(rNative.querySelector('.cz-flow__agent-type')?.textContent).toBe('general-purpose');
 
     expect(rDef.querySelector('[data-brand]')).toBeNull();

@@ -118,27 +118,30 @@ describe('Menu 行尾复制按钮', () => {
   });
 });
 
-describe('Menu 禁用行悬停提示', () => {
-  it('禁用项保留 info 悬停提示且不可选', () => {
-    setWidth(1400);
+describe('Menu 悬停提示', () => {
+  it('tooltip 只作为行 title，不渲染可见备注小字', () => {
+    render([{ key: 'a', label: '高', tooltip: '高强度：更深入分析' }]);
+    const el = row('高');
+    expect(el.getAttribute('title')).toBe('高强度：更深入分析');
+    expect(el.querySelector('.cz-menu__note')).toBeNull();
+  });
+
+  it('禁用行仍可通过 title 悬停查看原因，且点击不触发选择', () => {
     const onPick = vi.fn();
     render([{
-      key: 'effort', label: '思考强度', submenu: [
-        { key: 'e:low', label: '低', info: '省 Token', onSelect: vi.fn() },
-        {
-          key: 'e:persistent', label: '持续', disabled: true, onSelect: onPick,
-          info: '当前 pi 不支持该档位 · Keep working on long-running tasks',
-        },
-      ],
+      key: 'a', label: '极致', note: '暂不可用',
+      tooltip: '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+      disabled: true, onSelect: onPick,
     }]);
-    act(() => row('思考强度').click());
-    const disabledRow = row('持续');
-    expect(disabledRow.classList.contains('is-disabled')).toBe(true);
-    expect(disabledRow.textContent).toBe('持续');
-    expect(disabledRow.textContent).not.toContain('Keep working');
-    expect(disabledRow.querySelector('.cz-menu__info')?.getAttribute('title'))
-      .toBe('当前 pi 不支持该档位 · Keep working on long-running tasks');
-    act(() => disabledRow.click());
+    const el = document.querySelector<HTMLElement>('.cz-menu__row')!;
+    expect(el.classList.contains('is-disabled')).toBe(true);
+    expect(el.getAttribute('aria-disabled')).toBe('true');
+    expect(el.querySelector('.cz-menu__note')?.textContent).toBe('暂不可用');
+    expect(el.textContent).not.toContain('Maximum');
+    expect(el.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    );
+    act(() => el.click());
     expect(onPick).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,7 @@
 // 会话流用到的纯函数（无 React 依赖，便于单测）。
 import type { Attachment, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
-import { agyFilePath, EFFORTS, modelLabel } from '@cosyee/shared';
+import { agyFilePath, modelLabel } from '@cosyee/shared';
+import { effortLabel } from '../../core/effort';
 import { toolLabel } from '../../core/reducer/util';
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
@@ -442,25 +443,18 @@ export function prettyModel(id: string | undefined): string {
   return `${name} ${m[2]}${m[3] ? `.${m[3]}` : ''}`;
 }
 
-const EXTRA_EFFORT_NAMES: Record<string, string> = { none: '关闭', minimal: '极低', ultra: '极高' };
-const effortName = (e: string): string => EFFORTS.find((x) => x.id === e)?.label ?? EXTRA_EFFORT_NAMES[e] ?? e;
+const effortName = (e: string): string => effortLabel(e);
 
 export function effortText(effort: string | undefined): string {
   return effort ? `思考 ${effortName(effort)}` : '';
 }
 
-/** 子代理的模型 / 思考等级：实际值优先；委派只看服务端上报的路线，不读当前设置；原生还不知道时按类型用「子代理」设置里的值（fork 沿用主会话，设置不管它） */
-export function runParams(run: SubagentRun, cfg?: SubagentConfig | null): { model?: string; effort?: string } {
+/** 子代理的模型 / 思考等级：实际值优先；委派只看服务端上报的路线，不读当前设置 */
+export function runParams(run: SubagentRun, _cfg?: SubagentConfig | null): { model?: string; effort?: string } {
   const { model, effort } = run;
   // 委派只看服务端上报的实际路线，无路线时不拿当前设置顶（设置改了以后，已派出的委派仍显示当时的配置）
-  if (run.delegate === true) {
-    if (run.route) return { model: model ?? run.route.model, effort: effort ?? run.route.effort };
-    return { model, effort };
-  }
-  if (!cfg || run.subagentType === 'fork') return { model, effort };
-  // 与服务端 PreToolUse 钩子一致：类型单独配置优先于原生默认值（subagent_type 缺省视为 general-purpose）
-  const ov = cfg.native.agents?.[run.subagentType || 'general-purpose'];
-  return { model: model ?? (ov?.model || cfg.native.model), effort: effort ?? (ov?.effort || cfg.native.effort) };
+  if (run.delegate === true && run.route) return { model: model ?? run.route.model, effort: effort ?? run.route.effort };
+  return { model, effort };
 }
 
 // ───────────── AskUserQuestion / ExitPlanMode 的展示 ─────────────

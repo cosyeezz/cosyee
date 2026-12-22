@@ -1,19 +1,40 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerMsg } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const SID = '22222222-2222-4222-8222-222222222222';
 const CONFIG = { model: 'opus', effort: 'high' } as const;
 
+const stores = new TestStores();
+let dir: string;
+let store: StateStore;
+
+async function openStore() {
+  store = stores.track(new StateStore(path.join(dir, 'state.json')));
+  await store.load();
+}
+
+beforeEach(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-newacct-'));
+  stubFixtureHome(dir);
+  await openStore();
+});
+
+afterEach(async () => {
+  try { await stores.close(); } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
 describe('新会话首条消息指定执行账号', () => {
-  let dir: string;
-  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-newacct-')); });
-  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   function setup(validate: (acc: string) => any, withAccounts = true) {
     const pinned: [string, string][] = [];
@@ -21,7 +42,8 @@ describe('新会话首条消息指定执行账号', () => {
     const started: [string, unknown][] = [];
     const bound = new Map<string, string>();
     const m = new Manager({
-      dots: new DotState(new StateStore(path.join(dir, 'state.json'))),
+      dots: new DotState(store),
+      delegateBackends: {},
       onNewSessionStart: (acc: string, cfg: unknown) => started.push([acc, cfg]),
       ...(withAccounts
         ? {
@@ -114,13 +136,7 @@ describe('新会话首条消息指定执行账号', () => {
 });
 
 describe('StateStore：新会话模型 / 账号记忆', () => {
-  let dir: string;
-  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-newacct-store-')); });
-  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
-
   it('rememberModelChoice：写 defaults.model/effort 保留其它字段，并写 accountConfigs[account]', async () => {
-    const file = path.join(dir, 'state.json');
-    const store = new StateStore(file);
     const s = store.state as any;
     s.defaults = { ...s.defaults, permissionMode: 'plan', model: 'sonnet', effort: 'low' };
     store.rememberModelChoice({ model: 'opus', effort: 'high' } as any, 'acc2');
@@ -130,15 +146,14 @@ describe('StateStore：新会话模型 / 账号记忆', () => {
     store.rememberModelChoice({ model: 'haiku', effort: 'low' } as any);
     expect(s.defaults).toMatchObject({ model: 'haiku', effort: 'low', permissionMode: 'plan' });
     expect(s.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
-    await store.idle();
-    const re = new StateStore(file).state as any;
+    await stores.close();
+    await openStore();
+    const re = store.state;
     expect(re.defaults).toEqual({ model: 'haiku', effort: 'low' }); // 加载时 defaults 只保留 model / effort
     expect(re.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
   });
 
   it('setLastDraftAccount：写入、不合法 / 空清除', async () => {
-    const file = path.join(dir, 'state.json');
-    const store = new StateStore(file);
     const s = store.state as any;
     store.setLastDraftAccount('acc2');
     expect(s.lastDraftAccount).toBe('acc2');
@@ -148,7 +163,8 @@ describe('StateStore：新会话模型 / 账号记忆', () => {
     expect(s.lastDraftAccount).toBe('default');
     store.setLastDraftAccount(null);
     expect(s.lastDraftAccount).toBeUndefined();
-    await store.idle();
-    expect((new StateStore(file).state as any).lastDraftAccount).toBeUndefined();
+    await stores.close();
+    await openStore();
+    expect(store.state.lastDraftAccount).toBeUndefined();
   });
 });

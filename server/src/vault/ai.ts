@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { EFFORTS, type Effort, type VaultAiConfig, type VaultAiRoute as Route } from '@cosyee/shared';
 import { createClaudeOneShot } from '../evolve/triggerEval.js';
 import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import { NoTranslateAccountError, type TranslateQuotaHooks, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
+import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateQuotaHooks, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
 import type { VaultService } from './service.js';
 import { BUILTIN_TYPES } from './types.js';
 
@@ -292,12 +292,13 @@ export class VaultAi {
         const result = await Promise.race([timeout, runner.run({
           lang: 'zh', text: userPrompt, images, signal: ac.signal, onDelta: () => {},
         })]);
-        if (accountId) {
-          try { quota?.noteSuccess(route.backend, accountId, route.model); } catch { /* 额度记忆失败不影响结果 */ }
+        if (accountId && quota && accountCurrent(runner)) {
+          try { quota.noteSuccess(route.backend, accountId, route.model); } catch { /* 额度记忆失败不影响结果 */ }
         }
         return result.text;
       } catch (error) {
         if (ac.signal.aborted || !accountId || exclude.includes(accountId)) throw error;
+        if (error instanceof StaleTranslateAccountError || (quota && !accountCurrent(runner))) throw error;
         let exhausted = false;
         try {
           const message = error instanceof Error ? error.message : String(error);

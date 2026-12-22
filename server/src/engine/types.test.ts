@@ -35,6 +35,16 @@ describe('validateEngineConfig', () => {
     expect(() => validateEngineConfig('pi', { model: '', effort: 'high' })).toThrow('model');
     expect(() => validateEngineConfig('pi', { model: 'm', effort: 'low', permissionMode: 'x' as never })).toThrow('permissionMode');
   });
+  it('Codex 接受真实档位与 default 占位，其他引擎仍拒绝 Codex 扩展档位', () => {
+    for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'default'] as const) {
+      expect(() => validateEngineConfig('codex', { model: 'gpt-5', effort })).not.toThrow();
+    }
+    expect(() => validateEngineConfig('codex', { model: 'gpt-5', effort: 'bogus' as never })).toThrow('effort');
+    expect(() => validateEngineConfig('claude', { model: 'sonnet', effort: 'persistent' })).toThrow('effort');
+    for (const effort of ['none', 'persistent', 'default', 'ultra']) {
+      expect(() => validateEngineConfig('agy', { model: 'm', effort })).toThrow('effort');
+    }
+  });
   it('Pi 接受声明顺序的动态档位并限制 effort 语法；其他引擎保持原规则', () => {
     for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'custom.level-1']) {
       expect(() => validateEngineConfig('pi', { model: 'm', effort: effort as Effort }), effort).not.toThrow();
@@ -42,13 +52,11 @@ describe('validateEngineConfig', () => {
     for (const effort of ['', 'bad value', 'a/b', 'a\nb', 'x'.repeat(65), '.hidden', '  ']) {
       expect(() => validateEngineConfig('pi', { model: 'm', effort: effort as Effort }), JSON.stringify(effort)).toThrow('effort');
     }
-    // 不放宽其它引擎：Agy/Codex 仍只接受原四档，Claude 仍按 validateConfig
-    for (const engine of ['agy', 'codex'] as const) {
-      for (const effort of ['none', 'minimal', 'max', 'ultra', 'custom'] as const) {
-        expect(() => validateEngineConfig(engine, { model: 'm', effort: effort as Effort }), `${engine}:${effort}`).toThrow('effort');
-      }
-      expect(() => validateEngineConfig(engine, { model: 'm', effort: 'high' })).not.toThrow();
+    // 不放宽其它引擎：Agy 仍只接受原四档，Claude 仍按 validateConfig
+    for (const effort of ['none', 'minimal', 'max', 'ultra', 'custom', 'persistent', 'default'] as const) {
+      expect(() => validateEngineConfig('agy', { model: 'm', effort: effort as Effort }), `agy:${effort}`).toThrow('effort');
     }
+    expect(() => validateEngineConfig('agy', { model: 'm', effort: 'high' })).not.toThrow();
     expect(() => validateEngineConfig('claude', { model: 'sonnet', effort: 'none' })).toThrow('effort');
     expect(() => validateEngineConfig('claude', { model: 'sonnet', effort: 'max' })).not.toThrow();
   });

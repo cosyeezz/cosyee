@@ -421,7 +421,6 @@ describe('routes.ts 额度不可用', () => {
   };
   const cfg: SubagentConfig = {
     ...structuredClone(DEFAULT_SUBAGENTS),
-    mode: 'delegate',
     delegate: {
       default: { backend: 'claude', group: 'claude', model: 'opus', effort: null },
       agents: {

@@ -139,6 +139,32 @@ it('切换会话取消未完成的历史请求', async () => {
   expect(h.history.mock.calls[0]![2].signal?.aborted).toBe(true);
 });
 
+it('交接快照不等历史，重连补发覆盖断线前的进度，切换会话隔离旧推送', async () => {
+  const hist = deferred<{ entries: unknown[] }>();
+  h.history.mockResolvedValueOnce({ entries: oneTurnEntries }).mockReturnValueOnce(hist.promise)
+    .mockResolvedValueOnce({ entries: oneTurnEntries });
+  await show(SID);
+  expect(last?.handoff).toBeNull();
+  const info = { state: 'wrapping', total: 3, remaining: 2 } as const;
+  emit({ t: 'handoff', sessionId: SID, info });
+  expect(last?.handoff).toEqual(info);
+  triggerReconnect();
+  emit({ t: 'handoff', sessionId: SID, info: { ...info, remaining: 0 } });
+  expect(last?.handoff?.remaining).toBe(0);
+  hist.resolve({ entries: twoTurnEntries });
+  await flush();
+  expect(last?.handoff).toEqual({ ...info, remaining: 0 });
+  emit({ t: 'handoff', sessionId: SID, info: null });
+  expect(last?.handoff).toBeNull();
+  emit({ t: 'handoff', sessionId: SID, info: { state: 'preparing' } });
+  await show(SID2);
+  expect(last?.handoff).toBeNull();
+  emit({ t: 'handoff', sessionId: SID, info: { state: 'done', newSessionId: 'next' } });
+  expect(last?.handoff).toBeNull();
+  emit({ t: 'handoff', sessionId: SID2, info: { state: 'failed', error: '整理账号不可用' } });
+  expect(last?.handoff?.error).toBe('整理账号不可用');
+});
+
 it('定位旧消息只补一次历史', async () => {
   h.history.mockResolvedValueOnce({ entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
     .mockResolvedValueOnce({ entries: oneTurnEntries, range: { startLine: 1, startTurn: 0 } });

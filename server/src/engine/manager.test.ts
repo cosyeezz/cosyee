@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { SessionConfig, StopInfo } from '@cosyee/shared';
+import type { ModelEffortMeta, SessionConfig, StopInfo } from '@cosyee/shared';
 import { Manager, retryPromptText } from '../claude/manager.js';
 import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
@@ -11,6 +11,7 @@ import { Sessions } from '../sessions.js';
 import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
 import { SessionEngines } from './sessionEngines.js';
+import type { EngineModel } from './types.js';
 
 vi.mock('../delegate/agy.js', async importOriginal => ({
   ...await importOriginal<typeof import('../delegate/agy.js')>(), resolveAgy: () => 'fake-agy',
@@ -26,8 +27,9 @@ const id = '22222222-2222-4222-8222-222222222222';
 let root: string;
 let engines: SessionEngines;
 let manager: Manager;
-const codexModels = vi.fn<(account?: string) => Promise<{ id: string; name: string }[]>>();
+const codexModels = vi.fn<(account?: string, refresh?: boolean) => Promise<EngineModel[]>>();
 const agyModels = vi.fn<() => Promise<{ id: string; name: string }[]>>();
+const piModels = vi.fn<(account?: string, refresh?: boolean) => Promise<(EngineModel & ModelEffortMeta)[]>>();
 const config = { model: 'gemini-4-neon-low', effort: 'high' } as const;
 
 beforeEach(() => {
@@ -38,12 +40,13 @@ beforeEach(() => {
   const dots = new DotState(new StateStore(path.join(root, 'state.json')));
   agyModels.mockReset().mockResolvedValue([]);
   codexModels.mockReset().mockResolvedValue([]);
+  piModels.mockReset().mockResolvedValue([{ id: 'provider/model', name: 'Model' }]);
   manager = new Manager({
     browserCardDir: root,
     agyModels, codexModels,
     engines, dots, sessions: new Sessions(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
-    piModels: async () => [{ id: 'provider/model', name: 'Model' }],
+    piModels,
     configs: { get: () => config, set: vi.fn() },
   } as never);
 });
@@ -71,6 +74,30 @@ it.each(['claude', 'agy', 'pi', 'codex'] as const)('工厂按绑定创建 %s', e
   if (engine !== 'claude') engines.set(id, { engine, accountId: 'a' });
   const runner = manager['createEngine'](id, root, true, { ...config, model: engine === 'claude' ? 'opus' : config.model }, false);
   expect(runner.engine).toBe(engine);
+  expect(runner.accountId).toBe(engine === 'claude' ? null : 'a');
+});
+
+it.each(['agy', 'pi', 'codex'] as const)('%s 主会话占用被拒绝时不创建实例或改绑', async engine => {
+  const binding = { engine, accountId: 'a' };
+  engines.set(id, binding);
+  const useAccount = vi.fn(() => null);
+  const engineAccount = vi.fn(() => ({ id: 'a', dir: path.join(root, 'a') }));
+  const m = new Manager({
+    dots: manager['dots'], sessions: manager['sessions'], engines, deferRecover: true, engineAccount, useAccount,
+  });
+  try {
+    const create = () => m['createEngine'](id, root, true, config, false);
+    expect(create).toThrow('会话账号不可用');
+    expect(engineAccount).toHaveBeenCalledWith(engine, 'a');
+    expect(useAccount).toHaveBeenCalledWith({ family: engine, id: 'a' });
+    useAccount.mockImplementationOnce(() => { throw new Error('fake storage failure'); });
+    expect(create).toThrow('会话账号不可用');
+    expect(useAccount).toHaveBeenCalledTimes(2);
+    expect(m.runnerCount).toBe(0);
+    expect(engines.get(id)).toEqual(binding);
+  } finally {
+    await m.shutdown();
+  }
 });
 
 it('列表按已知类型读取时保留未知引擎的历史和账号', async () => {
@@ -149,6 +176,80 @@ it('agy 额度映射到 UsageProvider 的窗口', () => {
     .toMatchObject({ at: 10, limits: [{ kind: 'weekly', percent: 75 }] });
 });
 
+// afterEach 逆序执行，删除临时目录前先关闭共享夹具的 SQLite 连接。
+afterEach(() => manager['dots']['store'].closeAccounts());
+
+function observeModelSources() {
+  const engineAccount = vi.fn(manager['engineAccount']!);
+  const activeId = vi.fn(() => 'a');
+  const cliModels = vi.fn((account: string) => account === 'a'
+    ? [{ value: 'cached', displayName: 'Cached', efforts: ['high'], defaultEffort: 'high' }] : null);
+  Object.assign(manager, { engineAccount, accounts: { activeId }, accountModels: { cliModels } });
+  return { engineAccount, activeId, cliModels };
+}
+
+it.each(['claude', 'agy', 'codex', 'pi'] as const)('engineList 指定 %s 只访问该族，保留完整列表的能力与模型', async engine => {
+  const { engineAccount, activeId, cliModels } = observeModelSources();
+  agyModels.mockResolvedValue([{ id: 'agy-model', name: 'Agy model' }]);
+  codexModels.mockResolvedValue([{ id: 'codex-model', name: 'Codex model' }]);
+  const full = await manager.engineList();
+  expect(full.map(e => e.id)).toEqual(['claude', 'agy', 'codex', 'pi']);
+  expect(full[0].models).toEqual([{ id: 'cached', name: 'Cached', efforts: ['high'], defaultEffort: 'high' }]);
+  const loaders = { claude: cliModels, agy: agyModels, codex: codexModels, pi: piModels };
+  for (const mock of [engineAccount, activeId, ...Object.values(loaders)]) mock.mockClear();
+
+  const list = await manager.engineList(undefined, true, engine);
+  expect(list).toEqual([full.find(e => e.id === engine)]);
+  expect(list[0].caps).not.toHaveProperty('models');
+  expect(activeId).toHaveBeenCalledTimes(engine === 'claude' ? 1 : 0);
+  expect([...new Set(engineAccount.mock.calls.map(([family]) => family))]).toEqual(engine === 'claude' ? [] : [engine]);
+  for (const [family, load] of Object.entries(loaders)) expect(load).toHaveBeenCalledTimes(family === engine ? 1 : 0);
+  if (engine === 'claude') expect(cliModels).toHaveBeenCalledWith('a');
+  else expect(loaders[engine]).toHaveBeenCalledWith('a', true);
+});
+
+it('engineList 指定 Claude 账号缓存未命中时不探测其他来源', async () => {
+  const { engineAccount, activeId, cliModels } = observeModelSources();
+  expect(await manager.engineList('b', true, 'claude')).toMatchObject([{ id: 'claude', models: [] }]);
+  expect(cliModels.mock.calls).toEqual([['b']]);
+  for (const mock of [activeId, engineAccount, agyModels, codexModels, piModels]) expect(mock).not.toHaveBeenCalled();
+});
+
+it('engineList 指定账号刷新失败仅回退该族该账号的缓存或静态表', async () => {
+  const { engineAccount, cliModels } = observeModelSources();
+  const cached = [{ id: 'saved', name: 'Saved' }];
+  for (const [engine, load] of [['agy', agyModels], ['codex', codexModels], ['pi', piModels]] as const) {
+    engineAccount.mockClear();
+    load.mockResolvedValueOnce(cached).mockRejectedValue(new Error('offline'));
+    const list = async (account: string) => (await manager.engineList(account, true, engine))[0].models;
+    expect(await list('a')).toEqual(cached);
+    expect(await list('a')).toEqual(cached);
+    expect(await list('b')).toEqual(engine === 'agy' ? [expect.objectContaining({ id: 'gemini-4-hydrogen-low' })] : []);
+    expect(engineAccount.mock.calls.every(([family]) => family === engine)).toBe(true);
+  }
+  expect(cliModels).not.toHaveBeenCalled();
+});
+
+it('validateEngineModels 只加载待校验账号，交接仅加载整理和目标引擎', async () => {
+  const { engineAccount, cliModels } = observeModelSources();
+  await manager.validateEngineModels('pi', [{ account: 'b', model: 'provider/model' }]);
+  expect(piModels.mock.calls).toEqual([['b', false]]);
+  expect(engineAccount.mock.calls.every(([family, account]) => family === 'pi' && account === 'b')).toBe(true);
+  expect(codexModels).not.toHaveBeenCalled();
+  engines.set(id, { engine: 'codex', accountId: 'a' });
+  manager['cwdOf'].set(id, root);
+  codexModels.mockResolvedValue([{ id: 'source', name: 'Source' }]);
+  const result = await manager.handoffSession(id, {
+    organize: { account: 'a', model: 'source' },
+    target: { engine: 'pi', account: 'c', model: 'unsupported' },
+  });
+  expect(result).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
+  expect(codexModels.mock.calls).toEqual([['a', false]]);
+  expect(piModels.mock.calls).toEqual([['b', false], ['c', false]]);
+  expect(agyModels).not.toHaveBeenCalled();
+  expect(cliModels).not.toHaveBeenCalled();
+});
+
 it('Agy 按默认账号加载完整模型，刷新失败沿用同账号缓存，其他账号回退静态表', async () => {
   const models = [{ id: 'gemini-4-hydrogen-high', name: 'High' }];
   agyModels.mockResolvedValueOnce(models).mockRejectedValue(new Error('offline'));
@@ -180,6 +281,128 @@ it('Pi 按账号模型表校验，拒绝表外模型', async () => {
   expect(engines.get(id)).toEqual({ engine: 'pi', accountId: 'a' });
 });
 
+it('Pi 模型列表透传 refresh 与档位元数据，off→none、保留顺序、空目录/不支持不补四档', async () => {
+  piModels.mockResolvedValueOnce([
+    {
+      id: 'model-a', name: 'A', efforts: ['off', 'low', 'xhigh', 'custom'],
+      defaultEffort: 'off', unsupportedEfforts: ['max'], effortDescriptions: { off: '关', low: '低' },
+    },
+    { id: 'model-b', name: 'B', efforts: [] },
+  ]);
+  const list = async (account?: string, refresh = false) =>
+    (await manager.engineList(account, refresh)).find(e => e.id === 'pi')!.models;
+  expect(await list('a', true)).toEqual([
+    {
+      id: 'model-a', name: 'A', efforts: ['none', 'low', 'xhigh', 'custom'],
+      defaultEffort: 'none', unsupportedEfforts: ['max'], effortDescriptions: { none: '关', low: '低' },
+    },
+    { id: 'model-b', name: 'B', efforts: [] },
+  ]);
+  expect(piModels).toHaveBeenLastCalledWith('a', true);
+  piModels.mockResolvedValueOnce([]);
+  expect(await list('a', false)).toEqual([]);
+  expect(piModels).toHaveBeenLastCalledWith('a', false);
+  // 刷新失败保留旧缓存；空目录成功时保存空表，不回退四档
+  piModels.mockRejectedValueOnce(new Error('offline'));
+  expect(await list('a', true)).toEqual([]);
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none'] }]);
+  await list('a');
+  piModels.mockRejectedValueOnce(new Error('offline'));
+  expect(await list('a', true)).toEqual([{ id: 'provider/model', name: 'Model', efforts: ['none'] }]);
+});
+
+it('Pi 交接同账号只查一次，已加载空目录或解析到其他账号均不允许发起', async () => {
+  observeModelSources();
+  engines.set(id, { engine: 'pi', accountId: 'a' });
+  manager['cwdOf'].set(id, root);
+  const choice = { account: 'a', model: 'provider/model', effort: 'custom' };
+  const start = () => manager.handoffSession(id, { organize: choice, target: choice });
+  piModels.mockResolvedValue([]);
+  expect(await start()).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
+  expect(piModels.mock.calls).toEqual([['a', false]]);
+  Object.assign(manager, { engineAccount: () => ({ id: 'b', dir: root }) });
+  expect(await start()).toMatchObject({ ok: false, code: 404 });
+  expect(piModels).toHaveBeenCalledOnce();
+  expect(manager.takePendingHandoff(id)).toBeNull();
+});
+
+it('Pi validateEngineModels 按目标账号模型校验 effort', async () => {
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'custom'] }]);
+  await expect(manager.validateEngineModels('pi', [
+    { account: 'a', model: 'provider/model', effort: 'none' },
+    { account: 'a', model: 'provider/model', effort: 'custom' as never },
+  ])).resolves.toBeUndefined();
+  await expect(manager.validateEngineModels('pi', [
+    { account: 'a', model: 'provider/model', effort: 'medium' },
+  ])).rejects.toThrow('effort');
+  await expect(manager.validateEngineModels('pi', [
+    { account: 'a', model: 'other', effort: 'none' },
+  ])).rejects.toThrow('该账号不支持模型');
+});
+
+it('Pi 换号校验按目标账号模型元数据校验动态 effort', async () => {
+  engines.set(id, { engine: 'pi', accountId: 'a' });
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'custom'] }]);
+  await manager.engineList('a');
+  expect(manager.validateAccountSwitch(id, 'a', { model: 'provider/model', effort: 'custom' as never })).toEqual({ ok: true });
+  expect(manager.validateAccountSwitch(id, 'a', { model: 'provider/model', effort: 'medium' })).toMatchObject({ ok: false, code: 400 });
+  const fresh = new Manager({
+    engines: new SessionEngines(), dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels,
+    configs: { get: () => ({ engine: 'pi', model: 'any/model', effort: 'custom' }), set: vi.fn() },
+  } as never);
+  fresh['engines']!.set(id, { engine: 'pi', accountId: 'a' });
+  expect(fresh.validateAccountSwitch(id, 'a', { effort: 'custom' as never })).toEqual({ ok: true });
+  expect(fresh.validateAccountSwitch(id, 'a', { effort: 'bad value' as never })).toMatchObject({ ok: false, code: 400, error: 'effort 不合法' });
+});
+
+it('Pi 会话配置按模型动态档位校验，空模型表时只查语法不假造四档', async () => {
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'custom'] }]);
+  await manager.engineList('a');
+  expect(() => manager.createDraft(id, root, { engine: 'pi', model: 'provider/model', effort: 'custom' as never }, 'a')).not.toThrow();
+  expect(() => manager.createDraft('22222222-2222-4222-8222-222222222220', root, { engine: 'pi', model: 'provider/model', effort: 'medium' }, 'a')).toThrow('effort');
+  expect(() => manager.createDraft('22222222-2222-4222-8222-222222222221', root, { engine: 'pi', model: 'provider/model', effort: 'bad value' as never }, 'a')).toThrow('effort');
+  // 模型表为空：允许语法安全的动态值，但拒绝不安全值
+  const empty = new Manager({
+    engines, dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels: async () => [],
+  } as never);
+  await empty.engineList('a');
+  expect(() => empty.createDraft('22222222-2222-4222-8222-222222222222', root, { engine: 'pi', model: 'any-model', effort: 'custom-1' as never }, 'a')).not.toThrow();
+  expect(() => empty.createDraft('22222222-2222-4222-8222-222222222223', root, { engine: 'pi', model: 'any-model', effort: 'bad value' as never }, 'a')).toThrow('effort');
+});
+
+it('Pi applyModelToSession / alignConfigToAccount 保留并拟合动态强度，空目录不改配置', async () => {
+  piModels.mockResolvedValue([{ id: 'provider/model', name: 'Model', efforts: ['none', 'high', 'max'], defaultEffort: 'high' }]);
+  const m = new Manager({
+    engines, dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels, configs: { get: () => null, set: vi.fn() },
+  } as never);
+  await m.engineList('a');
+  const sid = '22222222-2222-4222-8222-222222222224';
+  engines.set(sid, { engine: 'pi', accountId: 'a' });
+  const cfgMap = new Map<string, SessionConfig>([[sid, { engine: 'pi', model: 'provider/model', effort: 'max' }]]);
+  Object.assign(m, { configs: { get: (k: string) => cfgMap.get(k) ?? null, set: (k: string, c: SessionConfig) => void cfgMap.set(k, { ...c }) } });
+  expect(m.applyModelToSession(sid, 'a', 'provider/model')).toMatchObject({ effort: 'max' });
+  expect(m.applyModelToSession(sid, 'a', 'provider/model', 'medium')).toMatchObject({ effort: 'high' });
+  expect(m.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'provider/model', effort: 'high' });
+  // 当前模型不在目标账号列表：按账号默认/首个可用模型对齐；空目录保持原样
+  cfgMap.set(sid, { engine: 'pi', model: 'old/model', effort: 'none' });
+  expect(m.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'provider/model', effort: 'none' });
+  const empty = new Manager({
+    engines, dots: manager['dots'], sessions: manager['sessions'],
+    engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
+    piModels: async () => [],
+    configs: { get: (k: string) => cfgMap.get(k) ?? null, set: (k: string, c: SessionConfig) => void cfgMap.set(k, { ...c }) },
+  } as never);
+  await empty.engineList('a');
+  cfgMap.set(sid, { engine: 'pi', model: 'old/model', effort: 'custom' as never });
+  expect(empty.alignConfigToAccount(sid, 'a')).toMatchObject({ model: 'old/model', effort: 'custom' });
+});
+
 it.each(['agy', 'pi'] as const)('%s 分支复制同根历史并绑定新原生会话', async engine => {
   const store = new TranscriptStore(id, root);
   await store.user('first', '33333333-3333-4333-8333-333333333333');
@@ -203,8 +426,27 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
   expect(handoff).toHaveBeenCalledOnce();
 });
 
+// 账号库按状态文件所在目录定位，额度夹具不能与主夹具共用同一库。
+let quotaStore: StateStore | undefined;
+function createQuotaStore() {
+  const dir = fs.mkdtempSync(path.join(root, 'quota-'));
+  quotaStore = new StateStore(path.join(dir, 'quota.json'));
+  return quotaStore;
+}
+
+afterEach(async () => {
+  const store = quotaStore;
+  quotaStore = undefined;
+  try {
+    await store?.idle();
+  } finally {
+    store?.closeAccounts();
+    await manager['dots']['store'].idle();
+  }
+});
+
 it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复原绑定形态', async engine => {
-  const store = new StateStore(path.join(root, 'quota.json'));
+  const store = createQuotaStore();
   const stops = new StopStore(store);
   const original: SessionConfig = { engine, model: 'original', effort: 'high', permissionMode: 'plan' };
   let current = original;
@@ -263,7 +505,7 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复�
 });
 
 it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 Codex，不拉起 CLI', async () => {
-  const store = new StateStore(path.join(root, 'quota.json'));
+  const store = createQuotaStore();
   const stops = new StopStore(store);
   const originalConfig = { engine: 'codex', model: 'original', effort: 'high' } as const;
   const target = { account: 'b', model: 'borrowed' };
@@ -301,7 +543,7 @@ it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 
 });
 
 it.each(['迁移失败', '拒绝切换模型'])('Agy 额度压缩%s 不转为交接或用其它模型发送', async mode => {
-  const store = new StateStore(path.join(root, 'quota.json'));
+  const store = createQuotaStore();
   const stops = new StopStore(store);
   const m = new Manager({
     engines, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0,
@@ -320,15 +562,16 @@ it.each(['迁移失败', '拒绝切换模型'])('Agy 额度压缩%s 不转为交
     });
   }
   const handoff = vi.spyOn(m, 'handoffSession');
+  const events = vi.spyOn(m, 'emitAccountSwitch');
   const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: 'limit', at: 1, attempts: 0, cwd: root };
   stops.set(id, stop);
-  expect(await m['executeQuotaCompact'](id, stop, { account: 'b', model: 'compact' })).toMatchObject({ ok: false });
+  const error = mode === '迁移失败' ? '复制 Agy 会话记录所需的文件或目录不存在' : 'Agy 未能切换到所选模型';
+  expect(await m['executeQuotaCompact'](id, stop, { account: 'b', model: 'compact' })).toEqual({ ok: false, error });
+  expect(events).toHaveBeenLastCalledWith({ sessionId: id, state: 'failed', from: 'a', to: 'b', error });
   expect(handoff).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
-  expect(stops.get(id)).toMatchObject({
-    state: 'waiting', error: expect.stringContaining(mode === '迁移失败' ? 'ENOENT' : '未能切换到所选模型'),
-  });
-  expect(engines.get(id).accountId).toBe('a');
+  expect(stops.get(id)).toMatchObject({ state: 'waiting', error });
+  expect(engines.get(id)).toEqual({ engine: 'agy', accountId: 'a', nativeId: 'missing' });
   await m.shutdown();
   await store.idle();
 });
@@ -359,7 +602,6 @@ it('agy / pi / codex 上下文保留真实原生工具名、合并静态目录�
       cwd: root,
       engine: c.engine,
       caps: { controlRequests: [] },
-      runningSubagent: () => 'delegate' as const,
       initInfo: async () => ({ model: config.model, tools: c.raw, skills: [] }),
     } as never;
     const usage = await manager['fetchContext'](r);
@@ -433,12 +675,38 @@ it('Codex 模型按账号缓存，旧响应不能覆盖强刷结果', async () =
   expect(codexModels).toHaveBeenCalledTimes(3);
 });
 
+it('主会话 Codex 优先读取最新账号模型能力：刷新立即生效且不串账号', async () => {
+  engines.set(id, { engine: 'codex', accountId: 'a' });
+  codexModels.mockImplementation(async (account, refresh) => [{
+    id: account === 'a' ? (refresh ? 'a-new' : 'a-old') : 'b-new',
+    name: 'Model',
+    efforts: account === 'a' && refresh ? ['low', 'high', 'persistent'] : ['low'],
+    defaultEffort: account === 'a' && refresh ? 'high' : 'low',
+  }]);
+  await manager.engineList('a');
+  const run = manager['createEngine'](id, root, true, { engine: 'codex', model: 'a-old', effort: 'default' }, false);
+  expect(await run.caps.models()).toEqual([{ id: 'a-old', name: 'Model', efforts: ['low'], defaultEffort: 'low' }]);
+  await manager.engineList('a', true);
+  expect(await run.caps.models()).toEqual([{
+    id: 'a-new', name: 'Model', efforts: ['low', 'high', 'persistent'], defaultEffort: 'high',
+  }]);
+  await manager.engineList('b', true);
+  expect(await run.caps.models()).toEqual([{
+    id: 'a-new', name: 'Model', efforts: ['low', 'high', 'persistent'], defaultEffort: 'high',
+  }]);
+});
+
 it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
   engines.set(id, { engine: 'codex', accountId: 'a', nativeId: 'missing' });
   manager['cwdOf'].set(id, root);
   vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
-  expect(await manager.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, error: expect.stringContaining('rollout') });
-  expect(engines.get(id)).toMatchObject({ accountId: 'a', nativeId: 'missing' });
+  const events = vi.spyOn(manager, 'emitAccountSwitch');
+  const bind = vi.spyOn(engines, 'set');
+  const error = '未找到 Codex 会话记录';
+  expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: false, code: 409, error });
+  expect(events).toHaveBeenLastCalledWith({ sessionId: id, state: 'failed', from: 'a', to: 'b', error });
+  expect(bind).not.toHaveBeenCalled();
+  expect(engines.get(id)).toEqual({ engine: 'codex', accountId: 'a', nativeId: 'missing' });
 });
 
 it('Codex 额度转换为主会话用量', () => {
@@ -475,7 +743,6 @@ it('跨引擎 live 广播隔离：停用仅属 pi 的 ls 不触发 agy/codex/cla
     liveChangedAt: 0,
     caps: { controlRequests: [] },
     config: { model: 'm', effort: 'low' as const },
-    runningSubagent: () => 'delegate' as const,
     liveApply: vi.fn(async function (this: any, deny: string[], pid: string) {
       this.liveDisabled = [...deny];
       this.profileId = pid;

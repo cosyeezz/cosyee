@@ -134,7 +134,7 @@ export function WindowRow({
               {win.credits != null && win.credits > 0 && win.backend !== 'codebuddy' && (
                 <span
                   className="cz-ledger-row__cli-credits"
-                  title={`Kiro CLI 委派按 credits 计量，消耗 ${formatCredits(win.credits)}（走本月 Kiro 额度，不折算美元）`}
+          title={`Kiro CLI 子代理按 credits 计量，消耗 ${formatCredits(win.credits)}（走本月 Kiro 额度，不折算美元）`}
                 >
                   + {formatCredits(win.credits)}
                 </span>

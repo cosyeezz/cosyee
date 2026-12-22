@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountEntry, ApiModelMap, CliModel, SessionConfig } from '@cosyee/shared';
+import type { AccountEntry, ApiModelMap, CliModel, ModelListItem, SessionConfig } from '@cosyee/shared';
 import {
   configForAccount,
   draftModelAccount,
@@ -148,7 +148,7 @@ describe('纯函数', () => {
   });
 
   it('动态 Pi：模型可用性区分空表与未加载，回落取 model.defaultEffort，空 efforts 用 none', () => {
-    const piList: CliModel[] = [
+    const piList: ModelListItem[] = [
       { value: 'p/a', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' },
       { value: 'p/b', displayName: 'B', efforts: [] },
     ];
@@ -173,6 +173,33 @@ describe('纯函数', () => {
       null,
       'pi',
     )).toEqual({ model: 'p/a', effort: 'high' });
+  });
+
+  it('Codex：models 列表按真实档位收敛（支持保留 / 不支持回 default / 能力未知保留）', () => {
+    const list: CliModel[] = [
+      { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'] },
+      { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'] },
+      { value: 'unknown', displayName: 'Unknown' },
+    ];
+    const src = { list, map: null };
+    expect(fitConfigToModels({ engine: 'codex', model: 'astra', effort: 'persistent' }, src, null, 'codex'))
+      .toEqual({ engine: 'codex', model: 'astra', effort: 'persistent' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'astra', effort: 'max' }, src, null, 'codex'))
+      .toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'unknown', effort: 'max' }, src, null, 'codex'))
+      .toEqual({ engine: 'codex', model: 'unknown', effort: 'max' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'ghost', effort: 'max' }, src, { model: 'mini', effort: 'high' }, 'codex'))
+      .toEqual({ engine: 'codex', model: 'mini', effort: 'high' });
+    expect(fitConfigToModels({ engine: 'codex', model: 'ghost', effort: 'high' }, src, { model: 'mini', effort: 'medium' }, 'codex'))
+      .toEqual({ engine: 'codex', model: 'mini', effort: 'default' });
+    expect(configForAccount(
+      { engine: 'codex', model: 'astra', effort: 'high', permissionMode: 'plan' },
+      { model: 'mini', effort: 'medium' }, src, null, 'codex',
+    )).toEqual({ engine: 'codex', model: 'mini', effort: 'default', permissionMode: 'plan' });
+    expect(configForAccount(
+      { engine: 'codex', model: 'astra', effort: 'high' },
+      { model: 'astra', effort: 'persistent' }, src, null, 'codex',
+    )).toEqual({ engine: 'codex', model: 'astra', effort: 'persistent' });
   });
 });
 
@@ -259,9 +286,64 @@ describe('useDraftModelMemory', () => {
     expect(h.config()).toEqual({ model: 'deepseek-v3.2', effort: 'low' });
   });
 
+  const codexList: CliModel[] = [
+    { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'] },
+    { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'] },
+  ];
+  const codexBase: Props = {
+    draftId: 'd1', engine: 'codex', account: 'acc', memory: {}, list: null, map: null, loading: true, epoch: 0,
+  };
+
+  it('Codex 草稿：加载中不覆盖当前设置；列表到达后无记忆取第一项 + default', () => {
+    const h = mount({ engine: 'codex', model: 'old', effort: 'high' }, codexBase);
+    expect(h.config()).toEqual({ engine: 'codex', model: 'old', effort: 'high' });
+    h.rerender({ ...codexBase, list: codexList, loading: false });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+  });
+
+  it('Codex 草稿：记忆仍支持则保留，不支持 / 模型缺失则回 default', () => {
+    const h = mount({ engine: 'codex', model: 'astra', effort: 'medium' }, {
+      ...codexBase,
+      memory: { 'codex:acc': { model: 'astra', effort: 'persistent' } },
+      list: codexList,
+      loading: false,
+    });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'persistent' });
+
+    h.rerender({
+      ...codexBase,
+      epoch: 1,
+      memory: { 'codex:acc': { model: 'astra', effort: 'max' } },
+      list: codexList,
+      loading: false,
+    });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+
+    h.rerender({
+      ...codexBase,
+      epoch: 1,
+      memory: { 'codex:acc': { model: 'ghost', effort: 'persistent' } },
+      list: codexList,
+      loading: false,
+    });
+    expect(h.config()).toEqual({ engine: 'codex', model: 'astra', effort: 'default' });
+  });
+
+  it('Codex 草稿：空列表加载中保留当前选择，加载完成后清空模型并回 default', () => {
+    const h = mount({ engine: 'codex', model: 'astra', effort: 'high' }, {
+      ...codexBase,
+      memory: {},
+      list: [],
+      loading: true,
+    });
+    expect(h.config()).toMatchObject({ engine: 'codex', model: 'astra', effort: 'high' });
+    h.rerender({ ...codexBase, memory: {}, list: [], loading: false });
+    expect(h.config()).toMatchObject({ engine: 'codex', model: '', effort: 'default' });
+  });
+
   it('Pi 动态列表：缺失/空清空等待，恢复记忆与默认档；刷新保留有效值、移除回落', () => {
-    const a: CliModel = { value: 'pa', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' };
-    const b: CliModel = { value: 'pb', displayName: 'B', efforts: ['none', 'high'], defaultEffort: 'none' };
+    const a: ModelListItem = { value: 'pa', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' };
+    const b: ModelListItem = { value: 'pb', displayName: 'B', efforts: ['none', 'high'], defaultEffort: 'none' };
     const basePi: Props = { ...base, engine: 'pi', account: 'default', memory: {}, list: undefined, fallback: null };
     const h = mount({ model: 'old', effort: 'medium' }, basePi);
     expect(h.config()).toMatchObject({ engine: 'pi', model: '', effort: 'medium' });
@@ -274,7 +356,7 @@ describe('useDraftModelMemory', () => {
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'none' });
 
     // 强度被移除：落回模型 defaultEffort
-    const bChanged: CliModel = { value: 'pb', displayName: 'B', efforts: ['high'], defaultEffort: 'high' };
+    const bChanged: ModelListItem = { value: 'pb', displayName: 'B', efforts: ['high'], defaultEffort: 'high' };
     h.rerender({ ...basePi, list: [bChanged, a] });
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'high' });
 
@@ -283,21 +365,21 @@ describe('useDraftModelMemory', () => {
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'pa', effort: 'low' });
 
     // 新建会话 / 恢复：记忆里的动态强度值原样保留；空列表后恢复
-    const bCustom: CliModel = { value: 'pb', displayName: 'B', efforts: ['high', 'custom'], defaultEffort: 'high' };
+    const bCustom: ModelListItem = { value: 'pb', displayName: 'B', efforts: ['high', 'custom'], defaultEffort: 'high' };
     h.rerender({
       ...basePi, list: [a, bCustom], epoch: 1,
-      memory: { 'pi:default': { model: 'pb', effort: 'custom' } },
+      memory: { 'pi:default': { model: 'pb', effort: 'custom' as SessionConfig['effort'] } },
     });
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'custom' });
-    h.rerender({ ...basePi, list: [], epoch: 1, memory: { 'pi:default': { model: 'pb', effort: 'custom' } } });
+    h.rerender({ ...basePi, list: [], epoch: 1, memory: { 'pi:default': { model: 'pb', effort: 'custom' as SessionConfig['effort'] } } });
     expect(h.config().model).toBe('');
-    h.rerender({ ...basePi, list: [a, bCustom], epoch: 1, memory: { 'pi:default': { model: 'pb', effort: 'custom' } } });
+    h.rerender({ ...basePi, list: [a, bCustom], epoch: 1, memory: { 'pi:default': { model: 'pb', effort: 'custom' as SessionConfig['effort'] } } });
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'pb', effort: 'custom' });
   });
 
   it('Pi 重开 / 换号无记忆时保留仍有效的模型与强度，无效才回落；有记忆则选回记忆', () => {
-    const a: CliModel = { value: 'pa', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' };
-    const b: CliModel = { value: 'pb', displayName: 'B', efforts: ['high', 'low'], defaultEffort: 'low' };
+    const a: ModelListItem = { value: 'pa', displayName: 'A', efforts: ['low', 'high'], defaultEffort: 'high' };
+    const b: ModelListItem = { value: 'pb', displayName: 'B', efforts: ['high', 'low'], defaultEffort: 'low' };
     const h = mount(
       { engine: 'pi', model: 'pb', effort: 'high' },
       { ...base, engine: 'pi', account: 'default', memory: {}, list: [a, b], map: null },
@@ -320,15 +402,15 @@ describe('useDraftModelMemory', () => {
   });
 
   it('Pi 无可用档位（efforts=[]）时强度用 none；移除强度保留仍支持的旧值，否则落回新模型默认/最近档', () => {
-    const plain: CliModel = { value: 'plain', displayName: 'Plain', efforts: [] };
+    const plain: ModelListItem = { value: 'plain', displayName: 'Plain', efforts: [] };
     const h = mount(
       { model: 'old', effort: 'medium' },
       { ...base, engine: 'pi', account: 'default', memory: { 'pi:default': { model: 'plain', effort: 'medium' } }, list: [plain], fallback: null },
     );
     expect(h.config()).toMatchObject({ engine: 'pi', model: 'plain', effort: 'none' });
 
-    const a: CliModel = { value: 'a', displayName: 'A', efforts: ['high', 'low'], defaultEffort: 'low' };
-    const b: CliModel = { value: 'b', displayName: 'B', efforts: ['high'], defaultEffort: 'high' };
+    const a: ModelListItem = { value: 'a', displayName: 'A', efforts: ['high', 'low'], defaultEffort: 'low' };
+    const b: ModelListItem = { value: 'b', displayName: 'B', efforts: ['high'], defaultEffort: 'high' };
     const h2 = mount({ model: 'b', effort: 'high' }, { ...base, engine: 'pi', account: 'default', memory: {}, list: [b], map: null });
     expect(h2.config()).toMatchObject({ engine: 'pi', model: 'b', effort: 'high' });
     h2.rerender({ ...base, engine: 'pi', account: 'default', memory: {}, list: [a], map: null });

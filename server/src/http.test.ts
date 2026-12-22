@@ -160,6 +160,12 @@ describe('REST', () => {
       { id: 'codex', caps: { compact: 'host', controlRequests: ['get_context_usage', 'rename_session'] }, models: [{ id: 'fake-codex' }] },
       { id: 'pi', caps: { rewind: 'fork' } },
     ]);
+    const one = await fetch(base + '/api/engines?engine=codex', { headers: auth });
+    expect(one.status).toBe(200);
+    expect(await one.json()).toMatchObject([{ id: 'codex', models: [{ id: 'fake-codex' }] }]);
+    for (const query of ['engine=', 'engine=bad', 'engine=pi&engine=pi']) {
+      expect((await fetch(base + '/api/engines?' + query, { headers: auth })).status).toBe(400);
+    }
   });
 
   it('subagents：默认值与状态；整体提交；不合法 400；旧接口 404', async () => {
@@ -169,25 +175,40 @@ describe('REST', () => {
     const init = await get();
     expect(init.config).toEqual(DEFAULT_SUBAGENTS);
     expect(Array.isArray(init.accounts)).toBe(true);
-    expect(init.routeFallbacks).toEqual({});
-    expect(init.effective).toBe('native');
+    expect(init.routeFallbacks).toEqual(expect.any(Object));
+    expect('effective' in init).toBe(false);
+    expect('fallbackReason' in init).toBe(false);
     const next = {
-      mode: 'delegate',
-      native: { model: 'opus', effort: 'high' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' },
         agents: {
           Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
         },
       },
+      hiddenAgents: ['verify'],
     };
     const r = await (await post(next)).json() as any;
     expect(r.ok).toBe(true);
     expect(r.state.config).toEqual(next);
     expect((await get()).config).toEqual(next);
-    expect((await post({ ...next, native: { model: 'x', effort: 'high' } })).status).toBe(400);
     expect((await post({ ...next, mode: 'bad' })).status).toBe(400);
+    // 旧 mode='delegate' 请求兼容：native 字段忽略，有效 delegate 配置照常接受
+    const legacyDelegate = await post({ ...next, mode: 'delegate', native: { model: 'x', effort: 'high' } });
+    expect(legacyDelegate.status).toBe(200);
+    expect(((await legacyDelegate.json()) as any).state.config).toEqual(next);
     expect((await get()).config).toEqual(next);
+    // 旧 mode='native' 写请求（旧全量表单）不得重置现有 delegate 配置或隐藏名单
+    const legacyNative = await post({
+      mode: 'native',
+      native: { model: 'opus', effort: 'high' },
+      delegate: {
+        default: null,
+        agents: { Explore: { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' } },
+      },
+      hiddenAgents: [],
+    });
+    expect(legacyNative.status).toBe(400);
+    expect(((await get()).config)).toEqual(next);
     expect((await fetch(`${base}/api/agent-models`, { headers: auth })).status).toBe(404);
     expect((await fetch(`${base}/api/agent-models`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{}' })).status).toBe(404);
     expect((await fetch(`${base}/api/native-agents`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{"enabled":false}' })).status).toBe(404);
@@ -202,7 +223,6 @@ describe('REST', () => {
       'claude',
       123,
       { mode: 'native' },
-      { ...next, native: null },
       { ...next, delegate: [] },
       { ...next, delegate: { default: { backend: 'bad', accountId: 'default', model: null, effort: null } } },
     ]) {
@@ -220,7 +240,8 @@ describe('REST', () => {
     expect(after.config).toEqual(next);
     expect(Array.isArray(after.accounts)).toBe(true);
     expect(typeof after.routeFallbacks).toBe('object');
-    expect(['native', 'delegate']).toContain(after.effective);
+    expect('effective' in after).toBe(false);
+    expect(Array.isArray(after.disabledAgents)).toBe(true);
     await srv.store.idle();
     const persisted = JSON.parse(fs.readFileSync(path.join(tmp, 'state.json'), 'utf8')) as { subagents: unknown };
     expect(persisted.subagents).toEqual(next);
@@ -240,20 +261,21 @@ describe('REST', () => {
     expect((await post({ patch: { tools: { mcp__cosyee__delegate_result: false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { tools: { Bash: false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { tools: { mcp__cosyee__delegate: false } }, apply: 'new' })).status).toBe(400);
-    expect((await post({ patch: { agents: { native: { 'bad(name)': false } } }, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: { agents: { 'bad(name)': false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { agents: { badmode: { Explore: false } } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { subagents: { mode: 'bad' } }, apply: 'live' })).status).toBe(400);
+    // 旧 agents 格式兼容：只应用 delegate 部分，native 部分忽略
+    expect((await post({ patch: { agents: { native: { Explore: false } } }, apply: 'live' })).status).toBe(200);
     expect((await fetch(`${base}/api/subagents?sessionId=../evil`, { headers: auth })).status).toBe(400);
 
     // new 生效：未知已有会话 sessionStale = true；session 生效后变为 false
     const sid = '22222222-2222-4222-8222-222222222222';
-    const rNew = await post({ patch: { tools: { NotebookEdit: false }, agents: { native: { Explore: false } } }, apply: 'new', sessionId: sid });
+    const rNew = await post({ patch: { tools: { NotebookEdit: false }, agents: { Explore: false } }, apply: 'new', sessionId: sid });
     expect(rNew.status).toBe(200);
-    const jNew = (await rNew.json()) as { ok: boolean; disabledTools: string[]; disabledAgents: { native: string[]; delegate: string[] }; state: { sessionStale?: boolean } };
+    const jNew = (await rNew.json()) as { ok: boolean; disabledTools: string[]; disabledAgents: string[]; state: { sessionStale?: boolean } };
     expect(jNew.ok).toBe(true);
     expect(jNew.disabledTools).toContain('NotebookEdit');
-    expect(jNew.disabledAgents.native).toContain('Explore');
-    expect(jNew.disabledAgents.delegate).not.toContain('Explore');
+    expect(jNew.disabledAgents).toContain('Explore');
     expect(jNew.state.sessionStale).toBe(true);
 
     const rSubStale = await fetch(`${base}/api/subagents?sessionId=${sid}`, { headers: auth });
@@ -268,11 +290,13 @@ describe('REST', () => {
     expect(jSess.state.sessionStale).toBeUndefined();
 
     // 清理：live 恢复
-    const rLive = await post({ patch: { tools: { NotebookEdit: true }, agents: { native: { Explore: true } } }, apply: 'live' });
+    const rLive = await post({ patch: { tools: { NotebookEdit: true }, agents: { Explore: true } }, apply: 'live' });
     expect(rLive.status).toBe(200);
   });
   it('subagents 端到端：老 state.json 自动迁移 + 并发快速切换保持磁盘与内存一致', async () => {
-    const sf = path.join(tmp, 'state-subagents-e2e.json');
+    // accounts.sqlite 与 state.json 同目录，独立服务不能只换状态文件名。
+    const sf = path.join(tmp, 'subagents-e2e', 'state.json');
+    fs.mkdirSync(path.dirname(sf));
     const agyDir = path.join(tmp, 'agy-e2e');
     fs.writeFileSync(
       sf,
@@ -290,24 +314,22 @@ describe('REST', () => {
       const url = `http://127.0.0.1:${s.port}/api/subagents`;
       const init = (await (await fetch(url)).json()) as any;
       expect(init.config).toEqual({
-        mode: 'delegate',
-        native: { model: 'opus', effort: 'high', agents: DEFAULT_SUBAGENTS.native.agents },
         delegate: {
           default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
           agents: DEFAULT_SUBAGENTS.delegate.agents,
         },
       });
       // 并发连续切换，验证不损坏 state.json 且 GET 与磁盘一致
-      const mk = (mode: 'native' | 'delegate', backend: 'claude' | 'agy' = 'claude') => ({
+      const mk = (backend: 'claude' | 'agy' = 'claude', legacyDelegate = false) => ({
         ...init.config,
-        mode,
-        delegate: { default: { backend, group: backend, model: null, effort: null } },
+        ...(legacyDelegate ? { mode: 'delegate', native: { model: 'sonnet', effort: 'medium' } } : {}),
+        delegate: { ...init.config.delegate, default: { backend, group: backend, model: null, effort: null } },
       });
       const resps = await Promise.all([
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('delegate', 'claude')) }),
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('native')) }),
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('delegate', 'agy')) }),
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('delegate', 'claude')) }),
+        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('claude', true)) }),
+        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('agy')) }),
+        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('agy', true)) }),
+        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('claude')) }),
       ]);
       expect(resps.every((r) => r.status === 200)).toBe(true);
       await s.store.idle();
@@ -619,7 +641,7 @@ describe('WebSocket', () => {
         ws.once('message', data => resolve(JSON.parse(data.toString())));
         ws.once('error', reject);
       });
-      expect(first).toEqual({ t: 'proxy.state', readiness: getProxyReadiness() });
+      expect(first).toEqual({ t: 'proxy.state', readiness: getProxyReadiness(), accountRevision: expect.any(Number) });
     } finally {
       ws.close();
     }
@@ -652,11 +674,11 @@ describe('桌面版 token（StartOptions.authToken）', () => {
   let s2: RunningServer;
   let b2: string;
   beforeAll(async () => {
-    s2 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'state2.json'), authToken: TOKEN, version: '9.9.9' });
+    s2 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'desktop-token', 'state.json'), authToken: TOKEN, version: '9.9.9' });
     b2 = `http://127.0.0.1:${s2.port}`;
   });
   afterAll(async () => {
-    await s2.stop();
+    await s2?.stop();
   });
   const h = { 'x-cosyee-token': TOKEN };
 
@@ -716,10 +738,10 @@ describe('浏览器登录（cookie）与 0.0.0.0 监听', () => {
     .flat()
     .find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
   beforeAll(async () => {
-    s3 = await startServer({ port: 0, host: '0.0.0.0', webDist: web, stateFile: path.join(tmp, 'state3.json'), authToken: TOKEN, version: '1.0.0' });
+    s3 = await startServer({ port: 0, host: '0.0.0.0', webDist: web, stateFile: path.join(tmp, 'browser-cookie', 'state.json'), authToken: TOKEN, version: '1.0.0' });
   });
   afterAll(async () => {
-    await s3.stop();
+    await s3?.stop();
   });
   const ck = () => `cosyee_token_${s3.port}=${TOKEN}`;
 
@@ -787,7 +809,7 @@ describe('POST /api/shutdown（客户端停止本地服务）', () => {
   });
   it('本机请求触发 onShutdown；GET 不触发', async () => {
     let called = 0;
-    const s5 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'state5.json'), onShutdown: () => called++ });
+    const s5 = await startServer({ port: 0, webDist: web, stateFile: path.join(tmp, 'shutdown', 'state.json'), onShutdown: () => called++ });
     try {
       const b5 = `http://127.0.0.1:${s5.port}`;
       expect((await fetch(`${b5}/api/shutdown`)).status).toBe(404);
@@ -852,7 +874,7 @@ describe('POST /api/skills/reveal', () => {
     const s = await startServer({
       port: 0,
       webDist: null,
-      stateFile: path.join(tmp, 'state-skill-reveal.json'),
+      stateFile: path.join(tmp, 'skill-reveal', 'state.json'),
       spawner: (cmd, args, opts) => {
         calls.push(opts ? { cmd, args, opts } : { cmd, args });
       },

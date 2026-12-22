@@ -78,13 +78,13 @@ describe('assembleMainPrompt', () => {
     );
   });
 
-  it.each([true, false])('native 全文保留小改免计划且不含委派规则，intentTools=%s', intentTools => {
+  it.each([true, false])('未启用委派时全文保留小改免计划且不含委派规则，intentTools=%s', intentTools => {
     const text = joinPromptSegments(assembleMainPrompt({
       engine: 'claude', planMode: true, intentTools, delegate: null,
       global: '', caveman: null, peer: '', report: '',
     }));
     expect(text).toContain('几行以内的小改可跳过计划');
-    expect(text).not.toMatch(/委派|mcp__cosyee__delegate|小改和 UI 也一样/);
+    expect(text).not.toMatch(/委派|mcp__cosyee__delegate|深度调研/);
   });
 
   it('caveman 档位：null 不附加，lite / full 附加到【回复】块末尾', () => {
@@ -286,9 +286,11 @@ it('锁定 Claude 主会话提示词全文', () => {
 - 留档：当场用 record_decision 只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息，不记实现细节。一行一条，不嵌套、不单列标题。先记再写回复。
 
 【委派】
-主代理只负责思考、决策、编排与验收。小改和 UI 也一样，不亲自探索代码、改文件或跑检查。
-- 分派：用 mcp__cosyee__delegate，仅派已启用的角色。缺少必要能力时说明阻塞，不绕过禁用设置。所有代码探索先派 research，只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项；互不依赖的并行。
-- 决策：只按调研返回的路径和行号定点核对，证据不足就续派调研。独立制定方案、功能和性能验收标准，写清交付物与停止条件。
+你可以用 mcp__cosyee__delegate 将任务中的一个或多个环节交给已启用的子代理。用户明确指定的分工优先，指定由主代理亲自做的部分不得转派。
+- 简单定位、局部修改、常规验证可以直接做。
+- 深度调研必须委派。用户明确要求深入调研，或需要系统追踪跨模块调用链、交叉核实多条线索才能得出结论时，先交给已启用的调研角色。定位途中才发现需要深入调查时，带上已有线索转交。没有可用的调研角色时，说明深度调研受阻，继续可独立完成的其他工作。
+- 多项耗时工作可以独立并行，或需要独立复核时，优先委派相应环节。调研、实现、验证可以分别安排。
+- 分工：research 只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项。委派时给出已有证据、交付物和停止条件。主代理制定方案、功能和性能验收标准。
 - 验收：审查关键 diff 和实测证据，对照标准决定交付或整改，不重做；不合格用 delegate_send 在原会话纠正。
 - 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。
 

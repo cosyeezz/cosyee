@@ -584,7 +584,7 @@ describe('管理账号面板', () => {
     await flush();
 
     const bob = cardOf('Claude 订阅', 'Bob')!;
-    expect(bob.querySelector('.cz-am-sub')?.textContent).toBe('工作 · 并发 12');
+    expect(bob.querySelector('.cz-am-sub')?.textContent).toBe('工作');
     const bobMenu = await menuLabelsOf(bob);
     expect(bobMenu).not.toContain('切换'); // 全局切换已取消，账号只在会话里切
     expect(bobMenu).toContain('改名');
@@ -878,7 +878,7 @@ describe('管理账号面板', () => {
     await openManager();
     expect(entrySubtitle(apiEntry)).toBe('proxy.example.com');
     const card = cardOf('API', '代理')!;
-    expect(card.querySelector('.cz-am-sub')?.textContent).toBe('proxy.example.com · 并发 12');
+    expect(card.querySelector('.cz-am-sub')?.textContent).toBe('proxy.example.com');
     const apiMenu = await menuLabelsOf(card);
     expect(apiMenu).toContain('编辑');
     expect(apiMenu).not.toContain('改名'); // API 账号在编辑里改名
@@ -1289,7 +1289,7 @@ describe('管理账号面板', () => {
     await afterMenuClose();
     expect(document.activeElement).toBe(more);
     expect(calls.find((c) => c.url === '/api/accounts/label')?.body).toEqual({ id: 'a1', label: '团队' });
-    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-sub')?.textContent).toBe('团队 · 并发 12');
+    expect(cardOf('Claude 订阅', 'Bob')!.querySelector('.cz-am-sub')?.textContent).toBe('团队');
 
     // 移除：菜单里点「移除」只弹出居中确认卡，不会直接删；Esc 只收起确认
     const card = () => document.querySelector('[role="alertdialog"]');
@@ -1513,13 +1513,13 @@ describe('Antigravity 多账号', () => {
     expect((await rm('main@example.com')).disabled).toBe(false);
 
     const busy = cardOf('Antigravity', '工作')!;
-    expect(busy.querySelector('.cz-am-sub')?.textContent).toBe('2 个委派执行中 · 并发 12');
+    expect(busy.querySelector('.cz-am-sub')?.textContent).toBe('2 个委派执行中');
     expect(await menuLabelsOf(busy)).toContain('改名');
     expect((await rm('工作')).disabled).toBe(true);
     expect(calls.some(c => c.url.endsWith('/remove'))).toBe(false);
 
     const pending = cardOf('Antigravity', '个人')!;
-    expect(pending.querySelector('.cz-am-sub')?.textContent).toBe('并发 12');
+    expect(pending.querySelector('.cz-am-sub')?.textContent ?? '').toBe('');
     expect(pending.classList.contains('is-off')).toBe(false);
     expect((await rm('个人')).disabled).toBe(false);
     await rowAct(pending, '切换');
@@ -3040,11 +3040,95 @@ describe('管理账号：全类型测试连通性与 Claude/Codex 重置探测',
   });
 });
 
-describe('管理账号：行「⋯」菜单开着时点别处', () => {
-  // modal 菜单开着时 body 为 pointer-events:none，真实浏览器里点哪里目标都是 <html>
+describe('管理账号：行「⋯」菜单', () => {
+  // modal 菜单开着时 body 为 pointer-events:none，真实浏览器里点菜单外的目标是 <html>
   const downOn = (el: Element) => act(() => {
     el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
     el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+  });
+
+  it('鼠标点「同时运行上限」只保存一次，重开勾选新值，也能恢复默认', async () => {
+    let maxRuns: number | undefined;
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({ id: 'a1', name: 'Bob', maxRuns })]) }),
+      'POST /api/account-max-runs': (body) => {
+        maxRuns = (body as { maxRuns: number | null }).maxRuns ?? undefined;
+        return { body: { ok: true } };
+      },
+    };
+    await openManager();
+    const row = () => cardOf('Claude 订阅', 'Bob')!;
+    const initialCalls = calls.length;
+    const hint = () => menuItem('同时运行上限')!.querySelector('.cz-am-menu__hint');
+    const saves = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/account-max-runs').map((c) => c.body);
+    const select = async (label: string) => {
+      const option = menuItem(label)!;
+      // 按下与点击分开 act，才能复现 mousedown 误关子菜单、click 落空。
+      downOn(option);
+      act(() => {
+        option.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, button: 0 }));
+        option.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      });
+      click(option);
+      await flush();
+      expect(menuItems()).toHaveLength(0);
+      expect(manager()).not.toBeNull();
+    };
+
+    await rowAct(row(), '同时运行上限');
+    expect(hint()).toBeNull();
+    expect(menuItem('12（默认）')?.getAttribute('aria-checked')).toBe('true');
+    await select('4');
+    const saved = { family: 'claude', id: 'a1', maxRuns: 4 };
+    expect(saves()).toEqual([saved]);
+    expect(row().querySelector('.cz-am-sub')?.textContent).toContain('并发 4');
+
+    await rowAct(row(), '同时运行上限');
+    expect(hint()?.textContent).toBe('4');
+    expect(menuItem('4')?.getAttribute('aria-checked')).toBe('true');
+    expect(menuItem('12（默认）')?.getAttribute('aria-checked')).toBe('false');
+    await select('12（默认）');
+    expect(saves()).toEqual([saved, { ...saved, maxRuns: null }]);
+    expect(row().textContent).not.toContain('并发');
+
+    await rowAct(row(), '同时运行上限');
+    expect(menuItem('12（默认）')?.getAttribute('aria-checked')).toBe('true');
+    expect(hint()).toBeNull();
+    downOn(document.documentElement);
+    await flush();
+    expect(menuItems()).toHaveLength(0);
+    expect(manager()).not.toBeNull();
+    expect(saves()).toHaveLength(2);
+    expect(calls).toHaveLength(initialCalls + 2);
+  });
+
+  it('同时运行上限：非菜单预设的 13 也显示在副标题和行菜单，不发额外请求', async () => {
+    routes = { 'GET /api/accounts': () => ({ body: list([entry({ maxRuns: 13 })]) }) };
+    await openManager();
+    const initialCalls = calls.length;
+    const row = cardOf('Claude 订阅', 'cosyeey')!;
+    expect(row.querySelector('.cz-am-sub')?.textContent).toContain('并发 13');
+    await openRowMenu(row);
+    expect(menuItem('同时运行上限')!.querySelector('.cz-am-menu__hint')?.textContent).toBe('13');
+    expect(calls).toHaveLength(initialCalls);
+  });
+
+  it('键盘右箭头打开「同时运行上限」，回车选中后只关菜单', async () => {
+    routes = {
+      'GET /api/accounts': () => ({ body: list([entry({})]) }),
+      'POST /api/account-max-runs': () => ({ body: { ok: true } }),
+    };
+    await openManager();
+    await openRowMenu(cardOf('Claude 订阅', 'cosyeey')!);
+    press(menuItem('同时运行上限')!, 'ArrowRight');
+    await flush();
+    press(menuItem('1')!, 'Enter');
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/account-max-runs')).toEqual([
+      { method: 'POST', url: '/api/account-max-runs', body: { family: 'claude', id: 'default', maxRuns: 1 } },
+    ]);
+    expect(menuItems()).toHaveLength(0);
+    expect(manager()).not.toBeNull();
   });
 
   it('点击只关菜单，管理面板保持打开；菜单关掉后再点面板外才关面板', async () => {

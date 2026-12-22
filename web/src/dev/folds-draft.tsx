@@ -34,7 +34,7 @@ const SECS: Sec[] = [
   { key: 'skills', title: 'Skills', icon: 'tool-skill', group: 'session', count: 40, state: '9 开 · 31 手动', tone: 'on', detail: '9 开 · 31 手动 · 0 关', parts: [{ n: 9, w: 0 }, { n: 31, w: 1 }] },
   { key: 'tools', title: '工具', icon: 'tool-bash', group: 'session', count: 33, state: '16 停用', tone: 'on', detail: '17 启用 · 16 已停用', parts: [{ n: 17, w: 0 }, { n: 16, w: 2 }] },
   { key: 'mcp', title: 'MCP', icon: 'tool-mcp', group: 'session', count: 0, state: '未配置', tone: 'off', detail: '没有 MCP 服务器' },
-  { key: 'agents', title: '子代理', icon: 'tool-agent', group: 'global', state: '委派 · Claude 订阅', tone: 'on', detail: '委派模式，默认走 Claude 订阅' },
+  { key: 'agents', title: '子代理', icon: 'tool-agent', group: 'global', state: 'Claude 订阅', tone: 'on', detail: '默认走 Claude 订阅' },
   { key: 'video', title: '社交', icon: 'users', group: 'global', state: '7/7 已登录', tone: 'on', detail: '无站点冷却 · 缓存 1.2 GB' },
   { key: 'speech', title: '语音', icon: 'volume', group: 'global', state: '豆包 · 爽快思思', tone: 'on', detail: '豆包云端朗读，本机兜底' },
   { key: 'evolve', title: '自我优化', icon: 'wand', group: 'global', state: '3 项待优化', tone: 'due', detail: '3 个对象达到阈值，可以优化了' },

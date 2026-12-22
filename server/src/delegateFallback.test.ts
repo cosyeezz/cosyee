@@ -311,7 +311,6 @@ describe('routes.ts fallbackRoute', () => {
   };
   const cfg = (def: SubagentConfig['delegate']['default'], agents: SubagentConfig['delegate']['agents'] = {}): SubagentConfig => ({
     ...structuredClone(DEFAULT_SUBAGENTS),
-    mode: 'delegate',
     delegate: { default: def, agents },
   });
 

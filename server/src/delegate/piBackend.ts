@@ -332,8 +332,13 @@ export class PiBackend implements DelegateBackend {
 
   /** 升级 / 账号变化后：丢掉模型缓存 */
   invalidate(accountId?: string): void {
-    if (accountId === undefined) this.modelCache.clear();
-    else this.modelCache.delete(accountId);
+    if (accountId === undefined) {
+      this.modelCache.clear();
+      this.modelInflight.clear();
+    } else {
+      this.modelCache.delete(accountId);
+      this.modelInflight.delete(accountId);
+    }
   }
 
   /** 杀掉所有在跑的 pi 进程（服务退出 / 升级时） */
@@ -439,13 +444,14 @@ export class PiBackend implements DelegateBackend {
       try {
         this.requireCurrent(account);
         // 不加 --offline：让 Pi 顺便刷新它的在线模型目录（写进账号目录，之后离线运行也能用上新模型）
-        ensurePiAgentDir(account.dir);
-        if (refresh) await ensurePiCustomCapabilities(account.dir, true);
-        else await ensurePiCustomCapabilities(account.dir);
         if (proxyPending()) {
           this.requireCurrent(account);
           await waitProxyReady();
         }
+        this.requireCurrent(account);
+        ensurePiAgentDir(account.dir);
+        if (refresh) await ensurePiCustomCapabilities(account.dir, true);
+        else await ensurePiCustomCapabilities(account.dir);
         proc = this.spawnRpc(info, account, cwd, [
           '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
         ]);
@@ -476,10 +482,12 @@ export class PiBackend implements DelegateBackend {
         });
         const level = typeof st.thinkingLevel === 'string' ? st.thinkingLevel : null;
         if (!parsed.length) throw new Error('该账号的提供方没有可用模型');
-        ensurePiCompactionSettings(account.dir, parsed);
         const list = toPiModelList(parsed, curModel ? { model: curModel, level } : null, this.now());
-        // 只有当前最新的加载（未被强刷/后续加载取代）才能写回缓存，旧结果不得覆盖新结果。
-        if (this.modelInflight.get(key)?.ticket === ticket) this.modelCache.set(key, { account, list, models: parsed, at: this.now() });
+        // 只有当前最新的加载（未被强刷/后续加载取代）才能写回缓存和压缩设置。
+        if (this.modelInflight.get(key)?.ticket === ticket) {
+          ensurePiCompactionSettings(account.dir, parsed);
+          this.modelCache.set(key, { account, list, models: parsed, at: this.now() });
+        }
         return { list, models: parsed };
       } finally {
         this.finishProc(proc, release);
@@ -532,6 +540,7 @@ export class PiBackend implements DelegateBackend {
     const bound = o.sessionId === undefined ? undefined : this.sessions.get(o.sessionId);
     // 续聊服从原会话绑定，路线只决定新会话。显式账号失效不能改用路线或默认账号。
     const id = o.accountId !== undefined ? o.accountId : bound?.account.id;
+    if (resume && id === undefined) throw new Error('Pi 会话缺少账号绑定，请新建委派');
     let account: PiExecution;
     if (id !== undefined) {
       if (bound && bound.account.id !== id) throw new Error('Pi 会话账号已变化，请新建委派');

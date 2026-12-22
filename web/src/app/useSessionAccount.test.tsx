@@ -2,7 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountList, AccountRow, AccountSnapshot, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import type { AccountList, AccountRow, AccountSnapshot, DelegateJobInfo, PriceTable, SessionSummary, StopInfo } from '@cosyee/shared';
+import { api, socket } from '../core/api';
+import { useSessionStream } from './useSessionStream';
 import { accountStore, useAccountSnapshot } from '../core/accounts';
 import { accountAvail, recommendAccount } from '../ui/header/accountAvail';
 import { rowAccountText } from '../ui/sidebar/SessionRowMenu';
@@ -68,6 +70,7 @@ function Harness({ fromSnapshot = false, ...props }: HarnessProps) {
       {res.headerMark && <span data-testid="header-mark">{res.headerMark.label}</span>}
       {res.dialog}
       {res.handoffDialog}
+      {res.notice}
     </div>
   );
 }
@@ -105,11 +108,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-// 本层验证传给模型选择控件的展开回调；控件自身的鼠标、键盘交互由 UI 测试覆盖。
+// 验证 Hook 传给模型选择器的展开回调；实际下拉交互另由换号、交接组件用例覆盖。
 function openModelMenu(account: string, handoff = false) {
   const node = handoff ? latestApi!.handoffDialog : latestApi!.dialog;
   const { onNeedModels } = (node as { props: { onNeedModels: (account: string) => void } }).props;
   act(() => { onNeedModels(account); });
+}
+
+async function pickAccount(label: string) {
+  const button = [...document.querySelectorAll<HTMLElement>('[role="radio"]')].find(b => b.textContent?.includes(label))!;
+  await act(async () => button.click());
+  await flush();
 }
 
 it('Agy 未展开不查，展开按账号去重，手动刷新才带 refresh 参数', async () => {
@@ -139,6 +148,44 @@ it('Agy 未展开不查，展开按账号去重，手动刷新才带 refresh 参
   expect(data.models?.[0]?.value).toBe('old-low');
   expect(fetcher.mock.calls.map(([url]) => url.slice(url.indexOf('/api/')))).toEqual([
     '/api/engines?account=a1&engine=agy', '/api/engines?account=a2&engine=agy', '/api/engines?account=a2&engine=agy&refresh=1',
+  ]);
+});
+
+it('Pi 首次展开与强刷并发时合并重复强刷，迟到的空表不覆盖新模型与动态档位', async () => {
+  let data!: ReturnType<typeof useEngineData>;
+  function Probe() {
+    data = useEngineData('pi', 'custom', 'v');
+    return null;
+  }
+  let finish!: (response: Response) => void;
+  const fetcher = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json([{ id: 'pi', models: [
+      { id: 'p/b', name: 'B', efforts: ['off', 'custom'], defaultEffort: 'custom', isDefault: true,
+        effortDescriptions: { off: '关闭', custom: '自定义' }, unsupportedEfforts: ['ultra'] },
+      { id: 'p/a', name: 'A', efforts: [] },
+    ] }]));
+  vi.stubGlobal('fetch', fetcher);
+  root = createRoot(document.createElement('div'));
+  await act(async () => root!.render(<Probe />));
+  expect(fetcher).not.toHaveBeenCalled();
+  let first!: Promise<void>;
+  act(() => { first = data.refresh(false); });
+  expect(data.loading).toBe(true);
+  await act(async () => { await Promise.all([data.refresh(), data.refresh()]); });
+  const models = data.models;
+  expect(models).toEqual([
+    { value: 'p/b', displayName: 'B', efforts: ['none', 'custom'], defaultEffort: 'custom', isDefault: true,
+      effortDescriptions: { none: '关闭', custom: '自定义' }, unsupportedEfforts: ['ultra'] },
+    { value: 'p/a', displayName: 'A', efforts: [] },
+  ]);
+  await act(async () => {
+    finish(Response.json([{ id: 'pi', models: [] }]));
+    await first;
+  });
+  expect(data.models).toBe(models);
+  expect(data.loading).toBe(false);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    '/api/engines?account=custom&engine=pi', '/api/engines?account=custom&engine=pi&refresh=1',
   ]);
 });
 
@@ -174,7 +221,9 @@ it('同 ID 换引擎或登录版本不沿用旧模型和能力，迟到列表不
   expect(data.caps).toBeUndefined();
   await act(async () => root!.render(<Probe engine="pi" version="2" account={null} />));
   await data.refresh();
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    '/api/engines?account=same&engine=agy', '/api/engines?account=same&engine=pi',
+  ]);
 });
 
 it('授权周期变化清空模型缓存，旧周期的迟到响应不回写', async () => {
@@ -241,6 +290,12 @@ it.each(['agy', 'codex', 'pi'] as const)('%s 区分未加载、失败、空表�
   expect(data).toMatchObject({ models: undefined, error: false, loading: false });
   await act(async () => data.refresh(false));
   expect(data.error).toBe(true);
+  // 服务端缺少目标引擎也不回退到全量读取。
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    `/api/engines?account=a&engine=${engine}`, `/api/engines?account=a&engine=${engine}`,
+    `/api/engines?account=a&engine=${engine}&refresh=1`, `/api/engines?account=a&engine=${engine}&refresh=1`,
+    `/api/engines?account=b&engine=${engine}`, `/api/engines?account=c&engine=${engine}`,
+  ]);
 });
 
 it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表不显示 Claude 选项', async () => {
@@ -262,6 +317,7 @@ it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表�
     findSession: () => session, loadModels,
   });
   await flush();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/accounts/snapshot']);
   act(() => latestApi!.openDialog(session, null));
   await flush();
   const dlg = document.querySelector('[role="dialog"]')!;
@@ -286,6 +342,51 @@ describe('额度卡压缩模型', () => {
     running: false, pricing: emptyPricing, findSession: () => undefined,
   };
   const choices = () => latestApi!.stopHandoff?.compactChoices;
+
+  it('Pi 额度等待按同账号记忆交接，不借用同名 Claude 的模型，不预取', async () => {
+    render({
+      ...props, engine: 'pi', current: sampleSession({ engine: 'pi', account: 'main' }),
+      config: { model: 'p/live', effort: 'custom' },
+      engineConfigs: { 'pi:main': { model: 'p/saved', effort: 'none' } },
+      accountConfigs: { main: { model: 'sonnet', effort: 'medium' } },
+    });
+    await flush();
+    await act(async () => { await latestApi!.stopHandoff!.onRunNow!(); });
+    const calls = vi.mocked(fetch).mock.calls;
+    expect(calls.some(([url]) => String(url).includes('/api/engines'))).toBe(false);
+    const request = calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
+    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
+      organize: { account: 'main', model: 'p/live', effort: 'custom' },
+      target: { account: 'main', model: 'p/saved', effort: 'none' },
+    });
+  });
+
+  it('Pi 同 ID 重登使弹窗与压缩缓存同步失效，旧登录迟到的空表不覆盖新模型', async () => {
+    const pending: Array<(response: Response) => void> = [];
+    const fetcher = vi.fn(async (url: string) => url.includes('/api/engines')
+      ? new Promise<Response>(resolve => pending.push(resolve)) : Response.json({}));
+    vi.stubGlobal('fetch', fetcher);
+    const current = sampleSession({ engine: 'pi', account: 'main' });
+    const show = (version: string) => render({
+      ...props, current, engine: 'pi', accounts: { ...props.accounts!, modelKeys: new Map([['other', version]]) },
+    });
+    show('1');
+    act(() => latestApi!.openDialog(current, 'other'));
+    openModelMenu('other');
+    show('2');
+    openModelMenu('other');
+    expect(pending).toHaveLength(2);
+    pending[1](Response.json([{ id: 'pi', models: [{ id: 'p/new', name: 'New', efforts: ['custom'], defaultEffort: 'custom' }] }]));
+    await flush();
+    pending[0](Response.json([{ id: 'pi', models: [] }]));
+    await flush();
+    expect(choices()?.[0]?.target.model).toBe('p/new');
+    show('2');
+    expect(choices()?.[0]?.target.model).toBe('p/new');
+    show('3');
+    expect(choices()).toEqual([]);
+    expect(pending).toHaveLength(2);
+  });
 
   it('压缩期间的换号事件不提供普通换号操作，也不加载候选账号', async () => {
     const loadModels = vi.fn();
@@ -314,6 +415,8 @@ describe('额度卡压缩模型', () => {
     const load = latestApi!.stopHandoff!.onNeedCompactModels!;
     act(() => { load('main'); load('a'); load('a'); });
     expect(pending).toHaveLength(1);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url).filter(url => String(url).startsWith('/api/engines')))
+      .toEqual(['/api/engines?account=a&engine=pi']);
     expect(latestApi!.stopHandoff!.compactModelState).toMatchObject({ account: 'a', status: 'loading' });
     render({ ...args, view: { id: 's1', accountSwitch: null, stop: { ...stop, state: 'stopped' } } });
     await act(async () => pending.forEach(resolve => resolve()));
@@ -494,9 +597,17 @@ describe('额度卡压缩模型', () => {
     await flush();
     openModelMenu('other');
     expect(urls()).toEqual([`/api/engines?account=other&engine=${engine}`]);
+    await pickAccount('空表');
+    expect(urls()).toEqual([`/api/engines?account=other&engine=${engine}`]);
     openModelMenu('empty');
     await flush();
+    await pickAccount('备用');
     expect(urls()).toEqual([`/api/engines?account=other&engine=${engine}`, `/api/engines?account=empty&engine=${engine}`]);
+    await pickAccount('空表');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('该账号暂无可用模型');
+    const submit = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '仅切换')!;
+    expect(submit.disabled).toBe(true);
+    await pickAccount('备用');
     expect(args.loadModels).not.toHaveBeenCalled();
     await act(async () => { latestApi!.stopHandoff!.onNeedCompactModels!('empty'); });
     expect(latestApi!.stopHandoff!.compactModelState).toMatchObject({ account: 'empty', status: 'ready' });
@@ -620,6 +731,241 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
   });
 });
 
+describe('交接等待安全点和子代理完成', () => {
+  const accounts = sampleAccounts([{ id: 'a', name: 'Main' }]);
+  const session = sampleSession({ account: 'a', engine: 'codex' });
+  const base = {
+    accounts, engine: 'codex', engineAccounts: { codex: accounts }, current: session, running: true,
+    pricing: emptyPricing, findSession: () => undefined,
+    config: { engine: 'codex', model: 'astra', effort: 'persistent' },
+  } satisfies Omit<UseSessionAccountArgs, 'view'>;
+  const jobs = (...states: DelegateJobInfo['state'][]): DelegateJobInfo[] => states.map((state, i) => ({
+    toolUseId: 'tool' + i, conversationId: 'c' + i, description: '任务', background: i !== 0,
+    state, startedAt: 1, pending: 0, tail: '',
+  }));
+  const view = { id: session.id, stop: null, waiting: null, delegatesKnown: true, delegates: jobs('running', 'resuming', 'done', 'paused', 'error', 'stopped') };
+  const open = async () => {
+    act(() => latestApi!.onHandoff!());
+    await flush();
+  };
+  const hint = () => document.querySelector('.cz-handoff__running')?.textContent;
+  const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find(b => b.textContent === '交给新会话')!;
+
+  async function openStream(status: 'starting' | 'running') {
+    const on = vi.spyOn(socket, 'on');
+    const onReconnect = vi.spyOn(socket, 'onReconnect');
+    vi.spyOn(api, 'history').mockResolvedValue({ entries: [] });
+    vi.spyOn(api, 'browserCards').mockResolvedValue({ cards: [] });
+    vi.spyOn(api, 'context').mockResolvedValue(null);
+    function Stream() {
+      const { view } = useSessionStream(session.id, session.cwd, false);
+      return <Harness {...base} view={view} running={view?.status === 'running' || view?.status === 'starting'} />;
+    }
+    root = createRoot(document.createElement('div'));
+    await act(async () => root!.render(<Stream />));
+    const emit = on.mock.calls[0]![0];
+    act(() => emit({ t: 'status', sessionId: session.id, status }));
+    await open();
+    return { emit, reconnect: onReconnect.mock.calls[0]![0] };
+  }
+
+  it('主轮启动时委派快照未到或为空都可交接', async () => {
+    const { emit } = await openStream('starting');
+    expect(hint()).toContain('子代理全部完成');
+    expect(submit().disabled).toBe(false);
+    act(() => emit({ t: 'delegates', sessionId: session.id, jobs: [] }));
+    expect(hint()).toContain('主会话到达安全点后自动整理');
+    expect(submit().disabled).toBe(false);
+  });
+
+  it.each([
+    { delegates: 2, awaited: 0, queued: 1 },
+    { delegates: 2, awaited: 1, queued: 0 },
+  ] as const)('重连后按新快照提示人数，排队和后台任务不阻止交接：%j', async (waiting) => {
+    const { emit, reconnect } = await openStream('running');
+    const sessionId = session.id;
+    act(() => {
+      emit({ t: 'waiting', sessionId, waiting });
+      emit({ t: 'delegates', sessionId, jobs: jobs('running', 'resuming') });
+    });
+    expect(hint()).toContain('等待 2 个子代理完成');
+    expect(submit().disabled).toBe(false);
+    await act(async () => reconnect());
+    expect(hint()).not.toContain('2 个子代理');
+    act(() => {
+      emit({ t: 'status', sessionId, status: 'running' });
+      emit({ t: 'queue', sessionId, items: [] });
+      emit({ t: 'delegates', sessionId, jobs: jobs('resuming', 'done') });
+    });
+    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(submit().disabled).toBe(false);
+    act(() => emit({ t: 'waiting', sessionId, waiting }));
+    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(submit().disabled).toBe(false);
+  });
+
+  it('paused 计入未完成委派，done / error / stopped 不计，交接后优先使用服务端剩余人数', async () => {
+    const snapshot = { ...view, delegates: jobs('paused', 'done', 'error', 'stopped') };
+    render({ ...base, view: snapshot });
+    await open();
+    expect(hint()).toContain('等待 1 个子代理完成');
+    render({ ...base, view: { ...snapshot, handoff: { state: 'wrapping', remaining: 2 } } });
+    expect(hint()).toContain('等待 2 个子代理完成');
+  });
+
+  it.each([true, false])('Codex waiting 为空时按 running / resuming / paused 快照交接，主轮执行中=%s', async (running) => {
+    render({ ...base, running, view });
+    await open();
+    expect(hint()).toContain('等待 3 个子代理完成');
+    expect(submit().disabled).toBe(false);
+    await act(async () => submit().click());
+    const requests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/sessions/s1/handoff'));
+    expect(requests).toHaveLength(1);
+    expect(requests[0][1]?.method).toBe('POST');
+    expect(JSON.parse(String(requests[0][1]?.body))).toMatchObject({
+      organize: { account: 'a', model: 'astra', effort: 'persistent' },
+      target: { account: 'a', engine: 'codex' },
+    });
+  });
+
+  it('只等委派时允许提交，快照到达后优先于旧等待数；无委派的忙碌会话仍可交接', async () => {
+    const waiting = { delegates: 1, awaited: 0, queued: 0 };
+    const stale = { ...view, delegatesKnown: false };
+    render({ ...base, view: stale });
+    await open();
+    expect(hint()).toContain('子代理全部完成');
+    expect(submit().disabled).toBe(false);
+    render({ ...base, running: false, view: stale });
+    expect(hint()).toBeUndefined();
+    render({ ...base, view: { ...stale, waiting } });
+    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(submit().disabled).toBe(false);
+    render({ ...base, view: { ...view, waiting, delegates: jobs('done', 'error', 'stopped') } });
+    expect(hint()).toContain('主会话到达安全点后自动整理');
+    expect(submit().disabled).toBe(false);
+    render({ ...base, running: false, view: { ...view, delegates: [] } });
+    expect(hint()).toBeUndefined();
+    expect(submit().disabled).toBe(false);
+  });
+
+  it('Agy 的 awaited 与委派重复时只算一次，额外任务不阻止交接', async () => {
+    const fetcher = vi.fn(async (url: string) => url.includes('/api/engines')
+      ? Response.json([{ id: 'agy', models: [{ id: 'm', name: 'Model' }] }])
+      : Response.json({}));
+    vi.stubGlobal('fetch', fetcher);
+    const current = sampleSession({ account: 'a', engine: 'agy' });
+    const props = { ...base, engine: 'agy' as const, engineAccounts: { agy: accounts }, current, config: null };
+    const waiting = { delegates: 3, awaited: 3, queued: 0 };
+    render({ ...props, view: { ...view, waiting } });
+    await open();
+    expect(hint()).toContain('等待 3 个子代理完成');
+    // 没有可沿用的模型时仍需先选到有效模型。
+    expect(submit().disabled).toBe(true);
+    const urls = () => fetcher.mock.calls.map(([url]) => url).filter(url => url.includes('/api/engines'));
+    expect(urls()).toEqual([]);
+    openModelMenu('a', true);
+    await flush();
+    expect(urls()).toEqual(['/api/engines?account=a&engine=agy']);
+    expect(submit().disabled).toBe(false);
+    render({ ...props, view: { ...view, waiting: { ...waiting, awaited: 4 } } });
+    expect(hint()).toContain('等待 3 个子代理完成');
+    expect(submit().disabled).toBe(false);
+  });
+
+  it('压缩、换号、其他后台工作、待处理消息或已开始的交接不阻止提交', async () => {
+    const waiting = { delegates: 2, awaited: 0, queued: 0 };
+    const compression = { phase: 'compact', origin: 'manual', startedAt: 1 } as const;
+    const cases: Partial<NonNullable<UseSessionAccountArgs['view']>>[] = [
+      { compression },
+      { stop: { state: 'compacting', kind: 'rate_limit', reason: 'limit', attempts: 0, at: 1 } },
+      { accountSwitch: { state: 'waiting', to: 'b' } },
+      { waiting: { ...waiting, awaited: 1 } },
+      { waiting: { ...waiting, queued: 1 } },
+      { queue: [{ id: 'q', text: '待处理', mode: 'later', at: 1 }] },
+      { handoff: { state: 'wrapping', remaining: 0 } },
+      { handoff: { state: 'preparing' } },
+    ];
+    render({ ...base, view });
+    await open();
+    for (const patch of cases) {
+      render({ ...base, view: { ...view, ...patch } });
+      if (patch.handoff?.state === 'wrapping') expect(hint()).toContain('主会话到达安全点后自动整理');
+      if (patch.handoff?.state === 'preparing') expect(hint()).toBeUndefined();
+      expect(submit().disabled).toBe(false);
+    }
+    await act(async () => submit().click());
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/handoff'))).toHaveLength(1);
+  });
+
+  it('取消使用原会话 DELETE，切换后旧进度不得串入，完成后只在点击时打开新会话', async () => {
+    const selectSession = vi.fn();
+    const props = { ...base, selectSession, view: { ...view, handoff: { state: 'wrapping' as const, remaining: 0 } } };
+    render(props);
+    expect(host!.textContent).toContain('等待主会话到达安全点');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, cancelled: true }));
+    await act(async () => host!.querySelector('button')!.click());
+    expect(fetch).toHaveBeenCalledWith('/api/sessions/s1/handoff', expect.objectContaining({ method: 'DELETE' }));
+    expect(host!.textContent).toContain('取消中');
+    render({ ...props, current: { ...session, id: 's2' } });
+    expect(host!.querySelector('.is-handoff')).toBeNull();
+    expect(latestApi!.transferring).toBe(false);
+    render({ ...props, view: { ...view, handoff: { state: 'done', newSessionId: 'next' } } });
+    expect(selectSession).not.toHaveBeenCalled();
+    act(() => host!.querySelector('button')!.click());
+    expect(selectSession).toHaveBeenCalledWith('next', session.cwd);
+  });
+
+  it('重连补发同一结果不重开已关闭的提示，补发新的交接结果时重新显示', () => {
+    const failed = (error: string) => render({ ...base, view: { ...view, handoff: { state: 'failed', error } } });
+    failed('投递失败');
+    act(() => host!.querySelector('button')!.click());
+    failed('投递失败');
+    expect(host!.querySelector('.is-handoff')).toBeNull();
+    failed('整理账号不可用');
+    expect(host!.textContent).toContain('整理账号不可用');
+  });
+
+  it('停止提示条的设置只保存偏好，不发起交接', async () => {
+    const stop: StopInfo = { kind: 'rate_limit', reason: 'limit', state: 'waiting', attempts: 0, at: 1, account: 'a' };
+    render({ ...base, view: { ...view, stop } });
+    await flush();
+    act(() => latestApi!.stopHandoff!.onOpen());
+    await flush();
+    const save = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '保存')!;
+    expect(hint()).toBeUndefined();
+    await act(async () => save.click());
+    expect(fetch).toHaveBeenCalledWith('/api/handoff-prefs/a', expect.objectContaining({ method: 'PUT' }));
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/handoff'))).toBe(false);
+  });
+
+  it.each([
+    ['running', 0, '等待主会话到达安全点'],
+    ['waiting', 1, '等待 1 个子代理完成'],
+  ] as const)('侧栏其他会话状态点为 %s 时由服务端校验，不继承当前会话进度', async (dot, wrapping, message) => {
+    const flash = vi.fn();
+    const selectSession = vi.fn();
+    render({ ...base, flash, selectSession, view: { ...view, handoff: { state: 'wrapping', remaining: 2 } } });
+    const other = { ...session, id: 'other', dot };
+    act(() => latestApi!.rowAccountOf(other)!.onHandoff!(other));
+    await flush();
+    expect(submit().disabled).toBe(false);
+    expect(hint()).toContain('子代理全部完成');
+    expect(hint()).not.toContain('2 个子代理');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: '账号不可用' }, { status: 409 }));
+    await act(async () => submit().click());
+    expect(fetch).toHaveBeenCalledWith('/api/sessions/other/handoff', expect.objectContaining({ method: 'POST' }));
+    expect(document.querySelector('.cz-handoff__err')?.textContent).toContain('账号不可用');
+    expect(submit().disabled).toBe(false);
+    expect(flash).not.toHaveBeenCalled();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, wrapping }, { status: 202 }));
+    await act(async () => submit().click());
+    expect(flash).toHaveBeenCalledWith(`${message}，可在原会话查看进度或取消交接`);
+    expect(selectSession).not.toHaveBeenCalled();
+    expect(host!.textContent).toContain('等待 2 个子代理完成');
+  });
+});
+
 describe('侧栏按会话引擎解析账号', () => {
   const agy = sampleSession({ id: 'agy', engine: 'agy', account: 'shared' });
   const pool = sampleAccounts([{ id: 'shared', name: 'Agy Main' }, { id: 'other', name: 'Agy Backup' }]);
@@ -668,7 +1014,7 @@ describe('侧栏按会话引擎解析账号', () => {
     }
     expect(submit().disabled).toBe(false);
     await click('交给新会话');
-    if (mode === '默认') expect(urls()).toEqual([]);
+    expect(urls()).toEqual(mode === '默认' ? [] : ['/api/engines?account=other&engine=agy']);
     const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
     expect(JSON.parse(String(request?.[1]?.body)).target).toMatchObject({ engine: 'agy', account: 'other', model: mode === '默认' ? 'm' : 'alt' });
   });
@@ -720,6 +1066,8 @@ describe('绑定失效与显式重绑', () => {
     expect(selectedAccount(pool, 'old')).toBeUndefined();
     expect(selectedAccount(pool, 'absent')).toBeUndefined();
     expect(selectedAccount(pool, 'new', true)).toBeUndefined();
+    expect(selectedAccount({ ...pool, unknownLogin: new Set(['new']) }, 'new')).toBeUndefined();
+    expect(selectedAccount({ ...pool, list: [{ ...pool.list[0]!, loginExpiresAt: 1 }] }, 'new')).toBeUndefined();
     function Probe() {
       useEngineData('agy', null, '');
       return null;
@@ -747,9 +1095,11 @@ describe('绑定失效与显式重绑', () => {
     expect(button.disabled).toBe(false);
     const reads = () => fetcher.mock.calls.filter(([url]) => url.startsWith('/api/engines'));
     expect(reads()).toHaveLength(0);
+    await pickAccount('新账号');
+    expect(reads()).toHaveLength(0);
     openModelMenu('new');
     await flush();
-    expect(reads()).toHaveLength(1);
+    expect(reads().map(([url]) => url)).toEqual([`/api/engines?account=new&engine=${engine}`]);
     expect(button.disabled).toBe(false);
     await act(async () => button.click());
     expect(writes()).toHaveLength(1);
@@ -793,7 +1143,6 @@ describe('选择执行账号额度', () => {
       return { ...common(id), family: 'claude', name: id,
         quota: { status, value: { kind: 'kiro', info }, fetchedAt: 1, checkedAt: 1 } };
     }
-    // 直接传快照，避免 JSON 序列化把 NaN / Infinity 转成 null。
     const data = snapshot([
       kiro('negative', -1, 10), kiro('nan', NaN, 10), kiro('infinite', Infinity, 10),
       kiro('zero-limit', 0, 0), kiro('negative-limit', 0, -1), kiro('nan-limit', 1, NaN), kiro('infinite-limit', 1, Infinity),

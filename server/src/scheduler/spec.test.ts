@@ -85,12 +85,26 @@ describe('parsePayload', () => {
   it('agent：后端、会话策略、思考强度', () => {
     expect(parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new' }))
       .toMatchObject({ kind: 'agent', backend: 'claude', session: 'new', cwd: '/w' });
+    expect(parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new', effort: 'max' }))
+      .toMatchObject({ effort: 'max' });
     fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'nope', session: 'new' }), 'bad_spec');
     fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'maybe' }), 'bad_spec');
     fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new', effort: 'ultra' }), 'bad_spec');
     fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new', maxRunsPerDay: 0 }), 'bad_spec');
     fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new', readOnly: true }), 'bad_spec');
     expect(parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'codex', session: 'new', readOnly: true })).toMatchObject({ readOnly: true });
+    for (const effort of ['none', 'minimal', 'ultra', 'persistent'] as const) {
+      expect(parseSpec(specInput({
+        payload: { kind: 'agent', prompt: 'p', cwd: '/w', backend: 'codex', session: 'new', effort },
+      })).payload).toMatchObject({ backend: 'codex', effort });
+    }
+    fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'codex', session: 'new', effort: 'default' }), 'bad_spec');
+    fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'codex', session: 'new', effort: 'turbo' }), 'bad_spec');
+    for (const backend of ['claude', 'agy', 'codebuddy', 'dsh', 'pi', 'kirocli'] as const) {
+      for (const effort of ['none', 'minimal', 'ultra', 'persistent'] as const) {
+        fails(() => parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend, session: 'new', effort }), 'bad_spec');
+      }
+    }
     fails(() => parsePayload({ kind: 'other' }), 'bad_spec');
   });
 });

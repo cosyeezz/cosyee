@@ -1,6 +1,8 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef } from 'react';
 import { Icon } from '../icons/Icon';
-import { Button, Chip, IconButton, TextField } from '../kit';
+import { mailboxHost } from '../icons/serviceNames';
+import { ServiceIcon } from '../icons/ServiceIcon';
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconButton, Select, TextField } from '../kit';
 import { enterSelection, exitSelection, selectAllFiltered } from './mailSelection';
 import { CATEGORIES } from './MailRail';
 import { MailRow } from './MailRow';
@@ -49,73 +51,39 @@ export function MailList({ data, mobile }: { data: MailData; mobile?: boolean })
         </Button>
       </div>
       {mobile && (
-        <div className="cz-mail-mnav" aria-label="邮箱与分类筛选">
-          <div className="cz-mail-mrow" role="group" aria-label="邮箱与视图">
-            {accountRows.length > 1 && (
-              <Chip
-                size="sm"
-                selected={!acctFilter && view === 'inbox'}
-                onClick={() => { navigate('inbox'); pickAcct(''); }}
-              >
-                所有邮箱
-              </Chip>
-            )}
-            {accountRows.length > 1 && accountRows.map((a) => (
-              <Chip
-                key={a.id}
-                size="sm"
-                selected={acctFilter === a.id && view === 'inbox'}
-                onClick={() => { navigate('inbox'); pickAcct(a.id); }}
-              >
-                <i className="cz-mail-acct__dot" style={{ '--acct': a.color } as CSSProperties} />
-                <span>{a.name}</span>
-                {a.unread > 0 && <em>{a.unread}</em>}
-              </Chip>
-            ))}
-            <Chip size="sm" selected={view === 'digests'} onClick={() => navigate('digests')}>
-              <Icon name="wand" size={12} />整理
-            </Chip>
-            <Chip size="sm" selected={view === 'archived'} onClick={() => navigate('archived')}>
-              <Icon name="download" size={12} />归档{list.archivedCount > 0 ? ` ${list.archivedCount}` : ''}
-            </Chip>
-            <Chip size="sm" selected={view === 'accounts'} onClick={() => navigate('accounts')}>
-              <Icon name="mail" size={12} />管理邮箱
-            </Chip>
-          </div>
-          <div className="cz-mail-mrow" role="group" aria-label="邮件分类">
-            {CATEGORIES.map((c) => {
-              const count = list.counts[c.id] ?? 0;
-              return (
-                <Chip
-                  key={c.id}
-                  size="sm"
-                  selected={category === c.id && view === 'inbox'}
-                  onClick={() => { navigate('inbox'); pickCategory(c.id); }}
-                >
-                  {c.id !== 'all' && <i className={`vh-rail__cat vh-rail__cat--${c.id === 'subscription' ? 'sub' : c.id}`} />}
-                  <span>{c.name}</span>
-                  {count > 0 && <em>{count}</em>}
-                </Chip>
-              );
-            })}
-            {activeCat?.cleanable && (list.counts[activeCat.id] ?? 0) > 0 && (
-              <IconButton
-                size="sm"
-                title={`一键清理「${activeCat.name}」…`}
-                aria-label={`一键清理「${activeCat.name}」`}
-                onClick={() =>
-                  setBatchDialog({
-                    kind: 'category-clean',
-                    category: activeCat.id,
-                    categoryName: activeCat.name,
-                    accountId: acctFilter || undefined,
-                  })
-                }
-              >
-                <Icon name="trash" size={12} />
-              </IconButton>
-            )}
-          </div>
+        <div className="cz-mail-mnav" role="group" aria-label="邮箱与分类筛选">
+          <Select aria-label="选择邮箱" value={acctFilter || '__all__'}
+            onValueChange={id => { navigate('inbox'); pickAcct(id === '__all__' ? '' : id); }}
+            options={[{ value: '__all__', label: '所有邮箱' }, ...accountRows.map(a => ({
+              value: a.id, label: a.name + (a.unread ? ' · ' + a.unread : ''),
+            }))]}
+            renderOption={o => <span className="vh-mail-option">
+              <ServiceIcon host={mailboxHost(acctById.get(o.value)?.email)} fallback="mail" size={16} />
+              <bdi>{o.label}</bdi>
+            </span>} />
+          <Select aria-label="邮件分类" value={category}
+            onValueChange={id => { navigate('inbox'); pickCategory(id); }}
+            options={CATEGORIES.map(c => ({ value: c.id, label: c.name + ' · ' + (list.counts[c.id] ?? 0) }))} />
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <IconButton aria-label="邮箱操作"><Icon name="more" size={16} /></IconButton>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => navigate('digests')}><Icon name="wand" size={15} />整理</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => navigate('archived')}>
+                <Icon name="download" size={15} />归档 {list.archivedCount || ''}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => navigate('accounts')}><Icon name="mail" size={15} />管理邮箱</DropdownMenuItem>
+              {activeCat?.cleanable && (list.counts[activeCat.id] ?? 0) > 0 && (
+                <DropdownMenuItem onSelect={() => setBatchDialog({
+                  kind: 'category-clean', category: activeCat.id, categoryName: activeCat.name,
+                  accountId: acctFilter || undefined,
+                })}>
+                  <Icon name="trash" size={15} />一键清理「{activeCat.name}」…
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       )}
       {reauthAccounts.length > 0 && (

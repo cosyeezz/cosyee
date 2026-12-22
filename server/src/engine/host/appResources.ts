@@ -17,7 +17,7 @@ import type { AppToolContext } from './appTools.js';
 import { discoveryPrompt, searchTool } from '../../capabilities/bridge.js';
 
 export function agentScope(init: RunnerInit) {
-  return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.('delegate') ?? [] };
+  return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.() ?? [] };
 }
 
 export function denyList(c: AppToolContext, flags?: Record<string, unknown>) {
@@ -91,7 +91,7 @@ export function appResources(c: AppToolContext, r: ResourceRequest): LocalResour
     prompt: () => r.ephemeral ? '' : [joinPromptSegments(assembleMainPrompt({
       engine, planMode: (r.permissionMode ?? (c.config?.() ?? init.config).permissionMode) === 'plan',
       intentTools: allowed('confirm_intent') && allowed('record_decision'),
-      delegate: allowed('delegate') ? { enabled: enabledDelegateCoreAgents(init.disabledAgents?.('delegate')), template: guidanceTemplate() } : null,
+      delegate: allowed('delegate') ? { enabled: enabledDelegateCoreAgents(init.disabledAgents?.()), template: guidanceTemplate() } : null,
       global: readGlobalInjection('main'), caveman: init.cavemanLevel?.() ?? null,
       peer: init.peerPrompt?.() ?? '', report: reportPrompt(init.evolve?.enabled ?? true),
       cwd: init.cwd, configDir: init.account?.dir ?? undefined, pluginDir: pluginDir ?? undefined, skillOverrides: skills,

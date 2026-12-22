@@ -7,7 +7,7 @@ import type {
   QueueMode,
   RunStatus,
   SessionConfig,
-  SubagentMode,
+  Effort,
   WaitingDetail,
   CosyeeUserEvent,
 } from '@cosyee/shared';
@@ -23,6 +23,8 @@ export interface EngineModel {
   id: string;
   name: string;
   efforts?: string[];
+  /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
+  defaultEffort?: Effort | null;
 }
 
 export interface EngineCaps {
@@ -139,13 +141,12 @@ export interface MainEngine {
   readonly toolState?: import('@cosyee/shared').EngineToolSnapshot;
   readonly gateAlert?: string;
   liveApply(baseDeny: string[], profileId: string): Promise<void>;
-  runningSubagent(baseDeny?: readonly string[]): SubagentMode;
 
   // 观察
   snapshot(): { status: RunStatus; events: unknown[] };
-  /** 交接准入可显式读取活动轮的队列和后台计数，普通状态查询保持原语义。 */
+  /** 交接准入也需检查尚未进入等待态的排队消息与后台任务。 */
   waitingDetail(includeActive?: boolean): WaitingDetail | null;
-  /** 委派通知被交接暂留时，重新核对等待状态。 */
+  /** 委派通知被交接暂留时，主动复核已经收到 result 的等待轮。 */
   settleWaiting?(): void;
 
   // 能力可选（由 caps 声明，Manager 先查再调）

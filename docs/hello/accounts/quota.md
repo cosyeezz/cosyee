@@ -9,31 +9,54 @@ paths:
   - server/src/engine/agy/index.ts
   - server/src/usage.ts
   - server/src/accounts/quotaWindows.ts
+  - server/src/checkin/service.ts
+  - server/src/accounts/account-observation.ts
+  - server/src/accounts/account-collector.ts
+  - server/src/accounts/account-service.ts
+  - server/src/accounts/agy.ts
+  - server/src/accounts/codex.ts
+  - web/src/ui/composer/Composer.tsx
+  - web/src/ui/usage/UsageMeter.tsx
   - server/src/http.ts
   - shared/src/protocol.ts
 ---
 
 ## 概要
 
-- GET /api/usage?session=&account=&engine= 按 `engine` 优先、未传时按会话绑定分发（server/src/http.ts:3703、server/src/server.ts:1307）；前端 `MainApp.tsx` 的 `loadUsage` 在草稿态传当前草稿引擎与 `draftPick`，在已有会话态传会话引擎与会话账号，并随 `[selId, engine, usageAccount, accountVersion]` 联动刷新额度圆环。Agy 按账号缓存 UsageProvider，fetchAgyUsage 用临时 HOME 执行 agy usage --json，解析各 bucket 的 remaining_fraction 和 reset_time。结束先清理令牌，再重试清理目录（server/src/usage.ts:280、server/src/usage.ts:300）。Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长时，仍按 5 分钟兜底重试（server/src/engine/agy/index.ts:376、server/src/claude/manager.ts:5852）。
-- Pi 无额度查询接口。账号返回 `quota: null`，会话 usage 直接返回 null，表示未知。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（server/src/engine/pi/events.ts:94、server/src/accounts/pi.ts:341、server/src/server.ts:1269、server/src/engine/pi/index.ts:290）。
+- 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎和账号 ID 取未停用、已登录的 Claude 订阅、Codex ChatGPT 或 Agy 行。`snapshotUsageForMeter` 只接收 `quota.status === 'ok'`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
+- `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
+- Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。委派池进程就绪或委派结束时，`refreshFromLiveProc` 可从语言服务（LSP）补采。`AcpPool.refreshablePids` 只取该账号下已初始化、存活、未进入排空且身份和代次校验通过的进程，不代表全部占用。主会话和其它文本池不保证轮末即时刷新，另靠常规采集或按项刷新。
+- Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长且未达自动重试上限时，按 `RATE_LIMIT_FALLBACK_MS` 兜底等 5 分钟。
+- Pi 无额度查询接口。快照额度状态是 `unavailable`，兼容列表的 `quota` 与会话 usage 为 null，不表示已耗尽。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（server/src/engine/pi/events.ts:94、server/src/accounts/pi.ts:341、server/src/server.ts:1269、server/src/engine/pi/index.ts:290）。
 
-- `GET /api/accounts/quota[?refresh=1]`（http.ts accountRoutes）：返回 `{ [账号 id]: UsageInfo | null }`，让换号弹框、账户菜单用同一套窗口渲染各类账号额度。未登录 / 普通 API 账号 null。
+### 采集与时效
+
+- 启动和重新启用先限并发补本地身份，不靠打开管理页触发。`AccountCollector` 按键登记，默认并发 2，正常间隔 5 分钟，暂停会推迟采集，失败翻倍退避至 60 分钟。`POST /api/accounts/refresh` 只刷新一项。收到 `refreshed: false` 先应用回执中的观测，再提示未能刷新。同键共享请求，手动只能升级未出队项，不能绕过暂停、退避或资格检查。取消可先应答，底层请求真正退出才释放名额和采集租约。
+- 先核登记、原址、代次与登录。隐藏的本机默认只核身份，Pi、API Key 等只更新适用的本地观测。后台可跳过 3 分钟内的新鲜额度，手动不走此捷径。Claude 订阅、Agy、Codex 直读要防等待期间身份变化或更新的事件被旧请求覆盖。账本记录与当前观测分开，不能用旧账本反推当前可用。
+- `checkedAt` 是检查时间，`fetchedAt` 是有效样本时间。登录、资料各字段、额度、积分、测试与探测分开比较时间，同一通道同刻先到者保留。CodeBuddy 按模型自己的 `at` 合并。新检查带回旧缓存不能续时或清除失败。失败保留旧值和抓取时间，没有成功样本就没有数值。时效投影保留失败，成功样本满 15 分钟或积分组到期标 `expired`，未过期但窗口到点标 `resetPending`，不自行恢复到满额。短令牌到期不代替登录检查。
+- CodeBuddy 的模型额度和签到积分分开。`checkin` 按 `balanceGeneration` 核来源，无归属、旧代或迟到的余额不显示、不挡新代首次刷新。新代首次成功不继承旧代日期基线、分组或失败侧的积分包，同代失败保留旧值和时间。签到历史和开关不随余额清空。Claude 主代理关联源账号，不复制积分。
+- Kiro 只认当代原目录、同一代理周期里核实的凭据。确认值失去时效后当前状态是 `unknown`。只有代理就绪、仍已登录、非旧版配置核验有效时才可能展示 `lastCredential`，不从上一行、登录或余额补造。余额刷新后重验目标与采样时间，过期、到重置点或未更新的历史余额不能充作本次成功。同一凭据及分组核实后只校正邮箱不换代，真实重登换代。
+
+### 兼容查询
+
+- `GET /api/usage?session=&account=&engine=` 保留旧客户端的单账号查询，优先按 `engine`，未传时按会话绑定分发。Agy 直读仍可由 `fetchAgyUsage` 在临时 HOME 执行 `agy usage --json`，解析各 bucket 的 `remaining_fraction` 和 `reset_time`。取消也等进程退出，先清令牌再重试清理目录。Codex 和 Agy 的 `cached=1` 只读即时缓存，未命中也不补读凭据，不能据此发现尚未观测到的私下换号。
+- Codex 和 Agy 的 `directUsage` 发起前核实身份。返回或报错时先排除已取消、已换代或已有更新观测的请求，再复核原身份。确认失证时旧结果不入库，只作废该请求原有的即时缓存，不清等待期间合入的新值或其它账号的缓存。没有新观测就不写失败，也不推进检查或采样时间。身份仍有效但网络查询失败时保留旧值和原采样时间。
+- `GET /api/accounts/quota[?refresh=1]` 返回 Claude 族 `{ [账号 id]: UsageInfo | null }`，不是换号弹框和账户菜单的数据源。未登录 / 普通 API 账号 null。
 - 订阅账号：`deps.usage.get(refresh, null, id)` 的订阅额度。Kiro：一个「本月」窗口（`kiroUsage`，used / limit 取百分比，`resetsAt` 透传；limit ≤ 0 返回 null）。CodeBuddy 主代理账号：`codebuddyUsage` = 积分窗口（有今日切片取「今日」，否则取积分总量「积分」，与前端 `creditBriefWindow` 同口径）+ 未过期的按模型观测额度。
 - 所有账号经 `dropExpiredWindows` 去掉 `resetsAt ≤ now` 的窗口（已重置的旧百分比不可信）。
-- `refresh=1`：订阅账号强制刷新、Kiro 调 `balance()`、CodeBuddy `list({refresh})`；不带则 Kiro 用 `cachedBalance`。单个账号出错只让它返回 null。
+- `refresh=1` 请求刷新订阅与 Kiro 余额，CodeBuddy 走 `list({refresh})`。不带时 Kiro 优先用当前有效缓存。单个账号出错只让它返回 null。
 - 手动建议账号 `suggestAccountFromQuota`（stop 记录的 `suggest`）保留，换号弹框默认选中它；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
-- 前端：`api.accountsQuota`（`useSessionAccount.tsx` `loadQuota`）供会话换号、账户选择使用。
+- `suggestAccount` 在 `rate_limit` 停止时从可用目标和已有额度提出建议，用户选了[到点切换](handoff.md)才在执行时重选。观测变化不触发切号。
 
 ### 额度停止后压缩再继续
 
-- `Manager.executeQuotaCompact` 处理 `retry.compact` 和到点的 `executeResetCompact`。只接受等待额度重置的空闲会话，核对同一主引擎下的其它已登录账号及模型。先把 `state: 'compacting'` 和 `quotaCompact` 写入停止记录并等落盘，再临时换号。快照记切出、压缩、切回阶段，以及原账号、绑定形态、完整配置和目标。
+- `Manager.executeQuotaCompact` 处理 `retry.compact` 和到点的 `executeResetCompact`。只接受等待额度重置的空闲会话，核对同一主引擎下的其它已登录账号及模型。先把 `state: 'compacting'` 和 `quotaCompact` 写入停止记录并等落盘，再临时换号。快照记切出、压缩、切回阶段，以及原账号、绑定形态、完整配置和目标；cloneQuotaCompact/workspaces 清洗保留 Pi 动态 effort（none/minimal/自定义安全值）与 Codex 扩展档位，其他引擎仍保持原档位规则，重启恢复不丢原配置。
 - `startDirectCompact` 直接发 `/compact`，等待上限 10 分钟。只有回合正常完成并收到主线程压缩边界才算成功。切回后恢复停止记录，由 `executeRetry` 用原配置续跑，再放行暂存消息。原账号仍超限时生成新停止记录。
 - 失败、中断、取消或重启均尝试切回，回到 `waiting` 并显示 `error`。已到点而失败的动作等用户重新选择，避免每轮轮询重复借号。重启时先按实际绑定判断是否需要反向迁移，避免重复覆盖原生历史。
 
 ## 踩坑
 
-- 停用 / 未登录账号的额度判断不要在这里过滤，只做窗口过期裁剪；「选用」入口的拦截见 disable.md。
+- 管理行可保留上次有效值，不等于看板、建议和后台采集可以继续用该账号。停用规则见[停用](disable.md)。
 
 ## 关键变更
 

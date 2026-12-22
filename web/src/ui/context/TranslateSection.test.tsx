@@ -79,7 +79,6 @@ async function mount(initial: AuxiliaryModelsState = mkAuxState(), accounts = sa
   const sub: SubSource = {
     state: {
       config: DEFAULT_SUBAGENTS,
-      effective: 'delegate',
       accounts,
       routeFallbacks: {},
     },
@@ -271,7 +270,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
     function Harness({ identity, rows }: { identity?: string; rows: AccountRow[] }) {
       current = useDelegateModels(identity, rows, auth);
       return <TranslateSection sub={{
-        state: { config: DEFAULT_SUBAGENTS, accounts: sampleAccounts, effective: 'delegate', routeFallbacks: {} },
+        state: { config: DEFAULT_SUBAGENTS, accounts: sampleAccounts, routeFallbacks: {} },
         delegateModels: current.delegateModels, onLoadDelegateModels: current.loadDelegateModels,
       }} />;
     }
@@ -349,7 +348,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
 
   it('独立单路线：挂载和切换不读，展开同键合并，刷新失败保留，卸载后旧回调失效', async () => {
     const snapshot = vi.spyOn(api, 'accountSnapshot').mockRejectedValue(new Error('不应额外取账号'));
-    vi.spyOn(api, 'subagents').mockResolvedValue({ config: DEFAULT_SUBAGENTS, accounts: sampleAccounts, effective: 'delegate', routeFallbacks: {} });
+    vi.spyOn(api, 'subagents').mockResolvedValue({ config: DEFAULT_SUBAGENTS, accounts: sampleAccounts, routeFallbacks: {} });
     const load = vi.spyOn(api, 'delegateModels').mockResolvedValue(agyList);
     const cli = vi.spyOn(api, 'cliModels').mockResolvedValue({ models: [{ value: 'custom', displayName: 'Custom' }], at: 1 });
     let current!: ReturnType<typeof useRouteModelSources>;
@@ -406,7 +405,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
       families: { claude: family, agy: family, codex: family, dsh: family, pi: family,
         codebuddy: { ...family, localImport: { available: false, nickname: null, added: false } } },
     });
-    vi.spyOn(api, 'subagents').mockResolvedValue({ config: DEFAULT_SUBAGENTS, accounts: sampleAccounts, effective: 'delegate', routeFallbacks: {} });
+    vi.spyOn(api, 'subagents').mockResolvedValue({ config: DEFAULT_SUBAGENTS, accounts: sampleAccounts, routeFallbacks: {} });
     const load = vi.spyOn(api, 'delegateModels').mockResolvedValue(agyList);
     let current!: ReturnType<typeof useRouteModelSources>;
     function Harness() { current = useRouteModelSources(); return null; }

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountList, AccountLogin, AgyAccountList, CodexAccountList, PiAccountEntry, PiAccountList } from '@cosyee/shared';
-import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
+import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
+import { menuFetch } from './accountMenuFixture';
 import { AccountMenu } from './AccountMenu';
 import { PiCardBody } from './AccountCard';
 import { AddTargetSeg } from './AddTargetSeg';
@@ -258,7 +259,7 @@ describe('PiAccountDialog', () => {
     click(btnBy('取消登录'));
     click(btnBy('中断登录'));
     await act(async () => { vi.advanceTimersByTime(500); });
-    expect(calls.some((c) => c.url === '/api/pi-accounts/login/pl-1/cancel?accountDelta=1')).toBe(true);
+    expect(calls.some((c) => c.method === 'POST' && c.url === '/api/pi-accounts/login/pl-1/cancel?accountDelta=1')).toBe(true);
     expect(onClose).toHaveBeenCalled();
 
     act(() => root!.unmount());
@@ -274,8 +275,6 @@ describe('PiAccountDialog', () => {
     expect(dlg().querySelector('.cz-pi-provs, .cz-pi-fixed')).toBeTruthy();
   });
 });
-
-import { menuFetch } from './accountMenuFixture';
 
 describe('AccountMenu & AccountManager · Pi 分组', () => {
   beforeEach(() => {
@@ -302,7 +301,10 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
       'GET /api/codex-accounts': () => ({ body: codex }),
       'GET /api/pi-accounts': () => ({ body: pi }),
       'GET /api/usage?account=default': () => ({ body: null }),
-      'POST /api/pi-accounts/switch': () => ({ body: { ok: true } }),
+      'POST /api/pi-accounts/switch': body => {
+        for (const a of pi.list) a.active = a.id === (body as { id: string }).id;
+        return { body: { ok: true } };
+      },
     };
   });
 
@@ -327,6 +329,8 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     expect(work.querySelector<HTMLButtonElement>('.cz-am-eye')!.disabled).toBe(true);
     await rowAct(work, '切换');
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/pi-accounts/switch' && (c.body as { id: string }).id === 'p2')).toBe(true);
+    expect(await menuLabelsOf(managerRowOf('Pi', 'DeepSeek 工作')!)).not.toContain('切换');
+    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot', '/api/pi-accounts/switch']);
 
     const off = managerRowOf('Pi', '过期的')!;
     click([...off.querySelectorAll('.cz-am-problem button')].find((b) => b.textContent === '重新登录')!);

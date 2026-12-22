@@ -10,6 +10,15 @@ import { engineRpc } from '../kit/mcpBridge.js';
 import { TranscriptStore } from '../kit/transcript.js';
 import { createPiEngine, piCanonicalToolOrder, type PiEngine } from './index.js';
 
+const statusMock = vi.hoisted(() => ({
+  caps: {} as Record<string, { levels: string[]; defaultEffort?: string; effortDescriptions?: Record<string, string> }>,
+  ensure: vi.fn(async (_dir: string, _refresh?: boolean) => {}),
+}));
+vi.mock('../../accounts/pi-status.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../../accounts/pi-status.js')>();
+  return { ...orig, ensurePiCustomCapabilities: statusMock.ensure, readPiCapabilities: () => statusMock.caps };
+});
+
 const config = { model: 'test/one', effort: 'low' } as const;
 let cwd: string;
 let engine: PiEngine;
@@ -20,12 +29,14 @@ const stopped = vi.fn();
 const ended = vi.fn();
 const native = vi.fn();
 const context = vi.fn();
+const settings = vi.fn();
 
-function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[]) {
+function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[],
+  cfg: Parameters<typeof createPiEngine>[0]['config'] = config) {
   const signals = lifecycle = new EventEmitter();
   decisionStore = new DecisionStore(cwd);
   return createPiEngine({
-    sessionId: 'pi-test', cwd, config, isNew, decisionStore,
+    sessionId: 'pi-test', cwd, config: cfg, isNew, decisionStore,
     ...(deny ? { flagSettings: () => ({ permissions: { deny } }) } : {}),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
@@ -38,7 +49,7 @@ function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[]) 
         signals.emit('turnEnd');
       },
       onPrompts(items) { if (items[0]?.kind === 'plan') signals.emit('plan'); },
-      onStopped: stopped, onStatus: vi.fn(), onSettings: vi.fn(),
+      onStopped: stopped, onStatus: vi.fn(), onSettings: settings,
       onExit() { signals.emit('exit'); },
     },
   }, {
@@ -53,6 +64,7 @@ beforeEach(() => {
   cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-test-'));
   vi.stubEnv('COSYEE_HOME', cwd);
   events = [];
+  statusMock.caps = {};
   engine = make();
 });
 
@@ -102,7 +114,9 @@ it('启动、图片、隐藏提示、流式思考和工具、续接', async () =
   expect(read(file).find(r => r.uuid === 'first')).toBeDefined();
   await close();
   engine = make(false);
-  expect(await engine.caps.models()).toEqual([{ id: 'test/one', name: 'one' }]);
+  expect(await engine.caps.models()).toEqual([
+    { id: 'test/one', name: 'one' }, { id: 'test/two', name: 'two' }, { id: 'test/plain', name: 'plain' },
+  ]);
   expect(native.mock.calls[1]).toEqual(native.mock.calls[0]);
 });
 
@@ -118,8 +132,174 @@ it('运行中换模型、仅变化时设置思考档、插话与排队', async (
   engine.send('now', high, 'c', 'next');
   await idle();
   expect(read().filter(r => r.type).map(r => r.type)).toEqual([
-    'get_state', 'prompt', 'set_model', 'set_thinking_level', 'steer', 'prompt',
+    'get_state', 'get_available_thinking_levels', 'prompt', 'set_model', 'get_available_thinking_levels',
+    'set_thinking_level', 'get_state', 'get_available_thinking_levels', 'set_thinking_level', 'get_state',
+    'get_available_thinking_levels', 'steer', 'get_available_thinking_levels', 'prompt',
   ]);
+});
+
+it('配置模型与强度后回读实际值并上报；不支持的档位报错且不假成功', async () => {
+  await engine.initInfo();
+  settings.mockClear();
+  await engine['configure']({ ...config, effort: 'high' });
+  expect(settings).toHaveBeenLastCalledWith({ model: 'test/one', effort: 'high' });
+  settings.mockClear();
+  await expect(engine['configure']({ ...config, effort: 'xhigh' })).rejects.toThrow('不支持');
+  expect(settings).not.toHaveBeenCalled();
+
+  settings.mockClear();
+  await engine['configure']({ ...config, model: 'test/two', effort: 'xhigh' });
+  expect(settings).toHaveBeenLastCalledWith({ model: 'test/two', effort: 'xhigh' });
+  expect(read().filter(r => r.type).slice(-4).map(r => r.type)).toEqual([
+    'set_model', 'get_available_thinking_levels', 'set_thinking_level', 'get_state',
+  ]);
+});
+
+it('回读发现 Pi 未采用指定档位时报错', async () => {
+  await close();
+  engine = make(true, { FAKE_PI_IGNORE_LEVEL: '1' });
+  await engine.initInfo();
+  statusMock.caps = {};
+  settings.mockClear();
+  await expect(engine['configure']({ ...config, effort: 'high' })).rejects.toThrow('没有采用指定思考档位');
+  expect(settings).not.toHaveBeenCalled();
+});
+
+it('能力刷新后已有会话在下次配置时重读能力，不重启进程', async () => {
+  await engine.initInfo();
+  settings.mockClear();
+  statusMock.caps = { one: { levels: ['off', 'low'] } };
+  await expect(engine['configure']({ ...config, effort: 'high' })).rejects.toThrow('不支持');
+  statusMock.caps = { one: { levels: ['off', 'high'] } };
+  await engine['configure']({ ...config, effort: 'high' });
+  expect(settings).toHaveBeenLastCalledWith({ model: 'test/one', effort: 'high' });
+  expect(native).toHaveBeenCalledTimes(1);
+});
+
+it('恢复时会校验配置强度，非推理模型仅 off 无强度选项', async () => {
+  await close();
+  engine = make(false, { FAKE_PI_MODELS: JSON.stringify([
+    { provider: 'test', id: 'plain', name: 'plain', reasoning: false, contextWindow: 32000 },
+  ]) });
+  const plain = { ...config, model: 'test/plain' };
+  await engine.initInfo();
+  statusMock.caps = { plain: { levels: [] } };
+  await expect(engine['configure'](plain)).rejects.toThrow('不支持');
+  settings.mockClear();
+  await engine['configure']({ ...plain, effort: 'none' });
+  expect(settings).toHaveBeenLastCalledWith({ model: 'test/plain', effort: 'none' });
+});
+
+it('恢复会话时按持久化配置回读并应用思考档位', async () => {
+  await engine.initInfo();
+  await close();
+  engine = make(false, undefined, undefined, { model: 'test/one', effort: 'high' });
+  await engine.initInfo();
+  settings.mockClear();
+  await engine['configure'](engine.config);
+  expect(settings).toHaveBeenLastCalledWith({ model: 'test/one', effort: 'high' });
+  expect(read().filter(r => r.type).map(r => r.type).slice(-3)).toEqual([
+    'get_available_thinking_levels', 'set_thinking_level', 'get_state',
+  ]);
+});
+
+it('启动 Pi 进程前确保账号自定义能力', async () => {
+  await engine.initInfo();
+  expect(statusMock.ensure).toHaveBeenCalledWith(path.join(cwd, 'agent'));
+});
+
+function writeCustomModel(thinkingLevelMap: Record<string, string | null>) {
+  const dir = path.join(cwd, 'agent');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'models.json'), JSON.stringify({
+    providers: {
+      'cosyee-custom': {
+        name: 'custom', api: 'openai-completions', baseUrl: 'https://example.test/v1',
+        models: [{ id: 'm1', name: 'M1', reasoning: true, contextWindow: 10000, input: ['text'], thinkingLevelMap }],
+      },
+    },
+  }));
+}
+
+const customConfig = { model: 'cosyee-custom/m1', effort: 'low' } as const;
+
+it('空闲发送发现 models.json 新增档位时安全重载并实际生效，不重启进程', async () => {
+  writeCustomModel({ off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high'] } };
+  await engine.initInfo();
+  await engine['configure'](customConfig);
+  expect(settings).toHaveBeenLastCalledWith({ model: 'cosyee-custom/m1', effort: 'low' });
+
+  writeCustomModel({
+    off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, turbo: 'turbo',
+  });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high', 'turbo'] } };
+  const nativeBefore = native.mock.calls.length;
+  const rpcBefore = read().length;
+  settings.mockClear();
+  await engine['configure']({ ...customConfig, effort: 'turbo' as any });
+  expect(settings).toHaveBeenLastCalledWith({ model: 'cosyee-custom/m1', effort: 'turbo' });
+  expect(native.mock.calls.length).toBe(nativeBefore);
+  const commands = read().slice(rpcBefore).map(r => r.type === 'prompt' ? `prompt:${r.message}` : r.type);
+  expect(commands).toEqual(expect.arrayContaining([
+    'get_commands', 'prompt:/cosyee-reload-models', 'set_model', 'get_state',
+  ]));
+});
+
+it('在途回合中模型配置变化不中断也不重载，空闲下次发送才生效', async () => {
+  writeCustomModel({ off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high'] } };
+  await engine.initInfo();
+  await engine['configure'](customConfig);
+  const ready = once(lifecycle, 'init');
+  engine.send('hold', customConfig);
+  await ready;
+  expect(engine.status).toBe('running');
+
+  writeCustomModel({
+    off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, turbo: 'turbo',
+  });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high', 'turbo'] } };
+  const nativeBefore = native.mock.calls.length;
+  const rpcBefore = read().length;
+  await expect(engine['configure']({ ...customConfig, effort: 'turbo' as any }))
+    .rejects.toThrow('无法安全重载模型');
+  const during = read().slice(rpcBefore);
+  expect(during.some(r => r.type === 'get_commands'
+    || (r.type === 'prompt' && typeof r.message === 'string' && r.message.startsWith('/cosyee-reload')))).toBe(false);
+  expect(native.mock.calls.length).toBe(nativeBefore);
+  expect(engine.status).toBe('running');
+  engine.interrupt();
+  await idle();
+
+  settings.mockClear();
+  await engine['configure']({ ...customConfig, effort: 'turbo' as any });
+  expect(settings).toHaveBeenLastCalledWith({ model: 'cosyee-custom/m1', effort: 'turbo' });
+});
+
+it('无法安全重载模型时明确提示需要重新打开会话', async () => {
+  await close();
+  writeCustomModel({ off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high'] } };
+  engine = make(true, { FAKE_PI_NO_RELOAD_COMMAND: '1' });
+  await engine.initInfo();
+  await engine['configure'](customConfig);
+  writeCustomModel({
+    off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, turbo: 'turbo',
+  });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high', 'turbo'] } };
+  await expect(engine['configure']({ ...customConfig, effort: 'turbo' as any }))
+    .rejects.toThrow('重新打开会话');
+});
+
+it('模型配置重载失败时明确提示需要重新打开会话', async () => {
+  writeCustomModel({ off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null });
+  statusMock.caps = { m1: { levels: ['off', 'low', 'high', 'turbo'] } };
+  await engine.initInfo();
+  await engine['configure'](customConfig);
+  fs.writeFileSync(path.join(cwd, 'agent', 'models.json'), '{broken');
+  await expect(engine['configure']({ ...customConfig, effort: 'turbo' as any }))
+    .rejects.toThrow('重新打开会话');
 });
 
 it('打断走 abort', async () => {

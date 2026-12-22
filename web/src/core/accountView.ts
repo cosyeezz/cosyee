@@ -1,3 +1,4 @@
+import { DEFAULT_DELEGATE_MAX_RUNS } from '@cosyee/shared';
 import type {
   AccountFamilyStates, AccountList, AccountQuota, AccountRow, AccountSnapshot, AgyAccountList,
   CodeBuddyAccountList, CodexAccountList, DshAccountList, PiAccountList,
@@ -20,7 +21,9 @@ function familyState({ installed, duplicates }: AccountFamilyStates['agy']) {
 // delegateDefaults 只是用户偏好，不能用它覆盖生效值。
 function common(row: AccountRow) {
   const { id, label, plan, active, delegateDefault, disabled, showInQuota, maxRuns } = row;
-  return { id, label, plan, active, delegateDefault, disabled, showInQuota, maxRuns };
+  // 快照记录生效上限，旧账号列表只用非默认值表示单账号覆盖。
+  return { id, label, plan, active, delegateDefault, disabled, showInQuota,
+    maxRuns: maxRuns === DEFAULT_DELEGATE_MAX_RUNS ? undefined : maxRuns };
 }
 
 function engine(row: AccountRow) {

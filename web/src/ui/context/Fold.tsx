@@ -91,11 +91,13 @@ export function Chevron({ open, size = 14 }: { open: boolean; size?: number }) {
 }
 
 export function Fold({
-  title, icon, tone, dot, count, empty = '无', extra, meter, action, open, onToggle, className, children,
+  title, icon, iconSize = 14, tone, dot, count, empty = '无', extra, meter, action, open, onToggle, className, children,
 }: {
   title: string;
   /** 行首图标（放在圆角中性色块里） */
   icon?: IconName;
+  /** 行首图标尺寸 */
+  iconSize?: number;
   /** 右侧状态胶囊的语气，默认 on；dot 为真时默认 due */
   tone?: FoldTone;
   /** 有需要处理的事（如自我优化有对象达到阈值）：胶囊里的点换成强调色并缓慢呼吸 */
@@ -162,7 +164,7 @@ export function Fold({
     <>
       {icon && (
         <span className="cz-ctx__fold-ico" aria-hidden="true">
-          <Icon name={icon} size={14} />
+          <Icon name={icon} size={iconSize} />
         </span>
       )}
       <span className="cz-ctx__fold-label">

@@ -9,7 +9,6 @@ type Backend = 'claude' | 'pi';
 type Pinned = { backend: Backend; step: TextRouteStep; account: string; generation: number };
 // A legacy factory may lack account evidence. Generation then fails before run().
 export interface KeywordRunner extends TranslateRunner {
-  readonly accountFamily?: string;
   readonly accountGeneration?: number;
   accountCurrent?(): boolean;
 }

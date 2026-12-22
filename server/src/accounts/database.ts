@@ -1,0 +1,865 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  ACCOUNT_FAMILIES, familyForGroup, isAccountFamily, isDelegateAccountGroup,
+  type AccountFamily, type ApiModelMap, type DelegateAccountGroup,
+} from '@cosyee/shared';
+import type { PiStoredAccount, StoredAccount } from '../workspaces.js';
+import type { ApiGroupMaps } from './api-config.js';
+import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
+import {
+  accountId, apiProjection, check, directory, directoryKey, emptyFields, groupTag, hash,
+  listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
+  type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
+} from './account-migration.js';
+export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
+
+export interface AccountDatabaseOptions {
+  file: string;
+  legacy?: AccountLegacy;
+  /** state 已记录切库后必须置 true；即使数据库、旁标和备份同时丢失也不得重建。 */
+  requireMigrated?: boolean;
+  expectedMigrationId?: string;
+}
+export interface AccountKey { family: AccountFamily; id: string }
+export interface DisplayGroup extends AccountKey { name: string; position: number }
+/** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
+export interface AccountRecord extends AccountKey {
+  dir: string | null;
+  label: string;
+  createdAt: number;
+  position: number;
+  generation: number;
+  removedAt: number | null;
+  identityHash?: string;
+  source?: StoredAccount['source'];
+  provider?: string;
+  authType?: PiStoredAccount['authType'];
+  baseUrl?: string;
+  hiddenIdentity?: string;
+  disabled: boolean;
+  maxRuns?: number;
+  shown: boolean;
+  displayGroup?: string;
+  api?: AccountApi;
+  observation?: AccountObservation;
+}
+export interface AccountSnapshot {
+  revision: number;
+  accounts: AccountRecord[];
+  active: Record<AccountFamily, string | null>;
+  delegateDefaults: AccountFields['delegateDefaultAccounts'];
+  displayGroups: DisplayGroup[];
+  groups: ApiGroupMaps;
+  quotaPanelAccounts?: string[];
+}
+export interface AccountPatch {
+  label?: string;
+  position?: number;
+  identityHash?: string | null;
+  /** 仅 CodeBuddy。重登时若 identityHash 不变，需在同批显式 invalidate 一次。 */
+  source?: StoredAccount['source'];
+  /** 仅 Pi。认证展示字段不额外递增代次；baseUrl 只接受 HTTP(S) origin，null 清除。 */
+  authType?: PiStoredAccount['authType'];
+  baseUrl?: string | null;
+  disabled?: boolean;
+  maxRuns?: number | null;
+  displayGroup?: string | null;
+}
+export type AccountChange =
+  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi }
+  | { op: 'patch'; key: AccountKey; patch: AccountPatch }
+  | { op: 'remove'; key: AccountKey; at: number }
+  /** 仅供外部目录清理成功后调用。 */
+  | { op: 'purge'; key: AccountKey; generation: number }
+  /** identityHash 仅在解除隐藏时登记；已可见的本机换号用 patch。 */
+  | { op: 'hideLocal'; family: 'claude' | 'codex'; identity: string | null; identityHash?: string }
+  | { op: 'active'; family: AccountFamily; id: string | null }
+  | { op: 'delegate'; group: DelegateAccountGroup; id: string | null }
+  | { op: 'displayGroup'; value: DisplayGroup }
+  | { op: 'deleteGroup'; family: AccountFamily; id: string }
+  | { op: 'shown'; key: AccountKey; shown: boolean; allKeys?: readonly string[] }
+  | { op: 'api'; key: AccountKey; config: AccountApi | null }
+  /** 仅供余额查询复核原代次、凭据和分组绑定后校正展示邮箱；重登仍走 api / invalidate。 */
+  | { op: 'kiroEmail'; key: AccountKey; generation: number; email: string }
+  | { op: 'groupModels'; tag: string; models: ApiModelMap | null }
+  | { op: 'invalidate'; key: AccountKey }
+  /** 仅在运行态投影确有变化时提交，不代表新观测或身份失效。 */
+  | { op: 'invalidateProjection'; key: AccountKey; generation: number; families?: never }
+  | { op: 'invalidateProjection'; families: readonly AccountFamily[]; key?: never; generation?: never }
+  | { op: 'observe'; key: AccountKey; generation: number; value: ObservationSample };
+export interface AccountCommit {
+  revision: number;
+  keys: AccountKey[];
+  projectionKeys?: AccountKey[];
+  projectionFamilies?: AccountFamily[];
+  active: AccountFamily[];
+  delegates: DelegateAccountGroup[];
+  tags: string[];
+  displayGroups: AccountKey[];
+  panelInitialized: boolean;
+}
+
+// 只为候选查询补索引；来源保护与查重共用一个索引，前者必须包含墓碑。
+const LOOKUP_INDEXES = {
+  account_codebuddy_ref: "(codebuddy_id) WHERE family='claude' AND codebuddy_id IS NOT NULL",
+  account_api_origin: "(api_origin,position,id) WHERE family='claude' AND kind='api' AND removed IS NULL AND api_origin IS NOT NULL",
+  account_api_official: "(family,kind,position,id) WHERE family='claude' AND kind='api' AND removed IS NULL AND api_origin IS NULL",
+  account_claude_kind: "(family,kind,position,id) WHERE family='claude' AND removed IS NULL AND (kind IS NULL OR kind='kiro')",
+};
+const lookupIndexSql = Object.entries(LOOKUP_INDEXES).map(([name, columns]) => ({
+  name, sql: `CREATE INDEX ${name} ON accounts${columns};`,
+}));
+
+// models 只存 normalizeModelMap 重建的有界映射；不接受任意配置、响应或 state JSON。
+const SCHEMA = `
+  CREATE TABLE metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), migration TEXT NOT NULL, backup_digest TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>=1), panel INTEGER NOT NULL DEFAULT 0) STRICT;
+  CREATE TABLE reserved_ids (family TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(family,id)) STRICT;
+  CREATE TABLE display_groups (family TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, position INTEGER NOT NULL,
+    PRIMARY KEY(family,id)) STRICT;
+  CREATE TABLE accounts (
+    family TEXT NOT NULL, id TEXT NOT NULL, dir TEXT, dir_key TEXT, label TEXT NOT NULL, created INTEGER NOT NULL,
+    position INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, removed INTEGER, identity_hash TEXT,
+    source TEXT, provider TEXT, auth_type TEXT, origin TEXT, hidden TEXT, disabled INTEGER NOT NULL DEFAULT 0,
+    max_runs INTEGER, display_group TEXT,
+    kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
+    api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
+    effective_tag TEXT GENERATED ALWAYS AS (COALESCE(tag, CASE kind WHEN 'kiro' THEN 'kiro' WHEN 'codebuddy' THEN 'wb' END)) VIRTUAL,
+    FOREIGN KEY(family,display_group) REFERENCES display_groups(family,id),
+    PRIMARY KEY(family,id), CHECK(id='default' OR dir IS NOT NULL)
+  ) STRICT;
+  CREATE UNIQUE INDEX account_dirs ON accounts(dir_key);
+  CREATE INDEX account_identity ON accounts(family,identity_hash) WHERE removed IS NULL;
+  CREATE INDEX account_order ON accounts(family,position,id) WHERE removed IS NULL;
+  CREATE INDEX account_tag ON accounts(effective_tag) WHERE removed IS NULL;
+  CREATE INDEX account_display ON accounts(family,display_group);
+  ${lookupIndexSql.map(index => index.sql).join('\n  ')}
+  CREATE TABLE active (family TEXT PRIMARY KEY, id TEXT NOT NULL, FOREIGN KEY(family,id) REFERENCES accounts) STRICT;
+  CREATE TABLE delegates (name TEXT PRIMARY KEY, family TEXT NOT NULL, id TEXT NOT NULL,
+    FOREIGN KEY(family,id) REFERENCES accounts) STRICT;
+  -- 旧面板允许留有已移除账号的 key，不因迁移丢失；首次设置时区分显式空与全部显示。
+  CREATE TABLE panel (key TEXT PRIMARY KEY) STRICT;
+  CREATE TABLE group_models (tag TEXT PRIMARY KEY, models TEXT NOT NULL CHECK(json_valid(models))) STRICT;
+  -- 每键仅当前观测，唯一写入口为 mergeObservation 的白名单投影。
+  CREATE TABLE observations (family TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL CHECK(json_valid(value)),
+    PRIMARY KEY(family,id), FOREIGN KEY(family,id) REFERENCES accounts ON DELETE CASCADE) STRICT;
+`;
+const SELECT_ACCOUNT = `SELECT a.*, o.value AS observation,
+  ((SELECT panel FROM metadata)=0 OR EXISTS(SELECT 1 FROM panel WHERE key=a.family||':'||a.id)) AS shown
+  FROM accounts a LEFT JOIN observations o USING(family,id)`;
+type Row = Record<string, string | number | null>;
+class Affected {
+  keys = new Map<string, AccountKey>();
+  projectionKeys?: Map<string, AccountKey>;
+  projectionFamilies?: Set<AccountFamily>;
+  active = new Set<AccountFamily>();
+  delegates = new Set<DelegateAccountGroup>();
+  tags = new Set<string>();
+  displayGroups = new Map<string, AccountKey>();
+  group(family: AccountFamily, id: string) { this.displayGroups.set(`${family}:${id}`, { family, id }); }
+  panelInitialized = false;
+  touch(key: AccountKey) { this.keys.set(keyOf(key), { family: key.family, id: key.id }); }
+  event(revision: number): AccountCommit | null {
+    if (!(this.keys.size || this.projectionKeys?.size || this.projectionFamilies?.size || this.active.size ||
+      this.delegates.size || this.tags.size || this.displayGroups.size || this.panelInitialized)) return null;
+    const event: AccountCommit = { revision, keys: [...this.keys.values()], active: [...this.active], delegates: [...this.delegates],
+      tags: [...this.tags], displayGroups: [...this.displayGroups.values()], panelInitialized: this.panelInitialized };
+    if (this.projectionKeys?.size) event.projectionKeys = [...this.projectionKeys.values()];
+    if (this.projectionFamilies?.size) event.projectionFamilies = [...this.projectionFamilies];
+    return event;
+  }
+}
+const keyOf = (key: AccountKey) => `${key.family}:${key.id}`;
+function keyFrom(r: Row): AccountKey { return { family: r.family as AccountFamily, id: r.id as string }; }
+function validKey(key: AccountKey): AccountKey {
+  check(isAccountFamily(key.family));
+  return { family: key.family, id: accountId(key.id) };
+}
+function bool(value: unknown) { check(typeof value === 'boolean'); return Number(value); }
+function groupId(id: string) { check(/^[a-zA-Z0-9_-]+$/.test(text(id, 64))); return id; }
+function decodeMap(value: string | number | null) { return modelMap(JSON.parse(value as string)); }
+function rowAccount(r: Row): AccountRecord {
+  const a: AccountRecord = {
+    ...keyFrom(r), dir: r.dir as string | null, label: r.label as string, createdAt: Number(r.created),
+    generation: Number(r.generation), position: Number(r.position), removedAt: r.removed as number | null,
+    disabled: !!r.disabled, shown: !!r.shown,
+  };
+  if (r.identity_hash !== null) a.identityHash = r.identity_hash as string;
+  if (r.source !== null) a.source = r.source as StoredAccount['source'];
+  if (r.provider !== null) a.provider = r.provider as string;
+  if (r.auth_type !== null) a.authType = r.auth_type as PiStoredAccount['authType'];
+  if (r.origin !== null) a.baseUrl = r.origin as string;
+  if (r.max_runs !== null) a.maxRuns = Number(r.max_runs);
+  if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
+  if (r.display_group !== null) a.displayGroup = r.display_group as string;
+  if (r.kind !== null) {
+    a.api = { kind: r.kind as AccountApi['kind'] };
+    if (r.api_auth !== null) a.api.authType = r.api_auth as AccountApi['authType'];
+    if (r.api_origin !== null) a.api.origin = String(r.api_origin);
+    if (r.kiro_method !== null) a.api.kiroMethod = r.kiro_method as AccountApi['kiroMethod'];
+    if (r.kiro_email !== null) a.api.kiroEmail = String(r.kiro_email);
+    if (r.codebuddy_id !== null) a.api.codebuddyAccountId = String(r.codebuddy_id);
+    if (r.tag !== null) a.api.tag = r.tag as string;
+    if (r.models !== null) a.api.models = decodeMap(r.models);
+    if (r.custom !== null) a.api.modelsCustom = !!r.custom;
+  }
+  if (r.observation !== null) a.observation = JSON.parse(String(r.observation)) as AccountObservation;
+  return a;
+}
+
+/** 纯函数，便于一次快照同时构建旧内存字段和其它本地视图。 */
+export function accountFields(snapshot: AccountSnapshot): AccountFields {
+  const fields = emptyFields();
+  fields.delegateDefaultAccounts = { ...snapshot.delegateDefaults };
+  if (snapshot.quotaPanelAccounts) fields.quotaPanelAccounts = [...snapshot.quotaPanelAccounts];
+  for (const family of ACCOUNT_FAMILIES) fields[listField[family]].active = snapshot.active[family];
+  for (const a of snapshot.accounts) {
+    if (a.removedAt !== null) continue;
+    if (a.disabled) (fields.disabledAccounts[a.family] ??= []).push(a.id);
+    if (a.maxRuns !== undefined) (fields.accountMaxRuns ??= {})[keyOf(a)] = a.maxRuns;
+    if (a.hiddenIdentity && (a.family === 'claude' || a.family === 'codex')) {
+      (fields.hiddenLocalAccounts ??= {})[a.family] = a.hiddenIdentity;
+    }
+    if (a.id !== 'default') (fields[listField[a.family]].list as StoredAccount[]).push(stored(a.family, a));
+  }
+  for (const ids of Object.values(fields.disabledAccounts)) ids.sort();
+  return fields;
+}
+function rollbackOf(snapshot: AccountSnapshot): AccountRollback {
+  const api: AccountRollback['api'] = [];
+  for (const a of snapshot.accounts) if (a.api && a.removedAt === null) api.push({ id: a.id, config: a.api });
+  return { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups };
+}
+
+// 同一实例两次提交之间的导出共享标志，不持有连接，也不追踪其他实例或进程的写入。
+type RollbackBatch = { current: boolean };
+const rollbackExports = new WeakMap<AccountRollback, { json: string; batch: RollbackBatch }>();
+const rollbackError = '账号回退校验失败';
+
+// 按已知 v1 JSON 树核对；不序列化候选，避免忽略额外字段或调用其 getter / toJSON。
+function sameRollbackJson(value: unknown, expected: unknown): boolean {
+  if (expected === null || typeof expected !== 'object') return value === expected;
+  if (!value || typeof value !== 'object' || Array.isArray(value) !== Array.isArray(expected)) return false;
+  if (Object.getPrototypeOf(value) !== Object.getPrototypeOf(expected) ||
+      Reflect.ownKeys(value).length !== Reflect.ownKeys(expected).length) return false;
+  if (Array.isArray(expected) && (!Array.isArray(value) || value.length !== expected.length)) return false;
+  return Object.entries(expected).every(([key, item]) => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    return !!field?.enumerable && 'value' in field && sameRollbackJson(field.value, item);
+  });
+}
+
+/** 低层仅兼容未改动的原始内存导出。离线回退须在停写后使用 prepareRollback。 */
+export function mergeAccountRollback<T extends object>(current: T, rollback: AccountRollback): T & AccountFields {
+  try {
+    const original = rollbackExports.get(rollback);
+    check(original?.batch.current);
+    const verified: AccountRollback = JSON.parse(original.json);
+    check(sameRollbackJson(rollback, verified));
+    check(verified.version === 1 && verified.migrationId && /^[0-9a-f-]{36}$/.test(verified.migrationId));
+    const previous = rollbackBindings(current, verified.migrationId);
+    const fields = projectFields(verified.fields);
+    const accounts = { ...previous, ...fields.accounts };
+    const next = { ...current, ...fields, accounts };
+    for (const key of ['accountMaxRuns', 'quotaPanelAccounts', 'hiddenLocalAccounts'] as const) {
+      if (fields[key] === undefined) delete next[key];
+    }
+    return next;
+  } catch { throw new Error(rollbackError); }
+}
+
+// O_EXCL 防止重复初始化或覆盖上次失败留下的证据。只写白名单数据，绝不复制原始文件。
+function exclusive(file: string, data: string) {
+  const fd = fs.openSync(file, 'wx', 0o600);
+  try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function digest(data: string | Buffer) { return createHash('sha256').update(data).digest('hex'); }
+function present(file: string) { return !!fs.lstatSync(file, { throwIfNoEntry: false }); }
+
+export class AccountDatabase {
+  private readonly db: DatabaseSync;
+  private closed = false;
+  private rollbackBatch?: RollbackBatch;
+  private readonly listeners = new Set<(event: AccountCommit) => void>();
+  readonly migrationId: string;
+
+  constructor({ file, legacy, requireMigrated, expectedMigrationId }: AccountDatabaseOptions) {
+    let db: DatabaseSync | undefined;
+    try {
+      const memory = file === ':memory:';
+      check(memory || path.isAbsolute(file));
+      const sqlite = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+      check(typeof sqlite?.DatabaseSync === 'function');
+      const backup = `${file}.legacy-v1.json`;
+      const marker = `${file}.migrated`;
+      const existing = !memory && present(file);
+      let seed: AccountRollback | undefined;
+      let backupDigest: string;
+      if (existing) {
+        check(fs.lstatSync(file).isFile() && fs.statSync(file).size > 0 && fs.lstatSync(marker).isFile());
+        const mark = JSON.parse(fs.readFileSync(marker, 'utf8'));
+        check(mark.version === 1 && typeof mark.migration === 'string' && /^[0-9a-f-]{36}$/.test(mark.migration));
+        this.migrationId = mark.migration;
+        check(expectedMigrationId === undefined || expectedMigrationId === this.migrationId);
+        check(fs.lstatSync(backup).isFile());
+        // 摘要与事务内已校验的首次导入内容绑定，绝不用当前账号列表代替备份比对。
+        backupDigest = digest(fs.readFileSync(backup));
+      } else {
+        check(!requireMigrated && expectedMigrationId === undefined && (memory || (legacy && !present(backup) && !present(marker) && !present(`${file}-wal`) && !present(`${file}-shm`))));
+        this.migrationId = randomUUID();
+        seed = legacy ? prepareLegacy(legacy) : { version: 1, fields: emptyFields(), groups: {}, api: [] };
+        const payload = JSON.stringify({ ...seed, migrationId: this.migrationId });
+        backupDigest = digest(payload);
+        if (!memory) {
+          // 首次落盘前确认运行时能实际打开 SQLite；失败不能留下阻止重试的目录、备份或空库。
+          const probe = new sqlite.DatabaseSync(':memory:');
+          try { probe.exec('SELECT 1'); } finally { probe.close(); }
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          exclusive(backup, payload);
+          fs.closeSync(fs.openSync(file, 'wx', 0o600));
+        }
+      }
+      this.db = db = new sqlite.DatabaseSync(file);
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL');
+      if (seed) db.exec('PRAGMA journal_mode=WAL');
+      else check(this.one('PRAGMA journal_mode')?.journal_mode === 'wal');
+      check(this.one('PRAGMA foreign_keys')?.foreign_keys === 1);
+      if (seed) {
+        const dirs = legacy?.defaultDirs ?? {};
+        this.transaction(true, () => this.importLegacy(seed, dirs, backupDigest));
+        if (!memory) exclusive(marker, JSON.stringify({ version: 1, migration: this.migrationId }));
+      } else {
+        this.transaction(false, () => {
+          check(this.one('PRAGMA user_version')?.user_version === 1);
+          check(this.one('PRAGMA quick_check(1)')?.quick_check === 'ok' && !this.one('PRAGMA foreign_key_check'));
+          const meta = this.one('SELECT migration,backup_digest FROM metadata WHERE singleton=1');
+          check(meta?.migration === this.migrationId && meta.backup_digest === backupDigest);
+          check(this.revision >= 1);
+          // 缺表也必须在启动时失败，而非把空列表当作正常状态。
+          for (const name of ['accounts','reserved_ids','active','delegates','display_groups','panel','group_models','observations']) {
+            this.one(`SELECT 1 FROM ${name} LIMIT 1`);
+          }
+          check(this.one("SELECT count(*) AS n FROM accounts WHERE id='default' AND removed IS NULL")?.n === localFamilies.length);
+          // 旧 v1 校验和补建共用同一快照；无独立 state 绑定不得升级为写事务。
+          const indexes = new Set(this.all("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='accounts'").map(r => r.name));
+          for (const index of lookupIndexSql) {
+            if (indexes.has(index.name)) continue;
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec(index.sql);
+          }
+        });
+      }
+    } catch {
+      db?.close();
+      throw new Error('账号库打开或迁移失败；已禁止自动重建，请检查迁移标志及备份');
+    }
+  }
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.listeners.clear();
+    this.db.close();
+  }
+  private one(sql: string, ...args: SQLInputValue[]) { return this.db.prepare(sql).get(...args) as Row | undefined; }
+  private all(sql: string, ...args: SQLInputValue[]) { return this.db.prepare(sql).all(...args) as Row[]; }
+  private run(sql: string, ...args: SQLInputValue[]) { return Number(this.db.prepare(sql).run(...args).changes); }
+  private transaction<T>(write: boolean, fn: () => T): T {
+    try {
+      this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    } catch { throw new Error('账号库不可用或正忙'); }
+    try {
+      const value = fn();
+      this.db.exec('COMMIT');
+      return value;
+    } catch {
+      try { this.db.exec('ROLLBACK'); } catch { /* SQLite 可能已经回滚 */ }
+      throw new Error(write ? '账号事务失败，未提交' : '账号快照读取失败');
+    }
+  }
+  get revision(): number { return natural(this.one('SELECT revision FROM metadata WHERE singleton=1')?.revision); }
+  subscribe(listener: (event: AccountCommit) => void): () => void {
+    check(!this.closed);
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  private importLegacy(seed: AccountRollback, dirs: Partial<Record<LocalFamily, string>>, backupDigest: string) {
+    const fields = seed.fields;
+    this.db.exec(SCHEMA);
+    this.run("INSERT INTO metadata(singleton,migration,backup_digest,revision,panel) VALUES(1,'pending',?,1,?)", backupDigest, Number(!!fields.quotaPanelAccounts));
+    for (const family of localFamilies) {
+      const dir = dirs[family] === undefined ? null : directory(dirs[family]);
+      this.run(`INSERT INTO accounts(family,id,dir,dir_key,label,created,position) VALUES(?,'default',?,?,'',0,0)`,
+        family, dir, dir && directoryKey(dir));
+    }
+    for (const family of ACCOUNT_FAMILIES) {
+      const { list, active } = fields[listField[family]];
+      list.forEach((a, i) => this.insert(family, a, i + 1));
+      if (active) this.run('INSERT INTO active VALUES(?,?)', family, active);
+      for (const id of fields.disabledAccounts[family] ?? []) {
+        check(this.run('UPDATE accounts SET disabled=1 WHERE family=? AND id=?', family, id));
+      }
+    }
+    for (const [family, value] of Object.entries(fields.hiddenLocalAccounts ?? {})) {
+      check(this.run("UPDATE accounts SET hidden=? WHERE family=? AND id='default'", value, family));
+    }
+    for (const [key, value] of Object.entries(fields.accountMaxRuns ?? {})) {
+      check(this.run('UPDATE accounts SET max_runs=? WHERE family=? AND id=?', value, ...key.split(':')));
+    }
+    for (const key of fields.quotaPanelAccounts ?? []) this.run('INSERT INTO panel VALUES(?)', key);
+    for (const [group, id] of Object.entries(fields.delegateDefaultAccounts)) {
+      check(isDelegateAccountGroup(group));
+      this.run('INSERT INTO delegates VALUES(?,?,?)', group, familyForGroup(group), id);
+    }
+    for (const a of seed.api) this.setApi(a.id, a.config);
+    for (const [tag, v] of Object.entries(seed.groups)) this.run('INSERT INTO group_models VALUES(?,?)', tag, JSON.stringify(v.models));
+    check(!this.one('PRAGMA foreign_key_check') && isDeepStrictEqual(rollbackOf(this.readSnapshot()), seed));
+    this.run('UPDATE metadata SET migration=? WHERE singleton=1', this.migrationId);
+    this.db.exec('PRAGMA user_version=1');
+  }
+  private insert(family: AccountFamily, a: StoredAccount, position: number) {
+    const pi = a as Partial<PiStoredAccount>;
+    this.run(`INSERT INTO accounts(family,id,dir,dir_key,label,created,position,identity_hash,source,provider,auth_type,origin)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, family, a.id, a.dir, directoryKey(a.dir), a.label, a.createdAt, position,
+      a.identityHash ?? null, a.source ?? null, pi.provider ?? null, pi.authType ?? null, pi.baseUrl ?? null);
+  }
+  private setApi(id: string, cfg: AccountApi | null) {
+    check(id !== 'default');
+    check(this.run(`UPDATE accounts SET kind=?,tag=?,models=?,custom=?,api_auth=?,api_origin=?,kiro_method=?,kiro_email=?,codebuddy_id=?
+      WHERE family='claude' AND id=? AND removed IS NULL`, cfg?.kind ?? null, cfg?.tag ?? null,
+      cfg?.models ? JSON.stringify(cfg.models) : null, cfg?.modelsCustom === undefined ? null : bool(cfg.modelsCustom),
+      cfg?.authType ?? null, cfg?.origin ?? null, cfg?.kiroMethod ?? null, cfg?.kiroEmail ?? null, cfg?.codebuddyAccountId ?? null, id));
+  }
+  private readAccounts(key?: AccountKey, includeRemoved = false): AccountRecord[] {
+    const args = key ? [key.family, key.id] : [];
+    const filter = key ? ' WHERE a.family=? AND a.id=?' : includeRemoved ? '' : ' WHERE a.removed IS NULL';
+    return this.all(SELECT_ACCOUNT + filter + ' ORDER BY a.family,a.position,a.id', ...args).map(rowAccount);
+  }
+  /** 按键读取包含墓碑。列表默认只包含未移除行（隐藏的本机 default 保留 hiddenIdentity）。 */
+  get(key: AccountKey): AccountRecord | undefined {
+    return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
+  }
+  hasReservedId(key: AccountKey): boolean {
+    const { family, id } = validKey(key);
+    return !!this.one(`SELECT 1 FROM accounts WHERE family=? AND id=? UNION ALL
+      SELECT 1 FROM reserved_ids WHERE family=? AND id=? LIMIT 1`, family, id, family, id);
+  }
+  /** 软移除的 Claude 主账号在 purge 前仍保护其 CodeBuddy 源。 */
+  hasCodeBuddyReference(id: string): boolean {
+    return !!this.one("SELECT 1 FROM accounts WHERE family='claude' AND codebuddy_id=? LIMIT 1", id);
+  }
+  /** 跨族检查物理目录，含尚未清理的墓碑。 */
+  hasReservedDir(dir: string): boolean {
+    return !!this.one('SELECT 1 FROM accounts WHERE dir_key=?', directoryKey(directory(dir)));
+  }
+  private readSnapshot(includeRemoved = false, event?: AccountCommit): AccountSnapshot {
+    const revision = this.revision;
+    const active = { claude: null, agy: null, codex: null, codebuddy: null, dsh: null, pi: null } as AccountSnapshot['active'];
+    for (const r of this.all('SELECT * FROM active')) active[r.family as AccountFamily] = String(r.id);
+    const delegateDefaults: AccountSnapshot['delegateDefaults'] = {};
+    for (const r of this.all('SELECT * FROM delegates')) delegateDefaults[r.name as DelegateAccountGroup] = String(r.id);
+    const groups: ApiGroupMaps = {};
+    const displayGroups: DisplayGroup[] = [];
+    const accounts: AccountRecord[] = [];
+    if (event) {
+      const tags = new Set(event.tags);
+      const related = new Map(event.displayGroups.map(g => [keyOf(g), g]));
+      const stmt = this.db.prepare(SELECT_ACCOUNT + ' WHERE a.family=? AND a.id=?');
+      for (const key of event.keys) {
+        const { family, id } = validKey(key);
+        const row = stmt.get(family, id) as Row | undefined;
+        if (!row) continue;
+        accounts.push(rowAccount(row));
+        if (row.effective_tag) tags.add(String(row.effective_tag));
+        if (row.display_group) {
+          const g = { family, id: String(row.display_group) };
+          related.set(keyOf(g), g);
+        }
+      }
+      for (const tag of tags) {
+        const models = this.groupModels(tag);
+        if (models) groups[tag] = { models };
+      }
+      for (const g of related.values()) {
+        const value = this.displayGroup(g.family, g.id);
+        if (value) displayGroups.push(value);
+      }
+    } else {
+      for (const r of this.all('SELECT * FROM group_models')) groups[groupTag(r.tag)] = { models: decodeMap(r.models) };
+      for (const r of this.all('SELECT * FROM display_groups ORDER BY family,position,id')) displayGroups.push(this.decodeGroup(r));
+      for (const a of this.readAccounts(undefined, includeRemoved)) accounts.push(a);
+    }
+    const result: AccountSnapshot = { revision, active, delegateDefaults, groups, displayGroups, accounts };
+    // 首次建立名单才回传完整 key 集，其后由各变更行 shown 增量维护。
+    if ((!event || event.panelInitialized) && this.one('SELECT panel FROM metadata')?.panel) {
+      result.quotaPanelAccounts = this.all('SELECT key FROM panel ORDER BY key').map(r => String(r.key));
+    }
+    return result;
+  }
+  snapshot(includeRemoved = false): AccountSnapshot { return this.transaction(false, () => this.readSnapshot(includeRemoved)); }
+  legacyFields(): AccountFields { return accountFields(this.snapshot()); }
+  exportRollback(): AccountRollback {
+    const rollback = { ...rollbackOf(this.snapshot()), migrationId: this.migrationId };
+    rollbackExports.set(rollback, { json: JSON.stringify(rollback), batch: this.rollbackBatch ??= { current: true } });
+    return rollback;
+  }
+  /** 停写排空后调用。仅核对候选，实际合并始终使用同一次当前快照。 */
+  prepareRollback<T extends object>(current: T, candidate?: unknown): { state: T & AccountFields; rollback: AccountRollback } {
+    try {
+      check(!this.closed && Object.getOwnPropertyDescriptor(current, 'migrationId')?.value === this.migrationId);
+      const rollback = this.exportRollback();
+      if (candidate !== undefined) check(sameRollbackJson(candidate, rollback));
+      return { state: mergeAccountRollback(current, rollback), rollback };
+    } catch { throw new Error(rollbackError); }
+  }
+  /** 增量只读当前版本。若 revision 与事件不一致，调用方须补齐漏掉的事件或重取快照。 */
+  readCommit(event: AccountCommit): AccountSnapshot { return this.transaction(false, () => this.readSnapshot(false, event)); }
+  groupModels(tag: string): ApiModelMap | undefined {
+    const row = this.one('SELECT models FROM group_models WHERE tag=?', groupTag(tag));
+    return row && decodeMap(row.models);
+  }
+  private decodeGroup(row: Row): DisplayGroup {
+    return { ...keyFrom(row), name: String(row.name), position: Number(row.position) };
+  }
+  displayGroup(family: AccountFamily, id: string): DisplayGroup | undefined {
+    check(isAccountFamily(family));
+    const row = this.one('SELECT * FROM display_groups WHERE family=? AND id=?', family, groupId(id));
+    return row && this.decodeGroup(row);
+  }
+  byTag(tag: string, followersOnly = false): AccountKey[] {
+    return this.all(`SELECT family,id FROM accounts WHERE removed IS NULL AND effective_tag=?
+      ${followersOnly ? 'AND (custom IS NOT 1 OR models IS NULL)' : ''} ORDER BY position,id`, groupTag(tag)).map(keyFrom);
+  }
+  byDisplayGroup(family: AccountFamily, id: string): AccountKey[] {
+    check(isAccountFamily(family));
+    return this.all('SELECT family,id FROM accounts WHERE removed IS NULL AND family=? AND display_group=? ORDER BY position,id', family, groupId(id)).map(keyFrom);
+  }
+  /** null 仅匹配官方空地址，不合并显式域名；同源不同路径仍须由调用方在候选内核实。 */
+  byApiOrigin(origin: string | null): AccountKey[] {
+    if (origin === null) {
+      return this.all(`SELECT family,id FROM accounts WHERE family='claude' AND kind='api' AND removed IS NULL
+        AND api_origin IS NULL ORDER BY position,id`).map(keyFrom);
+    }
+    check(typeof origin === 'string' && origin.length <= 500 && /^https?:\/\//.test(origin) &&
+      URL.canParse(origin) && new URL(origin).origin === origin);
+    return this.all(`SELECT family,id FROM accounts WHERE family='claude' AND kind='api' AND removed IS NULL
+      AND api_origin=? ORDER BY position,id`, origin).map(keyFrom);
+  }
+  /** 与 hasCodeBuddyReference 不同，移除后的主账号不能再参与查重。 */
+  byCodeBuddyReference(sourceId: string): AccountKey[] {
+    check(typeof sourceId === 'string' && /^[a-z0-9]{1,32}$/.test(sourceId));
+    // 复用含墓碑的来源索引，只对同源候选排序，不为 ORDER BY 遍历整个 Claude 列表。
+    return this.all(`SELECT family,id FROM accounts INDEXED BY account_codebuddy_ref
+      WHERE family='claude' AND kind='codebuddy' AND removed IS NULL AND codebuddy_id=? ORDER BY position,id`, sourceId).map(keyFrom);
+  }
+  byDir(dir: string): AccountKey[] {
+    return this.all('SELECT family,id FROM accounts WHERE dir_key=? AND removed IS NULL', directoryKey(directory(dir))).map(keyFrom);
+  }
+  /** 仅用于显式登录查重。原生订阅包含本机 default，停用不解除占用。 */
+  byClaudeKind(kind: 'kiro' | null): AccountKey[] {
+    check(kind === 'kiro' || kind === null);
+    return this.all(`SELECT family,id FROM accounts WHERE family='claude' AND removed IS NULL
+      AND ${kind === null ? 'kind IS NULL' : "kind='kiro'"} ORDER BY position,id`).map(keyFrom);
+  }
+  byIdentity(family: AccountFamily, identityHash: string): AccountKey[] {
+    check(isAccountFamily(family));
+    return this.all('SELECT family,id FROM accounts WHERE removed IS NULL AND family=? AND identity_hash=?', family, hash(identityHash)).map(keyFrom);
+  }
+
+  /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */
+  write(changes: readonly AccountChange[], expectedRevision?: number): AccountCommit | null {
+    const event = this.transaction(true, () => {
+      const revision = this.revision;
+      check(expectedRevision === undefined || expectedRevision === revision);
+      const affected = new Affected();
+      // 投影针对本批最终状态，不能把同批后续已移除或换代的键发给渲染层。
+      let projections: Extract<AccountChange, { op: 'invalidateProjection' }>[] | undefined;
+      for (const change of changes) {
+        if (change.op === 'invalidateProjection') (projections ??= []).push(change);
+        else this.apply(change, affected);
+      }
+      if (projections) for (const change of projections) this.apply(change, affected);
+      const event = affected.event(natural(revision + 1));
+      if (event) check(this.run('UPDATE metadata SET revision=? WHERE singleton=1', event.revision));
+      return event;
+    });
+    if (event && this.rollbackBatch) {
+      this.rollbackBatch.current = false;
+      this.rollbackBatch = undefined;
+    }
+    if (event) for (const fn of [...this.listeners]) {
+      try { fn(structuredClone(event)); } catch { /* 已提交，订阅者失败不能令调用方误重试 */ }
+    }
+    return event;
+  }
+  private clearDefaults(key: AccountKey, affected: Affected, clearActive: boolean) {
+    if (clearActive && this.run('DELETE FROM active WHERE family=? AND id=?', key.family, key.id)) {
+      affected.active.add(key.family);
+      affected.touch(key);
+      this.fallback(key.family, affected);
+    }
+    for (const row of this.all('DELETE FROM delegates WHERE family=? AND id=? RETURNING name', key.family, key.id)) {
+      const group = row.name as DelegateAccountGroup;
+      affected.delegates.add(group);
+      affected.touch(key);
+      this.fallback(key.family, affected, group);
+    }
+  }
+  private fallback(family: AccountFamily, affected: Affected, group?: DelegateAccountGroup) {
+    // 动态首个可用账号由消费方按 active/delegates 重新求值。
+    if ((!group || group === family) && localFamilies.includes(family as LocalFamily)) affected.touch({ family, id: 'default' });
+  }
+  private invalidate(key: AccountKey) {
+    this.run('UPDATE accounts SET generation=generation+1 WHERE family=? AND id=?', key.family, key.id);
+    this.run('DELETE FROM observations WHERE family=? AND id=?', key.family, key.id);
+  }
+  private apply(change: AccountChange, affected: Affected) {
+    switch (change.op) {
+      case 'invalidateProjection': {
+        if ('families' in change) {
+          check(!('key' in change) && !('generation' in change) && Array.isArray(change.families));
+          for (const family of change.families) {
+            check(isAccountFamily(family));
+            (affected.projectionFamilies ??= new Set()).add(family);
+          }
+          return;
+        }
+        if (!change.key || !Number.isSafeInteger(change.generation) || change.generation < 1) return;
+        let key: AccountKey;
+        try { key = validKey(change.key); } catch { return; }
+        const id = keyOf(key);
+        if (affected.projectionKeys?.has(id)) return;
+        const row = this.one('SELECT generation FROM accounts WHERE family=? AND id=? AND removed IS NULL', key.family, key.id);
+        if (row?.generation === change.generation) (affected.projectionKeys ??= new Map()).set(id, key);
+        return;
+      }
+      case 'add': {
+        const family = change.family;
+        check(isAccountFamily(family));
+        const a = stored(family, change.account);
+        check(!this.hasReservedId({ family, id: a.id }));
+        const pos = this.one('SELECT max(position) AS last FROM accounts WHERE family=? AND removed IS NULL', family);
+        this.insert(family, a, natural(Number(pos?.last ?? 0) + 1));
+        if (change.api) {
+          check(family === 'claude');
+          this.setApi(a.id, apiProjection(change.api));
+        }
+        affected.touch({ family, id: a.id });
+        return;
+      }
+      case 'active':
+      case 'delegate': {
+        const active = change.op === 'active';
+        if (!active) check(isDelegateAccountGroup(change.group));
+        const family = active ? change.family : familyForGroup(change.group);
+        check(isAccountFamily(family));
+        const old = active ? this.one('SELECT id FROM active WHERE family=?', family) : this.one('SELECT id FROM delegates WHERE name=?', change.group);
+        const id = change.id === null ? null : accountId(change.id);
+        if (id !== null) {
+          const row = this.one('SELECT kind FROM accounts WHERE family=? AND id=? AND disabled=0 AND hidden IS NULL AND removed IS NULL', family, id);
+          check(row);
+          if (!active && family === 'claude') {
+            const expected = row.kind === 'kiro' ? 'kiro' : row.kind ? 'api' : 'claude';
+            check(change.group === expected || (change.group === 'kirocli' && expected === 'kiro'));
+          }
+        }
+        const next = active && id === 'default' ? null : id;
+        if ((old?.id ?? null) === next) return;
+        if (active) {
+          if (next) this.run('INSERT INTO active VALUES(?,?) ON CONFLICT(family) DO UPDATE SET id=excluded.id', family, next);
+          else this.run('DELETE FROM active WHERE family=?', family);
+          affected.active.add(family);
+        } else {
+          if (next) this.run('INSERT INTO delegates VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET id=excluded.id', change.group, family, next);
+          else this.run('DELETE FROM delegates WHERE name=?', change.group);
+          affected.delegates.add(change.group);
+        }
+        if (old) affected.touch({ family, id: String(old.id) });
+        if (next) affected.touch({ family, id: next });
+        if (!old || !next) this.fallback(family, affected, active ? undefined : change.group);
+        return;
+      }
+      case 'displayGroup':
+      case 'deleteGroup': {
+        const id = groupId(change.op === 'deleteGroup' ? change.id : change.value.id);
+        const family = change.op === 'deleteGroup' ? change.family : change.value.family;
+        const members = this.byDisplayGroup(family, id);
+        if (change.op === 'deleteGroup') {
+          this.run('UPDATE accounts SET display_group=NULL WHERE family=? AND display_group=?', family, id);
+          if (!this.run('DELETE FROM display_groups WHERE family=? AND id=?', family, id)) return;
+        } else {
+          const name = text(change.value.name, 64).trim();
+          check(name);
+          if (!this.run(`INSERT INTO display_groups VALUES(?,?,?,?) ON CONFLICT(family,id) DO UPDATE SET
+            name=excluded.name,position=excluded.position WHERE name!=excluded.name OR position!=excluded.position`,
+            family, id, name, natural(change.value.position))) return;
+        }
+        affected.group(family, id);
+        for (const key of members) affected.touch(key);
+        return;
+      }
+      case 'groupModels': {
+        const tag = groupTag(change.tag);
+        const changed = change.models === null ? this.run('DELETE FROM group_models WHERE tag=?', tag)
+          : this.run(`INSERT INTO group_models VALUES(?,?) ON CONFLICT(tag) DO UPDATE SET models=excluded.models
+            WHERE models!=excluded.models`, tag, JSON.stringify(modelMap(change.models)));
+        if (!changed) return;
+        affected.tags.add(tag);
+        for (const k of this.byTag(tag, true)) affected.touch(k);
+        return;
+      }
+      case 'hideLocal': {
+        check(change.family === 'claude' || change.family === 'codex');
+        const identity = change.identity === null ? null : text(change.identity, 256).trim();
+        check(identity !== '');
+        const key = { family: change.family, id: 'default' };
+        check(change.identityHash === undefined || identity === null);
+        const identityHash = change.identityHash === undefined ? null : hash(change.identityHash);
+        if (!this.run(`UPDATE accounts SET hidden=?,identity_hash=COALESCE(?,identity_hash)
+          WHERE family=? AND id='default' AND hidden IS NOT ?`, identity, identityHash, key.family, identity)) return;
+        if (identity) {
+          this.clearDefaults(key, affected, true);
+          this.run("UPDATE accounts SET disabled=0,max_runs=NULL WHERE family=? AND id='default'", key.family);
+        }
+        this.invalidate(key);
+        affected.touch(key);
+        return;
+      }
+    }
+    if (change.op === 'kiroEmail') {
+      if (change.key?.family !== 'claude' || change.key.id === 'default' ||
+        !Number.isSafeInteger(change.generation) || change.generation < 1) return;
+      let key: AccountKey, email: string | undefined;
+      try {
+        key = validKey(change.key);
+        email = apiProjection({ kind: 'kiro', kiroEmail: change.email }).kiroEmail;
+      } catch { return; }
+      if (email && this.run(`UPDATE accounts SET kiro_email=? WHERE family='claude' AND id=? AND generation=?
+        AND kind='kiro' AND disabled=0 AND hidden IS NULL AND removed IS NULL AND kiro_email IS NOT ?`,
+        email, key.id, change.generation, email)) affected.touch(key);
+      return;
+    }
+    const key = validKey(change.key);
+    const args = [key.family, key.id];
+    if (change.op === 'purge') {
+      check(key.id !== 'default');
+      check(this.run('DELETE FROM accounts WHERE family=? AND id=? AND generation=? AND removed IS NOT NULL', ...args, natural(change.generation)));
+      this.run('INSERT INTO reserved_ids VALUES(?,?)', ...args);
+      affected.touch(key);
+      return;
+    }
+    const row = this.one('SELECT * FROM accounts WHERE family=? AND id=? AND removed IS NULL', ...args);
+    if (change.op === 'observe') {
+      if (!row || row.disabled || row.hidden !== null || row.generation !== change.generation) return;
+      const old = this.one('SELECT value FROM observations WHERE family=? AND id=?', ...args);
+      const previous = old && JSON.parse(String(old.value)) as AccountObservation;
+      const next = mergeObservation(key.family, previous, change.value);
+      if (next === previous) return;
+      this.run(`INSERT INTO observations VALUES(?,?,?) ON CONFLICT(family,id) DO UPDATE SET value=excluded.value`,
+        ...args, JSON.stringify(next));
+      affected.touch(key);
+      return;
+    }
+    check(row);
+    switch (change.op) {
+      case 'remove': {
+        check(key.id !== 'default');
+        this.clearDefaults(key, affected, true);
+        if (row.display_group) affected.group(key.family, String(row.display_group));
+        if (row.effective_tag) affected.tags.add(String(row.effective_tag));
+        this.run(`UPDATE accounts SET removed=?,disabled=0,max_runs=NULL,display_group=NULL WHERE family=? AND id=?`, natural(change.at), ...args);
+        this.run('DELETE FROM panel WHERE key=?', keyOf(key));
+        this.invalidate(key);
+        break;
+      }
+      case 'invalidate': this.invalidate(key); break;
+      case 'patch': {
+        const p = change.patch;
+        const fields: string[] = [];
+        const values: SQLInputValue[] = [];
+        const set = (column: string, value: SQLInputValue) => {
+          if (row[column] === value) return;
+          fields.push(`${column}=?`);
+          values.push(value);
+        };
+        if (p.label !== undefined) { check(key.id !== 'default'); set('label', text(p.label, 40)); }
+        if (p.position !== undefined) set('position', natural(p.position));
+        if (p.maxRuns !== undefined) set('max_runs', runs(p.maxRuns));
+        if (p.identityHash !== undefined) set('identity_hash', p.identityHash === null ? null : hash(p.identityHash));
+        if (p.source !== undefined) {
+          check(key.family === 'codebuddy' && (p.source === 'browser' || p.source === 'importLocal'));
+          set('source', p.source);
+        }
+        if (p.authType !== undefined) {
+          check(key.family === 'pi' && (p.authType === 'oauth' || p.authType === 'apiKey' || p.authType === 'custom'));
+          set('auth_type', p.authType);
+        }
+        if (p.baseUrl !== undefined) {
+          check(key.family === 'pi');
+          if (p.baseUrl === null) set('origin', null);
+          else {
+            check(typeof p.baseUrl === 'string' && p.baseUrl.length <= 500 && /^https?:\/\/[^\s\\/@?#%]+\/?$/i.test(p.baseUrl));
+            const url = new URL(p.baseUrl);
+            set('origin', `${url.protocol}//${text(url.host, 255)}`);
+          }
+        }
+        if (p.displayGroup !== undefined) set('display_group', p.displayGroup === null ? null : groupId(p.displayGroup));
+        if (p.disabled !== undefined) set('disabled', bool(p.disabled));
+        if (!fields.length) return;
+        if (p.disabled && !row.disabled) {
+          check(!this.one('SELECT 1 FROM active WHERE family=? AND id=?', ...args));
+          this.clearDefaults(key, affected, false);
+        }
+        if (p.displayGroup !== undefined && p.displayGroup !== row.display_group) {
+          if (row.display_group) affected.group(key.family, String(row.display_group));
+          if (p.displayGroup) affected.group(key.family, p.displayGroup);
+        }
+        this.run(`UPDATE accounts SET ${fields.join(',')} WHERE family=? AND id=?`, ...values, ...args);
+        if (p.identityHash !== undefined && p.identityHash !== row.identity_hash) this.invalidate(key);
+        else if (p.disabled !== undefined && Number(p.disabled) !== row.disabled) {
+          this.run('UPDATE accounts SET generation=generation+1 WHERE family=? AND id=?', ...args);
+        }
+        break;
+      }
+      case 'shown': {
+        bool(change.shown);
+        if (!this.one('SELECT panel FROM metadata')?.panel) {
+          if (change.allKeys === undefined) {
+            this.run("INSERT INTO panel SELECT family||':'||id FROM accounts WHERE removed IS NULL AND hidden IS NULL");
+          } else {
+            check(Array.isArray(change.allKeys));
+            const stmt = this.db.prepare('INSERT OR IGNORE INTO panel VALUES(?)');
+            for (const k of change.allKeys) stmt.run(panelKey(k));
+          }
+          this.run('UPDATE metadata SET panel=1');
+          affected.panelInitialized = true;
+        }
+        if (!this.run(change.shown ? 'INSERT OR IGNORE INTO panel VALUES(?)' : 'DELETE FROM panel WHERE key=?', keyOf(key)) && !affected.panelInitialized) return;
+        break;
+      }
+      case 'api': {
+        check(key.family === 'claude' && key.id !== 'default');
+        const cfg = change.config === null ? null : apiProjection(change.config);
+        const kind = cfg?.kind ?? null;
+        const identityChanged = kind !== row.kind || row.api_auth !== (cfg?.authType ?? null) || row.api_origin !== (cfg?.origin ?? null)
+          || row.kiro_method !== (cfg?.kiroMethod ?? null) || row.kiro_email !== (cfg?.kiroEmail ?? null)
+          || row.codebuddy_id !== (cfg?.codebuddyAccountId ?? null);
+        if (!identityChanged && row.tag === (cfg?.tag ?? null) && row.models === (cfg?.models ? JSON.stringify(cfg.models) : null)
+          && row.custom === (cfg?.modelsCustom === undefined ? null : Number(cfg.modelsCustom))) return;
+        if (kind !== row.kind) this.clearDefaults(key, affected, false);
+        if (identityChanged) this.invalidate(key);
+        this.setApi(key.id, cfg);
+        if (row.effective_tag) affected.tags.add(String(row.effective_tag));
+        const after = this.one('SELECT effective_tag FROM accounts WHERE family=? AND id=?', ...args);
+        if (after?.effective_tag) affected.tags.add(String(after.effective_tag));
+        break;
+      }
+      default: check(false);
+    }
+    affected.touch(key);
+  }
+}

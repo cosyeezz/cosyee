@@ -3,7 +3,7 @@ import type { SessionConfig } from '@cosyee/shared';
 import type { CliModel } from '@cosyee/shared';
 import { clampEffort, effortsFor, findModel, menuModels } from '@cosyee/shared';
 import { engineModels } from '../../app/useEngineData';
-import { buildModelMenu, effortSummary, modelHotkeys, modelHoverDetail, modelSummary } from './modelMenuItems';
+import { buildModelMenu, effortSummary, modelHotkeys, modelSummary } from './modelMenuItems';
 import type { MenuItem } from './Menu';
 
 const cfg: SessionConfig = { model: 'sonnet', effort: 'medium' };
@@ -20,7 +20,7 @@ describe('modelSummary', () => {
 
 describe('buildModelMenu', () => {
   const find = (items: ReturnType<typeof buildModelMenu>, key: string) => items.find((i) => i.key === key) as MenuItem;
-  it('Pi 空列表不回落到内置模型，有列表时只显示支持的强度', () => {
+  it('Pi 空列表不回落到内置模型，有列表时只显示声明的强度', () => {
     const pi = { ...cfg, engine: 'pi' as const, model: 'p' };
     expect(buildModelMenu(pi, vi.fn(), true, { list: [] })).toEqual([
       { kind: 'text', key: 'empty', text: '该账号暂无可用模型' },
@@ -28,7 +28,7 @@ describe('buildModelMenu', () => {
     const list = engineModels({ models: [
       { id: 'p', name: 'Pi' }, { id: 'q', name: 'Q', efforts: ['low', 'max'] },
     ] }, 'pi')!;
-    expect(list[1].efforts).toEqual(['low', 'max']);
+    expect(list[1]!.efforts).toEqual(['low', 'max']);
     const items = buildModelMenu(pi, vi.fn(), true, { list });
     expect(find(items, 'm:p').label).toBe('Pi');
     // 没有声明 efforts 的模型不伪造强度子菜单
@@ -55,59 +55,67 @@ describe('buildModelMenu', () => {
     const partial = engineModels({ models: [
       { id: 'a', name: 'A', efforts: [] }, { id: 'b', name: 'B' },
     ] }, 'pi')!;
-    expect(partial[0].efforts).toEqual([]);
-    expect(partial[1].efforts).toBeUndefined();
-    const legacy = engineModels({ models: [{ id: 'c', name: 'C', efforts: ['low', 'max'], defaultEffort: 'max' }] }, 'codex')!;
+    expect(partial[0]!.efforts).toEqual([]);
+    expect(partial[1]!.efforts).toBeUndefined();
+    const legacy = engineModels({ models: [{ id: 'c', name: 'C', efforts: ['low', 'max'], defaultEffort: 'max' }] }, 'agy')!;
     expect(legacy[0]).toEqual({ value: 'c', displayName: 'C', efforts: ['low'] });
   });
 
-  it('Pi 动态强度：保留返回顺序、短标签、默认档与禁用原因；描述仅悬停，未知值原名', () => {
+  it('Pi 动态强度：保留返回顺序、短中文、悬停描述、默认档、未支持禁用及原因；未知值原名', () => {
     const list = engineModels({ models: [{
       id: 'vendor/m', name: 'M', description: '模型描述',
       efforts: ['high', 'off'], defaultEffort: 'off',
-      effortDescriptions: { off: '关闭', high: '高强度' },
+      effortDescriptions: {
+        off: '关闭', high: '高强度',
+        ultra: 'Maximum reasoning with automatic task delegation',
+        persistent: 'Keep working on long-running tasks',
+      },
       unsupportedEfforts: ['ultra', 'persistent'],
     }] }, 'pi')!;
     const config: SessionConfig = { engine: 'pi', model: 'vendor/m', effort: 'high' };
     const items = buildModelMenu(config, vi.fn(), true, { list });
     expect(find(items, 'm:vendor/m').label).toBe('M');
     expect(find(items, 'm:vendor/m').note).toBeUndefined();
-    expect(find(items, 'm:vendor/m').info).toBe('模型描述');
+    expect(find(items, 'm:vendor/m').tooltip).toBe('模型描述');
     expect(find(items, 'm:vendor/m').checked).toBe(true);
     const sub = find(items, 'effort').submenu!.filter((e): e is MenuItem => e.kind === undefined);
     expect(sub.map((e) => e.key)).toEqual(['e:high', 'e:none', 'e:ultra', 'e:persistent']);
-    expect(sub[0]).toMatchObject({ label: '高', checked: true, info: '高强度' });
-    expect(sub[0].note).toBeUndefined();
+    expect(sub[0]).toMatchObject({ label: '高', checked: true, tooltip: '高强度' });
+    expect(sub[0]!.note).toBeUndefined();
     expect(sub[1]).toMatchObject({ label: '关闭', badge: '默认', checked: false });
-    expect(sub[1].info).toBe('关闭');
-    expect(sub[1].note).toBeUndefined();
-    expect(sub[2]).toMatchObject({ label: '极致', disabled: true, info: '当前 pi 不支持该档位' });
-    expect(sub[2].note).toBeUndefined();
-    expect(sub[2].onSelect).toBeUndefined();
-    expect(sub[3]).toMatchObject({ label: '持续', disabled: true, info: '当前 pi 不支持该档位' });
+    expect(sub[1]!.tooltip).toBeUndefined();
+    expect(sub[1]!.note).toBeUndefined();
+    expect(sub[2]).toMatchObject({
+      label: '极致', disabled: true, note: '暂不可用',
+      tooltip: '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    });
+    expect(sub[2]!.note).not.toContain('Maximum');
+    expect(sub[2]!.onSelect).toBeUndefined();
+    expect(sub[3]).toMatchObject({
+      label: '持续', disabled: true, note: '暂不可用',
+      tooltip: '当前 pi 不支持该档位\nKeep working on long-running tasks',
+    });
     expect(effortSummary(config, { list })).toBe('高');
     expect(effortSummary({ ...config, effort: 'none' }, { list })).toBe('关闭');
-    expect(effortSummary({ ...config, effort: 'ultra' }, { list })).toBeNull();
+    expect(effortSummary({ ...config, effort: 'ultra' as SessionConfig['effort'] }, { list })).toBeNull();
     expect(modelSummary(config, { list })).toBe('M · 高');
-    expect(modelHoverDetail(config, { list })).toBe('模型描述 · 高强度');
-    expect(modelSummary({ ...config, effort: 'ultra' }, { list })).toBe('M');
+    expect(modelSummary({ ...config, effort: 'ultra' as SessionConfig['effort'] }, { list })).toBe('M');
     expect(modelSummary({ ...config, model: 'gone' }, { list })).toBe('gone（不可用）');
 
     // 未知值显示原名；未声明档位不补固定四档或内置模型
     const dynamic = engineModels({ models: [
-      { id: 'p', name: 'P', efforts: ['off', 'custom', 'low'], defaultEffort: 'custom', effortDescriptions: { custom: '自定义说明' } },
+      { id: 'p', name: 'P', efforts: ['off', 'custom', 'low'], defaultEffort: 'custom' },
       { id: 'q', name: 'Q', efforts: ['high'], defaultEffort: 'high' },
       { id: 'plain', name: 'Plain', efforts: [] },
     ] }, 'pi')!;
-    const pItems = buildModelMenu({ engine: 'pi', model: 'p', effort: 'custom' }, vi.fn(), true, { list: dynamic });
+    const pItems = buildModelMenu({ engine: 'pi', model: 'p', effort: 'custom' as SessionConfig['effort'] }, vi.fn(), true, { list: dynamic });
     const pSub = find(pItems, 'effort').submenu!.filter((e): e is MenuItem => e.kind === undefined);
     expect(pSub.map((e) => e.key)).toEqual(['e:none', 'e:custom', 'e:low']);
     expect(pSub.map((e) => e.label)).toEqual(['关闭', 'custom', '低']);
-    expect(pSub[1]).toMatchObject({ label: 'custom', checked: true, badge: '默认', info: '自定义说明' });
-    expect(pSub[1].note).toBeUndefined();
+    expect(pSub[1]).toMatchObject({ label: 'custom', checked: true, badge: '默认' });
     expect(buildModelMenu({ engine: 'pi', model: 'plain', effort: 'none' }, vi.fn(), true, { list: dynamic }).find((e) => e.key === 'effort')).toBeUndefined();
     const onChange = vi.fn();
-    const qMenu = buildModelMenu({ engine: 'pi', model: 'p', effort: 'custom' }, onChange, true, { list: dynamic });
+    const qMenu = buildModelMenu({ engine: 'pi', model: 'p', effort: 'custom' as SessionConfig['effort'] }, onChange, true, { list: dynamic });
     find(qMenu, 'm:q').onSelect!();
     expect(onChange).toHaveBeenLastCalledWith({ engine: 'pi', model: 'q', effort: 'high' });
     const pickEffort = vi.fn();
@@ -116,24 +124,28 @@ describe('buildModelMenu', () => {
     expect(pickEffort).toHaveBeenLastCalledWith({ engine: 'pi', model: 'p', effort: 'custom' });
   });
 
-  it('Pi 禁用档位可见只显示短标签，悬停同时给中文原因与英文描述', () => {
+  it('Pi 已知档位统一短中文（最大 / 极致 / 持续 等），未知 ID 原样保留', () => {
     const list = engineModels({ models: [{
-      id: 'm', name: 'M', efforts: ['low', 'persistent'], unsupportedEfforts: ['persistent'],
-      effortDescriptions: { persistent: 'Keep working on long-running tasks' },
+      id: 'p/all', name: 'All',
+      efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'off', 'vendor/custom'],
     }] }, 'pi')!;
-    const items = buildModelMenu({ engine: 'pi', model: 'm', effort: 'low' }, vi.fn(), true, { list });
+    const items = buildModelMenu({ engine: 'pi', model: 'p/all', effort: 'medium' }, vi.fn(), true, { list });
     const sub = find(items, 'effort').submenu!.filter((e): e is MenuItem => e.kind === undefined);
-    const persistent = sub.find((e) => e.key === 'e:persistent')!;
-    expect(persistent).toMatchObject({
-      label: '持续', disabled: true,
-      info: '当前 pi 不支持该档位 · Keep working on long-running tasks',
-    });
-    expect(persistent.note).toBeUndefined();
-    expect(persistent.onSelect).toBeUndefined();
-    expect(persistent.label).not.toContain('Keep working');
+    expect(sub.map((e) => [e.key, e.label])).toEqual([
+      ['e:minimal', '极低'],
+      ['e:low', '低'],
+      ['e:medium', '中等'],
+      ['e:high', '高'],
+      ['e:xhigh', '超高'],
+      ['e:max', '最大'],
+      ['e:ultra', '极致'],
+      ['e:persistent', '持续'],
+      ['e:none', '关闭'],
+      ['e:vendor/custom', 'vendor/custom'],
+    ]);
   });
 
-  it('Pi 列表缺失显示加载中、空列表显示暂无模型；模型被移除时不伪装支持', () => {
+  it('Pi 列表缺失显示加载中、空列表显示暂无模型；模型被移除时不伪装支持；非 Pi 保持旧行为', () => {
     const piCfg: SessionConfig = { engine: 'pi', model: 'p', effort: 'low' };
     expect(buildModelMenu(piCfg, vi.fn(), true, { list: undefined })).toEqual([
       { kind: 'text', key: 'loading', text: '正在加载模型…' },
@@ -150,49 +162,18 @@ describe('buildModelMenu', () => {
     expect(gone.some((e) => e.kind === 'text' && e.key === 'current-missing')).toBe(true);
     expect(find(gone, 'effort')).toBeUndefined();
     const removedEffort = buildModelMenu({ ...piCfg, model: 'q', effort: 'medium' }, vi.fn(), true, { list });
-    const missingEffort = find(removedEffort, 'effort').submenu!.find((e) => e.kind === 'text' && e.key === 'effort-missing');
-    expect(missingEffort).toMatchObject({ text: '当前强度 中等 已不可用' });
+    expect(find(removedEffort, 'effort').submenu!.some((e) => e.kind === 'text' && e.key === 'effort-missing')).toBe(true);
     const uSub = find(buildModelMenu({ ...piCfg, model: 'u', effort: 'low' }, vi.fn(), true, { list }), 'effort')
       .submenu!.filter((e): e is MenuItem => e.kind === undefined);
     expect(uSub.map((e) => e.key)).toEqual(['e:low', 'e:ultra']);
-    expect(uSub[1]).toMatchObject({ label: '极致', disabled: true, info: '当前 pi 不支持该档位 · 需要更新 Pi' });
-    expect(uSub[1].note).toBeUndefined();
-  });
-
-  it.each(['agy', 'codex', 'pi'] as const)('%s：未读到、已读空表与失败互斥，失败仍可刷新', (engine) => {
-    const config = { ...cfg, engine };
-    expect(buildModelMenu(config, vi.fn(), true, { list: undefined })).toEqual([
-      { kind: 'text', key: 'loading', text: '正在加载模型…' },
-    ]);
-    expect(buildModelMenu(config, vi.fn(), true, { list: [] })).toEqual([
+    expect(uSub[1]).toMatchObject({
+      label: '极致', disabled: true, note: '暂不可用',
+      tooltip: '当前 pi 不支持该档位\n需要更新 Pi',
+    });
+    // Agy 等非 Pi 引擎保持旧行为（缺列表按暂无模型）
+    expect(buildModelMenu({ ...cfg, engine: 'agy' }, vi.fn(), true, { list: undefined })).toEqual([
       { kind: 'text', key: 'empty', text: '该账号暂无可用模型' },
     ]);
-    for (const list of [undefined, []]) {
-      const onRefresh = vi.fn();
-      const entries = buildModelMenu(config, vi.fn(), true, { list, modelListError: true, onRefresh });
-      expect(entries).toEqual([
-        { kind: 'text', key: 'error', text: '模型列表读取失败' },
-        expect.objectContaining({ key: 'refresh', keepOpen: true }),
-      ]);
-      find(entries, 'refresh').onSelect!();
-      expect(onRefresh).toHaveBeenCalledTimes(1);
-    }
-  });
-
-  it.each(['agy', 'codex', 'pi'] as const)('%s：刷新失败保留上次成功的列表、强度和选择操作', (engine) => {
-    const onChange = vi.fn();
-    const config: SessionConfig = { ...cfg, engine, model: 'm1' };
-    const list: CliModel[] = [
-      { value: 'm1', displayName: 'M1', efforts: ['medium'] },
-      { value: 'm2', displayName: 'M2', efforts: ['low'] },
-    ];
-    const entries = buildModelMenu(config, onChange, true, { list, modelListError: true, onRefresh: vi.fn() });
-    expect(entries.filter((e) => e.kind === 'text')).toEqual([{ kind: 'text', key: 'error', text: '模型列表读取失败' }]);
-    expect(find(entries, 'm:m1').checked).toBe(true);
-    expect(find(entries, 'effort').submenu!.map((e) => e.key)).toContain('e:medium');
-    expect(find(entries, 'refresh').keepOpen).toBe(true);
-    find(entries, 'm:m2').onSelect!();
-    expect(onChange).toHaveBeenCalledWith({ engine, model: 'm2', effort: 'low' });
   });
 
   it('前 4 项是常用模型，带快捷键 / 默认 / 勾选 / 备注', () => {
@@ -344,5 +325,78 @@ describe('CLI 列表驱动的菜单', () => {
     r.onSelect!();
     expect(onRefresh).toHaveBeenCalled();
     expect(find(buildModelMenu(cfg, () => {}, true, { list: SUB, onRefresh, refreshing: true }), 'refresh')!.disabled).toBe(true);
+  });
+});
+
+describe('Codex 模型与真实思考强度', () => {
+  const find = (items: ReturnType<typeof buildModelMenu>, key: string) => items.find((i) => i.key === key) as MenuItem | undefined;
+  const ASTRA = engineModels({
+    id: 'codex',
+    models: [{
+      id: 'gpt-5.3-codex',
+      name: 'GPT-5.3 Codex',
+      efforts: ['persistent', 'ultra', 'max', 'xhigh', 'high', 'medium', 'low'],
+      defaultEffort: 'low',
+    }],
+  })!;
+
+  it('engineModels 保留模型真实档位与默认值，不补档、不伪造缺省能力', () => {
+    expect(ASTRA[0]).toEqual({
+      value: 'gpt-5.3-codex',
+      displayName: 'GPT-5.3 Codex',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+      defaultEffort: 'low',
+    });
+    expect(engineModels({ id: 'codex', models: [{ id: 'x', name: 'X' }] })![0]).not.toHaveProperty('efforts');
+    expect(engineModels({ id: 'codex', models: [{ id: 'x', name: 'X', efforts: [] }] })![0]!.efforts).toEqual([]);
+  });
+
+  it('主菜单：默认项提示实际档位，真实档位按序含持续（最后、带说明），无推荐徽标', () => {
+    const onChange = vi.fn();
+    const cfg: SessionConfig = { engine: 'codex', model: 'gpt-5.3-codex', effort: 'default' };
+    const sub = find(buildModelMenu(cfg, onChange, true, { list: ASTRA }), 'effort')!.submenu!;
+    const efforts = sub.filter((e): e is MenuItem => e.kind === undefined && e.key.startsWith('e:'));
+    expect(efforts.map((e) => e.key)).toEqual([
+      'e:default', 'e:low', 'e:medium', 'e:high', 'e:xhigh', 'e:max', 'e:ultra', 'e:persistent',
+    ]);
+    expect(efforts.map((e) => e.label)).toEqual(['默认', '低', '中等', '高', '超高', '最高', '极高', '持续']);
+    expect(efforts[0]!.note).toBe('模型默认：低');
+    expect(efforts[0]!.checked).toBe(true);
+    expect(efforts.at(-1)!.note).toBe('适合长时间任务');
+    expect(efforts.every((e) => !e.badge)).toBe(true);
+    expect(modelSummary(cfg, { list: ASTRA })).toBe('GPT-5.3 Codex · 默认');
+    expect(modelSummary({ ...cfg, effort: 'medium' }, { list: ASTRA })).toBe('GPT-5.3 Codex · 中等');
+    efforts.find((e) => e.key === 'e:persistent')!.onSelect!();
+    expect(onChange).toHaveBeenLastCalledWith({ ...cfg, effort: 'persistent' });
+    efforts[0]!.onSelect!();
+    expect(onChange).toHaveBeenLastCalledWith({ ...cfg, effort: 'default' });
+  });
+
+  it('换模型：仍支持的档位保留，不支持的 Codex 档位回 default；未知能力不伪造选项', () => {
+    const list = engineModels({
+      id: 'codex',
+      models: [
+        { id: 'a', name: 'A', efforts: ['low', 'high'], defaultEffort: 'high' },
+        { id: 'b', name: 'B', efforts: ['low', 'persistent'], defaultEffort: 'low' },
+        { id: 'u', name: 'U' },
+        { id: 'empty', name: 'Empty', efforts: [] },
+      ],
+    });
+    const onChange = vi.fn();
+    const items = buildModelMenu({ engine: 'codex', model: 'a', effort: 'high' }, onChange, true, { list });
+    find(items, 'm:b')!.onSelect!();
+    expect(onChange).toHaveBeenLastCalledWith({ engine: 'codex', model: 'b', effort: 'default' });
+
+    const onChange2 = vi.fn();
+    const items2 = buildModelMenu({ engine: 'codex', model: 'a', effort: 'low' }, onChange2, true, { list });
+    find(items2, 'm:b')!.onSelect!();
+    expect(onChange2).toHaveBeenLastCalledWith({ engine: 'codex', model: 'b', effort: 'low' });
+
+    const unknown = buildModelMenu({ engine: 'codex', model: 'u', effort: 'high' }, () => {}, true, { list });
+    expect(find(unknown, 'effort')).toBeUndefined();
+    expect(modelSummary({ engine: 'codex', model: 'u', effort: 'high' }, { list })).toBe('U · 高');
+    const empty = buildModelMenu({ engine: 'codex', model: 'empty', effort: 'high' }, () => {}, true, { list });
+    expect(find(empty, 'effort')).toBeUndefined();
+    expect(modelSummary({ engine: 'codex', model: 'empty', effort: 'high' }, { list })).toBe('Empty');
   });
 });

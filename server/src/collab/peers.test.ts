@@ -10,6 +10,7 @@ import { Mailbox } from './mailbox.js';
 import { COLLAB_PORT, CollabPeers } from './peers.js';
 import { createHandler } from '../http.js';
 import { StateStore, Workspaces } from '../workspaces.js';
+import { TestStores } from '../../test-setup/state-stores.js';
 import { DotState } from '../state.js';
 import { defaultCollabWorkspace } from '../paths.js';
 import { Sessions } from '../sessions.js';
@@ -257,6 +258,7 @@ describe('CollabPeers', () => {
 });
 
 describe('/api/collab HTTP 接口', () => {
+  const stores = new TestStores();
   let tmp: string | null = null;
   let server: http.Server | null = null;
 
@@ -265,6 +267,7 @@ describe('/api/collab HTTP 接口', () => {
       await new Promise<void>((r) => server!.close(() => r()));
       server = null;
     }
+    await stores.close();
     if (tmp) {
       fs.rmSync(tmp, { recursive: true, force: true });
       tmp = null;
@@ -275,7 +278,7 @@ describe('/api/collab HTTP 接口', () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-collab-http-'));
     const wsDir = path.join(tmp, 'ws');
     fs.mkdirSync(wsDir);
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     const pins = new Pins(store);
@@ -391,7 +394,7 @@ describe('/api/collab HTTP 接口', () => {
 
   it('POST /api/collab/mail 校验来源 IP、去重回 200 dup:true，无效格式回 400', async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-collab-mail-http-'));
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     const pins = new Pins(store);

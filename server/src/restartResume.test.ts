@@ -12,6 +12,9 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
+
+const stores = new TestStores();
 
 const SID1 = '11111111-1111-4111-8111-111111111111';
 const SID2 = '22222222-2222-4222-8222-222222222222';
@@ -26,13 +29,14 @@ describe('inflight.json 同步原子写与旧格式兼容', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-inflight-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it('同步原子写到 <state>/inflight.json，phase 不变时不重复写盘，支持 drained 与 toolUseId', () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const renameSpy = vi.spyOn(fs, 'renameSync');
 
@@ -108,7 +112,7 @@ describe('inflight.json 同步原子写与旧格式兼容', () => {
       'utf8',
     );
 
-    const store = new StateStore(stateFile);
+    const store = stores.track(new StateStore(stateFile));
     const dots = new DotState(store);
     await store.idle();
 
@@ -127,7 +131,7 @@ describe('inflight.json 同步原子写与旧格式兼容', () => {
   });
 
   it('takeInflight(predicate) 只移除命中条目，保留 waiting-user 原记录', () => {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     dots.markInflight(SID1, dir, 'generating');
     dots.markInflight(SID2, dir, 'waiting-user');
@@ -138,7 +142,7 @@ describe('inflight.json 同步原子写与旧格式兼容', () => {
     expect(dots.getInflight(SID2)?.phase).toBe('waiting-user');
 
     // 重载后 waiting-user 仍在磁盘上
-    const dots2 = new DotState(new StateStore(path.join(dir, 'state.json')));
+    const dots2 = new DotState(stores.track(new StateStore(path.join(dir, 'state.json'))));
     expect(dots2.getInflight(SID2)?.phase).toBe('waiting-user');
   });
 });
@@ -150,9 +154,10 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-resume-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -172,7 +177,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
   it('未知引擎在恢复前停止，保留绑定和队列，不取凭据', async () => {
     vi.useFakeTimers();
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const stops = new StopStore(store);
     const queues = new QueueStore(dots.stateDir);
@@ -203,7 +208,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
   it('对非 waiting-user 会话按 1 秒错峰自动续跑，各 phase 文案正确，waiting-user 不续跑且保留原记录', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
-    const store1 = new StateStore(stateFile);
+    const store1 = stores.track(new StateStore(stateFile));
     store1.state.sessionConfigs[SID1] = CFG;
     store1.state.sessionConfigs[SID2] = CFG;
     store1.state.sessionConfigs[SID3] = CFG;
@@ -219,7 +224,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
     // 模拟重启
     const sent: { id: string; cwd: string; text: string; config: SessionConfig; opts?: Record<string, unknown>; at: number }[] = [];
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2);
     const sendSpy = vi.spyOn(Manager.prototype as any, 'sendInternal').mockImplementation(function (...args: any[]) {
@@ -287,7 +292,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
   it('resumeExtras 扩展点（构造参数与 registerResumeExtras）向续接消息追加内容且异常隔离', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
-    const store1 = new StateStore(stateFile);
+    const store1 = stores.track(new StateStore(stateFile));
     store1.state.sessionConfigs[SID1] = CFG;
     store1.save();
     await store1.idle();
@@ -298,7 +303,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       sent.push({ id: args[0], text: args[2] });
     });
 
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     const m2 = new Manager({
       dots: new DotState(store2),
       sessions: { findCwd: async () => null } as any,
@@ -333,7 +338,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
     const missingCwd = path.join(dir, 'does-not-exist');
-    const store1 = new StateStore(stateFile);
+    const store1 = stores.track(new StateStore(stateFile));
     // SID1 有 config 但 cwd 缺失；SID2 有 cwd 但无 config
     store1.state.sessionConfigs[SID1] = CFG;
     store1.save();
@@ -346,7 +351,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     const sendSpy = vi.spyOn(Manager.prototype as any, 'sendInternal').mockImplementation(() => {});
 
     const T_BOOT = 1_700_000_100_000;
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({
@@ -383,7 +388,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
   it('shutdown 取消尚未触发的错峰续接定时器', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
-    const store1 = new StateStore(stateFile);
+    const store1 = stores.track(new StateStore(stateFile));
     store1.state.sessionConfigs[SID1] = CFG;
     store1.state.sessionConfigs[SID2] = CFG;
     store1.save();
@@ -398,7 +403,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       sent.push(args[0]);
     });
 
-    const store2 = new StateStore(stateFile);
+    const store2 = stores.track(new StateStore(stateFile));
     const m2 = new Manager({
       dots: new DotState(store2),
       sessions: { findCwd: async () => null } as any,
@@ -426,9 +431,10 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -453,7 +459,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
 
     writeJsonl(path.join(dir, 'claude'), ws, realStop);
 
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const st = store.state;
     // 1. stops + autoPinned 幽灵（cwd 存在，无 jsonl）→ 清理
     st.stops[ghostStop] = { kind: 'fatal', reason: 'No conversation found', attempts: 0, state: 'stopped', at: 100 };
@@ -542,7 +548,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
       fs.writeFileSync(claudePath, `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
     }
 
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     const m = new Manager({

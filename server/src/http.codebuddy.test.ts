@@ -16,8 +16,10 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const MAIN_KEY = 'main-key-for-a';
+const stores = new TestStores();
 let tmp: string;
 let servers: http.Server[] = [];
 
@@ -30,6 +32,7 @@ afterEach(async () => {
     await new Promise<void>((r) => s.close(() => r()));
   }
   servers = [];
+  await stores.close();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -40,7 +43,7 @@ interface Opts {
 }
 
 async function start(opts: Opts = {}) {
-  const store = new StateStore(path.join(tmp, 'state.json'));
+  const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
   const sessions = new Sessions(dots);

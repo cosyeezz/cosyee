@@ -25,8 +25,21 @@
 .cz-group-edit-form { display: grid; gap: var(--sp-3); }
 .cz-group-edit-form label { display: grid; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-2); }
 .cz-group-list .ui-sortable__list { gap: var(--sp-2); }
+.cz-group-list .ui-sortable__item:not(.is-dragging) { background: transparent; border-color: transparent; }
+.cz-group-list .ui-sortable__item:not(.is-dragging):is(:hover, :focus-within) { background: var(--vh-current); }
+.cz-group-actions { display: flex; align-items: center; flex-wrap: wrap; margin-left: auto; }
+.cz-group-actions .ui-icon-btn { width: var(--ctl-xl); height: var(--ctl-xl); color: var(--text-2); }
+.cz-group-actions .ui-icon-btn:hover { color: var(--text); }
+.cz-group > .cz-group-line .ui-btn { min-height: var(--ctl-xl); font-size: var(--fs-sm); }
+.cz-group-status .ui-btn {
+  height: auto; min-height: var(--ctl-lg); min-width: 0; white-space: normal;
+  text-align: left; padding-inline: var(--sp-1); line-height: 1.5;
+}
+@media (pointer: coarse) {
+  .cz-group-actions .ui-icon-btn { width: 44px; height: 44px; }
+}
 .cz-group-list .ui-sortable__head {
-  padding: var(--sp-3);
+  padding: var(--sp-3) 0;
   gap: var(--sp-2);
   align-items: center;
 }

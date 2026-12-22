@@ -1,15 +1,14 @@
 // 子代理全局状态管理：读取、乐观更新、竞态保护、异常结构防御与失败回滚。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
-  SUBAGENT_MODES, applySubagentAccountPatch, isDelegateAccountGroup, normalizeDisabledAgents,
-  type SubagentAccountPatch, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentState,
+  applySubagentAccountPatch, isDelegateAccountGroup, normalizeDisabledAgents,
+  type SubagentAccountPatch, type SubagentConfig, type SubagentRoute, type SubagentState,
 } from '@cosyee/shared';
 import { api } from '../core/api';
 import { scheduleIdle } from '../core/idle';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object';
-const isMode = (x: unknown): x is SubagentMode => typeof x === 'string' && (SUBAGENT_MODES as readonly string[]).includes(x);
 const isRoute = (x: unknown): x is SubagentRoute =>
   isObj(x)
   && typeof x.backend === 'string'
@@ -20,12 +19,9 @@ const isRoute = (x: unknown): x is SubagentRoute =>
 /** 校验服务端返回的 SubagentState 结构，防止非预期响应导致渲染崩溃 */
 export function isSubagentState(x: unknown): x is SubagentState {
   if (!isObj(x)) return false;
-  if (!isMode(x.effective)) return false;
   if (!isObj(x.config) || !Array.isArray(x.accounts) || !isObj(x.routeFallbacks)) return false;
   const c = x.config;
-  if (!isMode(c.mode)) return false;
-  if (!isObj(c.native) || !isObj(c.delegate)) return false;
-  if (typeof c.native.model !== 'string' || typeof c.native.effort !== 'string') return false;
+  if (!isObj(c.delegate)) return false;
   if (c.delegate.default !== null && !isRoute(c.delegate.default)) return false;
   return true;
 }
@@ -51,23 +47,14 @@ const routeOf = (c: SubagentConfig, key: string): SubagentRoute | null | undefin
   key === 'default' ? c.delegate.default : c.delegate.agents?.[key.slice('agent:'.length)];
 
 /**
- * 纯函数：把本地修改后的子代理配置（以及可选的 delegate 停用状态 / 已关闭智能体名单）叠加到服务端快照上，
+ * 纯函数：把本地修改后的子代理配置（以及可选的已关闭智能体名单）叠加到服务端快照上，
  * 供乐观更新与 useToolDraft 共用。
  */
 export function overlaySubagentState(
   prev: SubagentState,
   c: SubagentConfig,
-  opts?: { delegateDisabled?: boolean; disabledAgents?: Record<SubagentMode, string[]> },
+  opts?: { disabledAgents?: readonly string[] | { readonly native?: readonly string[]; readonly delegate?: readonly string[] } },
 ): SubagentState {
-  // 若未显式告知 delegate 是否停用，沿用既有启发式：之前默认路线本身可用但仍退回原生时保持退回态
-  const toolDisabled =
-    opts?.delegateDisabled !== undefined
-      ? opts.delegateDisabled
-      : prev.config.mode === 'delegate'
-        && prev.effective === 'native'
-        && hasAccount(prev, prev.config.delegate.default);
-  const defaultOk = hasAccount(prev, c.delegate.default);
-  const effective: SubagentMode = c.mode === 'native' || toolDisabled || !defaultOk ? 'native' : 'delegate';
   const nextFallbacks: Record<string, string> = {};
   for (const [name, reason] of Object.entries(prev.routeFallbacks)) {
     const nextRoute = c.delegate.agents?.[name];
@@ -84,35 +71,26 @@ export function overlaySubagentState(
       if (sameTarget(routeOf(prev.config, key), routeOf(c, key))) nextStatus[key] = status;
     }
   }
-  const fallbackReason =
-    effective === c.mode
-      ? undefined
-      : toolDisabled
-        ? (prev.fallbackReason ?? '委派工具已在工具面板停用')
-        : prev.fallbackReason;
   return {
     ...prev,
     config: c,
-    effective,
     routeFallbacks: nextFallbacks,
     ...(nextStatus ? { routeStatus: nextStatus } : {}),
-    fallbackReason,
-    ...(opts?.disabledAgents !== undefined ? { disabledAgents: opts.disabledAgents } : {}),
+    ...(opts?.disabledAgents !== undefined ? { disabledAgents: normalizeDisabledAgents(opts.disabledAgents) } : {}),
   };
 }
 
 const MAX_ACCOUNT_PATCHES = 128;
 
-/** 配置和账号选项不是同一条版本线。迟到的配置回执仍可确认配置，不能覆盖更新的选项和路线。 */
+/** 迟到的配置回执仍可确认配置，不能覆盖更新的账号选项和路线。 */
 function keepNewerOptions(next: SubagentState, current: SubagentState | null): SubagentState {
   if (current?.accountOptionsRevision === undefined ||
       (next.accountOptionsRevision !== undefined && next.accountOptionsRevision >= current.accountOptionsRevision)) return next;
-  const { defaultAccounts, fallbackReason, routeStatus, ...rest } = next;
+  const { defaultAccounts, routeStatus, ...rest } = next;
   return {
     ...rest, accountOptionsRevision: current.accountOptionsRevision, accounts: current.accounts,
-    effective: current.effective, routeFallbacks: current.routeFallbacks,
+    routeFallbacks: current.routeFallbacks,
     ...(current.defaultAccounts !== undefined ? { defaultAccounts: current.defaultAccounts } : {}),
-    ...(current.fallbackReason !== undefined ? { fallbackReason: current.fallbackReason } : {}),
     ...(current.routeStatus !== undefined ? { routeStatus: current.routeStatus } : {}),
   };
 }
@@ -131,7 +109,6 @@ export function useSubagents(
   const cacheKey = sessionId ?? '';
   const authLostRef = opts?.authLostRef;
   const scope = useMemo(() => ({
-    // 授权拒绝到 React 提交停用之间，异步失败也不能再发起回滚或修复读取。
     get active() { return this.mounted && !authLostRef?.current; },
     mounted: false, seq: 0, connection: 0, pendingSaves: 0, waiting: true,
     confirmed: cache.get(cacheKey)?.state ?? null, patches: new Array<SubagentAccountPatch>(), overflow: false,
@@ -175,8 +152,17 @@ export function useSubagents(
     [cwd, sessionId],
   );
 
-  const normalizeState = (s: SubagentState): SubagentState =>
-    s.disabledAgents !== undefined ? { ...s, disabledAgents: normalizeDisabledAgents(s.disabledAgents) } : s;
+  const normalizeState = (s: SubagentState): SubagentState => {
+    // 丢弃旧版本遗留的模式字段（不启用原生，也不把旧字段带回保存请求）；其它字段原样保留
+    const { mode: _mode, native: _native, ...config } = s.config as SubagentConfig & { mode?: unknown; native?: unknown };
+    const { effective: _effective, fallbackReason: _fallbackReason, ...rest } = s as SubagentState & {
+      effective?: unknown;
+      fallbackReason?: unknown;
+    };
+    return s.disabledAgents !== undefined
+      ? { ...rest, config, disabledAgents: normalizeDisabledAgents(s.disabledAgents) }
+      : { ...rest, config };
+  };
 
   // 同步推进确认基线，连续两帧无需等待 React 提交；增量路径不序列化整个配置。
   const publish = useCallback((state: SubagentState) => {
@@ -307,7 +293,7 @@ export function useSubagents(
       });
   }, [scope, connection, cwd, flash, fetchSubagents, settle]);
 
-  const toggleAgent = useCallback((mode: SubagentMode, name: string, enabled: boolean): Promise<boolean> => {
+  const toggleAgent = useCallback((name: string, enabled: boolean): Promise<boolean> => {
     if (!scope.active || scope.connection !== connection) return Promise.resolve(false);
     scope.cancelIdle?.();
     const seq = ++scope.seq;
@@ -316,10 +302,10 @@ export function useSubagents(
     setSubagents((prev) => {
       if (!prev || !prev.disabledAgents) return prev;
       const cur = normalizeDisabledAgents(prev.disabledAgents);
-      const rest = cur[mode].filter((n) => n !== name);
-      return { ...prev, disabledAgents: { ...cur, [mode]: enabled ? rest : [...rest, name] } };
+      const rest = cur.filter((n) => n !== name);
+      return { ...prev, disabledAgents: enabled ? rest : [...rest, name] };
     });
-    return api.setAgent(mode, name, enabled)
+    return api.setAgent(name, enabled)
       .then((r) => {
         if (!scope.active || scope.connection !== connection) return true;
         scope.pendingSaves--;

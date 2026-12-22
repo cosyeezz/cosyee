@@ -19,6 +19,7 @@ import {
   type ApiModelMap,
   type CachePoint,
   type CliModel,
+  type DelegateEffort,
   type DelegateModel,
   type DelegateModelList,
   type Effort,
@@ -30,7 +31,7 @@ import { DEFAULT_ID } from '../accounts/index.js';
 import { apiFlagEnv, claudeEnv, credStorageDirFor, findClaude, killTree, removePrivateSettings, spawnSpec, writePrivateSettings, watchProxyChild } from '../claude/bin.js';
 import { delegateEnv, delegateMeta, isBackendDirect, PROXY_VARS } from '../proxy/env.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
-import { recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
+import { captureClaudeGeneration, recordClaudeRateLimitEvent } from '../ledger/collect/claudeSnapshots.js';
 import { type Json, LineSplitter, parseLine } from '../transcript.js';
 import {
   BackendError,
@@ -412,7 +413,7 @@ export function resolveClaudeDelegateParams(o: Pick<BackendRunOptions, 'sessionI
 } {
   if (o.sessionId) return { model: null, effort: null };
   const model = o.defaults?.model ?? o.defaults?.parentModel ?? null;
-  const effort = asClaudeEffort(o.defaults?.effort) ?? asClaudeEffort(o.effort) ?? o.defaults?.parentEffort ?? null;
+  const effort = asClaudeEffort(o.defaults?.effort) ?? asClaudeEffort(o.effort) ?? asClaudeEffort(o.defaults?.parentEffort) ?? null;
   return { model, effort };
 }
 
@@ -515,18 +516,20 @@ export function claudeNativeCompactWindow(model: string | null | undefined, apiM
  * 强度沿用 effortsFor：CLI 列表没拉到 / 不在列表里 = 全部 5 档，列表里没有强度 = 不支持（空数组）。
  */
 export function mappedDelegateModels(map: ApiModelMap, list: readonly CliModel[] | null | undefined): DelegateModel[] {
+  const asDelegateEfforts = (efforts: Effort[] | null): DelegateEffort[] =>
+    (efforts ?? []).filter((e): e is DelegateEffort => e !== 'default');
   const out: DelegateModel[] = [];
   const seen = new Set<string>();
   for (const a of ALIAS_ORDER) {
     const t = map.alias?.[a];
     if (!t?.id) continue;
-    out.push({ value: a, displayName: t.label?.trim() || claudeModelDisplayName(t.id), efforts: [...(effortsFor(a, list) ?? [])] });
+    out.push({ value: a, displayName: t.label?.trim() || claudeModelDisplayName(t.id), efforts: asDelegateEfforts(effortsFor(a, list)) });
     seen.add(a).add(t.id);
   }
   for (const e of map.extra ?? []) {
     if (!e.id || seen.has(e.id)) continue;
     seen.add(e.id);
-    out.push({ value: e.id, displayName: e.label?.trim() || e.id, efforts: [...(effortsFor(e.id, list) ?? [])] });
+    out.push({ value: e.id, displayName: e.label?.trim() || e.id, efforts: asDelegateEfforts(effortsFor(e.id, list)) });
   }
   return out;
 }
@@ -548,6 +551,17 @@ export function mapSupportsModel(map: ApiModelMap, model: string): boolean {
 export function mapDefaultModel(map: ApiModelMap): string | null {
   for (const a of ['sonnet', 'opus', 'fable', 'haiku'] as const) if (map.alias?.[a]?.id) return a;
   return map.extra?.find((e) => e.id)?.id ?? null;
+}
+
+/** 仅从已解析的映射推导委派模型，不读取账号或 CLI。 */
+export function cachedMappedDelegateModels(map: ApiConfig['models'], kiro: boolean): DelegateModelList | null {
+  if (!map || !hasModelMapping(map)) return null;
+  const def = kiro && !map.fallback ? mapDefaultModel(map) : null;
+  return {
+    models: mappedDelegateModels(map, null),
+    current: def ? { model: def, effort: null } : null,
+    at: 0,
+  };
 }
 
 /**
@@ -582,6 +596,7 @@ export interface SubagentAccountContext {
 }
 
 export interface ClaudeBackendOptions {
+  claudeGeneration?: (accountId: string) => number | undefined;
   /** 固定 claude 路径（null = 不可用）；不传则调用 findClaude() */
   claudePath?: string | null;
   resolve?: () => string | null;
@@ -628,6 +643,7 @@ export class ClaudeBackend implements DelegateBackend {
   private readonly finishAccountFn?: ClaudeBackendOptions['finishAccount'];
   private readonly resolveAccountFn?: ClaudeBackendOptions['resolveAccount'];
   private readonly apiConfigForFn?: ClaudeBackendOptions['apiConfigFor'];
+  private readonly claudeGeneration?: ClaudeBackendOptions['claudeGeneration'];
   private readonly cliModelListFn?: ClaudeBackendOptions['cliModelList'];
   private readonly accountLabelFn?: ClaudeBackendOptions['accountLabel'];
   private readonly spawnFn: typeof nodeSpawn;
@@ -649,6 +665,7 @@ export class ClaudeBackend implements DelegateBackend {
     this.finishAccountFn = opts.finishAccount;
     this.resolveAccountFn = opts.resolveAccount;
     this.apiConfigForFn = opts.apiConfigFor;
+    this.claudeGeneration = opts.claudeGeneration;
     this.cliModelListFn = opts.cliModelList;
     this.accountLabelFn = opts.accountLabel;
     this.spawnFn = opts.spawn ?? nodeSpawn;
@@ -790,7 +807,7 @@ export class ClaudeBackend implements DelegateBackend {
         };
       }
     }
-    const allEfforts = EFFORTS.map((e) => e.id);
+    const allEfforts = EFFORTS.map((e) => e.id).filter((e): e is DelegateEffort => e !== 'default');
     return {
       models: PRIMARY_MODELS.map((m) => ({ value: m.id, displayName: m.label, efforts: [...allEfforts] })),
       current: null,
@@ -808,13 +825,18 @@ export class ClaudeBackend implements DelegateBackend {
     } catch {
       return null;
     }
-    if (!cfg?.models || !hasModelMapping(cfg.models)) return null;
-    const def = cfg.kiro && !cfg.models.fallback ? mapDefaultModel(cfg.models) : null;
-    return {
-      models: mappedDelegateModels(cfg.models, null),
-      current: def ? { model: def, effort: null } : null,
-      at: 0,
-    };
+    return cachedMappedDelegateModels(cfg?.models, !!cfg?.kiro);
+  }
+
+  private runtimeApiConfig(account: SubagentAccountContext, sessionId?: string): ApiConfig | null {
+    try {
+      return this.apiConfigForFn ? this.apiConfigForFn(account.id) : readApiConfig(account.mainDir);
+    } catch {
+      try {
+        this.finishAccountFn?.(account.id);
+      } catch { /* ignore */ }
+      throw new BackendError('Claude 账号配置不可用', sessionId, account.id);
+    }
   }
 
   private prepareRuntime(
@@ -859,7 +881,8 @@ export class ClaudeBackend implements DelegateBackend {
     if (!claudePath) throw new Error('未安装 Claude CLI');
 
     const account = this.pickAccount(o);
-    const apiCfg = readApiConfig(account.mainDir);
+    const isCurrentQuota = captureClaudeGeneration(account.id, this.claudeGeneration);
+    const apiCfg = this.runtimeApiConfig(account, o.sessionId);
     const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
     const accountName = () => {
       try {
@@ -1112,7 +1135,7 @@ export class ClaudeBackend implements DelegateBackend {
         const msg = parseLine(line);
         if (!msg) return;
         if (msg.type === 'rate_limit_event') {
-          recordClaudeRateLimitEvent(msg, account.id, accountKind, Date.now());
+          recordClaudeRateLimitEvent(msg, account.id, accountKind, Date.now(), isCurrentQuota);
         }
         if (apiCfg && isAuthRetry(msg)) {
           // API / Kiro 账号是静态 Key：401/403 重试不会变好，CLI 却对 401 一律退避重试 10 次（约 170 秒）。
@@ -1222,7 +1245,13 @@ export class ClaudeBackend implements DelegateBackend {
     } catch (e) {
       return { ok: false, detail: errMsg(e) };
     }
-    const apiCfg = readApiConfig(account.mainDir);
+    const isCurrentQuota = captureClaudeGeneration(account.id, this.claudeGeneration);
+    let apiCfg: ApiConfig | null;
+    try {
+      apiCfg = this.runtimeApiConfig(account, o.sessionId);
+    } catch {
+      return { ok: false, detail: 'Claude 账号配置不可用' };
+    }
     const accountKind: LedgerAccountKind = apiCfg?.kiro ? 'kiro' : apiCfg ? 'api' : 'subscription';
     const accountName = () => {
       try {
@@ -1236,7 +1265,10 @@ export class ClaudeBackend implements DelegateBackend {
     let settingsFile: string | null = null;
     let spec: ReturnType<typeof spawnSpec>;
     try {
-      ({ env, settingsFile } = this.prepareRuntime(account, { apiCfg }));
+      // compact 不传 --model，只用生效的默认模型估算原生压缩窗口。
+      const map = apiCfg?.models;
+      const model = map?.fallback || (apiCfg?.kiro && map ? mapDefaultModel(map) : null);
+      ({ env, settingsFile } = this.prepareRuntime(account, { apiCfg, model }));
       const args = buildClaudeCompactArgs(o.sessionId, claudePath, settingsFile);
       spec = spawnSpec(claudePath, args);
     } catch (e) {
@@ -1412,7 +1444,7 @@ export class ClaudeBackend implements DelegateBackend {
         const msg = parseLine(line);
         if (!msg) return;
         if (msg.type === 'rate_limit_event') {
-          recordClaudeRateLimitEvent(msg, account.id, accountKind, Date.now());
+          recordClaudeRateLimitEvent(msg, account.id, accountKind, Date.now(), isCurrentQuota);
         }
         if (apiCfg && isAuthRetry(msg)) {
           if (proc?.pid) {

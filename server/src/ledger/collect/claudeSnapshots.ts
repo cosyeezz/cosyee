@@ -34,6 +34,19 @@ function classifyClaudeWindowKey(rawKey: string): WindowSpec | null {
 export type ClaudeRateLimitListener = (ev: unknown, account: string, at: number) => void;
 let rateLimitListener: ClaudeRateLimitListener | null = null;
 
+/** 只在启动时认领代次。读不到时该进程仅写历史，不能在下一条事件到来时重新认领。 */
+export function captureClaudeGeneration(
+  account: string,
+  read?: (accountId: string) => number | undefined,
+): (() => boolean) | undefined {
+  if (!read) return undefined;
+  const generation = () => {
+    try { return read(account); } catch { return undefined; }
+  };
+  const initial = generation();
+  return () => initial !== undefined && Number.isSafeInteger(initial) && initial > 0 && generation() === initial;
+}
+
 /** 注册 Claude rate_limit_event 监听器（例如喂给 UsageProvider 内存缓存） */
 export function setClaudeRateLimitListener(fn: ClaudeRateLimitListener | null): void {
   rateLimitListener = fn;
@@ -48,16 +61,20 @@ export function recordClaudeRateLimitEvent(
   account: string,
   accountKind: LedgerAccountKind,
   at: number = Date.now(),
+  isCurrent?: () => boolean,
 ): void {
   try {
     if (accountKind !== 'subscription') return;
-    try {
-      rateLimitListener?.(ev, account, at);
-    } catch { /* ignore */ }
-    // 额度被拒（status = rejected）记进委派的额度记忆：重置前类型自己走这个账号的路线直接改走默认
-    try {
-      delegateQuota.noteClaudeRateLimitEvent(ev, account, accountKind);
-    } catch { /* ignore */ }
+    let live = false;
+    try { live = !isCurrent || isCurrent(); } catch { /* 仍记录历史快照 */ }
+    if (live) {
+      try {
+        rateLimitListener?.(ev, account, at);
+      } catch { /* ignore */ }
+      try {
+        delegateQuota.noteClaudeRateLimitEvent(ev, account, accountKind);
+      } catch { /* ignore */ }
+    }
     if (!isObj(ev) || ev.type !== 'rate_limit_event') return;
     const info = ev.rate_limit_info;
     if (!isObj(info)) return;

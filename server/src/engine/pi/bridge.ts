@@ -122,7 +122,7 @@ export class PiBridge {
       bootProfile: opts.bootProfile,
       profile: () => ({
         disabledTools: engine.effectiveDisabled(),
-        disabledAgents: { native: [], delegate: [...(init.disabledAgents?.('delegate') ?? [])] },
+        disabledAgents: [...(init.disabledAgents?.() ?? [])],
       }),
       extra: [
         ...(init.capabilities ? [{def:searchTool, call:async (args:Json) => {
@@ -316,12 +316,13 @@ export class PiBridge {
       }
       const reason = engine.stopForDrain();
       if (reason) {
-        engine.interrupt();
+        // 交接由 EngineCore 在全部并行工具返回后停止。
+        if (!engine.drainingForHandoff) engine.interrupt();
         return reason;
       }
       if (/^(?:subagent|invoke_subagent|define_subagent)$/i.test(tool.name)) return 'Use mcp__cosyee__delegate.';
       return planReason(engine.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
-        mode: 'delegate', delegatePromptSent: true, deny: effectiveDisabled, disabledAgents: [...(init.disabledAgents?.('delegate') ?? [])],
+        deny: effectiveDisabled, disabledAgents: [...(init.disabledAgents?.() ?? [])],
       });
     }
     if (!this.mcp || !Number.isSafeInteger(id) || id < 1) throw new Error('Invalid Pi request');

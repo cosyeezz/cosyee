@@ -10,12 +10,17 @@ import {
   type CachePoint, type SessionConfig,
 } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../../accounts/pi-env.js';
+import { ensurePiCustomCapabilities, readPiCapabilities } from '../../accounts/pi-status.js';
 import { killTreeSync } from '../../claude/bin.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
 import type { RunnerInit } from '../../claude/runner.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { stripInheritedIdentity } from '../../delegate/backend.js';
 import { piSpawnSpec, resolvePiInfo } from '../../delegate/pi.js';
+import {
+  effortToPiLevel, mergePiCapabilities, normalizePiLevel, parsePiThinkingLevels, piLevelToEffort,
+  piModelsRevision, piReloadModelsExtensionSource, PI_RELOAD_MODELS_COMMAND, supportedPiLevels,
+} from '../../delegate/piLevels.js';
 import { PiRpcProcess } from '../../delegate/piRpc.js';
 import { PiUsageAdapter } from '../../delegate/usage/piUsage.js';
 import { readGlobalInjection } from '../../hello/global.js';
@@ -31,6 +36,8 @@ import { TranscriptStore } from '../kit/transcript.js';
 import type { EngineCaps, MainEngine } from '../types.js';
 import { PiBridge } from './bridge.js';
 import { PiEvents, stopInfo } from './events.js';
+
+const modelRevisions = new WeakMap<object, string>();
 
 export interface PiExtra {
   piPath: string;
@@ -105,12 +112,15 @@ export class PiEngine extends EngineCore implements MainEngine {
   private events?: PiEvents;
   private streaming = false;
   private promptFile?: string;
+  private reloadFile?: string;
+  private reloadMarker?: string;
   private model?: Json;
   private level?: string;
   private mode?: string;
   private readonly backgroundKey = randomUUID();
   private backgroundJob?: string;
   private closing = false;
+  private finished = false;
   private file: string;
   private lastUsed?: number;
 
@@ -159,7 +169,6 @@ export class PiEngine extends EngineCore implements MainEngine {
     return this.effectiveDisabled().filter(t => bootSet.has(canonicalCosyeeToolName(t)));
   }
 
-  runningSubagent() { return 'delegate' as const; }
   async liveApply(deny: string[], profileId: string) {
     this.deny = [...deny];
     this.profileId = profileId;
@@ -169,7 +178,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private startInputSources(): StartInputSource[] {
     return [
       { key: 'disabledTools', read: () => JSON.stringify([...this.effectiveDisabled()].sort()) },
-      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.() ?? [])].sort()) },
       { key: 'prompt', read: () => this.buildPrompt(this.options.peerPrompt?.() ?? '') },
       { key: 'globalMain', read: () => readGlobalInjection('main') },
       { key: 'caveman', read: () => this.options.cavemanLevel?.() ?? '' },
@@ -196,7 +205,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private buildPrompt(peerPrompt: string) {
     const segments = bridgePromptParts({
       ...this.skills(), engine: 'pi', peer: peerPrompt, caveman: this.options.cavemanLevel?.() ?? null,
-      disabledTools: this.effectiveDisabled(), disabledAgents: this.options.disabledAgents?.('delegate') ?? [],
+      disabledTools: this.effectiveDisabled(), disabledAgents: this.options.disabledAgents?.() ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
@@ -214,20 +223,18 @@ export class PiEngine extends EngineCore implements MainEngine {
 
   private ensure() {
     if (!this.alive) super.start();
-    return this.startup ??= this.boot().catch(async e => {
-      if (this.proc) {
-        this.proc.dispose();
-        await this.proc.exited;
-      } else {
-        this.cleanup();
-        this.exit(String(e));
-      }
+    return this.startup ??= this.boot().catch(e => {
+      if (this.proc) this.proc.dispose();
+      else this.finishExit(this.closing ? undefined : String(e));
       throw e;
+    }).finally(() => {
+      if (this.closing && !this.proc) this.finishExit();
     });
   }
 
   private async boot() {
     if (proxyPending()) await waitProxyReady();
+    if (this.closing) throw new Error('Pi 已关闭');
     const dir = path.join(cosyeeHome(), 'pi-sessions');
     const { accountDir, piPath } = this.extra;
     const info = resolvePiInfo({ ...process.env, COSYEE_PI: piPath });
@@ -239,23 +246,25 @@ export class PiEngine extends EngineCore implements MainEngine {
     const bootActiveNative = PI_DEFAULT_ACTIVE_NATIVE.filter(t => !bootDisabledSet.has(t));
     const bootProfile = {
       disabledTools: [...bootDisabled],
-      disabledAgents: { native: [], delegate: [...(this.options.disabledAgents?.('delegate') ?? [])] },
+      disabledAgents: [...(this.options.disabledAgents?.() ?? [])],
     };
     const ws = await this.bridge.listen({ bootProfile, canonicalOrder });
-    if (this.closing) {
-      this.bridge.close();
-      return;
-    }
+    if (this.closing) throw new Error('Pi 已关闭');
     ensurePiAgentDir(accountDir);
+    await ensurePiCustomCapabilities(accountDir);
     fs.mkdirSync(dir, { recursive: true });
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     this.promptFile = path.join(dir, randomUUID() + '.md');
     fs.writeFileSync(this.promptFile, this.prompt(), { mode: 0o600 });
+    this.reloadFile = path.join(dir, 'cosyee-reload-' + randomUUID() + '.mjs');
+    fs.writeFileSync(this.reloadFile, piReloadModelsExtensionSource, { mode: 0o600 });
+    this.reloadMarker = path.join(dir, 'reload-' + this.sessionId + '.json');
+    modelRevisions.set(this, piModelsRevision(accountDir));
     // --no-extensions 也会关闭 Pi 自带的 tool_search，只显式加载同一安装包的搜索扩展。
     const search = info.pkgRoot && path.join(info.pkgRoot, 'dist', 'extensions', 'tool-search', 'index.js');
     const args = ['--mode', 'rpc', '--session-dir', dir, '--session', this.file,
       ...(search && fs.existsSync(search) ? ['-e', search] : []),
-      '-e', extensionPath(), '--no-skills', '--no-extensions', '--no-mcp', '--no-approve',
+      '-e', extensionPath(), '-e', this.reloadFile, '--no-skills', '--no-extensions', '--no-mcp', '--no-approve',
       '--append-system-prompt', this.promptFile,
       ...(excludeNative.length ? ['--exclude-tools', excludeNative.join(',')] : [])];
     const spec = /\.[cm]?js$/i.test(piPath)
@@ -264,17 +273,20 @@ export class PiEngine extends EngineCore implements MainEngine {
       ...stripInheritedIdentity(piAccountEnv(accountDir)),
       ...this.options.extraEnv?.(),
       PI_CODING_AGENT_DIR: accountDir,
+      COSYEE_PI_RELOAD_MARKER: this.reloadMarker,
       COSYEE_SESSION_ID: this.sessionId,
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify(canonicalOrder),
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(bootActiveNative),
       ...ws,
     };
+    if (this.closing) throw new Error('Pi 已关闭');
     const proc = this.proc = new PiRpcProcess({ ...spec, env, cwd: this.cwd }, { onEvent: ev => this.receive(ev) });
-    void proc.exited.then(() => {
-      this.cleanup();
-      this.exit(this.closing ? undefined : proc.exitMessage());
+    void proc.exited.then(async () => {
+      await this.startup?.catch(() => {});
+      this.finishExit(this.closing ? undefined : proc.exitMessage());
     });
     await this.state();
+    if (this.closing || !proc.alive) throw new Error('Pi 已关闭');
     this.setBootTools(this.bridge.tools.map(canonicalCosyeeToolName));
     this.captureBootSnapshot();
     this.extra.onNativeId(this.file);
@@ -285,7 +297,7 @@ export class PiEngine extends EngineCore implements MainEngine {
     const state = await this.rpc('get_state');
     if (!this.bridge.tools.length) throw new Error('Pi 扩展未就绪');
     this.model = state.model;
-    this.level = state.thinkingLevel;
+    this.level = normalizePiLevel(state.thinkingLevel) ?? state.thinkingLevel;
     this.file = state.sessionFile ?? this.file;
     this.usage.setModel(this.model?.id, this.model?.contextWindow);
     return state;
@@ -312,14 +324,59 @@ export class PiEngine extends EngineCore implements MainEngine {
     const slash = model.indexOf('/');
     const provider = slash < 0 ? this.model?.provider : model.slice(0, slash);
     const modelId = model.slice(slash + 1);
-    if (provider !== this.model?.provider || modelId !== this.model?.id) {
-      const next = await this.rpc('set_model', { provider, modelId });
-      this.model = { provider, id: modelId, ...next };
-      this.usage.setModel(modelId, next.contextWindow);
+    const modelChanged = provider !== this.model?.provider || modelId !== this.model?.id;
+    const reload = await this.syncModelConfig();
+    const syncModel = modelChanged || reload === 'reloaded';
+    let nextModel: Json | undefined;
+    if (syncModel) {
+      try {
+        nextModel = await this.rpc('set_model', { provider, modelId });
+      } catch (e) {
+        if (reload === 'reloaded') {
+          const detail = e instanceof Error && e.message ? '（' + e.message + '）' : '';
+          throw new Error('Pi 模型配置已更新，当前会话无法重新同步模型，请重新打开会话' + detail);
+        }
+        throw e;
+      }
     }
-    if (this.level !== effort) {
-      await this.rpc('set_thinking_level', { level: effort });
-      this.level = effort;
+    let baseLevels: string[] | null = null;
+    try {
+      baseLevels = parsePiThinkingLevels(await this.rpc('get_available_thinking_levels'));
+    } catch { /* 旧版 Pi 没有该命令时用模型元数据兜底，不补固定列表 */ }
+    if (baseLevels === null) {
+      const meta = syncModel ? nextModel : this.model;
+      baseLevels = supportedPiLevels(meta && typeof meta === 'object' && !Array.isArray(meta)
+        ? meta as { reasoning?: unknown; thinkingLevelMap?: unknown } : {});
+    }
+    const merged = mergePiCapabilities(baseLevels, readPiCapabilities(this.extra.accountDir)[modelId]);
+    const targetLevel = effortToPiLevel(effort);
+    if (!targetLevel || !merged.levels.includes(targetLevel)) {
+      if (reload === 'pending') {
+        throw new Error('Pi 模型配置已更新，当前回合仍在进行，无法安全重载模型；请等待本轮结束后重试，或重新打开会话');
+      }
+      throw new Error('当前模型不支持该思考强度：' + effort);
+    }
+    const levelChanged = syncModel || this.level !== targetLevel;
+    if (levelChanged) await this.rpc('set_thinking_level', { level: targetLevel });
+    if (syncModel || levelChanged) {
+      const actual = await this.rpc('get_state');
+      const sm = actual.model && typeof actual.model === 'object' && !Array.isArray(actual.model) ? actual.model as Json : null;
+      const actualProvider = typeof sm?.provider === 'string' ? sm.provider : undefined;
+      const actualId = typeof sm?.id === 'string' ? sm.id : undefined;
+      if (syncModel && ((provider !== undefined && actualProvider !== provider) || actualId !== modelId)) {
+        throw new Error('Pi 没有采用指定模型');
+      }
+      const actualLevel = normalizePiLevel(actual.thinkingLevel);
+      if (!actualLevel || actualLevel !== targetLevel) throw new Error('Pi 没有采用指定思考档位');
+      if (sm && actualProvider && actualId) this.model = sm;
+      else if (syncModel) this.model = { provider, id: modelId, ...nextModel };
+      this.level = actualLevel;
+      if (typeof actual.sessionFile === 'string') this.file = actual.sessionFile;
+      if (actualId || typeof sm?.contextWindow === 'number') {
+        const window = typeof sm?.contextWindow === 'number'
+          ? sm.contextWindow : typeof nextModel?.contextWindow === 'number' ? nextModel.contextWindow : undefined;
+        this.usage.setModel(actualId ?? modelId, window);
+      }
     }
     if (this.mode !== permissionMode) {
       if (permissionMode === 'plan') {
@@ -331,7 +388,46 @@ export class PiEngine extends EngineCore implements MainEngine {
       this.options.hooks.onMode?.(permissionMode);
       this.emit({ type: 'mode', mode: permissionMode });
     }
-    this.options.hooks.onSettings({ model, effort });
+    const actualModel = this.model && typeof this.model.provider === 'string' && typeof this.model.id === 'string'
+      ? this.model.provider + '/' + this.model.id : model;
+    const applied = piLevelToEffort(this.level ?? targetLevel);
+    this.options.hooks.onSettings({ model: actualModel, effort: applied as SessionConfig['effort'] });
+  }
+
+  /** 空闲发送前发现 models.json 变化时，通过扩展命令让运行中的 Pi 重载模型；不中断在途回合 */
+  private async syncModelConfig(): Promise<'none' | 'reloaded' | 'pending'> {
+    const dir = this.extra.accountDir;
+    const revision = piModelsRevision(dir);
+    const previous = modelRevisions.get(this);
+    if (previous === undefined) {
+      modelRevisions.set(this, revision);
+      return 'none';
+    }
+    if (previous === revision) return 'none';
+    if (this.streaming) return 'pending';
+    const reopen = 'Pi 模型配置已更新，但当前会话无法安全重载模型，请重新打开会话';
+    const marker = this.reloadMarker;
+    if (!marker) throw new Error(reopen);
+    try {
+      try { fs.rmSync(marker, { force: true }); } catch { /* ignore */ }
+      const commandData = await this.rpc('get_commands');
+      const commands = Array.isArray(commandData.commands) ? commandData.commands as Json[] : [];
+      if (!commands.some((c) => c && c.name === PI_RELOAD_MODELS_COMMAND)) throw new Error(reopen);
+      const result = await this.rpc('prompt', { message: '/' + PI_RELOAD_MODELS_COMMAND });
+      if (!result || result.disposition !== 'handled') throw new Error(reopen);
+      let markerResult: Json | null = null;
+      try { markerResult = JSON.parse(fs.readFileSync(marker, 'utf8')) as Json; } catch { /* handled below */ }
+      if (!markerResult || markerResult.ok !== true) {
+        const detail = typeof markerResult?.error === 'string' && markerResult.error ? '：' + markerResult.error : '';
+        throw new Error('Pi 模型配置已更新，但当前会话未能安全重载模型' + detail + '，请重新打开会话');
+      }
+      modelRevisions.set(this, piModelsRevision(dir));
+      return 'reloaded';
+    } catch (e) {
+      if (e instanceof Error && e.message.includes('请重新打开会话')) throw e;
+      const detail = e instanceof Error && e.message ? '（' + e.message + '）' : '';
+      throw new Error(reopen + detail);
+    }
   }
 
   async enterPlanMode() {
@@ -436,6 +532,12 @@ export class PiEngine extends EngineCore implements MainEngine {
       }
     }
     this.events?.push(ev, this.usage.window() ?? 0);
+  }
+
+  /** 交接不能等下一次轮询。仅刷新由委派产生的计数，保留其他后台任务。 */
+  settleWaiting(): void {
+    const waiting = this.waitingDetail(true);
+    if (waiting?.delegates && !waiting.queued && !waiting.awaited) this.syncJobs();
   }
 
   private syncJobs() {
@@ -572,16 +674,21 @@ export class PiEngine extends EngineCore implements MainEngine {
     this.stopBackgroundPoll();
     this.bridge.close();
     if (this.promptFile) fs.rmSync(this.promptFile, { force: true });
+    if (this.reloadFile) fs.rmSync(this.reloadFile, { force: true });
+    if (this.reloadMarker) fs.rmSync(this.reloadMarker, { force: true });
+  }
+
+  private finishExit(reason?: string) {
+    if (this.finished) return;
+    this.finished = true;
+    try { this.cleanup(); } finally { this.exit(reason); }
   }
 
   override shutdown() {
     this.closing = true;
     super.shutdown();
     if (this.proc) this.proc.dispose();
-    else {
-      this.cleanup();
-      this.exit();
-    }
+    else if (!this.startup) this.finishExit();
   }
 
   kill() { this.shutdown(); }

@@ -13,13 +13,13 @@ import {
 } from '../../claude/runner.js';
 import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
 import { type PromptStore, sanitizeQuestions } from '../../claude/promptStore.js';
-import type { QueueStore } from '../../claude/queueStore.js';
+import type { QueuedMessageHeldReason, QueueStore } from '../../claude/queueStore.js';
 import type { DecisionStore } from '../../claude/decisionStore.js';
 import { captureInputs, changedInputs, type StartInputSource } from '../../claude/startInputs.js';
 
 const EVENT_BUFFER_MAX = 100_000;
 type Json = Record<string, unknown>;
-type Item = QueueItem & { source?: CosyeeUserEvent['source'] };
+type Item = QueueItem & { held?: QueuedMessageHeldReason; source?: CosyeeUserEvent['source'] };
 
 export interface Delivery {
   id: string;
@@ -303,8 +303,25 @@ export class EngineCore {
       // 切换账号且还在等后台任务结果：继续等任务跑完，不提前收尾
       if (this.limbo && !(reason === 'account' && this.awaited > 0)) {
         this.finishTurn();
-      }
+      } else if (reason === 'handoff') this.stopAtHandoffBoundary();
     }
+  }
+
+  get drainingForHandoff(): boolean {
+    return this._drainReason === 'handoff';
+  }
+
+  /** 工具结束和下一项开始可能在同一批事件中。等事件处理完，确认没有并行工具再停生成。 */
+  private stopAtHandoffBoundary(): void {
+    if (!this.drainingForHandoff || this._status !== 'running') return;
+    queueMicrotask(() => {
+      if (!this.drainingForHandoff || this._status !== 'running' || this.interrupted) return;
+      if (this.prompts.length) {
+        this.cancelCards(false);
+        this.syncPhase();
+      }
+      if (!this.activeToolUses.size) this.interrupt();
+    });
   }
 
   /** 在工具边界实际拦停时调用。 */
@@ -346,7 +363,7 @@ export class EngineCore {
     return this.queue.map(({ source: _source, ...q }) => q);
   }
 
-  private setQueue(items: Array<QueueItem & { source?: CosyeeUserEvent['source'] }>): void {
+  private setQueue(items: Item[]): void {
     if (items.length === 0 && this.queue.length === 0) return;
     this.queue = items;
     this.hooks.onQueue?.(this.queueItems());
@@ -354,7 +371,7 @@ export class EngineCore {
   }
 
   /** 按 id 去重插入或更新一条内存队列项 */
-  private upsertQueueItem(item: QueueItem & { source?: CosyeeUserEvent['source'] }): void {
+  private upsertQueueItem(item: Item): void {
     const idx = this.queue.findIndex((q) => q.id === item.id);
     if (idx >= 0) {
       const next = this.queue.slice();
@@ -366,7 +383,7 @@ export class EngineCore {
   }
 
   /** 把一条消息移出排队列表（已开始 / 已完成 / 被取消 / 被拒绝）；返回被移出的记录 */
-  private takeQueued(id: string): (QueueItem & { source?: CosyeeUserEvent['source'] }) | undefined {
+  private takeQueued(id: string): Item | undefined {
     const i = this.queue.findIndex((q) => q.id === id);
     if (i < 0) return undefined;
     const item = this.queue[i]!;
@@ -973,6 +990,7 @@ export class EngineCore {
     this._phase = phase;
     this._phaseToolUseId = tid;
     this.hooks.onPhase?.(phase, tid);
+    if (phase !== 'tool-running') this.stopAtHandoffBoundary();
   }
 
   private syncPhase(): void {
@@ -996,5 +1014,6 @@ export class EngineCore {
     if (this._status === s && !error) return;
     this._status = s;
     this.hooks.onStatus(s, error);
+    if (s === 'running') this.stopAtHandoffBoundary();
   }
 }

@@ -221,7 +221,7 @@ export function MemoDetailBody({
   return (
     <div className="vh-dscroll">
       <div className="vh-dhead">
-        <MemoTile large title={title} />
+        <MemoTile large title={title} note={!isLogin} host={isLogin ? itemHost(item) : undefined} />
         <div className="vh-dhead__text">
           <div className="vh-dhead__title-row">
             <h2>{title}</h2>

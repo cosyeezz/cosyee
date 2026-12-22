@@ -1,0 +1,619 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AccountDelta, AccountDeltaMessage, AccountFamily, AccountFamilyStates, AccountKey, AccountMutationResult,
+  AccountSnapshot, AccountUsage, KiroBalance, SubagentAccountOption, UsageInfo,
+} from '@cosyee/shared';
+import type { AccountSnapshots } from '../accountSnapshotRoute.js';
+import {
+  accountsRoot, agyAccountsRoot, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
+  kirocliHomeRoot, subagentAccountDir,
+} from '../paths.js';
+import { AccountCollector, type AccountCollectorDeps } from './account-collector.js';
+import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
+import { localCredFile } from './codebuddy-env.js';
+import { AccountSnapshotIndex } from './account-snapshot.js';
+import type { KiroRuntime } from './subagent-accounts.js';
+import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
+
+interface RefreshSource {
+  captureAccount?(id: string): () => boolean;
+  observeLocalLogin?(id: string, generation: number, signal: AbortSignal): Promise<void>;
+  supportsSnapshotRefresh(id: string): boolean;
+  refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
+  isLoggingIn(id: string): boolean;
+}
+
+interface AccountServiceDeps {
+  db: AccountDatabase;
+  /** 只查宿主内存中的库引用；状态订阅失败时宿主会清掉它。 */
+  isOpen?(): boolean;
+  onUnavailable?(): void;
+  onUsageInvalid?(id: string): void;
+  onGenerationChange?(key: AccountKey, identityChanged: boolean, kiro: boolean): void;
+  scheduler: AccountCollectorDeps['scheduler'];
+  broadcast(message: AccountDeltaMessage): void;
+  onPublished?(): void;
+  running(key: AccountKey): number;
+  occupied(key: AccountKey): boolean;
+  families(): AccountFamilyStates;
+  kiroRuntime?(id: string, generation: number): KiroRuntime;
+  sources: Record<Exclude<AccountFamily, 'claude'>, RefreshSource> & {
+    claude: {
+      currentUsageGeneration?(id: string): number | undefined;
+      isLoggingIn(id: string): boolean;
+      observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
+    };
+  };
+  usage(id: string, dir: string | null, signal: AbortSignal): Promise<UsageInfo | null>;
+  balance(id: string, dir: string, signal: AbortSignal): Promise<KiroBalance | null>;
+  record(id: string, sample: Sample, at: number): void;
+  cleanupKiro(id: string, dir: string, recheck: () => void): Promise<'clean' | 'retry'>;
+}
+
+type KiroTarget = { id: string; generation: number };
+interface ProjectionBatch {
+  families: Set<AccountFamily>;
+  kiro: Map<string, KiroTarget> | 'all';
+}
+
+const HISTORY_LIMIT = 128;
+const roots = {
+  claude: accountsRoot, agy: agyAccountsRoot, codex: codexAccountsRoot,
+  codebuddy: codebuddyAccountsRoot, dsh: dshAccountsRoot, pi: piAccountsRoot,
+};
+const token = ({ family, id }: AccountKey) => `${family}:${id}`;
+type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 'removedAt' | 'identityHash'> & {
+  kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
+};
+type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
+
+/** HTTP 读只走内存；数据库通知同步生成唯一的回执与广播，采集不依赖旧列表通知。 */
+export class AccountService implements AccountSnapshots {
+  private index?: AccountSnapshotIndex;
+  private version = 0;
+  private readonly history: AccountDelta[] = [];
+  private readonly targets = new Map<string, Target>();
+  private readonly collector: AccountCollector;
+  private readonly unsubscribe: () => void;
+  private retry?: NodeJS.Timeout;
+  private started = false;
+  private stopped = false;
+  private projection?: ProjectionBatch;
+  private projecting = false;
+  private readonly seeds = new Map<string, Target>();
+  private readonly seeding = new Map<string, { controller: AbortController; result: Promise<void> }>();
+  private readonly direct = new Map<string, Set<AbortController>>();
+  private readonly receipts = new WeakMap<Promise<boolean>, Promise<boolean>>();
+  private seedTask?: NodeJS.Immediate;
+  private readonly removedNames = new Map<string, string>();
+  private readonly pending = new Map<string, { generation: number; controller: AbortController; result: Promise<Sample | null> }>();
+  readonly purge: AccountSnapshots['purge'];
+
+  constructor(private readonly deps: AccountServiceDeps) {
+    this.collector = new AccountCollector({
+      scheduler: deps.scheduler,
+      get: key => this.available() ? this.targets.get(token(key)) : undefined,
+      // 注册、暂停恢复、换代只查能力，不在提交栈中检查文件或 CLI。
+      supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
+      refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
+    });
+    const purge = createAccountPurge(deps.db, {
+      inspect: row => this.protection(row),
+      cleanupExternal: async (row, recheck) => {
+        if (row.family !== 'claude' || row.api?.kind !== 'kiro' || !row.dir) return 'retry';
+        recheck();
+        return deps.cleanupKiro(row.id, row.dir, recheck);
+      },
+    });
+    this.purge = async raw => { this.ready(); await purge(raw); };
+    this.rebuild(true);
+    this.unsubscribe = deps.db.subscribe(event => this.commit(event));
+  }
+
+  start(): void {
+    if (this.started || !this.available()) return;
+    this.started = true;
+    if (this.projection) this.queueProjection(this.projection);
+    this.collector.start(this.targets.values());
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.projection = undefined;
+    this.history.length = 0;
+    this.unsubscribe();
+    this.collector.stop();
+    for (const task of this.pending.values()) task.controller.abort();
+    clearTimeout(this.retry);
+    clearImmediate(this.seedTask);
+    this.seeds.clear();
+    for (const { controller } of this.seeding.values()) controller.abort();
+    for (const tasks of this.direct.values()) for (const controller of tasks) controller.abort();
+  }
+
+  private open(): boolean {
+    if (!this.stopped && this.deps.isOpen && !this.deps.isOpen()) {
+      this.stop();
+      this.deps.onUnavailable?.();
+    }
+    return !this.stopped;
+  }
+
+  private available(): boolean { return this.open() && !!this.index; }
+
+  private ready() {
+    if (!this.available() || !this.index) throw new Error('账号快照暂不可用');
+    return this.index;
+  }
+
+  /** 只记运行态信号，不保存配置。启动前先合并；同栈业务提交已覆盖的变化无需再写。 */
+  notifyProjection(families: readonly AccountFamily[], kiroTargets?: readonly KiroTarget[] | 'all'): void {
+    if (this.projecting || !this.available()) return;
+    const batch: ProjectionBatch = this.projection ?? { families: new Set(), kiro: new Map() };
+    for (const family of families) batch.families.add(family);
+    if (kiroTargets === 'all') batch.kiro = 'all';
+    else if (kiroTargets && batch.kiro !== 'all') {
+      for (const { id, generation } of kiroTargets) {
+        const target = this.targets.get(`claude:${id}`);
+        if (target?.kiro && target.generation === generation) batch.kiro.set(id, { id, generation });
+      }
+    }
+    if (this.projection || (!batch.families.size && batch.kiro !== 'all' && !batch.kiro.size)) return;
+    this.projection = batch;
+    if (this.started) this.queueProjection(batch);
+  }
+
+  private queueProjection(batch: ProjectionBatch) {
+    queueMicrotask(() => {
+      if (batch !== this.projection || !this.available() || !this.index) return;
+      this.projection = undefined;
+      // 比较与数据库订阅均为同步调用，不从本次投影发布反向排入下一轮。
+      this.projecting = true;
+      try {
+        const targets = batch.kiro === 'all' ? 'all' : batch.kiro.size ? [...batch.kiro.values()] : undefined;
+        const changes = this.index.projectionChanges([...batch.families], targets);
+        if (changes.length && this.available()) this.deps.db.write(changes);
+      } catch {
+        if (this.open()) console.error('[accounts] 运行态投影更新失败');
+      } finally {
+        this.projecting = false;
+      }
+    });
+  }
+
+  snapshot(): AccountSnapshot { return this.ready().snapshot(); }
+  activeId(family: AccountFamily): string | null { return this.ready().activeId(family); }
+  activeClaudeDir(): string | null { return this.ready().activeClaudeDir(); }
+  subagentModelSource(key: AccountKey) { return this.ready().subagentModelSource(key); }
+  subagentAccounts(kirocliInstalled: boolean): SubagentAccountOption[] {
+    return this.ready().subagentAccounts(kirocliInstalled);
+  }
+  accountUsage(key: AccountKey): Omit<AccountUsage, 'boundSessions'> | undefined {
+    return this.ready().accountUsage(key);
+  }
+  revision(): number { this.ready(); return this.version; }
+  refresh(key: AccountKey): Promise<boolean> {
+    const target = this.targets.get(token(key));
+    const work = this.collector.refresh(key);
+    if (!target) return work;
+    const shared = this.receipts.get(work);
+    if (shared) return shared;
+    // 本地换号与登录同批提交会取消旧代采集。只确认已写入的本地状态，不续探旧代。
+    const result = work.then(ok => ok || (target.localChanged === true && this.available()));
+    this.receipts.set(work, result);
+    return result;
+  }
+
+  result(since: number): AccountMutationResult {
+    // 停机窗口只确认已知提交版本，不再读库，也不从失效投影发帧。
+    if (!this.open()) return { revision: this.version, delta: null };
+    const revision = this.revision();
+    const count = revision - since;
+    if (!Number.isSafeInteger(since) || count < 1 || count > this.history.length) return { revision, delta: null };
+    const start = this.history.length - count;
+    for (let i = 0; i < count; i++) {
+      const frame = this.history[start + i];
+      if (frame?.baseRevision !== since + i || frame.revision !== since + i + 1) return { revision, delta: null };
+    }
+    if (count === 1) return { revision, delta: structuredClone(this.history[start]) };
+    return { revision, delta: null, deltas: structuredClone(this.history.slice(start)) };
+  }
+
+  /** 账本按键复用展示白名单；软移除后保留墓碑备注，绝不调用旧列表或探测登录。 */
+  ledgerName(key: AccountKey): string | null {
+    const row = this.ready().view(key);
+    if (!row) return this.removedNames.get(token(key)) || null;
+    const name = row.family === 'claude' ? row.name : row.family === 'codebuddy' ? row.nickname : row.email;
+    return row.label || name || (row.isDefault ? '默认账号' : null);
+  }
+
+  private track(row: AccountRecord, initial = false) {
+    const { family, id, generation, disabled, removedAt } = row;
+    const key = { family, id };
+    const tag = token(key);
+    const old = this.targets.get(tag);
+    // 同代改名、分组及观测提交不触发登录读取或重新检查 CLI。
+    if (removedAt === null && generation === old?.generation && disabled === old.disabled) return;
+    const target = { ...key, generation, disabled, removedAt, identityHash: row.identityHash,
+      kiro: row.api?.kind === 'kiro', hidden: row.hiddenIdentity !== undefined };
+    if (removedAt !== null) this.targets.delete(tag);
+    else this.targets.set(tag, target);
+    if (old) {
+      if (old.kiro && this.projection && this.projection.kiro !== 'all') this.projection.kiro.delete(id);
+      // 单独停用/恢复也递增代次，但不代表换号，不能解除路由的额度限制。
+      const changed = removedAt !== null || old.identityHash !== row.identityHash || old.hidden !== target.hidden
+        || old.kiro !== target.kiro || old.disabled === disabled || generation !== old.generation + 1;
+      if (old.observing && !old.observing.aborted && generation === old.generation + 1 && changed
+        && removedAt === null && !disabled && !target.hidden && row.observation?.login.checkedAt != null) old.localChanged = true;
+      this.invalidate(old, changed, old.kiro || target.kiro);
+    }
+    this.collector.reconcile(key);
+    if (removedAt !== null || disabled || (family !== 'claude' && !this.deps.sources[family].observeLocalLogin)) return;
+    if (!initial && !old?.disabled && (row.hiddenIdentity || row.observation?.login.checkedAt != null)) return;
+    this.seeds.set(tag, target);
+    this.scheduleSeeds();
+  }
+
+  private invalidate({ family, id }: Target, identityChanged: boolean, kiro: boolean) {
+    const key = { family, id };
+    const tag = token(key);
+    this.seeds.delete(tag);
+    this.seeding.get(tag)?.controller.abort();
+    if (family === 'claude') this.pending.get(id)?.controller.abort();
+    for (const task of this.direct.get(tag) ?? []) task.abort();
+    this.deps.onGenerationChange?.(key, identityChanged, kiro);
+  }
+
+  private async collect(key: AccountKey, generation: number, signal: AbortSignal, manual: boolean) {
+    const { db, sources } = this.deps;
+    const { family, id } = key;
+    const current = () => {
+      if (signal.aborted || !this.available() || sources[family].isLoggingIn(id)) return;
+      const row = db.get(key);
+      if (row?.generation === generation && row.removedAt === null && !row.disabled) return row;
+    };
+    const before = current();
+    if (!before) return false;
+    assertAccountAvailable(db, key);
+    const lease = acquireAccountUse(db, key, 'collection');
+    // 和启动播种一样，隐藏的本机账号只能核对原址身份，绝不允许探额度。
+    if (!lease && !(id === 'default' && before.hiddenIdentity && (family === 'codex' || family === 'claude'))) return false;
+    try {
+      const tag = token(key);
+      this.seeds.delete(tag);
+      const seed = this.seeding.get(tag);
+      const target = this.targets.get(tag);
+      if (!target || target.generation !== generation) return false;
+      target.observing = signal;
+      try {
+        if (seed && !seed.controller.signal.aborted) await seed.result;
+        else if (family === 'claude') {
+          if (!await sources.claude.observeStatus(id, generation, signal)) return false;
+        } else await sources[family].observeLocalLogin?.(id, generation, signal);
+      } finally {
+        if (target.observing === signal) delete target.observing;
+      }
+      const row = current();
+      if (!lease || !row || row.hiddenIdentity) return false;
+      const o = row.observation;
+      const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
+      if (o?.login.status !== 'loggedIn' || family === 'pi' || o.authMode === 'apiKey'
+          || (row.api && row.api.kind !== 'kiro')) return observed;
+      // 本机身份未能确认时，不用旧观测推断当前仍可采集。
+      if (!observed && (family !== 'claude' || seed)) return false;
+      if (!manual && o.quota.status === 'ok' && Date.now() - o.quota.fetchedAt < 180_000) {
+        return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
+      }
+      if (family === 'claude') return !!await this.sample(row, signal);
+      const source = sources[family];
+      if (!source.supportsSnapshotRefresh(id)) return observed;
+      if (!current() || !await source.refreshSnapshot(id, generation, signal)) return false;
+      const saved = current()?.observation;
+      return !!saved && (observed || saved.login.checkedAt !== o.login.checkedAt || saved.quota.checkedAt !== o.quota.checkedAt
+        || saved.credits?.checkedAt !== o.credits?.checkedAt);
+    } finally {
+      // 取消可以先应答，底层任务结束后才归还目录。
+      lease?.release();
+    }
+  }
+
+  // 与额度调度独立：提交栈内不做文件 IO，每轮只派发空闲名额，取消后等实际退出再复用。
+  private scheduleSeeds() {
+    if (this.stopped || this.seedTask || !this.seeds.size || this.seeding.size >= 2) return;
+    this.seedTask = setImmediate(() => {
+      this.seedTask = undefined;
+      if (!this.available()) return;
+      for (const [tag, target] of this.seeds) {
+        if (this.seeding.size >= 2) break;
+        if (this.seeding.has(tag)) continue;
+        this.seeds.delete(tag);
+        const controller = new AbortController();
+        const result = Promise.resolve().then(() => this.seed(target, controller.signal)).finally(() => {
+          this.seeding.delete(tag);
+          this.scheduleSeeds();
+        });
+        this.seeding.set(tag, { controller, result });
+      }
+    });
+  }
+
+  private async seed(key: Target, signal: AbortSignal) {
+    const { family, id, generation } = key;
+    try {
+      if (signal.aborted || !this.available() || this.deps.sources[family].isLoggingIn(id)) return;
+      assertAccountAvailable(this.deps.db, key);
+      const lease = acquireAccountUse(this.deps.db, key, 'collection');
+      // 唯一例外：不可清理的隐藏 default 只允许本族在本地核对是否换号。
+      if (!lease && (id !== 'default' || (family !== 'claude' && family !== 'codex') || !this.deps.db.get(key)?.hiddenIdentity)) return;
+      try {
+        if (family === 'claude') await this.deps.sources.claude.observeStatus(id, generation, signal);
+        else await this.deps.sources[family].observeLocalLogin?.(id, generation, signal);
+      } finally {
+        lease?.release();
+      }
+    } catch { /* 本地状态未知：不覆盖上次观测，不记录私有错误。 */ }
+  }
+
+  private rebuild(initial = false) {
+    const data = this.deps.db.snapshot(true);
+    const index = new AccountSnapshotIndex(data, this.deps);
+    const previous = new Set(this.targets.keys());
+    this.removedNames.clear();
+    if (data.accounts.some(row => row.removedAt !== null)) {
+      for (const row of index.snapshot().removed) this.removedNames.set(token(row), row.label);
+    }
+    this.index = index;
+    this.version = data.revision;
+    this.history.length = 0;
+    for (const row of data.accounts) {
+      previous.delete(token(row));
+      this.track(row, initial);
+    }
+    for (const tag of previous) {
+      const key = this.targets.get(tag)!;
+      this.targets.delete(tag);
+      this.invalidate(key, true, key.kiro);
+      this.collector.reconcile(key);
+    }
+    this.scheduleSeeds();
+    clearTimeout(this.retry);
+  }
+
+  private publish(delta: AccountDelta) {
+    if (!this.open()) return;
+    this.deps.broadcast({ t: 'accounts.delta', delta });
+    // 委派展示是独立的订阅者，通知失败不能使已发布的账号版本失效。
+    if (!this.stopped) {
+      try { this.deps.onPublished?.(); } catch { console.error('[accounts] 委派候选通知失败'); }
+    }
+  }
+
+  private commit(event: AccountCommit) {
+    if (this.index && event.revision <= this.version) return;
+    try {
+      if (!this.open()) return;
+      const changed = this.deps.db.readCommit(event);
+      const delta = this.ready().apply(event, changed);
+      this.version = delta.revision;
+      // apply 只返回白名单帧。广播与回执均不向外暴露历史中的可变引用。
+      if (this.history.length === HISTORY_LIMIT) this.history.shift();
+      this.history.push(delta);
+      for (const key of delta.removedRemovals ?? []) this.removedNames.delete(token(key));
+      for (const row of delta.removedUpserts ?? []) this.removedNames.set(token(row), row.label);
+      for (const row of changed.accounts) this.track(row);
+      this.publish(structuredClone(delta));
+    } catch {
+      console.error('[accounts] 账号增量同步失败，重建快照');
+      this.recover(event.revision);
+    } finally {
+      // 先运行的 StateStore 订阅关库或重建失败时，提交事件仍能确认停机回执的版本，不能用旧帧。
+      if (Number.isSafeInteger(event.revision) && event.revision > this.version) this.version = event.revision;
+    }
+  }
+
+  private recover(revision: number) {
+    if (!this.open()) return;
+    this.history.length = 0;
+    this.projection = undefined;
+    this.index = undefined;
+    clearTimeout(this.retry);
+    try {
+      this.rebuild();
+      // SQLite 的首个版本为 1。以 0 为基线显式触发客户端补读，不能广播伪造的连续空帧。
+      this.publish({ baseRevision: 0, revision: this.version, upserts: [], removals: [] });
+    } catch {
+      this.index = undefined;
+      console.error('[accounts] 账号快照不可用，将重试同步', revision);
+      this.retry = setTimeout(() => this.recover(revision), 5000).unref();
+    }
+  }
+
+  private current(id: string, generation?: number) {
+    if (!this.available()) return;
+    if (this.deps.sources.claude.isLoggingIn(id)) {
+      this.cancelUsage(id);
+      return;
+    }
+    const key = { family: 'claude', id } as const;
+    if (!this.targets.has(token(key))) return;
+    assertAccountAvailable(this.deps.db, key);
+    const row = this.deps.db.get(key);
+    if (row && !row.disabled && row.removedAt === null && !row.hiddenIdentity &&
+        (generation === undefined || row.generation === generation)) return row;
+  }
+
+  /** 用量面板直读不经过 collector，也要等底层 RPC / 临时 CLI 真正返回。 */
+  async directUsage<T>(key: AccountKey & { family: 'agy' | 'codex' }, dir: string | null,
+    read: (signal: AbortSignal) => Promise<T>, accept: (value: T, generation: number, at: number) => UsageInfo | null,
+    onIdentityInvalid?: () => void,
+  ): Promise<UsageInfo | null> {
+    const { db, sources } = this.deps;
+    const current = () => {
+      if (!this.available() || sources[key.family].isLoggingIn(key.id)) return;
+      const row = db.get(key);
+      if (row?.family === key.family && row.id === key.id && row.removedAt === null && row.disabled === false
+        && row.hiddenIdentity === undefined && row.dir === dir) return row;
+    };
+    const row = current();
+    if (!row) return null;
+    const lease = acquireAccountUse(db, key, 'collection');
+    if (!lease) return null;
+    const tag = token(key);
+    const tasks = this.direct.get(tag) ?? new Set<AbortController>();
+    const controller = new AbortController();
+    tasks.add(controller);
+    this.direct.set(tag, tasks);
+    const at = Date.now();
+    try {
+      if (lease.generation !== row.generation) return null;
+      const stillCurrent = () => {
+        if (controller.signal.aborted) return false;
+        const now = current();
+        return now?.generation === row.generation && (now.observation?.quota.checkedAt ?? -1) < at;
+      };
+      const sameIdentity = sources[key.family].captureAccount?.(key.id);
+      if (sameIdentity && sameIdentity() === false) {
+        if (onIdentityInvalid && stillCurrent()) onIdentityInvalid();
+        return null;
+      }
+      // 外部失败也要复核原身份；换代、取消或已有更新观测时，不再读证据或清缓存。
+      const valid = () => {
+        if (!stillCurrent()) return false;
+        if (!sameIdentity || sameIdentity() !== false) return true;
+        onIdentityInvalid?.();
+        return false;
+      };
+      let result: T;
+      try { result = await read(controller.signal); }
+      catch (error) {
+        if (sameIdentity && onIdentityInvalid) valid();
+        throw error;
+      }
+      if (!valid()) return null;
+      const usage = accept(result, row.generation, at);
+      return !controller.signal.aborted && this.available() ? usage : null;
+    } finally {
+      tasks.delete(controller);
+      if (!tasks.size) this.direct.delete(tag);
+      lease.release();
+    }
+  }
+
+  /** 失证后即使原身份在请求返回前恢复，也不能再认领跨过失效期的结果。 */
+  cancelUsage(id: string): void {
+    if (this.targets.get(`claude:${id}`)?.kiro) return;
+    this.pending.get(id)?.controller.abort();
+    this.deps.onUsageInvalid?.(id);
+  }
+
+  private subscriptionCurrent(row: AccountRecord): boolean {
+    if (row.api) return false;
+    const source = this.deps.sources.claude;
+    if (source.currentUsageGeneration === undefined) return true; // 旧来源沿用原有的行与代次核对。
+    try {
+      if (row.observation?.login.status === 'loggedIn' && source.currentUsageGeneration(row.id) === row.generation) return true;
+    } catch { /* 不能核实身份不是一次额度失败。 */ }
+    if (this.targets.get(token(row))?.generation === row.generation) this.cancelUsage(row.id);
+    return false;
+  }
+
+  /** 真实用量调用与采集器共享底层请求；不把 UsageProvider 失败时保留的缓存当成新采样。 */
+  async usage(id: string): Promise<UsageInfo | null> {
+    const row = this.current(id);
+    if (!row || row.api) return null;
+    const result = await this.sample(row);
+    if (result?.kind !== 'claude') return null;
+    const current = this.current(id, row.generation);
+    return current && this.subscriptionCurrent(current) ? result.info : null;
+  }
+
+  async balance(id: string): Promise<KiroBalance | null> {
+    const row = this.current(id);
+    if (row?.api?.kind !== 'kiro') return null;
+    const result = await this.sample(row);
+    return result?.kind === 'kiro' ? result.info : null;
+  }
+
+  noteUsage(id: string, info: UsageInfo, generation?: number): void {
+    const row = this.current(id, generation);
+    if (!row || row.api || info.at < row.createdAt || !this.subscriptionCurrent(row)) return;
+    this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation: row.generation,
+      value: { at: info.at, quota: { kind: 'claude', info } } }]);
+  }
+
+  private sample(row: AccountRecord, signal?: AbortSignal): Promise<Sample | null> {
+    const { id, generation } = row;
+    if (signal?.aborted || !this.available()) return Promise.resolve(null);
+    // 必须先核对当前公开身份，再复用同代的在途请求。Kiro 只采自己的余额。
+    if (row.api ? row.api.kind !== 'kiro' : !this.subscriptionCurrent(row)) return Promise.resolve(null);
+    const old = this.pending.get(id);
+    if (old?.generation === generation && !old.controller.signal.aborted) return old.result;
+    // 调度采集已持有租约；直接用量、轮末余额独立持有。pending 只负责单飞，不代表占用。
+    const lease = signal ? null : acquireAccountUse(this.deps.db, row, 'collection');
+    if (!signal && !lease) return Promise.resolve(null);
+    old?.controller.abort();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal?.addEventListener('abort', cancel, { once: true });
+    const result = this.fetch(row, controller.signal).finally(() => {
+      signal?.removeEventListener('abort', cancel);
+      lease?.release();
+      if (this.pending.get(id)?.result === result) this.pending.delete(id);
+    });
+    this.pending.set(id, { generation, controller, result });
+    return result;
+  }
+
+  private async fetch(row: AccountRecord, signal: AbortSignal): Promise<Sample | null> {
+    const { id, generation } = row;
+    const started = Date.now();
+    let quota: Sample | undefined;
+    try {
+      if (row.api?.kind === 'kiro') {
+        const info = row.dir && await this.deps.balance(id, row.dir, signal);
+        if (info) quota = { kind: 'kiro', info };
+      } else {
+        const info = await this.deps.usage(id, id === 'default' ? null : row.dir, signal);
+        if (info && info.at >= started) quota = { kind: 'claude', info };
+      }
+    } catch { /* 服务商异常只记录失败，保留原值。 */ }
+    if (signal?.aborted) return null;
+    const current = this.current(id, generation);
+    if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
+    if (row.api ? current.api?.kind !== 'kiro' : !this.subscriptionCurrent(current)) return null;
+    const at = quota?.kind === 'claude' ? quota.info.at : started;
+    const committed = this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation,
+      value: quota ? { at, quota } : { at, quotaFailed: true } }]);
+    if (!committed || !quota || signal.aborted || !this.available()) return null;
+    const saved = this.current(id, generation)?.observation?.quota;
+    if (saved?.status !== 'ok' || saved.fetchedAt !== at) return null;
+    this.deps.record(id, quota, at);
+    return quota;
+  }
+
+  private protection(row: Readonly<AccountRecord>): PurgeProtection {
+    const { family, id, dir } = row;
+    const key = { family, id };
+    const root = roots[family]();
+    const ownsDirectory = !!dir && path.resolve(dir) === path.resolve(root, id);
+    const kiro = family === 'claude' && row.api?.kind === 'kiro';
+    const buddy = family === 'codebuddy' || row.api?.kind === 'codebuddy';
+    // 代理指向源，不等于代理被占用。反向引用（含墓碑）由 createAccountPurge 每次复核。
+    const localOnly = ownsDirectory && (family === 'codebuddy' ? (row.source === 'browser' || row.source === 'importLocal') && !row.api
+      : family === 'claude' && row.api?.kind === 'codebuddy' && !!row.api.codebuddyAccountId);
+    const unknown = (buddy && !localOnly) || (family === 'claude' && (
+      (!row.api && process.platform === 'darwin') || fs.lstatSync(subagentAccountDir(id), { throwIfNoEntry: false })
+      || fs.lstatSync(path.join(kirocliHomeRoot(), id), { throwIfNoEntry: false })
+    ));
+    return {
+      root, protectedDirs: [path.dirname(localCredFile())], ownsDirectory,
+      shared: id === 'default' || id === 'shared',
+      sourceBound: false, // importLocal 仅复制本地凭据，原件目录受保护；关联由反向引用检查决定。
+      loggingIn: this.deps.sources[family].isLoggingIn(id),
+      running: !this.available() || accountUseCount(this.deps.db, key) > 0 || this.deps.running(key) !== 0 || this.deps.occupied(key),
+      external: unknown ? 'unknown' : kiro ? 'owned' : localOnly ? 'localOnly' : 'none',
+    };
+  }
+}

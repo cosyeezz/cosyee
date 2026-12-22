@@ -453,12 +453,14 @@ describe('RemoteBackend (mailbox)', () => {
     const wss = new WebSocketServer({ server, path: '/ws' });
     const sockets: WebSocket[] = [];
     let subscribedSessionId = '';
+    let subscribedOmitImages: boolean | undefined;
     wss.on('connection', (ws) => {
       sockets.push(ws);
       ws.on('message', (raw) => {
-        const msg = JSON.parse(String(raw)) as { t?: string; sessionId?: string };
+        const msg = JSON.parse(String(raw)) as { t?: string; sessionId?: string; omitImages?: boolean };
         if (msg.t === 'subscribe' && msg.sessionId) {
           subscribedSessionId = msg.sessionId;
+          subscribedOmitImages = msg.omitImages;
         }
       });
     });
@@ -488,6 +490,7 @@ describe('RemoteBackend (mailbox)', () => {
     await waitUntil(() => h.bStarted.length === 1);
     const t = h.bStarted[0]!;
     await waitUntil(() => subscribedSessionId === t.sessionId && sockets.length > 0);
+    expect(subscribedOmitImages).toBe(true);
 
     const ws = sockets[0]!;
     const send = (m: ServerMsg) => ws.send(JSON.stringify(m));

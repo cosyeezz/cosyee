@@ -31,10 +31,9 @@ const mkCfg = (over: Partial<SubagentConfig> = {}): SubagentConfig => ({
 
 const mkState = (over: Partial<SubagentState> = {}): SubagentState => ({
   config: mkCfg(),
-  effective: 'native',
   accounts: sampleAccounts,
   routeFallbacks: {},
-  disabledAgents: { native: [], delegate: [] },
+  disabledAgents: [],
   ...over,
 });
 
@@ -49,7 +48,7 @@ const mkUsage = (over: Partial<ContextUsage> = {}): ContextUsage => ({
   skills: [],
   mcpServers: [],
   disabledTools: [],
-  disabledAgents: { native: [], delegate: [] },
+  disabledAgents: [],
   untilAutocompact: 150000,
   at: 1,
   ...over,
@@ -84,9 +83,9 @@ function mountDraft(initialBase: ToolDraftBase, initialOpts: ToolDraftOptions = 
 describe('useToolDraft', () => {
   it('补丁式暂存工具、智能体、子代理修改；切回原值自动清除脏状态', () => {
     const base: ToolDraftBase = {
-      subagents: mkState({ disabledAgents: { native: ['Plan'], delegate: [] } }),
+      subagents: mkState({ disabledAgents: ['Plan'] }),
       disabledTools: ['WebSearch'],
-      disabledAgents: { native: ['Plan'], delegate: [] },
+      disabledAgents: ['Plan'],
     };
     const h = mountDraft(base);
     expect(h.get().dirty).toBe(false);
@@ -100,7 +99,7 @@ describe('useToolDraft', () => {
     expect(h.get().patch).toEqual({ tools: { Bash: false, WebSearch: true } });
 
     // overlayContext 叠加补丁
-    const overlaid = h.get().overlayContext(mkUsage({ disabledTools: ['WebSearch'], disabledAgents: { native: ['Plan'], delegate: [] } }))!;
+    const overlaid = h.get().overlayContext(mkUsage({ disabledTools: ['WebSearch'], disabledAgents: ['Plan'] }))!;
     expect(overlaid.disabledTools).toEqual(['Bash']);
 
     // 切回原值 → 从补丁中移除
@@ -109,23 +108,23 @@ describe('useToolDraft', () => {
     expect(h.get().dirty).toBe(false);
     expect(h.get().patch).toEqual({});
 
-    // 智能体开关按模式分开与切回：关闭 native 的 Explore 不影响 delegate
-    act(() => h.get().setAgent('native', 'Explore', false));
+    // 智能体开关单份名单与切回
+    act(() => h.get().setAgent('Explore', false));
     expect(h.get().dirty).toBe(true);
     expect(h.get().hasEnable).toBe(false);
-    expect(h.get().overlayState?.disabledAgents).toEqual({ native: ['Plan', 'Explore'], delegate: [] });
-    act(() => h.get().setAgent('delegate', 'Plan', false));
-    expect(h.get().overlayState?.disabledAgents).toEqual({ native: ['Plan', 'Explore'], delegate: ['Plan'] });
-    act(() => h.get().setAgent('native', 'Explore', true));
-    act(() => h.get().setAgent('delegate', 'Plan', true));
+    expect(h.get().overlayState?.disabledAgents).toEqual(['Plan', 'Explore']);
+    act(() => h.get().setAgent('Plan', true));
+    expect(h.get().overlayState?.disabledAgents).toEqual(['Explore']);
+    act(() => h.get().setAgent('Explore', true));
+    act(() => h.get().setAgent('Plan', false));
     expect(h.get().dirty).toBe(false);
 
-    // 子代理切换与切回
-    const delegateCfg = mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } });
+    // 子代理路线修改与切回
+    const delegateCfg = mkCfg({ delegate: { default: claudeRoute } });
     act(() => h.get().setSubagents(delegateCfg));
     expect(h.get().dirty).toBe(true);
-    expect(h.get().hasEnable).toBe(true);
-    expect(h.get().overlayState?.effective).toBe('delegate');
+    expect(h.get().hasEnable).toBe(false);
+    expect(h.get().overlayState?.config.delegate.default).toEqual(claudeRoute);
     act(() => h.get().setSubagents(mkCfg()));
     expect(h.get().dirty).toBe(false);
   });
@@ -134,7 +133,7 @@ describe('useToolDraft', () => {
     const base: ToolDraftBase = {
       subagents: mkState(),
       disabledTools: ['mcp__cosyee__delegate', 'mcp__cosyee__delegate_send'],
-      disabledAgents: { native: [], delegate: [] },
+      disabledAgents: [],
     };
     const h = mountDraft(base);
 
@@ -153,37 +152,37 @@ describe('useToolDraft', () => {
     const base: ToolDraftBase = {
       subagents: mkState(),
       disabledTools: [],
-      disabledAgents: { native: [], delegate: [] },
+      disabledAgents: [],
     };
-    const serverState = mkState({ config: mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } }), effective: 'delegate' });
+    const serverState = mkState({ config: mkCfg({ delegate: { default: claudeRoute } }) });
     const spy = vi.spyOn(api, 'applyToolProfile').mockResolvedValueOnce({
       ok: true,
       state: serverState,
       disabledTools: ['Bash'],
-      disabledAgents: { native: ['Explore'], delegate: [] },
+      disabledAgents: ['Explore'],
     });
 
     const h = mountDraft(base, { sessionId: 's1', cwd: 'F:\\proj', onApplied });
     act(() => h.get().setTool('Bash', false));
-    act(() => h.get().setAgent('native', 'Explore', false));
+    act(() => h.get().setAgent('Explore', false));
     expect(h.get().dirty).toBe(true);
 
     act(() => h.get().cancel());
     expect(h.get().dirty).toBe(false);
 
     act(() => h.get().setTool('Bash', false));
-    act(() => h.get().setAgent('native', 'Explore', false));
+    act(() => h.get().setAgent('Explore', false));
     await act(async () => { await h.get().commit('live'); });
 
     expect(spy).toHaveBeenCalledWith(
-      { tools: { Bash: false }, agents: { native: { Explore: false } } },
+      { tools: { Bash: false }, agents: { Explore: false } },
       'live',
       's1',
       'F:\\proj',
     );
     expect(h.get().dirty).toBe(false);
     expect(onApplied).toHaveBeenCalledWith(
-      { state: serverState, disabledTools: ['Bash'], disabledAgents: { native: ['Explore'], delegate: [] } },
+      { state: serverState, disabledTools: ['Bash'], disabledAgents: ['Explore'] },
       'live',
     );
   });
@@ -192,9 +191,9 @@ describe('useToolDraft', () => {
     const onError = vi.fn();
     const spy = vi.spyOn(api, 'applyToolProfile')
       .mockRejectedValueOnce(new Error('server down'))
-      .mockResolvedValueOnce({ ok: true, state: mkState(), disabledTools: [], disabledAgents: { native: [], delegate: [] } });
+      .mockResolvedValueOnce({ ok: true, state: mkState(), disabledTools: [], disabledAgents: [] });
 
-    const h = mountDraft({ subagents: mkState(), disabledTools: [], disabledAgents: { native: [], delegate: [] } }, { sessionId: 's2', onError });
+    const h = mountDraft({ subagents: mkState(), disabledTools: [], disabledAgents: [] }, { sessionId: 's2', onError });
     act(() => h.get().setTool('Bash', false));
 
     let caught: unknown;
@@ -216,11 +215,11 @@ describe('useToolDraft', () => {
     expect(h.get().dirty).toBe(true);
   });
 
-  it('overlayContext：只切模式或切换代理开关时立即修正 Custom agents、usedTokens、percent、untilAutocompact', () => {
+  it('overlayContext：原生子代理已全局关闭，有草稿时 Custom agents 始终不计入，并叠加停用名单', () => {
     const base: ToolDraftBase = {
       subagents: mkState(),
       disabledTools: [],
-      disabledAgents: { native: [], delegate: [] },
+      disabledAgents: [],
     };
     const usage = mkUsage({
       usedTokens: 20000,
@@ -228,7 +227,6 @@ describe('useToolDraft', () => {
       percent: 20,
       autoCompactThreshold: 67000,
       untilAutocompact: 47000,
-      nativeAgents: true,
       categories: [
         { name: 'System tools', tokens: 10000, percent: 10 },
         { name: 'Custom agents', tokens: 300, percent: 0.3 },
@@ -241,43 +239,35 @@ describe('useToolDraft', () => {
       ],
     });
     const h = mountDraft(base);
+    expect(h.get().overlayContext(usage)).toBe(usage);
 
-    // 1. 只切换子代理模式（native -> delegate）：即使没有 tools/agents 补丁也要重算
-    act(() => h.get().setSubagents(mkCfg({ mode: 'delegate', delegate: { default: claudeRoute } })));
-    const delegated = h.get().overlayContext(usage)!;
-    expect(delegated.usedTokens).toBe(19700);
-    expect(delegated.percent).toBeCloseTo(19.7, 5);
-    expect(delegated.untilAutocompact).toBe(67000 - 19700);
-    expect(delegated.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
-    expect(delegated.categories.find((c) => c.name === 'Free space')).toEqual({
+    // 1. 只改子代理路线：有草稿时也按无原生 Agent 工具重算
+    act(() => h.get().setSubagents(mkCfg({ delegate: { default: claudeRoute } })));
+    const corrected = h.get().overlayContext(usage)!;
+    expect(corrected.usedTokens).toBe(19700);
+    expect(corrected.percent).toBeCloseTo(19.7, 5);
+    expect(corrected.untilAutocompact).toBe(67000 - 19700);
+    expect(corrected.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
+    expect(corrected.categories.find((c) => c.name === 'Free space')).toEqual({
       name: 'Free space',
       tokens: 80300,
       percent: expect.closeTo(80.3, 5),
     });
 
-    // 2. 在委派模式下停用 delegate 工具 → effective 退回 native，恢复 Custom agents
+    // 2. 停用 delegate 工具：原生 Agent 工具仍关闭，Custom agents 不恢复
     act(() => h.get().setTool('mcp__cosyee__delegate', false));
-    const fallbackNative = h.get().overlayContext(delegated)!;
-    expect(fallbackNative.usedTokens).toBe(20000);
-    expect(fallbackNative.categories.find((c) => c.name === 'Custom agents')?.tokens).toBe(300);
+    const toolOff = h.get().overlayContext(usage)!;
+    expect(toolOff.usedTokens).toBe(19700);
+    expect(toolOff.disabledTools).toEqual(['mcp__cosyee__delegate']);
+    expect(toolOff.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
 
-    // 3. 切回原生模式并关闭单个代理 alpha (120)
+    // 3. 取消草稿后关闭单个代理 alpha：DisabledAgents 叠加进上下文，Custom agents 仍为 0
     act(() => h.get().cancel());
-    act(() => h.get().setAgent('native', 'alpha', false));
+    act(() => h.get().setAgent('alpha', false));
     const partial = h.get().overlayContext(usage)!;
-    expect(partial.usedTokens).toBe(19880);
-    expect(partial.percent).toBeCloseTo(19.88, 5);
-    expect(partial.untilAutocompact).toBe(67000 - 19880);
-    expect(partial.categories.find((c) => c.name === 'Custom agents')).toEqual({
-      name: 'Custom agents',
-      tokens: 180,
-      percent: expect.closeTo(0.18, 5),
-    });
-    expect(partial.categories.find((c) => c.name === 'Free space')).toEqual({
-      name: 'Free space',
-      tokens: 80120,
-      percent: expect.closeTo(80.12, 5),
-    });
+    expect(partial.disabledAgents).toEqual(['alpha']);
+    expect(partial.usedTokens).toBe(19700);
+    expect(partial.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
   });
 
   it('sameSubagentConfig 比较 hiddenAgents：undefined 与空数组等价、顺序无关、增删视为变更', () => {

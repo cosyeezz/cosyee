@@ -1,4 +1,4 @@
-// 会话行：主按钮（状态点 + 标题 + 时间）+ 悬停时出现的「⋯」操作菜单（置顶、切换账号、删除），右键整行也能打开。
+// 会话行：主按钮（引擎头像与状态 + 标题 + 时间）+ 悬停时出现的「⋯」操作菜单（置顶、切换账号、删除），右键整行也能打开。
 // 接续会话（计划新会话执行 / 交给新会话）在「⋯」左边多一个展开按钮，展开后原会话缩进列在本行下面。
 import { memo, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { SessionSummary } from '@cosyee/shared';
@@ -6,9 +6,10 @@ import { ACTION_ICON_SIZE, OriginToggle, useDeletePreview } from './ActionButton
 import { Menu } from '../menus/Menu';
 import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRowMenu';
 import { Icon } from '../icons/Icon';
+import { SessionAvatar } from '../kit/SessionAvatar';
 import { formatLastActive } from './formatTime';
 import { PlanMark } from './PlanMark';
-import { ENGINE_LABEL, useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
+import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
 import { displayTitle, type DeletePreview } from './sidebarUtil';
 import { machineLabel, useLocalMachine } from '../../core/localMachine';
 
@@ -44,6 +45,8 @@ export const SessionRow = memo(function SessionRow({
 }: SessionRowProps) {
   const hasOrigins = originCount > 0 && !!onToggleOrigins;
   const running = s.running ?? (s.dot === 'running' || s.dot === 'waiting');
+  // 旧会话没有 engine 字段时按现有有效引擎回退
+  const engine = s.engine ?? s.config?.engine ?? 'claude';
   // 标题下方的小字：来源机器（跨机委派或跨机 session_send 新建，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
   const remoteMachine = s.peer?.machine ?? s.createdBy;
   const isRemote = Boolean(remoteMachine);
@@ -79,8 +82,8 @@ export const SessionRow = memo(function SessionRow({
     plan: s.plan,
     persistent: s.persistent,
     workspaceLabel,
-    engine: s.engine,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, s.engine]);
+    engine,
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, engine]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 
@@ -103,10 +106,7 @@ export const SessionRow = memo(function SessionRow({
         }}
         aria-current={active ? 'true' : undefined}
       >
-        {/* 状态点位置始终保留，保证标题对齐 */}
-        <span className="cz-sidebar__dot-slot">
-          {s.dot && <span className={`cz-sidebar__dot cz-sidebar__dot--${s.dot}`} />}
-        </span>
+        <SessionAvatar engine={engine} dot={s.dot} seed={s.id} />
         <span className="cz-sidebar__row-body">
           {/* 标题前的标记统一为 13px 线条图标、弱色，顺序：跨机 → 互动 → 计划 */}
           <span className="cz-sidebar__row-head">
@@ -122,10 +122,6 @@ export const SessionRow = memo(function SessionRow({
             )}
             {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
             <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
-            {/* 非 Claude 引擎的会话在标题尾部标出引擎名 */}
-            {s.engine && s.engine !== 'claude' && (
-              <span className="ui-badge cz-sidebar__engine">{ENGINE_LABEL[s.engine]}</span>
-            )}
           </span>
           {sub && <span className="cz-sidebar__row-sub">{sub}</span>}
         </span>

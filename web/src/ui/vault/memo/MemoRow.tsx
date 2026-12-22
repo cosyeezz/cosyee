@@ -1,5 +1,6 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef } from 'react';
 import { IconButton } from '../../kit';
+import { ServiceIcon } from '../../icons/ServiceIcon';
 import { Icon } from '../../icons/Icon';
 import type { VaultMemoClient } from '../../../core/vault/memoClient';
 import type { VaultItemView } from '../../../core/vault/memoTypes';
@@ -37,11 +38,11 @@ export function itemHost(item: VaultItemView): string {
   return '';
 }
 
-export function MemoTile({ title, large }: { title: string; large?: boolean }) {
-  const hue = Array.from(title).reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 0);
-  return <span className={`vh-tile vh-tile--${large ? 'lg' : 'md'}`} style={{ '--hue': hue } as CSSProperties} aria-hidden>
-    {Array.from(title.trim())[0]?.toUpperCase() || '·'}
-  </span>;
+export function MemoTile({ title, large, host, note }: {
+  title: string; large?: boolean; host?: string; note?: boolean;
+}) {
+  return <ServiceIcon tile issuer={note ? undefined : title} host={host}
+    fallback={note ? 'file' : 'key'} size={large ? 32 : 20} />;
 }
 
 export function MemoRow({ item, kind, client, open, onToggle, onToast, withUnlock, onUsed, onTogglePin }: MemoRowProps) {
@@ -64,7 +65,7 @@ export function MemoRow({ item, kind, client, open, onToggle, onToast, withUnloc
   return (
     <div ref={ref} className={`vh-row vh-memo-row${open ? ' is-sel' : ''}`} data-id={item.id} data-pinned={pinned || undefined}>
       <button type="button" className="vh-memo-select" aria-pressed={open} onClick={onToggle}>
-        <MemoTile title={title} />
+        <MemoTile title={title} note={!login} host={login ? itemHost(item) : undefined} />
         <span className="vh-row__main">
           <span className="vh-row__title">
             {pinned && <Icon name="bookmark-on" size={13} />}

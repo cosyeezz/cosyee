@@ -1,12 +1,15 @@
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { randomUUID } from 'node:crypto';
 import { scheduler } from '../../scheduler/index.js';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   canonicalCosyeeToolName,
+  DELEGATE_EFFORTS,
   filterDisabledToolsForEngine,
+  isDelegateEffort,
+  type DelegateModelList,
   type CachePoint,
 } from '@cosyee/shared';
 import { sessionCallerOf } from '../../browser/caller.js';
@@ -15,8 +18,14 @@ import { killTree, killTreeSync } from '../../claude/bin.js';
 import { toolCallSummary, type RunnerInit } from '../../claude/runner.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { resolveCodexInfo, probeCodexVersion } from '../../delegate/codex.js';
-import { autoCompactConfigParam, CodexProc, CODEX_DELEGATE_DISABLED_FEATURES } from '../../delegate/codexAppServer.js';
-import { MIN_CODEX_VERSION, N, SR, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
+import {
+  autoCompactConfigParam,
+  CodexProc,
+  CODEX_DELEGATE_DISABLED_FEATURES,
+  codexNativeSubagentArgs,
+  codexVersionTooOldMessage,
+} from '../../delegate/codexAppServer.js';
+import { MIN_CODEX_VERSION, type ModelListPage, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { baseClaudeHome } from '../../paths.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
@@ -28,8 +37,8 @@ import type { EngineEvent } from '../kit/events.js';
 import { CcShaper } from '../kit/shaper.js';
 import { ccTool, nativeToolName } from '../kit/toolNames.js';
 import { TranscriptStore } from '../kit/transcript.js';
-import type { EngineCaps, MainEngine } from '../types.js';
-import { fileToolShape, parseChanges, unwrapShellCommand } from '../../delegate/codexEvents.js';
+import type { EngineCaps, EngineModel, MainEngine } from '../types.js';
+import { fileToolShape, parseChanges, parseCodexModels, unwrapShellCommand } from '../../delegate/codexEvents.js';
 import { gate, registerBridge } from './bridge.js';
 import { HttpError } from '../../workspaces.js';
 import { historyPoint, revert } from './history.js';
@@ -43,6 +52,11 @@ export interface CodexExtra {
   onNativeId: (threadId: string) => void;
   onContext?: (used: number, window: number) => void;
   onUsage?: (points: CachePoint[]) => void;
+  /**
+   * 同步读取当前账号最新的缓存模型能力（Manager 优先取 CodexPool 刚刷新的账号缓存），
+   * 不发起 RPC；返回 null/空表示尚无共享能力，由引擎自行读取一次。
+   */
+  cachedModels?: () => readonly EngineModel[] | null | undefined;
 }
 
 export const codexCaps = {
@@ -54,6 +68,19 @@ const extraArgs = [
   'features.hooks', 'skills.include_instructions', 'skills.bundled.enabled',
   'tools.experimental_request_user_input.enabled', ...CODEX_DELEGATE_DISABLED_FEATURES.map(f => 'features.' + f),
 ].flatMap(key => ['-c', key + '=false']);
+
+/** 主会话脚本包装器按 node 探测版本；普通 exe 走 probeCodexVersion。失败返回 null，按不放开原生子代理处理。 */
+function probeScriptCodexVersion(execPath: string): string | null {
+  try {
+    const r = spawnSync(process.execPath, [execPath, '--version'], {
+      env: process.env, encoding: 'utf8', timeout: 8000, windowsHide: true,
+    });
+    if (r.error || r.status !== 0) return null;
+    return parseCodexVersion(String(r.stdout ?? ''));
+  } catch {
+    return null;
+  }
+}
 
 const MCP_SERVER_ID_RE = /^[A-Za-z0-9_-]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -123,16 +150,23 @@ export class CodexEngine extends EngineCore implements MainEngine {
   readonly caps: EngineCaps = {
     ...codexCaps,
     models: async () => {
-      const proc = await this.ensure();
-      const models = [];
-      let cursor: string | null = null;
-      for (let i = 0; i < 20; i++) {
-        const page = parseModelPage(await proc.request('model/list', { limit: 100, includeHidden: false, cursor }));
-        for (const m of page.data) if (!m.hidden) models.push({ id: m.model, name: m.displayName, efforts: m.supportedReasoningEfforts });
-        cursor = page.nextCursor;
-        if (!cursor) break;
+      const shared = this.sharedModelList();
+      if (shared) {
+        return shared.models.map((m) => ({
+          id: m.value,
+          name: m.displayName,
+          efforts: [...m.efforts],
+          ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+        }));
       }
-      return models;
+      const proc = await this.ensure();
+      const list = await this.fetchModelList(proc);
+      return list.models.map((m) => ({
+        id: m.value,
+        name: m.displayName,
+        efforts: [...m.efforts],
+        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+      }));
     },
   };
   readonly cwd: string;
@@ -145,6 +179,9 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private externalMcpServers = new Set<string>();
   private externalMcpDiscovered = false;
   private currentModel: string;
+  /** 按账号缓存 model/list 能力（同一引擎实例只请求一次，后续轮次复用） */
+  private modelListCache?: DelegateModelList;
+  private modelListPromise?: Promise<DelegateModelList>;
   private readonly mcpExposure = new Map<string, 'deferred' | 'resident'>();
   get toolExposure() { return { codexMcp: this.mcpExposure.get(this.currentModel) }; }
 
@@ -168,6 +205,8 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private proc?: CodexProc;
   private forkProc?: CodexProc;
   private startup?: Promise<CodexProc>;
+  private readonly retiring = new Set<CodexProc>();
+  private finishingExit = false;
   private store: TranscriptStore;
   private shaper: CcShaper;
   private threadId?: string;
@@ -215,7 +254,6 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   get pid() { return this.proc?.pid; }
-  runningSubagent() { return 'delegate' as const; }
   currentDeny(): string[] { return [...this.rawDeny]; }
 
   private computeBootTools(model = this.currentModel): string[] {
@@ -291,7 +329,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const peerPrompt = this.options.peerPrompt?.() ?? '';
     const segments = bridgePromptParts({
       ...this.skills(), engine: 'codex', peer: peerPrompt, caveman: this.options.cavemanLevel?.() ?? null,
-      disabledTools: disabled, disabledAgents: this.options.disabledAgents?.('delegate') ?? [],
+      disabledTools: disabled, disabledAgents: this.options.disabledAgents?.() ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
     return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
@@ -300,7 +338,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
   private buildInputSources(): StartInputSource[] {
     return [
       { key: 'disabledTools', read: () => JSON.stringify(this.effectiveDisabledTools()) },
-      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.('delegate') ?? [])].sort()) },
+      { key: 'disabledAgents', read: () => JSON.stringify([...(this.options.disabledAgents?.() ?? [])].sort()) },
       { key: 'prompt', read: () => this.renderPrompt() },
       { key: 'model', read: () => this.currentModel },
     ];
@@ -312,12 +350,75 @@ export class CodexEngine extends EngineCore implements MainEngine {
   }
 
   private ensure() {
+    if (this.finishingExit) return Promise.reject(new Error('Codex 已关闭'));
     if (!this.alive) super.start();
     return this.startup ??= this.boot().catch(e => {
       this.proc?.shutdown(e);
-      if (!this.proc) { this.bridge?.dispose(); this.exit(String(e)); }
+      if (!this.proc) { this.bridge?.dispose(); this.finishExit(this.alive ? String(e) : undefined); }
       throw e;
     });
+  }
+
+  private async fetchModelList(proc: CodexProc): Promise<DelegateModelList> {
+    const pages: ModelListPage[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 20; i++) {
+      const page = parseModelPage(await proc.request('model/list', { limit: 100, includeHidden: false, cursor }));
+      pages.push(page);
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    return parseCodexModels(pages);
+  }
+
+  /** 把 Manager/CodexPool 的当前账号模型能力转成引擎内部列表；不发起 RPC */
+  private sharedModelList(): DelegateModelList | null {
+    let source: readonly EngineModel[] | null | undefined;
+    try {
+      source = this.extra.cachedModels?.();
+    } catch {
+      source = undefined;
+    }
+    if (!source?.length) return null;
+    const models = source.map((m) => {
+      const raw = m.efforts ?? [];
+      const efforts = DELEGATE_EFFORTS.filter((e) => raw.includes(e));
+      const defaultEffort = isDelegateEffort(m.defaultEffort) ? m.defaultEffort : null;
+      return { value: m.id, displayName: m.name, efforts, ...(defaultEffort ? { defaultEffort } : {}) };
+    });
+    return { models, current: null, at: 0 };
+  }
+
+  private async cachedModelList(proc: CodexProc): Promise<DelegateModelList> {
+    const shared = this.sharedModelList();
+    if (shared) return shared;
+    if (this.modelListCache) return this.modelListCache;
+    if (!this.modelListPromise) {
+      this.modelListPromise = this.fetchModelList(proc).then((list) => {
+        const latest = this.sharedModelList();
+        if (latest) return latest;
+        this.modelListCache = list;
+        return list;
+      }).finally(() => {
+        this.modelListPromise = undefined;
+      });
+    }
+    return this.modelListPromise;
+  }
+
+  /** Codex 不下发 default 占位：按模型真实支持的档位校正，默认 / 不支持时用模型默认真实值（未知则省略） */
+  private async resolveEffort(proc: CodexProc, model: string, effort: string): Promise<string | undefined> {
+    let list: DelegateModelList | undefined;
+    try {
+      list = await this.cachedModelList(proc);
+    } catch {
+      list = undefined;
+    }
+    const entry = list?.models.find((m) => m.value === model);
+    if (!entry) return effort === 'default' ? undefined : effort;
+    if (effort === 'default') return entry.defaultEffort ?? undefined;
+    if (entry.efforts.includes(effort as (typeof entry.efforts)[number])) return effort;
+    return entry.defaultEffort ?? undefined;
   }
 
   private createProc(env: NodeJS.ProcessEnv, disabledTools: readonly string[] = []) {
@@ -325,9 +426,10 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const info = resolveCodexInfo({ ...process.env, COSYEE_CODEX: codexPath });
     if (!info) throw new Error('找不到 Codex');
     const script = /\.[cm]?js$/i.test(info.execPath);
-    const version = script ? null : probeCodexVersion(info.execPath, process.env);
-    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error('Codex 版本过低，需要 ' + MIN_CODEX_VERSION);
-    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools)];
+    const version = script ? probeScriptCodexVersion(info.execPath) : probeCodexVersion(info.execPath, process.env);
+    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error(codexVersionTooOldMessage(version));
+    // 原生子代理禁用参数放最后，避免被前面的配置覆盖
+    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools), ...codexNativeSubagentArgs(version)];
     return new CodexProc(this.sessionId, info, this.cwd,
       { id: this.accountId ?? 'default', dir: accountDir }, 0, {
         textOnly: false, skipDelegateArgs: true, extraArgs: procArgs,
@@ -352,6 +454,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
 
   private async boot() {
     if (proxyPending()) await waitProxyReady();
+    if (!this.alive) throw new Error('Codex 已关闭');
     const env = this.options.extraEnv?.() ?? {};
     this.externalMcpTools = [];
     this.externalMcpServers.clear();
@@ -362,7 +465,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.alive) throw new Error('Codex 已关闭');
     const proc = this.proc = this.createProc(env, this.bootDisabled);
     let attached = false;
-    proc.onGone(error => {
+    proc.onUnavailable(error => {
       bridge.dispose();
       if (this.proc !== proc) return;
       const events = this.events;
@@ -370,10 +473,12 @@ export class CodexEngine extends EngineCore implements MainEngine {
       if (events) events.push(N.error, { error });
       const stopped = events?.finish(!this.alive);
       if (!this.alive || !attached) {
-        const reason = this.alive ? error.message : undefined;
-        void proc.whenClosed().then(() => this.exit(reason));
+        this.finishExit(this.alive ? error.message : undefined);
         return;
       }
+      // 已绑定的实例可重连，但最终退出时仍须等待旧进程的管道关闭。
+      this.retiring.add(proc);
+      void proc.whenClosed().then(() => this.retiring.delete(proc));
       this.proc = undefined;
       this.startup = undefined;
       if (events) {
@@ -382,6 +487,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       }
     });
     await proc.ready;
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     this.startPeerPrompt = this.options.peerPrompt?.() ?? '';
     const developerInstructions = this.renderPrompt(this.bootDisabled);
     const { thread } = await proc.request(this.threadId ? 'thread/resume' : 'thread/start', {
@@ -393,12 +499,14 @@ export class CodexEngine extends EngineCore implements MainEngine {
         'shell_environment_policy.set.COSYEE_BROWSER_CALLER': sessionCallerOf(this.sessionId),
       },
     });
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     if (!thread?.id || (this.threadId && thread.id !== this.threadId)) throw new Error('Codex 线程 ID 不匹配');
     this.threadId = thread.id;
     this.legacy = thread.historyMode === 'legacy';
     proc.setThread(thread.id, { busy: false, lastUsed: Date.now(), lastTotal: null,
       sink: (method, params) => this.receive(method, params as Json) });
     await Promise.all([this.discoverExternalMcpTools(proc, thread.id), this.readToolModes()]);
+    if (!this.alive || proc.dead) throw new Error('Codex 已关闭');
     this.setBootTools(this.computeBootTools(this.currentModel));
     this.captureBootSnapshot();
     attached = true;
@@ -497,6 +605,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       }
       return;
     }
+    const resolvedEffort = opts.steer ? undefined : await this.resolveEffort(proc, model, effort);
     const expectedTurnId = opts.steer ? this.turnId : undefined;
     const notes = opts.injected ? [...opts.notes, text] : opts.notes;
     let message = opts.injected ? '' : this.options.expandText?.(text) ?? text;
@@ -529,7 +638,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
       this.watch(120_000);
       const { turn } = await proc.request('turn/start', {
         threadId, input, clientUserMessageId,
-        cwd: this.cwd, model, effort, approvalPolicy: 'untrusted', approvalsReviewer: 'user',
+        cwd: this.cwd, model, ...(resolvedEffort ? { effort: resolvedEffort } : {}), approvalPolicy: 'untrusted', approvalsReviewer: 'user',
         sandboxPolicy: { type: this.config.permissionMode === 'plan' ? 'readOnly' : 'dangerFullAccess' },
       });
       if (this.events === events) this.turnId = turn.id;
@@ -657,7 +766,7 @@ export class CodexEngine extends EngineCore implements MainEngine {
     if (!this.proc || !this.threadId) return;
     const proc = this.proc;
     clearTimeout(this.interruptTimer);
-    this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
+    if (!this.drainingForHandoff) this.interruptTimer = setTimeout(() => proc.shutdown(new Error('Codex 中断超时')), 5000);
     await proc.request('turn/interrupt', { threadId: this.threadId, turnId });
   }
 
@@ -730,19 +839,28 @@ export class CodexEngine extends EngineCore implements MainEngine {
     });
   }
 
-  override shutdown() {
-    super.shutdown();
-    this.forkProc?.shutdown(new Error('Codex 已关闭'));
-    if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'));
-    else this.exit();
+  private finishExit(reason?: string) {
+    if (this.finishingExit) return;
+    this.finishingExit = true;
+    const pending: Promise<unknown>[] = [];
+    if (this.startup) pending.push(this.startup);
+    for (const proc of [this.proc, this.forkProc, ...this.retiring]) {
+      if (proc) pending.push(proc.whenClosed());
+    }
+    if (pending.length) void Promise.allSettled(pending).then(() => this.exit(reason));
+    else this.exit(reason);
   }
+
+  private stopProcesses(sync: boolean) {
+    super.shutdown();
+    const error = new Error('Codex 已关闭');
+    this.forkProc?.shutdown(error, { sync });
+    this.proc?.shutdown(error, { sync });
+    this.finishExit();
+  }
+  override shutdown() { this.stopProcesses(false); }
   kill() { this.shutdown(); }
-  killSync() {
-    super.shutdown();
-    this.forkProc?.shutdown(new Error('Codex 已关闭'), { sync: true });
-    if (this.proc) this.proc.shutdown(new Error('Codex 已关闭'), { sync: true });
-    else this.exit();
-  }
+  killSync() { this.stopProcesses(true); }
 }
 
 export function createCodexEngine(init: RunnerInit, extra: CodexExtra) {

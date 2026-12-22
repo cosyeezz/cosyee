@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveKiroCliInfo, parseKiroCliVersion, kiroCliDefaultDirs } from './delegate/kirocli.js';
 import {
   KIROCLI_AGENT_ID,
@@ -29,6 +29,8 @@ import {
 } from './delegate/usage/kirocliUsage.js';
 import { KiroTokenSource, normalizeProvider, parseExpiresAt, pickExportedCredential, readKiroApiKey, toAccessToken } from './kiro/accessToken.js';
 import { KirocliAccountSource, kirocliHomeOf } from './accounts/kirocli-env.js';
+import { readApiConfig } from './accounts/api-config.js';
+import type { AdminResponse } from './kiro/proxy.js';
 import { windowRequestBackends } from './ledger/windows.js';
 import { inferSourceFromPoints } from './delegate/record.js';
 import { isLedgerBackend } from './ledger/collect/delegate.js';
@@ -540,7 +542,7 @@ describe('令牌来源（共用 kiro.rs 凭据）', () => {
         calls.push(`${method} ${pathname}`);
         const r = responses.shift();
         if (!r) throw new Error('unexpected');
-        return r as never;
+        return r;
       },
       dataDir: () => tmp,
       accountDir: (id) => (id === 'k1' ? dir : null),
@@ -652,6 +654,151 @@ describe('令牌来源（共用 kiro.rs 凭据）', () => {
     expect(b.logs).toHaveLength(1);
   });
 
+  function controlled(withGeneration = true) {
+    const dir = kiroAccountDir('k1', { method: 'builderId', credentialId: 3, keyId: 1 });
+    const target: { dir: string | null; generation?: number } = { dir, generation: 1 };
+    const request = vi.fn<(method: string, pathname: string) => Promise<AdminResponse>>();
+    const now = vi.fn(() => NOW);
+    const dataDir = vi.fn(() => tmp);
+    const src = new KiroTokenSource({
+      accountDir: id => id === 'k1' ? target.dir : null,
+      generation: withGeneration ? id => id === 'k1' ? target.generation : undefined : undefined,
+      request, now, dataDir, log: () => {},
+    });
+    return { src, request, target, dir, now, dataDir };
+  }
+
+  function delayed() {
+    let resolve!: (response: AdminResponse) => void;
+    const promise = new Promise<AdminResponse>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+
+  it.each([true, false])('同代复用，目录消失立即拒绝缓存，恢复后重取，过期不复用（代次钩子 %s）', async enabled => {
+    const { src, request, target, dir, now } = controlled(enabled);
+    request.mockResolvedValueOnce(exp(3_600_000)).mockResolvedValueOnce(exp(3_700_000)).mockResolvedValueOnce(exp(7_200_000));
+    const first = await src.accessToken('k1');
+    expect(await src.accessToken('k1')).toEqual(first);
+    target.dir = null;
+    await expect(src.accessToken('k1')).rejects.toThrow('不是 Kiro 账号');
+    expect(request).toHaveBeenCalledOnce();
+    target.dir = dir;
+    const second = await src.accessToken('k1');
+    expect(second).not.toEqual(first);
+    now.mockReturnValue(NOW + 3_700_000);
+    expect(await src.accessToken('k1')).not.toEqual(second);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it('缓存必须匹配原代次、原目录和原绑定；停用后即使同代恢复也不能复活', async () => {
+    const { src, request, target } = controlled();
+    request.mockResolvedValue(exp(3_600_000));
+    await src.accessToken('k1');
+    target.generation = 2;
+    await src.accessToken('k1');
+    expect(request).toHaveBeenCalledTimes(2);
+    delete target.generation;
+    await expect(src.accessToken('k1')).rejects.toThrow('不是 Kiro 账号');
+    expect(request).toHaveBeenCalledTimes(2);
+    target.generation = 2;
+    await src.accessToken('k1');
+    target.dir = kiroAccountDir('moved', { method: 'builderId', credentialId: 3, keyId: 1 });
+    await src.accessToken('k1');
+    expect(request).toHaveBeenCalledTimes(4);
+    kiroAccountDir('moved', { method: 'idc', credentialId: 4, keyId: 2 });
+    request.mockResolvedValueOnce({ ok: true, status: 200, json: { accounts: [{ id: 4, accessToken: 'fake', expiresAt: NOW + 3_600_000 }] } });
+    await src.accessToken('k1');
+    expect(request).toHaveBeenLastCalledWith('GET', '/credentials/export?ids=4');
+    expect(request).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(['换代', 'forget', '全部 forget', '停用', '移除'])('%s 后旧请求迟到不能写回、返回或清除新版在途', async reason => {
+    const { src, request, target, dir, dataDir } = controlled();
+    const old = delayed();
+    const next = delayed();
+    request.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+    const pending = src.accessToken('k1');
+    expect(src.accessToken('k1')).toBe(pending);
+    if (reason === '换代') target.generation = 2;
+    if (reason === 'forget') src.forget('k1');
+    if (reason === '全部 forget') src.forget();
+    if (reason === '停用' || reason === '移除') {
+      if (reason === '停用') delete target.generation;
+      else target.dir = null;
+      await expect(src.accessToken('k1')).rejects.toThrow('不是 Kiro 账号');
+      target.generation = 1;
+      target.dir = dir;
+    }
+    const current = src.accessToken('k1');
+    expect(current).not.toBe(pending);
+    old.resolve(exp(3_600_000));
+    await expect(pending).rejects.toThrow('账号状态已变化');
+    expect(dataDir).not.toHaveBeenCalled();
+    expect(src.accessToken('k1')).toBe(current);
+    next.resolve(exp(3_700_000));
+    const fresh = await current;
+    expect(fresh.expiresAt).toBe(new Date(NOW + 3_700_000).toISOString());
+    expect(await src.accessToken('k1')).toEqual(fresh);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('旧请求晚于新代成功才返回，不能覆盖新缓存；无效 ID 不能回落默认目录', async () => {
+    const { src, request, target } = controlled();
+    const old = delayed();
+    request.mockReturnValueOnce(old.promise).mockResolvedValueOnce(exp(3_700_000));
+    const pending = src.accessToken('k1');
+    target.generation = 2;
+    const current = await src.accessToken('k1');
+    old.resolve(exp(3_600_000));
+    await expect(pending).rejects.toThrow('账号状态已变化');
+    expect(await src.accessToken('k1')).toEqual(current);
+    const accountDir = vi.fn(() => target.dir);
+    const fallback = new KiroTokenSource({ accountDir, request, dataDir: () => tmp });
+    await expect(fallback.accessToken('')).rejects.toThrow('不是 Kiro 账号');
+    expect(fallback.apiKey('../k1')).toBeNull();
+    expect(accountDir).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([1, 2, 3])('第 %s 次 Admin 应答前失效：停止后续步骤，不读补充字段也不返回旧结果', async phase => {
+    const { src, request, target, dataDir } = controlled();
+    const gate = delayed();
+    let entered!: () => void;
+    const waiting = new Promise<void>(done => { entered = done; });
+    const short = exp(60_000);
+    const refreshed = { ok: true, status: 200, json: {} };
+    if (phase > 1) request.mockResolvedValueOnce(short);
+    if (phase > 2) request.mockResolvedValueOnce(refreshed);
+    request.mockImplementationOnce(() => { entered(); return gate.promise; });
+    const pending = src.accessToken('k1');
+    await waiting;
+    dataDir.mockClear();
+    if (phase === 1) target.dir = null;
+    if (phase === 2) delete target.generation;
+    if (phase === 3) target.generation = 2;
+    gate.resolve(phase === 1 ? short : phase === 2 ? refreshed : exp(3_600_000));
+    await expect(pending).rejects.toThrow('Kiro 账号凭据不可用');
+    expect(dataDir).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(phase);
+  });
+
+  it('同步 API Key 路径也要求当前目标，停用、无原址及读取期间换代均不可用', () => {
+    const { src, target, dir, request, dataDir } = controlled();
+    kiroAccountDir('k1', { method: 'apiKey', credentialId: 3, keyId: 1 });
+    fs.writeFileSync(path.join(tmp, 'credentials.json'), JSON.stringify([{ id: 3, kiroApiKey: 'fake' }]));
+    expect(src.apiKey('k1')).toBe('fake');
+    delete target.generation;
+    expect(src.apiKey('k1')).toBeNull();
+    target.generation = 2;
+    target.dir = null;
+    expect(src.apiKey('k1')).toBeNull();
+    expect(dataDir).toHaveBeenCalledOnce();
+    target.dir = dir;
+    dataDir.mockImplementationOnce(() => { target.generation = 3; return tmp; });
+    expect(src.apiKey('k1')).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it('不是 Kiro 账号 / 旧版账号 / API Key 账号不给令牌', async () => {
     await expect(source([]).src.accessToken('nope')).rejects.toThrow('不是 Kiro 账号');
     await expect(source([], { method: 'kiroIde', port: 9000 }).src.accessToken('k1')).rejects.toThrow('旧版');
@@ -699,6 +846,87 @@ describe('账号来源（就是 Kiro 账号）', () => {
     expect(s.accountFor('old')).toBeNull();
     expect(s.activeAccount()?.id).toBe('ok1');
     expect(s.isAccountLoggedIn('gone')).toBe(false);
+  });
+
+  it('显式账号只核对本目标和原址；失效、未知 ID、旧版与错形不枚举或回落', () => {
+    const dir = kiroAccountDir('only', { method: 'builderId', credentialId: 3, keyId: 1 });
+    const listKiroAccounts = vi.fn(() => { throw new Error('禁止枚举'); });
+    const readApi = vi.fn(readApiConfig);
+    const credentialState = vi.fn(() => 'unknown' as const);
+    const target = { dir, generation: 7 };
+    const src = new KirocliAccountSource({
+      listKiroAccounts, readApi, credentialState, root: () => path.join(tmp, 'cli'),
+      runtimeTarget: id => id === 'only' ? target : undefined,
+    });
+    expect(src.check('only')).toEqual({ usable: null, reason: null });
+    expect(src.accountFor('only')).toEqual({ id: 'only', generation: 7, dir: path.join(tmp, 'cli', 'only') });
+    expect(readApi.mock.calls).toEqual([[dir], [dir]]);
+    expect(credentialState.mock.calls).toEqual([['only', dir], ['only', dir]]);
+    for (const id of ['disabled', 'gone', '../only', '']) {
+      expect(src.check(id)).toEqual({ usable: false, reason: 'Kiro 账号不存在' });
+      expect(src.accountFor(id)).toBeNull();
+    }
+    expect(readApi).toHaveBeenCalledTimes(2);
+    kiroAccountDir('only', { method: 'kiroIde', port: 9000 });
+    expect(src.check('only').reason).toContain('旧版');
+    expect(src.accountFor('only')).toBeNull();
+    kiroAccountDir('only', { method: 'kiroIde', credentialId: 'bad' });
+    expect(src.accountFor('only')).toBeNull();
+    expect(credentialState).toHaveBeenCalledTimes(2);
+    expect(listKiroAccounts).not.toHaveBeenCalled();
+  });
+
+  it('展示仅核对传入行的原址和安全 ID，不查运行目标、凭据或列表，不暴露私有目录', () => {
+    const dir = kiroAccountDir('shown', { method: 'builderId', credentialId: 3, keyId: 1 });
+    const row = { id: 'shown', dir, label: 'Shown', disabled: true };
+    const readApi = vi.fn(readApiConfig);
+    const listKiroAccounts = vi.fn(() => [row]);
+    const runtimeTarget = vi.fn(() => undefined);
+    const credentialState = vi.fn(() => 'missing' as const);
+    const src = new KirocliAccountSource({
+      listKiroAccounts, runtimeTarget, credentialState, readApi, root: () => path.join(tmp, 'cli'),
+    });
+    expect(src.displayHome(row)).toBe(path.join(tmp, 'cli', row.id));
+    expect(src.displayHome({ ...row, id: '../shown' })).toBeNull();
+    expect(src.displayHome({ ...row, dir: '' })).toBeNull();
+    expect(readApi.mock.calls).toEqual([[dir]]);
+    kiroAccountDir('shown', { method: 'kiroIde', port: 9000 });
+    expect(src.displayHome(row)).toBeNull();
+    kiroAccountDir('shown', { method: 'builderId', credentialId: 'bad' });
+    expect(src.displayHome(row)).toBeNull();
+    expect(runtimeTarget).not.toHaveBeenCalled();
+    expect(credentialState).not.toHaveBeenCalled();
+    expect(listKiroAccounts).not.toHaveBeenCalled();
+  });
+
+  it('自动选择只枚举一次，过滤停用和目录不符，优先可用、再未知、绝不回落明确不可用', () => {
+    const rows = ['disabled', 'moved', 'missing', 'blocked', 'maybe', 'ready'].map((id, i) => ({
+      id, dir: kiroAccountDir(id, { method: 'builderId', credentialId: i + 1, keyId: i + 1 }), label: id,
+    }));
+    const targets = new Map(rows.slice(1).map(row => [row.id, { dir: row.dir, generation: 2 }]));
+    targets.set('moved', { dir: path.join(tmp, 'elsewhere'), generation: 3 });
+    const readApi = vi.fn(readApiConfig);
+    const listKiroAccounts = vi.fn(() => rows);
+    const src = new KirocliAccountSource({
+      runtimeTarget: id => targets.get(id), listKiroAccounts, readApi, root: () => path.join(tmp, 'cli'),
+      credentialState: id => id === 'missing' ? 'missing' : id === 'blocked' ? 'disabled' : id === 'maybe' ? 'unknown' : 'quota',
+    });
+    expect(src.activeAccount()).toEqual({ id: 'ready', generation: 2, dir: path.join(tmp, 'cli', 'ready'), label: 'ready' });
+    expect(listKiroAccounts).toHaveBeenCalledOnce();
+    expect(readApi.mock.calls).toEqual(rows.slice(2).map(row => [row.dir]));
+    expect(src.accountFor('disabled')).toBeNull();
+    expect(src.accountFor('blocked')).toBeNull();
+    expect(src.accountFor('missing')).toBeNull();
+    targets.delete('ready');
+    expect(src.activeAccount()?.id).toBe('maybe');
+    expect(src.isLoggedIn()).toBeNull();
+    targets.delete('maybe');
+    expect(src.activeAccount()).toBeNull();
+    expect(src.isLoggedIn()).toBe(false);
+    const legacy = make({ ok1: 'disabled', q1: 'missing', gone: 'disabled' });
+    expect(legacy.activeAccount()).toBeNull();
+    expect(legacy.accountFor('ok1')).toBeNull();
+    expect(legacy.isLoggedIn()).toBe(false);
   });
 
   it('首个账号不可用时活动账号取第一个可用的', () => {

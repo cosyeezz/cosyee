@@ -251,3 +251,43 @@ it('关闭代理或监控时不轮询', () => {
   m.configure(settings);
   expect(m.view().running).toBe(false);
 });
+
+it('macOS 轮询调度间隔下限为 5 秒，其他平台沿用设置', async () => {
+  vi.useFakeTimers();
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'proxy-monitor-'));
+  vi.stubEnv('COSYEE_HOME', dir);
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const setPlatform = (value: string) => Object.defineProperty(process, 'platform', { value, configurable: true });
+  const monitors: ProxyMonitor[] = [];
+  const run = async (platform: string, intervalMs: number, expectedDelay: number) => {
+    setPlatform(platform);
+    const monitor = new ProxyMonitor(() => ({ ...ctx, upstream: null }));
+    monitors.push(monitor);
+    const source = (monitor as unknown as { source: { snapshot: () => Promise<Snapshot> } }).source;
+    const snap = vi.spyOn(source, 'snapshot').mockResolvedValue({ procs: [root], conns: [], listens: [] });
+    const settings = defaultProxySettings();
+    settings.mode = 'system';
+    settings.monitor.intervalMs = intervalMs;
+    monitor.configure(settings);
+    expect(monitor.view()).toMatchObject({ running: true, intervalMs });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(snap).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(expectedDelay - 1);
+    expect(snap).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(snap).toHaveBeenCalledTimes(2);
+    monitor.stop();
+    snap.mockRestore();
+  };
+  try {
+    await run('darwin', 800, 5000);
+    await run('darwin', 9000, 9000);
+    await run('linux', 800, 800);
+  } finally {
+    for (const monitor of monitors) monitor.stop();
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    Object.defineProperty(process, 'platform', originalPlatform);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

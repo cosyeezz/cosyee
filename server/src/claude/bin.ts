@@ -3,7 +3,7 @@ import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyApiEnv, apiSettingsEnv, readEffectiveApiConfig, stripApiEnv } from '../accounts/api-config.js';
+import { applyApiEnv, apiSettingsEnv, readApiConfig, stripApiEnv, type ApiConfig } from '../accounts/api-config.js';
 import { activeConfigDir, cosyeeHome } from '../paths.js';
 import { proxyEnvValues, withProxyChildEnv } from '../proxy/env.js';
 import { getProxyRuntime, onProxyRuntimeChange } from '../proxy/runtime.js';
@@ -23,11 +23,43 @@ export function cleanEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
 }
 
 type BeforeClaudeEnvHook = (dir: string) => void;
-let beforeClaudeEnvHook: BeforeClaudeEnvHook | null = null;
+type ClaudeApiResolver = (accountId: string, dir: string | null) => ApiConfig | null;
+const envHooks: { value: BeforeClaudeEnvHook }[] = [];
+const apiResolvers: { value: ClaudeApiResolver }[] = [];
+
+// 同一个函数也可由不同宿主注册。只移除本次注册，不恢复已经停掉的宿主。
+function register<T>(stack: { value: T }[], value: T | null): () => void {
+  if (value === null) {
+    stack.length = 0;
+    return () => {};
+  }
+  const entry = { value };
+  stack.push(entry);
+  return () => {
+    const index = stack.indexOf(entry);
+    if (index >= 0) stack.splice(index, 1);
+  };
+}
+
+export function setClaudeApiResolver(resolver: ClaudeApiResolver | null): () => void {
+  return register(apiResolvers, resolver);
+}
+
+// 主账号目录按 id 创建。独立调用只读凭据，宿主解析失败绝不再读文件兜底。
+function apiForDir(dir: string | null | undefined): ApiConfig | null {
+  if (!dir) return null;
+  const resolveApi = apiResolvers.at(-1)?.value;
+  if (!resolveApi) return readApiConfig(dir);
+  try {
+    return resolveApi(path.basename(dir), dir);
+  } catch {
+    throw new Error('Claude 账号配置不可用');
+  }
+}
 
 /** 启动 claude 构造环境变量前的钩子（供 server.ts 注册 Kiro 代理按需拉起；默认无操作，测试不意外启进程） */
-export function setBeforeClaudeEnv(hook: BeforeClaudeEnvHook | null): void {
-  beforeClaudeEnvHook = hook;
+export function setBeforeClaudeEnv(hook: BeforeClaudeEnvHook | null): () => void {
+  return register(envHooks, hook);
 }
 
 /** Claude CLI 的凭据存储目录变量：登录凭据（.credentials.json / macOS 钥匙串条目）、刷新锁 .oauth_refresh.lock 都按它定位，缺省跟随 CLAUDE_CONFIG_DIR */
@@ -88,10 +120,11 @@ export function claudeEnv(
     env[CRED_STORAGE_ENV] = credDir;
   }
   if (apiDir) {
-    const api0 = readEffectiveApiConfig(apiDir);
-    const hooked = !!(api0?.kiro || api0?.codebuddy);
+    const api0 = apiForDir(apiDir);
+    const beforeClaudeEnvHook = envHooks.at(-1)?.value;
+    const hooked = !!beforeClaudeEnvHook && !!(api0?.kiro || api0?.codebuddy);
     if (hooked) beforeClaudeEnvHook?.(apiDir);
-    const api = hooked ? readEffectiveApiConfig(apiDir) : api0;
+    const api = hooked ? apiForDir(apiDir) : api0;
     if (api) applyApiEnv(env, api);
     // 添加的订阅账号：外部环境里的 ANTHROPIC_API_KEY / BASE_URL 会盖过它自己的登录，清掉
     else if (dir) stripApiEnv(env);
@@ -104,7 +137,7 @@ export function claudeEnv(
  * 在 claudeEnv(dir) 之后调用：Kiro 账号那时已完成端口同步。
  */
 export function apiFlagEnv(dir: string | null | undefined, withProxy = true): Record<string, string> | null {
-  const api = readEffectiveApiConfig(dir);
+  const api = apiForDir(dir);
   const proxy = withProxy ? proxyEnvValues(getProxyRuntime()) : null;
   return api || proxy ? { ...(api && apiSettingsEnv(api)), ...proxy } : null;
 }

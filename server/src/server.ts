@@ -3,6 +3,8 @@ import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
+import { spawn, type SpawnOptions } from 'node:child_process';
+import type { AccountFamily, AccountKey } from '@cosyee/shared';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -10,7 +12,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { DELEGATE_BACKEND_IDS, isDelegateBackendId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateModelList, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AccountProvider } from './account.js';
 import { AgyAccounts } from './accounts/agy.js';
@@ -22,17 +24,19 @@ import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
-import { readApiConfig, readEffectiveApiConfig } from './accounts/api-config.js';
+import { isLegacyKiro } from './accounts/api-config.js';
+import { AccountService } from './accounts/account-service.js';
+import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
-import { findClaude, setBeforeClaudeEnv } from './claude/bin.js';
+import { findClaude, setBeforeClaudeEnv, setClaudeApiResolver } from './claude/bin.js';
 import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runner.js';
 import { isEngineId, SessionEngines } from './engine/sessionEngines.js';
 import type { EngineId } from './engine/types.js';
 import { AcpPool, AgyBackend } from './delegate/acp.js';
-import { ClaudeBackend } from './delegate/claudeBackend.js';
+import { cachedMappedDelegateModels, ClaudeBackend } from './delegate/claudeBackend.js';
 import { CodeBuddyBackend, codebuddyAcpFlavor, setCodeBuddyQuotaSink } from './delegate/codebuddyAcp.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { KiroCliBackend, kirocliAcpFlavor, setKiroCliAuth } from './delegate/kirocliAcp.js';
@@ -40,13 +44,15 @@ import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
 import { KiroTokenSource } from './kiro/accessToken.js';
 import { DshBackend, dshAcpFlavor } from './delegate/dshAcp.js';
+import { dshNodeError } from './delegate/dsh.js';
+import { MIN_CODEX_VERSION, versionLess } from './delegate/codexProtocol.js';
 import { DshCli } from './delegate/dshCli.js';
 import { resolveCodexInfo } from './delegate/codex.js';
 import { CodexBackend, CodexPool, type CodexAccountSource } from './delegate/codexAppServer.js';
 import { CodexCli } from './delegate/codexCli.js';
 import { PiBackend } from './delegate/piBackend.js';
 import { PiCli } from './delegate/piCli.js';
-import { accountCandidates, setDefaultRouteDeps } from './delegate/routes.js';
+import { accountCandidates, setDefaultRouteDeps, type RouteDeps } from './delegate/routes.js';
 import { BrowserInstall } from './browser/install.js';
 import { createLoginStates } from './browser/loginState.js';
 import { KeepLoginService } from './browser/keepLogin.js';
@@ -103,14 +109,14 @@ import { SqliteSchedulerPersist } from './scheduler/db.js';
 import { scheduleMailbox } from './scheduler/remote.js';
 import { ScheduleService } from './scheduler/tasks.js';
 import { setLedgerSink } from './ledger/sink.js';
-import { KiroBalanceCollector, recordCodeBuddyQuotaSnapshot, setClaudeRateLimitListener, wrapClaudeUsageFetch } from './ledger/collect/index.js';
+import { KiroBalanceCollector, recordClaudeUsageSnapshot, recordCodeBuddyQuotaSnapshot, recordKiroBalanceSnapshot, setClaudeRateLimitListener } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
 import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { defaultCollabWorkspace, codexDefaultAccountHome, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, codexDefaultAccountHome, cosyeeHome, baseClaudeHome, subagentAccountDir, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -131,7 +137,7 @@ import { runAuxiliaryText } from './translate/auxiliaryText.js';
 import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
 import { createClaudeRunner } from './translate/claudeRunner.js';
 import { createCodexRunner } from './translate/codexRunner.js';
-import { TranslateEngine } from './translate/engine.js';
+import { StaleTranslateAccountError, TranslateEngine } from './translate/engine.js';
 import { createPiRunner } from './translate/piRunner.js';
 import { fallbackKind, routeFactory, TranslateService, type TranslateServiceOptions } from './translate/service.js';
 import { TranslationStore } from './translate/store.js';
@@ -181,6 +187,20 @@ import { TerminalManager } from './terminal/index.js';
 const MAX_SESSION_CONFIGS = 2000;
 /** state.json 里计划记录的上限：每会话最多 20 条，总会话最多 2000 个（超出淘汰最旧） */
 const MAX_PLANS_PER_SESSION = 20;
+
+/** Pi 模型档位统一把 off 写成 none；保持声明顺序并去重 */
+function piEffortValue(effort: string): string {
+  return effort === 'off' ? 'none' : effort;
+}
+function normalizePiEfforts(efforts: readonly string[] | undefined): string[] | undefined {
+  if (!Array.isArray(efforts)) return undefined;
+  const out: string[] = [];
+  for (const effort of efforts) {
+    const value = piEffortValue(effort);
+    if (!out.includes(value)) out.push(value);
+  }
+  return out;
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(HERE, '..');
@@ -283,7 +303,23 @@ const HEARTBEAT_MS = 30_000;
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
+  const store = new StateStore(opts.stateFile);
+  let rollback: () => void | Promise<void> = () => store.closeAccounts();
+  try {
+    await store.load();
+    return await assembleServer(opts, bindHost, store, cleanup => { rollback = cleanup; });
+  } catch (error) {
+    try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
+    throw error;
+  }
+}
+
+async function assembleServer(
+  opts: StartOptions, bindHost: string, store: StateStore,
+  onStartupFailure: (cleanup: () => void | Promise<void>) => void,
+): Promise<RunningServer> {
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
+  const accountDb = store.accountDb;
   // 先建立代理或阻断外网，再初始化可能出网的服务。
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
@@ -291,7 +327,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   const webDist = opts.webDist === undefined ? findWebDist() : opts.webDist;
 
-  const store = new StateStore(opts.stateFile);
   store.inheritStageOrigins();
   setDelegateTuning(store.getDelegateTuning());
   const setMessageOrigin = (origins: typeof store.state.sendOrigins, newId: string, fromId: string) => {
@@ -324,29 +359,109 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const compactStats = new CompactStatsStore();
   // 多账号：manager / sessions 与 accounts 互相需要，同样用闭包延后取
   let accounts: Accounts | null = null;
+  let closingAccounts = false;
+  const accountsOpen = () => {
+    try { return !closingAccounts && store.accountDb === accountDb; } catch { return false; }
+  };
+  let listening = false;
+  const routesReady = () => listening && accountsOpen();
+  const useAccount = (key: AccountKey) => accountsOpen() ? acquireAccountUse(accountDb, key) : null;
+  let cancelUsage: ((id: string) => void) | undefined;
+  const claudeGeneration = (id: string) => {
+    if (!accountsOpen()) return;
+    try {
+      const generation = accounts?.currentUsageGeneration(id);
+      if (generation !== undefined) {
+        const row = accountDb.get({ family: 'claude', id });
+        if (row?.generation === generation && (row.api || row.observation?.login.status === 'loggedIn')) return generation;
+      }
+    } catch { /* 不能确认原代次时禁止实时回写。 */ }
+    cancelUsage?.(id);
+  };
+  // 只有确认为订阅账号才返回 null。委派与翻译不传目录时也只用该行的原址。
+  const resolveApi = (id: string, dir?: string | null) => {
+    try {
+      const key = { family: 'claude', id } as const;
+      if (!accountsOpen()) throw new Error();
+      assertAccountAvailable(accountDb, key);
+      const row = accountDb.get(key);
+      if (accounts && row && row.removedAt === null && !row.disabled && !row.hiddenIdentity && !accounts.isLoggingIn(id)) {
+        const original = id === DEFAULT_ID ? null : row.dir;
+        if (dir === undefined || dir === original || (dir && original && pathKey(dir) === pathKey(original))) {
+          if (!row.api) return null;
+          const api = accounts.resolveApi(id, original);
+          if (api) return api;
+        }
+      }
+    } catch { /* 不透传数据库、凭据文件或清理锁错误。 */ }
+    throw new HttpError(409, 'Claude 账号配置不可用');
+  };
   let agyAccounts: AgyAccounts | null = null;
   let codexAccounts: CodexAccounts | null = null;
   let codebuddyAccounts: CodeBuddyAccounts | null = null;
   let checkin: CheckinService | null = null;
   let dshAccounts: DshAccounts | null = null;
   let piAccounts: PiAccounts | null = null;
+  // 执行代次只核对已选中的 SQL 键。原身份由各池的 captureAccount 独立保留。
+  let runtimeSources: Record<AccountFamily, { isLoggingIn(id: string): boolean }> | undefined;
+  const executionTarget = (backend: AccountFamily | 'kirocli', id: string) => {
+    if (!accountsOpen() || !runtimeSources || !isSafeId(id) || id.length > 64) return;
+    if (id === DEFAULT_ID && backend !== 'claude' && backend !== 'codex') return;
+    const family = backend === 'kirocli' ? 'claude' : backend;
+    const key = { family, id };
+    try {
+      assertAccountAvailable(accountDb, key);
+      const row = accountDb.get(key);
+      if (!row || row.family !== family || row.id !== id || row.removedAt !== null || row.disabled !== false ||
+          row.hiddenIdentity !== undefined || (id !== DEFAULT_ID && !row.dir) ||
+          (backend === 'kirocli' && row.api?.kind !== 'kiro') || !Number.isSafeInteger(row.generation) ||
+          row.generation < 1 || runtimeSources[family].isLoggingIn(id) || !accountsOpen()) return;
+      return row;
+    } catch { return; }
+  };
+  const executionGeneration = (backend: AccountFamily | 'kirocli', id: string) => executionTarget(backend, id)?.generation;
+  const kiroTarget = (id: string) => {
+    const row = executionTarget('kirocli', id);
+    if (row?.dir) return { dir: row.dir, generation: row.generation };
+  };
+  const captureExecution = (backend: 'codebuddy' | 'kirocli', id: string) => {
+    const generation = executionGeneration(backend, id);
+    let current = generation !== undefined;
+    return () => current && (current = executionGeneration(backend, id) === generation);
+  };
   let kiro: KiroService | null = null;
   let codebuddyGateway: CodeBuddyGateway | null = null;
   const codebuddyKeys = new GatewayKeyStore();
-  // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号（子代理模式为 delegate 时）
+  // 保活委派路线里用到的 agy / codex / codebuddy / dsh / kirocli 账号
   const heldAccountsFor = (backend: 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'kirocli'): string[] => {
+    if (!routesReady()) return [];
     const cfg = store.state.subagents;
-    if (cfg.mode !== 'delegate') return [];
     const ids: string[] = [];
     for (const r of [cfg.delegate.default, ...Object.values(cfg.delegate.agents ?? {})]) {
       if (r?.backend === backend) {
-        const first = accountCandidates(r.group, { model: r.model })[0];
+        const first = accountCandidates(r.group, { model: r.model, deps: routeDeps })[0];
         if (first && !ids.includes(first)) ids.push(first);
       }
     }
     return ids;
   };
+  const captureAgy = (id: string) => {
+    const current = accountsOpen() && agyAccounts?.captureAccount(id);
+    return () => accountsOpen() && !!current && current();
+  };
+  const captureDsh = (id: string) => {
+    const current = accountsOpen() && dshAccounts?.captureAccount(id);
+    return () => accountsOpen() && !!current && current();
+  };
+  const captureAcp: NonNullable<AcpTranslateDeps['captureAccount']> = (backend, id) =>
+    backend === 'agy' ? captureAgy(id) : backend === 'dsh' ? captureDsh(id) : captureExecution(backend, id);
+  const agyGeneration = (id: string) => executionGeneration('agy', id);
+  const codebuddyGeneration = (id: string) => executionGeneration('codebuddy', id);
+  const codexGeneration = (id: string) => executionGeneration('codex', id);
   const acpPool = new AcpPool({
+    executionGeneration: agyGeneration,
+    modelGeneration: agyGeneration,
+    captureAccount: captureAgy,
     activeAccountId: () => agyAccounts?.activeId() ?? '',
     heldAccountIds: () => heldAccountsFor('agy'),
     onProcReady: (id, pid) => void agyAccounts?.refreshFromLiveProc(id, pid, { retry: true }),
@@ -355,17 +470,17 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 账本：Kiro 账号每轮结束后节流查余额（只在 kiro.rs 已运行时查，不额外启动）
   const kiroBalanceCollector = new KiroBalanceCollector({
     fetchBalance: async (accountId) => {
-      if (!kiro?.proxy.isRunning()) return null;
-      try {
-        return await kiro.balance(accountId);
-      } catch {
-        return null;
-      }
+      // 实际落账在单飞请求通过代次和时间复核后统一完成，这里只用轮末节流。
+      if (kiro?.proxy.isRunning()) await accountSnapshots.balance(accountId);
+      return null;
     },
   });
   const onExitPool = () => acpPool.dispose(true);
   process.once('exit', onExitPool);
-  const agyCli = new AgyCli({ pool: acpPool });
+  // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
+  let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
+  let syncCodexProtocol: (() => void) | undefined;
+  const agyCli = new AgyCli({ pool: acpPool, onChanged: () => syncCli?.('agy') });
   const agyBackend = new AgyBackend({
     pool: acpPool,
     accounts: {
@@ -376,17 +491,25 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
   });
   let notifyCodexChanged: () => void = () => {};
+  const captureCodex = (id: string) => {
+    const current = accountsOpen() && codexAccounts?.captureAccount(id);
+    return () => accountsOpen() && !!current && current();
+  };
   const codexPool = new CodexPool({
+    executionGeneration: codexGeneration,
+    captureAccount: captureCodex,
     activeAccountId: () => codexAccounts?.activeId() ?? DEFAULT_ID,
     heldAccountIds: () => heldAccountsFor('codex'),
-    onRateLimits: (id, raw) => codexAccounts?.noteRateLimits(id, raw),
+    onRateLimits: (id, raw) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw); },
   });
   const onExitCodexPool = () => codexPool.dispose(true);
   process.once('exit', onExitCodexPool);
   const textCodexPool = new CodexPool({
+    executionGeneration: codexGeneration,
+    captureAccount: captureCodex,
     textOnly: true,
     activeAccountId: () => codexAccounts?.activeId() ?? DEFAULT_ID,
-    onRateLimits: (id, raw) => codexAccounts?.noteRateLimits(id, raw),
+    onRateLimits: (id, raw) => { if (accountsOpen()) codexAccounts?.noteRateLimits(id, raw); },
   });
   let codexBackend!: CodexBackend;
   const codexCli = new CodexCli({
@@ -396,7 +519,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       textCodexBackend.clearIncompatible();
       notifyCodexChanged();
     },
-    onChanged: () => notifyCodexChanged(),
+    onChanged: () => { syncCli?.('codex'); notifyCodexChanged(); },
   });
   const codexAccountSource: CodexAccountSource = {
     active: () => codexAccounts?.active() ?? { id: DEFAULT_ID, dir: codexDefaultAccountHome() },
@@ -412,12 +535,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   codexBackend = new CodexBackend({
     ...codexBackendOptions,
     pool: codexPool,
-    onChanged: () => notifyCodexChanged(),
+    onChanged: () => { syncCodexProtocol?.(); notifyCodexChanged(); },
   });
   const textCodexBackend = new CodexBackend({ ...codexBackendOptions, pool: textCodexPool });
   codexCli.prefetchVersion();
   const codebuddyPool = new AcpPool({
     flavor: codebuddyAcpFlavor,
+    executionGeneration: codebuddyGeneration,
+    modelGeneration: codebuddyGeneration,
+    captureAccount: id => captureExecution('codebuddy', id),
     activeAccountId: () => codebuddyAccounts?.activeId() ?? '',
     heldAccountIds: () => heldAccountsFor('codebuddy'),
   });
@@ -427,7 +553,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const codebuddyCli = new CodeBuddyCli({
     pool: codebuddyPool,
     onUpdated: () => notifyCodeBuddyChanged(),
-    onChanged: () => notifyCodeBuddyChanged(),
+    onChanged: () => { syncCli?.('codebuddy'); notifyCodeBuddyChanged(); },
   });
   const codebuddyBackend = new CodeBuddyBackend({
     pool: codebuddyPool,
@@ -440,6 +566,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const dshPool = new AcpPool({
     flavor: dshAcpFlavor,
+    executionGeneration: id => executionGeneration('dsh', id),
+    captureAccount: captureDsh,
     activeAccountId: () => dshAccounts?.activeId() ?? '',
     heldAccountIds: () => heldAccountsFor('dsh'),
     // 跑完一轮余额就变了：标记过期；距上次轮末查询满 3 分钟才后台重读
@@ -450,9 +578,17 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const onExitDshPool = () => dshPool.dispose(true);
   process.once('exit', onExitDshPool);
   let notifyDshChanged: () => void = () => {};
+  // 复用 DshCli 在组件探测/更新时已有的 Node 校验，不为账号展示另跑 node --version。
+  let dshNodeReason: string | null = null;
   const dshCli = new DshCli({
     pool: dshPool,
-    onUpdated: () => notifyDshChanged(),
+    nodeError: (bin, env) => {
+      if (accountsOpen()) dshNodeReason = null;
+      const reason = dshNodeError(bin, env);
+      if (accountsOpen()) dshNodeReason = reason;
+      return reason;
+    },
+    onUpdated: () => { syncCli?.('dsh'); notifyDshChanged(); },
     onChanged: () => notifyDshChanged(),
   });
   const dshBackend = new DshBackend({
@@ -467,6 +603,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // Kiro CLI：通用 AcpPool + kirocli flavor；账号就是 Kiro 账号，令牌从 kiro.rs 里同一份凭据取
   const kirocliPool = new AcpPool({
     flavor: kirocliAcpFlavor,
+    executionGeneration: id => executionGeneration('kirocli', id),
+    captureAccount: id => captureExecution('kirocli', id),
     activeAccountId: () => kirocliAccounts.activeAccount()?.id ?? '',
     heldAccountIds: () => heldAccountsFor('kirocli'),
   });
@@ -474,7 +612,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   process.once('exit', onExitKirocliPool);
   let notifyKirocliChanged: () => void = () => {};
   const kirocliAccounts = new KirocliAccountSource({
-    listKiroAccounts: () => accounts?.listKiroAccounts() ?? [],
+    runtimeTarget: kiroTarget,
+    listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts() ?? [] : [],
     credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
   });
   const kiroTokens = new KiroTokenSource({
@@ -483,18 +622,23 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return kiro.proxy.request(method, pathname, body);
     },
     dataDir: () => kiro?.proxy.dataDir() ?? path.join(cosyeeHome(), 'kiro-rs', 'service'),
-    accountDir: (id) => accounts?.listKiroAccounts().find((a) => a.id === id)?.dir ?? null,
+    accountDir: id => kiroTarget(id)?.dir ?? null,
+    generation: id => kiroTarget(id)?.generation,
   });
   setKiroCliAuth(kiroTokens);
   const kirocliCli = new KiroCli({
     pool: kirocliPool,
     onUpdated: () => notifyKirocliChanged(),
-    onChanged: () => notifyKirocliChanged(),
+    onChanged: () => { syncCli?.('kirocli'); notifyKirocliChanged(); },
   });
   kirocliCli.prefetchVersion();
   const kirocliBackend = new KiroCliBackend({ pool: kirocliPool, accounts: kirocliAccounts });
   // Pi：每次委派一个短进程（pi --mode rpc），账号状态全在 PiAccounts 里
   let notifyPiChanged: () => void = () => {};
+  const trackPi = (id: string, generation?: number, purpose?: 'run' | 'models') => {
+    if (!accountsOpen() || !piAccounts) throw new Error('Pi 账号已失效');
+    return piAccounts.track(id, generation, purpose);
+  };
   const piBackend = new PiBackend({
     accounts: {
       active: () => piAccounts?.active() ?? null,
@@ -502,32 +646,58 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       loggedIn: (id) => piAccounts?.loggedIn(id) ?? null,
       noteAuthError: (id, msg) => piAccounts?.noteAuthError(id, msg),
       noteAuthOk: (id) => piAccounts?.noteAuthOk(id),
-      track: (id) => piAccounts?.track(id) ?? (() => {}),
+      captureAccount: id => {
+        const current = accountsOpen() && piAccounts?.captureAccount(id);
+        return () => accountsOpen() && !!current && current();
+      },
+      track: trackPi,
     },
     onChanged: () => notifyPiChanged(),
   });
   const piCli = new PiCli({
     processes: () => piBackend.processes,
     onUpdated: () => {
+      syncCli?.('pi');
       piBackend.invalidate();
       notifyPiChanged();
     },
     onChanged: () => notifyPiChanged(),
   });
+  // 翻译、一次性任务和委派的逻辑完成可能早于子进程退出；以实际子空间核实 ID，close 才归还。
+  const subagentProcesses = new Map<string, number>();
+  const spawnSubagent = ((command: string, args: readonly string[], options: SpawnOptions) => {
+    const dir = options.env?.CLAUDE_CONFIG_DIR;
+    const id = dir && path.basename(dir);
+    const lease = id && pathKey(dir) === pathKey(subagentAccountDir(id)) && useAccount({ family: 'claude', id });
+    if (!lease) throw new HttpError(409, 'Claude 账号配置不可用');
+    try {
+      const child = spawn(command, args, options);
+      subagentProcesses.set(id, (subagentProcesses.get(id) ?? 0) + 1);
+      child.once('close', () => {
+        const count = (subagentProcesses.get(id) ?? 1) - 1;
+        if (count) subagentProcesses.set(id, count);
+        else subagentProcesses.delete(id);
+        lease.release();
+      });
+      return child;
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
+  }) as typeof spawn;
   const claudeBackend = new ClaudeBackend({
+    claudeGeneration,
     claudePath: opts.claudePath,
-    subagentAccountId: () => accounts?.subagentClaudeId() ?? DEFAULT_ID,
-    isLoggedIn: () => accounts?.subagentClaudeLoggedIn() ?? true,
-    isAccountLoggedIn: (id) => (accounts ? accounts.claudeLoggedIn(id) : id === DEFAULT_ID ? true : null),
-    prepareAccount: (id) => accounts?.prepareSubagent(id) ?? null,
-    finishAccount: (id) => accounts?.syncSubagentBack(id),
+    spawn: spawnSubagent,
+    subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
+    isLoggedIn: () => routesReady() && !!accounts?.subagentClaudeLoggedIn(),
+    isAccountLoggedIn: (id) => routesReady() && accounts ? accounts.claudeLoggedIn(id) : null,
+    prepareAccount: (id) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
+    finishAccount: (id) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
     // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
-    apiConfigFor: (id) => {
-      const dir = accounts?.dirFor(id);
-      return dir ? readEffectiveApiConfig(dir) : null;
-    },
+    apiConfigFor: resolveApi,
     cliModelList: (id, refresh) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
-    accountLabel: (id) => accounts?.displayName(id) ?? null,
+    accountLabel: (id) => routesReady() && accounts ? accounts.displayName(id) : null,
   });
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
@@ -739,10 +909,16 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
   const tailnetNodes = new TailnetNodes();
   const rdpStats = new RdpStatsSampler();
+  // 协作发现与 Manager 共用生效目录，不走运行时账号解析或登录探测。
+  let snapshotClaudeDir: AccountService['activeClaudeDir'] | undefined;
+  const subagentConfigDir = () => {
+    if (!accountsOpen()) return null;
+    try { return snapshotClaudeDir?.() ?? null; } catch { return null; }
+  };
   const collabPeers = new CollabPeers({
     overview: () => tailnetNodes.overview(),
     selfUrl: () => `http://127.0.0.1:${actualPort}`,
-    localAgentNames: () => listLocalAgentNames({ configDir: accounts?.activeDir() ?? baseClaudeHome(), cwd: store.state.current ?? '' }),
+    localAgentNames: () => listLocalAgentNames({ configDir: subagentConfigDir() ?? baseClaudeHome(), cwd: store.state.current ?? '' }),
   });
   const collabDb = new CollabDb(path.join(store.dir, 'collab.db'));
   const collabMailbox = new Mailbox({ db: collabDb, peers: collabPeers });
@@ -773,10 +949,20 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return [...remotes, selfAgent];
   });
   const delegateBackends = { claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend, remote: remoteBackend };
+  // 展示与实际运行分开。启动未完成或停机时不回退到读取凭据的运行候选。
+  let publicAccounts: (() => SubagentAccountOption[]) | undefined;
+  let publicModelSource: AccountService['subagentModelSource'] | undefined;
+  let snapshotActiveId: AccountService['activeId'] | undefined;
+  const subagentStateAccounts = () => ({
+    accounts: publicAccounts && accountsOpen() ? publicAccounts() : [],
+    unavailableReason: (id: DelegateBackendId) => publicAccounts && accountsOpen()
+      ? environment[id].unavailableReason : '账号状态暂不可用',
+  });
   const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
+    if (!routesReady() || !accounts) return [];
     const out: SubagentAccountOption[] = [];
     if (group === 'claude' || group === 'api' || group === 'kiro') {
-      for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+      for (const a of accounts.list().list) {
         if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
         const e = a as { api?: unknown; kiro?: unknown };
         const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
@@ -801,7 +987,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return out;
     }
     if (group === 'codebuddy') {
-      for (const a of codebuddyAccounts?.list().list ?? []) {
+      for (const a of codebuddyAccounts?.list({ probe: false }).list ?? []) {
         if (a.loggedIn === false || a.disabled) continue;
         out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
       }
@@ -822,7 +1008,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return out;
     }
     if (group === 'kirocli' && kirocliCli.installed()) {
-      for (const a of accounts?.listKiroAccounts() ?? []) {
+      for (const a of accounts.listKiroAccounts()) {
         if (store.isAccountDisabled('claude', a.id) || kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
       }
@@ -830,8 +1016,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     return out;
   };
   const delegateAccounts = (): SubagentAccountOption[] => {
+    if (!routesReady() || !accounts) return [];
     const out: SubagentAccountOption[] = [];
-    for (const a of accounts?.list().list ?? [{ id: DEFAULT_ID, label: '默认账号', name: null, loggedIn: true, isDefault: true }]) {
+    for (const a of accounts.list().list) {
       if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
       const e = a as { api?: unknown; kiro?: unknown };
       out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
@@ -841,24 +1028,31 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
     return out;
   };
-  setDefaultRouteDeps({
-    backendFor: (id) => (id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null),
+  // 本实例持有的回调不能在交接期间借用另一个宿主的进程默认路线。
+  const routeDeps: RouteDeps = {
+    backendFor: (id) => !routesReady() ? null : id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null,
     accountsForGroup: (group) => delegateAccountsForGroup(group).map((a) => a.id),
-    defaultAccountForGroup: (group) => store.state.delegateDefaultAccounts[group] ?? null,
-  });
+    defaultAccountForGroup: (group) => routesReady() ? store.state.delegateDefaultAccounts[group] ?? null : null,
+  };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
-  const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) => accountCandidates(r.group, { model: r.model });
+  const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) =>
+    accountCandidates(r.group, { model: r.model, deps: routeDeps });
   const claudeOneShotDeps = {
+    executionGeneration: (id: string) => executionGeneration('claude', id),
+    spawn: spawnSubagent,
     claudePath: () => (opts.claudePath !== undefined ? opts.claudePath : findClaude()),
     candidates: translateCandidates,
-    prepare: (id: string) => (accounts ? accounts.prepareSubagent(id) : id === DEFAULT_ID ? { id, dir: null, mainDir: null } : null),
-    finish: (id: string) => accounts?.syncSubagentBack(id),
+    prepare: (id: string) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
+    apiConfigFor: resolveApi,
+    finish: (id: string) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
     cwd: translateCwd,
   };
   conflictScan = createClaudeOneShot(claudeOneShotDeps, 'sonnet', 120_000);
   oneShotModel = createClaudeOneShot(claudeOneShotDeps, 'haiku');
   const acpTextDeps: AcpTranslateDeps = {
+    captureAccount: captureAcp,
+    executionGeneration,
     bin: (b) => translateFlavor(b).resolveBin?.() ?? null,
     candidates: translateCandidates,
     accountFor: (b, id) =>
@@ -879,8 +1073,24 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     const createAcpRunner = (...args: Parameters<AcpTranslatePools['create']>) => acpPools.create(...args);
     return routeFactory({
       claude: (route, o) => createClaudeRunner(claudeOneShotDeps, route, o),
-      pi: (route, o) => createPiRunner({ info: () => resolvePiInfo(), candidates: translateCandidates, accountFor: (id) => piAccounts?.accountFor(id) ?? null, cwd: translateCwd }, route, o),
-      codex: (route, o) => createCodexRunner({ backend: () => textCodexBackend, candidates: translateCandidates, cwd: translateCwd }, route, o),
+      pi: (route, o) => {
+        const runner = createPiRunner({
+          info: () => resolvePiInfo(), candidates: translateCandidates, cwd: translateCwd,
+          accountFor: id => piAccounts?.accountFor(id) ?? null,
+          executionGeneration: id => executionGeneration('pi', id),
+        }, route, o);
+        try {
+          if (!runner.accountId || runner.accountGeneration === undefined) throw new StaleTranslateAccountError();
+          const done = trackPi(runner.accountId, runner.accountGeneration, 'run');
+          void runner.exited.then(done, done);
+          return runner;
+        } catch (error) {
+          runner.dispose();
+          throw error;
+        }
+      },
+      codex: (route, o) => createCodexRunner({ backend: () => textCodexBackend, candidates: translateCandidates,
+        executionGeneration: codexGeneration, cwd: translateCwd }, route, o),
       agy: createAcpRunner,
       codebuddy: createAcpRunner,
       dsh: createAcpRunner,
@@ -894,7 +1104,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
     // 翻译失败认出额度用尽：记进委派共用的额度记忆（选号排到最后），换下一个账号重试
     quota: delegateQuota,
-    accountLabel: (backend, id) => delegateAccounts().find((a) => a.backend === backend && a.id === id)?.label,
+    accountLabel: (backend, id) => subagentStateAccounts().accounts.find(a => a.backend === backend && a.id === id)?.label,
   });
   const translate = new TranslateService({
     engine: translateEngine,
@@ -921,19 +1131,42 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(store.collabWorkspace()))) workspaces.add(cwd);
     notifySidebar();
   };
+  const mapCodexModels = (list: DelegateModelList) => list.models.map(m => ({
+    id: m.value,
+    name: m.displayName,
+    efforts: m.efforts,
+    ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    ...(m.effortDescriptions !== undefined ? { effortDescriptions: m.effortDescriptions } : {}),
+    ...(m.unsupportedEfforts !== undefined ? { unsupportedEfforts: m.unsupportedEfforts } : {}),
+  }));
   const manager = new Manager({
     deferRecover: true,
+    useAccount,
+    claudeGeneration,
     browserCardDir: dataHome(),
     engines,
-    engineAccount: (engine, id) => (engine === 'agy'
-      ? id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount()
-      : engine === 'codex' ? id ? codexAccounts?.accountFor(id) : codexAccounts?.active()
-      : id ? piAccounts?.accountFor(id) : piAccounts?.active()) ?? null,
+    engineAccount: (engine, id) => {
+      if (!accountsOpen()) return null;
+      const source = engine === 'agy' ? agyAccounts : engine === 'codex' ? codexAccounts : piAccounts;
+      const target = id === undefined ? source?.activeId() : id;
+      if (!target || !source || store.isAccountDisabled(engine, target) || source.isLoggingIn(target) ||
+          (target === DEFAULT_ID && (engine !== 'codex' || store.getHiddenLocalAccount('codex') !== null))) return null;
+      const account = source.accountFor(target);
+      return account?.id === target ? account : null;
+    },
     engineLoggedIn: (engine, id) => !store.isAccountDisabled(engine, id) && (engine === 'agy'
       ? agyAccounts?.loggedIn(id) : engine === 'codex' ? codexAccounts?.loggedIn(id) : piAccounts?.loggedIn(id)) === true,
     codexModels: async (accountId, refresh) => {
       const list = await codexBackend.models({ cwd: cosyeeHome(), accountId, refresh });
-      return list.models.map(m => ({ id: m.value, name: m.displayName, efforts: m.efforts }));
+      return mapCodexModels(list);
+    },
+    codexCachedModels: (accountId) => {
+      try {
+        const list = codexBackend.cachedModels(accountId);
+        return list?.models.length ? mapCodexModels(list) : null;
+      } catch {
+        return null;
+      }
     },
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
@@ -950,12 +1183,27 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       const available = acpPool.cachedRawModels(binPath, account.id) as AvailableModel[] | undefined;
       return (available ?? []).map(m => ({ ...m, efforts: ['low', 'medium', 'high', 'xhigh'] }));
     },
-    piModels: async id => {
+    piModels: async (id, refresh) => {
       const acc = id ? piAccounts?.accountFor(id) : piAccounts?.active();
       if (!acc) return [];
-      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id });
-      return list.models.map(m => ({ id: acc.provider + '/' + m.value, name: m.displayName, efforts: m.efforts }));
+      const list = await piBackend.models({ cwd: cosyeeHome(), accountId: acc.id, refresh });
+      return list.models.map(m => {
+        const efforts = normalizePiEfforts(m.efforts);
+        const unsupported = normalizePiEfforts(m.unsupportedEfforts);
+        return {
+          id: acc.provider + '/' + m.value,
+          name: m.displayName,
+          ...(efforts !== undefined ? { efforts } : {}),
+          ...(typeof m.defaultEffort === 'string' ? { defaultEffort: piEffortValue(m.defaultEffort) } : {}),
+          ...(m.effortDescriptions !== undefined
+            ? { effortDescriptions: Object.fromEntries(Object.entries(m.effortDescriptions).map(([k, v]) => [piEffortValue(k), v])) }
+            : {}),
+          ...(unsupported !== undefined ? { unsupportedEfforts: unsupported } : {}),
+        };
+      });
     },
+    engineDefaults: (engine, account) =>
+      store.state.engineConfigs?.[engine + ':' + (account ?? '')] ?? store.state.engineConfigs?.[engine + ':'] ?? null,
     evolve,
     translations: translationStore,
     autoTitle: {
@@ -1025,7 +1273,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     delegateBackends,
     delegateTitleOf: (id) => sessions.cachedTitle(id),
     delegateAccounts,
-    delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
+    subagentStateAccounts,
+    subagentConfigDir,
+    subagentCachedModels: (backend, id) => {
+      if (!accountsOpen() || (backend !== 'claude' && backend !== 'agy' && backend !== 'codebuddy')) return null;
+      const source = publicModelSource?.({ family: backend, id });
+      if (!source || source.row.id !== id || source.row.family !== backend) return null;
+      if (source.row.family === 'claude') {
+        const { row } = source;
+        return cachedMappedDelegateModels(row.kiro?.models ?? row.api?.models, !!row.kiro);
+      }
+      return (source.row.family === 'agy' ? acpPool : codebuddyPool).peekCachedModels(id, source.generation);
+    },
+    delegateDefaultAccounts: () => routesReady() ? store.state.delegateDefaultAccounts : {},
     accountMaxRuns: (family, id) => store.getAccountMaxRuns(family, id),
     promptCountdown: () => store.getPromptCountdown(),
     timings: opts.timings,
@@ -1138,7 +1398,10 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       },
     },
     accounts: {
-      resolve: (id) => accounts?.resolve(id) ?? { id: DEFAULT_ID, dir: null },
+      resolve: (id) => accounts!.resolve(id),
+      resolveForFork: (id) => accounts!.resolveForFork(id),
+      resolveApi,
+      sessionAccountState: (id) => accounts!.sessionAccountState(id),
       activeDir: () => accounts?.activeDir() ?? null,
       prepare: (id) => accounts?.prepare(id),
       syncFromSubagent: (id) => accounts?.syncSubagentBack(id, { silent: true }),
@@ -1246,7 +1509,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     },
     onSessionCreated,
     suggestAccount: (exclude) => {
-      if (!accounts) return null;
+      if (!routesReady() || !accounts) return null;
       const list = accounts.list().list;
       return suggestAccountFromQuota(
         exclude,
@@ -1303,42 +1566,58 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }));
   registerPackRebuild(toolkitPackManager, (input) => rebuild.handle(input));
   notifySidebar = () => manager.notifySidebar();
+  // 同一变更可能同时触发 SQL 发布和旧经理事件。离开提交栈后只通知一次。
+  let notifyProjection: AccountService['notifyProjection'] | undefined;
+  let accountsQueued = false;
+  const notifySubagentAccounts = () => {
+    if (accountsQueued || !publicAccounts || !accountsOpen()) return;
+    accountsQueued = true;
+    queueMicrotask(() => {
+      accountsQueued = false;
+      if (accountsOpen()) manager.notifySubagentAccounts();
+    });
+  };
   notifyCodexChanged = () => {
     manager.notifyCodex();
-    manager.notifySubagents();
+    notifySubagentAccounts();
   };
   notifyCodeBuddyChanged = () => {
     manager.notifyCodeBuddy();
-    manager.notifySubagents();
+    notifySubagentAccounts();
     checkin?.onAccountsChanged();
   };
   notifyDshChanged = () => {
     manager.notifyDsh();
-    manager.notifySubagents();
+    notifySubagentAccounts();
   };
   notifyPiChanged = () => {
     manager.notifyPi();
-    manager.notifySubagents();
+    notifySubagentAccounts();
   };
   notifyKirocliChanged = () => {
     manager.notifyKirocli();
-    manager.notifySubagents();
+    notifySubagentAccounts();
     manager.notifyAccount(false);
   };
-  // 额度用完 / 恢复（含到点自动失效）会改变各类型实际走的路线：让界面刷新子代理设置
-  const unsubQuota = delegateQuota.subscribe(() => {
-    manager.notifySubagents();
-    // CodeBuddy 按模型的额度用完（错误驱动）：记成该账号的一条 100% 观测，账号卡片就能看到
-    for (const e of delegateQuota.list()) {
-      if (e.backend !== 'codebuddy' || e.pool === '*' || e.resetsAt === null) continue;
-      codebuddyAccounts?.noteQuota(e.accountId, { model: e.pool, percent: 100, resetAt: e.resetsAt });
-    }
-  });
+  // 额度用完 / 恢复（含到点自动失效）会改变各类型实际走的路线。
+  const unsubQuota = delegateQuota.subscribe(notifySubagentAccounts);
   // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
   const accountInfos = new Map<string, AccountProvider>();
   const usages = new Map<string, UsageProvider>();
   const modelLists = new Map<string, CliModelsProvider>();
   const modelsDisk = new CliModelsDisk(opts.cliModels === false ? null : path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'cli-models.json'));
+  const resetProviders = ({ family, id }: AccountKey) => {
+    const key = family === 'claude' ? id : `${family}:${id}`;
+    usages.get(key)?.reset();
+    usages.delete(key);
+    if (family !== 'claude') return;
+    accountInfos.get(key)?.reset();
+    accountInfos.delete(key);
+    const models = modelLists.get(key);
+    if (models) models.reset();
+    else modelsDisk.set(key, null);
+    modelLists.delete(key);
+  };
   const providerFor = <T>(map: Map<string, T>, make: (dir: string | null) => T, id: string, dir: string | null): T => {
     let p = map.get(id);
     if (!p) map.set(id, (p = make(dir)));
@@ -1355,29 +1634,51 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return providerFor(accountInfos, (d) => new AccountProvider(d), a.id, a.dir).get();
     },
   };
-  const fetchUsageByMode = (id: string, dir: string | null, mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn'): Promise<UsageInfo | null> => {
-    const p = providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), id, dir);
+  // 仅同一条事件的同步 peek / merge 共享证据，不缓存到下一帧或异步返回。
+  let usageEvent: { id: string; generation: number } | undefined;
+  const claudeUsageProvider = (id: string) => providerFor(usages, () => new UsageProvider(
+    () => accountSnapshots.usage(id), undefined,
+    () => usageEvent?.id === id && accountsOpen() ? usageEvent.generation : claudeGeneration(id),
+  ), id, null);
+  const fetchUsageByMode = (id: string, mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn'): Promise<UsageInfo | null> => {
+    const p = claudeUsageProvider(id);
     if (mode === 'cached') return Promise.resolve(p.peek());
-    if (mode === 'turn') return wrapClaudeUsageFetch(id, 'subscription', p.afterTurn());
-    return wrapClaudeUsageFetch(id, 'subscription', p.get(mode === 'refresh' || mode === true));
+    return mode === 'turn' ? p.afterTurn() : p.get(mode === 'refresh' || mode === true);
+  };
+  // invalidate 已限定请求和实例；同一请求等待期间 mergeEvent 替换的新值也不能被旧失证清掉。
+  const invalidateOriginal = (provider: UsageProvider, invalidate: () => void) => {
+    const original = provider.peek();
+    return () => { if (provider.peek() === original) invalidate(); };
   };
   const usage = {
     get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null, engineHint?: EngineId | null) => {
+      if (!accountsOpen()) return Promise.resolve(null);
       const binding = session ? engines.get(session) : null;
       if (binding && !isEngineId(binding.engine)) return Promise.resolve(null);
       const effEngine = engineHint ?? binding?.engine;
+      if (mode === 'cached' && (effEngine === 'codex' || effEngine === 'agy')) {
+        // 不经 active()/accountKind()：缓存未命中也不补读登录文件。
+        try {
+          const id = accountId || (binding?.engine === effEngine && binding.accountId) || snapshotActiveId?.(effEngine);
+          return Promise.resolve(id ? usages.get(`${effEngine}:${id}`)?.peek() ?? null : null);
+        } catch { return Promise.resolve(null); }
+      }
       if (effEngine === 'codex') {
         const id = accountId || (binding?.engine === 'codex' ? binding.accountId : undefined);
         const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
         if (!account || codexAccounts?.accountKind(account.id) === 'api') return Promise.resolve(null);
-        const p = providerFor(usages, () => new UsageProvider(async () => {
-          const info = resolveCodexInfo();
-          if (!info) return null;
-          const raw = await codexPool.readRateLimitsRaw({ execPath: info.execPath, account, cwd: cosyeeHome() });
-          codexAccounts?.noteRateLimits(account.id, raw);
-          return parseCodexUsage(raw);
+        const p: UsageProvider = providerFor(usages, () => new UsageProvider({
+          async fetchWithInvalidation(invalidate) {
+            const info = resolveCodexInfo();
+            if (!info) return null;
+            return accountSnapshots.directUsage({ family: 'codex', id: account.id }, account.dir,
+              () => codexPool.readRateLimitsRaw({ execPath: info.execPath, account, cwd: cosyeeHome() }),
+              (raw, generation, at) => {
+                codexAccounts?.noteRateLimits(account.id, raw, generation, at);
+                return parseCodexUsage(raw, at);
+              }, invalidateOriginal(p, invalidate));
+          },
         }), 'codex:' + account.id, account.dir);
-        if (mode === 'cached') return Promise.resolve(p.peek());
         return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
       }
       if (effEngine === 'pi') return Promise.resolve(null);
@@ -1385,8 +1686,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         const id = accountId || (binding?.engine === 'agy' ? binding.accountId : undefined);
         const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
         if (!account) return Promise.resolve(null);
-        const p = providerFor(usages, d => new UsageProvider(() => fetchAgyUsage(d)), 'agy:' + account.id, account.dir);
-        if (mode === 'cached') return Promise.resolve(p.peek());
+        const p: UsageProvider = providerFor(usages, d => new UsageProvider({
+          fetchWithInvalidation: invalidate => accountSnapshots.directUsage(
+            { family: 'agy', id: account.id }, d, signal => fetchAgyUsage(d, signal), info => info, invalidateOriginal(p, invalidate),
+          ),
+        }), 'agy:' + account.id, account.dir);
         return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
       }
       // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
@@ -1395,17 +1699,27 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         if (dir === undefined) throw new HttpError(404, '账号不存在');
         // API 账号按量计费，没有订阅额度
         if (accounts?.isApi(accountId)) return Promise.resolve(null);
-        return fetchUsageByMode(accountId, dir, mode);
+        return fetchUsageByMode(accountId, mode);
       }
       const a = session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount();
       if (accounts?.isApi(a.id)) return Promise.resolve(null);
-      return fetchUsageByMode(a.id, a.dir, mode);
+      return fetchUsageByMode(a.id, mode);
     },
   };
   setClaudeRateLimitListener((ev, id, at) => {
-    const dir = accounts?.dirFor(id) ?? (id === DEFAULT_ID ? null : undefined);
-    if (dir === undefined || accounts?.isApi(id)) return;
-    providerFor(usages, (d) => new UsageProvider(() => fetchUsage(d)), id, dir).mergeEvent(ev, at);
+    if (!accountsOpen()) return;
+    const generation = claudeGeneration(id);
+    if (generation === undefined || accounts?.isApi(id)) return;
+    const provider = claudeUsageProvider(id);
+    const previous = usageEvent;
+    usageEvent = { id, generation };
+    let info: UsageInfo | null;
+    try {
+      if ((provider.peek()?.at ?? -1) >= at) return;
+      provider.mergeEvent(ev, at);
+      info = provider.peek();
+    } finally { usageEvent = previous; }
+    if (info?.at === at) accountSnapshots.noteUsage(id, info, generation);
   });
   // 模型菜单：账号实际可用的模型。与额度不同，API 账号也要（别名重映射会体现在里面）
   const cliModels = {
@@ -1424,11 +1738,52 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       return providerFor(modelLists, (d) => new CliModelsProvider({ id: a.id, fetcher: () => fetcher(d), disk: modelsDisk }), a.id, a.dir).get(refresh);
     },
   };
-  const claudeRunning = (id?: string) => manager.runningCount(id) + claudeBackend.runningCount(id);
+  // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
+  const pools = (backend: 'agy' | 'codebuddy' | 'dsh' | 'kirocli', main: AcpPool) =>
+    [main, acpTranslate.pool(backend), acpMail.pool(backend), acpTitle.pool(backend)];
+  const acpPools = {
+    agy: pools('agy', acpPool), codebuddy: pools('codebuddy', codebuddyPool),
+    dsh: pools('dsh', dshPool), claude: pools('kirocli', kirocliPool),
+  };
+  const codexPools = [codexPool, textCodexPool];
+  const mainCount = (family: AccountFamily, id?: string, idle = false) => {
+    if (family === 'codebuddy' || family === 'dsh') return 0;
+    if (idle && id !== undefined) return manager.processCount(id, family);
+    let count = 0;
+    for (const session of manager.listActiveSessions()) {
+      if (!session.running) continue;
+      const engine = 'engine' in session ? session.engine : engines.knownEngineId(session.id);
+      if (engine !== family || (id !== undefined && session.accountId !== id)) continue;
+      count++;
+    }
+    return count;
+  };
+  const running = ({ family, id }: AccountKey) => {
+    const main = mainCount(family, id);
+    if (family === 'pi') return main + (piAccounts?.running(id) ?? 0);
+    if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main);
+    return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
+      main + (family === 'claude' ? Math.max(subagentProcesses.get(id) ?? 0, claudeBackend.runningCount(id)) : 0));
+  };
+  // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
+  const occupied = ({ family, id }: AccountKey) => {
+    if (!id) return false;
+    if (mainCount(family, id, true)) return true;
+    if (family === 'pi') return !!piAccounts?.running(id);
+    if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
+    return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
+      || (family === 'claude' && (subagentProcesses.has(id) || claudeBackend.runningCount(id) > 0));
+  };
+  const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
+  const claudeRunning = (id?: string) => id === undefined
+    ? acpPools.claude.reduce((n, pool) => n + pool.runningCount(), mainCount('claude') +
+      Math.max([...subagentProcesses.values()].reduce((sum, n) => sum + n, 0), claudeBackend.runningCount()))
+    : running({ family: 'claude', id });
   accounts = new Accounts({
     store,
     running: claudeRunning,
-    processes: (id) => manager.processCount(id),
+    processes: (id) => !id ? 0 : mainCount('claude', id, true) + (subagentProcesses.get(id) ?? 0)
+      + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0),
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
     stopDelegate: (id) => claudeBackend.stopAccount(id),
     kiroState: (id, dir) => {
@@ -1437,58 +1792,85 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       const c = kirocliAccounts.check(id);
       return { ...st, kirocli: c.usable !== false, kirocliReason: c.reason };
     },
+    noteKiroConfig: (id, dir, generation, legacy) => {
+      if (accountsOpen()) kiro?.noteAccountConfig(id, dir, generation, legacy);
+    },
+    kiroLoggingIn: id => kiro?.isLoggingIn(id) ?? false,
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
     codebuddyInfo: (id) => {
-      const a = codebuddyAccounts?.listRaw().find((x) => x.id === id);
-      if (!a) return null;
-      return { name: a.label || a.nickname || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
+      const a = codebuddyAccounts?.accountFor(id);
+      if (!a || store.isAccountDisabled('codebuddy', id)) return null;
+      return { name: a.label || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
     },
     codebuddyBaseUrl: () => `http://127.0.0.1:${actualPort}/codebuddy`,
     onChanged: (e) => {
+      notifyProjection?.(['claude']);
       accounts?.invalidateLoginCache(e.reset);
-      if (e.reset) {
-        accountInfos.get(e.reset)?.reset();
-        usages.get(e.reset)?.reset();
-        accountInfos.delete(e.reset);
-        usages.delete(e.reset);
-        // 凭据 / API 配置 / 映射变了：模型表要重拉（provider 还没建过也要清掉落盘的）
-        (modelLists.get(e.reset) ?? new CliModelsProvider({ id: e.reset, fetcher: async () => null, disk: modelsDisk })).reset();
-        modelLists.delete(e.reset);
-      }
-      if (e.notify === 'reload') {
-        manager.notifyAccount(true);
-        manager.notifySubagents();
-      } else if (e.notify === 'refresh') {
-        manager.notifyAccount(false);
-        manager.notifySubagents();
-      } else if (e.reset) {
-        manager.notifySubagents();
-      }
+      if (e.reset) resetProviders({ family: 'claude', id: e.reset });
+      if (e.notify === 'reload' || e.notify === 'refresh') manager.notifyAccount(e.notify === 'reload');
+      if (e.notify === 'reload' || e.notify === 'refresh' || e.reset) notifySubagentAccounts();
     },
   });
+  // 装配未完成时不能调用完整 stop（后面的资源尚未初始化）。先接管账号引用，监听前再移交给 stop。
+  let stopSnapshots: (() => void) | undefined;
+  let unregisterHook: (() => void) | undefined;
+  let unregisterApi: (() => void) | undefined;
+  let unregisterRoutes: (() => void) | undefined;
+  const detachAccounts = () => {
+    closingAccounts = true;
+    try { stopSnapshots?.(); } finally { unregisterRoutes?.(); }
+  };
+  // 排空期间保留拒绝访问的解析器，避免在途调用退回独立模式读取凭据文件。
+  const closeAccounts = () => {
+    unregisterHook?.();
+    unregisterApi?.();
+    store.closeAccounts();
+  };
+  onStartupFailure(() => {
+    try {
+      detachAccounts();
+      unsubQuota();
+      accounts?.dispose();
+      kiro?.disposeSync();
+    } finally {
+      closeAccounts();
+    }
+  });
+  unregisterRoutes = setDefaultRouteDeps(routeDeps);
+  unregisterApi = setClaudeApiResolver(resolveApi);
   accounts.init();
   kiro = new KiroService({
     accounts: {
       listKiroAccounts: () => accounts!.listKiroAccounts(),
       allocateNewDir: () => accounts!.allocateKiroDir(),
       existingKiroDir: (id) => accounts!.existingKiroDir(id),
+      generation: (id) => {
+        const row = accountDb.get({ family: 'claude', id });
+        return row?.api?.kind === 'kiro' && row.removedAt === null && !row.disabled ? row.generation : undefined;
+      },
       kiroEmailTaken: (email, except) => accounts!.kiroEmailTaken(email, except),
-      running: (id) => claudeRunning(id) + kirocliPool.runningCount(id),
+      running: claudeRunning,
       stopAccountProcesses: async (id) => {
         kiroTokens.forget(id);
-        kirocliPool.stopAccount(id);
+        for (const pool of acpPools.claude) pool.stopAccount(id);
         await accounts!.stopAccountProcesses(id);
       },
-      commitNew: (id, dir, label) => accounts!.commitNewKiro(id, dir, label),
-      commitRelogin: (id, label) => {
+      commitNew: (id, dir, label, models) => accounts!.commitNewKiro(id, dir, label, models),
+      commitRelogin: (id, label, models, generation) => {
+        accounts!.commitReloginKiro(id, label, models, generation);
         // 重新登录后：Kiro CLI 进程里还是旧凭据，忙的排空、空闲的直接换掉
         kiroTokens.forget(id);
-        kirocliPool.resetAccount(id);
-        accounts!.commitReloginKiro(id, label);
+        for (const pool of acpPools.claude) pool.resetAccount(id);
       },
       discardDir: (dir) => accounts!.discardKiroDir(dir),
-      modelsChanged: (id) => accounts!.kiroModelsChanged(id),
-      infoChanged: () => accounts!.kiroInfoChanged(),
+      applyAutoModelMap: (id, models, generation) => {
+        if (generation === undefined) return false;
+        const before = accountDb.revision;
+        accounts!.kiroModelsChanged(id, models, generation);
+        return accountDb.revision !== before;
+      },
+      infoChanged: (id, generation) => accounts!.kiroInfoChanged(id, generation),
+      runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
   });
   kiro.init();
@@ -1503,10 +1885,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       await kiro!.refreshModels(id);
     },
   });
-  setBeforeClaudeEnv((dir) => {
-    const c = readApiConfig(dir);
-    if (c?.kiro) kiro?.proxy.kick();
-    else if (c?.codebuddy) accounts?.syncCodeBuddyBaseUrl(dir);
+  unregisterHook = setBeforeClaudeEnv((dir) => {
+    try {
+      const c = resolveApi(path.basename(dir), dir);
+      if (c?.kiro) kiro?.proxy.kick();
+      else if (c?.codebuddy) accounts?.syncCodeBuddyBaseUrl(dir);
+    } catch {
+      throw new HttpError(409, 'Claude 账号配置不可用');
+    }
   });
   const onExitKiro = () => kiro?.disposeSync();
   process.once('exit', onExitKiro);
@@ -1520,45 +1906,57 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   process.once('exit', onExitProxy);
   agyAccounts = new AgyAccounts({
     store,
-    running: (id) => acpPool.runningCount(id),
-    livePids: (id) => acpPool.livePids(id),
-    stopAccount: (id, force) => acpPool.stopAccount(id, force),
-    resetAccount: (id) => acpPool.resetAccount(id),
+    running: (id) => running({ family: 'agy', id }),
+    ...externalOccupancy('agy'),
+    // 只有已捕获 Agy 原身份的池可提供额度来源；目录保护仍覆盖全部四池。
+    livePids: (id) => id ? acpPool.refreshablePids(id) : [],
+    stopAccount: (id, force) => acpPools.agy.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => acpPools.agy.forEach(pool => pool.resetAccount(id)),
     onChanged: () => {
+      notifyProjection?.(['agy']);
       manager.notifyAgy();
-      manager.notifySubagents();
+      notifySubagentAccounts();
     },
   });
   agyAccounts.init();
   codexAccounts = new CodexAccounts({
     store,
-    running: (id) => codexPool.runningCount(id),
-    stopAccount: (id, force) => codexPool.stopAccount(id, force),
-    resetAccount: (id) => codexPool.resetAccount(id),
+    running: (id) => running({ family: 'codex', id }),
+    ...externalOccupancy('codex'),
+    stopAccount: (id, force) => codexPools.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => codexPools.forEach(pool => pool.resetAccount(id)),
     readAccount: (o) => codexPool.readAccount(o),
     readRateLimits: (o) => codexPool.readRateLimitsRaw(o),
-    onChanged: () => notifyCodexChanged(),
+    onChanged: () => { notifyProjection?.(['codex']); notifyCodexChanged(); },
   });
   codexAccounts.init();
   codebuddyAccounts = new CodeBuddyAccounts({
     store,
-    running: (id) => codebuddyPool.runningCount(id),
-    stopAccount: (id, force) => codebuddyPool.stopAccount(id, force),
-    resetAccount: (id) => codebuddyPool.resetAccount(id),
-    onChanged: () => notifyCodeBuddyChanged(),
+    running: (id) => running({ family: 'codebuddy', id }),
+    ...externalOccupancy('codebuddy'),
+    stopAccount: (id, force) => acpPools.codebuddy.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => acpPools.codebuddy.forEach(pool => pool.resetAccount(id)),
+    onChanged: () => { notifyProjection?.(['codebuddy']); notifyCodeBuddyChanged(); },
     creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
     refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
     quotaFile: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'codebuddy-quota.json'),
   });
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
+    verifySource: (id, uid) => codebuddyAccounts?.verifySource(id, uid) ?? false,
     listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, label: a.label || a.nickname || undefined })),
     loggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     resolveMainKey: (key) => {
       if (!key.startsWith('cbk_')) return null;
       for (const m of accounts?.codebuddyMainAccounts() ?? []) {
-        const c = readApiConfig(m.dir);
-        if (c?.codebuddy && c.apiKey && keyEquals(key, c.apiKey)) return c.codebuddy.accountId;
+        // 某个主账号不可用不能阻断其他来源。匹配后仍须确认源账号未移除、停用或换号中。
+        let c;
+        try { c = resolveApi(m.id, m.dir); } catch { continue; }
+        if (!c?.codebuddy || !c.apiKey || !keyEquals(key, c.apiKey)) continue;
+        const id = c.codebuddy.accountId;
+        const source = accountDb.get({ family: 'codebuddy', id });
+        return source && source.removedAt === null && !source.disabled && !source.hiddenIdentity
+          && codebuddyAccounts && !codebuddyAccounts.isLoggingIn(id) ? id : null;
       }
       return null;
     },
@@ -1572,11 +1970,24 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     list: async () => (codebuddyGateway?.modelList() ?? []).map((m) => m.id),
     restore: (id) => accounts!.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
   });
-  setCodeBuddyQuotaSink((id, q) => {
-    codebuddyAccounts?.noteQuota(id, q);
+  setCodeBuddyQuotaSink((id, q, generation) => {
+    if (!accountsOpen()) return;
+    // 原始帧仍记历史，只有进程创建时携带的代次可以更新当前额度。
     recordCodeBuddyQuotaSnapshot(id, q);
+    if (generation === undefined || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
+    const row = accountDb.get({ family: 'codebuddy', id });
+    if (row && row.generation === generation && row.removedAt === null && !row.disabled && !row.hiddenIdentity) {
+      codebuddyAccounts.noteQuota(id, q, generation);
+    }
   });
   checkin = new CheckinService({
+    balanceGeneration: id => {
+      try {
+        if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
+        const row = accountDb.get({ family: 'codebuddy', id });
+        if (row && row.removedAt === null && !row.disabled && !row.hiddenIdentity) return row.generation;
+      } catch { return undefined; }
+    },
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });
@@ -1603,7 +2014,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   manager.attachVault(vault);
   const vaultAi = new VaultAi({
     service: vault, getConfig: kind => vault.getSettings().ai[kind],
-    imageRoute: () => accountCandidates('pi', { model: null }).length
+    imageRoute: () => accountCandidates('pi', { model: null, deps: routeDeps }).length
       ? { route: { backend: 'pi', group: 'pi', model: null, effort: null } }
       : { route: null, reason: '没有可用的 Pi 账号（未安装或未登录）' },
     claudeDeps: claudeOneShotDeps, factory: makeTextFactory(acpMail), quota: delegateQuota,
@@ -1659,22 +2070,150 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   dshAccounts = new DshAccounts({
     store,
-    running: (id) => dshPool.runningCount(id),
-    stopAccount: (id, force) => dshPool.stopAccount(id, force),
-    resetAccount: (id) => dshPool.resetAccount(id),
-    onChanged: () => notifyDshChanged(),
+    running: (id) => running({ family: 'dsh', id }),
+    ...externalOccupancy('dsh'),
+    stopAccount: (id, force) => acpPools.dsh.every(pool => pool.stopAccount(id, force)),
+    resetAccount: (id) => acpPools.dsh.forEach(pool => pool.resetAccount(id)),
+    onChanged: () => { notifyProjection?.(['dsh']); notifyDshChanged(); },
   });
   dshAccounts.init();
   piAccounts = new PiAccounts({
     store,
+    snapshotActiveId: () => {
+      try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
+      catch { return null; }
+    },
+    ...externalOccupancy('pi'),
     resetAccount: (id) => piBackend.invalidate(id),
     stopAccount: (id) => piBackend.stopAccount(id),
     onChanged: () => {
+      notifyProjection?.(['pi']);
       piBackend.invalidate();
       notifyPiChanged();
     },
   });
   piAccounts.init();
+  const sources = { claude: accounts, agy: agyAccounts, codex: codexAccounts, codebuddy: codebuddyAccounts, dsh: dshAccounts, pi: piAccounts };
+  runtimeSources = sources;
+  // 安装路径只在装配和对应 CLI 变更时解析。版本只来自组件已有的成功探测。
+  type CliState = { installed: boolean; version: string | null; unavailableReason?: string };
+  const missing: Record<DelegateBackendId, string> = {
+    claude: '未安装 Claude CLI', agy: '未安装 Antigravity CLI', codex: '未安装 Codex CLI',
+    codebuddy: '未安装 CodeBuddy Code', dsh: '未安装 DeepSeek Harness', pi: '未安装 Pi', kirocli: KIROCLI_NOT_INSTALLED,
+  };
+  const environment: Record<DelegateBackendId, CliState> = {
+    claude: { installed: false, version: null }, agy: { installed: false, version: null },
+    codex: { installed: false, version: null }, codebuddy: { installed: false, version: null },
+    dsh: { installed: false, version: null }, pi: { installed: false, version: null }, kirocli: { installed: false, version: null },
+  };
+  const codexReason = (v: string | null) => v && versionLess(v, MIN_CODEX_VERSION)
+    ? `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`
+    : codexPool.protocolIncompatible() ?? undefined;
+  syncCodexProtocol = () => {
+    if (!accountsOpen()) return;
+    const state = environment.codex;
+    state.unavailableReason = state.installed ? codexReason(state.version) : missing.codex;
+  };
+  const applyCli = (id: DelegateBackendId, installed: boolean, version: string | null, error?: string) => {
+    if (!accountsOpen()) return;
+    const previous = environment[id];
+    if (id === 'dsh' && !installed) dshNodeReason = null;
+    const unavailableReason = error ?? (!installed ? missing[id] : id === 'codex' ? codexReason(version)
+      : id === 'dsh' ? dshNodeReason ?? undefined : undefined);
+    if (previous.installed === installed && previous.version === version && previous.unavailableReason === unavailableReason) return;
+    environment[id] = { installed, version, unavailableReason };
+    if (previous.installed !== installed) {
+      if (id === 'kirocli') notifyProjection?.([], 'all');
+      else notifyProjection?.([id]);
+    }
+    notifySubagentAccounts();
+  };
+  const syncingCli = new Set<DelegateBackendId>();
+  syncCli = (id, updated = false) => {
+    if (!accountsOpen() || syncingCli.has(id)) return;
+    syncingCli.add(id);
+    try {
+      const installed = id === 'claude' ? !!(opts.claudePath ?? findClaude())
+        : id === 'kirocli' ? kirocliCli.installed() : sources[id].installed();
+      // 更新成功后旧版本不再可信，等待下一次组件探测；普通 CLI 通知保留当代版本。
+      applyCli(id, installed, installed && !updated ? environment[id].version : null);
+    } catch {
+      applyCli(id, false, null, '账号状态暂不可用');
+    } finally {
+      syncingCli.delete(id);
+    }
+  };
+  for (const id of DELEGATE_BACKEND_IDS) syncCli(id);
+  let stopping: Promise<void> | null = null;
+  const accountSnapshots: AccountService = new AccountService({
+    db: accountDb, isOpen: accountsOpen, scheduler, sources, broadcast: msg => broadcastGlobal(msg),
+    onPublished: notifySubagentAccounts,
+    onUsageInvalid: id => usages.get(id)?.reset(),
+    kiroRuntime: (id, generation) => ({
+      ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
+    }),
+    onGenerationChange: (key, identityChanged, kiro) => {
+      if (kiro) kiroTokens.forget(key.id);
+      try { translateEngine.dropIdle(key); }
+      catch { console.warn('[accounts] 清理失效翻译待命失败'); }
+      resetProviders(key);
+      if (!identityChanged) return;
+      delegateQuota.clear(key.family, key.id);
+      if (kiro) {
+        delegateQuota.clear('kirocli', key.id);
+        delegateQuota.noteKiroBalance(key.id, null);
+      }
+    },
+    onUnavailable: () => {
+      // StateStore 的订阅先运行；若同步失败已关库，本轮通知就取消采集，离开提交栈再关宿主。
+      closingAccounts = true;
+      if (listening) setImmediate(() => { void stop().catch(() => console.error('[accounts] 账号库失效，服务关闭异常')); });
+    },
+    families: () => {
+      const state = (family: keyof typeof sources) => {
+        const status = sources[family].currentLogin()?.status;
+        const login = status === 'starting' || status === 'waiting' ? { status, accountId: null } : null;
+        return { installed: environment[family].installed, duplicates: 0, login };
+      };
+      const claude = store.state.delegateDefaultAccounts.claude;
+      return {
+        claude: { ...state('claude'), ...(claude && { subagent: { claude } }) },
+        agy: state('agy'), codex: state('codex'), pi: state('pi'), dsh: state('dsh'),
+        codebuddy: { ...state('codebuddy'), localImport: { available: false, nickname: null, added: false } },
+      };
+    },
+    running,
+    occupied,
+    usage: (_id, dir, signal) => fetchUsage(dir, signal),
+    balance: async (id, dir, signal) => {
+      // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
+      if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;
+      const meta = resolveApi(id, dir)?.kiro;
+      if (!meta || isLegacyKiro(meta)) return null;
+      const { ok, json } = await kiro!.proxy.request('GET', `/credentials/${meta.credentialId}/balance`);
+      if (signal.aborted || !ok || !json || typeof json !== 'object') return null;
+      const { currentUsage, usageLimit, subscriptionTitle, nextResetAt } = json as Record<string, unknown>;
+      if (typeof currentUsage !== 'number' || !Number.isFinite(currentUsage) || currentUsage < 0 ||
+          typeof usageLimit !== 'number' || !Number.isFinite(usageLimit) || usageLimit < 0) return null;
+      return { used: currentUsage, limit: usageLimit, subscription: typeof subscriptionTitle === 'string' ? subscriptionTitle : null,
+        resetsAt: typeof nextResetAt === 'number' && Number.isFinite(nextResetAt) && nextResetAt > 0 ? Math.round(nextResetAt * 1000) : null };
+    },
+    record: (id, sample, at) => {
+      if (sample.kind === 'claude') recordClaudeUsageSnapshot(sample.info, id, 'subscription');
+      else {
+        recordKiroBalanceSnapshot(id, sample.info, at);
+        delegateQuota.noteKiroBalance(id, sample.info.resetsAt);
+      }
+    },
+    cleanupKiro: (id, dir, recheck) => kiro!.cleanupRemoved(id, dir, recheck),
+  });
+  stopSnapshots = () => accountSnapshots.stop();
+  snapshotClaudeDir = accountSnapshots.activeClaudeDir.bind(accountSnapshots);
+  snapshotActiveId = accountSnapshots.activeId.bind(accountSnapshots);
+  publicModelSource = accountSnapshots.subagentModelSource.bind(accountSnapshots);
+  cancelUsage = id => accountSnapshots.cancelUsage(id);
+  notifyProjection = accountSnapshots.notifyProjection.bind(accountSnapshots);
+  publicAccounts = () => accountSnapshots.subagentAccounts(environment.kirocli.installed);
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   let ledger: LedgerService | null = null;
@@ -1683,40 +2222,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       path: path.join(dataHome(), 'usage-ledger.sqlite'),
       prices: () => pricing.table(),
       accountInfo: (backend, accountId) => {
-        if (backend === 'claude') {
-          const name = accounts?.displayName(accountId) ?? null;
-          return name ? { name } : null;
-        }
-        if (backend === 'agy') {
-          const a = agyAccounts?.list({ probe: false }).list.find((x) => x.id === accountId);
-          const name = a ? (a.label || a.email || null) : null;
-          return name ? { name } : null;
-        }
-        if (backend === 'codebuddy') {
-          const a = codebuddyAccounts?.list().list.find((x) => x.id === accountId);
-          const name = a ? (a.label || a.nickname || null) : null;
-          return name ? { name } : null;
-        }
-        if (backend === 'dsh') {
-          const ref = dshAccounts?.accountFor(accountId);
-          return ref?.label ? { name: ref.label } : null;
-        }
-        if (backend === 'codex') {
-          const ref = codexAccounts?.accountFor(accountId);
-          if (ref?.label) return { name: ref.label };
-          const a = codexAccounts?.list({ probe: false }).list.find((x) => x.id === accountId);
-          const name = a ? (a.label || a.email || (a.isDefault ? '默认账号' : null)) : null;
-          return name ? { name } : null;
-        }
-        if (backend === 'pi') {
-          const info = piAccounts?.accountInfo(accountId);
-          return info ? { name: info.label } : null;
-        }
-        if (backend === 'kirocli') {
-          const name = accounts?.displayName(accountId) ?? null;
-          return name ? { name } : null;
-        }
-        return null;
+        const family = backend === 'kirocli' ? 'claude' : backend;
+        const name = accountSnapshots.ledgerName({ family, id: accountId });
+        return name ? { name } : null;
       },
     });
     if (created.enabled()) {
@@ -1835,20 +2343,22 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   const ytdlpEngine = new YtdlpEngine({ rootDir: () => path.join(componentHome(), 'yt-dlp') });
   const android = new AndroidService({ home: componentHome(), bindHost, peers: collabPeers });
 
+  // 仅退役目标后端的已有进程，忙任务完成后再退出。
+  const retireBackend = (id: DelegateBackendId) => {
+    if (id === 'pi') return; // 每次任务独立启动
+    if (id === 'claude') return claudeBackend.retireAll();
+    if (id === 'codex') {
+      for (const pool of codexPools) pool.retireAll();
+      return;
+    }
+    ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool, kirocli: kirocliPool })[id].retireAll();
+    acpTranslate.retire(id);
+    acpMail.retire(id);
+    acpTitle.retire(id);
+  };
   const unsubscribeBackendProxy = onProxyRuntimeChange((next, prev) => {
     for (const id of new Set([...next.directBackends, ...prev.directBackends])) {
-      if (next.directBackends.includes(id) === prev.directBackends.includes(id)) continue;
-      if (id === 'pi') continue; // 每次任务独立启动
-      if (id === 'claude') claudeBackend.retireAll();
-      else if (id === 'codex') {
-        codexPool.retireAll();
-        textCodexPool.retireAll();
-      } else {
-        ({ agy: acpPool, codebuddy: codebuddyPool, dsh: dshPool, kirocli: kirocliPool })[id].retireAll();
-        acpTranslate.pool(id).retireAll();
-        acpMail.pool(id).retireAll();
-        acpTitle.pool(id).retireAll();
-      }
+      if (next.directBackends.includes(id) !== prev.directBackends.includes(id)) retireBackend(id);
     }
   });
 
@@ -1861,7 +2371,25 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 本机组件版本与自动更新。服务端自己：源码运行（没有打包注入的版本）或桌面版（带访问令牌）只显示不更新
   const components = new ComponentUpdater({
     home: () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome()),
+    onProbed: (id, info) => {
+      if (!accountsOpen() || !isDelegateBackendId(id)) return;
+      // 只消费仍在组件缓存中的本次结果。更新会失效旧探测，不从过期快照补读。
+      const cached = components.peekInfo(id);
+      if (!cached || cached.installed !== info.installed || cached.version !== info.version) return;
+      // Claude 适配器以读到版本号判安装，读版本失败不能推翻明确的路径证据。
+      const installed = info.installed || (id === 'claude' && environment.claude.installed);
+      applyCli(id, installed, info.installed ? info.version : null);
+    },
     onUpdated: (id) => {
+      if (isDelegateBackendId(id)) {
+        if (!accountsOpen()) return;
+        if (id !== 'claude') retireBackend(id);
+        if (id === 'codex') {
+          codexBackend.clearIncompatible();
+          textCodexBackend.clearIncompatible();
+        }
+        syncCli?.(id, true);
+      }
       if (id === 'gh') {
         // 2FA skill 里写着 gh 的实际路径：装好后立即刷新（之后每次启动会话进程也会刷新）
         try {
@@ -1873,18 +2401,14 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         return;
       }
       if (id === 'codex') {
-        codexPool.retireAll();
-        codexBackend.clearIncompatible();
         notifyCodexChanged();
         return;
       }
       if (id === 'codebuddy') {
-        codebuddyPool.retireAll();
         notifyCodeBuddyChanged();
         return;
       }
       if (id === 'dsh') {
-        dshPool.retireAll();
         notifyDshChanged();
         return;
       }
@@ -1894,11 +2418,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
         return;
       }
       if (id === 'kirocli') {
-        kirocliPool.retireAll();
         notifyKirocliChanged();
         return;
       }
-      if (id === 'claude' || id === 'agy') manager.notifySubagents();
     },
     adapters: [
       createClaudeAdapter({ claudePath: opts.claudePath, running: () => manager.runningCount() }),
@@ -1981,15 +2503,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
-      for (const c of (await components.list('agent-cli')).list) {
-        if (isDelegateBackendId(c.id)) out[c.id] = c.installed ? c.version : null;
-      }
+      for (const id of DELEGATE_BACKEND_IDS) out[id] = environment[id].version;
       return out;
     },
     delegateModels: (cwd, refresh, backend, account) =>
       ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
     onDelegateDefaultChanged: (group: DelegateAccountGroup) => {
-      manager.notifySubagents();
+      notifySubagentAccounts();
       switch (group) {
         case 'claude':
         case 'api':
@@ -2025,6 +2545,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     manager,
     account,
     accounts,
+    accountSnapshots,
     agyAccounts,
     codexAccounts,
     codebuddyAccounts,
@@ -2085,6 +2606,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
 
   const server = http.createServer((req, res) => {
+    if (closingAccounts) {
+      res.writeHead(503, { Connection: 'close' });
+      res.end();
+      return;
+    }
     // 编译重启请求可能持续 10+ 分钟，单独关闭该路由的请求/响应超时
     const route = req.url?.split('?')[0];
     if (req.method === 'POST' && (route === '/api/toolkit/agent/rebuild' || route === '/api/transfer/send')) {
@@ -2100,7 +2626,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   server.on('connection', (socket) => {
     if (!connectionAllowed(socket.localAddress, socket.remoteAddress, bindHost)) socket.destroy();
   });
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 1024 * 1024,
+    perMessageDeflate: { threshold: 1024, concurrencyLimit: 10, zlibDeflateOptions: { level: 3, memLevel: 7 } },
+  });
   broadcastGlobal = (msg) => {
     const raw = JSON.stringify(msg);
     for (const ws of wss.clients) {
@@ -2219,8 +2749,19 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       sendRaw(raw: string): void {
         if (ws.readyState === WebSocket.OPEN) ws.send(raw);
       },
+      bufferedAmount(): number {
+        return ws.bufferedAmount;
+      },
+      close(code?: number, reason?: string): void {
+        if (ws.readyState === WebSocket.OPEN) ws.close(code, reason);
+      },
     };
-    client.send({ t: 'proxy.state', readiness: getProxyReadiness() });
+    const initial: ServerMsg = { t: 'proxy.state', readiness: getProxyReadiness() };
+    try {
+      const revision = accountSnapshots.revision();
+      if (Number.isSafeInteger(revision) && revision >= 0) initial.accountRevision = revision;
+    } catch { /* 账号快照暂不可用时仍发送原有首帧。 */ }
+    client.send(initial);
     manager.addClient(client);
     ws.on('message', (data) => {
       let msg: ClientMsg;
@@ -2260,6 +2801,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   scheduler.observe({ id: 'ws.heartbeat', title: 'WebSocket 心跳', group: 'infra',
     intervalMs: heartbeatMs, note: '未收编：协议心跳，强实时' });
 
+  onStartupFailure(stop);
+  if (!accountsOpen()) throw new Error('账号库不可用');
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(wantPort, listenAddress(bindHost), () => {
@@ -2267,7 +2810,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       resolve();
     });
   });
+  if (!accountsOpen()) throw new Error('账号库不可用');
   actualPort = (server.address() as AddressInfo).port;
+  listening = true;
   try {
     const homeDir = cosyeeHome();
     fs.mkdirSync(homeDir, { recursive: true });
@@ -2281,12 +2826,11 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   }
   collabPeers.start();
   collabMailbox.start();
-  let stopping: Promise<void> | null = null;
   const ready = waitProxyReady({ timeoutMs: Infinity });
   // 本机密钥可解开内核订阅，只有远端探测与同步等待网关。
   void vault.start(ready);
   function startAutoWork(): void {
-    if (stopping) return;
+    if (stopping || !accountsOpen()) return;
     evolve.startUpstreamCheck();
     manager.startRecovery();
     manager.recoverInterruptedDelegates();
@@ -2305,14 +2849,21 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     translate.start();
     mail.start();
     scheduleService.start();
+    accountSnapshots.start();
     scheduler.start();
     void collabExecutor.scanOnStartup().catch(() => {});
     void rebuild.deliverStartupNoticeIfNotResuming();
   }
   void ready.then(startAutoWork);
 
-  const stop = (): Promise<void> => {
+  function stop(): Promise<void> {
     stopping ??= (async () => {
+      detachAccounts();
+      for (const provider of usages.values()) provider.reset();
+      setClaudeRateLimitListener(null);
+      setCodeBuddyQuotaSink(null);
+      setLedgerSink(null);
+      unsubQuota();
       await scheduler.shutdown({ timeoutMs: 3000 });
       scheduleService.close();
       scheduler.setPersist(new MemorySchedulerPersist()); // db 已关闭，单例不能继续指向它
@@ -2355,8 +2906,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       agyCli.dispose();
       codexAccounts?.dispose();
       codexCli.dispose();
-      setCodeBuddyQuotaSink(null);
-      unsubQuota();
       codebuddyAccounts?.dispose();
       codebuddyCli.dispose();
       kirocliCli.dispose();
@@ -2380,7 +2929,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       for (const ws of speechWss.clients) ws.terminate();
       speechWss.close();
       await terminals.dispose();
-      setBeforeClaudeEnv(null);
       process.off('exit', onExitKiro);
       await kiro?.dispose();
       process.off('exit', onExitPool);
@@ -2401,8 +2949,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       textCodexPool.dispose();
       removeOwnJournal();
       pricing.stop?.();
-      setClaudeRateLimitListener(null);
-      setLedgerSink(null);
       try {
         ledger?.close();
       } catch { /* 忽略关闭失败 */ }
@@ -2421,9 +2967,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       sessions.titles.close();
       await store.idle();
       if (proxyFailure) throw proxyFailure.error;
-    })();
+    })().finally(closeAccounts);
     return stopping;
-  };
+  }
 
   return { port: actualPort, agentToken, manager, sessions, workspaces, store, pins, trash, stops, evolve, stop };
 }

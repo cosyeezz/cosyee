@@ -5,9 +5,11 @@ import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLockedTool, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, MODEL_ALIASES, SKILL_MODES, SKILL_STAGES, SUBAGENT_MODES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type ModelAlias, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentMode, type SubagentRoute, type SubagentRouteStep, type SubagentTypeOverrides, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isLockedTool, isSafeEffortValue, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
+import type { AccountDatabase, AccountFields } from './accounts/database.js';
+import { installFields, openAccountState, stateForDisk, subscribeAccounts, type AccountStateOptions } from './accounts/account-state.js';
 import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
@@ -425,49 +427,19 @@ export function sanitizeSpeechSettings(patch: unknown, current: SpeechSettings =
 const DELEGATE_MODEL_RE = /^[A-Za-z0-9._:/@+-]{1,120}$/;
 const MAX_SUBAGENT_OVERRIDES = 200;
 
-function sanitizeAgentOverrides<M extends string>(
-  raw: unknown,
-  checkModel: (m: unknown) => M | null,
-): SubagentTypeOverrides<M> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const out: SubagentTypeOverrides<M> = {};
-  let count = 0;
-  for (const [name, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (count >= MAX_SUBAGENT_OVERRIDES) break;
-    if (!AGENT_NAME_RE.test(name)) continue;
-    if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
-    const item = v as Record<string, unknown>;
-    let model: M | null = null;
-    if (item.model !== null && item.model !== undefined) {
-      model = checkModel(item.model);
-      if (model === null) continue;
-    }
-    let effort: Effort | null = null;
-    if (item.effort !== null && item.effort !== undefined) {
-      if (!EFFORT_IDS.includes(item.effort as Effort)) continue;
-      effort = item.effort as Effort;
-    }
-    if (model === null && effort === null) continue;
-    out[name] = { model, effort };
-    count++;
-  }
-  return count > 0 ? out : undefined;
-}
-
 /** 接口提交的子代理配置：顶层结构不合法返回 null；agents 内的非法项静默丢弃 */
 export function parseSubagents(v: unknown): SubagentConfig | null {
   if (!isPlainObj(v)) return null;
   const o = v;
-  if (!SUBAGENT_MODES.includes(o.mode as SubagentMode)) return null;
-  if (!isPlainObj(o.native) || !isPlainObj(o.delegate)) return null;
-  if (o.native.agents !== undefined && !isPlainObj(o.native.agents)) return null;
+  // 兼容旧客户端携带的 mode / native：旧 mode='delegate' 请求只读取 delegate 配置；
+  // mode='native' 是原生写请求，拒绝（避免旧全量表单重置现有 delegate 配置或 hiddenAgents）
+  if (o.mode !== undefined && o.mode !== 'delegate') return null;
+  if (!isPlainObj(o.delegate)) return null;
   if (o.delegate.agents !== undefined && !isPlainObj(o.delegate.agents)) return null;
   if (o.hiddenAgents !== undefined && !Array.isArray(o.hiddenAgents)) return null;
   const def = o.delegate.default;
   if (def !== null && def !== undefined && !sanitizeRoute(def)) return null;
-  const c = sanitizeSubagents(v);
-  const same = o.native.model === c.native.model && o.native.effort === c.native.effort;
-  return same ? c : null;
+  return sanitizeSubagents(v);
 }
 
 function isPlainObj(x: unknown): x is Record<string, unknown> {
@@ -581,7 +553,7 @@ export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): Subagent
   }
   const backend = backendForGroup(group);
   // Kiro CLI 没有思考强度参数
-  const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : backend === 'kirocli' ? [] : DELEGATE_EFFORTS;
+  const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : backend === 'kirocli' ? [] : backend === 'codex' ? DELEGATE_EFFORTS : LEGACY_DELEGATE_EFFORTS;
   const pinAccount = typeof v.pinAccount === 'string' && ROUTE_ACCOUNT_RE.test(v.pinAccount) ? v.pinAccount : undefined;
   const fallbacks = opts?.noFallbacks ? [] : sanitizeRouteSteps(v.fallbacks, group);
   return {
@@ -779,11 +751,8 @@ export function sanitizeMailSettings(v: unknown, base: MailSettings = DEFAULT_MA
 export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
   const root = obj(v);
-  const native = obj(root.native);
   const delegate = obj(root.delegate);
-  const d = DEFAULT_SUBAGENTS;
-  const checkAlias = (m: unknown): ModelAlias | null => (MODEL_ALIASES.includes(m as ModelAlias) ? (m as ModelAlias) : null);
-  const nativeAgents = sanitizeAgentOverrides(native.agents, checkAlias);
+  // 旧的 mode / native 字段直接丢弃：主会话永久只走 Cosyee 委派路线
   // 先处理默认路线再处理各类型路线，确保迁移时默认路线的旧 accountId 优先成为该类型的默认账号
   const defRoute = sanitizeRoute(delegate.default, opts);
   const routes: Record<string, SubagentRoute> = {};
@@ -808,12 +777,6 @@ export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): Suba
     if (seen.size) hiddenAgents = [...seen];
   }
   return {
-    mode: SUBAGENT_MODES.includes(root.mode as SubagentMode) ? (root.mode as SubagentMode) : d.mode,
-    native: {
-      model: MODEL_ALIASES.includes(native.model as ModelAlias) ? (native.model as ModelAlias) : d.native.model,
-      effort: EFFORT_IDS.includes(native.effort as Effort) ? (native.effort as Effort) : d.native.effort,
-      ...(nativeAgents ? { agents: nativeAgents } : {}),
-    },
     delegate: {
       default: defRoute,
       ...(count ? { agents: routes } : {}),
@@ -825,12 +788,11 @@ export function sanitizeSubagents(v: unknown, opts?: RouteSanitizeOptions): Suba
 /**
  * 旧版（kind = native / claude / agy / codex，每个后端一份默认模型与按类型覆盖）转成新版：
  * kind 不是 native 的转成 delegate，默认路线用原来选的后端（Claude 用 subagent.claude 那个账号，agy 用当前账号），
- * 该后端的按类型覆盖搬成各类型自己的路线（没写的字段跟随该后端的默认）。codex 没有接入：退回原生。
+ * 该后端的按类型覆盖搬成各类型自己的路线（没写的字段跟随该后端的默认）。native / codex 没有委派路线：保留空配置。
  */
 function migrateLegacySubagents(old: Record<string, unknown>, raw: Record<string, unknown>, opts: RouteSanitizeOptions): SubagentConfig {
   const obj = (x: unknown): Record<string, unknown> => (isPlainObj(x) ? x : {});
-  const native = obj(old.native);
-  const base = sanitizeSubagents({ mode: 'native', native, delegate: { default: null } });
+  const base = sanitizeSubagents({ delegate: { default: null } });
   const kind = old.kind;
   if (kind !== 'claude' && kind !== 'agy') return base;
   const accounts = obj(raw.accounts);
@@ -853,7 +815,7 @@ function migrateLegacySubagents(old: Record<string, unknown>, raw: Record<string
     const o = obj(ov);
     agents[name] = { backend: def.backend, group: def.group, model: o.model ?? def.model, effort: o.effort ?? def.effort };
   }
-  return sanitizeSubagents({ mode: 'delegate', native, delegate: { default: def, agents } }, opts);
+  return sanitizeSubagents({ delegate: { default: def, agents } }, opts);
 }
 
 /** 从持久化对象读取子代理配置；旧版（kind 结构或带 accountId 的旧路线）转成新版；没有 subagents 时从更早的 agentModels + nativeAgents 迁移 */
@@ -861,7 +823,7 @@ export function migrateSubagents(raw: Record<string, unknown>, opts?: RouteSanit
   const mOpts: RouteSanitizeOptions = { migrate: true, ...opts };
   if (isPlainObj(raw.subagents)) {
     const sub = raw.subagents;
-    if (sub.mode === undefined && sub.kind !== undefined) return migrateLegacySubagents(sub, raw, mOpts);
+    if (!isPlainObj(sub.delegate) && sub.kind !== undefined) return migrateLegacySubagents(sub, raw, mOpts);
     return sanitizeSubagents(sub, mOpts);
   }
   const old = isPlainObj(raw.agentModels) ? raw.agentModels : {};
@@ -873,13 +835,6 @@ const IDENTITY_HASH_RE = /^[0-9a-f]{64}$/;
 
 /** 补齐出厂子代理预设中缺少的键（已有键原样保留） */
 function applySubagentPresets(cfg: SubagentConfig): void {
-  const defNative = DEFAULT_SUBAGENTS.native.agents;
-  if (defNative) {
-    const na = (cfg.native.agents ??= {});
-    for (const [k, v] of Object.entries(defNative)) {
-      if (!(k in na)) na[k] = { ...v };
-    }
-  }
   const defDelegate = DEFAULT_SUBAGENTS.delegate.agents;
   if (defDelegate) {
     const da = (cfg.delegate.agents ??= {});
@@ -919,7 +874,7 @@ function entries(v: unknown): [string, Record<string, unknown>][] {
 
 const num = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
 
-function sanitize(raw: unknown): PersistedState {
+export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   const s = emptyState();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return s;
   const o = raw as Record<string, unknown>;
@@ -936,13 +891,16 @@ function sanitize(raw: unknown): PersistedState {
     for (const [k, v] of Object.entries(o.unread as Record<string, unknown>)) if (v) s.unread[k] = true;
   }
   const d = o.defaults as Record<string, unknown> | undefined;
-  if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && EFFORT_IDS.includes(d.effort as Effort)) {
+  const defaultsEfforts = d?.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
+  if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && defaultsEfforts.includes(d.effort as string)) {
     s.defaults = { model: d.model, effort: d.effort as Effort };
   }
   if (o.engineConfigs && typeof o.engineConfigs === 'object') {
     for (const [key, c] of Object.entries(o.engineConfigs as Record<string, SessionConfig>)) {
       if (!c || !['agy', 'pi', 'codex'].includes(c.engine ?? '') || !key.startsWith(c.engine + ':')) continue;
-      if (typeof c.model !== 'string' || !c.model.trim() || !EFFORT_IDS.includes(c.effort)) continue;
+      const allowedEfforts = c.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
+      const effortOk = c.engine === 'pi' ? isSafeEffortValue(c.effort) : allowedEfforts.includes(c.effort);
+      if (typeof c.model !== 'string' || !c.model.trim() || !effortOk) continue;
       (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort: c.effort };
     }
   }
@@ -995,14 +953,18 @@ function sanitize(raw: unknown): PersistedState {
     for (const [sid, v] of Object.entries(o.sessionConfigs as Record<string, unknown>)) {
       const c = v as Record<string, unknown> | null;
       if (!isSafeId(sid) || !c || typeof c !== 'object') continue;
-      if (typeof c.model !== 'string' || !EFFORT_IDS.includes(c.effort as Effort)) continue;
-      if (typeof c.engine === 'string' && !isEngineId(c.engine)) {
+      if (typeof c.model !== 'string') continue;
+      const unknownEngine = typeof c.engine === 'string' && !isEngineId(c.engine);
+      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
+      const allowedEfforts = unknownEngine ? ALL_EFFORT_VALUES : engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
+      const effortOk = engine === 'pi' ? isSafeEffortValue(c.effort) : allowedEfforts.includes(c.effort as string);
+      if (!effortOk) continue;
+      if (unknownEngine) {
         if (c.model.trim()) {
-          (s.unknownSessionConfigs ??= {})[sid] = { engine: c.engine, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
+          (s.unknownSessionConfigs ??= {})[sid] = { engine: c.engine as string, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
         }
         continue;
       }
-      const engine = c.engine === 'agy' || c.engine === 'pi' || c.engine === 'codex' ? c.engine : undefined;
       if (!(engine ? c.model.trim() : MODEL_ID_RE.test(c.model))) continue;
       s.sessionConfigs[sid] = {
         ...(engine ? { engine } : {}),
@@ -1086,6 +1048,7 @@ function sanitize(raw: unknown): PersistedState {
   s.idleCompact = sanitizeIdleCompact(o.idleCompact);
   // 先读 accounts.list，供下面迁移旧路线（backend='claude' + accountId）判定账号实际类型（claude / api / kiro）
   const acc = o.accounts as Record<string, unknown> | undefined;
+  if (fields) installFields(s, fields);
   if (acc && typeof acc === 'object') {
     if (Array.isArray(acc.list)) {
       for (const a of acc.list as Record<string, unknown>[]) {
@@ -1097,6 +1060,7 @@ function sanitize(raw: unknown): PersistedState {
           label: typeof a.label === 'string' ? a.label.slice(0, 40) : '',
           dir: a.dir,
           createdAt: num(a.createdAt, 0),
+          ...(typeof a.identityHash === 'string' && IDENTITY_HASH_RE.test(a.identityHash) ? { identityHash: a.identityHash } : {}),
         });
       }
     }
@@ -1122,8 +1086,10 @@ function sanitize(raw: unknown): PersistedState {
       for (const [sid, account] of onces) if (!(sid in s.accounts.sessions)) s.accounts.sessions[sid] = account;
     }
   }
-  s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
-  s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
+  if (!fields) {
+    s.delegateDefaultAccounts = sanitizeDelegateDefaultAccounts(o.delegateDefaultAccounts);
+    s.disabledAccounts = sanitizeDisabledAccounts(o.disabledAccounts);
+  }
   const quotaPanel = sanitizeQuotaPanelAccounts(o.quotaPanelAccounts);
   if (quotaPanel) s.quotaPanelAccounts = quotaPanel;
   const accountMaxRuns = sanitizeAccountMaxRuns(o.accountMaxRuns);
@@ -1143,7 +1109,7 @@ function sanitize(raw: unknown): PersistedState {
     migrate: true,
     claudeGroup: claudeGroupOf,
     onLegacyAccount: (group, accountId) => {
-      if (!s.delegateDefaultAccounts[group]) s.delegateDefaultAccounts[group] = accountId;
+      if (!fields && !s.delegateDefaultAccounts[group]) s.delegateDefaultAccounts[group] = accountId;
     },
   };
   let rawProfiles: Partial<ToolProfileState> | undefined;
@@ -1162,25 +1128,12 @@ function sanitize(raw: unknown): PersistedState {
       }
       const sanitizeAgentList = (rawList: unknown): string[] => {
         const out: string[] = [];
-        if (Array.isArray(rawList)) {
-          for (const t of rawList) {
-            if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !out.includes(t)) out.push(t);
-          }
+        for (const t of normalizeDisabledAgents(rawList as string[] | { delegate?: string[]; native?: string[] } | null | undefined)) {
+          if (typeof t === 'string' && AGENT_NAME_RE.test(t) && !out.includes(t)) out.push(t);
         }
         return out;
       };
-      let disabledAgents: Record<SubagentMode, string[]>;
-      if (Array.isArray(v.disabledAgents)) {
-        const list = sanitizeAgentList(v.disabledAgents);
-        disabledAgents = { native: [...list], delegate: [...list] };
-      } else if (isPlainObj(v.disabledAgents)) {
-        disabledAgents = {
-          native: sanitizeAgentList(v.disabledAgents.native),
-          delegate: sanitizeAgentList(v.disabledAgents.delegate),
-        };
-      } else {
-        disabledAgents = { native: [], delegate: [] };
-      }
+      const disabledAgents = sanitizeAgentList(v.disabledAgents);
       toolProfiles[id] = {
         subagents: sanitizeSubagents(v.subagents, routeMigrateOpts),
         disabledTools,
@@ -1200,7 +1153,7 @@ function sanitize(raw: unknown): PersistedState {
       sessionProfiles,
     };
   }
-  s.subagents = migrateSubagents(o, routeMigrateOpts);
+  s.subagents = migrateSubagents(fields ? { ...o, agyAccounts: fields.agyAccounts } : o, routeMigrateOpts);
   // 旧的 accounts.subagent.claude 兜底字段：迁移时若对应类型还没有默认账号就用它，之后不再读取
   if (acc && isPlainObj(acc.subagent)) {
     const cid = acc.subagent.claude;
@@ -1233,7 +1186,7 @@ function sanitize(raw: unknown): PersistedState {
   const curProf = migratedProfiles.toolProfiles[migratedProfiles.currentProfile]!;
   s.subagents = structuredClone(curProf.subagents);
   s.disabledTools = [...curProf.disabledTools];
-  s.disabledAgents = [...curProf.disabledAgents[curProf.subagents.mode]];
+  s.disabledAgents = [...curProf.disabledAgents];
   s.video = sanitizeVideoSettings(o.video, DEFAULT_VIDEO_SETTINGS);
   s.promptCountdown = sanitizePromptCountdown(o.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
   s.speech = sanitizeSpeechSettings(o.speech, DEFAULT_SPEECH_SETTINGS);
@@ -1417,6 +1370,9 @@ function sanitize(raw: unknown): PersistedState {
 }
 
 const EFFORT_IDS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_MAIN_EFFORTS: readonly string[] = [...CODEX_EFFORTS, 'default'];
+const LEGACY_DELEGATE_EFFORTS = DELEGATE_EFFORTS.filter((e) => e !== 'persistent');
+const ALL_EFFORT_VALUES: readonly string[] = [...new Set([...EFFORT_IDS, ...CODEX_EFFORTS, 'default'])];
 
 function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string, engine?: SessionConfig['engine']) => boolean, source: SessionConfig['engine'], target: boolean): HandoffChoice | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
@@ -1427,7 +1383,9 @@ function sanitizeHandoffChoice(v: unknown, accountOk: (aid: string, engine?: Ses
   if (typeof c.model !== 'string' || !(engine !== 'claude' ? c.model.trim() : MODEL_ID_RE.test(c.model))) return null;
   const out: HandoffChoice = { account: c.account, model: c.model };
   if (c.engine) out.engine = c.engine;
-  if (EFFORT_IDS.includes(c.effort as Effort)) out.effort = c.effort as Effort;
+  const allowedEfforts = engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORT_IDS;
+  const effortOk = engine === 'pi' ? isSafeEffortValue(c.effort) : allowedEfforts.includes(c.effort as string);
+  if (effortOk) out.effort = c.effort as Effort;
   return out;
 }
 
@@ -1466,37 +1424,67 @@ export class StateStore {
   private loadFailed = false;
   lastSaveError: Error | null = null;
 
-  constructor(private readonly file: string = path.join(cosyeeHome(), 'state.json')) {
-    this.data = this.load();
+  private db?: AccountDatabase;
+  private migrationId?: string;
+  private unsubscribeAccounts?: () => void;
+
+  constructor(private readonly file: string = path.join(cosyeeHome(), 'state.json'), options: AccountStateOptions = {}) {
+    this.data = this.readState(options);
   }
 
-  private load(): PersistedState {
-    let raw: string;
+  /** 现有启动路径依赖同步构造。等待加载只确认结果，失败或关闭后不重新打开。 */
+  async load(): Promise<void> {
+    void this.accountDb;
+  }
+
+  get accountDb(): AccountDatabase {
+    if (!this.db) throw new Error('账号库未成功加载或已关闭');
+    return this.db;
+  }
+
+  closeAccounts(): void {
+    this.unsubscribeAccounts?.();
+    this.unsubscribeAccounts = undefined;
+    const db = this.db;
+    this.db = undefined;
+    db?.close();
+  }
+
+  private readState(options: AccountStateOptions): PersistedState {
+    let raw: Buffer | undefined;
     try {
       for (let attempt = 0; ; attempt++) {
         try {
-          raw = fs.readFileSync(this.file, 'utf8');
+          raw = fs.readFileSync(this.file);
           break;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT') return emptyState();
+          if (code === 'ENOENT' && !fs.lstatSync(this.file, { throwIfNoEntry: false })) break;
           if (attempt >= 3 || (code !== 'EBUSY' && code !== 'EPERM')) throw error;
           // 构造期间必须同步完成加载，限制等待总时长。
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * 2 ** attempt);
         }
       }
-      let parsed: unknown;
+      let parsed: unknown = {};
       try {
-        parsed = JSON.parse(raw);
+        if (raw) parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
       } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
         fs.copyFileSync(this.file, this.file + '.corrupt-' + Date.now(), fs.constants.COPYFILE_EXCL);
-        return emptyState();
+        throw error;
       }
-      return sanitize(parsed);
-    } catch (error) {
+      const { state, db, snapshot } = openAccountState(this.file, raw, parsed, sanitize, options);
+      this.db = db;
+      this.migrationId = db.migrationId;
+      this.unsubscribeAccounts = subscribeAccounts(db, state, snapshot, () => {
+        this.loadFailed = true;
+        this.closeAccounts();
+        console.error('账号状态同步失败，已停写');
+      });
+      return state;
+    } catch {
       this.loadFailed = true;
-      console.error('状态加载失败，已禁止覆盖原文件', error);
+      this.closeAccounts();
+      console.error('状态或账号库加载失败，已禁止覆盖原文件');
       return emptyState();
     }
   }
@@ -1651,6 +1639,16 @@ export class StateStore {
     }
     if (added > 0) this.save();
     return added;
+  }
+
+  /** 按需统计回收站外的显式绑定，保留已移除账号的历史关联。 */
+  boundSessionCount(accountId: string): number {
+    const { accounts: { sessions }, deleted } = this.data;
+    let count = 0;
+    for (const sid in sessions) {
+      if (Object.hasOwn(sessions, sid) && sessions[sid] === accountId && !deleted[sid]) count++;
+    }
+    return count;
   }
 
   /** 检查 state.json 里是否存在以该会话 id 为键的残留记录（不含回收站 deleted） */
@@ -1858,20 +1856,14 @@ export class StateStore {
 
   /** 设置或清除某账号类型的默认委派账号并落盘 */
   setDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string | null): Partial<Record<DelegateAccountGroup, string>> {
-    if (!accountId) {
-      delete this.data.delegateDefaultAccounts[group];
-    } else {
-      this.data.delegateDefaultAccounts[group] = accountId;
-    }
-    this.save();
+    this.accountDb.write([{ op: 'delegate', group, id: accountId || null }]);
     return { ...this.data.delegateDefaultAccounts };
   }
 
-  /** 账号被删除时，若它是该类型的默认委派账号则清掉（不自动落盘，随移除操作一起 save） */
+  /** 仅清除匹配的默认委派账号。SQL remove 已在同一事务中清理。 */
   clearDelegateDefaultAccount(group: DelegateAccountGroup, accountId: string): boolean {
     if (this.data.delegateDefaultAccounts[group] !== accountId) return false;
-    delete this.data.delegateDefaultAccounts[group];
-    return true;
+    return !!this.accountDb.write([{ op: 'delegate', group, id: null }]);
   }
 
   /**
@@ -1939,14 +1931,7 @@ export class StateStore {
 
   /** 停用 / 启用账号并落盘；返回是否有变化 */
   setAccountDisabled(family: AccountFamily, id: string, on: boolean): boolean {
-    const cur = this.data.disabledAccounts[family] ?? [];
-    const has = cur.includes(id);
-    if (on === has) return false;
-    const next = on ? [...cur, id] : cur.filter((x) => x !== id);
-    if (next.length) this.data.disabledAccounts[family] = next;
-    else delete this.data.disabledAccounts[family];
-    this.save();
-    return true;
+    return !!this.accountDb.write([{ op: 'patch', key: { family, id }, patch: { disabled: on } }]);
   }
 
   /** 账号是否在额度面板显示（名单未设置 = 全部显示） */
@@ -1957,24 +1942,12 @@ export class StateStore {
 
   /** 设置账号在额度面板的显示并落盘；名单未设置时先用 allKeys（当前全部账号）初始化；返回是否有变化 */
   setShownInQuota(family: AccountFamily, id: string, shown: boolean, allKeys: string[]): boolean {
-    const key = `${family}:${id}`;
-    const init = this.data.quotaPanelAccounts === undefined;
-    const cur = this.data.quotaPanelAccounts ?? [...new Set(allKeys)];
-    const has = cur.includes(key);
-    if (shown === has && !init) return false;
-    this.data.quotaPanelAccounts = shown ? (has ? cur : [...cur, key]) : cur.filter((x) => x !== key);
-    this.save();
-    return true;
+    return !!this.accountDb.write([{ op: 'shown', key: { family, id }, shown, allKeys }]);
   }
 
-  /** 账号被删除时清掉它的停用记录（不自动落盘，随移除操作一起 save） */
+  /** 清掉账号的停用记录。 */
   clearAccountDisabled(family: AccountFamily, id: string): boolean {
-    const cur = this.data.disabledAccounts[family];
-    if (!cur?.includes(id)) return false;
-    const next = cur.filter((x) => x !== id);
-    if (next.length) this.data.disabledAccounts[family] = next;
-    else delete this.data.disabledAccounts[family];
-    return true;
+    return this.isAccountDisabled(family, id) && this.setAccountDisabled(family, id, false);
   }
 
   /** 读取账号的委派同时运行上限（未设置返回默认值 DEFAULT_DELEGATE_MAX_RUNS） */
@@ -1989,28 +1962,14 @@ export class StateStore {
 
   /** 设置账号的委派同时运行上限并落盘（null 或 DEFAULT_DELEGATE_MAX_RUNS 删键恢复默认）；返回是否有变化 */
   setAccountMaxRuns(family: AccountFamily, id: string, maxRuns: number | null): boolean {
-    const key = `${family}:${id}`;
     const next = maxRuns === null || maxRuns === DEFAULT_DELEGATE_MAX_RUNS ? undefined : maxRuns;
     if (next !== undefined && (!Number.isInteger(next) || next < 1 || next > DELEGATE_MAX_RUNS_LIMIT)) return false;
-    const cur = this.data.accountMaxRuns?.[key];
-    if (cur === next) return false;
-    if (next !== undefined) {
-      (this.data.accountMaxRuns ??= {})[key] = next;
-    } else if (this.data.accountMaxRuns) {
-      delete this.data.accountMaxRuns[key];
-      if (!Object.keys(this.data.accountMaxRuns).length) delete this.data.accountMaxRuns;
-    }
-    this.save();
-    return true;
+    return !!this.accountDb.write([{ op: 'patch', key: { family, id }, patch: { maxRuns } }]);
   }
 
-  /** 账号被删除时清掉它的并发上限记录（不自动落盘，随移除操作一起 save） */
+  /** 清掉账号的并发上限记录。 */
   clearAccountMaxRuns(family: AccountFamily, id: string): boolean {
-    const key = `${family}:${id}`;
-    if (!this.data.accountMaxRuns || !(key in this.data.accountMaxRuns)) return false;
-    delete this.data.accountMaxRuns[key];
-    if (!Object.keys(this.data.accountMaxRuns).length) delete this.data.accountMaxRuns;
-    return true;
+    return this.getAccountMaxRunsOverride(family, id) !== undefined && this.setAccountMaxRuns(family, id, null);
   }
 
   /** 读取被隐藏的本机默认账号身份（未隐藏返回 null） */
@@ -2018,18 +1977,10 @@ export class StateStore {
     return this.data.hiddenLocalAccounts?.[family] ?? null;
   }
 
-  /** 设置或清除本机默认账号的隐藏标记（不自动落盘，由调用方按需 save） */
+  /** 设置或清除本机默认账号的隐藏标记。 */
   setHiddenLocalAccount(family: 'claude' | 'codex', identity: string | null): boolean {
-    const cur = this.data.hiddenLocalAccounts?.[family] ?? null;
     const next = identity?.trim().slice(0, 256) || null;
-    if (cur === next) return false;
-    if (next) {
-      (this.data.hiddenLocalAccounts ??= {})[family] = next;
-    } else if (this.data.hiddenLocalAccounts) {
-      delete this.data.hiddenLocalAccounts[family];
-      if (!Object.keys(this.data.hiddenLocalAccounts).length) delete this.data.hiddenLocalAccounts;
-    }
-    return true;
+    return !!this.accountDb.write([{ op: 'hideLocal', family, identity: next }]);
   }
 
   /** 修改后调用，异步原子落盘（不阻塞调用方）。 */
@@ -2075,7 +2026,8 @@ export class StateStore {
       if (!(sid in output.sessionConfigs)) output.sessionConfigs[sid] = config as SessionConfig;
     }
     delete output.unknownSessionConfigs;
-    const json = JSON.stringify(output, null, 2);
+    if (!this.migrationId) throw new Error('缺少账号迁移标志，禁止覆盖原文件');
+    const json = JSON.stringify(stateForDisk(output, this.migrationId, this.data.accounts.sessions), null, 2);
     const dir = path.dirname(this.file);
     await fs.promises.mkdir(dir, { recursive: true });
     const tmp = `${this.file}.${process.pid}.${Date.now()}.${++this.tmpSeq}.tmp`;

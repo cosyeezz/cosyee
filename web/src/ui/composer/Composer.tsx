@@ -118,10 +118,6 @@ export interface ComposerProps {
   modelMap?: ApiModelMap | null;
   /** CLI 报告的该账号实际可用模型；null = 模型菜单用内置表（非 Claude 缺失/未加载为 undefined） */
   modelList?: readonly ModelListItem[] | null;
-  /** 读取失败时仍可使用同账号上次成功的列表 */
-  modelListError?: boolean;
-  /** 展开模型菜单时按需读取模型 */
-  onOpenModels?: () => void;
   /** 模型菜单里的「刷新模型列表」 */
   onRefreshModels?: () => Promise<unknown>;
   /**
@@ -1218,7 +1214,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {queueItems.map((q) => (
             <li key={q.id} className={`cz-queue__item${q.held ? ' is-held' : ''}`}>
               <span className={`cz-queue__tag cz-queue__tag--${q.held ?? q.mode}`}>
-                {q.held === 'compact' ? '压缩后发送' : q.held === 'restart' ? '重启后发送' : q.mode === 'next' ? '插话' : '排队'}
+                {q.held === 'compact' ? '压缩后发送'
+                  : q.held === 'restart' ? '重启后发送'
+                  : q.held === 'handoff' ? '交接结束后发到原会话'
+                  : q.mode === 'next' ? '插话' : '排队'}
               </span>
               <QueueText text={q.text} />
               {!q.held && (
@@ -1406,7 +1405,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {hint && <div className="cz-composer__hint" role="status">{hint}</div>}
       <div className="cz-composer__foot">
         {props.footLeft && <div className="cz-composer__foot-left">{props.footLeft}</div>}
-        <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} modelListError={props.modelListError} onOpenModels={props.onOpenModels} onRefreshModels={props.onRefreshModels} />
+        <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} onRefreshModels={props.onRefreshModels} />
         <ModeMenu mode={config.permissionMode ?? 'auto'} onChange={(m) => onConfigChange({ ...config, permissionMode: m })} disabled={disabled} />
         {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} usageTarget={props.usageTarget}
           usageSnapshot={props.usageSnapshot} />}

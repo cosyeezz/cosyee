@@ -41,17 +41,20 @@ describe('PinnedRail', () => {
     const el = render({});
     const btns = [...el.querySelectorAll('.cz-prail__btn')];
     expect(btns.map((b) => b.querySelector('.cz-prail__title')!.textContent)).toEqual(['修登录', '新会话', '重构']);
-    expect(btns[0].querySelector('.cz-prail__dot--running')).not.toBeNull();
-    expect(btns[1].querySelector('.cz-prail__dot--unread')).not.toBeNull();
-    expect(btns[2].querySelector('.cz-prail__dot')).toBeNull();
+    const avatars = btns.map((b) => b.querySelector<HTMLSpanElement>('.ui-session-avatar')!);
+    expect(avatars.map((a) => a.getAttribute('data-engine'))).toEqual(['claude', 'claude', 'claude']);
+    expect(avatars.map((a) => a.getAttribute('data-state'))).toEqual(['running', 'unread', 'idle']);
+    expect(btns.every((b) => b.querySelector('.cz-prail__dot') === null)).toBe(true);
     expect(btns[2].getAttribute('aria-current')).toBe('true');
     // 每行只有一个按钮：没有置顶 / 删除
     expect(el.querySelectorAll('button')).toHaveLength(3);
   });
 
-  it('需要处理（提问 / 计划审阅）显示橙点', () => {
+  it('需要处理（提问 / 计划审阅）显示对应头像状态', () => {
     const el = render({ pinned: [pin('x', '确认计划', 'attention')] });
-    expect(el.querySelector('.cz-prail__dot--attention')).not.toBeNull();
+    const avatar = el.querySelector('.ui-session-avatar')!;
+    expect(avatar.getAttribute('data-state')).toBe('attention');
+    expect(avatar.getAttribute('aria-label')).toContain('需要你处理');
   });
 
   it('点击切换会话', () => {

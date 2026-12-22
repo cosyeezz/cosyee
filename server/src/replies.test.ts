@@ -21,6 +21,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const SID_A = '356bef19-b6ff-4428-a37c-12134e4e2bfd';
 const SID_B = '11111111-2222-4333-8444-555555555555';
@@ -29,13 +30,15 @@ const MSG_2 = 'bbbbbbbb-2222-4222-8222-222222222222';
 const MSG_3 = 'cccccccc-3333-4333-8333-333333333333';
 
 describe('replies 清洗与持久化', () => {
+  const stores = new TestStores();
   let tmp: string;
 
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-replies-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await stores.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -95,7 +98,7 @@ describe('replies 清洗与持久化', () => {
       }),
     );
 
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     expect(store.state.replies?.[SID_A]).toEqual({
       [MSG_1]: [{ msgId: 'turn-1', exact: 'quoted', prefix: 'pre', suffix: 'suf' }],
     });
@@ -113,7 +116,7 @@ describe('replies 清洗与持久化', () => {
 
   it('Replies.record / get / clear：持久化并在重启后还原、超 500 条淘汰最早、get 返回副本', async () => {
     const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const replies = new Replies(store);
 
     expect(replies.get(SID_A)).toEqual({});
@@ -131,7 +134,7 @@ describe('replies 清洗与持久化', () => {
     expect(replies.get(SID_A)[MSG_2]).toBeUndefined();
 
     await store.idle();
-    const reloaded = new Replies(new StateStore(file));
+    const reloaded = new Replies(stores.track(new StateStore(file)));
     expect(reloaded.get(SID_A)).toEqual({ [MSG_1]: [{ msgId: 't1', exact: 'abc', prefix: '123' }] });
 
     // 超出 500 条淘汰最早的
@@ -149,7 +152,7 @@ describe('replies 清洗与持久化', () => {
 
   it('Manager.send：带 replyTo 时校验并记录；非法项丢弃；无有效项或不带 id 时不记录', () => {
     const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
     const sessions = new Sessions(dots);
     const pins = new Pins(store);
@@ -205,7 +208,7 @@ describe('replies 清洗与持久化', () => {
 
   it('Trash.purge 清理该会话的 replies，softDelete 保留（可恢复）', async () => {
     const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);

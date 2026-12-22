@@ -1,12 +1,14 @@
-// 侧栏收起时浮在会话流左上角的置顶列表：只显示状态点和标题，点一下切换会话，没有置顶 / 删除等操作。
+// 侧栏收起时浮在会话流左上角的置顶列表：只显示引擎头像与状态、计划标记和标题，点一下切换会话，没有置顶 / 删除等操作。
 // 高度夹在顶栏和输入框之间（由父级 .cz-app__main 的 --composer-h 决定），放不下时在里面滚动。
 // 动效：整列从左侧淡入滑出，各行错开 30ms 跟上；选中项用液态玻璃胶囊（与侧栏一致）；收回时短淡出后再卸载。
 // 鼠标悬停的那一块按标题长度展开、字号放大，可以盖到会话流上；其他块不变。
 import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
+import { SessionAvatar } from '../kit/SessionAvatar';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import { PLAN_STATUS_TEXT, PlanMark } from './PlanMark';
+import { ENGINE_LABEL } from './SessionCard';
 import { displayTitle, excludeHidden, workspaceName } from './sidebarUtil';
 import { usePendingSelect } from './usePendingSelect';
 import './PinnedRail.css';
@@ -51,8 +53,13 @@ export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelec
           const active = s.id === activeId;
           const title = displayTitle(s.title);
           const status = s.dot ? STATUS[s.dot] : null;
+          const stateText = status ?? '空闲';
           const planTip = s.plan ? PLAN_STATUS_TEXT[s.plan.status] : null;
-          const tip = [title, workspaceName(s.cwd, workspaces), status, planTip].filter(Boolean).join('\n');
+          const candidate = s.engine ?? s.config?.engine;
+          const engine = candidate === 'agy' || candidate === 'pi' || candidate === 'codex' ? candidate : 'claude';
+          const engineLabel = ENGINE_LABEL[engine];
+          const tip = [title, workspaceName(s.cwd, workspaces), engineLabel, stateText, planTip].filter(Boolean).join('\n');
+          const label = [title, engineLabel, stateText, planTip].filter(Boolean).join('，');
           return (
             <div key={s.id} role="listitem" className={`cz-prail__row${active ? ' is-active' : ''}`} style={{ '--i': Math.min(i, STAGGER_MAX) } as CSSProperties}>
               <button
@@ -60,15 +67,11 @@ export function PinnedRail({ open, pinned, workspaces, currentSessionId, onSelec
                 className="cz-prail__btn"
                 onClick={() => select(s.id)}
                 aria-current={active ? 'true' : undefined}
+                aria-label={label}
                 title={tip}
               >
                 <span className="cz-prail__mag">
-                  {/* 没有状态时不占位，标题顶格 */}
-                  {s.dot && (
-                    <span className="cz-prail__dot-slot">
-                      <span className={`cz-prail__dot cz-prail__dot--${s.dot}`} />
-                    </span>
-                  )}
+                  <SessionAvatar engine={engine} dot={s.dot} seed={s.id} compact />
                   {s.plan && <PlanMark status={s.plan.status} className="cz-prail__plan" />}
                   <span className="cz-prail__title">{title}</span>
                 </span>

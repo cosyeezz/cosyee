@@ -112,6 +112,37 @@ describe('SessionHeader 交给新会话', () => {
   });
 });
 
+describe('SessionHeader 窄屏标题行', () => {
+  it('长标题与等待、账号共存，改名时保留人物和整行布局，结束等待后按账号切换状态恢复', () => {
+    mount();
+    const row = host!.querySelector('.cz-header__title-row')!;
+    const render = (waiting: boolean, switching?: string) => act(() => root!.render(
+      <SessionHeader title={'长标题'.repeat(30)} cwd={CWD} branch={BRANCH} onRename={vi.fn()}
+        waiting={waiting ? { delegates: 2, awaited: 1, queued: 3 } : null}
+        account={{ label: '当前账号', switching, onOpen: vi.fn() }} />,
+    ));
+    render(true);
+    const portrait = row.querySelector('.ui-session-portrait');
+    const waiting = row.querySelector<HTMLElement>('[role="status"]')!;
+    expect(waiting.title).toBe('等待后台 · 2 个委派 · 1 个子代理 · 排队 3 条');
+    expect(waiting.textContent).toBe(waiting.title);
+    expect(row.querySelector('.cz-header__acct-text')!.textContent).toBe('当前账号');
+    expect(row.classList.contains('has-extras')).toBe(true);
+
+    act(() => row.querySelector<HTMLButtonElement>('.cz-header__title')!.click());
+    expect(row.classList.contains('has-extras')).toBe(true);
+    expect(row.querySelector('.ui-session-portrait')).toBe(portrait);
+    expect(document.activeElement).toBe(row.querySelector('.cz-header__input'));
+    expect(row.nextElementSibling?.classList.contains('cz-header__metas')).toBe(true);
+    act(() => row.querySelector<HTMLInputElement>('.cz-header__input')!.blur());
+    render(false, '目标账号');
+    expect(row.classList.contains('has-extras')).toBe(true);
+    expect(row.querySelector('.cz-header__acct-short')!.textContent).toBe('切换中');
+    render(false);
+    expect(row.classList.contains('has-extras')).toBe(false);
+  });
+});
+
 describe('SessionHeader 返回入口', () => {
   it('传了 back 才显示返回按钮，点击回调；不传不显示', async () => {
     const onClick = vi.fn();
@@ -124,6 +155,10 @@ describe('SessionHeader 返回入口', () => {
     const b = host.querySelector<HTMLButtonElement>('.cz-header__back')!;
     expect(b.textContent).toBe('自我优化');
     expect(b.getAttribute('aria-label')).toBe('返回自我优化');
+    const portrait = host.querySelector<HTMLImageElement>('.cz-header__title-row > .ui-session-portrait')!;
+    expect(b.nextElementSibling).toBe(portrait);
+    expect(portrait.nextElementSibling).toBe(host.querySelector('.cz-header__title'));
+    expect(portrait.getAttribute('src')).toContain('portraits/claude/idle.svg');
     await act(async () => b.click());
     expect(onClick).toHaveBeenCalledTimes(1);
   });

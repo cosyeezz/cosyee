@@ -23,7 +23,7 @@ const payload: Agent = {
 };
 const spec: ScheduleTaskSpec = { ...defaultSpec(), name: '模拟', judge: { type: 'report' }, payload };
 const options: SubagentState = {
-  config: DEFAULT_SUBAGENTS, effective: 'delegate', routeFallbacks: {}, accountOptionsRevision: 1,
+  config: DEFAULT_SUBAGENTS, routeFallbacks: {}, accountOptionsRevision: 1,
   accounts: [
     { backend: 'claude', group: 'claude', id: 'c1', label: '同名 Claude' },
     { backend: 'claude', group: 'claude', id: 'cl', label: '订阅' },
@@ -120,7 +120,7 @@ it('已绑定账号按后端匹配；候选待定、补丁改名、换默认、�
   const input = await editPrompt();
   const changed = applySubagentAccountPatch(options, {
     baseRevision: 1, revision: 2, removals: [], upserts: [{ index: 3, account: { ...options.accounts[3], label: '甲改名' } }],
-    routes: { effective: 'delegate', routeFallbacks: {}, defaultAccounts: { codex: 'c2' } },
+    routes: { routeFallbacks: {}, defaultAccounts: { codex: 'c2' } },
   })!;
   await render(form(sources(changed)));
   expect(account()).toBe(trigger);
@@ -191,13 +191,26 @@ it('失效后可显式重选有效账号，只有改选才清空模型和强度'
   await pickSelect(account(), 'c2');
   expect(selectValue(account())).toBe('c2');
   expect(pick('模型').textContent).toBe('账号默认');
-  expect(pick('思考等级').textContent).toBe('最低');
+  expect(pick('思考等级').textContent).toBe('默认');
   expect(loadDelegate).not.toHaveBeenCalled();
   await click(pick('模型'));
   expect(loadDelegate.mock.calls).toEqual([['codex', 'c2', false]]);
   await click(pick('模型'));
   await click(button('保存'));
   expect(submit.mock.calls[0][0].payload).toEqual({ ...payload, account: 'c2', model: undefined, effort: undefined });
+});
+
+it('Codex 只按绑定账号校正强度，模型能力改变后不支持的强度回到默认', async () => {
+  const limited: DelegateModelList = { ...models, models: [{ ...models.models[0]!, efforts: ['low'] }] };
+  const entry = (list: DelegateModelList) => ({ list, loading: false, error: null });
+  const source = { ...sources(), defaultAccounts: { codex: 'c2' } };
+  await render(form({ ...source, delegateModels: { 'codex:c1': entry(models), 'codex:c2': entry(limited) } }));
+  expect(pick('思考等级').textContent).toBe('高');
+  await render(form({ ...source, delegateModels: { 'codex:c1': entry(limited), 'codex:c2': entry(models) } }));
+  expect(pick('思考等级').textContent).toBe('默认');
+  await click(button('保存'));
+  expect(submit.mock.calls[0][0].payload).toEqual({ ...payload, effort: undefined });
+  expect(loadDelegate).not.toHaveBeenCalled();
 });
 
 it('旧任务跟随默认：切换默认后只预览新目标，单改提示词保存仍未绑定', async () => {

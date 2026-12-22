@@ -17,20 +17,21 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  EFFORTS,
   MODEL_ALIASES,
   canonicalModel,
   type ApiModelMap,
+  type DelegateBackendId,
   type PinKind,
   type PlanBrief,
   type SessionConfig,
   type SessionDetail,
   type SessionDot,
-  type SessionSummary,
   type Workspace,
 } from '@cosyee/shared';
 import { formatTokens } from '../context/formatTokens';
+import { effortLabel } from '../../core/effort';
 import { prettyModel } from '../flow/format';
+import { avatarEngine, ENGINE_LABEL, SessionPortrait } from '../kit/SessionAvatar';
 import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
@@ -56,8 +57,7 @@ const LEAVE_ANIM_MS = 120;
 const CARD_MAX_W = 320;
 const VIEWPORT_MARGIN = 8;
 
-/** 会话引擎的显示名（侧栏标签、悬停卡共用） */
-export const ENGINE_LABEL: Record<NonNullable<SessionSummary['engine']>, string> = { claude: 'Claude', agy: 'Agy', pi: 'Pi', codex: 'Codex' };
+export { ENGINE_LABEL };
 
 export interface SessionCardTarget {
   kind: 'session' | 'deleted';
@@ -75,7 +75,7 @@ export interface SessionCardTarget {
   persistent?: number;
   workspaceLabel?: string;
   /** 会话引擎；缺省 = claude */
-  engine?: SessionSummary['engine'];
+  engine?: DelegateBackendId;
   /** 底部弱提示（仅头部卡片使用） */
   hint?: string;
 }
@@ -155,7 +155,7 @@ function createController(): SessionCardController {
   let snapshot: ControllerSnapshot = { open: false, active: null, switching: false, switchSeq: 0 };
   let openTimer: number | undefined;
   let closeTimer: number | undefined;
-  let pendingEl: HTMLElement | null = null;
+  let pending: { el: HTMLElement; target: SessionCardTarget } | null = null;
   let lastClosedAt = 0;
   let cardEl: HTMLElement | null = null;
   let cardId = '';
@@ -184,7 +184,7 @@ function createController(): SessionCardController {
       window.clearTimeout(openTimer);
       openTimer = undefined;
     }
-    pendingEl = null;
+    pending = null;
   };
 
   const clearClose = () => {
@@ -233,13 +233,12 @@ function createController(): SessionCardController {
       return;
     }
     clearOpen();
-    pendingEl = el;
+    pending = { el, target };
     const warm = snapshot.open || (lastClosedAt > 0 && Date.now() - lastClosedAt <= WARM_WINDOW_MS);
     const delay = warm ? WARM_DELAY_MS : COLD_DELAY_MS;
     openTimer = window.setTimeout(() => {
       openTimer = undefined;
-      pendingEl = null;
-      openFor(el, target);
+      if (pending) openFor(pending.el, pending.target);
     }, delay);
   };
 
@@ -259,7 +258,7 @@ function createController(): SessionCardController {
     },
     leave(el, pointerType) {
       if (pointerType && pointerType !== 'mouse') return;
-      if (pendingEl === el) clearOpen();
+      if (pending?.el === el) clearOpen();
       // 不限于当前行：经过别的行时 enter 已取消了关闭计时，没等到切换就离开也要重新计时
       scheduleClose();
     },
@@ -268,7 +267,7 @@ function createController(): SessionCardController {
       scheduleOpen(el, target);
     },
     blur(el) {
-      if (pendingEl === el) clearOpen();
+      if (pending?.el === el) clearOpen();
       if (snapshot.open && snapshot.active?.el === el) {
         // 如果焦点移进了卡片内部，不关
         const active = document.activeElement;
@@ -278,10 +277,12 @@ function createController(): SessionCardController {
     },
     closeNow,
     detach(el) {
-      if (pendingEl === el) clearOpen();
+      if (pending?.el === el) clearOpen();
       if (snapshot.active?.el === el) closeNow();
     },
     updateTarget(el, target) {
+      // 悬停延迟期间也可能切换会话或引擎，沿用原计时，打开时取最新内容。
+      if (pending?.el === el) pending.target = target;
       if (!snapshot.open || snapshot.active?.el !== el) return;
       // target 由调用方 memo，引用变了就是内容变了
       if (snapshot.active.target === target) return;
@@ -660,7 +661,7 @@ export function mappedModelText(model: string, map: ApiModelMap | null | undefin
 function formatModelFact(target: SessionCardTarget, d: SessionDetail | null, map?: ApiModelMap | null): string | null {
   if (target.config) {
     const m = mappedModelText(target.config.model, map) ?? prettyModel(canonicalModel(target.config.model) ?? target.config.model);
-    const e = EFFORTS.find((x) => x.id === target.config!.effort)?.label;
+    const e = target.config.effort ? effortLabel(target.config.effort) : undefined;
     return e ? `${m} · 思考 ${e}` : m;
   }
   const raw = d?.model ?? target.lastModel;
@@ -700,6 +701,7 @@ function SessionCardBody({
   const title = displayTitle(target.title);
   const titleNorm = title.trim();
   const status = statusInfo(target);
+  const engine = avatarEngine(target.engine ?? target.config?.engine);
   const pin = target.kind === 'deleted' ? null : pinText(target.pinned);
   const ws = target.workspaceLabel ?? workspaceName(target.cwd, workspaces);
 
@@ -730,7 +732,7 @@ function SessionCardBody({
   const activeTs = target.kind === 'deleted' ? d?.lastMessageAt ?? null : (d?.lastMessageAt ?? target.lastActiveAt);
 
   const facts: { key: string; label: string; value: ReactNode; mono?: boolean }[] = [];
-  if (target.engine && target.engine !== 'claude') facts.push({ key: 'engine', label: '引擎', value: ENGINE_LABEL[target.engine] });
+  if (target.kind === 'session' && engine !== 'claude') facts.push({ key: 'engine', label: '引擎', value: ENGINE_LABEL[engine] });
   if (modelVal) facts.push({ key: 'model', label: '模型', value: modelVal });
   if (d?.branch) facts.push({ key: 'branch', label: '分支', value: d.branch });
   if (d?.contextTokens != null) facts.push({ key: 'ctx', label: '上下文', value: formatTokens(d.contextTokens) });
@@ -764,13 +766,16 @@ function SessionCardBody({
 
   return (
     <>
-      {/* 头部：完整标题 + 状态行 */}
-      <div className="cz-scard__head">
+      {/* 人物只标识引擎，状态仍用原来的点和文字。 */}
+      <div className={`cz-scard__head${target.kind === 'session' ? ' cz-scard__head--session' : ''}`}>
+        {target.kind === 'session' && <SessionPortrait engine={engine} size={36} />}
         <div className="cz-scard__title">{title}</div>
         <div className="cz-scard__status-row">
           <span className="cz-scard__status">
-            <span className={`cz-scard__dot cz-scard__dot--${status.cls}`} />
-            <span>{status.text}</span>
+            <span className="cz-scard__state">
+              <span className={`cz-scard__dot cz-scard__dot--${status.cls}`} />
+              <span>{status.text}</span>
+            </span>
             {target.kind === 'session' && target.plan && (
               <span className="cz-scard__plan">{PLAN_STATUS_TEXT[target.plan.status]}</span>
             )}

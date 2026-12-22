@@ -15,11 +15,15 @@ import type { EngineToolStatus } from './engine/tooling.ts';
 import type { EngineErrorCode } from './engine/contract.ts';
 import type { AccountDeltaMessage } from './accountSnapshot.ts';
 export * from './accountSnapshot.ts';
+export { makeSubagentAccountPatch, applySubagentAccountPatch } from './subagentAccountPatch.ts';
 
 // ───────────── 基础数据 ─────────────
 
-// 保留已知档位的自动补全；Pi 等引擎可按模型返回声明顺序的动态档位
-export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'none' | 'minimal' | 'ultra' | (string & {});
+/**
+ * 思考强度：Claude 仍只用 low..max；Codex 另支持 none..persistent；'default' 仅主会话 Codex 的「跟随模型默认」占位。
+ * 保留已知档位的自动补全；Pi 等引擎可按模型返回声明顺序的动态档位
+ */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'none' | 'minimal' | 'ultra' | 'persistent' | 'default' | (string & {});
 
 /** 动态思考强度的语法白名单：非空 ASCII 标识符，校验层仍拒绝不安全/超长值 */
 export const EFFORT_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -29,17 +33,24 @@ export function isSafeEffortValue(v: unknown): v is string {
 
 /** 引擎模型可选档位元数据（Pi 等动态模型用；Claude/Agy/Codex 可忽略） */
 export interface ModelEffortMeta {
-  /** 模型默认思考强度；与 efforts 同一命名，Pi 的 off 统一写成 none */
-  defaultEffort?: string;
+  /** 模型默认思考强度；与 efforts 同一命名，Pi 的 off 统一写成 none；不存在 / null = 没有明确默认值 */
+  defaultEffort?: string | null;
   /** 档位展示说明：effort 值 -> 文案 */
   effortDescriptions?: Record<string, string>;
   /** 明确不支持的档位（即使出现在后端默认档位表中也不可用） */
   unsupportedEfforts?: string[];
 }
 
-/** 委派后端（Antigravity / Codex）的思考强度，按强弱排序；Claude 原生仍只用 Effort */
-export type DelegateEffort = Effort;
-export const DELEGATE_EFFORTS: readonly DelegateEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+/** Codex 模型实际可选的思考强度（不含 default 占位），按界面展示顺序 */
+export const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+
+/** 委派后端（Antigravity / Codex 等）的思考强度，按强弱排序；Claude 原生仍只用 Effort，委派不使用 default 占位 */
+export type DelegateEffort = Exclude<Effort, 'default'>;
+export const DELEGATE_EFFORTS: readonly DelegateEffort[] = [...CODEX_EFFORTS];
+
+export function isDelegateEffort(v: unknown): v is DelegateEffort {
+  return typeof v === 'string' && (DELEGATE_EFFORTS as readonly string[]).includes(v);
+}
 
 export interface Workspace {
   /** 绝对路径，作为唯一 ID */
@@ -375,6 +386,8 @@ export interface CliModel extends ModelEffortMeta {
   description?: string;
   /** 支持的思考强度（声明顺序，可为动态值）；不存在 = 不支持强度 */
   efforts?: Effort[];
+  /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
+  defaultEffort?: Effort | null;
 }
 
 export interface CliModelList {
@@ -382,16 +395,6 @@ export interface CliModelList {
   /** 拉取时间（ms） */
   at: number;
 }
-
-/**
- * 子代理模式（全局）：
- * - native：Claude 自带的 Agent 工具（在主进程里运行，跟随主会话账号）；停用 cosyee 的 delegate 系列工具。
- * - delegate：自定义委派工具（delegate 系列）；停用 Agent 工具。每个代理类型按自己的路线（SubagentRoute）
- *   选后端、账号与模型，例如 Explore 走 Antigravity 的 Gemini、Plan 走某个 Claude 账号的 Opus。
- * 默认路线不可用（后端未安装 / 账号未登录 / 没选）时服务端退回原生，免得两头都没有。
- */
-export type SubagentMode = 'native' | 'delegate';
-export const SUBAGENT_MODES: readonly SubagentMode[] = ['native', 'delegate'];
 
 /** 委派后端：claude = Claude CLI（无头 claude -p）；agy = Antigravity（agy acp）；codex = OpenAI Codex（codex app-server）；codebuddy = 腾讯 CodeBuddy Code（codebuddy --acp）；dsh = DeepSeek Harness（dsh --profile acp）；pi = Pi Agent（pi --mode rpc）；kirocli = Kiro CLI（kiro-cli acp，v3 引擎，登录态与 kiro.rs 里的 Kiro 账号共用） */
 export type DelegateBackendId = 'claude' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi' | 'kirocli';
@@ -507,13 +510,6 @@ export const DELEGATE_MAX_RUNS_LIMIT = 64;
  * 改动对运行中的会话立即生效（工具开关经 permissions.deny 推送；新启动的会话按启动时的配置注册）。
  */
 export interface SubagentConfig {
-  mode: SubagentMode;
-  /**
-   * 原生子代理（Agent 工具）：服务端用 PreToolUse hook 给没写 model / effort 的调用补上这里的值，
-   * 因此优先于智能体定义里的 model / effort（CLI 里调用参数 > 定义 > 环境变量）；调用时点名的值不动。
-   * model 只能是别名：Agent 工具的 model 参数是枚举。
-   */
-  native: { model: ModelAlias; effort: Effort; agents?: SubagentTypeOverrides<ModelAlias> };
   /**
    * 委派：
    * - default = 默认路线（null = 还没选）
@@ -523,13 +519,13 @@ export interface SubagentConfig {
     default: SubagentRoute | null;
     agents?: Record<string, SubagentRoute>;
   };
-  /** 在界面分组里隐藏的代理类型名（两种模式共用，只影响界面分组显示，不影响启用/派发） */
+  /** 在界面分组里隐藏的代理类型名（只影响界面分组显示，不影响启用/派发） */
   hiddenAgents?: string[];
 }
 
 /**
- * 某个代理类型（智能体，如 Explore / Plan / general-purpose / 自定义）在原生模式下的单独配置。
- * null = 不单独设置。生效优先级：调用时点名的值 > 这里的值 > 智能体定义里的 model / effort > 原生默认值。
+ * 某个代理类型（智能体，如 Explore / Plan / general-purpose / 自定义）的单独模型 / 强度配置。
+ * null = 不单独设置。
  */
 export interface SubagentTypeOverride<M extends string = string, E extends string = Effort> {
   model: M | null;
@@ -542,8 +538,7 @@ export type SubagentTypeOverrides<M extends string = string, E extends string = 
 /**
  * 可配置的代理类型（GET /api/subagents 的 SubagentState.agents）：委派后端可用的智能体
  * （内置 Explore / Plan / general-purpose + 项目 / 用户 / 插件里的自定义智能体）。
- * 原生模式下 CLI 还会报告它自带的其它类型（SessionMeta.agents），前端合并显示。
- * 开关按模式（native / delegate）分开记录（POST /api/agents 传 mode，SubagentState.disabledAgents），两种模式互不影响。
+ * 开关统一一份记录（POST /api/agents 传 { name, enabled }，状态见 SubagentState.disabledAgents）。
  */
 export interface SubagentTypeInfo {
   name: string;
@@ -565,16 +560,6 @@ export interface SubagentAgentPromptResponse {
 }
 
 export const DEFAULT_SUBAGENTS: SubagentConfig = {
-  mode: 'native',
-  native: {
-    model: 'sonnet',
-    effort: 'medium',
-    agents: {
-      Explore: { model: 'haiku', effort: 'xhigh' },
-      Plan: { model: 'opus', effort: 'high' },
-      'general-purpose': { model: 'sonnet', effort: 'high' },
-    },
-  },
   delegate: {
     default: null,
     agents: {
@@ -611,8 +596,6 @@ export interface SubagentState {
   config: SubagentConfig;
   /** 查询时带了会话 id、且该会话仍在用修改前的设置（profile 与当前全局不同）时为 true */
   sessionStale?: boolean;
-  /** 实际生效的模式：委派的默认路线不可用（或委派工具被停用）时为 'native' */
-  effective: SubagentMode;
   /** 委派路线可选的账号（只含能用的） */
   accounts: SubagentAccountOption[];
   /** 当前服务进程的委派账号选项序号，从 0 起；重连后以 GET 重建，不是账号快照或配置版本。 */
@@ -623,23 +606,21 @@ export interface SubagentState {
   routeFallbacks: Record<string, string>;
   /**
    * 配置里每条路线现在能不能用（账号登录状态与额度窗口）：默认路线的 key 是 'default'，类型自己的路线是 `agent:<类型名>`。
-   * 默认路线这里也算额度，所以可能 effective 仍是委派但 default.ok = false。mcp = false：该路线的子代理用不了 MCP。
+   * mcp = false：该路线的子代理用不了 MCP。
    * chainIndex：路线配了备选且当前生效的不是主类型时，生效的是第几项（0 = 主类型，1 = 备选 1…）。
    * `group:<账号类型>`：该类型有合格候选账号但全部因运行环境（目前只有 dsh 的 Node.js 版本）被筛掉时的受控原因。老服务端不给
    */
   routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean; chainIndex?: number }>;
   /** 可配置的代理类型（按当前工作区解析项目级智能体；GET /api/subagents?cwd=...）；老服务端不给 */
   agents?: SubagentTypeInfo[];
-  /** 按模式（native / delegate）分开记录的已关闭代理类型名（与 usage.disabledAgents 同源）；老服务端不给或返回数组 */
-  disabledAgents?: Record<SubagentMode, string[]>;
-  /** effective 与 config.mode 不同（退回原生）时的原因，给界面直接显示，如「默认账号未登录」「委派工具已在工具面板停用」 */
-  fallbackReason?: string;
+  /** 已关闭代理类型名（与 usage.disabledAgents 同源）；老服务端可能不给或返回按模式分组的对象 */
+  disabledAgents?: string[];
   /** 上次探测启动成本之后 CLI 版本变了的委派后端（面板提醒运行探测 skill）；没有时不带 */
   probeStale?: DelegateProbeStale[];
 }
 
 export type SubagentAccountView = Pick<SubagentState,
-  'accounts' | 'defaultAccounts' | 'effective' | 'fallbackReason' | 'routeFallbacks' | 'routeStatus'>;
+  'accounts' | 'defaultAccounts' | 'routeFallbacks' | 'routeStatus'>;
 
 /** 按 (group, id) 定位。先移出删除和更新的行，再按最终下标放入 upserts，其余行保持相对顺序。 */
 export interface SubagentAccountPatch {
@@ -671,6 +652,8 @@ export interface DelegateModel extends ModelEffortMeta {
   value: string;
   displayName: string;
   efforts: DelegateEffort[];
+  /** Codex：模型默认思考强度；不存在 / null = 没有明确默认值 */
+  defaultEffort?: DelegateEffort | null;
 }
 
 /**
@@ -701,7 +684,7 @@ export interface AccountList {
 /**
  * 账号分主代理 / 子代理两部分：
  * - 主代理：上面的 list；每个会话绑定自己的账号（新会话默认账号 = list 里 active 的那个）。
- * - 子代理：按类型各选一个账号，复用账号列表里已有的登录态，不单独登录；与主代理的模式、当前账号无关。
+ * - 子代理：按类型各选一个账号，复用账号列表里已有的登录态，不单独登录；与主代理当前账号无关。
  *   原生子代理（Agent 工具）在主进程里运行，只能跟随主代理的账号，没有单独的选项。
  *   Claude 委派：从上面的 list 里选（claude.ai 登录 / API / Kiro 都行）。执行环境与主代理隔离：
  *   每个账号另有一个子代理配置空间，登录态从主代理空间复制过去（双向同步令牌刷新），会话记录、输入历史等运行状态各自独立，
@@ -2189,14 +2172,10 @@ export interface ContextUsage {
   /** Cosyee 保存的「已停用的内置工具」名单（全局）；前端据此显示开关。停用后的工具不再出现在 init.tools 里，所以要单独带上 */
   disabledTools?: string[];
   /**
-   * Cosyee 保存的「已关闭的智能体」名单，按模式（native / delegate）分开记录（智能体名如 Explore、my-reviewer）：
-   * - native 名单经 permissions.deny 的 Agent(名字) 下发，模型看不到 / 派发不了这些智能体；
-   * - delegate 名单用于过滤委派工具可见的代理类型。
+   * Cosyee 保存的「已关闭的智能体」名单（智能体名如 Explore、my-reviewer），用于过滤委派工具可见的代理类型。
    * 关闭后它们可能不再出现在 init.agents 与 agents 里，前端据此保留在列表上
    */
-  disabledAgents?: Record<SubagentMode, string[]>;
-  /** Cosyee 保存的「原生子代理」开关（全局）；false = 有可用委派的会话停用整个 Agent 工具。旧服务端不带 */
-  nativeAgents?: boolean;
+  disabledAgents?: string[];
   /** 智能体名 → 描述原文（CLI initialize 的 agents，含内置；已关闭的读磁盘上的定义）。Agent 工具里列给模型的就是它 */
   agentDescriptions?: Record<string, string>;
   /**
@@ -2250,12 +2229,12 @@ export interface ContextUsage {
 
 /**
  * 工具 / 子代理设置的一个快照（profile）。会话绑定到某个版本：「新会话生效」时旧会话保持原版本。
- * disabledTools：停用的内置工具（含 mcp__cosyee__delegate）；disabledAgents：按模式（native / delegate）分开记录的关闭智能体名
+ * disabledTools：停用的内置工具（含 mcp__cosyee__delegate）；disabledAgents：关闭智能体名
  */
 export interface ToolProfile {
   subagents: SubagentConfig;
   disabledTools: string[];
-  disabledAgents: Record<SubagentMode, string[]>;
+  disabledAgents: string[];
 }
 
 /** 面板提交的修改（补丁）：只含改过的项，服务端按补丁叠加到对应快照上，避免回滚其它会话已生效的项 */
@@ -2263,24 +2242,29 @@ export interface ToolProfilePatch {
   subagents?: SubagentConfig;
   /** 工具名 → 是否启用 */
   tools?: Record<string, boolean>;
-  /** 按模式（native / delegate）分组：智能体名 → 是否启用 */
-  agents?: Partial<Record<SubagentMode, Record<string, boolean>>>;
+  /** 智能体名 → 是否启用 */
+  agents?: Record<string, boolean>;
 }
 
 /** 生效方式：new = 新会话生效；live = 所有会话实时生效；session = 只应用到指定会话（同时更新全局） */
 export type ToolProfileApply = 'new' | 'live' | 'session';
 
-/** 把旧格式（单一名单 string[]）或按模式分组的对象统一规范化为 Record<SubagentMode, string[]> */
+/**
+ * 把已关闭智能体名单统一规范化为 string[]。
+ * 旧格式可能是单一名单数组，也可能是按模式分组的 { delegate, native } 对象：
+ * 只采用旧的 delegate 名单（native 名单与委派角色命名空间不同，不并入），避免误停用角色。
+ */
 export function normalizeDisabledAgents(
-  v: Partial<Record<SubagentMode, readonly string[]>> | readonly string[] | null | undefined,
-): Record<SubagentMode, string[]> {
-  if (!v) return { native: [], delegate: [] };
-  if (Array.isArray(v)) return { native: [...v], delegate: [...v] };
-  const map = v as Partial<Record<SubagentMode, readonly string[]>>;
-  return {
-    native: Array.isArray(map.native) ? [...map.native] : [],
-    delegate: Array.isArray(map.delegate) ? [...map.delegate] : [],
-  };
+  v:
+    | readonly string[]
+    | { readonly native?: readonly string[]; readonly delegate?: readonly string[] }
+    | null
+    | undefined,
+): string[] {
+  if (!v) return [];
+  if (Array.isArray(v)) return [...v];
+  const map = v as { readonly delegate?: readonly string[] };
+  return Array.isArray(map.delegate) ? [...map.delegate] : [];
 }
 
 /** 模型请求压缩后、宿主自动发出的续接消息（模型可见，英文） */
@@ -2943,7 +2927,13 @@ export type ClientMsg =
    * 订阅会话事件（打开会话时发送；可同时订阅多个）。
    * after 缺省时先发快照；游标失效同样先发快照。
    */
-  | { t: 'subscribe'; sessionId: string; after?: { epoch: string; seq: number } }
+  | {
+      t: 'subscribe';
+      sessionId: string;
+      after?: { epoch: string; seq: number };
+      /** 省略所有工具结果图片（跨机进度订阅等低带宽场景）；缺省只省略非 MCP 工具的图片 */
+      omitImages?: boolean;
+    }
   | { t: 'unsubscribe'; sessionId: string }
   /**
    * 发送一条用户消息。
@@ -3077,6 +3067,15 @@ export interface HandoffPref {
 }
 export type HandoffPrefs = Record<string, HandoffPref>;
 
+/** 交接进度。wrapping 时 remaining 为 0 表示只等主会话到达安全点。 */
+export interface HandoffProgress {
+  state: 'wrapping' | 'preparing' | 'failed' | 'cancelled' | 'done';
+  total?: number;
+  remaining?: number;
+  error?: string;
+  newSessionId?: string;
+}
+
 export function handoffPrefKey(engine: SessionConfig['engine'], account: string) {
   return !engine || engine === 'claude' ? account : engine + ':' + account;
 }
@@ -3138,8 +3137,8 @@ export interface QueueItem {
   mode: QueueMode;
   /** 入队时间，毫秒时间戳 */
   at: number;
-  /** compact = 宿主暂存、等压缩完成后再发；restart = 服务重启排空期间暂存（均未写给 CLI，可撤回） */
-  held?: 'compact' | 'restart';
+  /** 暂存消息均可撤回。compact 等压缩完成，restart 等服务重启，handoff 仅用于快照，交接结束后发到原会话。 */
+  held?: 'compact' | 'restart' | 'handoff';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────
@@ -3155,6 +3154,11 @@ export interface DrainStateView {
 
 export type DelegateJobState = 'running' | 'resuming' | 'paused' | 'done' | 'error' | 'stopped';
 export type DelegateSendMode = 'steer' | 'queue';
+
+/** 暂停的委派仍会在排空取消或重启恢复后继续，交接也需要等它。 */
+export function isUnfinishedDelegate(state: DelegateJobState): boolean {
+  return state === 'running' || state === 'resuming' || state === 'paused';
+}
 
 /** 一个委派任务（按委派 conversation_id 计；toolUseId 是界面上对应的那次 delegate 调用） */
 export interface DelegateJobInfo {
@@ -3601,6 +3605,8 @@ export type ServerMsg =
   | { t: 'settings'; sessionId: string; applied: AppliedSettings; epoch?: string; seq?: number }
   /** 会话的停止记录（见 StopInfo）。变化时广播；订阅时紧跟 status 发一次（没有记录发 null） */
   | { t: 'stop'; sessionId: string; info: StopInfo | null; epoch?: string; seq?: number }
+  /** 交接进度，订阅时补发当前快照。 */
+  | { t: 'handoff'; sessionId: string; info: HandoffProgress | null }
   /** 会话级账号切换状态（推给订阅该会话的连接） */
   | {
       t: 'account-switch';

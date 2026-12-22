@@ -3,7 +3,7 @@
 // 接收方分发 session.msg：先写 local_turn，再经 Manager 投递，投递成功才标已处理；永久失败给发送方会话插入失败通知。
 import { isEngineId } from '../engine/sessionEngines.js';
 import { randomUUID } from 'node:crypto';
-import { appendSessionMsgFooter, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
+import { appendSessionMsgFooter, CODEX_EFFORTS, isSafeEffortValue, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
 import type { CollabDb, MailInRow, MailOutRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
@@ -114,8 +114,10 @@ export interface SessionMsgManager {
   sessionExists(id: string): Promise<boolean>;
   /** 本机会话的工作目录（内存或磁盘记录；找不到返回 null） */
   cwdOfSession(id: string): Promise<string | null>;
-  /** 取走发送方会话的待交接记录（未过期才返回）；没有实现时按没有处理 */
+  /** 一次性取走发送方本轮整理的目标设置。 */
   takePendingHandoff?(sessionId: string): HandoffChoice | null;
+  /** 返回 true 表示本机交接设置已失效，结束这次投递并解除原会话的委派冻结。 */
+  rejectHandoffDelivery?(fromId: string, msgId: string, toId: string, error: unknown): boolean;
 }
 
 export interface SessionMsgPeers {
@@ -147,6 +149,7 @@ function asStr(v: unknown): string {
 }
 
 const EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_MAIN_EFFORTS: readonly string[] = [...CODEX_EFFORTS, 'default'];
 
 /** payload.handoff 解析：账号和模型须是非空字符串，思考程度不合法时丢弃（后续由 Manager 再校验账号 / 模型） */
 function parseHandoff(v: unknown): HandoffChoice | null {
@@ -156,7 +159,12 @@ function parseHandoff(v: unknown): HandoffChoice | null {
   if (!account || !model) return null;
   const out: HandoffChoice = { account, model };
   if (isEngineId(v.engine)) out.engine = v.engine;
-  if (typeof v.effort === 'string' && EFFORTS.includes(v.effort)) out.effort = v.effort as Effort;
+  if (out.engine === 'pi') {
+    if (isSafeEffortValue(v.effort)) out.effort = v.effort;
+  } else {
+    const allowed = out.engine === 'codex' ? CODEX_MAIN_EFFORTS : EFFORTS;
+    if (typeof v.effort === 'string' && allowed.includes(v.effort)) out.effort = v.effort as Effort;
+  }
   return out;
 }
 
@@ -309,6 +317,10 @@ export class SessionMessenger {
           : {}),
       });
     } catch (e) {
+      if (handoff && this.manager.rejectHandoffDelivery?.(fromSession, msgId, toSession, e)) {
+        await this.reportFailure(mail, { msgId, toSession, reason: errMsg(e), fromSession });
+        throw e;
+      }
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);
       return 'retry';
     }

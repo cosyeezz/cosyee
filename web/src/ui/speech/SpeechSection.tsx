@@ -137,6 +137,7 @@ export function SpeechSection() {
     <Fold
       title="语音"
       icon="volume"
+      iconSize={15}
       tone={foldTone(settings, status)}
       extra={foldExtra(settings, status)}
       open={open}

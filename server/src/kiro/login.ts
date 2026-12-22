@@ -11,8 +11,9 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountLogin, KiroLoginMethod } from '@cosyee/shared';
+import type { AccountLogin, ApiModelMap, KiroLoginMethod } from '@cosyee/shared';
 import { isFile } from '../claude/bin.js';
+import { accountsRoot, pathKey } from '../paths.js';
 import { HttpError } from '../workspaces.js';
 import type { KiroEngine } from './engine.js';
 import type { KiroAccountAdmin } from './service-admin.js';
@@ -56,10 +57,11 @@ export interface KiroAccountHooks {
   running(accountId: string): number;
   /** 停止该账号空闲的 claude 进程 */
   stopAccountProcesses(accountId: string): Promise<void>;
-  /** 登录成功后登记新账号 */
-  commitNew(id: string, dir: string, label: string): void;
-  /** 重新登录成功后更新备注（可选）并通知刷新 */
-  commitRelogin(accountId: string, label?: string): void;
+  /** 仅有效且未停用的 Kiro 账号返回代次。 */
+  generation?(accountId: string): number | undefined;
+  /** 同步登记；抛错表示未提交。 */
+  commitNew(id: string, dir: string, label: string, models?: ApiModelMap): void;
+  commitRelogin(accountId: string, label?: string, models?: ApiModelMap, generation?: number): void;
   /** 失败时清理未登记的新目录 */
   discardDir(dir: string): void;
   /** 已有 Kiro 账号里有没有这个登录邮箱（except 是重新登录的账号自己） */
@@ -70,6 +72,8 @@ export interface KiroLoginOptions {
   engine: Pick<KiroEngine, 'binaryPath' | 'isEnabled'>;
   admin: KiroAccountAdmin;
   accounts: KiroAccountHooks;
+  /** SQL 重登提交成功后，撤下旧代运行态；不发起凭据刷新。 */
+  onReloginCommitted?(id: string): void;
   /** 测试替换：fetch */
   fetch?: typeof globalThis.fetch;
   /** 测试替换：Kiro IDE 令牌文件路径 */
@@ -154,8 +158,13 @@ function strOrNull(v: unknown): string | null {
   return typeof v === 'string' && v.trim() ? v.trim() : null;
 }
 
+// 同一主账号目录的多个连接共用占用；不共享可查询的登录进度或授权信息。
+const activeLogins = new Map<string, LoginJob>();
+
 export class KiroLogin {
+  private readonly root = pathKey(path.resolve(accountsRoot()));
   private job: LoginJob | null = null;
+  private disposed = false;
 
   constructor(private readonly opts: KiroLoginOptions) {}
 
@@ -183,9 +192,9 @@ export class KiroLogin {
     };
   }
 
-  private busy(): boolean {
-    const st = this.job?.state.status;
-    return st === 'starting' || st === 'waiting';
+  /** 停止对外授权不代表回滚结束；只有 runJob 的 finally 可以释放占用。 */
+  isLoggingIn(accountId: string): boolean {
+    return activeLogins.get(this.root)?.state.accountId === accountId;
   }
 
   currentLogin(): AccountLogin | null {
@@ -205,7 +214,8 @@ export class KiroLogin {
   }
 
   startLogin(raw: StartKiroLoginOpts): AccountLogin {
-    if (this.busy()) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
+    if (activeLogins.has(this.root)) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
+    if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (!this.opts.engine.isEnabled()) throw new HttpError(409, KIRO_SERVICE_STOPPED);
     if (!this.opts.engine.binaryPath()) throw new HttpError(409, KIRO_ENGINE_MISSING);
 
@@ -247,6 +257,8 @@ export class KiroLogin {
       }
     }
 
+    const generation = target ? this.opts.accounts.generation?.(target) : undefined;
+    if (target && generation === undefined) throw new HttpError(409, '账号状态已变化');
     const label = raw.label !== undefined ? cleanLabel(raw.label) : undefined;
     const ac = new AbortController();
     const state: AccountLogin = {
@@ -265,33 +277,33 @@ export class KiroLogin {
       done: Promise.resolve(),
     };
     const timeoutMs = this.opts.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
-    job.timer = setTimeout(() => {
-      if (this.job === job && (job.state.status === 'starting' || job.state.status === 'waiting')) {
-        job.state.error = '登录超时';
-        ac.abort(new Error('登录超时'));
-      }
-    }, timeoutMs);
+    job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), timeoutMs);
     job.timer.unref?.();
 
     this.job = job;
-    job.done = this.runJob(job, { method, label, target, existingDir, region, startUrl, apiKey });
+    activeLogins.set(this.root, job);
+    job.done = this.runJob(job, { method, label, target, existingDir, generation, region, startUrl, apiKey });
     return { ...state };
   }
 
+  private stopLogin(job: LoginJob, reason: string): void {
+    if (activeLogins.get(this.root) !== job) return;
+    const { state } = job;
+    if (state.status !== 'starting' && state.status !== 'waiting') return;
+    // 先撤下可续接进度，再通知可能同步查询状态的 abort 监听器。
+    state.status = 'failed';
+    state.url = state.userCode = null;
+    state.error = reason;
+    job.ac.abort(new Error(reason));
+  }
+
   cancelLogin(loginId: string): void {
-    const job = this.job;
-    if (!job || job.state.loginId !== loginId) return;
-    if (job.state.status === 'starting' || job.state.status === 'waiting') {
-      job.state.error = '已取消';
-      job.ac.abort(new Error('已取消'));
-    }
+    if (this.job?.state.loginId === loginId) this.stopLogin(this.job, '已取消');
   }
 
   dispose(): void {
-    if (this.job && this.busy()) {
-      this.job.state.error = '服务已关闭';
-      this.job.ac.abort(new Error('服务已关闭'));
-    }
+    this.disposed = true;
+    if (this.job) this.stopLogin(this.job, '服务已关闭');
   }
 
   private async runJob(
@@ -301,6 +313,7 @@ export class KiroLogin {
       label: string | undefined;
       target: string | null;
       existingDir: string | null;
+      generation?: number;
       region: string;
       startUrl: string;
       apiKey: string;
@@ -308,7 +321,7 @@ export class KiroLogin {
   ): Promise<void> {
     const { state, ac } = job;
     let allocated: { id: string; dir: string } | null = null;
-    let mapped = false;
+    let registered = false;
 
     try {
       // 1. 获取凭据（映射到服务之前先完成 OIDC / 导入，取消时零残留）
@@ -329,55 +342,61 @@ export class KiroLogin {
       // 2. 映射到内置服务：重新登录换凭据（Key 不变），新账号分配目录后新建分组 / 凭据 / Key
       const { admin, accounts } = this.opts;
       if (params.target && params.existingDir) {
-        // 等授权可能过了几分钟：期间账号可能被移除，或有会话开始执行
-        accounts.existingKiroDir(params.target);
-        const running = accounts.running(params.target);
-        if (running > 0) throw new Error(`该账号有 ${running} 个会话正在执行，请等它们结束后再重新登录`);
-        await accounts.stopAccountProcesses(params.target);
+        const { target, existingDir, generation } = params;
+        const recheck = () => {
+          ac.signal.throwIfAborted();
+          if (generation === undefined || accounts.generation?.(target) !== generation
+            || accounts.existingKiroDir(target) !== existingDir) throw new Error('账号状态已变化');
+          const running = accounts.running(target);
+          if (running > 0) throw new Error(`该账号有 ${running} 个会话正在执行，请等它们结束后再重新登录`);
+        };
+        recheck();
+        await accounts.stopAccountProcesses(target);
+        ac.signal.throwIfAborted();
         await admin.relogin({
-          accountId: params.target,
-          dir: params.existingDir,
-          method: params.method,
-          cred,
-          signal: ac.signal,
-          emailTaken: (email) => !!accounts.kiroEmailTaken?.(email, params.target!),
+          accountId: target, dir: existingDir, method: params.method, cred, signal: ac.signal, recheck,
+          emailTaken: (email) => !!accounts.kiroEmailTaken?.(email, target),
+          commit: models => {
+            ac.signal.throwIfAborted();
+            accounts.commitRelogin(target, params.label, models, generation);
+            // SQL 已提交，后续旧凭据回收期间不再接受取消；内部占用仍保留。
+            state.url = state.userCode = null;
+            state.status = 'done';
+            this.opts.onReloginCommitted?.(target);
+          },
         });
-        // 映射成功后不再检查取消：已经改了服务里的数据，要把账号登记完整
-        await admin.refreshModels(params.target, params.existingDir, false);
-        accounts.commitRelogin(params.target, params.label);
-        state.accountId = params.target;
       } else {
-        allocated = accounts.allocateNewDir();
+        const { id, dir } = allocated = accounts.allocateNewDir();
         await admin.addAccount({
-          accountId: allocated.id,
-          dir: allocated.dir,
+          accountId: id,
+          dir,
           method: params.method,
           cred,
           signal: ac.signal,
           emailTaken: (email) => !!accounts.kiroEmailTaken?.(email),
+          commit: models => {
+            ac.signal.throwIfAborted();
+            accounts.commitNew(id, dir, params.label ?? '', models);
+            registered = true;
+            state.accountId = id;
+            state.url = state.userCode = null;
+            state.status = 'done';
+          },
         });
-        mapped = true;
-        await admin.refreshModels(allocated.id, allocated.dir, false);
-        accounts.commitNew(allocated.id, allocated.dir, params.label ?? '');
-        state.accountId = allocated.id;
       }
-      state.status = 'done';
-      state.error = null;
+      if (state.status !== 'done') throw new Error('Kiro 账号未登记');
     } catch (e) {
-      // 失败 / 取消：新账号清掉服务里已创建的数据并删除目录；重新登录的旧凭据在 admin.relogin 里已保证不动
-      if (allocated) {
-        if (mapped) {
-          try { await this.opts.admin.removeAccount(allocated.id, allocated.dir); } catch { /* ignore */ }
-        }
-        this.opts.accounts.discardDir(allocated.dir);
-      }
-      if (state.status !== 'done') {
+      if (state.status !== 'done' && !ac.signal.aborted) {
         state.status = 'failed';
-        state.error = state.error && ac.signal.aborted ? state.error : sanitizeKiroError(e);
+        state.url = state.userCode = null;
+        state.error = sanitizeKiroError(e);
       }
+      // 服务端回滚仅依据这次调用创建的资源；目录只清理未登记的新账号。
+      if (allocated && !registered) this.opts.accounts.discardDir(allocated.dir);
     } finally {
       if (job.timer) clearTimeout(job.timer);
       job.timer = null;
+      if (activeLogins.get(this.root) === job) activeLogins.delete(this.root);
     }
   }
 
@@ -411,6 +430,7 @@ export class KiroLogin {
     if (!clientId || !clientSecret) throw new Error('OIDC 客户端注册响应缺少必要字段');
 
     // Step 2: /device_authorization
+    signal.throwIfAborted();
     const devRes = await fetchFn(`${oidcBase}/device_authorization`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -431,6 +451,8 @@ export class KiroLogin {
     const verifyUrl = strOrNull(dev?.verificationUriComplete) ?? strOrNull(dev?.verificationUri);
     if (!deviceCode || !verifyUrl) throw new Error('设备授权响应缺少必要字段');
 
+    // 即使请求忽略 abort，迟到的设备码也不能恢复已停止的登录。
+    signal.throwIfAborted();
     job.state.url = verifyUrl;
     job.state.userCode = userCode;
     job.state.status = 'waiting';
@@ -443,6 +465,7 @@ export class KiroLogin {
     while (this.now() < deadline) {
       const waitMs = this.opts.pollDelayMs ? this.opts.pollDelayMs(intervalSec) : intervalSec * 1000;
       await sleepAbortable(waitMs, signal);
+      signal.throwIfAborted();
 
       const tokRes = await fetchFn(`${oidcBase}/token`, {
         method: 'POST',

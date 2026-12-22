@@ -1,10 +1,10 @@
 // 会话标题区：标题（点击原地改名）+ 账号标记，下面一行是 git 分支与工作目录（点击复制；工作目录后面是
 // 内置终端开关，悬停时行尾出现「在文件管理器显示」；最后是「交给新会话」）。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { SessionSummary, WaitingDetail } from '@cosyee/shared';
+import type { DelegateBackendId, SessionSummary, WaitingDetail } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { CopyButton, PathActions } from '../files/PathActions';
-import { StatusDot } from '../kit';
+import { SessionPortrait, StatusDot } from '../kit';
 import { SessionCardProvider, useSessionCardTarget, type SessionCardTarget } from '../sidebar/SessionCard';
 import './SessionHeader.css';
 
@@ -16,6 +16,8 @@ export interface SessionHeaderProps {
   branch: string | null;
   /** 当前会话摘要；新会话不传或为 null，此时不出悬浮卡片、保留原 title */
   session?: SessionSummary | null;
+  /** 当前有效引擎，含尚无会话摘要的草稿。 */
+  engine?: DelegateBackendId;
   /** 等待后台明细（来自 WS t:'waiting'）；不为 null 时在标题行显示 */
   waiting?: WaitingDetail | null;
   /** 提交新标题（已 trim、非空、与原标题不同才会触发） */
@@ -49,7 +51,7 @@ export function formatWaitingLine(w: WaitingDetail): string {
   return parts.join(' · ');
 }
 
-export function SessionHeader({ title, cwd, branch, session, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account, onHandoff, back }: SessionHeaderProps) {
+export function SessionHeader({ title, cwd, branch, session, engine = session?.engine ?? session?.config?.engine, waiting = null, onRename, terminalOpen = false, onToggleTerminal, account, onHandoff, back }: SessionHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -57,6 +59,8 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
   const cancelledRef = useRef(false);
 
   const display = title && title.trim() ? title : '新会话';
+  // 编辑时等待和账号暂时隐藏，仍按原来的布局放置标题和人物。
+  const hasExtras = !!(back || waiting || account?.switching);
 
   // 会话切换时放弃未提交的编辑
   useEffect(() => {
@@ -106,20 +110,22 @@ export function SessionHeader({ title, cwd, branch, session, waiting = null, onR
       lastModel: session.lastModel,
       plan: session.plan,
       persistent: session.persistent,
+      engine,
       hint: '点击标题改名',
     };
-  }, [session, editing, title, account]);
+  }, [session, editing, title, account, engine]);
 
   return (
     <SessionCardProvider placement="below">
       <div className="cz-header">
-        <div className="cz-header__title-row">
+        <div className={`cz-header__title-row${hasExtras ? ' has-extras' : ''}`}>
           {back && (
             <button type="button" className="cz-header__back" onClick={back.onClick} title={`返回${back.label}`} aria-label={`返回${back.label}`}>
               <Icon name="chevron-left" size={14} />
               <span>{back.label}</span>
             </button>
           )}
+          <SessionPortrait engine={engine} size={24} />
           {editing ? (
             <input
               ref={inputRef}

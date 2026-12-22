@@ -120,8 +120,8 @@ describe('ledger/format', () => {
   it('层级标签为中文', () => {
     expect(LAYER_LABEL).toEqual({
       main: '主代理',
-      native: '原生子代理',
-      delegate: '委派',
+      native: '子代理（历史）',
+      delegate: '子代理',
       internal: '内部调用',
       translate: '翻译',
       mail: '邮件整理',
@@ -218,7 +218,7 @@ describe('LedgerPanel', () => {
     expect(detailSpy).toHaveBeenCalledWith('claude|k1|monthly||1');
     expect(document.querySelector('.cz-ledger-chart__svg')).not.toBeNull();
     expect(document.body.textContent).toContain('Sonnet 4.6');
-    expect(document.body.textContent).toContain('委派');
+    expect(document.body.textContent).toContain('子代理');
     expect(document.body.textContent).toContain('估算');
     expect(document.body.textContent).toContain('无价格');
     expect(document.body.textContent).toContain('含推理 5K');

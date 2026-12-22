@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionCallerOf, USER_BROWSER_CALLER } from './caller.js';
 import { MAX_RESTORE_URLS, TabOwnership } from './ownership.js';
 
@@ -267,8 +267,8 @@ describe('TabOwnership', () => {
     o.claim(T1, sA, 'https://1.test');
     o.claim(T2, sA, 'https://2.test');
     expect(fs.existsSync(file)).toBe(false); // 防抖尚未落盘
-    await new Promise((r) => setTimeout(r, 60));
-    expect(fs.existsSync(file)).toBe(true);
+    await vi.waitFor(() => expect(fs.existsSync(file)).toBe(true));
+    expect(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).tabs).sort()).toEqual([T1, T2]);
 
     expect(o.prune(new Set([T1]))).toEqual([T2]);
     expect(o.tabsOf(sA)).toEqual([T1]);
@@ -279,5 +279,106 @@ describe('TabOwnership', () => {
     expect(o.tabsOf(sA)).toEqual([]);
     expect(o.currentOf(sA)).toBeNull();
     o.dispose();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(saved.tabs).toEqual({});
+    expect(saved.current).toEqual({});
+  });
+
+  it('防抖异步写盘串行合并最新状态且不残留临时文件', async () => {
+    const file = path.join(dir, 'owners', 'async.json');
+    const o = new TabOwnership({ filePath: file, debounceMs: 5 });
+    const sA = sessionCallerOf('async-a');
+    try {
+      for (let n = 1; n <= 20; n++) {
+        o.claim(id(n), sA, `https://${n}.test`);
+        o.touch(sA, id(n));
+      }
+      o.prune(new Set([id(20)]), o.snapshotRevision());
+      await vi.waitFor(() => {
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+        expect(Object.keys(saved.tabs)).toEqual([id(20)]);
+        expect(saved.current[sA]).toBe(id(20));
+      });
+      expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      o.dispose();
+    }
+  });
+
+  it('异步写盘期间发生同步落盘时旧快照不覆盖新状态并清理 tmp', async () => {
+    const file = path.join(dir, 'owners', 'race.json');
+    const o = new TabOwnership({ filePath: file, debounceMs: 5 });
+    const sA = sessionCallerOf('race-a');
+    let releaseWrite!: () => void;
+    let markStarted!: () => void;
+    let markWritten!: () => void;
+    const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const written = new Promise<void>(resolve => { markWritten = resolve; });
+    let first = true;
+    const writeFile = fs.promises.writeFile.bind(fs.promises);
+    const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (p, data, opts) => {
+      if (first && String(p).startsWith(file + '.')) {
+        first = false;
+        markStarted();
+        await gate;
+        await writeFile(p, data, opts);
+        markWritten();
+        return;
+      }
+      return writeFile(p, data, opts);
+    });
+    try {
+      o.claim(T1, sA, 'https://old.test');
+      await started;
+      o.claim(T2, sA, 'https://new.test');
+      o.dispose();
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).tabs[T2]?.url).toBe('https://new.test');
+      releaseWrite();
+      await written;
+      await vi.waitFor(() =>
+        expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp'))).toEqual([]));
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(saved.tabs[T1]?.url).toBe('https://old.test');
+      expect(saved.tabs[T2]?.url).toBe('https://new.test');
+    } finally {
+      releaseWrite();
+      spy.mockRestore();
+    }
+  });
+
+  it('异步写盘进行中再次请求只补写最新快照', async () => {
+    const file = path.join(dir, 'owners', 'queued.json');
+    const o = new TabOwnership({ filePath: file, debounceMs: 5 });
+    const sA = sessionCallerOf('queued-a');
+    let releaseWrite!: () => void;
+    let markStarted!: () => void;
+    const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    let first = true;
+    const writeFile = fs.promises.writeFile.bind(fs.promises);
+    const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (p, data, opts) => {
+      if (first && String(p).startsWith(file + '.')) {
+        first = false;
+        markStarted();
+        await gate;
+      }
+      return writeFile(p, data, opts);
+    });
+    try {
+      o.claim(T1, sA, 'https://one.test');
+      await started;
+      o.claim(T2, sA, 'https://two.test');
+      const queued = o.saveAsync();
+      releaseWrite();
+      await queued;
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(saved.tabs[T1]?.url).toBe('https://one.test');
+      expect(saved.tabs[T2]?.url).toBe('https://two.test');
+      expect(fs.readdirSync(path.dirname(file)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      releaseWrite();
+      spy.mockRestore();
+    }
   });
 });

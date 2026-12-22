@@ -1659,14 +1659,35 @@
   .cz-2fa-adv__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .cz-2fa-pop.vh-list__inner { display: flex; flex-direction: column; position: relative; }
-.cz-2fa-pop .cz-2fa-row { height: 50px; min-height: 50px; gap: 5px; }
-.cz-2fa-pop .cz-2fa-code-slot { min-width: 0; }
-.cz-2fa-pop .cz-2fa-code { font-size: var(--fs-md); }
+.cz-2fa-pop .cz-2fa-row { height: auto; min-height: var(--vh-row-h); gap: var(--sp-2); }
+.cz-2fa-pop .vh-service--tile { width: var(--ctl-lg); height: var(--ctl-lg); }
+.cz-2fa-pop .cz-2fa-tags {
+  flex-wrap: wrap; overflow-x: hidden; overflow-y: auto; max-height: 6em;
+  scrollbar-width: thin; mask-image: none; -webkit-mask-image: none;
+}
+.cz-2fa-pop .cz-2fa-row__sub { flex-wrap: wrap; font-size: var(--fs-xs); }
+.cz-2fa-pop :is(.cz-2fa-row__account, .cz-2fa-row__issuer, .cz-2fa-row__path, .cz-2fa-mail-link__text) {
+  max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; line-height: 1.45;
+}
+.cz-2fa-pop .cz-2fa-row__top { align-items: baseline; }
+.cz-2fa-pop .cz-2fa-row__dots { align-self: flex-start; margin-top: var(--sp-2); }
+.cz-2fa-pop .cz-2fa-row { padding-block: var(--sp-2); }
+.cz-2fa-pop .vh-row--otp {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center; row-gap: var(--sp-1); padding: var(--sp-3);
+}
+.cz-2fa-pop .vh-row--otp > .vh-service { align-self: start; }
+.cz-2fa-pop .vh-row--otp .cz-2fa-row__info { grid-column: 2 / -1; }
+.cz-2fa-pop .vh-row--otp > :is(.cz-2fa-code-slot, .cz-2fa-code, .vh-dim) { grid-column: 2; }
+.cz-2fa-pop .vh-row--otp .vh-mini--go { min-width: var(--ctl-lg); min-height: var(--ctl-lg); }
+.cz-2fa-pop .vh-row--otp .cz-2fa-mail-link { max-width: 100%; }
+.cz-2fa-pop .cz-2fa-row.is-sel { box-shadow: none; background: var(--vh-current); }
+.cz-2fa-pop .cz-2fa-row__info { gap: var(--sp-1); }
+.cz-2fa-pop .cz-2fa-code-slot { min-width: 0; justify-items: start; }
+.cz-2fa-pop .cz-2fa-code { white-space: nowrap; font-size: var(--fs-lg); }
 .vh-detail .cz-2fa-page { height: 100%; }
 .vh-detail .vh-otphero__main { width: 100%; margin-bottom: var(--sp-4); }
 .cz-2fa-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-
-.cz-2fa-detail-head .vh-tile { width: 40px; height: 40px; }
 
 .cz-2fa-detail {
   display: flex;
@@ -1687,8 +1708,9 @@
   gap: 6px;
   min-width: 0;
   max-width: 100%;
-  height: var(--ctl-md);
-  padding: 0 var(--sp-2);
+  min-height: var(--ctl-lg);
+  padding: var(--sp-1) var(--sp-2);
+  text-align: left;
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;
@@ -1701,7 +1723,7 @@
 .cz-2fa-detail__copy:focus-visible { outline: 2px solid var(--focus-fill, var(--accent)); outline-offset: -2px; }
 .cz-2fa-detail__copy > :last-child { flex: none; color: var(--text-3); }
 .cz-2fa-detail__label { flex: none; color: var(--text-3); }
-.cz-2fa-detail__value { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cz-2fa-detail__value { min-width: 0; overflow-wrap: anywhere; line-height: 1.5; }
 .cz-2fa-detail__value.is-secret { font-family: var(--font-mono); letter-spacing: .08em; }
 .cz-2fa-detail__meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); font-size: var(--fs-xs); color: var(--text-3); }
 .cz-2fa-detail__tag { display: inline-flex; align-items: center; gap: 5px; }
@@ -1709,10 +1731,10 @@
 .cz-2fa-detail__spacer { flex: 1 1 auto; }
 .cz-2fa-detail__danger { color: color-mix(in srgb, var(--danger) 75%, var(--text)); }
 @media (pointer: coarse) {
-  .cz-2fa-detail__copy { height: 32px; }
+  .cz-2fa-detail__copy, .cz-2fa-pop .vh-row--otp .vh-mini--go { min-height: 44px; }
+  .cz-2fa-pop .vh-row--otp .vh-mini--go { min-width: 44px; }
 }
 
-.cz-2fa-pop .cz-2fa-code-slot { width: 6em; }
 .cz-2fa-pop .cz-2fa-ring__num { text-align: center; min-width: 14px; }
 .cz-2fa-pop .cz-2fa-copied { color: color-mix(in srgb, var(--ok) 55%, var(--text)); }
 .vh .cz-2fa-ring.is-warn .cz-2fa-ring__num { color: color-mix(in srgb, var(--danger) 60%, var(--text)); }

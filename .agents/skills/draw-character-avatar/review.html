@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file: blob: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>角色头像复查</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#292925;background:#f6f5f1;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1100px,100% - 36px);margin:32px auto 46px}
+header,.row,.controls,.sizes,footer{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header,.row,.sizes,footer{justify-content:space-between}
+header{margin-bottom:18px}
+h1,h2,p,figure{margin:0}
+h1{font-size:25px;letter-spacing:.03em}
+h2{font-size:18px}
+p,small,figcaption,.hint{color:#64645e;font-size:13px}
+button,input,textarea{font:inherit;border:1px solid #d7d6d0;padding:8px 11px;border-radius:9px;background:#fff;color:inherit}
+input,textarea{min-width:0;width:100%}
+input[type=number]{width:74px;font-variant-numeric:tabular-nums}
+textarea{display:block;resize:vertical;min-height:66px;margin-top:6px}
+button{cursor:pointer;white-space:nowrap;min-height:42px;font-size:14px}
+.primary{background:#234f45;color:white;border-color:#234f45}
+button:hover{box-shadow:0 0 0 2px #93b2a9}
+:focus-visible{outline:3px solid #a44b28;outline-offset:2px}
+section{background:#fff;border:1px solid #e2e1d9;padding:20px;border-radius:16px;margin-bottom:16px}
+.gallery{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}
+figure{padding:10px 10px 4px;text-align:center;border-radius:10px;overflow:hidden;background:#f2f1ed}
+figure:first-child{background:repeating-conic-gradient(#f8f7f4 0 25%,#efeeea 0 50%) 0 0/20px 20px}
+figure img{display:block;object-fit:contain;width:100%;aspect-ratio:1;max-width:284px;margin:auto}
+.mirror img{transform:scaleX(-1)}
+.gray img{filter:grayscale(1) blur(3.2px)}
+figcaption{padding:6px 0 4px;font-weight:600}
+.sizes{margin:18px 0 12px}
+.samples{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+.theme{background:#f4f4f1;color:#252621;padding:15px;border-radius:10px;display:flex;align-items:center;gap:12px;min-width:0}
+.dark{background:#28292c;color:#f8f8f5}
+.theme img{object-fit:contain;flex-shrink:0}
+.theme div{flex:1;min-width:0}
+.theme small{display:block;color:inherit;opacity:.76}
+.theme span{font-size:12px}
+.theme b{font-weight:500}
+.score{color:#225749;font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
+#items{margin:14px 0}
+.criterion{display:grid;grid-template-columns:140px 86px 1fr;align-items:center;gap:8px;padding:9px 0;border-top:1px solid #eeede8}
+.criterion small{margin-left:6px}
+.criterion input{font-size:14px}
+.notice{margin:8px 0;color:#93351d}
+[hidden],.notice:empty{display:none}
+footer{margin-top:14px}
+#name{overflow-wrap:anywhere}
+#status{margin-top:4px}
+@media(max-width:760px){main{width:calc(100% - 24px);margin:18px auto}section{padding:13px}
+.gallery{gap:8px;grid-template-columns:1fr 1fr}
+figure:first-child{grid-column:span 2}
+.criterion{grid-template-columns:1fr auto}.criterion input:last-child{grid-column:1/-1}
+.samples{grid-template-columns:1fr;gap:8px}.theme{gap:8px;padding:12px}
+.controls{gap:8px}.sizes{gap:8px}h1{font-size:22px}input[type=number]{width:70px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div><h1>角色头像复查</h1><p id="name">示例稿 · Claude</p></div>
+ <div class="controls">
+  <button type="button" id="example">回到示例</button>
+  <button type="button" class="primary" id="choose">打开 SVG 或 PNG</button>
+  <input type="file" id="file" accept=".svg,.png,image/svg+xml,image/png" hidden>
+ </div>
+</header>
+<p class="notice" id="error" role="alert"></p>
+<section aria-label="视觉对照">
+ <div class="gallery">
+  <figure><img alt="原稿"><figcaption>原稿</figcaption></figure>
+  <figure class="mirror"><img alt="水平翻转"><figcaption>镜像 · 看头颈和视线</figcaption></figure>
+  <figure class="gray"><img alt="灰度模糊"><figcaption>灰度 · 看明暗重心</figcaption></figure>
+ </div>
+ <div class="sizes">
+  <h2>实际大小</h2>
+  <div class="controls">
+   <label>常规 <input type="number" min="12" max="80" id="normal" value="28"> px</label>
+   <label>紧凑 <input type="number" min="12" max="80" id="compact" value="22"> px</label>
+  </div>
+ </div>
+ <div class="samples">
+  <div class="theme"><img alt="浅色常规" data-size="normal"><div><b>会话标题</b><small>浅色背景</small></div><span>18:04</span><img alt="浅色紧凑" data-size="compact"></div>
+  <div class="theme dark"><img alt="深色常规" data-size="normal"><div><b>会话标题</b><small>深色背景</small></div><span>18:04</span><img alt="深色紧凑" data-size="compact"></div>
+ </div>
+ <label>第一印象<textarea id="first" placeholder="先写三个词，再写第一眼看到的部位，以及人物正在做什么。"></textarea></label>
+</section>
+<section aria-label="自评">
+ <div class="row"><h2>八项自评</h2><output class="score" aria-live="polite" id="score"></output></div>
+ <p>每项 0 到 10 分。填写观察依据，记录留到下轮的问题。无品牌时评价角色独有特征。</p>
+ <div id="items"></div>
+ <label>复查结论<textarea id="last" placeholder="最弱一项、具体调整、重新看图的结果和还未验证的内容。"></textarea></label>
+ <footer><p>仅在本地查看。换图或刷新会清空记录，先导出再换图。</p><button type="button" id="export" class="primary">导出复查记录</button></footer>
+ <p id="status" role="status"></p>
+</section>
+</main>
+<script>
+'use strict'
+const el = id => document.getElementById(id)
+const criteria = [
+ ['第一印象',15,'先看到哪里？气质符合意图吗？'],
+ ['眼神',15,'看向哪里？双眼是否聚焦？'],
+ ['表情',15,'遮住嘴，眼神和嘴角还一致吗？'],
+ ['脸型',10,'额头、耳根与下颌符合转向吗？'],
+ ['头颈姿态',10,'翻转后，头、颈与肩膀衔接自然吗？'],
+ ['发型',5,'发束有来处吗？轮廓一眼可辨吗？'],
+ ['品牌融合',15,'没有名称时能认出角色吗？标志会抢脸吗？'],
+ ['小尺寸',15,'明暗两底各能读出什么？丢了什么？']
+]
+const rows = criteria.map(([title,weight,hint],i)=>{
+ const row = document.createElement('div')
+ row.className='criterion'
+ const label=document.createElement('label')
+ label.htmlFor='point'+i
+ label.textContent=title
+ const percent=document.createElement('small')
+ percent.textContent=weight+'%'
+ label.append(percent)
+ const score=document.createElement('input')
+ Object.assign(score,{id:label.htmlFor,type:'number',min:'0',max:'10',step:'0.1',placeholder:'分值',required:true})
+ const memo=document.createElement('input')
+ memo.setAttribute('aria-label',title+'观察依据')
+ memo.placeholder=hint
+ row.append(label,score,memo)
+ el('items').append(row)
+ return {title,weight,score,memo}
+})
+let usedURL='', revision=0, loaded=false
+function update(){
+ const missing=rows.filter(item=>!item.score.validity.valid).length
+ const total=rows.reduce((sum,r)=>sum+Math.round(Number(r.score.value)*10)*r.weight,0)
+ const sizeOK=['normal','compact'].every(id=>el(id).value && el(id).validity.valid)
+ const observed=el('first').value.trim() && el('last').value.trim() && rows.every(r=>r.memo.value.trim())
+ let result
+ if(!loaded) result='等待图片'
+ else if(!sizeOK) result='尺寸须为 12 至 80 的整数'
+ else if(missing) result='待填写或检查 '+missing+' 项'
+ else result=(total/1000).toFixed(3).replace(/0$/,'')+' / 10'+(observed?'':' · 待补依据')
+ el('score').textContent=result
+ return result
+}
+function sizes(){
+ for(const img of document.querySelectorAll('[data-size]')){
+  const field=el(img.dataset.size)
+  if(field.value && field.validity.valid) img.width=img.height=Number(field.value)
+ }
+ update()
+}
+async function show(file){
+ const current=++revision
+ el('error').textContent=''
+ const url=file?URL.createObjectURL(file):'references/claude.svg'
+ const preview=new Image()
+ try{
+  // 后台标签页可能延迟 PNG 的 decode() 回调。图片正常加载即可切换。
+  await new Promise((resolve,reject)=>{
+   preview.onload=resolve
+   preview.onerror=reject
+   preview.src=url
+  })
+ }catch{
+  if(file) URL.revokeObjectURL(url)
+  if(current===revision) el('error').textContent='图片无法读取。请检查 SVG 或 PNG 文件，之前的记录已保留。'
+  return
+ }
+ if(current!==revision){
+  if(file) URL.revokeObjectURL(url)
+  return
+ }
+ for(const img of document.images) img.src=url
+ if(usedURL) URL.revokeObjectURL(usedURL)
+ usedURL=file?url:''
+ el('name').textContent=file?file.name:'示例稿 · Claude'
+ el('first').value=el('last').value=''
+ for(const item of rows) item.score.value=item.memo.value=''
+ el('status').textContent=''
+ loaded=true
+ sizes()
+}
+el('choose').onclick=()=>el('file').click()
+el('file').onchange=()=>{
+ const file=el('file').files[0]
+ el('file').value=''
+ if(file) show(file)
+}
+el('example').onclick=()=>show()
+el('items').oninput=el('last').oninput=el('first').oninput=update
+el('normal').oninput=el('compact').oninput=sizes
+function report(){
+ const lines=['角色头像复查',el('name').textContent,
+  '尺寸  '+el('normal').value+' px / '+el('compact').value+' px',
+  '第一印象  '+(el('first').value.trim()||'待填写'),'']
+ for(const r of rows) lines.push(r.title+'（'+r.weight+'%）  '+(r.score.validity.valid?r.score.value:'待核对')+'  '+(r.memo.value.trim()||'待补依据'))
+ lines.push('','加权自评  '+update(),'复查结论  '+(el('last').value.trim()||'待复查'),'仅为本次人工观察，不代表独立试认或用户确认。')
+ return lines.join('\n')
+}
+el('export').onclick=()=>{
+ if(!loaded) return
+ const url=URL.createObjectURL(new Blob([report()],{type:'text/plain;charset=utf-8'}))
+ const link=document.createElement('a')
+ link.href=url
+ link.download='avatar-review.txt'
+ document.body.append(link)
+ link.click()
+ link.remove()
+ setTimeout(()=>URL.revokeObjectURL(url),30000)
+ el('status').textContent='已请求下载 avatar-review.txt，未上传图片或记录。'
+}
+sizes()
+show()
+</script>
+</body>
+</html>

@@ -9,7 +9,7 @@ paths:
 
 ## 概要
 
-- 入口：`Speech` 门面（index.ts:159）统一朗读/识别；路由 `POST /api/tts`、`GET /api/tts/:id/:i`（http.ts:1255-1274，按魔数 RIFF 判 `audio/wav` 或 `audio/mpeg`，回退音频 `no-store`）、`/api/speech/settings|usage`，设置页为右栏「语音」`SpeechSection`（ContextPanel.tsx:639），用量弹窗 `SpeechUsagePanel`。
+- 入口：`Speech` 门面（index.ts:159）统一朗读/识别；路由 `POST /api/tts`、`GET /api/tts/:id/:i`（http.ts:1255-1274，按魔数 RIFF 判 `audio/wav` 或 `audio/mpeg`，回退音频 `no-store`）、`/api/speech/settings|usage`，设置页为右栏「语音」`SpeechSection`（ContextPanel.tsx:574），用量弹窗 `SpeechUsagePanel`。
 - 配置：`DEFAULT_SPEECH_SETTINGS`（protocol.ts:2384）含 provider/edgeEnabled/edgeVoice/voice3/voice/speed/hotwords/pronunciation/billing/monthlyCapYuan，经 workspaces.ts 持久化；密钥在 ~/.cosyee/speech/doubao.json（config.ts:40）。
 - Edge：`EdgeSpeech`（edge.ts:586）走微软 Edge「大声朗读」非官方免费 WSS 接口（`Sec-MS-GEC` v2 令牌 + 403 `Date` 头时钟偏差自动校正重试），固定输出 `audio-24khz-48kbitrate-mono-mp3`（MP3）；发音词典以文本替换生效；无需密钥、不计费、不计入豆包用量也不受豆包额度停用影响；全局串行排队（正式请求优先于预取），10 秒无进展（或总时长 30 秒）算超时并同段重试 1 次，连续 2 段失败后熔断 2 分钟并 `warnOnce` 提示。
 - 3.0：`Doubao3Speech`（doubao3.ts:257）走 /api/v3/text-to-speech/{voice}/streaming，model_id=doubao-seed-tts-3.0，仅带 X-Api-Key+X-Request-Id；解析 JSONL ready/audio/final，双向版为 `Doubao3BidiTtsClient`。

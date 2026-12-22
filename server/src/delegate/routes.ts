@@ -1,5 +1,5 @@
 // 委派路线：每个代理类型由哪个账号类型（group，唯一决定 backend）、用什么模型执行（SubagentConfig.delegate）。
-// 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派模式整体能不能生效。
+// 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派整体能不能生效。
 import {
   backendForGroup,
   type DelegateAccountGroup,
@@ -50,11 +50,20 @@ export interface RouteDeps {
   cachedModels?(backend: DelegateBackendId, accountId: string): DelegateModelList | null;
 }
 
-let defaultRouteDeps: RouteDeps | null = null;
+const defaultRoutes: { deps: RouteDeps }[] = [];
 
-/** 注册进程级默认路线依赖（server.ts 启动时注册；未显式传 deps 时 accountCandidates / modelForAccount 使用） */
-export function setDefaultRouteDeps(deps: RouteDeps | null): void {
-  defaultRouteDeps = deps;
+/** 未显式传 deps 时使用最近仍有效的注册。按注册而非对象身份撤销，null 清空所有旧注册。 */
+export function setDefaultRouteDeps(deps: RouteDeps | null): () => void {
+  if (!deps) {
+    defaultRoutes.length = 0;
+    return () => {};
+  }
+  const entry = { deps };
+  defaultRoutes.push(entry);
+  return () => {
+    const index = defaultRoutes.indexOf(entry);
+    if (index >= 0) defaultRoutes.splice(index, 1);
+  };
 }
 
 function checkQuota(ref: QuotaRouteRef, deps: RouteDeps): QuotaBlock | null {
@@ -82,7 +91,7 @@ export interface AccountCandidatesOptions {
  * - quota.ts 记录为额度用完（对给定 pool 或整账号）的账号挪到末尾（不剔除），组内保持原顺序。
  */
 export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCandidatesOptions): string[] {
-  const deps = opts?.deps ?? defaultRouteDeps;
+  const deps = opts?.deps ?? defaultRoutes.at(-1)?.deps;
   if (!deps) return [];
   const backendId = backendForGroup(group);
   const backend = deps.backendFor(backendId);
@@ -142,7 +151,7 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
  */
 export function modelForAccount(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
   if (!route.model) return null;
-  const d = deps ?? defaultRouteDeps;
+  const d = deps ?? defaultRoutes.at(-1)?.deps;
   if (!d) return route.model;
   const list = d.cachedModels
     ? d.cachedModels(route.backend, accountId)
@@ -175,7 +184,7 @@ export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: R
 
 /**
  * 类型自己的路线现在该不该走：先看后端 / 账号可用（routeAvailability），再看额度（全部候选账号都用完且没到重置时间就不走）。
- * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派模式整体的可用性不看额度
+ * 额度只用来决定「类型自己的路线 → 默认路线」：默认路线、账号列表、委派整体的可用性不看额度
  * （默认路线额度用完也没别的可退，照样跑、照样报错）。
  */
 function stepOwnAvailability(route: SubagentRoute | null | undefined, deps: RouteDeps): SubagentAvailability {
@@ -250,7 +259,7 @@ function stepAvailability(route: SubagentRoute | null | undefined, deps: RouteDe
   return { ok: false, reason: `${GROUP_LABEL[route.group] ?? LABEL[route.backend] ?? route.group} 没有已登录账号` };
 }
 
-/** 委派模式整体能否生效：看默认路线（类型自己的路线不可用时都要退回它） */
+/** 委派整体能否生效：看默认路线（类型自己的路线不可用时都要退回它） */
 export function delegateAvailability(cfg: SubagentConfig, deps: RouteDeps): SubagentAvailability {
   return routeAvailability(cfg.delegate.default, deps);
 }

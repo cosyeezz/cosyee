@@ -63,6 +63,7 @@ export function dshEffortOf(e: DelegateEffort, supported: readonly string[] = ['
     xhigh: ['max', 'high'],
     max: ['max', 'high'],
     ultra: ['max', 'high'],
+    persistent: ['max', 'high'],
   };
   return want[e].find((v) => supported.includes(v)) ?? supported[supported.length - 1] ?? 'high';
 }

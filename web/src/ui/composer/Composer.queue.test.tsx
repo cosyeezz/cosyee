@@ -155,6 +155,34 @@ describe('Composer 队列列表', () => {
     act(() => item.querySelector('button')!.click());
     expect(onQueueCancel).toHaveBeenCalledWith('qr');
   });
+
+  it.each(['next', 'later'] as const)('交接暂存（%s）和重启暂存按条显示去向，只允许普通消息立即发送', (mode) => {
+    const onQueueSendNow = vi.fn();
+    const onQueueCancel = vi.fn();
+    const m = mount({
+      running: true, onQueueSendNow, onQueueCancel,
+      queue: [
+        ...queue,
+        { id: 'qh', text: '留在原会话', mode, at: 3, held: 'handoff' },
+        { id: 'qr', text: '等重启', mode: 'later', at: 4, held: 'restart' },
+        { id: 'qc', text: '等压缩', mode: 'later', at: 5, held: 'compact' },
+      ],
+    });
+    const items = Array.from(m.host.querySelectorAll('.cz-queue__item'));
+    expect(items.map(item => item.querySelector('.cz-queue__tag')?.textContent)).toEqual([
+      '插话', '排队', '交接结束后发到原会话', '重启后发送', '压缩后发送',
+    ]);
+    expect(items[2].querySelector('.cz-queue__tag--handoff')).not.toBeNull();
+    const buttons = items.map(item => Array.from(item.querySelectorAll('button'), b => b.textContent));
+    expect(buttons).toEqual([
+      ['立即发送', '撤回编辑'], ['立即发送', '撤回编辑'], ['撤回编辑'], ['撤回编辑'], ['撤回编辑'],
+    ]);
+    act(() => items[2].querySelector('button')!.click());
+    expect(onQueueCancel).toHaveBeenCalledWith('qh');
+    expect(onQueueSendNow).not.toHaveBeenCalled();
+    act(() => items[1].querySelector('button')!.click());
+    expect(onQueueSendNow).toHaveBeenCalledWith('q2');
+  });
 });
 
 describe('Composer.restoreText', () => {

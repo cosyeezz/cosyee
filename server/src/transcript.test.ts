@@ -4,9 +4,12 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   DETAIL_TEXT_MAX,
+  EventNameIndex,
   LineSplitter,
+  dropImages,
   filterHistory,
   filterHistoryPage,
+  keepsImages,
   mergeScans,
   newScan,
   parseLine,
@@ -16,6 +19,7 @@ import {
   scanDetail,
   scanLines,
   splitLines,
+  stripEventImages,
 } from './transcript.js';
 
 const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
@@ -619,5 +623,92 @@ describe('DetailScan（会话详情统计）', () => {
       branch: null,
       contextTokens: null,
     });
+  });
+});
+
+describe('实时事件图片裁剪', () => {
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } };
+  const text = { type: 'text', text: 'hello' };
+  const toolResult = (toolUseId: string, content: unknown[]) => ({
+    type: 'tool_result',
+    tool_use_id: toolUseId,
+    content,
+  });
+  const userEvent = (blocks: unknown[]) => ({
+    type: 'user',
+    message: { role: 'user', content: blocks },
+  });
+  const assistantEvent = (id: string, name: string) => ({
+    type: 'assistant',
+    message: { role: 'assistant', content: [{ type: 'tool_use', id, name }] },
+  });
+
+  it('keepsImages 只保留 MCP 与未知工具', () => {
+    expect(keepsImages(undefined)).toBe(true);
+    expect(keepsImages('mcp__computer__screenshot')).toBe(true);
+    expect(keepsImages('Read')).toBe(false);
+  });
+
+  it('dropImages 按工具名省略非 MCP 图片，MCP / 未知工具原样保留', () => {
+    const mcp = toolResult('t1', [image]);
+    const read = toolResult('t2', [text, image]);
+    const unknown = toolResult('t3', [image]);
+    const names = (id: string) => ({ t1: 'mcp__x', t2: 'Read' })[id];
+    const content = [mcp, read, unknown];
+    const out = dropImages(content, names) as typeof content;
+    expect(out[0]).toBe(mcp);
+    expect(out[1]).toEqual({ ...read, content: [text, { type: 'image', omitted: true }] });
+    expect(out[2]).toBe(unknown);
+    const noImg = [toolResult('t2', [text])];
+    expect(dropImages(noImg, () => 'Read')).toBe(noImg);
+    expect(read.content[1]).toBe(image);
+  });
+
+  it('EventNameIndex 收集 assistant tool_use，支持覆盖、忽略无关事件并有容量上限', () => {
+    const idx = new EventNameIndex();
+    idx.observe(assistantEvent('tu1', 'Read'));
+    idx.observe({ type: 'user', message: { content: [{ type: 'tool_use', id: 'tu2', name: 'Read' }] } });
+    idx.observe({ type: 'assistant', message: { content: [{ type: 'tool_use', id: '', name: 'Read' }, { type: 'text', text: 'x' }] } });
+    expect(idx.get('tu1')).toBe('Read');
+    expect(idx.get('tu2')).toBeUndefined();
+    idx.observe(assistantEvent('tu1', 'mcp__x'));
+    expect(idx.get('tu1')).toBe('mcp__x');
+    for (let i = 0; i < 4096; i++) idx.observe(assistantEvent(`id-${i}`, 'Read'));
+    expect(idx.get('tu1')).toBeUndefined();
+    expect(idx.get('id-4095')).toBe('Read');
+    idx.clear();
+    expect(idx.get('id-4095')).toBeUndefined();
+  });
+
+  it('stripEventImages 省略非 MCP 工具结果图片，保留 MCP / 未知工具与用户顶层图片', () => {
+    const names = new Map([['t1', 'Read'], ['t2', 'mcp__computer__screenshot']]);
+    const readEv = userEvent([toolResult('t1', [text, image])]);
+    const readOut = stripEventImages(readEv, names) as typeof readEv;
+    expect(readOut).not.toBe(readEv);
+    expect(readOut.message.content[0]).toEqual({ type: 'tool_result', tool_use_id: 't1', content: [text, { type: 'image', omitted: true }] });
+    expect(readEv.message.content[0]).toEqual(toolResult('t1', [text, image]));
+
+    const mcpEv = userEvent([toolResult('t2', [image])]);
+    expect(stripEventImages(mcpEv, names)).toBe(mcpEv);
+    const unknownEv = userEvent([toolResult('t-missing', [image])]);
+    expect(stripEventImages(unknownEv, names)).toBe(unknownEv);
+    const topLevel = userEvent([image, text]);
+    expect(stripEventImages(topLevel, names)).toBe(topLevel);
+    const asst = assistantEvent('tu9', 'Read');
+    expect(stripEventImages(asst, names)).toBe(asst);
+    expect(stripEventImages(null, names)).toBeNull();
+  });
+
+  it('stripEventImages forceAll 省略全部 tool_result 图片，但仍保留用户顶层贴图', () => {
+    const names = new Map([['t1', 'Read'], ['t2', 'mcp__x']]);
+    const mcpEv = userEvent([toolResult('t2', [image])]);
+    const omitOut = stripEventImages(mcpEv, names, true) as typeof mcpEv;
+    expect(omitOut).not.toBe(mcpEv);
+    expect(omitOut.message.content[0]).toEqual({ type: 'tool_result', tool_use_id: 't2', content: [{ type: 'image', omitted: true }] });
+    expect(mcpEv.message.content[0]).toEqual(toolResult('t2', [image]));
+    const topLevel = userEvent([image]);
+    expect(stripEventImages(topLevel, names, true)).toBe(topLevel);
+    const noImg = userEvent([toolResult('t1', [text])]);
+    expect(stripEventImages(noImg, names, true)).toBe(noImg);
   });
 });

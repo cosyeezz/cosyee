@@ -1,0 +1,50 @@
+---
+paths:
+  - shared/src/accountSnapshot.ts
+  - shared/src/subagentAccountPatch.ts
+  - server/src/accounts/database.ts
+  - server/src/accounts/account-migration.ts
+  - server/src/accounts/account-state.ts
+  - server/src/accounts/account-snapshot.ts
+  - server/src/accounts/account-service.ts
+  - server/src/accounts/account-collector.ts
+  - server/src/accounts/account-observation.ts
+  - server/src/accounts/account-purge.ts
+  - server/src/accounts/subagent-accounts.ts
+  - server/src/accountSnapshotRoute.ts
+  - server/src/kiro/service-admin.ts
+  - web/src/core/accountStore.ts
+  - web/src/core/accountView.ts
+  - web/src/core/accounts.ts
+  - web/src/app/useSubagents.ts
+---
+
+## 概要
+
+- 账号以 `(family,id)` 定位。`claude / agy / codex / codebuddy / dsh / pi` 六族可重名，`default` 也要带族。订阅、普通 API、Kiro、CodeBuddy 主代理都在 Claude 族。`accounts.sqlite` 管登记、顺序、目录、指针、停用、隐藏、并发、看板、分组、映射、代次与观测。`StateStore` 按提交更新内存兼容字段，不再把这些字段写回 `state.json`。后者保留 `migrationId`、`accounts.sessions` 和其它业务状态。[离线回退](../../account-sqlite-rollback.md)要先停写、排空并干净关闭，再用同次封存的最新精简状态和已核验的库副本调用 `db.prepareRollback(current)`。首次备份即使与当前导出同为 v1、迁移 ID 相同，也不能代替当前库，否则可能带回已彻底清理的账号。
+- `AccountService` 启动从库建索引，`GET /api/accounts/snapshot` 只从内存生成展示快照，不查库、不读账号文件、不探测登录或额度。[订阅目录的配置冲突](api-accounts.md)由后台采集到该账号时异步核实，不在快照读取时扫描。提交后按变更键和受影响的关联项更新，包括重复胜者、组映射跟随者、生效默认和移除记录。运行态信号合并后只提交有变化的投影，不伪造登录或额度采样。七个委派后端的安装信息和版本用装配、组件变更及预热成功回调维护，投影不逐个调 `status()`。这不等于启动、[后台采集](quota.md)或实际执行不读文件、不起进程。
+- 展示只取白名单字段，不下发目录、凭据、完整地址、授权链接或原始异常。`login` 区分未知、未登录、失效、已登录，检查时间不等于成功登录时间。`active` 和委派默认看服务端生效标记，不从偏好或首行推算。展示不授权，实际启动、续接、发送还须复核目标及身份。重登、换身份、隐藏、停用或移除前发出的旧代结果不能写回。单纯停用再启用会换代，但不等于换人，不借此清掉有效历史或路由限额。
+
+### 增量和补读
+
+- 快照、单项刷新、展示分组、彻底清理和旧写接口的 `accountDelta=1` 模式只允许界面会话访问。WS `accounts.delta` 与 HTTP 变更回执共用提交帧。以操作开始时的版本为基线，一帧给 `delta`，多帧给 `delta: null` 和 `deltas`，最多取最近 128 个连续帧，可能夹有其它账号的提交。历史不够、断链或只能确认提交版本时给 `revision` 和 `delta: null`，不因缺增量重做写操作。投影更新或广播失败就清历史、从库重建。重建失败期间快照读报 503，服务仍开着时 5 秒后再试。
+- Web 先校验整链，再从本地版本接上。已收版本跳过，同一提交先到 WS 或先到 HTTP 都只应用一次。按集合校验增删键，软移除可同帧从 `rows` 删除、加入 `removed`。未变行复用。缺口、坏帧、旧接口无版本回执或 `proxy.state.accountRevision` 领先时合并补读。在途增量按新基线重放，仍落后最多再追读一次。服务端重建成功发的零基线空帧只提示补读，不能凭空推进数据。
+- `useAppAccountSnapshot` 在 bootstrap 成功后按主目录与授权周期订阅。断线重连补读，切目录、失权或重新授权先屏蔽旧视图，再清订阅、缓存和在途回执。旧请求的成功、错误或迟到的失权响应不能覆盖新身份。打开[管理面板](account-menu.md)、热切会话不逐族查登录、刷额度或预拉模型。
+
+### 展示和委派
+
+- `POST /api/accounts/display-group` 只改同族展示分组，不影响 [API 类型映射](model-map.md)或路由。委派按 `claude / api / kiro / kirocli / agy / codex / codebuddy / dsh / pi` 九组独立选默认。
+- 旧 `POST /api/accounts/subagent` 传 `id`，按可用目标的登记类型只写一组。订阅写 `claude`，普通 API 和 CodeBuddy 主代理写 `api`，Kiro 写 `kiro`，不改独立的 `kirocli`。未选增量时成功返回 200 和旧 `AccountList`，这三组的生效默认行标 `delegateDefault`，Kiro CLI 另看 `kiro.kirocliDelegateDefault`。`subagent.claude` 只表示订阅组的兼容默认值，不是本次设置的回显。无可用订阅时可能回落到其它可用账号。`accountDelta=1` 不改变选组规则。旧入口不接受 `group`，显式选组走 `POST /api/delegate-default-account`，目标类型不符仍拒绝。
+- 公开候选从可见行投影，排除停用、已退出和失效。Claude、Pi 和本机默认必须确认登录，其它族部分未知状态兼容旧 `null`。Kiro CLI 另看安装和本代原址核验。已核为非旧版且登录可选时，代理未就绪或凭据未知仍可能保留候选，不算确认可用。凭据明确缺失或停用则排除。
+- 公共候选及路线用独立的 `accountOptionsRevision`，不套用账号库 `revision`。`subagents.changed.accountPatch` 按组和账号增删、定位，必要时带路线。配置回执不能倒盖较新的候选。旧通知无补丁仍读完整委派状态，补丁断链或不合法时补读，重连丢旧基线再取全量，不拿旧连接序号拦新结果。公开投影只用已有模型信息，不代替真实委派选路和执行校验。启动未完成或停机时不回退到读取凭据的运行候选。停机期间本实例不再提供委派账号候选，并解除快照订阅，避免回调访问已关闭的账号库。默认委派路由和 Claude 账号解析按实例注销，旧实例退出不清除接班实例的注册。
+- 子代理设置和协作的本机 agent 名单共用当前生效的 Claude 账号目录。服务就绪后由进程内的 `activeClaudeDir()` 解析，本机默认或没有有效账号目录时回到本机基目录。公开候选、快照和增量帧都不带目录。发布候选补丁不扫描个人 agent 定义，显式查看或保存配置、读取正文等操作才按需读目标文件。
+
+## 踩坑
+
+- [普通移除](quota-panel.md)不是注销。保留目录、凭据、历史和会话绑定，非本机账号留墓碑，本机默认只按身份隐藏。`operation` 占用会阻止移除，后台 `collection` 不算运行任务。发出取消、换代或收到进程回复不等于释放目录，彻底清理要等两类占用都实际结束。没有强制移除通道。
+- 「已移除」中另行确认才发 `POST /api/accounts/purge`，只收 `family`、`id` 和 `confirm: 'purge'`。不可逆。只处理自有的非默认墓碑，逐步复核代次、占用、目录身份、受保护路径和外部归属。进程内互斥不能挡外部写方，须另行确保目录树和外部资源独占。共享、归属不明或无法排除引用就拒绝。CodeBuddy 主代理的墓碑也挡源清理，自有代理或导入副本只清本地，不注销源。外部确认、目录删除后才按墓碑代次提交，目录释放，同族 ID 永久保留。
+- Kiro 要核对私有配置与代理组、凭据、Key 的归属，根配置超过 4 MiB 在产生副作用前拒绝。配置留到最后删。删根目录失败等有限情形，仅在仍独占原墓碑和原空目录时尝试按内存原字节独占重建配置，不覆盖新文件。失败可能已删部分内容，先核对再手动确认重试。不能证明归属或无残留就停，不保证重试成功、跨文件崩溃原子性或恢复远端资源。
+
+## 关键变更
+
+- 账号变更按项发布，登录进度、额度、模型和委派候选各按自己的时机更新。排查旧值先对照账号键、代次、采样时间和对应版本线，不用一次全列表刷新掩盖缺口。

@@ -242,77 +242,248 @@ it('keeps a refreshed token when a previous request returns locked', async () =>
   expect(gate.locked).toBe(false);
 });
 
-it('内置浏览器可以切换到身份管理，登录态深链返回登录态', async () => {
-  const profile = { id: 'default', name: '默认身份', running: false, display: 'closed',
-    owner: 'ai', url: null, title: null, viewers: 0 } as const;
-  const create = vi.spyOn(api, 'browserCreateProfile').mockImplementation(async name => ({ ...profile, id: 'new-id', name }));
-  const rename = vi.spyOn(api, 'browserRenameProfile').mockImplementation(async (id, name) => ({ ...profile, id, name }));
-  vi.spyOn(api, 'browserStatus').mockResolvedValue({ profiles: [profile] } as Awaited<ReturnType<typeof api.browserStatus>>);
-  const show = (seq: number) => act(async () => root.render(
-    <VaultHub open mode="dock" onClose={vi.fn()} target={{ tab: 'sessions', seq, loginId: 'site' }}
-      renderTab={() => <div>登录态详情</div>} />));
-  await show(1);
-  expect(document.querySelector('.vh-tabs [data-state=on]')?.textContent).toBe('内置浏览器');
-  await act(async () => document.querySelector<HTMLButtonElement>('.vh-browser-nav button:last-child')!.click());
-  expect(document.querySelector('.vh-profiles')?.textContent).toContain('默认身份');
-  const submitName = async (button: string, name: string) => {
-    await act(async () => document.querySelector<HTMLButtonElement>(button)!.click());
-    const input = document.querySelector<HTMLInputElement>('.vh-profiles form input')!;
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, name);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await act(async () => document.querySelector<HTMLButtonElement>('.vh-profiles [type=submit]')!.click());
-  };
-  await submitName('.vh-profiles button', '工作');
-  expect(create).toHaveBeenCalledWith('工作');
-  const remove = vi.spyOn(api, 'browserDeleteProfile').mockResolvedValue({ ok: true });
-  expect(document.querySelector('[aria-label="删除默认身份"]')).toBeNull();
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除工作"]')!.click());
-  expect(remove).not.toHaveBeenCalled();
-  await act(async () => document.querySelector<HTMLButtonElement>('.vh-delete-profile button')!.click());
-  expect(remove).not.toHaveBeenCalled();
-  vi.mocked(api.browserStatus).mockResolvedValueOnce({
-    profiles: [profile, { ...profile, id: 'new-id', name: '工作二' }],
-  } as Awaited<ReturnType<typeof api.browserStatus>>);
-  await submitName('[aria-label="重命名工作"]', '工作二');
-  expect(rename).toHaveBeenCalledWith('new-id', '工作二');
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除工作二"]')!.click());
-  expect(document.querySelector('.vh-delete-profile')?.textContent).toContain('浏览器数据和本机映射，其他设备的绑定不变');
-  await act(async () => document.querySelector<HTMLButtonElement>('.vh-delete-profile button:last-child')!.click());
-  expect(remove).toHaveBeenCalledWith('new-id');
-  vi.mocked(api.browserStatus).mockResolvedValue({ profiles: [{ ...profile, running: true }] } as Awaited<ReturnType<typeof api.browserStatus>>);
-  const start = vi.spyOn(api, 'browserTabNew').mockResolvedValue({ targetId: 'test' });
-  await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('.vh-profiles button')).find(b => b.textContent === '启动')!.click());
-  expect(start).toHaveBeenCalledWith('default');
-  const stop = vi.spyOn(api, 'browserStopProfile').mockResolvedValue({ ok: true });
-  await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('.vh-profiles button')).find(b => b.textContent === '停止')!.click());
-  expect(stop).toHaveBeenCalledWith('default');
-  const search = document.querySelector<HTMLInputElement>('.vh-profiles input[type=search]')!;
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '不存在');
-    search.dispatchEvent(new Event('input', { bubbles: true }));
-  });
-  expect(document.querySelector('.vh-profiles')?.textContent).toContain('没有匹配的身份');
-  await show(2);
-  expect(document.querySelector('.vh-profiles')).toBeNull();
-  expect(document.body.textContent).toContain('登录态详情');
+const sampleProfile = { id: 'default', name: '默认身份', running: false, display: 'closed',
+  owner: 'ai', url: null, title: null, viewers: 0 } as const;
+const record = {
+  id: 'exact-row', account: 'demo', profile: 'default', siteId: 'example.org', status: 'out',
+  name: 'Example', url: 'https://example.org', logicalId: 'default', rowId: 'row', vaultItemId: 'v',
+  paused: true, revision: '1', ruleVersion: '3', ruleSource: 'builtin', reason: '未登录', conflict: false,
+} as const;
+
+function browserFixtures() {
+  vi.spyOn(api, 'browserStatus').mockResolvedValue({ profiles: [sampleProfile] } as Awaited<ReturnType<typeof api.browserStatus>>);
+  vi.spyOn(api, 'keepLoginList').mockResolvedValue({ items: [record] });
+  vi.spyOn(api, 'keepLoginGroups').mockResolvedValue({ groups: [] });
+  vi.spyOn(api, 'keepLoginMigration').mockResolvedValue({ report: null });
+}
+const showBrowser = (seq: number, loginId?: string) => act(async () => root.render(
+  <VaultHub open mode="dock" onClose={vi.fn()} target={{ tab: 'sessions', seq, loginId }} />));
+
+const click = (selector: string) => act(async () => {
+  const button = document.querySelector<HTMLButtonElement>(selector);
+  expect(button, selector).toBeTruthy();
+  button!.click();
+});
+const type = (selector: string, value: string) => act(() => {
+  const input = document.querySelector<HTMLInputElement>(selector)!;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
 });
 
-it('在独立身份页按账号行直接定位，返回身份列表后可重复定位', async () => {
-  const profile = { id: 'default', name: '默认身份', running: false, display: 'closed',
-    owner: 'ai', url: null, title: null, viewers: 0 } as const;
-  vi.spyOn(api, 'browserStatus').mockResolvedValue({ profiles: [profile] } as Awaited<ReturnType<typeof api.browserStatus>>);
-  vi.spyOn(api, 'keepLoginList').mockResolvedValue({ items: [
-    { id: 'exact-row', account: 'demo', profile: 'default', siteId: 'example.org', status: 'out' } as import('@cosyee/shared').KeepLoginItem,
-  ] });
-  await act(async () => root.render(<VaultHub open mode="dock" target={{ tab: 'sessions', seq: 9 }}
-    onClose={vi.fn()} renderTab={(_, ctx) => <div>{ctx.target?.tab === 'sessions' && ctx.target.loginId}</div>} />));
+async function manage(name: string) {
+  await act(async () => {
+    document.querySelector('.vh-profiles [aria-haspopup=menu]')!.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+  });
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[role=menuitem]')).find(n => n.textContent === name);
+  expect(item, name).toBeTruthy();
+  await act(async () => item!.click());
+}
+
+it('在同一个浏览器页管理身份，保护默认身份和删除确认，支持重新定位', async () => {
+  browserFixtures();
+  const create = vi.spyOn(api, 'browserCreateProfile').mockImplementation(async name => ({ ...sampleProfile, id: 'new-id', name }));
+  const rename = vi.spyOn(api, 'browserRenameProfile').mockImplementation(async (id, name) => ({ ...sampleProfile, id, name }));
+  await showBrowser(1, 'exact-row');
+  expect(document.querySelector('.vh-tabs [data-state=on]')?.textContent).toBe('内置浏览器');
+  await click('.vh-browser-nav button:last-child');
+  expect(document.querySelector('.vh-profiles')?.textContent).toContain('默认身份');
+  const start = vi.spyOn(api, 'browserTabNew').mockResolvedValue({ targetId: 'test' });
+  vi.mocked(api.browserStatus).mockResolvedValue({ profiles: [{ ...sampleProfile, running: true }] } as Awaited<ReturnType<typeof api.browserStatus>>);
+  await manage('启动');
+  expect(start).toHaveBeenCalledWith('default');
+  const stop = vi.spyOn(api, 'browserStopProfile').mockResolvedValue({ ok: true });
+  await manage('停止');
+  expect(stop).toHaveBeenCalledWith('default');
+  const submitName = async (name: string) => {
+    type('[aria-label="身份名称"]', name);
+    await click('[form=cz-profile-form]');
+  };
+  await click('[aria-label="新建身份"]');
+  await submitName('工作');
+  expect(create).toHaveBeenCalledWith('工作');
+  expect(document.querySelector('.vh-profiles h2')?.textContent).toBe('工作');
+  const remove = vi.spyOn(api, 'browserDeleteProfile').mockResolvedValue({ ok: true });
+  await manage('删除身份');
+  expect(remove).not.toHaveBeenCalled();
+  await click('.cz-login-dialog-scrim .ui-btn--ghost');
+  expect(remove).not.toHaveBeenCalled();
+  vi.mocked(api.browserStatus).mockResolvedValueOnce({
+    profiles: [sampleProfile, { ...sampleProfile, id: 'new-id', name: '工作二' }],
+  } as Awaited<ReturnType<typeof api.browserStatus>>);
+  await manage('重命名');
+  await submitName('工作二');
+  expect(rename).toHaveBeenCalledWith('new-id', '工作二');
+  await manage('删除身份');
+  expect(document.querySelector('#cz-profile-form')?.textContent).toContain('浏览器数据和本机映射，其他设备的绑定不变');
+  await click('[form=cz-profile-form]');
+  expect(remove).toHaveBeenCalledWith('new-id');
+  await click('[aria-label="搜索身份、网站或账号"]');
+  type('.cz-login-list input', '不存在');
+  expect(document.querySelector('.cz-login-list')?.textContent).toContain('没有匹配的身份');
+  await showBrowser(2, 'exact-row');
+  expect(document.querySelector('.vh-profiles')).toBeNull();
+  expect(document.querySelector('.cz-login-account')?.getAttribute('aria-label')).toBe('demo');
+});
+
+it('在身份页按账号行定位，逐级返回时保留选中和来源', async () => {
+  browserFixtures();
+  await showBrowser(9);
   for (let pass = 0; pass < 2; pass++) {
-    await act(async () => document.querySelector<HTMLButtonElement>('.vh-browser-nav button:last-child')!.click());
-    const row = Array.from(document.querySelectorAll<HTMLButtonElement>('.vh-profiles button')).find(b => b.textContent?.includes('demo'));
-    await act(async () => row!.click());
-    expect(document.body.textContent).toContain('exact-row');
+    await click('.vh-browser-nav button:last-child');
+    await click('.cz-profile-link');
+    expect(document.querySelector('.vh-login-row[aria-current]')?.getAttribute('data-login-id')).toBe('exact-row');
     expect(document.querySelector('.vh-profiles')).toBeNull();
+    expect(document.querySelector('.cz-login-back')?.textContent).toContain('默认身份');
+    await click('.cz-login-jump');
+    expect(document.querySelector('[data-origin]')?.getAttribute('data-login-id')).toBe('exact-row');
+    await click('.cz-login-back');
+    await click('.cz-login-back');
+    expect(document.querySelector('.vh-profiles h2')?.textContent).toBe('默认身份');
+    expect(document.querySelector('.cz-login-back')).toBeNull();
+    await click('.vh-browser-nav button:first-child');
   }
+});
+
+it('单条开关同步到身份视角，写入失败保持原值，不主动访问网站', async () => {
+  browserFixtures();
+  let items: import('@cosyee/shared').KeepLoginItem[] = [
+    record, { ...record, id: 'other', siteId: 'other.example', url: 'https://other.example' },
+  ];
+  vi.mocked(api.keepLoginList).mockImplementation(async () => ({ items }));
+  const check = vi.spyOn(api, 'keepLoginCheck');
+  const save = vi.spyOn(api, 'keepLoginUpsert').mockImplementation(async change => {
+    const next = { ...items.find(i => i.id === change.id)!, paused: !!change.paused };
+    items = items.map(i => i.id === change.id ? next : i);
+    return next;
+  });
+  await showBrowser(1);
+  await click('.cz-login-account [role=switch]');
+  expect(save).toHaveBeenCalledWith({ id: 'exact-row', paused: false });
+  await click('.cz-login-jump');
+  const states = () => Array.from(document.querySelectorAll('.cz-profile-site [role=switch]'), s => s.getAttribute('aria-checked'));
+  expect(states()).toEqual(['true', 'false']);
+  save.mockRejectedValueOnce(new Error('保存失败'));
+  await click('.cz-profile-site [role=switch]');
+  expect(states()).toEqual(['true', 'false']);
+  expect(document.querySelector('.cz-refresh [role=alert]')?.textContent).toBe('保存失败');
+  await click('.cz-profile-site [role=switch]');
+  expect(states()).toEqual(['false', 'false']);
+  await click('.cz-login-back');
+  expect(document.querySelector('.cz-login-account [role=switch]')?.getAttribute('aria-checked')).toBe('false');
+  expect(check).not.toHaveBeenCalled();
+});
+
+it('自动刷新提交中跨视角保持忙碌，失败时在当前视角恢复原值', async () => {
+  browserFixtures();
+  let reject!: (error: Error) => void;
+  const save = vi.spyOn(api, 'keepLoginUpsert').mockImplementationOnce(() =>
+    new Promise((_, fail) => { reject = fail; }));
+  await showBrowser(1);
+  await click('.cz-login-account [role=switch]');
+  await click('.cz-login-jump');
+  const control = () => document.querySelector<HTMLButtonElement>('.cz-profile-site [role=switch]')!;
+  expect(control().getAttribute('aria-checked')).toBe('true');
+  expect(control().disabled).toBe(true);
+  await click('.cz-profile-site [role=switch]');
+  expect(save).toHaveBeenCalledTimes(1);
+  await act(async () => reject(new Error('未能保存')));
+  expect(control().getAttribute('aria-checked')).toBe('false');
+  expect(control().disabled).toBe(false);
+  expect(document.querySelector('.cz-refresh [role=alert]')?.textContent).toBe('未能保存');
+});
+
+it('从身份添加网站会拦截重复绑定，取消不写入', async () => {
+  browserFixtures();
+  const save = vi.spyOn(api, 'keepLoginUpsert');
+  await showBrowser(1);
+  await click('.vh-browser-nav button:last-child');
+  await manage('添加网站');
+  type('[inputmode="url"]', 'https://example.org/another');
+  type('[placeholder="邮箱、手机号或用户名"]', 'another');
+  expect(document.querySelector('.cz-login-form [role=alert]')?.textContent).toContain('已绑定');
+  const submit = () => document.querySelector<HTMLButtonElement>('.ui-dialog .ui-btn--primary')!;
+  expect(submit().disabled).toBe(true);
+  type('[inputmode="url"]', 'https://git-scm.com/');
+  expect(submit().disabled).toBe(false);
+  await click('.ui-dialog__foot .ui-btn--ghost');
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('筛选及折叠时显露目标，回退恢复输入和展开项，空身份不保留返回来源', async () => {
+  browserFixtures();
+  vi.mocked(api.browserStatus).mockResolvedValue({
+    profiles: [sampleProfile, { ...sampleProfile, name: '备用 E', id: 'spare' }],
+  } as Awaited<ReturnType<typeof api.browserStatus>>);
+  await showBrowser(2);
+  await click('.vh-browser-nav button:last-child');
+  await click('[aria-label="搜索身份、网站或账号"]');
+  type('.cz-login-list input', '备用');
+  await click('.cz-lgroup__toggle');
+  await click('.vh-browser-nav button:first-child');
+  await click('.cz-login-fold');
+  await click('.cz-login-jump');
+  expect(document.querySelector('.vh-profile-row[aria-current]')?.getAttribute('data-profile-id')).toBe('default');
+  await click('.cz-login-back');
+  expect(document.querySelector('.cz-login-fold')?.getAttribute('aria-expanded')).toBe('true');
+  await click('.vh-browser-nav button:last-child');
+  expect(document.querySelector<HTMLInputElement>('.cz-login-list input')?.value).toBe('备用');
+  expect(document.querySelector('.cz-lgroup__toggle')?.getAttribute('aria-expanded')).toBe('false');
+  await click('[aria-label="搜索身份、网站或账号"]');
+  await click('.cz-lgroup__toggle');
+  await click('.vh-browser-nav button:first-child');
+  await click('.cz-login-jump');
+  await click('[data-profile-id=spare]');
+  expect(document.querySelector('.cz-login-empty')).toBeTruthy();
+  expect(document.querySelector('.cz-login-back')).toBeNull();
+});
+
+it('网站分组用按钮编辑，取消和重复名均不写入，保存不改账号绑定', async () => {
+  browserFixtures();
+  const write = vi.spyOn(api, 'keepLoginSaveGroups').mockImplementation(async groups => ({ groups }));
+  const bind = vi.spyOn(api, 'keepLoginUpsert');
+  await showBrowser(1);
+  await click('[aria-label="新建分组"]');
+  type('[aria-label="新分组名称"]', '草稿');
+  await click('[aria-label="取消编辑分组"]');
+  await click('[aria-label="新建分组"]');
+  type('[aria-label="新分组名称"]', '其他');
+  await click('[aria-label="保存分组"]');
+  expect(document.querySelector('.cz-lgroup__err')?.textContent).toContain('重复');
+  expect(write).not.toHaveBeenCalled();
+  type('[aria-label="新分组名称"]', '工具');
+  await click('[aria-label="保存分组"]');
+  expect(write).toHaveBeenCalledWith([{ id: expect.any(String), name: '工具', sites: [] }]);
+  expect(document.querySelector('[aria-label="重命名分组 工具"]')).toBeTruthy();
+  expect(bind).not.toHaveBeenCalled();
+});
+
+it('规则弹窗显示身份名称，不显示内部标识，打开时只读取历史', async () => {
+  browserFixtures();
+  const action = vi.spyOn(api, 'keepLoginAction').mockResolvedValue({ versions: [] });
+  await showBrowser(1);
+  await click('.cz-login-fold:not([aria-expanded])');
+  expect(document.querySelector('.cz-login-form strong')?.textContent).toBe('example.org · 默认身份');
+  expect(action).toHaveBeenCalledTimes(1);
+  expect(action).toHaveBeenCalledWith('exact-row', 'ruleHistory', undefined);
+});
+
+it('默认身份不提供删除命令，取消手动登录不检查、不写入、不打开网站', async () => {
+  browserFixtures();
+  const save = vi.spyOn(api, 'keepLoginUpsert');
+  const action = vi.spyOn(api, 'keepLoginAction');
+  const check = vi.spyOn(api, 'keepLoginCheck');
+  await showBrowser(1);
+  await click('.cz-login-actions .ui-btn--primary');
+  await click('.cz-login-dialog-scrim .ui-btn--ghost');
+  expect(action).not.toHaveBeenCalled();
+  expect(save).not.toHaveBeenCalled();
+  expect(check).not.toHaveBeenCalled();
+  await click('.vh-browser-nav button:last-child');
+  await act(async () => {
+    document.querySelector('.vh-profiles [aria-haspopup=menu]')!.dispatchEvent(
+      new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+  });
+  expect(document.querySelector('[role=menu]')?.textContent).toContain('重命名');
+  expect(document.querySelector('[role=menu]')?.textContent).not.toContain('删除身份');
 });

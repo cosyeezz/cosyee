@@ -2,10 +2,10 @@
 // 按「可执行文件 + 账号 + 工作区」分桶，每进程多线程（thread）并发 + 弹性扩容，绝不跨账号或跨 cwd 复用；
 // 用「首次输出看门狗 + 空闲看门狗 + 崩溃重试一次」兜底。线路层是 jsonRpc.ts，事件翻译是 codexEvents.ts。
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
-import { type ChildProcess, spawn as nodeSpawn } from 'node:child_process';
+import { type ChildProcess, spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { scheduler } from '../scheduler/index.js';
-import { EMPTY_DELEGATE_TUNING, contextWindowOf, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
+import { DELEGATE_EFFORTS, EMPTY_DELEGATE_TUNING, contextWindowOf, isDelegateEffort, tunedDenyList, type DelegateModelList, type DelegateTuning, type SubagentAvailability } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV, browserCallerOf, newProcessCaller, releaseBrowserCallerId } from '../browser/caller.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from '../accounts/codex-env.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -37,6 +37,7 @@ import {
   type TokenUsageBreakdown,
   isProtocolIncompatible,
   parseAccount,
+  parseCodexVersion,
   parseModelPage,
   parseRateLimitsResponse,
   parseThreadOpen,
@@ -55,6 +56,7 @@ import { CodexUsageAdapter } from './usage/codexUsage.js';
 
 export interface CodexAccountRef {
   id: string;
+  generation?: number;
   /** CODEX_HOME 目录；null = 沿用宿主环境（委派账号都带独立目录，含默认账号） */
   dir: string | null;
   label?: string;
@@ -111,10 +113,15 @@ export interface CodexCompactOptions extends BackendCompactOptions {
 }
 
 export interface CodexPoolOptions {
+  captureAccount?(id: string): () => boolean;
+  /** 当前可执行账号的代次。注入后读不到有效代次即拒绝。 */
+  executionGeneration?(id: string): number | undefined;
   textOnly?: boolean;
   spawn?: typeof nodeSpawn;
   kill?: (pid: number) => void;
   now?: () => number;
+  /** 版本探测（测试注入）；缺省按 execPath 缓存调用 `--version` */
+  versionOf?: (execPath: string) => string | null;
   /** 当前活跃账号 id（hold 语义：切账号后只保活新账号的桶） */
   activeAccountId?: () => string;
   /** 需要保活的 codex 账号 id（委派路线里用到的）；传了就代替 activeAccountId 判断 hold */
@@ -162,6 +169,7 @@ interface Lease {
 }
 
 interface Waiter {
+  account: CodexAccountRef;
   sessionId?: string;
   signal: AbortSignal;
   resolve: (lease: Lease) => void;
@@ -181,6 +189,8 @@ export interface Ctx {
   backend?: 'codex';
   onServerRequest?: (method: string, params: unknown) => unknown | Promise<unknown>;
   extraArgs?: string[];
+  /** 当前 Codex 版本（用于按版本裁剪原生子代理禁用参数）；null/缺省按不放开原生子代理处理 */
+  version?: string | null;
   skipDelegateArgs?: boolean;
   textOnly: boolean;
   spawn: typeof nodeSpawn;
@@ -189,6 +199,7 @@ export interface Ctx {
   now: () => number;
   requestTimeoutMs: number;
   baseEnv: NodeJS.ProcessEnv;
+  onUnavailable?: () => void;
   onGone: (p: CodexProc) => void;
   onRateLimits?: (accountId: string, raw: unknown) => void;
 }
@@ -314,8 +325,13 @@ function threadConfigParam(
  * - computer_use：操作用户桌面；委派是免审批 + 完全访问，不能让它接管键鼠。
  * - 下级代理：委派本身就是子代理，再派下级的话工具步骤全在下级线程里，界面看不到、额度和时长也不可控。
  *   v1（features.multi_agent）关开关即可；v2 由模型目录的 multi_agent_version 强制开启，features.multi_agent_v2=false 关不掉，
- *   只能把每个会话的线程上限压到 1（只剩根线程），spawn_agent 会直接返回 "agent thread limit reached"。
- *   用户配置里 multi_agent_v2 写成布尔或表都能被这条覆盖（离线假模型实测）。
+ *   同时用 agents.enabled=false 关闭原生多代理工具、features.multi_agent_v2.disable_native_tools=true 隐藏 v2 工具，
+ *   并把每个会话的线程上限压到 1（只剩根线程），spawn_agent 会直接返回 "agent thread limit reached"。
+ *   0.179.0 离线 prompt-input 实测 v1/v2 模型均不再出现 spawn_agent 等原生工具；用户配置里 multi_agent_v2
+ *   写成布尔或表都能被这条覆盖（离线假模型实测）。旧版必须按版本分层（见 codexNativeSubagentArgs）：
+ *   0.144.x 把 agents.enabled=false 解析成角色表项（AgentRoleToml）导致启动失败，且无法隐藏原生子代理工具，
+ *   因此最低支持版本提升到 0.145.0（创建会话前直接拒绝并提示升级）；0.145.0–0.162.x 支持 agents.enabled=false，
+ *   但不支持 disable_native_tools；disable_native_tools 从 0.163.0 起支持（离线旧版实测 + 源码标签核对）。
  * - 其余是委派用不上、只会撑大首请求的内容：整块 skill 清单与自带 skill（委派只用主代理传入的），
  *   以及目标、休眠、插件、应用、工具推荐、生图、浏览器这些功能的工具。
  * - 向用户提问：request_user_input / request_user_input_async 由 tools.experimental_request_user_input.enabled（默认开）控制，
@@ -337,21 +353,50 @@ export const CODEX_DELEGATE_DISABLED_FEATURES = [
   'browser_use',
 ] as const;
 
+export const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
+
+/** 旧版 Codex 的明确升级提示（主会话与委派创建进程前共用）。 */
+export function codexVersionTooOldMessage(version: string): string {
+  return `Codex CLI 版本过低（${version}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`;
+}
+
+/**
+ * 原生子代理禁用参数，按版本分层：
+ * - 所有支持的版本（>= 0.145.0）：关闭 multi_agent_v2 特性 + 线程上限压到 1 + agents.enabled=false；
+ * - >= 0.163.0：再加 features.multi_agent_v2.disable_native_tools=true（0.145.0–0.162.x 无此字段会报错）。
+ * 省略 version 或版本未知（null）都按当前全量参数启动：不默许未知版本时放开原生子代理；
+ * 探测到旧版时才按旧版支持的子集裁剪。
+ */
+export function codexNativeSubagentArgs(version?: string | null): string[] {
+  const args = [
+    '-c', 'features.multi_agent_v2=false',
+    '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+    '-c', 'agents.enabled=false',
+  ];
+  const v = version ?? CODEX_DISABLE_NATIVE_TOOLS_MIN;
+  if (!versionLess(v, CODEX_DISABLE_NATIVE_TOOLS_MIN)) {
+    args.push('-c', 'features.multi_agent_v2.disable_native_tools=true');
+  }
+  return args;
+}
+
 /** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、提问工具这些固定参数不受覆盖影响 */
-export function codexDelegateFeatureArgs(tuning: DelegateTuning = EMPTY_DELEGATE_TUNING): string[] {
+export function codexDelegateFeatureArgs(
+  tuning: DelegateTuning = EMPTY_DELEGATE_TUNING,
+  version?: string | null,
+): string[] {
   const args: string[] = [];
   for (const f of tunedDenyList(CODEX_DELEGATE_DISABLED_FEATURES, 'codex', tuning)) {
     if (/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/.test(f)) args.push('-c', `features.${f}=false`);
   }
   args.push(
     '-c',
-    'features.multi_agent_v2.max_concurrent_threads_per_session=1',
-    '-c',
     'skills.include_instructions=false',
     '-c',
     'skills.bundled.enabled=false',
     '-c',
     'tools.experimental_request_user_input.enabled=false',
+    ...codexNativeSubagentArgs(version),
   );
   return args;
 }
@@ -380,6 +425,11 @@ export class CodexProc {
   private readonly goneWaiters = new Set<(e: Error) => void>();
   private deathError: Error | null = null;
   private exited = false;
+  private ended = false;
+  private closed = false;
+  private resolveClosed!: () => void;
+  private readonly closedPromise = new Promise<void>(resolve => { this.resolveClosed = resolve; });
+  private readonly closeWaiters = new Set<(e: Error) => void>();
   readonly notLoggedInMsg: string;
   private conn!: JsonRpcConnection;
   private proc!: ChildProcess;
@@ -392,6 +442,7 @@ export class CodexProc {
     readonly account: CodexAccountRef,
     readonly generation: number,
     private readonly ctx: Ctx,
+    readonly accountCurrent: () => boolean = () => true,
   ) {
     this.notLoggedInMsg = codexNotLoggedInMessage(account);
     this.lastActivity = ctx.now();
@@ -410,8 +461,9 @@ export class CodexProc {
           ...Object.entries(TEXT_ONLY_CONFIG).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
           ...(isWin ? ['-c', 'windows.sandbox="unelevated"'] : []),
         ]
-      : [...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller)];
-    const args = [...codexAccountArgs(account.dir), ...featureArgs, ...(ctx.extraArgs ?? [])];
+      : [...codexDelegateFeatureArgs(getDelegateTuning(), ctx.version), ...codexBrowserCallerArgs(this.browserCaller)];
+    // 额外参数放在固定功能参数之前，确保原生子代理禁用等固定项不会被覆盖
+    const args = [...codexAccountArgs(account.dir), ...(ctx.extraArgs ?? []), ...featureArgs];
     this.connect(info.execPath, cwd, args);
     this.ready = this.initialize()
       .then(async () => {
@@ -461,18 +513,19 @@ export class CodexProc {
   }
 
   private async closeBootstrapProcess(): Promise<void> {
+    if (this.dead) throw this.deathError;
     this.restarting = true;
     const proc = this.proc;
     await new Promise<void>((resolve) => {
       proc.once('close', resolve);
       proc.stdin?.end();
-      if (proc.pid) this.ctx.kill(proc.pid);
+      if (this.pid) this.ctx.kill(this.pid);
     });
     this.restarting = false;
-    this.exited = false;
   }
 
   private connect(execPath: string, cwd: string, args: string[]): void {
+    if (!this.accountCurrent()) throw new Error('账号已失效');
     const { ctx, account } = this;
     const cliArgs = [...args, 'app-server', '--listen', 'stdio://'];
     const spec = ctx.skipDelegateArgs && /\.[cm]?js$/i.test(execPath)
@@ -491,6 +544,8 @@ export class CodexProc {
       throw new Error(`无法启动委派进程: ${errMsg(e)}`);
     }
     const proc = this.proc;
+    this.exited = false;
+    this.ended = false;
     if (proc.pid) recordChild(proc.pid, 'codex', formatSpawnCmd(spec.command, spec.args), ctx.backend && delegateMeta(ctx.backend));
     this.conn = new JsonRpcConnection({
       write: (line) => {
@@ -510,19 +565,38 @@ export class CodexProc {
     proc.stdout?.on('end', () => this.conn.end());
     proc.stderr?.on('data', (d: Buffer | string) => this.conn.feedStderr(d));
     proc.stdin?.on('error', () => { /* 进程已退出的 EPIPE，由 close 处理 */ });
-    proc.on('error', (err) => {
-      this.exited = true;
-      this.shutdown(new Error(`无法启动委派进程: ${err.message}`), { unexpected: true });
+    let spawned = proc.pid !== undefined;
+    proc.once('spawn', () => { spawned = true; });
+    // exit 后 PID 可复用，管道则可能尚未 close。
+    proc.once('exit', () => { if (this.proc === proc) this.ended = true; });
+    proc.on('error', () => {
+      if (this.proc !== proc || this.exited) return;
+      // 仅在从未启动且没有 PID 时无需等 close；已启动的进程仍持有目录。
+      if (!spawned && proc.pid === undefined) this.exited = true;
+      this.shutdown(new Error(this.exited ? '无法启动委派进程' : '委派进程异常'), { unexpected: true });
+      this.finishClose();
     });
-    proc.on('close', (code) => {
+    proc.once('close', (code) => {
+      if (this.proc !== proc) return;
       this.exited = true;
       const tail = this.conn.stderrTail;
       if (!this.restarting) this.shutdown(new Error(`委派进程退出（退出码 ${code}）${tail ? `\n${tail}` : ''}`), { unexpected: true });
+      this.finishClose();
     });
   }
 
   /** 进程没了时回调一次（已经没了就立即回调）；返回注销函数 */
   onGone(cb: (e: Error) => void): () => void {
+    if (this.closed) {
+      cb(this.deathError!);
+      return () => {};
+    }
+    this.closeWaiters.add(cb);
+    return () => this.closeWaiters.delete(cb);
+  }
+
+  /** 请求失败立即通知，不能据此释放工作目录。 */
+  onUnavailable(cb: (e: Error) => void): () => void {
     if (this.goneErr) {
       cb(this.goneErr);
       return () => {};
@@ -533,12 +607,34 @@ export class CodexProc {
 
   /** shutdown 先注销请求，Windows 要等子进程真正关闭才会释放 cwd。 */
   whenClosed(): Promise<void> {
-    if (this.exited) return Promise.resolve();
-    return new Promise(resolve => this.proc.once('close', () => resolve()));
+    return this.closedPromise;
+  }
+
+  private finishClose(): void {
+    if (!this.dead || !this.exited || this.closed) return;
+    this.closed = true;
+    this.resolveClosed();
+    this.ctx.onGone(this);
+    for (const cb of this.closeWaiters) {
+      try { cb(this.deathError!); } catch { /* 互不影响 */ }
+    }
+    this.closeWaiters.clear();
+  }
+
+  /** 失效进程不再接单。等选取结束后再关空闲进程，避免同步 close 重入排队。 */
+  checkAccount(): boolean {
+    if (this.accountCurrent()) return true;
+    if (!this.dead && !this.draining) {
+      this.draining = true;
+      queueMicrotask(() => {
+        if (!this.dead && !this.busy && this.slots === 0) this.shutdown(new Error('账号已失效'));
+      });
+    }
+    return false;
   }
 
   get pid(): number | undefined {
-    return this.proc.pid;
+    return this.ended || this.exited ? undefined : this.proc.pid;
   }
 
   get busy(): boolean {
@@ -558,6 +654,9 @@ export class CodexProc {
 
   request<T = any>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     if (this.dead) return Promise.reject(this.deathError ?? new Error('委派进程已退出'));
+    if (method !== 'turn/interrupt' && method !== 'thread/unsubscribe' && !this.checkAccount()) {
+      return Promise.reject(new Error('账号已失效'));
+    }
     return this.conn.request<T>(method, params, timeoutMs === undefined ? {} : { timeoutMs });
   }
 
@@ -568,7 +667,7 @@ export class CodexProc {
   private onNotification(method: string, params: unknown): void {
     if (method === N.rateLimitsUpdated) {
       try {
-        this.ctx.onRateLimits?.(this.account.id, params);
+        if (!this.dead && this.checkAccount()) this.ctx.onRateLimits?.(this.account.id, params);
       } catch { /* 回调异常不影响进程 */ }
       return;
     }
@@ -639,13 +738,13 @@ export class CodexProc {
     }
   }
 
-  /** 结束进程：所有 pending 以 err 失败，通知池移除 */
+  /** 立即让所有 pending 失败；等 close 后由 finishClose 通知池移除。 */
   shutdown(err: Error, opts: { sync?: boolean; unexpected?: boolean } = {}): void {
     if (this.dead) return;
     this.dead = true;
     this.unexpectedExit = !!opts.unexpected;
     this.deathError = err;
-    this.ctx.onGone(this);
+    this.ctx.onUnavailable?.();
     releaseBrowserCallerId(this.browserCaller);
     this.conn.failAll(err);
     this.goneErr = err;
@@ -656,9 +755,10 @@ export class CodexProc {
       } catch { /* ignore */ }
     }
     this.goneWaiters.clear();
-    if (!this.exited && this.proc.pid) {
+    this.finishClose();
+    if (this.pid) {
       try {
-        (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.proc.pid);
+        (opts.sync ? this.ctx.killSync : this.ctx.kill)(this.pid);
       } catch { /* ignore */ }
     }
   }
@@ -692,8 +792,11 @@ export class CodexPool {
   private readonly spawn: typeof nodeSpawn;
   private readonly kill: (pid: number) => void;
   private readonly now: () => number;
+  private readonly versionOf: (execPath: string) => string | null;
   private readonly activeAccountId: () => string;
   private readonly heldAccountIds?: () => readonly string[];
+  private readonly captureAccount?: CodexPoolOptions['captureAccount'];
+  private readonly executionGeneration?: CodexPoolOptions['executionGeneration'];
   private readonly onRateLimits?: (accountId: string, raw: unknown) => void;
   private readonly sessionIdleMs: number;
   private readonly processIdleMs: number;
@@ -712,16 +815,23 @@ export class CodexPool {
   private readonly textOnly: boolean;
   /** (execPath + accountId) → 模型列表缓存（账号级，与工作区无关） */
   private readonly modelCache = new Map<string, DelegateModelList>();
+  private readonly modelCurrent = new Map<string, () => boolean>();
   /** (execPath + accountId) → 模型 id → 支持的强度（用于把不支持的强度落到默认） */
   private readonly effortCache = new Map<string, Map<string, { efforts: string[]; def: string | null }>>();
+  /** 同一账号并发刷新模型表时的请求代次：旧请求不能覆盖新缓存 */
+  private modelRequestSeq = 0;
+  private readonly modelLatestRequest = new Map<string, number>();
   private generation = 0;
   /** 运行期发现协议不兼容（-32601 / 子命令不认识）时的原因；null = 正常 */
   private incompatible: string | null = null;
 
   constructor(opts: CodexPoolOptions = {}) {
+    this.captureAccount = opts.captureAccount;
+    this.executionGeneration = opts.executionGeneration;
     this.spawn = opts.spawn ?? nodeSpawn;
     this.kill = opts.kill ?? killTree;
     this.now = opts.now ?? Date.now;
+    this.versionOf = opts.versionOf ?? cachedVersionForPath;
     this.activeAccountId = opts.activeAccountId ?? (() => DEFAULT_ID);
     this.heldAccountIds = opts.heldAccountIds;
     this.onRateLimits = opts.onRateLimits;
@@ -799,30 +909,71 @@ export class CodexPool {
     if (!anyProcs) this.stopTimer();
   }
 
+  private matchesTarget(proc: CodexProc, account: CodexAccountRef): boolean {
+    return !this.executionGeneration || (proc.account.id === account.id &&
+      proc.account.generation === account.generation && proc.account.dir === account.dir);
+  }
+
+  /** 首次选择时复制目标，等待和重试只能复核，不能重新认领同名账号。 */
+  private pinAccount(account: CodexAccountRef): CodexAccountRef {
+    if (!this.executionGeneration) return account;
+    let generation: number | undefined;
+    try { generation = this.executionGeneration(account.id); } catch { throw new Error('账号已失效'); }
+    if (!generation || !Number.isSafeInteger(generation) || generation < 1 ||
+        (account.generation !== undefined && generation !== account.generation)) throw new Error('账号已失效');
+    return { ...account, generation };
+  }
+
+  private capture(account: CodexAccountRef): () => boolean {
+    const { id } = account;
+    if (!this.captureAccount && !this.executionGeneration) return () => true;
+    let check: (() => boolean) | undefined;
+    try { check = this.captureAccount?.(id); } catch { throw new Error('账号已失效'); }
+    // 一次失配即永久作废，避免旧进程或缓存随重新登录恢复有效。
+    let valid = true;
+    const current = () => {
+      if (valid) {
+        try {
+          valid = (!this.executionGeneration || this.executionGeneration(id) === account.generation) &&
+            (!this.captureAccount || check?.() === true);
+        } catch { valid = false; }
+      }
+      return valid;
+    };
+    if (!current()) throw new Error('账号已失效');
+    return current;
+  }
+
   private spawnProc(key: string, bucket: CwdPool, execPath: string, cwd: string, account: CodexAccountRef): CodexProc {
+    const version = this.versionOf(execPath);
+    if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error(codexVersionTooOldMessage(version));
+    let current: () => boolean;
+    try { current = this.capture(account); }
+    catch (e) { this.maybeCleanBucket(key); throw e; }
     const p = new CodexProc(key, { execPath }, cwd, account, this.generation, {
       backend: 'codex',
       spawn: this.spawn,
       kill: this.kill,
       killSync: this.kill === killTree ? killTreeSync : this.kill,
       now: this.now,
+      version,
       requestTimeoutMs: this.requestTimeoutMs,
       baseEnv: this.baseEnv,
       textOnly: this.textOnly,
       onRateLimits: this.onRateLimits,
+      onUnavailable: () => this.drainWaiters(key, execPath, cwd),
       onGone: (gone) => {
         const idx = bucket.procs.indexOf(gone);
         if (idx >= 0) bucket.procs.splice(idx, 1);
-        this.drainWaiters(key, execPath, cwd, account);
         this.maybeCleanBucket(key);
       },
-    });
+    }, current);
     bucket.procs.push(p);
     this.startTimer();
     return p;
   }
 
-  private makeLease(proc: CodexProc, key: string, execPath: string, cwd: string, account: CodexAccountRef): Lease {
+  private makeLease(proc: CodexProc, key: string, execPath: string, cwd: string): Lease {
     let released = false;
     return {
       proc,
@@ -830,10 +981,10 @@ export class CodexPool {
         if (released) return;
         released = true;
         proc.slots = Math.max(0, proc.slots - 1);
-        if ((proc.draining || proc.generation !== this.generation) && proc.slots === 0 && !proc.dead) {
+        if ((proc.draining || proc.generation !== this.generation || !proc.checkAccount()) && proc.slots === 0 && !proc.dead) {
           proc.shutdown(new Error('委派进程排空完成，已终止'));
         } else {
-          this.drainWaiters(key, execPath, cwd, account);
+          this.drainWaiters(key, execPath, cwd);
         }
       },
     };
@@ -846,6 +997,12 @@ export class CodexPool {
 
   /** 尝试同步占一个并发槽位；没有空位且已达进程上限返回 null */
   private tryAcquire(key: string, bucket: CwdPool, execPath: string, cwd: string, account: CodexAccountRef, sessionId?: string): Lease | null {
+    this.pinAccount(account);
+    for (const p of bucket.procs) {
+      if (!p.dead && !p.draining && p.checkAccount() && !this.matchesTarget(p, account)) {
+        throw new Error('账号已失效');
+      }
+    }
     const retired = (p: CodexProc) => p.draining || p.generation !== this.generation;
     let owner: CodexProc | undefined;
     if (sessionId) {
@@ -854,8 +1011,9 @@ export class CodexPool {
         if (owner.threads.get(sessionId)!.busy) throw new BackendError('该 conversation_id 正在执行中', sessionId, account.id);
         if (!retired(owner) && owner.slots < this.maxPromptsPerProc) {
           owner.slots++;
-          return this.makeLease(owner, key, execPath, cwd, account);
+          return this.makeLease(owner, key, execPath, cwd);
         }
+        if (!owner.accountCurrent()) owner = undefined;
       }
     }
 
@@ -867,7 +1025,7 @@ export class CodexPool {
     if (best) {
       if (owner && owner !== best && sessionId) this.closeThreadQuietly(owner, sessionId);
       best.slots++;
-      return this.makeLease(best, key, execPath, cwd, account);
+      return this.makeLease(best, key, execPath, cwd);
     }
 
     const activeProcs = bucket.procs.filter((p) => !p.dead && !retired(p)).length;
@@ -875,12 +1033,12 @@ export class CodexPool {
       const p = this.spawnProc(key, bucket, execPath, cwd, account);
       if (owner && sessionId) this.closeThreadQuietly(owner, sessionId);
       p.slots++;
-      return this.makeLease(p, key, execPath, cwd, account);
+      return this.makeLease(p, key, execPath, cwd);
     }
     return null;
   }
 
-  private drainWaiters(key: string, execPath: string, cwd: string, account: CodexAccountRef): void {
+  private drainWaiters(key: string, execPath: string, cwd: string): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
     if (bucket.waiters.length && proxyPending()) {
@@ -888,7 +1046,7 @@ export class CodexPool {
       bucket.waitingForProxy = true;
       void waitProxyReady().then(() => {
         bucket.waitingForProxy = false;
-        if (this.buckets.get(key) === bucket) this.drainWaiters(key, execPath, cwd, account);
+        if (this.buckets.get(key) === bucket) this.drainWaiters(key, execPath, cwd);
       }, error => {
         bucket.waitingForProxy = false;
         for (const w of bucket.waiters.splice(0)) {
@@ -907,7 +1065,7 @@ export class CodexPool {
       }
       let lease: Lease | null;
       try {
-        lease = this.tryAcquire(key, bucket, execPath, cwd, account, w.sessionId);
+        lease = this.tryAcquire(key, bucket, execPath, cwd, w.account, w.sessionId);
       } catch (e) {
         bucket.waiters.shift();
         w.signal.removeEventListener('abort', w.onAbort);
@@ -927,10 +1085,13 @@ export class CodexPool {
     if (signal.aborted) throw cancelled();
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
-    let lease = this.tryAcquire(key, bucket, execPath, cwd, account, sessionId);
+    let lease: Lease | null;
+    try { lease = this.tryAcquire(key, bucket, execPath, cwd, account, sessionId); }
+    catch (e) { this.maybeCleanBucket(key); throw e; }
     if (!lease) {
       lease = await new Promise<Lease>((resolve, reject) => {
         const waiter: Waiter = {
+          account,
           sessionId,
           signal,
           resolve,
@@ -953,6 +1114,7 @@ export class CodexPool {
         lease.release();
         throw cancelled();
       }
+      if (!lease.proc.checkAccount()) throw new Error('账号已失效');
       return lease;
     } catch (e) {
       lease.release();
@@ -964,28 +1126,37 @@ export class CodexPool {
 
   /** 仅用于 models() / readAccount() 等读取：取现有进程或起一个，不占 prompt 槽位 */
   private async getAnyProc(execPath: string, cwd: string, account: CodexAccountRef): Promise<CodexProc> {
-    if (proxyPending()) await waitProxyReady();
+    if (proxyPending()) {
+      await waitProxyReady();
+      this.pinAccount(account);
+    }
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
-    let p = bucket.procs.find((x) => !x.dead && !x.draining && x.generation === this.generation);
+    let p = bucket.procs.find((x) => !x.dead && !x.draining && x.generation === this.generation && x.checkAccount());
     if (!p) p = this.spawnProc(key, bucket, execPath, cwd, account);
-    await p.ready;
+    try { await p.ready; }
+    catch (e) {
+      if (!p.checkAccount()) throw new Error('账号已失效');
+      throw e;
+    }
+    if (p.dead || !p.checkAccount() || !this.matchesTarget(p, account)) throw new Error('账号已失效');
     return p;
   }
 
   /** 后台预热该工作区：还没有活进程就起一个并完成握手，失败静默 */
   prewarm(execPath: string, cwd: string, account: CodexAccountRef = defaultAccount()): void {
+    try { account = this.pinAccount(account); } catch { return; }
     if (proxyPending()) {
       void waitProxyReady().then(() => this.prewarm(execPath, cwd, account)).catch(() => {});
       return;
     }
     const key = this.keyOf(execPath, cwd, account.id);
     const bucket = this.getBucket(key, account.id, this.cwdKeyOf(execPath, cwd));
-    if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation)) return;
+    if (bucket.procs.some((p) => !p.dead && !p.draining && p.generation === this.generation && p.checkAccount())) return;
     try {
       const p = this.spawnProc(key, bucket, execPath, cwd, account);
       void p.ready.catch((e) => {
-        this.noteError(e);
+        if (p.accountCurrent()) this.noteError(e);
       });
     } catch { /* 静默 */ }
   }
@@ -1027,23 +1198,51 @@ export class CodexPool {
 
   // ── 模型 / 账号读取 ──
 
+  private requireCurrent(proc: CodexProc): void {
+    if ((this.captureAccount || this.executionGeneration) && (proc.dead || proc.draining || !proc.checkAccount())) throw new Error('账号已失效');
+  }
+
+  private async readCurrent(proc: CodexProc, method: string, params?: unknown): Promise<unknown> {
+    this.requireCurrent(proc);
+    try {
+      return await proc.request(method, params);
+    } catch (e) {
+      // 旧进程的协议错误不得把整个池标为不兼容。
+      if (!proc.checkAccount()) throw new Error('账号已失效');
+      throw e;
+    }
+  }
+
+  private cached(key: string): DelegateModelList | undefined {
+    const list = this.modelCache.get(key);
+    if (!list || this.modelCurrent.get(key)?.()) return list;
+    // 列表与强度表属于同一身份；新代刷新可能正在进行，不能在这里清请求序号。
+    this.modelCache.delete(key);
+    this.effortCache.delete(key);
+    this.modelCurrent.delete(key);
+    return undefined;
+  }
+
   /** 读进程内已缓存的模型列表（不起进程不联网） */
   cachedModels(execPath: string, accountId: string): DelegateModelList | null {
-    return this.modelCache.get(this.modelKeyOf(execPath, accountId)) ?? null;
+    return this.cached(this.modelKeyOf(execPath, accountId)) ?? null;
   }
 
   /** Codex 的可用模型（model/list 分页拉全）；没有缓存（或要求刷新）时在 cwd 的进程上读取 */
   async models(o: { execPath: string; cwd: string; refresh?: boolean; account?: CodexAccountRef }): Promise<DelegateModelList> {
-    const account = o.account ?? defaultAccount();
+    const account = this.pinAccount(o.account ?? defaultAccount());
     const mKey = this.modelKeyOf(o.execPath, account.id);
-    const cached = this.modelCache.get(mKey);
+    const cached = this.cached(mKey);
     if (cached && !o.refresh) return cached;
+    const seq = ++this.modelRequestSeq;
+    this.modelLatestRequest.set(mKey, seq);
     try {
       const proc = await this.getAnyProc(o.execPath, o.cwd, account);
       const pages: ModelListPage[] = [];
       let cursor: string | null = null;
       for (let i = 0; i < 20; i++) {
-        const res = await proc.request('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
+        const res = await this.readCurrent(proc, 'model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
+        this.requireCurrent(proc);
         const page = parseModelPage(res);
         pages.push(page);
         if (!page.nextCursor) break;
@@ -1052,9 +1251,20 @@ export class CodexPool {
       const list = parseCodexModels(pages, this.now());
       if (!list.models.length) throw new Error('没有返回模型列表，请稍后重试');
       const eff = new Map<string, { efforts: string[]; def: string | null }>();
-      for (const pg of pages) for (const m of pg.data) if (!m.hidden) eff.set(m.model, { efforts: m.supportedReasoningEfforts, def: m.defaultReasoningEffort });
+      for (const pg of pages) for (const m of pg.data) {
+        if (m.hidden) continue;
+        eff.set(m.model, {
+          efforts: DELEGATE_EFFORTS.filter((e) => m.supportedReasoningEfforts.includes(e)),
+          def: isDelegateEffort(m.defaultReasoningEffort) ? m.defaultReasoningEffort : null,
+        });
+      }
+      this.requireCurrent(proc);
+      if (this.modelLatestRequest.get(mKey) !== seq) {
+        return this.cached(mKey) ?? list;
+      }
       this.modelCache.set(mKey, list);
       this.effortCache.set(mKey, eff);
+      this.modelCurrent.set(mKey, proc.accountCurrent);
       return list;
     } catch (e) {
       this.noteError(e);
@@ -1065,8 +1275,10 @@ export class CodexPool {
   /** account/read：账号登录态（用于探测是否已登录） */
   async readAccount(o: { execPath: string; cwd: string; account?: CodexAccountRef; refreshToken?: boolean }): Promise<CodexAccountInfo> {
     try {
-      const proc = await this.getAnyProc(o.execPath, o.cwd, o.account ?? defaultAccount());
-      return parseAccount(await proc.request('account/read', { refreshToken: o.refreshToken === true }));
+      const proc = await this.getAnyProc(o.execPath, o.cwd, this.pinAccount(o.account ?? defaultAccount()));
+      const response = await this.readCurrent(proc, 'account/read', { refreshToken: o.refreshToken === true });
+      this.requireCurrent(proc);
+      return parseAccount(response);
     } catch (e) {
       this.noteError(e);
       throw e;
@@ -1076,8 +1288,10 @@ export class CodexPool {
   /** account/rateLimits/read：原始响应（含 rateLimitsByLimitId 多组视图） */
   async readRateLimitsRaw(o: { execPath: string; cwd: string; account?: CodexAccountRef }): Promise<unknown> {
     try {
-      const proc = await this.getAnyProc(o.execPath, o.cwd, o.account ?? defaultAccount());
-      return await proc.request('account/rateLimits/read');
+      const proc = await this.getAnyProc(o.execPath, o.cwd, this.pinAccount(o.account ?? defaultAccount()));
+      const response = await this.readCurrent(proc, 'account/rateLimits/read');
+      this.requireCurrent(proc);
+      return response;
     } catch (e) {
       this.noteError(e);
       throw e;
@@ -1089,12 +1303,19 @@ export class CodexPool {
     return parseRateLimitsResponse(await this.readRateLimitsRaw(o));
   }
 
-  /** 按缓存里的强度表校正：不支持的强度落到该模型默认（没有缓存时原样透传） */
+  /**
+   * 按缓存里的强度表校正：不支持的强度落到该模型默认；未指定 / default 占位解析为模型默认真实值
+   * （没有缓存时原样透传，default 占位一律不下发）。
+   */
   private fixEffort(execPath: string, accountId: string, model: string | undefined, effort: string | undefined): string | undefined {
-    if (!effort || !model) return effort;
-    const m = this.effortCache.get(this.modelKeyOf(execPath, accountId))?.get(model);
-    if (!m || !m.efforts.length || m.efforts.includes(effort)) return effort;
-    return m.def ?? undefined;
+    const wantDefault = !effort || effort === 'default';
+    if (!model) return wantDefault ? undefined : effort;
+    const key = this.modelKeyOf(execPath, accountId);
+    const m = this.cached(key) && this.effortCache.get(key)?.get(model);
+    if (!m) return wantDefault ? undefined : effort;
+    if (wantDefault) return m.def ?? undefined;
+    if (m.efforts.length && !m.efforts.includes(effort)) return m.def ?? undefined;
+    return effort;
   }
 
   // ── 运行 ──
@@ -1102,7 +1323,7 @@ export class CodexPool {
   async run(o: CodexRunOptions): Promise<BackendResult> {
     if (o.signal.aborted) throw cancelled();
     if (this.textOnly && o.sessionId) throw new Error('Codex 文本模式不支持恢复会话');
-    const account = o.account ?? defaultAccount();
+    const account = this.pinAccount(o.account ?? defaultAccount());
     const authMsg = codexNotLoggedInMessage(account);
     let lease = await this.acquireSlot(o.execPath, o.cwd, account, o.signal, o.sessionId);
     const reportPid = (p: CodexProc) => {
@@ -1124,9 +1345,10 @@ export class CodexPool {
       if (o.signal.aborted) throw cancelled();
       if (fresh) {
         const mKey = this.modelKeyOf(o.execPath, account.id);
-        let list = this.modelCache.get(mKey);
+        let list = this.cached(mKey);
         if (!list) {
-          list = (await this.models({ execPath: o.execPath, cwd: o.cwd, account }).catch(() => undefined)) ?? this.modelCache.get(mKey);
+          await this.models({ execPath: o.execPath, cwd: o.cwd, account }).catch(() => undefined);
+          list = this.cached(mKey);
         }
         const requested = o.defaults?.model ?? undefined;
         if (requested) {
@@ -1142,14 +1364,15 @@ export class CodexPool {
           choice.model = list.current.model;
         }
         const eff = o.defaults?.effort ?? o.effort ?? undefined;
-        if (eff) choice.effort = eff;
-        const fixed = this.fixEffort(o.execPath, account.id, choice.model ?? list?.current?.model, choice.effort);
+        const fixed = this.fixEffort(o.execPath, account.id, choice.model ?? list?.current?.model, eff ?? undefined);
         if (fixed) choice.effort = fixed;
         else delete choice.effort;
       }
       // 查模型可能花了不少时间：开会话前再看一眼是否已停止，免得停了还在服务端建线程
       if (o.signal.aborted) throw cancelled();
+      if (!lease.proc.checkAccount()) throw new Error('账号已失效');
       tid = await this.openThread(lease.proc, o, choice);
+      if (!lease.proc.checkAccount()) throw new Error('账号已失效');
       try {
         o.onSession?.(tid, account.id);
       } catch { /* 回调出错不影响执行 */ }
@@ -1200,7 +1423,7 @@ export class CodexPool {
         }
       }
     } catch (e) {
-      if (!this.textOnly) this.noteError(e);
+      if (!this.textOnly && lease.proc.accountCurrent()) this.noteError(e);
       if (e instanceof BackendError || (e instanceof Error && (e.message === '已取消' || e.message === authMsg))) throw e;
       if (!this.textOnly && this.incompatible && isProtocolIncompatible(e)) throw new Error(this.incompatible);
       if (tid) throw new BackendError(errMsg(e), tid, account.id);
@@ -1409,7 +1632,7 @@ export class CodexPool {
         sandboxPolicy,
         ...(this.textOnly ? { environments: [] } : {}),
         ...(choice.model ? { model: choice.model } : {}),
-        ...(choice.effort ? { effort: choice.effort } : {}),
+        ...(choice.effort && choice.effort !== 'default' ? { effort: choice.effort } : {}),
       })
       .then(
         (r) => {
@@ -1422,7 +1645,7 @@ export class CodexPool {
       );
     // 只在 turn/start 出错时才 resolve
     const failP = startP.then((x) => (x.t === 'err' ? x : new Promise<never>(() => {})));
-    const offGone = proc.onGone((e) => resolveClosed(e));
+    const offGone = proc.onUnavailable((e) => resolveClosed(e));
     const goneP = closedP;
     const doneP = finished.then(() => ({ t: 'finished' as const }));
 
@@ -1530,7 +1753,9 @@ export class CodexPool {
   async compact(o: CodexCompactOptions): Promise<BackendCompactResult> {
     if (o.signal.aborted) throw cancelled();
     if (this.textOnly) return { ok: false, detail: 'Codex 文本模式不支持压缩会话' };
-    const account = o.account ?? defaultAccount();
+    let account: CodexAccountRef;
+    try { account = this.pinAccount(o.account ?? defaultAccount()); }
+    catch { return { ok: false, detail: '账号已失效' }; }
     const tid = o.sessionId;
     if (!tid) return { ok: false, detail: '缺少会话 id' };
 
@@ -1571,6 +1796,7 @@ export class CodexPool {
         acquired = true;
       }
       if (o.signal.aborted) throw cancelled();
+      if (!lease.proc.checkAccount()) return { ok: false, detail: '账号已失效' };
       return await this.compactOnce(lease.proc, tid, state, o);
     } finally {
       if (acquired) {
@@ -1649,7 +1875,7 @@ export class CodexPool {
         (e) => ({ t: 'err' as const, e: e as Error }),
       );
     const failP = startP.then((x) => (x.t === 'err' ? x : new Promise<never>(() => {})));
-    const offGone = proc.onGone((e) => resolveClosed(e));
+    const offGone = proc.onUnavailable((e) => resolveClosed(e));
     const doneP = finished.then(() => ({ t: 'finished' as const }));
 
     const withCounts = (base: BackendCompactResult): BackendCompactResult => ({
@@ -1741,6 +1967,8 @@ export class CodexPool {
     const suffix = '\0' + accountId;
     for (const k of [...this.modelCache.keys()]) if (k.endsWith(suffix)) this.modelCache.delete(k);
     for (const k of [...this.effortCache.keys()]) if (k.endsWith(suffix)) this.effortCache.delete(k);
+    for (const k of [...this.modelCurrent.keys()]) if (k.endsWith(suffix)) this.modelCurrent.delete(k);
+    for (const k of [...this.modelLatestRequest.keys()]) if (k.endsWith(suffix)) this.modelLatestRequest.delete(k);
   }
 
   /** 正在执行的委派任务数（含排队中）；传 accountId 时只统计该账号 */
@@ -1759,6 +1987,8 @@ export class CodexPool {
     this.generation++;
     this.modelCache.clear();
     this.effortCache.clear();
+    this.modelCurrent.clear();
+    this.modelLatestRequest.clear();
     const err = new Error('CLI 已更新，回收旧版委派进程');
     for (const bucket of [...this.buckets.values()]) {
       for (const p of [...bucket.procs]) {
@@ -1776,6 +2006,8 @@ export class CodexPool {
     this.generation++;
     this.modelCache.clear();
     this.effortCache.clear();
+    this.modelCurrent.clear();
+    this.modelLatestRequest.clear();
     const err = new Error(force ? '委派进程已强制重启' : '委派进程已重启');
     for (const [key, bucket] of [...this.buckets]) {
       for (const w of bucket.waiters.splice(0)) {
@@ -1819,8 +2051,10 @@ export class CodexPool {
       if (bucket.accountId !== accountId) continue;
       for (const p of [...bucket.procs]) {
         if (p.dead) continue;
-        if (p.busy || p.slots > 0) p.draining = true;
-        else p.shutdown(err);
+        if (p.busy || p.slots > 0) {
+          // 迟到的重登通知不能排空已使用新身份的任务。
+          if ((!this.captureAccount && !this.executionGeneration) || !p.accountCurrent()) p.draining = true;
+        } else p.shutdown(err);
       }
     }
   }
@@ -1876,14 +2110,15 @@ export class CodexPool {
       }
       for (const proc of [...bucket.procs]) proc.shutdown(err, { sync });
     }
-    this.buckets.clear();
+    for (const key of this.buckets.keys()) this.maybeCleanBucket(key);
   }
 
-  stats(): { processes: number; sessions: number; busy: number } {
+  stats(accountId?: string): { processes: number; sessions: number; busy: number } {
     let processes = 0;
     let sessions = 0;
     let busy = 0;
     for (const bucket of this.buckets.values()) {
+      if (accountId !== undefined && bucket.accountId !== accountId) continue;
       processes += bucket.procs.length;
       for (const p of bucket.procs) {
         sessions += p.threads.size;
@@ -1899,7 +2134,7 @@ let shared: CodexPool | null = null;
 /** 服务端共享的单例；首次创建时注册退出钩子 */
 export function sharedCodexPool(): CodexPool {
   if (!shared) {
-    const pool = new CodexPool();
+    const pool = new CodexPool({ versionOf: cachedVersionForPath });
     process.once('exit', () => pool.dispose(true));
     shared = pool;
   }
@@ -1922,14 +2157,33 @@ export interface CodexBackendOptions {
 
 const versionCache = new Map<string, { version: string | null; at: number }>();
 
-/** 默认的版本探测：按路径缓存（成功缓存到进程结束，失败 60 秒后重试） */
-function cachedVersion(info: CodexInfo): string | null {
-  const hit = versionCache.get(info.execPath);
+function probeCodexVersionPath(execPath: string): string | null {
+  if (/\.[cm]?js$/i.test(execPath)) {
+    try {
+      const r = spawnSync(process.execPath, [execPath, '--version'], {
+        env: process.env, encoding: 'utf8', timeout: 8000, windowsHide: true,
+      });
+      if (r.error || r.status !== 0) return null;
+      return parseCodexVersion(String(r.stdout ?? ''));
+    } catch {
+      return null;
+    }
+  }
+  return probeCodexVersion(execPath, codexAccountEnv(null));
+}
+
+/** 默认的版本探测：按 execPath 缓存（成功缓存到进程结束，失败 60 秒后重试） */
+function cachedVersionForPath(execPath: string): string | null {
+  const hit = versionCache.get(execPath);
   if (hit && (hit.version !== null || Date.now() - hit.at < 60_000)) return hit.version;
   if (proxyPending()) return hit?.version ?? null;
-  const version = probeCodexVersion(info.execPath, codexAccountEnv(null));
-  versionCache.set(info.execPath, { version, at: Date.now() });
+  const version = probeCodexVersionPath(execPath);
+  versionCache.set(execPath, { version, at: Date.now() });
   return version;
+}
+
+function cachedVersion(info: CodexInfo): string | null {
+  return cachedVersionForPath(info.execPath);
 }
 
 export class CodexBackend implements DelegateBackend {
@@ -1960,7 +2214,7 @@ export class CodexBackend implements DelegateBackend {
   private resolveAccount(accountId?: string): CodexAccountRef {
     if (accountId !== undefined) {
       const acc = this.accounts.accountFor(accountId);
-      if (!acc) throw new Error('创建这个委派会话的账号已移除，请新建委派');
+      if (!acc || acc.id !== accountId) throw new Error('创建这个委派会话的账号已移除，请新建委派');
       return acc;
     }
     return this.accounts.active();
@@ -1970,7 +2224,7 @@ export class CodexBackend implements DelegateBackend {
   private routeAccount(routeAccountId?: string): CodexAccountRef {
     if (routeAccountId === undefined) return this.resolveAccount();
     const acc = this.accounts.accountFor(routeAccountId);
-    if (!acc) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
+    if (!acc || acc.id !== routeAccountId) throw new Error('子代理账号不存在，请在子代理设置里重新选择');
     return acc;
   }
 
@@ -1979,7 +2233,7 @@ export class CodexBackend implements DelegateBackend {
     const info = this.info();
     if (!info) return { ok: false, reason: '未安装 Codex CLI' };
     const v = this.versionOf(info);
-    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级` };
+    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: codexVersionTooOldMessage(v) };
     const inc = this.pool.protocolIncompatible();
     if (inc) return { ok: false, reason: inc };
     if (this.accounts.activeLoggedIn() === false) return { ok: false, reason: 'Codex 账号未登录' };
@@ -1990,7 +2244,7 @@ export class CodexBackend implements DelegateBackend {
     const info = this.info();
     if (!info) return { ok: false, reason: '未安装 Codex CLI' };
     const v = this.versionOf(info);
-    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: `Codex CLI 版本过低（${v}，需要 ${MIN_CODEX_VERSION} 或更新），请升级` };
+    if (v && versionLess(v, MIN_CODEX_VERSION)) return { ok: false, reason: codexVersionTooOldMessage(v) };
     const inc = this.pool.protocolIncompatible();
     if (inc) return { ok: false, reason: inc };
     if (!this.accounts.accountFor(accountId)) return { ok: false, reason: 'Codex 账号已移除' };
@@ -2031,10 +2285,14 @@ export class CodexBackend implements DelegateBackend {
     }
   }
 
-  async run(o: BackendRunOptions): Promise<BackendResult> {
+  async run(o: BackendRunOptions & { accountGeneration?: number }): Promise<BackendResult> {
     const info = this.info();
     if (!info) throw new Error('没有安装 Codex CLI');
-    const account = o.accountId !== undefined ? this.resolveAccount(o.accountId) : this.routeAccount(o.routeAccountId);
+    const target = o.accountId !== undefined ? this.resolveAccount(o.accountId) : this.routeAccount(o.routeAccountId);
+    if (o.accountGeneration !== undefined && target.generation !== undefined && target.generation !== o.accountGeneration) {
+      throw new Error('账号已失效');
+    }
+    const account = o.accountGeneration === undefined ? target : { ...target, generation: o.accountGeneration };
     const before = this.pool.protocolIncompatible();
     try {
       return await this.pool.run({ ...o, execPath: info.execPath, account });
@@ -2061,7 +2319,7 @@ export class CodexBackend implements DelegateBackend {
     }
   }
 
-  prewarm(cwd: string, accountId?: string): void {
+  prewarm(cwd: string, accountId?: string, accountGeneration?: number): void {
     const info = this.info();
     if (!info) return;
     let account: CodexAccountRef;
@@ -2070,7 +2328,8 @@ export class CodexBackend implements DelegateBackend {
     } catch {
       return;
     }
-    this.pool.prewarm(info.execPath, cwd, account);
+    if (accountGeneration !== undefined && account.generation !== undefined && account.generation !== accountGeneration) return;
+    this.pool.prewarm(info.execPath, cwd, accountGeneration === undefined ? account : { ...account, generation: accountGeneration });
   }
 
   hold(cwd: string): () => void {

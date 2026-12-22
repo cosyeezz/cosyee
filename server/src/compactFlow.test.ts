@@ -15,6 +15,7 @@ import { ToolProfiles } from './toolProfiles.js';
 import { setUserAssetsRoot } from './evolve/userAssets.js';
 import type { CavemanLevel } from './toolkit/caveman.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const CFG: SessionConfig = { model: 'sonnet', effort: 'medium' };
 
@@ -226,7 +227,7 @@ function setup(extraEnv: Record<string, string> = {}, extraOpts: { cavemanLevel?
         }),
   };
 
-  const store = new StateStore(path.join(tmp, 'state.json'));
+  const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
   const dots = new DotState(store);
   const profiles = new ToolProfiles(store.state, () => store.save());
   env.manager = new Manager({
@@ -274,6 +275,7 @@ async function replyCompactCard(env: TestEnv, sid: string, choice: 'check' | 'di
   });
 }
 
+const stores = new TestStores();
 let active: TestEnv | null = null;
 
 beforeEach(() => {
@@ -282,8 +284,12 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllEnvs();
+  try {
+    if (active) await active.manager.shutdown(2000);
+  } finally {
+    await stores.close();
+  }
   if (active) {
-    await active.manager.shutdown(2000);
     fs.rmSync(active.tmp, { recursive: true, force: true });
     active = null;
   }
@@ -559,6 +565,7 @@ describe('动态压缩流水线（Step 6）', () => {
     expect(envFail.userLogs()[1]!.uuid).toBe(heldId);
 
     await envFail.manager.shutdown(2000);
+    await stores.close();
     fs.rmSync(envFail.tmp, { recursive: true, force: true });
 
     // 2. presend 压缩被中断 → 仍投递暂存消息；request 压缩被中断 → 不发续接
@@ -892,7 +899,7 @@ describe('动态压缩流水线（Step 6）', () => {
 
     // resetAll 清空全部
     mgr.advisorFor(sid1);
-    mgr.announced.set(sid1, { mode: 'native', deny: [], disabledAgents: [], delegatePromptSent: false });
+    mgr.announced.set(sid1, { deny: [], disabledAgents: [] });
     await env.manager.resetAll(2000);
     expect(mgr.advisors.size).toBe(0);
     expect(mgr.announced.size).toBe(0);

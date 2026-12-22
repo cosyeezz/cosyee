@@ -53,7 +53,8 @@ export interface CodeBuddyModel {
   maxInputTokens: number | null;
 }
 
-const EFFORT_SET = new Set<string>(DELEGATE_EFFORTS);
+/** CodeBuddy 只使用原有委托档位；persistent 是 Codex 专属，不作为它的模型选项 */
+const EFFORT_SET = new Set<string>(DELEGATE_EFFORTS.filter((e) => e !== 'persistent'));
 
 export function parseCodeBuddyModels(models: Json | undefined): CodeBuddyModel[] {
   const list: Json[] = Array.isArray(models?.availableModels) ? models.availableModels : [];
@@ -113,7 +114,7 @@ export function isCodeBuddyCompactMarker(u: Json): boolean {
   return ct === undefined || ct === 'user-command';
 }
 
-type QuotaSink = (accountId: string, q: CodeBuddyQuota) => void;
+type QuotaSink = (accountId: string, q: CodeBuddyQuota, generation?: number) => void;
 let quotaSink: QuotaSink | null = null;
 
 /** 账号管理注册：委派用量帧里观测到的额度百分比 */
@@ -261,7 +262,7 @@ export const codebuddyAcpFlavor: AcpFlavor = {
     new CodeBuddyUsageAdapter({
       sessionId,
       model,
-      onQuota: (q) => quotaSink?.(account.id, q),
+      onQuota: (q) => quotaSink?.(account.id, q, account.generation),
     }),
 
   async compactSession(ctx: AcpCompactContext): Promise<BackendCompactResult> {

@@ -30,7 +30,6 @@ import {
   type StopKind,
   type SubagentAccountOption,
   type SubagentConfig,
-  type SubagentMode,
   type WaitingDetail,
   appendHandoff,
   HANDOFF_BLOCK,
@@ -41,7 +40,6 @@ import { LineSplitter, parseLine } from '../transcript.js';
 import type { InflightPhase } from '../state.js';
 import { classifyStop, type RateLimitHint } from '../stops.js';
 import {
-  agentParamsEvent,
   CONFIRM_INTENT_TOOL,
   CosyeeMcp,
   DELEGATE_TOOL_NAME,
@@ -58,13 +56,13 @@ import type { EvolveService } from '../evolve/service.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { DelegateJobs } from '../delegate/jobs.js';
 import { sharedAgyBackend } from '../delegate/acp.js';
-import { findDiskAgent, listAgents, resolveAgent } from '../delegate/agents.js';
+import { listAgents, resolveAgent } from '../delegate/agents.js';
 import { execIssueText, guidanceTemplate, renderGuidance, searchStreakReminder } from '../delegate/texts.js';
 import { SearchStreak } from './searchStreak.js';
 import { assembleMainPrompt, enabledDelegateCoreAgents, joinPromptSegments, REPLY_PROMPT, WORK_PROMPT } from '../systemPrompt/assemble.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 import type { DelegateBackend } from '../delegate/backend.js';
-import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
+import { accountCandidates, delegateAvailability, fallbackRoute, nextChainGroup, ownRouteAvailability, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, type RouteDeps } from '../delegate/routes.js';
 import { baseClaudeHome } from '../paths.js';
 import { scheduler } from '../scheduler/index.js';
 import { formatSpawnCmd, recordChild } from '../childRegistry.js';
@@ -205,12 +203,10 @@ export interface RunnerInit {
   delegateDefaultAccounts?: () => Partial<Record<DelegateAccountGroup, string>>;
   /** 查询单个账号的委派同时运行上限 */
   accountMaxRuns?: (family: AccountFamily, id: string) => number;
-  /** 已关闭的智能体名（按模式分开），每次调用时读取 */
-  disabledAgents?: (mode: SubagentMode) => readonly string[];
-  /** 子代理配置，每次调用时读取（改设置立即生效）；不传 = 默认（native） */
+  /** 已关闭的委派角色名，每次调用时读取 */
+  disabledAgents?: () => readonly string[];
+  /** 子代理配置，每次调用时读取（改设置立即生效）；不传 = 默认 */
   subagents?: () => SubagentConfig;
-  /** 原生子代理的默认模型 / 强度，每次调用时读取（改设置立即生效）；不传 = 不介入 */
-  agentDefaults?: () => AgentDefaults | null;
   /** 委派任务的后台任务表：由 manager 按会话持有，进程回收 / 重启后任务继续跑。不传 = runner 自建一个（测试） */
   delegateJobs?: DelegateJobs;
   /** 本会话当前解析到的工具 / 子代理快照 id，每次启动时读取 */
@@ -239,17 +235,6 @@ export interface RunnerStartSnapshot {
   inputs: Record<string, string>;
 }
 
-export interface AgentDefaults {
-  /** 原生 Agent 工具：没给的字段不补；agents 为按类型名单独配置 */
-  native: {
-    model?: string;
-    effort?: string;
-    agents?: Record<string, { model?: string; effort?: string }>;
-  };
-}
-
-/** 注册给 CLI 的 PreToolUse hook 的回调 id */
-const AGENT_HOOK_ID = 'agent-defaults';
 /** PreToolUse 拦截门：在 permissions.deny 之前返回清晰英文理由 */
 const GATE_HOOK_ID = 'tool-gate';
 /** UserPromptSubmit hook：附加工具变更通知、压缩提醒、计划批准提示 */
@@ -393,8 +378,8 @@ export function cliPermissionMode(m?: PermissionMode): 'plan' | 'bypassPermissio
 /** 服务优雅关闭时给挂起的待回应请求写回的 deny 文案（不含产品品牌名） */
 export const SHUTDOWN_PROMPT_DENY_MESSAGE = '服务重启，请求已暂停，等待用户在重启后确认。';
 
-/** 排空停止原因：服务计划重启 / 单会话切换执行账号 */
-export type DrainReason = 'account' | 'restart';
+/** 在工具边界停止当前轮的原因。 */
+export type DrainReason = 'account' | 'restart' | 'handoff';
 
 /** 服务排空时给模型看的停止/拒绝理由（不含产品品牌名） */
 export const DRAIN_STOP_REASON = '服务即将重启，本轮在此暂停，重启后会自动续接。';
@@ -403,6 +388,7 @@ export const DRAIN_STOP_REASON = '服务即将重启，本轮在此暂停，重�
 export const DRAIN_STOP_REASONS: Record<DrainReason, string> = {
   restart: DRAIN_STOP_REASON,
   account: '执行账号即将切换，请在此处停下，切换完成后会自动继续。',
+  handoff: '用户已发起交接，当前工作到此暂停，接下来整理交接说明。',
 };
 
 export { REPLY_PROMPT, WORK_PROMPT };
@@ -564,7 +550,7 @@ export class Runner implements MainEngine {
   private tasks = new Map<string, BackgroundTaskKind>();
   /** 最近见过的 tool_use id → { name, input, mainThread }，供 task_started 分类后台任务与 hook 区分主线程用 */
   private toolUses = new Map<string, { name: string; input: unknown; mainThread: boolean }>();
-  /** 主线程连续只读查找计数（委派模式下满额提醒改派子代理） */
+  /** 主线程连续只读查找计数（固定委派下满额提醒改派子代理） */
   private searchStreak = new SearchStreak();
   /** 本轮主线程尚未收到 tool_result 的 tool_use id（按发出顺序） */
   private activeToolUses = new Set<string>();
@@ -639,7 +625,6 @@ export class Runner implements MainEngine {
     this.vaultDeps = init.vaultDeps;
     this.sessionSend = init.sessionSend;
     this.expandText = init.expandText;
-    this.agentDefaults = init.agentDefaults;
     this.delegateJobs = init.delegateJobs;
     this.getProfileId = init.profileId;
     this.compression = init.compression;
@@ -709,25 +694,20 @@ export class Runner implements MainEngine {
   private _profileId: string | null = null;
   private _startProfileId: string | null = null;
   private _startSnapshot: RunnerStartSnapshot | null = null;
-  /** 本进程启动时的基线 deny、子代理模式与委派提示（供 liveDisabled / E6 / 变更通知使用） */
+  /** 本进程启动时的基线 deny 与委派提示（供 liveDisabled / E6 / 变更通知使用） */
   private startBaseDeny: string[] = [];
-  private startMode: SubagentMode = 'native';
-  private startDelegatePrompt = '';
   private _wireTools: Set<string> | null = null;
-  /** 本进程当前实际生效的基线 deny（不含 subagent 互斥补齐）、模式与禁用智能体 */
+  /** 本进程当前实际生效的基线 deny 与禁用委派角色 */
   private liveBaseDeny: string[] = [];
-  private liveMode: SubagentMode = 'native';
   private liveDisabledAgents: string[] = [];
   /** 最近一次期望的快照目标（用于与 startSnapshot 比较决定 resetPending） */
   private desiredBaseDeny: string[] = [];
-  private desiredMode: SubagentMode = 'native';
   private desiredDelegatePrompt = '';
   private _liveChangedAt = 0;
   private _compactedAt = 0;
   /** 一次性待附送的系统说明（如批准计划后的 PLAN_APPROVED_NOTE） */
   private pendingNotes: string[] = [];
 
-  private readonly agentDefaults?: () => AgentDefaults | null;
   /** manager 传入的会话级后台任务表；没传时 start() 才懒建 localJobs */
   private readonly delegateJobs?: DelegateJobs;
   private localJobs: DelegateJobs | null = null;
@@ -736,6 +716,8 @@ export class Runner implements MainEngine {
    * 但 onResult 要把它当作“还有待执行的消息”，免得 result 后状态闪成 idle。
    */
   private injected = new Set<string>();
+  /** 空闲注入后到 CLI 真正开轮之间仍显示 idle，交接和进程重建必须避开这段时间。 */
+  private idleInjected = new Set<string>();
 
   /** delegate 的进程内 MCP 服务（只要有任意可用委派后端且 delegate 未被停用就在启动时注册，以便运行中切换立即生效） */
   private mcp: CosyeeMcp | null = null;
@@ -743,7 +725,7 @@ export class Runner implements MainEngine {
   private delegateHoldKey = '';
   private releaseDelegateHolds: (() => void)[] = [];
   private readonly backends: Partial<Record<DelegateBackendId | 'remote', DelegateBackend | null>>;
-  private readonly disabledAgents?: (mode: SubagentMode) => readonly string[];
+  private readonly disabledAgents?: () => readonly string[];
   private readonly subagents?: () => SubagentConfig;
   private readonly expandText?: (text: string) => string;
   private readonly extraEnv?: () => Record<string, string>;
@@ -822,8 +804,21 @@ export class Runner implements MainEngine {
       // 切换账号且还在等后台任务结果：继续等任务跑完，不提前收尾
       if (this.limbo && !(reason === 'account' && this.awaitedTaskCount() > 0)) {
         this.finishTurn();
-      }
+      } else if (reason === 'handoff') this.stopAtHandoffBoundary();
     }
+  }
+
+  /** 同一批消息里可能紧接着启动另一个工具。复核所有并行调用，未完成时只撤销待回应的卡片。 */
+  private stopAtHandoffBoundary(): void {
+    if (this._drainReason !== 'handoff' || this._status !== 'running') return;
+    queueMicrotask(() => {
+      if (this._drainReason !== 'handoff' || this._status !== 'running' || this.interrupting) return;
+      if (this.prompts.length) {
+        this.cancelOpenPrompts();
+        this.syncPhase();
+      }
+      if (!this.activeToolUses.size) this.interrupt();
+    });
   }
 
   /** 清除内存队列中因排空暂存的 held(restart) 条目（排空取消、准备放行投递前调用） */
@@ -936,7 +931,6 @@ export class Runner implements MainEngine {
 
   private startInputSources(): StartInputSource[] {
     return [
-      { key: 'mode', read: () => this.desiredMode },
       { key: 'delegatePrompt', read: () => this.desiredDelegatePrompt },
       { key: 'deny', read: () => JSON.stringify([...new Set(this.desiredBaseDeny)].sort()) },
       { key: 'globalMain', read: () => readGlobalInjection('main') },
@@ -964,6 +958,7 @@ export class Runner implements MainEngine {
       this._status === 'idle' &&
       this.queue.length === 0 &&
       this.injected.size === 0 &&
+      this.idleInjected.size === 0 &&
       this.prompts.length === 0 &&
       this.tasks.size === 0
     );
@@ -972,12 +967,6 @@ export class Runner implements MainEngine {
   /** 本进程是否注册了 cosyee MCP（始终注册） */
   get hasMcp(): boolean {
     return this.mcp !== null;
-  }
-
-  /** 本进程实际生效的子代理模式：启动后受 E6 约束保持启动时的模式 */
-  runningSubagent(baseDeny?: readonly string[]): SubagentMode {
-    if (this._startSnapshot) return this.liveMode;
-    return this.mcp ? this.effectiveSubagent(baseDeny) : 'native';
   }
 
   /** 订阅时补发用：当前回合已缓冲的事件 */
@@ -1002,7 +991,7 @@ export class Runner implements MainEngine {
     defaultAccountForGroup: (group: DelegateAccountGroup) => this.delegateDefaultAccounts?.()[group] ?? null,
   };
 
-  /** 注册 cosyee MCP 用的后端：默认路线可用时用它，否则任意一个可用的后端（运行中切到委派时 ctx() 再按路线取） */
+  /** 注册 cosyee MCP 用的后端：默认路线可用时用它，否则任意一个可用的后端（ctx() 再按路线取） */
   private anyAvailableBackend(): DelegateBackend | null {
     const cfg = this.subagents?.() ?? DEFAULT_SUBAGENTS;
     const def = cfg.delegate.default;
@@ -1017,56 +1006,43 @@ export class Runner implements MainEngine {
     return null;
   }
 
-  /** 按当前子代理配置与路线可用性算实际生效的模式；delegate 被手动停用或默认路线不可用时退回 native */
-  effectiveSubagent(baseDeny?: readonly string[]): SubagentMode {
-    const cfg = this.subagents?.() ?? DEFAULT_SUBAGENTS;
-    if (cfg.mode === 'native') return 'native';
-    const deny = baseDeny ?? (this.initArgs.flagSettings?.()?.permissions as { deny?: readonly string[] } | undefined)?.deny;
-    if (deny?.includes(DELEGATE_TOOL_NAME)) return 'native';
-    return delegateAvailability(cfg, this.routeDeps).ok ? 'delegate' : 'native';
-  }
-
   /**
-   * 按指定（或当前）子代理模式补齐 permissions.deny（两种模式互斥，且永不禁用 request_compaction）：
-   * - mode === 'native'：放行原生子代理工具，把 delegate 系列工具（mcp__cosyee__*）全部加进 deny；
-   * - mode === 'delegate'：放行 delegate 系列工具，把原生子代理相关工具（NATIVE_SUBAGENT_TOOLS）全部加进 deny。
-   * 不修改 base，用户自己在工具面板停用的项在任意模式下都会保留、且去重不重复添加。
+   * 固定委派规则补齐 permissions.deny（永不禁用 request_compaction）：
+   * - 原生子代理相关工具（NATIVE_SUBAGENT_TOOLS）永远加进 deny；
+   * - 用户自己停用的项保留；若旧快照显式停用了 delegate，则委派系列工具全部保持停用（不重新放行）；
+   * - 未停用 delegate 时，辅助工具跟随 delegate 一起启用（清掉历史残留的 aux 停用项）。
    */
-  withSubagentDeny(base: readonly string[], modeOverride?: SubagentMode): string[] {
+  withSubagentDeny(base: readonly string[]): string[] {
     const clean = base.filter((n) => n !== REQUEST_COMPACTION_TOOL_NAME);
-    const eff = modeOverride ?? this.effectiveSubagent(clean);
-    const extra = eff === 'native' ? DELEGATE_TOOL_NAMES : NATIVE_SUBAGENT_TOOLS;
-    // 委派模式下辅助工具跟随 delegate 一起放行（除非 delegate 本体被用户在运行中停用）
-    const out =
-      eff === 'native'
-        ? [...clean]
-        : clean.includes(DELEGATE_TOOL_NAME)
-          ? [...clean]
-          : clean.filter((name) => !DELEGATE_TOOL_NAMES.includes(name));
-    for (const name of extra) {
+    const delegateDisabled = clean.includes(DELEGATE_TOOL_NAME);
+    const out = delegateDisabled
+      ? [...clean]
+      : clean.filter((name) => !DELEGATE_TOOL_NAMES.includes(name));
+    if (delegateDisabled) {
+      for (const name of DELEGATE_TOOL_NAMES) {
+        if (!out.includes(name)) out.push(name);
+      }
+    }
+    for (const name of NATIVE_SUBAGENT_TOOLS) {
       if (!out.includes(name)) out.push(name);
     }
     return out;
   }
 
   private enabledDelegateCoreAgents(): Set<string> {
-    return enabledDelegateCoreAgents(this.disabledAgents?.('delegate'));
+    return enabledDelegateCoreAgents(this.disabledAgents?.());
   }
 
-  private currentDelegatePrompt(mode: SubagentMode): string {
-    return mode === 'delegate'
-      ? delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance)
-      : '';
+  private currentDelegatePrompt(): string {
+    return delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance);
   }
 
   /** 本进程当前向模型生效的状态（供 gate / changeNotice / stateNote 使用） */
   private currentAnnounced(): Announced {
     const { tools } = splitBaseDeny(this.liveBaseDeny);
     return {
-      mode: this.liveMode,
       deny: tools,
       disabledAgents: [...this.liveDisabledAgents],
-      delegatePromptSent: !!(this._startSnapshot && this.startDelegatePrompt),
     };
   }
 
@@ -1083,37 +1059,26 @@ export class Runner implements MainEngine {
    * 运行中实时生效（受 E6 约束）：
    * - 新停用的工具与智能体立即生效（下发 permissions.deny + PreToolUse gate + 下一轮通知）；
    * - 放开启动时就在 wire 上的工具立即生效；
-   * - 需要启动时未上 wire 的工具（切换 native↔delegate 或放开启动时被停用的工具）无法在运行中恢复，
-   *   保持启动时的子代理模式并记为 resetPending，等下一次压缩后重建进程生效。
+   * - 需要启动时未上 wire 的工具（放开启动时被停用的工具）无法在运行中恢复，记为 resetPending，
+   *   等下一次压缩后重建进程生效。
    */
   async liveApply(baseDeny: string[], profileId: string): Promise<void> {
     const cleanBase = baseDeny.filter((n) => n !== REQUEST_COMPACTION_TOOL_NAME);
-    const desiredMode = this.effectiveSubagent(cleanBase);
     this.desiredBaseDeny = [...cleanBase];
-    this.desiredMode = desiredMode;
-    this.desiredDelegatePrompt = this.currentDelegatePrompt(desiredMode);
+    this.desiredDelegatePrompt = cleanBase.includes(DELEGATE_TOOL_NAME) ? '' : this.currentDelegatePrompt();
 
-    // E6：已启动的进程不切换子代理模式（另一侧工具启动时被 deny，运行中回不到 wire）
-    const nextMode = this._startSnapshot ? this.startMode : desiredMode;
-    const { agents: denyAgents } = splitBaseDeny(cleanBase);
-    const nextDisabledAgents = this.disabledAgents
-      ? [...this.disabledAgents(nextMode)]
-      : nextMode === 'native'
-        ? denyAgents
-        : [];
+    const nextDisabledAgents = this.disabledAgents ? [...this.disabledAgents()] : [];
     const nextLiveBase = [...cleanBase];
     const changed =
-      nextMode !== this.liveMode ||
       !sameStringSet(nextLiveBase, this.liveBaseDeny) ||
       !sameStringSet(nextDisabledAgents, this.liveDisabledAgents) ||
       this.resetPending;
 
-    this.liveMode = nextMode;
     this.liveBaseDeny = nextLiveBase;
     this.liveDisabledAgents = nextDisabledAgents;
     if (changed) this._liveChangedAt = this.now();
 
-    const deny = this.withSubagentDeny(nextLiveBase, nextMode);
+    const deny = this.withSubagentDeny(nextLiveBase);
     this.syncDelegateHold(nextLiveBase);
     try {
       await this.request('apply_flag_settings', { settings: { permissions: { deny } } });
@@ -1121,7 +1086,7 @@ export class Runner implements MainEngine {
     } catch { /* 进程忙 / 已退出：下次启动时经 --settings 生效 */ }
   }
 
-  /** 委派模式下路线用到的后端（去重） */
+  /** 委派路线用到的后端（去重） */
   private routeBackends(): DelegateBackend[] {
     const cfg = this.subagents?.() ?? DEFAULT_SUBAGENTS;
     return routeBackendIds(cfg)
@@ -1131,8 +1096,8 @@ export class Runner implements MainEngine {
 
   /** 按当前生效的委派路线同步热进程保活（路线用到 agy 时 hold，切走时释放） */
   syncDelegateHold(baseDeny?: readonly string[]): void {
-    const eff = this.runningSubagent(baseDeny);
-    const want = eff === 'native' ? [] : this.routeBackends().filter((b) => b.hold);
+    const deny = baseDeny ?? this.liveBaseDeny;
+    const want = deny.includes(DELEGATE_TOOL_NAME) ? [] : this.routeBackends().filter((b) => b.hold);
     const key = want.map((b) => b.id).join(',');
     if (key === this.delegateHoldKey) return;
     for (const release of this.releaseDelegateHolds) release();
@@ -1182,11 +1147,11 @@ export class Runner implements MainEngine {
     const startProfileId = this.getProfileId?.() ?? null;
     const flags = this.initArgs.flagSettings?.() ?? {};
     const configDir = this.accountDir ?? baseClaudeHome();
-    const scope = () => ({ configDir, cwd: this.cwd, disabled: this.disabledAgents?.('delegate') ?? [] });
+    const scope = () => ({ configDir, cwd: this.cwd, disabled: this.disabledAgents?.() ?? [] });
     // 没有外部传入的任务表（测试）时自建一个，事件走本 runner
     const jobs = this.delegateJobs ?? (this.localJobs ??= new DelegateJobs({ onEvents: (evs) => evs.forEach((e) => this.pushExternal(e)) }));
-    // 始终注册 cosyee MCP（提供常驻的 request_compaction 与按模式放行的 delegate 工具）；
-    // 无可用委派后端时 ctx() 抛错，使委派工具返回工具错误，生效模式保持 native。
+    // 始终注册 cosyee MCP（提供常驻的 request_compaction 与 delegate 工具）；
+    // 无可用委派路线时 ctx() 抛错并说明原因，让委派工具返回明确错误，不回退原生子代理。
     // 自我优化开关在进程启动时冻结：关闭时委派指引不提问题上报，已运行会话不受后续切换影响。
     const evolveEnabled = this.evolve ? this.evolve.enabled : true;
     this.evolveEnabled = evolveEnabled;
@@ -1198,7 +1163,10 @@ export class Runner implements MainEngine {
         const parent = { model: this.applied.model, effort: this.applied.effort };
         const def = resolveRoute(cfg, '', this.routeDeps);
         const backend = def?.backend ?? this.anyAvailableBackend();
-        if (!backend) throw new Error('No delegate backend is available.');
+        if (!backend) {
+          const reason = delegateAvailability(cfg, this.routeDeps).reason;
+          throw new Error(`No delegate backend is available${reason ? `: ${reason}` : ''}.`);
+        }
         return {
           cwd: this.cwd,
           backend,
@@ -1231,6 +1199,16 @@ export class Runner implements MainEngine {
                 ? { skipped: { reason: r.fallbackReason, from: { backend: r.fallbackFrom.backend, accountId: r.fallbackFrom.group, model: r.fallbackFrom.model ?? null } } }
                 : {}),
             };
+          },
+          routeUnavailableReason: (agentName) => {
+            const own = cfg.delegate.agents?.[agentName];
+            const def = cfg.delegate.default;
+            const defReason = def
+              ? routeAvailability(def, this.routeDeps).reason ?? '默认路线不可用'
+              : '还没有选择默认委派账号';
+            if (!own) return `未配置该角色的单独路线，默认路线不可用：${defReason}`;
+            const ownReason = ownRouteAvailability(own, this.routeDeps).reason ?? '路线不可用';
+            return `该角色的单独路线不可用：${ownReason}${def ? `；默认路线也不可用：${defReason}` : `；且${defReason}`}`;
           },
           fallbackRoute: (agentName, opts) => {
             const r = fallbackRoute(cfg, agentName, this.routeDeps, opts);
@@ -1286,25 +1264,19 @@ export class Runner implements MainEngine {
       ],
     });
     this.mcp = mcp;
-    const delegate = true;
     const perms = (flags.permissions ?? {}) as { deny?: string[] };
     const baseDeny = (perms.deny ?? []).filter((n) => n !== REQUEST_COMPACTION_TOOL_NAME);
-    const startMode = this.effectiveSubagent(baseDeny);
-    const startDelegateInput =
-      startMode === 'delegate'
-        ? { enabled: this.enabledDelegateCoreAgents(), template: this.mcp?.guidance ?? guidanceTemplate() }
-        : null;
+    const delegateDisabled = baseDeny.includes(DELEGATE_TOOL_NAME);
+    const startDelegateInput = delegateDisabled
+      ? null
+      : { enabled: this.enabledDelegateCoreAgents(), template: this.mcp?.guidance ?? guidanceTemplate() };
     const startDelegatePrompt = startDelegateInput ? renderGuidance(startDelegateInput.template, startDelegateInput.enabled) : '';
     const startGlobalPrompt = readGlobalInjection('main');
     const startCaveman = this.cavemanLevel?.() ?? null;
     const startPeerPrompt = this.peerPrompt?.() ?? '';
     const startReportPrompt = reportPrompt(this.evolveEnabled);
-    const { agents: startAgents } = splitBaseDeny(baseDeny);
     this.startBaseDeny = [...baseDeny];
-    this.startMode = startMode;
-    this.startDelegatePrompt = startDelegatePrompt;
     this.desiredBaseDeny = [...baseDeny];
-    this.desiredMode = startMode;
     this.desiredDelegatePrompt = startDelegatePrompt;
     this._startSnapshot = {
       profileId: startProfileId ?? '',
@@ -1312,18 +1284,13 @@ export class Runner implements MainEngine {
     };
     this._wireTools = null;
     this.liveBaseDeny = [...baseDeny];
-    this.liveMode = startMode;
-    this.liveDisabledAgents = this.disabledAgents
-      ? [...this.disabledAgents(startMode)]
-      : startMode === 'native'
-        ? startAgents
-        : [];
+    this.liveDisabledAgents = this.disabledAgents ? [...this.disabledAgents()] : [];
     this._liveChangedAt = 0;
     this._compactedAt = 0;
     if (!this.getAnnounced()) this.setAnnounced(this.currentAnnounced());
 
     this.syncDelegateHold(baseDeny);
-    const deny = this.withSubagentDeny(baseDeny, startMode);
+    const deny = this.withSubagentDeny(baseDeny);
     const withDeny = deny.length ? { ...flags, permissions: { ...perms, deny } } : flags;
     // API 凭证和当前网关通过私有 --settings 覆盖共享 settings.json 里的同名变量。
     const apiEnv = apiFlagEnv(this.accountDir);
@@ -1342,9 +1309,9 @@ export class Runner implements MainEngine {
     // 会话记录文件尚未写出时一律用 --session-id 按新会话启动，避免首启早退后重发 --resume 报 No conversation found
     const useNew = this.initArgs.isNew || (this.sessionExists ? !this.sessionExists() : false);
     const args = buildArgs(this.sessionId, useNew, this.applied, settings, {
-      delegate,
+      delegate: true,
       delegatePrompt: startDelegateInput,
-      intentTools: delegate,
+      intentTools: true,
       globalPrompt: startGlobalPrompt,
       caveman: startCaveman,
       peerPrompt: startPeerPrompt,
@@ -1364,13 +1331,22 @@ export class Runner implements MainEngine {
       windowsHide: true,
       windowsVerbatimArguments: spec.verbatim,
     });
+    this.proc = proc;
+    this.closed = false;
+    // 先接管退出，再做其余登记。已启动的进程也可能因 kill 失败触发 error。
+    let spawned = proc.pid !== undefined;
+    if (!spawned) proc.once('spawn', () => { spawned = true; });
+    proc.on('error', () => {
+      if (this.proc === proc && !spawned && proc.pid === undefined) this.onClose(null, '无法启动 claude');
+    });
+    proc.once('close', (code, signal) => {
+      if (this.proc === proc) this.onClose(code, signal ? `被信号 ${signal} 终止` : undefined);
+    });
     watchProxyChild(proc, () => this.killSync());
     if (proc.pid) recordChild(proc.pid, 'claude-main', formatSpawnCmd(spec.command, spec.args));
-    this.proc = proc;
     this._startProfileId = startProfileId;
     this._profileId = startProfileId;
     this._startPeerPrompt = startPeerPrompt;
-    this.closed = false;
     this.intentional = false;
     // 之后重启一律用 --resume
     this.initArgs.isNew = false;
@@ -1382,8 +1358,6 @@ export class Runner implements MainEngine {
       this.stderrTail = (this.stderrTail + d.toString('utf8')).slice(-STDERR_TAIL_BYTES);
     });
     proc.stdin!.on('error', () => { /* 进程已退出的 EPIPE，由 close 处理 */ });
-    proc.on('error', (err) => this.onClose(null, `无法启动 claude: ${err.message}`));
-    proc.on('close', (code, signal) => this.onClose(code, signal ? `被信号 ${signal} 终止` : undefined));
 
     if (this.probeMode) {
       this._status = 'idle';
@@ -1396,7 +1370,6 @@ export class Runner implements MainEngine {
     const preHooks: Json[] = [
       { hookCallbackIds: [GATE_HOOK_ID] },
     ];
-    if (this.agentDefaults) preHooks.push({ matcher: 'Agent|Task', hookCallbackIds: [AGENT_HOOK_ID] });
     let rtkOn = false;
     try { rtkOn = !!this.rtkBin?.(); } catch { /* 查不到就不注册 */ }
     if (rtkOn) preHooks.push({ matcher: 'Bash', hookCallbackIds: [RTK_HOOK_ID] });
@@ -1477,8 +1450,7 @@ export class Runner implements MainEngine {
       this.start();
     }
     // 用户发消息时后台预热当前生效的委派后端（不阻塞；已热则无操作），模型派任务时不用等冷启动
-    const eff = this.runningSubagent();
-    if (eff !== 'native') this.prewarmRoutes();
+    if (!this.liveBaseDeny.includes(DELEGATE_TOOL_NAME)) this.prewarmRoutes();
     const uuid = id || randomUUID();
     // /compact 命令与压缩前清单不经 skill 展开或计划交接拼接
     const isCompactCmd = origin === 'compact-request' || origin === 'compact-presend';
@@ -1564,7 +1536,10 @@ export class Runner implements MainEngine {
         if (this.pendingWrites.get(uuid) === token) this.pendingWrites.delete(uuid);
         if (priority) this.stdinWritten.add(uuid);
       })
-      .catch((e) => console.warn(`[runner ${this.sessionId.slice(0, 8)}] 发送失败:`, e instanceof Error ? e.message : e))
+      .catch((e) => {
+        this.idleInjected.delete(uuid);
+        console.warn(`[runner ${this.sessionId.slice(0, 8)}] 发送失败:`, e instanceof Error ? e.message : e);
+      })
       .finally(() => {
         if (this.pendingWrites.get(uuid) === token) this.pendingWrites.delete(uuid);
       });
@@ -1588,6 +1563,7 @@ export class Runner implements MainEngine {
       this.beginTurn();
       this.queueWrite(text, config, uuid);
     } else if (this._status === 'idle') {
+      this.idleInjected.add(uuid);
       this.queueWrite(text, config, uuid);
       // CLI 若没有因此开轮，进程不能永远悬着：补一个空闲回收（开轮时会 clearIdle）
       this.armIdle(this.timings.idleMs);
@@ -1623,12 +1599,14 @@ export class Runner implements MainEngine {
   }
 
   private dropInjected(id: string): void {
+    this.idleInjected.delete(id);
     if (!this.takeInjected(id)) return;
     if (this.limbo && this.canFinishLimbo()) this.finishTurn();
     else if (this.limbo) this.emitWaiting();
   }
 
   private beginTurn(): void {
+    this.idleInjected.clear();
     this.turnSeq++;
     this.buffer = [];
     this.interrupting = false;
@@ -2153,45 +2131,6 @@ export class Runner implements MainEngine {
   }
 
   /**
-   * PreToolUse hook（Agent / Task）：按优先级补全模型与思考强度：
-   * 调用时点名的值 > 类型单独配置（native.agents[type]）> 磁盘自定义智能体 frontmatter（写了就不注入，让 CLI 用定义值）> 原生默认值（native.model / effort）。
-   * subagent_type 缺省视为 general-purpose；fork 必须沿用主会话模型，不补。
-   * 不返回 permissionDecision，权限规则（如停用的智能体）照常生效。
-   */
-  private onAgentHook(requestId: string, input: Json): void {
-    let response: Json = {};
-    try {
-      const ti: Json = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
-      const d = this.agentDefaults?.()?.native;
-      if (d && ti.subagent_type !== 'fork') {
-        const type = typeof ti.subagent_type === 'string' && ti.subagent_type.trim() ? ti.subagent_type.trim() : 'general-purpose';
-        const ov = d.agents?.[type];
-        const def = findDiskAgent(this.accountDir ?? baseClaudeHome(), this.cwd, type);
-        const injectModel = ti.model ? undefined : (ov?.model || (def?.model ? undefined : d.model));
-        const injectEffort = ti.effort ? undefined : (ov?.effort || (def?.effort ? undefined : d.effort));
-        const actualModel = ti.model || ov?.model || (def?.model === 'inherit' ? this.applied.model : def?.model) || d.model;
-        const actualEffort = ti.effort || ov?.effort || def?.effort || d.effort;
-        const updated: Json = { ...ti };
-        if (injectModel) updated.model = injectModel;
-        if (injectEffort) updated.effort = injectEffort;
-        response = {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            updatedInput: updated,
-          },
-        };
-        // 流里的 tool_use 仍是补之前的参数，另发一条事件告诉前端实际值
-        if (typeof input.tool_use_id === 'string' && (actualModel || actualEffort)) {
-          this.pushEvent(agentParamsEvent(input.tool_use_id, actualModel, actualEffort));
-        }
-      }
-    } catch { /* 出错就不介入 */ }
-    try {
-      this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
-    } catch { /* 进程已退出 */ }
-  }
-
-  /**
    * PreToolUse hook（Bash）：工具包 RTK 开着就让 rtk 改写命令（只取 updatedInput，不带权限决定）；
    * 中途被关掉、没装、出错都返回空响应不介入。
    */
@@ -2216,17 +2155,9 @@ export class Runner implements MainEngine {
       const cur = this.currentAnnounced();
       const prev = this.getAnnounced();
       if (prev) {
-        const notice = changeNotice(prev, cur, {
-          wireTools: this._wireTools,
-          delegatePrompt: this.startDelegatePrompt
-            ? ''
-            : delegatePrompt(this.enabledDelegateCoreAgents(), this.mcp?.guidance),
-        });
+        const notice = changeNotice(prev, cur, { wireTools: this._wireTools });
         if (notice) parts.push(notice);
-        this.setAnnounced({
-          ...cur,
-          delegatePromptSent: cur.delegatePromptSent || prev.delegatePromptSent || (!!notice && cur.mode === 'delegate'),
-        });
+        this.setAnnounced(cur);
       } else {
         this.setAnnounced(cur);
       }
@@ -2250,10 +2181,11 @@ export class Runner implements MainEngine {
     let response: Json = {};
     try {
       if (this._draining) {
-        this._drainStoppedInTurn = true;
+        const stop = this._drainReason !== 'handoff' || ![...this.activeToolUses].some(id => id !== input.tool_use_id);
+        if (stop) this._drainStoppedInTurn = true;
         const stopReason = DRAIN_STOP_REASONS[this._drainReason];
         response = {
-          continue: false,
+          ...(stop ? { continue: false } : {}),
           stopReason,
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
@@ -2320,7 +2252,8 @@ export class Runner implements MainEngine {
             },
           };
         }
-        if (this._draining) {
+        if (this._draining && (this._drainReason !== 'handoff' ||
+            ![...this.activeToolUses].some(id => id !== toolUseId))) {
           this._drainStoppedInTurn = true;
           response = {
             ...response,
@@ -2339,7 +2272,10 @@ export class Runner implements MainEngine {
   private onPostToolBatchHook(requestId: string, input: Json): void {
     let response: Json = {};
     try {
-      const enabled = this.mcp && this.liveMode === 'delegate' && this.enabledDelegateCoreAgents().size > 0;
+      const enabled =
+        !!this.mcp &&
+        !this.liveBaseDeny.includes(DELEGATE_TOOL_NAME) &&
+        this.enabledDelegateCoreAgents().size > 0;
       const rawCalls = Array.isArray(input.tool_calls) ? input.tool_calls : [];
       const hasAgentId = typeof input.agent_id === 'string' && input.agent_id.length > 0;
       if (enabled && !hasAgentId && rawCalls.length > 0) {
@@ -2606,6 +2542,14 @@ export class Runner implements MainEngine {
 
   // ───────────── 中断 ─────────────
 
+  private cancelOpenPrompts(): void {
+    this.cancelAllIntents();
+    for (const p of this.prompts) {
+      if (p.kind !== 'intent') this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
+    }
+    this.clearPrompts();
+  }
+
   interrupt(): void {
     if (!this.alive || (this._status !== 'running' && this._status !== 'starting')) return;
     this.interrupting = true;
@@ -2619,11 +2563,7 @@ export class Runner implements MainEngine {
     else this.advisor?.cancelRequest();
     this.evolve?.monitor.cancelOpen({ sessionId: this.sessionId, scope: 'main' });
     // 卡在等用户回应的工具先拒掉，CLI 才能顺利走中断流程
-    this.cancelAllIntents();
-    for (const p of this.prompts) {
-      if (p.kind !== 'intent') this.respondPrompt(p.id, { behavior: 'deny', message: 'The user interrupted.' });
-    }
-    this.clearPrompts();
+    this.cancelOpenPrompts();
     const seq = this.turnSeq;
     this.control
       .request('interrupt')
@@ -2632,6 +2572,8 @@ export class Runner implements MainEngine {
         if (this.turnSeq === seq && this.limbo) this.finishTurn();
       })
       .catch(() => {});
+    // 交接只请求停止生成，等真实的 result / 进程退出，不启用强杀计时器。
+    if (this._drainReason === 'handoff') return;
     if (this.killTimer) clearTimeout(this.killTimer);
     this.killTimer = setTimeout(() => {
       this.killTimer = null;
@@ -2784,8 +2726,6 @@ export class Runner implements MainEngine {
           this.onCanUseTool(id, msg.request);
         } else if (typeof id === 'string' && msg.request?.subtype === 'mcp_message' && this.mcp && msg.request.server_name === MCP_SERVER) {
           this.onMcpMessage(id, msg.request.message ?? {});
-        } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === AGENT_HOOK_ID) {
-          this.onAgentHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === GATE_HOOK_ID) {
           this.onGateHook(id, msg.request.input ?? {});
         } else if (typeof id === 'string' && msg.request?.subtype === 'hook_callback' && msg.request.callback_id === PROMPT_HOOK_ID) {
@@ -2966,17 +2906,21 @@ export class Runner implements MainEngine {
     return n;
   }
 
-  /** 当前在 limbo 等后台时的明细；非 limbo 返回 null */
-  waitingDetail(): WaitingDetail | null {
-    if (!this.limbo) return null;
+  /** 默认只返回 limbo 明细；交接检查时额外读取执行中、空闲注入中的状态。 */
+  waitingDetail(includeActive = false): WaitingDetail | null {
+    if (!this.limbo && !includeActive) return null;
     const src = this.delegateJobs ?? this.localJobs;
     const delegates =
       typeof src?.list === 'function'
         ? src.list().filter((j) => (j.state === 'running' || j.state === 'resuming') && j.background).length
         : src?.hasBackground?.() ? 1 : 0;
     const awaited = this.awaitedTaskCount();
-    const queued = this.queue.filter((q) => !q.held).length + this.injected.size;
+    const queued = this.queue.filter((q) => !q.held).length + this.injected.size + this.idleInjected.size;
     return { delegates, awaited, queued };
+  }
+
+  settleWaiting(): void {
+    if (this.limbo && this.canFinishLimbo()) this.finishTurn();
   }
 
   private emitWaiting(): void {
@@ -3252,6 +3196,7 @@ export class Runner implements MainEngine {
     this._phase = phase;
     this._phaseToolUseId = tid;
     this.hooks.onPhase?.(phase, tid);
+    if (phase !== 'tool-running') this.stopAtHandoffBoundary();
   }
 
   private syncPhase(): void {
@@ -3275,6 +3220,7 @@ export class Runner implements MainEngine {
     if (this._status === s && !error) return;
     this._status = s;
     this.hooks.onStatus(s, error);
+    if (s === 'running') this.stopAtHandoffBoundary();
   }
 
   // ───────────── 空闲回收 ─────────────
@@ -3328,6 +3274,14 @@ export class Runner implements MainEngine {
   private onClose(code: number | null, why?: string): void {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.finishClose(code, why);
+    } finally {
+      this.hooks.onExit();
+    }
+  }
+
+  private finishClose(code: number | null, why?: string): void {
     this.mcp?.abortAll();
     for (const release of this.releaseDelegateHolds) release();
     this.releaseDelegateHolds = [];
@@ -3337,6 +3291,7 @@ export class Runner implements MainEngine {
     this.control.rejectAll('claude 进程已退出');
     this.setQueue([]); // 进程没了，排队的消息也没了
     this.injected.clear();
+    this.idleInjected.clear();
     this.tasks.clear();
     this.toolUses.clear();
     this.activeToolUses.clear();
@@ -3405,6 +3360,5 @@ export class Runner implements MainEngine {
         this.hooks.onStopped?.({ kind: classified.kind, reason: error });
       }
     }
-    this.hooks.onExit();
   }
 }

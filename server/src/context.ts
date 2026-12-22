@@ -6,7 +6,7 @@ import type { DiskSkill } from './skillsDisk.js';
 import { engineToolLoad, type EngineExposure } from './engine/kit/catalog.js';
 import type { EngineId } from './engine/types.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type SubagentMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { compareSkills, correctAgentTokens, isCosyeeSkill, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -34,12 +34,8 @@ export interface ContextExtra {
   mcpStatus?: Raw | null;
   /** Cosyee 保存的已停用内置工具 */
   disabledTools?: string[] | null;
-  /** Cosyee 保存的已关闭智能体（按模式分开） */
-  disabledAgents?: Record<SubagentMode, readonly string[]> | null;
-  /** 本会话当前运行模式下实际生效的已关闭智能体名单（用于修正 Custom agents 统计；缺省时回退到 disabledAgents 对应模式） */
-  sessionDisabledAgents?: readonly string[] | null;
-  /** Cosyee 保存的「原生子代理」开关 */
-  nativeAgents?: boolean | null;
+  /** Cosyee 保存的已关闭委派角色名单 */
+  disabledAgents?: readonly string[] | null;
   /** 内置工具名（init.tools 去掉 mcp__ 工具） */
   tools?: string[] | null;
   /** 斜杠命令名（system/init 的 slash_commands 或 initialize 的 commands） */
@@ -535,10 +531,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     skills: buildSkills(raw, extra),
     mcpServers: withCosyeeDefs(buildMcpServers(mcpTools, extra.mcpStatus)),
     ...(extra.disabledTools ? { disabledTools: [...extra.disabledTools] } : {}),
-    ...(extra.disabledAgents
-      ? { disabledAgents: { native: [...extra.disabledAgents.native], delegate: [...extra.disabledAgents.delegate] } }
-      : {}),
-    ...(typeof extra.nativeAgents === 'boolean' ? { nativeAgents: extra.nativeAgents } : {}),
+    ...(extra.disabledAgents ? { disabledAgents: [...extra.disabledAgents] } : {}),
     ...(extra.agentDescriptions?.size
       ? { agentDescriptions: Object.fromEntries([...extra.agentDescriptions].map(([k, v]) => [k, clip(v)])) }
       : {}),
@@ -554,10 +547,6 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     ...(extra.resetPending ? { resetPending: true } : {}),
     at,
   };
-  if (typeof extra.nativeAgents === 'boolean') {
-    const mode: SubagentMode = extra.nativeAgents ? 'native' : 'delegate';
-    const disabled = extra.sessionDisabledAgents ?? extra.disabledAgents?.[mode] ?? [];
-    return correctAgentTokens(usage, { delegate: !extra.nativeAgents, disabledAgents: disabled });
-  }
-  return usage;
+  // 主会话永久只走 Cosyee 委派：原生 Agent 工具始终被禁用，Custom agents 实际不发送
+  return correctAgentTokens(usage);
 }

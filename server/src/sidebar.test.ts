@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { scheduler } from './scheduler/index.js';
 import { encodeCwd, isSessionUuid } from './paths.js';
 import { AUTO_PIN_IDLE_MS, Pins } from './pins.js';
@@ -18,32 +20,32 @@ import { StateStore, Workspaces } from './workspaces.js';
 const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
 const A = '356bef19-b6ff-4428-a37c-12134e4e2bfd';
 const B = '11111111-2222-4333-8444-555555555555';
-const CWD = 'F:\\Cosyee\\spike\\fake-ws';
-const CWD2 = 'F:\\Cosyee\\spike\\other-ws';
+let CWD: string;
+let CWD2: string;
 
 let tmp: string;
-let prevClaude: string | undefined;
-let prevHome: string | undefined;
+const stores = new TestStores();
 
 beforeAll(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sidebar-'));
-  prevClaude = process.env.CLAUDE_CONFIG_DIR;
-  prevHome = process.env.COSYEE_HOME;
-  process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
-  process.env.COSYEE_HOME = path.join(tmp, 'home');
+  stubFixtureHome(tmp);
+  CWD = path.join(tmp, 'fake-ws');
+  CWD2 = path.join(tmp, 'other-ws');
 });
 
+afterEach(() => stores.close());
 afterAll(() => {
-  if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-  else process.env.CLAUDE_CONFIG_DIR = prevClaude;
-  if (prevHome === undefined) delete process.env.COSYEE_HOME;
-  else process.env.COSYEE_HOME = prevHome;
+  vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-let n = 0;
-function newStore(): StateStore {
-  return new StateStore(path.join(tmp, `state-${n++}.json`));
+function stateFile(): string {
+  return path.join(fs.mkdtempSync(path.join(tmp, 'state-')), 'state.json');
+}
+function newStore(file = stateFile()): StateStore {
+  const store = stores.track(new StateStore(file));
+  void store.accountDb; // 加载失败也会返回空状态，不能当成新建成功。
+  return store;
 }
 
 /** 在临时 projects 下放一个会话：<uuid>.jsonl + <uuid>/subagents/x.jsonl */
@@ -320,7 +322,7 @@ describe('DotState：状态点优先级与变化回调', () => {
 
 describe('state.json 读取容错', () => {
   it('缺字段 / 垃圾值都不会炸，已删除的不会同时置顶', async () => {
-    const f = path.join(tmp, 'garbage.json');
+    const f = stateFile();
     fs.writeFileSync(
       f,
       JSON.stringify({
@@ -330,22 +332,22 @@ describe('state.json 读取容错', () => {
         deleted: { a: { cwd: CWD, title: 9, deletedAt: 3 } },
       }),
     );
-    const s = new StateStore(f).state;
+    const s = newStore(f).state;
     expect(s.pinned).toEqual({});
     expect(s.autoPinned).toEqual({});
     expect(s.deleted).toEqual({ a: { cwd: CWD, title: '', deletedAt: 3 } });
-    expect(new StateStore(path.join(tmp, 'nope.json')).state.deleted).toEqual({});
+    expect(newStore().state.deleted).toEqual({});
   });
 
   it('pinned / autoPinned / deleted 落盘后能读回', async () => {
-    const f = path.join(tmp, 'roundtrip.json');
-    const st = new StateStore(f);
+    const f = stateFile();
+    const st = newStore(f);
     st.state.pinned.a = { cwd: CWD, pinnedAt: 7 };
     st.state.autoPinned.b = { cwd: CWD, at: 8 };
     st.state.deleted.c = { cwd: CWD2, title: 'T', deletedAt: 9 };
     st.save();
-    await st.idle();
-    const back = new StateStore(f).state;
+    await stores.close();
+    const back = newStore(f).state;
     expect(back.pinned.a).toEqual({ cwd: CWD, pinnedAt: 7 });
     expect(back.autoPinned.b).toEqual({ cwd: CWD, at: 8 });
     expect(back.deleted.c).toEqual({ cwd: CWD2, title: 'T', deletedAt: 9 });
@@ -526,7 +528,8 @@ describe('Trash：永久删除的路径校验', () => {
 
 describe('Workspaces：移到最前 / 从列表移除', () => {
   function make() {
-    const store = newStore();
+    const file = stateFile();
+    const store = newStore(file);
     const ws = new Workspaces(store);
     const dirs = ['w1', 'w2', 'w3'].map((n) => {
       const d = path.join(tmp, 'ws', n);
@@ -535,15 +538,15 @@ describe('Workspaces：移到最前 / 从列表移除', () => {
       return d;
     });
     for (const d of dirs) ws.add(d);
-    return { store, ws, dirs };
+    return { file, ws, dirs };
   }
 
   it('moveToTop 持久化新顺序；不在列表里 404', async () => {
-    const { store, ws, dirs } = make();
+    const { file, ws, dirs } = make();
     ws.moveToTop(dirs[2]!);
     expect(ws.list().list.map((w) => w.name)).toEqual(['w3', 'w1', 'w2']);
-    await store.idle();
-    expect(new Workspaces(new StateStore(path.join(tmp, `state-${n - 1}.json`))).list().list.map((w) => w.name)).toEqual(['w3', 'w1', 'w2']);
+    await stores.close();
+    expect(new Workspaces(newStore(file)).list().list.map((w) => w.name)).toEqual(['w3', 'w1', 'w2']);
     expect(() => ws.moveToTop(path.join(tmp, 'ws', 'zzz'))).toThrow(/不在列表/);
   });
 
@@ -603,7 +606,7 @@ describe('HTTP 接口', () => {
     srv = await startServer({
       port: 0,
       webDist: null,
-      stateFile: path.join(fs.mkdtempSync(path.join(tmp, 'cosyee-state-')), 'http-state.json'),
+      stateFile: stateFile(),
       spawner: (c, a) => revealed.push([c, ...a]),
     });
     base = `http://127.0.0.1:${srv.port}`;

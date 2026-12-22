@@ -94,7 +94,9 @@ export const DELEGATE_TOOL_BASE = {
     'Launch a delegate agent on a self-contained task in the same directory. Respect each role’s scope. Use enabled agents only and report blockers when required capabilities are unavailable.',
     '',
     '- It starts cold and cannot see this conversation, so the prompt must be complete.',
-    '- Use separate agents for investigation, implementation and independent verification. ' + CONTINUATION_RULE,
+    '- Respect the user’s division of work. You can delegate just one step: investigation, implementation or independent verification. Simple lookups, local edits and routine checks can be done directly.',
+    '- Deep research must be delegated to an enabled investigation agent. Hand off existing leads if a lookup becomes an in-depth investigation. If none is available, report that part as blocked and continue independent work.',
+    '- Prefer delegation for independent review or time-consuming tasks that can run in parallel. ' + CONTINUATION_RULE,
     '- Follow-ups include corrections, retries, questions about results and resuming interrupted work within that role.',
     "- The agent's final reply is not shown to the user: relay what matters, and review the key diff and evidence against your acceptance criteria.",
     '- Runs in the background by default: the call returns a conversation_id at once, so carry on with other work (or end your turn if there is none). On completion a <delegate-notification> with a result_id arrives automatically; read it with delegate_result when you are ready for it.',
@@ -243,8 +245,10 @@ export const DELEGATE_AUX_TOOL_NAMES: readonly string[] = DELEGATE_TOOL_NAMES.fi
  */
 export const NATIVE_SUBAGENT_TOOLS: readonly string[] = [
   'Agent',
+  'Task',
   'SendMessage',
   'ListAgents',
+  'ListPeers',
   'TeamCreate',
   'TeamDelete',
 ];

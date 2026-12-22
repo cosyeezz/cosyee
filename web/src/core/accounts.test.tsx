@@ -3,7 +3,8 @@ import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type AccountDelta, type AccountFamily, type AccountSnapshot, type ServerMsg, type SubagentState } from '@cosyee/shared';
-import { useSubagentEvents } from '../app/MainApp';
+import { MainApp, useSubagentEvents } from '../app/MainApp';
+import * as shell from '../ui/layout/AppShell';
 import { useSubagents } from '../app/useSubagents';
 import { api, socket } from './api';
 import { accountStore, changeDisplayGroup, purgeAccount, refreshAccount, useAccountSnapshot, useAppAccountSnapshot } from './accounts';
@@ -121,6 +122,71 @@ it('授权前不读，首连与热开不重复，旧通知不重读，HTTP/WS �
   expect(urls()).toEqual([snapshotUrl, '/api/accounts/label?accountDelta=1', '/api/accounts/refresh', snapshotUrl, snapshotUrl]);
 });
 
+it('引擎目录兼容无参及旧双参，指定引擎只发一个参数，空值被拒时不重试全量', async () => {
+  const all = ['claude', 'agy', 'codex', 'pi'].map(id => ({ id, models: [] }));
+  reply(all);
+  reply(all);
+  reply([all[2]]);
+  expect(await api.engines()).toEqual(all);
+  expect(await api.engines('default', true)).toEqual(all);
+  expect(await api.engines(undefined, false, 'codex')).toEqual([all[2]]);
+  fetcher.mockResolvedValueOnce(Response.json({}, { status: 400 }));
+  // 模拟非 TS 调用方传空串，不能被当成「没指定引擎」。
+  await expect(api.engines('default', false, '' as never)).rejects.toMatchObject({ status: 400 });
+  expect(urls()).toEqual([
+    '/api/engines', '/api/engines?account=default&refresh=1',
+    '/api/engines?engine=codex', '/api/engines?account=default&engine=',
+  ]);
+});
+
+it('主窗口初始化不探测同名账号；展开主会话模型菜单只请求当前 Codex，关闭和重开复用', async () => {
+  const row = {
+    id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
+    showInQuota: true, maxRuns: 12, displayGroupId: null,
+    login: { status: 'loggedIn', checkedAt: 1, expiresAt: null, lastLoginAt: 1 },
+    quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+  } as const;
+  const data: AccountSnapshot = { ...snapshot(1), rows: [
+    { ...row, family: 'claude', name: '订阅' }, { ...row, family: 'codex', authMode: 'chatgpt' },
+  ] };
+  const session = { id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: 1, dot: null, pinned: null, engine: 'codex', account: 'default' };
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.spyOn(shell, 'AppShell').mockImplementation(({ main }) => <>{main}</>);
+  vi.spyOn(socket, 'acquire').mockReturnValue(() => {});
+  vi.spyOn(socket, 'send').mockImplementation(() => {});
+  fetcher.mockImplementation(async input => {
+    const url = String(input);
+    if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' } });
+    if (url === snapshotUrl) return Response.json(data);
+    if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
+    if (url.startsWith('/api/sessions?')) return Response.json([session]);
+    if (url === '/api/pins' || url === '/api/deleted') return Response.json([]);
+    if (url.includes('/history?')) return Response.json({ entries: [] });
+    if (url === '/api/engines?account=default&engine=codex') return Response.json([{ id: 'codex', models: [{ id: 'm', name: 'Mock' }] }]);
+    return Response.json(null);
+  });
+  const requests = () => urls().filter(url => /^\/api\/(engines|models|delegate\/models)(\?|$)/.test(String(url)));
+  document.body.appendChild(host);
+  root = createRoot(host);
+  try {
+    await act(async () => root!.render(<MainApp />));
+    expect(urls()).toContain(snapshotUrl);
+    expect(requests()).toEqual([]);
+    const trigger = host.querySelector<HTMLButtonElement>('.cz-composer__foot .cz-model__trigger')!;
+    await act(async () => trigger.click());
+    expect(requests()).toEqual(['/api/engines?account=default&engine=codex']);
+    await act(async () => trigger.click());
+    await act(async () => trigger.click());
+    expect(requests()).toEqual(['/api/engines?account=default&engine=codex']);
+  } finally {
+    act(() => root!.unmount());
+    root = null;
+    host.remove();
+    localStorage.clear();
+  }
+});
+
 it('MainApp 委派监听：账号选项帧不读快照、配置或模型，裸通知和重连各读一次配置', async () => {
   let open!: () => void;
   let send!: (m: ServerMsg) => void;
@@ -132,7 +198,7 @@ it('MainApp 委派监听：账号选项帧不读快照、配置或模型，裸�
     close() {}
   });
   const initial: SubagentState = {
-    config: DEFAULT_SUBAGENTS, effective: 'native', routeFallbacks: {}, accountOptionsRevision: 0,
+    config: DEFAULT_SUBAGENTS, routeFallbacks: {}, accountOptionsRevision: 0,
     accounts: [{ backend: 'codex', group: 'codex', id: 'a', label: '初始' }],
   };
   const change: ServerMsg = { t: 'subagents.changed', accountPatch: {

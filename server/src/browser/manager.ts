@@ -64,12 +64,16 @@ const CMD_TIMEOUT_MS = 30_000;
 const RELEASE_GONE =
   /EOF while parsing|no response came back|Invalid response|not running|no (such )?session|daemon (exited|closed|stopped)|connection (refused|reset|closed|aborted)|ECONNREFUSED|ECONNRESET|EPIPE|broken pipe|os error (2|109|232|10053|10054|10061)\b/i;
 const AI_ACTIVE_MS = 3_000;
+/** 中转指令触发的状态/页签广播合并窗口（尾沿触发） */
+const TABS_BROADCAST_MS = 150;
 const IDLE_CLOSE_MS = 60 * 60_000;
 const UPLOAD_TTL_MS = 60 * 60_000;
 export const UPLOAD_MAX_BYTES = 200 * 1024 * 1024;
 const PROFILE_CLEANUP_POLL_MS = 200;
 const PROFILE_CLEANUP_TIMEOUT_MS = 5_000;
 const CHILD_POLL_MS = 2_000;
+/** 没有前端面板、只剩后台子代理页签时的轮询间隔 */
+const CHILD_POLL_IDLE_MS = 10_000;
 const BROWSER_IDLE_JOB = 'browser.idle';
 const BROWSER_UPLOAD_JOB = 'browser.upload.cleanup';
 const USER_CONTROL_BUSY = '用户已接管该页签，停下来结束本轮，等用户点「继续」';
@@ -461,6 +465,8 @@ export class BrowserSession {
   private childTimer: NodeJS.Timeout | null = null;
   private childBusy = false;
   private childAgain = false;
+  private childPollActive = false;
+  private tabsBroadcastTimer: NodeJS.Timeout | null = null;
   private windowSyncTimer: NodeJS.Timeout | null = null;
   /** Chrome 空闲退出后主会话按网址重建页签的并发去重表 */
   private preparingAgentWindow?: Promise<void>;
@@ -1248,14 +1254,14 @@ export class BrowserSession {
         this.targetAiTimers.delete(targetId);
         if (this.targetAiActive.delete(targetId)) {
           this.broadcastState();
-          this.broadcastTabs();
+          this.scheduleBroadcastTabs();
         }
       }, AI_ACTIVE_MS);
       timer.unref?.();
       this.targetAiTimers.set(targetId, timer);
       if (!wasActive) {
         this.broadcastState();
-        this.broadcastTabs();
+        this.scheduleBroadcastTabs();
       }
     }
     this.touchIdle();
@@ -1844,25 +1850,72 @@ export class BrowserSession {
     this.cast.broadcast(msg, false);
   }
 
+  /** 中转指令频繁触发活跃态变化时合并页签广播，150ms 内只发最后一次 */
+  private scheduleBroadcastTabs(): void {
+    if (this.tabsBroadcastTimer) return;
+    this.tabsBroadcastTimer = setTimeout(() => {
+      this.tabsBroadcastTimer = null;
+      this.broadcastTabs();
+    }, TABS_BROADCAST_MS);
+    this.tabsBroadcastTimer.unref?.();
+  }
+
+  private cancelTabsBroadcast(): void {
+    if (!this.tabsBroadcastTimer) return;
+    clearTimeout(this.tabsBroadcastTimer);
+    this.tabsBroadcastTimer = null;
+  }
+
   private startChildPoll(): void {
-    if (this.childTimer) return;
-    this.childTimer = setInterval(() => void this.refreshChildren(), CHILD_POLL_MS);
-    this.childTimer.unref?.();
+    if (this.childPollActive) {
+      // 已有轮询从空闲退避中恢复：新前端连接接入后立即改回 2s 节奏
+      if (this.childTimer) {
+        clearTimeout(this.childTimer);
+        this.childTimer = null;
+      }
+      this.scheduleChildPoll();
+      return;
+    }
+    this.childPollActive = true;
     scheduler.observe({
       id: `browser.children.poll:${this.opts.profileId}`,
       title: '浏览器子进程和标签轮询',
       group: 'browser',
+      // 有前端面板时 2s；只剩后台子代理页签时自适应退避到 10s（见 scheduleChildPoll）
       intervalMs: CHILD_POLL_MS,
       note: '未收编：强实时轮询',
       owner: `browser:${this.opts.profileId}`,
     });
     void this.refreshChildren();
+    this.scheduleChildPoll();
+  }
+
+  private scheduleChildPoll(): void {
+    if (!this.childPollActive || this.childTimer) return;
+    const delay = this.cast.clientCount() > 0
+      ? CHILD_POLL_MS
+      : this.ownership.hasNonUserTabs()
+        ? CHILD_POLL_IDLE_MS
+        : null;
+    if (delay === null) {
+      this.stopChildPoll();
+      return;
+    }
+    this.childTimer = setTimeout(() => {
+      this.childTimer = null;
+      void this.refreshChildren().finally(() => {
+        if (this.childPollActive && !this.childTimer) this.scheduleChildPoll();
+      });
+    }, delay);
+    this.childTimer.unref?.();
   }
 
   private stopChildPoll(): void {
-    if (!this.childTimer) return;
-    clearInterval(this.childTimer);
-    this.childTimer = null;
+    this.childPollActive = false;
+    if (this.childTimer) {
+      clearTimeout(this.childTimer);
+      this.childTimer = null;
+    }
     scheduler.unobserve(`browser.children.poll:${this.opts.profileId}`);
   }
 
@@ -2297,6 +2350,7 @@ export class BrowserSession {
     this.pickPrevDisplay = null;
     this.cancelPanelFollowTimer();
     this.cancelWindowSync();
+    this.cancelTabsBroadcast();
     await this.cast.setViewportOverride(null);
     if (!opts?.keepClients) this.panelSize = null;
     this.stopChildPoll();
@@ -2346,6 +2400,7 @@ export class BrowserSession {
     this.wakePauseWaiters(true);
     this.stopChildPoll();
     this.cancelWindowSync();
+    this.cancelTabsBroadcast();
     this.ownership.dispose();
     for (const id of [...this.uploads.keys()]) this.cleanupUpload(id);
     this.cast.closeAllClients(1001, 'disposing');

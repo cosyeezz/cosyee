@@ -4,37 +4,45 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { setActiveConfigDir } from './paths.js';
-import { sanitizeQuotaPanelAccounts, StateStore, Workspaces } from './workspaces.js';
+import { sanitize, sanitizeQuotaPanelAccounts, StateStore, Workspaces } from './workspaces.js';
 
 let tmp: string;
 let base: string;
 let root: string;
-const saved: Record<string, string | undefined> = {};
+const stores: StateStore[] = [];
+let instance: Accounts | undefined;
+
+async function openStore() {
+  const store = new StateStore(path.join(tmp, 'state.json'));
+  stores.push(store);
+  await store.load();
+  return store;
+}
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-panel-'));
   base = path.join(tmp, 'claude');
   root = path.join(tmp, 'accounts');
   fs.mkdirSync(base, { recursive: true });
-  for (const k of ['CLAUDE_CONFIG_DIR', 'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_HOME']) saved[k] = process.env[k];
-  process.env.CLAUDE_CONFIG_DIR = base;
-  process.env.COSYEE_ACCOUNTS_DIR = root;
-  process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = path.join(tmp, 'subagents');
-  process.env.COSYEE_HOME = path.join(tmp, 'home');
+  for (const key of ['HOME', 'USERPROFILE', 'COSYEE_HOME', 'COSYEE_SUBAGENT_ACCOUNTS_DIR']) vi.stubEnv(key, path.join(tmp, key));
+  vi.stubEnv('CLAUDE_CONFIG_DIR', base);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', root);
   setActiveConfigDir(null);
 });
 
-afterEach(() => {
-  setActiveConfigDir(null);
-  for (const [k, v] of Object.entries(saved)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
+afterEach(async () => {
+  instance?.dispose();
+  instance = undefined;
+  for (const store of stores.splice(0)) {
+    try { await store.idle(); } finally { store.closeAccounts(); }
   }
-  fs.rmSync(tmp, { recursive: true, force: true });
+  setActiveConfigDir(null);
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 
 const writeJson = (f: string, j: unknown) => {
@@ -50,12 +58,12 @@ function loginFiles(dir: string, uuid: string, name: string) {
 function addAccount(store: StateStore, id: string, n: number) {
   const dir = path.join(root, id);
   loginFiles(dir, `u-${id}`, `W${n}`);
-  store.state.accounts.list.push({ id, label: '', dir, createdAt: n });
+  store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label: '', dir, createdAt: n } }]);
 }
 
-function makeAccounts() {
+async function makeAccounts() {
+  const store = await openStore();
   loginFiles(base, 'u-default', 'Main');
-  const store = new StateStore(path.join(tmp, 'state.json'));
   addAccount(store, 'work0001', 1);
   addAccount(store, 'work0002', 2);
   const accounts = new Accounts({
@@ -68,6 +76,7 @@ function makeAccounts() {
       throw new Error('不应登录');
     },
   });
+  instance = accounts;
   accounts.init();
   return { store, accounts };
 }
@@ -81,26 +90,28 @@ describe('存储：quotaPanelAccounts', () => {
       'claude:default',
       'pi:pppp1111',
     ]);
-    const file = path.join(tmp, 'state.json');
-    writeJson(file, { quotaPanelAccounts: ['claude:default', 'nope:1', 5] });
-    expect(new StateStore(file).state.quotaPanelAccounts).toEqual(['claude:default']);
-    writeJson(file, { quotaPanelAccounts: 'x' });
-    expect(new StateStore(file).state.quotaPanelAccounts).toBeUndefined();
+    expect(sanitize({ quotaPanelAccounts: ['claude:default', 'nope:1', 5] }).quotaPanelAccounts).toEqual(['claude:default']);
+    expect(sanitize({ quotaPanelAccounts: 'x' }).quotaPanelAccounts).toBeUndefined();
   });
 
   it('未设置全部显示；首次设置按 allKeys 初始化；落盘后可重载', async () => {
-    const file = path.join(tmp, 'state.json');
-    const store = new StateStore(file);
+    const store = await openStore();
+    store.accountDb.write([
+      { op: 'add', family: 'codex', account: { id: 'abcd1234', label: '', dir: path.join(tmp, 'abcd1234'), createdAt: 1 } },
+      { op: 'add', family: 'pi', account: { id: 'pppp1111', label: '', dir: path.join(tmp, 'pppp1111'), createdAt: 2, provider: 'test', authType: 'oauth' } },
+    ]);
     expect(store.isShownInQuota('codex', 'abcd1234')).toBe(true);
     expect(store.setShownInQuota('codex', 'abcd1234', false, ['codex:abcd1234', 'pi:pppp1111'])).toBe(true);
-    expect(store.state.quotaPanelAccounts).toEqual(['pi:pppp1111']);
+    expect(store.accountDb.snapshot().quotaPanelAccounts).toEqual(['pi:pppp1111']);
     expect(store.isShownInQuota('pi', 'pppp1111')).toBe(true);
     expect(store.isShownInQuota('codex', 'abcd1234')).toBe(false);
     expect(store.isShownInQuota('pi', 'new00001')).toBe(false);
     expect(store.setShownInQuota('codex', 'abcd1234', false, [])).toBe(false);
     expect(store.setShownInQuota('codex', 'abcd1234', true, [])).toBe(true);
     await store.idle();
-    expect(new StateStore(file).state.quotaPanelAccounts).toEqual(['pi:pppp1111', 'codex:abcd1234']);
+    store.closeAccounts();
+    const reloaded = await openStore();
+    expect(reloaded.accountDb.snapshot().quotaPanelAccounts).toEqual(['pi:pppp1111', 'codex:abcd1234'].sort());
   });
 });
 
@@ -139,8 +150,9 @@ describe('HTTP /api/quota-panel-account', () => {
   }
 
   it('默认全显示；首次关闭一个其余仍显示；新增账号默认不显示；可重新打开；非法 body 400', async () => {
-    const { store, accounts } = makeAccounts();
+    const { store, accounts } = await makeAccounts();
     const agyList = [{ id: 'agy00001', label: 'A1', plan: null, loggedIn: true, active: true, isDefault: false, running: 0 }];
+    store.accountDb.write([{ op: 'add', family: 'agy', account: { id: 'agy00001', label: 'A1', dir: path.join(tmp, 'agy00001'), createdAt: 1 } }]);
     const { req, close } = await serve({
       store,
       accounts,
@@ -152,7 +164,7 @@ describe('HTTP /api/quota-panel-account', () => {
       return Object.fromEntries(rows.map((a) => [a.id, a.showInQuota]));
     };
     try {
-      expect(store.state.quotaPanelAccounts).toBeUndefined();
+      expect(store.accountDb.snapshot().quotaPanelAccounts).toBeUndefined();
       expect(await shownOf()).toEqual({ [DEFAULT_ID]: true, work0001: true, work0002: true });
       expect(agyList.every((a) => store.isShownInQuota('agy', a.id))).toBe(true);
 
@@ -160,14 +172,14 @@ describe('HTTP /api/quota-panel-account', () => {
       expect((await post({ family: 'claude', id: 'BAD!', shown: false })).status).toBe(400);
       expect((await post({ family: 'claude', id: 'work0001', shown: 'no' })).status).toBe(400);
       expect((await post({ family: 'claude', id: 'gone0001', shown: false })).status).toBe(404);
-      expect(store.state.quotaPanelAccounts).toBeUndefined();
+      expect(store.accountDb.snapshot().quotaPanelAccounts).toBeUndefined();
 
       const ok = await post({ family: 'claude', id: 'work0001', shown: false });
       expect(ok.status).toBe(200);
       expect(ok.json).toEqual({ ok: true });
       expect(await shownOf()).toEqual({ [DEFAULT_ID]: true, work0001: false, work0002: true });
       expect(store.isShownInQuota('agy', 'agy00001')).toBe(true);
-      expect(store.state.quotaPanelAccounts).toContain('agy:agy00001');
+      expect(store.accountDb.snapshot().quotaPanelAccounts).toContain('agy:agy00001');
 
       addAccount(store, 'work0003', 3);
       accounts.init();

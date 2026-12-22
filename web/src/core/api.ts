@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroLoginStatus, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentMode, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  AccountTestResult, AccountUsage, ResetProbeStatus, AgyAccountList, AgyResetProbeStatus, AgyTestResult, HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, CodeBuddyAccountList, CodeBuddyLoginMethod, DshAccountList, DshLoginMethod, DelegateAccountGroup, AccountFamily, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, CodexAccountList, CodexLoginMethod, PiAccountList, PiLoginMethod, DelegateModelList, Account, AccountDedupeResult, AccountList, AccountLogin, ApiAuthType, ApiModelListing, ApiModelMap, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, Effort, ExecResult, ExecStreamMsg, FilePreview, KiroBalance, KiroLoginMethod, KiroLoginStatus, KiroStatus, ModelMapOptions, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   AccountDisplayGroupRequest, AccountMutationResult, AccountPurgeRequest, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
@@ -140,7 +140,7 @@ export function advanceAuthEpoch() {
 }
 const authEndpoint = (url: string) => url === '/api/bootstrap' || url === '/api/accounts/snapshot';
 const accountFeatureRequest = (url: string) =>
-  /^\/api\/(?:account(?:[/?]|$)|account-usage\?|handoff-prefs(?:\?|$)|delegate\/models(?:\?|$)|kiro\/login\/|(?:models|engines)(?:\?|$)|(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$))/.test(url);
+  /^\/api\/(?:account(?:[/?]|$)|account-usage\?|handoff-prefs(?:[/?]|$)|delegate\/models(?:\?|$)|kiro\/login(?:\/|$)|(?:models|engines)(?:\?|$)|(?:(?:agy|codex|codebuddy|dsh|pi)-)?accounts(?:[/?]|$))/.test(url);
 
 // 编辑可省略地址，由服务端复用原值；显式空串表示官方地址，不能用快照的 origin 补全。
 type ApiEndpoint = { authType: ApiAuthType; apiKey?: string } & (
@@ -168,7 +168,7 @@ async function req<T>(
   const scoped = accountRequest || url === '/api/handoff-prefs' || /^\/api\/delegate\/models(?:\?|$)/.test(url);
   const reply = accountReply;
   const authEpochAtRequest = authEpoch;
-  if (authBlocked && accountFeatureRequest(url)) throw new ApiError('授权已失效，请重新授权', 403, {});
+  if (authBlocked && (wrapped || accountFeatureRequest(url))) throw new ApiError('授权已失效，请重新授权', 403, {});
   if (url === '/api/accounts/api' || url === '/api/accounts/api/models') {
     const input = body as ApiEndpoint;
     if (!input.id && typeof input.baseUrl !== 'string') throw new Error('请提供 Base URL');
@@ -365,9 +365,11 @@ export interface EngineInfo {
 }
 
 export const api = {
-  engines: (account?: string, refresh = false) => {
+  engines: (account?: string, refresh = false, engine?: EngineId) => {
     const params = new URLSearchParams();
     if (account) params.set('account', account);
+    // 仅省略 engine 才是旧版全量查询；显式空值也交给服务端拒绝。
+    if (engine !== undefined) params.set('engine', engine);
     if (refresh) params.set('refresh', '1');
     return req<EngineInfo[]>('GET', '/api/engines' + (params.size ? '?' + params : ''));
   },
@@ -555,9 +557,12 @@ export const api = {
   /** 保存某原账号的交接设置（只保存，到点或「立即执行」时使用） */
   saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }, engine?: EngineId) =>
     req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, { ...pref, engine }),
-  /** 整理后交给新会话：202 已开始；会话正在执行 409，会话不存在 404，账号 / 模型不可用 400 */
+  /** 202 已受理；wrapping 为等待中的子代理数，0 表示只等主会话安全点，后续进度由会话订阅推送 */
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
-    req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
+    req<{ ok: true; wrapping?: number }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
+  /** 仅取消等待阶段的交接 */
+  cancelHandoff: (id: string) =>
+    req<{ ok: true; cancelled: boolean }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/handoff`),
   /** 等待额度重置时设置到点动作，只有压缩需要指定其它账号及模型 */
   setRetryAction: (id: string, action: StopResetAction, compact?: CompactTarget) =>
     req<{ ok: true }>('POST', `/api/sessions/${encodeURIComponent(id)}/retry-action`, action === 'compact' ? { action, compact } : { action }),
@@ -610,13 +615,6 @@ export const api = {
   ledgerSummary: (range: LedgerSummaryRange) => req<LedgerSummary>('GET', `/api/ledger/summary?${q({ range })}`),
   /** 订阅用量账本：单个窗口的明细（按 模型 × 层级 × agent 汇总 + 额度快照序列） */
   ledgerWindowDetail: (id: string) => req<LedgerWindowDetail>('GET', `/api/ledger/windows/${encodeURIComponent(id)}`),
-  /** 模型选择、换号与交接只请求目标引擎，不能从其它族的同名账号取列表。 */
-  engineModels: async (engine: EngineId, account: string, refresh = false) => {
-    if (!account || engine === 'claude') return undefined;
-    const params = q({ account, engine, ...(refresh ? { refresh: '1' } : {}) });
-    const items = await req<EngineInfo[]>('GET', `/api/engines?${params}`);
-    return items.find(item => item.id === engine);
-  },
   /** 账号实际可用的模型（CLI initialize 报告的）；拉不到为 null。不传 account / session = 当前账号 */
   cliModels: (o: { session?: string | null; account?: string | null; refresh?: boolean } = {}) => {
     const p: Record<string, string> = {};
@@ -644,7 +642,7 @@ export const api = {
   },
   /** 提交工具 / 子代理设置补丁（new = 仅新会话生效；live = 所有会话实时生效；session = 仅应用到指定会话） */
   applyToolProfile: (patch: ToolProfilePatch, apply: ToolProfileApply, sessionId?: string | null, cwd?: string | null) =>
-    req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: Record<SubagentMode, string[]> }>('POST', '/api/tool-profile', {
+    req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: string[] }>('POST', '/api/tool-profile', {
       patch,
       apply,
       ...(sessionId ? { sessionId } : {}),
@@ -1194,8 +1192,8 @@ export const api = {
     req<CollabPeersResponse>('GET', refresh ? '/api/collab/peers?refresh=1' : '/api/collab/peers'),
   getCollabSettings: () => req<CollabSettings>('GET', '/api/collab/settings'),
   setCollabSettings: (settings: CollabSettings) => req<CollabSettings>('POST', '/api/collab/settings', settings),
-  setAgent: (mode: SubagentMode, name: string, enabled: boolean) =>
-    req<{ ok: true; disabledAgents: Record<SubagentMode, string[]> }>('POST', '/api/agents', { mode, name, enabled }),
+  setAgent: (name: string, enabled: boolean) =>
+    req<{ ok: true; disabledAgents: string[] }>('POST', '/api/agents', { name, enabled }),
   /** 所有会话的工具累计调用次数（服务端增量扫描会话记录）；老服务端没有这个接口时抛错 */
   getToolStats: () => req<ToolStats>('GET', '/api/tools/stats'),
   /** 某个工具或 skill 的跨会话近期调用记录 */

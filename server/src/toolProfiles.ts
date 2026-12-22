@@ -3,9 +3,8 @@
 import { randomBytes } from 'node:crypto';
 import {
   DEFAULT_SUBAGENTS,
-  SUBAGENT_MODES,
+  normalizeDisabledAgents,
   type SubagentConfig,
-  type SubagentMode,
   type ToolProfile,
   type ToolProfileApply,
   type ToolProfilePatch,
@@ -96,23 +95,24 @@ export function applyToolPatch(p: ToolProfile, patch: ToolProfilePatch): ToolPro
     }
   }
 
-  const disabledAgents: Record<SubagentMode, string[]> = {
-    native: dedupe(p.disabledAgents.native),
-    delegate: dedupe(p.disabledAgents.delegate),
-  };
+  let disabledAgents = dedupe(p.disabledAgents);
   if (patch.agents) {
-    for (const mode of SUBAGENT_MODES) {
-      const toggles = patch.agents[mode];
-      if (!toggles) continue;
-      let list = disabledAgents[mode];
-      for (const [name, enabled] of Object.entries(toggles)) {
-        if (enabled) {
-          list = list.filter((n) => n !== name);
-        } else if (!list.includes(name)) {
-          list.push(name);
-        }
+    const raw = patch.agents as Record<string, unknown>;
+    const entries = Object.entries(raw);
+    const isPlain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
+    // 兼容旧补丁 { delegate: {...}, native: {...} }：只应用 delegate 部分，native 忽略
+    const toggles = entries.every(([, v]) => typeof v === 'boolean')
+      ? raw
+      : isPlain(raw.delegate)
+        ? raw.delegate
+        : {};
+    for (const [name, enabled] of Object.entries(toggles)) {
+      if (typeof enabled !== 'boolean') continue;
+      if (enabled) {
+        disabledAgents = disabledAgents.filter((n) => n !== name);
+      } else if (!disabledAgents.includes(name)) {
+        disabledAgents.push(name);
       }
-      disabledAgents[mode] = list;
     }
   }
 
@@ -124,8 +124,7 @@ export function sameProfile(a: ToolProfile, b: ToolProfile): boolean {
   return (
     deepEqual(a.subagents, b.subagents) &&
     sameSet(a.disabledTools, b.disabledTools) &&
-    sameSet(a.disabledAgents.native, b.disabledAgents.native) &&
-    sameSet(a.disabledAgents.delegate, b.disabledAgents.delegate)
+    sameSet(a.disabledAgents, b.disabledAgents)
   );
 }
 
@@ -301,23 +300,19 @@ export class ToolProfiles {
    * - 丢弃指向未知快照的 sessionProfiles / legacyProfile 引用。
    */
   static migrate(
-    legacy: { subagents?: SubagentConfig; disabledTools?: string[]; disabledAgents?: string[] | Record<SubagentMode, string[]> },
+    legacy: {
+      subagents?: SubagentConfig;
+      disabledTools?: string[];
+      disabledAgents?: string[] | { delegate?: string[]; native?: string[] };
+    },
     existing?: Partial<ToolProfileState>,
   ): ToolProfileState {
-    const normalizeAgents = (raw: unknown): Record<SubagentMode, string[]> => {
-      if (Array.isArray(raw)) {
-        const list = dedupe(raw.filter((x): x is string => typeof x === 'string'));
-        return { native: [...list], delegate: [...list] };
-      }
-      if (raw && typeof raw === 'object') {
-        const o = raw as Record<string, unknown>;
-        return {
-          native: dedupe(Array.isArray(o.native) ? o.native.filter((x): x is string => typeof x === 'string') : []),
-          delegate: dedupe(Array.isArray(o.delegate) ? o.delegate.filter((x): x is string => typeof x === 'string') : []),
-        };
-      }
-      return { native: [], delegate: [] };
-    };
+    const normalizeAgents = (raw: unknown): string[] =>
+      dedupe(
+        normalizeDisabledAgents(
+          raw as string[] | { delegate?: string[]; native?: string[] } | null | undefined,
+        ).filter((x): x is string => typeof x === 'string'),
+      );
 
     if (
       existing?.toolProfiles &&

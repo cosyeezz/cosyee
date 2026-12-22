@@ -1,21 +1,12 @@
-/* 子代理：标题上的模式切换（原生 / 委派各一套主题色） + 配置卡片 + 代理类型 chip 与详情浮窗 */
+/* 子代理：配置卡片 + 代理类型 chip 与详情浮窗 */
 .cz-sub {
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
   padding: 2px 0;
 }
-.cz-sub__opt-eff {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--dot-running);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dot-running) 22%, transparent);
-}
-
 /* 提示卡：浅色调底 + 极淡描边，图标着色；标题 / 原因 / 说明各占一行。
-   --tone：退回原生 = 琥珀，默认路线不可用 = 危险色；CLI 已更新是一般信息，走中性底 */
+   --tone：默认路线不可用 = 危险色；CLI 已更新是一般信息，走中性底 */
 .cz-sub__banner {
   --tone: var(--warn);
   display: flex;
@@ -76,20 +67,6 @@
   white-space: nowrap;
 }
 
-/* 切换内容区：外层平滑过渡高度，内层交叉淡化 + 轻微方向位移 */
-.cz-sub__panel {
-  transition: height var(--dur) var(--ease-out);
-}
-.cz-sub__stage {
-  transition: opacity var(--dur) var(--ease-out), transform var(--dur) var(--ease-out);
-}
-@starting-style {
-  .cz-sub__stage {
-    opacity: 0;
-    transform: translate3d(calc(var(--sub-dir, 0) * 8px), 0, 0);
-  }
-}
-
 /* 设置卡与下方代理类型列表用同一种面：极浅底 + 发丝边，不再卡套卡 */
 .cz-sub__card {
   border-radius: var(--r-md);
@@ -102,8 +79,6 @@
   gap: var(--sp-3);
   padding: var(--sp-3);
 }
-.cz-sub__card.is-dim { opacity: .72; }
-
 .cz-sub__acct {
   display: flex;
   align-items: baseline;
@@ -242,7 +217,6 @@
   gap: var(--sp-2);
   margin-top: var(--sp-4);
 }
-.cz-sub__types.is-dim { opacity: .72; }
 .cz-sub__types-head {
   display: flex;
   align-items: baseline;

@@ -517,7 +517,7 @@ export class RemoteBackend implements DelegateBackend {
             return;
           }
           reconnectAttempt = 0;
-          sendMsg(sock, { t: 'subscribe', sessionId });
+          sendMsg(sock, { t: 'subscribe', sessionId, omitImages: true });
         });
 
         sock.on('message', (data: RawData) => {

@@ -6,16 +6,21 @@ import type { PromptReply, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 
 describe('Manager prompt.reply 回执', () => {
+  const stores = new TestStores();
   let dir: string;
   beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-reply-')); });
-  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+  afterEach(async () => {
+    await stores.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 
   function setup(opts: { hasRunner?: boolean; replyOk?: boolean } = {}) {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const configs = new Map<string, SessionConfig>([
       [SID, { model: 'sonnet', effort: 'medium', permissionMode: 'plan' }],
     ]);

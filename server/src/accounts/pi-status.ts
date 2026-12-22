@@ -988,40 +988,48 @@ function capabilitiesFresh(dir: string, acc: { baseUrl: string; view: CustomAcco
 }
 
 const ensureInflight = new Map<string, Promise<void>>();
-const ensureFailures = new Map<string, { at: number; baseUrl: string }>();
+const ensureFailures = new Map<string, number>();
 
-function noteEnsureFailure(dir: string, baseUrl: string): void {
-  const key = pathKey(path.resolve(dir));
+type CustomAuth = NonNullable<ReturnType<typeof customAccountAuth>>;
+
+function currentCustomView(dir: string, acc: CustomAuth): CustomAccountView | null {
+  const fresh = customAccountAuth(dir);
+  return fresh && fresh.baseUrl === acc.baseUrl && fresh.apiKey === acc.apiKey ? fresh.view : null;
+}
+
+function noteEnsureFailure(key: string): void {
   if (ensureFailures.size >= 500) ensureFailures.clear();
-  ensureFailures.set(key, { at: Date.now(), baseUrl });
+  ensureFailures.set(key, Date.now());
 }
 
 /**
  * 旧自定义账号首次使用 / 强制刷新能力：读现有账号目录里的 models.json 与 auth.json，拉同源
  * /models?client_version=1，按 id 只更新模型的 reasoning / thinkingLevelMap 与能力快照。
  * - 非自定义账号、无凭据/模型、上游为空/格式旧、网络或写盘失败：保留旧数据，不抛错；
- * - 同一目录并发合并；成功结果按 TTL 跳过（refresh=true 绕过 TTL）；
+ * - 同目录、同地址、同凭据并发合并；成功结果按 TTL 跳过（refresh=true 绕过 TTL）；
  * - 写盘前重读 models.json，只改能力字段，双文件原子替换并带备份回滚。
  */
 export async function ensurePiCustomCapabilities(dir: string, refresh = false): Promise<void> {
   try {
     const resolved = path.resolve(dir);
-    const key = pathKey(resolved);
     const acc = customAccountAuth(resolved);
     if (!acc) return;
+    // 外部工具可能在同址替换凭据。在途和失败缓存只用身份摘要，不保存明文 Key。
+    const { identity } = piIdentity(PI_CUSTOM_PROVIDER, { type: 'api_key', key: acc.apiKey });
+    const key = sha(`${pathKey(resolved)}\0${acc.baseUrl}\0${identity}`);
     if (!refresh) {
       const now = Date.now();
       const failed = ensureFailures.get(key);
-      if (failed && failed.baseUrl === acc.baseUrl && now >= failed.at && now - failed.at < PI_CAPABILITIES_FAILURE_TTL_MS) return;
+      if (failed !== undefined && now >= failed && now - failed < PI_CAPABILITIES_FAILURE_TTL_MS) return;
       if (capabilitiesFresh(resolved, acc, now)) return;
     }
     const running = ensureInflight.get(key);
     if (running) return running;
     const task = (async () => {
       try {
-        await runEnsurePiCustomCapabilities(resolved);
+        await runEnsurePiCustomCapabilities(resolved, acc, key);
       } catch {
-        noteEnsureFailure(resolved, acc.baseUrl);
+        if (currentCustomView(resolved, acc)) noteEnsureFailure(key);
       }
     })().finally(() => {
       if (ensureInflight.get(key) === task) ensureInflight.delete(key);
@@ -1031,31 +1039,20 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false): 
   } catch { /* ignore */ }
 }
 
-async function runEnsurePiCustomCapabilities(dir: string): Promise<void> {
-  const acc = customAccountAuth(dir);
-  if (!acc) return;
-  const key = pathKey(path.resolve(dir));
-  let catalog: PiCatalogModel[];
-  try {
-    catalog = await fetchPiModelsCatalog(acc.baseUrl, acc.apiKey);
-  } catch {
-    noteEnsureFailure(dir, acc.baseUrl);
-    return;
-  }
+async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, key: string): Promise<void> {
+  const catalog = await fetchPiModelsCatalog(acc.baseUrl, acc.apiKey);
+  // 拉取后先复核地址和凭据；失效响应既不写盘，也不更新失败时间。
+  const freshView = currentCustomView(dir, acc);
+  if (!freshView) return;
   const declared = catalog.filter((m) => m.declared !== false);
   if (!declared.length) {
     // 普通兼容接口没有能力目录（或返回旧格式）：短期缓存失败，避免每次调用都重试等待
-    noteEnsureFailure(dir, acc.baseUrl);
+    noteEnsureFailure(key);
     return;
   }
   const catalogById = new Map<string, PiCatalogModel>();
   for (const m of declared) if (!catalogById.has(m.id)) catalogById.set(m.id, m);
 
-  // 拉取期间可能被登录/手工编辑改动：写前重读，只合入仍然同地址的自定义提供方能力字段
-  const freshView = readCustomAccountView(dir);
-  if (!freshView || freshView.baseUrl !== acc.baseUrl) return;
-  const freshCred = readPiCredential(dir, PI_CUSTOM_PROVIDER);
-  if (!freshCred || freshCred.type !== 'api_key') return;
   const snapshot = readCapabilitiesSnapshot(dir);
   const oldCaps = snapshot?.models ?? {};
   const nativeLevels = piNativeThinkingLevels();
@@ -1070,7 +1067,7 @@ async function runEnsurePiCustomCapabilities(dir: string): Promise<void> {
     return applyCapabilitiesToModel(raw, capabilityFromCatalog(cat), nativeLevels);
   });
   if (!matched) {
-    noteEnsureFailure(dir, acc.baseUrl);
+    noteEnsureFailure(key);
     return;
   }
 

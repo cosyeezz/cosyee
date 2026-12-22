@@ -1,7 +1,6 @@
-- 三角色、禁用、覆盖回退、上下文、skill/hello、shell、不拦权限 → principles.md
-- 进程池回收、看门狗、后端接入、模型报错、KiroCLI 与各后端 usage 口径 → backends.md
-- agy 模型未就绪重载、AcpPool、委派守卫、hook 顺序 → agy.md
-- 委派自动压缩、阈值、交接续接、失败处理 → compact.md
-- 追加消息：steer/queue 浮层气泡、续接 → send-display.md
-- 额度、远端重连、路线、指定账号 account_id、并发、换号、回退、账号失效 → routes.md
-- DeepSeek Harness Node 运行时、engines 版本筛选、专用运行时路径 → backends.md
+- 按需委派/深度调研/三角色/覆盖回退/上下文/技能/权限 → principles.md
+- 进程池/看门狗/后端/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
+- agy 模型重载/AcpPool/守卫/hook → agy.md
+- 自动压缩/阈值/交接续接/失败 → compact.md
+- 追加/steer/queue 气泡/交接停止委派与汇总 → send-display.md
+- 额度/远端重连/路线/指定账号/并发/换号/回退/Codex 强度 → routes.md

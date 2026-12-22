@@ -111,7 +111,7 @@ export interface ToolDraftProps {
   dirty: boolean;
   /** 正在提交 */
   busy?: boolean;
-  /** 本次修改包含「放开」方向（重新启用工具 / 智能体或切换子代理模式） */
+  /** 本次修改包含「放开」方向（重新启用工具或智能体） */
   hasEnable?: boolean;
   /** 待生效的改动项数（提示条标题用；不传时标题不写数字） */
   count?: number;
@@ -400,7 +400,7 @@ export const ContextPanel = memo(function ContextPanel({
         {accountTrail}
 
         {/* 本会话：Skills / 工具 / MCP */}
-        <div className="cz-ctx__fgroup" role="group" aria-label="本会话">
+        <div className="cz-ctx__fgroup cz-ctx__fgroup--session" role="group" aria-label="本会话">
           <p className="cz-ctx__fgroup-label" aria-hidden="true">本会话</p>
           {/* 可展开：Skills（只展示；按来源分组，组内 开 → 手动 → 关；点芯片或标题栏魔棒跳到自我优化 · Skill 页） */}
           <Fold
@@ -562,22 +562,24 @@ export const ContextPanel = memo(function ContextPanel({
         </div>
 
         {/* 全局设置：对所有会话生效 */}
-        <div className="cz-ctx__fgroup" role="group" aria-label="全局设置">
+        <div className="cz-ctx__fgroup cz-ctx__fgroup--global" role="group" aria-label="全局设置">
           <p className="cz-ctx__fgroup-label" aria-hidden="true" title="对所有会话生效；派发子代理时点名的模型优先">全局设置</p>
-          {subagents && <Subagents {...subagents} fallbackDisabledAgents={subagents.fallbackDisabledAgents ?? usage.disabledAgents} />}
+          <div className="cz-ctx__prefs">
+            {subagents && <Subagents {...subagents} fallbackDisabledAgents={subagents.fallbackDisabledAgents ?? usage.disabledAgents} />}
 
-          {/* 可展开：选中翻译的专用子代理（全局，不随会话变） */}
-          {subagents && <TranslateSection sub={subagents} />}
+            {/* 可展开：选中翻译的专用子代理（全局，不随会话变） */}
+            {subagents && <TranslateSection sub={subagents} />}
 
-          {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
-          <SpeechSection />
+            {/* 可展开：语音服务、朗读与识别设置（全局，不随会话变） */}
+            <SpeechSection />
 
-          {/* 可展开：内置能力自我优化（全局，不随会话变） */}
-          <EvolveSection
-            summary={evolve?.summary ?? null}
-            onOpen={evolve?.onOpen}
-            onToggle={evolve?.onToggle}
-          />
+            {/* 可展开：内置能力自我优化（全局，不随会话变） */}
+            <EvolveSection
+              summary={evolve?.summary ?? null}
+              onOpen={evolve?.onOpen}
+              onToggle={evolve?.onToggle}
+            />
+          </div>
         </div>
 
         {/* 待生效的工具 / 子代理修改：浮起的警示卡片，粘在滚动区可视底边，盖在列表上方 */}
@@ -591,7 +593,7 @@ export const ContextPanel = memo(function ContextPanel({
             </p>
             <p className="cz-ctx__draft-hint">
               仅新会话：已开的会话不变。仅本会话 / 所有会话：马上拦截调用，下次压缩后释放占用。
-              {toolDraft.hasEnable && "重新启用的工具、切换的子代理模式，要等会话下次压缩重建后才生效。"}
+              {toolDraft.hasEnable && "重新启用的工具，要等会话下次压缩重建后才生效。"}
             </p>
             <div className="cz-ctx__draft-acts">
               <GhostButton

@@ -25,6 +25,8 @@ const SELECT_PROBE_TIMEOUT_MS = 150;
 const SCREENCAST_QUALITY = 70;
 /** 截屏宽高上限变化超过这个比例才重启 screencast */
 const SCREENCAST_RESIZE_RATIO = 0.1;
+/** 画面帧发送积压阈值：超过时丢帧，避免慢连接堆积内存 */
+const FRAME_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
 
 export type StreamView = 'full' | 'state';
 
@@ -488,6 +490,11 @@ export class Cast {
 
   private pumpFrame(ws: WebSocket, slot: FrameSlot): void {
     if (slot.sending || !slot.pending || ws.readyState !== WebSocket.OPEN) return;
+    // 慢连接积压太多：丢弃这一帧，不关连接；后续新帧到来时再尝试（保持 latest-only）
+    if (ws.bufferedAmount > FRAME_BACKPRESSURE_BYTES) {
+      slot.pending = null;
+      return;
+    }
     const raw = slot.pending;
     slot.pending = null;
     slot.sending = true;

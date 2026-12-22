@@ -4,6 +4,8 @@ import { expect, it, vi } from 'vitest';
 import type { DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
 import { createHandler, type HttpDeps } from '../../http.js';
 import type { Json } from '../../transcript.js';
+import { delegateContext } from './delegateContext.js';
+import type { EngineCore } from './core.js';
 import { registerEngineMcp, type EngineMcpOptions } from './mcpBridge.js';
 
 it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () => {
@@ -11,7 +13,7 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
   const handler = createHandler({ port: () => port, authToken: 'desktop', webDist: null } as HttpDeps);
   const server = http.createServer((req, res) => void handler(req, res));
   const callTool = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] });
-  const profile = { disabledTools: ['Skill'], disabledAgents: { native: [], delegate: ['research'] } };
+  const profile = { disabledTools: ['Skill'], disabledAgents: ['research'] };
   const opts: EngineMcpOptions = {
     jobs: { callTool } as unknown as DelegateJobs,
     ctx: () => ({ agents: { configDir: '', cwd: '', disabled: [] } } as unknown as DelegateCtx),
@@ -52,7 +54,7 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     expect(description(tools)).not.toContain('- research:');
     const params = { name, arguments: { agent: 'research', task: 'test' } };
     expect((await rpc('tools/call', params)).error).toMatchObject({ code: -32602, message: expect.stringContaining('Report the blocker') });
-    profile.disabledAgents.delegate = ['verify'];
+    profile.disabledAgents = ['verify'];
     expect(description(await list())).toContain('- research:');
     expect((await rpc('tools/call', params)).result.content[0].text).toBe('ok');
     expect(callTool).toHaveBeenCalledWith('delegate', params.arguments,
@@ -78,7 +80,7 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     second = registerEngineMcp('test-session', {
       ...opts,
       naming: 'bare',
-      bootProfile: { disabledTools: ['record_decision'], disabledAgents: { native: [], delegate: [] } },
+      bootProfile: { disabledTools: ['record_decision'], disabledAgents: [] },
       onToolStart: (toolName) => {
         started.push(toolName);
         return () => ended.push(toolName);
@@ -109,4 +111,22 @@ it('HTTP 桥握手、按会话动态过滤、调用转发和重签', async () =>
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+it('无可用委派路线时返回具体原因与占位后端，不误选其它可用后端', async () => {
+  const config = { model: 'm', effort: 'low' } as const;
+  const engine = { config } as unknown as EngineCore;
+  const init = {
+    sessionId: 's', cwd: '/work', config, hooks: {}, isNew: true,
+    delegateBackends: { agy: { id: 'agy', available: () => true } },
+    subagents: () => ({ delegate: { default: null } }),
+    disabledAgents: () => [],
+  } as never;
+  const ctx = delegateContext(init, engine);
+  expect(ctx.backend.id).toBe('unavailable');
+  expect(ctx.backend.available()).toBe(false);
+  expect(ctx.backend.availability?.()).toEqual({ ok: false, reason: '还没有选择委派账号' });
+  expect(ctx.route?.('research')).toBeNull();
+  expect(ctx.routeUnavailableReason?.('research')).toContain('还没有选择默认委派账号');
+  await expect(ctx.backend.run({} as never)).rejects.toThrow('No delegate backend is available: 还没有选择委派账号');
 });

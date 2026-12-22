@@ -2,50 +2,88 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { baseCodexHome, codexAccountsRoot } from './paths.js';
-import { StateStore, parseSubagents, sanitizeRoute } from './workspaces.js';
-
-const temps: string[] = [];
-afterEach(() => {
-  while (temps.length) fs.rmSync(temps.pop()!, { recursive: true, force: true });
-});
+import { StateStore, parseSubagents, sanitize, sanitizeRoute } from './workspaces.js';
 
 describe('codexAccounts 持久化', () => {
-  it('旧 state.json 无 codexAccounts 正常加载；过滤非法项，只存白名单字段', () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-state-'));
-    temps.push(tmp);
-    const file = path.join(tmp, 'state.json');
-    fs.writeFileSync(file, JSON.stringify({ workspaces: [], current: null }));
-    expect(new StateStore(file).state.codexAccounts).toEqual({ list: [], active: null });
+  const stores = new TestStores();
+  let tmp: string, file: string, dir1: string, dir2: string;
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-state-'));
+    stubFixtureHome(tmp);
+    file = path.join(tmp, 'state.json');
+    dir1 = path.join(codexAccountsRoot(), 'aaaa1111');
+    dir2 = path.join(codexAccountsRoot(), 'bbbb2222');
+  });
+  afterEach(async () => {
+    try { await stores.close(); } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 
-    const root = path.join(tmp, 'codex-accounts');
-    const dir1 = path.join(root, 'aaaa1111');
-    const dir2 = path.join(root, 'bbbb2222');
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        codexAccounts: {
-          active: 'bbbb2222',
-          list: [
-            { id: 'bad/id', label: 'x', dir: dir1, createdAt: 1 },
-            { id: 'aaaa1111', label: 'A', dir: 'relative', createdAt: 1 },
-            { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64), token: 'secret' },
-            { id: 'cccc3333', label: 'dup', dir: dir1, createdAt: 20 },
-            { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30, identityHash: 'nope' },
-          ],
-        },
-      }),
-    );
-    const s = new StateStore(file).state.codexAccounts;
+  it('旧 state.json 无 codexAccounts 正常加载', async () => {
+    fs.writeFileSync(file, JSON.stringify({ workspaces: [], current: null }));
+    const store = stores.track(new StateStore(file));
+    await store.load();
+    expect(store.state.codexAccounts).toEqual({ list: [], active: null });
+  });
+
+  const validList = () => [
+    { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64) },
+    { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30 },
+  ];
+  const invalidLegacy = () => ({
+    codexAccounts: {
+      active: 'bbbb2222',
+      list: [
+        { id: 'bad/id', label: 'x', dir: dir1, createdAt: 1 },
+        { id: 'aaaa1111', label: 'A', dir: 'relative', createdAt: 1 },
+        { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64), token: 'secret' },
+        { id: 'cccc3333', label: 'dup', dir: dir1, createdAt: 20 },
+        { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30, identityHash: 'nope' },
+      ],
+    },
+  });
+
+  it('sanitize 过滤非法项，只存白名单字段，丢弃悬空 active', () => {
+    const raw = invalidLegacy();
+    const s = sanitize(raw).codexAccounts;
     expect(s.active).toBe('bbbb2222');
-    expect(s.list).toEqual([
-      { id: 'aaaa1111', label: 'A', dir: dir1, createdAt: 10, identityHash: 'a'.repeat(64) },
-      { id: 'bbbb2222', label: 'B', dir: dir2, createdAt: 30 },
-    ]);
-    const bad = fs.readFileSync(file, 'utf8');
-    fs.writeFileSync(file, JSON.stringify({ codexAccounts: { active: 'zzzz', list: JSON.parse(bad).codexAccounts.list } }));
-    expect(new StateStore(file).state.codexAccounts.active).toBeNull();
+    expect(s.list).toEqual(validList());
+    expect(sanitize({ codexAccounts: { active: 'zzzz', list: raw.codexAccounts.list } }).codexAccounts.active).toBeNull();
+  });
+
+  it('迁移拒绝会丢失账号的非法旧状态，停写且原文件不变', async () => {
+    const original = JSON.stringify(invalidLegacy());
+    fs.writeFileSync(file, original);
+    const store = new StateStore(file);
+    try {
+      await expect(store.load()).rejects.toThrow('账号库未成功加载');
+      expect(fs.readFileSync(file, 'utf8')).toBe(original);
+      store.save();
+      await expect(store.idle()).rejects.toThrow('状态加载失败，禁止覆盖原文件');
+      expect(fs.readFileSync(file, 'utf8')).toBe(original);
+    } finally {
+      store.closeAccounts();
+    }
+  });
+
+  it('合法旧状态迁移并重开后保留列表和 active', async () => {
+    const codexAccounts = { active: 'bbbb2222', list: validList() };
+    fs.writeFileSync(file, JSON.stringify({ codexAccounts }));
+    const store = stores.track(new StateStore(file));
+    expect(store.state.codexAccounts).toEqual(codexAccounts);
+    const migrationId = store.accountDb.migrationId;
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).migrationId).toBe(migrationId);
+    await stores.close();
+    const reopened = stores.track(new StateStore(file));
+    expect(reopened.accountDb.migrationId).toBe(migrationId);
+    expect(reopened.accountDb.snapshot().active.codex).toBe('bbbb2222');
+    expect(reopened.state.codexAccounts).toEqual(codexAccounts);
   });
 });
 
@@ -81,7 +119,10 @@ describe('DelegateEffort 校验', () => {
     });
     expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'none' })?.effort).toBe('none');
     expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'minimal' })?.effort).toBe('minimal');
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'persistent' })?.effort).toBe('persistent');
+    expect(sanitizeRoute({ backend: 'codex', group: 'codex', model: null, effort: 'default' })?.effort).toBeNull();
     expect(sanitizeRoute({ backend: 'agy', group: 'agy', model: null, effort: 'ultra' })?.effort).toBe('ultra');
+    expect(sanitizeRoute({ backend: 'agy', group: 'agy', model: null, effort: 'persistent' })?.effort).toBeNull();
     expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'ultra' })).toEqual({
       backend: 'claude',
       group: 'claude',
@@ -90,12 +131,12 @@ describe('DelegateEffort 校验', () => {
     });
     expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'none' })?.effort).toBeNull();
     expect(sanitizeRoute({ backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' })?.effort).toBe('high');
-    // native 拒绝 ultra
+    // 旧 mode='native' 写请求拒绝；旧 mode='delegate' 与非法 mode 行为
     expect(parseSubagents({ mode: 'native', native: { model: 'sonnet', effort: 'ultra' }, delegate: { default: null } })).toBeNull();
+    expect(parseSubagents({ mode: 'other', delegate: { default: null } })).toBeNull();
     // delegate 默认路线支持 codex + ultra
     const parsed = parseSubagents({
       mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: { backend: 'codex', group: 'codex', model: 'gpt-5', effort: 'ultra' } },
     });
     expect(parsed?.delegate.default?.effort).toBe('ultra');

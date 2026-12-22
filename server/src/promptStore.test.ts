@@ -13,6 +13,7 @@ import { PromptStore, toPendingPrompt } from './claude/promptStore.js';
 import { Runner, SHUTDOWN_PROMPT_DENY_MESSAGE } from './claude/runner.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 const SID1 = '11111111-1111-4111-8111-111111111111';
 const SID2 = '22222222-2222-4222-8222-222222222222';
@@ -406,6 +407,7 @@ describe('Runner 落盘同步、P4 关闭写 deny 且保留记录、P5 notes 注
 });
 
 describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planHandoff、删除会话清理', () => {
+  const stores = new TestStores();
   let dir = '';
   let cwd = '';
   let logFile = '';
@@ -422,11 +424,12 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
   afterEach(async () => {
     vi.restoreAllMocks();
     await new Promise((r) => setTimeout(r, 50));
+    await stores.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
   function createManager(opts: { useFakeCli?: boolean; configs?: Map<string, SessionConfig> } = {}) {
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const configs = opts.configs ?? new Map<string, SessionConfig>([[SID1, { ...PLAN_CFG }]]);
     const bound: [string, string][] = [];
@@ -451,7 +454,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
   }
 
   it('重启后订阅快照带 stale: true，且 waiting-user inflight 不自动续接', async () => {
-    const store1 = new StateStore(path.join(dir, 'state.json'));
+    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
     const ps1 = new PromptStore(dots1.stateDir);
@@ -498,7 +501,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
   });
 
   it('stale 计划 approve：--resume 拉起、切 auto、发批准文案、附带一次 PLAN_APPROVED_NOTE、删盘并推送新 prompts', async () => {
-    const store1 = new StateStore(path.join(dir, 'state.json'));
+    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
     const ps1 = new PromptStore(dots1.stateDir);
@@ -565,7 +568,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
   });
 
   it('stale 计划 revise：保持原权限模式，作为普通用户消息发送修改意见，删盘并推送新 prompts', async () => {
-    const store1 = new StateStore(path.join(dir, 'state.json'));
+    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
     const ps1 = new PromptStore(dots1.stateDir);
@@ -613,7 +616,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
   });
 
   it('stale 问答回答：格式化为可读文本作为普通用户消息发送，删盘并推送新 prompts', async () => {
-    const store1 = new StateStore(path.join(dir, 'state.json'));
+    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
     const ps1 = new PromptStore(dots1.stateDir);
@@ -680,7 +683,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
   });
 
   it('P3：planHandoff 在内存无 runner 时从磁盘取计划正文，正常执行新会话交接并清理原记录', async () => {
-    const store1 = new StateStore(path.join(dir, 'state.json'));
+    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
     const ps1 = new PromptStore(dots1.stateDir);

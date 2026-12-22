@@ -1,4 +1,4 @@
-import { type ApiModelMap, type CliModel, type Effort, MODEL_ALIASES } from './protocol.ts';
+import { DELEGATE_EFFORTS, type ApiModelMap, type CliModel, type DelegateEffort, type Effort, MODEL_ALIASES } from './protocol.ts';
 
 export interface ModelOption {
   /** 传给 --model 的值 */
@@ -155,9 +155,13 @@ const ALL_EFFORTS: Effort[] = EFFORTS.map((e) => e.id);
 /** 动态档位的强弱顺序（与 Pi 的档位表一致，含 none/minimal/ultra）；仅用于非精确值回落 */
 const DYNAMIC_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 
-/** 兼容 CliModel（Claude CLI）与 /api/engines 动态模型（引擎模型可能带默认标记） */
-export type ModelListItem = CliModel & {
+/** 兼容 CliModel（Claude CLI）与 /api/engines 动态模型（引擎模型可带默认标记与动态档位元数据） */
+export type ModelListItem = Omit<CliModel, 'efforts' | 'defaultEffort'> & {
   isDefault?: boolean;
+  efforts?: string[];
+  defaultEffort?: string | null;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
 };
 
 export interface ModelEffortOption {
@@ -165,48 +169,16 @@ export interface ModelEffortOption {
   label: string;
   badge?: string;
   info?: boolean;
-  /** effortDescriptions 里的说明文字（仅悬停提示，也用作未支持项的原因） */
+  /** effortDescriptions 里的说明文字（悬停提示） */
   description?: string;
   disabled?: boolean;
   reason?: string;
-}
-
-export const PI_EFFORT_UNSUPPORTED = '当前 pi 不支持该档位';
-
-/** 强度悬停提示：禁用项同时给中文原因与原始详细描述，可用项只给详细描述 */
-export function modelEffortTooltip(option: ModelEffortOption): string | undefined {
-  const description = option.description?.trim();
-  if (option.disabled) {
-    return description && description !== PI_EFFORT_UNSUPPORTED
-      ? `${PI_EFFORT_UNSUPPORTED} · ${description}`
-      : PI_EFFORT_UNSUPPORTED;
-  }
-  return description || undefined;
 }
 
 /** Pi 的 off 统一用 none；其它档位保留原名 */
 export function normalizeEffortId(id: string): string {
   const v = typeof id === 'string' ? id.trim() : '';
   return v.toLowerCase() === 'off' ? 'none' : v;
-}
-
-/** Pi 档位的简短中文名；其他已知档位沿用既有名称，未知值原样返回 */
-const PI_EFFORT_LABELS: Record<string, string> = {
-  none: '关闭',
-  minimal: '极低',
-  low: '低',
-  medium: '中等',
-  high: '高',
-  xhigh: '超高',
-  max: '最大',
-  ultra: '极致',
-  persistent: '持续',
-  default: '默认',
-};
-
-export function piEffortLabel(id: string): string {
-  const normalized = normalizeEffortId(id);
-  return PI_EFFORT_LABELS[normalized] ?? normalized;
 }
 
 /** 归一化并去重，保留服务端顺序；非数组返回 undefined（缺失） */
@@ -222,6 +194,27 @@ export function normalizeEffortList(list: readonly string[] | null | undefined):
     out.push(id);
   }
   return out;
+}
+
+const PI_EFFORT_LABELS: Record<string, string> = {
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中等',
+  high: '高',
+  xhigh: '超高',
+  max: '最大',
+  ultra: '极致',
+  persistent: '持续',
+  default: '默认',
+};
+
+export const PI_EFFORT_UNSUPPORTED_REASON = '当前 pi 不支持该档位';
+
+/** Pi 动态档位的短中文名：已知档位取中文名，未知值保留归一后的原始 ID */
+export function piEffortLabel(id: string): string {
+  const norm = normalizeEffortId(id);
+  return PI_EFFORT_LABELS[norm] ?? EFFORTS.find((e) => e.id === norm)?.label ?? norm;
 }
 
 function effortDescriptionLookup(meta: ModelListItem | null | undefined, id: string): string | undefined {
@@ -263,7 +256,7 @@ export function modelEffortOptions(model: ModelListItem | null | undefined): Mod
     if (description) out.description = description;
     if (unsupported) {
       out.disabled = true;
-      out.reason = PI_EFFORT_UNSUPPORTED;
+      out.reason = PI_EFFORT_UNSUPPORTED_REASON;
     }
     return out;
   };
@@ -395,9 +388,10 @@ export function effortsFor(id: string | undefined | null, list: readonly ModelLi
 /** 强度不在支持范围内时落到最接近的档位：先往低找，找不到再往高；不支持强度时原样保留（切回来还能用） */
 export function clampEffort(effort: Effort, levels: readonly string[] | null): Effort {
   if (!levels?.length || levels.includes(effort)) return effort;
-  const i = ALL_EFFORTS.indexOf(effort);
-  for (let j = i - 1; j >= 0; j--) if (levels.includes(ALL_EFFORTS[j]!)) return ALL_EFFORTS[j]!;
-  for (let j = i + 1; j < ALL_EFFORTS.length; j++) if (levels.includes(ALL_EFFORTS[j]!)) return ALL_EFFORTS[j]!;
+  const i = DELEGATE_EFFORTS.indexOf(effort as DelegateEffort);
+  if (i < 0) return levels[0] as Effort;
+  for (let j = i - 1; j >= 0; j--) if (levels.includes(DELEGATE_EFFORTS[j]!)) return DELEGATE_EFFORTS[j]!;
+  for (let j = i + 1; j < DELEGATE_EFFORTS.length; j++) if (levels.includes(DELEGATE_EFFORTS[j]!)) return DELEGATE_EFFORTS[j]!;
   return levels[0] as Effort;
 }
 

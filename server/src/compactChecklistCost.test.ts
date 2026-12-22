@@ -21,6 +21,7 @@ import { CosyeeMcp, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 
 type Json = Record<string, any>;
 
@@ -31,13 +32,15 @@ const resultOk = { type: 'result', subtype: 'success', is_error: false };
 const resultErr = { type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom' };
 const compactBoundary = { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 90_000, post_tokens: 12_000 } };
 
+const stores = new TestStores();
 let dir = '';
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-ccheck-'));
 });
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  await stores.close();
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
@@ -98,7 +101,7 @@ function makeHarness(opts: {
   compactSeconds?: number;
   cavemanLevel?: () => 'lite' | 'full' | null;
 } = {}) {
-  const store = new StateStore(path.join(dir, 'state.json'));
+  const store = stores.track(new StateStore(path.join(dir, 'state.json')));
   const dots = new DotState(store);
   const queues = new QueueStore(dir);
   const stops = new StopStore(store, opts.now ? { now: opts.now } : undefined);
@@ -145,8 +148,6 @@ function makeHarness(opts: {
       ],
     });
     this.startBaseDeny = [];
-    this.startMode = 'native';
-    this.startDelegatePrompt = '';
     this._startSnapshot = { profileId: '', inputs: captureInputs(this.startInputSources()) };
     if (this.probeMode) this._status = 'idle';
     else this.setStatus('starting');

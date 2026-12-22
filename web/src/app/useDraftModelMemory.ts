@@ -19,6 +19,7 @@ import {
   type ModelListItem,
   type SessionConfig,
 } from '@cosyee/shared';
+import { codexModelEfforts, fitCodexEffort } from '../core/effort';
 
 export type DraftEngineId = NonNullable<SessionConfig['engine']>;
 const DRAFT_ENGINES: readonly DraftEngineId[] = ['claude', 'agy', 'pi', 'codex'];
@@ -134,14 +135,18 @@ function firstModelFor(src: ModelSource, engine?: DraftEngineId): { id: string; 
     if (!Array.isArray(list) || !list.length) return undefined;
     return { id: list[0]!.value, item: list[0]! };
   }
-  const { primary, more } = menuModels(list, src.map);
+  const { primary, more } = menuModels(src.list, src.map);
   const first = primary[0] ?? more[0];
   if (!first) return undefined;
   const item = Array.isArray(list) ? findModel(first.id, list) : undefined;
   return { id: first.id, item };
 }
 
+/**
+ * 强度按模型收敛：Codex 按真实档位（不支持回 default），Pi 按模型动态元数据，其余沿用旧 clampEffort
+ */
 function fitEffortForConfig(effort: SessionConfig['effort'], model: string, src: ModelSource, engine?: DraftEngineId): SessionConfig['effort'] {
+  if (engine === 'codex') return fitCodexEffort(effort, codexModelEfforts(model, src.list));
   if (engine !== 'pi') return clampEffort(effort, effortsFor(model, src.list));
   if (!Array.isArray(src.list)) return effort;
   const item = src.list.find((m) => m.value === model);
@@ -153,19 +158,19 @@ function fitEffortForConfig(effort: SessionConfig['effort'], model: string, src:
  * 当前模型不在可选模型里：先换成全局 defaults 的模型与强度（该账号可用时），再不行换成可选列表的第一项；
  * 强度按新模型收敛。当前模型可用或判断不了时原样返回同一个对象
  */
-export function fitConfigToModels(
-  config: SessionConfig,
-  src: ModelSource,
-  fallback?: SessionConfig | null,
-  engine?: DraftEngineId,
-): SessionConfig {
-  if (modelAvailable(config.model, src, engine) !== false) return config;
-  if (fallback && fallback.model !== config.model && modelAvailable(fallback.model, src, engine)) {
-    return { ...config, model: fallback.model, effort: fitEffortForConfig(fallback.effort, fallback.model, src, engine) };
+export function fitConfigToModels(config: SessionConfig, src: ModelSource, fallback?: SessionConfig | null, engine?: SessionConfig['engine']): SessionConfig {
+  const activeEngine = engine ?? config.engine;
+  if (modelAvailable(config.model, src, activeEngine) !== false) {
+    if (activeEngine !== 'codex') return config;
+    const effort = fitCodexEffort(config.effort, codexModelEfforts(config.model, src.list));
+    return effort === config.effort ? config : { ...config, effort };
   }
-  const first = firstModelFor(src, engine);
+  if (fallback && fallback.model !== config.model && modelAvailable(fallback.model, src, activeEngine)) {
+    return { ...config, model: fallback.model, effort: fitEffortForConfig(fallback.effort, fallback.model, src, activeEngine) };
+  }
+  const first = firstModelFor(src, activeEngine);
   if (!first || first.id === config.model) return config;
-  return { ...config, model: first.id, effort: fitEffortForConfig(config.effort, first.id, src, engine) };
+  return { ...config, model: first.id, effort: fitEffortForConfig(config.effort, first.id, src, activeEngine) };
 }
 
 /** 切到某账号时的配置：有记忆选回记忆的模型与强度（权限模式、Ultracode 等保持），再按可选模型兜底（同 fitConfigToModels） */
@@ -174,14 +179,15 @@ export function configForAccount(
   memory: SessionConfig | undefined,
   src: ModelSource,
   fallback?: SessionConfig | null,
-  engine?: DraftEngineId,
+  engine?: SessionConfig['engine'],
 ): SessionConfig {
   const base = memory && (memory.model !== config.model || memory.effort !== config.effort)
     ? { ...config, model: memory.model, effort: memory.effort }
     : config;
   const fit = fitConfigToModels(base, src, fallback, engine);
-  if (engine !== 'pi') return fit;
-  const effort = fitEffortForConfig(fit.effort, fit.model, src, engine);
+  const activeEngine = engine ?? config.engine;
+  if (activeEngine !== 'pi') return fit;
+  const effort = fitEffortForConfig(fit.effort, fit.model, src, activeEngine);
   return effort === fit.effort ? fit : { ...fit, effort };
 }
 
@@ -195,6 +201,8 @@ export interface DraftModelMemoryArgs {
   memory: Record<string, SessionConfig> | undefined;
   list: readonly ModelListItem[] | null | undefined;
   map: ApiModelMap | null;
+  /** 非 Claude 的模型列表是否还在加载：加载中不覆盖当前模型 / 强度 */
+  loading?: boolean;
   /** 新建会话（沿用同一个草稿 id）时递增，强制重新选回记忆 */
   epoch: number;
   /** 全局 defaults：当前模型不在该账号可选模型里时优先回落到它 */
@@ -202,7 +210,7 @@ export interface DraftModelMemoryArgs {
   setConfig: Dispatch<SetStateAction<SessionConfig>>;
 }
 
-export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
+export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, loading = false, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
   const applied = useRef<string | null>(null);
   // 切号等待新列表时配置会先清空（防提交旧账号模型）；记住切换前仍有效的选择，列表到达且该账号无记忆时恢复
   const pending = useRef<{ engine: DraftEngineId; model: string; effort: string } | null>(null);
@@ -217,13 +225,15 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
     if (engine !== 'claude') {
       const first = list?.[0];
       if (!first) {
+        // Codex 加载中（或切账号等新列表）不覆盖当前选择；等列表到了再按模型能力收敛
+        if (engine === 'codex' && loading) return;
         // Pi 切账号等待新列表时不能继续提交上个账号的模型。
         setConfig((c) => {
           if (engine === 'pi' && c.model && c.engine === engine) {
             pending.current = { engine, model: c.model, effort: c.effort };
           }
           return c.model || c.engine !== engine
-            ? { engine, model: '', effort: 'medium', permissionMode: c.permissionMode }
+            ? { engine, model: '', effort: engine === 'codex' ? 'default' : 'medium', permissionMode: c.permissionMode }
             : c;
         });
         applied.current = null;
@@ -235,7 +245,16 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
       const pendingPref = engine === 'pi' && reset ? pending.current : null;
       if (reset) pending.current = null;
       setConfig((c) => {
-        const pref = reset || c.engine !== engine ? (remembered?.model ? remembered : c) : c;
+        const pref = reset || c.engine !== engine
+          ? (engine === 'pi' ? (remembered?.model ? remembered : c) : remembered)
+          : c;
+        if (engine === 'codex') {
+          const match = list.find((m) => m.value === pref?.model);
+          const model = match ?? first;
+          const effort = match && pref ? fitCodexEffort(pref.effort, match.efforts) : 'default';
+          if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
+          return { engine, model: model.value, effort, permissionMode: c.permissionMode };
+        }
         if (engine !== 'pi') {
           const match = list.find((m) => m.value === pref?.model);
           const model = match ?? first;
@@ -277,5 +296,5 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
       // 同一账号：可选模型列表后到时再兜底一次（不覆盖用户刚选的合法模型）
       setConfig((c) => fitConfigToModels(c, src, fallback, engine));
     }
-  }, [engine, draftId, account, memory, list, map, epoch, fallback, setConfig]);
+  }, [engine, draftId, account, memory, list, map, loading, epoch, fallback, setConfig]);
 }

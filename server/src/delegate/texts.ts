@@ -157,7 +157,7 @@ const IMPLEMENT_PROMPT = [
   '你负责按主代理的方案和验收标准实现改动并自测。',
   '',
   '做法：',
-  '- 按任务给出的调研定位定点核对。缺证据时报告缺口，请主代理续派调研。',
+  '- 按任务给出的定位和证据核对。缺证据时报告缺口，请主代理补证。',
   '- 遵循现有约定：命名、结构、错误处理、注释、测试风格。',
   '- 不越界：不重构、改名或整理任务不需要的代码；发现的其他问题写进汇报。',
   '- 优先改已有文件；没被要求就不新增文档文件。',
@@ -205,19 +205,21 @@ const SYSTEM_NOTES_DEFAULT = [
 const GUIDANCE_DEFAULT = [
   '<!-- section: main -->',
   '【委派】',
-  '主代理只负责思考、决策、编排与验收。小改和 UI 也一样，不亲自探索代码、改文件或跑检查。',
-  '- 分派：用 mcp__cosyee__delegate，仅派已启用的角色。缺少必要能力时说明阻塞，不绕过禁用设置。{{ROUTING}}互不依赖的并行。',
-  '- 决策：只按调研返回的路径和行号定点核对，证据不足就续派调研。独立制定方案、功能和性能验收标准，写清交付物与停止条件。',
+  '你可以用 mcp__cosyee__delegate 将任务中的一个或多个环节交给已启用的子代理。用户明确指定的分工优先，指定由主代理亲自做的部分不得转派。',
+  '- 简单定位、局部修改、常规验证可以直接做。',
+  '- 深度调研必须委派。用户明确要求深入调研，或需要系统追踪跨模块调用链、交叉核实多条线索才能得出结论时，先交给已启用的调研角色。定位途中才发现需要深入调查时，带上已有线索转交。没有可用的调研角色时，说明深度调研受阻，继续可独立完成的其他工作。',
+  '- 多项耗时工作可以独立并行，或需要独立复核时，优先委派相应环节。调研、实现、验证可以分别安排。',
+  '- 分工：{{ROUTING}}委派时给出已有证据、交付物和停止条件。主代理制定方案、功能和性能验收标准。',
   '- 验收：审查关键 diff 和实测证据，对照标准决定交付或整改，不重做；不合格用 delegate_send 在原会话纠正。',
   '- 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。',
   '<!-- section: research -->',
-  '所有代码探索先派 research，只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项',
+  'research 只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项',
   '<!-- section: verify -->',
-  '派 verify 独立审查并实测功能和回归，性能敏感时报告条件、规模、基线、目标和前后数据，列明未测项',
+  'verify 独立审查并实测功能和回归，性能敏感时报告条件、规模、基线、目标和前后数据，列明未测项',
   '<!-- section: implement -->',
-  '派 implement 按方案执行并自测',
+  'implement 按方案执行并自测',
   '<!-- section: research-before-implement -->',
-  '派 implement 前附上 research 的定位证据、方案和验收标准',
+  '若调研和实现都委派，派 implement 前附上 research 的定位证据、方案和验收标准',
 ].join('\n');
 
 const PROGRESS_DEFAULT = [
@@ -233,7 +235,7 @@ const PROGRESS_DEFAULT = [
 ].join('\n');
 
 const SEARCH_STREAK_REMINDER =
-  '已连续查找 {{ROUNDS}} 轮、{{CALLS}} 次，还没派子代理。停止自行探索，按委派指引续派已启用的调研角色补证，缺少能力时说明阻塞。';
+  '已连续查找 {{ROUNDS}} 轮、{{CALLS}} 次。请按委派指引重新判断任务深度：简单定位仍可直接做；若已进入深度调研，必须带上已有线索委派给已启用的调研角色。没有可用的调研角色时，说明该部分受阻，继续其他独立工作。';
 
 export function searchStreakReminder(rounds: number, calls: number): string {
   return SEARCH_STREAK_REMINDER.replace('{{ROUNDS}}', String(rounds)).replace('{{CALLS}}', String(calls));
@@ -491,16 +493,27 @@ const ROLE_REQUIREMENTS: Partial<Record<BuiltinAgentName, RegExp[]>> = {
   verify: [/独立/, /审查|评审|审阅/, /实测/, /回归/, /性能/, /条件|环境/, /规模/, /基线/, /目标/, /前后/, /未测|未验证/],
 };
 
+// 只检查紧随深调主题的直接指令，不把调研后的核对等工作当成自行调研。
+function allowsDirectResearch(clause: string): boolean {
+  const index = clause.search(/深[度入]调研/);
+  if (index < 0) return false;
+  const instruction = clause.slice(index + 4).trim();
+  if (/^(?:也|仍)?(?:无需|不必|不需要)(?:由?主代理)?委派/.test(instruction)) return true;
+  const action = instruction.replace(/^(?:也|仍)?(?:可以|可|允许)?(?:由?主代理)?/, '');
+  if (/^(?:自行|自己|亲自|直接)(?:做|完成|开展|进行)/.test(action)) return true;
+  return action !== instruction && /^(?:负责(?:即可)?$|做|完成|开展|进行)/.test(action);
+}
+
 // 分句内只看动作附近的主语、禁令和对象，避免跨句套用否定或对长覆盖反复扫描。
 function hasDutyConflict(section: string, text: string): boolean {
-  const actions = /自己做|自己查满|三轮工具调用|几行小改除外|自己完成|自己跑|自行完成|亲自实现|编辑|修改|改写|改动|修复|重写|改掉|(?<!小)改|(?:执行|运行|跑)(?:检查|测试)/g;
+  const actions = /编辑|修改|改写|改动|修复|重写|改掉|(?<!小)改/g;
   const writeTarget = /^(?:相关|出问题的|有问题的|对应|项目|现有|已有|目标|受影响的|本次|的|\s){0,4}(?:源文件|源代码|源码|代码|文件|配置|文档)/;
   for (const clause of text.split(/[，,。；;！!？?\n]|但|然而/)) {
+    if (allowsDirectResearch(clause)) return true;
     for (const { index, 0: action } of clause.matchAll(actions)) {
       const before = clause.slice(Math.max(0, index - 32), index).trimEnd();
       const after = clause.slice(index + action.length, index + action.length + 24);
-      const write = /^(?:编辑|修|改|重写)/.test(action);
-      if (write && !writeTarget.test(after) && !(action === '编辑' && !after.trim())) continue;
+      if (!writeTarget.test(after) && !(action === '编辑' && !after.trim())) continue;
 
       // 禁令可在主语前，或跟在括号列举的只读限制之后。
       if (/禁止|严禁|切勿|不得|不允许|不能|不应|不许|不可|不要|无需|不(?:再|亲自|直接|自行|擅自)?$/.test(before)) continue;
@@ -510,9 +523,7 @@ function hasDutyConflict(section: string, text: string): boolean {
       // “主代理要求子代理修改”以动作前最近的执行者为准。未写主语时沿用当前分节。
       const subjects = before.match(/主代理|主会话|子代理|implement|verify|research/gi);
       const actor = subjects?.at(-1)?.toLowerCase() ?? section;
-      if (actor === '主代理' || actor === '主会话') return true;
-      if (actor === 'main' && (!write || /直接|自行|亲自|可|允许/.test(before))) return true;
-      if (write && (actor === 'verify' || actor === 'research')) return true;
+      if (actor === 'verify' || actor === 'research') return true;
     }
   }
   return false;
@@ -531,7 +542,10 @@ function guidanceSections(raw: string): Record<string, string> {
   const sections = parseSections(migrateGuidance(checkText(raw, GUIDANCE_MAX_CHARS)), GUIDANCE_SPEC, GUIDANCE_MULTILINE);
   const main = sections.main!;
   if (!main.includes('mcp__cosyee__delegate')) throw new Error('main 里必须提到 mcp__cosyee__delegate');
-  checkDuties('main', main, [/只负责|仅负责|只做|仅做/, /思考|分析/, /决策/, /编排/, /定点/, /证据不足|缺证|证据不够/, /续派|补派/, /独立/, /方案/, /功能/, /性能/, /验收/, /关键.*diff/i, /证据/, /交付/, /整改/, /阻塞/, /禁用|停用/, /小改/, /UI|界面/i]);
+  checkDuties('main', main, [
+    /(?:^|[。；：，\n])\s*(?:-\s*)?(?:\*\*)?深[度入]调研(?:必须|务必|须)先?(?:委派|交给(?:已启用的)?调研(?:角色|代理))/,
+    /调研角色|调研代理/, /启用/, /受阻|阻塞/, /方案/, /功能/, /性能/, /验收/, /关键.*diff/i, /证据/, /交付/, /整改/,
+  ]);
   for (const name of ['research', 'implement', 'verify'] as const) {
     checkDuties(name, sections[name]!, [new RegExp(name, 'i'), ...ROLE_REQUIREMENTS[name]!]);
     // 条件分节不能把停用的角色带回指引。
@@ -539,7 +553,6 @@ function guidanceSections(raw: string): Record<string, string> {
       if (!section.includes(name) && text.toLowerCase().includes(name)) throw new Error(section + ' 不应固定指派 ' + name);
     }
   }
-  checkDuties('research', sections.research!, [/所有|全部|一切|任何/, /代码/, /先派|优先|先交/]);
   checkDuties('research-before-implement', sections['research-before-implement']!, [/research/i, /implement/i, /定位|证据|行号/]);
   return sections;
 }
@@ -601,12 +614,8 @@ export function renderGuidance(template: string, enabled: ReadonlySet<string>): 
   for (const name of ['research', 'verify', 'implement'] as const) {
     if (enabled.has(name)) parts.push(s[name]!);
   }
-  let routing = '';
-  if (parts.length > 0) {
-    let core = parts.join('，');
-    if (enabled.has('research') && enabled.has('implement')) core += `；${s['research-before-implement']!}`;
-    routing = `${core}；`;
-  }
+  if (enabled.has('research') && enabled.has('implement')) parts.push(s['research-before-implement']!);
+  const routing = parts.map((part) => part.replace(/[，,；;。.]+$/, '') + '。').join('');
   return fill(s.main!, { ROUTING: routing }).trim();
 }
 

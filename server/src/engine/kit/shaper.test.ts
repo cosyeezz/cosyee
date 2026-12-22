@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
+import { TestStores } from '../../../test-setup/state-stores.js';
 import { TranscriptStore } from './transcript.js';
 import type { Json } from '../../transcript.js';
 import { CodexEvents } from '../codex/events.js';
@@ -15,13 +16,16 @@ import { ccTool } from './toolNames.js';
 
 let tmp: string;
 let sessions: Sessions;
+const stores = new TestStores();
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-kit-'));
   vi.stubEnv('COSYEE_HOME', tmp);
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(tmp, 'claude'));
-  sessions = new Sessions(new DotState(new StateStore(path.join(tmp, 'state.json'))));
+  sessions = new Sessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))));
 });
-afterEach(() => {
+afterEach(async () => {
+  sessions?.titles.close();
+  await stores.close();
   vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
 });

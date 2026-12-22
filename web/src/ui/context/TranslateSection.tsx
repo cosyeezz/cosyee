@@ -133,7 +133,7 @@ export function TranslateSection({ sub }: { sub: ModelSource }) {
   };
 
   return (
-    <Fold title="辅助模型" icon="translate" tone={tone} extra={extra} open={open} onToggle={toggleOpen} className="cz-ctx__section--translate">
+    <Fold title="辅助模型" icon="translate" iconSize={15} tone={tone} extra={extra} open={open} onToggle={toggleOpen} className="cz-ctx__section--translate">
       {!config || !translateCfg || !titleCfg ? (
         <p className="cz-sub__route-hint">{error ? `读取辅助模型设置失败：${error}` : '读取中…'}</p>
       ) : (

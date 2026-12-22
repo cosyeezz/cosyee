@@ -1,11 +1,14 @@
 // 路线选择控件与纯函数（账号类型 / 模型 / 思考强度）：供 Subagents / TranslateSection / MailSettings 共用，
 // 独立于 Subagents.tsx 避免把 Markdown / FilePreview 等重模块带入邮件等轻面板。
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   DELEGATE_EFFORTS, EFFORTS, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
   type Effort, type SubagentAccountOption, type SubagentRoute, type SubagentRouteStep,
 } from '@cosyee/shared';
+import {
+  codexDefaultEffortNote, codexEfforts, effortLabel, fitCodexDelegateEffort, PERSISTENT_EFFORT_NOTE,
+} from '../../core/effort';
 import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { SortableList, type SortableListItem } from '../kit';
@@ -43,15 +46,13 @@ export const brandOf = (group: DelegateAccountGroup): BrandKind => groupMeta(gro
 
 export const delegateCacheKey = (backend: DelegateBackendId, accountId: string) => `${backend}:${accountId}`;
 
-const EXTRA_EFFORT_LABELS: Record<string, string> = { none: '关闭', minimal: '极低', ultra: '极高' };
-export const effortLabel = (e: Effort | DelegateEffort) =>
-  EFFORTS.find((x) => x.id === e)?.label ?? EXTRA_EFFORT_LABELS[e] ?? e;
+export { effortLabel };
 
 /** 换模型后强度落到支持的档位；模型不分强度就回到默认；不知道支持哪些时保留 */
-export function fitEffort(effort: Effort | null, efforts: readonly Effort[] | null | undefined): Effort | null {
-  if (!effort || efforts === undefined) return effort;
+export function fitEffort(effort: Effort | null, efforts: readonly Effort[] | null | undefined): DelegateEffort | null {
+  if (!effort || efforts === undefined) return effort as DelegateEffort | null;
   if (!efforts || !efforts.length) return null;
-  return clampEffort(effort, efforts);
+  return clampEffort(effort, efforts) as DelegateEffort;
 }
 
 /** 委派后端的思考强度适配（支持 DelegateEffort） */
@@ -69,8 +70,25 @@ export function fitDelegateEffort(
   return efforts[0] ?? null;
 }
 
-export const asClaudeEffort = (e: DelegateEffort | null): Effort | null =>
-  e && EFFORTS.some((x) => x.id === e) ? (e as Effort) : null;
+/** Codex 委派路线的模型能力变化（刷新 / 换默认账号）后，不再支持的强度回默认 null；能力未知时保持原值 */
+export function normalizeRouteStepEffort(
+  step: { backend: DelegateBackendId; group: DelegateAccountGroup; model: string | null; effort: DelegateEffort | null },
+  accounts: readonly SubagentAccountOption[],
+  defaultAccounts: Partial<Record<DelegateAccountGroup, string>> | undefined,
+  delegateModels: Record<string, DelegateModelsEntry> | undefined,
+): DelegateEffort | null {
+  if (step.backend !== 'codex' || step.effort === null) return step.effort;
+  const accId = resolveGroupDefaultAccountId(step.group, accounts, defaultAccounts);
+  const list = accId ? delegateModels?.[delegateCacheKey('codex', accId)]?.list : undefined;
+  if (!list) return step.effort;
+  const modelId = step.model ?? list.current?.model;
+  const entry = modelId ? list.models.find((m) => m.value === modelId) : undefined;
+  if (!entry?.efforts) return step.effort;
+  return fitCodexDelegateEffort(step.effort, entry.efforts);
+}
+
+export const asClaudeEffort = (e: DelegateEffort | null): DelegateEffort | null =>
+  e && EFFORTS.some((x) => x.id === e) ? e : null;
 
 /** 解析某个账号类型当前生效的默认委派账号（defaultAccounts > delegateDefault 标记 > 该类型第一个可用账号） */
 export function resolveGroupDefaultAccount(
@@ -294,7 +312,7 @@ export function buildRouteControls(o: {
         key: `ce:${e.id}`,
         label: e.label,
         checked: curEffort === e.id,
-        onSelect: () => onChangeRoute(cleanRoute({ effort: e.id })),
+        onSelect: () => onChangeRoute(cleanRoute({ effort: e.id as DelegateEffort })),
       })),
     ];
 
@@ -316,9 +334,19 @@ export function buildRouteControls(o: {
   const cur = list?.current ?? null;
   const nameOf = (v: string) => models.find((m) => m.value === v)?.displayName ?? v;
   const effortsOf = (v: string | undefined) => models.find((m) => m.value === v)?.efforts;
-  const effortsList = effortsOf(route.model ?? cur?.model);
+  const isCodex = route.backend === 'codex';
+  const routeModelId = route.model ?? cur?.model;
+  const currentModel = routeModelId ? models.find((m) => m.value === routeModelId) : undefined;
+  const effortsList = effortsOf(routeModelId);
+  const codexLevels = isCodex ? codexEfforts(effortsList) : [];
   // 模型列表已加载且该模型没有 efforts 时隐藏强度菜单；Kiro CLI 没有思考强度参数，一律不显示
-  const showEffort = route.backend !== 'kirocli' && !(effortsList && effortsList.length === 0);
+  const showEffort = route.backend !== 'kirocli' && (
+    isCodex ? !(effortsList !== undefined && codexLevels.length === 0) : !(effortsList && effortsList.length === 0)
+  );
+  // Codex 默认项提示模型实际默认档位；无明确默认值时保留原有 cur.effort 提示
+  const modelDefaultNote = isCodex ? codexDefaultEffortNote(currentModel?.defaultEffort) : undefined;
+  const fitEffortFor = (effort: DelegateEffort | null, levels: readonly DelegateEffort[] | undefined) =>
+    isCodex ? fitCodexDelegateEffort(effort, levels) : fitDelegateEffort(effort, levels);
 
   const statusEntries: MenuEntry[] = [];
   if (!defaultAccountId) statusEntries.push({ kind: 'text', key: 'noacct', text: '该类型暂无可用账号' });
@@ -331,13 +359,13 @@ export function buildRouteControls(o: {
       label: '默认',
       note: cur ? `跟随后端默认：${nameOf(cur.model)}` : '跟随后端自己的设置',
       checked: route.model === null,
-      onSelect: () => onChangeRoute(cleanRoute({ model: null, effort: fitDelegateEffort(route.effort, effortsOf(cur?.model)) })),
+      onSelect: () => onChangeRoute(cleanRoute({ model: null, effort: fitEffortFor(route.effort, effortsOf(cur?.model)) })),
     },
     ...models.map((m): MenuEntry => ({
       key: `m:${m.value}`,
       label: m.displayName,
       checked: route.model === m.value,
-      onSelect: () => onChangeRoute(cleanRoute({ model: m.value, effort: fitDelegateEffort(route.effort, m.efforts) })),
+      onSelect: () => onChangeRoute(cleanRoute({ model: m.value, effort: fitEffortFor(route.effort, m.efforts) })),
     })),
   ];
   if (route.model && !models.some((m) => m.value === route.model)) {
@@ -357,19 +385,26 @@ export function buildRouteControls(o: {
     );
   }
 
+  const defaultEffortNote = standalone
+    ? (isCodex
+        ? modelDefaultNote ?? '使用该模型的默认思考强度'
+        : '用该类型最低的思考强度，最快、省额度（默认）')
+    : modelDefaultNote ?? (route.model === null && cur?.effort ? `跟随后端默认：${effortLabel(cur.effort)}` : undefined);
+  const concreteEfforts: readonly DelegateEffort[] = isCodex
+    ? (codexLevels as readonly DelegateEffort[])
+    : (effortsList ?? []);
   const effortItems: MenuEntry[] = [
     {
       key: 'default',
-      label: standalone ? '最低' : '默认',
-      note: standalone
-        ? '用该类型最低的思考强度，最快、省额度（默认）'
-        : route.model === null && cur?.effort ? `跟随后端默认：${effortLabel(cur.effort)}` : undefined,
+      label: standalone && !isCodex ? '最低' : '默认',
+      note: defaultEffortNote,
       checked: route.effort === null,
       onSelect: () => onChangeRoute(cleanRoute({ effort: null })),
     },
-    ...(effortsList ?? []).map((e): MenuEntry => ({
+    ...concreteEfforts.map((e): MenuEntry => ({
       key: `e:${e}`,
       label: effortLabel(e),
+      note: isCodex && e === 'persistent' ? PERSISTENT_EFFORT_NOTE : undefined,
       checked: route.effort === e,
       onSelect: () => onChangeRoute(cleanRoute({ effort: e })),
     })),
@@ -384,7 +419,7 @@ export function buildRouteControls(o: {
 
   return {
     modelLabel: route.model ? nameOf(route.model) : '默认',
-    effortText: route.effort ? effortLabel(route.effort) : standalone ? '最低' : '默认',
+    effortText: route.effort ? effortLabel(route.effort) : standalone && !isCodex ? '最低' : '默认',
     modelItems,
     effortItems,
     showEffort,
@@ -513,7 +548,7 @@ export function switchRouteGroupMain(
     backend: nextBackend,
     group: nextGroup,
     model: prev.model,
-    effort: fitDelegateEffort(prev.effort, found.efforts),
+    effort: nextBackend === 'codex' ? fitCodexDelegateEffort(prev.effort, found.efforts) : fitDelegateEffort(prev.effort, found.efforts),
   };
 }
 
@@ -534,7 +569,7 @@ export function switchRouteGroup(
 export interface RouteCardsProps {
   /** 控件可访问名称前缀（默认路线 / 代理类型名 / 辅助能力名） */
   label: string;
-  /** 主类型下拉的可访问名称前缀（如「默认委派」「Plan 」「翻译」），接「账号类型 / 模型 / 思考强度」 */
+  /** 主类型下拉的可访问名称前缀（如「默认路线」「Plan 」「翻译」），接「账号类型 / 模型 / 思考强度」 */
   mainPrefix: string;
   route: SubagentRoute;
   accounts: readonly SubagentAccountOption[];
@@ -586,6 +621,16 @@ export function RouteCards({
     if (step.group !== steps[i]!.group) setOpenHint((h) => [...h, step.group]);
     commit(steps.map((x, j) => (j === i ? step : x)));
   };
+  // Codex 路线：模型列表刷新 / 换默认账号后，不再被模型支持的强度回默认 null
+  useEffect(() => {
+    if (disabled) return;
+    const next = steps.map((step) => {
+      const effort = normalizeRouteStepEffort(expandStep(step), accounts, defaultAccounts, delegateModels);
+      return effort === step.effort ? step : { ...step, effort };
+    });
+    if (next.some((s, i) => s !== steps[i])) commit(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route, accounts, defaultAccounts, delegateModels, disabled]);
   const allowGroup = (g: DelegateAccountGroup) => (filterBackend ? filterBackend(backendForGroup(g)) : true);
   const addable = ACCOUNT_GROUPS.find(
     (g) => allowGroup(g.group) && !steps.some((st) => st.group === g.group) && accounts.some((a) => a.group === g.group),

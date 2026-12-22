@@ -2,9 +2,12 @@
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { clampEffort, effortsFor, findModel, fitEffortForModel, modelEffortTooltip, type Effort, type SessionConfig } from '@cosyee/shared';
+import { effortsFor, fitEffortForModel, type Effort, type SessionConfig } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
-import { NO_MODEL_SOURCE, clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
+import { codexModelEfforts, fitCodexEffort } from '../../core/effort';
+import {
+  NO_MODEL_SOURCE, clampEffortFor, effortOptionList, effortSelectHint, effortSelectLabel, modelOptionList,
+} from './modelPick';
 import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
@@ -108,23 +111,20 @@ export function defaultModelConfig(
   engine?: SessionConfig['engine'],
 ): SessionConfig {
   const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults, engine);
-  const pi = engine === 'pi';
-  const model = Array.isArray(src.list)
-    ? (pi ? src.list.find((m) => m.value === fit.model) : findModel(fit.model, src.list))
-    : undefined;
-  if (pi && model) {
+  if (engine === 'codex') {
+    const effort = fitCodexEffort(fit.effort, codexModelEfforts(fit.model, src.list));
+    return { ...fit, effort };
+  }
+  if (engine === 'pi') {
+    const model = Array.isArray(src.list) ? src.list.find((m) => m.value === fit.model) : undefined;
+    if (!model) return fit;
     // 没记忆且全局默认模型不在这份列表里：落到第一项时用新模型的 defaultEffort（而不是占位的 medium/旧模型强度）
     const useModelDefault = !memory?.[account] && fit.model !== defaults.model;
-    const effort = fitEffortForModel(
-      useModelDefault ? undefined : fit.effort,
-      model,
-      undefined,
-      'none',
-    ) ?? fit.effort;
+    const effort = fitEffortForModel(useModelDefault ? undefined : fit.effort, model, undefined, 'none') ?? fit.effort;
     return { ...fit, effort: effort as Effort };
   }
-  if (pi) return fit;
-  return { ...fit, effort: clampEffort(fit.effort, effortsFor(fit.model, src.list)) };
+  const effort = clampEffortFor(fit.effort, fit.model, src);
+  return { ...fit, effort };
 }
 
 const LOW_PCT = 5;
@@ -186,19 +186,22 @@ export function SwitchAccountDialog({
   const recommended = useMemo(() => recommendAccount(targets, from?.id, now), [targets, from, now]);
 
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
-  const needModels = !pickOnly && !!defaults && !!pick;
+  const selectable = !!target && !target.disabled;
+  const needModels = !pickOnly && !!defaults && selectable;
   const src = (pick ? models?.[pick] : undefined) ?? NO_MODEL_SOURCE;
   const missing = needModels && engine !== 'claude' && !Array.isArray(src.list);
   const unavailable = needModels && engine !== 'claude' && src.list?.length === 0;
-  // 目录还没读到时只提交账号，不能把上一个账号的默认模型带过去。
+  // 目录未知时仍能改绑，只提交账号，不带上一个账号的模型或强度。
   const showModel = needModels && !unavailable && !missing;
   const modelLoading = !!(pick && models?.[pick]?.loading);
+  const modelBlocked = unavailable || (missing && !onNeedModels);
   const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src, engine) : null;
   const ov = override && override.account === pick ? override : null;
   const model = showModel ? ov?.model ?? base!.model : null;
   const effortOptions = model ? effortOptionList(model, src, engine) : [];
   const legacyLevels = model && engine !== 'pi' ? effortsFor(model, src.list) : null;
   const showEffort = !!model && effortOptions.length > 0 && (engine === 'pi' || !!legacyLevels);
+  const pi = engine === 'pi';
   const effort = model ? clampEffortFor((ov?.effort ?? base!.effort) as Effort, model, src, engine) : null;
   const modelOptions = useMemo(() => (showModel ? modelOptionList(src, model, engine) : []), [showModel, src, model, engine]);
   // 选的是会话当前账号：没改模型 / 思考程度就等于什么都没变，「仅切换」不可点
@@ -215,7 +218,7 @@ export function SwitchAccountDialog({
   const includeEffort = showModel && !!effort && (engine === 'pi' || showEffort);
 
   const confirm = async (run: boolean) => {
-    if (!pick || busy || unavailable) return;
+    if (!pick || !selectable || busy || modelBlocked) return;
     setBusy(true);
     setBusyRun(run);
     setError(null);
@@ -245,11 +248,11 @@ export function SwitchAccountDialog({
       footer={({ close }) => (
         <>
           <Button onClick={close} disabled={busy}>取消</Button>
-          <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!pick || unavailable || unchanged} loading={busy && !busyRun}>
+          <Button variant={stopped && !pickOnly ? 'neutral' : 'primary'} onClick={() => void confirm(false)} disabled={!selectable || modelBlocked || unchanged} loading={busy && !busyRun}>
             {pickOnly ? '选择' : '仅切换'}
           </Button>
           {stopped && !pickOnly && (
-            <Button variant="primary" onClick={() => void confirm(true)} disabled={!pick || unavailable || busy} loading={busy && busyRun}>立即执行</Button>
+            <Button variant="primary" onClick={() => void confirm(true)} disabled={!selectable || modelBlocked || busy} loading={busy && busyRun}>立即执行</Button>
           )}
         </>
       )}
@@ -309,11 +312,12 @@ export function SwitchAccountDialog({
               options={missing ? [{ value: 'loading', label: '正在加载模型…', disabled: true }] : modelOptions.map((o) => ({
                 value: o.id,
                 label: o.label,
-                ...(engine === 'pi' && o.description ? { title: o.description } : {}),
+                ...(pi && o.description && o.description !== o.label ? { title: o.description } : {}),
               }))}
               onValueChange={pickModel}
-              renderOption={engine === 'pi' ? undefined : (o) => {
+              renderOption={(o) => {
                 const desc = modelOptions.find((x) => x.id === o.value)?.description;
+                if (pi) return <span>{o.label}</span>;
                 return desc ? <span>{o.label} · {desc}</span> : <span>{o.label}</span>;
               }}
             />
@@ -326,20 +330,20 @@ export function SwitchAccountDialog({
                 aria-label="思考程度"
                 value={effort ?? ''}
                 disabled={busy || modelLoading}
-                options={effortOptions.map((e) => {
-                  const tip = engine === 'pi' ? modelEffortTooltip(e) : undefined;
-                  return {
-                    value: e.id,
-                    label: engine === 'pi'
-                      ? e.label
-                      : e.disabled
-                        ? `${e.label}（${e.reason ?? '暂不支持'}）`
-                        : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
-                    disabled: e.disabled,
-                    ...(tip ? { title: tip } : {}),
-                  };
-                })}
+                options={effortOptions.map((e) => ({
+                  value: e.id,
+                  label: pi
+                    ? effortSelectLabel(e)
+                    : e.disabled
+                      ? `${e.label}（${e.reason ?? '暂不支持'}）`
+                      : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
+                  ...(pi ? { title: effortSelectHint(e) } : {}),
+                  disabled: e.disabled,
+                }))}
                 onValueChange={(v) => pickEffort(v as Effort)}
+                renderOption={pi ? (o) => {
+                  return <span>{o.label}</span>;
+                } : undefined}
               />
             </div>
           )}

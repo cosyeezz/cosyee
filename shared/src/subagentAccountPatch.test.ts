@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   applySubagentAccountPatch, backendForGroup, DEFAULT_SUBAGENTS, makeSubagentAccountPatch,
   type DelegateAccountGroup, type ServerMsg, type SubagentAccountOption, type SubagentAccountPatch,
@@ -11,8 +11,8 @@ function account(id: string, group: DelegateAccountGroup = 'claude'): SubagentAc
 
 function state(accounts: SubagentAccountOption[], revision = 0): SubagentState {
   return {
-    accounts, accountOptionsRevision: revision, config: DEFAULT_SUBAGENTS, effective: 'native', routeFallbacks: {},
-    agents: [], disabledAgents: { native: [], delegate: [] }, sessionStale: true, probeStale: [],
+    accounts, accountOptionsRevision: revision, config: DEFAULT_SUBAGENTS, routeFallbacks: {},
+    agents: [], disabledAgents: ['research'], sessionStale: true, probeStale: [],
   };
 }
 
@@ -31,7 +31,7 @@ function replay(before: SubagentState, after: SubagentAccountView): SubagentStat
 describe('委派账号选项增量', () => {
   it('裸事件和旧 GET 仍合法；没有来源或序号时不猜基线', () => {
     const bare: ServerMsg = { t: 'subagents.changed' };
-    const legacy: SubagentState = { config: DEFAULT_SUBAGENTS, accounts: [], effective: 'native', routeFallbacks: {} };
+    const legacy: SubagentState = { config: DEFAULT_SUBAGENTS, accounts: [], routeFallbacks: {} };
     const patch = make(legacy, state([a]), 0)!;
     const msg: ServerMsg = { ...bare, accountPatch: patch };
     expect(bare.accountPatch).toBeUndefined();
@@ -109,8 +109,7 @@ describe('委派账号选项增量', () => {
     const before = state([a]);
     const after = state([a]);
     after.defaultAccounts = { claude: 'a' };
-    after.fallbackReason = '委派工具已在工具面板停用';
-    after.routeFallbacks = { 'plugin:check': 'Opus 每周额度已用完，约 2h3m 后重置' };
+    after.routeFallbacks = { 'plugin:check': 'Opus 每周额度已用完，约 2h3m 后重置', research: '委派工具已在工具面板停用' };
     after.routeStatus = {
       default: { ok: true, mcp: false, chainIndex: 1 },
       'agent:plugin:check': { ok: false, reason: 'Claude 没有已登录账号' },
@@ -118,11 +117,28 @@ describe('委派账号选项增量', () => {
     };
     const next = replay(before, after);
     expect(next.accounts).toBe(before.accounts);
+    expect(next.config).toBe(before.config);
+    expect(next.disabledAgents).toBe(before.disabledAgents);
     expect(make(next, { ...after, routeStatus: Object.fromEntries(Object.entries(after.routeStatus).reverse()) }, 1)).toBeNull();
     const cleared = replay(next, before);
     expect(cleared).not.toHaveProperty('routeStatus');
     expect(cleared).not.toHaveProperty('defaultAccounts');
     expect(cleared).not.toHaveProperty('fallbackReason');
+    expect(cleared.routeFallbacks).toStrictEqual({});
+  });
+
+  it('路线只投影当前展示字段，拒收夹带旧模式或配置的补丁', () => {
+    expectTypeOf<keyof SubagentAccountView>().toEqualTypeOf<'accounts' | 'defaultAccounts' | 'routeFallbacks' | 'routeStatus'>();
+    const before = state([a]);
+    const routes = { routeFallbacks: {}, defaultAccounts: { claude: 'a' } };
+    for (const extra of [{ effective: 'delegate' }, { fallbackReason: '路线不可用' }, { disabledAgents: [] }]) {
+      const after = { ...before, ...routes, ...extra };
+      const patch = make(before, after, 0)!;
+      expect(patch.routes).toStrictEqual(routes);
+      expect(apply(before, { ...patch, routes: { ...routes, ...extra } })).toBeNull();
+      const invalid = { ...patch, ...extra };
+      expect(apply(before, invalid)).toBeNull();
+    }
   });
 
   it('公开状态的受控原因不会阻断后续账号变化', () => {
@@ -148,6 +164,14 @@ describe('委派账号选项增量', () => {
     for (const n of [-1, 0, 0.5, NaN, Infinity, 2, Number.MAX_SAFE_INTEGER + 1]) {
       expect(apply(before, { ...patch, revision: n })).toBeNull();
     }
+    for (const n of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(make(before, next, n)).toBeNull();
+      expect(apply(state([a], n), patch)).toBeNull();
+      expect(apply(next, { ...patch, baseRevision: n, revision: n + 1 })).toBeNull();
+    }
+    const max = Number.MAX_SAFE_INTEGER;
+    const last = make(before, next, max - 1)!;
+    expect(apply(state([a], max - 1), last)?.accountOptionsRevision).toBe(max);
   });
 
   it('拒绝未知字段、冲突键、稀疏数组、畸形账号、重复或越界位置', () => {
@@ -172,7 +196,7 @@ describe('委派账号选项增量', () => {
   it('发送和接收均拒绝嵌套泄露、未识别的原因和非法路线键', () => {
     const before = state([a]);
     const patch: SubagentAccountPatch = { baseRevision: 0, revision: 1, upserts: [], removals: [] };
-    const fields = { effective: 'native', routeFallbacks: {} };
+    const fields = { routeFallbacks: {} };
     const badRoutes = [
       { defaultAccounts: { bad: 'a' } }, { defaultAccounts: { claude: { secret: 1 } } },
       { fallbackReason: 'Error: private' }, { routeFallbacks: { x: 'internal error' } },

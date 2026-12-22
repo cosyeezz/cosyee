@@ -3,13 +3,13 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import type { DelegateEffort } from '@cosyee/shared';
+import { isDelegateEffort, type DelegateEffort } from '@cosyee/shared';
 import { ensurePiAgentDir, piAccountEnv } from '../accounts/pi-env.js';
 import { piSpawnSpec, type PiInfo } from '../delegate/pi.js';
 import { fitPiLevel, type PiAccountRef } from '../delegate/piBackend.js';
 import { PiRpcProcess } from '../delegate/piRpc.js';
 import { PiUsageAdapter } from '../delegate/usage/piUsage.js';
-import { NoTranslateAccountError, pickAccount, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
+import { checkTranslatePrompt, NoTranslateAccountError, pickTranslateAccount, StaleTranslateAccountError, waitTranslateReady, type TextRouteStep, type TranslateCreateOptions, type TranslateRun, type TranslateRunResult, type TranslateRunner } from './engine.js';
 import { translateSystemPromptHot, translateUserMessage } from './prompt.js';
 
 type Obj = Record<string, unknown>;
@@ -20,6 +20,7 @@ export interface PiTranslateDeps {
   info(): PiInfo | null;
   candidates(route: TextRouteStep): string[];
   accountFor(id: string): PiAccountRef | null;
+  executionGeneration?(id: string): number | undefined;
   cwd(): string;
   spawn?: typeof nodeSpawn;
   kill?: (pid: number) => void;
@@ -42,9 +43,14 @@ export function piTranslateArgs(o: { provider: string; model: string | null; sys
 export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts?: TranslateCreateOptions): TranslateRunner {
   const info = deps.info();
   if (!info) throw new Error('未安装 Pi');
-  const id = pickAccount(deps.candidates(route), opts?.exclude);
-  const account = id ? deps.accountFor(id) : null;
-  if (!account) throw new NoTranslateAccountError('没有可用的 Pi 账号（未登录或已停用）');
+  const selected = pickTranslateAccount(deps.candidates(route), opts?.exclude, deps);
+  const account = selected ? deps.accountFor(selected.accountId) : null;
+  if (!selected || !account) throw new NoTranslateAccountError('没有可用的 Pi 账号（未登录或已停用）');
+  const { accountId, accountGeneration, accountCurrent } = selected;
+  if (account.id !== accountId || !accountCurrent() ||
+      (accountGeneration !== undefined && account.generation !== undefined && account.generation !== accountGeneration)) {
+    throw new StaleTranslateAccountError();
+  }
   ensurePiAgentDir(account.dir);
   const cwd = deps.cwd();
   fs.mkdirSync(cwd, { recursive: true });
@@ -52,11 +58,15 @@ export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts
     provider: account.provider,
     model: route.model,
     system: opts?.systemPrompt ?? translateSystemPromptHot(),
-    effort: opts?.effort ?? route.effort,
+    effort: isDelegateEffort(opts?.effort) && opts.effort !== 'persistent'
+      ? opts.effort
+      : route.effort && route.effort !== 'persistent' ? route.effort : null,
   }));
   let onEvent: ((ev: Obj) => void) | null = null;
+  const env = piAccountEnv(account.dir);
+  if (!accountCurrent()) throw new StaleTranslateAccountError();
   const proc = new PiRpcProcess(
-    { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env: piAccountEnv(account.dir) },
+    { command: spec.command, args: spec.args, verbatim: spec.verbatim, cwd, env },
     { ...(deps.spawn ? { spawn: deps.spawn } : {}), ...(deps.kill ? { kill: deps.kill } : {}), onEvent: (ev) => onEvent?.(ev) },
   );
   let disposed = false;
@@ -84,8 +94,22 @@ export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts
   const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
     if (used) throw new Error('翻译进程只能用一次');
     used = true;
-    if (r.signal.aborted) throw new Error('已取消');
-    await ready;
+    if (disposed) throw new Error('翻译进程已关闭');
+    try {
+      await waitTranslateReady(ready, r.signal, accountCurrent);
+      const prompt = {
+        message: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
+        images: r.images?.map(({ mimeType, data }) => ({ type: 'image', mimeType, data })),
+      };
+      checkTranslatePrompt(r.signal, accountCurrent);
+      if (disposed || !proc.alive) throw new Error('翻译进程已关闭');
+      return send(r, prompt);
+    } catch (e) {
+      dispose();
+      throw e;
+    }
+  };
+  const send = (r: TranslateRun, prompt: Obj): Promise<TranslateRunResult> => {
     return new Promise<TranslateRunResult>((resolve, reject) => {
       let text = '';
       let streamed = false;
@@ -127,7 +151,7 @@ export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts
           if (!m || m.role !== 'assistant') return;
           if (usage) {
             try {
-              for (const pt of usage.push(ev)) r.onUsage?.(pt, { backend: 'pi', account: account.id });
+              for (const pt of usage.push(ev)) r.onUsage?.(pt, { backend: 'pi', account: accountId });
             } catch { /* 用量只为记账 */ }
           }
           if (str(m.model)) model = str(m.model);
@@ -147,10 +171,7 @@ export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts
           dispose();
         }
       };
-      proc.request('prompt', {
-        message: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text),
-        images: r.images?.map(({ mimeType, data }) => ({ type: 'image', mimeType, data })),
-      }, 60_000).then(
+      proc.request('prompt', prompt, 60_000).then(
         (res) => {
           if (!res.success) {
             done(() => reject(new Error(`Pi：${res.error || '拒绝了请求'}`)));
@@ -164,6 +185,6 @@ export function createPiRunner(deps: PiTranslateDeps, route: TextRouteStep, opts
       );
     });
   };
-  const runner: TranslateRunner = { oneShot: true, accountId: id, ready, exited, run, dispose };
+  const runner: TranslateRunner = { oneShot: true, accountFamily: 'pi', ...selected, ready, exited, run, dispose };
   return runner;
 }

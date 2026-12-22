@@ -52,6 +52,18 @@ import {
 import { createHandler } from './http.js';
 import { scheduler as sharedScheduler } from './scheduler/index.js';
 import { StateStore, Workspaces } from './workspaces.js';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
+
+// 路由夹具仅通过本机 http.request 通信，所有 CLI 与服务商均须使用注入的模拟实现。
+vi.mock('node:child_process', async importOriginal => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  const reject = () => { throw new Error('单测禁止启动真实命令'); };
+  const methods = { spawn: reject, spawnSync: reject, exec: reject, execSync: reject, execFile: reject, execFileSync: reject, fork: reject };
+  return { ...original, ...methods, default: { ...original, ...methods } };
+});
+beforeEach(() => { vi.stubGlobal('fetch', async () => { throw new Error('单测禁止外网'); }); });
+afterEach(() => { vi.unstubAllGlobals(); });
 
 class FakeClock {
   nowMs: number;
@@ -187,9 +199,12 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     });
     const readWindow = vi.fn(async () => ({ ...currentSnap, at: clock.nowMs }));
 
+    const changes: Array<[string, number | undefined, string]> = [];
     const scheduler = new ResetProbeScheduler({
       testAccount,
       readWindow,
+      generationOf: id => id === 'default' ? 7 : undefined,
+      onChanged: (id, generation) => { changes.push([id, generation, scheduler.statusOf(id).state]); },
       getCachedWindow: () => currentSnap,
       extractWindow: () => currentSnap,
       now: clock.now,
@@ -207,6 +222,71 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     const st = scheduler.statusOf('default');
     expect(st.state).toBe('waiting');
     expect(st.nextAt).toBe(lockedReset + AFTER_RESET_DELAY_MS);
+    expect(changes).toEqual(['waiting', 'sending', 'checking', 'waiting'].map(state => ['default', 7, state]));
+    scheduler.dispose();
+  });
+
+  it('停用或换代后不沿用迟到窗口、请求和计划，恢复可用时只通知新任务的原代次', async () => {
+    const clock = new FakeClock();
+    let generation: number | undefined;
+    const onChanged = vi.fn();
+    const readWindow = vi.fn(async () => null);
+    const testAccount = vi.fn(async () => ({ ok: true, model: 'mock', ms: 1 }));
+    const scheduler = new ResetProbeScheduler({
+      generationOf: () => generation, onChanged, readWindow, testAccount,
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    });
+    scheduler.setEnabled('a', true);
+    expect(scheduler.runNow('a').state).toBe('idle');
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(readWindow).not.toHaveBeenCalled();
+    generation = 1;
+    scheduler.setEnabled('a', true);
+    generation = 2;
+    await clock.flush();
+    expect(testAccount).not.toHaveBeenCalled();
+    expect(onChanged.mock.calls).toEqual([['a', 1]]);
+    expect(scheduler.runNow('a').state).toBe('sending');
+    generation = 3;
+    scheduler.runNow('a');
+    await clock.flush();
+    expect(scheduler.statusOf('a').state).toBe('checking');
+    expect(onChanged.mock.calls).toEqual([['a', 1], ['a', 2], ['a', 3], ['a', 3]]);
+    generation = undefined;
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(readWindow).toHaveBeenCalledTimes(1);
+    expect(scheduler.statusOf('a')).toEqual({ state: 'idle', enabled: false, window: '5h' });
+    expect(onChanged).toHaveBeenCalledTimes(4);
+    scheduler.dispose();
+  });
+
+  it('手动检查等待回读时换代，旧结果不能污染新一轮；同代取消自动任务仍按 runId 丢弃', async () => {
+    const clock = new FakeClock();
+    let generation = 5;
+    let finish!: () => void;
+    const onChanged = vi.fn();
+    const readWindow = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
+    const testAccount = vi.fn(async () => ({ ok: true, model: 'mock', ms: 1 }));
+    const scheduler = new ResetProbeScheduler({
+      generationOf: () => generation, onChanged, readWindow, testAccount,
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    });
+    scheduler.runNow('a');
+    await clock.flush();
+    scheduler.setEnabled('a', false);
+    expect(scheduler.statusOf('a').state).toBe('checking');
+    await clock.advance(CHECK_INTERVAL_MS);
+    generation++;
+    scheduler.setEnabled('a', false);
+    finish();
+    await clock.flush();
+    expect(onChanged.mock.calls).toEqual([['a', 5], ['a', 5], ['a', 5], ['a', 6]]);
+    scheduler.setEnabled('a', true);
+    scheduler.setEnabled('a', false);
+    finish();
+    await clock.flush();
+    expect(testAccount).toHaveBeenCalledTimes(1);
+    expect(scheduler.statusOf('a')).toEqual({ state: 'idle', enabled: false, window: '5h' });
     scheduler.dispose();
   });
 
@@ -457,30 +537,28 @@ class FakeClaudeProc extends EventEmitter {
 
 describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
   let tmp: string;
-  const saved: Record<string, string | undefined> = {};
+  const stores = new TestStores();
 
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-all-test-'));
-    for (const k of ['COSYEE_HOME', 'CLAUDE_CONFIG_DIR', 'COSYEE_ACCOUNTS_DIR']) saved[k] = process.env[k];
-    process.env.COSYEE_HOME = path.join(tmp, 'home');
-    process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude-default');
-    process.env.COSYEE_ACCOUNTS_DIR = path.join(tmp, 'claude-accounts');
-    fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+    stubFixtureHome(tmp);
+    vi.stubEnv('COSYEE_HOME', path.join(tmp, 'home'));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(tmp, 'claude-default'));
+    vi.stubEnv('CLAUDE_SECURESTORAGE_CONFIG_DIR', undefined);
+    vi.stubEnv('COSYEE_ACCOUNTS_DIR', path.join(tmp, 'claude-accounts'));
+    fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
     fs.writeFileSync(
-      path.join(process.env.CLAUDE_CONFIG_DIR, '.claude.json'),
+      path.join(process.env.CLAUDE_CONFIG_DIR!, '.claude.json'),
       JSON.stringify({ oauthAccount: { accountUuid: 'u1', displayName: 'Alice', billingType: 'stripe_subscription' } }),
     );
     fs.writeFileSync(
-      path.join(process.env.CLAUDE_CONFIG_DIR, '.credentials.json'),
+      path.join(process.env.CLAUDE_CONFIG_DIR!, '.credentials.json'),
       JSON.stringify({ claudeAiOauth: { accessToken: 'tok', subscriptionType: 'pro' } }),
     );
   });
 
-  afterEach(() => {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
+  afterEach(async () => {
+    try { await stores.close(); } finally { vi.unstubAllEnvs(); }
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -514,13 +592,13 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
   }
 
   it('HTTP 路由覆盖 Claude / Codex / CodeBuddy / DeepSeek / Pi 的测试与探测接口及错误码', async () => {
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
+    await store.load();
 
     // 1. Claude：默认订阅账号 + API Key 账号
     const apiDir = path.join(tmp, 'claude-accounts', 'api1');
     fs.mkdirSync(apiDir, { recursive: true });
     writeApiConfig(apiDir, { apiKey: 'sk-test', baseUrl: 'https://api.example.com', authType: 'apiKey' });
-    store.state.accounts.list.push({ id: 'api1', label: 'MyAPI', dir: apiDir, createdAt: 1 });
 
     // 2. Codex：订阅账号 + API Key 账号
     const codexRoot = path.join(tmp, 'codex-accounts');
@@ -528,30 +606,35 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
     const codexApiDir = path.join(codexRoot, 'xapi');
     fs.mkdirSync(codexSubDir, { recursive: true });
     fs.mkdirSync(codexApiDir, { recursive: true });
-    fs.writeFileSync(path.join(codexSubDir, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'x' } }));
+    fs.writeFileSync(path.join(codexSubDir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt', tokens: { access_token: 'x', account_id: 'mock-subscription' },
+    }));
     fs.writeFileSync(path.join(codexApiDir, 'auth.json'), JSON.stringify({ auth_mode: 'api_key', OPENAI_API_KEY: 'sk-x' }));
-    store.state.codexAccounts.list.push({ id: 'xapi', label: 'CodexAPI', dir: codexApiDir, createdAt: 1 });
 
     // 3. CodeBuddy
-    const cbDir = path.join(tmp, 'cb-accounts', 'cb1');
+    const cbDir = path.join(tmp, 'cb-accounts', 'cb01');
     const cbCred = credFileIn(cbDir);
     fs.mkdirSync(path.dirname(cbCred), { recursive: true });
     fs.writeFileSync(cbCred, JSON.stringify({ auth: { accessToken: 'tok' }, account: { uid: 'cb-u1', nickname: 'CBUser' } }));
-    store.state.codebuddyAccounts.list.push({ id: 'cb1', label: 'CB1', dir: cbDir, createdAt: 1 });
 
     // 4. DeepSeek
     const dshDir = path.join(tmp, 'dsh-accounts', 'dsh1');
     fs.mkdirSync(dshDir, { recursive: true });
     fs.writeFileSync(path.join(dshDir, DSH_CRED_FILE), renderApiKeyCredentials('sk-dsh'));
-    store.state.dshAccounts.list.push({ id: 'dsh1', label: 'DSH1', dir: dshDir, createdAt: 1 });
 
     // 5. Pi
     const piRoot = path.join(tmp, 'pi-accounts');
-    const piDir = path.join(piRoot, 'pi1');
+    const piDir = path.join(piRoot, 'pi01');
     fs.mkdirSync(piDir, { recursive: true });
     writePiCredential(piDir, 'openai', { type: 'api_key', key: 'sk-pi' });
-    store.state.piAccounts.list.push({ id: 'pi1', label: 'Pi1', dir: piDir, provider: 'openai', authType: 'apiKey', createdAt: 1 });
-    store.save();
+    store.accountDb.write([
+      { op: 'add', family: 'claude', account: { id: 'api1', label: 'MyAPI', dir: apiDir, createdAt: 1 },
+        api: { kind: 'api', authType: 'apiKey', origin: 'https://api.example.com' } },
+      { op: 'add', family: 'codex', account: { id: 'xapi', label: 'CodexAPI', dir: codexApiDir, createdAt: 1 } },
+      { op: 'add', family: 'codebuddy', account: { id: 'cb01', label: 'CB1', dir: cbDir, createdAt: 1 } },
+      { op: 'add', family: 'dsh', account: { id: 'dsh1', label: 'DSH1', dir: dshDir, createdAt: 1 } },
+      { op: 'add', family: 'pi', account: { id: 'pi01', label: 'Pi1', dir: piDir, provider: 'openai', authType: 'apiKey', createdAt: 1 } },
+    ]);
 
     const accounts = new Accounts({
       store,
@@ -637,9 +720,13 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       expect(rClaude.body.reply.length).toBe(200);
 
       // Claude 订阅自动探测 + 手动探测；API 账号拒绝探测 (400)
+      const revision = store.accountDb.revision;
       const rClaudeProbe = await req(server, 'POST', '/api/accounts/reset-probe', { id: 'default', enabled: true });
       expect(rClaudeProbe.status).toBe(200);
       expect(readResetProbeEnabled(process.env.CLAUDE_CONFIG_DIR!)).toBe(true);
+      expect(store.accountDb.revision).toBeGreaterThan(revision);
+      expect(store.accountDb.get({ family: 'claude', id: 'default' })?.observation?.resetProbe)
+        .toMatchObject({ enabled: true, state: 'waiting' });
       const rClaudeRun = await req(server, 'POST', '/api/accounts/reset-probe/run', { id: 'default' });
       expect(rClaudeRun.status).toBe(200);
       expect(rClaudeRun.body.state).toBe('sending');
@@ -659,7 +746,7 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       expect(rCodexApiProbe.status).toBe(400);
 
       // CodeBuddy 测试 + 会话清理
-      const rCb = await req(server, 'POST', '/api/codebuddy-accounts/test', { id: 'cb1' });
+      const rCb = await req(server, 'POST', '/api/codebuddy-accounts/test', { id: 'cb01' });
       expect(rCb.status).toBe(200);
       expect(rCb.body.model).toBe('hy4-flash-free');
       expect(fs.existsSync(path.join(cbDir, '.codebuddy', 'projects', 'p1', 'cbsid1.jsonl'))).toBe(false);
@@ -671,7 +758,7 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       expect(fs.existsSync(path.join(dshDir, 'sessions', 'dshsid1.jsonl'))).toBe(false);
 
       // Pi 测试 + 404
-      const rPi = await req(server, 'POST', '/api/pi-accounts/test', { id: 'pi1' });
+      const rPi = await req(server, 'POST', '/api/pi-accounts/test', { id: 'pi01' });
       expect(rPi.status).toBe(200);
       expect(rPi.body.model).toBe('gpt-5.4-mini');
       const rPi404 = await req(server, 'POST', '/api/pi-accounts/test', { id: 'missing' });
@@ -682,11 +769,12 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
       codebuddy.dispose();
       dsh.dispose();
       pi.dispose();
-      server.close();
+      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
     }
   });
   it('Claude 测试：上游 4xx 重试立即判失败，<synthetic> 不当作实际模型', async () => {
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
+    await store.load();
     class RetryProc extends EventEmitter {
       stdin = new PassThrough();
       stdout = new PassThrough();

@@ -4,6 +4,8 @@ import os from 'node:os';
 import { TAILSCALE_MODE, devPort, setTailscaleNames, tailscaleAddrs } from './security.js';
 import { runComponentsCli } from './components/cli.js';
 import { installProcessLog, logShutdownRequest } from './processLog.js';
+import { cosyeeHome } from './paths.js';
+import { waitForPreviousServer } from './rebuild/orchestrator.js';
 import { scheduler } from './scheduler/index.js';
 import { startServer } from './server.js';
 import { createTailnetIdentity, type TailnetIdentity } from './tailscaleHttps.js';
@@ -12,12 +14,14 @@ import { createTailnetIdentity, type TailnetIdentity } from './tailscaleHttps.js
 declare const __COSYEE_VERSION__: string | undefined;
 
 const TAILNET_IDENTITY_JOB = 'tailnet.identity.refresh';
+const SHUTDOWN_GRACE_MS = 10_000;
 
 async function main(): Promise<void> {
   // 默认 Tailscale 模式（本机 + tailnet 内设备可访问）；只给本机用时设 COSYEE_HOST=127.0.0.1（或 cosyee-server --local）。
   // 桌面版走 desktop-entry.ts，不受影响。
   if (!process.env.COSYEE_HOST) process.env.COSYEE_HOST = TAILSCALE_MODE;
   const bundled = typeof __COSYEE_VERSION__ === 'string';
+  if (bundled) await waitForPreviousServer(cosyeeHome(), Number(process.env.COSYEE_PORT || 7878), SHUTDOWN_GRACE_MS);
   let requestShutdown: (sig: string) => void = () => {};
   let tailnet: TailnetIdentity | null = null;
   const srv = await startServer({
@@ -68,7 +72,7 @@ async function main(): Promise<void> {
     scheduler.unregister(TAILNET_IDENTITY_JOB);
     logShutdownRequest(sig);
     console.log(`收到 ${sig}，正在关闭…`);
-    const force = setTimeout(() => process.exit(1), 10_000);
+    const force = setTimeout(() => process.exit(1), SHUTDOWN_GRACE_MS);
     force.unref();
     srv.stop().then(
       () => process.exit(0),

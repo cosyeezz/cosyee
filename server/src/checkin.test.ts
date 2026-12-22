@@ -3,7 +3,9 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { stubFixtureHome } from '../test-setup/fixture-home.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { scheduler } from './scheduler/index.js';
 import { CODEBUDDY_CRED_FILE, credFileIn } from './accounts/codebuddy-env.js';
 import {
@@ -603,6 +605,40 @@ describe('CheckinService 自动调度与重启安全', () => {
     expect(svc.nextRun()).toBeNull(); // 今日全部完成
   });
 
+  it.each([true, false])('自动流程（已签=%s）：状态查询期间换代不再附带查旧余额，同代正常更新', async (checked) => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const accounts = [makeAccountDir('a1'), makeAccountDir('a2')];
+    let generation = 1;
+    const balance = vi.fn(() => jsonResponse(balancePayload(30)));
+    const inner = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === WORKBUDDY_STATUS_URL) {
+        generation = 2;
+        return jsonResponse(statusPayload({ today_checked_in: checked }));
+      }
+      return jsonResponse(claimPayload());
+    });
+    const svc = track(new CheckinService({
+      listAccounts: () => accounts,
+      balanceGeneration: () => generation,
+      file: path.join(tmp, 'checkin.json'),
+      fetch: withBalance(inner, balance),
+      random: () => 0.99,
+    }));
+    svc.start();
+    expect(svc.nextRun()?.accountId).toBe('a1');
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    expect(svc.getBalanceSnapshot('a1')).toBeNull();
+    expect(balance).not.toHaveBeenCalled();
+    expect(svc.nextRun()?.accountId).toBe('a2');
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    expect(svc.getBalanceSnapshot('a2')?.credits).toBe(30);
+    expect(balance).toHaveBeenCalledTimes(1);
+    expect(inner).toHaveBeenCalledTimes(checked ? 2 : 4);
+    expect(svc.nextRun()).toBeNull();
+  });
+
   it('自动签到失败绝不自动重试；重启后遵守 10 分钟间隔约束且不重复已签/已失败账号', async () => {
     vi.useFakeTimers();
     scheduler.startForTest();
@@ -801,13 +837,29 @@ describe('CheckinService 自动调度与重启安全', () => {
 // ───────────── 4. HTTP 路由契约测试 ─────────────
 
 describe('HTTP 路由 /api/checkin*', () => {
+  const stores = new TestStores();
+  afterEach(async () => {
+    try { await stores.close(); } finally { vi.unstubAllEnvs(); }
+  });
+
   async function startHttpServer(svc: CheckinService) {
-    const store = new StateStore(path.join(tmp, 'state.json'));
+    // 合成凭据在 tmp/accounts，不能让新装检查把它当作待迁移的账号根。
+    const stateDir = path.join(tmp, 'state');
+    stubFixtureHome(stateDir);
+    const file = path.join(stateDir, 'state.json');
+    const initial = stores.track(new StateStore(file));
+    expect(initial.accountDb.revision).toBe(1);
+    const migrationId = initial.accountDb.migrationId;
+    await stores.close();
+    const store = stores.track(new StateStore(file));
+    expect(store.accountDb.migrationId).toBe(migrationId);
+    expect(store.accountDb.revision).toBe(1);
     const workspaces = new Workspaces(store);
     const pins = new Pins(store);
     const dots = new DotState(store);
     const trash = new Trash(store, dots, pins);
     const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
     const manager = new Manager({ dots, sessions, pins });
     const previews = new Previews();
     let port = 0;
@@ -1128,6 +1180,170 @@ describe('积分分组与节流刷新', () => {
     expect(await svc.refreshBalanceThrottled('a1')).toBe(false);
     expect(await svc.refreshBalanceThrottled('nope')).toBe(false);
     expect(svc.getBalanceSnapshot('a1')).toBeNull();
+  });
+});
+
+describe('余额代次与签到记录隔离', () => {
+  const now = bjMs(2026, 12, 4, 9);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+  });
+
+  it('旧版无来源或非法代次：不显示、不阻挡本代首次刷新，不改签到历史与开关', async () => {
+    const acc = makeAccountDir('a1');
+    const file = path.join(tmp, 'checkin.json');
+    const history = { auto: false, date: '2026-12-04', state: 'checked', checkedAt: now, streakDays: 4, todayCredit: 10, totalCredits: 40 };
+    const balance = vi.fn(() => jsonResponse(balancePayload(12)));
+    const deps = { listAccounts: () => [acc], file, balanceGeneration: () => 0, fetch: withBalance(async () => jsonResponse({}, 500), balance) };
+    for (const balanceGeneration of [undefined, -1, 0.5, '0', Number.MAX_SAFE_INTEGER + 1]) {
+      const a1 = { ...history, balanceGeneration, balance: 77, balanceAt: now, planName: '旧套餐' };
+      fs.writeFileSync(file, JSON.stringify({ version: 1, accounts: { a1 } }));
+      const svc = track(new CheckinService(deps));
+      expect(svc.getBalanceSnapshot(acc.id)).toBeNull();
+      expect((await svc.overview()).balance).toBeNull();
+      svc.setAuto(acc.id, false);
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8')).accounts.a1;
+      expect(saved).toMatchObject({ ...history, balance: 77, balanceAt: now });
+      expect(saved).not.toHaveProperty('balanceGeneration');
+      expect(await svc.refreshBalanceThrottled(acc.id)).toBe(true);
+      svc.stop();
+    }
+    const reopened = track(new CheckinService(deps));
+    expect(reopened.getBalanceSnapshot(acc.id)).toMatchObject({ credits: 12, at: now });
+    expect(await reopened.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(balance).toHaveBeenCalledTimes(5);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).accounts.a1).toMatchObject({ ...history, balanceGeneration: 0 });
+  });
+
+  it('换代隐藏旧快照和总览；同毫秒新余额不继承日期、分组或失败的积分包；同代失败保留原值原时间', async () => {
+    const acc = makeAccountDir('a1');
+    const file = path.join(tmp, 'checkin.json');
+    let generation = 1;
+    let failed = false;
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      if (String(input) === WORKBUDDY_BALANCE_URL) {
+        if (failed) return jsonResponse({}, 500);
+        if (generation === 2) return jsonResponse({ code: 0, data: { TotalCredits: 21 } });
+        return jsonResponse({ code: 0, data: {
+          TotalCredits: 100, SubscriptionPackageName: '旧套餐',
+          CreditGroups: [{ Kind: 'benefit', CycleTotalCapacity: 100, CycleRemainCapacity: 100, CycleUsedCapacity: 0 }],
+        } });
+      }
+      if (generation === 2) return jsonResponse({}, 500);
+      return jsonResponse({ code: 0, data: { Accounts: [{
+        PackageCode: 'old', Status: 0, CapacityType: 4, CycleCapacitySizePrecise: 100, CycleCapacityRemainPrecise: 100,
+        SlicePeriodUsageDetails: [{ SlicePeriodCapacitySizePrecise: 10, SlicePeriodCapacityRemainPrecise: 5 }],
+      }] } });
+    });
+    const deps = { listAccounts: () => [acc], file, balanceGeneration: () => generation, fetch: fetchMock };
+    const svc = track(new CheckinService(deps));
+    vi.setSystemTime(now - 86_400_000);
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(true);
+    vi.setSystemTime(now);
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(true);
+    expect(svc.getBalanceSnapshot(acc.id)?.groups.length).toBeGreaterThan(1);
+    expect((await svc.overview()).balanceYesterday).toBe(0);
+    generation = 2;
+    expect(svc.getBalanceSnapshot(acc.id)).toBeNull();
+    const ov = await svc.overview();
+    expect(ov).toMatchObject({ balance: null, balanceToday: null, balanceYesterday: null });
+    for (const key of ['balance', 'balanceAt', 'planName', 'balanceToday', 'balanceYesterday']) {
+      expect(ov.accounts[0]).not.toHaveProperty(key);
+    }
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(true);
+    const current = { credits: 21, at: now, today: 0, groups: [] };
+    expect(svc.getBalanceSnapshot(acc.id)).toEqual(current);
+    const disk = fs.readFileSync(file, 'utf8');
+    expect(JSON.parse(disk).accounts.a1).toEqual({
+      auto: true, balanceGeneration: 2, balance: 21, balanceAt: now,
+      balanceDays: { '2026-12-04': { first: 21, last: 21 } },
+    });
+    failed = true;
+    vi.setSystemTime(now + 301_000);
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(svc.getBalanceSnapshot(acc.id)).toEqual(current);
+    expect(fs.readFileSync(file, 'utf8')).toBe(disk);
+    svc.stop();
+    const reopened = track(new CheckinService(deps));
+    expect(reopened.getBalanceSnapshot(acc.id)).toEqual(current);
+    generation = 3;
+    expect(reopened.getBalanceSnapshot(acc.id)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(12);
+  });
+
+  it('同 id 1→2：旧代在途结果不落盘，新代排队只发一次，同代并发去重', async () => {
+    const acc = makeAccountDir('a1');
+    const file = path.join(tmp, 'checkin.json');
+    let generation = 1;
+    let release!: (r: Response) => void;
+    const pending = new Promise<Response>((resolve) => { release = resolve; });
+    const balance = vi.fn(() => generation === 1 ? pending : jsonResponse(balancePayload(22)));
+    const svc = track(new CheckinService({
+      listAccounts: () => [acc], file, balanceGeneration: () => generation,
+      fetch: withBalance(async () => jsonResponse({}, 500), balance),
+    }));
+    const first = svc.refreshBalanceThrottled(acc.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(balance).toHaveBeenCalledTimes(1);
+    makeAccountDir(acc.id, { uid: 'new' });
+    generation = 2;
+    const next = svc.refreshBalanceThrottled(acc.id);
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(balance).toHaveBeenCalledTimes(1);
+    release(jsonResponse(balancePayload(11)));
+    expect(await first).toBe(false);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(await next).toBe(true);
+    expect(balance).toHaveBeenCalledTimes(2);
+    expect(svc.getBalanceSnapshot(acc.id)).toMatchObject({ credits: 22, today: 0 });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).accounts.a1.balanceGeneration).toBe(2);
+  });
+
+  it.each(['断开', '销毁'])('%s时丢弃迟到余额；无账号、未注册或代次不可用不请求', async (mode) => {
+    const acc = makeAccountDir('a1');
+    const file = path.join(tmp, 'checkin.json');
+    let generation: number | undefined;
+    const balance = vi.fn(() => {
+      if (mode === '断开') generation = undefined;
+      else svc.stop();
+      return jsonResponse(balancePayload(11));
+    });
+    const svc = track(new CheckinService({
+      listAccounts: () => [acc], file, balanceGeneration: () => generation,
+      fetch: withBalance(async () => jsonResponse({}, 500), balance),
+    }));
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    generation = -1;
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    generation = 1;
+    expect(await svc.refreshBalanceThrottled('missing')).toBe(false);
+    expect(balance).not.toHaveBeenCalled();
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(balance).toHaveBeenCalledTimes(1);
+    expect(svc.getBalanceSnapshot(acc.id)).toBeNull();
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it.each(['总览', '手动签到'])('%s：首次查状态期间换代，保留签到结果但不拿旧凭据附查新代余额', async (route) => {
+    const acc = makeAccountDir('a1');
+    let generation = 1;
+    const balance = vi.fn(() => jsonResponse(balancePayload(44)));
+    const svc = track(new CheckinService({
+      listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'), balanceGeneration: () => generation,
+      fetch: withBalance(async (input) => {
+        generation = 2;
+        return jsonResponse(String(input) === WORKBUDDY_STATUS_URL ? statusPayload({ today_checked_in: route === '总览' }) : claimPayload());
+      }, balance),
+    }));
+    const entry = route === '总览' ? (await svc.overview({ refresh: true })).accounts[0] : await svc.claim(acc.id);
+    expect(entry).toMatchObject({ state: 'checked', todayCredit: 100, auto: true });
+    expect(entry).not.toHaveProperty('balance');
+    expect(svc.getBalanceSnapshot(acc.id)).toBeNull();
+    expect(balance).not.toHaveBeenCalled();
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(true);
+    expect(svc.getBalanceSnapshot(acc.id)?.credits).toBe(44);
   });
 });
 

@@ -19,6 +19,7 @@ function buildSessions(cwd: string): SessionSummary[] {
   const d = new Date(now);
   const startOfToday = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const year = d.getFullYear();
+  // 预览数据覆盖四种主会话引擎与七种状态（s1 不写 engine，同时演示缺省回退 Claude）
   const mk = (
     id: string,
     title: string,
@@ -41,6 +42,7 @@ function buildSessions(cwd: string): SessionSummary[] {
       talk: true,
     }),
     mk('s2', '修复上下文面板的百分比计算', now - 35 * MIN, 'unread', {
+      engine: 'agy',
       lastModel: 'claude-sonnet-5-5-20260101',
       createdBy: 'mac-mini',
       talk: true,
@@ -48,34 +50,44 @@ function buildSessions(cwd: string): SessionSummary[] {
     }),
     // 接续会话：s3 由 s7 交给新会话而来，s7 又是 s9 写完计划后新会话执行的——侧栏 s7、s9 收在 s3 下面
     mk('s3', '重构 WebSocket 重连逻辑并补充单元测试，处理断线后的会话订阅恢复', now - 3 * HOUR, null, {
+      engine: 'pi',
       config: { model: 'sonnet', effort: 'medium' },
       origin: { sessionId: 's7', kind: 'handoff' },
     }),
     mk('s4', '梳理 stream-json 事件格式', startOfToday - 2 * HOUR, 'unread', {
+      engine: 'codex',
       origin: { sessionId: 's10', kind: 'send' },
     }),
-    mk('send-followup', '补充 Windows 文件选择测试', now - 5 * HOUR, null, {
+    mk('send-followup', '补充 Windows 文件选择测试', now - 5 * HOUR, 'waiting', {
+      engine: 'codex',
       origin: { sessionId: 's10', kind: 'send' },
     }),
-    mk('send-running', '正在执行文件选择测试', now - MIN, 'attention', { running: true }),
+    mk('send-running', '正在执行文件选择测试', now - MIN, 'attention', { engine: 'codex', running: true }),
     mk('send-report', '汇总测试结果', now - 2 * MIN, null, {
+      engine: 'pi',
       origin: { sessionId: 'send-running', kind: 'send' },
     }),
-    mk('s5', '子代理浮层设计讨论', startOfToday - 20 * HOUR, null, {
+    mk('s5', '子代理浮层设计讨论', startOfToday - 20 * HOUR, 'error', {
+      engine: 'agy',
       lastModel: 'claude-opus-4-8',
     }),
-    mk('s6', '输入框标签的光标定位问题', new Date(year, 5, 12, 10, 20).getTime(), null),
+    mk('s6', '输入框标签的光标定位问题', new Date(year, 5, 12, 10, 20).getTime(), 'retry', {
+      engine: 'claude',
+    }),
     mk('s7', '后端鉴权与 Origin 校验', new Date(year, 2, 3, 16, 45).getTime(), null, {
+      engine: 'codex',
       origin: { sessionId: 's9', kind: 'plan' },
       planFrom: { sessionId: 's9' },
     }),
-    mk('s8', '', new Date(year, 0, 2, 9, 5).getTime(), null),
-    mk('s9', '初始化 monorepo 骨架', new Date(year - 1, 10, 28, 21, 0).getTime(), null),
-    mk('s10', 'Windows 文件选择窗口混选调研', new Date(year - 1, 6, 9, 13, 30).getTime(), null),
+    mk('s8', '', new Date(year, 0, 2, 9, 5).getTime(), null, { engine: 'agy' }),
+    mk('s9', '初始化 monorepo 骨架', new Date(year - 1, 10, 28, 21, 0).getTime(), null, { engine: 'pi' }),
+    mk('s10', 'Windows 文件选择窗口混选调研', new Date(year - 1, 6, 9, 13, 30).getTime(), null, { engine: 'codex' }),
     mk('s11', '跨机排查生产日志异常并整理结论', now - 15 * MIN, null, {
+      engine: 'agy',
       peer: { machine: 'mac-mini', sessionId: 'remote-1', title: '线上排障' },
     }),
     mk('s12', '同步两端协议字段与边界单测', now - 50 * MIN, 'unread', {
+      engine: 'claude',
       peer: { machine: 'linux-box', sessionId: 'remote-2', title: '协议对齐' },
       talk: true,
     }),
@@ -227,6 +239,7 @@ export function mockPinned(): SessionSummary[] {
       lastActiveAt: now - 5 * HOUR,
       dot: null,
       pinned: 'manual',
+      engine: 'pi',
       config: { model: 'fable', effort: 'xhigh' },
       account: '个人',
     },
@@ -248,6 +261,7 @@ export function mockPinned(): SessionSummary[] {
       lastActiveAt: now - 4 * MIN,
       dot: 'attention',
       pinned: 'auto',
+      engine: 'codex',
       // 置顶的接续会话：s6 写完计划后在新会话执行，s6 从工作空间列表收到这一行下面
       origin: { sessionId: 's6', kind: 'plan' },
       config: { model: 'opus', effort: 'high' },

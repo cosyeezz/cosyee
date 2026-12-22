@@ -46,6 +46,7 @@ export class PiRpcProcess {
   private readonly pending = new Map<string, { resolve: (r: PiRpcResponse) => void; reject: (e: Error) => void; timer: NodeJS.Timeout | null }>();
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private killed = false;
+  private ended: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
   constructor(spec: PiRpcSpec, o: PiRpcOptions = {}) {
@@ -63,22 +64,31 @@ export class PiRpcProcess {
     if (this.child.pid) recordChild(this.child.pid, 'pi', formatSpawnCmd(spec.command, spec.args), spec.meta);
     this.exited = new Promise((resolve) => {
       let done = false;
-      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
-        if (done) return;
-        done = true;
-        this.exitInfo = { code, signal };
+      const failPending = () => {
         const err = new Error(this.exitMessage());
         for (const p of this.pending.values()) {
           if (p.timer) clearTimeout(p.timer);
           p.reject(err);
         }
         this.pending.clear();
+      };
+      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (done) return;
+        done = true;
+        this.exitInfo = { code, signal };
+        failPending();
         resolve(this.exitInfo);
       };
-      this.child.on('exit', (code, signal) => finish(code, signal));
-      this.child.on('error', (e) => {
-        this.stderr += `\n${e.message}`;
-        finish(null, null);
+      let spawned = this.child.pid !== undefined;
+      this.child.once('spawn', () => { spawned = true; });
+      this.child.once('exit', (code, signal) => {
+        this.ended = { code, signal };
+        failPending();
+      });
+      this.child.once('close', finish);
+      this.child.on('error', () => {
+        if (!spawned && this.child.pid === undefined) return finish(null, null);
+        failPending();
       });
     });
     this.child.stdout?.setEncoding('utf8');
@@ -91,7 +101,7 @@ export class PiRpcProcess {
   }
 
   get pid(): number | undefined {
-    return this.child.pid;
+    return this.ended || !this.alive ? undefined : this.child.pid;
   }
 
   get alive(): boolean {
@@ -105,7 +115,7 @@ export class PiRpcProcess {
 
   exitMessage(): string {
     const tail = redactSecrets(this.stderrTail()).split(/\r?\n/).filter(Boolean).slice(-3).join(' ').slice(0, 500);
-    const code = this.exitInfo ? (this.exitInfo.code ?? this.exitInfo.signal ?? '?') : '?';
+    const code = this.ended?.code ?? this.ended?.signal ?? this.exitInfo?.code ?? this.exitInfo?.signal ?? '?';
     return tail ? `Pi 进程退出（${code}）：${tail}` : `Pi 进程意外退出（${code}）`;
   }
 
@@ -146,7 +156,7 @@ export class PiRpcProcess {
 
   /** 写一条命令（不等响应） */
   write(cmd: Obj): void {
-    if (!this.alive) return;
+    if (this.ended || !this.alive) return;
     try {
       this.child.stdin?.write(`${JSON.stringify(cmd)}\n`);
     } catch { /* ignore */ }
@@ -154,7 +164,7 @@ export class PiRpcProcess {
 
   /** 发命令并等响应；timeoutMs = 0 不超时 */
   request(type: string, params: Obj = {}, timeoutMs = 30_000): Promise<PiRpcResponse> {
-    if (!this.alive) return Promise.reject(new Error(this.exitMessage()));
+    if (this.ended || !this.alive) return Promise.reject(new Error(this.exitMessage()));
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = timeoutMs > 0
@@ -172,7 +182,7 @@ export class PiRpcProcess {
   forceKill(): void {
     this.killed = true;
     const pid = this.child.pid;
-    if (pid && this.alive) {
+    if (pid && !this.ended && this.alive) {
       try {
         this.kill(pid);
       } catch { /* ignore */ }
@@ -184,7 +194,7 @@ export class PiRpcProcess {
     if (this.killed) return;
     this.killed = true;
     const pid = this.child.pid;
-    if (pid && this.alive) {
+    if (pid && !this.ended && this.alive) {
       try {
         this.kill(pid);
       } catch { /* ignore */ }

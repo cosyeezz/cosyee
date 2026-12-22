@@ -15,9 +15,10 @@ export function BrowserWindowApp() {
     return u ? { url: u, profile: new URLSearchParams(location.search).get('profile') ?? undefined, seq: 1 } : null;
   });
   const chRef = useRef<BroadcastChannel | null>(null);
-  const [remote, setRemote] = useState(false);
+  // 远程状态未确认前为 null：独立窗口先走状态流，避免瞬时以 full 连接触发主机 screencast
+  const [remote, setRemote] = useState<boolean | null>(null);
   useEffect(() => {
-    api.bootstrap().then((b) => setRemote(!!b.remote), () => {});
+    api.bootstrap().then((b) => setRemote(!!b.remote), () => setRemote(false));
   }, []);
 
   useEffect(() => {

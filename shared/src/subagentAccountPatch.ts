@@ -6,7 +6,7 @@ import {
 type Routes = Omit<SubagentAccountView, 'accounts'>;
 type Key = Pick<SubagentAccountOption, 'group' | 'id'>;
 const optionFields = ['group', 'id', 'backend', 'label', 'subscription', 'delegateDefault'];
-const routeFields = ['effective', 'defaultAccounts', 'fallbackReason', 'routeFallbacks', 'routeStatus'];
+const routeFields = ['defaultAccounts', 'routeFallbacks', 'routeStatus'];
 
 /** 只接收普通数据字段，不读取访问器或继承的配置。 */
 function record(value: unknown, fields?: string[]): value is Record<string, unknown> {
@@ -95,14 +95,9 @@ function projectOption(a: SubagentAccountOption): SubagentAccountOption {
 
 /** 从整个状态中只取路线展示字段。动态字典逐项投影，禁止把后端可用性对象直接放进帧。 */
 function projectRoutes(view: Routes): Routes | null {
-  const { effective, defaultAccounts, fallbackReason, routeFallbacks, routeStatus } = view;
-  if (effective !== 'native' && effective !== 'delegate') return null;
+  const { defaultAccounts, routeFallbacks, routeStatus } = view;
   if (!record(routeFallbacks)) return null;
-  const routes: Routes = { effective, routeFallbacks: {} };
-  if (fallbackReason !== undefined) {
-    if (!reason(fallbackReason)) return null;
-    routes.fallbackReason = fallbackReason;
-  }
+  const routes: Routes = { routeFallbacks: {} };
   if (defaultAccounts !== undefined) {
     if (!record(defaultAccounts)) return null;
     routes.defaultAccounts = {};
@@ -249,7 +244,6 @@ export function applySubagentAccountPatch(state: SubagentState, patch: SubagentA
   const next = { ...state, accounts, accountOptionsRevision: patch.revision };
   if (routes) {
     delete next.defaultAccounts;
-    delete next.fallbackReason;
     delete next.routeStatus;
     Object.assign(next, routes);
   }

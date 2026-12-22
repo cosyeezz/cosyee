@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { HANDOFF_RUNNING_HINT, HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
+import { HandoffDialog, type HandoffDialogProps } from './HandoffDialog';
 import { openSelect, pickSelect, selectValue } from '../kit/selectTestUtils';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -27,9 +27,13 @@ const MODELS = {
 const PI_MODELS = {
   list: [
     {
-      value: 'p/a', displayName: 'A',
+      value: 'p/a', displayName: 'A', description: '模型 A 的说明',
       efforts: ['high', 'none'], defaultEffort: 'none',
-      effortDescriptions: { none: '关闭', high: '高强度', persistent: 'Keep working on long-running tasks' },
+      effortDescriptions: {
+        none: '关闭', high: '高强度',
+        ultra: 'Maximum reasoning with automatic task delegation',
+        persistent: 'Keep working on long-running tasks',
+      },
       unsupportedEfforts: ['ultra', 'persistent'],
     },
     { value: 'p/b', displayName: 'B', efforts: ['low'] },
@@ -79,10 +83,10 @@ describe('HandoffDialog', () => {
     const source = vi.fn();
     const target = vi.fn();
     mount({
-      sourceEngine: 'pi', models: {}, onNeedModels: source,
+      sourceEngine: 'agy', models: {}, onNeedModels: source,
       targets: { codex: {
         accounts: [{ id: 'a', label: '同名' }, { id: 'b', label: '备用' }],
-        defaults: { model: '', effort: 'medium' }, onNeedModels: target,
+        defaults: { model: '', effort: 'default' }, onNeedModels: target,
       } },
     });
     await click(btn('Codex'));
@@ -105,7 +109,7 @@ describe('HandoffDialog', () => {
 
   it('Codex 目录未读可用默认值交接；展开后明确返回空表才拦截', async () => {
     const codex = {
-      accounts: [{ id: 'b', label: '备用' }], defaults: { model: 'm1', effort: 'medium' as const }, onNeedModels: vi.fn(),
+      accounts: [{ id: 'b', label: '备用' }], defaults: { model: 'm1', effort: 'default' as const }, onNeedModels: vi.fn(),
     };
     const p = mount({ targets: { codex } });
     await click(btn('Codex'));
@@ -122,7 +126,7 @@ describe('HandoffDialog', () => {
 
   it('切到无默认模型的引擎时提示展开；列表到达后提示消失且可直接交接', async () => {
     const codex = {
-      accounts: [{ id: 'b', label: '备用' }], defaults: { model: '', effort: 'medium' as const }, onNeedModels: vi.fn(),
+      accounts: [{ id: 'b', label: '备用' }], defaults: { model: '', effort: 'default' as const }, onNeedModels: vi.fn(),
     };
     const p = mount({ targets: { codex } });
     await click(btn('Codex'));
@@ -140,8 +144,8 @@ describe('HandoffDialog', () => {
     expect(btn('交给新会话').disabled).toBe(false);
   });
 
-  it('Pi 目录未读时会话模型、账号记忆可直接交接，不请求模型', async () => {
-    const p = mount({ sourceEngine: 'pi', models: {}, onNeedModels: vi.fn() });
+  it('目录未读时会话模型、账号记忆可直接交接，不请求模型', async () => {
+    const p = mount({ sourceEngine: 'agy', models: {}, onNeedModels: vi.fn() });
     await pickSelect(trig('新会话用账号'), 'b');
     expect(btn('交给新会话').disabled).toBe(false);
     await click(btn('交给新会话'));
@@ -152,28 +156,42 @@ describe('HandoffDialog', () => {
     expect(p.onNeedModels).not.toHaveBeenCalled();
   });
 
-  it('Pi 没有任何默认模型时可展开；同账号两组随目录到达更新，手选只改本组', async () => {
+  it('初始空模型不算手选；同账号两组随目录到达更新，手选只改本组', async () => {
     const p = mount({
-      sourceEngine: 'pi', models: {}, memory: {}, session: null,
-      defaults: { model: '', effort: 'medium' }, onNeedModels: vi.fn(),
+      sourceEngine: 'codex', models: {}, memory: {}, session: null,
+      defaults: { model: '', effort: 'default' }, onNeedModels: vi.fn(),
     });
     expect(btn('交给新会话').disabled).toBe(true);
     const trigger = trig('新会话用模型');
     await openSelect(trigger);
-    act(() => root!.render(<HandoffDialog {...p} models={{ a: PI_MODELS }} />));
+    act(() => root!.render(<HandoffDialog {...p} models={{ a: MODELS }} />));
     expect(trig('新会话用模型')).toBe(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
-    expect(sel('整理用模型').value).toBe('p/a');
-    expect(sel('整理用思考程度').value).toBe('none');
-    const opt = document.querySelector<HTMLElement>('[role="option"][data-value="p/b"]')!;
+    expect(sel('整理用模型').value).toBe('m1');
+    expect(sel('整理用思考程度').value).toBe('default');
+    const opt = document.querySelector<HTMLElement>('[role="option"][data-value="m2"]')!;
     await act(async () => { opt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     expect(p.onNeedModels).toHaveBeenCalledTimes(1);
     expect(p.onNeedModels).toHaveBeenCalledWith('a');
     await click(btn('交给新会话'));
     expect(p.onConfirm).toHaveBeenCalledWith({
-      organize: { account: 'a', model: 'p/a', effort: 'none' },
-      target: { account: 'a', model: 'p/b', effort: 'low' },
+      organize: { account: 'a', model: 'm1', effort: 'default' },
+      target: { account: 'a', model: 'm2', effort: 'default' },
     });
+  });
+
+  it('整理账号失效时不提交，改选有效账号后恢复交接', async () => {
+    const p = mount({ targets: { agy }, onNeedModels: vi.fn() });
+    await click(btn('Agy'));
+    act(() => root!.render(<HandoffDialog {...p} accounts={p.accounts.slice(1)} />));
+    expect(btn('交给新会话').disabled).toBe(true);
+    await pickSelect(trig('整理用账号'), 'b');
+    await click(btn('交给新会话'));
+    expect(p.onConfirm).toHaveBeenCalledWith({
+      organize: expect.objectContaining({ account: 'b', model: 'm3' }),
+      target: expect.objectContaining({ engine: 'agy', account: 'agy2', model: 'm1' }),
+    });
+    expect(p.onNeedModels).not.toHaveBeenCalled();
   });
 
   it('不传 targets 时隐藏引擎切换', () => {
@@ -206,6 +224,158 @@ describe('HandoffDialog', () => {
     expect(btn('交给新会话').disabled).toBe(true);
   });
 
+  it('跨引擎同 ID 账号不标当前', async () => {
+    mount({ targets: { agy } });
+    await click(btn('Agy'));
+    await openSelect(trig('新会话用账号'));
+    const row = [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.includes('Agy 同名'));
+    expect(row).toBeDefined();
+    expect(row!.textContent).not.toContain('当前');
+  });
+
+  it('按记忆恢复目标引擎和账号', () => {
+    mount({ targets: { agy }, pref: {
+      organize: { account: 'a', model: 'm1' },
+      target: { engine: 'agy', account: 'a', model: 'm1' },
+    } });
+    expect(btn('Agy').getAttribute('aria-checked')).toBe('true');
+    expect(sel('新会话用账号').value).toBe('a');
+  });
+
+  it('没有记忆：整理 = 原账号 + 会话当前模型，新会话 = 原账号 + 该账号默认模型', () => {
+    mount();
+    expect(sel('整理用账号').value).toBe('a');
+    expect(sel('整理用模型').value).toBe('m3');
+    expect(sel('整理用思考程度').value).toBe('high');
+    expect(sel('新会话用账号').value).toBe('a');
+    expect(sel('新会话用模型').value).toBe('m2');
+    expect(sel('新会话用思考程度').value).toBe('low');
+  });
+
+  it('有记忆：两组按记忆取值', () => {
+    mount({ pref: { organize: { account: 'b', model: 'm1', effort: 'medium' }, target: { account: 'b', model: 'm3', effort: 'high' } } });
+    expect(sel('整理用账号').value).toBe('b');
+    expect(sel('整理用模型').value).toBe('m1');
+    expect(sel('新会话用账号').value).toBe('b');
+    expect(sel('新会话用模型').value).toBe('m3');
+    expect(sel('新会话用思考程度').value).toBe('high');
+  });
+
+  it('记忆里的账号不可用：落回原账号', () => {
+    mount({ pref: { organize: { account: 'c', model: 'm1' }, target: { account: 'zz', model: 'm1' } } });
+    expect(sel('整理用账号').value).toBe('a');
+    expect(sel('新会话用账号').value).toBe('a');
+  });
+
+  it('执行中也能发起交接，提示自动等待安全点', async () => {
+    const { onConfirm } = mount({ running: true });
+    expect(dlg().textContent).toContain('主会话到达安全点后自动整理');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('有委派时提示自然完成，双击仅提交一次（主轮执行中=%s）', (running) => {
+    const onConfirm = vi.fn(() => new Promise<void>(() => {}));
+    mount({ running, delegatesRunning: 3, onConfirm });
+    expect(dlg().textContent).toContain('等待 3 个子代理完成');
+    expect(dlg().textContent).not.toMatch(/收尾|分钟/);
+    const submit = btn('交给新会话');
+    expect(submit.disabled).toBe(false);
+    act(() => { submit.click(); submit.click(); });
+    expect(onConfirm).toHaveBeenCalledOnce();
+    expect(submit.disabled).toBe(true);
+  });
+
+  it('仅保存设置不显示等待提示', async () => {
+    const { onConfirm } = mount({ mode: 'settings', running: true, delegatesRunning: 2 });
+    expect(dlg().querySelector('.cz-handoff__running')).toBeNull();
+    expect(btn('保存').disabled).toBe(false);
+    await click(btn('保存'));
+    expect(onConfirm).toHaveBeenCalledOnce();
+  });
+
+  it('提交：回调收到两组生效值（换账号后模型取该账号默认）', async () => {
+    const onConfirm = vi.fn();
+    mount({ onConfirm });
+    await pickSelect(trig('新会话用账号'), 'b');
+    expect(sel('新会话用模型').value).toBe('m3');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledWith({
+      organize: { account: 'a', model: 'm3', effort: 'high' },
+      target: { account: 'b', model: 'm3', effort: 'high' },
+    });
+  });
+
+  it('Codex：思考程度只列真实档位 + 默认项，保留支持的持续档位；换模型不支持回 default', async () => {
+    const CODEX = {
+      list: [
+        { value: 'astra', displayName: 'Astra', efforts: ['low', 'medium', 'high', 'persistent'], defaultEffort: 'low' },
+        { value: 'mini', displayName: 'Mini', efforts: ['low', 'high'], defaultEffort: 'high' },
+      ] as never,
+      map: null,
+    };
+    const onConfirm = vi.fn();
+    mount({
+      sourceEngine: 'codex',
+      models: { a: CODEX, b: CODEX },
+      memory: { a: { model: 'astra', effort: 'persistent' } },
+      defaults: { model: 'astra', effort: 'default' },
+      session: { model: 'astra', effort: 'persistent' },
+      onConfirm,
+    });
+    expect(sel('整理用思考程度').value).toBe('persistent');
+    expect(sel('新会话用思考程度').value).toBe('persistent');
+    expect(await openSelect(trig('新会话用思考程度'))).toEqual(['默认（低）', '低', '中等', '高', '持续']);
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await pickSelect(trig('新会话用模型'), 'mini');
+    expect(sel('新会话用思考程度').value).toBe('default');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledWith({
+      organize: { account: 'a', model: 'astra', effort: 'persistent' },
+      target: { account: 'a', model: 'mini', effort: 'default' },
+    });
+  });
+
+  it('Pi 未读目录：同账号沿用会话模型，换号只认目标记忆，不用全局占位档', async () => {
+    const p = mount({
+      sourceEngine: 'pi', models: {}, session: { model: 'p/a' },
+      memory: { b: { model: 'p/b', effort: 'low' } }, onNeedModels: vi.fn(),
+      running: true, delegatesRunning: 1,
+    });
+    expect(btn('交给新会话').disabled).toBe(false);
+    await pickSelect(trig('新会话用账号'), 'b');
+    await click(btn('交给新会话'));
+    expect(p.onNeedModels).not.toHaveBeenCalled();
+    expect(p.onConfirm).toHaveBeenCalledWith({
+      organize: { account: 'a', model: 'p/a' },
+      target: { account: 'b', model: 'p/b', effort: 'low' },
+    });
+  });
+
+  it('Pi 新账号没有模型时不得沿用原账号；只展开目标加载，空表拦截，有表按模型默认档', async () => {
+    const p = mount({
+      sourceEngine: 'pi', models: {}, memory: {}, session: { model: 'p/a', effort: 'high' },
+      defaults: { model: 'p/a', effort: 'high' }, onNeedModels: vi.fn(),
+    });
+    await pickSelect(trig('新会话用账号'), 'b');
+    expect(p.onNeedModels).not.toHaveBeenCalled();
+    expect(btn('交给新会话').disabled).toBe(true);
+    await openSelect(trig('新会话用模型'));
+    expect(vi.mocked(p.onNeedModels!).mock.calls).toEqual([['b']]);
+    act(() => root!.render(<HandoffDialog {...p} models={{ b: { list: [], map: null } }} />));
+    expect(btn('交给新会话').disabled).toBe(true);
+    act(() => root!.render(<HandoffDialog {...p} models={{ b: PI_MODELS }} defaults={{ model: '', effort: 'medium' }} />));
+    expect(sel('新会话用思考程度').value).toBe('none');
+    expect(btn('交给新会话').disabled).toBe(false);
+  });
+
+  it('Pi 无目录加载回调时即使有会话模型也不能确认', () => {
+    mount({ sourceEngine: 'pi', models: {}, memory: {} });
+    expect(btn('交给新会话').disabled).toBe(true);
+  });
+
   it('Pi 动态模型：默认档、顺序/描述与未支持禁用；空表与缺失提示且禁止交接', async () => {
     const p = mount({
       sourceEngine: 'pi', models: { a: PI_MODELS, b: PI_MODELS },
@@ -213,16 +383,32 @@ describe('HandoffDialog', () => {
     });
     expect(sel('整理用模型').value).toBe('p/a');
     expect(sel('整理用思考程度').value).toBe('none');
-    expect(await openSelect(trig('整理用思考程度'))).toEqual(['高', '关闭', '极致', '持续']);
-    expect(document.querySelector<HTMLElement>('[role="option"][title="高强度"]')?.textContent).toBe('高');
-    const disabledOpt = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.textContent?.includes('极致'));
-    expect(disabledOpt?.getAttribute('aria-disabled')).toBe('true');
-    expect(disabledOpt?.getAttribute('title')).toBe('当前 pi 不支持该档位');
-    const persistentOpt = document.querySelector<HTMLElement>('[role="option"][data-value="persistent"]')!;
-    expect(persistentOpt.textContent).toBe('持续');
-    expect(persistentOpt.getAttribute('aria-disabled')).toBe('true');
-    expect(persistentOpt.getAttribute('title')).toBe('当前 pi 不支持该档位 · Keep working on long-running tasks');
-    expect(document.body.textContent).not.toContain('Keep working on long-running tasks');
+    expect(await openSelect(trig('整理用模型'))).toEqual(['A', 'B']);
+    const modelOption = document.querySelector<HTMLElement>('[role="option"][data-value="p/a"]')!;
+    expect(modelOption.getAttribute('title')).toBe('模型 A 的说明');
+    act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    expect(await openSelect(trig('整理用思考程度'))).toEqual([
+      '高', '关闭', '极致（暂不可用）', '持续（暂不可用）',
+    ]);
+    const highOption = document.querySelector<HTMLElement>('[role="option"][data-value="high"]')!;
+    expect(highOption.getAttribute('title')).toBe('高强度');
+    const noneOption = document.querySelector<HTMLElement>('[role="option"][data-value="none"]')!;
+    expect(noneOption.getAttribute('title')).toBeNull();
+    const disabled = document.querySelector<HTMLElement>('[role="option"][data-value="ultra"]');
+    expect(disabled?.getAttribute('aria-disabled')).toBe('true');
+    expect(disabled?.textContent).toBe('极致（暂不可用）');
+    expect(disabled?.textContent).not.toContain('Maximum');
+    expect(disabled?.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nMaximum reasoning with automatic task delegation',
+    );
+    expect(disabled?.classList.contains('has-tooltip')).toBe(true);
+    const disabledPersistent = document.querySelector<HTMLElement>('[role="option"][data-value="persistent"]');
+    expect(disabledPersistent?.getAttribute('aria-disabled')).toBe('true');
+    expect(disabledPersistent?.textContent).toBe('持续（暂不可用）');
+    expect(disabledPersistent?.textContent).not.toContain('Keep working');
+    expect(disabledPersistent?.getAttribute('title')).toBe(
+      '当前 pi 不支持该档位\nKeep working on long-running tasks',
+    );
     act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
     await click(btn('交给新会话'));
     expect(p.onConfirm).toHaveBeenCalledWith({
@@ -284,73 +470,20 @@ describe('HandoffDialog', () => {
     expect(sel('新会话用思考程度').value).toBe('low');
   });
 
-  it('跨引擎同 ID 账号不标当前', async () => {
-    mount({ targets: { agy } });
-    await click(btn('Agy'));
-    await openSelect(trig('新会话用账号'));
-    const row = [...document.querySelectorAll('[role="option"]')].find(el => el.textContent?.includes('Agy 同名'));
-    expect(row).toBeDefined();
-    expect(row!.textContent).not.toContain('当前');
-  });
-
-  it('按记忆恢复目标引擎和账号', () => {
-    mount({ targets: { agy }, pref: {
-      organize: { account: 'a', model: 'm1' },
-      target: { engine: 'agy', account: 'a', model: 'm1' },
-    } });
-    expect(btn('Agy').getAttribute('aria-checked')).toBe('true');
-    expect(sel('新会话用账号').value).toBe('a');
-  });
-
-  it('没有记忆：整理 = 原账号 + 会话当前模型，新会话 = 原账号 + 该账号默认模型', () => {
-    mount();
-    expect(sel('整理用账号').value).toBe('a');
-    expect(sel('整理用模型').value).toBe('m3');
-    expect(sel('整理用思考程度').value).toBe('high');
-    expect(sel('新会话用账号').value).toBe('a');
-    expect(sel('新会话用模型').value).toBe('m2');
-    expect(sel('新会话用思考程度').value).toBe('low');
-  });
-
-  it('有记忆：两组按记忆取值', () => {
-    mount({ pref: { organize: { account: 'b', model: 'm1', effort: 'medium' }, target: { account: 'b', model: 'm3', effort: 'high' } } });
-    expect(sel('整理用账号').value).toBe('b');
-    expect(sel('整理用模型').value).toBe('m1');
-    expect(sel('新会话用账号').value).toBe('b');
-    expect(sel('新会话用模型').value).toBe('m3');
-    expect(sel('新会话用思考程度').value).toBe('high');
-  });
-
-  it('记忆里的账号不可用：落回原账号', () => {
-    mount({ pref: { organize: { account: 'c', model: 'm1' }, target: { account: 'zz', model: 'm1' } } });
-    expect(sel('整理用账号').value).toBe('a');
-    expect(sel('新会话用账号').value).toBe('a');
-  });
-
-  it('执行中：主按钮置灰并提示', () => {
-    mount({ running: true });
-    expect(btn('交给新会话').disabled).toBe(true);
-    expect(dlg().textContent).toContain(HANDOFF_RUNNING_HINT);
-  });
-
-  it('提交：回调收到两组生效值（换账号后模型取该账号默认）', async () => {
-    const onConfirm = vi.fn();
-    mount({ onConfirm });
-    await pickSelect(trig('新会话用账号'), 'b');
-    expect(sel('新会话用模型').value).toBe('m3');
-    await click(btn('交给新会话'));
-    expect(onConfirm).toHaveBeenCalledWith({
-      organize: { account: 'a', model: 'm3', effort: 'high' },
-      target: { account: 'b', model: 'm3', effort: 'high' },
-    });
-  });
-
-  it('提交失败：错误显示在框内，不关闭', async () => {
+  it('提交失败：错误显示在框内，保留选择并可重试', async () => {
     const onClose = vi.fn();
-    mount({ onConfirm: () => Promise.reject(new Error('会话正在执行，停下后再交接')), onClose });
+    const onConfirm = vi.fn().mockRejectedValueOnce(new Error('网络中断')).mockResolvedValueOnce(undefined);
+    mount({ onConfirm, onClose });
+    await pickSelect(trig('新会话用账号'), 'b');
     await click(btn('交给新会话'));
-    expect(dlg().textContent).toContain('会话正在执行，停下后再交接');
+    expect(dlg().textContent).toContain('网络中断');
     expect(onClose).not.toHaveBeenCalled();
+    expect(btn('交给新会话').disabled).toBe(false);
+    expect(sel('新会话用账号').value).toBe('b');
+    await click(btn('交给新会话'));
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+    expect(onConfirm.mock.calls[1]).toEqual(onConfirm.mock.calls[0]);
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it('下拉打开时按 Esc 只关下拉，再按 Esc 才关弹窗', async () => {

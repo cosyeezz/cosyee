@@ -4,18 +4,26 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { backendForGroup, DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability, type SubagentConfig, type SubagentRoute } from '@cosyee/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as shared from '@cosyee/shared';
+import {
+  applySubagentAccountPatch, backendForGroup, DEFAULT_SUBAGENTS, DELEGATE_ACCOUNT_GROUPS,
+  type DelegateAccountGroup, type SubagentAccountOption, type SubagentAccountPatch, type SubagentAvailability,
+  type SubagentConfig, type SubagentRoute,
+} from '@cosyee/shared';
 import { writeApiConfig } from './accounts/api-config.js';
-import { AgyBackend } from './delegate/acp.js';
+import { AcpPool, AgyBackend } from './delegate/acp.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { ClaudeBackend } from './delegate/claudeBackend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import type { DelegateIdRecord } from './delegate/record.js';
-import { QuotaMemory } from './delegate/quota.js';
+import { delegateQuota, QuotaMemory } from './delegate/quota.js';
 import { accountCandidates, delegateAvailability, modelForAccount, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from './delegate/routes.js';
 import { createHandler, type HttpDeps } from './http.js';
-import { Manager } from './claude/manager.js';
+import { Manager, type ManagerOptions } from './claude/manager.js';
+import { activeConfigDir, baseClaudeHome, setActiveConfigDir } from './paths.js';
+import { DotState } from './state.js';
+import { Sessions } from './sessions.js';
 import { migrateSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
 
 const temps: string[] = [];
@@ -25,9 +33,39 @@ function mkTmp(prefix = 'cosyee-routes-'): string {
   return dir;
 }
 
-afterEach(() => {
+// DelegateJobs 的知识库探测还有独立的同步 git 路径，不应调用宿主 git。
+vi.mock('node:child_process', async importOriginal => ({
+  ...await importOriginal<typeof import('node:child_process')>(),
+  spawnSync: () => ({ status: 1, stdout: '', stderr: '' }),
+}));
+
+const stores: StateStore[] = [];
+async function openStore(file: string) {
+  const store = new StateStore(file);
+  stores.push(store);
+  await store.load();
+  return store;
+}
+
+beforeEach(() => {
+  const home = mkTmp();
+  for (const key of [
+    'HOME', 'USERPROFILE', 'COSYEE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'DSH_HOME', 'PI_CODING_AGENT_DIR',
+    'APPDATA', 'LOCALAPPDATA', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'AGY_HOME', 'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME',
+    'CODEBUDDY_HOME', 'CODEBUDDY_CONFIG_DIR', 'KIRO_HOME', 'KIRO_CLI_HOME', 'PI_HOME',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+    'COSYEE_ACCOUNTS_DIR', 'COSYEE_SUBAGENT_ACCOUNTS_DIR', 'COSYEE_AGY_ACCOUNTS_DIR', 'COSYEE_CODEX_ACCOUNTS_DIR',
+    'COSYEE_CODEBUDDY_ACCOUNTS_DIR', 'COSYEE_DSH_ACCOUNTS_DIR', 'COSYEE_PI_ACCOUNTS_DIR', 'COSYEE_KIROCLI_DIR',
+  ]) vi.stubEnv(key, path.join(home, key));
+});
+
+afterEach(async () => {
+  for (const store of stores.splice(0)) {
+    try { await store.idle(); } finally { store.closeAccounts(); }
+  }
+  vi.unstubAllEnvs();
   while (temps.length) {
-    fs.rmSync(temps.pop()!, { recursive: true, force: true });
+    fs.rmSync(temps.pop()!, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
 });
 
@@ -79,8 +117,6 @@ describe('delegate/routes.ts 路线计算', () => {
     };
 
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
@@ -161,8 +197,6 @@ describe('delegate/routes.ts 路线计算', () => {
     const route = (group: DelegateAccountGroup, model: string | null = null): SubagentRoute =>
       ({ backend: backendForGroup(group), group, model, effort: null });
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: route('claude'),
         agents: {
@@ -193,7 +227,7 @@ describe('delegate/routes.ts 路线计算', () => {
     expect(delegateAvailability(onQuota, deps)).toEqual({ ok: true });
 
     // 还没选默认路线
-    expect(routeStatus({ mode: 'native', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: null } }, deps)).toEqual({
+    expect(routeStatus({ delegate: { default: null } }, deps)).toEqual({
       default: { ok: false, reason: '还没有选择委派账号' },
     });
   });
@@ -202,8 +236,6 @@ describe('delegate/routes.ts 路线计算', () => {
     const nodeReason = 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2';
     const dshRoute: SubagentRoute = { backend: 'dsh', group: 'dsh', model: null, effort: null };
     const cfg: SubagentConfig = {
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: { verify: dshRoute },
@@ -316,7 +348,6 @@ describe('delegate/routes.ts 路线计算', () => {
     };
     const cfg: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: {
         default: { backend: 'claude', group: 'claude', model: null, effort: null },
         agents: { verify: verifyRoute, implement: { backend: 'dsh', group: 'dsh', model: null, effort: null } },
@@ -536,8 +567,6 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'opus', effort: 'high' },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
@@ -577,8 +606,6 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: {
         default: { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'high' },
         agents: {
@@ -597,12 +624,10 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         subagents: { kind: 'agy', agy: { model: 'm1', effort: null } },
       }),
     ).toEqual({
-      mode: 'delegate',
-      native: { model: 'sonnet', effort: 'medium' },
       delegate: { default: { backend: 'agy', group: 'agy', model: 'm1', effort: null } },
     });
 
-    // 3. kind=codex -> 退回原生模式，保留 native 配置
+    // 3. kind=codex -> 空委派配置（旧原生配置丢弃）
     expect(
       migrateSubagents({
         subagents: {
@@ -612,12 +637,10 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'haiku', effort: 'low' },
       delegate: { default: null },
     });
 
-    // 4. kind=native -> 原生模式，保留 native 与 native.agents
+    // 4. kind=native -> 空委派配置（旧原生配置丢弃）
     expect(
       migrateSubagents({
         subagents: {
@@ -626,13 +649,11 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
         },
       }),
     ).toEqual({
-      mode: 'native',
-      native: { model: 'opus', effort: 'max', agents: { Explore: { model: 'haiku', effort: 'low' } } },
       delegate: { default: null },
     });
   });
 
-  it('StateStore 迁移：旧路线 accountId 按实际类型转成 group、写入 delegateDefaultAccounts、toolProfiles 与 accounts.subagent.claude 一起迁移', () => {
+  it('StateStore 迁移：旧路线 accountId 按实际类型转成 group、写入 delegateDefaultAccounts、toolProfiles 与 accounts.subagent.claude 一起迁移', async () => {
     const dir = mkTmp('cosyee-migrate-groups-');
     const apiDir = path.join(dir, 'api1');
     const kiroDir = path.join(dir, 'kiro1');
@@ -663,6 +684,7 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
           sessions: {},
           subagent: { claude: 'sub1' },
         },
+        agyAccounts: { list: [{ id: 'agy1', label: 'A1', dir: path.join(dir, 'agy1'), createdAt: 4 }], active: 'agy1' },
         currentProfile: 'p2',
         toolProfiles: {
           p1: {
@@ -694,7 +716,7 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
       }),
     );
 
-    const store = new StateStore(stateFile);
+    const store = await openStore(stateFile);
     // 当前快照 p2 的路线已迁移为 group，不再保留 accountId
     expect(store.state.subagents.delegate.default).toEqual({
       backend: 'claude',
@@ -724,6 +746,15 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
     });
   });
 
+  it('纯历史路线指向未登记账号时保留路线分组，不写悬空委派默认', async () => {
+    const file = path.join(mkTmp(), 'state.json');
+    const route = { backend: 'agy', accountId: 'ghost99', model: 'gemini-4-pro', effort: 'low' };
+    fs.writeFileSync(file, JSON.stringify({ subagents: { mode: 'delegate', delegate: { default: route } } }));
+    const store = await openStore(file);
+    expect(store.state.subagents.delegate.default).toEqual({ backend: 'agy', group: 'agy', model: route.model, effort: route.effort });
+    expect(store.accountDb.snapshot().delegateDefaults.agy).toBeUndefined();
+  });
+
   it('sanitizeRoute 与 parseSubagents 校验非法输入并忽略废弃的 accountId', () => {
     expect(sanitizeRoute(null)).toBeNull();
     expect(sanitizeRoute([])).toBeNull();
@@ -742,12 +773,12 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
 
     const valid: SubagentConfig = {
       ...structuredClone(DEFAULT_SUBAGENTS),
-      mode: 'delegate',
       delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
     };
     expect(parseSubagents(valid)).toEqual(valid);
     expect(parseSubagents({ ...valid, mode: 'claude' })).toBeNull();
-    expect(parseSubagents({ ...valid, native: { model: 'bad', effort: 'medium' } })).toBeNull();
+    expect(parseSubagents({ ...valid, mode: 'native', native: { model: 'bad', effort: 'medium' } })).toBeNull();
+    expect(parseSubagents({ ...valid, mode: 'delegate', native: { model: 'bad', effort: 'medium' } })).toEqual(valid);
     expect(parseSubagents({ ...valid, delegate: { default: { backend: 'unknown', group: 'unknown', model: null, effort: null } } })).toBeNull();
     expect(parseSubagents({ ...valid, delegate: { default: { backend: 'agy', group: 'claude', model: null, effort: null } } })).toBeNull();
   });
@@ -854,7 +885,7 @@ describe('HTTP GET /api/delegate/models 参数透传与校验', () => {
     const dir = mkTmp('cosyee-http-models-');
     const ws = path.join(dir, 'ws');
     fs.mkdirSync(ws, { recursive: true });
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = await openStore(path.join(dir, 'state.json'));
     const workspaces = new Workspaces(store);
     workspaces.add(ws);
 
@@ -922,13 +953,15 @@ describe('HTTP GET /api/delegate/models 参数透传与校验', () => {
 });
 
 describe('AgyBackend / ClaudeBackend accountAvailability', () => {
-  it('AgyBackend.accountAvailability：未装 CLI / 账号不存在 / 未登录 / 正常', () => {
+  it('AgyBackend.accountAvailability：未装 CLI / 账号不存在 / 未登录 / 正常', ({ onTestFinished }) => {
+    const pool = new AcpPool();
+    onTestFinished(() => pool.dispose(true));
     // 1. 未装 CLI
-    const noCli = new AgyBackend({ resolve: () => null });
+    const noCli = new AgyBackend({ pool, resolve: () => null });
     expect(noCli.accountAvailability('agy1')).toEqual({ ok: false, reason: '未安装 Antigravity CLI' });
 
     // 2. 无 accounts 注入时只认 default
-    const noAccStore = new AgyBackend({ resolve: () => 'fake-agy' });
+    const noAccStore = new AgyBackend({ pool, resolve: () => 'fake-agy' });
     expect(noAccStore.accountAvailability('default')).toEqual({ ok: true });
     expect(noAccStore.accountAvailability('agy1')).toEqual({ ok: false, reason: 'Antigravity 账号不存在' });
 
@@ -939,6 +972,7 @@ describe('AgyBackend / ClaudeBackend accountAvailability', () => {
       outAcc: { exists: true, loggedIn: false },
     };
     const agy = new AgyBackend({
+      pool,
       resolve: () => 'fake-agy',
       accounts: {
         activeAccount: () => ({ id: 'okAcc', dir: '/tmp/ok' }),
@@ -972,21 +1006,446 @@ describe('AgyBackend / ClaudeBackend accountAvailability', () => {
   });
 });
 
+describe('公共委派账号视图', () => {
+  const managers: Manager[] = [];
+  afterEach(async () => {
+    for (const manager of managers.splice(0)) await manager.shutdown();
+    vi.restoreAllMocks();
+  });
+
+  async function setup(options: Pick<ManagerOptions, 'subagentConfigDir' | 'subagentCachedModels'> = {}) {
+    const cwd = mkTmp();
+    const store = await openStore(path.join(cwd, 'state.json'));
+    const dots = new DotState(store);
+    const route = (group: DelegateAccountGroup): SubagentRoute =>
+      ({ group, backend: backendForGroup(group), model: null, effort: null });
+    let config: SubagentConfig = {
+      ...structuredClone(DEFAULT_SUBAGENTS),
+      delegate: {
+        default: route('claude'),
+        agents: {
+          ...Object.fromEntries(DELEGATE_ACCOUNT_GROUPS.map(group => [group, route(group)])),
+          Explore: { ...route('codex'), model: 'synthetic', fallbacks: [{ group: 'agy', model: null, effort: null }] },
+        },
+      },
+    };
+    const rows: SubagentAccountOption[] = DELEGATE_ACCOUNT_GROUPS.map(group => ({
+      group, id: 'default', backend: backendForGroup(group), label: group,
+      ...(group === 'pi' ? { subscription: true } : {}),
+    }));
+    const defaults: Partial<Record<DelegateAccountGroup, string>> = {};
+    const reasons = new Map<string, string>();
+    const unavailableReason = vi.fn((backend: string) => reasons.get(backend));
+    const source = vi.fn(() => ({ accounts: rows, unavailableReason }));
+    const live = vi.fn(() => rows);
+    const probe = vi.fn(() => ({ ok: true }));
+    const privateRead = vi.fn((): never => { throw new Error('unexpected account read'); });
+    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
+    const backend: DelegateBackend = {
+      ...makeFakeBackend('claude'), available: privateRead, availability: privateRead,
+      accountAvailability: probe, cachedModels: privateRead,
+    };
+    const manager = new Manager({
+      dots, sessions: new Sessions(dots), deferRecover: true,
+      subagents: { get: () => config, set: c => { config = c; } },
+      accounts: { resolve: privateRead, bind: privateRead, prepare: privateRead, activeDir: privateRead },
+      delegateBackends: {
+        claude: backend, codex: { ...backend, id: 'codex' },
+        codebuddy: { ...backend, id: 'codebuddy' }, agy: { ...backend, id: 'agy' },
+      },
+      delegateAccounts: live, delegateDefaultAccounts: () => defaults, subagentStateAccounts: source,
+      ...options,
+    });
+    managers.push(manager);
+    const patches: SubagentAccountPatch[] = [];
+    const bare = vi.fn();
+    manager.addClient({ send: msg => {
+      if (msg.t !== 'subagents.changed') return;
+      if (msg.accountPatch) patches.push(msg.accountPatch);
+      else bare();
+    } });
+    const notify = async () => { manager.notifySubagentAccounts(); await Promise.resolve(); };
+    const expectMemoryOnly = () => {
+      for (const read of [live, probe, privateRead, snapshot]) expect(read).not.toHaveBeenCalled();
+    };
+    return { manager, cwd, config, rows, defaults, reasons, source, unavailableReason,
+      patches, bare, notify, expectMemoryOnly, live, probe };
+  }
+
+  it('九组同名账号、真实配置回执和旧快照标志不探测账号，实际派发仍走实时后端', async () => {
+    const { manager, cwd, config, rows, patches, bare, expectMemoryOnly, live, probe } = await setup();
+    manager.bindSessionToolProfile('stale', { subagents: { ...config, hiddenAgents: ['Plan'] } });
+    const state = await manager.subagentStateAsync(cwd, 'stale');
+    expect(state).toMatchObject({ accountOptionsRevision: 0, sessionStale: true, routeStatus: { default: { ok: true } } });
+    expect(state.accounts).toEqual(rows.map(a => ({ ...a, delegateDefault: true })));
+    expect(Object.keys(state.defaultAccounts!)).toHaveLength(9);
+    expect(state.routeStatus?.['agent:agy']).toEqual({ ok: true, mcp: false });
+    expect(state.agents?.length).toBeGreaterThan(0);
+    const send = vi.fn();
+    manager['subs'].set('idle', new Set([{ send }]));
+    manager['contextCache'].set('idle', {
+      usedTokens: 0, totalTokens: 1, percent: 0, categories: [], deferred: [], mcpTools: [],
+      agents: [], skills: [], mcpServers: [], untilAutocompact: null, at: 0,
+    });
+    const receipt = await manager.setSubagents({ ...config, hiddenAgents: ['Explore'] }, cwd);
+    const usage = manager['contextCache'].get('idle');
+    expect(usage).toMatchObject({ agents: [], usedTokens: 0 });
+    expect(usage).not.toHaveProperty('nativeAgents');
+    expect(send).toHaveBeenCalledWith({ t: 'context', sessionId: 'idle', usage });
+    expect(receipt.accountOptionsRevision).toBe(0);
+    expect(receipt.accounts).toEqual(state.accounts);
+    expect(receipt.config.hiddenAgents).toEqual(['Explore']);
+    expect(bare).toHaveBeenCalledTimes(1);
+    expect(patches).toEqual([]);
+    expectMemoryOnly();
+    expect(resolveRoute(config, 'general-purpose', manager['routeDeps']())?.accountId).toBe('default');
+    expect(live).toHaveBeenCalled();
+    expect(probe).toHaveBeenCalled();
+  });
+
+  it('改名只推单行，重复通知合并，增删及默认变更可顺序还原，不读目录或代理', async () => {
+    const { manager, rows, defaults, patches, bare, source, notify, expectMemoryOnly } = await setup();
+    const initial = manager.subagentState();
+    const full = vi.spyOn(manager, 'subagentStateAsync');
+    const stat = vi.spyOn(fs, 'statSync');
+    const scan = vi.spyOn(fs, 'readdirSync');
+    const row = rows.find(a => a.group === 'agy')!;
+    Object.assign(row, { label: 'A', dir: 'private-marker', loginId: 'private-marker', delegateDefault: false });
+    manager.notifySubagentAccounts();
+    await notify();
+    expect(source).toHaveBeenCalledTimes(2);
+    expect(patches).toEqual([{ baseRevision: 0, revision: 1, removals: [], upserts: [{
+      index: rows.indexOf(row), account: { group: 'agy', backend: 'agy', label: 'A', id: 'default', delegateDefault: true },
+    }] }]);
+    await notify();
+    expect(patches).toHaveLength(1);
+    rows.unshift({ group: 'agy', backend: 'agy', label: 'B', id: 'second' });
+    defaults.agy = 'default';
+    await notify();
+    expect(patches[1].upserts).toHaveLength(1);
+    defaults.agy = 'second';
+    await notify();
+    expect(patches[2].upserts.map(u => u.account.id)).toEqual(['second', 'default']);
+    expect(patches[2].routes?.defaultAccounts?.agy).toBe('second');
+    rows.shift();
+    await notify();
+    expect(patches[3].removals).toEqual([{ group: 'agy', id: 'second' }]);
+    expect(patches[3].routes?.defaultAccounts?.agy).toBe('default');
+    for (const call of [full, stat, scan, bare]) expect(call).not.toHaveBeenCalled();
+    expectMemoryOnly();
+    const applied = patches.reduce((s, p) => applySubagentAccountPatch(s, p)!, initial);
+    expect(applied).toEqual(manager.subagentState());
+    expect(applied.accountOptionsRevision).toBe(4);
+  });
+
+  it('环境筛除切换备选链，受控原因与默认路线状态可恢复，不透传错误或私有字段', async () => {
+    const { manager, rows, reasons, notify, patches, expectMemoryOnly } = await setup();
+    const initial = manager.subagentState();
+    const dsh = 'DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 v22.23.2';
+    reasons.set('dsh', dsh);
+    reasons.set('codex', 'Error: private-marker');
+    rows.find(a => a.group === 'pi')!.label = '/private-marker';
+    await notify();
+    const routes = patches[0].routes!;
+    expect(routes.routeStatus?.['group:dsh']).toEqual({ ok: false, reason: dsh });
+    expect(routes.routeStatus?.['agent:Explore']).toEqual({ ok: true, mcp: false, chainIndex: 1 });
+    expect(routes.routeFallbacks.codex).toBe('Codex 不可用');
+    expect(patches[0].removals.map(a => a.group).sort()).toEqual(['codex', 'dsh']);
+    const removed = rows.splice(rows.findIndex(a => a.group === 'claude'), 1);
+    await notify();
+    expect(patches[1].routes?.routeStatus?.default).toEqual({ ok: false, reason: 'Claude 没有已登录账号' });
+    rows.push(...removed);
+    reasons.clear();
+    await notify();
+    expect(patches[2].routes?.routeStatus?.default?.ok).toBe(true);
+    expect(JSON.stringify(patches)).not.toContain('private-marker');
+    const applied = patches.reduce((s, p) => applySubagentAccountPatch(s, p)!, initial);
+    expect(applied).toEqual(manager.subagentState());
+    expect(applied.routeStatus?.default?.reason).toBeUndefined();
+    expectMemoryOnly();
+  });
+
+  it('用户目录跟随本实例有效账号，GET、保存、正文保留插件和项目代理，通知不查目录', async () => {
+    const dir = mkTmp();
+    const previous = activeConfigDir();
+    const writeAgent = (home: string, name: string) => {
+      fs.mkdirSync(path.join(home, 'agents'), { recursive: true });
+      fs.writeFileSync(path.join(home, 'agents', name + '.md'),
+        '---\nname: ' + name + '\ndescription: test\n---\n\nBody for ' + name);
+    };
+    const first = path.join(dir, 'first');
+    const second = path.join(dir, 'second');
+    const global = path.join(dir, 'global');
+    const plugin = path.join(dir, 'plugin');
+    writeAgent(first, 'active-reviewer');
+    writeAgent(second, 'next-reviewer');
+    writeAgent(global, 'wrong-reviewer');
+    writeAgent(baseClaudeHome(), 'base-reviewer');
+    writeAgent(plugin, 'plugin-reviewer');
+    fs.mkdirSync(path.join(first, 'plugins'));
+    fs.writeFileSync(path.join(first, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'demo@test': [{ installPath: plugin }] } }));
+    let current: string | null = first;
+    const subagentConfigDir = vi.fn(() => current);
+    const { manager, cwd, rows, config, notify, expectMemoryOnly } = await setup({ subagentConfigDir });
+    writeAgent(path.join(cwd, '.claude'), 'project-reviewer');
+    setActiveConfigDir(global);
+    try {
+      const state = await manager.subagentStateAsync(cwd);
+      const names = state.agents!.map(a => a.name);
+      expect(names).toEqual(expect.arrayContaining(['active-reviewer', 'project-reviewer', 'demo:plugin-reviewer']));
+      expect(names).not.toContain('wrong-reviewer');
+      expect(names).not.toContain('base-reviewer');
+      expect((await manager.subagentAgentPrompt('active-reviewer', cwd))?.prompt).toBe('Body for active-reviewer');
+      subagentConfigDir.mockClear();
+      rows[0].label = 'renamed';
+      await notify();
+      expect(subagentConfigDir).not.toHaveBeenCalled();
+      current = second;
+      const saved = await manager.setSubagents(config, cwd);
+      expect(saved.agents!.map(a => a.name)).toEqual(expect.arrayContaining(['next-reviewer', 'project-reviewer']));
+      expect(await manager.subagentAgentPrompt('active-reviewer', cwd)).toBeNull();
+      expect((await manager.subagentAgentPrompt('next-reviewer', cwd))?.prompt).toBe('Body for next-reviewer');
+      current = null;
+      expect(manager.subagentState(cwd).agents?.map(a => a.name)).toContain('base-reviewer');
+      expect((await manager.subagentAgentPrompt('base-reviewer', cwd))?.prompt).toBe('Body for base-reviewer');
+      const other = await setup();
+      expect(other.manager.subagentState().agents?.map(a => a.name)).toContain('base-reviewer');
+      other.expectMemoryOnly();
+      expectMemoryOnly();
+    } finally {
+      setActiveConfigDir(previous);
+    }
+  });
+
+  it.each([
+    ['codebuddy', 'old-model', 'old-model', 'old-model 模型'],
+    ['agy', 'gemini-pro', 'gemini', 'Gemini 模型'],
+    ['claude', 'sonnet', 'sonnet', 'Sonnet 每周'],
+  ] as const)('%s 已知不支持时回到默认模型，支持与无缓存时保留路线的模型额度', async (group, model, pool, label) => {
+    let values: string[] | null = ['new-model'];
+    const cached = vi.fn((backend: shared.DelegateBackendId, id: string) => {
+      if (backend !== group || id !== 'default' || !values) return null;
+      return { models: values.map(value => ({ value, displayName: value, efforts: [] })), current: null, at: 1 };
+    });
+    const { manager, config, notify, patches, expectMemoryOnly } = await setup({ subagentCachedModels: cached });
+    const route = { backend: backendForGroup(group), group, model, effort: null };
+    delegateQuota.record({ backend: group, accountId: 'default', pool });
+    try {
+      const initial = await manager.setSubagents({
+        ...config, delegate: { ...config.delegate, agents: { 'cb-model': route } },
+      });
+      const capability = group === 'agy' ? { mcp: false } : {};
+      expect(initial.routeStatus?.['agent:cb-model']).toEqual({ ok: true, ...capability });
+      expect(initial.routeFallbacks).toEqual({});
+      expect(cached).toHaveBeenCalledWith(group, 'default');
+      expect(cached).toHaveBeenCalledTimes(1);
+      values = [model];
+      await notify();
+      const reason = label + '额度已用完，重置时间未知，稍后再试';
+      expect(patches[0].routes?.routeFallbacks).toEqual({ 'cb-model': reason });
+      expect(patches[0].routes?.routeStatus?.['agent:cb-model']).toEqual({ ok: false, reason, ...capability });
+      values = null;
+      await notify();
+      expect(patches).toHaveLength(1);
+      expect(applySubagentAccountPatch(initial, patches[0])).toEqual(manager.subagentState());
+      expectMemoryOnly();
+      const runtime = manager['routeDeps']();
+      const liveModels = vi.fn(() => ({
+        models: [{ value: 'new-model', displayName: 'new', efforts: [] }], current: null, at: 1,
+      }));
+      runtime.backendFor(group)!.cachedModels = liveModels;
+      cached.mockClear();
+      expect(modelForAccount(route, 'default', runtime)).toBeNull();
+      expect(liveModels).toHaveBeenCalledWith('default');
+      expect(cached).not.toHaveBeenCalled();
+    } finally {
+      delegateQuota.clear(group, 'default', pool);
+    }
+  });
+
+  it('额度只更新路线，全部候选耗尽才退回，默认路线标记不可用', async () => {
+    const { manager, rows, notify, patches, expectMemoryOnly } = await setup();
+    rows.push({ group: 'agy', backend: 'agy', label: 'B', id: 'second' });
+    manager.subagentState();
+    try {
+      delegateQuota.record({ backend: 'agy', accountId: 'default' });
+      await notify();
+      expect(patches).toHaveLength(0);
+      delegateQuota.record({ backend: 'agy', accountId: 'second' });
+      delegateQuota.record({ backend: 'claude', accountId: 'default' });
+      await notify();
+      expect(patches[0]).toMatchObject({ upserts: [], removals: [], routes: {
+        routeFallbacks: { agy: '额度已用完' }, routeStatus: { default: { ok: false } },
+      } });
+      await notify();
+      expect(patches).toHaveLength(1);
+    } finally {
+      delegateQuota.clear('agy', 'default');
+      delegateQuota.clear('agy', 'second');
+      delegateQuota.clear('claude', 'default');
+    }
+    await notify();
+    expect(patches[1].routes?.routeFallbacks).toEqual({});
+    expectMemoryOnly();
+  });
+
+  it('七个后端的环境原因与无账号提示可连续回放，未知原因不泄露且不阻断有效更新', async () => {
+    const { manager, rows, reasons, notify, patches, bare, expectMemoryOnly } = await setup();
+    let state = manager.subagentState();
+    for (const backend of shared.DELEGATE_BACKEND_IDS) {
+      reasons.set(backend, 'Error: private-marker/' + backend);
+      await notify();
+      const patch = patches.at(-1)!;
+      expect(patch.baseRevision).toBe(state.accountOptionsRevision);
+      state = applySubagentAccountPatch(state, patch)!;
+      expect(state).toEqual(manager.subagentState());
+      expect(JSON.stringify(patch)).not.toContain('private-marker');
+    }
+    expect(state.accounts).toEqual([]);
+    expect(state.routeStatus?.default?.reason).toBe('Claude 不可用');
+    reasons.clear();
+    const removed = rows.splice(0);
+    await notify();
+    state = applySubagentAccountPatch(state, patches.at(-1)!)!;
+    expect(state).toEqual(manager.subagentState());
+    expect(state.routeStatus?.default?.reason).toBe('Claude 没有已登录账号');
+    rows.push(...removed);
+    Object.assign(rows[0], { label: '/private-marker', internal: 'private-marker' });
+    await notify();
+    rows[1].label = 'valid';
+    await notify();
+    expect(patches.at(-1)?.upserts.map(u => u.account.label)).toEqual(['valid']);
+    expect(JSON.stringify(patches)).not.toContain('private-marker');
+    expect(bare).not.toHaveBeenCalled();
+    expectMemoryOnly();
+  });
+
+  it('拒绝一次非法投影时保留已发布基准，随后两个订阅者都能还原改名和删除', async () => {
+    const { manager, rows, patches, bare, notify, expectMemoryOnly } = await setup();
+    const second: SubagentAccountPatch[] = [];
+    manager.addClient({ send: msg => {
+      if (msg.t === 'subagents.changed' && msg.accountPatch) second.push(msg.accountPatch);
+    } });
+    const initial = manager.subagentState();
+    rows.splice(rows.findIndex(a => a.group === 'codex'), 1);
+    rows.find(a => a.group === 'agy')!.label = 'renamed';
+    const make = shared.makeSubagentAccountPatch;
+    const reject = vi.spyOn(shared, 'makeSubagentAccountPatch').mockImplementation((before, after, rev) =>
+      make(before, { ...after, routeFallbacks: { ...after.routeFallbacks, codex: 'Error: private-marker' } }, rev));
+    await notify();
+    expect(manager.subagentState()).toEqual(initial);
+    expect(patches).toEqual([]);
+    expect(second).toEqual([]);
+    expect(bare).not.toHaveBeenCalled();
+    reject.mockRestore();
+    rows.find(a => a.group === 'pi')!.label = 'updated';
+    await notify();
+    await notify();
+    const current = manager.subagentState();
+    expect(current.accountOptionsRevision).toBe(1);
+    for (const received of [patches, second]) {
+      expect(received).toHaveLength(1);
+      expect(received[0].removals).toEqual([{ group: 'codex', id: 'default' }]);
+      expect(received[0].upserts.map(u => u.account.label)).toContain('renamed');
+      expect(applySubagentAccountPatch(initial, received[0])).toEqual(current);
+    }
+    expectMemoryOnly();
+  });
+
+  it('关停后在途 GET、排队通知及再次显式读取不能重建发布基准', async () => {
+    const { manager, cwd, rows, patches, source, bare, notify } = await setup();
+    manager.subagentState();
+    const pending = manager.subagentStateAsync(cwd);
+    rows.splice(rows.findIndex(a => a.group === 'codex'), 1);
+    manager.notifySubagentAccounts();
+    await manager.shutdown();
+    await pending;
+    rows.splice(rows.findIndex(a => a.group === 'agy'), 1);
+    await notify();
+    manager.subagentState();
+    await notify();
+    expect(source).toHaveBeenCalledTimes(1);
+    expect(patches).toEqual([]);
+    expect(bare).not.toHaveBeenCalled();
+    expect(manager['lastSubagentAccounts']).toBeUndefined();
+  });
+
+  it('快照未就绪不回读，首帧后同步 GET 抢先及在途 GET 都不吞另一个客户端的序号', async () => {
+    const { manager, cwd, source, rows, patches, notify, expectMemoryOnly } = await setup();
+    const revisions: number[] = [];
+    manager.addClient({ send: msg => {
+      if (msg.t === 'subagents.changed' && msg.accountPatch) revisions.push(msg.accountPatch.revision);
+    } });
+    await notify();
+    expect(source).not.toHaveBeenCalled();
+    source.mockImplementationOnce(() => { throw new Error('not ready'); });
+    expect(await manager.subagentStateAsync(cwd)).toMatchObject({ accounts: [], routeStatus: { default: { ok: false } }, accountOptionsRevision: 0 });
+    manager.notifySubagentAccounts();
+    const state = manager.subagentState();
+    expect(state.accountOptionsRevision).toBe(1);
+    await Promise.resolve();
+    expect(source).toHaveBeenCalledTimes(2);
+    const pending = manager.subagentStateAsync(cwd);
+    rows[0].label = 'changed';
+    await notify();
+    expect((await pending).accountOptionsRevision).toBe(2);
+    expect(revisions).toEqual([1, 2]);
+    expect(patches.map(p => p.baseRevision)).toEqual([0, 1]);
+    rows[0].label = 'late';
+    manager.notifySubagentAccounts();
+    await manager.shutdown();
+    expect(revisions).toEqual([1, 2]);
+    expectMemoryOnly();
+  });
+
+  it('异常环境和旧路线名不污染公开视图或阻断其他账号的补丁', async () => {
+    const { manager, rows, config, unavailableReason, patches, notify, expectMemoryOnly } = await setup();
+    unavailableReason.mockImplementation(id => {
+      if (id === 'pi') throw new Error('private-marker');
+      if (id === 'claude') return '未安装 Claude Code';
+      return undefined;
+    });
+    const initial = await manager.setSubagents({
+      ...config, delegate: { ...config.delegate, agents: { 'old::route': config.delegate.default! } },
+    });
+    expect(initial.routeStatus?.default?.reason).toBe('未安装 Claude Code');
+    expect(initial.accounts.some(a => a.group === 'pi')).toBe(false);
+    expect(initial.routeStatus).not.toHaveProperty('agent:old::route');
+    expect(initial.config.delegate.agents).toHaveProperty('old::route');
+    rows.find(a => a.group === 'agy')!.label = 'updated';
+    await notify();
+    expect(patches).toHaveLength(1);
+    expect(applySubagentAccountPatch(initial, patches[0])).toEqual(manager.subagentState());
+    expect(JSON.stringify(patches)).not.toContain('private-marker');
+    expectMemoryOnly();
+  });
+});
+
 describe('POST /api/delegate-default-account 与默认账号删除回落', () => {
-  it('POST 设置默认账号：校验 group/accountId/存在性、落盘、广播、反映在 GET /api/subagents 与账号列表', async () => {
+  it.each([false, true])('POST 设置默认账号：校验 group/accountId/存在性、落盘、广播、反映在 GET /api/subagents 与账号列表（内存视图 %s）', async cached => {
     const dir = mkTmp('cosyee-def-acc-');
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = await openStore(path.join(dir, 'state.json'));
     const workspaces = new Workspaces(store);
     const agyBackend = makeFakeBackend('agy');
     const agyList = [
       { id: 'agy1', label: 'A1', plan: null, loggedIn: true, active: true, isDefault: false, running: 0 },
       { id: 'agy2', label: 'A2', plan: null, loggedIn: true, active: false, isDefault: false, running: 0 },
     ];
+    store.accountDb.write(agyList.map(({ id, label }, i) => ({
+      op: 'add', family: 'agy', account: { id, label, dir: path.join(dir, id), createdAt: i + 1 },
+    })));
+    const options = () => agyList.map((a) => ({ backend: 'agy' as const, id: a.id, label: a.label, group: 'agy' as const }));
+    const live = vi.fn(options);
+    const probe = vi.fn(agyBackend.accountAvailability!);
+    agyBackend.accountAvailability = probe;
+    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
+    const dots = new DotState(store);
     const manager = new Manager({
-      dots: {} as never,
-      sessions: {} as never,
+      dots, sessions: new Sessions(dots), deferRecover: true,
       delegateBackends: { agy: agyBackend },
-      delegateAccounts: () => agyList.map((a) => ({ backend: 'agy' as const, id: a.id, label: a.label, group: 'agy' as const })),
+      delegateAccounts: live,
+      ...(cached ? { subagentStateAccounts: () => ({ accounts: options(), unavailableReason: () => undefined }) } : {}),
       delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
       subagents: {
         get: () => store.state.subagents,
@@ -997,6 +1456,10 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       },
     });
     const broadcasts: DelegateAccountGroup[] = [];
+    const revisions: (number | undefined)[] = [];
+    manager.addClient({ send: msg => {
+      if (msg.t === 'subagents.changed') revisions.push(msg.accountPatch?.revision);
+    } });
     let port = 0;
     const handler = createHandler({
       port: () => port,
@@ -1015,7 +1478,7 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
       onDelegateDefaultChanged: (g) => {
         broadcasts.push(g);
-        manager.notifySubagents();
+        manager.notifySubagentAccounts();
       },
     });
 
@@ -1033,9 +1496,17 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
     try {
       // 1. 未设置默认时，GET /api/subagents 列表第一个为默认
       const st0 = (await (await fetch(`${base}/api/subagents`)).json()) as {
+        accountOptionsRevision?: number;
         defaultAccounts?: Record<string, string>;
         accounts: { id: string; delegateDefault?: boolean }[];
       };
+      expect(st0.accountOptionsRevision).toBe(cached ? 0 : undefined);
+      if (cached) {
+        for (const read of [live, probe, snapshot]) expect(read).not.toHaveBeenCalled();
+      } else {
+        expect(live).toHaveBeenCalled();
+        expect(probe).toHaveBeenCalled();
+      }
       expect(st0.defaultAccounts).toEqual({ agy: 'agy1' });
       expect(st0.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBe(true);
       expect(st0.accounts.find((a) => a.id === 'agy2')?.delegateDefault).toBeUndefined();
@@ -1046,6 +1517,7 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       expect(await ok.json()).toEqual({ ok: true, group: 'agy', accountId: 'agy2', defaultAccounts: { agy: 'agy2' } });
       expect(store.state.delegateDefaultAccounts.agy).toBe('agy2');
       expect(broadcasts).toEqual(['agy']);
+      expect(revisions).toEqual([cached ? 1 : undefined]);
 
       const st1 = (await (await fetch(`${base}/api/subagents`)).json()) as {
         defaultAccounts?: Record<string, string>;
@@ -1058,6 +1530,8 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       // 3. 删除默认账号 agy2 后清掉默认 -> 回落为列表第一个 agy1
       agyList.splice(1, 1);
       expect(store.clearDelegateDefaultAccount('agy', 'agy2')).toBe(true);
+      store.accountDb.write([{ op: 'remove', key: { family: 'agy', id: 'agy2' }, at: Date.now() }]);
+      expect((await post({ group: 'agy', accountId: 'agy2' })).status).toBe(404);
       expect(store.state.delegateDefaultAccounts.agy).toBeUndefined();
       const st2 = (await (await fetch(`${base}/api/subagents`)).json()) as {
         defaultAccounts?: Record<string, string>;
@@ -1065,6 +1539,11 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       };
       expect(st2.defaultAccounts).toEqual({ agy: 'agy1' });
       expect(st2.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBe(true);
+      if (cached) {
+        expect(revisions).toEqual([1, 2]);
+        expect(live).not.toHaveBeenCalled();
+        expect(probe).not.toHaveBeenCalled();
+      }
 
       // 4. 非法参数 -> 400；不存在账号 -> 404
       expect((await post({ group: 'invalid', accountId: 'agy1' })).status).toBe(400);
@@ -1072,6 +1551,8 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       expect((await post({ group: 'agy', accountId: 'missing99' })).status).toBe(404);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await manager.shutdown();
+      snapshot.mockRestore();
       await store.idle();
     }
   });
@@ -1087,7 +1568,7 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       'utf8',
     );
 
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = await openStore(path.join(dir, 'state.json'));
     const workspaces = new Workspaces(store);
     const manager = new Manager({
       dots: {} as never,

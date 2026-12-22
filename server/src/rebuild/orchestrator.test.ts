@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { compactDetail } from './orchestrator.js';
+import { compactDetail, waitForPreviousServer } from './orchestrator.js';
 import type { DrainBeginOptions, DrainReport } from '../drain.js';
 import { packAgentRoutes, registerPackRebuild } from '../pack/api.js';
 import type { PackManager } from '../pack/manager.js';
@@ -426,6 +426,71 @@ describe('RebuildOrchestrator startup recovery', () => {
   function writeRecord(stateDir: string, rec: RestartRecord): void {
     fs.writeFileSync(path.join(stateDir, RESTART_FILE_NAME), JSON.stringify(rec), 'utf8');
   }
+
+  describe('waiting for a previous server during a staged switch', () => {
+    const port = 7878;
+    const url = 'http://127.0.0.1:7878';
+    const pid = process.pid + 1;
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    function fixture() {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const probe = vi.spyOn(process, 'kill').mockReturnValue(true);
+      const stateDir = makeTmpDir('cosyee-restart-');
+      const record = { id: 'r', startedAt: Date.now(), fromBuild: 'old' };
+      const agentApi = path.join(stateDir, 'agent-api.json');
+      fs.writeFileSync(agentApi, JSON.stringify({ url, pid }));
+      return { stateDir, agentApi, probe, record };
+    }
+
+    it('waits through shutdown, never signals the old process and leaves the record for prepareStartup', async () => {
+      const { stateDir, probe, record } = fixture();
+      writeRecord(stateDir, record);
+      const ready = vi.fn();
+      const waiting = waitForPreviousServer(stateDir, port, 10_000).then(ready);
+      await vi.advanceTimersByTimeAsync(7_900);
+      expect(ready).not.toHaveBeenCalled();
+      probe.mockImplementation(() => { throw new Error('ESRCH'); });
+      await vi.advanceTimersByTimeAsync(100);
+      await waiting;
+      expect(ready).toHaveBeenCalledOnce();
+      expect(probe).toHaveBeenCalled();
+      expect(probe.mock.calls.every(([target, signal]) => target === pid && signal === 0)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(path.join(stateDir, RESTART_FILE_NAME), 'utf8'))).toEqual(record);
+      await waitForPreviousServer(stateDir, port, 10_000); // 已退出的旧进程不延迟启动
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('skips ordinary startup, stale or malformed records, other ports and the current process', async () => {
+      const { stateDir, agentApi, probe, record } = fixture();
+      const start = () => waitForPreviousServer(stateDir, port, 10_000);
+      await start();
+      fs.writeFileSync(path.join(stateDir, RESTART_FILE_NAME), '{');
+      await start();
+      writeRecord(stateDir, { ...record, startedAt: Date.now() - RESTART_TTL_MS - 1 });
+      await start();
+      writeRecord(stateDir, record);
+      await waitForPreviousServer(stateDir, port + 1, 10_000);
+      for (const value of ['{', JSON.stringify({ url }), JSON.stringify({ url, pid: 0 }), JSON.stringify({ url, pid: process.pid })]) {
+        fs.writeFileSync(agentApi, value);
+        await start();
+      }
+      expect(probe).not.toHaveBeenCalled();
+    });
+
+    it('keeps normal startup diagnostics reachable if the recorded pid has been reused', async () => {
+      const { stateDir, record } = fixture();
+      writeRecord(stateDir, record);
+      const waiting = waitForPreviousServer(stateDir, port, 10_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await waiting;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
 
   it('reports success when buildId changed, attaches to resumeExtras, and deletes restart.json', async () => {
     const stateDir = makeTmpDir('state-');

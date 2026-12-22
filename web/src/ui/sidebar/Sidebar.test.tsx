@@ -161,6 +161,29 @@ describe('Sidebar', () => {
     expect(document.querySelector('.cz-sidebar__pinned')).toBeNull();
   });
 
+  it('列表、置顶与搜索结果行共用会话头像，不再渲染旧状态点或非 Claude 类型胶囊', () => {
+    const pinned = [s('p', 'Pinned', { engine: 'pi', dot: 'running', pinned: 'manual' })];
+    const sessions = [
+      s('a', 'Alpha', { engine: 'agy', dot: 'unread' }),
+      s('b', 'Beta', { config: { model: 'x', effort: 'high', engine: 'codex' }, dot: 'error' }),
+    ];
+    mount(<Sidebar {...props({ pinned, sessions })} />);
+    const avatars = () => [...document.querySelectorAll<HTMLSpanElement>('.cz-sidebar__row .ui-session-avatar')];
+    expect(avatars().map((a) => [a.getAttribute('data-engine'), a.getAttribute('data-state')])).toEqual([
+      ['pi', 'running'],
+      ['agy', 'unread'],
+      ['codex', 'error'],
+    ]);
+    expect(document.querySelector('.cz-sidebar__dot, .cz-sidebar__dot-slot, .cz-sidebar__engine')).toBeNull();
+    // 搜索结果行复用同一头像与状态
+    click(byLabel('搜索')!);
+    typeInto(document.querySelector('input') as HTMLInputElement, 'alpha');
+    const searched = avatars();
+    expect(searched).toHaveLength(1);
+    expect(searched[0]!.getAttribute('data-engine')).toBe('agy');
+    expect(searched[0]!.getAttribute('data-state')).toBe('unread');
+  });
+
   it('接续会话：原会话收在它下面，「⋯」左边的展开按钮展开 / 收起；选中收起的原会话时自动展开', () => {
     const sessions = [
       s('c', 'Exec', { origin: { sessionId: 'b', kind: 'handoff' } }),

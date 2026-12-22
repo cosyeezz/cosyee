@@ -11,20 +11,24 @@ import {
   DELEGATE_BG_MARKER,
   DELEGATE_NOTIFICATION_NOTE,
   DELEGATE_NOTIFICATION_TAG,
+  type AccountFamily,
   type DelegateAccountGroup,
   type DelegateBackendId,
   delegateCompactEvent,
   type DelegateCompactPhase,
   type DelegateJobInfo,
   type DelegateJobState,
+  isUnfinishedDelegate,
   type DelegateNotification,
   type DelegateRunRoute,
   type DelegateSendMode,
   delegateRouteOf,
+  EFFORTS,
   familyForBackend,
   familyForGroup,
   isDelegateAccountGroup,
   isDelegateBackendId,
+  isDelegateEffort,
   type LedgerAccountKind,
   type LedgerBackend,
   type OrphanProcess,
@@ -124,6 +128,11 @@ export interface DelegateCtx {
    */
   route?: (agentName: string) => Omit<DelegateRouteChoice, 'accountDefault'> | null;
   /**
+   * 新建派发时 route(agentName) 返回 null 的具体原因（供错误提示用）；
+   * 不传时 jobs 用通用原因。非新建操作（续聊 / 查结果 / 列表）不调用。
+   */
+  routeUnavailableReason?: (agentName: string) => string | undefined;
+  /**
    * 新委派还没开始（没有模型输出 / 工具调用）就失败时换的路线：类型自己的路线 → 默认路线；默认路线 → 同账号默认模型
    * （accountDefault = true，不传模型）。返回 null 或不传 = 不回退，直接报错。
    * opts.onDefault = 类型自己的路线一开始就因额度跳过、这次跑的是默认路线
@@ -149,7 +158,17 @@ export interface DelegateCtx {
   readOnly?: boolean;
 }
 
+type AccountKey = import('../accounts/database.js').AccountKey;
+type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
+interface HeldSlot extends AcquiredSlot {
+  account?: AccountKey;
+  use?: AccountUseLease;
+  target?: { account: AccountKey; use: AccountUseLease };
+  activate?: () => void;
+}
+
 export interface DelegateJobsOptions {
+  useAccount?: (key: AccountKey) => AccountUseLease | null;
   /** 测试用：覆盖 backend.run */
   run?: RunFn;
   /** 测试用：覆盖 taskContext 的 git 调用 */
@@ -191,6 +210,8 @@ export interface DelegateJobsOptions {
   routeDeps?: RouteDeps;
   /** 跨账号会话迁移实现（默认 migrateSession，测试可注入） */
   migrate?: (backend: DelegateBackendId, opts: MigrateOptions) => Promise<MigrateResult>;
+  /** 停用保留登录态，不能从候选列表或登录检查反推。 */
+  isAccountDisabled?: (family: AccountFamily, id: string) => boolean;
   /** transient / rate_limit 同账号重试退避序列（默认 [5000, 20000, 60000]，测试可注入缩短） */
   retryDelaysMs?: readonly number[];
   /** rate_limit 带 resetsAt 时最多原地等待多久（默认 2 分钟，超过按 quota 换账号） */
@@ -452,6 +473,7 @@ const RESTART_NOTIFY_TEXT =
 const RESTART_RESUME_PROMPT = '服务重启打断了执行，请检查当前进度并从中断处继续完成原任务。';
 const FG_RESTART_PAUSE_TEXT = '委派因服务重启暂停，重启后会在后台续跑，完成后通知。';
 const DRAINING_REJECT_TEXT = '服务即将重启，重启后再试。';
+const WRAPPING_REJECT_TEXT = '主会话正在交接，请勿新建、续跑或追加委派。';
 const continuationPrompt = (reason: string) =>
   `上次执行因${reason}中断，请先检查当前进度，再从中断处继续完成原任务。`;
 
@@ -743,12 +765,16 @@ function runDefaults(
   let fallbackEffort: BackendRunOptions['effort'];
   if (backendId === 'claude') {
     const fmModel = agent.model === 'inherit' ? (defaults?.parentModel ?? null) : (agent.model ?? null);
+    const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
+    const parentRaw = defaults?.parentEffort;
+    const parentEffort = isDelegateEffort(parentRaw) && EFFORTS.some((e) => e.id === parentRaw) ? parentRaw : null;
     model = ov?.model ?? fmModel ?? defaults?.model ?? defaults?.parentModel ?? null;
-    effort = ov?.effort ?? agent.effort ?? defaults?.effort ?? defaults?.parentEffort ?? null;
+    effort = ov?.effort ?? agentEffort ?? defaults?.effort ?? parentEffort ?? null;
   } else {
+    const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
     model = ov?.model ?? defaults?.model ?? null;
     effort = ov?.effort ?? defaults?.effort ?? null;
-    if (agent.effort) fallbackEffort = agent.effort;
+    if (agentEffort) fallbackEffort = agentEffort;
   }
   if (accountDefault) model = null;
   return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };
@@ -1011,6 +1037,9 @@ function placeholderAgent(name: string): DelegateAgent {
 
 export class DelegateJobs {
   private readonly jobs: Job[] = [];
+  private wrapTargets?: Set<Job>;
+  /** 只补本次交接期间签收、整理时仍未读的通知。 */
+  private readonly wrapAcknowledged = new Set<string>();
   /** result_id → 完整结果，只留最近的；更早的从 o.results 取 */
   private readonly results = new Map<string, string>();
   /** conversation_id → 后端会话映射 */
@@ -1060,7 +1089,7 @@ export class DelegateJobs {
   private readonly rateLimitMaxWaitMs: number;
   private readonly migrateFn: (backend: DelegateBackendId, opts: MigrateOptions) => Promise<MigrateResult>;
   /** 任务当前占着的并发名额（随运行中换号转移）：被停止后后端迟迟不返回时，过一会儿由 stopJob 代为归还 */
-  private readonly heldSlots = new WeakMap<Job, { key: string; release: ReleaseSlot }>();
+  private readonly heldSlots = new WeakMap<Job, HeldSlot>();
   /** 等待二次快照的孤儿检测定时器（abortAll / forget 时清理） */
   private readonly orphanTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -1114,7 +1143,7 @@ export class DelegateJobs {
 
   /** 界面上用户追加消息（默认 steer）；只对运行中的任务有效 */
   sendByToolUse(toolUseId: string, text: string, mode: DelegateSendMode = 'steer'): boolean {
-    if (!toolUseId || !text.trim()) return false;
+    if (this.wrapping || !toolUseId || !text.trim()) return false;
     const job = this.runningByToolUse(toolUseId);
     if (!job) return false;
     this.append(job, text, mode);
@@ -1159,21 +1188,86 @@ export class DelegateJobs {
     return this.jobs.some((j) => isActiveState(j.state) && j.background);
   }
 
+  get wrapping(): boolean {
+    return !!this.wrapTargets;
+  }
+
+  /** 交接只冻结新增、续跑和追加。保留已有任务及队列，等它们自然结束。 */
+  beginWrapUp(): void {
+    this.wrapTargets ??= new Set(this.jobs.filter(j => isUnfinishedDelegate(j.state)));
+  }
+
+  endWrapUp(): void {
+    this.wrapTargets = undefined;
+    this.wrapAcknowledged.clear();
+  }
+
+  /** 汇总待投通知与本次等待的前台委派结果，全文仍由 delegate_result 读取。 */
+  handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {
+    const notifications = this.pending.slice(-MAX_JOBS).map(p => p.n);
+    const entries = new Map<string, DelegateNotification>();
+    const acknowledged = [...this.unread.values()].filter(n => n.resultId && this.wrapAcknowledged.has(n.resultId));
+    for (const n of [...notifications, ...acknowledged]) {
+      const key = n.resultId || n.conversationId;
+      if (!entries.has(key) && entries.size < MAX_JOBS) entries.set(key, n);
+    }
+    // 前台委派由工具直接返回，没有后台通知。
+    for (const job of this.wrapTargets ?? []) {
+      if (job.background || isUnfinishedDelegate(job.state)) continue;
+      entries.set(job.conversationId, {
+        conversationId: job.conversationId, toolUseId: job.toolUseId, description: job.description,
+        status: job.state === 'done' ? 'done' : job.state === 'stopped' ? 'stopped' : 'error',
+        result: [job.lastResponse || job.tail, handbackFooter(job.conversationId, undefined, [...job.filesChanged])].join('\n'),
+        error: job.error,
+      });
+    }
+    if (!entries.size) return null;
+    const limit = Math.min(4000, Math.floor(40_000 / entries.size));
+    const sections: string[] = [];
+    for (const n of entries.values()) {
+      const result = (n.resultId && this.results.get(n.resultId)) || n.result;
+      const footer = result.lastIndexOf(`\nconversation_id: ${n.conversationId} `);
+      const files = footer < 0 ? undefined : /^files_changed: (.+)$/m.exec(result.slice(footer))?.[1];
+      const unsent = footer < 0 ? undefined : /^unsent_messages: (.+)$/m.exec(result.slice(footer))?.[1];
+      const body = footer < 0 ? result : result.slice(0, footer);
+      const output = body.startsWith(HANDBACK_HEADER) ? body.slice(HANDBACK_HEADER.length + 1) : body;
+      sections.push([
+        `任务：${n.description.slice(0, 200)}（${n.status}）`,
+        ...(n.resultId ? [`result_id: ${n.resultId}`] : []),
+        ...(files ? [`改动文件：${files.slice(0, 500)}`] : []),
+        ...(unsent ? [`未送达的追加消息：${unsent.slice(0, 1000)}`] : []),
+        ...(n.error ? [`错误：${n.error.slice(0, 300)}`] : []),
+        (output || '（请用 delegate_result 读取全文）').slice(-limit),
+      ].join('\n').replace(/^/gm, '  '));
+    }
+    return { text: sections.join('\n\n'), notifications };
+  }
+
   /** 尚未成功送达主会话的通知列表快照 */
   pendingNotifications(): PendingNotification[] {
     return this.pending.slice();
   }
 
+  hasPendingNotification(n: DelegateNotification): boolean {
+    return this.pending.some(p => p.n === n);
+  }
+
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘 */
-  ackNotification(n: DelegateNotification): void {
-    const idx = this.pending.findIndex((p) => p.n === n || (n.resultId && p.n.resultId === n.resultId));
-    if (idx < 0) return;
-    this.pending.splice(idx, 1);
-    if (n.resultId) {
-      this.unread.set(n.resultId, n);
-      while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[]): void {
+    const list = Array.isArray(notification) ? notification : [notification];
+    let changed = false;
+    for (const n of list) {
+      const idx = this.pending.findIndex((p) => p.n === n || (n.resultId && p.n.resultId === n.resultId));
+      if (idx < 0) continue;
+      this.pending.splice(idx, 1);
+      changed = true;
+      if (n.resultId) {
+        if (this.wrapping) this.wrapAcknowledged.add(n.resultId);
+        this.unread.set(n.resultId, n);
+        while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
+      }
     }
-    this.schedulePersist(true);
+    if (changed) this.schedulePersist(true);
   }
 
   /**
@@ -1944,6 +2038,7 @@ export class DelegateJobs {
     }
     if (signal.aborted) return toolError('已取消');
     if (this.draining) return toolText(DRAINING_REJECT_TEXT);
+    if (this.wrapping) return toolText(WRAPPING_REJECT_TEXT);
 
     const requestedSkills: string[] = a.skills ?? [];
     const noAutoSkills = a.no_auto_skills === true;
@@ -1990,7 +2085,8 @@ export class DelegateJobs {
         return toolError(`Conversation ${cid} is still running. Use delegate_send to add instructions or delegate_stop to stop it.\n${handbackFooter(cid)}`);
       }
       if (signal.aborted) return toolError('已取消');
-    if (this.draining) return toolText(DRAINING_REJECT_TEXT);
+      if (this.draining) return toolText(DRAINING_REJECT_TEXT);
+      if (this.wrapping) return toolText(WRAPPING_REJECT_TEXT);
       if (ctx.readOnly) {
         if ((agent && !allowedInPlanMode(agent)) || !this.isConversationAllowedInPlanMode(ctx, job, rec)) {
           return toolError(planModeErr(ctx));
@@ -2037,6 +2133,15 @@ export class DelegateJobs {
       // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
       const requestedCwd = typeof a.cwd === 'string' ? normalizeDir(a.cwd.trim()) : null;
       chosenRoute = ctx.route?.(chosen.name) ?? null;
+      if (ctx.route && !chosenRoute) {
+        const why = ctx.routeUnavailableReason?.(chosen.name)?.trim();
+        return toolError(
+          `无法派发角色「${chosen.name}」：没有可用的委派路线` +
+            `（${why || '未配置该角色的单独路线，且默认路线未选择或当前不可用'}）。` +
+            '请在子代理设置中选择可用的默认路线或为该角色配置单独路线，并确认对应账号已登录、未停用且额度可用；' +
+            '可用 delegate_agents 查看角色与可选账号后再试。',
+        );
+      }
       if (requestedAccountId) {
         const selected = this.selectAccount(ctx, chosen, chosenRoute, requestedAccountId);
         if ('error' in selected) return toolError(`account_id=${requestedAccountId}：${selected.error}`);
@@ -2096,13 +2201,21 @@ export class DelegateJobs {
       return toolText(lines.join('\n'));
     }
 
-    // 前台：调用被取消（CLI 取消 / 进程关闭）时同步停掉任务，不发通知；若是服务关闭中断则返回暂停说明
-    const onAbort = () => void this.stopJob(job, 'signal');
+    // 主轮到达安全点时 CLI 可能关闭前台调用。保留这一轮，让结果走后台通知，
+    // 这样即使随后取消交接，原会话也收得到结果。
+    const onAbort = () => {
+      if (job.gen !== gen || !isActiveState(job.state)) return;
+      if (!this.closing && this.wrapTargets?.has(job)) {
+        job.background = true;
+        this.schedulePersist(true);
+        this.changed();
+      } else this.stopJob(job, 'signal');
+    };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       const r = await this.waitGen(gen, signal);
       if (this.closing || (r !== 'abort' && r.state === 'paused')) return toolText(FG_RESTART_PAUSE_TEXT);
-      if (r === 'abort') return toolError('已取消');
+      if (r === 'abort') return job.background ? toolText('交接期间前台调用已结束，原委派仍在后台执行。') : toolError('已取消');
       return this.format(r);
     } finally {
       signal.removeEventListener('abort', onAbort);
@@ -2110,6 +2223,7 @@ export class DelegateJobs {
   }
 
   private async toolSend(a: Json, ctx: DelegateCtx, toolUseId: string): Promise<Json> {
+    if (this.wrapping) return toolText(WRAPPING_REJECT_TEXT);
     if (!isValidConvId(a.conversation_id)) return toolError('参数错误：conversation_id 不合法');
     if (typeof a.message !== 'string' || !a.message.trim()) return toolError('参数错误：message 必须是非空字符串');
     if (a.mode !== undefined && a.mode !== 'steer' && a.mode !== 'queue') return toolError("参数错误：mode 必须是 'steer' 或 'queue'");
@@ -2131,6 +2245,7 @@ export class DelegateJobs {
     if (job && isActiveState(job.state)) return toRunning(job);
     const rec = await this.resolveIdRecord(cid);
     // 等磁盘的这段时间里可能已被另一个调用续跑：改成追加
+    if (this.wrapping) return toolText(WRAPPING_REJECT_TEXT);
     job = this.find(cid);
     if (job && isActiveState(job.state)) return toRunning(job);
     if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
@@ -2656,7 +2771,15 @@ export class DelegateJobs {
           }
         }
         const acquiredAccountId = accountByKey.get(got.key) ?? initialAccountId;
-        if (!isResume && acquiredAccountId !== initialAccountId) {
+        const slot: HeldSlot = got;
+        slot.activate = () => {
+          if (this.o.useAccount && backendId !== 'remote') {
+            const actual = familyForBackend(backendId);
+            if (!actual || actual !== family) throw new Error('委派账号类型不匹配');
+            slot.account = { family: actual, id: acquiredAccountId };
+            slot.use = this.acquireUse(slot.account);
+          }
+          if (isResume || acquiredAccountId === initialAccountId) return;
           gen.slotAccountId = acquiredAccountId;
           if (gen.hasInitialRouted && gen.initialRouted) {
             gen.initialRouted = this.updateRoutedAccount(gen.initialRouted, job.agent.name, acquiredAccountId, currentRoute, deps);
@@ -2684,15 +2807,17 @@ export class DelegateJobs {
               this.o.onEvents?.([ev]);
             }
           }
-        }
-        acquired = got;
+        };
+        acquired = slot;
       }
       break;
     }
     job.queuedForSlot = false;
-    const held = { key: acquired.key, release: acquired.release };
+    const held: HeldSlot = acquired;
     this.heldSlots.set(job, held);
     try {
+      held.activate?.();
+      delete held.activate;
       if (job.queuedNote && job.tail === job.queuedNote) {
         job.tail = '';
         this.changed();
@@ -2743,6 +2868,9 @@ export class DelegateJobs {
         this.endGen(job, gen, { state: 'error', response: '', error: errMsg(e), conv: job.conversationId || null });
       }
     } finally {
+      // stopJob 可以提前归还并发名额，目录占用只能在这一代后端实际退场后归还。
+      held.target?.use.release();
+      held.use?.release();
       held.release();
       if (this.heldSlots.get(job) === held) this.heldSlots.delete(job);
     }
@@ -3030,9 +3158,72 @@ export class DelegateJobs {
     const family = this.slotFamily(backendId, group);
     const nextKey = accountLimiterKey(family, accountId);
     if (held.key === nextKey) return;
+    const target = held.target;
+    if (this.o.useAccount && (target?.account.family !== family || target.account.id !== accountId)) {
+      throw new Error('目标委派账号不可用');
+    }
+    const release = this.limiter.forceAcquire(nextKey, this.slotLimitFor(ctx, family, accountId));
     held.release();
+    held.use?.release();
     held.key = nextKey;
-    held.release = this.limiter.forceAcquire(nextKey, this.slotLimitFor(ctx, family, accountId));
+    held.release = release;
+    held.account = target?.account;
+    held.use = target?.use;
+    delete held.target;
+  }
+
+  private acquireUse(key: AccountKey): AccountUseLease {
+    try {
+      const lease = this.o.useAccount?.(key);
+      if (lease) return lease;
+    } catch { /* 账号库的内部错误不进入任务记录 */ }
+    throw new Error('委派账号不可用，请重新选择账号');
+  }
+
+  private checkUse(job: Job, backendId: string, id: string, target = false): AccountUseLease | undefined {
+    if (!this.o.useAccount || backendId === 'remote') return;
+    const held = this.heldSlots.get(job);
+    const slot = target ? held?.target : held;
+    const key = slot?.account;
+    if (!slot?.use || !key || key.family !== familyForBackend(backendId) || key.id !== id) throw new Error('委派账号绑定已变化');
+    // 停用后重新启用仍是同一 id。复核只比较代次，不能让旧任务取得新代次。
+    const probe = this.acquireUse(key);
+    try {
+      if (probe.generation !== slot.use.generation) throw new Error('委派账号已变化，请重新续接');
+      return slot.use;
+    } finally {
+      probe.release();
+    }
+  }
+
+  private holdTarget(job: Job, backendId: string, id: string, group?: DelegateAccountGroup): void {
+    if (!this.o.useAccount || backendId === 'remote') return;
+    const held = this.heldSlots.get(job);
+    const family = familyForBackend(backendId);
+    if (!held || !family || family !== this.slotFamily(backendId, group) || held.target) {
+      throw new Error('目标委派账号不可用');
+    }
+    const account = { family, id };
+    const use = this.acquireUse(account);
+    if (held.key === accountLimiterKey(family, id)) use.release();
+    else held.target = { account, use };
+  }
+
+  // 候选列表还会过滤未登录等暂时不可用的账号，只有明确移除或停用才禁止原会话续接和迁移。
+  private checkResumeAccount(runner: DelegateBackend, id: string, role: '原' | '目标' = '原') {
+    const family = familyForBackend(runner.id);
+    let disabled, status;
+    try {
+      disabled = family && this.o.isAccountDisabled?.(family, id);
+      if (!disabled) status = runner.accountAvailability?.(id);
+    } catch {
+      throw new Error(`${role}委派账号状态不可用，请重新选择账号`);
+    }
+    if (disabled) throw new Error(`${role}委派账号已停用，请重新选择账号`);
+    if (status && !status.ok && /账号(?:已移除|不存在|已停用|已禁用|正在清理|清理中)/.test(status.reason ?? '')) {
+      throw new Error(`${role}委派账号已移除、停用或清理中，请重新选择账号`);
+    }
+    return status;
   }
 
   private async switchAccount(params: {
@@ -3056,17 +3247,34 @@ export class DelegateJobs {
     note: string;
   }> {
     const { job, ctx, runner, backendId, group, fromAccountId, toAccountId, rec, reasonLabel, originalPrompt, currentPrompt, preservePrompt } = params;
+    this.checkUse(job, backendId, fromAccountId);
+    this.holdTarget(job, backendId, toAccountId, group);
     if (rec?.sessionId && isDelegateBackendId(backendId)) {
-      const mig = await this.migrateFn(backendId, {
-        sessionId: rec.sessionId,
-        cwd: rec.cwd || ctx.cwd,
-        fromAccountId,
-        toAccountId,
-      });
+      const sessionId = rec.sessionId;
+      const checkBinding = () => {
+        if (!this.live(job, params.gen)) throw new Error('已取消');
+        const bound = this.idMap.get(job.conversationId);
+        if (bound?.sessionId !== sessionId || bound.backend !== backendId || (bound.accountId ?? 'default') !== fromAccountId) {
+          throw new Error('委派会话绑定已变化，请重新续接');
+        }
+        this.checkResumeAccount(runner, fromAccountId);
+        this.checkResumeAccount(runner, toAccountId, '目标');
+        this.checkUse(job, backendId, fromAccountId);
+        this.checkUse(job, backendId, toAccountId, true);
+      };
+      checkBinding();
+      let mig: MigrateResult;
+      try {
+        mig = await this.migrateFn(backendId, { sessionId, cwd: rec.cwd || ctx.cwd, fromAccountId, toAccountId });
+      } catch {
+        throw new Error('委派会话迁移失败，请重新续接');
+      }
+      checkBinding();
       if (mig.ok) {
         try {
           runner.forgetSession?.(toAccountId, mig.sessionId);
         } catch { /* 缓存清理失败不影响续接 */ }
+        checkBinding();
         const updated: DelegateIdRecord = {
           ...rec,
           backend: backendId,
@@ -3085,13 +3293,14 @@ export class DelegateJobs {
       }
       // 迁移失败兜底：在新账号新开会话，附前一会话已完成工作摘要
       const fallbackPrompt = await this.buildMigrationFallbackPrompt(job, originalPrompt, currentPrompt);
+      checkBinding();
       const resetRec = this.resetBackendSession(job, backendId, group, toAccountId);
       this.transferSlot(job, backendId, toAccountId, group, ctx);
       return {
         rec: resetRec,
         prompt: fallbackPrompt,
         isNewSession: true,
-        note: `账号 ${fromAccountId} ${reasonLabel}，会话迁移失败（${mig.reason}），已兜底在账号 ${toAccountId} 新开会话继续`,
+        note: `账号 ${fromAccountId} ${reasonLabel}，会话迁移失败${mig.reason === '源文件不存在' ? '（源文件不存在）' : ''}，已兜底在账号 ${toAccountId} 新开会话继续`,
       };
     }
     const updated: DelegateIdRecord = {
@@ -3237,34 +3446,31 @@ export class DelegateJobs {
         : null;
       const quota = this.o.quota ?? delegateQuota;
 
-      // 续接前检查原账号是否已移除、未登录或额度用完；是则按同一规则选新账号并迁移后续接
-      if (!gen.requestedAccountId && !isNewSession && rec?.sessionId && !this.o.run) {
+      // 已有绑定失效时保留原记录。临时不可用、额度不足仍走原换号规则。
+      if (!isNewSession && rec?.sessionId) {
         const origRunner =
           rec.backend === (routed?.backend ?? ctx.backend).id
             ? (routed?.backend ?? ctx.backend)
             : (ctx.backendFor?.(rec.backend) ?? null);
         if (origRunner && origRunner.id !== 'remote') {
           const curAcc = rec.accountId ?? 'default';
+          const status = this.checkResumeAccount(origRunner, curAcc);
           const group = this.inferGroup(origRunner.id, curAcc, rec.group);
-          if (group) {
+          if (group && !gen.requestedAccountId && !this.o.run) {
             const deps = this.effectiveRouteDeps(ctx, quota);
             const routeModel = job.persistedRoute?.model ?? null;
-            const availOk = origRunner.accountAvailability
-              ? origRunner.accountAvailability(curAcc).ok
-              : origRunner.availability
-                ? origRunner.availability().ok
-                : origRunner.available();
+            const availOk = status?.ok ?? origRunner.availability?.().ok ?? origRunner.available();
             const listed = deps?.accountsForGroup ? deps.accountsForGroup(group) : null;
-            const removed = listed !== null && !listed.includes(curAcc);
+            const unlisted = listed !== null && !listed.includes(curAcc);
             const quotaBlock = quota.check({ backend: origRunner.id, accountId: curAcc, model: routeModel });
-            if (!availOk || removed || quotaBlock) {
-              const reasonLabel = removed ? '账号已移除' : !availOk ? '未登录或不可用' : '额度已用完';
+            if (!availOk || unlisted || quotaBlock) {
+              const reasonLabel = unlisted || !availOk ? '未登录或不可用' : '额度已用完';
               const pool = routePool(origRunner.id, routeModel);
               const candidates = accountCandidates(group, { pool, model: routeModel, deps });
               const nextAcc = candidates.find((id) => {
                 if (id === curAcc) return false;
                 if (job.persistedRoute?.model && modelForAccount(job.persistedRoute, id, deps) === null) return false;
-                if (!removed && availOk && quotaBlock) {
+                if (!unlisted && availOk && quotaBlock) {
                   const m = job.persistedRoute ? modelForAccount(job.persistedRoute, id, deps) : routeModel;
                   if (quota.check({ backend: origRunner.id, accountId: id, model: m })) return false;
                 }
@@ -3334,7 +3540,9 @@ export class DelegateJobs {
         // 主会话的账号只对 Claude 后端有意义；其它后端没路线账号时就是它的默认账号
         const ctxAccount = baseBackend.id === 'claude' ? ctx.account?.id : undefined;
         const tried = {
-          accountId: rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? ctxAccount ?? 'default',
+          accountId: rec?.sessionId
+            ? rec.accountId ?? 'default'
+            : rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? ctxAccount ?? 'default',
           model: null as string | null,
           /** 后端报上来的实际模型（没配模型时额度记忆按它记） */
           actualModel: null as string | null,
@@ -3342,6 +3550,17 @@ export class DelegateJobs {
           sawText: false,
         };
         const quotaModel = () => tried.model ?? tried.actualModel;
+        // 每次重试或换号都捕获当次的原始租约。迟到结果只跳过额度记忆。
+        let attemptUse: AccountUseLease | undefined;
+        const quotaCurrent = (accountId: string) => {
+          if (!this.o.useAccount) return true;
+          if (attemptUse?.generation === undefined) return false;
+          try {
+            return this.checkUse(job, activeBackendId, accountId) === attemptUse;
+          } catch {
+            return false;
+          }
+        };
         let runner = baseBackend;
         let activeGroup = this.inferGroup(activeBackendId, tried.accountId, routed?.group ?? rec?.group);
         let registeredTaskCaller: string | null = null;
@@ -3709,7 +3928,37 @@ export class DelegateJobs {
               emitWarn(message);
             },
           };
+          if (!this.live(job, gen)) return;
+          if (this.o.useAccount && runner.id !== 'remote') {
+            try {
+              attemptUse = this.checkUse(job, runner.id, tried.accountId);
+              if (!opts.sessionId) opts.routeAccountId = tried.accountId;
+            } catch {
+              this.endGen(job, gen, { state: 'error', response: '', error: '委派账号不可用，请重新选择账号', conv: job.conversationId });
+              return;
+            }
+          }
+          const captured = compactPhase === 'handoff' && opts.sessionId
+            ? { accountId: tried.accountId, sessionId: opts.sessionId, backend: runner.id }
+            : null;
+          let changed = false;
+          if (captured) {
+            const onSession = opts.onSession;
+            opts.onSession = (sid, account) => {
+              if (sid !== captured.sessionId || (account && account !== captured.accountId)) {
+                changed = true;
+                return;
+              }
+              onSession?.(sid, account);
+            };
+          }
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
+          if (captured && this.live(job, gen) && (changed || runner.id !== captured.backend ||
+              (r.accountId ?? currentAccountId) !== captured.accountId ||
+              (r.sessionId || currentBackendSessionId) !== captured.sessionId)) {
+            this.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话已变化', conv: job.conversationId });
+            return;
+          }
           if (r.accountId) currentAccountId = tried.accountId = r.accountId;
           if (job.gen === gen) {
             if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
@@ -3804,8 +4053,8 @@ export class DelegateJobs {
             handoffDone = {
               runner,
               backendId: activeBackendId,
-              accountId: r.accountId ?? currentAccountId,
-              sessionId: r.sessionId || currentBackendSessionId || this.idMap.get(job.conversationId)?.sessionId || '',
+              accountId: captured?.accountId ?? r.accountId ?? currentAccountId,
+              sessionId: captured?.sessionId ?? (r.sessionId || currentBackendSessionId || ''),
               effort: currentEffort,
             };
           } else {
@@ -3815,7 +4064,7 @@ export class DelegateJobs {
             job.tail = reply.slice(-TAIL_MAX);
           }
           // 正常跑完：这个账号（这个模型所在的额度池）之前记下的「额度用完」作废
-          if (activeBackendId !== 'remote' && r.stopReason !== 'refusal') {
+          if (activeBackendId !== 'remote' && r.stopReason !== 'refusal' && quotaCurrent(currentAccountId)) {
             quota.noteSuccess(activeBackendId, currentAccountId, quotaModel());
           }
         } catch (e) {
@@ -3884,10 +4133,10 @@ export class DelegateJobs {
           const reasonLabel = rateLimitTooLong ? '限流等待过长' : cls.label;
 
           // 记额度（quota / auth 沿用 quota.noteFailure；rate_limit 超 2 分钟直接记 quota）
-          if (activeBackendId !== 'remote' && effectiveKind !== 'cancelled') {
+          if (activeBackendId !== 'remote' && effectiveKind !== 'cancelled' && quotaCurrent(failedAccId)) {
             try {
               const noted = quota.noteFailure(activeBackendId, failedAccId, quotaModel(), msg);
-              if (rateLimitTooLong && !noted) {
+              if (rateLimitTooLong && !noted && quotaCurrent(failedAccId)) {
                 quota.record({
                   backend: activeBackendId,
                   accountId: failedAccId,
@@ -3915,6 +4164,7 @@ export class DelegateJobs {
             const okToContinue = await this.sleepAbortable(job, gen, waitMs);
             if (!okToContinue) return;
             if (rec?.sessionId) {
+              this.checkResumeAccount(runner, rec.accountId ?? 'default');
               isNewSession = false;
               attemptPrompt = continuationPrompt(reasonLabel);
             }
@@ -4002,6 +4252,7 @@ export class DelegateJobs {
               job.fallbackNote = `${routeText(failed)} 没能开始（${msg}），已改用${what} ${target} 重新运行`;
               if (fbKind === 'accountDefault') usedAccountDefault = true;
               if (fbKind === 'default' || fbKind === 'accountDefault') usedDefaultFallback = true;
+              this.holdTarget(job, fb.backend.id, fb.accountId, fb.group);
               rec = this.resetBackendSession(job, fb.backend.id, fb.group, fb.accountId);
               this.transferSlot(job, fb.backend.id, fb.accountId, fb.group, ctx);
               routed = fb.own === undefined ? { ...fb, own: false } : fb;
@@ -4133,6 +4384,24 @@ export class DelegateJobs {
               detail: !handoffDone.sessionId ? 'missing sessionId' : 'backend does not support compact',
             };
           } else {
+            const { runner, backendId, accountId, sessionId } = handoffDone;
+            const bound = this.idMap.get(job.conversationId);
+            try {
+              if (!this.live(job, gen)) return;
+              const current = ctx.backendFor ? ctx.backendFor(backendId)
+                : ctx.backend.id === backendId ? ctx.backend : ctx.routeDeps?.backendFor(backendId);
+              if (gen.activeRunner !== runner || runner.id !== backendId ||
+                  bound?.backend !== backendId || (bound.accountId ?? 'default') !== accountId || bound.sessionId !== sessionId ||
+                  current !== runner) {
+                throw new Error('委派交接会话已变化');
+              }
+              this.checkUse(job, backendId, accountId);
+              const status = this.checkResumeAccount(runner, accountId) ?? runner.availability?.();
+              if (!(status?.ok ?? runner.available())) throw new Error('委派账号不可用');
+            } catch {
+              this.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId });
+              return;
+            }
             compactResult = await handoffDone.runner.compact({
               cwd: jobCwd,
               sessionId: handoffDone.sessionId,

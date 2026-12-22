@@ -101,11 +101,17 @@ describe('委派指引', () => {
       const desc = delegateTool(agents).inputSchema.properties.agent.description;
       for (const name of names) expect(desc.includes('- ' + name + ':')).toBe(s.has(name));
       for (const name of names) expect(expected.includes(name)).toBe(s.has(name));
-      expect(expected.includes('派 implement 前')).toBe(s.has('research') && s.has('implement'));
-      for (const term of ['定点核对', '续派', '功能和性能验收标准', '关键 diff', '阻塞', '小改和 UI']) {
+      expect(expected.includes('若调研和实现都委派，派 implement 前附上 research 的定位证据')).toBe(s.has('research') && s.has('implement'));
+      for (const term of [
+        '一个或多个环节', '用户明确指定的分工优先', '指定由主代理亲自做的部分不得转派',
+        '简单定位、局部修改、常规验证可以直接做', '深度调研必须委派', '用户明确要求深入调研',
+        '系统追踪跨模块调用链', '交叉核实多条线索', '先交给已启用的调研角色', '带上已有线索转交',
+        '说明深度调研受阻，继续可独立完成的其他工作', '独立并行，或需要独立复核时，优先委派',
+        '调研、实现、验证可以分别安排', '已有证据', '功能和性能验收标准', '关键 diff', 'delegate_send',
+      ]) {
         expect(expected).toContain(term);
       }
-      expect(expected).not.toMatch(/自己做|三轮|{{/);
+      expect(expected).not.toMatch(/所有代码探索|只负责思考|三轮|{{/);
       expect(renderGuidance(tpl.replaceAll('\n', '\r\n'), s)).toBe(expected);
       expect(expected).not.toContain(' report --');
     }
@@ -167,35 +173,73 @@ describe('委派指引', () => {
     expect(renderGuidance(legacy, new Set(names))).toBe(renderGuidance(guidanceTemplate(), new Set(names)));
   });
 
-  it('禁止小改自做的定制保留，角色名不区分大小写', () => {
+  it('允许小改自做的定制保留，角色名不区分大小写', () => {
     const rel = 'prompts/guidance.md';
-    const good = FACTORY_TEXTS[rel]!.replace('小改和 UI 也一样', '小改不能自己做：UI 也一样').replace('派 verify', '派 Verify');
+    const good = FACTORY_TEXTS[rel]!.replace('可以直接做', '可由主代理自行完成').replace('verify 独立', 'Verify 独立');
     write(rel, good);
     expect(guidanceTemplate()).toBe(good);
-    expect(renderGuidance(good, new Set(['verify']))).toContain('派 Verify');
+    expect(renderGuidance(good, new Set(['verify']))).toContain('Verify 独立');
     expect(issues).toEqual([]);
   });
 
-  it.each(['禁止主代理在小改时自行完成。', '主代理不得直接修改相关代码。', '主代理要求子代理修改相关代码。'])(
+  it('角色职责和交接各以一个句号结尾，角色全关时不留下空标签', () => {
+    const tpl = FACTORY_TEXTS['prompts/guidance.md']!;
+    const punctuated = tpl.replace('关联和未知项', '关联和未知项；').replace('列明未测项', '列明未测项。');
+    const full = renderGuidance(punctuated, new Set(names));
+    expect(full).toContain('未知项。verify');
+    expect(full).toContain('未测项。implement');
+    expect(full).toContain('自测。若调研和实现都委派');
+    expect(full).toContain('验收标准。委派时');
+    expect(renderGuidance(tpl, new Set())).toContain('分工：委派时');
+  });
+
+  it.each(['深入调研须先交给已启用的调研角色', '深度调研务必先委派'])('接受等价必派句 %s', (rule) => {
+    const rel = 'prompts/guidance.md';
+    const good = FACTORY_TEXTS[rel]!.replace('深度调研必须委派', rule);
+    write(rel, good);
+    expect(renderGuidance(guidanceTemplate(), new Set())).toContain(rule);
+    expect(issues).toEqual([]);
+  });
+
+  it.each([
+    '主代理可直接修改相关代码。', '主代理可以直接编辑文件并执行检查。', '主代理要求子代理修改相关代码。',
+    '深度调研由主代理负责委派。', '深度调研不得由主代理自行完成。', '简单定位可直接做。',
+    '普通调研可由主代理完成。', '深度调研完成后主代理核对证据。', '深入调研后主代理可自行核对证据。', '深度调研必须委派，常规工作可直接做。',
+  ])(
     '保留合法分工 %s', (rule) => {
       const rel = 'prompts/guidance.md';
-      const good = FACTORY_TEXTS[rel]!.replace('互不依赖的并行。', rule);
+      const good = FACTORY_TEXTS[rel]!.replace('【委派】', `【委派】\n${rule}`);
       write(rel, good);
       expect(guidanceTemplate()).toBe(good);
       expect(issues).toEqual([]);
     },
   );
 
-  it.each(['主代理可直接修改相关代码。', '主代理禁止自行完成，但可直接修改相关代码。', '主代理直接编辑。', '主代理可以直接编辑文件并执行检查。', '立即派 Verify。', '派 RESEARCH。', '派 Implement。'])(
+  it.each([
+    '深度调研可由主代理自行完成。', '深度调研不必委派。', '立即派 Verify。', '派 RESEARCH。', '派 Implement。',
+    '深度调研可由主代理完成。', '深入调研可由主代理自行完成。', '深度调研可直接做。',
+    '深度调研由主代理负责即可。', '深度调研无需主代理委派。',
+  ])(
     '拒绝绕过分工的指引 %s', (rule) => {
       const rel = 'prompts/guidance.md';
-      const bad = FACTORY_TEXTS[rel]!.replace('互不依赖的并行。', rule);
+      const bad = FACTORY_TEXTS[rel]!.replace('【委派】', `【委派】\n${rule}`);
       write(rel, bad);
       expect(guidanceTemplate()).toBe(FACTORY_TEXTS[rel]);
       expect(renderGuidance(bad, new Set())).not.toContain(rule);
+      expect(fs.readFileSync(path.join(tmp, rel), 'utf8')).toBe(bad);
       expect(issues.map((i) => i.target)).toEqual(['delegate:guidance']);
     },
   );
+
+  it('工具允许只派一步，深度调研不可自行替代，实施缺证不强制续派', () => {
+    const tool = delegateTool(BUILTIN_AGENTS);
+    expect(tool.description).toContain('delegate just one step');
+    expect(tool.description).toContain('Deep research must be delegated');
+    expect(tool.description).toContain('report that part as blocked');
+    expect(tool.description).not.toContain('Use separate agents');
+    expect(tool.inputSchema.properties.agent.description).toContain('Read-only deep research');
+    expect(agentPromptText('implement')).toContain('请主代理补证');
+  });
 
   it('同角色同任务续用，换角色新开会话', () => {
     const tool = delegateTool(BUILTIN_AGENTS);
@@ -205,10 +249,15 @@ describe('委派指引', () => {
     }
   });
 
-  it('旧自做规则、缺职责和缺失指引均回退，用户文件保持原样', () => {
+  it('弱化深度调研、缺职责和缺失指引均回退，用户文件保持原样', () => {
     const rel = 'prompts/guidance.md';
     const factory = readFactory(rel);
-    for (const bad of [factory.replace('【委派】', '自己做：几行改动'), factory.replace('独立审查', '检查'), factory.replace('定点核对', '阅读'), factory.replace('按方案执行', '先派 verify 再按方案执行')]) {
+    for (const bad of [
+      factory.replace('深度调研必须委派', '深度调研可自行完成'),
+      factory.replace('深度调研必须委派。', '').replace('research 只读', '深度调研必须委派。research 只读'),
+      factory.replace('独立审查', '检查'),
+      factory.replace('按方案执行', '先派 verify 再按方案执行'),
+    ]) {
       write(rel, bad);
       expect(guidanceTemplate()).toBe(FACTORY_TEXTS[rel]);
       expect(fs.readFileSync(path.join(tmp, rel), 'utf8')).toBe(bad);
@@ -216,7 +265,12 @@ describe('委派指引', () => {
     fs.rmSync(path.join(tmp, rel));
     expect(guidanceTemplate()).toBe(FACTORY_TEXTS[rel]);
     expect(issues).toHaveLength(5);
-    expect(searchStreakReminder(3, 5)).toMatch(/3 轮、5 次.*停止自行探索.*阻塞/);
+  });
+
+  it('连续搜索只提醒按深度判断，不按次数强制转派', () => {
+    const reminder = searchStreakReminder(3, 5);
+    expect(reminder).toMatch(/3 轮、5 次.*简单定位仍可直接做.*若已进入深度调研，必须.*委派.*该部分受阻/);
+    expect(reminder).not.toMatch(/停止自行探索|还没派子代理/);
   });
 
   it('新版出厂文件里新增、本版本还不认识的分节整节忽略，覆盖仍生效且不上报', () => {

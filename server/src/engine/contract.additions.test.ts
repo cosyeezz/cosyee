@@ -24,7 +24,8 @@ type _Checks = [
   Expect<Equal<EngineCompaction['startedAt'], CompressionProgress['startedAt'] | undefined>>,
   Expect<Equal<EngineCompaction['stage'], Exclude<CompressionProgress['phase'], 'done' | 'failed'> | undefined>>,
   Expect<Equal<EngineCompaction['phase'], 'running' | 'done' | 'failed'>>,
-  Expect<Equal<EngineQueueItem['heldReason'], QueueItem['held']>>,
+  // handoff 只是 Manager 投影给界面的展示值，队列里仍存 restart
+  Expect<Equal<EngineQueueItem['heldReason'], Exclude<QueueItem['held'], 'handoff'>>>,
   Expect<Equal<NonNullable<EngineQueueItem['heldReason']>, QueuedMessageHeldReason>>,
   Expect<Equal<EngineQueueItem['state'], QueuedMessageState | undefined>>,
   Expect<Equal<NonNullable<EngineQueueItem['state']>, QueuedMessageState>>,
@@ -103,7 +104,7 @@ describe('契约只增类型', () => {
     expectTypeOf<EngineCompaction['stage']>()
       .toEqualTypeOf<'waiting' | 'check' | 'compact' | 'restore' | undefined>();
     expectTypeOf<EngineCompaction['phase']>().toEqualTypeOf<'running' | 'done' | 'failed'>();
-    expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<QueueItem['held']>();
+    expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff'>>();
     expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<QueuedMessageState>();
     expectTypeOf<ResourceRequest['permissionMode']>().toEqualTypeOf<EngineSettings['permissionMode']>();
     expectTypeOf<RegistryOptions['onEvent']>()

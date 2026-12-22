@@ -2,8 +2,10 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type AgyQuota, type CodexQuota, type Effort, type ModelListItem } from '@cosyee/shared';
 import { agyWindows, codebuddyWindows, codexWindows, creditBriefWindow, kiroWindows } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
+import { claudeUsable } from '../ui/sidebar/accountParts';
 import { accountLists } from '../core/accountView';
 import { api, type EngineId, type EngineInfo } from '../core/api';
+import { codexEfforts } from '../core/effort';
 
 const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
 
@@ -20,41 +22,50 @@ export function hasLiveConsumer(accepts: Iterable<() => boolean>): boolean {
 /**
  * 引擎模型 → 模型菜单条目。
  * - info 缺失 / models 不是数组 = 还没加载（undefined）；models 为空数组 = 已加载但没有模型（[]）。
- * - Pi（以及直接调用未指定引擎时）保留服务端返回顺序与全部可选字段；efforts 缺失/空数组不补固定四档。
- * - Agy / Codex 等非 Pi 引擎维持原有固定四档过滤与缺省兜底，行为不变。
+ * - Pi 保留服务端返回顺序与全部可选字段；efforts 缺失/空数组不补固定四档。
+ * - Agy 等非 Pi 引擎维持原有固定四档过滤与缺省兜底；Codex 保留真实档位与 defaultEffort。
  */
 export function engineModels(
-  info?: Pick<EngineInfo, 'models'>,
+  info?: Pick<EngineInfo, 'models'> & { id?: string },
   engine?: EngineId,
 ): ModelListItem[] | undefined {
   if (!info || !Array.isArray(info.models)) return undefined;
   return info.models.map((m): ModelListItem => {
-    if (engine && engine !== 'pi') {
+    if (info?.id === 'codex' || engine === 'codex') {
+      // Codex：保留模型实际返回的真实档位（按固定顺序），无能力数据时不补档
       return {
         value: m.id,
         displayName: m.name,
-        efforts: m.efforts?.length ? levels.filter((e) => m.efforts!.includes(e)) : levels,
+        ...(m.efforts !== undefined ? { efforts: codexEfforts(m.efforts) } : {}),
+        ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
       };
     }
-    const efforts = normalizeEffortList(m.efforts);
-    const description = m.description || m.note;
-    const out: ModelListItem = { value: m.id, displayName: m.name };
-    if (description) out.description = description;
-    if (efforts !== undefined) out.efforts = efforts as Effort[];
-    if (typeof m.defaultEffort === 'string' && m.defaultEffort) out.defaultEffort = normalizeEffortId(m.defaultEffort);
-    if (m.effortDescriptions && typeof m.effortDescriptions === 'object') {
-      const descriptions: Record<string, string> = {};
-      for (const [key, value] of Object.entries(m.effortDescriptions)) {
-        const id = normalizeEffortId(key);
-        if (id && typeof value === 'string') descriptions[id] = value;
+    if (engine === 'pi' || info?.id === 'pi') {
+      const efforts = normalizeEffortList(m.efforts);
+      const description = m.description || m.note;
+      const out: ModelListItem = { value: m.id, displayName: m.name };
+      if (description) out.description = description;
+      if (efforts !== undefined) out.efforts = efforts;
+      if (typeof m.defaultEffort === 'string' && m.defaultEffort) out.defaultEffort = normalizeEffortId(m.defaultEffort);
+      if (m.effortDescriptions && typeof m.effortDescriptions === 'object') {
+        const descriptions: Record<string, string> = {};
+        for (const [key, value] of Object.entries(m.effortDescriptions)) {
+          const id = normalizeEffortId(key);
+          if (id && typeof value === 'string') descriptions[id] = value;
+        }
+        out.effortDescriptions = descriptions;
       }
-      out.effortDescriptions = descriptions;
+      if (Array.isArray(m.unsupportedEfforts)) {
+        out.unsupportedEfforts = normalizeEffortList(m.unsupportedEfforts) ?? [];
+      }
+      if (m.isDefault) out.isDefault = true;
+      return out;
     }
-    if (Array.isArray(m.unsupportedEfforts)) {
-      out.unsupportedEfforts = normalizeEffortList(m.unsupportedEfforts) ?? [];
-    }
-    if (m.isDefault) out.isDefault = true;
-    return out;
+    return {
+      value: m.id,
+      displayName: m.name,
+      efforts: m.efforts?.length ? levels.filter((e) => m.efforts!.includes(e)) : levels,
+    };
   });
 }
 
@@ -62,6 +73,7 @@ export function engineModels(
 export type EngineAccountList = AccountList & {
   quotas?: Record<string, AvailQuota | null>;
   unknownLogin?: ReadonlySet<string>;
+  modelKeys?: ReadonlyMap<string, string>;
 };
 type Lists = ReturnType<typeof accountLists>;
 type NativeEngine = Exclude<EngineId, 'claude'>;
@@ -70,12 +82,21 @@ type NativeEngine = Exclude<EngineId, 'claude'>;
 export function selectedAccount(data: EngineAccountList | null, id?: string | null, missing = false) {
   if (missing) return undefined;
   const entry = data?.list.find(a => id == null ? a.active : a.id === id);
-  return entry && !entry.disabled && entry.loggedIn ? entry : undefined;
+  return entry && !entry.disabled && !data?.unknownLogin?.has(entry.id) && claudeUsable(entry, Date.now()) ? entry : undefined;
 }
 
 function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data?: Lists[NativeEngine]): EngineAccountList | null {
   if (!data || !snapshot) return null;
   const { list } = data;
+  const modelKeys = new Map<string, string>();
+  const unknownLogin = new Set<string>();
+  for (const row of snapshot.rows) {
+    if (row.family !== engine) continue;
+    if (row.login.status === 'unknown') unknownLogin.add(row.id);
+    if (!row.disabled && row.login.status === 'loggedIn') {
+      modelKeys.set(row.id, JSON.stringify([row.login.lastLoginAt, row.family === 'pi' ? row.provider : null]));
+    }
+  }
   const quotas: NonNullable<EngineAccountList['quotas']> = Object.create(null);
   for (const a of list) {
     const q = 'quota' in a ? a.quota : null;
@@ -88,7 +109,7 @@ function engineList(engine: NativeEngine, snapshot: AccountSnapshot | null, data
     })),
     login: null,
     quotas,
-    unknownLogin: new Set(snapshot.rows.filter(row => row.family === engine && row.login.status === 'unknown').map(row => row.id)),
+    unknownLogin, modelKeys,
   };
 }
 
@@ -132,7 +153,7 @@ export function useEngineAccountLists(snapshot: AccountSnapshot | null): EngineA
   return useMemo(() => ({ claude, agy, codex, pi }), [claude, agy, codex, pi]);
 }
 
-/** 选中账号只切换视图。打开菜单传 false，只有明确刷新才要求引擎重新探测。 */
+/** 切换账号只切换视图；只有明确刷新才要求引擎重新探测。 */
 export function useEngineData(engine: EngineId, account: string | null, modelKey: string, identity?: unknown) {
   const target = `${engine}:${account ?? ''}`;
   const [lists, setLists] = useState(() => new Map<string, { modelKey: string; info: EngineInfo }>());
@@ -147,14 +168,15 @@ export function useEngineData(engine: EngineId, account: string | null, modelKey
     return () => { pending.current = undefined; };
   }, [account, target, modelKey, identity]);
   const cached = lists.get(target);
-  const info = cached?.modelKey === modelKey ? cached.info : undefined;
+  const info = cached?.modelKey === modelKey && identityRef.current === identity ? cached.info : undefined;
   const refresh = useCallback(async (force = true) => {
     if (!account || engine === 'claude' || (!force && info)) return;
     const prev = pending.current;
     if (prev?.target === target && prev.modelKey === modelKey && (!force || prev.force)) return prev.request;
     setStatus('loading');
-    const request = api.engineModels(engine, account, force).then(next => {
+    const request = api.engines(account, force, engine).then(items => {
       if (pending.current?.request !== request) return;
+      const next = items.find(item => item.id === engine);
       if (!next || !Array.isArray(next.models)) {
         setStatus('failed');
         return;
@@ -175,6 +197,6 @@ export function useEngineData(engine: EngineId, account: string | null, modelKey
     pending.current = { target, modelKey, force, request };
     return request;
   }, [account, engine, target, modelKey, info]);
-  const models = useMemo(() => engineModels(info, engine), [info, engine]);
+  const models = useMemo(() => info ? engineModels(info, engine) : undefined, [info, engine]);
   return { models, caps: info?.caps, refresh, loading: status === 'loading', error: status === 'failed' };
 }

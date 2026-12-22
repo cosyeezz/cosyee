@@ -594,6 +594,38 @@ describe('Cast 推流与不可见原生界面处理', () => {
     expect(sent).toEqual(['1', '3']);
   });
 
+  it('发送积压超过阈值时丢弃画面帧，不关闭连接；积压回落后新帧继续发送', () => {
+    const sent: string[] = [];
+    const fake = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 5 * 1024 * 1024,
+      send: vi.fn((raw: string, cb?: (err?: Error) => void) => {
+        sent.push(raw);
+        cb?.();
+      }),
+    };
+    const anyCast = cast as unknown as {
+      clients: Map<unknown, string>;
+      frameSlots: Map<unknown, { sending: boolean; pending: string | null }>;
+      broadcastFrame(msg: unknown): void;
+    };
+    anyCast.clients.set(fake, 'full');
+    try {
+      anyCast.broadcastFrame({ type: 'frame', data: 'blocked' });
+      expect(fake.send).not.toHaveBeenCalled();
+      expect(anyCast.frameSlots.get(fake)).toEqual({ sending: false, pending: null });
+
+      fake.bufferedAmount = 0;
+      anyCast.broadcastFrame({ type: 'frame', data: 'ok' });
+      expect(fake.send).toHaveBeenCalledTimes(1);
+      expect(sent.map((raw) => JSON.parse(raw).data)).toEqual(['ok']);
+      expect(anyCast.frameSlots.get(fake)).toEqual({ sending: false, pending: null });
+    } finally {
+      anyCast.clients.delete(fake);
+      anyCast.frameSlots.delete(fake);
+    }
+  });
+
   it('B06 可见性探测单飞，恢复可见立即刷新', async () => {
     const { client } = await connectViewer('full');
     cdpSocket!.send(JSON.stringify({

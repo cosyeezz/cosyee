@@ -19,7 +19,7 @@ paths:
 ## 概要
 
 - **通用测试连通性与重置探测调度（`server/src/accounts/reset-probe.ts`）**：
-  - 统一协议类型：`AccountTestResult`、`AccountLastTest`、`ResetProbeState`、`ResetProbeWindow`、`ResetProbeLastRun`、`ResetProbeStatus`（`Agy*` 旧名保留为类型别名）。所有类型 `testAccount(id)` 均支持 `disabled` 账号、同账号并发去重（`testing` Map）、固定英文短问候 `TEST_PROMPT = 'Hi! Please reply with just "OK".'`、超时 60s、回复截断 200 字、错误码 404（不存在）/ 503（未装 CLI）/ 400（未登录），测完写 `lastTest` 并经既有 `onChanged` 推送刷新列表。
+  - 统一协议类型：`AccountTestResult`、`AccountLastTest`、`ResetProbeState`、`ResetProbeWindow`、`ResetProbeLastRun`、`ResetProbeStatus`（`Agy*` 旧名保留为类型别名）。手工 `testAccount(id)` 与重置探测是不同入口。停用账号可走专门的手工诊断占用，不因此开放自动采集、执行或重置探测。同账号测试并发去重（`testing` Map），固定英文短问候 `TEST_PROMPT = 'Hi! Please reply with just "OK".'`、超时 60s、回复截断 200 字、错误码 404（不存在）/ 503（未装 CLI）/ 400（未登录），本次诊断结果与快照的 `lastTest` 分开。只有仍允许写观测的当代目标才更新快照，不承诺停用时的结果落库。
   - **各类型测试路径与最便宜模型规则**：
     - **Antigravity（`AgyAccounts.testAccount`）**：一次性 `agy acp`，`pickAgyTestModel` 取非 orchestrator Gemini 组 `findPrice` 最小 + 最低强度，退回 `gemini-4-hydrogen-low` / `currentModelId`；进程退出前 `readStatus` 回读额度，退出后清 `conversations/<sid>.db*` 与 `brain/<sid>`。
     - **Claude 订阅 / API Key / Kiro / CodeBuddy 主代理（`Accounts.testAccount`）**：一次性 `claude -p --no-session-persistence`（不留会话文件），`--settings` 关思考与 CLAUDE.md；`pickClaudeTestModel` 有映射时按目标模型 `findPrice` 取最小，查不到退回映射 `haiku` 别名 / 首个映射模型 / 默认；无映射按 `fetchCliModels` + `findPrice` 取最小（订阅退回 `haiku`）。
@@ -30,10 +30,11 @@ paths:
     - 所有会话文件清理前经 `isPathInsideDir` + `realpathSync` 严格校验路径在账号目录内，拒绝 `..` 逃逸与符号链接。
 - **通用窗口重置探测调度器（`ResetProbeScheduler`）**：
   - 适用范围：**Antigravity**（Gemini 组 5h 优先，无 5h 用 weekly；检测中 5h 出现即切换）、**Claude 订阅**（`claudeUsageToSnapshot`：`session` 5h，`resetsAt === null` 视为未固定）、**Codex 订阅**（`codexQuotaToSnapshot`：`primary` 5h，无 `primary` 用 `secondary` weekly，优先用 API 的 `windowMins`）。API Key / Kiro / CodeBuddy / DeepSeek / Pi 不支持探测（调用返回 400）。
-  - 调度器按后端和账号登记额度重置探测。等待重置按窗口到期时间排程，检查态每 60 秒执行下一次读取，关闭或移除账号时取消待执行任务。
+  - 调度器按后端和账号登记额度重置探测。等待重置按窗口到期时间排程，检查态每 60 秒执行下一次读取。发起和回写复核账号可用性、原址身份与代次。停用、隐藏、移除或关库后旧定时器不能继续发任务，旧结果不能算到新账号。
+  - Agy 的 `resetProbeAt` 独立于额度和 `lastTest.at`。同毫秒阶段变化也能顺序记录，只比较白名单字段，状态变化且成功提交才通知[账号快照](account-snapshot.md)。单次测试成功不等于窗口已固定。
   - 固定判定：两次读取间隔 ≥ 50s 且 `resetsAt` 差 ≤ 30s；首次单读 `resetsAt ≤ readAt + 窗口长度 − 2min`。自动探测开关默认关，持久化在 `<accountDir>/cosyee-reset-probe.json`（Claude 默认账号在 `baseClaudeHome()`），`init()` 启动恢复；外层周窗口 ≥ 100% 时跳过发送等到重置。手动探测 `runNow` 不依赖开关，进行中切开关不打断本轮。
 - **路由**：`POST /api/accounts/{test,reset-probe,reset-probe/run}`、`POST /api/agy-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codex-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codebuddy-accounts/test`、`POST /api/dsh-accounts/test`、`POST /api/pi-accounts/test`。
-- **前端**：`AccountManager.tsx` 抽出共用 `renderProbeBar`；全部已登录账号行 `⋯` 菜单提供「测试连通性」并在行内展示「测试中…」「连通 · Xs · model」或失败原因；Claude 订阅、Antigravity、Codex 订阅行没有单独的「手动探测」入口：它们的「测试连通性」直接调 `reset-probe/run`（发一次请求后每分钟检测窗口是否固定，行内先显示连通结果再显示「检测 X 窗口 n/3…」），另有 `⋯` 勾选式「自动探测」（默认关）及固定结果 / 告警文案；其余账号的「测试连通性」只调 `/test`。行 `⋯` 菜单是 modal 的 Radix 菜单，以 `useDismiss(..., { modal: true })` 登记，开着时点击（目标都是 `<html>`）不会连带关掉管理面板。
+- **前端**：`AccountManager.tsx` 抽出共用 `renderProbeBar`；登录可用且认证方式明确的适用账号行 `⋯` 菜单提供「测试连通性」并在行内展示「测试中…」「连通 · Xs · model」或失败原因；Claude 订阅、Antigravity、Codex 订阅行没有单独的「手动探测」入口：它们的「测试连通性」直接调 `reset-probe/run`（发一次请求后每分钟检测窗口是否固定，行内先显示连通结果再显示「检测 X 窗口 n/3…」），另有 `⋯` 勾选式「自动探测」（默认关）及固定结果 / 告警文案；其余账号的「测试连通性」只调 `/test`。行 `⋯` 菜单是 modal 的 Radix 菜单，以 `useDismiss(..., { modal: true })` 登记，开着时点击（目标都是 `<html>`）不会连带关掉管理面板。
 
 ## 踩坑
 

@@ -628,3 +628,24 @@ it('追踪 ACP in-flight 工具到 runningTools', async () => {
   await f.done();
   expect(engine.runningTools).toEqual([]);
 });
+
+it('无可用委派路线时 delegate 返回具体原因且 delegate_agents 只读工具仍可用', async () => {
+  const f = setup();
+  engine.send('hello', config);
+  await f.done();
+  const token = rows()[2].params.mcpServers[0].url.split('/').at(-1);
+  const agents = await engineRpc(token, async () => ({
+    id: 1, method: 'tools/call', params: { name: 'delegate_agents', arguments: {} },
+  }));
+  const agentsResult = (agents.body as Json).result;
+  expect(agentsResult.isError).not.toBe(true);
+  expect(JSON.stringify(agentsResult)).toContain('research');
+  const dispatched = await engineRpc(token, async () => ({
+    id: 2, method: 'tools/call',
+    params: { name: 'delegate', arguments: { agent: 'research', prompt: 'x', description: 'x' } },
+  }));
+  const result = (dispatched.body as Json).result;
+  expect(result).toMatchObject({ isError: true });
+  expect(result.content[0].text).toContain('无法派发角色「research」');
+  expect(result.content[0].text).toContain('还没有选择默认委派账号');
+});

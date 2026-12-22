@@ -1,10 +1,11 @@
 // 会话流调试页：http://127.0.0.1:5273/?dev=flow
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BUILTIN_PRICES, type PendingPrompt, type QueueItem, type SessionConfig, type SessionMeta, type Step, type StopInfo, type Turn } from '@cosyee/shared';
+import { BUILTIN_PRICES, type HandoffProgress, type PendingPrompt, type QueueItem, type SessionConfig, type SessionMeta, type Step, type StopInfo, type Turn } from '@cosyee/shared';
 import '../styles/tokens.css';
 import { BrowserCardView } from '../ui/flow/BrowserCard';
 import type { BrowserCard } from '@cosyee/shared';
 import { ConversationView } from '../ui/flow/ConversationView';
+import { HandoffNotice } from '../ui/flow/HandoffNotice';
 import { SessionDock } from '../ui/flow/SessionDock';
 import { SubagentOverlay } from '../ui/flow/SubagentOverlay';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
@@ -416,6 +417,17 @@ export default function FlowDev() {
   const [queue, setQueue] = useState<QueueItem[]>(() => (init.queue ? DEMO_RESTART_QUEUE : []));
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
   const [recoveryLog, setRecoveryLog] = useState('');
+  // ?handoff=all | wrapping | main | preparing | failed | done | cancelled，取消只改变预览状态。
+  const [handoff, setHandoff] = useState(() => new URLSearchParams(location.search).get('handoff'));
+  const [failCancel, setFailCancel] = useState(() => new URLSearchParams(location.search).get('handoffFail') === '1');
+  const previews = useMemo<Record<string, HandoffProgress>>(() => ({
+    wrapping: { state: 'wrapping', total: 3, remaining: 2 },
+    main: { state: 'wrapping', total: 3, remaining: 0 },
+    preparing: { state: 'preparing' },
+    failed: { state: 'failed', error: '整理账号不可用' },
+    done: { state: 'done', newSessionId: 'next' },
+    cancelled: { state: 'cancelled' },
+  }), []);
   const composerRef = useRef<ComposerHandle>(null);
   const timers = useRef<number[]>([]);
   const toolSeq = useRef(0);
@@ -700,6 +712,18 @@ export default function FlowDev() {
         />
       </div>
       <div style={{ maxWidth: 'var(--content-max)', width: '100%', margin: '0 auto', padding: '0 var(--sp-4) var(--sp-3)', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)' }}>
+        {handoff && Object.entries(previews).map(([name, info]) => (handoff === name || handoff === 'all') && (
+          <HandoffNotice key={`${handoff}:${name}`} info={info}
+            onCancel={async () => {
+              if (failCancel) {
+                setFailCancel(false);
+                throw new Error('网络中断，请重试');
+              }
+              setHandoff('cancelled');
+              return { cancelled: true };
+            }}
+            onOpen={() => setRecoveryLog('已打开新会话')} />
+        ))}
         <SessionDock turns={viewTurns} sessionKey="dev" onOpenSubagent={onOpen} />
         {prompts[0] && (prompts[0].kind === 'plan' || prompts[0].kind === 'intent') ? (
           <PromptBar

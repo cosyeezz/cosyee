@@ -23,8 +23,10 @@ export const TUNABLE_BACKENDS = ['claude', 'codex', 'agy', 'codebuddy', 'dsh', '
 
 export const NATIVE_SUBAGENT_TOOLS = [
   'Agent',
+  'Task',
   'SendMessage',
   'ListAgents',
+  'ListPeers',
   'TeamCreate',
   'TeamDelete',
 ];

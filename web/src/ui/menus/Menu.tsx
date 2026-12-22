@@ -20,6 +20,8 @@ export interface MenuItem {
   badge?: string;
   /** 标题下方说明小字 */
   note?: string;
+  /** 行悬停提示（不占可见副标题） */
+  tooltip?: string;
   /** 勾选标记（当前项） */
   checked?: boolean;
   /** 有值时在右侧显示开关 */
@@ -291,6 +293,7 @@ function Row({ item, active, onClick }: { item: MenuItem; active: boolean; onCli
       className={`cz-menu__row${active ? ' is-active' : ''}${item.disabled ? ' is-disabled' : ''}${item.checked ? ' is-checked' : ''}${item.danger ? ' is-danger' : ''}`}
       role="menuitem"
       aria-disabled={item.disabled || undefined}
+      title={item.tooltip}
       onClick={(ev) => { ev.stopPropagation(); onClick(); }}
     >
       {item.icon && <Icon name={item.icon} size={15} className="cz-menu__icon" />}
