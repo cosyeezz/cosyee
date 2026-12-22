@@ -11,6 +11,7 @@ import type { VaultChangedEvent, VaultLockEvent } from './vault.ts';
 import type { MailDigestEvent, MailNotice } from './mail.ts';
 import type { KeepLoginItem } from './keepLogin.ts';
 import type { TopologyView } from './engine/topology.ts';
+import type { EngineToolStatus } from './engine/tooling.ts';
 import type { EngineErrorCode } from './engine/contract.ts';
 import type { AccountDeltaMessage } from './accountSnapshot.ts';
 export * from './accountSnapshot.ts';
@@ -2161,6 +2162,12 @@ export interface ToolCatalogEntry {
   source?: string;
   lockedReason?: 'essential' | 'fixed_builtin' | 'host_blocked';
   active?: boolean;
+  /** 仅当会话绑定的开关与全局设置不同时提供。配置本身不证明工具已经注册或获准执行。 */
+  sessionDisabled?: boolean;
+  /** 仅当前会话的宿主权限及驱动回执。未知的注册和可见状态均保留 null。 */
+  runtime?: Pick<EngineToolStatus, 'enabled' | 'mode' | 'registered' | 'visible' | 'blockedByPlan'> & {
+    withheld?: true;
+  };
 }
 
 export interface ContextUsage {
@@ -2291,6 +2298,7 @@ export const BUILTIN_SKILLS: readonly string[] = ['cosyee:browser', 'cosyee:vide
 export const isBuiltinSkill = (name: string): boolean => BUILTIN_SKILLS.includes(name);
 
 export interface ContextSkill {
+  skillPolicy?: import('./engine/capabilities.js').SkillPolicyView;
   /** CLI 里的名字（插件 skill 带前缀，如 anthropic-skills:pdf），也是设置状态时用的键 */
   name: string;
   mode: SkillMode;
@@ -2325,6 +2333,7 @@ export interface SkillContent {
 
 /** skill 的 SKILL.md 全文与元信息（GET /api/skills/detail） */
 export interface SkillDetail {
+  skillPolicy?: import('./engine/capabilities.js').SkillPolicyView;
   name: string;
   /** 含 frontmatter 的 SKILL.md 全文 */
   raw: string;

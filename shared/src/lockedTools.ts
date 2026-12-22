@@ -11,6 +11,8 @@ const COSYEE_KIT_BARE_TOOLS = new Set([
 
 /** Cosyee 宿主桥 MCP 工具裸名（统一归一化为 mcp__cosyee__<x>） */
 const COSYEE_BRIDGE_BARE_TOOLS = new Set([
+  'AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult',
+  'CapabilitySearch',
   'confirm_intent',
   'record_decision',
   'session_send',

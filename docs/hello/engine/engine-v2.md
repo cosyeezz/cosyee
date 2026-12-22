@@ -4,6 +4,9 @@ paths:
   - shared/src/engine/topology.ts
   - server/src/engine/contract.ts
   - server/src/engine/adapters/
+  - server/src/engine/tools/
+  - shared/src/engine/tooling.ts
+  - shared/src/engine/capabilities.ts
   - server/src/engine/resources/
   - server/src/engine/runtime/
   - server/src/engine/conformance/
@@ -52,6 +55,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
 - 进程放置由受信启动方打开，持有拓扑锁直到关闭。direct 遇账号绑定拒绝，wsl2 要求固定的 Codex 与 Pi 版本、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定。此模块本身不启用服务，宿主直连也仍受系统代理影响。
 

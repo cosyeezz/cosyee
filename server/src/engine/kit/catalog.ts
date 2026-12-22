@@ -17,6 +17,7 @@ interface StaticToolMeta {
 
 /** 宿主桥工具元数据（归一化名 → 中文说明与来源） */
 const HOST_BRIDGE_META: Record<string, StaticToolMeta> = {
+  mcp__cosyee__CapabilitySearch: { description: '按需发现可用的工具和技能', source: 'mcp:cosyee' },
   Skill: { description: '加载并调用已启用的技能（Skill）指令', source: 'hosted' },
   EnterPlanMode: { description: '切换到只读计划模式，先拟定方案再执行', source: 'hosted' },
   ExitPlanMode: { description: '提交计划供用户审批并退出计划模式', source: 'hosted' },
@@ -247,8 +248,10 @@ export function buildToolCatalog(opts: BuildToolCatalogOptions): Record<string, 
 }
 
 const coreBridge = new Set([
+  'mcp__cosyee__CapabilitySearch',
   'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
-  ...['delegate', 'delegate_send', 'delegate_result', 'delegate_stop', 'request_compaction',
+  ...['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult',
+    'delegate', 'delegate_send', 'delegate_result', 'delegate_stop', 'request_compaction',
     'confirm_intent', 'record_decision', 'session_send'].map(n => 'mcp__cosyee__' + n),
 ]);
 export function eagerBridgeTool(name: string): boolean {
