@@ -62,6 +62,7 @@ interface DetailCacheEntry {
 }
 
 interface MainUsageCacheEntry {
+  version?: string;
   mtimeMs: number;
   size: number;
   side: TokenUsageSide;
@@ -88,7 +89,8 @@ interface JsonlPointsCacheEntry {
 const jsonlPointsCache = new Map<string, JsonlPointsCacheEntry>();
 const jsonlPointsInflight = new Map<string, Promise<CachePoint[]>>();
 
-async function readJsonlPointsUncached(file: string, opts: { skipSidechain?: boolean } = {}): Promise<CachePoint[]> {
+interface PointOptions { skipSidechain?: boolean; skipProjection?: boolean }
+async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
   const points: CachePoint[] = [];
   const byId = new Map<string, number>();
   const pendingTools = new Map<string, string[]>();
@@ -100,6 +102,7 @@ async function readJsonlPointsUncached(file: string, opts: { skipSidechain?: boo
       const e = parseLine(line);
       if (!e || e.type !== 'assistant') continue;
       if (opts.skipSidechain && e.isSidechain === true) continue;
+      if (opts.skipProjection && typeof e.v2Line === 'number') continue;
       const msg = e.message;
       if (!msg || typeof msg !== 'object') continue;
       if (typeof msg.model === 'string' && msg.model.startsWith('<')) continue;
@@ -169,9 +172,9 @@ async function readJsonlPointsUncached(file: string, opts: { skipSidechain?: boo
  * 不受前端 MAX_CACHE_POINTS 上限限制；同 id 跨行合并 tools、output / at 取较大值。
  * 按单个文件的 mtimeMs + size 做模块级有上限 LRU 缓存，避免重复全量读取原生子代理等 jsonl。
  */
-export async function readJsonlPoints(file: string, opts: { skipSidechain?: boolean } = {}): Promise<CachePoint[]> {
+export async function readJsonlPoints(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
   const st = await fs.promises.stat(file);
-  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}`;
+  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}`;
   const hit = jsonlPointsCache.get(cacheKey);
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
     jsonlPointsCache.delete(cacheKey);
@@ -408,6 +411,7 @@ async function locateInRoot(root: string, id: string): Promise<LocatedSession | 
 /** 置顶 / 软删除对列表的影响（由 Pins / Trash 提供；不设置则列表不过滤、都不置顶） */
 export interface SessionFlags {
   engineOf?(id: string): SessionSummary['engine'];
+  engineUsage?(id: string): { version?: string; points: Iterable<CachePoint> } | undefined;
   isDeleted(id: string): boolean;
   pinKind(id: string): PinKind | null;
   /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
@@ -1492,25 +1496,28 @@ export class Sessions {
   }
 
   /** 主会话完整 token 用量：按 mtimeMs + size 缓存，并发请求合并成一次流式读取 */
-  private async mainUsage(file: string): Promise<TokenUsageSide> {
+  private async mainUsage(file: string, id: string): Promise<TokenUsageSide> {
     let st: fs.Stats;
     try {
       st = await fs.promises.stat(file);
     } catch {
       throw new HttpError(404, '会话不存在');
     }
+    const engine = this.flags?.engineUsage?.(id);
+    const version = engine?.version;
     const hit = this.mainUsageCache.get(file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.side;
+    if (hit && hit.version === version && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.side;
 
-    const key = `${file}\0${st.mtimeMs}\0${st.size}`;
+    const key = `${file}\0${st.mtimeMs}\0${st.size}\0${version ?? ''}`;
     const pending = this.mainUsageInflight.get(key);
     if (pending) return pending;
 
-    const job = readJsonlPoints(file, { skipSidechain: true })
+    // 旧历史仍按帧统计；直连投影不一定含 usage，统一按运行时请求编号计一次。
+    const job = readJsonlPoints(file, { skipSidechain: true, skipProjection: !!engine })
       .then((points) => {
-        const side = aggregatePoints(points);
+        const side = aggregatePoints(engine ? (function* () { yield* points; yield* engine.points; })() : points);
         this.mainUsageCache.delete(file);
-        this.mainUsageCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, side });
+        this.mainUsageCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, version, side });
         if (this.mainUsageCache.size > DETAIL_CACHE_MAX) {
           const oldest = this.mainUsageCache.keys().next().value;
           if (oldest !== undefined) this.mainUsageCache.delete(oldest);
@@ -1531,7 +1538,7 @@ export class Sessions {
     const chain = this.forkChain(id);
 
     const [main, nativeTargets, delegateRecs] = await Promise.all([
-      this.mainUsage(loc.file),
+      this.mainUsage(loc.file, id),
       this.collectNativeSubagents(loc, chain),
       this.collectDelegateUsages(chain),
     ]);

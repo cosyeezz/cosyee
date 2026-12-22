@@ -771,6 +771,7 @@ async function assembleServer(
   const translationStore = new TranslationStore(dots.stateDir);
   sessions.setFlags({
     engineOf: (id) => engines.knownEngineId(id),
+    engineUsage: (id) => dual?.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id) => translationStore.readUsage(id),
     isDeleted: (id) => trash.isDeleted(id),

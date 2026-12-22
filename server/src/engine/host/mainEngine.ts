@@ -503,7 +503,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     request: (subtype, extra = {}, timeoutMs) => run('会话控制', async s => {
       if (!main.caps.controlRequests.includes(subtype)) throw fault('UNSUPPORTED', '未提供此控制能力');
       if (subtype === 'get_settings' && options.control) return options.control(subtype, extra, timeoutMs);
-      if (subtype === 'get_context_usage') { const ctx = await s.context(); return { ...(ctx?.detail ?? ctx) }; }
+      if (subtype === 'get_context_usage') {
+        const ctx = await s.context() ?? state.context;
+        if (engine === 'claude') return { ...(ctx?.detail ?? ctx) };
+        // 旧面板的原始响应中 totalTokens 是已用量，maxTokens 才是窗口。
+        return { totalTokens: ctx?.usedTokens, maxTokens: ctx?.windowTokens, percentage: ctx?.percent };
+      }
       if (subtype === 'get_settings') return { ...state.settings };
       if (subtype === 'rename_session' && typeof extra.title === 'string') { await configure(s, { title: extra.title }); return {}; }
       if (options.control) return options.control(subtype, extra, timeoutMs);

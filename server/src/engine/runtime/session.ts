@@ -158,6 +158,7 @@ export class Session implements EngineSession {
     this.stream = new SessionEvents(this.sessionId, {
       egress: this.registry.placement.egress(record.account),
       settings: { model: record.model, effort: record.effort, revision: record.revision },
+      ...(record.lastContext && { context: record.lastContext }),
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
       queue: record.ephemeral ? [] : this.loadQueue(),
     }, this.registry.options);
@@ -872,6 +873,11 @@ export class Session implements EngineSession {
     if (!turn) return;
     // 先保存收尾后的快照，提交成功再改内存和重放窗口。
     const next = { ...this.record, lastActiveAt: ts };
+    const ctx = this.current.context;
+    if (ctx && (this.engine.type === 'codex' || this.engine.type === 'pi')) {
+      const { usedTokens, windowTokens, percent, estimated, asOf } = ctx;
+      next.lastContext = { usedTokens, windowTokens, percent, estimated, asOf };
+    }
     // drain 等到自然结束时，不保留请求或中断标记。
     const hostClosing = (exitHostClosing ?? this.hostClosing) && data.outcome !== 'ok';
     this.checkWritable();
@@ -904,6 +910,7 @@ export class Session implements EngineSession {
     if (exitHostClosing === undefined) this.hostClosing = hostClosing;
     this.finishSteers();
     this.record.lastActiveAt = ts;
+    if (next.lastContext) this.record.lastContext = next.lastContext;
     this.record.requests = next.requests;
     this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled', false);
     this.stream.publish('turn.end', data, ts);

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
   AccountRef, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
-  EngineUsage, HistoryPage, HistoryQuery, OpenSession,
+  EngineContextUsage, EngineUsage, HistoryPage, HistoryQuery, OpenSession,
 } from '@cosyee/shared';
 import { fault, type NativeSessionRef } from '../contract.js';
 import { userFrame } from './common.js';
@@ -21,6 +21,7 @@ export interface RecordData extends OpenSession {
   native?: NativeSessionRef;
   paths?: EngineSessionInfo['paths'];
   requests?: EngineRequest[];
+  lastContext?: EngineContextUsage;
 }
 
 interface Frame {
@@ -209,7 +210,8 @@ export class Store {
     if (expected !== undefined) {
       if (expected.ephemeral || record.sessionId !== expected.sessionId || !part) return;
       if (part === 'end') {
-        const patch = JSON.stringify({ requests: record.requests ?? [], lastActiveAt: record.lastActiveAt });
+        const patch = JSON.stringify({ requests: record.requests ?? [], lastActiveAt: record.lastActiveAt,
+          lastContext: record.lastContext });
         if (this.sql(saveEnd).run(patch, ...bindingValues(expected)).changes > 0) return true;
         return;
       }
@@ -494,6 +496,12 @@ export class Store {
     });
   }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
+  usageVersion(s: string) {
+    return this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version as string | undefined;
+  }
+  *usages(s: string): Generator<EngineUsage> {
+    for (const row of this.sql('SELECT data FROM usages WHERE s=?').iterate(s)) yield JSON.parse(String(row.data));
+  }
   usage(s: string, t: string, data: EngineUsage) {
     this.transaction(() => {
       this.sql(`INSERT INTO usages VALUES(?,?,?,?)
@@ -551,7 +559,7 @@ export class Store {
   }
 
   page(s: string, q: HistoryQuery): HistoryPage {
-    const version = String(this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version ?? '');
+    const version = this.usageVersion(s) ?? '';
     if (!q.before && !q.locate && version === q.since) return { version, entries: [], unchanged: true };
     const end = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=? AND n<?')
       .get(s, q.before ?? Number.MAX_SAFE_INTEGER)?.n ?? 0);

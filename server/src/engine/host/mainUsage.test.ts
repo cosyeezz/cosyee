@@ -51,6 +51,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       piAdapter, piLaunch: () => ({ ...cli, dir }) } as unknown as LocalDualOptions));
     const dots = new DotState(new StateStore(join(dir, 'state.json')));
     const sessions = new Sessions(dots);
+    sessions.setFlags({ engineUsage: id => dual.mainUsage(id) });
     const manager = new Manager({ dual, piV2: true, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     const end = vi.fn(), status = vi.fn();
@@ -73,14 +74,15 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         await expect.poll(() => end.mock.calls[0]?.[0] ?? status.mock.calls, { timeout: 5000 }).toMatchObject({ ok: true });
         expect(boot).toHaveBeenCalledTimes(1);
         expect(record).toHaveBeenCalledTimes(1);
-        expect.soft(await manager['fetchContext'](runner)).toMatchObject(engine === 'pi'
-          ? { usedTokens: 12, totalTokens: 10000 } : { usedTokens: 120, totalTokens: 400000 });
+        expect(await sessions.subagentCosts(sessionId, cwd, {} as never)).toEqual([]);
       } else {
         runner.setHoldForRestart(true);
         runner.start();
         await expect.poll(() => runner.status).toBe('idle');
         expect(record).not.toHaveBeenCalled();
       }
+      expect.soft(await manager['fetchContext'](runner)).toMatchObject(engine === 'pi'
+        ? { usedTokens: 12, totalTokens: 10000 } : { usedTokens: 120, totalTokens: 400000 });
       expect.soft(await mcp()).toMatchObject({ status: 200 });
       expect.soft((await sessions.usage(sessionId, cwd)).main.total).toMatchObject(engine === 'pi'
         ? { input: 8, output: 4, requests: 1 } : { input: 70, read: 30, output: 20, requests: 1 });

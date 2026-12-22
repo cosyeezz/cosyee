@@ -1,4 +1,5 @@
 import type { MainEngine } from '../types.js';
+import { cachePointFromEngineUsage } from './oneshotRunner.js';
 import { fault, type EngineSession } from '../contract.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
@@ -63,6 +64,19 @@ export class DualApplication {
   refreshToolPermissions(runner: MainEngine) {
     const context = this.toolContext(runner);
     if (context) this.tools?.refreshPermissions(runner.sessionId, context);
+  }
+
+  mainUsage(id: string) {
+    const { store } = this.local;
+    const row = store.get(id);
+    if (row?.kind !== 'chat' || row.ephemeral || !['codex', 'pi'].includes(row.account.type)) return;
+    function* points() {
+      for (const usage of store.usages(id)) {
+        const point = cachePointFromEngineUsage(usage);
+        if (point) yield point;
+      }
+    }
+    return { version: store.usageVersion(id), points: points() };
   }
 
   get queue() { return this.queues ??= new ApplicationQueue(this.local.store); }
