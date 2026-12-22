@@ -164,6 +164,7 @@ export const DEFAULT_TIMINGS: RunnerTimings = {
 };
 
 export interface RunnerInit {
+  capabilities?: import('../capabilities/session.js').CapabilitySession;
   sessionId: string;
   cwd: string;
   /** true：--session-id（新会话）；false：--resume */

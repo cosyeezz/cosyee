@@ -8,6 +8,8 @@ import type { VisibleSkills } from '../evolve/triggerEval.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { configuredSources, localHome } from '../capabilities/local.js';
+import type { CapabilityService } from '../capabilities/service.js';
 import {
   AUTO_CONTINUE_TEXT,
   BUILTIN_PRICES,
@@ -154,6 +156,7 @@ export interface Client {
 }
 
 export interface ManagerOptions {
+  capabilities?: CapabilityService;
   browserCardDir?: string;
   dots: DotState;
   sessions: Sessions;
@@ -822,6 +825,7 @@ export class Manager {
   private readonly hostCompact = this.compression.due;
   private readonly modelLists = new Map<string, EngineModel[]>();
   private readonly engines?: SessionEngines;
+  private readonly capabilities?: CapabilityService;
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
   /** 主会话纪要持久化存储 */
@@ -1001,6 +1005,7 @@ export class Manager {
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
     this.engines = opts.engines;
+    this.capabilities = opts.capabilities;
     this.engineAccount = opts.engineAccount;
     this.engineLoggedIn = opts.engineLoggedIn;
     this.codexModels = opts.codexModels;
@@ -4095,6 +4100,65 @@ export class Manager {
     return runner;
   }
 
+  /** Only the local Pi bridge consumes this binding until the V2 application is installed. */
+  private createManagedRunner(factory: (init: RunnerInit) => MainEngine, init: RunnerInit): MainEngine {
+    const service = this.capabilities;
+    const { sessionId: id, cwd, account } = init;
+    if (!service || this.engineIdOf(id) !== 'pi') return factory(init);
+    if (!account?.id || !account.dir || !path.isAbsolute(account.dir) || !path.isAbsolute(cwd)) {
+      throw new HttpError(409, 'Pi 能力目录缺少账号或项目绑定');
+    }
+    const initial = account.id, dir = account.dir, project = path.resolve(cwd);
+    let owner: MainEngine | undefined;
+    const current = () => {
+      const binding = this.knownBinding(id);
+      const live = this.engineAccount?.('pi', initial);
+      const change = this.activeAccountSwitches.get(id);
+      if (this.shuttingDown || this.engineLoggedIn?.('pi', initial) !== true ||
+          (change && (change.stage !== 'switching' || change.cancelled || change.to !== initial || change.from === initial)) ||
+          binding?.engine !== 'pi' || binding.accountId !== initial ||
+          live?.id !== initial || live.dir !== dir ||
+          (owner && (!owner.alive || owner.engine !== 'pi' || owner.sessionId !== id ||
+            owner.accountId !== initial || path.resolve(owner.cwd) !== project || this.runners.get(id) !== owner))) {
+        throw new HttpError(409, 'Pi 能力目录所属会话或账号已变化');
+      }
+      return { session: id, engine: 'pi' as const, account: initial, project, environment: 'local' };
+    };
+    const capabilities = service.open({
+      current, home: localHome(), inventory: { vault: !!init.vaultDeps },
+      active: () => !!owner?.alive,
+      plan: () => (owner?.config ?? init.config).permissionMode === 'plan',
+      modes: () => this.skills?.get() ?? {},
+      allowed: (kind, name) => {
+        if (kind === 'skill') {
+          const stored = this.skills?.get() ?? {};
+          if (stored[name] === 'off') return false;
+          return isCosyeeSkill(name) || (!this.activeOverlapBases(stored).has(skillBase(name)) &&
+            !UNUSABLE_CLOUD_SKILL_NAMES.includes(name));
+        }
+        const canonical = canonicalCosyeeToolName(name);
+        return !isHostBlockedTool(canonical, 'pi') && (isLockedTool(canonical, 'pi') ||
+          !this.profileOf(id).disabledTools.some(n => canonicalCosyeeToolName(n) === canonical));
+      },
+      native: () => configuredSources('pi', dir),
+      plugin: () => path.join(cosyeeHome(), 'claude-plugin'),
+      status: () => owner?.alive && this.runners.get(id) === owner ? owner.toolState : undefined,
+    });
+    try {
+      if (capabilities.binding.generation === undefined) throw new HttpError(409, 'Pi 账号代次不可用');
+      owner = factory({ ...init, capabilities, hooks: {
+        ...init.hooks,
+        onExit: () => {
+          try { capabilities.close(); } finally { init.hooks.onExit(); }
+        },
+      } });
+      return owner;
+    } catch (error) {
+      capabilities.close();
+      throw error;
+    }
+  }
+
   private buildRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean,
     factory: (init: RunnerInit) => MainEngine, account?: RunnerInit['account'], ledgerCollector: Pick<ClaudeSessionCollector, 'onEvent' | 'dispose'> = {
       onEvent() {}, dispose() {},
@@ -4104,7 +4168,7 @@ export class Manager {
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const compression = this.compression.connect(id, (): 'host' | 'native' => runner.caps?.compact ?? 'native');
-    const runner = factory({
+    const runner = this.createManagedRunner(factory, {
       compression,
       sessionId: id,
       cwd,
