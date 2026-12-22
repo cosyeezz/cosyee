@@ -333,7 +333,7 @@ export class FakeSandboxHost implements BrowserSandboxHost {
     throw new Error('仅支持浏览器沙箱');
   }
 
-  async openBrowser(spec: BrowserSite & { dataDir: string }): Promise<SandboxHandle> {
+  async openBrowser(spec: BrowserSite & { dataDir: string; onProgress?(message: string): void }): Promise<SandboxHandle> {
     this.openCalls.push(spec);
     if (this.openImpl) return await this.openImpl(spec);
     const link = this.linkImpl?.(spec) ?? createGuestLink().link;

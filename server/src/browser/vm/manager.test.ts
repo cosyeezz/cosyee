@@ -195,7 +195,7 @@ describe('VmBrowserManager 启动条件与成功路径', () => {
     expect(h.network.attachCalls).toEqual([{
       ...site, parentNetns: '/run/netns/ns-' + NS, allowDirect: false,
     }]);
-    expect(h.sandbox.openCalls).toEqual([{ ...site, dataDir: '/var/lib/cosyee/browser/' + key }]);
+    expect(h.sandbox.openCalls).toEqual([{ ...site, dataDir: '/var/lib/cosyee/browser/' + key, onProgress: expect.any(Function) }]);
     expect(h.sims[0].starts).toEqual([{ key, netns: 'net:[4242]' }]);
     expect(session.count).toBe(1);
     expect(h.onFailure).not.toHaveBeenCalled();

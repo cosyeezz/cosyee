@@ -522,7 +522,7 @@ finally:
     os.lstat, os.open = real_lstat, real_open
 
 args = sandbox.browser_args(
-    spec(), "/opt/engine/host-x", "/run/engine/id/ipc", "/mnt/start.json", "/usr/local/bin/node")
+    spec(), "/opt/engine/host-x", "/run/engine/id/ipc", "/mnt/start.json", "/mnt/resolv.conf", "/usr/local/bin/node")
 assert args[:6] == ["nsenter", "--net=/run/netns/browser-" + key, "runuser", "-u", "browser", "--"]
 assert args[6] == "bwrap"
 def has(*seq):
@@ -540,6 +540,7 @@ for pair in (
     ("--tmpfs", "/tmp"), ("--tmpfs", "/run"),
     ("--ro-bind", "/opt/engine/host-x", "/engine"),
     ("--ro-bind", "/mnt/start.json", "/start.json"),
+    ("--ro-bind", "/mnt/resolv.conf", os.path.realpath("/etc/resolv.conf")),
 ):
     assert has(*pair), pair
 for name in ("bin", "sbin", "lib", "lib64"):
@@ -574,7 +575,7 @@ assert setenv["USER"] == "browser"
 assert setenv["LANG"] == "C.UTF-8"
 assert args[-5:] == ["--chdir", "/home/browser", "--", "/usr/local/bin/node", "/engine/browser-guest.mjs"]
 try:
-    sandbox.browser_args(spec(uid=0), "/engine", "/ipc", "/start.json", "/usr/local/bin/node")
+    sandbox.browser_args(spec(uid=0), "/engine", "/ipc", "/start.json", "/resolv.conf", "/usr/local/bin/node")
 except ValueError:
     pass
 else:

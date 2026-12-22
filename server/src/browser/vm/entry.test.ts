@@ -72,6 +72,20 @@ describe('虚拟机浏览器入口', () => {
     await expect(user('list')).resolves.toMatchObject({ tabs: [{ owner: { kind: 'user' } }, { owner: { kind: 'user' } }] });
   });
 
+  it('首次安装的阶段说明只发给正在等待该身份的面板', async () => {
+    const { entry, sandbox } = setup();
+    const open = sandbox.openBrowser.bind(sandbox);
+    let late: ((message: string) => void) | undefined;
+    sandbox.openBrowser = async spec => { late = spec.onProgress; late?.('正在下载'); return open(spec); };
+    const ws = Object.assign(new EventEmitter(), { OPEN: 1, readyState: 1, bufferedAmount: 0, send: vi.fn(), close: vi.fn() });
+    await entry.attach(ws as unknown as WebSocket, profile, 'full');
+    const steps = () => ws.send.mock.calls.map(([data]) => JSON.parse(data).progress).filter(Boolean);
+    expect(steps()).toEqual([expect.stringContaining('准备虚拟机浏览器'), '正在下载']);
+    late?.('迟到的说明');
+    expect(steps()).toHaveLength(2);
+    ws.emit('close');
+  });
+
   it('面板订阅、切换、关闭和断开；纯状态订阅不启动', async () => {
     const { user, entry, sandbox } = setup();
     const messages: { type: string; viewing?: string }[] = [];

@@ -52,6 +52,8 @@ export class VmBrowserEntry {
   private readonly manager?: VmBrowserManager;
   private readonly viewing = new Map<string, Map<string, string>>();
   private readonly streams = new Set<{ id: string; refresh(): void; fail(): void }>();
+  /** 正在等待浏览器打开的画面连接，只用于转发安装进度。 */
+  private readonly waiting = new Set<{ id: string; progress(message: string): void }>();
 
   constructor(private readonly local: BrowserManager, services?: VmBrowserServices) {
     if (!services) return;
@@ -76,6 +78,7 @@ export class VmBrowserEntry {
         return () => scheduler.unregister(job);
       },
       onFailure: id => { for (const stream of this.streams) if (stream.id === id) stream.fail(); },
+      onProgress: (id, message) => { for (const w of this.waiting) if (w.id === id) w.progress(message); },
     });
     this.facade = new BrowserFacade({ local, vm: manager, egress, requireVm: true });
     this.facade.onChange(() => {
@@ -250,8 +253,11 @@ export class VmBrowserEntry {
     });
     try {
       if (view === 'full') {
-        if (!this.manager?.current(id)) send({ type: 'cosyee_state', display: 'closed', progress: '正在检查账号出口并准备虚拟机浏览器，首次安装可能需要几分钟。' });
-        const s = await this.open(id, user);
+        const progress = (message: string) => send({ type: 'cosyee_state', display: 'closed', progress: message });
+        if (!this.manager?.current(id)) progress('正在检查账号出口并准备虚拟机浏览器，首次安装可能需要几分钟。');
+        const waiter = { id, progress };
+        this.waiting.add(waiter);
+        const s = await this.open(id, user).finally(() => this.waiting.delete(waiter));
         if (!closed && !s.count) await s.create(user);
       }
       if (!closed) { this.streams.add(stream); stream.refresh(); }

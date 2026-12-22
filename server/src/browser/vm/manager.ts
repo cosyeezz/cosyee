@@ -21,6 +21,7 @@ export interface VmBrowserOptions {
   /** 由宿主调度器执行一次，返回注销函数。 */
   scheduleIdle(profileId: string, close: () => Promise<void>): () => void;
   onFailure(profileId: string): void;
+  onProgress?(profileId: string, message: string): void;
 }
 
 interface Instance {
@@ -287,7 +288,8 @@ export class VmBrowserManager implements BrowserProfileLookup {
     try {
       await this.waitPrevious(id, instance);
       if (instance.stopped) throw blocked();
-      await vm.ensure({ signal: instance.abort.signal });
+      const report = (message: string) => this.options.onProgress?.(id, message);
+      await vm.ensure({ signal: instance.abort.signal, onProgress: s => { if (s.progress) report(s.progress); } });
       if (instance.stopped) throw blocked();
       const parent = await network.ensure(site.namespaceId);
       instance.networkCreated = true;
@@ -296,7 +298,7 @@ export class VmBrowserManager implements BrowserProfileLookup {
       if (!parent.netns || parent.netns === site.netns) throw blocked();
       await prepareNetwork(vm, site, instance.abort.signal);
       check();
-      const handle = await sandbox.openBrowser({ ...site, dataDir: '/var/lib/cosyee/browser/' + site.key });
+      const handle = await sandbox.openBrowser({ ...site, dataDir: '/var/lib/cosyee/browser/' + site.key, onProgress: report });
       instance.sandbox = handle;
       if (instance.stopped) throw blocked();
       check();

@@ -228,7 +228,7 @@ def launch(spec):
         for d in ("bin", "sbin", "lib", "lib64"):
             args.extend(["--symlink", "usr/" + d, "/" + d])
         for name, value in {
-            "etc/resolv.conf": "nameserver 198.18.0.2\noptions timeout:1 attempts:1\n",
+            "etc/resolv.conf": RESOLV_CONF,
             "etc/hosts": "127.0.0.1 localhost\n",
             "etc/passwd": f"self:x:{uid}:{gid}::/home/self:/bin/bash\n",
             "start.json": json.dumps(spec["start"]),
@@ -280,6 +280,9 @@ def launch(spec):
             os.close(net)
 
 
+RESOLV_CONF = "nameserver 198.18.0.2\noptions timeout:1 attempts:1\n"
+
+
 def browser_key(value):
     return (isinstance(value, str)
             and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None)
@@ -306,7 +309,7 @@ def browser_node():
     raise RuntimeError()
 
 
-def browser_args(spec, base_dir, ipc, start_file, node):
+def browser_args(spec, base_dir, ipc, start_file, resolv_file, node):
     validate_browser(spec)
     args = [
         "nsenter", f"--net={spec['netns']}",
@@ -325,6 +328,8 @@ def browser_args(spec, base_dir, ipc, start_file, node):
     for d in ("bin", "sbin", "lib", "lib64"):
         args.extend(["--symlink", "usr/" + d, "/" + d])
     args.extend(["--ro-bind", str(start_file), "/start.json"])
+    # /etc/resolv.conf 通常是指向 /run 的符号链接，/run 已换成空目录，须绑定到链接的实际目标。
+    args.extend(["--ro-bind", str(resolv_file), os.path.realpath("/etc/resolv.conf")])
     for key, value in {
         "HOME": "/home/browser", "USER": "browser", "LANG": "C.UTF-8",
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -351,7 +356,10 @@ def launch_browser(spec):
         start = scratch / "start.json"
         start.write_text(json.dumps({"type": "browser", "key": spec["key"], "uid": uid, "gid": gid}))
         os.chmod(start, 0o644)
-        args = browser_args(spec, base, ipc, start, browser_node())
+        resolv = scratch / "resolv.conf"
+        resolv.write_text(RESOLV_CONF)
+        os.chmod(resolv, 0o644)
+        args = browser_args(spec, base, ipc, start, resolv, browser_node())
         child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         try:
             with socket.socket(socket.AF_UNIX) as conn:

@@ -674,6 +674,8 @@ export interface SandboxHost {
     namespaceId: string;
     netns: string;
     dataDir: string;
+    /** 首次安装和启动阶段的说明文字 */
+    onProgress?(message: string): void;
   }): Promise<SandboxHandle>;
 }
 
