@@ -23,7 +23,7 @@ function legacyEvent(r: LedgerRequest): UsageEvent {
     provider: { namespace: r.backend, key: id }, grain: 'request', status: 'success',
     execution: {
       machine: 'local', node: 'local', engine: r.backend, account: r.account, accountType: r.accountKind,
-      session: r.session ?? undefined, purpose: r.layer === 'native' ? 'main' : r.layer,
+      session: r.session ?? undefined, purpose: r.layer,
       model: modelName(r.model) ? r.model : undefined,
       effort: r.effort && identifier(r.effort) ? r.effort : undefined,
       tier: r.fast ? 'fast' : undefined, region: r.usGeo ? 'us' : undefined,

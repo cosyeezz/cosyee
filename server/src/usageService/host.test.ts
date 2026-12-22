@@ -73,7 +73,7 @@ it('真实服务镜像最终行，重复及跨重启修订只计一次，界面�
       const page = await vi.waitFor(async () => {
         const value = await (await post('query', { query })).json() as { snapshot: string; rows: { id: string }[] };
         expect(value).toMatchObject({ totals: { requests: 1, ordinary: 10, input: 19, write: 5, output: final.output },
-          rows: [{ purpose: 'main', session: row.session }] });
+          rows: [{ purpose: 'native', session: row.session }] });
         return value;
       }, { timeout: 6000 });
       const bound = { ...query, snapshot: page.snapshot };
