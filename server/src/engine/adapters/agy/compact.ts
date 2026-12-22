@@ -1,9 +1,9 @@
 // Agy 宿主侧压缩：自定义 Agent 会话不支持 agy 原生 /compact，由宿主生成摘要并接续到新的受控会话。
-import type { DriverAccount, DriverContext, DriverStart } from '../../contract.js';
+import { fault, type DriverAccount, type DriverContext, type DriverStart } from '../../contract.js';
 import type { Cli, Json, Rpc } from '../codex/common/rpc.js';
 import { agySummaryAgent, ensureAgentFile } from './agents.js';
 import {
-  agyFallbackError, cleanupAgyLog, fallbackRace, initialize, responseError, spawnAgy, watchAgyFallback,
+  cleanupAgyLog, fallbackRace, load, pendingAgyLogFault, responseError, spawnAgy, watchAgyFallback,
 } from './protocol.js';
 
 export const AGY_COMPACT_MARKER = '[COSYEE_COMPACT]';
@@ -42,16 +42,66 @@ function fallbackGuard(rpc: Rpc) {
   let reject!: (e: unknown) => void;
   const promise = new Promise<never>((_, rej) => { reject = rej; });
   promise.catch(() => {});
-  let error: ReturnType<typeof agyFallbackError> | undefined;
-  const stop = watchAgyFallback(rpc, (line) => {
-    error ??= agyFallbackError(line);
-    reject(error);
-    void rpc.stop().catch(() => {});
+  let fallback: ReturnType<typeof fault> | undefined;
+  let scanError: ReturnType<typeof fault> | undefined;
+  const stop = watchAgyFallback(rpc, (_line, kind) => {
+    // 迁移错误会传给调用方和 compaction 事件，只保留故障类别。
+    fallback ??= fault('UNSUPPORTED', kind === 'unknown' ? 'Agy 自定义 Agent 工具名无效（unknown component）' :
+      'Agy 自定义 Agent 未加载（falling back to default），已拒绝以默认全量工具运行');
+    reject(fallback);
   });
+  // 回包可能快于轮询，继续发送前必须读完当时已可见的日志。
+  async function check(stopFailure?: { reason: unknown }) {
+    if (!fallback && !scanError) scanError = await pendingAgyLogFault(rpc, () => !!fallback);
+    if (fallback) throw fallback;
+    if (stopFailure) throw stopFailure.reason;
+    if (scanError) throw scanError;
+  }
   return {
     promise,
-    stop,
-    get error() { return error; },
+    check,
+    async initialize() {
+      await check();
+      return fallbackRace(rpc.call('initialize', { protocolVersion: 1, clientCapabilities: {} }, 10000), promise);
+    },
+    async close(sessionId: string) {
+      await fallbackRace(rpc.call('session/close', { sessionId }, 2000).catch(() => {}), promise);
+      await check();
+    },
+    async run<T>(work: () => Promise<T>): Promise<T> {
+      let completed = false;
+      try {
+        const result = await work();
+        completed = true;
+        return result;
+      } finally {
+        try { await this.dispose(); }
+        catch (cleanupError) {
+          // 只有本进程实际观测到的回退能覆盖主错。其余情况让原异常原样穿过 finally。
+          if (fallback) throw fallback;
+          if (completed) throw cleanupError;
+        }
+      }
+    },
+    async dispose() {
+      // 管道关闭、stop 完成或拒绝都不能代替进程退出确认。
+      const exited = rpc.proc.exited;
+      let confirmed = false;
+      void exited.then(() => { confirmed = true; }, () => {});
+      try {
+        let failure: { reason: unknown } | undefined;
+        try { await rpc.stop(); } catch (reason) { failure = { reason }; }
+        await check(failure);
+        if (!confirmed) throw fault('ENGINE_UNAVAILABLE', 'Agy 临时进程退出未确认');
+      } finally {
+        stop();
+        // 独占的临时 RPC 同步抛错时可能尚未释放回放或摘要收集器。
+        rpc.listeners.clear();
+        // 只在退出确认后清一次。退出未决时由回调清理，退出拒绝则保留日志。
+        const cleanup = exited.then(() => cleanupAgyLog(rpc)).catch(() => {});
+        if (confirmed) await cleanup;
+      }
+    },
   };
 }
 
@@ -74,7 +124,7 @@ export async function replayOldSession(
   const rpc = await spawnAgy(ctx, cli, account, { ...minimalSpec(spec), native: { kind: 'session', id: nativeId } },
     undefined, agentName, autoCompactThreshold);
   const guard = fallbackGuard(rpc);
-  try {
+  return guard.run(async () => {
     const lines: string[] = [];
     let role = '';
     let buffer = '';
@@ -123,23 +173,18 @@ export async function replayOldSession(
       gone() {},
     };
     rpc.listeners.set(nativeId, collector);
-    await fallbackRace(rpc.call('initialize', { protocolVersion: 1, clientCapabilities: {} }, 10000), guard.promise);
-    await fallbackRace(rpc.call('session/load', {
+    await guard.initialize();
+    await guard.check();
+    const info = await fallbackRace(rpc.call('session/load', {
       sessionId: nativeId, cwd: spec.cwd, mcpServers: [],
       _meta: { antigravity: { systemPrompt: { append: '' } } },
     }, 180000), guard.promise);
-    if (guard.error) throw guard.error;
+    await guard.check();
+    if (info.sessionId && info.sessionId !== nativeId) throw fault('SESSION_NOT_FOUND', '原生会话标识不匹配');
     flush();
-    await rpc.call('session/close', { sessionId: nativeId }, 2000).catch(() => {});
+    await guard.close(nativeId);
     return capTranscript(lines);
-  } catch (e) {
-    if (guard.error) throw guard.error;
-    throw e;
-  } finally {
-    guard.stop();
-    await rpc.stop();
-    await cleanupAgyLog(rpc);
-  }
+  });
 }
 
 /** 启动一个 tools: [] 的临时摘要 Agent，把 transcript 压缩成摘要。 */
@@ -152,14 +197,12 @@ export async function summarizeText(
   const temp = minimalSpec(spec);
   const rpc = await spawnAgy(ctx, cli, account, temp, undefined, agent.name, autoCompactThreshold);
   const guard = fallbackGuard(rpc);
-  let sessionId = '';
-  try {
-    const info = await fallbackRace(initialize(rpc, spec.cwd, temp), guard.promise);
-    sessionId = typeof info.sessionId === 'string' ? info.sessionId : '';
-    if (!sessionId) {
-      await rpc.call('session/new', { cwd: spec.cwd, mcpServers: [] }, 30000);
-      throw new Error('summary session missing sessionId');
-    }
+  return guard.run(async () => {
+    await guard.initialize();
+    await guard.check();
+    const { sessionId } = await fallbackRace(load(rpc, spec.cwd, temp), guard.promise);
+    await guard.check();
+    if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('summary session missing sessionId');
     let answer = '';
     const collector = {
       update(method: string, p: Json) {
@@ -177,6 +220,7 @@ export async function summarizeText(
       prompt: [{ type: 'text', text: summaryPrompt(focus, transcript, previous) }],
       _meta: { messageIds: ['cosyee-compact'] },
     }, 180000), guard.promise);
+    await guard.check();
     if (result.stopReason !== 'end_turn') {
       throw new Error(result.stopReason === 'cancelled' ? '压缩已取消' : '摘要生成未正常结束');
     }
@@ -184,14 +228,7 @@ export async function summarizeText(
     if (error) throw error;
     const summary = answer.trim();
     if (!summary || summary.startsWith('⚠')) throw new Error('摘要为空或模型不可用');
-    await rpc.call('session/close', { sessionId }, 2000).catch(() => {});
+    await guard.close(sessionId);
     return summary;
-  } catch (e) {
-    if (guard.error) throw guard.error;
-    throw e;
-  } finally {
-    guard.stop();
-    await rpc.stop();
-    await cleanupAgyLog(rpc);
-  }
+  });
 }

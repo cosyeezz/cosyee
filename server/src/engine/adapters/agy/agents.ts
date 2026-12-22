@@ -169,7 +169,7 @@ async function httpMcpToolNames(ctx: DriverStartContext, server: ExternalServer)
   const headers = new Headers(server.headers);
   headers.set('Content-Type', 'application/json');
   headers.set('Accept', 'application/json, text/event-stream');
-  const post = async (method: string, params: Record<string, unknown>, id?: number): Promise<Record<string, any>> => {
+  const post = async (method: string, params: Record<string, unknown>, id?: number): Promise<Record<string, unknown>> => {
     const res = await ctx.fetch(server.url!, {
       method: 'POST', headers, redirect: 'error', signal,
       body: JSON.stringify({ jsonrpc: '2.0', method, params, id }),
@@ -181,23 +181,34 @@ async function httpMcpToolNames(ctx: DriverStartContext, server: ExternalServer)
     }
     const session = res.headers.get('mcp-session-id');
     if (session) headers.set('Mcp-Session-Id', session);
-    const data = await res.json() as { id?: number; result?: { tools?: { name?: string }[] } };
+    const data = await res.json() as { id?: number; result?: Record<string, unknown> };
     if (data.id !== id || !data.result) throw Error('MCP tools/list invalid response');
     return data.result;
   };
   try {
-    const init = await post('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'cosyee', version: '1' } }, 1) as { protocolVersion?: string };
+    const init = await post('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'cosyee', version: '1' } }, 1);
     if (init.protocolVersion) headers.set('MCP-Protocol-Version', String(init.protocolVersion));
     await post('notifications/initialized', {});
     const names: string[] = [];
+    const seen = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
-      const list = await post('tools/list', { cursor }, 2 + page) as { tools?: { name?: string }[]; nextCursor?: string };
-      for (const t of list.tools ?? []) if (t?.name) names.push(String(t.name));
-      if (!list.nextCursor || list.nextCursor === cursor) break;
-      cursor = list.nextCursor;
+      const { tools, nextCursor } = await post('tools/list', { cursor }, 2 + page);
+      if (!Array.isArray(tools)) throw Error('MCP tools/list invalid tools');
+      for (const tool of tools) {
+        const name = tool?.name;
+        if (typeof name !== 'string' || !name.trim()) throw Error('MCP tools/list invalid tool name');
+        names.push(name);
+      }
+      // MCP 游标是原样回传的不透明字符串，空串和空白也有效。仅缺少 nextCursor 才读完。
+      if (nextCursor === undefined) return names;
+      if (typeof nextCursor !== 'string' || seen.has(nextCursor)) {
+        throw Error('MCP tools/list invalid cursor');
+      }
+      seen.add(nextCursor);
+      cursor = nextCursor;
     }
-    return names;
+    throw Error('MCP tools/list page limit exceeded');
   } finally {
     if (headers.has('Mcp-Session-Id')) {
       await ctx.fetch(server.url!, { headers, method: 'DELETE', redirect: 'error', signal })

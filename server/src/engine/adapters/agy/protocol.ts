@@ -42,6 +42,8 @@ interface AgyLogState {
   file: string;
   offset: number;
   carry: string;
+  decoder?: TextDecoder;
+  reading?: boolean;
   fallback?: string;
   unknown?: string;
   listeners: Set<(line: string, kind: AgyLogKind) => void>;
@@ -104,29 +106,51 @@ function logMatch(state: AgyLogState, line: string) {
   }
 }
 
-/** 增量读取 --log-file 新增内容，避免每次轮询重读整个日志。 */
+const logBlockSize = 256 * 1024;
+
+function openLog(state: AgyLogState) {
+  let st;
+  try { st = lstatSync(state.file); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+  if (st && !st.isFile()) throw new Error('Agy 日志不是普通文件');
+  const end = st?.size ?? 0;
+  if (end < state.offset) {
+    state.offset = 0;
+    state.carry = '';
+    state.decoder = undefined;
+  }
+  if (end === state.offset) return;
+  const buffer = Buffer.allocUnsafe(Math.min(end - state.offset, logBlockSize));
+  return { end, buffer, fd: openSync(state.file, 'r') };
+}
+
+function readLogBlock(state: AgyLogState, log: NonNullable<ReturnType<typeof openLog>>) {
+  const { fd, end, buffer } = log;
+  const length = Math.min(end - state.offset, buffer.length);
+  const read = readSync(fd, buffer, 0, length, state.offset);
+  if (read <= 0) throw new Error('Agy 日志提前结束');
+  state.offset += read;
+  const decoder = state.decoder ??= new TextDecoder();
+  const text = state.carry + decoder.decode(buffer.subarray(0, read), { stream: true });
+  const lines = text.split('\n');
+  const tail = lines.pop() ?? '';
+  state.carry = tail.slice(-8192);
+  for (const line of lines) logMatch(state, line);
+  if (tail) logMatch(state, tail);
+}
+
+/** 工作会话和定时轮询每次至多读取一块。主动检查期间共用同一游标，避免重入。 */
 function scanLog(rpc: Rpc) {
   const state = logStates.get(rpc);
-  if (!state) return;
+  if (!state || state.reading) return;
+  state.reading = true;
   try {
-    const st = lstatSync(state.file);
-    if (!st.isFile()) return;
-    if (st.size < state.offset) { state.offset = 0; state.carry = ''; }
-    if (st.size === state.offset) return;
-    const len = Math.min(st.size - state.offset, 256 * 1024);
-    const buffer = Buffer.allocUnsafe(len);
-    const fd = openSync(state.file, 'r');
-    let read = 0;
-    try { read = readSync(fd, buffer, 0, len, state.offset); } finally { closeSync(fd); }
-    if (read <= 0) return;
-    state.offset += read;
-    const text = state.carry + buffer.toString('utf8', 0, read);
-    const lines = text.split('\n');
-    const tail = lines.pop() ?? '';
-    state.carry = tail.length > 8192 ? tail.slice(-8192) : tail;
-    for (const line of lines) logMatch(state, line);
-    if (state.carry) logMatch(state, state.carry);
-  } catch { /* 日志尚未创建或已清理 */ }
+    const log = openLog(state);
+    if (log) {
+      try { readLogBlock(state, log); } finally { closeSync(log.fd); }
+    }
+  } catch { /* 轮询维持原有容错，临时进程在关键回包处另行核验。 */ }
+  finally { state.reading = false; }
 }
 
 /** 监听日志与 stderr 中的 agent fallback / unknown component 文本；返回清理函数。 */
@@ -174,12 +198,38 @@ export function agyLogUnknown(rpc: Rpc) {
   return logStates.get(rpc)?.unknown;
 }
 
-export function agyLogFault(rpc: Rpc) {
-  scanLog(rpc);
-  const state = logStates.get(rpc);
+function logFault(state?: AgyLogState) {
   if (state?.fallback) return agyFallbackError(state.fallback);
   if (state?.unknown) return agyUnknownComponentError(state.unknown);
   return undefined;
+}
+
+export function agyLogFault(rpc: Rpc) {
+  scanLog(rpc);
+  return logFault(logStates.get(rpc));
+}
+
+/** 仅供临时回放/摘要使用。固定本次可见终点，短读按实际字节推进，块间让出事件循环。 */
+export async function pendingAgyLogFault(rpc: Rpc, interrupted: () => boolean) {
+  const state = logStates.get(rpc);
+  if (!state) return;
+  if (state.reading) return fault('ENGINE_UNAVAILABLE', 'Agy 临时日志正在读取');
+  state.reading = true;
+  try {
+    const log = openLog(state);
+    if (log) {
+      try {
+        for (; state.offset < log.end && !interrupted();) {
+          readLogBlock(state, log);
+          if (state.fallback || state.unknown || state.offset === log.end) break;
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
+      } finally { closeSync(log.fd); }
+    }
+  } catch {
+    return logFault(state) ?? fault('ENGINE_UNAVAILABLE', 'Agy 临时日志读取失败');
+  } finally { state.reading = false; }
+  return logFault(state);
 }
 
 export async function cleanupAgyLog(rpc: Rpc) {
