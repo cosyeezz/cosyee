@@ -4,7 +4,7 @@ import type { StorageBuffer } from './storage.ts'
 import { createHealth, healthRows } from './health.ts'
 import { sampleLocal } from './resources.ts'
 import { Scheduler } from './collectors.ts'
-import type { Grant, Principal } from './query.ts'
+import { InvalidRequest, type Grant, type Principal } from './query.ts'
 import type { Action, AnalysisOptions } from './analysis.ts'
 import type { MetricsSink } from '../../../shared/src/observability/v1/index.ts'
 
@@ -71,7 +71,7 @@ export function createObservability(options:Options) {
     return grant
   }
   async function action(principal:Principal,action:Action) {
-    if('selection' in action && (action.selection?.length??0)>128)throw Error('invalid selection')
+    if('selection' in action && (action.selection?.length??0)>128)throw new InvalidRequest('invalid selection')
     const grant=authorize(principal,action)
     const page=await snapshot({analysis:{principal,grant,action}})
     authorize(principal,action)

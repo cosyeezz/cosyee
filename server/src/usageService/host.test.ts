@@ -183,6 +183,11 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
     expect(rows(hot, 'SELECT * FROM head')).toEqual(head);
     expect(rows(hot, 'SELECT month FROM usage_copy')).toEqual([{ month }]);
     expect(rows(path.join(root, 'cold', `part-${month}.db`), 'SELECT * FROM detail')).toEqual(before);
+    const reopened = await openUsageHost({ dir: root });
+    try {
+      const page = await reopened.request('query', query, '', new AbortController().signal);
+      expect(page).toMatchObject({ code: 200, data: { archiveBacklog: 0 } });
+    } finally { await reopened.stop(); }
   } finally {
     release();
     pending.mockRestore();

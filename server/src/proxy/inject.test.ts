@@ -39,6 +39,11 @@ it('仅直连委派剥离各种大小写的代理设置，保留 TZ、用户 SSH
   expect(apiFlagEnv(null, false)?.HTTPS_PROXY).toBeUndefined();
 });
 
+it('Codex 账号环境忽略大小写剥离 Pi 目录', () => {
+  const env = codexAccountEnv('codex', { PI_CODING_AGENT_DIR: 'a', Pi_Coding_Agent_Dir: 'b' });
+  expect(Object.keys(env).some(k => k.toUpperCase() === 'PI_CODING_AGENT_DIR')).toBe(false);
+});
+
 describe('受管 CLI 的代理切换', () => {
   it('监听失败时拒绝版本探测，关闭代理后可立即执行', async () => {
     const probe = () => defaultRunCommand(process.execPath, ['--version'], {});

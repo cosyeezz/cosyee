@@ -33,6 +33,8 @@ it('服务授权和告警', async () => {
     const evidence=await app.action(ctx,{op:'expand',id}) as unknown[]
     const report=await app.action(ctx,{op:'diagnose',id,selection:evidence.map((_,i)=>i),confirmed:true}) as {report:{directEvidence:unknown[]}}
     assert.equal(report.report.directEvidence.length,2)
+    const { InvalidRequest } = await import('./query.ts')
+    await assert.rejects(app.action(ctx,{op:'diagnose',id,selection:Array(129).fill(0),confirmed:true}),InvalidRequest)
     await assert.rejects(app.action(ctx,{op:'diagnose',id}))
     await assert.rejects(app.action({...ctx,node:'other'},{op:'list'}))
     assert((await app.overview(ctx)).rows.some(x=>x.metric==='ack'))
