@@ -1,4 +1,4 @@
-// 输入框调试页：http://127.0.0.1:5173/?dev=composer
+// 输入框调试页：http://127.0.0.1:5173/?dev=composer，&model=<名字> 查看模型按钮的显示
 import { useRef, useState } from 'react';
 import type { ProxyReadiness } from '@cosyee/shared';
 import { ProxyBanner } from '../ui/app/ProxyBanner';
@@ -28,7 +28,9 @@ export default function ComposerDev() {
   const readiness: ProxyReadiness = proxy === 'failed' ? { state: 'failed', error: 'x 内核未运行', since: 0 } : { state: proxy, since: 0 };
   const [remote, setRemote] = useState(true);
   const [review, setReview] = useState(false);
-  const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
+  const [config, setConfig] = useState<SessionConfig>({
+    model: new URLSearchParams(location.search).get('model') ?? 'sonnet', effort: 'medium',
+  });
   const [sent, setSent] = useState<Sent | null>(null);
   const [log, setLog] = useState<string[]>([]);
   const [quotes, setQuotes] = useState<readonly QuoteReply[]>([]);

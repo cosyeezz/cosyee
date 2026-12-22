@@ -26,5 +26,6 @@
 
 /* 模型按钮：底栏挤不下时模型名走省略号（思考强度等副标常显），不把旁边的控件挤到重叠 */
 .cz-model__trigger { flex: 0 1 auto; min-width: 0; }
-.cz-model__trigger > .cz-menu__trigger-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 裁切会切掉 g、p 的下半截，行高要高于按钮的 1 */
+.cz-model__trigger > .cz-menu__trigger-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
 .cz-model__trigger > .cz-menu__trigger-sub { flex: none; }

@@ -65,6 +65,7 @@ import {
   withRememberedDraftAccount,
   withRememberedDraftEngine,
 } from './useDraftModelMemory';
+import { useSendWhenReady } from './useSendWhenReady';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import { routeModelSourceKey } from '../ui/context/useRouteModelSources';
@@ -2640,6 +2641,15 @@ export function MainApp() {
     fallback: boot?.defaults ?? null,
     setConfig,
   });
+  const { waiting: sendWaiting, wait: sendWhenReady, cancel: cancelWaitingSend } = useSendWhenReady({
+    target: JSON.stringify([sel?.id, engine, modelAccount, modelKey]),
+    models: modelList,
+    loading: engineData.loading,
+    error: engineData.error,
+    model: config.model,
+    submit: useCallback(() => composerRef.current?.submit(), []),
+    flash,
+  });
   // 已有 Codex 会话：模型能力明确且当前强度不被支持时回默认，并同步会话配置 / 记忆
   const fittedRef = useRef('');
   useEffect(() => {
@@ -2980,7 +2990,7 @@ export function MainApp() {
     if (!claude && (!sel || draftId)) {
       if (!Array.isArray(modelList)) {
         void engineData.refresh(false);
-        flash('正在加载模型，请确认模型后再发送');
+        if (composerRef.current?.hasContent() || quotes.length) sendWhenReady(rememberedModel?.model || config.model);
         return false;
       }
       if (!modelList.length) {
@@ -2997,7 +3007,8 @@ export function MainApp() {
       return false;
     }
     return true;
-  }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash]);
+  }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
+    quotes.length, rememberedModel, sendWhenReady]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -3799,7 +3810,10 @@ export function MainApp() {
       {!wsConnected && !authLost && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
       <ProxyBanner readiness={proxyReadiness} onOpen={() => openEvolve(null, 'network')} hidden={!wsConnected || !!notice || (drainState.active && drainState.phase !== 'idle')} />
       {!notice?.tone && noticeView}
-      <div className="cz-app__composer" ref={composerWrapRef} onClickCapture={(event) => {
+      {!notice && sendWaiting && <div className="cz-app__notice" role="status">正在加载模型，加载完自动发送</div>}
+      <div className="cz-app__composer" ref={composerWrapRef} onInputCapture={sendWaiting ? () => {
+        cancelWaitingSend('内容有改动，请重新按回车发送');
+      } : undefined} onClickCapture={(event) => {
         // 主线 ModelMenu 用 click 切换展开状态；只在展开前读取，不改菜单或强制刷新。
         if (event.target instanceof Element && event.target.closest('.cz-composer__foot button.cz-model__trigger[aria-expanded="false"]:enabled')) {
           openModels();

@@ -164,6 +164,12 @@ window.fetch = async (input, init) => {
     return pathname.startsWith('/api/') ? Response.json({ error: { message: '预览页没有这项数据' } }, { status: 404 }) : realFetch(input, init);
   }
   if (scene === 'loading') return new Promise<Response>(() => {});
+  // &resources=closed|error：会话未启动，或只有工具、Skill、MCP 读取失败
+  if (/\/(tools|skills|mcp)$/.test(pathname)) {
+    const kind = query.get('resources');
+    if (kind === 'closed') return Response.json({ error: { code: 'SESSION_CLOSED', message: '会话未登记', retryable: false } }, { status: 409 });
+    if (kind === 'error') return Response.json({ error: { code: 'INTERNAL', message: '服务暂不可用', retryable: true } }, { status: 503 });
+  }
   if (scene === 'error') return Response.json({ error: { code: 'INTERNAL', message: '服务暂不可用', retryable: true } }, { status: 503 });
   return Response.json(result);
 };

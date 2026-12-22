@@ -65,6 +65,43 @@ const mount = (sessionPolicy?: ResourcePolicy) =>
   act(async () => root.render(<EngineResourcePanel {...base} scope={scope} sessionPolicy={sessionPolicy} />));
 
 describe('会话资源', () => {
+  const closeResources = () => {
+    const normal = http.getMockImplementation()!;
+    http.mockImplementation(async (url, init) => /\/(tools|skills)(\?|$)/.test(url)
+      ? Response.json({ error: { code: 'SESSION_CLOSED', message: '会话未登记' } }, { status: 409 }) : normal(url, init));
+    return () => http.mockImplementation(normal);
+  };
+
+  it('会话没有运行时只说明一次，不算错误，刷新后一起恢复', async () => {
+    const message = '会话未启动或已结束，暂时读不到工具和 Skill';
+    const restore = closeResources();
+    await mount({});
+    expect(host.querySelector('[role=alert]')).toBeNull();
+    expect(host.textContent!.split(message)).toHaveLength(2);
+    restore();
+    await click(button('刷新'));
+    expect(host.textContent).not.toContain(message);
+    expect(host.textContent).toContain('终端');
+    expect(host.textContent).toContain('总结');
+  });
+
+  it('引擎默认返回同样的错误码时仍按错误显示', async () => {
+    closeResources();
+    await act(async () => root.render(<EngineResourcePanel {...base} scope={{}} />));
+    expect([...host.querySelectorAll('[role=alert]')].map((el) => el.textContent)).toEqual([
+      '工具读取失败：会话未登记重试', 'Skill 读取失败：会话未登记重试',
+    ]);
+    expect(host.textContent).not.toContain('会话未启动或已结束');
+  });
+
+  it('读取失败时写明是工具还是 Skill', async () => {
+    http.mockImplementation(async () => Response.json({ error: { code: 'INTERNAL', message: '无响应' } }, { status: 503 }));
+    await mount({});
+    expect([...host.querySelectorAll('[role=alert]')].map((el) => el.textContent)).toEqual(expect.arrayContaining([
+      '工具读取失败：无响应重试', 'Skill 读取失败：无响应重试',
+    ]));
+  });
+
   it('按会话列举，锁定、分类禁用、实际可见性与策略分别呈现，命令可写文件有警告', async () => {
     await mount({});
     expect(http.mock.calls.map(([url]) => url)).toContain(

@@ -76,6 +76,24 @@ it('会话读取失败显示原因并可重试，不影响选择器', async () =
   expect(host.textContent).toContain('正常');
 });
 
+it('MCP 读取失败写明是 MCP；会话没在运行时不算错误，刷新后显示服务器', async () => {
+  let mcp = () => Response.json({ error: { code: 'INTERNAL', message: '引擎无响应' } }, { status: 503 });
+  http.mockImplementation(async (url) => url === '/api/engines?v=2'
+    ? Response.json([descriptor('claude')]) : url.includes('/mcp') ? mcp() : Response.json(view));
+  await render(<Surface on showMcp />);
+  const press = () => act(async () => host.querySelector<HTMLElement>('.engine-session button')!.click());
+  expect(host.querySelector('[role=alert]')!.textContent).toContain('MCP 服务器读取失败：引擎无响应');
+  mcp = () => Response.json({ error: { code: 'SESSION_CLOSED', message: '会话未登记' } }, { status: 409 });
+  await press();
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(host.textContent).toContain('会话未启动或已结束，暂无 MCP 状态');
+  expect(host.textContent).not.toContain('会话未登记');
+  mcp = () => Response.json([{ name: 'issues', source: 'user', state: 'connected', toolIds: ['a'] }]);
+  await press();
+  expect(host.textContent).toContain('issues · 已连接 · 1 个工具');
+  expect(host.textContent).not.toContain('未启动');
+});
+
 it('不可用的引擎禁用并说明原因，目录外的保持可选，当前选中的不自动更换', async () => {
   const change = vi.fn();
   const engines = [descriptor('claude', { cliVersion: '1.2.3' }), descriptor('pi', { available: false, reason: '未安装' })];

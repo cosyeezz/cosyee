@@ -6,7 +6,7 @@ import { Stack, Text } from '../ui/kit';
 import { engineApi } from './client';
 import { fieldStatus, useEngineSave } from './configuration';
 import { canUse } from './EngineDisplay';
-import { LoadFailure } from './LoadFailure';
+import { LoadFailure, NotRunning } from './LoadFailure';
 import { useEngineQuery } from './queries';
 import { ReadOnlyWarning, SkillPanel, ToolPanel } from './ResourceLists';
 
@@ -71,12 +71,21 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
     });
   }
 
+  // 只有带会话的查询才可能是会话没在运行；引擎默认读不到仍是错误
+  const closed = sessionId ? [tools, skills].filter((query) => query.closed) : [];
+
   if (!showTools && !showSkills) return null;
   return (
     <Stack gap="4" className="engine-wrap">
       {feedback}
-      {defaults.error && <LoadFailure message={defaults.error} retry={defaults.reload} />}
-      {tools.error && <LoadFailure message={tools.error} retry={tools.reload} />}
+      {defaults.error && <LoadFailure label="引擎默认设置" message={defaults.error} retry={defaults.reload} />}
+      {closed.length > 0 && (
+        <NotRunning
+          message="会话未启动或已结束，暂时读不到工具和 Skill"
+          refresh={() => closed.forEach((query) => query.reload())}
+        />
+      )}
+      {tools.error && !closed.includes(tools) && <LoadFailure label="工具" message={tools.error} retry={tools.reload} />}
       {tools.data && (
         <>
           <ReadOnlyWarning
@@ -91,7 +100,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
           />
         </>
       )}
-      {skills.error && <LoadFailure message={skills.error} retry={skills.reload} />}
+      {skills.error && !closed.includes(skills) && <LoadFailure label="Skill " message={skills.error} retry={skills.reload} />}
       {skills.data && (
         <SkillPanel
           skills={skills.data} disabled={pending || (!sessionId && !policy) || skills.loading}

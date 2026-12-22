@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import type { EngineMcpInfo, EngineScopeQuery, EngineType } from '@cosyee/shared';
 import { Row, Stack, StatusDot, Text } from '../ui/kit';
 import { engineApi } from './client';
-import { LoadFailure } from './LoadFailure';
+import { LoadFailure, NotRunning } from './LoadFailure';
 import { useEngineQuery } from './queries';
 import './engine.css';
 
@@ -16,9 +16,10 @@ export function EngineMcpList({ type, scope }: { type: EngineType; scope: Engine
   const { machine, accountId, sessionId, cwd } = scope;
   const load = useCallback((signal: AbortSignal) =>
     engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd]);
-  const { data, error, missing, reload } = useEngineQuery(load);
+  const { data, error, closed, missing, reload } = useEngineQuery(load);
   if (missing) return null;
-  if (error) return <LoadFailure message={error} retry={reload} />;
+  if (closed) return <NotRunning message="会话未启动或已结束，暂无 MCP 状态" refresh={reload} />;
+  if (error) return <LoadFailure label="MCP 服务器" message={error} retry={reload} />;
   // 应用自带的服务器不在这里列，与原 MCP 小节一致
   const servers = data?.filter((server) => server.source !== 'cosyee');
   if (!servers?.length) return null;
