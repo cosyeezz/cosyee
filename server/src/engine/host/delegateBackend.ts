@@ -697,12 +697,16 @@ function runWatchdog(type: string, session: EngineSession, sid: string, expire: 
   let progress = false;
   let paused = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const clear = () => clearTimeout(timer);
+  let delay = 0;
+  function clear() { clearTimeout(timer); timer = undefined; }
   function arm() {
-    clear();
     const tool = tools.size > 0;
     const ms = tool ? 30 * 60_000 : pi ? 15 * 60_000 : progress ? 600_000 : 120_000;
+    if (timer && delay === ms && timer.refresh) { timer.refresh(); return; }
+    clear();
+    delay = ms;
     timer = setTimeout(() => {
+      timer = undefined;
       // 发送尚未返回时，runTurn 还没有订阅事件。
       const state = session.state();
       if (state.compaction?.phase === 'running' || state.requests.some(r => !r.stale)) return arm();
@@ -724,6 +728,10 @@ function runWatchdog(type: string, session: EngineSession, sid: string, expire: 
     },
     event(e: EngineEvent) {
       if (e.kind === 'turn.end') return clear();
+      if (e.kind === 'snapshot' && e.data.state.phaseToolUseId) {
+        tools.add(e.data.state.phaseToolUseId);
+        progress = true;
+      }
       if (e.kind === 'request' || e.kind === 'request.closed' || e.kind === 'compaction' || e.kind === 'snapshot') {
         const state = session.state();
         paused = state.compaction?.phase === 'running' || state.requests.some(r => !r.stale);

@@ -721,6 +721,25 @@ describe('D6 故障码', () => {
 
 describe('委派停滞看门狗', () => {
   afterEach(() => { vi.useRealTimers(); });
+  it('Pi 以最后活动为准，15 分钟后沿用旧错误', async () => {
+    const f = setup();
+    const unregister = f.registry.register(makeUnseenAdapter('pi'));
+    cleanups.push(() => unregister());
+    const backend = await createDelegateBackend(f.registry, 'pi');
+    const engine = await unseenEngine(f, 'pi');
+    engine.scripts.push([{ kind: 'gate', id: 'wait' }]);
+    vi.useFakeTimers();
+    let sid = '';
+    const result = captureError(backend.run({ cwd: f.cwd, prompt: '执行', signal: signal(), onSession(id) { sid = id; } }));
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    const session = await f.registry.session(sid) as unknown as { emit(kind: string, data: unknown): void; live: boolean };
+    session.emit('message', { type: 'assistant', message: { content: [{ type: 'text', text: '开始' }] } });
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+    expect(session.live).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await result).toMatchObject({ message: 'Pi 超过 15 分钟没有输出，已停止', sessionId: sid, accountId: 'first' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it.each(['首包', '输出', '工具', '取消', '正常结束', '审批', '压缩'])('%s', async mode => {
     const { f, backend } = await setupBackend();
     vi.useFakeTimers();
