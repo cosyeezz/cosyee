@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { assets, ensureAsset } from './assets.ts';
+import { prepareImage, wslConf } from './image.ts';
+export { wslConf } from './image.ts';
 import { join, resolve } from 'node:path';
 import { EngineFault, fault, type DriverProcess, type VmHost, type VmStatus } from '../engine/contract.ts';
 import { drvfs } from './paths.ts';
@@ -12,37 +14,30 @@ type Options = NonNullable<Parameters<VmHost['exec']>[1]>;
 export interface WslOptions {
   name: string;
   disk: string;
-  /** Local release assets. Both must match the pinned digests. */
-  rootfs: string;
-  node: string;
-  python?: string;
+  /** 可选本地覆盖，仍校验固定摘要。 */
+  rootfs?: string;
+  node?: string;
 }
-export const ubuntuDigest = 'bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e';
-export const nodeDigest = 'e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17';
+export const ubuntuDigest = assets.rootfs.sha256;
+export const nodeDigest = assets.node.sha256;
 const version = '1-node24.24.0';
 const system = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
 const wsl = join(system, 'wsl.exe');
 const failure = (message: string) => fault('ENGINE_UNAVAILABLE', message);
 
-export const wslConf = '[boot]\nsystemd=false\n[automount]\nenabled=false\nmountFsTab=false\n[interop]\nenabled=false\nappendWindowsPath=false\n';
-const prepareImage = String.raw`
-import hashlib, sys, tarfile, io
-with open(sys.argv[1], 'rb') as f, tarfile.open(sys.argv[2], 'x') as out:
-    if hashlib.file_digest(f, 'sha256').hexdigest() != sys.argv[3]:
-        raise ValueError()
-    f.seek(0)
-    with tarfile.open(fileobj=f, mode='r:gz') as src:
-        for item in src:
-            if item.name.removeprefix('./') not in ['etc/wsl.conf', 'etc/wsl-distribution.conf']:
-                out.addfile(item, src.extractfile(item) if item.isfile() else None)
-    cfg = tarfile.TarInfo('etc/wsl.conf')
-    data = sys.argv[4].encode()
-    cfg.size = len(data)
-    out.addfile(cfg, io.BytesIO(data))
+const checkKernel = `mihomo -v | grep -Fq 'v1.19.35 '`;
+const installKernel = `
+tmp=$(mktemp /usr/local/bin/.mihomo.XXXXXXXX)
+trap 'rm -f -- "$tmp"' EXIT
+gzip -dc > "$tmp"
+chmod 755 "$tmp"
+"$tmp" -v | grep -Fq 'v1.19.35 '
+mv -fT "$tmp" /usr/local/bin/mihomo
 `;
 
 const provision = `
 export DEBIAN_FRONTEND=noninteractive
+dpkg --configure -a
 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 update -qq
 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 install -y --no-install-recommends bubblewrap iproute2 nftables python3 python3-seccomp ripgrep git curl ca-certificates xz-utils
 apt-get clean
@@ -86,7 +81,11 @@ async function run(file: string, args: readonly string[], o: Options = {}) {
 
 async function checked(file: string, args: readonly string[], message: string, o?: Options) {
   const result = await run(file, args, o);
-  if (result.code) throw failure(message);
+  if (result.code) {
+    const details = (result.stdout + result.stderr).replaceAll('\0', '');
+    if (/no space left|disk full|0x80070070|磁盘空间不足/i.test(details)) throw failure('磁盘空间不足，请释放空间后重试');
+    throw failure(message);
+  }
   return result.stdout;
 }
 
@@ -123,51 +122,68 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
 
   async function boot(signal?: AbortSignal) {
     if (current.state === 'unsupported') throw fault('UNSUPPORTED', current.reason!);
-    const step = (state: VmStatus['state'], progress: number) => publish({ kind: 'wsl2', state, progress });
+    const step = (state: 'installing' | 'starting', progress: number, reason: string) =>
+      publish({ kind: 'wsl2', state, progress, reason });
+    async function binary(key: 'node' | 'mihomo', progress: number) {
+      const spec = assets[key];
+      step('installing', progress, `${spec.label} 下载中`);
+      const path = await ensureAsset(disk, spec, key === 'node' ? options.node : undefined, signal);
+      const data = await readFile(path, { signal });
+      if (createHash('sha256').update(data).digest('hex') !== spec.sha256) throw failure(`${spec.label} 安装包校验失败`);
+      step('installing', progress + .05, '初始化中');
+      return data;
+    }
     try {
       if (signal?.aborted) throw fault('CANCELLED', '虚拟机启动已取消');
       const before = await inspect();
       if (before === 'missing') {
-        step('installing', 0);
-        const tmp = await mkdtemp(join(tmpdir(), 'engine-image-'));
-        const image = join(tmp, 'import.tar');
+        await mkdir(disk, { recursive: true });
+        const prior = await readFile(marker, 'utf8').catch(e => {
+          if (e.code === 'ENOENT') return null;
+          throw e;
+        });
+        if (prior !== null && prior !== name) throw failure('同名发行版不属于当前引擎，已拒绝操作');
+        if (await stat(join(disk, 'ext4.vhdx')).catch(e => {
+          if (e.code !== 'ENOENT') throw e;
+        })) throw failure('发现未注册的虚拟磁盘，请先核实归属、备份并移走 ext4.vhdx 后重试');
+        if (prior === null) await writeFile(marker, name, { flag: 'wx' });
+        step('installing', 0, 'Ubuntu 下载中');
+        const rootfs = await ensureAsset(disk, assets.rootfs, options.rootfs, signal);
+        step('installing', .25, '导入中');
+        const image = join(disk, `import-${randomUUID()}.tar`);
         try {
-          await checked(options.python ?? 'python.exe', ['-I', '-c', prepareImage, options.rootfs, image, ubuntuDigest, wslConf],
-            '镜像校验或预处理失败，需要 Python 3.11 及以上版本', { signal, timeoutMs: 240_000 });
-          step('installing', .25);
-          await mkdir(disk, { recursive: true });
-          const prior = await readFile(marker, 'utf8').catch(e => {
-            if (e.code === 'ENOENT') return '';
-            throw e;
-          });
-          if (prior && prior !== name) throw failure('同名发行版不属于当前引擎，已拒绝操作');
-          if (!prior) await writeFile(marker, name, { flag: 'wx' });
-          await checked(wsl, ['--import', name, disk, image, '--version', '2'], '导入专用发行版失败', { timeoutMs: 300_000 });
+          await prepareImage(rootfs, image, signal);
+          await checked(wsl, ['--import', name, disk, image, '--version', '2'],
+            '导入专用发行版失败，请检查 WSL2 是否可用及磁盘剩余空间后重试', { signal, timeoutMs: 300_000 });
           if (await inspect() === 'missing') throw failure('专用发行版未注册');
         } finally {
           await rm(image, { force: true });
-          await rm(tmp, { recursive: true });
         }
       }
       owned = true;
-      step('starting', .5);
-      const config = await checked(wsl, [...argv, 'cat', '/etc/wsl.conf'], '无法读取隔离配置', { signal });
+      step('starting', .5, '初始化中');
+      const config = await checked(wsl, [...argv, 'cat', '/etc/wsl.conf'], '无法读取隔离配置，发行版可能导入不完整，请检查 WSL2 和磁盘后重试', { signal });
       if (config !== wslConf) throw failure('发行版挂载或互操作配置不符合要求');
       const installed = await run(wsl, [...argv, 'cat', '/opt/engine/version'], { signal });
       if (installed.stdout.trim() !== version) {
-        step('installing', .6);
-        await checked(wsl, [...argv, '/bin/bash', '-ec', provision], '虚拟机基础组件安装失败', { signal, timeoutMs: 360_000 });
-        step('installing', .85);
-        const node = await readFile(options.node);
-        if (createHash('sha256').update(node).digest('hex') !== nodeDigest) throw failure('Node 安装包校验失败');
+        step('installing', .6, '初始化中');
+        await checked(wsl, [...argv, '/bin/bash', '-ec', provision], '虚拟机基础组件安装失败，请检查 Ubuntu 软件源连接和磁盘空间后重试', { signal, timeoutMs: 360_000 });
+        const node = await binary('node', .75);
         await checked(wsl, [...argv, '/bin/bash', '-ec', `tar -xJf - --no-same-owner --strip-components=1 -C /usr/local
 test "$(node -v)" = v24.24.0
 echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input: node, signal, timeoutMs: 120_000 });
       }
+      if ((await run(wsl, [...argv, '/bin/bash', '-ec', checkKernel], { signal })).code) {
+        const input = await binary('mihomo', .9);
+        await checked(wsl, [...argv, '/bin/bash', '-ec', installKernel], '虚拟机 mihomo 安装失败', { input, signal, timeoutMs: 120_000 });
+      }
       await checked(wsl, [...argv, 'install', '-d', '-m', '711', '/run/engine'], '虚拟机初始化失败', { signal });
       publish({ kind: 'wsl2', state: 'running', version, progress: 1 });
     } catch (cause) {
-      const err = cause instanceof EngineFault ? cause : failure('无法准备专用虚拟机');
+      const code = (cause as NodeJS.ErrnoException)?.code;
+      const err = signal?.aborted ? fault('CANCELLED', '虚拟机操作已取消') : cause instanceof EngineFault ? cause
+        : code === 'ENOSPC' ? failure('磁盘空间不足，请释放空间后重试')
+        : failure('无法准备专用虚拟机，请检查磁盘空间、目录权限和安装包后重试');
       publish({ kind: 'wsl2', state: 'fault', reason: err.message });
       throw err;
     }
