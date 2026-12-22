@@ -36,8 +36,8 @@ afterEach(() => {
   expect(state.workers.every(w => w.threadId === -1)).toBe(true);
 });
 
-async function start(observability?: boolean, port = 0) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-observability-'));
+const place = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-observability-'));
+async function start(observability?: boolean, port = 0, dir = place()) {
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
   const server = await startServer({ port, observability, stateFile: path.join(dir, 'state.json') });
@@ -118,6 +118,59 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
     await state.workers[0].terminate();
     expect((await action({ op: 'list' })).status).toBe(503);
     expect((await request('status')).status).toBe(200);
+  } finally { await server.stop(); }
+});
+
+it('重启后能看到上次运行的趋势、异常和启停；接口校验参数', async () => {
+  const dir = place();
+  const history = async (server: Awaited<ReturnType<typeof start>>, body: unknown) => server.request('history', body);
+  const first = await start(true, 0, dir);
+  const at = Date.now();
+  try {
+    observe.tryRecord({ kind: 'metric', name: 'experience.gap', value: 700, at });
+    observe.tryRecord({ kind: 'metric', name: 'resource.diskFreePercent', value: 1, at });
+    observe.tryRecord({ kind: 'metric', name: 'storage.write', value: 100, status: 'error', at });
+    expect((await history(first, { range: 'hour' })).status).toBe(200);
+    for (const bad of [{}, { range: 'month' }, { range: 'hour', metric: 'secret' }, { range: 'hour', metric: 1 }, { range: 'hour', extra: 1 }]) {
+      expect((await history(first, bad)).status).toBe(400);
+    }
+    expect((await first.request('history')).status).toBe(404);
+    expect((await first.request('history', { range: 'hour' }, true)).status).toBe(403);
+    const [{ id }] = (await (await first.request('action', { action: { op: 'list' } })).json()).rows;
+    expect((await first.request('action', { action: { op: 'ack', id } })).status).toBe(200);
+  } finally { await first.stop(); }
+  expect(fs.existsSync(path.join(dir, 'observability', 'observability.db'))).toBe(true);
+
+  const second = await start(true, 0, dir);
+  try {
+    const page = await (await history(second, { range: 'day', metric: 'experience.gap' })).json();
+    expect(page.metrics).toContainEqual({ id: 'experience.gap', metric: 'gap', service: 'Web', unit: 'ms' });
+    expect(page.metrics.map((m: { id: string }) => m.id)).not.toContain('resource.diskFreePercent');
+    expect(page.slots.filter((s: { state: string }) => s.state === 'data')).toMatchObject([{ n: 1, max: 700 }]);
+    expect(page.runs).toMatchObject([{ clean: true, current: false }, { current: true }]);
+    expect(page.stops).toEqual({ clean: 1, unclean: 0, starts: 2 });
+    expect(page.alerts).toMatchObject([{ rule: 'disk', acknowledged: true }]);
+    expect(page.persistence).toMatchObject({ state: 'healthy', lost: 0 });
+    const counted = await (await history(second, { range: 'day', metric: 'runtime.stop' })).json();
+    expect(counted.slots.filter((s: { state: string }) => s.state === 'data')).toEqual([{ start: expect.any(Number), state: 'data', n: 1 }]);
+    const [{ id }] = page.alerts;
+    expect((await second.request('action', { action: { op: 'preview', id } })).status).toBe(200);
+    expect(await (await second.request('action', { action: { op: 'expand', id } })).json()).toEqual([]);
+    expect((await (await second.request('overview')).json()).persistence).toMatchObject({ state: 'healthy' });
+  } finally { await second.stop(); }
+});
+
+it('监控库不可用时业务和监控照常，状态如实标明', async () => {
+  const dir = place();
+  fs.writeFileSync(path.join(dir, 'observability'), '');
+  const server = await start(true, 0, dir);
+  try {
+    observe.tryRecord({ kind: 'metric', name: 'experience.gap', value: 7, at: Date.now() });
+    const page = await (await server.request('overview')).json();
+    expect(page.persistence).toMatchObject({ state: 'degraded', reason: 'open' });
+    expect(page.rows).toContainEqual(expect.objectContaining({ metric: 'gap', n: 1 }));
+    const history = await (await server.request('history', { range: 'hour', metric: 'experience.gap' })).json();
+    expect(history.slots.at(-1)).toMatchObject({ state: 'data', n: 1 });
   } finally { await server.stop(); }
 });
 

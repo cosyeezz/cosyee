@@ -7,7 +7,7 @@ const day=86_400_000
 export const tiers=[[10_000,day],[60_000,7*day],[3_600_000,90*day],[day,365*day]] as const
 export type Query={view?:'records'|'windows'|'series';name?:string;from?:number;to?:number;cursor?:number;limit?:number;windowMs?:number}
 export type RetentionOptions={seriesLimit?:number;ringBytes?:number}
-type Window={start:number;windowMs:number;expires:number;data:Aggregate}
+export type Window={start:number;windowMs:number;expires:number;data:Aggregate}
 export const retentionStats=()=>({memoryProcessed:0,detailOmitted:0,evicted:0,ringBytes:0})
 type Slices=Map<string,{series:string;data:Aggregate}>
 function addSlice(slices:Slices,series:string,r:Observation,bin?:number){
@@ -39,7 +39,8 @@ export class Retention {
   private serial=0
   private ordinary=0
   stats=retentionStats()
-  constructor(options:RetentionOptions){this.options=options}
+  private onWindows?:(windows:Iterable<Window>,now:number)=>void
+  constructor(options:RetentionOptions,onWindows?:(windows:Iterable<Window>,now:number)=>void){this.options=options;this.onWindows=onWindows}
   private prune(now:number){
     const max=this.options.ringBytes??8*1024**2
     for(const [key,entry] of this.ring){
@@ -48,7 +49,7 @@ export class Retention {
     }
   }
   append(records:Observation[],now=Date.now()){
-    const slices:Slices=new Map()
+    const slices:Slices=new Map(),counted:Slices=new Map()
     let lastKey:string|undefined,lastSlice:Aggregate|undefined,lastBucket=-1,lastLive:Aggregate|undefined
     for(const r of records){
       if(r.kind==='metric'||r.durationMs!==undefined||registry[r.name]?.aggregation==='counter'){
@@ -63,11 +64,11 @@ export class Retention {
           lastLive=accumulate(this.live.get(key),r,bin)
           this.live.delete(key);this.live.set(key,lastLive)
         }else accumulate(lastLive,r,bin)
-        // Event counts are for the live overview only, not duration windows.
+        // Event counts feed the live overview and stored trends, not in-memory duration windows.
         if(r.kind!=='event'){
           if(key===lastKey && bucket===lastBucket && lastSlice)accumulate(lastSlice,r,bin)
           else lastSlice=addSlice(slices,key,r,bin)
-        }
+        }else if(this.onWindows)addSlice(counted,key,r,bin)
         lastKey=key;lastBucket=bucket
         if(this.live.size>(this.options.seriesLimit??512)){
           this.live.delete(this.live.keys().next().value!);this.stats.evicted++
@@ -83,6 +84,10 @@ export class Retention {
     }
     this.prune(now)
     const batchWindows=expandSlices(slices,now)
+    if(this.onWindows){
+      this.onWindows(batchWindows.values(),now)
+      if(counted.size)this.onWindows(expandSlices(counted,now).values(),now)
+    }
     for(const [key,w] of batchWindows){
       const prev=this.windows.get(key)
       if(prev)w.data=merge(prev.data,w.data)

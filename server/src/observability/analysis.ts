@@ -1,6 +1,7 @@
 import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 import { createDiagnostics } from './diagnostics.ts'
 import type { Scope } from './diagnostics.ts'
+import type { Alert } from './alerts.ts'
 import { createQuery } from './query.ts'
 import type { Grant, Principal } from './query.ts'
 
@@ -9,9 +10,9 @@ export type Action={op:'ack'|'mute';id:string;period?:'hour'|'today'}|{op:'list'
 export type AnalysisRequest={principal:Principal;grant:Grant;action:Action}
 
 // Lives in the single aggregation worker. The host supplies a freshly resolved grant.
-export function createAnalysis(options:AnalysisOptions){
+export function createAnalysis(options:AnalysisOptions,restored?:{rows:readonly Alert[];seq:number}){
   let pending=false, futureRejected=0
-  const source=createDiagnostics({...options,notify:()=>{pending=true}})
+  const source=createDiagnostics({...options,restored,notify:()=>{pending=true}})
   function collect(batch:Observation[]){
     for(const record of batch){
       if(record.at>Date.now()+1000){futureRejected++;continue}
@@ -31,5 +32,5 @@ export function createAnalysis(options:AnalysisOptions){
     }
   }
   function takeNotice(){const result=pending;pending=false;return result}
-  return {collect,request,takeNotice,get futureRejected(){return futureRejected}}
+  return {collect,request,takeNotice,alerts:()=>source.snapshot().alerts,get futureRejected(){return futureRejected}}
 }

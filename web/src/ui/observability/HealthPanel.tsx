@@ -1,15 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { post, useHistory, usePoll, type Incident, type Persistence } from './history';
+import { HistoryView, Saving } from './HistoryView';
 import { Button } from '../kit/Button';
 import './HealthPanel.css';
 
 type Reading = { value?: number };
 type Overview = {
+  persistence?: Persistence;
   health: { status: string; rows: { service: string; samples: number; state: string; availability: Reading }[] };
   rows: { metric: string; name?: string; unit?: string; service: string; at: number; status: string; n?: number; p50?: number; p95?: number; p99?: number; error?: number }[];
   resources?: Record<string, Reading>;
   stats: { dropped: number; lost: number; sourceLoss: number; deliveryLoss: number };
 };
-type Incident = { id: string; rule: string; level: string; at: number; acknowledged: boolean; silentUntil?: number; recoveredAt?: number };
 const levels = new Map(Object.entries({ attention: '关注', warning: '警告', severe: '严重', urgent: '紧急' }));
 const names: Record<string, string> = {
   healthy: '正常', critical: '异常', partial: '部分可用', unavailable: '不可用', expired: '过期', unknown: '未知',
@@ -18,21 +20,28 @@ const names: Record<string, string> = {
 };
 const format = (value?: number, unit = '', scale = 1) => value == null ? '—' : `${+(value * scale).toFixed(2)}${unit}`;
 
-async function post<T>(path: 'overview' | 'action', body: object, signal: AbortSignal): Promise<T> {
-  const request = new AbortController();
-  const abort = () => request.abort();
-  signal.addEventListener('abort', abort, { once: true });
-  const timer = window.setTimeout(abort, 10000);
-  try {
-    const response = await fetch(`/api/observability/${path}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: request.signal,
-    });
-    if (!response.ok) throw new Error(String(response.status));
-    return await response.json();
-  } finally {
-    window.clearTimeout(timer);
-    signal.removeEventListener('abort', abort);
+function Evidence({ id }: { id: string }) {
+  const [text, setText] = useState('');
+  const request = useRef<AbortController>();
+  useEffect(() => () => request.current?.abort(), []);
+  async function inspect() {
+    request.current?.abort();
+    const { signal } = request.current = new AbortController();
+    setText('正在读取现场…');
+    try {
+      const rows = await post<{ name: string }[]>('action', { action: { op: 'expand', id } }, signal);
+      if (signal.aborted) return;
+      if (!rows.length) { setText('暂无现场明细'); return; }
+      const preview = await post<{ evidence: { name: string }[]; truncated: boolean }>('action', {
+        action: { op: 'preview', id, selection: rows.slice(0, 128).map((_, i) => i) },
+      }, signal);
+      if (!signal.aborted) setText(preview.evidence.length ? preview.evidence.map(e => names[e.name] ?? e.name).join('、') +
+        (preview.truncated || rows.length > 128 ? '（部分记录）' : '') : '暂无现场明细');
+    } catch (e) {
+      if (!signal.aborted) setText(e instanceof Error && e.message === '403' ? '无权查看现场明细' : '现场明细暂不可用');
+    }
   }
+  return <><Button size="sm" onClick={inspect}>现场明细</Button>{text && <span role="status">{text}</span>}</>;
 }
 
 function Metrics({ data: { health, rows, resources, stats } }: { data: Overview }) {
@@ -66,32 +75,22 @@ export default function HealthPanel() {
   const [refresh, setRefresh] = useState(0);
   const action = useRef<AbortController>();
   useEffect(() => () => action.current?.abort(), []);
-  useEffect(() => {
-    let timer: number | undefined;
-    let request: AbortController | undefined;
-    function stop() {
-      window.clearTimeout(timer);
-      request?.abort();
-    }
-    async function poll() {
-      stop();
-      if (document.hidden) return;
-      request = new AbortController();
-      const { signal } = request;
-      await Promise.all([
-        post<Overview>('overview', {}, signal).then(result => {
-          if (!signal.aborted) { setData(result); setFailed(false); }
-        }, () => { if (!signal.aborted) setFailed(true); }),
-        post<{ rows: Incident[] }>('action', { action: { op: 'list' } }, signal).then(result => {
-          if (!signal.aborted) { setAlerts(result.rows); setListFailed(false); setActionFailed(false); }
-        }, () => { if (!signal.aborted) setListFailed(true); }),
-      ]);
-      if (!signal.aborted) timer = window.setTimeout(poll, 5000);
-    }
-    void poll();
-    document.addEventListener('visibilitychange', poll);
-    return () => { stop(); document.removeEventListener('visibilitychange', poll); };
-  }, [refresh]);
+  const history = useHistory(refresh);
+  const saving = (failed ? undefined : data?.persistence) ?? history.data?.persistence;
+  const incidents = new Map((listFailed ? [] : alerts ?? []).map(row => [row.id, row]));
+  for (const row of history.data?.alerts ?? []) {
+    if (!incidents.has(row.id) && row.recoveredAt == null) incidents.set(row.id, row);
+  }
+  usePoll(useCallback(async (signal: AbortSignal) => {
+    await Promise.all([
+      post<Overview>('overview', {}, signal).then(result => {
+        if (!signal.aborted) { setData(result); setFailed(false); }
+      }, () => { if (!signal.aborted) setFailed(true); }),
+      post<{ rows: Incident[] }>('action', { action: { op: 'list' } }, signal).then(result => {
+        if (!signal.aborted) { setAlerts(result.rows); setListFailed(false); setActionFailed(false); }
+      }, () => { if (!signal.aborted) setListFailed(true); }),
+    ]);
+  }, [refresh]));
 
   async function respond(id: string, op: 'ack' | 'mute') {
     if (action.current) return;
@@ -112,14 +111,18 @@ export default function HealthPanel() {
 
   return <section className="cz-health" aria-label="系统健康概览">
     {failed ? <p role="alert">健康数据加载失败，5 秒后重试。</p> : data ? <Metrics data={data} /> : <p role="status">正在加载健康数据…</p>}
+    <HistoryView history={history} names={names} />
+    {saving && <Saving value={saving} />}
     <h3>最近告警</h3>
     {actionFailed && <p role="alert">操作失败，请重试。</p>}
-    {listFailed ? <p role="alert">告警加载失败，5 秒后重试。</p> : !alerts ? <p role="status">正在加载告警…</p> :
-      !alerts.length ? <p>暂无告警</p> : alerts.map(row => {
+    {listFailed && <p role="alert">告警加载失败，5 秒后重试。</p>}
+    {!incidents.size && !listFailed && (!alerts ? <p role="status">正在加载告警…</p> : <p>暂无告警</p>)}
+    {[...incidents.values()].sort((a, b) => b.at - a.at).map(row => {
         const muted = (row.silentUntil ?? 0) > Date.now();
         const label = names[row.rule] ?? row.rule;
         return <div className="cz-health-row" key={row.id}>
           <strong>{label} · {levels.get(row.level) ?? row.level}</strong><span>{new Date(row.at).toLocaleString()}</span>
+          <Evidence id={row.id} />
           {row.recoveredAt != null ? <span>已恢复</span> : <>
             <Button size="sm" aria-label={`确认告警 ${row.id}`} disabled={busy || row.acknowledged} onClick={() => respond(row.id, 'ack')}>{row.acknowledged ? '已确认' : '确认'}</Button>
             <Button size="sm" aria-label={`静音一小时 ${row.id}`} disabled={busy || muted} onClick={() => respond(row.id, 'mute')}>{muted ? '已静音' : '静音一小时'}</Button>

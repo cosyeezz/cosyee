@@ -114,7 +114,18 @@ const overview: CapabilityOverview = {
 const metric = (service: string, name: string, p50: number) =>
   ({ metric: name, service, at: now, status: 'ok', n: 128, p50, p95: p50 * 3, p99: p50 * 5, error: 0.4 });
 const none = scene === 'empty';
+const historyCase = query.get('history');
+const storage = query.get('persistence');
+const reason = ['open', 'full', 'io', 'corrupt', 'newer', 'worker'].find(value => value === storage);
+const legacy = historyCase === 'missing' || historyCase === '404';
+const persistence = legacy ? undefined : {
+  state: reason ? 'degraded' : storage === 'off' ? 'off' : 'healthy', reason,
+  bytes: none || storage === 'off' ? 0 : 18 * 2 ** 20, limitBytes: 64 * 2 ** 20,
+  lastWriteAt: none || storage === 'off' || reason ? undefined : now - 3000,
+  windowMs: 11_000, lost: reason ? 4 : 0, recovered: reason === 'corrupt' || query.get('recovered') === '1',
+};
 const health = {
+  persistence,
   health: {
     status: none ? 'unknown' : 'partial',
     rows: none ? [] : [
@@ -127,10 +138,63 @@ const health = {
   resources: none ? undefined : { cores: { value: 16 }, memoryFree: { value: 9e9 }, memoryTotal: { value: 34e9 }, rss: { value: 4e8 } },
   stats: { dropped: 0, lost: 0, sourceLoss: none ? 0 : 3, deliveryLoss: 0 },
 };
+const restored = { recoveredAt: undefined, id: 'i3', rule: 'block', level: 'warning', at: now - 1_500_000, acknowledged: true, silentUntil: now + 1_800_000 };
 const incidents = none ? [] : [
-  { id: 'i1', rule: 'queue', level: 'warning', at: now - 120_000, acknowledged: false },
-  { id: 'i2', rule: 'disk', level: 'attention', at: now - 7_200_000, acknowledged: true, recoveredAt: now - 3_600_000 },
+  ...(legacy ? [] : [restored]),
+  { id: 'i1', rule: 'queue', level: 'warning', at: now - 1_200_000, acknowledged: false, silentUntil: 0 },
+  { id: 'i2', rule: 'disk', level: 'attention', at: now - 7_200_000, acknowledged: true, silentUntil: 0, recoveredAt: now - 3_600_000 },
 ];
+
+const ranges = new Map<string, [number, number]>([
+  ['hour', [60, 60_000]], ['day', [24, 3_600_000]], ['week', [168, 3_600_000]],
+  ['quarter', [90, 86_400_000]], ['year', [365, 86_400_000]],
+]);
+const metrics = none ? [] : [
+  { id: 'experience.gap', metric: 'gap', service: 'experience', name: '输出间隔', unit: 'ms' },
+  { id: 'runtime.stop', metric: 'runtime.stop', service: 'Runtime', name: '回合停止', unit: 'count' },
+];
+function healthHistory(body: Record<string, unknown>) {
+  const range = ranges.get(String(body.range));
+  const selected = metrics.find(item => item.id === body.metric);
+  const status = Number(historyCase);
+  if ([400, 403, 404, 503].includes(status) || !range || (body.metric !== undefined && !selected)) {
+    return Response.json({ error: { message: '历史查询失败' } }, { status: [403, 404, 503].includes(status) ? status : 400 });
+  }
+  if (historyCase === 'missing') return {};
+  const [length, widthMs] = range;
+  const from = now - length * widthMs;
+  const time = (index: number) => from + index * widthMs;
+  const runs = none ? [] : [
+    { startedAt: time(6), seenAt: time(10), endedAt: time(10), clean: true, current: false },
+    { startedAt: time(13), seenAt: now - 900_000, endedAt: now - 900_000, clean: false, current: false },
+    { startedAt: now - 600_000, seenAt: now, current: true },
+  ];
+  const slots = selected && Array.from({ length }, (_, i) => {
+    const start = time(i);
+    if (i < 3) return { start, state: 'unrecorded' };
+    if (i < 6) return { start, state: 'removed' };
+    if ((i >= 10 && i < 13) || (start >= now - 900_000 && start < now - 600_000)) return { start, state: 'stopped' };
+    if (i === 8 || i % 17 === 0) return { start, state: 'empty' };
+    const data = { start, state: 'data', n: 80 + i % 40 };
+    if (selected.unit === 'count') return data;
+    const p50 = 30 + i % 11 * 4;
+    return { ...data, p50, p95: p50 * 3, p99: p50 * 5, max: p50 * 7, error: i % 7 ? 0 : 100 / data.n };
+  });
+  return { from, to: now, widthMs, metrics, slots, runs, persistence,
+    stops: { clean: none ? 0 : 1, unclean: none ? 0 : 1, starts: runs.length },
+    alerts: incidents.filter(row => row.at >= from && !row.recoveredAt) };
+}
+
+function healthAction(action: { op: string; id?: string }) {
+  if (action.op === 'list') return { rows: incidents.filter(item => item !== restored) };
+  const row = incidents.find(item => item.id === action.id);
+  if (!row) return Response.json({}, { status: 400 });
+  if (action.op === 'expand') return [];
+  if (action.op === 'preview' || action.op === 'export') return { summary: row, evidence: [], truncated: true, collecting: false };
+  if (action.op === 'ack') row.acknowledged = true;
+  if (action.op === 'mute') row.silentUntil = Date.now() + 3_600_000;
+  return { ok: true };
+}
 
 const list = <T,>(items: T[]) => (none ? [] : items);
 function answer(path: string, body: Record<string, unknown>): unknown {
@@ -152,7 +216,8 @@ function answer(path: string, body: Record<string, unknown>): unknown {
   if (path === '/api/capabilities/view') return overview;
   if (path === '/api/decision-engine') return { revision: 'd1', endpoints: [], defaults: {}, status: {} };
   if (path === '/api/observability/overview') return health;
-  if (path === '/api/observability/action') return { rows: incidents };
+  if (path === '/api/observability/history') return healthHistory(body);
+  if (path === '/api/observability/action') return healthAction(body.action as { op: string; id?: string });
   return undefined;
 }
 
@@ -171,7 +236,7 @@ window.fetch = async (input, init) => {
     if (kind === 'error') return Response.json({ error: { code: 'INTERNAL', message: '服务暂不可用', retryable: true } }, { status: 503 });
   }
   if (scene === 'error') return Response.json({ error: { code: 'INTERNAL', message: '服务暂不可用', retryable: true } }, { status: 503 });
-  return Response.json(result);
+  return result instanceof Response ? result : Response.json(result);
 };
 
 const noop = () => {};

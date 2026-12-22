@@ -9,13 +9,21 @@ export interface Alert {
 }
 
 // One controller per trusted node/service/impact scope. Never infer health from silence.
-export function createAlerts(scope = 'local', notify?:(level:Level)=>void) {
+export function createAlerts(scope = 'local', notify?:(level:Level)=>void, restored?:{rows:readonly Alert[];seq:number}) {
   const rows: Alert[] = []
   const latest = new Map<Rule, Alert>()
   const healthy = new Map<Rule, { at: number; count: number }>()
   const notices: { id: string; at: number }[] = []
   const last = new Map<Rule, number>()
-  let seq = 0, merged = 0, evicted = 0
+  let seq = restored?.seq ?? 0, merged = 0, evicted = 0
+  for (const stored of restored?.rows ?? []) {
+    const row = { ...stored, fingerprint: JSON.stringify([scope, stored.rule]) }
+    // One active incident per rule: a later one supersedes an earlier one that never recovered.
+    const prior = latest.get(row.rule)
+    if (prior) prior.recoveredAt ??= row.at
+    rows.push(row)
+    latest.set(row.rule, row)
+  }
   function raise(rule: Rule, level: Level, at: number, value: number, baseline?: number, samples?: number) {
     healthy.delete(rule)
     const prior = latest.get(rule)

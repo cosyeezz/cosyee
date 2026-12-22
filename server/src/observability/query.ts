@@ -7,7 +7,7 @@ type Purpose = 'ack' | 'mute' | 'query' | 'expand' | 'export' | 'diagnose'
 export type Grant = Principal & { expiresAt: number; revoked: boolean; purposes: readonly Purpose[] }
 // 请求参数与当前告警对不上，区别于无权访问。
 export class InvalidRequest extends Error {}
-function summary(row: Alert, now: number) {
+export function summary(row: Alert, now: number) {
   const { id, rule, level, at, updated, value, baseline, samples, acknowledged, silentUntil, persistent, recoveredAt, previous } = row
   return { id, rule, level, at, updated, value, baseline, samples, acknowledged, silentUntil, persistent,
     recoveredAt, previous, expired: now >= at + retention, from: at - 180000, to: at + 120000 }

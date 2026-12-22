@@ -6,9 +6,11 @@ import { priority } from './aggregate.ts'
 import { retentionStats, type Query, type Retention, type RetentionOptions } from './retention.ts'
 
 import type { AnalysisRequest, AnalysisOptions } from './analysis.ts'
+import type { HistoryRequest, Persistence } from './history.ts'
 
 export type WorkerOptions=RetentionOptions & {
   analysis?:AnalysisOptions
+  history?:{file:string;started:number;diskBytes?:number}
   faults?:{delayMs?:number;crashes?:number}
 }
 export type PipelineOptions=WorkerOptions & {
@@ -20,7 +22,7 @@ export type PipelineOptions=WorkerOptions & {
   onNotice?:()=>void
   onBatch?:(records:readonly Observation[],sequence:number)=>void
 }
-type Page=Awaited<ReturnType<Retention['snapshot']>> & {result?:unknown;denied?:boolean;invalid?:boolean}
+type Page=Awaited<ReturnType<Retention['snapshot']>> & {result?:unknown;denied?:boolean;invalid?:boolean;persistence?:Persistence}
 type Entry={record:Observation;size:number;urgent:boolean}
 const bounded=(value:number|undefined,max:number)=>Number.isFinite(value)?Math.max(1,Math.min(max,Math.floor(value!))):max
 const empty=():Page=>({series:[],records:[],windows:[],nextCursor:null})
@@ -32,7 +34,7 @@ export function createPipeline(options:PipelineOptions={}){
   const rate=options.normalRate===undefined ? Infinity : bounded(options.normalRate,4096)
   const burst=Math.max(256,rate)
   let tokens=burst, sampledAt=performance.now()
-  const config:WorkerOptions={analysis:options.analysis,seriesLimit:bounded(options.seriesLimit,512),
+  const config:WorkerOptions={analysis:options.analysis,history:options.history,seriesLimit:bounded(options.seriesLimit,512),
     ringBytes:bounded(options.ringBytes??2*1024**2,8*1024**2),faults:options.faults}
   const adaptive=batchSize===128 && (options.adaptiveMemory??options.batchSize===undefined)
   const queue=new Array<Entry|undefined>(capacity),sent=new Map<number,Entry[]>()
@@ -64,7 +66,7 @@ export function createPipeline(options:PipelineOptions={}){
     if(totals.restarts>=3)state='open'
     else if(!closing){
       const delay=25*2**totals.restarts++
-      retry=setTimeout(()=>{retry=undefined;schedule()},delay)
+      retry=setTimeout(()=>{retry=undefined;launch();schedule()},delay)
     }
     query?.(empty());query=undefined;notify()
   }
@@ -105,6 +107,11 @@ export function createPipeline(options:PipelineOptions={}){
     })
     return w
   }
+  // Stored history records the run itself, so it cannot wait for the first sample.
+  function launch(){
+    if(config.history && state==='running' && !worker && !closing)try{start()}catch{fail()}
+  }
+  function beat(at:number){if(config.history)worker?.postMessage({op:'beat',at})}
   let coalesce:NodeJS.Timeout|undefined
   function schedule(immediate=false){
     if(scheduled||retry||!length||sent.size>=2)return
@@ -195,7 +202,7 @@ export function createPipeline(options:PipelineOptions={}){
     if(waits.size>=64 && !closing)return Promise.reject(Error('flush busy'))
     return new Promise(done=>waits.add({target:totals.accepted,done}))
   }
-  async function snapshot(q:Query & {analysis?:AnalysisRequest}={}){
+  async function snapshot(q:Query & {analysis?:AnalysisRequest;history?:HistoryRequest}={}){
     await flush()
     let page=empty()
     if(worker&&!closing){
@@ -223,5 +230,6 @@ export function createPipeline(options:PipelineOptions={}){
       state='closed'
     })()
   }
-  return {tryRecord,flush,snapshot,close,stats}
+  launch()
+  return {tryRecord,flush,snapshot,close,stats,beat}
 }

@@ -1,17 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { noop, type MetricsSink } from '../../../shared/src/observability/v1/index.ts';
 import type { Action } from './analysis.ts';
+import { isRange, type HistoryRequest } from './history.ts';
 
 export let observe: MetricsSink = noop;
 export type ObservabilityHost = Awaited<ReturnType<typeof openObservability>>;
 
-export async function openObservability() {
+// 不传监控库路径时只用内存。
+export async function openObservability(file?: string) {
   const { createObservability } = await import('./service.ts');
   if (observe !== noop) throw Error('observability already open');
   const scope = { account: 'local', node: 'local', session: 'local' };
   const principal = { ...scope, subject: randomUUID() };
   const app = createObservability({
-    scope, services: ['Runtime'], auto: true,
+    scope, services: ['Runtime'], auto: true, store: file ? { file } : undefined,
     resolve: subject => subject === principal.subject ? {
       ...principal, expiresAt: Date.now() + 30_000, revoked: false,
       purposes: ['query', 'expand', 'export', 'diagnose', 'ack', 'mute'],
@@ -20,7 +22,11 @@ export async function openObservability() {
   observe = app.sink;
   cancelRequest = beginCancel;
   // 每 30 秒一格，同一格只记一次。进程卡住时没有心跳，表现为覆盖率下降，不会误记为正常。
-  const beat = () => app.observe('Runtime', Date.now(), true);
+  const beat = () => {
+    const now = Date.now();
+    app.observe('Runtime', now, true);
+    app.beat(now);
+  };
   beat();
   const heartbeat = setInterval(beat, 10_000).unref();
   return {
@@ -29,6 +35,7 @@ export async function openObservability() {
       beat();
       return app.overview(principal, cursor);
     },
+    history: (request: HistoryRequest) => app.history(principal, request),
     action: (action: Action) => app.action(principal, action),
     async close() {
       clearInterval(heartbeat);
@@ -102,6 +109,13 @@ export function turnObserver() {
       start = undefined;
     },
   };
+}
+
+export function validHistory(value: unknown): value is HistoryRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { range, metric } = value as Record<string, unknown>;
+  return Object.keys(value).every(k => k === 'range' || k === 'metric') && isRange(range) &&
+    (metric === undefined || (typeof metric === 'string' && metric.length <= 64));
 }
 
 const incident = (id: unknown) => typeof id === 'string' && /^D[1-9]\d{0,15}$/.test(id);

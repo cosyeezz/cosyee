@@ -6,23 +6,28 @@ import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 
 const port=parentPort!
 import { createAnalysis } from './analysis.ts'
-import { InvalidRequest } from './query.ts'
+import { InvalidRequest, summary } from './query.ts'
+import { flushMs, openHistory, type HistoryRequest } from './history.ts'
 import type { AnalysisRequest } from './analysis.ts'
 const options:WorkerOptions=workerData
-const analysis=options.analysis && createAnalysis(options.analysis)
-const store=new Retention(options)
+const history=options.history && openHistory(options.history)
+const analysis=options.analysis && createAnalysis(options.analysis,history?.restore(Date.now()))
+const store=new Retention(options,history?.add)
 import { unpack, type Packed } from './transport.ts'
 let last=0, chain=Promise.resolve()
 const progress:Int32Array|undefined=workerData.progress
-type Request={op:'batch';seq:number;records:Observation[]}|{op:'batch';seq:number;packed:Packed}|{op:'query';query:Query & {analysis?:AnalysisRequest}}|{op:'close'}
+type Request={op:'batch';seq:number;records:Observation[]}|{op:'batch';seq:number;packed:Packed}|{op:'query';query:Query & {analysis?:AnalysisRequest;history?:HistoryRequest}}|{op:'beat';at:number}|{op:'close'}
 // The chain serializes handlers and postMessage clones before the next one runs.
 const marks=workerData.timing?new Float64Array(5):undefined
 async function handle(message:Request,received?:number){
   const timing=received!==undefined?marks:undefined
   if(timing){timing[0]=received!;timing[1]=performance.now()}
   if(message.op==='close'){
+    clearInterval(writer)
+    history?.close(Date.now(),analysis?.alerts())
     port.close();return
   }
+  if(message.op==='beat'){history?.beat(message.at);return}
   if(message.op==='query'){
     if(message.query.analysis){
       try {
@@ -32,7 +37,18 @@ async function handle(message:Request,received?:number){
       } catch(error) { port.postMessage({page:error instanceof InvalidRequest?{invalid:true}:{denied:true},stats:{...store.stats,futureRejected:analysis?.futureRejected??0}}) }
       return
     }
-    const page=store.snapshot(message.query)
+    if(message.query.history){
+      const {range,metric}=message.query.history,now=Date.now()
+      let result
+      // 库里个别行内容异常时只让这次查询失败，不牵连内存里的聚合。
+      try{
+        const view=history?.query(range,metric,now,analysis?.alerts())
+        result=view && {...view,alerts:view.alerts.map(row=>summary(row,now))}
+      }catch{/* 由调用方报告暂不可用 */}
+      port.postMessage({page:{result},stats:{...store.stats,futureRejected:analysis?.futureRejected??0}})
+      return
+    }
+    const page={...store.snapshot(message.query),persistence:history?.status()}
     port.postMessage({page,stats:{...store.stats,futureRejected:analysis?.futureRejected??0}});return
   }
   if(message.seq>last){
@@ -60,3 +76,4 @@ port.on('message',(message:Request)=>{
     port.postMessage({failed:true});port.close()
   })
 })
+const writer=history && setInterval(()=>{chain=chain.then(()=>history.flush(Date.now(),analysis?.alerts()))},flushMs).unref()

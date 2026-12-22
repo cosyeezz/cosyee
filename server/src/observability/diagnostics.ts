@@ -1,5 +1,6 @@
 import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 import { createAlerts, windowMs as W } from './alerts.ts'
+import type { Alert } from './alerts.ts'
 import { createEvidence, signals } from './evidence.ts'
 import type { Fact, Signal } from './evidence.ts'
 import { buildTrace } from './trace.ts'
@@ -27,12 +28,13 @@ function percentile(values: number[]) {
   return values.sort((a,b) => a-b)[Math.ceil(values.length * .95)-1]!
 }
 export interface Scope { account: string; node: string; session: string }
-interface Options { notify?:Parameters<typeof createAlerts>[1]; scope?: Scope; service?: string; enabled?: boolean; workload?: { size:string; concurrency:string; version:string } }
+interface Options { notify?:Parameters<typeof createAlerts>[1]; scope?: Scope; service?: string; enabled?: boolean; workload?: { size:string; concurrency:string; version:string }; restored?: { rows:readonly Alert[]; seq:number } }
 
 // Worker-side reducer: one trusted scope and one matched workload per instance.
 export function createDiagnostics(options: Options = {}) {
   const scope = Object.freeze({ ...(options.scope ?? { account:'local', node:'local', session:'local' }) })
-  const alerts = createAlerts(JSON.stringify([scope.account,scope.node,scope.session,options.service ?? 'local']),options.notify)
+  const alerts = createAlerts(JSON.stringify([scope.account,scope.node,scope.session,options.service ?? 'local']),options.notify,options.restored)
+  const restored = new Set(options.restored?.rows.map(x => x.id))
   const evidence = createEvidence()
   let last = -1, start = -1, rejected = 0, accepted = 0, group = '', regressions = 0, queues = 0
   let baseline: number | undefined, baseCount = 0, current: number | undefined, samples = 0
@@ -125,6 +127,10 @@ export function createDiagnostics(options: Options = {}) {
       evidence.freeze(alerts.raise('disk','urgent',at,win.disk,2))
     return true
   }
+  // Facts stay in memory, so an incident from an earlier run has none left to show.
+  function readEvidence(id: string, now: number) {
+    return restored.has(id) ? { truncated:true, collecting:false, rows:[] } : evidence.read(id,now)
+  }
   function tryRecord(r: Observation) {
     try { if (record(r)) { accepted++; return true } } catch { /* isolate malformed producers */ }
     rejected++; return false
@@ -134,7 +140,7 @@ export function createDiagnostics(options: Options = {}) {
     if (trend && advance(points[3]!.end)) evidence.freeze(alerts.raise('weekly','attention',last,points[3]!.p95,points[0]!.p95,points[3]!.samples))
     return trend
   }
-  return { scope, tryRecord, advance, weekly, ack:alerts.ack, mute:alerts.mute, readEvidence:evidence.read,
+  return { scope, tryRecord, advance, weekly, ack:alerts.ack, mute:alerts.mute, readEvidence,
     snapshot: () => ({ ...alerts.snapshot(), accepted, rejected, evictions, evidenceLosses:evidence.losses(),
       at:last, baseline:baseline ?? null, current:current ?? null, samples, baseCount }) }
 }

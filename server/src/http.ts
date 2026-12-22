@@ -1,5 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
-import { validAction, type ObservabilityHost } from './observability/host.js';
+import { validAction, validHistory, type ObservabilityHost } from './observability/host.js';
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
@@ -3306,15 +3306,17 @@ export function createHandler(deps: HttpDeps) {
       const host = deps.observability;
       if (method === 'GET' && p === '/api/observability/status') return sendJson(res, 200, { enabled: !!host });
       const overview = p === '/api/observability/overview';
+      const history = p === '/api/observability/history';
       const readOverview = overview && method === 'GET';
-      if (!host || (!readOverview && method !== 'POST') || (!overview && p !== '/api/observability/action')) throw new HttpError(404, '未找到');
+      if (!host || (!readOverview && method !== 'POST') || (!overview && !history && p !== '/api/observability/action')) throw new HttpError(404, '未找到');
       if (readOverview && (q.size > 1 || (q.size && !/^\d+$/.test(q.get('cursor') ?? '')))) throw new HttpError(400, '观测参数无效');
       const body = readOverview ? { cursor: Number(q.get('cursor') ?? 0) } : await readJson(req, 16384, true);
       if (overview ? Object.keys(body).some(k => k !== 'cursor') ||
         (body.cursor !== undefined && (!Number.isSafeInteger(body.cursor) || body.cursor < 0)) :
-        Object.keys(body).length !== 1 || !validAction(body.action)) throw new HttpError(400, '观测参数无效');
+        history ? !validHistory(body) : Object.keys(body).length !== 1 || !validAction(body.action)) throw new HttpError(400, '观测参数无效');
       try {
-        return sendJson(res, 200, await (overview ? host.overview(body.cursor) : host.action(body.action)));
+        return sendJson(res, 200, await (overview ? host.overview(body.cursor) :
+          validHistory(body) ? host.history(body) : host.action(body.action)));
       } catch (error) {
         if (error instanceof Error && error.message === 'denied') throw new HttpError(403, '无权访问');
         if (error instanceof Error && error.message === 'invalid request') throw new HttpError(400, '观测参数无效');

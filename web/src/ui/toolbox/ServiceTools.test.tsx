@@ -164,6 +164,7 @@ it('健康请求十秒超时后重试，告警级别中文化，刷新清除操�
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (hang) return new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(Error())));
     if (url.endsWith('/overview')) return Response.json({ health: { status: 'healthy', rows: [] }, rows: [], stats: {} });
+    if (url.endsWith('/history')) return new Response(null, { status: 404 });
     if (JSON.parse(String(init.body)).action.op !== 'list') return new Response(null, { status: 503 });
     return Response.json({ rows: ['attention', 'warning', 'severe', 'urgent', 'future'].map(level => ({ id: level, at: 1, rule: 'disk', level })) });
   });
@@ -174,7 +175,7 @@ it('健康请求十秒超时后重试，告警级别中文化，刷新清除操�
   hang = false;
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   for (const label of ['关注', '警告', '严重', '紧急', 'future']) expect(host.textContent).toContain(`磁盘空间 · ${label}`);
-  await act(async () => host.querySelector('button')!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="确认告警 attention"]')!.click());
   expect(host.textContent).toContain('操作失败');
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(host.textContent).not.toContain('操作失败');
@@ -191,6 +192,7 @@ it('健康概览失败后轮询恢复，可确认和静音，隐藏、卸载停�
       if (++polls === 1) return new Response(null, { status: 503 });
       return Response.json({ health: { status: 'healthy', rows: [] }, rows: [], stats: { dropped: 3 } });
     }
+    if (url.endsWith('/history')) return Response.json({});
     const { action } = JSON.parse(String(init.body));
     actions.push(action);
     return Response.json({ rows: [{ id: 'D1', at: 1, rule: 'disk', level: 'warning' }] });
@@ -201,7 +203,9 @@ it('健康概览失败后轮询恢复，可确认和静音，隐藏、卸载停�
   expect(host.textContent).toContain('服务状态 · 正常');
   expect(host.textContent).toContain('暂无指标样本');
   expect(host.textContent).toContain('丢弃 3');
-  for (const button of host.querySelectorAll('button')) await act(async () => button.click());
+  for (const label of ['确认告警 D1', '静音一小时 D1']) {
+    await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+  }
   expect(actions).toContainEqual({ op: 'list' });
   expect(actions).toContainEqual({ op: 'ack', id: 'D1' });
   expect(actions).toContainEqual({ op: 'mute', id: 'D1', period: 'hour' });

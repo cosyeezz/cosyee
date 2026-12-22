@@ -60,6 +60,12 @@ const displayed = new Map([
   ['runtime.terminated',['runtime.terminated','Runtime','回合结束','count']],
   ['usage.missingPrice',['usage.missingPrice','Usage','缺少定价','count']]
 ])
+export function describe(id:string) {
+  const fields=displayed.get(id)
+  if (!fields) return
+  const [metric,service,name,unit='ms']=fields
+  return {metric,service,...(name ? {name} : {}),unit}
+}
 type Summary = {name:string; at:number; count:number; failed:number; p50:number; p95:number; p99:number}
 // Project only aggregate values for the isolated UI. No identifiers or user-provided labels.
 export function healthRows(series:readonly Summary[], now:number) {

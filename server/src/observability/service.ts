@@ -1,11 +1,12 @@
 import { createPipeline } from './pipeline.ts'
 import { storageSource } from './storage.ts'
 import type { StorageBuffer } from './storage.ts'
-import { createHealth, healthRows } from './health.ts'
+import { createHealth, describe, healthRows } from './health.ts'
 import { sampleLocal } from './resources.ts'
 import { Scheduler } from './collectors.ts'
 import { InvalidRequest, type Grant, type Principal } from './query.ts'
 import type { Action, AnalysisOptions } from './analysis.ts'
+import type { History, HistoryRequest, Persistence } from './history.ts'
 import type { MetricsSink } from '../../../shared/src/observability/v1/index.ts'
 
 type Options = AnalysisOptions & {
@@ -15,6 +16,7 @@ type Options = AnalysisOptions & {
   enabled?:boolean
   auto?:boolean
   onNotice?:()=>void
+  store?:{file:string;diskBytes?:number}
 }
 
 // One node instance bound to a trusted visibility boundary. Never instantiate per Session.
@@ -28,7 +30,7 @@ export function createObservability(options:Options) {
     scheduler.boost('system',Date.now(),'alert')
     // Invalidation only. Fetch the alert itself through the authorized query.
     options.onNotice?.()
-  },coalesceMs:750,analysis:{scope,workload:options.workload}})
+  },coalesceMs:750,history:options.store && {...options.store,started:Date.now()},analysis:{scope,workload:options.workload}})
   let stopped=false, sourceLoss=0, deliveryLoss=0, denied=0
   let local:ReturnType<typeof sampleLocal>|undefined, sampledAt=0
   const sink:MetricsSink={tryRecord(record){
@@ -89,11 +91,28 @@ export function createObservability(options:Options) {
     authorize(ctx)
     const now=Date.now()
     return {health:health.read(now), rows:healthRows(page.series,now),next:page.nextCursor,
-      resources:local && now-sampledAt<=15000?structuredClone(local):undefined,sampledAt,stats:stats()}
+      resources:local && now-sampledAt<=15000?structuredClone(local):undefined,sampledAt,stats:stats(),persistence:persistence(page.persistence)}
+  }
+  // 只在工作线程没有答复时补状态：线程已停或未接监控库。
+  function persistence(reported?:Persistence):Persistence{
+    return reported??{state:options.store?'degraded':'off',reason:options.store?'worker':undefined,bytes:0,limitBytes:0,windowMs:0,lost:0}
+  }
+  async function history(ctx:Principal,{range,metric}:HistoryRequest){
+    authorize(ctx)
+    if(metric!==undefined && !describe(metric))throw Error('invalid request')
+    const page=await snapshot({history:{range,metric}})
+    authorize(ctx)
+    const result=page.result as ReturnType<History['query']>|undefined
+    if(!result)throw Error('unavailable')
+    const {names,slots,...rest}=result
+    const count=metric!==undefined && describe(metric)!.unit==='count'
+    return {...rest,
+      metrics:names.flatMap(id=>{const shown=describe(id);return shown?[{id,...shown}]:[]}),
+      slots:count?slots?.map(({start,state,n})=>({start,state,n})):slots}
   }
   function stats(){return {...pipe.stats(),sourceLoss,deliveryLoss,denied,collectorErrors:scheduler.failed}}
   async function close(){
     stopped=true;clearInterval(timer);unsubscribe?.();scheduler.stop();await pipe.close()
   }
-  return {sink,action,overview,stats,close,tick,observe:health.observe,boost:scheduler.boost.bind(scheduler)}
+  return {sink,action,overview,history,stats,close,tick,observe:health.observe,beat:pipe.beat,boost:scheduler.boost.bind(scheduler)}
 }

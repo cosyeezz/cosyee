@@ -2998,7 +2998,7 @@ async function assembleServer(
 
   onStartupFailure(stop);
   if (features.observability.active) {
-    try { observability = await openObservability(); }
+    try { observability = await openObservability(path.join(dataHome(), 'observability', 'observability.db')); }
     catch { features.observability.active = false; console.warn('[observability] 本地观测初始化失败'); }
   }
   if (placement && dual) {
