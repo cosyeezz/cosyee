@@ -14,8 +14,8 @@ import { CodexPool } from '../delegate/codexAppServer.js';
 import { AcpPool } from '../delegate/acp.js';
 import * as proxy from '../proxy/runtime.js';
 
-const { spawn, kill } = vi.hoisted(() => ({
-  spawn: vi.fn(), kill: vi.fn(),
+const { spawn, kill, capabilities } = vi.hoisted(() => ({
+  spawn: vi.fn(), kill: vi.fn(), capabilities: vi.fn(),
 }));
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(), spawn,
@@ -25,6 +25,9 @@ vi.mock('../claude/bin.js', async original => ({
 }));
 vi.mock('../childRegistry.js', async original => ({
   ...await original<typeof import('../childRegistry.js')>(), recordChild: vi.fn(),
+}));
+vi.mock('../accounts/pi-status.js', async original => ({
+  ...await original<typeof import('../accounts/pi-status.js')>(), ensurePiCustomCapabilities: capabilities,
 }));
 
 class Child extends EventEmitter {
@@ -189,6 +192,26 @@ it('Pi 等待代理就绪时关停，迟到结果不启动进程', async () => {
   const loaded = expect(engine.loadSession()).rejects.toThrow('Pi 已关闭');
   try {
     await vi.waitFor(() => expect(wait).toHaveBeenCalled());
+    engine.shutdown();
+    engine.killSync();
+    expect(onExit).not.toHaveBeenCalled();
+  } finally {
+    done();
+    await loaded;
+    await tick();
+  }
+  expect(spawn).not.toHaveBeenCalled();
+  expect(onExit).toHaveBeenCalledTimes(1);
+});
+
+it('Pi 等待能力目录时关停，迟到结果不启动进程', async () => {
+  let done!: () => void;
+  capabilities.mockReturnValueOnce(new Promise<void>(resolve => { done = resolve; }));
+  const engine = pi();
+  engine.start();
+  const loaded = expect(engine.loadSession()).rejects.toThrow('Pi 已关闭');
+  try {
+    await vi.waitFor(() => expect(capabilities).toHaveBeenCalled());
     engine.shutdown();
     engine.killSync();
     expect(onExit).not.toHaveBeenCalled();

@@ -331,3 +331,169 @@ it('原版 fake-pi 的计划模式、提问和计划审批经同一私有管道�
   await vi.waitFor(() => expect(f.events.filter(e => e.kind === 'request.closed')).toHaveLength(2), { interval: 5 });
   expect(f.events).toContainEqual(expect.objectContaining({ kind: 'settings', data: { permissionMode: 'auto' } }));
 });
+
+it('Pi 模型档位动态读取并合并账号自定义能力；非推理模型无强度选项', async () => {
+  await setCapabilities({
+    one: { levels: ['high', 'off', 'ultra'], defaultEffort: 'high', effortDescriptions: { high: '高' } },
+    two: { levels: ['low', 'max'], defaultEffort: 'max' },
+  });
+  const spec = await f.spec();
+  const models = await driver.models(spec.account);
+  const one = models.find(m => m.id === 'test/one')!;
+  expect(one).toMatchObject({
+    efforts: ['high', 'none'], defaultEffort: 'high',
+    effortDescriptions: { high: '高' }, unsupportedEfforts: ['ultra'],
+  });
+  const two = models.find(m => m.id === 'test/two')!;
+  expect(two).toMatchObject({ efforts: ['low'], unsupportedEfforts: ['max'] });
+  expect(two.defaultEffort).toBeUndefined();
+  expect(models.find(m => m.id === 'test/plain')!.efforts).toEqual([]);
+});
+
+it('Pi 驱动在没有能力快照时从 models.json 推导旧账号能力', async () => {
+  await writeFile(path.join(f.home, 'models.json'), JSON.stringify({
+    providers: {
+      'cosyee-custom': {
+        baseUrl: 'https://example.test/v1',
+        models: [{
+          id: 'one', reasoning: true,
+          thinkingLevelMap: { off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null },
+        }],
+      },
+    },
+  }));
+  const models = await driver.models((await f.spec()).account);
+  expect(models.find(m => m.id === 'test/one')).toMatchObject({ efforts: ['none', 'low', 'high'] });
+});
+
+it('Pi 配置切模型/设档回读并上报；不支持报错；刷新后重读能力；恢复时校验', async () => {
+  await setCapabilities({
+    one: { levels: ['high', 'off'] },
+    two: { levels: ['high'] },
+  });
+  const spec = await f.spec();
+  const s = await driver.start(spec, emit);
+  settingsClear();
+  const first = await s.configure({ effort: 'low' });
+  expect(first.effort?.error?.code).toBe('UNSUPPORTED');
+  expect(f.events.filter(e => e.kind === 'settings').some(e => (e.data as any).effort === 'low')).toBe(false);
+
+  // 刷新能力后，已有会话下一次配置重读，不再沿用旧的能力缓存
+  await setCapabilities({
+    one: { levels: ['low', 'high'] },
+    two: { levels: ['high'] },
+  });
+  settingsClear();
+  const next = await s.configure({ model: 'test/two', effort: 'high' });
+  expect(next.model?.error).toBeUndefined();
+  expect(next.effort).toMatchObject({ effective: 'now', actual: 'high' });
+  expect(f.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject({ model: 'test/two', effort: 'high' });
+  const traceRows = await trace();
+  const types = traceRows.map(c => c.type);
+  expect(types).toContain('set_model');
+  expect(types).toContain('set_thinking_level');
+  expect(types.slice(types.lastIndexOf('set_thinking_level') + 1)).toContain('get_state');
+  const bad = await s.configure({ effort: 'max' });
+  expect(bad.effort?.error?.code).toBe('UNSUPPORTED');
+  await s.close();
+
+  const badRestore = { ...(await f.spec()), model: 'test/one', effort: 'xhigh' };
+  await expect(driver.start(badRestore, emit)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  const goodRestore = { ...(await f.spec()), model: 'test/two', effort: 'high' };
+  const restored = await driver.start(goodRestore, emit);
+  expect(f.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject({ model: 'test/two', effort: 'high' });
+  await restored.close();
+
+  const plainSpec = { ...(await f.spec()), model: 'test/plain' };
+  const plain = await driver.start(plainSpec, emit);
+  const plainResult = await plain.configure({ effort: 'low' });
+  expect(plainResult.effort?.error?.code).toBe('UNSUPPORTED');
+  settingsClear();
+  const noneResult = await plain.configure({ effort: 'none' });
+  expect(noneResult.effort).toMatchObject({ effective: 'now', actual: 'none' });
+  expect(f.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject({ model: 'test/plain', effort: 'none' });
+  await plain.close();
+});
+
+it('Pi 回读发现设置未生效时报错，不假成功', async () => {
+  const spec = await f.spec();
+  spec.account.env = { ...spec.account.env, FAKE_PI_IGNORE_LEVEL: '1' };
+  const s = await driver.start(spec, emit);
+  const result = await s.configure({ effort: 'high' });
+  expect(result.effort?.error?.code).toBe('UNSUPPORTED');
+  expect(f.events.filter(e => e.kind === 'settings').some(e => (e.data as any).effort === 'high')).toBe(false);
+  await s.close();
+});
+
+async function writeDriverCustomModel(thinkingLevelMap: Record<string, string | null>) {
+  await writeFile(path.join(f.home, 'models.json'), JSON.stringify({
+    providers: {
+      'cosyee-custom': {
+        name: 'custom', api: 'openai-completions', baseUrl: 'https://example.test/v1',
+        models: [{ id: 'm1', name: 'M1', reasoning: true, contextWindow: 10000, input: ['text'], thinkingLevelMap }],
+      },
+    },
+  }));
+}
+
+it('空闲配置发现 models.json 新增档位时安全重载并实际可用，不重启进程', async () => {
+  await writeDriverCustomModel({ off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null });
+  const spec = { ...(await f.spec()), model: 'cosyee-custom/m1', effort: 'low' };
+  const s = await driver.start(spec, emit);
+  expect(f.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject({
+    model: 'cosyee-custom/m1', effort: 'low',
+  });
+  const childCount = children.length;
+
+  await writeDriverCustomModel({
+    off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, turbo: 'turbo',
+  });
+  const before = (await trace()).length;
+  const result = await s.configure({ effort: 'turbo' as any });
+  expect(result.effort).toMatchObject({ effective: 'now', actual: 'turbo' });
+  expect(f.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject({
+    model: 'cosyee-custom/m1', effort: 'turbo',
+  });
+  expect(children.length).toBe(childCount);
+  const commands = (await trace()).slice(before).map(c => c.type === 'prompt' ? `prompt:${c.message}` : c.type);
+  expect(commands).toEqual(expect.arrayContaining([
+    'get_commands', 'prompt:/cosyee-reload-models', 'set_model', 'get_state',
+  ]));
+  await s.close();
+});
+
+it('无法安全重载模型时明确提示需要重新打开会话', async () => {
+  await writeDriverCustomModel({ off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null });
+  const spec = { ...(await f.spec()), model: 'cosyee-custom/m1', effort: 'low' };
+  spec.account.env = { ...spec.account.env, FAKE_PI_NO_RELOAD_COMMAND: '1' };
+  const s = await driver.start(spec, emit);
+  await writeDriverCustomModel({
+    off: 'off', minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null, turbo: 'turbo',
+  });
+  const result = await s.configure({ effort: 'turbo' as any });
+  expect(result.effort?.error).toMatchObject({ code: 'UNSUPPORTED' });
+  expect(result.effort?.error?.message).toContain('重新打开会话');
+  await s.close();
+});
+
+function settingsClear() {
+  for (let i = f.events.length - 1; i >= 0; i--) {
+    if (f.events[i]!.kind === 'settings') f.events.splice(i, 1);
+  }
+}
+
+async function setCapabilities(caps: Record<string, {
+  levels: string[];
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+}>) {
+  const models = Object.keys(caps).map(id => ({ id, name: id, reasoning: true, contextWindow: 10000 }));
+  await writeFile(path.join(f.home, 'models.json'), JSON.stringify({
+    providers: {
+      'cosyee-custom': { name: 'custom', api: 'openai-completions', baseUrl: 'https://example.test/v1', models },
+    },
+  }));
+  await writeFile(path.join(f.home, 'pi-capabilities.json'), JSON.stringify({
+    version: 1, baseUrl: 'https://example.test/v1', models: caps,
+  }));
+}
