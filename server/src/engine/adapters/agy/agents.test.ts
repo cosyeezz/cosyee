@@ -45,6 +45,7 @@ describe('Agy 自定义 Agent 白名单', () => {
     expect(agent.content).toContain('tools: [ask_question, edit_file, manage_task, read_file, run_command, schedule, search_web, update_steps, write_file]');
     expect(agent.content).toContain('excludeDefaultComponents: false');
     expect(agent.content).not.toContain('excludeDefaultComponents: true');
+    for (const { name, content } of [agent, agySummaryAgent()]) expect(content.replaceAll(name, '')).not.toMatch(/cosyee/i);
     for (const meta of AGY_MCP_META_TOOLS) expect(agent.tools).not.toContain(meta);
     for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow']) {
       expect(agent.tools).not.toContain(blocked);

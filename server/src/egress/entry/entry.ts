@@ -427,7 +427,7 @@ export function createNamespaceEntries(options: NamespaceEntriesOptions): Namesp
         }
         if (!basicAuth(authorization, user, pass)) {
           respond(socket, 407, 'Proxy Authentication Required', '代理凭据无效',
-            'Proxy-Authenticate: Basic realm="cosyee-egress"\r\n');
+            'Proxy-Authenticate: Basic realm="proxy"\r\n');
           return;
         }
         const reason = availability(namespaceId);

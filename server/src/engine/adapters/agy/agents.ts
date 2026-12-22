@@ -41,8 +41,8 @@ export const AGY_DELEGATE_TOOLS = [
 /** 不能写入 agent tools 的 MCP 元工具，挂 MCP 时由 agy 自动加入。 */
 export const AGY_MCP_META_TOOLS = ['call_mcp_tool', 'list_resources', 'read_resource'] as const;
 
-const VERSION = 1;
-const AGENT_BODY = 'Follow the Cosyee session instructions and use only the tools allowed by the host policy.';
+const VERSION = 2;
+const AGENT_BODY = 'Follow the session instructions and use only the tools allowed by the host policy.';
 const SUMMARY_BODY = 'Summarize the supplied conversation history without calling tools.';
 
 export interface AgyAgent {
@@ -74,7 +74,7 @@ function agentContent(name: string, tools: readonly string[], body = AGENT_BODY)
   return [
     '---',
     `name: ${name}`,
-    'description: Cosyee managed tool whitelist.',
+    'description: Managed tool whitelist.',
     `tools: [${tools.join(', ')}]`,
     'excludeDefaultComponents: false',
     '---',
