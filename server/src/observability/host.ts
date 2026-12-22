@@ -19,11 +19,19 @@ export async function openObservability() {
   });
   observe = app.sink;
   cancelRequest = beginCancel;
+  // 每 30 秒一格，同一格只记一次。进程卡住时没有心跳，表现为覆盖率下降，不会误记为正常。
+  const beat = () => app.observe('Runtime', Date.now(), true);
+  beat();
+  const heartbeat = setInterval(beat, 10_000).unref();
   return {
     sink: app.sink,
-    overview: (cursor?: number) => app.overview(principal, cursor),
+    overview: (cursor?: number) => {
+      beat();
+      return app.overview(principal, cursor);
+    },
     action: (action: Action) => app.action(principal, action),
     async close() {
+      clearInterval(heartbeat);
       if (observe === app.sink) {
         observe = noop;
         cancelRequest = undefined;

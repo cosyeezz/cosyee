@@ -158,3 +158,18 @@ it('首个输出每轮只记一次，结束区分成功、中断和异常；正�
     expect(state.workers.at(-1)!.threadId).toBeGreaterThan(0);
   } finally { await host.close(); }
 });
+
+it('宿主按时上报心跳，服务状态与可用率有真实样本', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'], now: 1_800_000_000_000 });
+  const host = await openObservability();
+  try {
+    expect((await host.overview()).health).toMatchObject({ status: 'healthy', rows: [{ service: 'Runtime', samples: 1 }] });
+    vi.advanceTimersByTime(60_000);
+    expect((await host.overview()).health).toMatchObject({
+      status: 'healthy', rows: [{ samples: 3 }], availability: { value: 1 }, coverage: { value: 1 },
+    });
+  } finally {
+    await host.close();
+    vi.useRealTimers();
+  }
+});
