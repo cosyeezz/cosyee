@@ -52,3 +52,34 @@ it('下载中取消清理临时文件，不自动重试', async () => {
   expect(await readdir(join(dir, spec.sha256))).toEqual([]);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it('下载停滞时重试一次后失败，慢速但持续的下载不受限，并报告进度', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const dir = await disk();
+    const hang = vi.fn((_url: string, { signal }: { signal: AbortSignal }) =>
+      new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))));
+    vi.stubGlobal('fetch', hang);
+    const failed = expect(ensureAsset(dir, spec)).rejects.toThrow('下载失败');
+    for (const n of [1, 2]) {
+      await vi.waitFor(() => expect(hang).toHaveBeenCalledTimes(n), { interval: 0 });
+      await vi.advanceTimersByTimeAsync(45_000);
+    }
+    await failed;
+    expect(await readdir(join(dir, spec.sha256))).toEqual([]);
+
+    const slow = vi.fn(async () => reply(new ReadableStream({ async pull(stream) {
+      for (const char of content) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        stream.enqueue(Buffer.from(char));
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      stream.close();
+    } }, { highWaterMark: 0 })));
+    vi.stubGlobal('fetch', slow);
+    const progress: number[] = [];
+    await ensureAsset(dir, spec, undefined, undefined, ratio => progress.push(ratio));
+    expect(slow).toHaveBeenCalledTimes(1);
+    expect(progress).toEqual([.14, .28, .42, .57, .71, .85, 1]);
+  } finally { vi.useRealTimers(); }
+});

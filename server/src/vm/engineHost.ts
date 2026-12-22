@@ -16,5 +16,5 @@ export function locateEngineHost(moduleUrl: string = import.meta.url): string {
   for (const dir of candidates) {
     if (existsSync(path.join(dir, 'host.mjs'))) return dir;
   }
-  throw fault('ENGINE_UNAVAILABLE', '找不到引擎宿主产物：' + candidates.join(' 或 '));
+  throw fault('ENGINE_UNAVAILABLE', `找不到引擎宿主产物，源码运行请先执行 npm run build:engine-host：${candidates.join(' 或 ')}`);
 }

@@ -9,6 +9,7 @@ import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
 import { StateStore } from '../../workspaces.js';
+import { fault } from '../contract.js';
 import { SessionEngines } from '../sessionEngines.js';
 import { Store } from '../runtime/store.js';
 import { ApplicationQueue } from './applicationQueue.js';
@@ -262,6 +263,9 @@ it('ends only the matching handoff on asynchronous send failure, including cance
       expect(manager['activeHandoffs'].has(id)).toBe(false);
     }
     expect(endWrapUp).toHaveBeenCalledTimes(2);
+    const emit = vi.spyOn(manager as never, 'emit');
+    onSendFailed('current', fault('EGRESS_BLOCKED', '请先为账号绑定网络出口'));
+    expect(emit).toHaveBeenCalledWith(id, { t: 'error', message: '请先为账号绑定网络出口' });
   } finally {
     manager['runners'].delete(id);
     await manager.shutdown();

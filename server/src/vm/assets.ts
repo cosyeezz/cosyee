@@ -22,7 +22,10 @@ export const assets = {
   },
 };
 
-export async function ensureAsset(disk: string, spec: typeof assets.node, override?: string, signal?: AbortSignal) {
+const STALL_MS = 45_000;
+
+export async function ensureAsset(disk: string, spec: typeof assets.node, override?: string, signal?: AbortSignal,
+  onProgress?: (ratio: number) => void) {
   const dir = join(disk, spec.sha256);
   const target = join(dir, 'asset');
   const invalid = () => fault('ENGINE_UNAVAILABLE', `${spec.label} 安装包校验失败`);
@@ -39,24 +42,30 @@ export async function ensureAsset(disk: string, spec: typeof assets.node, overri
   await mkdir(dir, { recursive: true });
   for (let attempt = 0; ; attempt++) {
     const tmp = join(dir, randomUUID() + '.part');
+    // 只限制停滞时间：慢速网络可以下完，连不上或中途断流会及时失败。
+    const stall = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
     try {
       // 服务端的全局 dispatcher 负责分流；等待代理就绪，不另开直连。
       await waitProxyReady({ signal });
-      const timeout = AbortSignal.timeout(900_000);
-      const active = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      timer = setTimeout(() => stall.abort(), STALL_MS);
+      const active = signal ? AbortSignal.any([signal, stall.signal]) : stall.signal;
       const response = await fetch(spec.url, { signal: active });
       if (!response.ok || !response.body || !response.url.startsWith('https://')) {
         await response.body?.cancel();
         throw new Error(`HTTP ${response.status}`);
       }
       const hash = createHash('sha256');
-      let bytes = 0;
+      let bytes = 0, percent = 0;
       const body = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream, { signal: active });
       await pipeline(body, async function* (source) {
         for await (const chunk of source) {
           bytes += chunk.length;
           if (bytes > spec.size) throw invalid();
+          timer?.refresh();
           hash.update(chunk);
+          const next = Math.floor(bytes / spec.size * 100);
+          if (next > percent) onProgress?.((percent = next) / 100);
           yield chunk;
         }
       }, createWriteStream(tmp, { flags: 'wx' }), { signal: active });
@@ -69,6 +78,7 @@ export async function ensureAsset(disk: string, spec: typeof assets.node, overri
       if (['ENOSPC', 'EACCES', 'EPERM', 'ENGINE_UNAVAILABLE'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
       if (attempt) throw fault('ENGINE_UNAVAILABLE', `${spec.label} 下载失败，请检查网络和代理后重试`);
     } finally {
+      clearTimeout(timer);
       await rm(tmp, { force: true });
     }
   }

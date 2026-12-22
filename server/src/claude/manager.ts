@@ -1,4 +1,5 @@
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
+import { EngineFault } from '../engine/contract.js';
 import { isV2, type DualApplication } from '../engine/host/application.js';
 import { isDeepStrictEqual } from 'node:util';
 import { ApplicationPriority } from '../engine/host/applicationPriority.js';
@@ -4956,7 +4957,8 @@ export class Manager {
         if (this.shuttingDown) return;
         const cancelled = error && typeof error === 'object' && 'code' in error && error.code === 'CANCELLED';
         const uncertain = this.dual!.queue.blocked(id);
-        const reason = uncertain ? '投递结果尚未确认，已保留队列并暂停自动重发' : '引擎未能完成发送，请检查会话状态';
+        const reason = uncertain ? '投递结果尚未确认，已保留队列并暂停自动重发'
+          : error instanceof EngineFault ? error.message : '引擎未能完成发送，请检查会话状态';
         const active = this.activeHandoffs.get(id);
         if (active?.writerMessageId === messageId && active.writer === this.runners.get(id)) {
           this.failHandoff(id, active, cancelled && !uncertain ? '交接整理已取消' : reason);

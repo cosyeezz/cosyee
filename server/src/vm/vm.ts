@@ -124,10 +124,15 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
     if (current.state === 'unsupported') throw fault('UNSUPPORTED', current.reason!);
     const step = (state: 'installing' | 'starting', progress: number, reason: string) =>
       publish({ kind: 'wsl2', state, progress, reason });
+    // 下载占总进度中从 start 起的 span 一段。
+    function download(spec: typeof assets.node, start: number, span: number, override?: string) {
+      const show = (ratio: number) => step('installing', start + span * ratio, `${spec.label} 下载中`);
+      show(0);
+      return ensureAsset(disk, spec, override, signal, show);
+    }
     async function binary(key: 'node' | 'mihomo', progress: number) {
       const spec = assets[key];
-      step('installing', progress, `${spec.label} 下载中`);
-      const path = await ensureAsset(disk, spec, key === 'node' ? options.node : undefined, signal);
+      const path = await download(spec, progress, .05, key === 'node' ? options.node : undefined);
       const data = await readFile(path, { signal });
       if (createHash('sha256').update(data).digest('hex') !== spec.sha256) throw failure(`${spec.label} 安装包校验失败`);
       step('installing', key === 'node' ? .8 : .95, '初始化中');
@@ -147,8 +152,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
           if (e.code !== 'ENOENT') throw e;
         })) throw failure('发现未注册的虚拟磁盘，请先核实归属、备份并移走 ext4.vhdx 后重试');
         if (prior === null) await writeFile(marker, name, { flag: 'wx' });
-        step('installing', 0, 'Ubuntu 下载中');
-        const rootfs = await ensureAsset(disk, assets.rootfs, options.rootfs, signal);
+        const rootfs = await download(assets.rootfs, 0, .25, options.rootfs);
         step('installing', .25, '导入中');
         const image = join(disk, `import-${randomUUID()}.tar`);
         try {
