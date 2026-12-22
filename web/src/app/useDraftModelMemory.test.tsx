@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
-import { act, useState } from 'react';
+import { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountEntry, ApiModelMap, CliModel, ModelListItem, SessionConfig } from '@cosyee/shared';
 import {
@@ -293,6 +293,29 @@ describe('useDraftModelMemory', () => {
   const codexBase: Props = {
     draftId: 'd1', engine: 'codex', account: 'acc', memory: {}, list: null, map: null, loading: true, epoch: 0,
   };
+
+  it('同一轮里靠前的 effect 已选中会话：不再按草稿改写它的配置', () => {
+    const saved: SessionConfig = { engine: 'codex', model: 'astra', effort: 'high' };
+    const selected = { current: false };
+    let current: SessionConfig | null = null;
+    function Probe({ ready }: { ready: boolean }) {
+      const [config, setConfig] = useState<SessionConfig>({ model: 'opus', effort: 'high' });
+      const [draftId, setDraftId] = useState<string | null>('unsaved');
+      current = config;
+      useEffect(() => {
+        if (!ready) return;
+        selected.current = true;
+        setDraftId(null);
+        setConfig(saved);
+      }, [ready]);
+      useDraftModelMemory({ ...codexBase, draftId, memory: ready ? {} : undefined, loading: false, setConfig, superseded: () => !!draftId && selected.current });
+      return null;
+    }
+    root = createRoot(document.createElement('div'));
+    act(() => root!.render(<Probe ready={false} />));
+    act(() => root!.render(<Probe ready />));
+    expect(current).toEqual(saved);
+  });
 
   it('Codex 草稿：加载中不覆盖当前设置；列表到达后无记忆取第一项 + default', () => {
     const h = mount({ engine: 'codex', model: 'old', effort: 'high' }, codexBase);

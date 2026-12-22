@@ -548,6 +548,12 @@ export function MainApp() {
   const [sel, setSel] = useState<{ id: string; cwd: string; fresh: boolean } | null>(null);
   const selRef = useRef(sel);
   selRef.current = sel;
+  /**
+   * 已调用 selectSession、新的 sel 还没提交。启动时在 effect 里选中会话，同一轮靠后的 effect 和
+   * 账号快照触发的同步渲染看到的仍是旧 sel，不能据此改写配置。
+   */
+  const selecting = useRef(false);
+  useLayoutEffect(() => { selecting.current = false; }, [sel]);
   const accountIdentity = boot ? `${boot.homeDir}\u0000${authCycle}\u0000${authLost ? 'denied' : 'ok'}` : undefined;
   const accountSnapshot = useAppAccountSnapshot(authLost ? undefined : boot?.homeDir, authCycle);
   useEffect(() => {
@@ -1702,6 +1708,7 @@ export function MainApp() {
     // 阶段对话里切到别的会话（侧栏 / 会话坞等）：退出阶段视图，之后就是普通地打开那个会话
     setStageView((cur) => (!cur || cur.sessionId === id ? cur : null));
     setSel({ id, cwd: dir, fresh: false });
+    selecting.current = true;
     setOpenSub(null);
     // 每个会话各自的配置：本页记着的 > 服务端记下的（刷新页面后也在）> 会话记录里最后用的模型 + 全局默认
     setConfig(configs.current.get(id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
@@ -2640,6 +2647,7 @@ export function MainApp() {
     epoch: draftEpoch,
     fallback: boot?.defaults ?? null,
     setConfig,
+    superseded: () => selecting.current,
   });
   const { waiting: sendWaiting, wait: sendWhenReady, cancel: cancelWaitingSend } = useSendWhenReady({
     target: JSON.stringify([sel?.id, engine, modelAccount, modelKey]),
@@ -3002,13 +3010,18 @@ export function MainApp() {
         return false;
       }
     }
+    // 计划、意图的反馈不带模型，不受影响
+    if (sel && !draftId && !config.model && !reviewPlanId && !intentId) {
+      flash('会话的模型还没恢复，请选择模型后再发送');
+      return false;
+    }
     if (activeSessionId && current && (current.accountMissing || (current.account && sessionAccounts && !modelAccount))) {
       acctUi.openDialog(current, null);
       return false;
     }
     return true;
   }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
-    quotes.length, rememberedModel, sendWhenReady]);
+    quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId]);
   const toolDraft = useToolDraft(
     {
       subagents,

@@ -208,9 +208,11 @@ export interface DraftModelMemoryArgs {
   /** 全局 defaults：当前模型不在该账号可选模型里时优先回落到它 */
   fallback?: SessionConfig | null;
   setConfig: Dispatch<SetStateAction<SessionConfig>>;
+  /** 已选中别的会话但还没渲染到（启动时自动打开）：本次渲染的 draftId 已过时，不能再写配置 */
+  superseded?: () => boolean;
 }
 
-export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, loading = false, epoch, fallback, setConfig }: DraftModelMemoryArgs): void {
+export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, loading = false, epoch, fallback, setConfig, superseded }: DraftModelMemoryArgs): void {
   const applied = useRef<string | null>(null);
   // 切号等待新列表时配置会先清空（防提交旧账号模型）；记住切换前仍有效的选择，列表到达且该账号无记忆时恢复
   const pending = useRef<{ engine: DraftEngineId; model: string; effort: string } | null>(null);
@@ -220,7 +222,7 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
       pending.current = null;
       return;
     }
-    if (!memory) return;
+    if (!memory || superseded?.()) return;
     const key = [epoch, draftId, engine, account].join(':');
     if (engine !== 'claude') {
       const first = list?.[0];
@@ -296,5 +298,7 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
       // 同一账号：可选模型列表后到时再兜底一次（不覆盖用户刚选的合法模型）
       setConfig((c) => fitConfigToModels(c, src, fallback, engine));
     }
+    // superseded 每次渲染都是新函数，只在 effect 执行时读，不作为触发条件
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, draftId, account, memory, list, map, loading, epoch, fallback, setConfig]);
 }

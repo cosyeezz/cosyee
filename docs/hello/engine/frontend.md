@@ -45,6 +45,7 @@ paths:
 
 - Codex / Pi 新草稿第一次回车不发送 → 列表在这时才开始加载，加载完没有续发 → `useSendWhenReady` 在 `useDraftModelMemory` 选好模型后自动补发。
 - 等待发送时改了字，提示已取消却仍发出 → 只清 state，模型刚就绪时旧 effect 会先于重新渲染执行 → 取消时同步把这次等待记为已处理（`useSendWhenReady` 的 `handled`）。
+- 首次打开自动进入会话后显示「选择模型」、回车报「model 不合法」且文字丢失 → 启动 effect 里 `selectSession` 恢复了配置，新的 `sel` 提交前 `useDraftModelMemory` 仍按未选会话清空模型（同一轮靠后的 effect，或账号快照触发的同步渲染）→ `selecting` 标记到 `sel` 提交才清除，草稿记忆经 `superseded` 判断后跳过；只写 `selRef` 不够，同步渲染会把它重置；已有会话模型为空时 `beforeSend` 拦下并保留文字（服务端拒绝时输入框已清空，不会恢复）。
 - 模型名 g、p 下半截被切掉 → 按钮行高为 1，文字又设了溢出隐藏 → 文字单独设行高（ModelMenu.css）。
 - Codex 强度自动修正在提交失败后反复提交 → 退回旧值又触发修正 → 同一会话、模型、强度组合只试一次（MainApp.tsx 的 `fittedRef`）。
 
