@@ -152,3 +152,35 @@ for (const parent of engines) {
     } finally { f.off(); }
   });
 }
+
+for (const parent of engines) {
+  it.each(['interrupted', 'completed', 'withdrawn', 'failed', 'unknown'] as const)(
+    parent + ' keeps stop evidence separate from the local stop state: %s', async outcome => {
+      const f = await setup(parent, parent === 'pi' ? 'codex' : 'pi');
+      const jobs = f.init.delegateJobs!;
+      let started!: () => void;
+      const active = new Promise<void>(resolve => { started = resolve; });
+      let report: BackendRunOptions['onStopEvidence'];
+      f.run.mockImplementationOnce(async ({ signal, onStopEvidence }) => {
+        report = onStopEvidence;
+        started();
+        await once(signal, 'abort', { signal: AbortSignal.timeout(3000) });
+        report?.('pending');
+        report?.(outcome);
+        throw Error('child stopped');
+      });
+      try {
+        const done = f.send().catch(() => undefined);
+        await active;
+        const [job] = jobs.list();
+        report?.('completed');
+        expect(jobs.list()[0].stopEvidence).toBeUndefined();
+        expect(jobs.stopByToolUse(job.toolUseId)).toBe(true);
+        await done;
+        await vi.waitFor(() => expect(jobs.list()[0]).toMatchObject({ state: 'stopped', stopEvidence: outcome }));
+        report?.('pending');
+        expect(jobs.list()[0].stopEvidence).toBe(outcome);
+        expect(f.run).toHaveBeenCalledTimes(1);
+      } finally { f.off(); }
+    });
+}

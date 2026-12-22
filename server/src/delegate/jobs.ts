@@ -811,6 +811,7 @@ interface StaleInfo {
 
 /** 一次运行（一代）：start 到 endGen / stopJob 之间。续跑会开新的一代，旧的一代的残余回调靠它识别并忽略 */
 interface Gen {
+  stopEvidence?: DelegateJobInfo['stopEvidence'];
   /** 本次新委派指定的账号。自动恢复时保留，主动续聊分配新 Gen 时清除。 */
   requestedAccountId?: string;
   done: Promise<Outcome>;
@@ -1135,6 +1136,7 @@ export class DelegateJobs {
 
   list(): DelegateJobInfo[] {
     return this.jobs.map((j) => ({
+      ...(j.state === 'stopped' && j.gen.stopEvidence && { stopEvidence: j.gen.stopEvidence }),
       toolUseId: j.toolUseId,
       conversationId: j.conversationId,
       description: j.description,
@@ -3493,6 +3495,12 @@ export class DelegateJobs {
             ...(job.conversationId ? { taskId: job.conversationId } : {}),
             ...(isAttach ? { attach: true } : {}),
             signal: ctl.signal,
+            onStopEvidence: value => {
+              if (job.gen !== gen || job.cur !== ctl || !ctl.signal.aborted || job.state !== 'stopped') return;
+              if (gen.stopEvidence && gen.stopEvidence !== 'pending') return;
+              gen.stopEvidence = value;
+              this.changed();
+            },
             onPid: (pid) => {
               if (job.gen === gen && Number.isInteger(pid) && pid > 0) {
                 gen.activePid = pid;
