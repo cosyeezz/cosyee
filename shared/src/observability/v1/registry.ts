@@ -21,7 +21,7 @@ export type Registration = Readonly<{
   version: 1; name: string; owner: string; kind: Observation['kind']; source: string
   unit: 'ms' | 'count' | 'state' | 'reference' | 'percent'; labels: Domains
   aggregation: 'counter' | 'gauge' | 'histogram' | 'index'; windowMs: number
-  sampleRate: number; ttlSeconds: number; permission: 'local-summary' | 'scoped-detail'
+  permission: 'local-summary' | 'scoped-detail'
   recovery: 'drop-and-count'; coverage: 'emitted' | 'simulation'
 }>
 const entries: Record<string, Registration> = Object.create(null)
@@ -31,8 +31,7 @@ function register(name: string, kind: Observation['kind'], aggregation: Registra
   entries[name] = Object.freeze({ version: 1, name, owner, kind, source: owner,
     unit: name === 'resource.diskFreePercent' ? 'percent' : kind === 'event' ? 'state' : kind === 'log' ? 'reference' : aggregation === 'histogram' ? 'ms' : 'count',
     labels: storage || kind === 'log' ? none : dimensions, aggregation,
-    windowMs: kind === 'metric' ? 10000 : 0, sampleRate: kind === 'span' ? 0.01 : 1,
-    ttlSeconds: (kind === 'event' ? 90 : kind === 'metric' ? 1 : 3) * 86400,
+    windowMs: kind === 'metric' ? 10000 : 0,
     permission: kind === 'metric' ? 'local-summary' : 'scoped-detail', recovery: 'drop-and-count',
     coverage: storage ? 'emitted' : 'simulation' })
 }

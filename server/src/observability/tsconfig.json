@@ -1,1 +1,0 @@
-{"extends":"../../tsconfig.json","include":["./*.ts","../../../shared/src/observability/v1/**/*.ts","../../../web/src/ui/observability/experience.ts"]}
