@@ -51,7 +51,8 @@ export async function ensureAsset(disk: string, spec: typeof assets.node, overri
       }
       const hash = createHash('sha256');
       let bytes = 0;
-      await pipeline(Readable.fromWeb(response.body, { signal: active }), async function* (source) {
+      const body = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream, { signal: active });
+      await pipeline(body, async function* (source) {
         for await (const chunk of source) {
           bytes += chunk.length;
           if (bytes > spec.size) throw invalid();
