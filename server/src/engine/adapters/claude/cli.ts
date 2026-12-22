@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ControlTracker } from '../../../claude/control.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
+import { delegateLaunch } from './delegate.js';
 import { policy, promptText, type Json } from './resources.js';
 
 // 旧 claude/bin 同时导入了代理和进程管理模块，驱动只保留定位顺序。
@@ -33,7 +34,6 @@ export function environment(account: DriverAccount) {
 }
 
 /** 只给本机启动器的归属信息，不进入命令行、进程环境或协议。 */
-import { delegateLaunch } from './delegate.js';
 export const claudeLaunch = Symbol('claudeLaunch');
 export function execute(ctx: DriverContext, args: string[], cwd: string, account?: DriverAccount, sessionId?: string) {
   try {

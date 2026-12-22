@@ -46,7 +46,8 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       const disk = await scanSkills(request, roots, json, changes);
       return resolveSkills(disk, { seen: [] }, undefined, request);
     };
-    const external = (json: Awaited<ReturnType<typeof readJson>>) => worker && r.type === 'claude' ? Promise.resolve([]) : externalServers(
+    const external = (json: Awaited<ReturnType<typeof readJson>>) => worker && r.type === 'claude'
+      ? Promise.resolve({ servers: new Map(), specs: [], disabled: new Set<string>() }) : externalServers(
       request, json, local.policy.mcp ?? {}, {}, changes);
     return { local, tools, bridge, cosyeeTools, removed, account, discover, external };
   }
