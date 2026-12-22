@@ -138,7 +138,8 @@ it('binds a Pi chat to its selected account and rechecks the directory without c
   const cwd = mkdtempSync(join(tmpdir(),'cosyee-pi-work-'));
   const dir = mkdtempSync(join(tmpdir(),'cosyee-pi-account-'));
   let home = dir;
-  const adopt = vi.fn(async (sessionId:string) => sessionId === 'pi-old' ? {native:{kind:'file',id:'old.jsonl'},cwd,accountId:'worker',kind:'chat'} : null);
+  const adopt = vi.fn(async (sessionId:string) => sessionId.startsWith('pi-old')
+    ? {native:{kind:'file',id:'old.jsonl'},cwd,accountId:'worker',kind:sessionId === 'pi-old-task' ? 'delegate' : 'chat'} : null);
   const ref = {type:'pi',machine:'local',accountId:'worker'};
   const accountFor = vi.fn();
   const piAdapter = { type:'pi',label:'Pi',icon:'',history:'native',capabilities:[],
@@ -171,6 +172,10 @@ it('binds a Pi chat to its selected account and rechecks the directory without c
     writeFileSync(file,'{"type":"session"}\n');
     const restored = await runtime.open(legacy);
     expect(runtime.nativeId(restored.sessionId)).toBe('old.jsonl');
+    // 认领的委派无人值守，聊天仍可提问。
+    expect(runtime.store.get('pi-old')?.unattended).toBeFalsy();
+    await runtime.registry.session('pi-old-task');
+    expect(runtime.store.get('pi-old-task')).toMatchObject({kind:'delegate',unattended:true});
     await runtime.release('pi-old',restored);
     writeFileSync(file,'');
     expect(runtime.nativeId('pi-old')).toBeUndefined();
