@@ -21,6 +21,8 @@ import { native, piToolShape } from './tools.js';
 
 const rawModels = new WeakMap<object, Json[]>();
 const modelRevisions = new WeakMap<object, string>();
+/** 压缩由运行时统一计时，这里只兜底，不能更早放弃 */
+const COMPACT_WAIT_MS = 600_000;
 
 function parseModels(models: Json[], provider?: string, capabilities?: PiCapabilityMap,
   current?: { model: string; levels: readonly string[] } | null): EngineModel[] {
@@ -449,10 +451,10 @@ class PiSession extends Session {
     let timer: NodeJS.Timeout | undefined;
     const done = new Promise<EngineCompaction | undefined>(resolve => {
       this.compactResult = { operationId, resolve };
-      timer = setTimeout(() => resolve(undefined), 120_000);
+      timer = setTimeout(() => resolve(undefined), COMPACT_WAIT_MS);
     });
     try {
-      const response = this.rpc.request('compact', { customInstructions: focus }, 120_000);
+      const response = this.rpc.request('compact', { customInstructions: focus }, COMPACT_WAIT_MS);
       sent = true;
       await response;
       const data = await done;

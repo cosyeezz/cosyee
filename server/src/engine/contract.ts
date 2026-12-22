@@ -22,6 +22,7 @@ import type {
   EgressInfo,
   EngineAccountInfo,
   EngineContent,
+  EngineBackgroundTask,
   EngineContextUsage,
   EngineDescriptor,
   EngineError,
@@ -240,6 +241,8 @@ export interface NativeHistory {
   toolDetail(native: NativeSessionRef, cwd: string, toolUseId: string): Promise<unknown | null>;
   subagent?(native: NativeSessionRef, cwd: string, toolUseId: string, q: HistoryQuery): Promise<HistoryPage>;
   remove(native: NativeSessionRef, cwd: string): Promise<void>;
+  /** since（毫秒时间戳）之后原生记录里是否有压缩完成的证据；用于超时重试和重启恢复。读不出来时抛错，不当作没压完 */
+  compactedAfter?(native: NativeSessionRef, cwd: string, since: number): Promise<boolean>;
 }
 
 /**
@@ -443,6 +446,8 @@ export interface DriverSession {
   compact?(o: DriverCompactOptions): Promise<void>;
   plan?(on: boolean): Promise<void>;
   stopBackground?(taskId: string): Promise<boolean>;
+  /** 现查后台任务，用于压缩后重新注入；没有实现时用 background 事件的最新列表 */
+  background?(): Promise<EngineBackgroundTask[]>;
   /** 等进程真正退出才 resolve：同一原生会话同一时刻只能有一个写入者 */
   close(o?: { drain?: boolean }): Promise<void>;
 }
@@ -476,8 +481,25 @@ export interface CosyeeToolResult {
   isError?: boolean;
 }
 
+/** 引擎工具执行完、结果交给模型之前的内容 */
+export interface EngineToolOutput {
+  sessionId: string;
+  turnId?: string;
+  toolUseId?: string;
+  /** 来自子代理；能区分时给出它的编号 */
+  subagent?: boolean | string;
+  toolName: string;
+  content: CosyeeToolResult['content'];
+  isError?: boolean;
+  exitCode?: number;
+  /** 引擎已经存了全文的文件；有值时不重复截短 */
+  storedPath?: string;
+}
+
 export interface HostServices {
   callTool(call: CosyeeToolCall, o?: { signal?: AbortSignal }): Promise<CosyeeToolResult>;
+  /** 截短过大的工具结果并保存全文；null 表示保持原样。出错或超时也返回 null，不影响工具结果 */
+  toolResult?(output: EngineToolOutput, o?: { signal?: AbortSignal }): Promise<Pick<CosyeeToolResult, 'content'> | null>;
   /** Skill 脚本访问 Cosyee 接口用的地址和会话令牌，在本位置可直接访问 */
   api(sessionId: string): Promise<{ url: string; token: string }>;
   /**

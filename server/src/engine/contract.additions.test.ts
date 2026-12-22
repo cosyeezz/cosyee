@@ -102,7 +102,7 @@ describe('契约只增类型', () => {
     expectTypeOf<NonNullable<EngineCompaction['stage']>>()
       .toEqualTypeOf<Exclude<CompressionProgress['phase'], 'done' | 'failed'>>();
     expectTypeOf<EngineCompaction['stage']>()
-      .toEqualTypeOf<'waiting' | 'check' | 'compact' | 'restore' | undefined>();
+      .toEqualTypeOf<'waiting' | 'check' | 'compact' | 'restore' | 'inject' | undefined>();
     expectTypeOf<EngineCompaction['phase']>().toEqualTypeOf<'running' | 'done' | 'failed'>();
     expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff'>>();
     expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<QueuedMessageState>();

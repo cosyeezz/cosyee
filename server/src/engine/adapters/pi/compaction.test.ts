@@ -78,7 +78,7 @@ it.each(['rpc', 'end', 'auto', 'reject', 'aborted'] as const)('Pi %s 失败后�
     c.reply(request);
     if (mode === 'aborted') c.send({ ...end, aborted: true });
   }
-  await vi.advanceTimersByTimeAsync(120_001);
+  await vi.advanceTimersByTimeAsync(600_001);
   expect(await first).toBe(mode === 'reject' ? 'ENGINE_UNAVAILABLE' : 'TIMEOUT');
   expect(compactions().filter(e => e.data.trigger === 'manual' && e.data.phase === 'done')).toEqual([]);
   if (mode === 'aborted') expect(compactions().at(-1)).toMatchObject({ operationId: 'old', data: { phase: 'failed' } });

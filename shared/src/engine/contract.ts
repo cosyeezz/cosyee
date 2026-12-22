@@ -441,6 +441,12 @@ export interface EngineBackgroundTask {
   state: 'running' | 'done' | 'failed' | 'stopped';
   /** 当前回合在等它的结果 */
   awaited?: boolean;
+  /** 后台命令的原始命令行 */
+  command?: string;
+  /** 输出文件的绝对路径；引擎没有提供时不填 */
+  outputPath?: string;
+  startedAt?: number;
+  endedAt?: number;
 }
 
 export interface EngineContextUsage {
@@ -449,6 +455,8 @@ export interface EngineContextUsage {
   percent: number | null;
   estimated: boolean;
   asOf: number;
+  /** 引擎自身的自动压缩线（已用 token 数）；引擎没有上报或不会自动压缩时不填 */
+  compactAt?: number | null;
   /** 引擎能给出明细时附上现有上下文面板的数据 */
   detail?: ContextUsage;
 }
@@ -507,11 +515,13 @@ export interface EngineCompaction {
   phase: 'running' | 'done' | 'failed';
   trigger: 'manual' | 'auto';
   /** 压缩来源；对齐旧 CompressionProgress.origin */
-  origin?: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native';
+  origin?: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native' | 'quota';
   /** 开始时间（毫秒时间戳）；对齐旧 CompressionProgress.startedAt */
   startedAt?: number;
   /** 细阶段，只在 phase === 'running' 时有意义；对齐旧 CompressionProgress.phase 中更细的阶段 */
-  stage?: 'waiting' | 'check' | 'compact' | 'restore';
+  stage?: 'waiting' | 'check' | 'compact' | 'restore' | 'inject';
+  /** 第几次尝试压缩，从 1 开始 */
+  attempt?: number;
   beforeTokens?: number | null;
   afterTokens?: number | null;
   error?: EngineError;

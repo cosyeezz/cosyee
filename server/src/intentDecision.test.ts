@@ -823,11 +823,13 @@ describe('HTTP REST 与 WS prompt.reply / prompt.hold', () => {
       const delRes = await fetch(`${base}/api/sessions/${SID}/decisions/1`, { method: 'DELETE' });
       expect(delRes.status).toBe(404);
 
-      // 3b. 纪要归档接口：没有归档时为空；整理后可按版本读取，非法 sessionId 拒绝
+      // 3b. 纪要归档接口：没有归档时为空；旧版归档可按版本读取，整理不产生新归档，非法 sessionId 拒绝
       const arch0 = await (await fetch(`${base}/api/sessions/${SID}/decisions/archive`)).json();
       expect(arch0).toEqual({ archivedCount: 0, versions: [] });
       const store = (srv.manager as any).decisionStore as DecisionStore;
-      expect(store.append(SID, '- 旧 1\n- 旧 2\n- 旧 3', 1000).ok).toBe(true);
+      fs.mkdirSync(path.dirname(store.archivePath(SID)), { recursive: true });
+      fs.writeFileSync(store.archivePath(SID), '## 第 1 版 · 1970-01-01T00:00:02.000Z · 3 → 2\n- 旧 1\n- 旧 2\n- 旧 3\n');
+      expect(store.append(SID, '- 旧 1\n- 旧 2', 1000).ok).toBe(true);
       expect(store.replaceAll(SID, '- 旧 1\n- 新 2', 2000).ok).toBe(true);
       const arch = await (await fetch(`${base}/api/sessions/${SID}/decisions/archive`)).json();
       expect(arch).toEqual({
