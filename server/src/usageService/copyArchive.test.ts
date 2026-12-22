@@ -143,13 +143,14 @@ it('95 天明细都保留，查询仅看 90 天，汇总、热明细和位置均
 
 it('并发轮次合并，stop 等待本轮后不再调度',async()=>{
  await seed(row('stop',now-day))
- const gate=Promise.withResolvers<void>(),original=hot.read.bind(hot)
- vi.spyOn(hot,'read').mockImplementationOnce(async(...a)=>{await gate.promise;return original(...a)})
+ let release!:()=>void
+ const gate=new Promise<void>(resolve=>{release=resolve}),original=hot.read.bind(hot)
+ vi.spyOn(hot,'read').mockImplementationOnce(async(...a)=>{await gate;return original(...a)})
  const start=copier.start(),running=copier.run()
  let done=false
  const stop=copier.stop().then(()=>{done=true})
  await Promise.resolve();expect(done).toBe(false)
- gate.resolve();await start;await stop
+ release();await start;await stop
  expect(await running).toBe(1)
  expect(await copier.run()).toBe(0)
  expect(copier.stats().copied).toBe(1)
