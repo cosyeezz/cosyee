@@ -144,7 +144,7 @@ for (const parent of engines) for (const child of engines) {
           return fn();
         }, 20000);
         ws({ t: 'send', cwd, id: randomUUID(), text: 'ACCEPT:' + tag, isNew, account: isNew ? account : undefined,
-          config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: parent === 'pi' ? null : 'low', permissionMode: 'auto' } });
+          config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: parent === 'pi' ? 'none' : 'low', permissionMode: 'auto' } });
         expected.push(`${parent}:${tag}`);
         if (tag === 'dispatch') expected.push(`${child}:child`, `${parent}:dispatch:result`);
         if (tag === 'hold-main') {
