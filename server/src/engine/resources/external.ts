@@ -47,10 +47,12 @@ export function validateMcp(policy?: Mcp) {
 export async function externalServers(
   r: ResourceRequest, json: Json, policy: Mcp, env: NodeJS.ProcessEnv, watch: ResourceWatch,
   pathEnv: NodeJS.ProcessEnv = process.env,
+  source: 'application' | 'legacy' = 'application',
 ) {
   const servers = new Map<string, { source: Source; spec: McpServerSpec }>();
   const disabled = new Set<string>();
-  if (!r.ephemeral) {
+  // Codex 沿用自己的 CLI 配置，不把 Claude 的私有服务带到另一引擎。
+  if (!r.ephemeral && (source === 'legacy' || r.type === 'claude')) {
     const key = pathKey(r.cwd);
     const project = object(Object.entries(object(json.projects)).find(([dir]) => pathKey(dir) === key)?.[1]);
     for (const list of [project.disabledMcpServers, project.disabledMcpjsonServers]) {
@@ -68,7 +70,10 @@ export async function externalServers(
     if (r.cwd) {
       const file = path.join(r.cwd, '.mcp.json');
       watch.track(file, r.cwd);
-      merge((await readJson(file)).mcpServers, 'project');
+      // strict-mcp-config 不再弹原生信任框，项目文件必须有本账号的显式授权。
+      const approved = new Set(Array.isArray(project.enabledMcpjsonServers) ? project.enabledMcpjsonServers : []);
+      const projectServers = object((await readJson(file)).mcpServers);
+      merge(Object.fromEntries(Object.entries(projectServers).filter(([key]) => source === 'legacy' || approved.has(key))), 'project');
     }
     merge(project.mcpServers, 'project');
   }

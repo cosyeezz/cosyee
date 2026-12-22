@@ -7,6 +7,10 @@ paths:
   - server/src/engine/pi/ext/cosyee-pi.mjs
   - server/src/capabilities/
   - server/src/decisionEngine/
+  - server/src/engine/host/appTools.ts
+  - server/src/engine/host/appToolsDelegate.ts
+  - server/src/engine/host/appResources.ts
+  - server/src/delegate/phase3-tools.ts
   - server/src/engine/tools/
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
@@ -58,6 +62,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。旧 resources/index.ts 独立保留原资源行为。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。
 
 - 能力目录先授权再发现，点名只认可信本机用户当轮输入。关键词生成与决策分别授权，关键词运行器缺账号类型、代次或当前性证明时禁止发送元数据。本批仅提供底层服务，旧入口尚未切换。外部技能由能力服务从用户和项目的 .agents/skills 读取，原生目录仅供主动扫描与同步。
 

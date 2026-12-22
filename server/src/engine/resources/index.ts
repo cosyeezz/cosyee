@@ -182,7 +182,7 @@ export class EngineResourceResolver implements ResourceResolver {
     const policy = await this.effective(r);
     const json = await this.account(r, this.roots(r).file);
     const pathEnv = this.options.pathEnv ?? process.env;
-    const external = await externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes, pathEnv);
+    const external = await externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes, pathEnv, 'legacy');
     const ids = this.bridge(r, policy).filter(t => toolAllowed(policy.tools, bridgeId(t.name), t.category))
       .map(t => bridgeId(t.name));
     return mcpInventory(external, ids, seen);
@@ -196,7 +196,7 @@ export class EngineResourceResolver implements ResourceResolver {
     const settings = noSkills(r) ? {} : this.options.skillSettings?.() ?? {};
     const [entries, external, base] = await Promise.all([
       noSkills(r) ? [] : this.discover(r, roots, json, policy.defaults, settings),
-      externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes, this.options.pathEnv ?? process.env),
+      externalServers(r, json, policy.mcp, this.options.env ?? {}, this.changes, this.options.pathEnv ?? process.env, 'legacy'),
       this.options.basePrompt?.(r),
     ]);
     const skills: ResolvedSkill[] = [];
