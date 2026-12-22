@@ -199,7 +199,7 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
 
 it('preserves the Claude source model and mode on a local history fork before the first context request', async () => {
   const { manager, dual, dir, options } = fixture(true);
-  const branch = '01927cde-3664-7061-89a3-d59b49518604';
+  const branch = '01900000-0000-7000-8000-000000000001';
   const selected = { model: 'haiku', effort: 'low', permissionMode: 'plan' };
   const runner = { sessionId: id, engine: 'claude', accountId: 'dev', alive: true, config: selected, cwd: dir, whenClosed: vi.fn() };
   vi.spyOn(manager['sessions'], 'fork').mockResolvedValue({ sessionId: branch });
