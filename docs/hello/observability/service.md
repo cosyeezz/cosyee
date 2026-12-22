@@ -7,7 +7,9 @@ paths:
 
 # 本地观测与隔离健康中心
 
-入口 service.ts 的 createObservability 只交付给可信宿主，业务只收 sink，默认缺省注入共享 noop。装配前按权限边界选择数据来源。禁止每会话启动 Worker。模式、计时、单消费者和接入示例见 docs/observability/interface-v1.md。独立面板 index.html 可读取已授权的 overview.rows。服务与主界面、生产鉴权和外发均未接线。
+入口 service.ts 的 createObservability 只交付给可信宿主，业务只收 sink，默认缺省注入共享 noop。装配前按权限边界选择数据来源。禁止每会话启动 Worker。模式、计时、单消费者和接入示例见 docs/observability/interface-v1.md。独立面板 index.html 可读取已授权的 overview.rows。服务端由 server.ts 在启动回滚已指向 stop 后调用 host.ts 的 openObservability；COSYEE_OBSERVABILITY 去空格、不分大小写，仅 1/true/on 开启，StartOptions.observability 优先。性能未达标，默认关闭；冷启动大量灌入可能拒收。单实例、自动采集、纯内存，关闭时等待退出，重启不恢复。固定 local 边界，启动随机主体，逐请求短授权，不采集业务标识、路径和正文，不外发。
+
+GET /api/observability/status 与 POST overview、action 只允许界面会话，不接受代理令牌。关闭时 status 为 false，其余 404。overview.rows 仅含 healthRows 白名单投影（如订阅快照耗时 switch 和委派排队 queue），不是全部事件清单；未探测的可用性保持未知。首输出从 runner running 到首个主线程内容块或 assistant；推送计到 WS 写回调，不代表客户端收到。缺价按旧账本汇总查询每次至多报一次，不等于缺价请求数。
 
 测试须用固定副本的 run.cjs。guard 为已有隔离守卫，protect 为观测附加限制。Worker 只准聚合入口及冻结存储入口。业务只传结构化元数据。详细证据仅在 action 中按用途鉴权。过载时核对 dropped、overflow、futureRejected 与 detailOmitted，百分位不可平均。
 

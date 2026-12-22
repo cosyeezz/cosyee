@@ -32,6 +32,10 @@ export async function openObservability() {
 type SpanName = 'session.create' | 'session.switch' | 'delegate.queue' | 'delegate.execute' |
   'tool.execute' | 'skill.load' | 'context.compress' | 'usage.persist' | 'push.queue';
 
+export function missingPrice() {
+  if (observe !== noop) observe.tryRecord({ kind: 'event', name: 'usage.missingPrice', at: Date.now(), status: 'missing' });
+}
+
 export function beginSpan(name: SpanName) {
   if (observe === noop) return;
   const sink = observe, start = performance.now();
@@ -82,7 +86,7 @@ export function validAction(value: unknown): value is Action {
     case 'preview': case 'export': case 'diagnose':
       return (op === 'diagnose' ? only('id', 'selection', 'confirmed') && confirmed === true : only('id', 'selection')) &&
         (selection === undefined || (Array.isArray(selection) && selection.length <= 128 &&
-          selection.every(n => Number.isSafeInteger(n) && n >= 0)));
+          selection.every(n => Number.isSafeInteger(n) && n >= 0 && n < 128)));
     default: return false;
   }
 }

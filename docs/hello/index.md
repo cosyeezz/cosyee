@@ -18,6 +18,7 @@
 - toolkit：测试地址
 - vault：隐私、加密存储、身份绑定、整库灾备
 - proxy：代理、分流规则集、阻断、直连列表、泄露监控、泄露提醒、建立中直连、Node、委派直连、域名分流、已处理事件、CLI 回收、就绪闸门、网关自愈、自动任务延后、proxy.state、内核冷启动等待、CodeBuddy native、Edge 语音、Google 探测、重编译、浏览器语言
+- observability：本地观测、健康中心
 - storage：异步存储、冷批写与批查、分区、归档
 - scheduler：定时任务
 - tabs：Chrome 扩展、标签归档、书签整理

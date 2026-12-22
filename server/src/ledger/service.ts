@@ -1,4 +1,5 @@
 // 订阅用量账本：对外服务入口（串联 SQLite 存储 + 窗口计算）。
+import { missingPrice } from '../observability/host.js';
 import {
   costTotal,
   requestCost,
@@ -367,6 +368,7 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
         accounts: Map<string, AccountBuild>;
       };
       const backendMap = new Map<LedgerBackend, BackendBuild>();
+      let reportedMissingPrice = false;
 
       for (const r of requests) {
         if (r.at < sinceAt || r.at >= untilAt) continue;
@@ -378,6 +380,11 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
         // 积分另在 credits 里累计。额度窗口（windows.ts）仍按实际计费口径，积分请求不折美元。
         const cost = unfinalized ? null : calcRequestCost(prices, r) ?? (reqCredits > 0 ? 0 : null);
 
+        // 一次汇总只报一次，未定稿估算不是缺价。
+        if (!reportedMissingPrice && cost === null && !unfinalized) {
+          missingPrice();
+          reportedMissingPrice = true;
+        }
         addUsageTotals(totals, r, cost, reqCredits);
 
         // 按天分桶

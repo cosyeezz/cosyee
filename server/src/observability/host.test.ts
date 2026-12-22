@@ -81,15 +81,19 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
       }, { timeout: 5000 });
     } finally { ws.close(); }
     expect(observe.tryRecord({ kind: 'span', name: 'delegate.queue', durationMs: 9, at: Date.now(), ids: { sessionId } })).toBe(false);
-    expect(observe.tryRecord({ kind: 'metric', name: 'resource.diskFreePercent', value: 1, at: Date.now() })).toBe(true);
+    const at = Date.now();
+    expect(observe.tryRecord({ kind: 'metric', name: 'resource.diskFreePercent', value: 1, at })).toBe(true);
+    expect(observe.tryRecord({ kind: 'metric', name: 'storage.write', value: 100, status: 'error', at })).toBe(true);
     const action = (action: unknown) => request('action', { action });
     const list = async () => (await (await action({ op: 'list' })).json()).rows;
-    const [{ id }] = await list();
+    const incidents = await list();
+    expect(incidents).toMatchObject([{ rule: 'disk' }]);
+    const [{ id }] = incidents;
     expect((await action({ op: 'ack', id })).status).toBe(200);
     expect((await action({ op: 'mute', id, period: 'hour' })).status).toBe(200);
     expect((await list())[0]).toMatchObject({ acknowledged: true, silentUntil: expect.any(Number) });
     for (const bad of [null, {}, { op: 'x' }, { op: 'list', cursor: 0 }, { op: 'ack', id: '' }, { op: 'mute', id },
-      { op: 'mute', id, period: 'day' }, { op: 'ack', id, subject: 'other' }, { op: 'export', id, selection: [-1] },
+      { op: 'mute', id, period: 'day' }, { op: 'ack', id, subject: 'other' }, { op: 'export', id, selection: [-1] }, { op: 'preview', id, selection: [128] },
       { op: 'diagnose', id, confirmed: false }, { op: 'preview', id, selection: Array(129).fill(0) }]) {
       expect((await action(bad)).status).toBe(400);
     }
@@ -126,5 +130,6 @@ it('首个输出每轮只记一次，结束区分成功、中断和异常；正�
     expect(records.filter(r => r.name === 'runtime.terminated').map(r => r.status)).toEqual(['ok', 'cancelled', 'error']);
     expect(JSON.stringify(records)).not.toContain('private');
     expect((await host.overview()).stats.confirmed).toBe(9);
+    expect(state.workers.at(-1)!.threadId).toBeGreaterThan(0);
   } finally { await host.close(); }
 });
