@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { contextWindowOf, type EngineModel } from '@cosyee/shared';
+import { contextWindowOf, type EngineError, type EngineModel } from '@cosyee/shared';
 import { N, SR } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver } from '../../contract.js';
@@ -16,6 +16,80 @@ type Lease = Awaited<ReturnType<CodexPool['acquire']>>;
 
 // 按窗口比例取，小窗口模型的压缩线不会超过窗口。
 const compactLimit = (win: number) => Math.floor(win * 0.9);
+
+// 每个标识按固定条目开销和 UTF-16 长度计费，限制键数及总长度，不估算 JS 堆字节数。
+const THREAD_BUDGET = 512 * 1024;
+const RETIRED_BUDGET = 2 * THREAD_BUDGET;
+const HISTORY_FULL = 'Codex 线程历史超出归属缓存上限，无法确认自发回合或手动压缩';
+
+class ThreadHistory {
+  private readonly turns = new Map<string, { order: number; ended: boolean }>();
+  private readonly items = new Set<string>();
+  units = 0;
+  full = false;
+
+  constructor(readonly thread: string) { this.reserve(thread); }
+
+  private reserve(id: string) {
+    const next = this.units + 64 + id.length;
+    if (next > THREAD_BUDGET) this.full = true;
+    if (this.full) return false;
+    this.units = next;
+    return true;
+  }
+
+  get position() { return this.turns.size; }
+  get empty() { return !this.turns.size && !this.items.size; }
+
+  // 返回本帧之前的事实。完成帧不能把自己拦下，旧终态也不能被迟到的开始撤销。
+  turn(id: unknown, ended = false) {
+    if (typeof id !== 'string' || !id) return;
+    const before = this.turns.get(id);
+    if (before) {
+      if (ended && !before.ended) this.turns.set(id, { order: before.order, ended });
+    } else if (this.reserve(id)) this.turns.set(id, { order: this.position + 1, ended });
+    return before;
+  }
+
+  item(id: unknown) {
+    if (typeof id !== 'string' || !id) return false;
+    if (this.items.has(id)) return true;
+    if (this.reserve(id)) this.items.add(id);
+    return false;
+  }
+}
+
+// 连接内按线程精确保留已归还的证据。放不下时走现有租约的退役路径，不淘汰别的线程。
+type Retired = { threads: Map<string, ThreadHistory>; units: number };
+const retired = new WeakMap<Lease['rpc'], Retired>();
+
+function takeHistory(rpc: Lease['rpc'], thread: string) {
+  const cache = retired.get(rpc);
+  const history = cache?.threads.get(thread);
+  if (!cache || !history) return new ThreadHistory(thread);
+  cache.threads.delete(thread);
+  cache.units -= history.units;
+  return history;
+}
+
+function saveHistory(rpc: Lease['rpc'], history: ThreadHistory) {
+  if (history.full) return false;
+  if (history.empty) return true;
+  let cache = retired.get(rpc);
+  if (!cache) retired.set(rpc, cache = { threads: new Map(), units: 0 });
+  if (cache.units + history.units > RETIRED_BUDGET) return false;
+  cache.threads.set(history.thread, history);
+  cache.units += history.units;
+  return true;
+}
+
+interface ManualCompact {
+  accepted: boolean;
+  prior: number;
+  end?: { status: string; error?: EngineError };
+  item?: { turnId: string; id?: string; linked: boolean; byId?: boolean; done: boolean; failed: boolean };
+  ordinary?: boolean;
+}
 
 function configFor(spec: DriverStart, url: string) {
   const config: Json = {
@@ -81,6 +155,8 @@ class CodexSession extends Session {
   private lease?: Lease;
   private get rpc() { return this.lease!.rpc; }
   private get id() { return this.native!.id; }
+  private history!: ThreadHistory;
+  private historyWarning = false;
   private turnId?: string;
   private lastId?: string;
   private turnIds = new Map<string, { turnId: string; scope: 'main' | 'compaction' }>();
@@ -92,7 +168,7 @@ class CodexSession extends Session {
   private files = new Set<string>();
   private exits = new Map<string, number>();
   private total?: Json;
-  private compactItem = false;
+  private manual?: ManualCompact;
   private external: DriverInventory = { tools: [], mcp: [] };
 
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private pool: CodexPool, private catalog: EngineModel[],
@@ -116,6 +192,7 @@ class CodexSession extends Session {
     // resume 的累计用量会早于响应到达。只接收基线，绝不重放历史消息。
     if (resume) {
       if (this.rpc.listeners.has(resume)) throw fault('CONFLICT', '线程正忙');
+      this.history = takeHistory(this.rpc, resume);
       this.rpc.listeners.set(resume, this);
     }
     const detach = () => {
@@ -135,11 +212,25 @@ class CodexSession extends Session {
     if (!resume && thread?.id) {
       if (this.rpc.listeners.has(thread.id)) throw fault('CONFLICT', '线程正忙');
       claim(thread.id);
+      this.history = takeHistory(this.rpc, thread.id);
       this.rpc.listeners.set(thread.id, this);
     }
     this.model = model || spec.model || this.model;
     this.legacy = thread?.historyMode === 'legacy';
     this.bind(thread?.id);
+    if (resume && Array.isArray(thread.turns)) {
+      // 续接可能只含部分历史。所有已见编号排除手动认领，仅明确终态排除自发开始。
+      for (const turn of thread.turns) {
+        this.history.turn(turn?.id, ['completed', 'interrupted', 'failed'].includes(turn?.status));
+        if (Array.isArray(turn?.items)) {
+          for (const item of turn.items) {
+            if (item?.type === 'contextCompaction') this.history.item(item.id);
+            if (this.history.full) break;
+          }
+        }
+        if (this.history.full) break;
+      }
+    }
     this.opening = false;
     await this.discover(signal);
     if (this.closing || this.rpc.closed) throw fault('ENGINE_UNAVAILABLE', '进程已退出');
@@ -269,14 +360,15 @@ class CodexSession extends Session {
     this.files.clear();
     this.output.clear();
     this.exits.clear();
-    this.compactItem = false;
+    this.manual = undefined;
     this.begin(prompt, spontaneous);
   }
 
-  private accept(id: string) {
+  private accept(id: string, completed = false) {
     if (this.turnId) return;
     this.turnId = id;
     if (id && this.turn) {
+      this.history.turn(id);
       this.turnIds.delete(id);
       this.turnIds.set(id, { turnId: this.turn.turnId, scope: this.compacting ? 'compaction' : 'main' });
       if (this.turnIds.size > 256) {
@@ -287,7 +379,7 @@ class CodexSession extends Session {
     this.start(id);
     if (this.cancelled || this.failed) {
       this.watch('cancel');
-      this.cancel();
+      if (!completed) this.cancel();
     }
   }
 
@@ -302,7 +394,7 @@ class CodexSession extends Session {
   protected override waitForId() { return this.compacting && !this.turnId; }
 
   protected cancel() {
-    if (!this.turnId || this.interruptSent) return;
+    if (!this.turnId || this.interruptSent || this.manual?.end) return;
     this.interruptSent = true;
     void this.rpc.call('turn/interrupt', { threadId: this.id, turnId: this.turnId }, 5000).catch(() => {});
   }
@@ -314,12 +406,22 @@ class CodexSession extends Session {
     this.reset();
     const current = this.turn;
     const run = async () => {
+      if (this.history.full) throw fault('ENGINE_UNAVAILABLE', HISTORY_FULL);
       if (focus?.trim()) await this.rpc.call('thread/inject_items', {
         threadId: this.id, items: [injection('本次上下文压缩请重点保留以下内容\n' + focus.trim())],
       });
       if (this.turn !== current) return;
-      if (this.cancelled) return this.finish();
-      await this.rpc.call('thread/compact/start', { threadId: this.id });
+      if (this.cancelled || this.failed) return this.finish();
+      // 注入期间还没有压缩命令。应答为空对象，通知可能先于应答，拒绝不能被提前到达的成功覆盖。
+      if (this.history.full) throw fault('ENGINE_UNAVAILABLE', HISTORY_FULL);
+      const command: ManualCompact = { accepted: false, prior: this.history.position };
+      this.manual = command;
+      await this.rpc.call('thread/compact/start', { threadId: this.id }, undefined, msg => {
+        if (this.turn !== current) return;
+        if (!msg || msg.error) { this.manual = undefined; return; }
+        command.accepted = true;
+        if (command.end) this.complete(command.end.status, command.end.error);
+      });
     };
     void run().catch(e => { if (this.turn === current) this.finish('failed', e); });
   }
@@ -358,6 +460,19 @@ class CodexSession extends Session {
 
   update(method: string, p: Json) {
     const id = p.turnId ?? p.turn?.id;
+    const compactItem = (method === N.itemStarted || method === N.itemCompleted) && p.item?.type === 'contextCompaction';
+    const reused = compactItem && this.history.item(p.item.id);
+    const candidate = this.manual?.item;
+    if (compactItem && !this.manual?.end && candidate?.id && p.item.id === candidate.id && id && id !== candidate.turnId) {
+      // 已绑定后又看到另一轮使用同一条目号，缺轮号的完成通知也不再可信。
+      candidate.linked = false;
+    }
+    const completed = method === N.turnCompleted;
+    const previous = completed || id !== this.turnId ? this.history.turn(id, completed) : undefined;
+    if (this.history.full && !this.historyWarning) {
+      this.historyWarning = true;
+      try { this.ctx.log('warn', HISTORY_FULL); } catch { /* 日志失败不影响普通输入 */ }
+    }
     if (method === N.threadTokenUsage && p.tokenUsage?.last) {
       const u = p.tokenUsage;
       const mapped = !!id && this.turnIds.has(id);
@@ -375,7 +490,11 @@ class CodexSession extends Session {
     }
     if (this.opening || this.closing && !this.turn) return;
     if (method === N.threadClosed) { this.gone(fault('ENGINE_UNAVAILABLE', 'Codex 线程已关闭')); return; }
-    if (!this.turn && method === N.turnStarted && id && id !== this.turnId && id !== this.lastId) this.reset(undefined, true);
+    if (method === N.turnStarted && previous?.ended) return;
+    if (!this.turn && method === N.turnStarted && id && id !== this.turnId && id !== this.lastId &&
+        !this.turnIds.has(id) && !this.history.full) {
+      this.reset(undefined, true);
+    }
     if (!this.turn || id && id === this.lastId) {
       if (method === N.threadTokenUsage && p.tokenUsage?.last && id && this.turnIds.has(id)) this.lateTokens(p.tokenUsage, id);
       return;
@@ -383,6 +502,37 @@ class CodexSession extends Session {
     if (id && this.turnId && id !== this.turnId) {
       if (method === N.threadTokenUsage && p.tokenUsage?.last && this.turnIds.has(id)) this.lateTokens(p.tokenUsage, id);
       return;
+    }
+    if (this.compacting) {
+      const command = this.manual;
+      if (!command || command.end !== undefined) return;
+      if (this.history.full) {
+        const error = fault('ENGINE_UNAVAILABLE', HISTORY_FULL).error;
+        if (command.accepted) this.complete('failed', error);
+        else command.end = { status: 'failed', error };
+        return;
+      }
+      if (id != null && (typeof id !== 'string' || !id)) return;
+      if (p.turn?.id != null && p.turn.id !== id) return;
+      if (id && !this.turnId) {
+        // 命令前的任何证据都排除此轮。孤立终态也封住本次命令内后到的同轮重放。
+        if (previous && (previous.order <= command.prior || previous.ended)) return;
+        // 部分通知序列先给条目。只有明确同轮的后续通知才能确认，已经结束的回合不再中断。
+        if (command.item?.turnId === id && (completed || method === N.threadTokenUsage || method === N.error)) {
+          this.accept(id, completed);
+        }
+      }
+      if (method === N.turnStarted || method === N.turnCompleted) {
+        if (!id) return;
+        if (command.item && command.item.turnId !== id && method === N.turnStarted) command.item = undefined;
+        if (Array.isArray(p.turn?.items) && p.turn.items.some((v: Json) =>
+          v?.type === 'userMessage' || v?.type === 'agentMessage')) command.ordinary = true;
+      }
+      if (method === N.agentMessageDelta) command.ordinary = true;
+      if (method === N.itemStarted || method === N.itemCompleted) {
+        if (compactItem) return this.compactItem(command, id, p.item, method === N.itemCompleted, reused);
+        if (p.item?.type === 'userMessage' || p.item?.type === 'agentMessage') command.ordinary = true;
+      }
     }
     if (method === N.turnStarted) { this.accept(id); return; }
     if (!this.turnId) return;
@@ -412,17 +562,30 @@ class CodexSession extends Session {
       case N.error:
         if (!p.willRetry) this.failed = rpcError(p.error ?? {}).error;
         break;
-      case N.turnCompleted:
-        if (p.turn.status === 'interrupted') this.cancelled = !this.failed;
-        if (p.turn.error || p.turn.status === 'failed') this.failed ??= rpcError(p.turn.error ?? {}).error;
-        if (this.compacting && !this.cancelled && (!this.compactItem || p.turn.status !== 'completed')) {
-          this.failed ??= fault('ENGINE_UNAVAILABLE', '压缩未完成').error;
-        }
-        this.finish(p.turn.status);
+      case N.turnCompleted: {
+        const status = p.turn.status;
+        const error = p.turn.error || status === 'failed' ? rpcError(p.turn.error ?? {}).error : undefined;
+        if (this.manual && !this.manual.accepted) this.manual.end = { status, error };
+        else this.complete(status, error);
         return;
+      }
       default: return;
     }
     this.watch();
+  }
+
+  private complete(status: string, error?: EngineError) {
+    if (status === 'interrupted') this.cancelled = !this.failed;
+    this.failed ??= error;
+    if (this.manual && !this.cancelled) {
+      const { item, ordinary } = this.manual;
+      const done = item?.done || (item?.linked && item.byId);
+      if (ordinary || !done || item?.failed || status !== 'completed') {
+        this.failed ??= fault('ENGINE_UNAVAILABLE', '压缩未完成').error;
+      }
+    }
+    this.manual = undefined;
+    this.finish(status);
   }
 
   private tokens(u: Json) {
@@ -467,6 +630,26 @@ class CodexSession extends Session {
       turnId: info.turnId, input, output, cacheRead, cacheWrite: null, reasoning, final: true }, info.scope);
   }
 
+  private compactItem(command: ManualCompact, turnId: string | undefined, item: Json, done: boolean, reused: boolean) {
+    const id = typeof item.id === 'string' && item.id ? item.id : undefined;
+    const failed = ['failed', 'declined'].includes(item.status) || !!item.error;
+    const seen = command.item;
+    if (!seen) {
+      // 旧 CLI 可能只发 completed。此时必须已有 turn/started，条目也必须明确属于该轮。
+      if (done && (!this.turnId || turnId !== this.turnId)) return;
+      if (!this.turnId && (!turnId || !id)) return;
+      command.item = { turnId: this.turnId ?? turnId!, id, linked: !!turnId && !!id && !reused, done, failed };
+      return;
+    }
+    // 缺少 turnId 时只认此前已明确绑定到本轮的同一条目。重复 started 不能撤销 completed。
+    if (turnId ? turnId !== seen.turnId : !seen.linked || !id) return;
+    if (seen.id && id !== seen.id) return;
+    seen.failed ||= failed;
+    if (turnId) seen.done ||= done;
+    else seen.byId ||= done;
+    if (!this.turnId && done) this.accept(seen.turnId);
+  }
+
   private item(item: Json, done: boolean) {
     const { id, type, action } = item;
     const failed = ['failed', 'declined'].includes(item.status) || !!item.error;
@@ -476,11 +659,8 @@ class CodexSession extends Session {
     };
     switch (type) {
       case 'contextCompaction':
-        if (this.compacting) this.compactItem = done && !failed;
-        else {
-          if (!failed) this.frame(done ? { type: 'compactEnd' } : { type: 'compactStart' });
-          this.emit({ kind: 'compaction', data: { trigger: 'auto', phase: failed ? 'failed' : done ? 'done' : 'running' } });
-        }
+        if (!failed) this.frame(done ? { type: 'compactEnd' } : { type: 'compactStart' });
+        this.emit({ kind: 'compaction', data: { trigger: 'auto', phase: failed ? 'failed' : done ? 'done' : 'running' } });
         break;
       case 'agentMessage':
       case 'plan':
@@ -571,6 +751,8 @@ class CodexSession extends Session {
           await this.rpc.call('thread/unsubscribe', { threadId: this.id }, 5000).catch(() => { force = true; });
         }
       }
+      // release(true) 只停止接收新租约，现有租户正常归还后才停进程。
+      if (this.history && !this.rpc.closed && !saveHistory(this.rpc, this.history)) force = true;
       await this.lease.release(force);
     } finally { this.cleanup(); }
   }

@@ -24,6 +24,7 @@ export abstract class Session implements DriverSession, Listener {
   protected closing = false;
   private closed?: Promise<void>;
   private timer?: NodeJS.Timeout;
+  private idTimer?: NodeJS.Timeout;
   private resolveTurn?: () => void;
   private done = Promise.resolve();
   private before?: number | null;
@@ -173,23 +174,27 @@ export abstract class Session implements DriverSession, Listener {
         ((this.cancelled || this.failed?.code === 'TIMEOUT') && phase !== 'cancel')) return;
     if (this.compacting && phase === 'first') phase = 'compact';
     clearTimeout(this.timer);
+    clearTimeout(this.idTimer);
     const delay = this.limits[phase] ?? { first: 120000, idle: 600000, tool: 1800000, cancel: 5000, compact: 600000 }[phase];
-    this.timer = setTimeout(() => {
-      this.failed ??= fault('TIMEOUT', '引擎响应超时', { retryable: true }).error;
-      if (phase === 'cancel') {
-        this.finish();
-        void this.closeInBackground('取消超时');
-      } else {
-        this.bridge.cancel();
-        this.watch('cancel');
-        this.cancel();
-      }
-    }, delay);
+    this.timer = setTimeout(() => this.onWatchTimeout(phase), delay);
+  }
+
+  private onWatchTimeout(phase: keyof Limits) {
+    this.failed ??= fault('TIMEOUT', '引擎响应超时', { retryable: true }).error;
+    if (phase === 'cancel' || (phase === 'compact' && this.cancelled && this.waitForId())) {
+      this.finish();
+      void this.closeInBackground('取消超时');
+    } else {
+      this.bridge.cancel();
+      this.watch('cancel');
+      this.cancel();
+    }
   }
 
   // prompt 在收到 CLI 的交付确认之前失败，运行时仍持有消息。
   protected rejected() {
     clearTimeout(this.timer);
+    clearTimeout(this.idTimer);
     this.turn = this.bridge.turnId = undefined;
     this.resolveTurn?.();
   }
@@ -206,6 +211,7 @@ export abstract class Session implements DriverSession, Listener {
       if (outcome === 'ok') this.frame({ type: 'compactEnd' });
       this.emit({ kind: 'compaction', ...this.operation, data: { phase: outcome === 'ok' ? 'done' : 'failed', trigger: 'manual',
         beforeTokens: this.before, afterTokens: this.contextValue?.usedTokens, error: failure } });
+      this.operation = {};
     }
     this.frame({ type: 'turnEnd', stopReason: this.cancelled ? 'aborted' : failure ? 'error' : 'stop', error: this.cancelled ? undefined : failure?.message });
     const data = { text: this.answer, rawReason: reason, compacted: this.compacting && outcome === 'ok' };
@@ -217,7 +223,9 @@ export abstract class Session implements DriverSession, Listener {
     if (!this.turn || this.cancelled) return;
     this.cancelled = true;
     this.bridge.cancel();
-    if (!this.waitForId()) this.watch('cancel');
+    // 未拿到原生轮号时保留压缩的原定时器，最多再等 5 秒。拿到轮号才另计中断时限。
+    if (this.waitForId()) this.idTimer = setTimeout(() => this.onWatchTimeout('cancel'), 5000);
+    else this.watch('cancel');
     this.cancel();
   }
 
