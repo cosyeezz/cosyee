@@ -5,12 +5,21 @@ paths:
   - server/src/browser/permissions.ts
   - server/src/browser/manager.ts
   - server/src/browser/skill.ts
+  - server/src/browser/cli.ts
+  - server/src/browser/vm/guest.ts
+  - server/src/browser/vm/protocol.ts
+  - server/src/browser/vm/session.ts
   - server/src/browser/tabView.ts
   - server/src/delegate/jobs.ts
   - server/src/delegate/acpPool.ts
   - server/src/delegate/codexAppServer.ts
   - web/src/ui/browser/useBrowserStream.ts
 ---
+
+## 虚拟机模式的差异
+
+- `cosyee-browser` 经 `/api/browser/agent/vm` 使用代理令牌；caller 必须能反查且不能是用户。支持 `open`、`tabs list/give`、`tab new/close/<页签>`、`click x y`、`keyboard inserttext`、`screenshot <新文件.jpg>`，不发调试地址。只列自己的页签，活动页按调用方保存。移交复用权限矩阵，释放时重新核验 origin，失效则归用户。
+- 非用户新建页按 kind、caller 分配独立 Chrome BrowserContext，同源 Cookie 与存储不共享，最后一页关闭释放上下文。移交不重载原页，不迁移其站点数据。
 
 ## 概要
 

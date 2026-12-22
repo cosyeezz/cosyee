@@ -15,7 +15,17 @@ paths:
   - server/src/browser/cast.ts
   - server/src/browser/manager.ts
   - server/src/browser/cdpTab.ts
+  - server/src/browser/facade.ts
+  - server/src/browser/vm/entry.ts
+  - server/src/browser/vm/manager.ts
+  - server/src/vm/browserRuntime.ts
+  - server/src/vm/sandbox.ts
 ---
+
+## 虚拟机模式
+
+- `wsl2:` 下服务通过 `vmBrowser: { vm, network, sandbox, browserEgress }` 复用拓扑。`VmBrowserEntry` 把已鉴权的浏览器 HTTP、面板 WS 和代理命令送入 `BrowserFacade`（`requireVm`）与 `VmBrowserManager`。缺依赖、未绑定、出口未核验或中断都不能启动本机 Chrome；本机管理器仅提供身份目录。未开启时沿用下文的原流程。
+- 状态订阅不启动；首次打开 `openBrowserSandbox` 先 `ensureBrowserRuntime` 安装/校验 Chrome，进度走沙箱 report 和 WS `cosyee_state.progress`，失败走 `cosyee_error`。按身份共享客体进程，按页订阅，切页重绑，隐藏或断开停止取帧。旧 CDP、文件上传、登录保活等不支持，不能回退。实机入口见 `browser/vm/runtime.wsl.test.ts`（专用发行版与合成网络）。
 
 ## 概要
 
