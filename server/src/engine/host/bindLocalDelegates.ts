@@ -1,15 +1,21 @@
 import { ENGINE_CONTRACT_VERSION } from '@cosyee/shared';
 import type { DelegateBackend } from '../../delegate/backend.js';
 import type { RuntimeRegistry } from '../runtime/index.js';
-import { GenericDelegateBackend } from './delegateBackend.js';
+import { GenericDelegateBackend, type DelegateBackendsOptions } from './delegateBackend.js';
 
-// Register both backends together before recovery. Describing all engines would
-// probe unrelated default accounts and might open a VM before any user request.
+// 固定后端实例，探测失败时不回落到另一套会话和账号目录。
 export async function bindLocalDelegates(registry: RuntimeRegistry,
-  table: Record<'codex' | 'pi', DelegateBackend>) {
-  const types = ['codex', 'pi'] as const;
+  table: Record<'codex' | 'pi', DelegateBackend> & { claude?: DelegateBackend }, options: DelegateBackendsOptions = {}) {
+  const types = ['claude', 'codex', 'pi'] as const;
   const pending = new Map<string, number>();
   const current = new Map<string, GenericDelegateBackend>();
+  for (const type of types) {
+    const backend = new GenericDelegateBackend(registry, { type, label: table[type]?.label ?? type, icon: '',
+      machine: registry.machine, contractVersion: ENGINE_CONTRACT_VERSION, available: false,
+      reason: '委派引擎账号尚未就绪', capabilities: [] }, [], options);
+    current.set(type, backend);
+    table[type] = backend;
+  }
   const instances = new Map<string, {check(): void}>();
   let closed = false;
 
@@ -25,9 +31,7 @@ export async function bindLocalDelegates(registry: RuntimeRegistry,
     const { label, icon, capabilities } = engine.adapter;
     const descriptor = { type, label, icon, capabilities: [...capabilities],
       machine: registry.machine, contractVersion: ENGINE_CONTRACT_VERSION, available: true };
-    const backend = current.get(type);
-    if (backend) backend.update(descriptor, accounts);
-    else current.set(type, new GenericDelegateBackend(registry, descriptor, accounts));
+    current.get(type)!.update(descriptor, accounts);
   }
 
   const unwatch = registry.watch(change => {
@@ -49,14 +53,6 @@ export async function bindLocalDelegates(registry: RuntimeRegistry,
     unwatch();
     for (const backend of current.values()) backend.markGone();
   }
-  try {
-    await Promise.all(types.map(refresh));
-    const codex = current.get('codex'), pi = current.get('pi');
-    if (!codex || !pi) throw new Error('委派引擎登记期间账号发生变化');
-    Object.assign(table, {codex, pi});
-    return stop;
-  } catch (error) {
-    stop();
-    throw error;
-  }
+  await Promise.allSettled(types.map(refresh));
+  return stop;
 }

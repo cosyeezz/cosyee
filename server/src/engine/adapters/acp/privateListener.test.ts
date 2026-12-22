@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Server } from 'node:net';
 import { expect, it, vi } from 'vitest';
 import type { DriverContext, DriverStart } from '../../contract.js';
+import { ToolBridge } from './resources.js';
 import { StdioRelay } from './stdio.js';
 import { PrivateListener } from './privateListener.js';
 
@@ -35,5 +36,43 @@ windows('invalid namespace fails closed without a fallback', async () => {
     expect(listener.listening).toBe(false);
   } finally {
     listener.close();
+  }
+});
+
+const bridge = () => {
+  const start = { sessionId: 'fixture', resources: { tools: {}, cosyeeTools: [], mcp: [] } } as unknown as DriverStart;
+  return new ToolBridge({ platform: process.platform } as DriverContext, start, () => {}, '.', 'pi');
+};
+
+windows('ToolBridge 只用私有管道，名字被占时拒绝监听', async () => {
+  const tools = bridge();
+  const old = vi.spyOn(Server.prototype, 'listen').mockImplementation(() => {
+    throw new Error('default Windows pipe listener forbidden');
+  });
+  const duplicate = new PrivateListener(socket => socket.destroy());
+  try {
+    await tools.listen();
+    await tools.listen();
+    await expect(duplicate.listen(tools.pipe)).rejects.toThrow(/DACL verification failed/);
+    expect(old).not.toHaveBeenCalled();
+  } finally {
+    old.mockRestore();
+    duplicate.close();
+    await tools.close();
+  }
+  expect(tools.released).toBe(true);
+});
+
+windows('缺少原生组件时 ToolBridge 监听失败，不退回默认管道', async () => {
+  const tools = bridge();
+  const missing = vi.spyOn(PrivateListener.prototype, 'listen').mockRejectedValue(new Error('Cannot find module'));
+  const old = vi.spyOn(Server.prototype, 'listen');
+  try {
+    await expect(tools.listen()).rejects.toThrow('Cannot find module');
+    expect(old).not.toHaveBeenCalled();
+  } finally {
+    missing.mockRestore();
+    old.mockRestore();
+    await tools.close();
   }
 });

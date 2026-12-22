@@ -22,6 +22,20 @@ export function cliError(raw: unknown, code = 'ENGINE_UNAVAILABLE'): EngineFault
   return fault(code, code === 'MODEL_UNAVAILABLE' ? '无法选择指定模型' : '引擎命令失败，请检查 CLI 版本和账号状态');
 }
 
+const RPC_REQUEST_MS = 30_000;
+// 新增的单步收尾等待上限沿用 RPC 默认请求时长，不限制整个关闭流程。
+const CLOSE_STEP_MS = RPC_REQUEST_MS;
+
+/** 只限制等待，不追加信号或重试 stop。超时后仍以原进程的 exited 为准。 */
+export async function bounded<T>(work: Promise<T>, ms = CLOSE_STEP_MS) {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(fault('TIMEOUT', '等待 CLI 收尾超时')), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
 interface Pending {
   resolve(value: Json): void;
   reject(error: EngineFault): void;
@@ -34,6 +48,8 @@ export class Rpc {
   private pending = new Map<string, Pending>();
   private buffer = '';
   private dead = false;
+  private ended = false;
+  get confirmed() { return this.ended; }
   private stopping?: Promise<void>;
   private failure?: EngineFault;
   event?: (value: Json) => void;
@@ -43,13 +59,13 @@ export class Rpc {
   constructor(readonly process: DriverProcess, private readonly pi = false) {
     const child = process.child;
     const failed = () => this.fail(fault('ENGINE_UNAVAILABLE', 'CLI 通信中断'));
-    child.on('error', failed);
-    child.stdin?.on('error', failed);
-    child.stderr?.on('error', failed).on('data', b => {
+    const stderr = (b: Buffer) => {
+      if (this.dead) return;
       const e = cliError(String(b));
       if (e.code === 'AUTH_REQUIRED') this.failure = e;
-    });
-    child.stdout?.on('error', failed).setEncoding('utf8').on('data', (chunk: string) => {
+    };
+    const stdout = (chunk: string) => {
+      if (this.dead) return;
       this.buffer += chunk;
       let start = 0;
       for (;;) {
@@ -66,8 +82,23 @@ export class Rpc {
       }
       this.buffer = this.buffer.slice(start);
       if (this.buffer.length > 16 * 1024 * 1024) failed();
-    });
-    void process.exited.then(failed, failed);
+    };
+    child.on('error', failed);
+    child.stdin?.on('error', failed);
+    child.stderr?.on('error', failed).on('data', stderr);
+    child.stdout?.on('error', failed).setEncoding('utf8').on('data', stdout);
+    void process.exited.then(() => {
+      this.ended = true;
+      child.off('error', failed);
+      child.stdin?.off('error', failed);
+      child.stderr?.off('error', failed).off('data', stderr);
+      child.stdout?.off('error', failed).off('data', stdout);
+      failed();
+    }, failed);
+  }
+
+  check() {
+    if (this.dead) throw this.failure;
   }
 
   private receive(m: Json) {
@@ -104,12 +135,16 @@ export class Rpc {
   private fail(e: EngineFault) {
     if (this.dead) return;
     this.dead = true;
+    this.buffer = '';
+    this.failure ??= e;
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(this.failure ?? e);
+      p.reject(this.failure);
     }
     this.pending.clear();
-    this.onExit?.(this.failure ?? e);
+    const notify = this.onExit;
+    this.onExit = this.event = this.reverse = undefined;
+    notify?.(this.failure);
   }
 
   private write(m: Json) {
@@ -123,7 +158,7 @@ export class Rpc {
     this.write({ jsonrpc: '2.0', method, params });
   }
 
-  request(method: string, params: Json = {}, ms = 30_000, messageId?: string) {
+  request(method: string, params: Json = {}, ms = RPC_REQUEST_MS, messageId?: string) {
     const id = String(++this.seq) + (messageId ? ':' + messageId : '');
     const result = new Promise<Json>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -145,7 +180,10 @@ export class Rpc {
   stop() {
     this.onExit = this.event = undefined;
     this.fail(fault('SESSION_CLOSED', '会话已关闭'));
-    return this.stopping ??= this.process.stop().then(async () => { await this.process.exited; });
+    return this.stopping ??= Promise.resolve().then(async () => {
+      await bounded(this.process.stop());
+      await bounded(this.process.exited);
+    });
   }
 }
 

@@ -8,7 +8,7 @@ import type { Json } from './transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { type DelegateCtx, DelegateJobs, type DelegateRouteChoice } from './delegate/jobs.js';
 import { DELEGATE_WARN_SUBTYPE } from './delegate/mcp.js';
-import { type DelegateIdRecord, DelegateRecorder } from './delegate/record.js';
+import { type DelegateIdRecord, DelegateRecorder } from './delegate/recordFixture.js';
 import { QuotaMemory } from './delegate/quota.js';
 import { fallbackRoute } from './delegate/routes.js';
 
@@ -18,7 +18,8 @@ function mkTmp(): string {
   temps.push(dir);
   return dir;
 }
-afterEach(() => {
+afterEach(async () => {
+  await DelegateRecorder.closeAll();
   while (temps.length) fs.rmSync(temps.pop()!, { recursive: true, force: true });
 });
 

@@ -3,6 +3,11 @@ import { spawn } from 'node:child_process';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
 import { apiFlagEnv, claudeEnv, killTree, removePrivateSettings, resolveClaude, spawnSpec,
   watchProxyChild, writePrivateSettings } from '../../claude/bin.js';
+import { taskIdentityEnv, stripInheritedIdentity } from '../../delegate/backend.js';
+import { browserCallerEnv } from '../../browser/caller.js';
+import { delegateEnv, isBackendDirect, PROXY_VARS } from '../../proxy/env.js';
+import { claudeNativeCompactWindow } from '../../delegate/claudeBackend.js';
+import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { recordChild } from '../../childRegistry.js';
 import { assertProxyReady } from '../../proxy/runtime.js';
 import { claudeLaunch } from '../adapters/claude/cli.js';
@@ -44,6 +49,8 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     const launch = options[claudeLaunch];
     const args = [...argv];
     const c = launch?.sessionId ? lookup(launch.sessionId) : undefined;
+    const scope = launch?.sessionId && !c ? delegateLaunch.getStore() : undefined;
+    const worker = scope?.sessionId && scope.sessionId === launch?.sessionId && scope.accountId === launch.account?.accountId ? scope : undefined;
     let env: NodeJS.ProcessEnv;
     let file: string | undefined;
     if (options.signal?.aborted) throw fault('CANCELLED', '启动已取消');
@@ -55,7 +62,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     } else if (launch) {
       const account = launch.account;
       const dir = account ? o.accounts.dirFor(account.accountId) : null;
-      if (dir === undefined || (dir && dir !== account?.home) || (launch.sessionId &&
+      if (dir === undefined || (dir && dir !== account?.home) || (launch.sessionId && !worker &&
           (!c || c.accountId !== account?.accountId || c.engine !== 'claude' || c.init.cwd !== options.cwd))) {
         throw fault('ACCOUNT_UNAVAILABLE', 'Claude 启动归属不符');
       }
@@ -73,7 +80,24 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
         env.COSYEE_AGENT_TOKEN = extra.COSYEE_AGENT_TOKEN;
       }
       if (options.env?.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = options.env.MCP_TOOL_TIMEOUT;
-      file = settings(args, c, dir);
+      if (worker) {
+        env = stripInheritedIdentity(env);
+        Object.assign(env, taskIdentityEnv(worker), browserCallerEnv(worker.taskId));
+        delegateEnv(env, 'claude');
+        const direct = isBackendDirect('claude');
+        const model = args.indexOf('--model');
+        const api = o.accounts.resolveApi(worker.accountId, dir);
+        const window = claudeNativeCompactWindow(model < 0 ? null : args[model + 1], api?.models);
+        const i = args.indexOf('--settings');
+        if (i < 0) throw fault('INVALID_ARGUMENT', '委派缺少启动配置');
+        file = writePrivateSettings('delegate-' + crypto.randomUUID(), { ...JSON.parse(args[i + 1]),
+          autoCompactEnabled: true, autoMemoryEnabled: false, outputStyle: 'default', env: {
+            ...(window !== null && { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) }),
+            CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ...apiFlagEnv(dir, !direct),
+            ...(direct && Object.fromEntries(PROXY_VARS.flatMap(k => [[k, ''], [k.toLowerCase(), '']]))),
+          } });
+        args[i + 1] = file;
+      } else file = settings(args, c, dir);
     } else {
       const home = options.env?.CODEX_HOME;
       if (!home) throw fault('ACCOUNT_UNAVAILABLE', '缺少 Codex 账号目录');
@@ -81,17 +105,23 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
       for (const [key, value] of Object.entries(options.env!)) if (value === undefined) delete env[key];
     }
     let child;
+    let lease: { release(): void } | null | undefined;
     try {
+      lease = worker?.acquire?.();
+      if (lease === null) throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号配置不可用');
       const spec = spawnSpec(command, args);
       child = spawn(spec.command, spec.args, { env, cwd: options.cwd, windowsHide: true,
         windowsVerbatimArguments: spec.verbatim, stdio: 'pipe', detached: process.platform !== 'win32' });
-    } catch {
+    } catch (error) {
+      lease?.release();
       removePrivateSettings(file);
+      if (lease === null) throw error;
       throw fault('ENGINE_UNAVAILABLE', '无法启动本机引擎');
     }
     child.on('error', () => {});
     const pid = child.pid;
     if (!pid) {
+      lease?.release();
       removePrivateSettings(file);
       throw fault('ENGINE_UNAVAILABLE', '本机引擎没有启动');
     }
@@ -99,6 +129,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     const exited: DriverProcess['exited'] = new Promise(resolve => {
       child.once('exit', (code, signal) => {
         done = true;
+        lease?.release();
         options.signal?.removeEventListener('abort', terminate);
         removePrivateSettings(file);
         resolve({ code, signal });
@@ -113,6 +144,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     watchProxyChild(child, terminate);
     // Never log the system prompt, settings, or MCP configuration.
     if (pi) recordChild(pid, 'pi', 'pi rpc');
+    else if (worker) recordChild(pid, 'claude-delegate', 'claude -p');
     else recordChild(pid, launch ? 'claude-main' : 'codex', launch ? 'claude -p' : 'codex app-server');
     if (options.signal?.aborted) terminate();
     return { child, pid, exited, async stop() { terminate(); await exited; } };

@@ -951,6 +951,8 @@ export class Manager {
   private delegateJobs = new Map<string, DelegateJobs>();
   /** 正在补发待送达委派通知的会话 id，避免并发重复投递 */
   private flushing = new Set<string>();
+  /** 正在等引擎受理的委派通知（result_id），避免同一条被并发投两次 */
+  private readonly delivering = new Set<string>();
   /** 正在执行重试发送的会话 id，避免轮询与手动重试并发重复触发 */
   private retrying = new Set<string>();
   private retryPoll?: Promise<void>;
@@ -4286,18 +4288,7 @@ export class Manager {
               ...(this.getPendingRemoteTask ? { getPendingRemoteTask: this.getPendingRemoteTask } : {}),
             }
           : {}),
-        ...(this.delegateRecord
-          ? {
-              results: this.delegateRecord,
-              ids: this.delegateRecord,
-              readRecord: (tu: string) => this.delegateRecord!.read(id, tu),
-              persist: {
-                save: (data) => this.delegateRecord!.saveJobs(id, data),
-                load: () => this.delegateRecord!.readJobs(id),
-                upsertIndex: (entries) => this.delegateRecord!.upsertIndex(id, entries),
-              },
-            }
-          : {}),
+        ...this.delegateRecord?.ports(id),
       });
       this.delegateJobs.set(id, jobs);
     }
@@ -4432,12 +4423,11 @@ export class Manager {
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.isQuotaCompactActive(id)) return;
     const r = this.runners.get(id);
     if (!r?.alive) return;
+    const failed = (e: unknown) => console.warn(`[manager] 委派进度提醒注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
     try {
       this.checkRunnerAccount(id, r);
-      r.inject(text, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' });
-    } catch (e) {
-      console.warn(`[manager] 委派进度提醒注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
-    }
+      void r.inject(text, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' })?.catch(failed);
+    } catch (e) { failed(e); }
   }
 
   private async deliverNotification(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {
@@ -4445,6 +4435,8 @@ export class Manager {
     const blocked = () => this.activeHandoffs.has(id) || this.shuttingDown || this.isDraining(id) ||
       this.isHolding(id) || this.isQuotaCompactActive(id);
     if (blocked()) return false;
+    const key = `${id}:${n.resultId ?? n.conversationId}`;
+    let mine = false;
     try {
       let cwd = this.cwdOf.get(id);
       if (!cwd && this.sessions?.findCwd) {
@@ -4461,6 +4453,8 @@ export class Manager {
       // 目录查询或代理等待期间可能已进入交接、补投成功或删除会话。
       if (blocked() || this.delegateJobs.get(id) !== jobs) return false;
       if (jobs && !jobs.hasPendingNotification(n)) return true;
+      // 另一次调用正在投这一条，补发可以接着投后面的
+      if (this.delivering.has(key)) return true;
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
       let r = this.runners.get(id);
       if (r && !r.alive) return false;
@@ -4472,22 +4466,32 @@ export class Manager {
         r = this.createEngine(id, cwd, false, config, false);
         this.runners.set(id, r);
       }
+      this.delivering.add(key);
+      mine = true;
+      let accepted: void | Promise<void>;
       try {
-        r.inject(text, config);
+        accepted = r.inject(text, config, n.resultId);
       } catch (e) {
         if (created) this.failedStart(r);
         throw e;
       }
-      jobs?.ackNotification(n);
       this.cwdOf.set(id, r.cwd);
       if (created) {
         this.bindRunnerAccount(id, r);
         this.changed(r.cwd);
       }
+      if (accepted) {
+        await accepted;
+        // 等引擎受理期间会话可能已删除，旧任务表不能再写
+        if (this.delegateJobs.get(id) !== jobs) return false;
+      }
+      jobs?.ackNotification(n);
       return true;
     } catch (e) {
       console.warn(`[manager] 委派任务完成通知注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
       return false;
+    } finally {
+      if (mine) this.delivering.delete(key);
     }
   }
 
@@ -8367,7 +8371,7 @@ export class Manager {
     const active = this.activeHandoffs.get(id);
     if (!active?.writer || active.pending || (active.msgId && active.msgId !== msgId)) return;
     if (error) return this.failHandoff(id, active, error);
-    active.jobs.ackNotification(active.notifications ?? []);
+    active.jobs.ackNotification(active.notifications ?? [], newSessionId);
     this.updateHandoff(id, active, { state: 'done', newSessionId });
     // 整理轮若还在执行，继续防止同轮第二次新建。
     if (active.writerEnded) this.endHandoff(id, active, active.info);

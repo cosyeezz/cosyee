@@ -166,3 +166,24 @@ it('没有可带回的内容：不留记录，消息原样发送', async () => {
   await expect.poll(() => h.shown).toEqual(['继续']);
   expect(h.asked().at(-1)).toBe('继续');
 });
+
+it('系统通知按编号去重：空闲时重投、压缩暂存期间重投都只执行一次', async () => {
+  const h = await open();
+  await h.main.inject('通知一', config, 'res_1');
+  await expect.poll(h.asked).toEqual(['通知一']);
+  await h.main.inject('通知一', config, 'res_1');
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact', config);
+  await expect.poll(h.asked).toHaveLength(2);
+  await h.main.inject('通知一', config, 'res_1');
+  await h.main.inject('通知二', config, 'res_2');
+  await h.main.inject('通知二', config, 'res_2');
+  h.f.release('tidy');
+  await h.phase('done');
+  await expect.poll(() => h.ends.length).toBeGreaterThan(1);
+  h.main.send('收尾', config);
+  await expect.poll(() => h.asked().at(-1)).toContain('收尾');
+  const text = h.asked().join('|');
+  expect(text.match(/通知一/g)).toHaveLength(1);
+  expect(text.match(/通知二/g)).toHaveLength(1);
+});

@@ -31,7 +31,8 @@ export function policy(spec: DriverStart) {
   const external = mcp.map(m => toolId(m.name, ''));
   const category = (id: string): ToolCategory => sdk.get(id)?.category ?? builtin.get(id) ??
     builtin.get(id.replace(/^mcp__.+?__/, '')) ?? 'other';
-  const locked = (id: string) => isLockedTool(id, 'claude');
+  // 锁定只防用户误关主会话的核心工具；委派按智能体声明停用。
+  const locked = (id: string) => spec.kind !== 'delegate' && isLockedTool(id, 'claude');
   const allows = (id: string) => {
     if (typeof id !== 'string') return false;
     if (only && !only.has(id)) return false;

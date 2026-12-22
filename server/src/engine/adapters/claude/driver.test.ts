@@ -657,3 +657,60 @@ it('协议中的未知用量保留 null，子代理独立归因，错误不带�
   expect(quotaFrom({ rate_limits_available: false })).toBeNull();
   expect(failure({ result: '401 sensitive' })).toMatchObject({ code: 'AUTH_REQUIRED', message: 'Claude 账号需要重新登录' });
 });
+
+const largeBash = { stdout: 'x'.repeat(1800), stderr: 'warn', interrupted: false };
+async function toolHooks(mode: '正常' | '缺失' | '禁用' | '异常') {
+  if (mode !== '缺失') spec.resources.cosyeeTools.push({ name: 'tool_result_search', category: 'other', description: '回查', inputSchema: {} });
+  if (mode === '禁用') spec.resources.tools.disable = ['mcp__cosyee__tool_result_search'];
+  const toolResult = vi.fn<NonNullable<DriverContext['host']['toolResult']>>(async () => {
+    if (mode === '异常') throw new Error('offline');
+    return { content: [{ type: 'text', text: '摘要' }] };
+  });
+  ctx.host.toolResult = toolResult;
+  ctx.host.call = vi.fn().mockResolvedValue('清单');
+  await start();
+  const proc = cli.processes[0];
+  const hook = async (id: string, input: Json, callback_id = 'tool-context') => {
+    proc.send({ type: 'control_request', request_id: id, request: { subtype: 'hook_callback', callback_id, input } });
+    const response = await vi.waitUntil(() => proc.stdin.find(f => f.type === 'control_response' && f.response.request_id === id), { interval: 5 });
+    return response.response.response;
+  };
+  const post = (id: string, extra = {}) => hook(id, { hook_event_name: 'PostToolUse', tool_use_id: id,
+    tool_name: 'Bash', tool_response: largeBash, ...extra });
+  return { proc, hook, post, toolResult };
+}
+
+it('PostToolUse 子代理只换结果，主代理同时拿到压缩清单，界面还原原文并保留图片', async () => {
+  const { proc, hook, post, toolResult } = await toolHooks('正常');
+  await hook('pre', { trigger: 'auto' }, 'before-compact');
+  const updated = { hookEventName: 'PostToolUse', updatedToolOutput: { ...largeBash, stdout: '摘要', stderr: '' } };
+  expect(await post('sub', { agent_id: 'worker' })).toEqual({ hookSpecificOutput: updated });
+  expect(toolResult.mock.calls[0][0]).toMatchObject({ subagent: 'worker', toolUseId: 'sub' });
+  expect(await post('main')).toEqual({ hookSpecificOutput: { ...updated, additionalContext: '清单' } });
+  const image = { type: 'image', source: { data: 'AA==' } };
+  proc.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'main', content: [{ type: 'text', text: '摘要' }, image] }] } });
+  expect(events.at(-1)).toMatchObject({ kind: 'message', data: { type: 'user', message: { content: [
+    { tool_use_id: 'main', content: [{ type: 'text', text: largeBash.stdout + '\nwarn' }, image] },
+  ] } } });
+});
+
+it.each(['缺失', '禁用', '异常'] as const)('回查工具%s时 PostToolUse 及时放行原文', async mode => {
+  const { post, toolResult } = await toolHooks(mode);
+  expect(await post('main')).toEqual({});
+  expect(toolResult).toHaveBeenCalledTimes(mode === '异常' ? 1 : 0);
+});
+
+it('主代理 message_delta 补发同一请求的终值，不受子代理帧干扰', async () => {
+  await start();
+  const { send } = cli.processes[0];
+  const usage = { input_tokens: 20, output_tokens: 2 };
+  send({ type: 'assistant', message: { id: 'main', stop_reason: null, usage, content: [] } });
+  send({ type: 'assistant', parent_tool_use_id: 'p', message: { id: 'sub', stop_reason: 'end_turn', usage, content: [] } });
+  send({ type: 'stream_event', parent_tool_use_id: 'p', event: { type: 'message_delta', usage: { output_tokens: 99 } } });
+  send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 42 } } });
+  expect(events.filter(e => e.kind === 'usage').map(e => e.data)).toMatchObject([
+    { requestId: 'main', output: 2, final: false },
+    { requestId: 'sub', scope: 'subagent', output: 2, final: true },
+    { requestId: 'main', input: 20, output: 42, final: true },
+  ]);
+});

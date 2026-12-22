@@ -1,5 +1,6 @@
 // 组装并启动服务：HTTP + WebSocket。index.ts 与 smoke 脚本都通过 startServer 使用它。
 import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy/runtime.js';
+import { GenericDelegateBackend } from './engine/host/delegateBackend.js';
 import { bindLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
@@ -412,7 +413,9 @@ async function assembleServer(
   const sessions = new Sessions(dots, null, path.join(sessionHome, 'session-scans.json'), {
     titleFile: path.join(sessionHome, 'session-titles.sqlite'),
   });
-  const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
+  const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'), undefined, {
+    forkSrcOf: id => store.state.forks[id]?.src ?? null,
+  });
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   let notifySidebar: () => void = () => {};
   // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间；跨机会话跳过自动置顶
@@ -754,19 +757,22 @@ async function assembleServer(
       throw error;
     }
   }) as typeof spawn;
-  const claudeBackend = new ClaudeBackend({
+  const claudeModels = {
+    // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
+    apiConfigFor: resolveApi,
+    cliModelList: (id: string, refresh: boolean) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
+    accountLabel: (id: string) => routesReady() && accounts ? accounts.displayName(id) : null,
+    subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
     claudeGeneration,
+  };
+  const claudeBackend = new ClaudeBackend({
+    ...claudeModels,
     claudePath: opts.claudePath,
     spawn: spawnSubagent,
-    subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
     isLoggedIn: () => routesReady() && !!accounts?.subagentClaudeLoggedIn(),
     isAccountLoggedIn: (id) => routesReady() && accounts ? accounts.claudeLoggedIn(id) : null,
     prepareAccount: (id) => routesReady() && accounts ? accounts.prepareSubagent(id) : null,
     finishAccount: (id) => { if (accountsOpen()) accounts?.syncSubagentBack(id); },
-    // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
-    apiConfigFor: resolveApi,
-    cliModelList: (id, refresh) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
-    accountLabel: (id) => routesReady() && accounts ? accounts.displayName(id) : null,
   });
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
@@ -1894,6 +1900,12 @@ async function assembleServer(
     dsh: pools('dsh', dshPool), claude: pools('kirocli', kirocliPool),
   };
   const codexPools = [codexPool, textCodexPool];
+  // 新引擎的委派进程不经过 spawnSubagent，与旧入口的进程相加；旧后端的进程两边都记，取较大者。
+  const claudeDelegates = (id?: string) => {
+    const spawned = id === undefined ? [...subagentProcesses.values()].reduce((sum, n) => sum + n, 0) : subagentProcesses.get(id) ?? 0;
+    const bound = delegateBackends.claude;
+    return bound instanceof GenericDelegateBackend ? spawned + bound.runningCount(id) : Math.max(spawned, claudeBackend.runningCount(id));
+  };
   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
     if (family === 'codebuddy' || family === 'dsh') return 0;
     if (idle && id !== undefined) return manager.processCount(id, family);
@@ -1911,7 +1923,7 @@ async function assembleServer(
     if (family === 'pi') return main + (piAccounts?.running(id) ?? 0);
     if (family === 'codex') return codexPools.reduce((n, pool) => n + pool.runningCount(id), main);
     return acpPools[family].reduce((n, pool) => n + pool.runningCount(id),
-      main + (family === 'claude' ? Math.max(subagentProcesses.get(id) ?? 0, claudeBackend.runningCount(id)) : 0));
+      main + (family === 'claude' ? claudeDelegates(id) : 0));
   };
   // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
   const occupied = ({ family, id }: AccountKey) => {
@@ -1920,20 +1932,22 @@ async function assembleServer(
     if (family === 'pi') return !!piAccounts?.running(id);
     if (family === 'codex') return codexPools.some(pool => pool.stats(id).processes > 0);
     return acpPools[family].some(pool => pool.runningCount(id) > 0 || pool.hasAccountProcess(id))
-      || (family === 'claude' && (subagentProcesses.has(id) || claudeBackend.runningCount(id) > 0));
+      || (family === 'claude' && claudeDelegates(id) > 0);
   };
   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
   const claudeRunning = (id?: string) => id === undefined
-    ? acpPools.claude.reduce((n, pool) => n + pool.runningCount(), mainCount('claude') +
-      Math.max([...subagentProcesses.values()].reduce((sum, n) => sum + n, 0), claudeBackend.runningCount()))
+    ? acpPools.claude.reduce((n, pool) => n + pool.runningCount(), mainCount('claude') + claudeDelegates())
     : running({ family: 'claude', id });
   accounts = new Accounts({
     store,
     running: claudeRunning,
-    processes: (id) => !id ? 0 : mainCount('claude', id, true) + (subagentProcesses.get(id) ?? 0)
+    processes: (id) => !id ? 0 : mainCount('claude', id, true) + claudeDelegates(id)
       + acpPools.claude.reduce((n, pool) => n + Number(pool.hasAccountProcess(id)), 0),
     stop: (match) => (match ? manager.stopAccounts(match, 5000) : manager.resetAll(5000)),
-    stopDelegate: (id) => claudeBackend.stopAccount(id),
+    stopDelegate: (id) => {
+      claudeBackend.stopAccount(id);
+      if (delegateBackends.claude instanceof GenericDelegateBackend) delegateBackends.claude.stopAccount(id);
+    },
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
       if (!kirocliCli.installed()) return { ...st, kirocli: false, kirocliReason: KIROCLI_NOT_INSTALLED };
@@ -2698,7 +2712,7 @@ async function assembleServer(
       return out;
     },
     delegateModels: (cwd, refresh, backend, account) =>
-      ({ claude: claudeBackend, agy: agyBackend, codex: codexBackend, codebuddy: codebuddyBackend, dsh: dshBackend, pi: piBackend, kirocli: kirocliBackend } as const)[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
+      delegateBackends[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
     onDelegateDefaultChanged: (group: DelegateAccountGroup) => {
       notifySubagentAccounts();
       switch (group) {
@@ -3019,7 +3033,10 @@ async function assembleServer(
       if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
         throw new Error('引擎执行环境不完整');
       }
-      stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends);
+      stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends, {
+        claude: { ...claudeModels, useAccount: (id) => useAccount({ family: 'claude', id }) },
+        readId: (taskId, caller) => delegateRecord.ports(caller).ids.readId(taskId),
+      });
     } catch (error) {
       features.engineV2.active = false;
       throw error;
@@ -3105,6 +3122,7 @@ async function assembleServer(
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }
+      await delegateRecord.close();
       toolResults?.close();
       try { await vmBrowser?.close(); }
       catch (error) { engineFailures.push(error); }
