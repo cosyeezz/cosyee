@@ -91,11 +91,11 @@ paths:
 
 - EngineCore.waitingDetail(true) 可在交接检查时读取活动轮的队列与后台计数，不触发等待事件。默认查询仍只在等待期间返回详情。该接口本身不执行交接或排空。
 
-- piPlacement 在发现和启动时各读取当时的 Pi 账号列表。被禁用、不可见、登录中或凭据无效时不得启动。piEnvironment 校验会话归属、目录和启动命令，模型探测使用进程内标记。正常启动装配尚需接入。
+- piPlacement 在发现和启动时各读取当时的 Pi 账号列表。被禁用、不可见、登录中或凭据无效时不得启动。piEnvironment 校验会话归属、目录和启动命令，模型探测使用进程内标记。server.ts 已按 V2 开关装配。assemble.ts 在账号门控内认领旧 Pi 主会话：绝对路径限旧历史目录，裸编号按应用会话文件定位，核对会话头后独占发布副本。旧绑定和原文件留给回退。顾问与压缩后决策提醒由 Manager.buildDual 走 addPendingNote。
 
 - Pi 桥接用启动时账号目录绑定工具作用域。tools/list 即使没有托管工具也声明 policyVersion 1，登记与活动工具确认分开。断连时撤销旧目录和在途调用，不能用登记结果推断模型可见。
 
-- bindLocalDelegates 按账号代次更新 Codex 与 Pi，注销后旧句柄失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。DelegateJobs.list 仅在本代任务已停止时返回 stopEvidence，completed 表示停止信号未能阻止完成。未收到证据不能推定中断。原委派列表按 toolUseId 显示停止证据，任务只有宿主停止状态时显示宿主已停止等待。应用启动仍需单独接线。
+- bindLocalDelegates 按账号代次更新 Codex 与 Pi，注销后旧句柄失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。DelegateJobs.list 仅在本代任务已停止时返回 stopEvidence，completed 表示停止信号未能阻止完成。未收到证据不能推定中断。原委派列表按 toolUseId 显示停止证据，任务只有宿主停止状态时显示宿主已停止等待。server.ts 在账号就绪后调用 bindLocalDelegates。通用后端按旧 Codex 首包 120 秒、无输出 10 分钟和 Pi 无活动 15 分钟计时；工具停滞放宽到 30 分钟，待答、审批和压缩期间暂停。
 
 - 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。旧 resources/index.ts 独立保留原资源行为。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。
 

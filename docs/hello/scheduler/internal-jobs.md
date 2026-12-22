@@ -11,7 +11,7 @@ paths:
 
 ## 概要
 
-`server/src` 里登记到单例 `scheduler` 的内部任务共 57 处调用：46 处 `register` / `upsertKeyed`，11 处 `observe`。用户定时任务走 `scheduler/tasks.ts`，不在此表，见 tasks.md。
+`server/src` 里登记到单例 `scheduler` 的内部任务共 58 处调用：46 处 `register` / `upsertKeyed`，12 处 `observe`。用户定时任务走 `scheduler/tasks.ts`，不在此表，见 tasks.md。
 
 表中「位置」相对 `server/src/`；`<n>` 是进程内实例序号。`observe` 条目不由调度器执行，快照里固定为 memory / low、非 critical（`engine.ts` `snapshot`）；未传 owner 的显示为 `observe`。cost 未传时默认 low。
 
@@ -43,6 +43,7 @@ paths:
 | `delegate.claude.compact.watchdog:<sessionId>:<uuid>` | Claude 委派压缩看门狗 | memory / low | delay：无输出 10 分钟，有输出即 `reschedule` | `session:<sessionId>` | **是** | `delegate/claudeBackend.ts:1356` |
 | `delegate.codex.pool-sweep:codex-<n>` | Codex 委派进程池回收 | memory / low | interval 默认 60 秒 | `pool:codex-<n>` | 否 | `delegate/codexAppServer.ts:978` |
 | `delegate.codex.watchdog:<n>:<threadId>` | Codex 委派运行看门狗 | observe | 原生 timeout：首包、输出、工具停滞 | `session:<threadId>` | 否 | `delegate/codexAppServer.ts:1309` |
+| `delegate.engine.watchdog:<uuid>` | 引擎委派运行看门狗 | observe | 原生 timeout：首包、输出、工具停滞；待答与压缩暂停 | `session:<sid>` | 否 | `engine/host/delegateBackend.ts` |
 | `delegate.job.watchdog:<toolUseId>` | 委派任务运行与收尾看门狗 | observe | 原生 timeout：时限、告警、收尾倒计时 | `delegate:<conversationId 或 toolUseId>` | 否 | `delegate/jobs.ts:2618` |
 | `delegate.pi.idle-watchdog:<sessionId>:<uuid>` | Pi 委派运行看门狗 | memory / low | delay 30 秒（取它与无输出时限的较小值），`setNextAt` 续排 | `session:<sessionId>` | **是** | `delegate/piBackend.ts:617` |
 | `delegate.quota-expiry:<n>` | 委派额度记录到期 | memory / low | once：最早到期时刻（至少 1 秒后），有订阅者时才登记 | `delegate:quota` | 否 | `delegate/quota.ts:192` |
