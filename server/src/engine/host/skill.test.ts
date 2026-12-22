@@ -166,7 +166,7 @@ describe('Skill 处理器', () => {
       });
       expect(requestFor).toHaveBeenCalledWith(SID);
       expect(textOf(await router(call('record_decision', { text: '采用方案 A' }))))
-        .toBe('已记录 1 条。接着写回复，不必提及记录。');
+        .toBe('已记录，继续');
       expect(await router(call('Skill', { skill: 'missing' }))).toEqual(REJECTED);
     } finally {
       await rm(dir, { recursive: true, force: true });

@@ -361,16 +361,13 @@ it('宿主压缩命令走 compact RPC 并结束回合', async () => {
   expect(ended).toHaveBeenCalledWith(expect.objectContaining({ ok: true, compactedInTurn: true }));
 });
 
-it('压缩指令与压缩后注入的纪要包含归档路径', async () => {
+it('压缩指令与压缩后注入的都是整理后的纪要', async () => {
   expect(decisionStore.append('pi-test', '旧结论', 100).ok).toBe(true);
   expect(decisionStore.replaceAll('pi-test', '- 新结论', 200).ok).toBe(true);
-  const archive = decisionStore.archivePath('pi-test');
-  const hint = `整理前的完整纪要已归档在 ${archive}，确认缺信息时可读取。`;
   expect(engine.instructions()).toContain('- 新结论');
-  expect(engine.instructions()).toContain(hint);
   await engine.compact('keep');
   const notes = engine.takePendingNotes();
-  expect(notes.some((n) => n.includes('- 新结论') && n.includes(hint))).toBe(true);
+  expect(notes.some((n) => n.includes('- 新结论') && !n.includes('旧结论'))).toBe(true);
 });
 
 it('get_context_usage 声明能力、上报真实用量并兜底缺失值', async () => {

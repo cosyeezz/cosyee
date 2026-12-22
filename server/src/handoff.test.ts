@@ -1147,6 +1147,12 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(instruction).not.toContain('record_decision(all=');
     expect(instruction.endsWith('新会话首先处理用户这条消息：\n第一条\n\n第二条')).toBe(true);
     expect(buildHandoffInstruction([])).toContain('当前纪要：无');
+
+    const copied = buildHandoffInstruction([{ text: '必须用 npm', at: 1 }], ['第一条'], undefined, { notesCopied: true });
+    expect(copied).toContain('纪要会完整复制给新会话，说明里不要重抄');
+    expect(copied).not.toContain('必须用 npm');
+    expect(copied).not.toContain('当前纪要');
+    expect(copied.endsWith('新会话首先处理用户这条消息：第一条')).toBe(true);
   });
 
   it('连续交接 A→B→C 时 B 只保留自己的纪要，C 从空白开始', async () => {
@@ -1172,7 +1178,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     const h = makeHarness();
     const decisions = (h.manager as any).decisionStore as DecisionStore;
     decisions.append(SID, '必须用 npm，不用 pnpm。\n统一叫纪要。');
-    const file = path.join(dir, 'decisions', `${SID}.md`);
+    const file = decisions.filePath(SID);
     const before = fs.readFileSync(file);
 
     const received: Array<{ t: string; sessionId?: string; items?: unknown[] }> = [];

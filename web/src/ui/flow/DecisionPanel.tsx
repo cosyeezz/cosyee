@@ -30,39 +30,93 @@ export function decisionActivity(turns: readonly Turn[]): { live: boolean; busy:
   return { live, busy };
 }
 
-const DecisionRow = memo(function DecisionRow({ index, item, onCorrect }: {
+/** 读取编号详情的原文；不存在返回 null */
+export type LoadNoteDetail = (id: string) => Promise<string | null>;
+
+/** 拆出行尾的 #<编号>（可以有多个） */
+export function splitDetailIds(text: string): { body: string; ids: string[] } {
+  const match = /(?:^|\s)((?:#\d{1,9}[\s、，,]*)+)$/.exec(text);
+  if (!match) return { body: text, ids: [] };
+  return { body: text.slice(0, match.index).trimEnd(), ids: [...new Set(match[1]!.match(/\d+/g))] };
+}
+
+/** 一条编号详情：点开时读取，每次重新点开都取最新内容 */
+function NoteDetail({ id, load }: { id: string; load: LoadNoteDetail }) {
+  const [state, setState] = useState<{ text?: string; error?: string }>({});
+  useEffect(() => {
+    let alive = true;
+    setState({});
+    load(id).then(
+      (text) => { if (alive) setState(text === null ? { error: `没有找到 #${id} 的详情` } : { text }); },
+      (e: unknown) => { if (alive) setState({ error: `读取失败：${e instanceof Error ? e.message : String(e)}` }); },
+    );
+    return () => { alive = false; };
+  }, [id, load]);
+  return (
+    <div className="cz-decision__note" role="region" aria-label={`#${id} 详情`}>
+      {state.error !== undefined
+        ? <div className="cz-decision__note-state" role="alert">{state.error}</div>
+        : state.text === undefined
+          ? <div className="cz-decision__note-state">正在读取…</div>
+          : <Markdown text={state.text} className="cz-flow__md--small" />}
+    </div>
+  );
+}
+
+const DecisionRow = memo(function DecisionRow({ index, item, onCorrect, loadDetail }: {
   index: number;
   item: Decision;
   onCorrect?: (text: string) => void;
+  loadDetail?: LoadNoteDetail;
 }) {
+  const [noteId, setNoteId] = useState<string | null>(null);
+  const { body, ids } = useMemo(
+    () => (loadDetail ? splitDetailIds(item.text) : { body: item.text, ids: [] }),
+    [item.text, loadDetail],
+  );
   const [open, setOpen] = useState(false);
   const toggle = useCallback(() => setOpen((v) => !v), []);
   const close = useCallback(() => setOpen(false), []);
   const num = index + 1;
-  const title = decisionTitle(item.text, TITLE_ROW_MAX) || '（空）';
+  const title = decisionTitle(body, TITLE_ROW_MAX) || '（空）';
   const stamp = item.at ? formatStamp(item.at) : '';
   const tip = `#${num} ${title}${stamp ? ` · ${stamp}` : ''}`;
 
   return (
     <li className="cz-flow__pitem cz-decision__item">
-      <button
-        type="button"
-        className={`cz-flow__agent-row cz-flow__pitem-row cz-decision__row${open ? ' is-open' : ''}`}
-        aria-expanded={open}
-        aria-label={`第 ${num} 条纪要：${title}`}
-        title={tip}
-        onClick={toggle}
-      >
-        <span className="cz-decision__no">#{num}</span>
-        <span className="cz-flow__agent-title">{title}</span>
-        {stamp && <span className="cz-decision__time">{stamp}</span>}
-        <Icon name="chevron" size={14} open={open} />
-      </button>
+      <div className="cz-decision__line">
+        <button
+          type="button"
+          className={`cz-flow__agent-row cz-flow__pitem-row cz-decision__row${open ? ' is-open' : ''}`}
+          aria-expanded={open}
+          aria-label={`第 ${num} 条纪要：${title}`}
+          title={tip}
+          onClick={toggle}
+        >
+          <span className="cz-decision__no">#{num}</span>
+          <span className="cz-flow__agent-title">{title}</span>
+          {stamp && <span className="cz-decision__time">{stamp}</span>}
+          <Icon name="chevron" size={14} open={open} />
+        </button>
+        {ids.map((id) => (
+          <button
+            key={id}
+            type="button"
+            className={`cz-decision__ref${noteId === id ? ' is-open' : ''}`}
+            aria-expanded={noteId === id}
+            aria-label={`#${id} 详情`}
+            onClick={() => setNoteId((cur) => (cur === id ? null : id))}
+          >
+            #{id}
+          </button>
+        ))}
+      </div>
+      {loadDetail && noteId !== null && ids.includes(noteId) && <NoteDetail id={noteId} load={loadDetail} />}
       {open && (
         <div className="cz-flow__pdetail cz-decision__detail" role="region" aria-label={`第 ${num} 条纪要`}>
           {stamp && <div className="cz-flow__pdetail-note cz-decision__detail-time">#{num} · {stamp}</div>}
           <div className="cz-flow__pdetail-scroll">
-            <Markdown text={item.text} className="cz-flow__md--small" />
+            <Markdown text={body} className="cz-flow__md--small" />
           </div>
           <div className="cz-decision__foot">
             {onCorrect && (
@@ -89,11 +143,13 @@ function archiveStamp(at: string): string {
   return Number.isFinite(ts) ? formatStamp(ts) : at;
 }
 
-export const DecisionList = memo(function DecisionList({ items, onCorrect, sessionId, archived = 0 }: {
+export const DecisionList = memo(function DecisionList({ items, onCorrect, sessionId, archived = 0, loadDetail }: {
   items: readonly Decision[];
   onCorrect?: (text: string) => void;
   sessionId?: string | null;
   archived?: number;
+  /** 读取编号详情；不传时编号按普通文字显示。引用要稳定，否则会重复读取 */
+  loadDetail?: LoadNoteDetail;
 }) {
   const digitsCls = items.length >= 100 ? ' is-3d' : items.length >= 10 ? ' is-2d' : '';
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -157,7 +213,7 @@ export const DecisionList = memo(function DecisionList({ items, onCorrect, sessi
     <>
       <ul className={`cz-flow__agents-list cz-decision__list${digitsCls}`}>
         {items.map((d, idx) => (
-          <DecisionRow key={`${idx}-${d.at}`} index={idx} item={d} onCorrect={onCorrect} />
+          <DecisionRow key={`${idx}-${d.at}`} index={idx} item={d} onCorrect={onCorrect} loadDetail={loadDetail} />
         ))}
       </ul>
       {archived > 0 && (
