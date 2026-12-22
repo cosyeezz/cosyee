@@ -91,3 +91,67 @@ it('保存期间不提前翻转也不重复提交，失败保持原值并在对�
   expect(toggle(0).hasAttribute('aria-disabled')).toBe(false);
   expect(document.activeElement).toBe(toggle(0));
 });
+
+const placed = (saved: 'direct' | 'wsl2', active: 'direct' | 'wsl2' | null, base = state(true)): FeatureState =>
+  ({ ...base, placement: { saved, active } });
+const group = () => host.querySelector<HTMLElement>('[aria-label="新引擎运行位置"]');
+const place = (label: string) => [...group()!.querySelectorAll('button')].find((b) => b.textContent === label)!;
+const chosen = () => [...group()!.querySelectorAll('[aria-checked=true]')].map((b) => b.textContent);
+const answer = (engineV2: FeatureState) => http.mockResolvedValueOnce(Response.json({ features: map(engineV2) }));
+
+it.each([
+  ['旧服务端没有这一项', state(true)],
+  ['格式不对', { ...state(true), placement: { saved: 'cloud', active: null } } as unknown as FeatureState],
+  ['新引擎没有开启', placed('wsl2', null, state(false))],
+])('不显示运行位置：%s', async (_name, engineV2) => {
+  answer(engineV2);
+  await mount();
+  await open();
+  expect(toggle(0)).toBeTruthy();
+  expect(group()).toBeNull();
+});
+
+it('切换运行位置随新引擎一起保存，普通开关不带位置', async () => {
+  answer(placed('direct', 'direct'));
+  await mount();
+  await open();
+  expect(chosen()).toEqual(['本机']);
+  expect(host.textContent).toContain('直接使用本机网络');
+  await act(async () => place('本机').click());
+  expect(http).toHaveBeenCalledTimes(1);
+
+  let reply!: (response: Response) => void;
+  http.mockReturnValueOnce(new Promise((resolve) => { reply = resolve; }));
+  act(() => place('虚拟机').focus());
+  await act(async () => place('虚拟机').click());
+  expect(http.mock.calls[1][1]?.body).toBe('{"id":"engineV2","enabled":true,"placement":"wsl2"}');
+  // 保存中不提前切换、不重复提交，键盘焦点留在原处
+  expect(chosen()).toEqual(['本机']);
+  expect(group()!.getAttribute('aria-disabled')).toBe('true');
+  expect(document.activeElement).toBe(place('虚拟机'));
+  await act(async () => place('虚拟机').click());
+  expect(http).toHaveBeenCalledTimes(2);
+  await act(async () => reply(Response.json({ features: map(placed('wsl2', 'direct')) })));
+  expect(chosen()).toEqual(['虚拟机']);
+  expect(document.activeElement).toBe(place('虚拟机'));
+  expect(group()!.hasAttribute('aria-disabled')).toBe(false);
+  for (const text of ['重启后改用虚拟机', '只有 Codex 与 Pi', '服务会拒绝启动', '请在方便时手动重启服务']) expect(host.textContent).toContain(text);
+
+  answer(placed('wsl2', 'direct', state(false, true)));
+  await click(0);
+  expect(http.mock.calls[2][1]?.body).toBe('{"id":"engineV2","enabled":false}');
+  expect(host.textContent).toContain('重启后关闭');
+});
+
+it('改回本机等待重启；由环境变量固定时显示实际位置且不能改', async () => {
+  answer(placed('direct', 'wsl2'));
+  await mount();
+  await open();
+  expect(host.textContent).toContain('重启后改用本机');
+  answer(placed('direct', 'wsl2', state(true, true, true)));
+  await click(0);
+  expect(host.textContent).toContain('由环境变量固定');
+  expect(host.textContent).not.toContain('重启后改用');
+  expect(chosen()).toEqual(['虚拟机']);
+  expect(place('本机').disabled).toBe(true);
+});

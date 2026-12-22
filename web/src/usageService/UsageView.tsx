@@ -182,8 +182,9 @@ function Panel({ port, entry, compact }: Props) {
       <div className="us-grid">{([['account', '账号'], ['session', '执行会话'], ['task', '任务'], ['model', '实际模型'], ['engine', '引擎'], ['purpose', '用途']] as const).map(([key, label]) =>
         <label key={key}>{label}<TextField disabled={key === 'account' && draft.allAccounts} required={key === 'account'} value={draft[key] ?? ''} placeholder="全部"
           onChange={e => setDraft({ ...draft, [key]: e.target.value.trim() || (key === 'account' ? '' : undefined) })} /></label>)}</div>
-      <div className="us-actions">{([1, 7, 30, 90, 180] as const).map(days => <Chip key={days} selected={draft.days === days}
+      <div className="us-actions">{([1, 7, 30, 90, 180, 365, 730] as const).map(days => <Chip key={days} selected={draft.days === days}
         onClick={() => setDraft({ ...draft, days })}>{days} 天</Chip>)}</div>
+      {draft.days > 90 && <p>请求明细只保留近 90 天，更早的只有汇总。</p>}
       <div className="us-actions"><Chip selected={draft.allAccounts} onClick={() => setDraft({ ...draft, account: draft.account || entry.account, allAccounts: !draft.allAccounts })}>全部授权账号</Chip>
         <Chip selected={draft.risk} onClick={() => setDraft({ ...draft, risk: !draft.risk })}>仅风险</Chip>
         {draft.session && <Chip selected={draft.descendants} onClick={() => setDraft({ ...draft, descendants: !draft.descendants })}>包含子任务</Chip>}

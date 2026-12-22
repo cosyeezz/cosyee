@@ -5,7 +5,7 @@ import './HealthPanel.css';
 type Reading = { value?: number };
 type Overview = {
   health: { status: string; rows: { service: string; samples: number; state: string; availability: Reading }[] };
-  rows: { metric: string; service: string; at: number; status: string; n?: number; p50?: number; p95?: number; p99?: number; error?: number }[];
+  rows: { metric: string; name?: string; unit?: string; service: string; at: number; status: string; n?: number; p50?: number; p95?: number; p99?: number; error?: number }[];
   resources?: Record<string, Reading>;
   stats: { dropped: number; lost: number; sourceLoss: number; deliveryLoss: number };
 };
@@ -50,8 +50,8 @@ function Metrics({ data: { health, rows, resources, stats } }: { data: Overview 
     <h3>指标</h3>
     {!rows.length && <p>暂无指标样本</p>}
     {rows.map((row, i) => <div className="cz-health-row" key={`${row.service}-${row.metric}-${row.at}-${i}`}>
-      <strong>{row.service} · {names[row.metric] ?? row.metric}</strong><span>{row.status}</span>
-      {row.n != null && <span>{row.n} 次 · 错误率 {format(row.error, '%')} · P50 / P95 / P99：{format(row.p50)} / {format(row.p95)} / {format(row.p99)} ms</span>}
+      <strong>{row.service} · {row.name ?? names[row.metric] ?? row.metric}</strong><span>{row.status}</span>
+      {row.n != null && <span>{row.n} 次{row.unit !== 'count' && <> · 错误率 {format(row.error, '%')} · P50 / P95 / P99：{format(row.p50)} / {format(row.p95)} / {format(row.p99)} ms</>}</span>}
     </div>)}
   </>;
 }

@@ -127,6 +127,10 @@ export function applyTitles(list: StreamTab[], titles: TitleMap): StreamTab[] {
   return changed ? out : list;
 }
 
+/** 虚拟机浏览器准备期间只有 display 与 progress，其余字段用默认值补齐 */
+export type StreamStatus = Omit<BrowserStateMsg, 'type'> & { progress?: string };
+const EMPTY_STATUS = { viewing: null, paused: false, tabOwner: null, ai: { active: false } };
+
 export interface BrowserStream {
   state: StreamState;
   /** 断线后下一次自动重连还有几秒（state = reconnecting 时） */
@@ -139,7 +143,7 @@ export interface BrowserStream {
   /** 所有标签页（活动页的地址跟着 url 消息更新） */
   tabs: StreamTab[];
   /** 服务端的 cosyee_state；还没收到时为 null */
-  status: Omit<BrowserStateMsg, 'type'> | null;
+  status: StreamStatus | null;
   /** 等用户回答的原生界面，按到达顺序 */
   overlays: BrowserOverlay[];
   /** 本地先收起一个弹层（已回答） */
@@ -176,7 +180,7 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
   const [tab, setTab] = useState<{ url: string; title: string } | null>(null);
   const [tabs, setTabs] = useState<StreamTab[]>([]);
   const [serverTabs, setServerTabs] = useState<ServerTabsState>(NO_SERVER_TABS);
-  const [status, setStatus] = useState<Omit<BrowserStateMsg, 'type'> | null>(null);
+  const [status, setStatus] = useState<StreamStatus | null>(null);
   const [overlays, setOverlays] = useState<BrowserOverlay[]>([]);
   const [nonce, setNonce] = useState(0);
   const wsRef = useRef<WebSocket | null>(null);
@@ -305,9 +309,11 @@ export function useBrowserStream(canvasRef: RefObject<HTMLCanvasElement>, profil
         setTabs((list) => applyTitles(list, map));
       } else if (m.type === 'cosyee_tabs') {
         setServerTabs(parseServerTabs(m));
+        // 已有页签列表：准备阶段结束
+        setStatus((s) => (s?.progress ? { ...s, progress: undefined } : s));
       } else if (m.type === 'cosyee_state') {
-        const { type: _t, ...rest } = m as unknown as BrowserStateMsg;
-        setStatus(rest);
+        const { type: _t, ...rest } = m as unknown as BrowserStateMsg & StreamStatus;
+        setStatus({ ...EMPTY_STATUS, ...rest });
       } else if (typeof m.type === 'string' && OVERLAY_TYPES.has(m.type) && typeof m.id === 'string') {
         const o = m as unknown as BrowserOverlay;
         setOverlays((list) => [...list.filter((x) => x.id !== o.id), o]);

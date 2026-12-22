@@ -1,6 +1,6 @@
 export type Entry = { machine: string; account: string; session?: string };
 export type Filter = Entry & {
-  model?: string; task?: string; days: 1 | 7 | 30 | 90 | 180;
+  model?: string; task?: string; days: 1 | 7 | 30 | 90 | 180 | 365 | 730;
   risk?: boolean; descendants?: boolean; engine?: string; purpose?: string;
   // Explicit opt-in; account remains the entry scope, never an authorization grant.
   allAccounts?: boolean;

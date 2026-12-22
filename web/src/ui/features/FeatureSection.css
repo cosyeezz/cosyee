@@ -36,3 +36,18 @@
 .cz-features__error {
   color: var(--danger);
 }
+
+.cz-features__place {
+  display: grid;
+  justify-items: start;
+  gap: var(--sp-2);
+}
+
+.cz-features__notes {
+  display: grid;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}

@@ -1,4 +1,4 @@
-// 新功能与新引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度）
+// 新功能与新引擎预览：?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>（&h=<px> 面板高度，&placement=wsl2 运行位置选虚拟机）
 // 全部用合成数据拦截请求，不连服务端。off：三个功能都没开启，只剩开关本身。
 import { useMemo, useState } from 'react';
 import {
@@ -7,7 +7,7 @@ import {
   type EngineSkillInfo, type EngineToolInfo,
 } from '@cosyee/shared';
 import type { EngineId } from '../core/api';
-import { useFeatures, type FeatureId, type FeatureMap } from '../core/features';
+import { useFeatures, type EnginePlacement, type FeatureId, type FeatureMap } from '../core/features';
 import { EngineResources, EngineSessionPanel } from '../engine/EngineSessionPanel';
 import { useEngineCatalog, useEngineSession } from '../engine/queries';
 import { mockContextUsage, mockWorkspaces } from '../mock/shell';
@@ -40,7 +40,8 @@ const scene: Case = pick(CASES, 'case');
 const now = Date.now();
 
 let features: FeatureMap = {
-  engineV2: { saved: true, active: scene !== 'off', locked: false },
+  engineV2: { saved: true, active: scene !== 'off', locked: false,
+    placement: { saved: query.get('placement') === 'wsl2' ? 'wsl2' : 'direct', active: scene === 'off' ? null : 'direct' } },
   usageV2: { saved: scene !== 'off', active: false, locked: false },
   observability: { saved: scene !== 'off', active: scene !== 'off', locked: scene !== 'off' },
 };
@@ -121,7 +122,8 @@ const health = {
       { service: 'gateway', samples: 40, state: 'unavailable', availability: { value: 0.61 } },
     ],
   },
-  rows: none ? [] : [metric('server', 'switch', 42), metric('server', 'text', 380), metric('gateway', 'queue', 12)],
+  rows: none ? [] : [metric('server', 'switch', 42), metric('server', 'text', 380), metric('gateway', 'queue', 12),
+    { metric: 'runtime.accept', service: 'Runtime', name: '回合受理', unit: 'count', at: now, status: '实测', n: 36 }],
   resources: none ? undefined : { cores: { value: 16 }, memoryFree: { value: 9e9 }, memoryTotal: { value: 34e9 }, rss: { value: 4e8 } },
   stats: { dropped: 0, lost: 0, sourceLoss: none ? 0 : 3, deliveryLoss: 0 },
 };
@@ -134,7 +136,11 @@ const list = <T,>(items: T[]) => (none ? [] : items);
 function answer(path: string, body: Record<string, unknown>): unknown {
   if (path === '/api/features') {
     const id = body.id as FeatureId | undefined;
-    if (id) features = { ...features, [id]: { ...features[id], saved: body.enabled === true } };
+    if (id) {
+      const { placement } = features[id];
+      const saved = body.placement as EnginePlacement | undefined;
+      features = { ...features, [id]: { ...features[id], saved: body.enabled === true, placement: placement && saved ? { ...placement, saved } : placement } };
+    }
     return { features };
   }
   if (path === '/api/engines') return engines;

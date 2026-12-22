@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BrowserStatus } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { BrowserPanel, type BrowserPanelProps } from './BrowserPanel';
+import type { StreamStatus } from './useBrowserStream';
 import { BrowserWindowApp } from './BrowserWindowApp';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -12,19 +13,21 @@ import { BrowserWindowApp } from './BrowserWindowApp';
 
 const stream = vi.hoisted(() => ({
   views: [] as Array<'full' | 'state' | undefined>,
+  state: 'open',
+  status: null as StreamStatus | null,
 }));
 
 vi.mock('./useBrowserStream', () => ({
   useBrowserStream: (_canvasRef: unknown, _profile: string, _enabled: boolean, opts: { view?: 'full' | 'state' } = {}) => {
     stream.views.push(opts.view);
     return {
-      state: 'open',
+      state: stream.state,
       retryIn: null,
       error: null,
       page: null,
       tab: null,
       tabs: [],
-      status: null,
+      status: stream.status,
       overlays: [],
       dropOverlay: () => {},
       send: () => {},
@@ -50,6 +53,8 @@ const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0))
 
 beforeEach(() => {
   stream.views.length = 0;
+  stream.state = 'open';
+  stream.status = null;
   vi.spyOn(api, 'browserStatus').mockResolvedValue(status);
   vi.spyOn(api, 'browserMarks').mockResolvedValue({ bookmarks: [], pins: [] });
 });
@@ -157,4 +162,16 @@ it('独立窗口在 bootstrap 返回前不连 full，确认本机后切 full', a
   expect(stream.views.at(-1)).toBe('full');
   await act(async () => root.unmount());
   el.remove();
+});
+
+it('虚拟机浏览器准备期间显示进度，断线时改显示重连', async () => {
+  vi.mocked(api.browserStatus).mockResolvedValue({ ...status, headless: true });
+  stream.status = { display: 'closed', viewing: null, paused: false, tabOwner: null, ai: { active: false }, progress: '正在下载浏览器' };
+  const m = await mount();
+  expect(m.el.querySelector('.cz-br__overlay')?.textContent).toBe('正在下载浏览器');
+  stream.state = 'reconnecting';
+  await m.rerender();
+  expect(m.el.querySelector('.cz-br__overlay')?.textContent).toContain('重新连接');
+  expect(m.el.textContent).not.toContain('正在下载浏览器');
+  await m.unmount();
 });

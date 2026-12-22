@@ -104,6 +104,20 @@ it('覆盖与请求状态中文化，条形图具名，明细按筛选天数且�
   await wait('近 90 天可查');
 });
 
+it('超过九十天只有汇总时先说明，应用后按所选天数查询', async () => {
+  const demo = synthetic();
+  const days: number[] = [];
+  root.render(<UsageView entry={demoAccount} port={{ ...demo,
+    query: (q, signal) => { days.push(q.filter.days); return demo.query(q, signal); } }} />);
+  await wait('模型排名');
+  const note = '请求明细只保留近 90 天';
+  await click('90 天'); await vi.waitFor(() => assert(!text().includes(note)));
+  await click('365 天'); await wait(note);
+  await click('730 天'); await wait(note);
+  await click('应用筛选');
+  await vi.waitFor(() => assert.equal(days.at(-1), 730));
+});
+
 it('账号分页、单笔依据和本页下载', async () => {
   root.render(<UsageView port={synthetic()} entry={demoAccount} />);
   await wait('模型排名');

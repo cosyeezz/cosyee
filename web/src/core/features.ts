@@ -3,6 +3,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 export const FEATURE_IDS = ['engineV2', 'usageV2', 'observability'] as const;
 export type FeatureId = typeof FEATURE_IDS[number];
 
+/** 新引擎运行位置：本机，或 WSL2 虚拟机 */
+export type EnginePlacement = 'direct' | 'wsl2';
+
 export interface FeatureState {
   /** 已保存的设置，重启服务后采用 */
   saved: boolean;
@@ -10,8 +13,12 @@ export interface FeatureState {
   active: boolean;
   /** 由环境变量固定，界面不能改 */
   locked: boolean;
+  /** 只有新引擎有；旧服务端没有这一项。active 为 null 表示当前没有启用新引擎 */
+  placement?: { saved: EnginePlacement; active: EnginePlacement | null };
 }
 export type FeatureMap = Record<FeatureId, FeatureState>;
+
+const isPlacement = (value: unknown): value is EnginePlacement => value === 'direct' || value === 'wsl2';
 
 /** 格式不对按服务端不支持处理，不拿半份数据显示开关。 */
 function parse(data: unknown): FeatureMap | null {
@@ -22,6 +29,10 @@ function parse(data: unknown): FeatureMap | null {
     const item = source[id];
     if (typeof item?.saved !== 'boolean' || typeof item.active !== 'boolean' || typeof item.locked !== 'boolean') return null;
     result[id] = { saved: item.saved, active: item.active, locked: item.locked };
+  }
+  const placement = source.engineV2?.placement;
+  if (placement && isPlacement(placement.saved) && (placement.active === null || isPlacement(placement.active))) {
+    result.engineV2.placement = { saved: placement.saved, active: placement.active };
   }
   return result;
 }
@@ -40,9 +51,10 @@ export async function loadFeatures(signal?: AbortSignal): Promise<FeatureMap | n
   return parse(await response.json().catch(() => null));
 }
 
-export async function saveFeature(id: FeatureId, enabled: boolean): Promise<FeatureMap> {
+/** 不传 placement 时服务端保留已保存的位置。 */
+export async function saveFeature(id: FeatureId, enabled: boolean, placement?: EnginePlacement): Promise<FeatureMap> {
   const response = await fetch('/api/features', {
-    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, enabled }),
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, enabled, placement }),
   });
   if (!response.ok) throw await failure(response);
   const features = parse(await response.json().catch(() => null));
@@ -61,7 +73,7 @@ export interface FeatureControl {
   error?: FeatureError;
   /** 正在保存的开关 */
   busy?: FeatureId;
-  save: (id: FeatureId, enabled: boolean) => void;
+  save: (id: FeatureId, enabled: boolean, placement?: EnginePlacement) => void;
   reload: () => void;
 }
 
@@ -90,12 +102,12 @@ export function useFeatures(ready: boolean): FeatureControl {
     return () => controller.abort();
   }, [ready, attempt]);
 
-  const save = useCallback((id: FeatureId, enabled: boolean) => {
+  const save = useCallback((id: FeatureId, enabled: boolean, placement?: EnginePlacement) => {
     if (saving.current) return;
     saving.current = true;
     setBusy(id);
     setError(undefined);
-    saveFeature(id, enabled).then(
+    saveFeature(id, enabled, placement).then(
       (next) => { if (alive.current) setFeatures(next); },
       (reason) => { if (alive.current) setError({ id, message: text(reason) }); },
     ).finally(() => {

@@ -1,7 +1,7 @@
 // 内置浏览器面板调试页：http://127.0.0.1:5273/?dev=browser-panel
 // 用假的接口和推流渲染真实的 BrowserPanel，不连服务端、不启动 Chrome。
 // 参数：remote=1 远程布局；headless=1 没有窗口的主机；owner=user 用户暂停了当前页签；ai=main|child AI 正在操作；
-//       display=front|hidden|closed；case=alert|confirm|prompt|select|file|auth|down|missing|blank|multi（多代理页签）；
+//       display=front|hidden|closed；case=alert|confirm|prompt|select|file|auth|down|missing|blank|preparing（虚拟机准备中）|multi（多代理页签）；
 //       pop=1 独立窗口；popover=1 窄栏页签列表展开；menu=1 页签右键菜单展开
 import '../styles/tokens.css';
 import '../styles/motion.css';
@@ -99,6 +99,10 @@ class MockSocket extends EventTarget {
       }
       this.readyState = 1;
       this.onopen?.();
+      if (kase === 'preparing') {
+        this.push({ type: 'cosyee_state', display: 'closed', progress: '正在检查账号出口并准备虚拟机浏览器，首次安装可能需要几分钟。' });
+        return;
+      }
       this.push({ type: 'cosyee_state', ...state });
       this.push({ type: 'tabs', tabs });
       this.push({ type: 'cosyee_titles', tabs });

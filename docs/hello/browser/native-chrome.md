@@ -51,7 +51,7 @@ paths:
 - CDP 建页不能指定窗口 ID。Windows 仅剩保活窗时，并发代理建页先合并恢复一个后台主窗。主窗、保活窗和含用户标签的共享窗不按代理专窗隐藏，用户标签窗口未解析时跳过本轮隐藏。
 - `BrowserSession.runningCdpUrl()` 只读运行中实例地址，登录观察不启动浏览器。主窗识别与恢复快照按实例排除已登记的后台核验页。
 - Windows 调出和切换窗口时，`chrome.ts` 的 `front(targetId)` 通过 `windowOf(targetId)` 定位所选页签所在的窗口。切换窗口不改变页签归属。
-- 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。可见标签 1 秒轮询和子进程/标签 2 秒轮询在调度面板只读登记。`browser.idle` 按身份排程空闲关闭，`browser.upload.cleanup` 按身份和上传批次排程临时目录清理。
+- 推流用 `cosyee_tabs` 带全体可操作页签的归属、暂停和活跃状态，用 `cosyee_state` 带当前查看页状态。虚拟机浏览器准备期间的 `cosyee_state` 只有 `display` 和 `progress`，前端对缺失字段补默认值（`useBrowserStream.ts`），把 `progress` 显示为画面遮罩，收到 `cosyee_tabs` 后清除；断线重连遮罩优先。首个 `full` 面板可传 `session` 选当前会话的页，已有 `full` 时新连接沿用共享画面。面板可发 `session_context` 显式切换，当前页暂停时保留画面。页签轮询在暂停期间继续。可见标签 1 秒轮询和子进程/标签 2 秒轮询在调度面板只读登记。`browser.idle` 按身份排程空闲关闭，`browser.upload.cleanup` 按身份和上传批次排程临时目录清理。
 - 编排与接口（`manager.ts`、`http.ts`、`server.ts`）：
   - `GET /api/browser` 返回 `headless` 及每个身份的 `display`（`'closed'|'hidden'|'front'|'normal'|'headless'`）与 `owner`（`'ai'|'user'`）；`POST /api/browser/profiles/:id/stop` 停止 Chrome 时保持现有推流连接不自动拉起；
   - `POST /api/browser/control` 可带 `targetId`，默认当前查看页。`POST /api/browser/tab` 可移交、关闭代理页签，`GET /api/browser/targets` 列出可移交的活跃调用方。`GET /api/browser/agent/cdp?profile=&caller=` 返回纯文本 ws 地址，调用方有页且全部暂停时等待最多 30 秒，超时返回 409，包装脚本退出码为 7。

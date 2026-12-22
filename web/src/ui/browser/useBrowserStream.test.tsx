@@ -2,7 +2,7 @@
 import { act, createRef, type RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { useBrowserStream } from './useBrowserStream';
+import { useBrowserStream, type BrowserStream } from './useBrowserStream';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -26,6 +26,9 @@ class FakeWs {
   open() {
     this.readyState = 1;
     this.onopen?.();
+  }
+  message(body: object) {
+    this.onmessage?.({ data: JSON.stringify(body) });
   }
   frame(seq: number, data: string) {
     this.onmessage?.({ data: JSON.stringify({ type: 'frame', seq, data, metadata: { deviceWidth: 800, deviceHeight: 600 } }) });
@@ -62,13 +65,14 @@ afterEach(() => {
 function mount(view: 'full' | 'state') {
   const canvas: RefObject<HTMLCanvasElement> = createRef<HTMLCanvasElement>() as RefObject<HTMLCanvasElement>;
   (canvas as { current: HTMLCanvasElement }).current = document.createElement('canvas');
+  const out: { current?: BrowserStream } = {};
   function Harness() {
-    useBrowserStream(canvas, 'default', true, { view });
+    out.current = useBrowserStream(canvas, 'default', true, { view });
     return null;
   }
   const root = createRoot(document.createElement('div'));
   act(() => root.render(<Harness />));
-  return { ws: FakeWs.all.at(-1)!, unmount: () => act(() => root.unmount()) };
+  return { ws: FakeWs.all.at(-1)!, out, unmount: () => act(() => root.unmount()) };
 }
 
 const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
@@ -113,5 +117,21 @@ it('收帧立即 ack，正在画时只保留最新一帧', async () => {
   await flush();
   expect(drawn).toEqual([1, 3]);
   expect(pending).toHaveLength(0);
+  unmount();
+});
+
+it('准备期间的状态缺字段时补默认值，收到页签列表后清掉进度', () => {
+  const { ws, out, unmount } = mount('full');
+  act(() => ws.open());
+  act(() => ws.message({ type: 'cosyee_state', display: 'closed', progress: '正在下载浏览器' }));
+  expect(out.current!.status).toEqual({
+    display: 'closed', progress: '正在下载浏览器', viewing: null, paused: false, tabOwner: null, ai: { active: false },
+  });
+  act(() => ws.message({ type: 'cosyee_tabs', tabs: [] }));
+  expect(out.current!.status?.progress).toBeUndefined();
+  expect(out.current!.status?.display).toBe('closed');
+  // 完整状态原样采用
+  act(() => ws.message({ type: 'cosyee_state', display: 'headless', viewing: 't1', paused: true, tabOwner: 'user', ai: { active: true } }));
+  expect(out.current!.status).toEqual({ display: 'headless', viewing: 't1', paused: true, tabOwner: 'user', ai: { active: true } });
   unmount();
 });

@@ -633,6 +633,8 @@ export function BrowserPanel({ mode = 'panel', onClose, onPick, focus, link, onP
                 <p>{stream.error ?? '与浏览器的连接断开了'}，{stream.retryIn ? `${stream.retryIn} 秒后` : '正在'}重新连接…</p>
                 <button type="button" className="cz-br__action" onClick={stream.reconnect}>立即重连</button>
               </div>
+            ) : stream.status?.progress ? (
+              <div className="cz-br__overlay" role="status"><p>{stream.status.progress}</p></div>
             ) : (
               stream.state === 'connecting' && !stream.page && <div className="cz-br__overlay">正在启动浏览器…</div>
             )}
