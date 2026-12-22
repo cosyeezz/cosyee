@@ -75,6 +75,30 @@ it.each(['off', 'missing', 'bound'])('界面拓扑 %s：读取不安装，拒绝
   }
 });
 
+it('浏览器身份进入拓扑，未绑定拒绝打开，绑定后只使用共用虚拟机', async () => {
+  vi.stubEnv('COSYEE_ENGINE_V2', setting);
+  guest.ensure.mockRejectedValue(new Error('unavailable'));
+  const srv = await startServer({ port: 0, stateFile: join(home, 'state.json') });
+  const post = (route: string, body: unknown) => fetch(`http://127.0.0.1:${srv.port}${route}`, { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const open = () => post('/api/browser/open', { url: 'http://example.test' });
+  try {
+    const { members } = await (await fetch(`http://127.0.0.1:${srv.port}${routes.view}`)).json();
+    const member = { kind: 'browser' as const, profileId: 'default' };
+    expect(members).toContainEqual(expect.objectContaining({ member, namespaceId: null, active: 0 }));
+    expect((await open()).status).toBe(403);
+    expect(guest.ensure).not.toHaveBeenCalled();
+    const changes: TopologyChange[] = [{ op: 'node.add', id: 'one', uri: 'socks5://127.0.0.1:1081' },
+      { op: 'namespace.create', id: 'ns', name: 'space', nodeId: 'one' }, { op: 'bind', member, namespaceId: 'ns' }];
+    const { token } = await (await post(routes.preview, { version: 0, changes })).json();
+    expect((await post(routes.apply, { version: 0, changes, token })).status).toBe(200);
+    expect((await open()).ok).toBe(false);
+    expect(guest.ensure).toHaveBeenCalledOnce();
+    const status = await (await fetch(`http://127.0.0.1:${srv.port}/api/browser`)).json();
+    expect(status.profiles.every((x: { running: boolean }) => !x.running)).toBe(true);
+  } finally { await srv.stop(); }
+});
+
 it('同一放置实例应用绑定和撤销，不把空绑定解释成直连', async () => {
   const placement = await openProcessPlacement(home, setting, { accounts: async () => [
     { ref: account, label: 'A', groupLabel: 'Codex', isDefault: false, state: 'ready' },

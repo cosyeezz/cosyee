@@ -67,7 +67,7 @@ import { createLoginStore } from './vault/loginStore.js';
 import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
-import { VmBrowserEntry, type VmBrowserServices } from './browser/vm/entry.js';
+import { VmBrowserEntry } from './browser/vm/entry.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
 import { ensureSocialPlugin } from './social/skill.js';
 import { createAgyAdapter } from './components/agy.js';
@@ -315,7 +315,6 @@ function findWebDist(): string | null {
 export interface StartOptions {
   /** 仅测试时缩短 WebSocket 心跳间隔 */
   heartbeatMs?: number;
-  vmBrowser?: VmBrowserServices;
 }
 
 const HEARTBEAT_MS = 30_000;
@@ -335,18 +334,24 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
   if (fallback) features.engineV2.active = false;
   const savedDirect = features.engineV2.active && !features.engineV2.locked;
   let topology: import('./egress/topology.js').TopologyService | undefined;
-  const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'push'> = { accounts: async () => [] };
+  const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'> = { accounts: async () => [],
+    browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} } };
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
   try {
     const { openProcessPlacement, openProcessTopology } = await import('./engine/host/processPlacement.js');
     const home = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
+    // 账号与浏览器服务稍后才创建；它们的变动由接线处调用 topology.changed()。
     const accounts = () => sources.accounts();
+    const browsers: typeof sources.browsers = {
+      list: () => sources.browsers.list(), byProfiles: ids => sources.browsers.byProfiles(ids),
+      stop: id => sources.browsers.stop(id), onChange: () => () => {},
+    };
     if (setting !== undefined || savedDirect) {
-      owned = await openProcessPlacement(home, setting ?? 'direct', { accounts, push: msg => sources.push?.(msg) });
+      owned = await openProcessPlacement(home, setting ?? 'direct', { accounts, browsers, push: msg => sources.push?.(msg) });
       topology = owned.topology;
     } else {
       // 未启用时只供查看：不推送，避免账号变化触发虚拟机查询；配置损坏也不影响启动。
-      topology = await openProcessTopology(home, { accounts }).then(x => x.topology, () => {
+      topology = await openProcessTopology(home, { accounts, browsers }).then(x => x.topology, () => {
         console.warn('[topology] 网络拓扑无法读取，本次不可查看');
         return undefined;
       });
@@ -372,7 +377,7 @@ async function assembleServer(
   features: ReturnType<typeof bootFeatures>,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
   topology: import('./egress/topology.js').TopologyService | undefined,
-  topologySources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'push'>,
+  topologySources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'>,
   owned?: import('./engine/host/processPlacement.js').ProcessPlacement,
 ): Promise<RunningServer> {
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
@@ -871,7 +876,7 @@ async function assembleServer(
   transfer.start();
   // 只有纳入成长（growth/config.json）且开关开启的 skill 才有页脚，内容按其上报点声明渲染
   const evolveFooterFor = (fullSkill: string): string | undefined => evolve.growthFooter(`skill:${fullSkill}`);
-  const vmMode = !!opts.vmBrowser || process.env.COSYEE_ENGINE_V2?.startsWith('wsl2:') === true;
+  const vmMode = !!owned?.browser;
   const browserInstall = new BrowserInstall({ rootDir: () => path.join(dataHome(), 'agent-browser') });
   const officesRoot = () => path.join(dataHome(), 'offices');
   const toolkitRoot = () => path.join(dataHome(), 'toolkit');
@@ -2405,7 +2410,11 @@ async function assembleServer(
       keepLogin.removeProfile(profileId);
     },
   });
-  const vmBrowser = vmMode ? new VmBrowserEntry(browser, opts.vmBrowser) : undefined;
+  const vmBrowser = owned?.browser && new VmBrowserEntry(browser, owned.browser);
+  if (vmBrowser?.facade) {
+    topologySources.browsers = vmBrowser.facade;
+    vmBrowser.facade.onChange(() => topology?.changed());
+  } else topologySources.browsers.list = async () => browser.allTabs().map(p => ({ profileId: p.id, label: p.name, tabs: p.tabs.length }));
   proxy.monitor.chromePids = () => browser.status().profiles.filter(p => p.running)
     .map(p => browser.session(p.id).chrome.processPid()).filter((pid): pid is number => !!pid);
   setBrowserCallerReleaser(caller => vmBrowser ? vmBrowser.release(caller) : browser.releaseCaller(caller));

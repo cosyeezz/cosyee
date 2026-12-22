@@ -1,4 +1,5 @@
 import type { AccountRef } from '@cosyee/shared';
+import type { VmBrowserServices } from '../../browser/vm/entry.js';
 import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
 import { placementVm, virtualPlacement } from './virtualPlacement.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
@@ -10,6 +11,8 @@ type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gat
 export interface ProcessPlacement {
   topology: TopologyService;
   vm: TopologyOptions['vm'];
+  /** 仅虚拟机模式提供，与引擎共用虚拟机、网络和沙箱宿主 */
+  browser?: VmBrowserServices;
   routing: Routing;
   codexGuest?: GuestInstall;
   piAdapter?: never;
@@ -98,7 +101,9 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
       return { topology, vm, routing: { machine: 'local', gate, bindings: processBindings(await store.read()) },
         piGuest: async () => denied(), close };
     }
-    return { topology, vm, ...virtualPlacement(vm, topology, gate, choice), close };
+    const placement = virtualPlacement(vm, topology, gate, choice);
+    const browser = { vm, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
+    return { topology, vm, browser, ...placement, close };
   } catch (error) {
     await close();
     throw error;
