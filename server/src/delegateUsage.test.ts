@@ -7,7 +7,7 @@ import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { N, parseTokenUsage } from './delegate/codexProtocol.js';
 import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
 import { delegateToolId } from './delegate/progress.js';
-import { DelegateRecorder } from './delegate/record.js';
+import { DelegateRecorder } from './delegate/recordFixture.js';
 import { AgyUsageAdapter } from './delegate/usage/agyUsage.js';
 import { ClaudeUsageAdapter } from './delegate/usage/claudeUsage.js';
 import { CodexUsageAdapter } from './delegate/usage/codexUsage.js';
@@ -414,6 +414,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     await stores.close();
     if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    await DelegateRecorder.closeAll();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 

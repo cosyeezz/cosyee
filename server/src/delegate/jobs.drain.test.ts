@@ -14,7 +14,7 @@ import type { GitRunner } from './context.js';
 import { type DelegateCtx, DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { PiBackend } from './piBackend.js';
-import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './record.js';
+import { DelegateRecorder, type DelegateIdRecord, type PersistedJobs } from './recordFixture.js';
 
 type Json = Record<string, any>;
 
@@ -65,7 +65,8 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     tmps.push(d);
     return d;
   };
-  afterEach(() => {
+  afterEach(async () => {
+    await DelegateRecorder.closeAll();
     for (const fn of cleanups.splice(0)) fn();
     for (const d of tmps.splice(0)) fs.rmSync(d, { recursive: true, force: true });
   });

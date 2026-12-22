@@ -7,11 +7,15 @@ import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { AcpProgress } from './delegate/progress.js';
-import { DelegateRecorder, type DelegateIndexEntry } from './delegate/record.js';
+import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-rec-')); });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+afterEach(async () => {
+  await DelegateRecorder.closeAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+const dbFiles = ['delegates-v2.sqlite', 'delegates-v2.sqlite-shm', 'delegates-v2.sqlite-wal'];
 
 const SID = '11111111-1111-4111-8111-111111111111';
 const chunk = (text: string) => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
@@ -163,7 +167,7 @@ describe('DelegateRecorder', () => {
     expect(await new DelegateRecorder(dir).readResult(id)).toBe('结果');
     expect(await new DelegateRecorder(dir).readResult('../x')).toBeNull();
     await new DelegateRecorder(dir).saveResult('../x', 'y');
-    expect(fs.readdirSync(dir)).toEqual(['results']);
+    expect(fs.readdirSync(dir)).toEqual(dbFiles);
   });
 
   it('会话 id 映射存取：重启后仍可读；accountId 白名单校验；不合法的 id 不碰磁盘', async () => {
@@ -181,7 +185,7 @@ describe('DelegateRecorder', () => {
     expect((await new DelegateRecorder(dir).readId(idDef))?.accountId).toBe('default');
     expect(await new DelegateRecorder(dir).readId('../x')).toBeNull();
     await new DelegateRecorder(dir).saveId('../x', rec);
-    expect(fs.readdirSync(dir)).toEqual(['ids']);
+    expect(fs.readdirSync(dir)).toEqual(dbFiles);
   });
 
   it('没有记录返回 null；不合法的 id 不碰磁盘；超过上限不再写', async () => {
@@ -193,10 +197,10 @@ describe('DelegateRecorder', () => {
     const n = (await rec.read(SID, 'toolu_2'))!.length;
     expect(n).toBeGreaterThan(0);
     expect(n).toBeLessThan(5);
-    expect(fs.readdirSync(dir)).toEqual([SID]);
+    expect(fs.readdirSync(dir)).toEqual([SID, ...dbFiles]);
   });
 
-  it('jobs.json 原子存取往返与 deleteSession 删除目录', async () => {
+  it('任务事务往返与 deleteSession 不创建旧目录', async () => {
     const rec = new DelegateRecorder(dir);
     expect(rec.readJobs(SID)).toBeNull();
     const data = {
@@ -226,14 +230,14 @@ describe('DelegateRecorder', () => {
     await rec.saveJobs(SID, data);
     expect(rec.readJobs(SID)).toEqual(data);
     // 原子写不残留 .tmp 文件
-    expect(fs.readdirSync(path.join(dir, SID))).toEqual(['jobs.json']);
+    expect(fs.readdirSync(dir)).toEqual(dbFiles);
 
     await rec.deleteSession(SID);
     expect(fs.existsSync(path.join(dir, SID))).toBe(false);
     expect(rec.readJobs(SID)).toBeNull();
   });
 
-  it('构造时异步清理超过 30 天的 results/res_*.txt 与 ids/*.json，保留未过期的', async () => {
+  it('清理不改旧 results 和 ids，包括超过 30 天的文件', async () => {
     const resDir = path.join(dir, 'results');
     const idsDir = path.join(dir, 'ids');
     fs.mkdirSync(resDir, { recursive: true });
@@ -256,10 +260,10 @@ describe('DelegateRecorder', () => {
     const rec = new DelegateRecorder(dir, undefined, { now: () => nowMs });
     await rec.cleanupDone;
 
-    expect(fs.existsSync(oldRes)).toBe(false);
+    expect(fs.readFileSync(oldRes, 'utf8')).toBe('x');
     expect(fs.existsSync(freshRes)).toBe(true);
     expect(fs.existsSync(otherTxt)).toBe(true); // 不匹配 res_*.txt 不删
-    expect(fs.existsSync(oldId)).toBe(false);
+    expect(fs.readFileSync(oldId, 'utf8')).toBe('x');
     expect(fs.existsSync(freshId)).toBe(true);
   });
 
@@ -353,12 +357,12 @@ describe('DelegateRecorder', () => {
       startedAt: 12345,
     };
     await rec.upsertIndex(SID, [entry]);
-    const indexPath = path.join(dir, SID, 'index.json');
-    const mtime1 = fs.statSync(indexPath).mtimeMs;
+    const mtime1 = await rec.indexMtime(SID);
+    expect(mtime1).toBeGreaterThan(0);
 
     await new Promise((r) => setTimeout(r, 25));
     await rec.upsertIndex(SID, [entry]);
-    const mtime2 = fs.statSync(indexPath).mtimeMs;
+    const mtime2 = await rec.indexMtime(SID);
     expect(mtime2).toBe(mtime1);
 
     // DelegateJobs 多次落盘但 index 内容不变时只调用一次 upsertIndex

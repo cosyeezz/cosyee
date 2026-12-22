@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DelegateJobInfo, ServerMsg } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
 import type { DelegateJobs } from './delegate/jobs.js';
-import { DelegateRecorder } from './delegate/record.js';
+import { DelegateRecorder } from './delegate/recordFixture.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -17,6 +17,7 @@ let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dm-')); });
 afterEach(async () => {
   await stores.close();
+  await DelegateRecorder.closeAll();
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
 });
 
@@ -307,7 +308,7 @@ describe('Manager 的委派任务表', () => {
     const ctx = { cwd: dir, backend, agents: { configDir: dir, cwd: dir, disabled: [] } };
     await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
     await jobs.flushPersist();
-    expect(fs.existsSync(path.join(dir, SID, 'jobs.json'))).toBe(true);
+    expect(rec.readJobs(SID)?.jobs[0]?.state).toBe('running');
     for (let i = 0; i < 100 && !(jobs as any).jobs[0].cur; i++) await new Promise((r) => setTimeout(r, 5));
 
     m.forgetSession(SID);
