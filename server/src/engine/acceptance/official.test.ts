@@ -40,7 +40,9 @@ function track() {
   const events = channel('child_process');
   const observe = (message: unknown) => {
     const { process: child } = message as { process: ChildProcess };
-    child.once('spawn', () => { if (child.pid) roots.add(child.pid); });
+    child.once('spawn', () => { if (child.pid) roots.add(child.pid);
+      if (child.spawnargs.join(' ').includes('cosyee-pi.mjs')) child.stderr?.on('data', b => console.log('pi stderr', String(b).slice(0, 500)));
+    });
   };
   events.subscribe(observe);
   return async () => {
@@ -78,7 +80,8 @@ for (const parent of engines) for (const child of engines) {
       const { spawnSpec } = await import('../../claude/bin.js');
       for (const engine of new Set([parent, child])) {
         const spec = spawnSpec(process.env['COSYEE_' + engine.toUpperCase()]!, ['--version']);
-        console.log(engine, execFileSync(spec.command, spec.args, { cwd, windowsVerbatimArguments: spec.verbatim, encoding: 'utf8', timeout: 15000 }).trim());
+        const options = { cwd, windowsVerbatimArguments: spec.verbatim, encoding: 'utf8' as const, timeout: 15000 };
+        console.log(engine, execFileSync(spec.command, spec.args, options).trim());
       }
       const { startServer } = await import('../../server.js');
       async function start() {
@@ -118,7 +121,10 @@ for (const parent of engines) for (const child of engines) {
         const from = frames.length, isNew = tag === 'first';
         const events = () => frames.slice(from).filter(f => f.sessionId === sessionId || f.t === 'error');
         const jobs = () => events().flatMap(f => f.jobs ?? []);
-        const wait = (fn: () => boolean) => vi.waitUntil(fn, 20000);
+        const wait = (fn: () => boolean) => vi.waitUntil(() => {
+          if (events().some(f => f.t === 'error' || f.t === 'status' && f.error)) throw Error('引擎报错：' + tag);
+          return fn();
+        }, 20000);
         ws({ t: 'send', cwd, id: randomUUID(), text: 'ACCEPT:' + tag, isNew, account: isNew ? account : undefined,
           config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: 'low', permissionMode: 'auto' } });
         expected.push(`${parent}:${tag}`);

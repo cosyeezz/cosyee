@@ -29,6 +29,7 @@ export function modelService() {
     try {
       const pi = req.url === '/pi/chat/completions';
       if (!pi && req.url !== '/codex/responses') { res.writeHead(404).end(); return; }
+      if (req.method !== 'POST') { res.writeHead(405).end(); return; }
       let raw = '';
       for await (const chunk of req.setEncoding('utf8')) raw += chunk;
       const body = JSON.parse(raw);
@@ -48,7 +49,7 @@ export function modelService() {
       }
       const dispatch = !result && (tag === 'dispatch' || tag === 'busy');
       const name = body.tools?.map((t: Json) => t.function?.name ?? t.name).find((n: string) => /(^|__)delegate$/.test(n));
-      if (dispatch && !name) throw Error('没有 delegate 工具');
+      if (dispatch && !name) { console.log(body.tools.map((t: Json) => [t.type, t.name, t.tools?.map((n: Json) => n.name)])); res.write('data: {}\n\n'); return; }
       const args = JSON.stringify({ agent: 'general-purpose', description: tag, run_in_background: false,
         prompt: 'ACCEPT:' + (tag === 'busy' ? 'hold-child' : 'child') });
       const text = result && tag === 'dispatch' && !JSON.stringify(result).includes('reply-child') ? 'missing-child' : 'reply-' + tag;
