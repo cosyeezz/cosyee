@@ -25,7 +25,7 @@ it('指标优先用服务端名称，计数指标只显示次数', async () => {
   const [count, known, unknown] = [...host.querySelectorAll('.cz-health-row')].map((el) => el.textContent);
   expect(count).toBe('甲 · 回合受理ok7 次');
   expect(known).toContain('甲 · 会话切换');
-  expect(known).toContain('错误率 1% · P50 / P95 / P99：12 / 34 / 56 ms');
+  expect(known).toContain('错误率 1% · P50 / P95 / P99：12 / 34 / 56\u00a0ms');
   expect(unknown).toContain('甲 · brand.new');
   act(() => root.unmount());
 });

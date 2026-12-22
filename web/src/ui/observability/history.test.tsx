@@ -36,7 +36,7 @@ function history({ range, metric }: Query): History {
     slots: metric ? Array.from({ length: sizes[range] }, (_, i) => ({ start: i * widthMs, state: gaps[i] ?? 'data', n: 5,
       ...(metric === 'a.b' ? { p50: 1, p95: 2, p99: 3, max: 4, error: 0.25 } : {}) })) : undefined };
 }
-async function mount(reply: (q: Query) => History | number | Promise<History> = history, live: Incident[] = [], expanded: unknown[] = []) {
+async function mount(reply: (q: Query) => History | number | Promise<History> = history, live: Incident[] = [], expanded: unknown[] | number = []) {
   const requests: Query[] = [];
   const fetch = vi.fn(async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
@@ -46,7 +46,7 @@ async function mount(reply: (q: Query) => History | number | Promise<History> = 
       return typeof data === 'number' ? new Response(null, { status: data }) : Response.json(data);
     }
     if (url.endsWith('overview')) return Response.json({ health: { status: 'healthy', rows: [] }, rows: [], stats: {} });
-    if (body.action.op === 'expand') return Response.json(expanded);
+    if (body.action.op === 'expand') return typeof expanded === 'number' ? new Response(null, { status: expanded }) : Response.json(expanded);
     if (body.action.op === 'preview') return Response.json({ evidence: [], truncated: true });
     return Response.json({ rows: live });
   });
@@ -61,7 +61,7 @@ it('先发现指标，再按 id 查询，切换范围和次数指标', async () 
   expect(get('历史指标').textContent).toContain('甲 · 输出间隔');
   const plot = () => get('查看时段数据');
   expect(plot().children).toHaveLength(60);
-  expect(plot().ariaValueText ?? plot().getAttribute('aria-valuetext')).toContain('1 / 2 / 3 / 4 ms · 错误率 0.25%');
+  expect(plot().ariaValueText ?? plot().getAttribute('aria-valuetext')).toContain('1 / 2 / 3 / 4\u00a0ms · 错误率 0.25%');
   expect(host.textContent).toContain(new Date(3600000).toLocaleString());
   for (const [i, label] of ['尚无记录', '已按磁盘上限清理', '服务停止或监控未开启', '监控运行中，暂无数据', '有数据'].entries()) {
     act(() => plot().dispatchEvent(new KeyboardEvent('keydown', { key: i ? 'ArrowRight' : 'Home', bubbles: true })));
@@ -82,7 +82,7 @@ it('先发现指标，再按 id 查询，切换范围和次数指标', async () 
 it('启停用汇总而非运行条数，展示保存、重建与恢复的处置状态', async () => {
   await mount();
   for (const text of ['启动 12 次 · 正常关闭 8 次 · 意外中断 3 次', '本次运行', '意外中断 · 启动', '最后在线', '结束',
-    '已保存到监控库', '1 KiB / 1 MiB', `最后保存 ${new Date(5000).toLocaleString()}`, '11 秒', '已丢弃 3 条', '已改名保留并新建空库', '已确认', '已静音']) {
+    '已保存到监控库', '1\u00a0KiB / 1\u00a0MiB', `最后保存 ${new Date(5000).toLocaleString()}`, '11 秒', '已丢弃 3 条', '已改名保留并新建空库', '已确认', '已静音']) {
     expect(host.textContent).toContain(text);
   }
   expect(get('确认告警 a').hasAttribute('disabled')).toBe(true);
@@ -101,6 +101,18 @@ it.each([false, true])('空展开或截断空现场不误报，实时列表优�
   expect(actions).toContainEqual({ op: 'ack', id: 'a' });
   expect(actions).toContainEqual({ op: 'mute', id: 'a', period: 'hour' });
   expect(actions.some(a => a?.op === 'preview')).toBe(hasIndex);
+});
+
+it.each([[400, '现场明细已过期或被清理'], [403, '无权查看现场明细'], [503, '现场明细暂不可用']] as const)('现场明细 %i 如实说明原因', async (status, message) => {
+  await mount(history, [alert], status);
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === '现场明细')!.click());
+  expect(host.textContent).toContain(message);
+});
+
+it('库损坏且无法新建时不说已新建', async () => {
+  await render(<Saving value={{ state: 'degraded', reason: 'corrupt', recovered: true }} />);
+  expect(host.textContent).toContain('未能新建');
+  expect(host.textContent).not.toMatch(/已改名|最多丢失/);
 });
 
 it.each([['off', '监控库未启用'], ['open', '监控库打不开'], ['full', '磁盘空间不足'], ['io', '写入失败'],

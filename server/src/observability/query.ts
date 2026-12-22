@@ -31,21 +31,25 @@ export function createQuery(source: ReturnType<typeof createDiagnostics>, resolv
     const page = rows.slice(offset,offset+50).map(row => summary(row,now))
     return { rows:page, next:rows.length > offset+50 ? page.at(-1)?.id : undefined }
   }
+  // 编号不存在、明细过期或已清理，都不是权限问题。
+  function capture(id: string, now: number) {
+    const row = source.snapshot().alerts.find(x => x.id === id)
+    if (!row) throw new InvalidRequest('unavailable')
+    try { return { row, ...source.readEvidence(id,now) } } catch { throw new InvalidRequest('unavailable') }
+  }
   function expand(ctx: Principal, id: string) {
-    return source.readEvidence(id,authorize(ctx,'expand')).rows
+    return capture(id,authorize(ctx,'expand')).rows
   }
   function project(ctx: Principal, id: string, purpose: Purpose, selection: readonly number[] = []) {
     const now = authorize(ctx,purpose)
-    const row = source.snapshot().alerts.find(x => x.id === id)
-    if (!row) throw new InvalidRequest('unavailable')
     if (!Array.isArray(selection) || selection.length > 128) throw new InvalidRequest('invalid selection')
     if (selection.length) authorize(ctx,'expand')
-    const capture = source.readEvidence(id,now)
+    const { row, rows, collecting, truncated } = capture(id,now)
     const evidence = Array.from(new Set(selection)).map(index => {
-      if (!Number.isInteger(index) || index < 0 || index >= capture.rows.length) throw new InvalidRequest('invalid selection')
-      return { index, ...capture.rows[index]! }
+      if (!Number.isInteger(index) || index < 0 || index >= rows.length) throw new InvalidRequest('invalid selection')
+      return { index, ...rows[index]! }
     })
-    return { summary:summary(row,now), evidence, collecting:capture.collecting, truncated:capture.truncated,
+    return { summary:summary(row,now), evidence, collecting, truncated,
       excluded:['messages','prompts','thinking','credentials','files','commands','payloads','raw IDs'] }
   }
   function analyse(ctx: Principal, id: string, selection: readonly number[], confirmed: boolean) {

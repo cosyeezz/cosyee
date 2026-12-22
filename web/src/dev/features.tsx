@@ -112,7 +112,7 @@ const overview: CapabilityOverview = {
 };
 
 const metric = (service: string, name: string, p50: number) =>
-  ({ metric: name, service, at: now, status: 'ok', n: 128, p50, p95: p50 * 3, p99: p50 * 5, error: 0.4 });
+  ({ metric: name, service, at: now, status: '估算', n: 128, p50, p95: p50 * 3, p99: p50 * 5, error: 0.4 });
 const none = scene === 'empty';
 const historyCase = query.get('history');
 const storage = query.get('persistence');
@@ -122,7 +122,7 @@ const persistence = legacy ? undefined : {
   state: reason ? 'degraded' : storage === 'off' ? 'off' : 'healthy', reason,
   bytes: none || storage === 'off' ? 0 : 18 * 2 ** 20, limitBytes: 64 * 2 ** 20,
   lastWriteAt: none || storage === 'off' || reason ? undefined : now - 3000,
-  windowMs: 11_000, lost: reason ? 4 : 0, recovered: reason === 'corrupt' || query.get('recovered') === '1',
+  windowMs: reason || storage === 'off' ? undefined : 11_000, lost: reason ? 4 : 0, recovered: reason === 'corrupt' || query.get('recovered') === '1',
 };
 const health = {
   persistence,

@@ -38,14 +38,15 @@ function Evidence({ id }: { id: string }) {
       if (!signal.aborted) setText(preview.evidence.length ? preview.evidence.map(e => names[e.name] ?? e.name).join('、') +
         (preview.truncated || rows.length > 128 ? '（部分记录）' : '') : '暂无现场明细');
     } catch (e) {
-      if (!signal.aborted) setText(e instanceof Error && e.message === '403' ? '无权查看现场明细' : '现场明细暂不可用');
+      const status = e instanceof Error ? e.message : '';
+      if (!signal.aborted) setText(status === '403' ? '无权查看现场明细' : status === '400' ? '现场明细已过期或被清理' : '现场明细暂不可用');
     }
   }
   return <><Button size="sm" onClick={inspect}>现场明细</Button>{text && <span role="status">{text}</span>}</>;
 }
 
 function Metrics({ data: { health, rows, resources, stats } }: { data: Overview }) {
-  const memory = (key: string) => format(resources?.[key]?.value, ' GiB', 1 / 2 ** 30);
+  const memory = (key: string) => format(resources?.[key]?.value, '\u00a0GiB', 1 / 2 ** 30);
   return <>
     <h3>服务状态 · {names[health.status] ?? health.status}</h3>
     {!health.rows.length && <p>暂无服务样本</p>}
@@ -60,7 +61,7 @@ function Metrics({ data: { health, rows, resources, stats } }: { data: Overview 
     {!rows.length && <p>暂无指标样本</p>}
     {rows.map((row, i) => <div className="cz-health-row" key={`${row.service}-${row.metric}-${row.at}-${i}`}>
       <strong>{row.service} · {row.name ?? names[row.metric] ?? row.metric}</strong><span>{row.status}</span>
-      {row.n != null && <span>{row.n} 次{row.unit !== 'count' && <> · 错误率 {format(row.error, '%')} · P50 / P95 / P99：{format(row.p50)} / {format(row.p95)} / {format(row.p99)} ms</>}</span>}
+      {row.n != null && <span>{row.n} 次{row.unit !== 'count' && <> · 错误率 {format(row.error, '%')} · P50 / P95 / P99：{format(row.p50)} / {format(row.p95)} / {format(row.p99)}&nbsp;ms</>}</span>}
     </div>)}
   </>;
 }
@@ -122,11 +123,13 @@ export default function HealthPanel() {
         const label = names[row.rule] ?? row.rule;
         return <div className="cz-health-row" key={row.id}>
           <strong>{label} · {levels.get(row.level) ?? row.level}</strong><span>{new Date(row.at).toLocaleString()}</span>
-          <Evidence id={row.id} />
-          {row.recoveredAt != null ? <span>已恢复</span> : <>
-            <Button size="sm" aria-label={`确认告警 ${row.id}`} disabled={busy || row.acknowledged} onClick={() => respond(row.id, 'ack')}>{row.acknowledged ? '已确认' : '确认'}</Button>
-            <Button size="sm" aria-label={`静音一小时 ${row.id}`} disabled={busy || muted} onClick={() => respond(row.id, 'mute')}>{muted ? '已静音' : '静音一小时'}</Button>
-          </>}
+          <div className="cz-health-actions">
+            <Evidence id={row.id} />
+            {row.recoveredAt != null ? <span>已恢复</span> : <>
+              <Button size="sm" aria-label={`确认告警 ${row.id}`} disabled={busy || row.acknowledged} onClick={() => respond(row.id, 'ack')}>{row.acknowledged ? '已确认' : '确认'}</Button>
+              <Button size="sm" aria-label={`静音一小时 ${row.id}`} disabled={busy || muted} onClick={() => respond(row.id, 'mute')}>{muted ? '已静音' : '静音一小时'}</Button>
+            </>}
+          </div>
         </div>;
       })}
   </section>;

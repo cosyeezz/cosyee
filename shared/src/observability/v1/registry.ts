@@ -129,7 +129,12 @@ export function projectObservation(raw: unknown): Observation | undefined {
     if (kind === 'event' && !status) return
     if (spec.unit === 'percent' && value! > 100) return
     const result: Observation = { kind, name, at }
-    if (labels !== undefined && !(result.labels = fields(labels, spec.labels))) return
+    if (labels !== undefined) {
+      const clean = fields(labels, spec.labels)
+      if (!clean) return
+      // 空标签与没有标签是同一条序列。
+      if (Object.keys(clean).length) result.labels = clean
+    }
     if (ids !== undefined && !(result.ids = fields(ids))) return
     if (kind === 'log' && (!result.ids?.referenceId || source !== spec.source)) return
     if (kind === 'span') {

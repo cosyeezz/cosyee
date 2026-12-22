@@ -23,8 +23,9 @@ export type PipelineOptions=WorkerOptions & {
   onBatch?:(records:readonly Observation[],sequence:number)=>void
 }
 type Page=Awaited<ReturnType<Retention['snapshot']>> & {result?:unknown;denied?:boolean;invalid?:boolean;persistence?:Persistence}
-type Entry={record:Observation;size:number;urgent:boolean}
+type Batch={records:Observation[];bytes:number;urgent:number}
 const bounded=(value:number|undefined,max:number)=>Number.isFinite(value)?Math.max(1,Math.min(max,Math.floor(value!))):max
+const stableMs=600_000
 const empty=():Page=>({series:[],records:[],windows:[],nextCursor:null})
 
 export function createPipeline(options:PipelineOptions={}){
@@ -37,8 +38,12 @@ export function createPipeline(options:PipelineOptions={}){
   const config:WorkerOptions={analysis:options.analysis,history:options.history,seriesLimit:bounded(options.seriesLimit,512),
     ringBytes:bounded(options.ringBytes??2*1024**2,8*1024**2),faults:options.faults}
   const adaptive=batchSize===128 && (options.adaptiveMemory??options.batchSize===undefined)
-  const queue=new Array<Entry|undefined>(capacity),sent=new Map<number,Entry[]>()
+  const ordinary=Math.max(1,Math.floor(capacity*.8)),ordinaryBytes=maxBytes*.8
+  // Parallel arrays: a wrapper object per sample would only feed the garbage collector.
+  const queue=new Array<Observation|undefined>(capacity),sizes=new Int32Array(capacity),urgents=new Uint8Array(capacity)
+  const sent=new Map<number,Batch>()
   let head=0,length=0,pending=0,bytes=0,sequence=0,scheduled=false,recording=false
+  let failures=0,startedAt=0
   let worker:Worker|undefined,timer:NodeJS.Timeout|undefined,retry:NodeJS.Timeout|undefined
   let closing:Promise<void>|undefined,query:((page:Page)=>void)|undefined
   let state=options.enabled===false?'disabled':'running'
@@ -63,9 +68,12 @@ export function createPipeline(options:PipelineOptions={}){
     totals.priorityLost=totals.priorityAccepted-totals.priorityConfirmed
     totals.lost+=pending;totals.dropped+=pending
     pending=bytes=length=head=0;queue.fill(undefined);sent.clear()
-    if(totals.restarts>=3)state='open'
+    // 只有接连失败才熔断；稳定运行过的线程重新计数。
+    if(old && performance.now()-startedAt>=stableMs)failures=0
+    if(failures>=3)state='open'
     else if(!closing){
-      const delay=25*2**totals.restarts++
+      const delay=25*2**failures++
+      totals.restarts++
       retry=setTimeout(()=>{retry=undefined;launch();schedule()},delay)
     }
     query?.(empty());query=undefined;notify()
@@ -74,7 +82,7 @@ export function createPipeline(options:PipelineOptions={}){
     const faults=config.faults
     const w=new Worker(new URL(import.meta.url.endsWith('.mjs')?'./observability-worker.mjs':'./worker.ts',import.meta.url),{workerData:{...config,timing:!!timing,progress:options.progress,
       faults:{...faults,crashes:(faults?.crashes??0)>totals.restarts?1:0}}})
-    worker=w;totals.workers++
+    worker=w;totals.workers++;startedAt=performance.now()
     storage={futureRejected:0,...retentionStats()}
     w.on('error',()=>{if(worker===w)fail()})
     w.on('exit',()=>{if(worker===w)fail()})
@@ -93,15 +101,15 @@ export function createPipeline(options:PipelineOptions={}){
           else timing.omitted++
         }
       }
-      sent.delete(m.ack);pending-=batch.length;totals.confirmed+=batch.length
-      for(const item of batch){bytes-=item.size;if(item.urgent)totals.priorityConfirmed++}
+      sent.delete(m.ack);pending-=batch.records.length;totals.confirmed+=batch.records.length
+      bytes-=batch.bytes;totals.priorityConfirmed+=batch.urgent
       if(m.notice && options.onNotice)try{
         recording=true
         options.onNotice()
       }catch{totals.callbackErrors++}finally{recording=false}
       if(options.onBatch)try{
         recording=true
-        Promise.resolve(options.onBatch(batch.map(e=>e.record),m.ack)).catch(()=>{totals.callbackErrors++})
+        Promise.resolve(options.onBatch(batch.records,m.ack)).catch(()=>{totals.callbackErrors++})
       }catch{totals.callbackErrors++}finally{recording=false}
       watch();notify();schedule()
     })
@@ -130,22 +138,22 @@ export function createPipeline(options:PipelineOptions={}){
           // Amortize window merging after the first ACK proves readiness.
           const limit=adaptive && totals.confirmed && length>=256
             ? (length>=512?512:256) : batchSize
-          const batch:Entry[]=[]
-          while(length && batch.length<limit){
-            batch.push(queue[head]!);queue[head]=undefined;head=(head+1)%capacity;length--
+          const records:Observation[]=[],batch:Batch={records,bytes:0,urgent:0}
+          while(length && records.length<limit){
+            records.push(queue[head]!);batch.bytes+=sizes[head]!;batch.urgent+=urgents[head]!
+            queue[head]=undefined;head=(head+1)%capacity;length--
           }
           sent.set(++sequence,batch)
           if(options.progress)Atomics.store(options.progress,4,sequence)
           const send=timing?performance.now():0
-          const records=batch.map(e=>e.record)
-          const packed=batch.length>=128?pack(records):undefined
+          const packed=records.length>=128?pack(records):undefined
           if(packed)w.postMessage({op:'batch',seq:sequence,packed},[packed.values.buffer as ArrayBuffer])
           else w.postMessage({op:'batch',seq:sequence,records})
           if(timing){
             const i=timing.size*10
             if(i+10<=timing.data.length && timing.size<2048){
               timing.data[i+3]=performance.now();timing.data[i]=sequence
-              timing.data[i+1]=batch.length;timing.data[i+2]=send;timing.size++
+              timing.data[i+1]=records.length;timing.data[i+2]=send;timing.size++
             }else timing.omitted++
           }
         }
@@ -176,7 +184,7 @@ export function createPipeline(options:PipelineOptions={}){
         tokens--
       }
       const normal=!urgent
-      if(normal && pending>=Math.max(1,Math.floor(capacity*.8))){
+      if(normal && pending>=ordinary){
         totals.reserveRejected++
         // Snapshot at refusal, not a claim about Worker CPU or ACK transit time.
         if(sent.size===2)totals.reserveBothInFlight++
@@ -186,13 +194,14 @@ export function createPipeline(options:PipelineOptions={}){
       // Upper bound for the projected schema (ASCII IDs/labels). Keep serialization off the producer.
       let size=256+(record.labels?256:0)+(record.context?3328:0)
       if(record.ids)for(const key in record.ids)size+=key.length+record.ids[key]!.length+16
-      if(bytes+size>maxBytes*(normal ? .8 : 1)){
+      if(bytes+size>(normal?ordinaryBytes:maxBytes)){
         totals.byteRejected++
         if(urgent)totals.priorityRejected++
         return drop('overflow')
       }
       if(urgent)totals.priorityAccepted++
-      queue[(head+length)%capacity]={record,size,urgent};length++;pending++;bytes+=size;totals.accepted++
+      const tail=(head+length)%capacity
+      queue[tail]=record;sizes[tail]=size;urgents[tail]=urgent?1:0;length++;pending++;bytes+=size;totals.accepted++
       schedule(!normal);return true
     }catch{return drop('invalid')}finally{recording=false}
   }

@@ -50,7 +50,7 @@ export function createAlerts(scope = 'local', notify?:(level:Level)=>void, resto
       else {
         if (notices.length >= 64) notices.shift()
         notices.push({ id: row.id, at })
-        notify?.(level)
+        notify?.(row.level)
       }
     }
     return { ...row }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createDiagnostics, createDiagnosticsDemo, compareWeeks, verifyChange } from './diagnostics.ts'
 import { createAlerts } from './alerts.ts'
 import { buildTrace } from './trace.ts'
-import { createQuery } from './query.ts'
+import { createQuery, InvalidRequest } from './query.ts'
 
 it('诊断和证据授权', () => {
   const w = 300000
@@ -58,7 +58,10 @@ it('诊断和证据授权', () => {
   revoked=true
   assert.throws(()=>q.expand(ctx,ref));assert.throws(()=>q.export(ctx,ref));assert.throws(()=>q.analyse(ctx,ref,[],true))
   revoked=false;now=31*86400000
-  assert.throws(()=>q.expand(ctx,ref))
+  for(const id of [ref,'D999']){
+    assert.throws(()=>q.expand(ctx,id),InvalidRequest)
+    assert.throws(()=>q.preview(ctx,id),InvalidRequest)
+  }
   assert(createDiagnosticsDemo().alerts.length)
   const b=createDiagnostics()
   for(let i=0;i<300;i++) b.tryRecord(metric(Math.floor(i/100)*w,200,'storage.queueWait'))
@@ -79,4 +82,12 @@ it('诊断和证据授权', () => {
   for(let i=0;i<5000;i++) x.tryRecord(metric(i,1,'queue'))
   assert.equal(x.snapshot().rejected,904)
   assert.equal(buildTrace([{id:'a',parent:'a',clock:'x',at:0,durationMs:1}]).incomplete,true)
+})
+
+it('通知回调收到实际保留的等级', () => {
+  const seen:string[]=[],a=createAlerts('s',level=>seen.push(level))
+  a.raise('cli','urgent',0,4)
+  a.raise('cli','attention',600000,1)
+  assert.equal(a.snapshot().alerts[0].level,'urgent')
+  assert.deepEqual(seen,['urgent','urgent'])
 })

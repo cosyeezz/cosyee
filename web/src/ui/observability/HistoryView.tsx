@@ -4,7 +4,7 @@ import { ranges, type History, type Persistence, type Slot, type useHistory } fr
 
 const reasons = {
   open: '监控库打不开，仅内存', full: '磁盘空间不足，暂停写入，仅内存', io: '写入失败，稍后重试，仅内存',
-  corrupt: '监控库损坏，已改名保留并新建，仅内存', newer: '监控库版本较新，未写入，仅内存', worker: '监控工作线程未响应',
+  corrupt: '监控库损坏，未能新建，仅内存', newer: '监控库版本较新，未写入，仅内存', worker: '监控工作线程未响应',
 };
 const states = {
   data: '有数据', empty: '监控运行中，暂无数据', stopped: '服务停止或监控未开启',
@@ -15,7 +15,7 @@ const number = (n?: number) => n == null ? '—' : String(+n.toFixed(2));
 function bytes(n?: number) {
   if (n == null) return '—';
   const scale = n >= 2 ** 30 ? 3 : n >= 2 ** 20 ? 2 : n >= 1024 ? 1 : 0;
-  return `${number(n / 1024 ** scale)} ${['B', 'KiB', 'MiB', 'GiB'][scale]}`;
+  return `${number(n / 1024 ** scale)}\u00a0${['B', 'KiB', 'MiB', 'GiB'][scale]}`;
 }
 
 export function Saving({ value: p }: { value: Persistence }) {
@@ -24,7 +24,7 @@ export function Saving({ value: p }: { value: Persistence }) {
   return <>
     <h3>保存状态</h3>
     <p>{message}{p.state === 'degraded' && '，不影响业务。'}
-      {p.recovered && !(p.state === 'degraded' && p.reason === 'corrupt') && ' 原监控库损坏，已改名保留并新建空库。'}</p>
+      {p.recovered && !(p.state === 'degraded' && p.reason === 'corrupt') && ' 监控库曾损坏，已改名保留并新建空库。'}</p>
     <div className="cz-history-line">
       {(p.bytes != null || p.limitBytes != null) && <span>占用 {bytes(p.bytes)} / {bytes(p.limitBytes)}</span>}
       {p.lastWriteAt != null && <span>最后保存 {time(p.lastWriteAt)}</span>}
@@ -59,7 +59,7 @@ function Trend({ slots, unit, widthMs, from, to }: History & { slots: Slot[]; un
   const point = slots[active]!;
   const detail = `${time(point.start)}${widthMs ? ` 至 ${time(point.start + widthMs)}` : ''} · ${states[point.state]}` +
     (point.state !== 'data' ? '' : ` · ${number(point.n)} 次` + (count ? '' :
-      ` · P50 / P95 / P99 / 最大值：${[point.p50, point.p95, point.p99, point.max].map(number).join(' / ')} ${unit} · 错误率 ${number(point.error)}%`));
+      ` · P50 / P95 / P99 / 最大值：${[point.p50, point.p95, point.p99, point.max].map(number).join(' / ')}\u00a0${unit} · 错误率 ${number(point.error)}%`));
   return <>
     <p>{count ? '次数' : `P95 耗时（${unit}）`} · 峰值 {number(peak)}{!count && '　下方为错误率（0–100%）'}</p>
     <div className="cz-history-plot" role="slider" tabIndex={0} aria-label="查看时段数据" aria-valuemin={1}

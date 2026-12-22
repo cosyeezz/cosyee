@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, renameSync, statfsSync, statSync } from 'node:fs
 import { dirname } from 'node:path'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { registry } from '../../../shared/src/observability/v1/registry.ts'
-import { bounds, merge, summarize } from './aggregate.ts'
+import { absorb, bounds, copy, merge, summarize } from './aggregate.ts'
 import { tiers } from './retention.ts'
 import type { Aggregate } from './aggregate.ts'
 import type { Alert } from './alerts.ts'
@@ -19,7 +19,7 @@ export const isRange=(value:unknown):value is Range=>typeof value==='string' && 
 
 type Reason='open'|'full'|'io'|'corrupt'|'newer'
 export type Persistence={state:'healthy'|'degraded'|'off';reason?:Reason|'worker';bytes:number;limitBytes:number
-  lastWriteAt?:number;windowMs:number;lost:number;recovered?:boolean}
+  lastWriteAt?:number;windowMs?:number;lost:number;recovered?:boolean}
 export type Run={startedAt:number;seenAt:number;endedAt?:number;clean?:boolean;current:boolean}
 export type Slot={start:number;state:'data'|'empty'|'stopped'|'unrecorded'|'removed';n?:number;p50?:number;p95?:number;p99?:number;max?:number;error?:number}
 export type HistoryRequest={range:Range;metric?:string}
@@ -50,11 +50,13 @@ function encode(counts:readonly number[]){
 function decode(name:string,labels:string,row:Row):Aggregate{
   const counts=Array<number>(bounds.length+1).fill(0),pairs=JSON.parse(row.counts as string) as number[]
   for(let i=0;i<pairs.length;i+=2)counts[pairs[i]!]=pairs[i+1]!
+  if(counts.reduce((a,b)=>a+b)!==Number(row.count))throw Error('bad counts')
   const spec=registry[name]
   return {name,kind:spec.kind,labels:labels?JSON.parse(labels):undefined,source:spec.source,unit:spec.unit,bounds,counts,
     count:Number(row.count),sum:Number(row.sum),min:Number(row.min),max:Number(row.max),success:Number(row.success),failed:Number(row.failed),
     firstAt:Number(row.first_at),at:Number(row.last_at),last:Number(row.last)}
 }
+const fromSqlite=(error:unknown)=>(error as {errcode?:number}|undefined)?.errcode!==undefined
 const optional=(value:number|string|null)=>value===null?undefined:Number(value)
 function toAlert(row:Row):Alert{
   return {id:`D${row.id}`,fingerprint:'',rule:row.rule as Alert['rule'],level:row.level as Alert['level'],
@@ -94,6 +96,7 @@ export function openHistory({file,started,diskBytes=256*MiB,freeBytes}:HistoryOp
     }
     run('INSERT INTO runs(started,seen) VALUES(?,?) ON CONFLICT DO NOTHING',started,seen)
     prunedAt=-Infinity
+    measure()
   }
   // 坏库改名留存；已有一份留存时不覆盖、不删除，只用内存。先移日志，避免旧日志混进新库。
   function setAside(){
@@ -136,9 +139,13 @@ export function openHistory({file,started,diskBytes=256*MiB,freeBytes}:HistoryOp
   function write(alerts:readonly Alert[],changed:readonly string[]){
     const read=db!.prepare('SELECT * FROM buckets WHERE width=? AND start=? AND series=?')
     const put=db!.prepare('REPLACE INTO buckets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    let unreadable=0
     for(const {width,start,labels,data} of pending.values()){
       const id=seriesId(data.name,labels),old=read.get(width,start,id) as Row|undefined
-      const a=old?merge(decode(data.name,labels,old),data):data
+      let a=data
+      // 旧格子内容坏了就用新数据覆盖，不拖住整批。
+      if(old)try{a=merge(decode(data.name,labels,old),data)}
+      catch{if(width===minute)unreadable+=Number(old.count)||0}
       put.run(width,start,id,a.count,a.sum,a.min,a.max,a.success,a.failed,a.firstAt,a.at,a.last,encode(a.counts))
     }
     alerts.forEach((a,i)=>{
@@ -146,7 +153,8 @@ export function openHistory({file,started,diskBytes=256*MiB,freeBytes}:HistoryOp
       run('REPLACE INTO alerts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',Number(a.id.slice(1)),a.rule,a.level,a.at,a.updated,a.value,a.baseline??null,
         a.samples??null,a.occurrences,a.previous??null,Number(a.acknowledged),a.silentUntil,a.recoveredAt??null)
     })
-    run('INSERT INTO runs(started,seen) VALUES(?,?) ON CONFLICT DO UPDATE SET seen=excluded.seen',started,seen)
+    run('INSERT INTO runs(started,seen) VALUES(?,?) ON CONFLICT DO UPDATE SET seen=max(seen,excluded.seen)',started,seen)
+    return unreadable
   }
 
   const used=()=>(pragma('page_count')-pragma('freelist_count'))*pragma('page_size')
@@ -190,7 +198,9 @@ export function openHistory({file,started,diskBytes=256*MiB,freeBytes}:HistoryOp
       if(space()<reserveBytes){fault({errcode:13},now,'io');return}
       if(now-prunedAt>=minute)prune(now)
       const changed=alerts.map(a=>JSON.stringify(a))
-      transaction(()=>write(alerts,changed))
+      let unreadable=0
+      transaction(()=>{unreadable=write(alerts,changed)})
+      lost+=unreadable
       pending.clear()
       saved.clear();alerts.forEach((a,i)=>saved.set(a.id,changed[i]!))
       lastWriteAt=now;reason=undefined
@@ -202,10 +212,11 @@ export function openHistory({file,started,diskBytes=256*MiB,freeBytes}:HistoryOp
       if(width<minute||start>now)continue
       const labels=raw.labels?JSON.stringify(raw.labels):''
       const key=`${width}:${start}:${raw.name}${labels}`,prev=pending.get(key)
+      if(prev)absorb(prev.data,raw)
       // 跨重启的趋势不区分代次，代次编号也不落盘。
-      const {source,unit}=registry[raw.name]!,data={...raw,source,unit,generationId:undefined}
+      const {source,unit}=registry[raw.name]!
       pending.delete(key)
-      pending.set(key,{width,start,labels,data:prev?merge(prev.data,data):data})
+      pending.set(key,prev??{width,start,labels,data:{...copy(raw),source,unit,generationId:undefined}})
       if(pending.size>pendingLimit){
         const [oldest,entry]=pending.entries().next().value!
         pending.delete(oldest)
@@ -215,19 +226,28 @@ export function openHistory({file,started,diskBytes=256*MiB,freeBytes}:HistoryOp
   }
   function read<T>(now:number,fallback:T,work:()=>T){
     if(!ready(now))return fallback
-    try{return work()}catch(error){fault(error,now,'io');return fallback}
+    try{return work()}catch(error){
+      // 内容异常只影响这次读取；已在降级时，反复查询也不推迟写入重试。
+      if(!fromSqlite(error))throw error
+      const due=reason?retryAt:now+minute
+      fault(error,now,'io');retryAt=due
+      return fallback
+    }
   }
   function status():Persistence{
-    return {state:reason?'degraded':'healthy',reason,bytes,limitBytes:diskBytes,lastWriteAt,windowMs:flushMs+1000,lost,
+    return {state:reason?'degraded':'healthy',reason,bytes,limitBytes:diskBytes,lastWriteAt,windowMs:reason?undefined:flushMs+1000,lost,
       recovered:existsSync(`${file}.corrupt`)||undefined}
   }
 
   // 编号要接着旧库往下排。库暂时打不开时改用启动秒数作起点，之后恢复写入也不会覆盖旧异常。
   function restore(now:number):{rows:Alert[];seq:number}{
-    return read(now,{rows:[],seq:Math.floor(started/1000)},()=>{
-      const rows=all('SELECT * FROM alerts ORDER BY id DESC LIMIT 64').reverse().map(toAlert)
-      return {rows,seq:Number(rows.at(-1)?.id.slice(1)??0)}
-    })
+    const none={rows:[],seq:Math.floor(started/1000)}
+    try{
+      return read(now,none,()=>{
+        const rows=all('SELECT * FROM alerts ORDER BY id DESC LIMIT 64').reverse().map(toAlert)
+        return {rows,seq:Number(rows.at(-1)?.id.slice(1)??0)}
+      })
+    }catch{return none}
   }
 
   function query(range:Range,metric:string|undefined,now:number,current:readonly Alert[]=[]){

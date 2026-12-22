@@ -1,4 +1,4 @@
-import { it } from 'vitest'
+import { it, vi } from 'vitest'
 import type { Observation, TraceEnvelope } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
 import { createPipeline } from './pipeline.ts'
@@ -238,6 +238,28 @@ it('两次重启', async () => {
     assert.equal((await p.snapshot({view:'records'})).records.length,1)
   })
 })
+
+it.each([[11*60_000,'running'],[1000,'open']] as const)('线程每次存活 %i 毫秒后连续失败五次', async (alive,state) => {
+  let skew=0
+  const real=performance.now.bind(performance),clock=vi.spyOn(performance,'now').mockImplementation(()=>real()+skew)
+  try{
+    await scenario({faults:{crashes:5}},async p=>{
+      for(let i=0;i<5;i++){
+        p.tryRecord(metric(1))
+        // 线程启动后再推进时间。
+        while(p.stats().state==='running' && p.stats().workers<=i)await new Promise(resolve=>setTimeout(resolve,5))
+        skew+=alive
+        await p.flush()
+      }
+      assert.equal(p.stats().state,state)
+      if(state==='running'){
+        assert(p.tryRecord(metric(1)));await p.flush()
+        assert.equal(p.stats().restarts,5)
+        assert.equal(p.stats().confirmed,1)
+      }
+    })
+  }finally{clock.mockRestore()}
+}, 30000)
 
 it('事件与指标', async () => {
   await scenario({},async p=>{

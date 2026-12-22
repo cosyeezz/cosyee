@@ -31,6 +31,7 @@ it('契约与单消费者', () => {
   const group = { platform:'desktop', precision:'estimated', visibility:'visible', approval:'none', playback:'live' }
   assert.equal(JSON.stringify(projectObservation({ ...frame, labels:group })!.labels),
     JSON.stringify(projectObservation({ ...frame, labels:Object.fromEntries(Object.entries(group).reverse()) })!.labels))
+  assert.deepEqual(projectObservation({ ...frame, labels:{} }), projectObservation(frame))
   assert.equal(validateObservation({ ...frame, labels:{platform:'my-machine'} }),false)
   assert.equal(validateObservation({ ...frame, labels:{sessionId:'s'} }),false)
   assert.equal(validateObservation({ ...frame, ids:{sessionId:'s'.repeat(129)} }),false)

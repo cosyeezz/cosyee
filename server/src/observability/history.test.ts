@@ -1,5 +1,7 @@
 import fs from 'node:fs'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { Observation } from '../../../shared/src/observability/v1/index.ts'
+import { accumulate, type Aggregate } from './aggregate.ts'
 import { Retention } from './retention.ts'
 import { createAlerts } from './alerts.ts'
 import { createDiagnostics } from './diagnostics.ts'
@@ -51,6 +53,48 @@ describe('写入与重启',()=>{
     expect(next.history.query('hour','experience.gap',base+3).slots!.at(-1)).toMatchObject({n:2,max:900})
     expect(next.history.query('hour','runtime.accept',base+3).slots!.at(-1)).toMatchObject({n:1})
     next.history.close(base+4)
+  })
+  it('四级窗口互不串数，与逐条累加一致',()=>{
+    const file=place(),{history}=boot(file,base),stored=new Retention({},history.add),plain=new Retention({})
+    const expected=new Map<string,Aggregate>(),now=base+2*hour
+    const names=['experience.gap','storage.rejected'] as const
+    // 每批跨多个 10 秒格、乱序、带标签和代次；中途落盘一次。
+    for(let batch=0;batch<40;batch++){
+      const records=Array.from({length:50},(_,i):Observation=>{
+        const n=batch*50+i,name=names[n%2]!,at=base+(n*7919%7200)*1000
+        const r:Observation={kind:'metric',name,at,value:n*31%900}
+        if(n%3===0 && name==='experience.gap')r.labels={visibility:n%6?'visible':'hidden'}
+        if(name==='storage.rejected')r.ids={generationId:`g${n%4}`}
+        for(const width of [10_000,minute,hour,day]){
+          const key=[width,Math.floor(at/width)*width,name,r.labels?JSON.stringify(r.labels):''].join('|')
+          expected.set(key,accumulate(expected.get(key),r))
+        }
+        return r
+      })
+      stored.append(structuredClone(records),now);plain.append(records,now)
+      if(batch===20)history.flush(now)
+    }
+    const totals=(memory:Retention)=>{
+      const sums:Record<number,[number,number]>={}
+      for(let cursor:number|null=0;cursor!==null;){
+        const page=memory.snapshot({view:'windows',cursor},now)
+        for(const w of page.windows){const s=sums[w.windowMs]??=[0,0];s[0]+=w.count;s[1]+=w.sum}
+        cursor=page.nextCursor
+      }
+      return sums
+    }
+    const all=[2000,[...expected].filter(([k])=>k.startsWith(`${day}|`)).reduce((s,[,a])=>s+a.sum,0)]
+    expect(totals(plain)).toEqual({10000:all,[minute]:all,[hour]:all,[day]:all})
+    // 分钟级以上只由监控库保存。
+    expect(totals(stored)).toEqual({10000:all})
+    history.close(now)
+    const rows=inspect(file,'SELECT b.*,s.name,s.labels FROM buckets b JOIN series s ON s.id=b.series')
+    expect(rows).toHaveLength([...expected.keys()].filter(k=>!k.startsWith('10000|')).length)
+    for(const row of rows){
+      const a=expected.get([row.width,row.start,row.name,row.labels].join('|'))!
+      const counts=a.counts.flatMap((n,i)=>n?[i,n]:[])
+      expect(row).toMatchObject({count:a.count,sum:a.sum,min:a.min,max:a.max,success:a.success,failed:a.failed,first_at:a.firstAt,last_at:a.at,counts:JSON.stringify(counts)})
+    }
   })
   it('没有新样本时只更新存活时间',()=>{
     const file=place(),{history}=boot(file,base)
@@ -197,6 +241,67 @@ describe('故障',()=>{
     expect(c.history.query('hour','experience.gap',base+23).slots!.at(-1)).toMatchObject({n:1})
     c.history.close(base+24)
     expect(fs.readFileSync(file).equals(broken)).toBe(true)
+  })
+  it('只有正常保存时才给出丢失窗口；打开即有占用',()=>{
+    const file=place()
+    let free=2**40
+    const a=boot(file,base,{freeBytes:()=>free})
+    a.record(base,1);a.history.flush(base+1)
+    expect(a.history.status().windowMs).toBe(11_000)
+    free=1;a.history.flush(base+2)
+    expect(a.history.status().reason).toBe('full')
+    expect(a.history.status().windowMs).toBeUndefined()
+    a.history.close(base+3)
+    const b=boot(file,base+10)
+    b.history.restore(base+10)
+    expect(b.history.status().bytes).toBeGreaterThan(0)
+    b.history.close(base+11)
+  })
+  it.each(['[','null','[0,5]','[99,1]'])('坏格子 %s 只影响读它的查询，写入时以新数据覆盖并计入丢失',counts=>{
+    const file=place(),a=boot(file,base)
+    for(let i=0;i<3;i++)a.record(base+i,1)
+    a.history.close(base+3)
+    execute(file,`UPDATE buckets SET counts='${counts}' WHERE width=60000`)
+    const b=boot(file,base+10)
+    for(let at=base+10;at<base+2*minute;at+=5000)expect(()=>b.history.query('hour','experience.gap',at)).toThrow()
+    expect(b.history.status().state).toBe('healthy')
+    b.record(base+20,7);b.record(base+20,9,'experience.firstBody')
+    b.history.flush(base+2*minute)
+    expect(b.history.status()).toMatchObject({state:'healthy',lost:3})
+    expect(inspect(file,`SELECT width,count,name FROM buckets JOIN series ON id=series WHERE width<86400000 ORDER BY width,name`)).toEqual([
+      {width:minute,count:1,name:'experience.firstBody'},{width:minute,count:1,name:'experience.gap'},
+      {width:hour,count:1,name:'experience.firstBody'},{width:hour,count:4,name:'experience.gap'}])
+    expect(b.history.query('hour','experience.gap',base+2*minute).slots!.find(s=>s.start===base)).toMatchObject({n:1,max:7})
+    b.history.close(base+2*minute+1)
+  })
+  it('异常表内容坏时照常启动和写入',()=>{
+    const file=place(),a=boot(file,base)
+    a.history.close(base+1)
+    execute(file,"INSERT INTO alerts(id,rule,level,at,updated,occurrences) VALUES(1,'cli','severe',9223372036854775807,1,1)")
+    const b=boot(file,base+2)
+    expect(b.history.restore(base+2)).toEqual({rows:[],seq:Math.floor((base+2)/1000)})
+    b.record(base+3,1);b.history.flush(base+4)
+    expect(b.history.status().state).toBe('healthy')
+    b.history.close(base+5)
+  })
+  it('降级期间反复查询失败不推迟恢复写入',()=>{
+    const file=place()
+    let free=2**40
+    const {history,record}=boot(file,base,{freeBytes:()=>free})
+    record(base,1);history.flush(base+1)
+    free=1;history.flush(base+2)
+    execute(file,'DROP TABLE removed')
+    for(let at=base+5000;at<=base+minute;at+=5000)history.query('hour',undefined,at)
+    free=2**40;history.flush(base+minute+2)
+    expect(history.status().state).toBe('healthy')
+    history.close(base+minute+3)
+  })
+  it('线程重启不让最后在线时间倒退',()=>{
+    const file=place(),a=boot(file,base),b=boot(file,base)
+    a.history.beat(base+5*minute);a.history.flush(base+5*minute)
+    b.history.flush(base+5*minute+1)
+    expect(inspect(file,'SELECT seen FROM runs')).toEqual([{seen:base+5*minute}])
+    a.history.close(base+6*minute);b.history.close(base+6*minute)
   })
   it('意外中断后检查到页损坏，换新库',()=>{
     const file=place(),a=boot(file,base)

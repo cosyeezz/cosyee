@@ -7,8 +7,9 @@ export type Aggregate = {
   bounds:readonly number[]; counts:number[]; count:number; sum:number; min:number; max:number
   success:number; failed:number; firstAt:number; at:number; last:number
 }
+const abnormalStatuses=new Set(['error','failed','failure','timeout','slow','warning','critical','severe','urgent','rejected','denied','conflict','missing'])
 export function abnormal(r:Observation) {
-  return /^(error|failed|failure|timeout|slow|warning|critical|severe|urgent|rejected|denied|conflict|missing)$/.test(r.status ?? '')
+  return r.status!==undefined && abnormalStatuses.has(r.status)
 }
 // Queue priority is independent of the success/failure breakdown.
 export function priority(r:Observation) {
@@ -41,9 +42,16 @@ export function merge(a:Aggregate,b:Aggregate):Aggregate {
   if(a.bounds.length!==b.bounds.length || (a.bounds!==b.bounds && a.bounds.some((n,i)=>n!==b.bounds[i])) ||
      a.counts.length!==b.counts.length || a.name!==b.name || a.unit!==b.unit || a.kind!==b.kind ||
      a.source!==b.source || a.generationId!==b.generationId || (a.labels!==b.labels && JSON.stringify(a.labels??{})!==JSON.stringify(b.labels??{}))) throw Error('incompatible distribution')
-  return {...a,counts:a.counts.map((n,i)=>n+b.counts[i]),count:a.count+b.count,sum:a.sum+b.sum,
-    min:Math.min(a.min,b.min),max:Math.max(a.max,b.max),firstAt:Math.min(a.firstAt,b.firstAt),
-    at:Math.max(a.at,b.at),last:a.at>b.at?a.last:b.last,success:a.success+b.success,failed:a.failed+b.failed}
+  return absorb(copy(a),b)
+}
+export const copy=(a:Aggregate):Aggregate=>({...a,counts:a.counts.slice()})
+// In-place merge. The caller must own `a` and have matched both by the same series key.
+export function absorb(a:Aggregate,b:Aggregate):Aggregate {
+  for(let i=0;i<a.counts.length;i++)a.counts[i]+=b.counts[i]
+  a.count+=b.count;a.sum+=b.sum;a.success+=b.success;a.failed+=b.failed
+  a.min=Math.min(a.min,b.min);a.max=Math.max(a.max,b.max);a.firstAt=Math.min(a.firstAt,b.firstAt)
+  if(b.at>=a.at){a.at=b.at;a.last=b.last}
+  return a
 }
 export function summarize(a:Aggregate) {
   function quantile(p:number) {

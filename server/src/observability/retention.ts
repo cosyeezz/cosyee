@@ -1,5 +1,5 @@
 import { registry } from '../../../shared/src/observability/v1/registry.ts'
-import { accumulate, bounds, merge, seriesKey, summarize } from './aggregate.ts'
+import { absorb, accumulate, bounds, copy, seriesKey, summarize } from './aggregate.ts'
 import type { Aggregate } from './aggregate.ts'
 import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 
@@ -7,7 +7,9 @@ const day=86_400_000
 export const tiers=[[10_000,day],[60_000,7*day],[3_600_000,90*day],[day,365*day]] as const
 export type Query={view?:'records'|'windows'|'series';name?:string;from?:number;to?:number;cursor?:number;limit?:number;windowMs?:number}
 export type RetentionOptions={seriesLimit?:number;ringBytes?:number}
-export type Window={start:number;windowMs:number;expires:number;data:Aggregate}
+// Stored tiers belong to history; without it, all four stay in memory.
+const recent=tiers.slice(0,1),stored=tiers.slice(1)
+export type Window={series:string;start:number;windowMs:number;expires:number;data:Aggregate}
 export const retentionStats=()=>({memoryProcessed:0,detailOmitted:0,evicted:0,ringBytes:0})
 type Slices=Map<string,{series:string;data:Aggregate}>
 function addSlice(slices:Slices,series:string,r:Observation,bin?:number){
@@ -17,18 +19,12 @@ function addSlice(slices:Slices,series:string,r:Observation,bin?:number){
   const data=accumulate(undefined,r,bin)
   slices.set(key,{series,data});return data
 }
-function expandSlices(slices:Slices,now:number){
-  const updates=new Map<string,Window>()
-  for(const {series,data} of slices.values()){
-    for(const [windowMs,retention] of tiers){
-      const start=Math.floor(data.at/windowMs)*windowMs,expires=start+retention
-      if(expires<=now)continue
-      const key=windowMs+':'+start+':'+series
-      const prev=updates.get(key)
-      updates.set(key,{start,windowMs,expires,data:prev?merge(prev.data,data):data})
-    }
+// Every tier of a slice yields the same data object: receivers copy before keeping it.
+function* expandSlices(slices:Slices,now:number,widths:readonly (typeof tiers)[number][]=tiers):Generator<Window>{
+  for(const {series,data} of slices.values())for(const [windowMs,retention] of widths){
+    const start=Math.floor(data.at/windowMs)*windowMs,expires=start+retention
+    if(expires>now)yield {series,start,windowMs,expires,data}
   }
-  return updates
 }
 
 export class Retention {
@@ -83,14 +79,13 @@ export class Retention {
       this.ring.set(++this.serial,{r,size,expires:now+300_000});this.stats.ringBytes+=size
     }
     this.prune(now)
-    const batchWindows=expandSlices(slices,now)
     if(this.onWindows){
-      this.onWindows(batchWindows.values(),now)
-      if(counted.size)this.onWindows(expandSlices(counted,now).values(),now)
+      this.onWindows(expandSlices(slices,now,stored),now)
+      if(counted.size)this.onWindows(expandSlices(counted,now,stored),now)
     }
-    for(const [key,w] of batchWindows){
-      const prev=this.windows.get(key)
-      if(prev)w.data=merge(prev.data,w.data)
+    for(const w of expandSlices(slices,now,this.onWindows?recent:tiers)){
+      const key=w.windowMs+':'+w.start+':'+w.series,prev=this.windows.get(key)
+      w.data=prev?absorb(prev.data,w.data):copy(w.data)
       this.windows.delete(key);this.windows.set(key,w)
       if(this.windows.size>8192){this.windows.delete(this.windows.keys().next().value!);this.stats.evicted++}
     }

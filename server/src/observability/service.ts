@@ -95,7 +95,7 @@ export function createObservability(options:Options) {
   }
   // 只在工作线程没有答复时补状态：线程已停或未接监控库。
   function persistence(reported?:Persistence):Persistence{
-    return reported??{state:options.store?'degraded':'off',reason:options.store?'worker':undefined,bytes:0,limitBytes:0,windowMs:0,lost:0}
+    return reported??{state:options.store?'degraded':'off',reason:options.store?'worker':undefined,bytes:0,limitBytes:0,lost:0}
   }
   async function history(ctx:Principal,{range,metric}:HistoryRequest){
     authorize(ctx)
