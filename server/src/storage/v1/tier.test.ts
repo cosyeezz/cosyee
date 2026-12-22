@@ -1,3 +1,5 @@
+import './faults.fixture.ts'
+import {it} from './storage.fixture.ts'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {writeFile,readdir,rename} from 'node:fs/promises'
@@ -38,7 +40,8 @@ async function contract(p:TierPorts,root?:string){
  console.log(root?'real: lost ack reconciled':'mock: committed','duplicate/conflict, rotation, expiry OK')
 }
 let inject=false
-export async function testTier(root:string){
+it('tier contracts',async({root})=>testTier(root))
+async function testTier(root:string){
  const state:MockTierState={stores:new Map(),pending:[]}
  const mock=()=>mockTier(()=>mockStore({present:false},(draft,step)=>{
   if(step.sql===create.sql)return []
@@ -58,7 +61,7 @@ export async function testTier(root:string){
  class InjectPool extends Partitions{
   override copy<T>(key:string,op:string,run:(s:import('./core.ts').Store)=>Promise<T>,blocked:()=>T){
    return super.copy(key,op,async s=>{
-    if(inject){inject=false;await writeFile(join(root,'fail-next'),'900')}
+    if(inject){inject=false;await writeFile(join(root,'cold','fail-next'),'900')}
     return run(s)
    },blocked)
   }
@@ -67,9 +70,8 @@ export async function testTier(root:string){
  try{
   await pool.start();await initializeArchive(db.store('usage'))
   const source=db.store('usage')
-  await (await import('./pin.test.ts')).pinTest(pool,source)
   const ports=tierPorts(source,pool,{async plan(){throw Error('unexpected task')},alert(){}})
-  const absent=await (await import('./conditions.test.ts')).conditions(source,pool)
+  const absent=await (await import('./conditions.fixture.ts')).conditions(source,pool)
   const revisit=new Partitions(join(root,'cold'),db.store('global'),1)
   await revisit.start()
   try{

@@ -1,16 +1,40 @@
+import './faults.fixture.ts'
+import {it} from './storage.fixture.ts'
+import {readFileSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
 import assert from 'node:assert/strict'
 import {Storage,type Result} from './core.ts'
 
 // Causal barrier, not a latency benchmark. Hold the last reader's already completed
 // reply until the first writer is selected. No sleeps or elapsed-time assertions.
-export async function waveTest(root:string){
+it('write waves',async({root})=>waveTest(root))
+async function waveTest(root:string){
  const db=new Storage(root,4)
  await db.start()
  try{
   const s=db.store('sessions')
   assert.equal((await s.write([{sql:'CREATE TABLE wave(id TEXT PRIMARY KEY)'}],{id:'wave:schema'})).status,'committed')
   const add=(id:string,priority=0,batchable=true)=>s.write([{sql:'INSERT INTO wave VALUES(?)',params:[id],expect:1}],{id,priority,batchable,durability:'full'})
-  const hooks=globalThis as any
+  // Observe real dispatches and SQLite commits without enabling product diagnostics.
+  const file=join(root,'commits')
+  writeFileSync(file,'')
+  const hooks:{__batchCount?:(event:string,value:any,serial:number,full:boolean)=>void}={}
+  const store=s as any,writer=store.lanes[0]
+  const gather=store.gather.bind(store),request=writer.request.bind(writer)
+  store.gather=(reads:unknown[])=>{
+   hooks.__batchCount?.('gather',reads.length,0,false)
+   return gather(reads)
+  }
+  writer.request=async(data:any)=>{
+   if(data.kind!=='write')return request(data)
+   const members=data.batch??[data]
+   if(data.batch?.some((m:any)=>m.durability!==data.durability))hooks.__batchCount?.('joined',data.id,0,false)
+   hooks.__batchCount?.('seal',members.map((m:any)=>m.id),0,false)
+   const result=await request(data)
+   const commits=readFileSync(file,'utf8')
+   hooks.__batchCount?.('returned',result.status,commits.length,commits.endsWith('F'))
+   return result
+  }
   for(const enabled of [false,true]){
    const prefix=enabled?'on':'off'
    let release!:()=>void,ready!:()=>void
@@ -29,7 +53,6 @@ export async function waveTest(root:string){
    let active=false,dependent=0,gathers=0,early=0
    const order:number[]=[]
    hooks.__batchCount=(event:string,value:any,serial:number,full:boolean)=>{
-    if(event==='enqueue'&&active)dependent++
     if(event==='gather'){gathers++;release()}
     if(event==='seal'){active=true;batches.push(value);release()}
     if(event==='returned'){
@@ -39,6 +62,7 @@ export async function waveTest(root:string){
     }
    }
    const submit=async(id:string)=>{
+    if(active)dependent++
     const result=await add(id)
     if(!confirmed.has(id))early++
     assert.equal(result.status,'committed')
@@ -129,5 +153,5 @@ export async function waveTest(root:string){
   await db.close()
   assert.equal((await pending).status,'committed')
   console.log('separate nonbatch writer, maintenance progress, failed reader and close OK')
- }finally{delete (globalThis as any).__batchCount;await db.close()}
+ }finally{await db.close()}
 }

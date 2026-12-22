@@ -3,7 +3,9 @@ import { readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { FileStore, VersionedCache } from './files.ts'
 
-export async function test(root: string) {
+import {it} from './storage.fixture.ts'
+it('files and cache',async({root})=>test(root))
+async function test(root: string) {
   let yielded = 0
   let now = 10
   let referenced = true

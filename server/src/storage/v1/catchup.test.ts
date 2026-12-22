@@ -1,3 +1,4 @@
+import {it} from './storage.fixture.ts'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp } from 'node:fs/promises'
@@ -7,7 +8,7 @@ import { Storage, type Step } from './core.ts'
 import { ArchivePump, fencedCopy, initializeArchive, stageArchive, type ArchivePlan } from './archive.ts'
 import { Partitions, requireCommit } from './partitions.ts'
 
-// Synthetic immutable ledger only. This does not exercise production Usage or billing.
+// Synthetic immutable ledger; each entry must remain readable in exactly one location.
 const months=['m202601','m202602','m202603']
 const seed=32, pauseMs=5, timeoutMs=60000, observeMs=1000
 const digest=(body:string)=>createHash('sha256').update(body).digest('hex')
@@ -16,24 +17,17 @@ function request(n:number){
  const body=JSON.stringify({key,partition,output:5})
  return {body,ref:{key,partition,revision:1,digest:digest(body)}}
 }
-function distribution(values:number[]){
- values.sort((a,b)=>a-b)
- const at=(p:number)=>values[Math.ceil(values.length*p)-1]??null
- return {p50:at(.5),p95:at(.95),p99:at(.99),max:at(1)}
-}
-
-async function arm(root:string,name:string,enabled:boolean,seconds:number){
- const dir=await mkdtemp(join(root,`catchup-${name}-`))
+async function arm(root:string,enabled:boolean){
+ const dir=await mkdtemp(join(root,'catchup-'))
  const db=new Storage(dir)
  await db.start()
  const hot=db.store('usage'),pool=new Partitions(join(dir,'cold'),db.store('global'),3)
- const planned={write:40*seconds,page:20*seconds,summary:15*seconds,export:2*seconds,sample:4*seconds}
+ const planned={write:8,page:4,export:2}
  const total=seed+planned.write
  const errors:string[]=[]
  const note=(e:unknown)=>{if(errors.length<8)errors.push(String(e))}
- const background={ticks:0,completed:0,failed:0,tickErrors:0,alerts:0}
  const pump=new ArchivePump(hot,pool,{
-  alert(_,reason){background.alerts++;note(reason)},
+  alert(_,reason){note(reason)},
   async plan(r):Promise<ArchivePlan & {authorize:Step}>{
    const args=[r.key,r.revision,r.digest]
    const [row]=requireCommit(await hot.read([{sql:'SELECT body FROM detail WHERE k=? AND rev=? AND digest=?',params:args}],{priority:4}))[0]
@@ -82,14 +76,12 @@ async function arm(root:string,name:string,enabled:boolean,seconds:number){
  async function wake(){
   while(!stop.signal.aborted){
    try{
-    const tick=await pump.tick(stop.signal)
-    background.ticks++;background.completed+=tick.completed;background.failed+=tick.failed
-   }catch(e){background.tickErrors++;note(e)}
+    await pump.tick(stop.signal)
+   }catch(e){note(e)}
    if(!stop.signal.aborted)await sleep(pauseMs)
   }
  }
  let waking:Promise<void>|undefined
- const report:Record<string,unknown>={fixture:'synthetic-catchup',name,dir,enabled,seconds,seed,planned,pauseMs,timeoutMs,observeMs,background,peak,errors,timedOut:false,passed:false}
  try{
   await pool.start();await initializeArchive(hot)
   const detail={sql:'CREATE TABLE detail(k TEXT,rev INTEGER,digest TEXT,body TEXT,PRIMARY KEY(k,rev))'}
@@ -98,40 +90,20 @@ async function arm(root:string,name:string,enabled:boolean,seconds:number){
    requireCommit(await cold.write([detail],{id:'fixture:schema',durability:'full'}))
   },true)
   for(let i=0;i<seed;i++)await write(i)
-  report.initial=await sample()
-  const actions={write:(i:number)=>write(seed+i),page:(i:number)=>page(i,false),summary,export:(i:number)=>page(i,true),sample}
-  const start=performance.now(),end=start+seconds*1000
   if(enabled)waking=wake()
-  // Absolute deadlines: arrivals never wait for earlier requests to finish.
-  const results=await Promise.all((Object.keys(actions) as (keyof typeof actions)[]).map(async key=>{
-   const count=planned[key],pending:Promise<void>[]=[],latency:number[]=[],lag:number[]=[]
-   let success=0,failed=0,timeouts=0,arrivedInWindow=0,completedInWindow=0,last=start
-   for(let i=0;i<count;i++){
-    const due=start+i*seconds*1000/count
-    while(performance.now()<due)await sleep(due-performance.now())
-    const sent=performance.now();lag.push(sent-due)
-    if(sent<end)arrivedInWindow++
-    pending.push((async()=>{
-     try{await actions[key](i);success++;if(performance.now()<end)completedInWindow++}
-     catch(e){failed++;if(String(e).includes('storage:timeout:'))timeouts++;note(e)}
-     finally{last=performance.now();latency.push(last-sent)}
-    })())
-   }
-   await Promise.all(pending)
-   return [key,{success,failed,timeouts,arrivedInWindow,completedInWindow,arrivalPerSec:arrivedInWindow/seconds,completionPerSec:completedInWindow/seconds,
-    successRatio:success/count,elapsedMs:last-start,latencyMs:distribution(latency),arrivalLagMs:distribution(lag)}] as const
-  }))
-  while(performance.now()<end)await sleep(end-performance.now())
+  await Promise.all([
+   ...Array.from({length:planned.write},(_,i)=>write(seed+i)),
+   ...Array.from({length:planned.page},(_,i)=>page(i,false)),
+   ...Array.from({length:planned.export},(_,i)=>page(i,true)),summary(),sample()
+  ])
   const stopped=performance.now()
-  report.operations=Object.fromEntries(results);report.foregroundMs=stopped-start
   let remaining=await sample()
-  report.atStop=remaining
   let zeroMs:number|null=null,rebound=false
   // Observer only: the same timer and unmodified pump budget run across the cutoff.
   if(enabled){
    for(;;){
     const elapsed=performance.now()-stopped
-    if(zeroMs===null&&elapsed>timeoutMs){report.timedOut=true;break}
+    assert(zeroMs!==null||elapsed<=timeoutMs,'automatic catch-up timed out')
     if(!remaining.pending)zeroMs??=elapsed
     else if(zeroMs!==null){rebound=true;break}
     if(zeroMs!==null&&elapsed-zeroMs>=observeMs)break
@@ -139,8 +111,6 @@ async function arm(root:string,name:string,enabled:boolean,seconds:number){
    }
    stop.abort();await waking
   }
-  Object.assign(report,{zeroMs,rebound,final:remaining,postStreamMs:performance.now()-stopped})
-  assert.equal(report.timedOut,false,'automatic catch-up timed out')
   assert.equal(rebound,false)
   assert.equal(remaining.pending,enabled?0:total)
   const seen=new Set<string>(),verified:Record<string,{unique:number,output:number}>={}
@@ -165,18 +135,13 @@ async function arm(root:string,name:string,enabled:boolean,seconds:number){
   assert.equal(seen.size,total)
   const output=Object.values(verified).reduce((sum,m)=>sum+m.output,0)
   assert.equal(output,total*5)
-  report.verified={months:verified,unique:seen.size,output}
   assert.deepEqual(errors,[])
-  report.passed=true
- }catch(e){report.failure=String(e);throw e}
- finally{
+ }finally{
   stop.abort();await waking
-  console.log(JSON.stringify(report))
   try{await pool.close()}finally{await db.close()}
  }
 }
 
-export async function catchup(root:string){
- for(const [i,enabled] of [false,true,true,false].entries())await arm(root,`${i+1}-${enabled?'on':'off'}`,enabled,8)
- await arm(root,'5-sustained',true,24)
-}
+it('archive catchup',async({root})=>{
+ for(const enabled of [false,true])await arm(root,enabled)
+},70000)

@@ -6,8 +6,9 @@ function deferred(){
  const promise=new Promise<void>(done=>{resolve=done})
  return {promise,resolve}
 }
-export async function test(root: string) {
-  void root
+import {it} from 'vitest'
+it('scheduler and metrics',test)
+async function test() {
   const disabled = new Metrics()
   disabled.tryEmit('read', 1)
   assert.deepEqual(disabled.pull(), [])

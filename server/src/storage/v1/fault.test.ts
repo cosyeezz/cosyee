@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import type {Store} from './core.ts'
 import {StreamBuffer} from './stream.ts'
-export async function test(s:Store){
+import {it} from './storage.fixture.ts'
+it('stream conflicts',async({db})=>test(db.store('sessions')))
+async function test(s:Store){
  const create=await s.write([{sql:'CREATE TABLE frames(sid TEXT PRIMARY KEY,binding INTEGER,ctx INTEGER,seq INTEGER,body TEXT,done INTEGER)'}],{id:'frames'})
  assert.equal(create.status,'committed')
  const make=(id:string)=>new StreamBuffer(s,id,{

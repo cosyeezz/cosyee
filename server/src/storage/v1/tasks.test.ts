@@ -4,7 +4,9 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { Store } from './core.ts'
 import { TaskQueue, stageEvent, reconcileEvent } from './tasks.ts'
 
-export async function test(_root: string, store: Store) {
+import {it} from './storage.fixture.ts'
+it('task receipts',async({db})=>test(db.store('sessions')))
+async function test(store: Store) {
   const business = randomUUID()
   const text = new TaskQueue(store, randomUUID(), { scanMs: 30, retryMs: 10, maxAttempts: 1,
     handle: async (payload, id, signal) => {

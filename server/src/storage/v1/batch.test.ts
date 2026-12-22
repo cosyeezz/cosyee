@@ -1,3 +1,5 @@
+import './faults.fixture.ts'
+import {it} from './storage.fixture.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -7,6 +9,9 @@ import type {BatchItem,BatchStore} from './batch.ts'
 import {mockStore} from './mock.ts'
 import {Metrics} from './metrics.ts'
 import {Partitions} from './partitions.ts'
+
+it('batch contract',async({root})=>batchTest(root))
+it('batch faults',async({root})=>batchFaults(root))
 
 const create:Step={sql:'CREATE TABLE cold(k TEXT PRIMARY KEY,v INTEGER)'}
 const all:Step={sql:'SELECT k,v FROM cold ORDER BY k'}
@@ -291,7 +296,7 @@ async function reopening(root:string,db:Storage){
  console.log('reopening: FULL commit precedes ready for Storage files; none for foreign files; power loss not tested')
 }
 
-export async function batchTest(root:string){
+async function batchTest(root:string){
  await contract(mockStore(new Map<string,number>(),(draft,step)=>{
   if(step.sql===create.sql)return []
   if(step.sql===all.sql)return [...draft].sort().map(([k,v])=>({k,v}))
@@ -321,7 +326,7 @@ export async function batchTest(root:string){
 
 async function barriers(root:string){
  const metrics=new Metrics(128),db=new Storage(path.join(root,'flush'),1,metrics)
- const flag=path.join(root,'fail-flush')
+ let flag=path.join(root,'flush','fail-flush')
  const fail=()=>fs.writeFileSync(flag,'EIO',{flag:'wx'})
  await db.start()
  try{
@@ -337,6 +342,7 @@ async function barriers(root:string){
   assert.equal(metrics.pull().filter(e=>e.name==='barrierMs'&&e.value>=0).length,1)
   const copy=path.join(root,'flush-copy');fs.mkdirSync(copy)
   for(const suffix of ['','-wal'])fs.copyFileSync(path.join(root,'flush','sessions.db'+suffix),path.join(copy,'global.db'+suffix))
+  flag=path.join(copy,'fail-flush')
   const next=new Storage(copy)
   fail()
   try{
@@ -350,7 +356,7 @@ async function barriers(root:string){
  console.log('NORMAL settle and injected flush failures OK')
 }
 
-export async function batchFaults(root:string){
+async function batchFaults(root:string){
  await barriers(root)
  const db=new Storage(root)
  await db.start()

@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import { Storage } from './core.ts'
 import { backup, migrate, restore, restoreMigration, simulateSwitch, type Coordination, type SnapshotHooks } from './maintenance.ts'
 
-export async function test(root: string) {
-  const dir = await mkdtemp(join(root, 'cosyee-maintenance-'))
+import {it} from './storage.fixture.ts'
+it('maintenance',async({root})=>test(root))
+async function test(root: string) {
+  const dir = await mkdtemp(join(root, 'maintenance-'))
   const live = join(dir, 'live')
   await mkdir(live)
   const storage = new Storage(live)

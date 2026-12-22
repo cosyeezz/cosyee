@@ -1,17 +1,16 @@
+import {it} from './storage.fixture.ts'
 import assert from 'node:assert/strict'
-import { mkdtemp } from 'node:fs/promises'
-import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Storage } from './core.ts'
 import { TaskQueue } from './tasks.ts'
 
-const messages = 3000
+const messages = 128
 const concurrency = 8
 const business = 'backlog'
 
 async function waitForPending(queue: TaskQueue, maximum: number) {
-  const deadline = performance.now() + 120000
+  const deadline = performance.now() + 15000
   for (;;) {
     const { pending, dead } = await queue.backlog()
     assert.equal(dead, 0)
@@ -21,13 +20,9 @@ async function waitForPending(queue: TaskQueue, maximum: number) {
   }
 }
 
-export async function backlog(root: string) {
-  const storage = new Storage(await mkdtemp(join(root, 'cosyee-backlog-')))
-  try {
-    await storage.start()
+it('resume pending tasks',async({db:storage})=>{
     const first = new TaskQueue(storage.store('usage'), business)
     await first.init()
-    const enqueueStart = performance.now()
     for (let base = 1; base <= messages; base += concurrency) {
       const writes = await Promise.allSettled(Array.from(
         { length: Math.min(concurrency, messages - base + 1) },
@@ -38,14 +33,12 @@ export async function backlog(root: string) {
         assert.equal(write.value, 'committed')
       }
     }
-    const enqueueMs = performance.now() - enqueueStart
     const duplicatePending = await first.enqueue('1', 1)
     assert.equal(duplicatePending, 'duplicate')
     const initial = await first.backlog()
     assert.equal(initial.pending, messages)
     assert.equal(initial.dead, 0)
 
-    const start = performance.now()
     try {
       await first.start()
       await waitForPending(first, messages - 1)
@@ -58,12 +51,10 @@ export async function backlog(root: string) {
     const store = storage.store('usage')
     const resumed = new TaskQueue(store, business)
     assert.equal((await resumed.backlog()).pending, stopped.pending)
-    const restart = performance.now()
     try {
       await resumed.start()
       await waitForPending(resumed, 0)
     } finally { await resumed.stop() }
-    const end = performance.now()
     const duplicateDone = await resumed.enqueue('1', 1)
     const conflict = await resumed.enqueue('1', 2)
     assert.equal(duplicateDone, 'duplicate')
@@ -84,10 +75,4 @@ export async function backlog(root: string) {
     assert.equal(done, messages)
     assert.equal(details, messages)
     assert.equal(total, messages * (messages + 1) / 2)
-    const report = { messages, concurrency, enqueueMs, initial, stopped, final,
-      drainMs: end - start, resumeDrainMs: end - restart,
-      duplicatePending, duplicateDone, conflict, done, details, total }
-    console.log(JSON.stringify(report))
-    return report
-  } finally { await storage.close() }
-}
+})

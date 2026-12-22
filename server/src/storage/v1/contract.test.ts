@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import {mockStore} from './mock.ts'
 import type {DataStore,Step} from './core.ts'
 
-export async function test(real:DataStore){
+import {it} from './storage.fixture.ts'
+it('store contract',async({db})=>test(db.store('sessions')))
+async function test(real:DataStore){
  const mock=mockStore({v:0},(draft,step)=>{
   if(step.sql.startsWith('UPDATE')){
    if(draft.v!==step.params![1])throw Error('conflict')

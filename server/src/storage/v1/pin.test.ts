@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {requireCommit, type InstancePin, type RecoveryGuard, type Partitions} from './partitions.ts'
+import {join} from 'node:path'
+import {it} from './storage.fixture.ts'
+import {requireCommit, type InstancePin, type RecoveryGuard, Partitions} from './partitions.ts'
 import type {DataStore} from './core.ts'
 
 // Test authority only: deliberately outside the database set, not durable across process loss.
-export async function pinTest(pool:Partitions,source:DataStore){
+it('recovery pin',async({root,db})=>{
+ const pool=new Partitions(join(root,'cold'),db.store('global'),1)
+ try{await pool.start();await pinTest(pool,db.store('usage'))}finally{await pool.close()}
+})
+async function pinTest(pool:Partitions,source:DataStore){
  const partition='m203001',body='fixture',digest=createHash('sha256').update(body).digest('hex')
  const target={operationId:'cold:fenced:2030-01:row:1',key:'row',revision:1,digest}
  const pin=await pool.use(partition,async cold=>{
