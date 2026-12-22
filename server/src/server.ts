@@ -332,18 +332,30 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
   const features = bootFeatures(store, opts);
   if (fallback) features.engineV2.active = false;
   const savedDirect = features.engineV2.active && !features.engineV2.locked;
+  let topology: import('./egress/topology.js').TopologyService | undefined;
+  const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'push'> = { accounts: async () => [] };
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
   try {
+    const { openProcessPlacement, openProcessTopology } = await import('./engine/host/processPlacement.js');
+    const home = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
+    const accounts = () => sources.accounts();
     if (setting !== undefined || savedDirect) {
-      const { openProcessPlacement } = await import('./engine/host/processPlacement.js');
-      owned = await openProcessPlacement(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), setting ?? 'direct');
+      owned = await openProcessPlacement(home, setting ?? 'direct', { accounts, push: msg => sources.push?.(msg) });
+      topology = owned.topology;
+    } else {
+      // 未启用时只供查看：不推送，避免账号变化触发虚拟机查询；配置损坏也不影响启动。
+      topology = await openProcessTopology(home, { accounts }).then(x => x.topology, () => {
+        console.warn('[topology] 网络拓扑无法读取，本次不可查看');
+        return undefined;
+      });
     }
     await store.load();
-    return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, owned);
+    return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, topology, sources, owned);
   } catch (error) {
     let cleaned = true;
     try { await rollback(); } catch { cleaned = false; console.error('[accounts] 启动失败后清理异常'); }
-    await owned?.close();
+    if (owned) await owned.close();
+    else await topology?.close();
     // 只重试执行环境打开失败或注册中心装配失败，不重复启动端口冲突等无关错误。
     if (savedDirect && cleaned && (!owned || !features.engineV2.active)) {
       console.warn('[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试');
@@ -357,6 +369,8 @@ async function assembleServer(
   opts: StartOptions, bindHost: string, store: StateStore,
   features: ReturnType<typeof bootFeatures>,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
+  topology: import('./egress/topology.js').TopologyService | undefined,
+  topologySources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'push'>,
   owned?: import('./engine/host/processPlacement.js').ProcessPlacement,
 ): Promise<RunningServer> {
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
@@ -1184,6 +1198,20 @@ async function assembleServer(
   }));
   let stopDelegateWatch: (() => void) | undefined;
   const placement = owned ?? opts.enginePlacement;
+  topologySources.push = msg => broadcastGlobal(msg);
+  topologySources.accounts = async () => {
+    if (!accountsOpen()) return [];
+    const rows: import('./egress/topology.js').TopologyAccount[] = [];
+    for (const a of codexAccounts?.list({ probe: false }).list ?? []) {
+      rows.push({ ref: { machine: 'local', type: 'codex', accountId: a.id }, label: a.label || a.email || a.id,
+        groupLabel: 'Codex', icon: 'codex', state: 'unknown', isDefault: !!a.isDefault });
+    }
+    for (const a of piAccounts?.list().list ?? []) {
+      rows.push({ ref: { machine: 'local', type: 'pi', accountId: a.id }, label: a.label || a.email || a.providerName || a.id,
+        groupLabel: 'Pi', icon: 'pi', state: 'unknown', isDefault: false });
+    }
+    return rows;
+  };
   const codexListeners = new Set<() => void>();
   const localPi = placement?.piGuest
     ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
@@ -1658,7 +1686,10 @@ async function assembleServer(
     accountsQueued = true;
     queueMicrotask(() => {
       accountsQueued = false;
-      if (accountsOpen()) manager.notifySubagentAccounts();
+      if (accountsOpen()) {
+        manager.notifySubagentAccounts();
+        topology?.changed();
+      }
     });
   };
   notifyCodexChanged = () => {
@@ -2712,6 +2743,7 @@ async function assembleServer(
     evolve,
     network,
     proxy,
+    topology,
     tailnetNodes,
     rdpStats,
     collabPeers,
@@ -2760,9 +2792,11 @@ async function assembleServer(
     if (sent) ws.send(raw, error => sent(error ? 'error' : 'ok'));
     else ws.send(raw);
   }
+  const agentSockets = new WeakSet<WebSocket>();
   broadcastGlobal = (msg) => {
     const raw = JSON.stringify(msg);
     for (const ws of wss.clients) {
+      if (msg.t === 'engine.topology' && agentSockets.has(ws)) continue;
       if (ws.readyState === WebSocket.OPEN) {
         try {
           push(ws, raw);
@@ -2862,7 +2896,10 @@ async function assembleServer(
         return;
       }
       const trustedUserInput = fromLocal(req) && !!origin && !req.headers['x-cosyee-agent-token'];
-      wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, trustedUserInput));
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        if (req.headers['x-cosyee-agent-token'] !== undefined) agentSockets.add(ws);
+        onConnection(ws, trustedUserInput);
+      });
     } catch {
       reject(400, 'Bad Request');
     }
@@ -3029,8 +3066,6 @@ async function assembleServer(
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }
-      try { await owned?.close(); }
-      catch (error) { engineFailures.push(error); }
       capabilities.close();
       vaultSnapshots.stop();
       vault.dispose();
@@ -3080,6 +3115,8 @@ async function assembleServer(
       keepLogin.stop();
       await browser.close().catch(() => {});
       browser.dispose();
+      try { if (owned) await owned.close(); else await topology?.close(); }
+      catch (error) { engineFailures.push(error); }
       manager.browserCards?.flush();
       manager.vaultCards?.flush();
       browserWss.close();

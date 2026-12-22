@@ -3,6 +3,7 @@ import { validAction, type ObservabilityHost } from './observability/host.js';
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
+import { TOPOLOGY_ROUTES } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
@@ -261,6 +262,7 @@ export interface HttpDeps {
   network?: NetworkService;
   /** 内置代理（本地网关，见 proxy/service.ts）；不传则 /api/proxy/* 返回 404 */
   proxy?: ProxyService;
+  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle'>;
   /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
   tailnetNodes?: TailnetNodes;
   /** Tailscale 官方 API v2（OAuth 凭据与设备管理，见 tailnet/api.ts）；不传则 /api/tailnet/cred、devices*、auth-keys 返回 404 */
@@ -3279,6 +3281,14 @@ export function createHandler(deps: HttpDeps) {
       const reply = await engineRoute(deps.engineApi, method, url, () => readJson(req, BODY_LIMIT, true));
       if (!reply) throw new HttpError(404, '未找到');
       return sendJson(res, reply.status, reply.body);
+    }
+    if (Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '网络拓扑仅限界面会话');
+      }
+      if (!deps.topology) throw new HttpError(503, '网络拓扑不可用');
+      const result = await deps.topology.handle(method, p, method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined);
+      return sendJson(res, result.status, result.body);
     }
     if (p.startsWith('/api/observability/')) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {

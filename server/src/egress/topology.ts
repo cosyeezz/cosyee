@@ -33,6 +33,7 @@ export interface TopologyOptions {
   subscriptionFetch: typeof fetch;
   legacy?: LegacySource;
   gateways?: GatewayDriver;
+  readOnly?: boolean;
   kiro?: KiroPool;
   push?(event: Extract<ServerMsg, { t: 'engine.topology' }>): void;
 }
@@ -87,8 +88,7 @@ export class TopologyService {
   private applying = false;
   private testing = 0;
 
-  static async open(options: TopologyOptions) {
-    const store = new TopologyStore(options.home);
+  static async open(options: TopologyOptions, store = new TopologyStore(options.home)) {
     return new TopologyService(options, store, await store.read());
   }
 
@@ -118,6 +118,7 @@ export class TopologyService {
       this.network.onState(id => this.notify(this.config.bindings.filter(b => b.namespaceId === id))),
       o.vm.onState(s => {
         if (s.state === 'stopped' || s.state === 'missing') this.network.reset();
+        if (s.state === 'running') this.network.ready();
         this.changed();
       }),
       o.browsers.onChange(() => this.changed()),
@@ -175,7 +176,8 @@ export class TopologyService {
     const members: TopologyMemberInfo[] = [];
     const groups = new Map<string, TopologyMemberInfo[]>();
     const kiro = new Map<string, string>();
-    const unsupported = vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined;
+    const unsupported = this.o.readOnly ? '未启用虚拟机执行环境' :
+      vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined;
     for (const a of accounts) {
       const { type, accountId, machine } = a.ref;
       if (machine !== this.o.machine) continue;
@@ -374,8 +376,10 @@ export class TopologyService {
   /** 第 2 步由已鉴权的 HTTP 路由调用。错误永远不回显请求、内部异常或外部服务的响应正文。 */
   async handle(method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> {
     try {
+      if (this.closed) throw fault('ENGINE_UNAVAILABLE', '拓扑已关闭');
       const routes = TOPOLOGY_ROUTES;
       if (path === routes.view && method === 'GET') return { status: 200, body: await this.view() };
+      if (this.o.readOnly) return { status: 403, body: { error: fault('UNSUPPORTED', '未启用虚拟机执行环境').error } };
       check(method === 'POST' && body && typeof body === 'object');
       if (path === routes.preview) return { status: 200, body: await this.preview(body as TopologyRequest) };
       if (path === routes.apply) return { status: 200, body: await this.apply(body as TopologyApply) };

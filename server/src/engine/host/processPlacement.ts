@@ -1,5 +1,6 @@
 import type { AccountRef } from '@cosyee/shared';
-import { acquireLock } from '../../egress/lock.js';
+import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
+import { placementVm, virtualPlacement } from './virtualPlacement.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
 import { fault, type AccountGate, type EgressBindings, type GuestInstall } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
@@ -7,6 +8,8 @@ import type { RegistryOptions } from '../runtime/index.js';
 
 type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
 export interface ProcessPlacement {
+  topology: TopologyService;
+  vm: TopologyOptions['vm'];
   routing: Routing;
   codexGuest?: GuestInstall;
   piAdapter?: never;
@@ -55,26 +58,47 @@ export function processBindings(config: Configuration, network?: Pick<import('..
   };
 }
 
-export async function openProcessPlacement(homeDir: string, setting: string): Promise<ProcessPlacement> {
+type Sources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>>;
+
+export async function openProcessTopology(home: string, sources: Sources = {}, writable = false, store = new TopologyStore(home)) {
+  const gate = new RuntimeGate();
+  const vm = placementVm(home);
+  const topology = await TopologyService.open({
+    home, machine: 'local', gate, vm, readOnly: !writable, subscriptionFetch: fetch,
+    accounts: async () => [],
+    sessions: { async byAccounts(refs) {
+      return refs.flatMap(ref => gate.holders(ref).flatMap(h => h.sessionId ? [{
+        sessionId: h.sessionId, title: h.label, type: ref.type, accountId: ref.accountId,
+        running: true, kind: 'chat', effect: 'stop' as const,
+      }] : []));
+    } },
+    browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} },
+    ...sources,
+  }, store);
+  return { topology, gate, vm };
+}
+
+export async function openProcessPlacement(homeDir: string, setting: string, sources: Sources = {}): Promise<ProcessPlacement> {
   const choice = parsePlacement(setting);
   const store = new TopologyStore(homeDir);
-  const lock = await acquireLock(store.file + '.lock', 'topology');
+  const release = await store.hold();
   let shutdown: (() => Promise<void>) | undefined;
   let closing: Promise<void> | undefined;
   function close() {
     return closing ??= (async () => {
-      try { await shutdown?.(); } finally { await lock.release(); }
+      try { await shutdown?.(); } finally { await release(); }
     })();
   }
   try {
-    const config = await store.read();
-    const gate = new RuntimeGate();
+    const { topology, gate, vm } = await openProcessTopology(homeDir, sources, choice.mode === 'wsl2', store);
+    shutdown = async () => {
+      try { await topology.close(); } finally { if (choice.mode === 'wsl2') await vm.stop(); }
+    };
     if (choice.mode === 'direct') {
-      return { routing: { machine: 'local', gate, bindings: processBindings(config) },
+      return { topology, vm, routing: { machine: 'local', gate, bindings: processBindings(await store.read()) },
         piGuest: async () => denied(), close };
     }
-    const { virtualPlacement } = await import('./virtualPlacement.js');
-    return { ...await virtualPlacement(homeDir, config, gate, choice, stop => { shutdown = stop; }), close };
+    return { topology, vm, ...virtualPlacement(vm, topology, gate, choice), close };
   } catch (error) {
     await close();
     throw error;

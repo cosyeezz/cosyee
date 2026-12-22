@@ -138,7 +138,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   private monitor(id: string, s: Space) {
     clearTimeout(s.timer);
-    if (this.closed || this.paused.has(id) || !this.proxy(id)) return;
+    if (this.closed || this.spaces.get(id) !== s || this.paused.has(id) || !this.proxy(id)) return;
     s.timer = setTimeout(() => {
       void this.connect(id, true).catch(() => {});
     }, s.state === 'ok' ? 60_000 : 10_000);
@@ -171,6 +171,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
         this.publish(id, s, 'applying');
         await this.stop(id, s);
         s.netns ??= await this.driver.create();
+        if (this.spaces.get(id) !== s || this.closed || this.paused.has(id)) throw blocked();
         const gateway = await this.driver.start(s.netns, proxy);
         s.gateway = gateway;
         s.exited = false;
@@ -186,7 +187,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
       }
       const gateway = s.gateway;
       const exit = await gateway.verify();
-      if (gateway !== s.gateway || this.paused.has(id) || this.closed) throw blocked();
+      if (this.spaces.get(id) !== s || gateway !== s.gateway || this.paused.has(id) || this.closed) throw blocked();
       s.exit = exit;
       this.publish(id, s, 'ok');
       return { netns: s.netns! };
@@ -325,6 +326,14 @@ export class NamespaceNetworks implements NamespaceNetwork {
       }
     } finally {
       await this.driver.remove(netns);
+    }
+  }
+
+  /** 重启后只恢复到待核验，不复用旧出口。 */
+  ready() {
+    for (const id of [...this.faults]) {
+      this.faults.delete(id);
+      for (const cb of this.listeners) cb(id, this.state(id));
     }
   }
 

@@ -80,6 +80,18 @@ export class TopologyStore {
     this.file = path.join(home, 'network-topology.json');
   }
 
+  private held = false;
+
+  /** 放置层常驻期间独占拓扑；只有同一个 store 的写入才能复用此锁。 */
+  async hold() {
+    const lock = await acquireLock(this.file + '.lock', 'topology');
+    this.held = true;
+    return async () => {
+      this.held = false;
+      await lock.release();
+    };
+  }
+
   async read(): Promise<Configuration> {
     try {
       if ((await stat(this.file)).size > maxBytes) throw new Error();
@@ -102,7 +114,7 @@ export class TopologyStore {
     check(Buffer.byteLength(data) <= maxBytes, '拓扑配置过大');
     await mkdir(this.home, { recursive: true, mode: 0o700 });
     const lock = this.file + '.lock';
-    const handle = await acquireLock(lock, 'topology').catch(e => {
+    const handle = this.held ? undefined : await acquireLock(lock, 'topology').catch(e => {
       if (e instanceof LockUnavailable) throw fault('CONFLICT', '拓扑正在修改，请稍后刷新');
       throw e;
     });
@@ -123,7 +135,7 @@ export class TopologyStore {
       await around(() => rename(file, this.file));
     } finally {
       if (tmp) await rm(tmp, { force: true }).catch(() => {});
-      await handle.release();
+      await handle?.release();
     }
   }
 }

@@ -13,12 +13,12 @@ interface Routing {
 
 /** Share one topology and the same account gate with the registry. No direct fallback. */
 export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
-  bundle: string;
+  bundle?: string;
   guestInstall(type: string): Promise<GuestInstall>;
   report(message: string): void;
 }) {
   const { machine, bindings, network, gate } = routing;
-  if (!machine.trim() || !bindings || !network || !gate || !options.bundle.trim()) {
+  if (!machine.trim() || !bindings || !network || !gate || (options.bundle !== undefined && !options.bundle.trim())) {
     throw new Error('Missing VM placement dependencies');
   }
   const host = createSandboxHost({
