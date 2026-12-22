@@ -48,8 +48,9 @@ export function modelService() {
         return;
       }
       const dispatch = !result && (tag === 'dispatch' || tag === 'busy');
-      const name = body.tools?.map((t: Json) => t.function?.name ?? t.name).find((n: string) => /(^|__)delegate$/.test(n));
-      if (dispatch && !name) { console.log(body.tools.map((t: Json) => [t.type, t.name, t.tools?.map((n: Json) => n.name)])); res.write('data: {}\n\n'); return; }
+      const namespace = body.tools?.find((t: Json) => t.name === 'mcp__cosyee' && t.tools?.some((n: Json) => n.name === 'delegate'))?.name;
+      const name = namespace ? 'delegate' : body.tools?.map((t: Json) => t.function?.name ?? t.name).find((n: string) => /(^|__)delegate$/.test(n));
+      if (dispatch && !name) throw Error('没有 delegate 工具');
       const args = JSON.stringify({ agent: 'general-purpose', description: tag, run_in_background: false,
         prompt: 'ACCEPT:' + (tag === 'busy' ? 'hold-child' : 'child') });
       const text = result && tag === 'dispatch' && !JSON.stringify(result).includes('reply-child') ? 'missing-child' : 'reply-' + tag;
@@ -62,7 +63,7 @@ export function modelService() {
         chunk({}, dispatch ? 'tool_calls' : 'stop');
         res.end('data: [DONE]\n\n');
       } else {
-        const item = dispatch ? { id: 'fc_' + randomUUID(), type: 'function_call', name, call_id: call, arguments: args } :
+        const item = dispatch ? { id: 'fc_' + randomUUID(), type: 'function_call', namespace, name, call_id: call, arguments: args } :
           { id: 'msg_' + randomUUID(), type: 'message', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] };
         data({ type: 'response.created', response: { id, status: 'in_progress', output: [] } });
         data({ type: 'response.output_item.added', output_index: 0, item: { ...item, ...dispatch ? { arguments: '' } : { content: [] } } });

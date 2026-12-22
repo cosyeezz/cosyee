@@ -1,4 +1,4 @@
-import { execFileSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
@@ -37,16 +37,34 @@ function isolate() {
 // cmd 包装进程可能先退出，保留启动时的 PID，检查其下的 Node 和原生进程。
 function track() {
   const roots = new Set<number>();
+  // 本机 Pi 按白名单重建环境，会丢掉测试的回环代理与临时用户目录。仅补隔离变量，不改命令、账号或协议。
+  type Launch = { args: string[]; envPairs: string[] };
+  const proto = ChildProcess.prototype as ChildProcess & { spawn(options: Launch): number };
+  const spawn = proto.spawn;
+  const guard = vi.spyOn(proto, 'spawn').mockImplementation(function (this: ChildProcess, opts: Launch) {
+    if (opts.envPairs?.some(v => v.startsWith('COSYEE_PI_PIPE='))) {
+      for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY', 'PI_OFFLINE']) {
+        if (!opts.envPairs.some(v => v.startsWith(key + '='))) opts.envPairs.push(key + '=' + process.env[key]);
+      }
+      console.log('Pi extensions', opts.args.filter(v => v.endsWith('.mjs')).map(v => path.basename(v)));
+    }
+    return spawn.call(this, opts);
+  });
   const events = channel('child_process');
   const observe = (message: unknown) => {
     const { process: child } = message as { process: ChildProcess };
     child.once('spawn', () => { if (child.pid) roots.add(child.pid);
-      if (child.spawnargs.join(' ').includes('cosyee-pi.mjs')) child.stderr?.on('data', b => console.log('pi stderr', String(b).slice(0, 500)));
+      if (child.spawnargs.join(' ').includes('cosyee-pi.mjs')) {
+        child.stderr?.on('data', b => console.log('pi stderr', String(b).slice(0, 500)));
+        child.stdout?.once('data', b => console.log('pi start', String(b).slice(0, 300)));
+        child.on('exit', code => console.log('pi exit', code));
+      }
     });
   };
   events.subscribe(observe);
   return async () => {
     events.unsubscribe(observe);
+    guard.mockRestore();
     expect(roots.size).toBeGreaterThan(0);
     await vi.waitFor(() => {
       const live = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
