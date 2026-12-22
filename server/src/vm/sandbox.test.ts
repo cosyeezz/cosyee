@@ -249,6 +249,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
         if (argv[0] === 'bash' && argv[2]?.startsWith('cat >')) return { code: 0, stdout: '', stderr: '' };
         if (argv[0] === 'bash' && argv[2]?.includes('ln -s ../wrapper.py')) return { code: 0, stdout: '', stderr: '' };
         if (argv[0] === 'rm') return { code: 0, stdout: '', stderr: '' };
+        if (argv[0] === 'printenv' && argv[1] === 'WSL_DISTRO_NAME') return { code: 0, stdout: 'test-browser', stderr: '' };
         if (argv[0] === 'sh' && argv.includes('browser-prep')) {
           return {
             code: options.browserPrepCode ?? 0,
@@ -853,6 +854,9 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       const prep = f.execs.find(entry => entry.argv[0] === 'sh' && entry.argv.includes('browser-prep'));
       expect(prep).toBeTruthy();
       expect(prep!.argv.at(-1)).toBe(spec.dataDir);
+      const runtime = f.execs.find(entry => entry.argv.includes('browser-runtime'));
+      expect(runtime).toBeDefined();
+      expect(f.execs.indexOf(runtime!)).toBeLessThan(f.execs.indexOf(prep!));
       expect(prep!.argv[3]).toContain('id -u browser');
       expect(prep!.argv[3]).toContain('useradd --system --no-create-home --home-dir /home/browser --shell /usr/sbin/nologin browser');
       const uploads = f.execs.filter(entry => entry.argv[0] === 'bash' && entry.argv[2]?.startsWith('cat >'));

@@ -7,6 +7,7 @@ import {
   EngineFault, fault, type GuestInstall, type Link, type NamespaceNetwork, type SandboxHandle,
   type SandboxHost, type SandboxMount, type VmHost,
 } from '../engine/contract.ts';
+import { ensureBrowserRuntime } from './browserRuntime.ts';
 import { locateEngineHost } from './engineHost.ts';
 import { deployHost, installCli } from './install.ts';
 import { drvfs } from './paths.ts';
@@ -382,6 +383,7 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
   };
   try {
     await vm.ensure();
+    await ensureBrowserRuntime(vm);
     const prepared = await vm.exec(['sh', '-eu', '-c', prepareBrowser, 'browser-prep', spec.dataDir], { timeoutMs: 30_000 });
     const match = /^(\d+) (\d+) (created|existing)$/.exec(prepared.stdout.trim());
     if (prepared.code !== 0 || !match) throw unavailable();
