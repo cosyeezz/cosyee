@@ -258,8 +258,15 @@ export default function extension(pi) {
       return { block: true, reason: 'Host unavailable' };
     }
   });
-  pi.on('tool_result', async ({ toolName, input, content }) => {
+  pi.on('tool_result', async ({ toolName, toolCallId, content, isError }) => {
     if (toolName === 'tool_search') await request('activeTools', { names: pi.getActiveTools() });
+    const text = (Array.isArray(content) ? content : []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
+    // 太短不会截短，太长超过管道单条上限，都用原结果
+    if (text.length < 1600 || text.length > 3000000) return;
+    try {
+      const short = await request('toolResult', { toolName, toolCallId, isError, text });
+      if (short) return { content: [{ type: 'text', text: short }, ...content.filter(c => c?.type !== 'text')] };
+    } catch { /* 宿主不可用时用原结果 */ }
   });
 
 }

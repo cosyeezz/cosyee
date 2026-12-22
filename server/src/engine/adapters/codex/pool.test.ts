@@ -124,6 +124,26 @@ it.each(['0.145.0', '0.162.0', '0.162.9', '0.163.0', '0.175.0', '0.180.1', undef
     expect(f.workers.length).toBe(3);
   });
 
+it('结果钩子只随会话和委派进程启动，文本、探针和分叉进程不带', async () => {
+  const f = fixture();
+  Object.assign(f.ctx, { cli: { command: 'fake', version: '0.179.0' } });
+  const account = { accountId: 'a', home: process.cwd(), env: {} };
+  const hooked = () => {
+    const { args } = f.workers.at(-1)!;
+    const on = args.some(v => v.startsWith('hooks.PostToolUse='));
+    expect(args).toContain('features.hooks=' + on);
+    return on;
+  };
+  for (const [purpose, on] of [['chat', true], ['delegate', true], ['text', false], ['probe', false]] as const) {
+    const { release } = await f.pool.acquire(account, process.cwd(), purpose);
+    expect(hooked(), purpose).toBe(on);
+    await release();
+  }
+  const fork = await f.pool.open(account, process.cwd());
+  expect(hooked()).toBe(false);
+  await fork.stop();
+});
+
 it('B 已开线程，首租户 A 在 thread/start 中取消不能停止 B 的进程', async () => {
   const f = fixture('thread/start');
   const a = f.start('a'), b = f.start('b');

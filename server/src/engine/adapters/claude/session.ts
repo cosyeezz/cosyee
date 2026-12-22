@@ -6,6 +6,8 @@ import type { Scheduler } from '../../../scheduler/index.js';
 import { launch, warn, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
 import { inventory, policy, sdkRequest, userFrame, type Json, type Policy } from './resources.js';
+import { RECALL_TOOL, shorten } from '../../shared/toolOutput.js';
+import { outputSlot } from './toolOutput.js';
 
 type Emit = (event: DriverEvent) => void;
 
@@ -26,7 +28,11 @@ export class ClaudeSession implements DriverSession {
   private initTools?: string[];
   private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
   private lastContext: EngineContextUsage | null = null;
+  /** 主代理正在流式输出的那次请求 */
+  private streamed?: EngineUsage;
   private readonly cards = new Map<string, Json>();
+  /** 已换成截短版的工具结果原文，等结果消息到了还给界面 */
+  private readonly originals = new Map<string, string>();
   private readonly calls = new Map<string, { controller: AbortController; rpcId: unknown }>();
   private readonly steering = new Set<string>();
   private readonly tasks = new Map<string, EngineBackgroundTask>();
@@ -299,9 +305,12 @@ export class ClaudeSession implements DriverSession {
           void this.afterCompact(cli, id);
           return;
         }
-        if (callback === 'prompt-context' || callback === 'tool-context') {
-          this.deliverCompactContext(cli, id,
-            callback === 'prompt-context' ? 'UserPromptSubmit' : 'PostToolUse', input);
+        if (callback === 'prompt-context') {
+          this.respondHook(cli, id, 'UserPromptSubmit', this.takeCompactContext());
+          return;
+        }
+        if (callback === 'tool-context') {
+          void this.afterTool(cli, id, input);
           return;
         }
         if (callback === 'tool-policy' && !this.current.allows(input.tool_name)) {
@@ -392,19 +401,47 @@ export class ClaudeSession implements DriverSession {
     } catch { /* 进程已退出 */ }
   }
 
-  private deliverCompactContext(cli: ClaudeCli, id: string,
-    event: 'UserPromptSubmit' | 'PostToolUse', input: Json) {
-    if (event === 'PostToolUse' && (input.parent_tool_use_id || input.agent_id)) {
-      cli.respond(id, {});
-      return;
-    }
+  private takeCompactContext() {
     const text = this.pendingCompact;
-    if (!text) {
-      cli.respond(id, {});
-      return;
-    }
     this.pendingCompact = undefined;
-    cli.respond(id, { hookSpecificOutput: { hookEventName: event, additionalContext: text } });
+    return text ? { additionalContext: text } : undefined;
+  }
+
+  private respondHook(cli: ClaudeCli, id: string, event: string, output?: Json) {
+    try {
+      cli.respond(id, output ? { hookSpecificOutput: { hookEventName: event, ...output } } : {});
+    } catch { /* 进程已退出 */ }
+  }
+
+  /** 工具执行完：过大的结果换成截短版；压缩后的内容只给主代理，不给引擎内的子代理。 */
+  private async afterTool(cli: ClaudeCli, id: string, input: Json) {
+    const subagent = input.agent_id || !!input.parent_tool_use_id;
+    const slot = this.ctx.host.toolResult && this.current.allows(RECALL_TOOL) ? outputSlot(input.tool_response) : null;
+    const text = slot && await shorten(this.ctx.host, { sessionId: this.spec.sessionId, turnId: this.turn?.id,
+      toolUseId: input.tool_use_id, subagent, toolName: String(input.tool_name), text: slot.text, storedPath: slot.storedPath });
+    if (this.exited || this.cli !== cli) return;
+    const output = { ...(subagent ? undefined : this.takeCompactContext()), ...(text && { updatedToolOutput: slot!.put(text) }) };
+    if (text && input.tool_use_id) {
+      this.originals.set(input.tool_use_id, slot!.text);
+      if (this.originals.size > 64) this.originals.delete(this.originals.keys().next().value!);
+    }
+    this.respondHook(cli, id, 'PostToolUse', Object.keys(output).length ? output : undefined);
+  }
+
+  /** 截短只给模型看，界面仍显示原文 */
+  private restoreOutput(msg: Json): Json {
+    const content = msg.message?.content;
+    if (!this.originals.size || !Array.isArray(content)) return msg;
+    let changed = false;
+    const next = content.map((block: Json) => {
+      const text = block?.type === 'tool_result' ? this.originals.get(block.tool_use_id) : undefined;
+      if (text === undefined) return block;
+      changed = true;
+      this.originals.delete(block.tool_use_id);
+      const rest = Array.isArray(block.content) ? block.content.filter((c: Json) => c?.type !== 'text') : [];
+      return { ...block, content: [{ type: 'text', text }, ...rest] };
+    });
+    return changed ? { ...msg, message: { ...msg.message, content: next } } : msg;
   }
 
   private frame(msg: Json) {
@@ -452,10 +489,22 @@ export class ClaudeSession implements DriverSession {
         this.emit({ kind: 'phase', data: { phase: b?.name ?? b?.type ?? null, toolUseId: b?.id } });
         if (b?.type === 'text') this.turn.text = '';
       }
+      if (e?.type === 'message_start') this.streamed = undefined;
+      if (e?.type === 'message_delta') this.finalUsage(e.usage);
       if (e?.delta?.type === 'text_delta') this.turn.text = (this.turn.text ?? '') + e.delta.text;
     }
-    this.emit({ kind: 'message', data: msg });
+    this.emit({ kind: 'message', data: msg.type === 'user' ? this.restoreOutput(msg) : msg });
     if (msg.type === 'result') this.result(msg);
+  }
+
+  /** 流式结束时的累计用量才是终值；没给的项沿用开头的值 */
+  private finalUsage(u?: Json) {
+    const last = this.streamed;
+    this.streamed = undefined;
+    if (!last || last.final || !u?.output_tokens) return;
+    this.emit({ kind: 'usage', data: { ...last, at: Date.now(), output: u.output_tokens, input: u.input_tokens || last.input,
+      cacheRead: u.cache_read_input_tokens || last.cacheRead, cacheWrite: u.cache_creation_input_tokens || last.cacheWrite,
+      final: true } });
   }
 
   private assistant(msg: Json, usage: EngineUsage | null) {
@@ -468,6 +517,7 @@ export class ClaudeSession implements DriverSession {
         if (this.usageOwners.size > 256) this.usageOwners.delete(this.usageOwners.keys().next().value!);
       }
       this.emit({ kind: 'usage', data: usage });
+      if (!msg.parent_tool_use_id) this.streamed = usage;
     }
     if (msg.parent_tool_use_id || !this.turn) return;
     if (usage && usage.input != null) {

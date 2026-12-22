@@ -1,11 +1,12 @@
 // 定位 Codex CLI 可执行文件：COSYEE_CODEX > PATH > 默认安装目录。
 // Windows 的 npm 安装只放一个 codex.cmd / codex.ps1 / 无扩展名 sh 垫片（实际是 node 跑 codex.js 再拉起原生 exe），
 // 直接 spawn 垫片既慢又杀不干净进程树，所以这里解析到真正的 codex.exe；解析不到才退回垫片本身。
-import { assertProxyReady } from '../proxy/runtime.js';
-import { spawnSync } from 'node:child_process';
+import { assertProxyReady, waitProxyReady } from '../proxy/runtime.js';
+import { execFile, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { cachedBinLookup, isFile, spawnSpec } from '../claude/bin.js';
 import { parseCodexVersion } from './codexProtocol.js';
 
@@ -189,6 +190,20 @@ export function probeCodexVersion(execPath: string, env: NodeJS.ProcessEnv, time
     });
     if (r.error || r.status !== 0) return null;
     return parseCodexVersion(String(r.stdout ?? ''));
+  } catch {
+    return null;
+  }
+}
+
+/** 同上，但不阻塞事件循环 */
+export async function readCodexVersion(execPath: string, env: NodeJS.ProcessEnv, timeoutMs = 8000): Promise<string | null> {
+  try {
+    await waitProxyReady();
+    const spec = spawnSpec(execPath, ['--version']);
+    const { stdout } = await promisify(execFile)(spec.command, spec.args, {
+      env, encoding: 'utf8', timeout: timeoutMs, windowsHide: true, windowsVerbatimArguments: spec.verbatim,
+    });
+    return parseCodexVersion(stdout);
   } catch {
     return null;
   }

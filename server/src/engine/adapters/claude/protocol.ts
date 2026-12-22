@@ -62,7 +62,9 @@ export function usageFrom(frame: Json, compact: boolean): EngineUsage | null {
     scope: frame.parent_tool_use_id ? 'subagent' : compact ? 'compaction' : 'main',
     input: number(u.input_tokens), output: number(u.output_tokens), cacheRead: number(u.cache_read_input_tokens),
     cacheWrite: number(u.cache_creation_input_tokens), cacheWrite1h: number(u.cache_creation?.ephemeral_1h_input_tokens),
-    reasoning: number(u.reasoning_tokens) };
+    reasoning: number(u.reasoning_tokens),
+    // 按内容块发出的帧只带开头的用量，stop_reason 为空；真正的终值随后由 message_delta 给出
+    final: m.stop_reason != null };
 }
 
 // 错误原文可能含认证信息，仅返回固定文案。

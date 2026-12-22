@@ -60,7 +60,9 @@ function complete(status, error = null) {
 }
 
 assert.deepEqual(process.argv.slice(-3), ['app-server', '--listen', 'stdio://']);
-for (const key of ['features.hooks', 'features.multi_agent', 'features.apps', 'features.plugins',
+const hooked = process.argv.some(v => v.startsWith('hooks.PostToolUse='));
+assert.ok(process.argv.includes('features.hooks=' + hooked));
+for (const key of ['features.multi_agent', 'features.apps', 'features.plugins',
   'skills.include_instructions', 'skills.bundled.enabled', 'tools.experimental_request_user_input.enabled']) {
   assert.ok(process.argv.includes(key + '=false'));
 }
@@ -124,6 +126,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         reply({ thread: { id: threadId, turns: p.threadId ? [{ id: 'old', items: [{ type: 'agentMessage', text: 'old' }] }] : [] } });
         break;
       }
+      case 'hooks/list':
+        assert.deepEqual(p, { cwds: [cwd] });
+        if (!fs.existsSync('hooks.json')) { fail(-32601, 'Method not found'); break; }
+        reply({ data: [{ cwd, hooks: JSON.parse(fs.readFileSync('hooks.json', 'utf8')), warnings: [], errors: [] }] });
+        break;
       case 'model/list':
         assert.ok(p.cursor === null || p.cursor === 'second');
         reply({ data: [{ model: p.cursor ? 'two' : 'one' }], nextCursor: p.cursor ? null : 'second' });
@@ -266,6 +273,16 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
           const error = { message: 'limit', codexErrorInfo: 'usageLimitExceeded' };
           notify('error', { turnId, willRetry: false, error });
           complete('failed', error);
+          break;
+        }
+        if (text === 'big') {
+          // 完成通知先到，随后才调结果钩子，与真实顺序一致
+          const { call, item } = JSON.parse(fs.readFileSync('hook-call.json', 'utf8'));
+          notify('item/completed', { turnId, completedAtMs: Date.now(), item });
+          const response = await fetch(bridge.url, { method: 'POST',
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cosyee_tool_output', arguments: call } }) });
+          fs.appendFileSync('rpc.jsonl', JSON.stringify({ method: 'hook', params: (await response.json()).result }) + '\n');
+          complete('completed');
           break;
         }
         notify('item/reasoning/textDelta', { turnId, itemId: 'r', contentIndex: 0, delta: 'think' });

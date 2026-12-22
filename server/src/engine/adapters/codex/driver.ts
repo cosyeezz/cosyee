@@ -7,6 +7,7 @@ import { currentStartSignal } from '../../shared/startScope.js';
 import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
 import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 import { Session, type Limits, type Prompt } from './common/session.js';
+import { shorten } from '../../shared/toolOutput.js';
 import { fileToolShape, mcpOutput, parseChanges, unwrapShellCommand } from './items.js';
 import { CodexPool, limits, models, textConfig } from './pool.js';
 
@@ -89,6 +90,7 @@ class CodexSession extends Session {
   private delta = new Set<string>();
   private output = new Map<string, string>();
   private files = new Set<string>();
+  private exits = new Map<string, number>();
   private total?: Json;
   private compactItem = false;
   private external: DriverInventory = { tools: [], mcp: [] };
@@ -105,10 +107,11 @@ class CodexSession extends Session {
     const resume = spec.native?.id;
     await this.bridge.listen();
     this.lease = await this.pool.acquire(spec.account, spec.cwd, purpose, signal);
+    const hooks = await this.hooks(signal);
     checkCancelled(signal);
     const params = {
       threadId: spec.native?.id, cwd: spec.cwd, model: spec.model, developerInstructions: instructions(spec),
-      config: configFor(spec, this.bridge.url), ...(spec.ephemeral ? { ephemeral: true, environments: [], sandbox: 'read-only' } : {}),
+      config: { ...configFor(spec, this.bridge.url), ...hooks }, ...(spec.ephemeral ? { ephemeral: true, environments: [], sandbox: 'read-only' } : {}),
     };
     // resume 的累计用量会早于响应到达。只接收基线，绝不重放历史消息。
     if (resume) {
@@ -140,6 +143,31 @@ class CodexSession extends Session {
     this.opening = false;
     await this.discover(signal);
     if (this.closing || this.rpc.closed) throw fault('ENGINE_UNAVAILABLE', '进程已退出');
+  }
+
+  /** 只放行我们自己的结果钩子；用户和项目自带的钩子照旧不运行，任何一步不确定就整个关掉 */
+  private async hooks(signal: AbortSignal): Promise<Json | undefined> {
+    if (!this.pool.hooked.has(this.rpc)) return;
+    const off = { 'features.hooks': false };
+    if (!this.ctx.host.toolResult || !this.bridge.permits('tool_result_search')) return off;
+    const list = await this.rpc.call('hooks/list', { cwds: [this.spec.cwd] }, 5000, undefined, signal).catch(() => null);
+    const found: Json[] = (list?.data ?? []).flatMap((d: Json) => d.hooks ?? []);
+    const own = found.filter(h => h.source === 'sessionFlags');
+    if (own.length !== 1 || !own[0].currentHash || found.some(h => h.isManaged)) return off;
+    this.bridge.shape = (call, stop) => this.shape(call, stop);
+    return { 'hooks.state': Object.fromEntries(found.map(h =>
+      [h.key, h === own[0] ? { trusted_hash: h.currentHash } : { enabled: false }])) };
+  }
+
+  private async shape({ name, output, id }: Json, signal: AbortSignal) {
+    if (!this.bridge.permits('tool_result_search')) return null;
+    const parts: Json[] = typeof output === 'string' ? [{ type: 'text', text: output }] : output?.content;
+    if (!Array.isArray(parts) || parts.some(p => p?.type !== 'text' || typeof p.text !== 'string')) return null;
+    // 有结构化结果时，模型看到的是它，而不是文字块。
+    const text = output.structuredContent == null ? parts.map(p => p.text).join('\n') : JSON.stringify(output.structuredContent);
+    const exitCode = this.exits.get(id);
+    return shorten(this.ctx.host, { sessionId: this.spec.sessionId, turnId: this.bridge.turnId, toolUseId: id,
+      toolName: String(name), text, exitCode, isError: !!output.isError || !!exitCode }, signal);
   }
 
   private async discover(signal: AbortSignal) {
@@ -240,6 +268,7 @@ class CodexSession extends Session {
     this.delta.clear();
     this.files.clear();
     this.output.clear();
+    this.exits.clear();
     this.compactItem = false;
     this.begin(prompt, spontaneous);
   }
@@ -411,7 +440,7 @@ class CodexSession extends Session {
     const reasoning = delta('reasoningOutputTokens');
     this.total = total;
     this.usage({ requestId: ['codex', this.id, this.turnId, total?.totalTokens ?? this.turn?.turnId].join(':'),
-      input, output, cacheRead, cacheWrite: null, reasoning });
+      input, output, cacheRead, cacheWrite: null, reasoning, final: true });
     this.frame({ type: 'usage', input: input ?? 0, output: output ?? 0, cacheRead: cacheRead ?? 0, cacheWrite: 0,
       contextUsed: last.totalTokens ?? 0, contextWindow: u.modelContextWindow ?? 0 });
   }
@@ -435,7 +464,7 @@ class CodexSession extends Session {
     const input = raw == null ? null : Math.max(0, raw - (cacheRead ?? 0));
     const reasoning = last.reasoningOutputTokens ?? null;
     this.usage({ requestId: ['codex', this.id, nativeId, total?.totalTokens ?? last.totalTokens ?? info.turnId].join(':'),
-      turnId: info.turnId, input, output, cacheRead, cacheWrite: null, reasoning }, info.scope);
+      turnId: info.turnId, input, output, cacheRead, cacheWrite: null, reasoning, final: true }, info.scope);
   }
 
   private item(item: Json, done: boolean) {
@@ -461,6 +490,8 @@ class CodexSession extends Session {
         const { name, command } = unwrapShellCommand(item.command ?? '');
         tool(id, type, { command, shell: name }, item.aggregatedOutput ?? this.output.get(id));
         if (done) this.output.delete(id);
+        // 完成通知先于结果钩子到达
+        if (done && Number.isInteger(item.exitCode)) this.exits.set(id, item.exitCode);
         break;
       }
       case 'fileChange': {
