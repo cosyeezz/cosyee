@@ -159,7 +159,7 @@ export function createUsagePort(ledger:Ledger,authorize:()=>Promise<ViewAccess>)
  async function execute(input:Query,signal:AbortSignal,op:'query'|'detail'|'export',id?:string){
   signal.throwIfAborted()
   const q=structuredClone(input),f=Object.freeze(q.filter),binding=canonical(f),now=Date.now()
-  if(!Number.isSafeInteger(q.page)||q.page<1||!f.machine||!f.account||![1,7,30,90,180].includes(f.days)||
+  if(!Number.isSafeInteger(q.page)||q.page<1||!f.machine||!f.account||![1,7,30,90,180,365,730].includes(f.days)||
     Object.keys(f).some(k=>!['machine','account','session','days','task','engine','purpose','model','allAccounts','descendants','risk'].includes(k))||
     [f.machine,f.account,f.session,f.task,f.engine,f.purpose,f.model].some(v=>v!==undefined&&(typeof v!=='string'||!v.trim()||v.length>160))||
     ['allAccounts','descendants','risk'].some(k=>f[k as keyof Filter]!==undefined&&typeof f[k as keyof Filter]!=='boolean'))throw new Denied()
@@ -188,6 +188,7 @@ export function createUsagePort(ledger:Ledger,authorize:()=>Promise<ViewAccess>)
    const health=await queries.snapshot()
    const measured='at' in health?health:null
    const notices=['风险：失败、取消、未知状态或无估算；无估算不等于缺价。','金额分币种列示；$ 仅显示可精确表示的单币种美元。']
+   if(f.days>90)notices.push('请求明细只保留近 90 天，更早的只有汇总。')
    if(stats.truncated)notices.push('分组仅列前 100 项')
    if(health.coverage!=='complete')notices.push('仅显示已汇总部分，明细可能不同步。')
    const token=randomUUID()

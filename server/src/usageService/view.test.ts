@@ -118,6 +118,14 @@ test('历史汇总、分页、权限、故障与取消', async ({onTestFinished}
    const all={filter:{machine:'m',account:'a',days:180 as const},page:1}
    assert.equal((await port.query(all,signal)).sessionlessRequests,1)
    assert.equal((await port.query(q,signal)).sessionlessRequests,0)
+   const old=event(101);old.occurredAt=now-300*day
+   await submit(old);await settle()
+   const base=(await port.query(all,signal)).totals.requests
+   const year=await port.query({...all,filter:{...all.filter,days:365 as any}},signal)
+   assert.equal(year.totals.requests,base+1);assert.equal(year.trend.length,365)
+   assert(!year.rows.some(r=>r.time===new Date(old.occurredAt).toISOString()))
+   assert(year.notices!.some(n=>n.includes('近 90 天')))
+   await assert.rejects(port.query({...all,filter:{...all.filter,days:366 as any}},signal),Denied)
    const originalAllows=access.allows
    access.allows=x=>!!x.session&&originalAllows(x)
    try{assert.equal((await port.query(all,signal)).sessionlessRequests,0)}finally{access.allows=originalAllows}

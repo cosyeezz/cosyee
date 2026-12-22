@@ -2385,6 +2385,7 @@ async function assembleServer(
     if (created.enabled()) {
       ledger = created;
       setLedgerSink(ledger.sink);
+      if (created.requestsAfter) usageHost?.backfill(created.requestsAfter);
     }
   } catch (e) {
     console.warn('[ledger] 初始化失败，已停用账本（不影响服务启动）:', e);

@@ -56,7 +56,7 @@ export async function openUsageHost(o: { dir: string; price?: () => PriceTable; 
     copy = createCopyArchive({ hot, partitions, now: o.now });
     // 首轮可能涉冷库 I/O，不阻塞 HTTP 监听；stop 会等待正在执行的轮次。
     void copy.start().catch(error => console.warn('[usage-v2] 冷复制启动失败', error));
-    mirror = createLegacySink(ledger);
+    mirror = createLegacySink(ledger, { checkpoint: path.join(o.dir, 'mirror.json'), now: o.now });
     const revision = randomUUID();
     const port = createUsagePort(ledger, async () => ({
       revision, monitor: true, export: true,
@@ -64,6 +64,7 @@ export async function openUsageHost(o: { dir: string; price?: () => PriceTable; 
     }));
     return {
       record: mirror.record,
+      backfill: mirror.backfill,
       status: () => ({ enabled: true, machine: 'local', failure: ledger?.failure ?? null,
         mirror: mirror!.stats(), copy: copy!.stats() }),
       async request(op: string, q: Query, id: string, signal: AbortSignal) {

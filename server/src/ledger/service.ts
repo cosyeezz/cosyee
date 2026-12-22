@@ -55,6 +55,7 @@ export interface LedgerWindowFilter {
 export interface LedgerService {
   sink: LedgerSink;
   flush?(): void;
+  requestsAfter?: LedgerStore['requestsAfter'];
   list(filter?: LedgerWindowFilter): LedgerWindowList;
   detail(id: string): LedgerWindowDetail | null;
   summary(range: LedgerSummaryRange): LedgerSummary;
@@ -195,7 +196,7 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
 
   return {
     sink: store,
-    ...(opts.onCommitted ? { flush: () => store.flush() } : {}),
+    ...(opts.onCommitted ? { flush: () => store.flush(), requestsAfter: (after, limit) => store.requestsAfter(after, limit) } : {}),
 
     enabled(): boolean {
       return store.enabled();

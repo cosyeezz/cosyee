@@ -495,6 +495,13 @@ export class LedgerStore implements LedgerSink {
     }
   }
 
+  /** 按时间顺序翻页读取已提交的请求，不触发刷新；账本不可用时返回 null */
+  requestsAfter(after: Pick<LedgerRequest, 'at' | 'backend' | 'id'>, limit: number): LedgerRequest[] | null {
+    if (!this.enabled() || !this.db) return null;
+    return this.db.prepare('SELECT * FROM requests WHERE (at, backend, id) > (?, ?, ?) ORDER BY at, backend, id LIMIT ?')
+      .all(after.at, after.backend, after.id, limit).map(row => requestFromRow(row as Record<string, unknown>));
+  }
+
   queryRequests(q: RequestQuery = {}): LedgerRequest[] {
     if (!this.enabled()) return [];
     this.flush();
