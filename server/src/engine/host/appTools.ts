@@ -180,7 +180,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   });
   // 只在生成启动资源时固定 SDK 清单。只读目录查询不应覆盖在途会话的许可。
   const staged = new WeakMap<ResourceRequest, ToolDefinition[]>();
-  const delegated = (r: ResourceRequest) => r.kind === 'delegate' && (r.type === 'pi' || r.type === 'codex');
+  const delegated = (r: ResourceRequest) => r.kind === 'delegate' && (r.type === 'pi' || r.type === 'codex' || r.type === 'claude');
   const resolver = createResourceResolver(r => {
     if (delegated(r)) {
       // Engine.open resolves the policy before allocating a session id. No parent tools are available here.

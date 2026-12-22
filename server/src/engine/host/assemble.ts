@@ -7,6 +7,7 @@ import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
+import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
@@ -61,6 +62,13 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
     const version = type === 'codex' ? await readCodexVersion(command, codexAccountEnv(null)) : undefined;
     const driver = await adapter.createDriver({ ...ctx, cli: { command, ...(version && { version }) } });
     if (o.models) driver.models = a => o.models!(type, a.accountId);
+    if (type === 'claude') {
+      const normal = driver.models.bind(driver);
+      driver.models = account => {
+        const scoped = delegateLaunch.getStore();
+        return scoped?.models && scoped.accountId === account.accountId ? scoped.models() : normal(account);
+      };
+    }
     return driver;
   } };
 }
