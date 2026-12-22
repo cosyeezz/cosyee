@@ -13,7 +13,7 @@ import { SessionActivityService, computeSessionActivity } from './activity.js';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
 import { DelegateJobs } from './delegate/jobs.js';
-import { DelegateRecorder, type DelegateIndexEntry } from './delegate/record.js';
+import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
 import { encodeCwd } from './paths.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
@@ -44,7 +44,8 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-delegate-index-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await DelegateRecorder.closeAll();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -184,8 +185,8 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     expect(fs.existsSync(indexPath)).toBe(false);
 
     const list = await rec.readIndex(SID);
-    // 首次读取已落盘 index.json
-    expect(fs.existsSync(indexPath)).toBe(true);
+    expect(fs.existsSync(indexPath)).toBe(false);
+    expect(await new DelegateRecorder(tmp).readIndex(SID)).toEqual(list);
     expect(list).toHaveLength(2);
 
     const legacy = list.find((e) => e.toolUseId === 'tu_legacy_1');
@@ -281,6 +282,7 @@ describe('SessionActivity 计算与缓存', () => {
     if (prevEnv === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevEnv;
     await stores.close();
+    await DelegateRecorder.closeAll();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 

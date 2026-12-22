@@ -100,7 +100,8 @@ export interface MainEngine {
     origin?: CosyeeUserEvent['origin'],
     source?: CosyeeUserEvent['source'],
   ): void;
-  inject(text: string, config: SessionConfig): void;
+  /** 返回 Promise 时，兑现才算已受理；messageId 相同的不重复投递 */
+  inject(text: string, config: SessionConfig, messageId?: string): void | Promise<void>;
   pushExternal(e: Json): void;
   interrupt(accepted?: (owner: object, turn: string | number) => void): void;
   fork?(targetId?: string): Promise<string>;
