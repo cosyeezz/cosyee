@@ -142,6 +142,10 @@ export async function engineRoute(
     if (!text(value) || query.getAll(name).length > 1) invalid();
     return value;
   };
+  // 读取也不能通过 registry.session 认领旧历史，否则后续写入会误判归属。
+  const checkChat = (id: string, machine = registry.machine) => {
+    if (sessions.ownsChat && !sessions.ownsChat(id, machine)) throw fault('SESSION_NOT_FOUND', '新引擎会话不存在');
+  };
   const body = async () => {
     if (!readBody) invalid();
     try { return await readBody(); } catch { invalid(); }
@@ -178,6 +182,7 @@ export async function engineRoute(
         return ok(op === 'quota' ? await engine.quota(account(), { fresh }) : await engine.models({ account: account(), fresh }));
       }
       const sessionId = param('sessionId');
+      if (sessionId) checkChat(sessionId, engine.machine);
       return ok(await engine[op](sessionId ? { sessionId } : { account: account(), cwd: param('cwd') }));
     }
     const match = /^\/api\/engine\/sessions\/([^/]+)(?:\/[^/]+)?$/.exec(path);
@@ -189,14 +194,11 @@ export async function engineRoute(
       return methodError();
     }
     const machine = param('machine');
-    // registry.session 可能认领旧历史；写操作不能靠认领来证明会话归属。
-    const changes = method === 'PATCH' ? await body() : undefined;
-    if (method !== 'GET' && sessions.ownsChat && !sessions.ownsChat(id, machine ?? registry.machine)) {
-      throw fault('SESSION_NOT_FOUND', '新引擎会话不存在');
-    }
+    const changes = method === 'GET' ? undefined : await body();
+    checkChat(id, machine);
     const session = await registry.session(id, machine);
     if (op === 'context') return ok(await session.context());
-    if (op === 'invoke') return ok(await invoke(session, await body()));
+    if (op === 'invoke') return ok(await invoke(session, changes));
     if (method === 'PATCH') {
       if (!patch(changes)) invalid();
       const result = await session.configure(changes);

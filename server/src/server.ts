@@ -341,9 +341,11 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
     await store.load();
     return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, owned);
   } catch (error) {
-    try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
+    let cleaned = true;
+    try { await rollback(); } catch { cleaned = false; console.error('[accounts] 启动失败后清理异常'); }
     await owned?.close();
-    if (savedDirect) {
+    // 只重试执行环境打开失败或注册中心装配失败，不重复启动端口冲突等无关错误。
+    if (savedDirect && cleaned && (!owned || !features.engineV2.active)) {
       console.warn('[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试');
       return startConfigured(opts, bindHost, undefined, true);
     }
@@ -2936,11 +2938,16 @@ async function assembleServer(
     catch { features.observability.active = false; console.warn('[observability] 本地观测初始化失败'); }
   }
   if (placement && dual) {
-    const direct = owned && !owned.routing.sandbox && !owned.codexGuest;
-    if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
-      throw new Error('引擎执行环境不完整');
+    try {
+      const direct = owned && !owned.routing.sandbox && !owned.codexGuest;
+      if ((!direct && (!placement.routing?.sandbox || !placement.codexGuest)) || (!localPi && !placement.piAdapter)) {
+        throw new Error('引擎执行环境不完整');
+      }
+      stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends);
+    } catch (error) {
+      features.engineV2.active = false;
+      throw error;
     }
-    stopDelegateWatch = await bindLocalDelegates(dual.local.registry, delegateBackends);
   }
   if (!accountsOpen()) throw new Error('账号库不可用');
   await new Promise<void>((resolve, reject) => {

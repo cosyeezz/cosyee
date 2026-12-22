@@ -75,11 +75,16 @@ it('环境和启动参数固定开关，非法引擎模式不降级', async () =
   } finally { await server.stop(); }
 });
 
-it('已保存的 direct 初始化失败只降级本次启动，仍可通过界面关掉', async () => {
+it.each(['placement', 'registry'])('已保存的 direct 初始化失败只降级本次启动，仍可通过界面关掉：%s', async stage => {
   const opts = setup();
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true } }));
   const placement = await import('./engine/host/processPlacement.js');
-  const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValueOnce(Error('failed'));
+  const open = vi.spyOn(placement, 'openProcessPlacement');
+  if (stage === 'placement') open.mockRejectedValueOnce(Error('failed'));
+  else {
+    const delegates = await import('./engine/host/bindLocalDelegates.js');
+    vi.spyOn(delegates, 'bindLocalDelegates').mockRejectedValueOnce(Error('failed'));
+  }
   const warn = vi.spyOn(console, 'warn');
   const server = await startServer(opts);
   try {
