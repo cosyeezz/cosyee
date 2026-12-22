@@ -74,7 +74,7 @@
 在 Windows x64 上用 Node 24.22.3、npm 11.19.1、Vitest 2.1.9。用本次新建 cosyee-d2-flow 临时目录隔离 HOME、USERPROFILE、APPDATA、LOCALAPPDATA、TEMP、TMP、COSYEE_HOME 和缓存，COSYEE_PORT=0。npm 离线。临时配置禁用缓存和文件并行，只跑本包，不加载默认另建目录的 setupFiles。实际命令形状如下，临时配置与变异输入只用于本次自证。
 
 ```text
-npm.cmd --prefix F:/Cosyee-engine/server test -- --config <临时配置绝对路径> --no-cache F:/Cosyee-engine/server/src/engine/consumers/compactFlow.test.ts
+npm.cmd --prefix server test -- --config <临时配置绝对路径> --no-cache server/src/engine/consumers/compactFlow.test.ts
 ```
 
 ### 前一版变异复核（保留原始数据）

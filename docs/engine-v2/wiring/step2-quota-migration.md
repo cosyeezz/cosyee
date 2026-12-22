@@ -27,7 +27,7 @@
 
 ## 定向验证
 
-在 engine-v2 的 `5a9f01f3` 共享工作树上开始验证。Windows x64，Ryzen 7 5800X，Node 24.22.3，SQLite 3.54.1，Vitest 2.1.9。每次 npm 运行分配独立的 cosyee- 临时目录，HOME、USERPROFILE、临时文件、npm 和 Vite 缓存、COSYEE_HOME 均隔离，COSYEE_PORT 为 0。定向只包含 `runtime/quotaMigration*.test.ts`，不改项目配置和依赖。在同等隔离环境中可用 `npm --prefix F:/Cosyee-engine/server run test -- F:/Cosyee-engine/server/src/engine/runtime/quotaMigration` 运行定向，设 `COSYEE_QUOTA_PERF=1` 增加采样。
+在 engine-v2 的 `5a9f01f3` 共享工作树上开始验证。Windows x64，Ryzen 7 5800X，Node 24.22.3，SQLite 3.54.1，Vitest 2.1.9。每次 npm 运行分配独立的 cosyee- 临时目录，HOME、USERPROFILE、临时文件、npm 和 Vite 缓存、COSYEE_HOME 均隔离，COSYEE_PORT 为 0。定向只包含 `runtime/quotaMigration*.test.ts`，不改项目配置和依赖。在同等隔离环境中可用 `npm --prefix server run test -- server/src/engine/runtime/quotaMigration` 运行定向，设 `COSYEE_QUOTA_PERF=1` 增加采样。
 
 正常复跑 69 项通过。用实际 RuntimeRegistry、Store 和 RuntimeGate，假适配器只在独立临时文件间复制。覆盖 out→back、重开文件库 cold、五种 native 形态、句柄和排空争用、退出回报、撤销、部分写入、事务回滚、通知重入及同 id 重建。冷反迁新增启动、prepare 和同账号其它会话关闭均为 0。未通过类型断言进入私有方法。定向直接调用原语，后包仍需覆盖在真实 Session.serial 中的接线和交付失败互斥。
 

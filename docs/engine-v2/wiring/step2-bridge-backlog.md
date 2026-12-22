@@ -23,7 +23,7 @@
 在 `engine-v2` 共享工作树，起点 `53792076`，含 `e26f3a00`，末次核对 HEAD `7e37db81` 未改本包。每个外层进程使用本任务独立 cosyee- 临时目录，HOME、USERPROFILE、APPDATA、LOCALAPPDATA、TEMP、TMP、COSYEE_HOME 和 npm 缓存均隔离，PORT 和 COSYEE_PORT 均为 0，禁用定价与上游抓取，npm 离线。每个测试文件再由 server 既有 setup 隔离数据。使用本机 fake adapter、真实文件 SQLite、MainSession、SessionEvents 和同步内存客户端。
 
 ```text
-npm --prefix F:/Cosyee-engine/server run test -- --no-cache --no-file-parallelism --pool=forks F:/Cosyee-engine/server/src/engine/consumers/bridge.test.ts F:/Cosyee-engine/server/src/engine/consumers/bridgePerformance.test.ts F:/Cosyee-engine/server/src/engine/consumers/bridgeDeferred.test.ts F:/Cosyee-engine/server/src/engine/consumers/bridgeDeferredPerformance.test.ts F:/Cosyee-engine/server/src/engine/host/recoveredQueue.test.ts
+npm --prefix server run test -- --no-cache --no-file-parallelism --pool=forks server/src/engine/consumers/bridge.test.ts server/src/engine/consumers/bridgePerformance.test.ts server/src/engine/consumers/bridgeDeferred.test.ts server/src/engine/consumers/bridgeDeferredPerformance.test.ts server/src/engine/host/recoveredQueue.test.ts
 ```
 
 - 改前原三文件 134/134。最后定向五文件 185/185，其中冷队列并行增加到 129 项。持续拒绝水位且无新事件时 8 次刷新送达 0 条。快照带纪要 2，旧缓存回写 1 后才回到 2。修复后同一脚本送达 8/8，纪要不回退。另覆盖游标超前被追平、同步注册/开流失败、取消后迟到拒绝、同连接多会话、双快照、发送重入与异常。

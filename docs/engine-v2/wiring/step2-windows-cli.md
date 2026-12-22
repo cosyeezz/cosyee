@@ -57,7 +57,7 @@ Codex 的 npm 平台解析只认 x64 / arm64，对应 `x86_64-pc-windows-msvc` /
 
 ## 并行阶段自证
 
-- 使用独立 `cosyee-w3-*` 临时根，每次单独设置 HOME、USERPROFILE、应用数据、临时目录、npm 与 Vite 缓存、COSYEE_HOME、COSYEE_PORT=0。临时 Vitest 配置仅收集本包文件，`npm.cmd --prefix F:/Cosyee-engine run test -w server -- --config <隔离配置> F:/Cosyee-engine/server/src/engine/host/windowsCli.test.ts`，正常 43/43。W2 只调用命令准备函数。文件替换、重定向和无权限由内存文件系统模拟，不建链接。
+- 使用独立 `cosyee-w3-*` 临时根，每次单独设置 HOME、USERPROFILE、应用数据、临时目录、npm 与 Vite 缓存、COSYEE_HOME、COSYEE_PORT=0。临时 Vitest 配置仅收集本包文件，`npm.cmd --prefix <仓库根> run test -w server -- --config <隔离配置> server/src/engine/host/windowsCli.test.ts`，正常 43/43。W2 只调用命令准备函数。文件替换、重定向和无权限由内存文件系统模拟，不建链接。
 - Vite 前置插件逐次核对原文件与转换输入，唯一命中替换一次，每次独立跑全部 43 项，检查对应失败用例和业务原因。M01–08 覆盖 VM、白名单、绝对路径，M09–20 文件身份、长度、解码和关闭，M21–28 转发、名称、后缀和局部目录，M29–37 包名、重复键和 bin，M38–47 架构、候选优先级、错误和直接 EXE，M48–60 预选 Node、参数、入口和版本，M61–64 错误脱敏、PowerShell 转发和相对路径。64 个均检出。M62 初试消息含 JSON 解析错误字样，未计入，改为只泄露模拟路径后由脱敏断言检出。
 - 撤去插件后正常 43/43，变异前后 SHA256 相同。实现 `6BE11BCF9C0CDB8FD8B891C97BFF3886B20E2053713F5AE789ABAA237DC2A899`，测试 `A454C5AE8DA8C8E1D0ADC5079C0B9E8B6CB3C3FF94648829BB775DBA33755280`。
 - 待独占窗口跑 engine 全量、server tsc。后续单列宿主注入、真实 npm 版本及模板、真实 CLI、Agy 日志 PID、Windows Job 回收和各适配器参数实测。本阶段不改生产入口、旧链路、VM、知识库或进度表。

@@ -37,7 +37,7 @@
 
 ## 轻量阶段的定向与产品变异
 
-在 `F:/Cosyee-engine/server` 运行，Node 24.22.3、Vitest 2.1.9，每次单独隔离 HOME、USERPROFILE、COSYEE_HOME、临时目录，设 `COSYEE_PORT=0`。控制器命令为 `"C:/Program Files/nodejs/node.exe" <隔离根>/v2-suite.mjs normal`，另用 `probe live-loss` 单跑上表的原活跃探针。子 Node 调用 Vitest 的参数为 `run --root F:/Cosyee-engine/server --config <隔离根>/v2-config.mjs --no-cache --pool=threads --maxWorkers=1 --minWorkers=1 --reporter=verbose`，传入下面三个文件的绝对路径。原版和中间版对照由 Vite 在内存加载核验过的源码快照。
+在 `server` 运行，Node 24.22.3、Vitest 2.1.9，每次单独隔离 HOME、USERPROFILE、COSYEE_HOME、临时目录，设 `COSYEE_PORT=0`。控制器命令为 `"C:/Program Files/nodejs/node.exe" <隔离根>/v2-suite.mjs normal`，另用 `probe live-loss` 单跑上表的原活跃探针。子 Node 调用 Vitest 的参数为 `run --root server --config <隔离根>/v2-config.mjs --no-cache --pool=threads --maxWorkers=1 --minWorkers=1 --reporter=verbose`，传入下面三个文件的绝对路径。原版和中间版对照由 Vite 在内存加载核验过的源码快照。
 
 | 运行 | 子 Node PID | 结果 |
 | --- | --- | --- |

@@ -24,8 +24,8 @@
 Windows，Node v24.22.3，Vitest 2.1.9。每次在独立的 `cosyee-` 临时根下隔离 COSYEE_HOME、测试数据和缓存。客户端既有 HTTP 夹具只用回环动态端口。新夹具注入 EventEmitter 和双工流，负组号只送入记录函数。Windows 上既有客户端测试仅操作自己创建的无害 Node 子进程。
 
 ```powershell
-npm.cmd --prefix F:/Cosyee-engine/server run test -- --no-cache --maxWorkers=1 --minWorkers=1 F:/Cosyee-engine/server/src/vm/processLifecycle.test.ts F:/Cosyee-engine/server/src/vm/client.test.ts
-npm.cmd --prefix F:/Cosyee-engine/server run test -- --no-cache --maxWorkers=1 --minWorkers=1 F:/Cosyee-engine/server/src/vm/engine-host.test.ts --testNamePattern 打包依赖清单与宿主打包
+npm.cmd --prefix server run test -- --no-cache --maxWorkers=1 --minWorkers=1 server/src/vm/processLifecycle.test.ts server/src/vm/client.test.ts
+npm.cmd --prefix server run test -- --no-cache --maxWorkers=1 --minWorkers=1 server/src/vm/engine-host.test.ts --testNamePattern 打包依赖清单与宿主打包
 ```
 
 生命周期 35 项、客户端 10 项、宿主打包 2 项。打包在临时目录生成宿主与依赖清单，其余 13 项不在筛选范围。大输出用真实内存传输，分别慢读 16 个高水位加 37 字节和 8 个高水位加 13 字节，两路逐字节一致。另用模拟时钟验证正常慢读 120 秒不截断，强制排空 1499 ms 尚未结束、1500 ms 结算。

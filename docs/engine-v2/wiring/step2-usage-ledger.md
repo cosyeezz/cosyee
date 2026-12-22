@@ -68,7 +68,7 @@
 命令中的 `$cosyConfig` 指向本轮隔离配置的绝对路径。
 
 ```text
-npm.cmd --prefix F:/Cosyee-engine run test --workspace @cosyee/server -- --config "$cosyConfig" --no-cache --no-file-parallelism --reporter=default F:/Cosyee-engine/server/src/engine/host/usageLedger.test.ts
+npm.cmd --prefix <仓库根> run test --workspace @cosyee/server -- --config "$cosyConfig" --no-cache --no-file-parallelism --reporter=default server/src/engine/host/usageLedger.test.ts
 ```
 
 ### 复现和断言

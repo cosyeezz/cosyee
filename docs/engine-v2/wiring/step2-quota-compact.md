@@ -87,7 +87,7 @@
 在 engine-v2 工作树的独立 cosyee- 临时树下隔离 HOME、USERPROFILE、应用数据、COSYEE_HOME、各 CLI 数据和 npm 缓存，COSYEE_PORT=0，npm 离线，单 worker。临时 Vitest 配置使用独立 cacheDir，禁用默认建删临时目录的 setupFiles，由外层提供隔离。没有启动服务、CLI、真实模型、浏览器或 WSL。
 
 ```text
-npm.cmd --prefix F:/Cosyee-engine/server --offline run test -- --config <隔离目录>/quota.vitest.mjs --no-cache --maxWorkers=1 --minWorkers=1 F:/Cosyee-engine/server/src/engine/consumers/quotaCompact.test.ts
+npm.cmd --prefix server --offline run test -- --config <隔离目录>/quota.vitest.mjs --no-cache --maxWorkers=1 --minWorkers=1 server/src/engine/consumers/quotaCompact.test.ts
 ```
 
 前序正常定向 117 项，业务 SHA256 为 `588c02218a508732e3d7c94e5b6dceab74e387243294ae0e20b9f3b774332997`。此前隔离复核仅追加 `-t 隔离复核`，9 项通过，117 项跳过。原用例未重跑。文件 SQLite 分别在三阶段中断、关闭、重开并冷恢复，再手动按接线顺序运行 RetryPoller 与 Recovery，最后重开库确认不会重复处理。其余用例含可控延迟、同 id 替换、停机排空、同步通知及判忙回调改写、隔离写失败、拒发、暂存顺序和资源清零。用 Vitest 假时钟驱动默认外层计时器与真实 CompactionWatchdog，分别检查第 600000 和 300000 毫秒触发及提前成功撤销。并行阶段未跑 engine 全量或 server tsc。
@@ -352,7 +352,7 @@ Q104–Q119 取自 113 项版本的逐项日志。每项命中一次预期业务
 复跑时为本次进程新建专用临时根，令 TMP、TEMP、TMPDIR 指向它。其下新建名为 `cosyee-…` 的直接子目录，同时作为 HOME、USERPROFILE、应用数据和 COSYEE_HOME。临时配置内容为 `export default { cacheDir: '<本次临时根>/vitest-cache', test: { watch: false, cache: false, setupFiles: [], testTimeout: 6000, hookTimeout: 6000 } }`。计时用例有独立超时。禁止复用历史数据目录。
 
 ```text
-npm.cmd --prefix F:/Cosyee-engine/server --offline run test -- --config <隔离目录>/normal.vitest.mjs --no-cache --minWorkers=1 --maxWorkers=1 F:/Cosyee-engine/server/src/engine/consumers/quotaCompact.journal.test.ts
+npm.cmd --prefix server --offline run test -- --config <隔离目录>/normal.vitest.mjs --no-cache --minWorkers=1 --maxWorkers=1 server/src/engine/consumers/quotaCompact.journal.test.ts
 ```
 
 ### 并行小样本记录
@@ -459,7 +459,7 @@ npm.cmd --prefix F:/Cosyee-engine/server --offline run test -- --config <隔离�
 T:1505–1816 覆盖跨 await 的新快照、旧许可失效、旧 void 兼容、抛错、拒清、读回故障、清理前后实例更换、实例不可查、写后异常、重复 tick、关停和部分接收。J:660–832 在真实文件库中核对两条或一条 held 受理后清理事务回滚、保留原件、已有令牌、新原件、同 ID 重建和重开修复。J:693–719 模拟宿主核实无误发并核销旧排期，旧证据尚未处理完、未知或已误发都不能放行，安全解除后再次重开不自动发消息。J:855–894 额外对真实数据库连接的 COMMIT 和 ROLLBACK 同时注入异常，验证未提交的删除只对故障连接可见。调用方收到未确认且不能重发。发生此类故障时宿主须停用故障连接，重新核实持久状态。测试直接关库重开，原件仍在。没有制造真实磁盘损坏、掉电或跨进程发送。
 
 ```text
-npm.cmd --prefix F:/Cosyee-engine/server --offline run test -- --config <隔离目录>/normal.vitest.mjs --no-cache --minWorkers=1 --maxWorkers=1 F:/Cosyee-engine/server/src/engine/consumers/quotaCompact.test.ts F:/Cosyee-engine/server/src/engine/consumers/quotaCompact.journal.test.ts
+npm.cmd --prefix server --offline run test -- --config <隔离目录>/normal.vitest.mjs --no-cache --minWorkers=1 --maxWorkers=1 server/src/engine/consumers/quotaCompact.test.ts server/src/engine/consumers/quotaCompact.journal.test.ts
 ```
 
 ### 同安全条件的读取合并与实测

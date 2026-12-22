@@ -81,12 +81,12 @@
 $testHome = Join-Path ([IO.Path]::GetTempPath()) ("cosyee-oneshot-" + [guid]::NewGuid().ToString('N'))
 $env:COSYEE_HOME = $testHome
 $env:COSYEE_PORT = '0'
-npx --offline vitest run --root F:/Cosyee-engine/server `
+npx --offline vitest run --root server `
   src/engine/host/oneshotRunner.test.ts src/engine/host/oneshotRunner.more.test.ts `
   src/engine/host/auxiliary.test.ts src/engine/host/auxiliary.more.test.ts `
   src/engine/host/oneshotImages.test.ts src/engine/host/oneshotRunner.perf.test.ts `
   src/engine/consumers/automation-oneshot.test.ts src/engine/consumers/unseen.test.ts
-npx --offline tsc -p F:/Cosyee-engine/server/tsconfig.json --noEmit
+npx --offline tsc -p server/tsconfig.json --noEmit
 ```
 
 | 文件 | 条数 | 覆盖内容 |

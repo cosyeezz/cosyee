@@ -13,7 +13,7 @@
   
   **账号出口有三个必须接在实际凭据处的入口。** CodeBuddy 网关可能在重试时改用其他账号，dsh 宿主查询绕过 CLI 进程，Kiro CLI 的认证刷新可能由宿主上的 kiro.rs 发出。当前 Cosyee 没有向 kiro.rs 写入账号级 `proxyUrl`。仓库无法确认该字段的协议支持和代理故障时的行为。
   
-  依照实施约束，完整会话须保存实际账号，显式选中的账号不可用时返回错误，出网跟随「引擎类型 + 账号」，绑定出口故障时阻断。用户回答提问，适配器放行权限，委派和自动化隐藏提问工具。事件按 `epoch/seq` 续传，发送按 `messageId` 幂等。以下区分仓库接线、仓库记录的 CLI 实测和待验证行为。本次只读核对仓库源码、文档和 CLI 帮助，未运行会话、登录、安装、测试或代理故障演练。`docs/engine-v2/README.md:5-14,24-33`、`docs/engine-v2/plan.md:32-81,193-280`。[实施总控](/F:/Cosyee-engine/docs/engine-v2/README.md:5) · [能力清单与契约](/F:/Cosyee-engine/docs/engine-v2/plan.md:53)
+  依照实施约束，完整会话须保存实际账号，显式选中的账号不可用时返回错误，出网跟随「引擎类型 + 账号」，绑定出口故障时阻断。用户回答提问，适配器放行权限，委派和自动化隐藏提问工具。事件按 `epoch/seq` 续传，发送按 `messageId` 幂等。以下区分仓库接线、仓库记录的 CLI 实测和待验证行为。本次只读核对仓库源码、文档和 CLI 帮助，未运行会话、登录、安装、测试或代理故障演练。`docs/engine-v2/README.md:5-14,24-33`、`docs/engine-v2/plan.md:32-81,193-280`。[实施总控](../README.md#L5) · [能力清单与契约](../plan.md#L53)
   
   ## 1. 四套能力现状
   
@@ -183,7 +183,7 @@
   | 标题 | 关闭 CLI 自带 title LLM，宿主留委派描述。`server/src/delegate/kirocliAcp.ts:91-107`、`server/src/delegate/jobs.ts:2070-2089` | 原生生成有，改名接口未证 | 保留统一宿主标题和关闭额外标题调用 |
   | 后台任务 | A9，委派隐藏原生工作流和 subagent 工具。`server/src/delegate/kirocliAcp.ts:49-53,177-186` | 原生任务的独立观察/关闭未知 | 先接宿主任务状态，再验证 CLI 后台生命周期 |
   
-  关键入口：[PiEngine](/F:/Cosyee-engine/server/src/engine/pi/index.ts:80) · [PiBackend](/F:/Cosyee-engine/server/src/delegate/piBackend.ts:213) · [ACP 池](/F:/Cosyee-engine/server/src/delegate/acpPool.ts:1317) · [CodeBuddy flavor](/F:/Cosyee-engine/server/src/delegate/codebuddyAcp.ts:124) · [dsh flavor](/F:/Cosyee-engine/server/src/delegate/dshAcp.ts:450) · [Kiro CLI flavor](/F:/Cosyee-engine/server/src/delegate/kirocliAcp.ts:365)
+  关键入口：[PiEngine](../../../server/src/engine/pi/index.ts#L80) · [PiBackend](../../../server/src/delegate/piBackend.ts#L213) · [ACP 池](../../../server/src/delegate/acpPool.ts#L1317) · [CodeBuddy flavor](../../../server/src/delegate/codebuddyAcp.ts#L124) · [dsh flavor](../../../server/src/delegate/dshAcp.ts#L450) · [Kiro CLI flavor](../../../server/src/delegate/kirocliAcp.ts#L365)
   
   ## 2. 合并与升级的改动点
   
@@ -251,7 +251,7 @@
   | `server/src/checkin/service.ts:475-490` → `server/src/checkin/client.ts:11-15,470-515` | `POST https://www.workbuddy.cn/billing/meter/get-user-resource-paid-packages` | 同一被查询账号 |
   | `server/src/checkin/service.ts:475-490` → `server/src/checkin/client.ts:11-15,470-515` | `POST https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages` | 同一被查询账号 |
   
-  网关的 `/v1/models` 和 `count_tokens` 为本地处理。chat 使用专用 Node HTTP(S) 传输，catalog/refresh 用 JSON fetch，现有宿主级请求实现没有逐账号出口入参。另有库函数定义 `POST /v2/plugin/auth/state?platform=CLI`、`GET /v2/plugin/auth/token?state=…`、`POST /v2/plugin/auth/token/refresh`、`GET /v2/plugin/accounts`，在本次范围内未找到这些库入口的生产调用。现行登录路径为 CLI ACP `authenticate`。`server/src/codebuddy/gateway.ts:170-215`、`server/src/codebuddy/native/codebuddy/http.ts:10-80`、`server/src/codebuddy/native/codebuddy/json.ts:9-30`、`server/src/proxy/dispatcher.ts:23-54,68-73`、`server/src/codebuddy/native/codebuddy/auth.ts:57-90`、`server/src/codebuddy/native/codebuddy/account-info.ts:30-45`、`server/src/accounts/codebuddy.ts:700-716,974-978`。[网关](/F:/Cosyee-engine/server/src/codebuddy/gateway.ts:256) · [刷新](/F:/Cosyee-engine/server/src/codebuddy/credentials.ts:195)
+  网关的 `/v1/models` 和 `count_tokens` 为本地处理。chat 使用专用 Node HTTP(S) 传输，catalog/refresh 用 JSON fetch，现有宿主级请求实现没有逐账号出口入参。另有库函数定义 `POST /v2/plugin/auth/state?platform=CLI`、`GET /v2/plugin/auth/token?state=…`、`POST /v2/plugin/auth/token/refresh`、`GET /v2/plugin/accounts`，在本次范围内未找到这些库入口的生产调用。现行登录路径为 CLI ACP `authenticate`。`server/src/codebuddy/gateway.ts:170-215`、`server/src/codebuddy/native/codebuddy/http.ts:10-80`、`server/src/codebuddy/native/codebuddy/json.ts:9-30`、`server/src/proxy/dispatcher.ts:23-54,68-73`、`server/src/codebuddy/native/codebuddy/auth.ts:57-90`、`server/src/codebuddy/native/codebuddy/account-info.ts:30-45`、`server/src/accounts/codebuddy.ts:700-716,974-978`。[网关](../../../server/src/codebuddy/gateway.ts#L256) · [刷新](../../../server/src/codebuddy/credentials.ts#L195)
   
   ### dsh 宿主请求
   
@@ -265,7 +265,7 @@
   | `server/src/accounts/dsh.ts:900-942` | `POST https://platform.deepseek.com/auth-api/v0/dsh/auth_exchange` | 同一登录任务账号 |
   | `server/src/accounts/dsh.ts:950-962` | `POST https://platform.deepseek.com/auth-api/v0/dsh/auth_cancel` | 同一登录任务账号，取消、超时或失败后尽力作废 |
   
-  当前 `requestJson` 使用宿主注入的 `fetchFn`，禁止跟随重定向。建议所有入口显式持有账号引用，覆盖登录前、登录后、轮后刷新以及取消清理。浏览器授权页和回环回调属于独立链路，CLI 推理和模型请求由 CLI 进程发出。`server/src/accounts/dsh.ts:192-205,492-536,837-884`、`server/src/accounts/dsh-status.ts:17-18`、`server/src/server.ts:441-448,1658-1665`。[dsh 查询](/F:/Cosyee-engine/server/src/accounts/dsh.ts:493)
+  当前 `requestJson` 使用宿主注入的 `fetchFn`，禁止跟随重定向。建议所有入口显式持有账号引用，覆盖登录前、登录后、轮后刷新以及取消清理。浏览器授权页和回环回调属于独立链路，CLI 推理和模型请求由 CLI 进程发出。`server/src/accounts/dsh.ts:192-205,492-536,837-884`、`server/src/accounts/dsh-status.ts:17-18`、`server/src/server.ts:441-448,1658-1665`。[dsh 查询](../../../server/src/accounts/dsh.ts#L493)
   
   ### Kiro 与 kiro.rs
   
@@ -281,7 +281,7 @@
   | 组件管理，`server/src/kiro/engine.ts:13-17,400-425,496-507,581-595` | `GET https://api.github.com/repos/ZyphrZero/kiro.rs/releases/latest`、对应 release 的 `SHA256SUMS.txt` 和压缩包 GET | 无业务账号，归组件下载策略 |
   | Kiro CLI 组件管理，`server/src/delegate/kirocliCli.ts:33-36,147-154,194-209`、`server/src/delegate/cliCommon.ts:270-287` | 官方 manifest `https://prod.download.cli.kiro.dev/stable/latest/manifest.json`，官网 `install`/`install.ps1`，CLI `update --check`/`update` 的下载链 | 无业务账号，安装脚本和 CLI 的后续请求由其自身实现，仓库无法穷尽 |
   
-  Cosyee 仓库装配已编译的 kiro.rs，所以能逐条确认 Node 外部请求和触发服务网络活动的本地调用。**kiro.rs 自身的外部 URL、重定向、凭据轮转及隐式刷新清单仍不完整。** 要求出口完整覆盖时，应在服务里最终选定凭据的位置，或在等价的账号级网络边界，实现推理、认证刷新、校验、额度和模型请求的强制归属。本机导入 Kiro IDE/CLI 读本地缓存，后续添加凭据或验证仍经共享服务。`server/src/kiro/login.ts:520-575,615-676`、`server/src/kiro/proxy.ts:349-371`。[Kiro OAuth](/F:/Cosyee-engine/server/src/kiro/login.ts:391) · [令牌桥](/F:/Cosyee-engine/server/src/kiro/accessToken.ts:144) · [共享服务管理](/F:/Cosyee-engine/server/src/kiro/service-admin.ts:92)
+  Cosyee 仓库装配已编译的 kiro.rs，所以能逐条确认 Node 外部请求和触发服务网络活动的本地调用。**kiro.rs 自身的外部 URL、重定向、凭据轮转及隐式刷新清单仍不完整。** 要求出口完整覆盖时，应在服务里最终选定凭据的位置，或在等价的账号级网络边界，实现推理、认证刷新、校验、额度和模型请求的强制归属。本机导入 Kiro IDE/CLI 读本地缓存，后续添加凭据或验证仍经共享服务。`server/src/kiro/login.ts:520-575,615-676`、`server/src/kiro/proxy.ts:349-371`。[Kiro OAuth](../../../server/src/kiro/login.ts#L391) · [令牌桥](../../../server/src/kiro/accessToken.ts#L144) · [共享服务管理](../../../server/src/kiro/service-admin.ts#L92)
   
   ## 5. kiro.rs 账号级 `proxyUrl`
   
@@ -308,8 +308,6 @@
   ## 知识库不符（收到的会话：核实后按 hello 写入规范修正以下叶子）
   
   - 叶子：`delegate/principles` | 原记录：各后端自带 skills 全不加载 | 实际：Pi 显式关闭原生 Skill，dsh 禁相关插件。CodeBuddy 当前可证的是 deny `Skill`，Kiro 当前可证的是自定义 agent 的工具排除。后两者的原生 Skill 发现入口全关尚待核实 | 证据：`docs/hello/delegate/principles.md:20-24`、`server/src/engine/pi/index.ts:253-259`、`server/src/delegate/dshPatch.ts:73-83`、`server/src/accounts/codebuddy-env.ts:57-104`、`server/src/delegate/kirocliAcp.ts:177-211`
-conversation_id: dlg_53b29fa788b0cd26425acfe9 (use delegate_send to continue this conversation)
-fallback: DeepSeek（DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 24.19.0） 暂不可用，已改用备选账号类型 Codex
 <usage>input_tokens: 291979
 cache_read_tokens: 3383431
 cache_write_tokens: 0

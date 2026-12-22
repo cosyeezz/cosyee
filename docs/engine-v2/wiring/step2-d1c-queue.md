@@ -106,9 +106,9 @@ try {
 在同一台 Windows NT 10.0.26300 的 AMD64 主机上执行，16 个逻辑处理器，Node 24.22.3，npm 11.19.1，Vitest 2.1.9。使用单 worker、关闭缓存、独立 cosyee- 临时目录。分别隔离 HOME、用户配置、缓存、TEMP、COSYEE_HOME，COSYEE_PORT=0，npm 离线，关闭定价和上游抓取。下列命令均在上述隔离环境中执行。
 
 ```text
-npm --prefix F:/Cosyee-engine run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 F:/Cosyee-engine/server/src/engine/consumers/bridge.test.ts F:/Cosyee-engine/server/src/engine/host/mainRuntime.test.ts
-npm --prefix F:/Cosyee-engine run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 F:/Cosyee-engine/server/src/engine/host/recoveredQueue.test.ts
-npm --prefix F:/Cosyee-engine run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 F:/Cosyee-engine/server/src/engine/consumers/bridge.test.ts F:/Cosyee-engine/server/src/engine/host/mainRuntime.test.ts F:/Cosyee-engine/server/src/engine/host/recoveredQueue.test.ts F:/Cosyee-engine/server/src/engine/consumers/main.test.ts F:/Cosyee-engine/server/src/engine/consumers/idle.test.ts F:/Cosyee-engine/server/src/engine/consumers/retryPoller.test.ts F:/Cosyee-engine/server/src/engine/consumers/recovery.test.ts
+npm --prefix <仓库根> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 server/src/engine/consumers/bridge.test.ts server/src/engine/host/mainRuntime.test.ts
+npm --prefix <仓库根> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 server/src/engine/host/recoveredQueue.test.ts
+npm --prefix <仓库根> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 server/src/engine/consumers/bridge.test.ts server/src/engine/host/mainRuntime.test.ts server/src/engine/host/recoveredQueue.test.ts server/src/engine/consumers/main.test.ts server/src/engine/consumers/idle.test.ts server/src/engine/consumers/retryPoller.test.ts server/src/engine/consumers/recovery.test.ts
 ```
 
 - 桥与 MainRuntime 原有 59 项，改前 59/59，Vitest 2.54 s，外层 4233 ms。桥修改后 59/59，3.04 s，外层 4462 ms。该组不注入 Q。共享树其他包也在开发，测试总耗时只记录运行条件。
@@ -118,7 +118,7 @@ npm --prefix F:/Cosyee-engine run test -w server -- --no-cache --minWorkers=1 --
 
 ## 同机对照（缺省模型修正前）
 
-目标为没有新消息也能交付原输入，空队列和转发路径不增加库或账号查询。通过隔离脚本 `node performance.mjs F:/Cosyee-engine` 调用同一套 Vitest、同一测试夹具，单 fork 顺序执行 ABBA BAAB。A 仅在内存中反向还原本包桥改动，核对改前桥 SHA256 `71764c3d57f9a4c54265e208e9163285144c8eb22a2c9064529fa16191ebd07d`，B 使用当前桥和 Q。每个上下文预热 1 次再测 7 次，每组每项 28 个样本。单位为毫秒，依次为中位数、P95 和范围。
+目标为没有新消息也能交付原输入，空队列和转发路径不增加库或账号查询。通过隔离脚本 `node performance.mjs <仓库根>` 调用同一套 Vitest、同一测试夹具，单 fork 顺序执行 ABBA BAAB。A 仅在内存中反向还原本包桥改动，核对改前桥 SHA256 `71764c3d57f9a4c54265e208e9163285144c8eb22a2c9064529fa16191ebd07d`，B 使用当前桥和 Q。每个上下文预热 1 次再测 7 次，每组每项 28 个样本。单位为毫秒，依次为中位数、P95 和范围。
 
 | 负载 | 改前 A | 改后 B |
 |---|---:|---:|
@@ -130,7 +130,7 @@ npm --prefix F:/Cosyee-engine run test -w server -- --no-cache --minWorkers=1 --
 
 ## 缺省模型专项对照和变异
 
-用新隔离目录内的 `node model-perf.mjs F:/Cosyee-engine` 在同一机器、同一脚本驱动上执行 ABBA BAAB。A 在内存中仅撤销模型条件修正，核对下方 M 组的 Q 散列。B 使用修正后文件。每轮预热 1 次再计 7 次，各 28 个样本。先以未指定模型的认领会话写入 waiting、旧 inflight 和两条输入，关库重开。从订阅前计至接管和三次轮询完成，排除建库和 runtime.start。
+用新隔离目录内的 `node model-perf.mjs <仓库根>` 在同一机器、同一脚本驱动上执行 ABBA BAAB。A 在内存中仅撤销模型条件修正，核对下方 M 组的 Q 散列。B 使用修正后文件。每轮预热 1 次再计 7 次，各 28 个样本。先以未指定模型的认领会话写入 waiting、旧 inflight 和两条输入，关库重开。从订阅前计至接管和三次轮询完成，排除建库和 runtime.start。
 
 | 版本 | 中位数 ms | P95 ms | 范围 ms | 实际交付 |
 |---|---:|---:|---:|---|
@@ -139,7 +139,7 @@ npm --prefix F:/Cosyee-engine run test -w server -- --no-cache --minWorkers=1 --
 
 该对照验证缺省模型能否交付，实际做的工作不同。未测真实引擎最终选择的默认模型。空队列与逐帧转发未改，沿用上组实测。
 
-D 组用 `node serial.mjs F:/Cosyee-engine model.json 起号 止号`，按 1–4、5–8、9–12 分批。下表行号和散列对应修正后源码，每项单独精确替换一处内存源码，验证业务断言，关闭插件后在独立上下文复跑，校验方法同下方 M 组。12 项均命中，每次恢复 105/105，变异累计 25915 ms，恢复累计 23437 ms。D8 换回 warm 时有 23 项失败，含换号、启动中全员离开、关机和缺省模型暂停。全部恢复后内存与磁盘 SHA256 和执行前相同。
+D 组用 `node serial.mjs <仓库根> model.json 起号 止号`，按 1–4、5–8、9–12 分批。下表行号和散列对应修正后源码，每项单独精确替换一处内存源码，验证业务断言，关闭插件后在独立上下文复跑，校验方法同下方 M 组。12 项均命中，每次恢复 105/105，变异累计 25915 ms，恢复累计 23437 ms。D8 换回 warm 时有 23 项失败，含换号、启动中全员离开、关机和缺省模型暂停。全部恢复后内存与磁盘 SHA256 和执行前相同。
 
 - B `fb17f5fbf157f555ac4fa001cc7e34bf66390a258c06df9de3315b7a4fb300cd`
 - Q `4541957156f73e24b1b346f109ee2da5653da16105416e3201b7712312572ff6`
@@ -166,7 +166,7 @@ M 组保留原始 85 项结果、原文件行号和散列。对照 `53792076` �
 
 B 为 `server/src/engine/consumers/bridge.ts`，Q 为 `server/src/engine/host/recoveredQueue.ts`，T 为 `server/src/engine/host/recoveredQueue.test.ts`。下表以字母加行号定位。验证只运行 T，每次完整执行 101 项。
 
-使用独立临时目录里的 `node serial.mjs F:/Cosyee-engine serial-cases.json 起号 止号`，实际向 Node 传绝对路径，M75 的误报核对用 `serial-confirm.json 75 75`。脚本与用例清单只保存在本次隔离目录。通过工作区现有的 Vitest Node API 和 Vite 前置 load 钩子只替换目标文件的一处内存文本。每个源串和目标模块均要求只命中一次。每个进程至多四组，每项单独建上下文、关闭缓存、一个 fork。核验退出码、指定用例和预期断言信息，所有失败均为 AssertionError，排除语法、环境、超时及未捕获异常。
+使用独立临时目录里的 `node serial.mjs <仓库根> serial-cases.json 起号 止号`，实际向 Node 传绝对路径，M75 的误报核对用 `serial-confirm.json 75 75`。脚本与用例清单只保存在本次隔离目录。通过工作区现有的 Vitest Node API 和 Vite 前置 load 钩子只替换目标文件的一处内存文本。每个源串和目标模块均要求只命中一次。每个进程至多四组，每项单独建上下文、关闭缓存、一个 fork。核验退出码、指定用例和预期断言信息，所有失败均为 AssertionError，排除语法、环境、超时及未捕获异常。
 
 共 85 项独立变异命中。每项关闭插件上下文后在原偏移反向替换，校验内存散列、重读三份磁盘文件，再开无插件上下文，各次均 101/101。变异和恢复两列累计耗时分别为 177739 和 175890 ms，含启动和关闭测试上下文。行内列出目标变异散列的前 12 位。前后完整 SHA256 相同。
 
@@ -280,8 +280,8 @@ M71 直接还原为 warm，触发 22 项断言失败，其中换号、最后一�
 在 `engine-v2` 共享工作树、HEAD `5a9f01f3` 上执行。两个命令各用独立临时 HOME、用户配置、缓存、TEMP 和 COSYEE_HOME，COSYEE_PORT=0，禁用定价及上游抓取。执行前核对本包四文件 SHA256 与并行阶段记录一致，沿用当时的定向和变异数据。
 
 ```text
-node F:/Cosyee-engine/node_modules/vitest/vitest.mjs run --root F:/Cosyee-engine/server --no-cache F:/Cosyee-engine/server/src/engine/ --maxWorkers=4 --minWorkers=1
-node F:/Cosyee-engine/node_modules/typescript/bin/tsc -p F:/Cosyee-engine/server/tsconfig.json --pretty false
+node node_modules/vitest/vitest.mjs run --root server --no-cache server/src/engine/ --maxWorkers=4 --minWorkers=1
+node node_modules/typescript/bin/tsc -p server/tsconfig.json --pretty false
 ```
 
 共享首轮 engine 106 个文件通过，2,304 项通过，既有 7 项跳过，失败 0。耗时 55.74 s，外层 56,379 ms，含本包 105 项。跳过项为 conformance/capabilities 3、conformance/skip-cleanup 2、Claude 1、ACP 1。server tsc 无诊断，退出码 0，外层 23,482 ms。共享结果包含其他在制包。独立副本只用于上述补充观察，未重复执行全量或 tsc。该轮自测通过。随后独立复验发现重订漏投，下文单列修复与补证。
@@ -298,7 +298,7 @@ node F:/Cosyee-engine/node_modules/typescript/bin/tsc -p F:/Cosyee-engine/server
 | 1167–1221、1345–1379 | 分别挂起 driver.start、尚未开轮的 prompt、已开轮但尚未返回的 prompt。并发调用 Session.close、队列与运行时 dispose，80 ms 时后两者和 close 均未完成，库仍开着。放行后关库一次，三组驱动请求计数分别为 0、0、1。另测超期后 prompt 拒收，告警保留原错误 |
 | 1309–1343、1381–1434 | 默认期限内 900 ms 才失败，仍调用 onError，999 ms 不关库，1,000 ms 释放并告警。无任务零计时。上报异常或放弃后迟到拒绝只记录一次原错误 |
 
-以下 `<副本>` 为物理副本 repo 的绝对路径，`<引擎>` 为其 `server/src/engine`，`<源树>` 为 `F:/Cosyee-engine`，临时脚本均在副本外。npm 使用随 Node 安装的 npm-cli.js。
+以下 `<副本>` 为物理副本 repo 的绝对路径，`<引擎>` 为其 `server/src/engine`，`<源树>` 为 `<仓库根>`，临时脚本均在副本外。npm 使用随 Node 安装的 npm-cli.js。
 
 ```text
 npm --prefix <副本> run test -w server -- --no-cache --minWorkers=1 --maxWorkers=1 <引擎>/host/recoveredQueue.test.ts -t "接手交错|关停宽限"

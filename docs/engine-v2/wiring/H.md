@@ -3,7 +3,7 @@
 ## 当前进度 / 剩余事项
 
 - **代码与测试已完成（本轮）**：`server/src/vm/` 与 `engine-host/` 已有完整单元测试（不碰真实 WSL），并有默认跳过的真实 WSL2 集成测试与性能测试；`tsc -p server/tsconfig.json --noEmit` 全仓通过，`engine-host` 独立 `tsc` 与 Python 语法检查通过。
-- **真实 WSL 已验证**：专用发行版 `cosyee-engine-test-h-1797550625707` 上跑通 bwrap+userns+setpriv+seccomp 动态 uid/gid 沙箱（每 netns 槽位 uid/gid 1001..1253、回环地址 127.0.0.2..254 与 nft 规则）、账号挂载隔离、运行中补挂（含符号链接负向）、同 Namespace 同端口双沙箱与跨沙箱拒绝、全部 CLONE_NEW* 拒绝、可重拨桥接（断线重拨后同一沙箱进程/会话继续）、流式 HTTP/进程转发、wrapper 协议与回退。
+- **真实 WSL 已验证**：专用发行版 `cosyee-engine-test-h-<编号>` 上跑通 bwrap+userns+setpriv+seccomp 动态 uid/gid 沙箱（每 netns 槽位 uid/gid 1001..1253、回环地址 127.0.0.2..254 与 nft 规则）、账号挂载隔离、运行中补挂（含符号链接负向）、同 Namespace 同端口双沙箱与跨沙箱拒绝、全部 CLONE_NEW* 拒绝、可重拨桥接（断线重拨后同一沙箱进程/会话继续）、流式 HTTP/进程转发、wrapper 协议与回退。
 - **S3 当前策略**：没有系统级只读/禁联网宿主代理 broker，生产接线**不传 `isolate`**，`openSandbox` 上报固定回退消息，`PATH` 不注入 `/engine/bin`，wrapper 不启用，使用 VM 原生 `rg`/`git`。`serveRead`/wrapper/24 KiB 分块链路已实现并由假 `isolate` 在真实 WSL 中验证，等 broker 交付后注入即可。
 - **剩余事项（不在本组第 1 步范围）**：系统级 `IsolatedProject` OS broker（只读、禁联网、固定无链接视图）；真实 Claude/Codex CLI、真实 mihomo/TUN/HTTPS 出口、macOS vfkit、跨机 WSS 与鉴权（含 host.ts WebSocket `authorize` 的接受风险前提，见契约问题 #14）；真实 apt/npm 安装路径。详见下方「契约问题」「未测项」。
 - 本文件需与实现同步维护；如后续修改接线/契约请更新本页。
@@ -40,9 +40,9 @@
 import { createVmHost } from './vm/vm.ts';
 const vm = createVmHost({
   name: 'cosyee-engine-v2', // 或 cosyee-engine-test-<...>
-  disk: 'F:/Cosyee-engine-vm/<专用目录>',
-  rootfs: 'F:/Cosyee-engine-vm/<ubuntuDigest>/asset',
-  node: 'F:/Cosyee-engine-vm/<nodeDigest>/asset',
+  disk: '<虚拟机目录>/<专用目录>',
+  rootfs: '<虚拟机目录>/<ubuntuDigest>/asset',
+  node: '<虚拟机目录>/<nodeDigest>/asset',
 });
 await vm.ensure({ onProgress: s => log(s) });
 ```
@@ -122,7 +122,7 @@ const sandboxOptions = {
 ### 单元测试
 
 ```powershell
-cd F:/Cosyee-engine/server
+cd server
 npx vitest run src/vm
 ```
 
@@ -138,7 +138,7 @@ npx vitest run src/vm
 ### 类型检查
 
 ```powershell
-cd F:/Cosyee-engine
+cd <仓库根>
 npx tsc -p server/tsconfig.json --noEmit
 npx tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --strict --esModuleInterop --skipLibCheck --resolveJsonModule --isolatedModules --allowImportingTsExtensions --types node engine-host/host.ts engine-host/bundle.ts engine-host/process.ts engine-host/ports.ts
 ```
@@ -148,7 +148,7 @@ npx tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --st
 Python 语法检查（生成的 `engine-host/__pycache__` 已在检查后清理）：
 
 ```powershell
-cd F:/Cosyee-engine
+cd <仓库根>
 python -m py_compile engine-host/sandbox.py engine-host/guard.py engine-host/wrapper.py
 ```
 
@@ -156,11 +156,13 @@ python -m py_compile engine-host/sandbox.py engine-host/guard.py engine-host/wra
 
 ### 真实 WSL2 集成（专用测试发行版）
 
-测试只使用 `cosyee-engine-test-h-1797550625707`，测试内创建的自用 netns `h-it-*`、临时目录 `F:/Cosyee-engine-vm/h-it-*`、假 CLI 与部署宿主目录在 beforeAll 创建、afterAll 清理；集成测试 afterAll 调用 `vm.stop()`（只 `wsl --terminate` 自己的发行版），结束后另行 `wsl --terminate cosyee-engine-test-h-1797550625707`。
+测试只使用 `cosyee-engine-test-h-<编号>`，测试内创建的自用 netns `h-it-*`、临时目录 `<虚拟机目录>/h-it-*`、假 CLI 与部署宿主目录在 beforeAll 创建、afterAll 清理；集成测试 afterAll 调用 `vm.stop()`（只 `wsl --terminate` 自己的发行版），结束后另行 `wsl --terminate cosyee-engine-test-h-<编号>`。
 
 ```powershell
-cd F:/Cosyee-engine/server
+cd server
 $env:COSYEE_ENGINE_WSL = '1'
+$env:COSYEE_ENGINE_VM_DIR = '<虚拟机目录>'
+$env:COSYEE_ENGINE_WSL_DISTRO = 'cosyee-engine-test-h-<编号>'
 npx vitest run src/vm/wsl.integration.test.ts --testTimeout=180000
 ```
 
@@ -183,6 +185,8 @@ npx vitest run src/vm/wsl.integration.test.ts --testTimeout=180000
 
 ```powershell
 $env:COSYEE_ENGINE_WSL = '1'
+$env:COSYEE_ENGINE_VM_DIR = '<虚拟机目录>'
+$env:COSYEE_ENGINE_WSL_DISTRO = 'cosyee-engine-test-h-<编号>'
 $env:COSYEE_ENGINE_WSL_PERF = '1'
 $env:COSYEE_HOST_RG = '<本机 rg.exe 路径>'
 npx vitest run src/vm/wsl.integration.test.ts --testTimeout=300000

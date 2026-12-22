@@ -37,7 +37,7 @@
 Windows 共享机，Node v24.22.3，Vitest 2.1.9。每次使用独立 cosyee- 数据目录、HOME、COSYEE_HOME、临时文件目录和端口 0，禁联网取价及上游查询。使用 npm 已安装的本地 Vitest，配置不装载仓库的清理脚本。定向命令模板如下，ROOT 指本轮已登记的证据根，SPEC 指下表精确文件，按组设置筛选。
 
 ```text
-"C:/Program Files/nodejs/node.exe" F:/Cosyee-engine/node_modules/vitest/vitest.mjs run --root F:/Cosyee-engine/server --config ROOT/vitest.config.cjs --no-cache --maxWorkers=1 --minWorkers=1 --reporter=default --reporter=json --outputFile.json=ROOT/RUN.json [-t FILTER] SPEC
+"C:/Program Files/nodejs/node.exe" node_modules/vitest/vitest.mjs run --root server --config ROOT/vitest.config.cjs --no-cache --maxWorkers=1 --minWorkers=1 --reporter=default --reporter=json --outputFile.json=ROOT/RUN.json [-t FILTER] SPEC
 ```
 
 | 本轮 JSON | 实测 |

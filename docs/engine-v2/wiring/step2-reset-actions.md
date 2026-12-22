@@ -337,14 +337,14 @@ Node 24.22.3 和 Vitest 2.1.9，仅用 `startVitest` 运行上述新文件，单
 
 ## 阶段一定向验证
 
-在 `F:/Cosyee-engine` 用 `npm --prefix F:/Cosyee-engine --offline exec --call "node --input-type=module -"` 输入 Vitest Node API 脚本。单独的 cosyee- 临时根隔离 HOME、USERPROFILE、APPDATA、LOCALAPPDATA、TEMP、TMP、TMPDIR、COSYEE_HOME 和 npm/Vite 缓存，COSYEE_PORT=0。禁用上游与定价抓取。正常复跑只加载下面两份文件，跳过项目 setup，不监听、不写项目缓存。测试结束关闭 Vitest 上下文和数据库。
+在 `<仓库根>` 用 `npm --prefix <仓库根> --offline exec --call "node --input-type=module -"` 输入 Vitest Node API 脚本。单独的 cosyee- 临时根隔离 HOME、USERPROFILE、APPDATA、LOCALAPPDATA、TEMP、TMP、TMPDIR、COSYEE_HOME 和 npm/Vite 缓存，COSYEE_PORT=0。禁用上游与定价抓取。正常复跑只加载下面两份文件，跳过项目 setup，不监听、不写项目缓存。测试结束关闭 Vitest 上下文和数据库。
 
 ```js
 import { startVitest } from 'vitest/node'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const root = 'F:/Cosyee-engine/server'
+const root = 'server'
 const base = root + '/src/engine/consumers/resetActions'
 const ctx = await startVitest('test', [base + '.test.ts', base + '.performance.test.ts'], {
   root, config: false, watch: false, run: true, cache: false, maxWorkers: 1, minWorkers: 1,

@@ -16,7 +16,7 @@
   | Codex | 复用委派侧 `CodexProc` / `CodexPool` 管理进程和线程租约，以主会话实现补齐交互语义。 | 主会话的提问、计划审批、工具可见性、插话、回退和定点分叉。委派的多线程复用、文本专用池、超时排空、换号和用量归集也要保留。证据 `server/src/engine/codex/index.ts:314-457`、`server/src/delegate/codexAppServer.ts:721-882`、`server/src/delegate/codexAppServer.ts:1102-1218` |
   | Agy | 复用委派侧 `AcpProc` / `AcpPool`，将主会话接入独立的启动和权限配置。 | 主会话的 ACP elicitation、专用 hook、并发 prompt 插话和模式同步。委派的模型档位映射、白名单、同 ID 重试和单任务进程隔离也要保留。证据 `server/src/engine/agy/index.ts:170-355`、`server/src/delegate/agyAcp.ts:83-175`、`server/src/delegate/acpPool.ts:1488-1774` |
   
-  调查基于 `F:/Cosyee-engine` 的 `engine-v2` 分支，HEAD `19f04cc6`。先读了 [架构硬性约束](F:/Cosyee-engine/docs/engine-v2/README.md) 和 [能力清单与契约](F:/Cosyee-engine/docs/engine-v2/plan.md:193)。两套适配器均须落实异步纯数据接口、`messageId` 幂等、`epoch/seq` 增量与快照、`Placement.spawn/fetch` 及双向 `HostServices`。VM 内使用 Unix socket，经 stdio 桥接，宿主不开放 TCP 监听端口。证据 `docs/engine-v2/plan.md:53-81`、`docs/engine-v2/plan.md:193-280`。
+  调查基于 `<仓库根>` 的 `engine-v2` 分支，HEAD `19f04cc6`。先读了 [架构硬性约束](../README.md) 和 [能力清单与契约](../plan.md#L193)。两套适配器均须落实异步纯数据接口、`messageId` 幂等、`epoch/seq` 增量与快照、`Placement.spawn/fetch` 及双向 `HostServices`。VM 内使用 Unix socket，经 stdio 桥接，宿主不开放 TCP 监听端口。证据 `docs/engine-v2/plan.md:53-81`、`docs/engine-v2/plan.md:193-280`。
   
   本次仅查看该仓库及本机 CLI 帮助。未改文件、启动服务、登录、读取实际凭据或运行测试。下表“原生”区分了已有代码调用、仅 CLI 帮助可见和待实机验证三类证据。两张表各含用户列出的全部 31 项。
   
@@ -24,7 +24,7 @@
   
   ### Codex
   
-  入口 [主会话](F:/Cosyee-engine/server/src/engine/codex/index.ts:314) · [委派与池](F:/Cosyee-engine/server/src/delegate/codexAppServer.ts:721) · [协议类型](F:/Cosyee-engine/server/src/delegate/codexProtocol.ts:135)
+  入口 [主会话](../../../server/src/engine/codex/index.ts#L314) · [委派与池](../../../server/src/delegate/codexAppServer.ts#L721) · [协议类型](../../../server/src/delegate/codexProtocol.ts#L135)
   
   | 能力 | 主会话实现 | 委派实现 | 差异 | 协议原生是否支持 | 缺口与建议做法 |
   |---|---|---|---|---|---|
@@ -62,7 +62,7 @@
   
   ### Agy
   
-  入口 [主会话](F:/Cosyee-engine/server/src/engine/agy/index.ts:204) · [委派 flavor](F:/Cosyee-engine/server/src/delegate/agyAcp.ts:83) · [ACP 池](F:/Cosyee-engine/server/src/delegate/acpPool.ts:1488)。`server/src/delegate/acp.ts:46-54` 是默认 Agy flavor 的兼容导出。
+  入口 [主会话](../../../server/src/engine/agy/index.ts#L204) · [委派 flavor](../../../server/src/delegate/agyAcp.ts#L83) · [ACP 池](../../../server/src/delegate/acpPool.ts#L1488)。`server/src/delegate/acp.ts:46-54` 是默认 Agy flavor 的兼容导出。
   
   | 能力 | 主会话实现 | 委派实现 | 差异 | 协议原生是否支持 | 缺口与建议做法 |
   |---|---|---|---|---|---|
@@ -153,7 +153,7 @@
   
   ## 5. Agy 临时令牌副本
   
-  入口 [UsageProvider](F:/Cosyee-engine/server/src/usage.ts:217) · [现有账号额度链](F:/Cosyee-engine/server/src/accounts/agy.ts:748) · [Language server 查询](F:/Cosyee-engine/server/src/accounts/agy-status.ts:58)。
+  入口 [UsageProvider](../../../server/src/usage.ts#L217) · [现有账号额度链](../../../server/src/accounts/agy.ts#L748) · [Language server 查询](../../../server/src/accounts/agy-status.ts#L58)。
   
   | 步骤 | 当前完整流程 |
   |---|---|
@@ -188,8 +188,6 @@
   
   - 叶子：`engine/agy` | 原记录：主会话 ACP、hook、插话和中断引用的源码行号已漂移 | 实际：ACP 建立和 hook 位于 `index.ts:221-259`，插话在 `:305-354`，中断在 `:383-391` | 证据：`docs/hello/engine/agy.md:16-17`、`server/src/engine/agy/index.ts:221-259`、`:305-354`、`:383-391`
   - 叶子：`delegate/agy` | 原记录：模型列表及发现路径引用行号已漂移 | 实际：宿主模型入口在 `server.ts:936-949`，探测和模型读取在 `acpPool.ts:1213-1246` | 证据：`docs/hello/delegate/agy.md:16-17`、`server/src/server.ts:936-949`、`server/src/delegate/acpPool.ts:1213-1246`
-conversation_id: dlg_e37770d6ff36a5ac5fd0a5fb (use delegate_send to continue this conversation)
-fallback: DeepSeek（DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 24.19.0） 暂不可用，已改用备选账号类型 Codex
 <usage>input_tokens: 209540
 cache_read_tokens: 2727793
 cache_write_tokens: 0

@@ -19,20 +19,20 @@
   
   可以继续下一阶段的引擎集成。
   
-  [完整 README](F:/Cosyee-engine/spike/engine-vm/README.md#L144) · [实测汇总](F:/Cosyee-engine/spike/engine-vm/evidence/S2-summary.json) · [全部证据](F:/Cosyee-engine/spike/engine-vm/evidence/)
+  完整 README · 实测汇总 · 全部证据
   
   ## 一、结果总表
   
   | 项目 | 结论 | 实测数字 | 证据 |
   |---|---|---|---|
-  | 0 前置检查 | 通过 | 4 份凭据均存在，两种令牌两两均不同，账号标识不同。6 次强制前均空闲 | [比对矩阵](F:/Cosyee-engine/spike/engine-vm/evidence/S2-credentials.json) · [登录](F:/Cosyee-engine/spike/engine-vm/evidence/S2-login.json) |
-  | 1 准备 | 通过 | 双端 2.1.351，UID 1000，Seccomp 2，24/24 次检查未发现虚拟机本地凭据副本，双方出口地区均为 US | [安装](F:/Cosyee-engine/spike/engine-vm/evidence/S2-install.json) · [运行记录](F:/Cosyee-engine/spike/engine-vm/evidence/S2-run.json) |
-  | 2 真实对话 | 通过 | 第 2 轮正确回忆。首字中位数虚拟机 939.00 ms，Windows 1483.82 ms，各测 5 次 | [Windows](F:/Cosyee-engine/spike/engine-vm/evidence/S2-windows.json) · [虚拟机](F:/Cosyee-engine/spike/engine-vm/evidence/S2-run.json) |
-  | 3 断网保护 | 通过 | 节点、网关各停 2 次，直连 0，4/4 原请求恢复成功 | [抓包](F:/Cosyee-engine/spike/engine-vm/evidence/S2-capture.json) · [重试](F:/Cosyee-engine/spike/engine-vm/evidence/S2-retries.json) |
-  | 4 锁与写回 | 通过 | mkdir 目录锁，Linux 旧锁约 60 秒失效，2035 次轮询，6/6 次文件替换 | [静态观察](F:/Cosyee-engine/spike/engine-vm/evidence/S2-observe.json) · [锁龄实验](F:/Cosyee-engine/spike/engine-vm/evidence/S2-stale.json) |
-  | 5 刷新互通 | 通过 | 强制过期 6/6 次，三轮并发 6/6 条消息成功，双向持锁均有效 | [次数记录](F:/Cosyee-engine/spike/engine-vm/evidence/S2-forces.json) · [汇总](F:/Cosyee-engine/spike/engine-vm/evidence/S2-summary.json) |
-  | 6 历史互通 | 通过 | 双向 `--resume` 2/2 成功，宿主多余项目目录 0 | [历史记录](F:/Cosyee-engine/spike/engine-vm/evidence/S2-history.json) |
-  | 收尾 | 通过 | Windows 最终消息成功，删除测试会话 2 个，剩余 0，发行版已停止 | [清理](F:/Cosyee-engine/spike/engine-vm/evidence/S2-clean.json) · [发行版状态](F:/Cosyee-engine/spike/engine-vm/evidence/S2-state.log) |
+  | 0 前置检查 | 通过 | 4 份凭据均存在，两种令牌两两均不同，账号标识不同。6 次强制前均空闲 | 比对矩阵 · 登录 |
+  | 1 准备 | 通过 | 双端 2.1.351，UID 1000，Seccomp 2，24/24 次检查未发现虚拟机本地凭据副本，双方出口地区均为 US | 安装 · 运行记录 |
+  | 2 真实对话 | 通过 | 第 2 轮正确回忆。首字中位数虚拟机 939.00 ms，Windows 1483.82 ms，各测 5 次 | Windows · 虚拟机 |
+  | 3 断网保护 | 通过 | 节点、网关各停 2 次，直连 0，4/4 原请求恢复成功 | 抓包 · 重试 |
+  | 4 锁与写回 | 通过 | mkdir 目录锁，Linux 旧锁约 60 秒失效，2035 次轮询，6/6 次文件替换 | 静态观察 · 锁龄实验 |
+  | 5 刷新互通 | 通过 | 强制过期 6/6 次，三轮并发 6/6 条消息成功，双向持锁均有效 | 次数记录 · 汇总 |
+  | 6 历史互通 | 通过 | 双向 `--resume` 2/2 成功，宿主多余项目目录 0 | 历史记录 |
+  | 收尾 | 通过 | Windows 最终消息成功，删除测试会话 2 个，剩余 0，发行版已停止 | 清理 · 发行版状态 |
   
   ## 二、最关键的结论
   
@@ -42,7 +42,7 @@
   
   | 配置 | 实测值 |
   |---|---|
-  | 宿主账号目录 | `C:/Users/dane/.claude` |
+  | 宿主账号目录 | `~/.claude` |
   | 整目录绑定位置 | `/storage` |
   | `CLAUDE_SECURESTORAGE_CONFIG_DIR` | `/storage` |
   | `CLAUDE_CONFIG_DIR` | `/home/self/.claude` |
@@ -56,12 +56,12 @@
   
   | 轮次 | 操作 | 刷新后 expiresAt | 刷新令牌比对 | 可见写回 |
   |---|---|---:|---|---:|
-  | 1 | [虚拟机刷新，Windows 继续](F:/Cosyee-engine/spike/engine-vm/evidence/S2-vm-refresh.json) | 1797561707811 | 不同 | 1 |
-  | 2 | [Windows 刷新，虚拟机热进程继续](F:/Cosyee-engine/spike/engine-vm/evidence/S2-win-refresh.json) | 1797561841401 | 不同 | 1 |
-  | 3 | [并发第 1 轮](F:/Cosyee-engine/spike/engine-vm/evidence/S2-concurrent-1.json) | 1797561867489 | 不同 | 1 |
-  | 4 | [并发第 2 轮](F:/Cosyee-engine/spike/engine-vm/evidence/S2-concurrent-2.json) | 1797561894287 | 不同 | 1 |
-  | 5 | [并发第 3 轮，Windows 持锁](F:/Cosyee-engine/spike/engine-vm/evidence/S2-concurrent-3.json) | 1797561943956 | 不同 | 1 |
-  | 6 | [虚拟机持锁，Windows 刷新](F:/Cosyee-engine/spike/engine-vm/evidence/S2-vm-lock.json) | 1797561969073 | 不同 | 1 |
+  | 1 | 虚拟机刷新，Windows 继续 | 1797561707811 | 不同 | 1 |
+  | 2 | Windows 刷新，虚拟机热进程继续 | 1797561841401 | 不同 | 1 |
+  | 3 | 并发第 1 轮 | 1797561867489 | 不同 | 1 |
+  | 4 | 并发第 2 轮 | 1797561894287 | 不同 | 1 |
+  | 5 | 并发第 3 轮，Windows 持锁 | 1797561943956 | 不同 | 1 |
+  | 6 | 虚拟机持锁，Windows 刷新 | 1797561969073 | 不同 | 1 |
   
   三轮并发均在同一毫秒发出两端消息。每轮只观察到一次凭据替换和一次刷新令牌变化，没有观察到两端先后各写一次。
   
@@ -122,7 +122,7 @@
   - 同一会话文件允许同时存在 Windows 和 Linux 两种 cwd，未影响文本恢复。
   - 宿主没有产生额外的 `-project` 目录。
   
-  [历史互通证据](F:/Cosyee-engine/spike/engine-vm/evidence/S2-history.json)
+  历史互通证据
   
   ## 五、未测项与证据边界
   
@@ -136,28 +136,26 @@
   
   ## 六、交付与收尾
   
-  全部产物位于 [F:/Cosyee-engine/spike/engine-vm/](F:/Cosyee-engine/spike/engine-vm/)。
+  全部产物位于 spike/engine-vm/。
   
-  - [README 完整报告与脚本索引](F:/Cosyee-engine/spike/engine-vm/README.md#L144)
-  - [虚拟机沙箱](F:/Cosyee-engine/spike/engine-vm/s2-vm.py#L107)
-  - [真实对话控制器](F:/Cosyee-engine/spike/engine-vm/s2-run.cjs#L91)
-  - [刷新与写回观察](F:/Cosyee-engine/spike/engine-vm/s2-observe.cjs#L30)
-  - [双向持锁验证](F:/Cosyee-engine/spike/engine-vm/s2-later.cjs#L38)
-  - [只读离线验收脚本](F:/Cosyee-engine/spike/engine-vm/s2-verify.cjs#L36)
+  - README 完整报告与脚本索引
+  - 虚拟机沙箱
+  - 真实对话控制器
+  - 刷新与写回观察
+  - 双向持锁验证
+  - 只读离线验收脚本
   
   无需访问账号即可重新核对证据。
   
   ```powershell
-  node F:/Cosyee-engine/spike/engine-vm/s2-verify.cjs
+  node spike/engine-vm/s2-verify.cjs
   ```
   
   15 个 JavaScript 脚本、3 个 Python 脚本已通过语法检查，32 份 S2 证据通过脱敏检查。离线验收通过，另外模拟的 7 种错误证据均被正确拒绝。
   
-  **最终状态**：Windows 上 `default` 已通过最后一次真实消息验证，测试会话按[预列清单](F:/Cosyee-engine/spike/engine-vm/evidence/S2-clean-plan.json)删除，剩余 0 个。空的 Windows 编码项目目录按授权边界保留。测试发行版已停止并保留，原发行版未启动。六次强制过期额度已用完，真实测试入口增加了防重复保护。
+  **最终状态**：Windows 上 `default` 已通过最后一次真实消息验证，测试会话按预列清单删除，剩余 0 个。空的 Windows 编码项目目录按授权边界保留。测试发行版已停止并保留，原发行版未启动。六次强制过期额度已用完，真实测试入口增加了防重复保护。
   
   未提交 Git。本次为独立验证实验，未修改正式功能及知识库叶子。
-conversation_id: dlg_101e34ee87c0a7193f5b00d2 (use delegate_send to continue this conversation)
-fallback: 账号 416971b581 额度已用完，已切换到账号 7bb7f23daa 续接
 <usage>input_tokens: 310451
 cache_read_tokens: 14286388
 cache_write_tokens: 0

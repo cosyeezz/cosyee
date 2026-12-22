@@ -25,7 +25,7 @@
 
 ## 本轮验证
 
-- `npm --prefix F:/Cosyee-engine/server test -- --config <临时配置> --no-cache --maxWorkers=1 --minWorkers=1 --reporter=verbose <三个绝对测试路径>`。每次独立隔离 HOME、USERPROFILE、COSYEE_HOME、TEMP 与缓存，端口 0，离线文件库和假驱动。撤掉内存插件后 72/72，含 `lastActive.test.ts` 29、`session.staleAtomic.test.ts` 15、`../consumers/recovery.test.ts` 28，覆盖 d1A 和 Q7。
+- `npm --prefix server test -- --config <临时配置> --no-cache --maxWorkers=1 --minWorkers=1 --reporter=verbose <三个绝对测试路径>`。每次独立隔离 HOME、USERPROFILE、COSYEE_HOME、TEMP 与缓存，端口 0，离线文件库和假驱动。撤掉内存插件后 72/72，含 `lastActive.test.ts` 29、`session.staleAtomic.test.ts` 15、`../consumers/recovery.test.ts` 28，覆盖 d1A 和 Q7。
 - `lastActive.test.ts:30-166` 保留原 10 项。第 168–246、410–430 行检查真实受理、六种收尾 SQL、版本、另一连接与重开，逐条比对 SQL，另查普通 send 无会话 JSON 再解析。第 248–330 行用 ABORT、IGNORE、延迟外键拒绝 COMMIT，核对回滚、重试、跨会话与同会话多轮、较新 inflight。第 332–408 行核对提交前的快照与重放序号、真实和陈旧请求并存、临时会话及排空失败后再中断。
 - 最终版 Vite 前置插件按绝对路径校验真实源码和 SHA256，一次测试只替换一处唯一匹配。38/38 都由指定业务断言检出。包括同条数重复 json_set、重复整行保存、遗漏版本、误按关机或中断推定保存、跨轮默认值、JS 重解析、错误清理标记、提交前修改镜像和重放、拆事务、零行误报、时间类型精度与字段丢失。恢复后 SHA256 与变异前相同。
 
@@ -131,7 +131,7 @@
 
 ## 首轮修补记录（无条件更新版）
 
-- 定向命令为 `npm --prefix F:/Cosyee-engine/server test -- --config <临时配置> --no-cache --reporter=verbose F:/Cosyee-engine/server/src/engine/runtime/lastActive.test.ts`。每次用新建的独立临时目录提供 HOME、USERPROFILE、COSYEE_HOME、TEMP 和缓存，端口 0，离线运行。隔离环境直接提供测试数据目录，未加载项目清理钩子。
+- 定向命令为 `npm --prefix server test -- --config <临时配置> --no-cache --reporter=verbose server/src/engine/runtime/lastActive.test.ts`。每次用新建的独立临时目录提供 HOME、USERPROFILE、COSYEE_HOME、TEMP 和缓存，端口 0，离线运行。隔离环境直接提供测试数据目录，未加载项目清理钩子。
 - 首轮 10 项验证两种带待答关闭、时间排序、历史和 stale 恢复，对照无待答路径。通过另一连接写入缺少时间的记录，检查 0、9,007,199,254,740,991 和 1,766,172,345,678.875 的 JSON 类型与值。用失败触发器和外层事务核对回滚、可见性、单次更新、版本、历史与 inflight。
 - 修复前 4 项通过、6 项失败，修复后 10/10。临时 Vite 前置插件只匹配实际 `store.ts`，每次独立替换唯一一处。18 项均由预期业务断言检出。
   - 还原 bump、只替换、只插入、改用开始时间、串写其他会话，分别暴露时间回退、缺字段或排序错误。
@@ -144,7 +144,7 @@
 
 目标是保持每次 `end` 一条会话 UPDATE，帧与列表不加 SQL，量化额外 JSON 成本。没有预设延迟阈值。Windows x64 10.0.26300，Ryzen 7 5800X，Node 24.22.3 / SQLite 3.54.1，Vitest 2.1.9，临时文件 WAL / NORMAL，另测内存库。
 
-- 临时基准同样用 `npm --prefix F:/Cosyee-engine/server test -- --config <临时基准配置> --no-cache <单项临时测试>`。同进程用 Vite 在内存载入首轮修补前的 A（还原后 SHA256 与修改前完全一致）及首轮无条件更新版 B。其余运行时相同，按 AB、BA 交替，预热 2 对后测 20 对，每列为每批毫秒 p50 / p95，按升序第 10 / 19 个样本。每个场景串行执行，未控制其他进程负载。
+- 临时基准同样用 `npm --prefix server test -- --config <临时基准配置> --no-cache <单项临时测试>`。同进程用 Vite 在内存载入首轮修补前的 A（还原后 SHA256 与修改前完全一致）及首轮无条件更新版 B。其余运行时相同，按 AB、BA 交替，预热 2 对后测 20 对，每列为每批毫秒 p50 / p95，按升序第 10 / 19 个样本。每个场景串行执行，未控制其他进程负载。
 - 小记录 202 B，大记录 10,729 B（40 个禁用工具、48 个技能、48 个 MCP 配置）。万条列表两版共用同一预置文件，仅计 `registry.sessions()`。冷态每次新连接、无句柄，热态提前用 `session()` 载入全部句柄，没有启动驱动。均不计创建、预载或排序，未清系统文件缓存。
 - 普通 Store 批次在一个会话上连续完成 1,000 轮，开轮和结束各有独立事务。仅 `end` 项累加每次调用的耗时。宿主中断项预置 1,000 个各有一轮和一条待答的独立会话（290 / 10,817 B），仅计 `end(..., true)` 批次。公开 API 在预热后的同一会话串行 `send()` 1,000 次（预热后记录 271 / 10,798 B），脚本驱动每轮发开轮、用量、结束，含用户帧。文件批次另测到关闭最后一个连接的总时间，关库后重开的复核不计时。
 

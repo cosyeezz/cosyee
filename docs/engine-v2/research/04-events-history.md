@@ -11,7 +11,7 @@
   
   **统一契约可以保留现有渲染输入。** 将 `ServerMsg.event.e` 放入 `EngineEvent(kind: "message").data`，前端继续使用现有 reducer。契约需要另外定义三个边界：订阅快照与增量的交接、卡片的明确关闭、引擎回合的最终收尾。现有 `replay` 只能补当前回合的内存前缀，`prompts` 只能看出卡片消失，原始 `result` 到达后引擎还可能继续处理队列或后台任务。建议新增 `snapshot` 和 `stop`，用方案已有的 `request.closed`、`turn.end`、`closed` 表达其余边界。`docs/engine-v2/plan.md:223-238`、`docs/engine-v2/plan.md:263-278`、`server/src/claude/manager.ts:1949-1999`、`server/src/claude/runner.ts:3065-3122`
   
-  本次以 `engine-v2` 分支 `81feaae6` 为核对版本，续查时工作区干净。只读检查了 `F:/Cosyee-engine` 的源码、文档和 Git 状态，未启动服务、运行测试、修改文件或读取实际会话及账号数据。下文将 Claude、Agy、Pi、Codex 作为四种主会话引擎，委派后端按宿主功能计。入口见 [README](F:/Cosyee-engine/docs/engine-v2/README.md:5)、[契约方案](F:/Cosyee-engine/docs/engine-v2/plan.md:193)、[现有协议](F:/Cosyee-engine/shared/src/protocol.ts:3409)、[MainEngine](F:/Cosyee-engine/server/src/engine/types.ts:65)、[Manager](F:/Cosyee-engine/server/src/claude/manager.ts:1949)、[前端会话流](F:/Cosyee-engine/web/src/app/useSessionStream.ts:167)。
+  本次以 `engine-v2` 分支 `81feaae6` 为核对版本，续查时工作区干净。只读检查了 `<仓库根>` 的源码、文档和 Git 状态，未启动服务、运行测试、修改文件或读取实际会话及账号数据。下文将 Claude、Agy、Pi、Codex 作为四种主会话引擎，委派后端按宿主功能计。入口见 [README](../README.md#L5)、[契约方案](../plan.md#L193)、[现有协议](../../../shared/src/protocol.ts#L3409)、[MainEngine](../../../server/src/engine/types.ts#L65)、[Manager](../../../server/src/claude/manager.ts#L1949)、[前端会话流](../../../web/src/app/useSessionStream.ts#L167)。
   
   ## 1. 会话相关 ServerMsg
   
@@ -248,8 +248,6 @@
   ## 知识库不符（收到的会话：核实后按 hello 写入规范修正以下叶子）
   
   - 叶子：`sessions/main-engine` | 原记录：宿主历史与原生续接只列举 Agy、Pi | 实际：Codex 也保留原生 thread 用于续接，并把兼容消息写入宿主 `engine-projects` | 证据：`docs/hello/sessions/main-engine.md:19-20`、`server/src/engine/codex/index.ts:383-397`、`server/src/engine/codex/index.ts:513-519`、`server/src/engine/codex/index.ts:588-594`
-conversation_id: dlg_3d1399ed7acb9db58c7b1a55 (use delegate_send to continue this conversation)
-fallback: DeepSeek（DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 24.19.0） 暂不可用，已改用备选账号类型 Codex；账号 7bb7f23daa 额度已用完，已切换到账号 dcc40f87c8 续接；账号 dcc40f87c8 额度已用完，已切换到账号 416971b581 续接
 <usage>input_tokens: 359460
 cache_read_tokens: 4261383
 cache_write_tokens: 0

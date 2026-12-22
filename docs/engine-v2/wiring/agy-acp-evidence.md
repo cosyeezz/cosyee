@@ -1,6 +1,6 @@
 # Agy ACP 自定义 Agent / MCP 裁剪实机验证证据
 
-> 状态：矩阵第 1–8 项已完成隔离验证；但账号 `526d842ed6` 的真实模型请求全部被上游以 HTTP 429（Individual quota reached）拒绝，因此第 7 项 hook 的真实模型触发、第 6 项默认会话 `/compact` 的真实摘要结果未能完成验证（见 2.6、2.7、2.8）。真实模型请求尝试共 9 次，全部 429，未超过 12 次上限。
+> 状态：矩阵第 1–8 项已完成隔离验证；但账号 `账号15` 的真实模型请求全部被上游以 HTTP 429（Individual quota reached）拒绝，因此第 7 项 hook 的真实模型触发、第 6 项默认会话 `/compact` 的真实摘要结果未能完成验证（见 2.6、2.7、2.8）。真实模型请求尝试共 9 次，全部 429，未超过 12 次上限。
 
 ## 0. 停止原因：`agy agent` 写入 `%USERPROFILE%\.gemini`（隔离范围外）
 
@@ -17,8 +17,8 @@
 antigravity-cli\builtin\skills\antigravity_guide\references\plans-and-billing.md  13525
 antigravity-cli\conversation_summaries.db-shm  32768
 antigravity-cli\conversation_summaries.db-wal  729272
-antigravity-cli\conversations\1d55c7d5-6443-4efb-ada7-1caeece10ad2.db-shm  32768
-antigravity-cli\conversations\1d55c7d5-6443-4efb-ada7-1caeece10ad2.db-wal  0
+antigravity-cli\conversations\<编号>.db-shm  32768
+antigravity-cli\conversations\<编号>.db-wal  0
 antigravity-cli\log\cli-20261217_204608.log  10022
 antigravity-cli\media_cas  0
 antigravity-cli\media_cas\cas  0
@@ -57,7 +57,7 @@ antigravity-cli\cli.log  0 -> 0
 antigravity-cli\conversations  0 -> 0
 antigravity-cli\crashes  0 -> 0
 antigravity-cli\implicit  0 -> 0
-antigravity-cli\implicit\7744f5e7-3779-44f6-a42f-8cce40665870.pb  17905 -> 18113
+antigravity-cli\implicit\<编号>.pb  17905 -> 18113
 antigravity-cli\last_check.timestamp  0 -> 0
 antigravity-cli\log  0 -> 0
 antigravity-cli\updater  0 -> 0
@@ -71,7 +71,7 @@ antigravity\conversations  0 -> 0
 antigravity-cli\builtin\contrib\skills  0
 antigravity-cli\builtin\contrib\skills\document_deliverables  0
 antigravity-cli\builtin\contrib\skills\document_deliverables\SKILL.md  575
-antigravity-cli\crashes\crash_3528_0c04317d-2f1e-42a3-9e05-92278ce6c950.log  0
+antigravity-cli\crashes\crash_3528_<编号>.log  0
 ```
 
 ## 1. 实验前环境与账号检查（只读）
@@ -81,9 +81,9 @@ antigravity-cli\crashes\crash_3528_0c04317d-2f1e-42a3-9e05-92278ce6c950.log  0
 - `agy acp --help` 参数名（仅记录参数名）：
   `--add-dir`、`--agent`、`--app-data-dir`、`--app_data_dir`、`--cli_dir_name`、`--cli_log_file`、`--cloud_code_endpoint`、`--dangerously-skip-permissions`、`--disable-telemetry`、`--disable_telemetry`、`--gemini-dir`、`--gemini_dir`、`-h`、`--help`、`--ide-mcp-port`、`--ide_mcp_port`、`--include-default-customizations`、`--is_google3_workspace`、`--is_google_internal`、`--log-file`、`--login`、`--override_user_agent_name`、`--process-per-session`、`--sandbox`、`--stdio`、`--use_stubby_auth`、`--worker`。
 - `agy agents --help`：实际子命令为 `agy agent`（“List available agents”）。`agy agent` 输出 `delegate`（exit=0），并触发第 0 节的写入。
-- 事故停止时进程检查：仅有一个 `agy.exe` 进程 PID `32296`，使用 `--gemini-dir %USERPROFILE%\.cosyee\agy-accounts --app-data-dir c73831650f`，未触碰。
+- 事故停止时进程检查：仅有一个 `agy.exe` 进程 PID `32296`，使用 `--gemini-dir %USERPROFILE%\.cosyee\agy-accounts --app-data-dir 账号16`，未触碰。
 - 事故停止时令牌文件（只记元数据与哈希，不记值）：
-  - 路径：`%USERPROFILE%\.cosyee\agy-accounts\526d842ed6\antigravity-oauth-token`
+  - 路径：`%USERPROFILE%\.cosyee\agy-accounts\账号15\antigravity-oauth-token`
   - 大小 582；mtime `2026-12-18T04:03:58.7453357Z`
   - 文件 sha256：`3eff00a7c58537c7d7398ff8ed504b4acc208a0d300e941a60a4991ec147bbf7`
   - 顶层键：`token`、`auth_method`、`id_token_email`；`token` 内层键：`access_token`、`token_type`、`refresh_token`、`expiry`、`expires_in`
@@ -96,8 +96,8 @@ antigravity-cli\crashes\crash_3528_0c04317d-2f1e-42a3-9e05-92278ce6c950.log  0
 - 新建独立临时目录 `%TEMP%\cosyee-agy-exp-<随机>`，布局：`gemini/`（作为 `--gemini-dir`）、`gemini/acct/`（作为 `--app-data-dir=acct`，内含从原账号复制的令牌）、`gemini/config/agents/`、`gemini/config/{mcp_config.json,hooks.json,probe-hook.mjs}`、`logs/`、`work/`、`home/{profile,appdata,localappdata,temp}/`、`out/`。全局配置目录由 `--gemini-dir` 决定，即 `<gemini-dir>/config/`（对应真实环境的 `~/.gemini/config/`）。
 - 每个 agy 子进程只允许 `acp --gemini-dir <tmp>/gemini --app-data-dir acct ...`，未再运行 `agy agent`、`agy login` 或任何不带隔离目录的 agy 子命令。
 - 纵深隔离环境（仅子进程设置）：清掉 `CLAUDECODE`、`CLAUDE_CODE_*`、`COSYEE_*`、`AGY_CLI_*`，设 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，把 `HOME=<tmp>/home`、`USERPROFILE=<tmp>/home/profile`、`APPDATA=<tmp>/home/appdata`、`LOCALAPPDATA=<tmp>/home/localappdata`、`TEMP=TMP=<tmp>/home/temp`。**四变量重定向一次成功，无需降级**。
-- 本轮基线快照：`%USERPROFILE%\.gemini` 12588 项（含第 0 节事故写入后的状态）；`%USERPROFILE%\.cosyee\agy-accounts\526d842ed6` 277 项。复制令牌到隔离账号目录，复制时 sha256 与原文件一致（`3eff...bbf7`），`refresh_token` sha256 `6927...0890`。
-- 进程检查：本轮期间用户既存 agy 进程 PID 从 `32296` 变为 `13404`，仍使用 `--gemini-dir %USERPROFILE%\.cosyee\agy-accounts --app-data-dir c73831650f`；未停止/触碰任何用户进程。实验产生的所有子进程只通过本轮 harness 启动并记录。
+- 本轮基线快照：`%USERPROFILE%\.gemini` 12588 项（含第 0 节事故写入后的状态）；`%USERPROFILE%\.cosyee\agy-accounts\账号15` 277 项。复制令牌到隔离账号目录，复制时 sha256 与原文件一致（`3eff...bbf7`），`refresh_token` sha256 `6927...0890`。
+- 进程检查：本轮期间用户既存 agy 进程 PID 从 `32296` 变为 `13404`，仍使用 `--gemini-dir %USERPROFILE%\.cosyee\agy-accounts --app-data-dir 账号16`；未停止/触碰任何用户进程。实验产生的所有子进程只通过本轮 harness 启动并记录。
 - Initialize 返回的能力（1.6.0）：`loadSession: true`；`sessionCapabilities` 含 `resume/load/close/list/fork`；`mcpCapabilities.http: true`；`_meta.antigravity` 含 `tier`、`systemPrompt.append`、`autoReview`、`turnUsage`。`session/new` 返回 Google AI Pro tier（但真实模型调用仍被 429 限额拒绝，见 2.8）。
 
 ## 2. 实验矩阵结果
@@ -247,16 +247,16 @@ Initialize 能力含 `loadSession:true` 与 `sessionCapabilities.resume/load/clo
 ### 2.8 第 8 项：令牌、隔离写入与真实模型请求状态
 
 - **真实模型请求全部 429**：本地拦截器转发到 `https://daily-cloudcode-pa.googleapis.com` 的 9 次 `/v1internal:streamGenerateContent` 全部返回 HTTP 429；agy 日志为 `RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 69h30m11s.`（日志中同时有用户可感知的 `errorreport` 行，但 ACP `session/prompt` 仍返回 `stopReason: "end_turn"` 且无报错通知——宿主不能只看 stopReason）。
-  - 首次真实调用（第 5 项 S1 seed）就已是 429，说明当时账号 `526d842ed6` 的模型配额已耗尽；该账号同时被外部周期进程使用（见下文）。
+  - 首次真实调用（第 5 项 S1 seed）就已是 429，说明当时账号 `账号15` 的模型配额已耗尽；该账号同时被外部周期进程使用（见下文）。
   - 没有成功的真实模型输出；本报告所有工具表、系统提示、请求体类型、字符数均来自本地拦截（499）或真实请求的请求侧观察，不依赖模型文本。
 - **`.gemini` 快照**：基线 12588 项 → 实验结束新增 0、删除 0、文件变更 0（第 0 节事故写入保留未动）。
-- **账号 `526d842ed6` 快照**：相对 04:50 基线新增 4、删除 2、文件变更 4，时间集中在 `2026-12-18T04:52:34Z–04:52:38Z` 和 `05:07:05Z–05:07:13Z`，与真实账号历史 `acp-server-*.log` 的周期性外部运行吻合（如 02:53、03:12、03:41、04:03、04:24、04:28、04:52、05:07），PIDs 64546/66192、60034/14332 不在本轮 `pids.jsonl`；属于外部 agy 进程写入，不是本轮隔离进程。
+- **账号 `账号15` 快照**：相对 04:50 基线新增 4、删除 2、文件变更 4，时间集中在 `2026-12-18T04:52:34Z–04:52:38Z` 和 `05:07:05Z–05:07:13Z`，与真实账号历史 `acp-server-*.log` 的周期性外部运行吻合（如 02:53、03:12、03:41、04:03、04:24、04:28、04:52、05:07），PIDs 64546/66192、60034/14332 不在本轮 `pids.jsonl`；属于外部 agy 进程写入，不是本轮隔离进程。
   - 具体为新增 `crashes/crash_14332_*.log`（0）、`daemon/cli_60034.json`（162）、`log/acp-server-20261217_205234-66192.log`、`log/acp-server-20261217_210705-14332.log`；删除旧 `crashes/crash_68564_*.log`、`daemon/cli_52282.json`；变更 `conversation_summaries.db-shm`、`conversation_summaries.db-wal`、`cache/onboarding.json`、`antigravity-oauth-token`。
 - **令牌**：
   - 原文件实验前：大小 582，mtime `2026-12-18T04:03:58.7453357Z`，文件 sha256 `3eff...bbf7`，`refresh_token` sha256 `6927...0890`。
   - 原文件实验后：大小 582，mtime `2026-12-18T05:07:08.2378115Z`，文件 sha256 `e49a2c1372f47e4bfb7be3e0df47f015ce98b4f44f7e7abc585f25f1541db109`，`refresh_token` sha256 仍为 `6927654a5685f4127f0a41c92dd3d44d88f75e39b390b2bee7460f26b7dd0890`（只是外部进程刷新 access token 导致 mtime/文件哈希变化，refresh token 未被轮换）。
   - 隔离副本实验后：大小 582，mtime `2026-12-18T04:59:08.4258427Z`，文件 sha256 `8b26af8296e3e8c8ce6b47a74f5afdee2c6f04cc0d197de918efc1ec9b04d74d`，`refresh_token` sha256 仍为 `6927...0890`（本轮 agy 在隔离副本内刷新 access token；未轮换 refresh token）。
-  - 按规则：refresh token 哈希未变化 → **未替换、未修改原账号令牌文件**；本轮从未向 `%USERPROFILE%\.cosyee\agy-accounts\526d842ed6` 写入。
+  - 按规则：refresh token 哈希未变化 → **未替换、未修改原账号令牌文件**；本轮从未向 `%USERPROFILE%\.cosyee\agy-accounts\账号15` 写入。
 - **隔离环境写入**：`<tmp>/home` 下 **0 个文件**（只有预建的 `profile/appdata/localappdata/temp` 空目录），四变量重定向（USERPROFILE/HOME/APPDATA/LOCALAPPDATA + TEMP/TMP）成功，无需降级；agy 1.6.0 通过 `--gemini-dir`/`--app-data-dir` 将全部状态写到 `<tmp>/gemini/acct`（brain/builtin/cache/conversations/crashes/daemon/implicit/mcp/media_cas/installation_id/jetski_state.pbtxt/conversation_summaries.db）及 `--log-file` 指定的 `<tmp>/logs`、`--out` 指定的 `<tmp>/out`；未再出现 `%USERPROFILE%\.gemini` 或真实账号目录写入。
 
 ### 2.9 清理与 PID
@@ -265,28 +265,28 @@ Initialize 能力含 `loadSession:true` 与 `sessionCapabilities.resume/load/clo
 - 结束 PID 清单（去重）：
   `2800,5776,7016,7772,8956,9592,9816,17292,19260,23176,24404,27628,27744,28708,29820,30376,30392,35772,40320,45936,48016,48572,48736,50264,51408,53536,53824,54128,55936,55964,56248,56960,57684,59004,60384,61428,62608,63548,63912,64696,64972,65372,65424,68292,68716,69276,70320,70512,70996,71492,72296,73844,74080,75120,76728,78744,79528,79560,79888,80784,81488`
 - 临时目录 `%TEMP%\cosyee-agy-exp-<随机>` 删除前检查：无 junction/reparse point（`reparse_count=0`），无本轮残留进程；已递归删除，删除后确认 `exists_after=false`，`%TEMP%` 下无 `cosyee-agy-exp-*` 残留目录。
-- 服务重启后复核（未再启动任何 agy）：命令行含本轮临时目录的 agy/node 拦截进程 0 个；临时目录仍不存在；`%USERPROFILE%\.gemini` 总项数 12588，`LastWriteTimeUtc > 2026-12-18T05:14:44Z` 的项 0 个（最新仍为第 0 节事故的 04:46 写入）；账号 `526d842ed6` 项数 279，`05:14:44Z` 后变更 0 个（最新仍为 05:07:13 外部周期进程写入）；令牌大小/mtime/sha/refresh_token 哈希与 2.8 记录一致。中断期间无新增写入。
+- 服务重启后复核（未再启动任何 agy）：命令行含本轮临时目录的 agy/node 拦截进程 0 个；临时目录仍不存在；`%USERPROFILE%\.gemini` 总项数 12588，`LastWriteTimeUtc > 2026-12-18T05:14:44Z` 的项 0 个（最新仍为第 0 节事故的 04:46 写入）；账号 `账号15` 项数 279，`05:14:44Z` 后变更 0 个（最新仍为 05:07:13 外部周期进程写入）；令牌大小/mtime/sha/refresh_token 哈希与 2.8 记录一致。中断期间无新增写入。
 
 ## 3. 可复用抓包脚本
 
-- `F:/Cosyee-engine/docs/engine-v2/wiring/agy-acp-probe.mjs` 已按交付要求编写并更新：agy 路径、gemini-dir、app-data-dir、agent 名、输出目录全部走命令行参数；不写死用户路径，不含令牌；顶部注释含用法；只监听 `127.0.0.1` 随机端口；`generateContent` 返回 499 且跳过 `requestType === "checkpoint"`，其余请求转发真实 endpoint；只保存脱敏摘要（工具名/数量/字符数、系统提示与 contents 字符数、标记检测、可用命令、`<mcp_servers>` 的 server/tool 名摘要），不保存请求头、完整请求体或凭据。
+- 探针脚本（未入库）已按交付要求编写并更新：agy 路径、gemini-dir、app-data-dir、agent 名、输出目录全部走命令行参数；不写死用户路径，不含令牌；顶部注释含用法；只监听 `127.0.0.1` 随机端口；`generateContent` 返回 499 且跳过 `requestType === "checkpoint"`，其余请求转发真实 endpoint；只保存脱敏摘要（工具名/数量/字符数、系统提示与 contents 字符数、标记检测、可用命令、`<mcp_servers>` 的 server/tool 名摘要），不保存请求头、完整请求体或凭据。
 - 本次矩阵实验使用临时 harness（同等逻辑，额外记录批次/会话状态）；交付脚本已通过 `node --check`，并按 1.6.0 实测结果补充了 `custom_agent`、MCP meta 工具与 `<mcp_servers>` 摘要说明。交付脚本本身未单独运行矩阵（脚本逻辑与临时 harness 的 capture 模式一致）。
 
 ## 4. 需要主代理 / 用户确认的事项
 
 1. 主代理决定保持现状、不回滚，已向用户报告。（`%USERPROFILE%\.gemini` 第 0 节写入未回滚/未清理。）
-2. 账号 `526d842ed6` 的真实模型请求全部被上游 HTTP 429（Individual quota reached）拒绝，首次调用即 429；第 7 项 hook 真实触发与第 6 项默认会话 `/compact` 实际压缩结果因此未完成。是否等待配额重置后用同一账号补测（或另行授权其他账号），请主代理决定。
+2. 账号 `账号15` 的真实模型请求全部被上游 HTTP 429（Individual quota reached）拒绝，首次调用即 429；第 7 项 hook 真实触发与第 6 项默认会话 `/compact` 实际压缩结果因此未完成。是否等待配额重置后用同一账号补测（或另行授权其他账号），请主代理决定。
 3. 1.6.0 上恢复会话不能在恢复进程用 `--agent` 改变已有会话的白名单（静默忽略、无告警）；落地时必须在创建会话时使用正确 agent，恢复后如需保证权限应校验实际工具表或建立新的会话语义。
 4. 1.6.0 上 `disableBuiltInTools` 无效；`session/new.mcpServers` 的 `enabledTools/disabledTools` 与 agent frontmatter `mcpServers` 不能用于主会话 MCP 注入/裁剪；按名裁剪只能用 `<gemini-dir>/config/mcp_config.json`。agent `tools` 不能写 MCP meta 工具名字（会导致 executor 解析失败）。
 5. 自定义 agent 会话不提供 `/compact`，宿主自己的上下文压缩必须保留；默认会话的压缩调用在 ACP 中复用了 `requestType: "checkpoint"`，后续探针若要测压缩不能无条件跳过所有 checkpoint 请求。
 
 ## 第二轮：伪造模型响应
 
-> 状态：6 项问题全部完成隔离验证；所有 `generateContent` / `streamGenerateContent` 请求均由本地拦截服务伪造，**真实模型回合数 0**。本轮未触碰用户既存 agy 进程（PID `13404`，使用账号 `c73831650f`）。
+> 状态：6 项问题全部完成隔离验证；所有 `generateContent` / `streamGenerateContent` 请求均由本地拦截服务伪造，**真实模型回合数 0**。本轮未触碰用户既存 agy 进程（PID `13404`，使用账号 `账号16`）。
 
 ### 5.1 环境、隔离与零真实回合
 
-- 临时目录：`%TEMP%\cosyee-agy-exp2-<随机>`，布局与本轮第一轮隔离实验一致：`gemini/`（`--gemini-dir`）、`gemini/acct/`（`--app-data-dir=acct`，仅复制账号 `526d842ed6` 的 `antigravity-oauth-token`，未复制共享 `config/`）、`gemini/config/{agents/,hooks.json,mcp_config.json}`、`home/{profile,appdata,localappdata,temp}/`、`logs/`、`work/`、`out/`、`state/`、`scripts/`。
+- 临时目录：`%TEMP%\cosyee-agy-exp2-<随机>`，布局与本轮第一轮隔离实验一致：`gemini/`（`--gemini-dir`）、`gemini/acct/`（`--app-data-dir=acct`，仅复制账号 `账号15` 的 `antigravity-oauth-token`，未复制共享 `config/`）、`gemini/config/{agents/,hooks.json,mcp_config.json}`、`home/{profile,appdata,localappdata,temp}/`、`logs/`、`work/`、`out/`、`state/`、`scripts/`。
 - 所有 agy 子进程调用形式仅为：
   `%LOCALAPPDATA%\agy\bin\agy.exe acp`，必带 `--gemini-dir <TMP>\gemini --app-data-dir acct` 与 `--disable-telemetry`，按需附加 `--agent <name>`、`--dangerously-skip-permissions`、`--cloud_code_endpoint http://127.0.0.1:<port>`、`--log-file <TMP>\logs\<name>.agy.log`（参数顺序按各轮 harness 为准）。
   未运行 `agy agent`、`agy login`、`agy --version` 或任何不带隔离目录的子命令。
@@ -294,7 +294,7 @@ Initialize 能力含 `loadSession:true` 与 `sessionCapabilities.resume/load/clo
 - 拦截服务监听 `127.0.0.1` 端口 `0`：所有 URL 含 `generateContent` 的请求在本地返回伪造响应，绝不转发；其余请求（`loadCodeAssist`、`listExperiments`、`fetchAdminControls`、`retrieveUserQuotaSummary`、`fetchUserInfo`、`fetchAvailableModels` 等）按第一轮方式转发真实 endpoint。
 - 快照对比（只记相对路径、大小、mtime）：
   - `%USERPROFILE%\.gemini`：基线 12588 项，实验中途 12588 项、结束 12588 项；新增 0、删除 0、变更 0。
-  - `%USERPROFILE%\.cosyee\agy-accounts\526d842ed6`：基线 279 项，中途 279 项、结束 279 项；新增 0、删除 0、变更 0。
+  - `%USERPROFILE%\.cosyee\agy-accounts\账号15`：基线 279 项，中途 279 项、结束 279 项；新增 0、删除 0、变更 0。
   - 隔离副本与 `%TEMP%\...\home`：`home` 下文件数 0；原账号目录与令牌未被本轮写入。原令牌文件大小 582、mtime 与第一轮结束记录一致，`token.refresh_token` 的 sha256 与第一轮一致（`6927...0890`），未轮换；复制到临时目录的令牌文件亦未被改写。
 
 ### 5.2 伪造响应格式要点
@@ -470,7 +470,7 @@ Initialize 能力含 `loadSession:true` 与 `sessionCapabilities.resume/load/clo
 
 ### 5.9 探针更新、PID 与清理
 
-- `agy-acp-probe.mjs` 已新增可选伪造模式 `--fake-text <text>` / `--fake-script <file>`（详见 5.2 与脚本顶部注释）；未指定时保持原抓包行为（generateContent 返回 499、跳过 checkpoint 捕获首个主请求、输出原摘要字段）。`node --check` 通过；本轮实测：
+- 探针脚本 已新增可选伪造模式 `--fake-text <text>` / `--fake-script <file>`（详见 5.2 与脚本顶部注释）；未指定时保持原抓包行为（generateContent 返回 499、跳过 checkpoint 捕获首个主请求、输出原摘要字段）。`node --check` 通过；本轮实测：
   - `--fake-text`：ACP 收到 `agent_message_chunk` 文本 `PROBE_FAKE_TEXT_OK`，`promptResult.ok=true`、`stopReason:"end_turn"`；请求摘要包含标题 checkpoint 与主请求。
   - `--fake-script`（functionCall `read_file` + 文本）：共 3 个请求（标题 checkpoint、functionCall、带 functionResponse 的收尾请求），ACP 文本 `PROBE_SCRIPT_DONE`，`stopReason:"end_turn"`。
   - 默认抓包模式：仍正常捕获首个主请求（`requestType:"custom_agent"`、tools 2、systemPrompt 6728）并返回摘要。
@@ -481,7 +481,7 @@ Initialize 能力含 `loadSession:true` 与 `sessionCapabilities.resume/load/clo
 
 ### 5.10 `ask_question` elicitation 回答形式补测
 
-> 目的：确认 `elicitation/create`（`mode:"form"`）在不同客户端回答下的处理及模型下一请求中 `functionResponse.response` 原文；真实模型回合数为 0。方法同第二轮：独立临时目录 `%TEMP%\cosyee-agy-exp3-<随机>`，仅复制账号 `526d842ed6` 的令牌到临时目录；所有 agy 仅以 `agy.exe acp --gemini-dir <TMP>\gemini --app-data-dir acct --disable-telemetry ...` 启动，子进程 `USERPROFILE/HOME/APPDATA/LOCALAPPDATA/TEMP/TMP` 全部指向临时目录，清 `CLAUDECODE/CLAUDE_CODE_*/COSYEE_*/AGY_CLI_*` 等变量；全部 `generateContent` 请求由探针本地伪造，不访问真实模型。未触碰用户既存 agy PID `13404`。
+> 目的：确认 `elicitation/create`（`mode:"form"`）在不同客户端回答下的处理及模型下一请求中 `functionResponse.response` 原文；真实模型回合数为 0。方法同第二轮：独立临时目录 `%TEMP%\cosyee-agy-exp3-<随机>`，仅复制账号 `账号15` 的令牌到临时目录；所有 agy 仅以 `agy.exe acp --gemini-dir <TMP>\gemini --app-data-dir acct --disable-telemetry ...` 启动，子进程 `USERPROFILE/HOME/APPDATA/LOCALAPPDATA/TEMP/TMP` 全部指向临时目录，清 `CLAUDECODE/CLAUDE_CODE_*/COSYEE_*/AGY_CLI_*` 等变量；全部 `generateContent` 请求由探针本地伪造，不访问真实模型。未触碰用户既存 agy PID `13404`。
 
 - 运行配置：`initialize` 带 `clientCapabilities.elicitation.form=true`；agent `w_ask`（`tools: [ask_question]`）；prompt 为 `Answer the question.`；伪造脚本先返回 `ask_question` 的 `functionCall`，再在带 `functionResponse` 的后续请求返回 `CASE_DONE`（每例共 3 个本地伪造请求：标题 checkpoint、`ask_question`、收尾文本）。
 - 单题参数（第 1–5 项及 cancel 对照）：`{"questions":[{"question":"Which option should the probe choose?","options":["Alpha option","Beta option"],"is_multi_select":false}]}`；两题场景（第 6 项）为上述问题加 `"Which second option should the probe choose?"`/`["Gamma option","Delta option"]`。
@@ -506,6 +506,6 @@ Initialize 能力含 `loadSession:true` 与 `sessionCapabilities.resume/load/clo
   - **`decline` 与 `cancel` 在本次观察中无区别**：两者均返回 `{"output":"A1: User Skipped"}`，tool_call 均最终 `completed`，无错误。
   - **两题字段是 `q1/q1_other/q2/q2_other`**（按此顺序，`qi` 对应第 i 题）；只答第一题时输出按题号逐行显示，未答的第 2 题显示为 `A2: User Skipped`。每题的选项编号 `const` 独立从 `"1"` 开始。
   - **推荐回答形式**：单选题选选项用 `{"action":"accept","content":{"q1":"1"}}`（值必须是该题 schema 的 `const` 字符串；输出会替换为选项 `title`）；填自定义文本用 `{"action":"accept","content":{"q1_other":"..."}}`；两者都填用 `{"action":"accept","content":{"q1":"2","q1_other":"..."}}`。多题（多个 `questions`）按 `qi`/`qi_other` 分别传键，可只传已回答的键，未传的题自动显示 `Ai: User Skipped`；跳过整题用 `{"action":"cancel"}` 或 `{"action":"decline"}`。不要在 `qi` 中传自由文本，否则会被静默视为未回答。
-- 探针改动（向后兼容）：`agy-acp-probe.mjs` 新增 `--elicitation-response <file>`（`--elicitation` 时自定义 `elicitation/create` 响应，默认仍为 `{"action":"cancel"}`）与 `--record-details`（仅在 fake 模式额外记录完整 elicitation `message`/`requestedSchema`、`toolCallUpdates`、`functionResponses`），并在摘要中增加 `agyPid`；未传新参数时原行为不变，默认抓包/伪造输出字段仅多 `agyPid`。`node --check` 通过。
-- 快照对比（运行前后）：`%USERPROFILE%\.gemini` 基线 12588 项/158 reparse，结束 12588 项/158 reparse，新增 0、删除 0、变更 0；`%USERPROFILE%\.cosyee\agy-accounts\526d842ed6` 基线 280 项，结束 280 项，新增 0、删除 0、变更 0；原令牌文件大小 582、mtime 与 sha256 未变。
+- 探针改动（向后兼容）：探针脚本 新增 `--elicitation-response <file>`（`--elicitation` 时自定义 `elicitation/create` 响应，默认仍为 `{"action":"cancel"}`）与 `--record-details`（仅在 fake 模式额外记录完整 elicitation `message`/`requestedSchema`、`toolCallUpdates`、`functionResponses`），并在摘要中增加 `agyPid`；未传新参数时原行为不变，默认抓包/伪造输出字段仅多 `agyPid`。`node --check` 通过。
+- 快照对比（运行前后）：`%USERPROFILE%\.gemini` 基线 12588 项/158 reparse，结束 12588 项/158 reparse，新增 0、删除 0、变更 0；`%USERPROFILE%\.cosyee\agy-accounts\账号15` 基线 280 项，结束 280 项，新增 0、删除 0、变更 0；原令牌文件大小 582、mtime 与 sha256 未变。
 - PID 与清理：本轮启动 7 个 agy 进程（`case1=70376`、`case2=66704`、`case3=74224`、`case4=49872`、`case5-decline=63496`、`case5-cancel=60696`、`case6=35324`），均已被探针结束；复核 7 个 PID 均不存在、无命令行引用临时目录的残留进程，用户既存 agy PID `13404` 仍在运行且未触碰。临时目录删除前确认无 junction/reparse point（`reparse_count=0`），已删除并确认 `exists_after=false`，`%TEMP%` 下无 `cosyee-agy-exp3-*` 残留。

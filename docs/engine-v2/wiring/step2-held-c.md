@@ -144,7 +144,7 @@ tools/mut-held-c-hc02-only13.mjs hc02re13 37FD90E41A9F477AB9CD4351994F4D3CE35B4E
 
 ### 候选修订与冻结范围
 
-下列 CLI 中，`G` 或 `<G>` 表示门禁工作区 `C:/Users/dane/AppData/Local/Temp/cosyee-gate-912725e685a84f548a65df5050d7d9c6`，`B` 或 `<B>` 为其 `base`，产物名相对 `G/logs/`。Node 为 `C:/Program Files/nodejs/node.exe` v24.22.3。父版夹具调研与上文一次性诊断均不计门禁。
+下列 CLI 中，`G` 或 `<G>` 表示门禁工作区 `~/AppData/Local/Temp/cosyee-gate-<编号>`，`B` 或 `<B>` 为其 `base`，产物名相对 `G/logs/`。Node 为 `C:/Program Files/nodejs/node.exe` v24.22.3。父版夹具调研与上文一次性诊断均不计门禁。
 
 20:24:56.4281149–20:24:58.4117913 预演；20:24:59.5165479–20:25:11.7107395 唯一一次 apply。runId 保持 `1797706486846-11692-ea32e12c`，保留原父备份 8 份，新增 `0012`。`G/overlay-state/revision-hc03` 四件归档校验通过，B 与工作树的 12 件一致。两处新文件摘要见上文修订说明。
 
@@ -209,7 +209,7 @@ tools/mut-held-c-hc02-only13.mjs hc02re13 37FD90E41A9F477AB9CD4351994F4D3CE35B4E
 父版夹具调研、预演与激活：
 
 ```text
-"C:/Program Files/Git/cmd/git.exe" --no-optional-locks -C F:/Cosyee-engine cat-file blob ca8af690cf1fdf4ae07554a78fde03509f4adf0d:server/src/engine/consumers/recovery.test.ts
+"C:/Program Files/Git/cmd/git.exe" --no-optional-locks -C <仓库根> cat-file blob ca8af690cf1fdf4ae07554a78fde03509f4adf0d:server/src/engine/consumers/recovery.test.ts
 "C:/Program Files/nodejs/node.exe" "G/tools/revise-hc03.mjs" check held-c hc03 37FD90E41A9F477AB9CD4351994F4D3CE35B4EA7EEE8C72EDB95D782A0F1D0F8 47341EFF1FC6FCCB68313CCA38722F63853CC0BAE756D0330C540BB372DCD368 server/src/engine/runtime/session.ts 2CC1D616D5AAB7BCE6DE5606094F9D29AA1BBFFBE80F24759C112C53C50D9BEC server/src/engine/consumers/recovery.test.ts 1406E4E2141E03E39711230554BA1E50946CEB7E9464B9DB1EA10387E621CADD
 "C:/Program Files/nodejs/node.exe" "G/tools/revise-hc03.mjs" apply held-c hc03 37FD90E41A9F477AB9CD4351994F4D3CE35B4EA7EEE8C72EDB95D782A0F1D0F8 47341EFF1FC6FCCB68313CCA38722F63853CC0BAE756D0330C540BB372DCD368 server/src/engine/runtime/session.ts 2CC1D616D5AAB7BCE6DE5606094F9D29AA1BBFFBE80F24759C112C53C50D9BEC server/src/engine/consumers/recovery.test.ts 1406E4E2141E03E39711230554BA1E50946CEB7E9464B9DB1EA10387E621CADD
 ```

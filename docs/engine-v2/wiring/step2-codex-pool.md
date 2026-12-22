@@ -18,7 +18,7 @@
 
 `server/src/engine/adapters/codex/pool.test.ts` 用可控进程管道驱动真实代码。覆盖启动超时、排队交接、双取消及同键重建、迟到响应、同线程重开、工具桥、提交、跨进程写锁、注销与释放交错、连续取消和空闲回收。性能用例通过 `COSYEE_CODEX_POOL_PERF=1` 单独启用。
 
-- 隔离 `HOME`、`USERPROFILE`、`COSYEE_HOME` 和临时目录，`COSYEE_PORT=0`。用 `npm --prefix F:/Cosyee-engine/server test --` 定向跑 Codex 的 `pool`、`driver`、`common/{rpc,accounts,login}` 及运行时 `startAttempt` 六个测试文件，79 项通过，其中池回归 33 项。
+- 隔离 `HOME`、`USERPROFILE`、`COSYEE_HOME` 和临时目录，`COSYEE_PORT=0`。用 `npm --prefix server test --` 定向跑 Codex 的 `pool`、`driver`、`common/{rpc,accounts,login}` 及运行时 `startAttempt` 六个测试文件，79 项通过，其中池回归 33 项。
 - 用临时 Vite 插件按绝对路径、唯一原文在内存中逐项替换真实源码。97 处变异各触发对应业务断言，池 39、驱动 38、RPC 15、会话关闭 2、启动保护 2、作用域 1。未计语法错误、环境失败或测试超时。撤掉插件变异后正常复跑，六个被测源码文件和池测试的 SHA256 均与各批变异前一致。
 - 通过 `npm exec --offline -- tsx` 调用 `engine-host/build.ts` 输出到隔离目录。清单共 146 项，包含新作用域、启动保护和 Codex 驱动，依赖检查及 `node --check` 通过。宿主包中只有一处 `new AsyncLocalStorage`，未运行产物。
 

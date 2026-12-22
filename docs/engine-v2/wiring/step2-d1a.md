@@ -275,8 +275,8 @@ consumers/recovery.test.ts             428ff2f339d1c41ef30b87fe26bf94be4b4719ed7
 在工作树根目录执行以下命令。并行包仍在开发，表中数字仅代表各次实跑的共享树。
 
 ```text
-node F:/Cosyee-engine/node_modules/vitest/vitest.mjs run --root F:/Cosyee-engine/server --no-cache F:/Cosyee-engine/server/src/engine/ --maxWorkers=4 --minWorkers=1
-node F:/Cosyee-engine/node_modules/typescript/bin/tsc -p F:/Cosyee-engine/server/tsconfig.json --pretty false
+node node_modules/vitest/vitest.mjs run --root server --no-cache server/src/engine/ --maxWorkers=4 --minWorkers=1
+node node_modules/typescript/bin/tsc -p server/tsconfig.json --pretty false
 ```
 
 | 进程 | UTC 开始 | UTC 结束 | 结果 |

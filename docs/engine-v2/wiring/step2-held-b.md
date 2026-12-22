@@ -164,7 +164,7 @@ ordinary 的 p95 顺序差为 455.6 µs，但 AB、BA 两组的 p50 都增加，
 | ht1p | pairs | 33056 | 18:01:19.9055946 | 18:02:22.4384739 | 0 |
 | ht2p | pairs | 92108 | 18:02:22.8388110 | 18:03:25.5307694 | 1：ordinary p50、p95 |
 
-`G` 为本批门禁根目录 `C:/Users/dane/AppData/Local/Temp/cosyee-gate-912725e685a84f548a65df5050d7d9c6`。实际工作目录为 `G`，程序为 `C:/Program Files/nodejs/node.exe`，以 `ProcessStartInfo.ArgumentList` 逐项传参，不经额外 shell。按表逐行还原：第一个参数为 `G/tools/measure-held-b.mjs`（hb）或 `G/tools/measure-held-b-tail.mjs`（ht），其后依次为模式、标签，再按下列顺序追加八个参数，每行一项。
+`G` 为本批门禁根目录 `~/AppData/Local/Temp/cosyee-gate-<编号>`。实际工作目录为 `G`，程序为 `C:/Program Files/nodejs/node.exe`，以 `ProcessStartInfo.ArgumentList` 逐项传参，不经额外 shell。按表逐行还原：第一个参数为 `G/tools/measure-held-b.mjs`（hb）或 `G/tools/measure-held-b-tail.mjs`（ht），其后依次为模式、标签，再按下列顺序追加八个参数，每行一项。
 
 ```text
 5792cccdf883cb99cbc4b575683ccaa9dc5de98c

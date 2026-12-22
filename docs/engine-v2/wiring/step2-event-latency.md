@@ -11,10 +11,10 @@
 
 ## 复跑
 
-在 `F:/Cosyee-engine` 使用仓库 npm 依赖。每次用全新的系统临时目录 `cosyee-*`，将 HOME、USERPROFILE、应用数据目录、TMP、TEMP、TMPDIR、COSYEE_HOME、npm 缓存隔离到该目录内，设 `COSYEE_PORT=0`，停用 WSL 开关。server 的 isolate-home 会再给本测试文件分配独立子目录。按工作树的 PowerShell 自检规则执行以下单文件命令。
+在 `<仓库根>` 使用仓库 npm 依赖。每次用全新的系统临时目录 `cosyee-*`，将 HOME、USERPROFILE、应用数据目录、TMP、TEMP、TMPDIR、COSYEE_HOME、npm 缓存隔离到该目录内，设 `COSYEE_PORT=0`，停用 WSL 开关。server 的 isolate-home 会再给本测试文件分配独立子目录。按工作树的 PowerShell 自检规则执行以下单文件命令。
 
 ```text
-npm.cmd --prefix F:/Cosyee-engine run test --workspace @cosyee/server -- --no-cache --no-file-parallelism --reporter=verbose F:/Cosyee-engine/server/src/engine/runtime/eventTransportLatency.test.ts
+npm.cmd --prefix <仓库根> run test --workspace @cosyee/server -- --no-cache --no-file-parallelism --reporter=verbose server/src/engine/runtime/eventTransportLatency.test.ts
 ```
 
 | COSYEE_EVENT_LATENCY_PERF | 每组正常 / 突发 | 验收 |

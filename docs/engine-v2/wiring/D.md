@@ -113,8 +113,8 @@ Kiro 依据：`https://kiro.dev/docs/skills.md` 与 `https://kiro.dev/docs/custo
   - `acp/conformance.test.ts`：原版 `runEngineConformance` 经 `createHostTestRegistry` + 假 CLI + 假 demo Skill/MCP + `cosyeeTools`：Pi 41/41、CodeBuddy 41/41、dsh 41/41、Kiro CLI 40/41 并通过 1 项跳过（`policy/setPolicy 的 Skill 默认值可覆盖，手动模式只在点名时加载，关闭后不加载`），合计 163 通过、1 跳过；每引擎 3 个 CodeBuddy 取消冷却用例各约 3 秒，整套约 14–16 秒。
 - 变异自证（均先备份原文件，变异后跑对应新测试记录失败，再用备份恢复并核对 SHA-256 与备份前一致）：CodeBuddy `--settings` 参数名改错；Kiro 删 `...excluded`；`ACCOUNT_NOT_FOUND` 改错误码；`ToolBridge.update` 改回启动工具列表；CodeBuddy 系统提示改回用户消息前缀；撤回 dsh 系统提示插件机制；去掉 Kiro `skills` 的 `disabledReason`；本轮追加删除 CodeBuddy 固定 deny 的 `SkillManage`（固定 deny 断言失败）。八项均已恢复。
 - 运行命令与结果：
-  - `cd F:/Cosyee-engine/server; npx vitest run src/engine/adapters/acp src/engine/adapters/pi src/engine/adapters/codebuddy src/engine/adapters/dsh src/engine/adapters/kirocli`（设置临时 `COSYEE_HOME` 与 `COSYEE_PORT=0`）→ 3 个测试文件，214 项通过、1 项跳过（215 项），连续 3 轮通过；接口套件四引擎无失败，仅 Kiro `skills` 1 项按上面原因跳过。
-  - `cd F:/Cosyee-engine; npx tsc -p server/tsconfig.json --noEmit` → 退出码 0，server 类型检查（含本组）无诊断。
+  - `cd server; npx vitest run src/engine/adapters/acp src/engine/adapters/pi src/engine/adapters/codebuddy src/engine/adapters/dsh src/engine/adapters/kirocli`（设置临时 `COSYEE_HOME` 与 `COSYEE_PORT=0`）→ 3 个测试文件，214 项通过、1 项跳过（215 项），连续 3 轮通过；接口套件四引擎无失败，仅 Kiro `skills` 1 项按上面原因跳过。
+  - `cd <仓库根>; npx tsc -p server/tsconfig.json --noEmit` → 退出码 0，server 类型检查（含本组）无诊断。
 - 测试只用临时目录、假 CLI 与内存协议，不启动真实 CLI、不连真实账号、不写用户数据目录、不占用固定端口（仅会话私有命名管道/Unix 套接字）。
 
 ## 契约问题 / 缺口清单

@@ -7,7 +7,7 @@
 在 engine-v2 工作树的独立进程中把 TEMP/TMP 指向本次新建的 cosyee- 临时目录，COSYEE_HOME 指向其中独立的 cosyee- 子目录。PORT 和 COSYEE_PORT 都设为 0，COSYEE_NO_PRICING_FETCH 和 COSYEE_NO_UPSTREAM_FETCH 都设为 1。server 测试配置还会逐文件隔离 COSYEE_HOME。每个对照组单独建库、注册适配器，断开客户端后依次释放观察者和注册表。
 
 ```text
-npm --prefix F:/Cosyee-engine/server run test -- --no-cache --no-file-parallelism --pool=forks F:/Cosyee-engine/server/src/engine/runtime/deliveryPerformance.test.ts F:/Cosyee-engine/server/src/engine/consumers/bridgePerformance.test.ts
+npm --prefix server run test -- --no-cache --no-file-parallelism --pool=forks server/src/engine/runtime/deliveryPerformance.test.ts server/src/engine/consumers/bridgePerformance.test.ts
 ```
 
 - 默认 13 项只验语义。进程内设置 `COSYEE_DELIVERY_PERF=smoke` 可打印同一批小样本。

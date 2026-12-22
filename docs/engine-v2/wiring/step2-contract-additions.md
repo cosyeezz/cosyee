@@ -125,7 +125,7 @@ S8 复现时仅替换 `server/src/engine/runtime/session.ts:67`，保持 UTF-8�
 
 ## 原提交 5458fa0e 的变异自证（3 处，均已恢复并核对 SHA256）
 
-备份位于系统临时目录 `C:\Users\dane\AppData\Local\Temp\engine-v2-contract-mut\`（不在工作树内）。备份时：
+备份位于系统临时目录 `~\AppData\Local\Temp\engine-v2-contract-mut\`（不在工作树内）。备份时：
 - `server/src/engine/runtime/session.ts` SHA256：`CEBF0B917532E492DBFB057D62D597C305312C301B3C5F2591B507EF2E9BE480`
 - `shared/src/engine/contract.ts` SHA256：`DF2FE1C42A119EB60DB80F969D1721483EDEBDF35A571C2B2562D244108CD8B7`
 

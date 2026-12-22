@@ -54,7 +54,7 @@
 
 以 `0c1cb116` 的 d1A 为基线。独立 `host/mainRuntime.retryRace.test.ts` 先在未修复实现上运行，17 项中 11 项按业务断言失败。冷、热换号和查目录期间换号都实际调用了 b 的 prompt，同 id 重建误投新句柄，目录缺失误写 gave_up，驱动启动期间取消仍调用 prompt。修复后该文件扩到 42 项，`runtime/session.resumeQueue.test.ts` 另有 24 项。均使用文件 SQLite 和假驱动。
 
-撤掉内存变异后，单 worker、禁用缓存，独立临时 HOME、COSYEE_HOME、COSYEE_PORT=0。运行 `npm --prefix F:/Cosyee-engine/server test -- --config <隔离配置> --no-cache --maxWorkers=1 --minWorkers=1 <定向测试文件>`，17 个文件共 379 项通过。覆盖两个独立文件、mainRuntime 及发送拒绝、消费者 main / core / delegate / automation-oneshot / idle / recovery / retryPoller / stops、运行时 session / store / gate / remote 和 Claude driver。未跑本轮 engine 全量、server tsc、生产入口、真实 CLI 或模型，iCold 订阅侧待接入。
+撤掉内存变异后，单 worker、禁用缓存，独立临时 HOME、COSYEE_HOME、COSYEE_PORT=0。运行 `npm --prefix server test -- --config <隔离配置> --no-cache --maxWorkers=1 --minWorkers=1 <定向测试文件>`，17 个文件共 379 项通过。覆盖两个独立文件、mainRuntime 及发送拒绝、消费者 main / core / delegate / automation-oneshot / idle / recovery / retryPoller / stops、运行时 session / store / gate / remote 和 Claude driver。未跑本轮 engine 全量、server tsc、生产入口、真实 CLI 或模型，iCold 订阅侧待接入。
 
 ### 独立变异
 

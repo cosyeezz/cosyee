@@ -115,10 +115,10 @@
 
 ## 检查与结果
 
-- `cd F:/Cosyee-engine; npm run typecheck`：0 诊断（shared/server/web/desktop）。
-- `cd F:/Cosyee-engine/server; npx vitest run src/engine/adapters/agy src/engine/adapters/codex`：4 文件 / 56 项通过（Agy 23 + agents 7 + Codex driver 24 + rpc 2）。
+- `cd <仓库根>; npm run typecheck`：0 诊断（shared/server/web/desktop）。
+- `cd server; npx vitest run src/engine/adapters/agy src/engine/adapters/codex`：4 文件 / 56 项通过（Agy 23 + agents 7 + Codex driver 24 + rpc 2）。
 - `COSYEE_ENGINE_CONFORMANCE=1` 同路径：4 文件 / 138 项通过（Agy driver 64 + agents 7 + Codex driver 65 + rpc 2）。
-- `cd F:/Cosyee-engine; npm run test -w server`：410 文件（398 通过、3 失败、9 跳过），5975 项（5927 通过、4 失败、44 跳过）。
+- `cd <仓库根>; npm run test -w server`：410 文件（398 通过、3 失败、9 跳过），5975 项（5927 通过、4 失败、44 跳过）。
   - 失败的 4 项均为已知旧失败：`browser/cast.test.ts:174`、`browser/manager.test.ts:58`、`mail/routing.test.ts:514`、`mail/routing.test.ts:950`。
 
 ## 未测项 / 风险

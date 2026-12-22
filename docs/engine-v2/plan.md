@@ -225,11 +225,11 @@
 ## Execution handoff
 
 ### 工作环境
-- 仓库 `F:/Cosyee`，基线 main `07cd05e8`。新建分支 `engine-v2`，独立工作目录 `F:/Cosyee-engine`，在其中单独 `npm install`。禁止用 junction 共享 `node_modules`。用 npm，不用 pnpm。
+- 仓库 `<主仓库>`，基线 main `07cd05e8`。新建分支 `engine-v2`，独立工作目录 `<仓库根>`，在其中单独 `npm install`。禁止用 junction 共享 `node_modules`。用 npm，不用 pnpm。
 - 不动 `tmp/`、别人的未提交改动、用户运行中的服务、内核和 Chrome。`network-foundation` 分支已停用，不合并、不删除。测试和打包在副本里做，使用独立的 `COSYEE` 数据目录和端口。
 - **测试门禁隔离**：在物理独立副本中运行。子进程环境从白名单重建，`HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`TMP`、`TMPDIR`、`COSYEE_HOME` 全部指向私有临时根，端口变量为 `0`，不继承 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 等覆盖项。保留项目自带 `setupFiles`（`server/vitest.config.ts`），不改写 `fs` 或 `child_process`。项目的 setup 只隔离 `COSYEE_HOME`，而 agy、codex、pi 三个旧引擎测试会经 `baseClaudeHome()` 读用户目录。
 - 提交信息末尾加 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`。只本地提交；推送、合并到 main、发版前先问用户。
-- 主代理不写代码，只定契约、分派和验收：盘点派 research，开发派 implement，验收派 verify。implement 避开账号 `7bb7f23daa`、`dcc40f87c8`、`732151e2cd`，可用 `416971b581`、`7f45c18dd2`、`e5dc9c787b`、`147a35555e`。
+- 主代理不写代码，只定契约、分派和验收：盘点派 research，开发派 implement，验收派 verify。implement 避开账号 `账号1`、`账号2`、`账号3`，可用 `账号4`、`账号5`、`账号6`、`账号7`。
 - 检查命令：`npm run typecheck`、`npm run test -w server`、`npm run test -w web`。改完同步 `docs/hello/engine` 等知识库。
 
 ### 契约（第 0 步落地为 `shared/src/engine/contract.ts`，纯数据、可序列化）

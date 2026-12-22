@@ -3,9 +3,9 @@
   
   ### 版本与启动方式
   
-  - Cosyee 从 `ZyphrZero/kiro.rs` 的 GitHub Releases 获取安装包。源码没有固定标签，启动时先查 `COSYEE_KIRO_RS`，再查托管安装的 `engine.json.current`。本机安装元数据为 `v0.9.11`，对应二进制存在，当前调查 shell 未发现可用的外部覆盖。运行中进程的实际二进制未证实。证据见 [server/src/kiro/engine.ts:13-25](/F:/Cosyee-engine/server/src/kiro/engine.ts:13)、`server/src/kiro/engine.ts:275-305`、`327-350`、`400-424`、`624-633`。[v0.9.11 发布页](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.11)
-  - 目前共用 `<引擎目录>/service/`。启动参数是 `--config <service/config.json> --credentials <service/credentials.json>`，生成的配置监听 `127.0.0.1`，端口保存到配置里。`kiroChildEnv()` 只剔除 `KIRO_API_KEY`，代理环境变量随子进程继承。证据见 [server/src/kiro/index.ts:64-82](/F:/Cosyee-engine/server/src/kiro/index.ts:64)、[server/src/kiro/proxy.ts:100-117](/F:/Cosyee-engine/server/src/kiro/proxy.ts:100)、`147-155`、`349-371`。
-  - 下文 kiro.rs 行号均对应 **`v0.9.11`，提交 `9e7718383f0c2c5c2cc4649d885f20873dcaa8a2`**。源码通过 GitHub 在内存中读取。执行约束禁止创建文件和目录，因此未落盘到 `F:/Cosyee-engine-vm/kiro-src/`。本次未编译或启动 kiro.rs，未连接运行中的服务，也未读取凭据内容。[标签源码](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11)
+  - Cosyee 从 `ZyphrZero/kiro.rs` 的 GitHub Releases 获取安装包。源码没有固定标签，启动时先查 `COSYEE_KIRO_RS`，再查托管安装的 `engine.json.current`。本机安装元数据为 `v0.9.11`，对应二进制存在，当前调查 shell 未发现可用的外部覆盖。运行中进程的实际二进制未证实。证据见 [server/src/kiro/engine.ts:13-25](../../../server/src/kiro/engine.ts#L13)、`server/src/kiro/engine.ts:275-305`、`327-350`、`400-424`、`624-633`。[v0.9.11 发布页](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.11)
+  - 目前共用 `<引擎目录>/service/`。启动参数是 `--config <service/config.json> --credentials <service/credentials.json>`，生成的配置监听 `127.0.0.1`，端口保存到配置里。`kiroChildEnv()` 只剔除 `KIRO_API_KEY`，代理环境变量随子进程继承。证据见 [server/src/kiro/index.ts:64-82](../../../server/src/kiro/index.ts#L64)、[server/src/kiro/proxy.ts:100-117](../../../server/src/kiro/proxy.ts#L100)、`147-155`、`349-371`。
+  - 下文 kiro.rs 行号均对应 **`v0.9.11`，提交 `9e7718383f0c2c5c2cc4649d885f20873dcaa8a2`**。源码通过 GitHub 在内存中读取。执行约束禁止创建文件和目录，因此未落盘到 `<虚拟机目录>/kiro-src/`。本次未编译或启动 kiro.rs，未连接运行中的服务，也未读取凭据内容。[标签源码](https://github.com/ZyphrZero/kiro.rs/tree/v0.9.11)
   
   ### 1. 代理优先级与 DNS
   
@@ -34,7 +34,7 @@
   | 可选的远程输入计数 | 配置 `countTokensApiUrl` 后可把请求内容 POST 到远程计数服务，使用启动时的全局代理快照。失败降级到本地计算。`src/main.rs:204-211`，`src/token.rs:108-145`、`161-197`。 |
   | 可选的飞书通知、Redis | 额度通知共享一个直接用 `reqwest::Client::builder()` 构建的客户端，未注入账号或 kiro.rs 全局代理，仍受 reqwest 自动发现影响。可选 Redis 使用自己的连接管理器，无账号 HTTP 代理。`src/admin/quota_alerts/mod.rs:150-199`、`407-415`，`src/admin/quota_alerts/delivery.rs:70-85`，`src/anthropic/cache_metering.rs:238-249`、`733-755`。 |
   
-  对现有部署还有两个独立缺口。**Cosyee 首次 OIDC 登录在宿主进程完成**，`loginOidc()` 用 `globalThis.fetch` 发三次请求，完成后才把凭据交给 kiro.rs。**Kiro CLI 从 kiro.rs 获取指定凭据的短期令牌，API Key 模式则取该凭据的 Key**。已核实的调用链没有把 CLI 随后的模型或推理请求交给 kiro.rs。CLI 二进制内部的完整出网清单未证实。证据见 [server/src/kiro/login.ts:166-168](/F:/Cosyee-engine/server/src/kiro/login.ts:166)、`314-355`、`385-457`，[server/src/kiro/accessToken.ts:144-174](/F:/Cosyee-engine/server/src/kiro/accessToken.ts:144)、`183-216`，`server/src/delegate/kirocliAcp.ts:380-390`、`421-424`。
+  对现有部署还有两个独立缺口。**Cosyee 首次 OIDC 登录在宿主进程完成**，`loginOidc()` 用 `globalThis.fetch` 发三次请求，完成后才把凭据交给 kiro.rs。**Kiro CLI 从 kiro.rs 获取指定凭据的短期令牌，API Key 模式则取该凭据的 Key**。已核实的调用链没有把 CLI 随后的模型或推理请求交给 kiro.rs。CLI 二进制内部的完整出网清单未证实。证据见 [server/src/kiro/login.ts:166-168](../../../server/src/kiro/login.ts#L166)、`314-355`、`385-457`，[server/src/kiro/accessToken.ts:144-174](../../../server/src/kiro/accessToken.ts#L144)、`183-216`，`server/src/delegate/kirocliAcp.ts:380-390`、`421-424`。
   
   ### 3. 代理失败、重试与换号
   
@@ -42,7 +42,7 @@
   - **超时。** 普通推理在取得响应前的发送超时立即返回 `UpstreamTimeoutError`，Anthropic 接口映射为 504。MCP 的发送超时进入其网络错误重试分支。刷新失败也可能触发重新选号。分组没有可用凭据时，推理返回无可用凭据错误，Anthropic 接口对此映射为 401。余额、模型等命中本地缓存时可以成功返回，所以也不能把这些接口的成功当成网络畅通。证据见 `src/kiro/provider.rs:554-586`、`1038-1040`，`src/kiro/token_manager.rs:2674-2732`，`src/anthropic/handlers.rs:653-677`。
   - **自动轮换是另一条路径。** `proxyAutoRotateEnabled` 默认 `true`，`proxyDirectFallbackEnabled` 默认 `false`。后台巡检可将故障凭据改为代理池里另一个可用出口。没有候选时，只有开启直连回退才写入 `proxyTemporaryDirect`，否则保留原代理。要让单进程里的显式账号代理保持固定，两项都应关闭，并清除已有的临时直连标记。即便如此，第一节和第二节的出网缺口仍存在。证据见 `src/model/config.rs:339-353`、`582-584`，`src/admin/service.rs:4021-4032`、`4066-4075`、`4120-4156`，`src/kiro/token_manager.rs:5893-5922`。[轮换实现](https://github.com/ZyphrZero/kiro.rs/blob/v0.9.11/src/admin/service.rs#L4066-L4156)
   - **客户端 Key 只能绑分组。** Key 数据没有单凭据绑定字段。认证中间件读出 `group`，正常选号和会话粘性都经 `group_matches`。组内有多条时可能换号，只有一条时失败只能重试该条或报错，空组也不会扩展到其他分组。无分组的 Key 可用全池。Admin 强制删组会清空旧 Key 的分组绑定，仍有效的 Key 会扩大访问范围。证据见 `src/admin/client_keys.rs:61-84`、`427-435`，`src/anthropic/middleware.rs:155-166`，`src/kiro/token_manager.rs:1541-1549`、`2190-2204`、`2548-2575`、`2594-2668`，`src/admin/handlers.rs:2204-2235`。
-  - **Cosyee 正常建号是一账号一组。** `postCredential` 写 `groups: [accountId]`，客户端 Key 写 `group: accountId`，再保存 `credentialId`、`keyId` 和 Base URL。重新登录会先在同一组加入新条目，成功后才尽力删除旧条目。替换窗口和删除失败都会破坏「组内恰好一条」的条件。证据见 [server/src/kiro/service-admin.ts:84-115](/F:/Cosyee-engine/server/src/kiro/service-admin.ts:84)、`162-201`、`221-270`。
+  - **Cosyee 正常建号是一账号一组。** `postCredential` 写 `groups: [accountId]`，客户端 Key 写 `group: accountId`，再保存 `credentialId`、`keyId` 和 Base URL。重新登录会先在同一组加入新条目，成功后才尽力删除旧条目。替换窗口和删除失败都会破坏「组内恰好一条」的条件。证据见 [server/src/kiro/service-admin.ts:84-115](../../../server/src/kiro/service-admin.ts#L84)、`162-201`、`221-270`。
   
   ### 4. 在线修改、并发写回与监听
   
@@ -57,15 +57,13 @@
   
   | Cosyee 位置 | 现状 → 影响范围 |
   |---|---|
-  | [server/src/kiro/index.ts:54-95](/F:/Cosyee-engine/server/src/kiro/index.ts:54)、`130-164`、`195-222`；[server/src/kiro/proxy.ts:215-262](/F:/Cosyee-engine/server/src/kiro/proxy.ts:215)、`349-371`、`418-449`、`531-555` | 单实例、单目录、统一改写账号 Base URL → 按 Namespace 管理实例、目录、启停和就绪状态，Admin 调用由账号定位实例。实例 TCP 只绑定各自 Namespace 的回环地址，宿主经虚拟机内套接字与既定桥接访问。 |
-  | [server/src/kiro/login.ts:297-362](/F:/Cosyee-engine/server/src/kiro/login.ts:297)、`385-457` | 先在宿主做 OIDC，再分配账号 → 登录前确定放置位置，三步 OIDC 请求和交互授权浏览器使用同一 Namespace。重登沿用账号当前放置。 |
-  | [server/src/kiro/service-admin.ts:84-121](/F:/Cosyee-engine/server/src/kiro/service-admin.ts:84)、`162-201`、`221-270`、`290-308`、`315-376`；`server/src/accounts/api-config.ts:15-29`、`345-363`；`server/src/server.ts:1493-1508` | 账号映射、换登、删除、额度、模型、Claude Base URL 和启动前唤醒都假定单实例 → 将凭据 ID 和客户端 Key ID 按实例解释，账号入口只指向所属实例。重复登录和组内多条凭据要在开放流量前处理。 |
-  | [server/src/server.ts:476-488](/F:/Cosyee-engine/server/src/server.ts:476)、`1468-1485`；[server/src/kiro/accessToken.ts:144-174](/F:/Cosyee-engine/server/src/kiro/accessToken.ts:144)、`183-216`；`server/src/delegate/kirocliAcp.ts:380-390`、`421-424` | CLI 通过全局 Admin 和单一凭据目录取认证数据 → 按账号定位实例，更换放置时清掉旧缓存和进程，并让 CLI 子进程进入同一 Namespace。只改取令牌的路径无法约束 CLI 自己的连接。 |
-  | `server/src/kiro/tailnet.ts:75-95`；[server/src/http.ts:1319-1343](/F:/Cosyee-engine/server/src/http.ts:1319)、`4823-4831` | Tailnet 转发和管理页面指向单端口 → 如保留这些入口，显式选定实例和授权范围，避免账号请求使用实例级无分组入口。 |
+  | [server/src/kiro/index.ts:54-95](../../../server/src/kiro/index.ts#L54)、`130-164`、`195-222`；[server/src/kiro/proxy.ts:215-262](../../../server/src/kiro/proxy.ts#L215)、`349-371`、`418-449`、`531-555` | 单实例、单目录、统一改写账号 Base URL → 按 Namespace 管理实例、目录、启停和就绪状态，Admin 调用由账号定位实例。实例 TCP 只绑定各自 Namespace 的回环地址，宿主经虚拟机内套接字与既定桥接访问。 |
+  | [server/src/kiro/login.ts:297-362](../../../server/src/kiro/login.ts#L297)、`385-457` | 先在宿主做 OIDC，再分配账号 → 登录前确定放置位置，三步 OIDC 请求和交互授权浏览器使用同一 Namespace。重登沿用账号当前放置。 |
+  | [server/src/kiro/service-admin.ts:84-121](../../../server/src/kiro/service-admin.ts#L84)、`162-201`、`221-270`、`290-308`、`315-376`；`server/src/accounts/api-config.ts:15-29`、`345-363`；`server/src/server.ts:1493-1508` | 账号映射、换登、删除、额度、模型、Claude Base URL 和启动前唤醒都假定单实例 → 将凭据 ID 和客户端 Key ID 按实例解释，账号入口只指向所属实例。重复登录和组内多条凭据要在开放流量前处理。 |
+  | [server/src/server.ts:476-488](../../../server/src/server.ts#L476)、`1468-1485`；[server/src/kiro/accessToken.ts:144-174](../../../server/src/kiro/accessToken.ts#L144)、`183-216`；`server/src/delegate/kirocliAcp.ts:380-390`、`421-424` | CLI 通过全局 Admin 和单一凭据目录取认证数据 → 按账号定位实例，更换放置时清掉旧缓存和进程，并让 CLI 子进程进入同一 Namespace。只改取令牌的路径无法约束 CLI 自己的连接。 |
+  | `server/src/kiro/tailnet.ts:75-95`；[server/src/http.ts:1319-1343](../../../server/src/http.ts#L1319)、`4823-4831` | Tailnet 转发和管理页面指向单端口 → 如保留这些入口，显式选定实例和授权范围，避免账号请求使用实例级无分组入口。 |
   
-  **未证实的部分**是方案二的实机断网效果，包括节点失效但网关仍运行时是否确实阻断、DNS 是否全量进入 TUN、浏览器授权和 Kiro CLI 的完整出网、桥接断开后的错误传播，以及迁移或刷新落盘失败的恢复。现有设计要求 Namespace 只有回环和 TUN、DNS 由网关接管、宿主与虚拟机间不开放 TCP。这些约束配合单写者凭据与单凭据分组，才构成方案二的保证。证据见 [docs/engine-v2/README.md:24-31](/F:/Cosyee-engine/docs/engine-v2/README.md:24) 和 [docs/engine-v2/plan.md:104-106](/F:/Cosyee-engine/docs/engine-v2/plan.md:104)、`273-280`。
-conversation_id: dlg_345a1020fa729922770e8d2d (use delegate_send to continue this conversation)
-fallback: DeepSeek（DeepSeek Harness 需要 Node.js ^24.22.3 || >=26.13.1 以上，本机是 24.19.0） 暂不可用，已改用备选账号类型 Codex
+  **未证实的部分**是方案二的实机断网效果，包括节点失效但网关仍运行时是否确实阻断、DNS 是否全量进入 TUN、浏览器授权和 Kiro CLI 的完整出网、桥接断开后的错误传播，以及迁移或刷新落盘失败的恢复。现有设计要求 Namespace 只有回环和 TUN、DNS 由网关接管、宿主与虚拟机间不开放 TCP。这些约束配合单写者凭据与单凭据分组，才构成方案二的保证。证据见 [docs/engine-v2/README.md:24-31](../README.md#L24) 和 [docs/engine-v2/plan.md:104-106](../plan.md#L104)、`273-280`。
 <usage>input_tokens: 145394
 cache_read_tokens: 2253395
 cache_write_tokens: 0

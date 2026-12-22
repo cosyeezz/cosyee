@@ -4,7 +4,7 @@
 
 - 2026-12-17 第三轮接手并完成验收整改：读完 `round2/G.md`、`round3/common.md`、契约与调研，核对 `web/src/engine/` 全部文件；修复切模型未处理旧思考强度、mirror 契约外未知事件折叠与通知、账号仅按 accountId 匹配的问题，并补齐迟到 usage 归属测试。
 - 本组测试 4 个文件 35 例全部通过（`npx vitest run src/engine --root web`）；`npx tsc -p web/tsconfig.json --noEmit` 无输出；设计规范测试仅有既有的 `web/src/ui/mail/MailPanel.css` `no-custom-component 0 → 20`，本组文件 0 违规。
-- 无头浏览器截图自查完成（系统临时目录内的临时预览入口直接引用仓库源码、随机 `127.0.0.1` 端口、模拟 `fetch`，使用独立 `chrome-headless-shell`，不连接用户服务或 Chrome，不产生可见窗口）：深/浅主题、1280 与 420 宽共 4 张，布局和换行正常。截图在系统临时目录 `C:/Users/dane/AppData/Local/Temp/engine-g-preview/`（未放入工作树）。
+- 无头浏览器截图自查完成（系统临时目录内的临时预览入口直接引用仓库源码、随机 `127.0.0.1` 端口、模拟 `fetch`，使用独立 `chrome-headless-shell`，不连接用户服务或 Chrome，不产生可见窗口）：深/浅主题、1280 与 420 宽共 4 张，布局和换行正常。截图在系统临时目录 `~/AppData/Local/Temp/engine-g-preview/`（未放入工作树）。
 - 剩余：第 2 步接线（本组不接生产入口）。等待主代理补两处契约后，把会话资源覆盖策略和 WebSocket 游标接进页面；见「契约问题清单」。本组目录内无未完成代码项。
 
 ## 入口一览
@@ -139,12 +139,12 @@
 
 ## 验证与未测项
 
-- 本组测试：`npx vitest run src/engine --root web`（工作目录 `F:/Cosyee-engine`）→ 4 文件 35 例通过。
+- 本组测试：`npx vitest run src/engine --root web`（工作目录 `<仓库根>`）→ 4 文件 35 例通过。
   - `client.test.ts`（4）：契约路径/编码/跨机查询与显式 false；策略 PUT、会话 PATCH、能力 POST；结构化错误与非 JSON 网关错误；未知额度和上下文保持 null。
   - `mirror.test.ts`（8）：空游标快照与帧/重复/过期过滤；断线续传与快照覆盖；缺号重订与旧回调失效；换代强制快照；停止后取消失效；契约外未知事件不改状态引用、不通知、只转交并推进游标；共享折叠含出口、回合收尾与迟到用量修正；按 `EngineUsage.turnId` 归原回合且不混入新回合。
   - `EngineControls.test.tsx`（17）：描述符名称/图标与未知资源；不可用项与旧选择保留；账号/模型请求与换模型清掉不支持的强度；受控模型选择保留或清除本地强度；账号三元匹配、失效提示、停用状态；需登录账号显示状态且不可选；EngineSetup 就绪判断按三元组匹配；切账号中止旧请求；未声明能力无入口与停用原因；会话 PATCH/恢复 null/字段反馈；会话头部切模型保留或同次 PATCH 清除强度；HTTP 视图与镜像更新不重拉模型；镜像驱动出口和模型更新。
   - `EngineResourcePanel.test.tsx`（6）：会话工具列举/锁定/分类/可见性/只读警告；已知白名单保留不在页规则；未知会话策略只读且 Skill 单 id 三态；默认 PUT 保留 Skill 与 MCP；拒绝配置保留状态可重试；未声明面板不请求、90 项分页 30。
 - 类型检查：`npx tsc -p web/tsconfig.json --noEmit` 无错误（全量 web）。
-- 设计规范：`npx vitest run src/styles/designSpec.test.ts --root web` 的「相对基线没有新增违规」仍因既有 `web/src/ui/mail/MailPanel.css`（20 处）失败，与 G 组无关；单独解析 `ui.mjs spec lint --root F:/Cosyee-engine` 输出，`web/src/engine/*` 在 `byFile` 和 `issues` 中均为 0。
-- 截图自查：`C:/Users/dane/AppData/Local/Temp/engine-g-preview/{desktop-dark,desktop-light,narrow-dark,narrow-light}.png`（由同目录临时 `preview.mjs`/`preview.tsx` 在内存模拟数据下生成，未修改工作树，未连接真实服务）。
+- 设计规范：`npx vitest run src/styles/designSpec.test.ts --root web` 的「相对基线没有新增违规」仍因既有 `web/src/ui/mail/MailPanel.css`（20 处）失败，与 G 组无关；单独解析 `ui.mjs spec lint --root <仓库根>` 输出，`web/src/engine/*` 在 `byFile` 和 `issues` 中均为 0。
+- 截图自查：`~/AppData/Local/Temp/engine-g-preview/{desktop-dark,desktop-light,narrow-dark,narrow-light}.png`（由同目录临时 `preview.mjs`/`preview.tsx` 在内存模拟数据下生成，未修改工作树，未连接真实服务）。
 - 未测项：未接真实后端/真实 WebSocket/真实账号 CLI，未做真实数据量下的滚动性能与接口延迟测试，未做真实浏览器（非 headless）交互与键盘可达性实测；等第 2 步接线后补端到端回归。

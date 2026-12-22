@@ -2,9 +2,9 @@
 
 ## 2026-12-17
 
-- 工作树 `F:/Cosyee-engine`、分支 `engine-v2` 已建，`npm ci` 完成，`@cosyee/*` 链接指向工作树自身。
+- 工作树 `<仓库根>`、分支 `engine-v2` 已建，`npm ci` 完成，`@cosyee/*` 链接指向工作树自身。
 - 本机条件：Windows 11、WSL 2.7.10、内核 6.18.33.2、无 `.wslconfig`、内存 128 GB、F 盘剩 258 GB、C 盘剩 32 GB（虚拟磁盘放 F 盘）。
-- 其他机器：`dane-mac`（macOS）、`office-win`（Windows）。
+- 其他机器：一台 macOS、一台 Windows。
 - 推送、合并 main、发版前要问用户。
 
 ### 第 0 步
@@ -33,8 +33,8 @@
 
 ### 第 1 步
 
-- 用户 2026-12-17 同意 S3 推荐、放开 Codex 账号 7bb7f23daa 与 dcc40f87c8，要求不再消耗 Claude 额度（implement 用 Codex，verify 用 DeepSeek）。
-- Codex 六个账号与 Antigravity 先后用尽；用户 2026-12-17 把 implement 改为 DeepSeek（f887544b11、6073e6db81），十组与修复并行。各组中断时的进度与剩余工作存于系统临时目录 engine-handoff/round3。
+- 用户 2026-12-17 同意 S3 推荐、放开 Codex 账号 账号1 与 账号2，要求不再消耗 Claude 额度（implement 用 Codex，verify 用 DeepSeek）。
+- Codex 六个账号与 Antigravity 先后用尽；用户 2026-12-17 把 implement 改为 DeepSeek（账号8、账号9），十组与修复并行。各组中断时的进度与剩余工作存于系统临时目录 engine-handoff/round3。
 
 | 组 | 状态 | 验收 |
 |---|---|---|

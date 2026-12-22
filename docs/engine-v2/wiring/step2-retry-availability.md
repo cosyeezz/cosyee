@@ -29,7 +29,7 @@
 
 Windows，Node 24.22.3，Vitest 2.1.9。每次运行独建 cosyee- 临时目录，隔离 HOME、USERPROFILE、应用数据、临时目录、npm 缓存和 COSYEE_HOME，端口 0，禁用联网获取。按测试文件再隔离 SQLite。调度器替身保存真实注册的 `engine.retryPoll` 回调，运行时、StopStore 和文件 SQLite 使用真实实现，账号和驱动用假适配器。
 
-- `npm.cmd --prefix F:/Cosyee-engine/server test -- --config <隔离配置> --no-cache --maxWorkers=1 --minWorkers=1 <指定文件>`。文件为 host 下 mainRuntime、mainRuntime.retryRace、mainRuntime.retrySendFailure、mainRuntime.availability 以及 consumers 下 recovery、recovery.atomic、recovery.availability、retryPoller、resetActions 各自的 .test.ts。原 7 文件 243 项，加入 58 项宿主和 20 项恢复测试后 9 文件 321 项通过。
+- `npm.cmd --prefix server test -- --config <隔离配置> --no-cache --maxWorkers=1 --minWorkers=1 <指定文件>`。文件为 host 下 mainRuntime、mainRuntime.retryRace、mainRuntime.retrySendFailure、mainRuntime.availability 以及 consumers 下 recovery、recovery.atomic、recovery.availability、retryPoller、resetActions 各自的 .test.ts。原 7 文件 243 项，加入 58 项宿主和 20 项恢复测试后 9 文件 321 项通过。
 - 关键用例见 `host/mainRuntime.availability.test.ts:116-291,292-453,454-586,588-677` 和 `consumers/recovery.availability.test.ts:49-136,138-222`。包含文件库重开、到期等号、七类和扩展、冷与在场、关停前后迟到成功与拒绝、释放后定时器、监听、句柄和在途集合归零。
 - 并行阶段未跑 engine 全量、server tsc、生产接线、真实账号、CLI、模型或浏览器。以下数据只描述该夹具，不代表生产时延。
 
@@ -48,7 +48,7 @@ Windows，Node 24.22.3，Vitest 2.1.9。每次运行独建 cosyee- 临时目录�
 
 ### 独立变异核验
 
-在隔离目录经 `npm.cmd --prefix F:/Cosyee-engine/server exec --offline --call "node <临时目录>/tools/mutate.mjs <编号…>"` 调用 Vitest。每次新建上下文，Vite 的 load 插件按绝对路径唯一命中，内存精确替换一个源码片段。每项只选一个用例，要求出现预期业务 AssertionError 和测试行号。收集失败、环境错误、超时和未处理拒绝均不计。去掉插件后用新上下文重跑原用例，逐项比较六文件 SHA256。
+在隔离目录经 `npm.cmd --prefix server exec --offline --call "node <临时目录>/tools/mutate.mjs <编号…>"` 调用 Vitest。每次新建上下文，Vite 的 load 插件按绝对路径唯一命中，内存精确替换一个源码片段。每项只选一个用例，要求出现预期业务 AssertionError 和测试行号。收集失败、环境错误、超时和未处理拒绝均不计。去掉插件后用新上下文重跑原用例，逐项比较六文件 SHA256。
 
 76 个变异各失败一次，76 次无插件复跑全部通过。B06 最初被同值重排掩盖，改选正常冷投递。B19 最初被改期标记拦住，改选 prompt 前取消。下表的源码行与断言行按编号顺序一一对应。H、R、P、E 分别为 mainRuntime、recovery、retryPoller、engineAvailability，HT、RT 为对应的 availability 测试。
 
