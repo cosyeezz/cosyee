@@ -4,14 +4,14 @@ import { createServer, type Socket } from 'node:net';
 import path from 'node:path';
 import type { EngineReply, McpServerSpec, ReplyResult } from '@cosyee/shared';
 import {
-  fault, type DriverInventory, type CosyeeToolCall, type CosyeeToolResult, type DriverContext, type DriverEvent, type DriverMessage, type DriverStart,
+  fault, type DriverInventory, type CosyeeToolCall, type CosyeeToolResult, type DriverContext, type DriverEvent, type DriverMessage, type DriverProcess, type DriverStart,
   type ResolvedResources,
 } from '../../contract.js';
 import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
 import { effectivePolicy, policyAllowed } from './policy.js';
 import { privatePipe, StdioRelay } from './stdio.js';
-import type { Json } from './rpc.js';
+import { bounded, type Json } from './rpc.js';
 
 export function systemText(s: DriverStart) {
   const skills = s.resources.skills.filter(k => k.mode === 'on');
@@ -67,6 +67,8 @@ export class ToolBridge {
   private readonly waiting = new Map<string, Waiting>();
   private readonly service: ReturnType<typeof createCosyeeMcp>;
   private readonly relays: StdioRelay[] = [];
+  private readonly running = new Set<DriverProcess>();
+  private disconnected = false;
   private listed = false;
   private active = 0;
   private turn = new AbortController();
@@ -120,10 +122,29 @@ export class ToolBridge {
     return { tools, mcp };
   }
 
+  // 中继的 close 可能早于子进程确认退出而失败。保留原退出承诺，不能再发一次 stop。
+  get pending() {
+    if (this.running.size) return Promise.all([...this.running].map(p => p.exited));
+  }
+
+  get released() { return this.disconnected && !this.relays.length && !this.running.size; }
+
   async reset() {
     this.listed = false;
-    await Promise.all(this.relays.splice(0).map(r => r.close()));
+    if (this.relays.length) {
+      const results = await bounded(Promise.allSettled(this.relays.splice(0).map(r => r.close())));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+    }
+    const pending = this.pending;
+    if (pending) await bounded(pending);
   }
+
+  private readonly spawnRelay: DriverContext['spawn'] = (...args) => {
+    const proc = this.ctx.spawn(...args);
+    this.running.add(proc);
+    void proc.exited.then(() => this.running.delete(proc), () => {});
+    return proc;
+  };
 
   async listen() {
     if (this.server.listening) return;
@@ -148,7 +169,7 @@ export class ToolBridge {
     const servers: McpServerSpec[] = [];
     for (const m of list) {
       if (m.transport !== 'stdio') { servers.push(m); continue; }
-      const relay = new StdioRelay(this.ctx, dir, this.s, this.engine, m, () => this.policy);
+      const relay = new StdioRelay({ ...this.ctx, spawn: this.spawnRelay }, dir, this.s, this.engine, m, () => this.policy);
       this.relays.push(relay);
       servers.push(await relay.listen(file));
     }
@@ -254,12 +275,20 @@ export class ToolBridge {
 
   cancel() { this.turn.abort(); this.turn = new AbortController(); }
 
-  async close() {
-    this.closed = true;
+  private async disconnect() {
+    if (this.disconnected) return;
     this.cancel();
     this.service.close();
-    await this.reset();
     for (const socket of this.clients) socket.destroy();
-    if (this.server.listening) await new Promise<void>(resolve => this.server.close(() => resolve()));
+    if (this.server.listening) await new Promise<void>((resolve, reject) => {
+      this.server.close(e => e ? reject(e) : resolve());
+    });
+    this.disconnected = true;
+  }
+
+  async close() {
+    this.closed = true;
+    const results = await Promise.allSettled([this.reset(), this.disconnect()]);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
 }
