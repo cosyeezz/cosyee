@@ -119,6 +119,8 @@ export class BackendError extends Error {
 
 /** 宿主发起的按需压缩：会话此时空闲（本轮已中断、交接轮已结束） */
 export interface BackendCompactOptions {
+  parentSessionId?: string;
+  taskId?: string;
   /** 会话原工作目录（dsh resume 必须与原会话一致） */
   cwd: string;
   sessionId: string;
@@ -144,6 +146,7 @@ export interface BackendCompactResult {
 }
 
 export interface DelegateBackend {
+  migrate?(o: import('./migrate/index.js').MigrateOptions): Promise<import('./migrate/index.js').MigrateResult>;
   /**
    * 对空闲会话做一次按需压缩，等到识别出完成再返回（超时 / 失败返回 ok:false，不抛错；取消时可抛）。
    * 未实现 = 该后端不支持宿主压缩，只靠它自己的自动压缩。

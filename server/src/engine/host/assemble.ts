@@ -14,6 +14,7 @@ import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
+import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 
@@ -102,7 +103,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
       const c = claims.get(id);
-      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : undefined;
+      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : legacyDelegate('claude', id);
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
@@ -122,7 +123,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {
       const c = claims.get(id);
-      if (c?.engine !== 'codex' || !c.nativeId) return null;
+      if (!c) {
+        const row = legacyDelegate('codex', id);
+        return row && isSafeId(id) ? { engine: 'codex', ...row } : null;
+      }
+      if (c.engine !== 'codex' || !c.nativeId) return null;
       return { engine: c.engine, accountId: c.accountId, nativeId: c.nativeId, cwd: c.init.cwd, kind: 'chat' };
     },
   }), o));

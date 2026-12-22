@@ -14,7 +14,8 @@ import type { RouteDeps } from '../../delegate/routes.js';
 import type { DriverEvent, DriverSession, DriverStart, EngineAdapter } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
-import { createDelegateBackends, type GenericDelegateBackend } from './delegateBackend.js';
+import { bindLocalDelegates } from './bindLocalDelegates.js';
+import type { GenericDelegateBackend } from './delegateBackend.js';
 
 type Json = Record<string, any>;
 
@@ -61,8 +62,10 @@ interface PromptHook {
 
 async function setupIntegration(opts: {
   hooks?: PromptHook;
-  migrate?: DelegateJobsOptions['migrate'];
+  type?: 'claude' | 'codex' | 'pi';
+  failMigration?: boolean;
 } = {}) {
+  const type = opts.type ?? 'codex';
   const base = fakeAdapter('local', true);
   const starts: DriverStart[] = [];
   const compactCalls: { focus?: string }[] = [];
@@ -70,11 +73,12 @@ async function setupIntegration(opts: {
 
   const adapter: EngineAdapter = {
     ...base.adapter,
-    type: 'codex',
+    type,
+    ...(opts.failMigration && { async migrate() { throw Error('测试不支持迁移'); } }),
     async accounts() {
       return (await base.adapter.accounts()).map((account) => ({
         ...account,
-        ref: { ...account.ref, type: 'codex' },
+        ref: { ...account.ref, type },
       }));
     },
     async createDriver(ctx) {
@@ -110,23 +114,24 @@ async function setupIntegration(opts: {
   };
 
   const registry = createHostTestRegistry([adapter]);
-  const dir = createDelegateBackends(registry);
-  const backend = await dir.get('codex');
+  const table = {} as Record<typeof type, GenericDelegateBackend>;
+  const dir = { dispose: await bindLocalDelegates(registry, table) };
+  const backend = table[type];
   if (!backend) throw new Error('没有找到 codex 通用后端');
   const events: Json[] = [];
   const finished: DelegateNotification[] = [];
 
   const routeDeps: RouteDeps = {
-    backendFor: (id) => (id === 'codex' ? backend : null),
-    accountsForGroup: (group) => (group === 'codex' ? ['a', 'b'] : []),
-    defaultAccountForGroup: (group) => (group === 'codex' ? 'a' : null),
+    backendFor: (id) => (id === type ? backend : null),
+    accountsForGroup: (group) => (group === type ? ['a', 'b'] : []),
+    defaultAccountForGroup: (group) => (group === type ? 'a' : null),
     cachedModels: (_backend, accountId) => backend.cachedModels(accountId),
   };
   const jobs = new DelegateJobs({
     git: noGit,
     limiter: new WorkspaceLimiter(12),
     routeDeps,
-    migrate: opts.migrate ?? (async () => ({ ok: false, reason: '测试迁移失败' })),
+    sessionId: 'caller',
     retryDelaysMs: [0, 0, 0],
     tailThrottleMs: 0,
     persistDebounceMs: 1,
@@ -143,8 +148,8 @@ async function setupIntegration(opts: {
     route: () => ({
       backend,
       accountId: 'a',
-      group: 'codex',
-      route: { backend: 'codex', group: 'codex', model: null, effort: null },
+      group: type,
+      route: { backend: type, group: type, model: null, effort: null },
       defaults: { model: null, effort: null },
     }),
   };
@@ -226,10 +231,25 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     expect(s.starts[1]!.native).toBeTruthy();
   });
 
+  it.each(['claude', 'codex', 'pi'] as const)('%s 额度换号保留会话，重复确认不迁移第二次', async type => {
+    const s = await setupIntegration({ type });
+    s.base.script([{ kind: 'fail', code: 'QUOTA_EXCEEDED' }]);
+    s.base.script([{ kind: 'text', text: '换号完成' }, { kind: 'end' }]);
+    await s.delegate('换号', 'tu-move', { run_in_background: true });
+    await waitUntil(() => s.finished.length === 1);
+    expect(s.finished[0].result).toContain('换号完成');
+    const rows = await s.registry.sessions({ type });
+    expect(rows).toHaveLength(1);
+    const { sessionId, cwd, account } = rows[0];
+    expect(account.accountId).toBe('b');
+    expect(s.starts.at(-1)?.native).toBeTruthy();
+    expect(await s.backend.migrate({ sessionId, cwd, fromAccountId: 'a', toAccountId: 'b' })).toEqual({ ok: true, sessionId });
+  });
+
   it('quota / auth 失败映射后换账号并走迁移失败兜底新开会话', async () => {
     for (const code of ['QUOTA_EXCEEDED', 'AUTH_REQUIRED'] as const) {
       delegateQuota.reset();
-      const s = await setupIntegration({ migrate: async () => ({ ok: false, reason: '测试不支持迁移' }) });
+      const s = await setupIntegration({ failMigration: true });
       s.base.script([{ kind: 'fail', code }]);
       s.base.script([{ kind: 'text', text: '换号后完成' }, { kind: 'end' }]);
       await s.delegate(`失败映射 ${code}`, `tu-${code}`, { run_in_background: true });

@@ -4,6 +4,8 @@
 // 池化后端才需要的可选方法（prewarm / hold / forgetSession / processFor）在通用引擎上没有对应概念，直接省略，
 // 调用方按可选方法处理；onPid 也没有可报告的子进程 PID。
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
   DELEGATE_EFFORTS,
   type CachePoint,
@@ -55,7 +57,16 @@ export interface DelegateBackendDirectory {
   dispose(): void;
 }
 
+type LegacyBinding = { backend: string; sessionId?: string; accountId?: string; cwd: string };
+const adopting = new AsyncLocalStorage<LegacyBinding>();
+export function legacyDelegate(type: string, id: string) {
+  const row = adopting.getStore();
+  if (row?.backend === type && row.sessionId === id) return { kind: 'delegate' as const,
+    accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id };
+}
+
 export interface DelegateBackendsOptions {
+  readId?(taskId: string, caller: string): Promise<LegacyBinding | null>;
   /** 等待同一会话在途 close 完成的上限；默认与 DelegateJobs.prevRunWaitMs 一致。 */
   closeWaitMs?: number;
 }
@@ -768,7 +779,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     private readonly registry: EngineRegistry,
     descriptor: EngineDescriptor,
     accounts: readonly EngineAccountInfo[] = [],
-    options: DelegateBackendsOptions = {},
+    private readonly options: DelegateBackendsOptions = {},
   ) {
     this.descriptor = descriptor;
     this.closeWaitMs = options.closeWaitMs ?? CLOSE_WAIT_MS;
@@ -859,6 +870,43 @@ export class GenericDelegateBackend implements DelegateBackend {
     return cached ? structuredClone(cached) : null;
   }
 
+  private async resume(o: { sessionId: string; accountId?: string; cwd: string; taskId?: string; parentSessionId?: string }) {
+    const load = () => resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
+    try { return await load(); } catch (error) {
+      if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND' || !o.taskId || !o.parentSessionId) throw error;
+      const row = await this.options.readId?.(o.taskId, o.parentSessionId);
+      if (!row || row.backend !== this.id || row.sessionId !== o.sessionId || row.cwd !== o.cwd ||
+          (o.accountId && (row.accountId ?? 'default') !== o.accountId)) throw error;
+      return adopting.run(row, load);
+    }
+  }
+
+  async migrate(o: MigrateOptions): Promise<MigrateResult> {
+    const { sessionId, fromAccountId, toAccountId } = o;
+    if (this.busy.has(sessionId)) return { ok: false, reason: '委派会话正在执行' };
+    this.busy.set(sessionId, fromAccountId);
+    let session: EngineSession | undefined;
+    try {
+      const generation = this.requireAvailable();
+      await this.closing.get(sessionId);
+      this.requireAvailable(generation);
+      const binding = await this.resume(o);
+      const { info } = binding;
+      if (info.cwd !== o.cwd || ![fromAccountId, toAccountId].includes(info.account.accountId)) {
+        return { ok: false, reason: '委派会话绑定已变化' };
+      }
+      session = binding.session;
+      this.requireAvailable(generation);
+      if (info.account.accountId !== toAccountId) await configure(session, { account: { ...info.account, accountId: toAccountId } });
+      return { ok: true, sessionId };
+    } catch (error) {
+      return { ok: false, reason: errorMessageOf(error) };
+    } finally {
+      await session?.close().catch(() => {});
+      this.busy.delete(sessionId);
+    }
+  }
+
   private compactSupport(): { ok: boolean; reason?: string } {
     const cap = this.descriptor.capabilities.find((item) => item.id === 'compact');
     if (cap && !cap.disabledReason) return { ok: true };
@@ -934,10 +982,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       try {
         this.requireAvailable(generation);
-        binding = await resumeSession(this.registry, o.sessionId, {
-          type: this.id,
-          ...(o.accountId ? { accountId: o.accountId } : {}),
-        }, 'delegate');
+        binding = await this.resume(o);
       } catch (error) {
         if (o.signal.aborted || stopped) {
           throw new BackendError('已取消', o.sessionId || undefined, o.accountId || undefined);
@@ -1126,10 +1171,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           }
         }
         this.requireAvailable(generation);
-        const binding = await resumeSession(this.registry, o.sessionId, {
-          type: this.id,
-          ...(o.accountId ? { accountId: o.accountId } : {}),
-        }, 'delegate');
+        const binding = await this.resume({ ...o, sessionId: o.sessionId });
         session = binding.session;
         info = binding.info;
         this.requireAvailable(generation);
