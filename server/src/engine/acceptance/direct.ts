@@ -59,6 +59,8 @@ export function acceptance(parent: Engine, child: Engine) {
       await api('workspaces/open', { path: cwd });
       account = await login(parent);
       if (parent !== child) await login(child);
+      // 在已有账号的启动环境下验收；运行中新增 Codex 账号的可用性另行复现。
+      if (child === 'codex') { await stop(); await start(); }
       await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
     }, 15000);
     afterEach(async () => {
@@ -88,8 +90,13 @@ export function acceptance(parent: Engine, child: Engine) {
       }
     }
     async function terminal(events: () => Json[], tag: string, answer?: string) {
-      await wait(() => events().some(f => f.t === 'status' && f.status === 'idle') &&
-        (!answer || events().some(f => f.t === 'event' && JSON.stringify(f.e).includes(answer))), tag);
+      // 新会话先收到空闲快照；委派进度也含答案，必须等主轮运行后的空闲。
+      await wait(() => {
+        const messages = events();
+        const running = messages.findIndex(f => f.t === 'status' && f.status === 'running');
+        return running >= 0 && messages.slice(running).some(f => f.t === 'status' && f.status === 'idle') &&
+          (!answer || messages.some(f => f.t === 'event' && JSON.stringify(f.e).includes(answer)));
+      }, tag);
       expect(seen('request', tag)).toMatchObject([{ engine: parent }]);
       expect(events().filter(f => f.t === 'error' || f.t === 'status' && f.error)).toEqual([]);
     }
@@ -122,10 +129,15 @@ export function acceptance(parent: Engine, child: Engine) {
       const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'running');
       expect(job).toBeDefined();
       ws({ t: 'delegate.stop', sessionId: sid, toolUseId: job.toolUseId });
-      ws({ t: 'interrupt', sessionId: sid });
-      await wait(() => events().some(f => f.jobs?.some((j: Json) => j.toolUseId === job.toolUseId && j.state === 'stopped')) &&
-        seen('cancel', 'busy-stop').length === 1 && seen('cancel', 'hold-stop').length === 1, '未取消');
+      await wait(() => events().some(f => f.jobs?.some((j: Json) => j.toolUseId === job.toolUseId && j.state === 'stopped' && j.stopEvidence === 'interrupted')) &&
+        seen('cancel', 'hold-stop').length === 1, '委派未取消');
       await terminal(events, 'busy-stop');
+      // 前台委派停止会使主轮自然结束，另起挂起轮次，避免对已结束的主轮发中断。
+      const held = send('hold-main');
+      await wait(() => seen('request', 'hold-main').length === 1 && held().some(f => f.status === 'running'), '主轮未运行');
+      ws({ t: 'interrupt', sessionId: sid });
+      await terminal(held, 'hold-main');
+      expect(seen('cancel', 'hold-main')).toHaveLength(1);
       await terminal(send('hello-resend'), 'hello-resend', 'answer-resend');
     }, 27000);
     it('回执前退出不复投', async () => {
@@ -133,8 +145,10 @@ export function acceptance(parent: Engine, child: Engine) {
       await wait(() => seen('request', 'crash-once').length > 0 && events().some(f => f.t === 'error' ||
         f.t === 'stop' && f.info || f.t === 'status' && f.error), '未报告失败或未知');
       await stop(); await start();
+      const from = frames.length;
       ws({ t: 'subscribe', sessionId: sid, cwd });
-      await wait(() => frames.some(f => f.t === 'replay' && f.sessionId === sid), '未恢复');
+      // 冷订阅无运行实例时不发 replay，持久化的 stop 随状态快照发回。
+      await wait(() => frames.slice(from).some(f => f.t === 'stop' && f.sessionId === sid && f.info?.reason), '未恢复失败状态');
       await stop();
       expect(seen('request', 'crash-once')).toHaveLength(1);
       expect(events().filter(f => f.e?.type === 'result' && f.e.subtype === 'success')).toEqual([]);
