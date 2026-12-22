@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fault } from '../engine/contract.ts';
 import { waitProxyReady } from '../proxy/runtime.ts';
@@ -50,7 +51,7 @@ export async function ensureAsset(disk: string, spec: typeof assets.node, overri
       }
       const hash = createHash('sha256');
       let bytes = 0;
-      await pipeline(response.body, async function* (source) {
+      await pipeline(Readable.fromWeb(response.body, { signal: active }), async function* (source) {
         for await (const chunk of source) {
           bytes += chunk.length;
           if (bytes > spec.size) throw invalid();

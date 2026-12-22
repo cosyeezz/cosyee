@@ -130,7 +130,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
       const path = await ensureAsset(disk, spec, key === 'node' ? options.node : undefined, signal);
       const data = await readFile(path, { signal });
       if (createHash('sha256').update(data).digest('hex') !== spec.sha256) throw failure(`${spec.label} 安装包校验失败`);
-      step('installing', progress + .05, '初始化中');
+      step('installing', key === 'node' ? .8 : .95, '初始化中');
       return data;
     }
     try {
@@ -157,7 +157,8 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
             '导入专用发行版失败，请检查 WSL2 是否可用及磁盘剩余空间后重试', { signal, timeoutMs: 300_000 });
           if (await inspect() === 'missing') throw failure('专用发行版未注册');
         } finally {
-          await rm(image, { force: true });
+          // 取消时 WSL 可能仍在关闭文件；不要让临时文件清理覆盖原始错误。
+          await rm(image, { force: true }).catch(() => {});
         }
       }
       owned = true;
@@ -200,8 +201,8 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
         const state = await inspect();
         const diskBytes = (await stat(join(disk, 'ext4.vhdx')).catch(() => null))?.size;
         return { kind: 'wsl2', state, diskBytes, version: current.version };
-      } catch {
-        return { kind: 'wsl2', state: 'fault', reason: '无法核实专用 WSL2 发行版状态' };
+      } catch (cause) {
+        return { kind: 'wsl2', state: 'fault', reason: cause instanceof EngineFault ? cause.message : '无法核实专用 WSL2 发行版状态' };
       }
     },
     async ensure(o = {}) {

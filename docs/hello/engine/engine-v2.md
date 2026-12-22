@@ -34,10 +34,15 @@ paths:
   - server/src/engine/host/virtualPlacement.ts
   - server/src/vm/runtimeBridge.ts
   - server/src/vm/engineHost.ts
+  - server/src/vm/assets.ts
+  - server/src/vm/image.ts
+  - server/src/vm/vm.ts
   - docs/engine-v2/contract-notes.md
 ---
 
 ## 概要
+
+- WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 secure-pipe.node，Windows 缺管道只警告。
 - `shared/src/engine/contract.ts` 与 `server/src/engine/contract.ts` 是 engine-v2 第一/二/三层契约；第 1 步只增可选字段和方法，不改既有调用形状。`REQUIRED_CAPS` 必须声明，暂不支持可用 `disabledReason` 标注并由接口测试跳过。
 - `ToolPolicy.unattended` 由解析器写入最终策略；工具顺序为 only → unattended 移除 ask/plan（不受 locked 豁免）→ locked → disable/disableCategories；`EffectiveToolPolicy = ToolPolicy`。
 - `ResolvedResources.disabledSkills` 列出最终 off 的 Skill（不含在 skills 中），进入资源 revision；Claude `launch` 把 skills 与 disabledSkills 合并为 `settings.skillOverrides`，普通、压缩、恢复进程共用，测试见 `claude/driver.test.ts`。

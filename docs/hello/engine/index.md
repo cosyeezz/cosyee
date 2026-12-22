@@ -4,7 +4,7 @@
 - Pi、RPC、上下文用量、动态思考强度与 RPC 回读、模型能力快照、扩展、WS 代理、分支与压缩 → pi.md
 - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
 - 前端选引擎、新会话主代理与账号记忆、useEngineData、模型刷新与 caps 入口 → frontend.md
-- engine-v2 契约、disabledSkills、游标、拓扑帧、登录与 forwardLogin、attachBrowser、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
+- engine-v2 契约、disabledSkills、游标、拓扑帧、登录与 forwardLogin、attachBrowser、WSL2 资产与初始化、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
 - Windows 私有命名管道 → private-pipe.md
 - Codex/Pi V2 委派与隔离出口（开发副本） → vm-delegates.md
 - Claude/Codex V2、队列与恢复、引擎 HTTP、功能开关 → local-dual.md
