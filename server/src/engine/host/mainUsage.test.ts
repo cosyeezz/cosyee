@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineUsage } from '@cosyee/shared';
 import { ClaudeSessionCollector } from '../../ledger/collect/claudeSession.js';
 import { Sessions } from '../../sessions.js';
+import { SessionActivityService } from '../../activity.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
 import { fault, type EngineSession } from '../contract.js';
@@ -51,7 +52,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       piAdapter, piLaunch: () => ({ ...cli, dir }) } as unknown as LocalDualOptions));
     const dots = new DotState(new StateStore(join(dir, 'state.json')));
     const sessions = new Sessions(dots);
-    sessions.setFlags({ engineUsage: id => dual.mainUsage(id) });
+    sessions.setFlags({ isDeleted: () => false, pinKind: () => null, engineUsage: id => dual.mainUsage(id) });
     const manager = new Manager({ dual, piV2: true, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     const end = vi.fn(), status = vi.fn();
@@ -65,7 +66,8 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         const resolve = registry.resources.resolve.bind(registry.resources);
         const boot = vi.spyOn(registry.resources, 'resolve').mockImplementationOnce(async r => {
           const pending = resolve(r);
-          const result = await Promise.allSettled([pending, mcp()]);
+          const result = await Promise.allSettled([pending, mcp(), sessions.historyVersioned(sessionId, cwd)]);
+          expect.soft(result[2]).toMatchObject({ status: 'fulfilled', value: { entries: [] } });
           expect.soft(result[1]).toMatchObject({ status: 'fulfilled', value: { status: 200 } });
           return pending;
         });
@@ -83,7 +85,8 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       }
       expect.soft(await manager['fetchContext'](runner)).toMatchObject(engine === 'pi'
         ? { usedTokens: 12, totalTokens: 10000 } : { usedTokens: 120, totalTokens: 400000 });
-      expect.soft(await mcp()).toMatchObject({ status: 200 });
+      expect.soft(await mcp()).toMatchObject({ status: 200, body: expect.any(Array) });
+      expect(await new SessionActivityService({ sessions }).get(sessionId, cwd)).toBeDefined();
       expect.soft((await sessions.usage(sessionId, cwd)).main.total).toMatchObject(engine === 'pi'
         ? { input: 8, output: 4, requests: 1 } : { input: 70, read: 30, output: 20, requests: 1 });
       expect((await sessions.historyVersioned(sessionId, cwd)).entries?.length).toBeGreaterThan(1);
@@ -102,6 +105,10 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         session.stream.publish('usage', { ...usage, scope: 'subagent', toolUseId: 'child', requestId: usage.requestId + ':child' });
         await expect.poll(() => record.mock.calls.length).toBe(2);
         expect(record.mock.calls[1][0]).toMatchObject({ layer: 'native', toolUseId: 'child', session: sessionId });
+        runner.setHoldForRestart(false);
+        runner.send('again', config);
+        await expect.poll(() => end.mock.calls[0]?.[0] ?? status.mock.calls, { timeout: 5000 }).toMatchObject({ ok: true });
+        expect((await sessions.historyVersioned(sessionId, cwd)).entries?.length).toBeGreaterThan(3);
       }
     } finally {
       runner.shutdown();
@@ -119,7 +126,7 @@ it('启动期间排队的首发收到原始故障', async () => {
     init: { sessionId, cwd: tmpdir(), config: {}, hooks: { onStatus() {}, onExit() {} } } as unknown as RunnerInit,
     nativeId: () => undefined, open: async () => { throw error; } });
   runner.start();
-  runner.send('ping', {}, 'first');
+  runner.send('ping', { model: 'test', effort: 'default' }, 'first');
   await runner.whenClosed();
   expect(onSendFailed).toHaveBeenCalledWith('first', error);
 });

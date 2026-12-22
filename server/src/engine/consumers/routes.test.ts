@@ -64,6 +64,14 @@ it('读写默认策略，三类资源有会话时忽略草稿账号和目录', a
   expect((await request(routes.mcp(type) + '?accountId=disabled'))?.status).toBe(409);
 });
 
+it('MCP 清单读取异常返回明确的服务不可用，不泄露驱动内部错误', async () => {
+  const { engine, type, request } = await setup();
+  vi.spyOn(engine, 'mcp').mockRejectedValueOnce(new Error('private'));
+  const reply = await request(routes.mcp(type));
+  expect(reply).toMatchObject({ status: 503, body: { error: { code: 'ENGINE_UNAVAILABLE', message: expect.stringContaining('MCP') } } });
+  expect(JSON.stringify(reply)).not.toContain('private');
+});
+
 it('会话路径解码一次，配置的部分失败原样返回并同步主会话实际账号', async () => {
   const { main, request } = await setup();
   const path = routes.session(main.id);

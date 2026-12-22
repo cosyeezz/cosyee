@@ -183,7 +183,12 @@ export async function engineRoute(
       }
       const sessionId = param('sessionId');
       if (sessionId) checkChat(sessionId, engine.machine);
-      return ok(await engine[op](sessionId ? { sessionId } : { account: account(), cwd: param('cwd') }));
+      const scope = sessionId ? { sessionId } : { account: account(), cwd: param('cwd') };
+      try { return ok(await engine[op](scope)); }
+      catch (error) {
+        if (op !== 'mcp' || error instanceof EngineFault) throw error;
+        throw fault('ENGINE_UNAVAILABLE', '暂时无法读取 MCP 清单，请稍后重试', { cause: error });
+      }
     }
     const match = /^\/api\/engine\/sessions\/([^/]+)(?:\/[^/]+)?$/.exec(path);
     if (!match) return;
