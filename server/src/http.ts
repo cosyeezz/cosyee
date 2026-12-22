@@ -149,6 +149,7 @@ function kiroLoginCall<T>(operation: () => T, fixedError?: string): T {
 }
 
 export interface HttpDeps {
+  engineApi?: Parameters<typeof import('./engine/consumers/routes.js').engineRoute>[0];
   observability?: ObservabilityHost;
   scheduler?: ScheduleService;
   /** 实际监听端口（listen 之后才知道，所以用函数） */
@@ -3260,6 +3261,16 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if ((p === '/api/engines' && q.get('v') === '2') || p.startsWith('/api/engines/') || p.startsWith('/api/engine/sessions/')) {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '引擎管理仅限界面会话');
+      }
+      if (!deps.engineApi) throw new HttpError(404, '未找到');
+      const { engineRoute } = await import('./engine/consumers/routes.js');
+      const reply = await engineRoute(deps.engineApi, method, url, () => readJson(req, BODY_LIMIT, true));
+      if (!reply) throw new HttpError(404, '未找到');
+      return sendJson(res, reply.status, reply.body);
+    }
     if (p.startsWith('/api/observability/')) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '观测仅限界面会话');

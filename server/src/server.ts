@@ -2596,6 +2596,13 @@ async function assembleServer(
   });
   let observability: ObservabilityHost | undefined;
   const handler = createHandler({
+    engineApi: dual ? {
+      get registry() { return dual.local.registry; },
+      ownsChat(id, machine) {
+        const row = dual.local.store.get(id);
+        return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;
+      },
+    } : undefined,
     get observability() { return observability; },
     scheduler: scheduleService,
     sessionActivity,

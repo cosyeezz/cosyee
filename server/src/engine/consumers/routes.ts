@@ -129,7 +129,10 @@ type Result = EngineApiResponses[keyof EngineApiResponses] | Awaited<ReturnType<
 
 /** 鉴权和限长由 HTTP 入口统一做。未命中返回 undefined，不读取请求体。 */
 export async function engineRoute(
-  sessions: MainSessions, method: string, url: URL, readBody?: () => Promise<unknown>,
+  sessions: Pick<MainSessions, 'registry'> & {
+    updated?: MainSessions['updated'];
+    ownsChat?: (id: string, machine: string) => boolean;
+  }, method: string, url: URL, readBody?: () => Promise<unknown>,
 ) {
   const { pathname: path, searchParams: query } = url;
   const { registry } = sessions;
@@ -156,7 +159,9 @@ export async function engineRoute(
       if (!op) return;
       if (method !== 'GET' && !(method === 'PUT' && op === 'policy')) return methodError();
       const engine = await registry.get(type, param('machine'));
-      if (op === 'accounts') return ok(await engine.accounts());
+      if (op === 'accounts') return ok((await engine.accounts()).map(({
+        ref: { machine, type, accountId }, label, group, groupLabel, icon, locked, state, isDefault, plan, loginId,
+      }) => ({ ref: { machine, type, accountId }, label, group, groupLabel, icon, locked, state, isDefault, plan, loginId })));
       if (op === 'policy') {
         if (method === 'PUT') {
           const next = await body();
@@ -183,14 +188,19 @@ export async function engineRoute(
     if (method !== (op === 'invoke' ? 'POST' : 'GET') && !(method === 'PATCH' && op === 'session')) {
       return methodError();
     }
-    const session = await registry.session(id, param('machine'));
+    const machine = param('machine');
+    // registry.session 可能认领旧历史；写操作不能靠认领来证明会话归属。
+    const changes = method === 'PATCH' ? await body() : undefined;
+    if (method !== 'GET' && sessions.ownsChat && !sessions.ownsChat(id, machine ?? registry.machine)) {
+      throw fault('SESSION_NOT_FOUND', '新引擎会话不存在');
+    }
+    const session = await registry.session(id, machine);
     if (op === 'context') return ok(await session.context());
     if (op === 'invoke') return ok(await invoke(session, await body()));
     if (method === 'PATCH') {
-      const changes = await body();
       if (!patch(changes)) invalid();
       const result = await session.configure(changes);
-      sessions.updated(await session.info());
+      sessions.updated?.(await session.info());
       return ok(result);
     }
     const info = await session.info();
