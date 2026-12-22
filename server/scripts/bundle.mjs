@@ -22,10 +22,6 @@ const outOverride = process.env.COSYEE_BUNDLE_OUT?.trim();
 const out = outOverride ? path.resolve(repo, outOverride) : path.join(serverRoot, 'dist', 'cosyee-server');
 const webDist = path.join(repo, 'web', 'dist');
 const securePipe = path.join(serverRoot, 'src/engine/adapters/acp/secure-pipe.node');
-if (process.platform === 'win32' && !fs.existsSync(securePipe)) {
-  console.error('缺少 secure-pipe.node：请先在 MSVC 开发者环境运行 server/scripts/build-acp-pipe.cmd <Node SDK 目录>');
-  process.exit(1);
-}
 
 if (!fs.existsSync(path.join(webDist, 'index.html'))) {
   console.error('缺少 web/dist：先运行 npm run build -w web');
@@ -42,6 +38,7 @@ await build({
   entryPoints: {
     server: path.join(serverRoot, 'src/index.ts'),
     'storage-worker': path.join(serverRoot, 'src/storage/v1/worker.ts'),
+    'observability-worker': path.join(serverRoot, 'src/observability/worker.ts'),
   },
   outdir: out,
   outExtension: { '.js': '.mjs' },
@@ -59,8 +56,10 @@ await build({
 });
 await packageWindowsNative(out);
 await buildHost(path.join(out, 'engine-host'));
-if (process.platform === 'win32') {
-  fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
+if (fs.existsSync(securePipe)) fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
+else if (process.platform === 'win32') {
+  // 只有新引擎用到它，缺了会在创建管道时拒绝，不会退回默认权限；旧行为不受影响，所以不拦打包
+  console.warn('缺少 secure-pipe.node：包里的新引擎无法启动外部 MCP 转接和 Windows Job（先在 MSVC 开发者环境运行 server/scripts/build-acp-pipe.cmd <Node SDK 目录>）');
 }
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));

@@ -72,7 +72,7 @@ export function createPipeline(options:PipelineOptions={}){
   }
   function start(){
     const faults=config.faults
-    const w=new Worker(new URL('./worker.ts',import.meta.url),{workerData:{...config,timing:!!timing,progress:options.progress,
+    const w=new Worker(new URL(import.meta.url.endsWith('.mjs')?'./observability-worker.mjs':'./worker.ts',import.meta.url),{workerData:{...config,timing:!!timing,progress:options.progress,
       faults:{...faults,crashes:(faults?.crashes??0)>totals.restarts?1:0}}})
     worker=w;totals.workers++
     storage={futureRejected:0,...retentionStats()}

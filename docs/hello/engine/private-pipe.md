@@ -22,6 +22,6 @@ StdioRelay 在 Windows 使用 PrivateListener。ACP ToolBridge 尚未接入，�
 server\scripts\build-acp-pipe.cmd "%LOCALAPPDATA%\node-gyp\Cache\24.19.0"
 ~~~
 
-构建产物 secure-pipe.node 仅放在受信应用目录，开发态与 privateListener.ts 同目录，Windows 单文件服务端发布时与 server.mjs 同目录。不要从用户目录动态搜索原生模块。缺组件、版本或体系结构不兼容应拒绝启动依赖该管道的功能。跨平台打 Windows 包须显式准备和校验该组件。
+构建产物 secure-pipe.node 仅放在受信应用目录，开发态与 privateListener.ts 同目录，Windows 单文件服务端发布时与 server.mjs 同目录。不要从用户目录动态搜索原生模块。缺组件、版本或体系结构不兼容应拒绝启动依赖该管道的功能。服务端打包时缺组件只给警告，不影响不用新引擎的旧行为。跨平台打 Windows 包须显式准备和校验该组件。
 
 在隔离守卫中运行 privateListener.test.ts，验证 StdioRelay、首实例冲突和非法名称。生产回退应先禁用依赖管道的入口并排空连接，不恢复旧宽权限监听。
