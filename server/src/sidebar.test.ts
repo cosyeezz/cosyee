@@ -603,7 +603,7 @@ describe('HTTP 接口', () => {
     srv = await startServer({
       port: 0,
       webDist: null,
-      stateFile: path.join(tmp, 'http-state.json'),
+      stateFile: path.join(fs.mkdtempSync(path.join(tmp, 'cosyee-state-')), 'http-state.json'),
       spawner: (c, a) => revealed.push([c, ...a]),
     });
     base = `http://127.0.0.1:${srv.port}`;

@@ -12,6 +12,7 @@ import { HttpError, type StateStore } from './workspaces.js';
 type TrashItem = Pick<DeletedSession, 'id' | 'cwd' | 'title'>;
 type FindOrigin = (id: string, fromCwd: string) => Promise<TrashItem | null>;
 type Locate = (id: string, cwd: string) => Promise<LocatedSession | null>;
+type PurgeGuard = { remove(id: string): void; release(): void };
 
 export class Trash {
   private readonly purging = new Set<string>();
@@ -22,6 +23,7 @@ export class Trash {
     private readonly pins: Pins,
     private readonly now: () => number = Date.now,
     private readonly stops?: StopStore,
+    private readonly preparePurge?: (ids: string[]) => Promise<PurgeGuard>,
   ) {}
 
   isDeleted(id: string): boolean {
@@ -172,9 +174,14 @@ export class Trash {
     };
     ensureIdle();
     for (const sid of ids) this.purging.add(sid);
+    let guard: PurgeGuard | undefined;
     try {
       const paths = [];
       for (const sid of ids) paths.push(await this.purgePaths(sid, locate));
+      ensureIdle();
+      // Protect the entire group before removing the first file. The guard
+      // remains held until sidecars, bindings and in-memory state are gone.
+      if (this.preparePurge) guard = await this.preparePurge([...ids]);
       ensureIdle();
       for (const [i, sid] of ids.entries()) {
         const target = paths[i];
@@ -182,11 +189,16 @@ export class Trash {
           await fs.promises.rm(target.side, { recursive: true, force: true });
           await fs.promises.rm(target.file, { force: true });
         }
+        guard?.remove(sid);
         this.clearPurged(sid);
         onPurged?.(sid);
       }
     } finally {
-      for (const sid of ids) this.purging.delete(sid);
+      try {
+        guard?.release();
+      } finally {
+        for (const sid of ids) this.purging.delete(sid);
+      }
     }
   }
 
