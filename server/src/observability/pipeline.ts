@@ -3,12 +3,16 @@ import { pack } from './transport.ts'
 import { projectObservation } from '../../../shared/src/observability/v1/registry.ts'
 import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 import { priority } from './aggregate.ts'
-import { retentionStats, type Query, type Retention, type StorageOptions } from './persistence.ts'
+import { retentionStats, type Query, type Retention, type RetentionOptions } from './retention.ts'
 
 import type { AnalysisRequest, AnalysisOptions } from './analysis.ts'
 
-export type PipelineOptions=StorageOptions & {
-  analysis?:AnalysisOptions;normalRate?:number;coalesceMs?:number;enabled?:boolean;capacity?:number;maxBytes?:number;batchSize?:number;timeoutMs?:number
+export type WorkerOptions=RetentionOptions & {
+  analysis?:AnalysisOptions
+  faults?:{delayMs?:number;crashes?:number}
+}
+export type PipelineOptions=WorkerOptions & {
+  normalRate?:number;coalesceMs?:number;enabled?:boolean;capacity?:number;maxBytes?:number;batchSize?:number;timeoutMs?:number
   // Isolated diagnostics only; no payloads or business identifiers.
   timing?:{data:Float64Array;size:number;omitted:number}
   adaptiveMemory?:boolean // opt in to larger memory sends when batchSize was explicit
@@ -23,14 +27,14 @@ const empty=():Page=>({series:[],records:[],windows:[],nextCursor:null})
 
 export function createPipeline(options:PipelineOptions={}){
   const capacity=bounded(options.capacity,4096),maxBytes=bounded(options.maxBytes,2*1024**2)
-  const batchSize=bounded(options.batchSize,options.storage==='temporary'?256:128),timeout=bounded(options.timeoutMs,30_000)
+  const batchSize=bounded(options.batchSize,128),timeout=bounded(options.timeoutMs,30_000)
   // Rate-limiting is opt-in. The service batches ordinary samples without filtering them.
   const rate=options.normalRate===undefined ? Infinity : bounded(options.normalRate,4096)
   const burst=Math.max(256,rate)
   let tokens=burst, sampledAt=performance.now()
-  const config:StorageOptions & {analysis?:AnalysisOptions}={analysis:options.analysis,storage:options.storage,seriesLimit:bounded(options.seriesLimit,512),
-    ringBytes:bounded(options.ringBytes??2*1024**2,8*1024**2),diskBytes:bounded(options.diskBytes,512*1024**2),faults:options.faults}
-  const adaptive=config.storage!=='temporary' && batchSize===128 && (options.adaptiveMemory??options.batchSize===undefined)
+  const config:WorkerOptions={analysis:options.analysis,seriesLimit:bounded(options.seriesLimit,512),
+    ringBytes:bounded(options.ringBytes??2*1024**2,8*1024**2),faults:options.faults}
+  const adaptive=batchSize===128 && (options.adaptiveMemory??options.batchSize===undefined)
   const queue=new Array<Entry|undefined>(capacity),sent=new Map<number,Entry[]>()
   let head=0,length=0,pending=0,bytes=0,sequence=0,scheduled=false,recording=false
   let worker:Worker|undefined,timer:NodeJS.Timeout|undefined,retry:NodeJS.Timeout|undefined
@@ -42,13 +46,7 @@ export function createPipeline(options:PipelineOptions={}){
   // Ten scalars per batch: seq, count, send, posted, ack, five Worker marks.
   const waits=new Set<{target:number;done:()=>void}>()
   function stats(){
-    const temporary=config.storage==='temporary'
-    // Input coverage, not detail retention. Unknown commit outcomes are never claimed as definite loss.
-    const persistenceUnconfirmed=temporary?storage.memoryProcessed-storage.committedInputs:0
-    const persistenceHealth=!temporary?'not-configured':state!=='running'||!worker?'unknown':
-      storage.storageFailures?'degraded':storage.storage!=='temporary'?'unknown':
-      persistenceUnconfirmed?'partial':'healthy'
-    return {...totals,...storage,persistenceUnconfirmed,persistenceHealth,state,pending,bytes,inFlight:sent.size,sequence}
+    return {...totals,...storage,state,pending,bytes,inFlight:sent.size,sequence}
   }
   function notify(){
     for(const wait of waits)if(totals.confirmed+totals.lost>=wait.target){waits.delete(wait);wait.done()}
@@ -122,8 +120,7 @@ export function createPipeline(options:PipelineOptions={}){
       try{
         const w=worker??start()
         while(length && sent.size<2){
-          // Memory only: amortize window merging after the first ACK proves readiness.
-          // Keep sparse sends, small custom batches and Storage writes unchanged.
+          // Amortize window merging after the first ACK proves readiness.
           const limit=adaptive && totals.confirmed && length>=256
             ? (length>=512?512:256) : batchSize
           const batch:Entry[]=[]
@@ -134,7 +131,7 @@ export function createPipeline(options:PipelineOptions={}){
           if(options.progress)Atomics.store(options.progress,4,sequence)
           const send=timing?performance.now():0
           const records=batch.map(e=>e.record)
-          const packed=config.storage!=='temporary' && batch.length>=128?pack(records):undefined
+          const packed=batch.length>=128?pack(records):undefined
           if(packed)w.postMessage({op:'batch',seq:sequence,packed},[packed.values.buffer as ArrayBuffer])
           else w.postMessage({op:'batch',seq:sequence,records})
           if(timing){

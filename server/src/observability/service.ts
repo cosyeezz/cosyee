@@ -13,7 +13,6 @@ type Options = AnalysisOptions & {
   resolve:(subject:string)=>Grant|undefined
   buffer?:StorageBuffer
   enabled?:boolean
-  storage?:'memory'|'temporary'
   auto?:boolean
   onNotice?:()=>void
 }
@@ -29,7 +28,7 @@ export function createObservability(options:Options) {
     scheduler.boost('system',Date.now(),'alert')
     // Invalidation only. Fetch the alert itself through the authorized query.
     options.onNotice?.()
-  },coalesceMs:750,storage:options.storage,analysis:{scope,workload:options.workload}})
+  },coalesceMs:750,analysis:{scope,workload:options.workload}})
   let stopped=false, sourceLoss=0, deliveryLoss=0, denied=0
   let local:ReturnType<typeof sampleLocal>|undefined, sampledAt=0
   const sink:MetricsSink={tryRecord(record){

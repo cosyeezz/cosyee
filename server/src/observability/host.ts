@@ -11,7 +11,7 @@ export async function openObservability() {
   const scope = { account: 'local', node: 'local', session: 'local' };
   const principal = { ...scope, subject: randomUUID() };
   const app = createObservability({
-    scope, services: ['Runtime'], storage: 'memory', auto: true,
+    scope, services: ['Runtime'], auto: true,
     resolve: subject => subject === principal.subject ? {
       ...principal, expiresAt: Date.now() + 30_000, revoked: false,
       purposes: ['query', 'expand', 'export', 'diagnose', 'ack', 'mute'],

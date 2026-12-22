@@ -10,17 +10,17 @@
 
 ## 接入与计量
 
-业务只持有 `shared/src/observability/v1` 的 `MetricsSink`，关闭时使用 `noop`。名称、单位、标签和值域见 `registry.ts`。用本地单调时钟计算耗时，用本节点毫秒时间标记 `at`，不跨时钟域相减。只传结构化元数据，不传正文、路径、凭据或自由标签。`tryRecord` 同步返回，成功只表示已接收，业务不能依赖它计费或等待写盘。
+业务只持有 `shared/src/observability/v1` 的 `MetricsSink`，关闭时使用 `noop`。名称、单位、标签和值域见 `registry.ts`。用本地单调时钟计算耗时，用本节点毫秒时间标记 `at`，不跨时钟域相减。只传结构化元数据，不传正文、路径、凭据或自由标签。`tryRecord` 同步返回，成功只表示已接收，业务不能依赖它计费。
 
-`storageSource` 对每个业务指标缓冲只设一个消费者，订阅后每次 `drain` 最多拉取 128 条。时间是拉取时间，来源丢弃包括无效输入；投递失败另计。事务和写入可能重叠，不能相加或当作 SQL 耗时。不要订阅观测库自身的缓冲。
+`storageSource` 对每个业务指标缓冲只设一个消费者，订阅后每次 `drain` 最多拉取 128 条。时间是拉取时间，来源丢弃包括无效输入；投递失败另计。事务和写入可能重叠，不能相加或当作 SQL 耗时。
 
 ## 过载与故障
 
 - 默认队列上限 4096 条、2 MiB，异常及注册毫秒值至少 500 的记录可使用预留容量。普通记录冷启动可能拒收。最多两批在途，收到确认才释放额度。内存默认每批 128 条，首次确认后积压时可扩到 256 或 512 条。直方图合并同边界桶后估算分位，不能平均分位数。
-- `overflow` 分为容量、预留和字节拒收；`filtered` 是入队前限速。`confirmed` 是管道确认，不是落盘凭证；省略明细不等于丢失聚合。工作线程连续失败最多重启三次，然后熔断。
-- 临时持久化不是宿主默认路径。它要求工作线程中的专用守卫，无法打开时退回内存。只写本批窗口增量，超预算拆分后重读重叠窗口，提交不明不重放。`committedInputs` 计已提交输入，`committedDetails` 计详情行；`persistenceUnconfirmed` 包括压力跳写，不等于确定丢失。重启不恢复旧库。
+- `overflow` 分为容量、预留和字节拒收；`filtered` 是入队前限速。`confirmed` 表示工作线程已确认；省略明细不等于丢失聚合。工作线程连续失败最多重启三次，然后熔断。
+- 明细只保留在内存环形缓冲中，默认上限 2 MiB，五分钟过期。实时序列最多 512 个，10 秒、1 分钟、1 小时和 1 天四级窗口合计最多 8192 个。工作线程重启后重新累计。
 - 性能未达标，长稳未测。
 
 ## 测试
 
-在各包目录使用 Vitest，例如服务端运行 `vitest run src/observability/health.test.ts`，网页端运行 `vitest run src/ui/toolbox/ServiceTools.test.tsx`。`storage.test.ts` 使用独立临时目录和真实存储，`temporary.test.ts` 要求上述受保护的临时持久化环境；内存回退不能视为落盘通过。
+在各包目录使用 Vitest，例如服务端运行 `vitest run src/observability/health.test.ts`，网页端运行 `vitest run src/ui/toolbox/ServiceTools.test.tsx`。`storage.test.ts` 需在存储守卫下运行，使用独立目录验证业务存储指标的双订阅。

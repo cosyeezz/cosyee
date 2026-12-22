@@ -1,12 +1,12 @@
 import { it } from 'vitest'
-import type { Observation } from '../../../shared/src/observability/v1/index.ts'
+import type { Observation, TraceEnvelope } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
 import { createPipeline } from './pipeline.ts'
 import { metric, scenario } from './pipeline.fixture.ts'
 import { accumulate, merge, summarize } from './aggregate.ts'
-import { pressure, tiers } from './persistence.ts'
+import { tiers } from './retention.ts'
 
-it('聚合与压力', () => {
+it('聚合与时间分级', () => {
   const group = (list:number[]) => list.reduce<ReturnType<typeof accumulate>|undefined>((a, v) => accumulate(a, metric(v)), undefined)!
   const combined = merge(group([1, 2, 3]), group([100]))
   assert.deepEqual(combined, group([1, 2, 3, 100]))
@@ -14,7 +14,6 @@ it('聚合与压力', () => {
   assert.equal(summarize(combined).p95, 100)
   assert.equal(summarize(combined).p50, 2)
   assert.throws(() => merge(combined, {...combined, bounds:[1]}))
-  assert.deepEqual([79,80,95,100].map(n => pressure(n,100)), ['normal','compact','stop-normal','memory'])
   assert.equal(tiers.length, 4)
 })
 
@@ -98,13 +97,6 @@ it('管道准入和窗口', async () => {
     assert.equal(p.stats().state,'open')
     assert(!p.tryRecord(metric(5)))
   })
-  for(const fault of ['write','full','bad']) await scenario({faults:{[fault]:true}},async p=>{
-    assert(p.tryRecord(metric(5)))
-    const page=await p.snapshot()
-    assert.equal(page.stats.storage,'memory')
-    assert.equal(page.stats.storageFailures,1)
-    assert.equal(page.series[0].count,1)
-  })
   let active!:ReturnType<typeof createPipeline>
   const batches:{records:readonly Observation[];seq:number}[]=[]
   await scenario({onBatch(records,seq){
@@ -166,6 +158,178 @@ it('管道准入和窗口', async () => {
     assert.equal(minute[0].p95,9)
   })
 }, 30000)
+
+// 同一批及其重放必须落到相同的十秒窗口。
+const spanTime = Date.now()
+function largeSpan(i:number):Observation{
+  const keys='machine instance session operation turn request task message trace span parentSpan worker chunk version reference generation'.split(' ')
+  const ids=Object.fromEntries(keys.map(k=>[k+'Id',(k+i).padEnd(128,'x')]))
+  const {traceId,spanId,parentSpanId}=ids
+  const context={traceId,spanId,parentSpanId,clockDomain:traceId,sequence:Number.MAX_SAFE_INTEGER,attempt:Number.MAX_SAFE_INTEGER,
+    links:Array.from({length:8},()=>({traceId,spanId}))}
+  const labels={platform:['desktop','mobile','web'][i%3],visibility:['visible','hidden'][Math.floor(i/3)%2],
+    playback:['replay','live'][Math.floor(i/6)%2],approval:['waiting','none'][Math.floor(i/12)%2],precision:['estimated','derived','measured'][Math.floor(i/24)%3]}
+  return {kind:'span',name:['delegate.execute','context.compress','runtime.process','session.create'][Math.floor(i/72)],at:spanTime,ids,context,labels,status:'ok',durationMs:501}
+}
+
+it.each([256,128,117])('大记录分批和分页 %i', async count => {
+  // 两轮完整明细超过默认缓冲，分页测试显式使用允许的上限。
+  await scenario({batchSize:count,ringBytes:8*1024**2},async p=>{
+    for(let pass=1;pass<=2;pass++){
+      for(let i=0;i<count;i++)assert(p.tryRecord(largeSpan(i)))
+      await p.flush()
+      const s=p.stats()
+      assert.equal(s.priorityConfirmed,pass*count)
+      assert.equal(s.memoryProcessed,s.confirmed)
+      assert.equal(s.evicted,0)
+      for(const view of ['windows','records'] as const){
+        const seen=new Set()
+        const total=count*(view==='windows'?4:pass)
+        for(let cursor=0;cursor<total;cursor+=50){
+          const page=await p.snapshot({view,cursor,limit:50})
+          assert.equal(page[view].length,Math.min(50,total-cursor))
+          assert.equal(page.nextCursor,cursor+50<total?cursor+50:null)
+          if(view==='windows'){
+            for(const row of page.windows){assert.equal(row.count,pass);assert.equal(row.sum,501*pass)}
+          }else for(const row of page.records){
+            seen.add(row.ids!.spanId)
+            assert.equal((row.context as TraceEnvelope).links?.length,8)
+          }
+        }
+        if(view==='records')assert.equal(seen.size,count)
+      }
+    }
+  })
+})
+
+it('重叠窗口', async () => {
+  await scenario({},async p=>{
+    const labels=largeSpan(0).labels
+    for(let i=0;i<256;i++)assert(p.tryRecord({...largeSpan(i),labels,name:'session.create'}))
+    const page=await p.snapshot({view:'windows'})
+    assert.equal(page.stats.memoryProcessed,256)
+    assert.equal(page.windows.length,4)
+    for(const row of page.windows){assert.equal(row.count,256);assert.equal(row.sum,501*256)}
+  })
+})
+
+it('重复序列合并后继续采集', async () => {
+  await scenario({},async p=>{
+    for(let i=0;i<256;i++)assert(p.tryRecord(largeSpan(i%128)))
+    const page=await p.snapshot()
+    assert.equal(page.stats.confirmed,256)
+    assert.equal(page.series.length,50)
+    assert(page.series.every(row=>row.count===2))
+    assert(p.tryRecord(largeSpan(0)))
+    await p.flush()
+    assert.equal(p.stats().memoryProcessed,257)
+  })
+})
+
+it('两次重启', async () => {
+  await scenario({faults:{crashes:2}},async p=>{
+    for(let i=1;i<=3;i++){
+      assert(p.tryRecord(largeSpan(i)));await p.flush()
+      assert.equal(p.stats().priorityLost,Math.min(i,2))
+    }
+    assert.equal(p.stats().restarts,2)
+    assert.equal(p.stats().priorityConfirmed,1)
+    assert.equal(p.stats().memoryProcessed,1)
+    assert.equal((await p.snapshot({view:'records'})).records.length,1)
+  })
+})
+
+it('事件与指标', async () => {
+  await scenario({},async p=>{
+    const at=Date.now()
+    const event:Observation={kind:'event',name:'runtime.start',at,status:'started'}
+    assert(p.tryRecord(event))
+    for(const value of [1,100]){assert(p.tryRecord(metric(value,{at})));await p.flush()}
+    const page=await p.snapshot({view:'windows',windowMs:10000})
+    assert.equal(page.windows[0].count,2)
+    assert.equal(page.windows[0].sum,101)
+    assert.deepEqual((await p.snapshot({view:'records',name:event.name})).records,[event])
+    const records=(await p.snapshot({view:'records'})).records
+    assert.deepEqual(records.map(r=>r.kind),['event','metric','metric'])
+    assert.deepEqual(records.slice(1).map(r=>r.value),[1,100])
+    const span:Observation={kind:'span',name:'tool.execute',at,durationMs:501,ids:{traceId:'t0',spanId:'s1'}}
+    assert(p.tryRecord(span))
+    const spans=(await p.snapshot({view:'records',name:span.name})).records
+    assert.deepEqual(spans.map(r=>r.ids),[span.ids])
+  })
+})
+
+it('普通和优先指标批增量', async () => {
+  await scenario({batchSize:128},async p=>{
+    for(const value of [2,3]){
+      assert(p.tryRecord(metric(value)));assert(p.tryRecord(metric(501)))
+      await p.flush()
+    }
+    const page=await p.snapshot({view:'windows'})
+    assert.equal(page.stats.memoryProcessed,4)
+    assert.equal(page.windows.length,4)
+    for(const row of page.windows){assert.equal(row.count,4);assert.equal(row.sum,1007)}
+  })
+})
+
+it('跨批增量', async () => {
+  await scenario({batchSize:2},async p=>{
+    for(const value of [2,3,5]){assert(p.tryRecord(metric(value)));await p.flush()}
+    const page=await p.snapshot({view:'windows'})
+    assert.equal(page.stats.memoryProcessed,3)
+    assert.equal(page.windows.length,4)
+    for(const w of page.windows){assert.equal(w.count,3);assert.equal(w.sum,10)}
+  })
+})
+
+it('崩溃后恢复', async () => {
+  await scenario({capacity:4,batchSize:1,timeoutMs:10_000,faults:{crashes:1}},async p=>{
+    assert(p.tryRecord(metric(50)))
+    await p.flush()
+    const crash=p.stats()
+    assert.equal(crash.restarts,1)
+    assert.equal(crash.lost,1)
+    const fresh:Observation={status:'ok',kind:'event',name:'runtime.heartbeat',at:Date.now()}
+    assert(p.tryRecord(fresh))
+    const {records,stats}=await p.snapshot({view:'records',limit:1})
+    assert.equal(stats.workers,2)
+    assert.equal(stats.restarts,1)
+    assert.equal(stats.dropped,1)
+    assert.equal(stats.confirmed,1)
+    assert.equal(stats.memoryProcessed,1)
+    assert.deepEqual(records,[fresh])
+  })
+})
+
+it('离线采集', async () => {
+  await scenario({capacity:64},async local=>{
+    for(const samples of [1,2]){
+      if(samples===2)assert(local.tryRecord({kind:'event',name:'network.reconnect',status:'timeout',at:Date.now()}))
+      assert(local.tryRecord(metric(50)))
+      const {series,stats}=await local.snapshot({name:'experience.gap'})
+      assert.equal(stats.restarts,0)
+      assert.equal(stats.dropped,0)
+      assert.equal(stats.futureRejected,0)
+      assert.equal(stats.pending,0)
+      assert.equal(stats.confirmed,stats.accepted)
+      assert.equal(stats.memoryProcessed,stats.accepted)
+      assert.equal(series[0]?.count,samples)
+    }
+  })
+})
+
+it('优先明细保留', async () => {
+  await scenario({},async p=>{
+    const slow=largeSpan(0), failed={...largeSpan(1),durationMs:1,status:'failed'}
+    assert(p.tryRecord(slow))
+    assert(p.tryRecord(failed))
+    const {records,stats}=await p.snapshot({view:'records'})
+    assert.equal(stats.priorityConfirmed,2)
+    assert.equal(stats.priorityRejected+stats.priorityLost,0)
+    assert.deepEqual(records.map(r=>[r.ids,r.status,r.durationMs]),[slow,failed].map(r=>[r.ids,r.status,r.durationMs]))
+    assert((await p.snapshot({view:'windows'})).windows.length>0)
+  })
+})
 
 it('采集确认', async () => {
   await scenario({}, async p => {

@@ -1,18 +1,18 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { Retention } from './persistence.ts'
-import type { StorageOptions, Query } from './persistence.ts'
+import { Retention, type Query } from './retention.ts'
+import type { WorkerOptions } from './pipeline.ts'
 import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 
 const port=parentPort!
 import { createAnalysis } from './analysis.ts'
 import { InvalidRequest } from './query.ts'
-import type { AnalysisOptions, AnalysisRequest } from './analysis.ts'
-const options:StorageOptions & {analysis?:AnalysisOptions}=workerData
+import type { AnalysisRequest } from './analysis.ts'
+const options:WorkerOptions=workerData
 const analysis=options.analysis && createAnalysis(options.analysis)
 const store=new Retention(options)
 import { unpack, type Packed } from './transport.ts'
-let last=0, chain=store.open()
+let last=0, chain=Promise.resolve()
 const progress:Int32Array|undefined=workerData.progress
 type Request={op:'batch';seq:number;records:Observation[]}|{op:'batch';seq:number;packed:Packed}|{op:'query';query:Query & {analysis?:AnalysisRequest}}|{op:'close'}
 // The chain serializes handlers and postMessage clones before the next one runs.
@@ -21,7 +21,7 @@ async function handle(message:Request,received?:number){
   const timing=received!==undefined?marks:undefined
   if(timing){timing[0]=received!;timing[1]=performance.now()}
   if(message.op==='close'){
-    await store.close();port.close();return
+    port.close();return
   }
   if(message.op==='query'){
     if(message.query.analysis){
@@ -32,7 +32,7 @@ async function handle(message:Request,received?:number){
       } catch(error) { port.postMessage({page:error instanceof InvalidRequest?{invalid:true}:{denied:true},stats:{...store.stats,futureRejected:analysis?.futureRejected??0}}) }
       return
     }
-    const page=await store.snapshot(message.query)
+    const page=store.snapshot(message.query)
     port.postMessage({page,stats:{...store.stats,futureRejected:analysis?.futureRejected??0}});return
   }
   if(message.seq>last){
@@ -43,7 +43,7 @@ async function handle(message:Request,received?:number){
     analysis?.collect(records)
     if(progress)Atomics.store(progress,2,message.seq)
     if(timing)timing[3]=performance.now()
-    await store.append(records)
+    store.append(records)
     if(timing)timing[4]=performance.now()
     last=message.seq
     if(progress)Atomics.store(progress,3,message.seq)
@@ -56,7 +56,7 @@ port.on('message',(message:Request)=>{
   if(message.op==='batch' && options.faults?.crashes)throw Error('injected worker crash')
   if(progress && message.op==='batch')Atomics.store(progress,0,message.seq)
   const received=marks && message.op==='batch'?performance.now():undefined
-  chain=chain.then(()=>handle(message,received)).catch(async()=>{
-    try{await store.close()}finally{port.postMessage({failed:true});port.close()}
+  chain=chain.then(()=>handle(message,received)).catch(()=>{
+    port.postMessage({failed:true});port.close()
   })
 })
