@@ -26,6 +26,7 @@ import {
   type SendResult,
   type SubagentAvailability,
 } from '@cosyee/shared';
+import { scheduler } from '../../scheduler/index.js';
 import type { Json } from '../../transcript.js';
 import {
   BackendError,
@@ -689,6 +690,56 @@ const COMPACT_TIMEOUT_MS = 5 * 60_000;
 /** 与 DelegateJobs.prevRunWaitMs 默认值一致（server/src/delegate/jobs.ts:1079）。 */
 export const CLOSE_WAIT_MS = 30_000;
 
+function runWatchdog(type: string, session: EngineSession, sid: string, expire: (reason: string) => void) {
+  const id = `delegate.engine.watchdog:${randomUUID()}`;
+  const tools = new Set<string>();
+  const pi = type === 'pi';
+  let progress = false;
+  let paused = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clear = () => clearTimeout(timer);
+  function arm() {
+    clear();
+    const tool = tools.size > 0;
+    const ms = tool ? 30 * 60_000 : pi ? 15 * 60_000 : progress ? 600_000 : 120_000;
+    timer = setTimeout(() => {
+      // 发送尚未返回时，runTurn 还没有订阅事件。
+      const state = session.state();
+      if (state.compaction?.phase === 'running' || state.requests.some(r => !r.stale)) return arm();
+      const desc = tool ? '有工具调用一直没结束，30 分钟内' : progress ? '10 分钟内' : '120s 内';
+      expire(pi && !tool ? 'Pi 超过 15 分钟没有输出，已停止'
+        : `委派任务无响应（${desc}没有任何输出），可以用 conversation_id 重试`);
+    }, ms);
+    timer.unref?.();
+  }
+  scheduler.observe({ id, owner: `session:${sid}`, title: '引擎委派运行看门狗', group: 'delegate',
+    note: '首包、输出与工具停滞超时，停服排空时继续生效' });
+  arm();
+  return {
+    update(u: Json) {
+      if (u.sessionUpdate === 'compact_boundary') return;
+      progress = true;
+      if (u.sessionUpdate === 'tool_call') tools.add(u.toolCallId);
+      if (u.sessionUpdate === 'tool_call_update') tools.delete(u.toolCallId);
+    },
+    event(e: EngineEvent) {
+      if (e.kind === 'turn.end') return clear();
+      if (e.kind === 'request' || e.kind === 'request.closed' || e.kind === 'compaction' || e.kind === 'snapshot') {
+        const state = session.state();
+        paused = state.compaction?.phase === 'running' || state.requests.some(r => !r.stale);
+        if (paused) return clear();
+        return arm();
+      }
+      if (e.kind === 'message') {
+        const msg = e.data as Json;
+        if (msg?.type === 'tool_progress' && msg.tool_use_id) { tools.add(msg.tool_use_id); progress = true; }
+      }
+      if (!paused && (progress || pi)) arm();
+    },
+    dispose() { clear(); scheduler.unobserve(id); },
+  };
+}
+
 export class GenericDelegateBackend implements DelegateBackend {
   private generation = 0;
   private descriptor: EngineDescriptor;
@@ -1046,7 +1097,10 @@ export class GenericDelegateBackend implements DelegateBackend {
         this.id, { sessionId: o.sessionId, accountId: this.busy.get(o.sessionId) ?? o.accountId });
     }
     let stopped = false;
-    const onAbort = () => { stopped = true; };
+    const ac = new AbortController();
+    let timeout: BackendError | undefined;
+    let watchdog: ReturnType<typeof runWatchdog> | undefined;
+    const onAbort = () => { stopped = true; watchdog?.dispose(); ac.abort(); };
     o.signal.addEventListener('abort', onAbort, { once: true });
     let session: EngineSession | undefined;
     let info: EngineSessionInfo | undefined;
@@ -1115,6 +1169,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       const translator = new DelegateEventTranslator(model);
       let contextWindow: number | null = null;
       const emitUpdate = (update: Json) => {
+        watchdog?.update(update);
         if (!stopped) o.onUpdate?.(update);
       };
       const handleEvent = (event: EngineEvent) => {
@@ -1167,21 +1222,32 @@ export class GenericDelegateBackend implements DelegateBackend {
       };
 
       this.requireAvailable(generation);
+      if (stopped) throw new BackendError('已取消', sid, aid);
       this.active.set(sid, session);
-      const turnPromise = (async (): Promise<BackendResult> => {
+      const expired = new Promise<never>((_, reject) => {
+        watchdog = runWatchdog(this.id, session!, sid, reason => {
+          timeout = new BackendError(reason, sid, aid);
+          stopped = true;
+          reject(timeout);
+          ac.abort();
+        });
+      });
+      // send 或中断自身也可能挂起，不能让它们阻塞任务层收到超时。
+      const turnPromise = Promise.race([expired, (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
           messageId: randomUUID(),
           content: [{ type: 'text', text: o.prompt }],
           mode: 'queue',
         }, {
-          signal: o.signal,
-          onStopEvidence: o.onStopEvidence,
+          signal: ac.signal,
+          onStopEvidence: o.onStopEvidence && (evidence => { if (!timeout) o.onStopEvidence?.(evidence); }),
           onEvent: (event) => {
             if (!stopped) handleEvent(event);
+            if (!stopped) watchdog?.event(event);
           },
         });
         return this.turnResult(o, turn, translator, sid, aid, () => stopped);
-      })();
+      })()]);
       this.activeRuns.set(sid, turnPromise);
       let result: BackendResult;
       try {
@@ -1198,13 +1264,18 @@ export class GenericDelegateBackend implements DelegateBackend {
       if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
       throw toBackendError(error, this.id, { sessionId: sid, accountId: aid });
     } finally {
+      watchdog?.dispose();
       o.signal.removeEventListener('abort', onAbort);
       if (activeId) {
         if (session && this.active.get(activeId) === session) this.active.delete(activeId);
         this.activeRuns.delete(activeId);
       }
       try {
-        if (session) await session.close().catch(() => {});
+        if (session) {
+          const closing = session.close().catch(() => {});
+          if (timeout && activeId) this.trackClosing(activeId, closing);
+          else await closing;
+        }
       } finally {
         const busyId = activeId ?? o.sessionId;
         if (busyId) this.busy.delete(busyId);

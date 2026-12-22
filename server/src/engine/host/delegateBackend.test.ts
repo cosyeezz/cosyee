@@ -719,6 +719,48 @@ describe('D6 故障码', () => {
   });
 });
 
+describe('委派停滞看门狗', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  it.each(['首包', '输出', '工具', '取消', '正常结束', '审批', '压缩'])('%s', async mode => {
+    const { f, backend } = await setupBackend();
+    vi.useFakeTimers();
+    const ac = new AbortController();
+    let sid = '';
+    f.script([{ kind: 'gate', id: 'wait' }, { kind: 'end' }]);
+    const result = backend.run({ cwd: f.cwd, prompt: '执行', signal: ac.signal,
+      onSession(id) { sid = id; } }).catch(e => e);
+    await vi.advanceTimersByTimeAsync(0);
+    const session = await f.registry.session(sid) as unknown as { emit(kind: string, data: unknown): void; live: boolean };
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(119_999);
+    if (mode === '正常结束') {
+      await f.release('wait');
+      expect(await result).toMatchObject({ stopReason: 'end_turn' });
+    } else if (mode === '审批' || mode === '压缩' || mode === '取消') {
+      if (mode === '审批') session.emit('request', { kind: 'plan', requestId: 'p', plan: 'ok', at: Date.now() });
+      if (mode === '压缩') session.emit('compaction', { phase: 'running' });
+      if (mode !== '取消') await vi.advanceTimersByTimeAsync(31 * 60_000);
+      expect(session.live).toBe(true);
+      ac.abort();
+      expect(await result).toMatchObject({ message: '已取消' });
+    } else {
+      if (mode !== '首包') {
+        const block = mode === '工具' ? { type: 'tool_use', id: 't', name: 'Read' } : { type: 'text', text: '开始' };
+        session.emit('message', { type: 'assistant', message: { content: [block] } });
+        await vi.advanceTimersByTimeAsync((mode === '工具' ? 30 : 10) * 60_000 - 1);
+      }
+      expect(session.live).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      const error = await result;
+      expect(error).toMatchObject({ sessionId: sid, accountId: 'first' });
+      expect(error.message).toContain(mode === '工具' ? '30 分钟内' : mode === '输出' ? '10 分钟内' : '120s 内');
+      expect(classifyFailure({ backend: 'codex', message: error.message, now: Date.now() }).kind).toBe('transient');
+    }
+    expect(session.live).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe('D7 abort 与 stop', () => {
   it('abort 期间拒绝为已取消、不再迟到回调、会话可续接', async () => {
     const { f, backend } = await setupBackend();
