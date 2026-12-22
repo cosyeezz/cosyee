@@ -7,8 +7,11 @@ import { cleanEnv } from '../claude/bin.js';
 /** 不能带进 codex 子进程的 Cosyee 内部变量（含 token / 本机服务地址）；前缀匹配，忽略大小写 */
 const COSYEE_SENSITIVE = /^COSYEE_(?:AGENT_TOKEN|API_URL|HOST|PORT|WEB_PORT|HOME|ACCOUNTS_DIR|[A-Z_]*ACCOUNTS_DIR|DEFS|TERM_[A-Z_]*|TERMINAL_CWD|KIRO_RS|SNIPPET|PICKER_PS)$|^COSYEE_[A-Z_]*(?:TOKEN|SECRET|KEY|PASSWORD)$/i;
 
-/** 添加的账号必须从环境里抹掉的认证 / 路由变量：外部环境里的它们会盖过账号自己的登录态 */
-const ACCOUNT_STRIPPED = ['CODEX_HOME', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'] as const;
+/**
+ * 添加的账号必须从环境里抹掉的变量：认证 / 路由变量会盖过账号自己的登录态；
+ * PI_CODING_AGENT_DIR 指向 Pi 的账号目录，Codex 用不到，不让它看到别的引擎的凭据位置。
+ */
+const ACCOUNT_STRIPPED = ['CODEX_HOME', 'CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'PI_CODING_AGENT_DIR'] as const;
 
 function deleteEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): void {
   const upper = name.toUpperCase();
@@ -21,7 +24,7 @@ function deleteEnvIgnoreCase(env: NodeJS.ProcessEnv, name: string): void {
  * 运行 / 探测 / 登录 codex 用的环境变量：
  * - 先 cleanEnv（去 CLAUDE_CODE_* / CLAUDECODE），再清 Cosyee 内部变量（token、本机服务地址等）。
  * - dir 为 null（宿主环境，只用于版本探测这类与账号无关的调用）：其余保持宿主环境（含宿主自己的 CODEX_HOME / OPENAI_* ）。
- * - dir 非空（任一委派账号，含默认账号）：删除 CODEX_HOME / CODEX_API_KEY / OPENAI_API_KEY / OPENAI_BASE_URL（忽略大小写），
+ * - dir 非空（任一委派账号，含默认账号）：删除 ACCOUNT_STRIPPED 里的变量（忽略大小写），
  *   并设 CODEX_HOME=<dir 的绝对路径>，不让宿主的密钥泄漏给别的账号。
  */
 export function codexAccountEnv(dir: string | null, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
