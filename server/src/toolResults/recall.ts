@@ -93,6 +93,7 @@ export async function recall(deps: RecallDeps, call: CosyeeToolCall, signal?: Ab
 }
 
 async function answer(deps: RecallDeps, call: CosyeeToolCall, signal?: AbortSignal): Promise<CosyeeToolResult> {
+  if (signal?.aborted) return say('查找已取消。', true);
   const query = parse(call.args ?? {});
   if (typeof query === 'string') return say(query, true);
   const s = deps.settings(), { stats } = deps;

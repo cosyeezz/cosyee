@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cut, type CutOptions } from './cut.js';
+import { cut as cutText, type CutOptions } from './cut.js';
 import { toolKind } from './kind.js';
 import { maskQuery } from './mask.js';
 import { ROW_CHARS, rowText, tokensOf, toRows } from './rows.js';
@@ -7,7 +7,8 @@ import { keyLine } from './rules.js';
 import { compile, search } from './search.js';
 import { sanitizeSettings } from './settings.js';
 
-const options = (o: Partial<CutOptions> = {}): CutOptions => ({
+const cut = (text: string, o: Omit<CutOptions, 'tokens'>) => cutText(text, { ...o, tokens: tokensOf(text) });
+const options = (o: Partial<CutOptions> = {}): Omit<CutOptions, 'tokens'> => ({
   id: 'ab12cd34ef', kind: 'command', settings: sanitizeSettings({}), searchTool: 'tool_result_search', ...o,
 });
 const log = (n: number, extra: Record<number, string> = {}) =>
@@ -162,6 +163,8 @@ describe('查找', () => {
     expect(compile('a(').literal).toBe(true);
     const r = search('x a( y\nb', { find: 'a(', maxTokens: 100 });
     expect([r.hits, r.literal]).toEqual([1, ['find']]);
+    const flagged = search('x A( y\nb', { find: '(?i)a(', maxTokens: 100 });
+    expect([flagged.hits, flagged.literal]).toEqual([1, ['find']]);
   });
   it('命中跨折行处也能找到，两行都算', () => {
     const r = search(`${'x'.repeat(ROW_CHARS - 2)}needle${'y'.repeat(900)}`, { find: 'needle', maxTokens: 5000 });

@@ -9,6 +9,8 @@ export type ToolKind = 'command' | 'read' | 'search' | 'mcp' | 'web' | 'other';
 export interface CutOptions {
   id: string;
   kind: ToolKind;
+  /** 原文的 Token 数，由调用方算好传入 */
+  tokens: number;
   settings: Pick<ToolResultSettings, 'headTokens' | 'tailTokens' | 'keyLines' | 'keyTokens' | 'scanMs'>;
   /** 模型看到的回查工具名 */
   searchTool: string;
@@ -19,6 +21,7 @@ export interface CutOptions {
 export interface Cut {
   /** 截短版全文 */
   text: string;
+  tokens: number;
   /** 不带头尾的提示，供只能追加提示的失败命令使用 */
   notice: string;
 }
@@ -140,5 +143,6 @@ export async function cut(text: string, o: CutOptions): Promise<Cut | null> {
     `[…… 省略${range}，结果不完整，答案可能在省略部分；用 ${o.searchTool} 查 id=${o.id} ……]`,
     ...tail,
   ].join('\n');
-  return tokensOf(short) < tokensOf(text) ? { text: short, notice } : null;
+  const tokens = tokensOf(short);
+  return tokens < o.tokens ? { text: short, tokens, notice } : null;
 }

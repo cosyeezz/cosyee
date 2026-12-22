@@ -42,7 +42,7 @@ export class TextStore {
     return { id, file };
   }
 
-  /** 只找调用者自己、上级和下级会话的结果；其余一律当作不存在 */
+  /** 只找调用者自己和它的下级会话的结果；上级、平级和其他会话一律当作不存在 */
   locate(id: string, caller: string, parentOf: ParentOf): string | null {
     if (!RESULT_ID.test(id) || !isSafeId(caller)) return null;
     const fileIn = (session: string) => {
@@ -50,10 +50,8 @@ export class TextStore {
       const file = path.join(this.root, session, `${id}.txt`);
       return isRealDir(path.dirname(file)) && isRealFile(file) ? file : null;
     };
-    for (const session of [caller, ...ancestors(caller, parentOf)]) {
-      const file = fileIn(session);
-      if (file) return file;
-    }
+    const own = fileIn(caller);
+    if (own) return own;
     for (const session of this.sessions()) {
       const file = ancestors(session, parentOf).includes(caller) ? fileIn(session) : null;
       if (file) return file;
@@ -72,6 +70,17 @@ export class TextStore {
   /** 某会话的全部编号 */
   ids(sessionId: string): string[] {
     return this.files(sessionId).flatMap(name => FILE.exec(name)?.[1] ?? []);
+  }
+
+  /** 确定全文已不在才返回 true；读不到目录等情况按还在处理 */
+  gone(sessionId: string, id: string): boolean {
+    if (!isSafeId(sessionId) || !RESULT_ID.test(id)) return true;
+    try {
+      fs.lstatSync(path.join(this.root, sessionId, `${id}.txt`));
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    }
   }
 
   remove(sessionId: string, id: string): void {

@@ -27,7 +27,7 @@ export function compile(source: string): { regex: RegExp; literal: boolean } {
   try {
     return { regex: new RegExp(body, 'gi'), literal: false };
   } catch {
-    return { regex: new RegExp(source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), literal: true };
+    return { regex: new RegExp(body.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), literal: true };
   }
 }
 

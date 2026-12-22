@@ -123,10 +123,16 @@ export class Stats {
     }));
   }
 
+  /** 早于 before、还没清理的记录；是否清理由调用方核对全文后决定 */
+  older(before: number): { id: string; sessionId: string }[] {
+    return (this.attempt(() => this.recent.all("SELECT id, session FROM results WHERE at<? AND session<>''", before)) ?? [])
+      .map(row => ({ id: String(row.id), sessionId: String(row.session) }));
+  }
+
   /** 全文已删：查询词立即删，数量转进长期库；转不进去就留到下次 */
-  retire(which: { ids: string[] } | { session: string } | { before: number }): void {
+  retire(which: { ids: string[] } | { session: string }): void {
     const [filter, value] = 'ids' in which ? ['id IN (SELECT value FROM json_each(?))', JSON.stringify(which.ids)]
-      : 'session' in which ? ['session=?', which.session] : ['at<?', which.before];
+      : ['session=?', which.session];
     this.attempt(() => this.recent.run(`DELETE FROM recalls WHERE id IN (SELECT id FROM results WHERE ${filter})`, value));
     this.attempt(() => {
       // 会话编号不必等长期库

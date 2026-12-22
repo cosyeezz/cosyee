@@ -43,6 +43,7 @@ export class ToolResults {
   private readonly store: TextStore;
   private readonly records: Stats;
   private readonly owner = `tool-results:${++nextKey}`;
+  private readonly closing = new AbortController();
   private warned = false;
 
   constructor(private readonly o: ToolResultsOptions) {
@@ -55,16 +56,22 @@ export class ToolResults {
     o.scheduler?.upsertKeyed({ ...job, id: 'tool-results.sweep', title: '定期清理过期的工具结果全文', schedule: { kind: 'interval', everyMs: SWEEP_MS } }, this.owner);
   }
 
+  /** 调用方取消或停服都算取消 */
+  private signal(own?: AbortSignal): AbortSignal {
+    return own ? AbortSignal.any([own, this.closing.signal]) : this.closing.signal;
+  }
+
   /** 返回 null 表示用原结果；不抛出 */
   readonly toolResult = async (input: EngineToolOutput, o: { signal?: AbortSignal } = {}): Promise<ShortenedResult | null> => {
+    const signal = this.signal(o.signal);
     const state = { dropped: false };
     let timer: ReturnType<typeof setTimeout> | undefined, abort: (() => void) | undefined;
     try {
-      if (o.signal?.aborted) return null;
+      if (signal.aborted) return null;
       const stop = new Promise<null>(resolve => {
         abort = () => { state.dropped = true; resolve(null); };
         timer = setTimeout(abort, this.o.limitMs ?? LIMIT_MS);
-        o.signal?.addEventListener('abort', abort, { once: true });
+        signal.addEventListener('abort', abort, { once: true });
       });
       return await Promise.race([this.shorten(input, state), stop]);
     } catch (error) {
@@ -74,7 +81,7 @@ export class ToolResults {
       return null;
     } finally {
       clearTimeout(timer);
-      if (abort) o.signal?.removeEventListener('abort', abort);
+      if (abort) signal.removeEventListener('abort', abort);
     }
   };
 
@@ -94,12 +101,12 @@ export class ToolResults {
     let kept = false;
     try {
       const short = state.dropped ? null : await cut(text, {
-        id, kind, settings: s, searchTool: SEARCH_TOOL, exitCode: input.exitCode,
+        id, kind, tokens, settings: s, searchTool: SEARCH_TOOL, exitCode: input.exitCode,
         subagent: !!input.subagent || !!this.o.parentOf(sessionId),
       });
       if (!short || state.dropped) return null;
       const { engine, model } = this.o.describe(sessionId) ?? { engine: 'unknown' };
-      this.records.saved({ id, sessionId, engine, model, kind, chars: text.length, tokens, shownChars: short.text.length, shown: tokensOf(short.text) });
+      this.records.saved({ id, sessionId, engine, model, kind, chars: text.length, tokens, shownChars: short.text.length, shown: short.tokens });
       kept = true;
       return { content: [{ type: 'text', text: short.text }, ...input.content.filter(part => part.type !== 'text')], notice: short.notice };
     } finally {
@@ -109,7 +116,7 @@ export class ToolResults {
 
   /** 回查工具 tool_result_search 的处理器 */
   readonly recall = (call: CosyeeToolCall, o: { signal?: AbortSignal } = {}): Promise<CosyeeToolResult> =>
-    recall({ settings: () => this.file.get(), store: this.store, stats: this.records, parentOf: this.o.parentOf }, call, o.signal);
+    recall({ settings: () => this.file.get(), store: this.store, stats: this.records, parentOf: this.o.parentOf }, call, this.signal(o.signal));
 
   /** 永久删除会话时调用；移进回收站时不要调用 */
   deleteSession(sessionId: string): void {
@@ -121,8 +128,9 @@ export class ToolResults {
 
   async sweep(now = Date.now()): Promise<void> {
     const before = now - this.file.get().retentionDays * DAY;
-    this.records.retire({ ids: await this.store.removeOlder(before) });
-    this.records.retire({ before });
+    await this.store.removeOlder(before);
+    // 全文被占用没删掉的，记录留到下次一起清理
+    this.records.retire({ ids: this.records.older(before).flatMap(r => this.store.gone(r.sessionId, r.id) ? [r.id] : []) });
     this.records.expire(now);
   }
 
@@ -130,7 +138,9 @@ export class ToolResults {
   setSettings(patch: SettingsPatch): ToolResultSettings { return this.file.update(patch); }
   stats(days = 30): ToolResultStats { return this.records.read(days); }
 
+  /** 停掉在途的回查线程，等待中的调用按已取消返回 */
   close(): void {
+    this.closing.abort();
     this.o.scheduler?.disposeOwner(this.owner);
     this.records.close();
   }

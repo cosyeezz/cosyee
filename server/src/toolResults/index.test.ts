@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CosyeeToolCall, EngineToolOutput, HostServices } from '../engine/contract.js';
 import { ToolResults } from './index.js';
@@ -56,7 +57,7 @@ afterEach(() => {
 });
 
 describe('回查出错', () => {
-  it('查上级会话出错、参数为空时给说明，不抛出', async () => {
+  it('查上下级关系出错、参数为空时给说明，不抛出', async () => {
     const { id } = await run();
     const broken = create({ parentOf: () => { throw new Error('boom'); } });
     expect(await ask({ id, find: 'line 9' }, {}, broken)).toEqual({ error: true, text: '查找没有完成，可以再试一次。' });
@@ -170,21 +171,20 @@ describe('回查', () => {
   });
 
   it('子代理和委派会话单次约 10,000，不设累计', async () => {
-    const { id } = await run(big(5000));
     parents.child = 'main';
-    for (const o of [{ subagent: true }, { subagent: true }, { sessionId: 'child' }]) {
+    const own = (await run(big(5000))).id, child = (await run(big(5000), { sessionId: 'child' })).id;
+    for (const [id, o] of [[own, { subagent: true }], [own, { subagent: true }], [child, { sessionId: 'child' }]] as const) {
       const size = tokensOf((await ask({ id, find: 'line' }, o)).text);
       expect(size).toBeGreaterThan(9_000);
       expect(size).toBeLessThanOrEqual(10_000);
     }
   });
 
-  it('上级和下级会话可查；其他会话、平级会话、编造的编号回复相同', async () => {
+  it('下级会话可查；上级、平级、其他会话和编造的编号回复相同', async () => {
     parents = { child: 'main', peer: 'main', grand: 'child' };
-    const own = (await run()).id, child = (await run(big(), { sessionId: 'child' })).id;
-    expect((await ask({ id: own, lines: '1' }, { sessionId: 'grand' })).error).toBe(false);
-    expect((await ask({ id: child, lines: '1' })).error).toBe(false);
-    for (const [id, sessionId] of [[child, 'peer'], [own, 'stranger'], ['0123456789', 'main'], ['../main/x', 'main']] as const) {
+    const own = (await run()).id, child = (await run(big(), { sessionId: 'child' })).id, grand = (await run(big(), { sessionId: 'grand' })).id;
+    for (const id of [own, child, grand]) expect((await ask({ id, lines: '1' })).error).toBe(false);
+    for (const [id, sessionId] of [[own, 'child'], [own, 'grand'], [child, 'grand'], [child, 'peer'], [own, 'stranger'], ['0123456789', 'main'], ['../main/x', 'main']] as const) {
       const r = await ask({ id, lines: '1' }, { sessionId });
       expect(r).toEqual({ error: true, text: `编号 ${id} 不存在或已失效（全文保留 30 天）。仍需要内容时重跑原命令。` });
     }
@@ -232,6 +232,32 @@ describe('回查', () => {
     setTimeout(() => ac.abort(), 50);
     expect(await pending).toEqual({ content: [{ type: 'text', text: '查找已取消。' }], isError: true });
   });
+
+  it('关闭时停掉在途的回查和截短，等待中的调用正常返回，之后的调用也不再开线程', async () => {
+    const { id } = await run(`${big()}\n${'a'.repeat(600)}!`);
+    const stopped = vi.spyOn(Worker.prototype, 'terminate');
+    const pending = [ask({ id, find: '^(a+)+$' }), ask({ id, find: '^(a+)+$' })];
+    const cutting = results.toolResult(input(big(200_000)));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const at = performance.now();
+    results.close();
+    const cancelled = { error: true, text: '查找已取消。' };
+    expect(await Promise.all(pending)).toEqual([cancelled, cancelled]);
+    expect(performance.now() - at).toBeLessThan(500);
+    expect(stopped).toHaveBeenCalledTimes(2);
+    expect(await Promise.all(stopped.mock.results.map(r => r.value as Promise<number>))).toEqual([1, 1]);
+    await cutting;
+    expect(await ask({ id, find: 'line' })).toEqual(cancelled);
+    expect((await run()).out).toBeNull();
+    expect(stopped).toHaveBeenCalledTimes(2);
+  });
+
+  it('关闭时还没截完的用原结果，已存的全文删掉', async () => {
+    const cutting = results.toolResult(input(big(200_000)));
+    results.close();
+    expect(await cutting).toBeNull();
+    await vi.waitFor(() => expect(files()).toEqual([]), { timeout: 5_000 });
+  });
 });
 
 describe('保留、删除和统计', () => {
@@ -239,6 +265,7 @@ describe('保留、删除和统计', () => {
     const at = new Date(Date.now() - days * DAY);
     fs.utimesSync(path.join(folder(), `${id}.txt`), at, at);
     results.close();
+    results = create();
     const db = new DatabaseSync(recentFile());
     db.prepare('UPDATE results SET at=? WHERE id=?').run(at.getTime(), id);
     db.close();
@@ -261,6 +288,29 @@ describe('保留、删除和统计', () => {
     expect(kept).toHaveLength(1);
     expect(kept[0]).toMatchObject({ id: old, engine: 'codex', model: 'm1', kind: 'command', recalls: 2 });
     expect(Object.keys(kept[0]!)).not.toContain('session');
+  });
+
+  it('全文被占用没删掉时，记录和查询词留到下次一起清理', async () => {
+    const busy = (await run()).id, free = (await run()).id;
+    await ask({ id: busy, find: 'x1' });
+    await ask({ id: free, find: 'x2' });
+    age(busy, 31);
+    age(free, 31);
+    const rm = fs.promises.rm.bind(fs.promises);
+    const spy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (file, o) => {
+      if (String(file).includes(busy)) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      await rm(file, o);
+    });
+    await results.sweep();
+    expect(files()).toEqual([`${busy}.txt`]);
+    expect(rows(recentFile())).toMatchObject([{ id: busy, session: 'main' }]);
+    expect(rows(recentFile(), 'recalls').map(r => r.find)).toEqual(['x1']);
+    spy.mockRestore();
+    await results.sweep();
+    expect(files()).toEqual([]);
+    expect(rows(recentFile())).toEqual([]);
+    expect(rows(recentFile(), 'recalls')).toEqual([]);
+    expect(rows(summaryFile()).map(r => r.id).sort()).toEqual([busy, free].sort());
   });
 
   it('长期库写不进去时照样按期删全文和查询词，下次补转', async () => {
