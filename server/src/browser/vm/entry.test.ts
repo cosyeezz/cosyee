@@ -73,10 +73,9 @@ describe('虚拟机浏览器入口', () => {
   });
 
   it('首次安装的阶段说明只发给正在等待该身份的面板', async () => {
-    const { entry, sandbox } = setup();
-    const open = sandbox.openBrowser.bind(sandbox);
+    const { entry, sandbox, sim } = setup();
     let late: ((message: string) => void) | undefined;
-    sandbox.openBrowser = async spec => { late = spec.onProgress; late?.('正在下载'); return open(spec); };
+    sandbox.linkImpl = spec => { late = spec.onProgress; late?.('正在下载'); return sim.link; };
     const ws = Object.assign(new EventEmitter(), { OPEN: 1, readyState: 1, bufferedAmount: 0, send: vi.fn(), close: vi.fn() });
     await entry.attach(ws as unknown as WebSocket, profile, 'full');
     const steps = () => ws.send.mock.calls.map(([data]) => JSON.parse(data).progress).filter(Boolean);

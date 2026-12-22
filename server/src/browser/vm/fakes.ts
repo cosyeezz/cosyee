@@ -322,10 +322,10 @@ export interface FakeSandboxHandle extends SandboxHandle {
 }
 
 export class FakeSandboxHost implements BrowserSandboxHost {
-  readonly openCalls: (BrowserSite & { dataDir: string })[] = [];
+  readonly openCalls: (BrowserSite & { dataDir: string; onProgress?(message: string): void })[] = [];
   closeCalls = 0;
-  openImpl?: (spec: BrowserSite & { dataDir: string }) => Promise<SandboxHandle>;
-  linkImpl?: (spec: BrowserSite & { dataDir: string }) => FakeLink | Link;
+  openImpl?: (spec: BrowserSite & { dataDir: string; onProgress?(message: string): void }) => Promise<SandboxHandle>;
+  linkImpl?: (spec: BrowserSite & { dataDir: string; onProgress?(message: string): void }) => FakeLink | Link;
   closeImpl?: () => Promise<void>;
   readonly links: Link[] = [];
 
