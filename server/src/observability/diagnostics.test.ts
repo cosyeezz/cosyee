@@ -6,13 +6,13 @@ import { createAlerts } from './alerts.ts'
 import { buildTrace } from './trace.ts'
 import { createQuery } from './query.ts'
 
-it('诊断和证据授权', async () => {
+it('诊断和证据授权', () => {
   const w = 300000
   const group = { platform:'web', scenario:'switch', size:'small', concurrency:'1', version:'1' }
   const metric = (at:number,value:number,name='switch'):Observation => ({kind:'metric',name,at,value,labels:group})
   const d = createDiagnostics()
   assert.equal(d.tryRecord(null as unknown as Observation),false)
-  assert.equal(d.tryRecord({...metric(0,0),get labels(){throw Error()}}),false)
+  assert.equal(d.tryRecord({...metric(0,0),get labels():never{throw Error()}}),false)
   assert.equal(d.tryRecord(metric(0,NaN)),false)
   for(let i=0;i<4;i++) for(let j=0;j<100;j++) assert(d.tryRecord(metric(i*w+j,i?151:100)))
   d.advance(4*w)
@@ -29,7 +29,7 @@ it('诊断和证据授权', async () => {
   for(const i of [1,2,4,5]) a.health('cli',i*w,true)
   assert.equal(a.snapshot().alerts[0].recoveredAt,undefined)
   a.health('cli',6*w,true);a.raise('cli','severe',7*w,3)
-  assert.equal(a.snapshot().alerts.at(-1).previous,key)
+  assert.equal(a.snapshot().alerts.at(-1)!.previous,key)
   const storm=createAlerts()
   for(const rule of ['cli','disk','queue','block'] as const) storm.raise(rule,'severe',0,1)
   assert.equal(storm.snapshot().notifications.length,3)
@@ -53,7 +53,7 @@ it('诊断和证据授权', async () => {
   assert(!JSON.stringify(q.export(ctx,ref,[0,1])).includes('SECRET'))
   assert.equal(Object.keys(q.analyse(ctx,ref,[0],true).report).length,7)
   assert.throws(()=>q.analyse(ctx,ref,[],false))
-  assert.throws(()=>Reflect.apply(q.execute, q, ['restart']))
+  assert.throws(()=>q.execute('restart'))
   for(const field of Object.keys(ctx)) assert.throws(()=>q.list({...ctx,[field]:'other'}))
   revoked=true
   assert.throws(()=>q.expand(ctx,ref));assert.throws(()=>q.export(ctx,ref));assert.throws(()=>q.analyse(ctx,ref,[],true))

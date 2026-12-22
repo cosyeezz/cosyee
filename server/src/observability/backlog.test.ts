@@ -1,9 +1,10 @@
 import { it } from 'vitest'
+import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
 import {createPipeline} from './pipeline.ts'
 
 it('双在途预留', async () => {
-  const at=Date.now(), record: import('../../../shared/src/observability/v1/index.ts').Observation={kind:'metric',name:'experience.gap',value:3,at}
+  const at=Date.now(), record:Observation={kind:'metric',name:'experience.gap',value:3,at}
   const turn=()=>new Promise<void>(resolve=>setImmediate(resolve))
   const ack:number[][]=[]
   const p=createPipeline({batchSize:128,coalesceMs:750,ringBytes:4096,onBatch:(records,seq)=>{

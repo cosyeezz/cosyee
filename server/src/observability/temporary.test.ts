@@ -1,5 +1,5 @@
 import { it } from 'vitest'
-import type { Observation } from '../../../shared/src/observability/v1/index.ts'
+import type { Observation, TraceEnvelope } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
 import { createPipeline } from './pipeline.ts'
 import { metric, scenario } from './pipeline.fixture.ts'
@@ -38,10 +38,12 @@ it.each([256,128,117])('大记录分批 %i', async batchSize => {
         let cursor:number|null=0,n=0
         do{
           const page:Awaited<ReturnType<typeof p.snapshot>>=await p.snapshot({view,cursor,limit:50})
-          for(const row of page[view]){
-            n++
-            if(view==='windows'){assert.equal(row.count,pass);assert.equal(row.sum,501*pass)}
-            else {seen.add(row.ids.spanId);assert.equal(row.context.links.length,8)}
+          n+=page[view].length
+          if(view==='windows'){
+            for(const row of page.windows){assert.equal(row.count,pass);assert.equal(row.sum,501*pass)}
+          }else for(const row of page.records){
+            seen.add(row.ids!.spanId)
+            assert.equal((row.context as TraceEnvelope).links?.length,8)
           }
           cursor=page.nextCursor
         }while(cursor!==null)
@@ -87,7 +89,7 @@ it('压力跳写', async () => {
     assert.equal(page.stats.persistenceUnconfirmed,1)
     assert.equal(page.stats.persistenceHealth,'partial')
     assert.equal(page.stats.committedDetails,1)
-    assert.equal(page.records[0].ids.spanId,largeSpan(1).ids.spanId)
+    assert.equal(page.records[0].ids!.spanId,largeSpan(1).ids!.spanId)
     assert.equal(page.records.length,1)
   })
 })
@@ -232,7 +234,7 @@ it.each([true,false])('优先明细和写入失败 %s', async write => {
     assert.equal(s.committedInputs,write?0:s.confirmed)
     if(!write){
       assert(s.committedPriorityDetails>=2-s.priorityRejected-s.priorityLost)
-      assert(s.windows>0)
+      assert((await p.snapshot({view:'windows'})).windows.length>0)
     }
   })
 })

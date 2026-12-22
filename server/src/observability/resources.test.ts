@@ -1,5 +1,5 @@
 import { it } from 'vitest'
-import type { Observation } from '../../../shared/src/observability/v1/index.ts'
+import type { Observation, TraceEnvelope } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
 import { validateObservation, MockSink } from '../../../shared/src/observability/v1/index.ts'
 import { capabilities, processSnapshot, sampleLocal, LocalResources } from './resources.ts'
@@ -112,7 +112,8 @@ it('资源、对端、调度和体验回放', async () => {
   assert.equal(chunks.point(2,'receive',701,'web'),false)
   chunks.point(4,'driver',999,'server'); chunks.point(4,'runtime',1200,'other')
   assert.equal(records.filter(r=>r.name==='runtime.process').length,1)
-  assert.equal(records.find(r=>r.name==='runtime.process')!.context!.clockDomain,'server')
+  const context = records.find(r=>r.name==='runtime.process')!.context as TraceEnvelope
+  assert.equal(context.clockDomain,'server')
   for (let seq=5;seq<=150;seq++) chunks.point(seq,'cli',seq,'cli')
   assert.equal(chunks.evicted,22)
   assert.equal(business(sink,'unknown',0,1,{prompt:'secret'}),false)
@@ -124,7 +125,7 @@ it('资源、对端、调度和体验回放', async () => {
   assert.equal(result.client.memoryBytes,4096)
   assert.equal(result.client.backlog,3)
   assert.equal(result.client.disconnectedMs,40)
-  assert.equal(result.gaps.consecutive,2)
+  assert.equal(result.gaps!.consecutive,2)
   assert.equal(records.find(r=>r.name==='experience.gap')!.labels!.platform,'web')
   assert.equal(records.find(r=>r.name==='experience.firstBody')!.ids!.traceId,records.find(r=>r.name==='runtime.process')!.ids!.traceId)
   for (const name of ['session.create','driver.reconnect','delegate.cancel','usage.backlog','experience.visibleFrame','runtime.process']) assert.ok(records.some(r=>r.name===name),name)

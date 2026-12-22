@@ -66,7 +66,7 @@ it('追踪关联', async () => {
     assert.equal(s.memoryProcessed,s.confirmed)
     assert(s.priorityRejected<=s.overflow)
     assert.equal(s.pending+s.invalid+s.restarts,0)
-    assert(s.series>0)
+    assert((await pipeline.snapshot()).series.length>0)
     assert.equal(s.dropped,result.attempts-result.accepted+s.lost)
     assert.equal(s.confirmed+s.lost,result.accepted)
     const report = linkTrace(trace)

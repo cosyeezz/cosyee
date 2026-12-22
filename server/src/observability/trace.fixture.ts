@@ -1,12 +1,12 @@
-// Allocated before warmup. Slots contain only synthetic ordinals and times.
+// Slots contain only synthetic ordinals and times.
 export function createTrace(capacity=1024, enhanced=false){
   if(!Number.isInteger(capacity)||capacity<1||capacity>1024)throw RangeError('trace capacity')
   const slots=Array.from({length:capacity},()=>({start:0,scanStart:0,scanEnd:0,end:0,rejected:0,recordMs:0,
     tickCount:0,ticks:new Float64Array(2*16),used:0,ordinals:new Float64Array(3*(enhanced?81:17))}))
-  return {epoch:0,slots,size:0,omitted:0,timing:{data:new Float64Array(2048*10),size:0,omitted:0}}
+  return {slots,size:0,omitted:0,timing:{data:new Float64Array(2048*10),size:0,omitted:0}}
 }
 
-// Materialize and join only after all arms in a toggle round have finished.
+// Join by ordinal after the pipeline has acknowledged all batches.
 export function linkTrace(trace:ReturnType<typeof createTrace>){
   const {data,size,omitted}=trace.timing
   const batches:{seq:number;count:number;send:number;posted:number;ack:number;worker:number[]}[]=[],byOrdinal:number[]=[]
@@ -35,5 +35,5 @@ export function linkTrace(trace:ReturnType<typeof createTrace>){
     requests.push({id,start,scanStart,scanEnd,end,rejected,recordMs,ticks:pairs,records,first:pairs[0]?.[1],batches:[...sequences]})
   }
   unmapped+=byOrdinal.length-seen.size
-  return {epoch:trace.epoch,requests,omitted:trace.omitted,timing:{batches,omitted},invalid,unmapped,diagnosticOnly:true}
+  return {requests,omitted:trace.omitted,timing:{batches,omitted},invalid,unmapped,diagnosticOnly:true}
 }

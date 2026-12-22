@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
@@ -68,7 +69,7 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
     for (const op of ['status', 'overview', 'action']) {
       expect((await request(op, op === 'status' ? undefined : {}, true)).status).toBe(403);
     }
-    const sessionId = '11111111-2222-4333-8444-555555555555';
+    const sessionId = randomUUID();
     const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
     try {
       await once(ws, 'message');

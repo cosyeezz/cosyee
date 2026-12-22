@@ -6,7 +6,7 @@ import { metric, scenario } from './pipeline.fixture.ts'
 import { accumulate, merge, summarize } from './aggregate.ts'
 import { pressure, tiers } from './persistence.ts'
 
-it('聚合与压力', async () => {
+it('聚合与压力', () => {
   const group = (list:number[]) => list.reduce<ReturnType<typeof accumulate>|undefined>((a, v) => accumulate(a, metric(v)), undefined)!
   const combined = merge(group([1, 2, 3]), group([100]))
   assert.deepEqual(combined, group([1, 2, 3, 100]))
@@ -85,7 +85,7 @@ it('管道准入和窗口', async () => {
     const r=metric(1,{prompt:'secret',ids:{traceId:'one'}})
     assert(p.tryRecord(r)); r.ids!.traceId='two'
     const page=await p.snapshot({view:'records'})
-    assert.equal(page.records[0].ids.traceId,'one')
+    assert.equal(page.records[0].ids!.traceId,'one')
     assert(!JSON.stringify(page).includes('secret'))
     for(let i=0;i<3;i++){p.tryRecord(metric(1,{name:['storage.read','storage.write','network.rtt'][i]}));await p.flush()}
     assert.equal((await p.snapshot()).series.length,2)
@@ -116,7 +116,7 @@ it('管道准入和窗口', async () => {
     const labels={platform:'web',visibility:'hidden'}
     const ids={traceId:'trace1',spanId:'span1'}
     const span:Observation={kind:'span',name:'session.create',at,labels,ids,status:'ok',durationMs:2}
-    for(const r of [span,{kind:'log',source:'runtime',name:'runtime.log',at,ids:{referenceId:'ref'}},
+    for(const r of [span,{kind:'log' as const,source:'runtime',name:'runtime.log',at,ids:{referenceId:'ref'}},
       metric(1,{labels}),metric(2,{labels:{visibility:'hidden',platform:'web'},source:'experience',unit:'ms'})]) assert(p.tryRecord(r))
     const page=await p.snapshot({view:'records',limit:2})
     assert.equal(page.nextCursor,2)

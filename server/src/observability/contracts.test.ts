@@ -1,5 +1,5 @@
 import { it } from 'vitest'
-import type { Observation } from '../../../shared/src/observability/v1/index.ts'
+import type { Observation, TraceEnvelope } from '../../../shared/src/observability/v1/index.ts'
 import assert from 'node:assert/strict'
 import { noop, MockSink, validateObservation, projectObservation, registry, moduleExamples, simulateChain, storageCoverage } from '../../../shared/src/observability/v1/index.ts'
 import { storageSource } from './storage.ts'
@@ -15,7 +15,7 @@ class Metrics {
   pull(limit:number) { return this.queue.splice(0, limit) }
 }
 
-it('契约与单消费者', async () => {
+it('契约与单消费者', () => {
   let touched = false
   assert.equal(noop.tryRecord({ kind:'metric', at:0, get name() { touched = true; return 'storage.read' } }), false)
   assert.equal(touched, false)
@@ -60,7 +60,7 @@ it('契约与单消费者', async () => {
   assert.equal(validateObservation({ ...disk, value:101 }), false)
   const chain = new MockSink()
   simulateChain(chain, 100)
-  const records = chain.pull()
+  const records = chain.pull() as (Observation & {context?:TraceEnvelope})[]
   assert.ok(records.length >= 10)
   assert.equal(chain.dropped, 0)
   const retry = records.find(r => r.context?.attempt === 2)
