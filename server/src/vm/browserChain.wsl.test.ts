@@ -36,10 +36,11 @@ const PROXY_CERT = GUEST_DIR + '/site.pem';
 const PROXY_KEY = GUEST_DIR + '/site.key';
 const PROXY_LOG_A = GUEST_DIR + '/proxy-alpha.log';
 const PROXY_LOG_B = GUEST_DIR + '/proxy-beta.log';
-// 浏览器沙箱内 /etc/resolv.conf 指向的 /run 路径被 tmpfs 覆盖，当前无法解析域名；
-// 用文档保留 IP 直接经 TUN 送到合成代理，不访问真实网络。
-const SITE_A = 'http://198.51.100.10';
-const SITE_ISO = 'http://198.51.100.20/iso';
+const SITE_A = 'http://site-a.example';
+const SITE_IP = 'http://198.51.100.10';
+const SITE_ISO_ALPHA = 'http://alpha.example/iso';
+const SITE_ISO_BETA = 'http://beta.example/iso';
+const SITE_SHARED_ISO = 'http://isolation.example/iso-shared';
 const BROWSER_PROC_RE = 'chrome|Xvfb|browser-guest|sandbox\\.py';
 
 const CA_PEM = `-----BEGIN CERTIFICATE-----
@@ -591,18 +592,21 @@ it.runIf(enabled)('2. 绑定出口后经产品入口首次打开自动安装 Chr
       `test -e /opt/engine/browser-version && echo marker || true; test -x /opt/google/chrome/chrome && echo chrome || true`]);
     expect(before.stdout.trim()).toBe('');
     await clearProxyLog(vm, 'alpha');
-    const pending = spawnWrapper(world.dirs, world.caller,
-      ['--profile', profile, 'open', `${SITE_A}/act`], 900_000);
     await ws.open();
     await waitFor(() => ws.frames.some(f => f?.type === 'cosyee_state' && typeof f.progress === 'string'),
       15_000, 'browser stream progress');
+    const pending = spawnWrapper(world.dirs, world.caller,
+      ['--profile', profile, 'open', `${SITE_A}/act`], 900_000);
     const res = await pending.done;
     expect(res.code, `stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(0);
     const body = wrapperJson(res);
     expect(body.targetId).toBeTruthy();
     const progressFrames = ws.frames.filter(f => f?.type === 'cosyee_state' && typeof f.progress === 'string');
-    expect(progressFrames.some(f => f.progress.includes('正在检查账号出口并准备虚拟机浏览器'))).toBe(true);
-    expect(progressFrames.some(f => f.progress.includes('首次安装可能需要几分钟'))).toBe(true);
+    const progressTexts = progressFrames.map(f => String(f.progress));
+    expect(progressTexts.length).toBeGreaterThan(1);
+    expect(new Set(progressTexts).size).toBeGreaterThan(1);
+    expect(progressTexts.some(text => text.includes('正在检查账号出口并准备虚拟机浏览器'))).toBe(true);
+    expect(progressTexts.some(text => text.includes('正在检查虚拟机浏览器'))).toBe(true);
 
     const installed = await vm.exec(['/bin/bash', '-ec',
       `test -x /opt/google/chrome/chrome && cat /opt/engine/browser-version && printf '\\n' && dpkg-query -W -f='\${Status}' google-chrome-stable`]);
@@ -610,7 +614,8 @@ it.runIf(enabled)('2. 绑定出口后经产品入口首次打开自动安装 Chr
     expect(installed.stdout).toMatch(/^1 \d+\.\d+\.\d+\.\d+/);
     expect(installed.stdout).toContain('install ok installed');
     await waitProxyText(world, 'alpha', `/event?type=load&path=%2Fact`);
-    await waitProxyText(world, 'alpha', 'http|198.51.100.10|GET|/act');
+    await waitProxyText(world, 'alpha', 'socks|site-a.example:80');
+    await waitProxyText(world, 'alpha', 'http|site-a.example|GET|/act');
     const status = await jsonFetch(world.base + '/api/browser');
     expect(status.body.profiles.find((p: any) => p.id === profile)).toMatchObject({ running: true });
     expect(hostChromeCommandLines(path.join(world.dirs.home, 'browser'))).toEqual([]);
@@ -629,8 +634,9 @@ it.runIf(enabled)('3. 合成页面点击、输入、截图、页签操作只经�
     const opened = await openViaWrapper(world, profile, `${SITE_A}/act`);
     const first = opened.body.targetId;
     expect(first).toBeTruthy();
+    await waitProxyText(world, 'alpha', 'socks|site-a.example:80');
     await waitProxyText(world, 'alpha', `/event?type=load&path=%2Fact`);
-    await waitProxyText(world, 'alpha', 'http|198.51.100.10|GET|/act');
+    await waitProxyText(world, 'alpha', 'http|site-a.example|GET|/act');
 
     const shot = path.join(world.root, 'criterion3-shot.jpg');
     const shotRes = await runWrapper(world.dirs, world.caller,
@@ -731,35 +737,53 @@ it.runIf(enabled)('4. 两个账号与两个浏览器身份绑定不同出口时�
 
     await clearProxyLog(vm, 'alpha');
     await clearProxyLog(vm, 'beta');
-    await openViaWrapper(world, profileA, SITE_ISO);
-    await waitProxyText(world, 'alpha', '/event?type=iso&stored=&seeded=alpha&now=alpha');
-    await openViaWrapper(world, profileB, SITE_ISO);
-    await waitProxyText(world, 'beta', '/event?type=iso&stored=&seeded=beta&now=beta');
+    await openViaWrapper(world, profileA, SITE_ISO_ALPHA);
+    await waitProxyText(world, 'alpha', 'socks|alpha.example:80');
+    await waitProxyText(world, 'alpha', 'http|alpha.example|GET|/iso');
+    await waitProxyText(world, 'alpha', 'http|alpha.example|GET|/event?type=iso&stored=&seeded=alpha&now=alpha');
+    await openViaWrapper(world, profileB, SITE_ISO_BETA);
+    await waitProxyText(world, 'beta', 'socks|beta.example:80');
+    await waitProxyText(world, 'beta', 'http|beta.example|GET|/iso');
+    await waitProxyText(world, 'beta', 'http|beta.example|GET|/event?type=iso&stored=&seeded=beta&now=beta');
 
-    await openViaWrapper(world, profileA, SITE_ISO);
-    await waitProxyText(world, 'alpha', '/event?type=iso&stored=alpha&seeded=alpha&now=alpha');
-    await openViaWrapper(world, profileB, SITE_ISO);
-    await waitProxyText(world, 'beta', '/event?type=iso&stored=beta&seeded=beta&now=beta');
+    await openViaWrapper(world, profileA, SITE_ISO_ALPHA);
+    await waitProxyText(world, 'alpha', 'http|alpha.example|GET|/event?type=iso&stored=alpha&seeded=alpha&now=alpha');
+    await openViaWrapper(world, profileB, SITE_ISO_BETA);
+    await waitProxyText(world, 'beta', 'http|beta.example|GET|/event?type=iso&stored=beta&seeded=beta&now=beta');
+
+    await openViaWrapper(world, profileA, SITE_SHARED_ISO);
+    await waitProxyText(world, 'alpha', 'http|isolation.example|GET|/event?type=iso&stored=&seeded=alpha&now=alpha');
+    await openViaWrapper(world, profileB, SITE_SHARED_ISO);
+    await waitProxyText(world, 'beta', 'http|isolation.example|GET|/event?type=iso&stored=&seeded=beta&now=beta');
+    await openViaWrapper(world, profileA, SITE_SHARED_ISO);
+    await waitProxyText(world, 'alpha', 'http|isolation.example|GET|/event?type=iso&stored=alpha&seeded=alpha&now=alpha');
+    await openViaWrapper(world, profileB, SITE_SHARED_ISO);
+    await waitProxyText(world, 'beta', 'http|isolation.example|GET|/event?type=iso&stored=beta&seeded=beta&now=beta');
 
     const logA = await proxyLog(vm, 'alpha');
     const logB = await proxyLog(vm, 'beta');
     expect(logA.trim().split('\n').every(line => line.startsWith('alpha|'))).toBe(true);
     expect(logB.trim().split('\n').every(line => line.startsWith('beta|'))).toBe(true);
+    expect(logA).not.toContain('beta.example');
+    expect(logB).not.toContain('alpha.example');
     expect(logA).not.toContain('seeded=beta');
     expect(logA).not.toContain('stored=beta');
     expect(logB).not.toContain('seeded=alpha');
     expect(logB).not.toContain('stored=alpha');
 
-    const alphaBefore = countOf(logA, '/event?type=iso&stored=alpha&seeded=alpha&now=alpha');
+    const alphaBefore = countOf(logA, 'http|alpha.example|GET|/event?type=iso&stored=alpha&seeded=alpha&now=alpha');
+    const logBBefore = await proxyLog(vm, 'beta');
     await stopProxy(vm, world.proxies.b, PROXY_PORT_B);
     world.proxies.b = undefined;
     const blockedB = await runWrapper(world.dirs, world.caller,
-      ['--profile', profileB, 'open', `${SITE_ISO}?blocked`], 60_000);
+      ['--profile', profileB, 'open', `${SITE_ISO_BETA}?blocked`], 60_000);
     expect(blockedB.code).toBe(22);
     expect(blockedB.stderr).toMatch(/隔离浏览器服务暂不可用|目标站点不可访问|页面网络不可达|没有可用出口/);
-    await openViaWrapper(world, profileA, SITE_ISO);
+    expect(await proxyLog(vm, 'beta')).toBe(logBBefore);
+    await openViaWrapper(world, profileA, SITE_ISO_ALPHA);
     await waitFor(async () => countOf(await proxyLog(vm, 'alpha'),
-      '/event?type=iso&stored=alpha&seeded=alpha&now=alpha') > alphaBefore, 30_000, 'alpha still reaches its proxy');
+      'http|alpha.example|GET|/event?type=iso&stored=alpha&seeded=alpha&now=alpha') > alphaBefore,
+    30_000, 'alpha still reaches its proxy');
     world.proxies.b = spawnProxy(vm, 'beta', 'beta', PROXY_PORT_B);
     await waitPort(vm, PROXY_PORT_B, true);
   } finally {
@@ -783,7 +807,7 @@ it.runIf(enabled)('5. 停止浏览器与停服后无残留进程，重启服务�
   ];
   try {
     await clearProxyLog(vm, 'alpha');
-    await openViaWrapper(world, profile, `${SITE_A}/restart-page`);
+    await openViaWrapper(world, profile, `${SITE_IP}/restart-page`);
     await waitProxyText(world, 'alpha', 'http|198.51.100.10|GET|/restart-page');
     expect(await guestProcesses(vm)).not.toBe('');
 
@@ -816,7 +840,7 @@ it.runIf(enabled)('5. 停止浏览器与停服后无残留进程，重启服务�
     expect(await markerStats(vm, inspected)).toBe(beforeRestart);
 
     await clearProxyLog(vm, 'alpha');
-    await openViaWrapper(world, profile, `${SITE_A}/after-restart`);
+    await openViaWrapper(world, profile, `${SITE_IP}/after-restart`);
     await waitProxyText(world, 'alpha', 'http|198.51.100.10|GET|/after-restart');
     expect(await guestProcesses(vm)).not.toBe('');
     expect(await markerStats(vm, inspected)).toBe(beforeRestart);

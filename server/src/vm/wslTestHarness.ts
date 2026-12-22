@@ -292,10 +292,13 @@ export function setupEnv(root: string, extraEnv: Record<string, string> = {}) {
     project: path.join(root, 'cosyee-project'),
   };
   for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true });
+  const programFiles = path.join(root, 'cosyee-empty-program-files');
+  fs.mkdirSync(programFiles, { recursive: true });
   const { codexCmd, piCmd } = makeFakeHostClis(root);
   for (const [k, v] of Object.entries({
     COSYEE_HOME: dirs.home, HOME: dirs.user, USERPROFILE: dirs.user, APPDATA: dirs.appdata,
     LOCALAPPDATA: dirs.localappdata, TEMP: dirs.temp, TMP: dirs.temp, CLAUDE_CONFIG_DIR: dirs.claude,
+    ProgramFiles: programFiles,
     COSYEE_CODEX: codexCmd, COSYEE_PI: piCmd, ...extraEnv,
     COSYEE_NO_PRICING_FETCH: '1', COSYEE_NO_UPSTREAM_FETCH: '1',
   })) vi.stubEnv(k, v);
