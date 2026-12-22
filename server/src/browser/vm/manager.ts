@@ -289,7 +289,9 @@ export class VmBrowserManager implements BrowserProfileLookup {
       await this.waitPrevious(id, instance);
       if (instance.stopped) throw blocked();
       const report = (message: string) => this.options.onProgress?.(id, message);
-      await vm.ensure({ signal: instance.abort.signal, onProgress: s => { if (s.progress) report(s.progress); } });
+      await vm.ensure({ signal: instance.abort.signal, onProgress: s => {
+        if (s.reason) report(s.progress === undefined ? s.reason : `${s.reason}（${Math.round(s.progress * 100)}%）`);
+      } });
       if (instance.stopped) throw blocked();
       const parent = await network.ensure(site.namespaceId);
       instance.networkCreated = true;
