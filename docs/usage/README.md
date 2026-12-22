@@ -8,6 +8,10 @@
 - `flush()` 按修订撤旧补新，汇总操作号依赖原始逐条确认序列。归档、过期不再计费。`Queries` 按权限查明细、长期桶和健康状态；水位变化时整次汇总最多尝试三次。`exportJson` 复验权限与水位，最多 5 万行、32 MiB，超限缩小范围。
 - `view.ts` 的 `createUsagePort` 每个主体独立实例，对接 `web/src/usageService/port.ts` 与 `UsageView`。按 UTC 日历日筛选，多币种分列，未知不补零。页面下载只导出授权的当前页，不等于整批导出。`preview.tsx` 使用合成数据；悬停、键盘、真实下载仍需浏览器验证。
 
+## 只复制不清热
+
+`copyArchive.ts` 默认每 60 秒一轮，每批最多 16 条。只复制已满 24 小时且无 pending 的明细到对应 UTC 月库（`mYYYYMM`），按原号结算并读回复核正文哈希后，才在热库 `usage_copy` 登记版本。新版本重新复制；不改 `head.location`，不重复计费。90 天仅为明细查询窗口，**冷热均保留，过期清理未放行**。本流程不启动 Maintenance、archiveGate 或 expire。
+
 ## 维护边界
 
 `Ledger` 不默认创建后台维护器。只有显式 `enabled:true` 才调度过期和归档；直接调用 `expire()` 也能删除超过 90 天的热明细，不需要归档端口，不能暴露给业务。`archive()` 无 `archiveGate` 或通道未就绪时返回 0。仅在合成库测试这些入口。明细满 24 小时才可归档，按 UTC 月通过 `Partitions.pool.use`、`acquire` 或 `cold` 借用；缺失分区不能当作已清理。过期不删除长期汇总。
