@@ -249,68 +249,140 @@ it.each(['首次判忙', '查目录入口', '挂接观察者', '交给 retry 后
   await h.nextOnce();
 });
 
-it.each(['保留新句柄', '仅冷记录'])('N13 %s，旧 resume 在新轮账号复核中晚挂，不交给旧观察者', async phase => {
-  const h = await setup();
+// N13 原先用晚挂的旧观察者触发投前实例复核。现在旧调用在入表前失败，
+// 两道宿主终端防线另由 mainRuntime.observer.test.ts 的错配对照覆盖。
+function n13Checks(h: Harness) {
+  const store = h.registry.store;
+  const write = vi.spyOn(store, 'writeStop'), erase = vi.spyOn(store, 'deleteStop');
+  const waitingIdentity = store.readStopRow('s')!.identity;
+  const owners: ReturnType<typeof h.registry.peekLocal>[] = [];
+  h.onChange.mockImplementation((id: string) => {
+    const session = h.registry.peekLocal(id);
+    owners.push(h.mains.peek(id)?.session === session ? session : undefined);
+  });
+  return {
+    waiting() {
+      expect(store.readStop('s')).toStrictEqual(waiting);
+      expect(h.stops.get('s')).toStrictEqual(waiting);
+      expect(write).not.toHaveBeenCalled();
+      expect(erase).not.toHaveBeenCalled();
+      expect(h.onChange).not.toHaveBeenCalled();
+      expect(h.prompts).toEqual([]);
+      expect(h.f.requests).toHaveLength(0);
+    },
+    async afterFirstPoll() {
+      const owner = h.registry.peekLocal('s');
+      expect(owner).toBeDefined();
+      expect(h.registry.isCurrent(owner!)).toBe(true);
+      const main = h.mains.peek('s');
+      expect(main?.session === owner).toBe(true);
+      expect(main?.binding.info.epoch).toBe((await owner!.info()).epoch);
+      expect(store.get('s')?.account).toEqual(owner!.record.account);
+      expect(h.accounts).toHaveBeenCalled();
+      h.accounts.mockClear();
+      for (let round = 1; round <= 3; round++) {
+        if (round > 1) await h.poll();
+        expect(h.mains.peek('s') === main).toBe(true);
+        expect(h.registry.peekLocal('s') === owner).toBe(true);
+        expect(h.prompts).toEqual(['a']);
+        expect(h.f.requests).toHaveLength(1);
+        expect(h.onError).not.toHaveBeenCalled();
+        expect(h.stops.get('s')).toBeNull();
+        expect(store.readStop('s')).toBeUndefined();
+        expect(store.pending('s')).toEqual([]);
+        expect([...store.inflight()]).toEqual([]);
+      }
+      expect(h.accounts).not.toHaveBeenCalled();
+      expect(h.f.lastRequest()?.messages).toMatchObject([{ source: 'system' }]);
+      expect(write.mock.calls).toEqual([['s', retrying, now, waitingIdentity]]);
+      const written = write.mock.results[0]!.value;
+      expect(written).toMatchObject({ kind: 'stop', sessionId: 's', token: expect.any(String) });
+      expect(erase.mock.calls).toEqual([['s', written]]);
+      expect(h.onChange.mock.calls).toEqual([['s', retrying], ['s', null]]);
+      expect(owners.map(session => session === owner)).toEqual([true, true]);
+      await h.runtime.dispose();
+      expect(h.mains.peek('s')).toBeUndefined();
+      expect(h.stops['listeners'].has('s')).toBe(false);
+      expect(h.stops['pinned'].size).toBe(0);
+      expect(h.registry['listeners'].size).toBe(0);
+      expect(h.registry['handles'].size).toBe(0);
+      expect(h.onError).not.toHaveBeenCalled();
+    },
+  };
+}
+
+it.each(['保留新句柄', '仅冷记录'])('N13 %s，旧 resume 在新轮账号复核中返回，首轮由新观察者接管', async phase => {
+  const onError = vi.fn(), optionsFor = vi.fn(() => ({ onError }));
+  const h = await setup({ optionsFor });
   const old = await h.registry.session('s');
+  const send = vi.spyOn(old, 'send');
   const oldEntered = latch(), oldHold = latch(), nextEntered = latch(), nextHold = latch();
   h.accounts.mockImplementationOnce(async () => { oldEntered.release(); await oldHold.wait; return h.list(); });
-  const late = h.mains.resume('s');
+  const late = Promise.allSettled([h.mains.resume('s')]);
   try {
-    await oldEntered.wait;
+    expect(await Promise.race([oldEntered.wait, late])).toBeUndefined();
+    expect(h.registry.store.readStop('s')).toStrictEqual(waiting);
+    expect(h.f.requests).toHaveLength(0);
     await old.remove();
+    expect(h.registry.store.readStop('s')).toBeUndefined();
     const engine = await h.registry.get(h.f.type);
     const next = await engine.open({ sessionId: 's', kind: 'chat', cwd: '/work', model: 'one' });
+    expect(next.record.account).toEqual(old.record.account);
+    expect(h.f.requests).toHaveLength(0);
     h.stops.set('s', waiting);
     if (phase === '仅冷记录') {
       await h.f.disposeEngine();
       h.f.registerEngine();
     }
     const existing = phase === '仅冷记录' ? undefined : next;
-    const erase = vi.spyOn(h.registry.store, 'deleteStop');
+    expect(h.onChange.mock.calls).toEqual([['s', waiting]]);
     h.onChange.mockClear();
-    h.accounts.mockImplementationOnce(async () => { nextEntered.release(); await nextHold.wait; return h.list(); });
-    const poll = h.poll();
-    await nextEntered.wait;
-    oldHold.release();
-    const stale = await late;
-    expect(stale.session).toBe(old);
-    expect(h.registry.peekLocal('s')).toBe(existing);
-    const called = vi.spyOn(stale, 'retry');
-    nextHold.release();
-    await poll;
-    const firstErrors = h.onError.mock.calls.slice();
-    h.onError.mockClear();
-    // 只记录晚挂缺陷。没有 release 时旧观察者仍在，后两轮在首次判忙处报错。
+    const checks = n13Checks(h);
     h.accounts.mockClear();
-    await h.poll();
-    await h.poll();
-    expect(h.onError.mock.calls.map(([id, error]) => [id, error.code]))
-      .toEqual([['s', 'SESSION_CLOSED'], ['s', 'SESSION_CLOSED']]);
-    expect(h.accounts).not.toHaveBeenCalled();
-    expect(h.prompts).toEqual([]);
-    expect(h.f.requests).toHaveLength(0);
-    expect(erase).not.toHaveBeenCalled();
-    expect(h.onChange).not.toHaveBeenCalled();
-    expect(h.stops.get('s')).toStrictEqual(waiting);
-    expect(firstErrors.map(([, error]) => error.code)).toEqual([]);
-    expect(called).not.toHaveBeenCalled();
-  } finally { oldHold.release(); nextHold.release(); }
+    h.accounts.mockImplementationOnce(async () => { nextEntered.release(); await nextHold.wait; return h.list(); });
+    const poll = Promise.allSettled([h.poll()]);
+    try {
+      expect(await Promise.race([nextEntered.wait, poll])).toBeUndefined();
+      oldHold.release();
+      expect(await late).toMatchObject([{ status: 'rejected', reason: { code: 'SESSION_CLOSED' } }]);
+      expect(optionsFor).not.toHaveBeenCalled();
+      expect(h.mains.peek('s')).toBeUndefined();
+      expect(h.registry.peekLocal('s') === existing).toBe(true);
+      checks.waiting();
+    } finally {
+      nextHold.release();
+      const [outcome] = await poll;
+      if (outcome.status === 'rejected') throw outcome.reason;
+    }
+    const owner = h.registry.peekLocal('s');
+    expect(owner === old).toBe(false);
+    expect(owner === next).toBe(phase === '保留新句柄');
+    await checks.afterFirstPoll();
+    expect(send).not.toHaveBeenCalled();
+    expect(optionsFor).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+  } finally { oldHold.release(); nextHold.release(); await late; }
 });
 
-it('N13 对照，旧观察者在轮询前已在场，注销重注后首次判忙已拦住', async () => {
-  const h = await setup();
+it('N13 对照，轮询前已订阅，注销重注后首轮直接接管且不调用旧 retry', async () => {
+  const onError = vi.fn();
+  const h = await setup({ optionsFor: () => ({ onError }) });
   const stale = await h.mains.resume('s');
+  const send = vi.spyOn(stale.session, 'send');
   await h.f.disposeEngine();
   h.f.registerEngine();
-  expect(h.mains.peek('s')).toBe(stale);
+  expect(h.mains.peek('s')).toBeUndefined();
+  expect(h.registry.peekLocal('s')).toBeUndefined();
   h.accounts.mockClear();
   const called = vi.spyOn(stale, 'retry');
+  const checks = n13Checks(h);
+  checks.waiting();
   await h.poll();
-  expect(h.onError.mock.calls.map(([id, error]) => [id, error.code])).toEqual([['s', 'SESSION_CLOSED']]);
-  expect(h.accounts).not.toHaveBeenCalled();
+  expect(h.registry.peekLocal('s') === stale.session).toBe(false);
+  await checks.afterFirstPoll();
   expect(called).not.toHaveBeenCalled();
-  expect(h.stops.get('s')).toStrictEqual(waiting);
-  expect(h.f.requests).toHaveLength(0);
+  expect(send).not.toHaveBeenCalled();
+  expect(onError).not.toHaveBeenCalled();
 });
 
 it.each(['广播', '启动', 'prompt 后拒绝'])('retrying 交接后在%s重排，失效或拒绝均不覆盖新记录', async phase => {
@@ -873,19 +945,20 @@ it.each(['未装配目录', '权威目录'])('热点 SQL 对照 %s，同一在�
     const write = queries.indexOf(once('UPDATE stops SET '));
     const reserve = queries.indexOf('PRAGMA synchronous=FULL');
     const clear = queries.indexOf(once('DELETE FROM stops '));
-    expect(stopReads(queries)).toBe(mode === '权威目录' ? 17 : 10);
+    expect(stopReads(queries)).toBe(mode === '权威目录' ? 18 : 10);
     expect([
       stopReads(queries.slice(0, write)), stopReads(queries.slice(write + 1, reserve)), stopReads(queries.slice(clear + 1)),
-    ]).toEqual(mode === '权威目录' ? [7, 6, 4] : [4, 4, 2]);
+    ]).toEqual(mode === '权威目录' ? [8, 6, 4] : [4, 4, 2]);
     expect(h.stops.get('s')).toBeNull();
   }
   expect(h.prompts).toEqual(['a', 'a', 'a', 'a']);
   expect(h.onError).not.toHaveBeenCalled();
   // 每轮固定 17 次：批查、绑定读、未决检查、同步设置与读回、令牌与预留、开轮确认。
   const fixed = 1 + 1 + 4 + 4 + 5 + 2;
-  const rechecks = mode === '权威目录' ? 8 : 4;
+  // 目录模式在挂接观察者时和异步检查返回后各核对一次等待记录。
+  const rechecks = mode === '权威目录' ? 9 : 4;
   expect(samples.map(total => total - fixed - rechecks)).toEqual(Array(3).fill(mode === '权威目录' ? 31 : 28));
-  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 56 : 49));
+  expect(samples).toEqual(Array(3).fill(mode === '权威目录' ? 57 : 49));
   console.info('hot SQL', mode, samples);
 });
 

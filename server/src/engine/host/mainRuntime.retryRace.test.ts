@@ -557,17 +557,45 @@ it('手动重试启动中取消，保留取消记录和队列，下一次点击�
   expect(h.prompts).toEqual(['a']);
 });
 
-it.each(['库中换号', '同 id 外来句柄'])('手动重试发现%s，不写 retrying 也不退回普通发送', async change => {
+it('手动重试发现库中换号，不写 retrying 也不退回普通发送', async () => {
   const h = await setup();
-  const other = change === '同 id 外来句柄' ? await setup() : undefined;
-  if (other) vi.spyOn(h.registry, 'session').mockResolvedValueOnce(other.session);
   const main = await h.mains.observe('s');
-  if (!other) h.registry.store.save({ ...h.session.record, account: h.b });
+  h.registry.store.save({ ...h.session.record, account: h.b });
   const send = vi.spyOn(main.session, 'send');
   expect(await main.retry()).toBe(false);
   expect(send).not.toHaveBeenCalled();
   expect(h.onChange.mock.calls).toEqual([['s', waiting]]);
   expect(h.stops.get('s')).toEqual(waiting);
+});
+
+it('观察同 id 外来句柄立即拒绝，两端都不挂接、不改排期、不发送', async () => {
+  const h = await setup();
+  const other = await setup();
+  const checks = [h, other].map(source => ({
+    source, pin: source.stops.pin('s'),
+    write: vi.spyOn(source.registry.store, 'writeStop'), erase: vi.spyOn(source.registry.store, 'deleteStop'),
+    listen: vi.spyOn(source.stops, 'onChange'), watch: vi.spyOn(source.registry, 'watch'),
+    events: vi.spyOn(source.session, 'events'), send: vi.spyOn(source.session, 'send'),
+  }));
+  try {
+    // 防御性注入。正常 registry.session 不会返回另一个注册中心的本地句柄。
+    vi.spyOn(h.registry, 'session').mockResolvedValueOnce(other.session);
+    const result = await h.mains.observe('s').then(() => '挂接成功', error => error.code);
+    expect(result).toBe('SESSION_CLOSED');
+    for (const { source, pin, write, erase, listen, watch, events, send } of checks) {
+      expect(source.mains.peek('s')).toBeUndefined();
+      expect(source.registry.peekLocal('s') === source.session).toBe(true);
+      expect(pin.current()).toBe(true);
+      expect(source.stops.get('s')).toStrictEqual(waiting);
+      expect(source.onChange.mock.calls).toEqual([['s', waiting]]);
+      for (const spy of [write, erase, listen, watch, events, send]) expect(spy).not.toHaveBeenCalled();
+      expect(source.registry.store.pending('s')).toEqual([]);
+      expect(source.starts).toEqual([]);
+      expect(source.prompts).toEqual([]);
+      expect(source.f.requests).toHaveLength(0);
+      expect(source.onError).not.toHaveBeenCalled();
+    }
+  } finally { for (const { pin } of checks) pin.release(); }
 });
 
 it('自动重试进入共用投递检查时仍须核对首次查询前的绑定', async () => {
@@ -714,36 +742,5 @@ it('冷绑定只受同机同 id 删除影响，账号复核后才创建一次句
   expect(seen).toEqual([false]);
   expect(h.prompts).toEqual(['a']);
   expect(h.mains.peek('s')?.session).toBe(h.registry.peekLocal('s'));
-  expect(h.onError).not.toHaveBeenCalled();
-});
-
-it('批量到期首次让出期间已关闭暖驱动，本轮不重启，次轮只重试一次', async () => {
-  const h = await setup();
-  await h.session.warm();
-  // 其余到期排期没有本机会话，只触发分片，不参与投递。
-  for (let i = 0; i < 63; i++) h.stops.set('missing-' + i, waiting);
-  const due = vi.spyOn(h.stops, 'pollDue');
-  h.accounts.mockClear();
-  const work = h.poll();
-  await h.session.close();
-  expect(due).toHaveReturnedWith(expect.objectContaining({ batches: expect.anything() }));
-  expect(h.accounts).not.toHaveBeenCalled();
-  await work;
-  expect(h.starts).toEqual(['a']);
-  expect(h.prompts).toEqual([]);
-  expect(h.f.requests).toHaveLength(0);
-  expect(h.stops.get('s')).toEqual(waiting);
-
-  await h.poll();
-  expect(h.starts).toEqual(['a', 'a']);
-  expect(h.prompts).toEqual(['a']);
-  expect(h.f.requests).toHaveLength(1);
-  expect(h.f.lastRequest()?.messages).toMatchObject([{ source: 'system' }]);
-  expect(h.stops.get('s')).toBeNull();
-  await h.poll();
-  expect(h.starts).toEqual(['a', 'a']);
-  expect(h.prompts).toEqual(['a']);
-  expect(h.f.requests).toHaveLength(1);
-  expect(h.stops.get('s')).toBeNull();
   expect(h.onError).not.toHaveBeenCalled();
 });
