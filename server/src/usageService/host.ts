@@ -54,7 +54,8 @@ export async function openUsageHost(o: { dir: string; price?: () => PriceTable; 
     ledger = new Ledger({ hot, summary: storage.store('summary'), pool: partitions }, o.price ? livePrice(o.price) : price);
     await ledger.start();
     copy = createCopyArchive({ hot, partitions, now: o.now });
-    await copy.start();
+    // 首轮可能涉冷库 I/O，不阻塞 HTTP 监听；stop 会等待正在执行的轮次。
+    void copy.start().catch(error => console.warn('[usage-v2] 冷复制启动失败', error));
     mirror = createLegacySink(ledger);
     const revision = randomUUID();
     const port = createUsagePort(ledger, async () => ({

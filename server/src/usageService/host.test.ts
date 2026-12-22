@@ -7,6 +7,7 @@ import { ledger, type LedgerRequest } from '../ledger/sink.js';
 import { LedgerStore } from '../ledger/store.js';
 import { startServer } from '../server.js';
 import type { Ledger } from './ledger.ts';
+import type { Store } from '../storage/v1/core.ts';
 
 const loaded = vi.hoisted(() => vi.fn());
 vi.mock('./host.js', async original => {
@@ -120,6 +121,74 @@ it('队列满、回调抛错、查证未决均不影响旧账本，未知只查�
     }));
     expect(receipt).toHaveBeenCalledWith(submit.mock.calls[0][0].eventId);
   } finally { store.close(); }
+});
+
+it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热明细', async () => {
+  const dir = temp();
+  const root = path.join(dir, 'usage-v2');
+  const { openUsageHost } = await import('./host.js');
+  const { Store } = await import('../storage/v1/core.ts');
+  const archive = await import('./copyArchive.ts');
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  function rows(file: string, sql: string) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare(sql).all(); } finally { db.close(); }
+  }
+  const hot = path.join(root, 'usage.db');
+  const at = Date.now() - 2 * 86400000;
+  const month = 'm' + new Date(at).toISOString().slice(0, 7).replace('-', '');
+  const seed = await openUsageHost({ dir: root, now: () => at });
+  try {
+    seed.record({ ...row, at });
+    await vi.waitFor(() => {
+      expect(rows(hot, 'SELECT location FROM head WHERE NOT EXISTS (SELECT 1 FROM pending)')).toEqual([{ location: 'hot' }]);
+    }, { timeout: 5000 });
+  } finally { await seed.stop(); }
+  const before = rows(hot, 'SELECT * FROM detail');
+  expect(before).toHaveLength(1);
+  const head = rows(hot, 'SELECT * FROM head');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const write = Store.prototype.writeBatch;
+  const pending = vi.spyOn(Store.prototype, 'writeBatch').mockImplementationOnce(async function (this: Store, ...args) {
+    await gate;
+    return write.apply(this, args);
+  });
+  const create = archive.createCopyArchive;
+  const factory = vi.spyOn(archive, 'createCopyArchive').mockImplementationOnce(options => {
+    const copier = create(options);
+    vi.spyOn(copier, 'stop');
+    return copier;
+  });
+  const starting = startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
+  let listening = false;
+  void starting.then(() => { listening = true; }, () => {});
+  try {
+    await vi.waitFor(() => {
+      expect(pending).toHaveBeenCalledOnce();
+      expect(listening).toBe(true);
+    }, { timeout: 8000 });
+    const srv = await starting;
+    const status = await fetch(`http://127.0.0.1:${srv.port}/api/usage-v2/status`);
+    expect(await status.json()).toMatchObject({ enabled: true, copy: { copied: 0, failed: 0 } });
+    const copier = factory.mock.results[0].value;
+    let stopped = false;
+    const stopping = srv.stop().then(() => { stopped = true; });
+    await vi.waitFor(() => expect(copier.stop).toHaveBeenCalledOnce(), { timeout: 6000 });
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    expect(copier.stats()).toMatchObject({ copied: 1, failed: 0 });
+    expect(rows(hot, 'SELECT * FROM detail')).toEqual(before);
+    expect(rows(hot, 'SELECT * FROM head')).toEqual(head);
+    expect(rows(hot, 'SELECT month FROM usage_copy')).toEqual([{ month }]);
+    expect(rows(path.join(root, 'cold', `part-${month}.db`), 'SELECT * FROM detail')).toEqual(before);
+  } finally {
+    release();
+    pending.mockRestore();
+    factory.mockRestore();
+    await (await starting).stop();
+  }
 });
 
 it('实例锁冲突时启动降级，不影响旧账本', async () => {
