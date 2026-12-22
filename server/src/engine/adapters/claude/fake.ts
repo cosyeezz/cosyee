@@ -21,6 +21,8 @@ function gate() {
 /** 只看 argv、stdin 和 CLI 收到的配置文件。不会从 DriverStart 或策略对象反推请求。 */
 export class FakeClaude {
   readonly scripts: ScriptStep[][] = [];
+  readonly interruptText = new Map<string, string>();
+  readonly heldGates = new Map<string, 'waiting' | 'discarded' | 'continued'>();
   readonly requests: ModelRequest[] = [];
   readonly processes: { args: readonly string[]; env?: NodeJS.ProcessEnv; stdin: Json[]; send(msg: Json): void; stopped: boolean }[] = [];
   private waits = new Map<string, ReturnType<typeof gate>>();
@@ -131,7 +133,11 @@ export class FakeClaude {
       let background: string | undefined;
       for (const step of steps) {
         switch (step.kind) {
-          case 'gate': await this.wait(step.id).entered; break;
+          case 'gate':
+            if (step.holdAfterInterrupt) this.heldGates.set(step.id, 'waiting');
+            await this.wait(step.id).entered;
+            if (step.holdAfterInterrupt) this.heldGates.set(step.id, generation !== epoch ? 'discarded' : 'continued');
+            break;
           case 'text': assistant({ type: 'text', text: step.text }); break;
           case 'tool': {
             const id = crypto.randomUUID();
@@ -213,11 +219,16 @@ export class FakeClaude {
             if (r.settings.permissions) settings.permissions = r.settings.permissions;
             response(key);
             break;
-          case 'interrupt':
+          case 'interrupt': {
+            const text = active && this.interruptText.get(active.messages[0]?.messageId);
+            if (text) send({ type: 'stream_event', parent_tool_use_id: null, event: {
+              type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text },
+            } });
             epoch++;
             response(key);
             setImmediate(() => result({ stop_reason: 'aborted' }));
             break;
+          }
           case 'rewind_conversation': response(key, { rewound: true }); break;
           case 'cancel_async_message': response(key, { cancelled: pending.delete(r.message_uuid) }); break;
           default: response(key);

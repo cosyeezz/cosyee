@@ -32,10 +32,12 @@ export function environment(account: DriverAccount) {
   return Object.assign(env, account.env);
 }
 
-export function execute(ctx: DriverContext, args: string[], cwd: string, account?: DriverAccount) {
+/** 只给本机启动器的归属信息，不进入命令行、进程环境或协议。 */
+export const claudeLaunch = Symbol('claudeLaunch');
+export function execute(ctx: DriverContext, args: string[], cwd: string, account?: DriverAccount, sessionId?: string) {
   try {
-    return ctx.spawn(ctx.cli?.command ?? 'claude', [...ctx.cli?.args ?? [], ...args],
-      { cwd, env: account && environment(account) });
+    const options = { cwd, env: account && environment(account), [claudeLaunch]: { account, sessionId } };
+    return ctx.spawn(ctx.cli?.command ?? 'claude', [...ctx.cli?.args ?? [], ...args], options);
   } catch (error) {
     if (error instanceof EngineFault) throw error;
     throw fault('ENGINE_UNAVAILABLE', 'Claude CLI 启动失败');
@@ -172,7 +174,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
       }
     }
     if (spec.resources.cosyeeTools.length && !process.env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '3600000';
-    const proc = execute(ctx, args, spec.cwd, { ...spec.account, env });
+    const proc = execute(ctx, args, spec.cwd, { ...spec.account, env }, spec.ephemeral ? undefined : spec.sessionId);
     return new ClaudeCli(ctx, proc, onFrame, onExit, onLost, cleanup);
   } catch (error) {
     await cleanup();

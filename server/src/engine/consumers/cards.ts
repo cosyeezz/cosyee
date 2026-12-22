@@ -142,6 +142,20 @@ export class SessionCards {
     return true;
   }
 
+  accepts(id: string, reply: PromptReply) {
+    const entry = this.entries.get(id);
+    if (!entry || entry.replying) return false;
+    switch (entry.prompt.kind) {
+      case 'question': return reply.kind === 'skip' || (reply.kind === 'answer' && !!reply.answers
+        && typeof reply.answers === 'object' && !Array.isArray(reply.answers)
+        && Object.values(reply.answers).every(v => typeof v === 'string'));
+      case 'intent': return reply.kind === 'intentConfirm' || (reply.kind === 'intentCorrect' && typeof reply.text === 'string');
+      case 'compact': return reply.kind === 'compactChoice' && ['check', 'direct', 'handoff'].includes(reply.choice);
+      case 'plan': return reply.kind === 'approve' || (reply.kind === 'revise' && typeof reply.feedback === 'string');
+      default: return false;
+    }
+  }
+
   async reply(id: string, reply: PromptReply, auto = false): Promise<ReplyResult> {
     const entry = this.entries.get(id);
     if (!entry || entry.replying) return { ok: false, reason: 'stale' };
@@ -162,12 +176,13 @@ export class SessionCards {
       entry.replying = true;
       try {
         const result = await this.session.reply(id, reply);
+        if (!result.ok && auto) this.options.onError?.(fault('CONFLICT', '自动批准未被受理'));
         if (!result.ok && result.reason !== 'stale') return result;
         if (result.ok && reply.kind === 'approve') this.options.onApproved?.(id, auto);
         return result;
       } finally {
         entry.replying = false;
-        if (!this.session.state().requests.some((r) => r.requestId === id)) {
+        if (this.entries.get(id) === entry && !this.session.state().requests.some((r) => r.requestId === id)) {
           this.drop(id);
           this.changed();
         }
@@ -181,6 +196,15 @@ export class SessionCards {
   private drop(id: string) {
     clearTimeout(this.entries.get(id)?.timer);
     this.entries.delete(id);
+  }
+
+  cancelIntent(id: string) {
+    const entry = this.entries.get(id);
+    if (!entry?.intent) return false;
+    this.drop(id);
+    entry.intent({ outcome: 'cancelled' });
+    this.changed();
+    return true;
   }
 
   cancel() {

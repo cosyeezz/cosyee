@@ -48,6 +48,8 @@ export interface AccountOptions {
   accounts: ClaudeAccounts;
   /** 宿主机原有的共享目录（其他账号的 projects 链接指向这里）。 */
   baseHome?: string;
+  /** 本机账号服务合并凭据文件、SQLite 元数据和分组模型。不可再回退到裸文件。 */
+  resolveApi?(id: string, dir: string | null): ApiConfig | null;
   platform?: NodeJS.Platform;
   placement?: () => Pick<Placement, 'fetch' | 'spawn' | 'resolve'>;
   /** 注册或更新指定账号的网关路由，返回只监听回环的 Claude API 入口。 */
@@ -107,7 +109,8 @@ export class AccountSites {
     }
     const home = dir ?? this.base;
     if (!(await fs.stat(home).catch(() => null))?.isDirectory()) throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号目录不可用');
-    const api = withEffectiveModels(await readApiConfigAsync(dir), apiGroups ?? {});
+    const api = this.o.resolveApi ? this.o.resolveApi(id, dir)
+      : withEffectiveModels(await readApiConfigAsync(dir), apiGroups ?? {});
     if ((entry.api || entry.kiro || entry.codebuddy) && !api ||
         entry.codebuddy?.accountId !== api?.codebuddy?.accountId || !!entry.kiro !== !!api?.kiro) {
       throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号配置不可用');

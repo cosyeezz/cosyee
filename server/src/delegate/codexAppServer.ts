@@ -822,6 +822,7 @@ export class CodexPool {
   private modelRequestSeq = 0;
   private readonly modelLatestRequest = new Map<string, number>();
   private generation = 0;
+  private closing?: Promise<void>;
   /** 运行期发现协议不兼容（-32601 / 子命令不认识）时的原因；null = 正常 */
   private incompatible: string | null = null;
 
@@ -888,6 +889,7 @@ export class CodexPool {
   }
 
   private getBucket(key: string, accountId: string, cwdKey: string): CwdPool {
+    if (this.closing) throw new Error('已关闭');
     let b = this.buckets.get(key);
     if (!b) {
       b = { accountId, cwdKey, procs: [], waiters: [] };
@@ -2097,6 +2099,15 @@ export class CodexPool {
       }
     }
     return null;
+  }
+
+  /** 服务最终关闭时连同空闲的模型枚举进程一起等待。同步退出钩子仍用 dispose。 */
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    const pending = [...this.buckets.values()].flatMap(b => b.procs.map(proc => proc.whenClosed()));
+    this.closing = Promise.all(pending).then(() => {});
+    this.dispose();
+    return this.closing;
   }
 
   /** 杀掉所有进程、清定时器 */
