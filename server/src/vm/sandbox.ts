@@ -383,7 +383,9 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
   };
   try {
     await vm.ensure();
+    o.report('正在检查虚拟机浏览器，首次安装需要下载运行环境，可能需要几分钟。');
     await ensureBrowserRuntime(vm);
+    o.report('虚拟机浏览器检查通过，正在启动隔离环境。');
     const prepared = await vm.exec(['sh', '-eu', '-c', prepareBrowser, 'browser-prep', spec.dataDir], { timeoutMs: 30_000 });
     const match = /^(\d+) (\d+) (created|existing)$/.exec(prepared.stdout.trim());
     if (prepared.code !== 0 || !match) throw unavailable();

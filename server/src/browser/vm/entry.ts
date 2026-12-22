@@ -125,13 +125,13 @@ export class VmBrowserEntry {
         }) };
       }
       if (method !== 'POST') throw unsupported();
+      if (agent !== (path === '/api/browser/agent/vm')) throw new HttpError(403, '请使用对应的浏览器入口');
       const stop = /^\/api\/browser\/profiles\/([^/]+)\/stop$/.exec(path);
       if (stop) {
         await this.facade?.stop(decodeURIComponent(stop[1]));
         return { ok: true };
       }
       const isAgent = path === '/api/browser/agent/vm';
-      if (agent !== isAgent) throw new HttpError(403, '请使用对应的浏览器入口');
       if (!isAgent && !['/api/browser/tab', '/api/browser/open', '/api/browser/control'].includes(path)) throw unsupported();
       const actor = agent ? lookup(body.caller) : user;
       if (agent && actor.kind === 'user') throw new HttpError(403, '代理不能以用户身份操作浏览器');
@@ -139,6 +139,8 @@ export class VmBrowserEntry {
       const action = isAgent || path === '/api/browser/tab' ? body.action : path.slice('/api/browser/'.length);
       if (!['open', 'new', 'switch', 'close', 'control', 'give', 'input', 'screenshot', 'list'].includes(String(action))) throw unsupported();
       const url = action === 'open' || (action === 'new' && body.url) ? normalizeUrl(typeof body.url === 'string' ? body.url : '') : undefined;
+      if ((action === 'switch' || action === 'give' || (!agent && action === 'close')) &&
+          (typeof body.targetId !== 'string' || !body.targetId)) throw new HttpError(400, '缺少标签页标识');
       const s = await this.open(id, actor);
       let target = typeof body.targetId === 'string' && body.targetId || this.target(id, s, actor);
       if (action === 'list') return s.list(actor, target);
@@ -161,12 +163,15 @@ export class VmBrowserEntry {
           await s.control(actor, target, body.owner); break;
         case 'give': {
           const to = lookup(resolveTransferTarget(String(body.to ?? ''), actor.caller));
+          const from = s.list(actor).tabs.find(t => t.targetId === target)!.owner.caller;
+          // 移交接收方可能从未打开过面板，也必须登记，以便委派结束时归还。
+          if (await this.open(id, to) !== s) throw noExit();
           await s.give(actor, target, to);
-          return { targetId: target, to };
+          return { ok: true, targetId: target, from, to: to.caller, changed: from !== to.caller, bound: false };
         }
         default: throw unsupported();
       }
-      return { ok: true };
+      return { ok: true, targetId: target };
     } catch (error) { throw asHttp(error); }
   }
 
@@ -190,6 +195,15 @@ export class VmBrowserEntry {
       const s = this.manager?.current(id);
       let next: string | undefined;
       try { next = s && this.target(id, s, user); } catch { return; }
+      if (view === 'state' && s) {
+        const tabs = s.list(user, next);
+        send(tabs);
+        const tab = tabs.tabs.find(t => t.active);
+        send({ type: 'cosyee_state', display: 'hidden', viewing: next ?? null, paused: tab?.paused ?? false,
+          tabOwner: tab?.owner ?? null, ai: { active: false } });
+        watching = next;
+        return;
+      }
       if (next === watching) return;
       watching = next;
       const version = ++generation;
@@ -202,18 +216,31 @@ export class VmBrowserEntry {
       }).catch(e => { if (generation === version) error(asHttp(e).message); });
     } };
     ws.once('close', close); ws.once('error', close);
+    // 按顺序提交按下/松开事件，防止第二个事件撞上客体仍在处理的第一个事件。
+    let inputs = Promise.resolve();
+    let pending = 0;
     ws.on('message', async data => {
       if (closed || view === 'state') return;
       try {
         const msg = JSON.parse(data.toString());
-        if (msg.type === 'cast_visible') visible = msg.visible === true;
-        else if (!['ack', 'input_mouse', 'input_keyboard', 'input_text'].includes(msg.type)) throw unsupported();
-        await watcher?.receive(msg);
+        if (msg.type === 'cast_visible' || msg.type === 'ack') {
+          if (msg.type === 'cast_visible') visible = msg.visible === true;
+          await watcher?.receive(msg);
+          return;
+        }
+        if (!['input_mouse', 'input_keyboard', 'input_text'].includes(msg.type)) throw unsupported();
+        if (!watcher || !visible) throw new HttpError(409, '请等待浏览器画面就绪');
+        if (pending >= 64) throw new HttpError(429, '输入过快，请稍后重试');
+        const current = watcher;
+        pending++;
+        inputs = inputs.then(async () => {
+          if (!closed && current === watcher) await current.receive(msg);
+        }).catch(e => error(asHttp(e).message)).finally(() => { pending--; });
       } catch (e) { error(asHttp(e).message); }
     });
     try {
       if (view === 'full') {
-        if (!this.manager?.current(id)) send({ type: 'cosyee_state', display: 'closed', progress: '正在准备虚拟机浏览器，首次安装可能需要几分钟。' });
+        if (!this.manager?.current(id)) send({ type: 'cosyee_state', display: 'closed', progress: '正在检查账号出口并准备虚拟机浏览器，首次安装可能需要几分钟。' });
         const s = await this.open(id, user);
         if (!closed && !s.count) await s.create(user);
       }

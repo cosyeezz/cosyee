@@ -72,7 +72,8 @@ async function api(route, query, body) {
   });
   let response, text;
   try {
-    response = await request(auth);
+    const progress = route === 'vm' ? setTimeout(() => console.error('正在等待虚拟机浏览器，首次安装运行环境可能需要几分钟。'), 3000) : undefined;
+    response = await request(auth).finally(() => clearTimeout(progress));
     if (!hint && [401, 403].includes(response.status)) {
       const fresh = resolveRetryAgentApi(auth);
       if (fresh) {
