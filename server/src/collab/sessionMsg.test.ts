@@ -203,6 +203,25 @@ describe('session_send 新建会话', () => {
     db.close();
   });
 
+  it('跨机整理轮只传纪要包和旧端可读的正文，不传账号设置', async () => {
+    const b = setup({ self: 'mac-b', existing: [] });
+    const a = setup({ peers: new Map([['mac-b', peer('mac-b')]]), fetch: async (_url, init) => {
+      b.mailbox.receive(JSON.parse(String(init?.body)));
+      return new Response('{}');
+    } });
+    const files = [{ path: 'notes.md', data: 'YQ==' }];
+    Object.assign(a.manager, { takeRemoteHandoff: () => ({ files, fallback: '旧端文本' }) });
+    try {
+      const sent = await a.messenger.send(FROM, { machine: 'mac-b', message: '交接说明' });
+      expect(sent).toMatchObject({ ok: true, remoteHandoff: true });
+      await waitUntil(() => b.manager.delivered.length === 1);
+      expect(b.manager.delivered[0]).toMatchObject({ notesBundle: files, text: expect.stringContaining('旧端文本') });
+      expect(b.manager.delivered[0].handoff).toBeUndefined();
+    } finally {
+      for (const side of [a, b]) { side.mailbox.stop(); side.db.close(); }
+    }
+  });
+
   it('跨机新建不带 cwd 时 payload 没有 cwd，由对端用协作工作空间', async () => {
     const sent: MailEnvelope[] = [];
     const fetchMock = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {

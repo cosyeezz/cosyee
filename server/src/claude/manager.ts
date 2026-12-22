@@ -96,7 +96,7 @@ import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosy
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
-import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE } from './handoff.js';
+import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from './handoff.js';
 import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost, type CompactFlow, type HeldMessage } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
@@ -105,6 +105,8 @@ import { estimateCompactCosts, pickSubscriptionUsdPer100 } from './compactCost.j
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
+import { createDecisionHost, type DecisionHost } from '../engine/host/decisions.js';
+import { notesPrompt, renderNotes, type NoteFile } from '../notes/index.js';
 import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
@@ -980,6 +982,7 @@ export class Manager {
   private readonly promptStore?: PromptStore;
   /** 主会话纪要持久化存储 */
   private readonly decisionStore?: DecisionStore;
+  private readonly decisions?: DecisionHost;
   private readonly promptCountdown?: () => PromptCountdownSettings;
   private readonly translationStore?: Pick<TranslationStore, 'delete'>;
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 stdin */
@@ -1183,7 +1186,14 @@ export class Manager {
     this.engineDefaults = opts.engineDefaults;
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
-    this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir) : undefined);
+    this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir, {
+      cwdOf: id => this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual?.local.store.get(id)?.cwd
+        ?? this.dots.getInflight?.(id)?.cwd ?? this.stops?.get(id)?.cwd,
+    }) : undefined);
+    if (this.decisionStore) this.decisions = createDecisionHost({
+      store: this.decisionStore, notesPrompts: true, now: this.now,
+      onChange: (sessionId, items, archived) => this.emit(sessionId, { t: 'decisions', sessionId, items, archived }),
+    });
     this.promptCountdown = opts.promptCountdown;
     if (opts.priceTable) this.priceTable = opts.priceTable;
     this.ledgerWindows = opts.ledgerWindows;
@@ -2495,9 +2505,9 @@ export class Manager {
   setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null): void {
     this.sessionSender = fn && (async (id, args) => {
       const active = this.activeHandoffs.get(id);
-      // 仅本机新建消费交接设置。发往已有会话或指定机器的消息仍走原路径。
+      // 发往已有会话或整理轮开始前的跨机消息，不是交接。
       if (!active || (typeof args.session_id === 'string' && args.session_id.trim()) ||
-          (typeof args.machine === 'string' && args.machine.trim())) return fn(id, args);
+          (!active.writer && typeof args.machine === 'string' && args.machine.trim())) return fn(id, args);
       const pending = active.pending;
       if (!active.writer) return { ok: false, error: '尚未开始整理交接说明' };
       if (active.sending || !pending) return { ok: false, error: '交接说明已发送或正在发送，请勿重复新建会话' };
@@ -2505,7 +2515,11 @@ export class Manager {
       let result: SessionSendResult | undefined;
       try {
         result = await fn(id, args);
-        if (result.ok) active.msgId = result.msgId;
+        if (result.ok) {
+          active.msgId = result.msgId;
+          // 跨机没有本地投递回调，以持久化入箱为准，失败仍走信箱通知。
+          if (result.remoteHandoff) this.handoffDelivery(id, result.msgId, result.sessionId);
+        }
         return result;
       } finally {
         active.sending = false;
@@ -2546,6 +2560,7 @@ export class Manager {
     createCwd?: string;
     /** 交接任务：新建会话时绑定到该账号并用指定模型 / 思考程度（校验不过退回服务端默认配置） */
     handoff?: HandoffChoice;
+    notesBundle?: NoteFile[];
     /** 定时任务预检时的目标与原绑定。目录查询后必须仍然一致。 */
     strictAccount?: ScheduledAccount;
     /** 交接的原会话 id：新建且带 handoff 时记为新会话的来源 */
@@ -2619,8 +2634,15 @@ export class Manager {
       }
     }
     if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
-    // 交接新建会话：纪要由原会话整理进交接说明，这里不复制；只提示新会话别把旧内容抄回纪要
-    if (creating && p.handoff) this.queueInitNote(p.toId, HANDOFF_DECISIONS_NOTE);
+    if (creating && (p.handoff || p.notesBundle)) {
+      const copied = this.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
+      this.queueInitNote(p.toId, copied ? HANDOFF_NOTES_COPIED_NOTE : HANDOFF_DECISIONS_NOTE);
+      // 整理指令在目标目录确定前发出；晚到的复制失败不能让新会话丢掉约束。
+      if (!copied && p.handoffFrom) {
+        const fallback = this.handoffNotesText(p.handoffFrom);
+        if (fallback) this.queueInitNote(p.toId, fallback);
+      }
+    }
     this.sendInternal(p.toId, cwd!, p.text, config, {
       isNew: creating,
       msgId: p.msgId,
@@ -2714,6 +2736,39 @@ export class Manager {
       }
     }
     return { ok: true };
+  }
+
+  private copyNotes(source: string | NoteFile[] | undefined, id: string, cwd: string): boolean {
+    const notes = this.decisionStore?.notes;
+    if (!notes || !source) return false;
+    try {
+      const copied = typeof source === 'string' ? notes.copyTo(source, id, cwd) : notes.importBundle(id, source, cwd);
+      if (copied) this.refreshDecisions(id);
+      return copied;
+    } catch (error) {
+      console.warn('[notes] 复制纪要失败', id, error);
+      return false;
+    }
+  }
+
+  private handoffNotesText(id: string): string {
+    try { return renderNotes(this.decisionStore?.notes.raw(id) ?? ''); }
+    catch (error) {
+      console.warn('[notes] 读取交接纪要失败', id, error);
+      return '';
+    }
+  }
+
+  /** 跨机只消费正在整理的交接，不把本机账号设置发往对端。 */
+  takeRemoteHandoff(id: string) {
+    if (!this.activeHandoffs.get(id)?.sending || !this.takePendingHandoff(id)) return;
+    const fallback = this.handoffNotesText(id);
+    try {
+      return { files: this.decisionStore?.notes.exportBundle(id) ?? [], fallback };
+    } catch (error) {
+      console.warn('[notes] 导出纪要失败', id, error);
+      return { files: [], fallback };
+    }
   }
 
   /** 一次性消费本次交接的目标。长时间整理不会让设置失效。 */
@@ -3580,7 +3635,8 @@ export class Manager {
       held: [...opts.held],
     };
     this.compression.begin(id, flow);
-    const checkText = this.compression.checklist(id);
+    const checklist = this.compression.checklist(id);
+    const checkText = (this.dualFor(id) && this.decisions?.compactContext({ sessionId: id, phase: 'before' })) ?? checklist;
     try {
       this.sendToRunner(id, cwd, checkText, config, { isNew: opts.isNew, origin: 'compact-check', source: 'system' });
     } catch (e) {
@@ -4492,10 +4548,13 @@ export class Manager {
     const engine = runner?.engine ?? this.engineIdOf(id);
     const disabledTools = this.denyForSession(id, profile, engine);
     const disabledAgents = profile.disabledAgents;
+    const note = this.dualFor(id) && this.decisionStore
+      ? (disabledTools.includes('mcp__cosyee__record_decision') ? '' : notesPrompt(path.dirname(this.decisionStore.filePath(id))))
+      : undefined;
     if (engine !== 'claude') {
       const cwd = runner?.cwd ?? this.cwdOf.get(id);
       return bridgePromptParts({
-        engine, cwd, disabledTools, disabledAgents,
+        engine, cwd, disabledTools, disabledAgents, notesPrompt: note,
         permissionMode: runner instanceof AgyEngine
           ? runner.promptPermissionMode
           : (runner?.config ?? this.configs?.get(id))?.permissionMode,
@@ -4505,7 +4564,7 @@ export class Manager {
     }
     return assembleMainPrompt({
       planMode: !disabledTools.includes('EnterPlanMode'),
-      intentTools: true,
+      intentTools: true, notesPrompt: note,
       delegate: disabledTools.includes(DELEGATE_TOOL_NAME)
         ? null
         : { enabled: enabledDelegateCoreAgents(disabledAgents), template: guidanceTemplate() },
@@ -4934,7 +4993,7 @@ export class Manager {
     nativeId: string | undefined, onNativeId: (nativeId: string) => void) {
     const id = init.sessionId;
     return this.dual!.create({
-      engine, init, accountId, nativeId, onNativeId,
+      engine, init: { ...init, decisions: this.decisions }, accountId, nativeId, onNativeId,
       // Claude 走帧采集，委派走 Jobs。只用已绑定账号，不回退到默认账号类型。
       onMainUsage: engine === 'claude' ? undefined : (u, effort) => {
         const input = u.input ?? 0, read = u.cacheRead ?? 0, create = u.cacheWrite ?? 0;
@@ -5342,6 +5401,7 @@ export class Manager {
             this.capabilities?.succeeded(capabilities, this.settingsCache.get(id)?.model ?? runner.config.model);
           }
           capabilities?.endTurn();
+          if (isV2(runner) && this.runners.get(id) === runner) this.refreshDecisions(id, info);
           this.onRunnerTurnEnd(id, runner, cwd, info);
           this.handoffTurnEnded(id, runner);
         },
@@ -7167,6 +7227,7 @@ export class Manager {
     if (!nativeId && this.accounts && srcAccountId) this.accounts.bind(res.sessionId, srcAccountId);
     // 新开的分支会话自动置顶
     this.cwdOf.set(res.sessionId, dir);
+    this.copyNotes(id, res.sessionId, dir);
     if (this.pins?.autoPin(res.sessionId, dir)) this.notifySidebar();
     this.changed(dir);
     return res;
@@ -7265,6 +7326,7 @@ export class Manager {
       const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
       if (this.accounts && srcAccountId) this.accounts.bind(newId, srcAccountId);
     }
+    if (this.copyNotes(id, newId, cwd)) this.queueInitNote(newId, HANDOFF_NOTES_COPIED_NOTE);
     const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
     this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
     this.cwdOf.set(newId, cwd);
@@ -7360,8 +7422,10 @@ export class Manager {
       const completed = new Promise<void>(resolve => { finish = resolve; });
       if (locked.size) this.activePurges.add(completed);
       return {
-        remove: (id: string) => {
+        remove: (id: string, cwd?: string) => {
           if (locked.has(id) && this.purging.has(id)) this.dual!.local.store.remove(id);
+          // 冷会话也要保留位置到 forgetSession 清完纪要之后。
+          if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
         },
         release: () => {
           release();
@@ -7390,6 +7454,7 @@ export class Manager {
     const handoff = this.activeHandoffs.get(id);
     if (handoff) this.endHandoff(id, handoff);
     this.drafts.delete(id);
+    if (!opts?.ghost) this.decisionStore?.delete(id);
     this.cwdOf.delete(id);
     this.clearSessionAccountCache(id);
     this.pendingInitNotes.delete(id);
@@ -7436,7 +7501,6 @@ export class Manager {
     this.plans?.forget(id);
     this.queueStore?.delete(id);
     this.promptStore?.delete(id);
-    this.decisionStore?.delete(id);
     this.translationStore?.delete(id);
     abortSessionSecretWaiters(id);
     void this.delegateRecord?.deleteSession(id);
@@ -8547,7 +8611,9 @@ export class Manager {
     const digest = active.jobs.handoffDigest();
     active.notifications = digest?.notifications;
     const heldTexts = opts.compactHeld ? this.remainingCompactHeld(id, opts.compactHeld).map(h => h.text) : opts.heldTexts;
-    const handoffText = buildHandoffInstruction(this.decisionStore?.list(id) ?? [], heldTexts, digest?.text);
+    // 目标 id 和 cwd 要到 session_send 才确定，不能提前复制，否则会漏掉整理轮的补记。
+    const items = this.decisionsOf(id);
+    const handoffText = buildHandoffInstruction(items, heldTexts, digest?.text, items.length ? { notesCopied: true } : undefined);
     this.sendInternal(id, cwd, handoffText, config, { source: 'system', skipCompactCheck: true, handoff: active });
     // 交接指令已发出：停止记录（原请求）不再需要，新一轮若再次失败会重新记录
     this.stops?.clear(id);
@@ -9541,6 +9607,21 @@ export class Manager {
   /** 通知所有前端：意图确认卡 / 计划卡倒计时设置变了 */
   notifyPromptCountdown(value: PromptCountdownSettings): void {
     this.broadcast({ t: 'promptCountdown', value });
+  }
+
+  private refreshDecisions(sessionId: string, info?: TurnEndInfo): void {
+    if (info?.compactedInTurn || info?.interrupted || info?.ok === false) this.decisions?.resetCycle(sessionId);
+    if (!this.decisions || !this.hasSubscribers(sessionId)) return;
+    try {
+      this.emit(sessionId, { t: 'decisions', sessionId, ...this.decisions.snapshot(sessionId) });
+    } catch (error) {
+      // 文件正在被替换时，面板刷新失败不能打断轮末收尾。
+      console.warn('[notes] 刷新纪要失败', sessionId, error);
+    }
+  }
+
+  noteDetail(id: string, n: string): string | null {
+    return this.decisionStore?.notes.detail(id, n) ?? null;
   }
 
   /** 读取会话纪要列表 */

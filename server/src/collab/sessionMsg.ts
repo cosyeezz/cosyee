@@ -3,6 +3,7 @@
 // 接收方分发 session.msg：先写 local_turn，再经 Manager 投递，投递成功才标已处理；永久失败给发送方会话插入失败通知。
 import { isEngineId } from '../engine/sessionEngines.js';
 import { randomUUID } from 'node:crypto';
+import type { NoteFile } from '../notes/index.js';
 import { appendSessionMsgFooter, CODEX_EFFORTS, isSafeEffortValue, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
 import type { CollabDb, MailInRow, MailOutRow } from './db.js';
@@ -50,7 +51,7 @@ export const SESSION_SEND_TOOL = {
 export type SessionMsgMode = 'steer' | 'queue';
 
 export type SessionSendResult =
-  | { ok: true; msgId: string; sessionId: string; created?: boolean }
+  | { ok: true; msgId: string; sessionId: string; created?: boolean; remoteHandoff?: boolean }
   | { ok: false; error: string };
 
 /** 工具成功返回的文本：已有会话只给消息 id；新建时一并给出新会话 id */
@@ -79,6 +80,7 @@ export interface SessionMsgPayload {
   /** 交接任务（仅本机新建会话时由发送方消费 pendingHandoff 后带上）：新会话用的账号 / 模型 / 思考程度 */
   handoff?: HandoffChoice;
   text: string;
+  notesBundle?: NoteFile[];
   mode: SessionMsgMode;
 }
 
@@ -91,6 +93,7 @@ export interface SessionMsgFailedPayload {
 }
 
 export interface SessionMsgDelivery {
+  notesBundle?: NoteFile[];
   toId: string;
   text: string;
   msgId: string;
@@ -116,6 +119,7 @@ export interface SessionMsgManager {
   cwdOfSession(id: string): Promise<string | null>;
   /** 一次性取走发送方本轮整理的目标设置。 */
   takePendingHandoff?(sessionId: string): HandoffChoice | null;
+  takeRemoteHandoff?(sessionId: string): { files: NoteFile[]; fallback: string } | undefined;
   /** 返回 true 表示本机交接设置已失效，结束这次投递并解除原会话的委派冻结。 */
   rejectHandoffDelivery?(fromId: string, msgId: string, toId: string, error: unknown): boolean;
 }
@@ -243,7 +247,8 @@ export class SessionMessenger {
       if (creating) cwd = cwdRaw || undefined;
     }
 
-    // 交接：只在本机新建（不带 session_id 也不带 machine）时消费待交接记录；带 session_id 或 machine 的调用不消费
+    // 账号和模型只在本机套用。跨机只从整理轮取文件，旧端仍可读消息正文。
+    const remote = creating && target ? this.manager.takeRemoteHandoff?.(fromSessionId) : undefined;
     const handoff = creating && !machineRaw ? (this.manager.takePendingHandoff?.(fromSessionId) ?? null) : null;
     const msgId = randomUUID();
     const newSessionId = creating ? randomUUID() : toSession;
@@ -256,7 +261,8 @@ export class SessionMessenger {
       ...(creating ? { create: true } : {}),
       ...(cwd ? { cwd } : {}),
       ...(handoff ? { handoff } : {}),
-      text: message,
+      ...(remote ? { notesBundle: remote.files } : {}),
+      text: remote?.fallback ? `${message}\n\n${remote.fallback}` : message,
       mode,
     };
     try {
@@ -266,7 +272,7 @@ export class SessionMessenger {
       return fail(`消息写入信箱失败：${errMsg(e)}`);
     }
     return creating
-      ? { ok: true, msgId, sessionId: newSessionId, created: true }
+      ? { ok: true, msgId, sessionId: newSessionId, created: true, ...(remote ? { remoteHandoff: true } : {}) }
       : { ok: true, msgId, sessionId: toSession };
   }
 
@@ -311,6 +317,7 @@ export class SessionMessenger {
         mode: mode === 'queue' ? 'later' : 'next',
         source: 'peer',
         ...(creating ? { createCwd: cwd } : {}),
+        ...(creating && !isSelf && Array.isArray(raw.notesBundle) ? { notesBundle: raw.notesBundle } : {}),
         ...(handoff ? { handoff } : {}),
         ...(creating && isSelf && isSafeId(fromSession)
           ? (handoff ? { handoffFrom: fromSession } : { sendFrom: fromSession })

@@ -32,6 +32,24 @@ const text = (value: string, isError = false): CosyeeToolResult => ({
   ...(isError ? { isError: true } : {}),
 });
 
+/** 兼容应用现用的压缩端口。首次只登记清单，不能提前让 advisor 在轮末发起压缩。 */
+export function requestAppCompaction(
+  host: DecisionHost, call: CosyeeToolCall,
+  init: Pick<import('../../claude/runner.js').RunnerInit, 'compression' | 'advisor'>,
+  onRequest?: () => void,
+) {
+  const result = host.request_compaction(call);
+  if (result.isError) return result;
+  const focus = host.takeCompactRequest(call.sessionId);
+  if (focus === null) init.compression?.checklist();
+  else {
+    onRequest?.();
+    if (init.compression) init.compression.request(focus);
+    else init.advisor?.request(focus);
+  }
+  return result;
+}
+
 /** 纪要工具与压缩上下文的宿主处理器（只依赖 DecisionStore，不访问生产状态）。 */
 export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
   const { store, now = Date.now, onChange, notesPrompts = false } = options;
@@ -65,7 +83,8 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
     }
     const args = call.args ?? {};
     const focus = typeof args.focus === 'string' ? cleanCompactFocus(args.focus) : '';
-    compactRequests.set(call.sessionId, focus);
+    // 新链路先让模型整理，第二次提交的才是接力重点。
+    if (!notesPrompts || checklistIssued.has(call.sessionId)) compactRequests.set(call.sessionId, focus);
     if (checklistIssued.has(call.sessionId)) {
       return text('Compaction scheduled. End your turn now with a one-line status.');
     }

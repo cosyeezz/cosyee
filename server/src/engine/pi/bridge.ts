@@ -20,6 +20,8 @@ import { appDelegateContext } from '../host/appToolsDelegate.js';
 import { planReason } from '../kit/plan.js';
 import { ccTool } from '../kit/toolNames.js';
 import type { PiEngine } from './index.js';
+import { RECORD_NOTE_TOOL } from '../../notes/index.js';
+import { requestAppCompaction } from '../host/decisions.js';
 import { decisionText } from '../kit/tools.js';
 import { EngineFault, type CosyeeToolResult } from '../contract.js';
 import { hostedName } from '../tools/hosted.js';
@@ -138,13 +140,16 @@ export class PiBridge {
           const res = await init.sessionSend?.(init.sessionId, args);
           return res?.ok ? result(sessionSendOkText(res)) : result(res?.error ?? '会话间消息暂不可用', true);
         } },
-        { def: RECORD_DECISION_TOOL, call: async args => {
+        { def: init.decisions ? RECORD_NOTE_TOOL : RECORD_DECISION_TOOL, call: async args => {
+          if (init.decisions) return init.decisions.record_decision({ sessionId: init.sessionId, name: 'record_decision', args });
           const text = args.all ?? args.text;
           if (typeof text !== 'string') return result('Missing decision', true);
           const res = engine.recordDecision(text, args.all !== undefined);
           return res.ok ? result(decisionText(res.count, args.all !== undefined)) : result(res.error, true);
         } },
         { def: REQUEST_COMPACTION_TOOL, call: async args => {
+          if (init.decisions) return requestAppCompaction(init.decisions,
+            { sessionId: init.sessionId, name: 'request_compaction', args }, init, () => engine.requestCompaction());
           const focus = typeof args?.focus === 'string' ? args.focus : '';
           engine.requestCompaction();
           if (init.compression) return result(init.compression.request(focus));

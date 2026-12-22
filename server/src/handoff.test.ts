@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref, SessionConfig } from '@cosyee/shared';
 import { Manager, retryPromptText, type SessionAccounts } from './claude/manager.js';
 import type { DecisionStore } from './claude/decisionStore.js';
-import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_INSTRUCTION } from './claude/handoff.js';
+import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE, HANDOFF_INSTRUCTION } from './claude/handoff.js';
 import { Runner } from './claude/runner.js';
 import { captureInputs } from './claude/startInputs.js';
 import { QueueStore } from './claude/queueStore.js';
@@ -18,6 +18,8 @@ import { createHandler, type HttpDeps } from './http.js';
 import { CollabDb } from './collab/db.js';
 import { Mailbox } from './collab/mailbox.js';
 import { SessionMessenger } from './collab/sessionMsg.js';
+import { Trash } from './trash.js';
+import { Pins } from './pins.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { SessionEngines } from './engine/sessionEngines.js';
@@ -1155,23 +1157,114 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(copied.endsWith('新会话首先处理用户这条消息：第一条')).toBe(true);
   });
 
-  it('连续交接 A→B→C 时 B 只保留自己的纪要，C 从空白开始', async () => {
+  it('冷会话从原生绑定找项目目录；没有任何记录时用数据目录', () => {
+    const { manager } = makeHarness();
+    Object.assign(manager, { dual: { local: { store: { get: (id: string) => id === SID ? { cwd: dir } : undefined } } } });
+    const store = manager['decisionStore']!;
+    expect(store.notes.prepare(SID).dir).toBe(path.join(dir, '.cosyee', 'notes', SID));
+    expect(store.notes.prepare(NEW_SID).dir).toBe(path.join(dir, 'notes', NEW_SID));
+  });
+
+  it('项目纪要跟随分支，冷读不依赖进程；恢复不删，永久删除清目录和旧文件', async () => {
+    const h = makeHarness();
+    const manager = h.manager;
+    const store = manager['decisionStore']!;
+    manager['cwdOf'].set(SID, dir);
+    store.append(SID, '原文 #3');
+    const source = path.join(dir, '.cosyee', 'notes', SID);
+    fs.writeFileSync(path.join(source, '3.md'), '详情');
+    Object.assign(manager['sessions'], { fork: async () => ({ sessionId: NEW_SID }) });
+    await manager.fork(SID, dir);
+    const branch = path.join(dir, '.cosyee', 'notes', NEW_SID);
+    expect(fs.readFileSync(path.join(branch, '3.md'), 'utf8')).toBe('详情');
+    store.append(NEW_SID, '后续');
+    expect(store.list(SID)).toHaveLength(1);
+    manager['cwdOf'].clear();
+    expect(manager.noteDetail(NEW_SID, '3')).toBe('详情');
+    const trash = new Trash(h.store, manager['dots'], new Pins(h.store), Date.now, h.stops, ids => manager.preparePurge(ids));
+    trash.softDelete(NEW_SID, dir, '分支');
+    trash.restore(NEW_SID);
+    expect(store.list(NEW_SID)).toHaveLength(2);
+    const legacy = store.notes.legacyPath(NEW_SID, 'md');
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    fs.writeFileSync(legacy, '旧');
+    fs.unlinkSync(path.join(dir, 'notes-index', `${NEW_SID}.json`));
+    trash.softDelete(NEW_SID, dir, '分支');
+    await trash.purge(NEW_SID, async () => null, id => manager.forgetSession(id));
+    expect(fs.existsSync(branch)).toBe(false);
+    expect(fs.existsSync(legacy)).toBe(false);
+    expect(fs.existsSync(source)).toBe(true);
+  });
+
+  it('整理轮不重抄纪要，跨机发送取到发送前补记的内容', async () => {
+    const h = makeHarness();
+    const r = h.startSession(SID);
+    r.handleMessage(resultOk);
+    const store = h.manager['decisionStore']!;
+    store.append(SID, '已有决定');
+    h.manager.setSessionSender(async id => {
+      const bundle = h.manager.takeRemoteHandoff(id)!;
+      expect(bundle.files).toEqual(store.notes.exportBundle(SID));
+      expect(bundle.fallback).toContain('补记');
+      return { ok: true, msgId: MSG, sessionId: NEW_SID, remoteHandoff: true };
+    });
+    expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toEqual({ ok: true });
+    await vi.waitFor(() => expect(h.writesBySession.get(SID)!.filter(w => w.type === 'user').map(userText).at(-1)).toContain('纪要会完整复制'));
+    expect(h.writesBySession.get(SID)!.filter(w => w.type === 'user').map(userText).at(-1)).not.toContain('已有决定');
+    store.append(SID, '补记');
+    await h.manager['sessionSender']!(SID, { machine: 'peer', message: '说明' });
+    expect(h.manager.takePendingHandoff(SID)).toBeNull();
+  });
+
+  it('连续交接 A→B→C 时保留全部纪要和详情，各自独立', async () => {
     const h = makeHarness();
     const decisions = (h.manager as any).decisionStore as DecisionStore;
     const third = '88888888-8888-4888-8888-888888888888';
     const handoff = { account: 'acc-c', model: 'opus' };
     decisions.append(SID, 'A 的决定');
+    fs.writeFileSync(path.join(path.dirname(decisions.filePath(SID)), '3.md'), '详情');
     await h.manager.deliverSessionMessage({
       toId: NEW_SID, text: '交接给 B', msgId: MSG, mode: 'next', source: 'peer', createCwd: dir, handoff, handoffFrom: SID,
     });
-    expect(decisions.list(NEW_SID)).toEqual([]);
+    expect(decisions.list(NEW_SID).map(d => d.text)).toEqual(['A 的决定']);
     decisions.append(NEW_SID, 'B 的决定');
     await h.manager.deliverSessionMessage({
       toId: third, text: '交接给 C', msgId: '99999999-9999-4999-8999-999999999999', mode: 'next',
       source: 'peer', createCwd: dir, handoff, handoffFrom: NEW_SID,
     });
-    expect(decisions.list(NEW_SID).map((d) => d.text)).toEqual(['B 的决定']);
-    expect(decisions.list(third)).toEqual([]);
+    expect(decisions.list(SID).map(d => d.text)).toEqual(['A 的决定']);
+    expect(decisions.list(NEW_SID).map(d => d.text)).toEqual(['A 的决定', 'B 的决定']);
+    expect(decisions.list(third).map(d => d.text)).toEqual(['A 的决定', 'B 的决定']);
+    expect(h.manager.noteDetail(third, '3')).toBe('详情');
+  });
+
+  it('本机交接目标已有纪要时不覆盖，首轮退回旧提示并补原文', async () => {
+    const h = makeHarness();
+    const store = h.manager['decisionStore']!;
+    store.append(SID, '原会话约束');
+    store.append(NEW_SID, '已有内容');
+    await h.manager.deliverSessionMessage({ toId: NEW_SID, text: '说明', msgId: MSG, mode: 'next',
+      createCwd: dir, handoff: { account: 'acc-c', model: 'opus' }, handoffFrom: SID });
+    expect(store.list(NEW_SID).map(d => d.text)).toEqual(['已有内容']);
+    const notes = h.manager['promptStore']!.read(NEW_SID).notes;
+    expect(notes).toContain(HANDOFF_DECISIONS_NOTE);
+    expect(notes.join('\n')).toContain('原会话约束');
+  });
+
+  it('跨机交接导入完整目录，非法包退回旧提示且不写文件', async () => {
+    const h = makeHarness();
+    const store = h.manager['decisionStore']!;
+    store.append(SID, '原文 #3');
+    fs.writeFileSync(path.join(path.dirname(store.filePath(SID)), '3.md'), '详情');
+    const notesBundle = store.notes.exportBundle(SID);
+    const delivery = { toId: NEW_SID, text: '交接', msgId: MSG, mode: 'next' as const, createCwd: dir, notesBundle };
+    await h.manager.deliverSessionMessage(delivery);
+    expect(store.notes.exportBundle(NEW_SID)).toEqual(notesBundle);
+    expect(h.manager['promptStore']!.read(NEW_SID).notes).toContain(HANDOFF_NOTES_COPIED_NOTE);
+    const bad = '88888888-8888-4888-8888-888888888888';
+    await h.manager.deliverSessionMessage({ ...delivery, toId: bad, msgId: bad, notesBundle: [...notesBundle, { path: '../x', data: '' }] });
+    expect(store.notes.exportBundle(bad)).toEqual([]);
+    expect(h.manager['promptStore']!.read(bad).notes).toContain(HANDOFF_DECISIONS_NOTE);
   });
 
   it('交接新建会话只注入固定提示，原会话纪要不动；普通新建不注入提示', async () => {
@@ -1200,8 +1293,8 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     // 原会话纪要保持不变
     expect(decisions.list(SID).map((d) => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
     expect(fs.readFileSync(file)).toEqual(before);
-    expect(decisions.list(NEW_SID)).toEqual([]);
-    expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && m.items?.length)).toBe(false);
+    expect(decisions.list(NEW_SID).map(d => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
+    expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && m.items?.length)).toBe(true);
 
     const newRunner = h.runnersBySession.get(NEW_SID)!;
     newRunner.handleMessage(initFrame);
@@ -1210,7 +1303,8 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(userWrites).toEqual(['交接说明']);
     const promptStore = (h.manager as any).promptStore as { read(sid: string): { notes: string[] } };
     const notes = promptStore.read(NEW_SID).notes;
-    expect(notes).toContain(HANDOFF_DECISIONS_NOTE);
+    expect(notes).toContain(HANDOFF_NOTES_COPIED_NOTE);
+    expect(notes).not.toContain(HANDOFF_DECISIONS_NOTE);
     expect(notes.join('\n')).not.toContain('必须用 npm，不用 pnpm。');
     expect(notes.join('\n')).not.toContain('统一叫纪要。');
 

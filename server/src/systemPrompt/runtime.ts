@@ -3,7 +3,7 @@ import { readGlobalInjection } from '../hello/global.js';
 import { assembleMainPrompt, enabledDelegateCoreAgents, type MainPromptOptions, type SkillScope } from './assemble.js';
 
 /** 桥接引擎按本引擎的有效禁用列表拼装，委派段仅在 delegate 工具启用时加入。 */
-export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'peer' | 'caveman'> & {
+export function bridgePromptParts(opts: SkillScope & Pick<MainPromptOptions, 'peer' | 'caveman' | 'notesPrompt'> & {
   engine: 'agy' | 'pi' | 'codex';
   disabledTools: readonly string[];
   disabledAgents: readonly string[];

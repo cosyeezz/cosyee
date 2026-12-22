@@ -12,7 +12,7 @@ import { HttpError, type StateStore } from './workspaces.js';
 type TrashItem = Pick<DeletedSession, 'id' | 'cwd' | 'title'>;
 type FindOrigin = (id: string, fromCwd: string) => Promise<TrashItem | null>;
 type Locate = (id: string, cwd: string) => Promise<LocatedSession | null>;
-type PurgeGuard = { remove(id: string): void; release(): void };
+type PurgeGuard = { remove(id: string, cwd: string): void; release(): void };
 
 export class Trash {
   private readonly purging = new Set<string>();
@@ -189,7 +189,7 @@ export class Trash {
           await fs.promises.rm(target.side, { recursive: true, force: true });
           await fs.promises.rm(target.file, { force: true });
         }
-        guard?.remove(sid);
+        guard?.remove(sid, this.store.state.deleted[sid]!.cwd);
         this.clearPurged(sid);
         onPurged?.(sid);
       }

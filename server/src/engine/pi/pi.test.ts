@@ -7,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { CapabilityService } from '../../capabilities/service.js';
 import type { Json } from '../../transcript.js';
+import { createDecisionHost } from '../host/decisions.js';
+import { PRECOMPACT_PROMPT } from '../../notes/index.js';
 import { DecisionStore } from '../../claude/decisionStore.js';
 import { engineRpc } from '../kit/mcpBridge.js';
 import { TranscriptStore } from '../kit/transcript.js';
@@ -35,11 +37,13 @@ const settings = vi.fn();
 
 function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[],
   cfg: Parameters<typeof createPiEngine>[0]['config'] = config,
-  capabilities?: Parameters<typeof createPiEngine>[0]['capabilities']) {
+  capabilities?: Parameters<typeof createPiEngine>[0]['capabilities'],
+  compression?: Parameters<typeof createPiEngine>[0]['compression']) {
   const signals = lifecycle = new EventEmitter();
   decisionStore = new DecisionStore(cwd);
   return createPiEngine({
     sessionId: 'pi-test', cwd, config: cfg, isNew, decisionStore, capabilities,
+    ...(compression ? { compression, decisions: createDecisionHost({ store: decisionStore, notesPrompts: true }) } : {}),
     ...(deny ? { flagSettings: () => ({ permissions: { deny } }) } : {}),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
@@ -442,6 +446,25 @@ it('启动传入 --exclude-tools ls 与桥 bootProfile 排除可选桥工具，�
   expect(stateTools.activeTools).not.toContain('grep');
   expect(stateTools.activeTools).not.toContain('find');
   expect(stateTools.activeTools).not.toContain('powershell');
+});
+
+it('独立桥接收到 decisions 后共用追加和两次压缩请求', async () => {
+  await close();
+  const checklist = vi.fn(), request = vi.fn();
+  engine = make(true, undefined, undefined, config, undefined, { checklist, request } as never);
+  await engine.initInfo();
+  const bridge = (engine as unknown as { bridge: { mcp: { token: string } } }).bridge;
+  const call = async (name: string, args: Json) => {
+    const res = await engineRpc(bridge.mcp.token, async () => ({ id: 1, method: 'tools/call', params: { name, arguments: args } }));
+    return (res.body as Json).result;
+  };
+  expect(await call('record_decision', { text: '决定' })).toMatchObject({ content: [{ text: '已记录，继续' }] });
+  expect((await call('record_decision', { all: '替换' })).isError).toBe(true);
+  expect(await call('request_compaction', {})).toMatchObject({ content: [{ text: expect.stringContaining(PRECOMPACT_PROMPT) }] });
+  expect(checklist).toHaveBeenCalledOnce();
+  expect(request).not.toHaveBeenCalled();
+  await call('request_compaction', { focus: '继续' });
+  expect(request).toHaveBeenCalledWith('继续');
 });
 
 it('运行中停用可选工具：tools/list 不变、gate 与 tools/call 实时拦截、撤销恢复且 resetPending=false', async () => {
