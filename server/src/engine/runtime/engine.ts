@@ -114,7 +114,7 @@ export class LocalEngine implements Engine {
     let seen: DriverInventory | null = null;
     if (inventory) {
       if (session?.live) seen = await session.live.inventory();
-      else seen = await withAccount(this.registry.gate, ref, '查询工具', async () => {
+      else if (!this.registry.resources.liveInventoryOnly) seen = await withAccount(this.registry.gate, ref, '查询工具', async () => {
         const { driver, account, paths } = await this.registry.placement.driver(ref);
         request.paths = paths;
         const { resources, mounts } = await resolveResources(this.registry.resources, request);

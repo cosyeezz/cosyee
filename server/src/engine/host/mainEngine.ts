@@ -73,6 +73,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   let chain = Promise.resolve();
   let idle: ReturnType<typeof setTimeout> | undefined;
   let lastError: string | undefined;
+  let startupError: unknown;
   const saved = promptStore?.read(sessionId);
   let notes = saved?.notes ?? [];
   const replying = new Set<string>();
@@ -247,6 +248,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       else { report('会话事件', error); shutdown(); }
     }
   }
+  function failStartup(error: unknown): never {
+    startupError = error;
+    report('启动', error);
+    shutdown();
+    throw error;
+  }
   function open() {
     if (!opening) {
       opening = Promise.resolve().then(options.open).then(async s => {
@@ -267,7 +274,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         reader = read(s, ready);
         await ready.promise;
         return s;
-      }).catch(error => { report('启动', error); shutdown(); throw error; });
+      }).catch(failStartup);
       change('starting');
     }
     return opening;
@@ -275,7 +282,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   function run<T>(action: string, fn: (s: EngineSession) => Promise<T>): Promise<T> {
     pending++;
     const task = chain.then(async () => {
-      if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
+      if (closing) throw startupError ?? fault('SESSION_CLOSED', '会话正在关闭');
       const s = await open();
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
       return fn(s);
@@ -368,7 +375,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
           if (token === cancelled && !closing) await probe(s);
           else if (status === 'starting') change('idle');
         }
-        catch (error) { report('启动', error); shutdown(); throw error; }
+        catch (error) { failStartup(error); }
       });
     },
     shutdown, kill: shutdown, killSync: shutdown, whenClosed: () => closed.promise,

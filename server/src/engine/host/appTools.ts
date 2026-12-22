@@ -221,6 +221,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   }
   const resources: ResourceResolver = {
     ...resolver,
+    liveInventoryOnly: true,
     async tools(r, seen) {
       if (delegated(r)) return resolver.tools(r, seen);
       const entry = owner(r.sessionId);

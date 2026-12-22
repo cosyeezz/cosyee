@@ -73,7 +73,8 @@ export class CodexProjection {
       if (before && start >= before) throw fault('CONFLICT', '历史分页异常');
       before = start;
     }
-    if (end === this.cursor) return;
+    // 首轮完成前也要能打开已登记的会话，包括驱动启动失败后重试。
+    if (end === this.cursor && this.size) return;
     await mkdir(dirname(this.file), { recursive: true });
     const file = await open(this.file, 'a');
     try {

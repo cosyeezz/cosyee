@@ -506,6 +506,8 @@ export interface ResourceRequest {
 }
 
 export interface ResourceResolver {
+  /** 本机宿主的 resolve 会提交启动权限，查询清单只能使用已有驱动。 */
+  readonly liveInventoryOnly?: boolean;
   resolve(r: ResourceRequest): Promise<{ resources: ResolvedResources; systemPrompt: string; mounts: SandboxMount[] }>;
   skills(r: ResourceRequest): Promise<EngineSkillInfo[]>;
   /** 把策略和驱动上报的可见性合成给界面看的列表 */
