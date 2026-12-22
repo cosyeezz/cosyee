@@ -68,6 +68,8 @@ paths:
 
 ## 踩坑
 
+- 闲置顾问通过 Session.send 投递，重试启动后要复核时间窗口、会话绑定和宿主状态。回归覆盖 startFor 的 retry 分支，主入口装配另验。
+
 - CompactFlow 是独立压缩消费者，尚未接入生产。应用模式下 Pi 与 Codex 不继承 Claude 用户或项目 MCP，Claude 项目文件按账号批准项读取；旧配置兼容路径另测。
 
 - windowsProcess 和 windowsJob 提供 Windows 进程托管工厂，原生绑定需专项开启验证。quotaMigration 是内部配额迁移函数，接线前核对 Session 串行约束，不会自行迁移数据。
