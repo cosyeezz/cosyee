@@ -94,3 +94,4 @@ it('keeps the actual terminal when unrelated calls filled the display buffer',()
   expect(rows).toHaveLength(400);
   expect(rows.filter(r=>r.correlation===id).map(r=>r.stage)).toEqual(['cancel-requested','error']);
 });
+

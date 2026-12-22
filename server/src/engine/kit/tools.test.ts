@@ -54,22 +54,37 @@ it('阻塞模式等待实际回应', async () => {
 });
 
 it('Skill 只按有效清单读取正文，实时应用手动与关闭状态', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-skill-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-kit-skill-'));
+  const homedir = vi.spyOn(os, 'homedir').mockReturnValue(root);
   try {
-    const dir = path.join(root, 'skills', 'sample');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\ndescription: 示例\n---\n正文');
-    const modes = { sample: 'on' as 'on' | 'off' | 'user-invocable-only' };
+    const cwd = path.join(root, 'project');
+    const add = (base: string, name: string, body: string) => {
+      const dir = path.join(base, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: 示例\n---\n${body}`);
+    };
+    add(root, 'native', '原生全局');
+    add(path.join(cwd, '.claude'), 'legacy', '原生项目');
+    add(path.join(root, '.agents'), 'sample', '正文');
+    add(path.join(cwd, '.agents'), 'local', '项目正文');
+    const overrides: Record<string, 'on' | 'off' | 'user-invocable-only'> = {
+      sample: 'on', local: 'on', native: 'on', legacy: 'on',
+    };
     const tools = kitTools({ openCard: vi.fn(), enterPlanMode: vi.fn() },
-      () => ({ configDir: root, pluginDir: root, skillOverrides: modes }), false);
+      () => ({ cwd, configDir: root, pluginDir: path.join(root, 'builtin'), skillOverrides: overrides }), false);
     const skill = tools.find((t) => t.def.name === 'Skill')!;
     const read = () => skill.call({ skill: 'sample' }, meta);
     expect((await read()).content[0].text).toContain('正文');
-    modes.sample = 'off';
+    expect((await skill.call({ skill: 'local' }, meta)).content[0].text).toContain('项目正文');
+    for (const name of ['native', 'legacy']) {
+      await expect(skill.call({ skill: name }, meta)).rejects.toThrow('技能不存在或未启用');
+    }
+    overrides.sample = 'off';
     await expect(read()).rejects.toThrow();
-    modes.sample = 'user-invocable-only';
+    overrides.sample = 'user-invocable-only';
     await expect(read()).rejects.toThrow();
   } finally {
+    homedir.mockRestore();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

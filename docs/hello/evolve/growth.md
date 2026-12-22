@@ -22,8 +22,8 @@ paths:
 
 ## 踩坑
 
-- 自装 skill 在 `~/.claude/skills`，与数据目录无关：测试或另一个数据目录的实例若「未纳入就移除区块」会删掉别人的区块。现在 `<dataHome>/evolve/growth/blocks.json` 记本数据目录写过区块的文件，移除只针对它们。
-- 内置 skill 插件是懒渲染的（会话启动时 `browserPlugin()`），服务刚启动时 `claude-plugin/skills` 可能还不存在。
+- 成长针对全局共享技能 `~/.agents/skills/`，与数据目录无关。原生目录及项目范围不作为全局写入目标。不同数据目录可能共用同一份文档，`<dataHome>/evolve/growth/blocks.json` 仅登记当前数据目录写入的区块，移除时只处理这些记录。测试必须隔离执行环境主目录。
+- [本机双引擎候选](../engine/local-dual.md)在启动时准备内置插件，部分生成失败时首用仍会重试。旧版在会话启动时才渲染。两者都不能以 `claude-plugin/skills` 是否存在判断全部技能已生成。
 - hello.miss 的 footer 写「`--found` 逗号分隔」，而 `path_exists` 按换行拆；hello CLI 把 `--found` 参数里的逗号拆开再按换行拼接。
 
 ## 关键变更

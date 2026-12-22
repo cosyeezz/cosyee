@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { ServerMsg } from '@cosyee/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
 import { encodeCwd } from '../paths.js';
 import { setSourceRepo } from '../skillAssets.js';
@@ -29,6 +29,7 @@ const factoryFile = (dir: string, rel: string): string =>
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'evolve-service-'));
+  vi.spyOn(os, 'homedir').mockReturnValue(tmp);
   repo = path.join(tmp, 'repo');
   dataHome = path.join(tmp, 'data');
   now = 1_700_000_000_000;
@@ -70,6 +71,7 @@ afterEach(async () => {
   await service.close();
   setUserAssetsRoot(null);
   setSourceRepo(null);
+  vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -1193,9 +1195,9 @@ describe('面板接口数据：skills / growth overview / promote growth', () =>
   });
 
   it('listSkillRows：内置在前、自装在后，带纳入状态、可纳入与未处理问题数', () => {
-    const d = path.join(tmp, 'claude-skills', 'mine');
+    const d = path.join(tmp, '.agents', 'skills', 'mine');
     write(path.join(d, 'SKILL.md'), '---\nname: mine\n---\n\n# mine\n');
-    const svc = new EvolveService({ dataHome, sourceMode: () => true, sourceRepo: () => repo, broadcast: () => {}, now: () => now, userSkills: () => [{ name: 'mine', dir: d }] });
+    const svc = new EvolveService({ dataHome, sourceMode: () => true, sourceRepo: () => repo, broadcast: () => {}, now: () => now });
     try {
       svc.issues.report({ target: 'skill:cosyee:browser', point: 'exec_issue', title: '浏览器问题' });
       const rows = svc.listSkillRows();
@@ -1204,7 +1206,8 @@ describe('面板接口数据：skills / growth overview / promote growth', () =>
       expect(rows.find((r) => r.target === 'skill:cosyee:browser')).toMatchObject({ kind: 'builtin', included: false, openIssues: 1 });
       expect(names).toContain('evolve');
       const firstUser = rows.findIndex((r) => r.kind === 'user');
-      if (firstUser >= 0) expect(rows.slice(firstUser).every((r) => r.kind === 'user')).toBe(true);
+      expect(firstUser).toBeGreaterThan(0);
+      expect(rows.slice(firstUser)).toEqual([expect.objectContaining({ kind: 'user', target: 'skill:user:mine', candidate: true })]);
       const builtin = rows.filter((r) => r.kind === 'builtin').map((r) => r.name);
       expect(builtin).toEqual([...builtin].sort((a, b) => a.localeCompare(b)));
       expect(new Set(rows.map((r) => r.target)).size).toBe(rows.length);

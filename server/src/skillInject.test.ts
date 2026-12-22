@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expandBangLines, injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './delegate/skillInject.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { stripSkillBlock, TASK_SKILL_NOTE } from './skillMention.js';
@@ -13,7 +13,8 @@ let cwd: string;
 let pluginDir: string;
 
 beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'test-skill-inject-'));
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-skill-inject-'));
+  vi.spyOn(os, 'homedir').mockReturnValue(tmp);
   configDir = path.join(tmp, 'config');
   cwd = path.join(tmp, 'repo');
   pluginDir = path.join(tmp, 'claude-plugin');
@@ -22,6 +23,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -40,10 +42,12 @@ describe('resolveDelegateSkills', () => {
     expect(r.unknown).toEqual(['offices:docx', 'other:xlsx', 'offices:../x']);
   });
 
-  it('内置、用户、项目、插件 skill 都能解析；正文去掉 frontmatter，dir 为绝对目录；重复与开头的 / 忽略', () => {
+  it('内置和两处共享 skill 可解析，外部插件不可解析；正文去掉 frontmatter，dir 为绝对目录；重复与开头的 / 忽略', () => {
     writeFile(path.join(pluginDir, 'skills', 'video', 'SKILL.md'), md('builtin body'));
-    writeFile(path.join(configDir, 'skills', 'mine', 'SKILL.md'), md('user body'));
-    writeFile(path.join(cwd, '.claude', 'skills', 'local', 'SKILL.md'), md('project body'));
+    const mine = path.join(tmp, '.agents', 'skills', 'mine');
+    const local = path.join(cwd, '.agents', 'skills', 'local');
+    writeFile(path.join(mine, 'SKILL.md'), md('user body'));
+    writeFile(path.join(local, 'SKILL.md'), md('project body'));
     const installPath = path.join(tmp, 'acme');
     writeFile(path.join(installPath, 'skills', 'pdf', 'SKILL.md'), md('plugin body'));
     writeFile(
@@ -51,16 +55,41 @@ describe('resolveDelegateSkills', () => {
       JSON.stringify({ plugins: { 'acme@1': [{ installPath }] } }),
     );
 
-    const r = resolveDelegateSkills(['cosyee:video', 'mine', '/local', 'acme:pdf', 'mine'], { configDir, cwd, pluginDir });
-    expect(r.unknown).toEqual([]);
+    const r = resolveDelegateSkills(['cosyee:video', 'mine', '/local', 'acme:pdf', 'mine'], {
+      configDir, cwd, pluginDir, authorize: () => 'approved-version',
+    });
+    expect(r.unknown).toEqual(['acme:pdf']);
     expect(r.skills.map((s) => [s.name, s.body.trim()])).toEqual([
       ['cosyee:video', 'builtin body'],
       ['mine', 'user body'],
       ['local', 'project body'],
-      ['acme:pdf', 'plugin body'],
     ]);
+    expect(r.skills[1]!.dir).toBe(mine);
+    expect(r.skills[2]!.dir).toBe(local);
     expect(r.skills[0]!.dir).toBe(path.join(pluginDir, 'skills', 'video'));
     for (const s of r.skills) expect(path.isAbsolute(s.dir)).toBe(true);
+  });
+
+  it('即使授权也不解析原生目录、同步桶或跨范围重名项', () => {
+    const org = '11111111-1111-4111-8111-111111111111';
+    const acc = '22222222-2222-4222-8222-222222222222';
+    writeFile(path.join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { organizationUuid: org, accountUuid: acc } }));
+    writeFile(path.join(configDir, 'skills', 'synced', `${org}_${acc}`, 'cloud', 'SKILL.md'), md('cloud'));
+    writeFile(path.join(configDir, 'skills', 'mine', 'SKILL.md'), md('native user'));
+    writeFile(path.join(cwd, '.claude', 'skills', 'local', 'SKILL.md'), md('native project'));
+    for (const base of [tmp, cwd]) writeFile(path.join(base, '.agents', 'skills', 'dup', 'SKILL.md'), md(base));
+    const names = ['mine', 'local', 'anthropic-skills:cloud', 'cloud', 'dup'];
+    expect(resolveDelegateSkills(names, { configDir, cwd, pluginDir, authorize: () => 'approved-version' }))
+      .toEqual({ skills: [], unknown: names });
+  });
+
+  it('委派名单和斜杠前缀不替代手动授权，授权回调拒绝时不注入', () => {
+    writeFile(path.join(cwd, '.agents', 'skills', 'manual', 'SKILL.md'), md('manual body'));
+    const authorize = vi.fn(() => undefined);
+    expect(resolveDelegateSkills(['/manual', 'manual'], { configDir, cwd, pluginDir, authorize }))
+      .toEqual({ skills: [], unknown: ['manual'], unavailable: ['manual'] });
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(authorize).toHaveBeenCalledWith('manual', cwd);
   });
 
   it('内置 skill 去掉末尾旧版问题记录段落，不再被当成依赖 cosyee MCP；中间同名标题的正文保留；纳入成长的「上报」页脚保留', () => {

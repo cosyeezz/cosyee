@@ -5,6 +5,7 @@ import { CONFIRM_INTENT_TOOL, type CosyeeMcpExtraTool } from '../../delegate/mcp
 import { splitFrontmatter } from '../../skillsDisk.js';
 import type { Json } from '../../transcript.js';
 import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { documentText } from '../../capabilities/bridge.js';
 import type { CardRequest, CardResult } from './core.js';
 
 export interface KitCardHost {
@@ -67,11 +68,13 @@ export function kitTools(host: KitCardHost, scope: () => SkillScope, immediate: 
         inputSchema: { type: 'object', properties: { skill: string, args: { type: 'string' } }, required: ['skill'] },
       },
       async call(args) {
-        const skill = visibleSkills(scope()).find((s) => s.name === args.skill);
+        const active = scope();
+        if (active.capabilities) return text(documentText(active.capabilities, args));
+        const skill = visibleSkills(active).find((s) => s.name === args.skill);
         if (!skill) throw new Error('技能不存在或未启用');
         const { body } = splitFrontmatter(fs.readFileSync(path.join(skill.dir, 'SKILL.md'), 'utf8'));
         const dir = skill.dir.replaceAll('\\', '/');
-        return text('Base directory for this skill: ' + dir + '\n\n' + body.replaceAll('${CLAUDE_SKILL_DIR}', () => dir));
+        return text('Base directory for this skill: ' + dir + '\n\n' + body.replace(/\$\{(?:CLAUDE_)?SKILL_DIR\}/g, () => dir));
       },
     },
     {

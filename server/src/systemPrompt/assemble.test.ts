@@ -307,7 +307,7 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 使用桥工具、可调用技能�
   vi.stubEnv('CLAUDE_CONFIG_DIR', root);
   try {
     for (const name of ['sample', 'hidden', 'manual']) {
-      const dir = path.join(root, 'skills', name);
+      const dir = path.join(root, '.agents', 'skills', name);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\ndescription: 描述-' + name + '\n---\n私有正文');
     }

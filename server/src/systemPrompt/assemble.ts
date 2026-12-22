@@ -1,7 +1,7 @@
 // 主会话与子代理系统提示词拼装。agy / pi / codex 主会话额外读取技能与项目记忆。
 import fs from 'node:fs';
 import path from 'node:path';
-import { listDiskSkills, skillDescription } from '../skillsDisk.js';
+import { builtinSkills, listDiskSkills, skillDescription } from '../skillsDisk.js';
 import type { EngineId } from '../engine/types.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, projectsDir } from '../paths.js';
 import { BUILTIN_SKILLS, type SkillMode, type PromptEditable, type PromptSegment, type PromptSourceKind } from '@cosyee/shared';
@@ -39,6 +39,8 @@ export function enabledDelegateCoreAgents(disabled: readonly string[] = []): Set
 }
 
 export interface SkillScope {
+  /** Supplied by the host for engines with the existing Skill handler. */
+  capabilities?: import('../capabilities/session.js').CapabilitySession;
   cwd?: string;
   configDir?: string;
   pluginDir?: string;
@@ -49,9 +51,7 @@ export interface SkillScope {
 export function visibleSkills(scope: SkillScope) {
   const skills = new Map<string, string>();
   const plugin = scope.pluginDir ?? path.join(cosyeeHome(), 'claude-plugin');
-  for (const s of listDiskSkills(plugin, null)) {
-    if (s.source === 'userSettings') skills.set('cosyee:' + s.name, s.dir);
-  }
+  for (const s of builtinSkills(plugin)) skills.set(s.name, s.dir);
   for (const s of listDiskSkills(scope.configDir ?? baseClaudeHome(), scope.cwd ?? null)) {
     if (!skills.has(s.name)) skills.set(s.name, s.dir);
   }

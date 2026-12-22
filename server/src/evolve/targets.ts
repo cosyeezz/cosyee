@@ -107,22 +107,9 @@ export const USER_SKILL_PREFIX = 'skill:user:';
 /** 自装 skill 文件在 evolve 文件路径里的前缀：`@userskill/<name>/<rel>` */
 export const USER_SKILL_FILE_PREFIX = '@userskill/';
 
-let userSkillConfigDir: (() => string) | null = null;
-
-/** 测试用：指定自装 skill 所在的 Claude 配置目录；传 null 恢复默认（baseClaudeHome） */
-export function setUserSkillConfigDir(fn: (() => string) | null): void {
-  userSkillConfigDir = fn;
-}
-
-/**
- * 自装 skill：<配置目录>/skills/<name>/SKILL.md（skillsDisk 的 userSettings 来源）。
- * 第三方插件 skill 来自 plugins/installed_plugins.json 的 installPath（source = 'plugin'，名字带 `插件名:` 前缀），
- * cosyee 自己的 skill 在 cosyee 插件目录里，不在配置目录的 skills/ 下；两者都不会出现在这里。
- * 项目级 skill（<cwd>/.claude/skills）与云端同步 skill 也不算。
- */
+/** 全局成长只认执行环境的 ~/.agents/skills；不传项目，也不加载原生配置、插件或同步目录。 */
 export function listUserSkills(): { name: string; dir: string }[] {
-  const configDir = userSkillConfigDir ? userSkillConfigDir() : baseClaudeHome();
-  return listDiskSkills(configDir, null)
+  return listDiskSkills(baseClaudeHome(), null)
     .filter((s) => s.source === 'userSettings')
     .map((s) => ({ name: s.name, dir: s.dir }));
 }

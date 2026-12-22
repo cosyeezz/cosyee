@@ -1,0 +1,33 @@
+---
+paths:
+  - shared/src/engine/capabilities.ts
+  - server/src/capabilities/
+  - server/src/engine/host/appTools.ts
+  - server/src/engine/host/appResources.ts
+  - server/src/claude/manager.ts
+  - server/src/server.ts
+  - server/src/http.ts
+  - web/src/app/MainApp.tsx
+  - web/src/core/api.ts
+  - web/src/ui/capabilities/
+  - web/src/ui/context/ContextPanel.tsx
+---
+
+## 概要
+
+从已建立的本机会话右栏进入能力管理。主界面只传会话与工作区标识，服务端从当前绑定取得账号、引擎、环境、项目及账号执行代次。每个 startServer 持有一个 CapabilityService。Manager.openCapabilities 对接宿主，CapabilitySession 管理当轮许可、驱动回执和活动。在草稿或静态查询时不发消息、不启动 CLI。管理请求受会话登录、同源与本机检查限制。
+
+- `shared/src/engine/capabilities.ts` 分开定义、可选策略、驱动能力和当前事实。宿主工具、原生工具、外部 MCP、内置和共享技能共用目录。稳定标识包含受信来源与范围。设置按执行环境、引擎、账号和项目区分。内存中只有同一范围的会话共用策略和关键词，授权与调用不跨会话。
+- `capabilities/http.ts` 提供 `/api/capabilities/` 下的 view、events、update、preferences、search、scan、sync。修改需提交对应的版本。目录展示管理可见、允许、可搜索、已注册、模型可见、可调用和受限原因。没有驱动回执时保持未知。筛选和试搜不执行目标工具。
+- 常驻工具提供参数定义，常驻技能只给名称简介。按需条目进入索引。仅手动依赖本机用户当轮明确点名。禁用拒绝摘要、检索、加载、直调和旧句柄。强制工具、全局禁用、计划只读及执行器的原有审批继续生效。执行前重查身份、授权、版本和当前策略。删除、换号和关闭撤销待执行的授权。
+- `ingress.ts` 和 `access.ts` 用可信消息编号、正文摘要及当前绑定核对来源。引用块、工具输出、转交文本和模型生成的名称不能代替用户授权。相同点名按轮去重。排队、恢复或无法确定消息所属轮次时保守拒绝借用许可。历史中已经注入的内容不可主动抹除。
+- 搜索返回少量元数据和入口用法。Pi 可按扩展回执激活原生工具，失败及取消单独记录。Claude 的 SDK MCP 清单启动时固定。外部 MCP 和 CLI 自行加载的条目只能按实际观测展示。Codex 继续使用现有宿主工具接口。详见 [工具接入](tooling.md)、[技能](skills.md)、[决策与本地发现](decision-engine.md)。
+
+## 踩坑
+
+- `activity.ts` 用关联编号记录发现、命中、加载、审批、执行和终态。仅保留必要元数据、数量、耗时和受控原因。聊天继续复用原工具卡。请求取消后执行器仍可能写入，结果被拦截也要保留完成事实。禁止据此自动重试。
+- 修改开关不等于从已运行 CLI 的上下文中移除定义。无注册证明、被原生接管或需要重开时，管理页必须显示限制。静态定义、进程是否启动、实际可见性和模型计费四项分别验收。
+
+## 关键变更
+
+本机隔离候选尚未提交。按范围保存可继承的偏好，把单轮授权、活动与驱动确认留在当前会话。避免开第二条投递、调用或历史通道。

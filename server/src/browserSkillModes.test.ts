@@ -22,8 +22,9 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
   const makeManager = (stored: Record<string, SkillMode> | null, disk: string[] = [], synced: string[] = []) => {
     const setMany = vi.fn();
     const m = new Manager((stored ? { skills: { get: () => stored, setMany } } : {}) as never) as any;
-    m.scanDiskSkills = () => disk.map((name) => ({ name }));
-    m.scanSyncedSkills = () => new Map(synced.map((n) => [n, `/s/${n}`]));
+    // Shared roots supply local folders. Only the CLI can report namespaced plug-ins and cloud skills.
+    m.scanDiskSkills = () => disk.filter(name => !name.includes(':')).map(name => ({ name, source: 'userSettings' }));
+    m.initSkills.set('sid', [...disk.filter(name => name.includes(':')), ...synced]);
     return { m, setMany, modes: (): Record<string, SkillMode> => m.skillModes('sid', '/w') };
   };
 
@@ -63,15 +64,16 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
     });
   });
 
-  it('磁盘上没有不加额外项；没有 skill 设置存储时不改', () => {
-    expect(makeManager({}, ['foo']).modes()).toEqual({ ...ON, ...UNUSABLE_OFF });
+  it('共享目录中的新技能默认手动，无磁盘项时不凭空增加，没有设置存储时不改', () => {
+    expect(makeManager({}, []).modes()).toEqual({ ...ON, ...UNUSABLE_OFF });
+    expect(makeManager({}, ['foo']).modes()).toEqual({ ...ON, ...UNUSABLE_OFF, foo:'user-invocable-only' });
     expect(makeManager(null, ['agent-browser']).modes()).toEqual({ ...ON });
   });
 
   it('办公 / 工具包开着时，同类外部 skill（云端同步、插件、全局、裸名遗留键）一律关掉；包关掉后恢复用户设置', () => {
     const disk = ['pdf', 'document-skills:xlsx', 'find-docs', 'foo'];
     const synced = ['anthropic-skills:docx', 'anthropic-skills:pdf', 'anthropic-skills:skill-creator'];
-    const dup = { pdf: 'off', 'document-skills:xlsx': 'off', 'find-docs': 'off', 'anthropic-skills:docx': 'off', 'anthropic-skills:pdf': 'off', 'anthropic-skills:skill-creator': 'off' };
+    const dup = { foo: 'user-invocable-only', pdf: 'off', 'document-skills:xlsx': 'off', 'find-docs': 'off', 'anthropic-skills:docx': 'off', 'anthropic-skills:pdf': 'off', 'anthropic-skills:skill-creator': 'off' };
     expect(makeManager({}, disk, synced).modes()).toEqual({ ...ON, ...UNUSABLE_OFF, ...dup });
     // 以前设成「开」的（含裸名遗留键 xlsx）也强制关
     expect(makeManager({ 'anthropic-skills:pdf': 'on', xlsx: 'on' }, disk, synced).modes()).toEqual({
@@ -85,6 +87,8 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       ...UNUSABLE_OFF,
       'cosyee:offices': 'off',
       'anthropic-skills:pdf': 'on',
+      foo: 'user-invocable-only',
+      pdf: 'user-invocable-only',
       'find-docs': 'off',
       'anthropic-skills:skill-creator': 'off',
     });
@@ -179,14 +183,13 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
         addSeen: vi.fn((names: string[]) => { base = [...new Set([...(base ?? []), ...names])]; }),
       };
       const m = new Manager({ skills: store } as never) as any;
-      m.scanDiskSkills = () => disk.map((name) => ({ name }));
-      m.scanSyncedSkills = () => new Map();
-      if (init.length) m.initSkills.set('sid', init);
+      m.scanDiskSkills = () => disk.filter(name => !name.includes(':')).map(name => ({ name, source: 'userSettings' }));
+      m.initSkills.set('sid', [...disk.filter(name => name.includes(':')), ...init]);
       return { m, store, modes: (): Record<string, SkillMode> => m.skillModes('sid', '/w') };
     };
 
-    it('基线未建立时不做默认手动', () => {
-      expect(makeSeen({}, undefined, ['foo'], ['bar']).modes()).toEqual({ ...ON, ...UNUSABLE_OFF });
+    it('基线未建立时仅共享目录中新导入的技能默认手动，不提升原生观测项', () => {
+      expect(makeSeen({}, undefined, ['foo'], ['bar']).modes()).toEqual({ ...ON, ...UNUSABLE_OFF, foo: 'user-invocable-only' });
     });
 
     it('基线建立后，不在基线、也没设过的外部 skill 默认手动；cosyee: 与已设过的不受影响', () => {
@@ -195,6 +198,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
         ...ON,
         ...UNUSABLE_OFF,
         done: 'on',
+        old: 'user-invocable-only',
         fresh: 'user-invocable-only',
         'p:x': 'user-invocable-only',
         newbundled: 'user-invocable-only',
@@ -217,7 +221,7 @@ describe('内置 skill 整合、云端不可用集合与 API 保护', () => {
       const { m, modes } = makeSeen({}, undefined, [], ['claude-approvals']);
       expect(modes()['claude-approvals']).toBe('off');
       await expect(m.setSkillMode('claude-approvals', 'on')).rejects.toMatchObject({ status: 400 });
-      expect(makeSeen({}, undefined, ['claude-approvals'], ['claude-approvals']).modes()['claude-approvals']).toBeUndefined();
+      expect(makeSeen({}, undefined, ['claude-approvals'], ['claude-approvals']).modes()['claude-approvals']).toBe('user-invocable-only');
     });
 
     it('首次采集时建立基线：只写基线、不改已存状态', () => {

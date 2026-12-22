@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../claude/manager.js';
 import { setSourceRepo } from '../skillAssets.js';
 import { EvolveValidationError } from './apply.js';
@@ -15,7 +15,7 @@ import {
   replaceFrontmatterDescription,
   SkillOptStore,
 } from './skillOpt.js';
-import { isBuiltinTarget, setUserSkillConfigDir } from './targets.js';
+import { isBuiltinTarget } from './targets.js';
 import { runTriggerEval, TRIGGER_PASS_BAR } from './triggerEval.js';
 import { setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
@@ -37,7 +37,8 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-opt-'));
     dataHome = path.join(tmp, 'data');
     changesDir = path.join(dataHome, 'evolve', 'changes');
-    userSkillsRoot = path.join(tmp, 'claude');
+    vi.spyOn(os, 'homedir').mockReturnValue(tmp);
+    userSkillsRoot = path.join(tmp, '.agents');
 
     const fakeRepo = path.join(tmp, 'repo');
     write(path.join(fakeRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
@@ -54,7 +55,6 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
       path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md'),
       '---\nname: mytool\ndescription: 自装工具说明。\n---\n\n# MyTool\n\n运行工具。\n',
     );
-    setUserSkillConfigDir(() => userSkillsRoot);
 
     issues = new IssueStore({
       points: new PointRegistry(),
@@ -72,7 +72,7 @@ describe('SkillOptStore 五阶段状态、锁、过期与写回', () => {
   afterEach(() => {
     setSourceRepo(null);
     setUserAssetsRoot(null);
-    setUserSkillConfigDir(null);
+    vi.restoreAllMocks();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 

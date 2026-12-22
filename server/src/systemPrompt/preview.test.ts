@@ -24,12 +24,12 @@ import {
 } from './preview.js';
 
 describe('mainPromptPreview', () => {
-  function fixture(engine: string, disabledTools: string[], available = true) {
+  function fixture(engine: string, disabledTools: string[], available = true, skills: Record<string, 'on'> = { 'preview-sample': 'on' }) {
     const subagents = { delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
     const disabledAgents = ['verify'];
     const delegateBackends = { claude: { id: 'claude', available: () => available } };
     const manager = new Manager({
-      skills: { get: () => ({ 'preview-sample': 'on' }) },
+      skills: { get: () => ({ ...skills }) },
       dots: {}, engines: { get: () => ({ engine }) }, evolve: { enabled: false }, delegateBackends,
       toolProfiles: { resolve: () => 'test', get: () => ({ disabledTools, disabledAgents, subagents }) },
     } as never);
@@ -95,17 +95,27 @@ describe('mainPromptPreview', () => {
   });
 
   it.each(['pi', 'codex', 'agy'] as const)('%s 预览与引擎生成的应用段一致', engine => {
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-preview-'));
-    vi.stubEnv('CLAUDE_CONFIG_DIR', cwd);
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-preview-'));
+    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(cwd);
     try {
+      vi.stubEnv('CLAUDE_CONFIG_DIR', cwd);
       const project = path.join(cwd, 'project');
       fs.mkdirSync(project);
       fs.writeFileSync(path.join(project, 'CLAUDE.md'), '项目指令');
-      const { manager, init, preview } = fixture(engine, [], false);
-      const skill = path.join(project, '.claude', 'skills', 'preview-sample');
-      fs.mkdirSync(skill, { recursive: true });
-      fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\ndescription: 测试技能\n---\n正文');
-      init.flagSettings = () => ({ ...manager['toolFlagSettings']('test'), skillOverrides: { 'preview-sample': 'on' } });
+      const skillOverrides = { 'preview-sample': 'on', 'preview-global': 'on', 'preview-native': 'on', 'preview-legacy': 'on' } as const;
+      const { manager, init, preview } = fixture(engine, [], false, skillOverrides);
+      for (const [root, name, description] of [
+        [path.join(project, '.agents'), 'preview-sample', '测试技能'],
+        [path.join(cwd, '.agents'), 'preview-global', '全局技能'],
+        [path.join(project, '.claude'), 'preview-native', '原生项目技能'],
+        [cwd, 'preview-legacy', '原生用户技能'],
+        [path.join(project, '.agents'), 'preview-unset', '未启用技能'],
+      ] as const) {
+        const skill = path.join(root, 'skills', name);
+        fs.mkdirSync(skill, { recursive: true });
+        fs.writeFileSync(path.join(skill, 'SKILL.md'), `---\ndescription: ${description}\n---\n正文`);
+      }
+      init.flagSettings = () => ({ ...manager['toolFlagSettings']('test'), skillOverrides });
       init.cwd = project;
       manager['cwdOf'].set('test', project);
       const scan = vi.spyOn(fs, 'readdirSync');
@@ -118,6 +128,8 @@ describe('mainPromptPreview', () => {
       }
       expect(segments.at(-1)?.id).toBe('main:engine');
       expect(segments.at(-1)?.text).toContain('preview-sample 测试技能');
+      expect(segments.at(-1)?.text).toContain('preview-global 全局技能');
+      expect(segments.at(-1)?.text).not.toMatch(/preview-native|preview-legacy|preview-unset/);
       expect(segments.find(s => s.id === 'main:work')!.text.includes('计划模式：')).toBe(engine !== 'agy');
       expect(segments.some(s => s.id === 'main:report')).toBe(false);
       const guidance = segments.find(s => s.id === 'main:delegate')!.text;
@@ -135,6 +147,7 @@ describe('mainPromptPreview', () => {
         expect(actual).toBe([text, '项目指令'].join('\n\n'));
       }
     } finally {
+      homedir.mockRestore();
       vi.unstubAllEnvs();
       fs.rmSync(cwd, { recursive: true, force: true });
     }

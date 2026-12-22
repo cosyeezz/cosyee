@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { assetDir, factoryDir, readSkillAsset, setSourceRepo } from '../skillAssets.js';
 import {
   baseText,
@@ -10,6 +10,7 @@ import {
   pendingUpstream,
   promoteToFactory,
   setUserAssetsRoot,
+  syncStartupAssets,
   syncUserAssets,
   userAssetFiles,
   userAssetsRoot,
@@ -46,12 +47,56 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   setUserAssetsRoot(null);
   setSourceRepo(null);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 describe('用户目录资源层', () => {
+  it('启动渲染复用同一批出厂同步，保留用户改动，异常后下次照常刷新', () => {
+    const reads = vi.spyOn(fs, 'readFileSync');
+    const count = () => reads.mock.calls.filter(call => call[0] === path.join(root, '.factory.json')).length;
+    const errors = vi.fn();
+    const render = syncStartupAssets(errors);
+    expect(errors).not.toHaveBeenCalled();
+    const before = count();
+    expect(before).toBeGreaterThan(0);
+    write(user('SKILL.md'), 'my changes\n');
+    expect(() => render(() => {
+      expect(readSkillAsset('video')).toBe('my changes\n');
+      expect(readSkillAsset('video')).toBe('my changes\n');
+      expect(count()).toBe(before);
+      throw new Error('interrupted');
+    })).toThrow('interrupted');
+    write(factory('SKILL.md'), 'new factory\n');
+    expect(readSkillAsset('video')).toBe('my changes\n');
+    expect(read(next('SKILL.md'))).toBe('new factory\n');
+    expect(count()).toBeGreaterThan(before);
+  });
+
+  it('启动同步结果不跨异步边界或用户目录沿用', async () => {
+    const errors = vi.fn();
+    const expired = syncStartupAssets(errors);
+    await Promise.resolve();
+    write(factory('SKILL.md'), 'later\n');
+    expired(() => expect(readSkillAsset('video')).toBe('later\n'));
+    const previous = syncStartupAssets(errors);
+    setUserAssetsRoot(path.join(tmp, 'isolated'));
+    previous(() => expect(readSkillAsset('video')).toBe('later\n'));
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it('启动时同步失败的目录在首用时仍然重试', () => {
+    const errors = vi.fn();
+    const blocker = path.join(root, 'video');
+    write(blocker, 'obstruct directory creation');
+    const render = syncStartupAssets(errors);
+    expect(errors).toHaveBeenCalledWith('video', expect.anything());
+    fs.unlinkSync(blocker);
+    render(() => expect(readSkillAsset('video')).toBe('v1\n'));
+  });
+
   it('未设置用户根目录时直接用出厂目录，什么也不写', () => {
     setUserAssetsRoot(null);
     expect(userAssetsRoot()).toBeNull();

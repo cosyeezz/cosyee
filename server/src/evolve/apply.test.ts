@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EvolveChange, EvolveIssue } from '@cosyee/shared';
+import { listDiskSkills } from '../skillsDisk.js';
 import { setSourceRepo } from '../skillAssets.js';
 import { encodeCwd } from '../paths.js';
 import {
@@ -31,7 +32,7 @@ import {
   setWorkspaceSource,
   workspaceByKey,
 } from './roots.js';
-import { builtinTargets, isBuiltinTarget, setUserSkillConfigDir, targetFiles, targetLabel, targetOfFile } from './targets.js';
+import { builtinTargets, isBuiltinTarget, listUserSkills, targetFiles, targetLabel, targetOfFile } from './targets.js';
 import { pendingUpstream, setUserAssetsRoot, syncUserAssets } from './userAssets.js';
 
 let tmp: string;
@@ -61,6 +62,7 @@ const hasPython = (() => {
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'evolve-apply-'));
+  vi.spyOn(os, 'homedir').mockReturnValue(tmp);
   repo = path.join(tmp, 'repo');
   assetsRoot = path.join(tmp, 'data', 'assets');
   changesDir = path.join(tmp, 'data', 'evolve', 'changes');
@@ -114,6 +116,7 @@ afterEach(async () => {
   setWorkspaceSource(null);
   setUserAssetsRoot(null);
   setSourceRepo(null);
+  vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -1045,18 +1048,13 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
   let userSkillsRoot: string;
 
   beforeEach(() => {
-    userSkillsRoot = path.join(tmp, 'claude');
+    userSkillsRoot = path.join(tmp, '.agents');
     write(path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md'), '---\nname: mytool\ndescription: 我自己装的\n---\n\n# T\n\n## 用法\nrun it\n');
     write(path.join(userSkillsRoot, 'skills', 'mytool', 'references', 'a.md'), 'ref a\n');
     // 第三方插件 skill：在 plugins/installed_plugins.json 的 installPath 下，不能被当成自装 skill
     const plug = path.join(tmp, 'plug');
     write(path.join(plug, 'skills', 'thirdparty', 'SKILL.md'), '---\nname: thirdparty\n---\n');
-    write(path.join(userSkillsRoot, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'foo@market': [{ installPath: plug }] } }));
-    setUserSkillConfigDir(() => userSkillsRoot);
-  });
-
-  afterEach(() => {
-    setUserSkillConfigDir(null);
+    write(path.join(tmp, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'foo@market': [{ installPath: plug }] } }));
   });
 
   it('skill 超警示线时照常写入，change 与结果带 overLimits（字数 / 规则）', () => {
@@ -1137,6 +1135,22 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     expect(targetOfFile('evolve/SKILL.md')).toBeNull();
   });
 
+  it('共享技能只来自用户与项目两根，全局成长不纳入项目或原生技能', () => {
+    const project = path.join(tmp, 'project');
+    const local = path.join(project, '.agents', 'skills', 'local');
+    write(path.join(local, 'SKILL.md'), '---\nname: local\n---\nlocal\n');
+    for (const root of [tmp, project]) {
+      for (const native of ['.claude', '.codex']) {
+        write(path.join(root, native, 'skills', 'legacy', 'SKILL.md'), '---\nname: legacy\n---\nlegacy\n');
+      }
+    }
+    const global = path.join(userSkillsRoot, 'skills', 'mytool');
+    expect(listDiskSkills(path.join(tmp, '.claude'), project).map(s => s.dir).sort()).toEqual([global, local].sort());
+    expect(listUserSkills()).toEqual([{ name: 'mytool', dir: global }]);
+    expect(resolveEvolveFile('@userskill/local/SKILL.md')).toBeNull();
+    expect(resolveEvolveFile('@userskill/legacy/SKILL.md')).toBeNull();
+  });
+
   it('自装 skill 可 list，第三方插件 skill 不算', () => {
     const res = listForCli(issues, 'skill:user:mytool', undefined, { growthDir: growthDir() });
     expect(res.files.map((f) => f.file)).toEqual(['@userskill/mytool/SKILL.md', '@userskill/mytool/references/a.md']);
@@ -1150,6 +1164,18 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
   it('改自装 skill 原件：不带 proposalId 也能写入自装原件并支持 revert', () => {
     const file = '@userskill/mytool/SKILL.md';
     const abs = path.join(userSkillsRoot, 'skills', 'mytool', 'SKILL.md');
+    const originals = ['.claude', '.codex'].map(native => {
+      const dir = path.join(tmp, native, 'skills', 'mytool');
+      const bytes = Buffer.from(`---\r\nname: mytool\r\n---\r\n${native}\r\n`);
+      write(path.join(dir, 'SKILL.md'), bytes.toString());
+      return { dir, bytes };
+    });
+    const checkOriginals = () => {
+      for (const { dir, bytes } of originals) {
+        expect(fs.readdirSync(dir)).toEqual(['SKILL.md']);
+        expect(fs.readFileSync(path.join(dir, 'SKILL.md'))).toEqual(bytes);
+      }
+    };
     const before = fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n');
     const input = { files: [{ file, before, after: `${before}extra\n` }], reasons: ['结构评估'], issueIds: [] };
 
@@ -1160,6 +1186,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
       applyChanges({ files: [{ file: '@userskill/mytool/notes.md', before: '', after: 'x' }], reasons: [], issueIds: [] }, issues, { changesDir }),
     ).toThrow(/不允许新建/);
     applyChanges({ files: [{ file: '@userskill/mytool/references/b.md', before: '', after: 'b' }], reasons: [], issueIds: [] }, issues, { changesDir });
+    checkOriginals();
     // 越权路径与第三方 skill
     expect(resolveEvolveFile('@userskill/mytool/../x.md')).toBeNull();
     expect(resolveEvolveFile('@userskill/thirdparty/SKILL.md')).toBeNull();
@@ -1167,6 +1194,7 @@ describe('软上限、规范配置、自装 skill 与 @growth', () => {
     const reverted = revertChange(change.id, issues, { changesDir });
     expect(reverted.revertedAt).toBeDefined();
     expect(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')).toBe(before);
+    checkOriginals();
   });
 
   it('@growth 写入 points.json / spec.json：不带 proposalId 合法声明通过，非法声明被拒', () => {

@@ -8,8 +8,10 @@ import { factoryText, syncUserAssets, userAssetsRoot } from './evolve/userAssets
 import { readPackSkill } from './pack/subSkill.js';
 import { cosyeeHome } from './paths.js';
 import { factoryDir } from './skillAssets.js';
-import { type DiskSkill, frontmatterDescription, listDiskSkills, listSyncedSkills, splitFrontmatter } from './skillsDisk.js';
+import { type DiskSkill, frontmatterDescription, listDiskSkills, splitFrontmatter } from './skillsDisk.js';
 import { HttpError } from './workspaces.js';
+
+import { checked, guardedBytes } from './capabilities/files.js';
 
 const MAX_SKILL_BYTES = 512 * 1024;
 
@@ -37,9 +39,9 @@ export interface ReadSkillDetailOptions {
   pluginDir?: string | null;
   /** 覆盖用户数据目录（含 assets 子目录）；缺省取 userAssetsRoot() 或 cosyeeHome() */
   dataHome?: string | null;
-  /** 预先扫描好的磁盘 skill；缺省按 configDir + cwd 扫描 */
+  /** 已废弃。读写均根据当前作用域重新校验共享根，不信任缓存路径 */
   diskSkills?: readonly DiskSkill[] | null;
-  /** 预先扫描好的云端同步 skill；缺省按 configDir + claudeJsonFile 扫描 */
+  /** 已废弃，原生来源不可作加载根 */
   syncedSkills?: ReadonlyMap<string, string> | null;
   /** 生效的 skill 模式表（来自 Manager.skillModes） */
   modes?: Readonly<Record<string, SkillMode>> | null;
@@ -189,17 +191,18 @@ function resolveSkillSource(opts: ReadSkillDetailOptions): ResolvedSkill | null 
     if (builtin) return builtin;
   }
 
-  // 2. 磁盘 skill（项目级 > 用户级 > 已安装插件）
-  const disk = opts.diskSkills ?? listDiskSkills(opts.configDir, opts.cwd);
+  // 不信任旧会话缓存中的来源和路径。写入前从两个共享根重新定位。
+  const disk = listDiskSkills(opts.configDir, opts.cwd);
   const diskHit = disk.find((s) => s.name === opts.name);
   if (diskHit) {
     const filePath = path.join(diskHit.dir, 'SKILL.md');
-    const raw = readFileIfExists(filePath);
+    let raw: string | null = null;
+    try { raw = guardedBytes(filePath, MAX_SKILL_BYTES).toString('utf8'); } catch { return null; }
     if (raw !== null) {
       const isEditableDisk = diskHit.source === 'userSettings' || diskHit.source === 'projectSettings';
       return {
         raw,
-        source: opts.contextSkill?.source ?? diskHit.source,
+        source: diskHit.source,
         dir: diskHit.dir,
         path: filePath,
         writable: isEditableDisk,
@@ -208,23 +211,7 @@ function resolveSkillSource(opts: ReadSkillDetailOptions): ResolvedSkill | null 
     }
   }
 
-  // 3. 云端同步 skill
-  const synced = opts.syncedSkills ?? listSyncedSkills(opts.configDir, opts.claudeJsonFile);
-  const syncedDir = synced.get(opts.name);
-  if (syncedDir) {
-    const filePath = path.join(syncedDir, 'SKILL.md');
-    const raw = readFileIfExists(filePath);
-    if (raw !== null) {
-      return {
-        raw,
-        source: opts.contextSkill?.source ?? 'syncedSkills',
-        dir: syncedDir,
-        path: filePath,
-        writable: false,
-        readonlyReason: READONLY_REASONS.synced,
-      };
-    }
-  }
+  // 3. 原生来源只能从管理页扫描。
 
   // 4. 管理包子 skill（如 offices:xlsx）
   const packHit = readPackSkill(opts.name, opts.pluginDir);
@@ -301,7 +288,7 @@ function writeAtomic(file: string, content: string, mode = 0o644): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode });
+    fs.writeFileSync(tmp, content, { encoding: 'utf8', mode, flag: 'wx' });
     if (process.platform !== 'win32') fs.chmodSync(tmp, mode);
     fs.renameSync(tmp, file);
   } catch (e) {
@@ -366,6 +353,11 @@ export function saveSkillDetail(opts: SaveSkillDetailOptions): SkillSaveResult {
     throw new SkillConflictError('SKILL.md 已被修改，请刷新后重试', currentHash);
   }
 
+  if (!resolved.builtinAssetDir) {
+    checked(path.dirname(targetPath), 'dir');
+    const current = guardedBytes(targetPath, MAX_SKILL_BYTES).toString('utf8');
+    if (current !== resolved.raw) throw new SkillConflictError('共享技能已变化，请重新加载', hashSkillRaw(current));
+  }
   writeAtomic(targetPath, opts.raw, 0o644);
   const hash = hashSkillRaw(opts.raw);
   if (resolved.builtinAssetDir) {

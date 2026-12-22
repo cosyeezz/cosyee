@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextSkill, SkillMode } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
 import { setUserAssetsRoot } from './evolve/userAssets.js';
@@ -25,6 +25,7 @@ describe('skillDetail', () => {
 
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-skill-detail-'));
+    vi.spyOn(os, 'homedir').mockReturnValue(tmp);
     configDir = path.join(tmp, 'claude');
     cwd = path.join(tmp, 'workspace');
     dataHome = path.join(tmp, 'cosyee');
@@ -41,6 +42,7 @@ describe('skillDetail', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     setUserAssetsRoot(null);
     if (prevClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfigDir;
@@ -49,7 +51,7 @@ describe('skillDetail', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it('用户级与项目级磁盘 skill：可写，解析 frontmatter、body 与 hash，项目级优先', () => {
+  it('用户级与项目级磁盘 skill：可写，解析 frontmatter、body 与 hash，重名后拒绝读写', () => {
     const userRaw = [
       '---',
       'name: my-skill',
@@ -59,7 +61,7 @@ describe('skillDetail', () => {
       '# 正文内容',
       'Hello world',
     ].join('\n');
-    const userDir = path.join(configDir, 'skills', 'my-skill');
+    const userDir = path.join(tmp, '.agents', 'skills', 'my-skill');
     writeFile(path.join(userDir, 'SKILL.md'), userRaw);
 
     const d1 = readSkillDetail({
@@ -87,18 +89,17 @@ describe('skillDetail', () => {
     });
     expect(d1?.hash).toMatch(/^[0-9a-f]{16}$/);
 
-    // 同名项目级覆盖用户级
-    const projRaw = '---\nname: my-skill\ndescription: >\n  项目级\n  多行描述\n---\n\n项目正文\n';
-    const projDir = path.join(cwd, '.claude', 'skills', 'my-skill');
+    const projRaw = '---\nname: local-skill\ndescription: >\n  项目级\n  多行描述\n---\n\n项目正文\n';
+    const projDir = path.join(cwd, '.agents', 'skills', 'local-skill');
     writeFile(path.join(projDir, 'SKILL.md'), projRaw);
 
     const d2 = readSkillDetail({
-      name: 'my-skill',
+      name: 'local-skill',
       configDir,
       cwd,
       claudeJsonFile: claudeJson,
       dataHome,
-      modes: { 'my-skill': 'user-invocable-only' },
+      modes: { 'local-skill': 'user-invocable-only' },
     });
     expect(d2).toMatchObject({
       source: 'projectSettings',
@@ -107,11 +108,20 @@ describe('skillDetail', () => {
       writable: true,
       mode: 'user-invocable-only',
       tokens: null,
-      frontmatter: { name: 'my-skill', description: '项目级 多行描述' },
+      frontmatter: { name: 'local-skill', description: '项目级 多行描述' },
       body: '项目正文\n',
       hash: hashSkillRaw(projRaw),
     });
     expect(d2?.readonlyReason).toBeUndefined();
+
+    const conflict = path.join(cwd, '.agents', 'skills', 'my-skill', 'SKILL.md');
+    const otherRaw = projRaw.replace('local-skill', 'my-skill');
+    writeFile(conflict, otherRaw);
+    const opts = { name: 'my-skill', configDir, cwd, dataHome, claudeJsonFile: claudeJson };
+    expect(readSkillDetail(opts)).toBeNull();
+    expect(() => saveSkillDetail({ ...opts, raw: otherRaw, baseHash: d1!.hash })).toThrow(expect.objectContaining({ status: 404 }));
+    expect(fs.readFileSync(conflict, 'utf8')).toBe(otherRaw);
+    expect(fs.readFileSync(d1!.path!, 'utf8')).toBe(userRaw);
   });
 
   it('内置 cosyee:* 无用户副本时读内置原件（保留 {{…}} 占位符）且 customized=false，有副本时读副本且 customized=true', () => {
@@ -172,7 +182,24 @@ describe('skillDetail', () => {
     });
   });
 
-  it('插件 skill、云端同步 skill 与管理包子 skill：返回 raw 且只读', () => {
+  it('原生用户与项目技能不可读写，CLI 观测只能提供只读元数据', () => {
+    for (const [name, root] of [['native', configDir], ['legacy', path.join(cwd, '.claude')]] as const) {
+      const file = path.join(root, 'skills', name, 'SKILL.md');
+      const raw = `---\nname: ${name}\ndescription: native\n---\noriginal`;
+      writeFile(file, raw);
+      const opts = { name, configDir, cwd, dataHome, claudeJsonFile: claudeJson };
+      expect(readSkillDetail(opts)).toBeNull();
+      const observed = { ...opts, initSkills: [name] };
+      expect(readSkillDetail(observed)).toMatchObject({
+        raw: '', body: '', path: null, dir: null, writable: false, readonlyReason: READONLY_REASONS.cliBuiltin,
+      });
+      expect(() => saveSkillDetail({ ...observed, raw: raw + ' changed', baseHash: hashSkillRaw(raw) }))
+        .toThrow(expect.objectContaining({ status: 403 }));
+      expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+    }
+  });
+
+  it('插件和云端同步 skill 不返回正文；管理包子 skill 返回 raw 且只读', () => {
     // 1. 插件 skill
     const pluginInstall = path.join(tmp, 'ext-plugin');
     const pluginSkillDir = path.join(pluginInstall, 'skills', 'helper');
@@ -190,16 +217,8 @@ describe('skillDetail', () => {
       claudeJsonFile: claudeJson,
       dataHome,
     });
-    expect(dPlugin).toMatchObject({
-      name: 'acme:helper',
-      raw: pluginRaw,
-      source: 'plugin',
-      dir: pluginSkillDir,
-      path: path.join(pluginSkillDir, 'SKILL.md'),
-      writable: false,
-      readonlyReason: READONLY_REASONS.plugin,
-      hash: hashSkillRaw(pluginRaw),
-    });
+    expect(dPlugin).toBeNull();
+    expect(fs.readFileSync(path.join(pluginSkillDir, 'SKILL.md'), 'utf8')).toBe(pluginRaw);
 
     // 2. 云端同步 skill
     const org = '11111111-1111-4111-8111-111111111111';
@@ -216,16 +235,21 @@ describe('skillDetail', () => {
       claudeJsonFile: claudeJson,
       dataHome,
     });
-    expect(dSynced).toMatchObject({
-      name: 'anthropic-skills:deep-research',
-      raw: syncedRaw,
-      source: 'syncedSkills',
-      dir: syncedDir,
-      path: path.join(syncedDir, 'SKILL.md'),
-      writable: false,
-      readonlyReason: READONLY_REASONS.synced,
-      hash: hashSkillRaw(syncedRaw),
-    });
+    expect(dSynced).toBeNull();
+    for (const [name, source, file, raw] of [
+      ['acme:helper', 'plugin', path.join(pluginSkillDir, 'SKILL.md'), pluginRaw],
+      ['anthropic-skills:deep-research', 'syncedSkills', path.join(syncedDir, 'SKILL.md'), syncedRaw],
+    ] as const) {
+      const opts = { name, configDir, cwd, dataHome, claudeJsonFile: claudeJson,
+        contextSkill: { name, source, mode: 'on', tokens: 10 } } as const;
+      expect(readSkillDetail(opts)).toMatchObject({
+        name, source, raw: '', body: '', dir: null, path: null, writable: false,
+        readonlyReason: READONLY_REASONS.cliBuiltin, hash: hashSkillRaw(''),
+      });
+      expect(() => saveSkillDetail({ ...opts, raw: raw + ' changed', baseHash: hashSkillRaw(raw) }))
+        .toThrow(expect.objectContaining({ status: 403 }));
+      expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+    }
 
     // 3. 管理包子 skill
     const packSubDir = path.join(pluginDir, 'packs', 'offices', 'xlsx');
@@ -313,7 +337,7 @@ describe('skillDetail', () => {
   });
 
   it('Manager.readSkillDetail：被托管隐藏的 skill 返回 writable=false 且 readonlyReason 为托管原因', async () => {
-    const pdfDir = path.join(configDir, 'skills', 'pdf');
+    const pdfDir = path.join(tmp, '.agents', 'skills', 'pdf');
     const pdfRaw = '---\nname: pdf\ndescription: local pdf\n---\n\nPDF body\n';
     writeFile(path.join(pdfDir, 'SKILL.md'), pdfRaw);
 
@@ -340,7 +364,7 @@ describe('skillDetail', () => {
   });
 
   it('saveSkillDetail：用户级保存成功并原子写回，baseHash 不一致时抛 409 并带当前 hash', () => {
-    const userDir = path.join(configDir, 'skills', 'editable');
+    const userDir = path.join(tmp, '.agents', 'skills', 'editable');
     const skillPath = path.join(userDir, 'SKILL.md');
     const v1 = '---\nname: editable\ndescription: 第一版\n---\n\n正文 v1\n';
     writeFile(skillPath, v1);
@@ -432,8 +456,8 @@ describe('skillDetail', () => {
     expect(afterReset).toMatchObject({ customized: false, hash: resetRes.hash });
   });
 
-  it('saveSkillDetail：插件只读、托管隐藏与不存在分别拒绝，frontmatter 缺失或字段不全返回 400', async () => {
-    // 1. 插件只读拒绝（403）
+  it('saveSkillDetail：外部插件、托管隐藏与不存在分别拒绝，frontmatter 缺失或字段不全返回 400', async () => {
+    // 1. 外部插件不属于可定位来源（404）
     const pluginInstall = path.join(tmp, 'ro-plugin');
     const pluginRaw = '---\nname: ro\ndescription: 插件\n---\n\n正文\n';
     writeFile(path.join(pluginInstall, 'skills', 'ro', 'SKILL.md'), pluginRaw);
@@ -448,13 +472,14 @@ describe('skillDetail', () => {
         cwd,
         claudeJsonFile: claudeJson,
         dataHome,
-        raw: pluginRaw,
+        raw: pluginRaw + ' changed',
         baseHash: hashSkillRaw(pluginRaw),
       }),
-    ).toThrow(expect.objectContaining({ status: 403 }));
+    ).toThrow(expect.objectContaining({ status: 404 }));
+    expect(fs.readFileSync(path.join(pluginInstall, 'skills', 'ro', 'SKILL.md'), 'utf8')).toBe(pluginRaw);
 
     // 2. frontmatter 缺失 / 缺少 name / 缺少 description → 400
-    const userDir = path.join(configDir, 'skills', 'check-fm');
+    const userDir = path.join(tmp, '.agents', 'skills', 'check-fm');
     const validRaw = '---\nname: check-fm\ndescription: ok\n---\n\nbody\n';
     writeFile(path.join(userDir, 'SKILL.md'), validRaw);
     const validHash = hashSkillRaw(validRaw);
@@ -483,7 +508,7 @@ describe('skillDetail', () => {
     await expect(m.saveSkill('sid', 'missing-skill', cwd, validRaw, validHash)).rejects.toMatchObject({ status: 404 });
 
     const pdfRaw = '---\nname: pdf\ndescription: local pdf\n---\n\nbody\n';
-    writeFile(path.join(configDir, 'skills', 'pdf', 'SKILL.md'), pdfRaw);
+    writeFile(path.join(tmp, '.agents', 'skills', 'pdf', 'SKILL.md'), pdfRaw);
     await expect(m.saveSkill('sid', 'pdf', cwd, pdfRaw, hashSkillRaw(pdfRaw))).rejects.toMatchObject({ status: 403 });
 
     const nextRaw = '---\nname: check-fm\ndescription: updated\n---\n\nnew body\n';

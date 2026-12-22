@@ -60,6 +60,7 @@ interface FileState {
 type State = Record<string, FileState>;
 
 let root: string | null = null;
+let firstRender: { root: string | null; source: string | null; synced: Set<string> } | undefined;
 
 /** 设置用户根目录（<数据目录>/assets）；null 表示不用用户目录，assetDir 直接返回出厂目录 */
 export function setUserAssetsRoot(dir: string | null): void {
@@ -73,10 +74,32 @@ export function userAssetsRoot(): string | null {
 
 function resolveUserDir(dir: string): string | null {
   if (!root || !factoryDir(dir)) return null;
-  syncUserAssets(dir);
+  if (firstRender?.root !== root || firstRender.source !== getSourceRepo() || !firstRender.synced.has(dir)) {
+    syncUserAssets(dir);
+  }
   const target = path.join(root, dir);
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
   return target;
+}
+
+/** The server synchronizes every asset directory before constructing its
+ * plugins. Reuse only successful scans for that same synchronous render,
+ * never across an await, a different root, or a watcher refresh. */
+export function syncStartupAssets(onError: (dir: string, error: unknown) => void) {
+  const batch = { root, source: getSourceRepo(), synced: new Set<string>() };
+  for (const dir of ASSET_DIRS) {
+    try {
+      syncUserAssets(dir);
+      batch.synced.add(dir);
+    } catch (error) { onError(dir, error); }
+  }
+  queueMicrotask(() => batch.synced.clear());
+  return (render: () => void) => {
+    const previous = firstRender;
+    firstRender = batch;
+    try { render(); }
+    finally { firstRender = previous; batch.synced.clear(); }
+  };
 }
 
 const join = (base: string, rel: string): string => path.join(base, ...rel.split('/'));

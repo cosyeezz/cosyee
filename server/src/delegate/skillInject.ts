@@ -157,30 +157,43 @@ function readBuiltinSkill(name: string, pluginDir: string, cwd: string): Mention
 }
 
 /**
- * 按名解析 skill：`cosyee:<短名>` 读内置插件目录；其它名字只认磁盘扫描结果（用户级、项目级、已启用插件）。
+ * 按名解析 skill：`cosyee:<短名>` 读内置插件目录；其它名字只认两处共享根。
  * 名字开头的 / 忽略，重复的只取一次
  */
 export function resolveDelegateSkills(
   names: string[],
-  o: { configDir: string; cwd: string; pluginDir: string },
-): { skills: MentionedSkill[]; unknown: string[] } {
+  o: { configDir: string; cwd: string; pluginDir: string; authorize?: (name: string, cwd: string) => string | undefined },
+): { skills: MentionedSkill[]; unknown: string[]; unavailable?: string[] } {
   const skills: MentionedSkill[] = [];
+  const unavailable: string[] = [];
   const unknown: string[] = [];
   const unique = new Set(names.map((n) => n.trim().replace(/^\//, '')).filter(Boolean));
   for (const name of unique) {
+    let version: string | undefined;
+    if (o.authorize) {
+      try {
+        version = o.authorize(name, o.cwd);
+      } catch { /* 授权异常按拒绝处理，不透出异常详情。 */ }
+      if (!version) {
+        // 保留 unknown 契约；未授权时不探测技能是否存在。
+        unknown.push(name);
+        unavailable.push(name);
+        continue;
+      }
+    }
     let hit: MentionedSkill | null;
     if (name.startsWith(BUILTIN_PREFIX)) {
-      hit = readBuiltinSkill(name, o.pluginDir, o.cwd);
+      hit = readBuiltinSkill(name, o.pluginDir, o.authorize ? '' : o.cwd);
     } else if (parsePackSkill(name)) {
       hit = readPackSkill(name, o.pluginDir);
     } else {
       const s = readSkillContent(name, o.configDir, o.cwd || null);
       hit = s ? { name: s.name, body: s.body, dir: path.resolve(s.dir) } : null;
     }
-    if (hit) skills.push(hit);
+    if (hit) skills.push(version ? {...hit, capabilityVersion:version} : hit);
     else unknown.push(name);
   }
-  return { skills, unknown };
+  return { skills, unknown, ...(unavailable.length ? { unavailable } : {}) };
 }
 
 /** skill 正文里用到、但不在 available 里的 MCP server 名（去重，按出现顺序） */
