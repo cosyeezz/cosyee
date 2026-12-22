@@ -42,7 +42,8 @@ else if(['archive','archiveCrash','archiveRecover'].includes(mode)){
  }
 }else if(mode==='crash'||mode==='recover'||mode==='contend'){
  const {Storage}=await import('./core.ts')
- const db=new Storage(root)
+ const {Metrics}=await import('./metrics.ts')
+ const metrics=new Metrics(128),db=new Storage(root,1,metrics)
  if(mode==='contend'){
   await assert.rejects(db.start(),/store unavailable/)
   console.log('second owner denied')
@@ -55,10 +56,18 @@ else if(['archive','archiveCrash','archiveRecover'].includes(mode)){
   const empty=async()=>false
   const files=await FileStore.open(root,{references:{usage:empty,sessions:empty,global:empty}})
   const token=await files.put([Buffer.from('ack')])
+  // Leave a NORMAL tail with no subsequent checkpoint, FULL commit or close before SIGKILL.
+  const wal=path.join(root,'sessions.db-wal'),before=fs.statSync(wal).size
+  assert.equal((await s.write([{sql:'INSERT INTO proof VALUES(2)'}],{id:'tail',durability:'normal'})).status,'committed')
+  assert(fs.statSync(wal).size>before)
   fs.writeFileSync(path.join(root,'ack'),token.id)
   await new Promise(()=>{})
  }else{
   try{
+   assert(metrics.pull().some(e=>e.name==='barrierMs'&&e.value>=0))
+   assert.equal((await s.lookup('tail')).status,'committed')
+   assert.deepEqual((await s.lookupBatch(['tail'])).items,[{id:'tail',status:'committed'}])
+   console.log('killed NORMAL tail found after open barrier')
    assert.equal((await s.lookup('proof')).status,'committed')
    assert.equal((await s.read([{sql:'SELECT * FROM proof'}])).rows[0][0].k,1)
    const {FileStore}=await import('./files.ts')

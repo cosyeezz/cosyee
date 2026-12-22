@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {Storage,type Step,type Store} from './core.ts'
 import type {BatchItem,BatchStore} from './batch.ts'
 import {mockStore} from './mock.ts'
+import {Metrics} from './metrics.ts'
 import {Partitions} from './partitions.ts'
 
 const create:Step={sql:'CREATE TABLE cold(k TEXT PRIMARY KEY,v INTEGER)'}
@@ -318,7 +319,39 @@ export async function batchTest(root:string){
  console.log('passed batch')
 }
 
+async function barriers(root:string){
+ const metrics=new Metrics(128),db=new Storage(path.join(root,'flush'),1,metrics)
+ const flag=path.join(root,'fail-flush')
+ const fail=()=>fs.writeFileSync(flag,'EIO',{flag:'wx'})
+ await db.start()
+ try{
+  const s=db.store('sessions')
+  assert.equal((await s.write([create],{id:'normal',durability:'normal'})).status,'committed')
+  metrics.pull()
+  const settle=()=>s.lookupBatch(['normal'],{settle:true})
+  fail()
+  assert.deepEqual(await settle(),{status:'unavailable',settled:false,items:[]})
+  fail()
+  assert.equal((await s.lookup('normal')).status,'unknown')
+  assert.deepEqual(states(await settle()),['committed'])
+  assert.equal(metrics.pull().filter(e=>e.name==='barrierMs'&&e.value>=0).length,1)
+  const copy=path.join(root,'flush-copy');fs.mkdirSync(copy)
+  for(const suffix of ['','-wal'])fs.copyFileSync(path.join(root,'flush','sessions.db'+suffix),path.join(copy,'global.db'+suffix))
+  const next=new Storage(copy)
+  fail()
+  try{
+   await assert.rejects(next.start(),/store unavailable/)
+   assert(!fs.existsSync(flag))
+   assert.throws(()=>next.store('global'),/unknown store/)
+   await next.start()
+   assert.equal((await next.store('global').lookup('normal')).status,'committed')
+  }finally{await next.close()}
+ }finally{await db.close()}
+ console.log('NORMAL settle and injected flush failures OK')
+}
+
 export async function batchFaults(root:string){
+ await barriers(root)
  const db=new Storage(root)
  await db.start()
  try{

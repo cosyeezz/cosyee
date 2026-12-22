@@ -7,6 +7,7 @@ NODE_OPTIONS:'--require='+p.join(base,'guard.cjs')+' --require='+p.join(__dirnam
 for(const k of ['TEMP','TMP','TMPDIR','USERPROFILE','HOME','APPDATA','LOCALAPPDATA','COSYEE_HOME'])env[k]=root
 const args=process.argv.slice(2)
 if(['inject','archive','tierContracts'].includes(args[0]))env.STORAGE_INJECT='yes'
+if(args[0]==='inject'&&args[1]==='batch')env.NODE_OPTIONS+=' --require='+p.join(__dirname,'inject-flush.cjs')
 if(args[0]==='archiveFaults'){
  const assert=require('node:assert/strict')
  const run=(mode,cut)=>cp.spawnSync(process.execPath,[p.join(__dirname,'suite.mjs'),mode,cut],{cwd:root,env,stdio:'inherit',windowsHide:true,timeout:50000}).status
