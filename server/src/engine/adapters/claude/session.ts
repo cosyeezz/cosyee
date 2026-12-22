@@ -102,6 +102,8 @@ export class ClaudeSession implements DriverSession {
 
   private checkModel(id?: string, effort?: string | null) {
     const model = this.models.find(m => id ? m.id === id : m.isDefault);
+    // 委派沿用主会话的模型写法，可能不在菜单里，由命令行校验。
+    if (this.spec.kind === 'delegate') return model;
     if (id && this.models.length && !model) throw fault('MODEL_UNAVAILABLE', '当前账号不支持所选模型');
     if (effort && model && !model.efforts.includes(effort)) throw fault('UNSUPPORTED', '当前模型不支持该思考强度');
     return model;

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type SessionConfig } from '@cosyee/shared';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import type { RunnerInit } from '../../claude/runner.js';
-import type { ToolResults } from '../../toolResults/index.js';
+import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
 import { resolveSecretRequest, vaultTools } from '../../vault/mcp.js';
 import { fault, type AccountGate, type CosyeeToolCall, type CosyeeToolResult, type HostServices,
@@ -187,7 +187,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       if (!r.unattended || !r.accountId || r.policy?.mcp?.add?.length || Object.values(r.policy?.skills ?? {}).some(m => m !== 'off')) {
         throw fault('UNSUPPORTED', '委派资源缺少可信授权');
       }
-      return { configDir: null, definitions: [], policy: r.policy ?? {}, prompt: () => '' };
+      return { configDir: null, definitions: options.recall ? [SEARCH_TOOL_SPEC] : [], policy: r.policy ?? {}, prompt: () => '' };
     }
     const entry = owner(r.sessionId);
     const local = appResources(entry.context, r, !!options.recall);

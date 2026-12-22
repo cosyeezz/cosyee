@@ -9,6 +9,8 @@ export interface DelegateLaunch {
   parentSessionId?: string;
   taskId?: string;
   sessionId?: string;
+  /** 原样交给命令行的模型名；空表示不传，由命令行自己选默认。 */
+  model?: string;
   models?(): Promise<EngineModel[]>;
   acquire?(): { release(): void } | null;
   started?(proc: DriverProcess, spec: DriverStart): (msg: Json) => void;

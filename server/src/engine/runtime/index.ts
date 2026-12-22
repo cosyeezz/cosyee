@@ -289,7 +289,9 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
       if (adopted) {
         const { accountId, native, createdAt, model, ...o } = adopted;
         const account = { machine: this.machine, type: e.type, accountId };
-        return this.handles.get(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '' },
+        // 与新开会话一致：不是聊天的会话没有人答复。
+        const unattended = (o.kind ?? 'chat') !== 'chat';
+        return this.handles.get(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '', unattended },
           { native, createdAt: createdAt ?? Date.now() });
       }
     }

@@ -15,6 +15,7 @@ import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
+import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
@@ -91,8 +92,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const pending = new Map<string, Promise<void>>();
   const claims = new Map<string, LocalDualContext>();
   let disposed: Promise<void> | undefined;
-  const registry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
-    callTool: tools.callTool, toolResult: o.toolResults?.toolResult, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
+  const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
+    // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
+    callTool: (call, options) => o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
+      ? o.toolResults.recall(call, options) : tools.callTool(call, options),
+    toolResult: o.toolResults?.toolResult, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
     sandbox: routing?.sandbox,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },

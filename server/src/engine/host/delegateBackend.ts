@@ -913,7 +913,12 @@ export class GenericDelegateBackend implements DelegateBackend {
     }
   }
 
-  async migrate(o: MigrateOptions): Promise<MigrateResult> {
+  migrate(o: MigrateOptions): Promise<MigrateResult> {
+    // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
+    return this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o)) : this.migrateSession(o);
+  }
+
+  private async migrateSession(o: MigrateOptions): Promise<MigrateResult> {
     const { sessionId, fromAccountId, toAccountId } = o;
     if (this.busy.has(sessionId)) return { ok: false, reason: '委派会话正在执行' };
     this.busy.set(sessionId, fromAccountId);
@@ -929,6 +934,8 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       session = binding.session;
       this.requireAvailable(generation);
+      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      if (scope) scope.model = info.model;
       if (info.account.accountId !== toAccountId) await configure(session, { account: { ...info.account, accountId: toAccountId } });
       return { ok: true, sessionId };
     } catch (error) {
@@ -1203,15 +1210,20 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
   retireAll() { /* 委派进程不入池，活动任务不因配置刷新被打断。 */ }
 
-  private claudeScope(o: BackendRunOptions | BackendCompactOptions, accountId: string): DelegateLaunch {
+  private claudeScope(o: BackendRunOptions | BackendCompactOptions | MigrateOptions, accountId: string): DelegateLaunch {
     const hooks = this.options.claude;
     const usage = new ClaudeUsageAdapter();
+    // 启动前记下账号代次，启动途中重新登录时，旧进程的限流事件不算到新登录上。
+    const current = captureClaudeGeneration(accountId, hooks?.claudeGeneration);
     const scope: DelegateLaunch = { accountId, parentSessionId: o.parentSessionId, taskId: o.taskId, sessionId: o.sessionId };
     if (hooks) {
       scope.acquire = () => hooks.useAccount(accountId);
       scope.models = async () => {
         const list = await this.models({ accountId, cwd: o.cwd });
-        return list.models.map(m => ({ id: m.value, label: m.displayName, efforts: m.efforts ?? [], isDefault: list.current?.model === m.value }));
+        // 命令行接受的写法多于菜单（完整名、[1m]、第三方名），所选模型和强度由它自己校验。
+        const id = scope.model ?? '';
+        return [{ id, label: id, efforts: EFFORTS.map(e => e.id).filter(e => e !== 'default'), isDefault: true },
+          ...list.models.filter(m => m.value !== id).map(m => ({ id: m.value, label: m.displayName, efforts: m.efforts ?? [] }))];
       };
     }
     scope.started = (proc, spec) => {
@@ -1220,7 +1232,6 @@ export class GenericDelegateBackend implements DelegateBackend {
       stops.add(stop);
       this.workers.set(scope, stops);
       scope.rawUsage = true;
-      const current = captureClaudeGeneration(accountId, hooks?.claudeGeneration);
       let tail = '';
       const output = () => scope.activity?.();
       const stderr = (chunk: Buffer) => { tail = (tail + chunk.toString()).slice(-4096); };
@@ -1244,7 +1255,7 @@ export class GenericDelegateBackend implements DelegateBackend {
             : `API 账号 ${name} 认证失败（${Number(msg.error_status)}）：API Key 无效 / 已过期，或该 Key 用不了${model}`;
           stop();
         }
-        if (!o.onUsage || o.signal.aborted) return;
+        if (!('signal' in o) || !o.onUsage || o.signal.aborted) return;
         try {
           if ('prompt' in o) for (const pt of safePush(usage, msg)) o.onUsage(pt, usage.window());
           else if (msg.type === 'result') for (const { point, window } of extractCompactUsage(msg, spec.model)) o.onUsage(point, window);
@@ -1268,6 +1279,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       if (check.model) o = { ...o, defaults: { effort: null, ...o.defaults, model: check.model } };
     }
     const { model, effort } = resolveClaudeDelegateParams(o);
+    scope.model = (o.sessionId ? o.resume?.model : model) ?? undefined;
     try {
       return await delegateLaunch.run(scope, () => this.runSession(o.sessionId ? o : { ...o, routeAccountId: id, defaults: { model, effort } }));
     } catch (e) {
@@ -1313,6 +1325,8 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (info.cwd !== o.cwd) {
           throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
         }
+        const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+        if (scope) scope.model ??= info.model;
         const resources = this.resourcesFor(o);
         const patch: ConfigureSession = {};
         if (resources) patch.resources = resources;
