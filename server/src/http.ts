@@ -208,6 +208,8 @@ export interface HttpDeps {
   trash: Trash;
   /** 价格表（GET /api/pricing、子代理花费用） */
   pricing: { table(): PriceTable };
+  /** undefined 表示关闭，null 表示已启用但初始化失败。 */
+  usageV2?: import('./usageService/host.js').UsageHost | null;
   /** 订阅用量账本；不传则 /api/ledger/windows 返回空列表且 enabled: false */
   ledger?: Pick<LedgerService, 'list' | 'detail'> & Partial<Pick<LedgerService, 'sessionRequests' | 'summary'>>;
   /** 在文件管理器里打开文件夹用的 spawn（测试可替换，默认 explorer.exe / open / xdg-open） */
@@ -4077,6 +4079,37 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, (await deps.cliModels?.get(q.get('refresh') === '1', q.get('session'), q.get('account'))) ?? null);
     }
 
+    if ((method === 'GET' && p === '/api/usage-v2/status') ||
+        (method === 'POST' && /^\/api\/usage-v2\/(query|detail|export)$/.test(p))) {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许界面会话访问用量');
+      }
+      const host = deps.usageV2;
+      if (method === 'GET') {
+        return sendJson(res, 200, host === undefined ? { enabled: false } : host?.status() ?? {
+          enabled: true, machine: 'local', failure: '初始化失败',
+          mirror: { accepted: 0, dropped: 0, failed: 0, pending: 0 }, copy: { copied: 0, failed: 0, lastAt: null },
+        });
+      }
+      if (host === undefined) throw new HttpError(404, '用量镜像未开启');
+      if (!host) throw new HttpError(503, '用量镜像暂不可用');
+      const body = await readJson(req);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      res.once('close', abort);
+      try {
+        const op = p.slice('/api/usage-v2/'.length);
+        const result = await host.request(op, body.query, body.id, controller.signal);
+        if (result.code !== 200) throw new HttpError(result.code, result.code === 503 ? '用量镜像暂不可用' : '用量查询无效或无权访问');
+        if (op === 'export') {
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Content-Disposition', 'attachment; filename="usage-v2.json"');
+          res.end(result.data);
+          return;
+        }
+        return sendJson(res, 200, result.data);
+      } finally { res.off('close', abort); }
+    }
     if (method === 'GET' && p === '/api/ledger/summary') {
       const rawRange = q.get('range');
       let range: LedgerSummaryRange = '7d';

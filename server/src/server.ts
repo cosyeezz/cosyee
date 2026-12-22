@@ -250,6 +250,7 @@ export interface StartOptions {
   onShutdown?: () => void;
   /** 价格表来源（测试替换）；默认定期从官方页面更新，缓存放在 state.json 同目录的 pricing.json */
   pricing?: { table(): PriceTable; start?(): void; stop?(): void };
+  usageV2?: boolean;
   /** 模型列表的拉取（测试替换，默认起一个 claude 进程发 initialize） */
   fetchCliModels?: (dir: string | null) => Promise<FetchedModels | null>;
   /** false = 模型列表不落盘（测试用） */
@@ -1896,8 +1897,10 @@ async function assembleServer(
     unregisterApi?.();
     store.closeAccounts();
   };
-  onStartupFailure(() => {
+  let stopUsage: ((startupFailed?: boolean) => Promise<void>) | undefined;
+  onStartupFailure(async () => {
     try {
+      if (stopUsage) await stopUsage(true);
       detachAccounts();
       unsubQuota();
       accounts?.dispose();
@@ -2288,9 +2291,28 @@ async function assembleServer(
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   let ledger: LedgerService | null = null;
+  const usageEnabled = opts.usageV2 ?? /^(1|true|on)$/i.test(process.env.COSYEE_USAGE_V2?.trim() ?? '');
+  let usageHost: import('./usageService/host.js').UsageHost | undefined;
+  if (usageEnabled) {
+    try {
+      const { openUsageHost } = await import('./usageService/host.js');
+      const host = await openUsageHost({ dir: path.join(dataHome(), 'usage-v2'), price: () => pricing.table() });
+      usageHost = host;
+      stopUsage = async startupFailed => {
+        try { ledger?.flush?.(); }
+        catch (error) { console.warn('[usage-v2] 旧账本刷新失败', error); }
+        await host.stop();
+        if (startupFailed && ledger) {
+          setLedgerSink(null);
+          try { ledger.close(); } catch { /* 保留原启动错误 */ }
+        }
+      };
+    } catch (error) { console.warn('[usage-v2] 初始化失败，已停用镜像', error); }
+  }
   try {
     const created = createLedger({
       path: path.join(dataHome(), 'usage-ledger.sqlite'),
+      onCommitted: usageHost?.record,
       prices: () => pricing.table(),
       accountInfo: (backend, accountId) => {
         const family = backend === 'kirocli' ? 'claude' : backend;
@@ -2644,6 +2666,7 @@ async function assembleServer(
     trash,
     pricing,
     ...(ledger ? { ledger } : {}),
+    ...(usageEnabled ? { usageV2: usageHost ?? null } : {}),
     toolStats,
     compactStats,
     spawner: opts.spawner,
@@ -2971,6 +2994,7 @@ async function assembleServer(
       const engineFailures: unknown[] = [];
       try { await manager.shutdown(5000); }
       catch (error) { engineFailures.push(error); }
+      if (stopUsage) await stopUsage();
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }
@@ -3086,6 +3110,8 @@ async function assembleServer(
       }
       if (proxyFailure) throw proxyFailure.error;
     })().finally(async () => {
+      // 正常停机已停过镜像，这里兜底中途抛错的情形；stop 可重复调用且不抛错。
+      await usageHost?.stop();
       if (observability) {
         observability.sink.tryRecord({ kind: 'event', name: 'runtime.stop', at: Date.now(), status: 'stopped' });
         try { await observability.close(); }

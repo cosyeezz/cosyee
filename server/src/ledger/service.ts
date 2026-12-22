@@ -35,6 +35,7 @@ import {
 } from './windows.js';
 
 export interface LedgerServiceOptions {
+  onCommitted?: (row: LedgerRequest) => void;
   /** SQLite 文件路径（默认 ~/.cosyee/usage-ledger.sqlite；测试可传 ':memory:'） */
   path?: string;
   /** 获取当前有效价格表 */
@@ -53,6 +54,7 @@ export interface LedgerWindowFilter {
 
 export interface LedgerService {
   sink: LedgerSink;
+  flush?(): void;
   list(filter?: LedgerWindowFilter): LedgerWindowList;
   detail(id: string): LedgerWindowDetail | null;
   summary(range: LedgerSummaryRange): LedgerSummary;
@@ -175,7 +177,7 @@ function formatLocalDay(d: Date): string {
 
 export function createLedger(opts: LedgerServiceOptions): LedgerService {
   const now = opts.now ?? Date.now;
-  const store = new LedgerStore({ path: opts.path, now });
+  const store = new LedgerStore({ path: opts.path, now, onCommitted: opts.onCommitted });
 
   const resolveAccountName = (backend: LedgerBackend, account: string): string | null => {
     try {
@@ -193,6 +195,7 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
 
   return {
     sink: store,
+    ...(opts.onCommitted ? { flush: () => store.flush() } : {}),
 
     enabled(): boolean {
       return store.enabled();

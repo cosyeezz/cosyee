@@ -34,12 +34,40 @@ type QueueItem =
   | { type: 'snapshot'; data: LedgerSnapshot };
 
 export interface LedgerStoreOptions {
+  onCommitted?: (row: LedgerRequest) => void;
   /** SQLite 文件路径，默认 ~/.cosyee/usage-ledger.sqlite；测试可传 ':memory:' */
   path?: string;
   now?: () => number;
   flushIntervalMs?: number;
   batchSize?: number;
   maxQueue?: number;
+}
+
+function requestFromRow(row: Record<string, unknown>): LedgerRequest {
+  return {
+    backend: row.backend as LedgerBackend,
+    id: String(row.id),
+    at: Number(row.at),
+    account: String(row.account),
+    accountKind: row.account_kind as LedgerAccountKind,
+    session: row.session == null ? null : String(row.session),
+    layer: row.layer as LedgerLayer,
+    agent: row.agent == null ? null : String(row.agent),
+    toolUseId: row.tool_use_id == null ? null : String(row.tool_use_id),
+    model: row.model == null ? null : String(row.model),
+    effort: row.effort == null ? null : String(row.effort),
+    input: Number(row.input),
+    create5m: Number(row.create5m),
+    create1h: Number(row.create1h),
+    read: Number(row.read),
+    output: Number(row.output),
+    reasoning: Number(row.reasoning),
+    fast: Number(row.fast) !== 0,
+    usGeo: Number(row.us_geo) !== 0,
+    estimated: Number(row.estimated) !== 0,
+    allocated: Number(row.allocated) !== 0,
+    ...(Number(row.credits) > 0 ? { credits: Number(row.credits) } : {}),
+  };
 }
 
 export interface SnapshotQuery {
@@ -189,7 +217,11 @@ export class LedgerStore implements LedgerSink {
   private immediateScheduled = false;
   private readonly onProcessExit: () => void;
 
+  private readonly onCommitted?: LedgerStoreOptions['onCommitted'];
+  private finalRequest?: StatementSync;
+
   constructor(opts: LedgerStoreOptions = {}) {
+    this.onCommitted = opts.onCommitted;
     this.now = opts.now ?? Date.now;
     this.batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
     this.maxQueue = Math.max(1, opts.maxQueue ?? DEFAULT_MAX_QUEUE);
@@ -357,6 +389,24 @@ export class LedgerStore implements LedgerSink {
         this.disable('批量写入失败', e);
         return;
       }
+      // 只在提交成功后读取最终行，镜像异常不能停用旧账本。
+      if (this.onCommitted) {
+        const seen = new Set<string>();
+        for (const item of batch) {
+          if (item.type !== 'request') continue;
+          const { backend, id } = item.data;
+          const key = `${backend}:${id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          try {
+            this.finalRequest ??= db.prepare('SELECT * FROM requests WHERE backend = ? AND id = ?');
+            const row = this.finalRequest.get(backend, id);
+            if (row) this.onCommitted(requestFromRow(row));
+          } catch (error) {
+            console.warn('[ledger] 镜像回调失败，已忽略', error);
+          }
+        }
+      }
       if (Date.now() >= deadline) break;
     }
   }
@@ -472,30 +522,7 @@ export class LedgerStore implements LedgerSink {
 
     try {
       const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-      return rows.map((row) => ({
-        backend: row.backend as LedgerBackend,
-        id: String(row.id),
-        at: Number(row.at),
-        account: String(row.account),
-        accountKind: row.account_kind as LedgerAccountKind,
-        session: row.session === null || row.session === undefined ? null : String(row.session),
-        layer: row.layer as LedgerLayer,
-        agent: row.agent === null || row.agent === undefined ? null : String(row.agent),
-        toolUseId: row.tool_use_id === null || row.tool_use_id === undefined ? null : String(row.tool_use_id),
-        model: row.model === null || row.model === undefined ? null : String(row.model),
-        effort: row.effort === null || row.effort === undefined ? null : String(row.effort),
-        input: Number(row.input),
-        create5m: Number(row.create5m),
-        create1h: Number(row.create1h),
-        read: Number(row.read),
-        output: Number(row.output),
-        reasoning: Number(row.reasoning),
-        fast: Number(row.fast) !== 0,
-        usGeo: Number(row.us_geo) !== 0,
-        estimated: Number(row.estimated) !== 0,
-        allocated: Number(row.allocated) !== 0,
-        ...(Number(row.credits) > 0 ? { credits: Number(row.credits) } : {}),
-      }));
+      return rows.map(requestFromRow);
     } catch (e) {
       this.disable('查询请求失败', e);
       return [];
@@ -505,6 +532,7 @@ export class LedgerStore implements LedgerSink {
   close(): void {
     if (this.closed) return;
     this.flush();
+    this.finalRequest = undefined;
     this.closed = true;
     this._enabled = false;
     this.cleanupResources();

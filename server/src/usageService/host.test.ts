@@ -1,0 +1,138 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { expect, it, vi } from 'vitest';
+import { BUILTIN_PRICES } from '@cosyee/shared';
+import { ledger, type LedgerRequest } from '../ledger/sink.js';
+import { LedgerStore } from '../ledger/store.js';
+import { startServer } from '../server.js';
+import type { Ledger } from './ledger.ts';
+
+const loaded = vi.hoisted(() => vi.fn());
+vi.mock('./host.js', async original => {
+  loaded();
+  return original();
+});
+
+const temp = () => fs.mkdtempSync(path.join(process.env.COSYEE_HOME!, 'cosyee-usage-'));
+const row: LedgerRequest = {
+  backend: 'claude', id: 'request with spaces', at: Date.now(), account: 'default', accountKind: 'subscription',
+  session: 'session1', layer: 'native', agent: null, toolUseId: null, model: 'claude-opus-5-5', effort: null,
+  input: 7, create5m: 2, create1h: 3, read: 4, output: 1, reasoning: 0, fast: false, usGeo: false, estimated: true,
+};
+const query = { filter: { machine: 'local', account: 'default', session: 'session1', days: 7 }, page: 1 };
+
+it('显式关闭优先于环境变量，不载入宿主或创建目录', async () => {
+  const dir = temp();
+  vi.stubEnv('COSYEE_USAGE_V2', ' on ');
+  try {
+    const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: false });
+    try {
+      const api = `http://127.0.0.1:${srv.port}/api/usage-v2`;
+      expect(await (await fetch(`${api}/status`)).json()).toEqual({ enabled: false });
+      expect((await fetch(`${api}/query`, { method: 'POST' })).status).toBe(404);
+      expect(loaded).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(dir, 'usage-v2'))).toBe(false);
+    } finally { await srv.stop(); }
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('真实服务镜像最终行，重复及跨重启修订只计一次，界面可查询、查看和导出', async () => {
+  const dir = temp();
+  const table = vi.fn(() => ({ ...BUILTIN_PRICES, source: 'official' as const, fetchedAt: 123 }));
+  const opts = { stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, pricing: { table } };
+  for (const pass of [1, 2]) {
+    vi.stubEnv('COSYEE_USAGE_V2', ' TrUe ');
+    const srv = await startServer(opts).finally(() => vi.unstubAllEnvs());
+    try {
+      const base = `http://127.0.0.1:${srv.port}/api`;
+      const api = `${base}/usage-v2`;
+      const post = (op: string, data: unknown) => fetch(`${api}/${op}`, { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+      const status = async () => (await fetch(`${api}/status`)).json() as Promise<{ mirror: { pending: number; accepted: number } }>;
+      expect(await status()).toMatchObject({ enabled: true, machine: 'local', failure: null });
+      expect((await fetch(`${api}/status`, { headers: { 'x-cosyee-agent-token': srv.agentToken } })).status).toBe(403);
+      expect((await fetch(`${api}/status`, { headers: { 'x-cosyee-agent-token': 'invalid' } })).status).toBe(403);
+      expect((await post('query', { query: { ...query, page: 0 } })).status).toBe(400);
+      expect((await post('query', { query: { ...query, filter: { ...query.filter, machine: 'other' } } })).status).toBe(403);
+      const flush = () => fetch(`${base}/ledger/windows`).then(res => res.json());
+      if (pass === 1) {
+        ledger.record(row);
+        await flush();
+      }
+      const final = { ...row, input: 10, output: pass * 10, estimated: false };
+      ledger.record(final);
+      ledger.record({ ...final, input: 2 });
+      await flush();
+      ledger.record(final);
+      await flush();
+      await vi.waitFor(async () => expect((await status()).mirror).toMatchObject({
+        accepted: pass === 1 ? 3 : 2, pending: 0, dropped: 0, failed: 0,
+      }), { timeout: 5000 });
+      const page = await vi.waitFor(async () => {
+        const value = await (await post('query', { query })).json() as { snapshot: string; rows: { id: string }[] };
+        expect(value).toMatchObject({ totals: { requests: 1, ordinary: 10, input: 19, write: 5, output: final.output },
+          rows: [{ purpose: 'main', session: row.session }] });
+        return value;
+      }, { timeout: 6000 });
+      const bound = { ...query, snapshot: page.snapshot };
+      const detail = await post('detail', { query: bound, id: page.rows[0].id });
+      expect(await detail.json()).toMatchObject({ priceVersion: 'official:123', measures: expect.arrayContaining([
+        expect.objectContaining({ name: 'write1h', value: 3, basis: '实报' }),
+      ]) });
+      const download = await post('export', { query: bound });
+      expect(download.headers.get('content-disposition')).toContain('usage-v2.json');
+      expect(await download.json()).toMatchObject({ rows: [{ measures: { output: { value: final.output } } }] });
+    } finally { await srv.stop(); }
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const db = new DatabaseSync(path.join(dir, 'usage-v2', 'usage.db'), { readOnly: true });
+    try {
+      expect(db.prepare('SELECT v,location FROM head').all()).toEqual([{ v: pass + 1, location: 'hot' }]);
+      expect(db.prepare('SELECT v FROM admission').all()).toEqual([{ v: pass + 1 }]);
+    }
+    finally { db.close(); }
+  }
+});
+
+it('队列满、回调抛错、查证未决均不影响旧账本，未知只查原号', async () => {
+  const { createLegacySink } = await import('./legacySink.ts');
+  const submit = vi.fn(async (_event: { eventId: string }) => 'unknown');
+  const receipt = vi.fn(async () => 'unknown');
+  const mirror = createLegacySink({ db: { hot: { read: async () => ({ status: 'committed', rows: [[]] }) } },
+    submit, receipt } as unknown as Ledger, 1);
+  const store = new LedgerStore({ path: ':memory:', onCommitted: r => {
+    if (r.id === 'error') throw Error('测试回调异常');
+    mirror.record(r);
+  } });
+  try {
+    store.snapshot({ backend: 'claude', account: 'default', accountKind: 'subscription', kind: 'session', group: null,
+      at: row.at, percent: 10, resetsAt: null, windowMs: null, source: 'event' });
+    for (const id of ['one', 'two', 'error']) store.record({ ...row, id, allocated: true });
+    store.flush();
+    await mirror.stop();
+    expect(store.enabled()).toBe(true);
+    expect(store.queryRequests({})).toHaveLength(3);
+    expect(mirror.stats()).toEqual({ accepted: 1, dropped: 1, failed: 1, pending: 0 });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+      provider: { namespace: 'claude', key: 'one' },
+      measures: expect.objectContaining({ ordinary: { value: 7, quality: 'allocated' } }),
+    }));
+    expect(receipt).toHaveBeenCalledWith(submit.mock.calls[0][0].eventId);
+  } finally { store.close(); }
+});
+
+it('实例锁冲突时启动降级，不影响旧账本', async () => {
+  const dir = temp();
+  const { openUsageHost } = await import('./host.js');
+  const host = await openUsageHost({ dir: path.join(dir, 'usage-v2') });
+  try {
+    const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
+    try {
+      const base = `http://127.0.0.1:${srv.port}/api`;
+      expect((await fetch(`${base}/usage-v2/query`, { method: 'POST' })).status).toBe(503);
+      ledger.record(row);
+      expect(await (await fetch(`${base}/ledger/windows`)).json()).toMatchObject({ enabled: true });
+    } finally { await srv.stop(); }
+  } finally { await host.stop(); }
+});
