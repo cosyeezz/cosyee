@@ -68,6 +68,8 @@ paths:
 
 ## 踩坑
 
+- windowsProcess 和 windowsJob 提供 Windows 进程托管工厂，原生绑定需专项开启验证。quotaMigration 是内部配额迁移函数，接线前核对 Session 串行约束，不会自行迁移数据。
+
 - legacyHistory 提供旧历史读取，windowsCli 和 windowsCommand 校验 Windows 直连命令。usageLedger 仅供隔离接线，开轮回滚不发布 turn.start，缺轮的用量不入账。启用前需确定唯一计量方。
 
 - ManagerOptions.capabilities 是显式注入的本地 Pi 能力服务，需要可信账号代次和登录状态。只允许当前绑定项目、账号与进程访问，切换时只接收已绑定的新目标。旧进程退出只关闭旧能力会话。此处没有启用生产入口或 V2 主会话。
