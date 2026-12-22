@@ -134,7 +134,7 @@ export class PiEngine extends EngineCore implements MainEngine {
     this.profileId = options.profileId?.() ?? null;
     const settings = options.flagSettings?.() as Json | undefined;
     this.deny = [...(settings?.permissions?.deny ?? [])];
-    this.bridge = new PiBridge(this, options);
+    this.bridge = new PiBridge(this, options, extra.accountDir);
     this.store = new TranscriptStore(this.sessionId, this.cwd);
     this.shaper = new CcShaper({ sessionId: this.sessionId, cwd: this.cwd, source: 'pi', model: this.config.model });
     this.usage = new PiUsageAdapter({ sessionId: this.sessionId });
