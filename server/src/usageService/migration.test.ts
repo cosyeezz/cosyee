@@ -1,6 +1,6 @@
 import {test} from 'vitest'
 import assert from 'node:assert/strict'
-import {DatabaseSync,backup} from 'node:sqlite'
+import {createRequire} from 'node:module'
 import {join} from 'node:path'
 import {readFileSync} from 'node:fs'
 import {Store,Metrics} from '../storage/v1/index.ts'
@@ -10,6 +10,7 @@ import {archiveFixture} from './archive.fixture.ts'
 import {usageDirectory} from './directory.fixture.ts'
 
 test('合成离线导入、中断续传与回退', async ({onTestFinished}) => {
+  const {DatabaseSync,backup} = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
   const root = usageDirectory(onTestFinished)
   const stores=new Map(),files:any[]=[]
   async function open(name:string){

@@ -4,7 +4,9 @@
 // receipt table; they say nothing about what a future Storage batch call would guarantee.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {DatabaseSync} from 'node:sqlite'
+import {createRequire} from 'node:module'
+
+const {DatabaseSync} = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
 const sha=(value:any)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export function coldBatchFixture(file:string,options={}){
