@@ -185,7 +185,8 @@ async function threadLoss(db:Storage){
  assert.deepEqual([r.status,r.failedId,r.timing,states(r)],['unknown',undefined,undefined,every(8,'unknown')])
  assert.deepEqual(await s.lookupBatch(ids(items),{settle:true}),{status:'unavailable',settled:false,items:[]})
  const still=await s.lookupBatch([...names,'t0'])
- assert.deepEqual([still.status,states(still)],['ok',[...every(8,'committed'),'unknown']])
+ assert.deepEqual(still,{status:'unavailable',settled:false,items:[]})
+ assert.equal((await s.lookup(names[0])).status,'unknown')
  assert.equal((await s.writeBatch(items)).status,'unknown')
  s=await db.reopen('sessions')
  const settled=await s.lookupBatch(ids(items),{settle:true})
@@ -332,7 +333,10 @@ export async function batchFaults(root:string){
    assert.deepEqual([r.status,r.failedId,states(r)],['unknown',undefined,every(8,'unknown')])
    const expected=[...every(3,'committed'),...every(5,stored?'committed':'unknown')]
    const seen=await s.lookupBatch(names)
-   assert.deepEqual([seen.status,seen.settled,states(seen)],['ok',false,expected])
+   if(code>=900){
+    assert.deepEqual(seen,{status:'unavailable',settled:false,items:[]})
+    for(const id of names)assert.equal((await s.lookup(id)).status,'unknown')
+   }else assert.deepEqual([seen.status,seen.settled,states(seen)],['ok',false,expected])
    const settled=await s.lookupBatch(names,{settle:true})
    if(code>=900){
     assert.deepEqual(settled,{status:'unavailable',settled:false,items:[]})

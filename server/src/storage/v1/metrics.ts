@@ -3,7 +3,7 @@ import { isProxy } from 'node:util/types'
 
 const names = new Set([
   'queueWait', 'read', 'write', 'transaction', 'queueDepth', 'oldestWaitMs', 'throughput',
-  'lock', 'retry', 'wal', 'checkpoint', 'fileBytes', 'freeBytes', 'cache',
+  'lock', 'retry', 'wal', 'barrierMs', 'checkpoint', 'fileBytes', 'freeBytes', 'cache',
   'task', 'rejected', 'recovery', 'worker', 'eventLoopDelayMs', 'eventLoopUtilization',
 ])
 const idKeys = ['sessionId', 'operationId', 'requestId', 'traceId', 'spanId', 'taskId', 'workerId']

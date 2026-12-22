@@ -1,7 +1,7 @@
 import {parentPort, workerData} from 'node:worker_threads'
 import {DatabaseSync,backup} from 'node:sqlite'
 import {serialize,deserialize} from 'node:v8'
-import {lstatSync,renameSync,unlinkSync,linkSync,openSync,closeSync} from 'node:fs'
+import {lstatSync,renameSync,unlinkSync,linkSync,openSync,closeSync,fsyncSync} from 'node:fs'
 import {randomUUID,createHash} from 'node:crypto'
 import type {Step} from './core.ts'
 const {file,reader}=workerData
@@ -9,11 +9,19 @@ if(process.env.TEST_CANDIDATE_SNAPSHOT && (globalThis as any).storageGuard!==pro
 const port=parentPort!
 const lock=reader?null:new DatabaseSync(file+'.owner')
 lock?.exec('BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS owner(x)')
+// Hold the owner lock across the barrier. Only a fresh open may have no WAL.
+function flushWal(opening=false){
+ const start=performance.now()
+ let fd:number
+ try{fd=openSync(file+'-wal','r+')}
+ catch(e:any){if(opening&&e.code==='ENOENT')return;throw e}
+ try{fsyncSync(fd)}finally{closeSync(fd)}
+ return performance.now()-start
+}
+const barrierMs=reader?undefined:flushWal(true)
 const db=new DatabaseSync(file,{readOnly:reader})
 db.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=50; PRAGMA temp_store=MEMORY')
 if(reader) db.exec('PRAGMA query_only=ON')
-// auto_vacuum commits once per open and must stay before synchronous=NORMAL: that FULL commit
-// syncs any log tail a killed process left unflushed, before its receipts can be looked up.
 else db.exec('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE IF NOT EXISTS _storage_ops(id TEXT PRIMARY KEY,digest TEXT NOT NULL,result BLOB NOT NULL)')
 // This cache is local to one connection. Never retain unbounded generated SQL.
 const prepared=new Map<string,ReturnType<DatabaseSync['prepare']>>()
@@ -27,7 +35,7 @@ function prepare(sql:string){
  }
  return stmt
 }
-port.postMessage({ready:true})
+port.postMessage({ready:true,barrierMs})
 function execute(steps:Step[],deadline:number,cancel:Int32Array,depth=0,budget={bytes:0}):any[][]{
  if(depth>8)throw Error('limit')
  const rows:any[][]=[]
@@ -149,12 +157,13 @@ port.on('message',async m=>{
   }
   else if(m.kind==='lookup'){
    const entry=prepare('SELECT result FROM _storage_ops WHERE id=?').get(m.id)
-   out=entry?{status:'committed',rows:deserialize(entry.result as Uint8Array)}:{status:'unknown'}
+   // Receipts have no durability column. Cover even legacy NORMAL commits.
+   out=entry?{status:'committed',barrierMs:flushWal(),rows:deserialize(entry.result as Uint8Array)}:{status:'unknown'}
   }
   else if(m.kind==='lookupBatch'){
    // One statement, so a concurrent batch is seen completely or not at all.
    const rows=prepare('SELECT id FROM _storage_ops WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(m.ids))
-   out={found:rows.map(r=>r.id)}
+   out={found:rows.map(r=>r.id),barrierMs:!reader&&rows.length?flushWal():undefined}
   }else{
    if(full)db.exec('PRAGMA synchronous=FULL')
    db.exec(reader?'BEGIN':'BEGIN IMMEDIATE');begun=true

@@ -8,7 +8,7 @@ paths:
 - 第七轮正式基线 quiet7c-2 按每组前滚动 60 秒和运行中连续采样重验，最终有效轮 3/12 对超标，均为十并发（+45.79/+44.63/+45.81%），FULL 写 p95 最差 8.7911 ms。早期未满 60 秒预采样的 4/12 超标结果只留档。P4 写等待前台批最多 6 ms 择隙试调无改善，已撤回。额外逐请求补跑有重叠疑点，不作独占验收。
 - 宿主拥有唯一数据集恢复登记簿，须独立防回滚；先封准入、排空、独占并持久推进恢复中，再替换。Storage 需从读水位前至源 FULL 结束提供跨进程保护，未证明则拒绝。当前没有恢复登记簿，恢复不放行。授权下限不可授予权限。
 - `BatchStore.writeBatch([{id,steps}], options?)`：1–16 组按序共享一个 FULL 事务，每号单独收据，单笔 lookup 可取 rows；同号同内容 FULL 可去重，冲突整批回滚，notApplied 不排除已有收据。超过 16 组、4096 步或 2 MiB 返回 limit，禁止嵌套组。
-- `lookupBatch(ids, options?)` 默认只读快照，按序返回 committed/unknown，不含 rows；`settle:true` 等此前接受的写入完成再走写连接，成功一定 settled:true，读失败 unavailable。两接口空批、重号、非法原号抛错，批查超 16 也抛错。自建库打开时 auto_vacuum 会在默认 FULL 下追加提交，不能推及其他库。批接口经 `node run.cjs batch` 和 `node run.cjs inject batch` 验证。
+- `lookupBatch(ids, options?)` 默认只读快照，按序返回 committed/unknown，不含 rows；`settle:true` 等此前接受的写入完成再走写连接，成功一定 settled:true，读失败 unavailable。两接口空批、重号、非法原号抛错，批查超 16 也抛错。打开写连接先显式刷已有 WAL，失败不开放查询，不依赖自建库 auto_vacuum 的额外提交。单查及 settle 命中时均补刷（Metrics `barrierMs`），刷盘失败或写线程退出未重开时单查 unknown、批查 unavailable；默认批查不补刷。批接口经 `node run.cjs batch` 和 `node run.cjs inject batch` 验证。
 - pin1 独立分区候选：`partitions.ts` 的 `withReceipt` 在可信外部 `RecoveryGuard` 内对照预先固定的实例、目录 token、冷 owner、独立世代、设备/文件号和快照外水位，复读原目标收据和唯一正文，借用内等待调用者完成；`recover` 同键互斥并复核身份。`pin.test.ts` 仅进程内替身；普通借用与旧恢复不自动受保护。未获真实恢复协调与业务授权，不可清热。
 - 未封包 tier8 的 `partitions.ts`、`archive.ts` 在借用中核验文件身份和独立世代，源端绑定目标并复核授权；`catchup.test.ts` 仅合成单泵自动排空。未保证整体恢复水位或全程防替换。业务仍仅由 Usage 调度和清热，缺任一凭据保热，不并跑。
 ## 概要

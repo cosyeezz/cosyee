@@ -58,7 +58,9 @@ await update(fake,'session1',3,'session:op1')
 
 `writeBatch([{id,steps}], options?)` 在一个 FULL 事务按顺序执行 1–16 组，每号独立收据，可用 `lookup` 取原结果。与已有 FULL 原号内容相同为 duplicate，不同或 expect 不符则整批回滚；notApplied 仅表示本批没写该号。超过 16 组、共 4096 步或 2 MiB 上限返回 limit，嵌套组 restricted。空批、重号、非法原号抛错。unknown 必须按原号对账。批写及 `write` 开启 `timing:true` 后可见 queueMs、execMs、commitMs、fullCommits（确认写入的 FULL 提交数，不是刷盘次数；合并提交不能累加）。
 
-`lookupBatch(ids,{settle:true})` 等已接受写入结束，再由写连接查；成功必为 settled:true，不涵盖后来写入。默认只读快照 settled:false。按输入顺序只返回 committed/unknown，不含 rows；读失败 unavailable、空 items。空批、重号、非法原号或超过 16 个都抛错。自建库打开时 auto_vacuum 在默认 FULL 下会追加提交，非自建库不一定有此行为。收据不是清热授权。
+`lookupBatch(ids,{settle:true})` 等已接受写入结束，再由写连接查；成功必为 settled:true，不涵盖后来写入。默认只读快照 settled:false。按输入顺序只返回 committed/unknown，不含 rows；读失败 unavailable、空 items。空批、重号、非法原号或超过 16 个都抛错。写线程退出至成功重开期间，单查一律 unknown，批查 unavailable。收据不是清热授权。
+
+写连接取得独占权后先对已有 WAL 调用 fsync，再开库并放行读连接，失败则打开失败，不依赖自建库 auto_vacuum 的隐式提交。收据未单列持久级别，且单查被归档证明等调用方用来确认提交，故 `lookup` 和 settle 都走写连接，命中时一律补刷一次 WAL（包括 NORMAL 和旧收据）；失败分别为 unknown 和 unavailable。默认批查只报告可见性，不补刷。成功调用耗时单列 Metrics `barrierMs`，不是写入的 queueMs、execMs 或 commitMs，也不证明掉电安全。
 
 ## 模块分工
 

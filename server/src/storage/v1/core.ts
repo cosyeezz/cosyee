@@ -86,6 +86,7 @@ export class Store implements BatchStore{
  private backupCooldown=0
  private file=''
  private cursor=0
+ private ready=false
  private closing=false
  private deferredBytes=0
  private pending=new Set<Promise<Result>>()
@@ -98,14 +99,17 @@ export class Store implements BatchStore{
   for(let i=0;i<=count;i++){
    const lane=new Lane(file,i>0)
    this.lanes.push(lane)
-   if(!(await lane.request()).ready)throw Error('store unavailable '+file)
+   const reply=await lane.request()
+   if(!reply.ready)throw Error('store unavailable '+file)
+   if(reply.barrierMs!==undefined)this.metrics.tryEmit('barrierMs',reply.barrierMs)
   }
+  this.ready=true
  }
  private send(kind:string,steps:Step[],options:Options={},id?:string,data?:{items?:{id:string,count:number}[],ids?:string[],settle?:boolean}):Promise<Result>{
-  if(this.closing||!this.lanes.length)return Promise.resolve(failed('closed'))
+  if(this.closing||!this.ready)return Promise.resolve(failed('closed'))
   if((options.priority??2)<=1)this.activity.touch()
   let lane=this.lanes[0]
-  if(kind==='read'||kind==='lookup'||kind==='lookupBatch'&&!data?.settle){
+  if(kind==='read'||kind==='lookupBatch'&&!data?.settle){
    const count=this.lanes.length-1
    lane=this.lanes[1+(this.cursor++%count)]
    for(let i=1;i<=count&&lane.queue.depth;i++){
@@ -192,6 +196,8 @@ export class Store implements BatchStore{
     if(batch&&this.batches.get(key)?.items===items)this.batches.delete(key)
     if(count&&lane===this.lanes[0])count('seal',items.map(x=>x.id),kind)
     const result=await lane.request({kind,probe:!!probe||!!trace,detail:!!trace,countCommit:!!count||!!trace,steps:data?.items?undefined:input,items:members,ids:data?.ids,timing:batch?items.some(x=>x.timing):timed,id,cancel:flag.buffer,deadline,durability,batch:batch?items:undefined})
+    if(result.barrierMs!==undefined)this.metrics.tryEmit('barrierMs',result.barrierMs)
+    delete result.barrierMs
     if(result.timing)result.timing.at=run
     if(count&&lane===this.lanes[0]){
      count('returned',result.status,result.commitOrder,result.fullCommit)
@@ -274,7 +280,10 @@ export class Store implements BatchStore{
   if(plan.mode!==undefined&&plan.mode!=='rootOnly')return Promise.resolve(failed('restricted'))
   return this.write(plan.steps,{...o,batchable:false,joinFullTail:false})
  }
- lookup(id:string){return this.send('lookup',[],{},id)}
+ async lookup(id:string){
+  const result=await this.send('lookup',[],{},id)
+  return !this.closing&&this.lanes[0]&&!this.lanes[0].dead&&result.status==='committed'?result:failed('unknown')
+ }
  async writeBatch(items:BatchItem[],o:BatchOptions={}){
   const ids=items.map(i=>i.id)
   checkIds(ids)
@@ -292,12 +301,12 @@ export class Store implements BatchStore{
   // Every write accepted so far must finish first. Later writes are not covered.
   if(settle)await Promise.allSettled([...this.writes])
   const {found}=await this.send('lookupBatch',[],{},undefined,{ids,settle}) as Result&{found?:string[]}
-  if(!found)return none
+  if(!found||this.closing||this.lanes[0].dead)return none
   const seen=new Set(found)
   return {status:'ok',settled:settle,items:ids.map(id=>({id,status:seen.has(id)?'committed':'unknown'}))}
  }
  async backup(path:string){
-  if(this.closing)throw Error('closed')
+  if(this.closing||!this.ready)throw Error('closed')
   const task=(async()=>{
    const trace=process.env.TEST_CANDIDATE_SNAPSHOT&&(globalThis as any).__backupProbe
    const start=performance.now()
