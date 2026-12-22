@@ -7,7 +7,7 @@
 - engine-v2 契约、disabledSkills、游标、拓扑帧、登录与 forwardLogin、attachBrowser、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
 - Windows 私有命名管道 → private-pipe.md
 - Codex/Pi V2 委派与隔离出口（开发副本） → vm-delegates.md
-- Claude/Codex V2、队列与恢复 → local-dual.md
+- Claude/Codex V2、队列与恢复、引擎 HTTP、功能开关 → local-dual.md
 - 能力目录、四态、搜索与授权 → capabilities.md
 - Skill 加载与同步 → skills.md
 - Usage 计量、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md

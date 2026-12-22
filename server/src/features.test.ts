@@ -58,9 +58,10 @@ it('界面开关默认关闭，保存后重启才生效，旧引擎目录沿用�
 });
 
 it('环境和启动参数固定开关，非法引擎模式不降级', async () => {
-  const opts = setup();
+  const invalid = setup();
   vi.stubEnv('COSYEE_ENGINE_V2', 'invalid');
-  await expect(startServer(opts)).rejects.toThrow();
+  await expect(startServer(invalid)).rejects.toThrow();
+  const opts = setup();
   vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
   vi.stubEnv('COSYEE_USAGE_V2', '0');
   writeFileSync(opts.stateFile, JSON.stringify({ features: { usageV2: true } }));

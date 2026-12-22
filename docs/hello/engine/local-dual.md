@@ -5,6 +5,9 @@ paths:
   - server/src/engine/adapters/claude/
   - server/src/engine/adapters/codex/
   - server/src/engine/consumers/cards.ts
+  - server/src/engine/consumers/routes.ts
+  - server/src/features.ts
+  - server/src/http.ts
   - server/src/engine/resources/
   - server/src/claude/manager.ts
   - server/src/server.ts
@@ -19,6 +22,8 @@ paths:
 
 本页描述隔离候选。尚未通过两家官方 CLI 的完整验收，主仓与在用服务未切换。下文路径相对 server/src。
 
+- 界面用 GET/PUT `/api/features` 管理 engineV2、usageV2、observability。saved 存在 state.json，重启才改变 active；启动参数或环境变量固定时 locked，写入返回 409。保存开启 engineV2 只选 direct，启动失败会告警并关闭重试一次，保留 saved；显式环境配置不降级。
+- 新目录用 GET `/api/engines?v=2`，不带版本仍走旧目录。新接口关闭返回 404；只接受界面会话，拒绝携带代理令牌的请求。会话写入前检查本机注册中心的持久聊天记录，不通过认领旧历史取得写权限。
 - server.ts 的 startServer 向 Manager 注入 DualApplication，账号服务就绪后按需创建本服务的本机注册中心。engine-v2.sqlite 位于服务状态目录。应用编号和原生编号分开，Claude 沿用 UUID，Codex 将 thread.id 写入 SessionEngines。
 - 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
 - claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的旧 Runner 或 CodexPool 测试不能证明这条路径可用。

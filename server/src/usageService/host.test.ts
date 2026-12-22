@@ -21,7 +21,7 @@ const row: LedgerRequest = {
   session: 'session1', layer: 'native', agent: null, toolUseId: null, model: 'claude-opus-5-5', effort: null,
   input: 7, create5m: 2, create1h: 3, read: 4, output: 1, reasoning: 0, fast: false, usGeo: false, estimated: true,
 };
-const query = { filter: { machine: 'local', account: 'default', session: 'session1', days: 7 }, page: 1 };
+const query = { filter: { machine: 'local', account: 'default', session: 'session1', days: 7 as const }, page: 1 };
 
 it('显式关闭优先于环境变量，不载入宿主或创建目录', async () => {
   const dir = temp();
