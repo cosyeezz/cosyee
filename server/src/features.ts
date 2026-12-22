@@ -8,9 +8,12 @@ export function bootFeatures(store: StateStore, opts: StartOptions, env = proces
     const active = forced ?? (raw === undefined ? saved : /^(1|true|on)$/i.test(raw.trim()));
     return { saved, active, locked: forced !== undefined || raw !== undefined };
   };
+  // off 只关闭本次启动，不锁定：保存的设置导致无法启动时，靠它进界面改回来。
+  const off = env.COSYEE_ENGINE_V2 === 'off';
   const fixed = opts.enginePlacement ? (opts.enginePlacement.routing?.sandbox ? 'wsl2' : 'direct')
-    : env.COSYEE_ENGINE_V2 === undefined ? undefined : env.COSYEE_ENGINE_V2.startsWith('wsl2') ? 'wsl2' : 'direct';
+    : env.COSYEE_ENGINE_V2 === undefined || off ? undefined : env.COSYEE_ENGINE_V2.startsWith('wsl2') ? 'wsl2' : 'direct';
   const engine = flag('engineV2', undefined, fixed ? true : undefined);
+  if (off) engine.active = false;
   const placement = store.state.features?.placement ?? 'direct';
   return {
     engineV2: { ...engine, placement: { saved: placement, active: engine.active ? fixed ?? placement : null } },

@@ -105,9 +105,26 @@ it('已保存的虚拟机模式初始化失败时拒绝启动，不改用本机�
   writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'wsl2' } }));
   const placement = await import('./engine/host/processPlacement.js');
   const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValue(Error('failed'));
+  const report = vi.spyOn(console, 'error');
   await expect(startServer(opts)).rejects.toThrow('failed');
+  expect(report).toHaveBeenCalledWith(expect.stringContaining('COSYEE_ENGINE_V2=off'));
   expect(open).toHaveBeenCalledOnce();
   expect(open).toHaveBeenCalledWith(expect.anything(), placement.VM_SETTING, expect.anything());
+});
+
+it('COSYEE_ENGINE_V2=off 只关闭本次启动，仍可在界面把虚拟机改回本机', async () => {
+  const opts = setup();
+  vi.stubEnv('COSYEE_ENGINE_V2', 'off');
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'wsl2' } }));
+  const placement = await import('./engine/host/processPlacement.js');
+  const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValue(Error('failed'));
+  const server = await startServer(opts);
+  try {
+    const api = client(server);
+    expect(open).not.toHaveBeenCalled();
+    expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { ...off, saved: true, ...engine('wsl2', null) } } });
+    expect((await api('features', 'PUT', { ...update, placement: 'direct' })).status).toBe(200);
+  } finally { await server.stop(); }
 });
 
 it.each(['placement', 'registry'])('已保存的 direct 初始化失败只降级本次启动，仍可通过界面关掉：%s', async stage => {

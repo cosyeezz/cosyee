@@ -20,9 +20,9 @@ V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 st
 
 ## 隔离候选的正常启动
 
-独立服务和桌面均经过 server/src/server.ts 的 startServer。未设置 COSYEE_ENGINE_V2 时沿用原入口。不要在在用服务或用户目录试开。进程配置和显式 enginePlacement 互斥，错误时启动失败，不从 HTTP 或会话接收放置参数。
+独立服务和桌面均经过 server/src/server.ts 的 startServer。未设置 COSYEE_ENGINE_V2 时按界面保存的开关与运行位置启动，默认沿用原入口。COSYEE_ENGINE_V2=off 只关闭本次启动的新引擎且不锁定开关：保存的虚拟机模式导致服务无法启动时，用它进入界面改回来，此时会话走本机网络，不经过账号绑定的出口。不要在在用服务或用户目录试开。进程配置和显式 enginePlacement 互斥，错误时启动失败，不从 HTTP 或会话接收放置参数。
 
 - direct 复用账号服务及主机环境，不改变系统代理。存在账号拓扑绑定时拒绝，未提供客体安装或沙箱。
-- wsl2:<Codex精确版本>:<Pi精确版本> 要求当前服务根下的 cosyee-engine-v2 专用发行版已由 VM 模块安装且处于停机状态，并有已构建的 engine-host。只支持固定包名和三段版本。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。此模式只用于已有授权和已准备好的隔离环境。
-- server/src/engine/host/processPlacement.ts 使用 TopologyStore 的读校验与写锁，服务持有配置期间禁止热改，变更先停此隔离实例。virtualPlacement.ts 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。进程模式不向网页提供开关。
+- wsl2:<Codex精确版本>:<Pi精确版本> 使用当前服务根下的 cosyee-engine-v2 专用发行版，需要已构建的 engine-host。没有安装也能启动服务，在用户点安装或首次使用时才安装。只支持固定包名和三段版本。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。此模式只用于已有授权和已准备好的隔离环境。
+- server/src/engine/host/processPlacement.ts 使用 TopologyStore 的读校验与写锁，服务持有配置期间禁止热改，变更先停此隔离实例。virtualPlacement.ts 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。开关与运行位置由 server/src/features.ts 保存，见 /api/features。
 - 离线应用守卫传入的合成客体安装和封闭接收端仅用于验证原应用、账号隔离及回执，不能证明正式客体安装、官方模型或公网最终出口。

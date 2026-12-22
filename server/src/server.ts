@@ -324,7 +324,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
   const setting = process.env.COSYEE_ENGINE_V2;
   if (setting !== undefined && opts.enginePlacement) throw new Error('不能同时配置两套引擎执行环境');
-  return startConfigured(opts, bindHost, setting, false);
+  if (setting === 'off') console.warn('[engine-v2] 本次启动已关闭新引擎，会话走本机网络，不经过账号绑定的出口');
+  return startConfigured(opts, bindHost, setting === 'off' ? undefined : setting, false);
 }
 
 async function startConfigured(opts: StartOptions, bindHost: string, setting: string | undefined, fallback: boolean): Promise<RunningServer> {
@@ -372,6 +373,7 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
       console.warn('[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试');
       return startConfigured(opts, bindHost, undefined, true);
     }
+    if (saved === 'wsl2') console.error('[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动');
     throw error;
   }
 }
