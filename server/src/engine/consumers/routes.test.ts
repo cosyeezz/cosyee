@@ -22,6 +22,14 @@ async function setup() {
   return { f, registry, type, main, engine, request, sessions };
 }
 
+it('账号及账号引用只输出展示字段', async () => {
+  const { engine, request, type } = await setup();
+  const [account] = await engine.accounts();
+  const extra = { ...account, token: 'secret', ref: { ...account.ref, password: 'secret' } };
+  vi.spyOn(engine, 'accounts').mockResolvedValueOnce([extra]);
+  expect((await request(routes.accounts(type)))?.body).toEqual([account]);
+});
+
 it('列举引擎、账号、按机器上的实际账号刷新模型和额度', async () => {
   const { registry, type, engine, request } = await setup();
   expect((await request(routes.engines))?.body).toEqual([await engine.describe()]);

@@ -1,0 +1,91 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { startServer, type RunningServer } from './server.js';
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'cosyee-features-'));
+  vi.stubEnv('COSYEE_HOME', dir);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
+  for (const key of ['COSYEE_ENGINE_V2', 'COSYEE_USAGE_V2', 'COSYEE_OBSERVABILITY']) vi.stubEnv(key, undefined);
+  return { port: 0, webDist: null, stateFile: join(dir, 'state.json') };
+}
+afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+function client(server: RunningServer) {
+  return (path: string, method = 'GET', body?: unknown, agent?: string) => fetch(`http://127.0.0.1:${server.port}/api/${path}`, {
+    method, body: JSON.stringify(body), headers: agent ? { 'x-cosyee-agent-token': agent } : {},
+  });
+}
+const off = { saved: false, active: false, locked: false };
+const update = { id: 'engineV2', enabled: true };
+
+it('界面开关默认关闭，保存后重启才生效，旧引擎目录沿用旧参数', async () => {
+  const opts = setup();
+  const server = await startServer(opts);
+  try {
+    const api = client(server);
+    expect(await (await api('features')).json()).toEqual({ features: { engineV2: off, usageV2: off, observability: off } });
+    for (const body of [{ ...update, enabled: 1 }, { ...update, id: 'constructor' }, { ...update, active: true }]) {
+      expect((await api('features', 'PUT', body)).status).toBe(400);
+    }
+    for (const agent of [server.agentToken, 'invalid']) {
+      expect((await api('features', 'GET', undefined, agent)).status).toBe(403);
+      expect((await api('features', 'PUT', update, agent)).status).toBe(403);
+    }
+    expect(await (await api('features', 'PUT', update)).json()).toMatchObject({ features: { engineV2: { ...off, saved: true } } });
+    for (const path of ['engines?v=2', 'engines/pi/accounts', 'engine/sessions/old']) expect((await api(path)).status).toBe(404);
+    const list = vi.spyOn(server.manager, 'engineList').mockResolvedValue([]);
+    expect((await api('engines?account=a&engine=pi&refresh=1')).status).toBe(200);
+    expect(list).toHaveBeenCalledWith('a', true, 'pi');
+  } finally { await server.stop(); }
+  const next = await startServer(opts);
+  try {
+    const api = client(next);
+    expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { ...off, saved: true, active: true } } });
+    expect(await (await api('engines?v=2')).json()).toContainEqual(expect.objectContaining({ type: 'pi' }));
+    expect((await api('engines/pi/accounts')).status).toBe(200);
+    expect((await api('engines/pi/models?fresh=no')).status).toBe(400);
+    expect((await api('engines/pi/policy', 'PUT', { bad: true })).status).toBe(400);
+    expect((await api('engine/sessions/old', 'PATCH', { title: 'test' })).status).toBe(404);
+    for (const agent of [next.agentToken, 'invalid']) {
+      expect((await api('engines?v=2', 'GET', undefined, agent)).status).toBe(403);
+      expect((await api('engines/pi/policy', 'PUT', {}, agent)).status).toBe(403);
+      expect((await api('engine/sessions/old', 'PATCH', {}, agent)).status).toBe(403);
+    }
+  } finally { await next.stop(); }
+});
+
+it('环境和启动参数固定开关，非法引擎模式不降级', async () => {
+  const opts = setup();
+  vi.stubEnv('COSYEE_ENGINE_V2', 'invalid');
+  await expect(startServer(opts)).rejects.toThrow();
+  vi.stubEnv('COSYEE_ENGINE_V2', 'direct');
+  vi.stubEnv('COSYEE_USAGE_V2', '0');
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { usageV2: true } }));
+  const server = await startServer({ ...opts, observability: false });
+  try {
+    const api = client(server);
+    expect(await (await api('features')).json()).toEqual({ features: {
+      engineV2: { ...off, active: true, locked: true }, usageV2: { ...off, saved: true, locked: true }, observability: { ...off, locked: true },
+    } });
+    for (const id of ['engineV2', 'usageV2', 'observability']) expect((await api('features', 'PUT', { id, enabled: false })).status).toBe(409);
+  } finally { await server.stop(); }
+});
+
+it('已保存的 direct 初始化失败只降级本次启动，仍可通过界面关掉', async () => {
+  const opts = setup();
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true } }));
+  const placement = await import('./engine/host/processPlacement.js');
+  const open = vi.spyOn(placement, 'openProcessPlacement').mockRejectedValueOnce(Error('failed'));
+  const warn = vi.spyOn(console, 'warn');
+  const server = await startServer(opts);
+  try {
+    expect(open).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('本次关闭新引擎'));
+    const api = client(server);
+    expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { ...off, saved: true } } });
+    expect((await api('features', 'PUT', { ...update, enabled: false })).status).toBe(200);
+  } finally { await server.stop(); }
+});
