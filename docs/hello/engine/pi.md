@@ -9,12 +9,13 @@ paths:
 ---
 
 ## 概要
-- 主会话的 --no-extensions 同时关闭内置搜索，须另用 -e 加载同一包 dist/extensions/tool-search/index.js。非核心桥工具以 deferred 注册，激活 tool_search，搜索后回报激活集。无搜索入口时退回直接激活，避免工具失联。
+- Pi 主会话沿用 PiEngine 的 RPC 和扩展桥。委派和 Codex 主会话共用 appDelegateContext，按本轮账号目录、角色和已登记的后端选择子代理。缺少账号来源时拒绝派发。cancel 只通知对应调用，不占用原请求的回复编号。四种组合的宿主测试见 server/src/engine/host/codexPi.test.ts，子后端为测试替身。
+- 主会话 --no-extensions 会一起关闭内置搜索。宿主用 -e 加载同一包的 dist/extensions/tool-search/index.js。NativeHostTools 经原桥注册，受支持的非核心项先登记为 deferred。原生 tool_search 或统一发现命中后由扩展回报活动集。缺搜索、更新或盘点能力时暂不发低频定义。回执只代表驱动报告的状态。详见 [工具](tooling.md) 和 [统一目录](capabilities.md)。
 
 以下路径相对 server/src。
 
 - PiEngine 用 PiRpcProcess 驱动 pi coding agent。启动前 `ensurePiAgentDir` / `ensurePiCustomCapabilities`，写 prompt 文件、临时模型重载扩展 `cosyee-reload-<uuid>.mjs` 与重载标记路径，并记录账号 `models.json` 的 sha256 指纹；启动参数为 `--mode rpc --session-dir <目录> --session <文件> [-e <内置搜索扩展>] -e <扩展路径> -e <reloadFile> --no-skills --no-extensions --no-mcp --no-approve --append-system-prompt <文件>`，重建时按 `effectiveDisabled` 对非锁定内置可选工具（如 `ls`）追加 `--exclude-tools` 真实卸载；环境变量除 `PI_CODING_AGENT_DIR`、`COSYEE_SESSION_ID`、`COSYEE_PI_WS`/`COSYEE_PI_TOKEN` 外，还传入 `COSYEE_PI_RELOAD_MARKER`（重载扩展写结果标记的路径）、`COSYEE_PI_CANONICAL_TOOLS` 与 `COSYEE_PI_BOOT_ACTIVE_NATIVE`（engine/pi/index.ts:257-295）。启动后 `state()` 调 `get_state` 取 model / thinkingLevel / sessionFile，思考档位按 `none/off→off` 归一，并更新 usage 模型窗口（engine/pi/index.ts:298-305）。
-- extensionPath 解析 ext/cosyee-pi.mjs。PiBridge 在回环地址监听，用 COSYEE_PI_WS 和 COSYEE_PI_TOKEN 传连接信息。扩展在 `session_start` 经 WS 拉按 `bootProfile` 过滤的 `tools/list`、逐项 `registerTool`、调 `setActiveTools` 按 `canonicalOrder` 固定激活集顺序并回报 `ready`，转发请求结果和进度（engine/pi/bridge.ts:58、engine/pi/ext/cosyee-pi.mjs:188-250）。
+- extensionPath 解析 ext/cosyee-pi.mjs。PiBridge 在回环地址监听，用 COSYEE_PI_WS 和 COSYEE_PI_TOKEN 传连接信息。扩展在 session_start 通过 WS 拉取 bootProfile 允许的 tools/list。nativeVisibility 先检查重名，再注册和排序，ready 报告登记清单，activeTools 报告当前版本的激活集。toolPolicy 调整状态不重开会话，回执错误时保留宿主门控并显示告警。
 - 运行期工具门控与缓存保序：`tool_call` 请求宿主 `gate` 固定拦截 `subagent`/`invoke_subagent`/`define_subagent` 并按实时禁用集、排空、计划模式和常规权限判定，与桥 `tools/call` 形成双重门控，宿主失联时阻止执行并置 `gateAlert`；`bootProfile`/实时 `profile` 的 `disabledAgents` 为单份名单。`before_provider_request` 经 `reorderProviderPayload` 对 10 类 Provider 协议（OpenAI Chat/Responses/Codex/Azure/Mistral、Anthropic Messages、Google Gemini/Vertex/Interactions、AWS Bedrock Converse、pi-messages）按启动顺序原位稳定重排工具定义，并将 Anthropic 末尾工具的 `cache_control` 迁移至新末尾，保证运行期停用/恢复工具不破坏云端 Prompt Cache 前缀（engine/pi/ext/cosyee-pi.mjs:48-146、253-267，engine/pi/bridge.ts:133-161）。tool_result 可追加搜索结果。
 - set_model 拆分 provider/model。PiEvents 转换原生事件，CcShaper 与 TranscriptStore 负责展示和历史（engine/pi/index.ts:225、engine/pi/events.ts:12、engine/pi/index.ts:104）。账号无额度查询，quota 为 null，仍按错误识别限流（accounts/pi.ts:341、engine/pi/events.ts:8、engine/pi/index.ts:290）。
 - 普通发送的 /compact 走 compact RPC，合并指令和用户 focus。成功且未中止的 compaction_end 才触发 compactEnd，将决策纪要排入待注入队列（engine/pi/index.ts:267、engine/pi/events.ts:86、engine/pi/index.ts:299）。

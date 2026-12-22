@@ -18,10 +18,12 @@ paths:
 - server.ts 的 configs.set 先用 knownEngineId 检查绑定，未知时保留原配置。去重比较引擎时将缺省值视为 claude。会话额度查询先检查持久化绑定，未知时直接返回 null，即使请求显式指定引擎或账号也不查询凭据或调用 CLI。
 - 草稿创建、WS config 与首条 send 都经过 Manager.validateSessionConfig（claude/manager.ts）。省略 engine 沿用绑定。只允许尚无绑定、正式 runner、档案绑定和历史的草稿改引擎。非 Claude 草稿校验后写账号，已有 nativeId 或档案绑定时不能借草稿改账号。
 - validateEngineConfig 对 Claude 调 validateConfig；Agy 要求非空模型，账号模型表非空时命中，effort 限 low/medium/high/xhigh；Codex 接受 CODEX_EFFORTS 与 `'default'`，模型表非空时命中；Pi 始终校验 effort 的安全语法。模型表缺失或为空时不做成员判断；表非空时必须命中模型，先排除 `unsupportedEfforts`，再看 `efforts`：未声明不再限档，`[]` 只接受 `none`，非空则必须命中声明值。permissionMode 可省略或选 auto、plan（engine/validate.ts、claude/manager.ts validateSessionConfig/validateEngineModels）。基础校验不等于请求准入：非 Claude 默认设置、交接、显式指定模型的换号另经 `validateEngineModels`，须命中目标账号实际模型表，空表不能通过。pickPiEffort 保留可用值、尊重 defaultEffort 与声明顺序，模型不支持可选档位时落回 none。
-- createEngine 对 Claude 沿用 createRunner，其他引擎复用 buildRunner 初始化与事件处理。onNativeId 更新绑定，Agy 保存原生 sessionId，Codex 保存 thread.id，Pi 保存会话文件路径，初始指向数据目录的 pi-sessions/<id>.jsonl。
+- 正常服务把 [DualApplication](local-dual.md) 传给 Manager。Claude 仍经 createRunner 做账号准备，Claude 和 Codex 在 buildRunner 中创建新版会话外观，复用原 hooks 和账号租约。onNativeId 更新绑定，Agy 保存原生 sessionId，Codex 保存 thread.id，Pi 保存会话文件路径，初始指向数据目录的 pi-sessions/<id>.jsonl。
 - [额度压缩](../accounts/quota.md)按快照恢复原来的 accountId，包括原本省略的情况。反向迁移成功时保留最新 nativeId。Agy 复制会话数据库，Codex 复制 rollout，Pi 沿用会话文件。
 
 ## 踩坑
+
+- 本机双引擎的草稿可能在首次发送前更换引擎。刷新上下文时只读静态目录和对应引擎的工具清单，不能为了探测先认领 Claude 编号。未确认、压缩暂扣或旧实例替换期间，换号预检和实际执行都要检查当前状态。永久删除走 [本机宿主](local-dual.md) 的整组校验，不能仅凭没有 JSONL 就清掉原生绑定。
 
 - 重启后 Pi 配置丢失 → provider/model 含斜线，套用 Claude 模型正则会跳过整条记录 → 239c89a4 加载 sessionConfigs 时按 engine 校验并保留引擎字段（workspaces.ts 的 `sanitize`）。
 

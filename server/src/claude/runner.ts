@@ -162,6 +162,7 @@ export const DEFAULT_TIMINGS: RunnerTimings = {
 };
 
 export interface RunnerInit {
+  /** 仅宿主持有。不能从会话记录、远端或 CLI 参数恢复策略对象。 */
   capabilities?: import('../capabilities/session.js').CapabilitySession;
   sessionId: string;
   cwd: string;

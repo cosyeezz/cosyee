@@ -177,6 +177,8 @@ export interface DelegateJobsOptions {
   pluginDir?: () => string;
   /** 查询指定 skill 在用户设置里是否处于启用状态（非 off）；不传默认启用 */
   isSkillEnabled?: (name: string) => boolean;
+  /** Local capability owner issues a metadata version, rechecked just before the first actual send. */
+  authorizeSkill?: (name: string, cwd: string) => string | undefined;
   /** 后端进度翻译成的子代理事件，交给 runner 推给前端 */
   onEvents?: (evs: Json[]) => void;
   /** 任务列表变化（状态 / 排队数立即发，尾部输出按 tailThrottleMs 节流），给完整快照 */
@@ -466,6 +468,7 @@ function planModeErr(ctx: DelegateCtx): string {
   return `Plan mode is read-only: ${which}. Exit plan mode to delegate implementation work.`;
 }
 const RESTART_ERROR = 'Interrupted because the service restarted';
+const RESTART_SKILL_ERROR = '重启恢复失败：委派技能不可用或依赖缺失，未启动委派。';
 const QUEUED_NOTE_REMOTE = (machine: string, n: number) => `排队中：远端 ${machine} 已达同时运行上限（${n} 个在运行）`;
 const QUEUED_NOTE_ACCOUNT = (label: string, n: number) => `排队中：${label} 账号都已达同时运行上限（${n} 个在运行）`;
 const RESTART_NOTIFY_TEXT =
@@ -1568,13 +1571,14 @@ export class DelegateJobs {
 
   // ───────────── 持久化与重启恢复 ─────────────
 
-  private markRestartInterrupted(job: Job, pj: PersistedJob): void {
+  private markRestartInterrupted(job: Job, pj: PersistedJob, reason?: string): void {
     job.state = 'error';
     job.endedAt = this.now();
-    job.error = RESTART_ERROR;
+    job.error = reason ?? RESTART_ERROR;
+    const notice = reason ?? RESTART_NOTIFY_TEXT;
     const wasFg = job.wasForeground || !pj.background || pj.wasForeground === true;
     const foot = handbackFooter(pj.conversationId);
-    const baseText = foot ? `${RESTART_NOTIFY_TEXT}\n${foot}` : RESTART_NOTIFY_TEXT;
+    const baseText = foot ? `${notice}\n${foot}` : notice;
     const resultText = wasFg
       ? `[原前台委派中断] 对应调用：${pj.description || '(无描述)'} (tool_use_id: ${pj.toolUseId})\n\n${baseText}`
       : baseText;
@@ -1591,7 +1595,7 @@ export class DelegateJobs {
         description,
         resultId,
         result: resultText,
-        error: RESTART_NOTIFY_TEXT,
+        error: notice,
       },
     });
   }
@@ -1614,11 +1618,13 @@ export class DelegateJobs {
       this.changed();
       return;
     }
+    const needsSkills = !pendingRemote && !rec?.sessionId && !!pj.skills?.length;
+    const fallbackCtx = needsSkills && this.o.authorizeSkill ? null : job.ctx;
     let ctx: DelegateCtx | null = null;
     try {
-      ctx = (await this.o.resolveResumeCtx?.(pj)) ?? job.ctx;
+      ctx = (await this.o.resolveResumeCtx?.(pj)) ?? fallbackCtx;
     } catch {
-      ctx = job.ctx;
+      ctx = fallbackCtx;
     }
     if (this.disposed || this.closing || job.state !== 'resuming') return;
     if (this.draining) {
@@ -1658,7 +1664,7 @@ export class DelegateJobs {
     const hasSession = !!rec?.sessionId;
     const origPrompt = pj.prompt?.trim() ?? '';
     if (!ctx || (!hasSession && !origPrompt)) {
-      this.markRestartInterrupted(job, pj);
+      this.markRestartInterrupted(job, pj, !ctx && needsSkills ? RESTART_SKILL_ERROR : undefined);
       this.schedulePersist(true);
       this.changed();
       return;
@@ -1676,9 +1682,19 @@ export class DelegateJobs {
     job.originalPrompt = pj.prompt ?? '';
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
+    job.skills = [];
     if (!hasSession && job.skillNames.length) {
-      const sk = this.resolveSkills(ctx, job.agent, job.skillNames, true);
-      if (!('error' in sk)) job.skills = sk;
+      // 排空后也可能复用同一 Job；只用本次重读并授权的正文。
+      try {
+        const sk = this.resolveSkills({ ...ctx, cwd: job.cwd }, job.agent, job.skillNames, true);
+        if (!('error' in sk)) job.skills = sk;
+      } catch { /* 不将权限、路径或依赖详情写入通知 */ }
+      if (!job.skills.length) {
+        this.markRestartInterrupted(job, pj, RESTART_SKILL_ERROR);
+        this.schedulePersist(true);
+        this.changed();
+        return;
+      }
     }
     job.progress = this.mkProgress(job.toolUseId, '');
     const promptToSend = hasSession ? RESTART_RESUME_PROMPT : pj.prompt!;
@@ -1990,6 +2006,9 @@ export class DelegateJobs {
    */
   private resolveSkills(ctx: DelegateCtx, agent: DelegateAgent, requested: string[], noAuto = false): MentionedSkill[] | { error: string } {
     const names = [...requested, ...(agent.skills ?? [])];
+    if (this.o.authorizeSkill && (agent.remote || (ctx.route?.(agent.name)?.backend.id ?? ctx.backend.id) === 'remote')) {
+      return names.length ? { error: '未确认远端技能目录与权限，无法发送本机技能' } : [];
+    }
     const autoHello =
       !noAuto &&
       AUTO_HELLO_AGENTS.has(agent.name) &&
@@ -1999,12 +2018,14 @@ export class DelegateJobs {
     if (autoHello) names.push(HELLO_FULL_SKILL);
     if (names.length === 0) return [];
     const pluginDir = this.o.pluginDir ?? defaultPluginDir;
-    const { skills, unknown } = resolveDelegateSkills(names, {
+    const { skills, unknown, unavailable } = resolveDelegateSkills(names, {
+      authorize: this.o.authorizeSkill,
       configDir: ctx.agents.configDir,
       cwd: ctx.cwd,
       // 取目录会重新生成内置插件：用到内置 skill 时才取
       pluginDir: names.some((n) => n.includes('cosyee:')) ? (pluginDir?.() ?? '') : '',
     });
+    if (unavailable?.length) return { error: '委派技能不可用，未启动委派。' };
     const realUnknown = autoHello ? unknown.filter((n) => n !== HELLO_FULL_SKILL) : unknown;
     if (realUnknown.length) {
       return { error: `Unknown skill(s): ${realUnknown.join(', ')}. Pass the exact names of skills available to you; the delegate was not started.` };
@@ -3664,7 +3685,7 @@ export class DelegateJobs {
                   global: readGlobalInjection('sub').trim(),
                   ...(evolveCli ? { report: execIssueText('sub', evolveCli) } : {}),
                   context: recordedCtx,
-                  skills: job.skills.map((sk) => ({ name: sk.name, body: sk.body })),
+                  skills: job.skills.map((sk) => ({ name: sk.name, body: this.o.authorizeSkill ? '' : sk.body })),
                 }),
               ]);
             } catch { /* 存档失败不影响委派 */ }
@@ -3951,6 +3972,18 @@ export class DelegateJobs {
               }
               onSession?.(sid, account);
             };
+          }
+          const authorize = this.o.authorizeSkill;
+          if (authorize && isNewSession && !isAttach && job.skills.length) {
+            let valid = false;
+            try {
+              valid = runner.id !== 'remote' && job.skills.every(sk =>
+                !!sk.capabilityVersion && authorize(sk.name, jobCwd) === sk.capabilityVersion);
+            } catch { /* 复核异常同样终止，不进入后端重试或回退 */ }
+            if (!valid) {
+              this.endGen(job, gen, { state: 'error', response: '', error: '委派技能权限或内容已变化，没有发送', conv: job.conversationId });
+              return;
+            }
           }
           const r: BackendResult = await (this.o.run ? this.o.run(opts) : runner.run(opts));
           if (captured && this.live(job, gen) && (changed || runner.id !== captured.backend ||

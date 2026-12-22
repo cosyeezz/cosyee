@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
+import { CapabilityService } from '../../capabilities/service.js';
 import type { Json } from '../../transcript.js';
 import { DecisionStore } from '../../claude/decisionStore.js';
 import { engineRpc } from '../kit/mcpBridge.js';
@@ -32,11 +34,12 @@ const context = vi.fn();
 const settings = vi.fn();
 
 function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[],
-  cfg: Parameters<typeof createPiEngine>[0]['config'] = config) {
+  cfg: Parameters<typeof createPiEngine>[0]['config'] = config,
+  capabilities?: Parameters<typeof createPiEngine>[0]['capabilities']) {
   const signals = lifecycle = new EventEmitter();
   decisionStore = new DecisionStore(cwd);
   return createPiEngine({
-    sessionId: 'pi-test', cwd, config: cfg, isNew, decisionStore,
+    sessionId: 'pi-test', cwd, config: cfg, isNew, decisionStore, capabilities,
     ...(deny ? { flagSettings: () => ({ permissions: { deny } }) } : {}),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
@@ -61,7 +64,7 @@ function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[],
 
 beforeEach(() => {
   vi.clearAllMocks();
-  cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-test-'));
+  cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-test-'));
   vi.stubEnv('COSYEE_HOME', cwd);
   events = [];
   statusMock.caps = {};
@@ -679,4 +682,413 @@ it('cosyee-pi.mjs before_provider_request 对五类典型 Provider payload 逐�
   const returned = hooks.before_provider_request({ type: 'before_provider_request', payload: piMessages });
   expect(returned).toBe(piMessages);
   expect(piMessages.context.tools.map((t: Json) => t.name)).toEqual(['read', 'write']);
+});
+
+// 只模拟 Pi 的工具注册表和活动集。握手、策略回执、门控与执行均使用原扩展和回环 WS。
+async function capabilityPi() {
+  await close();
+  const service = new CapabilityService({ state: path.join(cwd, 'state') });
+  const binding = { engine: 'pi', environment: 'fixture', account: 'fixture', project: cwd, session: 'pi-test' };
+  const capabilities = service.open({
+    current: () => binding, home: path.join(cwd, 'fixture-home'), native: () => [], modes: () => ({}),
+    active: () => true, plan: () => false, allowed: () => true, status: () => engine.toolState,
+  });
+  engine = make(true, undefined, undefined, config, capabilities);
+  const bridge = engine['bridge'];
+  const hooks: Record<string, (event?: Json) => Promise<Json | undefined>> = {};
+  const tools = new Map<string, Json>([['tool_search', { name: 'tool_search' }]]);
+  let active: string[] = [];
+  let seq = 0;
+  const dispose = async () => {
+    try { await hooks.session_shutdown?.(); } finally {
+      vi.unstubAllGlobals();
+      service.close();
+    }
+  };
+  try {
+    const env = await bridge.listen();
+    vi.stubEnv('COSYEE_PI_WS', env.COSYEE_PI_WS);
+    vi.stubEnv('COSYEE_PI_TOKEN', env.COSYEE_PI_TOKEN);
+    vi.stubGlobal('WebSocket', WebSocket);
+    const { default: extension } = await import(new URL('./ext/cosyee-pi.mjs', import.meta.url).href);
+    extension({
+      on(name: string, fn: typeof hooks[string]) { hooks[name] = fn; },
+      registerTool(tool: Json) { tools.set(tool.name, tool); },
+      getAllTools: () => [...tools.values()], getActiveTools: () => [...active],
+      setActiveTools(names: string[]) { active = names.filter(name => tools.has(name)); },
+    });
+    await hooks.session_start();
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+  const gate = (toolName: string, input: Json) => hooks.tool_call({ toolName, input });
+  async function prepare(name: string, input: Json) {
+    expect(active).toContain(name);
+    const handle = tools.get(name)!;
+    expect(await gate(name, input)).toBeUndefined();
+    return async (): Promise<string> => (await handle.execute(`fixture-${++seq}`, input)).content[0].text;
+  }
+  const call = async (name: string, input: Json) => (await prepare(name, input))();
+  const item = (name: string) => capabilities.view().items.find(row => row.name === name)!;
+  async function mode(name: string, mode: 'manual' | 'disabled' | 'deferred') {
+    const { revision, items } = capabilities.view();
+    capabilities.edit({ revision, id: items.find(row => row.name === name)!.id, mode });
+    await bridge.settled();
+    expect(engine.gateAlert).toBeUndefined();
+  }
+  return { service, capabilities, bridge, gate, prepare, call, item, mode, dispose, disconnect: hooks.session_shutdown };
+}
+
+const searchName = 'mcp__cosyee__CapabilitySearch';
+const decisionName = 'mcp__cosyee__record_decision';
+
+it('统一能力检索经 Pi 回执激活按需工具，撤权时拒绝已通过 gate 的旧句柄', async () => {
+  const pi = await capabilityPi();
+  try {
+    expect(engine.toolState?.driver).toMatchObject({ discovery: 'native', visibility: 'reported' });
+    expect(pi.item('delegate_agents').facts).toMatchObject({ registered: true, visible: false, searchable: true });
+    await pi.mode('record_decision', 'deferred');
+    expect(pi.item('record_decision').facts).toMatchObject({ registered: true, visible: false, callable: null });
+    const hits = JSON.parse(await pi.call(searchName, { type: 'tool', query: 'record_decision' }));
+    expect(hits).toContainEqual(expect.objectContaining({ id: pi.item('record_decision').id }));
+    expect(pi.item('record_decision').facts).toMatchObject({ visible: true, callable: true });
+    expect(decisionStore.list('pi-test')).toHaveLength(0);
+    await pi.call(decisionName, { text: 'fixture decision' });
+    const late = await pi.prepare(decisionName, { text: 'late decision' });
+    await pi.mode('record_decision', 'disabled');
+    expect(pi.item('record_decision').facts).toMatchObject({ visible: false, callable: false, searchable: false });
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true, reason: 'Tool disabled in current session.' });
+    await expect(late()).rejects.toThrow('disabled');
+    expect(decisionStore.list('pi-test')).toHaveLength(1);
+  } finally { await pi.dispose(); }
+});
+
+it('Pi 手动工具不参加检索，只有本会话受信点名可调用一次', async () => {
+  const pi = await capabilityPi();
+  try {
+    await pi.mode('record_decision', 'manual');
+    const text = '@record_decision';
+    const hits = JSON.parse(await pi.call(searchName, { type: 'tool', query: 'record_decision' }));
+    expect(hits).not.toContainEqual(expect.objectContaining({ id: pi.item('record_decision').id }));
+    pi.capabilities.expand(text, 'untrusted');
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+    pi.service.accept('pi-test', 'mention', text);
+    pi.capabilities.expand(text, 'mention');
+    await pi.bridge.settled();
+    expect(pi.item('record_decision').facts).toMatchObject({ visible: true, searchable: false });
+    await pi.call(decisionName, { text: 'once' });
+    await pi.bridge.settled();
+    pi.capabilities.expand(text, 'mention');
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+    expect(pi.item('record_decision').facts.visible).toBe(false);
+    expect(decisionStore.list('pi-test')).toHaveLength(1);
+  } finally { await pi.dispose(); }
+});
+
+// 不启动 CLI，不伪造事件；直接驱动原队列与回合边界，保留 submit、权限和 WS 回执链。
+async function capabilityTurns() {
+  const pi = await capabilityPi();
+  const driver = engine as unknown as {
+    ensure(): Promise<void>;
+    configure(cfg: typeof config): Promise<void>;
+    rpc(type: string, params?: Json): Promise<Json>;
+  };
+  const ensure = vi.spyOn(driver, 'ensure').mockResolvedValue(undefined);
+  const configure = vi.spyOn(driver, 'configure').mockResolvedValue(undefined);
+  const rpc = vi.spyOn(driver, 'rpc').mockResolvedValue({});
+  const mention = '@record_decision';
+  const sendMention = (id: string) => {
+    pi.service.accept(engine.sessionId, id, mention);
+    engine.send(mention, config, id);
+  };
+  return { ...pi, rpc, sendMention, async dispose() {
+    rpc.mockRestore();
+    configure.mockRestore();
+    ensure.mockRestore();
+    await close();
+    await pi.dispose();
+  } };
+}
+
+it('Pi 插话保留当前点名，非末尾回合结束立即收回，队列下一条不继承', async () => {
+  const pi = await capabilityTurns();
+  try {
+    await pi.mode('record_decision', 'manual');
+    pi.sendMention('first');
+    engine.ready();
+    await engine['pendingOps'];
+    const late = await pi.prepare(decisionName, { text: 'late' });
+    engine['streaming'] = true;
+    engine.send('later', config, 'queued', 'later');
+    engine.send('now', config, 'steer', 'next');
+    await engine['pendingOps'];
+    expect(pi.rpc).toHaveBeenLastCalledWith('steer', expect.objectContaining({ message: 'now' }));
+    expect(await pi.gate(decisionName, {})).toBeUndefined();
+    engine['streaming'] = false;
+    engine.turnEnd();
+    expect(ended).not.toHaveBeenCalled();
+    expect.soft(pi.capabilities.permitsTool(decisionName)).toBe(false);
+    await engine['pendingOps'];
+    expect(pi.rpc).toHaveBeenLastCalledWith('prompt', expect.objectContaining({ message: 'later' }));
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+    await expect(late()).rejects.toThrow('disabled');
+    expect(decisionStore.list(engine.sessionId)).toHaveLength(0);
+    pi.sendMention('fresh');
+    engine.turnEnd();
+    await engine['pendingOps'];
+    expect(await pi.gate(decisionName, {})).toBeUndefined();
+    engine.turnEnd();
+    await pi.bridge.settled();
+    expect(ended).toHaveBeenCalledOnce();
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+  } finally { await pi.dispose(); }
+});
+
+it('Pi 新非插话投递不继承残留点名，限额失败后收回本次授权', async () => {
+  const pi = await capabilityTurns();
+  try {
+    await pi.mode('record_decision', 'manual');
+    pi.service.accept(engine.sessionId, 'old', '@record_decision');
+    pi.capabilities.expand('@record_decision', 'old');
+    await pi.bridge.settled();
+    expect(await pi.gate(decisionName, {})).toBeUndefined();
+    engine.send('plain', config, 'plain');
+    engine.ready();
+    await engine['pendingOps'];
+    expect.soft(pi.capabilities.permitsTool(decisionName)).toBe(false);
+    engine.turnEnd();
+    pi.rpc.mockImplementationOnce(async () => {
+      expect(pi.capabilities.permitsTool(decisionName)).toBe(true);
+      throw new Error('429 quota exceeded');
+    });
+    pi.sendMention('limited');
+    await engine['pendingOps'];
+    await pi.bridge.settled();
+    expect(stopped).toHaveBeenCalledWith(expect.objectContaining({ kind: 'rate_limit' }));
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+  } finally { await pi.dispose(); }
+});
+
+it('Pi 独立压缩不沿用点名，运行中关闭也收回未消费的授权', async () => {
+  const pi = await capabilityTurns();
+  try {
+    await pi.mode('record_decision', 'manual');
+    pi.sendMention('start');
+    engine.ready();
+    await engine['pendingOps'];
+    expect(await pi.gate(decisionName, {})).toBeUndefined();
+    engine.send('/compact', config, 'compact', 'later');
+    engine.turnEnd();
+    await engine['pendingOps'];
+    expect(pi.rpc).toHaveBeenLastCalledWith('compact', expect.any(Object));
+    expect(ended).toHaveBeenCalledOnce();
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+    pi.service.accept(engine.sessionId, 'idle-grant', '@record_decision');
+    pi.capabilities.expand('@record_decision', 'idle-grant');
+    await pi.bridge.settled();
+    expect(await pi.gate(decisionName, {})).toBeUndefined();
+    await engine.compact();
+    await pi.bridge.settled();
+    expect(await pi.gate(decisionName, {})).toMatchObject({ block: true });
+    expect(ended).toHaveBeenCalledOnce();
+    pi.sendMention('before-close');
+    await engine['pendingOps'];
+    expect(await pi.gate(decisionName, {})).toBeUndefined();
+    await close();
+    expect(pi.capabilities.permitsTool(decisionName)).toBe(false);
+  } finally { await pi.dispose(); }
+});
+
+it('Pi 检索不交付技能正文，Skill 返回项目根目录并在本轮去重', async () => {
+  const skill = 'fixture-guide';
+  const dir = path.join(cwd, '.agents', 'skills', skill);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\ndescription: fixture guide\n---\nfixture-body ${SKILL_DIR}/ref');
+  const pi = await capabilityPi();
+  try {
+    await pi.mode(skill, 'deferred');
+    const found = await pi.call(searchName, { type: 'skill', query: skill });
+    expect(JSON.parse(found)).toContainEqual(expect.objectContaining({ id: pi.item(skill).id }));
+    expect(found).not.toContain('fixture-body');
+    const root = dir.replaceAll('\\', '/');
+    const result = await pi.call('Skill', { skill });
+    expect(result).toContain('Base directory for this skill: ' + root);
+    expect(result).toContain(`fixture-body ${root}/ref`);
+    await expect(pi.call('Skill', { skill })).rejects.toThrow('已经交付');
+    expect(pi.capabilities.activity().filter(row => row.stage === 'load')).toHaveLength(1);
+  } finally { await pi.dispose(); }
+});
+
+it('Pi 并发卡片按各自调用记录等待与唯一终态，保留工具回复且活动不含正文', async () => {
+  const pi = await capabilityPi();
+  const intent = 'mcp__cosyee__confirm_intent';
+  let release!: () => void;
+  const pending = new Promise<{ outcome: 'timeout' }>(resolve => { release = () => resolve({ outcome: 'timeout' }); });
+  const host = vi.spyOn(engine, 'openCard').mockReturnValueOnce(pending)
+    .mockResolvedValueOnce({ behavior: 'deny', message: 'confirmed：private-denial' })
+    .mockResolvedValueOnce({ outcome: 'cancelled' });
+  const rows = () => pi.capabilities.activity();
+  const check = (correlation: string, expected: string) => {
+    const stages = rows().filter(row => row.correlation === correlation).map(row => row.stage);
+    expect(stages).toContain('waiting');
+    expect(stages.filter(stage => ['success', 'error', 'denied', 'timeout', 'cancelled'].includes(stage))).toEqual([expected]);
+  };
+  const first = pi.call(intent, { understanding: 'private-first' });
+  try {
+    await vi.waitFor(() => expect(host).toHaveBeenCalledOnce());
+    const waiting = rows().find(row => row.name === 'confirm_intent' && row.stage === 'waiting')!;
+    expect(waiting).toBeDefined();
+    const denied = await pi.call('AskUserQuestion', { questions: [{
+      question: 'private-question', header: 'fixture', multiSelect: false,
+      options: ['a', 'b'].map(label => ({ label, description: label })),
+    }] });
+    expect(denied).toBe('confirmed：private-denial');
+    check(rows().find(row => row.name === 'AskUserQuestion' && row.stage === 'waiting')!.correlation, 'denied');
+    expect(await pi.call(intent, { understanding: 'private-second' })).toBe('cancelled：本轮已中断。');
+    const second = rows().find(row => row.name === 'confirm_intent' && row.stage === 'waiting'
+      && row.correlation !== waiting.correlation)!;
+    check(second.correlation, 'cancelled');
+    expect(rows().filter(row => row.correlation === waiting.correlation).at(-1)?.stage).toBe('waiting');
+    release();
+    expect(await first).toBe('timeout：倒计时结束用户未反馈，按以上理解执行。');
+    check(waiting.correlation, 'timeout');
+    expect(host).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(rows())).not.toContain('private-');
+  } finally {
+    release();
+    await Promise.allSettled([first]);
+    host.mockRestore();
+    await pi.dispose();
+  }
+});
+
+it('Pi WS 关闭后不沿用注册和可见性回执，在途调用收到取消请求', async () => {
+  const pi = await capabilityPi();
+  const name = 'mcp__cosyee__confirm_intent';
+  let release!: () => void;
+  const pending = new Promise<{ outcome: 'cancelled' }>(resolve => { release = () => resolve({ outcome: 'cancelled' }); });
+  const host = vi.spyOn(engine, 'openCard').mockReturnValue(pending);
+  try {
+    const run = await pi.prepare(name, { understanding: 'fixture' });
+    const disconnected = expect(run()).rejects.toThrow('Host disconnected');
+    await vi.waitFor(() => expect(host).toHaveBeenCalledOnce());
+    expect(pi.item('confirm_intent').facts).toMatchObject({ registered: true, visible: true });
+    await pi.disconnect();
+    await disconnected;
+    await vi.waitFor(() => expect(engine.toolState).toBeUndefined());
+    expect(pi.item('confirm_intent').facts).toMatchObject({ registered: null, visible: null, callable: null });
+    const stages = pi.capabilities.activity().filter(row => row.name === 'confirm_intent').map(row => row.stage);
+    expect(stages).toContain('cancel-requested');
+  } finally {
+    release();
+    host.mockRestore();
+    await pi.dispose();
+  }
+});
+
+it('按原生回执区分已注册与激活，撤权和恢复时不触发调用或会话重建', async () => {
+  await engine.initInfo();
+  const pid = engine.pid;
+  const rpc = (type: string, params?: Json) => engine['rpc'](type, params);
+  const direct = 'mcp__cosyee__record_decision', rare = 'mcp__cosyee__delegate_agents';
+  const tool = (name: string) => engine.toolState?.tools.find(t => t.id === name);
+  expect(engine.toolState?.driver).toMatchObject({ discovery: 'native', registration: 'native' });
+  expect(tool(direct)).toMatchObject({ mode: 'resident', registered: true, visible: true, enabled: true });
+  expect(tool(rare)).toMatchObject({ mode: 'deferred', registered: true, visible: false, enabled: true });
+  const boot = engine.bootTools;
+  await engine.liveApply(['record_decision'], 'off');
+  expect(tool(direct)).toMatchObject({ mode: 'disabled', registered: true, visible: false, enabled: false });
+  expect((await rpc('test_state_tools')).activeTools).not.toContain(direct);
+  expect((await rpc('test_call_tool', { name: direct, args: { text: 'must not write' } })).ok).toBe(false);
+  expect(decisionStore.list('pi-test')).toHaveLength(0);
+  await engine.liveApply([], 'on');
+  expect((await rpc('test_state_tools')).activeTools).toContain(direct);
+  expect((await rpc('test_state_tools')).activeTools).not.toContain(rare);
+  expect(tool(direct)?.visible).toBe(true);
+  expect(await rpc('test_call_tool', { name: direct, args: { text: 'exactly once' } })).toMatchObject({ ok: true });
+  expect(decisionStore.list('pi-test')).toHaveLength(1);
+  expect(engine.bootTools).toEqual(boot);
+  expect(engine.runningTools).toEqual([]);
+  expect(engine.pid).toBe(pid);
+  expect(engine.gateAlert).toBeUndefined();
+});
+
+it('短时间内多次切换以最后一份权限为准，启动时未注册的工具不能按名称绕开', async () => {
+  await close();
+  engine = make(true, undefined, ['confirm_intent']);
+  await engine.initInfo();
+  const rpc = (type: string, params?: Json) => engine['rpc'](type, params);
+  const token = engine['bridge']['mcp']!.token;
+  const send = 'mcp__cosyee__session_send';
+  expect(engine.bootTools).not.toContain('mcp__cosyee__confirm_intent');
+  await Promise.all([engine.liveApply([send], 'd1'), engine.liveApply([], 'a2'), engine.liveApply([send], 'd3')]);
+  expect(engine.toolState?.tools.find(t => t.id === send)).toMatchObject({ enabled: false, visible: false });
+  expect((await rpc('test_state_tools')).activeTools).not.toContain(send);
+  const direct = await engineRpc(token, async () => ({ id: 'raw', method: 'tools/call',
+    params: { name: 'confirm_intent', arguments: { understanding: 'not authorized' } } }));
+  expect(direct.body).toMatchObject({ result: { isError: true } });
+  expect(engine.promptItems()).toHaveLength(0);
+  expect(engine.gateAlert).toBeUndefined();
+});
+
+it('计划模式收回写工具的直接调用和可见性，批准后在同一进程恢复', async () => {
+  await engine.initInfo();
+  const pid = engine.pid;
+  const rpc = (type: string, params?: Json) => engine['rpc'](type, params);
+  const send = 'mcp__cosyee__session_send';
+  const current = () => engine.toolState?.tools.find(t => t.id === send);
+  const plan = once(lifecycle, 'plan');
+  engine.send('plan', config);
+  await plan;
+  await vi.waitFor(() => expect(current()).toMatchObject({ enabled: false, visible: false }));
+  expect(await rpc('test_gate', { toolName: send })).toMatchObject({ block: true });
+  expect(engine.toolState?.running).toMatchObject([{ toolUseId: 'exit', toolId: 'ExitPlanMode' }]);
+  engine.reply(engine.promptItems()[0].id, { kind: 'approve' });
+  await idle();
+  await vi.waitFor(() => expect(current()).toMatchObject({ enabled: true, visible: true }));
+  expect(engine.toolState?.running).toEqual([]);
+  expect(engine.pid).toBe(pid);
+});
+
+it('原生扩展断开后不保留可见性、运行中调用或旧桥直接调用权限', async () => {
+  await engine.initInfo();
+  const token = engine['bridge']['mcp']!.token;
+  await engine['rpc']('test_disconnect_ws');
+  await vi.waitFor(() => expect(engine.gateAlert).toBeTruthy());
+  expect(engine.toolState).toBeUndefined();
+  expect(engine.toolExposure.active).toBeUndefined();
+  expect((await engine.initInfo()).tools).toEqual([]);
+  const res = await engineRpc(token, async () => ({ id: 'lost', method: 'tools/call',
+    params: { name: 'record_decision', arguments: { text: 'late' } } }));
+  expect(res.body).toMatchObject({ result: { isError: true } });
+  expect(decisionStore.list('pi-test')).toHaveLength(0);
+});
+
+it.each(['missing', 'old', 'exposed', 'malformed', 'duplicate'])('激活回执 %s 时清除旧显示，执行仍受限，下一次有效确认恢复', async failure => {
+  await engine.initInfo();
+  const direct = 'mcp__cosyee__record_decision';
+  const current = () => engine.toolState?.tools.find(t => t.id === direct);
+  const client = engine['bridge']['client']!;
+  const send = vi.spyOn(client, 'send').mockImplementationOnce(raw => {
+    const msg = JSON.parse(String(raw));
+    const activeTools = failure === 'exposed' ? [direct] : failure === 'malformed' ? [null] : failure === 'duplicate' ? ['read', 'read'] : [];
+    const revision = failure === 'missing' ? undefined : msg.revision - (failure === 'old' ? 1 : 0);
+    client.emit('message', Buffer.from(JSON.stringify({ ack: msg.id, revision, activeTools })));
+  });
+  try {
+    await engine.liveApply([direct], 'disabled');
+    expect(current()).toMatchObject({ enabled: false, visible: null });
+    expect(engine.gateAlert).toContain('未确认可见性');
+    const gate = await engine['rpc']('test_gate', { toolName: direct });
+    expect(gate).toMatchObject({ block: true });
+  } finally {
+    send.mockRestore();
+  }
+  await engine.liveApply([direct], 'retry');
+  expect(current()).toMatchObject({ enabled: false, visible: false });
+  expect(engine.gateAlert).toBeUndefined();
+  await engine.liveApply([], 'restored');
+  expect(current()).toMatchObject({ enabled: true, visible: true });
+  expect(decisionStore.list('pi-test')).toHaveLength(0);
 });

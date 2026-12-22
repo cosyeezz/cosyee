@@ -1,0 +1,38 @@
+import type { EngineModel } from '@cosyee/shared';
+import type { Accounts } from '../../accounts/index.js';
+import type { CodexAccounts } from '../../accounts/codex.js';
+import type { RunnerInit } from '../../claude/runner.js';
+import type { AccountGate, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
+import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
+import type { Store } from '../runtime/store.js';
+import type { createAppTools, AppToolOptions } from './appTools.js';
+
+export interface LocalDualContext {
+  engine: 'claude' | 'codex' | 'pi';
+  init: RunnerInit;
+  accountId: string;
+  nativeId?: string;
+  onNativeId(id: string): void;
+}
+export interface LocalDualOptions {
+  accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;
+  codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;
+  phase3?: AppToolOptions['phase3'];
+  createAppTools: typeof createAppTools;
+  database?: string;
+  gate?: AccountGate;
+  piAdapter?: EngineAdapter;
+  piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
+  codexGuest?: GuestInstall;
+  routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
+  models?(engine: LocalDualContext['engine'], accountId: string): Promise<EngineModel[]>;
+}
+export interface LocalDualRuntime {
+  readonly registry: RuntimeRegistry;
+  readonly store: Store;
+  open(context: LocalDualContext): Promise<EngineSession>;
+  nativeId(sessionId: string): string | undefined;
+  release(sessionId: string, expected?: EngineSession): Promise<void>;
+  switchAccount(sessionId: string, from: string, to: string): Promise<void>;
+  dispose(): Promise<void>;
+}

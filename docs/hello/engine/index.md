@@ -5,3 +5,9 @@
 - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
 - 前端选引擎、新会话主代理与账号记忆、useEngineData、模型刷新与 caps 入口 → frontend.md
 - engine-v2 契约、disabledSkills、游标、拓扑帧、登录与 forwardLogin、attachBrowser、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
+- Codex/Pi V2 委派与隔离出口（开发副本） → vm-delegates.md
+- Claude/Codex V2、队列与恢复 → local-dual.md
+- 能力目录、四态、搜索与授权 → capabilities.md
+- Skill 加载与同步 → skills.md
+- 决策 API、关键词 → decision-engine.md
+- 工具注册、回执与 Codex 委派停止编号 → tooling.md

@@ -7,6 +7,10 @@ paths:
 ---
 
 ## 概要
+
+开发候选的默认主会话走 [Engine v2](local-dual.md)。以下 createCodexEngine、CodexProc 和 kit 说明适用于旧版独立运行器。委派、模型查询和辅助任务仍可使用单独的进程池。
+- 本机 V2 续接核对应用会话、原生线程、工作目录和受管账号目录。换号需要源账号下匹配线程的 rollout，只有内存线程的合成 CLI 无法验证迁移。分支按新应用编号保存文件，原生编号另存。停服时后台池的 close 等待 whenClosed，版本查询仍有单独的退出窗口。
+- 合成验证仍观察到同一图片传两份、未回执即退出时普通输入转为已确认。turn/start 回应与通知同批到达也有丢失增量的风险。不要据此重发，先核查回执、原生历史和可见终态。
 - 按执行账号的 models_cache.json 和当前模型推断 MCP 默认加载策略，支持搜索或 code_mode_only 时按需访问。缓存缺失时不分类。模型信息不能证明具体工具已加载，不标 loaded。
 
 - createCodexEngine 为每个会话创建独立 CodexProc。最低支持 Codex 0.145.0，探测到 0.144.x 在创建进程前直接提示升级（不再拼可运行但暴露原生子代理的弱参数）。跳过委派 tuning，启动与恢复都传 developerInstructions 和 shell 会话身份，并固定带主会话原生子代理禁用参数（`codexNativeSubagentArgs` 按版本分层：支持的 >= 0.145.0 版本都传 `-c features.multi_agent_v2=false`、线程上限 1 与 `-c agents.enabled=false`；`-c features.multi_agent_v2.disable_native_tools=true` 仅在 >= 0.163.0 传；未知版本按全量参数处理）；保留原来的 `-c tools.experimental_request_user_input.enabled=false` 策略，主会话通过 Cosyee 桥的 AskUserQuestion 提问，不开放原生 request_user_input。nativeId 保存 threadId，恢复时只读宿主转录，不导入原生 turns。

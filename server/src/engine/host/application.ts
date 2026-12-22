@@ -1,0 +1,170 @@
+import type { MainEngine } from '../types.js';
+import { fault, type EngineSession } from '../contract.js';
+import { createLocalDualRuntime } from './assemble.js';
+import { createAppTools, type AppToolContext } from './appTools.js';
+import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
+import { ApplicationQueue } from './applicationQueue.js';
+
+export type ApplicationContext = LocalDualContext & {
+  engine: V2MainOptions['engine'];
+  deny(): string[];
+  onDelivery(messageId: string): void;
+  onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
+  onContext?: V2MainOptions['onContext'];
+  onCompaction?: V2MainOptions['onCompaction'];
+};
+
+export function isV2(runner: MainEngine | undefined): runner is V2MainEngine {
+  return !!runner && 'whenClosed' in runner && typeof runner.whenClosed === 'function';
+}
+
+/** One owner per startServer. The two account services are constructed after
+ * Manager, so resolve them once, just before recovery or the first request. */
+export class DualApplication {
+  private runtime?: LocalDualRuntime;
+  private queues?: ApplicationQueue;
+  private disposed = false;
+  private disposal?: Promise<void>;
+  private readonly owners = new Map<string, V2MainEngine>();
+  // A replacement may itself close without ever opening the old session.
+  // Keep every outstanding close visible until its own promise succeeds.
+  private readonly retiring = new Map<string, Set<V2MainEngine>>();
+  private readonly forks = new WeakMap<MainEngine, Map<string, string>>();
+  private readonly toolOwners = new WeakMap<MainEngine, AppToolContext>();
+  private tools?: Pick<ReturnType<typeof createAppTools>, 'inspect' | 'refreshPermissions'>;
+
+  constructor(
+    private readonly options: () => Omit<LocalDualOptions, 'createAppTools'>,
+    private readonly pluginDir?: () => string,
+  ) {}
+
+  get local(): LocalDualRuntime {
+    if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
+    return this.runtime ??= createLocalDualRuntime({ ...this.options(), createAppTools: options => {
+      const tools = createAppTools(options);
+      this.tools = tools;
+      return tools;
+    } });
+  }
+
+  /** 复用当前宿主登记。查面板时不启动会话，替换中的实例不能看到上一代的回执。 */
+  private toolContext(runner: MainEngine) {
+    if (this.disposed || this.owners.get(runner.sessionId) !== runner || !runner.alive) return;
+    return this.toolOwners.get(runner);
+  }
+
+  toolState(runner: MainEngine) {
+    const context = this.toolContext(runner);
+    if (context) return this.tools?.inspect(runner.sessionId, context);
+  }
+
+  refreshToolPermissions(runner: MainEngine) {
+    const context = this.toolContext(runner);
+    if (context) this.tools?.refreshPermissions(runner.sessionId, context);
+  }
+
+  get queue() { return this.queues ??= new ApplicationQueue(this.local.store); }
+
+  hasOwner(id: string) { return this.owners.has(id) || this.retiring.has(id); }
+
+  create(context: ApplicationContext): V2MainEngine {
+    const { engine, accountId, onDelivery, onContext } = context;
+    const init = this.pluginDir ? { ...context.init, pluginDir: this.pluginDir } : context.init;
+    const id = init.sessionId;
+    const local = this.local;
+    const prior = this.owners.get(id);
+    if (prior?.alive) throw fault('CONFLICT', '同一会话仍有运行中的实例');
+    if (prior && !prior.exited) {
+      const pending = this.retiring.get(id) ?? new Set<V2MainEngine>();
+      this.retiring.set(id, pending);
+      pending.add(prior);
+      void prior.whenClosed().then(() => {
+        pending.delete(prior);
+        if (!pending.size && this.retiring.get(id) === pending) this.retiring.delete(id);
+      }, () => { /* Retain the failed owner for disposal. */ });
+      prior.shutdown();
+    }
+    let session: EngineSession | undefined;
+    const branches = new Map<string, string>();
+    const runner: V2MainEngine = createV2MainEngine({
+      init, engine, accountId, onContext,
+      onDelivery: messageId => {
+        this.queues?.release(id, runner, messageId);
+        onDelivery(messageId);
+      },
+      onSendFailed: (messageId, error) => {
+        this.queues?.release(id, runner, messageId);
+        context.onSendFailed(messageId, error);
+      },
+      onCompaction: context.onCompaction,
+      nativeId: sessionId => {
+        const native = local.nativeId(sessionId);
+        if (native && sessionId !== id) branches.set(native, sessionId);
+        return native;
+      },
+      open: async () => {
+        const pending = this.retiring.get(id);
+        if (pending) await Promise.all([...pending].map(owner => owner.whenClosed()));
+        if (this.disposed || this.owners.get(id) !== runner) throw fault('SESSION_CLOSED', '会话已被替换');
+        const registration = {
+          ...context,
+          init,
+          intent: runner.intent,
+          compactChoice: runner.compactChoice,
+          config: () => runner.config,
+        };
+        const opened = await local.open(registration);
+        if (engine === 'claude') this.toolOwners.set(runner, registration);
+        session = opened;
+        return opened;
+      },
+      release: async () => {
+        this.toolOwners.delete(runner);
+        if (session) await local.release(id, session);
+        this.queues?.release(id, runner);
+      },
+    });
+    this.owners.set(id, runner);
+    // A failed close must remain visible to switch/dispose callers. Observe the
+    // promise even when the idle timer initiates shutdown without a waiter.
+    void runner.whenClosed().then(() => {
+      if (this.owners.get(id) === runner) this.owners.delete(id);
+    }, () => console.warn('[engine-v2] 会话未完成关闭，保留账号占用'));
+    this.forks.set(runner, branches);
+    return runner;
+  }
+
+  takeForkId(runner: MainEngine, nativeId: string) {
+    const branches = this.forks.get(runner);
+    const id = branches?.get(nativeId);
+    if (!id || this.local.nativeId(id) !== nativeId) throw fault('CONFLICT', '分支会话与原生线程不匹配');
+    branches!.delete(nativeId);
+    return id;
+  }
+
+  async switchAccount(id: string, from: string, to: string) {
+    if (from === to || !this.local.store.get(id)) return;
+    if (this.hasOwner(id)) throw fault('CONFLICT', '会话尚未退出，暂时无法换号');
+    if (this.queue.outstanding(id)) throw fault('CONFLICT', '有未交付消息或未完成回合，暂时无法换号');
+    await this.local.switchAccount(id, from, to);
+  }
+
+  dispose(): Promise<void> {
+    this.disposed = true;
+    return this.disposal ??= this.closeOwners();
+  }
+
+  private async closeOwners() {
+    if (!this.runtime) return;
+    const runners = [...new Set([...this.owners.values(), ...[...this.retiring.values()].flatMap(set => [...set])])];
+    const closed = await Promise.allSettled(runners.map(async runner => {
+      runner.shutdown();
+      await runner.whenClosed();
+    }));
+    const failures = closed.flatMap(item => item.status === 'rejected' ? [item.reason] : []);
+    try { await this.runtime.dispose(); }
+    catch (error) { failures.push(error); }
+    if (failures.length) throw new AggregateError(failures, '本机引擎未完成关闭');
+  }
+}

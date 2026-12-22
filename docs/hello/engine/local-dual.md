@@ -1,0 +1,38 @@
+---
+paths:
+  - server/src/engine/host/
+  - server/src/engine/runtime/
+  - server/src/engine/adapters/claude/
+  - server/src/engine/adapters/codex/
+  - server/src/engine/consumers/cards.ts
+  - server/src/engine/resources/
+  - server/src/claude/manager.ts
+  - server/src/server.ts
+  - server/src/sessions.ts
+  - server/src/cliModels.ts
+  - server/src/trash.ts
+  - server/src/evolve/userAssets.ts
+  - shared/src/engine/
+---
+
+## 概要
+
+本页描述隔离候选。尚未通过两家官方 CLI 的完整验收，主仓与在用服务未切换。下文路径相对 server/src。
+
+- server.ts 的 startServer 向 Manager 注入 DualApplication，账号服务就绪后按需创建本服务的本机注册中心。engine-v2.sqlite 位于服务状态目录。应用编号和原生编号分开，Claude 沿用 UUID，Codex 将 thread.id 写入 SessionEngines。
+- 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
+- claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的旧 Runner 或 CodexPool 测试不能证明这条路径可用。
+- appTools.ts 调用时复核会话、账号、目录、曝光范围和实时禁用。appResources.ts 读取提示词、技能和工具定义。ApplicationPlugins 在服务启动时准备内置文件，仅在同一同步渲染中复用已成功的资源扫描。使用时检查浏览器文档。资源、程序路径变更或部分失败后重新渲染。账号和权限每次单独判定。
+
+## 踩坑
+
+- 草稿查询不占用默认引擎，Claude 优先显示最近的工具清单。订阅只观察队列。不要调用 warm 代替查看，它可能继续投递。宿主压缩和排空暂存保留在 QueueStore。ApplicationQueue 按消息编号区分旧副本、移交中和 SQLite 已接管的输入。收到确认才删旧副本。重启由 startRecovery 恢复明确的重启暂存，不依赖页面打开。
+- 未确认输入原序保留，不自动重投、换号或降级。CLI 单独退出和宿主异常退出须分开验证。合成宿主异常退出后两家保留预留行，Codex 单独退出仍有误确认为已交付的风险。
+- 分支使用新应用编号并另存原生编号。失败时只退出本次临时创建且仍未被其他操作接手的空闲源实例。Sessions.fork 先写完整标题，再独占发布。同卷不支持硬链接时回退复制，复制中可能看到不完整文件。原生分支成功后宿主失败仍可能留下原生记录。缺少本地历史不能证明原生会话已消失。
+- Claude 的本地历史分支没有独立的驱动分支编号。Manager.forkSession 仍须复制来源配置和绑定工具快照，避免分支第一次查询上下文时选错模型。查询已归档的会话时可能启动探测进程，不能把草稿的静态查询结论套用到旧会话。
+- 软删除不清回执。永久删除由 Trash 校验整组路径，Manager.preparePurge 拒绝在途任务、暂扣、待答复、换号和未确认输入，等待空闲实例关闭后才删文件和本机会话表。不要据此假设远端线程或原生账号目录也被删除。
+- 关闭服务时先停止会话，等已获准的永久删除结束，再释放注册中心和账号服务。替换前的关闭错误仍须可见。模型查询等待进程关闭，通用版本探测和终止辅助进程的退出窗口另核。回退需排空并备份当前数据库、投递回执和历史，保持 SQLite 账号体系，详见[账号回退说明](../../account-sqlite-rollback.md)。
+
+## 验证边界
+
+合成测试仍有 Claude 立即发送原轮缺终态、工具策略变化后再次启动、已答卡片残留、Codex 图片重复和通知时序问题。忙碌交接、单张意图卡取消、控制请求、尾部损坏和崩溃恢复须单列。正式性能取界面收到的首个非空顶层 text_delta，完整答复与合成进程均不能代替官方样本。

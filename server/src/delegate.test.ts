@@ -565,7 +565,8 @@ describe('DelegateJobs', () => {
         fs.writeFileSync(p, text, 'utf8');
       };
       write(path.join(root, 'plugin', 'skills', 'video', 'SKILL.md'), '---\ndescription: d\n---\nVIDEO_BODY');
-      write(path.join(root, 'config', 'skills', 'mine', 'SKILL.md'), '---\ndescription: d\n---\nMINE_BODY');
+      write(path.join(root, 'config', 'skills', 'mine', 'SKILL.md'), 'OLD_CONFIG');
+      write(path.join(root, '.agents', 'skills', 'mine', 'SKILL.md'), '---\ndescription: d\n---\nMINE_BODY');
       write(path.join(root, 'config', 'agents', 'skilled.md'), '---\ndescription: d\nskills: mine\n---\nbody');
       const skillCtx = makeCtx({ cwd: root, agents: { configDir: path.join(root, 'config'), cwd: root, disabled: [] } });
       const s = setup({ pluginDir: () => path.join(root, 'plugin') });
@@ -584,6 +585,7 @@ describe('DelegateJobs', () => {
       expect(first.prompt).toContain(`Base directory for this skill: ${path.join(root, 'plugin', 'skills', 'video').replace(/\\/g, '/')}`);
       expect(first.prompt.match(/VIDEO_BODY/g)).toHaveLength(1);
       expect(first.prompt.match(/MINE_BODY/g)).toHaveLength(1);
+      expect(first.prompt).not.toContain('OLD_CONFIG');
       expect(first.systemPrompt).not.toMatch(/VIDEO_BODY|MINE_BODY/);
 
       const id = s.jobs.list()[0]!.conversationId;
@@ -604,10 +606,95 @@ describe('DelegateJobs', () => {
     }
   });
 
+  it('skills：托管新派拒绝和授权异常不暴露技能是否存在，仅授权后缺失报 Unknown', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-delegate-skills-'));
+    const dir = path.join(root, '.agents', 'skills', 'private-test');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), 'SECRET');
+    const context = makeCtx({ cwd: root, agents: { configDir: root, cwd: root, disabled: [] } });
+    let mode: 'deny' | 'throw' | 'allow' = 'deny';
+    const s = setup({ authorizeSkill: () => {
+      if (mode === 'throw') throw new Error('SECRET_AUTH');
+      return mode === 'allow' ? 'v1' : undefined;
+    } });
+    const run = (name: string) => s.tool('delegate', { agent: 'research', description: 'd', prompt: 'go', skills: [name], no_auto_skills: true }, 'toolu_1', sig(), context);
+    for (mode of ['deny', 'throw'] as const) {
+      for (const name of ['ghost', 'private-test']) {
+        const denied = await run(name);
+        expect(denied.isError).toBe(true);
+        expect(text(denied)).toBe('委派技能不可用，未启动委派。');
+        expect(text(denied)).not.toMatch(/private-test|ghost|Unknown|SECRET/);
+      }
+    }
+    mode = 'allow';
+    expect(text(await run('ghost'))).toContain('Unknown skill(s): ghost.');
+    expect(s.jobs.list()).toEqual([]);
+    expect(s.calls).toHaveLength(0);
+  });
+
+  it.each(['拒绝', '缺失', '缺 MCP', '缺上下文', '授权异常', '版本变化', '权限撤销', '复核异常', '成功', '已有会话'])('skills：重启恢复 %s', async mode => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-delegate-skills-'));
+    const dir = path.join(root, '.agents', 'skills', 'private-test');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), mode === '缺 MCP' ? 'mcp__SECRET__call' : 'CURRENT_BODY');
+    const context = makeCtx({ cwd: root, agents: { configDir: root, cwd: root, disabled: [] }, account: { id: 'a', dir: root } });
+    let checks = 0;
+    let persistedError: string | undefined;
+    let notifiedError: string | undefined;
+    const s = setup({
+      authorizeSkill: () => {
+        checks++;
+        if (mode === '授权异常' || (mode === '复核异常' && checks > 1)) throw new Error('SECRET');
+        if (mode === '拒绝' || (mode === '权限撤销' && checks > 1)) return undefined;
+        return mode === '版本变化' && checks > 1 ? 'v2' : 'v1';
+      },
+      ids: { saveId: async () => {}, readId: async () => mode === '已有会话' ? { backend: 'fake', sessionId: 'existing', agent: 'research', cwd: root, createdAt: Date.now() } : null },
+      persist: {
+        save: async data => {
+          persistedError = data.jobs[0]?.error;
+          notifiedError = data.pendingNotifications[0]?.error;
+        },
+        load: () => ({ jobs: [{
+          conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'research', cwd: root,
+          state: 'running', background: true, description: 'test', prompt: 'go', startedAt: Date.now(),
+          skills: mode === '缺失' ? ['private-test', 'ghost'] : ['private-test', '/private-test'],
+        }], pendingNotifications: [] }),
+      },
+      resolveResumeCtx: () => mode === '缺上下文' ? null : context,
+    });
+    await until(() => !!s.calls.length || s.jobs.list()[0]?.state === 'error');
+    if (mode === '成功' || mode === '已有会话') {
+      expect(s.calls).toHaveLength(1);
+      const call = s.calls[0]!;
+      if (mode === '成功') {
+        expect(call.o.prompt.match(/CURRENT_BODY/g)).toHaveLength(1);
+        expect(checks).toBe(2);
+      } else {
+        expect(call.o.sessionId).toBe('existing');
+        expect(call.o.prompt).not.toContain('CURRENT_BODY');
+        expect(checks).toBe(0);
+      }
+      call.finish('ok');
+      await until(() => s.finished.length === 1);
+    } else {
+      expect(s.calls).toHaveLength(0);
+      const error = s.jobs.list()[0]!.error;
+      expect(error).toContain('技能');
+      expect(error).not.toMatch(/SECRET|private-test|ghost|CURRENT_BODY/);
+      if (checks < 2 || mode === '缺失') {
+        expect(persistedError).toBe(error);
+        expect(notifiedError).toBe(error);
+      }
+    }
+  });
+
   it('skills：未知名字、缺 MCP server、类型不对都直接报错，不启动委派', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-skills-'));
     try {
-      const skill = path.join(root, 'skills', 'needs-mcp', 'SKILL.md');
+      const legacy = path.join(root, 'skills', 'needs-mcp', 'SKILL.md');
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.writeFileSync(legacy, 'OLD_CONFIG');
+      const skill = path.join(root, '.agents', 'skills', 'needs-mcp', 'SKILL.md');
       fs.mkdirSync(path.dirname(skill), { recursive: true });
       fs.writeFileSync(skill, 'call mcp__tracker__create', 'utf8');
       const skillCtx = makeCtx({
@@ -636,6 +723,7 @@ describe('DelegateJobs', () => {
       expect(text(await run(['needs-mcp'], agyCtx))).toContain('does not have: tracker.');
       expect((await run(['needs-mcp'])).isError).toBeUndefined();
       await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.prompt).not.toContain('OLD_CONFIG');
       expect(s.calls[0]!.o.mcpServers).toEqual([{ name: 'tracker', type: 'stdio', command: 'tracker-mcp', args: [], env: {} }]);
       s.calls[0]!.finish('ok');
       await until(() => s.finished.length === 1);

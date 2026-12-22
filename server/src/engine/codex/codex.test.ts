@@ -33,7 +33,7 @@ function make(isNew = true, nativeId = 'thread-test', opts?: { model?: string; b
     sessionId: nativeId === 'thread-test' ? 'codex-test' : 'branch-test', cwd, config: cfg, isNew,
     advisor: new CompactAdvisor({ limits: () => null }), decisionStore: new DecisionStore(cwd),
     evolve: { monitor } as never,
-    flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off' } }),
+    flagSettings: () => ({ skillOverrides: { 'test-visible': 'on', 'test-hidden': 'off', 'native-only': 'on' } }),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', COSYEE_API_URL: 'http://127.0.0.1:12345' }),
     hooks: {
       onPrompts(items) { if (items.length) signals.emit('prompt', items[0]); },
@@ -131,8 +131,9 @@ it('按 cc 格式落盘，按原生线程续接且不重复导入历史', async 
 });
 
 it('只运行委派子代理，initInfo 与主会话初始化事件列出相同工具和可见技能', async () => {
-  for (const name of ['test-visible', 'test-hidden']) {
-    const dir = path.join(cwd, '.claude', 'skills', name);
+  for (const name of ['test-visible', 'test-hidden', 'native-only']) {
+    const root = name === 'native-only' ? '.claude' : '.agents';
+    const dir = path.join(cwd, root, 'skills', name);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'SKILL.md'), 'test');
   }
@@ -145,6 +146,7 @@ it('只运行委派子代理，initInfo 与主会话初始化事件列出相同�
   expect(info.tools).not.toContain('apply_patch');
   expect(info.skills).toContain('test-visible');
   expect(info.skills).not.toContain('test-hidden');
+  expect(info.skills).not.toContain('native-only');
   engine.send('hello', config);
   await idle();
   expect(events.find(e => e.subtype === 'init')).toMatchObject(info);

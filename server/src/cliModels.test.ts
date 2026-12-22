@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CliModelsDisk, CliModelsProvider, parseCliModels, type FetchedModels } from './cliModels.js';
+import { ChildProcess } from 'node:child_process';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, parseCliModels, type FetchedModels } from './cliModels.js';
 
 const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
 
@@ -17,6 +18,39 @@ function initResponse(): Record<string, unknown> {
   }
   throw new Error('fixture 里没有 initialize 响应');
 }
+
+it('模型枚举在 close 才离开登记，服务停服后拒绝新查询', async () => {
+  const probes = new CliModelProbes();
+  const first = new ChildProcess(), second = new ChildProcess();
+  const cancel = vi.fn(), finished = vi.fn(), ended = vi.fn();
+  probes.track(first, finished);
+  probes.track(second, cancel);
+  first.emit('close', 0);
+  const wait = probes.stop();
+  void wait.then(ended);
+  expect(probes.stop()).toBe(wait);
+  expect(finished).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledTimes(1);
+  second.emit('exit', 0);
+  await expect(fetchCliModels(null, probes)).resolves.toBeNull();
+  expect(ended).not.toHaveBeenCalled();
+  second.emit('close', 0);
+  await wait;
+  expect(ended).toHaveBeenCalledTimes(1);
+});
+
+it('停服丢弃迟到的枚举结果，不清盘也不再调用 fetcher', async () => {
+  const disk = new CliModelsDisk(null);
+  const write = vi.spyOn(disk, 'set');
+  const fetcher = vi.fn(async () => ({ models: [{ value: 'm', displayName: 'M' }], cli: null }));
+  const provider = new CliModelsProvider({ id: 'test', disk, fetcher });
+  const late = provider.get();
+  provider.stop();
+  await expect(late).resolves.toBeNull();
+  await expect(provider.get(true)).resolves.toBeNull();
+  expect(write).not.toHaveBeenCalled();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
 
 describe('parseCliModels', () => {
   it('fixture：去掉 default，别名在前，全名保留，只留模型字段', () => {

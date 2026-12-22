@@ -2,7 +2,8 @@
 // （不调用模型、不耗额度、约 1 秒）。initialize 的响应里还有 account（含邮箱）等个人信息，这里只留模型字段。
 // 按账号缓存并落盘（cli-models.json）；CLI 版本变了、账号重新登录 / 改 API 配置时作废。
 import { proxyPending, waitProxyReady, assertProxyReady } from './proxy/runtime.js';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { formatSpawnCmd, recordChild } from './childRegistry.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -65,9 +66,33 @@ export interface FetchedModels {
   cli: string | null;
 }
 
+/** 仅跟踪本服务发起的模型枚举。拿到模型表时子进程和管道可能仍在退出。 */
+export class CliModelProbes {
+  private readonly active = new Map<ChildProcess, () => void>();
+  private closing?: Promise<void>;
+
+  get stopped() { return !!this.closing; }
+
+  track(proc: ChildProcess, finish: () => void) {
+    this.active.set(proc, finish);
+    proc.once('close', () => this.active.delete(proc));
+  }
+
+  stop(): Promise<void> {
+    if (this.closing) return this.closing;
+    const entries = [...this.active];
+    this.closing = Promise.all(entries.map(([proc]) =>
+      new Promise<void>(resolve => { proc.once('close', () => resolve()); }),
+    )).then(() => {});
+    for (const [, finish] of entries) finish();
+    return this.closing;
+  }
+}
+
 /** dir：账号的配置目录（null = 默认账号） */
-export async function fetchCliModels(dir?: string | null): Promise<FetchedModels | null> {
+export async function fetchCliModels(dir?: string | null, probes?: CliModelProbes): Promise<FetchedModels | null> {
   if (proxyPending()) await waitProxyReady();
+  if (probes?.stopped) return null;
   return new Promise((resolve) => {
     const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence'];
     // claudeEnv 要先于 apiFlagEnv：Kiro 账号在这里完成端口同步
@@ -88,13 +113,15 @@ export async function fetchCliModels(dir?: string | null): Promise<FetchedModels
     }
     const spec = spawnSpec(resolveClaude(), args);
     let done = false;
+    let closed = false;
+    let reap: NodeJS.Timeout | undefined;
     const finish = (v: FetchedModels | null) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       removePrivateSettings(settingsFile);
       try { proc.stdin?.end(); } catch { /* ignore */ }
-      setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } }, 2000).unref();
+      if (!closed) reap = setTimeout(() => { try { proc.kill(); } catch { /* ignore */ } }, 2000).unref();
       resolve(v);
     };
     let proc: ReturnType<typeof spawn>;
@@ -112,8 +139,10 @@ export async function fetchCliModels(dir?: string | null): Promise<FetchedModels
       resolve(null);
       return;
     }
+    if (proc.pid) recordChild(proc.pid, 'cli-models', formatSpawnCmd(spec.command, spec.args));
     watchProxyChild(proc);
     const timer = setTimeout(() => finish(null), TIMEOUT);
+    probes?.track(proc, () => finish(null));
     const splitter = new LineSplitter();
     proc.stdout!.on('data', (d: Buffer) => {
       for (const line of splitter.push(d)) {
@@ -128,7 +157,7 @@ export async function fetchCliModels(dir?: string | null): Promise<FetchedModels
     });
     proc.stdin!.on('error', () => { /* 进程已退出 */ });
     proc.on('error', () => finish(null));
-    proc.on('close', () => finish(null));
+    proc.once('close', () => { closed = true; clearTimeout(reap); finish(null); });
     proc.stdin!.write(JSON.stringify({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }) + '\n');
   });
 }
@@ -193,6 +222,7 @@ export interface CliModelsProviderOpts {
 }
 
 export class CliModelsProvider {
+  private stopped = false;
   private cached: { at: number; ttl: number; value: CliModelList | null } | null = null;
   private pending: Promise<CliModelList | null> | null = null;
   /** reset 时递增：旧账号还在路上的结果直接丢弃 */
@@ -219,7 +249,15 @@ export class CliModelsProvider {
     this.o.disk?.set(this.o.id, null);
   }
 
+  /** 停服时丢弃迟到的结果，保留上一次可用的磁盘缓存。 */
+  stop(): void {
+    this.stopped = true;
+    this.gen++;
+    this.pending = null;
+  }
+
   async get(refresh = false): Promise<CliModelList | null> {
+    if (this.stopped) return null;
     const c = this.cached;
     if (this.revalidate && c) {
       this.revalidate = false;

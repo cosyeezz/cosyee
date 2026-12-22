@@ -1700,30 +1700,58 @@ export class Sessions {
    * 未被对话消息带出的附属行（attachment、last-prompt 等）一并丢掉，新文件的内容正好等于界面上看到的分支点之前。
    * 返回新会话 id；新会话还会追加一个「分支 · 原标题」的标题，便于在侧栏区分。
    */
-  async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
+  async fork(id: string, cwd: string, targetId?: string, branchId?: string): Promise<{ sessionId: string }> {
     if (targetId !== undefined && !isSessionUuid(targetId)) throw new HttpError(400, '消息 id 不合法');
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     const scan = await this.scan(id, cwd);
 
-    const newId = randomUUID();
+    const newId = branchId ?? randomUUID();
+    if (!isSessionUuid(newId) || newId === id) throw new HttpError(409, '分支会话编号无效');
     const outFile = path.join(loc.dir, `${newId}.jsonl`);
     const tmpFile = `${outFile}.tmp`;
+    if (branchId && (fs.existsSync(outFile) || fs.existsSync(tmpFile))) throw new HttpError(409, '分支会话已存在');
     const srcTag = `"sessionId":"${id}"`;
     const newTag = `"sessionId":"${newId}"`;
 
-    const out = fs.createWriteStream(tmpFile, { encoding: 'utf8' });
-    const write = (s: string): Promise<void> =>
-      new Promise((resolve, reject) => {
-        out.write(s, (e) => (e ? reject(e) : resolve()));
+    // rename 会覆盖预检后才出现的目标。创建和发布都必须独占，回收时也不能只认路径。
+    const create = async (file: string, flags: 'wx+' | 'wx') => {
+      const handle = await fs.promises.open(file, flags).catch(err => {
+        if (err.code === 'EEXIST') throw new HttpError(409, '分支会话已存在');
+        throw err;
       });
+      const original = await handle.stat({ bigint: true }).catch(async err => {
+        await handle.close();
+        throw err;
+      });
+      const track = (name: string) => {
+        let released = false;
+        const owned = () => {
+          const st = fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
+          return st?.isFile() && original.ino !== 0n && st.dev === original.dev && st.ino === original.ino &&
+            st.birthtimeNs === original.birthtimeNs;
+        };
+        const remove = () => {
+          if (released || !owned()) return;
+          fs.unlinkSync(name);
+          released = true;
+        };
+        return { owned, remove };
+      };
+      return { handle, track, ...track(file) };
+    };
+    const tmp = await create(tmpFile, 'wx+');
+    const write = (s: string) => tmp.handle.writeFile(s, 'utf8');
+    let dest: ReturnType<typeof tmp.track> | undefined;
+    let source: fs.ReadStream | undefined;
 
     let found = false;
     let kept = 0;
     /** 还没遇到下一条对话消息的附属行：遇到对话消息就跟着写出，到截断点或文件末尾则一起丢掉 */
     let pending: string[] = [];
-    const rl = readline.createInterface({ input: fs.createReadStream(loc.file, { encoding: 'utf8' }), crlfDelay: Infinity });
     try {
+      source = fs.createReadStream(loc.file, { encoding: 'utf8' });
+      const rl = readline.createInterface({ input: source, crlfDelay: Infinity });
       for await (const line of rl) {
         if (!line) continue;
         if (targetId !== undefined && line.includes(targetId)) {
@@ -1749,26 +1777,57 @@ export class Sessions {
           pending.push(line);
         }
       }
-    } finally {
-      rl.close();
-    }
+      source.destroy();
+      if (targetId !== undefined && !found) throw new HttpError(404, '在会话记录里找不到这条消息');
+      if (kept === 0) {
+        throw new HttpError(400, targetId !== undefined ? '这已经是第一条消息，它之前没有可分支的内容' : '会话里还没有可分支的内容');
+      }
 
-    const fail = async (err: HttpError): Promise<never> => {
-      out.destroy();
-      await fs.promises.rm(tmpFile, { force: true });
+      const forkName = forkTitle(scan ? pickTitle(scan, id) : id);
+      await write(JSON.stringify({ type: 'custom-title', customTitle: forkName, sessionId: newId }) + '\n' +
+        JSON.stringify({ type: 'agent-name', agentName: forkName, sessionId: newId }) + '\n');
+
+      // 只发布本次完成的普通临时文件；同卷硬链接让目标首次可见时就包含完整标题。
+      if (!tmp.owned()) throw new HttpError(409, '分支会话文件已变更');
+      try {
+        await fs.promises.link(tmpFile, outFile);
+        dest = tmp.track(outFile);
+        if (!dest.owned() || !tmp.owned()) throw new HttpError(409, '分支会话文件已变更');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') throw new HttpError(409, '分支会话已存在');
+        if (dest || !code || !['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EACCES'].includes(code)) throw err;
+
+        // 无硬链接能力时才复制。先读首块再独占创建，缩短目标可见但尚未写完的窗口。
+        const buffer = Buffer.allocUnsafe(256 * 1024);
+        let { bytesRead } = await tmp.handle.read(buffer, 0, buffer.length, 0);
+        if (!bytesRead || !tmp.owned()) throw new HttpError(409, '分支会话文件已变更');
+        const copy = await create(outFile, 'wx');
+        dest = copy;
+        try {
+          let offset = 0;
+          while (bytesRead) {
+            await copy.handle.writeFile(buffer.subarray(0, bytesRead));
+            offset += bytesRead;
+            ({ bytesRead } = await tmp.handle.read(buffer, 0, buffer.length, offset));
+          }
+        } finally {
+          await copy.handle.close();
+        }
+      }
+      await tmp.handle.close();
+      tmp.remove();
+      if (!dest.owned()) throw new HttpError(409, '分支会话文件已变更');
+      this.titles.seed(newId, cwd, '', 'generated', forkName);
+      return { sessionId: newId };
+    } catch (err) {
+      source?.destroy();
+      await tmp.handle.close().catch(() => {});
+      for (const file of [dest, tmp]) {
+        try { file?.remove(); } catch { /* 清理失败不掩盖原错误 */ }
+      }
       throw err;
-    };
-    if (targetId !== undefined && !found) return fail(new HttpError(404, '在会话记录里找不到这条消息'));
-    if (kept === 0) {
-      return fail(new HttpError(400, targetId !== undefined ? '这已经是第一条消息，它之前没有可分支的内容' : '会话里还没有可分支的内容'));
     }
-
-    await new Promise<void>((resolve, reject) => out.end((e?: Error | null) => (e ? reject(e) : resolve())));
-    await fs.promises.rename(tmpFile, outFile);
-    const forkName = forkTitle(scan ? pickTitle(scan, id) : id);
-    await this.appendTitle(newId, cwd, forkName);
-    this.titles.seed(newId, cwd, '', 'generated', forkName);
-    return { sessionId: newId };
   }
 
   // ───────────── 改名（进程不在线时） ─────────────

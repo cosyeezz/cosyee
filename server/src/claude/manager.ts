@@ -1,4 +1,10 @@
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
+import { isV2, type DualApplication } from '../engine/host/application.js';
+import { isDeepStrictEqual } from 'node:util';
+import { ApplicationPriority } from '../engine/host/applicationPriority.js';
+import { configuredSources, localHome } from '../capabilities/local.js';
+import type { CapabilityService } from '../capabilities/service.js';
+import type { SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
 import { handoffPrefKey, isUnfinishedDelegate, type HandoffProgress } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
@@ -8,8 +14,6 @@ import type { VisibleSkills } from '../evolve/triggerEval.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { configuredSources, localHome } from '../capabilities/local.js';
-import type { CapabilityService } from '../capabilities/service.js';
 import {
   AUTO_CONTINUE_TEXT,
   BUILTIN_PRICES,
@@ -63,7 +67,7 @@ import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
 import { captureClaudeGeneration } from '../ledger/collect/claudeSnapshots.js';
-import { skillBase, toContextUsage } from '../context.js';
+import { DESC_MAX, skillBase, toContextUsage } from '../context.js';
 import type { EvolveService } from '../evolve/service.js';
 import { TranscriptToolLoadCache } from '../toolLoad.js';
 import { listAllAgents, listAllAgentsAsync, toSubagentTypeInfo } from '../delegate/agents.js';
@@ -79,7 +83,7 @@ import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
 import { Sessions } from '../sessions.js';
-import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, listSyncedSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
+import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
 import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
@@ -105,6 +109,7 @@ import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { agyCaps, AgyEngine, createAgyEngine } from '../engine/agy/index.js';
 import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
+import { presentHostTools, presentSessionPolicy } from '../engine/tools/presentation.js';
 import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
 import { resolveCodexInfo } from '../delegate/codex.js';
 import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
@@ -190,6 +195,8 @@ function normalizePiModels(models: readonly EngineModelInfo[]): EngineModelInfo[
 
 /** 一个 WebSocket 连接的抽象，便于测试。 */
 export interface Client {
+  /** Set by the authenticated local WS upgrade only, never deserialized from a message. */
+  trustedUserInput?: boolean;
   send(msg: ServerMsg): void;
   /** 可选：广播 / 多端推送时直接发已序列化好的 JSON 字符串，避免每个客户端重复 JSON.stringify */
   sendRaw?(raw: string): void;
@@ -221,6 +228,9 @@ type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 type ScheduledAccount = { accountId: string; bound: string | null; generation?: number };
 
 export interface ManagerOptions {
+  /** Always installed by startServer. Standalone Manager fixtures may omit the host. */
+  dual?: DualApplication;
+  piV2?: boolean;
   capabilities?: CapabilityService;
   claudeGeneration?: (accountId: string) => number | undefined;
   useAccount?: (key: AccountKey) => AccountUseLease | null;
@@ -388,6 +398,7 @@ interface ActiveHandoff {
   pending?: HandoffChoice;
   wake?: () => void;
   writer?: MainEngine;
+  writerMessageId?: string;
   writerEnded?: boolean;
   sending?: boolean;
   msgId?: string;
@@ -592,6 +603,8 @@ const UNUSABLE_CLOUD_SKILL_NAMES = [...UNUSABLE_CLOUD_SKILLS].map((n) => `${CLOU
 /** CLI 自带、在本应用一定用不了的 skill 裸名（claude-approvals 需要 GitHub 团队/企业版的 Approvals App）：磁盘没有同名自建 skill 时一律强制 off + 隐藏 */
 const UNUSABLE_BUNDLED_SKILLS = new Set(['claude-approvals']);
 /** skill 映射的稳定签名（键排序后序列化），用于判断是否需要补发 */
+const legacySkillMode = (v: SkillPolicyView): SkillMode =>
+  v.mode === 'resident' ? 'on' : v.mode === 'disabled' ? 'off' : 'user-invocable-only';
 const skillModesSig = (map: Record<string, SkillMode>): string =>
   JSON.stringify(Object.keys(map).sort().map((k) => [k, map[k]]));
 const MCP_PENDING_RETRY_MS = 3000;
@@ -933,11 +946,13 @@ export class Manager {
   private flushing = new Set<string>();
   /** 正在执行重试发送的会话 id，避免轮询与手动重试并发重复触发 */
   private retrying = new Set<string>();
+  private retryPoll?: Promise<void>;
+  private shutdownEpoch = 0;
+  private readonly foreground = new ApplicationPriority();
   /** 本会话的 rate_limit 已写进 delegateQuota（下一轮成功时解除） */
   private quotaNoted = new Set<string>();
   private retryPollRegistered = false;
   private unsubStops: (() => void) | null = null;
-  private resumeTimers = new Set<NodeJS.Timeout>();
   private readonly useAccount: ManagerOptions['useAccount'];
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
   /** 主会话消息队列持久化存储 */
@@ -953,7 +968,12 @@ export class Manager {
   private readonly hostCompact = this.compression.due;
   private readonly modelLists = new Map<string, EngineModelInfo[]>();
   private readonly engines?: SessionEngines;
-  private readonly capabilities?: CapabilityService;
+  private readonly dual?: DualApplication;
+  private readonly piV2: boolean;
+  readonly capabilities?: CapabilityService;
+  private readonly purging = new Set<string>();
+  private readonly activePurges = new Set<Promise<void>>();
+  private readonly sessionWork = new Map<string, number>();
   /** 主会话待回应请求与待送达提示持久化存储 */
   private readonly promptStore?: PromptStore;
   /** 主会话纪要持久化存储 */
@@ -992,7 +1012,7 @@ export class Manager {
   /** 当前进行中的全局主会话排空任务 */
   private activeDrain: { promise: Promise<DrainSessionsResult>; cancel: () => void } | null = null;
   /** 正在等待 recoverInterrupted 错峰续接的会话 id */
-  private pendingResume = new Set<string>();
+  private readonly pendingResume = new Map<string, NodeJS.Timeout>();
   /** 正在执行合并续接发送的会话 id（避免 sendToRunner 重复投递恢复队列） */
   private resumingSession = new Set<string>();
   /** 正在投递重启恢复队列的会话 id（防并发重入） */
@@ -1148,6 +1168,9 @@ export class Manager {
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
     this.engines = opts.engines;
+    this.dual = opts.dual;
+    this.piV2 = opts.piV2 === true;
+    if (this.piV2 && !this.dual) throw new Error("Pi V2 缺少宿主");
     this.capabilities = opts.capabilities;
     this.engineAccount = opts.engineAccount;
     this.engineLoggedIn = opts.engineLoggedIn;
@@ -1215,6 +1238,7 @@ export class Manager {
     for (const active of this.activeHandoffs.values()) active.wake?.();
     if (this.stops) this.startRetryPoller();
     this.recoverInterrupted();
+    this.recoverIdleRestartQueues();
     this.reconcileGhostSessions();
   }
 
@@ -1501,6 +1525,7 @@ export class Manager {
 
   /** 关闭指定会话当前存活的 Runner 并等待旧进程真正退出（超时则同步强杀） */
   async awaitRunnerExit(id: string, timeoutMs = 5000): Promise<void> {
+    if (this.dualFor(id) && this.replacingRunner.has(id)) throw new HttpError(409, '会话正在更换进程，请等待退出');
     const r = this.runners.get(id);
     if (!r) return;
     r.shutdown(Math.min(2000, timeoutMs));
@@ -1510,6 +1535,7 @@ export class Manager {
     }
     if (this.runners.get(id) === r) {
       if (!r.exited) r.killSync();
+      if (isV2(r) && !r.exited) throw new HttpError(409, '会话尚未退出，已保留原账号占用');
       this.runners.delete(id);
     }
   }
@@ -1683,10 +1709,15 @@ export class Manager {
         const items = this.queueStore.read(sid);
         const restartHeld = items.filter((m) => m.state === 'held' && m.heldReason === 'restart');
         if (restartHeld.length === 0) continue;
+        if (this.holdForActiveCompact(sid, restartHeld)) continue;
         const r = this.runners.get(sid);
         r?.clearHeldForRestart();
         if (r && r.alive && r.status !== 'idle') {
           const config = this.configs?.get(sid) ?? r.config ?? { model: 'sonnet', effort: 'medium' };
+          if (isV2(r)) {
+            this.flushPersistedQueueBeforeSend(sid, r.cwd, config, false, new Set(restartHeld.map(m => m.id)));
+            continue;
+          }
           this.queueStore.removeMany(sid, new Set(restartHeld.map((m) => m.id)));
           this.emitQueue(sid);
           let idx = 0;
@@ -1988,13 +2019,16 @@ export class Manager {
           abortSessionSecretWaiters(msg.sessionId);
           this.runners.get(msg.sessionId)?.interrupt();
           break;
-        case 'config':
+        case 'config': {
           this.requireId(msg.sessionId);
           if (this.isQuotaCompactActive(msg.sessionId)) throw new Error('会话正在压缩并切回原账号');
           this.validateSessionConfig(msg.sessionId, msg.config, true);
           this.configs?.set(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
-          this.runners.get(msg.sessionId)?.setConfig(msg.config);
+          const current = this.runners.get(msg.sessionId);
+          current?.setConfig(msg.config);
+          if (current?.engine === 'claude' && isV2(current)) this.dual?.refreshToolPermissions(current);
           break;
+        }
         case 'queue.cancel':
           this.requireId(msg.sessionId);
           this.requireMsgId(msg.id);
@@ -2335,10 +2369,20 @@ export class Manager {
     this.safeSend(client, { t: 'vault_cards', sessionId: id, cards: this.vaultCards?.list(id) ?? [] });
     const st = this.settingsCache.get(id);
     if (st) this.safeSend(client, { t: 'settings', sessionId: id, applied: st });
+    this.restoreIdleSkillContext(id);
     const ctx = this.contextCache.get(id);
     if (ctx) this.safeSend(client, { t: 'context', sessionId: id, usage: ctx });
 
-    // 无需重启续接的会话若有持久化残留排队消息，在有人订阅且空闲时自动投递
+    // V2 subscriptions are observational. Only an explicit send or recovery
+    // may start a CLI or move a saved message into the delivery journal.
+    const dual = this.dualFor(id);
+    if (dual) {
+      if (dual.queue.blocked(id)) {
+        this.safeSend(client, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
+      }
+      return;
+    }
+    // 其他引擎保留原有的订阅后恢复行为。
     if (
       !this.shuttingDown &&
       !this.isHolding(id) &&
@@ -2427,7 +2471,8 @@ export class Manager {
     const runner = this.runners.get(sessionId);
     if (runner?.queueItems().some((item) => item.id === msgId)) {
       if ((await runner.cancelQueued(msgId)).ok) return;
-    } else if (this.queueStore?.read(sessionId).some((item) => item.id === msgId && item.state !== 'started')) {
+    } else if (!this.dualFor(sessionId)?.queue.owns(sessionId, msgId) &&
+        this.queueStore?.read(sessionId).some((item) => item.id === msgId && item.state !== 'started')) {
       this.queueStore.remove(sessionId, msgId);
       this.emitQueue(sessionId);
       return;
@@ -2752,7 +2797,8 @@ export class Manager {
         if (res.ok) return 'cancelled_queued';
       } catch { /* ignore */ }
     }
-    const persisted = this.queueStore?.read(sessionId).find((m) => m.id === msgId && m.state !== 'started');
+    const persisted = !this.dualFor(sessionId)?.queue.owns(sessionId, msgId) &&
+      this.queueStore?.read(sessionId).find((m) => m.id === msgId && m.state !== 'started');
     if (persisted) {
       this.queueStore?.remove(sessionId, msgId);
       this.emitQueue(sessionId);
@@ -2790,6 +2836,7 @@ export class Manager {
 
   private send(client: Client, msg: Extract<ClientMsg, { t: 'send' }>): void {
     this.requireId(msg.sessionId);
+    this.checkNotPurging(msg.sessionId);
     if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
     if (typeof msg.text !== 'string' || msg.text.trim() === '') throw new Error('消息不能为空');
     this.validateSessionConfig(msg.sessionId, msg.config, !!msg.isNew, msg.account);
@@ -2811,7 +2858,26 @@ export class Manager {
       if (clean.length > 0) this.replies?.record(id, msg.id, clean);
     }
     const peerChanged = msg.peer ? this.peers?.set(id, msg.peer) : false;
-    this.sendInternal(id, cwd, msg.text, config, { isNew: !!msg.isNew, msgId: msg.id, mode: msg.mode });
+    if (this.dualFor(id)) this.foreground.begin(id);
+    const messageId = msg.id ?? (client.trustedUserInput && this.capabilities ? randomUUID() : undefined);
+    try {
+      if (messageId && this.capabilities) {
+        if (!client.trustedUserInput || msg.peer || msg.replyTo?.length || !/[@/]/.test(msg.text)) {
+          // An id supplied by a peer or a non-local transport never proves user intent.
+          this.capabilities.ingress.revoke(id,messageId);
+        } else if (this.engineIdOf(id) === 'pi' || this.dualFor(id)) {
+          this.capabilities.accept(id,messageId,msg.text,{
+            session:id, engine:this.engineIdOf(id), account:this.sessionAccount(id)?.id ?? DEFAULT_ID,
+            project:path.resolve(cwd), environment:'local',
+          });
+        }
+      }
+      this.sendInternal(id, cwd, msg.text, config, { isNew: !!msg.isNew, msgId: messageId, mode: msg.mode });
+    } catch (e) {
+      if (messageId) this.capabilities?.ingress.revoke(id,messageId);
+      this.foreground.end(id);
+      throw e;
+    }
     if (peerChanged) this.changed(cwd);
     this.dots.viewed(id);
   }
@@ -2866,6 +2932,7 @@ export class Manager {
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean; afterQuotaCompact?: boolean; handoff?: ActiveHandoff } = {},
   ): void {
+    this.checkNotPurging(id);
     this.engineIdOf(id);
     const quota = this.isQuotaCompactActive(id);
     const handoff = !opts.origin && !opts.handoff && this.activeHandoffs.get(id);
@@ -3014,21 +3081,26 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; preserveBinding?: boolean; handoff?: ActiveHandoff } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; preserveBinding?: boolean; handoff?: ActiveHandoff; legacy?: QueuedMessage } = {},
   ): void {
+    const epoch = this.shutdownEpoch;
+    if (this.shuttingDown && this.dualFor(id)) return;
+    this.checkNotPurging(id);
     if (opts.handoff && this.activeHandoffs.get(id) !== opts.handoff) return;
     this.requireSessionBinding(id);
     if (!opts.handoff && this.isQuotaCompactActive(id) && opts.origin !== 'compact-presend') {
+      if (opts.legacy) return;
       this.sendInternal(id, cwd, text, config, opts);
       return;
     }
     if (proxyPending()) {
+      const done = this.trackSessionWork(id);
       void waitProxyReady().then(() => {
-        if (!this.shuttingDown) this.sendToRunner(id, cwd, text, config, opts);
+        if (!this.shuttingDown && this.shutdownEpoch === epoch) this.sendToRunner(id, cwd, text, config, opts);
       }).catch(e => {
         if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
         else this.emit(id, { t: 'error', message: String(e) });
-      });
+      }).finally(done);
       return;
     }
     // 账号变了而配置还是上一个账号的：模型在新账号可能不存在，先对齐再发（覆盖续跑 / 重试 / 计划交接等所有路径）
@@ -3045,7 +3117,7 @@ export class Manager {
     }
     // 若冷会话还有重启残留的未投递队列（且非合并续接/压缩内部消息），先按原顺序发旧消息，再发当前新消息
     if (
-      !opts.origin && !opts.afterQuotaCompact && !opts.handoff &&
+      !opts.origin && !opts.afterQuotaCompact && !opts.handoff && !opts.legacy &&
       !this.isHolding(id) &&
       !this.resumingSession.has(id) &&
       !this.deliveringQueue.has(id) &&
@@ -3062,7 +3134,9 @@ export class Manager {
     const pendingReplace = this.replacingRunner.get(id);
     if (pendingReplace) {
       // 替换者会先清除自己的占位。回调按登记顺序重试，不能让重试等待它自己。
-      void pendingReplace.then(() => this.sendToRunner(id, cwd, text, config, opts)).catch(e => {
+      void pendingReplace.then(() => {
+        if (!this.shuttingDown && this.shutdownEpoch === epoch) this.sendToRunner(id, cwd, text, config, opts);
+      }).catch(e => {
         if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
         else this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
       });
@@ -3070,6 +3144,19 @@ export class Manager {
     }
 
     const deliver = () => {
+      if (this.shuttingDown || this.shutdownEpoch !== epoch) return;
+      const dual = this.dualFor(id);
+      if (opts.legacy) {
+        // A proxy or old-process barrier may have let the user withdraw the
+        // message, replace its text or put this session back on hold.
+        if (!dual || !this.queueStore || this.isHolding(id) || this.isDraining(id) ||
+            this.isQuotaCompactActive(id) || this.activeHandoffs.has(id) ||
+            !dual.queue.canTransfer(id, this.queueStore, opts.legacy)) return;
+        if (this.holdForActiveCompact(id, [opts.legacy])) return;
+      } else if (dual && opts.msgId && dual.queue.owns(id, opts.msgId)) {
+        this.emitQueue(id);
+        return;
+      }
       if (opts.handoff) {
         const active = opts.handoff;
         if (this.activeHandoffs.get(id) !== active) return;
@@ -3085,10 +3172,19 @@ export class Manager {
       const r = existing ?? this.createEngine(id, cwd, !!opts.isNew || this.drafts.has(id), config, false);
       if (!existing) this.runners.set(id, r);
       try {
-        if (opts.handoff) opts.handoff.writer = r;
-        if (opts.origin || opts.source) r.send(text, config, opts.msgId, opts.mode, opts.origin, opts.source);
-        else r.send(text, config, opts.msgId, opts.mode);
+        if (opts.legacy) dual!.queue.transferring(id, opts.legacy.id, r);
+        let messageId = opts.msgId;
+        if (opts.handoff) {
+          opts.handoff.writer = r;
+          if (isV2(r)) opts.handoff.writerMessageId = messageId ??= randomUUID();
+        }
+        if (opts.origin || opts.source) r.send(text, config, messageId, opts.mode, opts.origin, opts.source);
+        else if (this.capabilities && isV2(r)) {
+          this.capabilities.ingress.send(id, messageId, r.status === 'running' || !!opts.legacy,
+            () => r.send(text, config, messageId, opts.mode));
+        } else r.send(text, config, messageId, opts.mode);
       } catch (e) {
+        if (opts.legacy) dual!.queue.release(id, r, opts.legacy.id);
         if (!existing) this.failedStart(r);
         throw e;
       }
@@ -3137,6 +3233,7 @@ export class Manager {
           }
           if (!old.exited) old.killSync();
           try {
+            if (isV2(old) && !old.exited) throw new Error('旧会话仍在关闭，未发送');
             if (proxyPending()) await waitProxyReady();
             deliver();
           } catch (e) {
@@ -3184,10 +3281,13 @@ export class Manager {
       // 交接暂存沿用 restart 落盘，只在原会话的队列快照中区分。
       out.push(item.held === 'restart' && handoffHeld?.has(item.id) ? { ...item, held: 'handoff' } : item);
     };
+    const dual = this.dualFor(id);
+    const base = runnerItems ?? this.runners.get(id)?.queueItems?.() ?? dual?.queue.pending(id) ?? [];
     if (this.queueStore) {
-      for (const item of toQueueItems(this.queueStore.read(id))) push(item);
+      const entries = this.queueStore.read(id);
+      const legacy = dual ? dual.queue.unclaimed(id, this.queueStore, entries) : entries;
+      for (const item of toQueueItems(legacy)) push(item);
     }
-    const base = runnerItems ?? (this.runners.get(id)?.queueItems?.() ?? []);
     for (const item of base) push(item);
     for (const item of this.heldQueueItems(id)) push(item);
     return out;
@@ -3199,6 +3299,8 @@ export class Manager {
 
   /** 撤回一条排队消息：先查宿主暂存的压缩等待项，再查 CLI 队列，最后查磁盘持久化队列（如 restart held / 重启未投递项）；text 是原文，前端填回输入框 */
   private async queueCancel(client: Client, sessionId: string, id: string): Promise<void> {
+    // Withdraw the unconsumed grant before awaiting any driver. Cancellation itself remains best-effort.
+    this.capabilities?.ingress.revoke(sessionId,id);
     const compactPrompt = this.compactPrompts.get(sessionId);
     if (compactPrompt) {
       const idx = compactPrompt.held.findIndex((h) => h.id === id);
@@ -3243,7 +3345,8 @@ export class Manager {
       return;
     }
     // 未在活跃 CLI 队列中：检查磁盘持久化队列（restart held 或重启后尚未投递的消息）
-    const persisted = this.queueStore?.read(sessionId).find((m) => m.id === id && m.state !== 'started');
+    const persisted = !this.dualFor(sessionId)?.queue.owns(sessionId, id) &&
+      this.queueStore?.read(sessionId).find((m) => m.id === id && m.state !== 'started');
     if (persisted) {
       this.queueStore?.remove(sessionId, id);
       this.emitQueue(sessionId);
@@ -3271,7 +3374,8 @@ export class Manager {
       this.safeSend(client, { t: 'queue', sessionId, compression: this.compression.snapshot(sessionId), items: this.mergedQueueItems(sessionId) });
       return;
     }
-    if (this.queueStore?.read(sessionId).some((m) => m.id === id && m.state === 'held')) {
+    if (!this.dualFor(sessionId)?.queue.owns(sessionId, id) &&
+        this.queueStore?.read(sessionId).some((m) => m.id === id && m.state === 'held')) {
       this.safeSend(client, { t: 'queue', sessionId, compression: this.compression.snapshot(sessionId), items: this.mergedQueueItems(sessionId) });
       return;
     }
@@ -3314,6 +3418,13 @@ export class Manager {
   }
 
   async rewindSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
+    reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
+    const done = this.trackSessionWork(id);
+    try { return await this.rewindBoundSession(id, cwdHint, targetId, config, reply); }
+    finally { done(); }
+  }
+
+  private async rewindBoundSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
     reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
     this.checkRewind(id);
     if (proxyPending()) await waitProxyReady();
@@ -3598,7 +3709,41 @@ export class Manager {
     return entry;
   }
 
-  /** 将暂存的用户消息按原顺序直接投递给 runner（并从 queueStore 移除） */
+  private activeDualCompact(id: string) {
+    if (!this.dualFor(id)) return;
+    return this.compactPrompts.get(id) ?? this.compactFlows.get(id);
+  }
+
+  /** A drain can overlap a compact card or flow. On release keep its arrivals
+   * in that same queue, including the original order, mode and peer source. */
+  private holdForActiveCompact(id: string, arrivals: readonly QueuedMessage[]): boolean {
+    const stage = this.activeDualCompact(id);
+    if (!stage || !this.queueStore) return false;
+    const queue = this.dual!.queue;
+    const ids = new Set(arrivals.map(m => m.id));
+    const saved = this.queueStore.read(id);
+    const held = new Map(stage.held.map(m => [m.id, m]));
+    const order = new Map(saved.map((m, i) => [m.id, i]));
+    const config = this.configs?.get(id) ?? stage.config;
+    let changed = false;
+    for (const item of saved) {
+      if (!ids.has(item.id) || item.state === 'started' || queue.owns(id, item.id)) continue;
+      item.state = 'held';
+      item.heldReason = 'compact';
+      held.set(item.id, { id: item.id, text: item.text, at: item.createdAt, mode: item.mode,
+        cwd: stage.cwd, config, ...(item.source ? { source: item.source } : {}) });
+      changed = true;
+    }
+    if (changed) {
+      this.queueStore.write(id, saved);
+      const next = [...held.values()].sort((a, b) => (order.get(a.id) ?? -1) - (order.get(b.id) ?? -1));
+      stage.held.splice(0, stage.held.length, ...next);
+      this.emitQueue(id);
+    }
+    return true;
+  }
+
+  /** 宿主暂存的消息在 V2 收到交付回执前保留原件。 */
   private deliverHeldMessages(id: string, held: HeldMessage[]): void {
     if (held.length === 0) return;
     const active = this.activeHandoffs.get(id);
@@ -3610,6 +3755,10 @@ export class Manager {
       }
       active.deferred = true;
       this.emitQueue(id);
+      return;
+    }
+    if (this.dualFor(id) && this.queueStore) {
+      this.flushPersistedQueueBeforeSend(id, held[0]!.cwd, held[0]!.config, false, new Set(held.map(h => h.id)));
       return;
     }
     this.queueStore?.removeMany(id, new Set(held.map((h) => h.id)));
@@ -4040,6 +4189,9 @@ export class Manager {
         sessionId: id,
         titleOf: (sid) => this.delegateTitleOf?.(sid) ?? this.sessions?.cachedTitle?.(sid) ?? '',
         isSkillEnabled: (name) => this.skills?.get()[name] !== 'off',
+        ...(this.capabilities && (this.engineIdOf(id) === 'pi' || this.dualFor(id)) ? {
+          authorizeSkill: (name: string, cwd: string) => this.capabilities?.get(id)?.delegateVersion(name,cwd),
+        } : {}),
         evolveEnabled: () => (this.evolve ? this.evolve.enabled : true),
         accountKind: (backend, accId) => this.resolveLedgerAccountKind(backend, accId),
         useAccount: this.useAccount,
@@ -4133,6 +4285,17 @@ export class Manager {
       } catch { /* ignore */ }
     }
     if (!cwd) return null;
+    // pj.cwd may be the child workspace. Recover authorization from the parent
+    // binding only, without creating a driver or inheriting a prior manual grant.
+    if (pj.skills?.length && this.capabilities && !this.capabilities.get(sessionId)
+        && (this.engineIdOf(sessionId) === 'pi' || this.dualFor(sessionId))) {
+      try {
+        await this.capabilitySession(sessionId);
+      } catch {
+        // Existing child threads may resume without another injection. A fresh
+        // launch must pass authorizeSkill below and cannot proceed without it.
+      }
+    }
     // 子会话由 DelegateJobs 用原绑定在实际续接时检查，避免重复读记录。
     if (this.missingClaudeBinding(sessionId)) return null;
     const resolved = this.sessionAccount(sessionId);
@@ -4364,6 +4527,12 @@ export class Manager {
     return this.engines && requireKnownBinding(this.engines.get(id));
   }
 
+  private dualFor(id: string) {
+    if (!this.dual) return;
+    const engine = this.engines?.get(id).engine ?? 'claude';
+    if (engine === 'claude' || engine === 'codex' || (engine === 'pi' && this.piV2)) return this.dual;
+  }
+
   /** 会话绑定的主引擎（SessionEngines 无记录 = claude） */
   engineIdOf(id: string): EngineId {
     return this.knownBinding(id)?.engine ?? 'claude';
@@ -4569,10 +4738,14 @@ export class Manager {
   }
 
   private createEngine(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean): MainEngine {
+    this.checkNotPurging(id);
     const binding = this.knownBinding(id);
     const engine = binding?.engine ?? 'claude';
     if (engine === 'claude') return this.createRunner(id, cwd, isNew, config, probe);
     let runner: MainEngine;
+    if (engine === 'pi' && this.piV2 && !binding?.accountId) {
+      throw new EngineUnavailableError('Pi V2 缺少账号绑定');
+    }
     const account = this.engineAccount?.(engine, binding?.accountId);
     if (!account || (binding?.accountId && binding.accountId !== account.id)) throw new EngineUnavailableError('引擎账号不可用');
     const build = (factory: (init: RunnerInit) => MainEngine) =>
@@ -4611,14 +4784,21 @@ export class Manager {
           apiUrl: this.extraEnv?.().COSYEE_API_URL,
         }));
       } else if (engine === 'codex') {
-        const info = resolveCodexInfo();
-        if (!info || !account.dir) throw new EngineUnavailableError('Codex 不可用');
-        runner = build(init => createCodexEngine(init, {
-          onContext: contextReporter(init),
-          baseDeny: this.denyForSession(id, this.profileOf(id), 'codex'),
-          codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
-          cachedModels: () => this.codexModelCapabilities(account.id),
-        }));
+        if (this.dual) {
+          runner = build(init => this.buildDual(init, engine, account.id, binding?.nativeId, onNativeId));
+        } else {
+          const info = resolveCodexInfo();
+          if (!info || !account.dir) throw new EngineUnavailableError('Codex 不可用');
+          runner = build(init => createCodexEngine(init, {
+            onContext: contextReporter(init),
+            baseDeny: this.denyForSession(id, this.profileOf(id), 'codex'),
+            codexPath: info.execPath, accountDir: account.dir!, nativeId: binding?.nativeId, onNativeId, onUsage,
+            cachedModels: () => this.codexModelCapabilities(account.id),
+          }));
+        }
+      } else if (engine === 'pi' && this.piV2) {
+        if (!account.dir) throw new EngineUnavailableError('Pi 账号目录不可用');
+        runner = build(init => this.buildDual(init, engine, account.id, binding?.nativeId, onNativeId));
       } else {
         const pi = resolvePiInfo();
         if (!pi || !account.dir) throw new EngineUnavailableError('Pi 不可用');
@@ -4727,9 +4907,56 @@ export class Manager {
       ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
       now: this.now,
     });
-    const runner = this.buildRunner(id, cwd, isNew, config, probe, init => new Runner(init), account, ledgerCollector);
+    const runner = this.buildRunner(id, cwd, isNew, config, probe, init => {
+      if (!this.dual) return new Runner(init);
+      return this.buildDual(init, 'claude', accountId, init.isNew ? undefined : id, nativeId => {
+        if (nativeId !== id) throw new Error('Claude 原生会话编号不匹配');
+      });
+    }, account, ledgerCollector);
     if (isCurrentQuota) this.claudeQuota.set(runner, { current: isCurrentQuota, noted: false });
     return this.prepareEngine(id, runner);
+  }
+
+  private buildDual(init: RunnerInit, engine: 'claude' | 'codex' | 'pi', accountId: string,
+    nativeId: string | undefined, onNativeId: (nativeId: string) => void) {
+    const id = init.sessionId;
+    return this.dual!.create({
+      engine, init, accountId, nativeId, onNativeId,
+      deny: () => this.denyForSession(id, this.profileOf(id), engine),
+      onSendFailed: (messageId, error) => {
+        this.foreground.end(id);
+        if (this.shuttingDown) return;
+        const cancelled = error && typeof error === 'object' && 'code' in error && error.code === 'CANCELLED';
+        const uncertain = this.dual!.queue.blocked(id);
+        const reason = uncertain ? '投递结果尚未确认，已保留队列并暂停自动重发' : '引擎未能完成发送，请检查会话状态';
+        const active = this.activeHandoffs.get(id);
+        if (active?.writerMessageId === messageId && active.writer === this.runners.get(id)) {
+          this.failHandoff(id, active, cancelled && !uncertain ? '交接整理已取消' : reason);
+        }
+        if (this.isDraining(id) || (cancelled && !uncertain)) return;
+        if (uncertain || this.stops?.get(id)?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason });
+        this.emit(id, { t: 'error', message: reason });
+        this.emitQueue(id);
+      },
+      onCompaction: progress => {
+        if (progress.phase === 'running' && !this.compactFlows.has(id)) this.compression.show(id, 'native', 'compact');
+        if (progress.phase === 'done') init.compression?.boundary(progress.afterTokens ?? undefined);
+        if (progress.phase === 'failed' && !this.compactFlows.has(id)) this.compression.finish(id, '压缩失败');
+      },
+      onDelivery: messageId => {
+        if (!this.queueStore?.read(id).some(item => item.id === messageId)) return;
+        this.queueStore.remove(id, messageId);
+        this.emitQueue(id);
+      },
+      onContext: ({ usedTokens, windowTokens }) => {
+        if (usedTokens === null || !windowTokens) return;
+        this.engineContext.set(id, { used: usedTokens, window: windowTokens });
+        if (usedTokens > 0 && !this.compactFlows.has(id) && !this.hostCompact.has(id)) {
+          const note = this.advisors.get(id)?.reminder();
+          if (note) this.runners.get(id)?.addPendingNote(note);
+        }
+      },
+    });
   }
 
   private prepareEngine(id: string, runner: MainEngine) {
@@ -4743,63 +4970,118 @@ export class Manager {
     return runner;
   }
 
-  /** Only the local Pi bridge consumes this binding until the V2 application is installed. */
-  private createManagedRunner(factory: (init: RunnerInit) => MainEngine, init: RunnerInit): MainEngine {
-    const service = this.capabilities;
+  private createManagedRunner(factory: (init: RunnerInit) => MainEngine, init: RunnerInit,
+    holder: { owner?: MainEngine } = {}): MainEngine {
     const { sessionId: id, cwd, account } = init;
-    if (!service || this.engineIdOf(id) !== 'pi') return factory(init);
-    if (!account?.id || !account.dir || !path.isAbsolute(account.dir) || !path.isAbsolute(cwd)) {
-      throw new HttpError(409, 'Pi 能力目录缺少账号或项目绑定');
-    }
-    const initial = account.id, dir = account.dir, project = path.resolve(cwd);
-    let owner: MainEngine | undefined;
-    const current = () => {
-      const binding = this.knownBinding(id);
-      const live = this.engineAccount?.('pi', initial);
-      const change = this.activeAccountSwitches.get(id);
-      if (this.shuttingDown || this.engineLoggedIn?.('pi', initial) !== true ||
-          (change && (change.stage !== 'switching' || change.cancelled || change.to !== initial || change.from === initial)) ||
-          binding?.engine !== 'pi' || binding.accountId !== initial ||
-          live?.id !== initial || live.dir !== dir ||
-          (owner && (!owner.alive || owner.engine !== 'pi' || owner.sessionId !== id ||
-            owner.accountId !== initial || path.resolve(owner.cwd) !== project || this.runners.get(id) !== owner))) {
-        throw new HttpError(409, 'Pi 能力目录所属会话或账号已变化');
-      }
-      return { session: id, engine: 'pi' as const, account: initial, project, environment: 'local' };
-    };
-    const capabilities = service.open({
-      current, home: localHome(), inventory: { vault: !!init.vaultDeps },
-      active: () => !!owner?.alive,
-      plan: () => (owner?.config ?? init.config).permissionMode === 'plan',
-      modes: () => this.skills?.get() ?? {},
-      allowed: (kind, name) => {
-        if (kind === 'skill') {
-          const stored = this.skills?.get() ?? {};
-          if (stored[name] === 'off') return false;
-          return isCosyeeSkill(name) || (!this.activeOverlapBases(stored).has(skillBase(name)) &&
-            !UNUSABLE_CLOUD_SKILL_NAMES.includes(name));
-        }
-        const canonical = canonicalCosyeeToolName(name);
-        return !isHostBlockedTool(canonical, 'pi') && (isLockedTool(canonical, 'pi') ||
-          !this.profileOf(id).disabledTools.some(n => canonicalCosyeeToolName(n) === canonical));
-      },
-      native: () => configuredSources('pi', dir),
-      plugin: () => path.join(cosyeeHome(), 'claude-plugin'),
-      status: () => owner?.alive && this.runners.get(id) === owner ? owner.toolState : undefined,
-    });
+    const capabilities = init.capabilities ?? this.openCapabilities(id, cwd, account, () => holder.owner);
+    if (!capabilities) return factory(init);
     try {
-      if (capabilities.binding.generation === undefined) throw new HttpError(409, 'Pi 账号代次不可用');
-      owner = factory({ ...init, capabilities, hooks: {
+      if (this.engineIdOf(id) === 'pi' && capabilities.binding.generation === undefined) {
+        throw new HttpError(409, 'Pi 账号代次不可用');
+      }
+      holder.owner = factory({ ...init, capabilities, hooks: {
         ...init.hooks,
         onExit: () => {
           try { capabilities.close(); } finally { init.hooks.onExit(); }
         },
       } });
-      return owner;
+      return holder.owner;
     } catch (error) {
-      capabilities.close();
+      if (this.capabilities?.get(id) === capabilities) this.capabilities.forget(id);
+      else capabilities.close();
       throw error;
     }
+  }
+
+  /** Pi 直接使用账号目录：登录、目录、绑定和当前进程任一变化都立即失效。 */
+  private assertPiBinding(id: string, initial: string, dir: string, runner?: MainEngine): void {
+    const binding = this.knownBinding(id);
+    const live = this.engineAccount?.('pi', initial);
+    const change = this.activeAccountSwitches.get(id);
+    if (this.engineLoggedIn?.('pi', initial) !== true ||
+        (change && (change.stage !== 'switching' || change.cancelled || change.to !== initial || change.from === initial)) ||
+        binding?.engine !== 'pi' || binding.accountId !== initial || live?.id !== initial || live.dir !== dir ||
+        (runner && (!runner.alive || runner.engine !== 'pi' || runner.sessionId !== id ||
+          runner.accountId !== initial || this.runners.get(id) !== runner))) {
+      throw new HttpError(409, 'Pi 能力目录所属会话或账号已变化');
+    }
+  }
+
+  /** All filesystem and account bindings are resolved here. Requests can supply only a session id. */
+  private openCapabilities(id: string, cwd: string, account: RunnerInit['account'], getRunner?: () => MainEngine | undefined) {
+    const service = this.capabilities;
+    const engine = this.engineIdOf(id);
+    if (!service || (engine !== 'pi' && !this.dualFor(id))) return;
+    if (engine === 'pi' && (!account?.id || !account.dir || !path.isAbsolute(account.dir) || !path.isAbsolute(cwd))) {
+      throw new HttpError(409, 'Pi 能力目录缺少账号或项目绑定');
+    }
+    const initial = account?.id ?? DEFAULT_ID;
+    const project = path.resolve(cwd);
+    const current = () => {
+      const runner = getRunner?.();
+      if (engine === 'pi') this.assertPiBinding(id, initial, account!.dir!, runner);
+      const live = this.runners.get(id);
+      if (this.shuttingDown || (runner && live && runner !== live) ||
+          (runner && path.resolve(runner.cwd) !== project) || engine !== this.engineIdOf(id)) {
+        throw new HttpError(409, '能力目录所属会话已变化');
+      }
+      const bound = engine === 'claude' ? this.accounts?.boundAccount?.(id) : this.knownBinding(id)?.accountId;
+      if ((bound && bound !== initial) || (runner?.accountId && runner.accountId !== initial) ||
+          (engine === 'claude' && this.missingClaudeBinding(id, initial)) ||
+          (engine !== 'claude' && this.engineAccount?.(engine, initial)?.id !== initial)) {
+        throw new HttpError(409, '能力目录所属账号已变化');
+      }
+      return {session:id, engine, account:initial, project, environment:'local'};
+    };
+    const session = service.open({
+      current, home: localHome(),
+      inventory: { vault: !!(this.vault && this.vaultCards) },
+      active: () => !!getRunner?.()?.alive,
+      plan: () => (getRunner?.()?.config ?? this.configs?.get(id))?.permissionMode === 'plan',
+      modes: () => this.skills?.get() ?? {},
+      policyChanged: () => this.updateSkillContext(id),
+      allowed: (kind, name) => {
+        if (kind === 'skill') {
+          const stored = this.skills?.get() ?? {};
+          if (stored[name] === 'off') return false;
+          if (isCosyeeSkill(name)) return true;
+          return !this.activeOverlapBases(stored).has(skillBase(name)) && !UNUSABLE_CLOUD_SKILL_NAMES.includes(name);
+        }
+        const canonical = canonicalCosyeeToolName(name);
+        return !isHostBlockedTool(canonical, engine) && (isLockedTool(canonical, engine) ||
+          !this.profileOf(id).disabledTools.some(n => canonicalCosyeeToolName(n) === canonical));
+      },
+      native: () => configuredSources(engine, account?.dir),
+      plugin: () => path.join(cosyeeHome(), 'claude-plugin'),
+      status: () => {
+        const r = getRunner?.();
+        if (!r || !r.alive || r !== this.runners.get(id)) return;
+        return engine === 'pi' ? r.toolState : engine === 'claude' && isV2(r) ? this.dual?.toolState(r) : undefined;
+      },
+    });
+    return session;
+  }
+
+  async capabilitySession(id: string, verifiedProject?: string) {
+    this.requireId(id);
+    this.checkNotPurging(id);
+    if (!this.capabilities || this.shuttingDown) throw new HttpError(409, '能力服务不可用');
+    if (this.activeAccountSwitches.has(id)) throw new HttpError(409, '会话正在切换账号');
+    const existing = this.capabilities.get(id);
+    if (existing) return existing;
+    const cwd = (await this.cwdOfSession(id)) ?? verifiedProject;
+    if (!cwd) throw new HttpError(404, '请先打开一个本机会话');
+    this.checkNotPurging(id);
+    if (this.shuttingDown || this.activeAccountSwitches.has(id)) throw new HttpError(409, '能力目录所属会话已变化');
+    const live = this.capabilities.get(id);
+    if (live) return live;
+    if (this.runners.get(id)?.alive) throw new HttpError(409, '当前驱动尚未接入');
+    const session = this.openCapabilities(id,cwd,this.sessionAccount(id) ?? undefined);
+    if (!session) throw new HttpError(409, '当前驱动尚未接入');
+    // A management request can precede WS resubscription after the previous runner exited.
+    try { this.updateSkillContext(id); }
+    catch (error) { session.close(); throw error; }
+    return session;
   }
 
   private buildRunner(id: string, cwd: string, isNew: boolean, config: ClientMsgConfig, probe: boolean,
@@ -4811,7 +5093,10 @@ export class Manager {
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const compression = this.compression.connect(id, (): 'host' | 'native' => runner.caps?.compact ?? 'native');
-    const runner = this.createManagedRunner(factory, {
+    const holder: { owner?: MainEngine } = {};
+    const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
+    const init: RunnerInit = {
+      capabilities,
       compression,
       sessionId: id,
       cwd,
@@ -4837,7 +5122,8 @@ export class Manager {
         set: (next) => this.announced.set(id, next),
       },
       now: this.now,
-      expandText: (text) => appendSkills(text, (name) => this.manualSkill(id, cwd, name)),
+      expandText: (text) => capabilities ? capabilities.expand(text)
+        : appendSkills(text, (name) => this.manualSkill(id, cwd, name)),
       flagSettings: () => ({ ...this.skillFlagSettings(id, cwd), ...this.toolFlagSettings(id), ...this.compactFlagSettings() }),
       ...(this.pluginDir ? { pluginDir: this.pluginDir } : {}),
       extraEnv: () => {
@@ -4861,6 +5147,7 @@ export class Manager {
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
+          this.foreground.observe(id, e);
           ledgerCollector.onEvent(e);
           const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string; compact_metadata?: { post_tokens?: number } } | null;
           if (compact?.type === 'system' && !compact.parent_tool_use_id) {
@@ -4885,6 +5172,7 @@ export class Manager {
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.skills)) {
             const list = ev.skills.filter((x): x is string => typeof x === 'string');
             this.initSkills.set(id, list);
+            capabilities?.initObserved('skill',list);
             this.initSkillsByCwd.set(cwd, list);
             this.reapplySkillModesAfterInit(id, cwd);
           }
@@ -4901,6 +5189,7 @@ export class Manager {
                 ? String((ev as { model?: unknown }).model)
                 : (runner.config?.model ?? this.configs?.get(id)?.model ?? '');
               this.initTools.set(id, list);
+              capabilities?.initObserved('tool',list);
               this.initToolsMeta.set(id, { engine: eng, model });
               if (eng === 'claude') this.tools?.setKnown?.(list);
             }
@@ -4945,8 +5234,14 @@ export class Manager {
             }
           }
         },
-        onQueue: (items) => this.emitQueue(id, items),
-        onPrompts: (items) => this.emitPrompts(id, items),
+        onQueue: (items) => {
+          this.emitQueue(id, items);
+          if (items.length && isV2(runner)) this.activeHandoffs.get(id)?.wake?.();
+        },
+        onPrompts: (items) => {
+          this.emitPrompts(id, items);
+          if (items.length && isV2(runner)) this.activeHandoffs.get(id)?.wake?.();
+        },
         onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items, archived: this.decisionStore?.archivedCount(id) ?? 0 }),
         onPlanAutoApproved: (promptId, toolUseId) => this.recordPlanAutoApproved(id, promptId, toolUseId),
         onMode: (permissionMode) => {
@@ -4954,6 +5249,9 @@ export class Manager {
           if (other && other !== runner) return;
           const cur = this.configs?.get(id) ?? runner.config;
           if (cur) this.configs?.set(id, { ...cur, permissionMode });
+          // 驱动可以自行进入或退出计划模式，同样需要立即撤销在途写入的许可。
+          capabilities?.refresh();
+          if (runner.engine === 'claude' && isV2(runner)) this.dual?.refreshToolPermissions(runner);
           this.emit(id, { t: 'mode', sessionId: id, permissionMode });
           // 会话列表 / 阶段会话摘要里的 config 同步刷新
           const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
@@ -4994,6 +5292,13 @@ export class Manager {
           this.emit(id, { t: 'settings', sessionId: id, applied });
         },
         onTurnEnd: (info) => {
+          // Some engines also issue onTurnOk after an interruption. Only a positively
+          // completed turn of this live owner can nominate a keyword generation model.
+          if (info?.ok && !info.interrupted && capabilities && this.runners.get(id) === runner &&
+              !this.isQuotaCompactActive(id)) {
+            this.capabilities?.succeeded(capabilities, this.settingsCache.get(id)?.model ?? runner.config.model);
+          }
+          capabilities?.endTurn();
           this.onRunnerTurnEnd(id, runner, cwd, info);
           this.handoffTurnEnded(id, runner);
         },
@@ -5007,6 +5312,8 @@ export class Manager {
           this.noteQuotaTurnOk(id, runner.accountId, runner);
         },
         onExit: () => {
+          capabilities?.close();
+          if (this.runners.get(id) === runner) this.foreground.end(id);
           this.releaseRunnerUse(runner);
           ledgerCollector.dispose();
           const drainWaiter = this.drainWaiters.get(id);
@@ -5028,6 +5335,7 @@ export class Manager {
           this.cancelLiveContext(id);
           this.cancelMcpRetry(id);
           if (other === runner) this.runners.delete(id);
+          if (other === runner && capabilities && this.hasSubscribers(id)) this.restoreIdleSkillContext(id);
           this.handoffTurnEnded(id, runner);
           this.quotaCompacts.get(id)?.settle?.('压缩进程已退出');
           if (runner.engine === 'claude') this.noteAccountProcessesGone(runner.accountId);
@@ -5043,7 +5351,8 @@ export class Manager {
           void this.flushPending(id, { allowSpawn: true });
         },
       },
-    });
+    };
+    const runner = this.createManagedRunner(factory, init, holder);
     return runner;
   }
 
@@ -5087,12 +5396,12 @@ export class Manager {
    * 新出现的外部 skill：不在基线（seenSkills）里、用户也没设过（含按短名设过）的非 cosyee: skill。
    * 基线还没建立（或 store 不支持）时返回空集，不改变任何现有行为。
    */
-  private newSkillNames(sessionId: string, cwd: string | null, stored: Record<string, SkillMode>, disk: DiskSkill[]): Set<string> {
+  private newSkillNames(sessionId: string, cwd: string | null, stored: Record<string, SkillMode>, disk: ReadonlyArray<Pick<DiskSkill, 'name'>>): Set<string> {
     const seen = this.skills?.seen?.();
     const out = new Set<string>();
     if (!seen) return out;
     const base = new Set(seen);
-    const names = [...disk.map((d) => d.name), ...this.scanSyncedSkills(sessionId || null).keys(), ...this.initSkillNames(sessionId, cwd)];
+    const names = [...disk.map((d) => d.name), ...this.initSkillNames(sessionId, cwd)];
     for (const n of names) {
       if (isCosyeeSkill(n) || base.has(n) || n in stored || skillBase(n) in stored) continue;
       out.add(n);
@@ -5117,7 +5426,8 @@ export class Manager {
    * 下发给某个会话的完整 skill 状态：Cosyee 保存的 + 默认关掉的官方 agent-browser skill + 默认手动的 cosyee:2fa / cosyee:delegate-probe
    * （只补用户没设过的；不存进设置，用户在面板里改过就以用户的为准）。
    */
-  private skillModes(sessionId: string, cwd: string | null): Record<string, SkillMode> {
+  private skillModes(sessionId: string, cwd: string | null,
+                     policies = this.skillPoliciesFor(sessionId, cwd)): Record<string, SkillMode> {
     const stored = this.skills?.get() ?? {};
     const out: Record<string, SkillMode> = { ...stored };
     // 内置 skill 默认开启（盖过用户 settings.json 里的设置）；在面板里改过就以改过的为准
@@ -5125,17 +5435,116 @@ export class Manager {
     if (!this.skills) return out;
     const disk = this.scanDiskSkills(sessionId, cwd) ?? [];
     if (!(OFFICIAL_BROWSER_SKILL in stored)) {
-      for (const d of disk) {
-        if (skillBase(d.name) === OFFICIAL_BROWSER_SKILL && !(d.name in stored)) out[d.name] = 'off';
+      // Preserve the default deny rule for names reported by the CLI without reading their directories.
+      for (const name of [...disk.map(d=>d.name), ...this.initSkillNames(sessionId, cwd)]) {
+        if (skillBase(name) === OFFICIAL_BROWSER_SKILL && !Object.hasOwn(stored,name)) out[name] = 'off';
       }
     }
     if (this.pluginDir) {
       for (const n of BUILTIN_MANUAL_SKILLS) if (!(n in stored)) out[n] = 'user-invocable-only';
     }
-    // 新出现的外部 skill（云端同步 / CLI 升级 / 新装插件带进来的）默认手动：模型看不到，等用户在面板里决定
+    // 未设置的共享技能始终仅手动，不能因已扫描过而自动提权。
+    const unbound = !policies && !!this.capabilities && (this.engineIdOf(sessionId) === 'pi' || !!this.dualFor(sessionId));
+    for (const { name } of disk) {
+      if (!Object.hasOwn(out, name) || (unbound && out[name] === 'on')) out[name] = 'user-invocable-only';
+    }
     for (const n of this.newSkillNames(sessionId, cwd, stored, disk)) if (!(n in out)) out[n] = 'user-invocable-only';
+    if (policies) for (const [name, value] of policies) out[name] = legacySkillMode(value);
     for (const n of this.forcedOffSkills(sessionId, cwd, out, disk)) out[n] = 'off';
     return out;
+  }
+
+  /** A display projection, independent of CLI registration, visible content or a new delivery. */
+  private skillPoliciesFor(id: string, cwd?: string | null) {
+    const scope = this.capabilities?.get(id);
+    if (!scope || (cwd && path.relative(scope.binding.project, cwd))) return;
+    return scope.skillPolicies();
+  }
+
+  /** A global name preference does not establish membership in the current project. */
+  private filterUnobservedSkills(id: string, cwd: string, usage: ContextUsage) {
+    if (!this.capabilities || !this.skills || (this.engineIdOf(id) !== 'pi' && !this.dualFor(id))) return;
+    const configured = this.skills.get();
+    const local = new Set(this.initSkillNames(id,cwd));
+    usage.skills = usage.skills.filter(row =>
+      row.source !== null || row.onDisk || row.tokens != null || local.has(row.name) || !Object.hasOwn(configured,row.name));
+  }
+
+  private projectSkillPolicies(usage: ContextUsage, policies: Map<string, SkillPolicyView> | undefined) {
+    if (!policies) return;
+    usage.skills = usage.skills.map(s => {
+      const policy = policies.get(s.name);
+      if (policy) return { ...s, mode: legacySkillMode(policy), skillPolicy: policy };
+      if (!s.skillPolicy) return s;
+      const { skillPolicy, ...original } = s;
+      return { ...original, mode: skillPolicy.global };
+    });
+  }
+
+  /** A process exit retires its grants and selection ids. Rebind only the local management
+   * view of an already-open project, without warming the engine or restoring CLI receipts. */
+  private restoreIdleSkillContext(id: string) {
+    const cached = this.contextCache.get(id);
+    if (!this.capabilities || !cached?.skills.some(s => s.skillPolicy) || this.runners.get(id)?.alive) return;
+    const cwd = this.cwdOf.get(id);
+    let created: ReturnType<Manager['openCapabilities']>;
+    try {
+      if (this.capabilities.get(id)) return;
+      if (cwd && !this.shuttingDown && !this.isDraining(id) && !this.isHolding(id) &&
+          !this.purging.has(id) && !this.replacingRunner.has(id) && !this.activeAccountSwitches.has(id)) {
+        created = this.openCapabilities(id,cwd,this.sessionAccount(id) ?? undefined);
+        if (created) {
+          this.updateSkillContext(id);
+          return;
+        }
+      }
+    } catch { created?.close(); }
+    // No verified scope is available. Drop obsolete choices and preserve observed token counts.
+    const next = {...cached, skills:cached.skills.map(row => {
+      if (!row.skillPolicy) return row;
+      const {skillPolicy, ...item} = row;
+      const mode: SkillMode = skillPolicy.global === 'on' && !isCosyeeSkill(row.name)
+        ? 'user-invocable-only' : skillPolicy.global;
+      return {...item, mode};
+    })};
+    this.contextCache.set(id,next);
+    this.emit(id, {t:'context', sessionId:id, usage:next});
+  }
+
+  private updateSkillContext(id: string) {
+    const cached = this.contextCache.get(id);
+    const scope = this.capabilities?.get(id);
+    if (!cached || !scope) return;
+    scope.assertCurrent();
+    // Reuse the current policy scan. Other files may have appeared since the CLI last reported context.
+    const cwd = scope.binding.project;
+    const disk: Array<{name:string; description:string; source:'userSettings'|'projectSettings'}> = [];
+    const policies = scope.skillPolicies(row => disk.push(row));
+    const fresh = this.newSkillNames(id, cwd, this.skills?.get() ?? {}, disk);
+    const prior = new Map(cached.skills.map(s => [s.name, s]));
+    const rows = new Map(prior);
+    for (const old of cached.skills) {
+      if (!old.onDisk || !old.skillPolicy || (old.source !== 'projectSettings' && old.source !== 'userSettings')) continue;
+      if (old.tokens == null) rows.delete(old.name);
+      else rows.set(old.name, { ...old, onDisk:false, removable:false });
+    }
+    for (const item of disk) {
+      if (this.managedHiddenReason(item.name, id, cwd)) continue;
+      const previous = prior.get(item.name);
+      const desc = item.description;
+      rows.set(item.name, {
+        name: item.name, source: item.source, onDisk: true, removable: true,
+        mode: 'user-invocable-only', tokens: previous?.tokens ?? null,
+        ...(desc && {description: desc.length > DESC_MAX ? desc.slice(0, DESC_MAX) + '…' : desc}),
+        ...(fresh.has(item.name) && {isNew: true}),
+      });
+    }
+    const next = { ...cached, skills: [...rows.values()] };
+    this.projectSkillPolicies(next, policies);
+    next.skills.sort(compareSkills);
+    if (isDeepStrictEqual(next.skills, cached.skills)) return;
+    this.contextCache.set(id, next);
+    this.emit(id, { t: 'context', sessionId: id, usage: next });
   }
 
   /** 当前开着（非 off）的内置 skill 所整合的外部 skill 短名集合 */
@@ -5166,7 +5575,6 @@ export class Manager {
     if (overlap.size) {
       const names = [
         ...diskNames,
-        ...this.scanSyncedSkills(sessionId).keys(),
         ...Object.keys(modes),
         ...(this.initSkills.get(sessionId) ?? (cwd ? this.initSkillsByCwd.get(cwd) : null) ?? []),
       ];
@@ -5302,6 +5710,14 @@ export class Manager {
     return out;
   }
 
+  /** 全局开关与旧会话绑定的禁用名单分别呈现，避免把配置变化当作实时撤权。 */
+  private showSessionPolicy(usage: ContextUsage, engine: EngineId, profileId: string) {
+    usage.profileStale = true;
+    if (engine !== 'pi' && !(this.dual && (engine === 'claude' || engine === 'codex'))) return;
+    const known = usage.tools ? new Set(usage.tools) : undefined;
+    presentSessionPolicy(usage, filterDisabledToolsForEngine(this.profiles.get(profileId).disabledTools, engine, known));
+  }
+
   /**
    * 采集上下文：get_context_usage 为主，get_settings（只取 effective.skillOverrides）与 mcp_status 失败时忽略。
    * get_settings 的其余内容含个人信息，这里不保留。
@@ -5330,14 +5746,15 @@ export class Manager {
     }
     const eff = (settings as { effective?: { skillOverrides?: unknown } } | null)?.effective?.skillOverrides;
     const disk = this.scanDiskSkills(r.sessionId, r.cwd);
-    const synced = new Set(this.scanSyncedSkills(r.sessionId).keys());
+    const synced = new Set<string>();
     const desc = this.descriptions(r, init, disk);
     const cur = this.profiles.current();
     const sessionProfileId = this.profileIdOf(r.sessionId);
     const hasTools = !!(this.tools || this.customProfiles);
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
     this.seedSeenSkills(r, disk, synced, eff);
-    const modes = this.skills ? this.skillModes(r.sessionId, r.cwd) : null;
+    const policies = this.skillPoliciesFor(r.sessionId, r.cwd);
+    const modes = this.skills ? this.skillModes(r.sessionId, r.cwd, policies) : null;
     const newSkills = this.skills ? this.newSkillNames(r.sessionId, r.cwd, this.skills.get(), disk ?? []) : null;
     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
     const observedTools = init?.tools?.length ? init.tools : this.cachedInitTools(r.sessionId, engine, model);
@@ -5386,12 +5803,18 @@ export class Manager {
       bootTools: r.bootTools,
       liveDisabled: liveDisabled ?? [],
     });
+    const toolState = engine === 'pi' ? r.toolState
+      : engine === 'claude' && isV2(r) ? this.dual?.toolState(r) : undefined;
+    if (toolState) presentHostTools(usage, toolState);
     if (usage.mcpTools.length > 0) {
       let learned = this.learnedToolTokens.get(r.sessionId);
       if (!learned) this.learnedToolTokens.set(r.sessionId, (learned = new Map()));
       for (const t of usage.mcpTools) if (t.name && t.tokens > 0) learned.set(t.name, t.tokens);
     }
-    if (sessionProfileId !== cur.id) usage.profileStale = true;
+    if (sessionProfileId !== cur.id) this.showSessionPolicy(usage, engine, sessionProfileId);
+    this.filterUnobservedSkills(r.sessionId, r.cwd, usage);
+    this.projectSkillPolicies(usage, policies);
+    if (this.runners.get(r.sessionId) === r) this.capabilities?.get(r.sessionId)?.contextObserved(usage);
     this.contextCache.set(r.sessionId, usage);
     this.emit(r.sessionId, { t: 'context', sessionId: r.sessionId, usage });
     this.scheduleMcpRetry(r, usage);
@@ -5419,23 +5842,13 @@ export class Manager {
 
   private readonly removedSkills = new Set<string>();
 
-  /** 磁盘上的全部 skill（会话所用账号的配置目录 + 项目目录）；扫描失败当作读不到 */
+  /** 当前执行环境内的两处共享根。原生条目不参与加载。 */
   private scanDiskSkills(sessionId: string, cwd: string | null): DiskSkill[] | null {
     try {
       const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
       return listDiskSkills(dir ?? baseClaudeHome(), cwd);
     } catch {
       return null;
-    }
-  }
-
-  /** 当前会话所属账号的云端同步 skill（只用于判断 onDisk 与打开文件位置）；失败返回空 Map */
-  private scanSyncedSkills(sessionId: string | null): Map<string, string> {
-    try {
-      const accDir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
-      return listSyncedSkills(accDir ?? baseClaudeHome(), claudeJsonPath(accDir));
-    } catch {
-      return new Map();
     }
   }
 
@@ -5548,11 +5961,6 @@ export class Manager {
       if (description) entries.set(skill.name, { name: skill.name, description,
         ...(userDirs.get(skill.name) === path.resolve(skill.dir) ? { target: 'skill:user:' + skill.name } : {}) });
     }
-    for (const [name, dir] of this.scanSyncedSkills(sid)) {
-      if (entries.has(name)) continue;
-      const description = skillDescription(dir);
-      if (description) entries.set(name, { name, description });
-    }
     const usage = this.getContext(sid);
     const names = usage?.skills ?? [...entries.keys()].map(name => ({ name, mode: 'on' }));
     const overlap = this.activeOverlapBases(modes);
@@ -5569,12 +5977,8 @@ export class Manager {
   }
 
   /**
-   * 立即重新采集；会话没有进程时拉起一个不发消息的探测进程（已有记录用 --resume）。
-   * draft：前端新开、还没发过消息的会话（磁盘上没有记录）——用 --session-id 拉起，之后第一条消息直接复用这个进程。
-   */
-  /**
-   * 新会话草稿选 / 清执行账号：立即写入固定（清除时去掉），预热进程的账号对不上就关掉旧的、用新账号重新预热，
-   * 这样第一条消息能直接复用预热好的进程。只用于草稿：磁盘上已有会话记录时拒绝。
+   * 草稿选择账号后刷新上下文。V2 的 open 会写入绑定，首次发送前只查静态目录。
+   * 只用于草稿：磁盘上已有会话记录时拒绝。
    * 旧进程退出期间发来的消息经 replacingRunner 排在后面，不会并发起两个进程。
    */
   async setDraftAccount(id: string, cwd: string, account: string | null): Promise<ContextUsage | null> {
@@ -5636,7 +6040,7 @@ export class Manager {
     return p;
   }
 
-  /** 非 Claude 引擎冷启动时免拉 CLI 进程：直接基于最近非空缓存 initTools 或静态目录组装上下文 */
+  /** 草稿或无需启动 CLI 时，基于最近非空缓存 initTools 或静态目录组装上下文。 */
   private buildStaticEngineContext(id: string, cwd: string, engine: EngineId): ContextUsage {
     const model = this.configs?.get(id)?.model ?? '';
     const cached = this.engineContext.get(id);
@@ -5646,7 +6050,7 @@ export class Manager {
       percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
     } : {};
     const disk = this.scanDiskSkills(id, cwd);
-    const synced = new Set(this.scanSyncedSkills(id).keys());
+    const synced = new Set<string>();
     const skillsDesc = new Map<string, string>();
     for (const d of disk ?? []) {
       const text = skillDescription(d.dir);
@@ -5660,11 +6064,15 @@ export class Manager {
     const sessionProfileId = this.profileIdOf(id);
     const hasTools = !!(this.tools || this.customProfiles);
     const hasAgents = !!(this.tools?.agents || this.customProfiles);
-    const modes = this.skills ? this.skillModes(id, cwd) : null;
+    const policies = this.skillPoliciesFor(id, cwd);
+    const modes = this.skills ? this.skillModes(id, cwd, policies) : null;
     const newSkills = this.skills ? this.newSkillNames(id, cwd, this.skills.get(), disk ?? []) : null;
     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
     const observedTools = this.cachedInitTools(id, engine, model);
-    const resolvedTools = this.resolveEngineTools(engine, model, observedTools);
+    // Claude drafts have no init event. Use the same last known inventory as
+    // an idle Claude session without leaking that inventory into other engines.
+    const knownClaude = engine === 'claude' ? observedTools ?? this.tools?.known?.() : null;
+    const resolvedTools = knownClaude?.length ? [...knownClaude] : this.resolveEngineTools(engine, model, observedTools);
     const knownSet = new Set(resolvedTools);
     const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
     const usage = toContextUsage(cachedRaw, Date.now(), {
@@ -5684,7 +6092,10 @@ export class Manager {
       idleCompact: this.idleCompactSettings(),
       skillDescriptions: skillsDesc,
       agentDescriptions: agentsDesc,
+      cachedDeferredTools: engine === 'claude' ? this.tools?.knownDeferred?.() ?? null : null,
     });
+    this.filterUnobservedSkills(id, cwd, usage);
+    this.projectSkillPolicies(usage, policies);
     usage.toolTokensKnown = false;
     usage.toolCatalog = buildToolCatalog({
       engine,
@@ -5692,15 +6103,25 @@ export class Manager {
       tools: usage.tools ?? [],
       disabledTools: usage.disabledTools ?? [],
     });
-    if (sessionProfileId !== cur.id) usage.profileStale = true;
+    if (sessionProfileId !== cur.id) this.showSessionPolicy(usage, engine, sessionProfileId);
     this.contextCache.set(id, usage);
     this.emit(id, { t: 'context', sessionId: id, usage });
     return usage;
   }
 
   private async probeContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
+    const done = this.trackSessionWork(id);
+    try { return await this.readContext(id, cwdHint, draft); }
+    finally { done(); }
+  }
+
+  private async readContext(id: string, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
     const engine = this.engineIdOf(id);
-    if (engine !== 'claude') {
+    // A draft may still change engine or account. Probing a persistent session
+    // here would permanently claim the shared id for the default Claude engine.
+    const unbound = (draft || this.drafts.has(id)) && !this.profiles.isBound(id);
+    if (engine !== 'claude' || (this.dual && (unbound || this.dual.queue.blocked(id) ||
+        this.dual.queue.pending(id).length || this.dual.queue.interrupted(id)))) {
       const existing = this.runners.get(id);
       if (existing?.alive) return this.fetchContext(existing);
       const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
@@ -5708,6 +6129,11 @@ export class Manager {
       const loc = await this.sessions.locate(id, cwd);
       if (!loc && !draft) throw new HttpError(404, '会话不存在');
       this.cwdOf.set(id, cwd);
+      if (loc && !unbound && !draft && !this.capabilities?.get(id) && this.capabilities &&
+          (engine === 'pi' || this.dualFor(id))) {
+        // Static reads can consult saved policy, but cannot claim a draft or start a process.
+        this.openCapabilities(id,cwd,this.sessionAccount(id) ?? undefined);
+      }
       return this.buildStaticEngineContext(id, cwd, engine);
     }
     let probe: MainEngine;
@@ -5762,12 +6188,12 @@ export class Manager {
    * 设置一个 skill 的状态：先存下来（新启动的会话经 --settings 带上），再把完整映射下发给所有运行中的会话
    * （apply_flag_settings 里 skillOverrides 是整体替换，必须发完整映射），然后为有人看的会话重新采集上下文。
    */
-  async setSkillMode(name: string, mode: SkillMode): Promise<void> {
-    return this.setSkillModes({ [name]: mode });
+  async setSkillMode(name: string, mode: SkillMode, selection?: SharedSkillSelection): Promise<void> {
+    return this.setSkillModes({ [name]: mode }, selection);
   }
 
   /** 批量设置（勾选批量操作 / 撤销用）：只落盘、下发、采集一次 */
-  async setSkillModes(modes: Record<string, SkillMode>): Promise<void> {
+  async setSkillModes(modes: Record<string, SkillMode>, selection?: SharedSkillSelection): Promise<void> {
     if (!this.skills) throw new HttpError(500, '未启用 skill 设置');
     const entries = Object.entries(modes);
     if (entries.length === 0) return;
@@ -5775,7 +6201,21 @@ export class Manager {
       const reason = this.managedHiddenReason(name);
       if (reason) throw new HttpError(400, reason);
     }
-    this.skills.setMany(Object.fromEntries(entries));
+    let confirm: (()=>void) | undefined;
+    if (selection) {
+      const active = this.capabilities?.get(selection.session);
+      try {
+        if (active && !this.activeAccountSwitches.has(selection.session) && !this.purging.has(selection.session)) {
+          confirm = active.prepareGlobalSelection(modes, selection.targets);
+        }
+      } catch { /* Unavailable or changed targets must not partially update the legacy store. */ }
+      if (!confirm) throw new HttpError(409, '共享技能或所属会话已变化，请刷新后重新选择');
+    }
+    try {
+      this.capabilities?.choices.revoke(modes, this.skills.get());
+      this.skills.setMany(Object.fromEntries(entries));
+      confirm?.();
+    } finally { this.capabilities?.invalidate(); }
     // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
     const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
@@ -5789,20 +6229,30 @@ export class Manager {
       }),
     );
     // 没有进程、但面板开着的会话：直接改缓存里的状态
-    for (const [id, usage] of this.contextCache) {
+    for (const id of this.contextCache.keys()) {
       if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
+      this.restoreIdleSkillContext(id);
+      const usage = this.contextCache.get(id);
+      if (!usage) continue;
+      const managed = this.capabilities && (this.engineIdOf(id) === 'pi' || !!this.dualFor(id));
+      const policies = this.skillPoliciesFor(id);
       let skills = usage.skills;
       for (const [name, mode] of entries) {
+        // Reconciliation above already read this project's actual shared directory.
+        if (managed && !isCosyeeSkill(name) && !skills.some(s=>s.name === name)) continue;
         skills = skills.some((s) => s.name === name)
           ? skills.map((s) => {
               if (s.name !== name) return s;
               const { isNew: _isNew, ...rest } = s;
-              return { ...rest, mode, tokens: mode === 'on' ? s.tokens : null };
+              const unbound = managed && !policies && mode === 'on' && s.onDisk && !isCosyeeSkill(name);
+              return { ...rest, mode: unbound ? 'user-invocable-only' as const : mode, tokens: s.tokens };
             })
           : [...skills, { name, mode, tokens: null, source: name.includes(':') ? 'plugin' : null }];
       }
       skills = [...skills].sort(compareSkills);
       const next = { ...usage, skills };
+      this.projectSkillPolicies(next, policies);
+      if (isDeepStrictEqual(next.skills, usage.skills)) continue;
       this.contextCache.set(id, next);
       this.emit(id, { t: 'context', sessionId: id, usage: next });
     }
@@ -6130,6 +6580,9 @@ export class Manager {
             r.profileId = newId;
             return;
           }
+          // 配置快照已提交。在等待驱动确认前通知原调用，恢复开关不能让旧结果重新获准。
+          this.capabilities?.get(r.sessionId)?.refresh();
+          if (r.engine === 'claude' && isV2(r)) this.dual?.refreshToolPermissions(r);
           await r.liveApply(nextDeny, newId);
         }));
       }
@@ -6162,7 +6615,7 @@ export class Manager {
               }
             : {}),
         };
-        if (pid !== newId) next.profileStale = true;
+        if (pid !== newId) this.showSessionPolicy(next, eng, pid);
         else delete next.profileStale;
         this.contextCache.set(id, next);
         this.emit(id, { t: 'context', sessionId: id, usage: next });
@@ -6409,26 +6862,29 @@ export class Manager {
   }
 
   /**
-   * 移除一个用户级 / 项目级 skill：目录移到 ~/.cosyee/removed-skills（可手动放回恢复），清掉它的已存状态，
-   * 并让正在运行的进程也把它关掉（进程里已加载的内容要到新会话才会真正消失）。
+   * 共享技能只移出本范围。保留原策略，之后重新同步也不能自动解禁。
    */
   async removeSkill(sessionId: string | null, name: string, cwd: string | null): Promise<{ backup: string }> {
     const reason = this.managedHiddenReason(name, sessionId, cwd);
     if (reason) throw new HttpError(400, reason);
     const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
+    const source = listDiskSkills(dir ?? baseClaudeHome(),cwd).find(d=>d.name===name);
+    const project = source?.source === 'projectSettings' && cwd ? path.resolve(cwd) : null;
     let backup: string;
     try {
-      backup = removeDiskSkill(name, dir ?? baseClaudeHome(), cwd, path.join(cosyeeHome(), 'removed-skills'));
+      backup = removeDiskSkill(name, dir ?? baseClaudeHome(), cwd);
     } catch (e) {
       throw new HttpError(400, e instanceof Error ? e.message : String(e));
     }
-    this.removedSkills.add(name);
-    this.skills?.remove(name);
-    for (const m of [this.initSkills, this.initSkillsByCwd]) {
-      for (const [k, list] of m) m.set(k, list.filter((n) => n !== name));
+    this.capabilities?.refreshSkills(new Set([name]),project);
+    const affected = (id:string) => !project || path.relative(this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? '.', project) === '';
+    if (!project) this.removedSkills.add(name);
+    for (const [id,list] of this.initSkills) if (affected(id)) this.initSkills.set(id,list.filter(n=>n!==name));
+    for (const [key,list] of this.initSkillsByCwd) {
+      if (!project || path.relative(key,project)==='') this.initSkillsByCwd.set(key,list.filter(n=>n!==name));
     }
     // 只对支持 apply_flag_settings 的引擎下发（其余跳过）
-    const alive = [...this.runners.values()].filter((r) => r.alive && canRequest(r, 'apply_flag_settings'));
+    const alive = [...this.runners.values()].filter((r) => r.alive && affected(r.sessionId) && canRequest(r, 'apply_flag_settings'));
     await Promise.all(
       alive.map(async (r) => {
         try {
@@ -6438,7 +6894,7 @@ export class Manager {
       }),
     );
     for (const [id, usage] of this.contextCache) {
-      if (this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
+      if (!affected(id) || this.runners.get(id)?.alive || !this.hasSubscribers(id)) continue;
       const next = { ...usage, skills: usage.skills.filter((s) => s.name !== name) };
       this.contextCache.set(id, next);
       this.emit(id, { t: 'context', sessionId: id, usage: next });
@@ -6449,7 +6905,7 @@ export class Manager {
   /** 查找 skill 在磁盘上的目录（用于「打开文件位置」）；找不到返回 null */
   skillDir(sessionId: string | null, name: string, cwd: string | null): string | null {
     const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
-    return listDiskSkills(dir ?? baseClaudeHome(), cwd).find((s) => s.name === name)?.dir ?? this.scanSyncedSkills(sessionId).get(name) ?? null;
+    return listDiskSkills(dir ?? baseClaudeHome(), cwd).find((s) => s.name === name)?.dir ?? null;
   }
 
   private skillDetailOptions(sessionId: string | null, name: string, cwd: string | null): ReadSkillDetailOptions {
@@ -6457,8 +6913,6 @@ export class Manager {
     const effectiveCwd = cwd ?? (sessionId ? this.runners.get(sessionId)?.cwd ?? null : null);
     const accDir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
     const configDir = accDir ?? baseClaudeHome();
-    const disk = this.scanDiskSkills(sid, effectiveCwd) ?? [];
-    const synced = this.scanSyncedSkills(sessionId);
     const modes = this.skillModes(sid, effectiveCwd);
     const ctx = sessionId ? this.contextCache.get(sessionId) ?? null : null;
     const contextSkill = ctx?.skills.find((s) => s.name === name) ?? null;
@@ -6473,8 +6927,6 @@ export class Manager {
       cwd: effectiveCwd,
       claudeJsonFile: claudeJsonPath(accDir),
       pluginDir: this.pluginDir?.() ?? null,
-      diskSkills: disk,
-      syncedSkills: synced,
       modes,
       contextSkill,
       initSkills,
@@ -6486,7 +6938,8 @@ export class Manager {
   async readSkillDetail(sessionId: string | null, name: string, cwd: string | null): Promise<SkillDetail> {
     const detail = readSkillDetailFromDisk(this.skillDetailOptions(sessionId, name, cwd));
     if (!detail) throw new HttpError(404, '找不到这个 skill');
-    return detail;
+    const skillPolicy = sessionId ? this.skillPoliciesFor(sessionId, cwd)?.get(name) : undefined;
+    return skillPolicy ? { ...detail, mode: legacySkillMode(skillPolicy), skillPolicy } : detail;
   }
 
   /** 保存或恢复默认 skill 的 SKILL.md；成功后触发活跃会话重新采集上下文 */
@@ -6504,6 +6957,8 @@ export class Manager {
       baseHash,
       reset: opts?.reset === true,
     });
+    const hit = this.scanDiskSkills(sessionId ?? '',cwd)?.find(d=>d.name===name);
+    this.capabilities?.refreshSkills(new Set([name]),hit?.source==='projectSettings' && cwd ? path.resolve(cwd) : null);
     for (const r of this.runners.values()) {
       if (r.alive && (r.sessionId === sessionId || this.hasSubscribers(r.sessionId))) {
         void this.fetchContext(r).catch(() => {});
@@ -6518,6 +6973,9 @@ export class Manager {
    */
   async toggleMcp(id: string, server: string, enabled: boolean, cwdHint?: string, draft = false): Promise<ContextUsage | null> {
     let r = this.runners.get(id);
+    if (!r?.alive && this.dualFor(id) && (draft || this.drafts.has(id))) {
+      throw new HttpError(400, '当前引擎不支持在草稿中切换 MCP');
+    }
     if (!r?.alive) r = await this.startProbe(id, cwdHint, draft);
     // 引擎不支持 mcp_toggle：明确拒绝（用户主动操作，不静默吞掉）
     if (!canRequest(r, 'mcp_toggle')) throw new HttpError(400, '当前引擎不支持切换 MCP');
@@ -6598,6 +7056,12 @@ export class Manager {
    * 记下「新会话 ← 来源会话」，分支点之前的子代理记录仍在来源会话目录下，打开它们时顺着这条链找。
    */
   async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
+    const done = this.trackSessionWork(id);
+    try { return await this.forkSession(id, cwd, targetId); }
+    finally { done(); }
+  }
+
+  private async forkSession(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
     const dir = normalizeDir(cwd);
     const srcProfileId = this.profileIdOf(id);
     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
@@ -6606,6 +7070,16 @@ export class Manager {
       ? this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? null
       : this.claudeForkAccountId(id);
     let nativeId: string | undefined;
+    let branchId: string | undefined;
+    let temporary: MainEngine | undefined;
+    const releaseUnusedSource = async () => {
+      // A second request can adopt or replace the source during either fork.
+      // Only the current fork itself may still be using our temporary owner.
+      if (temporary && this.runners.get(id) === temporary && temporary.status === 'idle' &&
+          !temporary.phase && !temporary.queueItems().length && !this.hasPendingSessionWork(id, 1)) {
+        await this.awaitRunnerExit(id);
+      }
+    };
     if (binding && binding.engine !== 'claude') {
       if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
       if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
@@ -6615,18 +7089,33 @@ export class Manager {
       const engine = existing ?? this.createEngine(id, dir, false, config, true);
       if (!engine.fork || !engine.caps.fork) throw new HttpError(400, '不支持分支');
       if (!existing) this.runners.set(id, engine);
+      if (!existing && isV2(engine)) temporary = engine;
       try {
         nativeId = await engine.fork(targetId);
+        if (isV2(engine)) branchId = this.dual!.takeForkId(engine, nativeId);
       } catch (e) {
-        if (!existing) await this.awaitRunnerExit(id);
+        if (temporary) await releaseUnusedSource();
+        else if (!existing) await this.awaitRunnerExit(id);
         throw e;
       }
     }
-    const res = await this.sessions.fork(id, dir, targetId);
+    let res: { sessionId: string };
+    try {
+      res = branchId ? await this.sessions.fork(id, dir, targetId, branchId) : await this.sessions.fork(id, dir, targetId);
+    } catch (error) {
+      // A native fork cannot be undone through the public session API. Keep
+      // its binding for inspection. Only release our own still-idle probe.
+      if (temporary) await releaseUnusedSource();
+      throw error;
+    }
     if (nativeId && binding) {
       this.engines!.set(res.sessionId, { ...binding, nativeId });
       const config = this.runners.get(id)?.config ?? this.configs?.get(id);
       if (config) this.configs?.set(res.sessionId, config);
+    } else if (this.dual && (!binding || binding.engine === 'claude')) {
+      // Claude 通过本地历史分支，没有额外的 nativeId。查看上下文时也应沿用来源会话的模型和模式。
+      const config = this.runners.get(id)?.config ?? this.configs?.get(id);
+      if (config) this.configs?.set(res.sessionId, { ...config });
     }
     this.forks?.set(res.sessionId, dir, id);
     this.inheritStageSession(id, res.sessionId, dir, false);
@@ -6743,12 +7232,12 @@ export class Manager {
 
   /** 本进程里是否有这个会话的 CLI 进程（刚新建、会话文件还没写出来时也算） */
   hasLiveRunner(id: string): boolean {
-    return this.runners.has(id);
+    return this.runners.has(id) || this.replacingRunner.has(id);
   }
 
   /** 本进程里所有正在运行的主会话 id */
   liveSessionIds(): string[] {
-    return [...this.runners.keys()];
+    return [...new Set([...this.runners.keys(), ...this.replacingRunner.keys()])];
   }
 
   /** 是否为尚未发出首条消息的新会话草稿 */
@@ -6756,20 +7245,109 @@ export class Manager {
     return this.drafts.has(id);
   }
 
+  private checkNotPurging(id: string): void {
+    if (this.purging.has(id)) throw new HttpError(409, '会话正在永久删除');
+  }
+
+  /** Cover async gaps before the corresponding runner or queue owner exists. */
+  private trackSessionWork(id: string) {
+    this.checkNotPurging(id);
+    if (!this.dualFor(id)) return () => {};
+    this.sessionWork.set(id, (this.sessionWork.get(id) ?? 0) + 1);
+    return () => {
+      const left = (this.sessionWork.get(id) ?? 1) - 1;
+      if (left) this.sessionWork.set(id, left);
+      else this.sessionWork.delete(id);
+    };
+  }
+
+  private hasPendingSessionWork(id: string, ownOperations = 0) {
+    return this.shuttingDown || this.handoffTransition(id) || this.activeHandoffs.has(id) ||
+      this.replacingRunner.has(id) || (this.sessionWork.get(id) ?? 0) > ownOperations || this.deliveringQueue.has(id) ||
+      this.pendingResume.has(id) || this.resumingSession.has(id) || this.retrying.has(id) ||
+      this.pendingManualCompacts.has(id) || this.dots.isRunning(id) || !!this.dots.getInflight(id) ||
+      this.hasPendingPrompt(id) || this.dual!.queue.outstanding(id) || this.hasUndeliveredPersistedQueue(id);
+  }
+
+  /** No missing projection can prove that a durable native session is a ghost. */
+  private protectedGhost(id: string): boolean {
+    const dual = this.dualFor(id);
+    return !!dual && (this.purging.has(id) || this.hasPendingSessionWork(id) || this.hasLiveRunner(id) ||
+      dual.hasOwner(id) || !!dual.local.store.get(id));
+  }
+
+  /** Called by Trash after validating the whole group and before any unlink. */
+  async preparePurge(ids: readonly string[]) {
+    const locked = new Set(ids.filter(id => this.dualFor(id)));
+    const release = () => {
+      for (const id of locked) this.purging.delete(id);
+      locked.clear();
+    };
+    const check = (id: string, allowIdle: boolean) => {
+      const runner = this.runners.get(id);
+      if (this.hasPendingSessionWork(id) || (runner ? !allowIdle || !isV2(runner) || runner.status !== 'idle' ||
+          runner.phase || runner.queueItems().length : this.dual!.hasOwner(id))) {
+        throw new HttpError(409, '会话仍有待处理任务、排队消息或未确认投递，无法永久删除');
+      }
+    };
+    for (const id of locked) {
+      this.checkNotPurging(id);
+      check(id, true);
+    }
+    for (const id of locked) this.purging.add(id);
+    try {
+      for (const id of locked) {
+        const runner = this.runners.get(id);
+        if (!runner || !isV2(runner)) continue;
+        check(id, true);
+        runner.shutdown();
+        let timeout: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([runner.whenClosed(), new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => reject(new HttpError(409, '会话尚未退出，无法永久删除')), 5000);
+          })]);
+        } finally { clearTimeout(timeout); }
+        if (runner.exited && this.runners.get(id) === runner) this.runners.delete(id);
+      }
+      for (const id of locked) check(id, false);
+      // Trash may now be between unlinking the files and removing the
+      // runtime binding. Do not dispose its store until Trash's finally.
+      let finish!: () => void;
+      const completed = new Promise<void>(resolve => { finish = resolve; });
+      if (locked.size) this.activePurges.add(completed);
+      return {
+        remove: (id: string) => {
+          if (locked.has(id) && this.purging.has(id)) this.dual!.local.store.remove(id);
+        },
+        release: () => {
+          release();
+          this.activePurges.delete(completed);
+          finish();
+        },
+      };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
   /** 永久删除 / 清理幽灵会话时清掉该会话的全部内存、sidecar 与 state.json 状态记录；软删除不调用 */
-  forgetSession(id: string, opts?: { notify?: boolean }): void {
+  forgetSession(id: string, opts?: { notify?: boolean; ghost?: boolean }): void {
+    // A ghost check can race a send while awaiting the filesystem. Recheck
+    // before any destructive side effects (including releasing browser tabs).
+    if (this.dualFor(id) && this.replacingRunner.has(id)) throw new HttpError(409, '会话正在更换进程，无法清理');
+    if (!this.purging.has(id) && ((opts?.ghost && this.protectedGhost(id)) || this.dualFor(id)?.queue.outstanding(id))) {
+      throw new HttpError(409, '会话仍有原生记录或未完成的投递，无法清理');
+    }
+    clearTimeout(this.pendingResume.get(id));
+    this.pendingResume.delete(id);
+    this.turnEndListeners.delete(id);
+    this.foreground.end(id);
     const handoff = this.activeHandoffs.get(id);
     if (handoff) this.endHandoff(id, handoff);
     this.drafts.delete(id);
     this.cwdOf.delete(id);
-    this.eventNames.delete(id);
-    this.compression.forget(id);
-    this.idleWatch.forget(id);
-    this.idleTurns.delete(id);
-    this.learnedToolTokens.delete(id);
-    this.announced.delete(id);
-    this.dismissCompactPrompt(id, false);
-    this.pendingManualCompacts.delete(id);
+    this.clearSessionAccountCache(id);
     this.pendingInitNotes.delete(id);
     this.holdingSessions.delete(id);
     this.drainingSessions.delete(id);
@@ -6904,7 +7482,15 @@ export class Manager {
     reason: ResumeReason,
     opts?: { cwd?: string },
   ): Promise<void> {
-    if (this.activeHandoffs.has(id) || phase === 'waiting-user' || this.isQuotaCompactActive(id) || this.stopUnavailableEngine(id)) return;
+    if (this.purging.has(id)) return;
+    const done = this.trackSessionWork(id);
+    try { await this.resumeBoundSession(id, phase, reason, opts); }
+    finally { done(); }
+  }
+
+  private async resumeBoundSession(id: string, phase: ResumePhase, reason: ResumeReason, opts?: { cwd?: string }) {
+    if (this.activeHandoffs.has(id) || phase === 'waiting-user' || this.activeDualCompact(id) ||
+        this.isQuotaCompactActive(id) || this.stopUnavailableEngine(id)) return;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     const existing = this.runners.get(id);
     if (existing && existing.status !== 'idle') return;
@@ -6914,7 +7500,8 @@ export class Manager {
       try {
         cwd = (await this.sessions.findCwd(id)) ?? undefined;
       } catch { /* ignore */ }
-      if (this.activeHandoffs.has(id) || this.shuttingDown || this.isDraining(id) || this.isHolding(id) || this.isQuotaCompactActive(id)) return;
+      if (this.activeHandoffs.has(id) || this.shuttingDown || this.isDraining(id) || this.isHolding(id) ||
+          this.activeDualCompact(id) || this.isQuotaCompactActive(id)) return;
       const cur = this.runners.get(id);
       if (cur && cur.status !== 'idle') return;
     }
@@ -6939,6 +7526,34 @@ export class Manager {
       return;
     }
 
+    const dual = this.dualFor(id);
+    if (dual) {
+      if (dual.queue.blocked(id)) {
+        this.emit(id, { t: 'error', message: '上次消息的投递结果尚未确认，已保留队列并暂停自动续接' });
+        this.dots.markUnread(id);
+        return;
+      }
+      // A V2 interrupted turn is recovered using its original durable id. Old
+      // queue files are handed off individually, never pasted into a new prompt.
+      const turnId = dual.queue.interrupted(id);
+      const text = resumePromptText(phase, this.collectResumeExtras(id), reason);
+      this.resumingSession.add(id);
+      try {
+        if (turnId) {
+          const runner = this.recoveryRunner(id, cwd, config);
+          await runner.resumeInterrupted(turnId, text, () => this.canRecover(id, runner));
+          if (!this.canRecover(id, runner)) return;
+        } else {
+          this.sendInternal(id, cwd, text, config, { source: 'system' });
+        }
+        this.flushPersistedQueueBeforeSend(id, cwd, config);
+      } catch {
+        this.fallbackResumeInterrupted(id, reason);
+      } finally {
+        this.resumingSession.delete(id);
+      }
+      return;
+    }
     const queued = this.queueStore?.read(id).filter((m) => m.state !== 'started') ?? [];
     const extras = [...this.collectResumeExtras(id), ...queued.map((m) => m.text)];
     const text = resumePromptText(phase, extras, reason);
@@ -6969,18 +7584,34 @@ export class Manager {
     }
   }
 
+  private canRecover(id: string, runner: MainEngine) {
+    return this.runners.get(id) === runner && !this.shuttingDown && !this.isHolding(id) &&
+      !this.isDraining(id) && !this.isQuotaCompactActive(id) && !this.activeHandoffs.has(id) &&
+      !this.compactPrompts.has(id) && !this.compactFlows.has(id) && !this.stops?.get(id)?.error;
+  }
+
+  private recoveryRunner(id: string, cwd: string, config: SessionConfig) {
+    const existing = this.runners.get(id);
+    if (existing) this.checkRunnerAccount(id, existing);
+    const runner = existing ?? this.createEngine(id, cwd, false, config, false);
+    if (!isV2(runner)) throw new Error('会话引擎已变更');
+    if (!existing) this.runners.set(id, runner);
+    return runner;
+  }
+
   /** 检查会话是否存在尚未投递的持久化队列消息（pending / held） */
   private hasUndeliveredPersistedQueue(id: string): boolean {
-    if (!this.queueStore) return false;
-    return this.queueStore.read(id).some((m) => m.state !== 'started');
+    const dual = this.dualFor(id);
+    if (dual && dual.queue.pending(id).length) return true;
+    return this.queueStore?.read(id).some((m) => m.state !== 'started') ?? false;
   }
 
   /**
-   * 无需续接的会话存在重启残留排队消息时：在有人订阅或冷启动时按原顺序重新入队并投递。
+   * 无需续接的会话存在重启残留排队消息时，按原顺序恢复。V2 只在明确的恢复路径调用。
    * 第 1 条开轮消费，第 2 条及以后进入 running 状态下的 runner.send 重新落盘为 pending 并写 CLI stdin。
    */
   private async deliverRecoveredQueue(id: string): Promise<void> {
-    if (this.activeHandoffs.has(id)) return;
+    if (this.activeHandoffs.has(id) || this.activeDualCompact(id)) return;
     if (!this.queueStore || this.deliveringQueue.has(id) || this.isQuotaCompactActive(id)) return;
     if (this.stopUnavailableEngine(id)) return;
     this.deliveringQueue.add(id);
@@ -6993,11 +7624,26 @@ export class Manager {
         } catch { /* ignore */ }
       }
       if (!cwd || !dirExists(cwd)) return;
-      if (this.activeHandoffs.has(id) || this.shuttingDown || this.isHolding(id) || this.pendingResume.has(id) || this.compactFlows.has(id) || this.isQuotaCompactActive(id) || this.stops?.get(id)?.error) return;
+      if (this.activeHandoffs.has(id) || this.shuttingDown || this.isHolding(id) || this.isDraining(id) ||
+          this.pendingResume.has(id) || this.compactFlows.has(id) || this.activeDualCompact(id) ||
+          this.isQuotaCompactActive(id) || this.stops?.get(id)?.error) return;
       const curRunner = this.runners.get(id);
       if (curRunner && curRunner.status !== 'idle') return;
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
+      const dual = this.dualFor(id);
+      if (dual?.queue.blocked(id)) {
+        this.emit(id, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
+        return;
+      }
+      if (dual && dual.queue.pending(id).length) {
+        const runner = this.recoveryRunner(id, cwd, config);
+        if (!this.canRecover(id, runner)) return;
+        await runner.resumeQueue(() => this.canRecover(id, runner));
+        if (!this.canRecover(id, runner)) return;
+      }
       this.flushPersistedQueueBeforeSend(id, cwd, config);
+    } catch {
+      this.emit(id, { t: 'error', message: '恢复队列失败，未确认的消息已保留' });
     } finally {
       this.deliveringQueue.delete(id);
     }
@@ -7006,11 +7652,13 @@ export class Manager {
   /** 同步取出磁盘上该会话的 pending/held 消息并按原顺序送入 runner；若中途抛错，未发出的条目写回磁盘 */
   private flushPersistedQueueBeforeSend(id: string, cwd: string, config: SessionConfig, preserveBinding = false, heldIds?: ReadonlySet<string>): void {
     if (!this.queueStore) return;
-    const queued = this.queueStore.read(id).filter(m => heldIds ? m.state === 'held' && heldIds.has(m.id) : m.state !== 'started');
+    const dual = this.dualFor(id);
+    const entries = this.queueStore.read(id).filter(m => heldIds ? m.state === 'held' && heldIds.has(m.id) : m.state !== 'started');
+    const queued = dual ? dual.queue.unclaimed(id, this.queueStore, entries) : entries;
     if (queued.length === 0) return;
     const prevDelivering = this.deliveringQueue.has(id);
     this.deliveringQueue.add(id);
-    this.queueStore.removeMany(id, new Set(queued.map((m) => m.id)));
+    if (!dual) this.queueStore.removeMany(id, new Set(queued.map((m) => m.id)));
     this.emitQueue(id);
     let idx = 0;
     try {
@@ -7019,12 +7667,12 @@ export class Manager {
         const opts = { msgId: m.id, mode: m.mode, preserveBinding, ...(m.source ? { source: m.source } : {}) };
         if (heldIds && (/^\/compact(?:\s|$)/.test(m.text.trim()) || this.compactFlows.has(id))) {
           this.sendInternal(id, cwd, m.text, config, opts);
-        } else this.sendToRunner(id, cwd, m.text, config, opts);
+        } else this.sendToRunner(id, cwd, m.text, config, dual ? { ...opts, legacy: m } : opts);
       }
     } catch (e) {
       // 将尚未发出的条目写回磁盘，避免丢失
       const rest: QueuedMessage[] = queued.slice(idx);
-      for (const m of rest) this.queueStore.upsert(id, m);
+      if (!dual) for (const m of rest) this.queueStore.upsert(id, m);
       this.emitQueue(id);
       this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -7066,16 +7714,45 @@ export class Manager {
         this.fallbackRestartInterrupted(id);
         continue;
       }
-      const delay = delayIndex * RESUME_STAGGER_MS;
-      delayIndex++;
-      this.pendingResume.add(id);
-      const timer = setTimeout(() => {
-        this.resumeTimers.delete(timer);
-        this.pendingResume.delete(id);
-        void this.resumeSession(id, phase, 'restart', { cwd });
-      }, delay);
-      timer.unref?.();
-      this.resumeTimers.add(timer);
+      this.deferResume(id, delayIndex++, () => this.resumeSession(id, phase, 'restart', { cwd }));
+    }
+  }
+
+  private deferResume(id: string, index: number, resume: () => Promise<void>) {
+    if (this.pendingResume.has(id)) return;
+    const timer = setTimeout(() => {
+      if (this.pendingResume.get(id) !== timer) return;
+      this.pendingResume.delete(id);
+      if (!this.shuttingDown) void resume().catch(error => {
+        if (this.shuttingDown) return;
+        this.emit(id, { t: 'error', message: error instanceof Error ? error.message : '恢复会话失败' });
+        this.dots.markUnread(id);
+      });
+    }, index * RESUME_STAGGER_MS);
+    timer.unref?.();
+    this.pendingResume.set(id, timer);
+  }
+
+  /** An idle session can accept input after draining, without an inflight
+   * turn. Resume only that explicit restart backlog, independently of views. */
+  private recoverIdleRestartQueues() {
+    if (!this.dual || !this.queueStore) return;
+    let index = this.pendingResume.size;
+    for (const id of this.queueStore.listSessions()) {
+      const dual = this.dualFor(id);
+      if (!dual || this.pendingResume.has(id)) continue;
+      const eligible = () => {
+        if (this.store?.state.deleted[id] || this.stops?.get(id) || this.dots.getInflight(id) ||
+            this.hasLiveRunner(id) || this.hasPendingPrompt(id) || this.activeHandoffs.has(id) ||
+            this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id) || !this.configs?.get(id)) return false;
+        const messages = this.queueStore!.read(id);
+        return messages.length > 0 && messages.every(m => m.state === 'held' && m.heldReason === 'restart') &&
+          !dual.queue.outstanding(id);
+      };
+      if (!eligible()) continue;
+      this.deferResume(id, index++, async () => {
+        if (eligible()) await this.resumeSession(id, 'deliver-only', 'restart');
+      });
     }
   }
 
@@ -7092,6 +7769,8 @@ export class Manager {
     for (const id of candidates) {
       if (st.deleted[id] || this.hasLiveRunner(id) || this.drafts.has(id) || this.pendingResume.has(id) || this.isQuotaCompactActive(id)) continue;
       if (this.engines && !this.engines.knownEngineId(id)) continue;
+      const dual = this.dualFor(id);
+      if (dual && this.protectedGhost(id)) continue;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
       if (cwd && !dirExists(cwd)) continue;
       if (this.missingClaudeBinding(id)) continue;
@@ -7099,7 +7778,7 @@ export class Manager {
       try { accountDir = this.sessionAccount(id)?.dir ?? null; }
       catch { continue; } // 账号暂不可用时无法确认历史是否存在，保留记录
       if (this.sessions.locateSync(id, cwd, accountDir)) continue;
-      this.forgetSession(id, { notify: false });
+      this.forgetSession(id, { notify: false, ghost: true });
       cleaned = true;
     }
     if (cleaned) this.notifySidebar();
@@ -7232,14 +7911,30 @@ export class Manager {
 
   /** 到点交接直接登记，其他自动动作仍需满足重试的空闲条件。 */
   async pollRetries(): Promise<void> {
+    if (!this.dual) return this.pollDueRetries();
+    if (this.retryPoll) return this.retryPoll;
+    const work = this.pollDueRetries();
+    this.retryPoll = work;
+    try { await work; }
+    finally { if (this.retryPoll === work) this.retryPoll = undefined; }
+  }
+
+  private async pollDueRetries(): Promise<void> {
     if (this.shuttingDown || this._draining || this._holdForRestart || !this.stops) return;
+    const epoch = this.shutdownEpoch;
     const now = this.now();
     for (const { sessionId, info } of this.stops.list()) {
-      if (this.shuttingDown || this._draining || this._holdForRestart) return;
-      if (this.activeHandoffs.has(sessionId)) continue;
+      if (epoch !== this.shutdownEpoch || this.shuttingDown || this._draining || this._holdForRestart) return;
       if (info.state !== 'waiting' || typeof info.retryAt !== 'number' || info.retryAt > now) continue;
       // 已经到点并失败的动作等用户重新选择，避免每次轮询重复借号。未到点的原排期仍有效。
       if (info.error && info.retryAt <= info.at) continue;
+      if (this.dualFor(sessionId)) {
+        await this.foreground.beforeRetry();
+        if (epoch !== this.shutdownEpoch || this.shuttingDown || this._draining || this._holdForRestart) return;
+        const current = this.stops.get(sessionId);
+        if (!isDeepStrictEqual(current, info) || info.retryAt > this.now()) continue;
+      }
+      if (this.activeHandoffs.has(sessionId)) continue;
       if (this.retrying.has(sessionId)) continue;
       if (info.kind === 'rate_limit' && info.onReset === 'handoff') {
         if (this.stopUnavailableEngine(sessionId)) continue;
@@ -7296,7 +7991,10 @@ export class Manager {
   }
 
   private async executeRetry(id: string, expected: StopInfo, afterQuotaCompact = false): Promise<{ ok: boolean; error?: string }> {
+    if (this.purging.has(id)) return { ok: false, error: '会话正在永久删除' };
+    const epoch = this.shutdownEpoch;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || !this.stops) return { ok: false, error: '服务正在关闭' };
+    if (this.dualFor(id)?.queue.blocked(id)) return { ok: false, error: '上次投递尚未确认，已暂停重试' };
     if (this.retrying.has(id)) return { ok: false, error: '正在重试中' };
     if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
     this.retrying.add(id);
@@ -7306,6 +8004,9 @@ export class Manager {
         try {
           cwd = (await this.sessions.findCwd(id)) ?? undefined;
         } catch { /* ignore */ }
+      }
+      if (epoch !== this.shutdownEpoch || this.shuttingDown || this.isDraining(id) || this.isHolding(id)) {
+        return { ok: false, error: '服务正在关闭或会话正在排空' };
       }
       if (cwd) this.cwdOf.set(id, cwd);
       if (!cwd) {
@@ -7370,6 +8071,8 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    this.shutdownEpoch++;
+    this.foreground.close();
     this.subagentAccountsStopped = true;
     this.subagentAccountsQueued = false;
     this.lastSubagentAccounts = undefined;
@@ -7384,8 +8087,7 @@ export class Manager {
       this.retryPollRegistered = false;
     }
     this.turnEndListeners.clear();
-    for (const t of this.resumeTimers) clearTimeout(t);
-    this.resumeTimers.clear();
+    for (const t of this.pendingResume.values()) clearTimeout(t);
     this.pendingResume.clear();
     for (const entry of this.compactPrompts.values()) this.clearCompactPromptTimer(entry);
     this.compactPrompts.clear();
@@ -7401,7 +8103,10 @@ export class Manager {
       }
       await this.stopRunners(timeoutMs);
     } finally {
-      this.shuttingDown = false;
+      if (this.activePurges.size) await Promise.all(this.activePurges);
+      // startServer disposes its runtime after this method returns. A late
+      // exit must not spawn another CLI while the account services close.
+      if (!this.dual) this.shuttingDown = false;
     }
   }
 
@@ -7479,6 +8184,7 @@ export class Manager {
 
   /** 清理单个会话与账号相关的内存缓存（换号后下次启动重新采集） */
   clearSessionAccountCache(id: string): void {
+    this.capabilities?.forget(id);
     this.cancelLiveContext(id);
     this.cancelMcpRetry(id);
     this.eventNames.delete(id);
@@ -7593,6 +8299,18 @@ export class Manager {
       (this.runners.get(id)?.status === 'running' && this.compression.snapshot(id)?.phase === 'compact');
   }
 
+  private dualHandoffConflict(id: string): string | undefined {
+    const dual = this.dualFor(id);
+    if (!dual) return;
+    if (dual.queue.blocked(id)) return '上次投递尚未确认，暂时无法交接';
+    // Runtime-owned inputs cannot be reclaimed by the legacy queue. Never
+    // copy them, or allow the organizing command to overtake their owner.
+    if (dual.queue.hasQueue(id) || this.runners.get(id)?.queueItems().length) return '请先处理当前引擎的排队消息，再交接';
+    if (this.runners.get(id)?.promptItems().length || this.promptStore?.read(id).prompts.length) {
+      return '请先处理当前会话的待答复请求，再交接';
+    }
+  }
+
   /** 已经排队的消息留在原会话，可撤回，不能在整理前抢开下一轮。 */
   private holdHandoffQueue(id: string, active: ActiveHandoff): void {
     const card = this.dismissCompactPrompt(id);
@@ -7619,12 +8337,14 @@ export class Manager {
     active.pausing = undefined;
     if (!runner || this.runners.get(id) !== runner || this.isDraining(id)) return;
     runner.setDraining(false);
-    runner.clearHeldForRestart();
+    if (!isV2(runner)) runner.clearHeldForRestart();
   }
 
   /** 等待两个独立事件：主轮停在工具边界、最后一个委派自然结束。不等空闲时长，不强停。 */
   private async waitForHandoff(id: string, active: ActiveHandoff, delivering = false): Promise<void> {
     while (this.activeHandoffs.get(id) === active) {
+      const conflict = this.dualHandoffConflict(id);
+      if (conflict) throw new HttpError(409, conflict);
       const replacing = !delivering && this.replacingRunner.get(id);
       if (!replacing && !this.handoffTransition(id)) {
         const r = this.runners.get(id);
@@ -7660,6 +8380,13 @@ export class Manager {
     req: HandoffPref,
     opts: HandoffOptions = {},
   ): Promise<SwitchAccountResult & { wrapping?: number }> {
+    if (this.purging.has(id)) return { ok: false, error: '会话正在永久删除', code: 409 };
+    const done = this.trackSessionWork(id);
+    try { return await this.beginHandoff(id, req, opts); }
+    finally { done(); }
+  }
+
+  private async beginHandoff(id: string, req: HandoffPref, opts: HandoffOptions): Promise<SwitchAccountResult & { wrapping?: number }> {
     if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
     if (this.shuttingDown) return { ok: false, error: '服务正在关闭', code: 409 };
     const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.stops?.get(id)?.cwd ?? await this.sessions.findCwd(id);
@@ -7668,6 +8395,8 @@ export class Manager {
     if (existing) return existing.info.state === 'wrapping'
       ? { ok: true, wrapping: existing.info.remaining ?? 0 } : { ok: true };
     const engine = this.engineIdOf(id);
+    const conflict = this.dualHandoffConflict(id);
+    if (conflict) return { ok: false, code: 409, error: conflict };
     if (req.organize.engine !== undefined && req.organize.engine !== engine) {
       return { ok: false, error: '整理引擎必须与原会话一致', code: 400 };
     }
@@ -7736,6 +8465,8 @@ export class Manager {
           const valid = validate();
           if (!valid.ok) throw new Error(valid.error);
         }
+        const conflict = this.dualHandoffConflict(id);
+        if (conflict) throw new HttpError(409, conflict);
         this.updateHandoff(id, active, { state: 'preparing' });
         const result = await this.prepareHandoff(id, cwd, req, fromAccount, active, opts);
         if (!result.ok) this.failHandoff(id, active, result.error);
@@ -8206,6 +8937,8 @@ export class Manager {
   }
 
   private checkAccountSwitch(id: string, target: string, opts: { model?: string; effort?: Effort; run?: boolean }): SwitchAccountResult {
+    const conflict = this.switchConflict(id);
+    if (conflict) return { ok: false, error: conflict, code: 409 };
     if (this.isQuotaCompactActive(id)) return { ok: false, error: '会话正在压缩并切回原账号', code: 409 };
     const engine = this.engineIdOf(id);
     const current = this.sessionConfigOf(id);
@@ -8240,6 +8973,20 @@ export class Manager {
     return this.performAccountSwitch(id, target, opts);
   }
 
+  /** Both the immediate 202 validation and the actual switch must observe
+   * the same holds, including changes while waiting for a safe point. */
+  private switchConflict(id: string, quota = false): string | undefined {
+    if (this.purging.has(id)) return '会话正在永久删除';
+    const dual = this.dualFor(id);
+    if (!dual) return;
+    if (this.replacingRunner.has(id)) return '会话正在更换进程，暂时无法切换账号';
+    if (!quota && this.activeDualCompact(id)) return '请先处理当前压缩请求，再切换账号';
+    const status = this.runners.get(id)?.status;
+    if (!quota && status !== 'running' && status !== 'starting' && dual.queue.blocked(id)) {
+      return '上次投递尚未确认，暂时无法切换账号';
+    }
+  }
+
   private performAccountSwitch(
     id: string,
     target: string,
@@ -8247,6 +8994,8 @@ export class Manager {
     quota?: QuotaCompactSnapshot,
     loadSession = true,
   ): Promise<SwitchAccountResult> {
+    const conflict = this.switchConflict(id, !!quota);
+    if (conflict) return Promise.resolve({ ok: false, code: 409, error: conflict });
     const existing = this.activeAccountSwitches.get(id);
     if (existing) {
       if (existing.to === target) {
@@ -8319,6 +9068,7 @@ export class Manager {
     const run = async (): Promise<SwitchAccountResult> => {
       let drainStarted = false;
       let bindWritten = false;
+      let runtimeMoved = false;
       let sourceUse: AccountUseLease | null = null;
       let targetUse: AccountUseLease | null = null;
       let rebindOnly = false;
@@ -8404,7 +9154,9 @@ export class Manager {
         }
 
         checkUse();
-        const recheck = native || quota ? validate() : this.accounts!.validateTarget?.(target);
+        const held = this.switchConflict(id, !!quota);
+        const recheck = held ? { ok: false, code: 409 as const, error: held }
+          : native || quota ? validate() : this.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
           this.cancelSessionDrain(id, { release: !quota && !rebindOnly });
@@ -8434,7 +9186,13 @@ export class Manager {
 
         const latest = this.knownBinding(id);
         if (native && !rebindOnly && (!previous || !latest?.nativeId)) throw new Error('缺少原生会话或配置');
-        if (!rebindOnly && latest?.engine === 'codex' && latest.nativeId) {
+        const dual = this.dualFor(id);
+        if (dual?.local.store.get(id)) {
+          if (rebindOnly) throw new Error(ACCOUNT_UNAVAILABLE);
+          await dual.switchAccount(id, from, target);
+          runtimeMoved = true;
+          checkUse();
+        } else if (!rebindOnly && latest?.engine === 'codex' && latest.nativeId) {
           const copied = await migrateCodexSession({ sessionId: latest.nativeId, cwd: cwd ?? '', fromAccountId: from, toAccountId: target });
           if (!copied.ok) {
             // 迁移器只有文本原因，只识别确定的缺失记录，不透传任何原文。
@@ -8507,6 +9265,17 @@ export class Manager {
         if (outcome === 'idle' && !hasPrompt) maybeRun();
         return { ok: true };
       } catch {
+        if (runtimeMoved) {
+          try {
+            await this.awaitRunnerExit(id);
+            await this.dual!.switchAccount(id, target, from);
+          } catch {
+            // Do not resume against a binding that may have changed underneath us.
+            failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
+            this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: failure });
+            return { ok: false, error: failure, code: 409 };
+          }
+        }
         if (bindWritten) {
           try {
             if (native) {
@@ -8605,6 +9374,7 @@ export class Manager {
     // Detach flows before shutdown callbacks can deliver held messages to a dying runner.
     this.compression.clear();
     await this.stopRunners(timeoutMs);
+    this.capabilities?.reset();
     for (const id of [...this.ctxLive.keys()]) this.cancelLiveContext(id);
     for (const id of [...this.mcpRetry.keys()]) this.cancelMcpRetry(id);
     this.settingsCache.clear();
@@ -8629,6 +9399,7 @@ export class Manager {
    * match 收到进程的账号 id（没有账号信息的进程为 null）。
    */
   async stopAccounts(match: (accountId: string | null) => boolean, timeoutMs = 5000): Promise<void> {
+    this.capabilities?.forgetAccounts(match);
     const rs = [...this.runners.values()].filter((r) => match(r.accountId));
     if (!rs.length) return;
     for (const r of rs) {
@@ -8642,9 +9413,11 @@ export class Manager {
     for (const r of rs) {
       if (this.runners.get(r.sessionId) === r) {
         r.killSync();
+        if (isV2(r) && !r.exited) throw new HttpError(409, '会话尚未退出，已保留原账号占用');
         this.runners.delete(r.sessionId);
       }
       const id = r.sessionId;
+      this.capabilities?.forget(id);
       this.cancelLiveContext(id);
       this.cancelMcpRetry(id);
       this.settingsCache.delete(id);

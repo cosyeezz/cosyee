@@ -1157,6 +1157,26 @@ describe('协议不兼容 / 模型 / 账号读取', () => {
     children.forEach(c => c.crash());
   });
 
+  it('最终停服等待枚举进程的 close，阻止关停后再次拉起', async () => {
+    const kill = vi.fn();
+    const { pool, children } = h({ kill }, m => m.method === 'model/list'
+      ? { result: { data: [{ id: 'm', model: 'm', displayName: 'M' }], nextCursor: null } } : undefined);
+    const opts = { execPath: 'codex', cwd: process.cwd(), refresh: true };
+    await pool.models(opts);
+    const closed = vi.fn();
+    const before = pool.close();
+    expect(pool.close()).toBe(before);
+    void before.then(closed);
+    expect(kill).toHaveBeenCalledTimes(1);
+    children[0]!.emit('exit', 0);
+    await expect(pool.models(opts)).rejects.toThrow('已关闭');
+    expect(closed).not.toHaveBeenCalled();
+    expect(children).toHaveLength(1);
+    children[0]!.crash(0);
+    await before;
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
   it('model/list 分页拉全并缓存；refresh 强制重取；readAccount 解析登录态', async () => {
     const { pool, all } = h({}, (m) => {
       if (m.method === 'model/list') {

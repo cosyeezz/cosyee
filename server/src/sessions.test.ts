@@ -479,6 +479,192 @@ describe('fork', () => {
     expect(fs.readdirSync(dir).length).toBe(before);
   });
 
+  it('预检后目标被抢占：409，不覆盖对方文件，释放自己的临时文件', async () => {
+    const id = 'dddddddd-0000-4000-8000-000000000031';
+    const file = path.join(dir, `${id}.jsonl`);
+    await sessions.scan(SRC, CWD);
+    const open = fs.createReadStream;
+    const spy = vi.spyOn(fs, 'createReadStream').mockImplementationOnce((source, opts) => {
+      fs.writeFileSync(file, 'other', { flag: 'wx' });
+      return open(source, opts);
+    });
+    try {
+      await expect(sessions.fork(SRC, CWD, U2, id)).rejects.toMatchObject({ status: 409 });
+      expect(fs.readFileSync(file, 'utf8')).toBe('other');
+      expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('同卷发布瞬间目标首次可见即为带标题的完整历史，不再打开目标写入', async () => {
+    const id = 'dddddddd-0000-4000-8000-000000000039';
+    const file = path.join(dir, `${id}.jsonl`);
+    const link = fs.promises.link;
+    const open = vi.spyOn(fs.promises, 'open');
+    const publish = vi.spyOn(fs.promises, 'link').mockImplementationOnce(async (from, to) => {
+      expect([from, to]).toEqual([`${file}.tmp`, file]);
+      expect(fs.existsSync(file)).toBe(false);
+      const bytes = fs.readFileSync(from);
+      await link(from, to);
+      expect(fs.readFileSync(file)).toEqual(bytes);
+      expect(fs.statSync(file, { bigint: true }).ino).toBe(fs.statSync(from, { bigint: true }).ino);
+      expect(read(id).map(row => row.type)).toEqual([
+        'session-owner', 'user', 'attachment', 'assistant', 'custom-title', 'agent-name',
+      ]);
+    });
+    try {
+      await sessions.fork(SRC, CWD, U2, id);
+      expect(publish).toHaveBeenCalledOnce();
+      expect(open.mock.calls.some(([name]) => name === file)).toBe(false);
+      expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    } finally {
+      publish.mockRestore();
+      open.mockRestore();
+    }
+  });
+
+  it.each(['EEXIST', 'EIO'])('发布失败 %s 不回退复制、不删对方文件', async code => {
+    const id = code === 'EEXIST' ? 'dddddddd-0000-4000-8000-000000000040' : 'dddddddd-0000-4000-8000-000000000041';
+    const file = path.join(dir, `${id}.jsonl`);
+    const open = vi.spyOn(fs.promises, 'open');
+    const publish = vi.spyOn(fs.promises, 'link').mockImplementationOnce(async () => {
+      fs.writeFileSync(file, 'other', { flag: 'wx' });
+      throw Object.assign(new Error(code), { code });
+    });
+    try {
+      await expect(sessions.fork(SRC, CWD, U2, id)).rejects.toMatchObject(code === 'EEXIST' ? { status: 409 } : { code });
+      expect(open.mock.calls.some(([name]) => name === file)).toBe(false);
+      expect(fs.readFileSync(file, 'utf8')).toBe('other');
+      expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    } finally {
+      publish.mockRestore();
+      open.mockRestore();
+    }
+  });
+
+  it('链接后目标被替换：拒绝登记，保留替换文件，仅释放原临时名', async () => {
+    const id = 'dddddddd-0000-4000-8000-000000000043';
+    const file = path.join(dir, `${id}.jsonl`);
+    const link = fs.promises.link;
+    const publish = vi.spyOn(fs.promises, 'link').mockImplementationOnce(async (from, to) => {
+      expect([from, to]).toEqual([`${file}.tmp`, file]);
+      await link(from, to);
+      fs.renameSync(file, `${file}.moved`);
+      fs.writeFileSync(file, 'other', { flag: 'wx' });
+    });
+    try {
+      await expect(sessions.fork(SRC, CWD, U2, id)).rejects.toMatchObject({ status: 409 });
+      expect(sessions.titles.lookup(id, CWD)).toBeUndefined();
+      expect(fs.readFileSync(file, 'utf8')).toBe('other');
+      expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
+  it('无硬链接权限时仍可独占复制完整分支', async () => {
+    const id = 'dddddddd-0000-4000-8000-000000000042';
+    const publish = vi.spyOn(fs.promises, 'link').mockRejectedValueOnce(Object.assign(new Error(), { code: 'EPERM' }));
+    try {
+      await sessions.fork(SRC, CWD, U2, id);
+      expect(publish).toHaveBeenCalledOnce();
+      expect(read(id).map(row => row.type)).toEqual([
+        'session-owner', 'user', 'attachment', 'assistant', 'custom-title', 'agent-name',
+      ]);
+      expect(fs.existsSync(path.join(dir, `${id}.jsonl.tmp`))).toBe(false);
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
+  it('源读取失败回收临时文件，不发布目标', async () => {
+    const id = 'dddddddd-0000-4000-8000-000000000038';
+    const file = path.join(dir, `${id}.jsonl`);
+    await sessions.scan(SRC, CWD);
+    const open = fs.createReadStream;
+    const spy = vi.spyOn(fs, 'createReadStream').mockImplementationOnce(() => open(`${file}.missing`));
+    try {
+      await expect(sessions.fork(SRC, CWD, U2, id)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(fs.existsSync(file)).toBe(false);
+      expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([['title', '35'], ['copy', '36'], ['replace', '37']])('写出故障 %s：不留孤儿，保留替换后的临时文件', async (stage, suffix) => {
+    const id = `dddddddd-0000-4000-8000-0000000000${suffix}`;
+    const file = path.join(dir, `${id}.jsonl`);
+    const publish = stage === 'copy'
+      ? vi.spyOn(fs.promises, 'link').mockRejectedValueOnce(Object.assign(new Error(), { code: 'ENOTSUP' }))
+      : undefined;
+    const open = fs.promises.open;
+    const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (name, flags, mode) => {
+      const handle = await open(name, flags, mode);
+      if (name === file && stage === 'copy') {
+        vi.spyOn(handle, 'writeFile').mockRejectedValueOnce(new Error('copy failed'));
+      } else if (name === `${file}.tmp` && stage !== 'copy') {
+        const write = handle.writeFile.bind(handle);
+        vi.spyOn(handle, 'writeFile').mockImplementation(async (data, opts) => {
+          if (String(data).includes('"agent-name"')) {
+            if (stage === 'replace') {
+              fs.renameSync(`${file}.tmp`, `${file}.moved`);
+              fs.writeFileSync(`${file}.tmp`, 'other', { flag: 'wx' });
+            }
+            throw new Error('title failed');
+          }
+          return write(data, opts);
+        });
+      }
+      return handle;
+    });
+    try {
+      await expect(sessions.fork(SRC, CWD, U2, id)).rejects.toThrow(stage === 'copy' ? 'copy failed' : 'title failed');
+      expect(fs.existsSync(file)).toBe(false);
+      if (stage === 'replace') expect(fs.readFileSync(`${file}.tmp`, 'utf8')).toBe('other');
+      else expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+    } finally {
+      publish?.mockRestore();
+      spy.mockRestore();
+    }
+  });
+
+  it('同编号并发只发布一份完整分支，另一方返回 409', async () => {
+    const id = 'dddddddd-0000-4000-8000-000000000032';
+    const results = await Promise.allSettled([U2, U3].map(target => sessions.fork(SRC, CWD, target, id)));
+    const winner = results.findIndex(r => r.status === 'fulfilled');
+    expect(winner).not.toBe(-1);
+    expect(results[1 - winner]).toMatchObject({ status: 'rejected', reason: { status: 409 } });
+    const rows = read(id);
+    expect(rows.filter(r => r.type === 'user').map(r => r.uuid)).toEqual(winner === 0 ? [U1] : [U1, U2]);
+    expect(rows.slice(-2)).toEqual([
+      { type: 'custom-title', customTitle: '分支 · 源标题', sessionId: id },
+      { type: 'agent-name', agentName: '分支 · 源标题', sessionId: id },
+    ]);
+    expect(fs.existsSync(path.join(dir, `${id}.jsonl.tmp`))).toBe(false);
+  });
+
+  it.each([false, true])('标题登记失败只回收本次文件（目标已替换：%s）', async replaced => {
+    const id = replaced ? 'dddddddd-0000-4000-8000-000000000033' : 'dddddddd-0000-4000-8000-000000000034';
+    const file = path.join(dir, `${id}.jsonl`);
+    const spy = vi.spyOn(sessions.titles, 'seed').mockImplementationOnce(() => {
+      if (replaced) {
+        fs.renameSync(file, `${file}.moved`);
+        fs.writeFileSync(file, 'other', { flag: 'wx' });
+      }
+      throw new Error('seed failed');
+    });
+    try {
+      await expect(sessions.fork(SRC, CWD, U2, id)).rejects.toThrow('seed failed');
+      expect(fs.existsSync(`${file}.tmp`)).toBe(false);
+      if (replaced) expect(fs.readFileSync(file, 'utf8')).toBe('other');
+      else expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('插话（queued_command 附件，source_uuid 是消息 id）：从附件之前截断', async () => {
     const SRC2 = 'dddddddd-0000-4000-8000-000000000005';
     const S1 = '11111111-0000-4000-8000-0000000000b1';

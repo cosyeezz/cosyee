@@ -1,0 +1,276 @@
+import { lstatSync, mkdirSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { claudeEnv, resolveClaude } from '../../claude/bin.js';
+import { resolveCodexInfo } from '../../delegate/codex.js';
+import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
+import { createClaudeAdapter } from '../adapters/claude/index.js';
+import { createCodexAdapter } from '../adapters/codex/index.js';
+import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
+import { migrateWithGate, withAccount } from '../runtime/gate.js';
+import { RuntimeRegistry } from '../runtime/index.js';
+import type { Session } from '../runtime/session.js';
+import type { RecordData } from '../runtime/store.js';
+import { localSpawn } from './localProcess.js';
+import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+
+export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+const machine = 'local';
+const validPiFile = (id: string) => /^[\w-][\w.-]{0,233}\.jsonl$/.test(id) && !id.includes('..')
+  && !/^(con|aux|nul|prn|com[0-9]|lpt[0-9])\./i.test(id);
+function piPublished(dir: string | undefined, id: string) {
+  if (!dir || !validPiFile(id)) return false;
+  try {
+    const sessions = path.join(dir, 'sessions');
+    if (!lstatSync(dir).isDirectory() || !lstatSync(sessions).isDirectory()) return false;
+    const file = lstatSync(path.join(sessions, id));
+    return file.isFile() && file.nlink === 1 && file.size > 0;
+  } catch { return false; }
+}
+const conflict = () => fault('CONFLICT', '会话、账号、原生编号或工作目录已变更');
+const unavailable = () => fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
+
+// A successful stdin write is not proof that Claude has published the JSONL yet.
+function published(id: string, cwd: string) {
+  if (!isSessionUuid(id)) return false;
+  return encodeCwdCandidates(cwd).some(name => {
+    const dir = path.join(baseClaudeHome(), 'projects', name);
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
+    const file = lstatSync(path.join(dir, id + '.jsonl'), { throwIfNoEntry: false });
+    return file?.isFile() && file.size > 0;
+  });
+}
+
+function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapter {
+  const type = adapter.type === 'claude' ? 'claude' : 'codex';
+  return { ...adapter, async createDriver(ctx) {
+    const command = type === 'claude' ? resolveClaude() : resolveCodexInfo()?.execPath;
+    if (!command) throw fault('ENGINE_UNAVAILABLE', '找不到本机引擎');
+    const driver = await adapter.createDriver({ ...ctx, cli: { command } });
+    if (o.models) driver.models = a => o.models!(type, a.accountId);
+    return driver;
+  } };
+}
+
+type Owner = { context: LocalDualContext; session: Session; unregister(): void; reported?: string };
+
+export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
+  if (o.piAdapter && o.piAdapter.type !== 'pi') throw fault('INVALID_ARGUMENT', 'Pi 适配器类型不符');
+  const routing = o.routing;
+  if (routing && (routing.machine !== machine || !routing.gate || !routing.bindings ||
+      (o.gate && routing.gate !== o.gate))) {
+    throw fault('INVALID_ARGUMENT', '账号门控与执行环境不一致');
+  }
+  const database = o.database ?? path.join(cosyeeHome(), 'engine-local-dual.sqlite');
+  if (!path.isAbsolute(database)) throw fault('INVALID_ARGUMENT', '需要独立引擎数据库绝对路径');
+  mkdirSync(path.dirname(database), { recursive: true, mode: 0o700 });
+  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, ...(o.phase3 ? { phase3: o.phase3 } : {}) });
+  const piHomes = new Map<string, string>();
+  const owners = new Map<string, Owner>();
+  const pending = new Map<string, Promise<void>>();
+  const claims = new Map<string, LocalDualContext>();
+  let disposed: Promise<void> | undefined;
+  const registry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
+    callTool: tools.callTool, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
+    sandbox: routing?.sandbox,
+    bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
+    async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
+  });
+  function piOwner(id: string): { accountId: string; cwd: string } | undefined {
+    const session = registry.peekLocal(id);
+    if (!session) return;
+    session.check();
+    const { account, cwd, sessionId } = session.record;
+    if (sessionId === id && account.machine === machine && account.type === 'pi') return { accountId: account.accountId, cwd };
+  }
+  const { store } = registry;
+  const { accounts, codexAccounts } = o;
+  registry.register(localAdapter(createClaudeAdapter({ machine, accounts,
+    resolveApi: (id, dir) => accounts.resolveApi(id, dir),
+    async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
+    legacy: id => {
+      const c = claims.get(id);
+      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : undefined;
+    },
+    placement: () => registry.placement,
+    async bindBridge({ claude, upstream }) {
+      const dir = accounts.dirFor(claude.accountId);
+      if (!dir) throw unavailable();
+      claudeEnv(dir); // server's existing per-account Kiro / CodeBuddy hook updates the port.
+      const api = accounts.resolveApi(claude.accountId, dir);
+      if (!api || (api.codebuddy ? api.codebuddy.accountId !== upstream.accountId || upstream.type !== 'codebuddy'
+        : !api.kiro || upstream.type !== 'kirocli' || upstream.accountId !== claude.accountId)) throw unavailable();
+      return api.baseUrl;
+    },
+  }), o));
+  registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
+    accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
+    async legacy(id) {
+      const c = claims.get(id);
+      if (c?.engine !== 'codex' || !c.nativeId) return null;
+      return { engine: c.engine, accountId: c.accountId, nativeId: c.nativeId, cwd: c.init.cwd, kind: 'chat' };
+    },
+  }), o));
+
+  if (o.piAdapter) registry.register(o.piAdapter);
+
+  function serial<T>(id: string, run: () => Promise<T>): Promise<T> {
+    if (disposed) return Promise.reject(fault('ENGINE_UNAVAILABLE', '本机引擎已关闭'));
+    const result = (pending.get(id) ?? Promise.resolve()).then(run);
+    const end = () => { if (pending.get(id) === tail) pending.delete(id); };
+    const tail = result.then(end, end);
+    pending.set(id, tail);
+    return result;
+  }
+  registry.watch(change => {
+    if (change.kind === 'accounts' && change.type === 'pi' && change.machine === machine) piHomes.clear();
+  });
+  function nativeId(id: string) {
+    const row = store.get(id);
+    if (!row?.native || row.account.machine !== machine || row.kind !== 'chat') return;
+    if (row.account.type === 'claude') return row.native.kind === 'claude' && published(row.native.id, row.cwd) ? row.native.id : undefined;
+    if (row.account.type === 'pi' && row.native.kind === 'file' && piPublished(piHomes.get(row.account.accountId), row.native.id)) return row.native.id;
+    if (row.account.type === 'codex' && row.native.kind === 'thread') return row.native.id;
+  }
+  function report(owner: Owner) {
+    const id = owner.session.record.native?.id;
+    if (!id || owner.reported === id || nativeId(owner.session.sessionId) !== id) return;
+    owner.context.onNativeId(id);
+    owner.reported = id;
+  }
+  registry.watch(change => {
+    if (change.kind !== 'session') return;
+    const owner = owners.get(change.info.sessionId);
+    if (owner) report(owner);
+  });
+  async function directory(engine: string, id: string) {
+    if (!isSafeId(id)) throw unavailable();
+    if (engine === 'claude') {
+      const dir = accounts.dirFor(id);
+      if (dir === undefined) throw unavailable();
+      return dir;
+    }
+    if (engine === 'pi') {
+      if (!o.piAdapter) throw unavailable();
+      const { home } = await o.piAdapter.site(id, 'host');
+      if (!home || !path.isAbsolute(home)) throw unavailable();
+      return home;
+    }
+    const entry = codexAccounts.accountFor(id);
+    if (engine !== 'codex' || !entry?.dir || entry.id !== id) throw unavailable();
+    return entry.dir;
+  }
+  function checkRecord(c: LocalDualContext, row: RecordData | undefined) {
+    const { engine, init, accountId } = c;
+    const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : 'thread';
+    if (row && (row.sessionId !== init.sessionId || row.kind !== 'chat' || row.ephemeral || row.cwd !== init.cwd ||
+      row.account.machine !== machine || row.account.type !== engine || row.account.accountId !== accountId ||
+      (c.nativeId !== undefined && c.nativeId !== row.native?.id) ||
+      (row.native && (row.native.kind !== kind || (engine === 'pi' && !validPiFile(row.native.id)))))) throw conflict();
+  }
+  async function check(c: LocalDualContext, row?: RecordData) {
+    const { engine, init, accountId } = c;
+    if (engine === 'pi' && !init.account) throw unavailable();
+    const dir = await directory(engine, accountId);
+    if (init.account && (init.account.id !== accountId || init.account.dir !== dir)) throw conflict();
+    checkRecord(c, row);
+    if (engine === 'pi' && dir) {
+      if (row?.native && !piPublished(dir, row.native.id)) throw fault('SESSION_NOT_FOUND', 'Pi 原生会话不可用');
+      piHomes.set(accountId, dir);
+    }
+    if (engine === 'claude') {
+      const bound = accounts.sessionAccountState(init.sessionId);
+      if (bound.missing || bound.id !== accountId) throw unavailable();
+    }
+  }
+  async function acquire(c: LocalDualContext): Promise<EngineSession> {
+    const { engine, accountId, init, nativeId: requested } = c;
+    const { sessionId: id, cwd, config } = init;
+    if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (engine === 'pi' ? !validPiFile(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
+        (engine === 'claude' && !isSessionUuid(requested ?? id))) throw fault('INVALID_ARGUMENT', '会话编号或目录不合法');
+    const before = store.get(id);
+    await check(c, before);
+    const prior = owners.get(id);
+    if (prior && prior.context.init !== init) throw conflict();
+    const local = await registry.get(engine);
+    const account = await local.account({ type: engine, machine, accountId });
+    return withAccount(registry.gate, account, '本机会话登记', async () => {
+      if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw fault('INVALID_ARGUMENT', '工作目录不可用');
+      if (prior) { await check(c, prior.session.record); prior.session.check(); return prior.session; }
+      if (o.models && config.model) {
+        const model = (await o.models(engine, accountId)).find(m => m.id === config.model);
+        if (!model) throw fault('MODEL_UNAVAILABLE', '指定模型不可用');
+        if (config.effort && !model.efforts.includes(config.effort)) throw fault('UNSUPPORTED', '思考强度不可用');
+      }
+      if (before?.native && nativeId(id) !== before.native.id) throw fault('SESSION_NOT_FOUND', '原生记录尚未落盘或已丢失');
+      const legacy = requested ?? (engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
+      let adopted;
+      if (!before && legacy) {
+        const key = engine === 'claude' ? legacy : id;
+        if (claims.has(key)) throw conflict();
+        claims.set(key, c);
+        try { adopted = await local.adapter.adopt?.(key); } finally { claims.delete(key); }
+        if (!adopted || (engine === 'pi' && adopted.native.kind !== 'file') || adopted.native.id !== legacy || adopted.accountId !== accountId || adopted.cwd !== cwd ||
+            adopted.kind !== 'chat') throw fault('SESSION_NOT_FOUND', '无法认领已有会话');
+      } else if (!before && !init.isNew) throw fault('SESSION_NOT_FOUND', '缺少已有会话的原生编号');
+      await check(c, before);
+      if (!isDeepStrictEqual(store.get(id), before)) throw conflict();
+      if (engine === 'pi' && adopted && !piPublished(piHomes.get(accountId), adopted.native.id)) {
+        throw fault('SESSION_NOT_FOUND', 'Pi 原生会话尚未落盘');
+      }
+      const unregister = tools.register(c);
+      try {
+        const session = before ? registry.localSession(id) : registry.add(local, {
+          sessionId: id, cwd, kind: 'chat', account, model: config.model ?? adopted?.model ?? '', effort: config.effort ?? undefined,
+        }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });
+        if (!session) throw conflict();
+        checkRecord(c, session.record);
+        const owner = { session, context: c, unregister, reported: requested };
+        report(owner);
+        owners.set(id, owner);
+        return session;
+      } catch (error) { unregister(); throw error; }
+    });
+  }
+  async function release(id: string, expected?: EngineSession) {
+    const owner = owners.get(id);
+    if (!owner || (expected && owner.session !== expected)) return;
+    const { session } = owner;
+    if (session.live || session.busy || session.current.status !== 'exited') await session.close();
+    if (session.live || registry.gate.holders(session.record.account).some(h => h.sessionId === id)) throw conflict();
+    report(owner);
+    owner.unregister();
+    owners.delete(id);
+    if (registry.isCurrent(session)) registry.forget(session);
+  }
+  async function switchAccount(id: string, from: string, to: string) {
+    const row = store.get(id);
+    if (!row || row.kind !== 'chat' || row.account.machine !== machine || row.account.accountId !== from ||
+        owners.has(id) || registry.peekLocal(id) || store.hasAnyInflight(id) || store.receipts.hasPending(id) ||
+        store.pending(id).length || row.requests?.length) throw conflict();
+    const local = await registry.get(row.account.type);
+    await directory(local.type, to);
+    const account = await local.account({ ...row.account, accountId: to });
+    if (from === to) return;
+    await migrateWithGate(registry.gate, row.account, account, async () => {
+      if (row.native && !local.adapter.migrate) throw fault('UNSUPPORTED', '不能迁移此会话');
+      const native = row.native && await local.adapter.migrate!({ native: row.native, from, to, cwd: row.cwd });
+      store.transaction(() => {
+        if (!isDeepStrictEqual(row, store.get(id)) || registry.peekLocal(id) || store.hasAnyInflight(id) ||
+            store.receipts.hasPending(id) || store.pending(id).length || !store.save({ ...row, account, native }, row, 'switch')) throw conflict();
+      });
+    });
+  }
+  return { registry, store, nativeId,
+    open: c => serial(c.init.sessionId, () => acquire(c)),
+    release: (id, expected) => serial(id, () => release(id, expected)),
+    switchAccount: (id, from, to) => serial(id, () => switchAccount(id, from, to)),
+    dispose() {
+      return disposed ??= Promise.all([...pending.values()]).then(async () => {
+        await Promise.all([...owners.keys()].map(id => release(id)));
+        await registry.dispose();
+      });
+    },
+  };
+}

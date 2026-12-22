@@ -29,7 +29,7 @@ export type ScriptStep =
   | { kind: 'tool'; name: string; input?: Record<string, unknown>; result: string }
   | { kind: 'question'; questions: AskQuestion[] }
   | { kind: 'plan'; plan: string }
-  | { kind: 'gate'; id: string }
+  | { kind: 'gate'; id: string; holdAfterInterrupt?: boolean }
   | { kind: 'fail'; code: EngineErrorCode; retryAt?: number }
   | { kind: 'crash' }
   /** 当前回合结束后完成任务并触发引擎自发回合，消耗下一份剧本。 */

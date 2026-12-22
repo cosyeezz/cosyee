@@ -13,7 +13,7 @@ import { ensurePiAgentDir, piAccountEnv } from '../../accounts/pi-env.js';
 import { ensurePiCustomCapabilities, readPiCapabilities } from '../../accounts/pi-status.js';
 import { killTreeSync } from '../../claude/bin.js';
 import { renderDecisions } from '../../claude/decisionStore.js';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit, RunnerStopInfo } from '../../claude/runner.js';
 import type { StartInputSource } from '../../claude/startInputs.js';
 import { stripInheritedIdentity } from '../../delegate/backend.js';
 import { piSpawnSpec, resolvePiInfo } from '../../delegate/pi.js';
@@ -26,6 +26,7 @@ import { PiUsageAdapter } from '../../delegate/usage/piUsage.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome, cosyeeHome } from '../../paths.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
+import { discoveryPrompt } from '../../capabilities/bridge.js';
 import { joinPromptSegments, visibleSkills, type SkillScope } from '../../systemPrompt/assemble.js';
 import type { Json } from '../../transcript.js';
 import { hostBridgeTools } from '../kit/catalog.js';
@@ -100,6 +101,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   startPeerPrompt: string | null = null;
   private deny: string[];
   private bridge: PiBridge;
+  get toolState() { return this.bridge.toolState; }
   get toolExposure() {
     return this.bridge.activeTools.length ? { active: this.bridge.activeTools } : {};
   }
@@ -173,6 +175,13 @@ export class PiEngine extends EngineCore implements MainEngine {
     this.deny = [...deny];
     this.profileId = profileId;
     this.syncInputsChanged();
+    await this.bridge.refreshTools();
+  }
+
+  override setConfig(config: SessionConfig) {
+    const previous = this.config.permissionMode;
+    super.setConfig(config);
+    if (this.config.permissionMode !== previous) void this.bridge.refreshTools();
   }
 
   private startInputSources(): StartInputSource[] {
@@ -187,8 +196,10 @@ export class PiEngine extends EngineCore implements MainEngine {
   }
 
   skills(): SkillScope {
-    return { cwd: this.cwd, configDir: baseClaudeHome(), pluginDir: this.options.pluginDir?.() ?? undefined,
-      skillOverrides: this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'] };
+    const capabilities = this.options.capabilities;
+    const raw = this.options.flagSettings?.().skillOverrides as SkillScope['skillOverrides'];
+    return { cwd: this.cwd, configDir: baseClaudeHome(), pluginDir: this.options.pluginDir?.() ?? undefined, capabilities,
+      skillOverrides: capabilities?.effectiveSkills({ ...raw }) ?? raw };
   }
 
   private compactInstructions?: string;
@@ -208,7 +219,10 @@ export class PiEngine extends EngineCore implements MainEngine {
       disabledTools: this.effectiveDisabled(), disabledAgents: this.options.disabledAgents?.() ?? [],
     });
     const files = [path.join(baseClaudeHome(), 'CLAUDE.md'), path.join(this.cwd, 'CLAUDE.md'), path.join(this.cwd, '.claude/CLAUDE.md')];
-    return [joinPromptSegments(segments), ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
+    const caps = this.options.capabilities;
+    const search = caps && discoveryPrompt(caps, !this.effectiveDisabled().includes('mcp__cosyee__CapabilitySearch'));
+    return [joinPromptSegments(segments), ...(search ? [search] : []),
+      ...files.filter(f => fs.existsSync(f)).map(f => fs.readFileSync(f, 'utf8'))].join('\n\n');
   }
 
   private prompt() {
@@ -435,8 +449,20 @@ export class PiEngine extends EngineCore implements MainEngine {
     await this.pendingOps;
   }
 
+  override turnEnd(stopped?: RunnerStopInfo) {
+    // 核心可能直接投递队列下一条，不经过会话级 onTurnEnd。先同步收回本轮点名。
+    this.options.capabilities?.endTurn();
+    super.turnEnd(stopped);
+  }
+
   private submit(text: string, opts: Delivery) {
     return this.serialize(async () => {
+      const caps = this.options.capabilities;
+      // 新投递也不能继承残留授权，包括不走 expand 的注入和压缩；插话仍属于当前轮。
+      if (caps && !opts.steer) {
+        caps.endTurn();
+        await this.bridge.settled();
+      }
       await this.configure(opts.config);
       for (const note of opts.notes) {
         await this.store.inject(note);
@@ -461,7 +487,9 @@ export class PiEngine extends EngineCore implements MainEngine {
           await this.store.inject(text);
           await this.bridge.inject(text, opts.steer, !opts.steer);
         } else {
-          const message = this.options.expandText?.(text) ?? text;
+          const message = caps ? (opts.origin || opts.source
+            ? text : caps.expand(text, opts.id, opts.steer)) : this.options.expandText?.(text) ?? text;
+          if (caps) await this.bridge.settled();
           const attachments = images(text, this.cwd);
           await this.store.user(text, opts.id);
           await this.rpc(opts.steer ? 'steer' : 'prompt', { message, images: attachments });
@@ -569,6 +597,8 @@ export class PiEngine extends EngineCore implements MainEngine {
   compact(customInstructions = this.instructions()) {
     return this.serialize(async () => {
       if (!this.canReset()) throw new Error('会话忙');
+      // 空闲压缩不经过 submit，也不产生核心回合结束事件。
+      this.options.capabilities?.endTurn();
       this.events = new PiEvents(e => this.emit(e));
       try { return await this.compactRpc(customInstructions); }
       finally { this.events = undefined; }
@@ -673,6 +703,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private cleanup() {
     this.stopBackgroundPoll();
     this.bridge.close();
+    this.options.capabilities?.endTurn();
     if (this.promptFile) fs.rmSync(this.promptFile, { force: true });
     if (this.reloadFile) fs.rmSync(this.reloadFile, { force: true });
     if (this.reloadMarker) fs.rmSync(this.reloadMarker, { force: true });
