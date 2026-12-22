@@ -1,9 +1,33 @@
 // 磁盘上的全部 skill：用户级（<配置目录>/skills）、项目级（<cwd>/.claude/skills）、已安装插件里的 skill。
 // 用途：①「已关闭 / 还没加载」的 skill 也能列在 Skills 面板上；②移除用户级 / 项目级 skill（移到备份目录，不直接删除）。
 import fs from 'node:fs';
+import { guardedBytes } from './capabilities/files.js';
 import path from 'node:path';
 import { isSessionUuid } from './paths.js';
 import { SKILL_NAME_RE } from './workspaces.js';
+
+/** 内置插件仍由受信的宿主指定。这里不枚举已安装的第三方插件。 */
+export function builtinSkills(pluginDir: string) {
+  const root = path.join(pluginDir, 'skills');
+  try {
+    return fs.readdirSync(root, { withFileTypes: true }).flatMap(e => {
+      if (!e.isDirectory() || !/^[a-z0-9][a-z0-9_-]*$/i.test(e.name)) return [];
+      const dir = path.join(root, e.name);
+      return fs.existsSync(path.join(dir, 'SKILL.md')) ? [{ name: 'cosyee:' + e.name, dir }] : [];
+    });
+  } catch { return []; }
+}
+
+/** 只给主动的管理扫描提供当前已登录 Claude 账号的同步源目录。 */
+export function syncedSkillRoot(configDir: string, claudeJsonFile: string): string | null {
+  try {
+    const json = JSON.parse(guardedBytes(claudeJsonFile, 16 * 1024 * 1024).toString('utf8'));
+    const org = json?.oauthAccount?.organizationUuid;
+    const acc = json?.oauthAccount?.accountUuid;
+    if (!isSessionUuid(org) || !isSessionUuid(acc)) return null;
+    return path.join(configDir, 'skills', 'synced', org + '_' + acc);
+  } catch { return null; }
+}
 
 export interface DiskSkill {
   /** CLI 里的名字：用户 / 项目级是目录名，插件 skill 带 `插件名:` 前缀 */

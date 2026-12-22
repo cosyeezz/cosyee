@@ -5,6 +5,8 @@ paths:
   - server/src/engine/contract.ts
   - server/src/engine/adapters/
   - server/src/engine/pi/ext/cosyee-pi.mjs
+  - server/src/capabilities/
+  - server/src/decisionEngine/
   - server/src/engine/tools/
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
@@ -56,6 +58,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- 能力目录先授权再发现，点名只认可信本机用户当轮输入。关键词生成与决策分别授权，关键词运行器缺账号类型、代次或当前性证明时禁止发送元数据。本批仅提供底层服务，旧入口尚未切换。外部技能由能力服务从用户和项目的 .agents/skills 读取，原生目录仅供主动扫描与同步。
 
 - Pi 扩展保留旧宿主只返回 canonicalOrder 的握手。新版宿主的 tools/list 应声明 policyVersion 为 1，空目录也要声明。发现 managed 条目同样要求有效版本回执，拒绝未知协议。撤权须由宿主执行前复核，不能从活动工具列表推断调用许可或真实模型可见性。
 

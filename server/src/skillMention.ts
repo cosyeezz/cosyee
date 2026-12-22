@@ -19,6 +19,8 @@ const NOTES = [NOTE, TASK_SKILL_NOTE];
 const BODY_MAX = 100_000;
 
 export interface MentionedSkill {
+  /** Opaque local version, never serialized with the prompt. */
+  capabilityVersion?: string;
   name: string;
   body: string;
   dir: string;
@@ -51,7 +53,7 @@ export function renderSkillBlock(skills: MentionedSkill[], note: string): string
       s.body.length > BODY_MAX
         ? `(Too long to include: read ${dir}/SKILL.md before continuing.)`
         : s.body
-            .replaceAll('${CLAUDE_SKILL_DIR}', () => dir)
+            .replace(/\$\{(?:CLAUDE_)?SKILL_DIR\}/g, () => dir)
             .replaceAll(CLOSE, '<\\/skill-content>') // 正文里不能出现结束标签，否则剥离不干净
             .trim();
     return `Skill: ${s.name}\nBase directory for this skill: ${dir}\n\n${body}`;

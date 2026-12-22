@@ -1,6 +1,7 @@
 // 通用加密存储 vault 第二版（类型模型）核心服务：
 // 状态机、密钥生命周期、本地加密库、分片 GitHub 同步、跨机同步、24h 失败通知门闩与对外 API
 import crypto from 'node:crypto';
+import { sealFieldValue, unsealFieldValue } from './fieldcrypt.js';
 import { statSync } from 'node:fs';
 import { DEFAULT_VAULT_SETTINGS, isVaultAutoLock, vaultAutoLockMs, type VaultLockEvent, type VaultSettings, type VaultSettingsPatch } from '@cosyee/shared';
 import path from 'node:path';
@@ -1045,6 +1046,19 @@ export class VaultService implements VaultRestoreHost {
   /** 是否处于恢复锁或离线复核暂停状态（后台同步、跨机同步、写入与自动检查均应保持不动） */
   isRestorePaused(): boolean {
     return this.restorePaused || this.syncPausedForRestore;
+  }
+
+  /** Local service credentials never enter a synced item or ordinary item API. */
+  private localCredentialKey(binding: string) {
+    if (!/^[0-9a-f]{64}$/.test(binding) || this.disposed || !this.isEnabled() || !this.key ||
+        this.isRestorePaused() || this.isLocked()) throw new Error('本机隐私库不可用');
+    return this.key;
+  }
+  sealLocalCredential(binding: string, value: string) {
+    return sealFieldValue(this.localCredentialKey(binding), 'local-service:' + binding, 'credential', value);
+  }
+  openLocalCredential(binding: string, sealed: string) {
+    return unsealFieldValue(this.localCredentialKey(binding), 'local-service:' + binding, 'credential', sealed);
   }
 
   /** 供快照备份与灾难恢复服务使用的底层 VaultDb 访问器 */
