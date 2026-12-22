@@ -2,13 +2,12 @@ import path from 'node:path';
 import type { TopologyService } from '../../egress/topology.js';
 import { checkInstall } from '../../vm/install.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
-import { createVmHost, nodeDigest, ubuntuDigest } from '../../vm/vm.js';
+import { createVmHost } from '../../vm/vm.js';
 import { fault, type AccountGate, type EgressBindings, type GuestInstall, type VmHost } from '../contract.js';
 
 export function placementVm(home: string) {
   const name = 'cosyee-engine-v2';
-  const disk = path.join(home, name);
-  return createVmHost({ name, disk, rootfs: path.join(disk, ubuntuDigest, 'asset'), node: path.join(disk, nodeDigest, 'asset') });
+  return createVmHost({ name, disk: path.join(home, name) });
 }
 
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
