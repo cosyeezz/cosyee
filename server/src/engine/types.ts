@@ -102,7 +102,7 @@ export interface MainEngine {
   ): void;
   inject(text: string, config: SessionConfig): void;
   pushExternal(e: Json): void;
-  interrupt(): void;
+  interrupt(accepted?: (owner: object, turn: string | number) => void): void;
   fork?(targetId?: string): Promise<string>;
   loadSession?(): Promise<void>;
   rewind(targetId: string): Promise<Json>;

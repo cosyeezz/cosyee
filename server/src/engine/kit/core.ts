@@ -804,7 +804,7 @@ export class EngineCore {
     this.clearPrompts({ persist: !restart });
   }
 
-  interrupt(): void {
+  interrupt(accepted?: (owner: object, turn: number) => void): void {
     if (!this.alive || this.interrupted) return;
     this.interrupted = true;
     this.compactRequested = false;
@@ -827,7 +827,9 @@ export class EngineCore {
       this.hooks.onStatus(this.status, error instanceof Error ? error.message : String(error));
     };
     try {
-      void Promise.resolve(this.init.driver.cancel()).catch(failed);
+      const result = Promise.resolve(this.init.driver.cancel());
+      if (accepted) void result.then(() => accepted(this, seq), failed);
+      else void result.catch(failed);
     } catch (error) { failed(error); }
   }
 

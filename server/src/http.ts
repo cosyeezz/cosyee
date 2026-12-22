@@ -3306,8 +3306,10 @@ export function createHandler(deps: HttpDeps) {
       const host = deps.observability;
       if (method === 'GET' && p === '/api/observability/status') return sendJson(res, 200, { enabled: !!host });
       const overview = p === '/api/observability/overview';
-      if (!host || method !== 'POST' || (!overview && p !== '/api/observability/action')) throw new HttpError(404, '未找到');
-      const body = await readJson(req, 16384, true);
+      const readOverview = overview && method === 'GET';
+      if (!host || (!readOverview && method !== 'POST') || (!overview && p !== '/api/observability/action')) throw new HttpError(404, '未找到');
+      if (readOverview && (q.size > 1 || (q.size && !/^\d+$/.test(q.get('cursor') ?? '')))) throw new HttpError(400, '观测参数无效');
+      const body = readOverview ? { cursor: Number(q.get('cursor') ?? 0) } : await readJson(req, 16384, true);
       if (overview ? Object.keys(body).some(k => k !== 'cursor') ||
         (body.cursor !== undefined && (!Number.isSafeInteger(body.cursor) || body.cursor < 0)) :
         Object.keys(body).length !== 1 || !validAction(body.action)) throw new HttpError(400, '观测参数无效');

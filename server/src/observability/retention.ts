@@ -51,9 +51,9 @@ export class Retention {
     const slices:Slices=new Map()
     let lastKey:string|undefined,lastSlice:Aggregate|undefined,lastBucket=-1,lastLive:Aggregate|undefined
     for(const r of records){
-      if(r.kind==='metric'||r.durationMs!==undefined){
+      if(r.kind==='metric'||r.durationMs!==undefined||registry[r.name]?.aggregation==='counter'){
         const spec=registry[r.name]
-        r.source??=spec.source;r.unit??=spec.unit
+        if(r.kind!=='event'){r.source??=spec.source;r.unit??=spec.unit}
         if(r.labels)r.labels=Object.fromEntries(Object.entries(r.labels).sort(([a],[b])=>a<b?-1:1))
         const key=seriesKey(r),bucket=Math.floor(r.at/10000),v=r.value??r.durationMs??1
         let bin=0
@@ -63,8 +63,11 @@ export class Retention {
           lastLive=accumulate(this.live.get(key),r,bin)
           this.live.delete(key);this.live.set(key,lastLive)
         }else accumulate(lastLive,r,bin)
-        if(key===lastKey && bucket===lastBucket && lastSlice)accumulate(lastSlice,r,bin)
-        else lastSlice=addSlice(slices,key,r,bin)
+        // Event counts are for the live overview only, not duration windows.
+        if(r.kind!=='event'){
+          if(key===lastKey && bucket===lastBucket && lastSlice)accumulate(lastSlice,r,bin)
+          else lastSlice=addSlice(slices,key,r,bin)
+        }
         lastKey=key;lastBucket=bucket
         if(this.live.size>(this.options.seriesLimit??512)){
           this.live.delete(this.live.keys().next().value!);this.stats.evicted++

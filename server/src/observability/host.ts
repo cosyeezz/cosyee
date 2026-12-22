@@ -18,19 +18,37 @@ export async function openObservability() {
     } : undefined,
   });
   observe = app.sink;
+  cancelRequest = beginCancel;
   return {
     sink: app.sink,
     overview: (cursor?: number) => app.overview(principal, cursor),
     action: (action: Action) => app.action(principal, action),
     async close() {
-      if (observe === app.sink) observe = noop;
+      if (observe === app.sink) {
+        observe = noop;
+        cancelRequest = undefined;
+        accepted = undefined;
+      }
       await app.close();
     },
   };
 }
 
 type SpanName = 'session.create' | 'session.switch' | 'delegate.queue' | 'delegate.execute' |
-  'tool.execute' | 'skill.load' | 'context.compress' | 'usage.persist' | 'push.queue';
+  'tool.execute' | 'skill.load' | 'context.compress' | 'usage.persist' | 'push.queue' | 'runtime.cancelAccepted';
+
+// 同一执行器的同一轮只认首次成功回执。失败不占名额，轮次不写入观测记录。
+let accepted: WeakMap<object, string | number> | undefined;
+export let cancelRequest: typeof beginCancel | undefined;
+function beginCancel() {
+  const end = beginSpan('runtime.cancelAccepted');
+  if (!end) return;
+  return (owner: object, turn: string | number) => {
+    if (accepted?.get(owner) === turn) return;
+    (accepted ??= new WeakMap()).set(owner, turn);
+    end('accepted');
+  };
+}
 
 export function missingPrice() {
   if (observe !== noop) observe.tryRecord({ kind: 'event', name: 'usage.missingPrice', at: Date.now(), status: 'missing' });
@@ -49,7 +67,11 @@ export function turnObserver() {
   if (observe === noop) return;
   const sink = observe;
   let start: number | undefined, output = false;
+  let native: ReturnType<typeof beginSpan>;
   return {
+    nativeStart() { native ??= beginSpan('context.compress'); },
+    nativeBoundary() { native?.(); native = undefined; },
+    nativeReset() { native = undefined; },
     start() {
       if (start !== undefined) return;
       start = performance.now();
@@ -65,6 +87,7 @@ export function turnObserver() {
       sink.tryRecord({ kind: 'metric', name: 'experience.firstOutput', at: Date.now(), value: performance.now() - start });
     },
     end(info?: { ok: boolean; interrupted: boolean }) {
+      native = undefined;
       if (start === undefined) return;
       const status = info?.interrupted ? 'cancelled' : info?.ok ? 'ok' : 'error';
       sink.tryRecord({ kind: 'event', name: 'runtime.terminated', at: Date.now(), status });

@@ -2414,6 +2414,7 @@ export class Runner implements MainEngine {
     } catch { /* 出错就放行 */ }
     try {
       this.writeLine({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+      if (response.decision !== 'block') this.compression?.nativeStart?.();
     } catch { /* 进程已退出 */ }
   }
 
@@ -2551,7 +2552,7 @@ export class Runner implements MainEngine {
     this.clearPrompts();
   }
 
-  interrupt(): void {
+  interrupt(accepted?: (owner: object, turn: number) => void): void {
     if (!this.alive || (this._status !== 'running' && this._status !== 'starting')) return;
     this.interrupting = true;
     this.turnInterrupted = true;
@@ -2569,6 +2570,7 @@ export class Runner implements MainEngine {
     this.control
       .request('interrupt')
       .then(() => {
+        accepted?.(this, seq);
         // result 之后的等待期没有"本轮"可结束，直接收尾
         if (this.turnSeq === seq && this.limbo) this.finishTurn();
       })

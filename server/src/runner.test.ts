@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cancelRequest, openObservability } from './observability/host.js';
 import { scheduler } from './scheduler/index.js';
 import { appendHandoff, HANDOFF_BLOCK, type WaitingDetail } from '@cosyee/shared';
 import { BUILTIN_AGENTS } from './delegate/agents.js';
@@ -487,6 +488,27 @@ describe('Runner 回合状态机', () => {
     expect(log.turnEnds).toBe(1);
     expect(r.alive).toBe(true);
     expect(anyR.interrupting).toBe(false);
+  });
+
+  it('取消只在成功回执后计时，拒绝可重试，同轮重复回执只计一次', async () => {
+    const host = await openObservability();
+    try {
+      const { r, writes } = make();
+      const record = vi.spyOn(host.sink, 'tryRecord');
+      r.handleMessage(init);
+      r.interrupt(cancelRequest!());
+      r.handleMessage({ type: 'control_response', response: { subtype: 'error', request_id: writes[0]!.request_id, error: 'failed' } });
+      await flush();
+      expect(record).not.toHaveBeenCalled();
+      for (let i = 0; i < 2; i++) {
+        r.interrupt(cancelRequest!());
+        respond(r, writes, 'interrupt', {});
+      }
+      await flush();
+      r.handleMessage({ type: 'result', subtype: 'error_during_execution' });
+      expect(record).toHaveBeenCalledTimes(1);
+      expect((await host.overview()).rows).toContainEqual(expect.objectContaining({ metric: 'runtime.cancelAccepted', n: 1, unit: 'ms' }));
+    } finally { await host.close(); }
   });
 
   it('idle 时 interrupt 无效', () => {

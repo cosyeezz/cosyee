@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { cancelRequest } from '../../observability/host.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AccountRef, ConfigureSession, EgressInfo, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
@@ -1920,7 +1921,7 @@ export class Session implements EngineSession {
     });
   }
 
-  interrupt(o?: { turnId?: string }): Promise<boolean> {
+  interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -1930,9 +1931,10 @@ export class Session implements EngineSession {
         this.check();
         this.checkWritable();
         if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
-        if (control.settled) return this.interrupt({ turnId: target });
+        if (control.settled) return this.interrupt({ turnId: target }, accepted);
         if (this.prompting !== control) return false;
         try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
+        accepted?.(this, target);
         return true;
       });
     }
@@ -1941,6 +1943,7 @@ export class Session implements EngineSession {
       const id = this.current.turn?.turnId ?? this.pending?.turnId;
       if (!id || !this.live || id !== requested) return false;
       await this.live.interrupt();
+      accepted?.(this, id);
       return true;
     });
   }

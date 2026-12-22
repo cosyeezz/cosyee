@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { openObservability, turnObserver } from '../observability/host.js';
 import { CompactAdvisor } from './compactAdvisor.js';
 import { CompressionHost, type CompactFlow } from './compressionHost.js';
 
@@ -19,6 +20,26 @@ function setup(policy: 'native' | 'host') {
   };
   return { host, port, advisor, flow, advance: () => { time += 3600001; } };
 }
+
+it('原生压缩只采用本轮真实起点，重复边界和缺失起点不产生时长', async () => {
+  const app = await openObservability();
+  try {
+    const { host } = setup('native');
+    const turn = turnObserver()!;
+    const port = host.connect(id, () => 'native', turn);
+    port.boundary();
+    port.nativeStart!();
+    turn.end();
+    port.boundary();
+    expect((await app.overview()).rows).toHaveLength(0);
+    port.nativeStart!();
+    port.boundary();
+    port.boundary();
+    host.show(id, 'native', 'compact');
+    port.boundary();
+    expect((await app.overview()).rows).toContainEqual(expect.objectContaining({ metric: 'context.compress', n: 2, p95: expect.any(Number) }));
+  } finally { await app.close(); }
+});
 
 describe.each(['claude', 'agy', 'pi', 'codex'])('%s 宿主压缩契约', engine => {
   const policy = engine === 'agy' || engine === 'codex' ? 'host' : 'native';

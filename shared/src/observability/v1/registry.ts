@@ -46,14 +46,15 @@ for (const suffix of ['accepted', 'cancel', 'switchInteractive', 'longTask', 'hi
   'toolResult', 'scroll', 'firstOutput', 'cancelAccepted', 'firstBody', 'visibleFrame', 'gap']) {
   register(`experience.${suffix}`, 'metric', 'histogram')
 }
-for (const name of ['session.create', 'session.switch', 'delegate.queue', 'delegate.execute', 'tool.execute', 'skill.load', 'context.compress', 'usage.persist', 'runtime.process', 'push.queue', 'client.render']) register(name, 'span', 'histogram')
+for (const name of ['session.create', 'session.switch', 'delegate.queue', 'delegate.execute', 'tool.execute', 'skill.load', 'context.compress', 'usage.persist', 'runtime.process', 'runtime.cancelAccepted', 'push.queue', 'client.render']) register(name, 'span', 'histogram')
 for (const name of [
-  'driver.exit', 'runtime.heartbeat', 'session.conflict', 'runtime.start', 'runtime.stop', 'runtime.accept', 'runtime.cancelAccepted', 'runtime.terminated',
+  'driver.exit', 'runtime.heartbeat', 'session.conflict',
   'driver.firstResponse', 'driver.thinking', 'driver.body', 'driver.reconnect', 'driver.receive',
   'mailbox.receipt', 'delegate.cancel', 'delegate.notify', 'tool.register', 'tool.authorize', 'skill.discover',
-  'decision.fallback', 'prompt.version', 'context.restore', 'network.reconnect', 'usage.missingPrice',
+  'decision.fallback', 'prompt.version', 'context.restore', 'network.reconnect',
   'client.send', 'client.receive', 'client.commit', 'client.visible', 'cli.output',
 ]) register(name, 'event', 'index')
+for (const name of ['runtime.start', 'runtime.stop', 'runtime.accept', 'runtime.terminated', 'usage.missingPrice']) register(name, 'event', 'counter')
 register('runtime.log', 'log', 'index')
 export const registry: Readonly<Record<string, Registration>> = Object.freeze(entries)
 

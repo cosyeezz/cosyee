@@ -404,11 +404,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     },
     inject(text, cfg) { main.send(text, cfg, undefined, 'next', undefined, 'system'); },
     pushExternal(e) { if (!closing) frame(e); },
-    interrupt() {
+    interrupt(accepted) {
       cancelled++;
       init.compression?.cancel();
       cards?.cancel();
-      if (!closing) void run('中断', s => s.interrupt());
+      if (!closing) void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
     },
     loadSession: () => run('加载会话', probe),
     resumeQueue(allowed) {

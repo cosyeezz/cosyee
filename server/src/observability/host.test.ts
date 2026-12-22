@@ -8,7 +8,7 @@ import { WebSocket } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
 import { noop } from '../../../shared/src/observability/v1/index.ts';
 import { startServer } from '../server.js';
-import { beginSpan, observe, openObservability, turnObserver } from './host.js';
+import { beginSpan, cancelRequest, observe, openObservability, turnObserver } from './host.js';
 
 const state = vi.hoisted(() => ({ loaded: false, fail: false, workers: [] as Worker[] }));
 vi.mock('./service.ts', async importOriginal => {
@@ -55,6 +55,9 @@ it('显式关闭优先，不加载服务、不创建线程', async () => {
     expect(await (await server.request('status')).json()).toEqual({ enabled: false });
     for (const op of ['overview', 'action']) expect((await server.request(op, {})).status).toBe(404);
     expect(beginSpan('session.switch')).toBeUndefined();
+    expect(cancelRequest).toBeUndefined();
+    expect(turnObserver()).toBeUndefined();
+    expect((await server.request('overview')).status).toBe(404);
     expect(state.loaded).toBe(false);
     expect(state.workers).toHaveLength(0);
   } finally { await server.stop(); }
@@ -76,7 +79,11 @@ it('开启后订阅产生切换指标，事件不携带会话号；仅界面可�
       ws.send(JSON.stringify({ t: 'subscribe', sessionId }));
       await once(ws, 'message');
       await vi.waitFor(async () => {
-        const page = await (await request('overview', {})).json();
+        const page = await (await request('overview')).json();
+        expect(page.rows).toContainEqual(expect.objectContaining({ metric: 'push.queue', unit: 'ms', name: '推送写回' }));
+        const started = page.rows.find((r: { metric: string }) => r.metric === 'runtime.start');
+        expect(started).toMatchObject({ n: 1, unit: 'count' });
+        expect(started).not.toHaveProperty('p95');
         expect(page.rows).toContainEqual(expect.objectContaining({ metric: 'switch', n: 1 }));
         expect(JSON.stringify(page)).not.toContain(sessionId);
       }, { timeout: 5000 });
@@ -143,7 +150,11 @@ it('首个输出每轮只记一次，结束区分成功、中断和异常；正�
     expect(records.filter(r => r.name === 'experience.firstOutput')).toHaveLength(3);
     expect(records.filter(r => r.name === 'runtime.terminated').map(r => r.status)).toEqual(['ok', 'cancelled', 'error']);
     expect(JSON.stringify(records)).not.toContain('private');
-    expect((await host.overview()).stats.confirmed).toBe(9);
+    const page = await host.overview();
+    expect(page.stats.confirmed).toBe(9);
+    for (const metric of ['runtime.accept', 'runtime.terminated', 'experience.firstOutput']) {
+      expect(page.rows).toContainEqual(expect.objectContaining({ metric, n: 3 }));
+    }
     expect(state.workers.at(-1)!.threadId).toBeGreaterThan(0);
   } finally { await host.close(); }
 });

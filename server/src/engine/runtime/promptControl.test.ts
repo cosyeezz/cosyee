@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 import type { DriverEvent, DriverSession, EngineAdapter } from '../contract.js';
 import { createHostTestRegistry } from './testing.js';
 import { openSession } from '../consumers/session.js';
+import { openObservability } from '../../observability/host.js';
 import { cancelMessage } from '../consumers/turn.js';
 
 function gate() {
@@ -75,6 +76,23 @@ it.each([false, true])('stops only the original message before prompt resolves, 
     expect(await stopped).toBe(true);
     x.end();
     expect(x.session.state().lastTurn?.outcome).toBe('ok');
+  } finally { await x.dispose(); }
+});
+
+it('counts concurrent cancellation only once after the driver accepts', async () => {
+  const x = await setup();
+  try {
+    const app = await openObservability();
+    try {
+      const stops = [x.session.interrupt({ turnId: x.id }), x.session.interrupt({ turnId: x.id })];
+      x.start.release();
+      await vi.waitFor(() => expect(x.count()).toBe(1), { timeout: 500, interval: 5 });
+      expect((await app.overview()).rows).toHaveLength(0);
+      x.end(); x.accept.release();
+      x.control.release();
+      expect(await Promise.all(stops)).toEqual([true, true]);
+      expect((await app.overview()).rows).toContainEqual(expect.objectContaining({ metric: 'runtime.cancelAccepted', n: 1 }));
+    } finally { await app.close(); }
   } finally { await x.dispose(); }
 });
 

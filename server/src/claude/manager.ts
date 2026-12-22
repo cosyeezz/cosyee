@@ -13,7 +13,7 @@ import { skillDescription as effectiveDescription } from '../evolve/structure.js
 import type { VisibleSkills } from '../evolve/triggerEval.js';
 // 会话进程管理 + WebSocket 订阅分发。一个会话一个 Runner；订阅者按会话分组。
 import { randomUUID } from 'node:crypto';
-import { beginSpan, turnObserver } from '../observability/host.js';
+import { beginSpan, cancelRequest, turnObserver } from '../observability/host.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -1068,7 +1068,7 @@ export class Manager {
     return !!runner?.alive && (runner.status === 'running' || runner.status === 'starting');
   }
 
-  interruptSession(id: string): boolean {
+  interruptSession(id: string, accepted = cancelRequest?.()): boolean {
     const quota = this.quotaCompacts.get(id);
     if (quota) {
       quota.cancelled = '压缩已取消';
@@ -1077,7 +1077,7 @@ export class Manager {
     } else if (!this.isSessionRunning(id)) return false;
     this.compression.cancel(id);
     abortSessionSecretWaiters(id);
-    this.runners.get(id)?.interrupt();
+    this.runners.get(id)?.interrupt(accepted);
     return true;
   }
 
@@ -2011,16 +2011,18 @@ export class Manager {
         case 'send':
           this.send(client, msg);
           break;
-        case 'interrupt':
+        case 'interrupt': {
+          const accepted = cancelRequest?.();
           this.requireId(msg.sessionId);
           if (this.isQuotaCompactActive(msg.sessionId)) {
-            this.interruptSession(msg.sessionId);
+            this.interruptSession(msg.sessionId, accepted);
             break;
           }
           this.compression.cancel(msg.sessionId);
           abortSessionSecretWaiters(msg.sessionId);
-          this.runners.get(msg.sessionId)?.interrupt();
+          this.runners.get(msg.sessionId)?.interrupt(accepted);
           break;
+        }
         case 'config': {
           this.requireId(msg.sessionId);
           if (this.isQuotaCompactActive(msg.sessionId)) throw new Error('会话正在压缩并切回原账号');
@@ -2784,6 +2786,7 @@ export class Manager {
 
   /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
   async cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'> {
+    const accepted = cancelRequest?.();
     const flow = this.compactFlows.get(sessionId);
     if (flow) {
       const idx = flow.held.findIndex((h) => h.id === msgId);
@@ -2815,7 +2818,7 @@ export class Manager {
       } catch { /* ignore */ }
       if (r.status === 'running' || r.status === 'starting') {
         abortSessionSecretWaiters(sessionId);
-        r.interrupt();
+        r.interrupt(accepted);
         return 'interrupted';
       }
     }
@@ -5129,7 +5132,7 @@ export class Manager {
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const turn = turnObserver();
-    const compression = this.compression.connect(id, (): 'host' | 'native' => runner.caps?.compact ?? 'native');
+    const compression = this.compression.connect(id, (): 'host' | 'native' => runner.caps?.compact ?? 'native', turn);
     const holder: { owner?: MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
     const init: RunnerInit = {

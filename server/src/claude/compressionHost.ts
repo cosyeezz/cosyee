@@ -1,5 +1,5 @@
 import type { CompressionProgress, CosyeeUserEvent, Decision, QueueMode, SessionConfig } from '@cosyee/shared';
-import { beginSpan } from '../observability/host.js';
+import { beginSpan, type turnObserver } from '../observability/host.js';
 import { CompactAdvisor, firstThreshold } from './compactAdvisor.js';
 import { cleanCompactFocus, precompactChecklist } from './compactChecklist.js';
 import type { TurnEndInfo } from './runner.js';
@@ -40,6 +40,7 @@ export interface CompressionPort {
   cancel(): void;
   checklist(): string;
   request(focus: string): string;
+  nativeStart?(): void;
   boundary(after?: number): void;
 }
 
@@ -84,7 +85,7 @@ export class CompressionHost {
     this.compactTimers.set(id, timer);
   }
 
-  connect(id: string, policy: () => 'host' | 'native'): CompressionPort {
+  connect(id: string, policy: () => 'host' | 'native', observer?: ReturnType<typeof turnObserver>): CompressionPort {
     const advisor = this.io.advisor(id);
     return {
       usage: (used, window, ttlMs) => {
@@ -104,6 +105,7 @@ export class CompressionHost {
         if (!this.flows.has(id)) this.show(id, this.io.idle?.(id) ? 'idle' : 'request', 'check');
         return this.checklist(id) + '\n\n完成后以一行状态结束本轮。';
       },
+      nativeStart: observer?.nativeStart,
       boundary: after => {
         this.clearCompactTimer(id);
         this.timedOut.delete(id);
@@ -111,7 +113,10 @@ export class CompressionHost {
         advisor.observeCompact();
         this.issued.delete(id);
         const state = this.states.get(id);
-        if (!state || state.phase === 'done' || state.phase === 'failed') this.show(id, 'native', 'compact', false);
+        if (!state || state.phase === 'done' || state.phase === 'failed') {
+          this.show(id, 'native', 'compact', false);
+          observer?.nativeBoundary();
+        } else observer?.nativeReset();
         this.update(id, { phase: this.flows.has(id) ? 'restore' : 'done', after });
       },
     };
