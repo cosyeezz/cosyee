@@ -4,6 +4,9 @@ paths:
   - server/src/pricing.ts
   - web/src/ui/sidebar/AccountQuota.tsx
   - web/src/ui/ledger/
+  - web/src/usageService/
+  - web/src/ui/toolbox/ServiceTools.tsx
+  - web/src/ui/observability/HealthPanel.tsx
   - server/src/accounts/codebuddy.ts
   - server/src/checkin/
   - server/src/delegate/usage/codebuddyUsage.ts
@@ -11,6 +14,8 @@ paths:
 ---
 
 ## 概要
+
+- 总用量仍以旧账本为准。`useServiceTools` 独立查询 `usage-v2`、`observability` 的 status，只有明确开启才在工具箱追加「用量」「系统健康」。总用量的「新用量明细」优先沿用选中账号，否则取当前会话账号；`httpPort` 查询镜像，金额按新估价计算。健康面板可见时每 5 秒刷新概览和最近告警，支持确认及静音一小时。
 
 - 模型价格表：共享层 `BUILTIN_PRICES` 保留历史型号，`modelKey` 归一别名，服务端定期抓取 Claude 官方价合并。GPT 的 30 分钟 / 12 小时写价近似映射到 `write5m` / `write1h`，未列写价时按输入价。设有长上下文档的 GPT 输入含缓存读写超过 272,000 token 时，整次请求按长档计费。
 

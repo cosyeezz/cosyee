@@ -10,14 +10,15 @@ type LegacyToolId = 'twofa' | 'mail' | 'login';
 type CurrentToolId = 'vault' | 'browser' | 'checkin' | 'tailnet' | 'speech' | 'files' | 'design' | 'collab' | 'android' | 'address' | 'tasks' | 'chromeext';
 
 // MainApp 的旧面板仍使用这些 ID，工具箱只登记当前入口。
-export type ToolboxToolId = CurrentToolId | LegacyToolId;
+export type OptionalTool = 'usage' | 'health';
+export type ToolboxToolId = CurrentToolId | LegacyToolId | OptionalTool;
 
 export const TOOLBOX_TOOL_IDS: readonly CurrentToolId[] = ['vault', 'browser', 'checkin', 'tailnet', 'speech', 'files', 'design', 'collab', 'android', 'address', 'tasks', 'chromeext'];
 
 /** 顶栏最多放几个工具（旧存档超出时保留，只是不能再加） */
 export const TOOLBOX_MAX_TOPBAR = 5;
 
-export type ToolboxPlacement = Record<CurrentToolId, boolean> & Partial<Record<LegacyToolId, boolean>>;
+export type ToolboxPlacement = Record<CurrentToolId, boolean> & Partial<Record<LegacyToolId | OptionalTool, boolean>>;
 
 export interface ToolboxLayout {
   topbar: ToolboxToolId[];
@@ -29,7 +30,7 @@ export const TOOLBOX_STORAGE_KEY = 'cz-toolbox';
 export const TOOLBOX_LAYOUT_KEY = 'cz-toolbox-layout';
 export const TOOLBOX_MOBILE_QUERY = '(max-width: 600px)';
 
-const isToolId = (v: unknown): v is ToolboxToolId => typeof v === 'string' && (TOOLBOX_TOOL_IDS as readonly string[]).includes(v);
+const isToolId = (v: unknown): v is ToolboxToolId => v === 'usage' || v === 'health' || (typeof v === 'string' && (TOOLBOX_TOOL_IDS as readonly string[]).includes(v));
 
 export function defaultToolboxLayout(mobile: boolean): ToolboxLayout {
   return { topbar: mobile ? [] : ['vault', 'browser', 'speech'], menu: [...TOOLBOX_TOOL_IDS] };
@@ -91,7 +92,7 @@ export function writeSavedToolboxLayout(layout: ToolboxLayout): void {
 }
 
 /** 订阅工具箱布局：未显式保存时随视口宽（≤600px）切换默认值，一旦调整即持久化到 localStorage */
-export function useToolboxLayout(): {
+export function useToolboxLayout(usage = false, health = false): {
   layout: ToolboxLayout;
   placement: ToolboxPlacement;
   setLayout: (next: ToolboxLayout) => void;
@@ -107,14 +108,26 @@ export function useToolboxLayout(): {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
-  const layout = useMemo(() => saved ?? defaultToolboxLayout(mobile), [saved, mobile]);
+  const layout = useMemo(() => {
+    const raw = saved ?? defaultToolboxLayout(mobile);
+    const visible = (id: ToolboxToolId) => id === 'usage' ? usage : id === 'health' ? health : true;
+    const menu = raw.menu.filter(visible);
+    for (const id of ['usage', 'health'] as const) if (visible(id) && !menu.includes(id)) menu.push(id);
+    return { menu, topbar: raw.topbar.filter(visible) };
+  }, [saved, mobile, usage, health]);
   const placement = useMemo(() => placementOf(layout), [layout]);
 
   const setLayout = useCallback((next: ToolboxLayout) => {
     const n = normalizeToolboxLayout(next);
+    // 临时关闭的工具不占格子，但调整其他工具时保留它的存档位置。
+    for (const zone of ['menu', 'topbar'] as const) {
+      saved?.[zone].forEach((id, index) => {
+        if (!layout.menu.includes(id) && !n[zone].includes(id)) n[zone].splice(index, 0, id);
+      });
+    }
     writeSavedToolboxLayout(n);
     setSaved(n);
-  }, []);
+  }, [layout, saved]);
 
   return { layout, placement, setLayout };
 }

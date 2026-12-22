@@ -6,7 +6,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { Icon, type IconName } from '../../ui/icons/Icon';
 import { defaultToolboxLayout, normalizeToolboxLayout, type ToolboxLayout, type ToolboxPlacement, type ToolboxToolId } from './prefs';
-import { TOOL_DEFS } from './registry';
+import { TOOL_DEFS, OPTIONAL_TOOLS } from './registry';
 
 const DEFAULT_DESKTOP_TOPBAR: ReadonlySet<ToolboxToolId> = new Set(defaultToolboxLayout(false).topbar);
 const iconHtmlCache = new Map<IconName, string>();
@@ -44,8 +44,8 @@ export function renderToolIconSvg(name: IconName): string {
   }
 }
 
-export function buildClientToolDescs(onSelect: (id: ToolboxToolId) => void): CosyeeToolboxToolDesc[] {
-  return TOOL_DEFS.map((t) => ({
+export function buildClientToolDescs(onSelect: (id: ToolboxToolId) => void, menu: ToolboxToolId[] = []): CosyeeToolboxToolDesc[] {
+  return [...TOOL_DEFS, ...OPTIONAL_TOOLS.filter(t => menu.includes(t.id))].map((t) => ({
     id: t.id,
     label: t.name,
     icon: renderToolIconSvg(t.iconName),
@@ -68,10 +68,13 @@ export interface ClientToolboxSyncOptions {
  */
 export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
   const [enabled] = useState(() => hasClientToolbox());
-  const [registered, setRegistered] = useState(false);
+  const [registered, setRegistered] = useState<CosyeeToolboxToolDesc[]>([]);
+  const usage = opts.initialLayout.menu.includes('usage');
+  const health = opts.initialLayout.menu.includes('health');
   const onSelectRef = useRef(opts.onSelectTool);
   onSelectRef.current = opts.onSelectTool;
   const initialLayoutRef = useRef(opts.initialLayout);
+  initialLayoutRef.current = opts.initialLayout;
   const prevStateRef = useRef<Partial<Record<ToolboxToolId, { active: boolean; dot: 'warn' | 'info' | null }>>>({});
 
   useEffect(() => {
@@ -82,25 +85,24 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
       const tb = getClientToolbox();
       if (!tb) return;
       const init = initialLayoutRef.current;
-      tb.register(
-        buildClientToolDescs((id) => onSelectRef.current(id)),
-        { initialLayout: normalizeToolboxLayout(init) },
-      );
-      setRegistered(true);
+      const tools = buildClientToolDescs((id) => onSelectRef.current(id), init.menu);
+      tb.register(tools, { initialLayout: normalizeToolboxLayout(init) });
+      prevStateRef.current = {};
+      setRegistered(tools);
     }, 0);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [enabled]);
+  }, [enabled, usage, health]);
 
   const { active, checkinDot, speechDot } = opts;
   useEffect(() => {
-    if (!enabled || !registered) return;
+    if (!enabled || !registered.length) return;
     const tb = getClientToolbox();
     if (!tb) return;
-    for (const t of TOOL_DEFS) {
-      const id = t.id;
+    for (const t of registered) {
+      const id = t.id as ToolboxToolId;
       const isActive = id === 'vault' ? !!(active.vault || active.twofa || active.mail || active.login) : !!active[id];
       const dot: 'warn' | 'info' | null =
         id === 'checkin'
@@ -136,6 +138,8 @@ export function useClientToolbox(opts: ClientToolboxSyncOptions): boolean {
     active.tasks,
     active.login,
     active.chromeext,
+    active.usage,
+    active.health,
     checkinDot,
     speechDot,
   ]);

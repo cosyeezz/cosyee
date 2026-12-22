@@ -1,14 +1,15 @@
 // 总用量面板：左边按 后端 → 账号 → 模型 逐级选，右边看选中项的请求、token、花费、按天走势与构成；
 // 选中具体账号时下方嵌入该账号的额度窗口（复用 LedgerPanel 的内嵌模式）。
 // 数据来自 GET /api/ledger/summary（按账本请求聚合，不依赖额度快照）。
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { LedgerBackend, LedgerSummary, LedgerSummaryRange } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { formatCredits, formatUsd } from '../context/cost';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { IconButton, MeterBar, SegmentedControl } from '../kit';
+import { OpenUsage } from '../toolbox/ServiceTools';
+import { Button, IconButton, MeterBar, SegmentedControl } from '../kit';
 import { canAnimate } from '../motion/reduced';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
@@ -122,6 +123,7 @@ function fallbackNode(t: UsageOverviewTarget): OverviewNode {
 export function UsageOverview({ onClose, initial = null, defaultRange = '7d', inline = false, now }: UsageOverviewProps) {
   const [range, setRange] = useState<LedgerSummaryRange>(defaultRange);
   const [state, setState] = useState<LoadState>({ status: 'loading' });
+  const openUsage = useContext(OpenUsage);
   const [selected, setSelected] = useState<OverviewKey>(() =>
     initial ? accountKey(initial.backend, initial.account) : ALL_KEY,
   );
@@ -220,6 +222,10 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
       <header className="cz-uov__head">
         <div className="cz-uov__head-title">
           <h2>总用量</h2>
+          {openUsage && <Button size="sm" className="cz-open-usage" aria-label="新用量明细"
+            onClick={() => openUsage(node?.account?.account || (initial && selected === accountKey(initial.backend, initial.account) ? initial.account : undefined))}>
+            新用量明细
+          </Button>}
           {data && data.enabled && <span className="cz-uov__range-cap">{rangeCaption(data)}</span>}
         </div>
         <div className="cz-uov__head-acts">

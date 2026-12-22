@@ -1,0 +1,17 @@
+.cz-health {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cz-health h3 { color: var(--text); font-size: var(--fs-lg); margin: var(--sp-5) 0 var(--sp-2); }
+.cz-health h3:first-child { margin-top: 0; }
+.cz-health-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); padding-block: var(--sp-2); }
+.cz-health-row + .cz-health-row { border-top: 1px solid var(--border); }
+.cz-health-row strong { color: var(--text); margin-right: auto; }
+.cz-health-row [data-state]::before {
+  content: ''; display: inline-block; width: var(--sp-2); height: var(--sp-2);
+  margin-right: var(--sp-1); border-radius: var(--r-pill); background: var(--text-3);
+}
+.cz-health-row [data-state="healthy"]::before { background: var(--ok); }
+.cz-health-row [data-state="unavailable"]::before { background: var(--danger); }

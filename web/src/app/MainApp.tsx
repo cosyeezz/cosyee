@@ -100,6 +100,7 @@ import { hasPendingAutoCheckin, type CheckinOverview } from '../core/checkin/typ
 import { useToolboxLayout, type ToolboxToolId } from '../core/toolbox/prefs';
 import { useClientToolbox } from '../core/toolbox/clientToolbox';
 import '../ui/servers/ServerMenu.css';
+import { OpenUsage, ServiceDialog, useServiceTools } from '../ui/toolbox/ServiceTools';
 import { ToolboxMenu } from '../ui/toolbox/ToolboxMenu';
 import type { TaskSessionOption } from '../ui/tasks/types';
 
@@ -751,7 +752,8 @@ export function MainApp() {
   const [tasksLoaded, setTasksLoaded] = useState(false);
 
   const [toolboxOpen, setToolboxOpen] = useState(false);
-  const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout();
+  const { usage, health, panel: servicePanel, toggle: toggleService, openUsage, close: closeService } = useServiceTools(!!boot);
+  const { layout: toolLayout, placement: toolPlacement, setLayout: setToolLayout } = useToolboxLayout(usage, health);
   const checkinDot = hasPendingAutoCheckin(checkinOverview);
 
   const [chromeExtOpen, setChromeExtOpen] = useState(false);
@@ -769,7 +771,8 @@ export function MainApp() {
     if (except !== 'files') setFilesOpen(false);
     if (except !== 'design') setDesignOpen(false);
     if (except !== 'android') setAndroidOpen(false);
-  }, []);
+    if (except !== 'usage' && except !== 'health') closeService();
+  }, [closeService]);
 
   const hubWin = usePanelWindowChannel('vault', {
     onDock: () => {
@@ -993,9 +996,12 @@ export function MainApp() {
         toggleLogin();
       } else if (id === 'chromeext') {
         toggleChromeExt();
+      } else if (id === 'usage' || id === 'health') {
+        closeOtherPanels(id);
+        toggleService(id);
       }
     },
-    [toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleLogin, toggleChromeExt],
+    [closeOtherPanels, toggleService, toggleTwoFa, toggleCheckin, toggleTailnet, toggleSpeechUsage, toggleFiles, toggleDesign, toggleCollab, toggleAndroid, toggleMail, toggleAddress, toggleVault, toggleTasks, toggleLogin, toggleChromeExt],
   );
 
   // 启动空闲后静默拉一次签到缓存状态，用于顶栏 / 工具箱上的未签警告点（不占首屏关键路径）
@@ -1169,6 +1175,8 @@ export function MainApp() {
       tasks: tasksOpen,
       login: loginOpen,
       chromeext: chromeExtOpen,
+      usage: servicePanel?.id === 'usage',
+      health: servicePanel?.id === 'health',
     },
     checkinDot,
     speechDot: speechUsageDot,
@@ -3868,6 +3876,7 @@ export function MainApp() {
   }
 
   return (
+    <OpenUsage.Provider value={openUsage}>
     <DrainContext.Provider value={drainState}>
     <FilesContext.Provider value={filesApi}>
     <VaultCardContext.Provider value={vaultCardActions}>
@@ -4094,6 +4103,14 @@ export function MainApp() {
                   <Icon name="key" size={18} />
                 </button>
               ),
+              usage: <button key="usage" type="button" className="cz-shell__expand" title="用量" aria-label="用量"
+                aria-haspopup="dialog" aria-pressed={servicePanel?.id === 'usage'} onClick={() => handleSelectToolboxTool('usage')}>
+                <Icon name="chart" size={18} />
+              </button>,
+              health: <button key="health" type="button" className="cz-shell__expand" title="系统健康" aria-label="系统健康"
+                aria-haspopup="dialog" aria-pressed={servicePanel?.id === 'health'} onClick={() => handleSelectToolboxTool('health')}>
+                <Icon name="pulse" size={18} />
+              </button>,
               chromeext: (
                 <button
                   key="chromeext"
@@ -4362,6 +4379,8 @@ export function MainApp() {
           <ServerMenu anchor={serverAnchor} onClose={closeServers} onRemoteSetup={openTailnetRemote} />
         </Suspense>
       )}
+      {servicePanel && <ServiceDialog id={servicePanel.id} session={activeSessionId}
+        account={servicePanel.account || (activeSessionId ? current?.account : undefined)} close={closeService} />}
       {!clientToolbox && (
         <ToolboxMenu
           hasTitlebar={hasTitlebar}
@@ -4372,7 +4391,7 @@ export function MainApp() {
           speechDot={speechUsageDot}
           onSelectTool={handleSelectToolboxTool}
           checkinDot={checkinDot}
-          activeTool={vaultOpen ? 'vault' : tasksOpen ? 'tasks' : chromeExtOpen ? 'chromeext' : addressOpen ? 'address' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : browserShown ? 'browser' : null}
+          activeTool={servicePanel?.id ?? (vaultOpen ? 'vault' : tasksOpen ? 'tasks' : chromeExtOpen ? 'chromeext' : addressOpen ? 'address' : androidOpen ? 'android' : collabOpen ? 'collab' : designOpen ? 'design' : filesOpen ? 'files' : speechUsageOpen ? 'speech' : tailnetOpen ? 'tailnet' : checkinOpen ? 'checkin' : browserShown ? 'browser' : null)}
         />
       )}
       {checkinLoaded && (
@@ -4461,6 +4480,7 @@ export function MainApp() {
     </VaultCardContext.Provider>
     </FilesContext.Provider>
     </DrainContext.Provider>
+    </OpenUsage.Provider>
   );
 }
 

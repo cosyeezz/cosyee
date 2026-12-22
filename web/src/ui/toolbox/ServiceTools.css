@@ -1,0 +1,5 @@
+/* 旧总用量遮罩为 105，叠开时保留下面的选择。 */
+.ui-dialog__scrim.cz-service-scrim { z-index: 106; }
+.cz-service-note { margin: 0; color: var(--text-2); font-size: var(--fs-sm); }
+.cz-service-scrim .us-view { padding-inline: 0; }
+.cz-uov__head:has(.cz-open-usage), .cz-uov__head-title:has(.cz-open-usage) { flex-wrap: wrap; }
