@@ -6,7 +6,7 @@ import {Metrics,Store} from '../storage/v1/index.ts'
 import {archiveFixture} from './archive.fixture.ts'
 import {Collector} from './collect.fixture.ts'
 import {usageDirectory} from './directory.fixture.ts'
-import {day,Ledger} from './ledger.ts'
+import {day,Ledger,read} from './ledger.ts'
 import {Queries} from './query.ts'
 
 for (const enabled of [false,true]) test(`混合读写：维护开关 ${enabled} 时汇总、导出和归档追平`, async ({onTestFinished}) => {
@@ -69,11 +69,21 @@ for (const enabled of [false,true]) test(`混合读写：维护开关 ${enabled}
     assert.equal(rows,32)
     assert('dead' in health)
     assert.equal(health.dead,0)
+    // 在最后一批写入前核对实际冷分区进度，不能仅以热明细消失作为归档成功。
+    const cold = async () => (await read(db.hot,"SELECT count(*) n FROM head WHERE location NOT IN ('hot','expired')"))[0].n
+    for (let i=0;enabled && !await cold();i++) {
+      assert(i<400,'archive did not advance')
+      assert.equal((await q.page({limit:10})).items.length,10)
+      await wait(25)
+    }
+    assert.equal((await cold())>0,enabled)
+    await batch(42,2)
     const last = await drain(enabled)
-    assert.equal(last.archiveBacklog,enabled?0:42)
+    assert.equal(await cold(),enabled?44:0)
+    assert.equal(last.archiveBacklog,enabled?0:44)
     assert.equal(last.backlog,0)
-    await totals(42,42)
-    assert.equal(await exported(),42)
+    await totals(44,44)
+    assert.equal(await exported(),44)
     assert.equal((await q.summary({session:'s0'})).total.count,'1')
     collector.close()
   } finally {

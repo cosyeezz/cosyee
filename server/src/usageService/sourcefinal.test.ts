@@ -1,3 +1,4 @@
+// 未接入 Ledger；启用前需持久绑定源库并约束所有写入者。
 import {test} from 'vitest'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'

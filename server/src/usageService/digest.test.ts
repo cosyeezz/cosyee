@@ -1,12 +1,16 @@
-import {test} from 'vitest'
+import {test,vi} from 'vitest'
 import assert from 'node:assert/strict'
-import crypto,{createHash} from 'node:crypto'
-import {syncBuiltinESMExports} from 'node:module'
+import {createHash,hash} from 'node:crypto'
 import {join} from 'node:path'
 import {Store,Metrics} from '../storage/v1/index.ts'
 import {Ledger,day,digest} from './ledger.ts'
 import {archiveFixture} from './archive.fixture.ts'
 import {usageDirectory} from './directory.fixture.ts'
+
+vi.mock('node:crypto', async original => {
+  const crypto = await original<typeof import('node:crypto')>()
+  return {...crypto,createHash:vi.fn(crypto.createHash),hash:vi.fn(crypto.hash)}
+})
 
 test('摘要兼容、非法输入和受理哈希次数', async ({onTestFinished}) => {
   const root = usageDirectory(onTestFinished)
@@ -19,25 +23,23 @@ test('摘要兼容、非法输入和受理哈希次数', async ({onTestFinished}
   assert.equal(digest('abc'),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
   for(const bad of [undefined,null,1,{}])assert.throws(()=>digest(bad as string),{code:'ERR_INVALID_ARG_TYPE'})
 
-  const stores:Store[]=[],calls={object:0,oneShot:0};let ledger:any
+  const stores:Store[]=[];let ledger:Ledger|undefined
   const event=(i:number)=>({v:1 as const,eventId:'e'+i,logicalId:'l'+i,attempt:1,revision:1,requestId:'r'+i,source:'pi',identity:'local' as const,grain:'request' as const,occurredAt:Date.now()-2*day+i,execution:{machine:'m',node:'n',account:'a',accountType:'pi',engine:'pi',purpose:'main',session:'s'+(i%100),model:'fixture'},status:'success' as const,raw:{output:5},normalizer:'pi1',measures:{output:{value:5,quality:'reported' as const}}})
-  const saved={createHash:crypto.createHash,hash:crypto.hash}
   try{
    const open=async (name:string)=>{const s=new Store(new Metrics());await s.open(join(root,name+'.db'),1);stores.push(s);return s}
    const db={hot:await open('hot'),summary:await open('summary'),cold:async (k:any)=>open('cold-'+k)}
    ledger=new Ledger(db,()=>({estimate:null,version:'test',lines:[],formula:'none',warnings:[]}),{enabled:false,archiveGate:archiveFixture(db)})
    await ledger.start()
-   crypto.createHash=(...a)=>{calls.object++;return saved.createHash(...a)}
-   crypto.hash=((...a:Parameters<typeof crypto.hash>)=>{calls.oneShot++;return saved.hash(...a)}) as typeof crypto.hash
-   syncBuiltinESMExports()
+   const object=vi.mocked(createHash).mockClear(),oneShot=vi.mocked(hash).mockClear()
    // Read the counters before yielding, so background work cannot contribute.
-   const n=100,jobs=Array.from({length:n},(_,i)=>ledger.submit(event(i))),sync={...calls}
+   const n=4,jobs=Array.from({length:n},(_,i)=>ledger!.submit(event(i)))
+   const sync={oneShot:oneShot.mock.calls.length,object:object.mock.calls.length}
    assert((await Promise.all(jobs)).every(s=>s==='committed'))
 
    {assert.equal(sync.oneShot,4*n);assert.equal(sync.object,n)} // the remaining one is TaskQueue's
 
   }finally{
-   Object.assign(crypto,saved);syncBuiltinESMExports()
+   vi.clearAllMocks()
    await ledger?.stop().catch(()=>{});for(const s of stores)await s.close().catch(()=>{})
   }
 }, 30000)

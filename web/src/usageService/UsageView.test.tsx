@@ -96,12 +96,13 @@ it('账号分页、单笔依据和本页下载', async () => {
   await click('返回列表'); await wait('上一页');
   let filename: string | undefined;
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { filename = this.download; });
+  const revoke = vi.fn();
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = () => 'blob:test';
-    static revokeObjectURL = () => {};
+    static revokeObjectURL = revoke;
   });
   await click('导出本页脱敏 JSON'); await wait('已请求下载'); assert.equal(filename, 'usage-2.json');
-  await new Promise(resolve => setTimeout(resolve, 1000));
+  await vi.waitFor(() => assert.deepEqual(revoke.mock.calls, [['blob:test']]), { timeout: 3000 });
 });
 
 it('会话自身与主子任务', async () => {

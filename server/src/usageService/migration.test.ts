@@ -1,3 +1,4 @@
+// 未接入宿主；启用前需离线排除并发写入并验证恢复流程。
 import {test} from 'vitest'
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'

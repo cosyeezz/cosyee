@@ -1,3 +1,4 @@
+// 未接入 Ledger；启用前需可信的原始预留记录及可持久查询的凭据。
 import {test} from 'vitest'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
