@@ -447,7 +447,7 @@ class PiSession extends Session {
     this.compacting = true;
     // 旧调用兼容只给 end 的 CLI。私有标记必须等到可识别的手动 start。
     this.trigger = operationId === undefined ? 'manual' : undefined;
-    let sent = false;
+    let sent = false, replied = false, failed = false;
     let timer: NodeJS.Timeout | undefined;
     const done = new Promise<EngineCompaction | undefined>(resolve => {
       this.compactResult = { operationId, resolve };
@@ -456,14 +456,17 @@ class PiSession extends Session {
     try {
       const response = this.rpc.request('compact', { customInstructions: focus }, COMPACT_WAIT_MS);
       sent = true;
+      void done.then(data => { failed = data?.phase === 'failed'; });
       await response;
+      replied = true;
       const data = await done;
       if (data?.phase !== 'done') throw fault('TIMEOUT', 'Pi 压缩未完成');
       // compaction_end 可以先于 RPC 应答。带标记的成功需两者齐备，期间不可交给下一次调用。
       if (operationId !== undefined) this.emit({ kind: 'compaction', operationId, data });
     } catch (e) {
       // 只有应答有请求号。发出后失败，旧进程迟到的 start/end 无法和下次压缩区分。
-      if (sent) this.compactBlocked = true;
+      // 事件和应答都已明确失败时不会再有迟到回执，可以重试。
+      if (sent && (replied || !failed)) this.compactBlocked = true;
       throw e;
     } finally {
       clearTimeout(timer);

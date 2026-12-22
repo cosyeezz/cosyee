@@ -7,6 +7,8 @@ interface HeldQueuePort {
   items(): readonly EngineQueueItem[];
   commit(before: readonly EngineQueueItem[], after: EngineQueueItem[], beforePublish: () => void): void;
   schedule(): void;
+  /** 还没开始投递，可以改为暂扣 */
+  idle(item: EngineQueueItem): boolean;
 }
 
 interface Ticket {
@@ -100,6 +102,14 @@ export class HeldQueue {
     if (current) after[after.indexOf(current)] = item;
     else after.push(item);
     this.port.commit(before, after, () => { this.tickets.delete(message.messageId); });
+  }
+
+  /** 压缩开始时把排队中的消息一并暂扣，免得当前回合一结束就抢在压缩前发出 */
+  holdPending(): void {
+    const before = this.port.items();
+    const after = before.map(item => item.heldReason === undefined && this.port.idle(item)
+      ? { ...item, state: 'held' as const, heldReason: 'compact' as const } : item);
+    if (after.some((item, index) => item !== before[index])) this.port.commit(before, after, () => {});
   }
 
   take(id: string): EngineMessage | undefined {

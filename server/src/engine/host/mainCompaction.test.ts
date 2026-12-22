@@ -1,0 +1,168 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { CompressionProgress, EngineCompaction } from '@cosyee/shared';
+import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
+import type { DriverEvent } from '../contract.js';
+import { fixture } from '../runtime/fake-adapter.js';
+import { createV2MainEngine } from './mainEngine.js';
+
+type Emit = (event: DriverEvent) => void;
+type Compact = (emit: Emit) => Promise<void> | void;
+const cleanups: (() => Promise<unknown>)[] = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+const config = { model: 'one', effort: 'default' } as const;
+const event = (phase: EngineCompaction['phase']): DriverEvent => ({ kind: 'compaction', data: { trigger: 'manual', phase } });
+const done: Compact = emit => { emit(event('running')); emit(event('done')); };
+const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
+
+/** 真运行时加模拟驱动。同一个 database 再开一次就是重启 */
+async function open(o: { database?: string; compact?: Compact; compacted?: boolean; notes?: string } = {}) {
+  const database = o.database ?? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
+  const f = fixture(true, { database });
+  const { store } = f.registry;
+  if (!o.database) store.save({ sessionId: 's', kind: 'chat', account: { type: f.type, machine: f.registry.machine, accountId: 'a' },
+    cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1 });
+  const compact = vi.fn(o.compact ?? done);
+  f.adapter.compactedAfter = vi.fn(async () => o.compacted ?? false);
+  const create = f.adapter.createDriver;
+  f.adapter.createDriver = async ctx => {
+    const driver = await create(ctx);
+    const { start } = driver;
+    driver.start = async (spec, emit) => ({ ...await start(spec, emit), async compact() { await compact(emit); } });
+    return driver;
+  };
+  const ends: TurnEndInfo[] = [], shown: string[] = [], progress: CompressionProgress[] = [];
+  const main = createV2MainEngine({
+    engine: f.type as 'pi', accountId: 'a', nativeId: () => undefined,
+    init: { sessionId: 's', cwd: '/work', config, decisions: {
+      compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
+    }, hooks: {
+      onStatus() {}, onExit() {}, onSettings() {}, onTurnEnd: (info: TurnEndInfo) => ends.push(info),
+      onEvent: (e: { type?: string; text?: string }) => { if (e?.type === 'cosyee_user') shown.push(e.text ?? ''); },
+    } } as unknown as RunnerInit,
+    open: () => f.registry.session('s'), onCompression: p => progress.push(p),
+  });
+  let live = true;
+  const stop = async () => {
+    if (!live) return;
+    live = false;
+    main.shutdown();
+    await main.whenClosed().catch(() => {});
+    await f.dispose();
+  };
+  cleanups.push(stop);
+  /** 每次请求模型时新带的文字 */
+  const asked = () => f.requests.map(r => r.messages.flatMap(m => m.content.map(p => (p.type === 'text' ? p.text : ''))).join(''));
+  const phase = (expected: string) => expect.poll(() => progress.at(-1)?.phase, { timeout: 3000 }).toBe(expected);
+  return { f, main, compact, ends, shown, progress, asked, phase, stop, database, record: () => store.readCompaction('s') };
+}
+
+it('手动压缩：整理一轮再压缩，期间的消息按序暂存，第一条带回纪要，界面仍显示原文', async () => {
+  const h = await open();
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact 保留结论', config);
+  await expect.poll(h.asked).toEqual(['整理提示']);
+  h.main.send('一', config, 'm1', 'later');
+  h.main.send('二', config, 'm2', 'later');
+  await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'm1', held: 'compact' }, { id: 'm2', held: 'compact' }]);
+  h.f.release('tidy');
+  await expect.poll(() => h.shown).toEqual(['一', '二']);
+  const text = h.asked().slice(1).join('|');
+  expect(text).toContain('【纪要】选甲\n\n【接力重点】\n保留结论\n\n一');
+  expect(text.match(/【纪要】/g)).toHaveLength(1);
+  expect(h.compact).toHaveBeenCalledOnce();
+  await expect.poll(h.record).toBeUndefined();
+  expect(h.progress.map(p => p.phase)).toEqual(['waiting', 'check', 'compact', 'inject', 'done']);
+});
+
+it('没有后续消息：内部回合不外报，结束时只补报一次，纪要随下一条消息带回', async () => {
+  const h = await open();
+  h.main.send('/compact', config);
+  await h.phase('done');
+  await expect.poll(() => h.ends).toHaveLength(1);
+  expect(h.ends[0]).toMatchObject({ ok: true, compactedInTurn: true });
+  h.main.send('继续', config);
+  await expect.poll(() => h.ends).toHaveLength(2);
+  expect(h.asked()).toEqual(['整理提示', '【纪要】选甲\n\n继续']);
+  expect(h.shown).toEqual(['继续']);
+  expect(h.record()).toBeUndefined();
+});
+
+it('压完才返回的引擎：期间消息立即进暂存，取消后不卡住', async () => {
+  let finish!: () => void;
+  const h = await open({ compact: async emit => {
+    emit(event('running'));
+    await new Promise<void>(resolve => { finish = resolve; });
+    emit(event('done'));
+  } });
+  h.main.send('/compact', config);
+  await expect.poll(() => h.compact.mock.calls.length).toBe(1);
+  h.main.send('等着', config, 'm1', 'later');
+  await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'm1', held: 'compact' }]);
+  h.main.interrupt();
+  await h.phase('failed');
+  expect(h.progress.at(-1)?.error).toBe('已取消');
+  finish();
+  await expect.poll(() => h.shown).toEqual(['等着']);
+});
+
+it('三次都没压成：原样放行，不带纪要', async () => {
+  const h = await open({ compact: failed });
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact', config);
+  await expect.poll(h.asked).toHaveLength(1);
+  h.main.send('原文', config, 'm1', 'later');
+  await expect.poll(() => h.main.queueItems()).toHaveLength(1);
+  h.f.release('tidy');
+  await expect.poll(() => h.shown).toEqual(['原文']);
+  expect(h.compact).toHaveBeenCalledTimes(3);
+  expect(h.f.adapter.compactedAfter).toHaveBeenCalledTimes(3);
+  expect(h.asked().at(-1)).toBe('原文');
+  expect(h.record()).toBeUndefined();
+});
+
+it.each([true, false])('压缩途中重启（重启前已压完：%s）：消息不丢不重，不重复压缩', async compacted => {
+  const first = await open({ compact: emit => { emit(event('running')); } });
+  first.main.send('/compact', config);
+  await expect.poll(() => first.compact.mock.calls.length).toBe(1);
+  first.main.send('一', config, 'm1', 'later');
+  first.main.send('二', config, 'm2', 'later');
+  await expect.poll(() => first.main.queueItems()).toHaveLength(2);
+  first.main.setDraining(true);
+  await first.stop();
+
+  const h = await open({ database: first.database, compacted });
+  expect(h.record()).toMatchObject({ stage: 'compact', attempt: 1 });
+  await h.main.loadSession!();
+  await expect.poll(() => h.shown, { timeout: 3000 }).toEqual(['一', '二']);
+  expect(h.compact).toHaveBeenCalledTimes(compacted ? 0 : 1);
+  expect(h.asked().join('|').match(/【纪要】/g)).toHaveLength(1);
+  await expect.poll(h.record).toBeUndefined();
+  expect(h.main.queueItems()).toEqual([]);
+});
+
+it('额度换号：不发整理提示，压完停住，切回后随下一条消息带回', async () => {
+  const first = await open();
+  await first.main.startQuotaCompact();
+  await expect.poll(first.record).toMatchObject({ origin: 'quota', stage: 'inject' });
+  expect(first.asked()).toEqual([]);
+  await first.stop();
+  const h = await open({ database: first.database });
+  h.main.send('接着做', config);
+  await expect.poll(() => h.shown).toEqual(['接着做']);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(h.asked()).toEqual(['【纪要】选甲\n\n接着做']);
+  await expect.poll(h.record).toBeUndefined();
+});
+
+it('没有可带回的内容：不留记录，消息原样发送', async () => {
+  const h = await open({ notes: '' });
+  h.main.send('/compact', config);
+  await h.phase('done');
+  expect(h.record()).toBeUndefined();
+  h.main.send('继续', config);
+  await expect.poll(() => h.shown).toEqual(['继续']);
+  expect(h.asked().at(-1)).toBe('继续');
+});

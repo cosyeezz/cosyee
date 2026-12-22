@@ -1,0 +1,354 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CompressionProgress } from '@cosyee/shared';
+import { Compaction, COMPACT_ATTEMPTS, COMPACT_LIMIT_MS, TIDY_TIMEOUT_MS, compactLine, type CompactionIO, type CompactionRecord } from './compaction.js';
+
+const ok = { ok: true, interrupted: false, compacted: false };
+const packed = { ...ok, compacted: true };
+const failed = { ok: false, interrupted: false, compacted: false };
+const flush = () => vi.advanceTimersByTimeAsync(0);
+
+function setup(saved?: CompactionRecord) {
+  const box = { saved, running: false, steerable: false, suspended: false, allowed: true, completed: false, more: false };
+  const progress: CompressionProgress[] = [];
+  const io = {
+    read: () => box.saved, write: (r: CompactionRecord | null) => { box.saved = r ?? undefined; },
+    running: () => box.running, steerable: () => box.steerable, suspended: () => box.suspended, allowed: () => box.allowed,
+    holdQueued: vi.fn(), unhold: vi.fn(),
+    tidy: vi.fn(async (_id: string, _steer: boolean) => { box.running = true; }),
+    compact: vi.fn(async (_focus?: string) => { box.running = true; }),
+    interrupt: vi.fn(async () => {}),
+    completed: vi.fn(async (_since: number) => box.completed),
+    deliver: vi.fn(async (_r: CompactionRecord) => box.more), steerContext: vi.fn(async () => {}),
+    release: vi.fn(async () => box.more),
+    publish: (p: CompressionProgress) => { progress.push(p); }, settled: vi.fn(), now: Date.now,
+  } satisfies CompactionIO;
+  const flow = new Compaction(io);
+  /** 当前回合结束 */
+  const end = async (info = ok) => { box.running = false; const inner = flow.turnEnd(info); await flush(); return inner; };
+  /** 整理提示被读到 */
+  const read = (sameTurn = false) => flow.tidyRead(flow.tidyId(box.saved!), sameTurn);
+  const phases = () => progress.map(p => p.phase);
+  return { box, io, flow, progress, phases, end, read };
+}
+
+beforeEach(() => { vi.useFakeTimers({ now: 1_000 }); });
+afterEach(() => { vi.useRealTimers(); });
+
+describe('正常流程', () => {
+  it('手动：整理、压缩、带回纪要，内部回合都不外报', async () => {
+    const t = setup();
+    t.flow.start('manual', '重点');
+    await flush();
+    expect(t.io.holdQueued).toHaveBeenCalledOnce();
+    expect(t.io.tidy).toHaveBeenCalledWith(expect.any(String), false);
+    t.read();
+    expect(await t.end()).toBe(true);
+    expect(t.io.compact.mock.calls).toEqual([['重点']]);
+    expect(await t.end(packed)).toBe(true);
+    expect(t.io.deliver).toHaveBeenCalledWith(expect.objectContaining({ stage: 'inject', resume: false }));
+    expect(t.phases()).toEqual(['waiting', 'check', 'compact', 'inject', 'done']);
+    expect(t.io.settled.mock.calls).toEqual([[true]]);
+    expect(t.flow.active).toBe(false);
+    t.flow.delivered(t.box.saved!.id);
+    expect(t.box.saved).toBeUndefined();
+  });
+
+  it('回合中能插话：提示在原回合读到就续接，且不打断长时间运行的工具', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.flow.start('threshold');
+    await flush();
+    expect(t.io.tidy).toHaveBeenCalledWith(expect.any(String), true);
+    t.read(true);
+    await vi.advanceTimersByTimeAsync(TIDY_TIMEOUT_MS * 3);
+    expect(t.io.interrupt).not.toHaveBeenCalled();
+    await t.end();
+    await t.end(packed);
+    expect(t.io.deliver).toHaveBeenCalledWith(expect.objectContaining({ resume: true }));
+  });
+
+  it('提示没赶上原回合：另开一轮再压缩，不续接', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.flow.start('threshold');
+    await flush();
+    expect(await t.end()).toBe(true);
+    expect(t.io.compact).not.toHaveBeenCalled();
+    t.box.running = true;
+    t.read(false);
+    await t.end();
+    await t.end(packed);
+    expect(t.io.deliver).toHaveBeenCalledWith(expect.objectContaining({ resume: false }));
+  });
+
+  it('不能插话：等回合结束再整理', async () => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.start('manual');
+    await flush();
+    expect(t.io.tidy).not.toHaveBeenCalled();
+    await t.end();
+    expect(t.io.tidy).toHaveBeenCalledWith(expect.any(String), false);
+  });
+
+  it('模型请求：不再发整理提示，本回合结束就压缩并续接', async () => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.request('');
+    t.flow.request('接力重点');
+    await t.end();
+    expect(t.io.tidy).not.toHaveBeenCalled();
+    expect(t.io.compact.mock.calls).toEqual([['接力重点']]);
+    t.box.more = true;
+    await t.end(packed);
+    expect(t.io.deliver).toHaveBeenCalledWith(expect.objectContaining({ resume: true }));
+    expect(t.io.settled).not.toHaveBeenCalled();
+  });
+
+  it('额度：跳过整理，压完停在待带回，不投递也不放行', async () => {
+    const t = setup();
+    t.flow.start('quota');
+    await flush();
+    await t.end(packed);
+    expect(t.io.tidy).not.toHaveBeenCalled();
+    expect(t.io.deliver).not.toHaveBeenCalled();
+    expect(t.io.release).not.toHaveBeenCalled();
+    expect(t.box.saved).toMatchObject({ origin: 'quota', stage: 'inject' });
+  });
+
+  it('引擎自己压缩：钩子已带回的不留记录，其余插话或留给下一条', () => {
+    const t = setup();
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, 2_000, true);
+    expect(t.box.saved).toBeUndefined();
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, 3_000);
+    expect(t.box.saved).toMatchObject({ origin: 'native', stage: 'inject' });
+    expect(t.io.steerContext).not.toHaveBeenCalled();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, 4_000);
+    expect(t.io.steerContext).toHaveBeenCalledOnce();
+  });
+
+  it('整理途中引擎先压了：不再压第二次', async () => {
+    const t = setup();
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now());
+    await t.end();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+  });
+});
+
+describe('到线', () => {
+  it('取窗口九成与引擎压缩线的较小者', () => {
+    expect(compactLine(200)).toBe(180);
+    expect(compactLine(200, 160)).toBe(152);
+    expect(compactLine(200, 200)).toBe(180);
+  });
+
+  it('不允许时不触发；压完仍在线上不反复压，降下来后重新触发', async () => {
+    const t = setup();
+    t.box.allowed = false;
+    t.flow.usage(95, 100);
+    expect(t.flow.active).toBe(false);
+    t.box.allowed = true;
+    t.flow.usage(95, 100);
+    expect(t.box.saved).toMatchObject({ origin: 'threshold', before: 95 });
+    await flush();
+    t.read();
+    await t.end();
+    await t.end(packed);
+    t.flow.usage(95, 100);
+    expect(t.flow.active).toBe(false);
+    t.flow.usage(20, 100);
+    t.flow.usage(95, 100);
+    expect(t.flow.active).toBe(true);
+  });
+});
+
+describe('失败', () => {
+  it('整理回合出错或发不出去：跳过整理照样压缩', async () => {
+    const t = setup();
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    await t.end(failed);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    const u = setup();
+    u.io.tidy.mockRejectedValue(new Error('没有整理提示'));
+    u.flow.start('manual');
+    await flush();
+    expect(u.io.compact).toHaveBeenCalledOnce();
+  });
+
+  it('整理回合超时：中断后压缩', async () => {
+    const t = setup();
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    await vi.advanceTimersByTimeAsync(TIDY_TIMEOUT_MS);
+    expect(t.io.interrupt).toHaveBeenCalledOnce();
+    await t.end({ ...failed, interrupted: true });
+    expect(t.io.compact).toHaveBeenCalledOnce();
+  });
+
+  it('用户的回合出错：放弃压缩，错误照常外报', async () => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.start('threshold');
+    await flush();
+    expect(await t.end(failed)).toBe(false);
+    expect(t.phases().at(-1)).toBe('failed');
+    expect(t.io.release).toHaveBeenCalledOnce();
+  });
+
+  it('每次重试前先查证据，三次都没成才放弃并放行', async () => {
+    const u = setup();
+    u.flow.request('x');
+    await u.end();
+    for (let i = 1; i <= COMPACT_ATTEMPTS; i++) {
+      expect(u.io.compact).toHaveBeenCalledTimes(i);
+      await u.end(failed);
+      expect(u.io.completed).toHaveBeenCalledTimes(i);
+    }
+    expect(u.io.compact).toHaveBeenCalledTimes(COMPACT_ATTEMPTS);
+    expect(u.phases().at(-1)).toBe('failed');
+    expect(u.io.release).toHaveBeenCalledOnce();
+    expect(u.io.settled.mock.calls).toEqual([[false]]);
+    expect(u.box.saved).toBeUndefined();
+  });
+
+  it('没收到完成信号但历史里已压完：不重压', async () => {
+    const t = setup();
+    t.flow.request('x');
+    await t.end();
+    t.box.completed = true;
+    await t.end(failed);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+  });
+
+  it('证据读不出来：放弃，不冒险重压', async () => {
+    const t = setup();
+    t.flow.request('x');
+    await t.end();
+    t.io.completed.mockRejectedValue(new Error('读不到历史'));
+    await t.end(failed);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'failed', error: '读不到历史' });
+  });
+
+  it('额度、限流、登录错误直接放弃', async () => {
+    for (const code of ['QUOTA_EXCEEDED', 'RATE_LIMITED', 'AUTH_REQUIRED'] as const) {
+      const t = setup();
+      t.flow.request('x');
+      await t.end();
+      await t.end({ ...failed, code } as never);
+      expect(t.io.compact).toHaveBeenCalledOnce();
+      expect(t.phases().at(-1)).toBe('failed');
+    }
+  });
+
+  it('压缩超时先中断；停不下来就放弃，不会压两次', async () => {
+    const t = setup();
+    t.flow.request('x');
+    await t.end();
+    await vi.advanceTimersByTimeAsync(COMPACT_LIMIT_MS);
+    expect(t.io.interrupt).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'failed', error: expect.stringContaining('超时') });
+  });
+
+  it('用户取消：删记录并报已取消', async () => {
+    const t = setup();
+    t.flow.start('manual');
+    await flush();
+    expect(t.flow.cancel()).toBe(true);
+    expect(t.box.saved).toBeUndefined();
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'failed', error: '已取消' });
+    expect(t.flow.cancel()).toBe(false);
+  });
+});
+
+describe('重启恢复', () => {
+  const record = (patch: Partial<CompactionRecord>): CompactionRecord =>
+    ({ id: 'r', origin: 'manual', stage: 'check', attempt: 0, resume: false, startedAt: 1, ...patch });
+
+  it('没有记录：解除遗留的暂存', () => {
+    const t = setup();
+    t.flow.recover();
+    expect(t.io.unhold).toHaveBeenCalledOnce();
+  });
+
+  it.each(['waiting', 'check'] as const)('停在 %s：直接压缩', async stage => {
+    const t = setup(record({ stage }));
+    t.flow.recover();
+    await flush();
+    expect(t.io.compact).toHaveBeenCalledOnce();
+  });
+
+  it('停在压缩：查到已压完只带回，没压完接着重试', async () => {
+    const t = setup(record({ stage: 'compact', attempt: 1, callAt: 5 }));
+    t.box.completed = true;
+    t.flow.recover();
+    await flush();
+    expect(t.io.completed).toHaveBeenCalledWith(5);
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    const u = setup(record({ stage: 'compact', attempt: 1, callAt: 5 }));
+    u.flow.recover();
+    await flush();
+    expect(u.box.saved).toMatchObject({ attempt: 2 });
+  });
+
+  it('停在带回：只补带回', async () => {
+    const t = setup(record({ stage: 'inject', attempt: 1 }));
+    t.flow.recover();
+    await flush();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+  });
+
+  it('额度压缩切回原账号后只核对，不重压、不主动投递', async () => {
+    const t = setup(record({ origin: 'quota', stage: 'compact', attempt: 1, callAt: 5 }));
+    t.flow.recover();
+    await flush();
+    expect(t.box.saved).toBeUndefined();
+    expect(t.io.unhold).toHaveBeenCalledOnce();
+    const u = setup(record({ origin: 'quota', stage: 'compact', attempt: 1, callAt: 5 }));
+    u.box.completed = true;
+    u.flow.recover();
+    await flush();
+    expect(u.box.saved).toMatchObject({ stage: 'inject' });
+    for (const x of [t, u]) {
+      expect(x.io.compact).not.toHaveBeenCalled();
+      expect(x.io.deliver).not.toHaveBeenCalled();
+    }
+  });
+
+  it('等待重启：回合照常外报、阶段不动，解除后接着做', async () => {
+    const t = setup();
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    t.box.suspended = true;
+    expect(await t.end()).toBe(false);
+    expect(t.box.saved).toMatchObject({ stage: 'check' });
+    expect(t.io.compact).not.toHaveBeenCalled();
+    t.box.suspended = false;
+    t.flow.recover();
+    await flush();
+    expect(t.io.compact).toHaveBeenCalledOnce();
+  });
+
+  it('回合中途短暂等待重启：不丢已读到的整理', async () => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.request('x');
+    t.flow.recover();
+    await t.end();
+    expect(t.io.compact).toHaveBeenCalledOnce();
+  });
+});

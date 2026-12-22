@@ -115,7 +115,11 @@ export class Session implements EngineSession {
     items: () => this.activeQueue,
     commit: (before, after, beforePublish) => this.commitHeld(before, after, beforePublish),
     schedule: () => this.schedule(),
+    idle: item => this.deliverable(item) && !this.steering.has(item.messageId) && !this.submitting(item.messageId)
+      && !this.unknown.has(item.messageId)
+      && !(this.persistent && this.store.receipts.protectedId(this.sessionId, item.messageId)),
   });
+  private temporaryCompaction: unknown;
   private queueHeld = false;
   private queueRecovery?: QueueRecovery;
   private pendingDelivery?: Delivery;
@@ -2043,6 +2047,25 @@ export class Session implements EngineSession {
 
   /** 引擎重启后还没有新的上报时，用上次保存的占用 */
   async context() { this.check(); return await this.live?.context?.() ?? this.current.context; }
+
+  /** 未完成的压缩记录，跟着会话落盘 */
+  get compactionRecord(): unknown {
+    return this.persistent ? this.store.readCompaction(this.sessionId) : this.temporaryCompaction;
+  }
+  saveCompaction(record: unknown) {
+    if (this.persistent) this.store.writeCompaction(this.sessionId, record);
+    else this.temporaryCompaction = record ?? undefined;
+  }
+  /** 引擎自己的历史里，since 之后是否已压缩完成 */
+  async compactedAfter(since: number): Promise<boolean> {
+    const { native, cwd, account } = this.record;
+    return !!native && await this.engine.adapter.compactedAfter?.({ native, accountId: account.accountId, cwd, since }) === true;
+  }
+  /** 当前回合能否插话。有暂扣消息时插话会排到它们后面，等于不能 */
+  get steerable() {
+    return !!this.current.turn && !!this.live?.steer && this.engine.has('steer') && !this.hasBlocked;
+  }
+
   configure(patch: ConfigureSession) { return this.serial(() => configure(this, patch)); }
   refresh() {
     void this.configure({ resources: {} }).catch(() => {

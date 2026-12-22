@@ -121,6 +121,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS locations(s TEXT, id TEXT, n INTEGER, PRIMARY KEY(s,id));
       CREATE TABLE IF NOT EXISTS usages(s TEXT, id TEXT, t TEXT, data TEXT, PRIMARY KEY(s,id));
       CREATE INDEX IF NOT EXISTS turn_usages ON usages(s,t);
+      CREATE TABLE IF NOT EXISTS compactions(s TEXT PRIMARY KEY, data TEXT NOT NULL);
     `);
     // 不扩旧表，也不回填：旧行的空身份只能匹配到它第一次被改写或删除为止。
     this.receipts = this.transaction(() => {
@@ -251,12 +252,23 @@ export class Store {
   remove(id: string) {
     this.transaction(() => {
       this.receipts.remove(id);
-      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals']) {
+      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
       this.deleteStop(id);
       this.sql('DELETE FROM sessions WHERE id=?').run(id);
     });
+  }
+
+  /** 未完成的压缩，每会话最多一条 */
+  readCompaction(s: string): unknown {
+    const row = this.sql('SELECT data FROM compactions WHERE s=?').get(s);
+    return row && JSON.parse(String(row.data));
+  }
+  writeCompaction(s: string, data: unknown) {
+    if (data === null) this.sql('DELETE FROM compactions WHERE s=?').run(s);
+    else this.sql('INSERT INTO compactions VALUES(?,?) ON CONFLICT(s) DO UPDATE SET data=excluded.data')
+      .run(s, JSON.stringify(data));
   }
 
   readStopRow(s: string): { data: unknown; identity: OperationIdentity } | undefined {

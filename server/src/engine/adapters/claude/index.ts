@@ -53,6 +53,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter {
     },
     createDriver: ctx => createDriver(ctx, o.idle),
     nativeHistory: history,
+    compactedAfter: ({ native, cwd, since }) => history.compactedAfter(native, cwd, since),
     migrate: m => history.migrate(m),
     adopt: id => history.adopt(id),
     async hostCall(op, payload, ctx) {

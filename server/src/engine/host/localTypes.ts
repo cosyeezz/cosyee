@@ -13,6 +13,8 @@ export interface LocalDualContext {
   accountId: string;
   nativeId?: string;
   onNativeId(id: string): void;
+  /** 引擎自己压缩后，钩子来取要带回的内容 */
+  compactContext?(): string | null;
 }
 export interface LocalDualOptions {
   accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;

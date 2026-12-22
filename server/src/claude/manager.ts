@@ -1711,7 +1711,6 @@ export class Manager {
         const items = this.queueStore.read(sid);
         const restartHeld = items.filter((m) => m.state === 'held' && m.heldReason === 'restart');
         if (restartHeld.length === 0) continue;
-        if (this.holdForActiveCompact(sid, restartHeld)) continue;
         const r = this.runners.get(sid);
         r?.clearHeldForRestart();
         if (r && r.alive && r.status !== 'idle') {
@@ -2968,7 +2967,11 @@ export class Manager {
       this.emitQueue(id);
       return;
     }
-    if (!opts.origin && !opts.skipCompactCheck) {
+    if (this.dualFor(id)) {
+      // 压缩和期间的暂存都由引擎宿主负责。
+      if (!opts.origin) this.compression.dismiss(id);
+      if (/^\/compact(?:\s|$)/.test(text.trim())) opts = { ...opts, origin: 'compact-request' };
+    } else if (!opts.origin && !opts.skipCompactCheck) {
       this.compression.dismiss(id);
       const compactPrompt = this.compactPrompts.get(id);
       if (compactPrompt) {
@@ -3159,7 +3162,6 @@ export class Manager {
         if (!dual || !this.queueStore || this.isHolding(id) || this.isDraining(id) ||
             this.isQuotaCompactActive(id) || this.activeHandoffs.has(id) ||
             !dual.queue.canTransfer(id, this.queueStore, opts.legacy)) return;
-        if (this.holdForActiveCompact(id, [opts.legacy])) return;
       } else if (dual && opts.msgId && dual.queue.owns(id, opts.msgId)) {
         this.emitQueue(id);
         return;
@@ -3717,37 +3719,7 @@ export class Manager {
   }
 
   private activeDualCompact(id: string) {
-    if (!this.dualFor(id)) return;
-    return this.compactPrompts.get(id) ?? this.compactFlows.get(id);
-  }
-
-  /** A drain can overlap a compact card or flow. On release keep its arrivals
-   * in that same queue, including the original order, mode and peer source. */
-  private holdForActiveCompact(id: string, arrivals: readonly QueuedMessage[]): boolean {
-    const stage = this.activeDualCompact(id);
-    if (!stage || !this.queueStore) return false;
-    const queue = this.dual!.queue;
-    const ids = new Set(arrivals.map(m => m.id));
-    const saved = this.queueStore.read(id);
-    const held = new Map(stage.held.map(m => [m.id, m]));
-    const order = new Map(saved.map((m, i) => [m.id, i]));
-    const config = this.configs?.get(id) ?? stage.config;
-    let changed = false;
-    for (const item of saved) {
-      if (!ids.has(item.id) || item.state === 'started' || queue.owns(id, item.id)) continue;
-      item.state = 'held';
-      item.heldReason = 'compact';
-      held.set(item.id, { id: item.id, text: item.text, at: item.createdAt, mode: item.mode,
-        cwd: stage.cwd, config, ...(item.source ? { source: item.source } : {}) });
-      changed = true;
-    }
-    if (changed) {
-      this.queueStore.write(id, saved);
-      const next = [...held.values()].sort((a, b) => (order.get(a.id) ?? -1) - (order.get(b.id) ?? -1));
-      stage.held.splice(0, stage.held.length, ...next);
-      this.emitQueue(id);
-    }
-    return true;
+    return this.dualFor(id) && this.compactFlows.get(id);
   }
 
   /** 宿主暂存的消息在 V2 收到交付回执前保留原件。 */
@@ -3914,7 +3886,7 @@ export class Manager {
     // 额度压缩自己负责切回和续跑，不能让普通压缩收尾投递消息或重建临时进程。
     const quota = this.quotaCompacts.get(id);
     if (quota) {
-      if (this.runners.get(id) === runner && quota.settle) {
+      if (!isV2(runner) && this.runners.get(id) === runner && quota.settle) {
         const boundary = info?.compactedInTurn || this.compression.snapshot(id)?.phase === 'restore';
         quota.settle(info?.interrupted ? '压缩已中断' : !info?.ok ? '压缩失败' : !boundary ? '未收到压缩完成信号' : undefined);
       }
@@ -3926,8 +3898,11 @@ export class Manager {
     if (idleEntry) this.idleTurns.delete(id);
     const idleTurn = idleEntry && idleEntry.runner === runner ? idleEntry : undefined;
 
+    // 新引擎的整理、压缩回合不会报到这里，下面三段只服务旧进程。
+    const legacy = !isV2(runner);
+
     // 1. 刚结束的是宿主发起的压缩流水线轮（清单轮或压缩轮）
-    const flow = this.compactFlows.get(id);
+    const flow = legacy ? this.compactFlows.get(id) : undefined;
     if (flow) {
       if (this.shuttingDown) {
         this.compression.finish(id, '服务正在关闭');
@@ -4023,7 +3998,7 @@ export class Manager {
       return;
     }
 
-    const progress = this.compression.snapshot(id);
+    const progress = legacy ? this.compression.snapshot(id) : undefined;
     if (progress?.origin === 'native' && progress.phase === 'compact' && !info?.compactedInTurn) {
       this.compression.finish(id, progress.error ?? '原生压缩未完成');
     }
@@ -4031,7 +4006,7 @@ export class Manager {
       this.compression.finish(id, info?.interrupted ? '整理已中断' : '整理失败');
     }
     // 2. 普通回合结束：检查模型是否通过 request_compaction 请求了压缩（排空期间不开续轮）
-    if (!this.activeHandoffs.has(id) && !this.shuttingDown && !this.isDraining(id) && !this.isHolding(id)) {
+    if (legacy && !this.activeHandoffs.has(id) && !this.shuttingDown && !this.isDraining(id) && !this.isHolding(id)) {
       const advisor = this.advisors.get(id);
       const rawReq = advisor?.takeRequest() ?? null;
       const req = rawReq !== null ? cleanCompactFocus(rawReq) : null;
@@ -4094,7 +4069,7 @@ export class Manager {
     }
 
     try {
-      if (this.compression.startDue(id,
+      if (legacy && this.compression.startDue(id,
         () => runner.caps?.compact === 'host' && !!info?.ok && !info.compactedInTurn && !idleTurn &&
           runner.canReset() && !this.activeHandoffs.has(id) && !this.isHolding(id) && !this.isDraining(id) && !this.shuttingDown,
         () => this.startCompactCheck(id, cwd, runner.config, { origin: 'threshold', held: [] }),
@@ -4122,7 +4097,7 @@ export class Manager {
     const reset = this.maybeResetRunner(id, runner, cwd);
     if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
     // 看门狗回合结束不再重排（本空闲期已检查过）；普通回合结束安排下一次检查
-    if (!reset && runner.alive && !this.isHolding(id) && !this.shuttingDown) this.idleWatch.schedule(id);
+    if (legacy && !reset && runner.alive && !this.isHolding(id) && !this.shuttingDown) this.idleWatch.schedule(id);
   }
 
   /** 解析指定会话应使用的工具 / 子代理快照 id */
@@ -4971,17 +4946,15 @@ export class Manager {
         this.emit(id, { t: 'error', message: reason });
         this.emitQueue(id);
       },
-      onCompaction: progress => {
-        if (progress.phase === 'running' && !this.compactFlows.has(id)) this.compression.show(id, 'native', 'compact');
-        if (progress.phase === 'done') {
-          init.compression?.boundary(progress.afterTokens ?? undefined);
-          if (engine !== 'claude' && init.decisionStore) {
-            const items = init.decisionStore.list(id);
-            if (items.length) this.runners.get(id)?.addPendingNote(renderDecisions(items, init.decisionStore.archivePath(id)));
-          }
-        }
-        if (progress.phase === 'failed' && !this.compactFlows.has(id)) this.compression.finish(id, '压缩失败');
+      onCompression: progress => {
+        this.compression.apply(id, progress, { cwd: init.cwd, config: this.configs?.get(id) ?? init.config });
+        if (progress.phase !== 'done' && progress.phase !== 'failed') return;
+        this.foreground.end(id);
+        this.quotaCompacts.get(id)?.settle?.(progress.phase === 'failed' ? progress.error ?? '压缩失败' : undefined);
+        this.activeHandoffs.get(id)?.wake?.();
       },
+      compactAllowed: () => !this.shuttingDown && !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) &&
+        !this.isQuotaCompactActive(id) && !this.isDraining(id) && !this.isHolding(id),
       onDelivery: messageId => {
         if (!this.queueStore?.read(id).some(item => item.id === messageId)) return;
         this.queueStore.remove(id, messageId);
@@ -4990,7 +4963,8 @@ export class Manager {
       onContext: ({ usedTokens, windowTokens }) => {
         if (usedTokens === null || !windowTokens) return;
         this.engineContext.set(id, { used: usedTokens, window: windowTokens });
-        if (usedTokens > 0 && !this.compactFlows.has(id) && !this.hostCompact.has(id)) {
+        this.advisors.get(id)?.observeContext(usedTokens, windowTokens);
+        if (usedTokens > 0 && !this.compactFlows.has(id)) {
           const note = this.advisors.get(id)?.reminder();
           if (note) this.runners.get(id)?.addPendingNote(note);
         }
@@ -5191,7 +5165,7 @@ export class Manager {
           this.foreground.observe(id, e);
           ledgerCollector.onEvent(e);
           const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string; compact_metadata?: { post_tokens?: number } } | null;
-          if (compact?.type === 'system' && !compact.parent_tool_use_id) {
+          if (compact?.type === 'system' && !compact.parent_tool_use_id && !isV2(runner)) {
             if (compact.subtype === 'compact_boundary') compression.boundary(compact.compact_metadata?.post_tokens);
             else if (compact.status === 'compacting' && !this.compactFlows.has(id)) {
               this.compression.show(id, 'native', 'compact');
@@ -5379,6 +5353,8 @@ export class Manager {
           this.cancelLiveContext(id);
           this.cancelMcpRetry(id);
           if (other === runner) this.runners.delete(id);
+          // 记录还在库里，下次加载会话时接着做。
+          if (isV2(runner)) this.compression.interrupted(id);
           if (other === runner && capabilities && this.hasSubscribers(id)) this.restoreIdleSkillContext(id);
           this.handoffTurnEnded(id, runner);
           this.quotaCompacts.get(id)?.settle?.('压缩进程已退出');
@@ -7533,11 +7509,13 @@ export class Manager {
   }
 
   private async resumeBoundSession(id: string, phase: ResumePhase, reason: ResumeReason, opts?: { cwd?: string }) {
-    if (this.activeHandoffs.has(id) || phase === 'waiting-user' || this.activeDualCompact(id) ||
+    if (this.activeHandoffs.has(id) || phase === 'waiting-user' ||
         this.isQuotaCompactActive(id) || this.stopUnavailableEngine(id)) return;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
+    // 恢复出来的压缩可能已占着会话，续接消息由宿主暂存到压缩之后。
+    const busy = (r?: MainEngine) => !!r && r.status !== 'idle' && !this.activeDualCompact(id);
     const existing = this.runners.get(id);
-    if (existing && existing.status !== 'idle') return;
+    if (busy(existing)) return;
 
     let cwd = opts?.cwd ?? this.cwdOf.get(id) ?? existing?.cwd;
     if (!cwd && this.sessions?.findCwd) {
@@ -7545,9 +7523,8 @@ export class Manager {
         cwd = (await this.sessions.findCwd(id)) ?? undefined;
       } catch { /* ignore */ }
       if (this.activeHandoffs.has(id) || this.shuttingDown || this.isDraining(id) || this.isHolding(id) ||
-          this.activeDualCompact(id) || this.isQuotaCompactActive(id)) return;
-      const cur = this.runners.get(id);
-      if (cur && cur.status !== 'idle') return;
+          this.isQuotaCompactActive(id)) return;
+      if (busy(this.runners.get(id))) return;
     }
     if (cwd) this.cwdOf.set(id, cwd);
 
@@ -7631,7 +7608,7 @@ export class Manager {
   private canRecover(id: string, runner: MainEngine) {
     return this.runners.get(id) === runner && !this.shuttingDown && !this.isHolding(id) &&
       !this.isDraining(id) && !this.isQuotaCompactActive(id) && !this.activeHandoffs.has(id) &&
-      !this.compactPrompts.has(id) && !this.compactFlows.has(id) && !this.stops?.get(id)?.error;
+      !this.stops?.get(id)?.error;
   }
 
   private recoveryRunner(id: string, cwd: string, config: SessionConfig) {
@@ -7655,7 +7632,7 @@ export class Manager {
    * 第 1 条开轮消费，第 2 条及以后进入 running 状态下的 runner.send 重新落盘为 pending 并写 CLI stdin。
    */
   private async deliverRecoveredQueue(id: string): Promise<void> {
-    if (this.activeHandoffs.has(id) || this.activeDualCompact(id)) return;
+    if (this.activeHandoffs.has(id)) return;
     if (!this.queueStore || this.deliveringQueue.has(id) || this.isQuotaCompactActive(id)) return;
     if (this.stopUnavailableEngine(id)) return;
     this.deliveringQueue.add(id);
@@ -7669,7 +7646,7 @@ export class Manager {
       }
       if (!cwd || !dirExists(cwd)) return;
       if (this.activeHandoffs.has(id) || this.shuttingDown || this.isHolding(id) || this.isDraining(id) ||
-          this.pendingResume.has(id) || this.compactFlows.has(id) || this.activeDualCompact(id) ||
+          this.pendingResume.has(id) || (this.compactFlows.has(id) && !this.dualFor(id)) ||
           this.isQuotaCompactActive(id) || this.stops?.get(id)?.error) return;
       const curRunner = this.runners.get(id);
       if (curRunner && curRunner.status !== 'idle') return;
@@ -8757,7 +8734,10 @@ export class Manager {
           resolve(reason);
         };
         try {
-          this.startDirectCompact(id, { cwd, config: selected, held: [] });
+          if (this.dualFor(id)) {
+            void this.recoveryRunner(id, cwd, selected).startQuotaCompact()
+              .catch(e => runtime.settle?.((e instanceof Error ? e.message : String(e)) || '无法启动压缩'));
+          } else this.startDirectCompact(id, { cwd, config: selected, held: [] });
         } catch (e) {
           runtime.settle?.((e instanceof Error ? e.message : String(e)) || '无法启动压缩');
         }

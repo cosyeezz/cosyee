@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import {
-  applyEngineEvent, createEngineSessionState, type ConfigureSession, type EngineError, type EngineEvent,
+  applyEngineEvent, AUTO_CONTINUE_TEXT, createEngineSessionState, type CompressionProgress, type ConfigureSession, type EngineError, type EngineEvent,
   type EngineMessage, type EngineQueueItem, type EngineUsage, type PromptReply, type QueueItem,
   type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
-import type { RunnerInit } from '../../claude/runner.js';
+import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
 import { EngineFault, fault, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
+import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
 import { claudeCaps, type MainEngine } from '../types.js';
 import { CodexProjection } from './projection.js';
@@ -30,7 +31,10 @@ export interface V2MainOptions {
   onMainUsage?(usage: EngineUsage, effort?: string): void;
   onSendFailed?(messageId: string, error: unknown): void;
   onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
-  onCompaction?(progress: NonNullable<ReturnType<EngineSession['state']>['compaction']>): void;
+  /** 压缩进度，五种来源共用 */
+  onCompression?(progress: CompressionProgress): void;
+  /** 到线或模型请求时能否开始压缩（交接、换号期间不能） */
+  compactAllowed?(): boolean;
 }
 export interface V2MainEngine extends MainEngine {
   intent: SessionCards['intent'];
@@ -38,9 +42,19 @@ export interface V2MainEngine extends MainEngine {
   cancelIntent(id: string): boolean;
   resumeQueue(allowed: () => boolean): Promise<void>;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean): Promise<void>;
-  holdCompact(message: EngineMessage, replaceId?: string): Promise<void>;
-  releaseCompact(exceptId?: string): Promise<void>;
+  /** 额度换号前的压缩。压完停住，内容随切换后的第一条消息带回 */
+  startQuotaCompact(): Promise<void>;
+  /** 模型调用了 request_compaction，工具已返回整理提示 */
+  requestCompaction(focus: string): void;
+  /** 引擎钩子来取压缩后要带回的内容。流程自己会带回时返回 null */
+  compactContext(): string | null;
   whenClosed(): Promise<void>;
+}
+
+function backgroundText(tasks: { id: string; text: string }[]): string {
+  if (!tasks.length) return '';
+  return ['【后台任务】以下任务还在运行，结束后会另行通知，不要重复启动。',
+    ...tasks.map(task => `- ${task.id}：${task.text}`)].join('\n');
 }
 
 function queueItem(item: EngineQueueItem): QueueItem {
@@ -74,6 +88,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   let idle: ReturnType<typeof setTimeout> | undefined;
   let lastError: string | undefined;
   let startupError: unknown;
+  /** 开过回合后才按占用判断到线，刚加载时的旧数值不算 */
+  let ran = false;
+  /** 流程内的回合不外报，先记着第一个，流程结束且没有后续回合时补报 */
+  let swallowed: TurnEndInfo | undefined;
+  let tidyTurn: string | undefined;
+  /** 正带着压缩后内容投递的消息 */
+  let carrier: string | undefined;
+  let resumeAllowed: () => boolean = () => true;
   const saved = promptStore?.read(sessionId);
   let notes = saved?.notes ?? [];
   const replying = new Set<string>();
@@ -88,7 +110,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   const waiting = () => ({ delegates: init.delegateJobs?.list().filter(j => j.background &&
     (j.state === 'running' || j.state === 'resuming')).length ?? 0,
     awaited: active().filter(t => t.awaited).length, queued: state.queue.filter(q => !q.heldReason).length });
-  const canReset = () => !!session && !pending && !closing && status === 'idle' && !state.turn && !state.queue.length
+  const suspended = () => holding || draining || closing;
+  const canReset = () => !!session && !compaction.active && !pending && !closing && status === 'idle' && !state.turn && !state.queue.length
     && !list().length && !active().length && !waiting().delegates && state.compaction?.phase !== 'running';
   function arm() {
     clearTimeout(idle);
@@ -114,12 +137,118 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       : error.retryable && error.code !== 'TRANSPORT_LOST' ? 'transient' : 'fatal',
       reason: `[${error.code}] ${error.message}`, resetsAt: error.retryAt && Math.ceil(error.retryAt / 1000) });
   }
+  const heldText = (item: EngineQueueItem) => queueItem(item).text;
+  /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务 */
+  function contextText(record?: CompactionRecord): string {
+    const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
+    return [
+      init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
+      focus && `【接力重点】\n${focus}`,
+      backgroundText([
+        ...active().map(task => ({ id: task.taskId, text: task.description || task.command || task.kind || '后台任务' })),
+        ...(init.delegateJobs?.list() ?? []).filter(job => job.state === 'running' || job.state === 'resuming')
+          .map(job => ({ id: job.conversationId, text: job.description })),
+      ]),
+    ].filter(Boolean).join('\n\n');
+  }
+  /** 把内容拼在正文前面。界面仍显示原文 */
+  function carry(message: EngineMessage, record: CompactionRecord, text: string, shown: string): EngineMessage {
+    carrier = message.messageId;
+    return { ...message, content: [{ type: 'text', text: `${text}\n\n` }, ...message.content],
+      meta: { ...message.meta, compactInject: record.id, displayText: shown } };
+  }
+  const carried = (record: CompactionRecord) => !!carrier || state.queue.some(item => item.meta?.compactInject === record.id);
+  async function release(s: EngineSession): Promise<boolean> {
+    const target = local(s);
+    const any = target.compactHeld.any();
+    target.compactHeld.release(suspended() ? 'restart' : 'send');
+    // 冷会话没有驱动，放行后要按恢复队列的办法拉起。
+    if (!target.live && !suspended()) await target.resumeQueue(guard(resumeAllowed));
+    return any;
+  }
+  async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean> {
+    const target = local(s);
+    const queue = target.current.queue;
+    const text = contextText(record);
+    if (!text) compaction.delivered(record.id);
+    else if (!queue.some(item => item.meta?.compactInject === record.id)) {
+      const first = queue.find(item => item.heldReason === 'compact' && !heldText(item).startsWith('/'));
+      if (first) {
+        const { messageId, content, mode, source, meta } = first;
+        target.compactHeld.hold(carry({ messageId, content, mode, source, meta }, record, text, heldText(first)));
+      }
+    }
+    if (await release(s)) return true;
+    if (!record.resume) return false;
+    const next: EngineMessage = { messageId: randomUUID(), mode: 'queue', meta: { origin: 'continue' },
+      content: [{ type: 'text', text: AUTO_CONTINUE_TEXT }] };
+    await s.send(text ? carry(next, record, text, AUTO_CONTINUE_TEXT) : next);
+    return true;
+  }
+  function endTurn(info: TurnEndInfo) {
+    if (info.ok) hooks.onTurnOk?.();
+    hooks.onTurnEnd(info);
+  }
+  let temporary: CompactionRecord | undefined;
+  const compaction = new Compaction({
+    now: Date.now,
+    read: () => (session instanceof Session ? session.compactionRecord as CompactionRecord | undefined : temporary),
+    write(record) {
+      if (session instanceof Session) session.saveCompaction(record);
+      else temporary = record ?? undefined;
+    },
+    running: () => !!state.turn || (session instanceof Session && session.busy),
+    steerable: () => !!state.turn && session instanceof Session && session.steerable,
+    suspended,
+    allowed: () => !suspended() && options.compactAllowed?.() !== false,
+    holdQueued: () => { if (session instanceof Session) session.compactHeld.holdPending(); },
+    unhold: () => { if (session instanceof Session) session.compactHeld.release('send'); },
+    tidy: (messageId, steer) => run('压缩前整理', async s => {
+      const text = init.decisions?.compactContext({ sessionId, phase: 'before' });
+      if (!text) throw fault('UNSUPPORTED', '没有整理提示');
+      tidyTurn = steer ? state.turn?.turnId : undefined;
+      const input: EngineMessage = { messageId, source: 'system', content: [{ type: 'text', text }] };
+      const target = local(s);
+      if (!steer) {
+        // 系统头不排在暂扣消息后面，也不带走它们。
+        if (!await target.send(input, () => compaction.active)) throw fault('CONFLICT', '会话正忙');
+        return;
+      }
+      if (!target.steerable) throw fault('CONFLICT', '回合已结束');
+      await target.send({ ...input, mode: 'steer' });
+    }, true),
+    async compact(focus) {
+      const s = await run('压缩', async s => s, true);
+      // Pi 的命令压完才返回，不能占住命令链，否则期间的消息和中断都要干等。
+      await s.invoke('compact', 'start', { focus });
+    },
+    interrupt: () => run('中断', async s => { await s.interrupt(); }, true),
+    completed: since => run('核对压缩结果', async s => s instanceof Session && s.compactedAfter(since), true),
+    deliver: record => run('压缩后续接', s => deliver(s, record)),
+    steerContext: record => run('压缩后带回纪要', async s => {
+      const text = contextText(record);
+      if (!text) { compaction.delivered(record.id); return; }
+      if (!local(s).steerable || carried(record)) return;
+      const messageId = randomUUID();
+      await s.send({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system', mode: 'steer' });
+    }, true),
+    release: () => run('释放暂扣', release),
+    publish(progress) {
+      if (progress.phase === 'done' || progress.phase === 'failed') init.decisions?.resetCycle(sessionId);
+      options.onCompression?.(progress);
+    },
+    settled(ok) {
+      const info = swallowed;
+      swallowed = undefined;
+      if (info) endTurn({ ...info, compactedInTurn: ok });
+      arm();
+    },
+  });
   function frame(data: unknown) {
     const msg = data as Json | null;
     if (msg?.type === 'system' && msg.subtype === 'init') initFrame = msg;
     if (msg?.type === 'system' && msg.subtype === 'compact_boundary') {
       compactedAt = Date.now();
-      init.compression?.boundary();
     }
     if (msg?.type === 'assistant' && !msg.parent_tool_use_id) {
       const usage = (msg.message as Json)?.usage;
@@ -128,6 +257,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (msg?.type === 'cosyee_user' && typeof msg.id === 'string') {
       options.onDelivery?.(msg.id);
       const meta = msg.meta as Json | undefined;
+      compaction.tidyRead(msg.id, !!tidyTurn && tidyTurn === state.turn?.turnId);
+      if (typeof meta?.compactInject === 'string') {
+        carrier = undefined;
+        compaction.delivered(meta.compactInject);
+      }
       if (typeof meta?.legacyReply === 'string' && legacy.some(p => p.id === meta.legacyReply)) {
         legacy = legacy.filter(p => p.id !== meta.legacyReply);
         syncCards();
@@ -173,15 +307,24 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
           catch { /* 账号查询或记账失败不能中断会话。 */ }
         }
         return;
-      case 'turn.start': turn = []; break;
+      case 'turn.start':
+        turn = [];
+        ran = true;
+        swallowed = compaction.active ? swallowed : undefined;
+        break;
       case 'turn.end': {
         const events = turn;
         turn = [];
-        const ok = event.data.outcome === 'ok';
-        if (ok) hooks.onTurnOk?.();
-        else if (event.data.outcome === 'error') stop(event.data.error ?? fault('INTERNAL', '引擎回合异常结束').error);
-        hooks.onTurnEnd({ ok, interrupted: event.data.outcome === 'interrupted', turnEvents: events,
-          compactedInTurn: !!event.data.compacted, compactRequestedInTurn: false });
+        const { outcome, compacted } = event.data;
+        const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
+        const info: TurnEndInfo = { ok, interrupted, turnEvents: events,
+          compactedInTurn: !!compacted, compactRequestedInTurn: false };
+        if (compaction.turnEnd({ ok, interrupted, compacted: !!compacted, code: event.data.error?.code })) {
+          swallowed ??= info;
+          break;
+        }
+        if (outcome === 'error') stop(event.data.error ?? fault('INTERNAL', '引擎回合异常结束').error);
+        endTurn(info);
         break;
       }
       case 'request': case 'request.closed': syncCards(); break;
@@ -217,12 +360,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (state.context && state.context !== prior.context) {
       options.onContext?.(state.context);
       const { usedTokens, windowTokens } = state.context;
-      if (usedTokens !== null && windowTokens) init.compression?.usage(usedTokens, windowTokens);
+      if (ran && usedTokens !== null && windowTokens) {
+        compaction.usage(usedTokens, windowTokens, state.context.compactAt);
+      }
     }
     if (state.compaction && state.compaction !== prior.compaction) {
-      options.onCompaction?.(state.compaction);
       if (state.compaction.phase === 'done') compactedAt = event.ts;
-      if (state.compaction.error) report('压缩', new EngineFault(state.compaction.error));
+      // Claude 自己压缩时由钩子当场带回内容。
+      compaction.compaction(state.compaction, event.ts, engine === 'claude');
     }
     if (state.status !== 'exited' && (event.kind === 'status' || state.status !== prior.status || event.kind === 'snapshot')
       && !(event.kind === 'snapshot' && started && state.status === 'idle')) {
@@ -273,13 +418,15 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         const ready = signal();
         reader = read(s, ready);
         await ready.promise;
+        if (s instanceof Session) compaction.recover();
         return s;
       }).catch(failStartup);
       change('starting');
     }
     return opening;
   }
-  function run<T>(action: string, fn: (s: EngineSession) => Promise<T>): Promise<T> {
+  /** quiet：失败由调用方处理，不在会话状态里报错 */
+  function run<T>(action: string, fn: (s: EngineSession) => Promise<T>, quiet = false): Promise<T> {
     pending++;
     const task = chain.then(async () => {
       if (closing) throw startupError ?? fault('SESSION_CLOSED', '会话正在关闭');
@@ -287,7 +434,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
       return fn(s);
     });
-    chain = task.then(() => {}, error => { if (!closing) report(action, error); }).finally(() => { pending--; arm(); });
+    chain = task.then(() => {}, error => { if (!closing && !quiet) report(action, error); }).finally(() => { pending--; arm(); });
     return task;
   }
   function shutdown() {
@@ -295,6 +442,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     closing = true;
     cancelled++;
     clearTimeout(idle);
+    compaction.dispose();
     cards?.cancel();
     void chain.then(async () => {
       await session?.close({ drain: draining });
@@ -384,14 +532,30 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       const token = cancelled;
       void run('发送', async s => {
         if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
+        const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
+        if (compact) {
+          if (!suspended()) await apply(s, next);
+          compaction.start('manual', compact[1]);
+          return;
+        }
         const prefix = notes;
         const expanded = source === 'system' ? text : [...prefix, init.expandText?.(text) ?? text].join('\n');
         const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
         if (engine === 'codex' && source !== 'system') {
           for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
         }
-        const input: EngineMessage = { messageId: id, mode: mode === 'next' ? 'steer' : 'queue', source,
+        let input: EngineMessage = { messageId: id, mode: mode === 'next' ? 'steer' : 'queue', source,
           content, meta: { origin, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
+        const sent = () => {
+          if (source === 'system' || !prefix.length) return;
+          notes = notes.filter(n => !prefix.includes(n));
+          for (const n of prefix) promptStore?.removeNote(sessionId, n);
+        };
+        if (compaction.active) {
+          local(s).compactHeld.hold(input);
+          sent();
+          return;
+        }
         if (holding || draining) {
           if (!(s instanceof Session) || state.queue.some(q => q.heldReason === 'compact')) throw fault('CONFLICT', '排空中，未发送');
           s.compactHeld.hold(input);
@@ -400,34 +564,55 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         }
         await apply(s, next);
         if (closing || draining || holding || cancelled !== token) throw fault('CANCELLED', '发送已中断');
-        const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
-        if (compact) { await s.invoke('compact', 'start', { focus: compact[1] }); return; }
+        const record = compaction.injecting;
+        const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
+        if (extra) input = carry(input, record, extra, text);
         const result = await s.send(input);
-        if (source !== 'system' && result.state !== 'duplicate' && prefix.length) {
-          notes = notes.filter(n => !prefix.includes(n));
-          for (const n of prefix) promptStore?.removeNote(sessionId, n);
-        }
-      }).catch(error => options.onSendFailed?.(id, error));
+        if (result.state !== 'duplicate') sent();
+      }).catch(error => {
+        if (carrier === id) carrier = undefined;
+        options.onSendFailed?.(id, error);
+      });
     },
     inject(text, cfg) { main.send(text, cfg, undefined, 'next', undefined, 'system'); },
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {
       cancelled++;
-      init.compression?.cancel();
       cards?.cancel();
-      if (!closing) void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
+      if (closing) return;
+      void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
+      // 先中断再放行，免得暂存消息被这次中断带走。
+      if (compaction.cancel()) {
+        swallowed = undefined;
+        void run('释放暂扣', release);
+      }
     },
     loadSession: () => run('加载会话', probe),
     resumeQueue(allowed) {
       const ready = guard(allowed);
-      return run('恢复队列', s => local(s).resumeQueue(ready));
+      return run('恢复队列', async s => {
+        // 压缩没做完时先不恢复，做完后由流程放行。
+        if (compaction.active) { resumeAllowed = allowed; return; }
+        await local(s).resumeQueue(ready);
+      });
     },
     resumeInterrupted(turnId, text, allowed) {
       const ready = guard(allowed);
-      return run('恢复回合', s => local(s).resumeInterrupted(turnId, text, ready));
+      return run('恢复回合', async s => {
+        const target = local(s);
+        if (compaction.active) {
+          target.compactHeld.hold({ messageId: randomUUID(), source: 'system', content: [{ type: 'text', text }] });
+          return;
+        }
+        const record = compaction.injecting;
+        const extra = record && !carried(record) && contextText(record);
+        await target.resumeInterrupted(turnId, extra ? `${extra}\n\n${text}` : text, ready);
+        if (extra && target.busy) compaction.delivered(record.id);
+      });
     },
-    holdCompact: (message, replaceId) => run('暂扣', async s => local(s).compactHeld.hold(message, replaceId)),
-    releaseCompact: exceptId => run('释放暂扣', async s => local(s).compactHeld.release(holding || draining ? 'restart' : 'send', exceptId)),
+    startQuotaCompact: () => run('压缩', async s => { await apply(s, config); compaction.start('quota'); }, true),
+    requestCompaction: focus => compaction.request(focus),
+    compactContext: () => (compaction.active || compaction.injecting ? null : contextText() || null),
     fork: messageId => run('分支', async s => {
       const fork = await s.invoke('fork', 'create', { messageId });
       const native = options.nativeId(fork.sessionId);
@@ -446,6 +631,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       const item = s.state().queue.find(q => q.messageId === id);
       if (!item || !await s.unqueue(id)) { report('撤回', fault('CONFLICT', '消息已开始或投递未确认')); return { ok: false }; }
       options.onDelivery?.(id);
+      if (carrier === id) carrier = undefined;
       return { ok: true, text: queueItem(item).text };
     }),
     queueItems: queue, promptItems: list,
@@ -467,8 +653,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
             return;
           }
           if (holding || draining || s.state().requests.length) throw fault('CONFLICT', '暂时无法答复旧卡片');
+          const answer: EngineMessage = { messageId: `reply-${id}`, content: [{ type: 'text', text }], meta: { legacyReply: id } };
+          if (compaction.active) { local(s).compactHeld.hold(answer); return; }
           await apply(s, config);
-          await s.send({ messageId: `reply-${id}`, content: [{ type: 'text', text }], meta: { legacyReply: id } });
+          await s.send(answer);
         }).then(() => replying.delete(id), () => replying.delete(id));
         return true;
       }
@@ -481,10 +669,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     holdPrompt: (id, hold, manual) => cards?.hold(id, hold, manual) ?? false,
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
     addPendingNote(note) { if (!notes.includes(note)) notes = [...notes, note]; promptStore?.addNote(sessionId, note); },
-    setHoldForRestart(enabled) { holding = enabled; }, setDraining(enabled) { draining = enabled; },
+    setHoldForRestart(enabled) { holding = enabled; if (compaction.active) compaction.recover(); },
+    setDraining(enabled) { draining = enabled; if (compaction.active) compaction.recover(); },
     clearHeldForRestart() {
       void run('恢复排队', async s => {
-        if (s instanceof Session && !holding && !draining) { s.compactHeld.releaseRestart(); await s.resumeQueue(guard(() => true)); }
+        if (!(s instanceof Session) || holding || draining) return;
+        s.compactHeld.releaseRestart();
+        compaction.recover();
+        if (!compaction.active) await s.resumeQueue(guard(() => true));
       });
     },
     reclaimStdinQueued: () => [], canReset,

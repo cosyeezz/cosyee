@@ -28,6 +28,7 @@ function setup(initial: EngineQueueItem[] = []) {
       publish();
     },
     schedule,
+    idle: () => true,
   };
   return { held: new HeldQueue(port), port, items: port.items, publish, schedule };
 }

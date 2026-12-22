@@ -1,6 +1,8 @@
+import path from 'node:path';
 import { adapter, homeSite, type AdapterOptions } from '../acp/adapter.js';
 import { importPiFile } from '../acp/migrate.js';
 import { fault } from '../../contract.js';
+import { compactedIn } from '../compacted.js';
 import { createPiDriver } from './driver.js';
 
 export function createPiAdapter(o: AdapterOptions & {
@@ -28,6 +30,11 @@ export function createPiAdapter(o: AdapterOptions & {
     }
     if (!hostCall) throw fault('UNSUPPORTED', '不支持该宿主操作');
     return hostCall(op, payload, ctx);
+  };
+  pi.compactedAfter = async ({ native, accountId, since }) => {
+    if (native.kind !== 'file' || path.basename(native.id) !== native.id) throw fault('SESSION_NOT_FOUND', '未找到 Pi 会话记录');
+    const { home } = await pi.site(accountId, 'host');
+    return compactedIn(path.join(home, 'sessions', native.id), since, '"compaction"', e => e.type === 'compaction');
   };
   const adopt = pi.adopt!;
   pi.adopt = async id => {

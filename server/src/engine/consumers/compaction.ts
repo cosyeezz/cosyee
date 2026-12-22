@@ -1,0 +1,406 @@
+import { randomUUID } from 'node:crypto';
+import type { CompressionProgress, EngineCompaction, EngineErrorCode } from '@cosyee/shared';
+
+/** 未完成的一次压缩。每会话最多一条，先落盘再动作，重启后据此接着做。 */
+export interface CompactionRecord {
+  id: string;
+  origin: 'manual' | 'request' | 'threshold' | 'native' | 'quota';
+  stage: 'waiting' | 'check' | 'compact' | 'inject';
+  attempt: number;
+  /** 模型写的接力重点 */
+  focus?: string;
+  /** 用户手动压缩时附带的重点 */
+  userFocus?: string;
+  /** 压缩后自动续接原来的工作 */
+  resume: boolean;
+  startedAt: number;
+  /** 本次压缩命令的发出时间，查完成证据用 */
+  callAt?: number;
+  before?: number;
+  after?: number;
+}
+
+export interface CompactionIO {
+  read(): CompactionRecord | undefined;
+  write(record: CompactionRecord | null): void;
+  running(): boolean;
+  steerable(): boolean;
+  /** 排空、等待重启或关闭：不推进阶段，保留记录 */
+  suspended(): boolean;
+  /** 到线、模型请求的压缩是否允许（交接、排空期间不允许） */
+  allowed(): boolean;
+  /** 把已在排队的消息一并暂存 */
+  holdQueued(): void;
+  /** 解除上次留下的暂存，不主动开回合 */
+  unhold(): void;
+  /** 发整理提示。steer 为真时插进当前回合 */
+  tidy(messageId: string, steer: boolean): Promise<void>;
+  compact(focus: string | undefined): Promise<void>;
+  interrupt(): Promise<void>;
+  /** 引擎自己的历史里，since 之后是否已有压缩完成的证据 */
+  completed(since: number): Promise<boolean>;
+  /** 把要带回的内容放进第一条暂存消息并放行；没有暂存且 resume 为真时发续接。返回是否会有后续回合 */
+  deliver(record: CompactionRecord): Promise<boolean>;
+  /** 回合中途由引擎自己压缩后，把内容插进当前回合 */
+  steerContext(record: CompactionRecord): Promise<void>;
+  /** 原样放行暂存消息，返回是否有消息被放行 */
+  release(): Promise<boolean>;
+  publish(progress: CompressionProgress): void;
+  /** 流程结束且没有后续回合 */
+  settled(ok: boolean): void;
+  now(): number;
+}
+
+export interface CompactionTurnEnd {
+  ok: boolean;
+  interrupted: boolean;
+  compacted: boolean;
+  code?: EngineErrorCode;
+}
+
+export const COMPACT_ATTEMPTS = 3;
+/** 整理回合的上限，超过就跳过整理 */
+export const TIDY_TIMEOUT_MS = 10 * 60_000;
+/** 比运行时看门狗（10 分钟）稍长，只兜它没有收尾的情况 */
+export const COMPACT_LIMIT_MS = 11 * 60_000;
+const STOP_WAIT_MS = 30_000;
+
+const WINDOW_LINE = 0.9;
+const NATIVE_LINE = 0.95;
+
+/** 兜底线：窗口的九成，且要赶在引擎自己的压缩线之前 */
+export function compactLine(window: number, compactAt?: number | null): number {
+  return Math.min(window * WINDOW_LINE, compactAt ? compactAt * NATIVE_LINE : Infinity);
+}
+
+/** 这些错误重试也不会好，直接放弃 */
+const hopeless = (code?: EngineErrorCode) =>
+  code === 'QUOTA_EXCEEDED' || code === 'RATE_LIMITED' || code === 'AUTH_REQUIRED';
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error)) || '未知错误';
+
+/**
+ * 主会话的压缩流程，五种来源共用：整理（check）→ 压缩（compact）→ 带回纪要（inject）。
+ * 只由引擎事件和计时器推进，不解析引擎输出；发送、暂存和投递交给 io。
+ */
+export class Compaction {
+  private record?: CompactionRecord;
+  private timer?: ReturnType<typeof setTimeout>;
+  /** 整理提示已被模型读到 */
+  private tidied = false;
+  /** 正在收尾的那次尝试，避免失败事件和回合结束各处理一遍 */
+  private settling = 0;
+  /** 已压完，等当前回合结束再带回内容 */
+  private finishing = false;
+  private armed = true;
+  private used = 0;
+  private closed = false;
+  private failure?: string;
+
+  constructor(private readonly io: CompactionIO) {}
+
+  /** 占住发送的阶段。inject 只等一条消息捎带，不占 */
+  get active(): boolean { return !!this.record && this.record.stage !== 'inject'; }
+  /** 等待带回的记录；有值时下一条消息要带上内容 */
+  get injecting(): CompactionRecord | undefined {
+    return this.record?.stage === 'inject' ? this.record : undefined;
+  }
+
+  start(origin: 'manual' | 'threshold' | 'quota', focus?: string): void {
+    if (this.closed) return;
+    if (this.active) {
+      if (focus) this.save({ userFocus: [this.record!.userFocus, focus].filter(Boolean).join(' ') });
+      return;
+    }
+    this.open(origin, { userFocus: focus || undefined });
+    if (origin === 'quota') this.advance(() => this.compact());
+    else this.advance(() => this.tidy());
+  }
+
+  /** 模型调用 request_compaction。工具已在原回合里返回整理提示，不再另发 */
+  request(focus: string): void {
+    if (this.closed) return;
+    if (this.active) {
+      if (focus) this.save({ focus });
+      return;
+    }
+    if (!this.io.allowed()) return;
+    this.open('request', { stage: 'check', resume: true, focus: focus || undefined });
+    this.tidied = true;
+  }
+
+  usage(used: number, window: number, compactAt?: number | null): void {
+    this.used = used;
+    if (this.active || window <= 0) return;
+    if (used < compactLine(window, compactAt)) { this.armed = true; return; }
+    // 压完仍在线上时不反复压，等用量降下来再说。
+    if (!this.armed || !this.io.allowed()) return;
+    this.start('threshold');
+  }
+
+  /** 引擎的压缩事件。流程外的都算引擎自己压缩 */
+  compaction(data: EngineCompaction, at: number, handled = false): void {
+    if (this.closed) return;
+    const record = this.active ? this.record! : undefined;
+    if (record?.stage === 'compact') {
+      if (record.callAt && at < record.callAt) return;
+      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined);
+      else if (data.phase === 'failed') {
+        this.failure = data.error?.message;
+        if (!this.io.running()) this.advance(() => this.settle());
+      }
+      return;
+    }
+    // 整理途中引擎先压了：不再压第二次。
+    if (record) {
+      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined);
+      return;
+    }
+    if (data.phase === 'running') {
+      this.io.publish({ origin: 'native', phase: 'compact', startedAt: at, before: this.used || undefined });
+      return;
+    }
+    if (data.phase === 'failed') {
+      this.io.publish({ origin: 'native', phase: 'failed', startedAt: at, error: data.error?.message ?? '压缩失败' });
+      return;
+    }
+    this.io.publish({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
+      after: data.afterTokens ?? undefined });
+    if (handled) return;
+    const next = this.open('native', { stage: 'inject', after: data.afterTokens ?? undefined }, false);
+    if (this.io.running() && this.io.steerable()) this.advance(() => this.io.steerContext(next));
+  }
+
+  /** 返回真表示这是流程内的回合，不对外报告 */
+  turnEnd(info: CompactionTurnEnd): boolean {
+    const { record } = this;
+    if (!record || this.closed) return false;
+    if (this.io.suspended()) {
+      if (info.compacted && record.stage === 'compact') this.save({ stage: 'inject' });
+      return false;
+    }
+    if (record.stage === 'inject') {
+      if (!this.finishing) return false;
+      this.advance(() => this.inject());
+      return true;
+    }
+    if (info.compacted) { this.compacted(); return true; }
+    if (record.stage === 'compact') {
+      if (hopeless(info.code)) this.abandon('账号额度或登录状态不允许压缩');
+      else this.advance(() => this.settle());
+      return true;
+    }
+    // 用户的回合自己出错：放弃压缩，错误照常报出去。整理回合出错则跳过整理。
+    const own = this.tidied && !record.resume;
+    if (hopeless(info.code) || (!info.ok && !own)) {
+      this.abandon('回合出错，未压缩');
+      return own;
+    }
+    if (record.stage === 'waiting') this.advance(() => this.tidy());
+    else if (this.tidied) this.advance(() => this.compact());
+    // 提示还没被读到：原回合已自然结束，提示会另开一轮。
+    return true;
+  }
+
+  /** 整理提示被读到。sameTurn 为假表示它自己开了一轮，压缩后不续接 */
+  tidyRead(messageId: string, sameTurn: boolean): void {
+    const { record } = this;
+    if (record?.stage !== 'check' || messageId !== this.tidyId(record)) return;
+    this.tidied = true;
+    if (sameTurn) this.save({ resume: true });
+    // 只给自己开的整理回合计时；插进用户回合的不能打断正在跑的工具。
+    else this.wait(TIDY_TIMEOUT_MS, () => this.io.interrupt());
+  }
+
+  /** 带内容的那条消息已送达 */
+  delivered(id: string): void {
+    if (this.record?.id === id && this.record.stage === 'inject') this.clear();
+  }
+
+  /** 用户中断。暂存消息由调用方在中断之后放行 */
+  cancel(): boolean {
+    if (!this.active) return false;
+    this.finish('已取消');
+    return true;
+  }
+
+  /** 加载会话或解除等待重启后接着做 */
+  recover(): void {
+    if (this.closed || this.io.suspended()) return;
+    const fresh = !this.record;
+    const record = this.record ??= this.io.read();
+    if (!record) { this.io.unhold(); return; }
+    // 重新加载后不再等整理提示，直接压缩。
+    if (fresh) this.tidied = true;
+    if (fresh && record.origin === 'quota') { this.advance(() => this.recoverQuota()); return; }
+    if (this.io.running()) { if (this.active) this.report(); return; }
+    this.settling = 0;
+    this.finishing = false;
+    if (record.stage === 'inject') {
+      // 额度压缩切回原账号后由宿主续跑，内容随那条消息带回。
+      if (record.origin !== 'quota') this.advance(() => this.inject());
+      return;
+    }
+    this.report();
+    if (record.stage === 'compact') this.advance(() => this.settle());
+    else this.advance(() => this.compact());
+  }
+
+  /** 已切回原账号：只核对换号期间是否压完，不在原账号上重压 */
+  private async recoverQuota(): Promise<void> {
+    const { id, stage, callAt } = this.record!;
+    const done = stage === 'inject' || (!!callAt && await this.io.completed(callAt));
+    if (this.closed || this.record?.id !== id) return;
+    if (!done) this.finish('额度压缩已中断');
+    else if (stage !== 'inject') this.save({ stage: 'inject' });
+    this.io.unhold();
+  }
+
+  dispose(): void {
+    this.closed = true;
+    clearTimeout(this.timer);
+  }
+
+  tidyId(record: CompactionRecord) { return `compact-tidy-${record.id}`; }
+
+  private open(origin: CompactionRecord['origin'], patch: Partial<CompactionRecord>, publish = true): CompactionRecord {
+    this.record = { id: randomUUID(), origin, stage: 'waiting', attempt: 0, resume: false,
+      startedAt: this.io.now(), before: this.used || undefined, ...patch };
+    this.tidied = false;
+    this.settling = 0;
+    this.finishing = false;
+    this.failure = undefined;
+    this.armed = false;
+    this.io.write(this.record);
+    if (this.active) this.io.holdQueued();
+    if (publish) this.report();
+    return this.record;
+  }
+
+  private save(patch: Partial<CompactionRecord>): void {
+    this.record = { ...this.record!, ...patch };
+    this.io.write(this.record);
+  }
+
+  private clear(): void {
+    clearTimeout(this.timer);
+    this.record = undefined;
+    this.io.write(null);
+  }
+
+  private report(): void {
+    const { origin, stage, attempt, startedAt, before, after } = this.record!;
+    this.io.publish({ origin, phase: stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
+  }
+
+  private wait(ms: number, work: () => Promise<void>): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.advance(work), ms);
+    this.timer.unref?.();
+  }
+
+  /** 所有推进都从这里走：等待重启时停在原地，出错时放弃并放行 */
+  private advance(work: () => Promise<void>): void {
+    if (this.closed || this.io.suspended()) return;
+    const id = this.record?.id;
+    void work().catch(error => {
+      if (this.closed || this.record?.id !== id) return;
+      if (this.record?.stage === 'inject') this.done(false);
+      else this.abandon(message(error));
+    });
+  }
+
+  private async tidy(): Promise<void> {
+    const record = this.record!;
+    const running = this.io.running();
+    if (running && !this.io.steerable()) return;
+    this.save({ stage: 'check' });
+    this.report();
+    try {
+      await this.io.tidy(this.tidyId(record), running);
+    } catch {
+      // 整理只是锦上添花，发不出去就直接压缩；回合还在跑则等它结束。
+      if (this.closed || this.record?.id !== record.id || this.record.stage !== 'check') return;
+      this.tidied = true;
+      if (!this.io.running()) await this.compact();
+    }
+  }
+
+  private async compact(): Promise<void> {
+    clearTimeout(this.timer);
+    const attempt = this.record!.attempt + 1;
+    this.settling = 0;
+    this.failure = undefined;
+    this.save({ stage: 'compact', attempt, callAt: this.io.now() });
+    this.report();
+    const { id, focus, userFocus } = this.record!;
+    this.wait(COMPACT_LIMIT_MS, () => this.timeout());
+    try {
+      await this.io.compact([focus, userFocus].filter(Boolean).join(' ') || undefined);
+    } catch (error) {
+      if (this.record?.id !== id || this.record.attempt !== attempt || this.record.stage !== 'compact') return;
+      this.failure = message(error);
+      if (!this.io.running()) await this.settle();
+    }
+  }
+
+  private async timeout(): Promise<void> {
+    this.failure = '压缩超时';
+    // 中断后仍等不到回合结束就不能重试，否则会压两次。
+    this.wait(STOP_WAIT_MS, async () => this.abandon('压缩超时，且无法停止'));
+    await this.io.interrupt();
+    if (this.record?.stage === 'compact' && !this.io.running()) await this.settle();
+  }
+
+  /** 一次尝试没有收到完成信号：先查证据，确实没压成才重试 */
+  private async settle(): Promise<void> {
+    const { id, attempt, callAt } = this.record!;
+    if (this.settling === attempt && attempt) return;
+    this.settling = attempt;
+    clearTimeout(this.timer);
+    const done = !!callAt && await this.io.completed(callAt);
+    if (this.closed || this.record?.id !== id || this.record.attempt !== attempt || this.record.stage !== 'compact') return;
+    if (this.io.suspended()) return;
+    if (done) this.compacted();
+    else if (attempt < COMPACT_ATTEMPTS) await this.compact();
+    else this.abandon(this.failure ?? '未收到压缩完成信号');
+  }
+
+  /** 已压完。先记下，等回合结束再带回内容 */
+  private compacted(after?: number): void {
+    if (this.record?.stage === 'inject') return;
+    clearTimeout(this.timer);
+    this.save({ stage: 'inject', ...(after !== undefined ? { after } : {}) });
+    this.finishing = true;
+    this.report();
+    if (!this.io.running()) this.advance(() => this.inject());
+  }
+
+  private async inject(): Promise<void> {
+    const record = this.record!;
+    this.finishing = false;
+    if (record.origin === 'quota') { this.done(false); return; }
+    const more = await this.io.deliver(record);
+    if (!this.closed) this.done(more, record);
+  }
+
+  private done(more: boolean, record = this.record!): void {
+    const { origin, startedAt, before, after } = record;
+    this.io.publish({ origin, phase: 'done', startedAt, before, after });
+    if (!more) this.io.settled(true);
+  }
+
+  /** 放弃这次压缩，暂存消息原样放行 */
+  private abandon(error: string): void {
+    const quota = this.record?.origin === 'quota';
+    this.finish(error);
+    if (quota) { this.io.settled(false); return; }
+    void this.io.release().then(more => { if (!more) this.io.settled(false); }, () => this.io.settled(false));
+  }
+
+  private finish(error: string): void {
+    const { origin, attempt, startedAt, before } = this.record!;
+    this.clear();
+    this.io.publish({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
+  }
+}

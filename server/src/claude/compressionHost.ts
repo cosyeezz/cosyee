@@ -122,6 +122,30 @@ export class CompressionHost {
     };
   }
 
+  /** 新引擎的进度。流程由引擎宿主推进，这里只登记占用并转给页面 */
+  apply(id: string, progress: CompressionProgress, context: { cwd: string; config: SessionConfig }) {
+    const { phase, origin, startedAt } = progress;
+    if (phase === 'waiting' || phase === 'check' || phase === 'compact') {
+      if (origin !== 'native') this.flows.set(id, { ...context, origin: origin === 'quota' ? 'presend' : origin,
+        stage: phase === 'compact' ? 'compact' : 'check', startedAt, held: [] });
+    } else this.flows.delete(id);
+    if (phase === 'done') this.advisors.get(id)?.observeCompact();
+    if (this.states.has(id) && this.states.get(id)!.startedAt === startedAt) this.update(id, progress);
+    else {
+      this.states.set(id, progress);
+      const end = phase !== 'done' && phase !== 'failed' && beginSpan('context.compress');
+      if (end) (this.durations ??= new WeakMap()).set(progress, end);
+      this.io.publish(id);
+    }
+  }
+
+  /** 新引擎的进程退出，没做完的压缩留待下次加载 */
+  interrupted(id: string) {
+    this.flows.delete(id);
+    const phase = this.snapshot(id)?.phase;
+    if (phase && phase !== 'done' && phase !== 'failed') this.update(id, { phase: 'failed', error: '引擎已退出，压缩中断' });
+  }
+
   checklist(id: string) {
     this.issued.add(id);
     return precompactChecklist(this.io.decisions(id));

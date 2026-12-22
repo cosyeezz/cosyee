@@ -61,40 +61,25 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
   } finally { await manager.shutdown(); await dual.dispose(); store.close(); }
 });
 
-it.each(['prompt', 'flow'] as const)('keeps restart messages behind an active compact %s, in order and withdrawable', async phase => {
+it('hands restart messages to the runtime during an active compact, and refuses account switches', async () => {
   const { manager, dir, dual, queueStore } = fixture();
   const store = new Store(join(dir, 'engine.sqlite'));
   vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
-  const create = vi.fn(() => { throw new Error('must not send through a compact gate'); });
-  manager['createEngine'] = create;
-  const held = [{ id: 'first', text: 'one', mode: 'later' as const, at: 1, cwd: dir, config }];
-  const stages = phase === 'prompt' ? manager['compactPrompts'] : manager['compactFlows'];
-  const send = vi.fn();
+  const flows = manager['compactFlows'];
+  const forward = manager['sendToRunner'] = vi.fn();
   try {
-    stages.set(id, { held, cwd: dir, config, prompt: { id: 'open' } } as never);
+    flows.set(id, { held: [] } as never);
     manager['cwdOf'].set(id, dir);
-    queueStore.upsert(id, { id: 'first', text: 'one', mode: 'later', createdAt: 1, state: 'held', heldReason: 'compact' });
-    await manager.resumeSession(id, 'deliver-only', 'restart', { cwd: dir });
-    await manager.deliverPeerQueue(id);
-    expect(create).not.toHaveBeenCalled();
     manager.setHoldForRestart(true);
     manager['sendInternal'](id, dir, 'two', config, { msgId: 'second', mode: 'next', source: 'peer' });
-    const at = queueStore.read(id)[1]!.createdAt;
+    expect(forward).not.toHaveBeenCalled();
+    expect(queueStore.read(id)).toMatchObject([{ id: 'second', heldReason: 'restart' }]);
     manager.cancelDrainSessions();
-    manager.releaseHeldRestartQueues(id);
-    expect(create).not.toHaveBeenCalled();
-    expect(held.map(h => h.id)).toEqual(['first', 'second']);
+    await expect.poll(() => forward.mock.calls.length).toBe(1);
+    expect(JSON.stringify(forward.mock.calls[0])).toContain('"second"');
     expect(manager.validateAccountSwitch(id, 'new')).toMatchObject({ ok: false, code: 409 });
     await expect(manager.switchSessionAccount(id, 'new')).resolves.toMatchObject({ ok: false, code: 409 });
-    expect(stages.get(id)?.held).toBe(held);
-    expect(held[1]).toMatchObject({ text: 'two', at, mode: 'next', source: 'peer' });
-    expect(queueStore.read(id).map(h => h.heldReason)).toEqual(['compact', 'compact']);
-    await manager['queueCancel']({ send }, id, 'second');
-    expect(held.map(h => h.id)).toEqual(['first']);
-    expect(queueStore.read(id).map(h => h.id)).toEqual(['first']);
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue.cancelled', id: 'second', ok: true, text: 'two' }));
-    expect(create).not.toHaveBeenCalled();
-  } finally { stages.delete(id); await manager.shutdown(); await dual.dispose(); store.close(); }
+  } finally { flows.delete(id); await manager.shutdown(); await dual.dispose(); store.close(); }
 });
 
 it('recovers only an idle restart queue on boot and cancels a forgotten session before its timer fires', async () => {

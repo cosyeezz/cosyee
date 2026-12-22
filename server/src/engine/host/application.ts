@@ -14,7 +14,8 @@ export type ApplicationContext = LocalDualContext & {
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
   onMainUsage?: V2MainOptions['onMainUsage'];
-  onCompaction?: V2MainOptions['onCompaction'];
+  onCompression?: V2MainOptions['onCompression'];
+  compactAllowed?: V2MainOptions['compactAllowed'];
 };
 
 export function isV2(runner: MainEngine | undefined): runner is V2MainEngine {
@@ -112,7 +113,8 @@ export class DualApplication {
         this.queues?.release(id, runner, messageId);
         context.onSendFailed(messageId, error);
       },
-      onCompaction: context.onCompaction,
+      onCompression: context.onCompression,
+      compactAllowed: context.compactAllowed,
       nativeId: sessionId => {
         const native = local.nativeId(sessionId);
         if (native && sessionId !== id) branches.set(native, sessionId);
@@ -127,6 +129,7 @@ export class DualApplication {
           init,
           intent: runner.intent,
           compactChoice: runner.compactChoice,
+          compactContext: runner.compactContext,
           config: () => runner.config,
         };
         const opened = await local.open(registration);

@@ -227,6 +227,7 @@ export interface RunnerInit {
   promptStore?: PromptStore;
   /** 纪要持久化存储（可选） */
   decisionStore?: DecisionStore;
+  decisions?: import('../engine/host/decisions.js').DecisionHost;
   /** 意图确认卡与计划卡的倒计时设置（每次创建确认卡时读取） */
   promptCountdown?: () => PromptCountdownSettings;
 }

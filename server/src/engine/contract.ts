@@ -241,8 +241,6 @@ export interface NativeHistory {
   toolDetail(native: NativeSessionRef, cwd: string, toolUseId: string): Promise<unknown | null>;
   subagent?(native: NativeSessionRef, cwd: string, toolUseId: string, q: HistoryQuery): Promise<HistoryPage>;
   remove(native: NativeSessionRef, cwd: string): Promise<void>;
-  /** since（毫秒时间戳）之后原生记录里是否有压缩完成的证据；用于超时重试和重启恢复。读不出来时抛错，不当作没压完 */
-  compactedAfter?(native: NativeSessionRef, cwd: string, since: number): Promise<boolean>;
 }
 
 /**
@@ -273,6 +271,8 @@ export interface EngineAdapter {
    */
   login?(accountId: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess>;
   nativeHistory?: NativeHistory;
+  /** since（毫秒时间戳）之后引擎自己的记录里是否有压缩完成的证据；用于超时重试和重启恢复。读不出来时抛错，不当作没压完 */
+  compactedAfter?(o: { native: NativeSessionRef; accountId: string; cwd: string; since: number }): Promise<boolean>;
   /** 换账号时搬原生会话；缺失则换账号报 UNSUPPORTED。不得改动来源 */
   migrate?(m: { native: NativeSessionRef; from: string; to: string; cwd: string }): Promise<NativeSessionRef>;
   /** 按 id 认领旧格式或用户在终端里建的会话 */
@@ -446,8 +446,6 @@ export interface DriverSession {
   compact?(o: DriverCompactOptions): Promise<void>;
   plan?(on: boolean): Promise<void>;
   stopBackground?(taskId: string): Promise<boolean>;
-  /** 现查后台任务，用于压缩后重新注入；没有实现时用 background 事件的最新列表 */
-  background?(): Promise<EngineBackgroundTask[]>;
   /** 等进程真正退出才 resolve：同一原生会话同一时刻只能有一个写入者 */
   close(o?: { drain?: boolean }): Promise<void>;
 }

@@ -103,6 +103,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : undefined;
     },
     placement: () => registry.placement,
+    // 到线整理由压缩流程发起，压缩前不再拦截。
+    compactContext: async ({ sessionId, phase }) => phase === 'after' ? claims.get(sessionId)?.compactContext?.() ?? null : null,
     async bindBridge({ claude, upstream }) {
       const dir = accounts.dirFor(claude.accountId);
       if (!dir) throw unavailable();
