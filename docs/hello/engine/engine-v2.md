@@ -7,6 +7,8 @@ paths:
   - server/src/engine/pi/ext/cosyee-pi.mjs
   - server/src/capabilities/
   - server/src/decisionEngine/
+  - server/src/engine/host/piPlacement.ts
+  - server/src/engine/host/piLaunch.ts
   - server/src/engine/pi/bridge.ts
   - server/src/engine/host/bindLocalDelegates.ts
   - server/src/engine/host/applicationQueue.ts
@@ -65,6 +67,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- piPlacement 在发现和启动时各读取当时的 Pi 账号列表。被禁用、不可见、登录中或凭据无效时不得启动。piEnvironment 校验会话归属、目录和启动命令，模型探测使用进程内标记。正常启动装配尚需接入。
 
 - Pi 桥接用启动时账号目录绑定工具作用域。tools/list 即使没有托管工具也声明 policyVersion 1，登记与活动工具确认分开。断连时撤销旧目录和在途调用，不能用登记结果推断模型可见。
 

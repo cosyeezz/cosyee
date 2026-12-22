@@ -1,0 +1,57 @@
+import type { PiAccounts } from '../../accounts/pi.js';
+import { resolvePiInfo } from '../../delegate/pi.js';
+import { createPiAdapter } from '../adapters/pi/index.js';
+import type { GuestInstall } from '../contract.js';
+
+function locate() {
+  const info = resolvePiInfo();
+  if (info?.cliJs) return { command: process.execPath, args: [info.cliJs] };
+  if (info?.rawPath) return { command: info.rawPath };
+}
+
+export function piPlacement(machine: string, source: () => PiAccounts | null,
+  install: () => Promise<GuestInstall>) {
+  const listeners = new Set<() => void>();
+  function eligible(accounts: PiAccounts, snapshot: ReturnType<PiAccounts['list']>,
+    entry: ReturnType<PiAccounts['list']>['list'][number]) {
+    const { id } = entry;
+    const login = snapshot.login;
+    if (!snapshot.installed || entry.disabled || !entry.loggedIn ||
+        (login?.accountId === id && (login.status === 'starting' || login.status === 'waiting')) ||
+        accounts.loggedIn(id) !== true) return;
+    const ref = accounts.accountFor(id);
+    if (ref?.id === id && ref.dir) return ref;
+  }
+
+  function current(id: string) {
+    const accounts = source();
+    if (!accounts) return;
+    const snapshot = accounts.list();
+    const entry = snapshot.list.find(row => row.id === id);
+    return entry && eligible(accounts, snapshot, entry);
+  }
+  const piAdapter = createPiAdapter({
+    machine, install, locate: async () => locate(),
+    watchAccounts(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
+    async accounts() {
+      const accounts = source();
+      if (!accounts) return [];
+      const snapshot = accounts.list();
+      return snapshot.list.flatMap(entry => {
+        const ref = eligible(accounts, snapshot, entry);
+        if (!ref) return [];
+        return [{ id: ref.id, label: entry.label, home: ref.dir, provider: ref.provider,
+          state: 'ready' as const, isDefault: entry.delegateDefault === true }];
+      });
+    },
+  });
+  return {
+    piAdapter,
+    changed() { for (const cb of listeners) cb(); },
+    piLaunch(id: string) {
+      const ref = current(id);
+      const cli = ref && locate();
+      return ref && cli ? { ...cli, dir: ref.dir, provider: ref.provider } : undefined;
+    },
+  };
+}
