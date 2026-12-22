@@ -10,31 +10,37 @@ export type Aggregate = {
 export function abnormal(r:Observation) {
   return /^(error|failed|failure|timeout|slow|warning|critical|severe|urgent|rejected|denied|conflict|missing)$/.test(r.status ?? '')
 }
+// Queue priority is independent of the success/failure breakdown.
+export function priority(r:Observation) {
+  return (r.status !== undefined && abnormal(r)) ||
+    (r.durationMs ?? 0) >= 500 ||
+    ((r.value ?? 0) >= 500 && registry[r.name]?.unit === 'ms')
+}
 export function seriesKey(r:Observation) {
   if(!r.labels && registry[r.name]?.aggregation!=='counter')return r.name
   return JSON.stringify([r.kind,r.name,r.labels??{},registry[r.name]?.aggregation==='counter'?r.ids?.generationId:undefined])
 }
 // Mutable accumulator, never shared across windows.
-export function accumulate(a:Aggregate|undefined, r:Observation):Aggregate {
+export function accumulate(a:Aggregate|undefined, r:Observation,bin?:number):Aggregate {
   const v=r.value ?? r.durationMs ?? 1
   if (!Number.isFinite(v)) throw Error('invalid value')
   if (!a) a={name:r.name,kind:r.kind,labels:r.labels,source:r.source,unit:r.unit,
     generationId:registry[r.name]?.aggregation==='counter'?r.ids?.generationId:undefined,
     bounds,counts:Array(bounds.length+1).fill(0),count:0,sum:0,min:v,max:v,
     success:0,failed:0,firstAt:r.at,at:r.at,last:v}
-  let i=0
-  while(i<bounds.length && v>bounds[i]) i++
+  let i=bin??0
+  if(bin===undefined)while(i<bounds.length && v>bounds[i]) i++
   a.counts[i]++; a.count++; a.sum+=v
-  if(abnormal(r)) a.failed++; else a.success++
+  if(r.status!==undefined && abnormal(r)) a.failed++; else a.success++
   a.min=Math.min(a.min,v); a.max=Math.max(a.max,v)
   a.firstAt=Math.min(a.firstAt,r.at)
   if(r.at>=a.at){a.at=r.at;a.last=v}
   return a
 }
 export function merge(a:Aggregate,b:Aggregate):Aggregate {
-  if(a.bounds.length!==b.bounds.length || a.bounds.some((n,i)=>n!==b.bounds[i]) ||
+  if(a.bounds.length!==b.bounds.length || (a.bounds!==b.bounds && a.bounds.some((n,i)=>n!==b.bounds[i])) ||
      a.counts.length!==b.counts.length || a.name!==b.name || a.unit!==b.unit || a.kind!==b.kind ||
-     a.source!==b.source || a.generationId!==b.generationId || JSON.stringify(a.labels??{})!==JSON.stringify(b.labels??{})) throw Error('incompatible distribution')
+     a.source!==b.source || a.generationId!==b.generationId || (a.labels!==b.labels && JSON.stringify(a.labels??{})!==JSON.stringify(b.labels??{}))) throw Error('incompatible distribution')
   return {...a,counts:a.counts.map((n,i)=>n+b.counts[i]),count:a.count+b.count,sum:a.sum+b.sum,
     min:Math.min(a.min,b.min),max:Math.max(a.max,b.max),firstAt:Math.min(a.firstAt,b.firstAt),
     at:Math.max(a.at,b.at),last:a.at>b.at?a.last:b.last,success:a.success+b.success,failed:a.failed+b.failed}
