@@ -8,7 +8,8 @@ import { ClaudeSessionCollector } from '../../ledger/collect/claudeSession.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
-import type { EngineSession } from '../contract.js';
+import { fault, type EngineSession } from '../contract.js';
+import { engineRoute } from '../consumers/routes.js';
 import { SessionEvents } from '../runtime/events.js';
 import { createV2MainEngine } from './mainEngine.js';
 import * as bin from '../../claude/bin.js';
@@ -49,23 +50,41 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       codexAccounts: { list: () => ({ list: [{ ...account, label: 'test', loggedIn: true, active: true }] }), accountFor: () => account },
       piAdapter, piLaunch: () => ({ ...cli, dir }) } as unknown as LocalDualOptions));
     const dots = new DotState(new StateStore(join(dir, 'state.json')));
-    const manager = new Manager({ dual, piV2: true, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
+    const sessions = new Sessions(dots);
+    const manager = new Manager({ dual, piV2: true, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     const end = vi.fn(), status = vi.fn();
     const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
       onSettings() {}, onTurnEnd: end } } as unknown as RunnerInit;
     const runner = manager['buildDual'](init, engine, account.id, undefined, () => {});
+    const { registry } = dual.local;
+    const mcp = () => engineRoute({ registry }, 'GET', new URL(`http://localhost/api/engines/${engine}/mcp?sessionId=${sessionId}`));
     try {
       if (isNew) {
+        const resolve = registry.resources.resolve.bind(registry.resources);
+        const boot = vi.spyOn(registry.resources, 'resolve').mockImplementationOnce(async r => {
+          const pending = resolve(r);
+          const result = await Promise.allSettled([pending, mcp()]);
+          expect.soft(result[1]).toMatchObject({ status: 'fulfilled', value: { status: 200 } });
+          return pending;
+        });
+        runner.start();
         runner.send('ping', config);
         await expect.poll(() => end.mock.calls[0]?.[0] ?? status.mock.calls, { timeout: 5000 }).toMatchObject({ ok: true });
+        expect(boot).toHaveBeenCalledTimes(1);
         expect(record).toHaveBeenCalledTimes(1);
+        expect.soft(await manager['fetchContext'](runner)).toMatchObject(engine === 'pi'
+          ? { usedTokens: 12, totalTokens: 10000 } : { usedTokens: 120, totalTokens: 400000 });
       } else {
         runner.setHoldForRestart(true);
         runner.start();
         await expect.poll(() => runner.status).toBe('idle');
         expect(record).not.toHaveBeenCalled();
       }
+      expect.soft(await mcp()).toMatchObject({ status: 200 });
+      expect.soft((await sessions.usage(sessionId, cwd)).main.total).toMatchObject(engine === 'pi'
+        ? { input: 8, output: 4, requests: 1 } : { input: 70, read: 30, output: 20, requests: 1 });
+      expect((await sessions.historyVersioned(sessionId, cwd)).entries?.length).toBeGreaterThan(1);
       const session = dual.local.registry.peekLocal(sessionId)!;
       const [usage] = ((await session.history()).turns![0] as unknown as { usage: EngineUsage[] }).usage;
       expect(usage.requestId).toMatch(engine === 'pi' ? new RegExp(`^pi:${sessionId}:`) : /^codex:thread-test:turn-1:240$/);
@@ -90,6 +109,18 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
     }
   }
 }, 20000);
+
+it('启动期间排队的首发收到原始故障', async () => {
+  const error = fault('ENGINE_UNAVAILABLE', '启动探测失败');
+  const onSendFailed = vi.fn();
+  const runner = createV2MainEngine({ engine: 'codex', accountId: 'worker', onSendFailed,
+    init: { sessionId, cwd: tmpdir(), config: {}, hooks: { onStatus() {}, onExit() {} } } as unknown as RunnerInit,
+    nativeId: () => undefined, open: async () => { throw error; } });
+  runner.start();
+  runner.send('ping', {}, 'first');
+  await runner.whenClosed();
+  expect(onSendFailed).toHaveBeenCalledWith('first', error);
+});
 
 it('Claude 同时发布帧和 usage 时仅帧采集器记账', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'cosyee-claude-usage-'));
