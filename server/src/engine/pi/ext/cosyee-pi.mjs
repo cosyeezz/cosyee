@@ -145,8 +145,127 @@ export function reorderProviderPayload(payload, canonicalOrder) {
   return payload;
 }
 
+// 用同一个原生工具名撤下定义，旧的 execute 即使被调用也仍须通过宿主授权。
+export function nativeVisibility(pi, order, register) {
+  const setActive = pi.setActiveTools ?? pi.setActiveToolsByName;
+  const canSet = typeof setActive === 'function';
+  const canSee = typeof pi.getActiveTools === 'function';
+  const existing = new Set(pi.getAllTools().map(t => t.name));
+  const managed = new Map();
+  const restore = new Set();
+  // 注册与修改活动集是独立调用。中途失败时，下次只重放受影响的定义。
+  const repair = new Set();
+  let blocked = new Set();
+  const exposure = new Map();
+  let revision = 0;
+  const capabilities = { search: existing.has('tool_search'), update: canSet, visibility: canSee };
+  const active = () => canSee ? pi.getActiveTools() : undefined;
+  function install(tools, bootNative) {
+    const initial = new Set(active() ?? []);
+    const offered = new Set();
+    for (const tool of tools) {
+      if (offered.has(tool.name) || (tool.managed && existing.has(tool.name))) throw new Error('Duplicate Pi tool');
+      if (tool.exposure === 'deferred' && !(capabilities.search && canSet && canSee)) {
+        throw new Error('Deferred tools unavailable');
+      }
+      offered.add(tool.name);
+    }
+    for (const tool of tools) {
+      if (tool.managed) {
+        managed.set(tool.name, tool);
+        exposure.set(tool.name, tool.exposure);
+      }
+      register(tool);
+      if (tool.exposure === 'deferred') {
+        initial.delete(tool.name);
+        initial.add('tool_search');
+      } else initial.add(tool.name);
+    }
+    const all = new Set(pi.getAllTools().map(t => t.name));
+    if ([...managed.keys()].some(name => !all.has(name))) throw new Error('Incomplete Pi tool registration');
+    if (canSet) {
+      for (const name of bootNative ?? []) if (!managed.has(name)) initial.add(name);
+      setActive.call(pi, reorderNames([...initial].filter(n => all.has(n)), order()));
+    }
+    const names = active();
+    if (names?.some(n => managed.get(n)?.exposure === 'deferred')) throw new Error('Unexpected active Pi definitions');
+    return { tools: [...all], activeTools: names };
+  }
+  function apply(policy) {
+    if (!Number.isSafeInteger(policy?.revision) || policy.revision < 1 || !Array.isArray(policy.disabled)
+      || policy.disabled.some(name => typeof name !== 'string' || !name)) throw new Error('Invalid tool policy');
+    if (policy.revision <= revision) return;
+    const next = new Set(policy.disabled);
+    const desired = new Set(active() ?? []);
+    const changed = new Set([...blocked, ...next, ...repair, ...restore]);
+    const deferred = new Set();
+    const activate = new Set(policy.activate ?? []);
+    const updated = new Map(exposure);
+    for (const [name, mode] of Object.entries(policy.modes ?? {})) {
+      if (!managed.has(name)) continue;
+      if (mode === 'disabled') {
+        next.add(name);
+        continue;
+      }
+      const value = mode === 'resident' ? 'direct' : mode === 'deferred' ? 'deferred' : null;
+      if (!value) throw new Error('Invalid Pi exposure');
+      if (value === 'deferred' && !(canSee && canSet && capabilities.search)) {
+        next.add(name);
+        continue;
+      }
+      if (exposure.get(name) !== value) changed.add(name);
+      updated.set(name, value);
+    }
+    for (const name of activate) {
+      if (!managed.has(name) || next.has(name) || updated.get(name) !== 'deferred'
+        || !canSet || !canSee) throw new Error('Invalid Pi activation');
+    }
+    // 只替换本扩展管理的定义。原生可选工具只移出活动集。
+    for (const name of changed) {
+      const tool = managed.get(name);
+      if (next.has(name)) {
+        if (desired.delete(name) && !tool) restore.add(name);
+        if (!tool || (blocked.has(name) && !repair.has(name))) continue;
+        repair.add(name);
+        pi.registerTool({
+          name, label: name, exposure: 'hidden', defaultActive: false, description: 'Disabled',
+          parameters: { type: 'object', properties: {} },
+          async execute() { throw new Error('Tool disabled in current session.'); },
+        });
+      } else if (tool) {
+        repair.add(name);
+        const value = updated.get(name);
+        register({ ...tool, exposure: value });
+        if (value === 'direct') desired.add(name);
+        else {
+          deferred.add(name);
+          desired.delete(name);
+        }
+      } else if (restore.has(name)) desired.add(name);
+    }
+    for (const name of activate) {
+      deferred.delete(name);
+      desired.add(name);
+    }
+    if (canSet && canSee && (changed.size || activate.size)) {
+      setActive.call(pi, reorderNames([...desired], order()));
+    }
+    const names = active();
+    if (names?.some(name => next.has(name) || deferred.has(name))) throw new Error('Pi still exposes disabled tools');
+    if ([...activate].some(name => !names?.includes(name))) throw new Error('Pi did not activate requested tools');
+    for (const [name, mode] of updated) exposure.set(name, mode);
+    for (const name of restore) if (!next.has(name)) restore.delete(name);
+    repair.clear();
+    blocked = next;
+    revision = policy.revision;
+  }
+  return { capabilities, install, apply, receipt: () => ({ revision, activeTools: active() }) };
+}
+
 export default function extension(pi) {
   let socket;
+  let visibility;
+  let policyReady = false;
   let seq = 0;
   const pending = new Map();
   let canonicalOrder = parseJsonArray(process.env.COSYEE_PI_CANONICAL_TOOLS) ?? [];
@@ -175,6 +294,7 @@ export default function extension(pi) {
   function register(tool) {
     pi.registerTool({
       exposure: tool.exposure, name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema,
+      ...(tool.exposure === 'deferred' && { defaultActive: false }),
       async execute(toolUseId, args, signal, onUpdate) {
         const result = await request('tools/call', {
           name: tool.name, arguments: args, _meta: { 'claudecode/toolUseId': toolUseId },
@@ -185,32 +305,7 @@ export default function extension(pi) {
     });
   }
 
-  pi.on('session_start', async () => {
-    socket = new WebSocket(process.env.COSYEE_PI_WS, process.env.COSYEE_PI_TOKEN);
-    await new Promise((resolve, reject) => {
-      socket.onopen = resolve;
-      socket.onerror = () => reject(new Error('Host unavailable'));
-    });
-    socket.onclose = () => {
-      for (const p of pending.values()) p.finish(null, 'Host disconnected');
-    };
-    socket.onmessage = ({ data }) => {
-      const msg = JSON.parse(data);
-      if (msg.method === 'inject') {
-        try {
-          pi.sendMessage({ customType: 'cosyee', content: msg.text, display: false },
-            { deliverAs: msg.delivery, triggerTurn: msg.trigger || undefined });
-          socket.send(JSON.stringify({ ack: msg.id }));
-        } catch (e) {
-          socket.send(JSON.stringify({ ack: msg.id, error: String(e) }));
-        }
-        return;
-      }
-      const p = pending.get(msg.id);
-      if (msg.update) p?.update?.(msg.update);
-      else p?.finish(msg.result, msg.error);
-    };
-    const { tools } = await request('tools/list');
+  async function installLegacy(tools) {
     const bridgeNames = [];
     const canSearch = pi.getAllTools().some(t => t.name === 'tool_search');
     if (canSearch && tools.some(t => t.exposure === 'deferred')) bridgeNames.push('tool_search');
@@ -250,6 +345,60 @@ export default function extension(pi) {
     if (Array.isArray(readyRes?.canonicalOrder) && readyRes.canonicalOrder.length > 0) {
       canonicalOrder = readyRes.canonicalOrder;
     }
+  }
+
+  pi.on('session_start', async () => {
+    policyReady = false;
+    visibility = nativeVisibility(pi, () => canonicalOrder, register);
+    socket = new WebSocket(process.env.COSYEE_PI_WS, process.env.COSYEE_PI_TOKEN);
+    await new Promise((resolve, reject) => {
+      socket.onopen = resolve;
+      socket.onerror = () => reject(new Error('Host unavailable'));
+    });
+    socket.onclose = () => {
+      for (const p of pending.values()) p.finish(null, 'Host disconnected');
+    };
+    socket.onmessage = ({ data }) => {
+      const msg = JSON.parse(data);
+      if (msg.method === 'toolPolicy') {
+        try {
+          if (!policyReady) throw new Error('Pi policy not negotiated');
+          visibility.apply(msg);
+          socket.send(JSON.stringify({ ack: msg.id, ...visibility.receipt() }));
+        } catch {
+          socket.send(JSON.stringify({ ack: msg.id, error: 'Pi visibility update failed' }));
+        }
+        return;
+      }
+      if (msg.method === 'inject') {
+        try {
+          pi.sendMessage({ customType: 'cosyee', content: msg.text, display: false },
+            { deliverAs: msg.delivery, triggerTurn: msg.trigger || undefined });
+          socket.send(JSON.stringify({ ack: msg.id }));
+        } catch (e) {
+          socket.send(JSON.stringify({ ack: msg.id, error: String(e) }));
+        }
+        return;
+      }
+      const p = pending.get(msg.id);
+      if (msg.update) p?.update?.(msg.update);
+      else p?.finish(msg.result, msg.error);
+    };
+    const { tools, policyVersion } = await request('tools/list', visibility.capabilities);
+    if (policyVersion !== undefined && policyVersion !== 1) throw new Error('Unsupported Pi tool policy');
+    // Legacy hosts supply only canonicalOrder. Never downgrade a managed catalog.
+    if (policyVersion === undefined && !tools.some(tool => tool.managed)) {
+      await installLegacy(tools);
+      return;
+    }
+    const readyRes = await request('ready', visibility.install(tools, bootActiveNative));
+    if (Array.isArray(readyRes?.canonicalOrder) && readyRes.canonicalOrder.length > 0) {
+      canonicalOrder = readyRes.canonicalOrder;
+    }
+    visibility.apply(readyRes);
+    policyReady = true;
+    const receipt = visibility.receipt();
+    await request('activeTools', { revision: receipt.revision, names: receipt.activeTools });
   });
   pi.on('session_shutdown', () => socket?.close());
 
@@ -269,7 +418,12 @@ export default function extension(pi) {
     }
   });
   pi.on('tool_result', async ({ toolName, input, content }) => {
-    if (toolName === 'tool_search') await request('activeTools', { names: pi.getActiveTools() });
+    if (toolName === 'tool_search' && !policyReady) {
+      await request('activeTools', { names: pi.getActiveTools() });
+    } else if (toolName === 'tool_search') {
+      const receipt = visibility.receipt();
+      await request('activeTools', { revision: receipt.revision, names: receipt.activeTools });
+    }
     const text = await request('search', { toolName, input });
     if (text) return { content: [...content, { type: 'text', text }] };
   });

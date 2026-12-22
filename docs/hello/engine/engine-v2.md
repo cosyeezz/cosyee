@@ -4,6 +4,7 @@ paths:
   - shared/src/engine/topology.ts
   - server/src/engine/contract.ts
   - server/src/engine/adapters/
+  - server/src/engine/pi/ext/cosyee-pi.mjs
   - server/src/engine/tools/
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
@@ -55,6 +56,8 @@ paths:
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
 
 ## 踩坑
+
+- Pi 扩展保留旧宿主只返回 canonicalOrder 的握手。新版宿主的 tools/list 应声明 policyVersion 为 1，空目录也要声明。发现 managed 条目同样要求有效版本回执，拒绝未知协议。撤权须由宿主执行前复核，不能从活动工具列表推断调用许可或真实模型可见性。
 
 - 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
