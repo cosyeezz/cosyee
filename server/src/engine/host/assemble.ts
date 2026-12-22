@@ -7,6 +7,7 @@ import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
+import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
@@ -14,6 +15,8 @@ import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
+import { SEARCH_TOOL } from '../../toolResults/recall.js';
+import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 
@@ -60,6 +63,13 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
     const version = type === 'codex' ? await readCodexVersion(command, codexAccountEnv(null)) : undefined;
     const driver = await adapter.createDriver({ ...ctx, cli: { command, ...(version && { version }) } });
     if (o.models) driver.models = a => o.models!(type, a.accountId);
+    if (type === 'claude') {
+      const normal = driver.models.bind(driver);
+      driver.models = account => {
+        const scoped = delegateLaunch.getStore();
+        return scoped?.models && scoped.accountId === account.accountId ? scoped.models() : normal(account);
+      };
+    }
     return driver;
   } };
 }
@@ -82,8 +92,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const pending = new Map<string, Promise<void>>();
   const claims = new Map<string, LocalDualContext>();
   let disposed: Promise<void> | undefined;
-  const registry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
-    callTool: tools.callTool, toolResult: o.toolResults?.toolResult, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
+  const registry: RuntimeRegistry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
+    // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
+    callTool: (call, options) => o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
+      ? o.toolResults.recall(call, options) : tools.callTool(call, options),
+    toolResult: o.toolResults?.toolResult, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
     sandbox: routing?.sandbox,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
@@ -102,7 +115,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
       const c = claims.get(id);
-      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : undefined;
+      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : legacyDelegate('claude', id);
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
@@ -122,7 +135,11 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {
       const c = claims.get(id);
-      if (c?.engine !== 'codex' || !c.nativeId) return null;
+      if (!c) {
+        const row = legacyDelegate('codex', id);
+        return row && isSafeId(id) ? { engine: 'codex', ...row } : null;
+      }
+      if (c.engine !== 'codex' || !c.nativeId) return null;
       return { engine: c.engine, accountId: c.accountId, nativeId: c.nativeId, cwd: c.init.cwd, kind: 'chat' };
     },
   }), o));

@@ -122,7 +122,7 @@ function formatCompactBoundaryNotice(cb: CompactBoundaryInfo): string {
 }
 
 /** 从 /compact 的 result 帧（modelUsage / model_usage / usage）提取用量点，参照 run 的 CachePoint 口径 */
-function extractCompactUsage(
+export function extractCompactUsage(
   msg: Json,
   fallbackModel: string | undefined,
 ): Array<{ point: CachePoint; window: number | null }> {

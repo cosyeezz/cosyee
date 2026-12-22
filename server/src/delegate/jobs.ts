@@ -3314,7 +3314,9 @@ export class DelegateJobs {
       checkBinding();
       let mig: MigrateResult;
       try {
-        mig = await this.migrateFn(backendId, { sessionId, cwd: rec.cwd || ctx.cwd, fromAccountId, toAccountId });
+        const move = { sessionId, cwd: rec.cwd || ctx.cwd, fromAccountId, toAccountId };
+        mig = runner.migrate ? await runner.migrate({ ...move, taskId: job.conversationId, parentSessionId: this.o.sessionId })
+          : await this.migrateFn(backendId, move);
       } catch {
         throw new Error('委派会话迁移失败，请重新续接');
       }
@@ -4464,6 +4466,7 @@ export class DelegateJobs {
               return;
             }
             compactResult = await handoffDone.runner.compact({
+              taskId: job.conversationId, parentSessionId: this.o.sessionId,
               cwd: jobCwd,
               sessionId: handoffDone.sessionId,
               accountId: handoffDone.accountId,

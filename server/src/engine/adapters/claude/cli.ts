@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ControlTracker } from '../../../claude/control.js';
 import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
+import { delegateLaunch } from './delegate.js';
 import { policy, promptText, type Json } from './resources.js';
 
 // 旧 claude/bin 同时导入了代理和进程管理模块，驱动只保留定位顺序。
@@ -154,7 +155,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
     try { await fs.unlink(file); } catch { warn(ctx, 'Claude MCP 临时配置清理失败'); }
   };
   try {
-    await bootstrap(spec.account);
+    if (spec.kind !== 'delegate') await bootstrap(spec.account);
     if (Object.keys(current.servers).length) {
       const target = path.join(ctx.workDir, crypto.randomUUID() + '.json');
       const handle = await fs.open(target, 'wx', 0o600);
@@ -175,7 +176,12 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
     }
     if (spec.resources.cosyeeTools.length && !process.env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '3600000';
     const proc = execute(ctx, args, spec.cwd, { ...spec.account, env }, spec.ephemeral ? undefined : spec.sessionId);
-    return new ClaudeCli(ctx, proc, onFrame, onExit, onLost, cleanup);
+    const launch = spec.kind === 'delegate' ? delegateLaunch.getStore() : undefined;
+    const observe = launch?.started?.(proc, spec);
+    return new ClaudeCli(ctx, proc, msg => {
+      observe?.(msg);
+      if (!launch?.error) onFrame(msg);
+    }, onExit, onLost, cleanup);
   } catch (error) {
     await cleanup();
     if (error instanceof EngineFault) throw error;

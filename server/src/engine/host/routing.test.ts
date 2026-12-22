@@ -85,11 +85,11 @@ it.each(['codex','pi'])('opens %s through public V2 before the registry allocate
 });
 
 
-it('replaces both backends before recovery without probing CLIs or unrelated accounts',async () => {
+it('replaces all three backends before recovery without probing CLIs or unrelated accounts',async () => {
   const probe = vi.fn(async () => { throw Error('unexpected probe'); });
   const adapters = ['codex','pi','claude'].map(type => ({
     type, label:type, icon:'', capabilities:[], history:'runtime',
-    accounts:type === 'claude' ? probe : async()=>[{ref:{type,machine:'local',accountId:'worker'},label:'worker',state:'ready'}],
+    accounts:async()=>[{ref:{type,machine:'local',accountId:'worker'},label:'worker',state:'ready'}],
     createDriver:probe, defaultAccount:probe,
   } as unknown as EngineAdapter));
   const registry = createHostTestRegistry(adapters);
@@ -98,7 +98,7 @@ it('replaces both backends before recovery without probing CLIs or unrelated acc
   try {
     const stop = await bindLocalDelegates(registry,table);
     try {
-      for (const backend of [table.codex,table.pi]) {
+      for (const backend of [table.codex,table.pi,table.claude]) {
         expect(backend).toBeInstanceOf(GenericDelegateBackend);
         expect(backend.accountAvailability?.('worker')).toMatchObject({ok:true});
         expect(backend.accountAvailability?.('lost')).toMatchObject({ok:false});
@@ -108,7 +108,7 @@ it('replaces both backends before recovery without probing CLIs or unrelated acc
       expect(table.pi.available()).toBe(true);
       await unregister();
       expect(table.pi.available()).toBe(true);
-      expect(table.claude).toBe(legacy);
+      expect(table.claude.available()).toBe(true);
       expect(probe).not.toHaveBeenCalled();
     } finally { stop(); }
     expect(table.pi.available()).toBe(false);
@@ -121,14 +121,15 @@ it('replaces both backends before recovery without probing CLIs or unrelated acc
     expect(probe).not.toHaveBeenCalled();
   } finally { await registry.dispose(); }
 });
-it('fails setup as a unit with no Pi adapter',async () => {
+it('keeps Codex online with no Pi adapter',async () => {
   const registry = createHostTestRegistry([{type:'codex',accounts:async()=>[],capabilities:[]} as unknown as EngineAdapter]);
   const legacy = {} as DelegateBackend;
   const table = {codex:legacy,pi:legacy};
   try {
-    await expect(bindLocalDelegates(registry,table)).rejects.toMatchObject({code:'ENGINE_UNAVAILABLE'});
-    expect(table.codex).toBe(legacy);
-    expect(table.pi).toBe(legacy);
+    const stop = await bindLocalDelegates(registry,table);
+    expect(table.codex.available()).toBe(true);
+    expect(table.pi.available()).toBe(false);
+    stop();
   } finally { await registry.dispose(); }
 });
 
@@ -137,7 +138,8 @@ it('binds a Pi chat to its selected account and rechecks the directory without c
   const cwd = mkdtempSync(join(tmpdir(),'cosyee-pi-work-'));
   const dir = mkdtempSync(join(tmpdir(),'cosyee-pi-account-'));
   let home = dir;
-  const adopt = vi.fn(async (sessionId:string) => sessionId === 'pi-old' ? {native:{kind:'file',id:'old.jsonl'},cwd,accountId:'worker',kind:'chat'} : null);
+  const adopt = vi.fn(async (sessionId:string) => sessionId.startsWith('pi-old')
+    ? {native:{kind:'file',id:'old.jsonl'},cwd,accountId:'worker',kind:sessionId === 'pi-old-task' ? 'delegate' : 'chat'} : null);
   const ref = {type:'pi',machine:'local',accountId:'worker'};
   const accountFor = vi.fn();
   const piAdapter = { type:'pi',label:'Pi',icon:'',history:'native',capabilities:[],
@@ -170,6 +172,10 @@ it('binds a Pi chat to its selected account and rechecks the directory without c
     writeFileSync(file,'{"type":"session"}\n');
     const restored = await runtime.open(legacy);
     expect(runtime.nativeId(restored.sessionId)).toBe('old.jsonl');
+    // 认领的委派无人值守，聊天仍可提问。
+    expect(runtime.store.get('pi-old')?.unattended).toBeFalsy();
+    await runtime.registry.session('pi-old-task');
+    expect(runtime.store.get('pi-old-task')).toMatchObject({kind:'delegate',unattended:true});
     await runtime.release('pi-old',restored);
     writeFileSync(file,'');
     expect(runtime.nativeId('pi-old')).toBeUndefined();
