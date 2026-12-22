@@ -104,7 +104,7 @@ import { estimateCompactCosts, pickSubscriptionUsdPer100 } from './compactCost.j
 import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
-import { DecisionStore } from './decisionStore.js';
+import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
@@ -4810,7 +4810,8 @@ export class Manager {
         runner = build(init => createPiEngine(init, {
           onContext: contextReporter(init),
           piPath: pi.cliJs ?? pi.rawPath, accountDir: account.dir!, onNativeId, onUsage,
-          sessionFile: binding?.nativeId ?? path.join(cosyeeHome(), 'pi-sessions', id + '.jsonl'),
+          sessionFile: binding?.nativeId && !/^[\w-]{1,128}$/.test(binding.nativeId)
+            ? binding.nativeId : path.join(cosyeeHome(), 'pi-sessions', id + '.jsonl'),
           summaryInstructions: () => '保留当前目标、用户约束、改过的文件、验证结果、未解决的问题与在跑的委派。',
         }));
       }
@@ -4964,7 +4965,13 @@ export class Manager {
       },
       onCompaction: progress => {
         if (progress.phase === 'running' && !this.compactFlows.has(id)) this.compression.show(id, 'native', 'compact');
-        if (progress.phase === 'done') init.compression?.boundary(progress.afterTokens ?? undefined);
+        if (progress.phase === 'done') {
+          init.compression?.boundary(progress.afterTokens ?? undefined);
+          if (engine !== 'claude' && init.decisionStore) {
+            const items = init.decisionStore.list(id);
+            if (items.length) this.runners.get(id)?.addPendingNote(renderDecisions(items, init.decisionStore.archivePath(id)));
+          }
+        }
         if (progress.phase === 'failed' && !this.compactFlows.has(id)) this.compression.finish(id, '压缩失败');
       },
       onDelivery: messageId => {

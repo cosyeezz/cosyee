@@ -1,7 +1,8 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { createPiAdapter } from '../adapters/pi/index.js';
 import { RuntimeGate } from '../runtime/index.js';
 import { createAppTools } from './appTools.js';
 import { createLocalDualRuntime, type LocalDualOptions } from './assemble.js';
@@ -173,6 +174,50 @@ it('binds a Pi chat to its selected account and rechecks the directory without c
     await expect(runtime.open(legacy)).rejects.toMatchObject({code:'SESSION_NOT_FOUND'});
     expect(accountFor).not.toHaveBeenCalled();
   } finally { await runtime.dispose(); }
+});
+
+it.each(['absolute','number','filename','implicit'])('认领旧 Pi 会话并保留回退文件：%s', async mode => {
+  const { options } = fixture();
+  const cwd = mkdtempSync(join(tmpdir(),'cosyee-pi-legacy-'));
+  const dir = join(cwd,'account');
+  mkdirSync(dir);
+  mkdirSync(join(cwd,'pi-sessions'));
+  vi.stubEnv('COSYEE_HOME',cwd);
+  const file = join(cwd,'pi-sessions','chat.jsonl');
+  const target = join(dir,'sessions','chat.jsonl');
+  const piAdapter = createPiAdapter({ machine:'local', install:async () => { throw Error('no VM'); },
+    accounts:async () => [{id:'worker',home:dir,label:'worker',state:'ready'}] });
+  const runtime = createLocalDualRuntime({...options,routing:undefined,piAdapter});
+  const nativeId = mode === 'absolute' ? file : mode === 'number' ? 'original' : mode === 'filename' ? 'chat.jsonl' : undefined;
+  const context = {engine:'pi',accountId:'worker',nativeId,onNativeId:vi.fn(),
+    init:{sessionId:'chat',account:{id:'worker',dir},cwd,isNew:false,config:{model:'offline'}}} as unknown as Parameters<typeof runtime.open>[0];
+  const header = {type:'session',id:'original',cwd};
+  const original = JSON.stringify(header) + '\n{"type":"message","id":"old"}\n';
+  try {
+    await expect(runtime.open(context)).rejects.toMatchObject({code:'SESSION_NOT_FOUND'});
+    for (const mismatch of [{cwd:dir},{accountId:'other'}]) {
+      writeFileSync(file,JSON.stringify({...header,...mismatch}));
+      await expect(runtime.open(context)).rejects.toMatchObject({code:'CONFLICT'});
+      expect(runtime.store.get('chat')).toBeUndefined();
+      expect(readdirSync(join(dir,'sessions'))).toEqual([]);
+    }
+    writeFileSync(file,original);
+    await expect(runtime.open({...context,accountId:'other'})).rejects.toThrow();
+    const add = vi.spyOn(runtime.registry,'add').mockImplementationOnce(() => { throw Error('registration failed'); });
+    await expect(runtime.open(context)).rejects.toThrow('registration failed');
+    expect(readFileSync(target,'utf8')).toBe(original);
+    const session = await runtime.open(context);
+    expect(await runtime.open(context)).toBe(session);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(runtime.nativeId('chat')).toBe('chat.jsonl');
+    await runtime.release('chat',session);
+    appendFileSync(target,'{"type":"message","id":"next"}\n');
+    await runtime.open(context);
+    expect(readFileSync(target,'utf8')).toContain('next');
+    expect(readFileSync(file,'utf8')).toBe(original);
+    expect(context.onNativeId).not.toHaveBeenCalled();
+    expect(readdirSync(join(dir,'sessions'))).toEqual(['chat.jsonl']);
+  } finally { await runtime.dispose(); vi.unstubAllEnvs(); }
 });
 
 it('drops model results that finish after the delegate directory closes', async () => {

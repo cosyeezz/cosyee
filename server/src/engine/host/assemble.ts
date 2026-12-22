@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
+import { importPiFile } from '../adapters/acp/migrate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
 import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
@@ -19,6 +20,14 @@ export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './loc
 const machine = 'local';
 const validPiFile = (id: string) => /^[\w-][\w.-]{0,233}\.jsonl$/.test(id) && !id.includes('..')
   && !/^(con|aux|nul|prn|com[0-9]|lpt[0-9])\./i.test(id);
+function piName(id: string, native?: string) {
+  if (!native) return native;
+  if (path.isAbsolute(native)) {
+    if (path.dirname(native) !== path.join(cosyeeHome(), 'pi-sessions')) throw fault('INVALID_ARGUMENT', '旧 Pi 会话超出历史目录');
+    return path.basename(native);
+  }
+  return /^[\w-]{1,128}$/.test(native) ? id + '.jsonl' : native;
+}
 function piPublished(dir: string | undefined, id: string) {
   if (!dir || !validPiFile(id)) return false;
   try {
@@ -167,7 +176,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : 'thread';
     if (row && (row.sessionId !== init.sessionId || row.kind !== 'chat' || row.ephemeral || row.cwd !== init.cwd ||
       row.account.machine !== machine || row.account.type !== engine || row.account.accountId !== accountId ||
-      (c.nativeId !== undefined && c.nativeId !== row.native?.id) ||
+      (c.nativeId !== undefined && (engine === 'pi' ? piName(init.sessionId, c.nativeId) : c.nativeId) !== row.native?.id) ||
       (row.native && (row.native.kind !== kind || (engine === 'pi' && !validPiFile(row.native.id)))))) throw conflict();
   }
   async function check(c: LocalDualContext, row?: RecordData) {
@@ -186,8 +195,9 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     }
   }
   async function acquire(c: LocalDualContext): Promise<EngineSession> {
-    const { engine, accountId, init, nativeId: requested } = c;
+    const { engine, accountId, init } = c;
     const { sessionId: id, cwd, config } = init;
+    const requested = engine === 'pi' ? piName(id, c.nativeId) : c.nativeId;
     if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (engine === 'pi' ? !validPiFile(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
         (engine === 'claude' && !isSessionUuid(requested ?? id))) throw fault('INVALID_ARGUMENT', '会话编号或目录不合法');
     const before = store.get(id);
@@ -205,13 +215,23 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         if (config.effort && !model.efforts.includes(config.effort)) throw fault('UNSUPPORTED', '思考强度不可用');
       }
       if (before?.native && nativeId(id) !== before.native.id) throw fault('SESSION_NOT_FOUND', '原生记录尚未落盘或已丢失');
-      const legacy = requested ?? (engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
+      const legacy = requested ?? (engine === 'pi' && !init.isNew ? id + '.jsonl' : undefined) ?? (engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
       let adopted;
       if (!before && legacy) {
         const key = engine === 'claude' ? legacy : id;
         if (claims.has(key)) throw conflict();
         claims.set(key, c);
-        try { adopted = await local.adapter.adopt?.(key); } finally { claims.delete(key); }
+        try {
+          adopted = await local.adapter.adopt?.(key);
+          if (!adopted && engine === 'pi') {
+            // 旧绑定保留原路径；只有本机注册表和驱动使用账号内的文件名。
+            const root = path.join(cosyeeHome(), 'pi-sessions');
+            const native = await importPiFile(root, init.account!.dir!, path.join(root, legacy), {
+              cwd, accountId, id: c.nativeId && /^[\w-]+$/.test(c.nativeId) && c.nativeId !== id ? c.nativeId : undefined,
+            });
+            adopted = { native, accountId, cwd, kind: 'chat' };
+          }
+        } finally { claims.delete(key); }
         if (!adopted || (engine === 'pi' && adopted.native.kind !== 'file') || adopted.native.id !== legacy || adopted.accountId !== accountId || adopted.cwd !== cwd ||
             adopted.kind !== 'chat') throw fault('SESSION_NOT_FOUND', '无法认领已有会话');
       } else if (!before && !init.isNew) throw fault('SESSION_NOT_FOUND', '缺少已有会话的原生编号');
@@ -227,7 +247,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });
         if (!session) throw conflict();
         checkRecord(c, session.record);
-        const owner = { session, context: c, unregister, reported: requested };
+        const owner = { session, context: c, unregister, reported: requested ?? (engine === 'pi' && !init.isNew ? session.record.native?.id : undefined) };
         report(owner);
         owners.set(id, owner);
         return session;

@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { appendFile, cp, lstat, mkdir, opendir, rename, rm } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFile, copyFile, cp, link, lstat, mkdir, open, opendir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fault, type NativeSessionRef } from '../../contract.js';
 import type { Family } from './rpc.js';
@@ -49,12 +50,55 @@ async function copy(src: string, dest: string) {
   } finally { await rm(tmp, { force: true, recursive: true }); }
 }
 
-export async function importPiFile(root: string, home: string, file: string): Promise<NativeSessionRef> {
+async function digest(file: string) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+type PiClaim = { cwd: string; accountId: string; id?: string };
+async function verifyPiSource(file: string, expected: PiClaim) {
+  const handle = await open(file, 'r');
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await handle.read(buffer);
+    const line = buffer.toString('utf8', 0, bytesRead).split('\n', 1)[0];
+    let header;
+    try { header = JSON.parse(line); } catch { throw fault('INVALID_ARGUMENT', '旧 Pi 会话头无效'); }
+    if (header?.type !== 'session' || header.cwd !== expected.cwd ||
+        (expected.id && header.id !== expected.id) || (header.accountId !== undefined && header.accountId !== expected.accountId))
+      throw fault('CONFLICT', '旧 Pi 会话编号、账号或工作目录不符');
+  } finally { await handle.close(); }
+}
+
+export async function importPiFile(root: string, home: string, file: string, expected?: PiClaim): Promise<NativeSessionRef> {
   const name = safeName(path.basename(file));
   if (!name.endsWith('.jsonl') || path.resolve(path.dirname(file)) !== path.resolve(root))
     throw fault('INVALID_ARGUMENT', '旧 Pi 会话超出历史目录');
   const dst = await child(home, 'sessions/' + name);
-  if (!await check(dst)) await copy(await child(root, name), dst);
+  if (!expected) {
+    if (!await check(dst)) await copy(await child(root, name), dst);
+    return { kind: 'file', id: name };
+  }
+  const source = await check(file);
+  if (!(await check(root))?.isDirectory() || !source?.isFile() || source.nlink !== 1 || !source.size)
+    throw fault('SESSION_NOT_FOUND', '旧 Pi 会话文件不可用');
+  if (!(await check(home))?.isDirectory() || path.resolve(file) === path.resolve(dst))
+    throw fault('INVALID_ARGUMENT', 'Pi 账号目录不可用');
+  await mkdir(path.dirname(dst), { recursive: true, mode: 0o700 });
+  const tmp = dst + '.' + randomUUID();
+  try {
+    await copyFile(file, tmp);
+    await verifyPiSource(tmp, expected);
+    // 完整副本独占发布。上次发布后若登记失败，只接受内容完全一致的副本。
+    try { await link(tmp, dst); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const existing = await check(dst);
+      if (!existing?.isFile() || existing.nlink !== 1 || existing.size !== source.size ||
+          await digest(tmp) !== await digest(dst)) throw fault('CONFLICT', 'Pi 会话目标文件已存在且不一致');
+    }
+  } finally { await rm(tmp, { force: true }); }
   return { kind: 'file', id: name };
 }
 
