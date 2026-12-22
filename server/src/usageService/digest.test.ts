@@ -36,7 +36,8 @@ test('摘要兼容、非法输入和受理哈希次数', async ({onTestFinished}
    const sync={oneShot:oneShot.mock.calls.length,object:object.mock.calls.length}
    assert((await Promise.all(jobs)).every(s=>s==='committed'))
 
-   {assert.equal(sync.oneShot,4*n);assert.equal(sync.object,n)} // the remaining one is TaskQueue's
+   // Four in the ledger and one in TaskQueue, none of them through a Hash object.
+   assert.equal(sync.oneShot,5*n);assert.equal(sync.object,0)
 
   }finally{
    vi.clearAllMocks()

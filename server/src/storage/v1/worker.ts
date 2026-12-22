@@ -190,9 +190,7 @@ port.on('message',async m=>{
    }else out=perform(m)
    committing=true;commitStart=performance.now();db.exec('COMMIT');commit=performance.now()-commitStart;begun=false
    if(m.timing)stored=full&&(out.items??out.batch??[out]).some((r:any)=>r.status==='committed')
-   if(!reader&&++commits%256===0){
-    db.exec('PRAGMA wal_checkpoint(PASSIVE)')
-   }
+   if(!reader)commits++
   }
  }catch(e:any){
   
@@ -203,4 +201,7 @@ port.on('message',async m=>{
  }
  if(m.timing)out={...out,timing:{execMs:(commitStart||performance.now())-entered,commitMs:commit,fullCommits:+stored}}
  port.postMessage({rows:[],...out,status:out?.status??'committed'})
+ // The commit is already durable; its caller need not wait for page copying.
+ // A failed passive checkpoint leaves the WAL intact and is retried after the next 256 commits.
+ if(commits>=256){commits=0;try{db.exec('PRAGMA wal_checkpoint(PASSIVE)')}catch{}}
 })

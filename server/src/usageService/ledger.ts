@@ -2,10 +2,10 @@ import {archiveGroup} from './archivegroup.ts'
 import {ArchiveChannel,archiveFence,gateSchema,scopeKey,type ArchiveGate} from './archivegate.ts'
 import {modelName} from './model.ts'
 import {admissionWriter,type Timings} from './admission.ts'
-import {AsyncLocalStorage} from 'node:async_hooks'
 import {hash as sha,randomUUID} from 'node:crypto'
 import {TaskQueue,type DataStore,type Step} from '../storage/v1/index.ts'
 import {project} from './summary.ts'
+import {encode,type Encoded} from './encode.ts'
 import {authority,requestKey,canonical,fields,type Acceptance,type UsageEvent,type UsageSink,type PriceEvidence} from './v1.ts'
 export const day=86400000
 // One-shot SHA-256: same bytes as createHash().update().digest(), without a Hash object per call.
@@ -91,7 +91,17 @@ export class Ledger implements UsageSink {
  db:Partitions;queue:TaskQueue;price:(e:UsageEvent)=>PriceEvidence
  private timer?:ReturnType<typeof setTimeout>;private active?:Promise<void>;failure?:string
  private ready=false
- private fence=new AsyncLocalStorage<Step[]>()
+ private readonly group:ReturnType<typeof admissionWriter>
+ // Background work steps aside for producer bursts, never longer than this per round.
+ private burst=0
+ private async yieldTo(signal?:AbortSignal){
+  const end=performance.now()+400
+  while(!signal?.aborted){
+   const at=performance.now(),wait=this.inflight>=16?10:this.burst+15-at
+   if(wait<=0||at>=end)return
+   await new Promise<void>(resolve=>setTimeout(resolve,Math.min(wait,end-at)))
+  }
+ }
  readonly maintenance?:Maintenance
  private leaseMs:number
  private readonly gate?:ArchiveGate
@@ -115,16 +125,9 @@ export class Ledger implements UsageSink {
    return await this.archive(clock,size,trace,grouped)
   },options)
   this.db=db;this.price=price
-  const hot=db.hot,group=admissionWriter(hot,timings)
-  const scoped:DataStore={read:hot.read.bind(hot),transaction:hot.transaction.bind(hot),lookup:hot.lookup.bind(hot),write:(steps,options)=>{
-   const fence=this.fence.getStore()
-   if(!fence?.length)return hot.write(steps,options)
-   // Frozen v1 initializes before accepting producers. Only the scoped enqueue
-   // may consume these steps; never infer transaction purpose from an operation ID.
-   if(options.durability!=='full'||steps.length!==2||steps.some(s=>s.group||!/^\s*INSERT\b/i.test(s.sql)))throw Error('unsupported producer transaction')
-   return group([...steps,...fence.splice(0)])
-  }}
-  this.queue=new TaskQueue(scoped,'usage.v1',{batch:24,scanMs:500,handle:async(hash,id,signal)=>{
+  const hot=db.hot
+  this.group=admissionWriter(hot,timings)
+  this.queue=new TaskQueue(hot,'usage.v1',{batch:32,scanMs:500,yieldTo:signal=>this.yieldTo(signal),handle:async(hash,id,signal)=>{
    // Claims are retained by Storage. Only an opaque digest may appear in their result.
    const [row]=await read(hot,'SELECT body FROM staging WHERE id=? AND hash=?',id,hash)
    signal.throwIfAborted()
@@ -138,7 +141,7 @@ export class Ledger implements UsageSink {
  private tick(delay=150){
   this.timer=setTimeout(()=>{
    let next=150
-   this.active=this.flush().then(n=>{this.failure=undefined;if(n===32)next=5},()=>{this.failure='summary unavailable'}).finally(()=>{if(this.timer)this.tick(next)})
+   this.active=this.yieldTo().then(()=>this.flush()).then(n=>{this.failure=undefined;if(n===64)next=5},()=>{this.failure='summary unavailable'}).finally(()=>{if(this.timer)this.tick(next)})
   },delay);this.timer.unref()
  }
  private inflight=0
@@ -155,38 +158,43 @@ export class Ledger implements UsageSink {
  }
  async submit(event:UsageEvent):Promise<Acceptance>{
   if(!this.ready||this.closing||this.inflight+this.waiting.length>=192)return 'overloaded'
-  let body:string
-  try{
-   body=JSON.stringify(event)
+  let text=encode(event)
+  if(!text)try{
+   let body=JSON.stringify(event)
    if(Buffer.byteLength(body)>24000)return 'rejected'
    event=JSON.parse(body);if(!valid(event))return 'rejected'
    event=ordered(event);body=JSON.stringify(event)
+   text={body,fingerprint:JSON.stringify(event.identity==='provider'?{...event,eventId:undefined,source:undefined,requestId:undefined}:{...event,eventId:undefined}),request:requestKey(event),owner:authority(event)}
   }catch{return 'rejected'}
+  // The caller may mutate its object while this request waits for a slot.
+  const {eventId,revision}=event
   // Keep the overall bound at 192; let a 100-way burst share one FULL commit.
   if(this.closing||this.inflight+this.waiting.length>=192)return 'overloaded'
   const at=this.timings?performance.now():0
   if(this.inflight>=100)await new Promise<void>(resume=>this.waiting.push(resume))
   else this.inflight++
   this.timings?.queue.push(performance.now()-at)
-  try{return await this.admit(event,body)}finally{
+  try{return await this.admit(eventId,revision,text)}finally{
    const next=this.waiting.shift()
-   if(next)next();else if(--this.inflight===0)this.drained?.()
+   if(next)next()
+   else{
+    if(--this.inflight===15)this.burst=performance.now()
+    if(this.inflight===0)this.drained?.()
+   }
   }
  }
- private async admit(event:UsageEvent,body:string):Promise<Acceptance>{
+ private async admit(eventId:string,v:number,{body,fingerprint:print,request,owner:who}:Encoded):Promise<Acceptance>{
   // submit already parsed canonical JSON. Omitting observer-only fields preserves
   // canonical order recursively, without a second sorted traversal of every measure.
-  const hot=this.db.hot,k=key(event),v=event.revision,owner=digest(authority(event))
-  const {eventId}=event
-  const fingerprint=digest(JSON.stringify(event.identity==='provider'
-   ? {...event,eventId:undefined,source:undefined,requestId:undefined}
-   : {...event,eventId:undefined}))
+  const hot=this.db.hot,k=digest(request),owner=digest(who)
+  const fingerprint=digest(print)
   // Attach the request fence to the queue write, not a separate preflight commit.
   const fence:Step={sql:`INSERT INTO admission VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,fingerprint=excluded.fingerprint WHERE admission.v<excluded.v AND admission.owner=excluded.owner`,params:[k,v,fingerprint,owner],expect:1}
   const hash=digest(body),stage:Step={sql:'INSERT INTO staging VALUES(?,?,?)',params:[eventId,hash,body],expect:1}
-  const receiptDigest=()=>digest(JSON.stringify(['usage.v1',event.eventId,hash]))
-  const s=await this.fence.run([fence,stage],()=>this.queue.enqueue(event.eventId,hash))
-  const lookup=async()=>{const t=performance.now();try{return await this.queue.receipt(event.eventId)}finally{this.timings?.lookup.push(performance.now()-t)}}
+  const receiptDigest=()=>digest(JSON.stringify(['usage.v1',eventId,hash]))
+  const {status:s}=await this.group([...this.queue.prepare(eventId,hash),fence,stage])
+  if(s==='committed'||s==='duplicate')this.queue.notify()
+  const lookup=async()=>{const t=performance.now();try{return await this.queue.receipt(eventId)}finally{this.timings?.lookup.push(performance.now()-t)}}
   if(s==='conflict'){
    const receipt=await lookup()
    if(receipt)return receipt.digest===receiptDigest()?'duplicate':'conflict'
@@ -214,7 +222,7 @@ export class Ledger implements UsageSink {
  }
  async flush(){
   const {hot,summary}=this.db
-  const rows=await read(hot,'SELECT d.* FROM pending p JOIN detail d USING(k,v,h) ORDER BY p.queued LIMIT 32')
+  const rows=await read(hot,'SELECT d.* FROM pending p JOIN detail d USING(k,v,h) ORDER BY p.queued LIMIT 64')
   if(!rows.length)return
   const steps:Step[]=[],acks:Step[]=[]
   for(const {k,v,h,body} of rows){
