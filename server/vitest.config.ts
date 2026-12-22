@@ -6,7 +6,8 @@ const serverRoot = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   test: {
-    exclude: [...configDefaults.exclude, '**/.tmp/**', '**/tmp/**'],
+    // 存储夹具由 src/storage/v1/run.cjs 在隔离守卫下调用，不是 Vitest 套件。
+    exclude: [...configDefaults.exclude, '**/.tmp/**', '**/tmp/**', 'src/storage/v1/*.test.ts'],
     testTimeout: 20_000,
     hookTimeout: 30_000,
     // 测试里启动的服务不去访问官方价格页或拉取上游 skill-creator
