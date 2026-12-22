@@ -1,6 +1,5 @@
 import { execFileSync, ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,13 +10,15 @@ import type { Json } from '../../transcript.js';
 import type { Engine } from './cli.js';
 import { denyProxy, listen, modelService } from './officialModel.js';
 
-const enabled = process.env.COSYEE_ENGINE_OFFICIAL === '1' && process.env.COSYEE_CODEX && process.env.COSYEE_PI;
+// 在独立的 Windows fork 中运行；每个组合可用 -t 单独选取。必须预先清空宿主环境并设置临时目录。
+const enabled = process.platform === 'win32' && process.env.COSYEE_ENGINE_OFFICIAL === '1' && process.env.COSYEE_CODEX && process.env.COSYEE_PI;
 const engines = ['codex', 'pi'] as const;
 
 function isolate() {
   const root = fs.realpathSync(process.env.HOME!);
   expect(path.basename(root)).toMatch(/^cosyee-official-[a-zA-Z0-9]{6}$/);
   expect(path.basename(path.dirname(root))).toBe('integration');
+  expect(path.dirname(root)).toBe(fs.realpathSync(path.resolve(process.cwd(), '../../..')));
   for (const key of ['USERPROFILE', 'COSYEE_HOME', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA', 'CODEX_HOME', 'PI_CODING_AGENT_DIR']) {
     const rel = path.relative(root, fs.realpathSync(process.env[key]!));
     expect(!path.isAbsolute(rel) && !rel.startsWith('..'), key).toBe(true);
@@ -37,6 +38,7 @@ function isolate() {
 // cmd 包装进程可能先退出，保留启动时的 PID，检查其下的 Node 和原生进程。
 function track() {
   const roots = new Set<number>();
+  const extensions: string[][] = [];
   // 本机 Pi 按白名单重建环境，会丢掉测试的回环代理与临时用户目录。仅补隔离变量，不改命令、账号或协议。
   type Launch = { args: string[]; envPairs: string[] };
   const proto = ChildProcess.prototype as ChildProcess & { spawn(options: Launch): number };
@@ -46,32 +48,34 @@ function track() {
       for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY', 'PI_OFFLINE']) {
         if (!opts.envPairs.some(v => v.startsWith(key + '='))) opts.envPairs.push(key + '=' + process.env[key]);
       }
-      console.log('Pi extensions', opts.args.filter(v => v.endsWith('.mjs')).map(v => path.basename(v)));
+      extensions.push(opts.args.filter(v => v.endsWith('.mjs')).map(v => path.basename(v)));
     }
-    return spawn.call(this, opts);
+    const result = spawn.call(this, opts);
+    if (this.pid) roots.add(this.pid);
+    return result;
   });
-  const events = channel('child_process');
-  const observe = (message: unknown) => {
-    const { process: child } = message as { process: ChildProcess };
-    child.once('spawn', () => { if (child.pid) roots.add(child.pid);
-      if (child.spawnargs.join(' ').includes('cosyee-pi.mjs')) {
-        child.stderr?.on('data', b => console.log('pi stderr', String(b).slice(0, 500)));
-        child.stdout?.on('data', b => console.log('pi response', String(b).match(/"command":"\w+","success":\w+/g)));
-        child.on('exit', code => console.log('pi exit', code));
-      }
-    });
-  };
-  events.subscribe(observe);
-  return async () => {
-    events.unsubscribe(observe);
+  return async (pi: boolean) => {
     guard.mockRestore();
     expect(roots.size).toBeGreaterThan(0);
     await vi.waitFor(() => {
       const live = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `$cosyIds=@(${[...roots].join(',')}); do { $cosyRows=@(Get-CimInstance Win32_Process -Filter (($cosyIds | ForEach-Object { "ProcessId=$_ OR ParentProcessId=$_" }) -join ' OR ') -ErrorAction Stop); $cosyNext=@($cosyRows.ProcessId | Where-Object { $_ -and $_ -notin $cosyIds }); $cosyIds+=$cosyNext } while ($cosyNext.Count); $cosyRows.ProcessId`],
+        `$cosyIds=@(${[...roots].join(',')})
+         do {
+           $cosyFilter=($cosyIds | ForEach-Object { "ProcessId=$_ OR ParentProcessId=$_" }) -join ' OR '
+           $cosyRows=@(Get-CimInstance Win32_Process -Filter $cosyFilter -Property ProcessId -ErrorAction Stop)
+           $cosyNext=@($cosyRows.ProcessId | Where-Object { $_ -and $_ -notin $cosyIds })
+           $cosyIds+=$cosyNext
+         } while ($cosyNext.Count)
+         $cosyRows.ProcessId`],
       { encoding: 'utf8', timeout: 8000 });
       expect(live.trim()).toBe('');
     }, { timeout: 10000, interval: 500 });
+    console.log('PASS process cleanup');
+    if (pi) {
+      expect(extensions.length).toBeGreaterThan(0);
+      for (const names of extensions) expect(names).toEqual(expect.arrayContaining(['cosyee-pi.mjs', 'cosyee-reload-models.mjs']));
+      console.log('Pi extensions', extensions[0]);
+    }
   };
 }
 
@@ -178,7 +182,7 @@ for (const parent of engines) for (const child of engines) {
       console.error(frames.filter(f => ['status','error','stop'].includes(f.t)).slice(-5), model.requests, model.cancelled);
       throw e;
     } finally {
-      try { await stop(); await check(); }
+      try { try { await stop(); } finally { await check(parent === 'pi' || child === 'pi'); } }
       finally {
         for (const s of [model.server, proxy.server]) { s.close(); s.closeAllConnections(); }
         console.log('blocked', [...proxy.blocked]); vi.unstubAllEnvs();
