@@ -10,6 +10,16 @@ export const textConfig = {
   'features.shell_tool': false, 'features.view_image': false, web_search: 'disabled',
   'features.multi_agent_v2.disable_native_tools': true,
 };
+const NATIVE_TOOLS_KEY = 'features.multi_agent_v2.disable_native_tools';
+const NATIVE_TOOLS_MIN = '0.163.0';
+
+/** 关闭原生子代理的启动配置，与委派侧 codexNativeSubagentArgs 逐项一致。版本未知按全量，低于 0.163.0 不认识最后一项。 */
+export function nativeSubagentConfig(version?: string | null): string[] {
+  const config = ['features.multi_agent_v2=false', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
+    'agents.enabled=false'];
+  if (!versionLess(version ?? NATIVE_TOOLS_MIN, NATIVE_TOOLS_MIN)) config.push(NATIVE_TOOLS_KEY + '=true');
+  return config;
+}
 
 export function limits(data: Json): QuotaWindow[] | null {
   const out: QuotaWindow[] = [];
@@ -69,9 +79,12 @@ export class CodexPool {
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
     const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=false'),
-      'features.multi_agent_v2.max_concurrent_threads_per_session=1', 'skills.include_instructions=false',
+      ...nativeSubagentConfig(cli.version), 'skills.include_instructions=false',
       'skills.bundled.enabled=false', 'tools.experimental_request_user_input.enabled=false'];
-    if (textOnly) config.push(...Object.entries(textConfig).map(([k, v]) => k + '=' + JSON.stringify(v)));
+    // 原生工具开关已按版本写入，不重复传；旧版的文本模式由握手后的版本检查拒绝。
+    if (textOnly) {
+      config.push(...Object.entries(textConfig).filter(([k]) => k !== NATIVE_TOOLS_KEY).map(([k, v]) => k + '=' + JSON.stringify(v)));
+    }
     if (hidden.length) config.push('mcp_servers={ ' + hidden.map(n => JSON.stringify(n) + '={ enabled=false }').join(', ') + ' }');
     const rpc = new Rpc(this.ctx, cli, [...config.flatMap(v => ['-c', v]), 'app-server', '--listen', 'stdio://'],
       cwd, { ...childEnv(account), CODEX_HOME: account.home }, false, owned => {

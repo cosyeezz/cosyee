@@ -2,12 +2,13 @@ import { getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { setImmediate as tick } from 'node:timers/promises';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import { codexNativeSubagentArgs } from '../../../delegate/codexAppServer.js';
 import { fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverStart } from '../../contract.js';
 import { StartAttempt, trackStartSpawn } from '../../runtime/startAttempt.js';
 import { Bridge } from './common/resources.js';
 import { Slots, waitFor, type Json, type Waiter } from './common/rpc.js';
 import { createCodexDriver } from './driver.js';
-import { CodexPool } from './pool.js';
+import { CodexPool, textConfig } from './pool.js';
 
 // 只替换进程的两条管道，启动保护、RPC 分派、线程监听和进程池都走实际实现。
 function worker(pid: number, hold: Set<string>, args: readonly string[], signal?: AbortSignal) {
@@ -95,8 +96,33 @@ function fixture(...held: string[]) {
     await Promise.all([driver.dispose(), pool.release()]);
   });
   const take = (signal?: AbortSignal) => pool.acquire(account, cwd, 'delegate', signal);
-  return { driver, start, spec, pool, workers, hold, take };
+  return { ctx, driver, start, spec, pool, workers, hold, take };
 }
+
+it.each(['0.145.0', '0.162.0', '0.162.9', '0.163.0', '0.175.0', '0.180.1', undefined])(
+  'CLI 版本 %s：原生子代理参数与委派侧逐项一致，普通和文本模式都没有重复键', async version => {
+    const f = fixture();
+    const native = codexNativeSubagentArgs(version);
+    const wanted = native.filter(v => v !== '-c');
+    const related = (args: readonly string[]) => args.filter(v => /^(features\.multi_agent_v2|agents)\b/.test(v));
+    const account = { accountId: 'a', home: process.cwd(), env: {} };
+    Object.assign(f.ctx, { cli: { command: 'fake', version } });
+    for (const purpose of ['chat', 'delegate', 'text'] as const) {
+      const { release } = await f.pool.acquire(account, process.cwd(), purpose);
+      const { args } = f.workers.at(-1)!;
+      expect(related(args), purpose).toEqual(wanted);
+      const at = args.indexOf(native[1]);
+      expect(args.slice(at - 1, at - 1 + native.length), purpose).toEqual(native);
+      const keys = args.filter((_, i) => args[i - 1] === '-c').map(v => v.slice(0, v.indexOf('=')));
+      expect(new Set(keys).size, purpose).toBe(keys.length);
+      for (const key of Object.keys(textConfig)) {
+        if (key.startsWith('features.multi_agent_v2')) continue;
+        expect(keys.includes(key), purpose + ' ' + key).toBe(purpose === 'text');
+      }
+      await release();
+    }
+    expect(f.workers.length).toBe(3);
+  });
 
 it('B 已开线程，首租户 A 在 thread/start 中取消不能停止 B 的进程', async () => {
   const f = fixture('thread/start');
