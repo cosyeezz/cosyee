@@ -1159,7 +1159,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
 
   it('冷会话从原生绑定找项目目录；没有任何记录时用数据目录', () => {
     const { manager } = makeHarness();
-    Object.assign(manager, { dual: { cwdOf: (id: string) => id === SID ? dir : undefined } });
+    Object.assign(manager, { dual: { record: (id: string) => id === SID ? { cwd: dir } : undefined } });
     const store = manager['decisionStore']!;
     expect(store.notes.prepare(SID).dir).toBe(path.join(dir, '.cosyee', 'notes', SID));
     expect(store.notes.prepare(NEW_SID).dir).toBe(path.join(dir, 'notes', NEW_SID));

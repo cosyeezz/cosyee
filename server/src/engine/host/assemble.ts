@@ -74,14 +74,14 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const database = o.database ?? path.join(cosyeeHome(), 'engine-local-dual.sqlite');
   if (!path.isAbsolute(database)) throw fault('INVALID_ARGUMENT', '需要独立引擎数据库绝对路径');
   mkdirSync(path.dirname(database), { recursive: true, mode: 0o700 });
-  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, ...(o.phase3 ? { phase3: o.phase3 } : {}) });
+  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall, ...(o.phase3 ? { phase3: o.phase3 } : {}) });
   const piHomes = new Map<string, string>();
   const owners = new Map<string, Owner>();
   const pending = new Map<string, Promise<void>>();
   const claims = new Map<string, LocalDualContext>();
   let disposed: Promise<void> | undefined;
   const registry = new RuntimeRegistry({ machine, database, gate: tools.gate, resources: tools.resources,
-    callTool: tools.callTool, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
+    callTool: tools.callTool, toolResult: o.toolResults?.toolResult, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
     sandbox: routing?.sandbox,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },

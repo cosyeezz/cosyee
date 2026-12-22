@@ -1,4 +1,5 @@
 // HTTP 路由：REST + 静态托管。鉴权 / Origin / Host 校验在这里统一做。
+import { parsePatch, type ToolResults } from './toolResults/index.js';
 import { validAction, validHistory, type ObservabilityHost } from './observability/host.js';
 import { proxyPending, waitProxyReady } from './proxy/runtime.js';
 import type { EngineId } from './engine/types.js';
@@ -164,6 +165,8 @@ export interface HttpDeps {
   sessionActivity?: SessionActivityService;
   /** 委派首轮存档的系统提示事件（过程记录）；不传则委派的系统提示接口返回 none */
   browserCards?: import('./browser/cards.js').BrowserCardStore;
+  /** 未启用新引擎时不传，接口回 404，界面不显示 */
+  toolResults?: ToolResults;
   delegatePromptOf?: (sessionId: string, toolUseId: string) => Promise<Record<string, any> | null>;
   manager: Manager;
   /** 当前账号（并行模式下 = 新会话用的账号）的信息 */
@@ -3298,6 +3301,24 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.topology) throw new HttpError(503, '网络拓扑不可用');
       const result = await deps.topology.handle(method, p, method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined);
       return sendJson(res, result.status, result.body);
+    }
+    if (p === '/api/tool-results/settings' || p === '/api/tool-results/stats') {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许界面会话访问大结果设置');
+      }
+      const { toolResults } = deps;
+      if (!toolResults) throw new HttpError(404, '大结果截短未启用');
+      if (p.endsWith('/stats')) {
+        if (method !== 'GET') throw new HttpError(405, '不支持的方法');
+        const days = Number(q.get('days') ?? 30);
+        if (!Number.isInteger(days) || days < 1 || days > 365) throw new HttpError(400, 'days 须为 1 到 365 的整数');
+        return sendJson(res, 200, toolResults.stats(days));
+      }
+      if (method === 'GET') return sendJson(res, 200, toolResults.settings());
+      if (method !== 'PUT') throw new HttpError(405, '不支持的方法');
+      const patch = parsePatch(await readJson(req));
+      if (!patch) throw new HttpError(400, '设置不合法');
+      return sendJson(res, 200, toolResults.setSettings(patch));
     }
     if (p.startsWith('/api/observability/')) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {

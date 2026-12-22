@@ -106,6 +106,7 @@ import { IdleCompactWatch, idleCheckText } from './idleCompact.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced, PLAN_APPROVED_NOTE } from './notices.js';
 import { createDecisionHost, type DecisionHost } from '../engine/host/decisions.js';
+import type { ToolResults } from '../toolResults/index.js';
 import { notesPrompt, renderNotes, type NoteFile } from '../notes/index.js';
 import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
@@ -342,6 +343,8 @@ export interface ManagerOptions {
   decisions?: DecisionStore;
   /** 意图确认卡与计划卡的倒计时设置（创建确认卡时读取） */
   promptCountdown?: () => PromptCountdownSettings;
+  /** 截短的工具结果全文，永久删除会话时一并删 */
+  toolResults?: Pick<ToolResults, 'deleteSession'>;
   /** 选中翻译的译文存储（永久删除会话时删 sidecar）；不传时若 dots.stateDir 可用则自动创建 */
   translations?: Pick<TranslationStore, 'delete'>;
   /** 宿主辅助模型自动标题（未传时默认不启用） */
@@ -983,6 +986,7 @@ export class Manager {
   /** 主会话纪要持久化存储 */
   private readonly decisionStore?: DecisionStore;
   private readonly decisions?: DecisionHost;
+  private readonly toolResults?: Pick<ToolResults, 'deleteSession'>;
   private readonly promptCountdown?: () => PromptCountdownSettings;
   private readonly translationStore?: Pick<TranslationStore, 'delete'>;
   /** 排空重启开关：打开后新收到的用户消息存为 held(restart) 落盘，不写 stdin */
@@ -1187,7 +1191,7 @@ export class Manager {
     this.queueStore = opts.queues ?? (opts.dots?.stateDir ? new QueueStore(opts.dots.stateDir) : undefined);
     this.promptStore = opts.prompts ?? (opts.dots?.stateDir ? new PromptStore(opts.dots.stateDir) : undefined);
     this.decisionStore = opts.decisions ?? (opts.dots?.stateDir ? new DecisionStore(opts.dots.stateDir, {
-      cwdOf: id => this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual?.cwdOf(id)
+      cwdOf: id => this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual?.record(id)?.cwd
         ?? this.dots.getInflight?.(id)?.cwd ?? this.stops?.get(id)?.cwd,
     }) : undefined);
     if (this.decisionStore) this.decisions = createDecisionHost({
@@ -1195,6 +1199,7 @@ export class Manager {
       onChange: (sessionId, items, archived) => this.emit(sessionId, { t: 'decisions', sessionId, items, archived }),
     });
     this.promptCountdown = opts.promptCountdown;
+    this.toolResults = opts.toolResults;
     if (opts.priceTable) this.priceTable = opts.priceTable;
     this.ledgerWindows = opts.ledgerWindows;
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
@@ -7430,6 +7435,7 @@ export class Manager {
     if (handoff) this.endHandoff(id, handoff);
     this.drafts.delete(id);
     if (!opts?.ghost) this.decisionStore?.delete(id);
+    this.toolResults?.deleteSession(id);
     this.cwdOf.delete(id);
     this.clearSessionAccountCache(id);
     this.pendingInitNotes.delete(id);

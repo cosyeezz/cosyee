@@ -83,7 +83,7 @@ export class DualApplication {
   get queue() { return this.queues ??= new ApplicationQueue(this.local.store); }
 
   /** 只查已打开的库，不为此启动引擎服务 */
-  cwdOf(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id)?.cwd; }
+  record(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id); }
 
   hasOwner(id: string) { return this.owners.has(id) || this.retiring.has(id); }
 

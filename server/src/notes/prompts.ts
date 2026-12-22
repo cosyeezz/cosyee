@@ -23,8 +23,7 @@ export const PRECOMPACT_PROMPT =
 
 /** 压缩后带回的纪要段：原文照放，空纪要返回空串 */
 export function renderNotes(raw: string): string {
-  const body = raw.trim();
-  return body ? `【纪要】\n${body}` : '';
+  return raw.trim() ? `【纪要】\n${raw}` : '';
 }
 
 /** 按非空白字符计字数 */

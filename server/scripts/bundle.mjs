@@ -39,6 +39,7 @@ await build({
     server: path.join(serverRoot, 'src/index.ts'),
     'storage-worker': path.join(serverRoot, 'src/storage/v1/worker.ts'),
     'observability-worker': path.join(serverRoot, 'src/observability/worker.ts'),
+    'tool-results-worker': path.join(serverRoot, 'src/toolResults/search.worker.ts'),
   },
   outdir: out,
   outExtension: { '.js': '.mjs' },

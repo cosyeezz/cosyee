@@ -366,6 +366,7 @@ it('目录覆盖：新层工具目录里的每个 cosyee 工具名都有处理�
           resolver: { skillContent: async () => null },
           requestFor: () => ({ type: 'pi', accountId: 'a1', cwd: '/tmp', kind: 'chat', unattended: false, ephemeral: false }),
         },
+        recall: async () => ({ content: [] }),
       })),
       ...decisions.handlers,
     };

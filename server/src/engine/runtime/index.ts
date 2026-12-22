@@ -23,6 +23,7 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
   resources: ResourceResolver;
   gate?: AccountGate;
   callTool?: HostServices['callTool'];
+  toolResult?: HostServices['toolResult'];
   api?: HostServices['api'];
   /**
    * 每个会话事件在持久化之后同步调用一次，按会话内事件顺序；监听器异常被隔离，
@@ -118,6 +119,11 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
         supported(s.tools.has(call.name) && this.options.callTool);
         return this.options.callTool(call, o);
       }, o?.signal),
+      toolResult: async (output, o) => {
+        const { toolResult } = this.options;
+        if (!toolResult) return null;
+        return run(() => { check(output.sessionId); return toolResult(output, o); }, o?.signal);
+      },
       api: (id) => run(() => {
         check(id);
         supported(this.options.api);

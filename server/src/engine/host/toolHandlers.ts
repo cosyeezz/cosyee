@@ -28,6 +28,8 @@ export interface HostToolHandlerDeps {
   confirmIntentFor?(sessionId: string): ConfirmIntentCards | undefined;
   /** 注入时才注册 Skill，供非 Claude 驱动经宿主读取技能正文。 */
   skill?: SkillHandlerDeps;
+  /** 注入时才注册 tool_result_search。 */
+  recall?: ToolHandler;
 }
 
 const DELEGATE_TOOLS = ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents'] as const;
@@ -92,6 +94,7 @@ export function createHostToolHandlers(deps: HostToolHandlerDeps): Record<string
     return text('cancelled：本轮已中断。');
   };
 
+  if (deps.recall) handlers.tool_result_search = deps.recall;
   if (deps.skill) handlers.Skill = createSkillHandler(deps.skill);
 
   return handlers;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { post, useHistory, usePoll, type Incident, type Persistence } from './history';
 import { HistoryView, Saving } from './HistoryView';
+import { ToolResultsBlock } from './ToolResultsBlock';
 import { Button } from '../kit/Button';
 import './HealthPanel.css';
 
@@ -114,6 +115,7 @@ export default function HealthPanel() {
     {failed ? <p role="alert">健康数据加载失败，5 秒后重试。</p> : data ? <Metrics data={data} /> : <p role="status">正在加载健康数据…</p>}
     <HistoryView history={history} names={names} />
     {saving && <Saving value={saving} />}
+    <ToolResultsBlock />
     <h3>最近告警</h3>
     {actionFailed && <p role="alert">操作失败，请重试。</p>}
     {listFailed && <p role="alert">告警加载失败，5 秒后重试。</p>}

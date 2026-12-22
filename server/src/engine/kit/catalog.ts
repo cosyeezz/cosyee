@@ -31,6 +31,7 @@ const HOST_BRIDGE_META: Record<string, StaticToolMeta> = {
   mcp__cosyee__record_decision: { description: '记录关键设计决策与里程碑到会话纪要', source: 'mcp:cosyee' },
   mcp__cosyee__confirm_intent: { description: '执行高影响操作前弹出意图确认卡片', source: 'mcp:cosyee' },
   mcp__cosyee__session_send: { description: '向同机或跨机的其他会话发送协作消息', source: 'mcp:cosyee' },
+  mcp__cosyee__tool_result_search: { description: '在被截短的工具结果里查找', source: 'mcp:cosyee' },
   mcp__cosyee__vault_save: { description: '将敏感凭据或私密信息加密存入隐私库', source: 'mcp:cosyee' },
   mcp__cosyee__vault_search: { description: '按关键词检索隐私库中的条目摘要', source: 'mcp:cosyee' },
   mcp__cosyee__vault_get: { description: '读取隐私库条目的非敏感元数据详情', source: 'mcp:cosyee' },
@@ -161,6 +162,7 @@ export function hostBridgeTools(engine: EngineId, opts: HostBridgeCatalogOptions
     'mcp__cosyee__delegate_agents',
     'mcp__cosyee__request_compaction',
     'mcp__cosyee__record_decision',
+    'mcp__cosyee__tool_result_search',
   );
   if (opts.intentEnabled !== false) out.push('mcp__cosyee__confirm_intent');
   if (opts.sessionSendEnabled !== false) out.push('mcp__cosyee__session_send');

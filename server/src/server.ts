@@ -114,6 +114,7 @@ import { CapabilityService } from './capabilities/service.js';
 import { KeywordRoutes } from './capabilities/generator.js';
 import { KiroService } from './kiro/index.js';
 import { createLedger, type LedgerService } from './ledger/service.js';
+import { ToolResults } from './toolResults/index.js';
 import { scheduler } from './scheduler/index.js';
 import { MemorySchedulerPersist } from './scheduler/engine.js';
 import { SqliteSchedulerPersist } from './scheduler/db.js';
@@ -1234,9 +1235,18 @@ async function assembleServer(
     ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
     : undefined;
   // 未配置执行环境时不创建新引擎宿主：Claude、Codex、Pi 都走原执行器。
-  const dual = placement ? new DualApplication(() => {
+  // 只有新引擎会话会截短大结果。旧执行器不接。
+  const toolResults = placement ? new ToolResults({
+    dataHome: opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), scheduler,
+    describe: id => {
+      const row = dual?.record(id);
+      return row && { engine: row.account.type, model: row.model };
+    },
+    parentOf: id => dual?.record(id)?.parent?.sessionId,
+  }) : undefined;
+  const dual: DualApplication | undefined = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
-    return { accounts, codexAccounts, phase3: opts.phase3, routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+    return { accounts, codexAccounts, phase3: opts.phase3, toolResults, routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
       codexGuest: placement?.codexGuest, database: path.join(sessionHome, 'engine-v2.sqlite') };
@@ -1398,6 +1408,7 @@ async function assembleServer(
     store,
     pins,
     stops,
+    toolResults,
     delegateRecord,
     delegateBackends,
     delegateTitleOf: (id) => sessions.cachedTitle(id),
@@ -2679,6 +2690,7 @@ async function assembleServer(
     scheduler: scheduleService,
     sessionActivity,
     browserCards: manager.browserCards,
+    toolResults,
     delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
@@ -3093,6 +3105,7 @@ async function assembleServer(
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }
+      toolResults?.close();
       try { await vmBrowser?.close(); }
       catch (error) { engineFailures.push(error); }
       capabilities.close();

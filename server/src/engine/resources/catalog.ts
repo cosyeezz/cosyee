@@ -5,6 +5,7 @@ import {
 } from '@cosyee/shared';
 import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
+import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
 import { toolAllowed, toolCategory } from './tools.js';
 
 const string = { type: 'string', minLength: 1 };
@@ -42,6 +43,7 @@ const schemas: Record<string, Record<string, unknown>> = {
   request_compaction: schema({ focus: string }, ['focus']),
   record_decision: schema({ text: string, all: { type: 'string' } }),
   confirm_intent: schema({ understanding: string }, ['understanding']),
+  tool_result_search: SEARCH_TOOL_SPEC.inputSchema,
   session_send: schema({ session_id: string, machine: string, cwd: string, message: string, mode }, ['message']),
 };
 

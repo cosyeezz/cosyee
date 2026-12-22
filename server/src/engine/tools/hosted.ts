@@ -18,7 +18,7 @@ const permissions = new Map<string, EngineToolPermission>([
   ['request_compaction', 'control'], ['confirm_intent', 'control'], ['record_decision', 'control'],
   ['EnterPlanMode', 'control'], ['ExitPlanMode', 'control'], ['AskUserQuestion', 'control'],
   ['session_send', 'write'], ['vault_save', 'write'], ['vault_get', 'read'], ['vault_search', 'read'],
-  ['vault_request_secret', 'control'],
+  ['vault_request_secret', 'control'], ['tool_result_search', 'read'],
 ]);
 const mainOnly = new Set(['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult', 'CapabilitySearch', 'confirm_intent', 'record_decision', 'request_compaction']);
 

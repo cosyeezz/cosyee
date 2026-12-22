@@ -5,6 +5,7 @@ import { listAgents } from '../../delegate/agents.js';
 import { CONFIRM_INTENT_TOOL, DELEGATE_TOOLS, delegateTool, NATIVE_SUBAGENT_TOOLS,
   RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from '../../delegate/mcp.js';
 import { notesPrompt, RECORD_NOTE_TOOL } from '../../notes/index.js';
+import { SEARCH_TOOL_SPEC } from '../../toolResults/index.js';
 import { guidanceTemplate } from '../../delegate/texts.js';
 import { readGlobalInjection } from '../../hello/global.js';
 import { baseClaudeHome } from '../../paths.js';
@@ -44,7 +45,7 @@ function skillModes(value: unknown): Record<string, SkillMode> {
   return Object.fromEntries(entries);
 }
 
-export function definitions(c: AppToolContext, r: ResourceRequest): CosyeeToolSpec[] {
+export function definitions(c: AppToolContext, r: ResourceRequest, recall = false): CosyeeToolSpec[] {
   const { init } = c;
   if (r.ephemeral || r.kind !== 'chat') return [];
   const defs = [
@@ -53,6 +54,7 @@ export function definitions(c: AppToolContext, r: ResourceRequest): CosyeeToolSp
     ...(init.sessionSend ? [SESSION_SEND_TOOL] : []),
     ...(init.decisions ? [RECORD_NOTE_TOOL] : init.decisionStore ? [RECORD_DECISION_TOOL] : []),
     ...(c.requestCompaction || init.compression || init.advisor ? [REQUEST_COMPACTION_TOOL] : []),
+    ...(recall ? [SEARCH_TOOL_SPEC] : []),
     ...(c.intent ? [CONFIRM_INTENT_TOOL] : []),
     ...(init.vaultDeps ? vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false }).map(t => t.def) : []),
   ];
@@ -63,7 +65,7 @@ export function definitions(c: AppToolContext, r: ResourceRequest): CosyeeToolSp
     category: toolCategory(d.name) }))];
 }
 
-export function appResources(c: AppToolContext, r: ResourceRequest): LocalResources {
+export function appResources(c: AppToolContext, r: ResourceRequest, recall = false): LocalResources {
   const { init, engine } = c;
   if (r.accountId !== c.accountId || r.type !== engine || r.cwd !== init.cwd || r.kind !== 'chat') {
     throw fault('SESSION_CLOSED', '会话资源归属不符');
@@ -81,7 +83,7 @@ export function appResources(c: AppToolContext, r: ResourceRequest): LocalResour
     ...(engine === 'claude' ? NATIVE_SUBAGENT_TOOLS : ['spawn_agent', 'send_input', 'resume_agent', 'wait_agent', 'close_agent'])])];
   const tools: ToolPolicy = { ...policy, disable, only: r.ephemeral ? [] : policy?.only?.map(canonicalCosyeeToolName),
     unattended: r.unattended || policy?.unattended };
-  const defs = definitions(c, r);
+  const defs = definitions(c, r, recall);
   const pluginDir = init.pluginDir?.();
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
     defs.some(t => t.name === name && toolAllowed(tools, name, t.category));

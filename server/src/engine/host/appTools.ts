@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type SessionConfig } from '@cosyee/shared';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import type { RunnerInit } from '../../claude/runner.js';
+import type { ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
 import { resolveSecretRequest, vaultTools } from '../../vault/mcp.js';
 import { fault, type AccountGate, type CosyeeToolCall, type CosyeeToolResult, type HostServices,
@@ -44,6 +45,8 @@ export interface AppToolOptions {
   } | undefined;
   gate?: AccountGate;
   activity?(sessionId: string, event: EngineToolActivity): void;
+  /** 回查被截短的工具结果 */
+  recall?: ToolResults['recall'];
 }
 
 function text(value: string, isError = false): CosyeeToolResult {
@@ -187,7 +190,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       return { configDir: null, definitions: [], policy: r.policy ?? {}, prompt: () => '' };
     }
     const entry = owner(r.sessionId);
-    const local = appResources(entry.context, r);
+    const local = appResources(entry.context, r, !!options.recall);
     const defs = staged.get(r);
     const caps = entry.context.init.capabilities;
     if (entry.agents && caps && caps === entry.capability && r.kind === 'chat' && !r.ephemeral && !r.unattended &&
@@ -344,6 +347,9 @@ export function createAppTools(options: AppToolOptions = {}) {
       case 'confirm_intent':
         if (c.intent && typeof args.understanding === 'string' && args.understanding.trim()) op?.waiting();
         return intent(c, call, signal, op);
+      case 'tool_result_search':
+        if (!options.recall) break;
+        return options.recall(call, { signal });
       case 'record_decision':
         return init.decisions?.record_decision(call) ?? decision(init, args);
       case 'request_compaction': {

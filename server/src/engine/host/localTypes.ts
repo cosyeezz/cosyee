@@ -2,6 +2,7 @@ import type { EngineModel } from '@cosyee/shared';
 import type { Accounts } from '../../accounts/index.js';
 import type { CodexAccounts } from '../../accounts/codex.js';
 import type { RunnerInit } from '../../claude/runner.js';
+import type { ToolResults } from '../../toolResults/index.js';
 import type { AccountGate, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { Store } from '../runtime/store.js';
@@ -23,6 +24,8 @@ export interface LocalDualOptions {
   codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;
   watchCodexAccounts?(cb: () => void): () => void;
   phase3?: AppToolOptions['phase3'];
+  /** 不传时不截短，也不登记回查工具 */
+  toolResults?: Pick<ToolResults, 'toolResult' | 'recall'>;
   createAppTools: typeof createAppTools;
   database?: string;
   gate?: AccountGate;

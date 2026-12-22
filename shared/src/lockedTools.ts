@@ -16,6 +16,7 @@ const COSYEE_BRIDGE_BARE_TOOLS = new Set([
   'confirm_intent',
   'record_decision',
   'session_send',
+  'tool_result_search',
   'vault_save',
   'vault_search',
   'vault_get',

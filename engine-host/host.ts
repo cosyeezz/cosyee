@@ -153,6 +153,7 @@ async function start(link: Link, spec: Launch, createDriver: Factory) {
       fetch: globalThis.fetch,
       host: {
         callTool: (call, o) => link.call('host.callTool', call, { signal: o?.signal }),
+        toolResult: (output, o) => link.call('host.toolResult', output, { signal: o?.signal }),
         api: sessionId => link.call('host.api', { sessionId }),
         call: (op, payload, o) => link.call('host.call', { op, payload, sessionId: o?.sessionId }, { signal: o?.signal }),
       },

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRef } from '@cosyee/shared';
 import {
-  EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver,
+  EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHost,
 } from '../contract.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
@@ -24,6 +24,8 @@ export interface SandboxOptions {
 export function exposeHost(link: Link, host: HostServices) {
   const off = [
     link.handle('host.callTool', (p, ctx) => host.callTool(p as Parameters<HostServices['callTool']>[0], ctx)),
+    link.handle('host.toolResult', async (p, { signal }) =>
+      await host.toolResult?.(p as EngineToolOutput, { signal }) ?? null),
     link.handle('host.api', (p) => host.api((p as { sessionId: string }).sessionId)),
     link.handle('host.call', (p, { signal }) => {
       const { op, payload, sessionId } = p as { op: string; payload: unknown; sessionId?: string };

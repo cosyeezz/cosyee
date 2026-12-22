@@ -35,9 +35,18 @@ export type LoadNoteDetail = (id: string) => Promise<string | null>;
 
 /** 拆出行尾的 #<编号>（可以有多个） */
 export function splitDetailIds(text: string): { body: string; ids: string[] } {
-  const match = /(?:^|\s)((?:#\d{1,9}[\s、，,]*)+)$/.exec(text);
-  if (!match) return { body: text, ids: [] };
-  return { body: text.slice(0, match.index).trimEnd(), ids: [...new Set(match[1]!.match(/\d+/g))] };
+  // 从行尾往前逐个认，行再长也只扫一遍；编号前必须是空白或行首
+  let start = -1;
+  for (let at = text.length; at > 0;) {
+    while (at > 0 && /[\s、，,]/.test(text[at - 1]!)) at--;
+    const end = at;
+    while (at > 0 && end - at < 9 && /\d/.test(text[at - 1]!)) at--;
+    if (at === end || text[at - 1] !== '#') break;
+    at--;
+    if (at === 0 || /\s/.test(text[at - 1]!)) start = at;
+  }
+  if (start < 0) return { body: text, ids: [] };
+  return { body: text.slice(0, start).trimEnd(), ids: [...new Set(text.slice(start).match(/\d+/g))] };
 }
 
 /** 一条编号详情：点开时读取，每次重新点开都取最新内容 */
