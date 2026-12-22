@@ -157,6 +157,7 @@ export interface PersistedState {
   mail?: MailSettings;
   vault?: VaultSettings;
   /** 委派各后端禁用名单的覆盖（默认在代码里；最终 = 默认 ∪ extraDenied − allowed） */
+  features?: Partial<Record<import('@cosyee/shared').FeatureId, boolean>>;
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
   delegateProbe?: Partial<Record<DelegateBackendId, DelegateProbeRecord>>;
@@ -1193,6 +1194,12 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   s.auxiliary = sanitizeAuxiliaryConfig(o.auxiliary) ?? copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG);
   s.vault = sanitizeVaultSettings(o.vault);
   s.mail = sanitizeMailSettings(o.mail, DEFAULT_MAIL_SETTINGS);
+  if (isPlainObj(o.features)) {
+    s.features = {};
+    for (const key of ['engineV2', 'usageV2', 'observability'] as const) {
+      if (typeof o.features[key] === 'boolean') s.features[key] = o.features[key];
+    }
+  }
   s.delegateTuning = sanitizeDelegateTuning(o.delegateTuning);
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   s.collab = sanitizeCollabSettings(o.collab);

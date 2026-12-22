@@ -43,4 +43,10 @@ export * from './engine/tooling.ts';
 export * from './engine/capabilities.ts';
 export * from './engine/topology.ts';
 export * from './engine/api.ts';
+
+export type FeatureId = 'engineV2' | 'usageV2' | 'observability';
+export interface FeatureSettings {
+  features: Record<FeatureId, { saved: boolean; active: boolean; locked: boolean }>;
+}
+export interface FeatureUpdate { id: FeatureId; enabled: boolean }
 export * from './engine/state.ts';

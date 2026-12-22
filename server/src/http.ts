@@ -149,6 +149,7 @@ function kiroLoginCall<T>(operation: () => T, fixedError?: string): T {
 }
 
 export interface HttpDeps {
+  features?: ReturnType<typeof import('./features.js').featureApi>;
   engineApi?: Parameters<typeof import('./engine/consumers/routes.js').engineRoute>[0];
   observability?: ObservabilityHost;
   scheduler?: ScheduleService;
@@ -3261,6 +3262,14 @@ export function createHandler(deps: HttpDeps) {
     const q = url.searchParams;
     let m: RegExpExecArray | null;
 
+    if (p === '/api/features') {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '功能开关仅限界面会话');
+      }
+      if (!deps.features) throw new HttpError(404, '未找到');
+      if (method !== 'GET' && method !== 'PUT') throw new HttpError(405, '请求方法不支持');
+      return sendJson(res, 200, await deps.features(method === 'PUT' ? await readJson(req, 4096, true) : undefined));
+    }
     if ((p === '/api/engines' && q.get('v') === '2') || p.startsWith('/api/engines/') || p.startsWith('/api/engine/sessions/')) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '引擎管理仅限界面会话');

@@ -5,6 +5,7 @@ import { piPlacement } from './engine/host/piPlacement.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DualApplication } from './engine/host/application.js';
+import { bootFeatures, featureApi } from './features.js';
 import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
@@ -322,25 +323,37 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
   const setting = process.env.COSYEE_ENGINE_V2;
   if (setting !== undefined && opts.enginePlacement) throw new Error('不能同时配置两套引擎执行环境');
+  return startConfigured(opts, bindHost, setting, false);
+}
+
+async function startConfigured(opts: StartOptions, bindHost: string, setting: string | undefined, fallback: boolean): Promise<RunningServer> {
   let owned: import('./engine/host/processPlacement.js').ProcessPlacement | undefined;
   const store = new StateStore(opts.stateFile);
+  const features = bootFeatures(store, opts);
+  if (fallback) features.engineV2.active = false;
+  const savedDirect = features.engineV2.active && !features.engineV2.locked;
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
   try {
-    if (setting !== undefined) {
+    if (setting !== undefined || savedDirect) {
       const { openProcessPlacement } = await import('./engine/host/processPlacement.js');
-      owned = await openProcessPlacement(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), setting);
+      owned = await openProcessPlacement(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), setting ?? 'direct');
     }
     await store.load();
-    return await assembleServer(opts, bindHost, store, cleanup => { rollback = cleanup; }, owned);
+    return await assembleServer(opts, bindHost, store, features, cleanup => { rollback = cleanup; }, owned);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
     await owned?.close();
+    if (savedDirect) {
+      console.warn('[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试');
+      return startConfigured(opts, bindHost, undefined, true);
+    }
     throw error;
   }
 }
 
 async function assembleServer(
   opts: StartOptions, bindHost: string, store: StateStore,
+  features: ReturnType<typeof bootFeatures>,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
   owned?: import('./engine/host/processPlacement.js').ProcessPlacement,
 ): Promise<RunningServer> {
@@ -2294,7 +2307,7 @@ async function assembleServer(
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
   let ledger: LedgerService | null = null;
-  const usageEnabled = opts.usageV2 ?? /^(1|true|on)$/i.test(process.env.COSYEE_USAGE_V2?.trim() ?? '');
+  const usageEnabled = features.usageV2.active;
   let usageHost: import('./usageService/host.js').UsageHost | undefined;
   if (usageEnabled) {
     try {
@@ -2310,7 +2323,7 @@ async function assembleServer(
           try { ledger.close(); } catch { /* 保留原启动错误 */ }
         }
       };
-    } catch (error) { console.warn('[usage-v2] 初始化失败，已停用镜像', error); }
+    } catch (error) { features.usageV2.active = false; console.warn('[usage-v2] 初始化失败，已停用镜像', error); }
   }
   try {
     const created = createLedger({
@@ -2596,6 +2609,7 @@ async function assembleServer(
   });
   let observability: ObservabilityHost | undefined;
   const handler = createHandler({
+    features: featureApi(store, features),
     engineApi: dual ? {
       get registry() { return dual.local.registry; },
       ownsChat(id, machine) {
@@ -2917,9 +2931,9 @@ async function assembleServer(
     intervalMs: heartbeatMs, note: '未收编：协议心跳，强实时' });
 
   onStartupFailure(stop);
-  if (opts.observability ?? ['1', 'true', 'on'].includes(process.env.COSYEE_OBSERVABILITY?.trim().toLowerCase() ?? '')) {
+  if (features.observability.active) {
     try { observability = await openObservability(); }
-    catch { console.warn('[observability] 本地观测初始化失败'); }
+    catch { features.observability.active = false; console.warn('[observability] 本地观测初始化失败'); }
   }
   if (placement && dual) {
     const direct = owned && !owned.routing.sandbox && !owned.codexGuest;
