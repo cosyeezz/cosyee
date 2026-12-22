@@ -68,6 +68,8 @@ paths:
 
 ## 踩坑
 
+- legacyHistory 提供旧历史读取，windowsCli 和 windowsCommand 校验 Windows 直连命令。usageLedger 仅供隔离接线，开轮回滚不发布 turn.start，缺轮的用量不入账。启用前需确定唯一计量方。
+
 - ManagerOptions.capabilities 是显式注入的本地 Pi 能力服务，需要可信账号代次和登录状态。只允许当前绑定项目、账号与进程访问，切换时只接收已绑定的新目标。旧进程退出只关闭旧能力会话。此处没有启用生产入口或 V2 主会话。
 
 - Trash.purge 支持宿主在整组路径核验后统一检查会话归属。等待期间有任务启动时拒绝清理，结束时释放组保护。正式装配仍需提供 preparePurge，未注入时保留旧入口行为。
