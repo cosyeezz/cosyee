@@ -9,7 +9,7 @@ import {
   type PendingPrompt,
   type PromptCountdownSettings,
 } from '@cosyee/shared';
-import { DecisionStore, MAX_DECISIONS_PER_SESSION, parseDecisionsMarkdown, renderDecisions } from './claude/decisionStore.js';
+import { DecisionStore, parseDecisionsMarkdown, renderDecisions } from './claude/decisionStore.js';
 import { Runner } from './claude/runner.js';
 import {
   CONFIRM_INTENT_TOOL,
@@ -132,7 +132,7 @@ afterEach(() => {
 });
 
 describe('DecisionStore 与 renderDecisions', () => {
-  it('追加、换行折空格、整份替换与原子落盘；旧非空时拒绝清空', () => {
+  it('追加、换行折空格、整份替换与原子落盘，允许清空', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
@@ -187,123 +187,39 @@ describe('DecisionStore 与 renderDecisions', () => {
         { text: '跳过旧方案', at: 300 },
       ]);
 
-      // 新列表为空且旧列表非空：防误删拒绝，原纪要不变、不新增归档
-      const archiveBefore = store.archiveVersions(SID);
-      const clr = store.replaceAll(SID, '   \n  ', 400);
-      expect(clr.ok).toBe(false);
-      if (!clr.ok) expect(clr.error).toContain('整理后为空（原 2 条），删得过多，未替换');
-      expect(store.list(SID).map((x) => x.text)).toEqual(['最终采用方案 B', '跳过旧方案']);
-      expect(fs.existsSync(store.filePath(SID))).toBe(true);
-      expect(store.archiveVersions(SID)).toEqual(archiveBefore);
+      // 允许清空
+      expect(store.replaceAll(SID, '   \n  ', 400)).toEqual({ ok: true, count: 0, items: [] });
+      expect(store.list(SID)).toEqual([]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('整理前自动归档旧版本：标题/条目可解析、内容未变与追加不归档、删除会话清理归档', () => {
+  it('旧归档只读可看，整理不再产生新归档；永久删除时一并清理', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
       const archiveFile = store.archivePath(SID);
-      expect(archiveFile).toBe(path.resolve(dir, 'decisions', `${SID}.archive.md`));
       expect(store.archiveVersions(SID)).toEqual([]);
-      expect(store.archivedCount(SID)).toBe(0);
-
-      expect(store.append(SID, '- 甲\n- 乙\n- 丙', 1000).ok).toBe(true);
-      const rep1 = store.replaceAll(SID, '- 甲\n- 丁', 2000);
-      expect(rep1.ok).toBe(true);
-      if (!rep1.ok) return;
-      expect(fs.readFileSync(archiveFile, 'utf8')).toBe(
-        '## 第 1 版 · 1970-01-01T00:00:02.000Z · 3 → 2\n- 甲\n- 乙\n- 丙\n',
-      );
+      fs.mkdirSync(path.dirname(archiveFile), { recursive: true });
+      const old = '## 第 1 版 · 1970-01-01T00:00:02.000Z · 3 → 2\n- 甲\n- 乙\n- 丙\n';
+      fs.writeFileSync(archiveFile, old);
+      store.append(SID, '- 甲\n- 丁', 1000);
       expect(store.archiveVersions(SID)).toEqual([
         { version: 1, at: '1970-01-01T00:00:02.000Z', from: 3, to: 2, items: ['甲', '乙', '丙'] },
       ]);
       expect(store.archivedCount(SID)).toBe(2);
-      const items1 = store.list(SID);
-      expect(renderDecisions(items1, archiveFile)).toContain(
+      expect(renderDecisions(store.list(SID), archiveFile)).toContain(
         `整理前的完整纪要已归档在 ${archiveFile}，确认缺信息时可读取。`,
       );
-      expect(renderDecisions(items1)).not.toContain('整理前的完整纪要已归档');
+      expect(renderDecisions(store.list(SID))).not.toContain('整理前的完整纪要已归档');
 
-      // 内容未变：即使时间不同也不归档
-      expect(store.replaceAll(SID, '- 甲\n- 丁', 3000).ok).toBe(true);
-      expect(store.archiveVersions(SID)).toHaveLength(1);
-
-      // append 不归档
-      expect(store.append(SID, '戊', 3500).ok).toBe(true);
-      expect(store.archiveVersions(SID)).toHaveLength(1);
-      expect(store.archivedCount(SID)).toBe(2);
-
-      // 第二次变化：追加第 2 版，历版被移出条目的并集去重计数
-      expect(store.replaceAll(SID, '- 甲\n- 己', 4000).ok).toBe(true);
-      const versions = store.archiveVersions(SID);
-      expect(versions).toHaveLength(2);
-      expect(versions[1]).toEqual({
-        version: 2,
-        at: '1970-01-01T00:00:04.000Z',
-        from: 3,
-        to: 2,
-        items: ['甲', '丁', '戊'],
-      });
-      expect(store.archivedCount(SID)).toBe(4);
-      const raw = fs.readFileSync(archiveFile, 'utf8');
-      expect(raw).toContain('- 乙\n- 丙\n\n## 第 2 版 · 1970-01-01T00:00:04.000Z · 3 → 2');
+      expect(store.replaceAll(SID, '- 己', 4000).ok).toBe(true);
+      expect(fs.readFileSync(archiveFile, 'utf8')).toBe(old);
 
       store.delete(SID);
       expect(fs.existsSync(archiveFile)).toBe(false);
-      expect(store.archiveVersions(SID)).toEqual([]);
       expect(store.archivedCount(SID)).toBe(0);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('防误删阈值：旧不少于 8 条时删超 3/4 拒绝；未超限或旧少于 8 条允许（含空列表边界）', () => {
-    const dir = makeTempDir();
-    try {
-      const store = new DecisionStore(dir);
-      // 旧为空时允许空列表（无变更）
-      expect(store.replaceAll(SID, '', 10).ok).toBe(true);
-      expect(store.archiveVersions(SID)).toEqual([]);
-
-      // 8 -> 1 拒绝，原纪要不变且不产生归档
-      const eight = Array.from({ length: 8 }, (_, i) => `- 条目 ${i + 1}`).join('\n');
-      expect(store.append(SID, eight, 100).ok).toBe(true);
-      const rej = store.replaceAll(SID, '- 只剩一条', 200);
-      expect(rej.ok).toBe(false);
-      if (!rej.ok) expect(rej.error).toContain('整理后只剩 1 条（原 8 条），删得过多，未替换');
-      expect(store.list(SID)).toHaveLength(8);
-      expect(fs.existsSync(store.archivePath(SID))).toBe(false);
-      expect(store.archivedCount(SID)).toBe(0);
-
-      // 8 -> 2 恰好保留 1/4：允许
-      expect(store.replaceAll(SID, '- 条目 1\n- 条目 2', 300).ok).toBe(true);
-      expect(store.archiveVersions(SID)).toHaveLength(1);
-      expect(store.archivedCount(SID)).toBe(6);
-
-      // 44 -> 10 拒绝；44 -> 11 恰好 1/4 允许
-      const SID2 = '22222222-2222-4333-8444-555555555555';
-      expect(store.append(SID2, Array.from({ length: 44 }, (_, i) => `- 项 ${i + 1}`).join('\n'), 100).ok).toBe(true);
-      const rej44 = store.replaceAll(SID2, Array.from({ length: 10 }, (_, i) => `- 项 ${i + 1}`).join('\n'), 200);
-      expect(rej44.ok).toBe(false);
-      if (!rej44.ok) expect(rej44.error).toContain('整理后只剩 10 条（原 44 条），删得过多，未替换');
-      expect(store.list(SID2)).toHaveLength(44);
-      expect(fs.existsSync(store.archivePath(SID2))).toBe(false);
-      expect(store.replaceAll(SID2, Array.from({ length: 11 }, (_, i) => `- 项 ${i + 1}`).join('\n'), 300).ok).toBe(true);
-      expect(store.archiveVersions(SID2)).toHaveLength(1);
-      expect(store.archivedCount(SID2)).toBe(33);
-
-      // 少于 8 条时即使大幅删减也允许，但旧非空时仍不允许清空
-      const SID3 = '33333333-2222-4333-8444-555555555555';
-      expect(store.append(SID3, '- a\n- b\n- c\n- d\n- e\n- f\n- g', 100).ok).toBe(true);
-      expect(store.replaceAll(SID3, '- a', 200).ok).toBe(true);
-      expect(store.list(SID3).map((x) => x.text)).toEqual(['a']);
-      expect(store.archiveVersions(SID3)).toHaveLength(1);
-      const clr = store.replaceAll(SID3, '  \n', 300);
-      expect(clr.ok).toBe(false);
-      if (!clr.ok) expect(clr.error).toContain('整理后为空（原 1 条）');
-      expect(store.archiveVersions(SID3)).toHaveLength(1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -338,7 +254,7 @@ describe('DecisionStore 与 renderDecisions', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
-      fs.mkdirSync(store.dir, { recursive: true });
+      fs.mkdirSync(path.dirname(store.filePath(SID)), { recursive: true });
 
       fs.writeFileSync(
         store.filePath(SID),
@@ -358,12 +274,12 @@ describe('DecisionStore 与 renderDecisions', () => {
     }
   });
 
-  it('旧 JSON 只读兼容（过滤被 replaces 指到的、沿用原 at），首次写入后写 md 并删旧 json', () => {
+  it('旧 JSON 只读兼容（过滤被 replaces 指到的、沿用原 at），首次写入后带入新位置，旧 json 不动', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
-      fs.mkdirSync(store.dir, { recursive: true });
       const jsonFile = store.legacyJsonPath(SID);
+      fs.mkdirSync(path.dirname(jsonFile), { recursive: true });
       fs.writeFileSync(
         jsonFile,
         JSON.stringify({
@@ -384,10 +300,10 @@ describe('DecisionStore 与 renderDecisions', () => {
       expect(fs.existsSync(jsonFile)).toBe(true);
       expect(fs.existsSync(store.filePath(SID))).toBe(false);
 
-      // 首次写入：写 md 并删旧 json
+      // 首次写入：旧内容带入新位置，main 版本仍要读的旧文件保留
       const app = store.append(SID, '新增结论 4', 4000);
       expect(app.ok).toBe(true);
-      expect(fs.existsSync(jsonFile)).toBe(false);
+      expect(fs.existsSync(jsonFile)).toBe(true);
       expect(fs.existsSync(store.filePath(SID))).toBe(true);
       expect(store.list(SID).map((x) => x.text)).toEqual([
         '保留结论 2',
@@ -399,30 +315,17 @@ describe('DecisionStore 与 renderDecisions', () => {
     }
   });
 
-  it('每会话上限 200 条与长度校验（整批校验，超限整批不写）', () => {
+  it('条数和单条字数不设上限，空内容仍拒绝', () => {
     const dir = makeTempDir();
     try {
       const store = new DecisionStore(dir);
       expect(store.append(SID, '').ok).toBe(false);
       expect(store.append(SID, '\n  \n').ok).toBe(false);
-      // 整批里有一条超 1000 字：整批不写
-      const badBatch = store.append(SID, `正常第一条\n${'a'.repeat(1001)}`);
-      expect(badBatch.ok).toBe(false);
-      expect(store.list(SID)).toEqual([]);
       expect(fs.existsSync(store.filePath(SID))).toBe(false);
-
-      // 填到 199 条，再一次追加 2 条：总数 201 超上限，整批不写
-      const seed = Array.from({ length: MAX_DECISIONS_PER_SESSION - 1 }, (_, i) => `结论 ${i + 1}`).join('\n');
-      const rSeed = store.append(SID, seed);
-      expect(rSeed.ok).toBe(true);
-      const over = store.append(SID, '第200条\n第201条');
-      expect(over.ok).toBe(false);
-      if (!over.ok) expect(over.error).toBe(`纪要已达上限（${MAX_DECISIONS_PER_SESSION} 条）`);
-      expect(store.list(SID)).toHaveLength(MAX_DECISIONS_PER_SESSION - 1);
-
-      // 只追加 1 条恰好 200 条：成功
-      expect(store.append(SID, '第200条').ok).toBe(true);
-      expect(store.list(SID)).toHaveLength(MAX_DECISIONS_PER_SESSION);
+      const texts = Array.from({ length: 300 }, (_, i) => `结论 ${i + 1} ${'字'.repeat(1500)}`);
+      expect(store.append(SID, texts.join('\n')).ok).toBe(true);
+      expect(store.append(SID, '最后一条').ok).toBe(true);
+      expect(store.list(SID).map((d) => d.text)).toEqual([...texts, '最后一条']);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -578,7 +481,7 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
   });
 
   it('record_decision（text 单条/批量与 all 互斥校验、单次广播）与 onCompactHook 纪要重注入', async () => {
-    const { r, log, writes, decisionStore, stateDir } = makeRunner();
+    const { r, log, writes, stateDir } = makeRunner();
     try {
       // 互斥校验：都不传 / 都传均报错
       callMcpTool(r, 'rd_none', 'record_decision', {});
@@ -624,16 +527,13 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
       expect(ctx).not.toContain('用 SQLite');
       expect(ctx).toContain('- 改用 Markdown 列表，更轻量');
       expect(ctx).toContain('- 保留旧 JSON 只读兼容');
-      expect(ctx).toContain(`整理前的完整纪要已归档在 ${decisionStore.archivePath(SID)}，确认缺信息时可读取。`);
-      expect(decisionStore.archiveVersions(SID)).toHaveLength(1);
-      expect(fs.readFileSync(decisionStore.archivePath(SID), 'utf8')).toContain('用 SQLite，单机免运维');
     } finally {
       r.shutdown();
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
-  it('record_decision(all=…) 防误删拒绝作为工具错误返回，不广播且原纪要不动', async () => {
+  it('record_decision(all=…) 按模型给的内容整份替换，不限制删减', async () => {
     const { r, log, writes, decisionStore, stateDir } = makeRunner();
     try {
       const seed = Array.from({ length: 8 }, (_, i) => `- 规则 ${i + 1}`).join('\n');
@@ -641,12 +541,9 @@ describe('Runner：confirm_intent / record_decision / 计划卡倒计时 / Enter
       callMcpTool(r, 'rd_trim', 'record_decision', { all: '- 只剩一条' });
       await flushMicrotasks();
       const res = mcpResultOf(writes, 'rd_trim');
-      expect(res?.isError).toBe(true);
-      expect(res?.content?.[0]?.text).toContain('删得过多');
-      expect(res?.content?.[0]?.text).toContain('整理后只剩 1 条（原 8 条）');
-      expect(log.decisions).toHaveLength(0);
-      expect(decisionStore.list(SID)).toHaveLength(8);
-      expect(fs.existsSync(decisionStore.archivePath(SID))).toBe(false);
+      expect(res?.content?.[0]?.text).toBe('已整理为 1 条。');
+      expect(log.decisions).toHaveLength(1);
+      expect(decisionStore.list(SID).map((d) => d.text)).toEqual(['只剩一条']);
     } finally {
       r.shutdown();
       fs.rmSync(stateDir, { recursive: true, force: true });

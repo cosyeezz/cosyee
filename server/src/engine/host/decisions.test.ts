@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import { DecisionStore, renderDecisions } from '../../claude/decisionStore.js';
+import { PRECOMPACT_PROMPT } from '../../notes/index.js';
 import { createDecisionHost } from './decisions.js';
 
 const SID = '11111111-2222-4333-8444-555555555555';
@@ -11,6 +12,13 @@ const call = (name: string, args: Record<string, unknown>, overrides: Record<str
   name, args, sessionId: SID, accountId: 'a1', cwd: '/tmp', ...overrides,
 });
 const textOf = (res: { content: { type: string; text?: string }[] }) => res.content[0]?.text ?? '';
+
+/** 旧版本留下的归档，只读保留 */
+const seedArchive = () => {
+  const file = store.archivePath(SID);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '## 第 1 版 · 1970-01-01T00:00:02.000Z · 3 → 2\n- 甲\n- 乙\n- 丙\n');
+};
 
 let dir: string;
 let store: DecisionStore;
@@ -22,22 +30,14 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-it('record_decision 校验互斥与类型、拒绝子代理，追加与整理成功文案及 onChange 参数正确', () => {
+it('record_decision 只追加：校验类型、拒绝子代理，成功只回“已记录，继续”', () => {
   const onChange = vi.fn();
   const host = createDecisionHost({ store, now: () => 1000, onChange });
-
-  expect(host.record_decision(call('record_decision', {}))).toMatchObject({
-    isError: true, content: [{ text: 'text 和 all 必须且只能传一个。' }],
-  });
-  expect(host.record_decision(call('record_decision', { text: 'a', all: 'b' }))).toMatchObject({
-    isError: true, content: [{ text: 'text 和 all 必须且只能传一个。' }],
-  });
-  expect(host.record_decision(call('record_decision', { text: 1 }))).toMatchObject({
-    isError: true, content: [{ text: 'text 必须是字符串' }],
-  });
-  expect(host.record_decision(call('record_decision', { all: 1 }))).toMatchObject({
-    isError: true, content: [{ text: 'all 必须是字符串' }],
-  });
+  for (const args of [{}, { text: 1 }]) {
+    expect(host.record_decision(call('record_decision', args))).toMatchObject({
+      isError: true, content: [{ text: 'text 必须是字符串' }],
+    });
+  }
   expect(host.record_decision(call('record_decision', { text: 'x' }, { subagent: true }))).toMatchObject({
     isError: true,
     content: [{ text: 'record_decision 只能在主会话调用，不能在子代理中调用。' }],
@@ -48,38 +48,46 @@ it('record_decision 校验互斥与类型、拒绝子代理，追加与整理成
   expect(onChange).not.toHaveBeenCalled();
   expect(store.list(SID)).toEqual([]);
 
-  const single = host.record_decision(call('record_decision', { text: '用 SQLite，单机免运维' }));
-  expect(single).toEqual({ content: [{ type: 'text', text: '已记录 1 条。接着写回复，不必提及记录。' }] });
-  expect(store.list(SID).map((x) => x.text)).toEqual(['用 SQLite，单机免运维']);
+  expect(host.record_decision(call('record_decision', { text: '用 SQLite，单机免运维' })))
+    .toEqual({ content: [{ type: 'text', text: '已记录，继续' }] });
   expect(onChange).toHaveBeenLastCalledWith(SID, store.list(SID), 0);
-
-  const batch = host.record_decision(call('record_decision', { text: '- 规则 A\n\n- 规则 B\n- 规则 C' }));
-  expect(textOf(batch)).toBe('已记录 3 条。接着写回复，不必提及记录。');
-  expect(store.list(SID).map((x) => x.text)).toEqual([
-    '用 SQLite，单机免运维', '规则 A', '规则 B', '规则 C',
-  ]);
+  expect(textOf(host.record_decision(call('record_decision', { text: '- 规则 A\n\n- 规则 B' })))).toBe('已记录，继续');
+  expect(store.list(SID).map((x) => x.text)).toEqual(['用 SQLite，单机免运维', '规则 A', '规则 B']);
   expect(onChange).toHaveBeenCalledTimes(2);
-
-  const replaced = host.record_decision(call('record_decision', { all: '- 改用 Markdown 列表，更轻量\n- 保留旧 JSON 只读兼容' }));
-  expect(replaced).toEqual({ content: [{ type: 'text', text: '已整理为 2 条。' }] });
-  expect(store.list(SID).map((x) => x.text)).toEqual(['改用 Markdown 列表，更轻量', '保留旧 JSON 只读兼容']);
-  expect(store.archivedCount(SID)).toBe(4);
-  expect(onChange).toHaveBeenLastCalledWith(SID, store.list(SID), 4);
-  expect(onChange).toHaveBeenCalledTimes(3);
 });
 
-it('record_decision(all=…) 防误删拒绝作为工具错误返回且不触发 onChange、原纪要与归档不动', () => {
+it('传 all 时不改纪要，返回要编辑的文件位置', () => {
   const onChange = vi.fn();
   const host = createDecisionHost({ store, onChange });
-  const seed = Array.from({ length: 8 }, (_, i) => `- 规则 ${i + 1}`).join('\n');
-  expect(store.append(SID, seed, 100).ok).toBe(true);
+  store.append(SID, '规则', 100);
   const res = host.record_decision(call('record_decision', { all: '- 只剩一条' }));
   expect(res.isError).toBe(true);
-  expect(textOf(res)).toContain('删得过多');
-  expect(textOf(res)).toContain('整理后只剩 1 条（原 8 条）');
-  expect(store.list(SID)).toHaveLength(8);
-  expect(fs.existsSync(store.archivePath(SID))).toBe(false);
+  expect(textOf(res)).toContain(store.filePath(SID).replaceAll('\\', '/'));
+  expect(store.list(SID).map((x) => x.text)).toEqual(['规则']);
   expect(onChange).not.toHaveBeenCalled();
+});
+
+it('纪要超过 2,000 字时随工具结果提醒整理，每增 500 字再提醒', () => {
+  const host = createDecisionHost({ store });
+  const record = (n: number) => textOf(host.record_decision(call('record_decision', { text: '字'.repeat(n) })));
+  expect(record(1990)).toBe('已记录，继续');
+  expect(record(99)).toBe('已记录，继续\n\n纪要已 2091 字，请整理，然后继续当前任务。');
+  expect(record(400)).toBe('已记录，继续');
+  expect(record(99)).toBe('已记录，继续\n\n纪要已 2592 字，请整理，然后继续当前任务。');
+});
+
+it('notesPrompts 打开后压缩前后都用定稿提示，压缩后带回原文', () => {
+  const host = createDecisionHost({ store, notesPrompts: true });
+  const file = store.notes.prepare(SID).file;
+  const raw = '# 需求\n- 甲\n  - 细节 #3\n\n说明段落';
+  fs.writeFileSync(file, raw);
+  expect(host.compactContext({ sessionId: SID, phase: 'before' })).toBe(PRECOMPACT_PROMPT);
+  host.resetCycle(SID);
+  expect(textOf(host.request_compaction(call('request_compaction', {}))))
+    .toBe(`${PRECOMPACT_PROMPT}\n\n完成后以一行状态结束本轮。`);
+  expect(host.compactContext({ sessionId: SID, phase: 'after' })).toBe(`【纪要】\n${raw}`);
+  host.markCompacted(SID);
+  expect(host.takeReminders('a1', SID)).toEqual([`【纪要】\n${raw}`]);
 });
 
 it('request_compaction 首次返回清单并清洗 focus，再次返回已排期，子代理被拒', () => {
@@ -113,6 +121,7 @@ it('request_compaction 首次返回清单并清洗 focus，再次返回已排期
 it('compactContext before 返回清单并视为已发清单，after 渲染纪要与归档提示，无纪要返回 null', () => {
   const host = createDecisionHost({ store });
   store.append(SID, '- 旧 1\n- 旧 2\n- 旧 3', 1000);
+  seedArchive();
   store.replaceAll(SID, '- 旧 1\n- 新 2', 2000);
   const before = host.compactContext({ sessionId: SID, phase: 'before' });
   expect(before).toBe(`${precompactChecklist(store.list(SID))}\n\n上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`);
@@ -198,8 +207,8 @@ it('returnReminders 归还已取走的提醒，下一次取走后再归还不会
 it('snapshot 返回当前纪要与已归档条数', () => {
   const host = createDecisionHost({ store });
   expect(host.snapshot(SID)).toEqual({ items: [], archived: 0 });
-  store.append(SID, '- 甲\n- 乙\n- 丙', 1000);
-  store.replaceAll(SID, '- 甲\n- 丁', 2000);
+  seedArchive();
+  store.append(SID, '- 甲\n- 丁', 2000);
   expect(host.snapshot(SID)).toEqual({
     items: store.list(SID),
     archived: 2,

@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { Decision, Turn } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { clearDecisions, setDecisions } from '../../core/decisions';
+import { DecisionList, splitDetailIds, type LoadNoteDetail } from './DecisionPanel';
 import { SessionDock } from './SessionDock';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -223,5 +224,47 @@ describe('SessionDock 纪要面板', () => {
     expect(headBtn()?.textContent).toBe('已记录 1 条纪要');
     expect(headBtn()?.getAttribute('aria-expanded')).toBe('false');
     expect(rows()).toHaveLength(0);
+  });
+});
+
+describe('纪要编号详情', () => {
+  it('只识别行尾的编号', () => {
+    expect(splitDetailIds('方案定案 #3')).toEqual({ body: '方案定案', ids: ['3'] });
+    expect(splitDetailIds('两份 #3 #12')).toEqual({ body: '两份', ids: ['3', '12'] });
+    for (const text of ['修复 #3 的问题', '没有编号', 'a#3', '#标签']) {
+      expect(splitDetailIds(text)).toEqual({ body: text, ids: [] });
+    }
+  });
+
+  const renderList = async (items: Decision[], loadDetail?: LoadNoteDetail) => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => { root!.render(<DecisionList items={items} loadDetail={loadDetail} />); });
+  };
+  const refs = () => [...host!.querySelectorAll<HTMLButtonElement>('.cz-decision__ref')];
+
+  it('点编号读取并展开详情，再点收起；没有编号的行没有按钮', async () => {
+    const load = vi.fn(async (id: string) => (id === '3' ? '详情 **全文**' : null));
+    await renderList([d('方案定案 #3 #4'), d('普通一条')], load);
+    expect(refs().map((el) => el.textContent)).toEqual(['#3', '#4']);
+    expect(load).not.toHaveBeenCalled();
+    await act(async () => { refs()[0]!.click(); });
+    expect(host!.querySelector('.cz-decision__note strong')?.textContent).toBe('全文');
+    await act(async () => { refs()[1]!.click(); });
+    expect(host!.querySelector('.cz-decision__note')?.textContent).toBe('没有找到 #4 的详情');
+    await act(async () => { refs()[1]!.click(); });
+    expect(host!.querySelector('.cz-decision__note')).toBeNull();
+  });
+
+  it('读取失败显示原因；没接读取方法时编号按文字显示', async () => {
+    await renderList([d('方案定案 #3')], async () => { throw new Error('断开连接'); });
+    await act(async () => { refs()[0]!.click(); });
+    expect(host!.querySelector('.cz-decision__note')?.textContent).toBe('读取失败：断开连接');
+    act(() => root!.unmount());
+    host!.remove();
+    await renderList([d('方案定案 #3')]);
+    expect(refs()).toHaveLength(0);
+    expect(host!.querySelector('.cz-flow__agent-title')?.textContent).toBe('方案定案 #3');
   });
 });

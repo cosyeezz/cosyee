@@ -229,7 +229,7 @@ describe('precompactChecklist 与 cleanCompactFocus', () => {
     expect(empty).toContain('已结束任务的中间状态');
     expect(empty).toContain('被后来决定取代的旧条目（合并为最新一条）');
     expect(empty).toContain('一条只讲一件事，脱离对话也能看懂');
-    expect(empty).toContain('旧版本会自动归档');
+    expect(empty).not.toContain('归档');
 
     const withItems = precompactChecklist([
       { text: '用 npm 不用 pnpm', at: 1 },

@@ -1,6 +1,7 @@
 import type { Decision } from '@cosyee/shared';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
 import { renderDecisions, type DecisionStore } from '../../claude/decisionStore.js';
+import { editFileHint, PRECOMPACT_PROMPT, RECORDED_REPLY, renderNotes, tidyReminder } from '../../notes/index.js';
 import type { CosyeeToolCall, CosyeeToolResult } from '../contract.js';
 
 type DecisionToolHandler = (call: CosyeeToolCall) => CosyeeToolResult;
@@ -9,6 +10,8 @@ export interface DecisionHostOptions {
   store: DecisionStore;
   now?: () => number;
   onChange?: (sessionId: string, items: Decision[], archived: number) => void;
+  /** 压缩前后改用纪要定稿提示：压缩前一句话提醒，压缩后带回 notes.md 原文。统一压缩流程接入时打开 */
+  notesPrompts?: boolean;
 }
 
 export interface DecisionHost {
@@ -31,33 +34,29 @@ const text = (value: string, isError = false): CosyeeToolResult => ({
 
 /** 纪要工具与压缩上下文的宿主处理器（只依赖 DecisionStore，不访问生产状态）。 */
 export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
-  const { store, now = Date.now, onChange } = options;
+  const { store, now = Date.now, onChange, notesPrompts = false } = options;
   const compactRequests = new Map<string, string>();
   const checklistIssued = new Set<string>();
   const pendingReminders = new Set<string>();
+
+  const beforeText = (sessionId: string) => (notesPrompts ? PRECOMPACT_PROMPT : precompactChecklist(store.list(sessionId)));
+  const afterText = (sessionId: string) => (notesPrompts
+    ? renderNotes(store.notes.raw(sessionId))
+    : renderDecisions(store.list(sessionId), store.archivePath(sessionId)));
 
   const record_decision: DecisionToolHandler = (call) => {
     if (call.subagent) {
       return text('record_decision 只能在主会话调用，不能在子代理中调用。', true);
     }
     const args = call.args ?? {};
-    const hasText = args.text !== undefined;
-    const hasAll = args.all !== undefined;
-    if (hasText === hasAll) {
-      return text('text 和 all 必须且只能传一个。', true);
-    }
-    if (hasText) {
-      if (typeof args.text !== 'string') return text('text 必须是字符串', true);
-      const res = store.append(call.sessionId, args.text, now());
-      if (!res.ok) return text(res.error, true);
-      onChange?.(call.sessionId, res.items, store.archivedCount(call.sessionId));
-      return text(`已记录 ${res.count} 条。接着写回复，不必提及记录。`);
-    }
-    if (typeof args.all !== 'string') return text('all 必须是字符串', true);
-    const res = store.replaceAll(call.sessionId, args.all, now());
+    // 整理改由模型直接编辑文件；沿用旧工具定义的模型传 all 时告诉它文件在哪
+    if (args.all !== undefined) return text(editFileHint(store.notes.prepare(call.sessionId).file), true);
+    if (typeof args.text !== 'string') return text('text 必须是字符串', true);
+    const res = store.append(call.sessionId, args.text, now());
     if (!res.ok) return text(res.error, true);
     onChange?.(call.sessionId, res.items, store.archivedCount(call.sessionId));
-    return text(`已整理为 ${res.count} 条。`);
+    const count = store.notes.takeTidyReminder(call.sessionId);
+    return text(count === null ? RECORDED_REPLY : `${RECORDED_REPLY}\n\n${tidyReminder(count)}`);
   };
 
   const request_compaction: DecisionToolHandler = (call) => {
@@ -71,8 +70,7 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
       return text('Compaction scheduled. End your turn now with a one-line status.');
     }
     checklistIssued.add(call.sessionId);
-    const items = store.list(call.sessionId);
-    return text(`${precompactChecklist(items)}\n\n完成后以一行状态结束本轮。`);
+    return text(`${beforeText(call.sessionId)}\n\n完成后以一行状态结束本轮。`);
   };
 
   return {
@@ -88,11 +86,10 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
     compactContext({ sessionId, phase }) {
       if (phase === 'before') {
         checklistIssued.add(sessionId);
-        return `${precompactChecklist(store.list(sessionId))}\n\n上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`;
+        const text = beforeText(sessionId);
+        return notesPrompts ? text : `${text}\n\n上下文已到压缩线，先执行清单，然后立刻调用 request_compaction 并结束本轮。`;
       }
-      const items = store.list(sessionId);
-      if (!items.length) return null;
-      return renderDecisions(items, store.archivePath(sessionId)) || null;
+      return afterText(sessionId) || null;
     },
     markCompacted(sessionId: string) {
       checklistIssued.delete(sessionId);
@@ -103,9 +100,7 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
     },
     takeReminders(_accountId: string, sessionId: string) {
       if (!pendingReminders.delete(sessionId)) return [];
-      const items = store.list(sessionId);
-      if (!items.length) return [];
-      const rendered = renderDecisions(items, store.archivePath(sessionId));
+      const rendered = afterText(sessionId);
       return rendered ? [rendered] : [];
     },
     returnReminders(_accountId: string, sessionId: string) {

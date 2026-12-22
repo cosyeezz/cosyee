@@ -298,7 +298,6 @@ it('sends image blocks, forks the whole session and emits a compact boundary', a
   expect(rows(f.file).at(-1)?.subtype).toBe('compact_boundary');
   const items = f.decisionStore.list('local');
   expect(items).toHaveLength(2);
-  expect(f.decisionStore.archiveVersions('local')).toHaveLength(1);
   engine.send('continue', config);
   await f.done(3);
   const invoke = async () => (await fetch(rows()[0].hook, {
@@ -307,13 +306,9 @@ it('sends image blocks, forks the whole session and emits a compact boundary', a
   const injected = await invoke();
   expect(injected).toMatchObject({
     injectSteps: expect.arrayContaining([{
-      systemMessage: { systemMessage: renderDecisions(items, f.decisionStore.archivePath('local')) },
+      systemMessage: { systemMessage: renderDecisions(items) },
     }]),
   });
-  const hint = `整理前的完整纪要已归档在 ${f.decisionStore.archivePath('local')}，确认缺信息时可读取。`;
-  const injectedTexts = (injected as { injectSteps?: { systemMessage?: { systemMessage?: string } }[] }).injectSteps
-    ?.map((step) => step.systemMessage?.systemMessage ?? '') ?? [];
-  expect(injectedTexts.some((text) => text.includes(hint))).toBe(true);
   expect(await invoke()).toEqual({});
 });
 

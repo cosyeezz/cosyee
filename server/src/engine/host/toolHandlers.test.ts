@@ -329,7 +329,7 @@ it('与 createDecisionHost().handlers 合并后经 createToolRouter 跑通', asy
     const router = createToolRouter(handlers);
 
     const recorded = await router(call('record_decision', { text: '采用方案 A' }));
-    expect(textOf(recorded)).toBe('已记录 1 条。接着写回复，不必提及记录。');
+    expect(textOf(recorded)).toBe('已记录，继续');
     expect(store.list(SID).map((d) => d.text)).toEqual(['采用方案 A']);
     expect((await router(call('record_decision', { text: 'x' }, { subagent: true }))).isError).toBe(true);
 
