@@ -1,26 +1,26 @@
-# Observability v1 并行接入
+# 本地观测 v1
 
-冻结范围为 shared/src/observability/v1 的 index、registry、mock 和 server/src/observability/storage.ts 的外部签名，归观测会话。Storage v1 符号全部归存储会话。仅新增可选字段，单位、必填项、统计含义或不兼容桶边界变化须升级主版本。调用方可只用 shared，不自动挂载，不需要真实服务。详见 design.md。
+## 入口与权限
 
-在同一固定副本布局按相对目录复制。注册名、单位、合法标签、窗口、采样目标及权限见 registry.ts。moduleExamples() 为各注册项生成完整合成输入。使用本地单调时钟计算耗时，用本节点毫秒时间标记 at。禁止跨节点相减。tryRecord 的 true 只表示已接收，业务不能等待写盘或依赖返回值。关闭用 noop，统计拒绝和丢弃要分开。示例在 server/src/observability 下运行。
+服务端默认关闭。启动参数 `observability` 优先于已有环境变量 `COSYEE_OBSERVABILITY`（去空格、忽略大小写，仅 `1`、`true`、`on` 开启）。宿主按本机范围创建一个内存实例，自动采集，关闭时排空队列，重启不恢复。不要为每个会话启动工作线程。
 
-```ts
-import { noop, MockSink, simulateChain } from '../../../shared/src/observability/v1/index.ts'
-import type { MetricsSink } from '../../../shared/src/observability/v1/index.ts'
-function measured(ms: number, sink: MetricsSink = noop) {
-  sink.tryRecord({kind:'metric', name:'experience.accepted', at:Date.now(), value:ms, labels:{platform:'web'}})
-}
-const fixture = new MockSink()
-measured(12, fixture)
-simulateChain(fixture, Date.now())
-```
+`/api/observability/` 仅限界面会话，不接受代理令牌。`GET status` 返回是否开启，关闭时其余接口返回 404。`POST overview` 返回服务健康、指标摘要、本机资源和丢样统计。`POST action` 支持 list、ack、mute、preview、expand、export 和 diagnose。每次查询及异步返回前校验主体、范围、用途、有效期和撤权；引用本身不授权。模拟诊断需确认，附带明细还需展开权限。不外发、不执行修复。
 
-ID 只接收不含敏感信息的内部代号，不能把凭据伪装成 ID。详情查询必须由可信宿主按账号、节点、会话和用途复核。无真实授权不接生产。Storage 在装配时显式启用有限 Metrics。只把业务缓冲交给 storageSource(buffer)，subscribe 后由节点调度器调用 drain，每次最多 128。禁止其他消费者直接 pull。时间为拉取时间，dropped 是溢出、无效输入等合计。每次换缓冲需建立新世代。八个可达发射项中 transaction 与 write 重叠，queueDepth 是在途快照。不能从这些数据推断真实 SQL 时间或按库归因。观测库自身关闭采集。
+工具箱「系统健康」同时查询概览与最近告警，支持确认和静音一小时。可见时每次请求完成五秒后刷新，隐藏或关闭时取消。健康探测缺失不算成功，覆盖率和可用率分别计算。`healthRows` 只投影白名单汇总，未来或无样本显示未知，超过十五分钟显示过期，均不显示分位。缺少探测不代表服务故障。
 
-在自有固定物理副本根运行。storage.test.mjs 需要核验后的冻结 Storage v1，其他消费者可单独使用 shared。不得在交付目录裸跑。
-```powershell
-node server/src/observability/run.cjs guard.test.mjs
-node server/src/observability/run.cjs contracts.test.mjs
-node server/src/observability/run.cjs storage.test.mjs
-node server/src/observability/run.cjs types
-```
+## 接入与计量
+
+业务只持有 `shared/src/observability/v1` 的 `MetricsSink`，关闭时使用 `noop`。名称、单位、标签和值域见 `registry.ts`。用本地单调时钟计算耗时，用本节点毫秒时间标记 `at`，不跨时钟域相减。只传结构化元数据，不传正文、路径、凭据或自由标签。`tryRecord` 同步返回，成功只表示已接收，业务不能依赖它计费或等待写盘。
+
+`storageSource` 对每个业务指标缓冲只设一个消费者，订阅后每次 `drain` 最多拉取 128 条。时间是拉取时间，来源丢弃包括无效输入；投递失败另计。事务和写入可能重叠，不能相加或当作 SQL 耗时。不要订阅观测库自身的缓冲。
+
+## 过载与故障
+
+- 默认队列上限 4096 条、2 MiB，异常及注册毫秒值至少 500 的记录可使用预留容量。普通记录冷启动可能拒收。最多两批在途，收到确认才释放额度。内存默认每批 128 条，首次确认后积压时可扩到 256 或 512 条。直方图合并同边界桶后估算分位，不能平均分位数。
+- `overflow` 分为容量、预留和字节拒收；`filtered` 是入队前限速。`confirmed` 是管道确认，不是落盘凭证；省略明细不等于丢失聚合。工作线程连续失败最多重启三次，然后熔断。
+- 临时持久化不是宿主默认路径。它要求工作线程中的专用守卫，无法打开时退回内存。只写本批窗口增量，超预算拆分后重读重叠窗口，提交不明不重放。`committedInputs` 计已提交输入，`committedDetails` 计详情行；`persistenceUnconfirmed` 包括压力跳写，不等于确定丢失。重启不恢复旧库。
+- 性能未达标，长稳未测。
+
+## 测试
+
+在各包目录使用 Vitest，例如服务端运行 `vitest run src/observability/health.test.ts`，网页端运行 `vitest run src/ui/toolbox/ServiceTools.test.tsx`。`storage.test.ts` 使用独立临时目录和真实存储，`temporary.test.ts` 要求上述受保护的临时持久化环境；内存回退不能视为落盘通过。
