@@ -141,8 +141,12 @@ function finishRewind(s: Session, messageId: string, native: NativeSessionRef | 
     if (s.engine.adapter.history === 'native') s.store.finishIntent(s.sessionId, 'rewind');
     else s.store.intent(s.sessionId, 'rewind', 'done', {});
     saved.native = native;
+    delete saved.lastContext;
   });
   r.native = native;
+  // 用量随历史一起变了，等引擎重新上报。
+  s.resetContext();
+  delete r.lastContext;
   s.unsettledRewind = false;
   settle();
   return { prefill };

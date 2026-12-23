@@ -5211,6 +5211,8 @@ export class Manager {
         this.changed(init.cwd);
       },
       onContext: ({ usedTokens, windowTokens }) => {
+        // 压缩或回退后引擎还没报新值，旧值不能再用。
+        if (usedTokens === null) this.engineContext.delete(id);
         if (usedTokens === null || !windowTokens) return;
         this.engineContext.set(id, { used: usedTokens, window: windowTokens });
         this.advisors.get(id)?.observeContext(usedTokens, windowTokens);
@@ -5996,11 +5998,10 @@ export class Manager {
   private async fetchContext(r: MainEngine): Promise<ContextUsage> {
     const engine = r.engine ?? this.engineIdOf(r.sessionId);
     const model = r.config?.model ?? this.configs?.get(r.sessionId)?.model ?? '';
-    const cached = this.engineContext.get(r.sessionId);
     const cachedRaw = this.knownContext(r.sessionId, engine);
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
       canRequest(r, 'get_context_usage')
-        ? r.request('get_context_usage').catch((e) => { if (cached) return cachedRaw; throw e; })
+        ? r.request('get_context_usage').catch((e) => { if ('totalTokens' in cachedRaw) return cachedRaw; throw e; })
         : cachedRaw,
       canRequest(r, 'get_settings') ? r.request('get_settings').catch(() => null) : Promise.resolve(null),
       canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),

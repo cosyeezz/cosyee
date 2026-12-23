@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { cancelRequest } from '../../observability/host.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
-  AccountRef, ConfigureSession, EgressInfo, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
+  AccountRef, ConfigureSession, EgressInfo, EngineContextUsage, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
   EngineSessionInfo, EventCursor, HistoryPage, HistoryQuery, SendResult,
 } from '@cosyee/shared';
 import {
@@ -151,6 +151,10 @@ export class Session implements EngineSession {
   private hostClosing = false;
   private suspended?: string;
   private readonly compaction: CompactionWatchdog;
+  /** 本次压缩开始时的上下文用量，完成时据此判断引擎有没有报过新值 */
+  private compactBase?: { context: EngineContextUsage | null };
+  /** 旧用量作废的时间。引擎再报新值前，驱动缓存里更早的用量不可信 */
+  private contextResetAt?: number;
   private notifications: EngineEvent[] = [];
   private persistDepth = 0;
   private dispatching = false;
@@ -272,7 +276,7 @@ export class Session implements EngineSession {
     return this.stream.events(after, o?.signal);
   }
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
-  invalidate() { this.invalid = true; this.compaction.reset(); this.stream.finish(); }
+  invalidate() { this.invalid = true; this.compaction.reset(); this.compactBase = undefined; this.stream.finish(); }
 
   // 核对和局部写回共用写锁。只有暂扣标记也已提交，才允许退出后的新句柄接管。
   private writeBound(work: (saved: RecordData) => void, deferFailure = false, expected = this.record,
@@ -310,6 +314,39 @@ export class Session implements EngineSession {
       this.checkWritable();
     }
     return committed;
+  }
+
+  /** 在回合结束之外保存当前上下文用量。用量只供显示，保存失败不影响引擎事件 */
+  private saveContext() {
+    const ctx = this.current.context;
+    if (!ctx) return;
+    const { detail: _, ...lastContext } = ctx;
+    try {
+      this.writeBound(row => { this.store.save({ ...row, lastContext }); });
+      this.record.lastContext = lastContext;
+    } catch {
+      this.registry.options.log?.('warn', '上下文用量保存失败');
+    }
+  }
+
+  /** 旧用量不再成立，而引擎没有给出新值：有估算用估算，否则记为未知 */
+  resetContext(usedTokens: number | null = null) {
+    const old = this.current.context ?? this.record.lastContext;
+    if (!old && usedTokens === null) return;
+    const { windowTokens = null, compactAt } = old ?? {};
+    const asOf = Date.now();
+    this.stream.publish('context', { usedTokens, windowTokens, estimated: usedTokens !== null, asOf,
+      percent: usedTokens !== null && windowTokens ? usedTokens * 100 / windowTokens : null,
+      ...(compactAt !== undefined && { compactAt }) });
+    this.contextResetAt = asOf;
+  }
+
+  /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值 */
+  private settleCompaction(base: { context: EngineContextUsage | null } | undefined, after: number | null | undefined) {
+    const { context } = this.current;
+    // 没有开始事件时分不清先后，只认完成事件自带的数值。
+    if (base ? context === base.context : context?.usedTokens !== after) this.resetContext(after ?? null);
+    this.saveContext();
   }
 
   // 未入库的消息既不加入内存队列，也不能进入预留。即使随后切回原号也不重投。
@@ -1006,6 +1043,7 @@ export class Session implements EngineSession {
 
   private exit(data: Extract<DriverEvent, { kind: 'exit' }>['data']) {
     this.compaction.reset();
+    this.compactBase = undefined;
     if (!this.leave) return;
     if (this.staleRecovery || (this.recoveryCheck && !this.live && !this.current.turn && !this.current.requests.length)) {
       // 未接管的驱动只归还占用，不能拿本地待答快照覆盖新记录。
@@ -1173,9 +1211,29 @@ export class Session implements EngineSession {
         }
         break;
       case 'compaction':
-        if (event.data.phase === 'running') this.compaction.running(event.data.trigger);
-        else if (!this.compaction.terminal()) return;
+        if (event.data.phase === 'running') {
+          this.compaction.running(event.data.trigger);
+          this.compactBase ??= { context: this.current.context };
+        } else {
+          const base = this.compactBase;
+          this.compactBase = undefined;
+          const { phase } = event.data;
+          let { data } = event;
+          // 有的引擎没有新用量时会把压缩前的数值当成压缩后的上报。
+          const old = base && this.current.context === base.context ? base.context?.usedTokens : undefined;
+          if (phase === 'done' && old != null && data.afterTokens === old) data = { ...data, afterTokens: null };
+          if (this.compaction.terminal()) this.stream.publish('compaction', data, ts);
+          // 超时后才到的完成不再对外报告，但用量确实变了。
+          if (phase === 'done') this.settleCompaction(base, data.afterTokens);
+          return;
+        }
         break;
+      case 'context':
+        this.contextResetAt = undefined;
+        this.stream.publish('context', event.data, ts);
+        // 回合内等结束时一起保存；空闲时报来的空值不代表用量变了。
+        if (!this.current.turn && event.data.usedTokens !== null) this.saveContext();
+        return;
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
         if (pending && this.current.turn?.turnId === pending.turnId && this.current.queue.includes(pending.item)) {
@@ -2109,7 +2167,12 @@ export class Session implements EngineSession {
   }
 
   /** 引擎重启后还没有新的上报时，用上次保存的占用 */
-  async context() { this.check(); return await this.live?.context?.() ?? this.current.context; }
+  async context() {
+    this.check();
+    const live = await this.live?.context?.();
+    const reset = this.contextResetAt;
+    return live && (reset === undefined || live.asOf > reset) ? live : this.current.context;
+  }
 
   /** 未完成的压缩记录，跟着会话落盘 */
   get compactionRecord(): unknown {
@@ -2122,7 +2185,14 @@ export class Session implements EngineSession {
   /** 引擎自己的历史里，since 之后是否已压缩完成 */
   async compactedAfter(since: number): Promise<boolean> {
     const { native, cwd, account } = this.record;
-    return !!native && await this.engine.adapter.compactedAfter?.({ native, accountId: account.accountId, cwd, since }) === true;
+    const done = !!native && await this.engine.adapter.compactedAfter?.({ native, accountId: account.accountId, cwd, since }) === true;
+    const { context } = this.current;
+    // 完成事件丢在上次退出里，保存的仍是压缩前的用量。
+    if (done && context && context.usedTokens !== null && context.asOf < since) {
+      this.resetContext();
+      this.saveContext();
+    }
+    return done;
   }
   /** 当前回合能否插话。有暂扣消息时插话会排到它们后面，等于不能 */
   get steerable() {
@@ -2141,6 +2211,7 @@ export class Session implements EngineSession {
 
   async stop(o?: { drain?: boolean }, hostClosing = false) {
     this.compaction.reset();
+    this.compactBase = undefined;
     this.stopping = true;
     this.hostClosing = hostClosing && this.persistent;
     try {
