@@ -9,7 +9,7 @@
 - 现在还不能删。不设 `COSYEE_ENGINE_V2` 时仍走旧引擎，`server.ts` 也总会创建旧委派后端和进程池。
 - 不能按目录整删。旧文件里有大量类型、解析和进程池被新引擎、账号服务、翻译共用，要先拆出来。
 - 建议分六块，每块单独提交、单独撤销，顺序见“删除顺序”。
-- 动手前有 7 个缺口要处理，见“缺口”。
+- 动手前有 8 个缺口要处理，见“缺口”。
 
 ## 一、旧主会话执行器
 
@@ -135,9 +135,10 @@
 | 2 | 旧翻译执行器 `translate/{claude,codex,pi,acp}Runner.ts` 是否在删除范围没有定。`evolve/triggerEval.ts` 还直接用 `createClaudeRunner` | 1、5 |
 | 3 | 账号服务和翻译直接使用旧 `CodexPool`、`AcpPool`，没有新实现可换 | 3、5 |
 | 4 | 通用委派后端没有 `prewarm`、`hold`、`forgetSession`（前两个只有旧 `claude/runner.ts` 调用，随它删除；`forgetSession` 由 `delegate/jobs.ts` 按可选方法调用）。`GenericDelegateBackend` 已支持全部 7 个委派引擎经 `EngineSession.processInfo` / `options.processInfo` 上报 `onPid` 并实现 `processFor`（含独占性判断，不含旧进程池的 `browserCaller`；核对 `main` 可知旧链路仅 `AcpPool`/`CodexPool` 进程池需 `processFor.browserCaller`，新引擎各适配器均无进程级 `newProcessCaller()`，保持由 `DelegateJobs` 统一管理任务级 caller 即可）。`engine/contract.ts`、`engine/runtime/session.ts` 与各适配器的 `processInfo()` 已在路5（`a7acf592`）补齐，只用假 CLI 验证，真实 CLI 未测 | 3 |
-| 5 | `LegacySessionPort` 已由 `engine/host/legacySession.ts` 实现并在 `server.ts` 接线。真实旧会话加真实 CLI 没有实测，删旧执行器前要补 | 1、2 |
+| 5 | `LegacySessionPort` 已由 `engine/host/legacySession.ts` 实现并在 `server.ts` 接线。删除前用合成旧会话和假 CLI 覆盖绑定旧会话的定时任务；打不开的旧会话要明确报错，不得静默开成空会话。真实旧会话加真实 CLI 不在本次范围，写进未测项 | 1、2 |
 | 6 | 旧主会话测试没有和新适配器测试逐条对应，尤其是 `runner.test.ts`、`engine/codex/codex.test.ts`、`engine/pi/pi.test.ts`、`engine/agy/agy.test.ts`。删之前要列清哪些行为没有新测试 | 2 |
-| 7 | 旧执行器承载的会话切到新引擎后的续接，只有合成数据测试，没有真实旧会话样本 | 2 |
+| 7 | 旧执行器承载的会话切到新引擎后的续接，目前只有合成数据测试。删除前用合成旧会话覆盖续接，打不开的要明确报错，不得静默开成空会话。真实旧会话样本不在本次范围，写进未测项 | 2 |
+| 8 | 去掉开关和降级后，新引擎启动失败时没有办法进界面修复。必须保留一个修复入口：能进界面改运行位置、解除账号绑定；会话一律明确报“引擎未启动”，不得走本机网络。做法在块 1 开工前提出并审定 | 1 |
 
 ## 八、删除顺序
 
@@ -146,7 +147,7 @@
 | 块 | 内容 | 前置 | 要跑的测试 |
 |---|---|---|---|
 | 0 拆共享导出 | 把第五节里 `claude/runner.ts` 和各委派后端要保留的部分移到新文件，原处先转导出。行为不变 | 无 | server 类型检查、`engine/`、`delegate*`、`accounts/`、`translate*` 定向测试 |
-| 1 固化新引擎 | 去掉第四节的开关和旧分支，旧实现文件还在 | 块 0；缺口 1、2、5 | 第四节列的测试、`http.test.ts`、前端类型检查 |
+| 1 固化新引擎 | 去掉第四节的开关和旧分支，旧实现文件还在 | 块 0；缺口 1、2、5、8 | 第四节列的测试、`http.test.ts`、前端类型检查 |
 | 2 删旧主会话 | 先删 Codex、Pi、Agy 三个旧引擎和 `engine/kit` 五个旧文件，再单独提交删 `Runner` | 块 1；缺口 6、7；假 CLI 已保留或迁走 | `engine/{adapters,host,runtime,consumers}/`、第一节里要改写的共用测试 |
 | 3 删旧委派 | 每家后端一个提交，连同 `server.ts` 里的装配。`CodexPool`、`AcpPool` 先留 | 块 2；缺口 4 | `engine/host/delegate*`、`delegate*.test.ts`、`subagent*.test.ts` |
 | 4 删旧用量写入 | 删 `LedgerStore`、`createLedger`、`openUsageHost` 和双写分支，保留迁移和读取 | 块 1；缺口 1 | `usageService/`、`usageBooks.test.ts`、`ledger/`、`engine/host/{usageLedger,mainUsage}.test.ts` |
