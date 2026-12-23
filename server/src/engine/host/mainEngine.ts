@@ -688,7 +688,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
           await apply(s, config);
           if (closing) throw fault('CANCELLED', '会话已关闭');
         }
-        const timeoutMs = init.timings?.requestTimeoutMs ?? (engine === 'codex' ? 60_000 : 30_000);
+        const timeoutMs = init.timings?.requestTimeoutMs ?? 180_000;
         loading = s;
         let timer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
