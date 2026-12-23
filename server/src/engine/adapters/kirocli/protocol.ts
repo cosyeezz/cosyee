@@ -9,6 +9,7 @@ import type { Json } from '../acp/rpc.js';
 import { number } from '../acp/session.js';
 
 export const AGENT = 'cosyee-delegate';
+const COMPACT_PERCENT = 80;
 const excluded = ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
   'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'];
 
@@ -39,7 +40,7 @@ export async function kiroMeta(s: DriverStart) {
     customAgents: [{ id: AGENT, description: 'Cosyee', prompt: systemText(s), model: 'auto',
       tools: p.only ? [] : '*', excludedTools: [...excluded, ...p.disable?.filter(n =>
         !bridgeTool(n) && !isLockedTool(n, 'kirocli')) ?? []] }],
-    settings: { compaction: { enabled: true, autoCompactionThreshold: 80 } },
+    settings: { compaction: { enabled: true, autoCompactionThreshold: COMPACT_PERCENT } },
   } };
 }
 
@@ -51,22 +52,27 @@ export function kiroCredits(sid: string, meta: Json) {
     if (/^credits?$/i.test(summary.unit ?? 'credit') && number(summary.usage) !== null) sum = (sum ?? 0) + summary.usage;
   }
   if (sum === undefined) return;
-  const usage: Partial<EngineUsage> = { amounts: [{ unit: 'credit', value: Math.round(sum * 1e6) / 1e6 }] };
+  const usage: Partial<EngineUsage> = { final: true, amounts: [{ unit: 'credit', value: Math.round(sum * 1e6) / 1e6 }] };
   return { id: 'kirocli:' + sid + ':' + id, usage };
 }
 
-export function kiroContext(meta: Json, fallback = 1_000_000) {
+/** 接口只给百分比。窗口由占用明细反推，推不出又没有以前的实测值时标为未知。 */
+export function kiroContext(meta: Json, known?: number) {
   if (number(meta.usagePercentage) === null) return;
   const percent = Math.min(100, meta.usagePercentage);
-  let window = fallback;
+  let window = known ?? null;
+  let measured = false;
   let largest = 0;
   for (const b of Object.values<Json>(meta.breakdown ?? {})) {
     if (b?.tokens >= 2000 && b.percent >= 0.2 && b.tokens > largest) {
       largest = b.tokens;
+      measured = true;
       const estimate = b.tokens * 100 / b.percent;
       window = [128_000, 200_000, 256_000, 400_000, 1_000_000, 2_000_000].reduce((a, b) =>
         Math.abs(Math.log(a / estimate)) <= Math.abs(Math.log(b / estimate)) ? a : b);
     }
   }
-  return { used: Math.round(window * percent / 100), percent, window };
+  const threshold = number(meta.summarizationThreshold) ?? number(meta.contextUsage?.summarizationThreshold) ?? COMPACT_PERCENT;
+  return { used: window && Math.round(window * percent / 100), percent, window, measured,
+    ...(window && { compactAt: Math.round(window * threshold / 100) }) };
 }

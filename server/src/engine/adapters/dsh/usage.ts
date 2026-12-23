@@ -45,11 +45,23 @@ export class DshUsage {
   private named = new Set<string>();
   private anonymous: string[] = [];
   private mid?: string;
+  private count = 0;
+  /** 从 offset 起已经结算过的回合数 */
+  private skip = 0;
+  /** 已报出的消息 → 记账编号，补报时沿用 */
+  private known = new Map<string, string>();
   constructor(private home: string, private id: string, private turn: string) {}
 
   async begin() {
     this.file = await locate(this.home, this.id);
     if (this.file) this.offset = (await stat(this.file)).size;
+  }
+
+  /** 引擎自己发起的下一回合：接着上次的位置读，上一回合没读到的由它补上。 */
+  next(turn: string) {
+    const usage = new DshUsage(this.home, this.id, turn);
+    Object.assign(usage, { file: this.file, offset: this.offset, skip: this.skip, named: this.named, anonymous: this.anonymous, known: this.known });
+    return usage;
   }
 
   live(update: Json) {
@@ -61,7 +73,7 @@ export class DshUsage {
       this.named.add(this.mid);
       return 'dsh:' + this.mid;
     }
-    const id = ['dsh', this.id, 'live', this.turn, this.anonymous.length + 1].join(':');
+    const id = ['dsh', this.id, 'live', this.turn, ++this.count].join(':');
     this.anonymous.push(id);
     return id;
   }
@@ -88,28 +100,34 @@ export class DshUsage {
         }
       } finally { await h.close(); }
       const text = this.file.endsWith('.zstd') ? await decode(data).catch(() => '') : data.toString();
-      let turn, ended = false;
-      const exact = new Map<string, Json>();
+      const turns: { turn: unknown; ended: boolean; exact: Map<string, Json> }[] = [];
       for (const line of text.split('\n')) {
         let event: Json;
         try { event = JSON.parse(line); } catch { continue; }
         const d = event?.data;
         if (!d) continue;
-        if (event.type === 'turn/start') { turn = d.turn; ended = false; exact.clear(); }
-        if (turn === undefined || d.turn !== turn) continue;
-        if (event.type === 'turn/end') ended = true;
-        if (event.type === 'assistant/message' && d.message?.id && d.usage) exact.set(d.message.id, d);
+        let current = turns.at(-1);
+        if (event.type === 'turn/start') {
+          if (current) current.ended = true;
+          turns.push(current = { turn: d.turn, ended: false, exact: new Map() });
+        }
+        if (!current || d.turn !== current.turn) continue;
+        if (event.type === 'turn/end') current.ended = true;
+        if (event.type === 'assistant/message' && d.message?.id && d.usage) current.exact.set(d.message.id, d);
       }
       if (signal?.aborted) return;
-      if ((!ended || !exact.size && (this.named.size || this.anonymous.length)) && i < 10) continue;
-      let pos = 0;
-      for (const [mid, d] of exact) {
-        const id = this.named.has(mid) ? 'dsh:' + mid : this.anonymous[pos++] ?? 'dsh:' + mid;
+      const fresh = turns.slice(this.skip);
+      const ended = fresh.filter(t => t.ended);
+      if ((!ended.length || !ended.some(t => t.exact.size) && (this.named.size || this.anonymous.length)) && i < 10) continue;
+      for (const { exact } of fresh) for (const [mid, d] of exact) {
+        const id = this.known.get(mid) ?? (this.named.has(mid) ? 'dsh:' + mid : this.anonymous.shift() ?? 'dsh:' + mid);
+        this.known.set(mid, id);
         const u = d.usage;
         emit(id, { input: number(u.inputTokens), output: number(u.outputTokens), cacheRead: number(u.cacheReadTokens),
-          cacheWrite: number(u.cacheWriteTokens), reasoning: number(u.reasoningTokens), estimated: false,
+          cacheWrite: number(u.cacheWriteTokens), reasoning: number(u.reasoningTokens), estimated: false, final: true,
           ...(d.message.source?.model && { model: d.message.source.model }) });
       }
+      this.skip += ended.length;
       return;
     }
   }

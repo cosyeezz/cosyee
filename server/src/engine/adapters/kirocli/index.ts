@@ -20,7 +20,7 @@ export interface KiroAccessProvider {
 
 export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccessProvider }) {
   const get = (ref: AccountRef) => o.instances.forAccount(ref);
-  return adapter('kirocli', 'Kiro CLI', ['compact', 'ask', 'plan', 'login'],
+  return adapter('kirocli', 'Kiro CLI', ['compact', 'ask', 'plan', 'login', 'background'],
     {
       ...o,
       quota: async ref => (await get(ref)).quota(),

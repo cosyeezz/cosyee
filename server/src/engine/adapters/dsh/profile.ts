@@ -6,6 +6,7 @@ import { isLockedTool, type EngineContextUsage, type ToolPolicy } from '@cosyee/
 import { fault, type DriverContext } from '../../contract.js';
 import { bridgeTool } from '../acp/policy.js';
 import type { Cli } from '../acp/rpc.js';
+import { pluginEntries, type PluginOptions } from './plugin.js';
 
 export const NODE_RANGE = '^24.22.3 || >=26.13.1';
 
@@ -71,7 +72,8 @@ export function disabledPlugins(policy: ToolPolicy) {
   return [...result];
 }
 
-export async function patchArgs(home: string, dir: string, policy: ToolPolicy, system: string, compact?: EngineContextUsage) {
+export async function patchArgs(home: string, dir: string, policy: ToolPolicy, system: string,
+  compact?: EngineContextUsage, plugin?: PluginOptions) {
   const meta = await readFile(path.join(home, 'cosyee-account.json'), 'utf8').then(JSON.parse).catch(e => {
     if (e.code === 'ENOENT') return {};
     throw fault('ACCOUNT_UNAVAILABLE', '无法读取 dsh 账号配置');
@@ -102,6 +104,7 @@ export async function patchArgs(home: string, dir: string, policy: ToolPolicy, s
     await writeFile(plugin, source, { mode: 0o600 });
     plugins.push({ insert: [{ id: 'cosyee-system-prompt', name: pathToFileURL(plugin).href }] });
   }
+  if (plugin) plugins.push({ insert: await pluginEntries(dir, plugin) });
   const args = ['--profile', 'acp'];
   // JSON 也是 YAML。补丁只写在本位置的会话私有目录，避免并发会话覆盖账号配置。
   const write = async (name: string, data: object[]) => {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -35,6 +35,8 @@ export class FakeProcess {
   readonly input: Json[] = [];
   readonly sockets: Socket[] = [];
   readonly tools: string[] = [];
+  /** 正在运行的后台任务，值是结束它的方法。 */
+  readonly jobs = new Map<string, (state: 'done' | 'failed' | 'stopped') => void>();
   readonly args;
   readonly env;
   readonly process: DriverProcess;
@@ -82,6 +84,7 @@ export class FakeProcess {
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.jobs.clear();
     for (const socket of this.sockets) socket.destroy();
     this.stdin.end();
     this.stdout.end();
@@ -228,6 +231,17 @@ export class FakeProcess {
       case '_kiro/session/compact':
         this.update({ sessionUpdate: 'session_info_update', _meta: { kiro: { kind: 'summarization_completed' } } });
         return this.reply(m, { success: true });
+      case '_codebuddy.ai/session/cancelBackgroundTask': {
+        const id = String(p.terminalId).slice('terminal-'.length);
+        const found = this.jobs.has(id);
+        this.jobs.get(id)?.('stopped');
+        return this.reply(m, { outcome: found ? 'cancelled' : 'not_found' });
+      }
+      case '_kiro/job/cancel': {
+        const found = this.jobs.has(p.jobId);
+        this.jobs.get(p.jobId)?.('stopped');
+        return this.reply(m, { jobs: found ? [{ id: p.jobId, confirmed: true }] : [] });
+      }
       case 'prompt': case 'session/prompt': case 'steer': return this.play(m);
       case 'abort': case 'session/cancel': {
         const active = this.active;
@@ -273,7 +287,11 @@ export class FakeProcess {
       if (step.kind === 'gate') await this.owner.gate(step.id).wait;
       if (this.active !== m || this.ended) return;
       if (step.kind === 'crash') return this.end();
-      if (step.kind === 'background') { background = step.taskId; continue; }
+      if (step.kind === 'background') {
+        background = step.taskId;
+        if (!this.pi) this.startJob(background);
+        continue;
+      }
       if (step.kind === 'text') {
         if (this.pi) this.send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: step.text } });
         else this.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: step.text }, messageId: 'mid' });
@@ -308,7 +326,64 @@ export class FakeProcess {
       this.reply(m, { stopReason: 'end_turn' });
     }
     // 等驱动把本轮收尾（dsh 结束时会读盘修正用量）再发下一轮，避免撞进当前回合。
-    if (background) setTimeout(() => { if (!this.ended) void this.spontaneous(); }, 50);
+    if (background) setTimeout(() => {
+      // 已被停止的任务不再续轮。
+      if (this.ended || !this.pi && !this.jobs.has(background)) return;
+      this.jobs.get(background)?.('done');
+      void this.spontaneous();
+    }, 50);
+  }
+
+  /** 按三家各自的真实协议上报后台命令：启动、结束、停止。 */
+  startJob(id: string) {
+    const toolCallId = 'run_command_' + id;
+    const command = 'sleep ' + id;
+    const startedAt = Date.now();
+    if (this.owner.type === 'codebuddy') {
+      const terminalId = 'terminal-' + id;
+      this.update({ sessionUpdate: 'tool_call', toolCallId, title: 'Bash', rawInput: { command, description: '后台', run_in_background: true } });
+      this.update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'terminal', terminalId }],
+        rawOutput: { type: 'text', text: 'Command running in background with task_id: ' + id } });
+      this.jobs.set(id, state => {
+        this.jobs.delete(id);
+        this.update({ sessionUpdate: 'terminal_update', terminalId, exitStatus: { exitCode: state === 'done' ? 0 : 1, signal: null },
+          ...(state === 'stopped' && { _meta: { 'codebuddy.ai': { end: { reason: 'cancelled' } } } }) });
+      });
+    } else if (this.owner.type === 'kirocli') {
+      const job = (status: string, extra: Json = {}) => this.send({ method: '_kiro/job/update', params: { sessionId: this.sid, id,
+        kind: 'command', description: '后台', startedAt: new Date(startedAt).toISOString(), status, ...extra } });
+      this.update({ sessionUpdate: 'tool_call', toolCallId, title: 'execute_pwsh', rawInput: { command } });
+      job('running');
+      this.update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput: 'started',
+        _meta: { kiro: { job: { id, kind: 'command', outputFile: path.join(this.owner.root, id + '.log') } } } });
+      this.jobs.set(id, state => {
+        this.jobs.delete(id);
+        job(state === 'done' ? 'completed' : state === 'stopped' ? 'cancelled' : 'failed', { endedAt: new Date().toISOString() });
+      });
+    } else {
+      const dir = path.dirname(this.arg('--patch')!);
+      const pipe = JSON.parse(/^const pipe = (.+);$/m.exec(readFileSync(path.join(dir, 'cosyee.dsh-shared.mjs'), 'utf8'))![1]);
+      const call = this.client(pipe);
+      const report = (event: string, data: Json) => void call('toolResult', { kind: 'dsh', event, id, ...data });
+      const stops = path.join(dir, 'stop');
+      const timer = setInterval(() => {
+        if (this.ended) return clearInterval(timer);
+        for (const name of existsSync(stops) ? readdirSync(stops) : []) {
+          let request: Json;
+          try { request = JSON.parse(readFileSync(path.join(stops, name), 'utf8')); } catch { continue; }
+          if (request.id !== id) continue;
+          rmSync(path.join(stops, name), { force: true });
+          this.jobs.get(id)?.('stopped');
+          report('stopped', { stopped: true });
+        }
+      }, 10);
+      report('job', { jobKind: 'shell', command, toolUseId: toolCallId, outputPath: path.join(dir, 'jobs', id + '.log'), state: 'running', startedAt });
+      this.jobs.set(id, state => {
+        clearInterval(timer);
+        this.jobs.delete(id);
+        report('job', { state, startedAt, endedAt: Date.now() });
+      });
+    }
   }
 
   private finishUsage(text = '') {
