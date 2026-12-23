@@ -1776,7 +1776,8 @@ export class Manager {
       if (!dual || this.activeHandoffs.has(sid) || this.isQuotaCompactActive(sid) || this.isHolding(sid) || this.isDraining(sid)) continue;
       const runner = this.runners.get(sid);
       if (runner?.alive) runner.clearHeldForRestart();
-      else if (dual.queue.pending(sid).some(item => item.held === 'restart')) void this.deliverRecoveredQueue(sid);
+      // 会话可能在暂扣写入前就关闭了，没有标记的也要发。压缩暂扣的由压缩流程放行。
+      else if (dual.queue.pending(sid).some(item => item.held !== 'compact')) void this.deliverRecoveredQueue(sid);
     }
     if (this.queueStore) {
       const sids = id !== undefined ? [id] : this.queueStore.listSessions();
