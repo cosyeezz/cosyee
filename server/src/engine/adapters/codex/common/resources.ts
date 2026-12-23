@@ -9,6 +9,7 @@ import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineR
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
 import { browserCallerOf } from '../../../../browser/caller.js';
+import { cleanQuestions, formatCardReply } from '../../../shared/planReply.js';
 import type { Json } from './rpc.js';
 
 export type Emit = (event: DriverEvent) => void;
@@ -317,10 +318,14 @@ export class Bridge {
 
   ask(card: Card, toolUseId?: string): Promise<EngineReply> {
     if (!this.turnId || this.unattended || this.controller.signal.aborted) return Promise.resolve({ kind: 'skip' });
+    const cleaned: Card = card.kind === 'question'
+      ? { kind: 'question', questions: cleanQuestions(card.questions) }
+      : card;
+    if (cleaned.kind === 'question' && !cleaned.questions.length) return Promise.resolve({ kind: 'skip' });
     const requestId = randomUUID();
     return new Promise(resolve => {
-      this.cards.set(requestId, { kind: card.kind, resolve });
-      this.emit({ kind: 'request', data: { ...card, requestId, toolUseId, at: Date.now() } });
+      this.cards.set(requestId, { kind: cleaned.kind, resolve });
+      this.emit({ kind: 'request', data: { ...cleaned, requestId, toolUseId, at: Date.now() } });
     });
   }
 
@@ -357,7 +362,9 @@ export class Bridge {
       question: question || key,
       options: (field.oneOf ?? []).map((o: Json) => ({ label: o.title ?? String(o.const), description: o.description })),
     }));
-    const reply = await this.ask({ kind: 'question', questions }, p.toolCallId ?? p.itemId);
+    const cleaned = cleanQuestions(questions);
+    if (!cleaned.length) return { action: 'decline' };
+    const reply = await this.ask({ kind: 'question', questions: cleaned }, p.toolCallId ?? p.itemId);
     if (reply.kind === 'skip') return { action: 'cancel' };
     if (reply.kind !== 'answer') return { action: 'decline' };
     const content: Json = Object.create(null);
@@ -424,10 +431,15 @@ export class Bridge {
       return result('已进入计划模式');
     }
     if (name === 'ExitPlanMode' || name === 'AskUserQuestion') {
-      const reply = await this.ask(name === 'ExitPlanMode' ? { kind: 'plan', plan: args.plan ?? '', planFilePath: args.planFilePath } :
-        { kind: 'question', questions: args.questions ?? [] }, toolUseId);
+      if (name === 'AskUserQuestion') {
+        const questions = cleanQuestions(args.questions);
+        if (!questions.length) return result('questions 不能为空', true);
+        const reply = await this.ask({ kind: 'question', questions }, toolUseId);
+        return result(formatCardReply(reply));
+      }
+      const reply = await this.ask({ kind: 'plan', plan: args.plan ?? '', planFilePath: args.planFilePath }, toolUseId);
       if (reply.kind === 'approve') await this.mode(false);
-      return result(JSON.stringify(reply));
+      return result(formatCardReply(reply));
     }
     const value = await this.ctx.host.callTool({ name, args, sessionId: this.spec.sessionId, turnId: this.turnId, toolUseId },
       { signal: this.controller.signal });

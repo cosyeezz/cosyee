@@ -9,6 +9,7 @@ import {
 } from '../../contract.js';
 import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
+import { cleanQuestions, formatCardReply } from '../../shared/planReply.js';
 import { effectivePolicy, policyAllowed } from './policy.js';
 import { PrivateListener } from './privateListener.js';
 import { privatePipe, StdioRelay } from './stdio.js';
@@ -237,7 +238,8 @@ export class ToolBridge {
       if (this.s.unattended) return answer('无人值守', true);
       const requestId = randomUUID();
       const kind = name === 'AskUserQuestion' ? 'question' : 'plan';
-      if (kind === 'question' && !Array.isArray(args.questions)) return answer('缺少问题', true);
+      const questions = kind === 'question' ? cleanQuestions(args.questions) : [];
+      if (kind === 'question' && !questions.length) return answer('questions 不能为空', true);
       return await new Promise<CosyeeToolResult>(resolve => {
         const finish = (text: string) => {
           this.waiting.delete(requestId);
@@ -251,7 +253,7 @@ export class ToolBridge {
         this.waiting.set(requestId, { kind, finish });
         cancel.addEventListener('abort', aborted, { once: true });
         const base = { requestId, toolUseId, at: Date.now() };
-        this.emit({ kind: 'request', data: kind === 'question' ? { ...base, kind, questions: args.questions as import('@cosyee/shared').AskQuestion[] }
+        this.emit({ kind: 'request', data: kind === 'question' ? { ...base, kind, questions }
           : { ...base, kind, plan: String(args.plan ?? ''), planFilePath: typeof args.planFilePath === 'string' ? args.planFilePath : undefined } });
       });
     }
@@ -268,8 +270,7 @@ export class ToolBridge {
     if (!q) return { ok: false, reason: 'stale' };
     if (reply.kind !== 'skip' && (reply.kind === 'answer') !== (q.kind === 'question')) return { ok: false, reason: 'invalid' };
     if (reply.kind === 'approve') this.plan(false);
-    q.finish(reply.kind === 'answer' ? JSON.stringify(reply.answers) : reply.kind === 'skip' ? reply.message ?? '已跳过'
-      : reply.kind === 'approve' ? '计划已批准' : reply.feedback);
+    q.finish(formatCardReply(reply));
     this.emit({ kind: 'request.closed', data: { requestId: id, reason: 'answered' } });
     return { ok: true };
   }

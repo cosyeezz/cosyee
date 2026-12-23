@@ -9,6 +9,7 @@ import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
   type SessionParent,
 } from '../contract.js';
+import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
 import { HeldQueue } from './heldQueue.js';
@@ -2276,8 +2277,7 @@ export class Session implements EngineSession {
       const r = this.current.requests.find((r) => r.requestId === requestId);
       if (!r) return { ok: false, reason: 'stale' };
       if (r.stale || this.failedStart?.reused.has(requestId)) {
-        const text = reply.kind === 'answer' ? JSON.stringify(reply.answers) : reply.kind === 'revise'
-          ? reply.feedback : reply.kind === 'approve' ? '批准计划' : reply.message ?? '跳过问题';
+        const text = formatCardReply(reply);
         const result = await this.submit({
           messageId: 'reply-' + requestId, content: [{ type: 'text', text }], meta: { requestId },
         }, requestId);
