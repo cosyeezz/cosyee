@@ -75,7 +75,7 @@ it('宿主启动取消只停止一次独占进程，不接管启动外的进程'
 
 it('宿主 Codex 的 B 提交后取消首租户 A，B 仍能完成一轮，共享进程由池回收', async () => {
   const { ctx, account, workers } = await host();
-  const driver = createCodexDriver({ ...ctx, cli: { command: 'fake' } });
+  const driver = createCodexDriver({ ...ctx, cli: { command: 'fake', version: '0.175.0' } });
   const spec: DriverStart = {
     cwd: process.cwd(), account, kind: 'delegate', sessionId: 'a', systemPrompt: '', unattended: false, ephemeral: false,
     resources: { revision: '1', skills: [], mcp: [], tools: {}, cosyeeTools: [] },

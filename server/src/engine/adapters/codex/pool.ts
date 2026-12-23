@@ -1,5 +1,6 @@
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
-import { MIN_CODEX_VERSION, parseModelPage, versionLess } from '../../../delegate/codexProtocol.js';
+import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
+  versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverAccount, type DriverContext } from '../../contract.js';
 import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope.js';
 import { SHAPE_TOOL } from './common/resources.js';
@@ -19,11 +20,11 @@ const shapeHook = 'hooks.PostToolUse=[{matcher=".*",hooks=[{type="mcp_tool",serv
 const NATIVE_TOOLS_KEY = 'features.multi_agent_v2.disable_native_tools';
 const NATIVE_TOOLS_MIN = '0.163.0';
 
-/** 关闭原生子代理的启动配置，与委派侧 codexNativeSubagentArgs 逐项一致。版本未知按全量，低于 0.163.0 不认识最后一项。 */
+/** 关闭原生子代理的启动配置，与委派侧 codexNativeSubagentArgs 逐项一致。低于 0.163.0 不认识最后一项，版本未知时也不传，握手确认后再补。 */
 export function nativeSubagentConfig(version?: string | null): string[] {
   const config = ['features.multi_agent_v2=false', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
     'agents.enabled=false'];
-  if (!versionLess(version ?? NATIVE_TOOLS_MIN, NATIVE_TOOLS_MIN)) config.push(NATIVE_TOOLS_KEY + '=true');
+  if (version && !versionLess(version, NATIVE_TOOLS_MIN)) config.push(NATIVE_TOOLS_KEY + '=true');
   return config;
 }
 
@@ -83,12 +84,16 @@ export class CodexPool {
   constructor(private ctx: DriverContext, private cli?: Cli, private idleMs?: number) {}
 
   async open(account: DriverAccount, cwd: string, textOnly = false, hidden: string[] = [], signal?: AbortSignal,
-    worker?: Worker, shaping = false): Promise<Rpc> {
+    worker?: Worker, shaping = false, confirmed?: string): Promise<Rpc> {
     const cli = await locate(this.ctx, 'codex', this.cli);
     checkCancelled(signal);
-    const hooks = shaping && !!cli.version && !versionLess(cli.version, HOOKS_MIN);
+    const known = confirmed ?? cli.version;
+    const tooOld = (v: string) => fault('ENGINE_UNAVAILABLE', codexVersionTooOldMessage(v));
+    if (known && versionLess(known, MIN_CODEX_VERSION)) throw tooOld(known);
+    const native = nativeSubagentConfig(known);
+    const hooks = shaping && !!known && !versionLess(known, HOOKS_MIN);
     const config = ['cli_auth_credentials_store="file"', ...disabled.map(k => k + '=' + (hooks && k === 'features.hooks')),
-      ...nativeSubagentConfig(cli.version), 'skills.include_instructions=false',
+      ...native, 'skills.include_instructions=false',
       'skills.bundled.enabled=false', 'tools.experimental_request_user_input.enabled=false'];
     // 原生工具开关已按版本写入，不重复传；旧版的文本模式由握手后的版本检查拒绝。
     if (textOnly) {
@@ -109,16 +114,26 @@ export class CodexPool {
       const windows = limits(p);
       if (windows) this.rates.set(account.accountId, { at: Date.now(), windows });
     };
+    let shaken = false;
     try {
       const res = await rpc.call('initialize', {
         clientInfo: { name: 'cosyee', version: '1' }, capabilities: { experimentalApi: textOnly, requestAttestation: false },
       }, undefined, undefined, signal);
+      shaken = true;
       checkCancelled(signal);
+      const version = codexHandshakeVersion(res?.userAgent) ?? known;
+      if (!version) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN);
+      if (versionLess(version, MIN_CODEX_VERSION)) throw tooOld(version);
+      if (nativeSubagentConfig(version).length !== native.length) {
+        // 只在握手成功并确认了版本时重开一次；启动和握手报错都不重试。
+        if (confirmed) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN);
+        await rpc.stop();
+        checkCancelled(signal);
+        return await this.open(account, cwd, textOnly, hidden, signal, worker, shaping, version);
+      }
       rpc.notify('initialized', {});
-      const version = /(\d+\.\d+\.\d+)/.exec(res.userAgent)?.[1] ?? cli.version;
-      if (version && versionLess(version, MIN_CODEX_VERSION)) throw fault('ENGINE_UNAVAILABLE', 'Codex 版本过低');
       if (textOnly) {
-        if (!version || versionLess(version, '0.175.0')) throw fault('UNSUPPORTED', '当前 Codex 不支持安全文本模式');
+        if (versionLess(version, '0.175.0')) throw fault('UNSUPPORTED', '当前 Codex 不支持安全文本模式');
         const { config } = await rpc.call('config/read', { cwd }, undefined, undefined, signal);
         checkCancelled(signal);
         if (!config || typeof config !== 'object') throw fault('UNSUPPORTED', '无法核实文本模式配置');
@@ -126,11 +141,17 @@ export class CodexPool {
         if (inherited.length) {
           if (hidden.length) throw fault('UNSUPPORTED', '无法关闭文本模式的 MCP 服务');
           await rpc.stop();
-          return await this.open(account, cwd, true, inherited, signal, worker);
+          return await this.open(account, cwd, true, inherited, signal, worker, false, version);
         }
       }
       return rpc;
-    } catch (e) { await rpc.cleanup('启动撤回'); throw e; }
+    } catch (e) {
+      const died = !known && !shaken && !signal?.aborted && rpc.closed;
+      await rpc.cleanup('启动撤回');
+      // 0.144.x 及更早不认识共用参数，会在握手前退出；原错误一并带上，不据此重试。
+      if (died) throw fault('ENGINE_UNAVAILABLE', CODEX_VERSION_UNKNOWN + '（' + (e instanceof Error ? e.message : String(e)) + '）');
+      throw e;
+    }
   }
 
   private prune(key: string, group: Group) {

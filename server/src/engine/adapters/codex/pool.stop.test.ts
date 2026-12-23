@@ -86,7 +86,7 @@ function fixture() {
   }
   const children: ControlledProcess[] = [];
   const ctx: DriverContext = {
-    workDir: cwd, machine: 'fake', platform: process.platform, cli: { command: 'fake' },
+    workDir: cwd, machine: 'fake', platform: process.platform, cli: { command: 'fake', version: '0.175.0' },
     log(...args) { logs.push(args); return setup.onLog() as void; },
     host: { async call() { return []; }, async api() { throw Error(); }, async callTool() { throw Error(); } },
     async fetch() { throw Error('unexpected fetch'); }, spawn,

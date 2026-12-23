@@ -35,7 +35,7 @@ export async function scriptedCli(type: Family, cwd: string) {
     list: () => ({ list: ['a', 'disabled'].map(id => ({ id, label: id, active: id === 'a', disabled: id !== 'a', loggedIn: true })) }),
     accountFor: (id: string) => id === 'a' ? { dir: home } : null,
   };
-  const adapter = (codex ? createCodexAdapter : createAgyAdapter)({ machine: 'local', accounts, cli: { command: 'fake-' + type } });
+  const adapter = (codex ? createCodexAdapter : createAgyAdapter)({ machine: 'local', accounts, cli: { command: 'fake-' + type, version: codex ? '0.177.1' : undefined } });
   const scripts: ScriptStep[][] = [];
   const gates = new Map<string, ReturnType<typeof barrier>>();
   const gate = (id: string) => {

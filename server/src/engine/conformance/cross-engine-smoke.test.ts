@@ -241,7 +241,7 @@ describe('Codex 停止契约', () => {
 
   it.each(['正常关闭', '提前返回', '停止被拒绝'] as const)('池内交互后%s', mode => withCli(async (cli, cwd) => {
     const pool = new CodexPool({
-      machine, workDir: cwd, platform: process.platform, cli: { command: 'fake-codex' },
+      machine, workDir: cwd, platform: process.platform, cli: { command: 'fake-codex', version: '0.177.1' },
       spawn: cli.spawn, log: vi.fn(),
       host: { async call() { return []; }, async api() { throw Error(); }, async callTool() { throw Error(); } },
       async fetch() { throw Error('禁止联网'); },

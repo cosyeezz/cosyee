@@ -73,7 +73,7 @@ function fixture(limits?: Limits) {
   const { workers, spawn } = cli();
   const cwd = process.env.COSYEE_HOME!;
   const ctx: DriverContext = {
-    workDir: cwd, machine: 'local', platform: process.platform, log() {}, spawn, cli: { command: 'fake-codex' },
+    workDir: cwd, machine: 'local', platform: process.platform, log() {}, spawn, cli: { command: 'fake-codex', version: '0.175.0' },
     host: { async call() { return []; }, async api() { throw Error(); }, async callTool() { throw Error(); } },
     async fetch() { throw Error('unexpected fetch'); },
   };
@@ -112,7 +112,7 @@ it('旧 CLI 仅 item/completed 时需同一原生回合，无标记调用保持�
 it('invoke 到 turn.end 走真实适配器，私有标记不进入 CLI、用户输入、实时事件、历史或重放', async () => {
   const { spawn, workers } = cli();
   const cwd = process.env.COSYEE_HOME!;
-  const adapter = createCodexAdapter({ machine: 'local', cli: { command: 'fake-codex' }, accounts: {
+  const adapter = createCodexAdapter({ machine: 'local', cli: { command: 'fake-codex', version: '0.175.0' }, accounts: {
     list: () => ({ list: [{ id: 'a', label: 'fixture', active: true, loggedIn: true }] }),
     accountFor: () => ({ dir: cwd }),
   } });

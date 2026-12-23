@@ -73,7 +73,7 @@ function fixture(limits?: Limits) {
   const { workers, spawn } = cli();
   const cwd = process.env.COSYEE_HOME!;
   const ctx: DriverContext = {
-    workDir: cwd, machine: 'local', platform: process.platform, log() {}, spawn, cli: { command: 'fake-codex' },
+    workDir: cwd, machine: 'local', platform: process.platform, log() {}, spawn, cli: { command: 'fake-codex', version: '0.175.0' },
     host: { async call() { return []; }, async api() { throw Error(); }, async callTool() { throw Error(); } },
     async fetch() { throw Error('unexpected fetch'); },
   };

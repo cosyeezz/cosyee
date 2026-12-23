@@ -585,7 +585,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       return ee;
     });
 
-    const pool = new CodexPool({ spawn: spawn as any, kill, cancelGraceMs: 2000 });
+    const pool = new CodexPool({ spawn: spawn as any, kill, cancelGraceMs: 2000, versionOf: () => '0.179.0' });
     cleanups.push(() => pool.dispose());
     const backend = new CodexBackend({
       pool,

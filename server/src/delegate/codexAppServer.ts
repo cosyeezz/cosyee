@@ -24,6 +24,9 @@ import { nativeCompactTokens } from './compact.js';
 import { CodexTurnTranslator, ZERO_USAGE, parseCodexModels } from './codexEvents.js';
 import {
   type CodexAccountInfo,
+  CODEX_VERSION_UNKNOWN,
+  codexHandshakeVersion,
+  codexVersionTooOldMessage,
   MIN_CODEX_VERSION,
   N,
   type ModelListPage,
@@ -189,7 +192,7 @@ export interface Ctx {
   backend?: 'codex';
   onServerRequest?: (method: string, params: unknown) => unknown | Promise<unknown>;
   extraArgs?: string[];
-  /** 当前 Codex 版本（用于按版本裁剪原生子代理禁用参数）；null/缺省按不放开原生子代理处理 */
+  /** 探测到的 Codex 版本，决定原生子代理禁用参数；null/缺省表示未知，握手后再确认 */
   version?: string | null;
   skipDelegateArgs?: boolean;
   textOnly: boolean;
@@ -355,17 +358,11 @@ export const CODEX_DELEGATE_DISABLED_FEATURES = [
 
 export const CODEX_DISABLE_NATIVE_TOOLS_MIN = '0.163.0';
 
-/** 旧版 Codex 的明确升级提示（主会话与委派创建进程前共用）。 */
-export function codexVersionTooOldMessage(version: string): string {
-  return `Codex CLI 版本过低（${version}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`;
-}
-
 /**
  * 原生子代理禁用参数，按版本分层：
  * - 所有支持的版本（>= 0.145.0）：关闭 multi_agent_v2 特性 + 线程上限压到 1 + agents.enabled=false；
  * - >= 0.163.0：再加 features.multi_agent_v2.disable_native_tools=true（0.145.0–0.162.x 无此字段会报错）。
- * 省略 version 或版本未知（null）都按当前全量参数启动：不默许未知版本时放开原生子代理；
- * 探测到旧版时才按旧版支持的子集裁剪。
+ * 版本未知时只传各版本共用的前三项，由 CodexProc 握手后按实际版本补齐；确认不了就拒绝，不放开原生子代理。
  */
 export function codexNativeSubagentArgs(version?: string | null): string[] {
   const args = [
@@ -373,8 +370,7 @@ export function codexNativeSubagentArgs(version?: string | null): string[] {
     '-c', 'features.multi_agent_v2.max_concurrent_threads_per_session=1',
     '-c', 'agents.enabled=false',
   ];
-  const v = version ?? CODEX_DISABLE_NATIVE_TOOLS_MIN;
-  if (!versionLess(v, CODEX_DISABLE_NATIVE_TOOLS_MIN)) {
+  if (version && !versionLess(version, CODEX_DISABLE_NATIVE_TOOLS_MIN)) {
     args.push('-c', 'features.multi_agent_v2.disable_native_tools=true');
   }
   return args;
@@ -383,7 +379,6 @@ export function codexNativeSubagentArgs(version?: string | null): string[] {
 /** 功能开关名单 = 默认 ∪ 覆盖禁用的 − 覆盖放开的；线程上限、skill、提问工具这些固定参数不受覆盖影响 */
 export function codexDelegateFeatureArgs(
   tuning: DelegateTuning = EMPTY_DELEGATE_TUNING,
-  version?: string | null,
 ): string[] {
   const args: string[] = [];
   for (const f of tunedDenyList(CODEX_DELEGATE_DISABLED_FEATURES, 'codex', tuning)) {
@@ -396,12 +391,11 @@ export function codexDelegateFeatureArgs(
     'skills.bundled.enabled=false',
     '-c',
     'tools.experimental_request_user_input.enabled=false',
-    ...codexNativeSubagentArgs(version),
   );
   return args;
 }
 
-/** 没有覆盖时的参数 */
+/** 没有覆盖时的参数，不含按版本变化的原生子代理禁用项 */
 export const DELEGATE_FEATURE_ARGS: readonly string[] = codexDelegateFeatureArgs();
 
 /** 一个常驻 codex app-server 进程 + 它上面的 JSON-RPC 连接 */
@@ -458,25 +452,56 @@ export class CodexProc {
     const featureArgs = ctx.skipDelegateArgs ? [] : ctx.textOnly
       ? [
           ...DELEGATE_FEATURE_ARGS,
-          ...Object.entries(TEXT_ONLY_CONFIG).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
+          // 原生子代理禁用项统一加在末尾，这里跳过，避免同一个键传两次
+          ...Object.entries(TEXT_ONLY_CONFIG).filter(([key]) => !key.startsWith('features.multi_agent_v2.'))
+            .flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]),
           ...(isWin ? ['-c', 'windows.sandbox="unelevated"'] : []),
         ]
-      : [...codexDelegateFeatureArgs(getDelegateTuning(), ctx.version), ...codexBrowserCallerArgs(this.browserCaller)];
+      : [...codexDelegateFeatureArgs(getDelegateTuning()), ...codexBrowserCallerArgs(this.browserCaller)];
     // 额外参数放在固定功能参数之前，确保原生子代理禁用等固定项不会被覆盖
-    const args = [...codexAccountArgs(account.dir), ...(ctx.extraArgs ?? []), ...featureArgs];
+    const base = [...codexAccountArgs(account.dir), ...(ctx.extraArgs ?? []), ...featureArgs];
+    // 文本模式本来就要求 0.175.0 以上，直接用全量参数。
+    let version = ctx.textOnly ? CODEX_DISABLE_NATIVE_TOOLS_MIN : ctx.version;
+    let args = [...base, ...codexNativeSubagentArgs(version)];
+    const reopen = async (next: string[]) => {
+      await this.closeBootstrapProcess();
+      if (proxyPending()) await waitProxyReady();
+      if (this.dead) throw this.deathError;
+      this.connect(info.execPath, cwd, next);
+    };
     this.connect(info.execPath, cwd, args);
-    this.ready = this.initialize()
-      .then(async () => {
+    this.ready = this.handshake()
+      .catch((error) => {
+        // 0.144.x 及更早不认识共用参数，会在握手前退出；原错误一并带上，不据此重试。
+        if (!version && !ctx.textOnly && this.unexpectedExit) throw new Error(`${CODEX_VERSION_UNKNOWN}\n${errMsg(error)}`);
+        throw error;
+      })
+      .then(async (actual) => {
+        if (!ctx.textOnly) {
+          const confirm = (v: string | null | undefined): string => {
+            if (!v) throw new Error(CODEX_VERSION_UNKNOWN);
+            if (versionLess(v, MIN_CODEX_VERSION)) throw new Error(codexVersionTooOldMessage(v));
+            return v;
+          };
+          const fits = (v: string) => codexNativeSubagentArgs(v).length === codexNativeSubagentArgs(version).length;
+          const first = confirm(actual ?? version);
+          if (!fits(first)) {
+            // 只在握手成功并确认了版本时重开一次；启动和握手报错都不重试。
+            version = first;
+            args = [...base, ...codexNativeSubagentArgs(version)];
+            await reopen(args);
+            if (!fits(confirm(await this.handshake() ?? version))) throw new Error(CODEX_VERSION_UNKNOWN);
+          }
+        }
+        this.notify('initialized');
         if (ctx.textOnly) {
           const active = await this.enabledMcpServers(cwd);
           if (active.length) {
             // 覆盖表按字面量匹配服务名，包括名称中的点；空表无法清除继承的服务。
             const servers = active.map((name) => `${JSON.stringify(name)}={ enabled=false }`).join(', ');
-            await this.closeBootstrapProcess();
-            if (proxyPending()) await waitProxyReady();
-            if (this.dead) throw this.deathError;
-            this.connect(info.execPath, cwd, [...args, '-c', `mcp_servers={ ${servers} }`]);
-            await this.initialize();
+            await reopen([...args, '-c', `mcp_servers={ ${servers} }`]);
+            await this.handshake();
+            this.notify('initialized');
             if ((await this.enabledMcpServers(cwd)).length) throw new Error('无法关闭 Codex 文本模式继承的 MCP 服务');
           }
         }
@@ -490,17 +515,18 @@ export class CodexProc {
     this.ready.catch(() => {});
   }
 
-  private async initialize(): Promise<void> {
+  /** 返回握手里的实际版本；确认参数合适后再由调用方发 initialized */
+  private async handshake(): Promise<string | null> {
     const response = await this.request<{ userAgent?: string }>('initialize', {
       clientInfo: CLIENT_INFO,
       capabilities: { experimentalApi: this.ctx.textOnly, requestAttestation: false },
     });
+    const version = codexHandshakeVersion(response?.userAgent);
     if (this.ctx.textOnly) {
       // 老版本可能忽略未知字段，不能仅凭 thread/start 返回成功判断 environments 已生效。
-      const version = typeof response?.userAgent === 'string' ? /^[^/]+\/(\d+\.\d+\.\d+)\s/.exec(response.userAgent)?.[1] : undefined;
       if (!version || versionLess(version, '0.175.0')) throw new Error(TEXT_ONLY_UNSUPPORTED);
     }
-    this.notify('initialized');
+    return version;
   }
 
   async enabledMcpServers(cwd: string): Promise<string[]> {
