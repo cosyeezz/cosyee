@@ -2800,7 +2800,23 @@ async function assembleServer(
   });
   let observability: ObservabilityHost | undefined;
   const handler = createHandler({
-    features: featureApi(store, features),
+    features: featureApi(store, features, {
+      home: sessionHome,
+      resolveMemberLabels: async () => {
+        const map = new Map<string, string>();
+        const [accts, profiles] = await Promise.all([
+          topologySources.accounts().catch(() => []),
+          topologySources.browsers.list().catch(() => []),
+        ]);
+        for (const a of accts) {
+          map.set(`account:${a.ref.type}:${a.ref.accountId}`, a.label);
+        }
+        for (const p of profiles) {
+          map.set(`browser:${p.profileId}`, p.label);
+        }
+        return map;
+      },
+    }),
     engineApi: dual ? {
       get registry() { return dual.local.registry; },
       ownsChat(id, machine) {

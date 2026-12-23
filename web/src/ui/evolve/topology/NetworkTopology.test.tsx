@@ -895,4 +895,90 @@ describe('NetworkTopology 接线管理与虚拟机', () => {
     expect(labels).not.toContain('停止');
     expect(labels).toContain('关闭');
   });
+
+  it('readOnly 模式下已绑定账号和浏览器可解除且必须经确认框，未绑定成员与其他控件均禁用', async () => {
+    const base = makeView();
+    const readOnlyView = makeView({
+      readOnly: true,
+      members: [
+        {
+          member: { kind: 'account', type: 'codex', accountId: 'a1' }, label: '工作号', groupLabel: 'Codex',
+          icon: 'codex', namespaceId: 'ns-1', locked: '未启用虚拟机执行环境', unbindOnly: true, active: 0,
+        },
+        {
+          member: { kind: 'account', type: 'claude', accountId: 'a2' }, label: '直连号', groupLabel: 'Claude',
+          icon: 'claude', namespaceId: null, locked: '未启用虚拟机执行环境', active: 0,
+        },
+        {
+          member: { kind: 'browser', profileId: 'p1' }, label: '主浏览器', groupLabel: '浏览器',
+          namespaceId: 'ns-1', locked: '未启用虚拟机执行环境', unbindOnly: true, active: 0,
+        },
+      ],
+    });
+    const pre: any[] = [];
+    const applied: any[] = [];
+    await mount(true, readOnlyView, (url, body, state) => {
+      if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
+      if (url === TOPOLOGY_ROUTES.preview) {
+        pre.push(body);
+        const kind = body.changes[0]?.member?.kind;
+        return reply(200, makeImpact({
+          token: `tok-${pre.length}`,
+          warnings: [kind === 'browser' ? '解除后该浏览器走本机网络' : '解除后该账号走本机网络'],
+          moves: [{ member: body.changes[0].member, label: kind === 'browser' ? '主浏览器' : '工作号', from: 'ns-1', to: null }],
+        }));
+      }
+      if (url === TOPOLOGY_ROUTES.apply) {
+        applied.push(body);
+        const target = body.changes[0].member;
+        state.view = {
+          ...state.view,
+          version: state.view.version + 1,
+          members: state.view.members.map(m =>
+            JSON.stringify(m.member) === JSON.stringify(target) ? { ...m, namespaceId: null, unbindOnly: undefined } : m),
+        };
+        return reply(200, state.view);
+      }
+      throw new Error('unexpected ' + url);
+    });
+
+    // 其他控件禁用
+    expect(q<HTMLButtonElement>('#create').disabled).toBe(true);
+    expect(q<HTMLButtonElement>('#node-n-us').disabled).toBe(true);
+    expect(q<HTMLButtonElement>('#exit-0').disabled).toBe(true);
+    expect(q<HTMLButtonElement>('#pick-0-Codex').disabled).toBe(true);
+    expect(q('[data-account="account:claude:a2"]').querySelector('button')).toBeNull();
+
+    // 已绑定账号点击解除 → 先出确认框（含“解除后该账号走本机网络”），未确认前不发 apply
+    click(q('#unbind-0'));
+    await flush();
+    expect(pre).toHaveLength(1);
+    expect(applied).toHaveLength(0);
+    expect(dialogTitle()).toBe('工作号 → 直连');
+    expect(q('#dialog').textContent).toContain('解除后该账号走本机网络');
+    click(buttonExact('确认应用'));
+    await flush();
+    expect(applied).toHaveLength(1);
+    expect(applied[0].changes).toEqual([{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a1' }, namespaceId: null }]);
+
+    // 接线管理中：已绑定浏览器可点“解除绑定”，其他按钮均禁用
+    click(q('#manage'));
+    expect(dialogTitle()).toBe('接线管理');
+    expect(buttonExact('添加节点', q('#dialog')).disabled).toBe(true);
+    expect(buttonExact('添加订阅', q('#dialog')).disabled).toBe(true);
+    const browserRow = rowFor('主浏览器');
+    const unbindBtn = buttonExact('解除绑定', browserRow);
+    expect(unbindBtn.disabled).toBe(false);
+    expect(buttonExact('工作', browserRow).disabled).toBe(true);
+
+    click(unbindBtn);
+    await flush();
+    expect(applied).toHaveLength(1);
+    expect(q('#dialog').textContent).toContain('解除后该浏览器走本机网络');
+    click(buttonExact('确认应用'));
+    await flush();
+    expect(applied).toHaveLength(2);
+    expect(applied[1].changes).toEqual([{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: null }]);
+    expect(base.version).toBe(1);
+  });
 });

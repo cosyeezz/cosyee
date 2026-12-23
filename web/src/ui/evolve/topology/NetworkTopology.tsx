@@ -641,7 +641,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
   const onGraphPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     if (dragRef.current || (e.button != null && e.button !== 0) || e.isPrimary === false) return;
     const current = model.snapshot().view;
-    if (!current) return;
+    if (!current || current.readOnly) return;
     const target = e.target as Element | null;
     const source = target?.closest<HTMLElement>('.jack,button.identity');
     if (!source) return;
@@ -862,6 +862,8 @@ export function NetworkTopology({ active }: { active: boolean }) {
     height: `${layout.full}px`,
   } as CSSProperties) : undefined;
 
+  const readOnly = !!view?.readOnly;
+
   const renderAccount = (member: LayoutMember) => {
     const info = member.info;
     const activeOn = info.active > 0;
@@ -869,6 +871,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
     const label = info.label;
     const groupLabel = groupLabelOf(info);
     const locked = info.locked;
+    const unbindOnly = !!info.unbindOnly && info.namespaceId !== null;
     const classes = `account ${member.variant === 'member' ? 'member' : ''} ${member.h < 86 ? 'dense' : ''} ${activeOn ? 'lit' : ''}`;
     const key = topologyMemberKey(info.member);
     const sessions = `${info.active} ${browser ? '页签' : '会话'}`;
@@ -918,7 +921,9 @@ export function NetworkTopology({ active }: { active: boolean }) {
       <>
         <i className="led" />
         <span className="mname">{label}</span>
-        {locked ? <span className="lock" title={locked}>{locked}</span> : <ProtoIcon name="down" className="down" />}
+        {unbindOnly
+          ? <span className="lock" title={locked || '仅允许解除绑定'}>解除绑定</span>
+          : locked ? <span className="lock" title={locked}>{locked}</span> : <ProtoIcon name="down" className="down" />}
       </>
     );
     return (
@@ -930,7 +935,22 @@ export function NetworkTopology({ active }: { active: boolean }) {
         data-ns={info.namespaceId ?? ''}
         style={boxStyle(member.x, member.y, member.w, member.h)}
       >
-        {locked ? (
+        {unbindOnly ? (
+          <button
+            type="button"
+            className="identity"
+            id={`unbind-${member.index}`}
+            data-member-key={key}
+            aria-label={`${label}，解除绑定`}
+            title={`${label} · 解除绑定`}
+            onClick={() => {
+              void submitChanges(
+                [{ op: 'bind', member: info.member, namespaceId: null }],
+                `${info.label} 已改为直连`,
+              );
+            }}
+          >{identityContent}</button>
+        ) : locked ? (
           <div className="identity" title={`${label} · 已锁定：${locked}`}>{identityContent}</div>
         ) : (
           <button
@@ -990,6 +1010,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
                 type="button"
                 className="create"
                 id="create"
+                disabled={readOnly}
                 onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}
               >＋ 新增 Namespace</button>
             </>
@@ -1019,6 +1040,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
           id={`node-${safeId(node.id)}`}
           className="node"
           data-node={node.id}
+          disabled={readOnly}
           title={`${node.name}${item.location && item.location !== '未核验' ? ` · ${item.location}` : ''}，点击更换代理`}
           aria-label={`${ownerNames} 的代理节点 ${node.name}，点击更换`}
           aria-haspopup="dialog"
@@ -1107,6 +1129,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
       return (
         <VmContent
           vm={view.vm}
+          readOnly={readOnly}
           busy={busy}
           error={snapshot.error}
           onAction={(action: VmAction) => { void model.run({ action }); }}
@@ -1217,6 +1240,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
                               data-pick={type.label}
                               data-group={z.n}
                               data-key={type.key}
+                              disabled={readOnly}
                               onClick={e => openPick(z.n, type.key, type.label, e.currentTarget)}
                             >选择账号</button>
                           </div>
@@ -1231,6 +1255,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
                           id={`port-${z.n}`}
                           className="jack"
                           data-exit={z.n}
+                          disabled={readOnly}
                           style={boxStyle(layout.nsEnd, z.cy)}
                           title="拖到代理节点接线，或点击选择节点"
                           aria-label={`${z.ns.name} 的接线端口，点击选择节点`}
@@ -1258,6 +1283,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
                               className="add"
                               id={`add-${z.n}`}
                               data-add={z.n}
+                              disabled={readOnly}
                               onClick={e => openAddType(z.n, e.currentTarget)}
                             >添加代理类型</button>
                           ) : null}
@@ -1266,6 +1292,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
                             id={`exit-${z.n}`}
                             className="assign"
                             data-exit={z.n}
+                            disabled={readOnly}
                             title={`更换 ${z.ns.name} 的代理节点`}
                             aria-haspopup="dialog"
                             aria-label={`更换 ${z.ns.name} 的代理节点`}
@@ -1288,6 +1315,7 @@ export function NetworkTopology({ active }: { active: boolean }) {
                           className="blank"
                           data-exit={z.n}
                           id={`free-${z.n}`}
+                          disabled={readOnly}
                           style={boxStyle(layout.nodeX, z.cy - 24, layout.nodeW, 48)}
                           onClick={e => openProxyMenu(z.n, e.currentTarget)}
                         >未接线</button>

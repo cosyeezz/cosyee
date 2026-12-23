@@ -512,9 +512,13 @@ export function ManageContent({
   const [subQuery, setSubQuery] = useState('');
   const [subPage, setSubPage] = useState(0);
   const disabled = !!busy;
+  const readOnly = !!view.readOnly;
+
+  const canUnbindOnly = (info: TopologyMemberInfo) => !!info.unbindOnly && info.namespaceId !== null;
 
   const bindMember = (info: TopologyMemberInfo, namespaceId: string | null) => {
-    if (disabled || info.locked || info.namespaceId === namespaceId) return;
+    const allowUnbind = namespaceId === null && canUnbindOnly(info);
+    if (disabled || (readOnly && !allowUnbind) || (!allowUnbind && info.locked) || info.namespaceId === namespaceId) return;
     const target = namespaceId === null ? '直连' : namespaceName(view, namespaceId);
     onSubmitChanges(
       [{ op: 'bind', member: info.member, namespaceId }],
@@ -522,7 +526,7 @@ export function ManageContent({
     );
   };
   const setExit = (ns: TopologyNamespace, nodeId: string | null) => {
-    if (disabled || ns.nodeId === nodeId) return;
+    if (disabled || readOnly || ns.nodeId === nodeId) return;
     const node = nodeId ? view.nodes.find(n => n.id === nodeId) : undefined;
     onSubmitChanges(
       [{ op: 'namespace.node', id: ns.id, nodeId }],
@@ -575,15 +579,15 @@ export function ManageContent({
               <button
                 type="button"
                 aria-pressed={info.namespaceId === null}
-                disabled={disabled || !!info.locked}
+                disabled={disabled || (canUnbindOnly(info) ? false : (readOnly || !!info.locked))}
                 onClick={() => bindMember(info, null)}
-              >直连</button>
+              >{canUnbindOnly(info) ? '解除绑定' : '直连'}</button>
               {view.namespaces.map(ns => (
                 <button
                   type="button"
                   key={ns.id}
                   aria-pressed={info.namespaceId === ns.id}
-                  disabled={disabled || !!info.locked}
+                  disabled={disabled || readOnly || !!info.locked}
                   onClick={() => bindMember(info, ns.id)}
                 >{ns.name}</button>
               ))}
@@ -607,7 +611,7 @@ export function ManageContent({
                 <button
                   type="button"
                   aria-pressed={ns.nodeId === null}
-                  disabled={disabled}
+                  disabled={disabled || readOnly}
                   onClick={() => setExit(ns, null)}
                 >无</button>
                 {view.nodes.length <= 12
@@ -616,7 +620,7 @@ export function ManageContent({
                       type="button"
                       key={node.id}
                       aria-pressed={ns.nodeId === node.id}
-                      disabled={disabled}
+                      disabled={disabled || readOnly}
                       onClick={() => setExit(ns, node.id)}
                     >{node.name}</button>
                   ))
@@ -624,7 +628,7 @@ export function ManageContent({
                     <button
                       type="button"
                       aria-pressed={ns.nodeId !== null}
-                      disabled={disabled}
+                      disabled={disabled || readOnly}
                       onClick={e => onOpenProxyMenu(n, e.currentTarget)}
                     >选择…</button>
                   )}
@@ -644,7 +648,7 @@ export function ManageContent({
             <button
               type="button"
               className="action"
-              disabled={disabled}
+              disabled={disabled || readOnly}
               onClick={() => onOpenEditor({ kind: 'node.add' })}
             >添加节点</button>
           </div>
@@ -662,7 +666,7 @@ export function ManageContent({
                 type="button"
                 className="quiet"
                 aria-label="导入旧内置代理"
-                disabled={disabled}
+                disabled={disabled || readOnly}
                 onClick={() => onSubmitChanges([{ op: 'legacy.import' }], '已导入旧内置代理')}
               >导入</button>
             </div>
@@ -694,17 +698,17 @@ export function ManageContent({
             <div className="seg">
               <button
                 type="button"
-                disabled={disabled || node.state === 'testing'}
+                disabled={disabled || readOnly || node.state === 'testing'}
                 onClick={() => onTestNode(node)}
               >{node.state === 'testing' ? '测速中' : '测速'}</button>
               <button
                 type="button"
-                disabled={disabled}
+                disabled={disabled || readOnly}
                 onClick={() => onOpenEditor({ kind: 'node.rename', node })}
               >改名</button>
               <button
                 type="button"
-                disabled={disabled}
+                disabled={disabled || readOnly}
                 onClick={() => onDeleteNode(node)}
               >删除</button>
             </div>
@@ -732,7 +736,7 @@ export function ManageContent({
             <button
               type="button"
               className="action"
-              disabled={disabled}
+              disabled={disabled || readOnly}
               onClick={() => onOpenEditor({ kind: 'subscription.add' })}
             >添加订阅</button>
           </div>
@@ -763,12 +767,12 @@ export function ManageContent({
             <div className="seg">
               <button
                 type="button"
-                disabled={disabled}
+                disabled={disabled || readOnly}
                 onClick={() => onSubmitChanges([{ op: 'subscription.refresh', id: sub.id }], `已更新订阅 ${sub.name}`)}
               >更新</button>
               <button
                 type="button"
-                disabled={disabled}
+                disabled={disabled || readOnly}
                 onClick={() => onDeleteSub(sub)}
               >删除</button>
             </div>
@@ -796,13 +800,14 @@ export function ManageContent({
 
 export interface VmProps {
   vm: EngineVmStatus;
+  readOnly?: boolean;
   busy?: string;
   error?: string;
   onAction: (action: VmAction) => void;
   onClose: () => void;
 }
 
-export function VmContent({ vm, busy, error, onAction, onClose }: VmProps) {
+export function VmContent({ vm, readOnly, busy, error, onAction, onClose }: VmProps) {
   const unavailable = vmUnavailable(vm);
   const reason = vmUnavailableReason(vm);
   const actions: VmAction[] = [];
@@ -863,7 +868,7 @@ export function VmContent({ vm, busy, error, onAction, onClose }: VmProps) {
               type="button"
               className="action"
               key={action}
-              disabled={!!busy}
+              disabled={!!busy || !!readOnly}
               onClick={() => onAction(action)}
             >{labels[action]}</button>
           ))}

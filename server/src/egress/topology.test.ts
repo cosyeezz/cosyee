@@ -15,6 +15,8 @@ import type { Gateway, GatewayDriver } from './gateway.js';
 import { KiroPool, kiroDirectory, type KiroDriver, type KiroLaunch } from './kiro.js';
 import type { ProxySpec } from './nodes.js';
 import type { TopologyOptions } from './topology.js';
+import { acquireLock } from './lock.js';
+import { TopologyStore } from './store.js';
 import { TopologyService, type TopologyAccount } from './topology.js';
 
 const NODE_SECRET = 'NODE_SECRET_111';
@@ -855,5 +857,194 @@ describe('TopologyService', () => {
       gateways: makeGatewayDriver().driver,
     }));
     expect(e.code).toBe('EGRESS_BLOCKED');
+  });
+
+  it('readOnly 下允许解除账号（含共用登录态）与浏览器绑定，其他所有 op、混合批次、绑定到 Namespace、test、vm 均 403', async () => {
+    const home = await tempHome();
+    const store = new TopologyStore(home);
+    await store.write({
+      version: 1,
+      nodes: [
+        { id: 'n1', name: 'N1', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.1', port: 1080 } },
+        { id: 'n2', name: 'N2', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.2', port: 1080 } },
+      ],
+      subscriptions: [{ id: 's1', name: 'S1', url: 'https://sub.example/list', nodeCount: 0 }],
+      namespaces: [{ id: 'ns1', name: '出口一', nodeId: 'n1' }],
+      bindings: [
+        { kind: 'account', type: 'claude', accountId: 'a1', namespaceId: 'ns1' },
+        { kind: 'account', type: 'kiro-cli', accountId: 'a2', namespaceId: 'ns1' },
+        { kind: 'browser', profileId: 'p1', namespaceId: 'ns1' },
+      ],
+    });
+    const gateFake = makeGate();
+    const browserFake = makeBrowsers([{ profileId: 'p1', label: '主浏览器', tabs: 0 }], gateFake.order);
+    const vmFake = makeVm();
+    const service = await TopologyService.open({
+      machine: 'local', home, readOnly: true,
+      accounts: async () => [
+        account('claude', 'a1', { kiroId: 'shared-1' }),
+        account('kiro-cli', 'a2', { kiroId: 'shared-1' }),
+        account('codex', 'a3'),
+      ],
+      sessions: makeSessions([]).api, browsers: browserFake.browsers,
+      gate: gateFake.gate, vm: vmFake.vm,
+      subscriptionFetch: (async () => { throw new Error('不应联网'); }) as unknown as typeof fetch,
+      gateways: makeGatewayDriver().driver,
+    }, store);
+    services.push(service);
+
+    const viewRes = await service.handle('GET', TOPOLOGY_ROUTES.view);
+    expect(viewRes.status).toBe(200);
+    const view = viewRes.body as TopologyView;
+    expect(view.readOnly).toBe(true);
+    expect(view.members.find(m => m.member.kind === 'account' && m.member.accountId === 'a1')?.unbindOnly).toBe(true);
+    expect(view.members.find(m => m.member.kind === 'account' && m.member.accountId === 'a3')?.unbindOnly).toBeUndefined();
+    expect(view.members.find(m => m.member.kind === 'browser' && m.member.profileId === 'p1')?.unbindOnly).toBe(true);
+
+    const diskBefore = await readFile(store.file, 'utf8');
+    // 除纯解绑外，所有其他 op、绑定到 Namespace、混合批次、test、vm 全部 403 且磁盘不变
+    const forbiddenChanges: TopologyChange[][] = [
+      [{ op: 'namespace.create', id: 'ns2', name: '新组', nodeId: 'n1' }],
+      [{ op: 'namespace.rename', id: 'ns1', name: '改名' }],
+      [{ op: 'namespace.remove', id: 'ns1' }],
+      [{ op: 'namespace.node', id: 'ns1', nodeId: 'n2' }],
+      [{ op: 'node.add', id: 'n3', uri: 'socks5://203.0.113.3:1080#N3' }],
+      [{ op: 'node.rename', id: 'n1', name: 'N1X' }],
+      [{ op: 'node.remove', id: 'n2' }],
+      [{ op: 'subscription.add', id: 's2', url: 'https://sub.example/2' }],
+      [{ op: 'subscription.refresh', id: 's1' }],
+      [{ op: 'subscription.remove', id: 's1' }],
+      [{ op: 'legacy.import' }],
+      [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a3' }, namespaceId: 'ns1' }],
+      [{ op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns1' }],
+      [
+        { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
+        { op: 'namespace.rename', id: 'ns1', name: '混入' },
+      ],
+      [
+        { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
+        { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'a3' }, namespaceId: 'ns1' },
+      ],
+    ];
+    for (const changes of forbiddenChanges) {
+      expect((await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes })).status).toBe(403);
+      expect((await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes, token: 't' })).status).toBe(403);
+    }
+    expect((await service.handle('POST', TOPOLOGY_ROUTES.test, { nodeId: 'n1' })).status).toBe(403);
+    expect((await service.handle('POST', TOPOLOGY_ROUTES.vm, { action: 'start' })).status).toBe(403);
+    expect(await readFile(store.file, 'utf8')).toBe(diskBefore);
+
+    // 单个账号解除：共用登录态的成员一并列出，预览带“解除后该账号走本机网络”
+    const unbindAcct: TopologyChange[] = [
+      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
+    ];
+    const pre1 = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbindAcct });
+    expect(pre1.status).toBe(200);
+    const impact1 = pre1.body as TopologyImpact;
+    expect(impact1.blocked).toBeUndefined();
+    expect(impact1.warnings).toContain('解除后该账号走本机网络');
+    expect(impact1.moves).toEqual(expect.arrayContaining([
+      expect.objectContaining({ member: { kind: 'account', type: 'claude', accountId: 'a1' }, from: 'ns1', to: null }),
+      expect.objectContaining({ member: { kind: 'account', type: 'kiro-cli', accountId: 'a2' }, from: 'ns1', to: null, linked: true }),
+    ]));
+
+    // 写锁被外部占用时不写入
+    const held = await acquireLock(store.file + '.lock', 'other');
+    try {
+      const locked = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbindAcct, token: impact1.token });
+      expect(locked.status).toBe(409);
+      expect(await readFile(store.file, 'utf8')).toBe(diskBefore);
+    } finally {
+      await held.release();
+    }
+
+    // 令牌用过一次后失效，重新预览并应用成功，版本加一
+    const replayUsed = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbindAcct, token: impact1.token });
+    expect(replayUsed.status).toBe(409);
+
+    const pre1b = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbindAcct });
+    expect(pre1b.status).toBe(200);
+    const token1b = (pre1b.body as TopologyImpact).token;
+    const app1 = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbindAcct, token: token1b });
+    expect(app1.status).toBe(200);
+    expect((app1.body as TopologyView).version).toBe(2);
+    // 令牌一次有效
+    expect((await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 2, changes: unbindAcct, token: token1b })).status).toBe(409);
+    // 版本过期返回 409
+    expect((await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbindAcct })).status).toBe(409);
+
+    // 浏览器解除：预览带“解除后该浏览器走本机网络”，应用后版本加一并落盘确认
+    const unbindBrowser: TopologyChange[] = [
+      { op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: null },
+    ];
+    const pre2 = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 2, changes: unbindBrowser });
+    expect(pre2.status).toBe(200);
+    const impact2 = pre2.body as TopologyImpact;
+    expect(impact2.warnings).toContain('解除后该浏览器走本机网络');
+    const app2 = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 2, changes: unbindBrowser, token: impact2.token });
+    expect(app2.status).toBe(200);
+    expect((app2.body as TopologyView).version).toBe(3);
+
+    const reread = await new TopologyStore(home).read();
+    expect(reread.version).toBe(3);
+    expect(reread.bindings).toEqual([]);
+  });
+
+  it('账号与浏览器已删除的残留绑定在 readOnly 和虚拟机模式下均可见且可解除，禁止绑定到 Namespace', async () => {
+    for (const readOnly of [true, false]) {
+      const home = await tempHome();
+      const store = new TopologyStore(home);
+      await store.write({
+        version: 1,
+        nodes: [{ id: 'n1', name: 'N1', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.1', port: 1080 } }],
+        subscriptions: [],
+        namespaces: [
+          { id: 'ns1', name: '出口一', nodeId: 'n1' },
+          { id: 'ns2', name: '出口二', nodeId: 'n1' },
+        ],
+        bindings: [
+          { kind: 'account', type: 'codex', accountId: 'gone-a', namespaceId: 'ns1' },
+          { kind: 'browser', profileId: 'gone-b', namespaceId: 'ns1' },
+        ],
+      });
+      const gateFake = makeGate();
+      const browserFake = makeBrowsers([], gateFake.order);
+      const service = await TopologyService.open({
+        machine: 'local', home, readOnly,
+        accounts: async () => [],
+        sessions: makeSessions([]).api, browsers: browserFake.browsers,
+        gate: gateFake.gate, vm: makeVm().vm,
+        subscriptionFetch: (async () => { throw new Error('不应联网'); }) as unknown as typeof fetch,
+        gateways: makeGatewayDriver().driver,
+      }, store);
+      services.push(service);
+
+      const view = await service.view();
+      expect(view.members).toEqual(expect.arrayContaining([
+        expect.objectContaining({ member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, missing: true, unbindOnly: true }),
+        expect.objectContaining({ member: { kind: 'browser', profileId: 'gone-b' }, missing: true, unbindOnly: true }),
+      ]));
+
+      // 不能把残留绑定改绑到其他 Namespace（readOnly 403，虚拟机模式 400）
+      const bindGone = await service.handle('POST', TOPOLOGY_ROUTES.preview, {
+        version: 1,
+        changes: [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, namespaceId: 'ns2' }],
+      });
+      expect(bindGone.status).toBe(readOnly ? 403 : 400);
+
+      // 解除残留账号与残留浏览器绑定均成功
+      const unbind: TopologyChange[] = [
+        { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, namespaceId: null },
+        { op: 'bind', member: { kind: 'browser', profileId: 'gone-b' }, namespaceId: null },
+      ];
+      const pre = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbind });
+      expect(pre.status).toBe(200);
+      const impact = pre.body as TopologyImpact;
+      expect(impact.warnings).toContain('解除后该账号走本机网络');
+      expect(impact.warnings).toContain('解除后该浏览器走本机网络');
+      const app = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbind, token: impact.token });
+      expect(app.status).toBe(200);
+      expect((await new TopologyStore(home).read()).bindings).toEqual([]);
+    }
   });
 });

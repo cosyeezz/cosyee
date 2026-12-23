@@ -67,6 +67,22 @@ function events<T>() {
   };
 }
 
+function isReadOnlyUnbindRequest(body: unknown): boolean {
+  if (!body || typeof body !== 'object') return false;
+  const changes = (body as { changes?: unknown }).changes;
+  if (!Array.isArray(changes) || changes.length === 0) return false;
+  return changes.every(c => {
+    if (!c || typeof c !== 'object') return false;
+    const change = c as { op?: unknown; namespaceId?: unknown; member?: unknown };
+    if (change.op !== 'bind' || change.namespaceId !== null) return false;
+    const m = change.member as { kind?: unknown; type?: unknown; accountId?: unknown; profileId?: unknown } | null | undefined;
+    if (!m || typeof m !== 'object') return false;
+    if (m.kind === 'account') return typeof m.type === 'string' && typeof m.accountId === 'string';
+    if (m.kind === 'browser') return typeof m.profileId === 'string';
+    return false;
+  });
+}
+
 function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
@@ -178,13 +194,16 @@ export class TopologyService {
     const kiro = new Map<string, string>();
     const unsupported = this.o.readOnly ? '未启用虚拟机执行环境' :
       vm.state === 'unsupported' ? vm.reason || '本机不支持虚拟机' : undefined;
+    const seen = new Set<string>();
     for (const a of accounts) {
       const { type, accountId, machine } = a.ref;
       if (machine !== this.o.machine) continue;
       const member: Account = { kind: 'account', type, accountId };
-      const info = {
+      const namespaceId = this.bindings.namespaceOf(a.ref);
+      const info: TopologyMemberInfo = {
         member, label: a.label, groupLabel: a.groupLabel, icon: a.icon, locked: a.locked || unsupported,
-        namespaceId: this.bindings.namespaceOf(a.ref), active: 0,
+        ...(this.o.readOnly && namespaceId !== null && !a.locked ? { unbindOnly: true } : {}),
+        namespaceId, active: 0,
       };
       if (a.kiroId) kiro.set(key(member), a.kiroId);
       const login = a.loginId || (a.kiroId && 'kiro:' + a.kiroId);
@@ -193,6 +212,7 @@ export class TopologyService {
         group.push(info);
         groups.set(login, group);
       }
+      seen.add(key(member));
       members.push(info);
     }
     for (const group of groups.values()) {
@@ -204,10 +224,32 @@ export class TopologyService {
       }
     }
     for (const { profileId, label, tabs } of profiles) {
+      const member: TopologyMember = { kind: 'browser', profileId };
+      const namespaceId = this.browserEgress.namespaceOf(profileId);
+      seen.add(key(member));
       members.push({
-        member: { kind: 'browser', profileId }, label, groupLabel: '浏览器', active: tabs,
-        namespaceId: this.browserEgress.namespaceOf(profileId), locked: unsupported,
+        member, label, groupLabel: '浏览器', active: tabs,
+        namespaceId, locked: unsupported,
+        ...(this.o.readOnly && namespaceId !== null ? { unbindOnly: true } : {}),
       });
+    }
+    // 账号或浏览器配置已删除、只剩绑定记录的残留绑定：允许页面看到并解除绑定，不允许绑定到 Namespace。
+    for (const b of this.config.bindings) {
+      const member: TopologyMember = b.kind === 'account'
+        ? { kind: 'account', type: b.type, accountId: b.accountId }
+        : { kind: 'browser', profileId: b.profileId };
+      const k = key(member);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      members.push(b.kind === 'account'
+        ? {
+          member, label: `${b.type}:${b.accountId}（已删除）`, groupLabel: b.type,
+          namespaceId: b.namespaceId, locked: '账号已删除，只能解除绑定', unbindOnly: true, missing: true, active: 0,
+        }
+        : {
+          member, label: `浏览器 ${b.profileId}（已删除）`, groupLabel: '浏览器',
+          namespaceId: b.namespaceId, locked: '浏览器配置已删除，只能解除绑定', unbindOnly: true, missing: true, active: 0,
+        });
     }
     return { members, kiro };
   }
@@ -227,7 +269,7 @@ export class TopologyService {
     }
     const c = this.config;
     return {
-      machine: this.o.machine, version: c.version, vm, members,
+      machine: this.o.machine, version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}), vm, members,
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
       nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
       subscriptions: c.subscriptions.map(publicSubscription),
@@ -256,7 +298,7 @@ export class TopologyService {
     for (const move of moves) {
       effects.set(key(move.member), 'stop');
       const id = kiro.get(key(move.member));
-      if (id) migrations.set(id, { id, from: move.from, to: move.to });
+      if (id && !this.o.readOnly) migrations.set(id, { id, from: move.from, to: move.to });
     }
     const restart = new Set([...migrations.values()].flatMap(m => [m.from, m.to]));
     for (const { member, namespaceId } of members) {
@@ -281,9 +323,15 @@ export class TopologyService {
       browsers: browsers.map(({ profileId, label, tabs }) => ({
         profileId, label, tabs, effect: effects.get(key({ kind: 'browser', profileId }))!,
       })).sort((a, b) => a.profileId.localeCompare(b.profileId)),
-      warnings: next.namespaces.filter(n => !n.nodeId &&
-        (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
-        .map(n => n.name + ' 没有节点，成员将无法联网'),
+      warnings: [
+        ...next.namespaces.filter(n => !n.nodeId &&
+          (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
+          .map(n => n.name + ' 没有节点，成员将无法联网'),
+        ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'account')
+          ? ['解除后该账号走本机网络'] : []),
+        ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'browser')
+          ? ['解除后该浏览器走本机网络'] : []),
+      ],
     };
     const stop = affected.filter(m => effects.get(key(m)) === 'stop').sort((a, b) => key(a).localeCompare(key(b)));
     const holders = stop.filter(account).map(m => this.o.gate.holders(this.ref(m)));
@@ -379,7 +427,12 @@ export class TopologyService {
       if (this.closed) throw fault('ENGINE_UNAVAILABLE', '拓扑已关闭');
       const routes = TOPOLOGY_ROUTES;
       if (path === routes.view && method === 'GET') return { status: 200, body: await this.view() };
-      if (this.o.readOnly) return { status: 403, body: { error: fault('UNSUPPORTED', '未启用虚拟机执行环境').error } };
+      if (this.o.readOnly) {
+        const allowed = method === 'POST'
+          && (path === routes.preview || path === routes.apply)
+          && isReadOnlyUnbindRequest(body);
+        if (!allowed) return { status: 403, body: { error: fault('UNSUPPORTED', '未启用虚拟机执行环境').error } };
+      }
       check(method === 'POST' && body && typeof body === 'object');
       if (path === routes.preview) return { status: 200, body: await this.preview(body as TopologyRequest) };
       if (path === routes.apply) return { status: 200, body: await this.apply(body as TopologyApply) };

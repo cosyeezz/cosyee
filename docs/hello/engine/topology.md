@@ -7,7 +7,7 @@ paths:
 
 # 网络出口与拓扑
 
-把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。只在虚拟机执行环境里生效；没启用时页面只读，接口返回 403。
+把账号或浏览器身份绑定到一个 Namespace，它的流量就只走这个 Namespace 选定的节点。只在虚拟机执行环境里生效；没启用时页面处于只读模式（`view.readOnly`），接口仅放开纯解除绑定（`changes` 全为 `{ op: 'bind', member, namespaceId: null }` 的预览与应用），其余写操作、绑定到 Namespace、`test` 与 `vm` 均返回 403。已删除账号或浏览器的残留绑定会在视图中标记 `missing` 与 `unbindOnly`，仅允许解除绑定、禁止绑入 Namespace；任何解除绑定预览都会在 `impact.warnings` 提示“解除后该账号/浏览器走本机网络”，强制触发用户确认。
 
 ## 出口规则
 

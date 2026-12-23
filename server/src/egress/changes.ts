@@ -56,6 +56,7 @@ export async function plan(before: Configuration, changes: TopologyChange[], mem
         const who = key(memberOf(change.member));
         const info = catalog.get(who);
         check(info, '账号或浏览器身份不存在');
+        if (change.namespaceId !== null && info.missing) check(false, '账号或浏览器身份不存在');
         requested.add(who);
         if (change.namespaceId !== null) find(next.namespaces, change.namespaceId);
         for (const member of [info.member, ...info.linked ?? []]) {

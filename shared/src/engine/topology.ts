@@ -75,6 +75,10 @@ export interface TopologyMemberInfo {
   linked?: TopologyMember[];
   /** 不能放进 Namespace 的原因；有值时页面禁止拖入并显示原因 */
   locked?: string;
+  /** 非虚拟机模式或残留绑定：只能解除绑定（改为直连），不能绑入 Namespace */
+  unbindOnly?: boolean;
+  /** 账号或浏览器配置已删除、仅剩绑定记录 */
+  missing?: boolean;
   /** 正在运行的会话或页签数 */
   active: number;
 }
@@ -96,6 +100,8 @@ export interface TopologyView {
   machine: string;
   /** 配置版本；状态、延迟、进度变化不改它 */
   version: number;
+  /** 非虚拟机模式：页面只读，仅允许对已绑定成员执行解除绑定 */
+  readOnly?: boolean;
   vm: EngineVmStatus;
   namespaces: TopologyNamespace[];
   nodes: TopologyNode[];

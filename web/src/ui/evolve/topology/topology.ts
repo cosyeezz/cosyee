@@ -77,7 +77,11 @@ function describe(view: TopologyView, change: TopologyChange): Review {
       const item = view.members.find(m => topologyMemberKey(m.member) === key);
       if (!item || (change.namespaceId !== null && !ns(change.namespaceId))) return missing;
       const title = item.label + ' → ' + namespaceName(view, change.namespaceId);
-      return { ...review(title), invalid: item.locked || (item.namespaceId === change.namespaceId ? '已在此位置' : undefined) };
+      const allowUnbind = change.namespaceId === null && !!item.unbindOnly && item.namespaceId !== null;
+      return {
+        ...review(title),
+        invalid: (!allowUnbind && item.locked) || (item.namespaceId === change.namespaceId ? '已在此位置' : undefined),
+      };
     }
     case 'node.add': return review('添加节点 ' + (change.name ?? ''));
     case 'node.rename':

@@ -6,7 +6,7 @@
 - 前端选引擎、新功能开关 `/api/features`、引擎目录与会话 PATCH、新会话主代理与账号记忆、useEngineData、引擎默认清单、拒发草稿恢复、模型与 MCP 面板刷新、caps 入口 → frontend.md
 - engine-v2 契约、无会话清单解析及技能扫描隔离、Pi 旧会话认领、委派停滞看门狗、disabledSkills、游标、拓扑帧、登录与 forwardLogin、attachBrowser、WSL2 资产与初始化、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
 - Windows 私有命名管道 → private-pipe.md
-- 网络出口、Namespace 绑定、拓扑预览与应用、解绑排空、订阅节点、Kiro 多实例 → topology.md
+- 网络出口、Namespace 绑定、拓扑预览与应用、非虚拟机只读解绑与残留绑定、解绑排空、订阅节点、Kiro 多实例 → topology.md
 - Codex/Pi V2 委派、客体分支来源与隔离出口（开发副本） → vm-delegates.md
 - Claude 超强模式 ultracode、主会话监控与暂停、七引擎委派、分支续接来源身份、Agy 压缩恢复、宿主工具与旧卡重启答复、队列与恢复、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用、实际模型与代次缓存、自动化归属与通知 → local-dual.md
 - 能力目录、四态、搜索与授权 → capabilities.md
