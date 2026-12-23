@@ -3003,4 +3003,23 @@ describe('Accounts', () => {
     }
     expect(accounts.isDefaultVisible()).toBe(true);
   });
+
+  it('isDefaultVisible 在取登录文件状态持续失败期间换号，不沿用旧身份', async () => {
+    const { accounts } = makeAccounts();
+    loginFiles(base, 'u-stat-1', 'Alice');
+    await accounts.remove(DEFAULT_ID);
+    const busy = new Set(['.claude.json', '.credentials.json'].map((name) => path.join(base, name)));
+    const real = fs.statSync;
+    const statSpy = vi.spyOn(fs, 'statSync').mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+      if (busy.has(String(file))) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+      return (real as (...a: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.statSync);
+    try {
+      expect(accounts.isDefaultVisible()).toBe(false);
+      loginFiles(base, 'u-stat-2', 'Bob');
+      expect(accounts.isDefaultVisible()).toBe(true);
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
 });
