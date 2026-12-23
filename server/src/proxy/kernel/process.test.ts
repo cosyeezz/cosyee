@@ -49,7 +49,7 @@ it('waits for the last of 32 inbound ports before publishing readiness', async (
 it('cleans up a timed-out launch, waits for delayed close and allows a fresh start', async () => {
   const { proc, children, probe, onReady } = setup();
   probe.mockImplementation(async port => port === 10001);
-  vi.mocked(killTree).mockImplementation(() => {
+  vi.mocked(killTree).mockImplementation(async () => {
     setTimeout(() => children[0]!.emit('close', 0, null), 500);
   });
   const pending = proc.start(launch);

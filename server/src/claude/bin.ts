@@ -366,17 +366,21 @@ export function spawnSpec(claudePath: string, args: string[]): SpawnSpec {
   return { command: claudePath, args, verbatim: false };
 }
 
-/** 杀进程树（Windows 用 taskkill /T，其它平台 SIGKILL）；失败忽略。 */
-export function killTree(pid: number): void {
+/** 杀进程树（Windows 用 taskkill /T，其它平台 SIGKILL）；失败忽略。返回值在终止命令执行完后兑现。 */
+export function killTree(pid: number): Promise<void> {
   if (process.platform === 'win32') {
-    try {
-      spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => {});
-    } catch { /* ignore */ }
-  } else {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch { /* ignore */ }
+    return new Promise(resolve => {
+      try {
+        const proc = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, stdio: 'ignore' });
+        proc.once('exit', () => resolve());
+        proc.once('error', () => resolve());
+      } catch { resolve(); }
+    });
   }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch { /* ignore */ }
+  return Promise.resolve();
 }
 
 /** 同步版（进程退出钩子里用）。 */
