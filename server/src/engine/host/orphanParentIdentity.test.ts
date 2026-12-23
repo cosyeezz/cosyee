@@ -241,6 +241,7 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('close', () => process.exit(0));
 const envSnapshot = {
+  pid: process.pid,
   COSYEE_SESSION_ID: process.env.COSYEE_SESSION_ID ?? null,
   COSYEE_TASK_ID: process.env.COSYEE_TASK_ID ?? null,
   COSYEE_BROWSER_CALLER: process.env.COSYEE_BROWSER_CALLER ?? null,
@@ -342,11 +343,22 @@ rl.on('line', line => {
       engine: 'codebuddy', sessionId: legacySid, cwd: dir, runId: 'run_real_1', accountId: 'cb-1',
     }));
     if (res.state !== 'done') throw new Error(`codebuddy legacySession.run failed: ${JSON.stringify(res)}`);
-    const childEnv = JSON.parse(res.text!) as Record<string, string | null>;
+    const childEnv = JSON.parse(res.text!) as Record<string, string | number | null>;
     expect(childEnv.COSYEE_SESSION_ID).toBeNull();
     expect(childEnv.COSYEE_TASK_ID).toBe('run_real_1');
     expect(childEnv.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_real_1'));
-    expect(isSessionCaller(childEnv.COSYEE_BROWSER_CALLER!)).toBe(false);
+    expect(isSessionCaller(String(childEnv.COSYEE_BROWSER_CALLER))).toBe(false);
+
+    // 同一会话第二次定时运行：换了新进程，进程内读到的是新任务号
+    const again = await port.run(makeLegacyRequest({
+      engine: 'codebuddy', sessionId: legacySid, cwd: dir, runId: 'run_real_2', accountId: 'cb-1',
+    }));
+    if (again.state !== 'done') throw new Error(`codebuddy 第二次运行失败: ${JSON.stringify(again)}`);
+    const nextEnv = JSON.parse(again.text!) as Record<string, string | number | null>;
+    expect(nextEnv.pid).not.toBe(childEnv.pid);
+    expect(nextEnv.COSYEE_SESSION_ID).toBeNull();
+    expect(nextEnv.COSYEE_TASK_ID).toBe('run_real_2');
+    expect(nextEnv.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_real_2'));
 
     // 2) automation（ACP 新建）-> 生产 CodeBuddy ACP 驱动 -> 真实子进程读取 process.env
     let autoSid = '';
