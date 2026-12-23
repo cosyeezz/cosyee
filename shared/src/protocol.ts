@@ -3562,6 +3562,11 @@ export type ServerMsg =
       t: 'queue.cancelled'; sessionId: string; id: string; ok: boolean; text?: string;
       epoch?: string; seq?: number;
     }
+  /**
+   * 引擎确定没有接收这条消息，只发给发送它的连接，不带原文。投递不确定、断线和执行失败都不发，只有通用 error。
+   * retryNew=true 表示会话还没真正开始，下次发送仍按新会话处理。
+   */
+  | { t: 'send.rejected'; sessionId: string; id: string; retryNew?: boolean }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */
   | {
       t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean;

@@ -127,3 +127,55 @@ describe('启动时自动打开的会话', () => {
     expect(host.textContent).toContain('请选择模型后再发送');
   });
 });
+
+describe('服务端明确拒发后恢复原文', () => {
+  const reject = (id: string, extra = {}) => emit({ t: 'send.rejected', sessionId: 's1', id, ...extra } as ServerMsg);
+  const lastId = () => sent().at(-1)!.id!;
+
+  it('只在收到同编号的拒发时写回，保留新草稿且只恢复一次', async () => {
+    await open();
+    await enter('原文');
+    const id = lastId();
+    expect(editor().textContent).toBe('');
+    await emit({ t: 'error', sessionId: 's1', message: '通用错误' } as ServerMsg);
+    await reject('99999999-9999-4999-8999-999999999999');
+    await emit({ t: 'send.rejected', sessionId: 's2', id } as ServerMsg);
+    expect(editor().textContent).toBe('');
+    await act(async () => {
+      editor().textContent = '新草稿';
+      editor().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await reject(id);
+    await reject(id);
+    expect(editor().textContent!.match(/原文/g)).toHaveLength(1);
+    expect(editor().textContent).toMatch(/^新草稿/);
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('引擎接收后即使再收到拒发也不恢复', async () => {
+    await open();
+    await enter('已接收');
+    await emit({ t: 'event', sessionId: 's1', e: { type: 'cosyee_user', id: lastId(), text: '已接收' } } as ServerMsg);
+    await reject(lastId());
+    expect(editor().textContent).toBe('');
+  });
+
+  it('输入法组合期间暂缓，组合结束后自动写回', async () => {
+    await open();
+    await enter('稍后恢复');
+    await act(async () => { editor().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await reject(lastId());
+    expect(editor().textContent).toBe('');
+    await act(async () => { editor().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(editor().textContent).toBe('稍后恢复');
+  });
+
+  it('会话未开始时退回草稿，下次仍按新会话发送', async () => {
+    await open();
+    await enter('首条');
+    expect(sent().at(-1)).toMatchObject({ isNew: false });
+    await reject(lastId(), { retryNew: true });
+    expect(editor().textContent).toBe('首条');
+    expect(JSON.parse(localStorage.getItem('cz-new-draft-ids')!)).toEqual({ '/mock': 's1' });
+  });
+});

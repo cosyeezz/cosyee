@@ -861,6 +861,8 @@ export class Manager {
   private omitImagesSubs = new WeakMap<Client, Set<string>>();
   /** 单条大消息入队后的临时积压额度（字节）：buffer 回落到基础阈值以下时清除 */
   private bufferAllowance = new WeakMap<Client, number>();
+  /** 「会话\0消息」→ 发送它的连接，只用来回送明确拒发；送达、拒发或断线后移除，最多保留 500 条 */
+  private sendOrigins = new Map<string, Client>();
   /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
   private eventNames = new Map<string, EventNameIndex>();
   private settingsCache = new Map<string, AppliedSettings>();
@@ -1846,6 +1848,7 @@ export class Manager {
     this.clients.delete(c);
     this.omitImagesSubs.delete(c);
     this.bufferAllowance.delete(c);
+    for (const [key, origin] of this.sendOrigins) if (origin === c) this.sendOrigins.delete(key);
     for (const [id, set] of this.subs) {
       set.delete(c);
       if (set.size === 0) this.subs.delete(id);
@@ -2076,7 +2079,12 @@ export class Manager {
           break;
         }
         case 'send':
-          this.send(client, msg);
+          try {
+            this.send(client, msg);
+          } catch (e) {
+            this.rejectSend(msg.sessionId, msg.id);
+            throw e;
+          }
           break;
         case 'interrupt': {
           const accepted = cancelRequest?.();
@@ -2984,8 +2992,29 @@ export class Manager {
 
   // ───────────── 发送 ─────────────
 
+  /**
+   * 告诉发送者这条消息确定没有被接收，前端据此恢复原文。
+   * 仍在任一队列里、已送达或投递不明时不通知，否则用户可能重复发送。
+   */
+  private rejectSend(id: string, messageId?: string): void {
+    const key = id + '\0' + messageId, client = this.sendOrigins.get(key);
+    if (!client || !messageId || this.isDraining(id)) return;
+    if (this.queueStore?.read(id).some(m => m.id === messageId)) return;
+    // 只看这条消息：会话里另有投递不明的消息时，本条仍可能确定没有接收。
+    if (this.dualFor(id) && this.dual!.queue.owns(id, messageId)) return;
+    this.sendOrigins.delete(key);
+    this.safeSend(client, { t: 'send.rejected', sessionId: id, id: messageId,
+      ...(this.profiles.isBound(id) ? {} : { retryNew: true }) });
+  }
+
   private send(client: Client, msg: Extract<ClientMsg, { t: 'send' }>): void {
     this.requireId(msg.sessionId);
+    if (isSessionUuid(msg.id)) {
+      const key = msg.sessionId + '\0' + msg.id;
+      // 同一编号重复提交时保留原记录：前一次可能已被接收。
+      if (!this.sendOrigins.has(key)) this.sendOrigins.set(key, client);
+      if (this.sendOrigins.size > 500) this.sendOrigins.delete(this.sendOrigins.keys().next().value!);
+    }
     this.checkNotPurging(msg.sessionId);
     if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
     if (typeof msg.text !== 'string' || msg.text.trim() === '') throw new Error('消息不能为空');
@@ -3255,7 +3284,10 @@ export class Manager {
         if (!this.shuttingDown && this.shutdownEpoch === epoch) this.sendToRunner(id, cwd, text, config, opts);
       }).catch(e => {
         if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
-        else this.emit(id, { t: 'error', message: String(e) });
+        else {
+          this.emit(id, { t: 'error', message: String(e) });
+          this.rejectSend(id, opts.msgId);
+        }
       }).finally(done);
       return;
     }
@@ -3294,7 +3326,10 @@ export class Manager {
         if (!this.shuttingDown && this.shutdownEpoch === epoch) this.sendToRunner(id, cwd, text, config, opts);
       }).catch(e => {
         if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
-        else this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+        else {
+          this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+          this.rejectSend(id, opts.msgId);
+        }
       });
       return;
     }
@@ -3343,9 +3378,12 @@ export class Manager {
         } else r.send(text, config, messageId, opts.mode);
       } catch (e) {
         if (opts.legacy) dual!.queue.release(id, r, opts.legacy.id);
+        // 旧引擎写入时报错，无法确定有没有收到。
+        if (!isV2(r)) this.sendOrigins.delete(id + '\0' + opts.msgId);
         if (!existing) this.failedStart(r);
         throw e;
       }
+      if (!isV2(r)) this.sendOrigins.delete(id + '\0' + opts.msgId); // 旧引擎写入即视为接收
       // 重启暂存也可能正常返回但从未 spawn。
       if (!existing) this.releaseUnstarted(r);
       if (!opts.origin && !opts.source && this.autoTitle) {
@@ -3396,7 +3434,10 @@ export class Manager {
             deliver();
           } catch (e) {
             if (opts.handoff) this.failHandoff(id, opts.handoff, String(e));
-            else this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+            else {
+              this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+              this.rejectSend(id, opts.msgId);
+            }
           }
         })();
         this.replacingRunner.set(id, waitAndDeliver);
@@ -5137,6 +5178,7 @@ export class Manager {
         // 已明确失败的不留暂存；服务关停时在上面返回，留到重启再发。
         this.dual!.queue.store.finishIntent(id, 'send', messageId);
         const uncertain = this.dual!.queue.blocked(id);
+        this.rejectSend(id, messageId);
         const reason = uncertain ? '投递结果尚未确认，已保留队列并暂停自动重发'
           : error instanceof EngineFault ? error.message : '引擎未能完成发送，请检查会话状态';
         const active = this.activeHandoffs.get(id);
@@ -5159,6 +5201,7 @@ export class Manager {
       compactAllowed: () => !this.shuttingDown && !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) &&
         !this.isQuotaCompactActive(id) && !this.isDraining(id) && !this.isHolding(id),
       onDelivery: messageId => {
+        this.sendOrigins.delete(id + '\0' + messageId);
         if (!this.queueStore?.read(id).some(item => item.id === messageId)) return;
         this.queueStore.remove(id, messageId);
         this.emitQueue(id);

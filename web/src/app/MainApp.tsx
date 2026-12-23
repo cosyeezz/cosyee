@@ -66,6 +66,7 @@ import {
   withRememberedDraftAccount,
   withRememberedDraftEngine,
 } from './useDraftModelMemory';
+import { createRejectedSends } from './rejectedSends';
 import { useSendWhenReady } from './useSendWhenReady';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
@@ -1970,11 +1971,16 @@ export function MainApp() {
   const stageConfigRef = useRef<SessionConfig | null>(null);
   stageConfigRef.current = stageView && sel?.id === stageView.sessionId ? config : null;
 
+  const rejectedSends = useRef(createRejectedSends());
+  /** 首条消息被拒后会话退回草稿；sentIds 是 ref，改了要主动重渲染 */
+  const [, bumpRejected] = useState(0);
   const dispatchSend = useCallback((
     target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean; account?: string },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
+    /** 输入框原文：给了才会在服务端明确拒发时恢复 */
+    original?: string,
   ): string | undefined => {
     if (authLostRef.current) return undefined;
     // 阶段隐藏会话：沿用点开时主界面用的配置（与服务端新建时用的默认一致）；调用方没给就按它的会话配置兜底
@@ -1993,6 +1999,9 @@ export function MainApp() {
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
     const msgId = uuid();
     const hasReplyTo = !!replyTo && replyTo.length > 0;
+    if (original && !target.hidden) {
+      rejectedSends.current.record({ sessionId: target.id, id: msgId, text: original, cwd: target.cwd, ...(account ? { account } : {}) });
+    }
     socket.send({
       t: 'send',
       sessionId: target.id,
@@ -2014,7 +2023,7 @@ export function MainApp() {
   }, [patch, boot]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
-  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[]): string | undefined => {
+  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string): string | undefined => {
     if (!selCwd) return undefined;
     let id = sel?.id;
     let isNew = false;
@@ -2025,7 +2034,7 @@ export function MainApp() {
     } else if (sel?.fresh && !sentIds.current.has(id)) {
       isNew = true;
     }
-    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...config, engine } }, text, mode, replyTo);
+    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...config, engine } }, text, mode, replyTo, original);
   }, [selCwd, sel, config, engine, dispatchSend]);
 
   /**
@@ -2055,7 +2064,7 @@ export function MainApp() {
       setOpenSub,
       setConfig,
       closeDrawer: narrow ? closeDrawer : undefined,
-      send: (target, body) => { dispatchSend({ ...target, account: claude ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body)); },
+      send: (target, body) => { dispatchSend({ ...target, account: claude ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body), undefined, undefined, body); },
     }, text, dir);
   }, [boot, narrow, closeDrawer, dispatchSend, engine, claude, config.model, config.effort, flash]);
 
@@ -2114,7 +2123,7 @@ export function MainApp() {
       if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
       return undefined;
     }
-    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo);
+    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text);
   }, [sendText, reviewPlanId, intentId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
@@ -2144,8 +2153,33 @@ export function MainApp() {
   // 撤回 / 回退 / prompt.reply 的结果：把原文填回输入框
   const selIdRef = useRef<string | null>(null);
   selIdRef.current = sel?.id ?? null;
+  const restoreRejected = useCallback(() => {
+    rejectedSends.current.flush(selIdRef.current, (id, text) => composerRef.current?.restoreRejectedText(id, text) ?? false);
+  }, []);
+  // 切回会话、解除禁用、输入框重新挂载都会重渲染；没有待恢复的原文时不做事
+  useEffect(restoreRejected);
+  useEffect(() => {
+    window.addEventListener('compositionend', restoreRejected);
+    return () => window.removeEventListener('compositionend', restoreRejected);
+  }, [restoreRejected]);
   const promptReplyConfigRef = useRef<{ config: SessionConfig; onConfigChange: (c: SessionConfig) => void } | null>(null);
   useEffect(() => socket.on((m) => {
+    const rejected = rejectedSends.current.handle(m);
+    if (rejected) {
+      if (m.t === 'send.rejected' && m.retryNew) {
+        // 会话还没开始：退回草稿，下次仍按新会话发送，并保留当时选的账号
+        const { sessionId, cwd: dir, account } = rejected;
+        sentIds.current.delete(sessionId);
+        newDraftId(dir, () => sessionId);
+        if (selIdRef.current === sessionId) {
+          saveLastSession({ id: sessionId, cwd: dir, draft: true });
+          if (account) setDraftAcct((cur) => cur?.id === sessionId ? cur : { id: sessionId, account });
+          bumpRejected((n) => n + 1);
+        }
+      }
+      restoreRejected();
+      return;
+    }
     if (m.t === 'queue.cancelled') {
       if (m.sessionId !== selIdRef.current) return;
       if (m.ok) composerRef.current?.restoreText(m.text ?? '', 'append'); // 输入框为空直接填入，否则换行追加

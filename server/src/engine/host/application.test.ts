@@ -1,7 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
 import { QueueStore } from '../../claude/queueStore.js';
 import { Sessions } from '../../sessions.js';
@@ -499,4 +499,109 @@ it('coalesces overlapping V2 retry polls and skips cancelled work across an I/O 
     await manager.shutdown();
     await dual.dispose();
   }
+});
+
+describe('明确拒发只回给发送者', () => {
+  const other = '3' + id.slice(1);
+  const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
+  const message = (n: number, text: string, sessionId = id) =>
+    ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n), config });
+  function setup() {
+    const f = fixture();
+    const store = new Store(join(f.dir, 'engine.sqlite'));
+    vi.spyOn(f.dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
+    const create = vi.spyOn(f.dual, 'create').mockReturnValue({ clearHeldForRestart: vi.fn(), queueItems: () => [] } as never);
+    const hooks = (sessionId = id) => {
+      create.mockClear();
+      f.manager['buildDual']({ sessionId } as never, 'claude', 'a', undefined, vi.fn());
+      return create.mock.calls[0]![0];
+    };
+    const forward = f.manager['sendInternal'] = vi.fn();
+    const client = () => {
+      const send = vi.fn();
+      f.manager.addClient({ send });
+      const origin = [...f.manager['clients']].at(-1)!;
+      return { origin, send, rejected: () => send.mock.calls.map(([m]) => m).filter(m => m.t === 'send.rejected') };
+    };
+    const close = async () => { await f.manager.shutdown(); await f.dual.dispose(); store.close(); };
+    return { ...f, store, hooks, forward, client, close };
+  }
+  const input = (n: number, text = 'x') =>
+    ({ messageId: msgId(n), content: [{ type: 'text' as const, text }], mode: 'queue' as const, at: 1 });
+
+  it('按会话和消息编号对应，不广播也不带原文；取消同样通知，只通知一次', async () => {
+    const { manager, hooks, client, close } = setup();
+    try {
+      const a = client(), b = client();
+      manager.handle(a.origin, message(1, '秘密一'));
+      manager.handle(b.origin, message(2, '秘密二'));
+      manager.handle(b.origin, message(1, '秘密三', other));
+      const { onSendFailed } = hooks();
+      onSendFailed(msgId(1), { code: 'TRANSPORT_LOST' });
+      onSendFailed(msgId(1), { code: 'TRANSPORT_LOST' });
+      expect(a.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1), retryNew: true }]);
+      expect(b.rejected()).toEqual([]);
+      onSendFailed(msgId(2), { code: 'CANCELLED' });
+      hooks(other).onSendFailed(msgId(1), { code: 'TRANSPORT_LOST' });
+      expect(b.rejected().map(m => [m.sessionId, m.id])).toEqual([[id, msgId(2)], [other, msgId(1)]]);
+      expect(a.rejected()).toHaveLength(1);
+      expect(JSON.stringify([a.rejected(), b.rejected()])).not.toContain('秘密');
+    } finally { await close(); }
+  });
+
+  it('同步校验失败也通知；会话已开始时不带 retryNew', async () => {
+    const { manager, forward, client, close } = setup();
+    try {
+      const a = client();
+      manager.handle(a.origin, message(1, '   '));
+      expect(a.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1), retryNew: true }]);
+      expect(a.send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: '消息不能为空' }));
+      vi.spyOn(manager['profiles'], 'isBound').mockReturnValue(true);
+      forward.mockImplementationOnce(() => { throw new Error('未发送'); });
+      manager.handle(a.origin, message(2, '正文'));
+      expect(a.rejected()[1]).toEqual({ t: 'send.rejected', sessionId: id, id: msgId(2) });
+    } finally { await close(); }
+  });
+
+  it('已送达、投递不明、仍在排队、排空中和断线都不通知', async () => {
+    const { manager, store, queueStore, hooks, client, close } = setup();
+    try {
+      const a = client(), gone = client();
+      const { onSendFailed, onDelivery } = hooks();
+      for (const n of [1, 2, 3, 4, 5]) manager.handle(a.origin, message(n, 'x'));
+      manager.handle(gone.origin, message(6, 'x'));
+      const fail = (n: number) => onSendFailed(msgId(n), { code: 'TRANSPORT_LOST' });
+      onDelivery(msgId(1));
+      fail(1);
+      store.enqueue(id, input(2));
+      fail(2);
+      queueStore.upsert(id, { id: msgId(3), text: 'x', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' });
+      fail(3);
+      const draining = vi.spyOn(manager as never, 'isDraining' as never).mockReturnValue(true as never);
+      fail(4);
+      draining.mockRestore();
+      manager.removeClient(gone.origin);
+      fail(6);
+      expect(a.rejected()).toEqual([]);
+      expect(gone.rejected()).toEqual([]);
+      // 另一条投递不明时，确定没接收的这条仍要通知，不明的那条不通知
+      expect(store.receipts.reserve(id, 'attempt', [input(2)])).toBeTruthy();
+      fail(2);
+      fail(5);
+      expect(a.rejected().map(m => m.id)).toEqual([msgId(5)]);
+    } finally { await close(); }
+  });
+
+  it('同一编号重复提交时，第二次失败不会误报已被引擎接收的消息', async () => {
+    const { manager, store, forward, hooks, client, close } = setup();
+    try {
+      const a = client();
+      manager.handle(a.origin, message(1, 'x'));
+      store.enqueue(id, input(1));
+      hooks().onDelivery(msgId(1));
+      forward.mockImplementationOnce(() => { throw new Error('未发送'); });
+      manager.handle(a.origin, message(1, 'x'));
+      expect(a.rejected()).toEqual([]);
+    } finally { await close(); }
+  });
 });
