@@ -163,6 +163,8 @@ export interface EngineProcessInfo {
   pid: number;
   activeSessions?: number;
   exclusive?: boolean;
+  /** 仅共享进程提供：从本次租用到调用时，进程是否一直只租给本会话。归还后仍可查，再租给别人即为 false */
+  sole?(): boolean;
 }
 
 export interface EngineSession {
@@ -245,6 +247,7 @@ export interface AdoptedSession {
   accountId: string;
   cwd: string;
   kind?: SessionKind;
+  parent?: { sessionId: string; taskId?: string };
   model?: string;
   effort?: string;
   title?: string;
@@ -394,6 +397,8 @@ export interface DriverStart {
   systemPrompt: string;
   resources: ResolvedResources;
   kind: SessionKind;
+  /** 委派的发起会话与任务，供子进程身份使用 */
+  parent?: { sessionId: string; taskId?: string };
   unattended: boolean;
   ephemeral: boolean;
   /** 有值为续接 */

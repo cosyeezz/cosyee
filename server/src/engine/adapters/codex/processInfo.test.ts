@@ -31,27 +31,27 @@ it('CodexPool 常驻池：双会话共享、释放与复用不误判、监听器
     // 1. 单会话独占常驻 worker
     const l1 = await pool.acquire(f.spec.account, f.spec.cwd, 'delegate');
     const pid = l1.rpc.proc.pid;
-    expect(l1.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: true });
+    expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: true });
 
     // 2. 第二租约共享同一常驻 worker：双方均不可报告为独占
     const l2 = await pool.acquire(f.spec.account, f.spec.cwd, 'delegate');
     expect(l2.rpc.proc.pid).toBe(pid);
-    expect(l1.processInfo()).toEqual({ pid, activeSessions: 2, exclusive: false });
-    expect(l2.processInfo()).toEqual({ pid, activeSessions: 2, exclusive: false });
+    expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 2, exclusive: false });
+    expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 2, exclusive: false });
 
     // 3. l1 释放后：l1 必须为 exclusive: false，l2 回到独占
     await l1.release();
-    expect(l1.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: false });
-    expect(l2.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: true });
+    expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: false });
+    expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: true });
 
     // 4. 模拟额外的监听器未摘除：即便 worker.refs === 1 也不得判为独占
     const dummy = { notify() {}, request() { return Promise.resolve({}); } };
     l2.rpc.listeners.set('t1', dummy as never);
     l2.rpc.listeners.set('t2', dummy as never);
-    expect(l2.processInfo()).toEqual({ pid, activeSessions: 2, exclusive: false });
+    expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 2, exclusive: false });
     l2.rpc.listeners.delete('t1');
     l2.rpc.listeners.delete('t2');
-    expect(l2.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: true });
+    expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: true });
 
     // 5. 无效 PID 返回 null
     const procRef = l2.rpc.proc as { pid?: number };
@@ -61,14 +61,14 @@ it('CodexPool 常驻池：双会话共享、释放与复用不误判、监听器
 
     // 6. l2 释放后再由 l3 复用同一 worker：l1/l2 旧租约仍不得误判为独占，l3 为独占
     await l2.release();
-    expect(l1.processInfo()).toEqual({ pid, activeSessions: 0, exclusive: false });
-    expect(l2.processInfo()).toEqual({ pid, activeSessions: 0, exclusive: false });
+    expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 0, exclusive: false });
+    expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 0, exclusive: false });
 
     const l3 = await pool.acquire(f.spec.account, f.spec.cwd, 'delegate');
     expect(l3.rpc.proc.pid).toBe(pid);
-    expect(l3.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: true });
-    expect(l1.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: false });
-    expect(l2.processInfo()).toEqual({ pid, activeSessions: 1, exclusive: false });
+    expect(l3.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: true });
+    expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: false });
+    expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: false });
     await l3.release();
   } finally {
     await pool.release();

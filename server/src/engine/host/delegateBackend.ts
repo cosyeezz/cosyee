@@ -67,21 +67,27 @@ export interface DelegateBackendDirectory {
   dispose(): void;
 }
 
-type LegacyBinding = { backend: string; sessionId?: string; accountId?: string; cwd: string };
+type LegacyBinding = { backend: string; sessionId?: string; accountId?: string; cwd: string;
+  parent?: { sessionId: string; taskId?: string } };
 const adopting = new AsyncLocalStorage<LegacyBinding>();
 export function legacyDelegate(type: string, id: string) {
   const row = adopting.getStore();
   if (row?.backend === type && row.sessionId === id) return { kind: 'delegate' as const,
-    accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id };
+    accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id, ...(row.parent && { parent: row.parent }) };
 }
+
+const parentOf = (o: { parentSessionId?: string; taskId?: string }) => o.parentSessionId
+  ? { sessionId: o.parentSessionId, ...(o.taskId !== undefined && { taskId: o.taskId }) } : undefined;
 
 export interface DelegateProcessInfo {
   pid: number;
   activeSessions?: number;
   exclusive?: boolean;
+  /** 见 EngineProcessInfo.sole */
+  sole?(): boolean;
 }
 
-type NormalizedProcessInfo = { pid: number; activeSessions: number; exclusive: boolean };
+type NormalizedProcessInfo = { pid: number; activeSessions: number; exclusive: boolean; sole?(): boolean };
 type ProcessAwareSession = EngineSession & { processInfo?(): DelegateProcessInfo | null | undefined };
 
 const MAX_TRACKED_PROCESSES = 256;
@@ -92,7 +98,7 @@ function normalizeProcessInfo(info: DelegateProcessInfo | null | undefined): Nor
     ? Math.trunc(info.activeSessions)
     : 1;
   const exclusive = info.exclusive !== undefined ? info.exclusive : activeSessions <= 1;
-  return { pid: info.pid, activeSessions, exclusive };
+  return { pid: info.pid, activeSessions, exclusive, ...(info.sole && { sole: info.sole }) };
 }
 
 function readProcessInfo(
@@ -843,7 +849,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    * 查询会话的底层进程信息（供 DelegateJobs 残留子进程检测判断独占性；不登记旧进程池的 browserCaller）。
    * Codex 为常驻共享进程池：仅实时持有且未进入关闭的租约可返回，查不到当前租约、进入关闭或已归还一律不回放旧独占快照。
    */
-  processFor(sessionId: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+  processFor(sessionId: string): NormalizedProcessInfo | null {
     if (this.id === 'codex') {
       if (this.closing.has(sessionId)) return null;
       const session = this.active.get(sessionId);
@@ -977,17 +983,18 @@ export class GenericDelegateBackend implements DelegateBackend {
     const load = () => resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
     try { return await load(); } catch (error) {
       if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND') throw error;
+      const parent = parentOf(o);
       const legacy = o.legacy;
       if (legacy) {
         if (legacy.backend !== this.id || legacy.sessionId !== o.sessionId || legacy.cwd !== o.cwd ||
             (o.accountId && (legacy.accountId ?? 'default') !== o.accountId)) throw error;
-        return adopting.run(legacy, load);
+        return adopting.run({ ...legacy, parent }, load);
       }
       if (!o.taskId || !o.parentSessionId) throw error;
       const row = await this.options.readId?.(o.taskId, o.parentSessionId);
       if (!row || row.backend !== this.id || row.sessionId !== o.sessionId || row.cwd !== o.cwd ||
           (o.accountId && (row.accountId ?? 'default') !== o.accountId)) throw error;
-      return adopting.run(row, load);
+      return adopting.run({ ...row, parent }, load);
     }
   }
 
@@ -1433,9 +1440,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           effort: (o.defaults?.effort ?? o.effort) ?? undefined,
           systemPrompt: o.systemPrompt,
           resources,
-          parent: o.parentSessionId
-            ? { sessionId: o.parentSessionId, ...(o.taskId !== undefined ? { taskId: o.taskId } : {}) }
-            : undefined,
+          parent: parentOf(o),
         }, 'delegate');
         session = binding.session;
         info = binding.info;

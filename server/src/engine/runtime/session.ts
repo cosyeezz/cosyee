@@ -1544,7 +1544,7 @@ export class Session implements EngineSession {
         startup.startingRecovery = purpose === 'recovery';
         return driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
-          kind: r.kind, resources, systemPrompt, native: r.native,
+          kind: r.kind, parent: r.parent, resources, systemPrompt, native: r.native,
           unattended: !!r.unattended, ephemeral: !!r.ephemeral,
         }, emit);
       }, guard ? event => this.receiveRecovery(event) : event => {

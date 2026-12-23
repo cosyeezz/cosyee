@@ -7,11 +7,20 @@ import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineR
   type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { toolAllowed, type EffectiveToolPolicy } from '../../../resources/tools.js';
+import { browserCallerOf } from '../../../../browser/caller.js';
 import type { Json } from './rpc.js';
 
 export type Emit = (event: DriverEvent) => void;
 export type Family = 'codex' | 'agy';
 export const caller = (id: string) => 's' + createHash('sha1').update(id).digest('hex').slice(0, 14);
+
+/** 子进程身份。委派用发起会话、任务号和任务级浏览器标识，须与 DelegateJobs 的登记一致；其他会话用自身编号。 */
+export function identityEnv({ sessionId, kind, parent }: Pick<DriverStart, 'sessionId' | 'kind' | 'parent'>): Record<string, string> {
+  if (kind !== 'delegate') return { COSYEE_SESSION_ID: sessionId, COSYEE_BROWSER_CALLER: caller(sessionId) };
+  const task = parent?.taskId;
+  return { COSYEE_SESSION_ID: parent?.sessionId ?? sessionId, COSYEE_TASK_ID: task ?? sessionId,
+    COSYEE_BROWSER_CALLER: task ? browserCallerOf(task) : caller(sessionId) };
+}
 
 export const natives: Record<Family, Record<string, string[]>> = {
   codex: {

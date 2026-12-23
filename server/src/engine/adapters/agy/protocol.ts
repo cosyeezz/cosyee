@@ -5,7 +5,7 @@ import { mkdir, open, opendir, unlink } from 'node:fs/promises';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
-import { caller, expand, imageBlock, instructions, isUnattended, type Bridge } from '../codex/common/resources.js';
+import { expand, identityEnv, imageBlock, instructions, isUnattended, type Bridge } from '../codex/common/resources.js';
 
 export function split(id: string) {
   const m = /^(.+)-(low|medium|high|xhigh|max)$/.exec(id);
@@ -76,8 +76,7 @@ export async function spawnAgy(ctx: DriverContext, cli: Cli | undefined, a: Driv
   const rpc = new Rpc(ctx, await locate(ctx, 'agy', cli), args, spec?.cwd ?? ctx.workDir, {
     ...childEnv(a), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     AGY_CLI_AUTO_COMPACT_OVERRIDE: override,
-    ...(spec && { COSYEE_SESSION_ID: spec.sessionId, COSYEE_BROWSER_CALLER: caller(spec.sessionId),
-      COSYEE_AGY_MAIN_HOOK: hook, ...(delegate && { COSYEE_TASK_ID: spec.sessionId }) }),
+    ...(spec && { ...identityEnv(spec), COSYEE_AGY_MAIN_HOOK: hook }),
   }, true);
   logStates.set(rpc, { file: logFile, offset: 0, carry: '', listeners: new Set() });
   return rpc;

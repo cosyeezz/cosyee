@@ -4,7 +4,7 @@ import { N, SR } from '../../../delegate/codexProtocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
-import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
+import { codexNativeHidden, expand, identityEnv, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
 import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 import { Session, type Limits, type Prompt } from './common/session.js';
 import { declaredReadOnly } from '../../resources/planMcp.js';
@@ -93,11 +93,8 @@ interface ManualCompact {
 }
 
 function configFor(spec: DriverStart, url: string) {
-  const config: Json = {
-    'shell_environment_policy.set.COSYEE_SESSION_ID': spec.sessionId,
-    'shell_environment_policy.set.COSYEE_BROWSER_CALLER': caller(spec.sessionId),
-  };
-  if (spec.kind === 'delegate') config['shell_environment_policy.set.COSYEE_TASK_ID'] = spec.sessionId;
+  const config: Json = {};
+  for (const [key, value] of Object.entries(identityEnv(spec))) config['shell_environment_policy.set.' + key] = value;
   const win = contextWindowOf(spec.model ?? '');
   if (win) {
     config.model_auto_compact_token_limit = compactLimit(win);

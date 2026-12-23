@@ -65,6 +65,8 @@ export async function models(rpc: Rpc) {
 
 type Worker = {
   refs: number;
+  /** 累计租出次数，用来判断某次租用之后进程是否又给了别人 */
+  leases: number;
   controller: AbortController;
   waiters: Set<Waiter<Rpc>>;
   starting?: Promise<void>;
@@ -165,7 +167,7 @@ export class CodexPool {
   }
 
   private create(key: string, group: Group, account: DriverAccount, cwd: string, purpose: string) {
-    const worker: Worker = { refs: 0, controller: new AbortController(), waiters: new Set() };
+    const worker: Worker = { refs: 0, leases: 0, controller: new AbortController(), waiters: new Set() };
     group.workers.push(worker);
     // 进程、握手和退出回调都归池。首租户可能早于其他等待者离开。
     worker.starting = withoutStartAttempt(async () => {
@@ -231,7 +233,9 @@ export class CodexPool {
     const worker = group.workers.find(w => !w.retired && !w.rpc?.closed && w.refs < 4)
       ?? this.create(key, group, account, cwd, purpose);
     clearTimeout(worker.timer);
-    worker.refs++;
+    const alone = !worker.refs++;
+    const lease = ++worker.leases;
+    const sole = () => alone && worker.leases === lease;
     let released = false;
     const giveBack = async (force: boolean) => {
       released = true;
@@ -269,6 +273,7 @@ export class CodexPool {
         pid,
         activeSessions,
         exclusive: !released && worker.refs === 1 && rpc.listeners.size <= 1,
+        sole,
       };
     };
     return { rpc, processInfo, release };
