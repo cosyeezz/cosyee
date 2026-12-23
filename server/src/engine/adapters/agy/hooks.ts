@@ -3,6 +3,7 @@ import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import path from 'node:path';
 import { isHostBlockedTool } from '@cosyee/shared';
 import { fault } from '../../contract.js';
+import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { ccTool, planReason, bareToolName } from '../codex/common/frames.js';
 import type { Bridge } from '../codex/common/resources.js';
 import type { Json } from '../codex/common/rpc.js';
@@ -141,6 +142,15 @@ export function shapeInput(name: string, args: Json, result: unknown, error: unk
     ...(head && { exitCode: Number(head[1]), isError: head[1] !== '0' }), ...(saved && { storedPath: saved.trim() }) };
 }
 
+/** 外部 MCP 工具既可能经 call_mcp_tool 调用，也可能以 mcp_<服务>_<工具> 直接出现 */
+export function externalTool(name: string, args: Json) {
+  if (name === 'call_mcp_tool') {
+    return { server: String(args.ServerName ?? args.serverName ?? args.server_name ?? ''),
+      tool: String(args.ToolName ?? args.toolName ?? args.tool_name ?? '') };
+  }
+  if (name.startsWith('mcp_')) return { direct: name };
+}
+
 export const delegateTools = ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web'];
 
 export function permit(bridge: Bridge, delegate: boolean, name: string, args: Json, allow = delegateTools) {
@@ -151,5 +161,6 @@ export function permit(bridge: Bridge, delegate: boolean, name: string, args: Js
   const bare = bareToolName(name);
   if (bare !== name) return bridge.permits(bare);
   if (delegate && !allow.includes(name)) return false;
+  if (bridge.readOnly && externalTool(name, args)) return PLAN_MCP_DENIED;
   return !planReason(bridge.readOnly ? 'plan' : 'auto', ccTool('agy', name, args));
 }

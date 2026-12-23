@@ -16,6 +16,7 @@ import {
   PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
   type PiCapabilityMap,
 } from '../../../delegate/piLevels.js';
+import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { extension } from './extension.js';
 import { native, piToolShape } from './tools.js';
@@ -140,9 +141,10 @@ class PiSession extends Session {
       const search = path.join(path.dirname(bin), 'extensions', 'tool-search', 'index.js');
       if (await access(search).then(() => true, () => false)) args.push('-e', search);
     }
-    this.bridge.gate = (name, input) => {
+    this.bridge.gate = (name, input, readOnly) => {
       if (!this.permitted(name)) return false;
       if (!this.bridge.planning) return true;
+      if (name.startsWith('mcp__')) return readOnly === true || PLAN_MCP_DENIED;
       if (native[name] === 'edit') return false;
       if (native[name] === 'shell') return /^(ls|pwd|git status|git diff)(\s+[\w./-]+)*$/.test(input?.command);
       return !this.resources.cosyeeTools.some(t => t.name === name && ['edit', 'shell'].includes(t.category));

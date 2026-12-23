@@ -252,7 +252,8 @@ export default function extension(pi) {
 
   pi.on('tool_call', async ({ toolName, input }) => {
     try {
-      const reason = await request('gate', { toolName, input });
+      const readOnly = pi.getAllTools().find(t => t.name === toolName)?.annotations?.readOnlyHint === true;
+      const reason = await request('gate', { toolName, input, readOnly });
       if (reason) return { block: true, reason };
     } catch {
       return { block: true, reason: 'Host unavailable' };

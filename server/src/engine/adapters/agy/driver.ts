@@ -5,16 +5,17 @@ import { fault, toEngineError, type DriverAccount, type DriverCompactOptions, ty
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
 import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
 import { Session, type Limits, type Prompt } from '../codex/common/session.js';
-import { agyAgentForSpec, agyMcpServers, ensureAgentFile, AGY_MCP_META_TOOLS, type AgyAgent } from './agents.js';
+import { agyAgentForSpec, agyMcpServers, agyReadOnlyTools, ensureAgentFile, AGY_MCP_META_TOOLS, type AgyAgent } from './agents.js';
 import { replayOldSession, summarizeText, summaryPrompt } from './compact.js';
 import {
   agyFallbackError, agyLogFallback, agyLogFault, agyLogUnknown, agyModelNotReady, agyModelNotReadyPrefix,
   agyUnknownComponentError, blocks, catalog, cleanupAgyLog, fallbackRace, initialize, levels, load, quota,
   responseError, spawnAgy, split, watchAgyFallback,
 } from './protocol.js';
+import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { AgyTasks, taskDir } from './background.js';
-import { permit, prepare, register, shapeInput } from './hooks.js';
+import { externalTool, permit, prepare, register, shapeInput } from './hooks.js';
 import { AgyUsageAdapter, turnUsageOf } from './usage.js';
 
 export interface AgyOptions {
@@ -65,6 +66,7 @@ class AgySession extends Session {
   private drop?: { before: number; used: number; size: number | null };
   private tasks?: AgyTasks;
   private autoMode = 'auto';
+  private readOnlyTools = new Map<string, Promise<Set<string>>>();
 
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private opts: AgyOptions, private cleanup: () => void,
     private onNative?: (oldId: string | undefined, newId: string | undefined) => void) {
@@ -81,7 +83,8 @@ class AgySession extends Session {
           }));
         case 'PreToolUse':
           this.tasks?.step(p.toolCall?.id, p.stepIdx);
-          return this.allow(name, args) ? { decision: 'allow' } : { decision: 'deny', reason: 'Tool disabled by host policy.' };
+          return this.allow(name, args).then(verdict => verdict === true ? { decision: 'allow' }
+            : { decision: 'deny', reason: verdict || 'Tool disabled by host policy.' });
         case 'PostToolUse': {
           let remind = false;
           if (/^(read_file|view_file|grep_search|find_by_name|search_web|list_dir)$/.test(name)) this.searches++;
@@ -112,8 +115,30 @@ class AgySession extends Session {
     return short === null ? null : head + short;
   }
 
-  private allow(name: string, args: Json) {
-    return !this.cancelled && !!this.turn && permit(this.bridge, this.spec.kind === 'delegate', name, args, this.opts.delegateAllow);
+  private async allow(name: string, args: Json) {
+    const active = () => !this.cancelled && !!this.turn;
+    if (!active()) return false;
+    const verdict = permit(this.bridge, this.spec.kind === 'delegate', name, args, this.opts.delegateAllow);
+    if (verdict !== PLAN_MCP_DENIED) return verdict;
+    const readOnly = await this.declaredReadOnly(externalTool(name, args)!);
+    return active() && (readOnly || !this.bridge.readOnly || verdict);
+  }
+
+  /** 钩子整体限时 4 秒，查不到或来不及都不放行；失败不记，下次再查。 */
+  private async declaredReadOnly(target: { server?: string; tool?: string; direct?: string }) {
+    const servers = this.spec.resources.mcp.filter(s => target.direct
+      ? target.direct.startsWith('mcp_' + s.name + '_') : s.name === target.server);
+    for (const s of servers) {
+      let tools = this.readOnlyTools.get(s.name);
+      if (!tools) {
+        this.readOnlyTools.set(s.name, tools = agyReadOnlyTools(this.ctx, s));
+        tools.catch(() => this.readOnlyTools.delete(s.name));
+      }
+      const names = await Promise.race([tools.catch(() => null),
+        new Promise<null>(resolve => { setTimeout(resolve, 3000, null).unref(); })]);
+      if (names && (target.direct ? [...names].some(n => target.direct === 'mcp_' + s.name + '_' + n) : names.has(target.tool!))) return true;
+    }
+    return false;
   }
 
   protected override bind(id: string) {
@@ -340,8 +365,8 @@ class AgySession extends Session {
     }
     if (method !== 'session/request_permission') throw fault('UNSUPPORTED', '未知反向请求');
     const tool = p.toolCall ?? {};
-    const allow = this.allow(tool.name ?? tool.title, tool.rawInput ?? tool.args ?? {});
-    const option = p.options?.find((o: Json) => o.kind === (allow ? 'allow_once' : 'reject_once'));
+    const allow = await this.allow(tool.name ?? tool.title, tool.rawInput ?? tool.args ?? {});
+    const option = p.options?.find((o: Json) => o.kind === (allow === true ? 'allow_once' : 'reject_once'));
     return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } };
   }
 

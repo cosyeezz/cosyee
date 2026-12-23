@@ -6,6 +6,7 @@ import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import path from 'node:path';
 import { isHostBlockedTool, isLockedTool } from '@cosyee/shared';
 import { fault, type DriverStart, type ResolvedResources } from '../../contract.js';
+import { declaredReadOnly } from '../../resources/planMcp.js';
 import { toolAllowed } from '../../resources/tools.js';
 import { effectivePolicy } from '../codex/common/resources.js';
 
@@ -164,7 +165,7 @@ export interface ExternalServer {
   headers?: Record<string, string>;
 }
 
-async function httpMcpToolNames(ctx: DriverStartContext, server: ExternalServer): Promise<string[]> {
+async function httpMcpTools(ctx: DriverStartContext, server: ExternalServer): Promise<{ name: string }[]> {
   const signal = AbortSignal.timeout(4000);
   const headers = new Headers(server.headers);
   headers.set('Content-Type', 'application/json');
@@ -189,7 +190,7 @@ async function httpMcpToolNames(ctx: DriverStartContext, server: ExternalServer)
     const init = await post('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'cosyee', version: '1' } }, 1);
     if (init.protocolVersion) headers.set('MCP-Protocol-Version', String(init.protocolVersion));
     await post('notifications/initialized', {});
-    const names: string[] = [];
+    const found: { name: string }[] = [];
     const seen = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
@@ -198,10 +199,10 @@ async function httpMcpToolNames(ctx: DriverStartContext, server: ExternalServer)
       for (const tool of tools) {
         const name = tool?.name;
         if (typeof name !== 'string' || !name.trim()) throw Error('MCP tools/list invalid tool name');
-        names.push(name);
+        found.push(tool);
       }
       // MCP 游标是原样回传的不透明字符串，空串和空白也有效。仅缺少 nextCursor 才读完。
-      if (nextCursor === undefined) return names;
+      if (nextCursor === undefined) return found;
       if (typeof nextCursor !== 'string' || seen.has(nextCursor)) {
         throw Error('MCP tools/list invalid cursor');
       }
@@ -221,6 +222,15 @@ export interface DriverStartContext {
   fetch: DriverStartContextFetch;
 }
 type DriverStartContextFetch = (url: string, init?: RequestInit) => Promise<Response>;
+
+/**
+ * 列出某个外部服务声明为只读的工具名，供计划模式放行。
+ * Agy 自己连接 stdio 服务，宿主看不到工具声明；为了查询再启动一份会有副作用，所以 stdio、SSE 一律不放行。
+ */
+export async function agyReadOnlyTools(ctx: DriverStartContext, server: ResolvedResources['mcp'][number]) {
+  if (server.transport !== 'http' || !server.url) return new Set<string>();
+  return new Set((await httpMcpTools(ctx, server)).filter(declaredReadOnly).map(t => t.name));
+}
 
 /**
  * Agy 外部 MCP 只支持整服加入/移除：
@@ -247,7 +257,7 @@ export async function agyMcpServers(
       throw fault('UNSUPPORTED', 'Agy 外部 MCP 仅支持按服务移除；按名裁剪只能走全局配置，会影响所有账号会话');
     }
     let names: string[];
-    try { names = await httpMcpToolNames(ctx, s); }
+    try { names = (await httpMcpTools(ctx, s)).map(t => t.name); }
     catch (e) {
       if ((e as { code?: string }).code === 'EGRESS_BLOCKED') throw e;
       throw fault('UNSUPPORTED', 'Agy 外部 MCP 仅支持按服务移除；无法验证 only 覆盖整服，拒绝启动');

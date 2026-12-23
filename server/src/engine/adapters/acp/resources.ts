@@ -81,7 +81,8 @@ export class ToolBridge {
   turnId?: string;
   planning = false;
   seen?: (tools: string[], active: string[]) => void;
-  gate?: (name: string, input: Json) => boolean;
+  /** 返回文字表示拒绝，并把原因告诉模型 */
+  gate?: (name: string, input: Json, readOnly?: boolean) => boolean | string;
   /** 工具结果交给模型前换成截短版；null 表示用原结果 */
   shape?: (output: Json, signal: AbortSignal) => Promise<string | null>;
 
@@ -211,7 +212,10 @@ export class ToolBridge {
       case 'ready': this.seen?.(params.tools, params.activeTools ?? params.tools); return reply({});
       case 'activeTools': this.seen?.(params.names, params.names); return reply({});
       case 'toolResult': return reply(await this.shape?.(params, AbortSignal.any([signal, this.turn.signal])) ?? null);
-      case 'gate': return reply(this.gate?.(params.toolName, params.input) ? null : '工具已禁用');
+      case 'gate': {
+        const verdict = this.gate?.(params.toolName, params.input, params.readOnly === true);
+        return reply(verdict === true ? null : verdict || '工具已禁用');
+      }
     }
     const response = await this.service.handle(m, { turnId: this.turnId,
       toolUseId: params?._meta?.['claudecode/toolUseId'] ?? String(id), signal: AbortSignal.any([signal, this.turn.signal]) });
