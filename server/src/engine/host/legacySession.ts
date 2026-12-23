@@ -128,23 +128,30 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     let wake: (() => void) | undefined;
     const off = manager.onTurnEnd(s, () => wake?.());
     let cancelled = false;
+    let cancelling: Promise<void> | undefined;
     const cancel = () => {
       cancelled = true;
+      if (cancelling) return cancelling;
       const { id } = resolveId(s, r.runId);
       const session = deps.peek(s);
-      void (async () => {
+      cancelling = (async () => {
         if (session) await cancelMessage(session, id).catch(() => false);
         await manager.cancelScheduledMessage(s, id).catch(() => {});
       })();
+      return cancelling;
     };
-    r.signal.addEventListener('abort', cancel, { once: true });
+    if (r.signal.aborted) void cancel();
+    else r.signal.addEventListener('abort', cancel, { once: true });
     try {
       let since = now();
       let last = first.kind;
       for (;;) {
         const p = probe(s, r.runId, true);
         if (p.kind === 'ended') return ended(p, s, cancelled, accountId);
-        if (p.kind === 'cancelled' || r.signal.aborted) return { state: 'cancelled' };
+        if (p.kind === 'cancelled' || r.signal.aborted) {
+          if (r.signal.aborted) await cancel();
+          return { state: 'cancelled' };
+        }
         if (p.kind !== last) { since = now(); last = p.kind; }
         const waited = now() - since;
         if (p.kind === 'reserved' && waited >= RESERVED_MS) return { state: 'unknown', reason: '消息投递结果长时间未确认' };

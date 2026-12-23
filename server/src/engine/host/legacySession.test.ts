@@ -161,6 +161,18 @@ it('Claude：中止时只撤回或中断这条消息，并归还账号', async (
   expect(t.released).toEqual(['run-1']);
 });
 
+it('Claude：消息已收下但尚未进入等待阶段时中止，仍会撤回消息并归还账号', async () => {
+  const t = setup();
+  const ac = new AbortController();
+  const pending = t.port.run(t.request({ signal: ac.signal }));
+  expect(t.store.seen('s', 'run-1')).toBe(true);
+  ac.abort();
+  await expect(pending).resolves.toEqual({ state: 'cancelled' });
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledTimes(1);
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledWith('s', 'run-1');
+  expect(t.released).toEqual(['run-1']);
+});
+
 it('Claude：消息交给会话后一直找不到，宽限后返回不明', async () => {
   const t = setup();
   let clock = 1_000;
