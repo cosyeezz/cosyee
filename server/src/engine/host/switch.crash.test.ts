@@ -1,0 +1,238 @@
+// 换号：断电后绑定以引擎会话行为准，被打断的回合续跑一次，排队消息不丢、不重、不乱序。
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { HandoffPref } from '@cosyee/shared';
+import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
+
+let f: ReturnType<typeof crashFixture>;
+beforeEach(() => { f = crashFixture(); });
+afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1).slice(0, 12_000)); await f.dispose(); });
+
+const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
+const log = () => f.received().map(text => text.replace(/^.*从中断处继续。(?:\s*)/s, '续跑'));
+const idle = (h: Host) => until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID)
+  && h.manager['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+const account = (h: Host) => h.store.get(SID)!.account.accountId;
+const bound = (h: Host) => h.manager['accounts']!.boundAccount!(SID) ?? 'a';
+const swap = (h: Host, to = 'b', force = true) => h.manager.switchSessionAccount(SID, to, { force });
+async function hello() {
+  const h = f.boot();
+  h.send('你好', M(1), true);
+  await until(() => log().length === 1);
+  await idle(h);
+  return h;
+}
+/** 正在跑一轮，后面排着两条 */
+async function busy(text = 'HOLD 进行中') {
+  const h = await hello();
+  h.send(text, M(2));
+  await until(() => log().length === 2);
+  h.send('排队甲', M(3));
+  h.send('排队乙', M(4));
+  await until(() => h.dual.queue.pending(SID).length === 2);
+  return h;
+}
+async function settled(h: Host, to: string, first = 'HOLD 进行中') {
+  await until(() => !h.store.intents('switch').length, '意图没有结清');
+  await until(() => log().at(-1)!.includes('排队乙'), '排队消息没有发出');
+  await idle(h);
+  // 续跑说明和排队消息可以并成一条，也可以分开发
+  expect(log().slice(0, 2)).toEqual(['你好', first]);
+  expect(log().slice(2).join('').replace(/\s/g, '')).toBe('续跑排队甲排队乙');
+  expect([account(h), bound(h)]).toEqual([to, to]);
+  expect(h.stop).toBeNull();
+  h.send('之后再聊');
+  await until(() => log().at(-1) === '之后再聊');
+  await idle(h);
+  expect(f.starts().at(-1)).toMatchObject({ account: to === 'b' ? 'claude-b' : 'claude', resume: true });
+}
+
+it('空闲会话：换完用新账号接着聊', async () => {
+  const h = await hello();
+  expect(await swap(h, 'b', false)).toEqual({ ok: true });
+  expect([account(h), bound(h)]).toEqual(['b', 'b']);
+  expect(h.store.intents('switch')).toEqual([]);
+  h.send('继续', M(2));
+  await until(() => log().length === 2);
+  await idle(h);
+  expect(f.starts().map(t => t.account)).toEqual(['claude', 'claude-b']);
+});
+
+it('有回合在跑、有排队：停下换号，续跑后按原序发排队消息', async () => {
+  const h = await busy();
+  expect(await swap(h)).toEqual({ ok: true });
+  await settled(h, 'b');
+});
+
+it.each([
+  ['意图刚记下', 'intent', 1, false, 'a'],
+  ['已停下、还没迁移', 'intent', 2, true, 'a'],
+  ['迁移刚开始', 'intent', 2, false, 'a'],
+  ['会话行已换、绑定没写', 'bind', 1, true, 'b'],
+  ['绑定已写、意图没销', 'finishIntent', 1, true, 'b'],
+  ['意图已销、还没续跑', 'resume', 1, true, 'b'],
+] as const)('%s时断电：重启后两边绑定一致，续跑一次，排队消息按原序发出', async (_name, at, nth, before, to) => {
+  const h = await busy();
+  const copy = at === 'bind' ? f.crashAt(h.manager['accounts']!, 'bind', { before, nth })
+    : at === 'resume' ? f.crashAt(h.manager, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
+  void swap(h);
+  const home = await copy;
+  await h.close();
+  f.keep(2);
+  const next = f.boot(home);
+  next.recover();
+  await settled(next, to);
+});
+
+it('换号失败要退回时断电：重启后仍在原账号，续跑一次', async () => {
+  const h = await busy();
+  const accounts = h.manager['accounts']!;
+  const bind = accounts.bind.bind(accounts);
+  accounts.bind = (id, to) => { if (to === 'b') throw new Error('写不进去'); bind(id, to); };
+  const copy = f.crashAt(h.store, 'intent', { nth: 3 });
+  const result = swap(h);
+  const home = await copy;
+  expect(await result).toMatchObject({ ok: false, code: 409 });
+  expect([account(h), bound(h)]).toEqual(['a', 'a']);
+  await h.close();
+  f.keep(2);
+  const next = f.boot(home);
+  expect(next.store.intents('switch', SID)[0]!.step).toBe('rollback');
+  next.recover();
+  await settled(next, account(next));
+});
+
+it('换号失败：留在原账号，停下的回合不续跑，排队消息照常发出', async () => {
+  const h = await busy();
+  const accounts = h.manager['accounts']!;
+  const bind = accounts.bind.bind(accounts);
+  accounts.bind = (id, to) => { if (to === 'b') throw new Error('写不进去'); bind(id, to); };
+  expect(await swap(h)).toMatchObject({ ok: false, code: 409 });
+  await until(() => log().at(-1)!.includes('排队乙'));
+  await idle(h);
+  expect(log().join('').replace(/\s/g, '')).toBe('你好HOLD进行中排队甲排队乙');
+  expect([account(h), bound(h)]).toEqual(['a', 'a']);
+  await until(() => !h.store.intents('switch').length, '意图没有结清');
+  expect([...h.store.inflight()]).toEqual([]);
+});
+
+it('有工具在执行：等工具做完才停，换完续跑', async () => {
+  const h = await busy('TOOL 进行中');
+  await until(() => h.manager['runners'].get(SID)?.phaseToolUseId);
+  const result = swap(h, 'b', false);
+  await new Promise(r => setTimeout(r, 300));
+  expect([f.interrupts(), h.manager['activeAccountSwitches'].get(SID)?.stage]).toEqual([0, 'waiting']);
+  f.release();
+  expect(await result).toEqual({ ok: true });
+  await settled(h, 'b', 'TOOL 进行中');
+});
+
+it('等工具时取消：回合照常跑完，排队消息用原账号发', async () => {
+  const h = await busy('TOOL 进行中');
+  await until(() => h.manager['runners'].get(SID)?.phaseToolUseId);
+  const result = swap(h, 'b', false);
+  await until(() => h.manager['activeAccountSwitches'].get(SID)?.stage === 'waiting' && h.manager['isDraining'](SID));
+  expect(h.manager.cancelSessionSwitch(SID)).toBe(true);
+  expect(await result).toMatchObject({ ok: false, error: '已取消切换' });
+  f.release();
+  await new Promise(r => setTimeout(r, 200));
+  expect(f.interrupts()).toBe(0);
+  f.release();
+  await until(() => log().at(-1)!.includes('排队乙'));
+  await idle(h);
+  expect(log().join('').replace(/\s/g, '')).toBe('你好TOOL进行中排队甲排队乙');
+  expect([account(h), bound(h)]).toEqual(['a', 'a']);
+  await until(() => !h.store.intents('switch').length, '意图没有结清');
+});
+
+it('有卡片没答复：换号后卡片还在，答复后用新账号继续', async () => {
+  const h = await hello();
+  h.send('ASK 进行中', M(2));
+  await until(() => h.manager['hasPendingPrompt'](SID));
+  h.send('排队甲', M(3));
+  await until(() => h.dual.queue.pending(SID).length === 1);
+  expect(await swap(h, 'b', false)).toEqual({ ok: true });
+  expect([account(h), bound(h)]).toEqual(['b', 'b']);
+  expect(h.store.get(SID)!.requests).toHaveLength(1);
+  expect(log()).toEqual(['你好', 'ASK 进行中']);
+  h.send('不选了，继续', M(5));
+  await until(() => log().at(-1)!.includes('不选了'));
+  expect(f.starts().at(-1)).toMatchObject({ account: 'claude-b', resume: true });
+  expect(log().slice(2).join('').replace(/\s/g, '')).toBe('排队甲不选了，继续');
+});
+
+it('重启前强行停下的回合：重启后续跑一次，排队消息跟在后面', async () => {
+  const h = await busy();
+  await h.manager.drainSessions({ timeoutMs: 50 });
+  await h.close();
+  const home = f.crash();
+  const next = f.boot(home);
+  next.recover();
+  await settled(next, 'a');
+});
+
+it('放弃重启：强行停下的回合不续跑，排队消息照常发出', async () => {
+  const h = await busy();
+  await h.manager.drainSessions({ timeoutMs: 50 });
+  h.manager.cancelDrainSessions();
+  await until(() => log().at(-1)!.includes('排队乙'));
+  await idle(h);
+  expect(log().join('').replace(/\s/g, '')).toBe('你好HOLD进行中排队甲排队乙');
+  expect([...h.store.inflight()]).toEqual([]);
+});
+
+describe('互斥', () => {
+  const PREF = { organize: { account: 'a', model: 'sonnet', effort: 'low' }, target: { account: 'b', model: 'sonnet', effort: 'low' } } as HandoffPref;
+  const refused = async (work: () => unknown) => {
+    try { const result = await work() as { ok?: boolean } | undefined; return result?.ok === false; } catch { return true; }
+  };
+  const actions = (h: Host): Record<string, () => unknown> => ({
+    换号: () => swap(h, 'b'),
+    回退: () => h.manager.rewindSession(SID, f.cwd, M(1), CONFIG),
+    永久删除: () => h.manager.preparePurge([SID]),
+  });
+  /** Claude 的分支只复制本地记录，任何时候都放行，且不能碰原会话。 */
+  const branch = async (h: Host) => {
+    const before = [account(h), bound(h), f.received().length];
+    const { sessionId } = await h.manager.fork(SID, f.cwd);
+    expect(sessionId).not.toBe(SID);
+    expect([account(h), bound(h), f.received().length]).toEqual(before);
+  };
+
+  it('换号期间：拒绝回退、永久删除和换到别的账号，分支照常', async () => {
+    const h = await busy('TOOL 进行中');
+    const first = swap(h, 'b', false);
+    await until(() => h.manager['activeAccountSwitches'].get(SID)?.stage === 'waiting');
+    const { 回退, 永久删除 } = actions(h);
+    for (const work of [回退!, 永久删除!, () => swap(h, 'a')]) expect(await refused(work)).toBe(true);
+    await branch(h);
+    expect(f.rewinds()).toEqual([]);
+    f.release();
+    expect(await first).toEqual({ ok: true });
+    await settled(h, 'b', 'TOOL 进行中');
+  });
+
+  it('交接期间：拒绝换号、回退、永久删除，分支照常', async () => {
+    const h = await hello();
+    await h.manager.startHandoff(SID, PREF);
+    await until(() => f.received().length === 2);
+    for (const work of Object.values(actions(h))) expect(await refused(work)).toBe(true);
+    await branch(h);
+    expect([account(h), bound(h)]).toEqual(['a', 'a']);
+    h.manager.cancelHandoff(SID);
+    f.release();
+  });
+
+  it('压缩期间：拒绝换号、永久删除，分支照常，压完可以换', async () => {
+    const h = await hello();
+    h.send('/compact', M(2));
+    await until(() => f.received().includes('/compact'));
+    const { 换号, 永久删除 } = actions(h);
+    for (const work of [换号!, 永久删除!]) expect(await refused(work)).toBe(true);
+    await branch(h);
+    f.release();
+    await until(() => !h.manager['compactFlows'].has(SID));
+    await idle(h);
+    expect(await 换号!()).toEqual({ ok: true });
+    expect([account(h), bound(h)]).toEqual(['b', 'b']);
+  });
+});

@@ -180,7 +180,7 @@ export class DualApplication {
   async switchAccount(id: string, from: string, to: string) {
     if (from === to || !this.local.store.get(id)) return;
     if (this.hasOwner(id)) throw fault('CONFLICT', '会话尚未退出，暂时无法换号');
-    if (this.queue.outstanding(id)) throw fault('CONFLICT', '有未交付消息或未完成回合，暂时无法换号');
+    if (this.queue.unsettled(id)) throw fault('CONFLICT', '有消息还没确认是否送达，暂时无法换号');
     await this.local.switchAccount(id, from, to);
   }
 

@@ -54,6 +54,10 @@ export interface V2MainEngine extends MainEngine {
   resumeQueue(allowed: () => boolean): Promise<void>;
   resumeStaged(send: StagedSend): void;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean): Promise<void>;
+  /** 换号或重启前强行停下，回合留着以后续跑 */
+  suspendTurn(): void;
+  /** 不换号、不重启了，停下的回合不再续跑 */
+  dropTurn(): void;
   /** 结清最早一组未决投递，只改队列，不开轮 */
   settleUnknown(messageId: string, choice: DeliveryChoice): Promise<boolean>;
   /** 额度换号前的压缩。压完停住，内容随切换后的第一条消息带回 */
@@ -130,6 +134,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   /** 等着在安全点停下当前回合，交接用 */
   let stopping = false;
   let interrupting = false;
+  /** 排空时在工具做完后停下的回合 */
+  let drainStopped = false;
+  /** 排空时已要求停下当前回合。中断可能还没送出就开始关闭 */
+  let forced = false;
   let headId: string | undefined;
   /** 正在交接：压缩完不放行排队的消息，压缩内容改由整理指令带上 */
   let parked = false;
@@ -167,6 +175,24 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     interrupting = true;
     void run('中断', async s => { if (stopping && state.turn && !toolRunning()) await s.interrupt(); }, true)
       .catch(error => report('中断', error)).finally(() => { interrupting = false; });
+  }
+  /** 换号、重启排空：刚做完工具就停，不让模型接着调下一个。只在生成文字时由宿主等到宽限期满 */
+  function suspendAtBoundary(data: unknown) {
+    if (!draining || stopping || closing || drainStopped || !state.turn || compaction.active || state.requests.length) return;
+    const content = (data as { message?: { content?: unknown } } | null)?.message?.content;
+    if (!Array.isArray(content) || !content.some(part => part?.type === 'tool_result') || toolRunning()) return;
+    drainStopped = true;
+    suspendTurn();
+  }
+  function suspendTurn() {
+    forced = true;
+    void run('中断', s => s instanceof Session ? s.suspend() : s.interrupt(), true).catch(error => report('中断', error));
+  }
+  /** 排队的消息先扣住，免得当前回合一停就抢先发出 */
+  function holdQueue() {
+    void run('暂扣排队', async s => {
+      if ((holding || draining) && s instanceof Session) s.compactHeld.holdPending('restart');
+    }, true).catch(error => report('暂扣排队', error));
   }
   function change(next: RunStatus, error?: string) {
     if (exited || status === next && lastError === error) return;
@@ -236,7 +262,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   function endTurn(info: TurnEndInfo) {
     if (info.ok) hooks.onTurnOk?.();
-    hooks.onTurnEnd(info);
+    hooks.onTurnEnd(drainStopped ? { ...info, drainStopped } : info);
+    drainStopped = false;
   }
   let temporary: CompactionRecord | undefined;
   const compaction = new Compaction({
@@ -349,7 +376,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         hooks.onQueue?.(queue());
         if (event.data.truncated) report('回放', fault('CONFLICT', '回合过长，请刷新历史'));
         break;
-      case 'message': frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') stopAtBoundary(); return;
+      case 'message': frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') { stopAtBoundary(); suspendAtBoundary(event.data); } return;
       case 'usage':
         if (engine !== 'claude') {
           try { options.onMainUsage?.(event.data, state.settings.effort ?? undefined); }
@@ -520,7 +547,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     compaction.dispose();
     cards?.cancel();
     void chain.then(async () => {
-      await session?.close({ drain: draining });
+      // 已要求停下，或卡片还没人答复：等不到回合自然结束
+      await session?.close({ drain: draining && !forced && !state.requests.length });
       // 等待读者处理完 close 之前已发布的终帧，再解除订阅。
       if (session && reader && consumed >= 0) {
         const { lastSeq } = await session.info();
@@ -687,6 +715,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       return run('恢复队列', async s => {
         // 压缩没做完时先不恢复，做完后由流程放行。
         if (compaction.active) { resumeAllowed = allowed; return; }
+        // 换号或重启前扣住的消息，恢复时一并放行。
+        if (!suspended() && allowed()) local(s).compactHeld.releaseRestart();
         await local(s).resumeQueue(ready);
       });
     },
@@ -707,8 +737,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         const extra = record && !carried(record) && contextText(record);
         await target.resumeInterrupted(turnId, extra ? `${extra}\n\n${text}` : text, ready);
         if (extra && target.busy) compaction.delivered(record.id);
+        if (!suspended() && allowed()) target.compactHeld.releaseRestart();
       });
     },
+    suspendTurn,
+    dropTurn: () => { if (session instanceof Session) session.unsuspend(); },
     holdForHandoff(messageId) {
       headId = messageId;
       parked = true;
@@ -791,9 +824,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     holdPrompt: (id, hold, manual) => cards?.hold(id, hold, manual) ?? false,
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
     addPendingNote(note) { if (!notes.includes(note)) notes = [...notes, note]; promptStore?.addNote(sessionId, note); },
-    setHoldForRestart(enabled) { holding = enabled; if (compaction.active) compaction.recover(); },
+    setHoldForRestart(enabled) { holding = enabled; if (compaction.active) compaction.recover(); else if (enabled && session) holdQueue(); },
     setDraining(enabled, reason) {
       draining = enabled;
+      if (!enabled) forced = false;
       stopping = enabled && reason === 'handoff';
       if (compaction.active) compaction.recover();
       if (stopping) void main.holdForHandoff().then(stopAtBoundary, error => report('交接', error));

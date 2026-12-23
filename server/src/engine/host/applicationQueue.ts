@@ -45,6 +45,11 @@ export class ApplicationQueue {
     if (!messages.size) this.transfers.delete(id);
   }
 
+  /** 有消息正在交给引擎，或不知道引擎收到没有。只是排着队不算 */
+  unsettled(id: string) {
+    return this.transfers.has(id) || this.blocked(id);
+  }
+
   outstanding(id: string) {
     return this.hasQueue(id) || this.store.hasAnyInflight(id);
   }

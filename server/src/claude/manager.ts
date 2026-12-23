@@ -1369,6 +1369,11 @@ export class Manager {
    * 单个主会话排空的内部等待原语：根据当前状态立即返回或挂 waiter，支持超时、generating 宽限期与强制中断。
    * 供 drainSession 与 drainSessions 共用。
    */
+  private stopForResume(r: MainEngine) {
+    if (isV2(r) && !this.compactFlows.has(r.sessionId)) r.suspendTurn();
+    else r.interrupt();
+  }
+
   private waitForSessionDrain(
     id: string,
     r: MainEngine,
@@ -1389,7 +1394,7 @@ export class Manager {
       this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
       this.forcedDrainSessions.add(id);
       abortSessionSecretWaiters(id);
-      r.interrupt();
+      this.stopForResume(r);
       r.setDraining(true, opts.reason);
       return { promise: Promise.resolve('forced'), cancel: () => {}, forceNow: () => {} };
     }
@@ -1439,7 +1444,7 @@ export class Manager {
       this.dots.markInflight(id, r.cwd, curPhase, curToolUseId);
       this.forcedDrainSessions.add(id);
       abortSessionSecretWaiters(id);
-      r.interrupt();
+      this.stopForResume(r);
       finish('forced');
     };
 
@@ -1696,6 +1701,7 @@ export class Manager {
 
     this.activeHandoffs.get(id)?.wake?.();
     if (opts?.release !== false && wasActive && !this.isHolding(id) && !this.isDraining(id)) {
+      this.dropSuspended(id);
       this.releaseHeldRestartQueues(id);
     }
   }
@@ -1737,12 +1743,29 @@ export class Manager {
       this.forcedDrainSessions.delete(id);
     }
     if (wasActive) {
+      for (const id of this.runners.keys()) if (!this.isDraining(id)) this.dropSuspended(id);
       this.releaseHeldRestartQueues();
     }
   }
 
+  /** 不换号、不重启了：已经强停的回合就停在那里，以后也不再续跑 */
+  private dropSuspended(id: string) {
+    const store = this.dualFor(id)?.queue.store;
+    const runner = this.runners.get(id);
+    if (!store || store.get(id)?.requests?.length) return;
+    if (runner?.alive) { if (isV2(runner)) runner.dropTurn(); return; }
+    for (const item of [...store.inflight()]) if (item.sessionId === id) store.finishInflight(id, item.turnId);
+  }
+
   /** 放行排空期间暂存的 held(restart) 消息与被压住的待送达委派通知（传 id 时仅放行该会话） */
   releaseHeldRestartQueues(id?: string): void {
+    for (const sid of id !== undefined ? [id] : [...this.runners.keys()]) {
+      const dual = this.dualFor(sid);
+      if (!dual || this.activeHandoffs.has(sid) || this.isQuotaCompactActive(sid) || this.isHolding(sid) || this.isDraining(sid)) continue;
+      const runner = this.runners.get(sid);
+      if (runner?.alive) runner.clearHeldForRestart();
+      else if (dual.queue.pending(sid).some(item => item.held === 'restart')) void this.deliverRecoveredQueue(sid);
+    }
     if (this.queueStore) {
       const sids = id !== undefined ? [id] : this.queueStore.listSessions();
       for (const sid of sids) {
@@ -9606,6 +9629,7 @@ export class Manager {
       let drainStarted = false;
       let bindWritten = false;
       let runtimeMoved = false;
+      let restored = false;
       let sourceUse: AccountUseLease | null = null;
       let targetUse: AccountUseLease | null = null;
       let rebindOnly = false;
@@ -9792,7 +9816,8 @@ export class Manager {
           journal!.finishIntent(id, 'switch');
         }
 
-        const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
+        const phase: ResumePhase = hasPrompt ? 'waiting-user'
+          : runtimeMoved && !dual!.queue.interrupted(id) ? 'deliver-only' : resumePhaseOf(outcome, prevPhase);
         if (!quota) await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
         checkUse();
 
@@ -9814,6 +9839,7 @@ export class Manager {
             await this.awaitRunnerExit(id);
             this.dual!.queue.store.intent(id, 'switch', 'rollback', { from: target, target: from, model: previous?.model, effort: previous?.effort });
             await this.dual!.switchAccount(id, target, from);
+            restored = true;
           } catch {
             // Do not resume against a binding that may have changed underneath us.
             failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
@@ -9830,7 +9856,7 @@ export class Manager {
               if (previous) this.configs?.set(id, previous);
             } else if (prevBound) this.accounts?.bind(id, prevBound);
             else this.accounts?.unbind?.(id);
-          } catch { /* ignore */ }
+          } catch { restored = false; }
         }
         if (drainStarted) {
           this.cancelSessionDrain(id, { release: !quota && !rebindOnly });
@@ -9863,7 +9889,7 @@ export class Manager {
       } finally {
         sourceUse?.release();
         targetUse?.release();
-        if (drainStarted && !bindWritten && !runtimeMoved) this.finishSwitchIntent(id, from);
+        if (restored || drainStarted && !bindWritten && !runtimeMoved) this.finishSwitchIntent(id, from);
         if (this.activeAccountSwitches.get(id) === entry) {
           this.activeAccountSwitches.delete(id);
           this.activeHandoffs.get(id)?.wake?.();

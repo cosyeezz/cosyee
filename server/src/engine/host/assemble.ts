@@ -323,8 +323,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   async function switchAccount(id: string, from: string, to: string) {
     const row = store.get(id);
     if (!row || row.kind !== 'chat' || row.account.machine !== machine || row.account.accountId !== from ||
-        owners.has(id) || registry.peekLocal(id) || store.hasAnyInflight(id) || store.receipts.hasPending(id) ||
-        store.pending(id).length || row.requests?.length) throw conflict();
+        owners.has(id) || registry.peekLocal(id) || store.receipts.hasPending(id)) throw conflict();
     const local = await registry.get(row.account.type);
     await directory(local.type, to);
     const account = await local.account({ ...row.account, accountId: to });
@@ -333,8 +332,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (row.native && !local.adapter.migrate) throw fault('UNSUPPORTED', '不能迁移此会话');
       const native = row.native && await local.adapter.migrate!({ native: row.native, from, to, cwd: row.cwd });
       store.transaction(() => {
-        if (!isDeepStrictEqual(row, store.get(id)) || registry.peekLocal(id) || store.hasAnyInflight(id) ||
-            store.receipts.hasPending(id) || store.pending(id).length || !store.save({ ...row, account, native }, row, 'switch')) throw conflict();
+        if (!isDeepStrictEqual(row, store.get(id)) || registry.peekLocal(id) ||
+            store.receipts.hasPending(id) || !store.save({ ...row, account, native }, row, 'switch')) throw conflict();
       });
     });
   }

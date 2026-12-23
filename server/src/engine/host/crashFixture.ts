@@ -302,6 +302,12 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     /** 放行假命令行：先结束正在执行的工具，没有工具就结束回合 */
     release: (id = SID) => fs.writeFileSync(trace + '.' + id, ''),
     clear: () => fs.rmSync(trace, { force: true }),
+    /** 只留前 count 条用户消息的记录，断电之后旧实例发的不算 */
+    keep(count: number) {
+      let users = 0;
+      const rows = read().filter(t => t.user === undefined ? users < count : ++users <= count);
+      fs.writeFileSync(trace, rows.map(row => JSON.stringify(row) + '\n').join(''));
+    },
     dump: () => ({ trace: read(), hosts: hosts.map(h => { try { return { errors: h.errors, stop: h.stop,
       status: h.manager['runners'].get(SID)?.status, row: h.store.get(SID), pending: h.dual.queue.pending(SID),
       inflight: [...h.store.inflight()], blocked: h.store.receipts.blocked(SID).map(r => r.item.messageId) }; } catch (e) { return String(e); } }) }),

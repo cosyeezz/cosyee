@@ -149,6 +149,7 @@ export class Session implements EngineSession {
   };
   private stopping = false;
   private hostClosing = false;
+  private suspended?: string;
   private readonly compaction: CompactionWatchdog;
   private notifications: EngineEvent[] = [];
   private persistDepth = 0;
@@ -943,7 +944,7 @@ export class Session implements EngineSession {
           // 保留待答时由 end 的补时间 UPDATE 核对绑定，失败后才需要复查。
           verify = keep;
           this.store.end(this.sessionId, turn, data, ts,
-            hostClosing && data.outcome === 'interrupted', saved, this.record);
+            (hostClosing || this.suspended === turn.turnId) && data.outcome === 'interrupted', saved, this.record);
           verify = false;
         });
       } catch (error) {
@@ -1980,7 +1981,22 @@ export class Session implements EngineSession {
     });
   }
 
+  /** 换号或重启前停下当前回合。执行标记留在库里，之后凭它续跑 */
+  suspend(): Promise<boolean> {
+    const stopped = this.interrupt();
+    this.suspended = this.current.turn?.turnId;
+    return stopped;
+  }
+
+  /** 不用续跑了，停下的回合按普通中断收尾 */
+  unsuspend() {
+    const id = this.suspended;
+    this.suspended = undefined;
+    if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
+  }
+
   interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
+    this.suspended = undefined;
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
