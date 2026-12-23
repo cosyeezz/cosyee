@@ -146,6 +146,7 @@ function finish(aborted = false) {
   send({ type: 'agent_settled', aborted });
 }
 
+let cancelPreflight;
 async function handle(cmd) {
   await start;
   log(cmd);
@@ -197,10 +198,24 @@ async function handle(cmd) {
       messages = load();
       return reply({});
     case 'abort':
+      cancelPreflight?.();
+      cancelPreflight = undefined;
       reply({});
       return finish(true);
     case 'prompt':
     case 'steer':
+      if (cmd.message === 'cancel-preflight') {
+        cancelPreflight = () => {
+          send({ type: 'compaction_end', aborted: true });
+          reply({});
+        };
+        return send({ type: 'compaction_start', reason: 'threshold' });
+      }
+      if (cmd.message === 'slow-preflight') {
+        send({ type: 'compaction_start', reason: 'threshold' });
+        await new Promise(resolve => setTimeout(resolve, 450));
+        send({ type: 'compaction_end', result: { summary: 'summary' } });
+      }
       messages.push({ entryId: String(messages.length), text: cmd.message });
       save();
       reply({});

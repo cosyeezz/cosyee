@@ -43,7 +43,7 @@ export class PiRpcProcess {
   private readonly onEvent: ((ev: Obj) => void) | undefined;
   private buf = '';
   private stderr = '';
-  private readonly pending = new Map<string, { resolve: (r: PiRpcResponse) => void; reject: (e: Error) => void; timer: NodeJS.Timeout | null }>();
+  private readonly pending = new Map<string, { resolve: (r: PiRpcResponse) => void; reject: (e: Error) => void; timer: NodeJS.Timeout | null; extend?: () => void }>();
   private exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private killed = false;
   private ended: { code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -143,6 +143,9 @@ export class PiRpcProcess {
         p.resolve({ success: v.success === true, data: v.data, ...(typeof v.error === 'string' ? { error: v.error } : {}) });
         continue;
       }
+      if (v.type === 'compaction_start' && v.reason !== 'manual') {
+        for (const p of this.pending.values()) p.extend?.();
+      }
       if (v.type === 'extension_ui_request' && typeof v.id === 'string') {
         // 无人值守：扩展要的确认 / 选择一律取消（正常运行已禁用扩展，不应出现）
         this.write({ type: 'extension_ui_response', id: v.id, cancelled: true });
@@ -163,17 +166,19 @@ export class PiRpcProcess {
   }
 
   /** 发命令并等响应；timeoutMs = 0 不超时 */
-  request(type: string, params: Obj = {}, timeoutMs = 30_000): Promise<PiRpcResponse> {
+  request(type: string, params: Obj = {}, timeoutMs = 30_000, preflightMs?: number): Promise<PiRpcResponse> {
     if (this.ended || !this.alive) return Promise.reject(new Error(this.exitMessage()));
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      const timer = timeoutMs > 0
-        ? setTimeout(() => {
-            if (this.pending.delete(id)) reject(new Error(`Pi 没有响应 ${type}（${Math.round(timeoutMs / 1000)} 秒）`));
-          }, timeoutMs)
-        : null;
-      timer?.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      const arm = (ms: number) => setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error(`Pi 没有响应 ${type}（${Math.round(ms / 1000)} 秒）`));
+      }, ms).unref();
+      const timer = timeoutMs > 0 ? arm(timeoutMs) : null;
+      const extend = timer && type === 'prompt' && preflightMs && preflightMs > timeoutMs ? () => {
+        clearTimeout(timer);
+        this.pending.set(id, { resolve, reject, timer: arm(preflightMs) });
+      } : undefined;
+      this.pending.set(id, { resolve, reject, timer, extend });
       this.write({ ...params, id, type });
     });
   }

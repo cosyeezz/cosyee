@@ -113,6 +113,7 @@ export class PiEngine extends EngineCore implements MainEngine {
   private usage: PiUsageAdapter;
   private events?: PiEvents;
   private streaming = false;
+  private autoCompacting = false;
   private promptFile?: string;
   private reloadFile?: string;
   private reloadMarker?: string;
@@ -134,7 +135,10 @@ export class PiEngine extends EngineCore implements MainEngine {
       driver: {
         deliver: (text, opts) => this.submit(text, opts),
         canSteer: () => this.streaming,
-        cancel: () => this.serialize(async () => { if (this.events) await this.rpc('abort'); }),
+        // 开轮压缩时 prompt 仍占着串行队列。用户主动取消不能排在它后面等十分钟。
+        cancel: () => this.autoCompacting && this.events && !this.drainingForHandoff
+          ? this.rpc('abort').then(() => {})
+          : this.serialize(async () => { if (this.events) await this.rpc('abort'); }),
         setConfig: config => {
           if (this.startup) void this.serialize(() => this.configure(config)).catch(e => options.hooks.onStatus(this.status, String(e)));
         },
@@ -319,7 +323,9 @@ export class PiEngine extends EngineCore implements MainEngine {
 
   private async rpc(type: string, params: Json = {}): Promise<Json> {
     if (!this.proc) throw new Error('Pi 未启动');
-    const res = await this.proc.request(type, params, type === 'compact' ? 0 : this.options.timings?.requestTimeoutMs);
+    // Pi 开轮前可能先自动压缩，直到压缩结束才确认 prompt。不能因普通 RPC 超时误放行下一轮。
+    const res = await this.proc.request(type, params, type === 'compact' ? 0 : this.options.timings?.requestTimeoutMs,
+      type === 'prompt' ? 600_000 : undefined);
     if (!res.success) throw new Error(res.error || type + ' failed');
     return (res.data ?? {}) as Json;
   }
@@ -528,6 +534,12 @@ export class PiEngine extends EngineCore implements MainEngine {
 
   private receive(ev: Json) {
     switch (ev.type) {
+      case 'compaction_start':
+        this.autoCompacting = ev.reason !== 'manual';
+        break;
+      case 'compaction_end':
+        this.autoCompacting = !!ev.willRetry;
+        break;
       case 'agent_start':
         if (!this.streaming) this.emit({ type: 'turnStart', model: this.config.model,
           tools: this.bridge.tools, skills: visibleSkills(this.skills()).map(s => s.name) });
@@ -551,6 +563,7 @@ export class PiEngine extends EngineCore implements MainEngine {
         this.options.hooks.onStatus(this.status, String(ev.error));
         break;
       case 'agent_settled': {
+        this.autoCompacting = false;
         this.streaming = false;
         const stopped = this.events?.finish(!!ev.aborted);
         this.events = undefined;

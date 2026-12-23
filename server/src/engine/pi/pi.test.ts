@@ -27,6 +27,7 @@ let engine: PiEngine;
 let decisionStore: DecisionStore;
 let events: Json[];
 let lifecycle: EventEmitter;
+let timings: { requestTimeoutMs?: number };
 const stopped = vi.fn();
 const ended = vi.fn();
 const native = vi.fn();
@@ -40,6 +41,7 @@ function make(isNew = true, extraEnv?: Record<string, string>, deny?: string[],
   decisionStore = new DecisionStore(cwd);
   return createPiEngine({
     sessionId: 'pi-test', cwd, config: cfg, isNew, decisionStore, capabilities,
+    timings,
     ...(deny ? { flagSettings: () => ({ permissions: { deny } }) } : {}),
     extraEnv: () => ({ COSYEE_BROWSER_CALLER: 'test', ...extraEnv }),
     hooks: {
@@ -68,7 +70,20 @@ beforeEach(() => {
   vi.stubEnv('COSYEE_HOME', cwd);
   events = [];
   statusMock.caps = {};
+  timings = {};
   engine = make();
+});
+
+it('Pi 开轮前自动压缩超过普通 RPC 时限，不提前结束或重复投递交接', async () => {
+  engine.send('warmup', config);
+  await once(lifecycle, 'turnEnd');
+  timings.requestTimeoutMs = 200;
+  ended.mockClear();
+  engine.send('slow-preflight', config);
+  await once(lifecycle, 'turnEnd');
+  expect(ended).toHaveBeenCalledTimes(1);
+  expect(ended.mock.calls[0][0]).toMatchObject({ ok: true, compactedInTurn: true });
+  expect(read().filter(m => m.message === 'slow-preflight')).toHaveLength(1);
 });
 
 async function close() {
@@ -303,6 +318,19 @@ it('模型配置重载失败时明确提示需要重新打开会话', async () =
   fs.writeFileSync(path.join(cwd, 'agent', 'models.json'), '{broken');
   await expect(engine['configure']({ ...customConfig, effort: 'turbo' as any }))
     .rejects.toThrow('重新打开会话');
+});
+
+it('开轮压缩还没确认 prompt 时用户可以取消，下一轮正常执行', async () => {
+  engine.send('cancel-preflight', config);
+  await vi.waitFor(() => expect(events.some(e => e.status === 'compacting')).toBe(true), { timeout: 3000 });
+  const cancelled = once(lifecycle, 'turnEnd');
+  engine.interrupt();
+  await cancelled;
+  expect(ended.mock.calls[0][0]).toMatchObject({ interrupted: true });
+  engine.send('later', config);
+  await once(lifecycle, 'turnEnd');
+  expect(ended.mock.calls[1][0]).toMatchObject({ ok: true });
+  expect(read().filter(m => m.type === 'abort')).toHaveLength(1);
 });
 
 it('打断走 abort', async () => {

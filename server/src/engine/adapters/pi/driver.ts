@@ -413,7 +413,7 @@ class PiSession extends Session {
     }
     let sent: Promise<Json> | undefined;
     try {
-      sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId);
+      sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId, COMPACT_WAIT_MS);
     } catch (e) {
       await this.returnReminders(reminders).catch(() => {});
       throw e;
@@ -537,11 +537,10 @@ class PiSession extends Session {
   }
 
   private receive(e: Json) {
-    // 引擎自发回合（后台任务完成后续轮）由 agent_start 开启；空闲时的迟到输出不续轮。
-    if (e?.type === 'agent_start') {
-      if (!this.turn && !this.compacting && !this.closed) this.beginEngineTurn();
-      return;
-    }
+    // 自发轮可能先做开轮压缩。compaction_end 到 agent_start 之间也仍由同一轮占用。
+    const preflight = e?.type === 'compaction_start' && (e.reason === 'threshold' || e.reason === 'overflow');
+    if ((preflight || e?.type === 'agent_start') && !this.turn && !this.compacting && !this.closed) this.beginEngineTurn();
+    if (e?.type === 'agent_start') return;
     if (!this.turn && !this.compacting) return;
     const m = e.message;
     const d = e.assistantMessageEvent;

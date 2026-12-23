@@ -149,6 +149,38 @@ it('Pi 旧调用仍可只报告结束', async () => {
   expect(compactions()[0]).not.toHaveProperty('operationId');
 });
 
+it('引擎自发轮先自动压缩再 agent_start，交接不能在中间抢开轮', async () => {
+  const { f, session, c, compactions } = await setup();
+  c.send({ type: 'compaction_start', reason: 'threshold' });
+  expect(compactions()).toMatchObject([{ data: { phase: 'running', trigger: 'auto' } }]);
+  await expect(session.prompt(turn('整理交接'))).rejects.toMatchObject({ code: 'CONFLICT' });
+  c.send(end);
+  await expect(session.prompt(turn('整理交接'))).rejects.toMatchObject({ code: 'CONFLICT' });
+  c.send({ type: 'agent_start' });
+  c.send({ type: 'agent_settled' });
+  expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(1);
+  await session.prompt(turn('整理交接'));
+  expect(c.input.filter(m => m.type === 'prompt')).toHaveLength(1);
+});
+
+it('Pi 在 prompt 确认前自动压缩超过 30 秒，保留原轮直到 settled', async () => {
+  const { f, session, c } = await setup();
+  f.intercept = m => m.type === 'prompt';
+  vi.useFakeTimers();
+  await session.prompt(turn('整理交接'));
+  const prompts = () => c.input.filter(m => m.type === 'prompt');
+  c.send({ type: 'compaction_start', reason: 'threshold' });
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(f.events.some(e => e.kind === 'turn.end' || e.kind === 'exit')).toBe(false);
+  c.send(end);
+  c.reply(prompts()[0]);
+  c.send({ type: 'agent_start' });
+  await expect(session.prompt(turn('下一轮'))).rejects.toThrow();
+  c.send({ type: 'agent_settled' });
+  expect(prompts()).toHaveLength(1);
+  expect(f.events.filter(e => e.kind === 'turn.end')).toMatchObject([{ data: { outcome: 'ok' } }]);
+});
+
 it('Pi 普通轮的自动失败不携带上次手动标记，也不禁用下一次压缩', async () => {
   const { f, session, c, compactions } = await setup();
   f.intercept = undefined;

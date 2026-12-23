@@ -29,11 +29,15 @@ async function open(o: { database?: string; compact?: Compact; compacted?: boole
     ...(o.agy && { native: { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } }) });
   const compact = vi.fn(o.compact ?? done);
   f.adapter.compactedAfter = vi.fn(async () => o.compacted ?? false);
+  let notify!: Emit;
   const create = f.adapter.createDriver;
   f.adapter.createDriver = async ctx => {
     const driver = await create(ctx);
     const { start } = driver;
-    driver.start = async (spec, emit) => ({ ...await start(spec, emit), async compact() { await compact(emit); } });
+    driver.start = async (spec, emit) => {
+      notify = emit;
+      return { ...await start(spec, emit), async compact() { await compact(emit); } };
+    };
     return driver;
   };
   if (o.agy) f.registry.register({ ...f.adapter, type:'agy', accounts:async () =>
@@ -61,7 +65,8 @@ async function open(o: { database?: string; compact?: Compact; compacted?: boole
   /** 每次请求模型时新带的文字 */
   const asked = () => f.requests.map(r => r.messages.flatMap(m => m.content.map(p => (p.type === 'text' ? p.text : ''))).join(''));
   const phase = (expected: string) => expect.poll(() => progress.at(-1)?.phase, { timeout: 3000 }).toBe(expected);
-  return { f, main, compact, ends, shown, progress, asked, phase, stop, database, sessionId, record: () => store.readCompaction(sessionId) };
+  return { f, main, compact, ends, shown, progress, asked, phase, stop, database, sessionId,
+    emit: (e: DriverEvent) => notify(e), record: () => store.readCompaction(sessionId) };
 }
 
 it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑一次，再次重启不复现', async kind => {
@@ -85,6 +90,22 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑
   expect(again.main.promptItems()).toEqual([]);
   expect(again.main.reply(id, reply)).toBe(false);
   expect(again.asked()).toEqual([]);
+});
+
+it('交接排空与原生压缩同时开始，不中断压缩中的回合', async () => {
+  const h = await open();
+  h.f.script([{ kind: 'gate', id: 'active' }]);
+  h.main.send('继续工作', config);
+  await expect.poll(h.asked).toEqual(['继续工作']);
+  h.main.setDraining(true, 'handoff');
+  h.emit({ kind: 'compaction', data: { trigger: 'auto', phase: 'running' } });
+  await h.phase('compact');
+  // 等排空动作和由它排入的中断检查都执行完。
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(h.ends).toEqual([]);
+  h.emit({ kind: 'compaction', data: { trigger: 'auto', phase: 'done' } });
+  await expect.poll(() => h.ends).toMatchObject([{ interrupted: true }]);
+  h.f.release('active');
 });
 
 it('手动压缩：整理一轮再压缩，期间的消息按序暂存，第一条带回纪要，界面仍显示原文', async () => {
