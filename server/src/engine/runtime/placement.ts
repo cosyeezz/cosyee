@@ -133,7 +133,8 @@ export class RuntimePlacement implements Placement {
       }
     }
     const workDir = await mkdtemp(join(this.options.workRoot ?? tmpdir(), 'engine-driver-'));
-    const clean = () => rm(workDir, { force: true, recursive: true });
+    // 探测进程以它为工作目录。Windows 上进程刚结束时目录仍可能被占用，稍后重试。
+    const clean = () => rm(workDir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 });
     try {
       this.check(ref, target);
       const driver = await adapter.createDriver({

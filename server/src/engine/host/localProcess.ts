@@ -1,5 +1,6 @@
 import { piEnvironment, type PiOwner } from './piLaunch.js';
 import { spawn } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
 import { agyNativeCommand } from './windowsCli.js';
 import { isPiStrippedVar } from '../../accounts/pi-env.js';
@@ -15,6 +16,8 @@ import { assertProxyReady } from '../../proxy/runtime.js';
 import { claudeLaunch } from '../adapters/claude/cli.js';
 import { fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverSpawnOptions } from '../contract.js';
 import type { LocalDualContext, LocalDualOptions } from './localTypes.js';
+
+const KILL_WAIT_MS = 5000;
 
 type Launch = DriverSpawnOptions & { [claudeLaunch]?: { account?: DriverAccount; sessionId?: string } };
 
@@ -144,6 +147,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
       throw fault('ENGINE_UNAVAILABLE', '本机引擎没有启动');
     }
     let done = false;
+    let killing: Promise<unknown> | undefined;
     const exited: DriverProcess['exited'] = new Promise(resolve => {
       child.once('exit', (code, signal) => {
         done = true;
@@ -155,7 +159,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     });
     function terminate() {
       if (done) return;
-      if (process.platform === 'win32') killTree(pid!);
+      if (process.platform === 'win32') killing = killTree(pid!);
       else try { process.kill(-pid!, 'SIGKILL'); } catch { /* only exit confirms termination */ }
     }
     options.signal?.addEventListener('abort', terminate, { once: true });
@@ -166,6 +170,11 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     else if (worker) recordChild(pid, 'claude-delegate', 'claude -p');
     else recordChild(pid, launch ? 'claude-main' : 'codex', launch ? 'claude -p' : 'codex app-server');
     if (options.signal?.aborted) terminate();
-    return { child, pid, exited, async stop() { terminate(); await exited; } };
+    return { child, pid, exited, async stop() {
+      terminate();
+      await exited;
+      // 经 .cmd 启动时外壳先退出，真正的 CLI 要等 taskkill 处理完整棵树。它卡住时不拖住关闭。
+      if (killing) await Promise.race([killing, sleep(KILL_WAIT_MS, undefined, { ref: false })]);
+    } };
   };
 }
