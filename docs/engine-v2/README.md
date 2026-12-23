@@ -1,5 +1,7 @@
 # 通用 Engine 架构：实施总控
 
+[v2 目标架构图、协作时序与逐项对照清单](target/target-v2-checklist.md)
+
 所有子代理开工前先读本文件，再读 [plan.md](plan.md) 中与自己任务有关的章节。调研结论在 `research/`。
 
 ## 工作环境（硬性约束）
