@@ -75,6 +75,45 @@ it('未授权同名用户、其他账号及工作空间不参与扫描或去重�
   }
 });
 
+it('无默认账号不跟随项目根、技能子目录或插件链接，不回退用户全局配置', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-default-links-'));
+  const home = path.join(tmp, 'user');
+  const project = path.join(tmp, 'project');
+  const other = path.join(tmp, 'other');
+  const pluginDir = path.join(tmp, 'plugin');
+  const global = path.join(home, '.agents', 'skills');
+  const local = path.join(project, '.agents', 'skills');
+  const target = path.join(global, 'foreign');
+  for (const dir of [target, local, other, pluginDir]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(target, 'SKILL.md'), 'not authorized');
+  fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { private: { command: 'unused' } } }));
+  const link = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(target, path.join(local, 'alias'), link);
+  fs.symlinkSync(path.join(home, '.agents'), path.join(other, '.agents'), link);
+  fs.symlinkSync(global, path.join(pluginDir, 'skills'), link);
+  const original = fs.readdirSync;
+  entries.mockImplementation(async (dir: string) => original(dir));
+  const user = vi.spyOn(os, 'homedir').mockReturnValue(home);
+  const sync = vi.spyOn(fs, 'readdirSync');
+  const opened = vi.spyOn(fs, 'openSync');
+  try {
+    for (const cwd of [project, other]) {
+      const scope = { ...base, cwd, pluginDir };
+      expect(await resolveDefaultInventory('skills', scope)).toEqual([]);
+      expect(await resolveDefaultInventory('skills', { ...scope, pluginDir: undefined })).toEqual([]);
+      expect(await resolveDefaultInventory('mcp', scope)).toEqual([]);
+    }
+    expect(entries.mock.calls).toEqual([[local], [local]]);
+    expect(sync).not.toHaveBeenCalled();
+    expect(opened).not.toHaveBeenCalled();
+    expect(json).not.toHaveBeenCalled();
+  } finally {
+    opened.mockRestore();
+    sync.mockRestore();
+    user.mockRestore();
+  }
+});
+
 it('无明确账号、无配置文件或其他引擎都不读取 Claude 私有服务', async () => {
   for (const scope of [base, { ...base, defaultAccount: { id: 'configured' } },
     { ...base, defaultAccount: { id: '', claudeJsonPath: file } }, { ...base, type: 'pi', defaultAccount: account }]) {
