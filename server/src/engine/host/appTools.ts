@@ -28,6 +28,8 @@ export interface AppToolContext {
   nativeId?: string;
   onNativeId(id: string): void;
   config?(): SessionConfig;
+  /** 拼好系统提示时上报所用的权限模式 */
+  onPromptMode?(mode: string | undefined): void;
   deny?(): readonly string[];
   intent?(text: string, toolUseId: string | undefined, signal: AbortSignal): ReturnType<SessionCards['intent']>;
   requestCompaction?(focus: string): void;

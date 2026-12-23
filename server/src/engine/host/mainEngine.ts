@@ -48,6 +48,7 @@ export interface V2MainOptions {
   compactAllowed?(): boolean;
 }
 export interface V2MainEngine extends MainEngine {
+  promptPermissionMode?: string;
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;

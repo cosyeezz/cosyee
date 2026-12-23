@@ -67,6 +67,8 @@ export const claudeCaps: EngineCaps = {
 export interface MainEngine {
   readonly engine: EngineId;
   readonly caps: EngineCaps;
+  /** 进程启动时写进系统提示的权限模式。之后切换不会改已发送的提示 */
+  readonly promptPermissionMode?: string;
 
   // 身份
   readonly sessionId: string;

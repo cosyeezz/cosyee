@@ -145,6 +145,7 @@ export class DualApplication {
           compactContext: runner.compactContext,
           requestCompaction: runner.requestCompaction,
           config: () => runner.config,
+          onPromptMode: (mode: string | undefined) => { runner.promptPermissionMode = mode; },
         };
         const opened = await local.open(registration);
         if (engine === 'claude') this.toolOwners.set(runner, registration);

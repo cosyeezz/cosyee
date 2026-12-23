@@ -113,7 +113,7 @@ import { DecisionStore, renderDecisions } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, sanitizeQuestions, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
-import { agyCaps, AgyEngine, createAgyEngine } from '../engine/agy/index.js';
+import { agyCaps, createAgyEngine } from '../engine/agy/index.js';
 import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
 import { presentHostTools, presentSessionPolicy } from '../engine/tools/presentation.js';
 import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
@@ -4709,9 +4709,7 @@ export class Manager {
       const cwd = runner?.cwd ?? this.cwdOf.get(id);
       return bridgePromptParts({
         engine, cwd, disabledTools, disabledAgents, notesPrompt: note,
-        permissionMode: runner instanceof AgyEngine
-          ? runner.promptPermissionMode
-          : (runner?.config ?? this.configs?.get(id))?.permissionMode,
+        permissionMode: runner?.promptPermissionMode ?? (runner?.config ?? this.configs?.get(id))?.permissionMode,
         pluginDir: this.pluginDir?.() ?? undefined, skillOverrides: this.skillModes(id, cwd ?? null),
         peer: this.peerPromptOf(id), caveman: this.cavemanLevel?.() ?? null,
       });
