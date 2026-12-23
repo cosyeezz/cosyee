@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { HANDOFF_BLOCK } from '@cosyee/shared';
 import { Scheduler } from '../../../scheduler/index.js';
 import { MainSessions } from '../../consumers/main.js';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
@@ -215,7 +216,7 @@ it('用量修正归属原回合，空闲和下一轮到达都不产生额外续�
 
 it('中断先关卡片，重复结果和中断不重复结束', async () => {
   const session = await start();
-  cli.scripts.push([{ kind: 'question', questions: [] }]);
+  cli.scripts.push([{ kind: 'question', questions: [{ question: '继续？', options: [{ label: '是' }] }] }]);
   await session.prompt(prompt());
   await wait('request');
   await session.interrupt();
@@ -372,7 +373,7 @@ it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上�
   expect(calls.at(-1)).toEqual({ op: 'compactContext',
     payload: { phase: 'after', planMode: true }, sessionId: spec.sessionId });
   expect(reply('post1')).toEqual({ hookSpecificOutput: {
-    hookEventName: 'SessionStart', additionalContext: '委派与计划提醒' } });
+    hookEventName: 'SessionStart', additionalContext: `委派与计划提醒\n\n${HANDOFF_BLOCK}` } });
 });
 
 it('压缩钩子宿主失败时放行且不伪装提醒', async () => {

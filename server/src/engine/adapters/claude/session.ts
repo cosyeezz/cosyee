@@ -1,7 +1,9 @@
-import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
+import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
+import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
+import { sanitizeQuestions } from '../../../claude/promptStore.js';
 import type { Scheduler } from '../../../scheduler/index.js';
 import { launch, warn, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
@@ -27,7 +29,7 @@ export class ClaudeSession implements DriverSession {
   private current: Policy;
   private boot!: Policy['defs'];
   private initTools?: string[];
-  private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
+  private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean; pendingError?: EngineTurnEnd['error'] };
   private lastContext: EngineContextUsage | null = null;
   /** 主代理正在流式输出的那次请求 */
   private streamed?: EngineUsage;
@@ -55,6 +57,9 @@ export class ClaudeSession implements DriverSession {
   private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
   private planMode = false;
+  private handoffNoted = false;
+  private modeRequests = 0;
+  private pendingNotes: string[] = [];
   private pendingCompact?: string;
   private compactDeferred = false;
 
@@ -161,7 +166,30 @@ export class ClaudeSession implements DriverSession {
 
   private async prepare(messages: DriverMessage[]) {
     const model = this.checkModel(this.spec.model);
-    return userFrame(messages, this.spec, model?.images !== false);
+    const frame = await userFrame(messages, this.spec, model?.images !== false);
+    const hasUser = messages.some(m => m.source === 'user');
+    let noted = false;
+    if (this.planMode && !this.handoffNoted) {
+      let offset = 0;
+      for (const message of messages) {
+        let target = -1;
+        if (message.source === 'user') {
+          for (let i = 0; i < message.content.length; i++) {
+            if (message.content[i].type === 'text') target = offset + i;
+          }
+        }
+        offset += message.content.length;
+        if (target >= 0) {
+          const part = frame.message.content[target];
+          if (part?.type === 'text' && typeof part.text === 'string') {
+            part.text = appendHandoff(part.text);
+            noted = true;
+          }
+          break;
+        }
+      }
+    }
+    return { frame, noted, hasUser };
   }
 
   async prompt(turn: { turnId: string; messages: DriverMessage[] }) {
@@ -169,10 +197,12 @@ export class ClaudeSession implements DriverSession {
     // 展开 Skill 要异步读取文件，不能等到 write 成功才撤掉回收。
     this.clearIdle();
     try {
-      const frame = await this.prepare(turn.messages);
+      const { frame, noted, hasUser } = await this.prepare(turn.messages);
       if (this.exited || this.closing || this.stopping) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
       if (this.turn) throw fault('CONFLICT', 'Claude 正在执行上一轮');
       this.cli.write(frame);
+      if (noted) this.handoffNoted = true;
+      else if (!this.planMode && hasUser) this.handoffNoted = false;
     } catch (error) {
       this.armIdle();
       throw error;
@@ -186,11 +216,13 @@ export class ClaudeSession implements DriverSession {
 
   async steer(message: DriverMessage) {
     const turn = this.turn;
-    const frame = await this.prepare([message]).catch(e => { throw notSent(e); });
+    const { frame, noted, hasUser } = await this.prepare([message]).catch(e => { throw notSent(e); });
     if (!turn || this.turn !== turn || turn.interrupted || this.compacting) throw notSent(fault('CONFLICT', '当前无法插话'));
     this.steering.add(message.messageId);
     try {
       this.cli.write({ ...frame, priority: 'next' });
+      if (noted) this.handoffNoted = true;
+      else if (!this.planMode && hasUser) this.handoffNoted = false;
     } catch (error) {
       this.steering.delete(message.messageId);
       throw error;
@@ -261,9 +293,38 @@ export class ClaudeSession implements DriverSession {
 
   async plan(on: boolean) {
     if (this.spec.unattended) throw fault('UNSUPPORTED', '无人答复会话不能使用计划审批');
-    await this.cli.request('set_permission_mode', { mode: on ? 'plan' : 'bypassPermissions' });
-    this.planMode = on;
-    this.emit({ kind: 'settings', data: { permissionMode: on ? 'plan' : 'auto' } });
+    this.modeRequests++;
+    try {
+      await this.cli.request('set_permission_mode', { mode: on ? 'plan' : 'bypassPermissions' });
+      this.planMode = on;
+      if (!on) this.handoffNoted = false;
+      this.emit({ kind: 'settings', data: { permissionMode: on ? 'plan' : 'auto' } });
+    } finally {
+      this.modeRequests--;
+    }
+  }
+
+  private addPendingNote(note: string) {
+    if (note && !this.pendingNotes.includes(note)) this.pendingNotes.push(note);
+  }
+
+  private enterPlanMode() {
+    if (this.planMode) return;
+    this.planMode = true;
+    this.handoffNoted = true;
+    this.addPendingNote(HANDOFF_BLOCK);
+    this.emit({ kind: 'settings', data: { permissionMode: 'plan' } });
+  }
+
+  private syncCliMode(cliMode: unknown) {
+    if (typeof cliMode !== 'string' || this.modeRequests > 0) return;
+    if (cliMode === 'plan') {
+      this.enterPlanMode();
+    } else if (this.planMode) {
+      this.planMode = false;
+      this.handoffNoted = false;
+      this.emit({ kind: 'settings', data: { permissionMode: 'auto' } });
+    }
   }
 
   async reply(id: string, reply: EngineReply): Promise<ReplyResult> {
@@ -271,12 +332,39 @@ export class ClaudeSession implements DriverSession {
     if (!request) return { ok: false, reason: 'stale' };
     const plan = request.tool_name === 'ExitPlanMode';
     if (plan !== (reply.kind === 'approve' || reply.kind === 'revise')) return { ok: false, reason: 'invalid' };
-    this.cli.respond(id, reply.kind === 'skip' || reply.kind === 'revise' ?
-      { behavior: 'deny', message: reply.kind === 'skip' ? reply.message || '用户跳过了提问' : reply.feedback } :
-      { behavior: 'allow', updatedInput: reply.kind === 'answer' ?
-        { ...request.input, answers: reply.answers } : request.input });
+    let response: Json;
+    if (reply.kind === 'answer') {
+      const a = reply.answers;
+      if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.values(a).every(v => typeof v === 'string')) {
+        return { ok: false, reason: 'invalid' };
+      }
+      response = { behavior: 'allow', updatedInput: { ...request.input, answers: { ...a } } };
+    } else if (reply.kind === 'skip') {
+      response = {
+        behavior: 'deny',
+        message: reply.message || 'The user chose not to answer these questions. Continue with your best judgment.',
+      };
+    } else if (reply.kind === 'approve') {
+      response = { behavior: 'allow', updatedInput: request.input };
+    } else {
+      const fb = typeof reply.feedback === 'string' ? reply.feedback.trim() : '';
+      const files = fb.includes('@"')
+        ? '\n\nFiles referenced as @"path" (including pasted images) were attached by the user; read them with the Read tool.'
+        : '';
+      response = {
+        behavior: 'deny',
+        message: fb
+          ? `The user did not approve the plan. Their feedback:\n${fb}${files}`
+          : 'The user did not approve the plan. Revise the plan, or ask the user what to change.',
+      };
+    }
+    this.cli.respond(id, response);
     this.drop(id, 'answered');
-    if (reply.kind === 'approve') this.switchPlan(false);
+    if (reply.kind === 'approve') {
+      this.handoffNoted = false;
+      this.addPendingNote(PLAN_APPROVED_NOTE);
+      this.switchPlan(false);
+    }
     return { ok: true };
   }
 
@@ -311,7 +399,7 @@ export class ClaudeSession implements DriverSession {
           return;
         }
         if (callback === 'prompt-context') {
-          this.respondHook(cli, id, 'UserPromptSubmit', this.takeCompactContext());
+          this.respondHook(cli, id, 'UserPromptSubmit', this.takePendingContext());
           return;
         }
         if (callback === 'tool-context') {
@@ -336,16 +424,23 @@ export class ClaudeSession implements DriverSession {
       case 'can_use_tool': {
         const name = req.tool_name;
         if (!this.current.allows(name) || this.turn?.interrupted) return cli.respond(id, deny);
-        if (name === 'AskUserQuestion' || name === 'ExitPlanMode') {
+        if (name === 'AskUserQuestion') {
+          const questions = Array.isArray(input.questions) ? sanitizeQuestions(input.questions) : [];
+          if (!questions.length) return cli.respond(id, { behavior: 'allow', updatedInput: input });
           const base = { requestId: id, toolUseId: req.tool_use_id, at: Date.now() };
           this.cards.set(id, req);
-          this.emit({ kind: 'request', data: name === 'AskUserQuestion' ?
-            { ...base, kind: 'question', questions: input.questions ?? [] } :
-            { ...base, kind: 'plan', plan: input.plan ?? '', planFilePath: input.planFilePath } });
+          this.emit({ kind: 'request', data: { ...base, kind: 'question', questions } });
+          return;
+        }
+        if (name === 'ExitPlanMode') {
+          const base = { requestId: id, toolUseId: req.tool_use_id, at: Date.now() };
+          this.cards.set(id, req);
+          this.emit({ kind: 'request', data: { ...base, kind: 'plan', plan: typeof input.plan === 'string' ? input.plan : '',
+            planFilePath: typeof input.planFilePath === 'string' ? input.planFilePath : undefined } });
           return;
         }
         cli.respond(id, { behavior: 'allow', updatedInput: input });
-        if (name === 'EnterPlanMode') this.switchPlan(true);
+        if (name === 'EnterPlanMode') this.enterPlanMode();
         return;
       }
       case 'mcp_message': {
@@ -432,15 +527,26 @@ export class ClaudeSession implements DriverSession {
         { phase: 'after', planMode: this.planMode }, { sessionId: this.spec.sessionId });
       if (typeof result === 'string' && result) text = result;
     } catch { /* 出错就不介入 */ }
+    const parts: string[] = [];
+    if (text) parts.push(text);
+    if (this.planMode && !text?.includes(HANDOFF_BLOCK)) parts.push(HANDOFF_BLOCK);
+    const combined = parts.join('\n\n');
     try {
-      cli.respond(id, text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : {});
+      cli.respond(id, combined ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: combined } } : {});
     } catch { /* 进程已退出 */ }
   }
 
-  private takeCompactContext() {
-    const text = this.pendingCompact;
-    this.pendingCompact = undefined;
-    return text ? { additionalContext: text } : undefined;
+  private takePendingContext() {
+    const parts: string[] = [];
+    if (this.pendingCompact) {
+      parts.push(this.pendingCompact);
+      this.pendingCompact = undefined;
+    }
+    if (this.pendingNotes.length) {
+      parts.push(...this.pendingNotes);
+      this.pendingNotes = [];
+    }
+    return parts.length ? { additionalContext: parts.join('\n\n') } : undefined;
   }
 
   private respondHook(cli: ClaudeCli, id: string, event: string, output?: Json) {
@@ -449,14 +555,14 @@ export class ClaudeSession implements DriverSession {
     } catch { /* 进程已退出 */ }
   }
 
-  /** 工具执行完：过大的结果换成截短版；压缩后的内容只给主代理，不给引擎内的子代理。 */
+  /** 工具执行完：过大的结果换成截短版；压缩后的内容和一次性说明只给主代理，不给引擎内的子代理。 */
   private async afterTool(cli: ClaudeCli, id: string, input: Json) {
     const subagent = input.agent_id || !!input.parent_tool_use_id;
     const slot = this.ctx.host.toolResult && this.current.allows(RECALL_TOOL) ? outputSlot(input.tool_response) : null;
     const text = slot && await shorten(this.ctx.host, { sessionId: this.spec.sessionId, turnId: this.turn?.id,
       toolUseId: input.tool_use_id, subagent, toolName: String(input.tool_name), text: slot.text, storedPath: slot.storedPath });
     if (this.exited || this.cli !== cli) return;
-    const output = { ...(subagent ? undefined : this.takeCompactContext()), ...(text && { updatedToolOutput: slot!.put(text) }) };
+    const output = { ...(subagent ? undefined : this.takePendingContext()), ...(text && { updatedToolOutput: slot!.put(text) }) };
     if (text && input.tool_use_id) {
       this.originals.set(input.tool_use_id, slot!.text);
       if (this.originals.size > 64) this.originals.delete(this.originals.keys().next().value!);
@@ -512,6 +618,7 @@ export class ClaudeSession implements DriverSession {
     }
     if (msg.type === 'result' && (!this.turn || msg.parent_tool_use_id)) return;
     if (this.waiting && !this.turn?.interrupted && !msg.parent_tool_use_id && ['stream_event', 'assistant'].includes(msg.type)) {
+      if (this.waiting.outcome === 'error' && this.turn) this.turn.pendingError = this.waiting.error;
       clearTimeout(this.timer);
       this.waiting = undefined;
     }
@@ -585,6 +692,10 @@ export class ClaudeSession implements DriverSession {
 
   private system(msg: Json) {
     if (msg.parent_tool_use_id) return;
+    if (msg.subtype === 'status') {
+      this.syncCliMode(msg.permissionMode);
+      return;
+    }
     if (msg.subtype === 'compact_boundary') {
       this.compactDeferred = false;
       this.pendingCompact = undefined;
@@ -632,19 +743,25 @@ export class ClaudeSession implements DriverSession {
     const failed = msg.is_error || String(msg.subtype).startsWith('error');
     const reason = typeof msg.stop_reason === 'string' ? msg.stop_reason : undefined;
     const end: EngineTurnEnd = { outcome: 'ok', rawReason: reason, text: turn.text, compacted: turn.compacted };
-    if (turn.interrupted || reason === 'aborted') end.outcome = 'interrupted';
-    else if (failed) {
+    if (turn.interrupted || reason === 'aborted') {
+      end.outcome = 'interrupted';
+      turn.pendingError = undefined;
+    } else if (failed) {
       end.outcome = 'error';
       end.error = failure(msg, turn.limit);
-    } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
+    } else {
+      turn.pendingError = undefined;
+      if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
+    }
     const window = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
     if (window && this.lastContext) {
       this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: window }, this.lastContext.estimated);
       this.emit({ kind: 'context', data: this.lastContext });
     }
     // 等待型后台任务可能在 result 后继续输出，常驻任务允许后续自行开轮。
+    // 有等待型后台任务时错误结果也先暂存，续轮成功则丢弃，超时或无续轮再按错误结束。
     const awaited = [...this.tasks.values()].some(t => t.awaited);
-    if (end.outcome === 'ok' && !this.compacting && (awaited || this.steering.size)) {
+    if (!this.compacting && ((end.outcome === 'ok' && (awaited || this.steering.size)) || (end.outcome === 'error' && awaited))) {
       // CLI 可以先给出上一段的 result 再回显刚入队的插话。
       this.waiting = end;
       this.timeout(() => this.finish(end), awaited ? 15 * 60_000 : 20_000);
@@ -830,9 +947,10 @@ export class ClaudeSession implements DriverSession {
       this.tasks.clear();
       this.emit({ kind: 'background', data: { tasks: [] } });
     }
+    const pendingError = this.waiting?.outcome === 'error' ? this.waiting.error : this.turn?.pendingError;
     if (this.turn) this.finish(closed || this.turn.interrupted
       ? { outcome: 'interrupted', text: this.turn.text }
-      : { outcome: 'error', text: this.turn.text, error: this.terminal.error });
+      : { outcome: 'error', text: this.turn.text, error: pendingError ?? this.terminal.error });
     return this.terminal;
   }
 

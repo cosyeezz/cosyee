@@ -364,7 +364,7 @@ it('主动关闭中先撤卡、取消 SDK 调用，重入 close 共享结果，�
   await s.prompt(prompt);
   const p = procs[0];
   const send = (id: string, request: Json) => p.send({ type: 'control_request', request_id: id, request });
-  send('ask', { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [] } });
+  send('ask', { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: '确认？', options: [{ label: '是' }] }] } });
   send('call', { subtype: 'mcp_message', server_name: 'cosyee',
     message: { id: 'rpc', method: 'tools/call', params: { name: 'query' } } });
   expect(signal?.aborted).toBe(false);

@@ -34,6 +34,7 @@ A5 接线前：`engine/host/oneshotRunner.ts` 注入 candidates 后沿用旧候�
 - 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
 - claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的旧 Runner 或 CodexPool 测试不能证明这条路径可用。
 - 宿主工具统一走 appTools.ts，不再保留单独的工具路由与技能处理器。Claude 用原生技能、提问及计划；Codex、Pi、Agy 按各自目录注入，Agy 提问仍由原生处理。无人值守时不下发提问、意图或计划工具。Claude 子代理调用主会话专用工具时，SDK 门禁先拒绝，外部仅收到脱敏错误。
+- Claude 适配器（`engine/adapters/claude/session.ts`）计划模式与提问对齐旧引擎：EnterPlanMode 与 `system/status.permissionMode` 同步 `planMode` 并向主代理 PostToolUse 附 `HANDOFF_BLOCK`（忽略子代理、缺字段、重复值和 `set_permission_mode` 回显）；计划模式首条用户消息附 `appendHandoff`，压缩后 `SessionStart` 补回 `HANDOFF_BLOCK` 并与 `compactContext` 并存；ExitPlanMode 修改意见带未批准前缀及 `@"路径"` 的 Read 指引，批准切 auto 后注入一次 `PLAN_APPROVED_NOTE`；AskUserQuestion 经 `sanitizeQuestions` 清洗，空结果直接 allow 不弹空卡，跳过默认英文文案；存在等待型后台任务时错误 result 先暂存 limbo，续轮成功丢弃，超时或任务结束无续轮才按错误结束（中断与压缩回合不变）。
 - mainEngine.ts 按请求编号合并旧问题、计划卡与引擎请求。旧卡恢复为 stale，答复转为固定消息编号的续跑消息；意图与压缩选择不写入旧卡文件。重启和双击回归见 mainCompaction.test.ts。
 - appTools.ts 调用时复核会话、账号、目录、曝光范围和实时禁用。appResources.ts 读取提示词、技能和工具定义。ApplicationPlugins 在服务启动时准备内置文件，仅在同一同步渲染中复用已成功的资源扫描。使用时检查浏览器文档。资源、程序路径变更或部分失败后重新渲染。账号和权限每次单独判定。
 
