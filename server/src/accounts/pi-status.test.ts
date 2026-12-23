@@ -19,7 +19,7 @@ const list = (models: string[]) => Response.json({ data: models.map(id => ({ id 
 const catalog = () => Response.json({ models: ids.map(slug => ({ slug, supported_reasoning_levels: ['high'] })) });
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-models-'));
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-models-'));
   writePiCredential(dir, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'mock-secret' });
   writeCustomModels(dir, 'https://gateway.invalid/v1', [{ id: 'm80', name: 'Keep', contextWindow: 88888 }]);
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unexpected request'); }));
@@ -27,6 +27,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  if (path.dirname(dir) !== os.tmpdir() || !path.basename(dir).startsWith('cosyee-pi-models-')) throw new Error('非测试目录');
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
@@ -99,4 +100,83 @@ it('迟到的自动保存和强刷不能覆盖用户的新选择', async () => {
     await expect(old).rejects.toThrow(PiModelManagementError);
     expect(await read()).toEqual(saved);
   }
+});
+
+it('账号目录是目录链接时保存和刷新都拒绝，链接指向的账号不被改写', async () => {
+  const other = path.join(dir, 'other');
+  const alias = path.join(dir, 'alias');
+  fs.mkdirSync(other);
+  writePiCredential(other, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'fake' });
+  writeCustomModels(other, 'https://gateway.invalid/v1', [{ id: 'old' }]);
+  fs.symlinkSync(other, alias, 'junction');
+  vi.stubGlobal('fetch', vi.fn(async () => list(['changed'])));
+  try {
+    await expect(managePiCustomModels(alias, { action: 'save', range: 'specified', models: ['changed'] }))
+      .rejects.toThrow('目录链接');
+    await expect(managePiCustomModels(alias, { action: 'read' })).rejects.toThrow('目录链接');
+    await expect(ensurePiCustomCapabilities(alias, true)).rejects.toThrow('目录链接');
+    // 上级链路经过链接同样拒绝
+    fs.mkdirSync(path.join(other, 'inner'));
+    await expect(managePiCustomModels(path.join(alias, 'inner'), { action: 'read' })).rejects.toThrow('目录链接');
+    // 不强刷时静默跳过，不写入
+    await ensurePiCustomCapabilities(alias);
+    expect((await managePiCustomModels(other, { action: 'read' })).models).toEqual(['old']);
+    expect(fs.existsSync(path.join(other, PI_CAPABILITIES_FILE))).toBe(false);
+  } finally { fs.unlinkSync(alias); }
+});
+
+it('给出账号根时，真实目录必须在真实根下', async () => {
+  const rootDir = path.join(dir, 'root');
+  fs.mkdirSync(rootDir);
+  await expect(managePiCustomModels(dir, { action: 'read' }, rootDir)).rejects.toThrow('不在账号根目录下');
+  await expect(ensurePiCustomCapabilities(dir, true, rootDir)).rejects.toThrow('不在账号根目录下');
+  const inside = path.join(rootDir, 'a1');
+  fs.mkdirSync(inside);
+  writePiCredential(inside, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'fake' });
+  writeCustomModels(inside, 'https://gateway.invalid/v1', [{ id: 'x' }]);
+  expect((await managePiCustomModels(inside, { action: 'read' }, rootDir)).models).toEqual(['x']);
+});
+
+it('模型相关文件有硬链接时，保存与强刷均拒绝', async () => {
+  for (const name of ['auth.json', 'models.json', PI_CAPABILITIES_FILE, 'models.json.bak']) {
+    const file = path.join(dir, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, '{}');
+    const alias = path.join(dir, 'alias');
+    fs.linkSync(file, alias);
+    try {
+      await expect(saveSpecified(['changed'])).rejects.toThrow('文件链接');
+      await expect(ensurePiCustomCapabilities(dir, true)).rejects.toThrow('文件链接');
+    } finally { fs.unlinkSync(alias); }
+  }
+});
+
+it('强刷等待期间换成文件链接时不重读或写入', async () => {
+  const file = path.join(dir, 'models.json');
+  const before = fs.readFileSync(file);
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    fs.linkSync(file, path.join(dir, 'alias'));
+    return catalog();
+  }));
+  await expect(ensurePiCustomCapabilities(dir, true)).rejects.toThrow('文件链接');
+  expect(fs.readFileSync(file)).toEqual(before);
+});
+
+it('异步拉取返回后目录被换成链接时不写入', async () => {
+  const other = path.join(dir, 'other');
+  const acct = path.join(dir, 'acct');
+  fs.mkdirSync(other);
+  writePiCredential(other, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'fake' });
+  writeCustomModels(other, 'https://gateway.invalid/v1', [{ id: 'old' }]);
+  fs.mkdirSync(acct);
+  writePiCredential(acct, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'fake' });
+  writeCustomModels(acct, 'https://gateway.invalid/v1', [{ id: 'old' }]);
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    fs.renameSync(acct, path.join(dir, 'original'));
+    fs.symlinkSync(other, acct, 'junction');
+    return list(['changed']);
+  }));
+  try {
+    await expect(managePiCustomModels(acct, { action: 'save', range: 'auto' })).rejects.toThrow();
+    expect((await managePiCustomModels(other, { action: 'read' })).models).toEqual(['old']);
+  } finally { fs.unlinkSync(acct); }
 });

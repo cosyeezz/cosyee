@@ -677,7 +677,7 @@ export class PiAccounts implements PiAccountSource {
     if (account.provider !== PI_CUSTOM_PROVIDER) throw new HttpError(400, '只能管理自定义接口账号的模型');
     const release = this.track(id, account.generation, 'models');
     try {
-      const result = await managePiCustomModels(account.dir, request);
+      const result = await managePiCustomModels(account.dir, request, this.rootFn());
       if (request.action === 'save') this.deps.resetAccount?.(id);
       return result;
     } catch (error) {

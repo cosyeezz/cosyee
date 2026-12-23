@@ -1376,6 +1376,13 @@ export function createHandler(deps: HttpDeps) {
     throw new HttpError(404, '未找到');
   }
 
+  // 强刷自动范围也会写入账号目录，与显式保存使用同一个门禁。
+  function requirePiModelSession(req: IncomingMessage): void {
+    if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+      throw new HttpError(403, '仅允许界面会话管理 Pi 模型');
+    }
+  }
+
   async function piAccountRoutes(req: IncomingMessage, res: ServerResponse, method: string, p: string, q: URLSearchParams): Promise<void> {
     const pi = deps.piAccounts;
     if (!pi) throw new HttpError(404, '未找到');
@@ -1391,6 +1398,7 @@ export function createHandler(deps: HttpDeps) {
       return reply({ ok: true });
     }
     if (method === 'POST' && p === '/api/pi-accounts/models') {
+      requirePiModelSession(req);
       const { id, action, range, models } = await readJson(req);
       if (typeof id !== 'string' || !id) throw new HttpError(400, '缺少 id');
       if (action !== 'read' && action !== 'preview' && action !== 'save') throw new HttpError(400, '模型操作不合法');
@@ -3792,6 +3800,7 @@ export function createHandler(deps: HttpDeps) {
       const account = q.get('account') ?? undefined;
       const refresh = q.get('refresh') === '1';
       const engines = q.getAll('engine');
+      if (refresh && (!engines.length || engines.includes('pi'))) requirePiModelSession(req);
       if (!engines.length) return sendJson(res, 200, await deps.manager.engineList(account, refresh));
       if (engines.length !== 1 || !isEngineId(engines[0])) throw new HttpError(400, 'engine 不合法');
       return sendJson(res, 200, await deps.manager.engineList(account, refresh, engines[0]));
@@ -4584,6 +4593,7 @@ export function createHandler(deps: HttpDeps) {
       const rawB = q.get('backend') ?? 'agy';
       if (!(DELEGATE_BACKEND_IDS as readonly string[]).includes(rawB)) throw new HttpError(400, `backend 只能是 ${DELEGATE_BACKEND_IDS.join('、')}`);
       const backend = rawB as DelegateBackendId;
+      if (backend === 'pi' && q.get('refresh') === '1') requirePiModelSession(req);
       const account = q.get('account');
       if (account !== null && !/^[A-Za-z0-9._-]{1,80}$/.test(account)) throw new HttpError(400, 'account 不合法');
       try {
