@@ -127,6 +127,8 @@ export interface RunnerHooks {
   onPlanAutoApproved?(promptId: string, toolUseId?: string): void;
   /** 会话权限模式由进程内触发变化（如 EnterPlanMode 经用户确认进入 plan） */
   onMode?(permissionMode: PermissionMode): void;
+  /** 新引擎无人值守回合的临时权限模式，只同步界面，不写会话配置 */
+  onTemporaryMode?(permissionMode: PermissionMode): void;
   /** Claude 后台任务（子代理 / 后台命令）数量变化 */
   onBackgroundTasks?(count: number): void;
   /** 常驻后台任务（dev server / watch 等，不卡住一轮）数量变化 */

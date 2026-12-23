@@ -460,13 +460,13 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       );
       if (permissionMode) {
         if (temporary) {
-          if (permissionMode !== prior.settings.permissionMode) options.onTemporaryMode?.(permissionMode);
+          if (permissionMode !== prior.settings.permissionMode) (options.onTemporaryMode ?? hooks.onTemporaryMode)?.(permissionMode);
         } else if (permissionMode !== (applied?.permissionMode ?? config.permissionMode)) {
           config = { ...config, permissionMode };
           if (applied) applied.permissionMode = permissionMode;
           hooks.onMode?.(permissionMode);
         } else if (prior.settings.permissionMode !== undefined && permissionMode !== prior.settings.permissionMode) {
-          options.onTemporaryMode?.(permissionMode);
+          (options.onTemporaryMode ?? hooks.onTemporaryMode)?.(permissionMode);
         }
       }
     }

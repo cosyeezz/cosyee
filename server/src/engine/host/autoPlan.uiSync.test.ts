@@ -17,7 +17,7 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true);
 }
 
-function setup() {
+function setup(viaHooks = false, ) {
   const base = fakeAdapter('local', true);
   const calls: boolean[] = [];
   const adapter = {
@@ -53,6 +53,7 @@ function setup() {
     onTurnEnd() {},
     onMode(mode) { savedModes.push(mode); },
     onExit() {},
+    ...(viaHooks && { onTemporaryMode: (mode: PermissionMode) => tempModes.push(mode) }),
   };
   const sessionId = `s-${randomUUID()}`;
   const main = createV2MainEngine({
@@ -61,7 +62,7 @@ function setup() {
     init: { sessionId, cwd: base.cwd, isNew: false, config, hooks },
     open: async () => (await registry.get('claude')).open({ sessionId, cwd: base.cwd }),
     nativeId: () => undefined,
-    onTemporaryMode: mode => tempModes.push(mode),
+    ...(!viaHooks && { onTemporaryMode: (mode: PermissionMode) => tempModes.push(mode) }),
   });
   disposers.push(async () => {
     main.kill();
@@ -117,4 +118,16 @@ it('宿主层：临时自动期间用户手动切到 auto，会转为正式配�
   base.release('g');
   await until(() => main.status === 'idle');
   expect(main.config.permissionMode).toBe('auto');
+});
+
+it('宿主层：没有传 onTemporaryMode 选项时走 hooks.onTemporaryMode（Manager 接线路径）', async () => {
+  const { base, main, savedModes, tempModes, config } = setup(true);
+  base.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: '完成' }]);
+  await main.send('执行任务', config, 'run-1', 'later', undefined, 'system', true);
+  await until(() => tempModes.includes('auto'));
+  base.release('g');
+  await until(() => tempModes.length === 2);
+  expect(tempModes).toEqual(['auto', 'plan']);
+  expect(savedModes).toEqual([]);
+  expect(main.config.permissionMode).toBe('plan');
 });
