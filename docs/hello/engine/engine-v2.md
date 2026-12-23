@@ -45,7 +45,7 @@ paths:
 
 - WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 secure-pipe.node，Windows 缺管道只警告。
 - `shared/src/engine/contract.ts` 与 `server/src/engine/contract.ts` 是 engine-v2 第一/二/三层契约；第 1 步只增可选字段和方法，不改既有调用形状。`REQUIRED_CAPS` 必须声明，暂不支持可用 `disabledReason` 标注并由接口测试跳过。
-- 运行时 Session 对 `meta.auto` 的消息（定时任务）在计划模式下临时关驱动计划模式（`autoTurn`），回合结束或失败后恢复；期间吞掉驱动的模式事件，公开状态仍是计划模式，`plan.set` 开计划被忽略、关计划真的生效。不用切换时不多让出一次异步，保持“最后检查到 prompt 不让出”。
+- 运行时 Session 对 `meta.auto` 的消息（定时任务）仅在 Claude 引擎的计划模式下临时关驱动计划模式（`autoTurn`），本轮公开状态 `settings.permissionMode` 显示 `auto`，回合结束、失败或驱动退出时恢复 `plan`；运行时记录临时 `settings` 事件序号，宿主据此只触发不落盘的 `onTemporaryMode` 而不调 `hooks.onMode`、不改写保存配置。`plan.set` 开计划被忽略、关计划需等驱动确认后再清标志并转为正式 `auto`（失败则保留标志待恢复）。不用切换时不多让出一次异步，保持“最后检查到 prompt 不让出”。
 - `ToolPolicy.unattended` 由解析器写入最终策略；工具顺序为 only → unattended 移除 ask/plan（不受 locked 豁免）→ locked → disable/disableCategories；`EffectiveToolPolicy = ToolPolicy`。
 - `ResolvedResources.disabledSkills` 列出最终 off 的 Skill（不含在 skills 中），进入资源 revision；Claude `launch` 把 skills 与 disabledSkills 合并为 `settings.skillOverrides`，普通、压缩、恢复进程共用，测试见 `claude/driver.test.ts`。
 - WebSocket `subscribe` 支持 `after?: {epoch, seq}`；会话事件/快照帧可选带 `epoch?`/`seq?`，`BridgeMsg = ServerMsg`；桥仍兼容旧顶层 `epoch/seq`。`ServerMsg` 增加整份 `engine.topology` 帧。
