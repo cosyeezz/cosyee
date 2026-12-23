@@ -279,4 +279,44 @@ describe('writePrivateSettings / removePrivateSettings 与新引擎 localSpawn �
     expect(failReleased).toBe(1);
     expect(fs.readdirSync(runDir)).toEqual([]);
   });
+
+  it('localSpawn 主会话路径：pluginDir 返回目录时传 --plugin-dir，返回 null 或未提供时不传', async () => {
+    const pluginPath = path.join(tmpRoot, 'claude-plugin');
+    const runCase = async (sid: string, pluginDir?: () => string | null) => {
+      const ctx = {
+        accountId: 'acc1',
+        engine: 'claude',
+        init: {
+          sessionId: sid,
+          cwd: tmpRoot,
+          claudePath: process.execPath,
+          config: { model: 'sonnet', effort: 'low' },
+          ...(pluginDir ? { pluginDir } : {}),
+        },
+      } as unknown as LocalDualContext;
+      const spawnFn = localSpawn(makeOptions(), (id) => (id === sid ? ctx : undefined));
+      const proc = spawnFn(
+        'claude',
+        [scriptPath, '--settings', JSON.stringify({ permissions: { deny: [] } })],
+        {
+          cwd: tmpRoot,
+          [claudeLaunch]: { sessionId: sid, account: { accountId: 'acc1', home: accountDir } },
+        } as never,
+      );
+      const [out, exit] = await Promise.all([readStdout(proc.child), proc.exited]);
+      expect(exit.code).toBe(0);
+      return JSON.parse(out) as { argv: string[] };
+    };
+
+    const withPlugin = await runCase('plugin-on', () => pluginPath);
+    const flagIdx = withPlugin.argv.indexOf('--plugin-dir');
+    expect(flagIdx).toBeGreaterThanOrEqual(0);
+    expect(withPlugin.argv[flagIdx + 1]).toBe(pluginPath);
+
+    const withNull = await runCase('plugin-null', () => null);
+    expect(withNull.argv).not.toContain('--plugin-dir');
+
+    const withOmitted = await runCase('plugin-none');
+    expect(withOmitted.argv).not.toContain('--plugin-dir');
+  });
 });
