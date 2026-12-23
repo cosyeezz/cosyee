@@ -51,7 +51,10 @@ import {
 } from '../../delegate/backend.js';
 import type { SyncedMcp } from '../../delegate/mcpSync.js';
 import { EngineFault, type EngineRegistry, type EngineSession } from '../contract.js';
-import { appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources, resumeSession } from '../consumers/session.js';
+import {
+  appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources,
+  resumeSession, WRITABLE_RELEASE_PROMPT,
+} from '../consumers/session.js';
 import { runTurn, type TurnResult } from '../consumers/turn.js';
 
 // ───────────────────────── 后端目录 ─────────────────────────
@@ -1271,7 +1274,8 @@ export class GenericDelegateBackend implements DelegateBackend {
     }
   }
 
-  private resourcesFor(o: BackendRunOptions): ResourcePolicy | undefined {
+  private resourcesFor(o: BackendRunOptions, reuse = false): ResourcePolicy | undefined {
+    const readOnly = !!(o.readOnly || o.agentReadOnly);
     if (this.id === 'claude') {
       const raw = (o.tools ?? []).map(t => t.trim()).filter(Boolean);
       const only = raw.length && !raw.includes('*') ? [...new Set(raw.filter(t => !t.startsWith('mcp__'))
@@ -1279,14 +1283,17 @@ export class GenericDelegateBackend implements DelegateBackend {
       const disable = [...new Set([...NATIVE_SUBAGENT_TOOLS,
         ...tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', getDelegateTuning()),
         ...(o.disallowedTools ?? []).map(t => t.trim()).filter(Boolean)])];
-      const readOnly = o.readOnly || o.agentReadOnly;
-      return { tools: { only, disable, unattended: true }, ...(readOnly ? { readOnly: true } : {}) };
+      return {
+        tools: { only, disable, unattended: true },
+        ...(readOnly ? { readOnly: true } : reuse ? { readOnly: false } : {}),
+      };
     }
     return restrictedResources(
       syncedMcpPolicy(o.mcpServers),
-      o.readOnly || o.agentReadOnly,
+      readOnly,
       o.tools ? [...o.tools] : undefined,
       o.disallowedTools ? [...o.disallowedTools] : undefined,
+      reuse,
     );
   }
 
@@ -1404,6 +1411,11 @@ export class GenericDelegateBackend implements DelegateBackend {
     let session: EngineSession | undefined;
     let info: EngineSessionInfo | undefined;
     let activeId: string | undefined;
+    const nextReadOnly = !!(o.readOnly || o.agentReadOnly);
+    let wasReadOnly = false;
+    let prevReadOnly: boolean | undefined;
+    let readOnlyChanged = false;
+    let turnStarted = false;
     try {
       if (o.sessionId) {
         this.busy.set(o.sessionId, o.accountId);
@@ -1430,7 +1442,9 @@ export class GenericDelegateBackend implements DelegateBackend {
         }
         const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
         if (scope) scope.model ??= info.model;
-        const resources = this.resourcesFor(o);
+        wasReadOnly = info.resources?.readOnly === true;
+        prevReadOnly = info.resources?.readOnly;
+        const resources = this.resourcesFor(o, true);
         const patch: ConfigureSession = {};
         if (resources) patch.resources = resources;
         if (o.systemPrompt !== undefined) patch.systemPrompt = o.systemPrompt;
@@ -1440,8 +1454,9 @@ export class GenericDelegateBackend implements DelegateBackend {
           await configure(session, patch);
           info = await session.info();
         }
+        readOnlyChanged = prevReadOnly !== nextReadOnly;
       } else {
-        const resources = this.resourcesFor(o);
+        const resources = this.resourcesFor(o, false);
         const binding = await openSession(this.registry, {
           type: this.id,
           accountId: o.routeAccountId,
@@ -1454,6 +1469,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         }, 'delegate');
         session = binding.session;
         info = binding.info;
+        readOnlyChanged = nextReadOnly;
       }
 
       const sid = info.sessionId;
@@ -1549,7 +1565,9 @@ export class GenericDelegateBackend implements DelegateBackend {
       // send 或中断自身也可能挂起，不能让它们阻塞任务层收到超时。
       const turnText = o.readOnly && !o.agentReadOnly
         ? appendReadOnlyNote(o.prompt, READ_ONLY_PROMPT)
-        : o.prompt;
+        : wasReadOnly && !nextReadOnly
+          ? appendReadOnlyNote(o.prompt, WRITABLE_RELEASE_PROMPT)
+          : o.prompt;
       const turnPromise = Promise.race([expired, (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
           messageId: o.messageId ?? randomUUID(),
@@ -1559,6 +1577,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           signal: ac.signal,
           onStopEvidence: o.onStopEvidence && (evidence => { if (!timeout) o.onStopEvidence?.(evidence); }),
           onEvent: (event) => {
+            if (event.kind === 'turn.start') turnStarted = true;
             syncProcess();
             if (!stopped) handleEvent(event);
             if (!stopped) watchdog?.event(event);
@@ -1577,6 +1596,9 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       return result;
     } catch (error) {
+      if (session && readOnlyChanged && !turnStarted) {
+        await session.configure({ resources: { readOnly: prevReadOnly } }).catch(() => {});
+      }
       if (error instanceof BackendError) throw error;
       const sid = info?.sessionId ?? o.sessionId;
       const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;

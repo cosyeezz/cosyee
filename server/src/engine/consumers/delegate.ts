@@ -7,7 +7,10 @@ import {
   accountLimiterKey, delegateLimiter, remoteLimiterKey, type AcquiredSlot, type WorkspaceLimiter,
 } from '../../delegate/limiter.js';
 import { EngineFault, fault, type EngineRegistry } from '../contract.js';
-import { appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources, resumeSession, type Binding } from './session.js';
+import {
+  appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources,
+  resumeSession, WRITABLE_RELEASE_PROMPT, type Binding,
+} from './session.js';
 import { runTurn, type TurnOptions, type TurnResult } from './turn.js';
 
 export interface DelegateRoute {
@@ -229,17 +232,26 @@ export class DelegateService {
     const pin = route.pinAccount && !locked ? ready.filter((a) => a.accountId === route.pinAccount) : [];
     const held = await this.acquire(pin.length ? pin : ready, run);
     let { account } = held;
-    const resources = restrictedResources(run.resources, run.readOnly || run.agentReadOnly, run.tools, run.disallowedTools);
+    const nextReadOnly = !!(run.readOnly || run.agentReadOnly);
+    const wasReadOnly = existing?.info.resources?.readOnly === true;
+    const prevReadOnly = existing ? existing.info.resources?.readOnly : undefined;
+    const resources = restrictedResources(run.resources, nextReadOnly, run.tools, run.disallowedTools, !!existing);
     const attempted = new Set<string>();
     let binding = existing;
-    const readOnlyNote = run.readOnly && !run.agentReadOnly ? READ_ONLY_PROMPT : '';
-    let message: EngineMessage = readOnlyNote
+    const note = run.readOnly && !run.agentReadOnly
+      ? READ_ONLY_PROMPT
+      : wasReadOnly && !nextReadOnly
+        ? WRITABLE_RELEASE_PROMPT
+        : '';
+    let message: EngineMessage = note
       ? {
           ...run.message,
-          content: appendNoteToContent(run.message.content, readOnlyNote),
+          content: appendNoteToContent(run.message.content, note),
         }
       : run.message;
     let retries = 0;
+    let readOnlyChanged = false;
+    let turnStarted = false;
     try {
       if (this.exhausted(account, model)) throw fault('QUOTA_EXCEEDED', '指定账号的额度已用完');
       if (existing) {
@@ -247,7 +259,11 @@ export class DelegateService {
           ...(resources ? { resources } : {}),
           ...(run.systemPrompt !== undefined ? { systemPrompt: run.systemPrompt } : {}),
         };
-        if (Object.keys(patch).length) await configure(existing.session, patch);
+        if (Object.keys(patch).length) {
+          await configure(existing.session, patch);
+          existing.info = await existing.session.info();
+        }
+        readOnlyChanged = prevReadOnly !== nextReadOnly;
       }
       for (;;) {
         run.signal?.throwIfAborted();
@@ -258,6 +274,7 @@ export class DelegateService {
               ...account, cwd: run.cwd, title: run.title, parent: run.parent, systemPrompt: run.systemPrompt,
               resources, model: route.model, effort: route.effort,
             }, 'delegate');
+            readOnlyChanged = nextReadOnly;
           } catch (error) {
             if (!(error instanceof EngineFault) || !routeFailure(error) || locked) throw error;
             const next = await this.transfer(held.slot, accounts, attempted, model, run);
@@ -268,7 +285,13 @@ export class DelegateService {
           }
         }
         run.onSession?.(binding.info);
-        const result = await runTurn(binding, message, run);
+        const result = await runTurn(binding, message, {
+          ...run,
+          onEvent: (event) => {
+            if (event.kind === 'turn.start') turnStarted = true;
+            run.onEvent?.(event);
+          },
+        });
         const error = result.error;
         const turnModel = binding.info.model;
         const done = { ...result, info: binding.info };
@@ -305,6 +328,11 @@ export class DelegateService {
           content: [{ type: 'text', text: '上次执行因' + reason + '中断，请先检查当前进度，再从中断处继续完成原任务。' }],
         };
       }
+    } catch (error) {
+      if (binding && readOnlyChanged && !turnStarted) {
+        await binding.session.configure({ resources: { readOnly: prevReadOnly } }).catch(() => {});
+      }
+      throw error;
     } finally {
       held.slot.release();
     }

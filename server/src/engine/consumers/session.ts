@@ -95,9 +95,9 @@ export function appendReadOnlyNote(text: string, note: string): string {
 }
 
 export function restrictedResources(
-  resources?: ResourcePolicy, readOnly?: boolean, only?: string[], disable?: string[],
+  resources?: ResourcePolicy, readOnly?: boolean, only?: string[], disable?: string[], explicitReadOnly = false,
 ): ResourcePolicy | undefined {
-  if (!readOnly && !only && !disable) return resources;
+  if (!readOnly && !explicitReadOnly && !only && !disable) return resources;
   const next: ResourcePolicy = { ...resources };
   if (only || disable) {
     const tools = { ...resources?.tools };
@@ -106,6 +106,7 @@ export function restrictedResources(
     next.tools = tools;
   }
   if (readOnly) next.readOnly = true;
+  else if (explicitReadOnly) next.readOnly = false;
   return next;
 }
 

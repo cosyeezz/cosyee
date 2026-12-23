@@ -1,7 +1,10 @@
 import type { ScheduleTaskPayload } from '@cosyee/shared';
 import type { ExecutionResult } from '../../scheduler/judge.js';
 import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
-import { appendReadOnlyNote, checkBinding, configure, openSession, READ_ONLY_PROMPT, restrictedResources, resumeSession } from './session.js';
+import {
+  appendReadOnlyNote, checkBinding, configure, openSession, READ_ONLY_PROMPT, restrictedResources,
+  resumeSession, WRITABLE_RELEASE_PROMPT,
+} from './session.js';
 import { runTurn, type TurnOptions } from './turn.js';
 
 type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
@@ -23,13 +26,17 @@ export async function executeAgent(
   const basePrompt = payload.prompt + '\n\n这是定时任务「' + run.taskName + '」第 ' + run.number +
     ' 次运行（runId=' + id + '）。完成后执行 ' + deps.toolkitCommand +
     ' schedule report --run ' + id + ' --status ok|fail|attention --summary "<一句话结果>" 汇报。';
-  const prompt = payload.readOnly ? appendReadOnlyNote(basePrompt, READ_ONLY_PROMPT) : basePrompt;
   const reuse = payload.session === 'reuse' ? payload.sessionId : undefined;
   const target = { type: payload.backend, machine: payload.machine, accountId: payload.account };
-  const resources = restrictedResources(undefined, payload.readOnly);
+  const nextReadOnly = !!payload.readOnly;
+  const resources = restrictedResources(undefined, nextReadOnly, undefined, undefined, !!reuse);
   const settings = { model: payload.model || undefined, effort: payload.effort, resources };
   let sessionId = reuse;
   let accountId: string | undefined;
+  let session: EngineSession | undefined;
+  let prevReadOnly: boolean | undefined;
+  let readOnlyChanged = false;
+  let turnStarted = false;
   try {
     signal.throwIfAborted();
     const binding = reuse
@@ -37,12 +44,15 @@ export async function executeAgent(
       : await openSession(deps.registry, {
           ...target, ...settings, cwd: payload.cwd, title: run.taskName,
         }, 'automation');
-    const { session, info } = binding;
+    session = binding.session;
+    const { info } = binding;
     if (signal.aborted) {
       // 调度器取消后会忽略 onSession，只删除本次新建且尚未投递的空会话。
       if (!reuse) await removeCancelledSession(session);
       signal.throwIfAborted();
     }
+    const wasReadOnly = reuse ? info.resources?.readOnly === true : false;
+    prevReadOnly = reuse ? info.resources?.readOnly : undefined;
     if (reuse) {
       checkBinding(info, { accountId: run.backendAccount });
       if (info.cwd !== payload.cwd) throw fault('CONFLICT', '复用会话与任务的工作目录不一致');
@@ -54,21 +64,39 @@ export async function executeAgent(
       if (Object.keys(patch).length) {
         await configure(session, patch);
         signal.throwIfAborted();
+        binding.info = await session.info();
       }
+      readOnlyChanged = prevReadOnly !== nextReadOnly;
+    } else {
+      readOnlyChanged = nextReadOnly;
     }
     sessionId = session.sessionId;
     accountId = info.account.accountId;
     run.onSession(sessionId, accountId);
+    const prompt = nextReadOnly
+      ? appendReadOnlyNote(basePrompt, READ_ONLY_PROMPT)
+      : wasReadOnly
+        ? appendReadOnlyNote(basePrompt, WRITABLE_RELEASE_PROMPT)
+        : basePrompt;
     const end = await runTurn(binding, {
       messageId: id, mode: 'queue', source: 'system', content: [{ type: 'text', text: prompt }],
       meta: { runId: id, taskName: run.taskName, number: run.number },
-    }, run);
+    }, {
+      ...run,
+      onEvent: (event) => {
+        if (event.kind === 'turn.start') turnStarted = true;
+        run.onEvent?.(event);
+      },
+    });
     const ok = end.outcome === 'ok';
     return {
       status: ok ? 'ok' : 'fail', sessionId, accountId, output: end.text,
       summary: (ok ? end.text : end.error?.message ?? end.text ?? '任务被中断')?.slice(0, 500),
     };
   } catch (error) {
+    if (session && readOnlyChanged && !turnStarted) {
+      await session.configure({ resources: { readOnly: prevReadOnly } }).catch(() => {});
+    }
     signal.throwIfAborted();
     return {
       status: 'fail', sessionId, accountId,

@@ -307,6 +307,9 @@ export class Bridge {
   }
 
   update(resources: ResolvedResources) { this.resources = resources; }
+  hasNewBootTools() {
+    return this.tools().some(t => !this.boot.some(b => b.name === t.name));
+  }
   permitsExternal(id: string, server: string) {
     return allowed(this.resources.tools, id, 'other', this.type, this.spec.unattended) &&
       (!this.spec.resources.mcp.some(m => m.name === server) || this.resources.mcp.some(m => m.name === server));

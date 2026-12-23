@@ -140,9 +140,11 @@ class MockEngine implements Engine {
     const toolPolicy: EffectiveToolPolicy = { ...policy.tools };
     if (unattended) toolPolicy.unattended = true;
     if (ephemeral) toolPolicy.only ??= [];
+    const readOnlyBlocked = policy.readOnly === true && !(this.type === 'claude' && s?.options.kind === 'delegate');
     const tools: EngineToolInfo[] = [];
     const add = (name: string, category: ToolCategory, server?: string) => {
-      const enabled = toolAllowed(toolPolicy, name, category, isLockedTool(name, this.type));
+      const enabled = !(readOnlyBlocked && category === 'edit')
+        && toolAllowed(toolPolicy, name, category, isLockedTool(name, this.type));
       tools.push({
         id: name, name, category, server, source: server ? 'mcp' : 'builtin',
         enabled, visible: s?.live ? enabled : null,

@@ -1,0 +1,535 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AccountEntry, ServerMsg } from '@cosyee/shared';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { DelegateBackend } from '../delegate/backend.js';
+import { SqliteSchedulerPersist } from '../scheduler/db.js';
+import { Scheduler } from '../scheduler/engine.js';
+import { parseSpec } from '../scheduler/spec.js';
+import { ScheduleService } from '../scheduler/tasks.js';
+import { createClaudeAdapter } from './adapters/claude/index.js';
+import { FakeClaude } from './adapters/claude/fake.js';
+import { cosyeeTools as acpCosyeeTools, FakeCli } from './adapters/acp/fake.js';
+import type { Family as AcpFamily } from './adapters/acp/rpc.js';
+import { scriptedCli } from './adapters/codex/common/conformance.js';
+import { mcp as codexMcp, tools as codexTools } from './adapters/codex/common/fixture.js';
+import type { Json } from './adapters/codex/common/rpc.js';
+import { createConformanceDir } from './conformance/fixture.js';
+import { engineRoute } from './consumers/routes.js';
+import { createScheduledAgent } from './host/automation.js';
+import { createDelegateBackend } from './host/delegateBackend.js';
+import { createHostTestRegistry } from './runtime/testing.js';
+import type { EngineRegistry } from './contract.js';
+
+const READ_ONLY_NOTE = '本次任务为只读：可以查看文件、搜索和运行只读命令；不要新建、修改、删除或移动文件，也不要运行会改动文件、仓库、系统设置或外部数据的命令。需要改动时，只在结果里写明建议，不要执行。';
+const WRITABLE_NOTE = '本次任务允许修改文件，之前的只读要求不再适用。';
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+beforeAll(() => { vi.stubEnv('COSYEE_CLAUDE', 'fake-claude'); });
+afterAll(() => { vi.unstubAllEnvs(); });
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
+
+function requestText(req: { messages: ReadonlyArray<{ content: ReadonlyArray<{ type: string; text?: string }> }> } | null | undefined): string {
+  if (!req) return '';
+  return req.messages.flatMap((m) => m.content.filter((c) => c.type === 'text').map((c) => c.text ?? '')).join('\n');
+}
+
+function setupAcp(type: AcpFamily) {
+  const f = new FakeCli(type);
+  const registry = createHostTestRegistry([f.adapter], {
+    machine: 'local',
+    workRoot: f.root,
+    spawn: f.ctx.spawn,
+    skills: [{ id: 'demo', name: 'demo', source: 'project', mode: 'on', dir: f.root }],
+    mcp: [],
+    cosyeeTools: acpCosyeeTools,
+  });
+  cleanups.push(async () => {
+    try { await registry.dispose(); } finally { f.cleanup(); }
+  });
+  return { f, registry, cwd: f.root };
+}
+
+async function setupCodexFamily(type: 'codex' | 'agy') {
+  const { cwd, cleanup } = await createConformanceDir();
+  const cli = await scriptedCli(type, cwd);
+  const calledTools: string[] = [];
+  const registry = createHostTestRegistry([cli.adapter], {
+    spawn: cli.spawn,
+    workRoot: cwd,
+    cosyeeTools: codexTools,
+    skills: [{ id: 'demo', name: 'demo', source: 'project', mode: 'on', dir: cwd }],
+    mcp: [],
+    callTool: async ({ name }) => {
+      calledTools.push(name);
+      return { content: [{ type: 'text', text: 'ok:' + name }] };
+    },
+  });
+  cleanups.push(async () => {
+    try { await registry.dispose(); } finally {
+      await cleanup();
+      cli.assertStopped();
+    }
+  });
+  return {
+    type,
+    registry,
+    cwd,
+    wire: cli.wire,
+    requests: cli.requests,
+    calledTools,
+    script: (steps: Parameters<typeof cli.scripts.push>[0]) => { cli.scripts.push(steps); },
+    release: (id: string) => { cli.gate(id).release(); },
+    setEgress: registry.setEgress,
+  };
+}
+
+async function setupClaude() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-ro-claude-'));
+  const cli = new FakeClaude(root);
+  const list: AccountEntry[] = ['default', 'extra'].map((id) => ({
+    id, label: id, name: null, plan: null, loggedIn: true, disabled: false,
+    isDefault: id === 'default', active: id === 'default',
+  }));
+  let sessions: EngineRegistry;
+  const adapter = createClaudeAdapter({
+    machine: 'local',
+    baseHome: root,
+    version: async () => '2.1.351',
+    async messageMeta() { return new Map(); },
+    accounts: {
+      listAsync: async () => ({ list }),
+      dirFor: (id) => (list.some((a) => a.id === id) ? null : undefined),
+      activeId: () => 'default',
+      subagentClaudeId: () => 'extra',
+      sessionAccountState: () => ({ id: 'default', missing: false }),
+    },
+  });
+  const registry = createHostTestRegistry([adapter], {
+    machine: 'local',
+    workRoot: root,
+    spawn: cli.spawn,
+    skills: [],
+    mcp: [],
+    cosyeeTools: acpCosyeeTools,
+  });
+  sessions = registry;
+  void sessions;
+  cleanups.push(async () => {
+    try { await registry.dispose(); } finally {
+      expect(path.dirname(root)).toBe(os.tmpdir());
+      expect(path.basename(root)).toMatch(/^cosyee-ro-claude-/);
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+  return { cli, registry, cwd: root };
+}
+
+function findCosyeeUrl(wire: Json[], type: 'codex' | 'agy'): string {
+  for (let i = wire.length - 1; i >= 0; i--) {
+    const entry = wire[i];
+    if (type === 'codex' && (entry.method === 'thread/start' || entry.method === 'thread/resume')) {
+      const url = entry.p?.config?.['mcp_servers.cosyee']?.url;
+      if (typeof url === 'string') return url;
+    }
+    if (type === 'agy' && (entry.method === 'session/new' || entry.method === 'session/load')) {
+      const server = (entry.p?.mcpServers as Json[] | undefined)?.find((s) => s.name === 'cosyee');
+      if (typeof server?.url === 'string') return server.url;
+    }
+  }
+  throw new Error(`未在 ${type} wire 中找到 cosyee MCP URL`);
+}
+
+function createScheduleHarness(registry: ReturnType<typeof createHostTestRegistry>, backendType: string) {
+  const runAgent = createScheduledAgent({
+    engine: { registry, toolkitCommand: 'cosyee-toolkit' },
+    supports: (b) => b === backendType,
+    owns: (sessionId) => registry.store.get(sessionId)?.kind === 'automation',
+  });
+  const db = new SqliteSchedulerPersist(':memory:');
+  const engine = new Scheduler();
+  const service = new ScheduleService({
+    db,
+    engine,
+    manager: { sendNotice: vi.fn(async () => true) } as never,
+    vault: { revealParam: () => null },
+    workspaces: { list: () => ({ list: [] }) } as never,
+    peers: { selfName: () => 'me' },
+    backendFor: () => ({ run: vi.fn() }) as unknown as DelegateBackend,
+    defaultClaudeAccount: () => 'default',
+    toolkitCommand: 'cosyee-toolkit',
+    broadcast: vi.fn() as unknown as (msg: ServerMsg) => void,
+    runAgent,
+  });
+  cleanups.push(() => { service.close(); });
+  service.start();
+  return { engine, service };
+}
+
+async function callEngineRoute(
+  registry: ReturnType<typeof createHostTestRegistry>,
+  method: string,
+  url: string,
+  body?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await engineRoute(
+    { registry },
+    method,
+    new URL('http://local' + url),
+    body !== undefined ? async () => body : undefined,
+  );
+  if (!res) throw new Error(`未命中路由: ${method} ${url}`);
+  return { status: res.status, body: res.body as Record<string, unknown> };
+}
+
+describe('只读标记与宿主策略端到端验收', () => {
+  describe('1. CodeBuddy / Kiro / DSH 启动：定时任务、只读委派、只读智能体', () => {
+    for (const type of ['codebuddy', 'kirocli', 'dsh'] as const) {
+      it(`${type}：只读定时任务经 validateSpec + ScheduleService 成功运行且提示词只出现一次`, async () => {
+        const { f, registry, cwd } = setupAcp(type);
+        const { engine, service } = createScheduleHarness(registry, type);
+        const spec = parseSpec({
+          name: `${type}-只读巡检`,
+          trigger: { type: 'interval', everyMs: 60_000 },
+          payload: { kind: 'agent', backend: type, cwd, prompt: '检查状态', readOnly: true, session: 'reuse' },
+        });
+        f.scripts.push([{ kind: 'text', text: '巡检完成' }, { kind: 'end' }]);
+        const task = service.create(spec);
+        await engine.runNow('user:' + task.id);
+        const runs = service.runs(task.id, 10);
+        expect(runs[0]?.status).toBe('ok');
+        const req = f.requests.at(-1);
+        expect(req?.systemPrompt ?? '').not.toContain(READ_ONLY_NOTE);
+        expect(countOccurrences(requestText(req), READ_ONLY_NOTE)).toBe(1);
+        expect(registry.store.get(runs[0]!.sessionId!)?.resources?.readOnly).toBe(true);
+        expect(registry.store.get(runs[0]!.sessionId!)?.resources?.tools?.disableCategories).toBeUndefined();
+
+        // 定时任务复用改为可写：下发 readOnly: false 且该轮带解除说明
+        const latest = service.get(task.id).spec;
+        service.update(task.id, { ...latest, payload: { ...latest.payload, readOnly: false } });
+        f.scripts.push([{ kind: 'text', text: '改为可写后完成' }, { kind: 'end' }]);
+        await engine.runNow('user:' + task.id);
+        const runs2 = service.runs(task.id, 10);
+        expect(runs2[0]?.summary).toContain('改为可写后完成');
+        expect(runs2[0]?.status).toBe('ok');
+        expect(runs2[0]?.sessionId).toBe(runs[0]!.sessionId);
+        expect(registry.store.get(runs[0]!.sessionId!)?.resources?.readOnly).toBe(false);
+        expect(countOccurrences(requestText(f.requests.at(-1)), WRITABLE_NOTE)).toBe(1);
+        expect(requestText(f.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
+      });
+
+      it(`${type}：只读委派与只读智能体成功启动，正文已含只读说明的智能体不重复注入`, async () => {
+        const { f, registry, cwd } = setupAcp(type);
+        const backend = await createDelegateBackend(registry, type);
+        const ac = new AbortController();
+
+        // 普通只读委派
+        f.scripts.push([{ kind: 'text', text: '委派完成' }, { kind: 'end' }]);
+        const r1 = await backend.run({ cwd, prompt: '分析代码', readOnly: true, signal: ac.signal });
+        expect(r1.stopReason).toBe('end_turn');
+        const req1 = f.requests.at(-1);
+        expect(req1?.systemPrompt ?? '').not.toContain(READ_ONLY_NOTE);
+        expect(countOccurrences(requestText(req1), READ_ONLY_NOTE)).toBe(1);
+
+        // 内置只读智能体（正文已有只读说明）不重复加
+        f.scripts.push([{ kind: 'text', text: '探索完成' }, { kind: 'end' }]);
+        const r2 = await backend.run({
+          cwd,
+          prompt: '查找符号',
+          systemPrompt: '只读探索代理。只读权限，不得修改或新建文件。',
+          readOnly: true,
+          agentReadOnly: true,
+          signal: ac.signal,
+        });
+        expect(r2.stopReason).toBe('end_turn');
+        const req2 = f.requests.at(-1);
+        expect(countOccurrences(requestText(req2), READ_ONLY_NOTE)).toBe(0);
+
+        // verify 类智能体（readOnly=true 但 agentReadOnly=false，正文无只读说明）须注入一次
+        f.scripts.push([{ kind: 'text', text: '验证完成' }, { kind: 'end' }]);
+        const r3 = await backend.run({
+          cwd,
+          prompt: '运行测试验证',
+          systemPrompt: '你是验证代理。',
+          readOnly: true,
+          agentReadOnly: false,
+          signal: ac.signal,
+        });
+        expect(r3.stopReason).toBe('end_turn');
+        const req3 = f.requests.at(-1);
+        expect(countOccurrences(requestText(req3), READ_ONLY_NOTE)).toBe(1);
+      });
+    }
+  });
+
+  describe('2. 宿主桥 edit 门禁（7 家引擎）', () => {
+    for (const type of ['pi', 'codebuddy', 'kirocli', 'dsh'] as const) {
+      it(`${type}：只读时宿主桥拒绝 edit 类工具 Change`, async () => {
+        const { f, registry, cwd } = setupAcp(type);
+        const backend = await createDelegateBackend(registry, type);
+        f.scripts.push([{ kind: 'gate', id: 'ro-check' }, { kind: 'text', text: 'ok' }, { kind: 'end' }]);
+        const running = backend.run({ cwd, prompt: '只读查看', readOnly: true, signal: new AbortController().signal });
+        await vi.waitFor(() => expect(f.requests.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+        expect(f.requests.at(-1)?.tools).not.toContain('Change');
+        const res = await f.child.callCosyee('tools/call', { name: 'Change', arguments: {} });
+        expect(res).toMatchObject({ isError: true });
+        f.gate('ro-check').release();
+        await running;
+      });
+    }
+
+    for (const type of ['codex', 'agy'] as const) {
+      it(`${type}：只读时宿主桥拒绝 edit 类工具 Write`, async () => {
+        const f = await setupCodexFamily(type);
+        const backend = await createDelegateBackend(f.registry, type);
+        f.script([{ kind: 'gate', id: 'ro-check' }, { kind: 'text', text: 'ok' }, { kind: 'end' }]);
+        const running = backend.run({ cwd: f.cwd, prompt: '只读查看', readOnly: true, signal: new AbortController().signal });
+        await vi.waitFor(() => expect(f.requests.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+        expect(f.requests.at(-1)?.tools).not.toContain('Write');
+        const url = findCosyeeUrl(f.wire, type);
+        const res = await codexMcp(url, 'tools/call', { name: 'Write', arguments: {} });
+        expect(res).toMatchObject({ isError: true });
+        f.release('ro-check');
+        await running;
+      });
+    }
+
+    it('claude：委派只读不拦宿主桥工具，定时任务只读仍被 spec 拒绝', async () => {
+      const { cli, registry, cwd } = await setupClaude();
+      const backend = await createDelegateBackend(registry, 'claude');
+      cli.scripts.push([{ kind: 'text', text: 'ok' }, { kind: 'end' }]);
+      const res = await backend.run({ cwd, prompt: '只读分析', readOnly: true, signal: new AbortController().signal });
+      expect(res.stopReason).toBe('end_turn');
+      expect(countOccurrences(requestText(cli.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+      expect(() => parseSpec({
+        name: 'claude-ro',
+        trigger: { type: 'interval', everyMs: 60_000 },
+        payload: { kind: 'agent', backend: 'claude', cwd, prompt: 'x', readOnly: true },
+      })).toThrow(/Claude 后端不支持只读运行/);
+    });
+  });
+
+  describe('3. 复用切换：只读 → 可写 → 只读（含 Codex Write 放行与 7 家提示词）', () => {
+    it('codex：只读 → 可写 → 只读 → 可写，第 2 轮实际调用 Write 成功且第 3 轮再次拒绝', async () => {
+      const f = await setupCodexFamily('codex');
+      const backend = await createDelegateBackend(f.registry, 'codex');
+      const ac = new AbortController();
+
+      // 第 1 轮：只读
+      f.script([{ kind: 'gate', id: 'g1' }, { kind: 'text', text: 'r1' }, { kind: 'end' }]);
+      const p1 = backend.run({ cwd: f.cwd, prompt: '第一轮只读', readOnly: true, signal: ac.signal });
+      await vi.waitFor(() => expect(f.requests.length).toBe(1), { timeout: 5000 });
+      expect(countOccurrences(requestText(f.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+      expect(requestText(f.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+      const url1 = findCosyeeUrl(f.wire, 'codex');
+      expect(await codexMcp(url1, 'tools/call', { name: 'Write', arguments: {} })).toMatchObject({ isError: true });
+      f.release('g1');
+      const r1 = await p1;
+
+      // 第 2 轮：复用切可写，Write 必须真正放行，且带解除说明
+      f.script([{ kind: 'gate', id: 'g2' }, { kind: 'text', text: 'r2' }, { kind: 'end' }]);
+      const p2 = backend.run({
+        cwd: f.cwd, prompt: '第二轮可写', sessionId: r1.sessionId, readOnly: false, signal: ac.signal,
+      });
+      await vi.waitFor(() => expect(f.requests.length).toBe(2), { timeout: 5000 });
+      expect(countOccurrences(requestText(f.requests.at(-1)), WRITABLE_NOTE)).toBe(1);
+      expect(requestText(f.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
+      const url2 = findCosyeeUrl(f.wire, 'codex');
+      const writeOk = await codexMcp(url2, 'tools/call', { name: 'Write', arguments: {} });
+      expect(writeOk?.isError).not.toBe(true);
+      expect(f.calledTools).toContain('Write');
+      f.release('g2');
+      const r2 = await p2;
+      expect(r2.sessionId).toBe(r1.sessionId);
+
+      // 第 3 轮：再切回只读，立即拦 Write，带只读提示词且不带解除说明
+      f.script([{ kind: 'gate', id: 'g3' }, { kind: 'text', text: 'r3' }, { kind: 'end' }]);
+      const p3 = backend.run({
+        cwd: f.cwd, prompt: '第三轮回只读', sessionId: r1.sessionId, readOnly: true, signal: ac.signal,
+      });
+      await vi.waitFor(() => expect(f.requests.length).toBe(3), { timeout: 5000 });
+      expect(countOccurrences(requestText(f.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+      expect(requestText(f.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+      const url3 = findCosyeeUrl(f.wire, 'codex');
+      expect(await codexMcp(url3, 'tools/call', { name: 'Write', arguments: {} })).toMatchObject({ isError: true });
+      f.release('g3');
+      await p3;
+
+      // 第 4 轮：再切可写，然后第 5 轮继续可写（第 5 轮不再重复解除说明）
+      f.script([{ kind: 'text', text: 'r4' }, { kind: 'end' }]);
+      await backend.run({
+        cwd: f.cwd, prompt: '第四轮切可写', sessionId: r1.sessionId, readOnly: false, signal: ac.signal,
+      });
+      expect(countOccurrences(requestText(f.requests.at(-1)), WRITABLE_NOTE)).toBe(1);
+
+      f.script([{ kind: 'text', text: 'r5' }, { kind: 'end' }]);
+      await backend.run({
+        cwd: f.cwd, prompt: '第五轮续可写', sessionId: r1.sessionId, readOnly: false, signal: ac.signal,
+      });
+      expect(requestText(f.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+      expect(requestText(f.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
+    });
+
+    for (const type of ['agy', 'pi', 'codebuddy', 'kirocli', 'dsh', 'claude'] as const) {
+      it(`${type}：复用 只读 → 可写 → 只读 三轮提示词正确`, async () => {
+        const ac = new AbortController();
+        if (type === 'agy') {
+          const f = await setupCodexFamily('agy');
+          const backend = await createDelegateBackend(f.registry, 'agy');
+          f.script([{ kind: 'text', text: '1' }, { kind: 'end' }]);
+          const r1 = await backend.run({ cwd: f.cwd, prompt: 't1', readOnly: true, signal: ac.signal });
+          expect(countOccurrences(requestText(f.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+          f.script([{ kind: 'text', text: '2' }, { kind: 'end' }]);
+          await backend.run({ cwd: f.cwd, prompt: 't2', sessionId: r1.sessionId, readOnly: false, signal: ac.signal });
+          expect(countOccurrences(requestText(f.requests.at(-1)), WRITABLE_NOTE)).toBe(1);
+          expect(requestText(f.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
+          f.script([{ kind: 'text', text: '3' }, { kind: 'end' }]);
+          await backend.run({ cwd: f.cwd, prompt: 't3', sessionId: r1.sessionId, readOnly: true, signal: ac.signal });
+          expect(countOccurrences(requestText(f.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+          expect(requestText(f.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+        } else if (type === 'claude') {
+          const { cli, registry, cwd } = await setupClaude();
+          const backend = await createDelegateBackend(registry, 'claude');
+          cli.scripts.push([{ kind: 'text', text: '1' }, { kind: 'end' }]);
+          const r1 = await backend.run({ cwd, prompt: 't1', readOnly: true, signal: ac.signal });
+          expect(countOccurrences(requestText(cli.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+          cli.scripts.push([{ kind: 'text', text: '2' }, { kind: 'end' }]);
+          await backend.run({ cwd, prompt: 't2', sessionId: r1.sessionId, readOnly: false, signal: ac.signal });
+          expect(countOccurrences(requestText(cli.requests.at(-1)), WRITABLE_NOTE)).toBe(1);
+          expect(requestText(cli.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
+          cli.scripts.push([{ kind: 'text', text: '3' }, { kind: 'end' }]);
+          await backend.run({ cwd, prompt: 't3', sessionId: r1.sessionId, readOnly: true, signal: ac.signal });
+          expect(countOccurrences(requestText(cli.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+          expect(requestText(cli.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+        } else {
+          const { f, registry, cwd } = setupAcp(type);
+          const backend = await createDelegateBackend(registry, type);
+          f.scripts.push([{ kind: 'text', text: '1' }, { kind: 'end' }]);
+          const r1 = await backend.run({ cwd, prompt: 't1', readOnly: true, signal: ac.signal });
+          expect(countOccurrences(requestText(f.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+          f.scripts.push([{ kind: 'text', text: '2' }, { kind: 'end' }]);
+          await backend.run({ cwd, prompt: 't2', sessionId: r1.sessionId, readOnly: false, signal: ac.signal });
+          expect(countOccurrences(requestText(f.requests.at(-1)), WRITABLE_NOTE)).toBe(1);
+          expect(requestText(f.requests.at(-1))).not.toContain(READ_ONLY_NOTE);
+          f.scripts.push([{ kind: 'text', text: '3' }, { kind: 'end' }]);
+          await backend.run({ cwd, prompt: 't3', sessionId: r1.sessionId, readOnly: true, signal: ac.signal });
+          expect(countOccurrences(requestText(f.requests.at(-1)), READ_ONLY_NOTE)).toBe(1);
+          expect(requestText(f.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+        }
+      });
+    }
+  });
+
+  describe('4. 启动/重启失败不留限制', () => {
+    it('新建只读会话启动失败后，会话记录不残留 readOnly，改可写启动正常完成', async () => {
+      const { f, registry, cwd } = setupAcp('codebuddy');
+      const backend = await createDelegateBackend(registry, 'codebuddy');
+      const ac = new AbortController();
+      let sid = '';
+      // 会话登记并回调 onSession 后，在真正 s.start() 的 session/new 阶段制造启动失败
+      let failStart = true;
+      f.intercept = (m, child) => {
+        if (failStart && sid && m.method === 'session/new') {
+          failStart = false;
+          child.reject(m, { code: -32000, message: 'simulated session/new failure' });
+          return true;
+        }
+        return false;
+      };
+      await expect(
+        backend.run({ cwd, prompt: '失败启动', readOnly: true, signal: ac.signal, onSession: (id) => { sid = id; } }),
+      ).rejects.toThrow();
+
+      // 检查刚创建的会话记录不残留 readOnly
+      expect(sid).toBeTruthy();
+      expect(registry.store.get(sid)?.resources?.readOnly).toBeUndefined();
+
+      // 复用该会话改可写启动能正常完成
+      f.scripts.push([{ kind: 'text', text: '可写成功' }, { kind: 'end' }]);
+      const ok = await backend.run({ cwd, prompt: '可写重试', sessionId: sid, readOnly: false, signal: ac.signal });
+      expect(ok.stopReason).toBe('end_turn');
+      expect(requestText(f.requests.at(-1))).not.toContain(WRITABLE_NOTE);
+    });
+
+    it('原本只读的会话，复用切可写启动失败后仍保持 readOnly: true', async () => {
+      const f = await setupCodexFamily('codex');
+      const backend = await createDelegateBackend(f.registry, 'codex');
+      const ac = new AbortController();
+
+      // 先成功跑一轮只读
+      f.script([{ kind: 'text', text: 'r1' }, { kind: 'end' }]);
+      const r1 = await backend.run({ cwd: f.cwd, prompt: '先只读', readOnly: true, signal: ac.signal });
+      expect((await (await f.registry.session(r1.sessionId)).info()).resources?.readOnly).toBe(true);
+
+      // 用 setEgress('blocked') 让后续重启失败
+      await f.setEgress('blocked');
+      await expect(
+        backend.run({ cwd: f.cwd, prompt: '切可写失败', sessionId: r1.sessionId, readOnly: false, signal: ac.signal }),
+      ).rejects.toThrow();
+      // 失败后原只读会话仍保持 readOnly: true
+      expect((await (await f.registry.session(r1.sessionId)).info()).resources?.readOnly).toBe(true);
+      await f.setEgress('ok');
+    });
+  });
+
+  describe('5. 外部 HTTP 入口带 readOnly 剥离不报错且不改记录', () => {
+    it('PUT /api/engines/:type/policy 和 PATCH /api/engine/sessions/:id 带 readOnly 均剥离不报错', async () => {
+      const { f, registry, cwd } = setupAcp('codebuddy');
+
+      // 1) PUT /api/engines/codebuddy/policy 带 readOnly: true
+      const r1 = await callEngineRoute(registry, 'PUT', '/api/engines/codebuddy/policy', { readOnly: true });
+      expect(r1.status).toBe(200);
+      expect((await registry.resources.policy('codebuddy')).readOnly).toBeUndefined();
+
+      // 2) 创建只读会话后，PATCH /api/engine/sessions/:id 带 readOnly: false 不报错且不改已有 readOnly: true
+      const backend = await createDelegateBackend(registry, 'codebuddy');
+      f.scripts.push([{ kind: 'text', text: 'ok' }, { kind: 'end' }]);
+      const run = await backend.run({ cwd, prompt: '只读会话', readOnly: true, signal: new AbortController().signal });
+      expect(registry.store.get(run.sessionId)?.resources?.readOnly).toBe(true);
+
+      const r2 = await callEngineRoute(registry, 'PATCH', `/api/engine/sessions/${run.sessionId}`, {
+        resources: { readOnly: false },
+      });
+      expect(r2.status).toBe(200);
+      expect(registry.store.get(run.sessionId)?.resources?.readOnly).toBe(true);
+
+      // 3) 可写会话 PATCH 带 readOnly: true 也不报错且不写入 readOnly
+      f.scripts.push([{ kind: 'text', text: 'ok2' }, { kind: 'end' }]);
+      const run2 = await backend.run({ cwd, prompt: '可写会话', readOnly: false, signal: new AbortController().signal });
+      expect(registry.store.get(run2.sessionId)?.resources?.readOnly).toBeFalsy();
+      const r3 = await callEngineRoute(registry, 'PATCH', `/api/engine/sessions/${run2.sessionId}`, {
+        resources: { readOnly: true },
+      });
+      expect(r3.status).toBe(200);
+      expect(registry.store.get(run2.sessionId)?.resources?.readOnly).toBeFalsy();
+    });
+  });
+
+  describe('6. readOnly 与用户配置 disableCategories: ["edit"] 同时存在时仍拒绝', () => {
+    for (const type of ['codebuddy', 'kirocli', 'dsh'] as const) {
+      it(`${type}：readOnly: true 且引擎策略含 disableCategories: ['edit'] 仍报 UNSUPPORTED`, async () => {
+        const { registry, cwd } = setupAcp(type);
+        await registry.resources.setPolicy(type, { tools: { disableCategories: ['edit'] } });
+        const backend = await createDelegateBackend(registry, type);
+        await expect(
+          backend.run({ cwd, prompt: '应被拒', readOnly: true, signal: new AbortController().signal }),
+        ).rejects.toThrow(/无法验证|无法单独隐藏/);
+      });
+    }
+  });
+});

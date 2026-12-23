@@ -82,7 +82,7 @@ export abstract class Session implements DriverSession, Listener {
       try {
         validate(this.type, p.resources, this.spec.ephemeral);
         this.bridge.update(p.resources);
-        fields.tools = { effective: 'next-start', enforced: true };
+        fields.tools = { effective: 'next-start', enforced: !this.bridge.hasNewBootTools() };
         fields.skills = fields.mcp = { effective: 'next-start' };
       } catch (e) {
         fields.tools = fields.skills = fields.mcp = { effective: 'now', error: toEngineError(e) };

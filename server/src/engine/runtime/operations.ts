@@ -59,6 +59,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   }
   const keys = (['tools', 'skills', 'mcp'] as const).filter((key) => patch.resources?.[key] !== undefined);
   const hasReadOnly = !!patch.resources && 'readOnly' in patch.resources;
+  const prevReadOnly = r.resources?.readOnly;
   const resources = patch.resources ? mergePolicy(r.resources, patch.resources) : r.resources;
   if (patch.resources || patch.systemPrompt !== undefined) {
     const request = s.engine.request({ ...r, resources, systemPrompt: patch.systemPrompt ?? r.systemPrompt });
@@ -119,8 +120,25 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   });
   const revision = r.revision;
   if (s.restart && !s.busy) {
-    await s.stop();
-    await s.start();
+    try {
+      await s.stop();
+      await s.start();
+    } catch (error) {
+      if (hasReadOnly && !fields.tools?.error) {
+        const next = { ...r.resources };
+        if (prevReadOnly === undefined) delete next.readOnly;
+        else next.readOnly = prevReadOnly;
+        r.resources = next;
+        s.saveConfiguration(r, saved => {
+          const savedNext = { ...saved.resources };
+          if (prevReadOnly === undefined) delete savedNext.readOnly;
+          else savedNext.readOnly = prevReadOnly;
+          saved.resources = savedNext;
+          r.revision = ++saved.revision;
+        });
+      }
+      throw error;
+    }
   }
   s.stream.publish('settings', { revision, model: r.model, effort: r.effort ?? null });
   s.changed();
