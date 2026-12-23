@@ -554,7 +554,7 @@ describe('只读标记与宿主策略端到端验收', () => {
             return true;
           }
           return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
-        }) as typeof proc.child.stdin.write;
+        }) as typeof origWrite;
         return proc;
       };
       const registry = createHostTestRegistry([cli.adapter], {
