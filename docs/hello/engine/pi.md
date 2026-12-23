@@ -1,6 +1,9 @@
 ---
 paths:
   - server/src/engine/pi/
+  - server/src/engine/adapters/pi/
+  - server/src/engine/adapters/acp/rpc.ts
+  - server/src/delegate/piRpc.ts
   - server/src/engine/kit/plan.ts
   - server/src/accounts/pi.ts
   - server/src/accounts/pi-status.ts
@@ -27,6 +30,8 @@ paths:
 - 整会话分支调用 clone，指定消息则按用户消息顺序对齐 get_fork_messages 的 entryId 后 fork。回退也用分叉文件，检查路径确实切换（engine/pi/index.ts:379、engine/pi/index.ts:394、engine/pi/index.ts:430）。
 
 ## 踩坑
+
+- Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。普通 RPC 30 秒超时会让旧主会话提前放行下一轮（可能报 `Agent is already processing`），v2 则会关闭会话。两条主会话路径仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发。v2 自发轮从明确的自动压缩开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
 
 - pi 主会话右栏上下文占用恒为 `0/0` → `piCapabilities.controlRequests` 漏声明 `get_context_usage` 导致 `Manager.fetchContext` 跳过查询，且创建 pi 引擎未传 `onContext` → 声明 `get_context_usage`、接线 `onContext` 并在 `request`/`fetchContext` 兜底缺失值与 RPC 失败（engine/pi/index.ts:56、392，claude/manager.ts:3930、4402）。
 

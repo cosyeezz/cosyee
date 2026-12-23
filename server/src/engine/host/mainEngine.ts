@@ -178,11 +178,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   /** 卡片直接撤掉，工具等它跑完，然后中断。同一批消息里可能紧接着启动另一个工具，轮到执行时再查一次 */
   function stopAtBoundary() {
-    if (!stopping || interrupting || closing || !state.turn) return;
+    const canStop = () => stopping && !closing && !!state.turn && state.compaction?.phase !== 'running';
+    if (interrupting || !canStop()) return;
     if (cards?.list().length) cards.cancel();
     if (toolRunning()) return;
     interrupting = true;
-    void run('中断', async s => { if (stopping && state.turn && !toolRunning()) await s.interrupt(); }, true)
+    void run('中断', async s => { if (canStop() && !toolRunning()) await s.interrupt(); }, true)
       .catch(error => report('中断', error)).finally(() => { interrupting = false; });
   }
   /** 换号、重启排空：刚做完工具就停，不让模型接着调下一个。只在生成文字时由宿主等到宽限期满 */
@@ -407,6 +408,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         const { outcome, compacted } = event.data;
         const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
         const info: TurnEndInfo = { ok, interrupted, turnEvents: events,
+          ...(outcome === 'error' && event.data.error && { failureReason: event.data.error.message }),
           compactedInTurn: !!compacted, compactRequestedInTurn: false };
         if (compaction.turnEnd({ ok, interrupted, compacted: !!compacted, code: event.data.error?.code })) {
           swallowed ??= info;
