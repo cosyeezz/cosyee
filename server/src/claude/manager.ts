@@ -9965,7 +9965,7 @@ export class Manager {
         if (!rebindOnly && native && previous && cwd && latest?.nativeId && loadSession && (!quota || !this.quotaCompacts.get(id)?.cancelled)) {
           const next = this.createEngine(id, cwd, false, { ...previous, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort }, true);
           this.runners.set(id, next);
-          await next.loadSession?.();
+          await next.loadSession?.({ allowDuringDrain: true });
           checkUse();
           // Agy 拒绝 set_model 时仍能加载会话，但 config 会保留实际模型。
           if (quota && native.engine === 'agy' && next.config.model !== opts.model) {

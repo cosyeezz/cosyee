@@ -615,6 +615,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     chain = task.then(() => {}, error => { if (!closing && !quiet) report(action, error); }).finally(() => { pending--; arm(); });
     return task;
   }
+  /** 排空期间换号显式允许加载会话时的当前会话，用于超时或关闭时立即取消启动 */
+  let loading: Session | undefined;
   function shutdown() {
     if (closing || exited) return;
     closing = true;
@@ -623,6 +625,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     clearTimeout(idle);
     compaction.dispose();
     cards?.cancel();
+    if (loading) void loading.close({ drain: false }).catch(() => {});
     void chain.then(async () => {
       // 已要求停下，或卡片还没人答复：等不到回合自然结束
       await session?.close({ drain: draining && !forced && !state.requests.length });
@@ -678,8 +681,45 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     const token = cancelled;
     return () => !closing && !holding && !draining && token === cancelled && allowed();
   }
-  async function probe(s: EngineSession) {
-    if (!holding && !draining && s instanceof Session) await s.start();
+  async function probe(s: EngineSession, allowDuringDrain = false) {
+    if (!closing && (allowDuringDrain || (!holding && !draining)) && s instanceof Session) {
+      if (allowDuringDrain) {
+        if (engine === 'agy') {
+          await apply(s, config);
+          if (closing) throw fault('CANCELLED', '会话已关闭');
+        }
+        const timeoutMs = init.timings?.requestTimeoutMs ?? (engine === 'codex' ? 60_000 : 30_000);
+        loading = s;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        const starting = s.start();
+        starting.catch(() => {});
+        try {
+          await Promise.race([
+            starting,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                void s.close({ drain: false }).catch(() => {});
+                reject(fault('TIMEOUT', '加载会话超时'));
+              }, timeoutMs);
+            }),
+          ]);
+        } catch (error) {
+          if (closing && !timedOut) throw fault('CANCELLED', '会话已关闭');
+          throw error;
+        } finally {
+          clearTimeout(timer);
+          if (loading === s) loading = undefined;
+        }
+        if (engine === 'agy') {
+          const { model, effort } = s.state().settings;
+          if (model) config = { ...config, model, ...(effort ? { effort } : {}) };
+        }
+      } else {
+        await s.start();
+      }
+    }
     if (!closing && status === 'starting') change(s.state().status === 'exited' ? 'idle' : s.state().status);
   }
   function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source, auto]: Parameters<MainEngine['send']>): Promise<void> {
@@ -793,7 +833,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         void run('释放暂扣', release);
       }
     },
-    loadSession: () => run('加载会话', probe),
+    loadSession: opts => run('加载会话', s => probe(s, opts?.allowDuringDrain === true)),
     resumeQueue(allowed) {
       const ready = guard(allowed);
       return run('恢复队列', async s => {

@@ -111,7 +111,7 @@ export interface MainEngine {
   pushExternal(e: Json): void;
   interrupt(accepted?: (owner: object, turn: string | number) => void): void;
   fork?(targetId?: string): Promise<string>;
-  loadSession?(): Promise<void>;
+  loadSession?(opts?: { allowDuringDrain?: boolean }): Promise<void>;
   rewind(targetId: string): Promise<Json>;
   sendNow(id: string): Promise<{ ok: boolean; state?: string }>;
   cancelQueued(id: string): Promise<{ ok: boolean; text?: string }>;
