@@ -1800,7 +1800,8 @@ export class Manager {
           try {
             for (; idx < restartHeld.length; idx++) {
               const m = restartHeld[idx]!;
-              this.sendToRunner(sid, r.cwd, m.text, config, { msgId: m.id, mode: m.mode, ...(m.source ? { source: m.source } : {}) });
+              this.sendToRunner(sid, r.cwd, m.text, config, { msgId: m.id, mode: m.mode, ...(m.source ? { source: m.source } : {}),
+                ...(m.auto ? { auto: true, preserveBinding: true } : {}) });
             }
           } catch (e) {
             for (const m of restartHeld.slice(idx)) this.queueStore.upsert(sid, m);
@@ -2581,6 +2582,46 @@ export class Manager {
     }
   }
 
+  /**
+   * 绑定旧 Claude 会话的定时任务（新引擎）：在原会话里排一条无人值守消息。
+   * 返回 unavailable 时确定没有投递。sent 时已交给会话（落库暂存或排队），release 归还账号占用。
+   * 不新建、不改绑、不顺带绑定账号，沿用会话已保存的设置。
+   */
+  async deliverScheduledTurn(p: { sessionId: string; runId: string; text: string; accountId?: string; signal: AbortSignal }):
+      Promise<{ state: 'sent'; accountId?: string; release(): void }
+        | { state: 'unavailable'; cause: 'not-found' | 'account' | 'handoff' | 'switching' | 'unsettled' }> {
+    const id = p.sessionId;
+    this.requireMsgId(p.runId);
+    const dual = isSafeId(id) ? this.dualFor(id) : undefined;
+    if (!dual || this.engineIdOf(id) !== 'claude' || this.purging.has(id)) return { state: 'unavailable', cause: 'not-found' };
+    const cwd = this.cwdOf.get(id) ?? (await this.sessions.findCwd(id));
+    p.signal.throwIfAborted();
+    if (!cwd || this.engineIdOf(id) !== 'claude') return { state: 'unavailable', cause: 'not-found' };
+    if (this.activeHandoffs.has(id)) return { state: 'unavailable', cause: 'handoff' };
+    if (this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id) || this.isHolding(id) || this.isDraining(id)) {
+      return { state: 'unavailable', cause: 'switching' };
+    }
+    if (dual.queue.unsettled(id)) return { state: 'unavailable', cause: 'unsettled' };
+    if (this.missingClaudeBinding(id)) return { state: 'unavailable', cause: 'account' };
+    const use = this.acquireAgentAccount('claude', p.accountId, id);
+    if (use === null) return { state: 'unavailable', cause: 'account' };
+    try {
+      const config = this.sessionConfigOf(id) ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
+      this.sendInternal(id, cwd, p.text, config, { msgId: p.runId, mode: 'later', source: 'system', auto: true, preserveBinding: true });
+    } catch (error) {
+      use?.release();
+      throw error;
+    }
+    return { state: 'sent', accountId: use?.accountId, release: () => use?.release() };
+  }
+
+  /** 定时任务消息还在宿主手里：暂扣在旧队列文件，或正在交给引擎 */
+  scheduledTurnHeld(sessionId: string, msgId: string): boolean {
+    if (!isSafeId(sessionId)) return false;
+    return !!this.queueStore?.read(sessionId).some(m => m.id === msgId && m.state !== 'started') ||
+      !!this.dualFor(sessionId)?.queue.owns(sessionId, msgId);
+  }
+
   /** 查交接说明有没有写进信箱、投递结果如何。没写进去返回 undefined */
   setHandoffMail(fn: (msgId: string) => HandoffMail): void {
     this.handoffMail = fn;
@@ -3140,7 +3181,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean; afterQuotaCompact?: boolean; handoff?: ActiveHandoff } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; skipCompactCheck?: boolean; afterQuotaCompact?: boolean; handoff?: ActiveHandoff; auto?: boolean; preserveBinding?: boolean } = {},
   ): void {
     this.checkNotPurging(id);
     this.engineIdOf(id);
@@ -3161,6 +3202,7 @@ export class Manager {
         state: 'held',
         heldReason: quota && !handoff ? 'compact' : 'restart',
         ...(opts.source ? { source: opts.source } : {}),
+        ...(opts.auto ? { auto: true as const } : {}),
       });
       if (handoff) {
         handoff.deferred = true;
@@ -3297,7 +3339,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; preserveBinding?: boolean; handoff?: ActiveHandoff; legacy?: QueuedMessage } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; preserveBinding?: boolean; handoff?: ActiveHandoff; legacy?: QueuedMessage; auto?: boolean } = {},
   ): void {
     const epoch = this.shutdownEpoch;
     if (this.shuttingDown && this.dualFor(id)) return;
@@ -3402,7 +3444,7 @@ export class Manager {
             void r.holdForHandoff(messageId).catch(() => {}); // 失败时随后的发送同样失败，由它收尾
           }
         }
-        if (opts.origin || opts.source) r.send(text, config, messageId, opts.mode, opts.origin, opts.source);
+        if (opts.origin || opts.source) r.send(text, config, messageId, opts.mode, opts.origin, opts.source, opts.auto || undefined);
         else if (this.capabilities && isV2(r)) {
           this.capabilities.ingress.send(id, messageId, r.status === 'running' || !!opts.legacy,
             () => r.send(text, config, messageId, opts.mode));
@@ -5336,7 +5378,7 @@ export class Manager {
       current, home: localHome(),
       inventory: { vault: !!(this.vault && this.vaultCards) },
       active: () => !!getRunner?.()?.alive,
-      plan: () => (getRunner?.()?.config ?? this.configs?.get(id))?.permissionMode === 'plan',
+      plan: () => !getRunner?.()?.autoTurn && (getRunner?.()?.config ?? this.configs?.get(id))?.permissionMode === 'plan',
       modes: () => this.skills?.get() ?? {},
       policyChanged: () => this.updateSkillContext(id),
       allowed: (kind, name) => {
@@ -8037,7 +8079,8 @@ export class Manager {
     try {
       for (; idx < queued.length; idx++) {
         const m = queued[idx]!;
-        const opts = { msgId: m.id, mode: m.mode, preserveBinding, ...(m.source ? { source: m.source } : {}) };
+        const opts = { msgId: m.id, mode: m.mode, preserveBinding: preserveBinding || !!m.auto, ...(m.source ? { source: m.source } : {}),
+          ...(m.auto ? { auto: true } : {}) };
         if (heldIds && (/^\/compact(?:\s|$)/.test(m.text.trim()) || this.compactFlows.has(id))) {
           this.sendInternal(id, cwd, m.text, config, opts);
         } else this.sendToRunner(id, cwd, m.text, config, dual ? { ...opts, legacy: m } : opts);

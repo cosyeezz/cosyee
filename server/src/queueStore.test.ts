@@ -179,6 +179,17 @@ describe('QueueStore 同步原子落盘与基本操作', () => {
     expect(qs.listSessions()).toEqual([]);
   });
 
+  it('无人值守标记随条目落盘，改状态后保留，非 true 的值被丢弃', () => {
+    const qs = new QueueStore(dir);
+    const m1 = randomUUID();
+    qs.upsert(SID1, { id: m1, text: '定时任务', mode: 'later', createdAt: 1, state: 'held', heldReason: 'restart', auto: true });
+    expect(new QueueStore(dir).read(SID1)[0]).toMatchObject({ id: m1, auto: true });
+    expect(qs.updateState(SID1, m1, 'pending')).toBe(true);
+    expect(new QueueStore(dir).read(SID1)[0]).toMatchObject({ id: m1, state: 'pending', auto: true });
+    fs.writeFileSync(qs.filePath(SID1), JSON.stringify([{ id: m1, text: 'x', mode: 'later', createdAt: 1, state: 'pending', auto: 'yes' }]));
+    expect(new QueueStore(dir).read(SID1)[0]).not.toHaveProperty('auto');
+  });
+
   it('损坏 JSON 容错返回空数组，非法 sessionId 被拦截', () => {
     const qs = new QueueStore(dir);
     fs.mkdirSync(qs.dir, { recursive: true });

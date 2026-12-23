@@ -625,7 +625,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (!holding && !draining && s instanceof Session) await s.start();
     if (!closing && status === 'starting') change(s.state().status === 'exited' ? 'idle' : s.state().status);
   }
-  function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source]: Parameters<MainEngine['send']>): Promise<void> {
+  function submit(...[text, next, id = randomUUID(), mode = 'next', origin, source, auto]: Parameters<MainEngine['send']>): Promise<void> {
     config = { ...next };
     const token = cancelled;
     return run('发送', async s => {
@@ -644,7 +644,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
       }
       let input: EngineMessage = { messageId: id, mode: mode === 'next' ? 'steer' : 'queue', source,
-        content, meta: { origin, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
+        content, meta: { origin, ...(auto && { auto: true }), ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
       const sent = () => {
         if (source === 'system' || !prefix.length) return;
         notes = notes.filter(n => !prefix.includes(n));
@@ -691,6 +691,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     get phaseToolUseId() { return state.phaseToolUseId; }, get exited() { return exited; },
     get alive() { return !closing && (started || !!opening || pending > 0); },
     get holdingForRestart() { return holding; }, get draining() { return draining; },
+    get autoTurn() { return session instanceof Session && session.autoPermission; },
     get awaitingBackground() { return !!state.turn && active().some(t => t.awaited); },
     get resetPending() { return dirty; }, get compactedAt() { return compactedAt; },
     get liveChangedAt() { return liveChangedAt; }, get liveDisabled() { return liveDisabled; },

@@ -325,6 +325,13 @@ export class DeliveryReceipts {
     changed(this.sql('UPDATE inputs SET item=NULL WHERE s=? AND id=? AND item IS NOT NULL').run(s, id));
   }
 
+  /** 这条消息的投递记录：reserved 投递中或不明，confirmed 已开轮，withdrawn/discarded 撤回或放弃，resent 换了新编号 */
+  stateOf(sessionId: string, messageId: string): { state: string; replacement?: string } | undefined {
+    const row = this.sql('SELECT state,replacement FROM delivery_receipts WHERE s=? AND id=?').get(sessionId, messageId);
+    if (!row) return;
+    return { state: String(row.state), ...(typeof row.replacement === 'string' && { replacement: row.replacement }) };
+  }
+
   protectedId(sessionId: string, messageId: string): boolean {
     return !!this.sql("SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND state='reserved'")
       .get(sessionId, messageId);

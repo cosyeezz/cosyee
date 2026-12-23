@@ -152,6 +152,10 @@ export class Session implements EngineSession {
   private interruptedTurn?: string;
   /** 为停止回合而退出，随后会自己重启并续发排队消息，不算会话结束 */
   resuming = false;
+  /** 驱动为一条无人值守消息（meta.auto）临时退出了计划模式。公开状态仍是计划模式，回合结束后恢复 */
+  private autoTurn = false;
+  /** 驱动当前按临时自动权限执行，宿主按本轮实际模式判断计划模式限制 */
+  get autoPermission() { return this.autoTurn; }
   private hostClosing = false;
   private suspended?: string;
   private readonly compaction: CompactionWatchdog;
@@ -1004,6 +1008,7 @@ export class Session implements EngineSession {
     this.stream.publish('turn.end', data, ts);
     if (exitHostClosing !== undefined) return; // 退出统一在 closed 后通知，不再泵送。
     this.changed();
+    if (this.autoTurn) this.restorePlanSoon();
     if (!this.stopping) this.schedule();
   }
 
@@ -1182,6 +1187,7 @@ export class Session implements EngineSession {
       this.replacements = held.length ? new Map(held.map(r => [r, undefined] as const)) : undefined;
     }
     this.live = undefined;
+    this.autoTurn = false;
     this.tools.clear();
     const leave = this.leave!;
     this.leave = undefined;
@@ -1220,6 +1226,12 @@ export class Session implements EngineSession {
         this.stream.publish('background', { tasks }, event.ts);
       }
       return;
+    }
+    if (event.kind === 'settings' && this.autoTurn && fromDriver && event.data.permissionMode !== undefined) {
+      // 临时自动权限不公开，宿主也就不会把它保存成会话模式。
+      const { permissionMode: _, ...rest } = event.data;
+      if (!Object.keys(rest).length) return;
+      event = { ...event, data: rest };
     }
     const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
     const id = this.sessionId;
@@ -1631,11 +1643,65 @@ export class Session implements EngineSession {
         ? { ...p, path: paths.toGuest(p.path) } : p) };
   }
 
+  /**
+   * 计划模式会话里的无人值守消息只在本轮用自动权限，不改公开状态，不保存。
+   * 不用切换时同步返回，不在最后一次检查和 prompt 之间多让出一次。
+   */
+  private alignPlan(live: DriverSession, item: EngineQueueItem): Promise<void> | undefined {
+    if (!live.plan) return;
+    const auto = item.meta?.auto === true;
+    if (auto && !this.autoTurn && this.current.settings.permissionMode === 'plan') {
+      // 先置标志，驱动发出的模式事件才会被吞掉。
+      this.autoTurn = true;
+      return live.plan(false).catch(error => { this.autoTurn = false; throw error; });
+    }
+    if (!auto && this.autoTurn) return this.restorePlan(live);
+  }
+
+  private async restorePlan(live = this.live) {
+    if (!this.autoTurn || !live?.plan) return;
+    await live.plan(true);
+    if (this.live === live) this.autoTurn = false;
+  }
+
+  /** 失败保留标志，下一条消息开轮前再试 */
+  private restorePlanSoon() {
+    void this.serial(() => this.restorePlan()).catch(() => {});
+  }
+
+  /** 用户明确切换计划模式。临时自动权限期间关计划要真的切换并公开 */
+  async setPlan(live: DriverSession, on: boolean) {
+    supported(live.plan);
+    if (this.autoTurn && this.live === live) {
+      // 公开状态本来就是计划模式，开计划等本轮结束后恢复。
+      if (on) return;
+      this.autoTurn = false;
+    }
+    await live.plan(on);
+  }
+
   private async prompt(item: EngineQueueItem, queued: boolean,
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
     this.checkWritable();
+    const switching = this.alignPlan(live, item);
+    if (switching) {
+      await switching;
+      if (this.live !== live) throw fault('TRANSPORT_LOST', '引擎已退出');
+      this.checkWritable();
+    }
+    try {
+      return await this.deliver(live, item, queued, recovery, replyTo, onUnconfirmed);
+    } catch (error) {
+      if (this.autoTurn && !this.busy) this.restorePlanSoon();
+      throw error;
+    }
+  }
+
+  private async deliver(live: DriverSession, item: EngineQueueItem, queued: boolean,
+      recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
+      replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
     const batch = recovery?.batch;
     const turnId = randomUUID();
     const origin = recovery?.origin;

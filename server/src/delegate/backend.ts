@@ -67,6 +67,10 @@ export interface BackendRunOptions {
   origin?: { sessionId: string; title: string };
   /** 跨机协同任务 id（= conversation_id，用于信箱持久化与续接） */
   taskId?: string;
+  /** 本轮消息编号，用作幂等键；不传随机生成 */
+  messageId?: string;
+  /** 定时任务绑定的旧委派会话：新引擎里没有记录时按它接管，后端、会话、目录和账号须一致 */
+  legacy?: { backend: string; sessionId: string; accountId?: string; cwd: string };
   /** 重启恢复模式：只等待远端结果与订阅进度，不重新发信 */
   attach?: boolean;
 }

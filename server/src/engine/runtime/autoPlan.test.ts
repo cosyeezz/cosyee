@@ -1,0 +1,95 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { afterEach, expect, it } from 'vitest';
+import type { EngineMessage } from '@cosyee/shared';
+import { fixture } from './fake-adapter.js';
+
+// test-setup 为每个测试文件分配并清理独立的 COSYEE_HOME。
+const database = () => join(process.env.COSYEE_HOME!, `cosyee-auto-plan-${randomUUID()}.sqlite`);
+const hosts: ReturnType<typeof fixture>[] = [];
+afterEach(async () => { for (const f of hosts.splice(0)) await f.dispose(); });
+
+/** 假驱动的 plan() 按 Claude 适配器的样子发设置事件，并记下每次调用 */
+function host() {
+  const f = fixture(true, { database: database() });
+  hosts.push(f);
+  const calls: boolean[] = [];
+  const create = f.adapter.createDriver;
+  f.adapter.createDriver = async ctx => {
+    const driver = await create(ctx);
+    const start = driver.start;
+    driver.start = async (spec, emit) => {
+      const live = await start(spec, emit);
+      live.plan = async on => {
+        calls.push(on);
+        emit({ kind: 'settings', data: { permissionMode: on ? 'plan' : 'auto' } });
+      };
+      return live;
+    };
+    return driver;
+  };
+  return { f, calls };
+}
+
+const msg = (messageId: string, auto?: boolean): EngineMessage => ({
+  messageId, content: [{ type: 'text', text: messageId }], ...(auto && { meta: { auto: true } }),
+});
+
+async function until(check: () => boolean) {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 5));
+  expect(check()).toBe(true);
+}
+
+it('计划模式会话里的无人值守消息临时退出计划模式，回合结束后恢复，公开状态一直是计划模式', async () => {
+  const { f, calls } = host();
+  const engine = await f.registry.get(f.type);
+  const s = await engine.open({ sessionId: 's', cwd: f.cwd });
+  await s.invoke('plan', 'set', { on: true });
+  expect(s.state().settings.permissionMode).toBe('plan');
+  f.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: '完成' }]);
+  await s.send(msg('run-1', true));
+  await until(() => !!s.state().turn);
+  expect(calls).toEqual([true, false]);
+  expect(s.state().settings.permissionMode).toBe('plan');
+  f.release('g');
+  await until(() => s.state().lastTurn?.messageIds.includes('run-1') === true && calls.length === 3);
+  expect(calls).toEqual([true, false, true]);
+  expect(s.state().settings.permissionMode).toBe('plan');
+
+  // 普通消息不切换
+  f.script([{ kind: 'text', text: '好' }]);
+  await s.send(msg('user-1'));
+  await until(() => s.state().lastTurn?.messageIds.includes('user-1') === true);
+  expect(calls).toEqual([true, false, true]);
+});
+
+it('临时自动期间用户退出计划模式，回合结束后不再切回', async () => {
+  const { f, calls } = host();
+  const engine = await f.registry.get(f.type);
+  const s = await engine.open({ sessionId: 's', cwd: f.cwd });
+  await s.invoke('plan', 'set', { on: true });
+  f.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: '完成' }]);
+  await s.send(msg('run-1', true));
+  await until(() => !!s.state().turn);
+  // 期间再要求进入计划模式不切驱动，退出则生效
+  await s.invoke('plan', 'set', { on: true });
+  expect(calls).toEqual([true, false]);
+  await s.invoke('plan', 'set', { on: false });
+  expect(calls).toEqual([true, false, false]);
+  expect(s.state().settings.permissionMode).toBe('auto');
+  f.release('g');
+  await until(() => s.state().lastTurn?.messageIds.includes('run-1') === true);
+  await new Promise(r => setTimeout(r, 30));
+  expect(calls).toEqual([true, false, false]);
+  expect(s.state().settings.permissionMode).toBe('auto');
+});
+
+it('非计划模式会话的无人值守消息不切换', async () => {
+  const { f, calls } = host();
+  const engine = await f.registry.get(f.type);
+  const s = await engine.open({ sessionId: 's', cwd: f.cwd });
+  f.script([{ kind: 'text', text: '完成' }]);
+  await s.send(msg('run-1', true));
+  await until(() => s.state().lastTurn?.messageIds.includes('run-1') === true);
+  expect(calls).toEqual([]);
+});

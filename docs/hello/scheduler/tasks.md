@@ -5,6 +5,7 @@ paths:
   - server/src/scheduler/routes.ts
   - server/src/scheduler/executors/
   - server/src/scheduler/legacySession.ts
+  - server/src/engine/host/legacySession.ts
   - server/src/scheduler/remote.ts
   - server/src/scheduler/spec.ts
   - server/src/scheduler/timing.ts
@@ -19,7 +20,7 @@ paths:
 - `ScheduleService` 将启用任务注册为 `user:<id>`，cron、interval、once 映射到引擎触发器。window 使用本地时区，支持跨午夜，星期按窗口起始日计算。跳过的运行不占执行次数。重启按 missed 补一次或跳过，连续失败默认 5 次暂停，开启 backoff 后等待 30 秒起、翻倍到 30 分钟。智能体每日配额随任务状态持久化。
 - `scheduler.sqlite` 使用 WAL、busy_timeout 与版本化补列。`schedule_task` 保存 spec、状态、下次时间及创建/更新时间，`schedule_run` 保存状态、摘要、输出、会话、机器、指纹及跨机元数据，按任务保留最近 50 条。`schedule_internal` 保存内部任务暂停态和可选下次时间。
 - script 用 PowerShell 或 bash 执行，解析 Vault 引用后才启动，stdout/stderr 中的 Vault 明文会掩码。remind 调 Manager.sendNotice。Claude 用 Manager.deliverSessionMessage 并按 msgId 等待 onTurnEnd，其他后端用 DelegateBackend.run。agent 首次复用时把会话 ID 写回 spec。智能体思考强度按后端校验：Codex 接受 CODEX_EFFORTS（含 persistent），其他后端仍 EFFORTS（low..max）；执行时其他后端未指定/非法回退 none，Codex 未指定/非法传 null 跟随模型、显式 none 保留（spec.ts:97–98、executors/agent.ts:67–76）。
-- `legacySession.ts` 供旧引擎删除后使用：绑定旧会话的任务经 `LegacySessionPort` 在原会话里继续，不新建、不改绑、不写迁移状态。接不上记 fail 并保留任务；投递不明记 attention，不触发退避，避免重复投递。尚未接到 server.ts，接线见 `docs/engine-v2/wiring/schedule-legacy.md`。
+- `legacySession.ts` 供旧引擎删除后使用：绑定旧会话的任务经 `LegacySessionPort` 在原会话里继续，不新建、不改绑、不写迁移状态。接不上记 fail 并保留任务；投递不明记 attention，不触发退避，避免重复投递。新引擎开启时已接到 server.ts，会话层是 `engine/host/legacySession.ts`：按 runId 查新引擎库定结果，先写投递标记再投，重启后查不到不补发；Claude 走 `Manager.deliverScheduledTurn`，计划模式会话本轮临时自动权限；其他引擎经新委派后端续接，必要时接管旧委派会话。新引擎关闭时仍走旧执行器。细节见 `docs/engine-v2/wiring/schedule-legacy.md`。
 - exit 按退出码，match 按输出正则，report 接受运行中的智能体汇报，缺少汇报时使用回合结果。change 比较移除时间、长数字与 UUID 后的 SHA-1，首次结果和变更结果记 attention，同指纹记 ok 且不发成功通知。
 - 应用和系统通知走 `schedule.notify`，会话通知走 sendNotice。任务和内部状态变更以 `schedule.changed` 节流广播。
 - 跨机邮件 `schedule.exec` 发运行 ID、任务名、payload、timeoutMs、judge、序号与截止时间，来源记 pending_remote。`schedule.result` 回传状态、摘要、输出与会话，来源完成判定和通知。默认等待任务超时加 5 分钟。两类邮件在 HTTP 信箱入口扩展校验，沿用来源 IP 校验和信箱持久化。跨机脚本仅接受目标机已登记工作区内的真实目录，Vault 在执行机解析。
