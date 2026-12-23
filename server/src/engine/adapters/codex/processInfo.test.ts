@@ -21,7 +21,8 @@ it('codex delegate 单会话独占常驻池，关闭后不再报告为独占', a
   expect(f.processes.has(info!.pid)).toBe(true);
 
   await s.close();
-  expect(s.processInfo?.()).toEqual({ pid: info!.pid, activeSessions: 0, exclusive: false });
+  expect(s.processInfo?.()).toMatchObject({ pid: info!.pid, activeSessions: 0, exclusive: false });
+  expect(info!.sole?.()).toBe(true);
 });
 
 it('CodexPool 常驻池：双会话共享、释放与复用不误判、监听器数与无效 PID 边界', async () => {
@@ -34,7 +35,11 @@ it('CodexPool 常驻池：双会话共享、释放与复用不误判、监听器
     expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: true });
 
     // 2. 第二租约共享同一常驻 worker：双方均不可报告为独占
+    const sole1 = l1.processInfo()!.sole!;
+    expect(sole1()).toBe(true);
     const l2 = await pool.acquire(f.spec.account, f.spec.cwd, 'delegate');
+    expect(sole1()).toBe(false);
+    expect(l2.processInfo()!.sole!()).toBe(false);
     expect(l2.rpc.proc.pid).toBe(pid);
     expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 2, exclusive: false });
     expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 2, exclusive: false });
@@ -69,7 +74,13 @@ it('CodexPool 常驻池：双会话共享、释放与复用不误判、监听器
     expect(l3.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: true });
     expect(l1.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: false });
     expect(l2.processInfo()).toMatchObject({ pid, activeSessions: 1, exclusive: false });
+    const sole3 = l3.processInfo()!.sole!;
     await l3.release();
+    expect(sole3()).toBe(true);
+    const l4 = await pool.acquire(f.spec.account, f.spec.cwd, 'delegate');
+    expect(l4.rpc.proc.pid).toBe(pid);
+    expect(sole3()).toBe(false);
+    await l4.release();
   } finally {
     await pool.release();
   }
