@@ -595,7 +595,12 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       manager,
       account: { get: async () => null },
       usage: { get: async () => null },
-      ledger,
+      ledger: {
+        list: async filter => ledger.list(filter),
+        detail: async id => ledger.detail(id),
+        summary: async range => ledger.summary(range),
+        sessionRequests: async id => ledger.sessionRequests(id),
+      },
       store,
       previews,
       pins,
@@ -643,6 +648,17 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
         switch: { forced: true },
       });
       expect(data.segments[2]!.cost).toBeGreaterThan(0);
+
+      // 异步账本故障不能被误报为零用量或不存在的窗口。
+      const unavailable = (): never => { throw new Error('private-ledger-path'); };
+      for (const key of ['summary', 'list', 'detail', 'sessionRequests'] as const) {
+        vi.spyOn(ledger, key).mockImplementation(unavailable);
+      }
+      for (const route of ['ledger/summary', 'ledger/windows', 'ledger/windows/example', `sessions/${sid}/usage/by-account`]) {
+        const response = await fetch(`${base}/api/${route}`);
+        expect(response.status, route).toBe(503);
+        expect(await response.text()).not.toContain('private-ledger-path');
+      }
     } finally {
       ledger.close();
       await close();

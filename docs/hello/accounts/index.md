@@ -8,6 +8,6 @@
 - 停用 → disable.md
 - 模型 → model-map.md
 - API → api-accounts.md
-- 积分 → ledger.md
+- 积分、用量账本切换 → ledger.md
 - 重置 → agy-reset-probe.md
 - SQLite/快照 → account-snapshot.md

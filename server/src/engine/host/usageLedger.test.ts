@@ -1615,6 +1615,28 @@ describe('以新账本为准', () => {
     } finally { await host.stop(); }
   }, 30_000);
 
+  it('引擎事件与已有回调上报同一请求，停服排空后重开只计一笔', async ({ onTestFinished }) => {
+    const opts = { dir: join(usageDirectory(onTestFinished), 'usage-v2'), price: () => BUILTIN_PRICES };
+    const host = await openOfficialUsageHost(opts);
+    const f = setup(['codex'], {}, registry => host.engine({ registry, accountKind: () => kinds.codex }).onEvent);
+    try {
+      const c = await f.open('same-request', {}, 'codex');
+      await c.send();
+      c.usage(ids.codex, { final: true, output: 17 });
+      c.end();
+      expect(f.rows).toHaveLength(1);
+      host.sink.record(f.rows[0]!);
+      f.store.flush();
+    } finally { await host.stop(); }
+    const reopened = await openOfficialUsageHost(opts);
+    try {
+      const expected = f.store.queryRequests({ session: 'same-request' });
+      expect(expected).toHaveLength(1);
+      await vi.waitFor(async () => expect(await reopened.reader.sessionRequests('same-request')).toEqual(expected), 10_000);
+      expect(reopened.status().intake).toMatchObject({ pending: 0, lost: 0, dead: {} });
+    } finally { await reopened.stop(); }
+  }, 30_000);
+
   it('由别处记账的会话整个跳过，同引擎的自动化照常入账；Pi 模型名去掉供应商前缀', async () => {
     const f = setup(['claude', 'pi'], { skip: s => s.type === 'claude' && s.kind === 'chat' });
     for (const [id, type, kind] of [['main', 'claude', 'chat'], ['auto', 'claude', 'automation'], ['pi', 'pi', 'chat']] as const) {

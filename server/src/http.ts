@@ -34,7 +34,8 @@ import { forwardToKiro, kiroUpstreamPath, KIRO_TAILNET_PREFIX } from './kiro/for
 import { GATEWAY_PREFIX as CODEBUDDY_GATEWAY_PREFIX, type CodeBuddyGateway } from './codebuddy/gateway.js';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { newGatewayKey, type GatewayKeyStore } from './codebuddy/keys.js';
-import { buildAccountUsageSegments, type LedgerService } from './ledger/service.js';
+import { buildAccountUsageSegments } from './ledger/service.js';
+import type { UsageBooks } from './usageBooks.js';
 import { browseDir, statFolder, statPicked } from './browse.js';
 import { isEngineId } from './engine/sessionEngines.js';
 import { isCompactTarget } from './stops.js';
@@ -216,9 +217,9 @@ export interface HttpDeps {
   /** 价格表（GET /api/pricing、子代理花费用） */
   pricing: { table(): PriceTable };
   /** undefined 表示关闭，null 表示已启用但初始化失败。 */
-  usageV2?: import('./usageService/host.js').UsageHost | null;
+  usageV2?: UsageBooks['api'];
   /** 订阅用量账本；不传则 /api/ledger/windows 返回空列表且 enabled: false */
-  ledger?: Pick<LedgerService, 'list' | 'detail'> & Partial<Pick<LedgerService, 'sessionRequests' | 'summary'>>;
+  ledger?: UsageBooks['reader'];
   /** 在文件管理器里打开文件夹用的 spawn（测试可替换，默认 explorer.exe / open / xdg-open） */
   spawner?: Spawner;
   /** 「用默认应用打开」前查扩展名有没有默认程序（测试可替换，默认读注册表） */
@@ -411,6 +412,12 @@ async function readRaw(req: IncomingMessage, limit: number, tooBig = '图片超�
     chunks.push(b);
   }
   return Buffer.concat(chunks);
+}
+
+/** 账本读不出时报 503。回空列表会被当成没有用量。 */
+async function ledgerRead<T>(read: Promise<T> | undefined): Promise<T | undefined> {
+  try { return await read; }
+  catch { throw new HttpError(503, '用量账本暂不可用'); }
 }
 
 function needCwd(v: unknown): string {
@@ -3851,7 +3858,7 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage\/by-account$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
-      const requests = deps.ledger?.sessionRequests?.(id) ?? [];
+      const requests = await ledgerRead(deps.ledger?.sessionRequests(id)) ?? [];
       const switches = deps.manager.accountSwitchLog(id);
       const segments = buildAccountUsageSegments(requests, switches, deps.pricing.table());
       return sendJson(res, 200, { segments });
@@ -4150,7 +4157,7 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if ((method === 'GET' && p === '/api/usage-v2/status') ||
-        (method === 'POST' && /^\/api\/usage-v2\/(query|detail|export)$/.test(p))) {
+        (method === 'POST' && /^\/api\/usage-v2\/(query|detail|export|adopt)$/.test(p))) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '仅允许界面会话访问用量');
       }
@@ -4158,19 +4165,25 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'GET') {
         return sendJson(res, 200, host === undefined ? { enabled: false } : host?.status() ?? {
           enabled: true, machine: 'local', failure: '初始化失败',
-          mirror: { accepted: 0, dropped: 0, failed: 0, pending: 0 }, copy: { copied: 0, failed: 0, lastAt: null },
+          official: false, copy: { copied: 0, failed: 0, lastAt: null },
         });
       }
-      if (host === undefined) throw new HttpError(404, '用量镜像未开启');
-      if (!host) throw new HttpError(503, '用量镜像暂不可用');
+      if (host === undefined) throw new HttpError(404, '新用量未开启');
+      if (!host) throw new HttpError(503, '新用量暂不可用');
       const body = await readJson(req);
+      if (p === '/api/usage-v2/adopt') {
+        const missing = body.missing ?? 0;
+        if (missing !== 0) throw new HttpError(400, '切换前必须补齐所有旧账');
+        if (!host.adopt()) throw new HttpError(409, '已经切换、正在切换或旧账本不可用');
+        return sendJson(res, 202, host.status());
+      }
       const controller = new AbortController();
       const abort = () => controller.abort();
       res.once('close', abort);
       try {
         const op = p.slice('/api/usage-v2/'.length);
         const result = await host.request(op, body.query, body.id, controller.signal);
-        if (result.code !== 200) throw new HttpError(result.code, result.code === 503 ? '用量镜像暂不可用' : '用量查询无效或无权访问');
+        if (result.code !== 200) throw new HttpError(result.code, result.code === 503 ? '新用量暂不可用' : '用量查询无效或无权访问');
         if (op === 'export') {
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Content-Disposition', 'attachment; filename="usage-v2.json"');
@@ -4189,7 +4202,7 @@ export function createHandler(deps: HttpDeps) {
         }
         range = rawRange;
       }
-      if (!deps.ledger?.summary) {
+      if (!deps.ledger) {
         return sendJson(res, 200, {
           enabled: false,
           range,
@@ -4205,7 +4218,7 @@ export function createHandler(deps: HttpDeps) {
           tree: [],
         });
       }
-      return sendJson(res, 200, deps.ledger.summary(range));
+      return sendJson(res, 200, await ledgerRead(deps.ledger.summary(range)));
     }
     if (method === 'GET' && p === '/api/ledger/windows') {
       if (!deps.ledger) return sendJson(res, 200, { windows: [], enabled: false });
@@ -4226,7 +4239,7 @@ export function createHandler(deps: HttpDeps) {
         kind = rawKind;
       }
       const account = q.get('account') || undefined;
-      return sendJson(res, 200, deps.ledger.list({ backend, account, kind }));
+      return sendJson(res, 200, await ledgerRead(deps.ledger.list({ backend, account, kind })));
     }
     if (method === 'GET' && (m = /^\/api\/ledger\/windows\/(.+)$/.exec(p))) {
       if (!deps.ledger) throw new HttpError(404, '未找到');
@@ -4236,7 +4249,7 @@ export function createHandler(deps: HttpDeps) {
       } catch {
         throw new HttpError(400, '窗口 id 不合法');
       }
-      const detail = deps.ledger.detail(id);
+      const detail = await ledgerRead(deps.ledger.detail(id));
       if (!detail) throw new HttpError(404, '未找到');
       return sendJson(res, 200, detail);
     }

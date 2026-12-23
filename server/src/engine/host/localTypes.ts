@@ -34,6 +34,8 @@ export interface LocalDualOptions {
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;
   routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };
+  /** 引擎事件的旁路，用来记账。不影响事件交付 */
+  onEvent?: RegistryOptions['onEvent'];
   models?(engine: LocalDualContext['engine'], accountId: string): Promise<EngineModel[]>;
 }
 export interface LocalDualRuntime {
