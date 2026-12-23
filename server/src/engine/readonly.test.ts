@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountEntry, ServerMsg } from '@cosyee/shared';
+import type { AccountEntry, ConfigureResult, ServerMsg } from '@cosyee/shared';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { SqliteSchedulerPersist } from '../scheduler/db.js';
@@ -20,7 +20,7 @@ import { engineRoute } from './consumers/routes.js';
 import { createScheduledAgent } from './host/automation.js';
 import { createDelegateBackend } from './host/delegateBackend.js';
 import { createHostTestRegistry } from './runtime/testing.js';
-import type { EngineRegistry } from './contract.js';
+import type { EngineRegistry, EngineSession } from './contract.js';
 
 const READ_ONLY_NOTE = '本次任务为只读：可以查看文件、搜索和运行只读命令；不要新建、修改、删除或移动文件，也不要运行会改动文件、仓库、系统设置或外部数据的命令。需要改动时，只在结果里写明建议，不要执行。';
 const WRITABLE_NOTE = '本次任务允许修改文件，之前的只读要求不再适用。';
@@ -747,6 +747,82 @@ describe('只读标记与宿主策略端到端验收', () => {
       expect(r3.status).toBe('ok');
       expect(writeRes?.isError).not.toBe(true);
       expect(f.calledTools).toContain('Write');
+    });
+  });
+
+  describe('8. 标记已写入、消息未发送就退出：还原 readOnly', () => {
+    /** 真实执行一次 configure，确认标记已写入记录，再插入退出条件。 */
+    async function afterConfigure(
+      registry: EngineRegistry & { store: { get(id: string): { resources?: { readOnly?: boolean } } | undefined } },
+      sid: string, then: (result: ConfigureResult) => ConfigureResult,
+    ) {
+      const proto = Object.getPrototypeOf(await registry.session(sid)) as EngineSession;
+      const original = proto.configure;
+      const seen: (boolean | undefined)[] = [];
+      const spy = vi.spyOn(proto, 'configure').mockImplementationOnce(async function (this: EngineSession, patch) {
+        const result = await original.call(this, patch);
+        seen.push(registry.store.get(sid)?.resources?.readOnly);
+        return then(result);
+      });
+      cleanups.push(async () => { spy.mockRestore(); });
+      return seen;
+    }
+    const modelRejected = (result: ConfigureResult): ConfigureResult => ({
+      ...result,
+      fields: { ...result.fields, model: { effective: 'now', error: { code: 'INVALID_ARGUMENT', message: '模型不可用', retryable: false } } },
+    });
+
+    async function scheduled() {
+      const f = await setupCodexFamily('codex');
+      const runAgent = createScheduledAgent({
+        engine: { registry: f.registry, toolkitCommand: 'cosyee-toolkit' },
+        supports: (b) => b === 'codex',
+        owns: (sessionId) => f.registry.store.get(sessionId)?.kind === 'automation',
+      });
+      let sid = '';
+      f.script([{ kind: 'text', text: 'w1' }, { kind: 'end' }]);
+      const first = await runAgent(
+        { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '首轮可写', session: 'reuse', readOnly: false },
+        { id: 'cfg-1', taskName: 'cfg-task', number: 1, signal: new AbortController().signal, onSession: (id) => { sid = id; } },
+      );
+      expect(first.status).toBe('ok');
+      const readOnlyRun = (signal: AbortSignal) => runAgent(
+        { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '只读', session: 'reuse', sessionId: sid, readOnly: true },
+        { id: 'cfg-2', taskName: 'cfg-task', number: 2, signal, onSession: () => {} },
+      );
+      return { f, sid, readOnlyRun };
+    }
+
+    it('定时任务：配置完成后取消', async () => {
+      const { f, sid, readOnlyRun } = await scheduled();
+      const ac = new AbortController();
+      const seen = await afterConfigure(f.registry, sid, (result) => { ac.abort(); return result; });
+      await expect(readOnlyRun(ac.signal)).rejects.toThrow();
+      expect(seen).toEqual([true]);
+      expect(f.requests).toHaveLength(1);
+      expect(f.registry.store.get(sid)?.resources?.readOnly).not.toBe(true);
+    });
+
+    it('定时任务：同一次配置里模型被拒', async () => {
+      const { f, sid, readOnlyRun } = await scheduled();
+      const seen = await afterConfigure(f.registry, sid, modelRejected);
+      expect((await readOnlyRun(new AbortController().signal)).status).toBe('fail');
+      expect(seen).toEqual([true]);
+      expect(f.requests).toHaveLength(1);
+      expect(f.registry.store.get(sid)?.resources?.readOnly).not.toBe(true);
+    });
+
+    it('委派：同一次配置里模型被拒', async () => {
+      const f = await setupCodexFamily('codex');
+      const backend = await createDelegateBackend(f.registry, 'codex');
+      f.script([{ kind: 'text', text: 'w1' }, { kind: 'end' }]);
+      const signal = new AbortController().signal;
+      const { sessionId } = await backend.run({ cwd: f.cwd, prompt: '先可写', readOnly: false, signal });
+      const seen = await afterConfigure(f.registry, sessionId, modelRejected);
+      await expect(backend.run({ cwd: f.cwd, prompt: '只读', sessionId, readOnly: true, signal })).rejects.toThrow();
+      expect(seen).toEqual([true]);
+      expect(f.requests).toHaveLength(1);
+      expect(f.registry.store.get(sessionId)?.resources?.readOnly).not.toBe(true);
     });
   });
 });

@@ -63,12 +63,13 @@ export async function executeAgent(
         ...(settings.effort && settings.effort !== info.effort ? { effort: settings.effort } : {}),
         ...(resources ? { resources } : {}),
       };
+      // 标记写入后仍可能因取消或其他字段报错而退出，先记下再配置，失败时才能还原。
+      readOnlyChanged = prevReadOnly !== nextReadOnly;
       if (Object.keys(patch).length) {
         await configure(session, patch);
         signal.throwIfAborted();
         binding.info = await session.info();
       }
-      readOnlyChanged = prevReadOnly !== nextReadOnly;
     } else {
       readOnlyChanged = nextReadOnly;
     }

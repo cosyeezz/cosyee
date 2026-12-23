@@ -261,11 +261,12 @@ export class DelegateService {
           ...(resources ? { resources } : {}),
           ...(run.systemPrompt !== undefined ? { systemPrompt: run.systemPrompt } : {}),
         };
+        // 先记下再配置，配置写入标记后报错也能还原。
+        readOnlyChanged = prevReadOnly !== nextReadOnly;
         if (Object.keys(patch).length) {
           await configure(existing.session, patch);
           existing.info = await existing.session.info();
         }
-        readOnlyChanged = prevReadOnly !== nextReadOnly;
       }
       for (;;) {
         run.signal?.throwIfAborted();

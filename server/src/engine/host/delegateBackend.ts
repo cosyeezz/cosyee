@@ -1453,11 +1453,12 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (o.systemPrompt !== undefined) patch.systemPrompt = o.systemPrompt;
         if (o.resume?.model) patch.model = o.resume.model;
         if (o.resume?.effort) patch.effort = o.resume.effort;
+        // 先记下再配置，配置写入标记后报错也能还原。
+        readOnlyChanged = prevReadOnly !== nextReadOnly;
         if (Object.keys(patch).length) {
           await configure(session, patch);
           info = await session.info();
         }
-        readOnlyChanged = prevReadOnly !== nextReadOnly;
       } else {
         const resources = this.resourcesFor(o, false);
         const binding = await openSession(this.registry, {
