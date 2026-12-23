@@ -61,7 +61,7 @@ describe('M8：关闭/排空关闭/换号保留未答复卡片，答复/撤回/�
     const itemsBeforeLoad = n.manager['mergedPromptItems'](SID);
     expect(itemsBeforeLoad).toHaveLength(1);
     expect(itemsBeforeLoad[0]!.kind).toBe(expectedKind);
-    expect(itemsBeforeLoad[0]!.stale).toBe(true);
+    expect('stale' in itemsBeforeLoad[0]! && itemsBeforeLoad[0]!.stale).toBe(true);
 
     // 加载会话后同一请求不能出现两张卡
     await (n.manager as any).startProbe(SID, n.cwd);

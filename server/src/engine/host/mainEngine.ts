@@ -860,10 +860,6 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     compactChoice: prompt => cards && !closing ? cards.compact(prompt) : Promise.reject(fault('SESSION_CLOSED', '会话不可用')),
     cancelIntent: id => cards?.cancelIntent(id) ?? false,
     reply(id: string, reply: PromptReply) {
-      if (!closing && promptStore && (legacy.some(p => p.id === id) || state.requests.some(r => r.requestId === id && r.stale))
-          && promptStore.read(sessionId).prompts.some(p => p.id === id)) {
-        return false;
-      }
       const old = legacy.find(p => p.id === id);
       if (old && !closing) {
         if (replying.has(id)) return false;

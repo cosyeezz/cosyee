@@ -2320,7 +2320,9 @@ export class Manager {
       const cwd = this.cwdOf.get(msg.sessionId) ?? this.runners.get(msg.sessionId)?.cwd;
       if (cwd) this.changed(cwd);
     }
-    const ok = this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
+    const persisted = this.promptStore?.read(msg.sessionId).prompts.find((p) => p.id === msg.id);
+    const isStalePersisted = !!persisted && !!planTarget && 'stale' in planTarget && planTarget.stale === true;
+    const ok = !isStalePersisted && this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
     if (ok) {
       if (msg.reply.kind === 'approve') {
         // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
@@ -2331,8 +2333,7 @@ export class Manager {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
       return;
     }
-    // 活跃进程无此请求：检查磁盘上重启残留的 stale prompt
-    const persisted = this.promptStore?.read(msg.sessionId).prompts.find((p) => p.id === msg.id);
+    // 活跃进程无此请求或命中磁盘重启残留的 stale prompt：统一走旧卡续跑
     const formatted = persisted ? formatStalePromptReply(persisted, msg.reply) : null;
     if (!persisted || !formatted) {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
