@@ -106,6 +106,7 @@
 | `delegate/codebuddyAcp.ts`、`delegate/dshAcp.ts`、`delegate/kirocliAcp.ts` | 各家 flavor、`parseCodeBuddyModels`、`setCodeBuddyQuotaSink`、`setKiroCliAuth`、`KIROCLI_AGENT_ID` | `accounts/{codebuddy,dsh,reset-probe}.ts`、`translate/acpRunner.ts`、`server.ts` |
 | `delegate/codexProtocol.ts`、`delegate/codexEvents.ts`、`delegate/pi{,Rpc,Events,Levels}.ts`、`delegate/migrate/`、`delegate/*Cli.ts` | 整个文件 | 新适配器、账号、组件管理 |
 | `engine/kit/{catalog,toolNames,transcript,delegateContext,mcpBridge}.ts` | 整个文件 | `engine/host/`、`engine/tools/hosted.ts`、`context.ts`、`http.ts` |
+| `claude/notices.ts`、`claude/promptStore.ts` | `PLAN_APPROVED_NOTE`、`sanitizeQuestions` | `engine/shared/planReply.ts`（Codex、Pi、Agy 等的计划与提问回复）、`engine/adapters/claude/session.ts` |
 | `ledger/store.ts` | `requestFromRow`、`snapshotFromRow`、`RETENTION_MS` | `usageService/{migration,reader}.ts`、`engine/host/usageLedgerIndex.ts` |
 | `ledger/{sink,compute,windows}.ts`、`ledger/service.ts` 的 `buildAccountUsageSegments` | 如左 | `usageService/`、`http.ts` |
 | `engine/codex/fake-app-server.mjs`、`engine/pi/fake-pi.mjs`、`engine/agy/fake.mjs`、`engine/pi/ext/cosyee-pi.mjs` | 整个文件，可迁到新测试夹具目录 | 新适配器、宿主和虚拟机测试 |
@@ -134,7 +135,7 @@
 | 2 | 旧翻译执行器 `translate/{claude,codex,pi,acp}Runner.ts` 是否在删除范围没有定。`evolve/triggerEval.ts` 还直接用 `createClaudeRunner` | 1、5 |
 | 3 | 账号服务和翻译直接使用旧 `CodexPool`、`AcpPool`，没有新实现可换 | 3、5 |
 | 4 | 通用委派后端没有 `prewarm`、`hold`、`forgetSession`（前两个只有旧 `claude/runner.ts` 调用，随它删除；`forgetSession` 由 `delegate/jobs.ts` 按可选方法调用）。`GenericDelegateBackend` 已支持全部 7 个委派引擎经 `EngineSession.processInfo` / `options.processInfo` 上报 `onPid` 并实现 `processFor`（含独占性判断，不含旧进程池的 `browserCaller`；核对 `main` 可知旧链路仅 `AcpPool`/`CodexPool` 进程池需 `processFor.browserCaller`，新引擎各适配器均无进程级 `newProcessCaller()`，保持由 `DelegateJobs` 统一管理任务级 caller 即可）。`engine/contract.ts`、`engine/runtime/session.ts` 与各适配器的 `processInfo()` 已在路5（`a7acf592`）补齐，只用假 CLI 验证，真实 CLI 未测 | 3 |
-| 5 | `LegacySessionPort` 还没有实现，绑定旧会话的定时任务在旧执行器删除后无法执行 | 1、2 |
+| 5 | `LegacySessionPort` 已由 `engine/host/legacySession.ts` 实现并在 `server.ts` 接线。真实旧会话加真实 CLI 没有实测，删旧执行器前要补 | 1、2 |
 | 6 | 旧主会话测试没有和新适配器测试逐条对应，尤其是 `runner.test.ts`、`engine/codex/codex.test.ts`、`engine/pi/pi.test.ts`、`engine/agy/agy.test.ts`。删之前要列清哪些行为没有新测试 | 2 |
 | 7 | 旧执行器承载的会话切到新引擎后的续接，只有合成数据测试，没有真实旧会话样本 | 2 |
 
