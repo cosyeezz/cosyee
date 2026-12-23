@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { SessionSummary } from '@cosyee/shared';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../flow/flowContext';
-import { writeSessionDraft } from './draft';
+import { readSessionDraft, writeSessionDraft } from './draft';
 import { readSegments } from './editorDom';
 import { chipifySessionRefs, createSessionChip } from './sessionChip';
 
@@ -82,6 +82,39 @@ afterEach(() => {
   root = host = null;
   localStorage.clear();
   window.getSelection()?.removeAllRanges();
+});
+
+describe('明确拒发后恢复原文', () => {
+  it('仅写回目标会话，保留新草稿，立即保存且不抢焦点', () => {
+    const { ref, ed, type, onSend } = mount({ sessionKey: A });
+    type('新草稿');
+    ed().blur();
+    act(() => {
+      expect(ref.current!.restoreRejectedText(UNKNOWN, '其他会话')).toBe(false);
+      expect(ref.current!.restoreRejectedText(A, '原文\n第二行')).toBe(true);
+    });
+    expect(document.activeElement).not.toBe(ed());
+    expect(readSessionDraft(A).text).toBe('新草稿\n原文\n第二行');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('输入法组合时暂缓，结束后可恢复至空编辑区', () => {
+    const { ref, ed } = mount({ sessionKey: A });
+    act(() => {
+      ed().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      expect(ref.current!.restoreRejectedText(A, '原文')).toBe(false);
+      ed().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      expect(ref.current!.restoreRejectedText(A, '原文')).toBe(true);
+    });
+    expect(readSessionDraft(A).text).toBe('原文');
+  });
+
+  it('不可编辑时返回未消费，不清除草稿', () => {
+    writeSessionDraft(A, { text: '原草稿', quotes: [] });
+    const { ref } = mount({ sessionKey: A, disabled: true });
+    expect(ref.current!.restoreRejectedText(A, '拒发')).toBe(false);
+    expect(readSessionDraft(A).text).toBe('原草稿');
+  });
 });
 
 describe('输入框会话芯片', () => {
