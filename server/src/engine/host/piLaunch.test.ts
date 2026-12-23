@@ -33,6 +33,27 @@ it('保留代理与用户目录，不带入服务端的密钥和内部变量', (
   for (const key of Object.keys(dropped)) expect(result).not.toHaveProperty(key);
 });
 
+const stale = { COSYEE_SESSION_ID: 'host', COSYEE_TASK_ID: 'dlg_host', COSYEE_BROWSER_CALLER: 'dlg_host' };
+it('主会话不带宿主继承来的任务号和浏览器标识', () => {
+  for (const [key, value] of Object.entries(stale)) vi.stubEnv(key, value);
+  const bare = piEnvironment(site, owner, command, args, { cwd, env });
+  expect(bare.COSYEE_SESSION_ID).toBe('sid');
+  expect(bare).not.toHaveProperty('COSYEE_TASK_ID');
+  expect(bare).not.toHaveProperty('COSYEE_BROWSER_CALLER');
+  const own = piEnvironment(site, owner, command, args, { cwd, env: { ...env, COSYEE_BROWSER_CALLER: 's1' } });
+  expect(own).toMatchObject({ COSYEE_SESSION_ID: 'sid', COSYEE_BROWSER_CALLER: 's1' });
+  expect(own).not.toHaveProperty('COSYEE_TASK_ID');
+});
+
+it('宿主带着旧身份时，委派仍用本次的父会话、任务号和浏览器标识，归属不符仍拒绝', () => {
+  for (const [key, value] of Object.entries(stale)) vi.stubEnv(key, value);
+  const identity = { COSYEE_TASK_ID: 'dlg_1', COSYEE_BROWSER_CALLER: 'dlg_1' };
+  const child = { ...env, ...identity, COSYEE_PI_PARENT_SESSION: 'parent' };
+  expect(piEnvironment(site, owner, command, args, { cwd, env: child }))
+    .toMatchObject({ ...identity, COSYEE_SESSION_ID: 'parent' });
+  expect(() => piEnvironment(site, owner, command, args, { cwd, env: { ...child, COSYEE_SESSION_ID: 'host' } })).toThrow('Pi 启动归属不符');
+});
+
 it.each([{ COSYEE_SESSION_ID: 'old' }, { PI_CODING_AGENT_DIR: cwd + '-other' },
   { CODEX_HOME: cwd }, { COSYEE_PI_PIPE: '' }])('rejects stale or ambiguous Pi identity %o', extra => {
   expect(() => piEnvironment(site, owner, command, args, { cwd, env: { ...env, ...extra } })).toThrow();

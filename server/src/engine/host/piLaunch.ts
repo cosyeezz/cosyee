@@ -1,6 +1,7 @@
 import { piModelProbe, type PiProbe } from '../adapters/pi/probe.js';
 import { isAbsolute } from 'node:path';
 import { piAccountEnv } from '../../accounts/pi-env.js';
+import { stripInheritedIdentity } from '../../delegate/backend.js';
 import { fault, type DriverSpawnOptions } from '../contract.js';
 export type PiLaunch = (accountId: string) => { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
 
@@ -21,7 +22,8 @@ export function piEnvironment(resolve: PiLaunch | undefined, owner: PiOwner | un
     throw fault('ACCOUNT_UNAVAILABLE', 'Pi 启动归属不符');
   }
   // 与旧引擎同一套环境：保留代理与用户目录，去掉各家密钥和内部变量。
-  const result = piAccountEnv(site.dir);
+  // 宿主自己可能就在某个委派里启动，先去掉继承来的会话号、任务号和浏览器标识，再写本次的值。
+  const result = stripInheritedIdentity(piAccountEnv(site.dir));
   for (const key of Object.keys(result)) if (/^(COSYEE_PI_|CODEX_HOME$)/i.test(key)) delete result[key];
   Object.assign(result, { COSYEE_SESSION_ID: env.COSYEE_PI_PARENT_SESSION ?? id, COSYEE_PI_PIPE: env.COSYEE_PI_PIPE });
   if (site.provider) result.COSYEE_PI_PROVIDER = site.provider;
