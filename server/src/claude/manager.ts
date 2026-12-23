@@ -2438,7 +2438,7 @@ export class Manager {
     const status = r ? r.status : 'idle';
     this.safeSend(client, { t: 'status', sessionId: id, status });
     // 模式快照：t:'mode' 只推一次，重连 / 刷新 / 重新打开时靠这条恢复输入框模式标签
-    const mode = this.configs?.get(id)?.permissionMode ?? r?.config?.permissionMode;
+    const mode = r && 'autoTurn' in r && r.autoTurn ? 'auto' : (this.configs?.get(id)?.permissionMode ?? r?.config?.permissionMode);
     if (mode) this.safeSend(client, { t: 'mode', sessionId: id, permissionMode: mode });
     const waiting = this.waitingOf.get(id) ?? r?.waitingDetail?.() ?? null;
     if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
@@ -5614,6 +5614,14 @@ export class Manager {
           // 会话列表 / 阶段会话摘要里的 config 同步刷新
           const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
           if (cwdOfSession) this.changed(cwdOfSession);
+        },
+        onTemporaryMode: (permissionMode) => {
+          const other = this.runners.get(id);
+          if (other && other !== runner) return;
+          // 只推界面，不写 configs：刷新后由下面的模式快照按 autoTurn 还原
+          capabilities?.refresh();
+          if (runner.engine === 'claude' && isV2(runner)) this.dual?.refreshToolPermissions(runner);
+          this.emit(id, { t: 'mode', sessionId: id, permissionMode });
         },
         onBackgroundTasks: (count) => {
           const wasRunning = this.dots.isRunning(id);
