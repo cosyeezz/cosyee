@@ -820,7 +820,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     caps: {
       ...claudeCaps,
       controlRequests: engine === 'claude'
-        ? ['get_context_usage', 'get_settings', 'rename_session', 'mcp_status']
+        ? ['get_context_usage', 'get_settings', 'rename_session', 'mcp_status', 'mcp_toggle']
         : ['get_context_usage', 'get_settings', 'rename_session'],
     },
     get status() { return status; }, get config() { return config; },
@@ -1046,6 +1046,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         const live = s instanceof Session ? s.live : undefined;
         if (live instanceof ClaudeSession) return await live.mcpStatus();
         return {};
+      }
+      if (subtype === 'mcp_toggle' && engine === 'claude') {
+        if (typeof extra.serverName !== 'string' || !extra.serverName || typeof extra.enabled !== 'boolean') {
+          throw fault('INVALID_ARGUMENT', 'MCP 开关参数不合法');
+        }
+        const live = s instanceof Session ? (s.live ?? await s.start()) : undefined;
+        if (!(live instanceof ClaudeSession)) throw fault('UNSUPPORTED', '未提供此控制能力');
+        return await live.toggleMcp(extra.serverName, extra.enabled);
       }
       if (subtype === 'get_settings') {
         if (engine === 'claude') {

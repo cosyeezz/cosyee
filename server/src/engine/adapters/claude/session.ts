@@ -171,6 +171,11 @@ export class ClaudeSession implements DriverSession {
     return await this.cli.request('mcp_status');
   }
 
+  async toggleMcp(serverName: string, enabled: boolean): Promise<Json> {
+    if (this.exited) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
+    return await this.cli.request('mcp_toggle', { serverName, enabled });
+  }
+
   async rawSettings(): Promise<Json | null> {
     if (this.exited) return null;
     return await this.cli.request('get_settings');

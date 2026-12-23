@@ -121,6 +121,10 @@ process.stdin.on('data', d => {
         }
         ok();
       } else if (r.subtype === 'mcp_toggle') {
+        if (r.serverName === 'fail-mcp') {
+          send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'error', error: 'mcp toggle rejected' } });
+          continue;
+        }
         const s = readMcp(); s[r.serverName] = r.enabled; saveMcp(s);
         trace({ mcpToggle: { server: r.serverName, enabled: r.enabled } });
         ok();
