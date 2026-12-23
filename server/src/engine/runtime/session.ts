@@ -2320,6 +2320,9 @@ export class Session implements EngineSession {
     }
     return done;
   }
+  /** 每次读取当前驱动租约，不能把曾经独占的 PID 当作现在仍然独占。 */
+  processInfo() { return this.live?.processInfo?.() ?? null; }
+
   /** 当前回合能否插话。有暂扣消息时插话会排到它们后面，等于不能 */
   get steerable() {
     return !!this.current.turn && !!this.live?.steer && this.engine.has('steer') && !this.hasBlocked;
