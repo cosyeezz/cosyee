@@ -41,6 +41,7 @@ const readSettings = () => {
     return JSON.parse(s.trim().startsWith('{') ? s : fs.readFileSync(s, 'utf8'));
   } catch {}
 };
+let model = arg('--model') || 'sonnet', effort = arg('--effort') || 'low', ultra = !!readSettings()?.ultracode;
 if (id) {
   const settings = readSettings(), deny = settings?.permissions?.deny;
   trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: Array.isArray(deny) ? deny : [], ultracode: settings && (settings.ultracode ?? false), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
@@ -100,7 +101,21 @@ process.stdin.on('data', d => {
     } else if (m.type === 'control_request') {
       const r = m.request;
       const ok = (response = {}) => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'success', response } });
-      if (r.subtype === 'initialize') ok({ models: [{ value: 'sonnet', displayName: 'Sonnet', supportedEffortLevels: ['low', 'high'] }] });
+      const fail = () => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'error', error: '模拟控制失败' } });
+      if (r.subtype === 'initialize') ok({ models: ['sonnet', ...(ultraTest ? ['haiku'] : [])].map(value => ({ value, displayName: value === 'sonnet' ? 'Sonnet' : 'Haiku', supportedEffortLevels: ['low', 'high'] })) });
+      else if (ultraTest && r.subtype === 'set_model') { model = r.model; trace({ setModel: model }); ok(); }
+      else if (ultraTest && r.subtype === 'apply_flag_settings') {
+        trace({ flags: r.settings });
+        if ('ultracode' in r.settings && ultraTest === 'reject') { fail(); continue; }
+        if ('effortLevel' in r.settings) effort = r.settings.effortLevel;
+        if ('ultracode' in r.settings && ultraTest !== 'ignore') ultra = r.settings.ultracode;
+        ok();
+      } else if (ultraTest && r.subtype === 'get_settings') {
+        const available = model !== 'haiku';
+        trace({ readFlags: true });
+        if (ultraTest === 'unreadable' && ultra) fail();
+        else ok({ applied: { model, effort, ultracode: available && ultra, ultracodeAvailable: available } });
+      }
       else if (r.subtype === 'set_permission_mode') { trace({ setMode: r.mode }); ok(); }
       else if (r.subtype === 'get_settings') ok({ applied: { model: 'sonnet', effort: 'low' } });
       else if (r.subtype === 'interrupt') { trace({ interrupt: id }); ok(); if (held) setImmediate(() => done({ stop_reason: 'aborted' })); }
@@ -167,7 +182,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 });
 `;
 
-export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
+export interface Trace { flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
   account?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
   appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean }
 export interface Host {
@@ -186,13 +201,13 @@ export interface Host {
   raw(): Trace[];
 }
 
-export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
+export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 'normal' | 'reject' | 'ignore' | 'unreadable') {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-crash-')));
   const cwd = path.join(root, 'work');
   const trace = path.join(root, 'trace.jsonl');
   fs.mkdirSync(cwd);
   const js = path.join(root, 'cli.cjs');
-  fs.writeFileSync(js, source);
+  fs.writeFileSync(js, `const ultraTest = ${JSON.stringify(ultraTest)};\n` + source);
   const win = process.platform === 'win32';
   const bin = path.join(root, win ? 'claude.cmd' : 'claude');
   fs.writeFileSync(bin, win ? `@"${process.execPath}" "%~dp0cli.cjs" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`, { mode: 0o755 });
