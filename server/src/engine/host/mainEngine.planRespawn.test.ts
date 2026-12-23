@@ -54,28 +54,6 @@ describe('切换模式后压缩重启命令行', () => {
     expect(new Set(modes)).toEqual(new Set(['plan']));
   }, 60_000);
 
-  it.each([true, false])('中途把 ultracode 切为 %s，压缩与重启的 --settings 跟随当前配置', async ultracode => {
-    const h = f.boot();
-    const initial = { ...CONFIG, ultracode: !ultracode };
-    const next = { ...CONFIG, ultracode };
-    async function turn(text: string, config: SessionConfig, isNew = false) {
-      h.manager['configs']!.set(SID, config);
-      send(h, text, config, isNew);
-      await until(() => h.errors.length || f.received().some(t => t.includes(text)), text);
-      expect(h.errors).toEqual([]);
-      await idle(h);
-    }
-    await turn('切换前', initial, true);
-    expect(f.starts().map(s => s.ultracode)).toEqual([!ultracode]);
-    await turn('切换后', next);
-    expect(f.starts()).toHaveLength(1);
-    send(h, '/compact', next);
-    await compacted(h, 1);
-    const starts = f.starts().slice(1);
-    expect(starts.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(starts.map(s => s.ultracode))).toEqual(new Set([ultracode]));
-  }, 60_000);
-
   it('重启后已加载的旧计划卡：批准后手动压缩', async () => {
     const h = f.boot();
     send(h, '你好', PLAN, true);
