@@ -1150,12 +1150,12 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false, r
   }
 }
 
-async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, root?: string): Promise<void> {
+async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, accountsRoot?: string): Promise<void> {
   const [catalog, ids] = await Promise.all([
     fetchPiModelsCatalog(acc.baseUrl, acc.apiKey).catch(() => []),
     sync ? upstreamIds(acc) : undefined,
   ]);
-  plainPiAccountDir(dir, root);
+  plainPiAccountDir(dir, accountsRoot);
   const freshView = requireCurrent(dir, acc, token);
   if (ids) {
     if (customRange(dir, acc) !== 'auto') throw new PiModelManagementError('模型范围已变化，请重试');
