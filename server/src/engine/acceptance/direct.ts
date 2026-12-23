@@ -10,10 +10,13 @@ import { startServer, type RunningServer } from '../../server.js';
 import type { Json } from '../../transcript.js';
 import { install, type Engine } from './cli.js';
 
-const reachable = (file: string) => new Promise<boolean>(resolve => {
+const reachable = (file: string) => new Promise<boolean>((resolve, reject) => {
   const socket = net.connect(file);
   socket.once('connect', () => { socket.destroy(); resolve(true); });
-  socket.once('error', () => resolve(false));
+  socket.once('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') resolve(false);
+    else reject(err);
+  });
 });
 
 export function acceptance(parent: Engine, child: Engine) {

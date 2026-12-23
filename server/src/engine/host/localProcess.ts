@@ -148,6 +148,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     }
     let done = false;
     let killing: Promise<unknown> | undefined;
+    let stopping: Promise<void> | undefined;
     const exited: DriverProcess['exited'] = new Promise(resolve => {
       child.once('exit', (code, signal) => {
         done = true;
@@ -159,7 +160,7 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     });
     function terminate() {
       if (done) return;
-      if (process.platform === 'win32') killing = killTree(pid!);
+      if (process.platform === 'win32') killing ??= killTree(pid!);
       else try { process.kill(-pid!, 'SIGKILL'); } catch { /* only exit confirms termination */ }
     }
     options.signal?.addEventListener('abort', terminate, { once: true });
@@ -170,11 +171,22 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     else if (worker) recordChild(pid, 'claude-delegate', 'claude -p');
     else recordChild(pid, launch ? 'claude-main' : 'codex', launch ? 'claude -p' : 'codex app-server');
     if (options.signal?.aborted) terminate();
-    return { child, pid, exited, async stop() {
-      terminate();
-      await exited;
-      // 经 .cmd 启动时外壳先退出，真正的 CLI 要等 taskkill 处理完整棵树。它卡住时不拖住关闭。
-      if (killing) await Promise.race([killing, sleep(KILL_WAIT_MS, undefined, { ref: false })]);
+    return { child, pid, exited, stop() {
+      return stopping ??= (async () => {
+        terminate();
+        await exited;
+        // 经 .cmd 启动时外壳先退出，真正的 CLI 要等 taskkill 处理完整棵树。它卡住时不拖住关闭。
+        if (killing) {
+          const timedOut = await Promise.race([
+            killing.then(() => false),
+            sleep(KILL_WAIT_MS, true, { ref: false }),
+          ]);
+          if (timedOut) {
+            const session = launch?.sessionId ? `，会话 ${launch.sessionId}` : '';
+            console.warn(`[localProcess] 等待进程树终止超过 ${KILL_WAIT_MS / 1000} 秒（pid=${pid}${session}），已放弃继续等待`);
+          }
+        }
+      })();
     } };
   };
 }
