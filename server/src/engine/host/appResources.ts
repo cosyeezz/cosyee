@@ -58,8 +58,8 @@ export function definitions(c: AppToolContext, r: ResourceRequest, recall = fals
     ...(c.intent ? [CONFIRM_INTENT_TOOL] : []),
     ...(init.vaultDeps ? vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false }).map(t => t.def) : []),
   ];
-  // Codex 的问答和计划由驱动拦截，不能再由宿主生成第二张卡。
-  const kit = c.engine === 'codex' ? defaultCosyeeTools(r).filter(t =>
+  // 非 Claude 驱动拦截卡片；按引擎目录排除原生工具（例如 Agy 自带提问）。
+  const kit = c.engine !== 'claude' ? defaultCosyeeTools(r).filter(t =>
     ['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'].includes(t.name)) : [];
   return [...kit, ...defs.map(d => ({ name: d.name, description: d.description, inputSchema: d.inputSchema,
     category: toolCategory(d.name) }))];

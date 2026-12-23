@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DecisionStore } from '../../claude/decisionStore.js';
-import type { DelegateCtx } from '../../delegate/jobs.js';
+import { createAppTools } from '../host/appTools.js';
 import { createClaudeDriver } from '../adapters/claude/driver.js';
 import { FakeClaude } from '../adapters/claude/fake.js';
 import { Bridge } from '../adapters/codex/common/resources.js';
@@ -11,8 +11,6 @@ import type {
   CosyeeToolSpec, DriverContext, DriverEvent, DriverMessage, DriverStart, HostServices,
 } from '../contract.js';
 import { createDecisionHost } from '../host/decisions.js';
-import { createHostToolHandlers, type ConfirmIntentOutcome } from '../host/toolHandlers.js';
-import { createToolRouter } from '../host/tools.js';
 import { createCosyeeMcp } from './mcp.js';
 
 const emptyResources: DriverStart['resources'] = {
@@ -104,18 +102,19 @@ describe('非 Claude MCP 转发层不透传伪造的 subagent 标记', () => {
 
 describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工具', () => {
   it('子代理发起的 confirm_intent、record_decision、request_compaction 被宿主处理器拒绝', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'engine-subagent-claude-'));
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosyee-subagent-claude-'));
     const store = new DecisionStore(path.join(root, 'decisions'));
     const decisions = createDecisionHost({ store });
-    const intent = vi.fn(async (): Promise<ConfirmIntentOutcome> => ({ outcome: 'confirmed' }));
-    const callTool = createToolRouter({
-      ...createHostToolHandlers({
-        jobsFor: () => undefined,
-        ctxFor: () => ({}) as DelegateCtx,
-        confirmIntentFor: () => ({ intent }),
-      }),
-      ...decisions.handlers,
-    });
+    const intent = vi.fn(async () => ({ outcome: 'confirmed' as const }));
+    const sessionId = crypto.randomUUID();
+    const activity = vi.fn();
+    const { callTool, register, resources } = createAppTools({ activity });
+    const compact = vi.fn();
+    const release = register({ engine: 'claude', accountId: 'one', onNativeId: vi.fn(), intent, requestCompaction: compact,
+      init: { cwd: root, sessionId, isNew: true, account: { id: 'one', dir: root }, decisions,
+        config: { model: 'fake', effort: 'medium', permissionMode: 'plan' },
+        hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn(), onDecisions: vi.fn() } } });
+    const resolved = await resources.resolve({ type: 'claude', accountId: 'one', cwd: root, sessionId, kind: 'chat', ephemeral: false, unattended: false });
     const cli = new FakeClaude(root);
     const ctx: DriverContext = {
       machine: 'local', platform: process.platform, workDir: root,
@@ -124,16 +123,9 @@ describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工
     };
     const driver = createClaudeDriver(ctx);
     const spec: DriverStart = {
-      cwd: root, sessionId: crypto.randomUUID(), kind: 'chat', ephemeral: false, unattended: false,
+      cwd: root, sessionId, kind: 'chat', ephemeral: false, unattended: false,
       account: { accountId: 'one', home: root, env: {} }, systemPrompt: '规则',
-      resources: {
-        ...emptyResources,
-        cosyeeTools: [
-          { name: 'confirm_intent', category: 'other', description: '确认意图', inputSchema: { type: 'object' } },
-          { name: 'record_decision', category: 'other', description: '记录决策', inputSchema: { type: 'object' } },
-          { name: 'request_compaction', category: 'other', description: '申请压缩', inputSchema: { type: 'object' } },
-        ],
-      },
+      resources: resolved.resources,
     };
     const events: DriverEvent[] = [];
     try {
@@ -165,31 +157,24 @@ describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工
       mcp('r-compact', 'request_compaction', 'sub-compact', { focus: '继续' });
       await cli.wait('r-compact').entered;
 
-      type Reply = { mcp_response?: { result?: { isError?: boolean; content?: { text?: string }[] } } };
-      const reply = (id: string) => proc.stdin.find(frame => frame.type === 'control_response'
-        && frame.response?.request_id === id)?.response.response as Reply | undefined;
-      expect(reply('r-confirm')?.mcp_response?.result).toEqual({
-        content: [{ type: 'text', text: 'confirm_intent 只能在主会话调用，不能在子代理中调用。' }],
-        isError: true,
-      });
-      expect(reply('r-decision')?.mcp_response?.result).toEqual({
-        content: [{ type: 'text', text: 'record_decision 只能在主会话调用，不能在子代理中调用。' }],
-        isError: true,
-      });
-      expect(reply('r-compact')?.mcp_response?.result).toEqual({
-        content: [{
-          type: 'text',
-          text: 'request_compaction can only be called from the main conversation, not from a subagent.',
-        }],
-        isError: true,
-      });
+      // 生产 SDK 门禁先于工具处理器拒绝子代理；外部只返回脱敏的 MCP 错误。
+      for (const key of ['confirm', 'decision', 'compact']) {
+        const id = `r-${key}`;
+        const reply = proc.stdin.find(frame => frame.type === 'control_response' && frame.response?.request_id === id);
+        expect(reply).toMatchObject({ response: { response: { mcp_response: { id, error: { code: -32603, message: '宿主工具调用失败' } } } } });
+      }
+      expect(activity.mock.calls.map(([, event]) => event)).toMatchObject(
+        ['sub-confirm', 'sub-decision', 'sub-compact'].map(callId => ({ callId, phase: 'denied', started: false })));
+
       expect(intent).not.toHaveBeenCalled();
+      expect(compact).not.toHaveBeenCalled();
       expect(store.list(spec.sessionId)).toEqual([]);
       expect(decisions.takeCompactRequest(spec.sessionId)).toBeNull();
       cli.wait('hold').release();
       await vi.waitFor(() => expect(events.some(event => event.kind === 'turn.end')).toBe(true), { interval: 5 });
       await session.close();
     } finally {
+      release();
       await driver.dispose();
       await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
