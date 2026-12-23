@@ -93,15 +93,39 @@ export function idleDeclarations(scope: Binding, vaultEnabled: boolean) {
     return def ? [def] : [];
   });
 }
+interface BuiltinCacheEntry {
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  size: bigint;
+  ino: bigint;
+  value: { name: string; root: string; version: string; description: string; body: string };
+}
+const builtinCache = new Map<string, BuiltinCacheEntry>();
+const BUILTIN_CACHE_MAX = 256;
+
 function builtin(dir: string, name: string) {
   const file = path.join(dir, 'SKILL.md');
-  const stat = fs.statSync(file);
-  requireSafe(stat.isFile() && stat.size <= 2 * 1024 * 1024);
+  const stat = fs.statSync(file, { bigint: true });
+  requireSafe(stat.isFile() && stat.size <= 2n * 1024n * 1024n);
+  const key = `${file}\0${name}`;
+  const cached = builtinCache.get(key);
+  if (
+    cached &&
+    cached.mtimeNs === stat.mtimeNs &&
+    cached.ctimeNs === stat.ctimeNs &&
+    cached.size === stat.size &&
+    cached.ino === stat.ino
+  ) {
+    return cached.value;
+  }
   const raw = fs.readFileSync(file, 'utf8');
   const {head, body} = splitFrontmatter(raw);
   const root = dir.replaceAll('\\', '/');
-  return {name, root, version: digest(raw), description: frontmatterDescription(head) ?? '',
+  const value = {name, root, version: digest(raw), description: frontmatterDescription(head) ?? '',
     body: body.replace(/\$\{(?:CLAUDE_)?SKILL_DIR\}/g, () => root)};
+  if (builtinCache.size >= BUILTIN_CACHE_MAX) builtinCache.clear();
+  builtinCache.set(key, {mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino, value});
+  return value;
 }
 function skill(scope: Binding, row: SharedSkill | {name: string; version: string; description: string; dir: string},
                override?: SkillMode): Definition {

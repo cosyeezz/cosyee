@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { SkillLibrary, loadShared, skillDocument, type SkillEnvironment } from './skills.js';
+import { skills as catalogSkills } from './catalog.js';
 
 function fixture(){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'cosyee-abilities-'));
@@ -139,4 +140,34 @@ it('does not promote a configured project source when the execution home is also
   ]});
   expect(service.scan().filter(row=>row.agent==='Custom')).toEqual([]);
   expect(loadShared(env)).toEqual([]);
+});
+
+it('caches unchanged builtin SKILL.md reads by file stat and invalidates immediately on edit',()=>{
+  const {env,dir}=fixture();
+  const plugin=dir('plugin');
+  const skillDir=dir('plugin','skills','demo');
+  const skillFile=path.join(skillDir,'SKILL.md');
+  fs.writeFileSync(skillFile,'---\nname: demo\ndescription: 第一版说明\n---\nbody v1 \x24{SKILL_DIR}');
+  const scope={session:'s1',engine:'claude' as const,project:env.project,environment:env.environment,account:'default',generation:1};
+  const readSpy=vi.spyOn(fs,'readFileSync');
+  try{
+    const first=catalogSkills(scope,env,plugin,{});
+    const afterFirst=readSpy.mock.calls.filter(c=>String(c[0])===skillFile).length;
+    expect(afterFirst).toBe(1);
+    const second=catalogSkills(scope,env,plugin,{});
+    const afterSecond=readSpy.mock.calls.filter(c=>String(c[0])===skillFile).length;
+    expect(afterSecond).toBe(1);
+    expect(second[0].version).toBe(first[0].version);
+    expect(second[0].description).toBe('第一版说明');
+
+    fs.writeFileSync(skillFile,'---\nname: demo\ndescription: 第二版说明（已改写）\n---\nbody v2 \x24{SKILL_DIR}');
+    const third=catalogSkills(scope,env,plugin,{});
+    const afterThird=readSpy.mock.calls.filter(c=>String(c[0])===skillFile).length;
+    expect(afterThird).toBe(2);
+    expect(third[0].version).not.toBe(first[0].version);
+    expect(third[0].description).toBe('第二版说明（已改写）');
+    expect(third[0].document?.().body).toContain('body v2');
+  }finally{
+    readSpy.mockRestore();
+  }
 });

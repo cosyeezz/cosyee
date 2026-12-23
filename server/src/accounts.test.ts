@@ -2959,4 +2959,31 @@ describe('Accounts', () => {
     expect(accounts.list().list.map((x) => x.id)).toEqual([DEFAULT_ID]);
     expect(accounts.activeId()).toBe(DEFAULT_ID);
   });
+
+  it('isDefaultVisible 按文件状态缓存默认账号的重复读取，凭据变化后立即失效', () => {
+    const { accounts } = makeAccounts();
+    const cjFile = path.join(base, '.claude.json');
+    const credsFile = path.join(base, '.credentials.json');
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      loginFiles(base, 'u-cache-1', 'Alice');
+      expect(accounts.isDefaultVisible()).toBe(true);
+      const readsAfterFirst = readSpy.mock.calls.filter((c) => String(c[0]) === cjFile || String(c[0]) === credsFile).length;
+      expect(readsAfterFirst).toBe(2);
+
+      expect(accounts.isDefaultVisible()).toBe(true);
+      const readsAfterSecond = readSpy.mock.calls.filter((c) => String(c[0]) === cjFile || String(c[0]) === credsFile).length;
+      expect(readsAfterSecond).toBe(2);
+
+      fs.rmSync(credsFile);
+      expect(accounts.isDefaultVisible()).toBe(false);
+      const readsAfterRemove = readSpy.mock.calls.filter((c) => String(c[0]) === cjFile || String(c[0]) === credsFile).length;
+      expect(readsAfterRemove).toBeGreaterThan(2);
+
+      loginFiles(base, 'u-cache-2', 'Bob Updated');
+      expect(accounts.isDefaultVisible()).toBe(true);
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
 });

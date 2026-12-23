@@ -452,10 +452,45 @@ function differentLocalIdentity(hidden: string, info: LocalInfo): boolean {
   return false;
 }
 
+interface LocalInfoCacheEntry {
+  stamp: string;
+  value: LocalInfo;
+}
+const localInfoCache = new Map<string, LocalInfoCacheEntry>();
+const LOCAL_INFO_CACHE_MAX = 64;
+
+function fileStatStamp(file: string): string {
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    return `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}`;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'ENOENT' : `ERR:${code ?? 'unknown'}`;
+  }
+}
+
 /** 某个配置目录（null = 默认账号）的本地登录信息：只读文件，不起进程。API / Kiro 账号有配置就算已登录 */
 export function localInfo(dir: string | null): LocalInfo {
   const api = readApiConfig(dir);
   return api ? buildLocalInfo(api, null, null) : subscriptionInfo(dir);
+}
+
+/** 按文件 stat（mtimeNs/ctimeNs/size/ino）复用的本地登录信息，供高频只读可见性检查使用；文件变化立即失效 */
+function cachedLocalInfo(dir: string | null): LocalInfo {
+  const baseDir = dir ?? baseClaudeHome();
+  const apiFile = path.join(baseDir, API_FILE);
+  const cjFile = claudeJsonPath(dir);
+  const credsFile = path.join(baseDir, '.credentials.json');
+  const key = `${baseDir}\0${cjFile}`;
+  const stamp = `${fileStatStamp(apiFile)}|${fileStatStamp(cjFile)}|${fileStatStamp(credsFile)}`;
+  const cached = localInfoCache.get(key);
+  if (cached && cached.stamp === stamp) return { ...cached.value };
+  const value = localInfo(dir);
+  if (!stamp.includes('ERR:')) {
+    if (localInfoCache.size >= LOCAL_INFO_CACHE_MAX) localInfoCache.clear();
+    localInfoCache.set(key, { stamp, value });
+  }
+  return { ...value };
 }
 
 function subscriptionInfo(dir: string | null): LocalInfo {
@@ -679,13 +714,13 @@ export class Accounts {
   }
 
   /** 本机默认账号是否被用户显式隐藏（当前本机身份与 hiddenLocalAccounts 一致） */
-  private isDefaultHidden(info: LocalInfo = localInfo(null)): boolean {
+  private isDefaultHidden(info: LocalInfo = cachedLocalInfo(null)): boolean {
     const hidden = this.record(DEFAULT_ID)?.hiddenIdentity;
     return !!hidden && !differentLocalIdentity(hidden, info);
   }
 
   /** 本机默认账号是否应在列表与解析中可见：必须本机已登录且未被用户移除（换了另一个本机登录身份时自动失效） */
-  isDefaultVisible(info: LocalInfo = localInfo(null)): boolean {
+  isDefaultVisible(info: LocalInfo = cachedLocalInfo(null)): boolean {
     if (!info.loggedIn) return false;
     return !this.isDefaultHidden(info);
   }
