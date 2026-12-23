@@ -12,6 +12,7 @@ import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { claudeCaps, type MainEngine } from '../types.js';
+import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMonitor.js';
 import { CodexProjection } from './projection.js';
 
 type Json = Record<string, unknown>;
@@ -48,6 +49,8 @@ export interface V2MainOptions {
   compactAllowed?(): boolean;
   /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
   onTemporaryMode?(permissionMode: PermissionMode): void;
+  /** 可选覆盖 evolve 运行监控（缺省使用 init.evolve?.monitor） */
+  monitor?: MainEvolveMonitor;
 }
 export interface V2MainEngine extends MainEngine {
   promptPermissionMode?: string;
@@ -98,6 +101,12 @@ function queueItem(item: EngineQueueItem): QueueItem {
 export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   const { init, engine, accountId } = options;
   const { hooks, sessionId, cwd, promptStore } = init;
+  const evolveMonitor = createSessionEvolveMonitor({
+    monitor: options.monitor ?? init.evolve?.monitor,
+    sessionId,
+    backend: engine,
+    now: init.now,
+  });
   const abort = new AbortController();
   const closed = signal();
   let consumed = -1;
@@ -398,7 +407,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         hooks.onQueue?.(queue());
         if (event.data.truncated) report('回放', fault('CONFLICT', '回合过长，请刷新历史'));
         break;
-      case 'message': frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') { stopAtBoundary(); suspendAtBoundary(event.data); } return;
+      case 'message': evolveMonitor.onEvent(event); frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') { stopAtBoundary(); suspendAtBoundary(event.data); } return;
       case 'usage':
         if (engine !== 'claude') {
           try { options.onMainUsage?.(event.data, state.settings.effort ?? undefined); }
@@ -411,6 +420,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         swallowed = compaction.active ? swallowed : undefined;
         break;
       case 'turn.end': {
+        evolveMonitor.onEvent(event);
         const events = turn;
         turn = [];
         const { outcome, compacted } = event.data;
@@ -432,6 +442,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       case 'background': case 'context': case 'compaction': break;
       case 'notice': change(status, event.data.message); return;
       case 'closed':
+        evolveMonitor.onEvent(event);
         if (event.data.error && !prior.error) stop(event.data.error);
         // configure 可能内部关闭并重开驱动。用命令尾部的最新状态区分换代和终止。
         if (!closing) void chain.then(() => {
@@ -577,6 +588,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   function shutdown() {
     if (closing || exited) return;
     closing = true;
+    evolveMonitor.cancelOpen();
     cancelled++;
     clearTimeout(idle);
     compaction.dispose();
@@ -737,6 +749,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {
       cancelled++;
+      evolveMonitor.cancelOpen();
       cards?.cancel();
       if (closing) return;
       void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
