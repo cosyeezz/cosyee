@@ -5,6 +5,7 @@ import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
 import type { ForkIntent } from '../runtime/operations.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+import { readRecord } from '../runtime/store.js';
 import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { ApplicationQueue } from './applicationQueue.js';
 
@@ -41,6 +42,8 @@ export class DualApplication {
   constructor(
     private readonly options: () => Omit<LocalDualOptions, 'createAppTools'>,
     private readonly pluginDir?: () => string,
+    /** 引擎库位置，供引擎服务还没打开时只读查询 */
+    private readonly database?: string,
   ) {}
 
   get local(): LocalDualRuntime {
@@ -85,6 +88,15 @@ export class DualApplication {
 
   /** 只查已打开的库，不为此启动引擎服务 */
   record(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id); }
+
+  /** 上次回合结束时保存的上下文用量，引擎对不上时不返回。不启动引擎服务 */
+  savedContext(id: string, engine: string) {
+    if (this.disposed) return;
+    const row = this.runtime ? this.runtime.store.get(id) : this.database ? readRecord(this.database, id) : undefined;
+    const context = row?.account.type === engine ? row.lastContext : undefined;
+    if (typeof context?.usedTokens !== 'number') return;
+    return { used: context.usedTokens, window: context.windowTokens ?? 0 };
+  }
 
   hasOwner(id: string) { return this.owners.has(id) || this.retiring.has(id); }
 

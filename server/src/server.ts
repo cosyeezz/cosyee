@@ -1301,6 +1301,7 @@ async function assembleServer(
   }) : undefined;
   // 账本晚于引擎宿主打开，所以延后读取。
   let engineUsage: RegistryOptions['onEvent'];
+  const engineDatabase = path.join(sessionHome, 'engine-v2.sqlite');
   const dual: DualApplication | undefined = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     return { accounts, codexAccounts, phase3: opts.phase3, toolResults,
@@ -1327,8 +1328,8 @@ async function assembleServer(
         } },
       } : undefined,
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
-      codexGuest: placement?.codexGuest, database: path.join(sessionHome, 'engine-v2.sqlite') };
-  }, () => mainPlugins.directory()) : undefined;
+      codexGuest: placement?.codexGuest, database: engineDatabase };
+  }, () => mainPlugins.directory(), engineDatabase) : undefined;
   const keywordRoutes = new KeywordRoutes({
     auxiliary: () => store.getAuxiliaryConfig().title.route,
     accounts: () => subagentStateAccounts().accounts,

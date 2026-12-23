@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -27,14 +27,15 @@ function fixture(withConfig = false) {
   const stops = new StopStore(store);
   const queueStore = new QueueStore(dir);
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
-  const dual = new DualApplication(options);
+  const database = join(dir, 'saved.sqlite');
+  const dual = new DualApplication(options, undefined, database);
   const manager = new Manager({
     dual, engines, dots, stops, queues: queueStore, sessions: new Sessions(dots),
     ...(withConfig ? { configs: { get: () => config, set: vi.fn() } } : {}),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
-  return { manager, dir, dual, engines, options, stops, queueStore, dots, state: store };
+  return { manager, dir, dual, database, engines, options, stops, queueStore, dots, state: store };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
@@ -603,5 +604,70 @@ describe('明确拒发只回给发送者', () => {
       manager.handle(a.origin, message(1, 'x'));
       expect(a.rejected()).toEqual([]);
     } finally { await close(); }
+  });
+});
+
+describe('重启后首次显示上下文', () => {
+  const other = '3' + id.slice(1);
+  const context = (usedTokens: number | null, windowTokens: number | null) =>
+    ({ usedTokens, windowTokens, percent: null, estimated: false, asOf: 1 });
+  function setup() {
+    const f = fixture(true);
+    const start = vi.spyOn(f.manager as never, 'startProbe' as never);
+    const create = vi.spyOn(f.dual, 'create');
+    const save = (sessionId: string, engine: string, lastContext?: object) => {
+      const store = new Store(f.database);
+      store.save({ sessionId, engine, cwd: f.dir, account: { machine: 'local', type: engine, accountId: 'dev' }, lastContext } as never);
+      store.close();
+      f.engines.set(sessionId, { engine: engine as never, accountId: 'dev', nativeId: 'n' + sessionId });
+    };
+    vi.spyOn(f.manager['sessions'], 'locate').mockResolvedValue({ dir: f.dir } as never);
+    const show = async (sessionId = id) => {
+      const usage = await f.manager.refreshContext(sessionId, f.dir);
+      return usage && { used: usage.usedTokens, window: usage.totalTokens, percent: Math.round(usage.percent ?? -1) };
+    };
+    const close = async () => {
+      expect(start).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      expect(f.options).not.toHaveBeenCalled();
+      await f.manager.shutdown();
+      await f.dual.dispose();
+    };
+    return { ...f, save, show, close };
+  }
+
+  it.each(['codex', 'pi', 'agy'])('%s 读保存的用量，不启动引擎服务、进程或探测', async engine => {
+    const { save, show, close } = setup();
+    save(id, engine, context(50_000, 200_000));
+    save(other, engine, context(7, 100));
+    expect(await show()).toEqual({ used: 50_000, window: 200_000, percent: 25 });
+    expect(await show(other)).toEqual({ used: 7, window: 100, percent: 7 });
+    await close();
+  });
+
+  it('实时值优先，实时的 0 不被旧值盖掉；保存的 0 仍带窗口', async () => {
+    const { manager, save, show, close } = setup();
+    save(id, 'codex', context(50_000, 200_000));
+    manager['engineContext'].set(id, { used: 0, window: 400_000 });
+    expect(await show()).toEqual({ used: 0, window: 400_000, percent: 0 });
+    save(other, 'codex', context(0, 200_000));
+    expect(await show(other)).toEqual({ used: 0, window: 200_000, percent: 0 });
+    await close();
+  });
+
+  it('没有记录、用量未知或引擎对不上时不显示别的值，也不建库', async () => {
+    const { dual, database, engines, save, show, close } = setup();
+    engines.set(id, { engine: 'codex', accountId: 'dev', nativeId: 'n' });
+    expect(await show()).toMatchObject({ used: 0, window: 0 });
+    expect(existsSync(database)).toBe(false);
+    save(id, 'codex');
+    expect(dual.savedContext(id, 'codex')).toBeUndefined();
+    save(id, 'codex', context(null, 200_000));
+    expect(dual.savedContext(id, 'codex')).toBeUndefined();
+    save(other, 'pi', context(9, 100));
+    expect(dual.savedContext(other, 'codex')).toBeUndefined();
+    expect(dual.savedContext(other, 'pi')).toEqual({ used: 9, window: 100 });
+    expect(await show()).toMatchObject({ used: 0, window: 0 });
+    await close();
   });
 });

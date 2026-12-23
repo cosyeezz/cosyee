@@ -5997,11 +5997,7 @@ export class Manager {
     const engine = r.engine ?? this.engineIdOf(r.sessionId);
     const model = r.config?.model ?? this.configs?.get(r.sessionId)?.model ?? '';
     const cached = this.engineContext.get(r.sessionId);
-    const cachedRaw = cached ? {
-      totalTokens: cached.used,
-      maxTokens: cached.window,
-      percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
-    } : {};
+    const cachedRaw = this.knownContext(r.sessionId, engine);
     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
       canRequest(r, 'get_context_usage')
         ? r.request('get_context_usage').catch((e) => { if (cached) return cachedRaw; throw e; })
@@ -6311,15 +6307,20 @@ export class Manager {
     return p;
   }
 
+  /** 本次运行收到的用量优先；重启后还没收到时用上次保存的，两者都没有返回空。 */
+  private knownContext(id: string, engine: EngineId) {
+    const known = this.engineContext.get(id) ?? this.dual?.savedContext(id, engine);
+    return known ? {
+      totalTokens: known.used,
+      maxTokens: known.window,
+      percentage: known.window > 0 ? known.used / known.window * 100 : 0,
+    } : {};
+  }
+
   /** 草稿或无需启动 CLI 时，基于最近非空缓存 initTools 或静态目录组装上下文。 */
   private buildStaticEngineContext(id: string, cwd: string, engine: EngineId): ContextUsage {
     const model = this.configs?.get(id)?.model ?? '';
-    const cached = this.engineContext.get(id);
-    const cachedRaw = cached ? {
-      totalTokens: cached.used,
-      maxTokens: cached.window,
-      percentage: cached.window > 0 ? cached.used / cached.window * 100 : 0,
-    } : {};
+    const cachedRaw = this.knownContext(id, engine);
     const disk = this.scanDiskSkills(id, cwd);
     const synced = new Set<string>();
     const skillsDesc = new Map<string, string>();
