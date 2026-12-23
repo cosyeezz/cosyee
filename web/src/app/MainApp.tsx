@@ -1974,6 +1974,8 @@ export function MainApp() {
   const rejectedSends = useRef(createRejectedSends());
   /** 首条消息被拒后会话退回草稿；sentIds 是 ref，改了要主动重渲染 */
   const [, bumpRejected] = useState(0);
+  /** 退回草稿的会话当时用的引擎和账号；配置在 configs 里。再次发送或用户改选后移除 */
+  const returnedDrafts = useRef(new Map<string, { engine: EngineId; account?: string }>());
   const dispatchSend = useCallback((
     target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean; account?: string },
     text: string,
@@ -1990,6 +1992,7 @@ export function MainApp() {
     const picked = target.isNew && pick?.id === target.id ? pick.account : undefined;
     const account = target.account ?? picked;
     if (picked) setDraftAcct(null);
+    returnedDrafts.current.delete(target.id);
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
     call.onUserTextSent();
     sentIds.current.add(target.id);
@@ -2000,7 +2003,7 @@ export function MainApp() {
     const msgId = uuid();
     const hasReplyTo = !!replyTo && replyTo.length > 0;
     if (original && !target.hidden) {
-      rejectedSends.current.record({ sessionId: target.id, id: msgId, text: original, cwd: target.cwd, ...(account ? { account } : {}) });
+      rejectedSends.current.record({ sessionId: target.id, id: msgId, text: original, cwd: target.cwd, config: cfg, ...(account ? { account } : {}) });
     }
     socket.send({
       t: 'send',
@@ -2167,15 +2170,17 @@ export function MainApp() {
     const rejected = rejectedSends.current.handle(m);
     if (rejected) {
       if (m.t === 'send.rejected' && m.retryNew) {
-        // 会话还没开始：退回草稿，下次仍按新会话发送，并保留当时选的账号
-        const { sessionId, cwd: dir, account } = rejected;
+        // 会话还没开始：退回草稿，下次仍按新会话发送，并恢复当时选的引擎、账号、模型和强度
+        const { sessionId, cwd: dir, account, config: cfg } = rejected;
         sentIds.current.delete(sessionId);
-        newDraftId(dir, () => sessionId);
-        if (selIdRef.current === sessionId) {
+        const draft = newDraftId(dir, () => sessionId);
+        const selected = selIdRef.current === sessionId;
+        if (selected || draft === sessionId) returnedDrafts.current.set(sessionId, { engine: cfg?.engine ?? 'claude', ...(account ? { account } : {}) });
+        if (selected) {
           saveLastSession({ id: sessionId, cwd: dir, draft: true });
-          if (account) setDraftAcct((cur) => cur?.id === sessionId ? cur : { id: sessionId, account });
+          setSel((cur) => cur?.id === sessionId && !cur.fresh ? { ...cur, fresh: true } : cur);
           bumpRejected((n) => n + 1);
-        }
+        } else if (draft !== sessionId) rejectedSends.current.move(rejected, draft);
       }
       restoreRejected();
       return;
@@ -2338,6 +2343,7 @@ export function MainApp() {
       return;
     }
     remember(c);
+    if (draftId && returnedDrafts.current.has(draftId)) configs.current.set(draftId, c);
     // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
     if (!claude && draftId) return;
     if (!sel) return;
@@ -2466,6 +2472,7 @@ export function MainApp() {
   }, [patch, flash]);
   const pickDraftAccount = useCallback((account: string | null) => {
     if (!sel) return;
+    returnedDrafts.current.delete(sel.id);
     if (claude) {
       applyDraftAccount(sel.id, sel.cwd, account);
       return;
@@ -2637,9 +2644,12 @@ export function MainApp() {
     return cached?.key === modelKey ? cached.models : null;
   }, [claude, engineData.models, modelAccount, modelKey, modelLists, modelListTick]);
   modelListRef.current = modelList;
+  // 退回来的草稿按发送时的模型和强度恢复，压过账号记忆
+  const returned = draftId && modelAccount && returnedDrafts.current.get(draftId)?.engine === engine
+    ? configs.current.get(draftId) : undefined;
   // 记忆仅展示；仍需按主线规则用已加载的可用列表校验草稿。
   const rememberedModel = !claude && modelAccount && !modelList && (!sel || draftId)
-    ? boot?.engineConfigs?.[`${engine}:${modelAccount}`] ?? boot?.engineConfigs?.[`${engine}:`] : undefined;
+    ? returned ?? boot?.engineConfigs?.[`${engine}:${modelAccount}`] ?? boot?.engineConfigs?.[`${engine}:`] : undefined;
   // 新会话默认按当前主代理类型恢复上次用的账号（已删除 / 停用 / 未登录则安全回退到默认账号）；
   // 每个「草稿:主代理类型」只初始化一次（draftInitRef 防止重复请求），用户清掉后不再填回。
   // Claude 且与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它。
@@ -2657,6 +2667,16 @@ export function MainApp() {
       }
       return;
     }
+    // 首条消息没发出去、退回来的草稿：用发送时的选择，不套用账号记忆
+    const back = returnedDrafts.current.get(draftId);
+    if (back) {
+      draftInitRef.current = `${draftId}:${back.engine}`;
+      if (back.engine !== engine) setDraftEngine(back.engine);
+      const cfg = configs.current.get(draftId);
+      if (cfg) setConfig({ ...cfg, engine: back.engine });
+      setDraftAcct(back.account ? { id: draftId, account: back.account } : null);
+      return;
+    }
     draftInitRef.current = initKey;
     if (draftAcctRef.current?.id === draftId) {
       if (!rememberedDraftAccount(draftAcctRef.current.account, sessionAccounts.list)) setDraftAcct(null);
@@ -2669,6 +2689,7 @@ export function MainApp() {
   }, [claude, engine, draftId, sel, boot, sessionAccounts, applyDraftAccount]);
   const changeDraftEngine = (next: EngineId) => {
     if (next === engine) return;
+    if (draftId) returnedDrafts.current.delete(draftId);
     setDraftEngine(next);
     setDraftAcct(null);
     draftInitRef.current = null;
@@ -2680,12 +2701,16 @@ export function MainApp() {
     setBoot((b) => (b ? withRememberedDraftEngine(b, next) : b));
     api.saveDraftPrefs({ lastDraftEngine: next }).catch(() => {});
   };
+  const accountConfigs = boot ? (claude ? boot.accountConfigs : boot.engineConfigs) ?? NO_ACCOUNT_CONFIGS : undefined;
+  const draftConfigs = useMemo(() => accountConfigs && returned
+    ? { ...accountConfigs, [claude ? modelAccount! : `${engine}:${modelAccount}`]: returned }
+    : accountConfigs, [accountConfigs, returned, claude, engine, modelAccount]);
   // 草稿的有效账号变了：选回该账号记忆的模型，没有记忆时按该账号可选模型兜底
   useDraftModelMemory({
     engine,
     draftId: !sel && !claude ? 'unsaved' : draftId,
     account: modelAccount,
-    memory: boot ? (claude ? boot.accountConfigs : boot.engineConfigs) ?? NO_ACCOUNT_CONFIGS : undefined,
+    memory: draftConfigs,
     list: modelList,
     map: modelMap,
     loading: !claude && engineData.loading,

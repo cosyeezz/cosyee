@@ -1,4 +1,4 @@
-import type { ServerMsg } from '@cosyee/shared';
+import type { ServerMsg, SessionConfig } from '@cosyee/shared';
 
 interface Entry {
   sessionId: string;
@@ -8,6 +8,8 @@ interface Entry {
   cwd: string;
   /** 新会话首条消息指定的执行账号 */
   account?: string;
+  /** 发送时的引擎、模型和强度，会话退回草稿时一起恢复 */
+  config?: SessionConfig;
   rejected: boolean;
 }
 
@@ -64,6 +66,12 @@ export function createRejectedSends(limit = LIMIT) {
         if (!restore(sessionId, entry.text)) return;
         entries.delete(key);
       }
+    },
+    /** 原会话已不是该目录的新会话草稿：改为恢复到现有草稿 */
+    move(entry: Entry, sessionId: string): void {
+      if (!entries.delete(keyOf(entry.sessionId, entry.id))) return;
+      entry.sessionId = sessionId;
+      entries.set(keyOf(sessionId, entry.id), entry);
     },
     get size() { return entries.size; },
   };

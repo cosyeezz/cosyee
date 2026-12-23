@@ -863,6 +863,10 @@ export class Manager {
   private bufferAllowance = new WeakMap<Client, number>();
   /** 「会话\0消息」→ 发送它的连接，只用来回送明确拒发；送达、拒发或断线后移除，最多保留 500 条 */
   private sendOrigins = new Map<string, Client>();
+  /** 新会话已登记、但还没有消息被引擎接收：会话 → 仍在途的用户消息。全部确定失败时退回草稿 */
+  private unstarted = new Map<string, Set<string>>();
+  /** 随首条消息失败一起作废的实例，它迟到的停止事件不能给草稿排上自动重试 */
+  private abandoned = new WeakSet<MainEngine>();
   /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
   private eventNames = new Map<string, EventNameIndex>();
   private settingsCache = new Map<string, AppliedSettings>();
@@ -2998,13 +3002,39 @@ export class Manager {
    */
   private rejectSend(id: string, messageId?: string): void {
     const key = id + '\0' + messageId, client = this.sendOrigins.get(key);
-    if (!client || !messageId || this.isDraining(id)) return;
+    if (!messageId || (!client && !this.unstarted.has(id)) || this.isDraining(id)) return;
     if (this.queueStore?.read(id).some(m => m.id === messageId)) return;
     // 只看这条消息：会话里另有投递不明的消息时，本条仍可能确定没有接收。
     if (this.dualFor(id) && this.dual!.queue.owns(id, messageId)) return;
+    this.revertDraft(id, messageId);
+    if (!client) return; // 发送者已断线，只还原会话状态
     this.sendOrigins.delete(key);
     this.safeSend(client, { t: 'send.rejected', sessionId: id, id: messageId,
       ...(this.profiles.isBound(id) ? {} : { retryNew: true }) });
+  }
+
+  /**
+   * 新会话还没有任何消息被接收，在途的又全部失败：还原成草稿，下次仍按新会话发送。
+   * 账号绑定、模型和强度保留；这次建的引擎实例、原生编号和运行时记录都作废。
+   */
+  private revertDraft(id: string, messageId: string): void {
+    const waiting = this.unstarted.get(id);
+    if (!waiting?.delete(messageId) || waiting.size) return;
+    this.unstarted.delete(id);
+    const runner = this.runners.get(id);
+    if (runner) {
+      this.abandoned.add(runner);
+      this.runners.delete(id);
+      runner.shutdown();
+    }
+    const binding = this.engines?.has(id) ? this.knownBinding(id) : undefined;
+    if (binding?.nativeId) this.engines!.set(id, { engine: binding.engine, accountId: binding.accountId });
+    this.drafts.add(id);
+    this.profiles.unbind(id);
+    this.stops?.clear(id);
+    this.dual?.discard(id);
+    const cwd = this.cwdOf.get(id);
+    if (cwd) this.changed(cwd);
   }
 
   private send(client: Client, msg: Extract<ClientMsg, { t: 'send' }>): void {
@@ -3394,10 +3424,14 @@ export class Manager {
           }
         } catch { console.warn('[title] capture failed', id); }
       }
+      const own = isV2(r) && !!opts.msgId && this.sendOrigins.has(id + '\0' + opts.msgId);
       if (opts.isNew || this.drafts.has(id)) {
+        if (own) this.unstarted.set(id, new Set());
         this.drafts.delete(id);
         this.profiles.bind(id, r.profileId ?? this.profiles.current().id);
       }
+      if (own) this.unstarted.get(id)?.add(opts.msgId!);
+      else this.unstarted.delete(id); // 会话里已有别的来源的内容，不再当草稿
       this.configs?.set(id, config);
       this.cwdOf.set(id, r.cwd);
       if (!opts.afterQuotaCompact && !opts.preserveBinding) this.bindRunnerAccount(id, r);
@@ -5199,6 +5233,7 @@ export class Manager {
       compactAllowed: () => !this.shuttingDown && !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) &&
         !this.isQuotaCompactActive(id) && !this.isDraining(id) && !this.isHolding(id),
       onDelivery: messageId => {
+        this.unstarted.delete(id);
         this.sendOrigins.delete(id + '\0' + messageId);
         if (!this.queueStore?.read(id).some(item => item.id === messageId)) return;
         this.queueStore.remove(id, messageId);
@@ -5572,6 +5607,7 @@ export class Manager {
         },
         onStopped: (ev) => {
           const cur = this.runners.get(id);
+          if (this.abandoned.has(runner)) return;
           if (!cur || cur === runner) this.onRunnerStopped(id, ev, runner);
         },
         onTurnOk: () => {
@@ -7670,6 +7706,7 @@ export class Manager {
     const handoff = this.activeHandoffs.get(id);
     if (handoff) this.endHandoff(id, handoff);
     this.drafts.delete(id);
+    this.unstarted.delete(id);
     if (!opts?.ghost) this.decisionStore?.delete(id);
     this.toolResults?.deleteSession(id);
     this.cwdOf.delete(id);
