@@ -5,7 +5,7 @@ import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
 import type { ForkIntent } from '../runtime/operations.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
-import { readRecord } from '../runtime/store.js';
+import { readHasAnyTurn, readRecord } from '../runtime/store.js';
 import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { ApplicationQueue } from './applicationQueue.js';
 
@@ -90,6 +90,16 @@ export class DualApplication {
 
   /** 只查已打开的库，不为此启动引擎服务 */
   record(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id); }
+
+  /** 判定草稿是否还有任意回合，包括已结束回合。不启动引擎服务。 */
+  hasAnyTurn(id: string): boolean {
+    if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
+    try {
+      return this.runtime?.store.hasAnyTurn(id) ?? (this.database ? readHasAnyTurn(this.database, id) : false);
+    } catch {
+      throw fault('ENGINE_UNAVAILABLE', '暂时无法确认会话回合记录');
+    }
+  }
 
   /** 上次回合结束时保存的上下文用量，引擎对不上时不返回。不启动引擎服务 */
   savedContext(id: string, engine: string) {
@@ -196,16 +206,23 @@ export class DualApplication {
   /** 会话退回草稿：旧实例退出后删掉这次留下的运行时记录，否则换账号再发会对不上 */
   discard(id: string) {
     this.unused.add(id);
-    void (this.owners.get(id)?.whenClosed() ?? Promise.resolve()).then(() => this.dropUnused(id))
-      .catch(() => console.warn('[engine-v2] 草稿记录未清理', id));
+    const closed = this.owners.get(id)?.whenClosed();
+    const retiring = this.retiring.get(id);
+    const ready = retiring ? Promise.all([closed, ...Array.from(retiring, owner => owner.whenClosed())]) : closed ?? Promise.resolve();
+    void ready.then(() => this.dropUnused(id)).catch(() => console.warn('[engine-v2] 草稿记录未清理', id));
   }
 
   private dropUnused(id: string) {
     if (!this.unused.delete(id) || this.disposed || !this.runtime) return;
-    const { store } = this.local;
-    // 已有回合或待发消息就不是空会话，保留。
-    if (!store.get(id) || store.firstTurn(id) || this.queue.outstanding(id)) return;
-    this.dropFork(id);
+    const { registry, store } = this.runtime;
+    // 等旧实例关闭后，在删除事务里复核，不能把已结束回合当成空草稿。
+    const session = store.transaction(() => {
+      if (!store.get(id) || store.hasAnyTurn(id) || this.queue.outstanding(id)) return;
+      const handle = registry.peekLocal(id);
+      store.remove(id);
+      return handle;
+    });
+    if (session) registry.forget(session);
   }
 
   async switchAccount(id: string, from: string, to: string) {

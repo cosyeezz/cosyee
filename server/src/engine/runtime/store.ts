@@ -1,6 +1,6 @@
 // 只在宿主机加载。队列、交付凭据和转录共用事务，流增量只进内存补发窗口。
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
@@ -110,6 +110,18 @@ export function readRecord(file: string, id: string): RecordData | undefined {
   } finally {
     db?.close();
   }
+}
+
+const anyTurn = 'SELECT 1 FROM turns WHERE s=? LIMIT 1';
+
+/** 引擎库尚未打开时只读检查。查询失败不能当作空会话。 */
+export function readHasAnyTurn(file: string, id: string): boolean {
+  if (!statSync(file, { throwIfNoEntry: false })) return false;
+  const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+  const db = new sqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    return !!db.prepare(anyTurn).get(id);
+  } finally { db.close(); }
 }
 
 export class Store {
@@ -565,6 +577,8 @@ export class Store {
     return ids.map(id => ({ id, text: ((this.detail(s, id)?.content ?? []) as EngineQueueItem['content'])
       .map(part => part.type === 'text' ? part.text : part.path ? `@"${part.path}"` : '[图片]').join('') }));
   }
+  /** 已结束的回合也算，不用首轮崩溃恢复的判据。 */
+  hasAnyTurn(s: string): boolean { return !!this.sql(anyTurn).get(s); }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
   /** 以这条消息为输入的回合，按用户帧定位 */
   turnOfMessage(s: string, messageId: string): Turn | undefined {
