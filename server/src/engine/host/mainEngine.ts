@@ -145,7 +145,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     return prompt ? [prompt] : [];
   });
   let legacy = restored;
-  const list = () => [...(cards?.list() ?? []), ...legacy];
+  const list = () => {
+    const activeCards = cards?.list() ?? [];
+    if (!legacy.length) return activeCards;
+    if (!promptStore) return [...activeCards, ...legacy];
+    const keptIds = new Set(promptStore.read(sessionId).prompts.map(p => p.id));
+    legacy = legacy.filter(p => keptIds.has(p.id));
+    return [...activeCards, ...legacy];
+  };
   const queue = () => state.queue.map(queueItem);
   const active = () => state.background.filter(t => t.state === 'running');
   const waiting = () => ({ delegates: init.delegateJobs?.list().filter(j => j.background &&
@@ -420,6 +427,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         turn = [];
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
+        if (legacy.length) { legacy = []; syncCards(); }
         break;
       case 'turn.end': {
         evolveMonitor.onEvent(event);
@@ -635,7 +643,9 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (next.effort && next.effort !== (info.effort ?? 'default')) patch.effort = next.effort === 'default' ? null : next.effort;
     if (Object.keys(patch).length) await configure(s, patch);
     const plan = next.permissionMode === 'plan';
-    if (plan !== ((applied?.permissionMode ?? state.settings.permissionMode) === 'plan')) await s.invoke('plan', 'set', { on: plan });
+    const currentPlan = (applied?.permissionMode ?? state.settings.permissionMode ?? init.config.permissionMode) === 'plan';
+    init.config = { ...next };
+    if (plan !== currentPlan) await s.invoke('plan', 'set', { on: plan });
     applied = { ...next };
   }
   function local(s: EngineSession) {
@@ -846,6 +856,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     compactChoice: prompt => cards && !closing ? cards.compact(prompt) : Promise.reject(fault('SESSION_CLOSED', '会话不可用')),
     cancelIntent: id => cards?.cancelIntent(id) ?? false,
     reply(id: string, reply: PromptReply) {
+      if (!closing && promptStore && (legacy.some(p => p.id === id) || state.requests.some(r => r.requestId === id && r.stale))
+          && promptStore.read(sessionId).prompts.some(p => p.id === id)) {
+        return false;
+      }
       const old = legacy.find(p => p.id === id);
       if (old && !closing) {
         if (replying.has(id)) return false;

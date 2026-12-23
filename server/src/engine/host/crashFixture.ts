@@ -11,6 +11,7 @@ import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
 import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
 import { QueueStore } from '../../claude/queueStore.js';
+import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../../paths.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
@@ -33,7 +34,7 @@ const trace = m => fs.appendFileSync(process.env.TEST_CLI_TRACE, JSON.stringify(
 const id = arg('--resume') || arg('--session-id');
 const file = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl');
 if (id) {
-  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR) });
+  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
   // 与真实命令行一致：没有历史不能续接，已有历史不能用同一编号新建。
   if (argv.includes('--resume') !== fs.existsSync(file)) { process.stderr.write('session mismatch'); process.exit(1); }
 }
@@ -69,12 +70,17 @@ process.stdin.on('data', d => {
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model: 'sonnet', tools: [] });
       say('回复:' + text);
-      held = /HOLD|ASK|TOOL|BUSY_EXIT/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
+      held = /HOLD|ASK|TOOL|BUSY_EXIT|PLANCARD/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
       if (text.includes('TOOL')) tool('Bash', { command: 'sleep' });
       if (text.includes('ASK')) {
         const input = { questions: [{ question: '选哪个', header: '选', multiSelect: false, options: [{ label: '甲', description: '' }, { label: '乙', description: '' }] }] };
         const toolId = tool('AskUserQuestion', input);
         send({ type: 'control_request', request_id: 'card-' + toolId, request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input, tool_use_id: toolId } });
+      }
+      if (text.includes('PLANCARD')) {
+        const input = { plan: '# 方案', planFilePath: '/tmp/p.md' };
+        const toolId = tool('ExitPlanMode', input);
+        send({ type: 'control_request', request_id: 'card-' + toolId, request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input, tool_use_id: toolId } });
       }
       if (text.includes('BUSY_EXIT')) setTimeout(() => process.exit(1), 150);
       if (text.includes('IDLE_EXIT')) setTimeout(() => process.exit(1), 150);
@@ -86,6 +92,7 @@ process.stdin.on('data', d => {
       const r = m.request;
       const ok = (response = {}) => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'success', response } });
       if (r.subtype === 'initialize') ok({ models: [{ value: 'sonnet', displayName: 'Sonnet', supportedEffortLevels: ['low', 'high'] }] });
+      else if (r.subtype === 'set_permission_mode') { trace({ setMode: r.mode }); ok(); }
       else if (r.subtype === 'get_settings') ok({ applied: { model: 'sonnet', effort: 'low' } });
       else if (r.subtype === 'interrupt') { trace({ interrupt: id }); ok(); if (held) setImmediate(() => done({ stop_reason: 'aborted' })); }
       else if (r.subtype === 'rewind_conversation') {
@@ -152,10 +159,11 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 `;
 
 export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
-  account?: string; interrupt?: string; answer?: string }
+  account?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
+  appendPrompt?: string; disallowedTools?: string; effort?: string; settings?: string; compactProc?: boolean }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
-  engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox;
+  engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
   readonly stop: StopInfo | null;
@@ -166,6 +174,7 @@ export interface Host {
   /** 模型调用 session_send */
   sessionSend(message: string, from?: string): Promise<{ ok: boolean; sessionId?: string; error?: string }>;
   close(): Promise<void>;
+  raw(): Trace[];
 }
 
 export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
@@ -239,7 +248,8 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     const engines = new SessionEngines(path.join(dir, 'bindings.json'));
     if (engine === 'codex' && !from) engines.set(SID, { engine, accountId: 'a' });
     const forks = { set: (id: string, forkCwd: string, src: string) => { state.state.forks[id] = { cwd: forkCwd, src, at: Date.now() }; state.save(); } };
-    const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, store: state, retryPollMs: 0, deferRecover: true,
+    const promptStore = new PromptStore(dir);
+    const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       accounts: accounts as never, engines,
       configs: { get: (id: string) => kept.configs[id] ?? CONFIG, set(id: string, config: SessionConfig) { kept.configs[id] = config; keep(); } } as SessionConfigStore });
     manager['cwdOf'].set(SID, cwd);
@@ -252,7 +262,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     const errors: string[] = [];
     manager['subs'].set(SID, new Set([{ send: (m: { t: string; message?: string }) => { if (m.t === 'error') errors.push(m.message!); } }]) as never);
     let closed: Promise<void> | undefined;
-    const host: Host = { manager, dual, stops, queues, dots, engines, state, mail, mailbox, home, cwd, errors,
+    const host: Host = { manager, dual, stops, queues, dots, engines, state, mail, mailbox, promptStore, home, cwd, errors,
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
       history: (id = SID) => historyOf(home, id),
@@ -260,6 +270,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
         manager['sendInternal'](SID, cwd, text, CONFIG, { msgId: id, mode: 'later', isNew });
         return id;
       },
+      raw: () => read(),
       recover() { mailbox.start(); manager.startRecovery(); },
       sessionSend: (message, from = SID) => manager['sessionSender']!(from, { message }),
       close: () => closed ??= (async () => { mailbox.stop(); await manager.shutdown(); await dual.dispose(); messenger.dispose(); mail.close(); })(),
