@@ -1301,6 +1301,7 @@ async function assembleServer(
   const dual: DualApplication | undefined = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     return { accounts, codexAccounts, phase3: opts.phase3, toolResults,
+      onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
         const family = familyForBackend(ref.type);
         return family ? useAccount({ family, id: ref.accountId }) : null;

@@ -108,6 +108,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     callTool: (call, options) => o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
       ? o.toolResults.recall(call, options) : tools.callTool(call, options),
     toolResult: o.toolResults?.toolResult, api: tools.api, spawnFor: ref => localSpawn(o, id => owners.get(id)?.context, piOwner, ref.type),
+    onProcessesIdle: o.onProcessesIdle,
     sandbox: routing?.sandbox, onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
