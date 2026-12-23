@@ -31,7 +31,7 @@ paths:
 
 ## 踩坑
 
-- Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。普通 RPC 30 秒超时会让旧主会话提前放行下一轮（可能报 `Agent is already processing`），v2 则会关闭会话。两条主会话路径仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发。v2 自发轮从明确的自动压缩开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
+- Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。普通 RPC 30 秒超时会让旧主会话提前放行下一轮（可能报 `Agent is already processing`），v2 则会关闭会话。两条主会话路径仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发；用户主动取消不排在 prompt 后面。v2 自发轮从明确的自动压缩开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
 
 - 溢出压缩成功后压缩状态一直停在进行中，换号和交接排空等不到停止，10 分钟后被误判超时并中断 → Pi 只发一次 `compaction_end`，同时带 `result` 和 `willRetry: true`，后者指接着续跑原回合 → v2 驱动仅在没有 `result` 时才把 `willRetry` 当作压缩未结束（engine/adapters/pi/driver.ts）。
 
