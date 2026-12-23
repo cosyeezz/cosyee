@@ -1,8 +1,9 @@
 // 基于 RuntimeRegistry 的通用委派后端：注册表里的每种引擎类型自动获得一个 DelegateBackend。
 // 旧 DelegateJobs 任务层保持不变，只把旧的本地后端实现替换成这里创建的对象；跨机 remote 后端不在这里。
 //
-// 池化后端才需要的可选方法（prewarm / hold / forgetSession / processFor）在通用引擎上没有对应概念，直接省略，
-// 调用方按可选方法处理；onPid 也没有可报告的子进程 PID。
+// 池化后端才需要的旧可选方法（prewarm / hold / forgetSession）在通用引擎上没有对应概念，直接省略，
+// 调用方按可选方法处理；进程号通过会话 processInfo / options.processInfo（以及 Claude 的 delegateLaunch）统一上报给 onPid，
+// 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
@@ -74,11 +75,49 @@ export function legacyDelegate(type: string, id: string) {
     accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id };
 }
 
+export interface DelegateProcessInfo {
+  pid: number;
+  activeSessions?: number;
+  exclusive?: boolean;
+}
+
+type NormalizedProcessInfo = { pid: number; activeSessions: number; exclusive: boolean };
+type ProcessAwareSession = EngineSession & { processInfo?(): DelegateProcessInfo | null | undefined };
+
+const MAX_TRACKED_PROCESSES = 256;
+
+function normalizeProcessInfo(info: DelegateProcessInfo | null | undefined): NormalizedProcessInfo | null {
+  if (!info || !Number.isInteger(info.pid) || info.pid <= 0) return null;
+  const activeSessions = typeof info.activeSessions === 'number' && Number.isFinite(info.activeSessions) && info.activeSessions >= 0
+    ? Math.trunc(info.activeSessions)
+    : 1;
+  const exclusive = info.exclusive !== undefined ? info.exclusive : activeSessions <= 1;
+  return { pid: info.pid, activeSessions, exclusive };
+}
+
+function readProcessInfo(
+  session: EngineSession | undefined,
+  custom?: (session: EngineSession) => DelegateProcessInfo | null | undefined,
+): NormalizedProcessInfo | null {
+  if (!session) return null;
+  try {
+    const fromOption = normalizeProcessInfo(custom?.(session));
+    if (fromOption) return fromOption;
+  } catch { /* 查询进程号失败不影响执行 */ }
+  try {
+    return normalizeProcessInfo((session as ProcessAwareSession).processInfo?.());
+  } catch {
+    return null;
+  }
+}
+
 export interface DelegateBackendsOptions {
   claude?: Pick<ClaudeBackendOptions, 'apiConfigFor' | 'cliModelList' | 'accountLabel' | 'claudeGeneration' | 'subagentAccountId'> & {
     useAccount(id: string): { release(): void } | null;
   };
   readId?(taskId: string, caller: string): Promise<LegacyBinding | null>;
+  /** 宿主可选注入的会话进程查询（缺省时读取 EngineSession.processInfo） */
+  processInfo?(session: EngineSession): DelegateProcessInfo | null | undefined;
   /** 等待同一会话在途 close 完成的上限；默认与 DelegateJobs.prevRunWaitMs 一致。 */
   closeWaitMs?: number;
 }
@@ -787,6 +826,26 @@ export class GenericDelegateBackend implements DelegateBackend {
   private readonly closeWaitMs: number;
   private readonly active = new Map<string, EngineSession>();
   private readonly activeRuns = new Map<string, Promise<BackendResult>>();
+  private readonly lastProcess = new Map<string, NormalizedProcessInfo>();
+
+  private recordProcess(sessionId: string, info: NormalizedProcessInfo) {
+    this.lastProcess.delete(sessionId);
+    this.lastProcess.set(sessionId, info);
+    if (this.lastProcess.size > MAX_TRACKED_PROCESSES) {
+      const oldest = this.lastProcess.keys().next().value;
+      if (oldest !== undefined) this.lastProcess.delete(oldest);
+    }
+  }
+
+  /** 查询会话最近一次已知的底层进程信息（供 DelegateJobs 残留子进程检测判断独占性；不登记旧进程池的 browserCaller） */
+  processFor(sessionId: string): { pid: number; activeSessions: number; exclusive: boolean } | null {
+    const live = readProcessInfo(this.active.get(sessionId), this.options.processInfo);
+    if (live) {
+      this.recordProcess(sessionId, live);
+      return live;
+    }
+    return this.lastProcess.get(sessionId) ?? null;
+  }
 
   constructor(
     private readonly registry: EngineRegistry,
@@ -1252,7 +1311,12 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (!stops.size) this.workers.delete(scope);
         scope.diagnostic = `（退出码 ${code ?? signal ?? '未知'}）` + (tail ? `：${redactSecrets(tail.trim())}` : '');
       }, () => {});
-      try { if ('prompt' in o && proc.pid) o.onPid?.(proc.pid); } catch { /* 记录不影响执行 */ }
+      try {
+        if ('prompt' in o && proc.pid) {
+          if (scope.sessionId) this.recordProcess(scope.sessionId, { pid: proc.pid, activeSessions: 1, exclusive: true });
+          o.onPid?.(proc.pid);
+        }
+      } catch { /* 记录不影响执行 */ }
       const cfg = hooks?.apiConfigFor?.(accountId);
       return msg => {
         if (msg.type === 'rate_limit_event') recordClaudeRateLimitEvent(msg, accountId, cfg?.kiro ? 'kiro' : cfg ? 'api' : 'subscription', Date.now(), current);
@@ -1373,8 +1437,20 @@ export class GenericDelegateBackend implements DelegateBackend {
       if (scope) { scope.sessionId = sid; scope.activity = () => watchdog?.activity(); }
       activeId = sid;
       this.busy.set(sid, aid);
+      this.lastProcess.delete(sid);
+      let reportedPid: number | undefined;
+      const syncProcess = () => {
+        const proc = readProcessInfo(session, this.options.processInfo);
+        if (!proc) return;
+        this.recordProcess(sid, proc);
+        if (proc.pid !== reportedPid) {
+          reportedPid = proc.pid;
+          try { o.onPid?.(proc.pid); } catch { /* 记录不影响执行 */ }
+        }
+      };
       if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
       if (!stopped) o.onSession?.(sid, aid);
+      syncProcess();
       let model = info.model;
       if (!stopped && model) o.onModel?.({ model, effort: info.effort ?? null });
 
@@ -1454,10 +1530,12 @@ export class GenericDelegateBackend implements DelegateBackend {
           signal: ac.signal,
           onStopEvidence: o.onStopEvidence && (evidence => { if (!timeout) o.onStopEvidence?.(evidence); }),
           onEvent: (event) => {
+            syncProcess();
             if (!stopped) handleEvent(event);
             if (!stopped) watchdog?.event(event);
           },
         });
+        syncProcess();
         return this.turnResult(o, turn, translator, sid, aid, () => stopped);
       })()]);
       this.activeRuns.set(sid, turnPromise);
@@ -1484,6 +1562,10 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       try {
         if (session) {
+          if (activeId) {
+            const finalProc = readProcessInfo(session, this.options.processInfo);
+            if (finalProc) this.recordProcess(activeId, finalProc);
+          }
           const closing = session.close().catch(() => {});
           if (timeout && activeId) this.trackClosing(activeId, closing);
           else await closing;

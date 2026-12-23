@@ -133,7 +133,7 @@
 | 1 | 新用量开关是否一起去掉没有定。去掉后旧账本历史是启动时自动迁入，还是保留手动确认，也没有定 | 1、4 |
 | 2 | 旧翻译执行器 `translate/{claude,codex,pi,acp}Runner.ts` 是否在删除范围没有定。`evolve/triggerEval.ts` 还直接用 `createClaudeRunner` | 1、5 |
 | 3 | 账号服务和翻译直接使用旧 `CodexPool`、`AcpPool`，没有新实现可换 | 3、5 |
-| 4 | 通用委派后端没有 `prewarm`、`hold`、`forgetSession`、`processFor`。前两个只有旧 `claude/runner.ts` 调用，随它删除；后两个由 `delegate/jobs.ts` 按可选方法调用，不会报错。进程号只有 Claude 委派上报（`engine/host/delegateBackend.ts:1247`，文件头注释说完全不上报，已过时），其余引擎拿不到，`delegate/jobs.ts:4644`（`exclusivePidOf`）返回空，结束后的残留子进程检测不再生效。`processFor` 还用于登记和释放进程级浏览器身份，非 Claude 引擎缺了它有什么影响没有确认。需要定是否补上 | 3 |
+| 4 | 通用委派后端没有 `prewarm`、`hold`、`forgetSession`（前两个只有旧 `claude/runner.ts` 调用，随它删除；`forgetSession` 由 `delegate/jobs.ts` 按可选方法调用）。`GenericDelegateBackend` 已支持全部 7 个委派引擎经 `EngineSession.processInfo` / `options.processInfo` 上报 `onPid` 并实现 `processFor`（含独占性判断，不含旧进程池的 `browserCaller`；核对 `main` 可知旧链路仅 `AcpPool`/`CodexPool` 进程池需 `processFor.browserCaller`，新引擎各适配器均无进程级 `newProcessCaller()`，保持由 `DelegateJobs` 统一管理任务级 caller 即可）。尚待主开发在 `engine/contract.ts`、`engine/runtime/session.ts` 及 3 处适配器（`acp/session.ts`、`agy/driver.ts`、`codex/{driver,pool}.ts`）补齐 `processInfo()` 实现以完成真实 CLI 接线 | 3 |
 | 5 | `LegacySessionPort` 还没有实现，绑定旧会话的定时任务在旧执行器删除后无法执行 | 1、2 |
 | 6 | 旧主会话测试没有和新适配器测试逐条对应，尤其是 `runner.test.ts`、`engine/codex/codex.test.ts`、`engine/pi/pi.test.ts`、`engine/agy/agy.test.ts`。删之前要列清哪些行为没有新测试 | 2 |
 | 7 | 旧执行器承载的会话切到新引擎后的续接，只有合成数据测试，没有真实旧会话样本 | 2 |
