@@ -33,6 +33,8 @@ paths:
 
 - Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。普通 RPC 30 秒超时会让旧主会话提前放行下一轮（可能报 `Agent is already processing`），v2 则会关闭会话。两条主会话路径仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发。v2 自发轮从明确的自动压缩开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
 
+- 溢出压缩成功后压缩状态一直停在进行中，换号和交接排空等不到停止，10 分钟后被误判超时并中断 → Pi 只发一次 `compaction_end`，同时带 `result` 和 `willRetry: true`，后者指接着续跑原回合 → v2 驱动仅在没有 `result` 时才把 `willRetry` 当作压缩未结束（engine/adapters/pi/driver.ts）。
+
 - pi 主会话右栏上下文占用恒为 `0/0` → `piCapabilities.controlRequests` 漏声明 `get_context_usage` 导致 `Manager.fetchContext` 跳过查询，且创建 pi 引擎未传 `onContext` → 声明 `get_context_usage`、接线 `onContext` 并在 `request`/`fetchContext` 兜底缺失值与 RPC 失败（engine/pi/index.ts:56、392，claude/manager.ts:3930、4402）。
 
 - 自动压缩忽略定制指令 → 只改 event.customInstructions 不生效 → 3317519c 的 session_before_compact 在没有显式指令时调用 SDK，返回完整 compaction（engine/pi/ext/cosyee-pi.mjs:83）。

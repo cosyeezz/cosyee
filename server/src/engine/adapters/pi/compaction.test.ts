@@ -181,6 +181,30 @@ it('Pi 在 prompt 确认前自动压缩超过 30 秒，保留原轮直到 settle
   expect(f.events.filter(e => e.kind === 'turn.end')).toMatchObject([{ data: { outcome: 'ok' } }]);
 });
 
+it('Pi 溢出压缩成功后续跑原回合，压缩状态当场结束', async () => {
+  const { f, session, c, compactions } = await setup();
+  f.intercept = m => m.type === 'prompt';
+  await session.prompt(turn('长任务'));
+  c.reply(c.input.find(m => m.type === 'prompt')!);
+  c.send({ type: 'agent_start' });
+  c.send({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'context overflow' } });
+  c.send({ type: 'compaction_start', reason: 'overflow' });
+  c.send({ ...end, reason: 'overflow', aborted: false, willRetry: true });
+  expect(compactions()).toMatchObject([
+    { data: { trigger: 'auto', phase: 'running' } },
+    { data: { trigger: 'auto', phase: 'done', beforeTokens: 100, afterTokens: 12 } },
+  ]);
+  expect(f.events.some(e => e.kind === 'turn.end')).toBe(false);
+  await expect(session.prompt(turn('下一轮'))).rejects.toMatchObject({ code: 'CONFLICT' });
+  c.send({ type: 'agent_start' });
+  c.send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '完成' }], stopReason: 'stop' } });
+  c.send({ type: 'agent_settled' });
+  expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(1);
+  expect(f.events.filter(e => e.kind === 'turn.end')).toMatchObject([{ data: { outcome: 'ok' } }]);
+  await session.prompt(turn('下一轮'));
+  expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(2);
+});
+
 it('Pi 普通轮的自动失败不携带上次手动标记，也不禁用下一次压缩', async () => {
   const { f, session, c, compactions } = await setup();
   f.intercept = undefined;

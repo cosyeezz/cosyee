@@ -596,7 +596,8 @@ class PiSession extends Session {
         break;
       }
       case 'compaction_end': {
-        if (e.willRetry || (!this.trigger && (this.compactResult || this.compactBlocked))) break;
+        // 溢出压缩成功时 Pi 只发这一次，willRetry 指接着续跑原回合；没有结果才是压缩本身要重试。
+        if ((e.willRetry && !e.result) || (!this.trigger && (this.compactResult || this.compactBlocked))) break;
         const trigger = this.trigger ?? 'auto';
         const owner = trigger === 'manual' ? this.compactResult : undefined;
         const ok = !!e.result && !e.aborted && !e.errorMessage;
