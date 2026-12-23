@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { AccountRef, TopologyBinding } from '@cosyee/shared';
 import type { VmBrowserServices } from '../../browser/vm/entry.js';
 import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
+import { LockUnavailable } from '../../egress/lock.js';
 import { placementVm, virtualPlacement } from './virtualPlacement.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
 import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall } from '../contract.js';
@@ -64,6 +65,10 @@ export function isEgressBlockedError(error: unknown): error is EngineFault {
   return error instanceof EngineFault && error.code === 'EGRESS_BLOCKED';
 }
 
+function isLockHeldError(error: unknown): boolean {
+  return error instanceof LockUnavailable && error.reason === 'held';
+}
+
 export function formatEgressBlockedStartupMessage(error: EngineFault, home: string): string {
   if (error.message.includes('网络拓扑无法读取')) {
     const dir = path.resolve(home);
@@ -87,6 +92,48 @@ export function decideEngineV2StartupFailure(ctx: StartupFailureContext): Startu
     return { action: 'fallback', message: '[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试' };
   }
   return { action: 'reject' };
+}
+
+/**
+ * 唯一降级入口前的只读复核：仅当准备返回 fallback 时只读重读一次 TopologyStore。
+ * 只要仍有任何绑定（账号、浏览器或已删除的残留绑定）或拓扑读不出，一律拒绝启动、不降级。
+ */
+export async function resolveEngineV2StartupFailure(ctx: StartupFailureContext): Promise<StartupFailureAction> {
+  const decision = decideEngineV2StartupFailure(ctx);
+  if (decision.action !== 'fallback') return decision;
+  const lockHeld = isLockHeldError(ctx.error);
+  let config: Configuration;
+  try {
+    config = await new TopologyStore(ctx.home).read();
+  } catch (readError) {
+    const base = isEgressBlockedError(readError)
+      ? formatEgressBlockedStartupMessage(readError, ctx.home)
+      : formatEgressBlockedStartupMessage(fault('EGRESS_BLOCKED', '网络拓扑无法读取，已阻止启动'), ctx.home);
+    if (lockHeld) {
+      return {
+        action: 'reject',
+        message: `[engine-v2] 另一个进程占着网络拓扑，请先关掉占用的那个 Cosyee 进程再启动；${base.replace(/^\[engine-v2\]\s*/, '')}`,
+      };
+    }
+    return { action: 'reject', message: base };
+  }
+  if (config.bindings.length > 0) {
+    const summary = summarizeBindingsForLog(config.bindings);
+    if (lockHeld) {
+      return {
+        action: 'reject',
+        message: `[engine-v2] 另一个进程占着网络拓扑，请先关掉占用的那个 Cosyee 进程再启动；同时检测到仍有绑定未解除（${summary}），本机模式已拒绝启动且不降级到旧引擎。如需解除绑定，请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“网络拓扑”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`,
+      };
+    }
+    return {
+      action: 'reject',
+      message: formatEgressBlockedStartupMessage(
+        fault('EGRESS_BLOCKED', `执行环境与出口绑定不匹配，仍有绑定未解除（${summary}），已拒绝启动`),
+        ctx.home,
+      ),
+    };
+  }
+  return decision;
 }
 
 // Static while the topology write lock is held. Never infer direct from a missing VM binding.

@@ -382,9 +382,9 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
     if (owned) await owned.close();
     else await topology?.close();
     // 虚拟机模式及出口绑定/拓扑损坏不降级：旧引擎走本机网络，会绕过绑定的出口。
-    // 只重试执行环境打开失败或注册中心装配失败，不重复启动端口冲突等无关错误。
-    const { decideEngineV2StartupFailure } = await import('./engine/host/processPlacement.js');
-    const decision = decideEngineV2StartupFailure({
+    // 只重试执行环境打开失败或注册中心装配失败，且降级前只读重读一次拓扑确认无绑定、可读。
+    const { resolveEngineV2StartupFailure } = await import('./engine/host/processPlacement.js');
+    const decision = await resolveEngineV2StartupFailure({
       saved, cleaned, ownedOpened: !!owned, engineActive: features.engineV2.active, error, home,
     });
     if (decision.action === 'fallback') {

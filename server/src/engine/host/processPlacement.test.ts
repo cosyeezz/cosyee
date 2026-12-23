@@ -2,9 +2,11 @@ import { mkdtemp, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { LockUnavailable } from '../../egress/lock.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
 import {
   decideEngineV2StartupFailure, openProcessPlacement, parsePlacement, processBindings,
+  resolveEngineV2StartupFailure,
 } from './processPlacement.js';
 
 const account = { machine: 'local', type: 'codex', accountId: 'a' };
@@ -208,6 +210,200 @@ it('其他失败仍按原条件降级，无绑定时能打开，虚拟机模式�
       action: 'reject',
       message: '[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动',
     });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('锁被占用且有账号、浏览器或残留绑定时拒绝启动，先说占用再说绑定且不泄密', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-lock-bound-'));
+  try {
+    const store = new TopologyStore(root);
+    const baseNode = {
+      id: 'n1', name: '节点一', source: 'manual' as const,
+      proxy: { type: 'socks5' as const, server: '203.0.113.9', port: 1080, username: 'u', password: 'SECRET_PASSWORD_99' },
+    };
+    const baseSub = { id: 's1', name: '订阅一', url: 'https://sub.example/secret?key=SUB_SECRET_88', nodeCount: 0 };
+    const cases: Array<{ label: string; version: number; bindings: Configuration['bindings']; expectToken: string }> = [
+      {
+        label: '账号绑定', version: 1,
+        bindings: [{ kind: 'account', type: 'codex', accountId: 'a1', namespaceId: 'ns1' }],
+        expectToken: 'codex:a1',
+      },
+      {
+        label: '浏览器绑定', version: 2,
+        bindings: [{ kind: 'browser', profileId: 'prof-1', namespaceId: 'ns1' }],
+        expectToken: 'browser:prof-1',
+      },
+      {
+        label: '已删除账号/浏览器残留绑定', version: 3,
+        bindings: [
+          { kind: 'account', type: 'pi', accountId: 'deleted-acct@example.com', namespaceId: 'ns1' },
+          { kind: 'browser', profileId: 'deleted-prof', namespaceId: 'ns1' },
+        ],
+        expectToken: 'browser:deleted-prof',
+      },
+    ];
+
+    for (const c of cases) {
+      await store.write({
+        version: c.version,
+        nodes: [baseNode],
+        subscriptions: [baseSub],
+        namespaces: [{ id: 'ns1', name: '出口一', nodeId: 'n1' }],
+        bindings: c.bindings,
+      });
+      const release = await store.hold();
+      try {
+        let caught: unknown;
+        try {
+          await openProcessPlacement(root, 'direct');
+        } catch (e) {
+          caught = e;
+        }
+        expect(caught, c.label).toBeInstanceOf(LockUnavailable);
+        expect(caught, c.label).toMatchObject({ reason: 'held' });
+        const decision = await resolveEngineV2StartupFailure({
+          saved: 'direct', cleaned: true, ownedOpened: false, engineActive: true, error: caught, home: root,
+        });
+        expect(decision.action, c.label).toBe('reject');
+        const msg = decision.message ?? '';
+        const lockIdx = msg.indexOf('另一个进程占着网络拓扑');
+        const bindIdx = msg.indexOf('仍有绑定');
+        expect(lockIdx, c.label).toBeGreaterThanOrEqual(0);
+        expect(bindIdx, c.label).toBeGreaterThan(lockIdx);
+        expect(msg, c.label).toContain('关掉占用的那个 Cosyee 进程');
+        expect(msg, c.label).toContain('COSYEE_ENGINE_V2=off');
+        expect(msg, c.label).toContain('网络拓扑');
+        expect(msg, c.label).toContain(c.expectToken);
+        for (const secret of ['deleted-acct@example.com', '203.0.113.9', 'SECRET_PASSWORD_99', 'sub.example', 'SUB_SECRET_88']) {
+          expect(msg, c.label).not.toContain(secret);
+        }
+      } finally {
+        await release();
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('锁被占用且没有绑定（含文件不存在）时照旧降级', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-lock-empty-'));
+  try {
+    const store = new TopologyStore(root);
+    // 文件不存在
+    const release1 = await store.hold();
+    try {
+      let caught: unknown;
+      try {
+        await openProcessPlacement(root, 'direct');
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toMatchObject({ reason: 'held' });
+      const decision = await resolveEngineV2StartupFailure({
+        saved: 'direct', cleaned: true, ownedOpened: false, engineActive: true, error: caught, home: root,
+      });
+      expect(decision).toEqual({ action: 'fallback', message: expect.stringContaining('本次关闭新引擎重试') });
+    } finally {
+      await release1();
+    }
+
+    // 拓扑存在但 bindings 为空
+    await store.write({ version: 1, nodes: [], subscriptions: [], namespaces: [], bindings: [] });
+    const release2 = await store.hold();
+    try {
+      let caught: unknown;
+      try {
+        await openProcessPlacement(root, 'direct');
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toMatchObject({ reason: 'held' });
+      const decision = await resolveEngineV2StartupFailure({
+        saved: 'direct', cleaned: true, ownedOpened: false, engineActive: true, error: caught, home: root,
+      });
+      expect(decision).toEqual({ action: 'fallback', message: expect.stringContaining('本次关闭新引擎重试') });
+    } finally {
+      await release2();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('锁出错且拓扑文件损坏时拒绝启动，沿用恢复提示且文件逐字节不变', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-lock-corrupt-'));
+  try {
+    const file = join(root, 'network-topology.json');
+    const raw = Buffer.from('{corrupt-\x00-topology', 'utf8');
+    await writeFile(file, raw);
+    const store = new TopologyStore(root);
+    const release = await store.hold();
+    try {
+      let caught: unknown;
+      try {
+        await openProcessPlacement(root, 'direct');
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toMatchObject({ reason: 'held' });
+      const heldDecision = await resolveEngineV2StartupFailure({
+        saved: 'direct', cleaned: true, ownedOpened: false, engineActive: true, error: caught, home: root,
+      });
+      expect(heldDecision.action).toBe('reject');
+      expect(heldDecision.message).toContain('另一个进程占着网络拓扑');
+      expect(heldDecision.message).toContain('network-topology.json');
+      expect(heldDecision.message).toContain(resolve(root));
+      expect(heldDecision.message).toContain('备份恢复');
+      expect(heldDecision.message).toContain('本机网络');
+
+      const damagedDecision = await resolveEngineV2StartupFailure({
+        saved: 'direct', cleaned: true, ownedOpened: false, engineActive: true,
+        error: new LockUnavailable('damaged'), home: root,
+      });
+      expect(damagedDecision.action).toBe('reject');
+      expect(damagedDecision.message).toContain('network-topology.json');
+      expect(damagedDecision.message).toContain(resolve(root));
+      expect(damagedDecision.message).toContain('备份恢复');
+      expect(damagedDecision.message).toContain('本机网络');
+      expect(await readFile(file)).toEqual(raw);
+    } finally {
+      await release();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('非锁原因（如注册中心装配失败）且有绑定时拒绝启动，无绑定时照旧降级', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cosyee-pp-nonlock-'));
+  try {
+    const store = new TopologyStore(root);
+    await store.write({
+      version: 1,
+      nodes: [{ id: 'n1', name: '节点一', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.9', port: 1080 } }],
+      subscriptions: [],
+      namespaces: [{ id: 'ns1', name: '出口一', nodeId: 'n1' }],
+      bindings: [{ kind: 'account', type: 'codex', accountId: 'a1', namespaceId: 'ns1' }],
+    });
+    const boundDecision = await resolveEngineV2StartupFailure({
+      saved: 'direct', cleaned: true, ownedOpened: true, engineActive: false,
+      error: new Error('registry assembly failed'), home: root,
+    });
+    expect(boundDecision.action).toBe('reject');
+    expect(boundDecision.message).not.toContain('另一个进程占着网络拓扑');
+    expect(boundDecision.message).toContain('仍有绑定');
+    expect(boundDecision.message).toContain('codex:a1');
+    expect(boundDecision.message).toContain('COSYEE_ENGINE_V2=off');
+
+    await store.write({ version: 2, nodes: [], subscriptions: [], namespaces: [], bindings: [] });
+    const emptyDecision = await resolveEngineV2StartupFailure({
+      saved: 'direct', cleaned: true, ownedOpened: true, engineActive: false,
+      error: new Error('registry assembly failed'), home: root,
+    });
+    expect(emptyDecision).toEqual({ action: 'fallback', message: expect.stringContaining('本次关闭新引擎重试') });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -111,7 +111,7 @@ paths:
 
 - 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
-- 进程放置由受信启动方打开，持有拓扑锁直到关闭。direct 遇账号或浏览器绑定（或拓扑文件损坏）均报 `EGRESS_BLOCKED` 拒绝启动且绝不降级到旧引擎（`decideEngineV2StartupFailure`），提示原因与 `COSYEE_ENGINE_V2=off` 或修复 `network-topology.json` 的步骤；其他非出口类失败仍仅在本机模式降级一次。保存 `engineV2` 设置时只要结果不是“开启且为虚拟机”，会在 `writing` 占位内重读拓扑并拒绝未解除的账号/浏览器绑定或损坏配置。wsl2 要求固定的 Codex 与 Pi 版本、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定。此模块本身不启用服务，宿主直连也仍受系统代理影响。
+- 进程放置由受信启动方打开，持有拓扑锁直到关闭。direct 遇账号或浏览器绑定（或拓扑文件损坏）均报 `EGRESS_BLOCKED` 拒绝启动且绝不降级到旧引擎（`decideEngineV2StartupFailure`），提示原因与 `COSYEE_ENGINE_V2=off` 或修复 `network-topology.json` 的步骤；其他非出口类失败在准备降级前会经 `resolveEngineV2StartupFailure` 只读重读一次 `TopologyStore`（覆盖锁被占用、注册中心装配失败等所有降级入口），只要仍有绑定（含已删除的残留绑定）或拓扑读不出即拒绝启动，无绑定才在本机模式降级一次。保存 `engineV2` 设置时只要结果不是“开启且为虚拟机”，会在 `writing` 占位内重读拓扑并拒绝未解除的账号/浏览器绑定或损坏配置。wsl2 要求固定的 Codex 与 Pi 版本、已停机的专用发行版和匹配的本机账号绑定。VM 桥接复用同一网络、闸门和账号绑定。此模块本身不启用服务，宿主直连也仍受系统代理影响。
 
 - 停止委派时，直接投递的消息按原轮次等开轮或投递结束。已受理但未开轮的队首和恢复批次仍受保护，不能撤回，也不必等待开轮。驱动等待接收期间允许中断已发布的原轮次，真实队列撤回仍串行。停止请求不代表中断成功，终态以驱动事件为准。迟到的停止不得作用于下一轮。见 server/src/engine/runtime/promptControl.test.ts。
 
