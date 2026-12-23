@@ -1,10 +1,8 @@
 import type { EngineEvent, ToolCallRecord } from '@cosyee/shared';
-import { toolCallSummary } from '../../claude/runner.js';
 import type { Monitor } from '../../evolve/monitor.js';
 
 type Json = Record<string, unknown>;
 
-const MONITOR_ERROR_MAX = 500;
 const SEEN_LIMIT = 2000;
 
 export type MainEvolveMonitor = Pick<Monitor, 'start' | 'end' | 'cancelOpen'>;
@@ -23,23 +21,14 @@ export interface SessionEvolveMonitor {
   cancelOpen(): void;
 }
 
-function toolResultErrorSummary(block: Json): string | undefined {
-  let raw = '';
-  if (typeof block.content === 'string') {
-    raw = block.content;
-  } else if (Array.isArray(block.content)) {
-    const parts: string[] = [];
-    for (const part of block.content) {
-      if (typeof part === 'string') parts.push(part);
-      else if (part && typeof part === 'object' && typeof (part as Json).text === 'string') {
-        parts.push((part as Json).text as string);
-      }
-    }
-    raw = parts.join('\n');
-  }
-  const text = raw.replace(/\s+/g, ' ').trim();
-  if (!text) return undefined;
-  return text.length > MONITOR_ERROR_MAX ? text.slice(0, MONITOR_ERROR_MAX) : text;
+// 不从任意字符串取样；保留等待判定所需标志和数值范围。
+function monitorSummary(tool: string, input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const fields = input as Json;
+  if (tool === 'Bash' && fields.run_in_background === true) return 'run_in_background';
+  if (tool !== 'Read') return '';
+  return ['offset', 'limit'].filter(key => Number.isSafeInteger(fields[key]))
+    .map(key => `${key}=${fields[key]}`).join(' ');
 }
 
 /**
@@ -83,7 +72,7 @@ export function createSessionEvolveMonitor(options: SessionEvolveMonitorOptions)
           scope: 'main',
           backend,
           tool: name,
-          summary: toolCallSummary(name, b.input),
+          summary: monitorSummary(name, b.input),
           startedAt,
         });
       }
@@ -97,7 +86,7 @@ export function createSessionEvolveMonitor(options: SessionEvolveMonitorOptions)
         const b = item as Json;
         if (b.type !== 'tool_result' || typeof b.tool_use_id !== 'string' || !b.tool_use_id) continue;
         const isError = b.is_error === true;
-        monitor.end(b.tool_use_id, isError ? 'error' : 'ok', isError ? toolResultErrorSummary(b) : undefined, at);
+        monitor.end(b.tool_use_id, isError ? 'error' : 'ok', isError ? 'tool_error' : undefined, at);
       }
     }
   }
