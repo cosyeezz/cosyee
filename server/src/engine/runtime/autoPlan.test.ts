@@ -50,7 +50,17 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true);
 }
 
-it('计划模式会话里的无人值守消息临时退出计划模式，回合结束后恢复，公开状态一直是计划模式', async () => {
+async function snapshotMode(s: { events(): AsyncIterable<{ kind: string; data: unknown }> }) {
+  for await (const event of s.events()) {
+    if (event.kind === 'snapshot') {
+      return (event.data as { state: { settings: { permissionMode?: string } } }).state.settings.permissionMode;
+    }
+    break;
+  }
+  return undefined;
+}
+
+it('计划模式会话里的无人值守消息本轮公开临时自动，回合结束后恢复，刷新快照一致', async () => {
   const { f, calls } = host();
   const engine = await f.registry.get(f.type);
   const s = await engine.open({ sessionId: 's', cwd: f.cwd });
@@ -60,17 +70,20 @@ it('计划模式会话里的无人值守消息临时退出计划模式，回合�
   await s.send(msg('run-1', true));
   await until(() => !!s.state().turn);
   expect(calls).toEqual([true, false]);
-  expect(s.state().settings.permissionMode).toBe('plan');
+  expect(s.state().settings.permissionMode).toBe('auto');
+  expect(await snapshotMode(s)).toBe('auto');
   f.release('g');
   await until(() => s.state().lastTurn?.messageIds.includes('run-1') === true && calls.length === 3);
   expect(calls).toEqual([true, false, true]);
   expect(s.state().settings.permissionMode).toBe('plan');
+  expect(await snapshotMode(s)).toBe('plan');
 
   // 普通消息不切换
   f.script([{ kind: 'text', text: '好' }]);
   await s.send(msg('user-1'));
   await until(() => s.state().lastTurn?.messageIds.includes('user-1') === true);
   expect(calls).toEqual([true, false, true]);
+  expect(s.state().settings.permissionMode).toBe('plan');
 });
 
 it('临时自动期间用户退出计划模式，回合结束后不再切回', async () => {
@@ -133,4 +146,22 @@ it.each(['codex', 'pi', 'agy'] as const)('非 Claude 会话（%s）收到 meta.a
   await until(() => s.state().lastTurn?.messageIds.includes('run-1') === true);
   expect(calls).toEqual([true]);
   expect(s.state().settings.permissionMode).toBe('plan');
+});
+
+it('临时自动本轮中途驱动崩溃退出，公开状态和刷新快照回到计划模式', async () => {
+  const { f, calls } = host();
+  const engine = await f.registry.get(f.type);
+  const s = await engine.open({ sessionId: 's', cwd: f.cwd });
+  await s.invoke('plan', 'set', { on: true });
+  f.script([{ kind: 'gate', id: 'g' }, { kind: 'crash' }]);
+  await s.send(msg('run-1', true));
+  await until(() => !!s.state().turn);
+  expect(calls).toEqual([true, false]);
+  expect(s.state().settings.permissionMode).toBe('auto');
+  expect(await snapshotMode(s)).toBe('auto');
+
+  f.release('g');
+  await until(() => s.state().status === 'exited');
+  expect(s.state().settings.permissionMode).toBe('plan');
+  expect(await snapshotMode(s)).toBe('plan');
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, createEngineSessionState, type CompressionProgress, type ConfigureSession, type EngineError, type EngineEvent,
-  type EngineMessage, type EngineQueueItem, type EngineUsage, type PromptReply, type QueueItem,
+  type EngineMessage, type EngineQueueItem, type EngineUsage, type PermissionMode, type PromptReply, type QueueItem,
   type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
@@ -46,6 +46,8 @@ export interface V2MainOptions {
   onCompression?(progress: CompressionProgress): void;
   /** 到线或模型请求时能否开始压缩（交接、换号期间不能） */
   compactAllowed?(): boolean;
+  /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
+  onTemporaryMode?(permissionMode: PermissionMode): void;
 }
 export interface V2MainEngine extends MainEngine {
   promptPermissionMode?: string;
@@ -442,10 +444,19 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (state.settings !== prior.settings) {
       const { model, effort, permissionMode } = state.settings;
       hooks.onSettings({ model, effort: effort ?? undefined });
-      if (permissionMode && permissionMode !== prior.settings.permissionMode) {
-        config = { ...config, permissionMode };
-        if (applied) applied.permissionMode = permissionMode;
-        hooks.onMode?.(permissionMode);
+      const temporary = session instanceof Session && (
+        event.kind === 'settings' ? session.isTemporaryModeEvent(event.seq) : session.autoPermission
+      );
+      if (permissionMode) {
+        if (temporary) {
+          if (permissionMode !== prior.settings.permissionMode) options.onTemporaryMode?.(permissionMode);
+        } else if (permissionMode !== (applied?.permissionMode ?? config.permissionMode)) {
+          config = { ...config, permissionMode };
+          if (applied) applied.permissionMode = permissionMode;
+          hooks.onMode?.(permissionMode);
+        } else if (prior.settings.permissionMode !== undefined && permissionMode !== prior.settings.permissionMode) {
+          options.onTemporaryMode?.(permissionMode);
+        }
       }
     }
     if (state.phase !== prior.phase || state.phaseToolUseId !== prior.phaseToolUseId) {

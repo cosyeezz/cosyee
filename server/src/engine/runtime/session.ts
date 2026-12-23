@@ -152,10 +152,21 @@ export class Session implements EngineSession {
   private interruptedTurn?: string;
   /** 为停止回合而退出，随后会自己重启并续发排队消息，不算会话结束 */
   resuming = false;
-  /** 驱动为一条无人值守消息（meta.auto）临时退出了计划模式。公开状态仍是计划模式，回合结束后恢复 */
+  /** 驱动为一条无人值守消息（meta.auto）临时退出了计划模式。本轮公开显示 auto，回合结束/失败/退出时恢复 plan */
   private autoTurn = false;
+  /** 记录临时自动权限切入/恢复发布的 settings 事件序号，供宿主区分不落盘的界面同步 */
+  private readonly temporaryModeSeqs = new Set<number>();
   /** 驱动当前按临时自动权限执行，宿主按本轮实际模式判断计划模式限制 */
   get autoPermission() { return this.autoTurn; }
+  /** 该序号的 settings 事件是否属于临时自动权限切入或恢复（宿主据此只同步界面、不改保存配置） */
+  isTemporaryModeEvent(seq: number) { return this.temporaryModeSeqs.has(seq); }
+  private recordTemporaryModeSeq(seq: number) {
+    this.temporaryModeSeqs.add(seq);
+    if (this.temporaryModeSeqs.size > 64) {
+      const oldest = this.temporaryModeSeqs.values().next().value;
+      if (oldest !== undefined) this.temporaryModeSeqs.delete(oldest);
+    }
+  }
   private hostClosing = false;
   private suspended?: string;
   private readonly compaction: CompactionWatchdog;
@@ -1186,8 +1197,13 @@ export class Session implements EngineSession {
       const held = this.current.requests.filter(r => r.stale && ids.has(r.requestId));
       this.replacements = held.length ? new Map(held.map(r => [r, undefined] as const)) : undefined;
     }
+    const wasAutoTurn = this.autoTurn;
     this.live = undefined;
     this.autoTurn = false;
+    if (wasAutoTurn && this.current.settings.permissionMode !== 'plan') {
+      const published = this.stream.publish('settings', { permissionMode: 'plan' });
+      this.recordTemporaryModeSeq(published.seq);
+    }
     this.tools.clear();
     const leave = this.leave!;
     this.leave = undefined;
@@ -1228,10 +1244,11 @@ export class Session implements EngineSession {
       return;
     }
     if (event.kind === 'settings' && this.autoTurn && fromDriver && event.data.permissionMode !== undefined) {
-      // 临时自动权限不公开，宿主也就不会把它保存成会话模式。
-      const { permissionMode: _, ...rest } = event.data;
-      if (!Object.keys(rest).length) return;
-      event = { ...event, data: rest };
+      // 临时自动期间的权限模式变动对外公开以便同步界面，同时记下序号避免宿主改写保存配置。
+      const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
+      const published = this.stream.publish('settings', event.data, ts);
+      this.recordTemporaryModeSeq(published.seq);
+      return;
     }
     const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
     const id = this.sessionId;
@@ -1644,7 +1661,7 @@ export class Session implements EngineSession {
   }
 
   /**
-   * 计划模式会话里的无人值守消息只在本轮用自动权限，不改公开状态，不保存。
+   * 计划模式会话里的无人值守消息只在本轮用自动权限，不保存配置，公开状态在本轮显示 auto，结束/失败/退出时推回 plan。
    * 不用切换时同步返回，不在最后一次检查和 prompt 之间多让出一次。
    */
   private alignPlan(live: DriverSession, item: EngineQueueItem): Promise<void> | undefined {
@@ -1652,9 +1669,23 @@ export class Session implements EngineSession {
     if (this.engine.type !== 'claude' || !live.plan) return;
     const auto = item.meta?.auto === true;
     if (auto && !this.autoTurn && this.current.settings.permissionMode === 'plan') {
-      // 先置标志，驱动发出的模式事件才会被吞掉。
+      // 先置标志，驱动发出的模式事件才会记为临时界面同步，不改保存配置。
       this.autoTurn = true;
-      return live.plan(false).catch(error => { this.autoTurn = false; throw error; });
+      return live.plan(false).then(() => {
+        if (this.live === live && this.autoTurn && this.current.settings.permissionMode !== 'auto') {
+          const published = this.stream.publish('settings', { permissionMode: 'auto' });
+          this.recordTemporaryModeSeq(published.seq);
+        }
+      }, error => {
+        if (this.live === live) {
+          this.autoTurn = false;
+          if (this.current.settings.permissionMode !== 'plan') {
+            const published = this.stream.publish('settings', { permissionMode: 'plan' });
+            this.recordTemporaryModeSeq(published.seq);
+          }
+        }
+        throw error;
+      });
     }
     if (!auto && this.autoTurn) return this.restorePlan(live);
   }
@@ -1662,7 +1693,13 @@ export class Session implements EngineSession {
   private async restorePlan(live = this.live) {
     if (!this.autoTurn || !live?.plan) return;
     await live.plan(true);
-    if (this.live === live) this.autoTurn = false;
+    if (this.live === live) {
+      if (this.current.settings.permissionMode !== 'plan') {
+        const published = this.stream.publish('settings', { permissionMode: 'plan' });
+        this.recordTemporaryModeSeq(published.seq);
+      }
+      this.autoTurn = false;
+    }
   }
 
   /** 失败保留标志，下一条消息开轮前再试 */
@@ -1670,18 +1707,17 @@ export class Session implements EngineSession {
     void this.serial(() => this.restorePlan()).catch(() => {});
   }
 
-  /** 用户明确切换计划模式。临时自动权限期间关计划要等驱动确认后再清标志并公开 */
+  /** 用户明确切换计划模式。临时自动权限期间关计划要等驱动确认后再清标志并转为正式 auto */
   async setPlan(live: DriverSession, on: boolean) {
     supported(live.plan);
     if (this.autoTurn && this.live === live) {
-      // 公开状态本来就是计划模式，开计划等本轮结束后恢复。
+      // 用户要求保持计划模式，等本轮结束后恢复。
       if (on) return;
       await live.plan(false);
       if (this.live === live && this.autoTurn) {
         this.autoTurn = false;
-        if (this.current.settings.permissionMode !== 'auto') {
-          this.stream.publish('settings', { permissionMode: 'auto' });
-        }
+        // 显式发布一次非临时 settings，通知宿主将临时自动转为正式保存配置。
+        this.stream.publish('settings', { permissionMode: 'auto' });
       }
       return;
     }
