@@ -278,7 +278,7 @@ const SIM_ANSWER =
   Array.from({ length: 8 }, (_, i) => `${i + 1}. 第 ${i + 1} 条结论：模拟文字不断追加，列表会越来越长。`).join('\n') +
   '\n\n```ts\nconst done = true;\nconsole.log("流式结束");\n```\n\n以上。';
 
-type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_switch' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected';
+type StopPreset = 'none' | 'waiting' | 'rate_limit' | 'rate_limit_switch' | 'rate_limit_handoff' | 'quota_stopped' | 'retrying' | 'reconnected' | 'undelivered';
 type PromptPreset = 'none' | 'stale-plan' | 'stale-question';
 
 function makeStopPreset(preset: StopPreset): StopInfo | null {
@@ -348,6 +348,15 @@ function makeStopPreset(preset: StopPreset): StopInfo | null {
         state: 'stopped',
         at: now - 30_000,
       };
+    case 'undelivered':
+      return {
+        kind: 'fatal',
+        reason: '上一条消息可能没有送达，请选择重新发送或放弃',
+        attempts: 0,
+        state: 'stopped',
+        undelivered: 'dev-undelivered',
+        at: now - 30_000,
+      };
   }
 }
 
@@ -394,7 +403,7 @@ function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queu
   const p = sp.get('prompt');
   const q = sp.get('queue');
   const stop: StopPreset =
-    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_switch' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' ? s : 'waiting';
+    s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_switch' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' || s === 'undelivered' ? s : 'waiting';
   const prompt: PromptPreset =
     p === 'none' || p === 'stale-plan' || p === 'stale-question' ? p : 'stale-plan';
   const queue = q === '0' || q === 'false' ? false : true;
@@ -402,6 +411,7 @@ function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queu
 }
 
 function initialTurns(): Turn[] {
+  if (new URLSearchParams(window.location.search).get('turns') === '0') return [];
   const many = new URLSearchParams(window.location.search).get('many') === '1';
   if (!many) return [...mockTurns, PANEL_DEMO];
   return [...mockTurns.filter((t) => t.id !== 'turn-subagents'), manySubagentsTurn, PANEL_DEMO];
@@ -629,6 +639,7 @@ export default function FlowDev() {
             ['quota_stopped', '额度停止'],
             ['retrying', '正在自动重试'],
             ['reconnected', '重连后恢复'],
+            ['undelivered', '不确定是否送达'],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -676,6 +687,7 @@ export default function FlowDev() {
           meta={DEV_SESSION_META}
           onReply={(quote, reply) => setLastReply({ quote, reply })}
           stop={stopInfo}
+          onResolveDelivery={(id, action) => setRecoveryLog(`${action === 'resend' ? '重新发送' : '放弃'}：${id}`)}
           onRetryNow={() => {
             setStopPreset('retrying');
             setStopInfo((prev) =>

@@ -224,6 +224,12 @@ export class Compaction {
     return true;
   }
 
+  /** 会话已回退，等着带回的内容作废 */
+  reset(): void {
+    if (this.active) this.finish('已取消');
+    else if (this.record) this.clear();
+  }
+
   /** 加载会话或解除等待重启后接着做 */
   recover(): void {
     if (this.closed || this.io.suspended()) return;

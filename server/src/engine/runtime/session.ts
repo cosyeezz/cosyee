@@ -11,10 +11,10 @@ import {
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
 import { HeldQueue } from './heldQueue.js';
-import { configure, invoke } from './operations.js';
+import { configure, invoke, settleRewind } from './operations.js';
 import { SessionEvents } from './events.js';
 import { StartAttempt } from './startAttempt.js';
-import { bindingDigest, retryReceipt, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
+import { bindingDigest, retryReceipt, type DeliveryChoice, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
 
@@ -149,6 +149,7 @@ export class Session implements EngineSession {
   };
   private stopping = false;
   private hostClosing = false;
+  private suspended?: string;
   private readonly compaction: CompactionWatchdog;
   private notifications: EngineEvent[] = [];
   private persistDepth = 0;
@@ -177,6 +178,7 @@ export class Session implements EngineSession {
       }
       return event;
     };
+    this.unsettledRewind = !record.ephemeral && this.store.intents('rewind', this.sessionId)[0]?.step === 'started';
     this.compaction = new CompactionWatchdog({
       publish: (data) => this.stream.publish('compaction', data),
       currentTurnId: () => this.current.turn?.turnId,
@@ -316,6 +318,30 @@ export class Session implements EngineSession {
     if (!this.store.enqueueBound(this.sessionId, item, this.record)) {
       this.writeBound(() => {}, false, this.record, this.record, true);
     }
+  }
+
+  /** 有一次回退没等到结果，处理别的操作前要先结清 */
+  unsettledRewind = false;
+
+  /** 回退后作废待发输入和未决投递，等待重启的除外。须在事务内调用，提交后再执行返回的清理。 */
+  discardInputs(): () => void {
+    const { store, sessionId, current: { queue }, unknown, unsent } = this;
+    const keep = queue.filter(item => item.heldReason === 'restart' && !unknown.has(item.messageId));
+    if (this.persistent) {
+      for (const attempt of new Set(store.receipts.blocked(sessionId).map(row => row.attempt))) {
+        store.receipts.resolve(sessionId, attempt, 'discard');
+      }
+      for (const item of queue) {
+        const id = item.messageId;
+        if (keep.includes(item) || unknown.has(id)) continue;
+        if (unsent?.has(id)) store.acknowledge(sessionId, id);
+        else store.receipts.withdraw(sessionId, id);
+      }
+    }
+    return () => {
+      unknown.clear();
+      this.queue(keep, true);
+    };
   }
 
   saveConfiguration(record: RecordData, apply: (saved: RecordData) => void) {
@@ -471,7 +497,7 @@ export class Session implements EngineSession {
   }
 
   // 只处置调用时可见的最早一组占用。活驱动仍可能补报 start，不能靠超时或报错判定它已退出。
-  async resolveUnknown(messageId: string, action: 'resend' | 'discard', ready?: () => boolean): Promise<boolean> {
+  async resolveUnknown(messageId: string, action: DeliveryChoice, ready?: () => boolean): Promise<boolean> {
     const captured = this.unknown.get(messageId);
     const { generation, live, leave, startup, record } = this;
     const { queue: before, lastTurn } = this.current;
@@ -494,7 +520,7 @@ export class Session implements EngineSession {
     const eligible = captured && !activeAttempts.has(captured.attempt) && current(before);
     const resolved = await this.serial(async () => {
       if (!eligible || !captured || activeAttempts.has(captured.attempt) || this.unknown.get(messageId) !== captured
-          || !sameDriver() || !current(before) || (action !== 'resend' && action !== 'discard')) return false;
+          || !sameDriver() || !current(before) || !['resend', 'discard', 'confirm'].includes(action)) return false;
       const { store, sessionId } = this;
       const { attempt } = captured;
       const members = before.filter(item => this.unknown.get(item.messageId)?.attempt === attempt);
@@ -509,6 +535,7 @@ export class Session implements EngineSession {
             || group.some(({ item }, i) => this.unknown.get(item.messageId)?.item !== members[i]
               || active[index + i] !== members[i])
             || (action === 'resend' && !store.receipts.matchesBinding(sessionId, attempt, JSON.stringify([account, cwd])))) return false;
+        if (action === 'confirm') this.adoptDelivery(attempt, members);
         const result = store.receipts.resolve(sessionId, attempt, action);
         if (!result) return false;
         if (result.length !== (action === 'resend' ? group.length : 0)
@@ -537,6 +564,21 @@ export class Session implements EngineSession {
       await this.resumeQueue(() => allowed() && (!ready || ready()) && allowed());
     }
     return true;
+  }
+
+  /** 引擎已收下但没等到开轮回执：补记成中断回合，由重启续跑接着做，不重发原文。 */
+  private adoptDelivery(attempt: string, items: readonly EngineQueueItem[]) {
+    const { store, sessionId, record } = this;
+    const turn = store.receipts.turnOf(sessionId, attempt);
+    if (!turn) return;
+    const known = store.hasTurn(sessionId, turn.turnId);
+    if (turn.steer && !known) return;
+    if (!known) {
+      const messageIds = items.map(item => item.messageId);
+      store.start(sessionId, { turnId: turn.turnId, messageIds, startedAt: Date.now(), startedBy: 'message' },
+        record.account.type === 'claude' ? messageIds[0] : undefined);
+    }
+    for (const item of items) store.user(record, turn.turnId, item, turn.steer ? 'next' : 'start');
   }
 
   // 只在装载和改队时计算。可见队列仍是恢复守卫捕获的完整快照。
@@ -902,7 +944,7 @@ export class Session implements EngineSession {
           // 保留待答时由 end 的补时间 UPDATE 核对绑定，失败后才需要复查。
           verify = keep;
           this.store.end(this.sessionId, turn, data, ts,
-            hostClosing && data.outcome === 'interrupted', saved, this.record);
+            (hostClosing || this.suspended === turn.turnId) && data.outcome === 'interrupted', saved, this.record);
           verify = false;
         });
       } catch (error) {
@@ -1939,7 +1981,22 @@ export class Session implements EngineSession {
     });
   }
 
+  /** 换号或重启前停下当前回合。执行标记留在库里，之后凭它续跑 */
+  suspend(): Promise<boolean> {
+    const stopped = this.interrupt();
+    this.suspended = this.current.turn?.turnId;
+    return stopped;
+  }
+
+  /** 不用续跑了，停下的回合按普通中断收尾 */
+  unsuspend() {
+    const id = this.suspended;
+    this.suspended = undefined;
+    if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
+  }
+
   interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
+    this.suspended = undefined;
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -2072,6 +2129,7 @@ export class Session implements EngineSession {
     return !!this.current.turn && !!this.live?.steer && this.engine.has('steer') && !this.hasBlocked;
   }
 
+  settleRewind() { return this.serial(() => settleRewind(this)); }
   configure(patch: ConfigureSession) { return this.serial(() => configure(this, patch)); }
   refresh() {
     void this.configure({ resources: {} }).catch(() => {

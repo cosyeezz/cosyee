@@ -1,0 +1,192 @@
+// 投递中途断电：按引擎自己的历史判断有没有送达，查不清才交给用户选。
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Store } from '../runtime/store.js';
+import { crashFixture, SID, until, type Host } from './crashFixture.js';
+
+let f: ReturnType<typeof crashFixture>;
+beforeEach(() => { f = crashFixture(); });
+afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1)); await f.dispose(); });
+
+const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
+const settled = (h: Host) => until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID)
+  && h.manager['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+const append = (home: string, row: object) => {
+  const file = f.historyOf(home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, JSON.stringify(row) + '\n');
+};
+const userRow = (uuid: string, text: string) => ({ type: 'user', uuid, parentUuid: null, sessionId: SID, cwd: f.cwd,
+  message: { role: 'user', content: [{ type: 'text', text }] } });
+const boundary = { type: 'system', subtype: 'compact_boundary', uuid: M(9), parentUuid: null, sessionId: SID };
+
+/** 先正常跑完 before 条，再在下一条刚占位、还没写给引擎时断电 */
+async function crashOnSend(before: number, more: string[] = []) {
+  const h = f.boot();
+  for (let n = 1; n <= before; n++) {
+    h.send('第' + n, M(n), n === 1);
+    await until(() => f.received().length === n);
+    await settled(h);
+  }
+  const copy = f.crashAt(h.store.receipts, 'reserve');
+  h.send('断电', M(5), !before);
+  more.forEach((text, i) => h.send(text, M(6 + i)));
+  const home = await copy;
+  await h.close();
+  f.clear();
+  return home;
+}
+async function recover(home: string) {
+  const h = f.boot(home);
+  h.manager.startRecovery();
+  return h;
+}
+const choose = (h: Host, action: 'resend' | 'discard', messageId = M(5)) => h.manager['resolveDelivery'](SID, messageId, action);
+
+it.each([0, 1])('此前 %i 轮，历史里没有这条：自动放回队列并只发一次', async before => {
+  const h = await recover(await crashOnSend(before));
+  await until(() => f.received().length === 1);
+  await settled(h);
+  expect(f.received()).toEqual(['断电']);
+  expect(f.starts().at(-1)?.resume).toBe(before > 0);
+  expect(h.stop).toBeNull();
+  expect(h.store.receipts.pendingSessions()).toEqual([]);
+});
+
+it.each([0, 1])('此前 %i 轮，历史里已有这条：续跑中断回合，不重发原文', async before => {
+  const home = await crashOnSend(before);
+  append(home, userRow(M(5), '断电'));
+  const h = await recover(home);
+  await until(() => f.received().length === 1);
+  await settled(h);
+  expect(f.received()).toHaveLength(1);
+  expect(f.received()[0]).not.toBe('断电');
+  expect(f.received()[0]).not.toContain('原文如下');
+  expect(f.starts().at(-1)?.resume).toBe(true);
+  expect(h.stop).toBeNull();
+});
+
+it.each(['resend', 'discard'] as const)('历史压缩过，查不清：停下等用户选 %s，之后的消息按序发出', async action => {
+  const home = await crashOnSend(1);
+  append(home, boundary);
+  const h = await recover(home);
+  await until(() => h.stop?.undelivered);
+  expect(h.stop).toMatchObject({ state: 'stopped', undelivered: M(5) });
+  h.send('后来一', M(6));
+  h.send('后来二', M(7));
+  await until(() => !h.store.hasStaged(SID) && h.manager['runners'].get(SID)?.status === 'idle');
+  expect(h.stop?.undelivered).toBe(M(5));
+  expect(f.received()).toEqual([]);
+  await expect(choose(h, action, M(6))).rejects.toThrow('已处理');
+  await choose(h, action);
+  await until(() => f.received().join().includes('后来二'));
+  await settled(h);
+  expect(f.received()).toEqual([...(action === 'resend' ? ['断电'] : []), '后来一', '后来二']);
+  expect(h.stop).toBeNull();
+  await expect(choose(h, action)).rejects.toThrow('已处理');
+});
+
+it('未决停止记录重启后仍在，仍可选择', async () => {
+  const home = await crashOnSend(1);
+  append(home, boundary);
+  const first = await recover(home);
+  await until(() => first.stop?.undelivered);
+  await first.state.idle(); // 停止记录是异步写盘的
+  const again = f.crash();
+  await first.close();
+  const h = f.boot(again);
+  expect(h.stop?.undelivered).toBe(M(5));
+  h.manager.startRecovery();
+  await until(() => !h.manager.hasPendingResume(SID) && h.stop?.undelivered);
+  expect(f.received()).toEqual([]);
+  await choose(h, 'resend');
+  await until(() => f.received().length === 1);
+  await settled(h);
+  expect(f.received()).toEqual(['断电']);
+});
+
+it.each([
+  [false, false], [true, false], [false, true], [true, true],
+])('首条消息断电，引擎编号已记=%s、历史文件已有=%s：都能继续', async (native, file) => {
+  const home = await crashOnSend(0);
+  const store = new Store(f.databaseOf(home));
+  const row = store.get(SID)!;
+  expect(store.save({ ...row, native: native ? { kind: 'claude', id: SID } : undefined }, row, 'nativeStart')).toBeTruthy();
+  store.close();
+  if (file) append(home, userRow(M(5), '断电'));
+  const h = await recover(home);
+  await until(() => f.received().length === 1);
+  await settled(h);
+  expect(f.starts().at(-1)?.resume).toBe(file);
+  expect(f.received()[0] === '断电').toBe(!file);
+  expect(h.stop).toBeNull();
+});
+
+it('引擎库已确认开轮、引擎历史没落盘：续跑时补上原文', async () => {
+  const h = f.boot();
+  h.send('第1', M(1), true);
+  await until(() => f.received().length === 1);
+  await settled(h);
+  h.send('断电 HOLD', M(5));
+  await until(() => [...h.store.inflight()].length && f.received().length === 2);
+  const home = f.crash();
+  await h.close();
+  f.clear();
+  const file = f.historyOf(home);
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').split('\n').filter(l => l && !l.includes(M(5)) && !l.includes('断电 HOLD')).join('\n') + '\n');
+  const next = await recover(home);
+  await until(() => f.received().length === 1);
+  expect(f.received()[0]).toContain('原文如下：\n断电 HOLD');
+});
+
+it('暂存后断电的几条按原序补发，重启后新发的排在后面', async () => {
+  const h = f.boot();
+  h.send('第1', M(1), true);
+  await until(() => f.received().length === 1);
+  await settled(h);
+  const copy = f.crashAt(h.store, 'stage', { nth: 3 });
+  h.send('一', M(5)); h.send('二', M(6)); h.send('三', M(7));
+  const home = await copy;
+  await h.close();
+  f.clear();
+  const next = f.boot(home);
+  next.manager.startRecovery();
+  next.send('四', M(8));
+  await until(() => f.received().length === 4);
+  await settled(next);
+  expect(f.received()).toEqual(['一', '二', '三', '四']);
+});
+
+it.each([true, false])('插话未决，历史里%s：不重复投递', async present => {
+  const h = f.boot();
+  h.send('HOLD', M(1), true);
+  await until(() => f.received().length === 1 && h.manager['runners'].get(SID)?.status === 'running');
+  const copy = f.crashAt(h.store.receipts, 'reserve');
+  h.manager['sendInternal'](SID, h.cwd, '插一句', h.manager['runners'].get(SID)!.config, { msgId: M(5), mode: 'next' });
+  const home = await copy;
+  await h.close();
+  f.clear();
+  if (present) append(home, { type: 'attachment', uuid: M(8), sessionId: SID, attachment: { source_uuid: M(5), prompt: '插一句' } });
+  const next = await recover(home);
+  await until(() => f.received().length);
+  await settled(next);
+  // 没送达的插话并入续跑的这一轮。
+  expect(f.received().join('\n').split('插一句')).toHaveLength(present ? 1 : 2);
+  expect(f.received().join()).not.toContain('HOLD');
+  expect(next.stop).toBeNull();
+});
+
+it('卡片答复后补发暂存消息', async () => {
+  const h = f.boot();
+  h.send('第1', M(1), true);
+  await until(() => f.received().length === 1);
+  await settled(h);
+  const restore = vi.spyOn(h.manager as never, 'restoreStaged');
+  const runner = h.manager['runners'].get(SID)!;
+  vi.spyOn(runner, 'reply').mockReturnValue(true);
+  const sent: { t: string }[] = [];
+  await h.manager['promptReply']?.({ send: (m: { t: string }) => sent.push(m) } as never,
+    { t: 'prompt.reply', sessionId: SID, id: 'card', reply: { kind: 'skip' } } as never);
+  expect(restore).toHaveBeenCalledWith(SID);
+});

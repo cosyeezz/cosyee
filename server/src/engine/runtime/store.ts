@@ -113,6 +113,10 @@ export class Store {
         s TEXT PRIMARY KEY NOT NULL, data TEXT, quarantine TEXT, CHECK(data IS NOT NULL OR quarantine IS NOT NULL)
       );
       CREATE TABLE IF NOT EXISTS inputs(s TEXT, id TEXT, item TEXT, PRIMARY KEY(s,id));
+      CREATE TABLE IF NOT EXISTS operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id));
+      CREATE TRIGGER IF NOT EXISTS accept_input AFTER INSERT ON inputs BEGIN
+        DELETE FROM operations WHERE s=NEW.s AND kind='send' AND id=NEW.id;
+      END;
       CREATE INDEX IF NOT EXISTS pending ON inputs(s) WHERE item IS NOT NULL;
       CREATE TABLE IF NOT EXISTS turns(s TEXT, id TEXT, data TEXT, anchor TEXT, PRIMARY KEY(s,id));
       CREATE INDEX IF NOT EXISTS ordered_turns ON turns(s);
@@ -249,9 +253,35 @@ export class Store {
     for (const row of this.sql('SELECT data FROM sessions').iterate()) yield JSON.parse(String(row.data));
   }
 
+  intent(s: string, kind: string, step: string, data: unknown, id = '') {
+    this.sql(`INSERT INTO operations VALUES(?,?,?,?,?,?) ON CONFLICT(s,kind,id)
+      DO UPDATE SET step=excluded.step,data=excluded.data,at=excluded.at`)
+      .run(s, kind, id, step, JSON.stringify(data), Date.now());
+  }
+  finishIntent(s: string, kind: string, id = '') {
+    this.sql('DELETE FROM operations WHERE s=? AND kind=? AND id=?').run(s, kind, id);
+  }
+  intents<T>(kind: string, session?: string) {
+    const rows = session === undefined ? this.sql('SELECT * FROM operations WHERE kind=? ORDER BY rowid').all(kind)
+      : this.sql('SELECT * FROM operations WHERE s=? AND kind=? ORDER BY rowid').all(session, kind);
+    return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: JSON.parse(String(r.data)) as T }));
+  }
+  stage(s: string, id: string, data: unknown) {
+    return this.sql(`INSERT OR IGNORE INTO operations SELECT ?,'send',?,'waiting',?,?
+      WHERE NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND id=?)`)
+      .run(s, id, JSON.stringify(data), Date.now(), s, id).changes === 1;
+  }
+  hasStaged(s: string) {
+    return !!this.sql("SELECT 1 FROM operations WHERE s=? AND kind='send' LIMIT 1").get(s);
+  }
+  pendingSessions() {
+    return this.sql('SELECT DISTINCT s FROM inputs WHERE item IS NOT NULL').all().map(row => String(row.s));
+  }
+
   remove(id: string) {
     this.transaction(() => {
       this.receipts.remove(id);
+      this.sql('DELETE FROM operations WHERE s=?').run(id);
       for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
@@ -506,6 +536,17 @@ export class Store {
           .run(randomUUID(), JSON.stringify(endedAt), s).changes > 0;
       if (!updated) throw fault('INTERNAL', '会话结束状态未写入');
     });
+  }
+  /** 除中断的那一轮外没有别的回合，原生记录可能还没写出来 */
+  firstTurn(s: string) {
+    return !this.sql('SELECT 1 FROM turns WHERE s=? AND id NOT IN (SELECT t FROM inflight WHERE s=?) LIMIT 1').get(s, s)
+      && (this.hasAnyInflight(s) || this.receipts.hasPending(s));
+  }
+  turnInput(s: string, id: string): { id: string; text: string }[] {
+    const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
+    const ids = row ? (JSON.parse(String(row.data)) as Turn).messageIds : [];
+    return ids.map(id => ({ id, text: ((this.detail(s, id)?.content ?? []) as EngineQueueItem['content'])
+      .map(part => part.type === 'text' ? part.text : part.path ? `@"${part.path}"` : '[图片]').join('') }));
   }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
   usageVersion(s: string) {

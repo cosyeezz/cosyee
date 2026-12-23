@@ -687,7 +687,7 @@ class CodexSession extends Session {
     }
   }
 
-  private async point(at: { anchor?: string; dropTurns: number }) {
+  private async point(at: { anchor?: string; dropTurns: number }, missing?: () => void) {
     this.checkIdle();
     if (!at.dropTurns && !at.anchor) return;
     const cursors = new Set<string>();
@@ -715,6 +715,8 @@ class CodexSession extends Session {
       if (cursor) cursors.add(cursor);
     } while (cursor);
     if (target) return target;
+    // 已完整读过历史，不是读不出来。
+    if (at.anchor && missing) { missing(); return; }
     if (at.anchor || index < at.dropTurns) throw fault('CONFLICT', '无法对齐原生历史');
     return { target: tail[(index + 1) % (at.dropTurns + 1)], previous: tail[index % (at.dropTurns + 1)] };
   }
@@ -729,6 +731,12 @@ class CodexSession extends Session {
     this.turnIds.clear();
     this.contextUpdate(null, null);
     return this.native!;
+  }
+
+  async rewound(at: { anchor?: string; dropTurns: number }) {
+    let gone = false;
+    if (at.anchor) await this.point(at, () => { gone = true; });
+    return gone;
   }
 
   async fork(at: { anchor?: string; dropTurns: number }) {

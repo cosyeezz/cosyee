@@ -118,8 +118,8 @@ export interface SessionMsgManager {
   /** 本机会话的工作目录（内存或磁盘记录；找不到返回 null） */
   cwdOfSession(id: string): Promise<string | null>;
   /** 一次性取走发送方本轮整理的目标设置。 */
-  takePendingHandoff?(sessionId: string): HandoffChoice | null;
-  takeRemoteHandoff?(sessionId: string): { files: NoteFile[]; fallback: string } | undefined;
+  takePendingHandoff?(sessionId: string, sent: { msgId: string; toId: string }): HandoffChoice | null;
+  takeRemoteHandoff?(sessionId: string, sent: { msgId: string; toId: string }): { files: NoteFile[]; fallback: string } | undefined;
   /** 返回 true 表示本机交接设置已失效，结束这次投递并解除原会话的委派冻结。 */
   rejectHandoffDelivery?(fromId: string, msgId: string, toId: string, error: unknown): boolean;
 }
@@ -205,6 +205,13 @@ export class SessionMessenger {
     this.unsubFailed();
   }
 
+  /** 一封信走到哪了。没有记录 = 没写进信箱。跨机以写入发件箱为准，之后失败另有通知 */
+  mailState(msgId: string): 'pending' | 'done' | { error: string } | undefined {
+    if (this.db.getMailOut(msgId)) return 'done';
+    const mail = this.db.getMailIn(msgId);
+    return mail ? mail.processed_at === null ? 'pending' : mail.error ? { error: mail.error } : 'done' : undefined;
+  }
+
   /** 工具入口：同步校验通过并写盘成功后立即返回消息 id，不等对方处理 */
   async send(fromSessionId: string, args: Record<string, unknown>): Promise<SessionSendResult> {
     const fail = (error: string): SessionSendResult => ({ ok: false, error });
@@ -248,10 +255,11 @@ export class SessionMessenger {
     }
 
     // 账号和模型只在本机套用。跨机只从整理轮取文件，旧端仍可读消息正文。
-    const remote = creating && target ? this.manager.takeRemoteHandoff?.(fromSessionId) : undefined;
-    const handoff = creating && !machineRaw ? (this.manager.takePendingHandoff?.(fromSessionId) ?? null) : null;
     const msgId = randomUUID();
     const newSessionId = creating ? randomUUID() : toSession;
+    const sent = { msgId, toId: newSessionId };
+    const remote = creating && target ? this.manager.takeRemoteHandoff?.(fromSessionId, sent) : undefined;
+    const handoff = creating && !machineRaw ? (this.manager.takePendingHandoff?.(fromSessionId, sent) ?? null) : null;
     const payload: SessionMsgPayload = {
       msgId,
       fromSession: fromSessionId,

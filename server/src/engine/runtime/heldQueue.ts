@@ -104,11 +104,11 @@ export class HeldQueue {
     this.port.commit(before, after, () => { this.tickets.delete(message.messageId); });
   }
 
-  /** 压缩开始时把排队中的消息一并暂扣，免得当前回合一结束就抢在压缩前发出 */
-  holdPending(): void {
+  /** 压缩或交接开始时把排队中的消息一并暂扣，免得当前回合一结束就抢先发出 */
+  holdPending(reason: 'compact' | 'restart' = 'compact'): void {
     const before = this.port.items();
     const after = before.map(item => item.heldReason === undefined && this.port.idle(item)
-      ? { ...item, state: 'held' as const, heldReason: 'compact' as const } : item);
+      ? { ...item, state: 'held' as const, heldReason: reason } : item);
     if (after.some((item, index) => item !== before[index])) this.port.commit(before, after, () => {});
   }
 

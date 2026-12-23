@@ -533,4 +533,41 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     await click(btn('立即执行'));
     expect(onRetryNow).toHaveBeenCalledTimes(1);
   });
+
+  describe('查不清是否送达', () => {
+    const stop: StopInfo = { kind: 'fatal', reason: '上一条消息可能没有送达，请选择重新发送或放弃', attempts: 0, state: 'stopped', at: 1, undelivered: 'm1' };
+    const actions = { onHandoff: vi.fn(), onHandoffNow: vi.fn(), onSwitchNow: vi.fn(), onRetryNow: vi.fn() };
+
+    it('只给重新发送和放弃，不混入重试与交接', async () => {
+      const onResolveDelivery = vi.fn();
+      await mount({ stop, onResolveDelivery, ...actions });
+      expect(host!.textContent).toContain(stop.reason);
+      expect(host!.querySelectorAll('.cz-flow__stop-select')).toHaveLength(0);
+      expect(buttons().map(b => b.textContent)).toEqual(['重新发送', '放弃']);
+      await click(buttons()[1]!);
+      expect(onResolveDelivery.mock.calls).toEqual([['m1', 'discard']]);
+    });
+
+    it('点过先锁住防连点；没处理成，到时可再点；换成下一条未决消息立即可点', async () => {
+      vi.useFakeTimers();
+      const onResolveDelivery = vi.fn();
+      await mount({ stop, onResolveDelivery });
+      await click(buttons()[0]!);
+      expect(buttons().every(b => b.disabled)).toBe(true);
+      await click(buttons()[1]!);
+      expect(onResolveDelivery.mock.calls).toEqual([['m1', 'resend']]);
+      await act(async () => void vi.advanceTimersByTime(3000));
+      expect(buttons().some(b => b.disabled)).toBe(false);
+      await click(buttons()[0]!);
+      await act(async () => root!.render(<StopNotice stop={{ ...stop, undelivered: 'm2' }} onResolveDelivery={onResolveDelivery} />));
+      expect(buttons().some(b => b.disabled)).toBe(false);
+      await click(buttons()[1]!);
+      expect(onResolveDelivery.mock.calls.at(-1)).toEqual(['m2', 'discard']);
+    });
+
+    it('没传处置回调时只显示原因', async () => {
+      await mount({ stop, ...actions });
+      expect(buttons()).toHaveLength(0);
+    });
+  });
 });

@@ -15,6 +15,7 @@ import { migrateWithGate, withAccount } from '../runtime/gate.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
+import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
@@ -45,15 +46,17 @@ const conflict = () => fault('CONFLICT', '会话、账号、原生编号或工�
 const unavailable = () => fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
 
 // A successful stdin write is not proof that Claude has published the JSONL yet.
-function published(id: string, cwd: string) {
-  if (!isSessionUuid(id)) return false;
-  return encodeCwdCandidates(cwd).some(name => {
+function claudeFile(id: string, cwd: string) {
+  if (!isSessionUuid(id)) return;
+  for (const name of encodeCwdCandidates(cwd)) {
     const dir = path.join(baseClaudeHome(), 'projects', name);
-    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
-    const file = lstatSync(path.join(dir, id + '.jsonl'), { throwIfNoEntry: false });
-    return file?.isFile() && file.size > 0;
-  });
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    const file = path.join(dir, id + '.jsonl');
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (info?.isFile() && info.size > 0) return file;
+  }
 }
+const published = (id: string, cwd: string) => !!claudeFile(id, cwd);
 
 function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapter {
   const type = adapter.type === 'claude' ? 'claude' : 'codex';
@@ -192,6 +195,35 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     if (engine !== 'codex' || !entry?.dir || entry.id !== id) throw unavailable();
     return entry.dir;
   }
+  async function recordFile(row: RecordData) {
+    const { type, accountId } = row.account;
+    if (type === 'claude') return claudeFile(row.native?.id ?? row.sessionId, row.cwd) ?? null;
+    const dir = await directory(type, accountId);
+    return dir ? nativeFile(row, dir) : undefined;
+  }
+  async function evidence(id: string, ids: readonly string[]) {
+    try {
+      const row = store.get(id);
+      if (!row || row.kind !== 'chat' || row.account.machine !== machine) return 'unknown';
+      const file = await recordFile(row);
+      if (file === null) return store.firstTurn(id) ? 'absent' : 'unknown';
+      return await nativeEvidence(file, row.account.type, ids);
+    } catch { return 'unknown'; }
+  }
+  /** 首条消息发出时崩溃，原生编号和原生文件可能只留下一个。按文件是否存在对齐，否则续接和新建都会被引擎拒绝。 */
+  async function align(c: LocalDualContext, row: RecordData | undefined) {
+    if (!row || row.kind !== 'chat' || row.ephemeral || !store.firstTurn(row.sessionId)) return row;
+    const { type } = row.account;
+    const file = await recordFile(row).catch(() => undefined);
+    const native = file === null ? undefined
+      : file && type === 'claude' ? { kind: 'claude' as const, id: row.native?.id ?? row.sessionId } : row.native;
+    // 调用方也是按文件是否存在给的编号，要拿对齐后的结果核对。
+    checkRecord(native ? c : { ...c, nativeId: undefined }, { ...row, native });
+    if (!native) c.nativeId = undefined;
+    if (native?.id === row.native?.id) return row;
+    if (!store.save({ ...row, native }, row, 'nativeStart')) throw conflict();
+    return store.get(row.sessionId);
+  }
   function checkRecord(c: LocalDualContext, row: RecordData | undefined) {
     const { engine, init, accountId } = c;
     const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : 'thread';
@@ -218,10 +250,10 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   async function acquire(c: LocalDualContext): Promise<EngineSession> {
     const { engine, accountId, init } = c;
     const { sessionId: id, cwd, config } = init;
+    const before = owners.has(id) ? store.get(id) : await align(c, store.get(id));
     const requested = engine === 'pi' ? piName(id, c.nativeId) : c.nativeId;
     if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (engine === 'pi' ? !validPiFile(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
         (engine === 'claude' && !isSessionUuid(requested ?? id))) throw fault('INVALID_ARGUMENT', '会话编号或目录不合法');
-    const before = store.get(id);
     await check(c, before);
     const prior = owners.get(id);
     if (prior && prior.context.init !== init) throw conflict();
@@ -291,8 +323,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   async function switchAccount(id: string, from: string, to: string) {
     const row = store.get(id);
     if (!row || row.kind !== 'chat' || row.account.machine !== machine || row.account.accountId !== from ||
-        owners.has(id) || registry.peekLocal(id) || store.hasAnyInflight(id) || store.receipts.hasPending(id) ||
-        store.pending(id).length || row.requests?.length) throw conflict();
+        owners.has(id) || registry.peekLocal(id) || store.receipts.hasPending(id)) throw conflict();
     const local = await registry.get(row.account.type);
     await directory(local.type, to);
     const account = await local.account({ ...row.account, accountId: to });
@@ -301,12 +332,12 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (row.native && !local.adapter.migrate) throw fault('UNSUPPORTED', '不能迁移此会话');
       const native = row.native && await local.adapter.migrate!({ native: row.native, from, to, cwd: row.cwd });
       store.transaction(() => {
-        if (!isDeepStrictEqual(row, store.get(id)) || registry.peekLocal(id) || store.hasAnyInflight(id) ||
-            store.receipts.hasPending(id) || store.pending(id).length || !store.save({ ...row, account, native }, row, 'switch')) throw conflict();
+        if (!isDeepStrictEqual(row, store.get(id)) || registry.peekLocal(id) ||
+            store.receipts.hasPending(id) || !store.save({ ...row, account, native }, row, 'switch')) throw conflict();
       });
     });
   }
-  return { registry, store, nativeId,
+  return { registry, store, nativeId, evidence,
     open: c => serial(c.init.sessionId, () => acquire(c)),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to) => serial(id, () => switchAccount(id, from, to)),

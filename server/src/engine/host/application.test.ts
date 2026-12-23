@@ -160,7 +160,7 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
   const store = new Store(join(dir, 'engine.sqlite'));
   const queue = new ApplicationQueue(store);
   vi.spyOn(dual, 'queue', 'get').mockReturnValue(queue);
-  const runner = { whenClosed: vi.fn(), setDraining: vi.fn(), clearHeldForRestart: vi.fn(),
+  const runner = { alive: false, whenClosed: vi.fn(), setDraining: vi.fn(), clearHeldForRestart: vi.fn(),
     queueItems: () => [], promptItems: () => [] };
   try {
     manager['runners'].set(id, runner as never);
@@ -170,7 +170,7 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
     expect(manager['dualHandoffConflict'](id)).toBeUndefined();
     const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
     store.enqueue(id, item);
-    expect(manager['dualHandoffConflict'](id)).toMatch(/排队/);
+    expect(manager['dualHandoffConflict'](id)).toBeUndefined();
     expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
     expect(manager['dualHandoffConflict'](id)).toMatch(/未确认/);
     expect(queue.pending(id)).toHaveLength(1);
@@ -230,7 +230,7 @@ it('ends only the matching handoff on asynchronous send failure, including cance
   const { manager, dual, dir } = fixture();
   const store = new Store(join(dir, 'engine.sqlite'));
   vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
-  const runner = { queueItems: () => [] };
+  const runner = { clearHeldForRestart: vi.fn(), queueItems: () => [] };
   const create = vi.spyOn(dual, 'create').mockReturnValue(runner as never);
   const endWrapUp = vi.fn();
   try {

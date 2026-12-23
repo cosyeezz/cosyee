@@ -73,6 +73,7 @@ import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
+import type { DeliveryAction } from '../ui/flow/StopNotice';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
 import { FlowSkeleton, useFlowSkeleton } from '../ui/flow/FlowSkeleton';
@@ -2184,6 +2185,9 @@ export function MainApp() {
   const onRetryNow = useCallback(() => {
     if (sel) socket.send({ t: 'retry.now', sessionId: sel.id });
   }, [sel]);
+  const onResolveDelivery = useCallback((messageId: string, action: DeliveryAction) => {
+    if (sel) socket.send({ t: 'delivery.resolve', sessionId: sel.id, messageId, action });
+  }, [sel]);
   const onRetryCancel = useCallback(() => {
     if (sel) socket.send({ t: 'retry.cancel', sessionId: sel.id });
   }, [sel]);
@@ -3730,7 +3734,7 @@ export function MainApp() {
           />
         ) : view?.loading ? null : view?.loadError ? (
           <div className="cz-app__hint">加载会话失败：{view.loadError}</div>
-        ) : shownTurns.length === 0 && !hasSessionDecisions && !view?.compression ? (
+        ) : shownTurns.length === 0 && !hasSessionDecisions && !view?.compression && !view?.stop?.undelivered ? (
           <div className="cz-app__hint">{!sel || isDraft(sel) ? '新会话：输入消息开始' : ''}</div>
         ) : (
           <ConversationView
@@ -3753,6 +3757,7 @@ export function MainApp() {
             sessionKey={sel?.id ?? null}
             reveal={skeleton.reveal}
             stop={acctUi.transferring ? null : view?.stop ?? null}
+            onResolveDelivery={onResolveDelivery}
             onRetryNow={onRetryNow}
             onRetryCancel={onRetryCancel}
             onCompactNow={onCompactNow}

@@ -1257,6 +1257,7 @@ button.cz-flow__diagram { cursor: zoom-in; }
 :root[data-motion="reduce"] .cz-flow__stop.is-switching .cz-flow__stop-dot { animation: none; }
 
 /* 交接提示需在窄屏完整展示剩余时间和失败原因 */
+.cz-flow__stop.is-undelivered .cz-flow__stop-text,
 .cz-flow__stop.is-handoff .cz-flow__stop-text { white-space: normal; overflow-wrap: anywhere; }
 .cz-flow__stop.is-handoff [role="timer"] { white-space: nowrap; }
 .cz-flow__stop.is-handoff.is-finished .cz-flow__stop-dot { background: var(--text-3); }

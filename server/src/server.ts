@@ -1695,6 +1695,7 @@ async function assembleServer(
     },
   });
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
+  manager.setHandoffMail(msgId => sessionMessenger.mailState(msgId));
   const drain = new DrainController({
     manager,
     delegates: {
