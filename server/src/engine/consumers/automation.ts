@@ -64,7 +64,7 @@ export async function executeAgent(
         ...(resources ? { resources } : {}),
       };
       // 标记写入后仍可能因取消或其他字段报错而退出，先记下再配置，失败时才能还原。
-      readOnlyChanged = prevReadOnly !== nextReadOnly;
+      readOnlyChanged = (prevReadOnly === true) !== nextReadOnly;
       if (Object.keys(patch).length) {
         await configure(session, patch);
         signal.throwIfAborted();

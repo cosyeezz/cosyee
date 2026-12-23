@@ -1454,7 +1454,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (o.resume?.model) patch.model = o.resume.model;
         if (o.resume?.effort) patch.effort = o.resume.effort;
         // 先记下再配置，配置写入标记后报错也能还原。
-        readOnlyChanged = prevReadOnly !== nextReadOnly;
+        readOnlyChanged = (prevReadOnly === true) !== nextReadOnly;
         if (Object.keys(patch).length) {
           await configure(session, patch);
           info = await session.info();
