@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
-import { fault, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
+import { fault, notSent, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
   type DriverStart, type EngineDriver } from '../../contract.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
 import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
@@ -444,8 +444,8 @@ class AgySession extends Session {
 
   async steer(m: DriverMessage) {
     const t = this.turn;
-    const prompt = await blocks(this.spec, [m]);
-    if (!t || t !== this.turn || this.compacting || this.cancelled || this.failed) throw fault('CONFLICT', '没有可插话的回合');
+    const prompt = await blocks(this.spec, [m]).catch(e => { throw notSent(e); });
+    if (!t || t !== this.turn || this.compacting || this.cancelled || this.failed) throw notSent(fault('CONFLICT', '没有可插话的回合'));
     this.ids.push(m.messageId);
     this.prompts.push(...prompt);
     if (!this.retry) this.send(prompt, [m.messageId]);

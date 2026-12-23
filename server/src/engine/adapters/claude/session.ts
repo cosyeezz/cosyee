@@ -1,6 +1,6 @@
 import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
-import { fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
+import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { Scheduler } from '../../../scheduler/index.js';
 import { launch, warn, type ClaudeCli } from './cli.js';
@@ -186,8 +186,8 @@ export class ClaudeSession implements DriverSession {
 
   async steer(message: DriverMessage) {
     const turn = this.turn;
-    const frame = await this.prepare([message]);
-    if (!turn || this.turn !== turn || turn.interrupted || this.compacting) throw fault('CONFLICT', '当前无法插话');
+    const frame = await this.prepare([message]).catch(e => { throw notSent(e); });
+    if (!turn || this.turn !== turn || turn.interrupted || this.compacting) throw notSent(fault('CONFLICT', '当前无法插话'));
     this.steering.add(message.messageId);
     try {
       this.cli.write({ ...frame, priority: 'next' });

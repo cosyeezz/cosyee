@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import type { EngineEvent, EngineQueueItem } from '@cosyee/shared';
-import { fault, type DriverEvent, type DriverSession } from '../contract.js';
+import { fault, notSent, type DriverEvent, type DriverSession } from '../contract.js';
 import { fixture } from './fake-adapter.js';
 import { currentStartSignal, START_TIMEOUT_MS } from './startAttempt.js';
 
@@ -632,6 +632,79 @@ it('插话同步消费，写帧及补存持续失败，重开只保留未确认�
     expect(reserved(cold)).toMatchObject([{ id: 'steer', attempt, kind: 'steer' }]);
     expect(cold.s.store.pending('s')).toMatchObject([item]);
   } finally { await cold.dispose(); }
+});
+
+it.each([
+  ['回合还在收尾', false, false],
+  ['拒绝前回合已结束', true, false],
+  ['进程重开', false, true],
+] as const)('插话确定没有发出：%s，留在队列到下一轮只送一次', async (_name, ended, reopen) => {
+  const file = database();
+  const h = await open(file, []);
+  const item = { ...msg('early', '太早'), mode: 'steer' as const };
+  try {
+    const { live } = await startForSteer(h);
+    live.steer = vi.fn(async () => {
+      expect(reserved(h)).toMatchObject([{ id: 'early', kind: 'steer' }]);
+      if (ended) h.emit({ kind: 'turn.end', data: { outcome: 'interrupted' } });
+      throw notSent(fault('CONFLICT', '没有可插话的回合'));
+    });
+    expect(await h.s.send(item)).toEqual({ state: 'queued' });
+    expect(reserved(h)).toEqual([]);
+    expect(h.s.store.receipts.blocked('s')).toEqual([]);
+    expect(await h.s.send(item)).toEqual({ state: 'duplicate' });
+    if (!reopen) {
+      if (!ended) {
+        expect(h.s.state().queue).toMatchObject([{ messageId: 'early' }]);
+        expect(h.s.state().queue[0]!.state).not.toBe('started');
+        h.emit({ kind: 'turn.end', data: { outcome: 'interrupted' } });
+      }
+      await expect.poll(() => h.prompts.length).toBe(2);
+      h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+      expect((await h.s.send(msg('later'))).state).not.toBe('duplicate');
+      await expect.poll(() => h.prompts.map(p => p.messages.map(m => m.messageId))).toEqual([['base'], ['early'], ['later']]);
+      expect(live.steer).toHaveBeenCalledOnce();
+    }
+  } finally { await h.dispose(); }
+  if (!reopen) return;
+  const cold = await open(file);
+  try {
+    expect(cold.s.state().queue).toMatchObject([{ messageId: 'early' }]);
+    expect(reserved(cold)).toEqual([]);
+    cold.hooks.prompt = async request => { cold.emit(startEvent(request)); };
+    await cold.s.resumeQueue(() => true);
+    await expect.poll(() => cold.prompts.map(p => p.messages.map(m => m.messageId))).toEqual([['early']]);
+  } finally { await cold.dispose(); }
+});
+
+it('插话内容准备失败时整条拒收并可同号重发，投递不明的拒绝仍然扣住', async () => {
+  const h = await open(database(), []);
+  const item = { ...msg('image'), mode: 'steer' as const };
+  try {
+    const { live } = await startForSteer(h);
+    live.steer = vi.fn().mockRejectedValueOnce(notSent(fault('INVALID_ARGUMENT', '图片读取失败')))
+      .mockRejectedValueOnce(fault('CONFLICT', '写出后被拒绝'));
+    await expect(h.s.send(item)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    expect(h.s.state().queue).toEqual([]);
+    expect(reserved(h)).toEqual([]);
+    expect(h.s.store.pending('s')).toEqual([]);
+    await expect(h.s.send(item)).rejects.toMatchObject({ message: '写出后被拒绝' });
+    expect(reserved(h)).toMatchObject([{ id: 'image', kind: 'steer' }]);
+  } finally { await h.dispose(); }
+});
+
+it('只限本轮的插话没发出就拒收，不留到下一轮', async () => {
+  const h = await open(database(), []);
+  try {
+    const { live } = await startForSteer(h);
+    live.steer = vi.fn().mockRejectedValue(notSent(fault('CONFLICT', '没有可插话的回合')));
+    await expect(h.s.sendSteer(msg('tidy'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(h.s.state().queue).toEqual([]);
+    expect(reserved(h)).toEqual([]);
+    h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    await nextTurn();
+    expect(h.prompts).toHaveLength(1);
+  } finally { await h.dispose(); }
 });
 
 it('同轮两次插话返回不等于消费，活跃占用不可重发，明确撤回只解除对应消息', async () => {

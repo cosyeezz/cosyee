@@ -53,3 +53,35 @@ it('uses the Pi driver and the public V2 session on a direct local placement', a
     } finally { stop(); }
   } finally { await runtime.dispose(); }
 }, 20000);
+
+it.each(['hold', 'cancel-preflight'])('Pi 取消还没收尾就发消息，只送一次且后续照常：%s', async text => {
+  const cwd = mkdtempSync(join(tmpdir(), 'cosyee-pi-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'cosyee-pi-account-'));
+  const cli = { command: process.execPath, args: [fileURLToPath(new URL('../../pi/fake-pi.mjs', import.meta.url))] };
+  const piAdapter = createPiAdapter({ machine: 'local', locate: async () => cli,
+    accounts: async () => [{ id: 'worker', home: dir, label: 'temporary', state: 'ready' }],
+    install: async () => { throw Error('no VM'); } });
+  const runtime = createLocalDualRuntime({ createAppTools, piAdapter, accounts: {}, codexAccounts: { list: () => ({ list: [] }) },
+    database: join(dir, 'test.db'), piLaunch: (id: string) => id === 'worker' ? { ...cli, dir } : undefined
+  } as unknown as LocalDualOptions);
+  const calls = () => readFileSync(join(cwd, 'rpc.jsonl'), 'utf8').trim().split('\n').map(s => JSON.parse(s))
+    .filter(r => r.type === 'prompt' || r.type === 'steer').map(r => r.message);
+  const message = (messageId: string, body: string, mode: 'queue' | 'steer' = 'queue') =>
+    ({ messageId, mode, content: [{ type: 'text' as const, text: body }] });
+  try {
+    const session = await runtime.open({ engine: 'pi', accountId: 'worker', onNativeId() {},
+      init: { sessionId: 'pi-cancel', account: { id: 'worker', dir }, cwd, isNew: true,
+        config: { model: 'test/one', permissionMode: 'default' } } } as unknown as Parameters<typeof runtime.open>[0]);
+    await session.warm();
+    const first = session.send(message('first', text)).catch(() => {});
+    await expect.poll(calls, { timeout: 5000 }).toEqual([text]);
+    const stopping = session.interrupt();
+    const early = session.send(message('early', '紧接着', 'steer'));
+    await Promise.all([first, stopping, early]);
+    await session.send(message('next', '再发一条'));
+    await expect.poll(calls, { timeout: 5000 }).toEqual([text, '紧接着', '再发一条']);
+    await expect.poll(() => session.state().turn ?? null, { timeout: 5000 }).toBeNull();
+    expect(session.state().queue).toEqual([]);
+    expect(runtime.registry.store.receipts.blocked('pi-cancel')).toEqual([]);
+  } finally { await runtime.dispose(); }
+}, 20000);

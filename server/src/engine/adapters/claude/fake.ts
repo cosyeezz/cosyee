@@ -25,6 +25,8 @@ export class FakeClaude {
   readonly heldGates = new Map<string, 'waiting' | 'discarded' | 'continued'>();
   readonly requests: ModelRequest[] = [];
   readonly processes: { args: readonly string[]; env?: NodeJS.ProcessEnv; stdin: Json[]; send(msg: Json): void; stopped: boolean }[] = [];
+  /** 压缩先停在这个闸门，放行后才报告完成 */
+  compactGate?: string;
   private waits = new Map<string, ReturnType<typeof gate>>();
   private holds = new Map<string, { start: ReturnType<typeof gate>; finish: ReturnType<typeof gate> }>();
   constructor(readonly root: string) {}
@@ -122,6 +124,10 @@ export class FakeClaude {
       if (generation !== epoch) return;
       const text = frame?.message.content[0]?.text;
       if (text?.startsWith('/compact') && !args.includes('--disable-slash-commands')) {
+        if (this.compactGate) {
+          await this.wait(this.compactGate).entered;
+          if (generation !== epoch) return;
+        }
         send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 17 } });
       }
       const assistant = (block: Json) => {

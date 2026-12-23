@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { contextWindowOf, type EngineError, type EngineModel } from '@cosyee/shared';
 import { N, SR } from '../../../delegate/codexProtocol.js';
-import { fault, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
@@ -405,8 +405,8 @@ class CodexSession extends Session {
 
   async steer(m: DriverMessage) {
     const expectedTurnId = this.turnId;
-    if (!this.turn || !expectedTurnId || this.compacting || this.cancelled) throw fault('CONFLICT', '没有可插话的回合');
-    const blocks = await input(this.spec, [m]);
+    if (!this.turn || !expectedTurnId || this.compacting || this.cancelled) throw notSent(fault('CONFLICT', '没有可插话的回合'));
+    const blocks = await input(this.spec, [m]).catch(e => { throw notSent(e); });
     await this.rpc.call('turn/steer', { threadId: this.id, expectedTurnId, input: blocks, clientUserMessageId: m.messageId });
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }

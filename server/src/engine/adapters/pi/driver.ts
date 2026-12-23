@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { EngineCompaction, EngineError, EngineModel } from '@cosyee/shared';
-import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
@@ -434,10 +434,10 @@ class PiSession extends Session {
   }
 
   async steer(m: DriverMessage) {
-    if (!this.turn) throw fault('CONFLICT', '当前没有正在执行的回合');
+    if (!this.turn) throw notSent(fault('CONFLICT', '当前没有正在执行的回合'));
     const turn = this.turn;
-    const payload = await this.content([m]);
-    if (this.turn !== turn) throw fault('CONFLICT', '原回合已结束');
+    const payload = await this.content([m]).catch(e => { throw notSent(e); });
+    if (this.turn !== turn) throw notSent(fault('CONFLICT', '原回合已结束'));
     await this.rpc.request('steer', payload, 30_000, m.messageId);
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }

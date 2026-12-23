@@ -6,7 +6,7 @@ import {
 } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
-import { EngineFault, fault, type EngineSession } from '../contract.js';
+import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
@@ -305,7 +305,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         return;
       }
       if (!target.steerable) throw fault('CONFLICT', '回合已结束');
-      await target.send({ ...input, mode: 'steer' });
+      await target.sendSteer(input);
     }, true),
     async compact(focus) {
       const s = await run('压缩', async s => s, true);
@@ -320,7 +320,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (!text) { compaction.delivered(record.id); return; }
       if (!local(s).steerable || carried(record)) return;
       const messageId = randomUUID();
-      await s.send({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system', mode: 'steer' });
+      try { await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' }); }
+      catch (error) {
+        // 没插进去就等下一条消息带回；投递不明的仍留在队列里，不会重复带。
+        if (carrier === messageId) carrier = undefined;
+        if (!isNotSent(error)) throw error;
+      }
     }, true),
     release: () => run('释放暂扣', release),
     publish(progress) {
@@ -426,7 +431,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       case 'closed':
         if (event.data.error && !prior.error) stop(event.data.error);
         // configure 可能内部关闭并重开驱动。用命令尾部的最新状态区分换代和终止。
-        if (!closing) void chain.then(() => { if (!closing && state.status === 'exited') shutdown(); });
+        if (!closing) void chain.then(() => {
+          // 停止回合只能靠退出进程时，运行时会自己重启，把排队消息发出去。
+          if (!closing && state.status === 'exited' && !(session instanceof Session && session.resuming)) shutdown();
+        });
         return;
       default: return;
     }
