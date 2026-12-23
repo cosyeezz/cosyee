@@ -9,8 +9,9 @@ import {
 } from '../contract.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { createMockFixture } from '../testing/mock-engine.js';
+import { createKit, type KitEngineOptions } from './oneshotTestKit.js';
 import {
-  executeAgent, legacyDefaultEffort, mergeAgentReport,
+  createScheduledAgent, executeAgent, legacyDefaultEffort, mergeAgentReport,
   type AgentDeps, type AgentPayload, type AgentRun,
 } from './automation.js';
 
@@ -370,9 +371,10 @@ function probePayload(backend: string, extra: Partial<AgentPayload> = {}): Agent
 }
 
 describe('executeAgent：默认强度与未知引擎', () => {
-  it('旧 claude 默认 low，其他旧后端默认 none，显式指定与注入覆盖优先', async () => {
+  it('旧 claude 默认 low，codex 不传，其他旧后端默认 none，显式指定与注入覆盖优先', async () => {
     expect(legacyDefaultEffort('claude')).toBe('low');
-    expect(legacyDefaultEffort('codex')).toBe('none');
+    expect(legacyDefaultEffort('codex')).toBeUndefined();
+    expect(legacyDefaultEffort('dsh')).toBe('none');
     expect(legacyDefaultEffort('kirocli')).toBeUndefined();
     expect(legacyDefaultEffort('never-seen')).toBeUndefined();
 
@@ -389,7 +391,7 @@ describe('executeAgent：默认强度与未知引擎', () => {
       registry: codex.registry, toolkitCommand: 'tool',
     });
     expect(codexResult.status).toBe('ok');
-    expect(codex.starts[0].effort).toBe('none');
+    expect(codex.starts[0].effort).toBeUndefined();
 
     const explicit = createProbeFixture('claude', ['low', 'high']);
     const explicitResult = await executeAgent(probePayload('claude', { effort: 'high' }), runOf(), {
@@ -422,5 +424,139 @@ describe('executeAgent：默认强度与未知引擎', () => {
     });
     expect(kiroResult.status).toBe('ok');
     expect(kiro.starts[0].effort).toBeUndefined();
+  });
+});
+
+describe('createScheduledAgent：新旧执行器分派', () => {
+  const models = [
+    { id: 'small', label: 'small', efforts: [], isDefault: true },
+    { id: 'deep', label: 'deep', efforts: ['low', 'medium', 'high'], isDefault: false },
+  ];
+
+  function setup(options: Partial<Parameters<typeof createScheduledAgent>[0]> = {}, engine: Partial<KitEngineOptions> = {}) {
+    const kit = createKit([{
+      type: 'claude', models, accounts: [{ id: 'c1' }], capabilities: ['effort', 'model', 'resume'], ...engine,
+    }]);
+    cleanups.push(() => kit.dispose());
+    const legacy = vi.fn(async () => ({ status: 'ok' as const, summary: '旧执行器', sessionId: 'old' }));
+    const agent = createScheduledAgent({
+      engine: { registry: kit.registry, toolkitCommand: 'cosyee-toolkit' },
+      supports: (backend) => backend === 'claude', owns: () => false, legacy, ...options,
+    });
+    const payload = { kind: 'agent' as const, prompt: '检查', cwd: tmpdir(), backend: 'claude' as const, session: 'new' as const };
+    return { ...kit, legacy, agent, payload };
+  }
+
+  it('新会话按引擎分派', async () => {
+    const f = setup();
+    expect(await f.agent(f.payload, runOf())).toMatchObject({ status: 'ok', summary: 'ok', accountId: 'c1' });
+    expect(f.legacy).not.toHaveBeenCalled();
+    expect(await f.agent({ ...f.payload, backend: 'agy' }, runOf())).toMatchObject({ summary: '旧执行器' });
+    expect(f.counts.prompt).toBe(1);
+  });
+
+  it('复用会话按归属分派：旧会话走旧执行器，不受 supports 影响', async () => {
+    const own = new Set<string>();
+    const f = setup({ owns: (id) => own.has(id) });
+    const first = await f.agent(f.payload, runOf({ id: 'r1' }));
+    own.add(first.sessionId!);
+    const reuse = { ...f.payload, session: 'reuse' as const, sessionId: first.sessionId };
+    expect(await f.agent(reuse, runOf({ id: 'r2' }))).toMatchObject({ status: 'ok', sessionId: first.sessionId });
+    expect(f.legacy).not.toHaveBeenCalled();
+    expect(await f.agent({ ...reuse, sessionId: 'legacy-session' }, runOf({ id: 'r3' }))).toMatchObject({ summary: '旧执行器' });
+    expect(f.legacy).toHaveBeenCalledTimes(1);
+    expect(f.prompts.map((p) => p.sessionId)).toEqual([first.sessionId, first.sessionId]);
+  });
+
+  it('首次复用（还没有会话编号）按新会话处理', async () => {
+    const f = setup();
+    expect(await f.agent({ ...f.payload, session: 'reuse' }, runOf())).toMatchObject({ status: 'ok', accountId: 'c1' });
+    expect(f.legacy).not.toHaveBeenCalled();
+  });
+
+  it('选定后失败不改走另一条', async () => {
+    const f = setup();
+    f.failNextStart('claude');
+    expect((await f.agent(f.payload, runOf())).status).toBe('fail');
+    f.plan('claude', 'c1', (ctx) => ctx.fail('INTERNAL', '执行失败'));
+    expect((await f.agent(f.payload, runOf({ id: 'r2' }))).status).toBe('fail');
+    expect(f.legacy).not.toHaveBeenCalled();
+    f.legacy.mockResolvedValueOnce({ status: 'fail', summary: '旧失败', sessionId: 'old' } as never);
+    expect(await f.agent({ ...f.payload, backend: 'agy' }, runOf({ id: 'r3' }))).toMatchObject({ status: 'fail', summary: '旧失败' });
+    expect(f.counts.prompt).toBe(1);
+  });
+
+  it('没有旧执行器时明确失败', async () => {
+    const f = setup({ legacy: undefined });
+    expect(await f.agent({ ...f.payload, backend: 'agy' }, runOf())).toEqual({
+      status: 'fail', sessionId: undefined, summary: '该引擎暂不支持定时任务',
+    });
+    expect(await f.agent({ ...f.payload, session: 'reuse', sessionId: 'old' }, runOf())).toEqual({
+      status: 'fail', sessionId: 'old', summary: '任务绑定的旧会话已不能继续，请把任务改为新建会话',
+    });
+  });
+
+  it('账号默认模型只用于新会话；任务指定的模型优先', async () => {
+    const own = new Set<string>();
+    const defaultModel = vi.fn(() => 'deep');
+    const f = setup({ owns: (id) => own.has(id), defaultModel });
+    const first = await f.agent(f.payload, runOf({ id: 'r1' }));
+    expect(f.starts.at(-1)!.model).toBe('deep');
+    await f.agent({ ...f.payload, model: 'small' }, runOf({ id: 'r2' }));
+    expect(f.starts.at(-1)!.model).toBe('small');
+    expect(defaultModel).toHaveBeenCalledTimes(1);
+    own.add(first.sessionId!);
+    await f.agent({ ...f.payload, session: 'reuse', sessionId: first.sessionId }, runOf({ id: 'r3' }));
+    expect(defaultModel).toHaveBeenCalledTimes(1);
+  });
+
+  it('强度按模型调整：没有强度的模型不传，其余取默认或就近档', async () => {
+    const f = setup();
+    const effort = async (id: string, extra: object) => {
+      expect((await f.agent({ ...f.payload, ...extra }, runOf({ id }))).status).toBe('ok');
+      return f.starts.at(-1)!.spec.effort;
+    };
+    expect(await effort('e1', {})).toBeUndefined();
+    expect(await effort('e2', { effort: 'high' })).toBeUndefined();
+    expect(await effort('e3', { model: 'deep' })).toBe('low');
+    expect(await effort('e4', { model: 'deep', effort: 'xhigh' })).toBe('high');
+  });
+
+  it('已取消时不启动', async () => {
+    const f = setup();
+    const ac = new AbortController();
+    ac.abort();
+    await expect(f.agent(f.payload, runOf({ signal: ac.signal }))).rejects.toThrow();
+    expect(f.counts).toMatchObject({ open: 0, prompt: 0 });
+    expect(f.legacy).not.toHaveBeenCalled();
+  });
+
+  it('已取消时不取默认模型，也不查模型和会话', async () => {
+    const defaultModel = vi.fn(() => 'deep');
+    const f = setup({ defaultModel, owns: (id) => id === 's1' });
+    const get = vi.spyOn(f.registry, 'get');
+    const session = vi.spyOn(f.registry, 'session');
+    const ac = new AbortController();
+    ac.abort(new Error('任务已取消'));
+    await expect(f.agent({ ...f.payload, effort: 'high' }, runOf({ signal: ac.signal }))).rejects.toThrow('任务已取消');
+    await expect(f.agent({ ...f.payload, session: 'reuse', sessionId: 's1' }, runOf({ signal: ac.signal }))).rejects.toThrow('任务已取消');
+    expect(defaultModel).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(session).not.toHaveBeenCalled();
+    expect(f.counts).toMatchObject({ open: 0, prompt: 0 });
+  });
+
+  it('查模型期间取消：不打开会话', async () => {
+    const f = setup();
+    const ac = new AbortController();
+    const real = f.registry.get.bind(f.registry);
+    const get = vi.spyOn(f.registry, 'get').mockImplementation(async (...a: Parameters<typeof real>) => {
+      const engine = await real(...a);
+      ac.abort(new Error('任务已取消'));
+      return engine;
+    });
+    await expect(f.agent({ ...f.payload, model: 'deep', effort: 'high' }, runOf({ signal: ac.signal }))).rejects.toThrow('任务已取消');
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(f.counts).toMatchObject({ open: 0, prompt: 0 });
   });
 });

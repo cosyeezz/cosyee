@@ -4,7 +4,7 @@
 // 问处理该用户请求时第一个会加载哪个 skill（或不加载），按 JSON 解析；并发限 4。
 import { TRIGGER_PASS_BAR, type SkillTriggerEvalInput, type SkillTriggerEvalResult } from '@cosyee/shared';
 import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
-import type { TextRouteStep, TranslateRun } from '../translate/engine.js';
+import type { TextRouteStep, TranslateRun, TranslateRunnerFactory } from '../translate/engine.js';
 import { EvolveValidationError } from './apply.js';
 import { isEvaluableSkillTarget, readSkillEffectiveFiles } from './skillOpt.js';
 import { skillDescription } from './structure.js';
@@ -92,22 +92,28 @@ export function matchesTargetSkill(picked: string | null, target: string): boole
   return false;
 }
 
+/** 旧运行器依赖；或新引擎的运行器工厂加同一套候选账号 */
+export type ClaudeOneShotDeps = ClaudeTranslateDeps | {
+  factory: TranslateRunnerFactory;
+  candidates(route: TextRouteStep): readonly string[];
+};
+
 /** 基于 translate/claudeRunner.ts 构造一次性模型调用器（优先 claude 订阅组，其次 api / kiro，默认 haiku） */
 export function createClaudeOneShot(
-  deps: ClaudeTranslateDeps,
+  deps: ClaudeOneShotDeps,
   model: string | null = 'haiku',
   timeoutMs = ONE_SHOT_TIMEOUT_MS,
   onUsage?: TranslateRun['onUsage'],
 ): OneShotModelFn {
   const runOnce = async (
-    runDeps: ClaudeTranslateDeps,
     route: TextRouteStep,
     systemPrompt: string,
     userPrompt: string,
     signal: AbortSignal,
   ): Promise<string> => {
     signal.throwIfAborted();
-    const runner = createClaudeRunner(runDeps, route, { systemPrompt, rawMessage: true });
+    const options = { systemPrompt, rawMessage: true };
+    const runner = 'factory' in deps ? deps.factory.create(route, options) : createClaudeRunner(deps, route, options);
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     signal.addEventListener('abort', onAbort, { once: true });
@@ -137,7 +143,7 @@ export function createClaudeOneShot(
       const route: TextRouteStep = { backend: 'claude', group, model };
       if (!deps.candidates(route).length) continue;
       try {
-        return await runOnce(deps, route, systemPrompt, userPrompt, signal);
+        return await runOnce(route, systemPrompt, userPrompt, signal);
       } catch (e) {
         lastErr = e;
         if (signal.aborted) throw e;

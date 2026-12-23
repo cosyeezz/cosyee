@@ -16,6 +16,11 @@ export interface GlobalNotifierOptions {
    */
   adapters?: Iterable<AccountWatchAdapter>;
   broadcast: (msg: ServerMsg) => void;
+  /**
+   * 只接收返回 true 的变化，缺省全收。旧广播按类别逐步移除，还没移除的类别在这里挡掉，避免同一变化发两遍。
+   * engineUpdated 由宿主主动调用，不经过这里。
+   */
+  accept?: (change: RegistryChange) => boolean;
   /** 回调/广播异常默认吞掉，不影响其他订阅；可选记录。 */
   onError?: (context: string, error: unknown) => void;
 }
@@ -137,6 +142,7 @@ export function createGlobalNotifier(options: GlobalNotifierOptions): GlobalNoti
     const off = registry.watch((change) => {
       if (disposed) return;
       try {
+        if (options.accept && !options.accept(change)) return;
         emit(changeFrames(change));
       } catch (error) {
         report('registry', error);

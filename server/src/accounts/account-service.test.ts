@@ -2405,7 +2405,7 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     readModels.mockRestore(); oldDir.mockRestore(); credentials.mockRestore(); getDir.mockRestore();
     expect(claudeEnv(dir).ANTHROPIC_API_KEY === fake).toBe(true);
     expect(execution.oneShot.mock.calls).toHaveLength(2);
-    const mainText = execution.oneShot.mock.calls[0][0];
+    const mainText = execution.oneShot.mock.calls[0][0] as import('../translate/claudeRunner.js').ClaudeTranslateDeps;
     expect(execution.oneShot.mock.calls[1][0] === mainText).toBe(true);
     expect(mainText.executionGeneration!(key.id)).toBe(1);
     expect(mainText.executionGeneration!('default')).toBe(db.get(claude)!.generation);

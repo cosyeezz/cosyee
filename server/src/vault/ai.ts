@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { EFFORTS, type Effort, type VaultAiConfig, type VaultAiRoute as Route } from '@cosyee/shared';
-import { createClaudeOneShot } from '../evolve/triggerEval.js';
-import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import { createClaudeOneShot, type ClaudeOneShotDeps } from '../evolve/triggerEval.js';
 import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateQuotaHooks, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
 import type { VaultService } from './service.js';
 import { BUILTIN_TYPES } from './types.js';
@@ -23,7 +22,7 @@ export interface VaultAiDeps {
   service: Pick<VaultService, 'listItems' | 'getItem' | 'putItem'>;
   getConfig(kind: 'organize' | 'search'): VaultAiConfig;
   imageRoute?: () => { route: Route | null; reason?: string };
-  claudeDeps?: ClaudeTranslateDeps;
+  claudeDeps?: ClaudeOneShotDeps;
   factory?: TranslateRunnerFactory;
   quota?: TranslateQuotaHooks;
   runModel?: (systemPrompt: string, userPrompt: string, signal: AbortSignal, route: Route | null, images?: Image[]) => Promise<string>;

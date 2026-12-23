@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { isDelegateBackendId, type DelegateBackendId } from '@cosyee/shared';
 import type {
-  CachePoint, EngineAccountInfo, EngineContent, EngineModel, EngineUsage,
+  AccountFamily, CachePoint, EngineAccountInfo, EngineContent, EngineModel, EngineUsage,
   LedgerAccountKind, LedgerBackend,
 } from '@cosyee/shared';
 import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSession } from '../contract.js';
@@ -13,8 +13,10 @@ import { waitForReady } from '../consumers/oneshot.js';
 import { openSession, type Binding } from '../consumers/session.js';
 import { assistantText, runTurn, type TurnResult } from '../consumers/turn.js';
 import { groupLabel } from '../../delegate/routes.js';
+import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
+import { nearest } from '../adapters/acp/session.js';
 import {
-  NoTranslateAccountError, pickAccount, type TranslateCreateOptions, type TranslateRun,
+  checkTranslatePrompt, NoTranslateAccountError, pickAccount, pickTranslateAccount, StaleTranslateAccountError, type TranslateCreateOptions, type TranslateRun,
   type TranslateRunResult, type TranslateRunner, type TranslateRunnerFactory, type TextRouteStep,
   type TranslateUsageMeta,
 } from '../../translate/engine.js';
@@ -45,6 +47,15 @@ export interface EngineRunnerFactoryOptions {
   /** 接线时可注入旧 runner 的前置检查。无默认账号时，describe 无法探测 CLI。 */
   cliInstalled?: (backend: DelegateBackendId) => boolean | undefined;
   order?: EngineAccountOrder;
+  /**
+   * 旧链路的候选账号（同步，已按额度和默认账号排好）。给了它就直接顶替旧工厂：create 里同步定下账号，
+   * 没有候选时同步抛 NoTranslateAccountError，新层的分组和 order 都不再参与选号。
+   */
+  candidates?: (route: EngineRouteStep) => readonly string[];
+  /** 账号代次（重新登录后递增）。只与 candidates 一起使用。 */
+  executionGeneration?: (backend: string, accountId: string) => number | undefined;
+  /** 未指定思考强度时用的档位。使用 candidates 时缺省为 oneshotDefaultEffort。 */
+  defaultEffort?: (backend: string) => string | undefined;
   accountKind?: (backend: string, accountId: string) => LedgerAccountKind | null | undefined;
   log?: (msg: string) => void;
 }
@@ -67,6 +78,14 @@ function resolveCwd(source: string | (() => string)): string {
     // mock / 特殊测试引擎不依赖真实目录；真实引擎启动时会报告自己的目录错误
   }
   return cwd;
+}
+
+/** 旧运行器没指定强度时的档位。Claude 旧链路是关闭思考，新适配器表达不了，取最低档。 */
+const LOWEST_EFFORT: Readonly<Record<string, string>> = {
+  claude: 'low', codex: 'low', agy: 'low', pi: 'none', codebuddy: 'none', dsh: 'none',
+};
+export function oneshotDefaultEffort(backend: string): string | undefined {
+  return Object.hasOwn(LOWEST_EFFORT, backend) ? LOWEST_EFFORT[backend] : undefined;
 }
 
 function normalizeEffort(effort: string | null | undefined): string | undefined {
@@ -157,19 +176,32 @@ export function inferAccountKind(
 }
 
 type ImageSupport = { unsupported: string } | { models: EngineModel[] };
-type ImageProbe = {
+type Probe = {
   machine: string;
   type: string;
   expires: number;
-  result: Promise<ImageSupport | undefined>;
+  result: Promise<unknown>;
 };
 
 // 每个 runner 只用一次。按 registry 隔离，翻译补位和辅助请求共用同一份账号能力。
-const imageCaches = new WeakMap<EngineRegistry, Map<string, ImageProbe>>();
-const IMAGE_CACHE_LIMIT = 64;
-const IMAGE_CACHE_TTL_MS = 60_000;
+const probeCaches = new WeakMap<EngineRegistry, Map<string, Probe>>();
+const PROBE_CACHE_LIMIT = 64;
+const PROBE_CACHE_TTL_MS = 60_000;
 
-async function probeImages(engine: Engine, accountId?: string): Promise<ImageSupport | undefined> {
+/** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。 */
+async function loadModels(engine: Engine, accountId?: string): Promise<EngineModel[] | undefined> {
+  try {
+    return await engine.models(accountId
+      ? { account: { type: engine.type, machine: engine.machine, accountId } }
+      : undefined);
+  } catch {
+    return;
+  }
+}
+
+async function probeImages(
+  engine: Engine, models: () => Promise<EngineModel[] | undefined>,
+): Promise<ImageSupport | undefined> {
   const descriptor = await engine.describe();
   const capability = descriptor.capabilities.find((c) => c.id === 'images');
   if (!capability) {
@@ -178,21 +210,17 @@ async function probeImages(engine: Engine, accountId?: string): Promise<ImageSup
   if (capability.disabledReason) {
     return { unsupported: `引擎「${descriptor.label}」（${descriptor.type}）暂不支持图片输入：${capability.disabledReason}` };
   }
-  try {
-    const models = await engine.models(accountId
-      ? { account: { type: engine.type, machine: engine.machine, accountId } }
-      : undefined);
-    return { models };
-  } catch {
-    // 账号/模型查询失败交给 openSession 报更准确的账号或模型错误
-    return;
-  }
+  const list = await models();
+  return list && { models: list };
 }
 
-function cachedImages(registry: EngineRegistry, engine: Engine, accountId: string) {
-  let cache = imageCaches.get(registry);
+function cachedProbe<T>(
+  registry: EngineRegistry, engine: Engine, accountId: string, kind: 'images' | 'models',
+  load: () => Promise<T | undefined>,
+): Promise<T | undefined> {
+  let cache = probeCaches.get(registry);
   if (!cache) {
-    const entries = new Map<string, ImageProbe>();
+    const entries = new Map<string, Probe>();
     // 每个 registry 只订阅一次，registry.dispose 统一清理。会话事件不扫描缓存。
     registry.watch((change) => {
       if (change.kind !== 'accounts' && change.kind !== 'engines') return;
@@ -202,24 +230,43 @@ function cachedImages(registry: EngineRegistry, engine: Engine, accountId: strin
         }
       }
     });
-    imageCaches.set(registry, entries);
+    probeCaches.set(registry, entries);
     cache = entries;
   }
   const { machine, type } = engine;
-  const key = JSON.stringify([machine, type, accountId]);
+  const key = JSON.stringify([machine, type, accountId, kind]);
   const hit = cache.get(key);
-  if (hit && hit.expires > Date.now()) return hit.result;
+  if (hit && hit.expires > Date.now()) return hit.result as Promise<T | undefined>;
   if (hit) cache.delete(key);
-  if (cache.size >= IMAGE_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+  if (cache.size >= PROBE_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
 
   // 合并并发探测。失败不缓存，也不能删除变更事件后新建的条目。
-  const result = probeImages(engine, accountId);
-  cache.set(key, { machine, type, result, expires: Date.now() + IMAGE_CACHE_TTL_MS });
+  const result = load();
+  cache.set(key, { machine, type, result, expires: Date.now() + PROBE_CACHE_TTL_MS });
   const discard = () => {
     if (cache.get(key)?.result === result) cache.delete(key);
   };
-  void result.then((support) => { if (!support) discard(); }, discard);
+  void result.then((value) => { if (!value) discard(); }, discard);
   return result;
+}
+
+const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: string) =>
+  cachedProbe(registry, engine, accountId, 'models', () => loadModels(engine, accountId));
+
+/**
+ * 旧运行器会忽略或就近调整模型不支持的强度，新层则直接拒绝打开。这里按所选模型先调整好；
+ * 模型不在列表或列表读取失败时不带默认值，明确指定的原样交给引擎判断。
+ */
+export async function fitEffort(
+  registry: EngineRegistry, engine: Engine, accountId: string | undefined, modelId: string | undefined,
+  requested: string | undefined, fallback: string | undefined,
+): Promise<string | undefined> {
+  const wanted = requested ?? fallback;
+  if (!wanted) return;
+  const models = accountId ? await cachedModels(registry, engine, accountId) : await loadModels(engine);
+  const model = modelId ? models?.find((m) => m.id === modelId) : models?.find((m) => m.isDefault) ?? models?.[0];
+  if (!model) return requested;
+  return model.efforts.length ? nearest(model.efforts, wanted) : undefined;
 }
 
 /** 仅复用引擎能力和模型列表，每次按本次请求的模型判断。 */
@@ -231,8 +278,9 @@ export async function assertImagesSupported(
   registry?: EngineRegistry,
 ): Promise<void> {
   const support = registry && accountId
-    ? await cachedImages(registry, engine, accountId)
-    : await probeImages(engine, accountId);
+    ? await cachedProbe(registry, engine, accountId, 'images',
+      () => probeImages(engine, () => cachedModels(registry, engine, accountId)))
+    : await probeImages(engine, () => loadModels(engine, accountId));
   if (!support) return;
   if ('unsupported' in support) throw fault('UNSUPPORTED', support.unsupported);
   const { models } = support;
@@ -281,7 +329,11 @@ export async function noAccountError(engine: Engine, cliChecked: boolean): Promi
     const error = cliProbeError(engine.type, descriptor.reason);
     if (error) return error;
   }
-  const label = isDelegateBackendId(engine.type) ? groupLabel(engine.type) : descriptor?.label || engine.type;
+  return missingAccount(engine.type, descriptor?.label);
+}
+
+function missingAccount(backend: string, fallback?: string): Error {
+  const label = isDelegateBackendId(backend) ? groupLabel(backend) : fallback || backend;
   return new NoTranslateAccountError(`没有可用的 ${label} 账号（未登录或已停用）`);
 }
 
@@ -329,8 +381,19 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
   return {
     create(route, opts) {
       const exclude = opts?.exclude ? [...opts.exclude] : [];
-      const cached = readCache(route, exclude);
-      let accountId: string | undefined = cached.accountId;
+      const { candidates, executionGeneration } = deps;
+      let picked: ReturnType<typeof pickTranslateAccount>;
+      if (candidates) {
+        checkRunnerCli(route.backend, deps.cliInstalled);
+        picked = pickTranslateAccount(candidates(route), exclude, executionGeneration
+          ? { executionGeneration: (id) => executionGeneration(route.backend, id) } : {});
+        if (!picked) throw missingAccount(route.backend);
+      }
+      // 选定后账号重新登录过就失效。已释放不算失效：调用方在跑完之后还要核对一次。
+      const current = picked?.accountCurrent ?? (() => true);
+      const checkAccount = () => { if (!current()) throw new StaleTranslateAccountError(); };
+      const cached = picked ? {} : readCache(route, exclude);
+      let accountId: string | undefined = picked?.accountId ?? cached.accountId;
       let selectedAccount: EngineAccountInfo | undefined = cached.account;
       let modelLabel: string | undefined = typeof route.model === 'string' && route.model ? route.model : undefined;
       let disposed = false;
@@ -341,6 +404,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       let engineRef: Engine | undefined;
       let monitorAbort: AbortController | undefined;
       let closePromise: Promise<void> | undefined;
+      const waiting = new AbortController();
 
       let resolveReady!: () => void;
       let rejectReady!: (e: Error) => void;
@@ -375,6 +439,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           // run 检查 disposed 抛「已取消」，ready 拒绝留给真实启动失败。
           settleReady();
         }
+        waiting.abort();
         monitorAbort?.abort();
         void closeCurrent();
       };
@@ -400,6 +465,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
 
       const init = async (): Promise<void> => {
         try {
+          // 旧链路在挑号前等代理就绪；只在接旧候选账号时保留，不注入时行为同改前。
+          if (picked && proxyPending()) await waitProxyReady({ signal: waiting.signal });
+          if (disposed) return;
+          checkAccount();
           const cliChecked = checkRunnerCli(route.backend, deps.cliInstalled);
           const engine = await deps.registry.get(route.backend, deps.machine);
           engineRef = engine;
@@ -409,22 +478,35 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           rememberAccounts(engine.type, engine.machine, accounts);
           rememberAccounts(route.backend, deps.machine, accounts);
 
-          let chosen = accountId ? eligibleAccount(accounts, route, accountId, exclude) : undefined;
+          let chosen = picked
+            // 候选已由旧链路筛过。unknown 放行，由引擎启动时判断。
+            ? accounts.find((a) => a.ref.accountId === accountId && a.state !== 'disabled' && a.state !== 'auth-required')
+            : accountId ? eligibleAccount(accounts, route, accountId, exclude) : undefined;
+          if (!chosen && picked) throw missingAccount(route.backend);
           if (!chosen) {
             accountId = undefined;
             const ids = await orderedAccountIds(route, accounts, deps.order);
             if (disposed) return;
-            const picked = pickAccount(ids, exclude);
-            chosen = picked ? accounts.find((a) => a.ref.accountId === picked) : undefined;
+            const id = pickAccount(ids, exclude);
+            chosen = id ? accounts.find((a) => a.ref.accountId === id) : undefined;
             if (!chosen) throw await noAccountError(engine, cliChecked);
             accountId = chosen.ref.accountId;
           }
+          if (!accountId) throw missingAccount(route.backend);
           selectedAccount = chosen;
 
           const cwd = resolveCwd(deps.cwd);
           const systemPrompt = opts?.systemPrompt ?? translateSystemPromptHot();
-          const effort = normalizeEffort(opts?.effort ?? route.effort);
           const modelId = typeof route.model === 'string' && route.model ? route.model : undefined;
+          const asked = normalizeEffort(opts?.effort ?? route.effort);
+          // 旧 Claude/Pi/ACP 运行器把 persistent 当作未指定，只有 Codex 认它。
+          const requested = picked && asked === 'persistent' && route.backend !== 'codex' ? undefined : asked;
+          const resolveEffort = deps.defaultEffort ?? (picked ? oneshotDefaultEffort : undefined);
+          const effort = resolveEffort
+            ? await fitEffort(deps.registry, engine, accountId, modelId, requested, resolveEffort(route.backend))
+            : requested;
+          if (disposed) return;
+          checkAccount();
           const binding = await openSession(deps.registry, {
             type: route.backend,
             ...(deps.machine !== undefined ? { machine: deps.machine } : {}),
@@ -444,12 +526,14 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           const ac = new AbortController();
           monitorAbort = ac;
           startMonitor(session, ac);
+          checkAccount();
           await session.warm();
           if (disposed) return;
+          checkAccount();
           settleReady();
         } catch (e) {
           if (disposed) return;
-          const error = runnerError(route.backend, e);
+          const error = current() ? runnerError(route.backend, e) : new StaleTranslateAccountError();
           settleReadyError(error);
           resolveExited(error.message);
           void closeCurrent();
@@ -474,6 +558,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             if (!engineRef) throw fault('ENGINE_UNAVAILABLE', '引擎不可用');
             await assertImagesSupported(engineRef, route, accountId, route.model || binding.info.model, deps.registry);
           }
+          checkTranslatePrompt(r.signal, current);
           const content: EngineContent[] = [
             { type: 'text', text: opts?.rawMessage ? r.text : translateUserMessage(r.lang, r.text) },
             ...(r.images ?? []).map((img) => ({ type: 'image' as const, data: img.data, mediaType: img.mimeType })),
@@ -544,6 +629,9 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           if (!emitted && finalText) emit(finalText);
           const model = modelName ?? binding.info.model ?? modelLabel;
           return { text: finalText, ...(model ? { model } : {}) };
+        } catch (e) {
+          if (!r.signal.aborted && !current()) throw new StaleTranslateAccountError();
+          throw e;
         } finally {
           dispose();
           // 预热尚未完成就被取消/释放时，close 会排在尚未返回的 driver.start 后面；
@@ -557,6 +645,11 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         oneShot: true,
         get modelLabel() { return modelLabel; },
         get accountId() { return accountId; },
+        ...(picked ? {
+          accountFamily: route.backend as AccountFamily,
+          accountGeneration: picked.accountGeneration,
+          accountCurrent: current,
+        } : {}),
         ready,
         exited,
         run,
