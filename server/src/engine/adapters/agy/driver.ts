@@ -124,21 +124,22 @@ class AgySession extends Session {
     return active() && (readOnly || !this.bridge.readOnly || verdict);
   }
 
-  /** 钩子整体限时 4 秒，查不到或来不及都不放行；失败不记，下次再查。 */
+  /** 钩子整体限时 4 秒，查不到、归属不明或来不及都不放行；失败不记，下次再查。 */
   private async declaredReadOnly(target: { server?: string; tool?: string; direct?: string }) {
     const servers = this.spec.resources.mcp.filter(s => target.direct
       ? target.direct.startsWith('mcp_' + s.name + '_') : s.name === target.server);
-    for (const s of servers) {
-      let tools = this.readOnlyTools.get(s.name);
-      if (!tools) {
-        this.readOnlyTools.set(s.name, tools = agyReadOnlyTools(this.ctx, s));
-        tools.catch(() => this.readOnlyTools.delete(s.name));
-      }
-      const names = await Promise.race([tools.catch(() => null),
-        new Promise<null>(resolve => { setTimeout(resolve, 3000, null).unref(); })]);
-      if (names && (target.direct ? [...names].some(n => target.direct === 'mcp_' + s.name + '_' + n) : names.has(target.tool!))) return true;
+    if (servers.length !== 1) return false;
+    const s = servers[0]!;
+    const toolName = target.direct ? target.direct.slice(('mcp_' + s.name + '_').length) : target.tool;
+    if (!toolName) return false;
+    let tools = this.readOnlyTools.get(s.name);
+    if (!tools) {
+      this.readOnlyTools.set(s.name, tools = agyReadOnlyTools(this.ctx, s));
+      tools.catch(() => this.readOnlyTools.delete(s.name));
     }
-    return false;
+    const names = await Promise.race([tools.catch(() => null),
+      new Promise<null>(resolve => { setTimeout(resolve, 3000, null).unref(); })]);
+    return names?.has(toolName) === true;
   }
 
   protected override bind(id: string) {

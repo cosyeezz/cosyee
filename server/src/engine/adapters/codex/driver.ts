@@ -173,7 +173,7 @@ class CodexSession extends Session {
   private total?: Json;
   private manual?: ManualCompact;
   private external: DriverInventory = { tools: [], mcp: [] };
-  private readOnlyTools = new Set<string>();
+  private readOnlyTools = new Map<string, Set<string>>();
 
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private pool: CodexPool, private catalog: EngineModel[],
     limits: Limits | undefined, private cleanup: () => void) {
@@ -267,19 +267,19 @@ class CodexSession extends Session {
 
   private async discover(signal?: AbortSignal) {
     const external: DriverInventory = { tools: [], mcp: [] };
-    const readOnly = new Set<string>();
+    const readOnly = new Map<string, Set<string>>();
     await this.listExternal(external, readOnly, signal);
     this.external = external;
     this.readOnlyTools = readOnly;
   }
 
   /** 计划模式只放行声明为只读的外部工具；启动时没列出来的服务再查一次。 */
-  private async planAllows(server: string, id: string) {
+  private async planAllows(server: string, toolName: string) {
     if (!this.external.mcp.some(m => m.name === server)) await this.discover();
-    return this.readOnlyTools.has(id);
+    return this.readOnlyTools.get(server)?.has(toolName) === true;
   }
 
-  private async listExternal(external: DriverInventory, readOnly: Set<string>, signal?: AbortSignal) {
+  private async listExternal(external: DriverInventory, readOnly: Map<string, Set<string>>, signal?: AbortSignal) {
     let cursor: string | null = null;
     for (let page = 0; page < 100; page++) {
       const res: Json | null = await this.rpc.call('mcpServerStatus/list', { threadId: this.id, cursor }, 5000,
@@ -288,13 +288,17 @@ class CodexSession extends Session {
       for (const server of res.data ?? res.servers ?? []) {
         if (!server.name || server.name === 'cosyee') continue;
         const toolIds: string[] = [];
+        let allowed = readOnly.get(server.name);
         const list = Array.isArray(server.tools) ? server.tools : Object.keys(server.tools ?? {});
         for (const t of list) {
           const name = typeof t === 'string' ? t : t?.name;
           const tool = typeof t === 'string' ? server.tools[t] : t;
           if (!name) continue;
           const id = 'mcp__' + server.name + '__' + name;
-          if (declaredReadOnly(tool)) readOnly.add(id);
+          if (declaredReadOnly(tool)) {
+            if (!allowed) readOnly.set(server.name, allowed = new Set());
+            allowed.add(name);
+          }
           external.tools.push({ id, name, category: 'other', source: 'mcp', server: server.name, visible: true });
           toolIds.push(id);
         }
@@ -471,7 +475,7 @@ class CodexSession extends Session {
           const id = 'mcp__' + p.serverName + '__' + name;
           const approved = p.serverName === 'cosyee' ? allow && this.bridge.permits(name) :
             allow && this.bridge.permitsExternal(id, p.serverName) &&
-            (!this.bridge.readOnly || await this.planAllows(p.serverName, id));
+            (!this.bridge.readOnly || await this.planAllows(p.serverName, name));
           return { action: approved ? 'accept' : 'decline',
             content: null, _meta: null };
         }
