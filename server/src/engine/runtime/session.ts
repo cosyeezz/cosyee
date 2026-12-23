@@ -1648,7 +1648,8 @@ export class Session implements EngineSession {
    * 不用切换时同步返回，不在最后一次检查和 prompt 之间多让出一次。
    */
   private alignPlan(live: DriverSession, item: EngineQueueItem): Promise<void> | undefined {
-    if (!live.plan) return;
+    // 临时自动权限只对 Claude 会话生效，其他引擎按原模式执行。
+    if (this.engine.type !== 'claude' || !live.plan) return;
     const auto = item.meta?.auto === true;
     if (auto && !this.autoTurn && this.current.settings.permissionMode === 'plan') {
       // 先置标志，驱动发出的模式事件才会被吞掉。
