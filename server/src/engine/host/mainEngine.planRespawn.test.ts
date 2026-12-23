@@ -3,7 +3,7 @@ import type { PromptReply, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
 // 压缩会在同一个会话里换新的命令行进程，启动参数必须用批准后的模式，不能回到建会话时的计划模式。
-describe('批准计划后压缩重启命令行', () => {
+describe('切换模式后压缩重启命令行', () => {
   const PLAN = { ...CONFIG, permissionMode: 'plan' } as SessionConfig;
   let f: ReturnType<typeof crashFixture>;
   beforeEach(() => { f = crashFixture(); });
@@ -35,6 +35,46 @@ describe('批准计划后压缩重启命令行', () => {
     await idle(h);
     return f.starts().slice(mark).map(s => s.mode);
   }
+
+  it('自动建会话，切计划后压缩，重启仍为 plan', async () => {
+    const h = f.boot();
+    send(h, '你好', { ...CONFIG, permissionMode: 'auto' }, true);
+    await until(() => f.received().length === 1);
+    await idle(h);
+    expect(f.starts().map(s => s.mode)).toEqual(['bypassPermissions']);
+    h.manager['configs']!.set(SID, PLAN);
+    send(h, '先做计划', PLAN);
+    await until(() => f.received().length === 2);
+    await idle(h);
+    expect(f.starts()).toHaveLength(1);
+    expect(h.raw().filter(t => t.setMode).at(-1)?.setMode).toBe('plan');
+    send(h, '/compact', PLAN);
+    const modes = await compacted(h, 1);
+    expect(modes.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(modes)).toEqual(new Set(['plan']));
+  }, 60_000);
+
+  it.each([true, false])('中途把 ultracode 切为 %s，压缩与重启的 --settings 跟随当前配置', async ultracode => {
+    const h = f.boot();
+    const initial = { ...CONFIG, ultracode: !ultracode };
+    const next = { ...CONFIG, ultracode };
+    async function turn(text: string, config: SessionConfig, isNew = false) {
+      h.manager['configs']!.set(SID, config);
+      send(h, text, config, isNew);
+      await until(() => h.errors.length || f.received().some(t => t.includes(text)), text);
+      expect(h.errors).toEqual([]);
+      await idle(h);
+    }
+    await turn('切换前', initial, true);
+    expect(f.starts().map(s => s.ultracode)).toEqual([!ultracode]);
+    await turn('切换后', next);
+    expect(f.starts()).toHaveLength(1);
+    send(h, '/compact', next);
+    await compacted(h, 1);
+    const starts = f.starts().slice(1);
+    expect(starts.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(starts.map(s => s.ultracode))).toEqual(new Set([ultracode]));
+  }, 60_000);
 
   it('重启后已加载的旧计划卡：批准后手动压缩', async () => {
     const h = f.boot();

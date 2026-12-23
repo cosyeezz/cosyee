@@ -34,17 +34,16 @@ const send = m => process.stdout.write(JSON.stringify(m) + '\n');
 const trace = m => fs.appendFileSync(process.env.TEST_CLI_TRACE, JSON.stringify(m) + '\n');
 const id = arg('--resume') || arg('--session-id');
 const file = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl');
-const readDeny = () => {
+const readSettings = () => {
   const s = arg('--settings');
-  if (!s) return [];
+  if (!s) return;
   try {
-    const raw = s.trim().startsWith('{') ? s : fs.readFileSync(s, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed && parsed.permissions && parsed.permissions.deny) ? parsed.permissions.deny : [];
-  } catch { return []; }
+    return JSON.parse(s.trim().startsWith('{') ? s : fs.readFileSync(s, 'utf8'));
+  } catch {}
 };
 if (id) {
-  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: readDeny(), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
+  const settings = readSettings(), deny = settings?.permissions?.deny;
+  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: Array.isArray(deny) ? deny : [], ultracode: settings && (settings.ultracode ?? false), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
   // 与真实命令行一致：没有历史不能续接，已有历史不能用同一编号新建。
   if (argv.includes('--resume') !== fs.existsSync(file)) { process.stderr.write('session mismatch'); process.exit(1); }
 }
@@ -156,7 +155,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
       const turn = crypto.randomUUID(), text = p.input.map(b => b.text || '').join('');
       const items = [{ id: p.clientUserMessageId, type: 'userMessage', clientId: p.clientUserMessageId, content: p.input },
         { id: crypto.randomUUID(), type: 'agentMessage', text: '回复:' + text }];
-      trace({ user: text, uuid: p.clientUserMessageId });
+      trace({ user: text, uuid: p.clientUserMessageId, sandbox: p.sandboxPolicy?.type });
       save(id, [...load(id), { id: turn, status: 'inProgress', items }]); running.set(id, turn);
       reply({ turn: { id: turn } }); notify('turn/started', { turn: { id: turn } });
       if (text.includes('HOLD')) return;
@@ -169,8 +168,8 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 `;
 
 export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
-  account?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
-  appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; effort?: string; settings?: string; compactProc?: boolean }
+  account?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
+  appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
   engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
