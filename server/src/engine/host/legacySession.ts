@@ -20,6 +20,7 @@ export interface LegacySessionDeps {
   backendFor(id: DelegateBackendId): Pick<GenericDelegateBackend, 'run' | 'isBusy'> | null | undefined;
   now?(): number;
   pollMs?: number;
+  cancelTimeoutMs?: number;
 }
 
 /** 投递标记：先写后投，重启后据此认出"可能投过"，不再补发 */
@@ -155,11 +156,17 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
           let current: Probe | undefined;
           try { current = probe(s, r.runId, true); } catch { /* 撤回后再查 */ }
           if (current?.kind === 'ended') return ended(current, s, true, accountId);
-          const withdrawn = await cancelling;
+          // 只限制占用的等待时间，不中断撤回；迟到的拒绝已由 cancel 接住。
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<'timeout'>(resolve => {
+            timer = setTimeout(() => resolve('timeout'), deps.cancelTimeoutMs ?? 5_000);
+          });
+          const withdrawn = await Promise.race([cancelling, timeout]).finally(() => clearTimeout(timer));
           try {
             const final = probe(s, r.runId, true);
             if (final.kind === 'ended') return ended(final, s, true, accountId);
-            if (final.kind === 'cancelled' || withdrawn) return { state: 'cancelled' };
+            if (final.kind === 'cancelled' || withdrawn === true) return { state: 'cancelled' };
+            if (withdrawn === 'timeout') return { state: 'unknown', reason: '撤回未在时限内完成' };
           } catch {
             return { state: 'unknown', reason: '撤回后无法核实消息状态' };
           }

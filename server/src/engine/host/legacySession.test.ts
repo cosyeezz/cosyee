@@ -2,6 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineQueueItem, EngineTurn } from '@cosyee/shared';
+import { emptyFields } from '../../accounts/account-migration.js';
+import { accountUseCount, acquireAccountUse } from '../../accounts/account-purge.js';
+import { AccountDatabase } from '../../accounts/database.js';
+import { Manager } from '../../claude/manager.js';
+import { Sessions } from '../../sessions.js';
+import { DotState } from '../../state.js';
+import { StateStore } from '../../workspaces.js';
+import { DualApplication } from './application.js';
 import type { BackendResult, BackendRunOptions } from '../../delegate/backend.js';
 import { SqliteSchedulerPersist } from '../../scheduler/db.js';
 import { Scheduler } from '../../scheduler/engine.js';
@@ -15,7 +23,7 @@ import { createLegacySessionPort, type LegacySessionDeps } from './legacySession
 const stores: Store[] = [];
 afterEach(() => { for (const s of stores.splice(0)) s.close(); });
 
-function setup() {
+function setup(cancelTimeoutMs?: number) {
   const store = new Store(join(process.env.COSYEE_HOME!, `cosyee-legacy-${randomUUID()}.sqlite`));
   stores.push(store);
   store.save({ sessionId: 's', kind: 'chat', account: { type: 'fake', machine: 'm', accountId: 'a' }, cwd: '/work',
@@ -63,7 +71,7 @@ function setup() {
     run: vi.fn(async (o: BackendRunOptions) => { runs.push(o); return runImpl(o); }),
   };
   const port = createLegacySessionPort({
-    store, manager, pollMs: 5, peek: () => undefined,
+    store, manager, pollMs: 5, cancelTimeoutMs, peek: () => undefined,
     backendFor: () => backend as unknown as NonNullable<ReturnType<LegacySessionDeps['backendFor']>>,
   });
   const accepted: (string | undefined)[] = [];
@@ -155,6 +163,49 @@ it('Claude：等待途中中止读回执抛错，无未捕获异常或拒绝，�
   expect(t.manager.cancelScheduledMessage).not.toHaveBeenCalled();
 }));
 
+it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍在使用', async () => {
+  const dir = process.env.COSYEE_HOME!;
+  const sessionId = randomUUID();
+  const key = { family: 'claude', id: 'worker' } as const;
+  const account = { id: key.id, dir, label: 'worker', createdAt: 1 };
+  const fields = emptyFields();
+  const db = new AccountDatabase({ file: join(dir, `${sessionId}.sqlite`), legacy: { raw: fields, sanitized: fields, groupsFile: null } });
+  db.write([{ op: 'add', family: key.family, account }]);
+  const count = () => accountUseCount(db, key, 'operation');
+  const dots = new DotState(new StateStore(join(dir, `${sessionId}.json`)));
+  const dual = new DualApplication(() => { throw new Error('不应启动 CLI'); });
+  const { store } = setup();
+  // 只截住运行器打开底层会话的边界，投递、运行器和两份租约均走真实实现。
+  let stop!: () => void;
+  const open = vi.fn(() => new Promise<never>((_, reject) => { stop = () => reject(new Error('测试结束')); }));
+  vi.spyOn(dual, 'local', 'get').mockReturnValue({ store, open } as unknown as DualApplication['local']);
+  const manager = new Manager({ dual, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
+    accounts: { resolve: () => account, prepare: vi.fn(), bind: vi.fn(), boundAccount: () => key.id },
+    useAccount: k => acquireAccountUse(db, k) });
+  manager['cwdOf'].set(sessionId, dir);
+  try {
+    expect(count()).toBe(0);
+    const sent = await manager.deliverScheduledTurn({ sessionId, runId: randomUUID(), accountId: key.id,
+      text: '检查', signal: new AbortController().signal });
+    if (sent.state !== 'sent') throw new Error(sent.cause);
+    try {
+      await until(() => open.mock.calls.length === 1);
+      expect(count()).toBe(2);
+    } finally { sent.release(); }
+    const runner = manager['runners'].get(sessionId)!;
+    expect(runner.alive).toBe(true);
+    expect(count()).toBe(1);
+    stop();
+    await until(() => runner.exited);
+    expect(count()).toBe(0);
+  } finally {
+    stop?.();
+    await manager.shutdown();
+    await dual.dispose();
+    db.close();
+  }
+});
+
 it('Claude：中止时终态已落库但没有通知，不等撤回就返回并归还账号', async () => {
   const t = setup();
   const ac = new AbortController();
@@ -196,9 +247,51 @@ it.each(['已结束', '未结束', '再查抛错', '会话撤回抛错', '会话
   else expect(result).toMatchObject({ state: 'unknown', reason: expect.stringContaining('撤回') });
 });
 
-it('ScheduleService：Claude 超时撤回抛错仍记录 timeout 和原摘要，无未捕获异常或拒绝', () => checkUnhandled(async () => {
-  const t = setup();
-  t.manager.cancelScheduledMessage.mockRejectedValueOnce(new Error('宿主撤回失败'));
+it.each(['不返回', '终态已落库', '已撤回', '查库抛错', '迟到成功', '迟到失败'])('Claude：撤回等待有上限：%s', step => checkUnhandled(async () => {
+  const limit = step === '不返回' ? 5000 : 25;
+  const t = setup(step === '不返回' ? undefined : limit);
+  const ac = new AbortController();
+  let succeed!: () => void, fail!: (error: Error) => void;
+  t.manager.cancelScheduledMessage.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+    succeed = resolve;
+    fail = reject;
+  }));
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const pending = t.port.run(t.request({ signal: ac.signal }));
+    await vi.advanceTimersByTimeAsync(0);
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(limit - 1);
+    expect(t.released).toEqual([]);
+    if (step === '终态已落库') t.store.end('s', t.engine.start('run-1'), { outcome: 'ok', text: '完成' }, 2);
+    if (step === '已撤回') expect(t.store.receipts.withdraw('s', 'run-1')).toBe(true);
+    if (step === '查库抛错') vi.spyOn(t.store, 'turnOfMessage').mockImplementationOnce(() => { throw new Error('读库失败'); });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.released).toEqual(['run-1']);
+    expect(vi.getTimerCount()).toBe(0);
+    const result = await pending;
+    if (step === '终态已落库') expect(result).toEqual({ state: 'done', text: '完成', accountId: 'acc' });
+    else if (step === '已撤回') expect(result).toEqual({ state: 'cancelled' });
+    else if (step === '查库抛错') expect(result).toEqual({ state: 'unknown', reason: '撤回后无法核实消息状态' });
+    else expect(result).toEqual({ state: 'unknown', reason: '撤回未在时限内完成' });
+    if (step === '迟到成功') succeed();
+    if (step === '迟到失败') fail(new Error('撤回迟到失败'));
+    await vi.advanceTimersByTimeAsync(0);
+    if (step === '不返回') {
+      const again = t.port.run(t.request());
+      t.engine.end(t.engine.start('run-1'), 'ok', '后续结束');
+      await expect(again).resolves.toMatchObject({ state: 'done', text: '后续结束' });
+    }
+    expect(t.manager.deliverScheduledTurn).toHaveBeenCalledTimes(1);
+    expect(t.manager.cancelScheduledMessage).toHaveBeenCalledTimes(1);
+    expect(t.released).toEqual(['run-1']);
+  } finally { vi.useRealTimers(); }
+}));
+
+it.each(['抛错', '不返回'])('ScheduleService：Claude 超时撤回%s仍记录 timeout 和原摘要，无未捕获异常或拒绝', step => checkUnhandled(async () => {
+  const t = setup(step === '不返回' ? 25 : undefined);
+  if (step === '不返回') t.manager.cancelScheduledMessage.mockReturnValueOnce(new Promise<void>(() => {}));
+  else t.manager.cancelScheduledMessage.mockRejectedValueOnce(new Error('宿主撤回失败'));
   const engine = new Scheduler();
   const options = { toolkitCommand: 'cosyee-toolkit' };
   const service = new ScheduleService({
