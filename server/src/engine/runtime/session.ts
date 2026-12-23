@@ -1155,7 +1155,7 @@ export class Session implements EngineSession {
     if (this.current.background.length) this.stream.publish('background', { tasks: [] });
     this.pendingExit = undefined;
     const next = this.activeQueue[0];
-    this.resuming = !error && !hostClosing && !this.stopping && !this.pendingStops && !this.engine.closing
+    this.resuming = !error && !hostClosing && !this.stopping && !this.pendingStops && !this.engine.closing && !this.suspended
       && !!this.interruptedTurn && this.interruptedTurn === this.current.lastTurn?.turnId
       // 暂存到压缩之后的消息，宿主收到压缩失败后会放行。
       && !!next && !this.queueHeld && !this.unknown.size && (this.deliverable(next) || next.heldReason === 'compact');
@@ -1167,7 +1167,7 @@ export class Session implements EngineSession {
 
   private resumeAfterInterrupt() {
     void this.serial(async () => {
-      if (!this.resuming || this.pendingStops || this.engine.closing) return;
+      if (!this.resuming || this.pendingStops || this.engine.closing || this.suspended) return;
       if (!this.live) await this.start();
       this.resuming = false;
       await this.pump();
