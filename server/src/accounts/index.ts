@@ -486,7 +486,8 @@ function cachedLocalInfo(dir: string | null): LocalInfo {
   const cached = localInfoCache.get(key);
   if (cached && cached.stamp === stamp) return { ...cached.value };
   const value = localInfo(dir);
-  if (!stamp.includes('ERR:')) {
+  // 文件被短暂占用时读取会失败并得到“未登录”或缺身份的结果，文件却不会再变化，因此只缓存完整结果
+  if (!stamp.includes('ERR:') && value.loggedIn && (value.uuid || value.emailHash)) {
     if (localInfoCache.size >= LOCAL_INFO_CACHE_MAX) localInfoCache.clear();
     localInfoCache.set(key, { stamp, value });
   }

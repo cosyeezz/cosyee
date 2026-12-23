@@ -2986,4 +2986,21 @@ describe('Accounts', () => {
       readSpy.mockRestore();
     }
   });
+
+  it('isDefaultVisible 不缓存登录文件被占用时读出的未登录结果，文件未变化也能恢复', () => {
+    const { accounts } = makeAccounts();
+    const credsFile = path.join(base, '.credentials.json');
+    loginFiles(base, 'u-busy-1', 'Alice');
+    const real = fs.readFileSync;
+    const readSpy = vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (String(file) === credsFile) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      return (real as (...a: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.readFileSync);
+    try {
+      expect(accounts.isDefaultVisible()).toBe(false);
+    } finally {
+      readSpy.mockRestore();
+    }
+    expect(accounts.isDefaultVisible()).toBe(true);
+  });
 });
