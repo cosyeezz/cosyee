@@ -45,13 +45,18 @@ export class LocalEngine implements Engine {
     try {
       const ref = await this.account();
       const { installed } = this.registry.options;
-      // 隔离环境里的 CLI 与本机无关，打开会话时再检查。
-      if (installed) probe = this.registry.placement.resolve(ref).mode === 'host' ? installed(this.type) : { available: true };
-      else probe = await withAccount(this.registry.gate, ref, '检查引擎', async () => {
-        const { driver } = await this.registry.placement.driver(ref);
-        return driver.probe();
-      });
-      this.disabled = probe.disabled;
+      // 隔离环境里的 CLI 与本机无关，打开会话时再检查。安装状态不含能力，沿用上次打开时探测到的。
+      if (installed) probe = {
+        ...this.registry.placement.resolve(ref).mode === 'host' ? installed(this.type) : { available: true },
+        disabled: this.disabled,
+      };
+      else {
+        probe = await withAccount(this.registry.gate, ref, '检查引擎', async () => {
+          const { driver } = await this.registry.placement.driver(ref);
+          return driver.probe();
+        });
+        this.disabled = probe.disabled;
+      }
     } catch (e) {
       probe = { available: false, reason: asFault(e).message };
     }
@@ -152,6 +157,7 @@ export class LocalEngine implements Engine {
       const probe = await driver.probe();
       if (!probe.available) throw fault('ENGINE_UNAVAILABLE', probe.reason ?? '引擎不可用');
       this.disabled = probe.disabled;
+      if (this.registry.placement.resolve(account).mode === 'host') this.registry.options.onProbe?.(this.type, probe);
       // Claude 一次性任务沿用旧调用方指定的完整模型名，菜单不完整时由 CLI 校验。
       // 已指定模型的强度在运行器中按账号菜单选择，实际启动时适配器再次校验。
       let modelId: string;

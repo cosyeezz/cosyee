@@ -6,7 +6,7 @@ import type {
   EngineSessionInfo, EventCursor, HistoryPage, HistoryQuery, SendResult,
 } from '@cosyee/shared';
 import {
-  EngineFault, fault, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
+  EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
 } from '../contract.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
@@ -148,11 +148,15 @@ export class Session implements EngineSession {
     reused: Set<string>; cancelled: Set<string>;
   };
   private stopping = false;
+  /** 正在被用户停止的回合。有的引擎只能靠退出进程来停 */
+  private interruptedTurn?: string;
+  /** 为停止回合而退出，随后会自己重启并续发排队消息，不算会话结束 */
+  resuming = false;
   private hostClosing = false;
   private suspended?: string;
   private readonly compaction: CompactionWatchdog;
   /** 本次压缩开始时的上下文用量，完成时据此判断引擎有没有报过新值 */
-  private compactBase?: { context: EngineContextUsage | null };
+  private compactBase?: number | null;
   /** 旧用量作废的时间。引擎再报新值前，驱动缓存里更早的用量不可信 */
   private contextResetAt?: number;
   private notifications: EngineEvent[] = [];
@@ -341,11 +345,11 @@ export class Session implements EngineSession {
     this.contextResetAt = asOf;
   }
 
-  /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值 */
-  private settleCompaction(base: { context: EngineContextUsage | null } | undefined, after: number | null | undefined) {
-    const { context } = this.current;
-    // 没有开始事件时分不清先后，只认完成事件自带的数值。
-    if (base ? context === base.context : context?.usedTokens !== after) this.resetContext(after ?? null);
+  /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值。before 为 undefined 表示没收到开始事件 */
+  private settleCompaction(before: number | null | undefined, after: number | null | undefined) {
+    const used = this.current.context?.usedTokens;
+    // 数值与压缩前相同的是重发的旧值；没有开始事件时分不清先后，只认完成事件自带的数值。
+    if (before === undefined ? used !== after : (used ?? null) === before) this.resetContext(after ?? null);
     this.saveContext();
   }
 
@@ -1134,8 +1138,32 @@ export class Session implements EngineSession {
     }
     if (this.current.background.length) this.stream.publish('background', { tasks: [] });
     this.pendingExit = undefined;
+    const next = this.activeQueue[0];
+    this.resuming = !error && !hostClosing && !this.stopping && !this.pendingStops && !this.engine.closing
+      && !!this.interruptedTurn && this.interruptedTurn === this.current.lastTurn?.turnId
+      // 暂存到压缩之后的消息，宿主收到压缩失败后会放行。
+      && !!next && !this.queueHeld && !this.unknown.size && (this.deliverable(next) || next.heldReason === 'compact');
+    this.interruptedTurn = undefined;
     this.stream.publish('closed', { ...data, resumable: this.persistent });
     this.changed();
+    if (this.resuming) this.resumeAfterInterrupt();
+  }
+
+  private resumeAfterInterrupt() {
+    void this.serial(async () => {
+      if (!this.resuming || this.pendingStops || this.engine.closing) return;
+      if (!this.live) await this.start();
+      this.resuming = false;
+      await this.pump();
+    }).catch(e => {
+      if (this.invalid || this.engine.closing) return;
+      const { error } = asFault(e);
+      // 没走到启动就失败时不会再有退出事件，补发一次，宿主才能收尾。
+      if (this.resuming && !this.live) {
+        this.resuming = false;
+        this.stream.publish('closed', { reason: 'crashed', error, resumable: this.persistent });
+      } else this.stream.publish('notice', { level: 'warn', message: error.message, code: error.code });
+    }).finally(() => { this.resuming = false; });
   }
 
   private requireExitSaved() {
@@ -1213,15 +1241,14 @@ export class Session implements EngineSession {
       case 'compaction':
         if (event.data.phase === 'running') {
           this.compaction.running(event.data.trigger);
-          this.compactBase ??= { context: this.current.context };
+          if (this.compactBase === undefined) this.compactBase = this.current.context?.usedTokens ?? null;
         } else {
           const base = this.compactBase;
           this.compactBase = undefined;
           const { phase } = event.data;
           let { data } = event;
           // 有的引擎没有新用量时会把压缩前的数值当成压缩后的上报。
-          const old = base && this.current.context === base.context ? base.context?.usedTokens : undefined;
-          if (phase === 'done' && old != null && data.afterTokens === old) data = { ...data, afterTokens: null };
+          if (phase === 'done' && base != null && data.afterTokens === base) data = { ...data, afterTokens: null };
           if (this.compaction.terminal()) this.stream.publish('compaction', data, ts);
           // 超时后才到的完成不再对外报告，但用量确实变了。
           if (phase === 'done') this.settleCompaction(base, data.afterTokens);
@@ -1758,6 +1785,11 @@ export class Session implements EngineSession {
     });
   }
 
+  /** 只在当前回合内有意义的插话，没发出就拒收，不留到下一轮 */
+  sendSteer(input: EngineMessage) {
+    return this.serial(() => this.submit({ ...input, mode: 'steer' }, undefined, undefined, true));
+  }
+
   private recoveryGuard(allowed: () => boolean, interrupted?: string) {
     const { record, generation } = this;
     const account = accountKey(record.account);
@@ -1835,7 +1867,7 @@ export class Session implements EngineSession {
       || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id));
   }
 
-  private async submit(input: EngineMessage, replyTo?: string, token?: string): Promise<SendResult> {
+  private async submit(input: EngineMessage, replyTo?: string, token?: string, steerOnly = false): Promise<SendResult> {
     const id = input.messageId;
     if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {
       throw fault('INVALID_ARGUMENT', '消息参数无效');
@@ -1911,8 +1943,15 @@ export class Session implements EngineSession {
       this.steering.set(id, pending);
       try { await live.steer(message); }
       catch (e) {
-        // steer 拒绝不证明未读；同步消费则优先于迟到的拒绝。
+        // steer 拒绝不证明未读，除非驱动标明还没发出；同步消费则优先于迟到的拒绝。
         if (claim) {
+          const drop = steerOnly || asFault(e).code !== 'CONFLICT';
+          if (!pending.consumed && isNotSent(e) && this.returnSteer(pending, drop)) {
+            if (drop) throw e;
+            // 回合正在收尾或压缩，留到下一轮发。
+            this.schedule();
+            return { state: 'queued' };
+          }
           if (!pending.consumed) throw e;
         } else if (this.steering.delete(id)) {
           this.queue(this.current.queue.filter((q) => q !== item));
@@ -1924,6 +1963,25 @@ export class Session implements EngineSession {
     }
     this.schedule();
     return { state: 'queued' };
+  }
+
+  /** 插话确定没有发出。解除占用，放回队列或整条拒收 */
+  private returnSteer({ item, claim }: { item: EngineQueueItem; claim?: DeliveryClaim }, drop: boolean) {
+    const id = item.messageId;
+    // 等待期间回合可能已经结束，消息已按未确认扣住。
+    const held = this.unknown.get(id);
+    if (!claim || this.invalid || (held ? held.attempt !== claim.attempt : this.steering.get(id)?.claim !== claim)) return false;
+    this.checkWritable();
+    this.store.transaction(() => {
+      if (!this.store.receipts.release(claim)) throw fault('CONFLICT', '插话占用已变更');
+      if (drop) this.store.reject(this.sessionId, id);
+    });
+    activeAttempts.delete(claim.attempt);
+    this.steering.delete(id);
+    this.unknown.delete(id);
+    const own = (q: EngineQueueItem) => q === item || q === held?.item;
+    this.queue(drop ? this.current.queue.filter(q => !own(q)) : this.current.queue.map(q => own(q) ? item : q), true);
+    return true;
   }
 
   private async retract(id: string) {
@@ -2066,6 +2124,7 @@ export class Session implements EngineSession {
         if (this.live !== control.live || this.current.turn?.turnId !== target) return false;
         if (control.settled) return this.interrupt({ turnId: target }, accepted);
         if (this.prompting !== control) return false;
+        this.interruptedTurn = target;
         try { await control.live.interrupt(); } catch (error) { throw asFault(error); }
         accepted?.(this, target);
         return true;
@@ -2075,6 +2134,7 @@ export class Session implements EngineSession {
     return this.serial(async () => {
       const id = this.current.turn?.turnId ?? this.pending?.turnId;
       if (!id || !this.live || id !== requested) return false;
+      this.interruptedTurn = id;
       await this.live.interrupt();
       accepted?.(this, id);
       return true;

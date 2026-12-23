@@ -3,11 +3,13 @@ import { getProxyReadiness, waitProxyReady, onProxyRuntimeChange } from './proxy
 import { GenericDelegateBackend } from './engine/host/delegateBackend.js';
 import { bindLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
+import { CliFileWatch, cliFiles } from './engine/host/cliFiles.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DualApplication } from './engine/host/application.js';
 import { configuredClaudeAccount, createDefaultInventory } from './engine/host/defaultInventory.js';
 import type { UsageLedgerOptions } from './engine/host/usageLedger.js';
+import { ledgerAccountKind } from './engine/host/ledgerAccountKind.js';
 import type { RegistryOptions } from './engine/runtime/index.js';
 import { bootFeatures, featureApi } from './features.js';
 import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
@@ -1210,17 +1212,9 @@ async function assembleServer(
       kirocli: createAcpRunner,
     }), pin);
   };
-  /** 只认查得到的账号。查不到不猜计费类型，账本会等下次再核对。 */
-  const ledgerAccountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => {
-    if (type === 'codex') return codexAccounts?.accountFor(id) ? codexAccounts.accountKind(id) : undefined;
-    if (type === 'pi') return piAccounts?.accountFor(id) ? piAccounts.accountKind(id) : undefined;
-    if (type === 'agy' || type === 'codebuddy' || type === 'dsh' || type === 'kirocli') {
-      if (!executionTarget(type, id)) return undefined;
-      return type === 'dsh' ? 'api' : type === 'kirocli' ? 'kiro' : 'subscription';
-    }
-    if (type !== 'claude' || !accounts || accounts.dirFor(id) === undefined) return undefined;
-    return accounts.isKiro(id) ? 'kiro' : accounts.isApi(id) ? 'api' : 'subscription';
-  };
+  const accountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => ledgerAccountKind(type, id, {
+    claude: accounts, codex: codexAccounts, pi: piAccounts, known: (engine, account) => !!executionTarget(engine, account),
+  });
   const translateEngine = new TranslateEngine({
     factory: makeTextFactory(acpTranslate),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
@@ -1311,8 +1305,15 @@ async function assembleServer(
       },
       installed: type => {
         if (!isDelegateBackendId(type)) return { available: false, reason: '引擎未注册' };
+        cliWatch.check(type);
         const { installed, version, unavailableReason } = environment[type];
         return { available: installed && !unavailableReason, reason: unavailableReason, cliVersion: version ?? undefined };
+      },
+      // 打开会话时本来就会探测，顺便补上因文件变化而作废的版本
+      onProbe: (type, { cliVersion }) => {
+        if (!isDelegateBackendId(type) || environment[type].version) return;
+        const version = cliVersion?.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0];
+        if (version) applyCli(type, true, version);
       },
       onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
@@ -2300,6 +2301,7 @@ async function assembleServer(
       legacy: (task, context) => executeAgent(task, context, legacyAgent),
       defaultModel: (backend, account) => backend === 'claude'
         ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
+      generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
     }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),
   });
@@ -2404,7 +2406,20 @@ async function assembleServer(
       syncingCli.delete(id);
     }
   };
-  for (const id of DELEGATE_BACKEND_IDS) syncCli(id);
+  // CLI 可能在应用外被安装、卸载或换了版本：查询时核对文件，变了就作废旧版本和旧的不可用原因
+  const cliWatch = new CliFileWatch(id => {
+    if (!accountsOpen()) return;
+    if (id === 'codex') {
+      codexBackend.clearIncompatible();
+      textCodexBackend.clearIncompatible();
+    }
+    if (id === 'dsh') dshNodeReason = null;
+    syncCli?.(id, true);
+  }, id => id === 'claude' && opts.claudePath ? [opts.claudePath] : cliFiles(id));
+  for (const id of DELEGATE_BACKEND_IDS) {
+    cliWatch.accept(id);
+    syncCli(id);
+  }
   let stopping: Promise<void> | null = null;
   const accountSnapshots: AccountService = new AccountService({
     db: accountDb, isOpen: accountsOpen, scheduler, sources, broadcast: msg => broadcastGlobal(msg),
@@ -2497,7 +2512,7 @@ async function assembleServer(
   if (dual && books.engine) {
     engineUsage = books.engine({
       registry: () => dual.local.registry,
-      accountKind: ledgerAccountKind,
+      accountKind,
       // Claude 主会话由帧采集记账：引擎事件里没有内部请求、快速模式和额度。
       skip: s => s.type === 'claude' && s.kind === 'chat',
     }).onEvent;
@@ -2654,6 +2669,7 @@ async function assembleServer(
       if (!cached || cached.installed !== info.installed || cached.version !== info.version) return;
       // Claude 适配器以读到版本号判安装，读版本失败不能推翻明确的路径证据。
       const installed = info.installed || (id === 'claude' && environment.claude.installed);
+      cliWatch.accept(id);
       applyCli(id, installed, info.installed ? info.version : null);
     },
     onUpdated: (id) => {

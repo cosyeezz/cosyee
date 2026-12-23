@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, type ReactNode } from 'react';
+import { act, type ReactElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionSummary } from '@cosyee/shared';
 import { api, socket } from '../core/api';
@@ -8,7 +8,13 @@ import { accountStore } from '../core/accounts';
 import { MainApp } from './MainApp';
 
 // 只挂载主会话列，保留真实的 MainApp → Composer → ModelMenu。
-vi.mock('../ui/layout/AppShell', () => ({ AppShell: ({ main }: { main: ReactNode }) => main }));
+const shell = vi.hoisted(() => ({} as {
+  onNewSession: () => void;
+  sidebar: ReactElement<{ onSelectSession: (id: string) => void }>;
+}));
+vi.mock('../ui/layout/AppShell', () => ({
+  AppShell: (props: { main: ReactNode } & typeof shell) => { Object.assign(shell, props); return props.main; },
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,6 +23,7 @@ const session: SessionSummary = {
   id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null,
   engine: 'codex', account: 'default', config: { engine: 'codex', model: 'astra', effort: 'high' },
 };
+const other: SessionSummary = { ...session, id: 's2', title: '另一个会话', lastActiveAt: at - 1, config: { engine: 'codex', model: 'boreal', effort: 'low' } };
 const codex = {
   id: 'default', label: '', plan: null, active: true, isDefault: true, disabled: false, delegateDefault: false,
   showInQuota: true, maxRuns: 12, displayGroupId: null,
@@ -48,6 +55,12 @@ const enter = async (text: string) => {
 };
 const sent = () => vi.mocked(socket.send).mock.calls.map(([m]) => m).filter((m) => m.t === 'send');
 
+/** Codex 可用模型；null 表示接口没有返回列表 */
+let models: { id: string; name: string; efforts: string[] }[] | null = null;
+let sessions = [session];
+let remembered: Record<string, unknown> | undefined;
+let lastAccounts: Record<string, string> | undefined;
+
 /** 没有本地记录的首次打开；last 指定的接口等其他数据都到了才返回 */
 async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
   let release!: () => void;
@@ -55,9 +68,10 @@ async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
   const pin = from === 'pin' ? [session] : [];
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url === last) await held;
-    if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' }, lastDraftEngine: 'codex' });
+    if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' }, lastDraftEngine: 'codex', lastDraftAccounts: lastAccounts, engineConfigs: remembered });
     if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
-    if (url.startsWith('/api/sessions?')) return Response.json([session]);
+    if (url.startsWith('/api/sessions?')) return Response.json(sessions);
+    if (url.startsWith('/api/engines?')) return Response.json(models && [{ id: 'codex', models }]);
     if (url === '/api/pins') return Response.json(pin);
     if (url === '/api/deleted') return Response.json([]);
     if (url.includes('/history?')) return Response.json({ entries: [] });
@@ -76,6 +90,10 @@ async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
 
 beforeEach(() => {
   localStorage.clear();
+  models = null;
+  sessions = [session];
+  remembered = undefined;
+  lastAccounts = undefined;
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
   vi.stubGlobal('WebSocket', vi.fn(() => { throw new Error('禁止连接'); }));
@@ -170,12 +188,103 @@ describe('服务端明确拒发后恢复原文', () => {
     expect(editor().textContent).toBe('稍后恢复');
   });
 
-  it('会话未开始时退回草稿，下次仍按新会话发送', async () => {
-    await open();
-    await enter('首条');
-    expect(sent().at(-1)).toMatchObject({ isNew: false });
-    await reject(lastId(), { retryNew: true });
-    expect(editor().textContent).toBe('首条');
-    expect(JSON.parse(localStorage.getItem('cz-new-draft-ids')!)).toEqual({ '/mock': 's1' });
+  describe('会话还没开始就失败', () => {
+    const trigger = () => host.querySelector('.cz-model__trigger')?.textContent;
+    const drafts = () => JSON.parse(localStorage.getItem('cz-new-draft-ids') ?? '{}');
+    const select = (id: string) => act(async () => shell.sidebar.props.onSelectSession(id));
+    const again = { sessionId: 's1', isNew: true, config: { engine: 'codex', model: 'astra', effort: 'high' } };
+
+    beforeEach(() => {
+      models = ['boreal', 'astra'].map((id) => ({ id, name: id, efforts: ['low', 'medium', 'high'] }));
+      // 账号记住的是另一个模型：退回草稿不能套用它
+      remembered = { 'codex:default': { engine: 'codex', model: 'boreal', effort: 'low' } };
+      sessions = [session, other];
+    });
+
+    it('退回草稿：保留引擎、账号、模型和强度，原文恢复一次，不自动重发，再发仍按新会话', async () => {
+      await open();
+      await enter('首条');
+      expect(sent().at(-1)).toMatchObject({ isNew: false });
+      const id = lastId();
+      await reject(id, { retryNew: true });
+      await reject(id, { retryNew: true });
+      await flush();
+      expect(editor().textContent).toBe('首条');
+      expect(drafts()).toEqual({ '/mock': 's1' });
+      expect(trigger()).toContain('astra');
+      expect(sent()).toHaveLength(1);
+      await enter('首条改');
+      await flush();
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]).toMatchObject({ ...again, text: '首条改' });
+    });
+
+    it('草稿选了非当前账号：退回后同一编号、同一账号再发', async () => {
+      const work = { ...codex, id: 'work', label: '工作', active: false, isDefault: false };
+      vi.mocked(api.accountSnapshot).mockResolvedValue(snapshot([codex, work]));
+      lastAccounts = { codex: 'work' };
+      await open();
+      await act(async () => shell.onNewSession());
+      await flush();
+      await enter('首条');
+      await flush();
+      const first = sent().at(-1)!;
+      expect(first).toMatchObject({ isNew: true, account: 'work' });
+      await emit({ t: 'send.rejected', sessionId: first.sessionId!, id: first.id!, retryNew: true } as ServerMsg);
+      await flush();
+      expect(editor().textContent).toBe('首条');
+      expect(sent()).toHaveLength(1);
+      await enter('首条改');
+      await flush();
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]).toMatchObject({ sessionId: first.sessionId, isNew: true, account: 'work', config: first.config });
+    });
+
+    it('失败时已切到别的会话：再点新建回到这份草稿，选择和原文都在', async () => {
+      await open();
+      await enter('首条');
+      const id = lastId();
+      await select('s2');
+      await reject(id, { retryNew: true });
+      expect(editor().textContent).toBe('');
+      expect(trigger()).toContain('boreal');
+      await act(async () => shell.onNewSession());
+      await flush();
+      expect(editor().textContent).toBe('首条');
+      expect(trigger()).toContain('astra');
+      expect(sent()).toHaveLength(1);
+      await enter('首条改');
+      await flush();
+      expect(sent()[1]).toMatchObject({ ...again, text: '首条改' });
+    });
+
+    it('该目录已有别的新会话草稿：原文追加到那份草稿，不再丢下无处可去的内容', async () => {
+      await open();
+      await enter('首条');
+      const id = lastId();
+      await act(async () => shell.onNewSession());
+      await flush();
+      const draft = drafts()['/mock'];
+      expect(draft).not.toBe('s1');
+      await reject(id, { retryNew: true });
+      expect(drafts()).toEqual({ '/mock': draft });
+      expect(editor().textContent).toBe('首条');
+      expect(sent()).toHaveLength(1);
+    });
+
+    it('模型列表还没加载：显示发送时的模型，加载后按它发出', async () => {
+      const list = models;
+      models = null;
+      await open();
+      await enter('首条');
+      await reject(lastId(), { retryNew: true });
+      await flush();
+      expect(trigger()).toContain('astra');
+      models = list;
+      await enter('首条改');
+      await flush();
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]).toMatchObject({ ...again, text: '首条改' });
+    });
   });
 });

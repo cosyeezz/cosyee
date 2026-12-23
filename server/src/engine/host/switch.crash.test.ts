@@ -115,6 +115,30 @@ it('换号失败：留在原账号，停下的回合不续跑，排队消息照�
   expect([...h.store.inflight()]).toEqual([]);
 });
 
+/** 界面正在查上下文用量，暂扣排队的命令排在它后面，会话关闭前来不及执行 */
+const querying = (h: Host) => { void h.manager['runners'].get(SID)!.request('get_context_usage').catch(() => {}); };
+
+it('暂扣还没执行会话就关闭，换号又失败：排队消息照常发出', async () => {
+  const h = await busy();
+  const accounts = h.manager['accounts']!;
+  const bind = accounts.bind.bind(accounts);
+  accounts.bind = (id, to) => { if (to === 'b') throw new Error('写不进去'); bind(id, to); };
+  querying(h);
+  expect(await swap(h)).toMatchObject({ ok: false, code: 409 });
+  await until(() => log().at(-1)!.includes('排队乙'), '排队消息没有发出');
+  await idle(h);
+  expect(log().join('').replace(/\s/g, '')).toBe('你好HOLD进行中排队甲排队乙');
+  expect([account(h), bound(h)]).toEqual(['a', 'a']);
+  expect([...h.store.inflight()]).toEqual([]);
+});
+
+it('暂扣还没执行会话就关闭，换号成功：续跑一次，排队消息按原序发出', async () => {
+  const h = await busy();
+  querying(h);
+  expect(await swap(h)).toEqual({ ok: true });
+  await settled(h, 'b');
+});
+
 it('有工具在执行：等工具做完才停，换完续跑', async () => {
   const h = await busy('TOOL 进行中');
   await until(() => h.manager['runners'].get(SID)?.phaseToolUseId);

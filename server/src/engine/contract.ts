@@ -78,6 +78,14 @@ export function fault(
   return new EngineFault({ code, message, retryable: false, ...rest }, cause === undefined ? undefined : { cause });
 }
 
+const unsentErrors = new WeakSet<Error>();
+/** 驱动在发出任何内容之前就失败。只有确定没有送达才能标记，写出或等待应答时的错误不行 */
+export function notSent<T>(error: T): T {
+  if (error instanceof Error) unsentErrors.add(error);
+  return error;
+}
+export const isNotSent = (error: unknown) => error instanceof Error && unsentErrors.has(error);
+
 export function toEngineError(e: unknown): EngineError {
   if (e instanceof EngineFault) return e.error;
   return { code: 'INTERNAL', message: e instanceof Error ? e.message : String(e), retryable: false };

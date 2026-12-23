@@ -1,12 +1,13 @@
 import path from 'node:path';
 import { contextWindowOf, type EngineError, type EngineModel } from '@cosyee/shared';
 import { N, SR } from '../../../delegate/codexProtocol.js';
-import { fault, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
 import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
 import { Session, type Limits, type Prompt } from './common/session.js';
+import { declaredReadOnly } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { fileToolShape, mcpOutput, parseChanges, unwrapShellCommand } from './items.js';
 import { CodexPool, limits, models, textConfig } from './pool.js';
@@ -123,6 +124,8 @@ function configFor(spec: DriverStart, url: string) {
       ...(otherDisabled ? { enabled: false }
         : enabled ? { enabled_tools: enabled, enabled: !!enabled.length } : {}),
       disabled_tools: forServer(policy.disable ?? []),
+      // 默认的 auto 会让部分未声明只读的工具免询问，计划模式就拦不住，所以每次都问宿主。
+      ...(spec.kind === 'chat' && !spec.unattended ? { default_tools_approval_mode: 'prompt' } : {}),
     };
   }
   return config;
@@ -170,6 +173,7 @@ class CodexSession extends Session {
   private total?: Json;
   private manual?: ManualCompact;
   private external: DriverInventory = { tools: [], mcp: [] };
+  private readOnlyTools = new Set<string>();
 
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private pool: CodexPool, private catalog: EngineModel[],
     limits: Limits | undefined, private cleanup: () => void) {
@@ -261,7 +265,21 @@ class CodexSession extends Session {
       toolName: String(name), text, exitCode, isError: !!output.isError || !!exitCode }, signal);
   }
 
-  private async discover(signal: AbortSignal) {
+  private async discover(signal?: AbortSignal) {
+    const external: DriverInventory = { tools: [], mcp: [] };
+    const readOnly = new Set<string>();
+    await this.listExternal(external, readOnly, signal);
+    this.external = external;
+    this.readOnlyTools = readOnly;
+  }
+
+  /** 计划模式只放行声明为只读的外部工具；启动时没列出来的服务再查一次。 */
+  private async planAllows(server: string, id: string) {
+    if (!this.external.mcp.some(m => m.name === server)) await this.discover();
+    return this.readOnlyTools.has(id);
+  }
+
+  private async listExternal(external: DriverInventory, readOnly: Set<string>, signal?: AbortSignal) {
     let cursor: string | null = null;
     for (let page = 0; page < 100; page++) {
       const res: Json | null = await this.rpc.call('mcpServerStatus/list', { threadId: this.id, cursor }, 5000,
@@ -273,12 +291,14 @@ class CodexSession extends Session {
         const list = Array.isArray(server.tools) ? server.tools : Object.keys(server.tools ?? {});
         for (const t of list) {
           const name = typeof t === 'string' ? t : t?.name;
+          const tool = typeof t === 'string' ? server.tools[t] : t;
           if (!name) continue;
           const id = 'mcp__' + server.name + '__' + name;
-          this.external.tools.push({ id, name, category: 'other', source: 'mcp', server: server.name, visible: true });
+          if (declaredReadOnly(tool)) readOnly.add(id);
+          external.tools.push({ id, name, category: 'other', source: 'mcp', server: server.name, visible: true });
           toolIds.push(id);
         }
-        this.external.mcp.push({ name: server.name, state: 'connected', source: 'session', toolIds });
+        external.mcp.push({ name: server.name, state: 'connected', source: 'session', toolIds });
       }
       if (!res.nextCursor || cursor === res.nextCursor) return;
       cursor = res.nextCursor;
@@ -385,8 +405,8 @@ class CodexSession extends Session {
 
   async steer(m: DriverMessage) {
     const expectedTurnId = this.turnId;
-    if (!this.turn || !expectedTurnId || this.compacting || this.cancelled) throw fault('CONFLICT', '没有可插话的回合');
-    const blocks = await input(this.spec, [m]);
+    if (!this.turn || !expectedTurnId || this.compacting || this.cancelled) throw notSent(fault('CONFLICT', '没有可插话的回合'));
+    const blocks = await input(this.spec, [m]).catch(e => { throw notSent(e); });
     await this.rpc.call('turn/steer', { threadId: this.id, expectedTurnId, input: blocks, clientUserMessageId: m.messageId });
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }
@@ -448,8 +468,10 @@ class CodexSession extends Session {
       case SR.elicitation:
         if (p._meta?.codex_approval_kind === 'mcp_tool_call') {
           const name = p._meta.tool_name;
+          const id = 'mcp__' + p.serverName + '__' + name;
           const approved = p.serverName === 'cosyee' ? allow && this.bridge.permits(name) :
-            yes && this.bridge.permitsExternal('mcp__' + p.serverName + '__' + name, p.serverName);
+            allow && this.bridge.permitsExternal(id, p.serverName) &&
+            (!this.bridge.readOnly || await this.planAllows(p.serverName, id));
           return { action: approved ? 'accept' : 'decline',
             content: null, _meta: null };
         }

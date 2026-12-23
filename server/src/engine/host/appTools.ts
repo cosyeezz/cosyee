@@ -8,7 +8,7 @@ import type { RunnerInit } from '../../claude/runner.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
 import { resolveSecretRequest, vaultTools } from '../../vault/mcp.js';
-import { fault, type AccountGate, type CosyeeToolCall, type CosyeeToolResult, type HostServices,
+import { EngineFault, fault, type AccountGate, type CosyeeToolCall, type CosyeeToolResult, type HostServices,
   type ResourceRequest, type ResourceResolver } from '../contract.js';
 import type { SessionCards } from '../consumers/cards.js';
 import { createResourceResolver } from '../resources/application.js';
@@ -28,6 +28,8 @@ export interface AppToolContext {
   nativeId?: string;
   onNativeId(id: string): void;
   config?(): SessionConfig;
+  /** 拼好系统提示时上报所用的权限模式 */
+  onPromptMode?(mode: string | undefined): void;
   deny?(): readonly string[];
   intent?(text: string, toolUseId: string | undefined, signal: AbortSignal): ReturnType<SessionCards['intent']>;
   requestCompaction?(focus: string): void;
@@ -376,7 +378,17 @@ export function createAppTools(options: AppToolOptions = {}) {
     }
     throw fault('UNSUPPORTED', '未提供此宿主工具');
   }
-  function execute(entry: Entry, call: CosyeeToolCall, signal: AbortSignal) {
+  /** 模型只看到统一的失败文字，真正原因记在服务端日志；不写参数，里面可能有隐私内容。 */
+  async function execute(entry: Entry, call: CosyeeToolCall, signal: AbortSignal) {
+    try { return await run(entry, call, signal); }
+    catch (error) {
+      if (!(error instanceof EngineFault) && !signal.aborted) {
+        console.warn('[engine] 宿主工具执行出错', call.name, error instanceof Error ? error.message : String(error));
+      }
+      throw error;
+    }
+  }
+  function run(entry: Entry, call: CosyeeToolCall, signal: AbortSignal) {
     const caps = entry.context.init.capabilities;
     if (!caps) return dispatch(entry, call, signal);
     if (call.name === searchTool.name || call.name === 'Skill') {

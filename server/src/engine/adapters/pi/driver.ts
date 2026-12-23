@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { EngineCompaction, EngineError, EngineModel } from '@cosyee/shared';
-import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, policyAllowed } from '../acp/policy.js';
@@ -16,6 +16,7 @@ import {
   PI_RELOAD_MODELS_COMMAND, readPiCapabilitiesFromDir, supportedPiLevels,
   type PiCapabilityMap,
 } from '../../../delegate/piLevels.js';
+import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { extension } from './extension.js';
 import { native, piToolShape } from './tools.js';
@@ -140,9 +141,10 @@ class PiSession extends Session {
       const search = path.join(path.dirname(bin), 'extensions', 'tool-search', 'index.js');
       if (await access(search).then(() => true, () => false)) args.push('-e', search);
     }
-    this.bridge.gate = (name, input) => {
+    this.bridge.gate = (name, input, readOnly) => {
       if (!this.permitted(name)) return false;
       if (!this.bridge.planning) return true;
+      if (name.startsWith('mcp__')) return readOnly === true || PLAN_MCP_DENIED;
       if (native[name] === 'edit') return false;
       if (native[name] === 'shell') return /^(ls|pwd|git status|git diff)(\s+[\w./-]+)*$/.test(input?.command);
       return !this.resources.cosyeeTools.some(t => t.name === name && ['edit', 'shell'].includes(t.category));
@@ -432,10 +434,10 @@ class PiSession extends Session {
   }
 
   async steer(m: DriverMessage) {
-    if (!this.turn) throw fault('CONFLICT', '当前没有正在执行的回合');
+    if (!this.turn) throw notSent(fault('CONFLICT', '当前没有正在执行的回合'));
     const turn = this.turn;
-    const payload = await this.content([m]);
-    if (this.turn !== turn) throw fault('CONFLICT', '原回合已结束');
+    const payload = await this.content([m]).catch(e => { throw notSent(e); });
+    if (this.turn !== turn) throw notSent(fault('CONFLICT', '原回合已结束'));
     await this.rpc.request('steer', payload, 30_000, m.messageId);
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }
@@ -538,7 +540,7 @@ class PiSession extends Session {
 
   private receive(e: Json) {
     // 自发轮可能先做开轮压缩。compaction_end 到 agent_start 之间也仍由同一轮占用。
-    const preflight = e?.type === 'compaction_start' && (e.reason === 'threshold' || e.reason === 'overflow');
+    const preflight = e?.type === 'compaction_start' && e.reason !== 'manual';
     if ((preflight || e?.type === 'agent_start') && !this.turn && !this.compacting && !this.closed) this.beginEngineTurn();
     if (e?.type === 'agent_start') return;
     if (!this.turn && !this.compacting) return;
@@ -620,6 +622,12 @@ class PiSession extends Session {
         this.emit({ kind: 'notice', data: { level: 'warn', message: 'Pi 正在重试当前请求' } });
         break;
       case 'agent_settled':
+        // 说好要重试的自动压缩没有重试，整轮就结束了。不收尾会一直显示压缩中。
+        if (this.trigger === 'auto') {
+          this.emit({ kind: 'compaction', data: { phase: 'failed', trigger: 'auto' } });
+          this.trigger = this.compactResult?.phase === 'running' ? 'manual' : undefined;
+          this.compacting = !!this.compactResult;
+        }
         this.interrupted ||= !!e.aborted || this.stopReason === 'aborted';
         if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text))
           this.error = cliError(this.text).error;

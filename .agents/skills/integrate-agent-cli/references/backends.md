@@ -22,7 +22,7 @@
 ### Codex（`codex`）— 已接入（最完整的范例）
 - 协议：Codex app-server v2，启动命令 `codex app-server --listen stdio://`；传输层是 `jsonRpc.ts`。
 - 进程：`CodexPool` 常驻进程池，一个进程同时跑多个线程；看门狗；崩溃后 `thread/resume` 重试一次；取消走 `turn/interrupt`，宽限期过后标记 draining。
-- 沙箱：`thread/start`/`thread/resume` 一律只读（只为不让它把 cwd 写进 config.toml 信任列表），每轮用 `turn/start.sandboxPolicy` 覆盖为 `dangerFullAccess`（只读也一样），审批一律放行；用 `DELEGATE_FEATURE_ARGS` 禁掉多代理和 computer_use。
+- 沙箱：`thread/start`/`thread/resume` 一律只读（只为不让它把 cwd 写进 config.toml 信任列表），每轮用 `turn/start.sandboxPolicy` 覆盖为 `dangerFullAccess`（只读也一样），审批一律放行；用 `DELEGATE_FEATURE_ARGS` 禁掉 computer_use 等功能，多代理由 `codexNativeSubagentArgs` 按版本禁用。
 - 模型：通过 `model/list` RPC 分页拉取。
 - 用量：`thread/tokenUsage/updated` 每次请求一条，`last` 是本次、`total` 是累计；input 已包含 cached，output 已包含 reasoning；窗口取 `modelContextWindow`。
 - 账号：隔离用 `CODEX_HOME`，并加 `-c cli_auth_credentials_store="file"`；支持 OAuth、设备码、API Key 三种登录；额度用 `account/rateLimits/read`，`resetsAt` 是秒级时间戳。

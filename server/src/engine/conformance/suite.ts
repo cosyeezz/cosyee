@@ -452,6 +452,33 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       expect((await f.lastRequest())?.messages.map((m) => m.messageId)).toEqual(ids);
     });
 
+    it.each(['回合', '压缩'])('%s取消还没收尾就插话，消息只送一次，后续照常', async (kind) => {
+      if (!supports('steer') || (kind === '压缩' && !supports('compact'))) return;
+      const s = await open();
+      const reader = await listen(s);
+      const first = message('开始');
+      if (kind === '回合') await f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(first);
+      await (kind === '回合' ? reader.until('turn.start') : reader.until('turn.end'));
+      const compacting = kind === '压缩' ? s.invoke('compact', 'start', {}).catch(() => {}) : undefined;
+      if (compacting) await reader.until('compaction');
+      const stopping = s.interrupt();
+      const early = message('紧接着', 'steer');
+      const next = message('再发一条');
+      const sent = s.send(early);
+      await stopping;
+      await sent;
+      await s.send(next);
+      await compacting;
+      const ids = [first.messageId, early.messageId, next.messageId];
+      while (reader.users().length < ids.length) await reader.until('message');
+      await expect.poll(() => s.state().turn ?? null, { timeout: 5000 }).toBeNull();
+      expect(s.state().queue).toEqual([]);
+      await s.close();
+      await reader.until('closed');
+      expect(reader.users().map((m) => m.id)).toEqual(ids);
+    });
+
     it.each(['sendNow', 'now'])('%s 抢发先中断，保留其余排队项', async (mode) => {
       const s = await open();
       const reader = await listen(s);

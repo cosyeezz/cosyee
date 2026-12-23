@@ -77,6 +77,8 @@ export interface ScheduledAgentOptions {
   legacy?: (payload: ScheduledPayload, run: AgentRun) => Promise<ExecutionResult>;
   /** 新会话未指定模型时用的账号默认模型 */
   defaultModel?: (backend: EngineType, accountId: string | undefined) => string | undefined;
+  /** 账号当前的执行代次，重新登录后会变，用来避免沿用旧的模型目录。账号不可用时返回 undefined */
+  generation?: (backend: EngineType, accountId: string) => number | undefined;
 }
 
 /**
@@ -84,7 +86,7 @@ export interface ScheduledAgentOptions {
  * 按会话归属选定一条后不再改走另一条：失败时可能已经投递过，换一条会让同一次任务执行两遍。
  */
 export function createScheduledAgent(options: ScheduledAgentOptions) {
-  const { engine, supports, owns, legacy, defaultModel } = options;
+  const { engine, supports, owns, legacy, defaultModel, generation } = options;
   const { registry } = engine;
   const defaultEffort = engine.defaultEffort ?? legacyDefaultEffort;
 
@@ -95,8 +97,11 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
     if (!effort && !fallback) return;
     try {
       const info = reuse ? await (await registry.session(reuse)).info() : undefined;
-      return await fitEffort(registry, await registry.get(backend), info?.account.accountId ?? payload.account,
-        payload.model || info?.model, effort, fallback);
+      const account = info?.account.accountId ?? payload.account;
+      const current = account ? generation?.(backend, account) : undefined;
+      if (account && generation && current === undefined) return effort;
+      return await fitEffort(registry, await registry.get(backend), account,
+        payload.model || info?.model, effort, fallback, current);
     } catch { return effort; }
   }
 

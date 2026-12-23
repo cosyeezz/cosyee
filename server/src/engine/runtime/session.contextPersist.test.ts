@@ -81,6 +81,11 @@ it.each([
   ['只有完成事件自带的估算', [compaction('running'), compaction('done', { afterTokens: 9_000 })], 9_000],
   ['没有任何新值', [compaction('running'), compaction('done')], null],
   ['把旧值当成压缩后的值上报', [compaction('running'), compaction('done', { afterTokens: OLD })], null],
+  ['压缩期间重发旧值，完成时仍带旧值', [compaction('running', { beforeTokens: OLD }), context(OLD), compaction('done', { afterTokens: OLD })], null],
+  ['压缩期间重发旧值，完成时没有数值', [compaction('running', { beforeTokens: OLD }), context(OLD), compaction('done', { afterTokens: null })], null],
+  ['压缩期间重发旧值，完成时带新值', [compaction('running'), context(OLD), compaction('done', { afterTokens: 9_000 })], 9_000],
+  ['压缩期间重发旧值，之后才报新用量', [compaction('running'), context(OLD), compaction('done'), context(12_000)], 12_000],
+  ['已报新用量，完成时仍带旧值', [compaction('running'), context(12_000), compaction('done', { afterTokens: OLD })], 12_000],
   ['明确报空值', [compaction('running'), context(null), compaction('done', { afterTokens: null })], null],
   ['没有开始事件', [compaction('done', { afterTokens: 7_000 }, 'auto')], 7_000],
   ['没有开始事件，用量先到', [context(7_000), compaction('done', { afterTokens: 7_000 }, 'auto')], 7_000],
@@ -103,6 +108,7 @@ it('没有压缩或回退时，空闲报来的空值不改动已保存的用量'
 it.each([
   ['有新用量', [context(15_000)], 15_000],
   ['没有新用量', [], null],
+  ['重发压缩前的值', [context(OLD + 1)], null],
 ] as const)('回合内自动压缩后重启：%s，回合结束不写回旧值', async (_name, events, expected) => {
   expect(await restart(async ({ emit, begin, finish, saved }) => {
     const turnId = await begin('three');

@@ -1,11 +1,12 @@
 import { classifyBackgroundTask, type ConfigField, type ConfigFieldResult, type EngineBackgroundTask,
   type EngineContextUsage, type EngineModel, type EngineReply, type EngineTurnEnd, type EngineUsage, type ReplyResult } from '@cosyee/shared';
-import { fault, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
+import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { Scheduler } from '../../../scheduler/index.js';
 import { launch, warn, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
-import { inventory, policy, sdkRequest, userFrame, type Json, type Policy } from './resources.js';
+import { inventory, policy, sdkRequest, toolId, userFrame, type Json, type Policy } from './resources.js';
+import { declaredReadOnly, PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { RECALL_TOOL, shorten } from '../../shared/toolOutput.js';
 import { outputSlot } from './toolOutput.js';
 
@@ -185,8 +186,8 @@ export class ClaudeSession implements DriverSession {
 
   async steer(message: DriverMessage) {
     const turn = this.turn;
-    const frame = await this.prepare([message]);
-    if (!turn || this.turn !== turn || turn.interrupted || this.compacting) throw fault('CONFLICT', '当前无法插话');
+    const frame = await this.prepare([message]).catch(e => { throw notSent(e); });
+    if (!turn || this.turn !== turn || turn.interrupted || this.compacting) throw notSent(fault('CONFLICT', '当前无法插话'));
     this.steering.add(message.messageId);
     try {
       this.cli.write({ ...frame, priority: 'next' });
@@ -317,10 +318,19 @@ export class ClaudeSession implements DriverSession {
           void this.afterTool(cli, id, input);
           return;
         }
-        if (callback === 'tool-policy' && !this.current.allows(input.tool_name)) {
-          cli.respond(id, { hookSpecificOutput: { hookEventName: 'PreToolUse',
-            permissionDecision: 'deny', permissionDecisionReason: deny.message } });
-        } else cli.respond(id, {});
+        const refuse = (reason: string) => cli.respond(id, { hookSpecificOutput: { hookEventName: 'PreToolUse',
+          permissionDecision: 'deny', permissionDecisionReason: reason } });
+        if (callback !== 'tool-policy') return cli.respond(id, {});
+        if (!this.current.allows(input.tool_name)) return refuse(deny.message);
+        // 命令行在计划模式里对外部 MCP 只是转来询问，而宿主不逐次弹授权，所以由这里决定。
+        const planning = typeof input.permission_mode === 'string' ? input.permission_mode === 'plan' : this.planMode;
+        if (!planning || !/^mcp__(?!cosyee__)/.test(input.tool_name)) return cli.respond(id, {});
+        void this.declaredReadOnly(cli, input.tool_name).then(ok => {
+          try {
+            if (ok) cli.respond(id, {});
+            else refuse(PLAN_MCP_DENIED);
+          } catch { /* 进程已退出 */ }
+        });
         return;
       }
       case 'can_use_tool': {
@@ -359,6 +369,17 @@ export class ClaudeSession implements DriverSession {
       }
     }
     cli.respond(id);
+  }
+
+  /** 每次现查，服务重连后工具声明可能变化；查不到按会改动处理。 */
+  private async declaredReadOnly(cli: ClaudeCli, id: string) {
+    try {
+      const status = await cli.request('mcp_status', {}, 5000);
+      return (status.mcpServers ?? []).some((server: Json) => (server.tools ?? []).some((tool: Json) =>
+        typeof tool?.name === 'string' && (tool.name === id || toolId(server.name, tool.name) === id) && declaredReadOnly(tool)));
+    } catch {
+      return false;
+    }
   }
 
   /** 自动压缩前先问宿主有没有清单；有时暂缓一次压缩，清单经下次上下文注入。 */

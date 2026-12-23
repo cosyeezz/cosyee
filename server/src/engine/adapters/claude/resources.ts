@@ -16,7 +16,7 @@ const categories: Record<string, string[]> = {
   task: ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'TaskOutput', 'Monitor'],
 };
 const builtin = new Map(Object.entries(categories).flatMap(([category, names]) => names.map(n => [n, category] as const)));
-const toolId = (server: string, name: string) => 'mcp__' + server.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' + name;
+export const toolId = (server: string, name: string) => 'mcp__' + server.replace(/[^a-zA-Z0-9_-]/g, '_') + '__' + name;
 
 export function policy(spec: DriverStart) {
   const { tools, cosyeeTools, mcp } = spec.resources;

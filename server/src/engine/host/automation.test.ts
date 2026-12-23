@@ -468,6 +468,33 @@ describe('createScheduledAgent：新旧执行器分派', () => {
     expect(f.prompts.map((p) => p.sessionId)).toEqual([first.sessionId, first.sessionId]);
   });
 
+  it('账号重新登录后马上按新目录调整强度，账号不可用时不查目录', async () => {
+    let current: number | undefined = 1;
+    const list = structuredClone(models);
+    const generation = vi.fn(() => current);
+    const f = setup({ generation }, { models: list });
+    const run = (id: string) => f.agent({ ...f.payload, account: 'c1', model: 'deep', effort: 'high' }, runOf({ id }));
+    await run('r1');
+    expect(f.starts.at(-1)!.spec.effort).toBe('high');
+    expect(generation).toHaveBeenCalledWith('claude', 'c1');
+    const queried = f.counts.models;
+    await run('r2');
+    const perRun = f.counts.models - queried;
+    list[1].efforts = ['low', 'medium'];
+    current = 2;
+    await run('r3');
+    expect(f.starts.at(-1)!.spec.effort).toBe('medium');
+    // 换代次后比沿用缓存时多查一次目录
+    expect(f.counts.models - queried).toBe(perRun * 2 + 1);
+
+    current = undefined;
+    const before = f.counts.models;
+    list[1].efforts = ['low', 'medium', 'high'];
+    await run('r4');
+    expect(f.starts.at(-1)!.spec.effort).toBe('high');
+    expect(f.counts.models - before).toBe(perRun);
+  });
+
   it('首次复用（还没有会话编号）按新会话处理', async () => {
     const f = setup();
     expect(await f.agent({ ...f.payload, session: 'reuse' }, runOf())).toMatchObject({ status: 'ok', accountId: 'c1' });

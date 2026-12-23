@@ -92,12 +92,18 @@ export function appResources(c: AppToolContext, r: ResourceRequest, recall = fal
   const pluginDir = init.pluginDir?.();
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
     defs.some(t => t.name === name && toolAllowed(tools, name, t.category));
+  // Agy 由权限模式决定是否讲计划流程，其他引擎能调用进入计划的工具就要讲。
+  const planPrompt = () => {
+    const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
+    c.onPromptMode?.(mode);
+    return engine === 'agy' ? mode === 'plan' : toolAllowed(tools, 'EnterPlanMode', 'plan');
+  };
   return {
     configDir: init.account?.dir ?? null, pluginDir, definitions: defs,
     controlledMentions: !!init.capabilities,
     policy: { tools, skills, mcp: r.policy?.mcp },
     prompt: () => r.ephemeral ? '' : [joinPromptSegments(assembleMainPrompt({
-      engine, planMode: (r.permissionMode ?? (c.config?.() ?? init.config).permissionMode) === 'plan',
+      engine, planMode: planPrompt(),
       intentTools: allowed('confirm_intent') && allowed('record_decision'),
       notesPrompt: allowed('record_decision') && init.decisions && init.decisionStore
         ? notesPrompt(init.decisionStore.notes.prepare(init.sessionId, init.cwd).dir) : undefined,

@@ -46,6 +46,8 @@ export class DualApplication {
     private readonly database?: string,
   ) {}
 
+  private readonly unused = new Set<string>();
+
   get local(): LocalDualRuntime {
     if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
     return this.runtime ??= createLocalDualRuntime({ ...this.options(), createAppTools: options => {
@@ -137,6 +139,7 @@ export class DualApplication {
         const pending = this.retiring.get(id);
         if (pending) await Promise.all([...pending].map(owner => owner.whenClosed()));
         if (this.disposed || this.owners.get(id) !== runner) throw fault('SESSION_CLOSED', '会话已被替换');
+        this.dropUnused(id);
         const registration = {
           ...context,
           init,
@@ -145,6 +148,7 @@ export class DualApplication {
           compactContext: runner.compactContext,
           requestCompaction: runner.requestCompaction,
           config: () => runner.config,
+          onPromptMode: (mode: string | undefined) => { runner.promptPermissionMode = mode; },
         };
         const opened = await local.open(registration);
         if (engine === 'claude') this.toolOwners.set(runner, registration);
@@ -187,6 +191,21 @@ export class DualApplication {
     const session = registry.peekLocal(id);
     store.remove(id);
     if (session) registry.forget(session);
+  }
+
+  /** 会话退回草稿：旧实例退出后删掉这次留下的运行时记录，否则换账号再发会对不上 */
+  discard(id: string) {
+    this.unused.add(id);
+    void (this.owners.get(id)?.whenClosed() ?? Promise.resolve()).then(() => this.dropUnused(id))
+      .catch(() => console.warn('[engine-v2] 草稿记录未清理', id));
+  }
+
+  private dropUnused(id: string) {
+    if (!this.unused.delete(id) || this.disposed || !this.runtime) return;
+    const { store } = this.local;
+    // 已有回合或待发消息就不是空会话，保留。
+    if (!store.get(id) || store.firstTurn(id) || this.queue.outstanding(id)) return;
+    this.dropFork(id);
   }
 
   async switchAccount(id: string, from: string, to: string) {

@@ -205,6 +205,28 @@ it('Pi 溢出压缩成功后续跑原回合，压缩状态当场结束', async (
   expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(2);
 });
 
+it('Pi 自动压缩说要重试却直接结束整轮：压缩记为失败，下一轮照常', async () => {
+  const { f, session, c, compactions } = await setup();
+  f.intercept = m => m.type === 'prompt';
+  await session.prompt(turn('长任务'));
+  c.reply(c.input.find(m => m.type === 'prompt')!);
+  c.send({ type: 'agent_start' });
+  c.send({ type: 'compaction_start', reason: 'overflow' });
+  c.send({ type: 'compaction_end', reason: 'overflow', aborted: false, willRetry: true });
+  expect(compactions()).toHaveLength(1);
+  c.send({ type: 'agent_settled' });
+  expect(compactions()).toMatchObject([{ data: { phase: 'running' } }, { data: { phase: 'failed', trigger: 'auto' } }]);
+  await session.prompt(turn('下一轮'));
+  expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(2);
+});
+
+it('Pi 自发轮的压缩没写原因也算自动压缩', async () => {
+  const { f, c, compactions } = await setup();
+  c.send({ type: 'compaction_start' });
+  expect(compactions()).toMatchObject([{ data: { phase: 'running', trigger: 'auto' } }]);
+  expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(1);
+});
+
 it('Pi 普通轮的自动失败不携带上次手动标记，也不禁用下一次压缩', async () => {
   const { f, session, c, compactions } = await setup();
   f.intercept = undefined;

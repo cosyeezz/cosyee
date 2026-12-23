@@ -31,7 +31,7 @@ export async function fixture(type: Family, limits: Limits = {}, agyOptions: Pic
     : new URL('../../agy/fake.mjs', import.meta.url);
   const ctx: DriverContext = {
     workDir: cwd, machine: 'local', platform: process.platform, log() {},
-    cli: { command: process.execPath, args: [fileURLToPath(cli)] },
+    cli: { command: process.execPath, args: [fileURLToPath(cli)], version: type === 'codex' ? '0.177.1' : undefined },
     host: { async call() { return []; }, async api() { throw Error(); },
       async callTool({ name }) { return { content: [{ type: 'text', text: name }] }; } },
     async fetch() { throw Error('unexpected fetch'); },

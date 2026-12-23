@@ -46,6 +46,7 @@ export interface LocalDualOptions {
   onEvent?: RegistryOptions['onEvent'];
   acquireSessionUse?: RegistryOptions['acquireSessionUse'];
   installed?: RegistryOptions['installed'];
+  onProbe?: RegistryOptions['onProbe'];
   models?(engine: LocalDualContext['engine'], accountId: string): Promise<EngineModel[]>;
 }
 export interface LocalDualRuntime {

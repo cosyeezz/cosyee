@@ -9,6 +9,7 @@ import { VaultCardStore } from '../../vault/cards.js';
 import { resolveSecretRequest } from '../../vault/mcp.js';
 import type { HostServices, ResourceRequest } from '../contract.js';
 import { inventory, policy, sdkRequest } from '../adapters/claude/resources.js';
+import { WORK_PROMPT } from '../../systemPrompt/assemble.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
 
 function fixture(engine: AppToolContext['engine'] = 'codex', options?: AppToolOptions) {
@@ -74,6 +75,24 @@ it.each(['codex', 'pi', 'agy'] as const)('uses live skill modes and advertises %
   mode = 'off';
   expect(await resources.skillContent!(r, 'demo', 'user')).toBeNull();
   await expect(call('AskUserQuestion')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+});
+
+it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 系统提示里的计划流程与旧引擎口径一致', async engine => {
+  const { c, r, resources } = fixture(engine);
+  const planned = async (mode: 'auto' | 'plan' | undefined, deny: string[] = [], patch = {}) => {
+    c.config = () => ({ model: 'test', effort: 'medium', ...(mode && { permissionMode: mode }) }) as never;
+    c.deny = () => deny;
+    c.onPromptMode = vi.fn();
+    const { systemPrompt } = await resources.resolve({ ...r, ...patch });
+    expect(c.onPromptMode).toHaveBeenLastCalledWith(mode);
+    return systemPrompt!.includes(WORK_PROMPT.planFormat);
+  };
+  // Agy 只在计划模式里讲，其他引擎看进入计划的工具是否可用。
+  expect(await planned('plan')).toBe(true);
+  expect(await planned('auto')).toBe(engine !== 'agy');
+  expect(await planned(undefined)).toBe(engine !== 'agy');
+  expect(await planned('auto', ['EnterPlanMode'])).toBe(false);
+  if (engine !== 'agy') expect(await planned('auto', [], { unattended: true })).toBe(false);
 });
 
 it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definitions and rejects direct %s calls when unattended', async engine => {
