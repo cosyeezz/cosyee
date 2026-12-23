@@ -12,7 +12,13 @@ export const drivers: Record<string, Factory> = {
   claude: async ctx => createClaudeDriver(ctx),
   codex: async ctx => createCodexDriver(ctx),
   agy: async ctx => createAgyDriver(ctx),
-  pi: async ctx => createPiDriver(ctx),
+  pi: async ctx => createPiDriver({ ...ctx, spawn(command, args, options) {
+    // 客体不经过直连宿主的 piLaunch；在客体启动边界消费驱动生成的来源标记。
+    if (options?.env?.COSYEE_PI_PARENT_SESSION === undefined) return ctx.spawn(command, args, options);
+    const { COSYEE_PI_PARENT_SESSION: origin, ...env } = options.env;
+    env.COSYEE_SESSION_ID = origin || undefined;
+    return ctx.spawn(command, args, { ...options, env });
+  } }),
   codebuddy: async ctx => createAcpDriver('codebuddy', ctx),
   dsh: async ctx => createAcpDriver('dsh', ctx),
   kirocli: async ctx => createAcpDriver('kirocli', ctx),

@@ -426,7 +426,7 @@ export class FakeProcess {
 }
 
 export class FakeCli {
-  readonly root = mkdtempSync(path.join(tmpdir(), 'engine-D-'));
+  readonly root = mkdtempSync(path.join(tmpdir(), 'cosyee-engine-D-'));
   readonly children: FakeProcess[] = [];
   readonly requests: ModelRequest[] = [];
   readonly scripts: ScriptStep[][] = [];

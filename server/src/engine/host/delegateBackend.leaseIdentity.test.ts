@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +22,7 @@ import type { DriverAccount, DriverContext, DriverEvent, DriverProcess, DriverSe
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { bindLocalDelegates } from './bindLocalDelegates.js';
+import { acpEnvironment } from './localProcess.js';
 import { legacyDelegate, type DelegateProcessInfo, type GenericDelegateBackend } from './delegateBackend.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -208,8 +211,8 @@ function createFakeAgySpawn(opts: { basePid: number; onSpawn?: (env: Record<stri
         if (msg.id == null) continue;
         if (msg.method === 'initialize') {
           send({ id: msg.id, result: {} });
-        } else if (msg.method === 'session/new') {
-          sessionId = randomUUID();
+        } else if (msg.method === 'session/new' || msg.method === 'session/load') {
+          sessionId = msg.params?.sessionId ?? randomUUID();
           send({ id: msg.id, result: { sessionId, models: { currentModelId: 'gemini-4-hydrogen-low' } } });
         } else if (msg.method === 'session/prompt') {
           send({
@@ -578,6 +581,53 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     await tick(180);
     expect(orphans).toHaveLength(0);
   }, 15_000);
+
+  it.each(['codex', 'agy'] as const)('分支续接：%s 同一会话按 A、B、A 重设身份，Codex 复用同一 worker', async type => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'cosyee-branch-'));
+    cleanups.push(async () => {
+      expect(path.dirname(tmp)).toBe(path.normalize(os.tmpdir()));
+      expect(path.basename(tmp)).toMatch(/^cosyee-/);
+      await rm(tmp, { recursive: true, force: true });
+    });
+    const fake = createFakeCodexSpawn({ basePid: 58001 });
+    const agy = createFakeAgySpawn({ basePid: 59001 });
+    const adapter = makeAdapter(type, tmp, tmp, ctx => type === 'codex'
+      ? createCodexDriver({ ...ctx, spawn: fake.spawn }) : createAgyDriver({ ...ctx, spawn: agy.spawn }));
+    const registry = createHostTestRegistry([adapter]);
+    const table = { agy: undefined } as unknown as Record<DelegateBackendId, GenericDelegateBackend>;
+    const stopWatch = await bindLocalDelegates(registry, table);
+    cleanups.push(async () => { stopWatch(); await registry.dispose(); });
+    const taskId = 'dlg_branch';
+    const parents = ['A', 'B', 'A'];
+    let sessionId: string | undefined;
+    for (const parentSessionId of parents) {
+      const run = await table[type].run({ cwd: tmp, prompt: '继续', sessionId, accountId: 'a', parentSessionId, taskId,
+        signal: new AbortController().signal });
+      sessionId ??= run.sessionId;
+      expect(run.sessionId).toBe(sessionId);
+      expect(registry.store.get(sessionId!)?.parent).toEqual({ sessionId: 'A', taskId });
+    }
+    if (type === 'agy') {
+      const envs = agy.envs.filter(e => e.COSYEE_TASK_ID);
+      expect(envs).toHaveLength(parents.length);
+      for (const [i, env] of envs.entries()) {
+        const { stdout } = await promisify(execFile)(process.execPath,
+          ['-e', 'console.log(JSON.stringify([process.env.COSYEE_SESSION_ID,process.env.COSYEE_TASK_ID,process.env.COSYEE_BROWSER_CALLER]))'],
+          { cwd: tmp, env: acpEnvironment(process.env, env) });
+        expect(JSON.parse(stdout)).toEqual([parents[i], taskId, browserCallerOf(taskId)]);
+      }
+      return;
+    }
+    const workers = fake.workers.filter(w => w.starts.length);
+    expect(workers).toHaveLength(1);
+    const starts = workers[0]!.starts;
+    expect(new Set(starts.map(s => s.threadId)).size).toBe(1);
+    expect(starts.map(s => s.config)).toMatchObject(parents.map(id => ({
+      'shell_environment_policy.set.COSYEE_SESSION_ID': id,
+      'shell_environment_policy.set.COSYEE_TASK_ID': taskId,
+      'shell_environment_policy.set.COSYEE_BROWSER_CALLER': browserCallerOf(taskId),
+    })));
+  });
 
   it('接管旧委派会话时，子进程同样带发起会话与任务身份', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'cosyee-lease-adopt-'));

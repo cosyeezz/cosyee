@@ -181,6 +181,8 @@ afterEach(async () => {
   await runtime.dispose();
   delegateQuota.reset();
   vi.unstubAllEnvs();
+  expect(path.dirname(root)).toBe(fs.realpathSync.native(os.tmpdir()));
+  expect(path.basename(root)).toMatch(/^cosyee-claude-delegate-/);
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
@@ -421,6 +423,23 @@ describe('Claude 委派接入新引擎：旧会话与压缩', () => {
     expect(arg(last(), '--resume')).toBe(id);
     expect(last().history).toBe(true);
     expect(fs.readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('分支续接：Claude 进程使用本次来源，换号和压缩不改变持久归属', async () => {
+    const { sessionId } = await run({ parentSessionId: 'A' });
+    const check = (id: string) => {
+      expect(last().env).toMatchObject({ COSYEE_SESSION_ID: id, COSYEE_TASK_ID: 'dlg_1', COSYEE_BROWSER_CALLER: 'dlg_1' });
+      expect(runtime.registry.store.get(sessionId!)?.parent).toEqual({ sessionId: 'A', taskId: 'dlg_1' });
+    };
+    check('A');
+    const opts = { cwd, sessionId: sessionId!, taskId: 'dlg_1', parentSessionId: 'B' };
+    expect(await backend.migrate({ ...opts, fromAccountId: 'a', toAccountId: 'b' })).toEqual({ ok: true, sessionId });
+    expect((await run({ ...opts, accountId: 'b' })).sessionId).toBe(sessionId);
+    check('B');
+    expect(await backend.compact({ ...opts, accountId: 'b', signal: signal() })).toMatchObject({ ok: true });
+    check('B');
+    expect((await run({ sessionId, accountId: 'b', parentSessionId: 'A' })).sessionId).toBe(sessionId);
+    check('A');
   });
 
   it('换号后用新账号续接同一会话', async () => {

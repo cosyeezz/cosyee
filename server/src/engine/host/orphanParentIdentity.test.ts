@@ -1,4 +1,8 @@
-import { spawn as nodeSpawn } from 'node:child_process';
+import { execFile, spawn as nodeSpawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
+import { DelegateRecorder } from '../../delegate/record.js';
+import { packCliSource } from '../../pack/cli.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -11,6 +15,7 @@ import {
 } from '../../browser/caller.js';
 import { checkTabPermission } from '../../browser/permissions.js';
 import type { LegacyTurnRequest } from '../../scheduler/legacySession.js';
+import { FakeCli } from '../adapters/acp/fake.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { identityEnv } from '../adapters/codex/common/resources.js';
 import { executeAgent } from '../consumers/automation.js';
@@ -19,6 +24,7 @@ import { createHostTestRegistry } from '../runtime/testing.js';
 import { createDelegateBackends, legacyDelegate } from './delegateBackend.js';
 import { createLegacySessionPort, type LegacySessionDeps } from './legacySession.js';
 import { piEnvironment } from './piLaunch.js';
+import { acpEnvironment } from './localProcess.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 
@@ -53,7 +59,7 @@ async function makeTempDir(prefix: string) {
   return dir;
 }
 
-function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string) {
+function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, database?: string) {
   const starts: { type: DelegateBackendId; spec: DriverStart; env: Record<string, string> }[] = [];
   const adapters: EngineAdapter[] = [];
   for (const type of types) {
@@ -65,8 +71,10 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string) {
       history: 'runtime',
       capabilities: [...REQUIRED_CAPS, 'effort'].map(id => ({ id, version: 1 })),
       async accounts() {
-        return [{ ref, label: `${type}-acc`, state: 'ready', isDefault: true }];
+        const first = { ref, label: `${type}-acc`, state: 'ready' as const, isDefault: true };
+        return database ? [first, { ...first, ref: { ...ref, accountId: 'acc-2' }, isDefault: false }] : [first];
       },
+      async migrate({ native }) { return native; },
       async defaultAccount() { return 'acc-1'; },
       async site() { return { home: cwd, env: {}, mounts: [] }; },
       async guestInstall() { throw fault('UNSUPPORTED', '测试不安装'); },
@@ -116,8 +124,8 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string) {
     };
     adapters.push(adapter);
   }
-  const reg = createHostTestRegistry(adapters, { machine: 'local' });
-  cleanups.push(() => reg.dispose());
+  const reg = createHostTestRegistry(adapters, { machine: 'local', database });
+  if (!database) cleanups.push(() => reg.dispose());
   const manager = {
     deliverScheduledTurn: vi.fn(),
     scheduledTurnHeld: vi.fn(() => false),
@@ -135,6 +143,112 @@ function makeLegacyRequest(o: Partial<LegacyTurnRequest> & { engine: DelegateBac
     ...o,
   };
 }
+
+describe('分支续接委派', () => {
+  it.each(NON_CLAUDE)('%s：来源删除并重启后 B 仍可读原映射，换号启动和续接都用 B', async engine => {
+    const cwd = await makeTempDir('cosyee-branch-');
+    const taskId = `dlg_${'a'.repeat(24)}`;
+    let sessionId: string | undefined;
+    for (const parentSessionId of ['A', 'B']) {
+      const rec = new DelegateRecorder(cwd, undefined, { forkSrcOf: id => id === 'B' ? 'A' : null });
+      const { reg, starts } = makeFakeRegistry([engine], cwd, path.join(cwd, 'engine.sqlite'));
+      const dir = createDelegateBackends(reg);
+      try {
+        await dir.refresh();
+        const ids = rec.ports(parentSessionId).ids;
+        const row = await ids.readId(taskId);
+        expect(row?.sessionId).toBe(sessionId);
+        const backend = dir.byId(engine)!;
+        const accountId = row ? 'acc-2' : 'acc-1';
+        if (row) {
+          expect(await backend.migrate!({ cwd, sessionId: row.sessionId!, fromAccountId: 'acc-1', toAccountId: accountId,
+            parentSessionId, taskId })).toEqual({ ok: true, sessionId });
+          expect(starts.at(-1)!.env.COSYEE_SESSION_ID).toBe('B');
+        }
+        const result = await backend.run({ cwd, prompt: '继续', signal: new AbortController().signal,
+          accountId, parentSessionId, taskId, sessionId: row?.sessionId });
+        expect(result.accountId).toBe(accountId);
+        sessionId ??= result.sessionId;
+        expect(result.sessionId).toBe(sessionId);
+        expect(reg.store.get(sessionId!)?.parent).toEqual({ sessionId: 'A', taskId });
+        expect(starts.at(-1)!.env).toEqual({ COSYEE_SESSION_ID: parentSessionId,
+          COSYEE_TASK_ID: taskId, COSYEE_BROWSER_CALLER: browserCallerOf(taskId) });
+        if (parentSessionId === 'A') {
+          await ids.saveId(taskId, { backend: engine, sessionId: sessionId!, agent: 'general-purpose', cwd, createdAt: Date.now() });
+          await rec.deleteSession('A');
+        }
+      } finally {
+        await dir.dispose();
+        await reg.dispose();
+        await rec.close();
+      }
+    }
+  });
+
+  it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s：生产驱动 A、B、A，子进程 schedule create 以 B 为来源', async type => {
+    const fake = new FakeCli(type);
+    const cwd = fake.root;
+    cleanups.push(() => {
+      expect(path.dirname(cwd)).toBe(path.normalize(os.tmpdir()));
+      expect(path.basename(cwd)).toMatch(/^cosyee-/);
+      fake.cleanup();
+    });
+    const reg = createHostTestRegistry([fake.adapter], { machine: 'local', spawn: fake.ctx.spawn, mcp: [], skills: [] });
+    cleanups.push(() => reg.dispose());
+    const dir = createDelegateBackends(reg);
+    cleanups.push(() => dir.dispose());
+    await dir.refresh();
+    const backend = dir.byId(type)!;
+    const taskId = 'dlg_schedule';
+    let sessionId: string | undefined;
+    const environments: NodeJS.ProcessEnv[] = [];
+    for (const parentSessionId of ['A', 'B', 'A']) {
+      fake.scripts.push([{ kind: 'text', text: 'done' }, { kind: 'end' }]);
+      const result = await backend.run({ cwd, prompt: '继续', signal: new AbortController().signal, taskId,
+        sessionId, accountId: 'a', parentSessionId });
+      sessionId ??= result.sessionId;
+      expect(result.sessionId).toBe(sessionId);
+      expect(reg.store.get(sessionId!)?.parent).toEqual({ sessionId: 'A', taskId });
+      const child = fake.children.filter(c => c.env.COSYEE_TASK_ID === taskId).at(-1)!;
+      const env = type === 'pi' ? piEnvironment(
+        id => id === 'a' ? { dir: fake.home, command: process.execPath, args: ['fake-pi'] } : undefined,
+        id => id === sessionId ? { accountId: 'a', cwd } : undefined,
+        child.command, child.args, { cwd, env: child.env },
+      ) : acpEnvironment(process.env, child.env);
+      environments.push(env);
+      const { stdout } = await promisify(execFile)(process.execPath,
+        ['-e', 'console.log(JSON.stringify([process.env.COSYEE_SESSION_ID,process.env.COSYEE_TASK_ID,process.env.COSYEE_BROWSER_CALLER]))'],
+        { cwd, env });
+      expect(JSON.parse(stdout)).toEqual([parentSessionId, taskId, browserCallerOf(taskId)]);
+      if (type === 'pi' && parentSessionId === 'B') {
+        const before = fake.children.length;
+        expect(await backend.compact!({ cwd, accountId: 'a', sessionId: sessionId!, parentSessionId, taskId,
+          signal: new AbortController().signal })).toMatchObject({ ok: true });
+        expect(fake.children.slice(before).map(c => c.env)).toContainEqual(expect.objectContaining({
+          COSYEE_SESSION_ID: sessionId, COSYEE_PI_PARENT_SESSION: 'B', COSYEE_TASK_ID: taskId,
+        }));
+      }
+    }
+    const cli = path.join(cwd, 'toolkit.mjs');
+    await writeFile(cli, packCliSource('toolkit', path.join(cwd, 'agent-api.json')));
+    await writeFile(path.join(cwd, 'spec.json'), '{}');
+    let body: unknown;
+    const server = createServer(async (req, res) => {
+      let text = '';
+      for await (const chunk of req) text += chunk;
+      if (req.method === 'POST' && req.url?.endsWith('/schedule/tasks')) body = JSON.parse(text);
+      res.end('{"ok":true}');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    await promisify(execFile)(process.execPath, [cli, 'schedule', 'create', '--json', 'spec.json'], { cwd, env: {
+      ...environments[1], HOME: cwd, USERPROFILE: cwd, COSYEE_HOME: cwd, COSYEE_API_URL: `http://127.0.0.1:${port}`,
+      COSYEE_AGENT_TOKEN: 'test',
+    } });
+    expect(body).toMatchObject({ originSessionId: 'B' });
+  });
+});
 
 describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
   it.each(NON_CLAUDE)('%s：legacySession.run 走到驱动启动，核对三变量、续跑更新与写失败兜底', async engine => {
@@ -497,11 +611,12 @@ rl.on('line', line => {
       COSYEE_BROWSER_CALLER: browserCallerOf('dlg_norm_keep'),
     });
 
-    // 3) 分支续接：只断言浏览器标识由任务号生成、页签权限不能接管用户页签
+    // 3) 分支续接：浏览器标识由任务号生成、页签权限不能接管用户页签
     await backend.run({
       cwd, cwdExplicit: true, prompt: '分支续接', signal: new AbortController().signal,
       sessionId: sidOk, accountId: 'acc-1', parentSessionId: 'parent_forked', taskId: 'dlg_norm_keep',
     });
+    expect(starts.at(-1)!.env.COSYEE_SESSION_ID).toBe('parent_forked');
     const branchCaller = starts.at(-1)!.env.COSYEE_BROWSER_CALLER!;
     expect(branchCaller).toBe(browserCallerOf('dlg_norm_keep'));
     expect(isSessionCaller(branchCaller)).toBe(false);

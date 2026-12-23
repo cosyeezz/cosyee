@@ -1,11 +1,16 @@
 import { getEventListeners } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
 import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bindDriver } from '../../../engine-host/host.ts';
+import { drivers } from '../../../engine-host/drivers.ts';
+import { FakeCli } from '../engine/adapters/acp/fake.ts';
 import {
   fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverSession, type DriverStart, type EngineDriver,
   type HostServices, type Link,
 } from '../engine/contract.ts';
+import { withDelegateSource } from '../engine/delegateSource.js';
 import { connectSandbox } from '../engine/runtime/sandbox.ts';
 import { START_TIMEOUT_MS, StartAttempt } from '../engine/runtime/startAttempt.ts';
 import { Decoder } from '../engine/transport/wire.ts';
@@ -121,6 +126,40 @@ function expectSingleDiscard(f: Awaited<ReturnType<typeof pair>>, id: string) {
 }
 
 describe('虚拟机启动的双向 Link', () => {
+  it('分支续接：Pi 客体驱动将来源交给进程，不泄露宿主中转标记', async () => {
+    const fake = new FakeCli('pi');
+    cleanups.push(async () => {
+      expect(path.dirname(fake.root)).toBe(path.normalize(os.tmpdir()));
+      expect(path.basename(fake.root)).toMatch(/^cosyee-/);
+      fake.cleanup();
+    });
+    const driver = await drivers.pi({ ...fake.ctx, cli: { command: process.execPath, args: ['fake-pi'] } });
+    try {
+      const data = await fake.spec();
+      for (const sessionId of ['A', 'B', 'A']) {
+        const live = await driver.start({ ...data, kind: 'delegate', parent: { sessionId, taskId: 'task' } }, vi.fn());
+        try {
+          expect(fake.child.env).toMatchObject({ COSYEE_SESSION_ID: sessionId, COSYEE_TASK_ID: 'task' });
+          expect(fake.child.env).not.toHaveProperty('COSYEE_PI_PARENT_SESSION');
+        } finally { await live.close(); }
+      }
+    } finally { await driver.dispose(); }
+  });
+
+  it('分支续接：跨 Link 只替换目标委派本次启动的来源', async () => {
+    const seen: DriverStart[] = [];
+    const f = await pair(async s => { seen.push(s); return handle().session; });
+    const data: DriverStart = { ...spec('task-session'), kind: 'delegate', parent: { sessionId: 'A', taskId: 'task' } };
+    const launch = async (s: DriverStart) => (await f.driver.start(s, vi.fn())).close();
+    await withDelegateSource({ sessionId: data.sessionId, parentSessionId: 'B' }, async () => {
+      await launch(data);
+      await launch({ ...data, sessionId: 'other' });
+    });
+    await launch(data);
+    expect(data.parent).toEqual({ sessionId: 'A', taskId: 'task' });
+    expect(seen.map(s => s.parent)).toEqual(['B', 'A', 'A'].map(sessionId => ({ sessionId, taskId: 'task' })));
+  });
+
   it('同账号两次启动只取消一条，信号走第三参，两端监听都回收', async () => {
     const late = deferred<DriverSession>(), one = handle(), two = handle();
     const f = await pair(async (s, send, spawn) => {

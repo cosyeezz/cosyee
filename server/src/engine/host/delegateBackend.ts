@@ -30,6 +30,7 @@ import {
   type SubagentAvailability,
 } from '@cosyee/shared';
 import { delegateLaunch, type DelegateLaunch } from '../adapters/claude/delegate.js';
+import { withDelegateSource } from '../delegateSource.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS, type ClaudeBackendOptions, cachedMappedDelegateModels,
   mappedDelegateModels, mapDefaultModel, kiroModelCheck, resolveClaudeDelegateParams, isAuthRetry, extractCompactUsage } from '../../delegate/claudeBackend.js';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
@@ -1003,7 +1004,8 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   migrate(o: MigrateOptions): Promise<MigrateResult> {
     // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
-    return this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o)) : this.migrateSession(o);
+    return this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
+      : withDelegateSource(o, () => this.migrateSession(o));
   }
 
   private async migrateSession(o: MigrateOptions): Promise<MigrateResult> {
@@ -1079,7 +1081,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    * 超时 / 失败返回 ok:false，不抛错；用户取消时抛 BackendError('已取消')。
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
-    if (this.id !== 'claude') return this.compactSession(o);
+    if (this.id !== 'claude') return withDelegateSource(o, () => this.compactSession(o));
     const scope = this.claudeScope(o, o.accountId);
     const result = await delegateLaunch.run(scope, () => this.compactSession(o));
     if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
@@ -1362,7 +1364,7 @@ export class GenericDelegateBackend implements DelegateBackend {
   isBusy(sessionId: string) { return this.busy.has(sessionId); }
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
-    if (this.id !== 'claude') return this.runSession(o);
+    if (this.id !== 'claude') return withDelegateSource(o, () => this.runSession(o));
     if (o.signal.aborted) throw new BackendError('已取消');
     const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
     const scope = this.claudeScope(o, id);
