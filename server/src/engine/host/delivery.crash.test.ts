@@ -92,6 +92,7 @@ it('未决停止记录重启后仍在，仍可选择', async () => {
   append(home, boundary);
   const first = await recover(home);
   await until(() => first.stop?.undelivered);
+  await first.state.idle(); // 停止记录是异步写盘的
   const again = f.crash();
   await first.close();
   const h = f.boot(again);

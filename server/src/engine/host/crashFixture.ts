@@ -6,6 +6,10 @@ import path from 'node:path';
 import { vi } from 'vitest';
 import type { SessionConfig, StopInfo } from '@cosyee/shared';
 import { Manager, type SessionConfigStore } from '../../claude/manager.js';
+import { CollabDb } from '../../collab/db.js';
+import { Mailbox } from '../../collab/mailbox.js';
+import { SessionMessenger } from '../../collab/sessionMsg.js';
+import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
 import { QueueStore } from '../../claude/queueStore.js';
 import { encodeCwd } from '../../paths.js';
 import { Sessions } from '../../sessions.js';
@@ -29,18 +33,29 @@ const trace = m => fs.appendFileSync(process.env.TEST_CLI_TRACE, JSON.stringify(
 const id = arg('--resume') || arg('--session-id');
 const file = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl');
 if (id) {
-  trace({ start: id, resume: argv.includes('--resume') });
+  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR) });
   // 与真实命令行一致：没有历史不能续接，已有历史不能用同一编号新建。
   if (argv.includes('--resume') !== fs.existsSync(file)) { process.stderr.write('session mismatch'); process.exit(1); }
 }
 const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : [];
-let parentUuid = lines.length ? lines[lines.length - 1].uuid : null, held = false, buffer = '';
+let parentUuid = lines.length ? lines[lines.length - 1].uuid : null, held = false, compacting = false, running = null, buffer = '';
 const save = m => { fs.mkdirSync(path.dirname(file), { recursive: true });
   const row = { ...m, uuid: m.uuid || crypto.randomUUID(), parentUuid, sessionId: id, cwd: process.cwd(), timestamp: new Date().toISOString() };
   fs.appendFileSync(file, JSON.stringify(row) + '\n'); lines.push(row); parentUuid = row.uuid; };
 const say = text => { const m = { type: 'assistant', message: { role: 'assistant', id: 'm' + crypto.randomUUID(), model: 'sonnet',
   content: [{ type: 'text', text }], usage: { input_tokens: 20, output_tokens: 5 } } }; save(m); send(m); };
-const done = (extra = {}) => { held = false; send({ type: 'result', subtype: 'success', is_error: false, session_id: id,
+const tool = (name, input) => { const toolId = 't' + crypto.randomUUID(), m = { type: 'assistant', message: { role: 'assistant', id: 'm' + toolId,
+  model: 'sonnet', content: [{ type: 'tool_use', id: toolId, name, input }] } }; 
+  send({ type: 'stream_event', session_id: id, event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolId, name, input: {} } } });
+  save(m); send(m); running = toolId; return toolId; };
+const toolDone = () => { if (!running) return; const m = { type: 'user', message: { role: 'user',
+  content: [{ type: 'tool_result', tool_use_id: running, content: 'ok' }] } }; running = null; save(m); send(m); };
+// 工具和被按住的回合都等测试放行：先出工具结果，再放行一次才结束回合。
+const gate = process.env.TEST_CLI_TRACE + '.' + id;
+setInterval(() => { if (!held || !fs.existsSync(gate)) return; fs.unlinkSync(gate); if (running) toolDone();
+  else { if (compacting) send({ type: 'system', subtype: 'compact_boundary', session_id: id, compact_metadata: { trigger: 'manual', pre_tokens: 100, post_tokens: 17 } });
+    done(); } }, 10).unref();
+const done = (extra = {}) => { held = compacting = false; running = null; send({ type: 'result', subtype: 'success', is_error: false, session_id: id,
   stop_reason: 'end_turn', result: '', usage: { input_tokens: 3, output_tokens: 7 }, ...extra }); };
 process.stdin.on('data', d => {
   buffer += d;
@@ -50,16 +65,27 @@ process.stdin.on('data', d => {
       const text = m.message.content.map(c => c.text || '').join('');
       trace({ user: text, uuid: m.uuid });
       if (held && m.priority === 'next') { send({ ...m, isReplay: true }); say('插话:' + text); done(); continue; }
+      if (text.startsWith('/compact')) { held = compacting = true; continue; }
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model: 'sonnet', tools: [] });
       say('回复:' + text);
-      if (text.includes('HOLD')) held = true; else done();
+      held = /HOLD|ASK|TOOL/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
+      if (text.includes('TOOL')) tool('Bash', { command: 'sleep' });
+      if (text.includes('ASK')) {
+        const input = { questions: [{ question: '选哪个', header: '选', multiSelect: false, options: [{ label: '甲', description: '' }, { label: '乙', description: '' }] }] };
+        const toolId = tool('AskUserQuestion', input);
+        send({ type: 'control_request', request_id: 'card-' + toolId, request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input, tool_use_id: toolId } });
+      }
+      if (!held) done();
+    } else if (m.type === 'control_response') {
+      trace({ answer: m.response.response && m.response.response.behavior });
+      toolDone();
     } else if (m.type === 'control_request') {
       const r = m.request;
       const ok = (response = {}) => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'success', response } });
       if (r.subtype === 'initialize') ok({ models: [{ value: 'sonnet', displayName: 'Sonnet', supportedEffortLevels: ['low', 'high'] }] });
       else if (r.subtype === 'get_settings') ok({ applied: { model: 'sonnet', effort: 'low' } });
-      else if (r.subtype === 'interrupt') { ok(); if (held) setImmediate(() => done({ stop_reason: 'aborted' })); }
+      else if (r.subtype === 'interrupt') { trace({ interrupt: id }); ok(); if (held) setImmediate(() => done({ stop_reason: 'aborted' })); }
       else if (r.subtype === 'rewind_conversation') {
         const at = lines.find(l => l.uuid === r.target_message_uuid);
         trace({ rewind: r.target_message_uuid });
@@ -123,15 +149,20 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 });
 `;
 
-export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string }
+export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
+  account?: string; interrupt?: string; answer?: string }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
-  engines: SessionEngines; state: StateStore;
+  engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
   readonly stop: StopInfo | null;
   history(id?: string): string;
   send(text: string, id?: string, isNew?: boolean): string;
+  /** 与服务启动同序：信箱先开始投递，再做启动恢复 */
+  recover(): void;
+  /** 模型调用 session_send */
+  sessionSend(message: string, from?: string): Promise<{ ok: boolean; sessionId?: string; error?: string }>;
   close(): Promise<void>;
 }
 
@@ -154,21 +185,33 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     vi.stubEnv('COSYEE_CODEX', exe);
   }
   vi.stubEnv('TEST_CLI_TRACE', trace);
+  vi.stubEnv('TEST_CLI_HOLD', HANDOFF_INSTRUCTION.slice(0, 20));
   const hosts: Host[] = [];
   const historyOf = (home: string, id = SID) => path.join(home,
     ...(engine === 'claude' ? ['claude', 'projects'] : ['state', 'engine-projects']), encodeCwd(cwd), id + '.jsonl');
+  // 账号 b 的历史目录是共享链接，复制时跳过，打开时重建。
+  const copyable = (file: string) => !file.endsWith('-shm') && !/claude-b[\\/]projects$/.test(file);
   let generation = 0;
   let current = '';
 
   /** 每次都用独立目录。from 省略时是全新环境 */
   function boot(from?: string): Host {
     const home = path.join(root, 'run' + ++generation);
-    if (from) fs.cpSync(from, home, { recursive: true, filter: file => !file.endsWith('-shm') });
+    if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
     const dir = path.join(home, 'state');
     fs.mkdirSync(path.join(base, 'projects', encodeCwd(cwd)), { recursive: true });
     const codexHome = path.join(home, 'codex');
     fs.mkdirSync(dir, { recursive: true });
+    const second = path.join(home, 'claude-b');
+    fs.mkdirSync(second, { recursive: true });
+    fs.symlinkSync(path.join(base, 'projects'), path.join(second, 'projects'), 'junction');
+    const saved = path.join(dir, 'fixture.json');
+    const kept: { bound: Record<string, string>; configs: Record<string, SessionConfig> } =
+      fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, 'utf8')) : { bound: {}, configs: {} };
+    const keep = () => fs.writeFileSync(saved, JSON.stringify(kept));
+    const dirOf = (id: string) => id === 'a' ? base : id === 'b' ? second : undefined;
+    const boundTo = (id: string) => kept.bound[id] ?? 'a';
     fs.mkdirSync(codexHome, { recursive: true });
     vi.stubEnv('COSYEE_HOME', dir);
     vi.stubEnv('CLAUDE_CONFIG_DIR', base);
@@ -179,10 +222,13 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     const queues = new QueueStore(dir);
     const sessions = new Sessions(dots);
     const accounts = {
-      listAsync: async () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
-      dirFor: (id: string) => id === 'a' ? base : undefined,
-      activeId: () => 'a', subagentClaudeId: () => 'a', sessionAccountState: () => ({ id: 'a', missing: false }),
-      resolveApi: () => null, resolve: () => ({ id: 'a', dir: base }), prepare() {}, bind() {},
+      listAsync: async () => ({ list: ['a', 'b'].map(id => ({ id, label: id.toUpperCase(), loggedIn: true, active: id === 'a' })) }),
+      dirFor: dirOf, activeId: () => 'a', subagentClaudeId: () => 'a',
+      sessionAccountState: (id: string) => ({ id: boundTo(id), missing: false }),
+      resolveApi: () => null, resolve: (id: string) => ({ id: boundTo(id), dir: dirOf(boundTo(id))! }), prepare() {},
+      boundAccount: (id: string) => kept.bound[id] ?? null,
+      bind(id: string, account: string) { kept.bound[id] = account; keep(); },
+      validateTarget: (id: string) => dirOf(id) ? { ok: true, dir: dirOf(id)! } : { ok: false, code: 404, error: '账号不存在' },
     };
     const dual = new DualApplication(() => ({ accounts, database: path.join(dir, 'engine.db'),
       codexAccounts: engine === 'claude' ? { list: () => ({ list: [] }), accountFor: () => null } : {
@@ -193,12 +239,18 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     const forks = { set: (id: string, forkCwd: string, src: string) => { state.state.forks[id] = { cwd: forkCwd, src, at: Date.now() }; state.save(); } };
     const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, store: state, retryPollMs: 0, deferRecover: true,
       accounts: accounts as never, engines,
-      configs: { get: () => CONFIG, set() {} } as unknown as SessionConfigStore });
+      configs: { get: (id: string) => kept.configs[id] ?? CONFIG, set(id: string, config: SessionConfig) { kept.configs[id] = config; keep(); } } as SessionConfigStore });
     manager['cwdOf'].set(SID, cwd);
+    const mail = new CollabDb(path.join(dir, 'collab.db'));
+    const peers = { selfName: () => 'local', resolve: () => undefined, refresh: async () => [] };
+    const mailbox = new Mailbox({ db: mail, peers, redispatchMs: 50 });
+    const messenger = new SessionMessenger({ db: mail, mailbox, peers, manager, titleOf: () => '', collabWorkspace: () => cwd });
+    manager.setSessionSender((id, args) => messenger.send(id, args));
+    manager.setHandoffMail(id => messenger.mailState(id));
     const errors: string[] = [];
     manager['subs'].set(SID, new Set([{ send: (m: { t: string; message?: string }) => { if (m.t === 'error') errors.push(m.message!); } }]) as never);
     let closed: Promise<void> | undefined;
-    const host: Host = { manager, dual, stops, queues, dots, engines, state, home, cwd, errors,
+    const host: Host = { manager, dual, stops, queues, dots, engines, state, mail, mailbox, home, cwd, errors,
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
       history: (id = SID) => historyOf(home, id),
@@ -206,7 +258,9 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
         manager['sendInternal'](SID, cwd, text, CONFIG, { msgId: id, mode: 'later', isNew });
         return id;
       },
-      close: () => closed ??= (async () => { await manager.shutdown(); await dual.dispose(); })(),
+      recover() { mailbox.start(); manager.startRecovery(); },
+      sessionSend: (message, from = SID) => manager['sessionSender']!(from, { message }),
+      close: () => closed ??= (async () => { mailbox.stop(); await manager.shutdown(); await dual.dispose(); messenger.dispose(); mail.close(); })(),
     };
     hosts.push(host);
     return host;
@@ -214,7 +268,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
   /** 此刻断电：返回可再次打开的副本 */
   function crash(): string {
     const copy = path.join(root, 'crash' + ++generation);
-    fs.cpSync(current, copy, { recursive: true, filter: file => !file.endsWith('-shm') });
+    fs.cpSync(current, copy, { recursive: true, filter: copyable });
     return copy;
   }
   /** 第 nth 次调用时断电；before=true 表示在调用发生前。旧实例继续跑完，不影响副本 */
@@ -243,6 +297,10 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     starts: () => read().filter(t => t.start),
     forks: () => read().filter(t => t.fork).map(t => t.fork!),
     rewinds: () => read().filter(t => t.rewind).map(t => t.rewind!),
+    interrupts: () => read().filter(t => t.interrupt).length,
+    answers: () => read().filter(t => 'answer' in t).length,
+    /** 放行假命令行：先结束正在执行的工具，没有工具就结束回合 */
+    release: (id = SID) => fs.writeFileSync(trace + '.' + id, ''),
     clear: () => fs.rmSync(trace, { force: true }),
     dump: () => ({ trace: read(), hosts: hosts.map(h => { try { return { errors: h.errors, stop: h.stop,
       status: h.manager['runners'].get(SID)?.status, row: h.store.get(SID), pending: h.dual.queue.pending(SID),

@@ -8986,6 +8986,8 @@ export class Manager {
         this.saveHandoff(id, active, 'wrapping');
         this.idleWatch.cancel(id);
         this.holdHandoffQueue(id, active);
+        const current = this.runners.get(id);
+        if (current && isV2(current) && this.compactFlows.has(id)) await current.holdForHandoff(); // 压完不放行排队的消息
         if (active.info.remaining || this.handoffBusy(id) || this.replacingRunner.has(id) || this.handoffTransition(id)) {
           this.updateHandoff(id, active, active.info);
           await this.waitForHandoff(id, active);

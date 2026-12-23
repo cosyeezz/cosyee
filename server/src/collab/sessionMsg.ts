@@ -205,6 +205,13 @@ export class SessionMessenger {
     this.unsubFailed();
   }
 
+  /** 一封信走到哪了。没有记录 = 没写进信箱。跨机以写入发件箱为准，之后失败另有通知 */
+  mailState(msgId: string): 'pending' | 'done' | { error: string } | undefined {
+    if (this.db.getMailOut(msgId)) return 'done';
+    const mail = this.db.getMailIn(msgId);
+    return mail ? mail.processed_at === null ? 'pending' : mail.error ? { error: mail.error } : 'done' : undefined;
+  }
+
   /** 工具入口：同步校验通过并写盘成功后立即返回消息 id，不等对方处理 */
   async send(fromSessionId: string, args: Record<string, unknown>): Promise<SessionSendResult> {
     const fail = (error: string): SessionSendResult => ({ ok: false, error });
