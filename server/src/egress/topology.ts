@@ -328,9 +328,9 @@ export class TopologyService {
           (spaces.has(n.id) || moves.some(m => m.to === n.id) || !this.config.namespaces.some(prev => prev.id === n.id)))
           .map(n => n.name + ' 没有节点，成员将无法联网'),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'account')
-          ? ['解除后该账号走本机网络'] : []),
+          ? [this.o.readOnly ? '解除后该账号走本机网络' : '解除后该账号将无法联网，切回本机模式后走本机网络'] : []),
         ...(moves.some(m => m.from !== null && m.to === null && m.member.kind === 'browser')
-          ? ['解除后该浏览器走本机网络'] : []),
+          ? [this.o.readOnly ? '解除后该浏览器走本机网络' : '解除后该浏览器将无法联网，切回本机模式后走本机网络'] : []),
       ],
     };
     const stop = affected.filter(m => effects.get(key(m)) === 'stop').sort((a, b) => key(a).localeCompare(key(b)));
