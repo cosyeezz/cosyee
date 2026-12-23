@@ -83,7 +83,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     if (key === 'tools' || key === 'skills' || key === 'mcp') {
       r.resources = { ...r.resources, [key]: resources?.[key] };
     }
-    if (value.effective === 'next-start' && s.live) s.restart = true;
+    if (value.effective === 'next-start' && !value.enforced && s.live) s.restart = true;
   }
   if (changes.resources && !fields.tools?.error) s.tools = new Set(changes.resources.cosyeeTools.map((t) => t.name));
   if (patch.title !== undefined) {

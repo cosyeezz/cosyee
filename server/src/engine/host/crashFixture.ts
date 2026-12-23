@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { vi } from 'vitest';
 import type { SessionConfig, StopInfo } from '@cosyee/shared';
+import type { CavemanLevel } from '../../toolkit/caveman.js';
 import { Manager, type SessionConfigStore } from '../../claude/manager.js';
 import { CollabDb } from '../../collab/db.js';
 import { Mailbox } from '../../collab/mailbox.js';
@@ -33,8 +34,17 @@ const send = m => process.stdout.write(JSON.stringify(m) + '\n');
 const trace = m => fs.appendFileSync(process.env.TEST_CLI_TRACE, JSON.stringify(m) + '\n');
 const id = arg('--resume') || arg('--session-id');
 const file = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), id + '.jsonl');
+const readDeny = () => {
+  const s = arg('--settings');
+  if (!s) return [];
+  try {
+    const raw = s.trim().startsWith('{') ? s : fs.readFileSync(s, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed && parsed.permissions && parsed.permissions.deny) ? parsed.permissions.deny : [];
+  } catch { return []; }
+};
 if (id) {
-  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
+  trace({ start: id, resume: argv.includes('--resume'), account: path.basename(process.env.CLAUDE_CONFIG_DIR), mode: arg('--permission-mode'), appendPrompt: arg('--append-system-prompt') || '', disallowedTools: arg('--disallowedTools') || '', settingsDeny: readDeny(), effort: arg('--effort') || '', settings: arg('--settings') || '', compactProc: !argv.includes('--disable-slash-commands') });
   // 与真实命令行一致：没有历史不能续接，已有历史不能用同一编号新建。
   if (argv.includes('--resume') !== fs.existsSync(file)) { process.stderr.write('session mismatch'); process.exit(1); }
 }
@@ -160,7 +170,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 
 export interface Trace { fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
   account?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string;
-  appendPrompt?: string; disallowedTools?: string; effort?: string; settings?: string; compactProc?: boolean }
+  appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; effort?: string; settings?: string; compactProc?: boolean }
 export interface Host {
   manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
   engines: SessionEngines; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
@@ -206,7 +216,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
   let current = '';
 
   /** 每次都用独立目录。from 省略时是全新环境 */
-  function boot(from?: string): Host {
+  function boot(from?: string, opts?: { cavemanLevel?: () => CavemanLevel | null }): Host {
     const home = path.join(root, 'run' + ++generation);
     if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
@@ -250,6 +260,7 @@ export function crashFixture(engine: 'claude' | 'codex' = 'claude') {
     const forks = { set: (id: string, forkCwd: string, src: string) => { state.state.forks[id] = { cwd: forkCwd, src, at: Date.now() }; state.save(); } };
     const promptStore = new PromptStore(dir);
     const manager = new Manager({ forks, dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
+      ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       accounts: accounts as never, engines,
       configs: { get: (id: string) => kept.configs[id] ?? CONFIG, set(id: string, config: SessionConfig) { kept.configs[id] = config; keep(); } } as SessionConfigStore });
     manager['cwdOf'].set(SID, cwd);

@@ -175,6 +175,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   function arm() {
     clearTimeout(idle);
     if (!canReset()) return;
+    if (!draining && !holding && dirty && compactedAt > liveChangedAt) {
+      hooks.onTasksEmpty?.();
+      if (closing) return;
+    }
     const ms = init.probe ? init.timings?.probeIdleMs ?? 60000 : init.timings?.idleMs ?? 1800000;
     idle = setTimeout(() => { if (canReset()) shutdown(); }, ms);
     idle.unref();
@@ -908,13 +912,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       });
     },
     reclaimStdinQueued: () => [], canReset,
-    markInputsChanged() { dirty = true; },
+    markInputsChanged() { dirty = true; liveChangedAt = Date.now(); },
     setConfig(next) { config = { ...next }; void run('配置', s => apply(s, next)); },
     liveApply: (deny, profileId) => run('工具配置', async s => {
       const result = await configure(s, { resources: { tools: { disable: deny } } });
       if (!result.fields.tools?.enforced && result.fields.tools?.effective !== 'now') throw fault('CONFLICT', '工具权限尚未生效');
       main.profileId = profileId;
       liveDisabled = [...deny];
+      dirty = true;
       liveChangedAt = Date.now();
     }),
     snapshot: () => ({ status, events: turn.slice() }),
