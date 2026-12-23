@@ -1,0 +1,219 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { EngineQueueItem, EngineTurn } from '@cosyee/shared';
+import type { BackendResult, BackendRunOptions } from '../../delegate/backend.js';
+import type { LegacyTurnRequest } from '../../scheduler/legacySession.js';
+import { Store } from '../runtime/store.js';
+import { createLegacySessionPort, type LegacySessionDeps } from './legacySession.js';
+
+// test-setup 为每个测试文件分配并清理独立的 COSYEE_HOME。
+const stores: Store[] = [];
+afterEach(() => { for (const s of stores.splice(0)) s.close(); });
+
+function setup() {
+  const store = new Store(join(process.env.COSYEE_HOME!, `cosyee-legacy-${randomUUID()}.sqlite`));
+  stores.push(store);
+  store.save({ sessionId: 's', kind: 'chat', account: { type: 'fake', machine: 'm', accountId: 'a' }, cwd: '/work',
+    model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1 } as Parameters<Store['save']>[0]);
+  const listeners = new Set<() => void>();
+  const record = { sessionId: 's', cwd: '/work' } as Parameters<Store['user']>[0];
+  const item = (id: string): EngineQueueItem => ({ messageId: id, at: 1, mode: 'queue', source: 'system',
+    content: [{ type: 'text', text: id }], meta: { auto: true } });
+  /** 模拟会话收下消息、开轮、结束 */
+  const engine = {
+    accept(id: string) { store.enqueue('s', item(id)); },
+    start(id: string, t = 't-' + id) {
+      store.acknowledge('s', id);
+      store.user(record, t, item(id), 'start');
+      const turn: EngineTurn = { turnId: t, messageIds: [id], startedBy: 'message', startedAt: 1 };
+      store.start('s', turn);
+      return turn;
+    },
+    end(turn: EngineTurn, outcome: 'ok' | 'interrupted' | 'error', text?: string) {
+      store.end('s', turn, { outcome, ...(text !== undefined && { text }),
+        ...(outcome === 'error' && { error: { code: 'INTERNAL', message: '模型报错', retryable: false } }) }, 2);
+      for (const fn of listeners) fn();
+    },
+  };
+  const released: string[] = [];
+  const manager = {
+    deliverScheduledTurn: vi.fn(async (p: { runId: string }): Promise<Awaited<ReturnType<LegacySessionDeps['manager']['deliverScheduledTurn']>>> => {
+      engine.accept(p.runId);
+      return { state: 'sent', accountId: 'acc', release: () => released.push(p.runId) };
+    }),
+    scheduledTurnHeld: vi.fn((_s: string, _id: string) => false),
+    cancelScheduledMessage: vi.fn(async () => {}),
+    onTurnEnd: vi.fn((_s: string, cb: () => void) => { listeners.add(cb); return () => listeners.delete(cb); }),
+  };
+  const runs: BackendRunOptions[] = [];
+  let busy = false;
+  let runImpl: (o: BackendRunOptions) => Promise<BackendResult> = async o => {
+    const turn = engine.start((engine.accept(o.messageId!), o.messageId!));
+    o.onSession?.('s', 'd-acc');
+    engine.end(turn, 'ok', '委派完成');
+    return { stopReason: 'end_turn', response: '委派完成', sessionId: 's', accountId: 'd-acc', toolCalls: 0 };
+  };
+  const backend = {
+    isBusy: vi.fn(() => busy),
+    run: vi.fn(async (o: BackendRunOptions) => { runs.push(o); return runImpl(o); }),
+  };
+  const port = createLegacySessionPort({
+    store, manager, pollMs: 5, peek: () => undefined,
+    backendFor: () => backend as unknown as NonNullable<ReturnType<LegacySessionDeps['backendFor']>>,
+  });
+  const accepted: (string | undefined)[] = [];
+  const request = (o: Partial<LegacyTurnRequest> = {}): LegacyTurnRequest => ({
+    sessionId: 's', engine: 'claude', cwd: '/work', runId: 'run-1', prompt: '跑一下',
+    signal: new AbortController().signal, onAccepted: id => accepted.push(id), ...o,
+  });
+  return { store, engine, manager, backend, runs, port, request, accepted, released,
+    setBusy(v: boolean) { busy = v; }, setRun(fn: typeof runImpl) { runImpl = fn; } };
+}
+
+async function until(check: () => boolean) {
+  for (let i = 0; i < 400 && !check(); i++) await new Promise(r => setTimeout(r, 5));
+  expect(check()).toBe(true);
+}
+
+it('Claude：投递一次，按消息所在回合取结果，重复调用不再投递', async () => {
+  const t = setup();
+  const pending = t.port.run(t.request());
+  await until(() => t.store.seen('s', 'run-1'));
+  expect(t.store.intents('schedule', 's').map(r => r.id)).toEqual(['run-1']);
+  const turn = t.engine.start('run-1');
+  t.engine.end(turn, 'ok', '结果');
+  await expect(pending).resolves.toEqual({ state: 'done', text: '结果', accountId: 'acc' });
+  expect(t.accepted).toEqual(['acc']);
+  expect(t.released).toEqual(['run-1']);
+  expect(t.manager.deliverScheduledTurn).toHaveBeenCalledTimes(1);
+  expect(t.manager.deliverScheduledTurn.mock.calls[0][0]).toMatchObject({ sessionId: 's', runId: 'run-1', text: '跑一下' });
+
+  // 同一 runId 再来（含重启后）直接返回原结果
+  await expect(t.port.run(t.request())).resolves.toEqual({ state: 'done', text: '结果' });
+  expect(t.manager.deliverScheduledTurn).toHaveBeenCalledTimes(1);
+});
+
+it('Claude：回合没有正文时从回合帧取顶层回答', async () => {
+  const t = setup();
+  const pending = t.port.run(t.request());
+  await until(() => t.store.seen('s', 'run-1'));
+  const turn = t.engine.start('run-1');
+  t.store.frame({ sessionId: 's', cwd: '/work' } as Parameters<Store['frame']>[0], turn.turnId,
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '帧里的回答' }] } }, 2);
+  t.engine.end(turn, 'ok');
+  await expect(pending).resolves.toMatchObject({ state: 'done', text: '帧里的回答' });
+});
+
+it('Claude：有投递标记但库里查不到消息，返回不明，不补发', async () => {
+  const t = setup();
+  t.store.intent('s', 'schedule', 'sent', { at: Date.now() }, 'run-1');
+  await expect(t.port.run(t.request())).resolves.toMatchObject({ state: 'unknown' });
+  expect(t.manager.deliverScheduledTurn).not.toHaveBeenCalled();
+});
+
+it('Claude：会话拒收时删掉标记，之后可以重新投递', async () => {
+  const t = setup();
+  t.manager.deliverScheduledTurn.mockResolvedValueOnce({ state: 'unavailable', cause: 'switching' });
+  await expect(t.port.run(t.request())).resolves.toEqual({ state: 'unavailable', cause: 'switching' });
+  expect(t.store.intents('schedule', 's')).toEqual([]);
+  expect(t.accepted).toEqual([]);
+  const pending = t.port.run(t.request());
+  await until(() => t.store.seen('s', 'run-1'));
+  t.engine.end(t.engine.start('run-1'), 'ok', '好');
+  await expect(pending).resolves.toMatchObject({ state: 'done', text: '好' });
+});
+
+it('Claude：消息还暂扣在宿主手里时不重投，等它结束', async () => {
+  const t = setup();
+  t.manager.scheduledTurnHeld.mockReturnValue(true);
+  const pending = t.port.run(t.request());
+  await new Promise(r => setTimeout(r, 30));
+  expect(t.manager.deliverScheduledTurn).not.toHaveBeenCalled();
+  expect(t.accepted).toEqual([undefined]);
+  t.manager.scheduledTurnHeld.mockReturnValue(false);
+  t.engine.accept('run-1');
+  t.engine.end(t.engine.start('run-1'), 'ok', '好');
+  await expect(pending).resolves.toMatchObject({ state: 'done' });
+});
+
+it('Claude：别人中断的回合算失败，模型报错带原因', async () => {
+  const t = setup();
+  let pending = t.port.run(t.request());
+  await until(() => t.store.seen('s', 'run-1'));
+  t.engine.end(t.engine.start('run-1'), 'interrupted', '一半');
+  await expect(pending).resolves.toEqual({ state: 'failed', reason: '回合被中断', text: '一半', accountId: 'acc' });
+  pending = t.port.run(t.request({ runId: 'run-2' }));
+  await until(() => t.store.seen('s', 'run-2'));
+  t.engine.end(t.engine.start('run-2'), 'error');
+  await expect(pending).resolves.toMatchObject({ state: 'failed', reason: '模型报错' });
+});
+
+it('Claude：中止时只撤回或中断这条消息，并归还账号', async () => {
+  const t = setup();
+  const ac = new AbortController();
+  const pending = t.port.run(t.request({ signal: ac.signal }));
+  await until(() => t.store.seen('s', 'run-1'));
+  ac.abort();
+  await expect(pending).resolves.toEqual({ state: 'cancelled' });
+  await until(() => t.manager.cancelScheduledMessage.mock.calls.length === 1);
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledWith('s', 'run-1');
+  expect(t.released).toEqual(['run-1']);
+});
+
+it('Claude：消息交给会话后一直找不到，宽限后返回不明', async () => {
+  const t = setup();
+  let clock = 1_000;
+  const port = createLegacySessionPort({ store: t.store, manager: t.manager, pollMs: 5, peek: () => undefined,
+    backendFor: () => null, now: () => clock });
+  t.manager.deliverScheduledTurn.mockResolvedValueOnce({ state: 'sent', accountId: 'acc', release: () => {} });
+  const pending = port.run(t.request());
+  await new Promise(r => setTimeout(r, 30));
+  clock += 15_000;
+  await expect(pending).resolves.toMatchObject({ state: 'unknown' });
+});
+
+it('委派：用 runId 作消息编号续接原会话，带旧会话接管信息，等空闲后再跑', async () => {
+  const t = setup();
+  t.setBusy(true);
+  const pending = t.port.run(t.request({ engine: 'codex', accountId: 'd-acc', model: 'gpt', readOnly: true }));
+  await new Promise(r => setTimeout(r, 30));
+  expect(t.backend.run).not.toHaveBeenCalled();
+  t.setBusy(false);
+  await expect(pending).resolves.toEqual({ state: 'done', text: '委派完成', accountId: 'd-acc' });
+  expect(t.runs[0]).toMatchObject({
+    cwd: '/work', cwdExplicit: true, sessionId: 's', accountId: 'd-acc', messageId: 'run-1', readOnly: true,
+    resume: { model: 'gpt', effort: null }, legacy: { backend: 'codex', sessionId: 's', accountId: 'd-acc', cwd: '/work' },
+  });
+  expect(t.accepted).toEqual(['d-acc']);
+  // 重复调用返回原结果
+  await expect(t.port.run(t.request({ engine: 'codex' }))).resolves.toMatchObject({ state: 'done', text: '委派完成' });
+  expect(t.backend.run).toHaveBeenCalledTimes(1);
+});
+
+it('委派：没投出去的报错返回不可用并删标记；投出去后的报错算失败', async () => {
+  const t = setup();
+  t.setRun(async () => { throw new Error('委派账号不可用'); });
+  await expect(t.port.run(t.request({ engine: 'pi' }))).resolves.toMatchObject({ state: 'unavailable', cause: 'account' });
+  expect(t.store.intents('schedule', 's')).toEqual([]);
+  t.setRun(async () => { throw new Error('委派续接目录不一致'); });
+  await expect(t.port.run(t.request({ engine: 'pi' }))).resolves.toMatchObject({ state: 'unavailable', cause: 'not-found' });
+  t.setRun(async o => { t.engine.accept(o.messageId!); throw new Error('进程退出'); });
+  await expect(t.port.run(t.request({ engine: 'pi' }))).resolves.toEqual({ state: 'failed', reason: '进程退出' });
+  expect(t.runs[0].resume).toEqual({ model: null, effort: 'none' });
+  // 重启后：消息在库里但没有结束的回合，不再跑
+  await expect(t.port.run(t.request({ engine: 'pi' }))).resolves.toMatchObject({ state: 'unknown' });
+  expect(t.backend.run).toHaveBeenCalledTimes(3);
+});
+
+it('委派：会话被别处占用时重试，不算不可用', async () => {
+  const t = setup();
+  let first = true;
+  const base = t.backend.run.getMockImplementation()!;
+  t.backend.run.mockImplementation(async o => {
+    if (first) { first = false; throw new Error('该 conversation_id 正在执行中'); }
+    return base(o);
+  });
+  await expect(t.port.run(t.request({ engine: 'codex' }))).resolves.toMatchObject({ state: 'done' });
+  expect(t.backend.run).toHaveBeenCalledTimes(2);
+});

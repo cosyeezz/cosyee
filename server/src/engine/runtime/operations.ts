@@ -185,8 +185,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
       await live.compact({ focus: p.focus, operationId: randomUUID() });
       return {};
     case 'plan.set':
-      supported(live.plan);
-      await live.plan(p.on);
+      await s.setPlan(live, p.on);
       return {};
     case 'rewind.apply': {
       if (!p.messageId) throw fault('INVALID_ARGUMENT', '缺少回退消息');

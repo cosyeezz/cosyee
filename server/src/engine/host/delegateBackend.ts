@@ -902,10 +902,18 @@ export class GenericDelegateBackend implements DelegateBackend {
     return cached ? structuredClone(cached) : null;
   }
 
-  private async resume(o: { sessionId: string; accountId?: string; cwd: string; taskId?: string; parentSessionId?: string }) {
+  private async resume(o: { sessionId: string; accountId?: string; cwd: string; taskId?: string; parentSessionId?: string;
+    legacy?: BackendRunOptions['legacy'] }) {
     const load = () => resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
     try { return await load(); } catch (error) {
-      if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND' || !o.taskId || !o.parentSessionId) throw error;
+      if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND') throw error;
+      const legacy = o.legacy;
+      if (legacy) {
+        if (legacy.backend !== this.id || legacy.sessionId !== o.sessionId || legacy.cwd !== o.cwd ||
+            (o.accountId && (legacy.accountId ?? 'default') !== o.accountId)) throw error;
+        return adopting.run(legacy, load);
+      }
+      if (!o.taskId || !o.parentSessionId) throw error;
       const row = await this.options.readId?.(o.taskId, o.parentSessionId);
       if (!row || row.backend !== this.id || row.sessionId !== o.sessionId || row.cwd !== o.cwd ||
           (o.accountId && (row.accountId ?? 'default') !== o.accountId)) throw error;
@@ -1265,6 +1273,9 @@ export class GenericDelegateBackend implements DelegateBackend {
     return scope;
   }
 
+  /** 该会话正有一轮在跑（含等待关闭） */
+  isBusy(sessionId: string) { return this.busy.has(sessionId); }
+
   async run(o: BackendRunOptions): Promise<BackendResult> {
     if (this.id !== 'claude') return this.runSession(o);
     if (o.signal.aborted) throw new BackendError('已取消');
@@ -1436,7 +1447,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       // send 或中断自身也可能挂起，不能让它们阻塞任务层收到超时。
       const turnPromise = Promise.race([expired, (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
-          messageId: randomUUID(),
+          messageId: o.messageId ?? randomUUID(),
           content: [{ type: 'text', text: o.prompt }],
           mode: 'queue',
         }, {

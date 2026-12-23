@@ -17,6 +17,8 @@ export interface QueuedMessage {
   state: QueuedMessageState;
   heldReason?: QueuedMessageHeldReason;
   source?: CosyeeUserEvent['source'];
+  /** 无人值守消息（定时任务）：计划模式会话只在这一轮用自动权限。旧版本忽略 */
+  auto?: true;
 }
 
 const VALID_MODES: readonly QueueMode[] = ['next', 'later'];
@@ -46,6 +48,7 @@ function sanitizeEntry(raw: unknown): QueuedMessage | null {
     state,
     ...(heldReason ? { heldReason } : {}),
     ...(source ? { source } : {}),
+    ...(r.auto === true ? { auto: true as const } : {}),
   };
 }
 
@@ -178,6 +181,7 @@ export class QueueStore {
       state,
       ...(nextReason ? { heldReason: nextReason } : {}),
       ...(cur.source ? { source: cur.source } : {}),
+      ...(cur.auto ? { auto: true as const } : {}),
     };
     this.write(sessionId, list);
     return true;

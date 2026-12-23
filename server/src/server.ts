@@ -187,9 +187,11 @@ import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
 import { createEngineRunnerFactory, type TranslateRunnerFactory, type TextRouteStep } from './engine/host/oneshotRunner.js';
 import { createScheduledAgent } from './engine/host/automation.js';
+import { createLegacySessionPort } from './engine/host/legacySession.js';
+import { createLegacyAgent } from './scheduler/legacySession.js';
 import { scheduleNotice } from './engine/host/scheduleNotice.js';
 import { createGlobalNotifier } from './engine/host/notifier.js';
-import { executeAgent, type AgentDeps } from './scheduler/executors/agent.js';
+import type { AgentDeps } from './scheduler/executors/agent.js';
 import { NetworkService } from './tailnet/watch.js';
 import { AndroidService } from './android/service.js';
 import { ANDROID_SERIAL_RE } from '@cosyee/shared';
@@ -2298,7 +2300,11 @@ async function assembleServer(
       engine: { registry: dual.local.registry, toolkitCommand: legacyAgent.toolkitCommand },
       supports: isDelegateBackendId,
       owns: id => dual.local.store.get(id)?.kind === 'automation',
-      legacy: (task, context) => executeAgent(task, context, legacyAgent),
+      legacy: createLegacyAgent(createLegacySessionPort({
+        store: dual.local.store, manager,
+        peek: id => dual.local.registry.peekLocal(id),
+        backendFor: id => { const b = delegateBackends[id]; return b instanceof GenericDelegateBackend ? b : null; },
+      }), { toolkitCommand: legacyAgent.toolkitCommand }),
       defaultModel: (backend, account) => backend === 'claude'
         ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),

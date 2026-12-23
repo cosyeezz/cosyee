@@ -566,6 +566,16 @@ export class Store {
       .map(part => part.type === 'text' ? part.text : part.path ? `@"${part.path}"` : '[图片]').join('') }));
   }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
+  /** 以这条消息为输入的回合，按用户帧定位 */
+  turnOfMessage(s: string, messageId: string): Turn | undefined {
+    const row = this.sql(`SELECT data FROM turns WHERE s=? AND id=
+      (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
+    const turn = row ? JSON.parse(String(row.data)) as Turn : undefined;
+    return turn?.messageIds.includes(messageId) ? turn : undefined;
+  }
+  turnFrames(s: string, t: string): unknown[] {
+    return this.sql('SELECT data FROM frames WHERE s=? AND t=? ORDER BY n').all(s, t).map(row => JSON.parse(String(row.data)));
+  }
   usageVersion(s: string) {
     return this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version as string | undefined;
   }
