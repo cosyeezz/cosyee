@@ -16,6 +16,31 @@ function latch() {
 }
 
 describe('账号闸门', () => {
+  it('一次性与自动化按进程占用账号，拒绝时退闸，关闭和停机各归还一次', async () => {
+    const release = vi.fn();
+    let available = false;
+    const acquireSessionUse = vi.fn(() => available ? { release } : null);
+    const f = fixture(true, { acquireSessionUse });
+    try {
+      const engine = await f.registry.get(f.type);
+      const once = await engine.open({ cwd: f.cwd, account: a, kind: 'oneshot', unattended: true, ephemeral: true });
+      const task = await engine.open({ cwd: f.cwd, account: a, kind: 'automation', unattended: true });
+      await engine.models({ account: a });
+      expect(acquireSessionUse).not.toHaveBeenCalled();
+      await expect(task.warm()).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+      expect(f.registry.gate.holders(a)).toEqual([]);
+      available = true;
+      await Promise.all([once.warm(), task.warm()]);
+      expect(acquireSessionUse).toHaveBeenCalledTimes(3);
+      expect(release).not.toHaveBeenCalled();
+      await once.close();
+      expect(release).toHaveBeenCalledTimes(1);
+      await f.registry.gate.exclusive(a, '排空', async () => expect(release).toHaveBeenCalledTimes(2));
+      await task.warm();
+    } finally { await f.dispose(); }
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+
   it('每个账号最后一个会话退出才通知，归零可重复，探测、重复关闭和停机不误报', async () => {
     const onProcessesIdle = vi.fn();
     const f = fixture(true, { onProcessesIdle });

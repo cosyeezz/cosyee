@@ -32,6 +32,8 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
   onEvent?: (sessionId: string, event: EngineEvent) => void;
   /** 本机同一账号最后一个会话释放时通知，包含空闲回收。注册中心停机时不触发。 */
   onProcessesIdle?: (account: AccountRef) => void;
+  /** 与实际会话进程同寿命；短时目录查询不持有账号清理租约。 */
+  acquireSessionUse?: (account: AccountRef) => { release(): void } | null;
 }
 
 const recoveryHint = '请在旧进程退出后重新打开会话继续。';
@@ -62,7 +64,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     this.machine = options.machine;
     this.store = new Store(options.database);
     const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
-    this.gate = options.onProcessesIdle ? this.watchProcesses(bound.gate, options.onProcessesIdle) : bound.gate;
+    this.gate = options.onProcessesIdle || options.acquireSessionUse ? this.watchProcesses(bound.gate) : bound.gate;
     this.resources = options.resources;
     this.placement = new RuntimePlacement(options, (type) => this.local(type).adapter, (ref) => this.host(ref), this.gate);
     this.unwatch = [
@@ -80,20 +82,29 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     ];
   }
 
-  private watchProcesses(gate: AccountGate, onIdle: NonNullable<RegistryOptions['onProcessesIdle']>): AccountGate {
+  private watchProcesses(gate: AccountGate): AccountGate {
+    const { acquireSessionUse, onProcessesIdle: onIdle } = this.options;
     return {
       holders: ref => gate.holders(ref),
       exclusive: (ref, reason, fn) => gate.exclusive(ref, reason, fn),
-      enter: async (ref, holder) => {
-        const leave = await gate.enter(ref, holder);
+      enter: async (ref, holder, signal) => {
+        const leave = await gate.enter(ref, holder, signal);
         // 登记会话、查模型等短操作没有 sessionId，不代表会话进程。
         if (holder.sessionId === undefined) return leave;
+        let lease;
+        try {
+          lease = acquireSessionUse?.(ref);
+          if (lease === null) throw fault('ACCOUNT_UNAVAILABLE', '账号不可用或正在移除');
+        } catch (error) {
+          leave();
+          throw error;
+        }
         let left = false;
         return () => {
           if (left) return;
           left = true;
-          leave();
-          if (this.disposed || gate.holders(ref).some(h => h.sessionId !== undefined)) return;
+          try { lease?.release(); } finally { leave(); }
+          if (!onIdle || this.disposed || gate.holders(ref).some(h => h.sessionId !== undefined)) return;
           try { onIdle({ ...ref }); }
           catch { this.options.log?.('warn', '账号进程归零监听器执行失败'); }
         };
