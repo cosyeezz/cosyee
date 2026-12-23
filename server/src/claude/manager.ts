@@ -866,7 +866,7 @@ export class Manager {
   private sendOrigins = new Map<string, Client>();
   /** 新会话已登记、但还没有消息被引擎接收：会话 → 仍在途的用户消息。全部确定失败时退回草稿 */
   private unstarted = new Map<string, Set<string>>();
-  /** 首条消息全部失败后退回草稿、从未成功开过轮的会话；允许在再次发送前改绑引擎 */
+  /** 首条消息全部失败后退回草稿且无已落库回合的会话；改绑引擎前仍须复核 */
   private revertedDrafts = new Set<string>();
   /** 随首条消息失败一起作废的实例，它迟到的停止事件不能给草稿排上自动重试 */
   private abandoned = new WeakSet<MainEngine>();
@@ -3066,6 +3066,13 @@ export class Manager {
     const waiting = this.unstarted.get(id);
     if (!waiting?.delete(messageId) || waiting.size) return;
     this.unstarted.delete(id);
+    // 回合可能已落库、但 Manager 还没收到回执，不能拆掉已有绑定。
+    try {
+      if (this.dual?.hasAnyTurn(id)) return;
+    } catch {
+      console.warn('[engine-v2] 无法确认回合记录，保留会话', id);
+      return;
+    }
     const runner = this.runners.get(id);
     if (runner) {
       this.abandoned.add(runner);
@@ -5027,10 +5034,16 @@ export class Manager {
     const bound = old?.engine ?? 'claude';
     const engine = config?.engine === undefined ? bound : config.engine;
     if (!isEngineId(engine)) throw new Error('engine 不合法');
-    const reverted = draft && this.revertedDrafts.has(id) && this.drafts.has(id) && !old?.nativeId;
-    if (engine !== bound && (!draft || (this.engines?.has(id) && !reverted) || (this.runners.has(id) && !this.drafts.has(id))
-        || this.profiles.isBound(id) || this.sessions?.locateSync?.(id))) throw new Error('不能更换已有会话引擎');
     const changingEngine = engine !== bound;
+    if (changingEngine) {
+      const reverted = draft && this.revertedDrafts.has(id) && this.drafts.has(id) && !old?.nativeId;
+      if (!draft || (this.engines?.has(id) && !reverted) || (this.runners.has(id) && !this.drafts.has(id)) ||
+          this.profiles.isBound(id) || this.dual?.hasAnyTurn(id) || this.sessions?.locateSync?.(id)) {
+        throw new Error('不能更换已有会话引擎');
+      }
+      // 旧实例关闭前还可能落库一个回合；确认退出后才能改绑草稿。
+      if (this.dual?.hasOwner(id)) throw new Error('旧会话尚未退出，暂时无法更换引擎');
+    }
     const requestedAccount = draft ? accountId ?? (changingEngine ? undefined : old?.accountId) : old?.accountId;
     const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
     validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id) : undefined);

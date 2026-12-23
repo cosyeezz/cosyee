@@ -10,14 +10,28 @@ import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
 import { SessionEngines } from '../sessionEngines.js';
-import { Store } from '../runtime/store.js';
-import { ApplicationQueue } from './applicationQueue.js';
+import { Store, type RecordData } from '../runtime/store.js';
 import { DualApplication } from './application.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
 const failure = { code: 'ENGINE_UNAVAILABLE' };
+const oldTurn = { turnId: 'old', startedBy: 'engine' as const, startedAt: 1, messageIds: [] };
+const draftRecord = (cwd: string, accountId = 'dev'): RecordData => ({
+  sessionId: id, cwd, account: { machine: 'local', type: 'codex', accountId },
+  kind: 'chat', model: 'm1', revision: 0, createdAt: 1, lastActiveAt: 1,
+});
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+function setupDual(dir: string) {
+  const database = join(dir, 'engine.sqlite');
+  const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
+  const dual = new DualApplication(options, undefined, database);
+  const store = new Store(database);
+  const forget = vi.fn();
+  dual['runtime'] = { store, registry: { peekLocal: () => ({}), forget }, dispose: async () => store.close() } as never;
+  return { dual, store, forget, options };
+}
 
 function setup(engineAccount?: (engine: unknown, account?: string) => { id: string; dir: string } | null) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
@@ -25,10 +39,8 @@ function setup(engineAccount?: (engine: unknown, account?: string) => { id: stri
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
   const state = new StateStore(join(dir, 'state.json')), dots = new DotState(state), stops = new StopStore(state);
   const engines = new SessionEngines(join(dir, 'bindings.json'));
-  const dual = new DualApplication(vi.fn(() => { throw new Error('unexpected'); }), undefined, join(dir, 'saved.sqlite'));
-  const store = new Store(join(dir, 'engine.sqlite'));
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue(new ApplicationQueue(store));
-  const discard = vi.spyOn(dual, 'discard').mockImplementation(() => {});
+  const { dual, store, options } = setupDual(dir);
+  const discard = vi.spyOn(dual, 'discard');
   const saved = new Map<string, unknown>();
   const configs = { get: (s: string) => saved.get(s) ?? null, set: (s: string, c: unknown) => { saved.set(s, c); } };
   const manager = new Manager({
@@ -53,8 +65,8 @@ function setup(engineAccount?: (engine: unknown, account?: string) => { id: stri
     config: { engine, model: 'm1', effort: 'high' } } as never);
   const rejected = () => sent.mock.calls.map(([m]) => m).filter(m => m.t === 'send.rejected');
   const errors = () => sent.mock.calls.map(([m]) => m).filter(m => m.t === 'error');
-  const close = async () => { manager['runners'].clear(); await manager.shutdown(); await dual.dispose(); store.close(); };
-  return { manager, engines, stops, saved, store, create, made, discard, client, post, rejected, errors, close };
+  const close = async () => { manager['runners'].clear(); await manager.shutdown(); await dual.dispose(); };
+  return { manager, dir, dual, options, engines, stops, saved, store, create, made, discard, client, post, rejected, errors, close };
 }
 
 describe('新会话首条消息打开失败', () => {
@@ -113,8 +125,11 @@ describe('新会话首条消息打开失败', () => {
     try {
       f.post(1, true, 'codex', 'codex-a');
       f.made[0]!.context.onNativeId!('thread-1');
+      f.store.save({ ...draftRecord(f.dir, 'codex-a'), native: { kind: 'thread', id: 'thread-1' } });
       f.made[0]!.context.onSendFailed(msgId(1), failure);
       expect(f.engines.get(id)).toEqual({ engine: 'codex', accountId: 'codex-a' });
+      await Promise.resolve(); // 等本次草稿作废的清理回调
+      expect(f.store.get(id)).toBeUndefined();
       const errBefore = f.errors().length;
       // 显式传新引擎不存在的账号（例如旧引擎账号）：拒绝，不静默改绑
       f.post(2, true, 'agy', 'codex-a');
@@ -127,6 +142,8 @@ describe('新会话首条消息打开失败', () => {
       expect(f.made).toHaveLength(2);
       expect(f.made[1]!.context.engine).toBe('agy');
       expect(f.made[1]!.context.accountId).toBe('agy-default');
+      expect(f.made[1]!.context.init.sessionId).toBe(id);
+      expect(f.made[1]!.context.nativeId).toBeUndefined();
       expect(f.engines.get(id)).toEqual({ engine: 'agy', accountId: 'agy-default' });
     } finally { await f.close(); }
   });
@@ -156,6 +173,72 @@ describe('新会话首条消息打开失败', () => {
       expect(f.errors().at(-1)?.message).toContain('不能更换已有会话引擎');
       expect(f.made).toHaveLength(1);
     } finally { await f.close(); }
+  });
+
+  it.each(['回合已结束', '回合查询失败'] as const)('%s：未收到发送回执也不退回草稿', async state => {
+    const f = setup();
+    try {
+      f.post(1, true);
+      const { context, runner } = f.made[0]!;
+      context.onNativeId!('thread-1');
+      f.store.save(draftRecord(f.dir));
+      if (state === '回合已结束') {
+        f.store.start(id, oldTurn);
+        f.store.end(id, oldTurn, { outcome: 'ok' }, 2);
+      } else {
+        vi.spyOn(f.store, 'hasAnyTurn').mockImplementation(() => { throw new Error('query failed'); });
+      }
+      context.onSendFailed(msgId(1), failure);
+      expect(f.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1) }]);
+      expect(f.engines.get(id)).toEqual({ engine: 'codex', accountId: 'dev', nativeId: 'thread-1' });
+      expect(f.manager['profiles'].isBound(id)).toBe(true);
+      expect(runner.shutdown).not.toHaveBeenCalled();
+      expect(f.discard).not.toHaveBeenCalled();
+    } finally { await f.close(); }
+  });
+
+  it.each(['当前实例', '退出中的旧实例'] as const)('%s关闭期间落库的回合会保留并阻止改绑', async kind => {
+    const f = setup();
+    let finish!: () => void;
+    const closed = new Promise<void>(done => { finish = done; });
+    const closeOwner = () => { f.dual['owners'].delete(id); f.dual['retiring'].delete(id); finish(); };
+    const target = { engine: 'agy', model: 'm1', effort: 'high' } as const;
+    try {
+      f.post(1, true);
+      const { context, runner } = f.made[0]!;
+      f.store.save(draftRecord(f.dir));
+      const owner = { ...runner, whenClosed: () => closed } as never;
+      if (kind === '当前实例') f.dual['owners'].set(id, owner);
+      else f.dual['retiring'].set(id, new Set([owner]));
+      context.onSendFailed(msgId(1), failure);
+      expect(f.manager['revertedDrafts'].has(id)).toBe(true);
+      expect(() => f.manager.validateSessionConfig(id, target, true)).toThrow('旧会话尚未退出');
+      await new Promise<void>(done => setImmediate(done));
+      expect(f.store.get(id)).toBeDefined();
+      f.store.start(id, oldTurn);
+      f.store.end(id, oldTurn, { outcome: 'ok' }, 2);
+      closeOwner();
+      await new Promise<void>(done => setImmediate(done));
+      expect(f.dual['unused'].has(id)).toBe(false);
+      expect(f.store.hasTurn(id, oldTurn.turnId)).toBe(true);
+      expect(() => f.manager.validateSessionConfig(id, target, true)).toThrow('不能更换已有会话引擎');
+      expect(f.engines.get(id)).toEqual({ engine: 'codex', accountId: 'dev' });
+    } finally { closeOwner(); await f.close(); }
+  });
+
+  it('引擎服务尚未打开时也检查已落库的回合，不初始化引擎服务', async () => {
+    const f = setup();
+    const runtime = f.dual['runtime'];
+    try {
+      f.store.save({ ...draftRecord(f.dir), account: { machine: 'local', type: 'claude', accountId: 'dev' } });
+      f.store.start(id, oldTurn);
+      f.store.end(id, oldTurn, { outcome: 'ok' }, 2);
+      f.dual['runtime'] = undefined;
+      expect(() => f.manager.validateSessionConfig(id, { engine: 'codex', model: 'm1', effort: 'high' }, true))
+        .toThrow('不能更换已有会话引擎');
+      expect(f.engines.has(id)).toBe(false);
+      expect(f.options).not.toHaveBeenCalled();
+    } finally { f.dual['runtime'] = runtime; await f.close(); }
   });
 
   it('连发两条：全部失败才退回草稿', async () => {
@@ -208,17 +291,26 @@ describe('新会话首条消息打开失败', () => {
   });
 });
 
-it.each([['没有回合', false, false], ['已有回合', true, true]] as const)('草稿作废后的运行时记录：%s', async (_, turn, kept) => {
+it.each(['空草稿', '只有待发消息', '回合进行中', '回合已结束'] as const)('丢弃后真实 Store 的运行时记录：%s', async state => {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
-  const dual = new DualApplication(vi.fn(() => { throw new Error('unexpected'); }), undefined, join(dir, 'saved.sqlite'));
-  let row: object | undefined = { sessionId: id };
-  const forget = vi.fn();
-  dual['runtime'] = { store: { get: () => row, firstTurn: () => turn ? { turnId: 't' } : undefined, remove: () => { row = undefined; } },
-    registry: { peekLocal: () => ({}), forget }, dispose: async () => {} } as never;
-  vi.spyOn(dual, 'queue', 'get').mockReturnValue({ outstanding: () => false } as never);
-  dual.discard(id);
-  await new Promise(done => setTimeout(done, 0));
-  expect(!!row).toBe(kept);
-  expect(forget).toHaveBeenCalledTimes(kept ? 0 : 1);
-  await dual.dispose();
+  const { dual, store, forget } = setupDual(dir);
+  const turn = state === '回合进行中' || state === '回合已结束';
+  const kept = state !== '空草稿';
+  try {
+    store.save(draftRecord(dir));
+    if (state === '只有待发消息') {
+      store.enqueue(id, { messageId: msgId(1), mode: 'queue', at: 1, content: [{ type: 'text', text: '待发' }] });
+    }
+    if (turn) store.start(id, oldTurn);
+    if (state === '回合已结束') {
+      store.end(id, oldTurn, { outcome: 'ok' }, 2);
+      expect(store.firstTurn(id)).toBe(false);
+    }
+    expect(store.hasTurn(id, oldTurn.turnId)).toBe(turn);
+    dual.discard(id);
+    await Promise.resolve();
+    expect(!!store.get(id)).toBe(kept);
+    expect(store.hasTurn(id, oldTurn.turnId)).toBe(turn);
+    expect(forget).toHaveBeenCalledTimes(kept ? 0 : 1);
+  } finally { await dual.dispose(); }
 });
