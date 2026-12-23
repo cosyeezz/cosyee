@@ -12,8 +12,10 @@ import {
   agyUnknownComponentError, blocks, catalog, cleanupAgyLog, fallbackRace, initialize, levels, load, quota,
   responseError, spawnAgy, split, watchAgyFallback,
 } from './protocol.js';
-import { permit, prepare, register } from './hooks.js';
-import { AgyUsageAdapter } from './usage.js';
+import { shorten } from '../../shared/toolOutput.js';
+import { AgyTasks, taskDir } from './background.js';
+import { permit, prepare, register, shapeInput } from './hooks.js';
+import { AgyUsageAdapter, turnUsageOf } from './usage.js';
 
 export interface AgyOptions {
   cli?: Cli;
@@ -59,6 +61,10 @@ class AgySession extends Session {
   private hostCompact?: { focus?: string; rotating?: boolean };
   private watcher?: () => void;
   private lastUsageUsed: number | null = null;
+  /** 占用突然减半，但可能只是摘要请求自身的小用量，等下一次请求再定 */
+  private drop?: { before: number; used: number; size: number | null };
+  private tasks?: AgyTasks;
+  private autoMode = 'auto';
 
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private opts: AgyOptions, private cleanup: () => void,
     private onNative?: (oldId: string | undefined, newId: string | undefined) => void) {
@@ -73,19 +79,37 @@ class AgySession extends Session {
           return this.reminders().then(queue => ({
             injectSteps: queue.map(systemMessage => ({ systemMessage: { systemMessage } })),
           }));
-        case 'PreToolUse': return this.allow(name, args) ? { decision: 'allow' } : { decision: 'deny', reason: 'Tool disabled by host policy.' };
+        case 'PreToolUse':
+          this.tasks?.step(p.toolCall?.id, p.stepIdx);
+          return this.allow(name, args) ? { decision: 'allow' } : { decision: 'deny', reason: 'Tool disabled by host policy.' };
         case 'PostToolUse': {
+          let remind = false;
           if (/^(read_file|view_file|grep_search|find_by_name|search_web|list_dir)$/.test(name)) this.searches++;
           else if (/write|edit|replace|delegate/.test(name)) this.searches = 0;
           const result = p.toolResult ?? p.toolResponse ?? p.result;
           if (this.searches >= 3 && result != null) {
             this.searches = 0;
-            return { overwriteResult: (typeof result === 'string' ? result : JSON.stringify(result)) + '\n请检查已有搜索结果是否足够，避免重复检索。' };
+            remind = true;
           }
+          return this.shape(name, args, result, p.error, p.toolCall?.id).then(short => {
+            if (!remind) return short === null ? {} : { overwriteResult: short };
+            return { overwriteResult: (short ?? (typeof result === 'string' ? result : JSON.stringify(result))) +
+              '\n请检查已有搜索结果是否足够，避免重复检索。' };
+          });
         }
       }
       return {};
     };
+  }
+
+  private async shape(name: string, args: Json, result: unknown, error: unknown, toolUseId?: string) {
+    if (!this.turn || this.cancelled || !this.bridge.permits('tool_result_search')) return null;
+    const input = shapeInput(name, args, result, error);
+    if (!input) return null;
+    const { head, ...rest } = input;
+    const short = await shorten(this.ctx.host, { ...rest, sessionId: this.spec.sessionId, turnId: this.turn.turnId,
+      ...(toolUseId && { toolUseId }) });
+    return short === null ? null : head + short;
   }
 
   private allow(name: string, args: Json) {
@@ -96,6 +120,7 @@ class AgySession extends Session {
     if (!id || (this.spec.native && id !== this.spec.native.id)) throw fault('SESSION_NOT_FOUND', '原生会话标识不匹配');
     const old = this.native?.id;
     this.lastUsageUsed = null;
+    this.drop = undefined;
     this.native = this.nativeRef(id, this.pendingSummary);
     this.onNative?.(old, id);
     this.emit({ kind: 'native', data: this.native });
@@ -159,6 +184,9 @@ class AgySession extends Session {
     this.model ||= this.current;
     this.raw = (info.models?.availableModels ?? []).map((m: Json) => m.modelId).filter(Boolean);
     if (this.current && !this.raw.includes(this.current)) this.raw.push(this.current);
+    // auto 按账号开放，没有列出时设置会被拒绝；default 下的授权请求同样由宿主策略应答。
+    const modes: Json[] | undefined = info.modes?.availableModes;
+    this.autoMode = !modes?.length || modes.some(m => m.id === 'auto') ? 'auto' : 'default';
   }
 
   private async connect(native = this.spec.native) {
@@ -179,6 +207,7 @@ class AgySession extends Session {
       if (!id) throw fault('ENGINE_UNAVAILABLE', 'Agy 会话未返回会话标识');
       this.bind(id);
       this.unregister = await register(this.spec.account.home, id, this.bridge.hookUrl, this.spec.sessionId);
+      await this.track(id);
       rpc.listeners.set(id, this);
       this.watcher = guard.cleanup;
       this.live = rpc;
@@ -193,6 +222,12 @@ class AgySession extends Session {
       await cleanupAgyLog(rpc);
       throw guard.error ?? e;
     }
+  }
+
+  private async track(id: string) {
+    this.tasks?.close();
+    this.tasks = new AgyTasks(taskDir(this.spec.account.home, id), id, tasks => this.emit({ kind: 'background', data: { tasks } }));
+    await this.tasks.open();
   }
 
   private async migrateLegacy() {
@@ -241,7 +276,10 @@ class AgySession extends Session {
   private recycle() {
     if (this.spec.kind !== 'delegate' || this.closing) return;
     clearTimeout(this.idle);
-    this.idle = setTimeout(() => { if (!this.turn) void this.close(); }, this.opts.idleMs ?? 300000);
+    this.idle = setTimeout(async () => {
+      if (await this.tasks?.running()) return this.recycle();
+      if (!this.turn) void this.close();
+    }, this.opts.idleMs ?? 300000);
     this.idle.unref();
   }
 
@@ -251,7 +289,7 @@ class AgySession extends Session {
   }
 
   override async plan(on: boolean) {
-    await this.call('set_mode', { modeId: on ? 'plan' : 'auto' });
+    await this.call('set_mode', { modeId: on ? 'plan' : this.autoMode });
     await super.plan(on);
   }
 
@@ -324,6 +362,8 @@ class AgySession extends Session {
   async compact({ focus, operationId }: DriverCompactOptions) {
     this.checkIdle();
     if (!this.native) throw fault('SESSION_NOT_FOUND', '尚无可压缩的 Agy 会话');
+    if (await this.tasks?.running()) throw fault('CONFLICT', '压缩会重启 Agy，请先结束正在运行的后台命令');
+    this.checkIdle();
     const text = summaryPrompt(focus, undefined, this.pendingSummary);
     // 共用基类在 begin/finish（包括超时、退出）里发手动事件。只在本次摘要轮绑定，自动用量观测原样透传。
     if (operationId !== undefined) {
@@ -490,6 +530,8 @@ class AgySession extends Session {
   }
 
   private end() {
+    this.confirmDrop();
+    if (this.cancelled) this.tasks?.stopAll();
     if (this.hostCompact) {
       const hc = this.hostCompact;
       if (hc.rotating) return;
@@ -571,6 +613,7 @@ class AgySession extends Session {
       this.pendingSummary = summary;
       this.bind(newId);
       this.unregister = await register(this.spec.account.home, newId, this.bridge.hookUrl, this.spec.sessionId);
+      await this.track(newId);
       rpc.listeners.set(newId, this);
       this.watcher = guard.cleanup;
       this.live = rpc;
@@ -595,11 +638,14 @@ class AgySession extends Session {
     const turnId = target?.turnId ?? this.turn?.turnId;
     const scope = target?.scope ?? (this.compacting ? 'compaction' : 'main');
     for (const p of meter.push(raw)) {
-      const total = raw.type === 'prompt_response' ? raw.usage : undefined;
+      // 工具归属不进用量事件，精确点不用因此重发。
+      if (raw.sessionUpdate === 'tool_call' && !p.estimated) continue;
+      const total = raw.type === 'prompt_response' ? raw.usage : turnUsageOf(raw);
       this.usage({ requestId: p.id, ...(turnId ? { turnId } : {}),
         input: total && total.inputTokens == null ? null : p.input, output: total?.outputTokens != null ? p.output ?? null : null,
         cacheRead: total && total.cachedReadTokens == null ? null : p.read, cacheWrite: total?.cachedWriteTokens != null ? p.create : null,
-        reasoning: total?.thoughtTokens != null ? meter.reasoningOf(p.id) : null, estimated: p.estimated }, scope);
+        reasoning: total?.thoughtTokens != null ? meter.reasoningOf(p.id) : null, estimated: p.estimated,
+        ...(!p.estimated && { final: true }) }, scope);
     }
   }
 
@@ -616,7 +662,7 @@ class AgySession extends Session {
         const state = this.usageStates.get(this.lastUsageId);
         if (state) {
           this.points(u, state);
-          this.contextUpdate(u.used || this.contextValue?.usedTokens || null, u.size || state.meter.window());
+          if (!this.drop) this.contextUpdate(u.used || this.contextValue?.usedTokens || null, u.size || state.meter.window());
         }
       }
       return;
@@ -638,7 +684,7 @@ class AgySession extends Session {
         this.sideEffect = true;
         if (text) this.frame({ type: 'thinkingDelta', text });
         break;
-      case 'usage_update': this.contextUpdate(u.used || this.contextValue?.usedTokens || null, u.size || this.meter.window()); break;
+      case 'usage_update': if (!this.drop) this.contextUpdate(u.used || this.contextValue?.usedTokens || null, u.size || this.meter.window()); break;
       case 'tool_call':
       case 'tool_call_update': {
         const id = u.toolCallId;
@@ -648,12 +694,16 @@ class AgySession extends Session {
         if (typeof input === 'string') {
           try { input = JSON.parse(input); } catch { input = { value: input }; }
         }
+        const command = (u.name ?? '') === 'run_command';
+        if (command) this.tasks?.started(id, input);
         if (!this.activeTools.has(id)) this.frame({ type: 'toolStart', id, name: u.name || u.title || u.kind || 'tool', input });
         if (['completed', 'failed', 'cancelled'].includes(u.status)) {
           this.completed.add(id);
           const content: Json[] = Array.isArray(u.content) ? u.content : [];
           const parts = content.map(c => c.content?.text ?? c.text).filter(Boolean);
           const raw = parts?.join('\n') || (u.rawOutput?.output ?? u.rawOutput ?? '');
+          void this.tasks?.ended(id, this.cancelled || /^Command was terminated by signal or canceled\./.test(raw) || u.status === 'cancelled'
+            ? 'stopped' : u.status === 'completed' && !u.rawOutput?.exit_code ? 'done' : 'failed');
           this.frame({ type: 'toolEnd', id, isError: u.status !== 'completed',
             output: typeof raw === 'string' ? raw : JSON.stringify(raw),
             diff: content.filter(c => c.type === 'diff' && typeof c.newText === 'string')
@@ -675,17 +725,40 @@ class AgySession extends Session {
     }
   }
 
-  /** agy 自带自动压缩没有独立通知；同一原生会话内 used 回落到上次一半及以下即视为压缩完成。 */
+  /**
+   * agy 自带自动压缩没有独立通知；同一原生会话内 used 回落到上次一半及以下即视为压缩完成。
+   * 新版会为摘要请求单独报一帧用量，可能也很小：带累计用量的帧先记下，由下一次请求的占用确认，
+   * 占用恢复就说明那只是一次小请求，不报压缩。
+   */
   private observeUsage(u: Json) {
     const used = u.used;
     if (typeof used !== 'number' || !Number.isFinite(used) || used <= 0) return;
+    const size = u.size || this.drop?.size || null;
+    if (this.drop) {
+      const { before } = this.drop;
+      this.drop = undefined;
+      this.lastUsageUsed = used;
+      if (used * 2 <= before) this.compacted(before, used);
+      return;
+    }
     const previous = this.lastUsageUsed;
     this.lastUsageUsed = used;
-    if (previous !== null && used * 2 <= previous) {
-      this.emit({ kind: 'compaction', data: {
-        phase: 'done', trigger: 'auto', beforeTokens: previous, afterTokens: used,
-      } });
-    }
+    if (previous === null || used * 2 > previous) return;
+    if (turnUsageOf(u)) this.drop = { before: previous, used, size };
+    else this.compacted(previous, used);
+  }
+
+  private compacted(beforeTokens: number, afterTokens: number) {
+    this.emit({ kind: 'compaction', data: { phase: 'done', trigger: 'auto', beforeTokens, afterTokens } });
+  }
+
+  /** 回合结束时没有等到下一次请求：最后一次就是压缩后的请求 */
+  private confirmDrop() {
+    if (!this.drop) return;
+    const { before, used, size } = this.drop;
+    this.drop = undefined;
+    this.compacted(before, used);
+    this.contextUpdate(used, size ?? this.contextValue?.windowTokens ?? null);
   }
 
   /** ACP 没有后台回合结束通知：空闲时收到实质输出，按无用户帧的引擎自发回合收尾。 */
@@ -714,6 +787,7 @@ class AgySession extends Session {
     clearTimeout(this.retry);
     clearTimeout(this.idle);
     clearTimeout(this.spontaneousIdle);
+    this.tasks?.close();
     this.watcher?.();
     this.watcher = undefined;
     this.live = undefined;

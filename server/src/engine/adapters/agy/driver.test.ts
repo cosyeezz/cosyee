@@ -514,3 +514,157 @@ it('观测 agy 自带自动压缩：同一原生会话 used 回落一半以上�
   });
   await s.close();
 });
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const play = (id: string, steps: unknown[]) => ({ turnId: id, messages: [message('play ' + JSON.stringify(steps))] });
+const recall = { name: 'tool_result_search', category: 'read', inputSchema: { type: 'object' }, description: 'search' };
+const withRecall = (f: Fixture) => ({ resources: { ...f.spec.resources, cosyeeTools: [recall] } });
+const post = (id: string, name: string, result: unknown, extra: object = {}) => ({ hook: { hookEventName: 'PostToolUse',
+  toolCall: { id, name, args: {} }, result, ...extra } });
+const replies = async (f: Fixture) => (await f.wire()).filter(l => 'hookReply' in l).map(l => l.hookReply);
+const cumulative = (used: number, inputTokens: number, outputTokens: number) => ({ update: 'usage_update', used, size: 1000,
+  _meta: { antigravity: { turnUsage: { inputTokens, outputTokens, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 } } } });
+
+it('大结果换成截短版：保留退出码说明，搜索提醒接在后面，宿主出错用原结果', async () => {
+  const f = await fixture('agy');
+  const seen: unknown[] = [];
+  let broken = false;
+  f.ctx.host.toolResult = async (output) => {
+    if (broken) throw Error('store failed');
+    seen.push({ ...output, content: undefined });
+    return { content: [{ type: 'text', text: 'SHORT' }] };
+  };
+  const s = await f.start(withRecall(f));
+  const big = 'x'.repeat(5000);
+  await s.prompt(play('one', [
+    post('c', 'run_command', 'Command exited with code 3.\n\nCommand output:\n' + big),
+    post('r1', 'read_file', big), post('r2', 'read_file', 'small'), post('r3', 'read_file', big), post('r4', 'read_file', big, { error: 'bad' }),
+  ]));
+  await f.wait('turn.end');
+  expect(await replies(f)).toEqual([
+    { overwriteResult: 'Command exited with code 3.\n\nCommand output:\nSHORT' },
+    { overwriteResult: 'SHORT' }, {},
+    { overwriteResult: 'SHORT\n请检查已有搜索结果是否足够，避免重复检索。' }, {},
+  ]);
+  expect(seen[0]).toMatchObject({ sessionId: 'session', turnId: 'one', toolUseId: 'c', toolName: 'run_command', exitCode: 3, isError: true });
+  broken = true;
+  await s.prompt(play('two', [post('w', 'write_file', 'ok'), post('r', 'read_file', big)]));
+  await f.wait('turn.end', 2);
+  expect((await replies(f)).slice(5)).toEqual([{}, {}]);
+  await s.close();
+});
+
+it('会话没有回查工具时不截短', async () => {
+  const f = await fixture('agy');
+  let calls = 0;
+  f.ctx.host.toolResult = async () => { calls++; return { content: [{ type: 'text', text: 'SHORT' }] }; };
+  const s = await f.start();
+  await s.prompt(play('one', [post('r', 'read_file', 'x'.repeat(5000))]));
+  await f.wait('turn.end');
+  expect(await replies(f)).toEqual([{}]);
+  expect(calls).toBe(0);
+  await s.close();
+});
+
+it('后台命令列出并随完成帧结束；取消整轮报停止，关闭后不留任务', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const call = (id: string, stepIdx: number) => [
+    { hook: { hookEventName: 'PreToolUse', stepIdx, toolCall: { id, name: 'run_command', args: {} } } },
+    { update: 'tool_call', toolCallId: id, name: 'run_command', status: 'in_progress', rawInput: { CommandLine: 'run ' + id, toolSummary: '用途' } },
+    { log: stepIdx },
+  ];
+  await s.prompt(play('one', [...call('a', 2), { wait: 700 },
+    { update: 'tool_call_update', toolCallId: 'a', status: 'completed', rawOutput: { output: 'done', exit_code: 1 } }]));
+  await f.wait('turn.end');
+  expect((await f.wait('background')).tasks).toMatchObject([{ taskId: s.native!.id + '/task-2', toolUseId: 'a', command: 'run a',
+    description: '用途', state: 'running', outputPath: path.join(f.spec.account.home, 'brain', s.native!.id, '.system_generated', 'tasks', 'task-2.log') }]);
+  expect((await f.wait('background', 2)).tasks).toMatchObject([{ toolUseId: 'a', state: 'failed' }]);
+
+  await s.prompt(play('two', [...call('b', 5), { hold: true }]));
+  expect((await f.wait('background', 3)).tasks).toMatchObject([{ toolUseId: 'b', state: 'running' }]);
+  await s.interrupt();
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'interrupted' });
+  expect((await f.wait('background', 4)).tasks).toMatchObject([{ toolUseId: 'b', state: 'stopped' }]);
+
+  await s.prompt(play('three', [...call('c', 8), { hold: true }]));
+  await f.wait('background', 5);
+  await s.close();
+  expect(f.events.filter(e => e.kind === 'background').at(-1)!.data.tasks.filter(t => t.state === 'running')).toEqual([]);
+});
+
+it('有后台命令时拒绝手动压缩、委派会话不空闲回收；命令结束后恢复', async () => {
+  const options = { idleMs: 300, autoCompactThreshold: undefined };
+  const f = await fixture('agy', {}, options);
+  const s = await f.start({ kind: 'delegate' });
+  await s.prompt(play('one', [
+    { hook: { hookEventName: 'PreToolUse', stepIdx: 2, toolCall: { id: 'a', name: 'run_command', args: {} } } },
+    { update: 'tool_call', toolCallId: 'a', name: 'run_command', status: 'in_progress', rawInput: { CommandLine: 'run a' } },
+    { log: 2 }, { error: 'boom' }]));
+  // 命令没结束时正常回合不会收尾，只有回合出错才会留下还在跑的后台命令
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'error' });
+  const id = s.native!.id;
+  await expect(s.compact!({})).rejects.toMatchObject({ code: 'CONFLICT' });
+  expect((await f.wait('background')).tasks).toMatchObject([{ toolUseId: 'a', state: 'running' }]);
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  expect(f.events.filter(e => e.kind === 'exit')).toEqual([]);
+  expect(s.native!.id).toBe(id);
+
+  await s.prompt(play('two', [{ update: 'tool_call_update', toolCallId: 'a', status: 'completed', rawOutput: { output: 'done', exit_code: 0 } }]));
+  await f.wait('turn.end', 2);
+  expect((await f.wait('background', 2)).tasks).toMatchObject([{ toolUseId: 'a', state: 'done' }]);
+  await s.compact!({});
+  expect(await f.wait('turn.end', 3)).toMatchObject({ outcome: 'ok', compacted: true });
+  expect(s.native!.id).not.toBe(id);
+  await f.wait('exit');
+});
+
+it('带累计用量的帧给出逐次精确终值，旧帧的估算点不标终值', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  await s.prompt(play('one', [cumulative(105, 100, 5), { update: 'tool_call', toolCallId: 't', name: 'read_file', status: 'completed' },
+    cumulative(160, 250, 15), { usage: { inputTokens: 250, outputTokens: 15, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 } }]));
+  await f.wait('turn.end');
+  const usage = () => f.events.filter(e => e.kind === 'usage').map(e => e.data);
+  expect(usage().map(u => [u.turnId, u.input, u.output, u.estimated, u.final])).toEqual([['one', 100, 5, undefined, true], ['one', 150, 10, undefined, true]]);
+  expect(new Set(usage().map(u => u.requestId)).size).toBe(2);
+  await s.prompt(play('two', [{ update: 'usage_update', used: 70, size: 1000 }]));
+  await f.wait('turn.end', 2);
+  expect(usage().at(-1)).toMatchObject({ turnId: 'two', estimated: true });
+  expect(usage().at(-1)).not.toHaveProperty('final');
+  await s.close();
+});
+
+it('占用突然减半先等下一次请求：恢复则不报压缩，保持或回合结束才报', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const done = () => f.events.filter(e => e.kind === 'compaction').map(e => [e.data.beforeTokens, e.data.phase === 'done' ? e.data.afterTokens : null]);
+  const context = () => f.events.filter(e => e.kind === 'context').at(-1)!.data;
+  await s.prompt(play('one', [cumulative(800, 795, 5), cumulative(50, 840, 10), cumulative(820, 1655, 15)]));
+  await f.wait('turn.end');
+  expect(done()).toEqual([]);
+  expect(context()).toMatchObject({ usedTokens: 820 });
+  await s.prompt(play('two', [cumulative(50, 45, 5), cumulative(200, 240, 10), cumulative(210, 445, 15)]));
+  await f.wait('turn.end', 2);
+  expect(done()).toEqual([[820, 200]]);
+  await s.prompt(play('three', [cumulative(90, 85, 5)]));
+  await f.wait('turn.end', 3);
+  expect(done()).toEqual([[820, 200], [210, 90]]);
+  expect(context()).toMatchObject({ usedTokens: 90, windowTokens: 1000 });
+  await s.close();
+});
+
+it('命令行没有开放 auto 模式时改用 default', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const inner = s as unknown as { applyInfo(info: unknown): void; plan(on: boolean): Promise<void> };
+  const mode = async () => (await f.wire()).filter(l => l.method === 'session/set_mode').at(-1)!.params.modeId;
+  expect(await mode()).toBe('auto');
+  inner.applyInfo({ modes: { availableModes: [{ id: 'default' }, { id: 'plan' }] } });
+  await inner.plan(false);
+  expect(await mode()).toBe('default');
+  inner.applyInfo({ modes: { availableModes: [{ id: 'default' }, { id: 'auto' }] } });
+  await inner.plan(false);
+  expect(await mode()).toBe('auto');
+  await s.close();
+});

@@ -68,9 +68,6 @@ console.log(JSON.stringify(await run().catch(() => fail())));
 }
 
 
-const search = 'view_file|read_file|list_dir|grep_search|find_by_name|search_web|run_command';
-const writes = 'replace_file_content|multi_replace_file_content|edit_file|write_file|write_to_file';
-
 async function previous(file: string) {
   try {
     const st = await lstat(file);
@@ -104,7 +101,7 @@ export async function prepare(home: string) {
   delete data.cosyeeMain;
   data['cosyee-delegate-tools'] = { enabled: true, PreToolUse: [{ matcher: '*', hooks: entry('cosyee-tool-guard') }] };
   data.cosyeeMain = { enabled: true, PreInvocation: hooks, PreToolUse: [{ matcher: '.*', hooks }],
-    PostToolUse: [{ matcher: '^(' + search + '|' + writes + '|.*delegate.*)$', hooks }] };
+    PostToolUse: [{ matcher: '.*', hooks }] };
   await install(path.join(dir, 'cosyee-tool-guard.mjs'), hookScript(true));
   await install(path.join(dir, 'cosyee-main.mjs'), hookScript(false));
   await install(file, JSON.stringify(data, null, 2) + '\n');
@@ -121,6 +118,27 @@ export async function register(home: string, id: string, url: string, sessionId:
   return async () => {
     if (await previous(file) === text) await unlink(file);
   };
+}
+
+/** 命令结果开头的退出码说明，截短时原样保留 */
+const COMMAND_HEAD = /^(?:Duration: [^\n]*\n)?Command exited with code (-?\d+)\.\n(?:\nCommand output:\n)?/;
+
+/** 把执行后钩子的内容整理成截短入口要的参数；不该截短的返回 undefined。 */
+export function shapeInput(name: string, args: Json, result: unknown, error: unknown) {
+  // 有错误时模型看到的不只是 result，不替换。
+  if (typeof result !== 'string' || !name || error) return;
+  let toolName = name;
+  if (name === 'call_mcp_tool') {
+    const server = args.ServerName ?? args.serverName ?? args.server_name;
+    const tool = args.ToolName ?? args.toolName ?? args.tool_name;
+    if (!server || !tool) return;
+    toolName = 'mcp__' + server + '__' + tool;
+  }
+  if (bareToolName(toolName) !== toolName) return;
+  const head = name === 'run_command' ? COMMAND_HEAD.exec(result) : null;
+  const saved = name === 'run_command' ? undefined : /^The output was large and was saved to: (\S.*)$/m.exec(result)?.[1];
+  return { head: head?.[0] ?? '', text: result.slice(head?.[0].length ?? 0), toolName,
+    ...(head && { exitCode: Number(head[1]), isError: head[1] !== '0' }), ...(saved && { storedPath: saved.trim() }) };
 }
 
 export const delegateTools = ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web'];
