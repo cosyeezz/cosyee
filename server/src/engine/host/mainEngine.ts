@@ -392,7 +392,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     const requests = state.requests;
     legacy = legacy.filter(p => !requests.some(r => r.requestId === p.id));
     cards?.sync(requests);
-    if (!promptStore) return;
+    if (!promptStore || closing) return;
     const saved = promptStore.read(sessionId);
     promptStore.write(sessionId, { ...saved, prompts: [
       ...saved.prompts.filter(p => legacy.some(l => l.id === p.id)),
