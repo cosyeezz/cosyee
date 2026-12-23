@@ -56,6 +56,7 @@ export class ClaudeSession implements DriverSession {
   private replacing?: ClaudeCli;
   private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
   private rotating?: Promise<void>;
+  private settingsRead = 0;
   private planMode = false;
   private handoffNoted = false;
   private modeRequests = 0;
@@ -98,6 +99,7 @@ export class ClaudeSession implements DriverSession {
       await this.restrictMcp();
       if (this.planMode) await this.plan(true);
       void cli.request('set_max_thinking_tokens', { thinking_display: 'summarized' }).catch(() => {});
+      if (this.spec.kind === 'chat') void this.refreshSettings();
       if (!compact) this.armIdle();
     } catch (error) {
       await cli.stop().catch(() => cli.report('Claude 启动清理失败'));
@@ -250,6 +252,26 @@ export class ClaudeSession implements DriverSession {
     void this.cli.request('interrupt', {}, 5000).catch(() => {});
   }
 
+  private async refreshSettings() {
+    const cli = this.cli, read = ++this.settingsRead;
+    const response = await cli.request('get_settings').catch(() => null);
+    // 就绪时异步查询，不能让旧进程或较早请求覆盖切换后的状态。
+    if (cli !== this.cli || read !== this.settingsRead || this.stopping) return;
+    const a = response?.applied;
+    if (!a) {
+      this.emit({ kind: 'notice', data: { level: 'warn', code: 'ULTRACODE', message: '无法确认超强模式的实际状态' } });
+      return;
+    }
+    const data = {
+      ...(typeof a.model === 'string' && { model: a.model }),
+      ...(typeof a.effort === 'string' && { effort: a.effort }),
+      ...(typeof a.ultracode === 'boolean' && { ultracode: a.ultracode }),
+      ...(typeof a.ultracodeAvailable === 'boolean' && { ultracodeAvailable: a.ultracodeAvailable }),
+    };
+    this.emit({ kind: 'settings', data });
+    return data;
+  }
+
   async configure(patch: DriverPatch) {
     const fields: Partial<Record<ConfigField, ConfigFieldResult>> = {};
     if (patch.resources) {
@@ -268,24 +290,49 @@ export class ClaudeSession implements DriverSession {
       this.spec.systemPrompt = patch.systemPrompt;
       fields.systemPrompt = { effective: 'next-start' };
     }
-    for (const key of ['model', 'effort'] as const) {
-      if (patch[key] === undefined) continue;
+    if (patch.model !== undefined) {
       try {
-        if (key === 'model') {
-          this.checkModel(patch.model);
-          await this.cli.request('set_model', { model: patch.model });
-        } else {
-          this.checkModel(this.spec.model, patch.effort);
-          await this.cli.request('apply_flag_settings', { settings: { effortLevel: patch.effort } });
-        }
-        const applied = (await this.cli.request('get_settings')).applied;
-        const value = applied?.[key] ?? patch[key];
-        if (key === 'model' && value) this.spec.model = value;
-        else if (key === 'effort') this.spec.effort = value;
-        fields[key] = { effective: 'next-turn', actual: value ?? undefined };
-        this.emit({ kind: 'settings', data: { [key]: value } });
+        this.checkModel(patch.model);
+        await this.cli.request('set_model', { model: patch.model });
+        this.spec.model = patch.model;
+        fields.model = { effective: 'next-turn' };
       } catch (error) {
-        fields[key] = { effective: 'next-turn', error: toEngineError(error) };
+        fields.model = { effective: 'next-turn', error: toEngineError(error) };
+      }
+    }
+    const flags: Json = {};
+    if (patch.effort !== undefined) {
+      try {
+        this.checkModel(this.spec.model, patch.effort);
+        flags.effortLevel = patch.effort;
+      } catch (error) {
+        fields.effort = { effective: 'next-turn', error: toEngineError(error) };
+      }
+    }
+    if (patch.ultracode !== undefined) flags.ultracode = patch.ultracode;
+    const hasFlags = Object.keys(flags).length > 0;
+    let rejected = false;
+    if (hasFlags) {
+      try {
+        await this.cli.request('apply_flag_settings', { settings: flags });
+      } catch (error) {
+        rejected = true;
+        const failure = { effective: 'next-turn' as const, error: toEngineError(error) };
+        if (patch.ultracode !== undefined) fields.ultracode = failure;
+        else fields.effort = failure;
+      }
+    }
+    if (hasFlags || fields.model && !fields.model.error) {
+      const actual = await this.refreshSettings();
+      if (fields.model && !fields.model.error) fields.model.actual = this.spec.model = actual?.model ?? this.spec.model;
+      if ('effortLevel' in flags && !fields.effort) {
+        this.spec.effort = actual?.effort ?? (rejected ? this.spec.effort : patch.effort);
+        fields.effort = { effective: 'next-turn', actual: this.spec.effort ?? undefined };
+      }
+      if (patch.ultracode !== undefined && !fields.ultracode) {
+        fields.ultracode = { effective: 'next-turn', ...(actual?.ultracode !== patch.ultracode && {
+          error: fault('CONFLICT', '超强模式未生效').error,
+        }) };
       }
     }
     return fields;

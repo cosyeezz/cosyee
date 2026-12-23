@@ -333,7 +333,7 @@ export interface ConfigureSession {
   title?: string;
 }
 
-export type ConfigField = 'model' | 'effort' | 'account' | 'tools' | 'skills' | 'mcp' | 'systemPrompt' | 'title';
+export type ConfigField = 'model' | 'effort' | 'ultracode' | 'account' | 'tools' | 'skills' | 'mcp' | 'systemPrompt' | 'title';
 
 export interface ConfigFieldResult {
   /** 什么时候对模型生效；next-start 时运行时会在空闲后自动重启进程 */
@@ -464,6 +464,8 @@ export interface EngineContextUsage {
 
 /** 实际生效值 */
 export interface EngineSettings {
+  ultracode?: boolean;
+  ultracodeAvailable?: boolean;
   model?: string;
   effort?: string | null;
   permissionMode?: PermissionMode;

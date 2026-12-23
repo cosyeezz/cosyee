@@ -440,6 +440,7 @@ export interface DriverMessage {
 }
 
 export interface DriverPatch {
+  ultracode?: boolean;
   model?: string;
   effort?: string | null;
   systemPrompt?: string;

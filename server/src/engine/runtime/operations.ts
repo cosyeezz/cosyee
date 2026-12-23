@@ -72,7 +72,10 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
       requested.push('systemPrompt');
     }
   }
+  // 超强模式由宿主保存，冷启动走启动参数；没有回执也不要求重启。
+  if (r.account.type === 'claude' && patch.ultracode !== undefined) changes.ultracode = patch.ultracode;
   const applied = s.live && Object.keys(changes).length ? await s.live.configure(changes) : {};
+  if (applied.ultracode) fields.ultracode = applied.ultracode;
   for (const key of requested) {
     const value = applied[key] ?? { effective: 'next-start' as const };
     fields[key] = value;

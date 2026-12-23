@@ -35,7 +35,6 @@ export interface V2MainOptions {
   accountId: string;
   open(): Promise<EngineSession>;
   release?(): void | Promise<void>;
-  control?(subtype: string, extra: Json, timeoutMs?: number): Promise<Json>;
   nativeId(sessionId: string): string | undefined;
   onDelivery?(messageId: string): void;
   /** 会话已回退（含重启后补完的回退） */
@@ -120,6 +119,13 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   let status: RunStatus = 'idle';
   let config = { ...init.config };
   let applied: SessionConfig | undefined;
+  let ultraWarning: string | undefined;
+  function warnUltra(message: string) {
+    const key = `${config.model}:${!!config.ultracode}`;
+    if (key === ultraWarning) return;
+    ultraWarning = key;
+    change(status, message);
+  }
   let closing = false, exited = false, draining = false, holding = false, dirty = false;
   let started = false, cancelled = 0, pending = 0, compactedAt = 0, liveChangedAt = 0;
   let liveDisabled: string[] = [];
@@ -454,7 +460,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       case 'queue': hooks.onQueue?.(queue()); break;
       case 'settings': case 'phase': case 'status': break;
       case 'background': case 'context': case 'compaction': break;
-      case 'notice': change(status, event.data.message); return;
+      case 'notice':
+        if (event.data.code === 'ULTRACODE') warnUltra(event.data.message);
+        else change(status, event.data.message);
+        return;
       case 'closed':
         evolveMonitor.onEvent(event);
         if (event.data.error && !prior.error && (prior.status !== 'idle' || status !== 'idle' || !!prior.turn || compaction.active)) stop(event.data.error);
@@ -467,8 +476,14 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       default: return;
     }
     if (state.settings !== prior.settings) {
-      const { model, effort, permissionMode } = state.settings;
-      hooks.onSettings({ model, effort: effort ?? undefined });
+      const { model, effort, permissionMode, ultracode, ultracodeAvailable } = state.settings;
+      hooks.onSettings({ model, effort: effort ?? undefined,
+        ...(ultracode !== undefined && { ultracode }), ...(ultracodeAvailable !== undefined && { ultracodeAvailable }) });
+      if (engine === 'claude' && config.ultracode && (event.kind === 'snapshot' || event.kind === 'settings' &&
+          (event.data.ultracode !== undefined || event.data.ultracodeAvailable !== undefined))) {
+        if (ultracodeAvailable === false) warnUltra('当前模型不支持超强模式');
+        else if (ultracode === false) warnUltra('超强模式未生效');
+      }
       const temporary = session instanceof Session && (
         event.kind === 'settings' ? session.isTemporaryModeEvent(event.seq) : session.autoPermission
       );
@@ -627,22 +642,25 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   async function configure(s: EngineSession, patch: ConfigureSession) {
     const result = await s.configure(patch);
-    for (const field of Object.values(result.fields)) if (field.error) throw new EngineFault(field.error);
+    for (const [key, field] of Object.entries(result.fields)) {
+      if (!field.error) continue;
+      if (key === 'ultracode') warnUltra('超强模式设置未确认，请以实际状态为准');
+      else throw new EngineFault(field.error);
+    }
     return result;
   }
   async function apply(s: EngineSession, next: SessionConfig) {
     if (next.permissionMode !== undefined && next.permissionMode !== 'plan' && next.permissionMode !== 'auto') {
       throw fault('INVALID_ARGUMENT', '权限模式无效');
     }
-    if (next.ultracode !== undefined && !!next.ultracode !== !!applied?.ultracode) {
-      if (engine !== 'claude' || !options.control) throw fault('UNSUPPORTED', '当前运行时未提供超强模式回执');
-      await options.control('apply_flag_settings', { settings: { ultracode: next.ultracode } });
-      const settings = await options.control('get_settings', {});
-      if ((settings.applied as Json)?.ultracode !== next.ultracode) throw fault('CONFLICT', '超强模式未生效');
-      hooks.onSettings({ ultracode: next.ultracode });
-    }
     const info = applied ?? await s.info();
     const patch: ConfigureSession = {};
+    // 首轮已由启动参数设置。记录请求值而不是回读值，避免失败后每轮重试。
+    const previous = applied ?? init.config;
+    if (engine === 'claude' && next.ultracode !== undefined && next.ultracode !== !!previous.ultracode) {
+      patch.ultracode = next.ultracode;
+    }
+    if (patch.ultracode !== undefined || next.model !== previous.model) ultraWarning = undefined;
     if (next.model && next.model !== info.model) patch.model = next.model;
     if (next.effort && next.effort !== (info.effort ?? 'default')) patch.effort = next.effort === 'default' ? null : next.effort;
     if (Object.keys(patch).length) await configure(s, patch);
@@ -720,7 +738,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
   }
   const main: V2MainEngine = {
     engine, accountId, sessionId, cwd, pid: undefined,
-    caps: { ...claudeCaps, controlRequests: options.control ? claudeCaps.controlRequests : ['get_context_usage', 'get_settings', 'rename_session'] },
+    caps: { ...claudeCaps, controlRequests: ['get_context_usage', 'get_settings', 'rename_session'] },
     get status() { return status; }, get config() { return config; },
     get phase() {
       const p = state.phase;
@@ -920,9 +938,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     snapshot: () => ({ status, events: turn.slice() }),
     waitingDetail: include => include || main.awaitingBackground ? waiting() : null,
     settleWaiting: () => hooks.onWaiting?.(main.waitingDetail()),
-    request: (subtype, extra = {}, timeoutMs) => run('会话控制', async s => {
+    request: (subtype, extra = {}) => run('会话控制', async s => {
       if (!main.caps.controlRequests.includes(subtype)) throw fault('UNSUPPORTED', '未提供此控制能力');
-      if (subtype === 'get_settings' && options.control) return options.control(subtype, extra, timeoutMs);
       if (subtype === 'get_context_usage') {
         const ctx = await s.context() ?? state.context;
         if (engine === 'claude') return { ...(ctx?.detail ?? ctx) };
@@ -931,7 +948,6 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       }
       if (subtype === 'get_settings') return { ...state.settings };
       if (subtype === 'rename_session' && typeof extra.title === 'string') { await configure(s, { title: extra.title }); return {}; }
-      if (options.control) return options.control(subtype, extra, timeoutMs);
       throw fault('UNSUPPORTED', '未提供此控制能力');
     }),
     initInfo: () => run('初始化信息', async () => initFrame),
