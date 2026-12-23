@@ -1,7 +1,9 @@
 import { piEnvironment, type PiOwner } from './piLaunch.js';
 import { spawn } from 'node:child_process';
 import { codexAccountEnv } from '../../accounts/codex-env.js';
-import { apiFlagEnv, claudeEnv, killTree, removePrivateSettings, resolveClaude, spawnSpec,
+import { agyNativeCommand } from './windowsCli.js';
+import { isPiStrippedVar } from '../../accounts/pi-env.js';
+import { apiFlagEnv, cleanEnv, claudeEnv, killTree, removePrivateSettings, resolveClaude, spawnSpec,
   watchProxyChild, writePrivateSettings } from '../../claude/bin.js';
 import { taskIdentityEnv, stripInheritedIdentity } from '../../delegate/backend.js';
 import { browserCallerEnv } from '../../browser/caller.js';
@@ -43,8 +45,19 @@ function settings(args: string[], c: LocalDualContext | undefined, dir: string |
   args[i + 1] = JSON.stringify(merged);
 }
 
+/** 保留系统路径等启动环境，账号变量只取驱动这次传入的值。Windows 环境名不区分大小写。 */
+export function acpEnvironment(base: NodeJS.ProcessEnv, overlay: DriverSpawnOptions['env']): NodeJS.ProcessEnv {
+  const env = stripInheritedIdentity(base);
+  const replaced = new Set(Object.keys(overlay ?? {}).map(k => k.toUpperCase()));
+  for (const k of Object.keys(env)) {
+    if (replaced.has(k.toUpperCase()) || isPiStrippedVar(k) || /^(COSYEE|CLAUDE|CODEX|KIRO|CODEBUDDY|AGY|ANTIGRAVITY|DSH|AWS)_/i.test(k)) delete env[k];
+  }
+  for (const [k, value] of Object.entries(overlay ?? {})) if (value !== undefined) env[k] = value;
+  return env;
+}
+
 /** The registry owns the process until Node reports exit, not until a kill request returns. */
-export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDualContext | undefined, piOwner?: PiOwner): DriverContext['spawn'] {
+export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDualContext | undefined, piOwner?: PiOwner, engine?: string): DriverContext['spawn'] {
   return (command, argv, options: Launch = {}) => {
     const launch = options[claudeLaunch];
     const args = [...argv];
@@ -56,7 +69,12 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     if (options.signal?.aborted) throw fault('CANCELLED', '启动已取消');
     assertProxyReady();
     const pi = options.env?.PI_CODING_AGENT_DIR !== undefined || options.env?.COSYEE_PI_PIPE !== undefined;
-    if (pi) {
+    const acp = engine === 'agy' || engine === 'kirocli' || engine === 'dsh' || engine === 'codebuddy';
+    if (acp) {
+      if (launch || pi) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
+      if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);
+      env = acpEnvironment(cleanEnv(), options.env);
+    } else if (pi) {
       if (launch) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
       env = piEnvironment(o.piLaunch, piOwner, command, args, options);
     } else if (launch) {
@@ -143,7 +161,8 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     options.signal?.addEventListener('abort', terminate, { once: true });
     watchProxyChild(child, terminate);
     // Never log the system prompt, settings, or MCP configuration.
-    if (pi) recordChild(pid, 'pi', 'pi rpc');
+    if (acp) recordChild(pid, 'acp', engine, { backend: engine });
+    else if (pi) recordChild(pid, 'pi', 'pi rpc');
     else if (worker) recordChild(pid, 'claude-delegate', 'claude -p');
     else recordChild(pid, launch ? 'claude-main' : 'codex', launch ? 'claude -p' : 'codex app-server');
     if (options.signal?.aborted) terminate();

@@ -1186,6 +1186,10 @@ async function assembleServer(
   const ledgerAccountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => {
     if (type === 'codex') return codexAccounts?.accountFor(id) ? codexAccounts.accountKind(id) : undefined;
     if (type === 'pi') return piAccounts?.accountFor(id) ? piAccounts.accountKind(id) : undefined;
+    if (type === 'agy' || type === 'codebuddy' || type === 'dsh' || type === 'kirocli') {
+      if (!executionTarget(type, id)) return undefined;
+      return type === 'dsh' ? 'api' : type === 'kirocli' ? 'kiro' : 'subscription';
+    }
     if (type !== 'claude' || !accounts || accounts.dirFor(id) === undefined) return undefined;
     return accounts.isKiro(id) ? 'kiro' : accounts.isApi(id) ? 'api' : 'subscription';
   };
@@ -1246,6 +1250,13 @@ async function assembleServer(
     return rows;
   };
   const codexListeners = new Set<() => void>();
+  const adapterListeners = { agy: new Set<() => void>(), codebuddy: new Set<() => void>(),
+    dsh: new Set<() => void>(), kirocli: new Set<() => void>() };
+  const watchAdapter = (type: keyof typeof adapterListeners) => (cb: () => void) => {
+    const listeners = adapterListeners[type];
+    listeners.add(cb);
+    return () => { listeners.delete(cb); };
+  };
   const localPi = placement?.piGuest
     ? piPlacement(placement.routing.machine, () => accountsOpen() ? piAccounts : null, placement.piGuest)
     : undefined;
@@ -1265,6 +1276,22 @@ async function assembleServer(
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     return { accounts, codexAccounts, phase3: opts.phase3, toolResults, onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
+      agy: agyAccounts ? { accounts: agyAccounts, watch: watchAdapter('agy') } : undefined,
+      codebuddy: codebuddyAccounts ? { accounts: codebuddyAccounts, watch: watchAdapter('codebuddy') } : undefined,
+      dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
+      kirocli: kiro ? {
+        listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
+        accountSource: kirocliAccounts, tokens: kiroTokens, service: kiro, watch: watchAdapter('kirocli'),
+        pool: { async resolve(ref) {
+          // 本机实例按账号分组；绑定隔离环境的账号不得改走本机端点。
+          if (ref.machine !== 'local' || ref.type !== 'kirocli' || placement.routing?.bindings.namespaceOf(ref) != null)
+            throw new Error('没有对应位置的 Kiro 实例');
+          const target = kiroTarget(ref.accountId);
+          const api = target && resolveApi(ref.accountId, target.dir);
+          if (!api?.kiro || isLegacyKiro(api.kiro)) throw new Error('Kiro 账号配置不可用');
+          return { namespaceId: null, group: ref.accountId, credentialId: api.kiro.credentialId, baseUrl: api.baseUrl };
+        } },
+      } : undefined,
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
       codexGuest: placement?.codexGuest, database: path.join(sessionHome, 'engine-v2.sqlite') };
   }, () => mainPlugins.directory()) : undefined;
@@ -1744,11 +1771,13 @@ async function assembleServer(
     notifySubagentAccounts();
   };
   notifyCodeBuddyChanged = () => {
+    for (const cb of adapterListeners.codebuddy) cb();
     manager.notifyCodeBuddy();
     notifySubagentAccounts();
     checkin?.onAccountsChanged();
   };
   notifyDshChanged = () => {
+    for (const cb of adapterListeners.dsh) cb();
     manager.notifyDsh();
     notifySubagentAccounts();
   };
@@ -1758,6 +1787,7 @@ async function assembleServer(
     notifySubagentAccounts();
   };
   notifyKirocliChanged = () => {
+    for (const cb of adapterListeners.kirocli) cb();
     manager.notifyKirocli();
     notifySubagentAccounts();
     manager.notifyAccount(false);
@@ -1978,6 +2008,7 @@ async function assembleServer(
     },
     codebuddyBaseUrl: () => `http://127.0.0.1:${actualPort}/codebuddy`,
     onChanged: (e) => {
+      for (const cb of adapterListeners.kirocli) cb();
       notifyProjection?.(['claude']);
       accounts?.invalidateLoginCache(e.reset);
       if (e.reset) resetProviders({ family: 'claude', id: e.reset });
@@ -2089,6 +2120,7 @@ async function assembleServer(
     stopAccount: (id, force) => acpPools.agy.every(pool => pool.stopAccount(id, force)),
     resetAccount: (id) => acpPools.agy.forEach(pool => pool.resetAccount(id)),
     onChanged: () => {
+      for (const cb of adapterListeners.agy) cb();
       notifyProjection?.(['agy']);
       manager.notifyAgy();
       notifySubagentAccounts();

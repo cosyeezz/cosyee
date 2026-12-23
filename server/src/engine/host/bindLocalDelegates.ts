@@ -1,12 +1,12 @@
-import { ENGINE_CONTRACT_VERSION } from '@cosyee/shared';
+import { DELEGATE_BACKEND_IDS, ENGINE_CONTRACT_VERSION, type DelegateBackendId } from '@cosyee/shared';
 import type { DelegateBackend } from '../../delegate/backend.js';
 import type { RuntimeRegistry } from '../runtime/index.js';
 import { GenericDelegateBackend, type DelegateBackendsOptions } from './delegateBackend.js';
 
 // 固定后端实例，探测失败时不回落到另一套会话和账号目录。
 export async function bindLocalDelegates(registry: RuntimeRegistry,
-  table: Record<'codex' | 'pi', DelegateBackend> & { claude?: DelegateBackend }, options: DelegateBackendsOptions = {}) {
-  const types = ['claude', 'codex', 'pi'] as const;
+  table: Record<'codex' | 'pi', DelegateBackend> & Partial<Record<DelegateBackendId, DelegateBackend>>, options: DelegateBackendsOptions = {}) {
+  const types = DELEGATE_BACKEND_IDS.filter(type => type === 'claude' || type === 'codex' || type === 'pi' || Object.hasOwn(table, type));
   const pending = new Map<string, number>();
   const current = new Map<string, GenericDelegateBackend>();
   for (const type of types) {

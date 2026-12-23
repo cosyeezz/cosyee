@@ -3,6 +3,7 @@ import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/pha
 import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type SessionConfig } from '@cosyee/shared';
 import { cleanCompactFocus, precompactChecklist } from '../../claude/compactChecklist.js';
+import { isDelegateBackendId } from '@cosyee/shared';
 import type { RunnerInit } from '../../claude/runner.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
@@ -21,7 +22,7 @@ import { documentText, searchText, searchTool } from '../../capabilities/bridge.
 import type { Operation } from '../../capabilities/activity.js';
 
 export interface AppToolContext {
-  engine: 'claude' | 'codex' | 'pi';
+  engine: 'claude' | 'codex' | 'pi' | 'agy';
   init: RunnerInit & { capabilities?: import('../../capabilities/session.js').CapabilitySession };
   accountId: string;
   nativeId?: string;
@@ -180,7 +181,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   });
   // 只在生成启动资源时固定 SDK 清单。只读目录查询不应覆盖在途会话的许可。
   const staged = new WeakMap<ResourceRequest, ToolDefinition[]>();
-  const delegated = (r: ResourceRequest) => r.kind === 'delegate' && (r.type === 'pi' || r.type === 'codex' || r.type === 'claude');
+  const delegated = (r: ResourceRequest) => r.kind === 'delegate' && isDelegateBackendId(r.type);
   const resolver = createResourceResolver(r => {
     if (delegated(r)) {
       // Engine.open resolves the policy before allocating a session id. No parent tools are available here.

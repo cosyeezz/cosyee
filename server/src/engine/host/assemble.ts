@@ -7,6 +7,14 @@ import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
+import { createAgyHost } from '../adapters/agy/host.js';
+import { createAgyAdapter } from '../adapters/agy/index.js';
+import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
+import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
+import { createDshHost } from '../adapters/dsh/host.js';
+import { createDshAdapter } from '../adapters/dsh/index.js';
+import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
+import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from '../adapters/codex/index.js';
@@ -99,7 +107,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     // 委派会话不登记宿主工具，只有回查可用；归属和启用清单已由运行时核对。
     callTool: (call, options) => o.toolResults && call.name === SEARCH_TOOL && registry.peekLocal(call.sessionId)?.record.kind === 'delegate'
       ? o.toolResults.recall(call, options) : tools.callTool(call, options),
-    toolResult: o.toolResults?.toolResult, api: tools.api, spawn: localSpawn(o, id => owners.get(id)?.context, piOwner),
+    toolResult: o.toolResults?.toolResult, api: tools.api, spawnFor: ref => localSpawn(o, id => owners.get(id)?.context, piOwner, ref.type),
     sandbox: routing?.sandbox, onEvent: o.onEvent,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
@@ -148,6 +156,31 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }), o));
 
   if (o.piAdapter) registry.register(o.piAdapter);
+  // 四家各自定位 CLI，不能经过只区分 Claude 与 Codex 的 localAdapter。
+  const agy = o.agy && createAgyHost({ ...o.agy, machine, placement: () => registry.placement,
+    async takeReminders(accountId, sessionId) {
+      const c = owners.get(sessionId)?.context;
+      return c?.engine === 'agy' && c.accountId === accountId ? c.init.decisions?.takeReminders(accountId, sessionId) ?? [] : [];
+    },
+    legacy: id => legacyDelegate('agy', id),
+  });
+  if (agy) {
+    const delegate = agy.legacy;
+    agy.legacy = async id => {
+      const c = claims.get(id);
+      if (!c) return await delegate?.(id) ?? null;
+      if (c.engine !== 'agy' || !c.nativeId) return null;
+      return { engine: 'agy', accountId: c.accountId, cwd: c.init.cwd, nativeId: c.nativeId, kind: 'chat' };
+    };
+  }
+  const agyAdapter = agy && createAgyAdapter(agy);
+  if (agyAdapter) registry.register(agyAdapter);
+  if (o.codebuddy) registry.register(createCodeBuddyAdapter(createCodeBuddyHost({ ...o.codebuddy, machine,
+    legacy: id => legacyDelegate('codebuddy', id) })));
+  if (o.dsh) registry.register(createDshAdapter(createDshHost({ ...o.dsh, machine,
+    legacy: id => legacyDelegate('dsh', id) })));
+  if (o.kirocli) registry.register(createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
+    legacy: id => legacyDelegate('kirocli', id) }) }));
 
   function serial<T>(id: string, run: () => Promise<T>): Promise<T> {
     if (disposed) return Promise.reject(fault('ENGINE_UNAVAILABLE', '本机引擎已关闭'));
@@ -166,6 +199,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     if (row.account.type === 'claude') return row.native.kind === 'claude' && published(row.native.id, row.cwd) ? row.native.id : undefined;
     if (row.account.type === 'pi' && row.native.kind === 'file' && piPublished(piHomes.get(row.account.accountId), row.native.id)) return row.native.id;
     if (row.account.type === 'codex' && row.native.kind === 'thread') return row.native.id;
+    if (row.account.type === 'agy' && row.native.kind === 'session') return row.native.id;
   }
   function report(owner: Owner) {
     const id = owner.session.record.native?.id;
@@ -185,9 +219,10 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       if (dir === undefined) throw unavailable();
       return dir;
     }
-    if (engine === 'pi') {
-      if (!o.piAdapter) throw unavailable();
-      const { home } = await o.piAdapter.site(id, 'host');
+    if (engine === 'pi' || engine === 'agy') {
+      const adapter = engine === 'pi' ? o.piAdapter : agyAdapter;
+      if (!adapter) throw unavailable();
+      const { home } = await adapter.site(id, 'host');
       if (!home || !path.isAbsolute(home)) throw unavailable();
       return home;
     }
@@ -226,7 +261,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   function checkRecord(c: LocalDualContext, row: RecordData | undefined) {
     const { engine, init, accountId } = c;
-    const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : 'thread';
+    const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : engine === 'agy' ? 'session' : 'thread';
     if (row && (row.sessionId !== init.sessionId || row.kind !== 'chat' || row.ephemeral || row.cwd !== init.cwd ||
       row.account.machine !== machine || row.account.type !== engine || row.account.accountId !== accountId ||
       (c.nativeId !== undefined && (engine === 'pi' ? piName(init.sessionId, c.nativeId) : c.nativeId) !== row.native?.id) ||
@@ -234,7 +269,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   }
   async function check(c: LocalDualContext, row?: RecordData) {
     const { engine, init, accountId } = c;
-    if (engine === 'pi' && !init.account) throw unavailable();
+    if ((engine === 'pi' || engine === 'agy') && !init.account) throw unavailable();
     const dir = await directory(engine, accountId);
     if (init.account && (init.account.id !== accountId || init.account.dir !== dir)) throw conflict();
     checkRecord(c, row);

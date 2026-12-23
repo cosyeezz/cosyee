@@ -1,4 +1,8 @@
 import type { EngineModel } from '@cosyee/shared';
+import type { AgyHostOptions } from '../adapters/agy/host.js';
+import type { CodeBuddyHostOptions } from '../adapters/codebuddy/host.js';
+import type { DshHostOptions } from '../adapters/dsh/host.js';
+import type { KiroHostOptions } from './kiro.js';
 import type { Accounts } from '../../accounts/index.js';
 import type { CodexAccounts } from '../../accounts/codex.js';
 import type { RunnerInit } from '../../claude/runner.js';
@@ -10,7 +14,7 @@ import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools, AppToolOptions } from './appTools.js';
 
 export interface LocalDualContext {
-  engine: 'claude' | 'codex' | 'pi';
+  engine: 'claude' | 'codex' | 'pi' | 'agy';
   init: RunnerInit;
   accountId: string;
   nativeId?: string;
@@ -31,6 +35,10 @@ export interface LocalDualOptions {
   database?: string;
   gate?: AccountGate;
   piAdapter?: EngineAdapter;
+  agy?: Omit<AgyHostOptions, 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
+  codebuddy?: Omit<CodeBuddyHostOptions, 'machine' | 'legacy'>;
+  dsh?: Omit<DshHostOptions, 'machine' | 'legacy'>;
+  kirocli?: Omit<KiroHostOptions, 'legacy'>;
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;
   routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'sandbox'> & { gate: AccountGate };

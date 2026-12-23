@@ -109,6 +109,24 @@ function platform(root: string, place: 'nested' | 'hoisted' | 'bundled', arch = 
 }
 
 describe('Windows 宿主 CLI 入口', () => {
+  it('Kiro 使用官方原生名，Agy 固定垫片只解析同目录原生入口', async () => {
+    const kiro = path.join(prefix, 'kiro-cli.exe');
+    const native = path.join(prefix, 'agy.exe');
+    files.set(kiro, {});
+    files.set(native, {});
+    expect(await prepareWindowsCli('kirocli', { command: kiro, args }, host)).toEqual({ command: kiro, args });
+    for (const ext of ['cmd', 'bat']) {
+      const command = path.join(prefix, 'agy.' + ext);
+      const text = '@echo off\r\n"%~dp0agy.exe" %*';
+      files.set(command, { text });
+      expect(await prepareWindowsCli('agy', { command, args }, host)).toEqual({ command: native, args });
+      for (const bad of ['echo bad', text + ' & bad', text.replace('agy.exe', '../agy.exe')]) {
+        files.set(command, { text: bad });
+        await expect(prepareWindowsCli('agy', { command, args }, host)).rejects.toMatchObject(unsupported);
+      }
+    }
+  });
+
   it('VM 原样使用内置入口，不访问宿主文件', async () => {
     const cli = { command: '/opt/bin/pi', args, version: 'vm' };
     expect(await prepareWindowsCli('pi', cli, { ...host, placement: 'vm' })).toBe(cli);
@@ -286,7 +304,7 @@ describe('Codex 平台入口', () => {
 describe('拒绝不可信或不完整的 Windows CLI', () => {
   it('不猜引擎，不执行未知脚本、系统外壳或 Agy 垫片', async () => {
     for (const [type, name] of [
-      ['agy', 'agy.cmd'], ['agy', 'powershell.exe'], ['pi', 'cmd.exe'], ['pi', 'other.cmd'], ['pi', 'pi'],
+      ['agy', 'powershell.exe'], ['pi', 'cmd.exe'], ['pi', 'other.cmd'], ['pi', 'pi'],
       ['pi', 'cli.js'], ['pi', 'pi.sh'], ['pi', 'codex.exe'], ['dsh', 'dsh.exe'], ['kirocli', 'kirocli.exe'],
       ['unknown', 'unknown.exe'], ['constructor', 'constructor.cmd'], ['claude', 'pi.cmd'],
     ]) {
