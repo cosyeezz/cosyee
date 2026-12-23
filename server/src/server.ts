@@ -2300,6 +2300,7 @@ async function assembleServer(
       legacy: (task, context) => executeAgent(task, context, legacyAgent),
       defaultModel: (backend, account) => backend === 'claude'
         ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
+      generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
     }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),
   });

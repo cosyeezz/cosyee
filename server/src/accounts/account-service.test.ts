@@ -2405,8 +2405,14 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     readModels.mockRestore(); oldDir.mockRestore(); credentials.mockRestore(); getDir.mockRestore();
     expect(claudeEnv(dir).ANTHROPIC_API_KEY === fake).toBe(true);
     expect(execution.oneShot.mock.calls).toHaveLength(2);
-    const mainText = execution.oneShot.mock.calls[0][0] as import('../translate/claudeRunner.js').ClaudeTranslateDeps;
-    expect(execution.oneShot.mock.calls[1][0] === mainText).toBe(true);
+    const oneShotText = execution.oneShot.mock.calls[0][0] as Extract<import('../evolve/triggerEval.js').ClaudeOneShotDeps, { factory: unknown }>;
+    expect(Object.keys(oneShotText).sort()).toEqual(['candidates', 'factory']);
+    expect(execution.oneShot.mock.calls[1][0] === oneShotText).toBe(true);
+    // 工厂创建旧运行器时交出底层依赖，这里只截取依赖，不启动进程
+    execution.claude.mockReturnValueOnce({ run: vi.fn() } as never);
+    oneShotText.factory.create({ backend: 'claude', group: 'claude', model: null }, {});
+    const mainText = execution.claude.mock.calls.at(-1)![0];
+    expect(mainText.candidates === oneShotText.candidates).toBe(true);
     expect(mainText.executionGeneration!(key.id)).toBe(1);
     expect(mainText.executionGeneration!('default')).toBe(db.get(claude)!.generation);
     expect(kiroTarget(key.id)).toBeUndefined();
