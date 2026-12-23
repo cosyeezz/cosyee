@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_MAIL_SETTINGS } from '@cosyee/shared';
 import { simpleParser, type AddressObject } from 'mailparser';
-import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import type { ClaudeOneShotDeps } from '../evolve/triggerEval.js';
 import { formatHlc, type VaultService } from '../vault/index.js';
 import { isDeepStrictEqual } from 'node:util';
 import { copyMailSettings, HttpError, sanitizeMailSettings } from '../workspaces.js';
@@ -91,7 +91,7 @@ export interface MailServiceOptions extends ImapPoolOptions {
   /** 可选外部注入定期整理器 */
   digest?: MailDigest | null;
   /** 模型整理依赖（未显式传 ai 时用于自动构造 MailAi） */
-  aiDeps?: ClaudeTranslateDeps;
+  aiDeps?: ClaudeOneShotDeps;
   aiFactory?: MailAiOptions['factory'];
   aiQuota?: MailAiOptions['quota'];
   aiAccountKind?: MailAiOptions['accountKind'];

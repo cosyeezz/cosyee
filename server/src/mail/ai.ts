@@ -4,10 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EFFORTS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
 import type { CachePoint, DelegateEffort, LedgerAccountKind, LedgerBackend, MailAiRoute } from '@cosyee/shared';
-import { createClaudeOneShot, runWithConcurrency } from '../evolve/triggerEval.js';
+import { createClaudeOneShot, runWithConcurrency, type ClaudeOneShotDeps } from '../evolve/triggerEval.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
 import { assetDir, readSkillAsset } from '../skillAssets.js';
-import type { ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateQuotaHooks, type TranslateRun, type TranslateRunner, type TranslateRunnerFactory } from '../translate/engine.js';
 import { fallbackKind } from '../translate/service.js';
 import { extractLocalCodes, htmlToPlainText } from './localCodes.js';
@@ -264,7 +263,7 @@ function recordMailUsage(
 export interface MailAiOptions {
   cache: MailCache;
   getConfig: () => MailAiConfig;
-  claudeDeps?: ClaudeTranslateDeps;
+  claudeDeps?: ClaudeOneShotDeps;
   factory?: TranslateRunnerFactory;
   quota?: TranslateQuotaHooks;
   accountKind?: (backend: LedgerBackend, accountId: string) => LedgerAccountKind | null | undefined;
@@ -280,7 +279,7 @@ export interface MailAiOptions {
 export class MailAi {
   private readonly cache: MailCache;
   private readonly getConfig: () => MailAiConfig;
-  private readonly claudeDeps: ClaudeTranslateDeps | null;
+  private readonly claudeDeps: ClaudeOneShotDeps | null;
   private readonly factory?: TranslateRunnerFactory;
   private readonly quota?: TranslateQuotaHooks;
   private readonly accountKind?: MailAiOptions['accountKind'];
