@@ -36,10 +36,10 @@
 | B1 | 委派与通知 | S1 委派 T1，D1 执行完后 R1 存库，以摘要通知 S1；S1 再委派 T2 | 按图实现 | delegate/jobs.ts:4869-4900；delegate/store.ts:83-144 | 结果与通知分开持久化，按引用取回。 |
 | B2 | 受理落库 | 压缩请求先落库再处理 | 按图实现 | engine/consumers/compaction.ts:110-145；engine/host/mainEngine.ts:291-353 | 先保存受理状态再推进。 |
 | B3 | 安全点 | 只等主会话的安全点，不等子会话；新消息进信箱暂存 | 按图实现 | engine/consumers/compaction.ts:145-206；engine/runtime/heldQueue.ts:52；engine/host/mainEngine.ts:675-681 | 主会话安全点暂扣输入，不等待子任务完成。 |
-| B4 | 读取状态 | 读会话纪要、接力重点，以及子任务状态（T2 进行中、R1 未读） | 部分实现 | engine/host/mainEngine.ts:237-249；delegate/jobs.ts:1281-1298 | 只列运行中、恢复中，缺已送达未读引用；Claude 相对 main 回归，另三家无新增行为要求。 |
+| B4 | 读取状态 | 读会话纪要、接力重点，以及子任务状态（T2 进行中、R1 未读） | 部分实现 | engine/host/mainEngine.ts:237-251；delegate/jobs.ts:1300-1305 | Claude 在重建上下文时读取本会话已送达未读引用，保留运行中与恢复中清单；未单独在整理前做完整快照，另三家维持原行为。 |
 | B5 | 整理纪要 | 压缩与交接共用整理能力 | 部分实现 | notes/prompts.ts:5；claude/handoff.ts:8 | 整理与交接提示仍分开，未安排统一。 |
 | B6 | 快照落库 | 快照落库之后才执行 CLI 原生压缩 | 部分实现 | engine/consumers/compaction.ts:289-300、343-350 | 压缩前已存最小阶段记录，不是完整快照。 |
 | B7 | CLI 原生压缩 | 调用 CLI 自带的压缩，不另扩展 CLI 自发压缩的分支 | 部分实现 | engine/host/mainEngine.ts:301-305 | Agy 仍用宿主轮换兜底，非全引擎原生压缩。 |
-| B8 | 重读并注入 | 重读最新纪要和未读结果的引用（T2 已完成、R1 仍未读）后注入 | 部分实现 | engine/host/mainEngine.ts:237-249；claude/runner.ts:2326；delegate/store.ts:100-144 | Claude 新路径未回注未读 result_id；摘要漏 ID 会影响取回，不是已证实的存储丢失。待合成联验。 |
+| B8 | 重读并注入 | 重读最新纪要和未读结果的引用（T2 已完成、R1 仍未读）后注入 | 部分实现 | engine/host/mainEngine.ts:237-251；engine/host/mainCompaction.test.ts:96-134；delegate/store.ts:100-144 | Claude 原回归为引用遗漏，不是存储丢失。合成压缩后按未读 result_id 取回通过，不带正文、不重复通知；其他引擎不新增回注。 |
 | B9 | 恢复调度 | 恢复调度，信箱释放暂存的消息 | 按图实现 | engine/host/mainEngine.ts:260-284；engine/consumers/compaction.ts:388-406 | 恢复时释放暂存消息，交接或停止时延后。 |
 | B10 | 子会话不受影响 | D1 在主会话压缩期间继续执行，R2 存库后以引用交给主会话 | 按图实现 | delegate/jobs.ts:1262-1279、4869-4900；engine/consumers/compaction.ts:145-206 | 子任务独立推进并保存结果；压缩后引用可发现性另见 B8。 |
