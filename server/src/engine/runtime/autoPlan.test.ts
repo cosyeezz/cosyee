@@ -10,7 +10,7 @@ const hosts: ReturnType<typeof fixture>[] = [];
 afterEach(async () => { for (const f of hosts.splice(0)) await f.dispose(); });
 
 /** 假驱动的 plan() 按 Claude 适配器的样子发设置事件，并记下每次调用 */
-function host() {
+function host(failAt = 0) {
   const f = fixture(true, { database: database() });
   hosts.push(f);
   const calls: boolean[] = [];
@@ -22,6 +22,7 @@ function host() {
       const live = await start(spec, emit);
       live.plan = async on => {
         calls.push(on);
+        if (calls.length === failAt) throw new Error('mode request rejected');
         emit({ kind: 'settings', data: { permissionMode: on ? 'plan' : 'auto' } });
       };
       return live;
@@ -92,4 +93,22 @@ it('非计划模式会话的无人值守消息不切换', async () => {
   await s.send(msg('run-1', true));
   await until(() => s.state().lastTurn?.messageIds.includes('run-1') === true);
   expect(calls).toEqual([]);
+});
+
+it('临时自动期间用户退出计划模式失败，保留标志并在下条普通消息前恢复计划模式', async () => {
+  const { f, calls } = host(3);
+  const engine = await f.registry.get(f.type);
+  const s = await engine.open({ sessionId: 's', cwd: f.cwd });
+  await s.invoke('plan', 'set', { on: true });
+  f.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: 'ok' }]);
+  await s.send(msg('run-1', true));
+  await until(() => !!s.state().turn);
+  await expect(s.invoke('plan', 'set', { on: false })).rejects.toThrow();
+  f.release('g');
+  await until(() => !!s.state().lastTurn);
+  f.script([{ kind: 'text', text: 'user' }]);
+  await s.send(msg('user-1'));
+  await until(() => !!s.state().lastTurn?.messageIds.includes('user-1'));
+  expect(s.state().settings.permissionMode).toBe('plan');
+  expect(calls).toEqual([true, false, false, true]);
 });

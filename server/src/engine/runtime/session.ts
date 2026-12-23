@@ -1669,13 +1669,20 @@ export class Session implements EngineSession {
     void this.serial(() => this.restorePlan()).catch(() => {});
   }
 
-  /** 用户明确切换计划模式。临时自动权限期间关计划要真的切换并公开 */
+  /** 用户明确切换计划模式。临时自动权限期间关计划要等驱动确认后再清标志并公开 */
   async setPlan(live: DriverSession, on: boolean) {
     supported(live.plan);
     if (this.autoTurn && this.live === live) {
       // 公开状态本来就是计划模式，开计划等本轮结束后恢复。
       if (on) return;
-      this.autoTurn = false;
+      await live.plan(false);
+      if (this.live === live && this.autoTurn) {
+        this.autoTurn = false;
+        if (this.current.settings.permissionMode !== 'auto') {
+          this.stream.publish('settings', { permissionMode: 'auto' });
+        }
+      }
+      return;
     }
     await live.plan(on);
   }
