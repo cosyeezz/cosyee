@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { EngineEvent, SessionConfig, ToolCallRecord } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { toolCallSummary, type RunnerHooks } from '../../claude/runner.js';
+import type { RunnerHooks } from '../../claude/runner.js';
 import { EvolveService, isWaitTool } from '../../evolve/service.js';
 import type { DriverEvent } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
@@ -98,15 +98,23 @@ function setupMain(engine: 'claude' | 'codex' = 'claude', sessionId = SESSION_ID
 }
 
 describe('新引擎主会话 evolve 监控（对应 runner.evolve.test.ts）', () => {
-  it('toolCallSummary 口径一致：按工具类型提取摘要、Read 附范围、Bash 后台附 run_in_background', () => {
-    expect(toolCallSummary('Bash', { command: 'npm run test', description: 'run' })).toBe('npm run test');
-    expect(toolCallSummary('Read', { file_path: 'F:/Cosyee/a.ts', offset: 1, limit: 100 })).toBe('F:/Cosyee/a.ts [1+100]');
-    const bg = toolCallSummary('Bash', { command: 'npm run dev', run_in_background: true });
-    expect(bg).toBe('npm run dev run_in_background');
-    expect(isWaitTool('Bash', bg)).toBe(true);
+  it('未知工具输入和错误正文不进入监控，后台等待判定保留', () => {
+    const mon = createSessionEvolveMonitor({ monitor: evolve.monitor, sessionId: SESSION_ID, backend: 'claude', now: () => now });
+    const frame = (type: string, content: unknown[]) => mon.onEvent({ v: 1, sessionId: SESSION_ID, epoch: 'e',
+      seq: type === 'user' ? 2 : 1, ts: now, kind: 'message', data: { type, message: { content } } });
+    frame('assistant', [
+      { type: 'tool_use', id: 'u', name: 'Unknown', input: { body: 'private-input' } },
+      { type: 'tool_use', id: 'b', name: 'Bash', input: { command: 'private-command', run_in_background: true } },
+    ]);
+    const running = evolve.monitor.running();
+    expect(JSON.stringify(running)).not.toContain('private-');
+    expect(isWaitTool('Bash', running.find(c => c.id === 'b')!.summary)).toBe(true);
+    frame('user', ['u', 'b'].map(tool_use_id => ({ type: 'tool_result', tool_use_id, is_error: true, content: 'private-result' })));
+    expect(readCalls()).toHaveLength(2);
+    expect(JSON.stringify(readCalls())).not.toContain('private-');
   });
 
-  it('记录 tool_use 开始与 tool_result 的 ok / error 结束与耗时（含多段文本错误摘要）', async () => {
+  it('记录 tool_use 开始与 tool_result 的 ok / error 结束与耗时（多段错误只报类别）', async () => {
     const { base, main, config, emit } = setupMain('claude');
     base.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: 'done' }]);
     main.send('hello', config, 'm-1');
@@ -118,7 +126,7 @@ describe('新引擎主会话 evolve 监控（对应 runner.evolve.test.ts）', (
         type: 'assistant',
         message: {
           content: [
-            { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'F:/Cosyee/a.ts' } },
+            { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'F:/Cosyee/a.ts', offset: 1, limit: 100 } },
             { type: 'tool_use', id: 'tu_2', name: 'Bash', input: { command: 'exit 1' } },
             { type: 'tool_use', id: 'tu_3', name: 'Grep', input: { pattern: 'needle' } },
           ],
@@ -127,9 +135,9 @@ describe('新引擎主会话 evolve 监控（对应 runner.evolve.test.ts）', (
     });
     await until(() => evolve.monitor.running().length === 3);
     expect(evolve.monitor.running().map((c) => [c.id, c.scope, c.backend, c.tool, c.summary])).toEqual([
-      ['tu_1', 'main', 'claude', 'Read', 'F:/Cosyee/a.ts'],
-      ['tu_2', 'main', 'claude', 'Bash', 'exit 1'],
-      ['tu_3', 'main', 'claude', 'Grep', 'needle'],
+      ['tu_1', 'main', 'claude', 'Read', 'offset=1 limit=100'],
+      ['tu_2', 'main', 'claude', 'Bash', ''],
+      ['tu_3', 'main', 'claude', 'Grep', ''],
     ]);
 
     now += 120;
@@ -166,7 +174,7 @@ describe('新引擎主会话 evolve 监控（对应 runner.evolve.test.ts）', (
         tool: 'Bash',
         status: 'error',
         durationMs: 120,
-        error: 'Command failed with exit code 1',
+        error: 'tool_error',
       },
       {
         id: 'tu_3',
@@ -176,7 +184,7 @@ describe('新引擎主会话 evolve 监控（对应 runner.evolve.test.ts）', (
         tool: 'Grep',
         status: 'error',
         durationMs: 120,
-        error: 'bad regex at col 3',
+        error: 'tool_error',
       },
     ]);
   });
