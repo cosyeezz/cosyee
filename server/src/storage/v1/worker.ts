@@ -23,6 +23,8 @@ const db=new DatabaseSync(file,{readOnly:reader})
 db.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=50; PRAGMA temp_store=MEMORY')
 if(reader) db.exec('PRAGMA query_only=ON')
 else db.exec('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE IF NOT EXISTS _storage_ops(id TEXT PRIMARY KEY,digest TEXT NOT NULL,result BLOB NOT NULL)')
+// Keep the active index pages of a high-volume writer resident across bursts.
+if(!reader&&reserve>0)db.exec('PRAGMA cache_size=-16384')
 // Digests of long texts can be computed here instead of on the caller's thread.
 if(!reader)db.function('sha256_hex',{deterministic:true},(text:any)=>hash('sha256',text as string,'hex'))
 // This cache is local to one connection. Never retain unbounded generated SQL.
@@ -217,6 +219,7 @@ port.on('message',async m=>{
  if(m.timing)out={...out,timing:{execMs:(commitStart||performance.now())-entered,commitMs:commit,fullCommits:+stored}}
  port.postMessage({rows:[],...out,status:out?.status??'committed'})
  // The commit is already durable; its caller need not wait for page copying.
- // A failed passive checkpoint leaves the WAL intact and is retried after the next 256 commits.
- if(commits>=256){commits=0;try{db.exec('PRAGMA wal_checkpoint(PASSIVE)')}catch{}}
+ // Smaller slices reduce stalls and growth beyond the reserved WAL. A busy
+ // or failed passive checkpoint leaves the WAL intact until the next attempt.
+ if(commits>=(reserve>0?96:256)){commits=0;try{db.exec('PRAGMA wal_checkpoint(PASSIVE)')}catch{}}
 })

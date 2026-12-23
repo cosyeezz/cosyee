@@ -6,6 +6,16 @@ type Entry={steps:Step[];at:number;resolve:(value:Outcome)=>void}
 // Only combine the two frozen queue inserts and two independent Usage inserts.
 // Preserve row order per table; require every expected row or split after rollback.
 const insert=/^(INSERT (?:OR IGNORE )?INTO (?:tq_receipt|tq_pending|admission|staging)\b.*? VALUES)(\(.+?\))( ON CONFLICT.*)?$/i
+// Materialize the full keys once on the writer. The prefix index only selects
+// candidates. A missing full key yields NULL, allocating the next rowid.
+const prefix='INSERT INTO admission(rowid,k,v,fingerprint,owner) WITH incoming(k,v,f,o) AS MATERIALIZED (VALUES'
+const row='(sha256_hex(?),?,sha256_hex(?),sha256_hex(?))'
+const suffix=`)
+ SELECT a.rowid,i.k,i.v,i.f,i.o FROM incoming i LEFT JOIN admission a
+ ON substr(a.k,1,6)=substr(i.k,1,6) AND a.k=i.k WHERE true
+ ON CONFLICT(rowid) DO UPDATE SET v=excluded.v,fingerprint=excluded.fingerprint
+ WHERE admission.k=excluded.k AND admission.v<excluded.v AND admission.owner=excluded.owner`
+export const fenceSql=prefix+row+suffix
 function raw(batch:Entry[]){return batch.flatMap(x=>x.steps)}
 function planner(){
  // Keep only the last SQL shape and expansion, never steps or event parameters.
@@ -18,6 +28,7 @@ function planner(){
   for(let i=0;i<4;i++){
    const sql=first[i].sql
    if(shape[i]?.sql===sql)continue
+   if(i===2&&sql===fenceSql){shape[i]={sql,prefix,values:row,suffix};size=0;continue}
    const match=insert.exec(sql)
    if(!match)return raw(batch)
    shape[i]={sql,prefix:match[1],values:match[2],suffix:match[3]??''}
@@ -26,6 +37,12 @@ function planner(){
   if(size!==n){
    expanded=shape.map(s=>s.prefix+s.values+(','+s.values).repeat(n-1)+s.suffix)
    size=n
+  }
+  // A multi-row VALUES can materialize all rowid lookups before any insert.
+  // Execute repeated requests one at a time inside this same transaction.
+  if(shape[2].sql===fenceSql){
+   const keys=new Set(batch.map(item=>item.steps[2]?.params?.[0]))
+   if(keys.size!==n)return raw(batch)
   }
   const out=expanded.map((sql,i)=>({sql,params:[] as any[],expect:first[i].expect===undefined?undefined:n}))
   for(let j=0;j<n;j++){

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {join} from 'node:path'
 import {setTimeout as pause} from 'node:timers/promises'
 import {Store,Metrics} from '../storage/v1/index.ts'
-import {Ledger,day,commit,read} from './ledger.ts'
+import {Ledger,day,commit,read,key} from './ledger.ts'
 import {admissionWriter} from './admission.ts'
 import {archiveFixture} from './archive.fixture.ts'
 import {usageDirectory} from './directory.fixture.ts'
@@ -47,6 +47,21 @@ test('受理持久性、排空与写入顺序', async ({onTestFinished}) => {
      assert.deepEqual(attempts,[])
      submitted+=width
     }
+    // Two distinct requests with the same indexed prefix, then revision of
+    // both in one statement. The full keys, owners and versions stay separate.
+    const a=event(501),b=event(5888)
+    assert.notEqual(key(a),key(b));assert.equal(key(a).slice(0,6),key(b).slice(0,6))
+    const send=(...events:typeof a[])=>Promise.all(events.map(e=>ledger.submit(e)))
+    const revise=(e:typeof a,v:number)=>({...e,eventId:e.eventId+'.'+v,revision:v})
+    assert.deepEqual(await send(a,b),['committed','committed'])
+    assert.deepEqual(await send(revise(b,2),revise(a,3)),['committed','committed'])
+    assert.deepEqual(await send({...revise(a,4),execution:b.execution},revise(b,3)),['conflict','committed'])
+    const c=event(5890)
+    assert.deepEqual(await send(c,revise(c,2),{...c,eventId:'late'}),['committed','committed','duplicate'])
+    const rows=await read(hot,'SELECT k,v FROM admission WHERE k IN (?,?,?)',key(a),key(b),key(c))
+    assert.equal(rows.length,3)
+    assert.deepEqual(new Map(rows.map(r=>[r.k,r.v])),new Map([[key(a),3],[key(b),3],[key(c),2]]))
+    submitted+=3
     // Every request must still reach head, with nothing left queued.
     for(let i=0;;i++){
      const left=(await ledger.queue.backlog()).pending+(await read(hot,'SELECT count(*) n FROM pending'))[0].n

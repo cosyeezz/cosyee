@@ -3,7 +3,7 @@ import {ArchiveChannel,archiveFence,gateSchema,scopeKey,type ArchiveGate} from '
 import {labelText,modelName} from './model.ts'
 import {factOf} from './event.ts'
 import {factSchema,factStep} from './facts.ts'
-import {admissionWriter,type Timings} from './admission.ts'
+import {admissionWriter,fenceSql,type Timings} from './admission.ts'
 import {hash as sha,randomUUID} from 'node:crypto'
 import {TaskQueue,type DataStore,type Step} from '../storage/v1/index.ts'
 import {project} from './summary.ts'
@@ -23,7 +23,8 @@ const base=[`CREATE TABLE IF NOT EXISTS detail(k TEXT PRIMARY KEY,t INTEGER,v IN
 const expiryTable='CREATE TABLE IF NOT EXISTS usage_expired(k TEXT PRIMARY KEY,v INTEGER NOT NULL)'
 const coldSchema=[...base,expiryTable]
 const hotSchema=[...base,...gateSchema,
- `CREATE TABLE IF NOT EXISTS admission(k TEXT PRIMARY KEY,v INTEGER,fingerprint TEXT,owner TEXT)`,
+ `CREATE TABLE IF NOT EXISTS admission(k TEXT NOT NULL,v INTEGER,fingerprint TEXT,owner TEXT)`,
+ `CREATE INDEX IF NOT EXISTS admission_prefix ON admission(substr(k,1,6))`,
  `CREATE TABLE IF NOT EXISTS staging(id TEXT PRIMARY KEY,hash TEXT,body TEXT)`,
  `CREATE TABLE IF NOT EXISTS head(k TEXT PRIMARY KEY,t INTEGER,v INTEGER,h TEXT,owner TEXT,quality INTEGER,source TEXT,location TEXT,changed INTEGER,request TEXT)`,
  `CREATE INDEX IF NOT EXISTS requestkey ON head(request)`,
@@ -205,7 +206,7 @@ export class Ledger implements UsageSink {
   // The storage thread hashes the three keys; here they are needed only to explain a conflict.
   const hot=this.db.hot
   // Attach the request fence to the queue write, not a separate preflight commit.
-  const fence:Step={sql:`INSERT INTO admission VALUES(sha256_hex(?),?,sha256_hex(?),sha256_hex(?)) ON CONFLICT(k) DO UPDATE SET v=excluded.v,fingerprint=excluded.fingerprint WHERE admission.v<excluded.v AND admission.owner=excluded.owner`,params:[request,v,print,who],expect:1}
+  const fence:Step={sql:fenceSql,params:[request,v,print,who],expect:1}
   const hash=digest(body),stage:Step={sql:'INSERT INTO staging VALUES(?,?,?)',params:[eventId,hash,body],expect:1}
   const receiptDigest=()=>digest(JSON.stringify(['usage.v1',eventId,hash]))
   const {status:s}=await this.group([...this.queue.prepare(eventId,hash),fence,stage])
@@ -214,7 +215,8 @@ export class Ledger implements UsageSink {
   if(s==='conflict'){
    const receipt=await lookup()
    if(receipt)return receipt.digest===receiptDigest()?'duplicate':'conflict'
-   const [a]=await read(hot,'SELECT * FROM admission WHERE k=?',digest(request))
+   const k=digest(request)
+   const [a]=await read(hot,'SELECT * FROM admission WHERE substr(k,1,6)=? AND k=?',k.slice(0,6),k)
    return a&&((v===a.v&&a.fingerprint===digest(print))||(v<a.v&&a.owner===digest(who)))?'duplicate':'conflict'
   }
   if(s==='unknown'){const proof=await lookup();return !proof?'unknown':proof.digest===receiptDigest()?'committed':'conflict'}
