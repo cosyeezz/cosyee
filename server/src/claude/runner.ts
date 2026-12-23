@@ -88,6 +88,8 @@ export interface RunnerStopInfo {
 }
 
 export interface TurnEndInfo {
+  /** 引擎明确报告的本轮失败原因；正常结束但未交接时不填。 */
+  failureReason?: string;
   /** 收尾时保留本轮事件引用，回调触发时 runner 已换用空缓冲区。 */
   turnEvents?: readonly unknown[];
   /** 本轮是否以成功 result 正常收尾（非错误、非中断、非进程异常退出） */

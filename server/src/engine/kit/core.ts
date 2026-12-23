@@ -956,6 +956,7 @@ export class EngineCore {
     const stopped = this.stopped;
     const info: TurnEndInfo = {
       ok: !this.closed && !stopped && !this.interrupted,
+      ...(stopped?.reason && { failureReason: stopped.reason }),
       interrupted: this.interrupted,
       compactedInTurn: this.compacted,
       compactRequestedInTurn: this.compactRequested,
