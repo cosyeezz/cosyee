@@ -156,7 +156,7 @@ export class Session implements EngineSession {
   private suspended?: string;
   private readonly compaction: CompactionWatchdog;
   /** 本次压缩开始时的上下文用量，完成时据此判断引擎有没有报过新值 */
-  private compactBase?: { context: EngineContextUsage | null };
+  private compactBase?: number | null;
   /** 旧用量作废的时间。引擎再报新值前，驱动缓存里更早的用量不可信 */
   private contextResetAt?: number;
   private notifications: EngineEvent[] = [];
@@ -345,11 +345,11 @@ export class Session implements EngineSession {
     this.contextResetAt = asOf;
   }
 
-  /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值 */
-  private settleCompaction(base: { context: EngineContextUsage | null } | undefined, after: number | null | undefined) {
-    const { context } = this.current;
-    // 没有开始事件时分不清先后，只认完成事件自带的数值。
-    if (base ? context === base.context : context?.usedTokens !== after) this.resetContext(after ?? null);
+  /** 压缩已完成：引擎报过新用量就保存，否则作废压缩前的值。before 为 undefined 表示没收到开始事件 */
+  private settleCompaction(before: number | null | undefined, after: number | null | undefined) {
+    const used = this.current.context?.usedTokens;
+    // 数值与压缩前相同的是重发的旧值；没有开始事件时分不清先后，只认完成事件自带的数值。
+    if (before === undefined ? used !== after : (used ?? null) === before) this.resetContext(after ?? null);
     this.saveContext();
   }
 
@@ -1241,15 +1241,14 @@ export class Session implements EngineSession {
       case 'compaction':
         if (event.data.phase === 'running') {
           this.compaction.running(event.data.trigger);
-          this.compactBase ??= { context: this.current.context };
+          if (this.compactBase === undefined) this.compactBase = this.current.context?.usedTokens ?? null;
         } else {
           const base = this.compactBase;
           this.compactBase = undefined;
           const { phase } = event.data;
           let { data } = event;
           // 有的引擎没有新用量时会把压缩前的数值当成压缩后的上报。
-          const old = base && this.current.context === base.context ? base.context?.usedTokens : undefined;
-          if (phase === 'done' && old != null && data.afterTokens === old) data = { ...data, afterTokens: null };
+          if (phase === 'done' && base != null && data.afterTokens === base) data = { ...data, afterTokens: null };
           if (this.compaction.terminal()) this.stream.publish('compaction', data, ts);
           // 超时后才到的完成不再对外报告，但用量确实变了。
           if (phase === 'done') this.settleCompaction(base, data.afterTokens);
