@@ -22,10 +22,8 @@ import {
   autoCompactConfigParam,
   CodexProc,
   CODEX_DELEGATE_DISABLED_FEATURES,
-  codexNativeSubagentArgs,
-  codexVersionTooOldMessage,
 } from '../../delegate/codexAppServer.js';
-import { MIN_CODEX_VERSION, type ModelListPage, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
+import { codexVersionTooOldMessage, MIN_CODEX_VERSION, type ModelListPage, N, SR, parseCodexVersion, parseModelPage, turnIdOf, versionLess } from '../../delegate/codexProtocol.js';
 import { CodexUsageAdapter } from '../../delegate/usage/codexUsage.js';
 import { baseClaudeHome } from '../../paths.js';
 import { bridgePromptParts } from '../../systemPrompt/runtime.js';
@@ -69,7 +67,7 @@ const extraArgs = [
   'tools.experimental_request_user_input.enabled', ...CODEX_DELEGATE_DISABLED_FEATURES.map(f => 'features.' + f),
 ].flatMap(key => ['-c', key + '=false']);
 
-/** 主会话脚本包装器按 node 探测版本；普通 exe 走 probeCodexVersion。失败返回 null，按不放开原生子代理处理。 */
+/** 主会话脚本包装器按 node 探测版本；普通 exe 走 probeCodexVersion。失败返回 null，由 CodexProc 握手后确认。 */
 function probeScriptCodexVersion(execPath: string): string | null {
   try {
     const r = spawnSync(process.execPath, [execPath, '--version'], {
@@ -428,11 +426,11 @@ export class CodexEngine extends EngineCore implements MainEngine {
     const script = /\.[cm]?js$/i.test(info.execPath);
     const version = script ? probeScriptCodexVersion(info.execPath) : probeCodexVersion(info.execPath, process.env);
     if (version && versionLess(version, MIN_CODEX_VERSION)) throw new Error(codexVersionTooOldMessage(version));
-    // 原生子代理禁用参数放最后，避免被前面的配置覆盖
-    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools), ...codexNativeSubagentArgs(version)];
+    // 原生子代理禁用参数由 CodexProc 按版本加在最后，避免被这里的配置覆盖
+    const procArgs = [...extraArgs, ...externalMcpDisableArgs(disabledTools)];
     return new CodexProc(this.sessionId, info, this.cwd,
       { id: this.accountId ?? 'default', dir: accountDir }, 0, {
-        textOnly: false, skipDelegateArgs: true, extraArgs: procArgs,
+        textOnly: false, skipDelegateArgs: true, extraArgs: procArgs, version,
         spawn, kill: killTree, killSync: killTreeSync, now: Date.now,
         requestTimeoutMs: this.options.timings?.requestTimeoutMs ?? 60_000,
         onServerRequest: (method, params) => this.incoming(method, params as Json),

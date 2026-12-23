@@ -67,7 +67,7 @@
     - 新 CLI 也要检查：它会不会把「信任此目录」之类的信息持久化到用户配置里。
 11. **子代理套娃**
     - 现象：用户的全局指令（如 `AGENTS.md`、`CLAUDE.md`）要求「只编排不干活」，导致委派出去的子代理继续派子代理。
-    - 修法：在启动参数里禁掉 CLI 自带的多代理和子代理功能（参考 Codex 的 `DELEGATE_FEATURE_ARGS`；Claude 类用 `--disallowedTools` 去掉 `NATIVE_SUBAGENT_TOOLS`），并在系统提示词开头注入 `DELEGATE_ROLE_INSTRUCTIONS`。
+    - 修法：在启动参数里禁掉 CLI 自带的多代理和子代理功能（参考 Codex 的 `codexNativeSubagentArgs`；Claude 类用 `--disallowedTools` 去掉 `NATIVE_SUBAGENT_TOOLS`），并在系统提示词开头注入 `DELEGATE_ROLE_INSTRUCTIONS`。
 12. **跳过权限并不等于全放行**
     - 有的 CLI 加了 `-y` 后，对 HIGH 或 CRITICAL 级别的操作仍然会询问（CodeBuddy 就是这样）。无头模式下这种询问会直接卡死。
     - 探测时要专门测一条高危命令，确认它是被拒绝、会卡住，还是有专门的放行参数。

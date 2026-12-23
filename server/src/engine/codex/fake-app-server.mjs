@@ -7,7 +7,9 @@ const cwd = process.cwd();
 const write = msg => process.stdout.write(JSON.stringify(msg) + '\n');
 const fakeVersion = process.env.COSYEE_FAKE_CODEX_VERSION || '0.179.0';
 const fakeVersionMatch = /^\d+\.(\d+)\.\d+/.exec(fakeVersion);
-const fakeMinor = fakeVersionMatch ? Number(fakeVersionMatch[1]) : 999;
+// 探测输出和实际版本可以不同：探测认不出时，以握手里的实际版本为准。
+const actualVersion = process.env.COSYEE_FAKE_CODEX_HANDSHAKE || (fakeVersionMatch ? fakeVersion : '0.179.0');
+const nativeToolsKnown = Number(actualVersion.split('.')[1]) >= 163;
 if (process.argv.includes('--version')) {
   process.stdout.write('codex-cli ' + fakeVersion + '\n');
   process.exit(0);
@@ -69,7 +71,9 @@ for (const key of ['features.multi_agent', 'features.apps', 'features.plugins',
 assert.ok(process.argv.includes('features.multi_agent_v2=false'));
 assert.ok(process.argv.includes('features.multi_agent_v2.max_concurrent_threads_per_session=1'));
 assert.ok(process.argv.includes('agents.enabled=false'));
-assert.equal(process.argv.includes('features.multi_agent_v2.disable_native_tools=true'), fakeMinor >= 163);
+// 旧版不认识这一项，启动就失败；新版缺了它只允许握手，不能进入 initialized。
+const nativeToolsOff = process.argv.includes('features.multi_agent_v2.disable_native_tools=true');
+if (nativeToolsOff) assert.ok(nativeToolsKnown);
 fs.appendFileSync('argv.jsonl', JSON.stringify(process.argv) + '\n');
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params: p, result } = JSON.parse(line);
@@ -93,11 +97,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   if (method === 'initialize' && state === 'new') {
     assert.ok(p.clientInfo.name);
     state = 'initialized';
-    reply({ userAgent: 'codex/0.177.1 fake' });
+    reply({ userAgent: `codex/${actualVersion} fake` });
     continue;
   }
   if (method === 'initialized' && state === 'initialized') {
     assert.equal(id, undefined);
+    assert.equal(nativeToolsOff, nativeToolsKnown);
     state = 'ready';
     continue;
   }

@@ -55,7 +55,8 @@ describe('各后端默认不变、覆盖生效', () => {
     const args = codexDelegateFeatureArgs(sanitizeDelegateTuning({ extraDenied: { codex: ['web_search'] }, allowed: { codex: ['goals'] } }));
     expect(args).toContain('features.web_search=false');
     expect(args).not.toContain('features.goals=false');
-    expect(args).toContain('features.multi_agent_v2.max_concurrent_threads_per_session=1');
+    // 原生子代理禁用项由 CodexProc 按版本加在最后，不归覆盖名单管
+    expect(args.some(a => /^(features\.multi_agent_v2|agents)\b/.test(a))).toBe(false);
     expect(args).toContain('skills.bundled.enabled=false');
   });
 

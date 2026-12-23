@@ -470,6 +470,9 @@ describe('CodexPool 基本流程', () => {
       'skills.include_instructions=false',
       'skills.bundled.enabled=false',
       'tools.experimental_request_user_input.enabled=false',
+    ];
+    // 固定在最后，前面的参数盖不掉
+    const native = [
       'features.multi_agent_v2=false',
       'features.multi_agent_v2.max_concurrent_threads_per_session=1',
       'agents.enabled=false',
@@ -477,7 +480,7 @@ describe('CodexPool 基本流程', () => {
     ];
     const caller = children[0]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
     expect(caller).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
-    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), '-c', caller, 'app-server', '--listen', 'stdio://']);
+    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...overrides.flatMap((v) => ['-c', v]), '-c', caller, ...native.flatMap((v) => ['-c', v]), 'app-server', '--listen', 'stdio://']);
   });
 
   it('原生子代理禁用参数按 Codex 版本分层', () => {
@@ -493,11 +496,12 @@ describe('CodexPool 基本流程', () => {
       ...base, '-c', 'features.multi_agent_v2.disable_native_tools=true',
     ]);
     expect(codexNativeSubagentArgs('0.179.0')).toEqual(codexNativeSubagentArgs('0.163.0'));
-    expect(codexNativeSubagentArgs(null)).toEqual(codexNativeSubagentArgs('0.163.0'));
-    expect(codexNativeSubagentArgs()).toEqual(codexNativeSubagentArgs('0.163.0'));
+    // 未知版本只传各版本都认识的三项，握手确认后再补
+    expect(codexNativeSubagentArgs(null)).toEqual(base);
+    expect(codexNativeSubagentArgs()).toEqual(base);
   });
 
-  it('默认池冷启动无版本缓存时主动探测版本；未知版本也不放开原生子代理', async () => {
+  it('默认池冷启动无版本缓存时主动探测版本；探测和握手都没有版本时拒绝启动', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-version-'));
     const script = (name: string, stdout: string) => {
       const file = path.join(dir, process.platform === 'win32' ? name + '.cmd' : name);
@@ -510,13 +514,19 @@ describe('CodexPool 基本流程', () => {
         { name: 'v179', stdout: 'codex-cli 0.179.0', old: false, disable: true },
         { name: 'v145', stdout: 'codex-cli 0.145.0', old: false, disable: false },
         { name: 'v144', stdout: 'codex-cli 0.144.0', old: true, disable: false },
-        { name: 'unknown', stdout: 'not-a-version', old: false, disable: true },
+        { name: 'unknown', stdout: 'not-a-version', old: false, disable: null },
       ]) {
         const { pool, children } = h({ versionOf: undefined });
         const execPath = script(c.name, c.stdout);
         if (c.old) {
           await expect(pool.run(runOpts({ execPath }))).rejects.toThrow(/Codex CLI 版本过低（0\.144\.0，需要 0\.145\.0 或更新），请升级/);
           expect(children, c.name).toHaveLength(0);
+          continue;
+        }
+        if (c.disable === null) {
+          await expect(pool.run(runOpts({ execPath }))).rejects.toThrow('无法确认 Codex 版本');
+          expect(children, c.name).toHaveLength(1);
+          expect(children[0]!.methods(), c.name).toEqual(['initialize']);
           continue;
         }
         await pool.run(runOpts({ execPath }));
@@ -529,6 +539,83 @@ describe('CodexPool 基本流程', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe('探测版本与实际版本', () => {
+    const shake = (version: () => string | null): Handler => (m) => m.method === 'initialize'
+      ? { result: version() ? { userAgent: `cosyee/${version()} (test)` } : {} } : undefined;
+    const natives = (args: string[]) => args.filter((a) => /^(features\.multi_agent_v2|agents)\b/.test(a));
+    const wanted = (v: string | null) => codexNativeSubagentArgs(v).filter((a) => a !== '-c');
+
+    it.each<[string | null, string, number]>([
+      ['0.145.0', '0.145.0', 1], ['0.162.9', '0.162.9', 1], ['0.163.0', '0.163.0', 1], ['0.179.0', '0.179.0', 1],
+      [null, '0.145.0', 1], [null, '0.162.9', 1], [null, '0.163.0', 2], [null, '0.179.0', 2],
+      ['0.162.0', '0.179.0', 2], ['0.179.0', '0.162.0', 2],
+    ])('探测 %s、实际 %s：共启动 %i 次，确认参数合适后才进入 initialized', async (probed, actual, starts) => {
+      const { pool, children } = h({ versionOf: () => probed }, shake(() => actual));
+      expect((await pool.run(runOpts())).stopReason).toBe('end_turn');
+      expect(children).toHaveLength(starts);
+      expect(natives(children[0]!.args)).toEqual(wanted(probed));
+      const args = children.at(-1)!.args;
+      expect(natives(args)).toEqual(wanted(actual));
+      const keys = args.filter((_, i) => args[i - 1] === '-c').map((v) => v.slice(0, v.indexOf('=')));
+      expect(new Set(keys).size).toBe(keys.length);
+      if (starts === 2) expect(children[0]!.methods()).toEqual(['initialize']);
+      expect(pool.stats().processes).toBe(1);
+    });
+
+    it.each<[string | null, string | null, RegExp]>([
+      [null, '0.144.9', /版本过低（0\.144\.9，需要 0\.145\.0/],
+      ['0.179.0', '0.144.9', /版本过低（0\.144\.9，需要 0\.145\.0/],
+      [null, null, /无法确认 Codex 版本，不能保证原生子代理已禁用/],
+    ])('探测 %s、实际 %s：拒绝，不建线程，不留进程', async (probed, actual, message) => {
+      const { pool, children } = h({ versionOf: () => probed }, shake(() => actual));
+      await expect(pool.run(runOpts())).rejects.toThrow(message);
+      expect(children.map((c) => c.methods())).toEqual([['initialize']]);
+      await until(() => pool.stats().processes === 0);
+    });
+
+    it('重开后实际版本又变了：拒绝，不第三次启动', async () => {
+      const versions = ['0.179.0', '0.162.0'];
+      const { pool, children } = h({ versionOf: () => null }, (m) => m.method === 'initialize'
+        ? { result: { userAgent: `cosyee/${versions.shift()} (test)` } } : undefined);
+      await expect(pool.run(runOpts())).rejects.toThrow('无法确认 Codex 版本');
+      expect(children.map((c) => c.methods())).toEqual([['initialize'], ['initialize']]);
+      await until(() => pool.stats().processes === 0);
+    });
+
+    it.each([null, '0.179.0'])('探测 %s：握手报错只启动一次，不改成版本诊断', async (probed) => {
+      const { pool, children } = h({ versionOf: () => probed }, (m) => m.method === 'initialize'
+        ? { error: { code: -32000, message: 'connection reset' } } : undefined);
+      const error = await pool.run(runOpts()).then(() => null, (e: Error) => e);
+      expect(error?.message).toContain('connection reset');
+      expect(error?.message).not.toContain('无法确认 Codex 版本');
+      expect(children).toHaveLength(1);
+    });
+
+    it('探测不到版本且进程在握手前退出：给出版本诊断，不重试', async () => {
+      const { pool, children } = h({ versionOf: () => null }, (m, c) => {
+        if (m.method !== 'initialize') return undefined;
+        c.crash(1);
+        return 'none';
+      });
+      await expect(pool.run(runOpts())).rejects.toThrow('无法确认 Codex 版本');
+      expect(children).toHaveLength(1);
+    });
+
+    it('重开途中关闭池：两个进程都结束，不再启动', async () => {
+      const { pool, children, kill } = h({ versionOf: () => null }, (m) => {
+        if (m.method !== 'initialize') return undefined;
+        return children.length === 1 ? { result: { userAgent: 'cosyee/0.179.0 (test)' } } : 'none';
+      });
+      const failed = expect(pool.run(runOpts())).rejects.toThrow();
+      await until(() => children.length === 2 && children[1]!.methods().length === 1);
+      pool.stopAll(true);
+      await failed;
+      expect(new Set(kill.mock.calls.map(([pid]) => pid))).toEqual(new Set([2000, 2001]));
+      await until(() => pool.stats().processes === 0);
+      expect(children).toHaveLength(2);
+    });
   });
 
   it('0.144.0 委派池在创建进程前拒绝并提示升级', async () => {
@@ -1342,7 +1429,7 @@ describe('进程环境', () => {
     expect(children[0]!.env.COSYEE_AGENT_TOKEN).toBeUndefined();
     const caller0 = children[0]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
     expect(caller0).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
-    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, '-c', caller0, 'app-server', '--listen', 'stdio://']);
+    expect(children[0]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, '-c', caller0, ...codexNativeSubagentArgs('0.179.0'), 'app-server', '--listen', 'stdio://']);
     expect(fs.existsSync(path.join(defaultHome, 'config.toml'))).toBe(true);
 
     const dir = path.join(os.tmpdir(), `cosyee-codex-env-${Date.now()}`);
@@ -1354,7 +1441,7 @@ describe('进程环境', () => {
     expect(env.COSYEE_AGENT_TOKEN).toBeUndefined();
     const caller1 = children[1]!.args.find((a) => a.startsWith('shell_environment_policy.set.COSYEE_BROWSER_CALLER='))!;
     expect(caller1).toMatch(/^shell_environment_policy\.set\.COSYEE_BROWSER_CALLER="p[0-9a-f]{10}"$/);
-    expect(children[1]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, '-c', caller1, 'app-server', '--listen', 'stdio://']);
+    expect(children[1]!.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...DELEGATE_FEATURE_ARGS, '-c', caller1, ...codexNativeSubagentArgs('0.179.0'), 'app-server', '--listen', 'stdio://']);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

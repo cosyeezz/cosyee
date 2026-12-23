@@ -6,6 +6,7 @@ import { CodexPool } from './delegate/codexAppServer.js';
 
 // 真子进程集成：fake-codex.cjs 讲 app-server 协议，由 .cmd / .sh 包装，覆盖 spawnSpec、按行读取（含 UTF-8 被拆成两段）、interrupt、退出处理。
 const FAKE = String.raw`
+if (process.argv.includes('--version')) { console.log('codex-cli 0.179.0'); process.exit(0); }
 const rl = require('readline').createInterface({ input: process.stdin });
 let n = 0;
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');

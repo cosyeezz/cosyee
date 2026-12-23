@@ -340,3 +340,16 @@ export function parseCodexVersion(out: string): string | null {
   const m = /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(out);
   return m ? m[1]! : null;
 }
+
+/** app-server 握手回应 userAgent（`名称/x.y.z (…)`）里的实际版本；不是这种格式返回 null */
+export function codexHandshakeVersion(userAgent: unknown): string | null {
+  return typeof userAgent === 'string' ? /^[^/]+\/(\d+\.\d+\.\d+)/.exec(userAgent)?.[1] ?? null : null;
+}
+
+export const CODEX_VERSION_UNKNOWN =
+  `无法确认 Codex 版本，不能保证原生子代理已禁用，未启动。请重新安装或升级 Codex CLI（需要 ${MIN_CODEX_VERSION} 或更新）`;
+
+/** 旧版 Codex 的明确升级提示（主会话与委派共用）。 */
+export function codexVersionTooOldMessage(version: string): string {
+  return `Codex CLI 版本过低（${version}，需要 ${MIN_CODEX_VERSION} 或更新），请升级`;
+}

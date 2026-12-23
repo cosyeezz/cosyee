@@ -325,7 +325,8 @@ it.each(['error', 'close'])('Codex 已连接后 %s 允许复用，最终关停�
     proc.stdin.on('data', line => {
       const msg = JSON.parse(line.toString());
       if (msg.id == null) return;
-      const result = msg.method.startsWith('thread/') ? { thread: { id: 'saved' } } : {};
+      const result = msg.method.startsWith('thread/') ? { thread: { id: 'saved' } }
+        : msg.method === 'initialize' ? { userAgent: 'codex/0.162.0' } : {};
       queueMicrotask(() => proc.reply(msg.id, result));
     });
   }

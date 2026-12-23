@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { setImmediate as tick } from 'node:timers/promises';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { codexNativeSubagentArgs } from '../../../delegate/codexAppServer.js';
+import { versionLess } from '../../../delegate/codexProtocol.js';
 import { fault, type DriverContext, type DriverEvent, type DriverProcess, type DriverStart } from '../../contract.js';
 import { StartAttempt, trackStartSpawn } from '../../runtime/startAttempt.js';
 import { Bridge } from './common/resources.js';
@@ -11,7 +12,7 @@ import { createCodexDriver } from './driver.js';
 import { CodexPool, textConfig } from './pool.js';
 
 // 只替换进程的两条管道，启动保护、RPC 分派、线程监听和进程池都走实际实现。
-function worker(pid: number, hold: Set<string>, args: readonly string[], signal?: AbortSignal) {
+function worker(pid: number, hold: Set<string>, args: readonly string[], userAgent: () => string | undefined, signal?: AbortSignal) {
   const stdin = new PassThrough(), stdout = new PassThrough();
   const child = Object.assign(new PassThrough(), { stdin, stdout }) as unknown as DriverProcess['child'];
   let exit!: () => void;
@@ -31,7 +32,7 @@ function worker(pid: number, hold: Set<string>, args: readonly string[], signal?
     messages.push(msg);
     if (msg.id == null || hold.has(msg.method)) return;
     const result: Json = {
-      initialize: { userAgent: 'test/0.175.0' }, 'config/read': { config: {} },
+      initialize: { userAgent: userAgent() }, 'config/read': { config: {} },
       'thread/start': { thread: { id: 't-' + msg.params.config?.['shell_environment_policy.set.COSYEE_SESSION_ID'] } },
       'thread/resume': { thread: { id: msg.params.threadId } },
       'turn/start': { turn: { id: 'turn' } },
@@ -55,14 +56,17 @@ afterEach(() => {
 function fixture(...held: string[]) {
   const workers: ReturnType<typeof worker>[] = [];
   const hold = new Set(held);
+  /** 握手报告的版本，缺省与探测版本相同；null 表示回应里没有版本 */
+  const actual: { version?: string | null } = {};
+  const userAgent = () => actual.version === null ? undefined : 'test/' + (actual.version ?? ctx.cli!.version);
   const cwd = process.cwd();
   const ctx: DriverContext = {
     workDir: cwd, machine: 'local', platform: process.platform, log() {},
-    cli: { command: 'fake' },
+    cli: { command: 'fake', version: '0.175.0' },
     host: { async call() { return []; }, async api() { throw Error(); }, async callTool() { throw Error(); } },
     async fetch() { throw Error('unexpected fetch'); },
     spawn: trackStartSpawn((_command, args, options) => {
-      const proc = worker(workers.length + 1, hold, args, options?.signal);
+      const proc = worker(workers.length + 1, hold, args, userAgent, options?.signal);
       workers.push(proc);
       return proc;
     }),
@@ -96,21 +100,25 @@ function fixture(...held: string[]) {
     await Promise.all([driver.dispose(), pool.release()]);
   });
   const take = (signal?: AbortSignal) => pool.acquire(account, cwd, 'delegate', signal);
-  return { ctx, driver, start, spec, pool, workers, hold, take };
+  return { ctx, driver, start, spec, pool, workers, hold, take, account, actual };
 }
 
-it.each(['0.145.0', '0.162.0', '0.162.9', '0.163.0', '0.175.0', '0.180.1', undefined])(
-  'CLI 版本 %s：原生子代理参数与委派侧逐项一致，普通和文本模式都没有重复键', async version => {
+const related = (args: readonly string[]) => args.filter(v => /^(features\.multi_agent_v2|agents)\b/.test(v));
+const natives = (version?: string) => codexNativeSubagentArgs(version).filter(v => v !== '-c');
+const purposes = ['chat', 'delegate', 'text'] as const;
+
+it.each(['0.145.0', '0.162.0', '0.162.9', '0.163.0', '0.175.0', '0.180.1'])(
+  'CLI 版本 %s：只启动一次，原生子代理参数与委派侧逐项一致，普通和文本模式都没有重复键', async version => {
     const f = fixture();
     const native = codexNativeSubagentArgs(version);
-    const wanted = native.filter(v => v !== '-c');
-    const related = (args: readonly string[]) => args.filter(v => /^(features\.multi_agent_v2|agents)\b/.test(v));
-    const account = { accountId: 'a', home: process.cwd(), env: {} };
     Object.assign(f.ctx, { cli: { command: 'fake', version } });
-    for (const purpose of ['chat', 'delegate', 'text'] as const) {
-      const { release } = await f.pool.acquire(account, process.cwd(), purpose);
+    for (const purpose of purposes) {
+      const opening = f.pool.acquire(f.account, process.cwd(), purpose);
+      // 文本模式另有 0.175.0 的下限，参数仍须完整。
+      if (purpose === 'text' && versionLess(version, '0.175.0')) await expect(opening).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+      else await (await opening).release();
       const { args } = f.workers.at(-1)!;
-      expect(related(args), purpose).toEqual(wanted);
+      expect(related(args), purpose).toEqual(natives(version));
       const at = args.indexOf(native[1]);
       expect(args.slice(at - 1, at - 1 + native.length), purpose).toEqual(native);
       const keys = args.filter((_, i) => args[i - 1] === '-c').map(v => v.slice(0, v.indexOf('=')));
@@ -119,10 +127,107 @@ it.each(['0.145.0', '0.162.0', '0.162.9', '0.163.0', '0.175.0', '0.180.1', undef
         if (key.startsWith('features.multi_agent_v2')) continue;
         expect(keys.includes(key), purpose + ' ' + key).toBe(purpose === 'text');
       }
-      await release();
     }
     expect(f.workers.length).toBe(3);
   });
+
+it.each<[string | undefined, string, number]>([
+  [undefined, '0.145.0', 1], [undefined, '0.162.9', 1], [undefined, '0.163.0', 2], [undefined, '0.179.0', 2],
+  ['0.162.0', '0.179.0', 2], ['0.179.0', '0.162.0', 2],
+])('探测版本 %s、实际版本 %s：共启动 %i 次，确认参数合适后才进入 initialized', async (version, actual, starts) => {
+  for (const purpose of purposes) {
+    const f = fixture();
+    Object.assign(f.ctx, { cli: { command: 'fake', version } });
+    f.actual.version = actual;
+    const opening = f.pool.acquire(f.account, process.cwd(), purpose);
+    if (purpose === 'text' && versionLess(actual, '0.175.0')) await expect(opening).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    else await opening;
+    expect(f.workers.length, purpose).toBe(starts);
+    expect(related(f.workers[0].args), purpose).toEqual(natives(version));
+    expect(related(f.workers.at(-1)!.args), purpose).toEqual(natives(actual));
+    expect(f.workers.map(w => w.calls('initialized').length), purpose).toEqual(starts === 2 ? [0, 1] : [1]);
+    if (starts === 2) expect(f.workers[0].stops, purpose).toBeGreaterThan(0);
+  }
+});
+
+it.each<[string | undefined, string | null, number, RegExp]>([
+  ['0.144.9', '0.144.9', 0, /版本过低（0\.144\.9，需要 0\.145\.0/],
+  [undefined, '0.144.9', 1, /版本过低（0\.144\.9，需要 0\.145\.0/],
+  ['0.179.0', '0.144.9', 1, /版本过低（0\.144\.9，需要 0\.145\.0/],
+  [undefined, null, 1, /无法确认 Codex 版本，不能保证原生子代理已禁用/],
+])('探测版本 %s、实际版本 %s：拒绝，不进入 initialized，不留进程和槽位', async (version, actual, starts, message) => {
+  for (const purpose of purposes) {
+    const f = fixture();
+    Object.assign(f.ctx, { cli: { command: 'fake', version } });
+    f.actual.version = actual;
+    await expect(f.pool.acquire(f.account, process.cwd(), purpose)).rejects.toMatchObject({
+      code: 'ENGINE_UNAVAILABLE', message: expect.stringMatching(message) });
+    expect(f.workers.length, purpose).toBe(starts);
+    for (const w of f.workers) {
+      expect(w.calls('initialized'), purpose).toEqual([]);
+      expect(w.stops, purpose).toBeGreaterThan(0);
+    }
+    // 失败的进程不能占着位置：装好可用版本后马上能用。
+    Object.assign(f.ctx, { cli: { command: 'fake', version: '0.179.0' } });
+    f.actual.version = undefined;
+    await f.pool.acquire(f.account, process.cwd(), purpose);
+  }
+});
+
+it('重开后实际版本又变了：拒绝，不第三次启动', async () => {
+  const f = fixture('initialize');
+  Object.assign(f.ctx, { cli: { command: 'fake', version: undefined } });
+  const opening = observe(f.pool.acquire(f.account, process.cwd(), 'chat'));
+  for (const [i, version] of ['0.179.0', '0.162.0'].entries()) {
+    await vi.waitFor(() => expect(f.workers[i]?.calls('initialize').length).toBe(1));
+    f.workers[i].reply(f.workers[i].calls('initialize')[0], { userAgent: 'test/' + version });
+  }
+  await vi.waitFor(() => expect(opening.value).toBe('ENGINE_UNAVAILABLE'));
+  expect(f.workers.map(w => [w.calls('initialized').length, w.stops > 0])).toEqual([[0, true], [0, true]]);
+});
+
+it.each([
+  [undefined, '401 Unauthorized', '账号需要重新登录'], ['0.179.0', '401 Unauthorized', '账号需要重新登录'],
+  [undefined, 'connection reset', '引擎请求失败'], ['0.179.0', 'connection reset', '引擎请求失败'],
+])('探测版本 %s：握手报错 %s 时只启动一次，不改成版本诊断', async (version, message, shown) => {
+  const f = fixture('initialize');
+  Object.assign(f.ctx, { cli: { command: 'fake', version } });
+  const opening = f.pool.acquire(f.account, process.cwd(), 'chat');
+  const failed = expect(opening).rejects.toThrow(shown);
+  await vi.waitFor(() => expect(f.workers[0]?.calls('initialize').length).toBe(1));
+  const [w] = f.workers;
+  w.send({ id: w.calls('initialize')[0].id, error: { code: -32000, message } });
+  await failed;
+  expect(f.workers.length).toBe(1);
+});
+
+it('探测不到版本且进程在握手前退出：给出版本诊断，不重试', async () => {
+  const f = fixture('initialize');
+  Object.assign(f.ctx, { cli: { command: 'fake', version: undefined } });
+  const failed = expect(f.pool.acquire(f.account, process.cwd(), 'chat')).rejects.toMatchObject({
+    code: 'ENGINE_UNAVAILABLE', message: expect.stringMatching(/^无法确认 Codex 版本.+（.+）$/) });
+  await vi.waitFor(() => expect(f.workers[0]?.calls('initialize').length).toBe(1));
+  f.workers[0].exit();
+  await failed;
+  expect(f.workers.length).toBe(1);
+});
+
+it('重开途中取消：两个进程都停止，槽位可再用', async () => {
+  const f = fixture('initialize');
+  Object.assign(f.ctx, { cli: { command: 'fake', version: undefined } });
+  const ctrl = new AbortController();
+  const opening = observe(f.pool.acquire(f.account, process.cwd(), 'chat', ctrl.signal));
+  await vi.waitFor(() => expect(f.workers[0]?.calls('initialize').length).toBe(1));
+  f.workers[0].reply(f.workers[0].calls('initialize')[0], { userAgent: 'test/0.179.0' });
+  await vi.waitFor(() => expect(f.workers[1]?.calls('initialize').length).toBe(1));
+  ctrl.abort();
+  await vi.waitFor(() => expect(opening.value).toBe('CANCELLED'));
+  await vi.waitFor(() => expect(f.workers.every(w => w.stops > 0)).toBe(true));
+  f.hold.clear();
+  Object.assign(f.ctx, { cli: { command: 'fake', version: '0.179.0' } });
+  await f.pool.acquire(f.account, process.cwd(), 'chat');
+  expect(f.workers.length).toBe(3);
+});
 
 it('结果钩子只随会话和委派进程启动，文本、探针和分叉进程不带', async () => {
   const f = fixture();

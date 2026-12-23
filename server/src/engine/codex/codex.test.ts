@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CompactAdvisor } from '../../claude/compactAdvisor.js';
 import { DecisionStore } from '../../claude/decisionStore.js';
+import { versionLess } from '../../delegate/codexProtocol.js';
 import type { Json } from '../../transcript.js';
 import { engineRpc } from '../kit/mcpBridge.js';
 import { CcShaper } from '../kit/shaper.js';
@@ -697,24 +698,32 @@ it('Codex 0.145.0 用 agents.enabled 关闭原生子代理，不带 0.163 才支
   }
 });
 
-it('未知 Codex 版本按全量禁用参数启动（不放开原生子代理）', async () => {
-  const prev = process.env.COSYEE_FAKE_CODEX_VERSION;
-  process.env.COSYEE_FAKE_CODEX_VERSION = 'not-a-version';
-  try {
-    await engine.initInfo();
-    const argv = JSON.parse(fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n')[0]) as string[];
-    expect(argv).toEqual(expect.arrayContaining([
-      'features.multi_agent=false',
-      'features.multi_agent_v2=false',
-      'features.multi_agent_v2.max_concurrent_threads_per_session=1',
-      'agents.enabled=false',
-      'features.multi_agent_v2.disable_native_tools=true',
-      'tools.experimental_request_user_input.enabled=false',
-    ]));
-  } finally {
-    if (prev === undefined) delete process.env.COSYEE_FAKE_CODEX_VERSION;
-    else process.env.COSYEE_FAKE_CODEX_VERSION = prev;
-  }
+it.each<[string, string, number]>([
+  ['not-a-version', '0.179.0', 2], ['not-a-version', '0.163.0', 2], ['not-a-version', '0.162.9', 1], ['not-a-version', '0.145.0', 1],
+  ['0.162.0', '0.179.0', 2], ['0.162.0', '0.162.0', 1], ['0.163.0', '0.163.0', 1],
+])('探测输出 %s、实际版本 %s：主会话共启动 %i 次，以全部适用的禁用参数运行', async (probed, actual, starts) => {
+  vi.stubEnv('COSYEE_FAKE_CODEX_VERSION', probed);
+  vi.stubEnv('COSYEE_FAKE_CODEX_HANDSHAKE', actual);
+  await engine.initInfo();
+  const runs = fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]);
+  expect(runs.length).toBe(starts);
+  const native = (argv: string[]) => argv.filter(v => /^(features\.multi_agent_v2|agents)\b/.test(v));
+  const shared = ['features.multi_agent_v2=false', 'features.multi_agent_v2.max_concurrent_threads_per_session=1', 'agents.enabled=false'];
+  if (starts === 2) expect(native(runs[0])).toEqual(shared);
+  const last = runs.at(-1)!;
+  expect(native(last)).toEqual(versionLess(actual, '0.163.0') ? shared : [...shared, 'features.multi_agent_v2.disable_native_tools=true']);
+  // 固定禁用项排在其他配置之后，前面的额外参数盖不掉
+  expect(last.slice(-3 - 2 * native(last).length, -3).filter(v => v !== '-c')).toEqual(native(last));
+  const calls = fs.readFileSync(path.join(cwd, 'rpc.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line).method);
+  expect(calls.filter(m => m === 'initialize').length).toBe(starts);
+  expect(calls.filter(m => m === 'initialized').length).toBe(1);
+});
+
+it('探测不到版本、握手确认低于最低版本：主会话拒绝并提示升级', async () => {
+  vi.stubEnv('COSYEE_FAKE_CODEX_VERSION', 'not-a-version');
+  vi.stubEnv('COSYEE_FAKE_CODEX_HANDSHAKE', '0.144.9');
+  await expect(engine.initInfo()).rejects.toThrow(/Codex CLI 版本过低（0\.144\.9，需要 0\.145\.0 或更新），请升级/);
+  expect(fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n').length).toBe(1);
 });
 
 it('运行中停用桥工具即时拦截但 tools/list 不变，撤销停用或无关配置后 resetPending 为 false', async () => {

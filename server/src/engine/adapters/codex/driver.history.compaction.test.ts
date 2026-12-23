@@ -71,7 +71,7 @@ function fixture(limits?: Limits) {
   const cwd = process.env.COSYEE_HOME!;
   const historyWarnings: Parameters<DriverContext['log']>[] = [];
   const ctx: DriverContext = {
-    workDir: cwd, machine: 'local', platform: process.platform, spawn, cli: { command: 'fake-codex' },
+    workDir: cwd, machine: 'local', platform: process.platform, spawn, cli: { command: 'fake-codex', version: '0.175.0' },
     log(...entry) {
       const [level, message] = entry;
       if (level === 'warn' && typeof message === 'string' && message.includes('归属缓存')) historyWarnings.push(entry);

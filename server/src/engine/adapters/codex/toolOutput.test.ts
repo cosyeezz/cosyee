@@ -13,7 +13,7 @@ const big = 'line\n'.repeat(2000);
 const short = (text = 'SHORT') => ({ content: [{ type: 'text' as const, text }] });
 type ToolResult = NonNullable<HostServices['toolResult']>;
 
-async function setup(o: { version?: string; hooks?: Json[] | null; host?: ToolResult | null; recall?: boolean } = {}) {
+async function setup(o: { version?: string; actual?: string; hooks?: Json[] | null; host?: ToolResult | null; recall?: boolean } = {}) {
   const f = await fixture('codex');
   const toolResult = vi.fn<ToolResult>(o.host ?? (async () => short()));
   const ctx = f.ctx as { cli: DriverContext['cli']; host: HostServices };
@@ -21,7 +21,9 @@ async function setup(o: { version?: string; hooks?: Json[] | null; host?: ToolRe
   if (o.host !== null) ctx.host.toolResult = toolResult;
   if (o.hooks !== null) await writeFile(path.join(f.spec.cwd, 'hooks.json'), JSON.stringify(o.hooks ?? [own, user]));
   const resources = { ...f.spec.resources, cosyeeTools: o.recall === false ? tools : [...tools, recall] };
-  const session = await f.start({ resources });
+  const env: Record<string, string> = o.actual ? { COSYEE_FAKE_CODEX_HANDSHAKE: o.actual } : {};
+  const account = { ...f.spec.account, env };
+  const session = await f.start({ resources, account });
   const config: Json = (await f.wire()).find(l => l.method === 'thread/start')!.params.config;
   /** 跑一条命令或外部工具，返回钩子应答和界面看到的帧 */
   const run = async (call: Json, item: Json) => {
@@ -91,8 +93,15 @@ it.each<[string, Parameters<typeof setup>[0]]>([
   expect(JSON.stringify(await mcp(config['mcp_servers.cosyee'].url, 'tools/list'))).not.toContain(SHAPE_TOOL);
 });
 
-it.each(['0.178.9', undefined])('版本 %s：不启用钩子，也不查清单', async version => {
-  const { f, config } = await setup({ version });
+it.each([['0.178.9', undefined], [undefined, '0.178.9'], [undefined, '0.162.0']])(
+  '探测版本 %s、实际版本 %s：不启用钩子，也不查清单', async (version, actual) => {
+  const { f, config } = await setup({ version, actual });
   expect(Object.keys(config).filter(k => k.includes('hooks'))).toEqual([]);
   expect((await f.wire()).map(l => l.method)).not.toContain('hooks/list');
+});
+
+it('探测不到版本但握手确认支持：重开后的进程照常启用钩子', async () => {
+  const t = await setup({ version: undefined, actual: '0.179.0' });
+  expect((await t.f.wire()).filter(l => l.method === 'initialize').length).toBe(2);
+  expect((await t.run({ name: 'Bash', output: big, id: 'c1' }, command())).reply).toEqual({ decision: 'block', reason: 'SHORT' });
 });
