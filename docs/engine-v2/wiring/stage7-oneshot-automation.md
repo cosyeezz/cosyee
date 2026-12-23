@@ -157,9 +157,9 @@ const runAgent: ConstructorParameters<typeof ScheduleService>[0]['runAgent'] = d
 - 运行结束后会话进程仍待命，到空闲时间才回收。
 - Claude 任务仍不支持只读（`scheduler/spec.ts` 95-100 行不变），因为旧执行器还可能接手。
 
-### 待主开发决定
+### 绑定旧会话的任务
 
-删除旧引擎后，绑定旧会话的复用任务没有执行器。不传 `legacy` 时会失败并提示“任务绑定的旧会话已不能继续，请把任务改为新建会话”，连续失败会被自动暂停。建议删旧引擎的版本升级时，把这类任务改成新建会话并通知用户一次。
+删除旧引擎后，这类任务仍在原会话里继续，接线见 [schedule-legacy.md](schedule-legacy.md)。原来“改成新建会话”的建议作废。
 
 ## 3. 通知
 
