@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type { EngineMcpInfo, EngineScopeQuery, EngineType } from '@cosyee/shared';
 import { Row, Stack, StatusDot, Text } from '../ui/kit';
 import { engineApi } from './client';
@@ -16,10 +16,16 @@ export function EngineMcpList({ type, scope, refreshKey }: {
   type: EngineType; scope: EngineScopeQuery; refreshKey?: string | number;
 }) {
   const { machine, accountId, sessionId, cwd } = scope;
-  // 刷新只改变查询身份，沿用原作用域，不向服务端传额外参数。
   const load = useCallback((signal: AbortSignal) =>
-    engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd, refreshKey]);
+    engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd]);
   const { data, error, closed, missing, reload } = useEngineQuery(load);
+  // 同一作用域内刷新：旧列表留到新结果返回，避免闪空。换作用域时查询本身会重发，不再多发一次。
+  const last = useRef({ load, refreshKey });
+  useEffect(() => {
+    const changed = last.current.load === load && last.current.refreshKey !== refreshKey;
+    last.current = { load, refreshKey };
+    if (changed) reload();
+  }, [load, refreshKey, reload]);
   if (missing) return null;
   if (sessionId && closed) return <NotRunning message="会话未启动或已结束，暂无 MCP 状态" refresh={reload} />;
   if (error) return <LoadFailure label="MCP 服务器" message={error} retry={reload} />;
