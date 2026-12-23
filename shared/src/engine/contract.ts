@@ -110,7 +110,7 @@ export interface CapabilityDecl {
 
 /** 可选能力的操作：invoke(能力, 操作, in) → out。新能力用声明合并追加，不改已有项 */
 export interface CapabilityOps {
-  rewind: { apply: { in: { messageId: string }; out: { prefill?: EngineContent[] } } };
+  rewind: { apply: { in: { messageId: string; interrupt?: boolean }; out: { prefill?: EngineContent[] } } };
   fork: { create: { in: { messageId?: string; title?: string }; out: { sessionId: string } } };
   /** 立即返回受理结果，过程看 compaction 事件 */
   compact: { start: { in: { focus?: string }; out: Record<string, never> } };

@@ -1062,6 +1062,8 @@ export class Manager {
   private readonly onNewSessionStart: ((account: string, config: SessionConfig) => void) | undefined;
   /** 空闲进程因账号/配置不符需要重建时，串行等待旧进程真正退出再启动新进程 */
   private readonly replacingRunner = new Map<string, Promise<void>>();
+  /** 正在回退或分支的会话 */
+  private readonly exclusiveOps = new Map<string, string>();
   readonly evolve: EvolveService | undefined;
 
   readonly vaultCards?: VaultCardStore;
@@ -3502,45 +3504,81 @@ export class Manager {
 
   async rewindSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
     reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
+    this.checkRewind(id);
+    if (proxyPending()) await waitProxyReady();
+    return this.exclusive(id, '回退', () => this.rewindBoundSession(id, cwdHint, targetId, config, reply));
+  }
+
+  /** 会话正被哪项操作占着，空表示可以开始回退或分支。换号、交接等自己会等前一项做完，不查这里。 */
+  private sessionHold(id: string): string | undefined {
+    if (this.shuttingDown) return '服务正在关闭';
+    if (this.purging.has(id)) return '会话正在永久删除';
+    if (this.exclusiveOps.has(id)) return `会话正在${this.exclusiveOps.get(id)}`;
+    if (this.isQuotaCompactActive(id)) return '会话正在压缩并切回原账号';
+    if (!this.dualFor(id)) return;
+    if (this.activeHandoffs.has(id)) return '会话正在交接';
+    if (this.activeAccountSwitches.has(id)) return '会话正在切换账号';
+    if (this.replacingRunner.has(id)) return '会话正在更换进程';
+    if (this.isDraining(id) || this.isHolding(id)) return '会话正在等待重启';
+  }
+
+  /** 回退和分支期间，别的操作不能插进来 */
+  private async exclusive<T>(id: string, name: string, work: () => Promise<T>): Promise<T> {
+    const hold = this.sessionHold(id);
+    if (hold) throw new HttpError(409, hold);
     const done = this.trackSessionWork(id);
-    try { return await this.rewindBoundSession(id, cwdHint, targetId, config, reply); }
-    finally { done(); }
+    this.exclusiveOps.set(id, name);
+    try { return await work(); }
+    finally { this.exclusiveOps.delete(id); done(); }
+  }
+
+  private historyRewound(id: string, cwd: string) {
+    const loc = this.sessions.locateSync(id, cwd, this.sessionAccount(id)?.dir);
+    if (loc) Sessions.invalidateHistory(loc.file);
+    this.stops?.clear(id);
   }
 
   private async rewindBoundSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
     reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
-    this.checkRewind(id);
-    if (proxyPending()) await waitProxyReady();
-    if (this.isQuotaCompactActive(id)) throw new HttpError(409, '会话正在压缩并切回原账号');
     let r = this.runners.get(id);
     if (r && !r.alive) throw new Error('claude 进程正在关闭，请稍后重试');
     if (r) this.checkRunnerAccount(id, r);
     if (!r) {
       if (typeof cwdHint !== 'string' || !cwdHint) throw new Error('cwd 不能为空');
       this.validateSessionConfig(id, config);
-      const cwd = normalizeDir(cwdHint);
-      r = this.createEngine(id, cwd, false, config, true);
-      this.runners.set(id, r);
-      try {
-        r.start();
-      } catch (e) {
-        if (this.runners.get(id) === r) this.runners.delete(id);
-        this.failedStart(r);
-        throw e;
-      }
-      this.cwdOf.set(id, cwd);
+      r = this.openProbe(id, normalizeDir(cwdHint), config);
     }
     const res = await r.rewind(targetId);
     if (res.rewound === true) {
-      const loc = this.sessions.locateSync(id, r.cwd, this.sessionAccount(id)?.dir);
-      if (loc) Sessions.invalidateHistory(loc.file);
-      this.stops?.clear(id);
+      this.historyRewound(id, r.cwd);
       reply?.(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
       this.changed(r.cwd);
     } else {
       reply?.(false, { error: String(res.error ?? res.reason ?? '回退失败') });
     }
     return res;
+  }
+
+  private openProbe(id: string, cwd: string, config: SessionConfig) {
+    const r = this.createEngine(id, cwd, false, config, true);
+    this.runners.set(id, r);
+    try {
+      r.start();
+    } catch (e) {
+      if (this.runners.get(id) === r) this.runners.delete(id);
+      this.failedStart(r);
+      throw e;
+    }
+    this.cwdOf.set(id, cwd);
+    return r;
+  }
+
+  /** 上次回退没走完：拉起探测进程，打开会话时会按引擎的历史对齐 */
+  private async recoverRewind(id: string, cwd: string) {
+    if (proxyPending()) await waitProxyReady();
+    const config = this.configs?.get(id);
+    if (!config || this.runners.has(id) || this.sessionHold(id)) return;
+    try { this.openProbe(id, cwd, config); } catch { this.dots.markUnread(id); }
   }
 
   /** 闲置预压缩设置（缺省按默认值） */
@@ -5041,6 +5079,10 @@ export class Manager {
         if (!this.queueStore?.read(id).some(item => item.id === messageId)) return;
         this.queueStore.remove(id, messageId);
         this.emitQueue(id);
+      },
+      onRewound: () => {
+        this.historyRewound(id, init.cwd);
+        this.changed(init.cwd);
       },
       onContext: ({ usedTokens, windowTokens }) => {
         if (usedTokens === null || !windowTokens) return;
@@ -7159,6 +7201,8 @@ export class Manager {
    * 记下「新会话 ← 来源会话」，分支点之前的子代理记录仍在来源会话目录下，打开它们时顺着这条链找。
    */
   async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
+    // Claude 只复制本地记录，源会话在做什么都不受影响。
+    if (this.engineIdOf(id) !== 'claude') return this.exclusive(id, '分支', () => this.forkSession(id, cwd, targetId));
     const done = this.trackSessionWork(id);
     try { return await this.forkSession(id, cwd, targetId); }
     finally { done(); }
@@ -7823,6 +7867,10 @@ export class Manager {
         }
         this.finishSwitchIntent(id, accountId);
       } catch { this.dots.markUnread(id); }
+    }
+    for (const { session: id } of store.intents('rewind')) {
+      const row = store.get(id);
+      if (row && this.dualFor(id)) void this.recoverRewind(id, row.cwd);
     }
   }
 
@@ -8666,6 +8714,7 @@ export class Manager {
     opts: HandoffOptions = {},
   ): Promise<SwitchAccountResult & { wrapping?: number }> {
     if (this.purging.has(id)) return { ok: false, error: '会话正在永久删除', code: 409 };
+    if (this.exclusiveOps.has(id)) return { ok: false, error: `会话正在${this.exclusiveOps.get(id)}`, code: 409 };
     const done = this.trackSessionWork(id);
     try { return await this.beginHandoff(id, req, opts); }
     finally { done(); }
@@ -9268,6 +9317,7 @@ export class Manager {
    * the same holds, including changes while waiting for a safe point. */
   private switchConflict(id: string, quota = false): string | undefined {
     if (this.purging.has(id)) return '会话正在永久删除';
+    if (this.exclusiveOps.has(id)) return `会话正在${this.exclusiveOps.get(id)}`;
     const dual = this.dualFor(id);
     if (!dual) return;
     if (this.replacingRunner.has(id)) return '会话正在更换进程，暂时无法切换账号';

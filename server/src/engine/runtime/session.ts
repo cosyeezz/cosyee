@@ -11,7 +11,7 @@ import {
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
 import { HeldQueue } from './heldQueue.js';
-import { configure, invoke } from './operations.js';
+import { configure, invoke, settleRewind } from './operations.js';
 import { SessionEvents } from './events.js';
 import { StartAttempt } from './startAttempt.js';
 import { bindingDigest, retryReceipt, type DeliveryChoice, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
@@ -177,6 +177,7 @@ export class Session implements EngineSession {
       }
       return event;
     };
+    this.unsettledRewind = !record.ephemeral && this.store.intents('rewind', this.sessionId)[0]?.step === 'started';
     this.compaction = new CompactionWatchdog({
       publish: (data) => this.stream.publish('compaction', data),
       currentTurnId: () => this.current.turn?.turnId,
@@ -316,6 +317,30 @@ export class Session implements EngineSession {
     if (!this.store.enqueueBound(this.sessionId, item, this.record)) {
       this.writeBound(() => {}, false, this.record, this.record, true);
     }
+  }
+
+  /** 有一次回退没等到结果，处理别的操作前要先结清 */
+  unsettledRewind = false;
+
+  /** 回退后作废待发输入和未决投递，等待重启的除外。须在事务内调用，提交后再执行返回的清理。 */
+  discardInputs(): () => void {
+    const { store, sessionId, current: { queue }, unknown, unsent } = this;
+    const keep = queue.filter(item => item.heldReason === 'restart' && !unknown.has(item.messageId));
+    if (this.persistent) {
+      for (const attempt of new Set(store.receipts.blocked(sessionId).map(row => row.attempt))) {
+        store.receipts.resolve(sessionId, attempt, 'discard');
+      }
+      for (const item of queue) {
+        const id = item.messageId;
+        if (keep.includes(item) || unknown.has(id)) continue;
+        if (unsent?.has(id)) store.acknowledge(sessionId, id);
+        else store.receipts.withdraw(sessionId, id);
+      }
+    }
+    return () => {
+      unknown.clear();
+      this.queue(keep, true);
+    };
   }
 
   saveConfiguration(record: RecordData, apply: (saved: RecordData) => void) {
@@ -2088,6 +2113,7 @@ export class Session implements EngineSession {
     return !!this.current.turn && !!this.live?.steer && this.engine.has('steer') && !this.hasBlocked;
   }
 
+  settleRewind() { return this.serial(() => settleRewind(this)); }
   configure(patch: ConfigureSession) { return this.serial(() => configure(this, patch)); }
   refresh() {
     void this.configure({ resources: {} }).catch(() => {

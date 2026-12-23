@@ -11,6 +11,7 @@ export type ApplicationContext = LocalDualContext & {
   engine: V2MainOptions['engine'];
   deny(): string[];
   onDelivery(messageId: string): void;
+  onRewound?(): void;
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
   onMainUsage?: V2MainOptions['onMainUsage'];
@@ -118,6 +119,7 @@ export class DualApplication {
         context.onSendFailed(messageId, error);
       },
       onCompression: context.onCompression,
+      onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
       nativeId: sessionId => {
         const native = local.nativeId(sessionId);

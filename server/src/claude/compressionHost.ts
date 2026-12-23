@@ -128,7 +128,7 @@ export class CompressionHost {
     if (phase === 'waiting' || phase === 'check' || phase === 'compact') {
       if (origin !== 'native') this.flows.set(id, { ...context, origin: origin === 'quota' ? 'presend' : origin,
         stage: phase === 'compact' ? 'compact' : 'check', startedAt, held: [] });
-    } else this.flows.delete(id);
+    } else if (phase !== 'inject') this.flows.delete(id); // 带回内容期间仍占用
     if (phase === 'done') this.advisors.get(id)?.observeCompact();
     if (this.states.has(id) && this.states.get(id)!.startedAt === startedAt) this.update(id, progress);
     else {
