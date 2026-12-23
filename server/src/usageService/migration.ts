@@ -1,93 +1,201 @@
-// Not connected to the host; require offline writer exclusion and verified recovery before enabling migration.
-import type {DatabaseSync} from 'node:sqlite'
-import {setTimeout as wait} from 'node:timers/promises'
-import {canonical,type UsageEvent} from './v1.ts'
-import {digest,read,type Ledger} from './ledger.ts'
+import { readFileSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { requestFromRow, snapshotFromRow } from '../ledger/store.js';
+import { writeJsonAtomicSync } from '../state.js';
+import { aliases, toFact, type Fact } from './event.ts';
+import { quotaKey } from './facts.ts';
+import { factKey, type Intake, type Outcome } from './intake.ts';
+import { digest, read, type Ledger } from './ledger.ts';
+import { differences, type Compared } from './merge.ts';
 
-export function manifest(db:DatabaseSync){
- if(db.prepare('PRAGMA integrity_check').get()?.integrity_check!=='ok')throw Error('integrity')
- let hash='legacy-fixture:1',requests=0,snapshots=0
- for(const row of db.prepare('SELECT * FROM requests ORDER BY backend,id').iterate()){
-  hash=digest(hash+canonical(row));requests++
- }
- for(const row of db.prepare('SELECT * FROM snapshots ORDER BY rowid').iterate()){
-  hash=digest(hash+canonical(row));snapshots++
- }
- return {hash,requests,snapshots}
-}
-type Manifest=ReturnType<typeof manifest>
-type Row={backend:string,id:string,at:number,session:string|null,account:string,account_kind:string,layer:string,input:number,read:number,create5m:number,create1h:number,output:number,reasoning:number,estimated:number,allocated:number}
-export function translate(r:Row,revision:number):UsageEvent|string{
- // Only the fixture's main requests have independently confirmed execution identity.
- if(r.backend!=='claude'||r.layer!=='main'||r.session!=='fixture-session')return 'unverified-session'
- if(r.account!=='fixture-account'||r.account_kind!=='subscription')return 'unverified-account'
- const requestId='legacy:'+digest(canonical([r.backend,r.id]))
- const quality=r.estimated?(r.allocated?'allocated':'estimated'):'reported'
- const write=r.create5m+r.create1h
- const raw={input:r.input,read:r.read,create5m:r.create5m,create1h:r.create1h,output:r.output,reasoning:r.reasoning}
- const values={ordinary:r.input,input:r.input+r.read+write,miss:r.input+write,write,write5m:r.create5m,write1h:r.create1h,read:r.read,output:r.output,reasoning:r.reasoning}
- return {v:1,eventId:requestId+':'+revision,requestId,logicalId:requestId,attempt:1,revision,occurredAt:r.at,
-  identity:'local',source:'fixture-legacy',grain:'request',status:'unknown',normalizer:'fixture:1',raw,
-  execution:{machine:'fixture',node:'fixture',engine:r.backend,account:r.account,accountType:r.account_kind,session:r.session,purpose:r.layer},
-  measures:Object.fromEntries(Object.entries(values).map(([k,value])=>[k,{value,quality}]))}
-}
-export async function drain(ledger:Ledger){
- const {hot}=ledger.db
- for(let i=0;i<500;i++){
-  const q=await ledger.queue.backlog()
-  if(q.dead||ledger.failure||(await read(hot,'SELECT 1 FROM issues LIMIT 1')).length)throw Error('ledger fault')
-  if(!q.pending){
-   await ledger.flush()
-   if(!(await read(hot,'SELECT 1 FROM pending LIMIT 1')).length)return
-  }
-  await wait(10)
- }
- throw Error('drain timeout')
+export interface ImportResult {
+  scanned: number;
+  /** 产生了新版本的请求 */
+  imported: number;
+  unchanged: number;
+  /** 不能入账的请求，数据仍在旧库 */
+  failed: number;
+  snapshots: number;
+  /** 旧库自上次导完后没有变化 */
+  skipped: boolean;
 }
 
-// One immutable image per epoch. Cursor and row fingerprints advance together only after drain.
-export async function importImage(source:DatabaseSync,state:DatabaseSync,ledger:Ledger,proof:Manifest,epoch:number,interruptAfter?:number){
- if(canonical(manifest(source))!==canonical(proof))throw Error('backup mismatch')
- state.exec(`CREATE TABLE IF NOT EXISTS cursor(epoch INTEGER,hash TEXT,b TEXT,id TEXT,done INTEGER);
- CREATE TABLE IF NOT EXISTS seen(b TEXT,id TEXT,h TEXT,v INTEGER,review TEXT,PRIMARY KEY(b,id))`)
- const last=state.prepare('SELECT * FROM cursor').get()
- if(epoch!==(last?.epoch??0)){
-  if(epoch!==Number(last?.epoch??0)+1||(last&&!last.done))throw Error('incomplete epoch')
-  state.prepare('INSERT OR REPLACE INTO cursor(rowid,epoch,hash,b,id,done) VALUES(1,?,?,\'\',\'\',0)').run(epoch,proof.hash)
- }else if(last?.hash!==proof.hash)throw Error('image changed')
- const page=source.prepare('SELECT * FROM requests WHERE (backend,id)>(?,?) ORDER BY backend,id LIMIT 24')
- const find=state.prepare('SELECT * FROM seen WHERE b=? AND id=?')
- const save=state.prepare('INSERT OR REPLACE INTO seen VALUES(?,?,?,?,?)')
- let submitted=0,duplicates=0,unchanged=0
- for(;;){
-  const cursor=state.prepare('SELECT b,id FROM cursor').get()!
-  const rows=page.all(cursor.b,cursor.id) as Row[]
-  if(!rows.length)break
-  const updates=[]
-  for(const r of rows){
-   const old=find.get(r.backend,r.id),hash=digest(canonical(r))
-   if(old?.h===hash){unchanged++;continue}
-   const revision=Number(old?.v??0)+1,event=translate(r,revision)
-   const review=typeof event==='string'?event:null
-   if(old&&old.review!==review)throw Error('ownership changed')
-   if(typeof event!=='string'){
-    const result=await ledger.submit(event)
-    if(result==='duplicate')duplicates++
-    else if(result!=='committed')throw Error(result)
-    if(++submitted===interruptAfter)throw Error('interrupted')
-   }
-   updates.push([r.backend,r.id,hash,revision,review])
+const PAGE = 256;
+const STALLED_MS = 5 * 60_000;
+
+type Row = Record<string, unknown> & { row: number };
+
+/** 只读打开旧账本。主文件一个字节都不改，旧版本随时可以继续使用。 */
+function openLegacy(file: string) {
+  const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+  const db = new sqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=1; PRAGMA busy_timeout=3000');
+    const old = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0) < 1;
+    const requests = db.prepare(`SELECT rowid AS row,* FROM requests WHERE rowid>? ORDER BY rowid LIMIT ${PAGE}`);
+    const snapshots = db.prepare(`SELECT rowid AS row,* FROM snapshots WHERE rowid>? ORDER BY rowid LIMIT ${PAGE}`);
+    return {
+      requests(after: number) {
+        const rows = requests.all(after) as Row[];
+        const names: ReturnType<typeof aliases> = [];
+        return { next: rows.at(-1)?.row, names, facts: rows.map(r => {
+          let allocated = Number(r.allocated ?? 0);
+          // 旧账本升级时也是这样回填分摊标记的。
+          if (old && [r.read, r.output, r.create5m, r.create1h].some(n => Number(n) > 0)) allocated = 1;
+          const request = requestFromRow({ ...r, allocated }), fact = toFact(request);
+          names.push(...aliases(request, fact));
+          return fact;
+        }) };
+      },
+      snapshots(after: number) {
+        const rows = snapshots.all(after) as Row[];
+        return { next: rows.at(-1)?.row, list: rows.map(snapshotFromRow) };
+      },
+      close() { db.close(); },
+    };
+  } catch (error) {
+    db.close();
+    throw error;
   }
-  await drain(ledger)
-  state.exec('BEGIN IMMEDIATE')
-  try{
-   for(const update of updates)save.run(...update)
-   const end=rows.at(-1)!
-   state.prepare('UPDATE cursor SET b=?,id=?').run(end.backend,end.id)
-   state.exec('COMMIT')
-  }catch(error){state.exec('ROLLBACK');throw error}
- }
- if(state.prepare('SELECT count(*) n FROM seen').get()?.n!==proof.requests)throw Error('source deletion')
- state.exec('UPDATE cursor SET done=1')
- return {submitted,duplicates,unchanged}
+}
+
+function stamp(file: string) {
+  const of = (name: string) => {
+    const s = statSync(name, { throwIfNoEntry: false });
+    return s?.size ? [s.size, s.mtimeMs] : null;
+  };
+  // 只读打开也会留下空的 -wal，空的不算变化。
+  return JSON.stringify([digest(path.resolve(file)), of(file), of(`${file}-wal`)]);
+}
+
+async function projected(ledger: Ledger, facts: readonly Fact[]) {
+  const keys = facts.map(factKey);
+  const rows = await read(ledger.db.summary, 'SELECT f.* FROM json_each(?) j JOIN facts f ON f.k=j.value', JSON.stringify(keys));
+  const found = new Map(rows.map((r: any) => [r.k, requestFromRow(r) as Compared]));
+  return keys.map(k => ({ k, fact: found.get(k) }));
+}
+
+export function createMigration({ ledger, intake, marker }: { ledger: Ledger; intake: Intake; marker: string }) {
+  let progress: (ImportResult & { running: boolean }) | undefined;
+
+  function done(mark: string) {
+    try { return JSON.parse(readFileSync(marker, 'utf8')).done === mark; }
+    catch { return false; }
+  }
+
+  async function write(facts: Fact[], signal?: AbortSignal) {
+    const count: Partial<Record<Outcome, number>> = {};
+    const end = performance.now() + STALLED_MS;
+    for (let rest = facts; rest.length;) {
+      const outcomes = await intake.apply(rest);
+      const wait = outcomes.includes('later') ? 1000 : 100;
+      rest = rest.filter((_, i) => {
+        const outcome = outcomes[i];
+        if (outcome === 'late' || outcome === 'later') return true;
+        count[outcome] = (count[outcome] ?? 0) + 1;
+        return false;
+      });
+      if (!rest.length) break;
+      if (performance.now() > end) throw new Error('新账本长时间不可用，导入中止');
+      await sleep(wait, undefined, { signal });
+    }
+    return count;
+  }
+
+  /** 逐笔比对后只补差异。中断后重来、旧库又有新数据后再来，都不会重复。 */
+  async function importLegacy(file: string, signal?: AbortSignal): Promise<ImportResult> {
+    if (progress?.running) throw new Error('导入正在进行');
+    const total: NonNullable<typeof progress> = { scanned: 0, imported: 0, unchanged: 0, failed: 0, snapshots: 0, skipped: false, running: true };
+    progress = total;
+    const result = (): ImportResult => { const { running: _, ...rest } = total; return rest; };
+    try {
+      // 指纹在扫描前取：扫描期间旧库又有写入，下次会再扫一遍。
+      const mark = stamp(file);
+      if (done(mark)) { total.skipped = true; return result(); }
+      const legacy = openLegacy(file);
+      try {
+        await ledger.factsReady;
+        for (let after = 0; ;) {
+          signal?.throwIfAborted();
+          // 实时用量优先。
+          for (let i = 0; i < 20 && intake.busy(); i++) await sleep(50, undefined, { signal });
+          const { next, facts, names } = legacy.requests(after);
+          if (next === undefined) break;
+          after = next;
+          await intake.applyNames(names);
+          const current = await projected(ledger, facts);
+          const changed = facts.filter((fact, i) => { const old = current[i].fact; return !old || differences(old, fact).length > 0; });
+          const count = await write(changed, signal);
+          total.scanned += facts.length;
+          total.imported += count.written ?? 0;
+          total.failed += (count.conflict ?? 0) + (count.invalid ?? 0);
+          total.unchanged += facts.length - changed.length + (count.same ?? 0);
+        }
+        for (let after = 0; ;) {
+          signal?.throwIfAborted();
+          const { next, list } = legacy.snapshots(after);
+          if (next === undefined) break;
+          after = next;
+          await intake.applyQuota(list);
+          total.snapshots += list.length;
+        }
+      } finally { legacy.close(); }
+      writeJsonAtomicSync(marker, { done: mark }, 'import');
+      return result();
+    } finally { total.running = false; }
+  }
+
+  /** 只读比对新旧账本，不修正任何一边。编号只给摘要。 */
+  async function reconcile(file: string, signal?: AbortSignal) {
+    const report = { total: 0, equal: 0, missing: 0, newOnly: 0, different: {} as Record<string, number>,
+      samples: [] as { id: string; fields: string[] }[], snapshots: { total: 0, missing: 0 },
+      /** 只存了摘要的标识，missing 是还原不了的 */
+      names: { total: 0, missing: 0 } };
+    const seen = new Set<string>();
+    const legacy = openLegacy(file);
+    try {
+      await ledger.factsReady;
+      for (let after = 0; ;) {
+        signal?.throwIfAborted();
+        const { next, facts, names } = legacy.requests(after);
+        if (next === undefined) break;
+        after = next;
+        const hashes = [...new Set(names.map(([k]) => k))].filter(k => !seen.has(k));
+        for (const k of hashes) seen.add(k);
+        report.names.total += hashes.length;
+        if (hashes.length) report.names.missing += await absent('alias', hashes);
+        const current = await projected(ledger, facts);
+        report.total += facts.length;
+        facts.forEach((fact, i) => {
+          const { k, fact: now } = current[i];
+          const fields: string[] = now ? differences(now, fact) : ['missing'];
+          if (!fields.length) { report.equal++; return; }
+          if (!now) report.missing++;
+          else for (const name of fields) report.different[name] = (report.different[name] ?? 0) + 1;
+          if (report.samples.length < 20) report.samples.push({ id: k.slice(0, 12), fields });
+        });
+      }
+      for (let after = 0; ;) {
+        signal?.throwIfAborted();
+        const { next, list } = legacy.snapshots(after);
+        if (next === undefined) break;
+        after = next;
+        report.snapshots.total += list.length;
+        report.snapshots.missing += await absent('quota', list.map(quotaKey));
+      }
+    } finally { legacy.close(); }
+    const [{ n }] = await read(ledger.db.summary, 'SELECT count(*) n FROM facts');
+    report.newOnly = Number(n) - (report.total - report.missing);
+    return report;
+  }
+
+  async function absent(table: 'alias' | 'quota', keys: string[]) {
+    const [{ n }] = await read(ledger.db.summary, `SELECT count(*) n FROM json_each(?) j WHERE NOT EXISTS(SELECT 1 FROM ${table} WHERE k=j.value)`,
+      JSON.stringify(keys));
+    return Number(n);
+  }
+
+  return { importLegacy, reconcile, status: () => progress ?? null };
 }

@@ -82,14 +82,16 @@ test('同月批归档、丢回包、权限、暂存和诊断', async ({onTestFin
     assert.equal(gate.recheckCold(lostId),true);assert.equal(await archiving,8);assert.equal(count.copy,8);assert(!gate.held)
 
     assert.equal(maintenancePause(50,true),100);assert.equal(maintenancePause(50,false),450);assert.equal(maintenancePause(1,true),100)
-    const schema=await read(hot,"SELECT type FROM sqlite_schema WHERE tbl_name='staging'")
-    assert.deepEqual(schema.map(x=>x.type),['table'])
+    // Only the primary key's own index: a WITHOUT ROWID table spills every body to its own overflow page.
+    const schema=await read(hot,"SELECT type,name,sql FROM sqlite_schema WHERE tbl_name='staging' ORDER BY type DESC")
+    assert.deepEqual(schema.map(x=>[x.type,x.name]),[['table','staging'],['index','sqlite_autoindex_staging_1']])
+    assert(!/WITHOUT ROWID/i.test(schema[0].sql))
     const plans:any[]=[];hot.write=(steps,opt)=>{if(opt.id.startsWith('usage:admit:'))plans.push({steps,opt});return save(steps,opt)}
     const events=Array.from({length:8},(_,i)=>({v:1 as const,eventId:'e'+i,logicalId:'l'+i,attempt:1,revision:1,requestId:'r'+i,source:'pi',identity:'provider' as const,provider:{namespace:'test',key:'key'+i},grain:'request' as const,occurredAt:t,execution:{machine:'m',node:'n',account:'a',accountType:'pi',engine:'pi',purpose:'main'},status:'success' as const,raw:{output:3,input:1},normalizer:'pi1',measures:{output:{value:3,quality:'reported' as const}}}))
     const expected=events.map(e=>[canonical(e),digest(content(e))]);const pending=events.map(e=>ledger.submit(e));events[0].raw.output=999
     assert.deepEqual(await Promise.all(pending),Array(8).fill('committed'));assert.equal(plans.length,1);assert.equal(plans[0].opt.durability,'full')
     const {steps}=plans[0];assert.equal(steps.length,4)
-    for(let i=0;i<8;i++){assert.equal(steps[3].params[i*3+2],expected[i][0]);assert.equal(steps[2].params[i*4+2],expected[i][1])}
+    for(let i=0;i<8;i++){assert.equal(steps[3].params[i*3+2],expected[i][0]);assert.equal(digest(steps[2].params[i*4+2]),expected[i][1])}
 
     const q=new Queries(ledger,async()=>({revision:'1',allows:()=>true,monitor:true,export:true}))
     let diagnostics=0;hot.read=(steps,...a)=>{if(steps.some(s=>s.sql.includes('archiveBacklog'))){assert.equal(steps.length,3);diagnostics++}return access(steps,...a)}

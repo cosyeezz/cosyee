@@ -24,9 +24,9 @@ class Lane {
  worker:Worker
  dead=false
  waiting?: (value:any)=>void
- constructor(file:string,reader:boolean){
+ constructor(file:string,reader:boolean,reserve=0){
   const entry=import.meta.url.endsWith('.mjs')?'./storage-worker.mjs':'./worker.ts'
-  this.worker=new Worker(new URL(entry,import.meta.url),{workerData:{file,reader}})
+  this.worker=new Worker(new URL(entry,import.meta.url),{workerData:{file,reader,reserve}})
   this.worker.on('message',r=>this.waiting?.(r))
   const stop=()=>{this.dead=true;this.waiting?.(failed('unknown'))}
   this.worker.on('error',stop).on('exit',stop)
@@ -92,10 +92,10 @@ export class Store implements BatchStore{
  private metrics:Metrics
  private activity:Activity
  constructor(metrics:Metrics,activity=new Activity()){this.metrics=metrics;this.activity=activity}
- async open(file:string,count:number){
+ async open(file:string,count:number,reserve=0){
   this.file=file
   for(let i=0;i<=count;i++){
-   const lane=new Lane(file,i>0)
+   const lane=new Lane(file,i>0,i?0:reserve)
    this.lanes.push(lane)
    const reply=await lane.request()
    if(!reply.ready)throw Error('store unavailable '+file)
@@ -337,9 +337,11 @@ export class Storage {
  private root:string
  private count:number
  metrics:Metrics
- constructor(root:string,readers=1,metrics=new Metrics()){
+ private reserve:Record<string,number>
+ // reserve: bytes of WAL to allocate up front per role, for stores with heavy FULL traffic.
+ constructor(root:string,readers=1,metrics=new Metrics(),reserve:Record<string,number>={}){
   if(!Number.isInteger(readers)||readers<1||readers>4)throw Error('reader limit')
-  this.root=resolve(root);this.count=readers;this.metrics=metrics
+  this.root=resolve(root);this.reserve=reserve;this.count=readers;this.metrics=metrics
  }
  // For background file publishers only. Interactive file IO never waits on this gate.
  async yieldBackgroundIO(){await this.activity.yieldFor(200)}
@@ -355,7 +357,7 @@ export class Storage {
    for(const name of this.roles){
     const store=new Store(this.metrics,this.activity)
     this.stores.set(name,store)
-    await store.open(join(this.root,name+'.db'),this.count)
+    await store.open(join(this.root,name+'.db'),this.count,this.reserve[name])
    }
   }catch(e){await this.close();throw e}
  }
@@ -369,7 +371,7 @@ export class Storage {
   await previous.close()
   const next=new Store(this.metrics,this.activity)
   try{
-   await next.open(join(this.root,role+'.db'),this.count)
+   await next.open(join(this.root,role+'.db'),this.count,this.reserve[role])
    this.stores.set(role,next)
    this.metrics.tryEmit('recovery',1)
    return next

@@ -20,6 +20,8 @@
 //   4. 若整轮未收到任何 usage_update 但 PromptResponse 带了 usage，则直接补发 1 个精确点。
 //   被中断的轮次（取消 / 卡死）若拿不到 PromptResponse 的非空合计，就没有本轮合计可拆：第 1 步的估算点原样保留
 //   （总量是本次请求的真实总量，只是全部记在 input 上；账本对这种点不计价）。
+// - 新版 agy 的 usage_update 带 _meta.antigravity.turnUsage（本轮累计）：相邻两帧相减就是单次请求的精确用量，
+//   直接产出精确点；轮末合计先扣除这些精确点，剩下的才走上面的分摊，对得上就不再产出。累计变小视为新一轮起点。
 // - 新一轮开头可能重发上一轮最后一次的 usage_update（used 相同）：本轮首个非零 used 与之相同则丢弃。
 //   适配器每次 prompt 新建一个，上一轮的值按 sessionId 记在模块级表里；即使误丢了本轮唯一的请求，
 //   PromptResponse 到达时仍会按本轮合计补发精确点。
@@ -109,6 +111,18 @@ export type AgyUsageInput =
   | { sessionUpdate: 'tool_call'; toolCallId?: string }
   | { type: 'prompt_response'; usage?: unknown };
 
+/** turnUsage 与 PromptResponse.usage 的字段相同 */
+const FIELDS = ['inputTokens', 'cachedWriteTokens', 'cachedReadTokens', 'outputTokens', 'thoughtTokens'] as const;
+type Counts = Record<(typeof FIELDS)[number], number>;
+const countsOf = (v: Obj): Counts => Object.fromEntries(FIELDS.map(k => [k, posNum(v[k])])) as Counts;
+const NONE = countsOf({});
+
+/** 从 _meta 取本轮累计用量；旧版没有 */
+export function turnUsageOf(raw: unknown): Obj | undefined {
+  const meta = isObj(raw) && isObj(raw._meta) && isObj(raw._meta.antigravity) ? raw._meta.antigravity.turnUsage : undefined;
+  return isObj(meta) ? meta : undefined;
+}
+
 interface TurnEntry {
   used: number;
   point: CachePoint;
@@ -120,7 +134,13 @@ export class AgyUsageAdapter {
   private model: string | null;
   private ctxWindow: number | null = null;
   private seq = 0;
-  private readonly entries: TurnEntry[] = [];
+  /** 需要在轮末分摊的估算点 */
+  private entries: TurnEntry[] = [];
+  /** 最近一个精确点，之后到达的工具归它 */
+  private exact?: CachePoint;
+  private cumulative = NONE;
+  /** 已按精确点产出的用量之和 */
+  private settled = NONE;
   private readonly seenTools = new Set<string>();
   private pendingTools: string[] = [];
   private readonly reasoningById = new Map<string, number>();
@@ -161,6 +181,8 @@ export class AgyUsageAdapter {
       const size = posNum(raw.size);
       if (size > 0) this.ctxWindow = size;
       const used = posNum(raw.used);
+      const totals = turnUsageOf(raw);
+      if (totals) return this.onTurnUsage(countsOf(totals), used);
       if (used <= 0) return [];
       // 新 turn 开头 agy 可能先重发一次上一 turn 最后一次的 usage_update（相同 used）：跳过，不计入本 turn
       if (
@@ -203,6 +225,10 @@ export class AgyUsageAdapter {
       if (!cid || this.seenTools.has(cid)) return [];
       this.seenTools.add(cid);
       const last = this.entries[this.entries.length - 1];
+      if (this.exact) {
+        this.exact = { ...this.exact, tools: [...this.exact.tools ?? [], cid] };
+        return [this.exact];
+      }
       if (!last) {
         // 还没收到 usage_update：暂存，等下一条 usage_update 挂上去
         this.pendingTools.push(cid);
@@ -221,13 +247,49 @@ export class AgyUsageAdapter {
     return [];
   }
 
+  private onTurnUsage(totals: Counts, used: number): CachePoint[] {
+    const reset = FIELDS.some(k => totals[k] < this.cumulative[k]);
+    const base = reset ? NONE : this.cumulative;
+    this.cumulative = totals;
+    const own = Object.fromEntries(FIELDS.map(k => [k, totals[k] - base[k]])) as Counts;
+    if (used > 0) rememberLastUsed(this.sessionId, used);
+    return this.settle(own);
+  }
+
+  /** 产出一个精确点并计入已结清的合计 */
+  private settle(own: Counts): CachePoint[] {
+    const context = own.inputTokens + own.cachedWriteTokens + own.cachedReadTokens;
+    if (context + own.outputTokens <= 0) return [];
+    this.settled = Object.fromEntries(FIELDS.map(k => [k, this.settled[k] + own[k]])) as Counts;
+    const tools = this.pendingTools;
+    this.pendingTools = [];
+    const id = `agy:${this.sessionId}:${this.turnId}:${++this.seq}`;
+    if (own.thoughtTokens > 0) this.reasoningById.set(id, own.thoughtTokens);
+    this.exact = {
+      id,
+      turn: 0,
+      input: own.inputTokens,
+      create: own.cachedWriteTokens,
+      read: own.cachedReadTokens,
+      rate: context > 0 ? (own.cachedReadTokens / context) * 100 : 0,
+      output: own.outputTokens,
+      at: Date.now(),
+      ...(tools.length ? { tools } : {}),
+      ...(this.model ? { model: this.model } : {}),
+    };
+    return [this.exact];
+  }
+
   private onPromptResponse(usage: unknown): CachePoint[] {
     if (!isObj(usage)) return [];
-    const totalInput = posNum(usage.inputTokens);
-    const totalCreate = posNum(usage.cachedWriteTokens);
-    const totalRead = posNum(usage.cachedReadTokens);
-    const totalOutput = posNum(usage.outputTokens);
-    const totalThought = posNum(usage.thoughtTokens);
+    const all = countsOf(usage);
+    const rest = Object.fromEntries(FIELDS.map(k => [k, Math.max(0, all[k] - this.settled[k])])) as Counts;
+    if (this.exact && this.entries.length === 0) return this.settle(rest);
+    const totalInput = rest.inputTokens;
+    const totalCreate = rest.cachedWriteTokens;
+    const totalRead = rest.cachedReadTokens;
+    const totalOutput = rest.outputTokens;
+    const totalThought = rest.thoughtTokens;
     const totalContext = totalInput + totalCreate + totalRead;
 
     const now = Date.now();

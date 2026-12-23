@@ -68,8 +68,9 @@ export function admissionWriter(store:DataStore,metrics?:Timings){
    // Reserve space for queue SQL, parameters and fence metadata below the storage limit.
    let bytes=0,count=0
    for(const {steps} of pending){
+    // The fence carries the event text once more, to be hashed by the storage thread.
     const body=steps.at(-1)?.params?.[2]
-    bytes+=8192+(typeof body==='string'?body.length*2:48000)
+    bytes+=8192+(typeof body==='string'?body.length*4:96000)
     if(bytes>1800000||count===100)break
     count++
    }

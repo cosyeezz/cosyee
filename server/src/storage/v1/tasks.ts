@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { hash as sha, randomUUID } from 'node:crypto'
 import type { DataStore as Store, Step } from './core.ts'
 
 // Trusted business code returns transaction steps; numeric contributions are the synthetic example.
@@ -11,13 +11,15 @@ export type Options = {
   timeoutMs?: number
   retryMs?: number
   maxAttempts?: number
+  // Awaited before each round so producers can go first. Must be bounded by the caller.
+  yieldTo?: (signal: AbortSignal) => Promise<void> | undefined
 }
 type Item = { id: string, value: number | Uint8Array, digest: string, attempts: number }
 type Result = { item: Item, amount?: number | Step[] }
 type Receipt = { digest: string, state: 'pending' | 'done' | 'dead', proof: string | null }
 const now = "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
 const ok = (status: string) => status === 'committed' || status === 'duplicate'
-const hash = (...parts: (string | number)[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+const hash = (...parts: (string | number)[]) => sha('sha256', JSON.stringify(parts), 'hex')
 const schema = [
   `CREATE TABLE IF NOT EXISTS tq_lease(business TEXT PRIMARY KEY, generation INTEGER NOT NULL, expires INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS tq_receipt(business TEXT, id TEXT, digest TEXT NOT NULL, state TEXT NOT NULL, proof TEXT, PRIMARY KEY(business,id))`,
@@ -28,17 +30,23 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS tq_event(business TEXT, id TEXT, value INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(business,id))`
 ].map(sql => ({ sql }))
 
+// The compiler target predates String.prototype.isWellFormed; Node 20 and later have it.
+const formed = (s: string) => (s as string & { isWellFormed(): boolean }).isWellFormed()
+
 function key(s: string) {
-  if (!s || s.length > 256 || /[\uD800-\uDFFF]/u.test(s) || s.includes('\0')) throw Error('invalid task key')
+  if (!s || s.length > 256 || !formed(s) || s.includes('\0')) throw Error('invalid task key')
   return s
 }
-function encode(value: number | string) {
-  // BLOB avoids SQLite numeric affinity and preserves embedded NUL characters.
-  return typeof value === 'string' ? Buffer.from(value, 'utf8') : value
-}
+// Stored as BLOB to avoid SQLite numeric affinity and preserve embedded NUL characters.
+// Bound as text: a small Uint8Array drags its whole pooled buffer through the size check and structuredClone.
+const slot = (value: number | string) => typeof value === 'string' ? 'CAST(? AS BLOB)' : '?'
+const addText = `INSERT INTO tq_pending(business,id,value,due) VALUES(?,?,${slot('')},${now})`
+const addNumber = `INSERT INTO tq_pending(business,id,value,due) VALUES(?,?,${slot(0)},${now})`
+const due = `SELECT p.id,p.value,p.attempts,r.digest FROM tq_pending p JOIN tq_receipt r USING(business,id)
+  WHERE p.business=? AND p.due<=${now} AND r.state='pending' ORDER BY p.due,p.id LIMIT ?`
 function message(business: string, id: string, value: number | string) {
   if (typeof value === 'string') {
-    if (value.length > 65536 || Buffer.byteLength(value) > 65536 || /[\uD800-\uDFFF]/u.test(value)) throw Error('invalid task payload')
+    if (value.length > 65536 || value.length > 21845 && Buffer.byteLength(value) > 65536 || !formed(value)) throw Error('invalid task payload')
   } else if (!Number.isSafeInteger(value)) throw Error('invalid task value')
   return hash(key(business), key(id), value)
 }
@@ -54,7 +62,7 @@ export async function initializeTasks(store:Store){
 export class TaskQueue {
   readonly business: string
   private readonly store: Store
-  private readonly opts: Required<Options>
+  private readonly opts: Required<Omit<Options,'yieldTo'>> & Pick<Options,'yieldTo'>
   private ready?: Promise<void>
   private controller?: AbortController
   private timer?: ReturnType<typeof setTimeout>
@@ -70,7 +78,7 @@ export class TaskQueue {
       compute: options.compute ?? (v => v), batch: bound(options.batch ?? 16, 32), leaseMs,
       timeoutMs: bound(options.timeoutMs ?? Math.min(1000, Math.floor(leaseMs / 2)), leaseMs - 1),
       scanMs: bound(options.scanMs ?? 2000), retryMs: bound(options.retryMs ?? 100),
-      maxAttempts: bound(options.maxAttempts ?? 5, 32)
+      maxAttempts: bound(options.maxAttempts ?? 5, 32), yieldTo: options.yieldTo
     }
   }
 
@@ -78,14 +86,21 @@ export class TaskQueue {
     return this.ready ??= initializeTasks(this.store).catch(error => { this.ready = undefined; throw error })
   }
 
-  async enqueue(id: string, value: number | string) {
+  // The two inserts of one task, for producers that commit them with their own rows.
+  // Commit them in one FULL transaction, then call notify().
+  prepare(id: string, value: number | string): Step[] {
     const b = this.business
-    const digest = message(b, id, value)
+    return [
+      { sql: `INSERT OR IGNORE INTO tq_receipt VALUES(?,?,?,'pending',NULL)`, params: [b,id,message(b, id, value)], expect: 1 },
+      { sql: typeof value === 'string' ? addText : addNumber, params: [b,id,value] }
+    ]
+  }
+  notify() { this.wake() }
+
+  async enqueue(id: string, value: number | string) {
+    const steps = this.prepare(id, value)
     await this.init()
-    const result = await this.store.write([
-      { sql: `INSERT OR IGNORE INTO tq_receipt VALUES(?,?,?,'pending',NULL)`, params: [b,id,digest], expect: 1 },
-      { sql: `INSERT INTO tq_pending(business,id,value,due) VALUES(?,?,?,${now})`, params: [b,id,encode(value)] }
-    ], { id: `tq:add:${hash(b,id)}`, durability: 'full' })
+    const result = await this.store.write(steps, { id: `tq:add:${hash(this.business,id)}`, durability: 'full' })
     if (ok(result.status)) this.wake()
     return result.status
   }
@@ -146,16 +161,20 @@ export class TaskQueue {
     const first = probe.rows[0]?.[0]
     if (!ok(probe.status) || !first || signal.aborted) return scanMs
     if (first.wait > 0) return Math.min(scanMs, first.wait)
+    await this.opts.yieldTo?.(signal)
+    if (signal.aborted) return scanMs
     const claim = await this.store.write([
       { sql: `INSERT INTO tq_lease VALUES(?,1,${now}+?) ON CONFLICT(business) DO UPDATE SET generation=generation+1,expires=excluded.expires WHERE expires<=${now} RETURNING generation,expires`, params: [b,leaseMs], expect: 1 },
-      { sql: `SELECT p.id,p.value,p.attempts,r.digest FROM tq_pending p JOIN tq_receipt r USING(business,id)
-              WHERE p.business=? AND p.due<=${now} AND r.state='pending' ORDER BY p.due,p.id LIMIT ?`, params: [b,batch] }
-    ], { id: `tq:claim:${randomUUID()}`, durability: 'full' })
+      { sql: due, params: [b,batch] }
+    ], { id: `tq:claim:${randomUUID()}`, durability: 'full', priority: 3 })
     if (!ok(claim.status)) return scanMs
-    const { generation, expires } = claim.rows[0][0]
-    const items: Item[] = claim.rows[1]
-    const results: Result[] = []
+    const { generation } = claim.rows[0][0]
+    let expires: number = claim.rows[0][0].expires
+    let items: Item[] = claim.rows[1]
+    let worked = false
     try {
+     for (;;) {
+      const results: Result[] = []
       for (const item of items) {
         if (signal.aborted || Date.now() + timeoutMs >= expires) break
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
@@ -188,14 +207,25 @@ export class TaskQueue {
           results.push({ item })
         }
       }
-      if (results.length && !signal.aborted) await this.finish(generation, results, signal)
+      if (!results.length || signal.aborted) break
+      worked = true
+      const next = await this.finish(generation, results, signal, results.length === items.length)
+      if (!next) break
+      expires = next.expires
+      items = next.items
+      // Nothing was due inside the finishing transaction, which also released the lease.
+      if (!expires) return 0
+      await this.opts.yieldTo?.(signal)
+     }
     } finally {
-      await this.store.write([{ sql: 'UPDATE tq_lease SET expires=0 WHERE business=? AND generation=?', params: [b,generation], expect: 1 }], { id: `tq:release:${randomUUID()}`, durability: 'full' })
+      if (expires) await this.store.write([{ sql: 'UPDATE tq_lease SET expires=0 WHERE business=? AND generation=?', params: [b,generation], expect: 1 }], { id: `tq:release:${randomUUID()}`, durability: 'full', priority: 3 })
     }
-    return results.length ? 0 : scanMs
+    return worked ? 0 : scanMs
   }
 
-  private async finish(generation: number, results: Result[], signal: AbortSignal): Promise<void> {
+  // With `more`, the same commit also claims the next batch, or releases the lease when nothing is due.
+  // Undefined means the caller must release the lease itself.
+  private async finish(generation: number, results: Result[], signal: AbortSignal, more = false): Promise<{ expires: number, items: Item[] } | undefined> {
     if (signal.aborted) return
     const b = this.business
     const proof = `tq:finish:${randomUUID()}`
@@ -218,9 +248,12 @@ export class TaskQueue {
       steps.push({ sql: `UPDATE tq_receipt SET state=?,proof=? WHERE business=? AND id=? AND digest=? AND state='pending'`, params: [amount === undefined ? 'dead' : 'done',proof,b,id,digest], expect: 1 })
     }
     // Last statement fences the entire transaction, including time spent queued.
-    steps.push({ sql: `UPDATE tq_lease SET expires=expires WHERE business=? AND generation=? AND expires>${now}`, params: [b,generation], expect: 1 })
-    const r = await this.store.write(steps, { id: proof, durability: 'full' })
-    if (ok(r.status)) return
+    if (more) steps.push({ sql: due, params: [b,this.opts.batch] },
+      { sql: `UPDATE tq_lease SET expires=CASE WHEN EXISTS(SELECT 1 FROM tq_pending WHERE business=? AND due<=${now}) THEN ${now}+? ELSE 0 END
+        WHERE business=? AND generation=? AND expires>${now} RETURNING expires`, params: [b,this.opts.leaseMs,b,generation], expect: 1 })
+    else steps.push({ sql: `UPDATE tq_lease SET expires=expires WHERE business=? AND generation=? AND expires>${now}`, params: [b,generation], expect: 1 })
+    const r = await this.store.write(steps, { id: proof, durability: 'full', priority: 3 })
+    if (ok(r.status)) return more ? { items: r.rows.at(-2)!, expires: r.rows.at(-1)![0].expires } : undefined
     // Never split stale claims or ambiguous commits. Business expect failures are conflicts too.
     if (r.status === 'conflict') {
       const lease = await this.store.read([{ sql: `SELECT 1 FROM tq_lease WHERE business=? AND generation=? AND expires>${now}`, params: [b,generation] }])
@@ -229,7 +262,8 @@ export class TaskQueue {
       (r.status !== 'rolledBack' || [5,6,10,13].includes((r.code ?? 0) & 255))) throw Error(r.status)
     if (results.length === 1) {
       if (results[0].amount === undefined) throw Error(r.status)
-      return this.finish(generation, [{ item: results[0].item }], signal)
+      await this.finish(generation, [{ item: results[0].item }], signal)
+      return
     }
     const mid = Math.floor(results.length / 2)
     await this.finish(generation, results.slice(0,mid), signal)
@@ -240,7 +274,7 @@ export class TaskQueue {
 // Append to the source business transaction. No forwarding loop or network transport.
 export function stageEvent(business: string, id: string, value: number | string): Step {
   const digest = message(business,id,value)
-  return { sql: 'INSERT INTO tq_event VALUES(?,?,?,?)', params: [business,id,encode(value),digest], expect: 1 }
+  return { sql: `INSERT INTO tq_event VALUES(?,?,${slot(value)},?)`, params: [business,id,value,digest], expect: 1 }
 }
 export async function reconcileEvent(source: Store, target: TaskQueue, id: string) {
   const receipt = await target.receipt(id)

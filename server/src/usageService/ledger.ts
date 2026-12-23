@@ -1,11 +1,13 @@
 import {archiveGroup} from './archivegroup.ts'
 import {ArchiveChannel,archiveFence,gateSchema,scopeKey,type ArchiveGate} from './archivegate.ts'
-import {modelName} from './model.ts'
+import {labelText,modelName} from './model.ts'
+import {factOf} from './event.ts'
+import {factSchema,factStep} from './facts.ts'
 import {admissionWriter,type Timings} from './admission.ts'
-import {AsyncLocalStorage} from 'node:async_hooks'
 import {hash as sha,randomUUID} from 'node:crypto'
 import {TaskQueue,type DataStore,type Step} from '../storage/v1/index.ts'
 import {project} from './summary.ts'
+import {encode,type Encoded} from './encode.ts'
 import {authority,requestKey,canonical,fields,type Acceptance,type UsageEvent,type UsageSink,type PriceEvidence} from './v1.ts'
 export const day=86400000
 // One-shot SHA-256: same bytes as createHash().update().digest(), without a Hash object per call.
@@ -22,7 +24,7 @@ const expiryTable='CREATE TABLE IF NOT EXISTS usage_expired(k TEXT PRIMARY KEY,v
 const coldSchema=[...base,expiryTable]
 const hotSchema=[...base,...gateSchema,
  `CREATE TABLE IF NOT EXISTS admission(k TEXT PRIMARY KEY,v INTEGER,fingerprint TEXT,owner TEXT)`,
- `CREATE TABLE IF NOT EXISTS staging(id TEXT PRIMARY KEY,hash TEXT,body TEXT) WITHOUT ROWID`,
+ `CREATE TABLE IF NOT EXISTS staging(id TEXT PRIMARY KEY,hash TEXT,body TEXT)`,
  `CREATE TABLE IF NOT EXISTS head(k TEXT PRIMARY KEY,t INTEGER,v INTEGER,h TEXT,owner TEXT,quality INTEGER,source TEXT,location TEXT,changed INTEGER,request TEXT)`,
  `CREATE INDEX IF NOT EXISTS requestkey ON head(request)`,
  `CREATE INDEX IF NOT EXISTS latestchange ON head(changed)`,
@@ -37,7 +39,8 @@ const hotSchema=[...base,...gateSchema,
 const summarySchema=[`CREATE TABLE IF NOT EXISTS aggregateWatermark(seq INTEGER)`,
  `INSERT INTO aggregateWatermark SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM aggregateWatermark)`,
  `CREATE TABLE IF NOT EXISTS applied(k TEXT PRIMARY KEY,v INTEGER,h TEXT,bucket TEXT,amounts TEXT)`,
- `CREATE TABLE IF NOT EXISTS totals(bucket TEXT,metric TEXT,n INTEGER CHECK(typeof(n)='integer'),PRIMARY KEY(bucket,metric))`]
+ `CREATE TABLE IF NOT EXISTS totals(bucket TEXT,metric TEXT,n INTEGER CHECK(typeof(n)='integer'),PRIMARY KEY(bucket,metric))`,
+ ...factSchema]
 // Prepared schemas are immutable per store instance; a reopened store is a new instance.
 const preparedSchemas=new WeakMap<DataStore,Set<string>>()
 export async function ensureSchema(db:DataStore,sql:string[],priority=2){
@@ -75,8 +78,8 @@ const numeric=(n:any)=>Number.isFinite(n)&&n>=0&&n<=Number.MAX_SAFE_INTEGER
 export function valid(e:UsageEvent){
  if(!safe(e,'v eventId requestId logicalId attempt revision occurredAt source identity provider grain execution status errorCode raw measures normalizer timings actual')||e.v!==1)return false
  const x=e.execution
- if(!safe(x,'machine node engine account accountType purpose session parent task turn operation tool relatedSession configuredModel model effort tier region')||![x.machine,x.node,x.engine,x.account,x.accountType,x.purpose,e.eventId,e.requestId,e.logicalId,e.source,e.normalizer,e.errorCode??'none'].every(identifier))return false
- if(!Object.entries(x).every(([k,v])=>k==='model'||k==='configuredModel'?modelName(v):identifier(v)))return false
+ if(!safe(x,'machine node engine account accountType purpose session parent task turn operation tool agent relatedSession configuredModel model effort tier region')||![x.machine,x.node,x.engine,x.account,x.accountType,x.purpose,e.eventId,e.requestId,e.logicalId,e.source,e.normalizer,e.errorCode??'none'].every(identifier))return false
+ if(!Object.entries(x).every(([k,v])=>k==='model'||k==='configuredModel'?modelName(v):k==='agent'?labelText(v):identifier(v)))return false
  if(![e.attempt,e.revision,e.occurredAt].every(n=>Number.isSafeInteger(n)&&n>0)||e.occurredAt>8640000000000000)return false
  if(!['request','turn','reconciliation'].includes(e.grain)||!['sent','success','failed','cancelled','unknown'].includes(e.status))return false
  if(e.identity==='provider'?(!safe(e.provider,'namespace key')||!identifier(e.provider?.namespace)||!identifier(e.provider?.key)):e.identity!=='local'||e.provider!==undefined)return false
@@ -91,7 +94,17 @@ export class Ledger implements UsageSink {
  db:Partitions;queue:TaskQueue;price:(e:UsageEvent)=>PriceEvidence
  private timer?:ReturnType<typeof setTimeout>;private active?:Promise<void>;failure?:string
  private ready=false
- private fence=new AsyncLocalStorage<Step[]>()
+ private readonly group:ReturnType<typeof admissionWriter>
+ // Background work steps aside for producer bursts, never longer than this per round.
+ private burst=0
+ private async yieldTo(signal?:AbortSignal){
+  const end=performance.now()+400
+  while(!signal?.aborted){
+   const at=performance.now(),wait=this.inflight>=16?10:this.burst+15-at
+   if(wait<=0||at>=end)return
+   await new Promise<void>(resolve=>setTimeout(resolve,Math.min(wait,end-at)))
+  }
+ }
  readonly maintenance?:Maintenance
  private leaseMs:number
  private readonly gate?:ArchiveGate
@@ -115,16 +128,9 @@ export class Ledger implements UsageSink {
    return await this.archive(clock,size,trace,grouped)
   },options)
   this.db=db;this.price=price
-  const hot=db.hot,group=admissionWriter(hot,timings)
-  const scoped:DataStore={read:hot.read.bind(hot),transaction:hot.transaction.bind(hot),lookup:hot.lookup.bind(hot),write:(steps,options)=>{
-   const fence=this.fence.getStore()
-   if(!fence?.length)return hot.write(steps,options)
-   // Frozen v1 initializes before accepting producers. Only the scoped enqueue
-   // may consume these steps; never infer transaction purpose from an operation ID.
-   if(options.durability!=='full'||steps.length!==2||steps.some(s=>s.group||!/^\s*INSERT\b/i.test(s.sql)))throw Error('unsupported producer transaction')
-   return group([...steps,...fence.splice(0)])
-  }}
-  this.queue=new TaskQueue(scoped,'usage.v1',{batch:24,scanMs:500,handle:async(hash,id,signal)=>{
+  const hot=db.hot
+  this.group=admissionWriter(hot,timings)
+  this.queue=new TaskQueue(hot,'usage.v1',{batch:32,scanMs:500,yieldTo:signal=>this.yieldTo(signal),handle:async(hash,id,signal)=>{
    // Claims are retained by Storage. Only an opaque digest may appear in their result.
    const [row]=await read(hot,'SELECT body FROM staging WHERE id=? AND hash=?',id,hash)
    signal.throwIfAborted()
@@ -134,12 +140,25 @@ export class Ledger implements UsageSink {
    return [...this.steps(event),{sql:'DELETE FROM staging WHERE id=? AND hash=?',params:[id,hash],expect:1}]
   }})
  }
- async start(){await ensureSchema(this.db.hot,hotSchema);await ensureSchema(this.db.summary,summarySchema);await this.queue.start();if(this.gate)this.channel.start(this.gate);this.ready=true;this.tick();this.maintenance?.start()}
+ async start(){await ensureSchema(this.db.hot,hotSchema);await ensureSchema(this.db.summary,summarySchema);await this.queue.start();if(this.gate)this.channel.start(this.gate);this.ready=true;this.factsReady=this.rebuildFacts();this.tick();this.maintenance?.start()}
  private tick(delay=150){
   this.timer=setTimeout(()=>{
    let next=150
-   this.active=this.flush().then(n=>{this.failure=undefined;if(n===32)next=5},()=>{this.failure='summary unavailable'}).finally(()=>{if(this.timer)this.tick(next)})
+   this.active=this.yieldTo().then(()=>this.flush()).then(n=>{this.failure=undefined;if(n===64)next=5},()=>{this.failure='summary unavailable'}).finally(()=>{if(this.timer)this.tick(next)})
   },delay);this.timer.unref()
+ }
+ // Readers of the per-request projection wait for this. Only databases older than the projection have work here.
+ factsReady:Promise<void>=Promise.resolve()
+ private async rebuildFacts(){
+  const {hot,summary}=this.db
+  while(!this.closing)try{
+   const [state]=await read(summary,'SELECT cursor,done FROM facts_state')
+   if(state.done)return
+   await this.yieldTo()
+   const rows=await read(hot,'SELECT k,v,body FROM detail WHERE k>? ORDER BY k LIMIT 256',state.cursor)
+   const facts=rows.flatMap(({k,v,body}:any)=>{const fact=factOf(JSON.parse(body).event);return fact?[{k,v,fact}]:[]})
+   await commit(summary,[...(facts.length?[factStep(facts)]:[]),{sql:'UPDATE facts_state SET cursor=?,done=?',params:[rows.at(-1)?.k??state.cursor,rows.length<256?1:0]}],undefined,4)
+  }catch{await new Promise<void>(resolve=>{setTimeout(resolve,1000).unref()})}
  }
  private inflight=0
  private waiting:Array<()=>void>=[]
@@ -151,47 +170,52 @@ export class Ledger implements UsageSink {
   await this.maintenance?.stop()
   this.channel.stop()
   if(this.inflight)await new Promise<void>(resolve=>{this.drained=resolve})
-  await this.queue.stop();await this.active
+  await this.queue.stop();await this.active;await this.factsReady
  }
  async submit(event:UsageEvent):Promise<Acceptance>{
   if(!this.ready||this.closing||this.inflight+this.waiting.length>=192)return 'overloaded'
-  let body:string
-  try{
-   body=JSON.stringify(event)
+  let text=encode(event)
+  if(!text)try{
+   let body=JSON.stringify(event)
    if(Buffer.byteLength(body)>24000)return 'rejected'
    event=JSON.parse(body);if(!valid(event))return 'rejected'
    event=ordered(event);body=JSON.stringify(event)
+   text={body,fingerprint:JSON.stringify(event.identity==='provider'?{...event,eventId:undefined,source:undefined,requestId:undefined}:{...event,eventId:undefined}),request:requestKey(event),owner:authority(event)}
   }catch{return 'rejected'}
+  // The caller may mutate its object while this request waits for a slot.
+  const {eventId,revision}=event
   // Keep the overall bound at 192; let a 100-way burst share one FULL commit.
   if(this.closing||this.inflight+this.waiting.length>=192)return 'overloaded'
   const at=this.timings?performance.now():0
   if(this.inflight>=100)await new Promise<void>(resume=>this.waiting.push(resume))
   else this.inflight++
   this.timings?.queue.push(performance.now()-at)
-  try{return await this.admit(event,body)}finally{
+  try{return await this.admit(eventId,revision,text)}finally{
    const next=this.waiting.shift()
-   if(next)next();else if(--this.inflight===0)this.drained?.()
+   if(next)next()
+   else{
+    if(--this.inflight===15)this.burst=performance.now()
+    if(this.inflight===0)this.drained?.()
+   }
   }
  }
- private async admit(event:UsageEvent,body:string):Promise<Acceptance>{
+ private async admit(eventId:string,v:number,{body,fingerprint:print,request,owner:who}:Encoded):Promise<Acceptance>{
   // submit already parsed canonical JSON. Omitting observer-only fields preserves
   // canonical order recursively, without a second sorted traversal of every measure.
-  const hot=this.db.hot,k=key(event),v=event.revision,owner=digest(authority(event))
-  const {eventId}=event
-  const fingerprint=digest(JSON.stringify(event.identity==='provider'
-   ? {...event,eventId:undefined,source:undefined,requestId:undefined}
-   : {...event,eventId:undefined}))
+  // The storage thread hashes the three keys; here they are needed only to explain a conflict.
+  const hot=this.db.hot
   // Attach the request fence to the queue write, not a separate preflight commit.
-  const fence:Step={sql:`INSERT INTO admission VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,fingerprint=excluded.fingerprint WHERE admission.v<excluded.v AND admission.owner=excluded.owner`,params:[k,v,fingerprint,owner],expect:1}
+  const fence:Step={sql:`INSERT INTO admission VALUES(sha256_hex(?),?,sha256_hex(?),sha256_hex(?)) ON CONFLICT(k) DO UPDATE SET v=excluded.v,fingerprint=excluded.fingerprint WHERE admission.v<excluded.v AND admission.owner=excluded.owner`,params:[request,v,print,who],expect:1}
   const hash=digest(body),stage:Step={sql:'INSERT INTO staging VALUES(?,?,?)',params:[eventId,hash,body],expect:1}
-  const receiptDigest=()=>digest(JSON.stringify(['usage.v1',event.eventId,hash]))
-  const s=await this.fence.run([fence,stage],()=>this.queue.enqueue(event.eventId,hash))
-  const lookup=async()=>{const t=performance.now();try{return await this.queue.receipt(event.eventId)}finally{this.timings?.lookup.push(performance.now()-t)}}
+  const receiptDigest=()=>digest(JSON.stringify(['usage.v1',eventId,hash]))
+  const {status:s}=await this.group([...this.queue.prepare(eventId,hash),fence,stage])
+  if(s==='committed'||s==='duplicate')this.queue.notify()
+  const lookup=async()=>{const t=performance.now();try{return await this.queue.receipt(eventId)}finally{this.timings?.lookup.push(performance.now()-t)}}
   if(s==='conflict'){
    const receipt=await lookup()
    if(receipt)return receipt.digest===receiptDigest()?'duplicate':'conflict'
-   const [a]=await read(hot,'SELECT * FROM admission WHERE k=?',k)
-   return a&&((v===a.v&&a.fingerprint===fingerprint)||(v<a.v&&a.owner===owner))?'duplicate':'conflict'
+   const [a]=await read(hot,'SELECT * FROM admission WHERE k=?',digest(request))
+   return a&&((v===a.v&&a.fingerprint===digest(print))||(v<a.v&&a.owner===digest(who)))?'duplicate':'conflict'
   }
   if(s==='unknown'){const proof=await lookup();return !proof?'unknown':proof.digest===receiptDigest()?'committed':'conflict'}
   return s==='committed'||s==='duplicate'||s==='overloaded'?s:'rejected'
@@ -214,17 +238,19 @@ export class Ledger implements UsageSink {
  }
  async flush(){
   const {hot,summary}=this.db
-  const rows=await read(hot,'SELECT d.* FROM pending p JOIN detail d USING(k,v,h) ORDER BY p.queued LIMIT 32')
+  const rows=await read(hot,'SELECT d.* FROM pending p JOIN detail d USING(k,v,h) ORDER BY p.queued LIMIT 64')
   if(!rows.length)return
-  const steps:Step[]=[],acks:Step[]=[]
+  const steps:Step[]=[],acks:Step[]=[],facts:Parameters<typeof factStep>[0][number][]=[]
   for(const {k,v,h,body} of rows){
-   const {bucket,amounts}=project(JSON.parse(body)),encoded=canonical(amounts)
+   const detail=JSON.parse(body),{bucket,amounts}=project(detail),encoded=canonical(amounts),fact=factOf(detail.event)
+   if(fact)facts.push({k,v,fact})
    for(const [sign,source,params] of [['-',`SELECT bucket,amounts FROM applied WHERE k=? AND v<?`,[k,v]],['',`SELECT ? bucket,? amounts WHERE NOT EXISTS(SELECT 1 FROM applied WHERE k=? AND v>=?)`,[bucket,encoded,k,v]]] as const){
     steps.push({sql:`INSERT INTO totals SELECT bucket,j.key,${sign}CAST(j.value AS INTEGER) FROM (${source}),json_each(amounts) j WHERE true ON CONFLICT(bucket,metric) DO UPDATE SET n=n+excluded.n`,params:[...params]})
    }
    steps.push({sql:`INSERT INTO applied VALUES(?,?,?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v,h=excluded.h,bucket=excluded.bucket,amounts=excluded.amounts WHERE applied.v<excluded.v`,params:[k,v,h,bucket,encoded]})
    acks.push({sql:'DELETE FROM pending WHERE k=? AND v=? AND h=?',params:[k,v,h]})
   }
+  if(facts.length)steps.push(factStep(facts))
   steps.push({sql:'UPDATE aggregateWatermark SET seq=seq+1'})
   await commit(summary,steps,'aggregate:'+digest(canonical(acks)))
   await commit(hot,acks)

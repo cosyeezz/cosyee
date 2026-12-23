@@ -37,7 +37,8 @@ it.each(['codebuddy', 'kirocli'] as const)('%s 自动与连续手动压缩只标
     if (m.method !== method) return false;
     c.reply(m, success);
     if (type === 'kirocli') c.update({ sessionUpdate: 'session_info_update',
-      _meta: { kiro: { kind: 'context_usage', usagePercentage: 20 } } });
+      _meta: { kiro: { kind: 'context_usage', usagePercentage: 15.625,
+        breakdown: { conversation: { tokens: 20_000, percent: 15.625 } } } } });
     else c.update(usage(20_000));
     c.update(marker);
     return true;

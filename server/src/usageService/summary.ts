@@ -8,7 +8,7 @@ export type Summary={total:Totals;own:Totals;children:number;groups:Record<Dimen
 export interface SummaryQuery {summary(filter:SummaryFilter,signal?:AbortSignal):Promise<Summary>}
 export function project(d:Detail){
  const e=d.event,x=e.execution
- const bucket=canonical({day:Math.floor(e.occurredAt/86400000),...x,operation:undefined,turn:undefined,tool:undefined,status:e.status,grain:e.grain})
+ const bucket=canonical({day:Math.floor(e.occurredAt/86400000),...x,operation:undefined,turn:undefined,tool:undefined,agent:undefined,status:e.status,grain:e.grain})
  const amounts:Totals={count:'1'}
  if(e.grain==='request'){
   for(const field of fields){const m=e.measures[field];if(m&&m.value!==null){amounts[field]=String(Math.round(m.value*(field==='credits'?1e6:1)));amounts[field+'.known']='1'}}
@@ -20,7 +20,7 @@ export function project(d:Detail){
 }
 export function accumulator(filter:SummaryFilter){
  const {from=0,until=8640000000000000,session,descendants,rankBy='count',top=100,...where}=filter
- if(from%86400000||until%86400000||until<=from||!Number.isInteger(top)||top<1||top>1000||filter.tool||filter.turn||filter.operation)throw Error('expected UTC day range and supported dimensions')
+ if(from%86400000||until%86400000||until<=from||!Number.isInteger(top)||top<1||top>1000||filter.tool||filter.agent||filter.turn||filter.operation)throw Error('expected UTC day range and supported dimensions')
  const dimensions:Dimension[]=['day','machine','account','session','task','engine','model','purpose','status']
  const groups=new Map(dimensions.map(name=>[name,new Map<string|null,Totals>()]))
  const total:Totals={},own:Totals={},children=new Set<string>()

@@ -129,6 +129,12 @@ test('历史汇总、分页、权限、故障与取消', async ({onTestFinished}
    const originalAllows=access.allows
    access.allows=x=>!!x.session&&originalAllows(x)
    try{assert.equal((await port.query(all,signal)).sessionlessRequests,0)}finally{access.allows=originalAllows}
+   // The ledger source does not repeat its reported amounts in raw, so the detail page reads them from measures.
+   const own=event(200);own.source='ledger';own.raw={};own.occurredAt=now
+   own.measures={input:{value:7,quality:'reported'},output:{value:9,quality:'estimated'}}
+   await submit(own);await settle()
+   const latest=await port.query(all,signal),shown=await port.detail({...all,snapshot:latest.snapshot},latest.rows[0].id,signal)
+   assert.deepEqual(shown.measures.filter(m=>m.value!=null).map(m=>[m.value,m.raw]),[[7,7],[9,null]])
    const cancelled=new AbortController();cancelled.abort();await assert.rejects(port.query(q,cancelled.signal),{name:'AbortError'})
 
   }finally{await ledger.stop();for(const store of stores.values())await store.close()}

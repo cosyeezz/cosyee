@@ -7,7 +7,7 @@ const WHOLE = new Set(['skill', 'task', 'agent', 'agentresult', 'taskoutput', 'i
 
 const kinds: readonly (readonly [ToolKind, RegExp])[] = [
   ['web', /web|fetch|browser|url/],
-  ['command', /bash|shell|terminal|command|execute|^exec|^run_|write_stdin|manage_task/],
+  ['command', /bash|shell|pwsh|terminal|command|execute|^exec|^run_|write_stdin|manage_task/],
   ['search', /grep|glob|search|find|list_dir|list_files|^ls$/],
   ['read', /read|view|^cat$|open_file/],
 ];

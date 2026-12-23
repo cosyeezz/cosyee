@@ -43,7 +43,7 @@ export interface LedgerStoreOptions {
   maxQueue?: number;
 }
 
-function requestFromRow(row: Record<string, unknown>): LedgerRequest {
+export function requestFromRow(row: Record<string, unknown>): LedgerRequest {
   return {
     backend: row.backend as LedgerBackend,
     id: String(row.id),
@@ -67,6 +67,23 @@ function requestFromRow(row: Record<string, unknown>): LedgerRequest {
     estimated: Number(row.estimated) !== 0,
     allocated: Number(row.allocated) !== 0,
     ...(Number(row.credits) > 0 ? { credits: Number(row.credits) } : {}),
+  };
+}
+
+export function snapshotFromRow(row: Record<string, unknown>): LedgerSnapshot {
+  return {
+    backend: row.backend as LedgerBackend,
+    account: String(row.account),
+    accountKind: row.account_kind as LedgerAccountKind,
+    kind: row.kind as LedgerWindowKind,
+    group: row.grp === null || row.grp === undefined ? null : String(row.grp),
+    at: Number(row.at),
+    percent: Number(row.percent),
+    resetsAt: row.resets_at === null || row.resets_at === undefined ? null : Number(row.resets_at),
+    windowMs: row.window_ms === null || row.window_ms === undefined ? null : Number(row.window_ms),
+    source: row.source === 'event' ? 'event' : 'probe',
+    used: row.used === null || row.used === undefined ? null : Number(row.used),
+    limit: row.limit === null || row.limit === undefined ? null : Number(row.limit),
   };
 }
 
@@ -475,20 +492,7 @@ export class LedgerStore implements LedgerSink {
 
     try {
       const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-      return rows.map((row) => ({
-        backend: row.backend as LedgerBackend,
-        account: String(row.account),
-        accountKind: row.account_kind as LedgerAccountKind,
-        kind: row.kind as LedgerWindowKind,
-        group: row.grp === null || row.grp === undefined ? null : String(row.grp),
-        at: Number(row.at),
-        percent: Number(row.percent),
-        resetsAt: row.resets_at === null || row.resets_at === undefined ? null : Number(row.resets_at),
-        windowMs: row.window_ms === null || row.window_ms === undefined ? null : Number(row.window_ms),
-        source: row.source === 'event' ? 'event' : 'probe',
-        used: row.used === null || row.used === undefined ? null : Number(row.used),
-        limit: row.limit === null || row.limit === undefined ? null : Number(row.limit),
-      }));
+      return rows.map(snapshotFromRow);
     } catch (e) {
       this.disable('查询快照失败', e);
       return [];

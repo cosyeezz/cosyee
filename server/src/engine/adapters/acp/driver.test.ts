@@ -1,8 +1,10 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { zstdCompressSync } from 'node:zlib';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import type { EngineUsage } from '@cosyee/shared';
 import type { DriverEvent, DriverStart, EngineDriver } from '../../contract.js';
 import { createAcpDriver } from './driver.js';
@@ -24,6 +26,7 @@ const emit = (event: DriverEvent) => f.events.push(event);
 const events = <K extends DriverEvent['kind']>(kind: K) =>
   f.events.filter((e): e is Extract<DriverEvent, { kind: K }> => e.kind === kind)
     .map(e => e.data as Extract<DriverEvent, { kind: K }>['data']);
+const uses = () => events('message').flatMap(m => ((m as Json).message?.content ?? []) as Json[]).filter(c => c.type === 'tool_use');
 const ended = () => vi.waitFor(() => expect(events('turn.end')).toHaveLength(1), { interval: 5 });
 afterEach(async () => {
   vi.useRealTimers();
@@ -206,7 +209,8 @@ it('Kiro 忽略 load 回放，credits 和百分比不冒充精确 token', async 
   await ended();
   expect(events('usage')).toMatchObject([{ input: null, output: null, cacheWrite: null, cacheRead: null,
     amounts: [{ unit: 'credit', value: 0.5 }] }]);
-  expect(await s.context!()).toMatchObject({ usedTokens: 130000, percent: 13, estimated: true });
+  // 没有明细就反推不出窗口，标未知，不拿默认窗口冒充。
+  expect(await s.context!()).toMatchObject({ usedTokens: null, windowTokens: null, percent: 13, estimated: true });
   expect((await driver.models(spec.account))[0].efforts).toEqual([]);
 });
 
@@ -479,4 +483,332 @@ it('未知账号返回 ACCOUNT_NOT_FOUND，禁用账号返回 ACCOUNT_UNAVAILABL
   await setup('codebuddy');
   await expect(f.adapter.site('missing', 'host')).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
   await expect(f.adapter.site('bad', 'host')).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+});
+
+const recall = { name: 'tool_result_search', category: 'read', description: '回查', inputSchema: { type: 'object' } } as const;
+const background = () => events('background').map(e => e.tasks.map(t => [t.taskId, t.state]));
+
+it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 后台命令列出编号、命令、用途和输出位置，结束状态只报一次', async type => {
+  const spec = await setup(type);
+  const s = await driver.start(spec, emit);
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await s.prompt(turn());
+  f.child.startJob('job');
+  await vi.waitFor(() => expect(background().at(-1)).toEqual([['job', 'running']]), { interval: 5 });
+  await vi.waitFor(() => expect(events('background').at(-1)!.tasks[0]).toMatchObject({ taskId: 'job', toolUseId: 'run_command_job',
+    command: 'sleep job', startedAt: expect.any(Number), ...(type !== 'dsh' && { description: '后台' }),
+    ...(type !== 'codebuddy' && { outputPath: expect.stringMatching(/job\.log$/) }) }), { interval: 5 });
+  const finish = f.child.jobs.get('job')!;
+  finish('failed');
+  finish('failed');
+  await vi.waitFor(() => expect(background().at(-1)).toEqual([['job', 'failed']]), { interval: 5 });
+  expect(events('background').at(-1)!.tasks[0].endedAt).toEqual(expect.any(Number));
+  await new Promise(r => setTimeout(r, 50));
+  expect(background().filter(tasks => tasks.some(t => t[1] === 'failed'))).toHaveLength(1);
+  // 已结束和不存在的编号都不能谎报停掉。
+  expect(await s.stopBackground!('job')).toBe(false);
+  expect(await s.stopBackground!('none')).toBe(false);
+  f.gate('hold').release();
+  await ended();
+});
+
+it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 回合外的后台状态不丢，停止后报已停止，关闭会话时清空列表', async type => {
+  const spec = await setup(type);
+  const s = await driver.start(spec, emit);
+  f.child.startJob('one');
+  f.child.startJob('two');
+  await vi.waitFor(() => expect(background().at(-1)).toEqual([['one', 'running'], ['two', 'running']]), { interval: 5 });
+  expect(await s.stopBackground!('one')).toBe(true);
+  expect(background().flat().filter(t => t[1] === 'stopped')).toEqual([['one', 'stopped']]);
+  await s.close();
+  expect(background().at(-1)!.filter(t => t[1] === 'running')).toEqual([]);
+  expect(events('turn.start')).toEqual([]);
+});
+
+it.each(['codebuddy', 'kirocli'] as const)('%s 停止没有得到确认时返回 false，任务仍在列表里', async type => {
+  const spec = await setup(type);
+  const s = await driver.start(spec, emit);
+  f.child.startJob('job');
+  await vi.waitFor(() => expect(background().at(-1)).toEqual([['job', 'running']]), { interval: 5 });
+  f.intercept = (m, c) => {
+    if (!/cancelBackgroundTask|job.cancel/.test(m.method)) return false;
+    c.reply(m, type === 'codebuddy' ? { outcome: 'failed' } : { jobs: [{ id: 'job', confirmed: false }] });
+    return true;
+  };
+  expect(await s.stopBackground!('job')).toBe(false);
+  expect(background().at(-1)).toEqual([['job', 'running']]);
+});
+
+it('CodeBuddy 自发回合按真实协议开始和结束，读到的真实用量记在本回合', async () => {
+  const spec = await setup('codebuddy');
+  const s = await driver.start(spec, emit);
+  const log = path.join(spec.account.home, '.codebuddy', 'projects', 'p');
+  mkdirSync(log, { recursive: true });
+  const rows = (...list: Json[]) => appendFileSync(path.join(log, f.child.sid + '.jsonl'), list.map(r => JSON.stringify(r) + '\n').join(''));
+  const start = (requestId: string) => f.child.update({ sessionUpdate: 'session_info_update', _meta: { 'codebuddy.ai/unsolicitedTurn': { requestId, reason: 'background_drain' } } });
+  const end = (requestId: string) => f.child.update({ sessionUpdate: 'session_end', stopReason: 'end_turn', _meta: { 'codebuddy.ai/requestId': requestId } });
+  f.child.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '轮外' } });
+  start('r1');
+  start('r1');
+  f.child.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '续跑' } });
+  await vi.waitFor(() => expect(events('turn.start')).toMatchObject([{ startedBy: 'engine', messageIds: [] }]), { interval: 5 });
+  await expect(s.prompt(turn())).rejects.toMatchObject({ code: 'CONFLICT' });
+  end('other');
+  rows({ type: 'message', role: 'assistant', providerData: { messageId: 'real', model: 'm', rawUsage: { prompt_tokens: 70, completion_tokens: 3 } } },
+    { type: 'context-usage', contextTokens: 73 });
+  end('r1');
+  await ended();
+  expect(events('turn.end')[0]).toMatchObject({ outcome: 'ok', text: '续跑' });
+  expect(events('usage')).toMatchObject([{ turnId: events('turn.start')[0].turnId, input: 70, output: 3, model: 'm', final: true }]);
+  expect(await s.context!()).toMatchObject({ usedTokens: 73, estimated: false });
+  expect(await s.context!()).not.toHaveProperty('compactAt');
+});
+
+it('CodeBuddy 同一请求在接口上来两条不同编号的用量，只记一笔，终值以会话记录为准', async () => {
+  const spec = await setup('codebuddy');
+  const s = await driver.start(spec, emit);
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await s.prompt(turn());
+  f.child.update({ sessionUpdate: 'usage_update', used: 100, size: 1000, _meta: { 'codebuddy.ai/messageId': 'chatcmpl-1', usage: { inputTokens: 5, outputTokens: 2, credit: 0.25 } } });
+  f.child.update({ sessionUpdate: 'usage_update', used: 100, size: 1000, _meta: { 'codebuddy.ai/messageId': 'msg1', usage: { prompt_tokens: 5, completion_tokens: 2 } } });
+  await vi.waitFor(() => expect(events('usage')).toHaveLength(1), { interval: 5 });
+  expect(events('usage')[0]).toMatchObject({ requestId: 'codebuddy:' + f.child.sid + ':msg1', input: 5, final: false, amounts: [{ unit: 'credit', value: 0.25 }] });
+  f.gate('hold').release();
+  await ended();
+});
+
+it('CodeBuddy 上一请求迟到的用量记给原回合，不改本回合的占用；会话记录里补读到的也一样', async () => {
+  const spec = await setup('codebuddy');
+  const s = await driver.start(spec, emit);
+  const log = path.join(spec.account.home, '.codebuddy', 'projects', 'p');
+  mkdirSync(log, { recursive: true });
+  const row = (messageId: string, conversationRequestId: string, prompt_tokens: number) => appendFileSync(path.join(log, f.child.sid + '.jsonl'),
+    JSON.stringify({ type: 'function_call', providerData: { messageId, conversationRequestId, rawUsage: { prompt_tokens, completion_tokens: 1 } } }) + '\n');
+  const usage = (request: string, messageId: string, prompt_tokens: number, used: number) => f.child.update({ sessionUpdate: 'usage_update', used, size: 1000,
+    _meta: { 'codebuddy.ai/requestId': request, 'codebuddy.ai/messageId': messageId, usage: { prompt_tokens, completion_tokens: 1, credit: 1 } } });
+  for (const [i, hold] of ['one', 'two'].entries()) {
+    f.scripts.push([{ kind: 'gate', id: hold }]);
+    await s.prompt(turn());
+    if (i) {
+      usage('r1', 'late', 77, 900);
+      row('later', 'r1', 88);
+    }
+    usage('r' + (i + 1), 'm' + i, 5, 100 + i);
+    await vi.waitFor(() => expect(events('usage').some(u => u.requestId.endsWith(':m' + i))).toBe(true), { interval: 5 });
+    f.gate(hold).release();
+    await vi.waitFor(() => expect(events('turn.end')).toHaveLength(i + 1), { interval: 5, timeout: 5000 });
+  }
+  const [first, second] = events('turn.start').map(t => t.turnId);
+  const owners = (id: string) => [...new Set(events('usage').filter(u => u.requestId.endsWith(':' + id)).map(u => u.turnId))];
+  expect(['m0', 'late', 'later', 'm1'].map(owners)).toEqual([[first], [first], [first], [second]]);
+  expect(events('usage').filter(u => u.requestId.endsWith(':m1')).at(-1)).toMatchObject({ amounts: [{ value: 1 }] });
+  expect(events('context').map(c => c.usedTokens)).not.toContain(900);
+});
+
+it('CodeBuddy 续跑沿用上一轮的请求号，用量仍记在续跑回合', async () => {
+  const spec = await setup('codebuddy');
+  const s = await driver.start(spec, emit);
+  const usage = (messageId: string) => f.child.update({ sessionUpdate: 'usage_update', used: 10, size: 1000,
+    _meta: { 'codebuddy.ai/requestId': 'r1', 'codebuddy.ai/messageId': messageId, usage: { prompt_tokens: 5, completion_tokens: 1 } } });
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await s.prompt(turn());
+  usage('a');
+  await vi.waitFor(() => expect(events('usage')).toHaveLength(1), { interval: 5 });
+  f.gate('hold').release();
+  await vi.waitFor(() => expect(events('turn.end')).toHaveLength(1), { interval: 5, timeout: 5000 });
+  f.child.update({ sessionUpdate: 'session_info_update', _meta: { 'codebuddy.ai/unsolicitedTurn': { requestId: 'r1', reason: 'background_drain' } } });
+  usage('b');
+  const owner = (id: string) => events('usage').find(u => u.requestId.endsWith(':' + id))?.turnId;
+  await vi.waitFor(() => expect(owner('b')).toBeDefined(), { interval: 5 });
+  expect([owner('a'), owner('b')]).toEqual(events('turn.start').map(t => t.turnId));
+});
+
+it('Kiro 自发回合由 agentInitiated 开始、turn_end 结束；有占用明细时给出实测窗口和压缩线', async () => {
+  const spec = await setup('kirocli');
+  const s = await driver.start(spec, emit);
+  const chunk = (turnId: string) => f.child.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '续跑' },
+    _meta: { kiro: { agentInitiated: true, agentInitiatedReason: 'job-end-wake', turnId } } });
+  const info = (kiro: Json) => f.child.update({ sessionUpdate: 'session_info_update', _meta: { kiro } });
+  chunk('t1');
+  info({ kind: 'context_usage', usagePercentage: 25, breakdown: { conversation: { tokens: 40_000, percent: 20 } } });
+  info({ kind: 'turn_completion', turnId: 't1', promptTurnSummaries: [{ unit: 'credit', usage: 0.5 }] });
+  info({ kind: 'turn_end', turnId: 't0' });
+  info({ kind: 'turn_end', turnId: 't1' });
+  await ended();
+  expect(events('turn.start')).toMatchObject([{ startedBy: 'engine' }]);
+  expect(events('turn.end')[0]).toMatchObject({ outcome: 'ok', text: '续跑' });
+  expect(events('usage')).toMatchObject([{ turnId: events('turn.start')[0].turnId, final: true, amounts: [{ value: 0.5 }] }]);
+  expect(await s.context!()).toMatchObject({ usedTokens: 50_000, windowTokens: 200_000, compactAt: 160_000 });
+  await vi.waitFor(() => expect(JSON.parse(readFileSync(path.join(spec.account.home, 'cosyee-compact.json'), 'utf8')).windows)
+    .toEqual({ [events('settings').at(-1)!.model!]: 200_000 }), { interval: 5 });
+});
+
+it('Kiro 自发回合在模型还没出字时就开始；带用户消息标记的开始帧不算自发', async () => {
+  const spec = await setup('kirocli');
+  await driver.start(spec, emit);
+  const info = (kiro: Json) => f.child.update({ sessionUpdate: 'session_info_update', _meta: { kiro } });
+  info({ kind: 'turn_start', turnId: 't0', userMessageTag: 'prompt_1' });
+  info({ kind: 'turn_end', turnId: 't0' });
+  info({ kind: 'turn_start', turnId: 't1' });
+  await vi.waitFor(() => expect(events('turn.start')).toMatchObject([{ startedBy: 'engine' }]), { interval: 5 });
+  info({ kind: 'turn_end', turnId: 't1' });
+  await ended();
+  expect(events('turn.start')).toHaveLength(1);
+});
+
+it('CodeBuddy 后台命令的输出文件存在时才填位置', async () => {
+  const spec = await setup('codebuddy');
+  const s = await driver.start(spec, emit);
+  const root = path.join(tmpdir(), 'codebuddy-cosyee-' + f.child.sid);
+  const dir = path.join(root, 'project', f.child.sid, 'bg-tasks');
+  mkdirSync(dir, { recursive: true });
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(dir, 'job.stdout.log'), '');
+  f.child.startJob('job');
+  f.child.startJob('other');
+  await vi.waitFor(() => expect(events('background').at(-1)!.tasks.map(t => [t.taskId, t.outputPath]))
+    .toEqual([['job', path.join(dir, 'job.stdout.log')], ['other', undefined]]), { interval: 5 });
+  await s.close();
+});
+
+async function dshPipe(s: DriverStart) {
+  const dir = path.dirname(f.child.arg('--patch')!);
+  const shared = await import(/* @vite-ignore */ pathToFileURL(path.join(dir, 'cosyee.dsh-shared.mjs')).href + '?' + s.sessionId);
+  return shared.report as (event: string, data: Json) => void;
+}
+
+it('dsh 自发回合由插件上报开始和结束，早到的输出不丢，普通回合的上报不另开回合，压缩线进入占用', async () => {
+  const spec = await setup('dsh');
+  const s = await driver.start(spec, emit);
+  const report = await dshPipe(spec);
+  f.scripts.push([{ kind: 'gate', id: 'hold' }, { kind: 'text', text: '第一轮' }]);
+  await s.prompt(turn());
+  report('turn/start', { turn: 1, at: Date.now() });
+  await new Promise(r => setTimeout(r, 30));
+  f.gate('hold').release();
+  await ended();
+  report('turn/end', { turn: 1, at: Date.now() });
+  report('limit', { compactAt: 900 });
+  f.child.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '续跑' }, messageId: 'late' });
+  await new Promise(r => setTimeout(r, 30));
+  expect(events('turn.start')).toHaveLength(1);
+  report('turn/start', { turn: 2, at: Date.now() });
+  await vi.waitFor(() => expect(events('turn.start')).toHaveLength(2), { interval: 5 });
+  report('turn/end', { turn: 2, at: Date.now() });
+  await vi.waitFor(() => expect(events('turn.end')).toHaveLength(2), { interval: 5, timeout: 4000 });
+  expect(events('turn.end')[1]).toMatchObject({ outcome: 'ok', text: '续跑' });
+  expect(await s.context!()).toMatchObject({ compactAt: 900 });
+});
+
+it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 有截短能力且会话有回查工具时才装钩子，结果经宿主换成截短版', async type => {
+  const spec = await setup(type);
+  const toolResult = vi.fn(async () => ({ content: [{ type: 'text' as const, text: '短' }] }));
+  const installed = () => {
+    if (type === 'codebuddy') {
+      const settings = f.child.arg('--settings');
+      return !!settings && !!JSON.parse(readFileSync(settings, 'utf8')).hooks;
+    }
+    if (type === 'dsh') return existsSync(path.join(path.dirname(f.child.arg('--patch')!), 'cosyee.dsh-tool-result.mjs'));
+    return existsSync(path.join(spec.account.home, 'cosyee-hook', 'sessions', f.child.sid + '.json'));
+  };
+  const withRecall = { ...spec, resources: { ...spec.resources, cosyeeTools: [...cosyeeTools, recall] } };
+  for (const given of [withRecall, spec]) {
+    const without = await driver.start(given, emit);
+    expect(installed()).toBe(false);
+    await without.close();
+    Object.assign(f.ctx.host, { toolResult });
+  }
+  const s = await driver.start(withRecall, emit);
+  expect(installed()).toBe(true);
+  const pipe = await pipeOf(type, spec);
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  const first = turn();
+  await s.prompt(first);
+  const params = { toolName: 'Bash', toolUseId: 'u', text: 'x'.repeat(5000), exitCode: 7, isError: true };
+  expect(await askPipe(pipe, params)).toBe('短');
+  expect(toolResult).toHaveBeenCalledWith(expect.objectContaining({ sessionId: spec.sessionId, turnId: first.turnId, toolUseId: 'u',
+    toolName: 'Bash', exitCode: 7, isError: true }), expect.anything());
+  toolResult.mockRejectedValueOnce(new Error('坏了'));
+  expect(await askPipe(pipe, params)).toBeNull();
+  expect(await askPipe(pipe, { ...params, storedPath: 'C:/a' })).toBeNull();
+  expect(await askPipe(pipe, { ...params, toolName: 'mcp__cosyee__Read' })).toBeNull();
+  expect(await askPipe(pipe, { toolName: 1 })).toBeNull();
+  expect(toolResult).toHaveBeenCalledTimes(2);
+  f.gate('hold').release();
+  await ended();
+  await s.close();
+  if (type === 'kirocli') expect(installed()).toBe(false);
+});
+
+async function pipeOf(type: Family, spec: DriverStart): Promise<string> {
+  if (type === 'kirocli') return JSON.parse(readFileSync(path.join(spec.account.home, 'cosyee-hook', 'sessions', f.child.sid + '.json'), 'utf8')).pipe;
+  const file = type === 'dsh' ? path.join(path.dirname(f.child.arg('--patch')!), 'cosyee.dsh-shared.mjs')
+    : path.join(path.dirname(f.child.arg('--settings')!), 'cosyee.tool-result.mjs');
+  return JSON.parse(/"(?:[^"\\]|\\.)*pipe(?:[^"\\]|\\.)*"|(?<=await ask\()"(?:[^"\\]|\\.)*"/.exec(readFileSync(file, 'utf8'))![0]);
+}
+const askPipe = (pipe: string, params: Json) => new Promise<unknown>((resolve, reject) => {
+  const socket = connect(pipe).setEncoding('utf8').on('error', reject);
+  let text = '';
+  socket.on('data', chunk => {
+    text += chunk;
+    if (!text.includes('\n')) return;
+    socket.destroy();
+    resolve(JSON.parse(text).result);
+  });
+  socket.write(JSON.stringify({ id: 1, method: 'toolResult', params }) + '\n');
+});
+
+it('dsh 自发回合接着上一回合的位置读，迟到的用量只补一次', async () => {
+  await setup('dsh');
+  const dir = path.join(f.home, 'sessions', 'project', 'sid');
+  mkdirSync(dir, { recursive: true });
+  const rows = (n: number, id: string, input: number, end = true) => appendFileSync(path.join(dir, 'session.v4.jsonl'), [
+    { type: 'turn/start', data: { turn: n } }, { type: 'assistant/message', data: { turn: n, message: { id }, usage: { inputTokens: input, outputTokens: 1 } } },
+    ...(end ? [{ type: 'turn/end', data: { turn: n } }] : [])].map(r => JSON.stringify(r) + '\n').join(''));
+  rows(1, 'old', 1);
+  const first = new DshUsage(f.home, 'sid', 'a');
+  await first.begin();
+  rows(2, 'm2', 20);
+  const seen: unknown[] = [];
+  const collect = (id: string, u: Partial<EngineUsage>) => seen.push([id, u.input, u.final]);
+  await first.settle(collect);
+  rows(3, 'm3', 30);
+  rows(4, 'm4', 40);
+  await first.next('b').settle(collect);
+  expect(seen).toEqual([['dsh:m2', 20, true], ['dsh:m3', 30, true], ['dsh:m4', 40, true]]);
+});
+
+it('CodeBuddy 首帧参数为空时等参数到齐再登记工具，界面拿到真实命令', async () => {
+  const spec = await setup('codebuddy');
+  const s = await driver.start(spec, emit);
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await s.prompt(turn());
+  const frame = (sessionUpdate: string, rawInput: Json, more: Json = {}) => f.child.update({ sessionUpdate, toolCallId: 'c1', title: 'Bash',
+    status: 'in_progress', rawInput, ...more });
+  frame('tool_call', {});
+  frame('tool_call_update', { command: 'dir' }, { _meta: { 'codebuddy.ai/toolArgumentsComplete': true } });
+  // 真的没有参数的工具照常登记。
+  frame('tool_call', {}, { toolCallId: 'c2', title: 'List', _meta: { 'codebuddy.ai/toolArgumentsComplete': true } });
+  f.gate('hold').release();
+  await ended();
+  expect(uses()).toMatchObject([{ id: 'c1', input: { command: 'dir' } }, { id: 'c2', input: {} }]);
+});
+
+it('Kiro 被钩子改写的命令，界面和后台列表都显示原命令', async () => {
+  const spec = await setup('kirocli');
+  Object.assign(f.ctx.host, { toolResult: async () => null });
+  const s = await driver.start({ ...spec, resources: { ...spec.resources, cosyeeTools: [...cosyeeTools, recall] } }, emit);
+  const { dir } = JSON.parse(readFileSync(path.join(spec.account.home, 'cosyee-hook', 'sessions', f.child.sid + '.json'), 'utf8'));
+  mkdirSync(path.join(dir, 'kiro'), { recursive: true });
+  writeFileSync(path.join(dir, 'kiro', 'c1.input.json'), JSON.stringify({ command: 'dir' }));
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await s.prompt(turn());
+  const rawInput = { command: "& node '" + path.join(dir, 'kiro', 'x.json') + "'" };
+  f.child.update({ sessionUpdate: 'tool_call', toolCallId: 'run_command_c1', title: 'Run Command', status: 'pending', rawInput });
+  f.child.update({ sessionUpdate: 'tool_call_update', toolCallId: 'run_command_c1', status: 'in_progress', rawInput,
+    _meta: { kiro: { job: { id: 'c1', kind: 'command' } } } });
+  await vi.waitFor(() => expect(events('background').at(-1)?.tasks[0]).toMatchObject({ taskId: 'c1', command: 'dir' }), { interval: 5 });
+  f.gate('hold').release();
+  await ended();
+  expect(uses()).toMatchObject([{ id: 'run_command_c1', input: { command: 'dir' } }]);
 });

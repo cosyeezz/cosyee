@@ -354,3 +354,21 @@ it('直接接真实 KirocliAccountSource 时，账号列表、登录态与账号
   expect(await access.apiKey()).toBe('ksk_fixture_secret_value');
   expect(await access.quota()).toEqual([{ id: 'monthly', label: '本月', usedPercent: 50 }]);
 });
+
+it('定位、旧会话和账号变化投影', async () => {
+  const h = makeHarness();
+  const bin = path.join(base, 'kiro-cli.exe');
+  const env = { COSYEE_KIROCLI: bin };
+  const off = () => {};
+  const host = createKiroHost({ listKiroAccounts: () => h.list, accountSource: h.accountSource, pool: { resolve: h.resolve },
+    tokens: h.tokens, service: h.service, env, watch: () => off,
+    legacy: id => id === 's' ? { accountId: 'a', cwd: base, nativeId: 's' } : null });
+  expect(await host.locate()).toBeUndefined();
+  await writeFile(bin, '');
+  expect(await host.locate()).toEqual({ command: bin });
+  expect(await host.legacy('s')).toEqual({ native: { kind: 'acp', id: 's' }, accountId: 'a', cwd: base, kind: 'delegate' });
+  expect(await host.legacy('x')).toBeNull();
+  expect(host.watchAccounts!(() => {})).toBe(off);
+  expect(h.host.watchAccounts).toBeUndefined();
+  await expect(host.install()).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+});

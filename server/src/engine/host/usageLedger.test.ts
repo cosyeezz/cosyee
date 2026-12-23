@@ -12,9 +12,13 @@ import type { LedgerRequest } from '../../ledger/sink.js';
 import { LedgerStore, RETENTION_MS } from '../../ledger/store.js';
 import type { DriverEvent, EngineAdapter, EngineDriver } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
+import type { RegistryOptions } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { createUsageLedger, type UsageIssue, type UsageLedgerOptions } from './usageLedger.js';
+import { openOfficialUsageHost } from '../../usageService/host.js';
+import { usageDirectory } from '../../usageService/directory.fixture.js';
+import { shareDatabase } from '../../usageService/outbox.js';
 import { UsageLedgerIndex } from './usageLedgerIndex.js';
 
 const kinds: Record<LedgerBackend, LedgerAccountKind> = {
@@ -43,7 +47,10 @@ afterEach(async () => {
   for (const release of dispose.splice(0)) await release();
 });
 
-function setup(types: string[], hooks: Partial<UsageLedgerOptions> = {}) {
+type Listener = NonNullable<RegistryOptions['onEvent']>;
+
+/** also：同一条事件流再交给另一个消费者。 */
+function setup(types: string[], hooks: Partial<UsageLedgerOptions> = {}, also?: (registry: UsageLedgerOptions['registry']) => Listener) {
   const channels = new Map<string, Emit>();
   const rows: LedgerRequest[] = [];
   const sources: Parameters<UsageLedgerOptions['record']>[1][] = [];
@@ -70,7 +77,10 @@ function setup(types: string[], hooks: Partial<UsageLedgerOptions> = {}) {
     onIssue(code) { issues.push(code); },
     ...hooks,
   });
-  registry = createHostTestRegistry(adapters, { onEvent: ledger.onEvent, database: ':memory:' });
+  const extra = also?.(() => registry);
+  registry = createHostTestRegistry(adapters, {
+    onEvent(...input) { ledger.onEvent(...input); extra?.(...input); }, database: ':memory:',
+  });
   dispose.push(async () => {
     ledger.dispose();
     try { await registry.dispose(); } finally { store.close(); }
@@ -158,6 +168,7 @@ describe('主会话与自动化的账本入口', () => {
     expect(f.sources).toEqual([{
       sessionId: 's', epoch: c.session.stream.epoch, seq: expect.any(Number), turnId, scope: 'main',
       requestId: ids[backend], amounts,
+      ...(creditOnly && { unknown: ['input', 'write', 'read', 'output', 'reasoning'] }),
     }]);
   });
 
@@ -1574,3 +1585,93 @@ if (process.env.COSYEE_USAGE_LEDGER_PERF === '1') {
     console.log('[usage-ledger]', JSON.stringify({ result, overhead, memory, gc: !!global.gc }));
   });
 }
+
+describe('以新账本为准', () => {
+  it('七引擎同一条事件流进新旧两本账，逐笔相同', async ({ onTestFinished }) => {
+    const host = await openOfficialUsageHost({ dir: join(usageDirectory(onTestFinished), 'usage-v2'), price: () => BUILTIN_PRICES });
+    try {
+      const f = setup(backends, {}, registry => host.engine({ registry, accountKind: a => kinds[a.type as LedgerBackend] }).onEvent);
+      for (const [n, backend] of backends.entries()) {
+        const c = await f.open('s-' + backend, {}, backend);
+        await c.send();
+        const time = at + n * 1000;
+        c.usage(ids[backend], { at: time, output: 4, final: false });
+        c.usage(ids[backend], { at: time, final: true, amounts: [{ unit: 'credit', value: 0.5 }, { unit: 'usd', value: 1 }] });
+        c.usage(ids[backend] + ':child', { at: time + 1, scope: 'subagent', toolUseId: 'tool', final: false });
+        c.usage(ids[backend] + ':part', { at: time + 2, reasoning: null, cacheWrite: null, cacheWrite1h: null });
+        c.usage(ids[backend] + ':guess', { at: time + 3, estimated: true });
+        c.end();
+      }
+      expect(f.issues).toEqual([]);
+      f.store.flush();
+      for (const backend of backends) {
+        const expected = f.store.queryRequests({ session: 's-' + backend });
+        expect(expected).toHaveLength(4);
+        await vi.waitFor(async () => expect(await host.reader.sessionRequests('s-' + backend)).toEqual(expected), 10_000);
+      }
+      expect(host.status()).toMatchObject({ issues: {}, intake: { pending: 0, dead: {}, lost: 0 } });
+      const query = { filter: { machine: 'local', account: 'a', session: 's-codex', days: 7 as const }, page: 1 };
+      expect((await host.request('query', query, '', AbortSignal.timeout(5000))).code).toBe(200);
+    } finally { await host.stop(); }
+  }, 30_000);
+
+  it('由别处记账的会话整个跳过，同引擎的自动化照常入账；Pi 模型名去掉供应商前缀', async () => {
+    const f = setup(['claude', 'pi'], { skip: s => s.type === 'claude' && s.kind === 'chat' });
+    for (const [id, type, kind] of [['main', 'claude', 'chat'], ['auto', 'claude', 'automation'], ['pi', 'pi', 'chat']] as const) {
+      const c = await f.open(id, { kind }, type);
+      await c.send();
+      c.usage('m-' + id, { model: type === 'pi' ? 'openai/gpt-5.4' : 'claude-opus-5-5' });
+      c.end();
+    }
+    expect(f.issues).toEqual([]);
+    expect(f.rows.map(r => [r.session, r.layer, r.model])).toEqual([['auto', 'main', 'claude-opus-5-5'], ['pi', 'main', 'gpt-5.4']]);
+  });
+
+  it('归属与投递同一事务：投递失败整体撤销，恢复后同一请求和后面的请求都能入账', async () => {
+    const shared = shareDatabase(new DatabaseSync(':memory:'));
+    shared.db.exec('CREATE TABLE sent(id TEXT)');
+    const put = shared.db.prepare('INSERT INTO sent VALUES(?)');
+    let broken = true;
+    const f = setup(['claude'], {
+      index: new UsageLedgerIndex(shared), atomic: shared.atomic,
+      metadata: s => s.requestId === 'mapped' ? { ledgerId: 'other' } : undefined,
+      record(request) {
+        put.run(request.id);
+        if (broken) throw new Error('disk full');
+      },
+    });
+    const c = await f.open();
+    await c.send();
+    c.usage('m1');
+    c.usage('mapped');
+    expect(f.issues).toEqual(['record-error', 'record-error']);
+    const count = (table: string) => shared.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n;
+    expect([count('sent'), count('usage_keys')]).toEqual([0, 0]);
+    broken = false;
+    c.usage('m1');
+    c.usage('mapped');
+    c.usage('m2');
+    expect(f.issues).toHaveLength(2);
+    expect(shared.db.prepare('SELECT id FROM sent').all().map(r => r.id)).toEqual(['m1', 'other', 'm2']);
+    expect(count('usage_keys')).toBe(4);
+    // 共用的连接由宿主关闭。
+    f.ledger.dispose();
+    expect(shared.db.isOpen).toBe(true);
+  });
+
+  it('索引库一时故障只影响当次，不停用后面的记账', async () => {
+    const shared = shareDatabase(new DatabaseSync(':memory:'));
+    const rows: string[] = [];
+    const f = setup(['claude'], { index: new UsageLedgerIndex(shared), atomic: shared.atomic, record(r) { rows.push(r.id); } });
+    const c = await f.open();
+    await c.send();
+    shared.db.exec('PRAGMA query_only=1');
+    c.usage('m1');
+    expect(f.issues).toEqual(['index-error']);
+    shared.db.exec('PRAGMA query_only=0');
+    c.usage('m2');
+    c.usage('m1');
+    expect(rows).toEqual(['m2', 'm1']);
+    expect(f.issues).toHaveLength(1);
+  });
+});

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 
 let sessionId = '';
 const models = { currentModelId: 'gemini-4-hydrogen-low' };
@@ -16,6 +16,28 @@ function preToolUse(name, args = {}) {
     const { decision, reason } = JSON.parse(output);
     if (decision === 'deny') throw Error('tool call denied by pre-tool hook: ' + (reason ?? ''));
   }
+}
+
+// 按给定步骤依次回放：真实命令行的帧、钩子调用和任务日志
+async function play(id, steps) {
+  for (const step of steps) {
+    if (step.update) update(step.update, step);
+    if (step.log !== undefined) {
+      const dir = `a/brain/${sessionId}/.system_generated/tasks`;
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(`${dir}/task-${step.log}.log`, 'tick');
+    }
+    if (step.hook) {
+      const output = execFileSync(process.execPath, ['cosyee-main.mjs'], { cwd: 'config', encoding: 'utf8',
+        input: JSON.stringify({ conversationId: sessionId, ...step.hook }) });
+      appendFileSync('wire', JSON.stringify({ hookReply: JSON.parse(output) }) + '\n');
+    }
+    if (step.wait) await new Promise(r => setTimeout(r, step.wait));
+    if (step.hold) { waiting = id; return; }
+    if (step.error) return send({ id, error: { code: -32000, message: step.error } });
+  }
+  const usage = steps.find(s => s.usage)?.usage;
+  send({ id, result: { stopReason: 'end_turn', ...(usage && { usage }) } });
 }
 
 let waiting;
@@ -78,7 +100,9 @@ for await (let line of createInterface({ input: process.stdin })) {
     const toolCall = text.startsWith('permission ') ? JSON.parse(text.slice(11)) : undefined;
     const pretool = text.startsWith('pretool ') ? JSON.parse(text.slice(8)) : undefined;
     try {
-      if (pretool) {
+      if (text.startsWith('play ')) {
+        // 钩子由步骤自己给出
+      } else if (pretool) {
         preToolUse(pretool.name, pretool.args ?? {});
       } else if (toolCall) {
         if (toolCall.name === 'cosyee/ExitPlanMode') preToolUse('mcp_cosyee_ExitPlanMode');
@@ -101,6 +125,8 @@ for await (let line of createInterface({ input: process.stdin })) {
         chunk('压缩摘要内容');
         end(id);
       }
+    } else if (text.startsWith('play ')) {
+      await play(id, JSON.parse(text.slice(5)));
     } else if (text === 'unknown-component') {
       logLine('E errorreport.go:271] failed to construct executor: failed to resolve components: unknown component: tool "bad_tool" not found in registry');
       end(id);

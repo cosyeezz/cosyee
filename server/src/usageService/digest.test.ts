@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import {createHash,hash} from 'node:crypto'
 import {join} from 'node:path'
 import {Store,Metrics} from '../storage/v1/index.ts'
-import {Ledger,day,digest} from './ledger.ts'
+import {Ledger,day,digest,read} from './ledger.ts'
+import {encode} from './encode.ts'
+import {content,requestKey} from './v1.ts'
 import {archiveFixture} from './archive.fixture.ts'
 import {usageDirectory} from './directory.fixture.ts'
 
@@ -32,11 +34,16 @@ test('摘要兼容、非法输入和受理哈希次数', async ({onTestFinished}
    await ledger.start()
    const object=vi.mocked(createHash).mockClear(),oneShot=vi.mocked(hash).mockClear()
    // Read the counters before yielding, so background work cannot contribute.
-   const n=4,jobs=Array.from({length:n},(_,i)=>ledger!.submit(event(i)))
+   const n=4,events=Array.from({length:n},(_,i)=>event(i)),jobs=events.map(e=>ledger!.submit(e))
    const sync={oneShot:oneShot.mock.calls.length,object:object.mock.calls.length}
    assert((await Promise.all(jobs)).every(s=>s==='committed'))
 
-   {assert.equal(sync.oneShot,4*n);assert.equal(sync.object,n)} // the remaining one is TaskQueue's
+   // One for the stored body and one in TaskQueue, none of them through a Hash object.
+   assert.equal(sync.oneShot,2*n);assert.equal(sync.object,0)
+   // The storage thread hashes the admission keys to the same values.
+   const rows=await read(ledger.db.hot,'SELECT k,fingerprint,owner FROM admission')
+   const order=(a:any,b:any)=>a.k<b.k?-1:1
+   assert.deepEqual(rows.map((x:any)=>({...x})).sort(order),events.map(e=>({k:old(requestKey(e)),fingerprint:old(content(e)),owner:old(encode(e)!.owner)})).sort(order))
 
   }finally{
    vi.clearAllMocks()

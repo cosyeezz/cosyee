@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { LedgerBackend } from '@cosyee/shared';
 import { RETENTION_MS } from '../../ledger/store.js';
+import { shareDatabase, type SharedDatabase } from '../../usageService/outbox.js';
 
 export interface UsageIndexEntry {
   data: string;
@@ -10,9 +11,11 @@ export interface UsageIndexEntry {
 
 const batch = 256;
 
-/** 独立于旧账本的本机归属索引。宿主显式指定文件，测试可传 :memory:。 */
+/** 独立于旧账本的本机归属索引。宿主显式指定文件或共用已打开的连接，测试可传 :memory:。 */
 export class UsageLedgerIndex {
   private readonly db: DatabaseSync;
+  private readonly transaction: SharedDatabase['atomic'];
+  private readonly owned: boolean;
   private readonly select: StatementSync;
   private readonly insert: StatementSync;
   private readonly update: StatementSync;
@@ -21,12 +24,15 @@ export class UsageLedgerIndex {
   private nextSweep = 0;
   private closed = false;
 
-  constructor(file: string, options: { now?: () => number; maxKeys?: number } = {}) {
+  constructor(source: string | SharedDatabase, options: { now?: () => number; maxKeys?: number } = {}) {
     this.clock = options.now ?? Date.now;
     this.limit = options.maxKeys ?? 4_000_000;
-    if (!file || !Number.isSafeInteger(this.limit) || this.limit < 2) throw new Error('归属索引配置无效');
+    if (!source || !Number.isSafeInteger(this.limit) || this.limit < 2) throw new Error('归属索引配置无效');
+    this.owned = typeof source === 'string';
     const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
-    const db = this.db = new sqlite.DatabaseSync(file);
+    const shared = typeof source === 'string' ? shareDatabase(new sqlite.DatabaseSync(source)) : source;
+    const db = this.db = shared.db;
+    this.transaction = shared.atomic;
     try {
       db.exec(`
         PRAGMA journal_mode=WAL;
@@ -46,19 +52,7 @@ export class UsageLedgerIndex {
         'UPDATE usage_keys SET data=? WHERE backend=? AND id=? AND data=? AND expires=? AND expires>?');
       this.prune();
     } catch (error) {
-      db.close();
-      throw error;
-    }
-  }
-
-  private transaction<T>(run: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = run();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* 保留首个故障 */ }
+      if (this.owned) db.close();
       throw error;
     }
   }
@@ -135,6 +129,6 @@ export class UsageLedgerIndex {
   close() {
     if (this.closed) return;
     this.closed = true;
-    this.db.close();
+    if (this.owned) this.db.close();
   }
 }

@@ -125,7 +125,7 @@ it('不覆盖较新冷版本，正文损坏不登记',async()=>{
 })
 
 it('坏明细只跳过自己，不挡后面的归档',async()=>{
- const rows=Array.from({length:18},(_,i)=>row(`b${String(i).padStart(2,'0')}`,now-day)),ok=row('ok',now-day)
+ const rows=Array.from({length:66},(_,i)=>row(`b${String(i).padStart(2,'0')}`,now-day)),ok=row('ok',now-day)
  await seed(...rows,ok)
  await commit(hot,[{sql:`UPDATE detail SET body='bad' WHERE k<>'ok'`}])
  expect(await copier.run()).toBe(0)
@@ -133,7 +133,7 @@ it('坏明细只跳过自己，不挡后面的归档',async()=>{
  expect(await copier.run()).toBe(0)
  expect(await cold('m202603')).toEqual([ok])
  expect((await registry()).map(r=>r.k)).toEqual(['ok'])
- expect(copier.stats()).toEqual({copied:1,failed:18,lastAt:now})
+ expect(copier.stats()).toEqual({copied:1,failed:66,lastAt:now})
 })
 
 it('有积压时很快续下一轮，不等整个周期',async()=>{
@@ -152,7 +152,7 @@ it('95 天明细都保留，查询仅看 90 天，汇总、热明细和位置均
  expect(page.items).toHaveLength(90)
  for(let i=0;i<12;i++){
   const n=await copier.run()
-  expect(n).toBeLessThanOrEqual(16)
+  expect(n).toBeLessThanOrEqual(64)
   if(!n)break
  }
  expect(copier.stats().copied).toBe(95)

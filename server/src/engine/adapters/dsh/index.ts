@@ -3,7 +3,7 @@ import { createAcpDriver } from '../acp/driver.js';
 import { NODE_RANGE } from './profile.js';
 
 export function createDshAdapter(o: AdapterOptions) {
-  return adapter('dsh', 'DeepSeek Harness', ['compact', 'ask', 'plan', 'effort', 'login'], {
+  return adapter('dsh', 'DeepSeek Harness', ['compact', 'ask', 'plan', 'effort', 'login', 'background'], {
     ...o, async install() {
       const install = await o.install();
       return install.kind === 'npm' ? { ...install, node: install.node ?? NODE_RANGE } : install;
