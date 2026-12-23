@@ -19,7 +19,7 @@ const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
 const failure = { code: 'ENGINE_UNAVAILABLE' };
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-function setup() {
+function setup(engineAccount?: (engine: unknown, account?: string) => { id: string; dir: string } | null) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
@@ -33,7 +33,7 @@ function setup() {
   const configs = { get: (s: string) => saved.get(s) ?? null, set: (s: string, c: unknown) => { saved.set(s, c); } };
   const manager = new Manager({
     dual, engines, dots, stops, configs, queues: new QueueStore(dir), sessions: new Sessions(dots),
-    engineAccount: (_: unknown, account = 'dev') => ({ id: account, dir }), deferRecover: true, retryPollMs: 0,
+    engineAccount: engineAccount ?? ((_: unknown, account = 'dev') => ({ id: account, dir })), deferRecover: true, retryPollMs: 0,
   } as never);
   type Made = { context: Parameters<DualApplication['create']>[0]; runner: { shutdown: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn> } };
   const made: Made[] = [];
@@ -48,7 +48,7 @@ function setup() {
   const sent = vi.fn();
   manager.addClient({ send: sent });
   const client = [...manager['clients']].at(-1)!;
-  const post = (n: number, isNew: boolean, engine: 'claude' | 'codex' = 'codex', account?: string) => manager.handle(client, {
+  const post = (n: number, isNew: boolean, engine: 'claude' | 'codex' | 'pi' | 'agy' = 'codex', account?: string) => manager.handle(client, {
     t: 'send', sessionId: id, cwd: dir, isNew, text: '正文' + n, id: msgId(n), ...(account ? { account } : {}),
     config: { engine, model: 'm1', effort: 'high' } } as never);
   const rejected = () => sent.mock.calls.map(([m]) => m).filter(m => m.t === 'send.rejected');
@@ -100,6 +100,61 @@ describe('新会话首条消息打开失败', () => {
       f.made[0]!.context.onSendFailed(msgId(1), failure);
       f.post(2, true, 'codex', 'other');
       expect(f.made[1]!.context.accountId).toBe('other');
+    } finally { await f.close(); }
+  });
+
+  it('非 Claude 退回草稿后换到另一个引擎再发：按新引擎默认账号绑定，不串用旧引擎账号', async () => {
+    const accounts: Record<string, string[]> = { codex: ['codex-a'], agy: ['agy-default', 'agy-b'] };
+    const f = setup((eng, req) => {
+      const list = accounts[String(eng)] ?? [];
+      if (req) return list.includes(req) ? { id: req, dir: tmpdir() } : null;
+      return list[0] ? { id: list[0], dir: tmpdir() } : null;
+    });
+    try {
+      f.post(1, true, 'codex', 'codex-a');
+      f.made[0]!.context.onNativeId!('thread-1');
+      f.made[0]!.context.onSendFailed(msgId(1), failure);
+      expect(f.engines.get(id)).toEqual({ engine: 'codex', accountId: 'codex-a' });
+      const errBefore = f.errors().length;
+      // 显式传新引擎不存在的账号（例如旧引擎账号）：拒绝，不静默改绑
+      f.post(2, true, 'agy', 'codex-a');
+      expect(f.errors().slice(errBefore).at(-1)?.message).toContain('引擎账号不可用');
+      expect(f.made).toHaveLength(1);
+      const errBeforeOk = f.errors().length;
+      // 换引擎且未显式指定账号：按新引擎默认账号，不沿用 codex-a
+      f.post(3, true, 'agy');
+      expect(f.errors().slice(errBeforeOk)).toEqual([]);
+      expect(f.made).toHaveLength(2);
+      expect(f.made[1]!.context.engine).toBe('agy');
+      expect(f.made[1]!.context.accountId).toBe('agy-default');
+      expect(f.engines.get(id)).toEqual({ engine: 'agy', accountId: 'agy-default' });
+    } finally { await f.close(); }
+  });
+
+  it('非 Claude 退回草稿后换到 Claude 再发：清除旧引擎绑定并发送成功', async () => {
+    const f = setup();
+    try {
+      f.post(1, true, 'codex', 'dev');
+      f.made[0]!.context.onNativeId!('thread-1');
+      f.made[0]!.context.onSendFailed(msgId(1), failure);
+      const errBefore = f.errors().length;
+      f.post(2, true, 'claude');
+      expect(f.errors().slice(errBefore)).toEqual([]);
+      expect(f.engines.has(id)).toBe(false);
+      expect(f.made).toHaveLength(2);
+      expect(f.made[1]!.context.engine).toBe('claude');
+    } finally { await f.close(); }
+  });
+
+  it('已有消息被接收的会话换引擎仍拒绝', async () => {
+    const f = setup();
+    try {
+      f.post(1, true, 'codex', 'dev');
+      f.made[0]!.context.onNativeId!('thread-1');
+      f.made[0]!.context.onDelivery!(msgId(1));
+      f.post(2, true, 'agy');
+      expect(f.errors().at(-1)?.message).toContain('不能更换已有会话引擎');
+      expect(f.made).toHaveLength(1);
     } finally { await f.close(); }
   });
 
