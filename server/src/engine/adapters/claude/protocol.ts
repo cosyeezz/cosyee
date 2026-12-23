@@ -49,7 +49,9 @@ export function quotaFrom(raw: Json): QuotaWindow[] | null {
 export function contextFrom(raw: Json, estimated = false): EngineContextUsage {
   const windowTokens = number(raw.maxTokens);
   const usedTokens = number(raw.totalTokens);
+  const compactAt = number(raw.autoCompactThreshold);
   return { windowTokens, usedTokens, estimated, asOf: Date.now(),
+    ...(compactAt !== null && { compactAt }),
     percent: number(raw.percentage) ?? (windowTokens && usedTokens != null ? usedTokens * 100 / windowTokens : null) };
 }
 

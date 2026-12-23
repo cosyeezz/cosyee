@@ -154,8 +154,26 @@ export class ClaudeSession implements DriverSession {
 
   async context() {
     if (this.exited) return this.lastContext;
-    this.lastContext = contextFrom(await this.cli.request('get_context_usage'));
+    const raw = await this.cli.request('get_context_usage');
+    this.lastContext = contextFrom(raw);
     return this.lastContext;
+  }
+
+  async rawContext(): Promise<Json | null> {
+    if (this.exited) return null;
+    const raw = await this.cli.request('get_context_usage');
+    this.lastContext = contextFrom(raw);
+    return raw;
+  }
+
+  async mcpStatus(): Promise<Json> {
+    if (this.exited) return {};
+    return await this.cli.request('mcp_status');
+  }
+
+  async rawSettings(): Promise<Json | null> {
+    if (this.exited) return null;
+    return await this.cli.request('get_settings');
   }
 
   private begin(id: string, messageIds: string[]) {

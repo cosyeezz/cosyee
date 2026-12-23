@@ -148,7 +148,9 @@ export class CompactAdvisor {
 
   /** 当前上下文窗口与自动压缩线（可能为 null） */
   currentLimits(): CompactLimits | null {
-    return this.observedWindow ? { window: this.observedWindow, autoAt: null } : this.limits();
+    const lim = this.limits();
+    if (lim && lim.autoAt !== null) return lim;
+    return this.observedWindow ? { window: this.observedWindow, autoAt: null } : lim;
   }
 
   get used(): number {

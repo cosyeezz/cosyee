@@ -92,9 +92,11 @@ process.stdin.on('data', d => {
       }
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model, tools: ['Read', 'Bash'], skills: ['demo-skill'] });
-      const a = { type: 'assistant', message: { role: 'assistant', id: 'm' + crypto.randomUUID(), model, content: [{ type: 'text', text: 'ok:' + text }], usage: { input_tokens: 20, output_tokens: 5 } } };
+      const um = /\[USAGE:(\d+)\]/.exec(text);
+      const usage = um ? { input_tokens: Number(um[1]), output_tokens: 0 } : { input_tokens: 20, output_tokens: 5 };
+      const a = { type: 'assistant', message: { role: 'assistant', id: 'm' + crypto.randomUUID(), model, content: [{ type: 'text', text: 'ok:' + text }], usage } };
       save(a); send(a);
-      send({ type: 'result', subtype: 'success', is_error: false, session_id: id, stop_reason: 'end_turn', result: '', usage: { input_tokens: 20, output_tokens: 5 } });
+      send({ type: 'result', subtype: 'success', is_error: false, session_id: id, stop_reason: 'end_turn', result: '', usage });
     } else if (m.type === 'control_request') {
       const r = m.request;
       const ok = (response = {}) => send({ type: 'control_response', response: { request_id: m.request_id, subtype: 'success', response } });
@@ -303,7 +305,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const text = (params.prompt || []).map(p => p.text || '').join('');
     const sp = splitModel(model);
     trace({ user: text, model: sp.base, effort });
-    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 4200, size: 100000 } } });
+    const um = /\[USAGE:(\d+)\]/.exec(text);
+    const used = um ? Number(um[1]) : 4200;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used, size: 100000 } } });
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok:' + text } } } });
     reply({ stopReason: 'end_turn' });
   } else if (id !== undefined) reply({});
