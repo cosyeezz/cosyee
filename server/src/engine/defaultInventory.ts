@@ -8,8 +8,8 @@ import type { EngineMcpInfo, EngineSkillInfo, EngineToolInfo, EngineType, Resour
 import { fault, type CosyeeToolSpec, type ResourceRequest } from './contract.js';
 import { resolveSkills } from './resources/applicationSkills.js';
 import { toolCatalog } from './resources/catalog.js';
-import { externalServers, mcpInventory } from './resources/external.js';
-import { readJson, ResourceWatch } from './resources/files.js';
+import { mcpInventory, mergeServers } from './resources/external.js';
+import { object, type Json } from './resources/files.js';
 
 /** Only the host may construct this scope. Never spread an HTTP query into it.
  * The host authorizes cwd and supplies effective restrictions and only the
@@ -64,6 +64,15 @@ async function scopedSkills(request: ResourceRequest, pluginDir?: string | null)
   return resolveSkills(disk, { seen: [] }, undefined, request).map(s => s.info).filter(s => s.mode !== 'off');
 }
 
+/** A linked, hard-linked, replaced or malformed file reads as absent. The target is never opened. */
+function guardedJson(file: string): Json {
+  try {
+    return object(JSON.parse(guardedBytes(file, 16 * 1024 * 1024).toString('utf8')));
+  } catch {
+    return {};
+  }
+}
+
 /** Metadata only: no runner, session, prompt, live inventory or policy writes. */
 export function resolveDefaultInventory<K extends keyof Inventory>(kind: K, scope: DefaultInventoryScope): Promise<Inventory[K]>;
 export async function resolveDefaultInventory(kind: keyof Inventory, scope: DefaultInventoryScope): Promise<Inventory[keyof Inventory]> {
@@ -81,6 +90,7 @@ export async function resolveDefaultInventory(kind: keyof Inventory, scope: Defa
   const file = defaultAccount?.claudeJsonPath;
   if (kind !== 'mcp' || type !== 'claude' || !accountId || !file || !path.isAbsolute(file)) return [];
   // Project .mcp.json entries also require approval in this specific account.
-  const external = await externalServers(request, await readJson(file), { remove: policy.mcp?.remove }, {}, new ResourceWatch());
+  // Names and sources only: commands are never resolved, so PATH is not probed.
+  const external = mergeServers(request, guardedJson(file), guardedJson(path.join(cwd, '.mcp.json')), { remove: policy.mcp?.remove }, {});
   return mcpInventory(external, [], null).filter(s => s.state !== 'disabled');
 }

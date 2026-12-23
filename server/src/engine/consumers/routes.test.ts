@@ -22,6 +22,30 @@ async function setup() {
   return { f, registry, type, main, engine, request, sessions };
 }
 
+it('静态清单不取惰性注册中心，缺目录、指定账号及失效会话均不能回退', async () => {
+  const inventory = vi.fn(async () => []);
+  const registry = vi.fn((): never => { throw new Error('不应启动运行时'); });
+  const scope = { get registry() { return registry(); }, defaultInventory: inventory };
+  for (const kind of ['tools', 'skills', 'mcp'] as const) {
+    const url = (query: string) => new URL(routes[kind]('claude') + query, 'http://local');
+    const get = (q: string) => engineRoute(scope, 'GET', url(q));
+    expect(await get('?cwd=%2Fworkspace')).toEqual({ status: 200, body: [] });
+    expect(inventory).toHaveBeenCalledWith(kind, 'claude', '/workspace', undefined);
+    for (const q of ['', '?cwd=%20', '?cwd=a&cwd=b', '?cwd=a&accountId=other']) {
+      expect((await get(q))?.status).toBe(400);
+    }
+    expect((await engineRoute(scope, 'PUT', url('?cwd=a')))?.status).toBe(405);
+  }
+  expect(registry).not.toHaveBeenCalled();
+  const { registry: live, type } = await setup();
+  for (const id of ['', 'missing']) {
+    const url = new URL(routes.tools(type) + '?cwd=a&sessionId=' + id, 'http://local');
+    const result = await engineRoute({ registry: live, ownsChat: () => false, defaultInventory: inventory }, 'GET', url);
+    expect(result?.status).toBe(id ? 404 : 400);
+  }
+  expect(inventory).toHaveBeenCalledTimes(3);
+});
+
 it('账号及账号引用只输出展示字段', async () => {
   const { engine, request, type } = await setup();
   const [account] = await engine.accounts();

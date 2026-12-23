@@ -22,6 +22,11 @@ export function agentScope(init: RunnerInit) {
   return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.() ?? [] };
 }
 
+/** 委派由宿主接管，各引擎自带的子代理工具一律禁用。 */
+export function nativeSubagentTools(engine: string): readonly string[] {
+  return engine === 'claude' ? NATIVE_SUBAGENT_TOOLS : ['spawn_agent', 'send_input', 'resume_agent', 'wait_agent', 'close_agent'];
+}
+
 export function denyList(c: AppToolContext, flags?: Record<string, unknown>) {
   const permissions = flags?.permissions;
   const deny = permissions && typeof permissions === 'object' && 'deny' in permissions ? permissions.deny : [];
@@ -80,7 +85,7 @@ export function appResources(c: AppToolContext, r: ResourceRequest, recall = fal
   const deny = denyList(c, flags);
   const policy = r.policy?.tools;
   const disable = [...new Set([...deny, ...(policy?.disable ?? []).map(canonicalCosyeeToolName),
-    ...(engine === 'claude' ? NATIVE_SUBAGENT_TOOLS : ['spawn_agent', 'send_input', 'resume_agent', 'wait_agent', 'close_agent'])])];
+    ...nativeSubagentTools(engine)])];
   const tools: ToolPolicy = { ...policy, disable, only: r.ephemeral ? [] : policy?.only?.map(canonicalCosyeeToolName),
     unattended: r.unattended || policy?.unattended };
   const defs = definitions(c, r, recall);
