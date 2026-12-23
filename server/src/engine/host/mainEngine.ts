@@ -10,6 +10,7 @@ import { EngineFault, fault, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
+import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { claudeCaps, type MainEngine } from '../types.js';
 import { CodexProjection } from './projection.js';
 
@@ -51,6 +52,8 @@ export interface V2MainEngine extends MainEngine {
   resumeQueue(allowed: () => boolean): Promise<void>;
   resumeStaged(send: StagedSend): void;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean): Promise<void>;
+  /** 结清最早一组未决投递，只改队列，不开轮 */
+  settleUnknown(messageId: string, choice: DeliveryChoice): Promise<boolean>;
   /** 额度换号前的压缩。压完停住，内容随切换后的第一条消息带回 */
   startQuotaCompact(): Promise<void>;
   /** 模型调用了 request_compaction，工具已返回整理提示 */
@@ -620,6 +623,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         await local(s).resumeQueue(ready);
       });
     },
+    settleUnknown: (messageId, choice) => run('核对投递', async s => {
+      const ok = await local(s).resolveUnknown(messageId, choice, () => false);
+      if (!closing && status === 'starting') change('idle');
+      return ok;
+    }, true),
     resumeInterrupted(turnId, text, allowed) {
       const ready = guard(allowed);
       return run('恢复回合', async s => {

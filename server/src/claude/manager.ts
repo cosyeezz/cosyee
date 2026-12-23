@@ -2099,6 +2099,13 @@ export class Manager {
           this.requireId(msg.sessionId);
           void this.retryNow(client, msg.sessionId);
           break;
+        case 'delivery.resolve':
+          this.requireId(msg.sessionId);
+          this.requireMsgId(msg.messageId);
+          if (msg.action !== 'resend' && msg.action !== 'discard') throw new Error('处置方式不合法');
+          void this.resolveDelivery(msg.sessionId, msg.messageId, msg.action)
+            .catch(e => this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : '处理未成功，请重试' }));
+          break;
         case 'retry.compact':
           this.requireId(msg.sessionId);
           void this.retryCompact(client, msg.sessionId, msg.compact);
@@ -2254,6 +2261,7 @@ export class Manager {
         const cur = this.configs?.get(msg.sessionId);
         if (cur) this.configs?.set(msg.sessionId, { ...cur, permissionMode: 'auto' });
       }
+      this.restoreStaged(msg.sessionId);
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
       return;
     }
@@ -2401,7 +2409,8 @@ export class Manager {
     // may start a CLI or move a saved message into the delivery journal.
     const dual = this.dualFor(id);
     if (dual) {
-      if (dual.queue.blocked(id)) {
+      // 有停止记录时由它给出重新发送和放弃的选择。
+      if (dual.queue.blocked(id) && !this.stops?.get(id)?.undelivered) {
         this.safeSend(client, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
       }
       return;
@@ -2921,8 +2930,8 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    // 用户手动发送消息：清除之前的错误停止记录
-    if (!this.isQuotaCompactActive(id)) this.stops?.clear(id);
+    // 用户手动发送消息：清除之前的错误停止记录。未决投递要等用户选完才能清，否则选项会消失。
+    if (!this.isQuotaCompactActive(id) && !this.undelivered(id)) this.stops?.clear(id);
     if (msg.id && Array.isArray(msg.replyTo) && msg.replyTo.length > 0) {
       const clean = sanitizeReplySources(msg.replyTo);
       if (clean.length > 0) this.replies?.record(id, msg.id, clean);
@@ -3032,6 +3041,7 @@ export class Manager {
       return;
     }
     if (this.dualFor(id)) {
+      if (!opts.handoff) this.restoreStaged(id);
       // 压缩和期间的暂存都由引擎宿主负责。
       if (!opts.origin) this.compression.dismiss(id);
       if (/^\/compact(?:\s|$)/.test(text.trim())) opts = { ...opts, origin: 'compact-request' };
@@ -5013,7 +5023,8 @@ export class Manager {
           this.failHandoff(id, active, cancelled && !uncertain ? '交接整理已取消' : reason);
         }
         if (this.isDraining(id) || (cancelled && !uncertain)) return;
-        if (uncertain || this.stops?.get(id)?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason });
+        if (uncertain) { this.stopUndelivered(id); this.emitQueue(id); return; }
+        if (this.stops?.get(id)?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason });
         this.emit(id, { t: 'error', message: reason });
         this.emitQueue(id);
       },
@@ -7627,17 +7638,21 @@ export class Manager {
     const dual = this.dualFor(id);
     if (dual) {
       if (dual.queue.blocked(id)) {
-        this.emit(id, { t: 'error', message: '上次消息的投递结果尚未确认，已保留队列并暂停自动续接' });
-        this.dots.markUnread(id);
-        return;
+        if (!(await this.settleDelivery(id))) return;
+        if (!dual.queue.interrupted(id)) return this.deliverRecoveredQueue(id);
       }
       // A V2 interrupted turn is recovered using its original durable id. Old
       // queue files are handed off individually, never pasted into a new prompt.
       const turnId = dual.queue.interrupted(id);
-      const text = resumePromptText(phase, this.collectResumeExtras(id), reason);
+      let text = resumePromptText(phase, this.collectResumeExtras(id), reason);
       this.resumingSession.add(id);
       try {
         if (turnId) {
+          const input = dual.queue.store.turnInput(id, turnId);
+          const original = input.map(item => item.text).filter(Boolean).join('\n\n');
+          if (original && await dual.local.evidence(id, input.map(item => item.id)) === 'absent') {
+            text += `\n\n上一轮的用户消息没有写入历史，原文如下：\n${original}`;
+          }
           const runner = this.recoveryRunner(id, cwd, config);
           await runner.resumeInterrupted(turnId, text, () => this.canRecover(id, runner));
           if (!this.canRecover(id, runner)) return;
@@ -7709,6 +7724,11 @@ export class Manager {
    * 第 1 条开轮消费，第 2 条及以后进入 running 状态下的 runner.send 重新落盘为 pending 并写 CLI stdin。
    */
   private async deliverRecoveredQueue(id: string): Promise<void> {
+    if (await this.deliverQueue(id)) await this.resumeSession(id, 'generating', 'restart');
+  }
+
+  /** 返回 true 表示核对后发现上一轮已经开始，要改为续跑 */
+  private async deliverQueue(id: string): Promise<boolean | void> {
     if (this.activeHandoffs.has(id)) return;
     if (!this.queueStore || this.deliveringQueue.has(id) || this.isQuotaCompactActive(id)) return;
     if (this.stopUnavailableEngine(id)) return;
@@ -7730,8 +7750,8 @@ export class Manager {
       const config = this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' };
       const dual = this.dualFor(id);
       if (dual?.queue.blocked(id)) {
-        this.emit(id, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
-        return;
+        if (!(await this.settleDelivery(id))) return;
+        if (dual.queue.interrupted(id)) return true;
       }
       if (dual && dual.queue.pending(id).length) {
         const runner = this.recoveryRunner(id, cwd, config);
@@ -7818,13 +7838,92 @@ export class Manager {
     }).catch(() => this.dots.markUnread(id));
   }
 
+  private undelivered(id: string) {
+    return !!this.stops?.get(id)?.undelivered && !!this.dualFor(id)?.queue.blocked(id);
+  }
+
+  /** 查不清引擎有没有收到：停下，由用户选重新发送或放弃 */
+  private stopUndelivered(id: string) {
+    const messageId = this.dualFor(id)?.queue.store.receipts.blocked(id)[0]?.item.messageId;
+    if (!messageId || this.isQuotaCompactActive(id)) return;
+    const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
+    this.stops?.set(id, { kind: 'fatal', reason: '上一条消息可能没有送达，请选择重新发送或放弃',
+      attempts: 0, state: 'stopped', at: this.now(), ...(cwd && { cwd }), undelivered: messageId });
+    this.dots.markUnread(id);
+  }
+
+  /** 结清没等到回执的投递：先查引擎自己的历史，查不清时按用户的选择办，没选就停下。 */
+  private async settleDelivery(id: string, choice?: 'resend' | 'discard'): Promise<boolean> {
+    const dual = this.dualFor(id);
+    if (!dual) return true;
+    for (;;) {
+      const blocked = dual.queue.store.receipts.blocked(id);
+      const first = blocked[0];
+      if (!first) break;
+      const { messageId } = first.item;
+      const found = choice === 'discard' ? 'unknown' : await dual.local.evidence(id,
+        blocked.filter(row => row.attempt === first.attempt).map(row => row.item.messageId));
+      const action = found === 'present' ? 'confirm' : found === 'absent' ? 'resend' : choice;
+      choice = undefined;
+      const cwd = this.cwdOf.get(id) ?? dual.queue.store.get(id)?.cwd;
+      if (!cwd || this.shuttingDown || this.isHolding(id) || this.isDraining(id)) return false;
+      if (!action) { this.stopUndelivered(id); return false; }
+      const runner = this.recoveryRunner(id, cwd, this.configs?.get(id) ?? { model: 'sonnet', effort: 'medium' });
+      if (!this.canRecover(id, runner)) return false;
+      if (!await runner.settleUnknown(messageId, action)) { this.stopUndelivered(id); return false; }
+    }
+    if (this.stops?.get(id)?.undelivered) this.stops.clear(id);
+    this.emitQueue(id);
+    return true;
+  }
+
+  private async resolveDelivery(id: string, messageId: string, action: 'resend' | 'discard') {
+    this.checkNotPurging(id);
+    const dual = this.dualFor(id);
+    if (dual?.queue.store.receipts.blocked(id)[0]?.item.messageId !== messageId) throw new Error('这条消息已处理，请刷新后查看');
+    if (this.retrying.has(id) || !this.isDeliveryIdle(id)) throw new Error('会话正忙，请稍后再试');
+    this.retrying.add(id);
+    try {
+      if (!(await this.settleDelivery(id, action))) {
+        if (dual.queue.store.receipts.blocked(id)[0]?.item.messageId === messageId) throw new Error('会话正忙，请稍后再试');
+        return;
+      }
+      await this.resumeSession(id, dual.queue.interrupted(id) ? 'generating' : 'deliver-only', 'restart');
+      this.restoreStaged(id);
+    } finally { this.retrying.delete(id); }
+  }
+
+  /** 未决消息本身还在队列里，不能按队列为空判断空闲 */
+  private isDeliveryIdle(id: string) {
+    const runner = this.runners.get(id);
+    return !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) && !this.isQuotaCompactActive(id)
+      && !this.isHolding(id) && !this.isDraining(id) && (!runner || runner.status === 'idle');
+  }
+
+  /** 上一进程没来得及交给引擎的消息。必须在本进程写入新的暂存之前取。 */
+  private orphanStaged?: Map<string, StagedSend[]>;
+  private takeOrphans(id?: string) {
+    if (!this.orphanStaged) {
+      this.orphanStaged = new Map();
+      for (const { session, data } of this.dual?.queue.store.intents<StagedSend>('send') ?? []) {
+        const list = this.orphanStaged.get(session);
+        if (list) list.push(data);
+        else this.orphanStaged.set(session, [data]);
+      }
+    }
+    return id === undefined ? undefined : this.orphanStaged.get(id);
+  }
+
   private recoverInterrupted(): void {
+    this.takeOrphans();
     if (!this.dots?.takeInflight) return;
     const store = this.dual?.queue.store;
     const entries = this.dots.takeInflight((rec) => rec.phase !== 'waiting-user')
       .filter(({ id }) => !store?.get(id));
     const pending = new Set(store?.pendingSessions());
-    for (const item of store?.intents<StagedSend>('send') ?? []) pending.add(item.session);
+    // 系统消息没有队列行，只留下未决收据。
+    for (const item of store?.receipts.pendingSessions() ?? []) pending.add(item.sessionId);
+    for (const id of this.orphanStaged?.keys() ?? []) pending.add(id);
     for (const item of store?.inflight() ?? []) {
       const id = item.sessionId;
       const row = store?.get(id);
@@ -7876,12 +7975,21 @@ export class Manager {
   }
 
   private restoreStaged(id: string) {
-    const dual = this.dualFor(id);
-    if (!dual || dual.queue.blocked(id) || this.isQuotaCompactActive(id) || this.shuttingDown) return;
-    for (const { data } of dual.queue.store.intents<StagedSend>('send', id)) {
-      const runner = this.recoveryRunner(id, data.cwd, data.args[1], data.isNew);
-      if (!this.canRecover(id, runner)) return;
-      runner.resumeStaged(data);
+    if (!this.dualFor(id) || this.isQuotaCompactActive(id) || this.shuttingDown) return;
+    const staged = this.takeOrphans(id);
+    if (!staged) return;
+    try {
+      while (staged.length) {
+        const data = staged[0]!;
+        const runner = this.recoveryRunner(id, data.cwd, data.args[1], data.isNew);
+        if (!this.canRecover(id, runner)) return;
+        runner.resumeStaged(data);
+        staged.shift();
+      }
+      this.orphanStaged!.delete(id);
+    } catch (error) {
+      this.emit(id, { t: 'error', message: error instanceof Error ? error.message : '恢复待发消息失败' });
+      this.dots.markUnread(id);
     }
   }
 
@@ -8161,8 +8269,18 @@ export class Manager {
     if (this.purging.has(id)) return { ok: false, error: '会话正在永久删除' };
     const epoch = this.shutdownEpoch;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || !this.stops) return { ok: false, error: '服务正在关闭' };
-    if (this.dualFor(id)?.queue.blocked(id)) return { ok: false, error: '上次投递尚未确认，已暂停重试' };
     if (this.retrying.has(id)) return { ok: false, error: '正在重试中' };
+    const dual = this.dualFor(id);
+    if (dual?.queue.blocked(id)) {
+      if (!this.isDeliveryIdle(id)) return { ok: false, error: '会话正在执行中，无法重试' };
+      this.retrying.add(id);
+      try {
+        if (!(await this.settleDelivery(id))) return { ok: false, error: '上一条消息可能没有送达，请选择重新发送或放弃' };
+        this.stops.clear(id);
+        await this.resumeSession(id, dual.queue.interrupted(id) ? 'generating' : 'deliver-only', 'restart');
+        return { ok: true };
+      } finally { this.retrying.delete(id); }
+    }
     if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
     this.retrying.add(id);
     try {

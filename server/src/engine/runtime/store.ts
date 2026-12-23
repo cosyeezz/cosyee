@@ -537,6 +537,17 @@ export class Store {
       if (!updated) throw fault('INTERNAL', '会话结束状态未写入');
     });
   }
+  /** 除中断的那一轮外没有别的回合，原生记录可能还没写出来 */
+  firstTurn(s: string) {
+    return !this.sql('SELECT 1 FROM turns WHERE s=? AND id NOT IN (SELECT t FROM inflight WHERE s=?) LIMIT 1').get(s, s)
+      && (this.hasAnyInflight(s) || this.receipts.hasPending(s));
+  }
+  turnInput(s: string, id: string): { id: string; text: string }[] {
+    const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
+    const ids = row ? (JSON.parse(String(row.data)) as Turn).messageIds : [];
+    return ids.map(id => ({ id, text: ((this.detail(s, id)?.content ?? []) as EngineQueueItem['content'])
+      .map(part => part.type === 'text' ? part.text : part.path ? `@"${part.path}"` : '[图片]').join('') }));
+  }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
   usageVersion(s: string) {
     return this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version as string | undefined;

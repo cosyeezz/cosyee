@@ -14,7 +14,7 @@ import { HeldQueue } from './heldQueue.js';
 import { configure, invoke } from './operations.js';
 import { SessionEvents } from './events.js';
 import { StartAttempt } from './startAttempt.js';
-import { bindingDigest, retryReceipt, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
+import { bindingDigest, retryReceipt, type DeliveryChoice, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
 
@@ -471,7 +471,7 @@ export class Session implements EngineSession {
   }
 
   // 只处置调用时可见的最早一组占用。活驱动仍可能补报 start，不能靠超时或报错判定它已退出。
-  async resolveUnknown(messageId: string, action: 'resend' | 'discard', ready?: () => boolean): Promise<boolean> {
+  async resolveUnknown(messageId: string, action: DeliveryChoice, ready?: () => boolean): Promise<boolean> {
     const captured = this.unknown.get(messageId);
     const { generation, live, leave, startup, record } = this;
     const { queue: before, lastTurn } = this.current;
@@ -494,7 +494,7 @@ export class Session implements EngineSession {
     const eligible = captured && !activeAttempts.has(captured.attempt) && current(before);
     const resolved = await this.serial(async () => {
       if (!eligible || !captured || activeAttempts.has(captured.attempt) || this.unknown.get(messageId) !== captured
-          || !sameDriver() || !current(before) || (action !== 'resend' && action !== 'discard')) return false;
+          || !sameDriver() || !current(before) || !['resend', 'discard', 'confirm'].includes(action)) return false;
       const { store, sessionId } = this;
       const { attempt } = captured;
       const members = before.filter(item => this.unknown.get(item.messageId)?.attempt === attempt);
@@ -509,6 +509,7 @@ export class Session implements EngineSession {
             || group.some(({ item }, i) => this.unknown.get(item.messageId)?.item !== members[i]
               || active[index + i] !== members[i])
             || (action === 'resend' && !store.receipts.matchesBinding(sessionId, attempt, JSON.stringify([account, cwd])))) return false;
+        if (action === 'confirm') this.adoptDelivery(attempt, members);
         const result = store.receipts.resolve(sessionId, attempt, action);
         if (!result) return false;
         if (result.length !== (action === 'resend' ? group.length : 0)
@@ -537,6 +538,21 @@ export class Session implements EngineSession {
       await this.resumeQueue(() => allowed() && (!ready || ready()) && allowed());
     }
     return true;
+  }
+
+  /** 引擎已收下但没等到开轮回执：补记成中断回合，由重启续跑接着做，不重发原文。 */
+  private adoptDelivery(attempt: string, items: readonly EngineQueueItem[]) {
+    const { store, sessionId, record } = this;
+    const turn = store.receipts.turnOf(sessionId, attempt);
+    if (!turn) return;
+    const known = store.hasTurn(sessionId, turn.turnId);
+    if (turn.steer && !known) return;
+    if (!known) {
+      const messageIds = items.map(item => item.messageId);
+      store.start(sessionId, { turnId: turn.turnId, messageIds, startedAt: Date.now(), startedBy: 'message' },
+        record.account.type === 'claude' ? messageIds[0] : undefined);
+    }
+    for (const item of items) store.user(record, turn.turnId, item, turn.steer ? 'next' : 'start');
   }
 
   // 只在装载和改队时计算。可见队列仍是恢复守卫捕获的完整快照。

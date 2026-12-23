@@ -6,6 +6,7 @@ import type { ToolResults } from '../../toolResults/index.js';
 import type { AccountGate, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { Store } from '../runtime/store.js';
+import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools, AppToolOptions } from './appTools.js';
 
 export interface LocalDualContext {
@@ -40,6 +41,8 @@ export interface LocalDualRuntime {
   readonly store: Store;
   open(context: LocalDualContext): Promise<EngineSession>;
   nativeId(sessionId: string): string | undefined;
+  /** 在引擎自己的历史里查一组消息是否已写入 */
+  evidence(sessionId: string, messageIds: readonly string[]): Promise<Evidence>;
   release(sessionId: string, expected?: EngineSession): Promise<void>;
   switchAccount(sessionId: string, from: string, to: string): Promise<void>;
   dispose(): Promise<void>;

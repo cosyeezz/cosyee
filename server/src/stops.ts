@@ -160,6 +160,7 @@ export function cloneStop(info: StopInfo): StopInfo {
     if (isCompactTarget(info.onResetCompact)) out.onResetCompact = cloneTarget(info.onResetCompact);
   }
   if (nonempty(info.error)) out.error = info.error;
+  if (nonempty(info.undelivered)) out.undelivered = info.undelivered;
   if (info.quotaCompact && info.kind === 'rate_limit') {
     const snapshot = cloneQuotaCompact(info.quotaCompact);
     if (snapshot) out.quotaCompact = snapshot;
