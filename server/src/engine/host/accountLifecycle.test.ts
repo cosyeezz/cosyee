@@ -302,6 +302,8 @@ afterEach(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  expect(path.dirname(tmp)).toBe(os.tmpdir());
+  expect(path.basename(tmp)).toMatch(/^cosyee-acct-life-/);
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 

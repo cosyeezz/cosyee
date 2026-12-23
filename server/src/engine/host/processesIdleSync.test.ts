@@ -60,6 +60,8 @@ afterEach(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  expect(path.dirname(tmp)).toBe(os.tmpdir());
+  expect(path.basename(tmp)).toMatch(/^cosyee-idle-sync-/);
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 

@@ -17,6 +17,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
+  expect(path.dirname(tmp)).toBe(os.tmpdir());
+  expect(path.basename(tmp)).toMatch(/^cosyee-def-model-/);
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 

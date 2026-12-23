@@ -59,6 +59,8 @@ describe('writePrivateSettings / removePrivateSettings 与新引擎 localSpawn �
     else process.env.COSYEE_HOME = savedCosyeeHome;
     if (savedCosyeeClaude === undefined) delete process.env.COSYEE_CLAUDE;
     else process.env.COSYEE_CLAUDE = savedCosyeeClaude;
+    expect(path.dirname(tmpRoot)).toBe(os.tmpdir());
+    expect(path.basename(tmpRoot)).toMatch(/^cosyee-priv-settings-/);
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
