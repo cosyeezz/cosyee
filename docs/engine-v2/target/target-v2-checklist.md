@@ -27,10 +27,10 @@
 | A10 | L3 | 权限 | 独立服务 | 部分实现 | toolProfiles.ts:81；capabilities/service.ts:31 | 工具权限与能力判断分散。 |
 | A11 | L3 | 当前占用 Context | 与 Usage、Account 分开 | 按图实现 | engine/runtime/session.ts:339-368 | 当前上下文由运行时单独维护。 |
 | A12 | L3 | 官方额度 Account | 与 Context、Usage 分开 | 部分实现 | usageService/facts.ts:10；usageService/intake.ts:22 | 官方额度事实仍向用量投影，未完全分离。 |
-| A13 | L3 | 请求计量 Usage | 计量后分流：明细进存储，另出长期汇总 | 部分实现 | usageBooks.ts:35；usageService/ledger.ts:12 | 分流受开关和 adopt 状态制约，尚未成为唯一生产口径。 |
+| A13 | L3 | 请求计量 Usage | 计量后分流：明细进存储，另出长期汇总 | 部分实现 | usageBooks.ts:35；usageService/ledger.ts:12；autoUsageBooks.ts:22-46 | 旧账自动迁入与完成前核验已合入但未接线；生产仍受开关和 adopt 状态制约。 |
 | A14 | L4 | Agent Engine | 内部由 Runtime 接 Driver，Driver 接 CLI；Runtime 管输入、轮次、事件、用量和执行状态的持久化 | 按图实现 | engine/host/assemble.ts:90；engine/runtime/store.ts:100；engine/runtime/session.ts:1562 | 新路径由运行时接驱动和存储；旧入口并存见 A1。 |
 | A15 | L4 | 决策引擎 Decision Engine | 独立判断，生成交给辅助模型 | 按图实现 | decisionEngine/service.ts:54 | 决策职责独立，辅助生成接线见 A16。 |
-| A16 | L4 | 辅助模型 | 承担生成 | 部分实现 | translate/auxiliaryText.ts:54 | 辅助生成已有，路6统一工厂尚未合入。 |
+| A16 | L4 | 辅助模型 | 承担生成 | 部分实现 | translate/auxiliaryText.ts:54；translate/engineText.ts:42-63 | 路6统一工厂已合入，生产入口仍待切换。 |
 | A17 | L4 | 存储 Storage | 与执行适配并列：全局库、会话库、文件、可选归档 | 部分实现 | storage/v1/index.ts:4；usageBooks.ts:35 | 新存储层当前用于用量，其他领域未统一接入。 |
 | A18 | L4 | Usage 明细冷热库 | 热库保留滚动 24 小时，再按月转入冷库，冷热合计保留 90 天；汇总库长期保留 | 按图实现 | usageService/ledger.ts:263；usageService/copyArchive.ts:41；usageService/partitions.ts:9 | 仅指开关开启且 adopt 后的明细冷热与月归档路径；不代表已迁入或完成物理清理验收。 |
 | A19 | 旁路 | 可观测性 Observability | 横跨各层采集，包括健康概览、异常提醒、AI 诊断；不能成为执行的关键依赖 | 部分实现 | observability/query.ts:55-68；engine/host/evolveMonitor.ts:25 | 诊断仍是固定模拟；主会话工具监控只保留结构摘要和错误类别。 |
