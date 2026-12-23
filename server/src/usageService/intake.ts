@@ -48,7 +48,7 @@ export function createIntake({ ledger, outbox, now = Date.now }: { ledger: Ledge
     const found = new Map<string, Version | 'late' | 'conflict' | undefined>();
     const cold = keys.filter(k => { const hit = cache.get(k); if (hit) found.set(k, hit); return !hit; });
     if (!cold.length) return found;
-    const rows = await read(ledger.db.hot, `SELECT a.k,a.v,d.v dv,d.body FROM json_each(?) j JOIN admission a ON a.k=j.value
+    const rows = await read(ledger.db.hot, `SELECT a.k,a.v,d.v dv,d.body FROM json_each(?) j JOIN admission a ON substr(a.k,1,6)=substr(j.value,1,6) AND a.k=j.value
       LEFT JOIN detail d ON d.k=a.k`, JSON.stringify(cold));
     for (const { k, v, dv, body } of rows) {
       if (dv !== v) { found.set(k, 'late'); continue; }

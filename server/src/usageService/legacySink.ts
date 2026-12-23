@@ -39,7 +39,8 @@ class Rejected extends Error {}
 async function mirror(ledger: Ledger, row: LedgerRequest) {
   const event = legacyEvent(row);
   // admission 与任务同事务提交，异步投影到 head 前也能识别重发和重启后的下一版本。
-  const [last] = await read(ledger.db.hot, 'SELECT v, fingerprint FROM admission WHERE k=?', key(event));
+  const k = key(event);
+  const [last] = await read(ledger.db.hot, 'SELECT v, fingerprint FROM admission WHERE k=? AND substr(k,1,6)=?', k, k.slice(0,6));
   if (last && digest(content({ ...event, revision: last.v })) === last.fingerprint) return false;
   const revision = (last?.v ?? 0) + 1;
   const eventId = digest(content({ ...event, revision }));
