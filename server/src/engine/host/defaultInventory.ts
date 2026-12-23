@@ -43,14 +43,20 @@ export function configuredClaudeAccount(active: string | null, accounts: {
   return { id, claudeJsonPath: claudeJsonPath(dir) };
 }
 
-function authorizedWorkspace(host: DefaultInventoryHost, cwd: string) {
+function authorizedWorkspace(host: DefaultInventoryHost, cwd: string, kind: Kind) {
   if (!path.isAbsolute(cwd) || cwd.includes('\0')) throw fault('INVALID_ARGUMENT', '工作空间须为绝对路径');
   const key = pathKey(normalizeDir(cwd));
   const hit = host.workspaces().find(w => pathKey(normalizeDir(w.path)) === key);
   if (!hit) throw fault('AUTH_REQUIRED', '工作空间不在列表中');
   const dir = normalizeDir(hit.path);
-  try { checked(dir, 'dir'); }
-  catch { throw fault('INVALID_ARGUMENT', '工作空间目录不存在，或路径经过链接，无法列出默认清单'); }
+  let exists = false;
+  try { exists = fs.statSync(dir).isDirectory(); } catch { /* 无法访问与不存在同样处理 */ }
+  if (!exists) throw fault('INVALID_ARGUMENT', '工作空间目录不存在或无法访问');
+  // 工具清单只有静态说明，不读这个目录；技能和 MCP 要读其中的文件，不能跟随链接。
+  if (kind !== 'tools') {
+    try { checked(dir, 'dir'); }
+    catch { throw fault('INVALID_ARGUMENT', '工作空间路径经过目录链接，为安全不读取其中的技能和 MCP'); }
+  }
   return dir;
 }
 
@@ -58,7 +64,7 @@ export function createDefaultInventory(host: DefaultInventoryHost) {
   return async (kind: Kind, type: EngineType, cwd: string, machine?: string): Promise<EngineApiResponses[Kind]> => {
     if (machine !== undefined && machine !== 'local') throw fault('UNSUPPORTED', '默认清单仅支持本机');
     if (!isEngineId(type)) throw fault('UNSUPPORTED', '该引擎没有主会话默认清单');
-    const dir = authorizedWorkspace(host, cwd);
+    const dir = authorizedWorkspace(host, cwd, kind);
     const disable = [...filterDisabledToolsForEngine(host.disabledTools(), type), ...nativeSubagentTools(type)];
     // 共享技能在具体会话授权前只能手动使用，全局设为开启也不能在这里提前显示为自动。
     const skills = Object.fromEntries(Object.entries(host.skillOverrides()).map(([name, mode]) =>

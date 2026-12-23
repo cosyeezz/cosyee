@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountRef, EngineEvent, EngineSessionInfo, OpenSession, TopologyImpact } from '@cosyee/shared';
+import type { AccountRef, EngineEvent, EngineSessionInfo, EngineType, OpenSession, TopologyImpact } from '@cosyee/shared';
 import {
-  fault, type AccountGate, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
+  fault, type AccountGate, type DriverProbe, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
   type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter,
 } from '../contract.js';
 import { accountKey, asFault, supported } from './common.js';
@@ -34,6 +34,11 @@ export interface RegistryOptions extends ReplayOptions, PlacementOptions {
   onProcessesIdle?: (account: AccountRef) => void;
   /** 与实际会话进程同寿命；短时目录查询不持有账号清理租约。 */
   acquireSessionUse?: (account: AccountRef) => { release(): void } | null;
+  /**
+   * 宿主已掌握的本机 CLI 安装状态。提供后，描述引擎只读它，不建驱动、不启动 CLI 或隔离环境；
+   * 真正打开会话时仍由驱动检查。
+   */
+  installed?: (type: EngineType) => Pick<DriverProbe, 'available' | 'reason' | 'cliVersion'>;
 }
 
 const recoveryHint = '请在旧进程退出后重新打开会话继续。';
