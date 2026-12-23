@@ -540,7 +540,7 @@ class PiSession extends Session {
 
   private receive(e: Json) {
     // 自发轮可能先做开轮压缩。compaction_end 到 agent_start 之间也仍由同一轮占用。
-    const preflight = e?.type === 'compaction_start' && (e.reason === 'threshold' || e.reason === 'overflow');
+    const preflight = e?.type === 'compaction_start' && e.reason !== 'manual';
     if ((preflight || e?.type === 'agent_start') && !this.turn && !this.compacting && !this.closed) this.beginEngineTurn();
     if (e?.type === 'agent_start') return;
     if (!this.turn && !this.compacting) return;
@@ -622,6 +622,12 @@ class PiSession extends Session {
         this.emit({ kind: 'notice', data: { level: 'warn', message: 'Pi 正在重试当前请求' } });
         break;
       case 'agent_settled':
+        // 说好要重试的自动压缩没有重试，整轮就结束了。不收尾会一直显示压缩中。
+        if (this.trigger === 'auto') {
+          this.emit({ kind: 'compaction', data: { phase: 'failed', trigger: 'auto' } });
+          this.trigger = this.compactResult?.phase === 'running' ? 'manual' : undefined;
+          this.compacting = !!this.compactResult;
+        }
         this.interrupted ||= !!e.aborted || this.stopReason === 'aborted';
         if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text))
           this.error = cliError(this.text).error;
