@@ -10,6 +10,8 @@ export type DeliveryClaim = {
   ids: readonly string[];
 };
 
+export type DeliveryChoice = 'resend' | 'discard' | 'confirm';
+
 export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: 'retry'; token: string } | { kind: 'system' };
 
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string; recoveryHead?: EngineQueueItem };
@@ -355,6 +357,15 @@ export class DeliveryReceipts {
     return state === 'reserved' || state === 'confirmed' ? state : undefined;
   }
 
+  /** 未决投递落在哪个回合：普通投递自成一轮，插话归原回合 */
+  turnOf(sessionId: string, attempt: string): { turnId: string; steer: boolean } | undefined {
+    const row = this.sql(`SELECT r.kind,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
+      LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
+      WHERE r.s=? AND r.attempt=? AND r.position=0 AND r.state='reserved'`).get(sessionId, attempt);
+    if (!row) return;
+    return row.kind === 'steer' ? { turnId: String(row.turn_id), steer: true } : { turnId: attempt, steer: false };
+  }
+
   systemHead(sessionId: string, attempt: string): string | undefined {
     const head = this.sql(`SELECT head FROM delivery_origins WHERE s=? AND attempt=? AND payload IS NOT NULL`)
       .get(sessionId, attempt)?.head;
@@ -404,8 +415,9 @@ export class DeliveryReceipts {
   }
 
   // Session 只可传入本实例冷开所见或已核实失联的 attempt，不能按消息号现查现处置。
-  resolve(sessionId: string, attempt: string, action: 'resend' | 'discard'): EngineQueueItem[] | false {
-    if (!valid(sessionId) || !valid(attempt) || (action !== 'resend' && action !== 'discard')) return false;
+  // confirm 仅用于原生历史已查到这组消息，结清后不再投递。
+  resolve(sessionId: string, attempt: string, action: DeliveryChoice): EngineQueueItem[] | false {
+    if (!valid(sessionId) || !valid(attempt) || !['resend', 'discard', 'confirm'].includes(action)) return false;
     return this.atomic(() => {
       if (action === 'resend' && !this.checkBinding(sessionId, attempt)) return false;
       const entries = this.reserved(sessionId, attempt);
@@ -418,7 +430,7 @@ export class DeliveryReceipts {
         const replacement = action === 'resend' ? randomUUID() : null;
         changed(this.sql(`UPDATE delivery_receipts SET state=?,replacement=?
           WHERE s=? AND id=? AND attempt=? AND state='reserved'`)
-          .run(replacement ? 'resent' : 'discarded', replacement, sessionId, id, attempt));
+          .run(replacement ? 'resent' : action === 'confirm' ? 'confirmed' : 'discarded', replacement, sessionId, id, attempt));
         if (id === head) {
           // 原系统头没有 inputs 行；先补旧号墓碑，再将新号放在所有待投输入之前。
           changed(this.sql(`INSERT INTO inputs(s,id,item) VALUES(?,?,NULL) ON CONFLICT(s,id) DO NOTHING`)

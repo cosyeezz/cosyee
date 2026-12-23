@@ -2987,6 +2987,8 @@ export type ClientMsg =
   | { t: 'delegate.send'; sessionId: string; toolUseId: string; text: string; mode?: DelegateSendMode }
   /** 立即重试一次因错误停止的会话（同样要求会话空闲）；没有停止记录时忽略 */
   | { t: 'retry.now'; sessionId: string }
+  /** 处置查不清是否送达的消息（messageId = StopInfo.undelivered） */
+  | { t: 'delivery.resolve'; sessionId: string; messageId: string; action: 'resend' | 'discard' }
   /** 临时借用同一引擎下的另一个账号直接压缩，再切回原账号重试 */
   | { t: 'retry.compact'; sessionId: string; compact: CompactTarget }
   /** 取消自动重试：停止记录保留（state=stopped）用于显示原因 */
@@ -3050,6 +3052,8 @@ export interface StopInfo {
   quotaCompact?: QuotaCompactSnapshot;
   /** 额度压缩或恢复失败的原因，保留原停止原因 reason */
   error?: string;
+  /** 引擎有没有收到这条消息查不清，等用户选重新发送或放弃（值为消息编号） */
+  undelivered?: string;
 }
 
 /** 交接时一组账号 / 模型 / 思考程度的选择 */

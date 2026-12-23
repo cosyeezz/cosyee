@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession } from '@cosyee/shared';
-import { fault, type DriverPatch } from '../contract.js';
+import { EngineFault, fault, type DriverPatch, type NativeSessionRef } from '../contract.js';
 import { accountKey, asFault, mergePolicy, resolveResources, supported } from './common.js';
 import { migrateWithGate } from './gate.js';
 import type { Session } from './session.js';
@@ -110,10 +110,61 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   return { revision, fields };
 }
 
+/** 子会话已登记，展示历史和绑定还没建完 */
+export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string }
+
+interface RewindIntent { messageId: string; anchor?: string; dropTurns: number }
+
+async function idleLive(s: Session) {
+  let live = await s.start();
+  if (!s.busy) return live;
+  await live.interrupt();
+  for (let i = 0; s.busy; i++) {
+    if (i === 500) throw fault('CONFLICT', '当前回合没有停下，未回退');
+    await new Promise(done => setTimeout(done, 20));
+  }
+  // 中断可能连同驱动一起结束。
+  live = await s.start();
+  return live;
+}
+
+/** 原生会话已回退：分支、作废的待发、压缩记录和意图一起提交 */
+function finishRewind(s: Session, messageId: string, native: NativeSessionRef | undefined) {
+  const r = s.record;
+  const { row, prefill } = s.store.point(s.sessionId, messageId);
+  let settle = () => {};
+  s.saveConfiguration(r, saved => {
+    s.store.branch(s.sessionId, row);
+    settle = s.discardInputs();
+    s.saveCompaction(null);
+    // 展示历史由宿主另行截断，留个标记，截完再删。
+    if (s.engine.adapter.history === 'native') s.store.finishIntent(s.sessionId, 'rewind');
+    else s.store.intent(s.sessionId, 'rewind', 'done', {});
+    saved.native = native;
+  });
+  r.native = native;
+  s.unsettledRewind = false;
+  settle();
+  return { prefill };
+}
+
+/** 上次回退没等到结果：原生会话已回退就补完记录，否则作废意图，历史保持原样 */
+export async function settleRewind(s: Session) {
+  const intent = s.store.intents<RewindIntent>('rewind', s.sessionId)[0];
+  if (intent?.step !== 'started') { s.unsettledRewind = false; return; }
+  const { messageId, anchor, dropTurns } = intent.data;
+  const live = await idleLive(s);
+  if (await live.rewound?.({ anchor, dropTurns })) return finishRewind(s, messageId, s.record.native);
+  s.store.finishIntent(s.sessionId, 'rewind');
+  s.unsettledRewind = false;
+}
+/** 引擎明确答复没有执行，不必再核对 */
+const REFUSED = new Set(['UNSUPPORTED', 'INVALID_ARGUMENT', 'SESSION_NOT_FOUND', 'CANCELLED']);
+
 export async function invoke(s: Session, cap: string, op: string, payload: unknown) {
   supported(s.engine.has(cap));
   const r = s.record;
-  const p = payload as { messageId?: string; title?: string; focus?: string; on: boolean; taskId: string; toolUseId: string };
+  const p = payload as { messageId?: string; interrupt?: boolean; title?: string; track?: boolean; focus?: string; on: boolean; taskId: string; toolUseId: string };
   if (cap === 'subagents' && op === 'history') {
     const history = s.engine.adapter.nativeHistory;
     supported(history?.subagent && r.native);
@@ -133,29 +184,56 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
       supported(live.plan);
       await live.plan(p.on);
       return {};
-    case 'rewind.apply':
+    case 'rewind.apply': {
+      if (!p.messageId) throw fault('INVALID_ARGUMENT', '缺少回退消息');
+      supported(live.rewind);
+      if (s.busy && !p.interrupt) throw fault('CONFLICT', '请在回合结束后操作');
+      // 先确认目标有效，免得白白打断正在跑的回合。
+      s.store.point(s.sessionId, p.messageId);
+      const target = await idleLive(s);
+      supported(target.rewind);
+      const { anchor, dropTurns } = s.store.point(s.sessionId, p.messageId);
+      const intent: RewindIntent = { messageId: p.messageId, anchor, dropTurns };
+      s.store.intent(s.sessionId, 'rewind', 'started', intent);
+      s.unsettledRewind = true;
+      let native: NativeSessionRef | undefined;
+      try { native = await target.rewind({ anchor, dropTurns }); }
+      catch (error) {
+        if (error instanceof EngineFault && REFUSED.has(error.code)) {
+          s.store.finishIntent(s.sessionId, 'rewind');
+          s.unsettledRewind = false;
+          throw error;
+        }
+        // 超时或断线时可能已经执行。当场核对一次，仍查不清就留着意图，下次操作前再核对。
+        const done = await settleRewind(s).catch(() => undefined);
+        if (!done) throw error;
+        return done;
+      }
+      return finishRewind(s, p.messageId, native);
+    }
     case 'fork.create': {
       if (s.busy) throw fault('CONFLICT', '请在回合结束后操作');
-      if (cap === 'rewind' && !p.messageId) throw fault('INVALID_ARGUMENT', '缺少回退消息');
-      const { row, anchor, dropTurns, prefill } = s.store.point(s.sessionId, p.messageId);
-      if (cap === 'rewind') {
-        supported(live.rewind);
-        const native = await live.rewind({ anchor, dropTurns });
-        s.saveConfiguration(r, saved => {
-          s.store.branch(s.sessionId, row);
-          saved.native = native;
-        });
-        r.native = native;
-        return { prefill };
-      }
+      const { row, anchor, dropTurns } = s.store.point(s.sessionId, p.messageId);
       supported(live.fork);
       const native = await live.fork({ anchor, dropTurns });
-      const fork = s.registry.add(s.engine, {
-        cwd: r.cwd, account: r.account, kind: r.kind, model: r.model, effort: r.effort, resources: r.resources,
-        systemPrompt: r.systemPrompt, title: p.title ?? r.title, parent: { sessionId: s.sessionId }, unattended: r.unattended,
-      }, { native });
-      s.store.branch(s.sessionId, row, fork.sessionId);
-      return { sessionId: fork.sessionId };
+      let fork: ReturnType<typeof s.registry.add> | undefined;
+      try {
+        return s.store.transaction(() => {
+          fork = s.registry.add(s.engine, {
+            cwd: r.cwd, account: r.account, kind: r.kind, model: r.model, effort: r.effort, resources: r.resources,
+            systemPrompt: r.systemPrompt, title: p.title ?? r.title, parent: { sessionId: s.sessionId }, unattended: r.unattended,
+          }, { native });
+          s.store.branch(s.sessionId, row, fork.sessionId);
+          if (p.track) {
+            s.store.intent(fork.sessionId, 'fork', 'created',
+              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id } satisfies ForkIntent);
+          }
+          return { sessionId: fork.sessionId };
+        });
+      } catch (error) {
+        if (fork) s.registry.forget(fork);
+        throw error;
+      }
     }
     default: throw fault('UNSUPPORTED', '未声明的能力操作');
   }

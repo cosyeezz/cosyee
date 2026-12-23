@@ -91,6 +91,21 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
     expect(onNeedCompactModels.mock.calls).toEqual([['backup']]);
   });
 
+  it('查不清是否送达：没有回合、最后一轮仍显示执行中都能处置，且只出现一条', async () => {
+    const stop: StopInfo = { kind: 'fatal', reason: '上一条消息可能没有送达', attempts: 0, state: 'stopped', at: 1, undelivered: 'm1' };
+    for (const turns of [[], [makeTurn('t1')], [makeTurn('t1', { status: 'running' })]]) {
+      const onResolveDelivery = vi.fn();
+      await mount({ turns, stop, onResolveDelivery });
+      const notice = host!.querySelectorAll('.cz-flow__stop');
+      expect(notice).toHaveLength(1);
+      expect(notice[0]!.closest('.cz-flow__item')).toBeNull();
+      await act(async () => notice[0]!.querySelector('button')!.click());
+      expect(onResolveDelivery.mock.calls).toEqual([['m1', 'resend']]);
+      act(() => root?.unmount());
+      host?.remove();
+    }
+  });
+
   it('最后一轮 done + interrupted stop：显示提示条与重试按钮，且该轮按「已中断」展示（不改原对象）', async () => {
     const prevTurn = makeTurn('t1', { status: 'done', answer: '上一轮回答' });
     const lastTurn = makeTurn('t2', { status: 'done', answer: '' });

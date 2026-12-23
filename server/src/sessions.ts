@@ -1706,8 +1706,9 @@ export class Sessions {
    * 截断点取「最后一条对话消息（user / assistant / system）之后」：截断点前（或文件末尾）
    * 未被对话消息带出的附属行（attachment、last-prompt 等）一并丢掉，新文件的内容正好等于界面上看到的分支点之前。
    * 返回新会话 id；新会话还会追加一个「分支 · 原标题」的标题，便于在侧栏区分。
+   * resume：接着完成上次断电中断的同一个分支，已复制完就直接返回。
    */
-  async fork(id: string, cwd: string, targetId?: string, branchId?: string): Promise<{ sessionId: string }> {
+  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false): Promise<{ sessionId: string }> {
     if (targetId !== undefined && !isSessionUuid(targetId)) throw new HttpError(400, '消息 id 不合法');
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
@@ -1717,6 +1718,16 @@ export class Sessions {
     if (!isSessionUuid(newId) || newId === id) throw new HttpError(409, '分支会话编号无效');
     const outFile = path.join(loc.dir, `${newId}.jsonl`);
     const tmpFile = `${outFile}.tmp`;
+    if (branchId && resume) {
+      // 临时文件最后才删：它还在说明上次没复制完，正式文件也可能只写了一半。
+      if (!fs.existsSync(tmpFile)) {
+        if (fs.existsSync(outFile)) return { sessionId: newId };
+      } else {
+        for (const file of [outFile, tmpFile]) {
+          if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.unlinkSync(file);
+        }
+      }
+    }
     if (branchId && (fs.existsSync(outFile) || fs.existsSync(tmpFile))) throw new HttpError(409, '分支会话已存在');
     const srcTag = `"sessionId":"${id}"`;
     const newTag = `"sessionId":"${newId}"`;

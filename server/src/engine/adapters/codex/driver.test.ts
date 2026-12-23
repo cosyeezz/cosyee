@@ -39,6 +39,8 @@ it('仅一名写入者，原生目标轮插话，按轮分叉及回退，失败�
   const point = { anchor: 'turn-2', dropTurns: 1 };
   expect(await s.fork!(point)).toMatchObject({ id: 'fork-test' });
   await expect(s.rewind!({ ...point, anchor: 'unrelated' })).rejects.toMatchObject({ code: 'CONFLICT' });
+  expect(await s.rewound!(point)).toBe(false);
+  expect(await s.rewound!({ ...point, anchor: 'unrelated' })).toBe(true);
   expect(await s.rewind!(point)).toEqual(native);
   await s.close();
   const resumed = await f.start({ native, systemPrompt: 'replacement' });

@@ -708,6 +708,13 @@ export class ClaudeSession implements DriverSession {
     return this.native;
   }
 
+  // 命令行没有只查不改的接口。回退到同一条消息重复执行结果相同，目标已不在上下文时会明确答复未回退。
+  async rewound(to: { anchor?: string; dropTurns: number }) {
+    if (!this.native || !to.anchor) return false;
+    await this.cli.request('rewind_conversation', { target_message_uuid: to.anchor });
+    return true;
+  }
+
   async fork(at: { anchor?: string; dropTurns: number }) {
     if (!this.native || this.turn) throw fault('CONFLICT', '请在 Claude 会话空闲时分叉');
     if (at.dropTurns && !at.anchor) throw fault('UNSUPPORTED', 'Claude 分叉需要消息锚点');

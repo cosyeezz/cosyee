@@ -442,6 +442,8 @@ export interface DriverSession {
   context?(): Promise<EngineContextUsage | null>;
   /** 回退和分叉传 anchor 而不是 messageId；分叉返回新的原生会话 */
   rewind?(to: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
+  /** 核对没等到结果的回退。真表示原生会话已在回退后的状态，假表示没有执行；未实现等于没有执行 */
+  rewound?(to: { anchor?: string; dropTurns: number }): Promise<boolean>;
   fork?(at: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
   compact?(o: DriverCompactOptions): Promise<void>;
   plan?(on: boolean): Promise<void>;

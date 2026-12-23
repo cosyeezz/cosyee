@@ -26,8 +26,15 @@ function compactValue({ account, model }: CompactTarget) {
   return JSON.stringify([account, model]);
 }
 
+export type DeliveryAction = 'resend' | 'discard';
+
+/** 点过处置后的防连点时长；没处理成时提示条还在，到时可再点 */
+const RESOLVE_HOLD_MS = 3000;
+
 export interface StopNoticeProps {
   stop: StopInfo;
+  /** 处置查不清是否送达的消息；stop.undelivered 有值时只显示「重新发送 / 放弃」 */
+  onResolveDelivery?: (messageId: string, action: DeliveryAction) => void;
   onRetryNow?: () => void;
   onRetryCancel?: () => void;
   /** 打开交接设置（「设置」按钮）；与 onHandoffNow 都传时出现「重试 / 整理到新会话执行」下拉 */
@@ -56,7 +63,7 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
+export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, now }: StopNoticeProps) {
   const needsTick = now === undefined && stop.state === 'waiting' && stop.retryAt != null;
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -71,7 +78,7 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
   const reasonLine = singleLine(rawReason);
   // 能交接时的统一操作：下拉 +「立即执行」+（选整理时）「设置」
   const inProgress = stop.state === 'retrying' || stop.state === 'compacting';
-  const pick = !!onHandoff && !!onHandoffNow && !inProgress;
+  const pick = !!onHandoff && !!onHandoffNow && !inProgress && !stop.undelivered;
   // 额度等待且知道重置时刻：倒计时写「后重置」，下拉前写「到点后」，所选动作存到服务端
   const resetPick = pick && stop.state === 'waiting' && stop.kind === 'rate_limit' && stop.retryAt != null && !!onResetAction;
 
@@ -205,13 +212,25 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
       setRunBusy(false);
     }
   };
+  const [resolved, setResolved] = useState<StopInfo>();
+  useEffect(() => {
+    if (!resolved) return;
+    const timer = window.setTimeout(() => setResolved(undefined), RESOLVE_HOLD_MS);
+    return () => window.clearTimeout(timer);
+  }, [resolved]);
+  const resolving = resolved === stop;
+  const resolve = (action: DeliveryAction) => {
+    if (resolving || !stop.undelivered) return;
+    setResolved(stop);
+    onResolveDelivery?.(stop.undelivered, action);
+  };
   const subText = pick ? (cur === 'handoff' ? handoffSummary : cur === 'switch' ? switchSummary : null) : null;
 
   return (
     <div
-      className={`cz-flow__stop is-${stop.state}${stop.kind === 'interrupted' ? ' is-interrupted' : ''}${resetPick ? ' has-reset' : ''}`}
+      className={`cz-flow__stop is-${stop.state}${stop.kind === 'interrupted' ? ' is-interrupted' : ''}${resetPick ? ' has-reset' : ''}${stop.undelivered ? ' is-undelivered' : ''}`}
       role="status"
-      aria-busy={inProgress || runBusy || saving || undefined}
+      aria-busy={inProgress || runBusy || saving || resolving || undefined}
     >
       <span className="cz-flow__stop-dot" aria-hidden />
       <span className="cz-flow__stop-text" title={title}>
@@ -270,7 +289,24 @@ export const StopNotice = memo(function StopNotice({ stop, onRetryNow, onRetryCa
       )}
       {!inProgress && (
         <span className="cz-flow__stop-actions" onClickCapture={() => setError(undefined)}>
-          {pick ? (
+          {stop.undelivered ? (
+            onResolveDelivery && (
+              <>
+                <button
+                  type="button"
+                  className="cz-flow__stop-btn cz-flow__stop-btn--primary"
+                  title="如果上次其实已送达，这条消息会执行两遍"
+                  disabled={resolving}
+                  onClick={() => resolve('resend')}
+                >
+                  重新发送
+                </button>
+                <button type="button" className="cz-flow__stop-btn" title="不再发送这条消息，继续后面的排队消息" disabled={resolving} onClick={() => resolve('discard')}>
+                  放弃
+                </button>
+              </>
+            )
+          ) : pick ? (
             <>
               <button
                 type="button"

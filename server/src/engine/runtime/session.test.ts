@@ -501,6 +501,41 @@ it('fork 复制被保留回合的 usage，不带入未复制回合的用量', ()
   }
 }));
 
+it.each([
+  ['引擎没执行', false, 'TRANSPORT_LOST', 'kept'],
+  ['引擎已执行', true, 'TRANSPORT_LOST', 'done'],
+  ['查不清', undefined, 'TRANSPORT_LOST', 'open'],
+  ['引擎明确拒绝', true, 'UNSUPPORTED', 'kept'],
+] as const)('rewind 没等到结果，%s', (_name, rewound, code, expected) => persisted(async (database) => {
+  const { f, s } = await recordingFixture(database);
+  try {
+    for (const id of ['one', 'two']) {
+      f.script([{ kind: 'gate', id }]);
+      await s.send(msg(id));
+      await s.interrupt();
+      f.release(id);
+    }
+    const live = (s as Session).live!;
+    live.rewind = async () => { throw fault(code, '断开'); };
+    live.rewound = async () => { if (rewound === undefined) throw fault('CONFLICT', '读不出来'); return rewound; };
+    const turns = async () => (await s.history({ turns: 'all' })).turns?.length;
+    const task = s.invoke('rewind', 'apply', { messageId: 'two' });
+    if (expected === 'done') await task;
+    else await expect(task).rejects.toMatchObject({ code });
+    expect(await turns()).toBe(expected === 'done' ? 1 : 2);
+    expect((s as Session).unsettledRewind).toBe(expected === 'open');
+    if (expected !== 'open') return;
+    // 之后查清了，按当时的结果补完
+    live.rewound = async () => true;
+    expect(await (s as Session).settleRewind()).toBeTruthy();
+    expect(await turns()).toBe(1);
+    expect((s as Session).unsettledRewind).toBe(false);
+  } finally {
+    await s.close().catch(() => {});
+    await f.dispose();
+  }
+}));
+
 it('rewind 删除被回退回合的 usage，保留回合的用量仍在历史页', () => persisted(async (database) => {
   const { f, s, emit } = await recordingFixture(database);
   try {

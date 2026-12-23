@@ -78,6 +78,8 @@ export interface ConversationViewProps {
   footer?: ReactNode;
   /** 会话因错误 / 服务重启停止与自动重试状态 */
   stop?: StopInfo | null;
+  /** 处置查不清是否送达的消息 */
+  onResolveDelivery?: StopNoticeProps['onResolveDelivery'];
   /** 立即重试一次 */
   onRetryNow?: () => void;
   /** 取消自动重试 */
@@ -297,6 +299,7 @@ export function ConversationView({
   waitingMessages,
   footer,
   stop = null,
+  onResolveDelivery,
   onRetryNow,
   onRetryCancel,
   onCompactNow,
@@ -641,7 +644,7 @@ export function ConversationView({
                   forkOf={canFork ? forkOf : undefined}
                   firstId={firstId}
                   onForkAfter={forkAfterCbs.get(g.turn.id)}
-                  stop={isLast ? stop : null}
+                  stop={isLast && !stop?.undelivered ? stop : null}
                   onRetryNow={isLast ? onRetryNow : undefined}
                   onRetryCancel={isLast ? onRetryCancel : undefined}
                   onCompactNow={isLast ? onCompactNow : undefined}
@@ -657,6 +660,8 @@ export function ConversationView({
           })}
           </BrowserCardsProvider>
           {placedDividers.trailing.map((d) => <FlowDivider key={d.key} item={d} />)}
+          {/* 查不清是否送达的消息不属于任何一轮，没有回合时也要能处置 */}
+          {stop?.undelivered && <StopNotice stop={stop} onResolveDelivery={onResolveDelivery} />}
           {compression && !alreadyDisplayed && <CompressionStatus progress={compression} waiting={waitingMessages} />}
           {footer}
           <ReplyMarks
