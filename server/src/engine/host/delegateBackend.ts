@@ -52,10 +52,10 @@ import {
 import type { SyncedMcp } from '../../delegate/mcpSync.js';
 import { EngineFault, type EngineRegistry, type EngineSession } from '../contract.js';
 import {
-  appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources,
-  resumeSession, WRITABLE_RELEASE_PROMPT,
+  appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restoreReadOnlyOnFailure,
+  restrictedResources, resumeSession, WRITABLE_RELEASE_PROMPT, type ReadOnlySendState,
 } from '../consumers/session.js';
-import { runTurn, type TurnResult } from '../consumers/turn.js';
+import { runTurn, type StopEvidence, type TurnResult } from '../consumers/turn.js';
 
 // ───────────────────────── 后端目录 ─────────────────────────
 
@@ -1416,6 +1416,9 @@ export class GenericDelegateBackend implements DelegateBackend {
     let prevReadOnly: boolean | undefined;
     let readOnlyChanged = false;
     let turnStarted = false;
+    let sendState: ReadOnlySendState = 'not-sent';
+    let stopEvidence: StopEvidence | undefined;
+    let turnMessageId: string | undefined;
     try {
       if (o.sessionId) {
         this.busy.set(o.sessionId, o.accountId);
@@ -1568,14 +1571,19 @@ export class GenericDelegateBackend implements DelegateBackend {
         : wasReadOnly && !nextReadOnly
           ? appendReadOnlyNote(o.prompt, WRITABLE_RELEASE_PROMPT)
           : o.prompt;
+      turnMessageId = o.messageId ?? randomUUID();
       const turnPromise = Promise.race([expired, (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
-          messageId: o.messageId ?? randomUUID(),
+          messageId: turnMessageId!,
           content: [{ type: 'text', text: turnText }],
           mode: 'queue',
         }, {
           signal: ac.signal,
-          onStopEvidence: o.onStopEvidence && (evidence => { if (!timeout) o.onStopEvidence?.(evidence); }),
+          onSendState: (state) => { sendState = state; },
+          onStopEvidence: (evidence) => {
+            stopEvidence = evidence;
+            if (!timeout) o.onStopEvidence?.(evidence);
+          },
           onEvent: (event) => {
             if (event.kind === 'turn.start') turnStarted = true;
             syncProcess();
@@ -1596,9 +1604,10 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       return result;
     } catch (error) {
-      if (session && readOnlyChanged && !turnStarted) {
-        await session.configure({ resources: { readOnly: prevReadOnly } }).catch(() => {});
-      }
+      await restoreReadOnlyOnFailure({
+        session, prevReadOnly, nextReadOnly, readOnlyChanged, turnStarted,
+        messageId: turnMessageId, sendState, stopEvidence, aborted: ac.signal.aborted || stopped, error,
+      });
       if (error instanceof BackendError) throw error;
       const sid = info?.sessionId ?? o.sessionId;
       const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;

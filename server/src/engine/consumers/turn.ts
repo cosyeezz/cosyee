@@ -2,11 +2,13 @@ import type { EngineEvent, EngineMessage, EngineTurn, EngineTurnEnd, EventCursor
 import { fault, type EngineSession } from '../contract.js';
 import type { Binding } from './session.js';
 
-type StopEvidence = NonNullable<import('@cosyee/shared').DelegateJobInfo['stopEvidence']>;
+export type StopEvidence = NonNullable<import('@cosyee/shared').DelegateJobInfo['stopEvidence']>;
 export interface TurnOptions {
   onStopEvidence?: (value: StopEvidence) => void;
   signal?: AbortSignal;
   onEvent?: (event: EngineEvent) => void;
+  /** session.send 即将执行或已完成时的通知，用于区分发送前失败、发送抛错与已投递。 */
+  onSendState?: (state: 'sending' | 'sent') => void;
 }
 
 export type TurnResult = EngineTurnEnd & { turnId: string };
@@ -66,7 +68,7 @@ function matches(turn: EngineTurn | null, id: string) {
 
 /** 先记发送前的水位，短回合可能在 send 返回前已经结束。只认消息所属回合的 turn.end。 */
 export async function runTurn(
-  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence }: TurnOptions = {},
+  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence, onSendState }: TurnOptions = {},
 ): Promise<TurnResult> {
   signal?.throwIfAborted();
   const id = message.messageId;
@@ -78,7 +80,9 @@ export async function runTurn(
   };
   signal?.addEventListener('abort', abort, { once: true });
   try {
+    onSendState?.('sending');
     const sent = await session.send(message);
+    onSendState?.('sent');
     const after: EventCursor | undefined = sent.state === 'duplicate'
       ? undefined : { epoch: info.epoch, seq: info.lastSeq };
     let turnId = sent.turnId;

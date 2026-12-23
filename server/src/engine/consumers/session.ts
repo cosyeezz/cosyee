@@ -2,6 +2,7 @@ import type {
   AccountRef, ConfigureSession, EngineContent, EngineSessionInfo, EngineType, OpenSession, ResourcePolicy,
 } from '@cosyee/shared';
 import { EngineFault, fault, type EngineRegistry, type EngineSession, type SessionParent } from '../contract.js';
+import type { StopEvidence } from './turn.js';
 
 export interface Target {
   type: EngineType;
@@ -108,6 +109,64 @@ export function restrictedResources(
   if (readOnly) next.readOnly = true;
   else if (explicitReadOnly) next.readOnly = false;
   return next;
+}
+
+export type ReadOnlySendState = 'not-sent' | 'sending' | 'sent';
+
+export interface ReadOnlyRestoreContext {
+  session?: EngineSession;
+  prevReadOnly: boolean | undefined;
+  nextReadOnly: boolean;
+  readOnlyChanged: boolean;
+  turnStarted: boolean;
+  messageId?: string;
+  sendState: ReadOnlySendState;
+  stopEvidence?: StopEvidence;
+  aborted: boolean;
+  error: unknown;
+}
+
+/**
+ * 任务在开轮前失败或取消时，判断是否可以安全还原会话的 readOnly 标记：
+ * - 还原成只读（true）不会放宽权限，直接允许；
+ * - 还原成更宽松的值（false/undefined）必须先确认消息从未投递、已撤回或已结束；
+ *   撤回未确认（unknown/pending/仍在队列或暂扣中/传输未决）一律保留 readOnly。
+ */
+export function canRestoreReadOnlyOnFailure(ctx: ReadOnlyRestoreContext): boolean {
+  if (!ctx.session || !ctx.readOnlyChanged || ctx.turnStarted) return false;
+  const loosening = ctx.nextReadOnly && ctx.prevReadOnly !== true;
+  if (!loosening) return true;
+  if (ctx.sendState === 'not-sent') return true;
+  if (ctx.stopEvidence === 'withdrawn' || ctx.stopEvidence === 'completed'
+    || ctx.stopEvidence === 'interrupted' || ctx.stopEvidence === 'failed') {
+    return true;
+  }
+  const id = ctx.messageId;
+  let state: ReturnType<EngineSession['state']>;
+  try {
+    state = ctx.session.state();
+  } catch {
+    return false;
+  }
+  if (id && state.lastTurn?.messageIds.includes(id)) return true;
+  if (id && state.turn?.messageIds.includes(id)) return false;
+  if (id && state.queue.some((m) => m.messageId === id)) return false;
+  if (ctx.sendState === 'sending' && !ctx.aborted) {
+    // session.ts submit 先 await this.start() 再入队，启动失败时消息未入队也未投递；
+    // 排除传输/超时/取消/关闭类未决错误后，确认消息不会再执行。
+    const code = ctx.error instanceof EngineFault ? ctx.error.code : undefined;
+    if (code === 'TRANSPORT_LOST' || code === 'TIMEOUT' || code === 'CANCELLED' || code === 'SESSION_CLOSED') {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export async function restoreReadOnlyOnFailure(ctx: ReadOnlyRestoreContext): Promise<boolean> {
+  if (!canRestoreReadOnlyOnFailure(ctx)) return false;
+  await ctx.session!.configure({ resources: { readOnly: ctx.prevReadOnly } }).catch(() => {});
+  return true;
 }
 
 export function displayText(content: EngineContent[]) {

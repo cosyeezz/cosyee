@@ -532,4 +532,221 @@ describe('只读标记与宿主策略端到端验收', () => {
       });
     }
   });
+
+  describe('7. 开轮前取消：撤回未确认保留 readOnly，确认撤回才还原', () => {
+    async function setupCodexDropInterrupt() {
+      const { cwd, cleanup } = await createConformanceDir();
+      const cli = await scriptedCli('codex', cwd);
+      const calledTools: string[] = [];
+      let dropInterrupt = false;
+      let onTurnStart: (() => void) | undefined;
+      const spawn: typeof cli.spawn = (cmd, args, o) => {
+        const proc = cli.spawn(cmd, args, o);
+        const origWrite = proc.child.stdin!.write.bind(proc.child.stdin!);
+        proc.child.stdin!.write = ((chunk: unknown, ...rest: unknown[]) => {
+          const text = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : '';
+          if (text.includes('"method":"turn/start"')) {
+            onTurnStart?.();
+          }
+          if (dropInterrupt && text.includes('"method":"turn/interrupt"')) {
+            const cb = rest.find((a) => typeof a === 'function') as ((err?: Error | null) => void) | undefined;
+            cb?.(null);
+            return true;
+          }
+          return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+        }) as typeof proc.child.stdin.write;
+        return proc;
+      };
+      const registry = createHostTestRegistry([cli.adapter], {
+        spawn,
+        workRoot: cwd,
+        cosyeeTools: codexTools,
+        skills: [{ id: 'demo', name: 'demo', source: 'project', mode: 'on', dir: cwd }],
+        mcp: [],
+        callTool: async ({ name }) => {
+          calledTools.push(name);
+          return { content: [{ type: 'text', text: 'ok:' + name }] };
+        },
+      });
+      cleanups.push(async () => {
+        try { await registry.dispose(); } finally {
+          await cleanup();
+          cli.assertStopped();
+        }
+      });
+      return {
+        registry, cwd, wire: cli.wire, calledTools,
+        script: (steps: Parameters<typeof cli.scripts.push>[0]) => { cli.scripts.push(steps); },
+        release: (id: string) => { cli.gate(id).release(); },
+        setDropInterrupt: (v: boolean) => { dropInterrupt = v; },
+        setOnTurnStart: (fn: (() => void) | undefined) => { onTurnStart = fn; },
+      };
+    }
+
+    it('委派入口：开轮前取消且撤回未确认，消息随后执行时宿主桥仍拒绝 Write 且记录保留 readOnly', async () => {
+      const f = await setupCodexDropInterrupt();
+      const backend = await createDelegateBackend(f.registry, 'codex');
+
+      // 第 1 轮可写：建立会话（启动工具含 Write）
+      f.script([{ kind: 'text', text: 'w1' }, { kind: 'end' }]);
+      const r1 = await backend.run({ cwd: f.cwd, prompt: '先可写', readOnly: false, signal: new AbortController().signal });
+      expect(f.registry.store.get(r1.sessionId)?.resources?.readOnly).not.toBe(true);
+
+      // 第 2 轮只读：turn/start 发出瞬间取消（开轮前取消），并丢弃 turn/interrupt 模拟未确认撤回
+      const ac2 = new AbortController();
+      let evidence: string | undefined;
+      let writeResult: Json | undefined;
+      f.setDropInterrupt(true);
+      f.setOnTurnStart(() => {
+        f.setOnTurnStart(undefined);
+        ac2.abort();
+      });
+      f.script([{ kind: 'gate', id: 'unconfirmed-delegate' }, { kind: 'text', text: 'late' }, { kind: 'end' }]);
+
+      const runPromise = backend.run({
+        cwd: f.cwd, prompt: '只读被取消', sessionId: r1.sessionId, readOnly: true, signal: ac2.signal,
+        onStopEvidence: (e) => {
+          evidence = e;
+          if (e === 'unknown') {
+            // 留一点时间让 catch 完成（若存在错误还原会在此时发生），再实际调用宿主桥 Write，最后放行回合结束
+            setTimeout(() => {
+              const url = findCosyeeUrl(f.wire, 'codex');
+              void codexMcp(url, 'tools/call', { name: 'Write', arguments: { path: 'late.txt', content: 'x' } })
+                .then((res) => { writeResult = res; })
+                .finally(() => { f.release('unconfirmed-delegate'); });
+            }, 50);
+          }
+        },
+      });
+
+      await expect(runPromise).rejects.toThrow();
+      expect(evidence).toBe('unknown');
+      expect(writeResult).toBeDefined();
+      expect(writeResult?.isError).toBe(true);
+      expect(f.calledTools).not.toContain('Write');
+      expect(f.registry.store.get(r1.sessionId)?.resources?.readOnly).toBe(true);
+    });
+
+    it('定时任务入口：开轮前取消且撤回未确认，消息随后执行时宿主桥仍拒绝 Write 且记录保留 readOnly', async () => {
+      const f = await setupCodexDropInterrupt();
+      const runAgent = createScheduledAgent({
+        engine: { registry: f.registry, toolkitCommand: 'cosyee-toolkit' },
+        supports: (b) => b === 'codex',
+        owns: (sessionId) => f.registry.store.get(sessionId)?.kind === 'automation',
+      });
+
+      // 第 1 轮可写：建立复用的定时任务会话
+      let sid = '';
+      f.script([{ kind: 'text', text: 's1' }, { kind: 'end' }]);
+      const r1 = await runAgent(
+        { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '首轮可写', session: 'reuse', readOnly: false },
+        {
+          id: 'auto-1', taskName: 'ro-cancel-task', number: 1, signal: new AbortController().signal,
+          onSession: (id) => { sid = id; },
+        },
+      );
+      expect(r1.status).toBe('ok');
+      expect(sid).toBeTruthy();
+
+      // 第 2 轮只读：turn/start 发出瞬间取消，并丢弃 turn/interrupt 模拟未确认撤回
+      const ac2 = new AbortController();
+      f.setDropInterrupt(true);
+      f.setOnTurnStart(() => {
+        f.setOnTurnStart(undefined);
+        ac2.abort();
+      });
+      f.script([{ kind: 'gate', id: 'unconfirmed-auto' }, { kind: 'text', text: 'late' }, { kind: 'end' }]);
+
+      await expect(
+        runAgent(
+          { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '只读被取消', session: 'reuse', sessionId: sid, readOnly: true },
+          {
+            id: 'auto-2', taskName: 'ro-cancel-task', number: 2, signal: ac2.signal,
+            onSession: () => {},
+          },
+        ),
+      ).rejects.toThrow();
+
+      // 取消返回后原消息仍在执行：此时实际调用宿主桥 Write 必须仍被拒，且记录保留 readOnly: true
+      const url = findCosyeeUrl(f.wire, 'codex');
+      const writeResult = await codexMcp(url, 'tools/call', { name: 'Write', arguments: { path: 'late.txt', content: 'x' } });
+      f.release('unconfirmed-auto');
+      expect(writeResult?.isError).toBe(true);
+      expect(f.calledTools).not.toContain('Write');
+      expect(f.registry.store.get(sid)?.resources?.readOnly).toBe(true);
+    });
+
+    it('开轮前取消且确认撤回：readOnly 恢复原值，下一次可写任务能写', async () => {
+      const f = await setupCodexFamily('codex');
+      const runAgent = createScheduledAgent({
+        engine: { registry: f.registry, toolkitCommand: 'cosyee-toolkit' },
+        supports: (b) => b === 'codex',
+        owns: (sessionId) => f.registry.store.get(sessionId)?.kind === 'automation',
+      });
+
+      // 第 1 轮可写：保持运行在 gate 上，使会话处于 busy
+      let sid = '';
+      f.script([{ kind: 'gate', id: 'busy-r1' }, { kind: 'text', text: 'r1-done' }, { kind: 'end' }]);
+      const r1Promise = runAgent(
+        { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '首轮占用', session: 'reuse', readOnly: false },
+        {
+          id: 'w-run-1', taskName: 'withdraw-task', number: 1, signal: new AbortController().signal,
+          onSession: (id) => { sid = id; },
+        },
+      );
+      const waitSid = Date.now() + 3000;
+      while ((!sid || !f.requests.length) && Date.now() < waitSid) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(sid).toBeTruthy();
+
+      // 第 2 轮只读：复用正在忙的会话，消息进入排队（未发给驱动）；随即取消并确认 withdrawn
+      const ac2 = new AbortController();
+      const s = await f.registry.session(sid);
+      const r2Promise = runAgent(
+        { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '排队只读', session: 'reuse', sessionId: sid, readOnly: true },
+        {
+          id: 'w-run-2', taskName: 'withdraw-task', number: 2, signal: ac2.signal,
+          onSession: () => {},
+        },
+      );
+      const deadline = Date.now() + 3000;
+      while (!s.state().queue.some((q) => q.messageId === 'w-run-2') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(s.state().queue.some((q) => q.messageId === 'w-run-2')).toBe(true);
+      expect(f.registry.store.get(sid)?.resources?.readOnly).toBe(true);
+
+      ac2.abort();
+      await expect(r2Promise).rejects.toThrow();
+
+      // 确认撤回后，readOnly 恢复为原值（非 true）
+      expect(f.registry.store.get(sid)?.resources?.readOnly).not.toBe(true);
+
+      // 放行第 1 轮，再跑第 3 轮可写任务并实际调用 Write，确认能写
+      f.release('busy-r1');
+      const r1 = await r1Promise;
+      expect(r1.status).toBe('ok');
+
+      f.script([{ kind: 'gate', id: 'r3-write' }, { kind: 'text', text: 'r3-ok' }, { kind: 'end' }]);
+      const r3Promise = runAgent(
+        { kind: 'agent', backend: 'codex', cwd: f.cwd, prompt: '后续可写', session: 'reuse', sessionId: sid, readOnly: false },
+        {
+          id: 'w-run-3', taskName: 'withdraw-task', number: 3, signal: new AbortController().signal,
+          onSession: () => {},
+        },
+      );
+      const waitR3 = Date.now() + 3000;
+      while (f.requests.length < 2 && Date.now() < waitR3) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const url = findCosyeeUrl(f.wire, 'codex');
+      const writeRes = await codexMcp(url, 'tools/call', { name: 'Write', arguments: { path: 'ok.txt', content: 'yes' } });
+      f.release('r3-write');
+      const r3 = await r3Promise;
+      expect(r3.status).toBe('ok');
+      expect(writeRes?.isError).not.toBe(true);
+      expect(f.calledTools).toContain('Write');
+    });
+  });
 });

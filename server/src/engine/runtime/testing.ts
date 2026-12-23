@@ -6,7 +6,7 @@ import type {
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
-import { allowed, mergePolicy } from './common.js';
+import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
 import { RuntimeRegistry, type RegistryOptions } from './index.js';
 
 export interface HostTestOptions extends Partial<Omit<RegistryOptions, 'bindings'>> {
@@ -48,7 +48,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       const listed = list(r);
       const resolved = listed.flatMap((s, i) => s.mode === 'off' ? [] : [{ ...skills[i], mode: s.mode }]);
       const disabledSkills = listed.flatMap((s) => s.mode === 'off' ? [{ id: s.id, name: s.name }] : []);
-      const readOnlyBlocked = p.readOnly === true && !(r.type === 'claude' && r.kind === 'delegate');
+      const readOnlyBlocked = blockEditForReadOnly(p.readOnly, r.type, r.kind);
       const cosyeeTools = (o.cosyeeTools ?? []).filter((t) => !readOnlyBlocked || t.category !== 'edit');
       const resources = {
         tools: toolsPolicy(r), skills: resolved, disabledSkills,

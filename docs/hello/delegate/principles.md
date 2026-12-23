@@ -31,7 +31,7 @@ paths:
 
 - 宿主桥（非 Claude 委派）：`readOnly: true` 时自动过滤 `category === 'edit'` 的宿主桥工具；Claude 委派沿用既有行为不额外拦工具；Claude 定时任务只读仍由 `scheduler/spec.ts` 拒绝。
 - 提示词：仅当本次为只读时随本轮消息（不进 `systemPrompt`）附带只读说明，同一条只读提示每轮只出现一次，正文已有只读说明的内置只读智能体（如 `Explore`/`Plan`/`research`/`ui-review`）不重复追加；由只读切换为可写的那一轮附带解除说明。
-- 复用与失败保护：复用会话时按本次状态重新下发 `readOnly`（`true`/`false`），由只读改可写时 Codex 触发重启以放开宿主桥写入工具；外部 HTTP 入口传入 `readOnly` 会直接剥离且不覆盖会话已有标记；启动或重启失败会回滚 `readOnly`，不残留限制。
+- 复用与失败保护：复用会话时按本次状态重新下发 `readOnly`（`true`/`false`），由只读改可写时 Codex 触发重启以放开宿主桥写入工具；外部 HTTP 入口传入 `readOnly` 会直接剥离且不覆盖会话已有标记；启动/重启失败或开轮前取消时，仅在还原为更严格（`true`）或已确认消息从未投递、已撤回（`withdrawn`）或已结束时才回滚 `readOnly`，撤回未确认（`unknown`/`pending`/仍在队列或暂扣中）一律保留 `readOnly`。
 - 用户/账号/智能体显式配置的 `tools.only` / `disable` / `disableCategories` 仍按既有规则由各引擎校验。不要新增「禁止子代理派下级」类限制。
 
 ## 踩坑

@@ -15,10 +15,10 @@ import { renderer } from './render.js';
 import {
   configuredMode, packIds, parsePackSkill, readBody, resolveSkills, scanSkills, seedSkills, type SkillSettings,
 } from './skills.js';
-import { toolAllowed, type EffectiveToolPolicy } from './tools.js';
+import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from './tools.js';
 
 export { defaultCosyeeTools } from './catalog.js';
-export { toolAllowed, toolCategory } from './tools.js';
+export { blockEditForReadOnly, toolAllowed, toolCategory } from './tools.js';
 
 export interface ResourceOptions {
   /** 默认账号传 null；附加账号由宿主按账号解析，不拿 accountId 拼目录。 */
@@ -112,7 +112,7 @@ export class EngineResourceResolver implements ResourceResolver {
   private bridge(r: ResourceRequest, policy: Awaited<ReturnType<EngineResourceResolver['effective']>>) {
     if (policy.mcp.remove?.includes('cosyee')) return [];
     const list = (this.options.cosyeeTools ?? defaultCosyeeTools)(r);
-    if (policy.readOnly && !(r.type === 'claude' && r.kind === 'delegate')) {
+    if (blockEditForReadOnly(policy.readOnly, r.type, r.kind)) {
       return list.filter(t => t.category !== 'edit');
     }
     return list;

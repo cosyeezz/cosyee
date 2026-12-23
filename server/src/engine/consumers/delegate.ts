@@ -8,10 +8,10 @@ import {
 } from '../../delegate/limiter.js';
 import { EngineFault, fault, type EngineRegistry } from '../contract.js';
 import {
-  appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources,
-  resumeSession, WRITABLE_RELEASE_PROMPT, type Binding,
+  appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restoreReadOnlyOnFailure,
+  restrictedResources, resumeSession, WRITABLE_RELEASE_PROMPT, type Binding, type ReadOnlySendState,
 } from './session.js';
-import { runTurn, type TurnOptions, type TurnResult } from './turn.js';
+import { runTurn, type StopEvidence, type TurnOptions, type TurnResult } from './turn.js';
 
 export interface DelegateRoute {
   type: string;
@@ -252,6 +252,8 @@ export class DelegateService {
     let retries = 0;
     let readOnlyChanged = false;
     let turnStarted = false;
+    let sendState: ReadOnlySendState = 'not-sent';
+    let stopEvidence: StopEvidence | undefined;
     try {
       if (this.exhausted(account, model)) throw fault('QUOTA_EXCEEDED', '指定账号的额度已用完');
       if (existing) {
@@ -287,6 +289,11 @@ export class DelegateService {
         run.onSession?.(binding.info);
         const result = await runTurn(binding, message, {
           ...run,
+          onSendState: (state) => { sendState = state; },
+          onStopEvidence: (evidence) => {
+            stopEvidence = evidence;
+            run.onStopEvidence?.(evidence);
+          },
           onEvent: (event) => {
             if (event.kind === 'turn.start') turnStarted = true;
             run.onEvent?.(event);
@@ -329,9 +336,10 @@ export class DelegateService {
         };
       }
     } catch (error) {
-      if (binding && readOnlyChanged && !turnStarted) {
-        await binding.session.configure({ resources: { readOnly: prevReadOnly } }).catch(() => {});
-      }
+      await restoreReadOnlyOnFailure({
+        session: binding?.session, prevReadOnly, nextReadOnly, readOnlyChanged, turnStarted,
+        messageId: message.messageId, sendState, stopEvidence, aborted: !!run.signal?.aborted, error,
+      });
       throw error;
     } finally {
       held.slot.release();

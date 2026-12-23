@@ -9,7 +9,7 @@ import { bridgeId, toolCatalog } from './catalog.js';
 import { externalServers, mcpInventory } from './external.js';
 import { readJson, ResourceWatch } from './files.js';
 import { readBody, resolveSkills, scanSkills } from './applicationSkills.js';
-import { toolAllowed } from './tools.js';
+import { blockEditForReadOnly, toolAllowed } from './tools.js';
 import { skillDocument } from '../../capabilities/skills.js';
 
 export interface LocalResources {
@@ -31,7 +31,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
     const local = bind(r);
     const tools = local.policy.tools ?? {};
     const removed = new Set(local.policy.mcp?.remove);
-    const readOnlyBlocked = local.policy.readOnly === true && !(r.type === 'claude' && r.kind === 'delegate');
+    const readOnlyBlocked = blockEditForReadOnly(local.policy.readOnly, r.type, r.kind);
     const bridge = removed.has('cosyee') ? [] : local.definitions;
     const cosyeeTools = bridge.filter(t => (!readOnlyBlocked || t.category !== 'edit') && toolAllowed(tools, bridgeId(t.name), t.category));
     const roots = { configDir: local.configDir ?? baseClaudeHome(),

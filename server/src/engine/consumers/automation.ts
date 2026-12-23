@@ -2,10 +2,10 @@ import type { ScheduleTaskPayload } from '@cosyee/shared';
 import type { ExecutionResult } from '../../scheduler/judge.js';
 import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
 import {
-  appendReadOnlyNote, checkBinding, configure, openSession, READ_ONLY_PROMPT, restrictedResources,
-  resumeSession, WRITABLE_RELEASE_PROMPT,
+  appendReadOnlyNote, checkBinding, configure, openSession, READ_ONLY_PROMPT, restoreReadOnlyOnFailure,
+  restrictedResources, resumeSession, WRITABLE_RELEASE_PROMPT, type ReadOnlySendState,
 } from './session.js';
-import { runTurn, type TurnOptions } from './turn.js';
+import { runTurn, type StopEvidence, type TurnOptions } from './turn.js';
 
 type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
 export type AutomationPayload = Omit<Agent, 'effort'> & { effort?: string; machine?: string };
@@ -37,6 +37,8 @@ export async function executeAgent(
   let prevReadOnly: boolean | undefined;
   let readOnlyChanged = false;
   let turnStarted = false;
+  let sendState: ReadOnlySendState = 'not-sent';
+  let stopEvidence: StopEvidence | undefined;
   try {
     signal.throwIfAborted();
     const binding = reuse
@@ -83,6 +85,11 @@ export async function executeAgent(
       meta: { runId: id, taskName: run.taskName, number: run.number },
     }, {
       ...run,
+      onSendState: (state) => { sendState = state; },
+      onStopEvidence: (evidence) => {
+        stopEvidence = evidence;
+        run.onStopEvidence?.(evidence);
+      },
       onEvent: (event) => {
         if (event.kind === 'turn.start') turnStarted = true;
         run.onEvent?.(event);
@@ -94,9 +101,10 @@ export async function executeAgent(
       summary: (ok ? end.text : end.error?.message ?? end.text ?? '任务被中断')?.slice(0, 500),
     };
   } catch (error) {
-    if (session && readOnlyChanged && !turnStarted) {
-      await session.configure({ resources: { readOnly: prevReadOnly } }).catch(() => {});
-    }
+    await restoreReadOnlyOnFailure({
+      session, prevReadOnly, nextReadOnly, readOnlyChanged, turnStarted,
+      messageId: id, sendState, stopEvidence, aborted: signal.aborted, error,
+    });
     signal.throwIfAborted();
     return {
       status: 'fail', sessionId, accountId,

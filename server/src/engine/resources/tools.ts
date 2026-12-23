@@ -41,3 +41,8 @@ export function toolAllowed(
   return !canonical.startsWith('mcp__cosyee__delegate_')
     || !policy.disable?.some(n => canonicalCosyeeToolName(n) === 'mcp__cosyee__delegate');
 }
+
+/** 只读任务在宿主侧按 edit 类别拦截工具；Claude 委派沿用原约定不额外拦截。 */
+export function blockEditForReadOnly(readOnly: boolean | undefined, type: string, kind?: string): boolean {
+  return readOnly === true && !(type === 'claude' && kind === 'delegate');
+}

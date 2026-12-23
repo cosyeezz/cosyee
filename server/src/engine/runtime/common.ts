@@ -1,6 +1,7 @@
 import { isLockedTool, type AccountRef, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
 import { EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
-import { toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
+import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
+export { blockEditForReadOnly };
 
 export function asFault(e: unknown) {
   return e instanceof EngineFault ? e : fault('INTERNAL', '引擎操作失败', { cause: e });
@@ -32,10 +33,6 @@ export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): Reso
   return next;
 }
 
-export function blockEditForReadOnly(request: Pick<ResourceRequest, 'type' | 'kind' | 'policy'>): boolean {
-  return request.policy?.readOnly === true && !(request.type === 'claude' && request.kind === 'delegate');
-}
-
 export async function resolveResources(resolver: ResourceResolver, request: ResourceRequest) {
   const result = await resolver.resolve(request);
   const r = result.resources;
@@ -47,7 +44,7 @@ export async function resolveResources(resolver: ResourceResolver, request: Reso
     };
   }
   if (request.ephemeral) tools = { ...tools, only: tools.only ?? [] };
-  const readOnlyBlocked = blockEditForReadOnly(request);
+  const readOnlyBlocked = blockEditForReadOnly(request.policy?.readOnly, request.type, request.kind);
   return { ...result, resources: {
     ...r, tools,
     skills: request.ephemeral && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
