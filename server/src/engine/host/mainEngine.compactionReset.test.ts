@@ -217,7 +217,7 @@ describe('M12 压缩后按需重建并用上新参数（真引擎路径 + 假 CL
     // 压缩进行中进入重启挂起：压缩完成后 compactedAt 已更新但当前不允许重建，标记必须保留
     const before = f.received().length;
     h.send('/compact');
-    await until(() => f.received().length === before + 1, '假 CLI 收到 /compact');
+    await until(() => f.received().slice(before).includes('/compact'), '假 CLI 收到 /compact');
     firstRunner.setHoldForRestart(true);
     f.release();
     await until(() => firstRunner.status === 'idle' && firstRunner.compactedAt > firstRunner.liveChangedAt, '压缩完成并回到空闲');
