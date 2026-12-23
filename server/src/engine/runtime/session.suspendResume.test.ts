@@ -65,6 +65,31 @@ it('suspended 期间中断退出且有压缩暂扣消息时，不触发 resuming
   expect(h.starts).toBe(1);
 });
 
+it('暂停退出后直发、预热和重试不启动；解除并换号后同号可继续', async () => {
+  const h = setup();
+  const engine = await h.f.registry.get(h.f.type);
+  const s = (await engine.open({ sessionId: 's-direct', cwd: h.f.cwd })) as Session;
+  h.f.script([{ kind: 'gate', id: 'old' }]);
+  await s.send(msg('first'));
+  await until(() => !!s.state().turn);
+  await s.suspend();
+  await until(() => s.state().status === 'exited');
+  await s.interrupt();
+  await expect(s.send(msg('next'))).rejects.toThrow('暂停');
+  await expect(s.warm()).rejects.toThrow('暂停');
+  expect(await s.send(msg('retry'), () => true)).toBeUndefined();
+  expect(s.accepted('next')).toBe(false);
+  expect(h.starts).toBe(1);
+  s.unsuspend();
+  const switched = await s.configure({ account: { ...s.describe().account, accountId: 'b' } });
+  expect(switched.fields.account?.actual).toBe('b');
+  h.f.script([{ kind: 'text', text: 'new' }]);
+  await s.send(msg('next'));
+  await until(() => s.state().status === 'idle');
+  expect(s.accepted('next')).toBe(true);
+  expect(h.starts).toBe(2);
+});
+
 it('非 suspended 的普通中断退出且有压缩暂扣消息时，仍正常触发 resuming 重启进程', async () => {
   const h = setup();
   const engine = await h.f.registry.get(h.f.type);

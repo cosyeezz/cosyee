@@ -268,7 +268,12 @@ export class Session implements EngineSession {
     if (this.staleRecovery) throw fault('SESSION_CLOSED', this.staleRecovery);
   }
 
+  private checkDelivery() {
+    if (this.suspended) throw fault('CONFLICT', '会话已暂停，未发送');
+  }
+
   private checkStart() {
+    this.checkDelivery();
     this.checkWritable();
     if (this.pendingStops || this.queuedWhileClosing) throw fault('CANCELLED', '引擎启动已取消');
   }
@@ -1441,6 +1446,7 @@ export class Session implements EngineSession {
   private startFor(purpose: 'retry' | 'recovery', retain?: boolean): Promise<DriverSession | undefined>;
   private async startFor(purpose: 'normal' | 'retry' | 'recovery', retain = true,
       change?: { previous: RecordData; committed: boolean }): Promise<DriverSession | undefined> {
+    if (this.suspended && purpose !== 'normal') return;
     this.checkStart();
     if (!this.live) {
       this.finishExit();
@@ -1488,6 +1494,7 @@ export class Session implements EngineSession {
     this.startup = startup;
     const isCurrent = () => this.generation === generation && this.startup === startup;
     const check = () => {
+      this.checkDelivery();
       if (!isCurrent()) throw fault('ENGINE_UNAVAILABLE', '引擎启动时退出');
       attempt.signal.throwIfAborted();
     };
@@ -1728,6 +1735,7 @@ export class Session implements EngineSession {
       recovery?: { live: DriverSession; batch?: EngineQueueItem[]; continuation?: QueueRecovery; origin?: DeliveryOrigin },
       replyTo?: string, onUnconfirmed?: () => void): Promise<SendResult> {
     const live = recovery?.live ?? await this.start();
+    this.checkDelivery();
     this.checkWritable();
     const switching = this.alignPlan(live, item);
     if (switching) {
@@ -1736,6 +1744,7 @@ export class Session implements EngineSession {
       this.checkWritable();
     }
     try {
+      this.checkDelivery();
       return await this.deliver(live, item, queued, recovery, replyTo, onUnconfirmed);
     } catch (error) {
       if (this.autoTurn && !this.busy) this.restorePlanSoon();
@@ -1853,7 +1862,7 @@ export class Session implements EngineSession {
   }
 
   private async pump(allowRecovery = true, onUnconfirmed?: () => void) {
-    if (this.failedStart || this.busy || this.unknown.size || !this.live) return;
+    if (this.suspended || this.failedStart || this.busy || this.unknown.size || !this.live) return;
     if (this.restart) {
       await this.stop();
       await this.start();
@@ -1985,12 +1994,14 @@ export class Session implements EngineSession {
     if (this.failedStart?.unconfirmed.has(id) || this.unknown.has(id) || this.pending?.item.messageId === id
         || this.compactHeld.hasProvisional(id)
         || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id))) return { state: 'duplicate' };
+    this.checkDelivery();
     if (this.live) this.registry.placement.check(this.record.account, this.target);
     if (input.mode === 'steer') supported(this.engine.has('steer'));
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
     const revision = this.heldRevision;
     // 冷开未决时只把后项原序入队，不为排队启动新一代驱动。
     const live = this.unknown.size && !this.failedStart ? this.live : await this.start();
+    this.checkDelivery();
     this.checkWritable();
     // 仅在等待期间新增过暂扣时复查历史，普通提交仍只查一次 seen。
     if (this.compactHeld.hasProvisional(id) || (revision !== this.heldRevision
@@ -2051,7 +2062,7 @@ export class Session implements EngineSession {
       }
       const pending = { turnId, item, claim, consumed: false };
       this.steering.set(id, pending);
-      try { await live.steer(message); }
+      try { this.checkDelivery(); await live.steer(message); }
       catch (e) {
         // steer 拒绝不证明未读，除非驱动标明还没发出；同步消费则优先于迟到的拒绝。
         if (claim) {
@@ -2209,9 +2220,9 @@ export class Session implements EngineSession {
 
   /** 换号或重启前停下当前回合。执行标记留在库里，之后凭它续跑 */
   suspend(): Promise<boolean> {
-    const stopped = this.interrupt();
-    this.suspended = this.current.turn?.turnId;
-    return stopped;
+    // 在发出中断前锁住旧回合；连续中断或驱动退出都不能解除暂停。
+    this.suspended ??= this.current.turn?.turnId ?? this.prompting?.delivery.turnId;
+    return this.interrupt();
   }
 
   /** 不用续跑了，停下的回合按普通中断收尾 */
@@ -2222,7 +2233,6 @@ export class Session implements EngineSession {
   }
 
   interrupt(o?: { turnId?: string }, accepted = cancelRequest?.()): Promise<boolean> {
-    this.suspended = undefined;
     const control = this.prompting;
     if (control) {
       const target = control.delivery.turnId;
@@ -2273,6 +2283,7 @@ export class Session implements EngineSession {
         // 直接投递由匹配的开轮回执关闭，不能抢在回执之前或误关同编号的新请求。
         if (result.state === 'started' || !this.current.requests.includes(r)) return { ok: true };
       } else {
+        this.checkDelivery();
         const result = await this.live?.reply(requestId, reply);
         const failed = this.failedStart;
         if (failed && result) {
