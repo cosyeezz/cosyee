@@ -13,7 +13,10 @@ const pi = engine === 'pi';
 const env = process.env;
 const log = (kind, fields = {}) => fs.appendFileSync(path.join(__dirname, process.pid + '.jsonl'),
   JSON.stringify({ kind, engine, pid: process.pid, ...fields }) + '\n');
-log('start');
+// 进程号会被系统复用，测试凭这个管道判断本进程是否还在。
+const alive = process.platform === 'win32' ? '\\\\.\\pipe\\cosyee-accept-' + randomUUID() : path.join(__dirname, process.pid + '.sock');
+require('node:net').createServer(s => s.destroy()).listen(alive).unref();
+log('start', { alive });
 if (argv.includes('--version')) { console.log(pi ? '0.80.0' : 'codex-cli 0.177.1'); process.exit(0); }
 const lines = require('node:readline').createInterface({ input: process.stdin });
 lines.on('close', () => process.exit(0));

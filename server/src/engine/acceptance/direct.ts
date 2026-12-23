@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,12 @@ import WebSocket from 'ws';
 import { startServer, type RunningServer } from '../../server.js';
 import type { Json } from '../../transcript.js';
 import { install, type Engine } from './cli.js';
+
+const reachable = (file: string) => new Promise<boolean>(resolve => {
+  const socket = net.connect(file);
+  socket.once('connect', () => { socket.destroy(); resolve(true); });
+  socket.once('error', () => resolve(false));
+});
 
 export function acceptance(parent: Engine, child: Engine) {
   describe(`direct ${parent} → ${child}`, () => {
@@ -67,10 +74,11 @@ export function acceptance(parent: Engine, child: Engine) {
       try { await stop(); }
       finally {
         vi.unstubAllEnvs();
-        await vi.waitFor(() => {
-          for (const { pid } of rows().filter(r => r.kind === 'start')) {
+        await vi.waitFor(async () => {
+          for (const { pid, alive } of rows().filter(r => r.kind === 'start')) {
             try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') continue; throw e; }
-            throw Error('合成 CLI 未退出：' + pid);
+            // 进程号还在可能是被别的进程复用，管道连得上才是合成 CLI 本身。
+            if (await reachable(alive)) throw Error('合成 CLI 未退出：' + pid);
           }
         }, 3000);
       }
