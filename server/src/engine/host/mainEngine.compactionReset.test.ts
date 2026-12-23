@@ -55,6 +55,7 @@ describe('M12 压缩后按需重建并用上新参数（真引擎路径 + 假 CL
       return r !== undefined && r !== firstRunner && (mainStarts(f).at(-1)?.settingsDeny ?? []).includes('NotebookEdit');
     }, '压缩后重建并带上 NotebookEdit 禁用');
     expect(h.manager['runners'].get(SID)).not.toBe(firstRunner);
+    expect(h.manager['runners'].get(SID)?.resetPending).toBe(false);
     expect(mainStarts(f).at(-1)?.settingsDeny ?? []).toContain('NotebookEdit');
   }, 30_000);
 
@@ -197,6 +198,41 @@ describe('M12 压缩后按需重建并用上新参数（真引擎路径 + 假 CL
       return r !== undefined && r !== firstRunner && !/research/.test(mainStarts(f).at(-1)?.appendPrompt ?? '');
     }, '压缩后重建且委派提示不含 research');
     expect(h.manager['runners'].get(SID)).not.toBe(firstRunner);
+    expect(h.manager['runners'].get(SID)?.resetPending).toBe(false);
     expect(mainStarts(f).at(-1)?.appendPrompt ?? '').not.toMatch(/research/);
+  }, 30_000);
+
+  it('压缩后因重启挂起未能重建时保留标记，解除挂起后按标记重建并清除', async () => {
+    const f = crashFixture(); active.push(f);
+    let level: CavemanLevel | null = null;
+    const h = f.boot(undefined, { cavemanLevel: () => level });
+    await startIdleSession(f, h);
+
+    const firstRunner = h.manager['runners'].get(SID)!;
+    const fullLine = cavemanLine('full');
+    level = 'full';
+    h.manager.onGlobalInjectionChanged();
+    expect(firstRunner.resetPending).toBe(true);
+
+    // 压缩进行中进入重启挂起：压缩完成后 compactedAt 已更新但当前不允许重建，标记必须保留
+    const before = f.received().length;
+    h.send('/compact');
+    await until(() => f.received().length === before + 1, '假 CLI 收到 /compact');
+    firstRunner.setHoldForRestart(true);
+    f.release();
+    await until(() => firstRunner.status === 'idle' && firstRunner.compactedAt > firstRunner.liveChangedAt, '压缩完成并回到空闲');
+    expect(h.manager['runners'].get(SID)).toBe(firstRunner);
+    expect(firstRunner.resetPending).toBe(true);
+
+    // 解除挂起后下一回合回到空闲：按保留的标记完成重建，新进程带上新档位并清除标记
+    firstRunner.setHoldForRestart(false);
+    h.send('解除挂起后的普通回合');
+    await until(() => {
+      const r = h.manager['runners'].get(SID);
+      return r !== undefined && r !== firstRunner && (mainStarts(f).at(-1)?.appendPrompt ?? '').includes(fullLine);
+    }, '解除挂起后按保留标记重建');
+    expect(h.manager['runners'].get(SID)).not.toBe(firstRunner);
+    expect(h.manager['runners'].get(SID)?.resetPending).toBe(false);
+    expect(mainStarts(f).at(-1)?.appendPrompt ?? '').toContain(fullLine);
   }, 30_000);
 });
