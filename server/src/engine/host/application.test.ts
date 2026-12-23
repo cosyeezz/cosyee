@@ -670,4 +670,36 @@ describe('重启后首次显示上下文', () => {
     expect(await show()).toMatchObject({ used: 0, window: 0 });
     await close();
   });
+
+  it('运行中的会话查询用量失败时，只有保存值也能显示；两者都没有才算失败', async () => {
+    const { manager, save, show, close } = setup();
+    const request = vi.fn().mockRejectedValue(new Error('查询失败'));
+    const runner = (sessionId: string) => ({ sessionId, engine: 'codex', cwd: '', alive: true, config: {},
+      caps: { controlRequests: ['get_context_usage'] }, request }) as never;
+    save(id, 'codex', context(50_000, 200_000));
+    const usage = await manager['fetchContext'](runner(id));
+    expect(usage).toMatchObject({ usedTokens: 50_000, totalTokens: 200_000 });
+    save(other, 'codex');
+    await expect(manager['fetchContext'](runner(other))).rejects.toThrow('查询失败');
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(await show()).toEqual({ used: 50_000, window: 200_000, percent: 25 });
+    await close();
+  });
+
+  it('引擎报告用量未知后不再显示内存里的旧值，改用已保存的新值', async () => {
+    const { manager, dual, database, engines, save, show, close } = setup();
+    engines.set(id, { engine: 'codex', accountId: 'dev', nativeId: 'n' });
+    vi.mocked(dual.create).mockReturnValueOnce({} as never);
+    manager['buildDual']({ sessionId: id } as never, 'codex', 'dev', undefined, vi.fn());
+    const { onContext } = vi.mocked(dual.create).mock.calls[0]![0];
+    vi.mocked(dual.create).mockClear();
+    onContext!(context(180_000, 200_000));
+    expect(await show()).toMatchObject({ used: 180_000 });
+    onContext!(context(null, 200_000));
+    expect(existsSync(database)).toBe(false);
+    expect(await show()).toMatchObject({ used: 0, window: 0 });
+    save(id, 'codex', context(12_000, 200_000));
+    expect(await show()).toMatchObject({ used: 12_000, window: 200_000 });
+    await close();
+  });
 });

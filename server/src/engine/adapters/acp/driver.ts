@@ -288,8 +288,9 @@ export class AcpSession extends Session {
       this.type === 'codebuddy' && kind === 'agent_message_chunk' && u._meta?.['codebuddy.ai/isCompactInternal'] === true &&
         [undefined, 'user-command'].includes(u._meta.compactType ?? u._meta['codebuddy.ai/compactType'] ?? u.compactType) ||
       this.type === 'dsh' && /compact/i.test(kind) && !/start|begin|fail|error|pending|running/i.test(kind + u.status);
+    let reported: number | null = null;
     if (compacted && this.type === 'dsh') {
-      const after = number(u.after ?? u.tokensAfter ?? u.usedAfter ?? u.used);
+      const after = reported = number(u.after ?? u.tokensAfter ?? u.usedAfter ?? u.used);
       if (after !== null) this.contextUsage(after, this.usage?.windowTokens ?? null, true);
     }
     if (this.compactReceipt) {
@@ -300,7 +301,7 @@ export class AcpSession extends Session {
       return;
     }
     if (compacted) {
-      this.emit({ kind: 'compaction', data: { phase: 'done', trigger: 'auto' } });
+      this.emit({ kind: 'compaction', data: { phase: 'done', trigger: 'auto', afterTokens: reported } });
       return;
     }
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
