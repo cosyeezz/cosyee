@@ -4709,7 +4709,7 @@ export class Manager {
   private dualFor(id: string) {
     if (!this.dual) return;
     const engine = this.engines?.get(id).engine ?? 'claude';
-    if (engine === 'claude' || engine === 'codex' || (engine === 'pi' && this.piV2)) return this.dual;
+    if (engine === 'claude' || engine === 'codex' || engine === 'agy' || (engine === 'pi' && this.piV2)) return this.dual;
   }
 
   /** 会话绑定的主引擎（SessionEngines 无记录 = claude） */
@@ -4955,7 +4955,10 @@ export class Manager {
     const lease = this.acquireRunnerUse(engine, account.id);
     try {
       if (isNew && !this.profiles.isBound(id)) this.drafts.add(id);
-      if (engine === 'agy') {
+      if (engine === 'agy' && this.dual) {
+        if (!account.dir) throw new EngineUnavailableError('Agy 账号目录不可用');
+        runner = build(init => this.buildDual(init, engine, account.id, binding?.nativeId, onNativeId));
+      } else if (engine === 'agy') {
         const agyPath = resolveAgy();
         if (!agyPath) throw new EngineUnavailableError('未安装 agy');
         runner = build(init => createAgyEngine(init, {
@@ -5102,7 +5105,7 @@ export class Manager {
     return this.prepareEngine(id, runner);
   }
 
-  private buildDual(init: RunnerInit, engine: 'claude' | 'codex' | 'pi', accountId: string,
+  private buildDual(init: RunnerInit, engine: 'claude' | 'codex' | 'pi' | 'agy', accountId: string,
     nativeId: string | undefined, onNativeId: (nativeId: string) => void) {
     const id = init.sessionId;
     return this.dual!.create({
@@ -5112,7 +5115,7 @@ export class Manager {
         const input = u.input ?? 0, read = u.cacheRead ?? 0, create = u.cacheWrite ?? 0;
         const total = input + read + create;
         if (this.engineUsage?.() || !accountId || !u.requestId || total <= 0 || u.model === '<synthetic>') return;
-        const accountKind = (engine === 'pi' ? this.piAccountKind : this.codexAccountKind)?.(accountId);
+        const accountKind = engine === 'agy' ? 'subscription' : (engine === 'pi' ? this.piAccountKind : this.codexAccountKind)?.(accountId);
         if (!accountKind) return;
         // 驱动已按 thread/turn 或 session/response 定位请求；修正和重放必须复用同一账本主键。
         const child = u.scope === 'subagent';
@@ -5938,7 +5941,7 @@ export class Manager {
   /** 全局开关与旧会话绑定的禁用名单分别呈现，避免把配置变化当作实时撤权。 */
   private showSessionPolicy(usage: ContextUsage, engine: EngineId, profileId: string) {
     usage.profileStale = true;
-    if (engine !== 'pi' && !(this.dual && (engine === 'claude' || engine === 'codex'))) return;
+    if (engine !== 'pi' && !(this.dual && (engine === 'claude' || engine === 'codex' || engine === 'agy'))) return;
     const known = usage.tools ? new Set(usage.tools) : undefined;
     presentSessionPolicy(usage, filterDisabledToolsForEngine(this.profiles.get(profileId).disabledTools, engine, known));
   }

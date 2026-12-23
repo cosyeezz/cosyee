@@ -29,7 +29,7 @@ export interface StagedSend {
 }
 export interface V2MainOptions {
   stage?(id: string, send: StagedSend): boolean;
-  engine: 'claude' | 'codex' | 'pi';
+  engine: 'claude' | 'codex' | 'pi' | 'agy';
   init: RunnerInit;
   accountId: string;
   open(): Promise<EngineSession>;
@@ -69,6 +69,15 @@ export interface V2MainEngine extends MainEngine {
   /** 引擎钩子来取压缩后要带回的内容。流程自己会带回时返回 null */
   compactContext(): string | null;
   whenClosed(): Promise<void>;
+}
+
+function agyRotationCompleted(previous: string | undefined, native?: { kind: string; id: string; extra?: unknown } | null): boolean {
+  if (previous && native?.kind === 'session' && native.id) {
+    if (native.id === previous) return false;
+    const summary = (native.extra as { pendingSummary?: unknown } | undefined)?.pendingSummary;
+    if (typeof summary === 'string' && summary.trim()) return true;
+  }
+  throw fault('CONFLICT', '无法确认 Agy 压缩结果，已停止自动重试');
 }
 
 function backgroundText(tasks: { id: string; text: string }[]): string {
@@ -276,7 +285,11 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     running: () => !!state.turn || (session instanceof Session && session.busy),
     steerable: () => !!state.turn && session instanceof Session && session.steerable,
     suspended,
-    allowed: () => !suspended() && options.compactAllowed?.() !== false,
+    allowed: () => !suspended() && (engine !== 'agy' || !active().length) && options.compactAllowed?.() !== false,
+    rotation: engine === 'agy' ? {
+      current: () => session instanceof Session ? session.record.native?.id : undefined,
+      completed: previous => agyRotationCompleted(previous, session instanceof Session ? session.record.native : undefined),
+    } : undefined,
     holdQueued: () => { if (session instanceof Session) session.compactHeld.holdPending(); },
     unhold: () => { if (session instanceof Session) session.compactHeld.release(parked ? 'restart' : 'send'); },
     tidy: (messageId, steer) => run('压缩前整理', async s => {
@@ -505,7 +518,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         session = s;
         if (closing) return s;
         // Both adapters persist committed frames in Runtime. The existing HTTP reader uses TranscriptStore.
-        if (engine === 'codex' || engine === 'pi') {
+        if (engine === 'codex' || engine === 'pi' || engine === 'agy') {
           projection = new CodexProjection(s, cwd, s instanceof Session ? {
             pending: () => s.store.intents('rewind', sessionId)[0]?.step === 'done',
             done: () => s.store.finishIntent(sessionId, 'rewind'),
@@ -608,6 +621,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
+        if (engine === 'agy' && active().length) throw fault('CONFLICT', '压缩会重启 Agy，请先结束正在运行的后台命令');
         if (!suspended()) await apply(s, next);
         compaction.start('manual', compact[1]);
         return;
