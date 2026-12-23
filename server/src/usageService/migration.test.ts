@@ -3,7 +3,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { LedgerStore } from '../ledger/store.js';
+import { LegacyFixture } from './legacy.fixture.ts';
 import { usageDirectory } from './directory.fixture.ts';
 import { toFact } from './event.ts';
 import { createMigration } from './migration.ts';
@@ -15,7 +15,7 @@ const quota = { backend: 'kirocli', account: 'k 1', accountKind: 'kiro', kind: '
   windowMs: null, source: 'probe', used: 3.25, limit: null } as const;
 
 function legacy(file: string, from: number, to: number) {
-  const store = new LedgerStore({ path: file });
+  const store = new LegacyFixture({ path: file });
   for (let i = from; i < to; i++) store.record(row({ id: `m${i}`, output: i, at: at + i }));
   store.snapshot({ ...quota, at: at + from });
   store.flush();
@@ -30,7 +30,7 @@ async function setup(cleanup: Parameters<typeof usageDirectory>[0]) {
 it('全部字段逐笔迁入，不合规的标识也能对上', async ({ onTestFinished }) => {
   const { file, books, migration } = await setup(onTestFinished);
   try {
-    const store = new LedgerStore({ path: file });
+    const store = new LegacyFixture({ path: file });
     const rows = [
       row({ id: 'full', layer: 'native', agent: '代码 复核', toolUseId: 'tool_1', fast: true, usGeo: true, credits: 1.25 }),
       row({ id: '含 空格', account: '', session: null, model: null, effort: null }),
@@ -86,10 +86,9 @@ it('中断续传、重跑零新增、旧库追加后只补新增，旧文件不�
     await books.settled();
     expect(await migration.reconcile(file)).toMatchObject({ total: 1100, equal: 1100, newOnly: 0, snapshots: { total: 2, missing: 0 } });
     expect((await books.facts()).every(f => f.v === 1)).toBe(true);
-    const store = new LedgerStore({ path: file });
-    expect(store.enabled()).toBe(true);
-    expect(store.queryRequests()).toHaveLength(1100);
-    store.close();
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { expect(db.prepare('SELECT count(*) AS n FROM requests').get()).toMatchObject({ n: 1100 }); }
+    finally { db.close(); }
   } finally { await books.close(); }
 }, 30_000);
 
@@ -110,7 +109,7 @@ it('新账本里更准的值不被旧库盖掉，对账列出差异', async ({ o
 it('更早的旧库：缺列、没回填分摊标记，按旧规则推算且不改旧库', async ({ onTestFinished }) => {
   const { file, books, migration } = await setup(onTestFinished);
   try {
-    const store = new LedgerStore({ path: file });
+    const store = new LegacyFixture({ path: file });
     store.record(row({ id: 'temp', estimated: true, create5m: 0, create1h: 0, read: 0, output: 0 }));
     store.record(row({ id: 'split', estimated: true }));
     store.record(row({ id: 'exact' }));
@@ -124,9 +123,25 @@ it('更早的旧库：缺列、没回填分摊标记，按旧规则推算且不�
     await books.settled();
     expect((await books.facts()).map(f => [f.id, f.estimated, f.allocated])).toEqual([['exact', 0, 0], ['split', 1, 1], ['temp', 1, 0]]);
     expect(image(file)).toBe(before);
-    // 旧版本自己升级后，两边仍一致。
-    new LedgerStore({ path: file }).close();
+    expect((await books.facts()).map(f => f.credits)).toEqual([0, 0, 0]);
+    expect(await migration.importLegacy(file)).toMatchObject({ skipped: true });
+    expect(image(file)).toBe(before);
+    // 冻结旧客户端升级后的库：后写的估算行不能因有输出而再次被回填。
+    const upgraded = new DatabaseSync(file);
+    try {
+      upgraded.exec(`ALTER TABLE requests ADD COLUMN allocated INTEGER DEFAULT 0;
+        ALTER TABLE requests ADD COLUMN credits REAL DEFAULT 0;
+        UPDATE requests SET allocated=1 WHERE id='split'; PRAGMA user_version=1`);
+    } finally { upgraded.close(); }
     expect(await migration.reconcile(file)).toMatchObject({ total: 3, equal: 3 });
+    const later = new LegacyFixture({ path: file });
+    later.record(row({ id: 'later', estimated: true, output: 1 }));
+    later.close();
+    const after = image(file);
+    expect(await migration.importLegacy(file)).toMatchObject({ imported: 1, unchanged: 3 });
+    await books.settled();
+    expect((await books.facts()).find(f => f.id === 'later')).toMatchObject({ estimated: 1, allocated: 0 });
+    expect(image(file)).toBe(after);
   } finally { await books.close(); }
 });
 

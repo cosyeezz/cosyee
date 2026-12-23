@@ -9,7 +9,8 @@ import {
   type LedgerAccountKind, type LedgerBackend, type OpenSession,
 } from '@cosyee/shared';
 import type { LedgerRequest } from '../../ledger/sink.js';
-import { LedgerStore, RETENTION_MS } from '../../ledger/store.js';
+import { RETENTION_MS } from '../../ledger/store.js';
+import { LegacyFixture } from '../../usageService/legacy.fixture.js';
 import type { DriverEvent, EngineAdapter, EngineDriver } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import type { RegistryOptions } from '../runtime/index.js';
@@ -55,7 +56,7 @@ function setup(types: string[], hooks: Partial<UsageLedgerOptions> = {}, also?: 
   const rows: LedgerRequest[] = [];
   const sources: Parameters<UsageLedgerOptions['record']>[1][] = [];
   const issues: UsageIssue[] = [];
-  const store = new LedgerStore({ path: ':memory:' });
+  const store = new LegacyFixture({ path: ':memory:' });
   const adapters = types.map((type): EngineAdapter => {
     const { adapter } = fakeAdapter();
     return { ...adapter, type, async accounts() {
@@ -946,7 +947,7 @@ describe('有界缓存与补充元数据', () => {
 describe('精确归属索引', () => {
   it('旧库已有请求与排队请求都能挡住原键及映射键，重建消费者不触发 flush 或全表读取', async () => {
     const file = databaseFile();
-    const store = new LedgerStore({ path: file, now: () => at });
+    const store = new LegacyFixture({ path: file, now: () => at });
     const db = new DatabaseSync(file);
     const committed = db.prepare('SELECT 1 FROM requests WHERE backend=? AND id=?');
     const queued = new Set<string>();

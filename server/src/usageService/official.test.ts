@@ -4,11 +4,11 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { BUILTIN_PRICES, type LedgerBackend } from '@cosyee/shared';
-import { createLedger } from '../ledger/service.js';
 import { FIVE_HOURS_MS, WEEK_MS, type LedgerRequest, type LedgerSink } from '../ledger/sink.js';
 import { usageDirectory } from './directory.fixture.ts';
 import { openOfficialUsageHost } from './host.ts';
 import { row, until } from './official.fixture.ts';
+import { createReferenceLedger } from './reference.fixture.ts';
 
 const now = new Date(2026, 11, 20, 15, 30).getTime();
 const HOUR = 3600_000, DAY = 24 * HOUR;
@@ -56,7 +56,7 @@ function feed(sink: LedgerSink, flush?: () => unknown) {
 
 it('同一批七引擎用量进新旧两本账，逐笔一致，四个读取接口输出相同', async ({ onTestFinished }) => {
   const dir = usageDirectory(onTestFinished), file = join(dir, 'old.sqlite');
-  const old = createLedger({ path: file, prices: options.price, accountInfo, now: options.now });
+  const old = createReferenceLedger({ path: file, prices: options.price, accountInfo, now: options.now });
   const host = await openOfficialUsageHost({ dir: join(dir, 'usage-v2'), ...options });
   try {
     feed(old.sink, () => old.list());
@@ -90,7 +90,7 @@ it('同一批七引擎用量进新旧两本账，逐笔一致，四个读取接�
 
 it('旧账本导入后读取结果相同，旧文件一个字节都不变', async ({ onTestFinished }) => {
   const dir = usageDirectory(onTestFinished), file = join(dir, 'old.sqlite');
-  const old = createLedger({ path: file, prices: options.price, accountInfo, now: options.now });
+  const old = createReferenceLedger({ path: file, prices: options.price, accountInfo, now: options.now });
   feed(old.sink, () => old.list());
   const list = old.list(), summary = old.summary('30d');
   old.close();
@@ -108,7 +108,7 @@ it('旧账本导入后读取结果相同，旧文件一个字节都不变', asyn
 
 it.each(['记账', '迁移'])('不合规的标识经%s进来，读取结果与旧账本相同；像密钥的不留原文', async way => {
   const dir = usageDirectory(onTestFinished), file = join(dir, 'old.sqlite');
-  const old = createLedger({ path: file, prices: options.price, accountInfo, now: options.now });
+  const old = createReferenceLedger({ path: file, prices: options.price, accountInfo, now: options.now });
   const host = await openOfficialUsageHost({ dir: join(dir, 'usage-v2'), ...options });
   try {
     const accounts = ['a1', '工作 账号', 'sk-fake-key', ''], sessions = ['s1', '会话 一'];
@@ -141,6 +141,33 @@ it.each(['记账', '迁移'])('不合规的标识经%s进来，读取结果与�
     old.close();
   }
 }, 30_000);
+
+it('重启后兼容读取按 180 天过滤请求和额度快照，保留恰好到界的记录，不物理删除', async ({ onTestFinished }) => {
+  const dir = join(usageDirectory(onTestFinished), 'usage-v2');
+  const edge = now - 180 * DAY;
+  let clock = now;
+  const open = () => openOfficialUsageHost({ dir, ...options, now: () => clock });
+  const source = await open();
+  try {
+    for (const [account, at] of [['expired', edge - 1], ['edge', edge], ['inside', edge + 1]] as const) {
+      source.sink.record(row({ id: account, account, at }));
+      source.sink.snapshot({ backend: 'claude', account, accountKind: 'subscription', kind: 'session', group: null,
+        at, percent: 5, resetsAt: at + HOUR, windowMs: FIVE_HOURS_MS, source: 'probe' });
+    }
+  } finally { await source.stop(); }
+  const host = await open();
+  try {
+    const requests = () => host.reader.sessionRequests('s1');
+    const accounts = async () => (await host.reader.list()).windows.map(w => w.account).sort();
+    await until(async () => (await requests()).length === 2 && (await accounts()).length === 2);
+    expect((await requests()).map(r => r.id)).toEqual(['edge', 'inside']);
+    expect((await requests()).every(r => r.credits === undefined)).toBe(true);
+    expect(await accounts()).toEqual(['edge', 'inside']);
+    clock--;
+    expect((await requests()).map(r => r.id)).toEqual(['expired', 'edge', 'inside']);
+    expect(await accounts()).toEqual(['edge', 'expired', 'inside']);
+  } finally { await host.stop(); }
+});
 
 it('重启后账目还在；关闭后读取和查询报不可用，不返回空账', async ({ onTestFinished }) => {
   const dir = join(usageDirectory(onTestFinished), 'usage-v2');
