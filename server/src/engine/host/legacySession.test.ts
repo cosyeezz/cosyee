@@ -112,6 +112,23 @@ it('Claude：有投递标记但库里查不到消息，返回不明，不补发'
   expect(t.manager.deliverScheduledTurn).not.toHaveBeenCalled();
 });
 
+it.each(['claude', 'codex'])('%s：只清掉本会话其他运行超过 30 天的标记，本次运行的标记再旧也不重投', async engine => {
+  const t = setup();
+  const day = 86_400_000;
+  const mark = (id: string, days: number, s = 's') => t.store.intent(s, 'schedule', 'sent', { at: Date.now() - days * day }, id);
+  mark('run-1', 31);
+  mark('run-old', 31);
+  mark('run-recent', 29);
+  mark('run-other', 31, 's2');
+  for (let i = 0; i < 2; i++) {
+    await expect(t.port.run(t.request({ engine }))).resolves.toMatchObject({ state: 'unknown' });
+    expect(t.store.intents('schedule', 's').map(r => r.id).sort()).toEqual(['run-1', 'run-recent']);
+  }
+  expect(t.store.intents('schedule', 's2').map(r => r.id)).toEqual(['run-other']);
+  expect(t.manager.deliverScheduledTurn).not.toHaveBeenCalled();
+  expect(t.backend.run).not.toHaveBeenCalled();
+});
+
 it('Claude：会话拒收时删掉标记，之后可以重新投递', async () => {
   const t = setup();
   t.manager.deliverScheduledTurn.mockResolvedValueOnce({ state: 'unavailable', cause: 'switching' });
