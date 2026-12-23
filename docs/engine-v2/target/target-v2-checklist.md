@@ -34,7 +34,7 @@
 | A17 | L4 | 存储 Storage | 与执行适配并列：全局库、会话库、文件、可选归档 | 部分实现 | storage/v1/index.ts:4；usageBooks.ts:35 | 新存储层当前用于用量，其他领域未统一接入。 |
 | A18 | L4 | Usage 明细冷热库 | 热库保留滚动 24 小时，再按月转入冷库，冷热合计保留 90 天；汇总库长期保留 | 按图实现 | usageService/ledger.ts:263；usageService/copyArchive.ts:41；usageService/partitions.ts:9 | 仅指开关开启且 adopt 后的明细冷热与月归档路径；不代表已迁入或完成物理清理验收。 |
 | A19 | 旁路 | 可观测性 Observability | 横跨各层采集，包括健康概览、异常提醒、AI 诊断；不能成为执行的关键依赖 | 部分实现 | observability/query.ts:55-68；engine/host/evolveMonitor.ts:25 | 诊断仍是固定模拟；主会话工具监控只保留结构摘要和错误类别。 |
-| A20 | 跨层 | 切换引擎类型 | 保留 Session ID；在安全点整理并持久化交接内容，目标确认接收后才切换绑定，失败时保留原绑定和交接记录 | 部分实现 | claude/manager.ts:5020-5068 | 有历史禁止原号换引擎，交接另建 ID，缺目标显式确认；本批未安排完整同号交接。 |
+| A20 | 跨层 | 切换引擎类型 | 保留 Session ID；在安全点整理并持久化交接内容，目标确认接收后才切换绑定，失败时保留原绑定和交接记录 | 部分实现 | claude/manager.ts:5027-5081；engine/host/application.ts:206-226 | 已结束回合也受保护，旧实例退出后仅空草稿可改绑；有历史禁止原号换引擎，交接另建 ID，缺目标显式确认；本批未安排完整同号交接。 |
 
 ## 压缩与主子协作时序
 
