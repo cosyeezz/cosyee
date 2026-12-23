@@ -1,9 +1,10 @@
-import type { AccountRef } from '@cosyee/shared';
+import path from 'node:path';
+import type { AccountRef, TopologyBinding } from '@cosyee/shared';
 import type { VmBrowserServices } from '../../browser/vm/entry.js';
 import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
 import { placementVm, virtualPlacement } from './virtualPlacement.js';
 import { TopologyStore, type Configuration } from '../../egress/store.js';
-import { fault, type AccountGate, type EgressBindings, type GuestInstall } from '../contract.js';
+import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import type { RegistryOptions } from '../runtime/index.js';
 
@@ -31,14 +32,69 @@ export function parsePlacement(value: string) {
   return { mode: 'wsl2', codex: pair[1], pi: pair[2] } as const;
 }
 
-function denied(): never {
-  throw fault('EGRESS_BLOCKED', '执行环境与账号出口不匹配，已拒绝启动');
+function safeMemberId(id: string): string {
+  return id.includes('@') ? '***' : id;
+}
+
+/** 仅用于启动日志：只输出类型加编号，不输出邮箱、节点地址、订阅地址或密钥。 */
+export function summarizeBindingsForLog(bindings: readonly TopologyBinding[], limit = 6): string {
+  const items = bindings.slice(0, limit).map(b =>
+    b.kind === 'account' ? `${b.type}:${safeMemberId(b.accountId)}` : `browser:${safeMemberId(b.profileId)}`);
+  return bindings.length > limit ? `${items.join('、')} 等共 ${bindings.length} 项` : items.join('、');
+}
+
+function denied(message = '执行环境与账号出口不匹配，已拒绝启动'): never {
+  throw fault('EGRESS_BLOCKED', message);
+}
+
+export interface StartupFailureContext {
+  saved: 'direct' | 'wsl2' | null;
+  cleaned: boolean;
+  ownedOpened: boolean;
+  engineActive: boolean;
+  error: unknown;
+  home: string;
+}
+
+export type StartupFailureAction =
+  | { action: 'fallback'; message: string }
+  | { action: 'reject'; message?: string };
+
+export function isEgressBlockedError(error: unknown): error is EngineFault {
+  return error instanceof EngineFault && error.code === 'EGRESS_BLOCKED';
+}
+
+export function formatEgressBlockedStartupMessage(error: EngineFault, home: string): string {
+  if (error.message.includes('网络拓扑无法读取')) {
+    const dir = path.resolve(home);
+    return `[engine-v2] 无法读取数据目录 ${dir} 中的 network-topology.json，已拒绝启动且不降级到旧引擎。请先从备份恢复或人工修复该文件；注意：删除 network-topology.json 等于清空所有账号和浏览器的出口绑定，重启后它们将走本机网络。`;
+  }
+  return `[engine-v2] ${error.message}。本机模式已拒绝启动且不降级到旧引擎。请设置环境变量 COSYEE_ENGINE_V2=off 启动，到“网络拓扑”解除账号或浏览器绑定，或改回虚拟机模式，再去掉环境变量重启。`;
+}
+
+/** 纯函数：决定已保存的新引擎启动失败时是降级重试一次，还是直接拒绝启动。 */
+export function decideEngineV2StartupFailure(ctx: StartupFailureContext): StartupFailureAction {
+  // 虚拟机模式保持既有行为和提示，绝不降级到旧引擎。
+  if (ctx.saved === 'wsl2') {
+    return { action: 'reject', message: '[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动' };
+  }
+  // 出口绑定冲突或拓扑文件损坏：严禁降级到旧引擎（否则会绕过绑定走本机网络）。
+  if (isEgressBlockedError(ctx.error)) {
+    return { action: 'reject', message: formatEgressBlockedStartupMessage(ctx.error, ctx.home) };
+  }
+  // 其他启动失败（如执行环境打开失败或注册中心装配失败）：仅本机模式且清理成功时降级重试一次。
+  if (ctx.saved === 'direct' && ctx.cleaned && (!ctx.ownedOpened || !ctx.engineActive)) {
+    return { action: 'fallback', message: '[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试' };
+  }
+  return { action: 'reject' };
 }
 
 // Static while the topology write lock is held. Never infer direct from a missing VM binding.
 export function processBindings(config: Configuration, network?: Pick<import('../contract.js').NamespaceNetwork, 'state' | 'onState'>): EgressBindings {
   const rows = config.bindings.filter(b => b.kind === 'account');
-  if (!network && rows.length) denied();
+  if (!network && config.bindings.length) {
+    denied(`执行环境与出口绑定不匹配，仍有绑定未解除（${summarizeBindingsForLog(config.bindings)}），已拒绝启动`);
+  }
   if (network && !rows.length) denied();
   const refs = rows.map(row => {
     if (row.kind !== 'account') return denied();

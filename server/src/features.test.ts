@@ -1,6 +1,6 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { startServer, type RunningServer } from './server.js';
 
@@ -146,4 +146,34 @@ it.each(['placement', 'registry'])('已保存的 direct 初始化失败只降级
     expect(await (await api('features')).json()).toMatchObject({ features: { engineV2: { ...off, saved: true } } });
     expect((await api('features', 'PUT', { ...update, enabled: false })).status).toBe(200);
   } finally { await server.stop(); }
+});
+
+it('已保存的 direct 在仍有出口绑定时拒绝启动，不降级到旧引擎', async () => {
+  const opts = setup();
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'direct' } }));
+  writeFileSync(join(dirname(opts.stateFile), 'network-topology.json'), JSON.stringify({
+    version: 1,
+    nodes: [{ id: 'n1', name: 'N1', source: 'manual', proxy: { type: 'socks5', server: '203.0.113.1', port: 1080 } }],
+    subscriptions: [],
+    namespaces: [{ id: 'ns1', name: '出口一', nodeId: 'n1' }],
+    bindings: [{ kind: 'account', type: 'codex', accountId: 'a1', namespaceId: 'ns1' }],
+  }));
+  const warn = vi.spyOn(console, 'warn');
+  const report = vi.spyOn(console, 'error');
+  await expect(startServer(opts)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+  expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('本次关闭新引擎'));
+  expect(report).toHaveBeenCalledWith(expect.stringContaining('COSYEE_ENGINE_V2=off'));
+});
+
+it('已保存的 direct 在拓扑文件损坏时拒绝启动，不降级且不改动文件', async () => {
+  const opts = setup();
+  writeFileSync(opts.stateFile, JSON.stringify({ features: { engineV2: true, placement: 'direct' } }));
+  const topoFile = join(dirname(opts.stateFile), 'network-topology.json');
+  writeFileSync(topoFile, '{corrupt');
+  const warn = vi.spyOn(console, 'warn');
+  const report = vi.spyOn(console, 'error');
+  await expect(startServer(opts)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+  expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('本次关闭新引擎'));
+  expect(report).toHaveBeenCalledWith(expect.stringContaining('network-topology.json'));
+  expect(readFileSync(topoFile, 'utf8')).toBe('{corrupt');
 });

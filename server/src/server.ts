@@ -355,9 +355,9 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
   const sources: Pick<import('./egress/topology.js').TopologyOptions, 'accounts' | 'browsers' | 'push'> = { accounts: async () => [],
     browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} } };
   let rollback: () => void | Promise<void> = () => store.closeAccounts();
+  const home = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
   try {
     const { openProcessPlacement, openProcessTopology, VM_SETTING } = await import('./engine/host/processPlacement.js');
-    const home = opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome();
     // 账号与浏览器服务稍后才创建；它们的变动由接线处调用 topology.changed()。
     const accounts = () => sources.accounts();
     const browsers: typeof sources.browsers = {
@@ -381,13 +381,17 @@ async function startConfigured(opts: StartOptions, bindHost: string, setting: st
     try { await rollback(); } catch { cleaned = false; console.error('[accounts] 启动失败后清理异常'); }
     if (owned) await owned.close();
     else await topology?.close();
-    // 虚拟机模式不降级：旧引擎走本机网络，会绕过账号绑定的出口。
+    // 虚拟机模式及出口绑定/拓扑损坏不降级：旧引擎走本机网络，会绕过绑定的出口。
     // 只重试执行环境打开失败或注册中心装配失败，不重复启动端口冲突等无关错误。
-    if (saved === 'direct' && cleaned && (!owned || !features.engineV2.active)) {
-      console.warn('[engine-v2] 启用已保存的新引擎设置后启动失败，本次关闭新引擎重试');
+    const { decideEngineV2StartupFailure } = await import('./engine/host/processPlacement.js');
+    const decision = decideEngineV2StartupFailure({
+      saved, cleaned, ownedOpened: !!owned, engineActive: features.engineV2.active, error, home,
+    });
+    if (decision.action === 'fallback') {
+      console.warn(decision.message);
       return startConfigured(opts, bindHost, undefined, true);
     }
-    if (saved === 'wsl2') console.error('[engine-v2] 新引擎以虚拟机模式启动失败。如需进入界面修改，请设置环境变量 COSYEE_ENGINE_V2=off 后重新启动');
+    if (decision.message) console.error(decision.message);
     throw error;
   }
 }
