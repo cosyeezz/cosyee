@@ -647,8 +647,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     if (next.effort && next.effort !== (info.effort ?? 'default')) patch.effort = next.effort === 'default' ? null : next.effort;
     if (Object.keys(patch).length) await configure(s, patch);
     const plan = next.permissionMode === 'plan';
-    const currentPlan = (applied?.permissionMode ?? state.settings.permissionMode ?? init.config.permissionMode) === 'plan';
-    init.config = { ...next };
+    const currentPlan = (applied?.permissionMode ?? state.settings.permissionMode) === 'plan';
     if (plan !== currentPlan) await s.invoke('plan', 'set', { on: plan });
     applied = { ...next };
   }

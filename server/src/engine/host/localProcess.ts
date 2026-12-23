@@ -31,11 +31,11 @@ function settings(args: string[], c: LocalDualContext | undefined, dir: string |
   const merged = { ...flags, ...base,
     permissions: { ...permissions, ...base.permissions, deny: [...new Set([...(permissions?.deny ?? []), ...base.permissions.deny])] },
     ...(api && { env: { ...(flags.env as object), ...api, ...base.env } }),
-    ...(c?.init.config.ultracode && { ultracode: true }),
+    ...((c?.config?.() ?? c?.init.config)?.ultracode && { ultracode: true }),
   };
   const plugin = c?.init.pluginDir?.();
   if (plugin) args.push('--plugin-dir', plugin);
-  if (c?.init.config.permissionMode === 'plan') {
+  if ((c?.config?.() ?? c?.init.config)?.permissionMode === 'plan') {
     const mode = args.indexOf('--permission-mode');
     if (mode < 0) throw fault('UNSUPPORTED', '不能以计划模式启动');
     args[mode + 1] = 'plan';
