@@ -149,14 +149,23 @@ export class LocalEngine implements Engine {
       const probe = await driver.probe();
       if (!probe.available) throw fault('ENGINE_UNAVAILABLE', probe.reason ?? '引擎不可用');
       this.disabled = probe.disabled;
-      const models = await driver.models(site);
-      const model = o.model === undefined ? models.find((m) => m.isDefault) ?? models[0] : models.find((m) => m.id === o.model);
-      if (!model) throw fault('MODEL_UNAVAILABLE', '所选模型不可用');
-      if (o.effort) supported(this.has('effort') && model.efforts.includes(o.effort));
+      // Claude 一次性任务沿用旧调用方指定的完整模型名，菜单不完整时由 CLI 校验。
+      // 已指定模型的强度在运行器中按账号菜单选择，实际启动时适配器再次校验。
+      let modelId: string;
+      if (this.type === 'claude' && o.kind === 'oneshot' && o.ephemeral && o.unattended && o.model?.trim()) {
+        modelId = o.model;
+      } else {
+        const models = await driver.models(site);
+        const model = o.model === undefined ? models.find(m => m.isDefault) ?? models[0] : models.find(m => m.id === o.model);
+        if (!model) throw fault('MODEL_UNAVAILABLE', '所选模型不可用');
+        if (o.effort) supported(model.efforts.includes(o.effort));
+        modelId = model.id;
+      }
+      if (o.effort) supported(this.has('effort'));
       const request = this.request({ ...o, account });
       const { mounts } = await resolveResources(this.registry.resources, { ...request, paths });
       this.registry.placement.check(account);
-      return this.registry.add(this, { ...o, account, model: model.id }, {
+      return this.registry.add(this, { ...o, account, model: modelId }, {
         paths: paths && [{ host: o.cwd, guest: paths.toGuest(o.cwd) },
           ...mounts.map(({ host, guest }) => ({ host, guest }))],
       });

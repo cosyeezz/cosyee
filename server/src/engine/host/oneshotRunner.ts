@@ -216,7 +216,7 @@ async function probeImages(
 
 function cachedProbe<T>(
   registry: EngineRegistry, engine: Engine, accountId: string, kind: 'images' | 'models',
-  load: () => Promise<T | undefined>,
+  load: () => Promise<T | undefined>, generation?: number,
 ): Promise<T | undefined> {
   let cache = probeCaches.get(registry);
   if (!cache) {
@@ -234,7 +234,7 @@ function cachedProbe<T>(
     cache = entries;
   }
   const { machine, type } = engine;
-  const key = JSON.stringify([machine, type, accountId, kind]);
+  const key = JSON.stringify([machine, type, accountId, kind, generation]);
   const hit = cache.get(key);
   if (hit && hit.expires > Date.now()) return hit.result as Promise<T | undefined>;
   if (hit) cache.delete(key);
@@ -250,8 +250,8 @@ function cachedProbe<T>(
   return result;
 }
 
-const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: string) =>
-  cachedProbe(registry, engine, accountId, 'models', () => loadModels(engine, accountId));
+const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: string, generation?: number) =>
+  cachedProbe(registry, engine, accountId, 'models', () => loadModels(engine, accountId), generation);
 
 /**
  * 旧运行器会忽略或就近调整模型不支持的强度，新层则直接拒绝打开。这里按所选模型先调整好；
@@ -259,11 +259,11 @@ const cachedModels = (registry: EngineRegistry, engine: Engine, accountId: strin
  */
 export async function fitEffort(
   registry: EngineRegistry, engine: Engine, accountId: string | undefined, modelId: string | undefined,
-  requested: string | undefined, fallback: string | undefined,
+  requested: string | undefined, fallback: string | undefined, generation?: number,
 ): Promise<string | undefined> {
   const wanted = requested ?? fallback;
   if (!wanted) return;
-  const models = accountId ? await cachedModels(registry, engine, accountId) : await loadModels(engine);
+  const models = accountId ? await cachedModels(registry, engine, accountId, generation) : await loadModels(engine);
   const model = modelId ? models?.find((m) => m.id === modelId) : models?.find((m) => m.isDefault) ?? models?.[0];
   if (!model) return requested;
   return model.efforts.length ? nearest(model.efforts, wanted) : undefined;
@@ -276,10 +276,11 @@ export async function assertImagesSupported(
   accountId: string | undefined,
   modelId?: string | null,
   registry?: EngineRegistry,
+  generation?: number,
 ): Promise<void> {
   const support = registry && accountId
     ? await cachedProbe(registry, engine, accountId, 'images',
-      () => probeImages(engine, () => cachedModels(registry, engine, accountId)))
+      () => probeImages(engine, () => cachedModels(registry, engine, accountId, generation)), generation)
     : await probeImages(engine, () => loadModels(engine, accountId));
   if (!support) return;
   if ('unsupported' in support) throw fault('UNSUPPORTED', support.unsupported);
@@ -503,7 +504,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           const requested = picked && asked === 'persistent' && route.backend !== 'codex' ? undefined : asked;
           const resolveEffort = deps.defaultEffort ?? (picked ? oneshotDefaultEffort : undefined);
           const effort = resolveEffort
-            ? await fitEffort(deps.registry, engine, accountId, modelId, requested, resolveEffort(route.backend))
+            ? await fitEffort(deps.registry, engine, accountId, modelId, requested, resolveEffort(route.backend), picked?.accountGeneration)
             : requested;
           if (disposed) return;
           checkAccount();
@@ -556,7 +557,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           const binding = bindingRef;
           if (r.images?.length) {
             if (!engineRef) throw fault('ENGINE_UNAVAILABLE', '引擎不可用');
-            await assertImagesSupported(engineRef, route, accountId, route.model || binding.info.model, deps.registry);
+            await assertImagesSupported(engineRef, route, accountId, route.model || binding.info.model, deps.registry, picked?.accountGeneration);
           }
           checkTranslatePrompt(r.signal, current);
           const content: EngineContent[] = [

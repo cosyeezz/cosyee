@@ -25,7 +25,8 @@ export interface LocalResources {
 export function createResourceResolver(bind: (r: ResourceRequest) => LocalResources): ResourceResolver {
   const changes = new ResourceWatch();
   function context(r: ResourceRequest) {
-    const worker = r.kind === 'delegate' && isDelegateBackendId(r.type);
+    const isolated = r.kind === 'automation' || r.kind === 'oneshot';
+    const worker = (r.kind === 'delegate' || isolated) && isDelegateBackendId(r.type);
     if (r.paths && !worker && !(r.kind === 'chat' && (r.type === 'codex' || r.type === 'pi'))) throw fault('UNSUPPORTED', '不支持跨机资源');
     const local = bind(r);
     const tools = local.policy.tools ?? {};
@@ -46,7 +47,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       const disk = await scanSkills(request, roots, json, changes);
       return resolveSkills(disk, { seen: [] }, undefined, request);
     };
-    const external = (json: Awaited<ReturnType<typeof readJson>>) => worker && r.type === 'claude'
+    const external = (json: Awaited<ReturnType<typeof readJson>>) => isolated || (worker && r.type === 'claude')
       ? Promise.resolve({ servers: new Map(), specs: [], disabled: new Set<string>() }) : externalServers(
       request, json, local.policy.mcp ?? {}, {}, changes);
     return { local, tools, bridge, cosyeeTools, removed, account, discover, external };
