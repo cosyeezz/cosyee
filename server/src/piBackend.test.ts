@@ -167,12 +167,17 @@ function runOpts(o: Partial<BackendRunOptions> = {}): BackendRunOptions & { upda
 }
 
 beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cz-pi-be-'));
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-be-'));
+  vi.stubEnv('COSYEE_PI_ACCOUNTS_DIR', tmp);
+  fs.mkdirSync(path.join(tmp, 'acct'));
   acct = { id: 'p1', dir: path.join(tmp, 'acct'), provider: 'prov', label: '测试' };
   statusMock.caps = {};
   statusMock.ensure.mockClear();
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
+  expect(path.dirname(tmp)).toBe(os.tmpdir());
+  expect(path.basename(tmp)).toMatch(/^cosyee-pi-be-/);
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
@@ -344,8 +349,11 @@ describe('PiBackend SQL 执行资格', () => {
   let store: StateStore;
   let source: PiAccounts;
   beforeEach(async () => {
+    // 初建空库时不把已有的合成目录当作待迁移的旧账号根。
+    vi.unstubAllEnvs();
     store = new StateStore(path.join(tmp, 'state.json'));
     await store.load();
+    vi.stubEnv('COSYEE_PI_ACCOUNTS_DIR', tmp);
     source = new PiAccounts({ store, resolvePi: () => INFO, accountsRoot: () => path.join(tmp, 'pi-accounts') });
     for (const id of ['pactive', key.id]) {
       const dir = path.join(tmp, id);

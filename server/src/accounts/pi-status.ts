@@ -988,7 +988,7 @@ const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLo
  * 模型管理只读写真实账号目录：目录本身、上级链路和模型相关文件都不能经过目录链接或文件链接，
  * 给出账号根时真实目录还必须在真实根下。异步请求返回后、写入前要再调一次。
  */
-export function plainPiAccountDir(dir: string, root?: string): string {
+export function plainPiAccountDir(dir: string, root?: string, rpc = false): string {
   const resolved = path.resolve(dir);
   let stat: fs.Stats;
   try { stat = fs.lstatSync(resolved); } catch { throw new PiModelManagementError('Pi 账号目录不存在'); }
@@ -1005,7 +1005,12 @@ export function plainPiAccountDir(dir: string, root?: string): string {
       throw new PiModelManagementError('Pi 账号目录不在账号根目录下，为安全不读写其中的模型配置', true);
     }
   }
-  for (const name of PI_MODEL_FILES) {
+  if (rpc) {
+    const sessions = path.join(resolved, 'sessions');
+    const entry = fs.lstatSync(sessions, { throwIfNoEntry: false });
+    if (entry && (entry.isSymbolicLink() || !entry.isDirectory() || !samePath(fs.realpathSync.native(sessions), sessions))) throw linked();
+  }
+  for (const name of rpc ? [...PI_MODEL_FILES, 'settings.json'] : PI_MODEL_FILES) {
     let file: fs.Stats;
     try { file = fs.lstatSync(path.join(resolved, name)); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;

@@ -17,7 +17,7 @@ import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
 import { piAccountsRoot } from '../paths.js';
-import { ensurePiCustomCapabilities, isPiAuthError, readPiCapabilities } from '../accounts/pi-status.js';
+import { ensurePiCustomCapabilities, isPiAuthError, plainPiAccountDir, readPiCapabilities } from '../accounts/pi-status.js';
 import {
   effortToPiLevel, effortsForLevels, normalizePiLevel, normalizePiLevels, parsePiModelList,
   parsePiThinkingLevels, piLevelToEffort,
@@ -434,6 +434,10 @@ export class PiBackend implements DelegateBackend {
   private async loadModels(info: PiInfo, account: PiExecution, cwd: string, refresh?: boolean): Promise<{ list: DelegateModelList; models: PiModelInfo[] }> {
     const key = account.id;
     const inflight = this.modelInflight.get(key);
+    const root = piAccountsRoot();
+    // 强刷跨多个 RPC 等待点，账号代次不变并不意味着目录仍指向原位置。
+    const checkPath = () => { if (refresh) plainPiAccountDir(account.dir, root, true); };
+    checkPath();
     // 普通加载可与普通请求合并，但强刷不能复用普通加载的结果；同账号并发强刷共享同一个强刷任务。
     this.requireCurrent(account);
     if (inflight && sameAccount(inflight.account, account) && inflight.account.current()
@@ -449,17 +453,22 @@ export class PiBackend implements DelegateBackend {
           this.requireCurrent(account);
           await waitProxyReady();
         }
+        checkPath();
         this.requireCurrent(account);
+        checkPath();
         ensurePiAgentDir(account.dir);
-        await ensurePiCustomCapabilities(account.dir, !!refresh, piAccountsRoot());
+        await ensurePiCustomCapabilities(account.dir, !!refresh, root);
+        checkPath();
         proc = this.spawnRpc(info, account, cwd, [
           '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
         ]);
+        checkPath();
         this.requireCurrent(account);
         const [models, state] = await Promise.all([
           proc.request('get_available_models', {}, 30_000),
           proc.request('get_state', {}, 30_000),
         ]);
+        checkPath();
         this.requireCurrent(account);
         if (!models.success) throw new Error(models.error || '读取 Pi 模型列表失败');
         const rawList = isObj(models.data) && Array.isArray(models.data.models) ? models.data.models : [];
@@ -468,6 +477,7 @@ export class PiBackend implements DelegateBackend {
         const smMatch = sm && sm.provider === account.provider && typeof sm.id === 'string' ? sm.id : null;
         const first = rawList.find((m) => isObj(m) && typeof m.id === 'string' && !!m.id && m.provider === account.provider);
         const curModel = smMatch ?? (first && typeof first.id === 'string' ? first.id : null);
+        checkPath();
         const capabilities = readPiCapabilities(account.dir);
         // 当前模型档位在模型/状态返回后再问，旧版 Pi 不认该命令时短暂等待后退回元数据推导。
         let rpcLevels: PiThinkingLevel[] | null = null;
@@ -475,6 +485,7 @@ export class PiBackend implements DelegateBackend {
           const levels = await proc.request('get_available_thinking_levels', {}, 500);
           if (levels.success) rpcLevels = parsePiThinkingLevels(levels.data);
         } catch { /* 旧版 Pi / 假进程没有该命令 */ }
+        checkPath();
         this.requireCurrent(account);
         const parsed = parsePiModels(models.data, account.provider, {
           capabilities,
@@ -485,6 +496,7 @@ export class PiBackend implements DelegateBackend {
         const list = toPiModelList(parsed, curModel ? { model: curModel, level } : null, this.now());
         // 只有当前最新的加载（未被强刷/后续加载取代）才能写回缓存和压缩设置。
         if (this.modelInflight.get(key)?.ticket === ticket) {
+          checkPath();
           ensurePiCompactionSettings(account.dir, parsed);
           this.modelCache.set(key, { account, list, models: parsed, at: this.now() });
         }
@@ -502,6 +514,7 @@ export class PiBackend implements DelegateBackend {
     const info = this.info();
     if (!info) throw new Error('没有安装 Pi');
     const account = this.routeAccount(o.accountId);
+    if (o.refresh) plainPiAccountDir(account.dir, piAccountsRoot(), true);
     this.requireCurrent(account);
     const hit = this.cached(account);
     if (hit && !o.refresh && this.now() - hit.at < this.modelTtlMs) return hit.list;
