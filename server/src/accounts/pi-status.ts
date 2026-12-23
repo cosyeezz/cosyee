@@ -158,17 +158,15 @@ export function normalizeBaseUrl(raw: string): string | null {
   }
 }
 
-/** 用户输入的模型 id 列表（逗号 / 空白 / 换行分隔）→ 去重后的 id；最多 50 个 */
+/** 用户输入的模型 id 列表（逗号 / 空白 / 换行分隔）→ 去重后的 id */
 export function parseModelIds(raw: string | readonly string[] | null | undefined): string[] {
   const parts = Array.isArray(raw) ? raw : String(raw ?? '').split(/[\s,，]+/);
-  const out: string[] = [];
+  const ids = new Set<string>();
   for (const p of parts) {
-    const id = String(p).trim();
-    if (!id || id.length > 200 || out.includes(id)) continue;
-    out.push(id);
-    if (out.length >= 50) break;
+    const id = cleanModelId(p);
+    if (id) ids.add(id);
   }
-  return out;
+  return [...ids];
 }
 
 /** OpenAI 兼容 GET /models 的响应 → 模型 id；格式不对返回空数组 */
@@ -264,7 +262,6 @@ export const PI_CAPABILITIES_FILE = 'pi-capabilities.json';
 export const PI_MODELS_BACKUP_FILE = 'models.json.bak';
 export const PI_CAPABILITIES_TTL_MS = 15 * 60_000;
 export const PI_CAPABILITIES_FAILURE_TTL_MS = 60_000;
-const CAPABILITY_MAX_MODELS = 50;
 const CAPABILITY_MAX_LEVELS = 64;
 const CAPABILITY_LEVEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CAPABILITY_DESC_MAX = 300;
@@ -378,7 +375,6 @@ export function parsePiModelCatalog(body: unknown): PiCatalogModel[] {
     const out: PiCatalogModel[] = [];
     const seen = new Set<string>();
     for (const item of body.models) {
-      if (out.length >= CAPABILITY_MAX_MODELS) break;
       if (!isRecord(item)) continue;
       const id = cleanModelId(item.slug);
       if (!id || seen.has(id)) continue;
@@ -410,16 +406,12 @@ export function parsePiModelsListResponse(body: unknown): string[] {
           ? body.models
           : []
       : [];
-  const out: string[] = [];
+  const ids = new Set<string>();
   for (const item of list) {
-    if (out.length >= CAPABILITY_MAX_MODELS) break;
-    let raw: unknown = item;
-    if (isRecord(item)) raw = item.id ?? item.slug;
-    const id = cleanModelId(raw);
-    if (!id || out.includes(id)) continue;
-    out.push(id);
+    const id = cleanModelId(isRecord(item) ? item.id ?? item.slug : item);
+    if (id) ids.add(id);
   }
-  return out;
+  return [...ids];
 }
 
 /** 归一测试注入的 fetchModels 返回值：string[]（旧）、原始 models 数组、或已解析的 PiCatalogModel[] */
@@ -438,7 +430,6 @@ export function normalizePiFetchResult(raw: unknown): PiCatalogModel[] {
     const out: PiCatalogModel[] = [];
     const seen = new Set<string>();
     for (const item of raw) {
-      if (out.length >= CAPABILITY_MAX_MODELS) break;
       if (!isRecord(item)) continue;
       const id = cleanModelId(item.id);
       if (!id || seen.has(id)) continue;
@@ -599,13 +590,13 @@ function readCustomAccountView(dir: string): CustomAccountView | null {
   const baseUrl = normalizeBaseUrl(typeof provider.baseUrl === 'string' ? provider.baseUrl : '');
   if (!baseUrl) return null;
   const models = Array.isArray(provider.models) ? provider.models : [];
-  const modelIds: string[] = [];
+  const modelIds = new Set<string>();
   for (const m of models) {
     if (!isRecord(m)) continue;
     const id = cleanModelId(m.id);
-    if (id && !modelIds.includes(id)) modelIds.push(id);
+    if (id) modelIds.add(id);
   }
-  return { provider, baseUrl, models, modelIds };
+  return { provider, baseUrl, models, modelIds: [...modelIds] };
 }
 
 /** 读自定义提供方 models 数组的原始条目副本（保留 Pi 字段）；非自定义账号返回空 */
@@ -625,7 +616,7 @@ interface CapabilitiesSnapshot {
 function readCapabilitiesSnapshot(dir: string): CapabilitiesSnapshot | null {
   const raw = readObject(path.join(dir, PI_CAPABILITIES_FILE));
   if (!raw) return null;
-  const models: Record<string, PiCapabilities> = {};
+  const models: Record<string, PiCapabilities> = Object.create(null);
   if (isRecord(raw.models)) {
     for (const [rawId, rawCap] of Object.entries(raw.models)) {
       const id = cleanModelId(rawId);
@@ -715,16 +706,14 @@ export function readPiCapabilities(dir: string): Record<string, PiCapabilities> 
     const view = readCustomAccountView(dir);
     if (!view) return {};
     const snapshot = readCapabilitiesSnapshot(dir);
-    const out: Record<string, PiCapabilities> = {};
+    const out: Record<string, PiCapabilities> = Object.create(null);
     const nativeLevels = view.modelIds.length ? piNativeThinkingLevels() : [];
-    for (const id of view.modelIds) {
+    for (const entry of view.models) {
+      if (!isRecord(entry)) continue;
+      const id = cleanModelId(entry.id);
+      if (!id || id in out) continue;
       const saved = snapshot?.models[id];
-      if (saved) {
-        out[id] = cloneCapability(saved);
-        continue;
-      }
-      const entry = view.models.find((m) => isRecord(m) && cleanModelId(m.id) === id);
-      out[id] = deriveCapabilitiesFromModel(isRecord(entry) ? entry : {}, nativeLevels);
+      out[id] = saved ? cloneCapability(saved) : deriveCapabilitiesFromModel(entry, nativeLevels);
     }
     return out;
   } catch {
@@ -751,7 +740,7 @@ export function mergePiCustomModels(o: {
     catalogById.set(m.id, m);
   }
   const models: Record<string, unknown>[] = [];
-  const capabilities: Record<string, PiCapabilities> = {};
+  const capabilities: Record<string, PiCapabilities> = Object.create(null);
   const seen = new Set<string>();
   const nativeLevels = piNativeThinkingLevels();
   for (const rawId of o.ids) {
@@ -774,7 +763,7 @@ export function mergePiCustomModels(o: {
       entry = applyCapabilitiesToModel(entry, cap, nativeLevels);
       capabilities[id] = cap;
     } else {
-      const oldCap = o.oldCapabilities?.[id];
+      const oldCap = o.oldCapabilities && Object.hasOwn(o.oldCapabilities, id) ? o.oldCapabilities[id] : undefined;
       capabilities[id] = oldCap ? cloneCapability(oldCap) : deriveCapabilitiesFromModel(entry, nativeLevels);
     }
     models.push(entry);
@@ -987,7 +976,12 @@ function capabilitiesFresh(dir: string, acc: { baseUrl: string; view: CustomAcco
   return true;
 }
 
-const ensureInflight = new Map<string, Promise<void>>();
+export class PiModelManagementError extends Error {
+  override name = 'PiModelManagementError';
+}
+
+// 同目录只允许最新的写操作提交；显式保存优先于后台刷新。任务完成即移除。
+const pendingWrites = new Map<string, { token: symbol; kind: 'save' | 'sync' | 'capabilities'; key: string; task?: Promise<void> }>();
 const ensureFailures = new Map<string, number>();
 
 type CustomAuth = NonNullable<ReturnType<typeof customAccountAuth>>;
@@ -997,64 +991,144 @@ function currentCustomView(dir: string, acc: CustomAuth): CustomAccountView | nu
   return fresh && fresh.baseUrl === acc.baseUrl && fresh.apiKey === acc.apiKey ? fresh.view : null;
 }
 
+function accountKey(dir: string, acc: CustomAuth): string {
+  const { identity } = piIdentity(PI_CUSTOM_PROVIDER, { type: 'api_key', key: acc.apiKey });
+  return sha(`${pathKey(dir)}\0${acc.baseUrl}\0${identity}`);
+}
+
+function requireCurrent(dir: string, acc: CustomAuth, token?: symbol): CustomAccountView {
+  const view = currentCustomView(dir, acc);
+  if (!view || (token && pendingWrites.get(pathKey(dir))?.token !== token)) {
+    throw new PiModelManagementError('账号或模型配置已变化，请重试');
+  }
+  return view;
+}
+
+function managementError(error: unknown, fallback: string): PiModelManagementError {
+  if (error instanceof PiModelManagementError) return error;
+  if (error instanceof PiModelsFetchError) {
+    if (error.kind === 'auth') return new PiModelManagementError('自定义接口认证失败，请检查凭据');
+    if (error.kind === 'too_large') return new PiModelManagementError('自定义接口模型列表过大');
+    return new PiModelManagementError('获取自定义接口模型信息失败，请检查接口后重试');
+  }
+  return new PiModelManagementError(fallback);
+}
+
+async function upstreamIds(acc: CustomAuth): Promise<string[]> {
+  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey);
+  if (!ids.length) throw new PiModelManagementError('自定义接口未返回有效模型');
+  return ids;
+}
+
+function customRange(dir: string, acc: CustomAuth): PiCustomRange {
+  const snapshot = readCapabilitiesSnapshot(dir);
+  return snapshot?.range === 'auto' && (!snapshot.baseUrl || snapshot.baseUrl === acc.baseUrl) ? 'auto' : 'specified';
+}
+
+export async function managePiCustomModels(
+  dir: string,
+  request: { action: 'read' | 'preview' | 'save'; range?: PiCustomRange; models?: string[] },
+): Promise<{ range: PiCustomRange; models: string[] }> {
+  try {
+    const resolved = path.resolve(dir);
+    const acc = customAccountAuth(resolved);
+    if (!acc) throw new PiModelManagementError('仅支持已配置凭据和模型的自定义接口');
+    if (request.action === 'read') return { range: customRange(resolved, acc), models: acc.view.modelIds };
+    if (request.action === 'preview') {
+      const models = await upstreamIds(acc);
+      requireCurrent(resolved, acc);
+      return { range: 'auto', models };
+    }
+    const range = request.range;
+    if (request.action !== 'save' || (range !== 'auto' && range !== 'specified')) {
+      throw new PiModelManagementError('请选择有效的模型范围');
+    }
+    const specified = range === 'specified' && Array.isArray(request.models) ? parseModelIds(request.models) : [];
+    if (range === 'specified' && !specified.length) throw new PiModelManagementError('请至少指定一个有效模型');
+    if (range === 'specified' && request.models?.some(id => !cleanModelId(id))) {
+      throw new PiModelManagementError('模型 ID 不能包含控制字符或超过 200 个字符');
+    }
+    const slot = pathKey(resolved);
+    const token = Symbol();
+    const key = accountKey(resolved, acc);
+    pendingWrites.set(slot, { token, key, kind: 'save' });
+    try {
+      const models = range === 'auto' ? await upstreamIds(acc) : specified;
+      requireCurrent(resolved, acc, token);
+      preparePiCustomModels({ dir: resolved, sourceDir: resolved, baseUrl: acc.baseUrl, ids: models, range });
+      ensureFailures.delete(key);
+      return { range, models };
+    } finally {
+      if (pendingWrites.get(slot)?.token === token) pendingWrites.delete(slot);
+    }
+  } catch (error) {
+    throw managementError(error, '自定义接口模型配置操作失败，请重试');
+  }
+}
+
 function noteEnsureFailure(key: string): void {
   if (ensureFailures.size >= 500) ensureFailures.clear();
   ensureFailures.set(key, Date.now());
 }
 
-/**
- * 旧自定义账号首次使用 / 强制刷新能力：读现有账号目录里的 models.json 与 auth.json，拉同源
- * /models?client_version=1，按 id 只更新模型的 reasoning / thinkingLevelMap 与能力快照。
- * - 非自定义账号、无凭据/模型、上游为空/格式旧、网络或写盘失败：保留旧数据，不抛错；
- * - 同目录、同地址、同凭据并发合并；成功结果按 TTL 跳过（refresh=true 绕过 TTL）；
- * - 写盘前重读 models.json，只改能力字段，双文件原子替换并带备份回滚。
- */
+/** 能力补全失败静默回退；强刷绕过 TTL，只有自动范围同步普通列表失败才抛安全错误。 */
 export async function ensurePiCustomCapabilities(dir: string, refresh = false): Promise<void> {
+  let sync = false;
   try {
     const resolved = path.resolve(dir);
     const acc = customAccountAuth(resolved);
     if (!acc) return;
-    // 外部工具可能在同址替换凭据。在途和失败缓存只用身份摘要，不保存明文 Key。
-    const { identity } = piIdentity(PI_CUSTOM_PROVIDER, { type: 'api_key', key: acc.apiKey });
-    const key = sha(`${pathKey(resolved)}\0${acc.baseUrl}\0${identity}`);
+    const key = accountKey(resolved, acc);
     if (!refresh) {
       const now = Date.now();
       const failed = ensureFailures.get(key);
       if (failed !== undefined && now >= failed && now - failed < PI_CAPABILITIES_FAILURE_TTL_MS) return;
       if (capabilitiesFresh(resolved, acc, now)) return;
     }
-    const running = ensureInflight.get(key);
-    if (running) return running;
-    const task = (async () => {
-      try {
-        await runEnsurePiCustomCapabilities(resolved, acc, key);
-      } catch {
-        if (currentCustomView(resolved, acc)) noteEnsureFailure(key);
-      }
-    })().finally(() => {
-      if (ensureInflight.get(key) === task) ensureInflight.delete(key);
+    const slot = pathKey(resolved);
+    sync = refresh && customRange(resolved, acc) === 'auto';
+    const running = pendingWrites.get(slot);
+    if (running?.key === key) {
+      if (running.kind === 'save') throw new PiModelManagementError('正在保存模型配置，请稍后重试');
+      if (!sync || running.kind === 'sync') return await running.task;
+    }
+    const token = Symbol();
+    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync).then(() => {
+      ensureFailures.delete(key);
+    }).catch((error) => {
+      if (pendingWrites.get(slot)?.token === token && currentCustomView(resolved, acc)) noteEnsureFailure(key);
+      throw error;
+    }).finally(() => {
+      if (pendingWrites.get(slot)?.token === token) pendingWrites.delete(slot);
     });
-    ensureInflight.set(key, task);
-    return task;
-  } catch { /* ignore */ }
+    pendingWrites.set(slot, { token, key, kind: sync ? 'sync' : 'capabilities', task });
+    await task;
+  } catch (error) {
+    if (sync) throw managementError(error, '刷新自定义接口模型失败，请重试');
+  }
 }
 
-async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, key: string): Promise<void> {
-  const catalog = await fetchPiModelsCatalog(acc.baseUrl, acc.apiKey);
-  // 拉取后先复核地址和凭据；失效响应既不写盘，也不更新失败时间。
-  const freshView = currentCustomView(dir, acc);
-  if (!freshView) return;
-  const declared = catalog.filter((m) => m.declared !== false);
-  if (!declared.length) {
-    // 普通兼容接口没有能力目录（或返回旧格式）：短期缓存失败，避免每次调用都重试等待
-    noteEnsureFailure(key);
+async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean): Promise<void> {
+  const [catalog, ids] = await Promise.all([
+    fetchPiModelsCatalog(acc.baseUrl, acc.apiKey).catch(() => []),
+    sync ? upstreamIds(acc) : undefined,
+  ]);
+  const freshView = requireCurrent(dir, acc, token);
+  if (ids) {
+    if (customRange(dir, acc) !== 'auto') throw new PiModelManagementError('模型范围已变化，请重试');
+    // 普通兼容接口可能只提供 data[].id；自动范围仍以普通列表为准，不用能力目录裁剪。
+    const available = new Set(ids);
+    const matched = catalog.some(m => m.declared !== false && available.has(m.id));
+    preparePiCustomModels({ dir, sourceDir: dir, baseUrl: acc.baseUrl, ids, catalog, range: 'auto', checkedAt: matched ? Date.now() : undefined });
     return;
   }
+  const declared = catalog.filter((m) => m.declared !== false);
+  if (!declared.length) throw new PiModelManagementError('自定义接口未返回模型能力');
   const catalogById = new Map<string, PiCatalogModel>();
   for (const m of declared) if (!catalogById.has(m.id)) catalogById.set(m.id, m);
 
   const snapshot = readCapabilitiesSnapshot(dir);
-  const oldCaps = snapshot?.models ?? {};
+  const oldCaps = snapshot?.models;
   const nativeLevels = piNativeThinkingLevels();
   let matched = 0;
   const nextModels = freshView.models.map((raw) => {
@@ -1066,12 +1140,9 @@ async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, key: 
     matched++;
     return applyCapabilitiesToModel(raw, capabilityFromCatalog(cat), nativeLevels);
   });
-  if (!matched) {
-    noteEnsureFailure(key);
-    return;
-  }
+  if (!matched) throw new PiModelManagementError('自定义接口未返回所选模型的能力');
 
-  const nextCaps: Record<string, PiCapabilities> = {};
+  const nextCaps: Record<string, PiCapabilities> = Object.create(null);
   const seen = new Set<string>();
   for (const raw of freshView.models) {
     if (!isRecord(raw)) continue;
@@ -1080,12 +1151,12 @@ async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, key: 
     seen.add(id);
     const cat = catalogById.get(id);
     if (cat) nextCaps[id] = capabilityFromCatalog(cat);
-    else if (oldCaps[id]) nextCaps[id] = cloneCapability(oldCaps[id]);
+    else if (oldCaps?.[id]) nextCaps[id] = cloneCapability(oldCaps[id]);
     else nextCaps[id] = deriveCapabilitiesFromModel(raw, nativeLevels);
   }
 
   const root = readObject(modelsFile(dir));
-  if (!root) return;
+  if (!root) throw new PiModelManagementError('读取模型配置失败');
   if (!snapshot) backupLegacyModelsIfNeeded(dir);
   const providers = isRecord(root.providers) ? { ...root.providers } : {};
   const nextRoot = {
@@ -1108,7 +1179,6 @@ async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, key: 
     },
   });
   writeJsonFilesAtomic(writes);
-  ensureFailures.delete(key);
 }
 
 export function hostOf(url: string): string | null {

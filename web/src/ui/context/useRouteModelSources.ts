@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExterna
 import { PI_CUSTOM_PROVIDER, type AccountRow, type DelegateBackendId } from '@cosyee/shared';
 import { useSubagents } from '../../app/useSubagents';
 import { accountStore } from '../../core/accounts';
+import { usePiModelVersions } from '../../core/piModelVersions';
 import { api } from '../../core/api';
 import type { ClaudeAccountModels, DelegateModelsEntry } from './routeControls';
 
@@ -9,9 +10,9 @@ const noopFlash = () => {};
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 只比较模型来源，不把账号备注、额度、默认标记或最近检查时间算进缓存键。 */
-export function routeModelSourceKey(row: AccountRow) {
+export function routeModelSourceKey(row: AccountRow, versions?: ReadonlyMap<string, number>) {
   if (row.disabled || row.login.status !== 'loggedIn') return undefined;
-  const source = row.family === 'pi' ? [row.provider, row.provider === PI_CUSTOM_PROVIDER ? row.providerName : null, row.authType]
+  const source = row.family === 'pi' ? [row.provider, row.provider === PI_CUSTOM_PROVIDER ? row.providerName : null, row.authType, versions?.get(row.id)]
     : row.family === 'dsh' ? [row.origin, row.authMode]
     : row.family === 'codex' ? row.authMode
     : row.family === 'codebuddy' ? row.source
@@ -24,21 +25,22 @@ export function useRouteModelSources() {
   // 独立窗口可能没有主界面快照；只观察已有缓存，不调用 ensure，也不建立连接。
   const snapshot = useSyncExternalStore(accountStore.subscribe, accountStore.getSnapshot);
   const hadSnapshot = useRef(false);
+  const versions = usePiModelVersions();
   const sources = useMemo(() => {
     const keys = new Map<string, string>();
     if (snapshot) {
       for (const row of snapshot.rows) {
-        const source = routeModelSourceKey(row);
+        const source = routeModelSourceKey(row, versions);
         if (source === undefined) continue;
         keys.set(`${row.family}:${row.id}`, source);
         if (row.family === 'claude' && row.kiro) keys.set(`kirocli:${row.id}`, source);
       }
     } else if (!hadSnapshot.current) {
       // 主窗口已清空快照时不能再借用上一身份的委派选项。
-      for (const a of subagents?.accounts ?? []) keys.set(`${a.backend}:${a.id}`, a.group);
+      for (const a of subagents?.accounts ?? []) keys.set(`${a.backend}:${a.id}`, a.backend === 'pi' ? JSON.stringify([a.group, versions.get(a.id)]) : a.group);
     }
     return keys;
-  }, [snapshot, subagents?.accounts]);
+  }, [snapshot, subagents?.accounts, versions]);
   const requests = useRef(new Map<string, { source: string; refresh: boolean; loading: boolean; loaded: boolean }>());
   const live = useRef<typeof sources>();
   const [claudeModels, setClaudeModels] = useState<Record<string, ClaudeAccountModels>>({});

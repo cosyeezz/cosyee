@@ -40,6 +40,8 @@ import {
   authFile,
   fetchPiModelsCatalog,
   fetchPiModelsList,
+  managePiCustomModels,
+  PiModelManagementError,
   normalizeBaseUrl,
   normalizePiFetchResult,
   parseModelIds,
@@ -669,6 +671,23 @@ export class PiAccounts implements PiAccountSource {
     return dir;
   }
 
+  async manageModels(id: string, request: Parameters<typeof managePiCustomModels>[1]) {
+    const account = this.accountFor(id);
+    if (!account) throw new HttpError(409, 'Pi 账号不可用，请检查登录和启用状态');
+    if (account.provider !== PI_CUSTOM_PROVIDER) throw new HttpError(400, '只能管理自定义接口账号的模型');
+    const release = this.track(id, account.generation, 'models');
+    try {
+      const result = await managePiCustomModels(account.dir, request);
+      if (request.action === 'save') this.deps.resetAccount?.(id);
+      return result;
+    } catch (error) {
+      if (error instanceof PiModelManagementError) throw new HttpError(400, error.message);
+      throw new HttpError(500, '操作 Pi 模型列表失败，请重试');
+    } finally {
+      release();
+    }
+  }
+
   private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
     const key = { family: 'pi' as const, id };
@@ -689,7 +708,7 @@ export class PiAccounts implements PiAccountSource {
    * 添加账号 / 重新登录（传 accountId）：
    * - oauth {provider}：提供方必须支持订阅登录；
    * - apiKey {provider, apiKey}；
-   * - custom {baseUrl, apiKey, models?}：models 不填就 GET {baseUrl}/models。
+   * - custom {baseUrl, apiKey, models?}：models 留空时新账号自动读取，重登沿用原范围模式。
    * 重新登录时提供方沿用原账号的（自定义接口账号只能用 custom 重新填）。
    */
   startLogin(opts: { method?: unknown; provider?: unknown; label?: unknown; accountId?: unknown; apiKey?: unknown; baseUrl?: unknown; models?: unknown }): AccountLogin {

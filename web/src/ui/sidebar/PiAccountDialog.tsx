@@ -331,10 +331,9 @@ export function PiAccountDialog({ relogin, resume, onClose, onDone, onSwitch, ta
                   />
                 </Field>
                 {keyField}
-                <Field label="模型（可选，逗号分隔；留空自动读取 /models）">
+                <Field label={reloginId ? '模型（逗号分隔；留空沿用原模型范围）' : '模型（可选，逗号分隔；留空自动读取 /models）'}>
                   <TextField
                     value={models}
-                    maxLength={4000}
                     placeholder="例如：deepseek-chat, qwen3-coder"
                     autoComplete="off"
                     spellCheck={false}

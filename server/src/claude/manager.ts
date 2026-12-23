@@ -120,6 +120,7 @@ import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex
 import { resolveCodexInfo } from '../delegate/codex.js';
 import { createCodexEngine, codexCaps } from '../engine/codex/index.js';
 import { createPiEngine, piCapabilities } from '../engine/pi/index.js';
+import { PiModelManagementError } from '../accounts/pi-status.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { resolvePiInfo } from '../delegate/pi.js';
 import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
@@ -4976,7 +4977,10 @@ export class Manager {
         this.modelRequests.set(key, seq);
         let models: EngineModelInfo[] | undefined;
         try { models = await this.piModels?.(pi.id, refresh); }
-        catch { /* 刷新失败保留同账号旧目录；成功的空目录则覆盖旧值。 */ }
+        catch (error) {
+          // 自动同步失败不能把旧目录当作本次刷新成功；保留缓存供普通读取回退。
+          if (refresh && error instanceof PiModelManagementError) throw new HttpError(502, error.message);
+        }
         if (this.engineAccount?.('pi', account)?.id !== pi.id) return [];
         if (models && this.modelRequests.get(key) === seq) this.modelLists.set(key, normalizePiModels(models));
         return this.modelLists.get(key) ?? [];

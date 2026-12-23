@@ -9,6 +9,7 @@ import { accountStore, useAccountSnapshot } from '../core/accounts';
 import { accountAvail, recommendAccount } from '../ui/header/accountAvail';
 import { rowAccountText } from '../ui/sidebar/SessionRowMenu';
 import { openSelect, pickSelect } from '../ui/kit/selectTestUtils';
+import { notifyPiModelsSaved } from '../core/piModelVersions';
 import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData } from './useEngineData';
 import { useSessionAccount, type UseSessionAccountArgs } from './useSessionAccount';
 
@@ -331,6 +332,15 @@ it('从 Claude 会话打开 Pi 换号框，按目标账号加载模型，空表�
   expect(dlg.textContent).toContain('该账号暂无可用模型');
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/accounts/snapshot', '/api/engines?account=p1&engine=pi']);
   expect(loadModels).not.toHaveBeenCalled();
+  act(() => notifyPiModelsSaved('p2'));
+  openModelMenu('p1');
+  await flush();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  act(() => notifyPiModelsSaved('p1'));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  openModelMenu('p1');
+  await flush();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/accounts/snapshot', '/api/engines?account=p1&engine=pi', '/api/engines?account=p1&engine=pi']);
 });
 
 describe('额度卡压缩模型', () => {
