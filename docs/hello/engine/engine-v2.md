@@ -20,6 +20,7 @@ paths:
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
   - server/src/engine/resources/
+  - server/src/engine/defaultInventory.ts
   - server/src/engine/runtime/
   - server/src/engine/conformance/
   - server/src/engine/consumers/bridge.ts
@@ -97,6 +98,7 @@ paths:
 
 - bindLocalDelegates 按账号代次更新 Codex 与 Pi，注销后旧句柄失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。DelegateJobs.list 仅在本代任务已停止时返回 stopEvidence，completed 表示停止信号未能阻止完成。未收到证据不能推定中断。原委派列表按 toolUseId 显示停止证据，任务只有宿主停止状态时显示宿主已停止等待。server.ts 在账号就绪后调用 bindLocalDelegates。通用后端按旧 Codex 首包 120 秒、无输出 10 分钟和 Pi 无活动 15 分钟计时；工具停滞放宽到 30 分钟，待答、审批和压缩期间暂停。
 
+- 无会话默认清单 `defaultInventory.ts` 只消费宿主已授权的工作空间、静态定义、有效限制和明确配置的默认账号，不使用活跃会话。工具按静态策略过滤，模型可见性未知；技能在扫描前限定为已授权项目与显式可信插件，不用会读取用户全局目录去重的 `scanSkills`，缺插件仍列项目项；Claude 项目 MCP 仍需对应账号批准。不得用此入口兜底失效会话。
 - 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。旧 resources/index.ts 独立保留原资源行为。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。
 
 - 能力目录先授权再发现，点名只认可信本机用户当轮输入。关键词生成与决策分别授权，关键词运行器缺账号类型、代次或当前性证明时禁止发送元数据。本批仅提供底层服务，旧入口尚未切换。外部技能由能力服务从用户和项目的 .agents/skills 读取，原生目录仅供主动扫描与同步。

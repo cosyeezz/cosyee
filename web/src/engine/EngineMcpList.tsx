@@ -21,11 +21,11 @@ export function EngineMcpList({ type, scope, refreshKey }: {
     engineApi.mcp(type, { machine, accountId, sessionId, cwd }, signal), [type, machine, accountId, sessionId, cwd, refreshKey]);
   const { data, error, closed, missing, reload } = useEngineQuery(load);
   if (missing) return null;
-  if (closed) return <NotRunning message="会话未启动或已结束，暂无 MCP 状态" refresh={reload} />;
+  if (sessionId && closed) return <NotRunning message="会话未启动或已结束，暂无 MCP 状态" refresh={reload} />;
   if (error) return <LoadFailure label="MCP 服务器" message={error} retry={reload} />;
   // 应用自带的服务器不在这里列，与原 MCP 小节一致
   const servers = data?.filter((server) => server.source !== 'cosyee');
-  if (!servers?.length) return null;
+  if (!servers?.length) return !sessionId && data ? <Text variant="caption" tone="muted">暂无 MCP 服务器</Text> : null;
   return (
     <Stack gap="2" aria-label="MCP 服务器" role="group" className="engine-wrap">
       <Text variant="caption" tone="muted">MCP 服务器</Text>

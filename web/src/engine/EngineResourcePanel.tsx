@@ -18,6 +18,8 @@ interface Props {
   sessionPolicy?: ResourcePolicy;
   onSessionPolicyChange?: (policy: ResourcePolicy) => void;
   readOnly?: boolean;
+  /** 只列举资源，不读取或写入引擎策略。与编辑类工具被禁用无关。 */
+  listOnly?: boolean;
 }
 
 export function EngineResourcePanel(props: Props) {
@@ -25,7 +27,7 @@ export function EngineResourcePanel(props: Props) {
   return <Resources key={JSON.stringify([machine, props.type, accountId, sessionId, cwd])} {...props} />;
 }
 
-function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyChange, readOnly }: Props) {
+function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyChange, readOnly, listOnly }: Props) {
   const { machine, accountId, sessionId, cwd } = scope;
   const showTools = canUse(capabilities, 'tools');
   const showSkills = canUse(capabilities, 'skills');
@@ -39,7 +41,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
   const skills = useEngineQuery(showSkills ? loadSkills : null);
   const needsDefaults = sessionId
     ? showTools && sessionPolicy !== undefined && !sessionPolicy.tools
-    : showTools || showSkills;
+    : !listOnly && (showTools || showSkills);
   const defaults = useEngineQuery(needsDefaults ? loadPolicy : null);
   const [saved, setSaved] = useState<ResourcePolicy>();
   const policy = saved ?? (sessionId ? sessionPolicy : defaults.data);
@@ -47,6 +49,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
   const { save, pending, feedback } = useEngineSave();
 
   function write(field: 'tools' | 'skills', patch: ResourcePolicy) {
+    if (listOnly) return;
     void save(async (signal) => {
       const next = { ...policy, ...patch };
       if (patch.skills) next.skills = { ...policy?.skills, ...patch.skills };
@@ -95,7 +98,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
           {sessionId && !policy && <Text variant="caption">未取得会话的工具策略，暂时只能查看。</Text>}
           <ToolPanel
             tools={tools.data} policy={toolPolicy}
-            disabled={pending || !policy || defaults.loading || !!defaults.error || tools.loading}
+            disabled={listOnly || pending || !policy || defaults.loading || !!defaults.error || tools.loading}
             onChange={(tools) => write('tools', { tools })}
           />
         </>
@@ -103,7 +106,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
       {skills.error && !closed.includes(skills) && <LoadFailure label="Skill " message={skills.error} retry={skills.reload} />}
       {skills.data && (
         <SkillPanel
-          skills={skills.data} disabled={pending || (!sessionId && !policy) || skills.loading}
+          skills={skills.data} disabled={listOnly || pending || (!sessionId && !policy) || skills.loading}
           onChange={(id, mode) => write('skills', { skills: { [id]: mode } })}
         />
       )}
