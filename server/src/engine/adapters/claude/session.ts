@@ -29,7 +29,7 @@ export class ClaudeSession implements DriverSession {
   private current: Policy;
   private boot!: Policy['defs'];
   private initTools?: string[];
-  private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean; pendingError?: EngineTurnEnd['error'] };
+  private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
   private lastContext: EngineContextUsage | null = null;
   /** 主代理正在流式输出的那次请求 */
   private streamed?: EngineUsage;
@@ -618,7 +618,6 @@ export class ClaudeSession implements DriverSession {
     }
     if (msg.type === 'result' && (!this.turn || msg.parent_tool_use_id)) return;
     if (this.waiting && !this.turn?.interrupted && !msg.parent_tool_use_id && ['stream_event', 'assistant'].includes(msg.type)) {
-      if (this.waiting.outcome === 'error' && this.turn) this.turn.pendingError = this.waiting.error;
       clearTimeout(this.timer);
       this.waiting = undefined;
     }
@@ -743,25 +742,19 @@ export class ClaudeSession implements DriverSession {
     const failed = msg.is_error || String(msg.subtype).startsWith('error');
     const reason = typeof msg.stop_reason === 'string' ? msg.stop_reason : undefined;
     const end: EngineTurnEnd = { outcome: 'ok', rawReason: reason, text: turn.text, compacted: turn.compacted };
-    if (turn.interrupted || reason === 'aborted') {
-      end.outcome = 'interrupted';
-      turn.pendingError = undefined;
-    } else if (failed) {
+    if (turn.interrupted || reason === 'aborted') end.outcome = 'interrupted';
+    else if (failed) {
       end.outcome = 'error';
       end.error = failure(msg, turn.limit);
-    } else {
-      turn.pendingError = undefined;
-      if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
-    }
+    } else if (typeof msg.result === 'string' && !this.compacting) end.text = msg.result || turn.text;
     const window = msg.modelUsage?.[this.spec.model ?? '']?.contextWindow;
     if (window && this.lastContext) {
       this.lastContext = contextFrom({ totalTokens: this.lastContext.usedTokens, maxTokens: window }, this.lastContext.estimated);
       this.emit({ kind: 'context', data: this.lastContext });
     }
     // 等待型后台任务可能在 result 后继续输出，常驻任务允许后续自行开轮。
-    // 有等待型后台任务时错误结果也先暂存，续轮成功则丢弃，超时或无续轮再按错误结束。
     const awaited = [...this.tasks.values()].some(t => t.awaited);
-    if (!this.compacting && ((end.outcome === 'ok' && (awaited || this.steering.size)) || (end.outcome === 'error' && awaited))) {
+    if (end.outcome === 'ok' && !this.compacting && (awaited || this.steering.size)) {
       // CLI 可以先给出上一段的 result 再回显刚入队的插话。
       this.waiting = end;
       this.timeout(() => this.finish(end), awaited ? 15 * 60_000 : 20_000);
@@ -947,10 +940,9 @@ export class ClaudeSession implements DriverSession {
       this.tasks.clear();
       this.emit({ kind: 'background', data: { tasks: [] } });
     }
-    const pendingError = this.waiting?.outcome === 'error' ? this.waiting.error : this.turn?.pendingError;
     if (this.turn) this.finish(closed || this.turn.interrupted
       ? { outcome: 'interrupted', text: this.turn.text }
-      : { outcome: 'error', text: this.turn.text, error: pendingError ?? this.terminal.error });
+      : { outcome: 'error', text: this.turn.text, error: this.terminal.error });
     return this.terminal;
   }
 
