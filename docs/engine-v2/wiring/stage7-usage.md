@@ -1,6 +1,12 @@
 # 第七阶段 A3 新用量账本：接线说明
 
-入口是 `server/src/usageService/host.ts` 的 `openOfficialUsageHost`。不接线时没有行为变化，原来的镜像方式 `openUsageHost` 照旧，等删旧引擎时一并删除。行号是 engine-next `6656feb6` 上的。
+生产入口是 `server/src/usageBooks.ts` 的 `openUsageBooks`，内部通过 `openOfficialUsageHost` 打开新账本。原来的镜像方式 `openUsageHost` 仅供旧测试使用。下表行号来自接线前的 engine-next `6656feb6`。
+
+## 切换与恢复
+
+- 新用量关闭时只用旧账本。开启且已有旧文件时双写、读旧；没有旧文件时直接正式。`GET /api/usage-v2/status` 的 `official` 表示当前读取口径，`adoption` 给出切换进度、核对报告和错误。
+- 仅界面会话显式 `POST /api/usage-v2/adopt`（JSON `{}`）启动迁入，202 只表示已受理。先迁入，再暂扣旧写入、刷新旧账、补迁、核对；提交和逐笔投影不同步，缺笔时最多再核对四次。请求或额度快照仍有遗漏则不切换，暂扣项补回旧账。非零 `missing` 不允许跳过核对。成功写入 `usage-v2/official.json` 后只读写新账本，保留旧文件。
+- 正式后新库打不开，暂记旧账，四个读取接口返回 503；恢复启动后补录旧文件中的新增量。核对期间进程崩溃，暂扣的旧写入可能缺失，新账仍走待投递表。
 
 ## 打开
 
@@ -22,15 +28,15 @@ const usage = await openOfficialUsageHost({
 | `status()` | 待投递、丢失、入账异常、迁移进度 |
 | `request`、`stop` | 与镜像方式相同。`stop` 可重复调用，没送完的留在待投递表，下次启动接着送 |
 
-## 需要主开发接线
+## 接线与验收
 
 | 位置 | 改法 | 怎么验 |
 |---|---|---|
 | `server.ts` 2372-2410 | 改开 `openOfficialUsageHost`。对账期 `setLedgerSink` 传一个同时转给 `ledger.sink` 和 `usage.sink` 的对象，去掉 `onCommitted` 和 `backfill`；切换后只传 `usage.sink`，不再建 `createLedger` | 对账期跑一段后 `reconcile` 的 `missing`、`different` 为空，或能逐项解释 |
-| `server.ts` 2413、`claude/manager.ts` 374、905、1303、3663-3700 | `ledgerWindows` 改为 `f => usage.reader.list(f)`，返回 Promise；`estimateCompactCard` 及其调用处加 `await`，抛错时按没有数据处理（`usdPer100` 为 `null`）。等待后要重新确认会话还需要弹卡 | 订阅账号的压缩卡仍显示占额度的百分比；账本不可用时卡片照常弹出 |
-| `server.ts` 2766、`http.ts` 219-221 | `usageV2` 的类型换成 `OfficialUsageHost`；`ledger` 换成 `usage.reader`，类型用 `Awaited` 后的返回值 | 类型检查 |
+| `server.ts` 2413、`claude/manager.ts` 374、905、1303、3663-3700 | 先弹卡扣住消息，再异步查询窗口。只有同一张卡仍待答才补百分比；失败保留美元估算 | 订阅账号的压缩卡仍显示占额度的百分比；账本不可用时卡片照常弹出 |
+| `server.ts` 2766、`http.ts` 219-221 | `usageV2` 和 `ledger` 分别使用 `UsageBooks` 的 `api` 和 `reader` | 类型检查 |
 | `http.ts` 3854、4208、4229、4239 | 四处加 `await`；`reader` 抛错时回 503，不要回空列表 | 关闭账本后四个接口都是 503 |
-| `server.ts` 3092、3106、3227 | 停服先停主会话、委派和注册中心，最后才 `setLedgerSink(null)` 和 `usage.stop()`。现在 3092 在停会话之前就断开入口，停机途中的最后几笔会丢 | 停服时正在跑的请求，重启后能在账里查到 |
+| `server.ts` 3092、3106、3227 | 停服先停主会话、委派和注册中心，最后才 `setLedgerSink(null)` 和 `usage.stop()`，避免在途请求漏记 | 停服时正在跑的请求，重启后能在账里查到 |
 | `engine/host/assemble.ts` 85、`localTypes.ts` | `LocalDualOptions` 加可选的 `onEvent`，传给 `RuntimeRegistry`。`registry` 用回调延后读取：`usage.engine({ registry: () => registry, … })` | 发一条 Codex 消息，账里正好一笔 |
 | `accountKind(ref)` | Codex 用 `codexAccountKind`，Pi 用 `piAccountKind`，其余用 `resolveLedgerAccountKind`（`manager.ts` 4197）。查不到返回 `undefined`，不要猜 | `status().issues` 里没有 `missing-account` |
 | `skip` | 传 `s => s.type === 'claude' && s.kind === 'chat'`，原因见下节 | Claude 主会话每个请求只有一笔 |

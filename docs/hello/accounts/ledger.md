@@ -11,11 +11,14 @@ paths:
   - server/src/checkin/
   - server/src/delegate/usage/codebuddyUsage.ts
   - server/src/ledger/service.ts
+  - server/src/usageBooks.ts
+  - server/src/usageService/
 ---
 
 ## 概要
 
-- 总用量仍以旧账本为准。`useServiceTools` 独立查询 `usage-v2`、`observability` 的 status，只有明确开启才在工具箱追加「用量」「系统健康」。总用量的「新用量明细」优先沿用选中账号，否则取当前会话账号；`httpPort` 查询镜像，金额按新估价计算。健康面板可见时每 5 秒刷新概览和最近告警，支持确认及静音一小时。
+- `openUsageBooks` 决定总用量来源。关闭新用量时只读写旧账；开启且已有旧账时双写读旧，界面会话显式 POST `/api/usage-v2/adopt` 迁入并核对无遗漏后切换。无旧账直接正式。正式后新库打不开时暂写旧账，读取返回 503，恢复后补录。
+- `useServiceTools` 独立查询 `usage-v2`、`observability` 的 status，只有明确开启才在工具箱追加「用量」「系统健康」。总用量的「新用量明细」优先沿用选中账号，否则取当前会话账号；`httpPort` 查询新账本，按状态里的 `official` 标明口径。健康面板可见时每 5 秒刷新概览和最近告警，支持确认及静音一小时。
 
 - 模型价格表：共享层 `BUILTIN_PRICES` 保留历史型号，`modelKey` 归一别名，服务端定期抓取 Claude 官方价合并。GPT 的 30 分钟 / 12 小时写价近似映射到 `write5m` / `write1h`，未列写价时按输入价。设有长上下文档的 GPT 输入含缓存读写超过 272,000 token 时，整次请求按长档计费。
 

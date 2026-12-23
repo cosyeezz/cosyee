@@ -6,6 +6,8 @@ import { piPlacement } from './engine/host/piPlacement.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DualApplication } from './engine/host/application.js';
+import type { UsageLedgerOptions } from './engine/host/usageLedger.js';
+import type { RegistryOptions } from './engine/runtime/index.js';
 import { bootFeatures, featureApi } from './features.js';
 import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
 import { ProxyService } from './proxy/service.js';
@@ -114,7 +116,7 @@ import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { CapabilityService } from './capabilities/service.js';
 import { KeywordRoutes } from './capabilities/generator.js';
 import { KiroService } from './kiro/index.js';
-import { createLedger, type LedgerService } from './ledger/service.js';
+import { openUsageBooks } from './usageBooks.js';
 import { ToolResults } from './toolResults/index.js';
 import { scheduler } from './scheduler/index.js';
 import { MemorySchedulerPersist } from './scheduler/engine.js';
@@ -1180,6 +1182,13 @@ async function assembleServer(
   };
   const textAccountKind: NonNullable<TranslateServiceOptions['accountKind']> = (backend, id) =>
     backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined;
+  /** 只认查得到的账号。查不到不猜计费类型，账本会等下次再核对。 */
+  const ledgerAccountKind: UsageLedgerOptions['accountKind'] = ({ type, accountId: id }) => {
+    if (type === 'codex') return codexAccounts?.accountFor(id) ? codexAccounts.accountKind(id) : undefined;
+    if (type === 'pi') return piAccounts?.accountFor(id) ? piAccounts.accountKind(id) : undefined;
+    if (type !== 'claude' || !accounts || accounts.dirFor(id) === undefined) return undefined;
+    return accounts.isKiro(id) ? 'kiro' : accounts.isApi(id) ? 'api' : 'subscription';
+  };
   const translateEngine = new TranslateEngine({
     factory: makeTextFactory(acpTranslate),
     onState: (state) => broadcastGlobal({ t: 'translate.state', state }),
@@ -1250,9 +1259,11 @@ async function assembleServer(
     },
     parentOf: id => dual?.record(id)?.parent?.sessionId,
   }) : undefined;
+  // 账本晚于引擎宿主打开，所以延后读取。
+  let engineUsage: RegistryOptions['onEvent'];
   const dual: DualApplication | undefined = placement ? new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
-    return { accounts, codexAccounts, phase3: opts.phase3, toolResults, routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
+    return { accounts, codexAccounts, phase3: opts.phase3, toolResults, onEvent: (id, event) => engineUsage?.(id, event), routing: placement?.routing, piAdapter: localPi?.piAdapter ?? placement?.piAdapter,
       watchCodexAccounts(cb) { codexListeners.add(cb); return () => { codexListeners.delete(cb); }; },
       piLaunch: localPi?.piLaunch ?? placement?.piLaunch,
       codexGuest: placement?.codexGuest, database: path.join(sessionHome, 'engine-v2.sqlite') };
@@ -1989,10 +2000,10 @@ async function assembleServer(
     unregisterApi?.();
     store.closeAccounts();
   };
-  let stopUsage: ((startupFailed?: boolean) => Promise<void>) | undefined;
+  let stopUsage: (() => Promise<void>) | undefined;
   onStartupFailure(async () => {
     try {
-      if (stopUsage) await stopUsage(true);
+      await stopUsage?.();
       detachAccounts();
       unsubQuota();
       accounts?.dispose();
@@ -2382,48 +2393,35 @@ async function assembleServer(
   publicAccounts = () => accountSnapshots.subagentAccounts(environment.kirocli.installed);
   const previews = new Previews();
   const pricing = opts.pricing ?? new PricingService({ file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'pricing.json') });
-  let ledger: LedgerService | null = null;
-  const usageEnabled = features.usageV2.active;
-  let usageHost: import('./usageService/host.js').UsageHost | undefined;
-  if (usageEnabled) {
-    try {
-      const { openUsageHost } = await import('./usageService/host.js');
-      const host = await openUsageHost({ dir: path.join(dataHome(), 'usage-v2'), price: () => pricing.table() });
-      usageHost = host;
-      stopUsage = async startupFailed => {
-        try { ledger?.flush?.(); }
-        catch (error) { console.warn('[usage-v2] 旧账本刷新失败', error); }
-        await host.stop();
-        if (startupFailed && ledger) {
-          setLedgerSink(null);
-          try { ledger.close(); } catch { /* 保留原启动错误 */ }
-        }
-      };
-    } catch (error) { features.usageV2.active = false; console.warn('[usage-v2] 初始化失败，已停用镜像', error); }
-  }
-  try {
-    const created = createLedger({
-      path: path.join(dataHome(), 'usage-ledger.sqlite'),
-      onCommitted: usageHost?.record,
-      prices: () => pricing.table(),
-      accountInfo: (backend, accountId) => {
-        const family = backend === 'kirocli' ? 'claude' : backend;
-        const name = accountSnapshots.ledgerName({ family, id: accountId });
-        return name ? { name } : null;
-      },
-    });
-    if (created.enabled()) {
-      ledger = created;
-      setLedgerSink(ledger.sink);
-      if (created.requestsAfter) usageHost?.backfill(created.requestsAfter);
-    }
-  } catch (e) {
-    console.warn('[ledger] 初始化失败，已停用账本（不影响服务启动）:', e);
-    ledger = null;
+  const books = await openUsageBooks({
+    dir: dataHome(),
+    enabled: features.usageV2.active,
+    prices: () => pricing.table(),
+    accountInfo: (backend, accountId) => {
+      const family = backend === 'kirocli' ? 'claude' : backend;
+      const name = accountSnapshots.ledgerName({ family, id: accountId });
+      return name ? { name } : null;
+    },
+  });
+  const usageApi = books.api;
+  if (usageApi === null) features.usageV2.active = false;
+  stopUsage = async () => {
+    setLedgerSink(null);
+    await books.stop();
+  };
+  setLedgerSink(books.sink);
+  if (dual && books.engine) {
+    engineUsage = books.engine({
+      registry: () => dual.local.registry,
+      accountKind: ledgerAccountKind,
+      // Claude 主会话由帧采集记账：引擎事件里没有内部请求、快速模式和额度。
+      skip: s => s.type === 'claude' && s.kind === 'chat',
+    }).onEvent;
   }
   manager.setCompactPricing({
     priceTable: () => pricing.table(),
-    ledgerWindows: ledger ? (f) => ledger!.list(f) : undefined,
+    ledgerWindows: books.reader?.list,
+    engineUsage: books.official,
   });
   const stopUploadSweeper = startUploadSweeper();
 
@@ -2775,8 +2773,8 @@ async function assembleServer(
     pins,
     trash,
     pricing,
-    ...(ledger ? { ledger } : {}),
-    ...(usageEnabled ? { usageV2: usageHost ?? null } : {}),
+    ledger: books.reader,
+    usageV2: usageApi,
     toolStats,
     compactStats,
     spawner: opts.spawner,
@@ -3105,7 +3103,6 @@ async function assembleServer(
       const probesClosed = modelProbes.stop();
       setClaudeRateLimitListener(null);
       setCodeBuddyQuotaSink(null);
-      setLedgerSink(null);
       unsubQuota();
       await scheduler.shutdown({ timeoutMs: 3000 });
       scheduleService.close();
@@ -3119,7 +3116,6 @@ async function assembleServer(
       const engineFailures: unknown[] = [];
       try { await manager.shutdown(5000); }
       catch (error) { engineFailures.push(error); }
-      if (stopUsage) await stopUsage();
       stopDelegateWatch?.();
       try { await dual?.dispose(); }
       catch (error) { engineFailures.push(error); }
@@ -3216,9 +3212,8 @@ async function assembleServer(
       // Keep the process journal for startup reconciliation on failed close.
       if (!engineFailures.length) removeOwnJournal();
       pricing.stop?.();
-      try {
-        ledger?.close();
-      } catch { /* 忽略关闭失败 */ }
+      // 用量来源都停了才关账本，停机途中的最后几笔才不会丢。
+      await stopUsage?.();
       try {
         collabDb.close();
       } catch { /* 忽略关闭失败 */ }
@@ -3239,8 +3234,8 @@ async function assembleServer(
       }
       if (proxyFailure) throw proxyFailure.error;
     })().finally(async () => {
-      // 正常停机已停过镜像，这里兜底中途抛错的情形；stop 可重复调用且不抛错。
-      await usageHost?.stop();
+      // 正常停机已停过账本，这里兜底中途抛错的情形；可重复调用。
+      await stopUsage?.();
       if (observability) {
         observability.sink.tryRecord({ kind: 'event', name: 'runtime.stop', at: Date.now(), status: 'stopped' });
         try { await observability.close(); }

@@ -234,6 +234,8 @@ type AccountKey = import('../accounts/database.js').AccountKey;
 type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 type ScheduledAccount = { accountId: string; bound: string | null; generation?: number };
 
+type LedgerWindowsReader = (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => Promise<LedgerWindowList>;
+
 export interface ManagerOptions {
   /** Always installed by startServer. Standalone Manager fixtures may omit the host. */
   dual?: DualApplication;
@@ -373,7 +375,7 @@ export interface ManagerOptions {
   /** 获取当前价格表（发送前压缩卡费用估算用；不传退回内置价格表） */
   priceTable?: () => PriceTable;
   /** 查询订阅账本窗口列表（发送前压缩卡换算额度百分比用；不传则按 API 价折算） */
-  ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
+  ledgerWindows?: LedgerWindowsReader;
 }
 
 /** 会话级账号切换状态事件 */
@@ -919,7 +921,9 @@ export class Manager {
   private pendingInitNotes = new Map<string, string[]>();
   /** 已为某次 compact_boundary 补发过重建带回 note 的时间戳（避免重复送达） */
   private priceTable: () => PriceTable = () => BUILTIN_PRICES;
-  private ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
+  private ledgerWindows?: LedgerWindowsReader;
+  /** 引擎事件是否已直接入账；是则这里不再重复记 Codex、Pi 主会话 */
+  private engineUsage?: () => boolean;
   private readonly accounts?: SessionAccounts;
   private readonly configs?: SessionConfigStore;
   private readonly accountModels?: AccountModelSources;
@@ -1322,10 +1326,12 @@ export class Manager {
   /** 注入发送前压缩卡用的价格表与订阅账本查询（由 server 在初始化完 pricing/ledger 后调用） */
   setCompactPricing(opts: {
     priceTable?: () => PriceTable;
-    ledgerWindows?: (filter: { backend: LedgerBackend; account: string; kind: LedgerWindowKind }) => LedgerWindowList | null;
+    ledgerWindows?: LedgerWindowsReader;
+    engineUsage?: () => boolean;
   }): void {
     if (opts.priceTable) this.priceTable = opts.priceTable;
     if ('ledgerWindows' in opts) this.ledgerWindows = opts.ledgerWindows;
+    if (opts.engineUsage) this.engineUsage = opts.engineUsage;
   }
 
   /** 某会话当前正在运行的常驻后台任务数（0 表示无） */
@@ -3777,31 +3783,31 @@ export class Manager {
   }
 
   /** 按当前账号与价格表估算发送前压缩卡三个选项的费用 */
-  private estimateCompactCard(
-    id: string,
-    config: SessionConfig,
-    advisor: CompactAdvisor,
-  ): ReturnType<typeof estimateCompactCosts> {
+  private estimateCompactCard(id: string, config: SessionConfig, advisor: CompactAdvisor) {
     const accountId = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? DEFAULT_ID;
     const isKiro = this.accounts?.isKiro?.(accountId) === true;
     const isApi = this.accounts?.isApi?.(accountId) === true;
     const accountKind: LedgerAccountKind = isKiro ? 'kiro' : isApi ? 'api' : 'subscription';
-    const usdPer100 =
-      accountKind === 'subscription' && this.ledgerWindows
-        ? pickSubscriptionUsdPer100(
-            this.ledgerWindows({ backend: 'claude', account: accountId, kind: 'session' }),
-            this.ledgerWindows({ backend: 'claude', account: accountId, kind: 'weekly' }),
-          )
-        : null;
-    return estimateCompactCosts({
+    const input = {
       table: this.priceTable(),
       model: config.model,
       usedTokens: advisor.used,
       ttlMs: advisor.ttlMs,
       accountKind,
-      usdPer100,
       allowHandoff: Boolean(this.accounts),
-    });
+    };
+    const windows = accountKind === 'subscription' ? this.ledgerWindows : undefined;
+    return {
+      now: estimateCompactCosts({ ...input, usdPer100: null }),
+      /** 占额度的百分比要查账本，查不到就只有美元 */
+      later: windows && (async () => {
+        const usdPer100 = pickSubscriptionUsdPer100(
+          await windows({ backend: 'claude', account: accountId, kind: 'session' }),
+          await windows({ backend: 'claude', account: accountId, kind: 'weekly' }),
+        );
+        return usdPer100 && estimateCompactCosts({ ...input, usdPer100 });
+      }),
+    };
   }
 
   /** 缓存过期触发 presend 时弹出内存态压缩卡，并启动倒计时（到点默认走「先整理再压缩」） */
@@ -3814,7 +3820,7 @@ export class Manager {
     isNew?: boolean,
   ): void {
     this.dismissCompactPrompt(id, false);
-    const est = this.estimateCompactCard(id, config, advisor);
+    const { now: est, later } = this.estimateCompactCard(id, config, advisor);
     const seconds = this.promptCountdown?.().intentSeconds ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds;
     const remainingMs = Math.max(0, Math.round(seconds * 1000));
     const now = this.now();
@@ -3842,6 +3848,13 @@ export class Manager {
     this.compactPrompts.set(id, entry);
     this.armCompactPromptTimer(id, entry);
     this.emitPrompts(id);
+    // 卡片先弹出、消息先扣住，百分比查到了再补，期间卡片可能已经处理掉。
+    void later?.().then(full => {
+      if (!full || this.compactPrompts.get(id) !== entry) return;
+      prompt.billing = full.billing;
+      prompt.options = full.options;
+      this.emitPrompts(id);
+    }).catch(() => { /* 账本不可用时只显示美元 */ });
   }
 
   private clearCompactPromptTimer(entry: CompactPromptEntry): void {
@@ -5098,7 +5111,7 @@ export class Manager {
       onMainUsage: engine === 'claude' ? undefined : (u, effort) => {
         const input = u.input ?? 0, read = u.cacheRead ?? 0, create = u.cacheWrite ?? 0;
         const total = input + read + create;
-        if (!accountId || !u.requestId || total <= 0 || u.model === '<synthetic>') return;
+        if (this.engineUsage?.() || !accountId || !u.requestId || total <= 0 || u.model === '<synthetic>') return;
         const accountKind = (engine === 'pi' ? this.piAccountKind : this.codexAccountKind)?.(accountId);
         if (!accountKind) return;
         // 驱动已按 thread/turn 或 session/response 定位请求；修正和重放必须复用同一账本主键。

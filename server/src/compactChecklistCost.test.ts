@@ -491,6 +491,38 @@ describe('Manager：手动 /compact、清单轮失败恢复 held、presend 卡�
     expect(writes.filter((w) => w.type === 'user').map(userText).at(-1)).toBe('别把我弄丢');
   });
 
+  it.each(['待答', '已处理', '读取失败'])('压缩卡先扣住消息，异步补百分比：%s', async state => {
+    vi.useFakeTimers();
+    const { manager } = makeHarness({ compactSeconds: 5 });
+    const mgr = manager as any;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    manager.setCompactPricing({ ledgerWindows: async () => {
+      await gate;
+      if (state === '读取失败') throw new Error('offline');
+      return { windows: [{ current: true, estimate: { usdPer100: 10 } }] } as unknown as LedgerWindowList;
+    } });
+    const emit = vi.spyOn(mgr, 'emitPrompts');
+    const message = { text: '等我选择', id: randomUUID() };
+    mgr.openCompactPrompt(SID, dir, { ...CFG, model: 'claude-sonnet-4-6' }, message, { used: 75000, ttlMs: 300000 });
+    const entry = mgr.compactPrompts.get(SID);
+    expect(entry.held).toEqual([message]);
+    expect(entry.prompt.options.check.usd).toBeGreaterThan(0);
+    expect(entry.prompt.options.check.percent).toBeNull();
+    expect(emit).toHaveBeenCalledOnce();
+    if (state === '已处理') mgr.dismissCompactPrompt(SID, false);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    if (state === '待答') {
+      expect(entry.prompt.options.check.percent).toBeGreaterThan(0);
+      expect(emit).toHaveBeenCalledTimes(2);
+    } else {
+      expect(entry.prompt.options.check.percent).toBeNull();
+      expect(emit).toHaveBeenCalledOnce();
+    }
+    mgr.dismissCompactPrompt(SID, false);
+  });
+
   it('presend 卡片：到点默认执行 check；direct 直接压缩；handoff 携带 held 且启动失败时恢复正常发送并报错', async () => {
     vi.useFakeTimers();
     let now = 10_000;

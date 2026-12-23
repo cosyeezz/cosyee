@@ -108,6 +108,14 @@ it.each(['新用量明细', '用量'])('%s 入口按账号打开，筛选、翻�
   expect(document.querySelector('.cz-service-scrim')).toBeNull();
 });
 
+it.each([true, false])('按正式状态说明总用量口径：%s', async official => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ enabled: true, official })));
+  await act(async () => root.render(<Surface />));
+  await click('用量');
+  expect(document.body.textContent).toContain(official ? '以新账本为准' : '以旧用量为准');
+  expect(document.body.textContent).not.toContain(official ? '以旧用量为准' : '以新账本为准');
+});
+
 it('用量服务运行中出错时仍可查数据，不泄漏诊断', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ enabled: true, failure: 'private/path' })));
   await act(async () => root.render(<Surface />));

@@ -139,7 +139,8 @@ export function createLedger(opts: LedgerServiceOptions): LedgerService {
 
   return {
     sink: store,
-    ...(opts.onCommitted ? { flush: () => store.flush(), requestsAfter: (after, limit) => store.requestsAfter(after, limit) } : {}),
+    flush: () => store.flush(),
+    ...(opts.onCommitted ? { requestsAfter: (after, limit) => store.requestsAfter(after, limit) } : {}),
 
     enabled(): boolean {
       return store.enabled();

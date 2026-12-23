@@ -38,7 +38,7 @@ it('显式关闭优先于环境变量，不载入宿主或创建目录', async (
   } finally { vi.unstubAllEnvs(); }
 });
 
-it('真实服务镜像最终行，重复及跨重启修订只计一次，界面可查询、查看和导出', async () => {
+it('真实服务以新账本为准，重复及跨重启修订只计一次，界面可查询、查看和导出', async () => {
   const dir = temp();
   const table = vi.fn(() => ({ ...BUILTIN_PRICES, source: 'official' as const, fetchedAt: 123 }));
   const opts = { stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, pricing: { table } };
@@ -50,7 +50,7 @@ it('真实服务镜像最终行，重复及跨重启修订只计一次，界面�
       const api = `${base}/usage-v2`;
       const post = (op: string, data: unknown) => fetch(`${api}/${op}`, { method: 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-      const status = async () => (await fetch(`${api}/status`)).json() as Promise<{ mirror: { pending: number; accepted: number } }>;
+      const status = async () => (await fetch(`${api}/status`)).json() as Promise<{ official: boolean; intake: { lost: number; written: number } }>;
       expect(await status()).toMatchObject({ enabled: true, machine: 'local', failure: null });
       expect((await fetch(`${api}/status`, { headers: { 'x-cosyee-agent-token': srv.agentToken } })).status).toBe(403);
       expect((await fetch(`${api}/status`, { headers: { 'x-cosyee-agent-token': 'invalid' } })).status).toBe(403);
@@ -59,7 +59,12 @@ it('真实服务镜像最终行，重复及跨重启修订只计一次，界面�
       const flush = () => fetch(`${base}/ledger/windows`).then(res => res.json());
       if (pass === 1) {
         ledger.record(row);
-        await flush();
+        // 新账本异步合并同批更新。先确认初版可查，再投递修订，才能验证版本递增。
+        await vi.waitFor(async () => {
+          expect(await (await post('query', { query })).json()).toMatchObject({
+            totals: { requests: 1, ordinary: row.input, output: row.output },
+          });
+        }, { timeout: 6000 });
       }
       const final = { ...row, input: 10, output: pass * 10, estimated: false };
       ledger.record(final);
@@ -67,8 +72,8 @@ it('真实服务镜像最终行，重复及跨重启修订只计一次，界面�
       await flush();
       ledger.record(final);
       await flush();
-      await vi.waitFor(async () => expect((await status()).mirror).toMatchObject({
-        accepted: pass === 1 ? 3 : 2, pending: 0, dropped: 0, failed: 0,
+      await vi.waitFor(async () => expect(await status()).toMatchObject({
+        official: true, intake: { lost: 0, failure: null, written: expect.any(Number) },
       }), { timeout: 5000 });
       const page = await vi.waitFor(async () => {
         const value = await (await post('query', { query })).json() as { snapshot: string; rows: { id: string }[] };
@@ -94,6 +99,32 @@ it('真实服务镜像最终行，重复及跨重启修订只计一次，界面�
     finally { db.close(); }
   }
 });
+
+it('只有界面可以发起切换，不能允许缺笔，切换后不能重复执行', async () => {
+  const dir = temp();
+  const store = new LedgerStore({ path: path.join(dir, 'usage-ledger.sqlite') });
+  try { store.record(row); store.flush(); } finally { store.close(); }
+  const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
+  try {
+    const api = `http://127.0.0.1:${srv.port}/api/usage-v2`;
+    const adopt = (body: object, token?: string) => fetch(`${api}/adopt`, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', ...(token ? { 'x-cosyee-agent-token': token } : {}) },
+    });
+    expect((await adopt({}, srv.agentToken)).status).toBe(403);
+    expect((await adopt({ missing: 1 })).status).toBe(400);
+    expect(await (await fetch(`${api}/status`)).json()).toMatchObject({ official: false });
+    const started = await adopt({ missing: 0 });
+    expect(started.status).toBe(202);
+    expect(await started.json()).toMatchObject({ adoption: { running: true } });
+    await vi.waitFor(async () => {
+      expect(await (await fetch(`${api}/status`)).json()).toMatchObject({
+        official: true, adoption: { running: false, report: { missing: 0 } },
+      });
+    }, { timeout: 10000 });
+    expect((await adopt({})).status).toBe(409);
+  } finally { await srv.stop(); }
+}, 20000);
 
 it('队列满、回调抛错、查证未决均不影响旧账本，未知只查原号', async () => {
   const { createLegacySink } = await import('./legacySink.ts');
@@ -239,7 +270,7 @@ it('首轮冷复制不挡 HTTP 监听，停机等待在途写入且不改变热�
     }, { timeout: 8000 });
     const srv = await starting;
     const status = await fetch(`http://127.0.0.1:${srv.port}/api/usage-v2/status`);
-    expect(await status.json()).toMatchObject({ enabled: true, copy: { copied: 0, failed: 0 } });
+    expect(await status.json()).toMatchObject({ enabled: true, official: true, copy: { copied: 0, failed: 0 } });
     const copier = factory.mock.results[0].value;
     let stopped = false;
     const stopping = srv.stop().then(() => { stopped = true; });
@@ -273,6 +304,7 @@ it('实例锁冲突时启动降级，不影响旧账本', async () => {
     const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
     try {
       const base = `http://127.0.0.1:${srv.port}/api`;
+      expect(await (await fetch(`${base}/usage-v2/status`)).json()).toMatchObject({ official: false, failure: '初始化失败' });
       expect((await fetch(`${base}/usage-v2/query`, { method: 'POST' })).status).toBe(503);
       ledger.record(row);
       expect(await (await fetch(`${base}/ledger/windows`)).json()).toMatchObject({ enabled: true });
