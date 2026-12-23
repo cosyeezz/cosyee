@@ -4646,25 +4646,26 @@ export class DelegateJobs {
     } catch { /* 清理尽力而为 */ }
   }
 
-  /** 取本任务独占的后端进程 pid；池化后端有其他活跃会话或拿不到 pid 时返回 null */
-  private exclusivePidOf(gen: Gen): number | null {
+  /** 取本任务独占的后端进程；池化后端有其他活跃会话或拿不到 pid 时返回 null */
+  private exclusiveProcessOf(gen: Gen): { pid: number; sole?(): boolean } | null {
     const runner = gen.activeRunner;
     if (runner?.processFor) {
       if (!gen.activeBackendSessionId) return null;
       const info = runner.processFor(gen.activeBackendSessionId, gen.activeAccountId || undefined);
       if (!info) return null;
       const isExclusive = info.exclusive !== undefined ? info.exclusive : info.activeSessions <= 1;
-      return isExclusive && info.pid > 0 ? info.pid : null;
+      return isExclusive && info.pid > 0 ? { pid: info.pid, sole: info.sole } : null;
     }
-    return gen.activePid && gen.activePid > 0 ? gen.activePid : null;
+    return gen.activePid && gen.activePid > 0 ? { pid: gen.activePid } : null;
   }
 
   /**
    * 孤儿进程检测：结束时先对独占进程取一次子孙快照，10 秒后再取快照；
    * 第一次工具调用之后才启动、pid 与 cmd 均相同且仍存活的（排除后端进程本身）上报给 onOrphans，不自动杀进程。
    * 后端进程仍存活时，还挂在它进程树下的不报（池化 CLI 的常驻子进程，回收时随进程树一起杀）。
+   * 共享进程给过其他任务时分不清子进程是谁的，两次快照后各核对一次，不再独有就放弃，宁漏勿误。
    */
-  private scheduleOrphanCheck(job: Job, gen: Gen, pid: number): void {
+  private scheduleOrphanCheck(job: Job, gen: Gen, { pid, sole }: { pid: number; sole?(): boolean }): void {
     if (!this.o.onOrphans || this.disposed || this.closing) return;
     const sessionId = this.o.sessionId ?? '';
     const jobId = gen.jobId;
@@ -4686,6 +4687,7 @@ export class DelegateJobs {
       } catch {
         return;
       }
+      if (sole?.() === false) return;
       // 只看第一次工具调用之后启动的进程（留 2 秒误差）；取不到启动时间的不报，宁漏勿误
       const since = gen.firstToolAt;
       if (since === undefined) return;
@@ -4701,7 +4703,7 @@ export class DelegateJobs {
           } catch {
             return;
           }
-          if (this.disposed) return;
+          if (this.disposed || sole?.() === false) return;
           const afterByPid = new Map(after.map((p) => [p.pid, p]));
           // 后端进程还活着（池化复用的 CLI）时，仍挂在它进程树下的是它自己的常驻辅助进程或在跑的工具
           // （如 CodeBuddy 的 sandbox-center.exe、工具 bash），随 CLI 回收一起杀，不算孤儿；只报已脱离进程树的
@@ -4734,7 +4736,7 @@ export class DelegateJobs {
     const o: Outcome = { ...raw, response, stats: this.statsOf(job, endedAt), files };
     // 账号中途失效：结果正文写全（失效类型、各账号报错、部分输出、已改文件、下一个可用类型、指引）；error 字段只放摘要
     const staleText = o.stale && o.error ? staleBody(o.stale, o.error.replace(/。详情见 result_id$/, ''), response, files) : null;
-    const pid = this.exclusivePidOf(gen);
+    const proc = this.exclusiveProcessOf(gen);
     const hadOpen = this.finishMonitor(job, gen, {
       state: raw.state,
       endedAt,
@@ -4753,8 +4755,8 @@ export class DelegateJobs {
     job.drainCancelScheduled = false;
     this.clearTimers(job);
     gen.resolve(o);
-    if (pid !== null && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
-      this.scheduleOrphanCheck(job, gen, pid);
+    if (proc && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
+      this.scheduleOrphanCheck(job, gen, proc);
     }
     this.schedulePersist(true);
     this.changed();
@@ -4789,14 +4791,14 @@ export class DelegateJobs {
     const full = this.collectPartialOutput(job);
     const files = [...job.filesChanged];
     const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
-    const pid = !isSilent && by !== 'abort' ? this.exclusivePidOf(gen) : null;
+    const proc = !isSilent && by !== 'abort' ? this.exclusiveProcessOf(gen) : null;
     this.finishMonitor(job, gen, {
       state: nextState,
       stopBy: by,
       endedAt,
       ...(timeout ? { error: '超时' } : {}),
     });
-    if (pid !== null) this.scheduleOrphanCheck(job, gen, pid);
+    if (proc) this.scheduleOrphanCheck(job, gen, proc);
     if (!isSilent) {
       job.state = nextState;
       if (timeout) job.error = '超时';

@@ -161,6 +161,18 @@ it('Claude：中止时只撤回或中断这条消息，并归还账号', async (
   expect(t.released).toEqual(['run-1']);
 });
 
+it('Claude：消息已收下但尚未进入等待阶段时中止，仍会撤回消息并归还账号', async () => {
+  const t = setup();
+  const ac = new AbortController();
+  const pending = t.port.run(t.request({ signal: ac.signal }));
+  expect(t.store.seen('s', 'run-1')).toBe(true);
+  ac.abort();
+  await expect(pending).resolves.toEqual({ state: 'cancelled' });
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledTimes(1);
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledWith('s', 'run-1');
+  expect(t.released).toEqual(['run-1']);
+});
+
 it('Claude：消息交给会话后一直找不到，宽限后返回不明', async () => {
   const t = setup();
   let clock = 1_000;
@@ -216,4 +228,40 @@ it('委派：会话被别处占用时重试，不算不可用', async () => {
   });
   await expect(t.port.run(t.request({ engine: 'codex' }))).resolves.toMatchObject({ state: 'done' });
   expect(t.backend.run).toHaveBeenCalledTimes(2);
+});
+
+it('委派：同一 runId 并发等后端空闲时只调用一次，并共享同一结果', async () => {
+  const t = setup();
+  t.setBusy(true);
+  const pending = [1, 2].map(() => t.port.run(t.request({ engine: 'pi' })));
+  await new Promise(r => setTimeout(r, 20));
+  t.setBusy(false);
+  const results = await Promise.all(pending);
+  expect(t.backend.run).toHaveBeenCalledTimes(1);
+  expect(results).toEqual([
+    { state: 'done', text: '委派完成', accountId: 'd-acc' },
+    { state: 'done', text: '委派完成', accountId: 'd-acc' },
+  ]);
+  expect(t.accepted).toEqual(['d-acc', 'd-acc']);
+});
+
+it('Claude：同一 runId 在投递挂起期间并发调用只投递一次，并共享同一结果', async () => {
+  const t = setup();
+  let finishDeliver!: () => void;
+  t.manager.deliverScheduledTurn.mockImplementationOnce(async p => {
+    await new Promise<void>(r => { finishDeliver = r; });
+    t.engine.accept(p.runId);
+    return { state: 'sent', accountId: 'acc', release: () => t.released.push(p.runId) };
+  });
+  const pending = [1, 2].map(() => t.port.run(t.request()));
+  await until(() => Boolean(finishDeliver));
+  finishDeliver();
+  await until(() => t.store.seen('s', 'run-1'));
+  t.engine.end(t.engine.start('run-1'), 'ok', '并发结果');
+  const results = await Promise.all(pending);
+  expect(t.manager.deliverScheduledTurn).toHaveBeenCalledTimes(1);
+  expect(results).toEqual([
+    { state: 'done', text: '并发结果', accountId: 'acc' },
+    { state: 'done', text: '并发结果', accountId: 'acc' },
+  ]);
 });

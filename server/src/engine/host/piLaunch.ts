@@ -23,9 +23,9 @@ export function piEnvironment(resolve: PiLaunch | undefined, owner: PiOwner | un
   // 与旧引擎同一套环境：保留代理与用户目录，去掉各家密钥和内部变量。
   const result = piAccountEnv(site.dir);
   for (const key of Object.keys(result)) if (/^(COSYEE_PI_|CODEX_HOME$)/i.test(key)) delete result[key];
-  Object.assign(result, { COSYEE_SESSION_ID: id, COSYEE_PI_PIPE: env.COSYEE_PI_PIPE });
+  Object.assign(result, { COSYEE_SESSION_ID: env.COSYEE_PI_PARENT_SESSION ?? id, COSYEE_PI_PIPE: env.COSYEE_PI_PIPE });
   if (site.provider) result.COSYEE_PI_PROVIDER = site.provider;
-  for (const key of ['COSYEE_PI_RELOAD_MARKER', 'COSYEE_PI_CANONICAL_TOOLS', 'COSYEE_PI_BOOT_ACTIVE_NATIVE']) {
+  for (const key of ['COSYEE_TASK_ID', 'COSYEE_BROWSER_CALLER', 'COSYEE_PI_RELOAD_MARKER', 'COSYEE_PI_CANONICAL_TOOLS', 'COSYEE_PI_BOOT_ACTIVE_NATIVE']) {
     if (env[key] !== undefined) result[key] = env[key];
   }
   return result;

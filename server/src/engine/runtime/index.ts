@@ -307,9 +307,16 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
       if (adopted) {
         const { accountId, native, createdAt, model, ...o } = adopted;
         const account = { machine: this.machine, type: e.type, accountId };
+        // 认领写库前先校验账号，避免校验失败后在 store / handles 留下孤立认领记录阻塞后续正确账号接管。
+        const bound = (await e.accounts()).find(({ ref }) =>
+          ref.machine === this.machine && ref.type === e.type && ref.accountId === accountId);
+        if (!bound) throw fault('ACCOUNT_NOT_FOUND', '会话绑定的账号不存在');
+        if (bound.state === 'disabled' || bound.state === 'auth-required') {
+          throw fault('ACCOUNT_UNAVAILABLE', '会话绑定的账号不可用');
+        }
         // 与新开会话一致：不是聊天的会话没有人答复。
         const unattended = (o.kind ?? 'chat') !== 'chat';
-        return this.handles.get(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '', unattended },
+        return this.localSession(id) ?? this.add(e, { ...o, sessionId: id, account, model: model ?? '', unattended },
           { native, createdAt: createdAt ?? Date.now() });
       }
     }

@@ -6,6 +6,7 @@ import type { EngineBackgroundTask, EngineContextUsage, EngineModel, EngineUsage
 import { fault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverPatch, type DriverStart } from '../../contract.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { resultHook } from '../codebuddy/hook.js';
+import { identityEnv } from '../codex/common/resources.js';
 import { backgroundOutput, codeBuddyArgs, CodeBuddyUsage, SYSTEM_PROMPT_ARG_LIMIT } from '../codebuddy/protocol.js';
 import { CodeBuddyLog } from '../codebuddy/usage.js';
 import { checkNode, patchArgs } from '../dsh/profile.js';
@@ -96,6 +97,7 @@ export class AcpSession extends Session {
   async boot(compact?: EngineContextUsage) {
     const s = this.spec;
     const env = environment(s.account);
+    if (s.kind === 'delegate') Object.assign(env, identityEnv(s));
     const extra: Json = {};
     const text = this.type === 'kirocli' ? '' : systemText(s);
     let args: string[];

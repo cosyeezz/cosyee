@@ -12,6 +12,8 @@ paths:
   - server/src/browser/tabView.ts
   - server/src/delegate/jobs.ts
   - server/src/delegate/acpPool.ts
+  - server/src/engine/adapters/codex/common/resources.ts
+  - server/src/engine/host/piLaunch.ts
   - server/src/delegate/codexAppServer.ts
   - web/src/ui/browser/useBrowserStream.ts
 ---
@@ -23,13 +25,13 @@ paths:
 
 ## 概要
 
-- 主会话用 `sessionCallerOf(sessionId)`，委派用 `browserCallerOf(conversation_id)`，均以 `COSYEE_BROWSER_CALLER` 注入。ACP 池与 Codex app-server 有进程级 caller。Codex 通过 `shell_environment_policy.set` 注入，线程级任务标识覆盖进程级标识。agy 同进程并行任务仍共用进程级 caller。无标识的旧进程和外部命令使用 `main`。
+- 主会话用 `sessionCallerOf(sessionId)`，委派用 `browserCallerOf(conversation_id)`，均以 `COSYEE_BROWSER_CALLER` 注入。ACP 池与 Codex app-server 有进程级 caller。Codex 通过 `shell_environment_policy.set` 注入，线程级任务标识覆盖进程级标识。agy 同进程并行任务仍共用进程级 caller。新引擎的七种委派都是任务级：Codex、Agy、Pi 与 ACP 三家由 `engine/adapters/codex/common/resources.ts` 的 `identityEnv` 生成会话号、任务号和 caller，须与 `DelegateJobs` 登记一致。Pi 启动时先用自身会话号核对归属，`host/piLaunch.ts` 核对后再换成发起会话。Claude 在 `host/localProcess.ts` 注入。无标识的旧进程和外部命令使用 `main`。
 - 同一身份的任务新建和主会话恢复均使用后台标签，不主动切换原生活动页。Chrome 选择已有窗口，关闭整窗会同时关闭其中的任务页。归属和释放按 targetId 区分。恢复按当前页优先，最多 5 个 HTTP(S) 地址，全部失败保留清单，部分成功后跳过失败项，避免重复建页。
 - `ownership.ts` 每个身份保存页签所有者、借出方 `origin`、各调用方当前页、已见 targetId、暂停集合及主会话待恢复快照（原 target、网址、暂停状态，当前页优先，最多 5 个 HTTP(S) 页，暂停页不足安全网址时使用 about:blank 占位）。无归属记录的页签归用户。仅首次见到的弹窗沿 `openerId` 继承归属。CDP 快照清理以请求发起时的序号为界，保护随后登记的页签和当前页。
 - `manager.ts` 同一身份串行移交，保留原 target，不重载页面。中转按目标排空在途命令（最多 2 秒），原会话切到保留页或 `close`，改归属后旧连接收到 detach/destroy，新连接收到 create。失败恢复归属和当前页并反向通知。`take` 主动切页。`give`、面板分配和自动归还保留已有活跃页的接收方当前页。自动归还给离线会话后，下次拿 CDP 地址时合并并发请求，用 `--no-pin-tab tab <id>` 绑定原页。
 - `cosyee-browser tabs list|give|take|view` 走 `/api/browser/agent/tabs`，使用 `x-cosyee-agent-token`。`give` 接受主会话 id、委派 conversation_id、`parent`、`user`，`bound: false` 时接收方可手动 `cosyee-browser tab <targetId>`。`view` 支持 text、snapshot、screenshot，临时直连 CDP 附着，结束即分离，文本最多约 5 万字。截图路径以命令调用目录解析，Git Bash 用 `cygpath` 转原生路径。列表和操作入口均排除保活和后台内部页。
 - `permissions.ts` 区分面板和代理接口。面板用户可移交全部页签，代理接口的 `main` 只能给出自己的未暂停页。主会话可分配或接管自己、用户和自己的委派的未暂停页。委派不能接管他人的页，只能将自己的未暂停页给父会话或同父委派。各方均可只读查看其他页。
-- `delegate/jobs.ts` 按代次核对登记后释放委派及独占进程的 caller，归还完成再注销。借页沿用最初 `origin`，归还时原主人已不存在就交给用户。自己开的页关闭，已交出去的页保留。主会话永久删除才释放，Chrome 未运行时也清理落盘待恢复网址。
+- `delegate/jobs.ts` 按代次核对登记后释放委派及独占进程的 caller，归还完成再注销。强停后的残留子进程检测只上报不结束进程；Codex 共享进程用 `processFor().sole()` 判断租用后是否又给过别人，给过就放弃上报。借页沿用最初 `origin`，归还时原主人已不存在就交给用户。自己开的页关闭，已交出去的页保留。主会话永久删除才释放，Chrome 未运行时也清理落盘待恢复网址。
 
 ## 踩坑
 
