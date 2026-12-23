@@ -7,15 +7,16 @@ import type {
   AccountRef, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
   EngineContextUsage, EngineUsage, HistoryPage, HistoryQuery, OpenSession,
 } from '@cosyee/shared';
-import { fault, type NativeSessionRef } from '../contract.js';
+import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
 import { DeliveryReceipts } from './deliveryReceipts.js';
 
-export interface RecordData extends OpenSession {
+export interface RecordData extends Omit<OpenSession, 'parent'> {
   sessionId: string;
   account: AccountRef;
   model: string;
   kind: string;
+  parent?: SessionParent;
   createdAt: number;
   lastActiveAt: number;
   revision: number;

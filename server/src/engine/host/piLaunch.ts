@@ -25,7 +25,9 @@ export function piEnvironment(resolve: PiLaunch | undefined, owner: PiOwner | un
   // 宿主自己可能就在某个委派里启动，先去掉继承来的会话号、任务号和浏览器标识，再写本次的值。
   const result = stripInheritedIdentity(piAccountEnv(site.dir));
   for (const key of Object.keys(result)) if (/^(COSYEE_PI_|CODEX_HOME$)/i.test(key)) delete result[key];
-  Object.assign(result, { COSYEE_SESSION_ID: env.COSYEE_PI_PARENT_SESSION ?? id, COSYEE_PI_PIPE: env.COSYEE_PI_PIPE });
+  const sessionId = env.COSYEE_PI_PARENT_SESSION !== undefined ? env.COSYEE_PI_PARENT_SESSION : id;
+  if (sessionId) result.COSYEE_SESSION_ID = sessionId;
+  result.COSYEE_PI_PIPE = env.COSYEE_PI_PIPE;
   if (site.provider) result.COSYEE_PI_PROVIDER = site.provider;
   for (const key of ['COSYEE_TASK_ID', 'COSYEE_BROWSER_CALLER', 'COSYEE_PI_RELOAD_MARKER', 'COSYEE_PI_CANONICAL_TOOLS', 'COSYEE_PI_BOOT_ACTIVE_NATIVE']) {
     if (env[key] !== undefined) result[key] = env[key];

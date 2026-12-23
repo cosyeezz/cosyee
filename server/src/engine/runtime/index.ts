@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AccountRef, EngineEvent, EngineSessionInfo, EngineType, OpenSession, TopologyImpact } from '@cosyee/shared';
 import {
   fault, type AccountGate, type DriverProbe, type Engine, type EngineAdapter, type EngineRegistry, type EngineSession, type EngineSessionLookup,
-  type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter,
+  type HostServices, type Link, type RegistryChange, type ResourceResolver, type SessionFilter, type SessionParent,
 } from '../contract.js';
 import { accountKey, asFault, supported } from './common.js';
 import { bindGate, RuntimeGate } from './gate.js';
@@ -229,7 +229,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     return machine === this.machine ? this.local(type) : this.peer(machine).get(type);
   }
 
-  add(engine: LocalEngine, o: OpenSession & { account: AccountRef; model: string },
+  add(engine: LocalEngine, o: Omit<OpenSession, 'parent'> & { account: AccountRef; model: string; parent?: SessionParent },
       extra?: Partial<RecordData>) {
     this.check();
     engine.check();
@@ -332,7 +332,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
       const s = this.handles.get(r.sessionId);
       if (r.ephemeral || (filter.live && !s?.live)) continue;
       const info = s?.describe() ?? {
-        sessionId: r.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent,
+        sessionId: r.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent as EngineSessionInfo['parent'],
         title: r.title, status: 'exited' as const, model: r.model, effort: r.effort,
         createdAt: r.createdAt, lastActiveAt: r.lastActiveAt, resumable: this.engines.has(r.account.type),
         epoch: '', lastSeq: 0, egress: this.placement.egress(r.account),

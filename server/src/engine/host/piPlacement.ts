@@ -39,7 +39,8 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
       const row = legacyDelegate('pi', id);
       const home = row && current(row.accountId)?.dir;
       if (!home || !await hasPiHistory(home, id)) return null;
-      return { kind: row.kind, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id } };
+      return { kind: row.kind, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id },
+        ...(row.parent && { parent: row.parent }) };
     },
     watchAccounts(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
     async accounts() {

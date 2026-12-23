@@ -38,7 +38,7 @@ export interface KiroHostOptions {
   /** 旧账号服务没有订阅接口，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
   /** 旧委派会话的绑定，没有记录返回空 */
-  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
+  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string; parent?: { sessionId?: string; taskId?: string } } | null | undefined;
   /** 沙箱安装信息；没有来源时不传 */
   install?(): Promise<GuestInstall>;
   env?: NodeJS.ProcessEnv;
@@ -197,7 +197,8 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
     },
     async legacy(id) {
       const row = o.legacy?.(id);
-      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
+      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate',
+        ...(row.parent && { parent: row.parent }) } : null;
     },
     ...(o.watch && { watchAccounts: o.watch }),
   };

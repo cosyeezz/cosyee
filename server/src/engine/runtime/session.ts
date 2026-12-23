@@ -7,6 +7,7 @@ import type {
 } from '@cosyee/shared';
 import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
+  type SessionParent,
 } from '../contract.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
@@ -177,6 +178,8 @@ export class Session implements EngineSession {
   private notifications: EngineEvent[] = [];
   private persistDepth = 0;
   private dispatching = false;
+  /** 父身份持久化失败时的单次启动兜底，驱动退出或停止时清除。 */
+  private launchParent?: SessionParent;
 
   constructor(readonly engine: LocalEngine, public record: RecordData,
       private readonly recoveryHint = '当前需重新打开服务才能继续。') {
@@ -281,7 +284,7 @@ export class Session implements EngineSession {
   describe(): EngineSessionInfo {
     const r = this.record;
     return structuredClone({
-      sessionId: this.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent,
+      sessionId: this.sessionId, account: r.account, cwd: r.cwd, kind: r.kind, parent: r.parent as EngineSessionInfo['parent'],
       title: r.title, status: this.current.status, model: r.model, effort: r.effort,
       createdAt: r.createdAt, lastActiveAt: r.lastActiveAt, resumable: this.persistent,
       epoch: this.stream.epoch, lastSeq: this.stream.seq, egress: this.current.egress,
@@ -1192,6 +1195,7 @@ export class Session implements EngineSession {
   }
 
   private releaseDriver() {
+    this.launchParent = undefined;
     this.queueRecovery = undefined;
     this.generation++;
     const startup = this.live ? undefined : this.startup;
@@ -1568,7 +1572,7 @@ export class Session implements EngineSession {
         startup.startingRecovery = purpose === 'recovery';
         return driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
-          kind: r.kind, parent: r.parent, resources, systemPrompt, native: r.native,
+          kind: r.kind, parent: this.launchParent !== undefined ? this.launchParent : r.parent, resources, systemPrompt, native: r.native,
           unattended: !!r.unattended, ephemeral: !!r.ephemeral,
         }, emit);
       }, guard ? event => this.receiveRecovery(event) : event => {
@@ -2378,6 +2382,25 @@ export class Session implements EngineSession {
   /** 每次读取当前驱动租约，不能把曾经独占的 PID 当作现在仍然独占。 */
   processInfo() { return this.live?.processInfo?.() ?? null; }
 
+  syncParent(next: SessionParent, fallback?: SessionParent): Promise<boolean> {
+    return this.serial(async () => {
+      this.check();
+      if (this.record.parent?.sessionId) return false;
+      const target = structuredClone(next);
+      try {
+        this.saveConfiguration(this.record, saved => { saved.parent = target; });
+        this.record.parent = target;
+        this.launchParent = undefined;
+        this.changed();
+        return true;
+      } catch {
+        this.launchParent = fallback !== undefined ? structuredClone(fallback) : undefined;
+        this.registry.options.log?.('warn', '会话父身份保存失败');
+        return false;
+      }
+    });
+  }
+
   /** 当前回合能否插话。有暂扣消息时插话会排到它们后面，等于不能 */
   get steerable() {
     return !!this.current.turn && !!this.live?.steer && this.engine.has('steer') && !this.hasBlocked;
@@ -2394,6 +2417,7 @@ export class Session implements EngineSession {
     this.serial(() => invoke(this, cap, op, payload))) as EngineSession['invoke'];
 
   async stop(o?: { drain?: boolean }, hostClosing = false) {
+    this.launchParent = undefined;
     this.compaction.reset();
     this.compactBase = undefined;
     this.stopping = true;

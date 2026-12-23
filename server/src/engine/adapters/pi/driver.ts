@@ -182,9 +182,10 @@ class PiSession extends Session {
         ],
       };
     };
-    // 宿主按本会话编号核对启动归属，核对后再换成发起会话。
+    // 宿主按本会话编号核对启动归属，核对后再换成发起会话（缺父会话号时传空串指示宿主省略 COSYEE_SESSION_ID）。
     const identity = identityEnv(s);
-    Object.assign(env, identity, { COSYEE_SESSION_ID: s.sessionId, COSYEE_PI_PARENT_SESSION: identity.COSYEE_SESSION_ID,
+    Object.assign(env, identity, { COSYEE_SESSION_ID: s.sessionId,
+      COSYEE_PI_PARENT_SESSION: identity.COSYEE_SESSION_ID ?? '',
       COSYEE_PI_PIPE: this.bridge.pipe,
       COSYEE_PI_RELOAD_MARKER: reloadMarker,
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),

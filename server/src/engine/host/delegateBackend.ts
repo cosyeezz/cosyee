@@ -67,8 +67,9 @@ export interface DelegateBackendDirectory {
   dispose(): void;
 }
 
+type ParentIdentity = { sessionId?: string; taskId?: string };
 type LegacyBinding = { backend: string; sessionId?: string; accountId?: string; cwd: string;
-  parent?: { sessionId: string; taskId?: string } };
+  parent?: ParentIdentity };
 const adopting = new AsyncLocalStorage<LegacyBinding>();
 export function legacyDelegate(type: string, id: string) {
   const row = adopting.getStore();
@@ -76,8 +77,10 @@ export function legacyDelegate(type: string, id: string) {
     accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id, ...(row.parent && { parent: row.parent }) };
 }
 
-const parentOf = (o: { parentSessionId?: string; taskId?: string }) => o.parentSessionId
-  ? { sessionId: o.parentSessionId, ...(o.taskId !== undefined && { taskId: o.taskId }) } : undefined;
+const parentOf = (o: { parentSessionId?: string; taskId?: string }): ParentIdentity | undefined =>
+  o.parentSessionId || o.taskId
+    ? { ...(o.parentSessionId ? { sessionId: o.parentSessionId } : {}), ...(o.taskId ? { taskId: o.taskId } : {}) }
+    : undefined;
 
 export interface DelegateProcessInfo {
   pid: number;
@@ -1417,6 +1420,20 @@ export class GenericDelegateBackend implements DelegateBackend {
         this.requireAvailable(generation);
         if (info.cwd !== o.cwd) {
           throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
+        }
+        if (!info.parent?.sessionId && session.syncParent) {
+          if (o.parentSessionId && o.taskId) {
+            const row = await this.options.readId?.(o.taskId, o.parentSessionId);
+            const owned = !!row && row.backend === this.id && row.sessionId === info.sessionId && row.cwd === o.cwd
+              && (!o.accountId || (row.accountId ?? 'default') === o.accountId);
+            if (owned) {
+              const saved = await session.syncParent({ sessionId: o.parentSessionId, taskId: o.taskId }, { taskId: o.taskId });
+              if (saved) info = await session.info();
+            }
+          } else if (o.taskId && !o.parentSessionId && info.parent?.taskId !== o.taskId) {
+            const saved = await session.syncParent({ taskId: o.taskId }, { taskId: o.taskId });
+            if (saved) info = await session.info();
+          }
         }
         const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
         if (scope) scope.model ??= info.model;

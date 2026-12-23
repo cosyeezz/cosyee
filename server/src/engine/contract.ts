@@ -167,6 +167,8 @@ export interface EngineProcessInfo {
   sole?(): boolean;
 }
 
+export type SessionParent = { sessionId?: string; toolUseId?: string; taskId?: string };
+
 export interface EngineSession {
   readonly sessionId: string;
   readonly machine: string;
@@ -192,6 +194,8 @@ export interface EngineSession {
   context(): Promise<EngineContextUsage | null>;
   /** 当前底层子进程的 PID 与独占信息；未启动或无效时返回 null */
   processInfo?(): EngineProcessInfo | null;
+  /** 仅用于缺失父会话号时的任务号更新或经核对后的父身份回填；持久化失败时可用 fallback 兜底本次启动。 */
+  syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
   /** 可选能力；未声明抛 UNSUPPORTED */
   invoke<C extends keyof CapabilityOps, O extends keyof CapabilityOps[C]>(
     cap: C,
@@ -247,7 +251,7 @@ export interface AdoptedSession {
   accountId: string;
   cwd: string;
   kind?: SessionKind;
-  parent?: { sessionId: string; taskId?: string };
+  parent?: { sessionId?: string; taskId?: string };
   model?: string;
   effort?: string;
   title?: string;
@@ -398,7 +402,7 @@ export interface DriverStart {
   resources: ResolvedResources;
   kind: SessionKind;
   /** 委派的发起会话与任务，供子进程身份使用 */
-  parent?: { sessionId: string; taskId?: string };
+  parent?: { sessionId?: string; taskId?: string };
   unattended: boolean;
   ephemeral: boolean;
   /** 有值为续接 */
@@ -463,6 +467,8 @@ export interface DriverSession {
   context?(): Promise<EngineContextUsage | null>;
   /** 当前底层子进程的 PID 与独占信息；未启动或无效时返回 null */
   processInfo?(): EngineProcessInfo | null;
+  /** 仅用于缺失父会话号时的任务号更新或经核对后的父身份回填；持久化失败时可用 fallback 兜底本次启动。 */
+  syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
   /** 回退和分叉传 anchor 而不是 messageId；分叉返回新的原生会话 */
   rewind?(to: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
   /** 核对没等到结果的回退。真表示原生会话已在回退后的状态，假表示没有执行；未实现等于没有执行 */

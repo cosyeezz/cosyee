@@ -1,7 +1,7 @@
 import type {
   AccountRef, ConfigureSession, EngineContent, EngineSessionInfo, EngineType, OpenSession, ResourcePolicy,
 } from '@cosyee/shared';
-import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
+import { EngineFault, fault, type EngineRegistry, type EngineSession, type SessionParent } from '../contract.js';
 
 export interface Target {
   type: EngineType;
@@ -9,7 +9,7 @@ export interface Target {
   accountId?: string;
 }
 
-export type NewSession = Target & Omit<OpenSession, 'account' | 'kind' | 'unattended' | 'ephemeral'>;
+export type NewSession = Target & Omit<OpenSession, 'account' | 'kind' | 'unattended' | 'ephemeral' | 'parent'> & { parent?: SessionParent };
 export type Binding = { session: EngineSession; info: EngineSessionInfo };
 
 export function accountRef(target: Target, machine: string): AccountRef | undefined {
@@ -34,7 +34,7 @@ export async function openSession(
   const { type, machine, accountId, ...spec } = options;
   const engine = await registry.get(type, machine);
   const session = await engine.open({
-    ...spec, account: accountRef({ type, machine, accountId }, engine.machine), kind,
+    ...spec, parent: spec.parent as OpenSession['parent'], account: accountRef({ type, machine, accountId }, engine.machine), kind,
     unattended: kind !== 'chat', ephemeral: kind === 'oneshot',
   });
   beforeInfo?.(session);

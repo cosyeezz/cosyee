@@ -106,7 +106,7 @@ export class LocalEngine implements Engine {
     });
   }
 
-  request(o: OpenSession & { account: AccountRef }): ResourceRequest {
+  request(o: Omit<OpenSession, 'parent'> & { account: AccountRef }): ResourceRequest {
     return { type: this.type, accountId: o.account.accountId, cwd: o.cwd, sessionId: o.sessionId,
       kind: o.kind ?? 'chat', policy: o.resources, systemPrompt: o.systemPrompt,
       ephemeral: !!o.ephemeral, unattended: !!o.unattended };

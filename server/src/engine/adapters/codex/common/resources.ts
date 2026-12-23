@@ -14,12 +14,16 @@ export type Emit = (event: DriverEvent) => void;
 export type Family = 'codex' | 'agy';
 export const caller = (id: string) => 's' + createHash('sha1').update(id).digest('hex').slice(0, 14);
 
-/** 子进程身份。委派用发起会话、任务号和任务级浏览器标识，须与 DelegateJobs 的登记一致；其他会话用自身编号。 */
+/** 子进程身份。委派用发起会话、任务号和任务级浏览器标识（缺父会话号时省略 COSYEE_SESSION_ID，缺任务号时退回 browserCallerOf(sessionId)）；自动化用自身编号加委派级浏览器标识；其他会话用自身编号与会话级标识。 */
 export function identityEnv({ sessionId, kind, parent }: Pick<DriverStart, 'sessionId' | 'kind' | 'parent'>): Record<string, string> {
+  if (kind === 'automation') return { COSYEE_SESSION_ID: sessionId, COSYEE_BROWSER_CALLER: browserCallerOf(sessionId) };
   if (kind !== 'delegate') return { COSYEE_SESSION_ID: sessionId, COSYEE_BROWSER_CALLER: caller(sessionId) };
   const task = parent?.taskId;
-  return { COSYEE_SESSION_ID: parent?.sessionId ?? sessionId, COSYEE_TASK_ID: task ?? sessionId,
-    COSYEE_BROWSER_CALLER: task ? browserCallerOf(task) : caller(sessionId) };
+  return {
+    ...(parent?.sessionId ? { COSYEE_SESSION_ID: parent.sessionId } : {}),
+    ...(task ? { COSYEE_TASK_ID: task } : {}),
+    COSYEE_BROWSER_CALLER: browserCallerOf(task ?? sessionId),
+  };
 }
 
 export const natives: Record<Family, Record<string, string[]>> = {

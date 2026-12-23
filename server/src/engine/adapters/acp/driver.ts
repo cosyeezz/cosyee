@@ -97,7 +97,7 @@ export class AcpSession extends Session {
   async boot(compact?: EngineContextUsage) {
     const s = this.spec;
     const env = environment(s.account);
-    if (s.kind === 'delegate') Object.assign(env, identityEnv(s));
+    if (s.kind === 'delegate' || s.kind === 'automation') Object.assign(env, identityEnv(s));
     const extra: Json = {};
     const text = this.type === 'kirocli' ? '' : systemText(s);
     let args: string[];

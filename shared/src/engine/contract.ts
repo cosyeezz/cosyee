@@ -279,7 +279,7 @@ export interface OpenSession {
   systemPrompt?: string;
   resources?: ResourcePolicy;
   kind?: SessionKind;
-  parent?: { sessionId: string; toolUseId?: string; taskId?: string };
+  parent?: { sessionId?: string; toolUseId?: string; taskId?: string };
   title?: string;
   /** 无人答复（委派、自动化）：提问类和计划类工具必须从模型工具表里去掉 */
   unattended?: boolean;
