@@ -69,13 +69,15 @@ process.stdin.on('data', d => {
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model: 'sonnet', tools: [] });
       say('回复:' + text);
-      held = /HOLD|ASK|TOOL/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
+      held = /HOLD|ASK|TOOL|BUSY_EXIT/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
       if (text.includes('TOOL')) tool('Bash', { command: 'sleep' });
       if (text.includes('ASK')) {
         const input = { questions: [{ question: '选哪个', header: '选', multiSelect: false, options: [{ label: '甲', description: '' }, { label: '乙', description: '' }] }] };
         const toolId = tool('AskUserQuestion', input);
         send({ type: 'control_request', request_id: 'card-' + toolId, request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input, tool_use_id: toolId } });
       }
+      if (text.includes('BUSY_EXIT')) setTimeout(() => process.exit(1), 150);
+      if (text.includes('IDLE_EXIT')) setTimeout(() => process.exit(1), 150);
       if (!held) done();
     } else if (m.type === 'control_response') {
       trace({ answer: m.response.response && m.response.response.behavior });

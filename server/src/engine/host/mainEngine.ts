@@ -445,7 +445,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       case 'notice': change(status, event.data.message); return;
       case 'closed':
         evolveMonitor.onEvent(event);
-        if (event.data.error && !prior.error) stop(event.data.error);
+        if (event.data.error && !prior.error && (prior.status !== 'idle' || status !== 'idle' || !!prior.turn || compaction.active)) stop(event.data.error);
         // configure 可能内部关闭并重开驱动。用命令尾部的最新状态区分换代和终止。
         if (!closing) void chain.then(() => {
           // 停止回合只能靠退出进程时，运行时会自己重启，把排队消息发出去。
