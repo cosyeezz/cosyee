@@ -28,7 +28,7 @@ export function Saving({ value: p }: { value: Persistence }) {
     <div className="cz-history-line">
       {(p.bytes != null || p.limitBytes != null) && <span>占用 {bytes(p.bytes)} / {bytes(p.limitBytes)}</span>}
       {p.lastWriteAt != null && <span>最后保存 {time(p.lastWriteAt)}</span>}
-      {p.windowMs != null && <span>意外中断最多丢失 {p.windowMs / 1000} 秒记录</span>}
+      {p.windowMs != null && <span>意外中断时，最近约 {p.windowMs / 1000} 秒的记录可能尚未保存</span>}
       {p.lost != null && <span>已丢弃 {p.lost} 条</span>}
     </div>
   </>;

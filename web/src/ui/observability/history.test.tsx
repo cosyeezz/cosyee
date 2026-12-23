@@ -82,7 +82,7 @@ it('先发现指标，再按 id 查询，切换范围和次数指标', async () 
 it('启停用汇总而非运行条数，展示保存、重建与恢复的处置状态', async () => {
   await mount();
   for (const text of ['启动 12 次 · 正常关闭 8 次 · 意外中断 3 次', '本次运行', '意外中断 · 启动', '最后在线', '结束',
-    '已保存到监控库', '1\u00a0KiB / 1\u00a0MiB', `最后保存 ${new Date(5000).toLocaleString()}`, '11 秒', '已丢弃 3 条', '已改名保留并新建空库', '已确认', '已静音']) {
+    '已保存到监控库', '1\u00a0KiB / 1\u00a0MiB', `最后保存 ${new Date(5000).toLocaleString()}`, '意外中断时，最近约 11 秒的记录可能尚未保存', '已丢弃 3 条', '已改名保留并新建空库', '已确认', '已静音']) {
     expect(host.textContent).toContain(text);
   }
   expect(get('确认告警 a').hasAttribute('disabled')).toBe(true);
@@ -112,7 +112,7 @@ it.each([[400, '现场明细已过期或被清理'], [403, '无权查看现场�
 it('库损坏且无法新建时不说已新建', async () => {
   await render(<Saving value={{ state: 'degraded', reason: 'corrupt', recovered: true }} />);
   expect(host.textContent).toContain('未能新建');
-  expect(host.textContent).not.toMatch(/已改名|最多丢失/);
+  expect(host.textContent).not.toMatch(/已改名|最多丢失|可能尚未保存/);
 });
 
 it.each([['off', '监控库未启用'], ['open', '监控库打不开'], ['full', '磁盘空间不足'], ['io', '写入失败'],
