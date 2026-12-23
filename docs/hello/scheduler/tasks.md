@@ -28,6 +28,7 @@ paths:
 ## 踩坑
 
 - Claude 已回复且汇报成功，运行仍超时。Runner 正常收尾和进程退出都会在回调前清空缓冲区。通过 `TurnEndInfo.turnEvents` 保留本轮事件，Manager.notifyTurnEnd 从中提取最后一条用户消息的 ID 和回复，执行器只接受与 runId 匹配的回合。
+- Claude 定时投递返回 `sent` 后，宿主用 `finally` 归还本次账号占用，涵盖回读、接受回调、订阅和撤回。异常不删投递标记。同一 runId 只发一次；中止时共用一次撤回，撤回出错再查终态，无从确认则端口返回 `unknown`。调度层仍按中止原因记 cancelled 或 timeout；超时退避另用新 runId，旧消息没撤回时两条都可能执行。
 - `schedule report` 仅暂存状态和摘要。runPayload 等执行器返回后合并汇报，超时中止时仍判 timeout。
 
 ## 路由

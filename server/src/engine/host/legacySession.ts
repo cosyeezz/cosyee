@@ -102,7 +102,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     const s = r.sessionId;
     let first = probe(s, r.runId, true);
     let accountId: string | undefined;
-    let release = () => {};
+    let release: (() => void) | undefined;
     if (first.kind === 'ended') return ended(first, s, false);
     if (first.kind === 'cancelled') return { state: 'cancelled' };
     if (first.kind === 'absent') {
@@ -122,36 +122,48 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
       }
       accountId = sent.accountId;
       release = sent.release;
-      first = probe(s, r.runId, true);
     }
-    r.onAccepted(accountId);
-    let wake: (() => void) | undefined;
-    const off = manager.onTurnEnd(s, () => wake?.());
-    let cancelled = false;
-    let cancelling: Promise<void> | undefined;
-    const cancel = () => {
-      cancelled = true;
-      if (cancelling) return cancelling;
+    let off: (() => void) | undefined;
+    let cancelling: Promise<boolean> | undefined;
+    async function withdraw() {
       const { id } = resolveId(s, r.runId);
       const session = deps.peek(s);
-      cancelling = (async () => {
-        if (session) await cancelMessage(session, id).catch(() => false);
-        await manager.cancelScheduledMessage(s, id).catch(() => {});
-      })();
-      return cancelling;
+      // 会话撤回失败也要清理宿主暂扣的消息。
+      try {
+        if (session) await cancelMessage(session, id);
+      } finally {
+        await manager.cancelScheduledMessage(s, id);
+      }
+      return true;
+    }
+    const cancel = () => {
+      // abort 回调不能向事件循环抛错；等待方复用同一次撤回并核对终态。
+      cancelling ??= withdraw().catch(() => false);
     };
-    if (r.signal.aborted) void cancel();
-    else r.signal.addEventListener('abort', cancel, { once: true });
     try {
+      if (release) first = probe(s, r.runId, true);
+      r.onAccepted(accountId);
+      let wake: (() => void) | undefined;
+      off = manager.onTurnEnd(s, () => wake?.());
+      if (r.signal.aborted) cancel();
+      else r.signal.addEventListener('abort', cancel, { once: true });
       let since = now();
       let last = first.kind;
       for (;;) {
-        const p = probe(s, r.runId, true);
-        if (p.kind === 'ended') return ended(p, s, cancelled, accountId);
-        if (p.kind === 'cancelled' || r.signal.aborted) {
-          if (r.signal.aborted) await cancel();
-          return { state: 'cancelled' };
+        if (cancelling) {
+          const withdrawn = await cancelling;
+          try {
+            const final = probe(s, r.runId, true);
+            if (final.kind === 'ended') return ended(final, s, true, accountId);
+            if (final.kind === 'cancelled' || withdrawn) return { state: 'cancelled' };
+          } catch {
+            return { state: 'unknown', reason: '撤回后无法核实消息状态' };
+          }
+          return { state: 'unknown', reason: '消息撤回失败，未确认最终状态' };
         }
+        const p = probe(s, r.runId, true);
+        if (p.kind === 'ended') return ended(p, s, false, accountId);
+        if (p.kind === 'cancelled') return { state: 'cancelled' };
         if (p.kind !== last) { since = now(); last = p.kind; }
         const waited = now() - since;
         if (p.kind === 'reserved' && waited >= RESERVED_MS) return { state: 'unknown', reason: '消息投递结果长时间未确认' };
@@ -160,9 +172,12 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
         await sleep(pollMs, r.signal, fn => { wake = fn; return () => { wake = undefined; }; });
       }
     } finally {
-      r.signal.removeEventListener('abort', cancel);
-      off();
-      release();
+      try {
+        r.signal.removeEventListener('abort', cancel);
+        off?.();
+      } finally {
+        release?.();
+      }
     }
   }
 

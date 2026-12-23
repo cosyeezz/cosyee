@@ -3,7 +3,11 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineQueueItem, EngineTurn } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions } from '../../delegate/backend.js';
-import type { LegacyTurnRequest } from '../../scheduler/legacySession.js';
+import { SqliteSchedulerPersist } from '../../scheduler/db.js';
+import { Scheduler } from '../../scheduler/engine.js';
+import { specInput } from '../../scheduler/fixtures.js';
+import { createLegacyAgent, type LegacyTurnRequest } from '../../scheduler/legacySession.js';
+import { ScheduleService } from '../../scheduler/tasks.js';
 import { Store } from '../runtime/store.js';
 import { createLegacySessionPort, type LegacySessionDeps } from './legacySession.js';
 
@@ -93,6 +97,113 @@ it('Claude：投递一次，按消息所在回合取结果，重复调用不再�
   await expect(t.port.run(t.request())).resolves.toEqual({ state: 'done', text: '结果' });
   expect(t.manager.deliverScheduledTurn).toHaveBeenCalledTimes(1);
 });
+
+it.each(['回读', 'onAccepted', 'onTurnEnd', '已中止时读回执'])('Claude：投递后%s抛错仍归还一次，保留标记且不重投', async step => {
+  const t = setup();
+  const error = new Error(step);
+  const fail = () => { throw error; };
+  const ac = new AbortController();
+  const release = vi.fn();
+  t.manager.deliverScheduledTurn.mockImplementationOnce(async () => {
+    if (step === '回读') vi.spyOn(t.store, 'turnOfMessage').mockImplementationOnce(fail);
+    return { state: 'sent', accountId: 'acc', release };
+  });
+  if (step === 'onTurnEnd') t.manager.onTurnEnd.mockImplementationOnce(fail);
+  if (step === '已中止时读回执') t.manager.onTurnEnd.mockImplementationOnce(() => {
+    vi.spyOn(t.store.receipts, 'stateOf').mockImplementationOnce(fail);
+    return () => true;
+  });
+  const pending = t.port.run(t.request({ signal: ac.signal, onAccepted() {
+    if (step === 'onAccepted') fail();
+  } }));
+  if (step === '已中止时读回执') ac.abort();
+  const result = await pending.catch(e => e);
+  expect(t.store.intents('schedule', 's').map(row => row.id)).toEqual(['run-1']);
+  await expect(t.port.run(t.request())).resolves.toMatchObject({ state: 'unknown' });
+  expect(t.manager.deliverScheduledTurn).toHaveBeenCalledTimes(1);
+  expect(release).toHaveBeenCalledTimes(1);
+  if (step === '已中止时读回执') expect(result).toMatchObject({ state: 'unknown', reason: expect.stringContaining('撤回') });
+  else expect(result).toBe(error);
+});
+
+async function checkUnhandled(run: () => Promise<void>) {
+  const errors: unknown[] = [];
+  const uncaught = (error: unknown) => { errors.push({ uncaughtException: error }); };
+  const rejected = (error: unknown) => { errors.push({ unhandledRejection: error }); };
+  process.on('uncaughtException', uncaught);
+  process.on('unhandledRejection', rejected);
+  try {
+    await run();
+  } finally {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    process.off('uncaughtException', uncaught);
+    process.off('unhandledRejection', rejected);
+    expect(errors).toEqual([]);
+  }
+}
+
+it('Claude：等待途中中止读回执抛错，无未捕获异常或拒绝，撤回未确认', () => checkUnhandled(async () => {
+  const t = setup();
+  const ac = new AbortController();
+  const pending = t.port.run(t.request({ signal: ac.signal }));
+  await until(() => t.accepted.length === 1);
+  vi.spyOn(t.store.receipts, 'stateOf').mockImplementationOnce(() => { throw new Error('中止读回执失败'); });
+  ac.abort();
+  const result = await pending;
+  expect(t.released).toEqual(['run-1']);
+  expect(result).toMatchObject({ state: 'unknown', reason: expect.stringContaining('撤回') });
+  expect(t.manager.cancelScheduledMessage).not.toHaveBeenCalled();
+}));
+
+it.each(['已结束', '未结束', '再查抛错', '会话撤回抛错', '会话未命中'])('Claude：撤回后核对结果：%s', async step => {
+  const t = setup();
+  const ac = new AbortController();
+  const session = { unqueue: vi.fn(async () => {
+    if (step === '会话撤回抛错') throw new Error('会话撤回失败');
+    return false;
+  }), state: () => ({}) };
+  const port = createLegacySessionPort({ store: t.store, manager: t.manager, backendFor: () => null,
+    peek: () => session as unknown as ReturnType<LegacySessionDeps['peek']> });
+  t.manager.cancelScheduledMessage.mockImplementationOnce(async () => {
+    if (step.startsWith('会话')) return;
+    if (step === '已结束') t.engine.end(t.engine.start('run-1'), 'ok', '完成');
+    if (step === '再查抛错') vi.spyOn(t.store, 'turnOfMessage').mockImplementationOnce(() => { throw new Error('读库失败'); });
+    throw new Error('宿主撤回失败');
+  });
+  const pending = port.run(t.request({ signal: ac.signal }));
+  await until(() => t.accepted.length === 1);
+  ac.abort();
+  const result = await pending;
+  expect(session.unqueue).toHaveBeenCalledTimes(1);
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledTimes(1);
+  expect(t.released).toEqual(['run-1']);
+  if (step === '已结束') expect(result).toEqual({ state: 'done', text: '完成', accountId: 'acc' });
+  else if (step === '会话未命中') expect(result).toEqual({ state: 'cancelled' });
+  else expect(result).toMatchObject({ state: 'unknown', reason: expect.stringContaining('撤回') });
+});
+
+it('ScheduleService：Claude 超时撤回抛错仍记录 timeout 和原摘要，无未捕获异常或拒绝', () => checkUnhandled(async () => {
+  const t = setup();
+  t.manager.cancelScheduledMessage.mockRejectedValueOnce(new Error('宿主撤回失败'));
+  const engine = new Scheduler();
+  const options = { toolkitCommand: 'cosyee-toolkit' };
+  const service = new ScheduleService({
+    db: new SqliteSchedulerPersist(':memory:'), engine, ...options,
+    manager: { sendNotice: async () => true } as never, vault: { revealParam: () => null },
+    workspaces: { list: () => ({ list: [] }) } as never, peers: { selfName: () => 'me' },
+    backendFor: () => t.backend as never, defaultClaudeAccount: () => 'acc', broadcast: () => {},
+    runAgent: createLegacyAgent(t.port, options) as never,
+  });
+  try {
+    service.start();
+    const { id } = service.create(specInput({ timeoutMs: 50, payload: { kind: 'agent', prompt: '检查', cwd: '/work',
+      backend: 'claude', session: 'reuse', sessionId: 's', account: 'acc' } }));
+    await engine.runNow('user:' + id);
+    await until(() => t.released.length === 1);
+    expect(t.manager.cancelScheduledMessage).toHaveBeenCalledTimes(1);
+    expect(service.runs(id, 10)).toMatchObject([{ status: 'timeout', summary: '定时任务执行超时' }]);
+  } finally { service.close(); }
+}));
 
 it('Claude：回合没有正文时从回合帧取顶层回答', async () => {
   const t = setup();
