@@ -8,7 +8,7 @@
 - Windows 私有命名管道 → private-pipe.md
 - 网络出口、Namespace 绑定、拓扑预览与应用、解绑排空、订阅节点、Kiro 多实例 → topology.md
 - Codex/Pi V2 委派与隔离出口（开发副本） → vm-delegates.md
-- 主会话监控与暂停、七引擎委派、Agy 压缩恢复、宿主工具与旧卡重启答复、队列与恢复、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用与模型代次缓存、自动化归属与通知 → local-dual.md
+- 主会话监控与暂停、七引擎委派、Agy 压缩恢复、宿主工具与旧卡重启答复、队列与恢复、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用、实际模型与代次缓存、自动化归属与通知 → local-dual.md
 - 能力目录、四态、搜索与授权 → capabilities.md
 - Skill 加载与同步 → skills.md
 - Usage 计量、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md

@@ -7,10 +7,10 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
-import { buildClaudeTranslateArgs, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
+import { buildClaudeTranslateArgs, createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import { StateStore } from '../workspaces.js';
 import { TestStores } from '../../test-setup/state-stores.js';
-import { createClaudeOneShot } from './triggerEval.js';
+import { createClaudeOneShot, type ClaudeOneShotDeps } from './triggerEval.js';
 
 const stores = new TestStores();
 const temps: string[] = [];
@@ -38,7 +38,7 @@ describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
     expect(withEffort[idx + 1]).toBe('high');
   });
 
-  function fakeDeps(dir: string, spawned: { args: string[] }[], prepared: string[], candidatesFor: (group: string) => string[]): ClaudeTranslateDeps {
+  function fakeDeps(dir: string, spawned: { args: string[] }[], prepared: string[], candidatesFor: (group: string) => string[]): ClaudeOneShotDeps {
     const fakeSpawn = ((_cmd: string, args: string[]) => {
       spawned.push({ args: [...args] });
       const proc = new EventEmitter() as unknown as ReturnType<NonNullable<ClaudeTranslateDeps['spawn']>>;
@@ -54,7 +54,7 @@ describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
       return proc;
     }) as NonNullable<ClaudeTranslateDeps['spawn']>;
 
-    return {
+    const deps: ClaudeTranslateDeps = {
       claudePath: () => 'claude',
       candidates: (r) => candidatesFor(r.group),
       prepare: (id) => {
@@ -65,6 +65,7 @@ describe('触发评估 createClaudeOneShot 与 effort 透传', () => {
       spawn: fakeSpawn,
       kill: () => {},
     };
+    return { candidates: deps.candidates, factory: { create: (route, opts) => createClaudeRunner(deps, route, opts) } };
   }
 
   it('按 claude → api → kiro 自动选号，使用指定模型；claude 无号时落到 api', async () => {

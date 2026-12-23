@@ -6,4 +6,4 @@
 - apply 预算、路径前缀、spec 软上限 → structure.md
 - 成长名单、上报页脚 → growth.md
 - CLI 信封与日志 → cli-envelope.md
-- Skill 五阶段、上游、触发评估、会话与最大化 → skill-opt.md
+- Skill 五阶段、上游、触发评估与待接线文本工厂、会话与最大化 → skill-opt.md

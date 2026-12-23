@@ -1,9 +1,8 @@
 // 自研 Skill 触发评估：不用官方 run_eval.py（select.select 在 Windows 不可用，且 claude -p 会加载真实插件污染结果）。
-// 复用服务端已有的一次性模型调用工具（server/src/translate/claudeRunner.ts createClaudeRunner，干净空目录、禁工具/slash/MCP/setting-sources），
+// 通过注入的新引擎一次性工厂调用模型，
 // 给模型一份「可用 skill 列表」（全部内置 + 自装 skill 的 name + description，目标 skill 换为候选 description），
 // 问处理该用户请求时第一个会加载哪个 skill（或不加载），按 JSON 解析；并发限 4。
 import { TRIGGER_PASS_BAR, type SkillTriggerEvalInput, type SkillTriggerEvalResult } from '@cosyee/shared';
-import { createClaudeRunner, type ClaudeTranslateDeps } from '../translate/claudeRunner.js';
 import type { TextRouteStep, TranslateRun, TranslateRunnerFactory } from '../translate/engine.js';
 import { EvolveValidationError } from './apply.js';
 import { isEvaluableSkillTarget, readSkillEffectiveFiles } from './skillOpt.js';
@@ -92,13 +91,13 @@ export function matchesTargetSkill(picked: string | null, target: string): boole
   return false;
 }
 
-/** 旧运行器依赖；或新引擎的运行器工厂加同一套候选账号 */
-export type ClaudeOneShotDeps = ClaudeTranslateDeps | {
+/** 工厂和触发评估共用同一套候选账号。 */
+export type ClaudeOneShotDeps = {
   factory: TranslateRunnerFactory;
   candidates(route: TextRouteStep): readonly string[];
 };
 
-/** 基于 translate/claudeRunner.ts 构造一次性模型调用器（优先 claude 订阅组，其次 api / kiro，默认 haiku） */
+/** 基于新引擎工厂构造一次性模型调用器（优先 claude 订阅组，其次 api / kiro，默认 haiku） */
 export function createClaudeOneShot(
   deps: ClaudeOneShotDeps,
   model: string | null = 'haiku',
@@ -113,7 +112,7 @@ export function createClaudeOneShot(
   ): Promise<string> => {
     signal.throwIfAborted();
     const options = { systemPrompt, rawMessage: true };
-    const runner = 'factory' in deps ? deps.factory.create(route, options) : createClaudeRunner(deps, route, options);
+    const runner = deps.factory.create(route, options);
     const ac = new AbortController();
     const onAbort = () => ac.abort();
     signal.addEventListener('abort', onAbort, { once: true });

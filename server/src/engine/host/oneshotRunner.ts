@@ -57,6 +57,8 @@ export interface EngineRunnerFactoryOptions {
   /** 未指定思考强度时用的档位。使用 candidates 时缺省为 oneshotDefaultEffort。 */
   defaultEffort?: (backend: string) => string | undefined;
   accountKind?: (backend: string, accountId: string) => LedgerAccountKind | null | undefined;
+  /** 只展示引擎实际报告的模型，不用请求参数或会话绑定兜底。 */
+  actualModelOnly?: boolean;
   log?: (msg: string) => void;
 }
 
@@ -396,7 +398,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       const cached = picked ? {} : readCache(route, exclude);
       let accountId: string | undefined = picked?.accountId ?? cached.accountId;
       let selectedAccount: EngineAccountInfo | undefined = cached.account;
-      let modelLabel: string | undefined = typeof route.model === 'string' && route.model ? route.model : undefined;
+      let modelLabel: string | undefined = !deps.actualModelOnly && typeof route.model === 'string' && route.model ? route.model : undefined;
       let disposed = false;
       let readySettled = false;
       let used = false;
@@ -456,6 +458,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           } catch { /* 会话已失效时由事件流/run 报错 */ }
           try {
             for await (const event of current.events(undefined, { signal: ac.signal })) {
+              // Pi 在预热时通过 settings 报告实际模型，早于本轮的事件订阅。
+              if (deps.actualModelOnly && route.backend === 'pi' && event.kind === 'settings' && event.data.model) {
+                modelLabel = event.data.model;
+              }
               if (event.kind !== 'closed') continue;
               if (!disposed) resolveExited(closedReason(event.data));
               return;
@@ -522,7 +528,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           bindingRef = binding;
           accountId = binding.info.account.accountId;
           selectedAccount = accounts.find((a) => a.ref.accountId === accountId) ?? selectedAccount;
-          if (!modelLabel && binding.info.model) modelLabel = binding.info.model;
+          if (!deps.actualModelOnly && !modelLabel && binding.info.model) modelLabel = binding.info.model;
 
           const ac = new AbortController();
           monitorAbort = ac;
@@ -628,7 +634,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           if (end.outcome !== 'ok') throw fault('CANCELLED', '翻译请求未完成');
           const finalText = end.text ? end.text : fullText ?? text;
           if (!emitted && finalText) emit(finalText);
-          const model = modelName ?? binding.info.model ?? modelLabel;
+          const model = modelName ?? (deps.actualModelOnly ? modelLabel : binding.info.model ?? modelLabel);
           return { text: finalText, ...(model ? { model } : {}) };
         } catch (e) {
           if (!r.signal.aborted && !current()) throw new StaleTranslateAccountError();
