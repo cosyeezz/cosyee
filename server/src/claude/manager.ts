@@ -866,6 +866,8 @@ export class Manager {
   private sendOrigins = new Map<string, Client>();
   /** 新会话已登记、但还没有消息被引擎接收：会话 → 仍在途的用户消息。全部确定失败时退回草稿 */
   private unstarted = new Map<string, Set<string>>();
+  /** 首条消息全部失败后退回草稿、从未成功开过轮的会话；允许在再次发送前改绑引擎 */
+  private revertedDrafts = new Set<string>();
   /** 随首条消息失败一起作废的实例，它迟到的停止事件不能给草稿排上自动重试 */
   private abandoned = new WeakSet<MainEngine>();
   /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
@@ -3073,6 +3075,7 @@ export class Manager {
     const binding = this.engines?.has(id) ? this.knownBinding(id) : undefined;
     if (binding?.nativeId) this.engines!.set(id, { engine: binding.engine, accountId: binding.accountId });
     this.drafts.add(id);
+    this.revertedDrafts.add(id);
     this.profiles.unbind(id);
     this.stops?.clear(id);
     this.dual?.discard(id);
@@ -3472,6 +3475,7 @@ export class Manager {
       if (opts.isNew || this.drafts.has(id)) {
         if (own) this.unstarted.set(id, new Set());
         this.drafts.delete(id);
+        this.revertedDrafts.delete(id);
         this.profiles.bind(id, r.profileId ?? this.profiles.current().id);
       }
       if (own) this.unstarted.get(id)?.add(opts.msgId!);
@@ -5023,17 +5027,23 @@ export class Manager {
     const bound = old?.engine ?? 'claude';
     const engine = config?.engine === undefined ? bound : config.engine;
     if (!isEngineId(engine)) throw new Error('engine 不合法');
-    if (engine !== bound && (!draft || this.engines?.has(id) || (this.runners.has(id) && !this.drafts.has(id))
+    const reverted = draft && this.revertedDrafts.has(id) && this.drafts.has(id) && !old?.nativeId;
+    if (engine !== bound && (!draft || (this.engines?.has(id) && !reverted) || (this.runners.has(id) && !this.drafts.has(id))
         || this.profiles.isBound(id) || this.sessions?.locateSync?.(id))) throw new Error('不能更换已有会话引擎');
-    const requestedAccount = draft ? accountId ?? old?.accountId : old?.accountId;
+    const changingEngine = engine !== bound;
+    const requestedAccount = draft ? accountId ?? (changingEngine ? undefined : old?.accountId) : old?.accountId;
     const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
     validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id) : undefined);
-    if (draft && engine !== 'claude') {
-      if (!this.engines || (requestedAccount && requestedAccount !== account?.id) ||
-          (old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
-        throw new EngineUnavailableError('引擎账号不可用');
+    if (draft) {
+      if (engine === 'claude') {
+        if (changingEngine) this.engines?.delete(id);
+      } else {
+        if (!this.engines || (requestedAccount && requestedAccount !== account?.id) ||
+            (!changingEngine && old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
+          throw new EngineUnavailableError('引擎账号不可用');
+        }
+        this.engines.set(id, { ...(changingEngine ? {} : old), engine, accountId: account?.id });
       }
-      this.engines.set(id, { ...old, engine, accountId: account?.id });
     }
     return engine;
   }
@@ -7754,6 +7764,7 @@ export class Manager {
     if (handoff) this.endHandoff(id, handoff);
     this.drafts.delete(id);
     this.unstarted.delete(id);
+    this.revertedDrafts.delete(id);
     if (!opts?.ghost) this.decisionStore?.delete(id);
     this.toolResults?.deleteSession(id);
     this.cwdOf.delete(id);

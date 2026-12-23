@@ -252,7 +252,8 @@ export default function extension(pi) {
 
   pi.on('tool_call', async ({ toolName, input }) => {
     try {
-      const readOnly = pi.getAllTools().find(t => t.name === toolName)?.annotations?.readOnlyHint === true;
+      const matched = pi.getAllTools().filter(t => t.name === toolName);
+      const readOnly = matched.length > 0 && matched.every(t => t.annotations?.readOnlyHint === true);
       const reason = await request('gate', { toolName, input, readOnly });
       if (reason) return { block: true, reason };
     } catch {

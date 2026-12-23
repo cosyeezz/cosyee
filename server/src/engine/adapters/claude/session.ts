@@ -371,12 +371,23 @@ export class ClaudeSession implements DriverSession {
     cli.respond(id);
   }
 
-  /** 每次现查，服务重连后工具声明可能变化；查不到按会改动处理。 */
+  /** 每次现查，服务重连后工具声明可能变化；查不到或归属不明按会改动处理。 */
   private async declaredReadOnly(cli: ClaudeCli, id: string) {
     try {
       const status = await cli.request('mcp_status', {}, 5000);
-      return (status.mcpServers ?? []).some((server: Json) => (server.tools ?? []).some((tool: Json) =>
-        typeof tool?.name === 'string' && (tool.name === id || toolId(server.name, tool.name) === id) && declaredReadOnly(tool)));
+      const matched: Json[] = [];
+      for (const server of status.mcpServers ?? []) {
+        if (typeof server?.name !== 'string' || !server.name || server.name === 'cosyee') continue;
+        const prefix = toolId(server.name, '');
+        if (!id.startsWith(prefix)) continue;
+        const toolName = id.slice(prefix.length);
+        for (const tool of server.tools ?? []) {
+          if (typeof tool?.name === 'string' && (tool.name === toolName || tool.name === id)) {
+            matched.push(tool);
+          }
+        }
+      }
+      return matched.length > 0 && matched.every(declaredReadOnly);
     } catch {
       return false;
     }
