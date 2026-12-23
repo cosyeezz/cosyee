@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES } from '@cosyee/shared';
-import { createLedger } from '../ledger/service.js';
 import type { LedgerRequest } from '../ledger/sink.js';
 import { Store } from '../storage/v1/core.ts';
 import { openUsageHost } from './host.ts';
+import { createReferenceLedger } from './reference.fixture.ts';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 type Host = Awaited<ReturnType<typeof openUsageHost>>;
@@ -173,12 +173,11 @@ it('冷热联合：24小时门槛、UTC月分库、归档前后与重启一致�
     expect(readdirSync(coldDir).filter(f => f.startsWith('part-'))).toEqual([]);
 
     // 旧账本：summary 的请求数和 token、明细（sessionRequests）与旧口径一致
-    const old = createLedger({
+    const old = createReferenceLedger({
       path: join(dir, 'old-ledger.sqlite'),
       prices: () => TABLE,
       accountInfo: () => ({ name: null }),
       now: () => NOW,
-      onCommitted: () => {},
     });
     try {
       for (const row of rows) old.sink.record(row);

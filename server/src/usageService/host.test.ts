@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES } from '@cosyee/shared';
 import { ledger, type LedgerRequest } from '../ledger/sink.js';
-import { LedgerStore } from '../ledger/store.js';
+import { LegacyFixture } from './legacy.fixture.ts';
 import { startServer } from '../server.js';
 import type { Ledger } from './ledger.ts';
 import type { Store } from '../storage/v1/core.ts';
@@ -102,7 +102,7 @@ it('真实服务以新账本为准，重复及跨重启修订只计一次，界�
 
 it('只有界面可以发起切换，不能允许缺笔，切换后不能重复执行', async () => {
   const dir = temp();
-  const store = new LedgerStore({ path: path.join(dir, 'usage-ledger.sqlite') });
+  const store = new LegacyFixture({ path: path.join(dir, 'usage-ledger.sqlite') });
   try { store.record(row); store.flush(); } finally { store.close(); }
   const srv = await startServer({ stateFile: path.join(dir, 'state.json'), port: 0, webDist: null, usageV2: true });
   try {
@@ -132,7 +132,7 @@ it('队列满、回调抛错、查证未决均不影响旧账本，未知只查�
   const receipt = vi.fn(async () => 'unknown');
   const mirror = createLegacySink({ db: { hot: { read: async () => ({ status: 'committed', rows: [[]] }) } },
     submit, receipt } as unknown as Ledger, { capacity: 1 });
-  const store = new LedgerStore({ path: ':memory:', onCommitted: r => {
+  const store = new LegacyFixture({ path: ':memory:', onCommitted: r => {
     if (r.id === 'error') throw Error('测试回调异常');
     mirror.record(r);
   } });
@@ -178,7 +178,7 @@ it('漏记按旧账本补录：首次开启不导入历史，重启补缺口，�
   const day = 86_400_000;
   let time = row.at;
   let mirror: ReturnType<typeof createLegacySink> | undefined;
-  const store = new LedgerStore({ path: ':memory:', now: () => time, onCommitted: r => mirror?.record(r) });
+  const store = new LegacyFixture({ path: ':memory:', now: () => time, onCommitted: r => mirror?.record(r) });
   const add = (id: string, at: number) => { store.record({ ...row, id, at }); };
   const open = (capacity?: number) => {
     mirror = createLegacySink(fake, { capacity, checkpoint, now: () => time });

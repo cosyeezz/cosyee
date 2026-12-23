@@ -122,6 +122,8 @@ type EngineOptions = Pick<UsageLedgerOptions, 'registry' | 'accountKind' | 'meta
 
 /** 新账本为准：所有用量和额度快照直接写这里，不经过旧账本。 */
 export async function openOfficialUsageHost(o: HostOptions & {
+  /** 自动迁入入口在写完成标记前核对；原入口仍由手动切换流程核对。 */
+  verifyImport?: boolean;
   price: () => PriceTable;
   accountInfo?: (backend: LedgerBackend, account: string) => { name: string | null } | null;
 }) {
@@ -133,7 +135,7 @@ export async function openOfficialUsageHost(o: HostOptions & {
     core.attach(() => shared.db.close());
     const intake = createIntake({ ledger, outbox: createOutbox(shared), now: o.now });
     core.attach(intake.stop);
-    const migration = createMigration({ ledger, intake, marker: path.join(o.dir, 'import.json') });
+    const migration = createMigration({ ledger, intake, marker: path.join(o.dir, 'import.json'), verify: o.verifyImport });
     const importing = new AbortController();
     core.attach(() => importing.abort());
     const reader: ReaderOptions = { prices: o.price, accountInfo: o.accountInfo ?? (() => null), now: o.now };

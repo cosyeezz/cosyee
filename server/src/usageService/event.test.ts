@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { LedgerRequest, UnknownAmount } from '../ledger/sink.js';
-import { LedgerStore } from '../ledger/store.js';
+import { LegacyFixture } from './legacy.fixture.ts';
 import { aliases, factOf, toEvent, toFact, type Fact } from './event.ts';
 import { valid } from './ledger.ts';
 import { differences, merge, rank, same } from './merge.ts';
@@ -78,7 +78,7 @@ it('同一请求的几次上报整组重放，用量、积分和实际花费都�
 
 it('没有最终值标志、等级不倒退时，合并结果与旧账本逐字段相同', () => {
   const r = random(7);
-  const store = new LedgerStore({ path: ':memory:' });
+  const store = new LegacyFixture({ path: ':memory:' });
   const expected = new Map<string, Fact>();
   try {
     for (let i = 0; i < 1500; i++) {

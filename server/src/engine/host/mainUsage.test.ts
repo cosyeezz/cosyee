@@ -18,7 +18,7 @@ import { Manager } from '../../claude/manager.js';
 import type { RunnerInit } from '../../claude/runner.js';
 import * as codex from '../../delegate/codex.js';
 import { ledger } from '../../ledger/sink.js';
-import { LedgerStore } from '../../ledger/store.js';
+import { LegacyFixture } from '../../usageService/legacy.fixture.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { DualApplication } from './application.js';
 import type { LocalDualOptions } from './assemble.js';
@@ -45,7 +45,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
   const path = join(dir, 'ledger.sqlite');
   const record = vi.spyOn(ledger, 'record');
   for (const isNew of [true, false]) {
-    const store = new LedgerStore({ path });
+    const store = new LegacyFixture({ path });
     record.mockClear().mockImplementation(r => store.record(r));
     const dual = new DualApplication(() => ({ database: join(dir, 'runtime.sqlite'), accounts: {},
       codexAccounts: { list: () => ({ list: [{ ...account, label: 'test', loggedIn: true, active: true }] }), accountFor: () => account },
