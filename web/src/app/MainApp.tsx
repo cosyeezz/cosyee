@@ -3081,9 +3081,9 @@ export function MainApp() {
   const engineDefaults = engineCatalog?.find((item) => item.type === engine)?.capabilities ?? engineView?.capabilities;
   const resourcePanel = useMemo(
     () => (engineOn && engineDefaults && (engineView || !engineLoading) ? (
-      <EngineResources key={sel?.id} type={engine} capabilities={engineDefaults} view={engineView} onSaved={reloadEngineSession} />
+      <EngineResources key={sel?.id} type={engine} defaultCwd={cwd ?? undefined} capabilities={engineDefaults} view={engineView} onSaved={reloadEngineSession} />
     ) : undefined),
-    [engineOn, engineDefaults, engineView, engineLoading, sel?.id, engine, reloadEngineSession],
+    [engineOn, engineDefaults, engineView, engineLoading, sel?.id, engine, cwd, reloadEngineSession],
   );
   const onCommitToolDraft = useCallback((apply: 'new' | 'live' | 'session') => {
     void toolDraft.commit(apply).catch(() => {});
