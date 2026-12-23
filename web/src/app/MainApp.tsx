@@ -70,6 +70,7 @@ import { createRejectedSends } from './rejectedSends';
 import { useSendWhenReady } from './useSendWhenReady';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
+import { usePiModelVersions } from '../core/piModelVersions';
 import { routeModelSourceKey } from '../ui/context/useRouteModelSources';
 import type { Billing } from '../ui/context/UsageSection';
 import { isHiddenTurn } from '../ui/flow/format';
@@ -419,15 +420,16 @@ export function useDelegateModels(identity: string | undefined, rows: readonly A
   const cache = useMemo(() => new Map<string, {
     source: string; entry: DelegateModelsEntry; refresh: boolean;
   }>(), [identity, epoch]);
+  const versions = usePiModelVersions();
   const sources = useMemo(() => {
     const keys = new Map<string, string>();
     for (const row of rows ?? []) {
       if (row.family === 'claude' && !row.kiro) continue;
-      const source = routeModelSourceKey(row);
+      const source = routeModelSourceKey(row, versions);
       if (source !== undefined) keys.set(`${row.family === 'claude' ? 'kirocli' : row.family}:${row.id}`, source);
     }
     return keys;
-  }, [rows]);
+  }, [rows, versions]);
   const live = useRef<typeof cache>();
   const sourceRef = useRef(sources);
   const [entries, setDelegateModels] = useState<Record<string, DelegateModelsEntry>>({});
@@ -2627,7 +2629,8 @@ export function MainApp() {
   const modelSourceKey = useCallback((row: AccountRow | undefined) => JSON.stringify([row?.login.status, row?.login.lastLoginAt,
     row?.family === 'claude' ? [row.api, row.kiro?.models, row.codebuddy?.accountId]
       : row?.family === 'pi' ? row.provider : null]), []);
-  const modelKey = useMemo(() => modelSourceKey(usageRow), [usageRow, modelSourceKey]);
+  const piModelKey = engine === 'pi' && modelAccount ? engineAccounts.pi?.modelKeys?.get(modelAccount) : undefined;
+  const modelKey = useMemo(() => piModelKey ?? modelSourceKey(usageRow), [piModelKey, usageRow, modelSourceKey]);
   const engineData = useEngineData(engine, modelAccount, modelKey, accountIdentity);
   const rewindEnabled = engineView ? canUse(engineView.capabilities, 'rewind') : engineData.caps ? engineData.caps.rewind !== false : engine !== 'agy' && engine !== 'codex';
   const canForkMessage = engineView ? canUse(engineView.capabilities, 'fork') : engine !== 'agy' && (engineData.caps?.fork ?? engine !== 'codex');

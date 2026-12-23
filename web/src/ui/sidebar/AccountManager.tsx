@@ -146,6 +146,7 @@ interface ManagerActions {
   onDedupeDsh?: () => Promise<AccountDedupeResult>;
   onSwitchPi?: (a: PiAccountEntry) => void;
   onReloginPi?: (a: PiAccountEntry) => void;
+  onManagePiModels?: (a: PiAccountEntry) => void;
   onRenamePi?: (a: PiAccountEntry, label: string) => Promise<boolean>;
   onRemovePi?: (a: PiAccountEntry, force?: boolean) => void;
   onDedupePi?: () => Promise<AccountDedupeResult>;
@@ -1478,6 +1479,10 @@ export function AccountManager(p: AccountManagerProps) {
         disabled: isTesting,
         title: '发送一次轻量请求测试连通性',
         onSelect: () => p.onTestAccount?.('pi', a.id),
+      } : null,
+      !off && a.authType === 'custom' && p.onManagePiModels ? {
+        key: 'models', label: '管理模型', icon: 'transfer', disabled: !!a.disabled,
+        title: a.disabled ? '请先启用账号' : undefined, onSelect: () => p.onManagePiModels?.(a),
       } : null,
       !off ? { key: 'relogin', label: a.authType === 'oauth' ? '重新登录' : '更换 Key', icon: a.authType === 'oauth' ? 'refresh' : 'key', onSelect: () => p.onReloginPi?.(a) } : null,
       { key: 'rename', label: '改名', icon: 'pencil', opensInlineEditor: true, onSelect: () => setEditing(key) },
