@@ -397,6 +397,18 @@ interface HandoffOptions {
   background?: boolean;
 }
 
+/** 交接做到哪一步，存在引擎库里，断电后按它收尾。lost 只用来提示用户重新发起 */
+type HandoffStep = 'wrapping' | 'writing' | 'sending' | 'done' | 'lost';
+interface HandoffIntent {
+  cwd: string;
+  /** 整理指令的消息编号 */
+  writer?: string;
+  msgId?: string;
+  toId?: string;
+  notifications?: DelegateNotification[];
+}
+type HandoffMail = 'pending' | 'done' | { error: string } | undefined;
+
 interface ActiveHandoff {
   info: HandoffProgress;
   jobs: DelegateJobs;
@@ -409,8 +421,11 @@ interface ActiveHandoff {
   writer?: MainEngine;
   writerMessageId?: string;
   writerEnded?: boolean;
+  /** 重启后接着等送达，整理回合已不在 */
+  recovered?: boolean;
   sending?: boolean;
   msgId?: string;
+  toId?: string;
   notifications?: DelegateNotification[];
 }
 
@@ -923,6 +938,8 @@ export class Manager {
   private readonly onHandoffStarted?: (fromAccount: string, pref: HandoffPref) => void;
   /** 交接设置只属于当前请求，随整理轮和信箱投递的结果释放。 */
   private readonly activeHandoffs = new Map<string, ActiveHandoff>();
+  private readonly lostHandoffs = new Set<string>();
+  private handoffMail?: (msgId: string) => HandoffMail;
   /** 本进程已投递过的会话间消息 id（崩溃重分发 / 临时失败重试时防重复轮次） */
   private deliveredSessionMsgs = new Set<string>();
   private readonly plans?: PlanStore;
@@ -2381,7 +2398,8 @@ export class Manager {
     if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
     // 停止记录快照（紧跟 status；没有记录发 null）
     this.safeSend(client, { t: 'stop', sessionId: id, info: this.stops?.get(id) ?? null });
-    this.safeSend(client, { t: 'handoff', sessionId: id, info: this.activeHandoffs.get(id)?.info ?? null });
+    this.safeSend(client, { t: 'handoff', sessionId: id, info: this.activeHandoffs.get(id)?.info ??
+      (this.lostHandoffs.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null) });
     if (r) {
       const snap = r.snapshot();
       if (snap.events.length > 0) {
@@ -2521,6 +2539,11 @@ export class Manager {
     }
   }
 
+  /** 查交接说明有没有写进信箱、投递结果如何。没写进去返回 undefined */
+  setHandoffMail(fn: (msgId: string) => HandoffMail): void {
+    this.handoffMail = fn;
+  }
+
   /** 注入会话间消息发送入口（session_send 工具） */
   setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null): void {
     this.sessionSender = fn && (async (id, args) => {
@@ -2546,6 +2569,8 @@ export class Manager {
         // session_send 先取走设置再写信箱，写失败后本轮仍可重试。
         if (!result?.ok && this.activeHandoffs.get(id) === active) {
           active.pending = pending;
+          active.msgId = active.toId = undefined;
+          this.saveHandoff(id, active, 'writing');
           if (active.writerEnded) this.failHandoff(id, active, '交接说明发送失败');
         }
       }
@@ -2597,13 +2622,17 @@ export class Manager {
     const queued =
       this.queueStore?.read(p.toId).some((m) => m.id === p.msgId) ||
       this.runners.get(p.toId)?.queueItems().some((q) => q.id === p.msgId);
-    if (queued) {
+    // 上次已经落库但没来得及告诉原会话就断电：不再发送，只补做后面的登记。
+    const queue = this.dualFor(p.toId)?.queue;
+    const owned = queued || !!queue && (queue.owns(p.toId, p.msgId) ||
+      queue.store.intents('send', p.toId).some(item => item.id === p.msgId));
+    if (owned && !(p.createCwd && p.handoff && p.handoffFrom)) {
       this.deliveredSessionMsgs.add(p.msgId);
       return 'ok';
     }
     let cwd = this.cwdOf.get(p.toId) ?? (await this.sessions.findCwd(p.toId));
     p.signal?.throwIfAborted();
-    const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
+    const creating = (owned || !cwd) && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
     if (!cwd && !creating) {
       if (p.handoff && p.handoffFrom) this.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话缺少工作目录');
       return 'not_found';
@@ -2654,7 +2683,10 @@ export class Manager {
       }
     }
     if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
-    if (creating && (p.handoff || p.notesBundle)) {
+    if (owned) {
+      this.configs?.set(p.toId, config);
+      this.cwdOf.set(p.toId, cwd!);
+    } else if (creating && (p.handoff || p.notesBundle)) {
       const copied = this.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
       this.queueInitNote(p.toId, copied ? HANDOFF_NOTES_COPIED_NOTE : HANDOFF_DECISIONS_NOTE);
       // 整理指令在目标目录确定前发出；晚到的复制失败不能让新会话丢掉约束。
@@ -2663,7 +2695,7 @@ export class Manager {
         if (fallback) this.queueInitNote(p.toId, fallback);
       }
     }
-    this.sendInternal(p.toId, cwd!, p.text, config, {
+    if (!owned) this.sendInternal(p.toId, cwd!, p.text, config, {
       isNew: creating,
       msgId: p.msgId,
       mode: p.mode,
@@ -2671,7 +2703,7 @@ export class Manager {
     });
     this.deliveredSessionMsgs.add(p.msgId);
     if (creating) {
-      if (p.handoff && this.autoTitle) {
+      if (p.handoff && !owned && this.autoTitle) {
         try { this.autoTitle.first(p.toId, cwd!, titleSeedText(p.text, true)); }
         catch { console.warn('[title] handoff capture failed', p.toId); }
       }
@@ -2685,6 +2717,8 @@ export class Manager {
       try {
         this.onSessionCreated?.(p.toId, cwd!);
       } catch { /* 通知失败不影响投递 */ }
+      // 启动恢复已经开始时，账号可能刚刚才补上，暂存的首条消息再发一次。
+      if (owned && this.recoveryStarted) this.restoreStaged(p.toId);
     }
     return 'ok';
   }
@@ -2780,8 +2814,8 @@ export class Manager {
   }
 
   /** 跨机只消费正在整理的交接，不把本机账号设置发往对端。 */
-  takeRemoteHandoff(id: string) {
-    if (!this.activeHandoffs.get(id)?.sending || !this.takePendingHandoff(id)) return;
+  takeRemoteHandoff(id: string, sent?: { msgId: string; toId: string }) {
+    if (!this.activeHandoffs.get(id)?.sending || !this.takePendingHandoff(id, sent)) return;
     const fallback = this.handoffNotesText(id);
     try {
       return { files: this.decisionStore?.notes.exportBundle(id) ?? [], fallback };
@@ -2792,10 +2826,15 @@ export class Manager {
   }
 
   /** 一次性消费本次交接的目标。长时间整理不会让设置失效。 */
-  takePendingHandoff(id: string): HandoffChoice | null {
+  takePendingHandoff(id: string, sent?: { msgId: string; toId: string }): HandoffChoice | null {
     const active = this.activeHandoffs.get(id);
     if (!active?.pending) return null;
     const target = active.pending;
+    if (sent) {
+      // 先记下信的编号再写信箱，断电后凭它查有没有写进去。
+      this.saveHandoff(id, { ...active, ...sent }, 'sending');
+      Object.assign(active, sent);
+    }
     active.pending = undefined;
     return target;
   }
@@ -3017,6 +3056,7 @@ export class Manager {
     this.checkNotPurging(id);
     this.engineIdOf(id);
     const quota = this.isQuotaCompactActive(id);
+    if (!opts.origin && !opts.source) this.clearLostHandoff(id);
     const handoff = !opts.origin && !opts.handoff && this.activeHandoffs.get(id);
     if (handoff && !this.queueStore) throw new Error('会话正在交接，暂时无法排队');
     if (!opts.handoff && (handoff || quota || (!opts.origin && this.isHolding(id)))) {
@@ -3247,8 +3287,7 @@ export class Manager {
         const active = opts.handoff;
         if (this.activeHandoffs.get(id) !== active) return;
         // 跨过代理就绪或旧进程退出后，若恰好又开了一轮，仍在安全点投递同一条整理指令。
-        const current = this.runners.get(id);
-        if (current?.status === 'running' || current?.status === 'starting' || this.handoffTransition(id)) {
+        if (this.handoffBusy(id) || this.handoffTransition(id)) {
           void this.waitForHandoff(id, active, true).then(deliver).catch(e => this.failHandoff(id, active, String(e)));
           return;
         }
@@ -3262,7 +3301,11 @@ export class Manager {
         let messageId = opts.msgId;
         if (opts.handoff) {
           opts.handoff.writer = r;
-          if (isV2(r)) opts.handoff.writerMessageId = messageId ??= randomUUID();
+          if (isV2(r)) {
+            opts.handoff.writerMessageId = messageId ??= randomUUID();
+            this.saveHandoff(id, opts.handoff, 'writing');
+            void r.holdForHandoff(messageId).catch(() => {}); // 失败时随后的发送同样失败，由它收尾
+          }
         }
         if (opts.origin || opts.source) r.send(text, config, messageId, opts.mode, opts.origin, opts.source);
         else if (this.capabilities && isV2(r)) {
@@ -3361,20 +3404,20 @@ export class Manager {
     const out: QueueItem[] = [];
     const seen = new Set<string>();
     const handoffHeld = this.activeHandoffs.get(id)?.heldIds;
-    const push = (item: QueueItem) => {
+    const dual = this.dualFor(id);
+    const push = (item: QueueItem, runtime = false) => {
       if (seen.has(item.id)) return;
       seen.add(item.id);
       // 交接暂存沿用 restart 落盘，只在原会话的队列快照中区分。
-      out.push(item.held === 'restart' && handoffHeld?.has(item.id) ? { ...item, held: 'handoff' } : item);
+      out.push(item.held === 'restart' && handoffHeld && (runtime || handoffHeld.has(item.id)) ? { ...item, held: 'handoff' } : item);
     };
-    const dual = this.dualFor(id);
     const base = runnerItems ?? this.runners.get(id)?.queueItems?.() ?? dual?.queue.pending(id) ?? [];
     if (this.queueStore) {
       const entries = this.queueStore.read(id);
       const legacy = dual ? dual.queue.unclaimed(id, this.queueStore, entries) : entries;
       for (const item of toQueueItems(legacy)) push(item);
     }
-    for (const item of base) push(item);
+    for (const item of base) push(item, !!dual);
     for (const item of this.heldQueueItems(id)) push(item);
     return out;
   }
@@ -7923,6 +7966,7 @@ export class Manager {
       this.bindFork(data.from, id, { engine: row.account.type as EngineId, accountId: row.account.accountId, nativeId: data.nativeId });
       void this.recoverFork(id, data);
     }
+    for (const { session: id } of store.intents('handoff')) this.recoverHandoff(id);
     for (const { session: id } of store.intents('rewind')) {
       const row = store.get(id);
       if (row && this.dualFor(id)) void this.recoverRewind(id, row.cwd);
@@ -8624,17 +8668,96 @@ export class Manager {
     this.activeHandoffs.delete(id);
     this.releaseHandoffPause(id, active);
     active.jobs.endWrapUp();
+    this.finishHandoff(id, active);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
     if (info !== active.info) this.emit(id, { t: 'handoff', sessionId: id, info });
     active.info = info;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     // 交接期间的消息仍在原队列。失败时委派结果也仍处于 pending，沿原有路径补投。
-    if (active.deferred) {
+    const dual = this.dualFor(id);
+    const runner = this.runners.get(id);
+    // 引擎里的旧消息排在前面，先放行。没有进程时走启动恢复那条路。
+    if (dual && runner) runner.clearHeldForRestart();
+    if (dual && !runner) {
+      void this.deliverRecoveredQueue(id).then(() => this.restoreStaged(id));
+    } else if (active.deferred) {
       const config = this.configs?.get(id) ?? this.runners.get(id)?.config ?? this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
       this.flushPersistedQueueBeforeSend(id, active.cwd, config, false, active.heldIds);
     }
+    if (dual && runner) this.restoreStaged(id);
     void this.flushPending(id, { allowSpawn: true });
+  }
+
+  private saveHandoff(id: string, active: ActiveHandoff, step: HandoffStep) {
+    const data: HandoffIntent = { cwd: active.cwd, writer: active.writerMessageId, msgId: active.msgId, toId: active.toId,
+      notifications: active.notifications };
+    this.dualFor(id)?.queue.store.intent(id, 'handoff', step, data);
+  }
+
+  /** 委派结果的确认是异步落盘的，写完才能清记录，否则断电后会重复提醒。 */
+  private finishHandoff(id: string, active: ActiveHandoff) {
+    const store = this.dualFor(id)?.queue.store;
+    const intent = store?.intents('handoff', id)[0];
+    if (!store || !intent || this.shuttingDown) return;
+    if (intent.step !== 'done') return store.finishIntent(id, 'handoff');
+    void active.jobs.flushPersist().then(() => {
+      if (this.shuttingDown || this.activeHandoffs.has(id)) return;
+      if (store.intents('handoff', id)[0]?.step === 'done') store.finishIntent(id, 'handoff');
+    }).catch(() => {}); // 没写成就留着，下次启动再确认一次
+  }
+
+  private clearLostHandoff(id: string) {
+    if (!this.lostHandoffs.delete(id)) return;
+    this.dualFor(id)?.queue.store.finishIntent(id, 'handoff');
+    this.emit(id, { t: 'handoff', sessionId: id, info: null });
+  }
+
+  /**
+   * 重启后收尾。以信箱里有没有交接说明为准：没有就恢复成普通会话，提示重新发起；有就等它送达再确认，不再新建。
+   * 信箱可能先于启动恢复开始投递，两处都会调用，重复调用无害。
+   */
+  private recoverHandoff(id: string): void {
+    const store = this.dualFor(id)?.queue.store;
+    const intent = store?.intents<HandoffIntent>('handoff', id)[0];
+    if (!store || !intent || this.activeHandoffs.has(id) || this.lostHandoffs.has(id)) return;
+    const { step, data } = intent;
+    if (step !== 'lost' && data.writer) this.dropHandoffTurn(id, data.writer);
+    const mail = step === 'sending' && data.msgId ? this.handoffMail?.(data.msgId) : undefined;
+    if (step === 'done' || mail) {
+      this.cwdOf.set(id, data.cwd);
+      const held = this.queueStore?.read(id).filter(m => m.state === 'held' && m.heldReason === 'restart') ?? [];
+      const active: ActiveHandoff = {
+        jobs: this.jobsFor(id), cwd: data.cwd, heldIds: new Set(held.map(m => m.id)), deferred: held.length > 0,
+        info: { state: 'preparing' }, recovered: true, writerEnded: true, writerMessageId: data.writer,
+        msgId: data.msgId, toId: data.toId, notifications: data.notifications,
+      };
+      this.activeHandoffs.set(id, active);
+      if (step === 'done' || mail === 'done') this.handoffDelivery(id, data.msgId!, data.toId!);
+      else if (mail !== 'pending') this.failHandoff(id, active, mail!.error);
+      return;
+    }
+    if (step !== 'lost') {
+      store.intent(id, 'handoff', 'lost', { cwd: data.cwd });
+      this.dots.markUnread(id);
+    }
+    this.lostHandoffs.add(id);
+  }
+
+  /** 断电时没做完的整理回合直接丢掉：续跑可能再新建一个会话。 */
+  private dropHandoffTurn(id: string, writer: string) {
+    const store = this.dualFor(id)!.queue.store;
+    const staged = this.takeOrphans(id)?.filter(item => item.args[2] !== writer);
+    if (staged?.length) this.orphanStaged!.set(id, staged);
+    else this.orphanStaged!.delete(id);
+    store.transaction(() => {
+      store.finishIntent(id, 'send', writer);
+      for (const { attempt, item } of store.receipts.blocked(id)) {
+        if (item.messageId === writer) store.receipts.resolve(id, attempt, 'discard');
+      }
+      const turns = [...store.inflight()].filter(item => item.sessionId === id && store.turnInput(id, item.turnId).some(input => input.id === writer));
+      for (const { turnId } of turns) store.finishInflight(id, turnId);
+    });
   }
 
   private failHandoff(id: string, active: ActiveHandoff, error: string): void {
@@ -8662,9 +8785,13 @@ export class Manager {
   }
 
   private handoffDelivery(id: string, msgId: string, newSessionId: string, error?: string): void {
+    this.recoverHandoff(id);
     const active = this.activeHandoffs.get(id);
-    if (!active?.writer || active.pending || (active.msgId && active.msgId !== msgId)) return;
+    if (!(active?.writer || active?.recovered) || active.pending || (active.msgId && active.msgId !== msgId)) return;
     if (error) return this.failHandoff(id, active, error);
+    active.msgId = msgId;
+    active.toId = newSessionId;
+    this.saveHandoff(id, active, 'done');
     active.jobs.ackNotification(active.notifications ?? [], newSessionId);
     this.updateHandoff(id, active, { state: 'done', newSessionId });
     // 整理轮若还在执行，继续防止同轮第二次新建。
@@ -8690,13 +8817,20 @@ export class Manager {
   private dualHandoffConflict(id: string): string | undefined {
     const dual = this.dualFor(id);
     if (!dual) return;
-    if (dual.queue.blocked(id)) return '上次投递尚未确认，暂时无法交接';
-    // Runtime-owned inputs cannot be reclaimed by the legacy queue. Never
-    // copy them, or allow the organizing command to overtake their owner.
-    if (dual.queue.hasQueue(id) || this.runners.get(id)?.queueItems().length) return '请先处理当前引擎的排队消息，再交接';
-    if (this.runners.get(id)?.promptItems().length || this.promptStore?.read(id).prompts.length) {
-      return '请先处理当前会话的待答复请求，再交接';
-    }
+    // 刚发出、还在等回执的会自己结清。没有进程在等，或已经停下让用户选的，才算查不清。
+    if (this.undelivered(id) || (dual.queue.blocked(id) && !this.runners.get(id)?.alive)) return '上次投递尚未确认，暂时无法交接';
+  }
+
+  /** 引擎还在执行，或还有没暂扣住的消息会抢在整理指令前面 */
+  private handoffBusy(id: string): boolean {
+    const runner = this.runners.get(id);
+    return runner?.status === 'running' || runner?.status === 'starting' || this.handoffUnsettled(id);
+  }
+
+  private handoffUnsettled(id: string): boolean {
+    const queue = this.dualFor(id)?.queue;
+    return !!queue && !!this.runners.get(id) && (queue.blocked(id) ||
+      (queue.store.hasStaged(id) && !this.takeOrphans(id)) || queue.pending(id).some(item => !item.held));
   }
 
   /** 已经排队的消息留在原会话，可撤回，不能在整理前抢开下一轮。 */
@@ -8736,7 +8870,8 @@ export class Manager {
       const replacing = !delivering && this.replacingRunner.get(id);
       if (!replacing && !this.handoffTransition(id)) {
         const r = this.runners.get(id);
-        if (r && (r.status === 'running' || r.status === 'starting') && (active.pausing !== r || !r.draining)) {
+        const busy = this.handoffBusy(id);
+        if (r && busy && (active.pausing !== r || !r.draining)) {
           active.pausing = r;
           if (r.queueItems().some(q => !q.held)) this.holdHandoffQueue(id, active);
           // 复用引擎的安全点，不进入换号/重启的超时强制排空流程。
@@ -8744,16 +8879,20 @@ export class Manager {
         }
         if (!activeDelegates(active.jobs.list())) {
           r?.settleWaiting?.();
-          if (!r || r.status === 'idle' || r.status === 'exited') {
+          if (!r || r.status === 'exited' || !busy) {
             this.releaseHandoffPause(id, active);
             return;
           }
         }
       }
+      let timer: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>(resolve => {
         active.wake = resolve;
         if (replacing) void replacing.then(resolve, resolve);
+        // 投递结清、消息暂扣和压缩收尾没有唤醒事件。
+        if (this.handoffUnsettled(id) || this.activeDualCompact(id)) timer = setTimeout(resolve, 100);
       });
+      clearTimeout(timer);
       active.wake = undefined;
     }
   }
@@ -8843,11 +8982,11 @@ export class Manager {
 
     const run = async (): Promise<SwitchAccountResult> => {
       try {
+        this.lostHandoffs.delete(id);
+        this.saveHandoff(id, active, 'wrapping');
         this.idleWatch.cancel(id);
         this.holdHandoffQueue(id, active);
-        const current = this.runners.get(id);
-        if (active.info.remaining || current?.status === 'running' || current?.status === 'starting' ||
-            this.replacingRunner.has(id) || this.handoffTransition(id)) {
+        if (active.info.remaining || this.handoffBusy(id) || this.replacingRunner.has(id) || this.handoffTransition(id)) {
           this.updateHandoff(id, active, active.info);
           await this.waitForHandoff(id, active);
           if (this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: active.info.error ?? '交接已取消' };

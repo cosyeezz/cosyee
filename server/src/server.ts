@@ -1695,6 +1695,11 @@ async function assembleServer(
     },
   });
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
+  manager.setHandoffMail(msgId => {
+    if (collabDb.getMailOut(msgId)) return 'done'; // 跨机以写入发件箱为准
+    const mail = collabDb.getMailIn(msgId);
+    return mail ? mail.processed_at === null ? 'pending' : mail.error ? { error: mail.error } : 'done' : undefined;
+  });
   const drain = new DrainController({
     manager,
     delegates: {

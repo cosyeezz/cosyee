@@ -58,6 +58,8 @@ export interface V2MainEngine extends MainEngine {
   settleUnknown(messageId: string, choice: DeliveryChoice): Promise<boolean>;
   /** 额度换号前的压缩。压完停住，内容随切换后的第一条消息带回 */
   startQuotaCompact(): Promise<void>;
+  /** 交接：排队消息暂扣，未答复的旧卡片撤掉。messageId 是整理指令，发送时不排在暂扣消息后面 */
+  holdForHandoff(messageId?: string): Promise<void>;
   /** 模型调用了 request_compaction，工具已返回整理提示 */
   requestCompaction(focus: string): void;
   /** 引擎钩子来取压缩后要带回的内容。流程自己会带回时返回 null */
@@ -125,6 +127,10 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     (j.state === 'running' || j.state === 'resuming')).length ?? 0,
     awaited: active().filter(t => t.awaited).length, queued: state.queue.filter(q => !q.heldReason).length });
   const suspended = () => holding || draining || closing;
+  /** 等着在安全点停下当前回合，交接用 */
+  let stopping = false;
+  let interrupting = false;
+  let headId: string | undefined;
   const settled = () => !compaction.active && !state.turn && !state.queue.length && !list().length && !active().length
     && !waiting().delegates && state.compaction?.phase !== 'running';
   const canReset = () => !!session && !pending && !closing && status === 'idle' && settled();
@@ -134,6 +140,30 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     const ms = init.probe ? init.timings?.probeIdleMs ?? 60000 : init.timings?.idleMs ?? 1800000;
     idle = setTimeout(() => { if (canReset()) shutdown(); }, ms);
     idle.unref();
+  }
+  /** 卡片等待期间阶段只显示等待用户，要从回合消息里看有没有并行工具 */
+  function toolRunning() {
+    if (!state.requests.length) return !!state.phaseToolUseId || state.phase === 'tool-running';
+    const open = new Set<string>();
+    for (const data of turn) {
+      const msg = data as { type?: string; parent_tool_use_id?: unknown; message?: { content?: unknown } } | null;
+      if (msg?.parent_tool_use_id || !Array.isArray(msg?.message?.content)) continue;
+      for (const part of msg.message.content) {
+        if (part?.type === 'tool_use') open.add(part.id);
+        else if (part?.type === 'tool_result') open.delete(part.tool_use_id);
+      }
+    }
+    for (const request of state.requests) if (request.toolUseId) open.delete(request.toolUseId);
+    return open.size > 0;
+  }
+  /** 卡片直接撤掉，工具等它跑完，然后中断。同一批消息里可能紧接着启动另一个工具，轮到执行时再查一次 */
+  function stopAtBoundary() {
+    if (!stopping || interrupting || closing || !state.turn) return;
+    if (cards?.list().length) cards.cancel();
+    if (toolRunning()) return;
+    interrupting = true;
+    void run('中断', async s => { if (stopping && state.turn && !toolRunning()) await s.interrupt(); }, true)
+      .catch(error => report('中断', error)).finally(() => { interrupting = false; });
   }
   function change(next: RunStatus, error?: string) {
     if (exited || status === next && lastError === error) return;
@@ -315,7 +345,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         hooks.onQueue?.(queue());
         if (event.data.truncated) report('回放', fault('CONFLICT', '回合过长，请刷新历史'));
         break;
-      case 'message': frame(event.data); return;
+      case 'message': frame(event.data); if (state.requests.length) stopAtBoundary(); return;
       case 'usage':
         if (engine !== 'claude') {
           try { options.onMainUsage?.(event.data, state.settings.effort ?? undefined); }
@@ -389,6 +419,7 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       change(state.status, state.error?.message);
     }
     if (event.kind === 'background' || event.kind === 'turn.end' || event.kind === 'queue') hooks.onWaiting?.(main.waitingDetail());
+    stopAtBoundary();
     arm();
   }
   async function read(s: EngineSession, ready: ReturnType<typeof signal>) {
@@ -569,18 +600,20 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         sent();
         return;
       }
+      if (!suspended()) await apply(s, next);
+      if (closing || cancelled !== token) throw fault('CANCELLED', '发送已中断');
       if (holding || draining) {
         if (!(s instanceof Session) || state.queue.some(q => q.heldReason === 'compact')) throw fault('CONFLICT', '排空中，未发送');
         s.compactHeld.hold(input);
         s.compactHeld.release('restart');
         return;
       }
-      await apply(s, next);
-      if (closing || draining || holding || cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const record = compaction.injecting;
       const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
       if (extra) input = carry(input, record, extra, text);
-      const result = await s.send(input);
+      // 有消息暂扣到交接之后时，整理指令不能排在它们后面。
+      const result = id === headId ? await local(s).send(input, () => !suspended()) : await s.send(input);
+      if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       if (result.state !== 'duplicate') sent();
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
@@ -672,6 +705,13 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
         if (extra && target.busy) compaction.delivered(record.id);
       });
     },
+    holdForHandoff(messageId) {
+      headId = messageId;
+      return run('交接', async s => {
+        if (legacy.length) { legacy = []; syncCards(); }
+        if (s instanceof Session) s.compactHeld.holdPending('restart');
+      }, true);
+    },
     startQuotaCompact: () => run('压缩', async s => { await apply(s, config); compaction.start('quota'); }, true),
     requestCompaction: focus => compaction.request(focus),
     compactContext: () => (compaction.active || compaction.injecting ? null : contextText() || null),
@@ -747,7 +787,12 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
     addPendingNote(note) { if (!notes.includes(note)) notes = [...notes, note]; promptStore?.addNote(sessionId, note); },
     setHoldForRestart(enabled) { holding = enabled; if (compaction.active) compaction.recover(); },
-    setDraining(enabled) { draining = enabled; if (compaction.active) compaction.recover(); },
+    setDraining(enabled, reason) {
+      draining = enabled;
+      stopping = enabled && reason === 'handoff';
+      if (compaction.active) compaction.recover();
+      if (stopping) void main.holdForHandoff().then(stopAtBoundary, error => report('交接', error));
+    },
     clearHeldForRestart() {
       void run('恢复排队', async s => {
         if (!(s instanceof Session) || holding || draining) return;
