@@ -38,6 +38,46 @@ it('uses the application account routing and refuses missing VM transport', asyn
     }
   } finally { await runtime.dispose(); }
 });
+it('registers all seven local engines and reopens Agy chat without probing or using Codex', async () => {
+  const {options} = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'cosyee-agy-account-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'cosyee-agy-work-'));
+  const list = vi.fn(() => ({list:[{id:'worker', label:'local', loggedIn:true}]}));
+  const accountFor = vi.fn(() => ({dir}));
+  const codex = vi.fn();
+  const watch = vi.fn(() => vi.fn());
+  const accounts = {list, accountFor};
+  const runtime = createLocalDualRuntime({...options, routing:undefined,
+    codexAccounts:{accountFor:codex}, piAdapter:{type:'pi',label:'Pi',icon:'',history:'native',capabilities:[]},
+    agy:{accounts, watch}, codebuddy:{accounts, watch}, dsh:{accounts, watch},
+    kirocli:{listKiroAccounts:() => [], watch},
+  } as unknown as LocalDualOptions);
+  const context = {engine:'agy',accountId:'worker',onNativeId:vi.fn(),
+    init:{sessionId:'agy-test',account:{id:'worker',dir},cwd,isNew:true,config:{model:'offline'}}} as unknown as Parameters<typeof runtime.open>[0];
+  try {
+    for (const type of ['claude','codex','pi','agy','codebuddy','dsh','kirocli']) {
+      expect((await runtime.registry.get(type)).adapter.type).toBe(type);
+    }
+    await expect(runtime.open({...context,init:{...context.init,account:undefined}})).rejects.toMatchObject({code:'ACCOUNT_UNAVAILABLE'});
+    const first = await runtime.open(context);
+    expect((await first.info()).account).toEqual({machine:'local',type:'agy',accountId:'worker'});
+    await runtime.release(first.sessionId,first);
+    const legacy = {...context, nativeId:'old-session', init:{...context.init,sessionId:'agy-old',isNew:false}};
+    const adopted = await runtime.open(legacy);
+    expect(runtime.nativeId(adopted.sessionId)).toBe('old-session');
+    await runtime.release(adopted.sessionId,adopted);
+    await expect(runtime.open({...legacy,nativeId:'wrong'})).rejects.toMatchObject({code:'CONFLICT'});
+    const reopened = await runtime.open(legacy);
+    expect((await reopened.info()).kind).toBe('chat');
+    await runtime.release(reopened.sessionId,reopened);
+    expect(codex).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledWith({probe:false});
+    expect(list).not.toHaveBeenCalledWith({probe:true});
+  } finally { await runtime.dispose(); }
+  expect(watch).toHaveBeenCalledTimes(4);
+  for (const result of watch.mock.results) expect(result.value).toHaveBeenCalledOnce();
+});
+
 it('rejects a split account gate before opening the database', () => {
   const { options } = fixture();
   expect(() => createLocalDualRuntime({...options,gate:new RuntimeGate()})).toThrow(/账号/);

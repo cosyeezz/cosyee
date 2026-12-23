@@ -8,7 +8,7 @@ import { bindLocalDelegates } from './bindLocalDelegates.js';
 import { GenericDelegateBackend } from './delegateBackend.js';
 import type { DelegateBackend } from '../../delegate/backend.js';
 
-it.each(['codex','pi'])('isolates %s delegate resources on host and VM',async type => {
+it.each(['codex','pi','agy','codebuddy','dsh','kirocli'])('isolates %s delegate resources on host and VM',async type => {
   const { resources } = createAppTools();
   for (const paths of [undefined,{ toGuest: () => '/mnt/test', toHost: () => null }]) {
     const r = { type, paths, accountId:'worker', sessionId:'child', kind:'delegate' as const,
@@ -29,7 +29,7 @@ it.each(['codex','pi'])('isolates %s delegate resources on host and VM',async ty
 });
 
 
-it.each(['codex','pi'])('opens %s through public V2 before the registry allocates a child id', async type => {
+it.each(['codex','pi','agy','codebuddy','dsh','kirocli'])('opens %s through public V2 before the registry allocates a child id', async type => {
   const ref = {type,machine:'local',accountId:'selected'};
   const adapter = {
     type, label:type, icon:'', capabilities:[], history:'runtime',
@@ -50,20 +50,20 @@ it.each(['codex','pi'])('opens %s through public V2 before the registry allocate
 });
 
 
-it('replaces all three backends before recovery without probing CLIs or unrelated accounts',async () => {
+it('replaces all seven backends before recovery without probing CLIs or unrelated accounts',async () => {
   const probe = vi.fn(async () => { throw Error('unexpected probe'); });
-  const adapters = ['codex','pi','claude'].map(type => ({
+  const adapters = ['codex','pi','claude','agy','codebuddy','dsh','kirocli'].map(type => ({
     type, label:type, icon:'', capabilities:[], history:'runtime',
     accounts:async()=>[{ref:{type,machine:'local',accountId:'worker'},label:'worker',state:'ready'}],
     createDriver:probe, defaultAccount:probe,
   } as unknown as EngineAdapter));
   const registry = createHostTestRegistry(adapters);
   const legacy = { run:vi.fn() } as unknown as DelegateBackend;
-  const table = {codex:legacy,pi:legacy,claude:legacy};
+  const table = {codex:legacy,pi:legacy,claude:legacy,agy:legacy,codebuddy:legacy,dsh:legacy,kirocli:legacy};
   try {
     const stop = await bindLocalDelegates(registry,table);
     try {
-      for (const backend of [table.codex,table.pi,table.claude]) {
+      for (const backend of Object.values(table)) {
         expect(backend).toBeInstanceOf(GenericDelegateBackend);
         expect(backend.accountAvailability?.('worker')).toMatchObject({ok:true});
         expect(backend.accountAvailability?.('lost')).toMatchObject({ok:false});

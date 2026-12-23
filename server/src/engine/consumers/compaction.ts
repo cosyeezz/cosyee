@@ -16,6 +16,8 @@ export interface CompactionRecord {
   startedAt: number;
   /** 本次压缩命令的发出时间，查完成证据用 */
   callAt?: number;
+  /** 轮换原生会话的引擎用它区分本次摘要与上次尚未消费的摘要。 */
+  previousNativeId?: string;
   before?: number;
   after?: number;
 }
@@ -39,6 +41,7 @@ export interface CompactionIO {
   interrupt(): Promise<void>;
   /** 引擎自己的历史里，since 之后是否已有压缩完成的证据 */
   completed(since: number): Promise<boolean>;
+  rotation?: { current(): string | undefined; completed(previous?: string): boolean };
   /** 把要带回的内容放进第一条暂存消息并放行；没有暂存且 resume 为真时发续接。返回是否会有后续回合 */
   deliver(record: CompactionRecord): Promise<boolean>;
   /** 回合中途由引擎自己压缩后，把内容插进当前回合 */
@@ -255,7 +258,7 @@ export class Compaction {
   /** 已切回原账号：只核对换号期间是否压完，不在原账号上重压 */
   private async recoverQuota(): Promise<void> {
     const { id, stage, callAt } = this.record!;
-    const done = stage === 'inject' || (!!callAt && await this.io.completed(callAt));
+    const done = stage === 'inject' || (!!callAt && await this.completed(callAt));
     if (this.closed || this.record?.id !== id) return;
     if (!done) this.finish('额度压缩已中断');
     else if (stage !== 'inject') this.save({ stage: 'inject' });
@@ -337,7 +340,8 @@ export class Compaction {
     const attempt = this.record!.attempt + 1;
     this.settling = 0;
     this.failure = undefined;
-    this.save({ stage: 'compact', attempt, callAt: this.io.now() });
+    this.save({ stage: 'compact', attempt, callAt: this.io.now(),
+      ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) });
     this.report();
     const { id, focus, userFocus } = this.record!;
     this.wait(COMPACT_LIMIT_MS, () => this.timeout());
@@ -358,13 +362,18 @@ export class Compaction {
     if (this.record?.stage === 'compact' && !this.io.running()) await this.settle();
   }
 
+  private async completed(since: number) {
+    if (this.io.rotation) return this.io.rotation.completed(this.record?.previousNativeId);
+    return this.io.completed(since);
+  }
+
   /** 一次尝试没有收到完成信号：先查证据，确实没压成才重试 */
   private async settle(): Promise<void> {
     const { id, attempt, callAt } = this.record!;
     if (this.settling === attempt && attempt) return;
     this.settling = attempt;
     clearTimeout(this.timer);
-    const done = !!callAt && await this.io.completed(callAt);
+    const done = !!callAt && await this.completed(callAt);
     if (this.closed || this.record?.id !== id || this.record.attempt !== attempt || this.record.stage !== 'compact') return;
     if (this.io.suspended()) return;
     if (done) this.compacted();

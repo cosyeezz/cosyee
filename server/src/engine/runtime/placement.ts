@@ -22,6 +22,8 @@ export interface PlacementOptions {
   workRoot?: string;
   log?: EngineLog;
   spawn?: DriverContext['spawn'];
+  /** 由宿主根据已核对的账号选本机启动器，驱动不能通过环境变量更换引擎身份。 */
+  spawnFor?(ref: AccountRef): DriverContext['spawn'];
   fetch?: typeof globalThis.fetch;
 }
 
@@ -138,8 +140,9 @@ export class RuntimePlacement implements Placement {
         platform: process.platform, machine: ref.machine, workDir, host: this.services(ref),
         spawn: trackStartSpawn((command, args, o) => {
           this.check(ref, target);
-          if (!this.options.spawn) throw fault('UNSUPPORTED', '未提供进程启动器');
-          return this.options.spawn(command, args, o);
+          const spawn = this.options.spawnFor?.(ref) ?? this.options.spawn;
+          if (!spawn) throw fault('UNSUPPORTED', '未提供进程启动器');
+          return spawn(command, args, o);
         }),
         fetch: (input, init) => {
           this.check(ref, target);
@@ -239,7 +242,7 @@ export class RuntimePlacement implements Placement {
   async spawn(ref: AccountRef, command: string, args: readonly string[], o?: Omit<DriverSpawnOptions, 'mounts'>) {
     return forwardSpawn(this.forwarding, ref, o?.signal, async (signal) => {
       const target = await this.prepare(ref);
-      const spawn = target.mode === 'host' ? this.options.spawn : (await this.site(ref, target)).client?.spawn;
+      const spawn = target.mode === 'host' ? this.options.spawnFor?.(ref) ?? this.options.spawn : (await this.site(ref, target)).client?.spawn;
       this.check(ref, target);
       if (signal.aborted) throw fault('CANCELLED', '启动已取消');
       if (!spawn) throw target.mode === 'host' ? fault('UNSUPPORTED', '未提供进程启动器') : blocked();

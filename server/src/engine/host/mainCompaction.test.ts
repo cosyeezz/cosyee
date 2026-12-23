@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CompressionProgress, EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runner.js';
@@ -18,12 +18,14 @@ const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
 
 /** 真运行时加模拟驱动。同一个 database 再开一次就是重启 */
-async function open(o: { database?: string; compact?: Compact; compacted?: boolean; notes?: string } = {}) {
+async function open(o: { database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean } = {}) {
   const database = o.database ?? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const f = fixture(true, { database });
   const { store } = f.registry;
-  if (!o.database) store.save({ sessionId: 's', kind: 'chat', account: { type: f.type, machine: f.registry.machine, accountId: 'a' },
-    cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1 });
+  const sessionId = o.agy ? basename(database, '.sqlite') : 's';
+  if (!o.database) store.save({ sessionId, kind: 'chat', account: { type: o.agy ? 'agy' : f.type, machine: f.registry.machine, accountId: 'a' },
+    cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1,
+    ...(o.agy && { native: { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } }) });
   const compact = vi.fn(o.compact ?? done);
   f.adapter.compactedAfter = vi.fn(async () => o.compacted ?? false);
   const create = f.adapter.createDriver;
@@ -33,16 +35,18 @@ async function open(o: { database?: string; compact?: Compact; compacted?: boole
     driver.start = async (spec, emit) => ({ ...await start(spec, emit), async compact() { await compact(emit); } });
     return driver;
   };
+  if (o.agy) f.registry.register({ ...f.adapter, type:'agy', accounts:async () =>
+    (await f.adapter.accounts()).map(a => ({ ...a, ref:{ ...a.ref, type:'agy' } })) });
   const ends: TurnEndInfo[] = [], shown: string[] = [], progress: CompressionProgress[] = [];
   const main = createV2MainEngine({
-    engine: f.type as 'pi', accountId: 'a', nativeId: () => undefined,
-    init: { sessionId: 's', cwd: '/work', config, decisions: {
+    engine: o.agy ? 'agy' : f.type as 'pi', accountId: 'a', nativeId: () => undefined,
+    init: { sessionId, cwd: '/work', config, decisions: {
       compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
     }, hooks: {
       onStatus() {}, onExit() {}, onSettings() {}, onTurnEnd: (info: TurnEndInfo) => ends.push(info),
       onEvent: (e: { type?: string; text?: string }) => { if (e?.type === 'cosyee_user') shown.push(e.text ?? ''); },
     } } as unknown as RunnerInit,
-    open: () => f.registry.session('s'), onCompression: p => progress.push(p),
+    open: () => f.registry.session(sessionId), onCompression: p => progress.push(p),
   });
   let live = true;
   const stop = async () => {
@@ -56,7 +60,7 @@ async function open(o: { database?: string; compact?: Compact; compacted?: boole
   /** 每次请求模型时新带的文字 */
   const asked = () => f.requests.map(r => r.messages.flatMap(m => m.content.map(p => (p.type === 'text' ? p.text : ''))).join(''));
   const phase = (expected: string) => expect.poll(() => progress.at(-1)?.phase, { timeout: 3000 }).toBe(expected);
-  return { f, main, compact, ends, shown, progress, asked, phase, stop, database, record: () => store.readCompaction('s') };
+  return { f, main, compact, ends, shown, progress, asked, phase, stop, database, sessionId, record: () => store.readCompaction(sessionId) };
 }
 
 it('手动压缩：整理一轮再压缩，期间的消息按序暂存，第一条带回纪要，界面仍显示原文', async () => {
@@ -141,6 +145,23 @@ it.each([true, false])('压缩途中重启（重启前已压完：%s）：消息
   expect(h.asked().join('|').match(/【纪要】/g)).toHaveLength(1);
   await expect.poll(h.record).toBeUndefined();
   expect(h.main.queueItems()).toEqual([]);
+});
+
+it.each(['done', 'unchanged', 'unknown'])('Agy 压缩中重启：%s，只有确认未轮换才重试', async outcome => {
+  const first = await open({ agy:true, compact: emit => { emit(event('running')); } });
+  first.main.send('/compact', config);
+  await expect.poll(() => first.progress.at(-1)?.error ?? first.compact.mock.calls.length).toBe(1);
+  expect(first.record()).toMatchObject({ stage:'compact', previousNativeId:'original' });
+  first.main.setDraining(true);
+  await first.stop();
+  const h = await open({ database:first.database, agy:true });
+  const store = h.f.registry.store;
+  if (outcome !== 'unchanged') store.save({ ...store.get(h.sessionId)!, native:{ kind:'session', id:'rotated',
+    extra: outcome === 'done' ? { pendingSummary:'本次新摘要' } : {} } });
+  await h.main.loadSession!();
+  await h.phase(outcome === 'unknown' ? 'failed' : 'done');
+  expect(h.compact).toHaveBeenCalledTimes(outcome === 'unchanged' ? 1 : 0);
+  if (outcome === 'unknown') expect(h.progress.at(-1)?.error).toContain('无法确认');
 });
 
 it('额度换号：不发整理提示，压完停住，切回后随下一条消息带回', async () => {

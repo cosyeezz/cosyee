@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { win32 as path } from 'node:path';
 import { EngineFault, fault, type DriverContext } from '../contract.js';
 
@@ -185,6 +186,28 @@ async function verifyNative(command: string, spec: NpmEntry | undefined, arch: s
   await checkedFile(command);
 }
 
+function agyTarget(command: string, text: string) {
+  if (!/^(?:@echo off\r?\n)?@?"%~dp0agy\.exe" %\*$/i.test(text.trim())) unsupported();
+  return path.join(path.dirname(command), 'agy.exe');
+}
+
+/** 同步的 DriverContext.spawn 不执行批处理文件。仅在定位器返回 Agy 垫片时读取。 */
+export function agyNativeCommand(input: string) {
+  if (!/\.(cmd|bat|ps1)$/i.test(input)) return input;
+  const command = absolute(input);
+  if (!/^agy\.(cmd|bat)$/i.test(path.basename(command))) unsupported();
+  try {
+    const stat = lstatSync(command);
+    if (!stat.isFile() || stat.size > 1024 || realpathSync(command) !== command) unsupported();
+    const native = agyTarget(command, readFileSync(command, 'utf8'));
+    if (!lstatSync(native).isFile() || realpathSync(native) !== native) unsupported();
+    return native;
+  } catch (e) {
+    if (e instanceof EngineFault) throw e;
+    throw fault('ENGINE_UNAVAILABLE', '无法读取 Agy 入口');
+  }
+}
+
 /** 仅消费定位器已选中的入口。结果供 DriverContext.cli 使用，不搜索 PATH 或启动进程。 */
 export async function prepareWindowsCli(type: string, cli: Cli, options: WindowsCliOptions): Promise<Cli> {
   if (options.placement === 'vm') return cli;
@@ -193,7 +216,13 @@ export async function prepareWindowsCli(type: string, cli: Cli, options: Windows
   const spec = packages.get(type);
   const arch = options.arch ?? process.arch;
   try {
-    if (executables.has(type) && base === type + '.exe') {
+    if (type === 'agy' && (base === 'agy.cmd' || base === 'agy.bat')) {
+      // 只认转发给同目录原生程序的固定样板，不执行脚本，也不展开其中的路径。
+      const native = agyTarget(command, await smallText(command));
+      await checkedFile(native);
+      return { ...cli, command: native };
+    }
+    if ((executables.has(type) && base === type + '.exe') || (type === 'kirocli' && base === 'kiro-cli.exe')) {
       await verifyNative(command, spec, arch);
       return { ...cli, command };
     }
