@@ -132,10 +132,11 @@ export async function engineRoute(
   sessions: Pick<MainSessions, 'registry'> & {
     updated?: MainSessions['updated'];
     ownsChat?: (id: string, machine: string) => boolean;
+    defaultInventory?: (kind: 'tools' | 'skills' | 'mcp', type: string, cwd: string, machine?: string) =>
+      Promise<EngineApiResponses['tools' | 'skills' | 'mcp']>;
   }, method: string, url: URL, readBody?: () => Promise<unknown>,
 ) {
   const { pathname: path, searchParams: query } = url;
-  const { registry } = sessions;
   const param = (name: string) => {
     const value = query.get(name);
     if (value === null) return;
@@ -143,7 +144,7 @@ export async function engineRoute(
     return value;
   };
   // 读取也不能通过 registry.session 认领旧历史，否则后续写入会误判归属。
-  const checkChat = (id: string, machine = registry.machine) => {
+  const checkChat = (id: string, machine = sessions.registry.machine) => {
     if (sessions.ownsChat && !sessions.ownsChat(id, machine)) throw fault('SESSION_NOT_FOUND', '新引擎会话不存在');
   };
   const body = async () => {
@@ -154,7 +155,7 @@ export async function engineRoute(
   const methodError = () => ({ status: 405, body: { error: fault('INVALID_ARGUMENT', '请求方法不支持').error } });
   try {
     if (path === ENGINE_ROUTES.engines) {
-      return method === 'GET' ? ok(await registry.list(param('machine'))) : methodError();
+      return method === 'GET' ? ok(await sessions.registry.list(param('machine'))) : methodError();
     }
     const engineMatch = /^\/api\/engines\/([^/]+)\/[^/]+$/.exec(path);
     if (engineMatch) {
@@ -162,7 +163,13 @@ export async function engineRoute(
       const op = engineOps.find((key) => ENGINE_ROUTES[key](type) === path);
       if (!op) return;
       if (method !== 'GET' && !(method === 'PUT' && op === 'policy')) return methodError();
-      const engine = await registry.get(type, param('machine'));
+      // 默认清单必须在读取惰性 registry 之前分流；显式会话（包括空值）不得降级。
+      if (sessions.defaultInventory && !query.has('sessionId') && (op === 'tools' || op === 'skills' || op === 'mcp')) {
+        const cwd = param('cwd');
+        if (!cwd || query.has('accountId')) invalid();
+        return ok(await sessions.defaultInventory(op, type, cwd, param('machine')));
+      }
+      const engine = await sessions.registry.get(type, param('machine'));
       if (op === 'accounts') return ok((await engine.accounts()).map(({
         ref: { machine, type, accountId }, label, group, groupLabel, icon, locked, state, isDefault, plan, loginId,
       }) => ({ ref: { machine, type, accountId }, label, group, groupLabel, icon, locked, state, isDefault, plan, loginId })));
@@ -201,6 +208,7 @@ export async function engineRoute(
     const machine = param('machine');
     const changes = method === 'GET' ? undefined : await body();
     checkChat(id, machine);
+    const registry = sessions.registry;
     const session = await registry.session(id, machine);
     if (op === 'context') return ok(await session.context());
     if (op === 'invoke') return ok(await invoke(session, changes));

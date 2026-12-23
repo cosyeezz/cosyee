@@ -44,9 +44,9 @@ export function validateMcp(policy?: Mcp) {
   }
 }
 
-export async function externalServers(
-  r: ResourceRequest, json: Json, policy: Mcp, env: NodeJS.ProcessEnv, watch: ResourceWatch,
-  pathEnv: NodeJS.ProcessEnv = process.env,
+/** 只合并已读出的配置，不读文件、不查找命令。`projectFile` 是项目 .mcp.json 的内容。 */
+export function mergeServers(
+  r: ResourceRequest, json: Json, projectFile: Json, policy: Mcp, env: NodeJS.ProcessEnv,
   source: 'application' | 'legacy' = 'application',
 ) {
   const servers = new Map<string, { source: Source; spec: McpServerSpec }>();
@@ -68,11 +68,9 @@ export async function externalServers(
     };
     merge(json.mcpServers, 'user');
     if (r.cwd) {
-      const file = path.join(r.cwd, '.mcp.json');
-      watch.track(file, r.cwd);
       // strict-mcp-config 不再弹原生信任框，项目文件必须有本账号的显式授权。
       const approved = new Set(Array.isArray(project.enabledMcpjsonServers) ? project.enabledMcpjsonServers : []);
-      const projectServers = object((await readJson(file)).mcpServers);
+      const projectServers = object(projectFile.mcpServers);
       merge(Object.fromEntries(Object.entries(projectServers).filter(([key]) => source === 'legacy' || approved.has(key))), 'project');
     }
     merge(project.mcpServers, 'project');
@@ -82,6 +80,21 @@ export async function externalServers(
     disabled.delete(spec.name);
   }
   for (const name of policy.remove ?? []) servers.delete(name);
+  return { servers, disabled };
+}
+
+export async function externalServers(
+  r: ResourceRequest, json: Json, policy: Mcp, env: NodeJS.ProcessEnv, watch: ResourceWatch,
+  pathEnv: NodeJS.ProcessEnv = process.env,
+  source: 'application' | 'legacy' = 'application',
+) {
+  let projectFile: Json = {};
+  if (!r.ephemeral && (source === 'legacy' || r.type === 'claude') && r.cwd) {
+    const file = path.join(r.cwd, '.mcp.json');
+    watch.track(file, r.cwd);
+    projectFile = await readJson(file);
+  }
+  const { servers, disabled } = mergeServers(r, json, projectFile, policy, env, source);
   const specs = [...servers.values()].filter(({ spec }) => !disabled.has(spec.name)).map(({ spec }) =>
     spec.transport === 'stdio' && !r.paths
       ? { ...spec, command: resolveMcpCommand(spec.command, r.cwd, pathEnv) }
@@ -90,7 +103,7 @@ export async function externalServers(
 }
 
 export function mcpInventory(
-  external: Awaited<ReturnType<typeof externalServers>>, ids: string[], seen: DriverInventory | null,
+  external: ReturnType<typeof mergeServers>, ids: string[], seen: DriverInventory | null,
 ) {
   const inventory = new Map<string, EngineMcpInfo>();
   for (const [name, { source }] of external.servers) {

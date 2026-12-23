@@ -6,6 +6,7 @@ import { piPlacement } from './engine/host/piPlacement.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DualApplication } from './engine/host/application.js';
+import { configuredClaudeAccount, createDefaultInventory } from './engine/host/defaultInventory.js';
 import type { UsageLedgerOptions } from './engine/host/usageLedger.js';
 import type { RegistryOptions } from './engine/runtime/index.js';
 import { bootFeatures, featureApi } from './features.js';
@@ -2775,6 +2776,18 @@ async function assembleServer(
         const row = dual.local.store.get(id);
         return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;
       },
+      // 不触碰上面的惰性 registry：查看默认清单不能启动任何引擎。
+      defaultInventory: createDefaultInventory({
+        workspaces: () => workspaces.list().list,
+        pluginDir: () => path.join(dataHome(), 'claude-plugin'),
+        disabledTools: () => toolProfiles.current().profile.disabledTools,
+        skillOverrides: () => store.state.skillOverrides,
+        recall: !!toolResults,
+        // 只读保存的设置。activeId() 会回退到其他可用账号，不能用在这里。
+        claudeAccount: () => accountsOpen() && accounts ? configuredClaudeAccount(store.state.accounts.active, {
+          dirFor: id => accounts!.dirFor(id), disabled: id => store.isAccountDisabled('claude', id),
+        }) : undefined,
+      }),
     } : undefined,
     get observability() { return observability; },
     scheduler: scheduleService,

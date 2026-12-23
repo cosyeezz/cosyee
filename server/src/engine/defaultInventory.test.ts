@@ -4,10 +4,13 @@ import path from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { resolveDefaultInventory, type DefaultInventoryScope } from './defaultInventory.js';
 
+// 账号与项目 JSON 只能经受保护读取。技能正文也用同一函数，交给原实现。
 const { json, entries } = vi.hoisted(() => ({ json: vi.fn(), entries: vi.fn() }));
-vi.mock('./resources/files.js', async importOriginal => ({
-  ...await importOriginal<typeof import('./resources/files.js')>(), readJson: json,
-}));
+vi.mock('../capabilities/files.js', async importOriginal => {
+  const real = await importOriginal<typeof import('../capabilities/files.js')>();
+  return { ...real, guardedBytes: (file: string, limit: number) =>
+    file.endsWith('.json') ? Buffer.from(JSON.stringify(json(file))) : real.guardedBytes(file, limit) };
+});
 vi.mock('node:fs/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:fs/promises')>(), readdir: entries,
 }));
