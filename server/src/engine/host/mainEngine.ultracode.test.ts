@@ -118,6 +118,16 @@ describe('Claude 超强模式', () => {
     expect(warnings).toHaveLength(1);
   });
 
+  it.each([[false, 0], [true, 1]] as const)('回读一直失败：开关为 %s 时提示 %i 次，消息照常送达', async (ultracode, count) => {
+    const { h, turn, warnings } = setup('broken');
+    await turn('首条', { ...CONFIG, ultracode });
+    await turn('下一条', { ...CONFIG, ultracode });
+    expect(h.raw().filter(t => t.readFlags)).toHaveLength(1);
+    expect(flags(h)).toEqual([]);
+    expect(f.received()).toHaveLength(2);
+    expect(warnings).toHaveLength(count);
+  });
+
   it('换号续聊使用当前超强模式', async () => {
     const { h, turn, settings } = setup();
     await turn('之前', OFF);

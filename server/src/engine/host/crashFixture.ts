@@ -113,7 +113,7 @@ process.stdin.on('data', d => {
       } else if (ultraTest && r.subtype === 'get_settings') {
         const available = model !== 'haiku';
         trace({ readFlags: true });
-        if (ultraTest === 'unreadable' && ultra) fail();
+        if (ultraTest === 'broken' || ultraTest === 'unreadable' && ultra) fail();
         else ok({ applied: { model, effort, ultracode: available && ultra, ultracodeAvailable: available } });
       }
       else if (r.subtype === 'set_permission_mode') { trace({ setMode: r.mode }); ok(); }
@@ -201,7 +201,7 @@ export interface Host {
   raw(): Trace[];
 }
 
-export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 'normal' | 'reject' | 'ignore' | 'unreadable') {
+export function crashFixture(engine: 'claude' | 'codex' = 'claude', ultraTest?: 'normal' | 'reject' | 'ignore' | 'unreadable' | 'broken') {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-crash-')));
   const cwd = path.join(root, 'work');
   const trace = path.join(root, 'trace.jsonl');

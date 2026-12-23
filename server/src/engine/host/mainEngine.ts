@@ -461,7 +461,8 @@ export function createV2MainEngine(options: V2MainOptions): V2MainEngine {
       case 'settings': case 'phase': case 'status': break;
       case 'background': case 'context': case 'compaction': break;
       case 'notice':
-        if (event.data.code === 'ULTRACODE') warnUltra(event.data.message);
+        // 没开超强模式时回读失败与用户无关，与 main 一样不提示。
+        if (event.data.code === 'ULTRACODE') { if (config.ultracode) warnUltra(event.data.message); }
         else change(status, event.data.message);
         return;
       case 'closed':
