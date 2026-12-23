@@ -155,6 +155,20 @@ it('Claude：等待途中中止读回执抛错，无未捕获异常或拒绝，�
   expect(t.manager.cancelScheduledMessage).not.toHaveBeenCalled();
 }));
 
+it('Claude：中止时终态已落库但没有通知，不等撤回就返回并归还账号', async () => {
+  const t = setup();
+  const ac = new AbortController();
+  t.manager.cancelScheduledMessage.mockReturnValueOnce(new Promise<void>(() => {}));
+  const pending = t.port.run(t.request({ signal: ac.signal }));
+  await until(() => t.accepted.length === 1);
+  t.store.end('s', t.engine.start('run-1'), { outcome: 'ok', text: '完成' }, 2);
+  ac.abort();
+  const result = await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve('未返回')))]);
+  expect(result).toEqual({ state: 'done', text: '完成', accountId: 'acc' });
+  expect(t.released).toEqual(['run-1']);
+  expect(t.manager.cancelScheduledMessage).toHaveBeenCalledTimes(1);
+});
+
 it.each(['已结束', '未结束', '再查抛错', '会话撤回抛错', '会话未命中'])('Claude：撤回后核对结果：%s', async step => {
   const t = setup();
   const ac = new AbortController();

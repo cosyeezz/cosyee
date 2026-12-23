@@ -151,6 +151,10 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
       let last = first.kind;
       for (;;) {
         if (cancelling) {
+          // 终态可能已落库但通知尚未到达，不让撤回阻塞已结束的回合。
+          let current: Probe | undefined;
+          try { current = probe(s, r.runId, true); } catch { /* 撤回后再查 */ }
+          if (current?.kind === 'ended') return ended(current, s, true, accountId);
           const withdrawn = await cancelling;
           try {
             const final = probe(s, r.runId, true);
