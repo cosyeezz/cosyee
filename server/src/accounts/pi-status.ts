@@ -978,6 +978,43 @@ function capabilitiesFresh(dir: string, acc: { baseUrl: string; view: CustomAcco
 
 export class PiModelManagementError extends Error {
   override name = 'PiModelManagementError';
+  constructor(message: string, readonly linked = false) { super(message); }
+}
+
+const PI_MODEL_FILES = ['auth.json', 'models.json', PI_CAPABILITIES_FILE, PI_MODELS_BACKUP_FILE];
+const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+/**
+ * 模型管理只读写真实账号目录：目录本身、上级链路和模型相关文件都不能经过目录链接或文件链接，
+ * 给出账号根时真实目录还必须在真实根下。异步请求返回后、写入前要再调一次。
+ */
+export function plainPiAccountDir(dir: string, root?: string): string {
+  const resolved = path.resolve(dir);
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(resolved); } catch { throw new PiModelManagementError('Pi 账号目录不存在'); }
+  const linked = () => new PiModelManagementError('Pi 账号目录经过目录链接，为安全不读写其中的模型配置', true);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw linked();
+  const real = fs.realpathSync.native(resolved);
+  if (!samePath(real, resolved)) throw linked();
+  if (root !== undefined) {
+    const base = path.resolve(root);
+    const realBase = fs.realpathSync.native(base);
+    if (!samePath(realBase, base) || fs.lstatSync(base).isSymbolicLink()) throw linked();
+    const rel = path.relative(realBase, real);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new PiModelManagementError('Pi 账号目录不在账号根目录下，为安全不读写其中的模型配置', true);
+    }
+  }
+  for (const name of PI_MODEL_FILES) {
+    let file: fs.Stats;
+    try { file = fs.lstatSync(path.join(resolved, name)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw new PiModelManagementError(`无法检查 Pi 账号目录中的 ${name}`);
+    }
+    if (file.isSymbolicLink() || (file.isFile() && file.nlink > 1)) throw new PiModelManagementError(`Pi 账号目录中的 ${name} 是文件链接，为安全不读写`, true);
+    if (!file.isFile()) throw new PiModelManagementError(`Pi 账号目录中的 ${name} 不是普通文件`);
+  }
+  return resolved;
 }
 
 // 同目录只允许最新的写操作提交；显式保存优先于后台刷新。任务完成即移除。
@@ -1028,14 +1065,16 @@ function customRange(dir: string, acc: CustomAuth): PiCustomRange {
 export async function managePiCustomModels(
   dir: string,
   request: { action: 'read' | 'preview' | 'save'; range?: PiCustomRange; models?: string[] },
+  root?: string,
 ): Promise<{ range: PiCustomRange; models: string[] }> {
   try {
-    const resolved = path.resolve(dir);
+    const resolved = plainPiAccountDir(dir, root);
     const acc = customAccountAuth(resolved);
     if (!acc) throw new PiModelManagementError('仅支持已配置凭据和模型的自定义接口');
     if (request.action === 'read') return { range: customRange(resolved, acc), models: acc.view.modelIds };
     if (request.action === 'preview') {
       const models = await upstreamIds(acc);
+      plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc);
       return { range: 'auto', models };
     }
@@ -1054,6 +1093,7 @@ export async function managePiCustomModels(
     pendingWrites.set(slot, { token, key, kind: 'save' });
     try {
       const models = range === 'auto' ? await upstreamIds(acc) : specified;
+      plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc, token);
       preparePiCustomModels({ dir: resolved, sourceDir: resolved, baseUrl: acc.baseUrl, ids: models, range });
       ensureFailures.delete(key);
@@ -1072,10 +1112,10 @@ function noteEnsureFailure(key: string): void {
 }
 
 /** 能力补全失败静默回退；强刷绕过 TTL，只有自动范围同步普通列表失败才抛安全错误。 */
-export async function ensurePiCustomCapabilities(dir: string, refresh = false): Promise<void> {
+export async function ensurePiCustomCapabilities(dir: string, refresh = false, root?: string): Promise<void> {
   let sync = false;
   try {
-    const resolved = path.resolve(dir);
+    const resolved = plainPiAccountDir(dir, root);
     const acc = customAccountAuth(resolved);
     if (!acc) return;
     const key = accountKey(resolved, acc);
@@ -1093,10 +1133,10 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false): 
       if (!sync || running.kind === 'sync') return await running.task;
     }
     const token = Symbol();
-    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync).then(() => {
+    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync, root).then(() => {
       ensureFailures.delete(key);
     }).catch((error) => {
-      if (pendingWrites.get(slot)?.token === token && currentCustomView(resolved, acc)) noteEnsureFailure(key);
+      if (pendingWrites.get(slot)?.token === token && currentCustomView(plainPiAccountDir(resolved, root), acc)) noteEnsureFailure(key);
       throw error;
     }).finally(() => {
       if (pendingWrites.get(slot)?.token === token) pendingWrites.delete(slot);
@@ -1104,15 +1144,18 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false): 
     pendingWrites.set(slot, { token, key, kind: sync ? 'sync' : 'capabilities', task });
     await task;
   } catch (error) {
-    if (sync) throw managementError(error, '刷新自定义接口模型失败，请重试');
+    if (sync || (refresh && error instanceof PiModelManagementError && error.linked)) {
+      throw managementError(error, '刷新自定义接口模型失败，请重试');
+    }
   }
 }
 
-async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean): Promise<void> {
+async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, root?: string): Promise<void> {
   const [catalog, ids] = await Promise.all([
     fetchPiModelsCatalog(acc.baseUrl, acc.apiKey).catch(() => []),
     sync ? upstreamIds(acc) : undefined,
   ]);
+  plainPiAccountDir(dir, root);
   const freshView = requireCurrent(dir, acc, token);
   if (ids) {
     if (customRange(dir, acc) !== 'auto') throw new PiModelManagementError('模型范围已变化，请重试');

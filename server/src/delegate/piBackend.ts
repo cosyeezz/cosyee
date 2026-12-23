@@ -16,6 +16,7 @@ import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type Delegat
 import type { Json } from '../transcript.js';
 import { browserCallerEnv } from '../browser/caller.js';
 import { piAccountEnv, ensurePiAgentDir, ensurePiCompactionSettings } from '../accounts/pi-env.js';
+import { piAccountsRoot } from '../paths.js';
 import { ensurePiCustomCapabilities, isPiAuthError, readPiCapabilities } from '../accounts/pi-status.js';
 import {
   effortToPiLevel, effortsForLevels, normalizePiLevel, normalizePiLevels, parsePiModelList,
@@ -450,8 +451,7 @@ export class PiBackend implements DelegateBackend {
         }
         this.requireCurrent(account);
         ensurePiAgentDir(account.dir);
-        if (refresh) await ensurePiCustomCapabilities(account.dir, true);
-        else await ensurePiCustomCapabilities(account.dir);
+        await ensurePiCustomCapabilities(account.dir, !!refresh, piAccountsRoot());
         proc = this.spawnRpc(info, account, cwd, [
           '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-mcp', '--no-approve', '--no-context-files',
         ]);

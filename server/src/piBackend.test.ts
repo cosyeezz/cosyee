@@ -277,7 +277,7 @@ describe('思考强度与模型列表', () => {
     const f = fakePi(scriptedTurn());
     const be = new PiBackend({ resolve: () => INFO, accounts: accounts(), spawn: f.spawn, kill: f.kill });
     const list = await be.models({ cwd: tmp });
-    expect(statusMock.ensure).toHaveBeenCalledWith(acct.dir);
+    expect(statusMock.ensure).toHaveBeenCalledWith(acct.dir, false, (await import('./paths.js')).piAccountsRoot());
     expect(list.models.find((m) => m.value === 'm-think')).toMatchObject({
       efforts: ['none', 'medium', 'high'],
       defaultEffort: 'high',
@@ -290,7 +290,7 @@ describe('思考强度与模型列表', () => {
     statusMock.ensure.mockClear();
     statusMock.caps = { 'm-think': { levels: ['off', 'high'] } };
     const refreshed = await be.models({ cwd: tmp, refresh: true });
-    expect(statusMock.ensure).toHaveBeenCalledWith(acct.dir, true);
+    expect(statusMock.ensure).toHaveBeenCalledWith(acct.dir, true, (await import('./paths.js')).piAccountsRoot());
     expect(refreshed.models.find((m) => m.value === 'm-think')!.efforts).toEqual(['none', 'high']);
     expect(refreshed.current).toEqual({ model: 'm-think', effort: null });
   });

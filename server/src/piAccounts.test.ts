@@ -699,6 +699,7 @@ describe('HTTP /api/pi-accounts*', () => {
       manager,
       account: { get: async () => null },
       piAccounts: acc,
+      delegateModels: async () => { throw new Error('拒绝的强刷不得调用后端'); },
       usage: { get: async () => null },
       store,
       previews: new Previews(),
@@ -764,6 +765,15 @@ describe('HTTP /api/pi-accounts*', () => {
       const custom = acc.list().list[0]!.id;
       const request = (action: string, options = {}) => post(route, { id: custom, action, ...options });
       expect((await request('delete')).status).toBe(400);
+      // 会改写账号目录，只接受界面会话：带 Agent 令牌的请求拒绝
+      const agent = await fetch(`${base}${route}`, { method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-cosyee-agent-token': 'x' },
+        body: JSON.stringify({ id: custom, action: 'save', range: 'specified', models: ['agent'] }) });
+      expect(agent.status).toBe(403);
+      for (const url of ['/api/engines?engine=pi', '/api/engines?account=' + custom, '/api/delegate/models?backend=pi']) {
+        const denied = await fetch(`${base}${url}&refresh=1`, { headers: { 'x-cosyee-agent-token': 'x' } });
+        expect(denied.status, url).toBe(403);
+      }
       expect((await request('save', { range: 'specified', models: [] })).status).toBe(400);
       expect((await request('save', { range: 'specified', models: ['valid', 'x'.repeat(201)] })).status).toBe(400);
       expect(await (await request('preview')).json()).toMatchObject({ models: upstream });
