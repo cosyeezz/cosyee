@@ -167,6 +167,8 @@ export interface ComposerHandle {
    * replace：替换现有内容；append：编辑区为空时直接填入，否则换行后追加。
    */
   restoreText: (text: string, how: 'replace' | 'append') => void;
+  /** 调用方按会话和消息 ID 匹配拒发原文。返回 false 时保留记录，稍后重试。 */
+  restoreRejectedText: (sessionId: string, text: string) => boolean;
   /** 当前是否有未发送的内容（文字或标签） */
   hasContent: () => boolean;
   /** 等同按 Enter：有内容就发送 */
@@ -189,6 +191,12 @@ function textToNodes(text: string): Node[] {
   return splitMentions(text).map((seg) =>
     seg.t === 'text' ? document.createTextNode(seg.text) : createChipElement({ kind: seg.kind, path: seg.path, label: '' }),
   );
+}
+
+function putText(ed: HTMLElement, text: string, how: 'replace' | 'append') {
+  if (how === 'append' && !isEditorEmpty(ed)) ed.append(document.createTextNode('\n'));
+  else ed.replaceChildren();
+  ed.append(...textToNodes(text));
 }
 
 /** 单行显示：取首个非空行 */
@@ -441,11 +449,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoreText(text: string, how: 'replace' | 'append') {
       const ed = editorRef.current;
       if (!ed || disabled) return;
-      const nodes: Node[] = [];
-      if (how === 'append' && !isEditorEmpty(ed)) nodes.push(document.createTextNode('\n'));
-      else ed.innerHTML = '';
-      nodes.push(...textToNodes(text));
-      ed.append(...nodes);
+      putText(ed, text, how);
       ed.focus();
       const r = document.createRange();
       r.selectNodeContents(ed);
@@ -455,6 +459,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       sel?.addRange(r);
       afterChange();
       ed.scrollTop = ed.scrollHeight;
+    },
+    restoreRejectedText(sessionId, text) {
+      const ed = editorRef.current;
+      if (!ed || !sessionId || sessionId !== prevSessionRef.current || sessionId !== latest.current.sessionKey
+        || disabled || composing.current || !text.trim()) return false;
+      // 异步回包不能抢焦点，也不能覆盖发送后新写的草稿。
+      putText(ed, text, 'append');
+      afterChange();
+      saveDraftNow();
+      return true;
     },
     hasContent() {
       const ed = editorRef.current;
@@ -490,7 +504,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         editorRef.current?.focus();
       }
     },
-  }), [disabled, afterChange, send]);
+  }), [disabled, afterChange, saveDraftNow, send]);
 
   // 挂载及切换会话时恢复草稿：切走前先把当前内容写回旧会话，再读新会话的正文与引用；不抢焦点
   useLayoutEffect(() => {

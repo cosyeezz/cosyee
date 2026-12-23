@@ -76,6 +76,31 @@ it('会话读取失败显示原因并可重试，不影响选择器', async () =
   expect(host.textContent).toContain('正常');
 });
 
+it('同会话刷新 MCP，忽略晚回包；切会话清旧值，隐藏后不再请求', async () => {
+  const panel = (refreshKey: number, sessionId = 's', showMcp = true) => render(
+    <EngineSessionPanel refreshKey={refreshKey} showMcp={showMcp} session={{
+      data: { ...view, info: { ...view.info, sessionId } }, missing: false, reload: vi.fn(), error: undefined,
+    }} />);
+  const list = (name: string) => Response.json([{ name, source: 'user', state: 'connected', toolIds: [] }]);
+  let finish!: (r: Response) => void;
+  http.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockImplementationOnce(async () => list('new-server'))
+    .mockImplementationOnce(async () => new Response(null, { status: 503 }));
+  await panel(0);
+  await panel(0);
+  expect(http).toHaveBeenCalledTimes(1);
+  await panel(1);
+  expect(http.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  await act(async () => finish(list('old-server')));
+  expect(host.textContent).toContain('new-server');
+  expect(host.textContent).not.toContain('old-server');
+  await panel(1, 'other');
+  expect(host.textContent).not.toContain('new-server');
+  expect(host.textContent).toContain('MCP 服务器读取失败');
+  await panel(2, 'other', false);
+  expect(http).toHaveBeenCalledTimes(3);
+});
+
 it('MCP 读取失败写明是 MCP；会话没在运行时不算错误，刷新后显示服务器', async () => {
   let mcp = () => Response.json({ error: { code: 'INTERNAL', message: '引擎无响应' } }, { status: 503 });
   http.mockImplementation(async (url) => url === '/api/engines?v=2'

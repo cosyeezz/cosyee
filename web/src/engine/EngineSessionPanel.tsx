@@ -14,7 +14,9 @@ const scopeOf = ({ info }: EngineSessionView) =>
   ({ accountId: info.account.accountId, sessionId: info.sessionId, cwd: info.cwd });
 
 /** 上下文面板「本会话」里的出口与能力。旧会话没有对应记录（404）时整块不显示。 */
-export function EngineSessionPanel({ session, showMcp }: { session: SessionQuery; showMcp?: boolean }) {
+export function EngineSessionPanel({ session, showMcp, refreshKey }: {
+  session: SessionQuery; showMcp?: boolean; refreshKey?: string | number;
+}) {
   const { data, error, missing, reload } = session;
   if (missing) return null;
   if (error) return <div className="engine-session"><LoadFailure message={error} retry={reload} /></div>;
@@ -23,7 +25,7 @@ export function EngineSessionPanel({ session, showMcp }: { session: SessionQuery
     <Stack gap="3" className="engine-session">
       <EgressStatus egress={data.info.egress} />
       <EngineCapabilities capabilities={data.capabilities} />
-      {showMcp && <EngineMcpList type={data.info.account.type} scope={scopeOf(data)} />}
+      {showMcp && <EngineMcpList type={data.info.account.type} scope={scopeOf(data)} refreshKey={refreshKey} />}
     </Stack>
   );
 }
