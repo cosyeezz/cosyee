@@ -149,7 +149,7 @@ type ApiEndpoint = { authType: ApiAuthType; apiKey?: string } & (
 );
 
 // 只给旧管理写路由加参数；新协议、登录进度 GET、模型发现和会话运行接口保持原样。
-const legacyAccountWrite = /^\/api\/(?:accounts\/(?!api\/models$|refresh$|display-group$|purge$).+|(?:agy|codex|codebuddy|dsh|pi)-accounts\/.+|kiro\/login(?:\/[^/]+\/cancel)?|account-disabled|quota-panel-account|account-max-runs|delegate-default-account)$/;
+const legacyAccountWrite = /^\/api\/(?:accounts\/(?!api\/models$|refresh$|display-group$|purge$).+|(?:agy|codex|codebuddy|dsh)-accounts\/.+|pi-accounts\/(?!models$).+|kiro\/login(?:\/[^/]+\/cancel)?|account-disabled|quota-panel-account|account-max-runs|delegate-default-account)$/;
 
 async function req<T>(
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
@@ -810,6 +810,8 @@ export const api = {
   /** Pi 多账号：列表、切换、登录（订阅 OAuth / API Key / 自定义 OpenAI 兼容接口）、回答登录提问、取消、移除、去重、改备注名 */
   piAccounts: () => req<PiAccountList>('GET', '/api/pi-accounts'),
   switchPiAccount: (id: string) => req<{ ok: true }>('POST', '/api/pi-accounts/switch', { id }),
+  piModels: (o: { id: string; action: 'read' | 'preview' | 'save'; range?: 'auto' | 'specified'; models?: string[] }) =>
+    req<{ range: 'auto' | 'specified'; models: string[] }>('POST', '/api/pi-accounts/models', o),
   startPiLogin: (o: { method: PiLoginMethod; provider: string; label?: string; accountId?: string; apiKey?: string; baseUrl?: string; models?: string }) =>
     reqDetailed<AccountLogin>('POST', '/api/pi-accounts/login', o),
   piLogin: (loginId: string) => reqDetailed<AccountLogin>('GET', `/api/pi-accounts/login/${encodeURIComponent(loginId)}`),

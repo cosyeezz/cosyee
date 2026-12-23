@@ -1369,6 +1369,22 @@ export function createHandler(deps: HttpDeps) {
       await pi.switchTo(body.id);
       return reply({ ok: true });
     }
+    if (method === 'POST' && p === '/api/pi-accounts/models') {
+      const { id, action, range, models } = await readJson(req);
+      if (typeof id !== 'string' || !id) throw new HttpError(400, '缺少 id');
+      if (action !== 'read' && action !== 'preview' && action !== 'save') throw new HttpError(400, '模型操作不合法');
+      if (action === 'save') {
+        if (range !== 'auto' && range !== 'specified') throw new HttpError(400, '请选择模型范围');
+        if (range === 'specified' && (!Array.isArray(models) || !models.length || models.some(m => typeof m !== 'string' || !m.trim()))) {
+          throw new HttpError(400, '请指定有效的模型 ID');
+        }
+      }
+      if (action !== 'read' && proxyPending()) await waitProxyReady();
+      const result = await pi.manageModels(id, action === 'save'
+        ? { action, range, ...(range === 'specified' ? { models } : {}) }
+        : { action });
+      return sendJson(res, 200, result);
+    }
     if (method === 'POST' && p === '/api/pi-accounts/login') {
       const body = await readJson(req);
       if (proxyPending()) await waitProxyReady();

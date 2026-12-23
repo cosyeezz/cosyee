@@ -8,6 +8,8 @@ import { menuFetch } from './accountMenuFixture';
 import { AccountMenu } from './AccountMenu';
 import { PiCardBody } from './AccountCard';
 import { AddTargetSeg } from './AddTargetSeg';
+import { usePiModelVersions } from '../../core/piModelVersions';
+import { PiModelsDialog } from './PiModelsDialog';
 import { PiAccountDialog } from './PiAccountDialog';
 import { piPlan, piSubtitle, piTitle } from './accountParts';
 
@@ -49,6 +51,65 @@ const dlg = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const methodBy = (m: string) => dlg().querySelector<HTMLButtonElement>(`[role="radio"][data-method="${m}"]`)!;
 const provBy = (name: string) => [...dlg().querySelectorAll<HTMLButtonElement>('.cz-pi-prov')].find((b) => b.querySelector('.cz-pi-prov__name')?.textContent === name)!;
 const btnBy = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text)!;
+
+describe('Pi 自定义接口管理模型', () => {
+  const endpoint = '/api/pi-accounts/models';
+  const route = `POST ${endpoint}`;
+  const mountDialog = () => {
+    function Harness() {
+      const versions = usePiModelVersions();
+      return <><output>{versions.get('p1') ?? 0}</output><PiModelsDialog id="p1" title="测试网关" onClose={vi.fn()} /></>;
+    }
+    mount(<Harness />);
+  };
+  it('预览全量可搜索，指定不能为空，切换模式保留勾选和手填项；只在保存成功后失效缓存', async () => {
+    routes[route] = body => ({ body: { range: 'specified', models: (body as { action: string }).action === 'preview'
+      ? Array.from({ length: 151 }, (_, i) => `m-${i}`) : ['old'] } });
+    mountDialog();
+    await flush();
+    expect(calls).toEqual([{ method: 'POST', url: endpoint, body: { id: 'p1', action: 'read' } }]);
+    expect(dlg().querySelector('input[type=password]')).toBeNull();
+    click(btnBy('清空选择'));
+    expect(btnBy('保存').disabled).toBe(true);
+    click(btnBy('重新拉取'));
+    await flush();
+    expect(calls[1]?.body).toEqual({ id: 'p1', action: 'preview' });
+    const search = dlg().querySelector<HTMLInputElement>('[aria-label="搜索模型"]')!;
+    type(search, 'M-150');
+    expect(dlg().textContent).toContain('m-150');
+    click(dlg().querySelector('input[type=checkbox]')!);
+    type(search, ' local ');
+    click(btnBy('添加'));
+    click(btnBy('自动获取'));
+    click(btnBy('指定模型'));
+    expect(dlg().textContent).toContain('已选 2 个');
+    expect(host!.textContent).toBe('0');
+    click(btnBy('保存'));
+    await flush();
+    expect(calls[2]?.body).toEqual({ id: 'p1', action: 'save', range: 'specified', models: ['m-150', 'local'] });
+    expect(host!.textContent).toBe('1');
+  });
+  it('失败可重试，自动保存不传候选，取消不写入', async () => {
+    mountDialog();
+    await flush();
+    expect(dlg().textContent).toContain('读取失败');
+    routes[route] = () => ({ body: { range: 'auto', models: ['a'] } });
+    click(btnBy('重试'));
+    await flush();
+    delete routes[route];
+    click(btnBy('重新拉取'));
+    await flush();
+    expect(dlg().textContent).toContain('拉取失败');
+    click(btnBy('保存'));
+    await flush();
+    expect(calls[3]?.body).toEqual({ id: 'p1', action: 'save', range: 'auto' });
+    expect(dlg().textContent).toContain('保存失败');
+    expect(host!.textContent).toBe('0');
+    click(btnBy('取消'));
+    await flush();
+    expect(calls).toHaveLength(4);
+  });
+});
 
 const piEntry = (over: Partial<PiAccountEntry> = {}): PiAccountEntry => ({
   id: 'p1',
@@ -291,6 +352,7 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
       list: [
         piEntry(),
         piEntry({ id: 'p2', label: 'DeepSeek 工作', provider: 'deepseek', providerName: 'DeepSeek', authType: 'apiKey', plan: null, email: null, active: false }),
+        piEntry({ id: 'p4', label: '测试网关', provider: 'cosyee-custom', authType: 'custom', active: false, email: null }),
         piEntry({ id: 'p3', label: '过期的', loggedIn: false, authError: 'HTTP 401', active: false, email: null }),
       ],
       login: null,
@@ -306,6 +368,20 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
         return { body: { ok: true } };
       },
     };
+  });
+
+  it('只有自定义接口显示管理模型，打开时只读取该账号', async () => {
+    routes['POST /api/pi-accounts/models'] = () => ({ body: { range: 'specified', models: ['example-model'] } });
+    mount(<AccountMenu account={{ name: 'test', plan: 'Pro' }} />);
+    click(document.querySelector('[aria-label="账户菜单"]')!);
+    await flush();
+    click([...document.querySelectorAll('button')].find(b => b.textContent?.includes('管理账号'))!);
+    await flush();
+    expect(await menuLabelsOf(managerRowOf('Pi', 'DeepSeek 工作')!)).not.toContain('管理模型');
+    await rowAct(managerRowOf('Pi', '测试网关')!, '管理模型');
+    await flush();
+    expect(calls.at(-1)?.body).toEqual({ id: 'p4', action: 'read' });
+    expect(document.querySelector('[aria-label="管理模型：测试网关"]')?.textContent).toContain('example-model');
   });
 
   it('Pi 没有额度数据：弹层看板里没有 Pi 分组；管理面板可切换、重新登录、打开添加对话框', async () => {

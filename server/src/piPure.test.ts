@@ -210,7 +210,9 @@ describe('pi-status：凭据解析与身份', () => {
     expect(normalizeBaseUrl('https://u:p@x.dev')).toBeNull();
     expect(normalizeBaseUrl('nope')).toBeNull();
     expect(parseModelIds('a, b，c\nd a')).toEqual(['a', 'b', 'c', 'd']);
-    expect(parseModelIds(Array.from({ length: 80 }, (_, i) => `m${i}`))).toHaveLength(50);
+    const ids = Array.from({ length: 80 }, (_, i) => `m${i}`);
+    expect(parseModelIds(ids)).toEqual(ids);
+    expect(parseModelsResponse({ data: ids.map(id => ({ id })) })).toEqual(ids);
     expect(parseModelsResponse({ data: [{ id: 'm1' }, { id: 'm2' }, {}] })).toEqual(['m1', 'm2']);
     expect(parseModelsResponse({ nope: 1 })).toEqual([]);
 
