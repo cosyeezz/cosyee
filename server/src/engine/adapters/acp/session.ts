@@ -6,7 +6,7 @@ import type {
 } from '@cosyee/shared';
 import {
   fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverInventory, type DriverPatch,
-  type DriverSession, type DriverStart, type EngineDriver, type NativeSessionRef, type ResolvedResources,
+  type DriverSession, type DriverStart, type EngineDriver, type EngineProcessInfo, type NativeSessionRef, type ResolvedResources,
 } from '../../contract.js';
 import { ToolBridge } from './resources.js';
 import { bounded, cliError, type Cli, type Family, type Json, type Rpc } from './rpc.js';
@@ -205,6 +205,13 @@ export abstract class Session implements DriverSession {
     this.emit({ kind: 'context', data: this.usage });
   }
   async context() { return this.usage ?? null; }
+  processInfo(): EngineProcessInfo | null {
+    // 崩溃路径会先置 closed 再发 turn.end，因此不能用 !this.closed 拦截，避免残留检测漏掉原 CLI PID。
+    const pid = this.rpc?.process?.pid;
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0
+      ? { pid, activeSessions: 1, exclusive: true }
+      : null;
+  }
 
   protected finish(rawReason: string, error?: EngineError) {
     if (!this.turn) return;

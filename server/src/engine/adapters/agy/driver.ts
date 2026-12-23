@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
-  type DriverStart, type EngineDriver } from '../../contract.js';
+  type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
 import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
 import { Session, type Limits, type Prompt } from '../codex/common/session.js';
@@ -806,6 +806,14 @@ class AgySession extends Session {
     this.prepare();
     this.spontaneous = true;
     return true;
+  }
+
+  processInfo(): EngineProcessInfo | null {
+    // 每个 AgySession 独占一个 CLI 进程（pools 仅作并发限流）；rotateAfterSummary 更换 this.rpc 后自动上报新 PID。
+    const pid = this.rpc?.proc.pid;
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0
+      ? { pid, activeSessions: 1, exclusive: true }
+      : null;
   }
 
   protected async release() {

@@ -159,6 +159,12 @@ export interface Engine {
   open(o: OpenSession): Promise<EngineSession>;
 }
 
+export interface EngineProcessInfo {
+  pid: number;
+  activeSessions?: number;
+  exclusive?: boolean;
+}
+
 export interface EngineSession {
   readonly sessionId: string;
   readonly machine: string;
@@ -182,6 +188,8 @@ export interface EngineSession {
   history(q?: HistoryQuery): Promise<HistoryPage>;
   toolDetail(toolUseId: string): Promise<unknown | null>;
   context(): Promise<EngineContextUsage | null>;
+  /** 当前底层子进程的 PID 与独占信息；未启动或无效时返回 null */
+  processInfo?(): EngineProcessInfo | null;
   /** 可选能力；未声明抛 UNSUPPORTED */
   invoke<C extends keyof CapabilityOps, O extends keyof CapabilityOps[C]>(
     cap: C,
@@ -448,6 +456,8 @@ export interface DriverSession {
   reply(requestId: string, reply: EngineReply): Promise<ReplyResult>;
   inventory(): Promise<DriverInventory>;
   context?(): Promise<EngineContextUsage | null>;
+  /** 当前底层子进程的 PID 与独占信息；未启动或无效时返回 null */
+  processInfo?(): EngineProcessInfo | null;
   /** 回退和分叉传 anchor 而不是 messageId；分叉返回新的原生会话 */
   rewind?(to: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
   /** 核对没等到结果的回退。真表示原生会话已在回退后的状态，假表示没有执行；未实现等于没有执行 */

@@ -1,7 +1,7 @@
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
   versionLess } from '../../../delegate/codexProtocol.js';
-import { fault, type DriverAccount, type DriverContext } from '../../contract.js';
+import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal, withoutStartAttempt } from '../../shared/startScope.js';
 import { SHAPE_TOOL } from './common/resources.js';
 import { cancelled, checkCancelled, childEnv, locate, Rpc, Slots, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
@@ -202,7 +202,20 @@ export class CodexPool {
     if (purpose === 'chat') {
       const rpc = await this.open(account, cwd, false, [], signal, undefined, true);
       if (signal?.aborted) { await rpc.stop(); throw cancelled(signal); }
-      return { rpc, release: async () => rpc.stop() };
+      let released = false;
+      const processInfo = (): EngineProcessInfo | null => {
+        const pid = rpc.proc.pid;
+        if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null;
+        return released ? { pid, activeSessions: 0, exclusive: false } : { pid, activeSessions: 1, exclusive: true };
+      };
+      return {
+        rpc,
+        processInfo,
+        release: async () => {
+          released = true;
+          await rpc.stop();
+        },
+      };
     }
     const key = JSON.stringify([account.accountId, account.home, cwd, purpose]);
     const group = this.groups.get(key) ?? { account: account.accountId, slots: new Slots(12), workers: [] as Worker[] };
@@ -219,7 +232,9 @@ export class CodexPool {
       ?? this.create(key, group, account, cwd, purpose);
     clearTimeout(worker.timer);
     worker.refs++;
+    let released = false;
     const giveBack = async (force: boolean) => {
+      released = true;
       const rpc = worker.rpc;
       if (force || rpc?.closed) worker.retired = true;
       give();
@@ -245,7 +260,18 @@ export class CodexPool {
       await release();
       throw signal?.aborted ? cancelled(signal) : fault('ENGINE_UNAVAILABLE', this.all.has(rpc) ? '进程不可用' : '进程已退出');
     }
-    return { rpc, release };
+    const processInfo = (): EngineProcessInfo | null => {
+      const pid = rpc.proc.pid;
+      if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null;
+      // 已归还租约绝不可误判为独占（否则后续复用同一常驻 worker 时会归属错误）。
+      const activeSessions = Math.max(worker.refs, rpc.listeners.size);
+      return {
+        pid,
+        activeSessions,
+        exclusive: !released && worker.refs === 1 && rpc.listeners.size <= 1,
+      };
+    };
+    return { rpc, processInfo, release };
   }
 
   async release(accountId?: string) {

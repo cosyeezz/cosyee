@@ -2,7 +2,7 @@ import path from 'node:path';
 import { contextWindowOf, type EngineError, type EngineModel } from '@cosyee/shared';
 import { N, SR } from '../../../delegate/codexProtocol.js';
 import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
-  type DriverPatch, type DriverStart, type EngineDriver } from '../../contract.js';
+  type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { caller, codexNativeHidden, expand, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
 import { cancelled, checkCancelled, locate, rpcError, waitFor, type Cli, type Json, type Waiter } from './common/rpc.js';
@@ -770,6 +770,10 @@ class CodexSession extends Session {
       if (!thread?.id || thread.id === this.id) throw fault('ENGINE_UNAVAILABLE', '分叉失败');
       return { kind: 'thread', id: thread.id };
     } finally { await worker.stop(); }
+  }
+
+  processInfo(): EngineProcessInfo | null {
+    return this.lease?.processInfo() ?? null;
   }
 
   protected async release(force: boolean) {
