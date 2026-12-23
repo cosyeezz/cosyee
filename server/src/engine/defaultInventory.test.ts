@@ -1,12 +1,13 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { resolveDefaultInventory, type DefaultInventoryScope } from './defaultInventory.js';
 
-const { json, shared, entries } = vi.hoisted(() => ({ json: vi.fn(), shared: vi.fn(), entries: vi.fn() }));
+const { json, entries } = vi.hoisted(() => ({ json: vi.fn(), entries: vi.fn() }));
 vi.mock('./resources/files.js', async importOriginal => ({
   ...await importOriginal<typeof import('./resources/files.js')>(), readJson: json,
 }));
-vi.mock('../capabilities/skills.js', () => ({ localShared: shared }));
 vi.mock('node:fs/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:fs/promises')>(), readdir: entries,
 }));
@@ -19,7 +20,6 @@ const account = { id: 'configured', claudeJsonPath: file };
 
 beforeEach(() => {
   entries.mockReset().mockResolvedValue([]);
-  shared.mockReset().mockReturnValue([]);
   json.mockReset().mockImplementation(() => { throw Error('unexpected account read'); });
 });
 
@@ -36,14 +36,43 @@ it('无会话、无账号只列允许的工具，保持可见性未知且不展�
   expect(entries).not.toHaveBeenCalled();
 });
 
-it('无默认账号仍解析工作空间共享技能，隐藏禁用项，不读取账号', async () => {
-  shared.mockImplementation((dir: string) => ['visible', 'hidden', 'global'].map(name => ({
-    name, dir: path.join(dir, name), range: name === 'global' ? 'global' : 'project', version: '1', description: name,
-  })));
-  const skills = await resolveDefaultInventory('skills', { ...base, policy: { skills: { hidden: 'off' } } });
-  expect(skills.map(s => [s.name, s.source])).toEqual([['visible', 'project']]);
-  expect(shared).toHaveBeenCalledWith(cwd);
-  expect(json).not.toHaveBeenCalled();
+it('未授权同名用户、其他账号及工作空间不参与扫描或去重，无插件仍列项目技能', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-default-skills-'));
+  const home = path.join(tmp, 'user');
+  const project = path.join(tmp, 'project');
+  const pluginDir = path.join(tmp, 'plugin');
+  const roots = [home, path.join(tmp, 'other-account'), path.join(tmp, 'other-workspace')];
+  const install = (root: string, name: string, description: string) => {
+    const dir = path.join(root, 'skills', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\ndescription: ${description}\n---\nbody`);
+  };
+  for (const root of roots) install(path.join(root, '.agents'), 'visible', 'unauthorized');
+  install(path.join(project, '.agents'), 'visible', 'project-only');
+  install(path.join(project, '.agents'), 'hidden', 'disabled');
+  install(pluginDir, 'toolkit', 'trusted');
+  const original = fs.readdirSync;
+  entries.mockImplementation(async (dir: string) => original(dir));
+  const sync = vi.spyOn(fs, 'readdirSync');
+  const reads = vi.spyOn(fs, 'lstatSync');
+  const user = vi.spyOn(os, 'homedir').mockReturnValue(home);
+  try {
+    const scope = { ...base, cwd: project, pluginDir, policy: { skills: { hidden: 'off' as const, 'cosyee:toolkit': 'on' as const } } };
+    const skills = await resolveDefaultInventory('skills', scope);
+    expect(skills.map(s => [s.name, s.description])).toEqual([['cosyee:toolkit', 'trusted'], ['visible', 'project-only']]);
+    expect(await resolveDefaultInventory('skills', { ...scope, pluginDir: null })).toEqual([skills[1]]);
+    expect(await resolveDefaultInventory('skills', { ...scope, cwd: home, pluginDir: null })).toEqual([]);
+    expect(entries.mock.calls.map(([dir]) => dir)).toEqual([
+      path.join(project, '.agents', 'skills'), path.join(pluginDir, 'skills'), path.join(project, '.agents', 'skills'),
+    ]);
+    expect(sync).not.toHaveBeenCalled();
+    expect(reads.mock.calls.some(([file]) => roots.some(root => String(file).startsWith(root)))).toBe(false);
+    expect(json).not.toHaveBeenCalled();
+  } finally {
+    user.mockRestore();
+    reads.mockRestore();
+    sync.mockRestore();
+  }
 });
 
 it('无明确账号、无配置文件或其他引擎都不读取 Claude 私有服务', async () => {
