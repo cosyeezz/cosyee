@@ -51,7 +51,7 @@ import {
 } from '../../delegate/backend.js';
 import type { SyncedMcp } from '../../delegate/mcpSync.js';
 import { EngineFault, type EngineRegistry, type EngineSession } from '../contract.js';
-import { configure, openSession, restrictedResources, resumeSession } from '../consumers/session.js';
+import { appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources, resumeSession } from '../consumers/session.js';
 import { runTurn, type TurnResult } from '../consumers/turn.js';
 
 // ───────────────────────── 后端目录 ─────────────────────────
@@ -1279,7 +1279,8 @@ export class GenericDelegateBackend implements DelegateBackend {
       const disable = [...new Set([...NATIVE_SUBAGENT_TOOLS,
         ...tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', getDelegateTuning()),
         ...(o.disallowedTools ?? []).map(t => t.trim()).filter(Boolean)])];
-      return { tools: { only, disable, unattended: true } };
+      const readOnly = o.readOnly || o.agentReadOnly;
+      return { tools: { only, disable, unattended: true }, ...(readOnly ? { readOnly: true } : {}) };
     }
     return restrictedResources(
       syncedMcpPolicy(o.mcpServers),
@@ -1546,10 +1547,13 @@ export class GenericDelegateBackend implements DelegateBackend {
         });
       });
       // send 或中断自身也可能挂起，不能让它们阻塞任务层收到超时。
+      const turnText = o.readOnly && !o.agentReadOnly
+        ? appendReadOnlyNote(o.prompt, READ_ONLY_PROMPT)
+        : o.prompt;
       const turnPromise = Promise.race([expired, (async (): Promise<BackendResult> => {
         const turn = await runTurn({ session: session!, info: info! }, {
           messageId: o.messageId ?? randomUUID(),
-          content: [{ type: 'text', text: o.prompt }],
+          content: [{ type: 'text', text: turnText }],
           mode: 'queue',
         }, {
           signal: ac.signal,

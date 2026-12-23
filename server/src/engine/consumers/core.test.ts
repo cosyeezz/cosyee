@@ -44,7 +44,7 @@ it('账号引用、绑定检查、资源限制与显示文本', async () => {
   expect(() => checkBinding({
     account: { type: 't', machine: 'm', accountId: 'a' },
   } as any, { type: 't', machine: 'm', accountId: 'a' })).not.toThrow();
-  expect(restrictedResources(undefined, true)).toEqual({ tools: { disableCategories: ['edit'] } });
+  expect(restrictedResources(undefined, true)).toEqual({ readOnly: true });
   expect(restrictedResources({ tools: { only: ['a', 'b'], disable: ['c'] } }, false, ['b'], ['d']))
     .toEqual({ tools: { only: ['b'], disable: ['c', 'd'] } });
   expect(displayText([

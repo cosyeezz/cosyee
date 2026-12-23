@@ -1,7 +1,7 @@
 import type { ScheduleTaskPayload } from '@cosyee/shared';
 import type { ExecutionResult } from '../../scheduler/judge.js';
 import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
-import { checkBinding, configure, openSession, restrictedResources, resumeSession } from './session.js';
+import { appendReadOnlyNote, checkBinding, configure, openSession, READ_ONLY_PROMPT, restrictedResources, resumeSession } from './session.js';
 import { runTurn, type TurnOptions } from './turn.js';
 
 type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
@@ -20,9 +20,10 @@ export async function executeAgent(
   payload: AutomationPayload, run: AutomationRun, deps: { registry: EngineRegistry; toolkitCommand: string },
 ): Promise<ExecutionResult> {
   const { id, signal } = run;
-  const prompt = payload.prompt + '\n\n这是定时任务「' + run.taskName + '」第 ' + run.number +
+  const basePrompt = payload.prompt + '\n\n这是定时任务「' + run.taskName + '」第 ' + run.number +
     ' 次运行（runId=' + id + '）。完成后执行 ' + deps.toolkitCommand +
     ' schedule report --run ' + id + ' --status ok|fail|attention --summary "<一句话结果>" 汇报。';
+  const prompt = payload.readOnly ? appendReadOnlyNote(basePrompt, READ_ONLY_PROMPT) : basePrompt;
   const reuse = payload.session === 'reuse' ? payload.sessionId : undefined;
   const target = { type: payload.backend, machine: payload.machine, accountId: payload.account };
   const resources = restrictedResources(undefined, payload.readOnly);

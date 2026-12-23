@@ -792,7 +792,7 @@ function AgentDetail({
         <div className="cz-fp__title">
           <span className={`cz-subd__dot${enabled ? '' : ' is-off'}`} aria-hidden="true" />
           <span className="cz-fp__name" title={agent.name}>{agent.name}</span>
-          {agent.readOnly && <Badge title="只读类型：不能修改文件">只读</Badge>}
+          {agent.readOnly && <Badge title="只读类型：以提示词和宿主尽力拦截约束写入，不保证拦住">只读</Badge>}
           {sourceTag && <Badge title={sourceTag.title}>{sourceTag.label}</Badge>}
           {noMcp && <NoMcpTag />}
         </div>

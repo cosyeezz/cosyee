@@ -261,6 +261,8 @@ export interface ResourcePolicy {
   tools?: ToolPolicy;
   skills?: Record<string, SkillMode>;
   mcp?: { add?: McpServerSpec[]; remove?: string[] };
+  /** 本次任务为只读；宿主尽力拦写入，不保证拦住 */
+  readOnly?: boolean;
 }
 
 // ───────────────────────── 打开会话与发消息 ─────────────────────────

@@ -25,9 +25,14 @@ paths:
 - 内置命令由 `agentCommand` 统一生成。PATH 有 Node 时用 `node "<绝对路径>.mjs"`，否则保留 sh 包装。Windows PowerShell 直接打开无扩展名脚本会弹出应用选择器，批处理还会拆开参数中的 &。生成时把 agent-api.json、项目分节资源目录等路径写入脚本，显式环境变量优先。委派展开 hello 的 bang 行时校验插件路径并直接传参给 Node。Codex 事件按实际 shell 标为 PowerShell、Cmd 或 Bash。
 - hello 自动注入：research / verify / implement 在工作区有 `docs/hello/index.md` 且 hello 开关开着时自动带上 `cosyee:hello`（`jobs.ts` `AUTO_HELLO_AGENTS`、`resolveSkills`），找不到时静默跳过；调用参数 `no_auto_skills: true` 时不追加（回放评测的对照组用；重启恢复时 `skillNames` 已含当初追加的，也不再追加）。只读子代理不改知识库，在报告末尾写 `## 知识库不符`；宿主在 `delegate_result` 最后一段和前台返回末尾追加提醒（`helloMismatchNote`），存档原文不改，由主会话核实后更新。
 
-## 不拦权限
+## 只读约定与宿主拦截边界
 
-所有后端（Claude / CodeBuddy / Codex / dsh / Pi / agy …）不做工具权限拦截：不进 plan / read-only 沙箱、不拒权限请求、不按只读去掉工具。readOnly / agentReadOnly 只影响提示词。用户在智能体 frontmatter 写的 disallowedTools、防嵌套委派的隐藏工具不算拦截，保留。不要新增「禁止子代理派下级」类限制。
+委派、只读智能体和定时任务的只读状态通过 `ResourcePolicy.readOnly` 标记表达（不再改写为 `tools.disableCategories: ['edit']`，避免 CodeBuddy、Kiro、DSH 因无法校验原生工具类别过滤而启动失败）。宿主在能力范围内尽力拦截写入，不保证拦住原生工具或命令写入：
+
+- 宿主桥（非 Claude 委派）：`readOnly: true` 时自动过滤 `category === 'edit'` 的宿主桥工具；Claude 委派沿用既有行为不额外拦工具；Claude 定时任务只读仍由 `scheduler/spec.ts` 拒绝。
+- 提示词：仅当本次为只读时随本轮消息（不进 `systemPrompt`）附带只读说明，同一条只读提示每轮只出现一次，正文已有只读说明的内置只读智能体（如 `Explore`/`Plan`/`research`/`ui-review`）不重复追加；由只读切换为可写的那一轮附带解除说明。
+- 复用与失败保护：复用会话时按本次状态重新下发 `readOnly`（`true`/`false`），由只读改可写时 Codex 触发重启以放开宿主桥写入工具；外部 HTTP 入口传入 `readOnly` 会直接剥离且不覆盖会话已有标记；启动或重启失败会回滚 `readOnly`，不残留限制。
+- 用户/账号/智能体显式配置的 `tools.only` / `disable` / `disableCategories` 仍按既有规则由各引擎校验。不要新增「禁止子代理派下级」类限制。
 
 ## 踩坑
 

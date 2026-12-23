@@ -87,6 +87,7 @@ export class EngineResourceResolver implements ResourceResolver {
   async setPolicy(type: EngineType, policy: ResourcePolicy) {
     validate(policy);
     const copy = structuredClone(policy);
+    delete copy.readOnly;
     if (hash(copy) === hash(await this.policy(type))) return;
     if (this.options.policyStore) await this.options.policyStore.setPolicy(type, copy);
     else this.policies.set(type, copy);
@@ -104,12 +105,17 @@ export class EngineResourceResolver implements ResourceResolver {
     validate(base);
     if (r.policy) validate(r.policy);
     const tools = toolPolicy(r, r.policy?.tools ?? base.tools);
-    return { tools, mcp, defaults: base.skills };
+    const readOnly = r.policy?.readOnly === true;
+    return { tools, mcp, defaults: base.skills, readOnly };
   }
 
   private bridge(r: ResourceRequest, policy: Awaited<ReturnType<EngineResourceResolver['effective']>>) {
     if (policy.mcp.remove?.includes('cosyee')) return [];
-    return (this.options.cosyeeTools ?? defaultCosyeeTools)(r);
+    const list = (this.options.cosyeeTools ?? defaultCosyeeTools)(r);
+    if (policy.readOnly && !(r.type === 'claude' && r.kind === 'delegate')) {
+      return list.filter(t => t.category !== 'edit');
+    }
+    return list;
   }
 
   private roots(r: ResourceRequest) {
@@ -219,7 +225,7 @@ export class EngineResourceResolver implements ResourceResolver {
     const packs = r.paths ? packIds.filter(p => configuredMode('cosyee:' + p, settings, policy.defaults, r) !== 'off') : [];
     const mounts = await render.finish(prompt, packs);
     const resources = { tools, skills, disabledSkills, mcp, cosyeeTools };
-    const revision = hash({ ...resources, systemPrompt, digests, mounts });
+    const revision = hash({ ...resources, readOnly: policy.readOnly, systemPrompt, digests, mounts });
     return { resources: { ...resources, revision }, systemPrompt, mounts };
   }
 }

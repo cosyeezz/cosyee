@@ -23,11 +23,17 @@ const unavailableAccount: AccountRef = { machine, type, accountId: 'disabled' };
 type MockAdapter = Pick<EngineAdapter, 'type' | 'label' | 'icon'>;
 
 function mergePolicy(base: ResourcePolicy, patch?: ResourcePolicy): ResourcePolicy {
-  return {
+  const next: ResourcePolicy = {
     tools: patch?.tools ?? base.tools,
     skills: { ...base.skills, ...patch?.skills },
     mcp: patch?.mcp ?? base.mcp,
   };
+  if (patch && 'readOnly' in patch) {
+    if (patch.readOnly !== undefined) next.readOnly = patch.readOnly;
+  } else if (base.readOnly !== undefined) {
+    next.readOnly = base.readOnly;
+  }
+  return next;
 }
 
 class MockEngine implements Engine {

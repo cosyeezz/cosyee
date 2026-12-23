@@ -7,7 +7,7 @@ import {
   accountLimiterKey, delegateLimiter, remoteLimiterKey, type AcquiredSlot, type WorkspaceLimiter,
 } from '../../delegate/limiter.js';
 import { EngineFault, fault, type EngineRegistry } from '../contract.js';
-import { configure, openSession, restrictedResources, resumeSession, type Binding } from './session.js';
+import { appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restrictedResources, resumeSession, type Binding } from './session.js';
 import { runTurn, type TurnOptions, type TurnResult } from './turn.js';
 
 export interface DelegateRoute {
@@ -232,7 +232,13 @@ export class DelegateService {
     const resources = restrictedResources(run.resources, run.readOnly || run.agentReadOnly, run.tools, run.disallowedTools);
     const attempted = new Set<string>();
     let binding = existing;
-    let message = run.message;
+    const readOnlyNote = run.readOnly && !run.agentReadOnly ? READ_ONLY_PROMPT : '';
+    let message: EngineMessage = readOnlyNote
+      ? {
+          ...run.message,
+          content: appendNoteToContent(run.message.content, readOnlyNote),
+        }
+      : run.message;
     let retries = 0;
     try {
       if (this.exhausted(account, model)) throw fault('QUOTA_EXCEEDED', '指定账号的额度已用完');
@@ -340,6 +346,21 @@ export class DelegateService {
       return next;
     }
   }
+}
+
+function appendNoteToContent(content: EngineMessage['content'], note: string): EngineMessage['content'] {
+  const fullText = content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+  if (fullText.includes(note)) return content;
+  const copy = [...content];
+  for (let i = copy.length - 1; i >= 0; i--) {
+    const part = copy[i];
+    if (part.type === 'text') {
+      copy[i] = { ...part, text: appendReadOnlyNote(part.text, note) };
+      return copy;
+    }
+  }
+  copy.push({ type: 'text', text: note });
+  return copy;
 }
 
 class StartFailure extends EngineFault {}

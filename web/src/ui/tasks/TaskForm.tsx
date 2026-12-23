@@ -239,7 +239,7 @@ export function TaskForm({ initial, editing, modelSources, sessions, machines, p
               {p.backend !== 'claude' && (
                 <label className="cz-tasks-form__switch">
                   <Switch size="sm" checked={!!p.readOnly} onCheckedChange={(v) => setPayload({ ...p, readOnly: v || undefined })} />
-                  <span>只读运行（不改文件）</span>
+                  <span>只读运行（尽力拦写入，不保证拦住）</span>
                 </label>
               )}
             </>

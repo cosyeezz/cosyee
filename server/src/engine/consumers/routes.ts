@@ -39,8 +39,14 @@ function server(s: unknown): s is McpServerSpec {
     && stringMap(s.headers);
 }
 
+function stripReadOnly(value: ResourcePolicy): ResourcePolicy {
+  if (!('readOnly' in value)) return value;
+  const { readOnly: _, ...rest } = value;
+  return rest;
+}
+
 function policy(value: unknown): value is ResourcePolicy {
-  if (!record(value, ['tools', 'skills', 'mcp'])) return false;
+  if (!record(value, ['tools', 'skills', 'mcp', 'readOnly'])) return false;
   const { tools, skills, mcp } = value;
   if (tools !== undefined && (!record(tools, ['only', 'disable', 'disableCategories'])
     || !Object.values(tools).every(strings))) return false;
@@ -177,7 +183,7 @@ export async function engineRoute(
         if (method === 'PUT') {
           const next = await body();
           if (!policy(next)) invalid();
-          await engine.setPolicy(next);
+          await engine.setPolicy(stripReadOnly(next));
         }
         return ok(await engine.policy());
       }
@@ -214,7 +220,10 @@ export async function engineRoute(
     if (op === 'invoke') return ok(await invoke(session, changes));
     if (method === 'PATCH') {
       if (!patch(changes)) invalid();
-      const result = await session.configure(changes);
+      const sanitized = changes.resources
+        ? { ...changes, resources: stripReadOnly(changes.resources) }
+        : changes;
+      const result = await session.configure(sanitized);
       sessions.updated?.(await session.info());
       return ok(result);
     }

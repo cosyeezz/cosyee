@@ -31,8 +31,9 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
     const local = bind(r);
     const tools = local.policy.tools ?? {};
     const removed = new Set(local.policy.mcp?.remove);
+    const readOnlyBlocked = local.policy.readOnly === true && !(r.type === 'claude' && r.kind === 'delegate');
     const bridge = removed.has('cosyee') ? [] : local.definitions;
-    const cosyeeTools = bridge.filter(t => toolAllowed(tools, bridgeId(t.name), t.category));
+    const cosyeeTools = bridge.filter(t => (!readOnlyBlocked || t.category !== 'edit') && toolAllowed(tools, bridgeId(t.name), t.category));
     const roots = { configDir: local.configDir ?? baseClaudeHome(),
       pluginDir: local.pluginDir ?? path.join(cosyeeHome(), 'claude-plugin') };
     const request = { ...r, policy: local.policy };
@@ -107,7 +108,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       const disabledSkills = Array.from(disabled, name => ({ id: name, name }));
       const systemPrompt = [c.local.prompt(), r.systemPrompt].filter(Boolean).join('\n\n');
       const body = { tools: c.tools, skills, disabledSkills, mcp: external.specs, cosyeeTools: c.cosyeeTools };
-      const revision = createHash('sha256').update(JSON.stringify([body, systemPrompt, disk.map(s => s.digest)])).digest('hex');
+      const revision = createHash('sha256').update(JSON.stringify([body, !!c.local.policy.readOnly, systemPrompt, disk.map(s => s.digest)])).digest('hex');
       return { resources: { ...body, revision }, systemPrompt, mounts };
     },
   };

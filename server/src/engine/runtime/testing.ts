@@ -34,7 +34,11 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
   };
   return {
     async policy(type) { return structuredClone(policies.get(type) ?? {}); },
-    async setPolicy(type, p) { policies.set(type, structuredClone(p)); },
+    async setPolicy(type, p) {
+      const copy = structuredClone(p);
+      delete copy.readOnly;
+      policies.set(type, copy);
+    },
     async skills(r) { return list(r); },
     async resolve(r) {
       const p = policy(r);
@@ -44,11 +48,13 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
       const listed = list(r);
       const resolved = listed.flatMap((s, i) => s.mode === 'off' ? [] : [{ ...skills[i], mode: s.mode }]);
       const disabledSkills = listed.flatMap((s) => s.mode === 'off' ? [{ id: s.id, name: s.name }] : []);
+      const readOnlyBlocked = p.readOnly === true && !(r.type === 'claude' && r.kind === 'delegate');
+      const cosyeeTools = (o.cosyeeTools ?? []).filter((t) => !readOnlyBlocked || t.category !== 'edit');
       const resources = {
         tools: toolsPolicy(r), skills: resolved, disabledSkills,
-        mcp: [...mcp.values()], cosyeeTools: o.cosyeeTools ?? [],
+        mcp: [...mcp.values()], cosyeeTools,
       };
-      const revision = createHash('sha256').update(JSON.stringify([resources, r.unattended, r.ephemeral])).digest('hex');
+      const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, r.unattended, r.ephemeral])).digest('hex');
       return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };
     },
     async tools(r, seen) {

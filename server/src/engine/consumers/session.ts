@@ -86,15 +86,27 @@ export async function configure(session: EngineSession, patch: ConfigureSession)
   return result;
 }
 
+export const READ_ONLY_PROMPT = '本次任务为只读：可以查看文件、搜索和运行只读命令；不要新建、修改、删除或移动文件，也不要运行会改动文件、仓库、系统设置或外部数据的命令。需要改动时，只在结果里写明建议，不要执行。';
+export const WRITABLE_RELEASE_PROMPT = '本次任务允许修改文件，之前的只读要求不再适用。';
+
+export function appendReadOnlyNote(text: string, note: string): string {
+  if (!note || text.includes(note)) return text;
+  return text ? `${text}\n\n${note}` : note;
+}
+
 export function restrictedResources(
   resources?: ResourcePolicy, readOnly?: boolean, only?: string[], disable?: string[],
 ): ResourcePolicy | undefined {
   if (!readOnly && !only && !disable) return resources;
-  const tools = { ...resources?.tools };
-  if (only) tools.only = tools.only ? tools.only.filter((id) => only.includes(id)) : only;
-  if (disable) tools.disable = [...new Set([...(tools.disable ?? []), ...disable])];
-  if (readOnly) tools.disableCategories = [...new Set([...(tools.disableCategories ?? []), 'edit'])];
-  return { ...resources, tools };
+  const next: ResourcePolicy = { ...resources };
+  if (only || disable) {
+    const tools = { ...resources?.tools };
+    if (only) tools.only = tools.only ? tools.only.filter((id) => only.includes(id)) : only;
+    if (disable) tools.disable = [...new Set([...(tools.disable ?? []), ...disable])];
+    next.tools = tools;
+  }
+  if (readOnly) next.readOnly = true;
+  return next;
 }
 
 export function displayText(content: EngineContent[]) {

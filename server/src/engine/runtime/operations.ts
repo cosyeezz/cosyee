@@ -58,14 +58,16 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     }
   }
   const keys = (['tools', 'skills', 'mcp'] as const).filter((key) => patch.resources?.[key] !== undefined);
+  const hasReadOnly = !!patch.resources && 'readOnly' in patch.resources;
   const resources = patch.resources ? mergePolicy(r.resources, patch.resources) : r.resources;
   if (patch.resources || patch.systemPrompt !== undefined) {
     const request = s.engine.request({ ...r, resources, systemPrompt: patch.systemPrompt ?? r.systemPrompt });
     const result = await resolveResources(s.registry.resources, { ...request, paths: s.paths });
     if (s.live) await s.registry.placement.mount(r.account, result.mounts, r.cwd);
-    if (patch.resources) {
+    if (patch.resources && (keys.length || hasReadOnly)) {
       changes.resources = result.resources;
       requested.push(...keys);
+      if (hasReadOnly && !keys.includes('tools')) requested.push('tools');
     }
     if (patch.systemPrompt !== undefined) {
       changes.systemPrompt = result.systemPrompt;
@@ -84,9 +86,15 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     if (key === 'effort') value.actual = r.effort = value.actual ?? changes.effort ?? undefined;
     if (key === 'systemPrompt') r.systemPrompt = patch.systemPrompt;
     if (key === 'tools' || key === 'skills' || key === 'mcp') {
-      r.resources = { ...r.resources, [key]: resources?.[key] };
+      if (keys.includes(key)) r.resources = { ...r.resources, [key]: resources?.[key] };
     }
     if (value.effective === 'next-start' && !value.enforced && s.live) s.restart = true;
+  }
+  if (hasReadOnly && !fields.tools?.error) {
+    const next = { ...r.resources };
+    if (patch.resources?.readOnly === undefined) delete next.readOnly;
+    else next.readOnly = patch.resources.readOnly;
+    r.resources = next;
   }
   if (changes.resources && !fields.tools?.error) s.tools = new Set(changes.resources.cosyeeTools.map((t) => t.name));
   if (patch.title !== undefined) {
@@ -99,6 +107,12 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     if (fields.systemPrompt && !fields.systemPrompt.error) saved.systemPrompt = r.systemPrompt;
     for (const key of keys) {
       if (fields[key] && !fields[key].error) saved.resources = { ...saved.resources, [key]: r.resources?.[key] };
+    }
+    if (hasReadOnly && !fields.tools?.error) {
+      const next = { ...saved.resources };
+      if (r.resources?.readOnly === undefined) delete next.readOnly;
+      else next.readOnly = r.resources.readOnly;
+      saved.resources = next;
     }
     if (fields.title) saved.title = r.title;
     r.revision = ++saved.revision;

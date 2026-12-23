@@ -19,11 +19,21 @@ export function allowed(p: EffectiveToolPolicy, id: string, category: ToolCatego
 }
 
 export function mergePolicy(base?: ResourcePolicy, patch?: ResourcePolicy): ResourcePolicy {
-  return {
+  const next: ResourcePolicy = {
     tools: base?.tools || patch?.tools ? { ...base?.tools, ...patch?.tools } : undefined,
     skills: base?.skills || patch?.skills ? { ...base?.skills, ...patch?.skills } : undefined,
     mcp: base?.mcp || patch?.mcp ? { ...base?.mcp, ...patch?.mcp } : undefined,
   };
+  if (patch && 'readOnly' in patch) {
+    if (patch.readOnly !== undefined) next.readOnly = patch.readOnly;
+  } else if (base?.readOnly !== undefined) {
+    next.readOnly = base.readOnly;
+  }
+  return next;
+}
+
+export function blockEditForReadOnly(request: Pick<ResourceRequest, 'type' | 'kind' | 'policy'>): boolean {
+  return request.policy?.readOnly === true && !(request.type === 'claude' && request.kind === 'delegate');
 }
 
 export async function resolveResources(resolver: ResourceResolver, request: ResourceRequest) {
@@ -37,11 +47,13 @@ export async function resolveResources(resolver: ResourceResolver, request: Reso
     };
   }
   if (request.ephemeral) tools = { ...tools, only: tools.only ?? [] };
+  const readOnlyBlocked = blockEditForReadOnly(request);
   return { ...result, resources: {
     ...r, tools,
     skills: request.ephemeral && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
     mcp: request.ephemeral && !request.policy?.mcp?.add?.length ? [] : r.mcp,
     cosyeeTools: r.cosyeeTools.filter((t) => {
+      if (readOnlyBlocked && t.category === 'edit') return false;
       // 工具目录以 MCP id 下策略，反向调用使用裸名。两种形式的禁用都应生效。
       const id = 'mcp__cosyee__' + t.name;
       return allowed(tools, id, t.category, request.type)
