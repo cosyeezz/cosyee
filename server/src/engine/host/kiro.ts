@@ -3,10 +3,11 @@
 import type { AccountRef, EngineAccountInfo, KiroBalance, QuotaWindow } from '@cosyee/shared';
 import { isLegacyKiro, readApiConfig } from '../../accounts/api-config.js';
 import type { KirocliAccountSource } from '../../accounts/kirocli-env.js';
+import { resolveKiroCliInfo } from '../../delegate/kirocli.js';
 import type { KiroAccessToken } from '../../kiro/accessToken.js';
-import type { KiroEndpoint, KiroEndpoints } from '../contract.js';
+import type { GuestInstall, KiroEndpoint, KiroEndpoints } from '../contract.js';
 import { EngineFault, fault } from '../contract.js';
-import type { Account } from '../adapters/acp/adapter.js';
+import type { Account, AdapterOptions } from '../adapters/acp/adapter.js';
 import type { KiroAccess, KiroAccessProvider } from '../adapters/kirocli/index.js';
 
 /** 旧 KiroTokenSource 的只读调用面（按账号 id 读取账号配置里的 credentialId，内部有短缓存与 single-flight）。 */
@@ -34,6 +35,13 @@ export interface KiroHostOptions {
   service: KiroBalanceSource;
   /** 测试替换：读账号当前 cosyee-api.json 里的 Kiro credentialId；默认按 listKiroAccounts 的目录读文件。 */
   credentialIdOf?(accountId: string): number | null;
+  /** 旧账号服务没有订阅接口，由宿主转成可订阅的形式 */
+  watch?(cb: () => void): () => void;
+  /** 旧委派会话的绑定，没有记录返回空 */
+  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
+  /** 沙箱安装信息；没有来源时不传 */
+  install?(): Promise<GuestInstall>;
+  env?: NodeJS.ProcessEnv;
   now?(): number;
 }
 
@@ -41,6 +49,11 @@ export interface KiroHost {
   instances: KiroAccessProvider;
   accounts(): Promise<Account[]>;
   defaultAccount(): Promise<string | null>;
+  /** 只查文件，不起进程 */
+  locate: NonNullable<AdapterOptions['locate']>;
+  install: AdapterOptions['install'];
+  legacy: NonNullable<AdapterOptions['legacy']>;
+  watchAccounts?: AdapterOptions['watchAccounts'];
 }
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -172,7 +185,22 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
     return (ready.find(a => a.isDefault) ?? ready[0])?.id ?? null;
   }
 
-  return { instances, accounts, defaultAccount };
+  return {
+    instances, accounts, defaultAccount,
+    async locate() {
+      const bin = resolveKiroCliInfo(o.env)?.execPath;
+      return bin ? { command: bin } : undefined;
+    },
+    async install() {
+      if (!o.install) throw fault('ENGINE_UNAVAILABLE', '没有 Kiro 的沙箱安装信息');
+      return o.install();
+    },
+    async legacy(id) {
+      const row = o.legacy?.(id);
+      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
+    },
+    ...(o.watch && { watchAccounts: o.watch }),
+  };
 }
 
 export { quotaWindows as kiroQuotaWindows };
