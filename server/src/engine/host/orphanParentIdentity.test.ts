@@ -10,11 +10,6 @@ import {
   sessionCallerOf, USER_BROWSER_CALLER, type BrowserCallerInfo,
 } from '../../browser/caller.js';
 import { checkTabPermission } from '../../browser/permissions.js';
-import type { GitRunner } from '../../delegate/context.js';
-import { type DelegateCtx, DelegateJobs } from '../../delegate/jobs.js';
-import { WorkspaceLimiter } from '../../delegate/limiter.js';
-import { delegateQuota } from '../../delegate/quota.js';
-import type { RouteDeps } from '../../delegate/routes.js';
 import type { LegacyTurnRequest } from '../../scheduler/legacySession.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { identityEnv } from '../adapters/codex/common/resources.js';
@@ -26,14 +21,12 @@ import { createLegacySessionPort, type LegacySessionDeps } from './legacySession
 import { piEnvironment } from './piLaunch.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
-const noGit: GitRunner = async () => { throw new Error('no git'); };
 
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   for (const fn of cleanups.splice(0).reverse()) await fn();
   clearBrowserCallers();
-  delegateQuota.reset();
 });
 
 const NON_CLAUDE: readonly DelegateBackendId[] = ['codex', 'pi', 'agy', 'codebuddy', 'dsh', 'kirocli'];
@@ -86,7 +79,6 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string) {
           cwd: row.cwd,
           kind: row.kind,
           model: 'm1',
-          ...(row.parent && { parent: row.parent }),
         };
       },
       async createDriver() {
@@ -160,11 +152,23 @@ describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
       pollMs: 5,
     });
 
-    const sid = `${engine}-legacy-${randomUUID().slice(0, 8)}`;
+    const backend = dir.byId(engine)!;
+    // 先由新引擎建立一个无父会话的委派会话，再由定时任务按 runId 续用
+    const init = await backend.run({
+      cwd, cwdExplicit: true, prompt: '新建无父会话委派', signal: new AbortController().signal,
+      routeAccountId: 'acc-1',
+    });
+    const sid = init.sessionId!;
+    expect(starts).toHaveLength(1);
+    expect(starts[0]!.env.COSYEE_SESSION_ID).toBeUndefined();
+    expect(starts[0]!.env.COSYEE_TASK_ID).toBeUndefined();
+    expect(starts[0]!.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf(sid));
+    expect(isSessionCaller(starts[0]!.env.COSYEE_BROWSER_CALLER!)).toBe(false);
+
     const r1 = await port.run(makeLegacyRequest({ engine, sessionId: sid, cwd, runId: 'run_1', accountId: 'acc-1' }));
     if (r1.state !== 'done') throw new Error(`${engine} legacy r1 failed: ${JSON.stringify(r1)}`);
-    expect(starts).toHaveLength(1);
-    const first = starts[0]!;
+    expect(starts).toHaveLength(2);
+    const first = starts[1]!;
     expect(first.spec.kind).toBe('delegate');
     expect(first.spec.parent).toEqual({ taskId: 'run_1' });
     expect(first.env.COSYEE_SESSION_ID).toBeUndefined();
@@ -199,10 +203,10 @@ describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
     // 第二次定时运行：任务号更新为本次 runId
     const r2 = await port.run(makeLegacyRequest({ engine, sessionId: sid, cwd, runId: 'run_2', accountId: 'acc-1' }));
     expect(r2.state).toBe('done');
-    expect(starts).toHaveLength(2);
-    expect(starts[1]!.env.COSYEE_SESSION_ID).toBeUndefined();
-    expect(starts[1]!.env.COSYEE_TASK_ID).toBe('run_2');
-    expect(starts[1]!.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_2'));
+    expect(starts).toHaveLength(3);
+    expect(starts[2]!.env.COSYEE_SESSION_ID).toBeUndefined();
+    expect(starts[2]!.env.COSYEE_TASK_ID).toBe('run_2');
+    expect(starts[2]!.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_2'));
     expect(reg.store.get(sid)?.parent).toEqual({ taskId: 'run_2' });
 
     // 第三次定时运行，但写记录失败：仍须是委派级标识，COSYEE_TASK_ID 用本次值而非旧值 run_2，且省略 COSYEE_SESSION_ID
@@ -214,11 +218,11 @@ describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
     const r3 = await port.run(makeLegacyRequest({ engine, sessionId: sid, cwd, runId: 'run_3', accountId: 'acc-1' }));
     saveSpy.mockRestore();
     expect(r3.state).toBe('done');
-    expect(starts).toHaveLength(3);
-    expect(starts[2]!.env.COSYEE_SESSION_ID).toBeUndefined();
-    expect(starts[2]!.env.COSYEE_TASK_ID).toBe('run_3');
-    expect(starts[2]!.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_3'));
-    expect(isSessionCaller(starts[2]!.env.COSYEE_BROWSER_CALLER!)).toBe(false);
+    expect(starts).toHaveLength(4);
+    expect(starts[3]!.env.COSYEE_SESSION_ID).toBeUndefined();
+    expect(starts[3]!.env.COSYEE_TASK_ID).toBe('run_3');
+    expect(starts[3]!.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_3'));
+    expect(isSessionCaller(starts[3]!.env.COSYEE_BROWSER_CALLER!)).toBe(false);
     // 持久化失败，库中仍保持旧记录，没有损坏
     expect(reg.store.get(sid)?.parent).toEqual({ taskId: 'run_2' });
   });
@@ -280,8 +284,7 @@ rl.on('line', line => {
       install: async () => ({ kind: 'npm', package: 'fake', version: '0.0.0', bin: 'fake' }),
       legacy: async id => {
         const row = legacyDelegate('codebuddy', id);
-        return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate', model: 'cb-m1',
-          ...(row.parent && { parent: row.parent }) } : null;
+        return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate', model: 'cb-m1' } : null;
       },
     });
     const spawned: { cp: ReturnType<typeof nodeSpawn>; exited: Promise<unknown> }[] = [];
@@ -449,12 +452,10 @@ rl.on('line', line => {
     }
   });
 
-  it('回填：成功、归属不符不写、写失败不退回会话级且无混合状态；已有父会话号不覆盖', async () => {
-    const cwd = await makeTempDir('cosyee-b1-backfill-');
+  it('已有父会话号的正常委派不被定时复用覆盖；无父会话的旧记录走通用代码也不得拿到会话级标识；分支续接保持委派级标识', async () => {
+    const cwd = await makeTempDir('cosyee-b1-reuse-');
     const { reg, starts, manager } = makeFakeRegistry(['codex'], cwd);
-    let readIdImpl: (taskId: string, caller: string) => Promise<{ backend: string; sessionId?: string; accountId?: string; cwd: string } | null> =
-      async () => null;
-    const dir = createDelegateBackends(reg, { readId: (t, c) => readIdImpl(t, c) });
+    const dir = createDelegateBackends(reg);
     cleanups.push(() => dir.dispose());
     await dir.refresh();
     const backend = dir.byId('codex')!;
@@ -462,172 +463,61 @@ rl.on('line', line => {
       store: reg.store, peek: () => undefined, manager, backendFor: id => dir.byId(id), pollMs: 5,
     });
 
-    // 1) 回填成功
-    const sidOk = 'bf-ok-' + randomUUID().slice(0, 8);
-    await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sidOk, cwd, runId: 'run_bf_1', accountId: 'acc-1' }));
-    expect(reg.store.get(sidOk)?.parent).toEqual({ taskId: 'run_bf_1' });
-
-    readIdImpl = async (taskId, caller) => taskId === 'dlg_bf_1' && caller === 'parent_1'
-      ? { backend: 'codex', sessionId: sidOk, accountId: 'acc-1', cwd } : null;
-    await backend.run({
-      cwd, cwdExplicit: true, prompt: '续聊', signal: new AbortController().signal,
-      sessionId: sidOk, accountId: 'acc-1', parentSessionId: 'parent_1', taskId: 'dlg_bf_1',
+    // 1) 新引擎正常委派（有父会话号和任务号）
+    const created = await backend.run({
+      cwd, cwdExplicit: true, prompt: '正常委派', signal: new AbortController().signal,
+      parentSessionId: 'parent_1', taskId: 'dlg_norm_keep',
     });
-    expect(reg.store.get(sidOk)?.parent).toEqual({ sessionId: 'parent_1', taskId: 'dlg_bf_1' });
+    const sidOk = created.sessionId!;
+    expect(reg.store.get(sidOk)?.parent).toEqual({ sessionId: 'parent_1', taskId: 'dlg_norm_keep' });
     expect(starts.at(-1)!.env).toEqual({
       COSYEE_SESSION_ID: 'parent_1',
-      COSYEE_TASK_ID: 'dlg_bf_1',
-      COSYEE_BROWSER_CALLER: browserCallerOf('dlg_bf_1'),
+      COSYEE_TASK_ID: 'dlg_norm_keep',
+      COSYEE_BROWSER_CALLER: browserCallerOf('dlg_norm_keep'),
     });
 
-    // 2) 归属不符不写
-    const sidMismatch = 'bf-mis-' + randomUUID().slice(0, 8);
-    await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sidMismatch, cwd, runId: 'run_mis_1', accountId: 'acc-1' }));
-    readIdImpl = async () => ({ backend: 'codex', sessionId: 'other-sid', accountId: 'acc-1', cwd });
-    await backend.run({
-      cwd, cwdExplicit: true, prompt: '归属不符', signal: new AbortController().signal,
-      sessionId: sidMismatch, accountId: 'acc-1', parentSessionId: 'parent_x', taskId: 'dlg_mis_1',
-    });
-    expect(reg.store.get(sidMismatch)?.parent).toEqual({ taskId: 'run_mis_1' });
-    expect(starts.at(-1)!.env.COSYEE_SESSION_ID).toBeUndefined();
-    expect(isSessionCaller(starts.at(-1)!.env.COSYEE_BROWSER_CALLER!)).toBe(false);
-
-    // 3) 写失败不退回会话级且无混合状态
-    const sidFail = 'bf-fail-' + randomUUID().slice(0, 8);
-    await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sidFail, cwd, runId: 'run_fail_1', accountId: 'acc-1' }));
-    readIdImpl = async (taskId, caller) => taskId === 'dlg_fail_1' && caller === 'parent_f'
-      ? { backend: 'codex', sessionId: sidFail, accountId: 'acc-1', cwd } : null;
-    const origSave = reg.store.save.bind(reg.store);
-    const saveSpy = vi.spyOn(reg.store, 'save').mockImplementation((record, expected, part) => {
-      if (!part && record.sessionId === sidFail && record.parent?.sessionId === 'parent_f') return undefined;
-      return origSave(record, expected, part);
-    });
-    await backend.run({
-      cwd, cwdExplicit: true, prompt: '写失败', signal: new AbortController().signal,
-      sessionId: sidFail, accountId: 'acc-1', parentSessionId: 'parent_f', taskId: 'dlg_fail_1',
-    });
-    saveSpy.mockRestore();
-    expect(reg.store.get(sidFail)?.parent).toEqual({ taskId: 'run_fail_1' });
-    expect(starts.at(-1)!.env.COSYEE_SESSION_ID).toBeUndefined();
-    expect(starts.at(-1)!.env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('dlg_fail_1'));
-    expect(isSessionCaller(starts.at(-1)!.env.COSYEE_BROWSER_CALLER!)).toBe(false);
-
-    // 4) 已有父会话号不覆盖（定时任务复用也不改任务号）
+    // 2) 定时任务复用已有父会话号的委派：不覆盖原父会话号与任务号
     await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sidOk, cwd, runId: 'run_later_9', accountId: 'acc-1' }));
-    expect(reg.store.get(sidOk)?.parent).toEqual({ sessionId: 'parent_1', taskId: 'dlg_bf_1' });
+    expect(reg.store.get(sidOk)?.parent).toEqual({ sessionId: 'parent_1', taskId: 'dlg_norm_keep' });
     expect(starts.at(-1)!.env).toEqual({
       COSYEE_SESSION_ID: 'parent_1',
-      COSYEE_TASK_ID: 'dlg_bf_1',
-      COSYEE_BROWSER_CALLER: browserCallerOf('dlg_bf_1'),
+      COSYEE_TASK_ID: 'dlg_norm_keep',
+      COSYEE_BROWSER_CALLER: browserCallerOf('dlg_norm_keep'),
     });
 
-    // 5) 分支续接：只断言浏览器标识由任务号生成、页签权限不能接管用户页签
+    // 3) 分支续接：只断言浏览器标识由任务号生成、页签权限不能接管用户页签
     await backend.run({
       cwd, cwdExplicit: true, prompt: '分支续接', signal: new AbortController().signal,
-      sessionId: sidOk, accountId: 'acc-1', parentSessionId: 'parent_forked', taskId: 'dlg_bf_1',
+      sessionId: sidOk, accountId: 'acc-1', parentSessionId: 'parent_forked', taskId: 'dlg_norm_keep',
     });
     const branchCaller = starts.at(-1)!.env.COSYEE_BROWSER_CALLER!;
-    expect(branchCaller).toBe(browserCallerOf('dlg_bf_1'));
+    expect(branchCaller).toBe(browserCallerOf('dlg_norm_keep'));
     expect(isSessionCaller(branchCaller)).toBe(false);
     expect(checkTabPermission({
       action: 'take', actor: callerInfoLikeManager(branchCaller), tabOwner: userTab, paused: false, targetId: 'tab-u2',
     }).allowed).toBe(false);
-  });
 
-  it('旧定时接管后再经 DelegateJobs 续接，身份回填且与浏览器登记一致', async () => {
-    const cwd = await makeTempDir('cosyee-b1-jobs-');
-    const { reg, starts, manager } = makeFakeRegistry(['codex'], cwd);
-    const sid = 'legacy-jobs-' + randomUUID().slice(0, 8);
-    const convId = 'dlg_0123456789abcdef01234567';
-    const parentSid = 'main-parent-1';
-    const idStore = new Map<string, { backend: DelegateBackendId; sessionId: string; accountId: string; cwd: string;
-      agent: string; conversationId: string; ownerSessionId: string; createdAt: number; updatedAt: number; readOnly?: boolean }>();
-
-    const dir = createDelegateBackends(reg, {
-      readId: async (taskId, caller) => {
-        const rec = idStore.get(taskId);
-        if (!rec || rec.ownerSessionId !== caller) return null;
-        return { backend: rec.backend, sessionId: rec.sessionId, accountId: rec.accountId, cwd: rec.cwd };
-      },
+    // 4) 新引擎无父会话的委派（不传 parentSessionId，仅传或都不传 taskId）：绝不退回会话级标识
+    const orphan = await backend.run({
+      cwd, cwdExplicit: true, prompt: '无父会话委派', signal: new AbortController().signal,
     });
-    cleanups.push(() => dir.dispose());
-    await dir.refresh();
-
-    const port = createLegacySessionPort({
-      store: reg.store, peek: () => undefined, manager, backendFor: id => dir.byId(id), pollMs: 5,
-    });
-    // 第一步：旧会话先被定时任务接管（无父会话号）
-    const schedRes = await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sid, cwd, runId: 'run_pre_1', accountId: 'acc-1' }));
-    expect(schedRes.state).toBe('done');
-    expect(reg.store.get(sid)?.parent).toEqual({ taskId: 'run_pre_1' });
-
-    // 第二步：通过 DelegateJobs 续接该会话（idStore 记录了该任务属于 parentSid）
-    const backend = dir.byId('codex')!;
-    idStore.set(convId, {
-      backend: 'codex', sessionId: sid, accountId: 'acc-1', cwd, agent: 'general-purpose',
-      conversationId: convId, ownerSessionId: parentSid, createdAt: Date.now(), updatedAt: Date.now(),
-    });
-    const routeDeps: RouteDeps = {
-      backendFor: id => (id === 'codex' ? backend : null),
-      accountsForGroup: group => (group === 'codex' ? ['acc-1'] : []),
-      defaultAccountForGroup: group => (group === 'codex' ? 'acc-1' : null),
-      cachedModels: (_backend, accountId) => backend.cachedModels(accountId),
-    };
-    const jobs = new DelegateJobs({
-      git: noGit,
-      limiter: new WorkspaceLimiter(12),
-      routeDeps,
-      sessionId: parentSid,
-      retryDelaysMs: [0, 0, 0],
-      tailThrottleMs: 0,
-      persistDebounceMs: 1,
-      ids: {
-        saveId: async () => {},
-        readId: async (id: string) => idStore.get(id) ?? null,
-      },
-    });
-    cleanups.push(() => { jobs.forget?.(); });
-    const ctx: DelegateCtx = {
-      cwd,
-      backend,
-      backendFor: routeDeps.backendFor,
-      routeDeps,
-      agents: { configDir: '', cwd: '', disabled: [] },
-      route: () => ({
-        backend,
-        accountId: 'acc-1',
-        group: 'codex',
-        route: { backend: 'codex', group: 'codex', model: null, effort: null },
-        defaults: { model: null, effort: null },
-      }),
-    };
-    let callerDuringRun: BrowserCallerInfo | null = null;
-    const origRun = backend.run.bind(backend);
-    vi.spyOn(backend, 'run').mockImplementation(async o => {
-      callerDuringRun = browserCallerInfo(browserCallerOf(convId));
-      return origRun(o);
-    });
-
-    const out = await jobs.callTool('delegate', {
-      agent: 'general-purpose',
-      description: '继续处理',
-      prompt: '继续处理',
-      conversation_id: convId,
-      run_in_background: false,
-    }, ctx, 'tu-b1-jobs', new AbortController().signal);
-    if (out.isError) throw new Error(`jobs.callTool failed: ${JSON.stringify(out)}`);
-    expect(reg.store.get(sid)?.parent).toEqual({ sessionId: parentSid, taskId: convId });
-    expect(starts.at(-1)!.env).toEqual({
-      COSYEE_SESSION_ID: parentSid,
-      COSYEE_TASK_ID: convId,
-      COSYEE_BROWSER_CALLER: browserCallerOf(convId),
-    });
-    expect(callerDuringRun).toMatchObject({
-      caller: browserCallerOf(convId),
-      kind: 'delegate',
-      conversationId: convId,
-      parentCaller: sessionCallerOf(parentSid),
-    });
+    const orphanEnv = starts.at(-1)!.env;
+    expect(orphanEnv.COSYEE_SESSION_ID).toBeUndefined();
+    expect(orphanEnv.COSYEE_TASK_ID).toBeUndefined();
+    expect(orphanEnv.COSYEE_BROWSER_CALLER).toBe(browserCallerOf(orphan.sessionId!));
+    expect(isSessionCaller(orphanEnv.COSYEE_BROWSER_CALLER!)).toBe(false);
+    // 5) 未写旧记录专用分支时，旧记录经通用代码（adopt 不带 parent）同样不得拿到会话级标识
+    const oldSid = 'old-generic-' + randomUUID().slice(0, 8);
+    const oldRes = await port.run(makeLegacyRequest({ engine: 'codex', sessionId: oldSid, cwd, runId: 'run_old_1', accountId: 'acc-1' }));
+    expect(oldRes.state).toBe('done');
+    const oldEnv = starts.at(-1)!.env;
+    expect(oldEnv.COSYEE_SESSION_ID).toBeUndefined();
+    expect(oldEnv.COSYEE_TASK_ID).toBe('run_old_1');
+    expect(oldEnv.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_old_1'));
+    expect(isSessionCaller(oldEnv.COSYEE_BROWSER_CALLER!)).toBe(false);
+    expect(checkTabPermission({
+      action: 'take', actor: callerInfoLikeManager(oldEnv.COSYEE_BROWSER_CALLER!), tabOwner: userTab, paused: false, targetId: 'tab-u4',
+    }).allowed).toBe(false);
   });
 
   it('列表与筛选能处理缺失父会话号的记录；普通委派身份不变；Pi 主会话剥离旧身份仍成立', async () => {

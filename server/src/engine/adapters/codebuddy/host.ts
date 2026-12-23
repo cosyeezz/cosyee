@@ -14,7 +14,7 @@ export interface CodeBuddyHostOptions {
   /** 沙箱安装信息；没有来源时不传 */
   install?(): Promise<GuestInstall>;
   /** 旧委派会话的绑定，没有记录返回空 */
-  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string; parent?: { sessionId?: string; taskId?: string } } | null | undefined;
+  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -50,8 +50,7 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
     },
     async legacy(id) {
       const row = o.legacy?.(id);
-      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate',
-        ...(row.parent && { parent: row.parent }) } : null;
+      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
     },
     async quota(ref: AccountRef): Promise<QuotaWindow[] | null> {
       const seen = list().find(a => a.id === ref.accountId)?.quota;

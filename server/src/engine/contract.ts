@@ -194,7 +194,7 @@ export interface EngineSession {
   context(): Promise<EngineContextUsage | null>;
   /** 当前底层子进程的 PID 与独占信息；未启动或无效时返回 null */
   processInfo?(): EngineProcessInfo | null;
-  /** 仅用于缺失父会话号时的任务号更新或经核对后的父身份回填；持久化失败时可用 fallback 兜底本次启动。 */
+  /** 仅用于无父会话号的会话在定时任务续用时更新任务号；持久化失败时可用 fallback 兜底本次启动。 */
   syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
   /** 可选能力；未声明抛 UNSUPPORTED */
   invoke<C extends keyof CapabilityOps, O extends keyof CapabilityOps[C]>(
@@ -467,7 +467,7 @@ export interface DriverSession {
   context?(): Promise<EngineContextUsage | null>;
   /** 当前底层子进程的 PID 与独占信息；未启动或无效时返回 null */
   processInfo?(): EngineProcessInfo | null;
-  /** 仅用于缺失父会话号时的任务号更新或经核对后的父身份回填；持久化失败时可用 fallback 兜底本次启动。 */
+  /** 仅用于无父会话号的会话在定时任务续用时更新任务号；持久化失败时可用 fallback 兜底本次启动。 */
   syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
   /** 回退和分叉传 anchor 而不是 messageId；分叉返回新的原生会话 */
   rewind?(to: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;

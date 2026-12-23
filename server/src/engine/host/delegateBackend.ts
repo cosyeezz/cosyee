@@ -1421,19 +1421,9 @@ export class GenericDelegateBackend implements DelegateBackend {
         if (info.cwd !== o.cwd) {
           throw new BackendError('委派续接目录不一致', info.sessionId, info.account.accountId);
         }
-        if (!info.parent?.sessionId && session.syncParent) {
-          if (o.parentSessionId && o.taskId) {
-            const row = await this.options.readId?.(o.taskId, o.parentSessionId);
-            const owned = !!row && row.backend === this.id && row.sessionId === info.sessionId && row.cwd === o.cwd
-              && (!o.accountId || (row.accountId ?? 'default') === o.accountId);
-            if (owned) {
-              const saved = await session.syncParent({ sessionId: o.parentSessionId, taskId: o.taskId }, { taskId: o.taskId });
-              if (saved) info = await session.info();
-            }
-          } else if (o.taskId && !o.parentSessionId && info.parent?.taskId !== o.taskId) {
-            const saved = await session.syncParent({ taskId: o.taskId }, { taskId: o.taskId });
-            if (saved) info = await session.info();
-          }
+        if (!info.parent?.sessionId && !o.parentSessionId && o.taskId && info.parent?.taskId !== o.taskId && session.syncParent) {
+          const saved = await session.syncParent({ taskId: o.taskId }, { taskId: o.taskId });
+          if (saved) info = await session.info();
         }
         const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
         if (scope) scope.model ??= info.model;
