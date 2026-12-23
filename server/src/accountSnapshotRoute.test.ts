@@ -135,6 +135,22 @@ describe('按引擎查询', () => {
     expect(list).not.toHaveBeenCalled();
   });
 
+  it('Pi 自动同步失败返回错误，不以缓存冒充刷新成功且不清空旧目录', async () => {
+    const { Manager } = await import('./claude/manager.js');
+    const { PiModelManagementError } = await import('./accounts/pi-status.js');
+    const { request, deps } = await serve();
+    const previous = [{ id: 'custom/old', name: 'Old' }];
+    const modelLists = new Map([['pi:' + key.id, previous]]);
+    Object.assign(deps.manager, {
+      engineList: Manager.prototype.engineList, engineAccount: () => ({ id: key.id }),
+      piModels: async () => { throw new PiModelManagementError('自定义接口未返回有效模型'); },
+      modelLists, modelRequests: new Map(),
+    });
+    const url = '/api/engines?engine=pi&account=' + key.id;
+    expect((await request(url + '&refresh=1')).status).toBe(502);
+    expect(await request(url)).toMatchObject({ status: 200, json: [{ id: 'pi', models: previous }] });
+  });
+
   it('Pi 草稿只校验指定账号的 Pi 模型', async () => {
     const { request, deps } = await serve();
     const engineList = vi.fn(async () => []);

@@ -15,6 +15,13 @@
 .cz-adlg__row > .ui-input-wrap { flex: 1 1 0; min-width: 0; }
 .cz-adlg__row > .ui-btn { flex: none; }
 
+.cz-pi-models__bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-pi-models__list { overflow: auto; max-height: min(36dvh, 20rem); overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.cz-pi-models__list > :is(div, .ui-checkbox) { display: flex; align-items: center; min-height: var(--ctl-lg); white-space: normal; }
+@media (pointer: coarse) {
+  .cz-pi-models__list > .ui-checkbox { min-height: calc(var(--ctl-xl) + var(--sp-2)); }
+}
+
 .cz-adlg__lead { display: flex; align-items: center; gap: var(--sp-2); margin: 0; font-size: var(--fs-sm); line-height: var(--lh); color: var(--text); }
 .cz-adlg__dot { flex: none; width: 8px; height: 8px; border-radius: var(--r-pill); background: var(--accent); animation: cz-adlg-breathe 1600ms ease-in-out infinite; }
 @keyframes cz-adlg-breathe { 50% { opacity: .35; } }

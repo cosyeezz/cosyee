@@ -17,6 +17,7 @@ import { ApiAccountDialog, type AddKind } from './ApiAccountDialog';
 import { CodeBuddyAccountDialog } from './CodeBuddyAccountDialog';
 import { CodexAccountDialog } from './CodexAccountDialog';
 import { DshAccountDialog } from './DshAccountDialog';
+import { PiModelsDialog } from './PiModelsDialog';
 import { PiAccountDialog } from './PiAccountDialog';
 import { KiroAccountDialog } from './KiroAccountDialog';
 import { ModelMapDialog, type ModelMapDialogProps } from './ModelMapDialog';
@@ -128,6 +129,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
   const authProfileRef = useRef(authProfile);
   authProfileRef.current = authProfile;
   const openedAuthProfileRef = useRef<string | null>(null);
+  const [piModels, setPiModels] = useState<{ id: string; title: string } | null>(null);
   const [modelMap, setModelMap] = useState<ModelMapDialogProps['account'] | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -386,6 +388,10 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
       onRemoveDsh: remove('dsh', api.removeDshAccount),
       onDedupeDsh: api.dedupeDshAccounts,
       onSwitchPi: pick('pi'),
+      onManagePiModels: (a: Parameters<typeof piTitle>[0]) => {
+        cancelLoginLookup();
+        setPiModels({ id: a.id, title: piTitle(a) });
+      },
       onReloginPi: (a: Parameters<typeof piTitle>[0]) => void beginLogin({ kind: 'pi', relogin: { id: a.id, title: piTitle(a), active: a.active, provider: a.provider, authType: a.authType } }),
       onRenamePi: rename(api.setPiLabel),
       onRemovePi: remove('pi', api.removePiAccount),
@@ -615,7 +621,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
           codebuddySwitching={switching.codebuddy}
           dshSwitching={switching.dsh}
           piSwitching={switching.pi}
-          covered={!!dialog || !!modelMap}
+          covered={!!dialog || !!modelMap || !!piModels}
           notice={notice}
           onClose={() => {
             ++loginSeq.current;
@@ -671,6 +677,7 @@ export function AccountMenu({ account, remote = false, initialOpen = false, auth
         })();
         return <AuthProfileProvider value={authProfileCtx}>{content}</AuthProfileProvider>;
       })()}
+      {piModels && <PiModelsDialog key={piModels.id} {...piModels} onClose={() => setPiModels(null)} />}
       {modelMap && <ModelMapDialog account={modelMap} onClose={() => setModelMap(null)} onDone={() => setModelMap(null)} />}
     </div>
   );
