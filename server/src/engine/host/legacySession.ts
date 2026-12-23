@@ -206,12 +206,92 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     }
   }
 
+  interface InflightWaiter {
+    signal: AbortSignal;
+    onAccepted: (accountId?: string) => void;
+    resolve: (result: LegacyTurnResult) => void;
+    reject: (error: unknown) => void;
+    onAbort: () => void;
+  }
+
+  interface InflightEntry {
+    ac: AbortController;
+    waiters: Set<InflightWaiter>;
+    accepted: boolean;
+    accountId?: string;
+    promise: Promise<LegacyTurnResult>;
+  }
+
+  const inflight = new Map<string, InflightEntry>();
+
   return {
-    async run(r) {
+    run(r) {
       r.signal.throwIfAborted();
-      if (r.engine === 'claude') return runClaude(r);
-      if (!isDelegateBackendId(r.engine)) return { state: 'unavailable', cause: 'not-found', reason: '未知委派后端' };
-      return runDelegate(r, r.engine);
+      const engine = r.engine;
+      if (engine !== 'claude' && !isDelegateBackendId(engine)) {
+        return Promise.resolve({ state: 'unavailable', cause: 'not-found', reason: '未知委派后端' });
+      }
+      const key = r.sessionId + '\0' + r.runId;
+      return new Promise<LegacyTurnResult>((resolve, reject) => {
+        let entry = inflight.get(key);
+        const created = !entry;
+        if (!entry) {
+          const ac = new AbortController();
+          entry = { ac, waiters: new Set(), accepted: false, promise: undefined as unknown as Promise<LegacyTurnResult> };
+          inflight.set(key, entry);
+        }
+        const current = entry;
+        const waiter: InflightWaiter = {
+          signal: r.signal,
+          onAccepted: r.onAccepted,
+          resolve,
+          reject,
+          onAbort: () => {
+            if (!current.waiters.delete(waiter)) return;
+            if (current.waiters.size === 0) {
+              current.ac.abort();
+              current.promise.then(resolve, reject);
+            } else {
+              resolve({ state: 'cancelled' });
+            }
+          },
+        };
+        current.waiters.add(waiter);
+        r.signal.addEventListener('abort', waiter.onAbort, { once: true });
+        if (!created) {
+          if (current.accepted) r.onAccepted(current.accountId);
+          return;
+        }
+        const shared: LegacyTurnRequest = {
+          ...r,
+          signal: current.ac.signal,
+          onAccepted: accountId => {
+            if (current.accepted) return;
+            current.accepted = true;
+            current.accountId = accountId;
+            for (const w of current.waiters) w.onAccepted(accountId);
+          },
+        };
+        current.promise = (engine === 'claude' ? runClaude(shared) : runDelegate(shared, engine));
+        current.promise.then(
+          result => {
+            if (inflight.get(key) === current) inflight.delete(key);
+            for (const w of current.waiters) {
+              w.signal.removeEventListener('abort', w.onAbort);
+              w.resolve(result);
+            }
+            current.waiters.clear();
+          },
+          error => {
+            if (inflight.get(key) === current) inflight.delete(key);
+            for (const w of current.waiters) {
+              w.signal.removeEventListener('abort', w.onAbort);
+              w.reject(error);
+            }
+            current.waiters.clear();
+          },
+        );
+      });
     },
   };
 }
