@@ -149,6 +149,16 @@ describe('会话资源', () => {
     expect(button('打开').getAttribute('data-state')).toBe('on');
   });
 
+  it('只读默认清单不加载策略，工具和 Skill 均不可修改', async () => {
+    await act(async () => root.render(<EngineResourcePanel {...base} scope={{ cwd: '/workspace' }} listOnly />));
+    expect(control('终端').disabled).toBe(true);
+    expect(button('手动').disabled).toBe(true);
+    await click(control('终端'));
+    await click(button('手动'));
+    expect(writes).toEqual([]);
+    expect(http.mock.calls.some(([url]) => url.includes('/policy'))).toBe(false);
+  });
+
   it('引擎默认设置使用 PUT，连续改动保留未操作的 Skill 和 MCP', async () => {
     await act(async () => root.render(<EngineResourcePanel {...base} scope={{ machine: 'west' }} />));
     await click(button('手动'));

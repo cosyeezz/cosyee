@@ -143,14 +143,24 @@ it('不可用的引擎禁用并说明原因，目录外的保持可选，当前�
 it('草稿只有引擎默认，会话可切换范围，请求带对应范围', async () => {
   http.mockImplementation(async (url) => Response.json(url.includes('/policy') ? {} : []));
   await render(<EngineResources type="pi" capabilities={capabilities} />);
-  expect(host.textContent).toContain('引擎默认设置，对之后的会话生效');
+  expect(host.textContent).toContain('请选择工作空间');
+  expect(http).not.toHaveBeenCalled();
+  await render(<EngineResources type="pi" capabilities={capabilities} defaultCwd="/authorized" />);
+  expect(host.textContent).toContain('引擎默认清单（只读）');
+  expect(host.textContent).toContain('暂无 MCP 服务器');
+  expect(http.mock.calls.map(([url]) => url.split('?')[0].split('/').pop()).sort()).toEqual(['mcp', 'skills', 'tools']);
+  expect(http.mock.calls.every(([url]) => new URL(url, 'http://local').searchParams.get('cwd') === '/authorized')).toBe(true);
   expect(host.querySelector('[aria-label="策略生效范围"]')).toBeNull();
   expect(http.mock.calls.every(([url]) => !url.includes('sessionId'))).toBe(true);
   http.mockClear();
-  await render(<EngineResources type="pi" capabilities={capabilities} view={view} />);
+  await render(<EngineResources type="pi" capabilities={capabilities} defaultCwd="/other" view={view} />);
   expect(http.mock.calls.some(([url]) => url.includes('sessionId=s'))).toBe(true);
   http.mockClear();
   await act(async () => items().find((item) => item.textContent === '引擎默认')!.click());
-  expect(http.mock.calls.length).toBeGreaterThan(0);
+  expect(http.mock.calls).toHaveLength(3);
+  for (const [url, init] of http.mock.calls) {
+    expect(init?.method).toBe('GET');
+    expect([...new URL(url, 'http://local').searchParams]).toEqual([['cwd', '/other']]);
+  }
   expect(http.mock.calls.every(([url]) => !url.includes('sessionId'))).toBe(true);
 });
